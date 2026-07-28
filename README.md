@@ -84,7 +84,7 @@ $ cat build.sh | head -n 23
 # (10) HCOM_TEST_TOOL_PATH(optional) => test tool install path.(mockcpp/gtest/dtfuzz)
 # (11) HCOM_CI_WORKSPACE(optional) => ci workspace, for buildInfo.properties file.
 # (12) HCOM_BUILD_RPM(optional, default is on) => build rpm.(on/off)
-# (13) HCOM_BUILD_TOOLS_PERF(optional, default is off) => build rpm.(on/off)
+# (13) HCOM_BUILD_TOOLS_PERF(optional, default is off) => build perf tools, for Bazel build only (on/off)
 # (14) HCOM_BUILD_HW_CRC(optional, default is off) => build with hardware based crc.(on/off)
 # (15) HCOM_BUILD_MULTICAST(optional, default is off) => build multicast or not.(on/off)
 
@@ -105,7 +105,7 @@ lingqu\test\tools\perf_test\README.md
 ```
 或执行以下命令，开启环境变量后编译
 ```
-export HCOM_BUILD_TOOLS_PERF=on
+export HCOM_BUILD_EXAMPLE=on
 bash build.sh
 ```
 

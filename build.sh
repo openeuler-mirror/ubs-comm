@@ -15,7 +15,7 @@
 # (10) HCOM_TEST_TOOL_PATH(optional) => test tool install path.(mockcpp/gtest/dtfuzz)
 # (11) HCOM_CI_WORKSPACE(optional) => ci workspace, for buildInfo.properties file.
 # (12) HCOM_BUILD_RPM(optional, default is off) => build rpm.(on/off)
-# (13) HCOM_BUILD_TOOLS_PERF(optional, default is off) => build rpm.(on/off)
+# (13) HCOM_BUILD_TOOLS_PERF(optional, default is off) => build perf tools, for Bazel build only (on/off)
 # (14) HCOM_BUILD_HW_CRC(optional, default is off) => build with hardware based crc.(on/off)
 # (15) BUILD_HCOM(optional, default is ON) => build hcom.(ON/OFF)
 # (16) HCOM_BUILD_MULTICAST(optional, default is off) => build multicast or not.(on/off)
@@ -154,7 +154,7 @@ cmake --build "${HCOM_BUILD_DIR}" --target install
 output=$(HCOM_COMPONENT_VERSION=${HCOM_COMPONENT_VERSION} bash "${HCOM_ROOT_DIR}/build/make_software_package.sh" -t "${HCOM_BUILD_TYPE}")
 
 # build example and perf
-[[ "${HCOM_BUILD_EXAMPLE,,}" == "on" ]] && bash "${HCOM_ROOT_DIR}/build/build_example_perf.sh"
+[[ "${HCOM_BUILD_EXAMPLE,,}" == "on" ]] && bash "${HCOM_ROOT_DIR}/build/build_tools_perf.sh"
 
 bash "${HCOM_ROOT_DIR}/build/build_umq_and_ubsocket.sh"
 
