@@ -192,7 +192,7 @@ UBS_API int ubsocket_init(u_init_options_t *options)
             umq_trace_cfg_t cfg = {};
             cfg.flag = UMQ_TRACE_FLAG_RECORD_NUM | UMQ_TRACE_FLAG_OUTPUT_LIMIT;
             cfg.record_num = GlobalSetting::UBS_SPLIT_TRACE_BUF_CAPACITY;
-            cfg.output_limit = 1;
+            cfg.output_limit = 0;
 
             int trace_ret = UmqApi::umq_stats_trace_start(&cfg);
             if (trace_ret != 0) {

@@ -46,7 +46,9 @@ ALWAYS_INLINE int UmqShareJfrEpollRunnerOps::ProcessOneEvent(const struct epoll_
     }
 
     if (main_umq != 0) {
-        return ProcessShareJfrEvent(event, main_umq, event_data.event_data.type == RUNNER_EVENT_TYPE_SHARE_JFR);
+        auto ret = ProcessShareJfrEvent(event, main_umq, event_data.event_data.type == RUNNER_EVENT_TYPE_SHARE_JFR);
+        traceTime_.process_share_jfr_end_timestamp_ = ubsocket_get_timeNs_compile();
+        return ret;
     }
 
     if (socket_object == nullptr) {
@@ -153,9 +155,11 @@ ALWAYS_INLINE int UmqShareJfrEpollRunnerOps::ProcessShareJfrEvent(const struct e
 
         int ioPollNum = pollNum - fcBufCnt;
         if (ioPollNum != 0) {
+            traceTime_.umq_alloc_start_timestamp_ = ubsocket_get_timeNs_compile();
             umq_alloc_option_t alloc_option = {UMQ_ALLOC_FLAG_HEAD_ROOM_SIZE, sizeof(ock::ubs::Block)};
             umq_buf_t *rx_buf_list =
                 UmqApi::umq_buf_alloc(UmqSetting::GetIOBufSize(), ioPollNum, UMQ_INVALID_HANDLE, &alloc_option);
+            traceTime_.umq_alloc_end_timestamp_ = ubsocket_get_timeNs_compile();
             if (LIKELY(rx_buf_list != nullptr)) {
                 umq_buf_t *bad_qbuf = nullptr;
                 traceTime_.umq_post_start_timestamp_ = ubsocket_get_timeNs_compile();
@@ -199,11 +203,6 @@ ALWAYS_INLINE int UmqShareJfrEpollRunnerOps::ProcessShareJfrEvent(const struct e
             epoll_fd->SetReadableEventFd();
         }
 
-        traceTime_.umq_post_end_timestamp_ = ubsocket_get_timeNs_compile();
-        for (auto &kv : traced_socket_fd_trace_map_) {
-            TRACE_ADD_EPOLL_FULL(kv.second, CORE_PROCESS_JRF_END, kv.first, 0, 0, pollNum,
-                                 traceTime_.umq_post_start_timestamp_, traceTime_.umq_post_end_timestamp_);
-        }
     } while (GlobalSetting::UBS_SHARE_JFR_LOOP_POLL_ENABLED);
     return 0;
 }
@@ -240,27 +239,33 @@ void UmqShareJfrEpollRunnerOps::SiftSocketEventsWithUmqBuffers(umq_buf_t **buf, 
         if (trace != nullptr) {
             if (traced_socket_fds_.find(socket_ptr->raw_socket_) == traced_socket_fds_.end()) {
                 traced_socket_fds_.insert(socket_ptr->raw_socket_);
+                TRACE_ADD_EPOLL_FULL(trace, CORE_PROCESS_JRF_END, socket_ptr->raw_socket_, buf_pro->imm.user_data,
+                                     buf[i]->data_size, count, traceTime_.process_share_jfr_end_timestamp_, 0);
                 TRACE_ADD_EPOLL_FULL(trace, CORE_EPOLL_REARM, socket_ptr->raw_socket_, buf_pro->imm.user_data,
                                      buf[i]->data_size, count, traceTime_.umq_rearm_start_timestamp_,
                                      traceTime_.umq_rearm_end_timestamp_);
             }
             if (traced_socket_fd_trace_map_.find(socket_ptr->raw_socket_) == traced_socket_fd_trace_map_.end()) {
                 traced_socket_fd_trace_map_[socket_ptr->raw_socket_] = trace;
+                TRACE_ADD_EPOLL_FULL(trace, CORE_EPOLL_POLL_RX, socket_ptr->raw_socket_, buf_pro->imm.user_data,
+                     buf[i]->data_size, count, traceTime_.umq_poll_start_timestamp_,
+                     traceTime_.umq_poll_end_timestamp_);
+                TRACE_ADD_EPOLL_FULL(trace, CORE_EPOLL_ALLOC_BUF, socket_ptr->raw_socket_, buf_pro->imm.user_data,
+                     buf[i]->data_size, count, traceTime_.umq_alloc_start_timestamp_,
+                     traceTime_.umq_alloc_end_timestamp_);
                 TRACE_ADD_EPOLL_FULL(trace, CORE_EPOLL_POST_RX, socket_ptr->raw_socket_, buf_pro->imm.user_data,
                                      buf[i]->data_size, count, traceTime_.umq_post_start_timestamp_,
                                      traceTime_.umq_post_end_timestamp_);
             }
         }
         // due to the flowcontrl buf message, not simple to record first and last
-        TRACE_ADD_EPOLL_DETAIL(trace, CORE_EPOLL_ENQUEUE, socket_ptr->raw_socket_, buf_pro->imm.user_data,
-                               buf[i]->data_size, 0);
-        TRACE_TRY_SWAP_EPOLL(trace);
-
         if (UNLIKELY((((UmqSocket *)socket_ptr.Get())->AddQbuf(buf[i]) != 0))) {
             UBS_VLOG_DEBUG("async_epoll add qbuf for socket fd: %d failed.\n", socket_fd);
             continue;
         }
-
+        TRACE_ADD_EPOLL_FULL(trace, CORE_EPOLL_ENQUEUE, socket_ptr->raw_socket_, buf_pro->imm.user_data,
+                               buf[i]->data_size, count, enqueue_start, enqueue_end);
+        TRACE_TRY_SWAP_EPOLL(trace);
         if (!socket_fds.Test(socket_fd)) {
             socket_fds.Set(socket_fd);
             socket_ptrs.emplace_back(socket_ptr);
