@@ -259,10 +259,12 @@ void UmqShareJfrEpollRunnerOps::SiftSocketEventsWithUmqBuffers(umq_buf_t **buf, 
             }
         }
         // due to the flowcontrl buf message, not simple to record first and last
+        auto enqueue_start = ubsocket_get_timeNs_compile();
         if (UNLIKELY((((UmqSocket *)socket_ptr.Get())->AddQbuf(buf[i]) != 0))) {
             UBS_VLOG_DEBUG("async_epoll add qbuf for socket fd: %d failed.\n", socket_fd);
             continue;
         }
+        auto enqueue_end = ubsocket_get_timeNs_compile();
         TRACE_ADD_EPOLL_FULL(trace, CORE_EPOLL_ENQUEUE, socket_ptr->raw_socket_, buf_pro->imm.user_data,
                                buf[i]->data_size, count, enqueue_start, enqueue_end);
         TRACE_TRY_SWAP_EPOLL(trace);
