@@ -109,14 +109,18 @@ ALWAYS_INLINE int UmqShareJfrEpollRunnerOps::ProcessShareJfrEvent(const struct e
     static thread_local std::unique_ptr<FlashDynamicBitSet> event_reach_sockets;
     static thread_local std::unique_ptr<FlashDynamicBitSet> event_reach_epoll_fds;
     if (UNLIKELY(event_reach_sockets.get() == nullptr)) {
-        event_reach_sockets.reset(new (std::nothrow) FlashDynamicBitSet(ArraySet<Socket>::GetInstance().Capacity()));
+        FlashDynamicBitSet* bit_set = nullptr;
+        socket_fd_bit_set.Pop(bit_set);
+        event_reach_sockets.reset(bit_set);
         if (UNLIKELY(event_reach_sockets.get() == nullptr)) {
             UBS_VLOG_ERR("allocate memory for FlashDynamicBitSet failed.\n");
             return -1;
         }
     }
     if (UNLIKELY(event_reach_epoll_fds.get() == nullptr)) {
-        event_reach_epoll_fds.reset(new (std::nothrow) FlashDynamicBitSet(ArraySet<Socket>::GetInstance().Capacity()));
+        FlashDynamicBitSet* bit_set = nullptr;
+        socket_fd_bit_set.Pop(bit_set);
+        event_reach_epoll_fds.reset(bit_set);
         if (UNLIKELY(event_reach_epoll_fds.get() == nullptr)) {
             UBS_VLOG_ERR("allocate memory for FlashDynamicBitSet failed.\n");
             return -1;

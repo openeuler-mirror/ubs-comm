@@ -12,6 +12,7 @@
 #define UBS_COMM_UMQ_SHARE_JFR_EPOLL_RUNNER_OPS_H
 
 #include "common/ubsocket_flash_dynamic_bitset.h"
+#include "common/ubsocket_spsc_ring_queue.h"
 #include "core/ubsocket_event_epoll.h"
 #include "core/ubsocket_socket.h"
 #include "umq_types.h"
@@ -24,7 +25,7 @@ namespace ubs {
 namespace umq {
 
 constexpr uint32_t TRACED_SOCKET_FDS_RESERVE_SIZE = 1024;
-
+constexpr uint32_t SOCKED_BIT_SET_INIT_SIZE = 4;
 struct UmqPollTraceTime {
     uint64_t umq_poll_start_timestamp_;
     uint64_t umq_poll_end_timestamp_;
@@ -49,6 +50,9 @@ public:
         // for avoid expand memory
         traced_socket_fds_.reserve(TRACED_SOCKET_FDS_RESERVE_SIZE);
         traced_socket_fd_trace_map_.reserve(MAX_EPOLL_WAIT_COUNT);
+        for (int i = 0; i < SOCKED_BIT_SET_INIT_SIZE; ++i) {
+            socket_fd_bit_set.Push(new (std::nothrow) FlashDynamicBitSet(ArraySet<Socket>::GetInstance().Capacity()));
+        }
     }
     ~UmqShareJfrEpollRunnerOps()
     {
@@ -91,6 +95,7 @@ private:
     UmqPollTraceTime traceTime_{};
     std::unordered_set<int> traced_socket_fds_{};
     std::unordered_map<int, SplitTrace *> traced_socket_fd_trace_map_{};
+    SPSCRingQueue<FlashDynamicBitSet*> socket_fd_bit_set{SOCKED_BIT_SET_INIT_SIZE};
 };
 
 } // namespace umq
