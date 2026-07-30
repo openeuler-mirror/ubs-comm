@@ -20,67 +20,145 @@
 
 namespace ock {
 namespace ubs {
-// ======================== 基础方法 ========================
+
 int Acceptor::Accept(const SocketPtr &sock, struct sockaddr *address, socklen_t *address_len)
 {
-    int fd = -1;
-    // 1. 异步accept模式下，从ready_queue中取fd
-    if (GlobalSetting::AsyncAcceptorEnabled() && TryPopAsyncReadyFd(fd, address, address_len)) {
+    // 根据全局配置分发到 同步 / 异步 逻辑
+    if (GlobalSetting::AsyncAcceptorEnabled()) {
+        return AcceptAsync(sock, address, address_len);
+    } else {
+        return AcceptSync(sock, address, address_len);
+    }
+}
+
+int Acceptor::AcceptSync(const SocketPtr &sock, struct sockaddr *address, socklen_t *address_len)
+{
+    struct sockaddr addr_tmp;
+    socklen_t len_tmp = sizeof(addr_tmp);
+    int fd = LibcApi::accept(raw_fd_, &addr_tmp, &len_tmp);
+    if (fd < 0) {
+        HandleAcceptError(sock, fd);
         return fd;
     }
-    // 2. 同步accept模式下，TCP 建链，返回fd
+
+    if (address != nullptr) {
+        *address = addr_tmp;
+        *address_len = len_tmp;
+    }
+    ProcessAcceptedFd(fd, &addr_tmp);
+
+    // 如果不是 UBS 连接（TFO等），作为普通 TCP 直接返回
+    if (!SocketConnHelper::IsUbsConnection(fd) || sock->State() == SOCK_STAT_RAW_ESTABLISHED) {
+        return fd;
+    }
+
+    std::string peerIp = ExtractAndTracePeerIp(fd, &addr_tmp);
+    ProcessUBConnection(fd, peerIp);
+    return fd;
+}
+
+int Acceptor::AcceptAsync(const SocketPtr &sock, struct sockaddr *address, socklen_t *address_len)
+{
+    // 懒初始化：启动 ExecutorService + 初始化 wakeup_event_
+    InitWakeupEvent();
+
     struct sockaddr addr_tmp;
-    socklen_t len_tmp = sizeof(addr_tmp); // 初始化 addrlen
-    fd = LibcApi::accept(raw_fd_, &addr_tmp, &len_tmp);
-    if (fd >= 0) {
-        // 前置判断，如果不是TFO连接，作为普通TCP连接处理
+    socklen_t len_tmp = sizeof(addr_tmp);
+    uint32_t accepted_count = 0;
+    // 无论 ready_queue 有没有数据，只要来了 Accept 调用，就先去内核把全新的 TCP 连接全部 accept 出来抛给线程池！
+    while (true) {
+        len_tmp = sizeof(addr_tmp);
+        int fd = LibcApi::accept(raw_fd_, &addr_tmp, &len_tmp);
+
+        if (fd < 0) {
+            // EAGAIN / EWOULDBLOCK 表示内核全连接队列已空，正常退出循环
+            if (errno == EAGAIN || errno == EWOULDBLOCK) {
+                break;
+            }
+            // 其他异常错误（如 EMFILE/ECONNABORTED 等）：
+            // 如果连第一个 fd 都没 accept 成功，直接返回错误 fd 供上层处理；否则退出循环处理已提取的连接
+            if (accepted_count == 0) {
+                HandleAcceptError(sock, fd);
+                return fd;
+            }
+            break;
+        }
+
+        accepted_count++;
+        ProcessAcceptedFd(fd, &addr_tmp);
+
+        // 非 UBS 特殊连接，直接入队准备返回，无需异步协商
         if (!SocketConnHelper::IsUbsConnection(fd)) {
+            ubSocket_async_accept_info.ready_queue.push(std::make_tuple(fd, addr_tmp, len_tmp));
+            continue;
+        }
+
+        std::string peerIp = ExtractAndTracePeerIp(fd, &addr_tmp);
+
+        UBS_VLOG_DEBUG("async accept execute. fd:%d", fd);
+        ubSocket_async_accept_info.asyncTaskNum.fetch_add(1U);
+        bool exec_ret = ExecutorService::GetExecutorService()->Execute([this, fd, addr_tmp, len_tmp, peerIp]() {
+            UBS_VLOG_DEBUG("async accept start. fd:%d\n", fd);
+            ProcessUBConnection(fd, peerIp);
+            {
+                 Locker sLock(ubSocket_async_accept_info.lock);
+                 ubSocket_async_accept_info.ready_queue.push(std::make_tuple(fd, addr_tmp, len_tmp));
+             }
+
+            // 触发 eventfd 唤醒主 epoll 线程读取 ready_queue
+            wakeup_event_.WakeUpReadyEventFd(raw_fd_);
+            ubSocket_async_accept_info.asyncTaskNum.fetch_sub(1U);
+            UBS_VLOG_DEBUG("async accept success. fd:%d\n", fd);
+        });
+
+        if (!exec_ret) {
+            ubSocket_async_accept_info.asyncTaskNum.fetch_sub(1U);
+            // 线程池满/提交失败，退化为同步处理，防止连接饥饿
+            UBS_VLOG_DEBUG("submit async accept task failed, fallback sync. fd:%d\n", fd);
+            ProcessUBConnection(fd, peerIp);
             return fd;
         }
+    }
+
+    // 抽干内核队列后，统一从 ready_queue 中尝试弹出 1 个 FD 返回给上层
+    int ready_fd = -1;
+    if (TryPopAsyncReadyFd(ready_fd, address, address_len)) {
+        UBS_VLOG_DEBUG("[Debug]: Accept Async fd count: %u, currently pop fd: %d\n", accepted_count, ready_fd);
+        return ready_fd;
+    }
+    UBS_VLOG_DEBUG("[Debug]: Accept Async fd count: %u, return EAGAIN\n", accepted_count);
+    // 如果内核被抽干了，且当前 ready_queue 也是空的（说明所有连接都在线程池异步处理中），
+    // 设置 EAGAIN 返回 -1，告知上层等待下一次 eventfd 唤醒
+    errno = EAGAIN;
+    return -1;
+}
+
+void Acceptor::ProcessAcceptedFd(int fd, struct sockaddr *addr_tmp)
+{
+    if (SocketConnHelper::IsUbsConnection(fd)) {
         int tcpNoDelayRet = SocketConnHelper::SetTcpNoDelay(fd);
         if (tcpNoDelayRet != 0) {
             UBS_VLOG_WARN("Set TCP_NODELAY failed, fd %d, ret %d, errno %d\n", fd, tcpNoDelayRet, errno);
         }
     }
-    std::string peerIp;
-    if (fd >= 0 && address != nullptr) {
-        *address = addr_tmp;
-        *address_len = len_tmp;
-        // 使用提取的接口获取IP地址
-        peerIp = SocketConnHelper::ExtractIpFromSockAddr(address);
-        SocketPtr sock_obj = ArraySet<Socket>::GetInstance().GetItem(fd);
-        if (sock_obj != nullptr) {
-            auto sockBase = RefConvert<Socket, SocketBase>(sock_obj);
-            sockBase->acceptor_->acceptor_ops_->conn_info.peer_ip = peerIp;
-            sockBase->acceptor_->acceptor_ops_->conn_info.peer_fd = fd;
-            sockBase->acceptor_->acceptor_ops_->conn_info.create_time = std::chrono::system_clock::now();
-        }
+
+    SocketPtr sock_obj = ArraySet<Socket>::GetInstance().GetItem(fd);
+    if (sock_obj != nullptr) {
+        auto sockBase = RefConvert<Socket, SocketBase>(sock_obj);
+        sockBase->acceptor_->acceptor_ops_->conn_info.peer_ip = SocketConnHelper::ExtractIpFromSockAddr(addr_tmp);
+        sockBase->acceptor_->acceptor_ops_->conn_info.peer_fd = fd;
+        sockBase->acceptor_->acceptor_ops_->conn_info.create_time = std::chrono::system_clock::now();
     }
-    if (sock->State() == SOCK_STAT_RAW_ESTABLISHED) {
-        return fd;
-    }
-    if (fd < 0) {
-        /*
-         * 1. 若全连接队列不为空：
-         * a. 正常情况下，返回非负整数的fd，tcp连接已完成，则执行DoAccept，且需要等待ub连接完成再返回，
-         * b. 异常情况下，比如内存不足、文件描述符达到系统上限、客户端异常中止连接等，保持原错误码直接返回上层，由上层应用决定后续动作
-         * 2. 若全连接队列为空：
-         * a. fd为非阻塞，则返回-1，errno为EAGAIN/EWOULDBLOCK，保持原错误码直接返回上层
-         * b. fd为阻塞，则等待直到有连接完成或者触发异常，比如被信号中断，返回-1，errno为EINTR，保持原错误码直接返回上层
-         */
-        if ((errno != EAGAIN) && (errno != EWOULDBLOCK)) { // nonblocking
-            UBS_VLOG_ERR("accept() failed, Peer IP:%s, fd: %d, ret: %d, errno: %d, errmsg: %s\n", GetPeerIp().c_str(),
-                         sock->raw_socket_, fd, errno, Func::Error2Str(errno));
-            return fd;
-        }
-        UBS_VLOG_DEBUG("tcp accept need try again, fd: %d, %d, %s\n", sock->raw_socket_, errno, Func::Error2Str(errno));
-        return fd;
-    }
+}
+
+std::string Acceptor::ExtractAndTracePeerIp(int fd, struct sockaddr *addr_tmp)
+{
+    std::string peerIp = SocketConnHelper::ExtractIpFromSockAddr(addr_tmp);
     UBS_VLOG_DEBUG("tcp accept ip %s port %d fd: %d\n", peerIp.c_str(),
-                   SocketConnHelper::ExtractPortFromSockAddr(address), fd);
+                   SocketConnHelper::ExtractPortFromSockAddr(addr_tmp), fd);
+
 #ifdef UBS_SPLIT_TRACE_ENABLED_COMPILE
     if (GlobalSetting::UBS_SPLIT_TRACE_ENABLED) {
-        // 多打一和多打多的trace需要关联socket之间的关系
         struct sockaddr_storage local_addr;
         socklen_t local_addr_len = sizeof(local_addr);
         if (getsockname(fd, (struct sockaddr *)&local_addr, &local_addr_len) == 0) {
@@ -88,45 +166,28 @@ int Acceptor::Accept(const SocketPtr &sock, struct sockaddr *address, socklen_t 
             int local_port = SocketConnHelper::ExtractPortFromSockAddr((struct sockaddr *)&local_addr);
 
             UBS_VLOG_INFO("tcp accept local ip %s port %d, peer ip %s port %d, fd: %d\n", local_ip.c_str(), local_port,
-                          peerIp.c_str(), SocketConnHelper::ExtractPortFromSockAddr(address), fd);
+                          peerIp.c_str(), SocketConnHelper::ExtractPortFromSockAddr(addr_tmp), fd);
         }
     }
 #endif
-    // 异步/同步
-    if (GlobalSetting::AsyncAcceptorEnabled()) {
-        // 懒初始化：启动 ExecutorService + 初始化 wakeup_event_
-        InitWakeupEvent();
-        UBS_VLOG_DEBUG("async accept execute. fd:%d", fd);
-        auto exec_ret = ExecutorService::GetExecutorService()->Execute([this, fd, addr_tmp, len_tmp]() {
-            UBS_VLOG_DEBUG("async accept start. fd:%d\n", fd);
-            std::string ip = SocketConnHelper::ExtractIpFromSockAddr(&addr_tmp);
-            ProcessUBConnection(fd, ip);
-            {
-                Locker sLock(ubSocket_async_accept_info.lock);
-                ubSocket_async_accept_info.ready_queue.push(std::make_tuple(fd, addr_tmp, len_tmp));
-            }
-            // 直接调用 WakeUpReadyEventFd() 写 eventfd，触发 epoll_wait 返回
-            wakeup_event_.WakeUpReadyEventFd(raw_fd_);
-            ubSocket_async_accept_info.asyncTaskNum.fetch_sub(1U);
-            UBS_VLOG_DEBUG("async accept success. fd:%d\n", fd);
-        });
-        UBS_VLOG_DEBUG("Execute end. exec_ret:%d\n", exec_ret);
-        if (exec_ret == true) {
-            ubSocket_async_accept_info.asyncTaskNum.fetch_add(1U);
-        } else {
-            UBS_VLOG_DEBUG("submit async accept task failed, use sync accept. fd:%d\n", fd);
-            ProcessUBConnection(fd, peerIp);
-            return fd;
-        }
+    return peerIp;
+}
 
-        errno = EAGAIN;
-        return -1;
+void Acceptor::HandleAcceptError(const SocketPtr &sock, int fd)
+{
+    /*
+     * 1. 若全连接队列不为空：
+     * a. 正常情况下，返回非负整数的fd，tcp连接已完成，则执行DoAccept，且需要等待ub连接完成再返回，
+     * b. 异常情况下，比如内存不足、文件描述符达到系统上限、客户端异常中止连接等，保持原错误码直接返回上层，由上层应用决定后续动作
+     * 2. 若全连接队列为空：
+     * a. fd为非阻塞，则返回-1，errno为EAGAIN/EWOULDBLOCK，保持原错误码直接返回上层
+     * b. fd为阻塞，则等待直到有连接完成或者触发异常，比如被信号中断，返回-1，errno为EINTR，保持原错误码直接返回上层
+     */
+    if ((errno != EAGAIN) && (errno != EWOULDBLOCK)) {
+        UBS_VLOG_ERR("accept() failed, Peer IP:%s, fd: %d, ret: %d, errno: %d, errmsg: %s\n", GetPeerIp().c_str(),
+                     sock->raw_socket_, fd, errno, Func::Error2Str(errno));
     } else {
-        if (peerIp.length() == 0) {
-            peerIp = SocketConnHelper::ExtractIpFromSockAddr(&addr_tmp);
-        }
-        ProcessUBConnection(fd, peerIp);
-        return fd;
+        UBS_VLOG_DEBUG("tcp accept need try again, fd: %d, %d, %s\n", sock->raw_socket_, errno, Func::Error2Str(errno));
     }
 }
 
