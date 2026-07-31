@@ -184,6 +184,7 @@ Result UmqBackend::Init() noexcept
 
 void UmqBackend::UmqCleanup() noexcept
 {
+    DestroyShareMainUmq();
     UmqApi::umq_uninit();
     UMQ_INITED = false;
 
@@ -191,6 +192,23 @@ void UmqBackend::UmqCleanup() noexcept
         UmqApi::umq_stats_perf_stop();
         UmqApi::umq_stats_tp_perf_stop(UmqSetting::UMQ_TRANS_MODE);
     }
+}
+
+void UmqBackend::DestroyShareMainUmq()
+{
+    UmqTransportPool::Instance().Clean();
+
+    std::vector<uint64_t> main_umq_handles = UmqEidTable::Instance().GetAllUmqHandles();
+    for (uint64_t handle : main_umq_handles) {
+        if (handle != UMQ_INVALID_HANDLE) {
+            int ret = UmqApi::umq_destroy(handle);
+            if (ret != UMQ_SUCCESS) {
+                UBS_VLOG_ERR("umq_destroy() failed for main umq: %llu, ret: %d\n",
+                             static_cast<unsigned long long>(handle), ret);
+            }
+        }
+    }
+    UmqEidTable::Instance().Clean();
 }
 
 void UmqBackend::UnInit() noexcept
@@ -203,13 +221,7 @@ void UmqBackend::UnInit() noexcept
         return;
     }
 
-    UmqApi::umq_uninit();
-    UMQ_INITED = false;
-
-    if (GlobalSetting::UBS_PROF_ENABLE) {
-        UmqApi::umq_stats_perf_stop();
-        UmqApi::umq_stats_tp_perf_stop(UmqSetting::UMQ_TRANS_MODE);
-    }
+    UmqCleanup();
 
     UBS_VLOG_DEBUG("leave, inited = %d", UMQ_INITED);
 }
