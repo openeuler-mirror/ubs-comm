@@ -318,10 +318,7 @@ void Acceptor::InitWakeupEvent()
     static std::once_flag initFlag;
     std::call_once(initFlag, [this]() {
         // 1. 启动 ExecutorService 线程池
-        auto exec_service = ExecutorService::GetExecutorService();
-        if (!exec_service->Start()) {
-            UBS_VLOG_ERR("Failed to start ExecutorService for async accept");
-        }
+        // 线程池已前移到ubsocket.cpp 初始化阶段
 
         // 2. 初始化 wakeup_event_：获取 epoll_fd，注册 eventfd 进 epoll
         EpollMapper *mapper = GetSocketEpollMapper(raw_fd_);

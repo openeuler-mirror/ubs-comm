@@ -13,6 +13,7 @@
 #include "common/ubsocket_common_includes.h"
 #include "common/ubsocket_global_setting.h"
 #include "common/ubsocket_signal_handler.h"
+#include "common/ubsocket_thread_pool.h"
 #include "common/ubsocket_version.h"
 #include "core/ubsocket_event_epoll.h"
 #include "core/ubsocket_tx_cqe_poller.h"
@@ -150,6 +151,14 @@ UBS_API int ubsocket_init(u_init_options_t *options)
         return UBS_ERROR;
     }
     //#endif
+
+    // Init ubsocket async acceptor thread pool
+    if (GlobalSetting::AsyncAcceptorEnabled()) {
+        auto exec_service = ExecutorService::GetExecutorService();
+        if (!exec_service->Start()) {
+            UBS_VLOG_ERR("Failed to start ExecutorService for async accept");
+        }
+    }
 
     /* step6: register signal handler */
     std::signal(SIGUSR2, ubsocket_handle_signal);
