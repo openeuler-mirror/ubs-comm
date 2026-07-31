@@ -72,8 +72,6 @@ private:
     void BuildNegotiateRsp(NegotiateRsp &rsp);
 
     umq_topo_type_t topo_type_;
-    umq_route_t conn_route_;
-    std::vector<umq_route_t> back_routes_; // 一主三备：备路组，最多3条
 
     // degrade & retry
     bool degradable_ = false;

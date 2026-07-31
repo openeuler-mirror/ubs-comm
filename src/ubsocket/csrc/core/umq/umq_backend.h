@@ -24,6 +24,12 @@ class UmqBackend {
 public:
     static Result Init() noexcept;
     static void UnInit() noexcept;
+    static std::vector<umq_port_id_t> GetUsedPorts() {
+        return used_ports_;
+    }
+    static umq_topo_type_t GetTopoType() {
+        return topo_type_;
+    }
 
 private:
     static Result AddUbDev(umq_trans_info_t &trans_info);
@@ -38,6 +44,8 @@ private:
 private:
     static std::mutex UMQ_MUTEX;
     static bool UMQ_INITED;
+    static std::vector<umq_port_id_t> used_ports_;
+    static umq_topo_type_t topo_type_;
 };
 
 class UmqZeroCopyAllocator : public UbsZeroCopyAllocator {
