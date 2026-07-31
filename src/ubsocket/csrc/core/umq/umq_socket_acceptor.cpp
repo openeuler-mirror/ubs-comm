@@ -14,6 +14,7 @@
 #include "common/ubsocket_port_cooldown.h"
 #include "common/ubsocket_version.h"
 #include "core/umq/umq_eid_table.h"
+#include "core/umq/umq_backend.h"
 #include "umq_conn_helper.h"
 #include "umq_errno_converter.h"
 
@@ -88,20 +89,7 @@ Result UmqAcceptorOps::CreateSocketResources(SocketPtr socketPtr)
             case UBHandshakeState::kSTART: {
                 ackRet = CheckRouteDevAddForAccept(umq_conn_info_.conn_eid, umq_sk);
 
-                std::vector<umq_port_id_t> used_port_vector;
-                if (topo_type_ == UMQ_TOPO_TYPE_CLOS && UmqSetting::UMQ_IS_BONDING) {
-                    // 构造 used_ports：主路 + 所有备路端口
-                    used_port_vector.push_back(conn_route_.src_port);
-                    for (const auto &br : back_routes_) {
-                        used_port_vector.push_back(br.src_port);
-                    }
-                    UBS_VLOG_DEBUG("Acceptor CreateSocketResources: used_ports num=%zu (1 main + %zu backup)\n",
-                                   used_port_vector.size(), back_routes_.size());
-                } else if (topo_type_ == UMQ_TOPO_TYPE_FULLMESH_1D && UmqSetting::UMQ_IS_BONDING) {
-                    used_port_vector = {conn_route_.src_port};
-                } else {
-                    used_port_vector = {};
-                }
+                std::vector<umq_port_id_t> used_port_vector = UmqBackend::GetUsedPorts();
 
                 umq_used_ports_t used_ports = {.port = used_port_vector.data(),
                                                .num = static_cast<uint8_t>(used_port_vector.size())};
@@ -339,39 +327,12 @@ Result UmqAcceptorOps::DoUbAcceptRetry(SocketPtr socketPtr, Result &ack_ret, Res
         return UBS_OK;
     }
 
-    // 如果为 BONDING_ROUTE 策略，则接下来尝试这条路径
-    umq_conn_info_.conn_eid = other_route_message_.other_route.dst_eid;
-    umq_conn_info_.peer_eid = other_route_message_.other_route.src_eid;
-    if (umqSocket->CheckDevAdd(umq_conn_info_.conn_eid) != 0) {
-        UBS_VLOG_ERR("Failed to add dev in retry accept,Peer eid:" EID_FMT ",Peer IP:%s, fd: %d\n",
-                     EID_ARGS(umq_conn_info_.peer_eid), umq_conn_info_.peer_ip.c_str(), fd);
-        ack_ret = UBS_UB_DEV_ERROR | UBS_DEGRADABLE_MASK;
-    } else {
-        ack_ret = UBS_OK;
-    }
+    std::vector<umq_port_id_t> used_port_vector = UmqBackend::GetUsedPorts();
 
-    std::vector<umq_port_id_t> used_port_vector;
-    if (topo_type_ == UMQ_TOPO_TYPE_CLOS && UmqSetting::UMQ_IS_BONDING) {
-        used_port_vector = {other_route_message_.other_route.src_port, other_route_message_.other_back_route.src_port};
-    } else if (topo_type_ == UMQ_TOPO_TYPE_FULLMESH_1D && UmqSetting::UMQ_IS_BONDING) {
-        used_port_vector = {other_route_message_.other_route.src_port};
-    } else {
-        used_port_vector = {};
-    }
     umq_used_ports_t used_ports = {.port = used_port_vector.data(),
                                    .num = static_cast<uint8_t>(used_port_vector.size())};
-    UBS_VLOG_DEBUG("DoAccept down to back, main route is: src_port(chip_id=%u, die_id=%u, port_idx=%u)\n",
-                   other_route_message_.other_route.src_port.bs.chip_id,
-                   other_route_message_.other_route.src_port.bs.die_id,
-                   other_route_message_.other_route.src_port.bs.port_idx);
 
-    UBS_VLOG_DEBUG("DoAccept down to back, back route is: src_port(chip_id=%u, die_id=%u, port_idx=%u)\n",
-                   other_route_message_.other_back_route.src_port.bs.chip_id,
-                   other_route_message_.other_back_route.src_port.bs.die_id,
-                   other_route_message_.other_back_route.src_port.bs.port_idx);
-
-    // 保留在 CheckDevAdd 阶段时的错误
-    ack_ret = ack_ret | DoUbAccept(socketPtr, used_ports);
+    ack_ret = DoUbAccept(socketPtr, used_ports);
     if (IsDegradable(ack_ret) && !GlobalSetting::UBS_ENABLE_DEGRADE) {
         ack_ret = ack_ret - UBS_DEGRADABLE_MASK;
     }
@@ -397,7 +358,10 @@ Result UmqAcceptorOps::DoUbAcceptRetry(SocketPtr socketPtr, Result &ack_ret, Res
         return UBS_TCP_EXCHANGE;
     }
 
-    degradable_ = IsDegradable(ack_ret);
+    // 保留 kSTART 阶段的 degradable_ 标志：路由逻辑移除后无备路可选，重试使用同一路由。
+    // 若重试在 CreateLocalUmq/控制信令交换等环节失败（非可降级错误码），不应丢失初始尝试
+    // 的可降级判定，否则会导致故障降级 TCP 失效。
+    degradable_ = degradable_ || IsDegradable(ack_ret);
     if (IsOk(ack_ret) && IsOk(peer_ret)) {
         retry_state_ = UBHandshakeState::kOK;
     } else if (degradable_) {
@@ -554,51 +518,10 @@ Result UmqAcceptorOps::AcceptNegotiate(SocketPtr socketPtr)
         return UBS_OK;
     }
 
-    NegotiateRoute negoRoute;
-    if (SocketConnHelper::RecvLengthPrefixed(fd, &negoRoute, sizeof(negoRoute), CONTROL_PLANE_TIMEOUT_MS) < 0) {
-        UBS_VLOG_ERR("Failed to receive negotiate route in accept, Peer IP:%s, fd: %d\n", conn_info.peer_ip.c_str(),
-                     fd);
-        return UBS_ERROR;
-    }
-    conn_route_ = negoRoute.master_route;
-    // 视角翻转：client 发来的 master_route 是 client 视角，server 需要把 src/dst 互换
-    // client 视角的 src_port = server 视角的 dst_port
-    // client 视角的 dst_port = server 视角的 src_port
-    {
-        umq_route_t swapped = conn_route_;
-        conn_route_.src_port = swapped.dst_port;
-        conn_route_.dst_port = swapped.src_port;
-        conn_route_.src_eid = swapped.dst_eid;
-        conn_route_.dst_eid = swapped.src_eid;
-    }
-    // 适配一主三备：从 back_routes[] 数组读取所有备路
-    back_routes_.clear();
-    for (uint32_t i = 0; i < negoRoute.back_route_num; ++i) {
-        // 备路组同样需要视角翻转
-        umq_route_t br = negoRoute.back_routes[i];
-        umq_route_t br_swapped;
-        br_swapped.src_port = br.dst_port;
-        br_swapped.dst_port = br.src_port;
-        br_swapped.src_eid = br.dst_eid;
-        br_swapped.dst_eid = br.src_eid;
-        back_routes_.push_back(br_swapped);
-    }
-    topo_type_ = negoRoute.topo_type;
-
-    // 日志：打印接收到的 NegotiateRoute 内容，验证一主三备
-    UBS_VLOG_DEBUG("AcceptNegotiate: received back_route_num=%u\n", negoRoute.back_route_num);
-    UBS_VLOG_DEBUG("  master_route: src_port(chip=%u,die=%u,port=%u) dst_port(chip=%u,die=%u,port=%u)\n",
-                   conn_route_.src_port.bs.chip_id, conn_route_.src_port.bs.die_id, conn_route_.src_port.bs.port_idx,
-                   conn_route_.dst_port.bs.chip_id, conn_route_.dst_port.bs.die_id, conn_route_.dst_port.bs.port_idx);
-    for (size_t i = 0; i < back_routes_.size(); ++i) {
-        UBS_VLOG_DEBUG("  back_routes_[%zu]: src_port(chip=%u,die=%u,port=%u) dst_port(chip=%u,die=%u,port=%u)\n", i,
-                       back_routes_[i].src_port.bs.chip_id, back_routes_[i].src_port.bs.die_id,
-                       back_routes_[i].src_port.bs.port_idx, back_routes_[i].dst_port.bs.chip_id,
-                       back_routes_[i].dst_port.bs.die_id, back_routes_[i].dst_port.bs.port_idx);
-    }
-
-    umq_conn_info_.conn_eid = conn_route_.src_eid;
-    umq_conn_info_.peer_eid = conn_route_.dst_eid;
+    // 使用umq_backend缓存的used_ports，取消Recv Negotiate环节
+    // 复用bonding eid
+    umq_conn_info_.conn_eid = UmqSetting::UMQ_LOCAL_EID;
+    umq_conn_info_.peer_eid = req.local_eid;
     umq_conn_info_.peer_bonding_eid = req.local_eid;
     umq_conn_info_.bonding_eid = UmqSetting::UMQ_LOCAL_EID;
     return rsp.ret_code == 0 ? 0 : -1;

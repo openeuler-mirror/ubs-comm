@@ -28,6 +28,8 @@ namespace ubs {
 namespace umq {
 std::mutex UmqBackend::UMQ_MUTEX;
 bool UmqBackend::UMQ_INITED = false;
+std::vector<umq_port_id_t> UmqBackend::used_ports_ = {};
+umq_topo_type_t UmqBackend::topo_type_ = UMQ_TOPO_TYPE_CLOS;
 
 Result UmqBackend::Init() noexcept
 {
@@ -377,6 +379,7 @@ uint64_t UmqBackend::CreateShareMainUmq(umq_eid_t &local_eid)
             UBS_VLOG_ERR("Failed to get urma route info.\n");
             return UMQ_INVALID_HANDLE;
         }
+        topo_type_ = route_list.topo_type;
         uint32_t targetChipId = UINT32_MAX;
         std::set<uint32_t> unique_chip_ids;
         for (uint32_t i = 0; i < route_list.route_num; ++i) {
@@ -433,6 +436,7 @@ uint64_t UmqBackend::CreateShareMainUmq(umq_eid_t &local_eid)
                            used_ports[i].bs.chip_id, used_ports[i].bs.die_id, used_ports[i].bs.port_idx,
                            (unsigned long)used_ports[i].value);
         }
+        used_ports_.assign(used_ports.begin(), used_ports.end());
         share_main_umq_cfg.used_ports = {.port = used_ports.data(), .num = static_cast<uint8_t>(used_ports.size())};
     }
 

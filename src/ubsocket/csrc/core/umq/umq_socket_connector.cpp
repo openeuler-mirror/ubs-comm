@@ -19,6 +19,7 @@
 #include "common/ubsocket_scope_exit.h"
 #include "common/ubsocket_version.h"
 #include "core/umq/umq_eid_table.h"
+#include "core/umq/umq_backend.h"
 #include "umq/include/umq/umq_dfx_types.h"
 #include "umq_conn_helper.h"
 #include "umq_errno_converter.h"
@@ -194,8 +195,6 @@ Result UmqConnectorOps::CreateSocketResources(const SocketPtr &sock)
     degradable_ = false;
     retry_state_ = UBHandshakeState::kSTART;
     other_route_message_ = {};
-    other_conn_route = {};
-    other_back_conn_route = {};
 
     auto umq_socket = RefConvert<Socket, UmqSocket>(sock);
     while (!ok) {
@@ -208,19 +207,7 @@ Result UmqConnectorOps::CreateSocketResources(const SocketPtr &sock)
                 // 作为客户端，它的 Degradable 属性对于是否降级不生效. Degradable 仅当角色为服务端时生效
                 ack_ret = CheckRouteDevAddForConnect(umq_conn_info_.conn_eid, umq_socket);
 
-                std::vector<umq_port_id_t> used_port_vector;
-                if (topo_type_ == UMQ_TOPO_TYPE_CLOS && UmqSetting::UMQ_IS_BONDING) {
-                    used_port_vector.push_back(conn_route_.src_port);
-                    for (const auto &br : back_routes_) {
-                        used_port_vector.push_back(br.src_port);
-                    }
-                    UBS_VLOG_DEBUG("CreateSocketResources: used_ports num=%zu (1 main + %zu backup)\n",
-                                   used_port_vector.size(), back_routes_.size());
-                } else if (topo_type_ == UMQ_TOPO_TYPE_FULLMESH_1D && UmqSetting::UMQ_IS_BONDING) {
-                    used_port_vector = {conn_route_.src_port};
-                } else {
-                    used_port_vector = {};
-                }
+                std::vector<umq_port_id_t> used_port_vector = UmqBackend::GetUsedPorts();
 
                 umq_used_ports_t used_ports = {.port = used_port_vector.data(),
                                                .num = static_cast<uint8_t>(used_port_vector.size())};
@@ -466,92 +453,14 @@ Result UmqConnectorOps::ConnectNegotiate(const UmqSocketPtr &umq_socket)
     }
     PrintSocketsInfo();
 
-    // BONDING_BACKUP 或者 BONDING_ROUTE 策略都依赖 bonding 设备选路。只不过前者需要 ubsocket 来显式提供主
-    // port、备 port. 而后者是直接通过选出的设备通信.
-    // 此处 local_eid, peer_eid 保证必定是 bonding 设备的 eid.
-    if (DoRoute(&local_eid, &peer_eid) != 0) {
-        UBS_VLOG_ERR("Failed to get route list in connect, fd: %d\n", raw_fd_);
-        return UBS_ERROR;
-    }
-
-    // 日志：打印即将发送的 NegotiateRoute 内容
-    UBS_VLOG_DEBUG("Send NegotiateRoute: topo_type=%u, back_route_num=%zu\n", topo_type_, back_routes_.size());
-    UBS_VLOG_DEBUG("  master_route: src_port(chip=%u,die=%u,port=%u) dst_port(chip=%u,die=%u,port=%u)\n",
-                   conn_route_.src_port.bs.chip_id, conn_route_.src_port.bs.die_id, conn_route_.src_port.bs.port_idx,
-                   conn_route_.dst_port.bs.chip_id, conn_route_.dst_port.bs.die_id, conn_route_.dst_port.bs.port_idx);
-    for (size_t i = 0; i < back_routes_.size(); ++i) {
-        UBS_VLOG_DEBUG("  back_routes[%zu]: src_port(chip=%u,die=%u,port=%u) dst_port(chip=%u,die=%u,port=%u)\n", i,
-                       back_routes_[i].src_port.bs.chip_id, back_routes_[i].src_port.bs.die_id,
-                       back_routes_[i].src_port.bs.port_idx, back_routes_[i].dst_port.bs.chip_id,
-                       back_routes_[i].dst_port.bs.die_id, back_routes_[i].dst_port.bs.port_idx);
-    }
-
-    NegotiateRoute negoRoute(topo_type_, conn_route_, back_routes_);
-    if (SocketConnHelper::SendLengthPrefixed(raw_fd_, &negoRoute, sizeof(negoRoute), CONTROL_PLANE_TIMEOUT_MS) < 0) {
-        UBS_VLOG_ERR("Failed to send negotiate route info in connect, fd: %d\n", raw_fd_);
-        return UBS_ERROR;
-    }
-
-    umq_conn_info_.conn_eid = conn_route_.src_eid;
-    umq_conn_info_.peer_eid = conn_route_.dst_eid;
+    // 使用umq_backend缓存的used_ports，取消DoRoute与Send Negotiate环节
+    // 复用bonding eid
+    topo_type_ = UmqBackend::GetTopoType();
+    umq_conn_info_.conn_eid = local_eid;
+    umq_conn_info_.peer_eid = peer_eid;
     umq_conn_info_.peer_bonding_eid = peer_eid;
     umq_conn_info_.bonding_eid = local_eid;
 
-    return UBS_OK;
-}
-
-Result UmqConnectorOps::DoRoute(const umq_eid_t *src_eid, const umq_eid_t *dst_eid)
-{
-    umq_route_list_t filtered_list = {};
-    if (GetDevRouteList(src_eid, dst_eid, filtered_list) != 0) {
-        UBS_VLOG_ERR("Failed to get dev route list\n");
-        return UBS_ERROR;
-    }
-    topo_type_ = filtered_list.topo_type;
-    UBS_VLOG_DEBUG("Topo type's value is: %d\n", topo_type_);
-    if (topo_type_ == UMQ_TOPO_TYPE_FULLMESH_1D) {
-        if (GetConnEid(filtered_list, dst_eid) != 0) {
-            UBS_VLOG_ERR("Failed to get connect eid\n");
-            return UBS_ERROR;
-        }
-        // 电组网无备路，清空以防 CLOS→FULLMESH 切换时残留
-        back_routes_.clear();
-    } else {                                       //光组网
-        std::vector<umq_route_t> main_routes;      //亲和组
-        std::vector<umq_route_t> back_routes;      //不亲和组
-        umq_route_t conn_main_route;               //主路
-        std::vector<umq_route_t> conn_back_routes; //备路组（最多3条）
-
-        int getAffinityRes = GetCpuAffinityUmqRoute(filtered_list, main_routes, back_routes);
-        if (getAffinityRes != 0) {
-            UBS_VLOG_ERR("Failed to get cpu affinity umq route\n");
-            conn_route_ = umq_route_t{};
-            back_routes_.clear();
-            return UBS_ERROR;
-        }
-        // 在客户端侧把不亲数组存起来（用于降级，不消耗）
-        non_aff_route_list_ = back_routes;
-
-        // 一主三备：合并亲和组和不亲和组，统一RR轮询（不区分亲和/不亲和）
-        std::vector<umq_route_t> all_routes = main_routes;
-        all_routes.insert(all_routes.end(), back_routes.begin(), back_routes.end());
-
-        // 日志：打印所有路由大小
-        UBS_VLOG_DEBUG("DoRoute(CLOS): main_routes.size()=%zu, back_routes.size()=%zu, all_routes.size()=%zu\n",
-                       main_routes.size(), back_routes.size(), all_routes.size());
-        uint32_t main_route_size = all_routes.size();
-        if (UmqSetting::UMQ_DEV_SCHEDULE_POLICY != dev_schedule_policy::ROUND_ROBIN) {
-            main_route_size = main_routes.size();
-        }
-        RRChooseMainRoute(all_routes, main_route_size, dst_eid, conn_main_route, conn_back_routes);
-        conn_route_ = conn_main_route;
-
-        // 备路组：直接使用RR选择的备路（已包含亲和+不亲和的统一排序）
-        back_routes_.clear();
-        for (const auto &br : conn_back_routes) {
-            back_routes_.push_back(br);
-        }
-    }
     return UBS_OK;
 }
 
@@ -685,7 +594,6 @@ Result UmqConnectorOps::DoUbConnectRetry(SocketPtr socket_ptr, Result &ack_ret, 
 {
     auto umq_socket = RefConvert<Socket, UmqSocket>(socket_ptr);
     // ub降级后检查other链路时，是否检查成功的ret值
-    int checkOtherRet = 0;
     if (UmqSetting::UMQ_DEV_SCHEDULE_POLICY == dev_schedule_policy::CPU_AFFINITY) {
         UBS_VLOG_ERR("CPU_AFFINITY:%d failed, connect no need to retry,Peer eid:" EID_FMT ",Peer IP:%s, fd: %d\n",
                      static_cast<int>(UmqSetting::UMQ_DEV_SCHEDULE_POLICY), EID_ARGS(umq_conn_info_.peer_eid),
@@ -701,43 +609,15 @@ Result UmqConnectorOps::DoUbConnectRetry(SocketPtr socket_ptr, Result &ack_ret, 
     umq_socket->UnbindAndFlushRemoteUmq(socket_ptr.Get());
     umq_socket->DestroyLocalUmq();
 
-    if (topo_type_ == UMQ_TOPO_TYPE_CLOS) {
-        checkOtherRet = CheckOtherRouteForClos(umq_socket);
-    } else {
-        checkOtherRet = CheckOtherRoute(umq_socket);
-    }
-
-    if (checkOtherRet != 0) {
-        UBS_VLOG_ERR("Failed to get other route in retry,Peer eid:" EID_FMT ",Peer IP:%s, fd: %d\n",
-                     EID_ARGS(umq_conn_info_.peer_eid), umq_conn_info_.peer_ip.c_str(), raw_fd_);
-        retry_state_ = UBHandshakeState::kRETRY_FAILED_CHECK_OTHER_ROUTE;
-        return UBS_OK;
-    }
-
     other_route_message_.ub_handshake_state = UBHandshakeState::kRETRY;
-    other_route_message_.other_route = other_conn_route;
-    other_route_message_.other_back_route = other_back_conn_route;
     if (SocketConnHelper::SendLengthPrefixed(raw_fd_, &other_route_message_, sizeof(other_route_message_),
                                              CONTROL_PLANE_TIMEOUT_MS) < 0) {
         return UBS_TCP_EXCHANGE;
     }
 
-    std::vector<umq_port_id_t> used_port_vector;
-    if (topo_type_ == UMQ_TOPO_TYPE_CLOS && UmqSetting::UMQ_IS_BONDING) {
-        used_port_vector = {other_conn_route.src_port, other_back_conn_route.src_port};
-    } else if (topo_type_ == UMQ_TOPO_TYPE_FULLMESH_1D && UmqSetting::UMQ_IS_BONDING) {
-        used_port_vector = {other_conn_route.src_port};
-    } else {
-        used_port_vector = {};
-    }
+    std::vector<umq_port_id_t> used_port_vector = UmqBackend::GetUsedPorts();
     umq_used_ports_t used_ports = {.port = used_port_vector.data(),
                                    .num = static_cast<uint8_t>(used_port_vector.size())};
-    UBS_VLOG_DEBUG("DoConnect down to back, main route is: src_port(chip_id=%u, die_id=%u, port_idx=%u)\n",
-                   other_conn_route.src_port.bs.chip_id, other_conn_route.src_port.bs.die_id,
-                   other_conn_route.src_port.bs.port_idx);
-    UBS_VLOG_DEBUG("DoConnect down to back, back route is: src_port(chip_id=%u, die_id=%u, port_idx=%u)\n",
-                   other_back_conn_route.src_port.bs.chip_id, other_back_conn_route.src_port.bs.die_id,
-                   other_back_conn_route.src_port.bs.port_idx);
     ack_ret = DoUbConnect(umq_socket, used_ports);
     if (!IsOk(ack_ret)) {
         UBS_VLOG_ERR("Failed to finish ub bind in retry connect, Peer eid:" EID_FMT ", Peer IP:%s, fd: %d\n",
@@ -759,62 +639,16 @@ Result UmqConnectorOps::DoUbConnectRetry(SocketPtr socket_ptr, Result &ack_ret, 
         return UBS_TCP_EXCHANGE;
     }
 
-    degradable_ = IsDegradable(peer_ret);
+    // 保留 kSTART 阶段的 degradable_ 标志：路由逻辑移除后无备路可选，重试使用同一路由。
+    // 若重试在 CreateLocalUmq/控制信令交换等环节失败（非可降级错误码），不应丢失初始尝试
+    // 的可降级判定，否则会导致故障降级 TCP 失效。
+    degradable_ = degradable_ || IsDegradable(peer_ret);
     if (IsOk(ack_ret) && IsOk(peer_ret)) {
         retry_state_ = UBHandshakeState::kOK;
     } else if (degradable_) {
         retry_state_ = UBHandshakeState::kDEGRADE;
     } else {
         retry_state_ = UBHandshakeState::kFAILED;
-    }
-    return UBS_OK;
-}
-
-/**
- * @brief Get device route list via umq_get_route_list with cache support
- */
-Result UmqConnectorOps::GetDevRouteList(const umq_eid_t *src_eid, const umq_eid_t *dst_eid,
-                                        umq_route_list_t &filtered_list)
-{
-    if (RouteListRegistry::Instance().GetRouteList(*dst_eid, filtered_list)) {
-        if (filtered_list.route_num > 0) {
-            return UBS_OK;
-        }
-    }
-    if (UmqConnHelper::GetRouteList(filtered_list, *src_eid, *dst_eid) != UBS_OK) {
-        UBS_VLOG_ERR("Failed to get urma route info.\n");
-        return UBS_ERROR;
-    }
-
-    RouteListRegistry::Instance().RegisterOrReplaceRouteList(*dst_eid, filtered_list);
-    return UBS_OK;
-}
-
-Result UmqConnectorOps::GetConnEid(umq_route_list_t &route_list, const umq_eid_t *dst_eid)
-{
-    if (!use_round_robin_) {
-        UBS_VLOG_DEBUG("use_round_robin is false\n");
-        std::set<uint32_t> unique_chip_ids;
-        for (uint32_t i = 0; i < route_list.route_num; ++i) {
-            unique_chip_ids.insert(route_list.routes[i].src_port.bs.chip_id);
-        }
-        std::vector<uint32_t> chipId_list(unique_chip_ids.begin(), unique_chip_ids.end());
-        uint32_t targetChipId =
-            GetTargetChipId(UmqSetting::UMQ_ALL_SOCKET_IDS, chipId_list, UmqSetting::UMQ_PROCESS_SOCKET_ID);
-        if (targetChipId == UINT32_MAX) {
-            return GetRoundRobinConnEid(route_list, dst_eid);
-        }
-        // 查找匹配的eid对
-        for (uint32_t i = 0; i < route_list.route_num; ++i) {
-            if (targetChipId == route_list.routes[i].src_port.bs.chip_id) {
-                conn_route_ = route_list.routes[i];
-                return UBS_OK;
-            }
-        }
-        UBS_VLOG_ERR("Failed to find umq dev\n");
-        return UBS_ERROR;
-    } else {
-        return GetRoundRobinConnEid(route_list, dst_eid);
     }
     return UBS_OK;
 }
@@ -835,165 +669,6 @@ uint32_t UmqConnectorOps::GetTargetChipId(const std::vector<uint32_t> &socket_id
     return chip_id_list[index];
 }
 
-// Round_Robin
-Result UmqConnectorOps::GetRoundRobinConnEid(umq_route_list_t &route_list, const umq_eid_t *dst_eid)
-{
-    // 获取起始索引
-    uint32_t startIndex = 0;
-    GetBondingEidMapIndex(*dst_eid, startIndex);
-
-    // 确保索引在有效范围内
-    startIndex = startIndex % route_list.route_num;
-
-    // 从起始索引开始轮询查找
-    bool found = false;
-    for (uint32_t offset = 0; offset < route_list.route_num; ++offset) {
-        uint32_t current_index = (startIndex + offset) % route_list.route_num;
-        conn_route_ = route_list.routes[current_index];
-        found = true;
-        startIndex = (current_index + 1) % route_list.route_num; // 更新下次起始位置
-        break;
-    }
-
-    // 更新下一个轮询位置
-    EidRegistry::Instance().RegisterOrReplaceEidIndex(*dst_eid, startIndex);
-
-    if (!found) {
-        UBS_VLOG_ERR("Failed to find umq dev\n");
-        return UBS_ERROR;
-    }
-
-    return UBS_OK;
-}
-
-void UmqConnectorOps::GetBondingEidMapIndex(const umq_eid_t &dst_eid, uint32_t &index)
-{
-    if (!EidRegistry::Instance().IsRegisteredEidIndex(dst_eid)) {
-        EidRegistry::Instance().RegisterOrReplaceEidIndex(dst_eid, index);
-    }
-
-    EidRegistry::Instance().GetEidIndex(dst_eid, index);
-}
-
-// CLOS组网 通过亲和性选择 Client端调用
-// affine_routes: 输出，亲和组路由（本端和对端均为同芯片）
-// non_aff_routes: 输出，非亲和组路由（跨芯片）
-Result UmqConnectorOps::GetCpuAffinityUmqRoute(umq_route_list_t &route_list, std::vector<umq_route_t> &affine_routes,
-                                               std::vector<umq_route_t> &non_aff_routes)
-{
-    affine_routes.clear();
-    non_aff_routes.clear();
-    uint32_t process_chip_Id = 0; //本段芯片id
-    uint32_t peer_chip_id = 0;    //对端芯片id
-
-    // 本端
-    std::set<uint32_t> process_chip_ids; //本段芯片数组
-    for (uint32_t i = 0; i < route_list.route_num; ++i) {
-        process_chip_ids.insert(route_list.routes[i].src_port.bs.chip_id);
-    }
-    std::vector<uint32_t> process_chip_id_list(process_chip_ids.begin(), process_chip_ids.end());
-    process_chip_Id = GetTargetChipId(UmqSetting::UMQ_ALL_SOCKET_IDS, process_chip_id_list,
-                                      UmqSetting::UMQ_PROCESS_SOCKET_ID); //得到本端芯片id
-    UBS_VLOG_DEBUG("process_chip_Id: %u\n", process_chip_Id);
-
-    // 对端
-    std::set<uint32_t> peer_chip_ids;
-    for (uint32_t i = 0; i < route_list.route_num; ++i) { //亲和
-        peer_chip_ids.insert(route_list.routes[i].dst_port.bs.chip_id);
-    }
-    std::vector<uint32_t> peer_chip_id_list(peer_chip_ids.begin(), peer_chip_ids.end());
-    peer_chip_id = GetTargetChipId(peer_all_socket_ids_, peer_chip_id_list, peer_socket_id_);
-    UBS_VLOG_DEBUG("peer_chip_id: %u\n", peer_chip_id);
-
-    for (uint32_t i = 0; i < route_list.route_num; ++i) {
-        if (route_list.routes[i].src_port.bs.chip_id == process_chip_Id &&
-            route_list.routes[i].dst_port.bs.chip_id == peer_chip_id) {
-            affine_routes.push_back(route_list.routes[i]);
-        }
-    }
-    for (uint32_t i = 0; i < route_list.route_num; ++i) {
-        if (route_list.routes[i].src_port.bs.chip_id != process_chip_Id &&
-            route_list.routes[i].dst_port.bs.chip_id != peer_chip_id) {
-            non_aff_routes.push_back(route_list.routes[i]);
-        }
-    }
-
-    if (!affine_routes.empty() && !non_aff_routes.empty()) {
-        UBS_VLOG_DEBUG("Find umq route successfully\n");
-        return UBS_OK;
-    }
-
-    UBS_VLOG_WARN("Default Route policy Not Applied, Finding Route Based on Process End Chip Id.\n");
-
-    // 主或备为空 回退到client端同chip_id
-    if (affine_routes.empty()) {
-        for (uint32_t i = 0; i < route_list.route_num; ++i) {
-            if (route_list.routes[i].src_port.bs.chip_id == process_chip_Id &&
-                route_list.routes[i].dst_port.bs.chip_id == process_chip_Id) {
-                affine_routes.push_back(route_list.routes[i]);
-            }
-        }
-    }
-
-    if (non_aff_routes.empty()) {
-        for (uint32_t i = 0; i < route_list.route_num; ++i) {
-            if (route_list.routes[i].src_port.bs.chip_id != process_chip_Id &&
-                route_list.routes[i].dst_port.bs.chip_id != process_chip_Id) {
-                non_aff_routes.push_back(route_list.routes[i]);
-            }
-        }
-    }
-
-    if (!affine_routes.empty() && !non_aff_routes.empty()) {
-        UBS_VLOG_DEBUG("Find umq route successfully\n");
-        return UBS_OK;
-    }
-
-    UBS_VLOG_ERR("Failed to find umq route\n");
-    return UBS_ERROR;
-}
-
-void UmqConnectorOps::RRChooseMainRoute(std::vector<umq_route_t> &all_routes, uint32_t main_route_size,
-                                        const umq_eid_t *dst_eid, umq_route_t &conn_main_route,
-                                        std::vector<umq_route_t> &conn_back_routes)
-{
-    uint32_t startIndex = 0;
-    if (UmqSetting::UMQ_RANDOM_ROUTE) {
-        std::minstd_rand gen(std::random_device{}());
-        std::uniform_int_distribution<int> dist(0, main_route_size - 1);
-        startIndex = dist(gen);
-    }
-    GetBondingEidMapIndex(*dst_eid, startIndex);
-
-    // 一主三备：确认测试环境亲和组大小
-    UBS_VLOG_DEBUG("RRChooseMainRoute: all_routes.size()=%zu, startIndex=%u\n", all_routes.size(), startIndex);
-
-    // 确保索引在有效范围内
-    startIndex = startIndex % all_routes.size();
-
-    // 从起始索引开始轮询查找
-    conn_main_route = all_routes[startIndex];
-
-    // 一主三备：从主路下一位开始，取最多3条作为备路（循环取）
-    conn_back_routes.clear();
-    uint32_t size = static_cast<uint32_t>(all_routes.size());
-    for (uint32_t i = 1; i <= NegotiateRoute::BACK_ROUTE_MAX_NUM && i < size; ++i) {
-        conn_back_routes.push_back(all_routes[(startIndex + i) % size]);
-    }
-
-    // 更新下一个轮询位置（存下一个索引，让RR真正前进）
-    uint32_t nextIndex = (startIndex + 1) % static_cast<uint32_t>(all_routes.size());
-    EidRegistry::Instance().RegisterOrReplaceEidIndex(*dst_eid, nextIndex);
-
-    UBS_VLOG_DEBUG("main route is: src_port(chip_id=%u, die_id=%u, port_idx=%u)\n", conn_main_route.src_port.bs.chip_id,
-                   conn_main_route.src_port.bs.die_id, conn_main_route.src_port.bs.port_idx);
-    for (size_t i = 0; i < conn_back_routes.size(); ++i) {
-        UBS_VLOG_DEBUG("back route[%zu]: src_port(chip_id=%u, die_id=%u, port_idx=%u)\n", i,
-                       conn_back_routes[i].src_port.bs.chip_id, conn_back_routes[i].src_port.bs.die_id,
-                       conn_back_routes[i].src_port.bs.port_idx);
-    }
-}
-
 Result UmqConnectorOps::CheckRouteDevAddForConnect(const umq_eid_t &conn_eid, const UmqSocketPtr &umq_socket)
 {
     // 使用 bonding 设备/裸设备连接，在初始化阶段已将其添加，无需再添加 ub dev.
@@ -1007,85 +682,6 @@ Result UmqConnectorOps::CheckRouteDevAddForConnect(const umq_eid_t &conn_eid, co
         UBS_VLOG_ERR("Failed to check main dev add in connect, target eid:" EID_FMT ", Peer IP:%s, fd: %d\n",
                      EID_ARGS(conn_eid), umq_conn_info_.peer_ip.c_str(), raw_fd_);
         return UBS_UMQ_ERROR;
-    }
-
-    return UBS_OK;
-}
-
-Result UmqConnectorOps::CheckOtherRoute(const UmqSocketPtr &umq_socket)
-{
-    // 当前处于重试阶段，由于裸设备不会重试，此处保证 peer_bonding_eid 必定有效.
-    if (!RouteListRegistry::Instance().IsRegisteredRouteList(umq_conn_info_.peer_bonding_eid)) {
-        UBS_VLOG_ERR("Failed to check other route to connect, Peer eid:" EID_FMT ", Peer IP:%s, fd: %d\n",
-                     EID_ARGS(umq_conn_info_.peer_eid), umq_conn_info_.peer_ip.c_str(), raw_fd_);
-        return UBS_CONN_ROUTE;
-    }
-
-    umq_route_list_t route_list = {};
-    if (!RouteListRegistry::Instance().GetRouteList(umq_conn_info_.peer_bonding_eid, route_list)) {
-        UBS_VLOG_ERR("Failed to get route list in map, Peer eid:" EID_FMT ", Peer IP:%s, fd: %d\n",
-                     EID_ARGS(umq_conn_info_.peer_eid), umq_conn_info_.peer_ip.c_str(), raw_fd_);
-        return UBS_CONN_ROUTE;
-    }
-
-    umq_route_list_t filtered_list = {};
-    uint32_t filter_mum = 0;
-    bool found = false;
-    for (uint32_t i = 0; i < route_list.route_num; ++i) {
-        if (route_list.routes[i].src_port.bs.chip_id != conn_route_.src_port.bs.chip_id) {
-            if (filter_mum == 0) {
-                other_conn_route = route_list.routes[i];
-                found = true;
-            }
-            filtered_list.routes[filter_mum++] = route_list.routes[i];
-        }
-    }
-
-    if (!found) {
-        UBS_VLOG_DEBUG("Failed to find other route in map\n");
-        return UBS_CONN_ROUTE;
-    }
-
-    filtered_list.route_num = filter_mum;
-    RouteListRegistry::Instance().RegisterOrReplaceRouteList(umq_conn_info_.peer_bonding_eid, filtered_list);
-
-    if (umq_socket->CheckDevAdd(other_conn_route.src_eid) != 0) {
-        UBS_VLOG_ERR("CheckDevAdd() failed in CheckOtherRoute, src eid:" EID_FMT ", ret: %d\n",
-                     EID_ARGS(other_conn_route.src_eid), UBS_CONN_ROUTE);
-        return UBS_CONN_ROUTE;
-    }
-
-    // 如果为 BONDING_ROUTE 策略，则接下来尝试这条路径
-    umq_conn_info_.conn_eid = other_conn_route.src_eid;
-    umq_conn_info_.peer_eid = other_conn_route.dst_eid;
-    return UBS_OK;
-}
-
-Result UmqConnectorOps::CheckOtherRouteForClos(const UmqSocketPtr &umq_socket)
-{
-    umq_route_t conn_main_route;
-    std::vector<umq_route_t> temp_back_routes;
-    // 从容灾备路池选路，适配 RRChooseMainRoute 新签名
-    RRChooseMainRoute(non_aff_route_list_, non_aff_route_list_.size(), &umq_conn_info_.peer_eid, conn_main_route,
-                      temp_back_routes);
-    other_conn_route = conn_main_route;
-    // 取第一条备路，兼容 OtherRouteMessage 的二字段结构
-    other_back_conn_route = temp_back_routes.empty() ? umq_route_t{} : temp_back_routes[0];
-
-    UBS_VLOG_DEBUG("other main route is: src_port(chip_id=%u, die_id=%u, port_idx=%u)\n",
-                   other_conn_route.src_port.bs.chip_id, other_conn_route.src_port.bs.die_id,
-                   other_conn_route.src_port.bs.port_idx);
-
-    UBS_VLOG_DEBUG("other back route is: src_port(chip_id=%u, die_id=%u, port_idx=%u)\n",
-                   other_back_conn_route.src_port.bs.chip_id, other_back_conn_route.src_port.bs.die_id,
-                   other_back_conn_route.src_port.bs.port_idx);
-
-    if (umq_socket->CheckDevAdd(other_conn_route.src_eid) != 0) {
-        return UBS_UB_DEV_ERROR;
-    }
-
-    if (umq_socket->CheckDevAdd(other_back_conn_route.src_eid) != 0) {
-        return UBS_UB_DEV_ERROR;
     }
 
     return UBS_OK;
