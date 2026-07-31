@@ -155,7 +155,8 @@ function run_ubsocket_ut_tests() {
         exit 1
     fi
 
-    if ctest --test-dir build --output-on-failure; then
+    if LD_LIBRARY_PATH="${ROOT_DIR}/src/hcom/umq/build/src:${ROOT_DIR}/src/hcom/umq/build/src/qbuf" \
+        ctest --test-dir build --output-on-failure; then
         echo "All ubsocket UT tests successfully."
         return 0
     else

@@ -101,9 +101,9 @@ int Acceptor::AcceptAsync(const SocketPtr &sock, struct sockaddr *address, sockl
             UBS_VLOG_DEBUG("async accept start. fd:%d\n", fd);
             ProcessUBConnection(fd, peerIp);
             {
-                 Locker sLock(ubSocket_async_accept_info.lock);
-                 ubSocket_async_accept_info.ready_queue.push(std::make_tuple(fd, addr_tmp, len_tmp));
-             }
+                Locker sLock(ubSocket_async_accept_info.lock);
+                ubSocket_async_accept_info.ready_queue.push(std::make_tuple(fd, addr_tmp, len_tmp));
+            }
 
             // 触发 eventfd 唤醒主 epoll 线程读取 ready_queue
             wakeup_event_.WakeUpReadyEventFd(raw_fd_);
