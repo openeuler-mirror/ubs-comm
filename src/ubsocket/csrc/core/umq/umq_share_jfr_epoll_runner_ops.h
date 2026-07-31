@@ -95,7 +95,7 @@ private:
     UmqPollTraceTime traceTime_{};
     std::unordered_set<int> traced_socket_fds_{};
     std::unordered_map<int, SplitTrace *> traced_socket_fd_trace_map_{};
-    SPSCRingQueue<FlashDynamicBitSet*> socket_fd_bit_set{SOCKED_BIT_SET_INIT_SIZE};
+    SPSCRingQueue<FlashDynamicBitSet *> socket_fd_bit_set{SOCKED_BIT_SET_INIT_SIZE};
 };
 
 } // namespace umq

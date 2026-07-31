@@ -109,7 +109,7 @@ ALWAYS_INLINE int UmqShareJfrEpollRunnerOps::ProcessShareJfrEvent(const struct e
     static thread_local std::unique_ptr<FlashDynamicBitSet> event_reach_sockets;
     static thread_local std::unique_ptr<FlashDynamicBitSet> event_reach_epoll_fds;
     if (UNLIKELY(event_reach_sockets.get() == nullptr)) {
-        FlashDynamicBitSet* bit_set = nullptr;
+        FlashDynamicBitSet *bit_set = nullptr;
         socket_fd_bit_set.Pop(bit_set);
         event_reach_sockets.reset(bit_set);
         if (UNLIKELY(event_reach_sockets.get() == nullptr)) {
@@ -118,7 +118,7 @@ ALWAYS_INLINE int UmqShareJfrEpollRunnerOps::ProcessShareJfrEvent(const struct e
         }
     }
     if (UNLIKELY(event_reach_epoll_fds.get() == nullptr)) {
-        FlashDynamicBitSet* bit_set = nullptr;
+        FlashDynamicBitSet *bit_set = nullptr;
         socket_fd_bit_set.Pop(bit_set);
         event_reach_epoll_fds.reset(bit_set);
         if (UNLIKELY(event_reach_epoll_fds.get() == nullptr)) {
@@ -252,11 +252,11 @@ void UmqShareJfrEpollRunnerOps::SiftSocketEventsWithUmqBuffers(umq_buf_t **buf, 
             if (traced_socket_fd_trace_map_.find(socket_ptr->raw_socket_) == traced_socket_fd_trace_map_.end()) {
                 traced_socket_fd_trace_map_[socket_ptr->raw_socket_] = trace;
                 TRACE_ADD_EPOLL_FULL(trace, CORE_EPOLL_POLL_RX, socket_ptr->raw_socket_, buf_pro->imm.user_data,
-                     buf[i]->data_size, count, traceTime_.umq_poll_start_timestamp_,
-                     traceTime_.umq_poll_end_timestamp_);
+                                     buf[i]->data_size, count, traceTime_.umq_poll_start_timestamp_,
+                                     traceTime_.umq_poll_end_timestamp_);
                 TRACE_ADD_EPOLL_FULL(trace, CORE_EPOLL_ALLOC_BUF, socket_ptr->raw_socket_, buf_pro->imm.user_data,
-                     buf[i]->data_size, count, traceTime_.umq_alloc_start_timestamp_,
-                     traceTime_.umq_alloc_end_timestamp_);
+                                     buf[i]->data_size, count, traceTime_.umq_alloc_start_timestamp_,
+                                     traceTime_.umq_alloc_end_timestamp_);
                 TRACE_ADD_EPOLL_FULL(trace, CORE_EPOLL_POST_RX, socket_ptr->raw_socket_, buf_pro->imm.user_data,
                                      buf[i]->data_size, count, traceTime_.umq_post_start_timestamp_,
                                      traceTime_.umq_post_end_timestamp_);
@@ -270,7 +270,7 @@ void UmqShareJfrEpollRunnerOps::SiftSocketEventsWithUmqBuffers(umq_buf_t **buf, 
         }
         auto enqueue_end = ubsocket_get_timeNs_compile();
         TRACE_ADD_EPOLL_FULL(trace, CORE_EPOLL_ENQUEUE, socket_ptr->raw_socket_, buf_pro->imm.user_data,
-                               buf[i]->data_size, count, enqueue_start, enqueue_end);
+                             buf[i]->data_size, count, enqueue_start, enqueue_end);
         TRACE_TRY_SWAP_EPOLL(trace);
         if (!socket_fds.Test(socket_fd)) {
             socket_fds.Set(socket_fd);
