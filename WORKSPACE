@@ -114,7 +114,10 @@ git_repository(
 	branch = "master",  # optional: pin to a specific branch
 	build_file = "//src/ubsocket/3rdparty/boundscheck:BUILD.bazel",
 )
-hcom_urma_repository( 
-    name = "urma", 
-    build_file = "//src/hcom/umq/third_party/urma:BUILD.bazel", 
+git_repository(
+    name = "urma",
+    build_file = "//src/hcom/umq/third_party/urma:BUILD.bazel",
+    commit = "59bafa25bd31f81a545a8ecc7b732104f835dd43",
+    remote = "https://gitcode.com/openeuler/umdk.git",
+    strip_prefix ="src/urma",
 )
