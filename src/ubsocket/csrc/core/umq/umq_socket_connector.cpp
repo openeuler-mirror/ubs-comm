@@ -71,6 +71,7 @@ Result UmqConnectorOps::ConnectViaTfo(const SocketPtr &sock, const struct sockad
         UBS_VLOG_ERR("TFO sendto[1] failed, ret: %zd, errno %d, err msg: %s\n", sendto_ret, errno,
                      Func::Error2Str(errno));
     }
+    int saved_sendto_errno = 0;
     if (!SocketConnHelper::IsUbsConnection(raw_fd_)) {
         UBS_VLOG_DEBUG("TFO Cookie not found or not used. Retrying for immediate SYN+Data.\n");
         const int tmp_fd = LibcApi::socket(AF_INET, SOCK_STREAM, 0);
@@ -89,7 +90,9 @@ Result UmqConnectorOps::ConnectViaTfo(const SocketPtr &sock, const struct sockad
         }
     } else {
         UBS_VLOG_DEBUG("TFO Cookie exists, continue...\n");
+        return UBS_OK;
     }
+    errno = saved_sendto_errno;
     return sendto_ret < 0 ? UBS_ERROR : UBS_OK;
 }
 
@@ -103,6 +106,14 @@ Result UmqConnectorOps::PrepareConnect(int new_fd, const struct sockaddr *addres
     } else if (handshake_mode == UBHandshakeMode::TFO) {
         ret = ConnectViaTfo(sock, address, address_len);
     } else {
+        if (address != nullptr) {
+            // 使用提取的接口获取IP地址
+            std::string peer_ip = SocketConnHelper::ExtractIpFromSockAddr(address);
+            umq_conn_info_.peer_ip = peer_ip;
+            // 对端fd就是accept返回的fd
+            umq_conn_info_.peer_fd = new_fd;
+            umq_conn_info_.create_time = std::chrono::system_clock::now();
+        }
         return LibcApi::connect(raw_fd_, address, address_len);
     }
 
