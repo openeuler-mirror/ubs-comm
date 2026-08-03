@@ -16,7 +16,7 @@
 
 namespace ock {
 namespace ubs {
-DataRx::DataRx(const SocketPtr &sock, DataRxOps *ops) : fd_(sock->raw_socket_), event_fd_(sock->event_fd_), rx_ops_(ops)
+DataRx::DataRx(const SocketPtr &sock, DataRxOps *ops) : fd_(sock->raw_socket_), rx_ops_(ops)
 {
     /* caller must make sure ops is not null */
 }

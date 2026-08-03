@@ -399,8 +399,8 @@ void UmqRxOps::FlushRx(Socket *sock, uint32_t timeout_ms)
         for (int i = 0; i < poll_cnt; i++) {
             if (buf[i]->status == UMQ_FAKE_BUF_FC_UPDATE) {
                 if (umq_socket->NotifyReadable() == -1) {
-                    UBS_VLOG_ERR("eventfd_write() failed, event fd: %d, errno: %d, errmsg: %s\n", umq_socket->event_fd_,
-                                 errno, Func::Error2Str(errno));
+                    UBS_VLOG_ERR("NotifyReadable() failed, raw sock fd: %d, errno: %d, errmsg: %s\n",
+                                 umq_socket->raw_socket_, errno, Func::Error2Str(errno));
                 }
             }
             PROF_START(UMQ_BUF_FREE);

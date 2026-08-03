@@ -84,7 +84,6 @@ public:
 
 private:
     int fd_ = -1;
-    int event_fd_ = -1;
     std::unique_ptr<DataTxOps> tx_ops_;
 };
 } // namespace ubs

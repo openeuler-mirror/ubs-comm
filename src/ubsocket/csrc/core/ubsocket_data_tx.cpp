@@ -14,7 +14,7 @@
 
 namespace ock {
 namespace ubs {
-DataTx::DataTx(const SocketPtr &sock, DataTxOps *ops) : fd_(sock->raw_socket_), event_fd_(sock->event_fd_), tx_ops_(ops)
+DataTx::DataTx(const SocketPtr &sock, DataTxOps *ops) : fd_(sock->raw_socket_), tx_ops_(ops)
 {
     /* caller must make sure ops is not null */
 }

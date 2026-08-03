@@ -48,7 +48,6 @@ protected:
 
 protected:
     int fd;
-    int event_fd;
 
     friend class Acceptor;
 };
