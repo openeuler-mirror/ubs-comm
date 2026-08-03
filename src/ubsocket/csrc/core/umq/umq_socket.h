@@ -225,7 +225,7 @@ private:
     u_mutex_t *mutex_;
     uint64_t share_umq_handle_ = UMQ_INVALID_HANDLE;
 
-    UmqBufferReceiveQueue *rxQueue = nullptr;
+    std::unique_ptr<UmqBufferReceiveQueue> rxQueue;
 
     std::atomic<JettyAllocState> jetty_alloc_state_{JettyAllocState::IDLE};
 

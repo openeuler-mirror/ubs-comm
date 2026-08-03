@@ -196,7 +196,8 @@ ALWAYS_INLINE void SocketBase::SetAddedEpollFd(EventPoll *fd, const epoll_data_t
 ALWAYS_INLINE int SocketBase::NotifyReadable(bool epollout)
 {
     if (added_epoll_fd_ == nullptr) {
-        return eventfd_write(event_fd_, 1);
+        UBS_VLOG_WARN("NotifyReadable: socket not registered to any epoll, notification dropped\n");
+        return -1;
     }
 
     if (epollout && !(GetEvents() & EPOLLOUT)) {
@@ -234,7 +235,8 @@ ALWAYS_INLINE int SocketBase::NotifyWritable()
 ALWAYS_INLINE int SocketBase::DoNotifyWritable()
 {
     if (added_epoll_fd_ == nullptr) {
-        return eventfd_write(event_fd_, 1);
+        UBS_VLOG_WARN("DoNotifyWritable: socket not registered to any epoll, notification dropped\n");
+        return -1;
     }
 
     auto *ep = static_cast<AsyncEventPoll *>(added_epoll_fd_);

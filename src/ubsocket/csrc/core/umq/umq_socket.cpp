@@ -37,10 +37,7 @@ void UmqSocket::UnInitialize() noexcept
     UnbindAndFlushRemoteUmq(this);
     DestroyLocalUmq();
 
-    if (rxQueue != nullptr) {
-        delete rxQueue;
-        rxQueue = nullptr;
-    }
+    rxQueue.reset();
 }
 
 Result UmqSocket::CreateLocalUmq(const umq_eid_t *conn_eid, umq_used_ports_t &used_ports, umq_topo_type_t &topo_type)
@@ -135,7 +132,9 @@ Result UmqSocket::CreateLocalUmq(const umq_eid_t *conn_eid, umq_used_ports_t &us
         return UBS_UMQ_CREATE | UBS_RETRYABLE_MASK | UBS_DEGRADABLE_MASK;
     }
     RegisterFcTxEvent();
-    rxQueue = new (std::nothrow) UmqBufferReceiveQueue();
+    // 防御 rxQueue 指针覆盖泄露(泄漏点 D):DoUbConnectRetry 二次 CreateLocalUmq 时,
+    // 旧 rxQueue 仍在(UnbindAndFlushRemoteUmq/DestroyLocalUmq 不删 rxQueue),此处先释放再 new
+    rxQueue.reset(new (std::nothrow) UmqBufferReceiveQueue());
     if (rxQueue == nullptr) {
         UBS_VLOG_ERR("Failed to init share jfr rx queue for fd: %d \n", raw_socket_);
         return UBS_INIT_SHARED_JFR_RX_QUEUE;
@@ -315,6 +314,10 @@ void UmqSocket::DestroyLocalUmq()
     if (umq_handle_ != UMQ_INVALID_HANDLE) {
         // 先从 TX poller 注销 FC TX 事件（标记 umq_handle 无效），防止 in-flight poll 与 umq_destroy 并发
         // 覆盖所有 3 个调用点: UnInitialize / DoUbAcceptRetry / DoUbConnectRetry
+        // bind 失败路径在此兜底
+        if (UmqSetting::UMQ_FLOW_CONTROL_ENABLE) {
+            UnregisterFcTxEvent();
+        }
         // need to flush
         int ret = UmqApi::umq_destroy(umq_handle_);
         if (ret != UMQ_SUCCESS) {
@@ -640,8 +643,7 @@ uint64_t UmqSocket::RegisterFcTxEvent()
         return UBS_ERROR;
     }
 
-    struct epoll_event umq_tx_event {
-    };
+    struct epoll_event umq_tx_event {};
     umq_tx_event.events = EPOLLIN | EPOLLET;
     umq_tx_event.data.u64 = reinterpret_cast<uintptr_t>(tx_epoll_event);
 

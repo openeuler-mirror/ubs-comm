@@ -76,7 +76,6 @@ private:
 
 private:
     int fd_ = -1;
-    int event_fd_ = -1;
     // TODO 初始化赋值
     uint64_t protocol_negotiation_ = 0;
     uint32_t protocol_negotiation_recv_size_ = 0;

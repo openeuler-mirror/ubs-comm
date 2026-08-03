@@ -255,32 +255,21 @@ Result Acceptor::DoAccept(int new_fd, const std::string &peerIp)
 {
     PROF_START(CORE_ACCEPT);
     Result ret = UBS_OK;
-    int event_fd = eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC);
-    if (event_fd < 0) {
-        UBS_VLOG_ERR("eventfd() failed, ret: %d, errno: %d, errmsg: %s\n", event_fd, errno, Func::Error2Str(errno));
-        PROF_END(CORE_ACCEPT, false);
-        return UBS_NEW_SOCKET_FD;
-    }
 
     // TODO；使用 Socket 工厂方法统一创建, create 增加三种create fd透传
     SocketPtr new_socket_obj;
     ret = SocketBase::Create(new_fd, SocketType::SOCK_TYPE_UMQ, new_socket_obj);
     if (ret != UBS_OK) {
-        LibcApi::close(event_fd);
         PROF_END(CORE_ACCEPT, false);
         return ret;
     }
-    new_socket_obj->event_fd_ = event_fd;
     auto newSocket = RefConvert<Socket, SocketBase>(new_socket_obj);
-    newSocket->acceptor_->acceptor_ops_->event_fd = event_fd;
     newSocket->acceptor_->acceptor_ops_->conn_info.peer_ip = peerIp;
     newSocket->acceptor_->acceptor_ops_->conn_info.peer_fd = new_fd;
     newSocket->acceptor_->acceptor_ops_->conn_info.type_fd = 0;
 
     ret = newSocket->acceptor_->acceptor_ops_->Negotiate(new_socket_obj);
     if (ret != UBS_OK) {
-        new_socket_obj->event_fd_ = -1;
-        LibcApi::close(event_fd);
         PROF_END(CORE_ACCEPT, false);
         return ret;
     }
@@ -288,8 +277,6 @@ Result Acceptor::DoAccept(int new_fd, const std::string &peerIp)
     ret = newSocket->acceptor_->acceptor_ops_->CreateSocketResources(new_socket_obj);
     if (ret != UBS_OK) {
         ArraySet<Socket>::GetInstance().OverrideItem(new_fd, nullptr);
-        new_socket_obj->event_fd_ = -1;
-        LibcApi::close(event_fd);
         PROF_END(CORE_ACCEPT, false);
         return ret;
     }
