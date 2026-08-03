@@ -1182,14 +1182,14 @@ uint32_t umq_ub_transport_pool_resource_create_impl(uint64_t umqh_tp, umq_tp_res
 {
     if (umqh_tp == UMQ_INVALID_HANDLE) {
         UMQ_VLOG_ERR(VLOG_UMQ, "umqh_tp is invalid\n");
-        errno = -UMQ_ERR_EINVAL;
+        errno = UMQ_ERR_EINVAL;
         return UINT32_MAX;
     }
     ub_queue_t *queue = (ub_queue_t *)(uintptr_t)umqh_tp;
     if (!is_umq_ub_main_queue(queue->create_flag) || !is_umq_ub_share_transport(queue->create_flag)) {
         UMQ_VLOG_ERR(VLOG_UMQ,
             "transport resources can be expanded only if both main umq and share transport are available\n");
-        errno = -UMQ_ERR_EINVAL;
+        errno = UMQ_ERR_EINVAL;
         return UINT32_MAX;
     }
 
@@ -1201,7 +1201,7 @@ uint32_t umq_ub_transport_pool_resource_create_impl(uint64_t umqh_tp, umq_tp_res
     if (offset >= jetty_node_list->list_len) {
         (void)util_mutex_unlock(jetty_node_list->lock);
         UMQ_VLOG_ERR(VLOG_UMQ, "node list is full, no more jetty nodes can be added\n");
-        errno = -UMQ_ERR_EINVAL;
+        errno = UMQ_ERR_EINVAL;
         return UINT32_MAX;
     }
     ret = umq_ub_create_jetty_node(queue, dev_ctx, option, &jetty_node_list->node_list[offset]);
@@ -2519,6 +2519,7 @@ static void umq_ub_unregister_seg_callback(uint8_t *ctx, uint16_t mempool_id)
 
 int umq_ub_dev_add_impl(umq_trans_info_t *info, umq_init_cfg_t *cfg)
 {
+    int ret = UMQ_FAIL;
     if (info == NULL || cfg == NULL) {
         UMQ_VLOG_ERR(VLOG_UMQ, "invalid parameter\n");
         return -UMQ_ERR_EINVAL;
@@ -2529,14 +2530,22 @@ int umq_ub_dev_add_impl(umq_trans_info_t *info, umq_init_cfg_t *cfg)
         return -UMQ_ERR_EINVAL;
     }
 
+    if (g_ub_ctx_count >= MAX_UMQ_TRANS_INFO_NUM) {
+        UMQ_VLOG_ERR(VLOG_UMQ, "ub ctx cnt exceeded the maximum limit %u\n", MAX_UMQ_TRANS_INFO_NUM);
+        return -UMQ_ERR_EINVAL;
+    }
+
+    (void)pthread_spin_init(&g_ub_ctx[g_ub_ctx_count].tseg_list_lock, PTHREAD_PROCESS_PRIVATE);
+
     // create ub ctx
     g_ub_ctx[g_ub_ctx_count].remote_imported_info = umq_ub_ctx_imported_info_create();
     if (g_ub_ctx[g_ub_ctx_count].remote_imported_info == NULL) {
         UMQ_VLOG_ERR(VLOG_UMQ, "imported info create failed\n");
-        return -UMQ_ERR_ENOMEM;
+        ret = -UMQ_ERR_ENOMEM;
+        goto LOCK_DESTROY;
     }
 
-    int ret = umq_find_ub_device(info, &g_ub_ctx[g_ub_ctx_count]);
+    ret = umq_find_ub_device(info, &g_ub_ctx[g_ub_ctx_count]);
     if (ret != UMQ_SUCCESS) {
         goto DELETE_IMPORT_INFO;
     }
@@ -2583,7 +2592,6 @@ int umq_ub_dev_add_impl(umq_trans_info_t *info, umq_init_cfg_t *cfg)
         }
     }
     g_ub_ctx[g_ub_ctx_count].ref_cnt = 1;
-    (void)pthread_spin_init(&g_ub_ctx[g_ub_ctx_count].tseg_list_lock, PTHREAD_PROCESS_PRIVATE);
 
     g_ub_ctx_count++;
 
@@ -2608,6 +2616,9 @@ DELETE_URMA_CTX:
 
 DELETE_IMPORT_INFO:
     (void)umq_ub_ctx_imported_info_destroy(&g_ub_ctx[g_ub_ctx_count]);
+
+LOCK_DESTROY:
+    (void)pthread_spin_destroy(&g_ub_ctx[g_ub_ctx_count].tseg_list_lock);
 
     return ret;
 }
