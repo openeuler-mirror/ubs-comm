@@ -11,8 +11,8 @@
 #ifndef UBS_COMM_UMQ_BUFFER_RECEIVE_QUEUE_H
 #define UBS_COMM_UMQ_BUFFER_RECEIVE_QUEUE_H
 
-#include "common/ubsocket_spsc_ring_queue.h"
 #include "core/umq/umq_bounded_seq.h"
+#include "core/umq/umq_intrusive_buf_queue.h"
 #include "core/umq/umq_setting.h"
 #include "csrc/common/ubsocket_fast_heap.h"
 
@@ -69,7 +69,12 @@ private:
     UmqBufferReceiveQueue::OpResult FlushOooQueueToReceiveQueueInternal();
 
 private:
-    SPSCRingQueue<umq_buf_t *> *receive_queue = nullptr;
+    /*
+     * 接收队列采用侵入式 SPSC 队列：每链路仅 O(1) 固定开销，排队元素存储在 qbuf 自身，
+     * 总内存受缓冲区数量约束，与链路数量无关（原 SPSCRingQueue 每链路预留
+     * next_pow2(1.2 * UBS_RX_DEPTH) * 8B ≈ 32KB，4 万链路即 1.2GB+）。
+     */
+    UmqIntrusiveBufQueue receive_queue_;
     FastHeap<umq_buf_t *, O3QueueComparator> *out_of_order_queue = nullptr;
 
     // 期望接收的序列号
@@ -89,6 +94,10 @@ private:
     uint64_t m_ooo_start_time_ns = 0;
 
     static constexpr double QUEUE_DEPTH_FACTOR = 1.2;
+    /* 乱序堆初始容量：按需增长至 rx_depth 上限，清空后回缩，内存随实际乱序缓冲区数量走 */
+    static constexpr uint32_t O3_QUEUE_INIT_DEPTH = 16;
+
+    static uint64_t ComputeQueueDepth();
 };
 
 } // namespace umq

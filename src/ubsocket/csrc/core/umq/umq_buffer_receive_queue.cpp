@@ -9,6 +9,7 @@
 * See the Mulan PSL v2 for more details.
 */
 #include "umq_buffer_receive_queue.h"
+#include <algorithm>
 #include <cmath>
 
 static ALWAYS_INLINE uint64_t GetCurrentTimeNs()
@@ -28,26 +29,32 @@ namespace ock {
 namespace ubs {
 namespace umq {
 
-UmqBufferReceiveQueue::UmqBufferReceiveQueue()
+uint64_t UmqBufferReceiveQueue::ComputeQueueDepth()
 {
     // rx_depth * 队列系数
     uint64_t queue_depth = static_cast<uint64_t>(std::ceil(GlobalSetting::UBS_RX_DEPTH * QUEUE_DEPTH_FACTOR));
-    queue_depth = (queue_depth <= 1) ? 1 : 1ULL << (64 - __builtin_clzll(queue_depth - 1));
-    receive_queue = new (std::nothrow) SPSCRingQueue<umq_buf_t *>(queue_depth);
-    if (receive_queue == nullptr) {
-        ClearAllocations();
-        return;
-    }
+    return (queue_depth <= 1) ? 1 : 1ULL << (64 - __builtin_clzll(queue_depth - 1));
+}
 
+UmqBufferReceiveQueue::UmqBufferReceiveQueue() : receive_queue_(ComputeQueueDepth())
+{
+    /*
+     * 接收队列为侵入式 SPSC 队列，构造不做任何容量预留（原实现在此处 new 一个
+     * next_pow2(1.2 * rx_depth) 深度的指针环，每链路固定消耗约 32KB）。
+     * queue_depth 仅作为 QUEUE_FULL 背压上限保留，与内存占用解耦。
+     */
     use_o3_ = (UmqSetting::UMQ_UB_TRANS_MODE == RM_CTP);
     if (use_o3_) {
+        uint64_t queue_depth = receive_queue_.Capacity();
         uint32_t o3_queue_depth = GlobalSetting::UBS_RX_DEPTH;
         if (o3_queue_depth > queue_depth) {
-            o3_queue_depth = queue_depth;
+            o3_queue_depth = static_cast<uint32_t>(queue_depth);
             UBS_VLOG_WARN("O3 queue depth exceeds shared jfr rx queue depth; use share jfr rx depth instead.\n");
         }
+        /* 乱序堆按需增长：初始仅 O3_QUEUE_INIT_DEPTH，上限仍为 o3_queue_depth */
+        uint32_t o3_init_depth = std::min(static_cast<uint32_t>(O3_QUEUE_INIT_DEPTH), o3_queue_depth);
         out_of_order_queue = new (std::nothrow)
-            FastHeap<umq_buf_t *, O3QueueComparator>(o3_queue_depth, o3_queue_depth);
+            FastHeap<umq_buf_t *, O3QueueComparator>(o3_init_depth, o3_queue_depth);
         if (out_of_order_queue == nullptr) {
             ClearAllocations();
             return;
@@ -68,9 +75,6 @@ void UmqBufferReceiveQueue::Shutdown()
 
 bool UmqBufferReceiveQueue::IsInitialized() const
 {
-    if (receive_queue == nullptr) {
-        return false;
-    }
     if (use_o3_ && out_of_order_queue == nullptr) {
         return false;
     }
@@ -89,7 +93,7 @@ UmqBufferReceiveQueue::OpResult UmqBufferReceiveQueue::Enqueue(umq_buf_t *buffer
         return OpResult::ERROR;
     }
     if (!use_o3_) {
-        if (!receive_queue->Push(buffer)) {
+        if (!receive_queue_.Push(buffer)) {
             UBS_VLOG_ERR("Receive queue is full (No buffer space available).\n");
             UmqApi::umq_buf_free(buffer);
             pending_error_ = OpResult::QUEUE_FULL;
@@ -118,10 +122,13 @@ UmqBufferReceiveQueue::OpResult UmqBufferReceiveQueue::DequeueBatch(umq_buf_t **
     }
 
     *dequeued_count = 0;
-    if (receive_queue->Empty()) {
+    if (receive_queue_.Empty()) {
         return OpResult::QUEUE_EMPTY;
     }
-    *dequeued_count = receive_queue->MultiPop(buffers, max_count);
+    *dequeued_count = static_cast<uint32_t>(receive_queue_.PopBatch(buffers, max_count));
+    if (*dequeued_count == 0) {
+        return OpResult::QUEUE_EMPTY;
+    }
     return OpResult::OK;
 }
 
@@ -130,10 +137,6 @@ void UmqBufferReceiveQueue::ClearAllocations()
     FlushReceiveQueueInternal();
     if (use_o3_) {
         FlushOooQueueInternal();
-    }
-    if (receive_queue) {
-        delete receive_queue;
-        receive_queue = nullptr;
     }
     if (out_of_order_queue) {
         delete out_of_order_queue;
@@ -147,7 +150,7 @@ UmqBufferReceiveQueue::OpResult UmqBufferReceiveQueue::EnqueueInOrder(umq_buf_t 
     uint32_t raw_sn = buf_pro->imm.user_data;
 
     if (buffer->status >= UMQ_FAKE_BUF_FC_UPDATE || raw_sn == UmqSetting::UMQ_PROBE_USER_DATA_ID) {
-        if (!receive_queue->Push(buffer)) {
+        if (!receive_queue_.Push(buffer)) {
             UBS_VLOG_ERR("Receive queue is full (No buffer space available).\n");
             UmqApi::umq_buf_free(buffer);
             pending_error_ = OpResult::QUEUE_FULL;
@@ -205,13 +208,12 @@ void UmqBufferReceiveQueue::FlushOooQueueInternal() const
 
 void UmqBufferReceiveQueue::FlushReceiveQueueInternal() const
 {
-    if (receive_queue == nullptr) {
-        return;
-    }
-    if (!receive_queue->Empty()) {
-        uint64_t count = receive_queue->Size();
-        std::vector<umq_buf_t *> buf_vec(count);
-        uint64_t pop_num = receive_queue->MultiPop(buf_vec.begin(), receive_queue->Size());
+    /* 析构/关闭路径，无并发访问；分批弹出并释放，避免一次性按队列长度分配临时数组 */
+    constexpr uint64_t FLUSH_BATCH = 64;
+    umq_buf_t *buf_vec[FLUSH_BATCH];
+    uint64_t pop_num;
+    auto &queue = const_cast<UmqIntrusiveBufQueue &>(receive_queue_);
+    while ((pop_num = queue.PopBatch(buf_vec, FLUSH_BATCH)) != 0) {
         for (uint64_t i = 0; i < pop_num; ++i) {
             UmqApi::umq_buf_free(buf_vec[i]);
         }
@@ -220,7 +222,7 @@ void UmqBufferReceiveQueue::FlushReceiveQueueInternal() const
 
 UmqBufferReceiveQueue::OpResult UmqBufferReceiveQueue::ProcessNormalInOrder(uint64_t now, umq_buf_t *buffer)
 {
-    if (!receive_queue->Push(buffer)) {
+    if (!receive_queue_.Push(buffer)) {
         UmqApi::umq_buf_free(buffer);
         pending_error_ = OpResult::QUEUE_FULL;
         return OpResult::QUEUE_FULL;
@@ -232,7 +234,7 @@ UmqBufferReceiveQueue::OpResult UmqBufferReceiveQueue::ProcessNormalInOrder(uint
 
         if (current_expect == top_buf_sn) {
             out_of_order_queue->Pop();
-            if (!receive_queue->Push(top_buf)) {
+            if (!receive_queue_.Push(top_buf)) {
                 UmqApi::umq_buf_free(top_buf);
                 pending_error_ = OpResult::QUEUE_FULL;
                 return OpResult::QUEUE_FULL;
@@ -247,7 +249,13 @@ UmqBufferReceiveQueue::OpResult UmqBufferReceiveQueue::ProcessNormalInOrder(uint
     }
 
     m_expect_sn = current_expect;
-    m_ooo_start_time_ns = out_of_order_queue->IsEmpty() ? 0 : now;
+    if (out_of_order_queue->IsEmpty()) {
+        m_ooo_start_time_ns = 0;
+        /* 乱序段结束，堆容量回缩到初始值，内存随实际乱序缓冲区数量走 */
+        out_of_order_queue->TryShrink();
+    } else {
+        m_ooo_start_time_ns = now;
+    }
     return OpResult::OK;
 }
 
@@ -282,7 +290,7 @@ UmqBufferReceiveQueue::OpResult UmqBufferReceiveQueue::FlushOooQueueToReceiveQue
             out_of_order_queue->Pop();
             continue;
         }
-        if (receive_queue->Push(top_buf)) {
+        if (receive_queue_.Push(top_buf)) {
             m_expect_sn = UmqSeqTraits::Add(GetSn(top_buf), 1);
             out_of_order_queue->Pop();
         } else {
@@ -295,17 +303,19 @@ UmqBufferReceiveQueue::OpResult UmqBufferReceiveQueue::FlushOooQueueToReceiveQue
                 }
             }
             m_ooo_start_time_ns = 0;
+            out_of_order_queue->TryShrink();
             pending_error_ = OpResult::QUEUE_FULL;
             return OpResult::QUEUE_FULL;
         }
     }
     m_ooo_start_time_ns = 0;
+    out_of_order_queue->TryShrink();
     return OpResult::OK;
 }
 
 bool UmqBufferReceiveQueue::Empty() const
 {
-    return receive_queue->Empty();
+    return receive_queue_.Empty();
 }
 
 } // namespace umq
