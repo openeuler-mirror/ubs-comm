@@ -233,7 +233,7 @@ static ALWAYS_INLINE urma_opcode_t transform_op_code(umq_opcode_t opcode)
 static ALWAYS_INLINE void umq_ub_tx_eagain_cnt(int ret, bool user_send_imm, ub_queue_t *queue, uint16_t eagain_wr_cnt,
                                                umq_buf_t *qbuf)
 {
-    if (ret != -UMQ_ERR_EAGAIN) {
+    if (ret != -UMQ_ERR_EAGAIN && ret != -UMQ_ERR_EFLOWCTL_EAGAIN) {
         return;
     }
 
@@ -965,9 +965,11 @@ static int umq_ub_process_fc_msg_with_retry(ub_queue_t *queue, umq_ub_imm_t *imm
         case -UMQ_ERR_EMLINK:
             retry_type = UMQ_UB_RETRY_TYPE_NO_JETTY;
             break;
-        case -UMQ_ERR_EAGAIN:
+        case -UMQ_ERR_EFLOWCTL_EAGAIN:
             retry_type = UMQ_UB_RETRY_TYPE_EAGAIN;
             break;
+        case -UMQ_ERR_EFLOWCTL_FATAL:
+            return umq_ub_fill_fc_buf(queue, buf, UMQ_FAKE_BUF_FC_ERR_FATAL);
         default:
             return umq_ub_fill_fc_buf(queue, buf, UMQ_FAKE_BUF_FC_ERR);
     }
@@ -1147,7 +1149,7 @@ static int umq_ub_fc_msg_retry_dequeue(ub_queue_t *queue, umq_ub_fc_msg_retry_li
             new_retry_type = UMQ_UB_RETRY_TYPE_NO_JETTY;
             want_list = &retry_list->no_jetty_list;
             break;
-        case -UMQ_ERR_EAGAIN:
+        case -UMQ_ERR_EFLOWCTL_EAGAIN:
             new_retry_type = UMQ_UB_RETRY_TYPE_EAGAIN;
             want_list = &retry_list->no_jetty_list;
             break;
@@ -1158,7 +1160,11 @@ static int umq_ub_fc_msg_retry_dequeue(ub_queue_t *queue, umq_ub_fc_msg_retry_li
             urpc_list_remove(&entry->node);
             urpc_list_push_back(&retry_list->free_list, &entry->node);
             umq_ub_put_real_queue(real_queue, entry->imm.flow_control.umq_id);
-            return umq_ub_fill_fc_buf(real_queue, buf, UMQ_FAKE_BUF_FC_ERR);
+            umq_buf_status_t status = UMQ_FAKE_BUF_FC_ERR;
+            if (ret == -UMQ_ERR_EFLOWCTL_FATAL) {
+                status = UMQ_FAKE_BUF_FC_ERR_FATAL;
+            }
+            return umq_ub_fill_fc_buf(real_queue, buf, status);
         }
     }
 
@@ -1894,10 +1900,14 @@ int umq_ub_poll_fc_tx(ub_queue_t *queue, umq_buf_t **buf, uint32_t buf_count, ui
             }
             UMQ_LIMIT_VLOG_ERR(VLOG_UMQ_URMA_CQE, "eid: " EID_FMT ", jetty_id: %u, urma_poll_jfc reports tx cr[%d] "
                 "status[%d] local_id[%u]\n", EID_ARGS(*eid), id, i, (int)cr[i].status, cr[i].local_id);
-            ret = -UMQ_ERR_EFLOWCTL;
+            bool is_fatal = (cr[i].status == URMA_CR_ACK_TIMEOUT_ERR ||
+                cr[i].status == URMA_CR_RNR_RETRY_CNT_EXC_ERR);
+            ret = is_fatal ? -UMQ_ERR_EFLOWCTL_FATAL : -UMQ_ERR_EFLOWCTL;
             umq_ub_fc_process_tx_error(queue, &obj);
+            umq_buf_status_t fc_err_status = is_fatal ?
+                    UMQ_FAKE_BUF_FC_ERR_FATAL : UMQ_FAKE_BUF_FC_ERR;
             if (buf != NULL && 
-                (fill_buf_cnt = (int32_t)umq_ub_fill_fc_buf(queue, &buf[qbuf_cnt], UMQ_FAKE_BUF_FC_ERR)) > 0) {
+                (fill_buf_cnt = (int32_t)umq_ub_fill_fc_buf(queue, &buf[qbuf_cnt], fc_err_status)) > 0) {
                 umq_buf_pro_t *buf_pro = (umq_buf_pro_t *)buf[qbuf_cnt]->qbuf_ext;
                 buf_pro->umq_ctx = obj.bs.umq_ctx;
                 qbuf_cnt += fill_buf_cnt;
@@ -2085,6 +2095,9 @@ static int umq_ub_poll_tx_round_robin(ub_queue_t *queue, umq_buf_t **buf, uint32
         current_idx = (uint32_t)urpc_bitmap_find_next_bit(jetty_node_list->bitmap,
             jetty_node_list->list_len, current_idx);
         if (current_idx >= jetty_node_list->list_len) {
+            if (wrapped) {
+                break;
+            }
             wrapped = true;
             current_idx = (uint32_t)urpc_bitmap_find_next_bit(jetty_node_list->bitmap, jetty_node_list->list_len, 0);
             if (current_idx >= jetty_node_list->list_len) {
@@ -2105,25 +2118,21 @@ static int umq_ub_poll_tx_round_robin(ub_queue_t *queue, umq_buf_t **buf, uint32
             continue;
         }
 
-        option->tp_handle_idx = current_idx;
         uint32_t remaining = buf_count - (uint32_t)qbuf_cnt;
+        option->tp_handle_idx = current_idx;
         uint32_t poll_batch = remaining > UMQ_BATCH_SIZE ? UMQ_BATCH_SIZE : remaining;
-        if ((uint32_t)qbuf_cnt >= buf_count) {
-            break;
-        }
         int result = umq_ub_poll_tx_single(queue, &buf[qbuf_cnt], poll_batch, option);
         if (result < 0) {
             current_idx++;
             continue;
         }
-        uint32_t next_idx = current_idx + 1;
-        if (next_idx >= jetty_node_list->list_len) {
-            next_idx = 0;
-        }
-        __atomic_store_n(&jetty_node_list->next_poll_idx, next_idx, __ATOMIC_RELEASE);
         qbuf_cnt += result;
         current_idx++;
     }
+    if (current_idx >= jetty_node_list->list_len) {
+        current_idx = 0;
+    }
+    __atomic_store_n(&jetty_node_list->next_poll_idx, current_idx, __ATOMIC_RELEASE);
     util_mutex_unlock(jetty_node_list->lock);
 
     return qbuf_cnt;
