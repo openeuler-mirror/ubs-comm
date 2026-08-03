@@ -72,7 +72,7 @@ int UmqRxOps::PollRx(const SocketPtr &sock)
             if (buf[i]->status >= UMQ_FAKE_BUF_FC_UPDATE) {
                 if (buf[i]->status == UMQ_FAKE_BUF_FC_UPDATE) {
                     // 对端的流控回复，已在共享 JFR 接收处 inline 处理
-                } else if (buf[i]->status == UMQ_FAKE_BUF_FC_ERR) {
+                } else if (buf[i]->status == UMQ_FAKE_BUF_FC_ERR || buf[i]->status == UMQ_FAKE_BUF_FC_ERR_FATAL) {
                     flow_control_failed_ = true;
                     HandleErrorRxCqe(buf[i]);
 
@@ -243,6 +243,10 @@ void UmqRxOps::HandleErrorRxCqe(umq_buf_t *buf)
 
         case UMQ_FAKE_BUF_FC_ERR:
             UBS_VLOG_ERR("[UMQ_CQE] cqe error: flow control failed\n");
+            break;
+
+        case UMQ_FAKE_BUF_FC_ERR_FATAL:
+            UBS_VLOG_ERR("[UMQ_CQE] cqe error: flow control fatal failed\n");
             break;
 
         case UMQ_BUF_UNSUPPORTED_OPCODE_ERR:

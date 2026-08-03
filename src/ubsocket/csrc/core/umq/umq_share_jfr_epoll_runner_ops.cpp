@@ -235,7 +235,7 @@ void UmqShareJfrEpollRunnerOps::SiftSocketEventsWithUmqBuffers(umq_buf_t **buf, 
         if (buf[i]->status == UMQ_FAKE_BUF_FC_UPDATE) {
             // 收到对端流控回复报文，此 socket 对象可写，唤醒写端
             sk_base->NotifyWritable();
-        } else if (buf[i]->status == UMQ_FAKE_BUF_FC_ERR) {
+        } else if (buf[i]->status == UMQ_FAKE_BUF_FC_ERR || buf[i]->status == UMQ_FAKE_BUF_FC_ERR_FATAL) {
             // 流控报文错误需要透传给具体 socket 对象，主动触发断链
         }
 
