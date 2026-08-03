@@ -78,6 +78,8 @@ Result UmqSocket::CreateLocalUmq(const umq_eid_t *conn_eid, umq_used_ports_t &us
     if (!UmqSetting::UMQ_DEV_IP.empty()) {
         // TODO: 待补充指定 ip 情况
         UBS_VLOG_ERR("Unsupported to set umq ip address\n");
+        errno = ENOTSUP;
+        return UBS_SET_DEV_INFO | UBS_DEGRADABLE_MASK;  // 让上层走降级
 #ifdef ENABLED
         if (context->IsDevIpv6()) {
             queue_cfg.dev_info.assign_mode = UMQ_DEV_ASSIGN_MODE_IPV6;
@@ -119,6 +121,7 @@ Result UmqSocket::CreateLocalUmq(const umq_eid_t *conn_eid, umq_used_ports_t &us
         if (UmqSetting::UMQ_IS_BONDING) {
             queue_cfg.dev_info.assign_mode = UMQ_DEV_ASSIGN_MODE_EID;
             queue_cfg.dev_info.eid.eid = *conn_eid;
+            local_eid = *conn_eid;
         }
     }
 
@@ -131,7 +134,12 @@ Result UmqSocket::CreateLocalUmq(const umq_eid_t *conn_eid, umq_used_ports_t &us
                      UmqErrnoConverter::GetErrorDescription(UmqOperation::CREATE, UMQ_FAIL), savedErrno);
         return UBS_UMQ_CREATE | UBS_RETRYABLE_MASK | UBS_DEGRADABLE_MASK;
     }
-    RegisterFcTxEvent();
+    Result fcRet = RegisterFcTxEvent();
+    if (fcRet != UBS_OK) {
+        UBS_VLOG_ERR("RegisterFcTxEvent() failed, ret: %llu, fd: %d\n",
+                     static_cast<unsigned long long>(fcRet), raw_socket_);
+        return UBS_ERROR | UBS_DEGRADABLE_MASK;
+    }
     // 防御 rxQueue 指针覆盖泄露(泄漏点 D):DoUbConnectRetry 二次 CreateLocalUmq 时,
     // 旧 rxQueue 仍在(UnbindAndFlushRemoteUmq/DestroyLocalUmq 不删 rxQueue),此处先释放再 new
     rxQueue.reset(new (std::nothrow) UmqBufferReceiveQueue());
@@ -480,8 +488,8 @@ Result UmqSocket::CheckDevAdd(const umq_eid_t &conn_eid)
     PROF_START(UMQ_DEV_ADD);
     int ret = UmqApi::umq_dev_add(&trans_info);
     if (ret != 0 && ret != -UMQ_ERR_EEXIST) {
-        PROF_END(UMQ_DEV_ADD, false);
         int savedErrno = errno;
+        PROF_END(UMQ_DEV_ADD, false);
         errno = UmqErrnoConverter::Convert(UmqOperation::ACCEPT, ret, savedErrno);
         UBS_VLOG_ERR("umq_dev_add() failed, ret: %d, mapped errno: %d(%s), original errno: %d\n", ret, errno,
                      UmqErrnoConverter::GetErrorDescription(UmqOperation::ACCEPT, ret), savedErrno);

@@ -496,13 +496,13 @@ Result UmqAcceptorOps::AcceptNegotiate(SocketPtr socketPtr)
             UBS_VLOG_ERR("Failed to send negotiate response in accept, fd: %d\n", fd);
             return UBS_ERROR;
         }
-    }
-
-    BuildNegotiateRsp(rsp);
-    // 4. 发送NegotiateRsp body — length-prefixed
-    if (SocketConnHelper::SendLengthPrefixed(fd, &rsp, sizeof(rsp), CONTROL_PLANE_TIMEOUT_MS) < 0) {
-        UBS_VLOG_ERR("Failed to send negotiate response in accept, fd: %d\n", fd);
-        return UBS_ERROR;
+    } else {
+        BuildNegotiateRsp(rsp);
+        // 4. 发送NegotiateRsp body — length-prefixed
+        if (SocketConnHelper::SendLengthPrefixed(fd, &rsp, sizeof(rsp), CONTROL_PLANE_TIMEOUT_MS) < 0) {
+            UBS_VLOG_ERR("Failed to send negotiate response in accept, fd: %d\n", fd);
+            return UBS_ERROR;
+        }
     }
 
     // 5. 存储版本信息
