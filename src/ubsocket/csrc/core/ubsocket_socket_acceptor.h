@@ -80,7 +80,7 @@ private:
     int AcceptSync(const SocketPtr &sock, struct sockaddr *address, socklen_t *address_len);
     int AcceptAsync(const SocketPtr &sock, struct sockaddr *address, socklen_t *address_len);
     void ProcessAcceptedFd(int fd, struct sockaddr *addr_tmp);
-    std::string ExtractAndTracePeerIp(int fd, struct sockaddr *addr_tmp);
+    void TracePeerIp(int fd, const std::string &peerIp, int peerPort);
     void HandleAcceptError(const SocketPtr &sock, int fd);
     bool TryPopAsyncReadyFd(int &fd, struct sockaddr *address, socklen_t *address_len);
     void ProcessUBConnection(int fd, const std::string &peerIp);

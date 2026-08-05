@@ -60,12 +60,6 @@ class Socket {
 public:
     Socket(int fd, SocketType type) : raw_socket_(fd), type_(type)
     {
-        if (!GlobalSetting::UBS_SPLIT_TRACE_ENABLED) {
-            return;
-        }
-        if ((GlobalSetting::UBS_SPLIT_TRACE_LEVEL & SplitTraceLevel::LEVEL_UBSOCKET) != SplitTraceLevel::LEVEL_NONE) {
-            split_trace_ = new SplitTrace();
-        }
     }
     virtual ~Socket()
     {
@@ -73,6 +67,7 @@ public:
             TRACE_FLUSH(split_trace_);
             delete split_trace_;
             split_trace_ = nullptr;
+            split_trace_count_.fetch_sub(1);
         }
     }
 
@@ -99,6 +94,26 @@ public:
         return raw_socket_;
     }
 
+    void TryCreateSplitTrace()
+    {
+        if (!GlobalSetting::UBS_SPLIT_TRACE_ENABLED) {
+            return;
+        }
+
+        if ((GlobalSetting::UBS_SPLIT_TRACE_LEVEL & SplitTraceLevel::LEVEL_UBSOCKET) == SplitTraceLevel::LEVEL_NONE) {
+            return;
+        }
+
+        uint32_t current_count = split_trace_count_.load(std::memory_order_relaxed);
+        while (current_count < GlobalSetting::UBS_SPLIT_TRACE_MAX_SOCKETS) {
+            uint32_t new_count = current_count + 1;
+            if (split_trace_count_.compare_exchange_weak(current_count, new_count, std::memory_order_acq_rel)) {
+                split_trace_ = new SplitTrace();
+                break;
+            }
+        }
+    }
+
 public:
     virtual int GetTxFd() = 0;
     virtual bool IsBindRemote() = 0;
@@ -115,6 +130,7 @@ public:
     SocketType type_ = SocketType::SOCK_TYPE_TCP;             /* type of ubsocket */
     SocketCreateType create_type_ = SOCK_CREATE_TYPE_UNKNOWN; /* created because of what */
     SplitTrace *split_trace_ = nullptr;
+    static std::atomic<uint32_t> split_trace_count_;
 };
 
 struct ConnInfo {

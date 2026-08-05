@@ -100,21 +100,18 @@ void UmqShareJfrEpollRunnerOps::HandleSubUmqPollBuffers(Socket *socketObject, um
 ALWAYS_INLINE int UmqShareJfrEpollRunnerOps::ProcessShareJfrEvent(const struct epoll_event &event, uint64_t main_umq,
                                                                   bool should_rearm_interrupt)
 {
-    traceTime_.umq_rearm_start_timestamp_ = ubsocket_get_timeNs_compile();
-    if (should_rearm_interrupt && UNLIKELY(ProcessMainUmqRearm(main_umq) < 0)) {
-        return -1;
-    }
-    traceTime_.umq_rearm_end_timestamp_ = ubsocket_get_timeNs_compile();
-
+    int ret = 0;
     static thread_local std::unique_ptr<FlashDynamicBitSet> event_reach_sockets;
     static thread_local std::unique_ptr<FlashDynamicBitSet> event_reach_epoll_fds;
+    
     if (UNLIKELY(event_reach_sockets.get() == nullptr)) {
         FlashDynamicBitSet *bit_set = nullptr;
         socket_fd_bit_set.Pop(bit_set);
         event_reach_sockets.reset(bit_set);
         if (UNLIKELY(event_reach_sockets.get() == nullptr)) {
             UBS_VLOG_ERR("allocate memory for FlashDynamicBitSet failed.\n");
-            return -1;
+            ret = -1;
+            goto do_rearm;
         }
     }
     if (UNLIKELY(event_reach_epoll_fds.get() == nullptr)) {
@@ -123,7 +120,8 @@ ALWAYS_INLINE int UmqShareJfrEpollRunnerOps::ProcessShareJfrEvent(const struct e
         event_reach_epoll_fds.reset(bit_set);
         if (UNLIKELY(event_reach_epoll_fds.get() == nullptr)) {
             UBS_VLOG_ERR("allocate memory for FlashDynamicBitSet failed.\n");
-            return -1;
+            ret = -1;
+            goto do_rearm;
         }
     }
 
@@ -137,6 +135,7 @@ ALWAYS_INLINE int UmqShareJfrEpollRunnerOps::ProcessShareJfrEvent(const struct e
                                        traceTime_.umq_poll_start_timestamp_};
         auto pollNum = UmqApi::umq_poll(main_umq, &poll_option, buf, MAX_EPOLL_WAIT_COUNT);
         traceTime_.umq_poll_end_timestamp_ = ubsocket_get_timeNs_compile();
+        
         if (UNLIKELY(pollNum < 0)) {
             int savedErrno = errno;
             errno = UmqErrnoConverter::Convert(UmqOperation::READV, pollNum, savedErrno);
@@ -144,11 +143,15 @@ ALWAYS_INLINE int UmqShareJfrEpollRunnerOps::ProcessShareJfrEvent(const struct e
                          "ret: %d, mapped errno: %d(%s), original errno: %d\n",
                          static_cast<unsigned long long>(main_umq), pollNum, errno,
                          UmqErrnoConverter::GetErrorDescription(UmqOperation::READV, pollNum), savedErrno);
-            return -1;
+            ret = -1;
+            goto do_rearm;
         }
-        if (UNLIKELY(pollNum == 0)) {
-            return -1;
+        
+        if (pollNum == 0) {
+            ret = -1;
+            goto do_rearm;
         }
+        
         // 计算时，排除流控的buffer
         int fcBufCnt = 0;
         for (int i = 0; i < pollNum; ++i) {
@@ -208,7 +211,25 @@ ALWAYS_INLINE int UmqShareJfrEpollRunnerOps::ProcessShareJfrEvent(const struct e
         }
 
     } while (GlobalSetting::UBS_SHARE_JFR_LOOP_POLL_ENABLED);
-    return 0;
+
+    // Rearm the interrupt after poll processing
+do_rearm:
+    traceTime_.umq_rearm_start_timestamp_ = ubsocket_get_timeNs_compile();
+    if (should_rearm_interrupt && UNLIKELY(ProcessMainUmqRearm(main_umq) < 0)) {
+        ret = -1;
+    }
+    traceTime_.umq_rearm_end_timestamp_ = ubsocket_get_timeNs_compile();
+    for (int trace_socket_fd : traced_socket_fds_) {
+        auto socket_ptr = ArraySet<Socket>::GetInstance().GetItem(trace_socket_fd);
+        if (socket_ptr.Get() == nullptr) {
+            continue;
+        }
+        auto *trace = socket_ptr->split_trace_;
+        TRACE_UPDATE_EPOLL_DETAIL_BY_FD(trace, socket_ptr->raw_socket_, CORE_EPOLL_REARM,
+                                        traceTime_.umq_rearm_start_timestamp_, traceTime_.umq_rearm_end_timestamp_);
+        TRACE_TRY_SWAP_EPOLL(trace);
+    }
+    return ret;
 }
 
 void UmqShareJfrEpollRunnerOps::SiftSocketEventsWithUmqBuffers(umq_buf_t **buf, int count,
@@ -245,9 +266,8 @@ void UmqShareJfrEpollRunnerOps::SiftSocketEventsWithUmqBuffers(umq_buf_t **buf, 
                 traced_socket_fds_.insert(socket_ptr->raw_socket_);
                 TRACE_ADD_EPOLL_FULL(trace, CORE_PROCESS_JRF_END, socket_ptr->raw_socket_, buf_pro->imm.user_data,
                                      buf[i]->data_size, count, traceTime_.process_share_jfr_end_timestamp_, 0);
-                TRACE_ADD_EPOLL_FULL(trace, CORE_EPOLL_REARM, socket_ptr->raw_socket_, buf_pro->imm.user_data,
-                                     buf[i]->data_size, count, traceTime_.umq_rearm_start_timestamp_,
-                                     traceTime_.umq_rearm_end_timestamp_);
+                TRACE_ADD_EPOLL_DETAIL(trace, CORE_EPOLL_REARM, socket_ptr->raw_socket_, buf_pro->imm.user_data,
+                                     buf[i]->data_size, count);
             }
             if (traced_socket_fd_trace_map_.find(socket_ptr->raw_socket_) == traced_socket_fd_trace_map_.end()) {
                 traced_socket_fd_trace_map_[socket_ptr->raw_socket_] = trace;
@@ -271,7 +291,6 @@ void UmqShareJfrEpollRunnerOps::SiftSocketEventsWithUmqBuffers(umq_buf_t **buf, 
         auto enqueue_end = ubsocket_get_timeNs_compile();
         TRACE_ADD_EPOLL_FULL(trace, CORE_EPOLL_ENQUEUE, socket_ptr->raw_socket_, buf_pro->imm.user_data,
                              buf[i]->data_size, count, enqueue_start, enqueue_end);
-        TRACE_TRY_SWAP_EPOLL(trace);
         if (!socket_fds.Test(socket_fd)) {
             socket_fds.Set(socket_fd);
             socket_ptrs.emplace_back(socket_ptr);
