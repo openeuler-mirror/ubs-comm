@@ -25,12 +25,11 @@ using UmqSeqTraits =
 
 class UmqBufferReceiveQueue {
 public:
-    enum class OpResult : int
-    {
+    enum class OpResult : int {
         OK = 0,
-        ERROR = -1,
-        QUEUE_EMPTY = -11,
-        QUEUE_FULL = -105,
+        ERROR = -EPERM,
+        QUEUE_FULL = -ENOBUFS,
+        MELTDOWN_TRIGGERED = -EPIPE ,
     };
 
     explicit UmqBufferReceiveQueue();
@@ -64,9 +63,8 @@ private:
     OpResult EnqueueInOrder(umq_buf_t *buffer);
     void FlushOooQueueInternal() const;
     void FlushReceiveQueueInternal() const;
-    UmqBufferReceiveQueue::OpResult ProcessNormalInOrder(uint64_t now, umq_buf_t *buffer);
-    UmqBufferReceiveQueue::OpResult CheckAndTriggerMeltdown(uint64_t now, uint32_t gap);
-    UmqBufferReceiveQueue::OpResult FlushOooQueueToReceiveQueueInternal();
+    OpResult ProcessNormalInOrder(uint64_t now, umq_buf_t *buffer);
+    OpResult CheckAndTriggerMeltdown(uint64_t now, uint32_t gap);
 
 private:
     /*
@@ -83,11 +81,10 @@ private:
 
     bool use_o3_{false};
     bool is_shutdown_{false};
-    OpResult pending_error_ = OpResult::OK;
+    volatile OpResult pending_error_ = OpResult::OK;
 
     // 应用层配置：最大允许乱序度距离（不超过rx_depth）
     uint32_t m_max_ooo_gap = GlobalSetting::UBS_RX_DEPTH;
-    ;
     // 应用层配置：断链最大等待超时（纳秒）
     uint64_t m_ooo_timeout_ns = (UmqSetting::UMQ_O3_TIMEOUT_MS != 0 ? UmqSetting::UMQ_O3_TIMEOUT_MS : 5) * 1000000ULL;
     // 首次发生断链（主槽位出现空洞）的时间戳
