@@ -361,6 +361,19 @@ public:
         buf.count++;
     }
 
+    void UpdateEpollDetailByFd(int raw_socket, ProfilingTPId type, uint64_t start_timestamp, uint64_t end_timestamp)
+    {
+        auto idx = epoll_active_idx_.load(std::memory_order_acquire);
+        auto &buf = epoll_bufs_[idx];
+        for (uint32_t i = buf.count; i-- > 0;) {
+            if (buf.data[i].raw_socket == raw_socket && buf.data[i].type == type) {
+                buf.data[i].start_timestamp = start_timestamp;
+                buf.data[i].end_timestamp = end_timestamp;
+                break;
+            }
+        }
+    }
+
     void TrySwap()
     {
         TrySwapBuffer(write_active_idx_, write_bufs_);
@@ -562,6 +575,13 @@ private:
         }                                                                                                  \
     } while (0)
 
+#define TRACE_UPDATE_EPOLL_DETAIL_BY_FD(trace, raw_socket, type, start, end) \
+    do {                                                                     \
+        if ((trace) != nullptr) {                                            \
+            (trace)->UpdateEpollDetailByFd((raw_socket), (type), (start), (end)); \
+        }                                                                    \
+    } while (0)
+
 #define TRACE_TRY_SWAP(trace)     \
     do {                          \
         if ((trace) != nullptr) { \
@@ -625,6 +645,9 @@ private:
     } while (0)
 #define TRACE_ADD_EPOLL_FULL(trace, type, raw_socket, seq_no, data_size, offset, start, end) \
     do {                                                                                     \
+    } while (0)
+#define TRACE_UPDATE_EPOLL_DETAIL_BY_FD(trace, raw_socket, type, start, end) \
+    do {                                                                     \
     } while (0)
 #define TRACE_TRY_SWAP(trace) \
     do {                      \
