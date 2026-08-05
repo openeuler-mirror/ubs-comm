@@ -121,14 +121,7 @@ UmqBufferReceiveQueue::OpResult UmqBufferReceiveQueue::DequeueBatch(umq_buf_t **
         return pending_error_;
     }
 
-    *dequeued_count = 0;
-    if (receive_queue_.Empty()) {
-        return OpResult::QUEUE_EMPTY;
-    }
     *dequeued_count = static_cast<uint32_t>(receive_queue_.PopBatch(buffers, max_count));
-    if (*dequeued_count == 0) {
-        return OpResult::QUEUE_EMPTY;
-    }
     return OpResult::OK;
 }
 
@@ -178,18 +171,20 @@ UmqBufferReceiveQueue::OpResult UmqBufferReceiveQueue::EnqueueInOrder(umq_buf_t 
 
     if (current_expect == sn) {
         return ProcessNormalInOrder(now, buffer);
-    } else {
-        if (out_of_order_queue->IsEmpty()) {
-            m_ooo_start_time_ns = now;
-        }
-        if (out_of_order_queue->Push(buffer) != UBS_OK) {
-            UBS_VLOG_ERR("Out-Of-Order receive queue is full (No buffer space available).\n");
-            UmqApi::umq_buf_free(buffer);
-            pending_error_ = OpResult::QUEUE_FULL;
-            return OpResult::QUEUE_FULL;
-        }
-        return OpResult::OK;
     }
+    if (out_of_order_queue->IsEmpty()) {
+        m_ooo_start_time_ns = now;
+    }
+    if (out_of_order_queue->Push(buffer) != UBS_OK) {
+        UBS_VLOG_ERR("Out-Of-Order receive queue is full (No buffer space available).\n");
+        UmqApi::umq_buf_free(buffer);
+        if (out_of_order_queue->IsEmpty()) {
+            m_ooo_start_time_ns = 0;
+        }
+        pending_error_ = OpResult::QUEUE_FULL;
+        return OpResult::QUEUE_FULL;
+    }
+    return OpResult::OK;
 }
 
 void UmqBufferReceiveQueue::FlushOooQueueInternal() const
@@ -264,53 +259,26 @@ UmqBufferReceiveQueue::OpResult UmqBufferReceiveQueue::CheckAndTriggerMeltdown(u
     if (pending_error_ != OpResult::OK) {
         return pending_error_;
     }
-    if (gap > m_max_ooo_gap) {
-        UBS_VLOG_ERR("Out-of-order gap exceeded threshold! Gap: %u, Max: %u. Forcing forward migration.\n", gap,
-                     m_max_ooo_gap);
-        return FlushOooQueueToReceiveQueueInternal();
-    }
-    if (!out_of_order_queue->IsEmpty() && (now - m_ooo_start_time_ns > m_ooo_timeout_ns)) {
-        UBS_VLOG_ERR("Packet loss timeout! Expect SN: %u stalled for %lu ns. Forcing forward migration.\n", m_expect_sn,
-                     (now - m_ooo_start_time_ns));
-        return FlushOooQueueToReceiveQueueInternal();
-    }
-    return OpResult::OK;
-}
 
-UmqBufferReceiveQueue::OpResult UmqBufferReceiveQueue::FlushOooQueueToReceiveQueueInternal()
-{
-    if (out_of_order_queue == nullptr || out_of_order_queue->IsEmpty()) {
+    const bool is_gap_exceeded = gap > m_max_ooo_gap;
+    const bool is_ooo_timed_out = !out_of_order_queue->IsEmpty() && m_ooo_start_time_ns != 0 &&
+                            now - m_ooo_start_time_ns > m_ooo_timeout_ns;
+
+    if (!is_gap_exceeded && !is_ooo_timed_out) {
         return OpResult::OK;
     }
-
-    UBS_VLOG_WARN("Intervention triggered: Flushing OOO queue to receive queue. Old expect_sn: %u\n", m_expect_sn);
-    while (!out_of_order_queue->IsEmpty()) {
-        umq_buf_t *top_buf = out_of_order_queue->Top();
-        if (top_buf == nullptr) {
-            out_of_order_queue->Pop();
-            continue;
-        }
-        if (receive_queue_.Push(top_buf)) {
-            m_expect_sn = UmqSeqTraits::Add(GetSn(top_buf), 1);
-            out_of_order_queue->Pop();
-        } else {
-            UBS_VLOG_ERR("Receive queue overflow during meltdown flush! Dropping remaining OOO packets.\n");
-            while (!out_of_order_queue->IsEmpty()) {
-                umq_buf_t *remain_buf = out_of_order_queue->Top();
-                out_of_order_queue->Pop();
-                if (remain_buf) {
-                    UmqApi::umq_buf_free(remain_buf);
-                }
-            }
-            m_ooo_start_time_ns = 0;
-            out_of_order_queue->TryShrink();
-            pending_error_ = OpResult::QUEUE_FULL;
-            return OpResult::QUEUE_FULL;
-        }
+    if (is_gap_exceeded) {
+        UBS_VLOG_ERR("Out-of-order gap exceeded threshold! Gap: %u, Max: %u.\n", gap, m_max_ooo_gap);
+    } else {
+        UBS_VLOG_ERR("Packet loss timeout! Expect SN: %u stalled for %lu ns.\n", m_expect_sn,
+                     (now - m_ooo_start_time_ns));
     }
-    m_ooo_start_time_ns = 0;
+    pending_error_ = OpResult::MELTDOWN_TRIGGERED;
+    // 释放缓存
+    FlushOooQueueInternal();
     out_of_order_queue->TryShrink();
-    return OpResult::OK;
+    m_ooo_start_time_ns = 0;
+    return pending_error_;
 }
 
 bool UmqBufferReceiveQueue::Empty() const
