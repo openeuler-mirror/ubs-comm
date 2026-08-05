@@ -317,7 +317,7 @@ int UmqTxOps::PostSend(const SocketPtr &sock, uintptr_t buf, uint32_t batch, con
             errno = EIO;
             return -1;
         } else if (errno == EMLINK) {
-            // optimize: [Jetty池化] ENOBUFS是否需要在此线程尝试pollTx释放资源后重试
+            // jetty pool 繁忙，无法分配 jetty node
             UBS_VLOG_DEBUG(
                 "[Debug] umq_post() suspended: no available jetty. Queued for automatic retry. socket fd: %d\n",
                 sock->raw_socket_);
@@ -334,7 +334,6 @@ int UmqTxOps::PostSend(const SocketPtr &sock, uintptr_t buf, uint32_t batch, con
                     "[Debug] umq_post() suspended: no enough buffers. Queued for automatic retry. socket fd: %d\n",
                     sock->raw_socket_);
                 umq_socket->SetWritableReady(false);
-                UmqTpWaitQueue::Instance().Enqueue(sock);
                 errno = EAGAIN;
             }
         } else {
