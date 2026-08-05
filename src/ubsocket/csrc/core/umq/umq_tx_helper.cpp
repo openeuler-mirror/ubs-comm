@@ -114,9 +114,23 @@ int UmqTxHelper::PollUmqTxInternal(PollArgs &poll_args, ICallback &error_cb)
             UBS_VLOG_DEBUG("Socket %d has been removed.\n", fd);
             continue;
         }
+
         auto umq_sk = RefStaticCast<UmqSocket>(sock);
         auto tx_ops = umq_sk->GetTx()->GetTxOps();
+
+        // jetty node 被 poll 空，它"可能"会被其他 socket 绑定
         tx_ops->tx_queue_avail_num_.fetch_add(count, std::memory_order_acq_rel);
+
+        // socket 会因为 ENOBUFS 而 EAGAIN、阻塞，这种情况下会被唤醒；但也有可能 socket 只是发送了一些数据未遇
+        // 到阻塞，这时的 NotifyWritable() 不会生效，后续 brpc 也不会主动调用 EpollCtlMod 来触发。
+        umq_sk->NotifyWritable();
+    }
+
+    // 唤醒因为 EMLINK 而被挂起的 socket. jetty node 被 poll 空不代表之前与它绑定的 socket 就不会占用它了，因
+    // 此可能会存在多唤醒 socket 的情况。
+    const int freed_jettys = std::exchange(poll_args.poll_option.tp_handle_free_num, 0);
+    if (freed_jettys > 0) {
+        UmqTpWaitQueue::Instance().WakeUp(freed_jettys);
     }
 
     if (trace != nullptr) {
@@ -370,10 +384,10 @@ int UmqTxHelper::PollUmqTxForFcReturn(uint64_t umq_handle)
         int savedErrno = errno;
         errno = UmqErrnoConverter::Convert(UmqOperation::WRITEV, ret, savedErrno);
         if (errno == EMLINK) {
-            UBS_VLOG_DEBUG("[Debug] fc tx umq_poll() suspended: no available jetty. Queued for automatic retry, "
-                           "umq handle: %lu.\n",
-                           umq_handle);
-            UmqTpWaitQueue::Instance().Enqueue(umq_handle);
+            UBS_VLOG_DEBUG(
+                "[Debug] fc tx umq_poll() suspended: no available jetty. Dropped and will retry at next umq scan, "
+                "umq handle: %lu.\n",
+                umq_handle);
         } else {
             UBS_VLOG_ERR("[UMQ_API] umq_poll() failed for fc tx, local umq: %llu, ret: %d, "
                          "mapped errno: %d(%s), original errno: %d\n",
