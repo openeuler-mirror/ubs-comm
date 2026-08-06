@@ -46,6 +46,7 @@ UBS_API int UB_API_WRAP(epoll_ctl)(int epfd, int op, int fd, struct epoll_event 
     EventPollPtr eventPoll = ArraySet<EventPoll>::GetInstance().GetItem(epfd);
     if (UNLIKELY(eventPoll == nullptr)) {
         UBS_VLOG_ERR("event poll can not been find, epoll fd: %d\n", epfd);
+        errno = EBADF;
         return -1;
     }
 
@@ -61,6 +62,7 @@ UBS_API int UB_API_WRAP(epoll_wait)(int epfd, struct epoll_event *events, int ma
     EventPollPtr eventPoll = ArraySet<EventPoll>::GetInstance().GetItem(epfd);
     if (UNLIKELY(eventPoll == nullptr)) {
         UBS_VLOG_ERR("event poll can not been find, epoll fd: %d\n", epfd);
+        errno = EBADF;
         return -1;
     }
     return eventPoll->EpollWait(events, maxevents, timeout);
@@ -98,6 +100,7 @@ UBS_API int UB_API_WRAP(epoll_pwait)(int epfd, struct epoll_event *events, int m
     EventPollPtr eventPoll = ArraySet<EventPoll>::GetInstance().GetItem(epfd);
     if (UNLIKELY(eventPoll == nullptr)) {
         UBS_VLOG_ERR("event poll can not been find, epoll fd: %d\n", epfd);
+        errno = EBADF;
         return -1;
     }
     return eventPoll->EpollWait(events, maxevents, timeout);

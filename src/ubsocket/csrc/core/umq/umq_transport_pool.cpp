@@ -77,10 +77,13 @@ Result UmqTransportPool::WarmUp(uint64_t main_umqh)
 Result UmqTransportPool::CreatePool(uint64_t main_umqh, int pool_size)
 {
     Locker slock(mutex_);
+    int success_cnt = 0;
     for (int i = 0; i < pool_size; ++i) {
-        if (CreateOneTp(main_umqh)) {
-            UBS_VLOG_ERR("Failed to create tp resources, umq: %llu, pool_size: %d, success_cnt: %d\n", main_umqh,
-                         pool_size, i);
+        if (CreateOneTp(main_umqh) != UBS_OK) {
+            UBS_VLOG_ERR("Failed to create tp resources, umq: %llu, pool_size: %d, failed_idx: %d, success_cnt: %d\n",
+                         main_umqh, pool_size, i, success_cnt);
+        } else {
+            ++success_cnt;
         }
     }
     return UBS_OK;
