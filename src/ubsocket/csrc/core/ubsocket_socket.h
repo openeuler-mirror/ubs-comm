@@ -93,14 +93,61 @@ public:
         return added_epoll_data_;
     }
 
-    bool ExchangeWritableReady(bool b)
+    // 可写时设置 bit0 为 1，且增加版本号，必定成功
+    bool SetWritableReady()
     {
-        return writable_ready_.exchange(b, std::memory_order_acq_rel);
+        uint32_t new_state = 0;
+        uint32_t old = versioned_writable_ready_.load(std::memory_order_relaxed);
+        do {
+            new_state = ((Version(old) + 1) << 1) | 1;
+        } while (!versioned_writable_ready_.compare_exchange_weak(old, new_state, std::memory_order_acq_rel,
+                                                                  std::memory_order_relaxed));
+        return true;
     }
 
-    void SetWritableReady(bool b)
+    // 不可写时仅尝试标记 bit0 为 0，允许失败
+    bool SetNotWritableReadyIfUnchanged(uint32_t pre)
     {
-        return writable_ready_.store(b, std::memory_order_release);
+        uint32_t new_state = (Version(pre) << 1) | 0;
+        return versioned_writable_ready_.compare_exchange_strong(pre, new_state, std::memory_order_acq_rel,
+                                                                 std::memory_order_relaxed);
+    }
+
+    // bit0 存在 ABA 回绕问题。触发概率非常小，需要在 ~10 cycles 下 NotifyWritable 通知 2**31 次
+    bool ReadyAndExchange()
+    {
+        uint32_t old = versioned_writable_ready_.load(std::memory_order_relaxed);
+        if (Ready(old)) {
+            const uint32_t new_state = (Version(old) << 1) | 0;
+            return versioned_writable_ready_.compare_exchange_strong(old, new_state, std::memory_order_acq_rel,
+                                                                     std::memory_order_relaxed);
+        }
+        return false;
+    }
+
+    uint32_t GetVersionedWritableReady(std::memory_order m = std::memory_order_relaxed)
+    {
+        return versioned_writable_ready_.load(m);
+    }
+
+    uint32_t Version(std::memory_order m = std::memory_order_relaxed) const
+    {
+        return Version(versioned_writable_ready_.load(m));
+    }
+
+    static uint32_t Version(uint32_t v)
+    {
+        return v >> 1;
+    }
+
+    bool Ready(std::memory_order m = std::memory_order_relaxed) const
+    {
+        return Ready(versioned_writable_ready_.load(m));
+    }
+
+    static bool Ready(uint32_t v)
+    {
+        return static_cast<bool>(v & 1);
     }
 
     int NotifyReadable(bool epollout = false);
@@ -139,9 +186,11 @@ protected:
     Acceptor *acceptor_ = nullptr;   /* acceptor of ubsocket */
     Connector *connector_ = nullptr; /* connector of ubsocket */
     EventPoll *added_epoll_fd_ = nullptr;
-    std::atomic<uint32_t> events_{0};        // 上层关注的 epoll events 事件
-    epoll_data_t added_epoll_data_ = {};     // 上层关注的 epoll data
-    std::atomic<bool> writable_ready_{true}; // 为 true 表示已经接收到对端的流控回复报文，可写
+    std::atomic<uint32_t> events_{0};                     // 上层关注的 epoll events 事件
+    epoll_data_t added_epoll_data_ = {};                  // 上层关注的 epoll data
+    std::atomic<uint32_t> versioned_writable_ready_{0x1}; // bit0 为 1 表示已经接收到对端的流控回复报文、poll
+                                                          // tx 已释放出资源，可写。其余 bit1-bit31 表示版本号，
+                                                          // 用以判断在 umq_post 过程中如果有可写通知的情况
 
     Statistics::StatsMgr stats_mgr_ = {};
 
@@ -218,10 +267,13 @@ ALWAYS_INLINE int SocketBase::NotifyWritable()
 
     // 如果上层还未关注 EPOLLOUT 事件，说明 UB 链路上的流控回复报文先于 `epoll_ctl(.., MOD, ..)` 到达了.
     if (!(current & EPOLLOUT)) {
-        writable_ready_.store(true, std::memory_order_release);
+        // 版本号+1 且可写
+        SetWritableReady();
+
         // 如果另外一个线程 EpollCtlMod 也修改了 events...
         if (events_.load(std::memory_order_acquire) & EPOLLOUT) {
-            if (writable_ready_.exchange(false, std::memory_order_acq_rel)) {
+            // 尝试与 EpollCtlMod 竞争谁来做 DoNotifyWritable() 的工作
+            if (ReadyAndExchange()) {
                 return DoNotifyWritable();
             }
         }

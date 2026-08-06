@@ -776,8 +776,8 @@ int AsyncEventPoll::EpollCtlMod(int fd, struct epoll_event *event)
     auto sk_base = RefStaticCast<SocketBase>(sock);
     sk_base->SetEvents(event->events);
     sk_base->SetEpollData(event->data);
-    // 如果本次关注了可写事件，且流控报文已到达，则补发 EPOLLOUT 事件
-    if ((event->events & EPOLLOUT) && sk_base->ExchangeWritableReady(false)) {
+    // 如果本次关注了可写事件，且可写通知已到达，则补发 EPOLLOUT 事件
+    if ((event->events & EPOLLOUT) && sk_base->ReadyAndExchange()) {
         sk_base->NotifyWritable();
     }
     return 0;
