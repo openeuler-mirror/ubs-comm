@@ -1158,6 +1158,7 @@ def build_target_csv(c_write_data, c_epoll_rounds, c_read_rounds,
                         break
             async_vals.append(val)
         cc, cols, total = _rvals(async_vals)
+        async_total = total
         phase_rows.append(_row('', '', 'async epoll event', '', '', cc, cols, total))
 
         phase_rows.append(_empty_row('', '', 'UB-epoll waiter', '', ''))
@@ -1178,7 +1179,17 @@ def build_target_csv(c_write_data, c_epoll_rounds, c_read_rounds,
         cc, cols, total = _rvals(readv_vals)
         phase_rows.append(_row('', '', 'readV', '', '', cc, cols, total))
 
-        return phase_rows
+        if brpc_recv_value is not None and brpc_recv_value > 0:
+            r = _blank()
+            r[0] = ''; r[1] = 'Server bRPC process'
+            r[5] = '1'
+            r[6] = str(brpc_recv_value)
+            r[6 + max_rounds] = str(brpc_recv_value)
+            phase_rows.append(r)
+        else:
+            phase_rows.append(_empty_row('', 'Server bRPC process', '', '', ''))
+
+        return phase_rows, async_total
 
     # Phase 1: 发送请求流程 (Client Write)
     rows.extend(_merge_phase(
@@ -1186,6 +1197,7 @@ def build_target_csv(c_write_data, c_epoll_rounds, c_read_rounds,
     rows.append(_blank())
 
     # Phase 2: 接受请求流程 (Server Epoll → Read)
+    os_schedule = 0
     brpc_recv = 0
     s_wv = s_write_data.get('writevs')
     if s_wv and s_read_rounds:
@@ -1193,9 +1205,10 @@ def build_target_csv(c_write_data, c_epoll_rounds, c_read_rounds,
         last_t3 = s_read_rounds[-1].get('type3')
         if wv and wv[0] and last_t3 and last_t3[1]:
             brpc_recv = int(wv[0]) - int(last_t3[1])
-    rows.extend(_merge_phase(
-        _build_epoll_phase(s_epoll_rounds, s_read_rounds,
-                           server_umq_entries or [], brpc_recv), '接受请求流程'))
+    phase_rows, async_total = _build_epoll_phase(s_epoll_rounds, s_read_rounds,
+                                                  server_umq_entries or [], brpc_recv)
+    os_schedule += async_total
+    rows.extend(_merge_phase(phase_rows, '接受请求流程'))
     rows.append(_blank())
 
     # Phase 3: 发送响应流程 (Server Write)
@@ -1205,10 +1218,10 @@ def build_target_csv(c_write_data, c_epoll_rounds, c_read_rounds,
     rows.append(_blank())
 
     # Phase 4: 接收响应流程 (Client Epoll → Read)
-    rows.extend(_merge_phase(
-        _build_epoll_phase(c_epoll_rounds, c_read_rounds,
-                           client_umq_entries or [], None, 'Server bRpc recv rsp'),
-        '接收响应流程'))
+    phase_rows, async_total = _build_epoll_phase(c_epoll_rounds, c_read_rounds,
+                                                  client_umq_entries or [], None, 'Server bRpc recv rsp')
+    os_schedule += async_total
+    rows.extend(_merge_phase(phase_rows, '接收响应流程'))
     rows.append(_blank())
 
     # brpc process end
@@ -1219,7 +1232,7 @@ def build_target_csv(c_write_data, c_epoll_rounds, c_read_rounds,
     r[6 + max_rounds] = ''
     rows.append(r)
 
-    return rows, max_rounds
+    return rows, max_rounds, os_schedule
 
 
 def write_target_csv(prefix, rows):
@@ -1753,11 +1766,11 @@ def main():
     if args.output_csv:
         write_csv(args.output_csv, client_rows, server_rows)
 
-        target_rows, max_rounds = build_target_csv(c_write_data, c_epoll_rounds, c_read_rounds,
-                                                     s_write_data, s_epoll_rounds, s_read_rounds,
-                                                     client_umq_entries, server_umq_entries,
-                                                     client_umq_id=client_umq_id,
-                                                     server_umq_id=server_umq_id)
+        target_rows, max_rounds, os_schedule = build_target_csv(c_write_data, c_epoll_rounds, c_read_rounds,
+                                                                  s_write_data, s_epoll_rounds, s_read_rounds,
+                                                                  client_umq_entries, server_umq_entries,
+                                                                  client_umq_id=client_umq_id,
+                                                                  server_umq_id=server_umq_id)
 
         target_rows.append([''] * (7 + max_rounds))
 
@@ -1769,6 +1782,7 @@ def main():
             ('Client等待耗时',      client_total),
             ('Server处理耗时',      server_total),
             ('传输时间',            client_total - server_total),
+            ('OS调度耗时',          os_schedule),
             ('总耗时',              total_time),
         ]:
             target_rows.append([desc] + [''] * (5 + max_rounds) + [str(val)])
