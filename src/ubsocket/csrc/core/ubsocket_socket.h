@@ -204,8 +204,13 @@ ALWAYS_INLINE int SocketBase::NotifyReadable(bool epollout)
         UBS_VLOG_DEBUG("An EPOLLOUT event generated even if the socket(fd=%d) is not interested in EPOLLOUT", Fd());
     }
 
+    const uint32_t events = EPOLLIN | (epollout ? +EPOLLOUT : 0);
+    if (TryDirectDispatchEvent(events, added_epoll_data_)) {
+        return 0;
+    }
+
     auto *ep = static_cast<AsyncEventPoll *>(added_epoll_fd_);
-    if (ep->AddReadableEvent(EPOLLIN | (epollout ? +EPOLLOUT : 0), added_epoll_data_) != 0) {
+    if (ep->AddReadableEvent(events, added_epoll_data_) != 0) {
         return -1;
     }
 
@@ -237,6 +242,10 @@ ALWAYS_INLINE int SocketBase::DoNotifyWritable()
     if (added_epoll_fd_ == nullptr) {
         UBS_VLOG_WARN("DoNotifyWritable: socket not registered to any epoll, notification dropped\n");
         return -1;
+    }
+
+    if (TryDirectDispatchEvent(EPOLLOUT, added_epoll_data_)) {
+        return 0;
     }
 
     auto *ep = static_cast<AsyncEventPoll *>(added_epoll_fd_);

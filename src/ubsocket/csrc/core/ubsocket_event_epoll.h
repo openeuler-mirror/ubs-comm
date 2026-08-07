@@ -13,6 +13,7 @@
 
 #include <memory>
 
+#include "common/ubsocket_global_setting.h"
 #include "common/ubsocket_leaky_singleton.h"
 #include "common/ubsocket_mpsc_ring_queue.h"
 #include "ubsocket_core_types.h"
@@ -23,6 +24,33 @@ namespace ubs {
 
 constexpr auto MAX_READABLE_FD_COUNT = 0x10000U;
 constexpr int MAX_EPOLL_WAIT_COUNT = 128;
+
+/*
+ * Direct dispatch mode: hand ready events to the external poller in place
+ * instead of the readable queue + eventfd wakeup. Returns true if
+ * dispatched; false if not enabled. Batch producers pass flush=false and
+ * call FlushDirectDispatch() once at the end of the batch.
+ */
+ALWAYS_INLINE void FlushDirectDispatch()
+{
+    auto *ops = GlobalSetting::UBS_POLLER_OPS;
+    if (ops != nullptr && ops->dispatch_flush != nullptr) {
+        ops->dispatch_flush();
+    }
+}
+
+ALWAYS_INLINE bool TryDirectDispatchEvent(uint32_t events, epoll_data_t data, bool flush = true)
+{
+    auto *ops = GlobalSetting::UBS_POLLER_OPS;
+    if (ops == nullptr || ops->dispatch_event == nullptr) {
+        return false;
+    }
+    ops->dispatch_event(data.u64, events);
+    if (flush) {
+        FlushDirectDispatch();
+    }
+    return true;
+}
 
 enum EpollEventType : uint64_t
 {
@@ -201,6 +229,9 @@ template <EpollRunnerType T>
 class ExternalPollerEpollRunnerBackend;
 
 template <EpollRunnerType T>
+class ExternalDirectPollerEpollRunnerBackend;
+
+template <EpollRunnerType T>
 class EpollRunner
     : public EpollRunnerBase
     , public LeakySingleton<EpollRunner<T>> {
@@ -270,6 +301,7 @@ protected:
 private:
     friend class PthreadEpollRunnerBackend<T>;
     friend class ExternalPollerEpollRunnerBackend<T>;
+    friend class ExternalDirectPollerEpollRunnerBackend<T>;
 
     EpollRunner() = default;
     /**
