@@ -254,6 +254,8 @@ int UmqTxOps::PostSend(const SocketPtr &sock, uintptr_t buf, uint32_t batch, con
     QBUF_LIST_FIRST(&tail_buf_) = cur_buf;
     PROF_END(CORE_WRITE_MEM_COPY, true);
 
+    const uint32_t pre = umq_socket->GetVersionedWritableReady(std::memory_order_acquire);
+
     // update last seqno type to CORE_WRITE_UMQ_POST, and add the timestamp
     PROF_START(CORE_WRITE_UMQ_POST);
     umq_buf_t *bad_qbuf = nullptr;
@@ -291,10 +293,12 @@ int UmqTxOps::PostSend(const SocketPtr &sock, uintptr_t buf, uint32_t batch, con
             // @See SiftSocketEventsWithUmqBuffers
             // @See NotifyWritable
             //
-            // 因此在 EpollCtlMod 与 NotifyWritable 中使用 writable_ready_ 原子变量决策，由谁来真正地向上通知
-            // EPOLLOUT 事件。
+            // 因此在 EpollCtlMod 与 NotifyWritable 中使用 versioned_writable_ready_ 原子变量决策，由谁来真正
+            // 地向上通知 EPOLLOUT 事件。
             if (all_failed) {
-                umq_socket->SetWritableReady(false);
+                // 目前版本号仅会在通知可写时增加，如果此时 CAS 失败，说明一个可写通知已经送达，这个时候不会改
+                // 写它的 writable 属性。在之后 EpollCtlMod 时可以检测到它是可写的，会补发一个可写通知
+                umq_socket->SetNotWritableReadyIfUnchanged(pre);
                 need_fc_awake_.store(true, std::memory_order_relaxed);
             } else {
                 // 在部分数据写入成功时出现 EAGAIN, 说明 umq 的流控 credit 不足，它会发起另一个流控 credit 请
@@ -321,19 +325,24 @@ int UmqTxOps::PostSend(const SocketPtr &sock, uintptr_t buf, uint32_t batch, con
             UBS_VLOG_DEBUG(
                 "[Debug] umq_post() suspended: no available jetty. Queued for automatic retry. socket fd: %d\n",
                 sock->raw_socket_);
-            umq_socket->SetWritableReady(false);
-            UmqTpWaitQueue::Instance().Enqueue(sock);
+            // 期间没有可写通知到达，需要真正排队等待。如果失败了，说明存在一个可写通知，此时 writable 仍旧为
+            // true. 后续在 EpollCtlMod 时会补发一个可写通知
+            if (umq_socket->SetNotWritableReadyIfUnchanged(pre)) {
+                UmqTpWaitQueue::Instance().Enqueue(sock);
+            }
             errno = EAGAIN;
         } else if (errno == ENOBUFS) {
             // jetty pool 整体被占用，当前 jetty node 不允许发送数据.
             //
             // umq 在部分写成功时，仍旧会返回 ENOBUFS 表示 jetty pool 没有足够的 qbuf. 不过存在一种可能，如果
-            // 正好被 PollTx 释放了资源，那么此 jetty node 还是可写的，碰一下运气
+            // 正好被 PollTx 释放了资源，那么此 jetty node 还是可写的，尝试一下
             if (all_failed) {
                 UBS_VLOG_DEBUG(
                     "[Debug] umq_post() suspended: no enough buffers. Queued for automatic retry. socket fd: %d\n",
                     sock->raw_socket_);
-                umq_socket->SetWritableReady(false);
+                // 目前版本号仅会在通知可写时增加，如果此时 CAS 失败，说明一个可写通知已经送达，这个时候不会改
+                // 写它的 writable 属性。在之后 EpollCtlMod 时可以检测到它是可写的，会补发一个可写通知
+                umq_socket->SetNotWritableReadyIfUnchanged(pre);
                 errno = EAGAIN;
             }
         } else {
