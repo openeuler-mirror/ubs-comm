@@ -263,6 +263,7 @@ void ubsocket_uninit()
     EpollRunnerFactory::GetInstance(EpollRunnerType::TRANSPORT_POOL_EVENT_RUNNER).Stop();
 
     umq::UmqBackend::UnInit();
+    GlobalSetting::UBS_INITED = false;
     return;
 }
 
