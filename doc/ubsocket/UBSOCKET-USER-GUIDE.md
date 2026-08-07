@@ -90,7 +90,7 @@ int epoll_wait(int epfd, struct epoll_event *events, int maxevents, int timeout)
 | UBSOCKET_PROF_DUMP_INTERVAL_MIN                | 每次统计profiling打点数据时间间隔（单位s）                | [1,5]                                                                                                                                                             | 1             | 否                                  |
 | UBSOCKET_PROF_DUMP_FILE_PATH                | profiling打点数据输出路径                | [1,512]                                                                                                                                                            | /tmp/ubsocket/profiling             | 否                                  |
 | UBSOCKET_UB_TRANS_MODE | ub协议模式 |`RC_TP`，`RM_TP`, `RM_CTP`, `RC_CTP`  | `RM_CTP` | 否 |
-| UBSOCKET_FLOW_CONTROL_ENABLE | 是否开启流控 | false, true | true | 否 |
+| UBSOCKET_FLOW_CONTROL_ENABLE | 是否开启流控 | false, true | false | 否 |
 | UBSOCKET_UB_HANDSHAKE_MODE | UB通信建链握手模式 | tfo, ub_sock_opt | ub_sock_opt | 否 |
 | UBSOCKET_ASYNC_ACCEPT_THREAD_NUM | ubsocket后台线程池的线程数 | [1,64] | 1 | 否 |
 | UBSOCKET_DEGRADE_ENABLE | 是否允许 ubsocket 在 UB 错误时降级成 TCP | false, true | true | 否 |
