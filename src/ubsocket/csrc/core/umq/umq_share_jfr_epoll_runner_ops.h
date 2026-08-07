@@ -18,6 +18,7 @@
 #include "umq_types.h"
 
 #include <map>
+#include <memory>
 #include <unordered_set>
 
 namespace ock {
@@ -96,6 +97,11 @@ private:
     std::unordered_set<int> traced_socket_fds_{};
     std::unordered_map<int, SplitTrace *> traced_socket_fd_trace_map_{};
     SPSCRingQueue<FlashDynamicBitSet *> socket_fd_bit_set{SOCKED_BIT_SET_INIT_SIZE};
+    // Members instead of thread_local: the processing context may migrate
+    // between worker threads under direct dispatch. Lazily initialized from
+    // the socket_fd_bit_set pool.
+    std::unique_ptr<FlashDynamicBitSet> event_reach_sockets_{};
+    std::unique_ptr<FlashDynamicBitSet> event_reach_epoll_fds_{};
 };
 
 } // namespace umq

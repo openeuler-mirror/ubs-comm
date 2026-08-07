@@ -101,24 +101,22 @@ ALWAYS_INLINE int UmqShareJfrEpollRunnerOps::ProcessShareJfrEvent(const struct e
                                                                   bool should_rearm_interrupt)
 {
     int ret = 0;
-    static thread_local std::unique_ptr<FlashDynamicBitSet> event_reach_sockets;
-    static thread_local std::unique_ptr<FlashDynamicBitSet> event_reach_epoll_fds;
-    
-    if (UNLIKELY(event_reach_sockets.get() == nullptr)) {
+
+    if (UNLIKELY(event_reach_sockets_.get() == nullptr)) {
         FlashDynamicBitSet *bit_set = nullptr;
         socket_fd_bit_set.Pop(bit_set);
-        event_reach_sockets.reset(bit_set);
-        if (UNLIKELY(event_reach_sockets.get() == nullptr)) {
+        event_reach_sockets_.reset(bit_set);
+        if (UNLIKELY(event_reach_sockets_.get() == nullptr)) {
             UBS_VLOG_ERR("allocate memory for FlashDynamicBitSet failed.\n");
             ret = -1;
             goto do_rearm;
         }
     }
-    if (UNLIKELY(event_reach_epoll_fds.get() == nullptr)) {
+    if (UNLIKELY(event_reach_epoll_fds_.get() == nullptr)) {
         FlashDynamicBitSet *bit_set = nullptr;
         socket_fd_bit_set.Pop(bit_set);
-        event_reach_epoll_fds.reset(bit_set);
-        if (UNLIKELY(event_reach_epoll_fds.get() == nullptr)) {
+        event_reach_epoll_fds_.reset(bit_set);
+        if (UNLIKELY(event_reach_epoll_fds_.get() == nullptr)) {
             UBS_VLOG_ERR("allocate memory for FlashDynamicBitSet failed.\n");
             ret = -1;
             goto do_rearm;
@@ -186,24 +184,33 @@ ALWAYS_INLINE int UmqShareJfrEpollRunnerOps::ProcessShareJfrEvent(const struct e
             }
         }
 
-        event_reach_sockets->ClearAll();
-        event_reach_epoll_fds->ClearAll();
+        event_reach_sockets_->ClearAll();
+        event_reach_epoll_fds_->ClearAll();
 
         epoll_data_t event_data{};
         std::vector<SocketPtr> socket_ptrs;
         std::vector<AsyncEventPoll *> readable_epoll_fds;
-        SiftSocketEventsWithUmqBuffers(buf, pollNum, *event_reach_sockets, socket_ptrs);
+        bool direct_dispatched = false;
+        SiftSocketEventsWithUmqBuffers(buf, pollNum, *event_reach_sockets_, socket_ptrs);
         for (auto &obj : socket_ptrs) {
             auto socket_obj = obj.Get();
             ((UmqSocket *)socket_obj)->NewRxEpollIn();
             auto epoll_fd_obj = (AsyncEventPoll *)(((SocketBase *)socket_obj)->GetAddedEpollFd(event_data));
             if (LIKELY(epoll_fd_obj != nullptr)) {
+                // Direct dispatch: enqueue only, flush once after the batch
+                if (TryDirectDispatchEvent(EPOLLIN, event_data, false)) {
+                    direct_dispatched = true;
+                    continue;
+                }
                 epoll_fd_obj->AddReadableEvent(EPOLLIN, event_data);
-                if (!event_reach_epoll_fds->Test(epoll_fd_obj->GetEpollFd())) {
+                if (!event_reach_epoll_fds_->Test(epoll_fd_obj->GetEpollFd())) {
                     readable_epoll_fds.emplace_back(epoll_fd_obj);
-                    event_reach_epoll_fds->Set(epoll_fd_obj->GetEpollFd());
+                    event_reach_epoll_fds_->Set(epoll_fd_obj->GetEpollFd());
                 }
             }
+        }
+        if (direct_dispatched) {
+            FlushDirectDispatch();
         }
 
         for (auto epoll_fd : readable_epoll_fds) {

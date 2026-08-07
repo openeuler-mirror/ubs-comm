@@ -165,9 +165,70 @@ private:
 };
 
 template <EpollRunnerType T>
+class ExternalDirectPollerEpollRunnerBackend : public EpollRunnerBackend {
+public:
+    explicit ExternalDirectPollerEpollRunnerBackend(EpollRunner<T> *runner) : runner_(runner) {}
+
+    int Start() override
+    {
+        ops_ = GlobalSetting::UBS_POLLER_OPS;
+        if (ops_ == nullptr || ops_->add_direct_poller == nullptr || ops_->remove_direct_poller == nullptr) {
+            UBS_VLOG_ERR("async_epoll external direct poller ops is invalid\n");
+            errno = EINVAL;
+            return -1;
+        }
+
+        if (ops_->add_direct_poller(runner_->epoll_fd_, this, ProcessEventCb, &poller_) != 0) {
+            UBS_VLOG_ERR("async_epoll external direct poller add failed: %d : %s\n", errno, strerror(errno));
+            return -1;
+        }
+        started_ = true;
+        return 0;
+    }
+
+    void Stop() override
+    {
+        if (!started_) {
+            return;
+        }
+        ops_->remove_direct_poller(poller_, runner_->epoll_fd_);
+        poller_ = nullptr;
+        started_ = false;
+    }
+
+private:
+    static int ProcessEventCb(void *arg, const struct epoll_event *event)
+    {
+        auto *backend = static_cast<ExternalDirectPollerEpollRunnerBackend<T> *>(arg);
+        if (UNLIKELY(backend == nullptr || backend->runner_ == nullptr || event == nullptr)) {
+            return 0;
+        }
+
+        RunnerEventData event_data{};
+        event_data.u64 = event->data.u64;
+        if (UNLIKELY(event_data.event_data.type == RUNNER_EVENT_TYPE_STOP)) {
+            UBS_VLOG_DEBUG("async_epoll direct poller stop event received\n");
+            return 1;
+        }
+
+        backend->runner_->ProcessOneEvent(*event);
+        return 0;
+    }
+
+    EpollRunner<T> *runner_;
+    u_external_poller_ops_t *ops_{nullptr};
+    void *poller_{nullptr};
+    bool started_{false};
+};
+
+template <EpollRunnerType T>
 std::unique_ptr<EpollRunnerBackend> EpollRunner<T>::CreateBackend()
 {
     if (GlobalSetting::UBS_POLLER_OPS != nullptr) {
+        if (GlobalSetting::UBS_POLLER_OPS->add_direct_poller != nullptr &&
+            GlobalSetting::UBS_POLLER_OPS->remove_direct_poller != nullptr) {
+            return std::unique_ptr<EpollRunnerBackend>(new ExternalDirectPollerEpollRunnerBackend<T>(this));
+        }
         return std::unique_ptr<EpollRunnerBackend>(new ExternalPollerEpollRunnerBackend<T>(this));
     }
     return std::unique_ptr<EpollRunnerBackend>(new PthreadEpollRunnerBackend<T>(this));
