@@ -53,6 +53,19 @@ UBS_API int UB_API_WRAP(close)(int fd)
     if (GlobalSetting::UBS_NATIVE_TCP_MODE) {
         return LibcApi::close(fd);
     }
+    bool need_shutdown = false;
+    {
+        SocketPtr close_sock = ArraySet<Socket>::GetInstance().GetItem(fd);
+        // 跳过 listen fd：shutdown 后 accept() 持续返回 EINVAL，brpc accept 循环会忙循环；且 listen fd 无 writev。
+        need_shutdown = (close_sock != nullptr && close_sock->create_type_ != SOCK_CREATE_TYPE_LISTEN);
+    }
+    if (need_shutdown) {
+        // 关闭窗口：OverrideItem 移除 ArraySet 后，socket 析构会执行 UMQ 拆除(毫秒级)，期间 ArraySet
+        // 已空但 fd 仍开，并发 writev 会回退到原生 TCP 把真实数据发到对端(对端 UMQ 模式读不到，导致
+        // 残留数据堵住 FIN 检测、socket 泄漏)。先 shutdown(不释放 fd 号、不改变拆除顺序)使该窗口内
+        // writev 拿到 EPIPE，并立即向对端发 FIN。shutdown 仅置状态，fd 在 UMQ 拆除期间仍有效。
+        LibcApi::shutdown(fd, SHUT_RDWR);
+    }
     ArraySet<Socket>::GetInstance().OverrideItem(fd, nullptr);
     return close(fd);
 }
