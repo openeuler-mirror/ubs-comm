@@ -26,6 +26,7 @@
 #include "profiling/trace/ubsocket_trace.h"
 #include "ubsocket_struct_helper.h"
 #include "under_api/dl_api.h"
+#include "under_api/dl_libc_api.h"
 
 using namespace ock::ubs;
 
@@ -239,6 +240,16 @@ void ubsocket_uninit()
     // 用户需要在程序退出时调用 ubsocket_uninit 保证所有的 socket ref 释放，否则会延迟至 ArraySet 单例析构。在 brpc 场
     // 景下，由于 brpc worker 不会主动 join, worker 可能仍会尝试访问 ArraySet<Socket> 或者 ArraySet<EventPoll>
     TxCqePoller::Instance().Stop();
+    // 拆除 socket 前先 shutdown 所有 fd：uninit 期间 brpc worker 线程可能仍在 writev，此时 ArraySet
+    // 已释放但 fd 仍开，writev 会回退到原生 TCP 把真实数据发到对端(对端 UMQ 模式读不到，导致残留数据
+    // 堵住 FIN 检测、socket 泄漏)。shutdown(SHUT_RDWR) 使窗口内 writev 拿到 EPIPE，并立即向对端发 FIN。
+    // 注意跳过 listen fd：shutdown 后 accept() 会持续返回 EINVAL，而 brpc 的 accept 循环对非 EAGAIN
+    // 错误是 continue 重试，会导致 accept bthread 忙循环；且 listen fd 上 brpc 从不 writev，无收益。
+    ArraySet<Socket>::GetInstance().ForEach([](int, Socket *sock) {
+        if (sock != nullptr && sock->create_type_ != SOCK_CREATE_TYPE_LISTEN) {
+            LibcApi::shutdown(sock->Fd(), SHUT_RDWR);
+        }
+    });
     ArraySet<Socket>::GetInstance().ReleaseAll();
     ArraySet<EventPoll>::GetInstance().ReleaseAll();
     CleanAllSocketEpollMappers();
