@@ -35,6 +35,10 @@ static void *PtrFloorToBoundary(void *ptr)
     return (void *)((uint64_t)ptr & ~umq::UmqSetting::FloorMask());
 }
 
+// Allocate a single UB page (8K). The returned pointer is the Block data area, suitable for
+// use as the head of a zero-copy Block chain during UB receive, or as a staging buffer for send.
+// For send buffers that must hold more than one page of data, use malloc() instead and call
+// SendDataUb() which handles the UB zero-copy requirement by staging through UB pages.
 static void *AllocUbBuf(size_t dataSize)
 {
     // UMQ buffer allocation must use the full page size so that
@@ -62,6 +66,52 @@ static void FreeUbBuf(void *data)
     }
     Block *block = reinterpret_cast<Block *>(PtrFloorToBoundary(data));
     block->DecRef();
+}
+
+// Send data over a UB socket in page-sized chunks.
+// UB writev uses zero-copy (UmqIovConverter), which requires each chunk of data to reside
+// within a UB-allocated page so that DataToBlock() can locate the Block header.  This helper
+// allocates a UB staging page for each chunk, copies the data in, posts it via ubsocket_writev,
+// and then releases the staging page (safe because PostSend calls IncRef on the Block).
+// The caller's data buffer can be any readable memory (e.g. malloc).
+//
+// Returns the total number of bytes sent on success, or -1 on fatal error.
+static ssize_t SendDataUb(int fd, const uint8_t *data, size_t len)
+{
+    size_t chunkSize = umq::UmqSetting::GetIOBufSize();
+    size_t totalSent = 0;
+
+    while (totalSent < len) {
+        size_t thisChunk = std::min(chunkSize, len - totalSent);
+
+        void *ubPage = AllocUbBuf(thisChunk);
+        if (ubPage == nullptr) {
+            errno = ENOMEM;
+            return -1;
+        }
+        memcpy(ubPage, data + totalSent, thisChunk);
+
+        struct iovec iov[1];
+        iov[0].iov_base = ubPage;
+        iov[0].iov_len = thisChunk;
+
+        ssize_t sent = ubsocket_writev(fd, iov, 1);
+
+        // Free the staging page now — PostSend already called IncRef on the Block, so the
+        // page stays alive until the TX completion does the matching DecRef.
+        FreeUbBuf(ubPage);
+
+        if (sent < 0) {
+            if (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR) {
+                usleep(100);  // brief back-off to avoid spinning on a full TX queue
+                continue;
+            }
+            std::cout << "Error: writev failed, errno: " << errno << std::endl;
+            return -1;
+        }
+        totalSent += static_cast<size_t>(sent);
+    }
+    return static_cast<ssize_t>(totalSent);
 }
 
 constexpr int MAX_EVENTS = 16;
@@ -448,12 +498,8 @@ SubCommandData::DataClient::~DataClient()
 void SubCommandData::DataClient::Cleanup()
 {
     if (sendBuf_) {
-        bool isUb = cmd_.IsUbProtocol();
-        if (isUb) {
-            FreeUbBuf(sendBuf_);
-        } else {
-            free(sendBuf_);
-        }
+        // sendBuf_ is always malloc'd (see Run()), regardless of protocol
+        free(sendBuf_);
         sendBuf_ = nullptr;
     }
     if (recvUbChunk_) {
@@ -605,7 +651,12 @@ int SubCommandData::DataClient::SendOneMessage(TokenBucket &tokenBucket, uint64_
     memcpy(sendBuf_ + sizeof(uint32_t) * 2, &msgSize, sizeof(uint32_t));
 
     size_t totalLen = HEADER_SIZE + static_cast<size_t>(msgSize);
-    ssize_t sent = SendMessage(fd_, sendBuf_, totalLen, cmd_.IsUbProtocol());
+    ssize_t sent;
+    if (cmd_.IsUbProtocol()) {
+        sent = SendDataUb(fd_, sendBuf_, totalLen);
+    } else {
+        sent = SendMessage(fd_, sendBuf_, totalLen, false);
+    }
     if (sent < 0) {
         if (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR) {
             return 0;
@@ -744,6 +795,16 @@ int SubCommandData::DataClient::ProcessEvents(epoll_event *events, int nfds, Tok
         if (events[i].events & (EPOLLERR | EPOLLHUP)) {
             return HandleEpollError();
         }
+
+        // Edge-triggered epoll: EPOLLOUT may have been processed above while the window was full.
+        // After EPOLLIN acks freed window slots, we must try sending again — the socket has been
+        // writable all along, so no new EPOLLOUT transition will fire.
+        if (msgSent_ < cmd_.msgCount_ && outstanding_ < kWindowSize) {
+            int ret = HandleEpollOut(totalBytesSent, tokenBucket);
+            if (ret < 0) {
+                return ret;
+            }
+        }
     }
     return 0;
 }
@@ -789,21 +850,15 @@ int SubCommandData::DataClient::Run()
     }
 
     size_t sendDataSize = HEADER_SIZE + static_cast<size_t>(cmd_.msgSize_);
-    if (isUb) {
-        sendBuf_ = reinterpret_cast<uint8_t *>(AllocUbBuf(sendDataSize));
-    } else {
-        sendBuf_ = reinterpret_cast<uint8_t *>(malloc(sendDataSize));
-    }
+    // sendBuf_ is always malloc'd — SendDataUb() handles the UB zero-copy requirement by
+    // staging through UB pages internally.
+    sendBuf_ = reinterpret_cast<uint8_t *>(malloc(sendDataSize));
 
     acked_.resize(cmd_.msgCount_, false);
     if (!sendBuf_ || !recvBuf_ || (isUb && !recvUbChunk_)) {
         std::cout << "Error: failed to allocate buffer" << std::endl;
         if (sendBuf_) {
-            if (isUb) {
-                FreeUbBuf(sendBuf_);
-            } else {
-                free(sendBuf_);
-            }
+            free(sendBuf_);
             sendBuf_ = nullptr;
         }
         if (recvUbChunk_) {
@@ -933,12 +988,8 @@ void SubCommandData::DataServer::Cleanup()
             free(state.recvBuf);
         }
         if (state.sendBuf) {
-            bool ubProto = cmd_.IsUbProtocol();
-            if (ubProto) {
-                FreeUbBuf(state.sendBuf);
-            } else {
-                free(state.sendBuf);
-            }
+            // sendBuf is always malloc'd (see AcceptClient()), regardless of protocol
+            free(state.sendBuf);
         }
     }
     clients_.clear();
@@ -1046,12 +1097,9 @@ int SubCommandData::DataServer::AcceptClient()
         recvUbChunk = reinterpret_cast<uint8_t *>(AllocUbBuf(chunkSize));
     }
     uint8_t *sendBuf = nullptr;
-    if (isUb) {
-        size_t sendDataSize = umq::UmqSetting::GetIOBufSize();
-        sendBuf = reinterpret_cast<uint8_t *>(AllocUbBuf(sendDataSize));
-    } else {
-        sendBuf = reinterpret_cast<uint8_t *>(malloc(bufSize));
-    }
+    // sendBuf is always malloc'd — SendDataUb() handles the UB zero-copy requirement by
+    // staging through UB pages internally.
+    sendBuf = reinterpret_cast<uint8_t *>(malloc(bufSize));
     if (!recvBuf || !sendBuf || (isUb && !recvUbChunk)) {
         std::cout << "Error: failed to allocate buffer for client " << fd << std::endl;
         if (recvUbChunk) {
@@ -1061,11 +1109,7 @@ int SubCommandData::DataServer::AcceptClient()
             free(recvBuf);
         }
         if (sendBuf) {
-            if (isUb) {
-                FreeUbBuf(sendBuf);
-            } else {
-                free(sendBuf);
-            }
+            free(sendBuf);
         }
         close(fd);
         return -1;
@@ -1086,11 +1130,7 @@ int SubCommandData::DataServer::AcceptClient()
             FreeUbBuf(recvUbChunk);
         }
         free(recvBuf);
-        if (ubProto) {
-            FreeUbBuf(sendBuf);
-        } else {
-            free(sendBuf);
-        }
+        free(sendBuf);
         close(fd);
         fd = -1;
         clients_.erase(savedFd);
@@ -1106,7 +1146,22 @@ int SubCommandData::DataServer::AcceptClient()
 
 int SubCommandData::DataServer::HandleClientOut(int fd, uint64_t &totalBytesSent)
 {
-    return TrySendPending(fd, totalBytesSent);
+    // First, flush any pending send data left over from a previous EAGAIN.
+    int ret = TrySendPending(fd, totalBytesSent);
+    if (ret < 0) {
+        return ret;
+    }
+
+    // If the pending send was fully drained, try to echo more accumulated received data.
+    // This is necessary with edge-triggered epoll: EPOLLOUT fires when the socket becomes
+    // writable after a send-buffer-full EAGAIN, but HandleClientIn (the only other caller of
+    // TrySendEcho) won't run unless new client data (EPOLLIN) arrives — which may never come
+    // if the client is waiting for these very echoes.
+    auto it = clients_.find(fd);
+    if (it != clients_.end() && it->second.pendingSendSize <= 0) {
+        ret = TrySendEcho(fd, totalBytesSent);
+    }
+    return ret;
 }
 
 int SubCommandData::DataServer::HandleClientIn(int fd, uint64_t &totalBytesRecv, uint64_t &totalBytesSent)
@@ -1130,25 +1185,32 @@ int SubCommandData::DataServer::TrySendPending(int fd, uint64_t &totalBytesSent)
 
     golden::ClientState &state = it->second;
 
-    while (state.pendingSendSize > 0) {
+    if (state.pendingSendSize <= 0) {
+        return 0;
+    }
+
+    ssize_t sent;
+    if (cmd_.IsUbProtocol()) {
+        sent = SendDataUb(fd, state.sendBuf, static_cast<size_t>(state.pendingSendSize));
+    } else {
         struct iovec sendIov[1];
         sendIov[0].iov_base = state.sendBuf;
-        sendIov[0].iov_len = state.pendingSendSize;
-
-        ssize_t sent = cmd_.IsUbProtocol() ? ubsocket_writev(fd, sendIov, 1) : ::writev(fd, sendIov, 1);
-        if (sent < 0) {
-            if (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR) {
-                break;
-            }
-            std::cout << "Error: writev failed, errno: " << errno << std::endl;
-            return -errno;
-        }
-
-        totalBytesSent += sent;
-        state.totalBytesSent += sent;
-        state.msgSent++;
-        state.pendingSendSize -= sent;
+        sendIov[0].iov_len = static_cast<size_t>(state.pendingSendSize);
+        sent = ::writev(fd, sendIov, 1);
     }
+
+    if (sent < 0) {
+        if (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR) {
+            return 0;
+        }
+        std::cout << "Error: writev failed, errno: " << errno << std::endl;
+        return -errno;
+    }
+
+    totalBytesSent += static_cast<uint64_t>(sent);
+    state.totalBytesSent += static_cast<uint64_t>(sent);
+    state.msgSent++;
+    state.pendingSendSize -= sent;
     return 0;
 }
 
@@ -1296,12 +1358,8 @@ void SubCommandData::DataServer::ResetClientState(int fd, uint64_t &totalBytesRe
         free(state.recvBuf);
     }
     if (state.sendBuf) {
-        bool ubProto = cmd_.IsUbProtocol();
-        if (ubProto) {
-            FreeUbBuf(state.sendBuf);
-        } else {
-            free(state.sendBuf);
-        }
+        // sendBuf is always malloc'd (see AcceptClient()), regardless of protocol
+        free(state.sendBuf);
     }
 
     clients_.erase(it);
