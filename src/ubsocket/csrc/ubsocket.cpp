@@ -24,6 +24,7 @@
 #include "profiling/statistics/statistics.h"
 #include "profiling/statistics/ubsocket_print_stats_mgr.h"
 #include "profiling/trace/ubsocket_trace.h"
+#include "profiling/statistics/tx_stat_reporter.h"  // TX-STAT: Init/Finalize 生命周期挂载
 #include "ubsocket_struct_helper.h"
 #include "under_api/dl_api.h"
 #include "under_api/dl_libc_api.h"
@@ -161,6 +162,11 @@ UBS_API int ubsocket_init(u_init_options_t *options)
         }
     }
 
+    /* TX-STAT: 发送侧流控统计探测初始化（单线程，持 GlobalSetting::MUTEX）。
+     * 置于 UmqBackend::Init() 之后、UBS_INITED=true 之前：配置已 LoadEnv 完成，
+     * 且先于任何 TX 收割线程启动，保证 g_tx_stat_on 就绪。 */
+    txstat::TxStatReporter::Instance().Init();
+
     /* step6: register signal handler */
     std::signal(SIGUSR2, ubsocket_handle_signal);
 
@@ -261,6 +267,10 @@ void ubsocket_uninit()
     EpollRunnerFactory::GetInstance(EpollRunnerType::SHARE_JFR_RX_RUNNER).Stop();
     EpollRunnerFactory::GetInstance(EpollRunnerType::TRANSPORT_POOL_TX_RUNNER).Stop();
     EpollRunnerFactory::GetInstance(EpollRunnerType::TRANSPORT_POOL_EVENT_RUNNER).Stop();
+
+    /* TX-STAT: 所有 TX 收割线程（ubs_tp_tx / ubs_tx_poller / 等待队列）均已 Stop，
+     * 此时落最后一窗口增量 + 进程累计总量，并关闭统计文件。 */
+    txstat::TxStatReporter::Instance().Finalize();
 
     umq::UmqBackend::UnInit();
     GlobalSetting::UBS_INITED = false;

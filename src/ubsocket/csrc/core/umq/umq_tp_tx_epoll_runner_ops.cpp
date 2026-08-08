@@ -17,6 +17,8 @@
 #include "umq_tx_helper.h"
 #include "under_api/dl_libc_api.h"
 #include "under_api/dl_umq_api.h"
+#include "profiling/statistics/tx_stat_reporter.h"  // TX-STAT: TxStatReporter::OnTick (复用 1ms timer 线程)
+#include "profiling/statistics/tx_stat_block.h"     // TX-STAT: TxStatReporter::OnTick 采样触发
 
 namespace ock {
 namespace ubs {
@@ -109,8 +111,10 @@ int UmqTpTxEpollRunnerOps::ProcessOneEvent(const struct epoll_event &event)
                     }
                 }
             });
-        } while (poll_cnt > 0);
+        } while (poll_cnt > 0 && err == ops_error_code::OK);  // TX-STAT: fatal CQE 错误立即停止 timer 收割
 
+        // TX-STAT: 复用已 read 出的 expirations（原 [[maybe_unused]]），零额外 syscall 触发采样落盘。
+        txstat::TxStatReporter::Instance().OnTick(expirations);
         return UBS_OK;
     } else if (tx_epoll_event->type == RUNNER_EVENT_TYPE_TP_TX) {
         Locker slock(mutex_);
@@ -167,7 +171,8 @@ int UmqTpTxEpollRunnerOps::ProcessOneEvent(const struct epoll_event &event)
         if (tx_epoll_event->umq_handle == UMQ_INVALID_HANDLE) {
             return UBS_OK; // 已被注销，跳过
         }
-        return UmqTxHelper::PollUmqTxForFcReturn(tx_epoll_event->umq_handle);
+        int fctx_ret = UmqTxHelper::PollUmqTxForFcReturn(tx_epoll_event->umq_handle);  // TX-STAT
+        return fctx_ret;
     } else {
         UBS_VLOG_ERR("async_epoll unknown event:(events:%x, data.type:%lu)\n", event.events, tx_epoll_event->type);
         return UBS_ERROR;

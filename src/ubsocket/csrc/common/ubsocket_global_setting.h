@@ -110,6 +110,13 @@ public:
     static uint32_t UBS_PROBE_MS;
     static uint32_t UBS_PROBE_BATCH;
 
+    /* TX-STAT: 发送侧流控统计探测（默认开启） */
+    static bool UBS_TX_STAT_ENABLE;
+    static uint32_t UBS_TX_STAT_INTERVAL_MS; /* 采样/落盘间隔，下限 1s */
+    static std::string UBS_TX_STAT_FILE;     /* 落盘文件路径，<pid> 自动展开 */
+    static uint32_t UBS_TX_STAT_MAX_MB;      /* 单文件上限，超限轮转 */
+    static uint32_t UBS_TX_STAT_HEARTBEAT_SEC; /* 0=关闭；>0 时即使无异常也周期打一行 */
+
     static UBHandshakeMode UBS_HAND_SHAKE_MODE;
     static uint32_t UBS_THREAD_POOL_SIZE;
     static u_external_poller_ops_t *UBS_POLLER_OPS;

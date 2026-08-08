@@ -1,11 +1,12 @@
 /*
  * Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
  * ubs-comm is licensed under the Mulan PSL v2.
+ * ubs-comm is licensed under the Mulan PSL v2.
  * You can use this software according to the terms and conditions of the Mulan PSL v2.
  * You may obtain a copy of Mulan PSL v2 at:
  *      http://license.coscl.org.cn/MulanPSL2
- * THIS SOFTWARE IS PROVIDED ON AN "AS IS" BASIS, WITHOUT WARRANTIES OF ANY KIND, EITHER EXPRESS OR
- * IMPLIED, INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT, MERCHANTABILITY OR FIT FOR A PARTICULAR PURPOSE.
+ * THIS SOFTWARE IS PROVIDED ON AN "AS IS" BASIS, WITHOUT WARRANTIES OR ANY KIND, EITHER EXPRESS OR
+ * IMPLIED, INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT, MERCHANTABILITY OR FITNESS FOR A PARTICULAR PURPOSE.
  * See the Mulan PSL v2 for more details.
  * Description: Provide statistic result print class
  * Create: 2026
@@ -14,11 +15,14 @@
 #ifndef UBSOCKET_PRINT_STATS_MGR_H
 #define UBSOCKET_PRINT_STATS_MGR_H
 
+#include <deque>
+#include <fcntl.h>
 #include <sys/eventfd.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/time.h>
 #include <sys/un.h>
+#include <unistd.h>
 #include <cmath>
 #include <condition_variable>
 #include <ctime>
@@ -55,13 +59,22 @@ public:
     static void PrintStatsMgrEventLoop()
     {
         PrintStatsMgr *mgr = GetPrintStatsMgr();
-        while (mgr->m_running) {
-            mgr->ProcessStats();
-
-            // for exit quickly
+        while (true) {
+            {
+                std::unique_lock<std::mutex> lock(mgr->m_mutex);
+                if (!mgr->m_running) {
+                    break;
+                }
+            }
+            if (mgr->m_trace_active_) {
+                mgr->ProcessStats();
+            }
+            mgr->DrainExternalLines();  // 在锁外执行，避免递归加锁
             std::unique_lock<std::mutex> lock(mgr->m_mutex);
-            mgr->m_cv.wait_for(lock, std::chrono::seconds(mgr->ubsocketTraceTime), [mgr] { return !mgr->m_running; });
+            mgr->m_cv.wait_for(lock, std::chrono::seconds(mgr->ubsocketTraceTime),
+                               [mgr] { return !mgr->m_running || !mgr->m_ext_lines_.empty(); });
         }
+        mgr->DrainExternalLines();  // 退出前刷净
     }
 
     static void StartStatsCollection(uint64_t traceTime, const std::string &tracePath, uint64_t traceFileSize,
@@ -81,16 +94,101 @@ public:
 
         mgr->CreateDirectory(mgr->ubsocketTraceFilePath);
 
-        if (!mgr->m_running) {
-            mgr->Start();
+        std::lock_guard<std::mutex> lock(mgr->m_mutex);
+        mgr->m_trace_active_ = true;
+        if (mgr->m_event_loop == nullptr) {
+            mgr->m_running = true;
+            mgr->m_event_loop = new std::thread(PrintStatsMgrEventLoop);
         }
     }
 
     static void StopStatsCollection()
     {
         PrintStatsMgr *mgr = GetPrintStatsMgr();
-        if (mgr->m_running) {
-            mgr->Stop();
+        std::unique_lock<std::mutex> lock(mgr->m_mutex);
+        mgr->m_trace_active_ = false;
+        // 不在此停线程：若 TX-STAT 仍激活，线程继续为外部落盘服务。
+        if (!mgr->m_ext_active_ && mgr->m_event_loop != nullptr) {
+            mgr->m_running = false;
+            mgr->m_cv.notify_all();
+            std::thread *t = mgr->m_event_loop;
+            mgr->m_event_loop = nullptr;
+            lock.unlock();
+            t->join();
+            delete t;
+        }
+    }
+
+    // ---- TX-STAT 外部落盘接管（复用本后台线程，不新增线程） ----
+
+    /* TX-STAT 调用：设置落盘路径与上限（打开常驻 fd，写版本头）。失败返回 false。 */
+    bool SetExternalSink(const std::string &path, uint64_t maxMB) noexcept
+    {
+        PrintStatsMgr *mgr = GetPrintStatsMgr();
+        std::lock_guard<std::mutex> lock(mgr->m_mutex);
+        mgr->m_ext_path_ = path;
+        mgr->m_ext_max_bytes_ = maxMB * 1024ULL * 1024ULL;
+        size_t pos = path.find_last_of('/');
+        if (pos != std::string::npos) {
+            mgr->CreateDirectory(path.substr(0, pos));
+        }
+        if (mgr->m_ext_fd_ >= 0) {
+            ::close(mgr->m_ext_fd_);
+        }
+        mgr->m_ext_fd_ = ::open(path.c_str(), O_WRONLY | O_CREAT | O_APPEND | O_CLOEXEC, 0640);
+        if (mgr->m_ext_fd_ < 0) {
+            return false;
+        }
+        const char *hdr = "[TX-STAT] version=1 format=key=value (post=total/ok; fail_ppm=millionths; "
+                          "non-zero post.<err> and cqe.<err> buckets printed)\n";
+        (void)::write(mgr->m_ext_fd_, hdr, std::strlen(hdr));
+        return true;
+    }
+
+    /* TX-STAT 调用：拉起后台线程（drain-only，不打印 kpi）。线程已运行则无操作。 */
+    void EnsureExternalDrain() noexcept
+    {
+        PrintStatsMgr *mgr = GetPrintStatsMgr();
+        std::lock_guard<std::mutex> lock(mgr->m_mutex);
+        mgr->m_ext_active_ = true;
+        if (mgr->m_event_loop == nullptr) {
+            mgr->m_running = true;
+            mgr->m_event_loop = new std::thread(PrintStatsMgrEventLoop);
+        }
+    }
+
+    /* TX-STAT 调用：提交一行（由后台线程异步写盘）。sink 未就绪则丢弃，绝不阻塞调用方。 */
+    void SubmitExternalLine(const char *p, int n) noexcept
+    {
+        if (p == nullptr || n <= 0) {
+            return;
+        }
+        PrintStatsMgr *mgr = GetPrintStatsMgr();
+        std::lock_guard<std::mutex> lock(mgr->m_mutex);
+        if (mgr->m_ext_fd_ < 0) {
+            return;
+        }
+        mgr->m_ext_lines_.emplace_back(p, static_cast<size_t>(n));
+        mgr->m_cv.notify_all();  // 唤醒循环立即排出，低延迟
+    }
+
+    /* TX-STAT Finalize 调用：同步刷盘（确保退出前最后几行落盘）。 */
+    void FlushExternal() noexcept { DrainExternalLines(); }
+
+    /* TX-STAT Finalize 调用：停外部落盘（若 trace 也未激活则停线程）。 */
+    void StopExternalDrain() noexcept
+    {
+        PrintStatsMgr *mgr = GetPrintStatsMgr();
+        std::unique_lock<std::mutex> lock(mgr->m_mutex);
+        mgr->m_ext_active_ = false;
+        if (!mgr->m_trace_active_ && mgr->m_event_loop != nullptr) {
+            mgr->m_running = false;
+            mgr->m_cv.notify_all();
+            std::thread *t = mgr->m_event_loop;
+            mgr->m_event_loop = nullptr;
+            lock.unlock();
+            t->join();
+            delete t;
         }
     }
 
@@ -100,14 +198,34 @@ private:
           ubsocketTraceFileSize(ock::ubs::UBSOCKET_TRACE_FILE_SIZE_DEFAULT),
           m_running(false),
           m_event_loop(nullptr),
-          pidVal(0)
+          pidVal(0),
+          m_trace_active_(false),
+          m_ext_active_(false),
+          m_ext_fd_(-1),
+          m_ext_written_(0),
+          m_ext_max_bytes_(64ULL * 1024 * 1024)
     {
         ubsocketTraceFilePath = "/tmp/ubsocket/log";
     }
 
     ~PrintStatsMgr()
     {
-        Stop();
+        std::unique_lock<std::mutex> lock(m_mutex);
+        m_trace_active_ = false;
+        m_ext_active_ = false;
+        if (m_event_loop != nullptr) {
+            m_running = false;
+            m_cv.notify_all();
+            std::thread *t = m_event_loop;
+            m_event_loop = nullptr;
+            lock.unlock();
+            t->join();
+            delete t;
+        }
+        if (m_ext_fd_ >= 0) {
+            ::close(m_ext_fd_);
+            m_ext_fd_ = -1;
+        }
     }
 
     void CreateDirectory(const std::string &path)
@@ -200,27 +318,31 @@ private:
         ArchiveJSON(cleanPath, pid, filename);
     }
 
-    void Start()
+    /* 后台线程调用：把外部队列里待写的行落盘（含 Rotate）。在 m_mutex 外调用，内部自行加锁。 */
+    void DrainExternalLines() noexcept
     {
-        if (m_event_loop == nullptr) {
-            m_event_loop = new std::thread(PrintStatsMgrEventLoop);
-            m_running = true;
-        }
-    }
-
-    void Stop()
-    {
+        PrintStatsMgr *mgr = GetPrintStatsMgr();
+        std::deque<std::string> batch;
         {
-            std::lock_guard<std::mutex> lock(m_mutex);
-            m_running = false;
-        }
-        m_cv.notify_all();
-        if (m_event_loop != nullptr) {
-            if (m_event_loop->joinable()) {
-                m_event_loop->join();
+            std::lock_guard<std::mutex> lock(mgr->m_mutex);
+            if (mgr->m_ext_lines_.empty()) {
+                return;
             }
-            delete m_event_loop;
-            m_event_loop = nullptr;
+            batch.swap(mgr->m_ext_lines_);
+        }
+        if (mgr->m_ext_fd_ < 0) {
+            return;
+        }
+        for (auto &s : batch) {
+            (void)::write(mgr->m_ext_fd_, s.data(), s.size());
+            mgr->m_ext_written_ += s.size();
+        }
+        if (mgr->m_ext_written_ > mgr->m_ext_max_bytes_) {
+            ::close(mgr->m_ext_fd_);
+            std::string bak = mgr->m_ext_path_ + ".1";
+            ::rename(mgr->m_ext_path_.c_str(), bak.c_str());
+            mgr->m_ext_fd_ = ::open(mgr->m_ext_path_.c_str(), O_WRONLY | O_CREAT | O_APPEND | O_CLOEXEC, 0640);
+            mgr->m_ext_written_ = 0;
         }
     }
 
@@ -233,6 +355,15 @@ private:
     umq_trans_mode_t m_trans_mode;
     std::mutex m_mutex;
     std::condition_variable m_cv;
+
+    /* 外部落盘（TX-STAT）状态 */
+    bool m_trace_active_ = false;  // trace 是否激活（StartStatsCollection 设置）
+    bool m_ext_active_ = false;    // TX-STAT 是否激活（EnsureExternalDrain 设置）
+    std::deque<std::string> m_ext_lines_;
+    std::string m_ext_path_;
+    int m_ext_fd_ = -1;
+    uint64_t m_ext_written_ = 0;
+    uint64_t m_ext_max_bytes_ = 64ULL * 1024 * 1024;
 };
 
 }; // namespace Statistics
