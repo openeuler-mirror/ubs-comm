@@ -18,10 +18,13 @@
 #include "umq_socket.h"
 #include "umq_tp_wait_queue.h"
 #include "umq_tx_helper.h"
+#include "profiling/statistics/tx_stat_block.h"  // TX-STAT: UMQ_POST_* 宏, g_tx_stat_on
 
 namespace ock {
 namespace ubs {
 namespace umq {
+
+using namespace txstat;  // TX-STAT: PostErr/POST_ERR_* 位于 txstat 命名空间
 
 uintptr_t UmqTxOps::AllocTxBuf(uint32_t size, uint32_t count)
 {
@@ -266,6 +269,7 @@ int UmqTxOps::PostSend(const SocketPtr &sock, uintptr_t buf, uint32_t batch, con
     TRACE_UPDATE_WRITE_LAST_END(trace, CORE_WRITE_UMQ_POST);
     if (ret == UMQ_SUCCESS) {
         // 全部 post成功
+        UMQ_POST_OK_ADD();  // TX-STAT: 提交成功计数
         tx_queue_avail_num_.fetch_sub(batch, std::memory_order_acq_rel);
         PROF_END(CORE_WRITE_UMQ_POST, true);
         if (GlobalSetting::UBS_TRACE_ENABLED) {
@@ -299,8 +303,10 @@ int UmqTxOps::PostSend(const SocketPtr &sock, uintptr_t buf, uint32_t batch, con
                 // 目前版本号仅会在通知可写时增加，如果此时 CAS 失败，说明一个可写通知已经送达，这个时候不会改
                 // 写它的 writable 属性。在之后 EpollCtlMod 时可以检测到它是可写的，会补发一个可写通知
                 umq_socket->SetNotWritableReadyIfUnchanged(pre);
+                UMQ_POST_ERR_ADD(POST_ERR_EAGAIN_ALL);  // TX-STAT: 全部 post 失败（信用耗尽）
                 need_fc_awake_.store(true, std::memory_order_relaxed);
             } else {
+                UMQ_POST_ERR_ADD(POST_ERR_EAGAIN_PART);  // TX-STAT: 部分 post 成功、部分失败
                 // 在部分数据写入成功时出现 EAGAIN, 说明 umq 的流控 credit 不足，它会发起另一个流控 credit 请
                 // 求。ubsocket 对此不关注。
                 //
@@ -314,13 +320,16 @@ int UmqTxOps::PostSend(const SocketPtr &sock, uintptr_t buf, uint32_t batch, con
                 //   - 不过已经是在等待 EPOLLOUT, 为什么还会在 EPOLLOUT 到达前调用 writev 呢？
             }
         } else if (errno == ETIMEDOUT) {
+            UMQ_POST_ERR_ADD(POST_ERR_ETIMEDOUT);  // TX-STAT: 接收对端流控 credit 回复超时 (默认1s)
             // 接收对端流控 credit 回复超时 (默认1s)
             errno = EIO;
             return -1;
         } else if (ret == -UMQ_ERR_EFLOWCTL || ret == -UMQ_ERR_EFLOWCTL_FATAL || ret == -UMQ_ERR_EFLOWCTL_EAGAIN) {
+            UMQ_POST_ERR_ADD(POST_ERR_EFLOWCTL);  // TX-STAT: 流控失败（含 FATAL/EAGAIN）
             errno = EIO;
             return -1;
         } else if (errno == EMLINK) {
+            UMQ_POST_ERR_ADD(POST_ERR_EMLINK);  // TX-STAT: jetty pool 繁忙，无法分配 jetty node
             // jetty pool 繁忙，无法分配 jetty node
             UBS_VLOG_DEBUG(
                 "[Debug] umq_post() suspended: no available jetty. Queued for automatic retry. socket fd: %d\n",
@@ -337,6 +346,7 @@ int UmqTxOps::PostSend(const SocketPtr &sock, uintptr_t buf, uint32_t batch, con
             // umq 在部分写成功时，仍旧会返回 ENOBUFS 表示 jetty pool 没有足够的 qbuf. 不过存在一种可能，如果
             // 正好被 PollTx 释放了资源，那么此 jetty node 还是可写的，尝试一下
             if (all_failed) {
+                UMQ_POST_ERR_ADD(POST_ERR_ENOBUFS_ALL);  // TX-STAT: 全部 post 失败（jetty/qbuf 池耗尽）
                 UBS_VLOG_DEBUG(
                     "[Debug] umq_post() suspended: no enough buffers. Queued for automatic retry. socket fd: %d\n",
                     sock->raw_socket_);
@@ -344,12 +354,15 @@ int UmqTxOps::PostSend(const SocketPtr &sock, uintptr_t buf, uint32_t batch, con
                 // 写它的 writable 属性。在之后 EpollCtlMod 时可以检测到它是可写的，会补发一个可写通知
                 umq_socket->SetNotWritableReadyIfUnchanged(pre);
                 errno = EAGAIN;
+            } else {
+                UMQ_POST_ERR_ADD(POST_ERR_ENOBUFS_PART);  // TX-STAT: 部分 post 成功、部分失败
             }
         } else {
             UBS_VLOG_ERR("[UMQ_API] umq_post() failed for TX, local umq: %llu, ret: %d, "
                          "mapped errno: %d(%s), original errno: %d\n",
                          static_cast<unsigned long long>(local_umqh_), ret, errno,
                          UmqErrnoConverter::GetErrorDescription(UmqOperation::WRITEV, ret), savedErrno);
+            UMQ_POST_ERR_ADD(POST_ERR_OTHER);  // TX-STAT
             flagEIO = 1;
         }
         umq_buf_list_t head = {bad_qbuf};
@@ -420,6 +433,7 @@ int UmqTxOps::PostSend(const SocketPtr &sock, uintptr_t buf, uint32_t batch, con
     } else {
         PROF_END(CORE_WRITE_UMQ_POST, false);
         int savedErrno = errno;
+        UMQ_POST_ERR_ADD(POST_ERR_NO_BADQBUF);  // TX-STAT: umq_post 返回无 bad_qbuf 的异常分支
         errno = UmqErrnoConverter::Convert(UmqOperation::WRITEV, ret, savedErrno);
         UBS_VLOG_ERR("[UMQ_API] umq_post() failed for TX without bad_qbuf, "
                      "local umq: %llu, ret: %d, mapped errno: %d(%s), original errno: %d\n",

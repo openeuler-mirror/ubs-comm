@@ -49,6 +49,11 @@ uint64_t GlobalSetting::UBS_TRACE_FILE_SIZE = UBSOCKET_TRACE_FILE_SIZE_DEFAULT;
 std::string GlobalSetting::UBS_TRACE_FILE_PATH = "/tmp/ubsocket/log";
 uint32_t GlobalSetting::UBS_PROBE_MS = 1000;
 uint32_t GlobalSetting::UBS_PROBE_BATCH = 10;
+bool GlobalSetting::UBS_TX_STAT_ENABLE = UBSOCKET_TX_STAT_ENABLE_DEFAULT;
+uint32_t GlobalSetting::UBS_TX_STAT_INTERVAL_MS = UBSOCKET_TX_STAT_INTERVAL_MS_DEFAULT;
+std::string GlobalSetting::UBS_TX_STAT_FILE = UBSOCKET_TX_STAT_FILE_DEFAULT;
+uint32_t GlobalSetting::UBS_TX_STAT_MAX_MB = UBSOCKET_TX_STAT_MAX_MB_DEFAULT;
+uint32_t GlobalSetting::UBS_TX_STAT_HEARTBEAT_SEC = UBSOCKET_TX_STAT_HEARTBEAT_SEC_DEFAULT;
 bool GlobalSetting::UBS_BACKUP_LINK_ENABLED = true;
 LinkSelectionPolicy GlobalSetting::LINK_SELECTION_POLICY = LinkSelectionPolicy::BONDING_BACKUP;
 uint32_t GlobalSetting::UBS_PORT_COOLDOWN_SEC = 60;
@@ -84,6 +89,11 @@ uint32_t GlobalSetting::UBS_PORT_COOLDOWN_SEC = 60;
 #define ENV_BACKUP_LINK_ENABLED "UBSOCKET_BACKUP_LINK_ENABLE"
 #define ENV_PORT_COOLDOWN_SEC "UBSOCKET_PORT_COOLDOWN_SEC"
 #define ENV_READV_UNLIMITED "UBSOCKET_READV_UNLIMITED"
+#define ENV_TX_STAT_ENABLE "UBSOCKET_TX_STAT_ENABLE"
+#define ENV_TX_STAT_INTERVAL_MS "UBSOCKET_TX_STAT_INTERVAL_MS"
+#define ENV_TX_STAT_FILE "UBSOCKET_TX_STAT_FILE"
+#define ENV_TX_STAT_MAX_MB "UBSOCKET_TX_STAT_MAX_MB"
+#define ENV_TX_STAT_HEARTBEAT_SEC "UBSOCKET_TX_STAT_HEARTBEAT_SEC"
 
 void GlobalSetting::AddRules() noexcept
 {
@@ -104,6 +114,9 @@ void GlobalSetting::AddRules() noexcept
         {ENV_SPLIT_TRACE_MAX_SOCKETS, false, 1, UINT32_MAX},
         {ENV_UBS_THREAD_POOL_SIZE, false, 1, UINT32_MAX},
         {ENV_PORT_COOLDOWN_SEC, false, 1, 300},
+        {ENV_TX_STAT_INTERVAL_MS, false, UBSOCKET_TX_STAT_INTERVAL_MS_MIN, UBSOCKET_TX_STAT_INTERVAL_MS_MAX},
+        {ENV_TX_STAT_MAX_MB, false, UBSOCKET_TX_STAT_MAX_MB_MIN, UBSOCKET_TX_STAT_MAX_MB_MAX},
+        {ENV_TX_STAT_HEARTBEAT_SEC, false, 0, UBSOCKET_TX_STAT_HEARTBEAT_SEC_MAX},
     };
 
     /* str enum rules: name, required, enum */
@@ -119,12 +132,14 @@ void GlobalSetting::AddRules() noexcept
                                     {ENV_VAR_CLI, false, "true|false"},
                                     {ENV_VAR_PROBE, false, "true|false"},
                                     {ENV_BACKUP_LINK_ENABLED, true, "true|false"},
-                                    {ENV_READV_UNLIMITED, true, "true|false"}};
+                                    {ENV_READV_UNLIMITED, true, "true|false"},
+                                    {ENV_TX_STAT_ENABLE, false, "true|false"}};
 
     /* str not empty rules: name, required, maxLen */
     StrNotEmptyRule rules_str_not_empty[] = {{ENV_PROF_DUMP_PATH, false, UBSOCKET_TRACE_FILE_PATH_LEN_MAX},
                                              {ENV_TRACE_FILE_PATH, false, UBSOCKET_TRACE_FILE_PATH_LEN_MAX},
-                                             {ENV_SPLIT_TRACE_LEVEL, false, UBSOCKET_TRACE_FILE_PATH_LEN_MAX}};
+                                             {ENV_SPLIT_TRACE_LEVEL, false, UBSOCKET_TRACE_FILE_PATH_LEN_MAX},
+                                             {ENV_TX_STAT_FILE, false, UBSOCKET_TX_STAT_FILE_LEN_MAX}};
 
     for (auto &item : rules_int64) {
         Validator::Instance().AddNumRule(item);
@@ -347,6 +362,22 @@ Result GlobalSetting::LoadEnv() noexcept
 
     if (GetEnvAndValidate(ENV_PORT_COOLDOWN_SEC, envValue)) {
         UBS_PORT_COOLDOWN_SEC = static_cast<uint32_t>(envValue);
+    }
+
+    if (GetEnvAndValidate(ENV_TX_STAT_ENABLE, strEnvValue)) {
+        UBS_TX_STAT_ENABLE = Func::BoolFromStr(strEnvValue);
+    }
+    if (GetEnvAndValidate(ENV_TX_STAT_INTERVAL_MS, envValue)) {
+        UBS_TX_STAT_INTERVAL_MS = static_cast<uint32_t>(envValue);
+    }
+    if (GetEnvAndValidate(ENV_TX_STAT_MAX_MB, envValue)) {
+        UBS_TX_STAT_MAX_MB = static_cast<uint32_t>(envValue);
+    }
+    if (GetEnvAndValidate(ENV_TX_STAT_HEARTBEAT_SEC, envValue)) {
+        UBS_TX_STAT_HEARTBEAT_SEC = static_cast<uint32_t>(envValue);
+    }
+    if (GetEnvAndValidateNotEmpty(ENV_TX_STAT_FILE, strEnvValue)) {
+        UBS_TX_STAT_FILE = strEnvValue;
     }
 
     if (GetEnvAndValidateNotEmpty(ENV_SPLIT_TRACE_LEVEL, strEnvValue)) {

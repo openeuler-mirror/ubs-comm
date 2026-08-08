@@ -20,6 +20,7 @@
 #include "common/ubsocket_scope_exit.h"
 #include "ubsocket_data_tx.h"
 #include "ubsocket_socket.h"
+#include "profiling/statistics/tx_stat_reporter.h"  // TX-STAT: SINGLE 模式复用 ubs_tx_poller(100ms) 线程采样
 
 namespace ock {
 namespace ubs {
@@ -188,6 +189,8 @@ void TxCqePoller::RunInThread() noexcept
                 uint64_t expirations = 0;
                 ssize_t s = LibcApi::read(timer_fd_, &expirations, sizeof(expirations));
                 (void)s;
+                // TX-STAT: SINGLE 模式下复用本 100ms timer 线程触发采样落盘（零额外 syscall）。
+                txstat::TxStatReporter::Instance().OnTick(expirations);
                 need_poll = true;
             }
         }

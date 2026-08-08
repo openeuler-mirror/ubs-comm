@@ -1,17 +1,18 @@
 /*
-* Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
-* ubs-comm is licensed under the Mulan PSL v2.
-* You can use this software according to the terms and conditions of the Mulan PSL v2.
-* You may obtain a copy of Mulan PSL v2 at:
-*      http://license.coscl.org.cn/MulanPSL2
-* THIS SOFTWARE IS PROVIDED ON AN "AS IS" BASIS, WITHOUT WARRANTIES OF ANY KIND, EITHER EXPRESS OR
-* IMPLIED, INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT, MERCHANTABILITY OR FIT FOR A PARTICULAR PURPOSE.
-* See the Mulan PSL v2 for more details.
-*/
+ * Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
+ * ubs-comm is licensed under the Mulan PSL v2.
+ * You can use this software according to the terms and conditions of the Mulan PSL v2.
+ * You may obtain a copy of Mulan PSL v2 at:
+ *      http://license.coscl.org.cn/MulanPSL2
+ * THIS SOFTWARE IS PROVIDED ON AN "AS IS" BASIS, WITHOUT WARRANTIES OF ANY KIND, EITHER EXPRESS OR
+ * IMPLIED, INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT, MERCHANTABILITY OR FIT FOR A PARTICULAR PURPOSE.
+ * See the Mulan PSL v2 for more details.
+ */
 
 #include "umq_tx_helper.h"
 #include "common/ubsocket_port_cooldown.h"
 #include "iobuf/ubsocket_iobuf.h"
+#include "profiling/statistics/tx_stat_block.h"  // TX-STAT: UMQ_CQE_ERR_ADD 宏
 #include "profiling/trace/ubsocket_trace.h"
 #include "umq_errno_converter.h"
 #include "umq_qbuf_list.h"
@@ -223,6 +224,28 @@ void UmqTxHelper::LogTxCqeErrorMsg(umq_buf_t *buf)
     int mappedErrno = UmqErrnoConverter::ConvertBufStatus(UmqOperation::WRITEV, bufStatus, errno);
     const char *desc = UmqErrnoConverter::GetBufStatusDescription(UmqOperation::WRITEV, bufStatus);
     UBS_VLOG_ERR("cqe error: buf status %lu, mapped errno: %d, desc: %s\n", buf->status, mappedErrno, desc);
+
+    // TX-STAT: 发送完成侧异常计数（埋点 B）。调用方已保证 status != 0（成功态 UMQ_BUF_SUCCESS 在下方 switch 提前返回）。
+    // 防御性守卫：显式拦截成功态，确保即便未来调用方变化（成功 CQE 也进入本函数），也不会被误计为 CQE_ERR_OTHER。
+    //            （当前 UMQ_BUF_SUCCESS==0 且调用方用 status!=0 过滤，正常路径不会命中此处；此拦截为双重保险。）
+    if (bufStatus == UMQ_BUF_SUCCESS) {
+        return;
+    }
+    ::ock::ubs::txstat::CqeErr cqe_bucket;
+    switch (bufStatus) {
+        case UMQ_BUF_RNR_RETRY_CNT_EXC_ERR:  cqe_bucket = ::ock::ubs::txstat::CQE_ERR_RNR;  break;
+        case UMQ_BUF_ACK_TIMEOUT_ERR:         cqe_bucket = ::ock::ubs::txstat::CQE_ERR_ACK_TIMEOUT; break;
+        case UMQ_FAKE_BUF_FC_ERR:             cqe_bucket = ::ock::ubs::txstat::CQE_ERR_FC;   break;
+        case UMQ_BUF_REM_RESP_LEN_ERR:
+        case UMQ_BUF_REM_UNSUPPORTED_REQ_ERR:
+        case UMQ_BUF_REM_OPERATION_ERR:
+        case UMQ_BUF_REM_ACCESS_ABORT_ERR:    cqe_bucket = ::ock::ubs::txstat::CQE_ERR_REMOTE; break;
+        case UMQ_BUF_LOC_LEN_ERR:
+        case UMQ_BUF_LOC_OPERATION_ERR:
+        case UMQ_BUF_LOC_ACCESS_ERR:          cqe_bucket = ::ock::ubs::txstat::CQE_ERR_LOCAL;  break;
+        default:                              cqe_bucket = ::ock::ubs::txstat::CQE_ERR_OTHER; break;
+    }
+    UMQ_CQE_ERR_ADD(cqe_bucket);
 
     switch (buf->status) {
         case UMQ_BUF_SUCCESS:
