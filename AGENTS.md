@@ -263,6 +263,11 @@ epoll_ctl(epfd, EPOLL_CTL_ADD, fd, &event);
 
 在经过 ubsocket 之后，对应的 fd 在 epfd 中该关注什么事件就是怎样的，对于其他 socket API、epoll API 都是如此。
 
+### 性能分析参考
+
+> **打点分析文档**: `doc/ubsocket/performance/UBSOCKET-PERF-TRACEPOINT-ANALYSIS.ch.md`
+> 涵盖：FinalizeIo p99 长尾子阶段诊断（7 个子 PROF）、umq buf 字段 init memset 优化（DONE_ALLOC p99 -23.6%）、umq pool 内存布局重写 patch 审查、NotifyReadable 批处理失败经验。
+
 ### POSIX API 覆盖状态
 
 **已实现(14个)**: `socket`, `close`, `shutdown`, `bind`, `listen`, `accept`, `connect`, `readv`, `writev`, `getsockopt`, `setsockopt`, `epoll_create`, `epoll_ctl`, `epoll_wait`

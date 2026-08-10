@@ -100,6 +100,12 @@ typedef struct {
      * batch of dispatch_event calls to wake up all queued handlers at once.
      */
     void (*dispatch_flush)();
+    /*
+     * optional; host-provided yield for the unified active loop's
+     * inter-round yield (e.g. brpc's bthread yield). NULL falls back to
+     * sched_yield (dedicated-pthread semantics).
+     */
+    void (*poller_yield)();
 } u_external_poller_ops_t;
 
 /*

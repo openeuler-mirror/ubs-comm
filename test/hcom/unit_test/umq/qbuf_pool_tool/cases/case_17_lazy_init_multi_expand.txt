@@ -1,0 +1,12 @@
+# case 17: lazy 1M — multiple expansion rounds
+# Alloc 4 x 1M bufs with expansion_size=2M (2 blocks per expansion).
+# Should trigger 2 expansion rounds.
+init count=3 mult=16 base=4K mode=split scaleCap=on totalSz=200M expSz=2M lazyThreshold=1M threads=1
+info
+thread_0 alloc 1048576
+thread_0 alloc 1048576
+thread_0 alloc 1048576
+thread_0 alloc 1048576
+info
+thread_0 free all
+info

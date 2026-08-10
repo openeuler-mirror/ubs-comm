@@ -14,6 +14,7 @@
 #include <cstring>
 
 #include "core/ubsocket_event_epoll.h"
+#include "iobuf/ubsocket_iobuf.h"
 #include "umq_conn_helper.h"
 #include "umq_eid_table.h"
 #include "umq_errno_converter.h"
@@ -51,23 +52,26 @@ Result UmqBackend::Init() noexcept
     /* step2: init umq init config */
     umq_init_cfg_t umq_config;
     bzero(&umq_config, sizeof(umq_config));
-    umq_config.feature = UMQ_FEATURE_API_PRO |
+    umq_config.feature = UMQ_FEATURE_API_PRO | UMQ_FEATURE_ENABLE_REMOTE_MEM_ACCESS |
                          (UmqSetting::UMQ_FLOW_CONTROL_ENABLE ? UMQ_FEATURE_ENABLE_FLOW_CONTROL : 0);
     umq_config.buf_mode = UMQ_BUF_SPLIT;
     umq_config.io_lock_free = true;
     umq_config.trans_info_num = 1;
+    umq_config.headroom_size = sizeof(Block); /* reserve headroom for brpc IOBuf::Block placement-new */
     umq_config.flow_control.use_atomic_window = true;
     umq_config.flow_control.initial_credit = UmqSetting::UMQ_FC_DEFAULT_CREDIT;
     umq_config.flow_control.max_credits_request = UmqSetting::UMQ_FC_MAX_CREDIT;
     umq_config.flow_control.min_reserved_credit = UmqSetting::UMQ_FC_MIN_CREDIT;
-    umq_config.buf_pool_cfg.small_block_size = UmqSetting::IO_BLOCK_TYPE;
+    umq_config.buf_pool_cfg.small_block_size = UmqSetting::UMQ_POOL_BASE_BLOCK_SIZE;
+    umq_config.buf_pool_cfg.size_class_count = UmqSetting::UMQ_SIZE_CLASS_COUNT;
+    umq_config.buf_pool_cfg.size_class_step_multiplier = UmqSetting::UMQ_SIZE_CLASS_STEP_MULTIPLIER;
+    umq_config.buf_pool_cfg.lazy_init_block_size_threshold = UmqSetting::UMQ_LAZY_INIT_BLOCK_SIZE_THRESHOLD;
     umq_config.trans_info[0].dev_info.assign_mode = UMQ_DEV_ASSIGN_MODE_DUMMY;
     umq_config.trans_info[0].trans_mode = UmqSetting::UMQ_TRANS_MODE;
     umq_config.buf_pool_cfg.umq_mem_pool_init_size = UmqSetting::UMQ_MEM_POOL_INIT_SIZE_MB * IO_SIZE_MB;
-    umq_config.buf_pool_cfg.normal_pool_block_count =
-        static_cast<uint32_t>(4ULL * GlobalSetting::UBS_RX_DEPTH + UmqSetting::UMQ_BUF_POOL_DEPTH);
+    umq_config.buf_pool_cfg.rx_block_count = UBS_RX_PORT_NUM * GlobalSetting::UBS_RX_DEPTH;
     umq_config.buf_pool_cfg.umq_buf_pool_max_size = UmqSetting::UMQ_MEM_POOL_MAX_SIZE_MB * IO_SIZE_MB;
-    umq_config.buf_pool_cfg.tls_qbuf_pool_depth = 4ULL * GlobalSetting::UBS_RX_DEPTH + UmqSetting::UMQ_BUF_POOL_DEPTH;
+    umq_config.buf_pool_cfg.tls_qbuf_pool_depth = UmqSetting::UMQ_BUF_POOL_DEPTH;
     umq_config.buf_pool_cfg.enable_tiny_pool = UmqSetting::UMQ_TINY_POOL_ENABLE;
     umq_config.buf_pool_cfg.tiny_pool_block_size = UmqSetting::UMQ_TINY_POOL_BLOCK_SIZE;
     umq_config.buf_pool_cfg.tiny_pool_block_count = UmqSetting::UMQ_TINY_POOL_BLOCK_COUNT;
@@ -527,8 +531,7 @@ Result UmqBackend::InitShareJfrMonitering(uint64_t main_umq_handle)
     jfr_event_data.event_data.type = RUNNER_EVENT_TYPE_SHARE_JFR;
     jfr_event_data.event_data.data = share_jfr_fd;
 
-    struct epoll_event share_jfr_event {
-    };
+    struct epoll_event share_jfr_event{};
     share_jfr_event.events = EPOLLIN | EPOLLET;
     share_jfr_event.data.u64 = jfr_event_data.u64;
 
@@ -559,8 +562,7 @@ Result UmqBackend::InitShareJfrMonitering(uint64_t main_umq_handle)
     retry_event_data.event_data.type = RUNNER_EVENT_TYPE_SHARE_JFR_RETRY;
     retry_event_data.event_data.data = retry_rx_fd;
 
-    struct epoll_event retry_event {
-    };
+    struct epoll_event retry_event{};
     retry_event.events = EPOLLIN | EPOLLET;
     retry_event.data.u64 = retry_event_data.u64;
 

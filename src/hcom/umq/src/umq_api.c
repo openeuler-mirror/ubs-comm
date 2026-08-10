@@ -973,12 +973,13 @@ void umq_buf_free(umq_buf_t *qbuf)
         umq_buf_list_t free_head;
         QBUF_LIST_FIRST(&free_head) = free_node;
         umq_pool_type_t type = umq_pool_type_get(qbuf->mempool_id);
+        bool is_nodata = (qbuf->mempool_without_data == 1);
         QBUF_LIST_FIRST(&head) = QBUF_LIST_NEXT(qbuf);
 
         QBUF_LIST_FOR_EACH_SAFE(cur_node, &head, next_node)
         {
-            if (type == umq_pool_type_get(cur_node->mempool_id)) {
-                // current qbuf is in the same pool, scan the next one directly
+            if (type == umq_pool_type_get(cur_node->mempool_id) &&
+                is_nodata == (cur_node->mempool_without_data == 1)) {
                 last_node = cur_node;
                 continue;
             }
@@ -988,6 +989,7 @@ void umq_buf_free(umq_buf_t *qbuf)
             umq_invalid_handle_buf_free(&free_head, umq_pool_type_get(QBUF_LIST_FIRST(&free_head)->mempool_id));
             free_node = cur_node;
             type = umq_pool_type_get(cur_node->mempool_id);
+            is_nodata = (cur_node->mempool_without_data == 1);
             last_node = cur_node;
         }
 
@@ -1116,9 +1118,24 @@ umq_buf_t *umq_data_to_head(void *data)
     }
 
     buf = umq_qbuf_expansion_data_to_head(data);
+    if (buf != NULL) {
+        umq_perf_record_write(UMQ_PERF_RECORD_BUF_DATA_TO_HEAD, start_timestamp);
+        return buf;
+    }
 
-    umq_perf_record_write(UMQ_PERF_RECORD_BUF_DATA_TO_HEAD, start_timestamp);
-    return buf;
+    buf = umq_rx_qbuf_data_to_head(data);
+    if (buf != NULL) {
+        umq_perf_record_write(UMQ_PERF_RECORD_BUF_DATA_TO_HEAD, start_timestamp);
+        return buf;
+    }
+
+    /* All lookups (normal / tiny / expansion / rx) failed: data does not belong
+     * to any pool. Forward to the diagnostic helper in umq_qbuf_pool.c which prints
+     * the pointer value, pool regions, and call stack to identify the upstream
+     * caller passing a non-pool pointer. */
+    qbuf_log_non_pool_pointer(__func__, data);
+
+    return NULL;
 }
 
 int umq_enqueue(uint64_t umqh, umq_buf_t *qbuf, umq_buf_t **bad_qbuf)
@@ -1502,6 +1519,43 @@ int umq_mempool_state_refresh(uint64_t umqh, uint32_t mempool_id)
     }
 
     return umq->tp_ops->umq_tp_mempool_state_refresh(umq->umqh_tp, mempool_id);
+}
+
+int umq_mempool_info_get(uint64_t umqh, uint32_t mempool_id, uint8_t *mempool_info, uint32_t mempool_info_size)
+{
+    umq_t *umq = (umq_t *)(uintptr_t)umqh;
+    if (umq == NULL || umq->umqh_tp == UMQ_INVALID_HANDLE || umq->tp_ops == NULL ||
+        umq->tp_ops->umq_tp_mempool_info_get == NULL || mempool_info == NULL) {
+        UMQ_VLOG_ERR(VLOG_UMQ, "invalid parameter\n");
+        return -UMQ_ERR_EINVAL;
+    }
+
+    return umq->tp_ops->umq_tp_mempool_info_get(umq->umqh_tp, mempool_id, mempool_info, mempool_info_size);
+}
+
+int umq_mempool_info_set(uint64_t umqh, uint32_t mempool_id, uint8_t *mempool_info, uint32_t mempool_info_size,
+                         uint32_t version)
+{
+    umq_t *umq = (umq_t *)(uintptr_t)umqh;
+    if (umq == NULL || umq->umqh_tp == UMQ_INVALID_HANDLE || umq->tp_ops == NULL ||
+        umq->tp_ops->umq_tp_mempool_info_set == NULL || mempool_info == NULL) {
+        UMQ_VLOG_ERR(VLOG_UMQ, "invalid parameter\n");
+        return -UMQ_ERR_EINVAL;
+    }
+
+    return umq->tp_ops->umq_tp_mempool_info_set(umq->umqh_tp, mempool_id, mempool_info, mempool_info_size, version);
+}
+
+int umq_remote_mempool_state_get(uint64_t umqh, uint32_t mempool_id, uint32_t version)
+{
+    umq_t *umq = (umq_t *)(uintptr_t)umqh;
+    if (umq == NULL || umq->umqh_tp == UMQ_INVALID_HANDLE || umq->tp_ops == NULL ||
+        umq->tp_ops->umq_tp_remote_mempool_state_get == NULL) {
+        UMQ_VLOG_ERR(VLOG_UMQ, "invalid parameter\n");
+        return -1;
+    }
+
+    return umq->tp_ops->umq_tp_remote_mempool_state_get(umq->umqh_tp, mempool_id, version);
 }
 
 int umq_dev_info_get(char *dev_name, umq_trans_mode_t umq_trans_mode, umq_dev_info_t *umq_dev_info)

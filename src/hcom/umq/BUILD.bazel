@@ -39,6 +39,7 @@ cc_library(
     ],
     copts = UMQ_DEFAULT_STATIC_COPTS + [
         "-DUMQ_STATIC_LIB",
+        "-DUMQ_QBUF_DEBUG",
         "-I/usr/include/ub/umdk/urma",
     ],
     linkopts = ["-lpthread", "-lurma", "-lurma_ubagg", "-lurma-udma", "-lurma_common", "-ltpsa"],

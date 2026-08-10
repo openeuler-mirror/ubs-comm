@@ -12,6 +12,7 @@
 #include <iostream>
 
 #include "core/ubsocket_tx_cqe_poller.h"
+#include "core/ubsocket_bigdata.h"
 #include "profiling/statistics/statistics.h"
 #include "umq_conn_helper.h"
 #include "umq_dfx_api.h"
@@ -34,6 +35,14 @@ Result UmqSocket::Initialize() noexcept
 
 void UmqSocket::UnInitialize() noexcept
 {
+    // bigdata state 不依赖 umq handle，先释放（handle 可能已失效但 state 仍存活，
+    // 此时也必须清理，否则 state/ctx 泄漏）
+    UbsBigdata::CleanupSocketState(this);
+    if (umq_handle_ == UMQ_INVALID_HANDLE) {
+        return;
+    }
+    // FC TX 事件的 DelEpollEvent 由 UnbindAndFlushRemoteUmq 内部统一处理，
+    // 覆盖所有 3 个调用点 (UnInitialize / DoUbAcceptRetry / DoUbConnectRetry)
     UnbindAndFlushRemoteUmq(this);
     DestroyLocalUmq();
 
@@ -404,7 +413,7 @@ Result UmqSocket::DelTxEvent(const SocketPtr &sock, int epoll_fd)
 
 bool UmqSocket::ShouldRegisterTxEvent()
 {
-    return UmqSetting::UMQ_TP_TYPE == SINGLE;
+    return UmqSetting::UMQ_TP_TYPE == SINGLE && umq_handle_ != UMQ_INVALID_HANDLE;
 }
 
 Result UmqSocket::ProcessEpollEvent(struct epoll_event &event)
@@ -438,6 +447,11 @@ int UmqSocket::AddQbuf(umq_buf_t *qbuf)
         return UBS_ERROR;
     }
 
+    /* The RX queue is SPSC; the bigdata READ completion path can call AddQbuf
+     * from both the share-JFR runner thread and the TxCqePoller thread, so
+     * serialise the producer side with the registered lock (bthread::Mutex
+     * under brpc). */
+    Locker lk(rx_enqueue_mutex_);
     UmqBufferReceiveQueue::OpResult enqueue_ret = rxQueue->Enqueue(qbuf);
     if (enqueue_ret != UmqBufferReceiveQueue::OpResult::OK) {
         UBS_VLOG_ERR("AddQbuf failed, fd: %d, ret: %d\n", raw_socket_, static_cast<int>(enqueue_ret));

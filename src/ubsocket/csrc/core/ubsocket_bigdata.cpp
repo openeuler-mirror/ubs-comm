@@ -1,0 +1,2316 @@
+/*
+ * Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
+ * ubs-comm is licensed under the Mulan PSL v2.
+ * You can use this software according to the terms and conditions of the Mulan PSL v2.
+ * You may obtain a copy of Mulan PSL v2 at:
+ * http://license.coscl.org.cn/MulanPSL2
+ * THIS SOFTWARE IS PROVIDED ON AN "AS IS" BASIS, WITHOUT WARRANTIES OF ANY KIND, EITHER EXPRESS OR
+ * IMPLIED, INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT, MERCHANTABILITY OR FIT FOR A PARTICULAR PURPOSE.
+ * See the Mulan PSL v2 for more details.
+ */
+
+/*
+ * UBSocket adaptive small/large I/O engine (design §5–§7).
+ *
+ * Send path: ubs_post -> TrySenderPost routes each segment by length. Small
+ * segments (len <= UBS_SMALL_DATA_MAX) go inline as SMALL_DATA
+ * SEND; large segments are merged into READ_OFFER control messages carrying
+ * UbsSeg[] + a strictly 1:1 per-seg ub_mempool_info_t. A READ_OFFER is sealed
+ * (and a new one started) when nsegs reaches UBS_SEG_MAX or the 4064B wire
+ * budget is exhausted. Small segments interrupt large-segment merging.
+ *
+ * The receiver-side READ import / Finalize / READ_DONE path and the SN-ordered
+ * ubs_poll delivery are filled in a follow-up stage; the SEND completion hook
+ * (HandleTxCompletion) is implemented here so a control buffer is freed on its
+ * SEND TX CQE while source Blocks stay pinned until READ_DONE/READ_ABORT.
+ */
+#include "core/ubsocket_bigdata.h"
+
+#include <errno.h>
+#include <algorithm>
+#include <atomic>
+#include <cstring>
+#include <deque>
+#include <limits>
+#include <new>
+#include <random>
+#include <thread>
+#include <unordered_map>
+#include <unordered_set>
+#include <vector>
+
+#include "common/ubsocket_common_includes.h"
+#include "common/ubsocket_logger.h"
+#include "core/ubsocket_bigdata_order.h"
+#include "core/ubsocket_socket.h"
+#include "core/ubsocket_tx_cqe_poller.h"
+#include "core/umq/umq_setting.h"
+#include "core/umq/umq_socket.h"
+#include "include/ubsocket_data.h"
+#include "iobuf/ubsocket_iobuf.h"
+#include "umq_errno.h"
+#include "under_api/dl_umq_api.h"
+
+namespace ock {
+namespace ubs {
+
+using ock::ubs::umq::UmqSetting;
+using ock::ubs::umq::UmqSocket;
+
+/* Forward: the state references the READ transaction context and vice-versa. */
+struct UbsBigIoCtx;
+
+/*
+ * A control packet (READ_OFFER / READ_DONE / READ_ABORT) whose umq_post was
+ * paused by UMQ flow control (EAGAIN). Retried on the next flow-control update
+ * or TX completion cycle (design §9). Bounded: if the queue exceeds the cap
+ * the oldest entry is dropped and its pin rolled back (rely on RPC timeout).
+ */
+struct UbsDeferredCtrl {
+    int fd;
+    uint64_t umqh;
+    umq_buf_t *qbuf;
+};
+
+constexpr size_t UBS_BIG_DEFERRED_CTRL_MAX = 128;
+
+/*
+ * Per-socket bigdata state (design §8). pinned[seq] holds the source IOBuf
+ * Blocks referenced by each in-flight READ_OFFER until READ_DONE/READ_ABORT.
+ */
+class UbsBigdataSocketState {
+public:
+    UbsBigdataSocketState()
+    {
+        mutex = LockRegistry::LOCK_OPS.create(LT_EXCLUSIVE);
+    }
+    ~UbsBigdataSocketState()
+    {
+        if (mutex != nullptr) {
+            LockRegistry::LOCK_OPS.destroy(mutex);
+            mutex = nullptr;
+        }
+    }
+    u_mutex_t *mutex{nullptr};
+    std::atomic<bool> destroying{false}; /* set during cleanup so completion handlers skip state access */
+    std::unordered_map<uint64_t, std::vector<Block *>> pinned; /* seq -> pinned source Blocks */
+    std::unordered_set<UbsBigIoCtx *> active_io;               /* in-flight READ transactions (receiver) */
+    std::deque<UbsDeferredCtrl> deferred_ctrl;                 /* EAGAIN-paused control packets */
+    /* EAGAIN-paused READ transactions whose READ WRs have not been submitted
+     * yet (post_read_list returned EAGAIN with nothing accepted). Retried on
+     * the next flow-control / TX completion cycle (design §9). */
+    std::deque<UbsBigIoCtx *> pending_reads;
+
+    /* Reference count: 1 owner ref (the socket / CleanupSocketState) + one ref
+     * per live UbsBigIoCtx (dropped by DeleteIoUctx). Keeps the state alive
+     * while the CQE path (FinalizeIo) or transient users (DoReadOffer /
+     * HandleTxCompletion / TrySenderPost) still hold it during teardown,
+     * closing the race between ctx->state->mutex lock and delete state. */
+    std::atomic<uint32_t> refcnt{1};
+
+    void IncreaseRef() noexcept
+    {
+        refcnt.fetch_add(1, std::memory_order_relaxed);
+    }
+
+    /* Release this ref; when it was the last one, delete the state (the
+     * "last ref deletes" pattern, same as Referable::DecreaseRef). */
+    void DecreaseRef() noexcept
+    {
+        if (refcnt.fetch_sub(1, std::memory_order_acq_rel) == 1) {
+            delete this;
+        }
+    }
+};
+
+/* Bounded cap for the pending-read retry queue (design §9). When full and no
+ * READ was submitted, the transaction is dropped (ABORT + repost RX). */
+constexpr size_t UBS_BIG_PENDING_READ_MAX = 64;
+
+/*
+ * One bigdata READ transaction (receiver-side). Each READ WR points at a stable
+ * UbsBigQbufSlot so completions can be attributed even when only the terminal
+ * WR produces a CQE (design §6.3). The sender only pins Blocks and posts the
+ * offer; it does not allocate an IoCtx.
+ */
+struct UbsBigIoCtx {
+    UbsBigdataSocketState *state{nullptr};
+    int fd{-1};
+    uint64_t umqh{0};
+    uint64_t seq{0};      /* UbsCtrlHdr.seq, matches the offer's pin entry */
+    uint32_t first_sn{0}; /* first connection-level SN; slot i -> sn_add(first_sn, i) */
+    uint32_t wr_total{0};
+    std::atomic<uint32_t> wr_state{0};
+    std::atomic<bool> failed{false};
+    std::atomic<bool> finalized{false};
+    std::vector<detail::UbsBigQbufSlot> wr_slots;
+    /* Retained READ_OFFER RX buffer (design §6.1): kept in the transaction
+     * context while the READ WRs are in flight, then reposted back to the RX
+     * pool in FinalizeIo after all READs reach a terminal CQE. */
+    umq_buf_t *offer_rx_buf{nullptr};
+    size_t next_post{0};
+};
+
+namespace {
+
+/* Process-wide bigdata transaction id (design §5.1: UbsCtrlHdr.seq is a
+ * process-level id for pin/unpin lookup, distinct from the per-connection
+ * ordered SN). uint64 monotonically increasing. */
+std::atomic<uint64_t> g_seq{static_cast<uint64_t>(std::random_device{}()) << 32 |
+                            static_cast<uint64_t>(std::random_device{}())};
+
+UbsBigdataSocketState *GetBigdataState(const SocketPtr &sock, bool create)
+{
+    auto *umq_sock = RefConvert<Socket, UmqSocket>(sock).Get();
+    if (umq_sock == nullptr) {
+        return nullptr;
+    }
+    return create ? umq_sock->GetOrCreateBigdataState() : umq_sock->GetBigdataState();
+}
+
+/* fd -> UmqSocket lookup. The out-param holder keeps the SocketPtr alive
+ * across the call; returns nullptr if fd is not a umq socket. */
+UmqSocket *GetUmqSocketLookup(int fd, SocketPtr &holder)
+{
+    holder = ArraySet<Socket>::GetInstance().GetItem(fd);
+    if (holder == nullptr) {
+        return nullptr;
+    }
+    return RefConvert<Socket, UmqSocket>(holder).Get();
+}
+
+ALWAYS_INLINE umq_io_option_t TxOption()
+{
+    return umq_io_option_t{UMQ_IO_OPTION_FLAG_DIRECTION, UMQ_IO_TX, UmqSetting::UMQ_IO_OPTION_DEFAULT_TP_HANDLE_IDX};
+}
+
+ALWAYS_INLINE void ConfigureControlSend(umq_buf_t *ctrl, uint32_t sn, bool has_sn, bool big_ctrl)
+{
+    /* Control packets (READ_OFFER/DONE/ABORT) carry their metadata in the buffer
+     * data region and their kind (BIG_CTRL) + SN in the umq imm word. They must
+     * use SEND_IMM: umq_ub_fill_wr only fills imm.user_data for SEND_IMM (the
+     * SEND branch leaves imm at the backend default), and the rsvd1 window
+     * (bit 20) holding the BIG_CTRL marker is propagated to the wire imm only via
+     * the SEND_IMM path. The ordinary data path uses SEND_IMM too and never sets
+     * bit 20, so is_big_ctrl stays false there. */
+    auto *pro = reinterpret_cast<umq_buf_pro_t *>(ctrl->qbuf_ext);
+    (void)memset(pro, 0, sizeof(*pro));
+    pro->opcode = UMQ_OPC_SEND_IMM;
+    pro->flag.bs.complete_enable = 1;
+    /* Control metadata lives in the buffer's own data region; do not inline it
+     * as UMQ inline data. */
+    pro->flag.bs.inline_flag = 0;
+    pro->user_ctx = reinterpret_cast<uint64_t>(ctrl);
+    if (big_ctrl) {
+        /* Design §3.1: classify the data region as a BIG_CTRL packet via imm_data
+         * bit 20. The bit sits in the umq imm word's reserved field (io_imm.rsvd1),
+         * so setting it does not collide with the SN written below (imm.user_data,
+         * high 24 bits) nor with the umq backend's low type/umq_id fields. */
+        pro->imm_data = proto::mark_big_ctrl(pro->imm_data);
+    }
+    if (has_sn) {
+        pro->imm.user_data = sn; /* high 24 bits carry the connection-level ordered SN */
+    }
+}
+
+void FreeQbufChain(umq_buf_t *head)
+{
+    while (head != nullptr) {
+        umq_buf_t *next = head->qbuf_next;
+        head->qbuf_next = nullptr;
+        UmqApi::umq_buf_free(head);
+        head = next;
+    }
+}
+
+/* Release pinned Blocks for one transaction seq (design §5.3, §6.3). Called on
+ * READ_DONE/READ_ABORT receive and on send-failure rollback. Idempotent. */
+void ReleasePinned(UbsBigdataSocketState *state, uint64_t seq)
+{
+    if (state == nullptr) {
+        return;
+    }
+    std::vector<Block *> blocks;
+    {
+        Locker lk(state->mutex);
+        auto it = state->pinned.find(seq);
+        if (it == state->pinned.end()) {
+            UBS_DATAPATH_LOG("[datapath] ReleasePinned miss (idempotent DONE/ABORT), seq: %llu\n",
+                             static_cast<unsigned long long>(seq));
+            return;
+        }
+        blocks = std::move(it->second);
+        state->pinned.erase(it);
+    }
+    UBS_DATAPATH_LOG("[datapath] ReleasePinned unpin source Blocks, seq: %llu, blocks: %zu\n",
+                     static_cast<unsigned long long>(seq), blocks.size());
+    for (Block *b : blocks) {
+        if (b != nullptr) {
+            b->DecRef();
+        }
+    }
+}
+
+/*
+ * Mirror of the umq-internal mempool descriptor (ub_import_mempool_info_t in
+ * umq_ub_private.h) without pulling that private header's urma dependency into
+ * the ubsocket layer. umq_mempool_info_get fills a buffer with exactly this
+ * packed layout (48B, version included), so reinterpreting its output through
+ * this struct is safe.
+ */
+#pragma pack(push, 1)
+struct UbsInternalMempoolInfo {
+    char mempool_ubva[MEMPOOL_UBVA_SIZE];
+    uint32_t mempool_seg_flag;
+    uint32_t mempool_length;
+    uint32_t mempool_token_id : 20;
+    uint32_t mempool_id : 12;
+    uint32_t mempool_token_value;
+    uint32_t version;
+};
+#pragma pack(pop)
+static_assert(sizeof(UbsInternalMempoolInfo) == UBS_MEMPOOL_INFO_SIZE,
+              "UbsInternalMempoolInfo mirrors the 48B umq-internal mempool descriptor "
+              "(ub_import_mempool_info_t with version, design §3.5)");
+
+/*
+ * Build a SMALL_DATA packet for one small segment (design §5.2). The data region
+ * is pure payload (no UbsHdr); the packet kind is carried by imm_data bit 20 = 0,
+ * which ConfigureControlSend leaves clear. On success returns the allocated
+ * control qbuf (caller owns it until its TX CQE); on failure returns nullptr
+ * with errno set.
+ */
+umq_buf_t *BuildSmallData(uint64_t umqh, const ubs_segment_t &seg, uint32_t sn)
+{
+    PROF_START(UBS_NATIVE_BUILD_SMALL_DATA);
+    /* Zero-copy SMALL_DATA: a without_data qbuf (umq_buf_alloc(0, ..)) carries only
+     * the header; its buf_data is repointed at the brpc Block's umq-registered data,
+     * exactly like the writev path (UmqIovConverter::MemCopy repoints buf_data at
+     * iov_base). umq_post_tx recovers the source local tseg from buf_data via
+     * umq_data_to_head when mempool_without_data==1 (hy DoWriteAddr uses the same
+     * pattern, see its comment). Unlike control bufs, SMALL_DATA is ordinary data:
+     * it uses SEND_IMM so umq_ub_fill_wr fills imm.user_data with the SN, and its
+     * CQE is reclaimed by the normal ProcessTxCqe path (DataToBlock DecRefs the
+     * brpc Block, umq_buf_free returns the without_data header). */
+    const uint32_t payload = seg.len;
+    const uint32_t wire = payload; /* SMALL_DATA region is pure payload */
+    umq_buf_t *buf = UmqApi::umq_buf_alloc(0, 1, umqh, nullptr);
+    if (buf == nullptr) {
+        PROF_END(UBS_NATIVE_BUILD_SMALL_DATA, false);
+        UBS_VLOG_ERR("BuildSmallData umq_buf_alloc failed, umqh: %llu, seg: %p, len: %llu\n", umqh, seg, seg.len);
+        return nullptr;
+    }
+    Block *block = reinterpret_cast<Block *>(seg.block);
+    block->IncRef();
+
+    char *data = (seg.start_pos != nullptr) ? static_cast<char *>(seg.start_pos) + seg.offset :
+                                              (block->data + seg.offset);
+
+    buf->data_size = wire;
+    buf->total_data_size = wire;
+    buf->buf_data = data;
+
+    /* Ordinary SEND_IMM data semantics (mirrors umq_data_tx_ops::PostSend). Do NOT
+     * use ConfigureControlSend: it sets opcode=UMQ_OPC_SEND, which skips imm fill
+     * in umq_ub_fill_wr (only SEND_IMM fills imm.user_data), losing the SN; and its
+     * opcode==SEND + bit20=0 shape collides with the umq FC fake buf, misrouting
+     * the CQE. bit20 stays clear (default), so is_big_ctrl==false everywhere. */
+    auto *pro = reinterpret_cast<umq_buf_pro_t *>(buf->qbuf_ext);
+    (void)memset(pro, 0, sizeof(*pro));
+    pro->opcode = UMQ_OPC_SEND_IMM;
+    pro->flag.bs.complete_enable = 1;
+    pro->user_ctx = reinterpret_cast<uint64_t>(buf); /* ProcessTxCqe anchors on user_ctx */
+    pro->imm.user_data = sn;                         /* high 24 bits: connection-level ordered SN */
+    PROF_END(UBS_NATIVE_BUILD_SMALL_DATA, true);
+    return buf;
+}
+
+/*
+ * Build a coalesced SMALL_DATA packet for count consecutive small segments
+ * (design §5.2 optimization). Copies all segment payloads into one
+ * with_data umq_buf (umq_buf_alloc(total_len, 1, ..)), so N segments share
+ * 1 WR and 1 connection-level SN. The receiver parses individual messages
+ * from the byte stream via PRPC body_size (not SN boundaries), so SN-per-batch
+ * ordering is correct. On success returns the allocated data qbuf; on failure
+ * returns nullptr with errno set.
+ *
+ * Unlike BuildSmallData (zero-copy without_data), this path does NOT IncRef
+ * the source brpc Blocks: the data is memcpy'd into the umq region, so the
+ * source Blocks are owned by the caller's IOBuf lifecycle. ProcessTxCqe
+ * recognizes the coalesced buf via buf->is_coalesced_small and skips
+ * DataToBlock/DecRef, only calling umq_buf_free to reclaim the with_data region.
+ */
+umq_buf_t *BuildCoalescedSmallData(uint64_t umqh, const ubs_segment_t *segs, uint16_t count, uint32_t sn)
+{
+    PROF_START(UBS_NATIVE_BUILD_COALESCED_SMALL_DATA);
+    uint32_t total_len = 0;
+    for (uint16_t k = 0; k < count; ++k) {
+        total_len += segs[k].len;
+    }
+    /* Caller guarantees total_len <= UBS_SMALL_DATA_MAX (4064). umq_buf_alloc's
+     * minimum with_data block is 4KB (the pool's smallest size_class), so any
+     * request_size < 4096 still allocates a full 4KB data region; pass the
+     * documented minimum to stay within the supported range, let umq hand back
+     * a 4KB region, then narrow data_size/total_data_size to total_len below. */
+    umq_buf_t *buf = UmqApi::umq_buf_alloc(UBS_UMQ_MIN_DATA_BLOCK_SIZE, 1, umqh, nullptr);
+    if (buf == nullptr || buf->buf_data == nullptr) {
+        PROF_END(UBS_NATIVE_BUILD_COALESCED_SMALL_DATA, false);
+        UBS_VLOG_ERR("BuildCoalescedSmallData umq_buf_alloc failed, umqh: %llu, total_len: %u, count: %u\n",
+                     umqh, total_len, count);
+        return nullptr;
+    }
+    /* Copy each segment's payload into the with_data region. */
+    char *dest = static_cast<char *>(buf->buf_data);
+    uint32_t off = 0;
+    for (uint16_t k = 0; k < count; ++k) {
+        const ubs_segment_t &seg = segs[k];
+        const char *src = (seg.start_pos != nullptr)
+                              ? static_cast<const char *>(seg.start_pos) + seg.offset
+                              : static_cast<const Block *>(seg.block)->data + seg.offset;
+        (void)memcpy(dest + off, src, seg.len);
+        off += seg.len;
+    }
+    buf->data_size = total_len;
+    buf->total_data_size = total_len;
+
+    /* Ordinary SEND_IMM data semantics (mirrors BuildSmallData). The SN in
+     * imm.user_data covers the whole coalesced batch; the receiver enqueues
+     * this 1 WR by its SN and parses N messages from the byte stream. */
+    auto *pro = reinterpret_cast<umq_buf_pro_t *>(buf->qbuf_ext);
+    (void)memset(pro, 0, sizeof(*pro));
+    pro->opcode = UMQ_OPC_SEND_IMM;
+    pro->flag.bs.complete_enable = 1;
+    pro->user_ctx = reinterpret_cast<uint64_t>(buf); /* ProcessTxCqe anchors on user_ctx */
+    pro->imm.user_data = sn;                         /* 1 SN for the whole coalesced batch */
+    buf->is_coalesced_small = 1;                     /* skip DataToBlock in CQE reclaim */
+    PROF_END(UBS_NATIVE_BUILD_COALESCED_SMALL_DATA, true);
+    return buf;
+}
+
+/*
+ * One in-progress READ_OFFER under construction. Accumulates large segments
+ * until nsegs reaches UBS_SEG_MAX or the 4064B budget is exhausted, then is
+ * sealed and posted.
+ */
+struct OfferBuilder {
+    umq_buf_t *ctrl{nullptr};
+    UbsCtrlHdr *ctrl_hdr{nullptr};
+    UbsSeg *segs{nullptr};
+    ub_mempool_info_t *infos{nullptr};
+    uint16_t nsegs{0};
+    uint16_t nsegs_at_seal{0}; /* snapshot of nsegs when SealOnly produced the buf */
+    uint32_t ctrl_sn{0};
+    uint64_t ctrl_hdr_seq{0};
+    std::vector<Block *> pinned;
+    bool has_sn{false};
+
+    /* Whether adding one more UbsSeg + mempool_info fits the 4064B budget and
+     * the 32-entry protocol cap (design §4.1). */
+    bool CanAppend() const
+    {
+        if (ctrl == nullptr) {
+            return false;
+        }
+        if (nsegs >= UBS_SEG_MAX) {
+            return false;
+        }
+        return proto::ctrl_offer_layout_valid(static_cast<uint16_t>(nsegs + 1), static_cast<uint16_t>(nsegs + 1), 0);
+    }
+
+    bool Alloc(uint64_t umqh)
+    {
+        /* Allocate for the maximum possible fill (32 entries) up front; the
+         * 4064B budget is always <= 2064B at inline_data_len=0 (16 + 32*64) so
+         * this is bounded and cheap. */
+        const uint32_t cap = UBS_CTRL_HDR_SIZE + UBS_SEG_MAX * (UBS_SEG_SIZE + UBS_MEMPOOL_INFO_SIZE);
+        ctrl = UmqApi::umq_buf_alloc(cap, 1, umqh, nullptr);
+        if (ctrl == nullptr) {
+            errno = EAGAIN;
+            return false;
+        }
+        ctrl_hdr = reinterpret_cast<UbsCtrlHdr *>(ctrl->buf_data);
+        segs = reinterpret_cast<UbsSeg *>(ctrl_hdr + 1);
+        infos = reinterpret_cast<ub_mempool_info_t *>(segs + UBS_SEG_MAX);
+        return true;
+    }
+
+    /* Append one large segment. On any internal failure rolls back this offer's
+     * pinned Blocks and frees the ctrl buffer, returning false. */
+    bool Append(uint64_t umqh, const ubs_segment_t &seg, int fd, uint16_t seg_idx)
+    {
+        if (!CanAppend()) {
+            return false;
+        }
+
+        FillWireSeg(seg);
+        if (!FillWireMempoolInfo(umqh, seg)) {
+            UBS_VLOG_ERR("FillWireMempoolInfo block->qbuf failed, seg: %u, seg_idx: %u\n", seg, seg_idx);
+            return false;
+        }
+
+        Block *block = reinterpret_cast<Block *>(seg.block);
+        block->IncRef();
+        pinned.push_back(block);
+        ++nsegs;
+        UBS_DATAPATH_LOG("[datapath] offer UbsSeg filled (big), fd: %d, offer_sn: %u, seq: %llu, slot: %u, addr: 0x%llx, "
+                         "len: %u, mempool_id: %u, version: %u\n",
+                         fd, ctrl_sn, static_cast<unsigned long long>(ctrl_hdr_seq), nsegs - 1,
+                         static_cast<unsigned long long>(segs[nsegs - 1].addr), segs[nsegs - 1].length,
+                         infos[nsegs - 1].mempool_id, infos[nsegs - 1].version);
+        return true;
+    }
+
+    void FillWireSeg(const ubs_segment_t &seg)
+    {
+        Block *block = reinterpret_cast<Block *>(seg.block);
+        char *data = (seg.start_pos != nullptr) ? static_cast<char *>(seg.start_pos) + seg.offset :
+                                                  (block->data + seg.offset);
+
+        UbsSeg &sge = segs[nsegs];
+        (void)memset(&sge, 0, sizeof(sge));
+        sge.addr = reinterpret_cast<uint64_t>(data);
+        sge.length = seg.len;
+        sge.mempool_info_idx = static_cast<uint8_t>(nsegs); /* strict 1:1 by index */
+        return;
+    }
+
+    bool FillWireMempoolInfo(uint64_t umqh, const ubs_segment_t &seg)
+    {
+        Block *block = reinterpret_cast<Block *>(seg.block);
+        char *data = (seg.start_pos != nullptr) ? static_cast<char *>(seg.start_pos) + seg.offset :
+                                                  (block->data + seg.offset);
+        /* Recover the umq qbuf backing this Block (data -> owning qbuf). */
+        umq_buf_t *qbuf = UmqApi::umq_data_to_head(data);
+        if (qbuf == nullptr || qbuf->buf_data > data || qbuf->buf_data + qbuf->buf_size < data + seg.len) {
+            UBS_VLOG_ERR("PostRead block->qbuf failed, data: %u, seg: %u\n", data, seg);
+            return false;
+        }
+
+        /* Fetch the umq-internal mempool descriptor, translate to wire. */
+        UbsInternalMempoolInfo internal_info;
+        (void)memset(&internal_info, 0, sizeof(internal_info));
+        if (UmqApi::umq_mempool_info_get(umqh, qbuf->mempool_id, reinterpret_cast<uint8_t *>(&internal_info),
+                                         sizeof(internal_info)) != 0) {
+            UBS_VLOG_ERR("PostRead umq_mempool_info_get failed, data: %u, seg: %u, mempool_id: %u\n", data, seg,
+                         qbuf->mempool_id);
+            return false;
+        }
+
+        ub_mempool_info_t *out = &infos[nsegs];
+        UbsInternalMempoolInfo *in = &internal_info;
+        (void)memset(out, 0, sizeof(*out));
+        out->version = in->version;
+        (void)memcpy(out->mempool_ubva, in->mempool_ubva, sizeof(out->mempool_ubva));
+        out->mempool_seg_flag = in->mempool_seg_flag;
+        out->mempool_length = in->mempool_length;
+        out->token_id = in->mempool_token_id;
+        out->mempool_id = in->mempool_id;
+        out->token_value = in->mempool_token_value;
+
+        return true;
+    }
+
+    /* Seal the offer: finalize headers, register pin, and return the control
+     * buffer (NOT posted). The caller batches sealed control buffers and small
+     * bufs into one chain and posts them in a single umq_post (design §5.1),
+     * so partial-success semantics are decided once for the whole batch
+     * instead of per-segment. Returns the control buffer on success, nullptr on
+     * failure (pin rolled back, buffer freed). */
+    umq_buf_t *SealOnly(UbsBigdataSocketState *state)
+    {
+        if (nsegs == 0) {
+            UBS_VLOG_ERR("SealOnly empty offer, fd: %d\n", state);
+            return nullptr; /* nothing to seal */
+        }
+
+        (void)memset(ctrl_hdr, 0, sizeof(*ctrl_hdr));
+        ctrl_hdr->type = UBS_READ_OFFER;
+        ctrl_hdr->nsegs = nsegs;
+        ctrl_hdr->nmempool_infos = nsegs; /* strict 1:1 */
+        ctrl_hdr->inline_data_len = 0;
+        ctrl_hdr->total_len = static_cast<uint16_t>(proto::ctrl_total_len(nsegs, nsegs, 0));
+        ctrl_hdr->seq = ctrl_hdr_seq;
+
+        /* Compact infos[] to the wire position: Alloc placed infos at
+         * segs + UBS_SEG_MAX (offset 528), but the wire format (ParseReadOffer)
+         * expects infos immediately after segs[nsegs] (offset 16 + nsegs*16). */
+        {
+            char *base = reinterpret_cast<char *>(ctrl_hdr);
+            uint32_t dst_off = UBS_CTRL_HDR_SIZE + static_cast<uint32_t>(nsegs) * UBS_SEG_SIZE;
+            char *dst = base + dst_off;
+            char *src = reinterpret_cast<char *>(infos);
+            if (dst != src && nsegs > 0) {
+                (void)memmove(dst, src, static_cast<size_t>(nsegs) * UBS_MEMPOOL_INFO_SIZE);
+            }
+        }
+
+        const uint32_t wire = ctrl_hdr->total_len; /* BIG_CTRL region starts at UbsCtrlHdr */
+        ctrl->data_size = wire;
+        ctrl->total_data_size = wire;
+        ConfigureControlSend(ctrl, ctrl_sn, has_sn, /*big_ctrl=*/true);
+
+        {
+            Locker lk(state->mutex);
+            state->pinned[ctrl_hdr_seq] = pinned; /* transfer ownership */
+        }
+        pinned.clear();
+
+        umq_buf_t *out = ctrl;
+        ctrl = nullptr;        /* caller now owns it until posted + its SEND TX CQE */
+        nsegs_at_seal = nsegs; /* remember count for batch accounting */
+        nsegs = 0;
+        return out;
+    }
+
+    void Rollback()
+    {
+        for (Block *b : pinned) {
+            if (b != nullptr) {
+                b->DecRef();
+            }
+        }
+        pinned.clear();
+        if (ctrl != nullptr) {
+            FreeQbufChain(ctrl);
+            ctrl = nullptr;
+        }
+    }
+};
+
+/* =========================================================================
+ * Receiver path (design §6): parse READ_OFFER, import mempools, post RDMA READ
+ * WRs, finalize on completion, deliver SN-ordered, ack the sender.
+ * ========================================================================= */
+
+/*
+ * READ_OFFER data-region layout (design §4):
+ *   UbsCtrlHdr | UbsSeg[nsegs] | ub_mempool_info_t[nsegs] | inline
+ * Here inline_data_len == 0 (the sender never inlines big-segment bytes), so
+ * the layout ends right after the mempool_info array.
+ */
+struct UbsReadOfferView {
+    const UbsSeg *segs;
+    const ub_mempool_info_t *infos;
+};
+
+bool ParseReadOffer(const UbsCtrlHdr *ctrl, const umq_buf_t *qbuf, UbsReadOfferView *view)
+{
+    if (ctrl == nullptr || qbuf == nullptr || view == nullptr) {
+        UBS_VLOG_ERR("ParseReadOffer null parameter.\n");
+        return false;
+    }
+    if (!proto::ctrl_offer_counts_valid(ctrl->nsegs, ctrl->nmempool_infos)) {
+        UBS_VLOG_ERR(
+            "ParseReadOffer invalid counts, nsegs: %u, nmempool_infos: %u, type: %u, total_len: %u, data_size: %u\n",
+            ctrl->nsegs, ctrl->nmempool_infos, ctrl->type, ctrl->total_len, qbuf->data_size);
+        return false;
+    }
+    /* total_len must exactly cover UbsCtrlHdr + UbsSeg[] + mempool_info[] with
+     * no inline data (design §4: inline_data_len == 0 on the offer). */
+    const uint16_t nsegs = ctrl->nsegs;
+    if (ctrl->inline_data_len != 0) {
+        UBS_VLOG_ERR("ParseReadOffer non-zero inline_data_len.\n");
+        return false;
+    }
+    const uint32_t expected = proto::ctrl_total_len(nsegs, ctrl->nmempool_infos, 0);
+    if (ctrl->total_len != static_cast<uint16_t>(expected)) {
+        UBS_VLOG_ERR("ParseReadOffer total_len mismatch, total_len: %u, expected: %u\n", ctrl->total_len, expected);
+        return false;
+    }
+    /* The data region starts with UbsCtrlHdr; UbsSeg[] follows immediately. */
+    const uint32_t segs_off = UBS_CTRL_HDR_SIZE;
+    const uint32_t infos_off = segs_off + static_cast<uint32_t>(nsegs) * UBS_SEG_SIZE;
+    const uint32_t end = infos_off + static_cast<uint32_t>(nsegs) * UBS_MEMPOOL_INFO_SIZE;
+    if (qbuf->data_size < end) {
+        UBS_VLOG_ERR("ParseReadOffer data_size too small, data_size: %u, end: %u\n", qbuf->data_size, end);
+        return false;
+    }
+    view->segs = reinterpret_cast<const UbsSeg *>(qbuf->buf_data + segs_off);
+    view->infos = reinterpret_cast<const ub_mempool_info_t *>(qbuf->buf_data + infos_off);
+    /* Strict 1:1 index invariant (design §3.4 / §4). */
+    for (uint16_t i = 0; i < nsegs; ++i) {
+        if (view->segs[i].mempool_info_idx != static_cast<uint8_t>(i)) {
+            UBS_VLOG_ERR("ParseReadOffer mempool_info_idx mismatch, i: %u, mempool_info_idx: %u\n", i,
+                         view->segs[i].mempool_info_idx);
+            return false;
+        }
+    }
+    return true;
+}
+
+/* Drain EAGAIN-paused control packets (design §9). Called from
+ * HandleFlowControlUpdate and after each bigdata TX completion. Each retry
+ * re-posts; EAGAIN keeps the entry, other failures drop it. */
+void DrainDeferredControls(UbsBigdataSocketState *state)
+{
+    PROF_START(UBS_NATIVE_DRAIN_DEFERRED_CTRL);
+    if (state == nullptr) {
+        PROF_END(UBS_NATIVE_DRAIN_DEFERRED_CTRL, true);
+        return;
+    }
+    for (;;) {
+        UbsDeferredCtrl item{};
+        {
+            Locker lk(state->mutex);
+            if (state->deferred_ctrl.empty()) {
+                PROF_END(UBS_NATIVE_DRAIN_DEFERRED_CTRL, true);
+                return;
+            }
+            item = state->deferred_ctrl.front();
+            state->deferred_ctrl.pop_front();
+        }
+        umq_buf_t *bad = nullptr;
+        umq_io_option_t opt = TxOption();
+        int ret = UmqApi::umq_post(item.umqh, item.qbuf, &opt, &bad);
+        if (ret == 0) {
+            UBS_DATAPATH_LOG("[datapath] deferred ctrl reposted (big), fd: %d\n", item.fd);
+            /* Account for the control SEND WR just posted to the SQ. The
+             * matching CQE does fetch_add(1) via HandleTxCompletion's
+             * BIG_CTRL branch (deferred_progress_fd) when bit 20 is
+             * preserved, or via ProcessTxCqe when bit 20 is stripped. */
+            auto sock = ArraySet<Socket>::GetInstance().GetItem(item.fd);
+            if (sock.Get() != nullptr) {
+                auto umq_sk = RefStaticCast<UmqSocket>(sock);
+                auto *tx_ops = umq_sk->GetTx()->GetTxOps();
+                if (tx_ops != nullptr) {
+                    tx_ops->tx_queue_avail_num_.fetch_sub(1, std::memory_order_acq_rel);
+                }
+            }
+            /* Same-thread (RX thread): mark inflight only, no eventfd wake. */
+            if (GlobalSetting::UBS_TX_UNIFIED_POLL_ENABLED) {
+                TxCqePoller::Instance().NotifyInflight();
+            }
+            continue; /* posted: UMQ owns it now until its SEND TX CQE */
+        }
+        if (ret == -UMQ_ERR_EAGAIN || ret == -UMQ_ERR_ENOBUFS || ret == -UMQ_ERR_ENOMEM) {
+            /* Still paused (EAGAIN/ENOBUFS/ENOMEM): put it back at the head and
+             * stop this drain. ENOMEM from the URMA driver (SQ full / WR alloc
+             * failure) is transient and resolves the same way as EAGAIN/ENOBUFS
+             * by reaping TX completions which free SQ slots. */
+            Locker lk(state->mutex);
+            state->deferred_ctrl.push_front(std::move(item));
+            UBS_DATAPATH_LOG("[datapath] deferred ctrl still paused (big), fd: %d, ret: %d\n", item.fd, ret);
+            PROF_END(UBS_NATIVE_DRAIN_DEFERRED_CTRL, true);
+            return;
+        }
+        UBS_VLOG_ERR("DrainDeferredControls retry failed, fd: %d, errno: %d\n", item.fd, errno);
+        FreeQbufChain(item.qbuf);
+    }
+}
+
+/* Build and post a minimal control message (READ_DONE / READ_ABORT). The data
+ * region is just UbsCtrlHdr (design §3.3: DONE/ABORT carry no variable region),
+ * classified as BIG_CTRL via imm_data bit 20. seq echoes the offer so the sender
+ * can unpin. On EAGAIN/ENOBUFS/ENOMEM the packet enters the deferred-ctrl queue
+ * for bounded retry (design §9). ENOMEM from the URMA driver (SQ full / WR alloc
+ * failure) is transient and resolves the same way as EAGAIN/ENOBUFS by reaping
+ * TX completions which free SQ slots. */
+void SendSimpleCtrl(UbsBigdataSocketState *state, int fd, uint64_t umqh, uint8_t ctrl_type, uint64_t seq)
+{
+    PROF_START(UBS_NATIVE_SEND_SIMPLE_CTRL);
+    /* Sub-stage split (FinalizeIo p99 long-tail breakdown): umq_buf_alloc
+     * cold-path can hit TLB miss (1-2us). Sibling block (NOT nested in
+     * UBS_NATIVE_SEND_SIMPLE_CTRL). */
+    PROF_START(UBS_NATIVE_FINALIZE_DONE_ALLOC);
+    umq_buf_t *ctrl = UmqApi::umq_buf_alloc(UBS_CTRL_HDR_SIZE, 1, umqh, nullptr);
+    PROF_END(UBS_NATIVE_FINALIZE_DONE_ALLOC, ctrl != nullptr);
+    if (ctrl == nullptr) {
+        PROF_END(UBS_NATIVE_SEND_SIMPLE_CTRL, false);
+        UBS_VLOG_ERR("SendSimpleCtrl alloc failed, fd: %d, seq: %llu, type: %u\n", fd,
+                     static_cast<unsigned long long>(seq), ctrl_type);
+        return;
+    }
+    auto *chdr = reinterpret_cast<UbsCtrlHdr *>(ctrl->buf_data);
+    (void)memset(chdr, 0, sizeof(*chdr));
+    chdr->type = ctrl_type;
+    chdr->nsegs = 0;
+    chdr->nmempool_infos = 0;
+    chdr->inline_data_len = 0;
+    chdr->total_len = UBS_CTRL_HDR_SIZE;
+    chdr->seq = seq;
+    const uint32_t wire = UBS_CTRL_HDR_SIZE;
+    ctrl->data_size = wire;
+    ctrl->total_data_size = wire;
+    ConfigureControlSend(ctrl, 0, false, /*big_ctrl=*/true); /* DONE/ABORT do not carry a data SN */
+    umq_buf_t *bad = nullptr;
+    umq_io_option_t opt = TxOption();
+    /* Sub-stage split: umq_post doorbell write (SQ ring write + MMIO).
+     * Sibling block (NOT nested in UBS_NATIVE_SEND_SIMPLE_CTRL). */
+    PROF_START(UBS_NATIVE_FINALIZE_DONE_POST);
+    int ret = UmqApi::umq_post(umqh, ctrl, &opt, &bad);
+    PROF_END(UBS_NATIVE_FINALIZE_DONE_POST, ret == 0);
+    if (ret == 0) {
+        UBS_DATAPATH_LOG("[datapath] ctrl SEND posted (big), fd: %d, seq: %llu, type: %u\n", fd,
+                         static_cast<unsigned long long>(seq), ctrl_type);
+        /* Account for the control SEND WR just posted to the SQ; its CQE
+         * will fetch_add(1) via HandleTxCompletion BIG_CTRL or ProcessTxCqe. */
+        auto sock = ArraySet<Socket>::GetInstance().GetItem(fd);
+        if (sock.Get() != nullptr) {
+            auto umq_sk = RefStaticCast<UmqSocket>(sock);
+            auto *tx_ops = umq_sk->GetTx()->GetTxOps();
+            if (tx_ops != nullptr) {
+                tx_ops->tx_queue_avail_num_.fetch_sub(1, std::memory_order_acq_rel);
+            }
+        }
+        /* Same-thread (RX thread): mark inflight only, no eventfd wake. */
+        if (GlobalSetting::UBS_TX_UNIFIED_POLL_ENABLED) {
+            TxCqePoller::Instance().NotifyInflight();
+        }
+        PROF_END(UBS_NATIVE_SEND_SIMPLE_CTRL, true);
+        return;
+    }
+    if ((ret == -UMQ_ERR_EAGAIN || ret == -UMQ_ERR_ENOBUFS || ret == -UMQ_ERR_ENOMEM) && state != nullptr) {
+        Locker lk(state->mutex);
+        if (state->deferred_ctrl.size() >= UBS_BIG_DEFERRED_CTRL_MAX) {
+            /* Bounded queue full: drop the oldest, rely on RPC timeout. */
+            UBS_DATAPATH_LOG("[datapath] ctrl deferred queue full, drop oldest (big), fd: %d, seq: %llu, type: %u\n",
+                             fd, static_cast<unsigned long long>(seq), ctrl_type);
+            UbsDeferredCtrl &oldest = state->deferred_ctrl.front();
+            FreeQbufChain(oldest.qbuf);
+            state->deferred_ctrl.pop_front();
+        }
+        state->deferred_ctrl.push_back(UbsDeferredCtrl{fd, umqh, ctrl});
+        UBS_DATAPATH_LOG("[datapath] ctrl SEND deferred (big), fd: %d, seq: %llu, type: %u, ret: %d\n", fd,
+                         static_cast<unsigned long long>(seq), ctrl_type, ret);
+        PROF_END(UBS_NATIVE_SEND_SIMPLE_CTRL, true);
+        return;
+    }
+    UBS_VLOG_ERR("SendSimpleCtrl post failed, fd: %d, seq: %llu, type: %u, ret: %d, errno: %d\n", fd,
+                 static_cast<unsigned long long>(seq), ctrl_type, ret, errno);
+    FreeQbufChain(ctrl);
+    PROF_END(UBS_NATIVE_SEND_SIMPLE_CTRL, false);
+}
+
+/* Deliver a completed READ chain to the receive queue (design §6.4). The chain
+ * shares one SN (first_sn); the head is enqueued as a single entry with its
+ * qbuf_next chain intact so that the OOO (EnqueueInOrder) path sees one SN
+ * and processes it correctly. ubs_poll later expands the chain into multiple
+ * segments for the caller; a too-long chain is partially consumed and the
+ * remainder stashed on the socket for the next poll. */
+bool DeliverToRxQueue(const SocketPtr &sock, umq_buf_t *head)
+{
+    PROF_START(UBS_NATIVE_DELIVER_TO_RX_QUEUE);
+    auto umq = RefConvert<Socket, UmqSocket>(sock);
+    auto sockBase = RefConvert<Socket, SocketBase>(sock);
+    if (umq == nullptr || sockBase == nullptr || head == nullptr) {
+        FreeQbufChain(head);
+        PROF_END(UBS_NATIVE_DELIVER_TO_RX_QUEUE, false);
+        return false;
+    }
+    for (umq_buf_t *b = head; b != nullptr; b = b->qbuf_next) {
+        b->io_direction = UMQ_IO_RX;
+    }
+    /* Sub-stage split (FinalizeIo p99 long-tail breakdown): lock + rxQueue->Enqueue
+     * (OOO path: SN normalize + meltdown check + PushChainToRing). Sibling block
+     * (NOT nested in UBS_NATIVE_DELIVER_TO_RX_QUEUE) so the two histograms
+     * sum to the superset total. */
+    PROF_START(UBS_NATIVE_FINALIZE_DELIVER_ENQ);
+    const bool enq_ok = (umq->AddQbuf(head) == UBS_OK);
+    PROF_END(UBS_NATIVE_FINALIZE_DELIVER_ENQ, enq_ok);
+    if (!enq_ok) {
+        UBS_VLOG_ERR("DeliverToRxQueue enqueue failed, fd: %d, errno: %d\n", sock->raw_socket_, errno);
+        FreeQbufChain(head);
+        PROF_END(UBS_NATIVE_DELIVER_TO_RX_QUEUE, false);
+        return false;
+    }
+    /* Sub-stage split: NotifyReadable (TryDirectDispatchEvent fast-path OR
+     * eventfd_write / epoll slow-path). Wake contention is a major source of
+     * the 13.6us p99 in FinalizeIo when the target worker is busy. */
+    PROF_START(UBS_NATIVE_FINALIZE_DELIVER_WAKE);
+    (void)sockBase->NotifyReadable();
+    UBS_DATAPATH_LOG("[datapath] DeliverToRxQueue enqueued + notify readable (big), fd: %d, first_sn: %u\n",
+                     sock->raw_socket_, reinterpret_cast<umq_buf_pro_t *>(head->qbuf_ext)->imm.user_data);
+    PROF_END(UBS_NATIVE_FINALIZE_DELIVER_WAKE, true);
+    PROF_END(UBS_NATIVE_DELIVER_TO_RX_QUEUE, true);
+    return true;
+}
+
+/* Completion bookkeeping (design §6.3): the terminal ordered READ CQE accounts
+ * for all WRs in its span. When posting is done and every WR has reached a
+ * terminal CQE, FinalizeIo runs. */
+constexpr uint32_t UBS_BIG_POSTING_DONE = 1U << 31;
+constexpr uint32_t UBS_BIG_COMPLETION_COUNT_MASK = UBS_BIG_POSTING_DONE - 1;
+
+struct BigDataCompletionProgress {
+    uint32_t completed;
+    bool finalize;
+};
+
+void FinalizeIo(UbsBigIoCtx *ctx);
+
+/* RAII ref on UbsBigdataSocketState: keeps the state alive while this thread
+ * (DoReadOffer / HandleTxCompletion / HandleFlowControlUpdate / TrySenderPost)
+ * accesses it concurrently with CleanupSocketState's owner-ref release. The
+ * last DecreaseRef deletes the state. */
+class BigdataStateRef {
+public:
+    explicit BigdataStateRef(UbsBigdataSocketState *state) : state_(state)
+    {
+        if (state_ != nullptr) {
+            state_->IncreaseRef();
+        }
+    }
+
+    ~BigdataStateRef()
+    {
+        if (state_ != nullptr) {
+            state_->DecreaseRef();
+        }
+    }
+
+    BigdataStateRef(const BigdataStateRef &) = delete;
+    BigdataStateRef &operator=(const BigdataStateRef &) = delete;
+
+    UbsBigdataSocketState *Get() const noexcept
+    {
+        return state_;
+    }
+
+private:
+    UbsBigdataSocketState *state_;
+};
+
+/* Delete an IoCtx and release its state ref. The state is deleted by the
+ * last DecreaseRef (teardown dropped the owner ref and no other ctx is
+ * alive). Must be the ctx's final operation: nothing may touch ctx or
+ * ctx->state afterwards. */
+static void DeleteIoUctx(UbsBigIoCtx *ctx)
+{
+    UbsBigdataSocketState *state = ctx->state;
+    ctx->state = nullptr;
+    delete ctx;
+    if (state != nullptr) {
+        state->DecreaseRef();
+    }
+}
+
+ALWAYS_INLINE BigDataCompletionProgress MarkDataWrComplete(UbsBigIoCtx *ctx, uint32_t count)
+{
+    const uint32_t previous = ctx->wr_state.fetch_add(count, std::memory_order_acq_rel);
+    const uint32_t completed = (previous & UBS_BIG_COMPLETION_COUNT_MASK) + count;
+    const bool finalize = (previous & UBS_BIG_POSTING_DONE) != 0 && completed == ctx->wr_total;
+    return BigDataCompletionProgress{completed, finalize};
+}
+
+ALWAYS_INLINE void FinishPosting(UbsBigIoCtx *ctx, bool failed)
+{
+    if (failed) {
+        ctx->failed.store(true, std::memory_order_release);
+    }
+    ctx->wr_total = static_cast<uint32_t>(ctx->next_post);
+    const uint32_t wr_total = ctx->wr_total;
+    const uint32_t previous = ctx->wr_state.fetch_or(UBS_BIG_POSTING_DONE, std::memory_order_acq_rel);
+    if ((previous & UBS_BIG_COMPLETION_COUNT_MASK) == wr_total) {
+        FinalizeIo(ctx);
+    }
+}
+
+void FinalizeIo(UbsBigIoCtx *ctx)
+{
+    /* Guard against double finalize: MarkDataWrComplete (terminal READ CQE)
+     * and FinishPosting (post-completion) can both observe the final
+     * completion count and both call FinalizeIo. Only the first may run;
+     * a second run would re-link read_head and double-free the READ
+     * destination buffers via DeliverToRxQueue (design §6.3). */
+    bool expected = false;
+    if (!ctx->finalized.compare_exchange_strong(expected, true, std::memory_order_acq_rel)) {
+        /* Double-finalize guard: second call returns immediately without
+         * recording a fresh PROF entry (the first call already accounted). */
+        return;
+    }
+    PROF_START(UBS_NATIVE_FINALIZE_IO);
+    umq_buf_t *read_head = nullptr;
+    umq_buf_t *read_tail = nullptr;
+    /* Sub-stage split (FinalizeIo p99 long-tail breakdown): walk the READ WR
+     * chain and link them into a single delivery list. Usually wr_total=1 so
+     * this is one iteration; multi-WR offers are bucketed to single-WR by the
+     * Fast path in DoReadOffer so this stays cheap. */
+    PROF_START(UBS_NATIVE_FINALIZE_LINK);
+    if (ctx->wr_total != 0 && !ctx->failed.load(std::memory_order_acquire)) {
+        if (!detail::LinkReadQbufsInOrder(ctx->wr_slots.data(), ctx->wr_total, &read_head, &read_tail)) {
+            UBS_VLOG_ERR("Finalize READ invalid slot chain, fd: %d, seq: %llu, wr_total: %u\n", ctx->fd,
+                         static_cast<unsigned long long>(ctx->seq), ctx->wr_total);
+            ctx->failed.store(true, std::memory_order_release);
+        }
+    }
+    PROF_END(UBS_NATIVE_FINALIZE_LINK, true);
+
+    /* Sub-stage split: state->mutex (pthread_mutex_t, per-socket shared by
+     * all concurrent RPCs on this connection) + unordered_set erase +
+     * destroying flag check. Lock contention is the primary p99 culprit
+     * on single-connection multi-bthread workloads. */
+    {
+        /* If state was detached (socket cleanup), skip state access entirely. */
+        if (ctx->state == nullptr) {
+            PROF_START(UBS_NATIVE_FINALIZE_STATE_LOCK);
+            PROF_END(UBS_NATIVE_FINALIZE_STATE_LOCK, true);
+            for (auto &slot : ctx->wr_slots) {
+                if (slot.pending != nullptr) {
+                    slot.pending->qbuf_next = nullptr; /* detach inter-slot chain */
+                }
+                FreeQbufChain(slot.pending);
+                slot.pending = nullptr;
+            }
+            FreeQbufChain(ctx->offer_rx_buf);
+            DeleteIoUctx(ctx);
+            PROF_END(UBS_NATIVE_FINALIZE_IO, true);
+            return;
+        }
+        PROF_START(UBS_NATIVE_FINALIZE_STATE_LOCK);
+        {
+            Locker lk(ctx->state->mutex);
+            ctx->state->active_io.erase(ctx);
+            if (ctx->state->destroying.load(std::memory_order_relaxed)) {
+                /* State is being torn down: free resources without state access. */
+                for (auto &slot : ctx->wr_slots) {
+                    if (slot.pending != nullptr) {
+                        slot.pending->qbuf_next = nullptr; /* detach inter-slot chain */
+                    }
+                    FreeQbufChain(slot.pending);
+                    slot.pending = nullptr;
+                }
+                FreeQbufChain(ctx->offer_rx_buf);
+                DeleteIoUctx(ctx);
+                PROF_END(UBS_NATIVE_FINALIZE_STATE_LOCK, true);
+                PROF_END(UBS_NATIVE_FINALIZE_IO, true);
+                return;
+            }
+        }
+        PROF_END(UBS_NATIVE_FINALIZE_STATE_LOCK, true);
+    }
+
+    /* Free the retained OFFER RX buffer instead of reposting it. The
+     * UmqShareJfrEpollRunnerOps already posted a replacement RX buffer when
+     * the OFFER's CQE was processed (it counts every polled buffer, including
+     * control messages consumed by HandleRxControl). Reposting here would
+     * double-post and exhaust the rx_buf_ctx pool, causing "rx buf ctx is
+     * used up" and blocking the RX refill path. */
+    auto repost_offer_rx_buf = [ctx]() {
+        umq_buf_t *rx = ctx->offer_rx_buf;
+        ctx->offer_rx_buf = nullptr;
+        if (rx != nullptr) {
+            FreeQbufChain(rx);
+        }
+    };
+
+    if (ctx->failed.load(std::memory_order_acquire)) {
+        /* All submitted READs have reached a terminal CQE (MarkDataWrComplete
+         * only finalizes once completed == wr_total), so the "drain remaining
+         * in-flight READs" requirement (design §6.3) is satisfied: there is
+         * nothing left to cancel or wait for. UMQ does not expose an in-flight
+         * WR cancel, so drain (wait for terminal CQEs) is the chosen path.
+         * Now release destinations, ABORT, repost RX, and disconnect. */
+        UBS_DATAPATH_LOG("[datapath] READ finalize FAILED (big), fd: %d, seq: %llu, wr_total: %u\n", ctx->fd,
+                         static_cast<unsigned long long>(ctx->seq), ctx->wr_total);
+        for (auto &slot : ctx->wr_slots) {
+            if (slot.pending != nullptr) {
+                slot.pending->qbuf_next = nullptr; /* detach inter-slot chain */
+            }
+            FreeQbufChain(slot.pending);
+            slot.pending = nullptr;
+        }
+        SendSimpleCtrl(ctx->state, ctx->fd, ctx->umqh, UBS_READ_ABORT, ctx->seq);
+        repost_offer_rx_buf();
+        /* Disconnect: a failed READ transaction indicates a hardware/protocol
+         * error; mark the socket closed so the upper layer tears down. */
+        SocketPtr failed_sock = ArraySet<Socket>::GetInstance().GetItem(ctx->fd);
+        if (failed_sock != nullptr) {
+            failed_sock->State(SOCK_STAT_CLOSE);
+        }
+        DeleteIoUctx(ctx);
+        PROF_END(UBS_NATIVE_FINALIZE_IO, true);
+        return;
+    }
+
+    /* All fragments of one READ_OFFER share a single connection-level SN
+     * (first_sn). The offer reserved exactly one SN (FetchAddSeqNum(1) in
+     * AllocNewOffer), so stamping first_sn+i would overrun the reservation
+     * and collide with the next RPC's SN. DeliverToRxQueue hands the whole
+     * chain to AddQbuf as one head; EnqueueInOrder judges the SN once on the
+     * head and PushChainToRing pushes each fragment into the ring, after which
+     * they never re-enter the SN ordering logic — so sharing one SN is safe
+     * and matches the rxQueue expect+=1 progression. SN is already a 24-bit
+     * normalized value (DoReadOffer read it from imm.user_data), no wrap
+     * needed. */
+    for (uint32_t i = 0; i < ctx->wr_total; ++i) {
+        umq_buf_t *b = ctx->wr_slots[i].pending;
+        ctx->wr_slots[i].pending = nullptr;
+        if (b != nullptr) {
+            auto *pro = reinterpret_cast<umq_buf_pro_t *>(b->qbuf_ext);
+            pro->imm.user_data = ctx->first_sn;
+        }
+    }
+
+    bool delivered = false;
+    /* Sub-stage split: ArraySet<Socket>::GetItem(fd) for the DeliverToRxQueue
+     * recv_sock reference. Currently re-resolves at line 891 (failed path)
+     * and inside SendSimpleCtrl — a future optimisation is to thread this
+     * single resolve through both downstream calls. */
+    PROF_START(UBS_NATIVE_FINALIZE_ARRAYSET_GET);
+    SocketPtr recv_sock = ArraySet<Socket>::GetInstance().GetItem(ctx->fd);
+    PROF_END(UBS_NATIVE_FINALIZE_ARRAYSET_GET, recv_sock != nullptr);
+    if (recv_sock != nullptr) {
+        delivered = DeliverToRxQueue(recv_sock, read_head);
+    } else {
+        FreeQbufChain(read_head);
+    }
+    UBS_DATAPATH_LOG("[datapath] READ finalize (big), fd: %d, seq: %llu, wr_total: %u, first_sn: %u, delivered: %d\n",
+                     ctx->fd, static_cast<unsigned long long>(ctx->seq), ctx->wr_total, ctx->first_sn,
+                     static_cast<int>(delivered));
+    SendSimpleCtrl(ctx->state, ctx->fd, ctx->umqh, delivered ? UBS_READ_DONE : UBS_READ_ABORT, ctx->seq);
+    repost_offer_rx_buf();
+    DeleteIoUctx(ctx);
+    PROF_END(UBS_NATIVE_FINALIZE_IO, true);
+}
+
+/*
+ * Handle a READ_OFFER: validate, import every carried mempool (design §3.5),
+ * allocate one local READ WR per UbsSeg, configure ordered completions, post.
+ * The offer's first_sn plus per-seg index maps each READ to its SN.
+ */
+void DoReadOffer(const SocketPtr &sock, uint64_t umqh, umq_buf_t *qbuf)
+{
+    PROF_START(UBS_NATIVE_DO_READ_OFFER);
+    const int recv_fd = sock->raw_socket_;
+    UbsBigdataSocketState *state = GetBigdataState(sock, true);
+    /* RAII: free the OFFER RX buffer on any early return before the transaction
+     * ctx takes ownership of it. Once ctx->offer_rx_buf = qbuf, ownership moves
+     * to the ctx and FinalizeIo reposts it (design §6.1). */
+    bool offer_owned = true;
+    auto free_offer_on_return = [&]() {
+        if (offer_owned && qbuf != nullptr) {
+            FreeQbufChain(qbuf);
+            offer_owned = false;
+        }
+    };
+    if (state == nullptr) {
+        free_offer_on_return();
+        PROF_END(UBS_NATIVE_DO_READ_OFFER, false);
+        return;
+    }
+    /* Keep the state alive for this whole function: the socket may be closed
+     * concurrently (CleanupSocketState drops the owner ref and may delete the
+     * state once no ctx holds a ref). */
+    BigdataStateRef state_ref(state);
+    if (qbuf->data_size < UBS_CTRL_HDR_SIZE) {
+        SendSimpleCtrl(state, recv_fd, umqh, UBS_READ_ABORT, 0);
+        free_offer_on_return();
+        PROF_END(UBS_NATIVE_DO_READ_OFFER, false);
+        return;
+    }
+    auto *ctrl = reinterpret_cast<const UbsCtrlHdr *>(qbuf->buf_data);
+    if (ctrl->type != UBS_READ_OFFER) {
+        free_offer_on_return();
+        PROF_END(UBS_NATIVE_DO_READ_OFFER, false);
+        return;
+    }
+    UbsReadOfferView offer{};
+    PROF_START(UBS_NATIVE_PARSE_READ_OFFER);
+    const bool parsed = ParseReadOffer(ctrl, qbuf, &offer);
+    PROF_END(UBS_NATIVE_PARSE_READ_OFFER, parsed);
+    if (!parsed) {
+        UBS_VLOG_WARN("DoReadOffer rejected malformed offer, fd: %d, seq: %llu\n", recv_fd,
+                      static_cast<unsigned long long>(ctrl->seq));
+        SendSimpleCtrl(state, recv_fd, umqh, UBS_READ_ABORT, ctrl->seq);
+        free_offer_on_return();
+        PROF_END(UBS_NATIVE_DO_READ_OFFER, false);
+        return;
+    }
+    const uint16_t nsegs = ctrl->nsegs;
+    /* A READ_OFFER carries one connection-level SN in imm.user_data (high 24
+     * bits). All fragments of this offer share this single SN (the offer
+     * reserved exactly one SN via FetchAddSeqNum(1) at the sender); FinalizeIo
+     * stamps every fragment with first_sn and the rxQueue advances expect by
+     * exactly one for the whole chain. Classification is by imm_data bit 20,
+     * so there is no HAS_SN flag to test. */
+    const uint32_t first_sn = reinterpret_cast<const umq_buf_pro_t *>(qbuf->qbuf_ext)->imm.user_data;
+    UBS_DATAPATH_LOG("[datapath] DoReadOffer parsed, fd: %d, seq: %llu, first_sn: %u, nsegs: %u\n", recv_fd,
+                     static_cast<unsigned long long>(ctrl->seq), first_sn, nsegs);
+
+    /* Import every carried mempool per its version (design §3.5). The backend
+     * returns UBS_REMOTE_MEMPOOL_STATE_REUSE = cached version matches, UBS_REMOTE_MEMPOOL_STATE_NEED_IMPORT = need import,
+     * UBS_REMOTE_MEMPOOL_STATE_NEED_REIMPORT = version grew (unimport & re-import), UBS_REMOTE_MEMPOOL_STATE_VERSION_ROLLBACK = version rollback (protocol
+     * error, send READ_ABORT), UBS_REMOTE_MEMPOOL_STATE_ERR = error. For 1/2 we feed the wire info back
+     * through umq_mempool_info_set, which records the carried version on the
+     * imported entry for the next decision. */
+    PROF_START(UBS_NATIVE_MEMPOOL_IMPORT);
+    for (uint16_t i = 0; i < nsegs; ++i) {
+        const ub_mempool_info_t *info = &offer.infos[i];
+        int st = UmqApi::umq_remote_mempool_state_get(umqh, info->mempool_id, info->version);
+        UBS_DATAPATH_LOG("[datapath] mempool state, fd: %d, seq: %llu, slot: %u, mempool_id: %u, wire_version: %u, "
+                         "token_id: %u, state: %d\n",
+                         recv_fd, static_cast<unsigned long long>(ctrl->seq), i, info->mempool_id, info->version,
+                         info->token_id, st);
+        if (st == proto::UBS_REMOTE_MEMPOOL_STATE_REUSE) {
+            continue; /* version unchanged: reuse the existing import */
+        }
+        if (st == proto::UBS_REMOTE_MEMPOOL_STATE_ERR) {
+            UBS_VLOG_ERR("DoReadOffer mempool state query failed, fd: %d, seq: %llu, mempool_id: %u\n", recv_fd,
+                         static_cast<unsigned long long>(ctrl->seq), info->mempool_id);
+            SendSimpleCtrl(state, recv_fd, umqh, UBS_READ_ABORT, ctrl->seq);
+            free_offer_on_return();
+            return;
+        }
+        if (st == proto::UBS_REMOTE_MEMPOOL_STATE_VERSION_ROLLBACK) {
+            /* Version rolled back or field conflict: protocol error (design
+             * §3.5). Reject the offer and send READ_ABORT; do not import. */
+            UBS_VLOG_ERR("DoReadOffer mempool version rollback, fd: %d, seq: %llu, mempool_id: %u, "
+                         "wire_version: %u\n",
+                         recv_fd, static_cast<unsigned long long>(ctrl->seq), info->mempool_id, info->version);
+            SendSimpleCtrl(state, recv_fd, umqh, UBS_READ_ABORT, ctrl->seq);
+            free_offer_on_return();
+            return;
+        }
+        /* st == UBS_REMOTE_MEMPOOL_STATE_NEED_IMPORT (new import) or st == UBS_REMOTE_MEMPOOL_STATE_NEED_REIMPORT (re-import after version change).
+         * Translate the wire info to the umq-internal layout and import; the
+         * backend unimports the stale entry first when st == UBS_REMOTE_MEMPOOL_STATE_NEED_REIMPORT. */
+        UbsInternalMempoolInfo internal{};
+        (void)memcpy(internal.mempool_ubva, info->mempool_ubva, sizeof(internal.mempool_ubva));
+        internal.mempool_seg_flag = info->mempool_seg_flag;
+        internal.mempool_length = info->mempool_length;
+        internal.mempool_token_id = info->token_id;
+        internal.mempool_id = info->mempool_id;
+        internal.mempool_token_value = info->token_value;
+        internal.version = info->version;
+        if (UmqApi::umq_mempool_info_set(umqh, info->mempool_id, reinterpret_cast<uint8_t *>(&internal),
+                                         sizeof(internal), info->version) != 0) {
+            UBS_VLOG_ERR("DoReadOffer mempool import failed, fd: %d, seq: %llu, mempool_id: %u\n", recv_fd,
+                         static_cast<unsigned long long>(ctrl->seq), info->mempool_id);
+            SendSimpleCtrl(state, recv_fd, umqh, UBS_READ_ABORT, ctrl->seq);
+            free_offer_on_return();
+            return;
+        }
+    }
+    PROF_END(UBS_NATIVE_MEMPOOL_IMPORT, true);
+
+    auto *ctx = new (std::nothrow) UbsBigIoCtx{};
+    if (ctx == nullptr) {
+        SendSimpleCtrl(state, recv_fd, umqh, UBS_READ_ABORT, ctrl->seq);
+        free_offer_on_return();
+        PROF_END(UBS_NATIVE_DO_READ_OFFER, false);
+        return;
+    }
+    ctx->state = state;
+    state->IncreaseRef(); /* ctx holds a state ref until DeleteIoUctx (FinalizeIo / cleanup) */
+    ctx->fd = recv_fd;
+    ctx->umqh = umqh;
+    ctx->seq = ctrl->seq;
+    ctx->first_sn = first_sn;
+    ctx->offer_rx_buf = qbuf; /* retained until FinalizeIo reposts it (§6.1) */
+    offer_owned = false;      /* ctx now owns the OFFER RX buffer */
+    ctx->wr_slots.reserve(nsegs);
+
+    umq_alloc_option_t dest_option{};
+    dest_option.flag = UMQ_ALLOC_FLAG_HEAD_ROOM_SIZE;
+    dest_option.headroom_size = sizeof(Block);
+    PROF_START(UBS_NATIVE_READ_WR_ALLOC);
+    for (uint16_t i = 0; i < nsegs; ++i) {
+        const UbsSeg &sge = offer.segs[i];
+        umq_buf_t *dest = UmqApi::umq_buf_alloc(sge.length, 1, umqh, &dest_option);
+        if (dest == nullptr || !detail::ValidateStandaloneReadQbufChain(dest, sge.length, nullptr)) {
+            FreeQbufChain(dest);
+            for (auto &slot : ctx->wr_slots) {
+                FreeQbufChain(slot.pending);
+            }
+            FreeQbufChain(ctx->offer_rx_buf); /* nothing was posted: free the retained RX buffer */
+            ctx->offer_rx_buf = nullptr;
+            DeleteIoUctx(ctx);
+            SendSimpleCtrl(state, recv_fd, umqh, UBS_READ_ABORT, ctrl->seq);
+            PROF_END(UBS_NATIVE_READ_WR_ALLOC, false);
+            PROF_END(UBS_NATIVE_DO_READ_OFFER, false);
+            return;
+        }
+        auto *pro = reinterpret_cast<umq_buf_pro_t *>(dest->qbuf_ext);
+        (void)memset(pro, 0, sizeof(*pro));
+        pro->opcode = UMQ_OPC_READ;
+        pro->remote_sge.addr = sge.addr;
+        pro->remote_sge.length = sge.length;
+        pro->remote_sge.token_id = offer.infos[i].token_id;
+        pro->remote_sge.mempool_id = offer.infos[i].mempool_id;
+        pro->remote_sge.token_value = offer.infos[i].token_value;
+        ctx->wr_slots.emplace_back();
+        detail::UbsBigQbufSlot &slot = ctx->wr_slots.back();
+        slot.owner = ctx;
+        slot.pending = dest;
+        pro->user_ctx = reinterpret_cast<uint64_t>(&slot);
+        UBS_DATAPATH_LOG("[datapath] READ WR built (big), fd: %d, seq: %llu, slot: %u, remote_addr: 0x%llx, len: %u, "
+                         "mempool_id: %u, token_id: %u\n",
+                         recv_fd, static_cast<unsigned long long>(ctrl->seq), i,
+                         static_cast<unsigned long long>(sge.addr), sge.length, offer.infos[i].mempool_id,
+                         offer.infos[i].token_id);
+    }
+    PROF_END(UBS_NATIVE_READ_WR_ALLOC, true);
+
+    {
+        Locker lk(state->mutex);
+        state->active_io.insert(ctx);
+    }
+
+    /* Configure each READ WR to produce its own CQE so SQ slots are reclaimed
+     * independently, then post the chain in one batch (design §6.3). */
+    PROF_START(UBS_NATIVE_CONFIGURE_ORDERED_READ);
+    const bool configure_ok = detail::ConfigureOrderedReadCompletions(ctx->wr_slots.data(), ctx->wr_slots.size());
+    PROF_END(UBS_NATIVE_CONFIGURE_ORDERED_READ, configure_ok);
+    if (!configure_ok) {
+        for (auto &slot : ctx->wr_slots) {
+            FreeQbufChain(slot.pending);
+        }
+        FreeQbufChain(ctx->offer_rx_buf); /* nothing was posted: free the retained RX buffer */
+        ctx->offer_rx_buf = nullptr;
+        {
+            Locker lk(state->mutex);
+            state->active_io.erase(ctx);
+        }
+        DeleteIoUctx(ctx);
+        SendSimpleCtrl(state, recv_fd, umqh, UBS_READ_ABORT, ctrl->seq);
+        PROF_END(UBS_NATIVE_DO_READ_OFFER, false);
+        return;
+    }
+    umq_buf_t *head = ctx->wr_slots[0].pending;
+    for (size_t i = 0; i + 1 < ctx->wr_slots.size(); ++i) {
+        detail::FindReadWrTail(ctx->wr_slots[i].pending)->qbuf_next = ctx->wr_slots[i + 1].pending;
+    }
+    umq_buf_t *bad = nullptr;
+    umq_io_option_t opt = TxOption();
+    const size_t read_wr_count = ctx->wr_slots.size();
+    PROF_START(UBS_NATIVE_UMQ_POST_READ);
+    int ret = UmqApi::umq_post(umqh, head, &opt, &bad);
+    PROF_END(UBS_NATIVE_UMQ_POST_READ, ret == 0);
+    if (ret == 0) {
+        /* Account for the READ WRs just submitted to the SQ. HandleTxCompletion
+         * does fetch_add(completion_span) for each READ CQE; with per-WR CQEs
+         * each span is 1, so read_wr_count CQEs balance this fetch_sub.
+         * Without the matching fetch_sub here, tx_queue_avail_num_ leaks
+         * upward (only add, never sub), eventually overflowing uint16_t and
+         * falsely reporting SQ space that doesn't exist in hardware, causing
+         * status:12 (SQ full) stalls. */
+        auto *umq_sock = RefConvert<Socket, UmqSocket>(sock).Get();
+        if (umq_sock != nullptr) {
+            auto *tx_ops = umq_sock->GetTx()->GetTxOps();
+            if (tx_ops != nullptr) {
+                tx_ops->tx_queue_avail_num_.fetch_sub(static_cast<uint16_t>(read_wr_count), std::memory_order_acq_rel);
+            }
+        }
+        /* Same-thread (RX thread): mark inflight only, no eventfd wake.
+         * DoReadOffer's post is on the share-JFR RX thread which is the
+         * same thread running RunUnifiedActiveLoop, so the poller is by
+         * definition not sleeping. */
+        if (GlobalSetting::UBS_TX_UNIFIED_POLL_ENABLED) {
+            TxCqePoller::Instance().NotifyInflight();
+        }
+        UBS_DATAPATH_LOG("[datapath] RDMA READ posted (big), fd: %d, umqh: %llu, seq: %llu, first_sn: %u, read_wrs: %zu\n",
+                         recv_fd, umqh, static_cast<unsigned long long>(ctrl->seq), first_sn, read_wr_count);
+    }
+    if (ret != 0) {
+        /* On EAGAIN/ENOBUFS/ENOMEM the SQ is full. Do NOT drain TX CQEs here
+         * (that is the TxCqePoller's job, now running as a bthread); instead
+         * enqueue the transaction on pending_reads and let
+         * RetryPendingReadsForSocket (in the TxCqePoller bthread) retry the
+         * post once SQ slots free up. This keeps the RX (share-JFR) thread
+         * focused on RX CQE processing.
+         * ONLY the nothing-submitted case (bad == nullptr or bad == head) can
+         * be retried. If the first call partially submitted (bad != head),
+         * the accepted prefix is already owned by UMQ; retrying from head
+         * would double-post those bufs and cause a double-free. */
+        const bool nothing_submitted = (bad == nullptr || bad == head);
+        if ((ret == -UMQ_ERR_EAGAIN || ret == -UMQ_ERR_ENOBUFS || ret == -UMQ_ERR_ENOMEM) && nothing_submitted) {
+            bool enqueued = false;
+            {
+                Locker lk(state->mutex);
+                if (state->pending_reads.size() < UBS_BIG_PENDING_READ_MAX) {
+                    state->pending_reads.push_back(ctx);
+                    enqueued = true;
+                }
+            }
+            if (enqueued) {
+                UBS_DATAPATH_LOG("[datapath] READ deferred to pending_reads (big), fd: %d, seq: %llu, read_wrs: %zu, "
+                                 "ret: %d\n",
+                                 recv_fd, static_cast<unsigned long long>(ctrl->seq), read_wr_count, ret);
+                PROF_END(UBS_NATIVE_DO_READ_OFFER, true);
+                return; /* retried later by RetryPendingReadsForSocket */
+            }
+            /* Queue full + no READ submitted: drop the transaction, rely on RPC
+             * timeout (design §9). Fall through to finalize-as-failed. */
+            UBS_DATAPATH_LOG("[datapath] pending_reads full, dropping transaction (big), fd: %d, seq: %llu\n", recv_fd,
+                             static_cast<unsigned long long>(ctrl->seq));
+        }
+        UBS_VLOG_ERR("DoReadOffer umq_post(READ) failed, fd: %d, seq: %llu, errno: %d\n", recv_fd,
+                     static_cast<unsigned long long>(ctrl->seq), errno);
+        /* Compute how many WRs were actually submitted to the SQ.  bad points
+         * to the first unsubmitted buf; everything before it was submitted.
+         * Set wr_total to the submitted count so FinalizeIo waits for all
+         * submitted WRs to reach a terminal CQE before freeing their bufs
+         * (preventing use-after-free).  If nothing was submitted (bad == head
+         * or bad == nullptr), wr_total=0 and FinalizeIo runs immediately,
+         * sending READ_ABORT and closing the socket. */
+        size_t submitted_wrs = 0;
+        if (bad == nullptr) {
+            submitted_wrs = ctx->wr_slots.size();
+        } else {
+            for (size_t i = 0; i < ctx->wr_slots.size(); ++i) {
+                if (ctx->wr_slots[i].pending == bad) {
+                    submitted_wrs = i;
+                    break;
+                }
+            }
+        }
+        ctx->next_post = submitted_wrs;
+        FinishPosting(ctx, true);
+        PROF_END(UBS_NATIVE_DO_READ_OFFER, false);
+        return;
+    }
+    ctx->next_post = ctx->wr_slots.size();
+    FinishPosting(ctx, false);
+    PROF_END(UBS_NATIVE_DO_READ_OFFER, true);
+}
+
+/* Retry EAGAIN-paused READ transactions (design §9). Called from flow-control /
+ * TX-completion cycles. Each ctx still owns its READ WRs and offer_rx_buf; on
+ * success it proceeds to FinishPosting, on persistent EAGAIN it stays queued,
+ * on other errors it finalizes as failed. */
+void RetryPendingReads(UbsBigdataSocketState *state, uint64_t umqh, UmqSocket *umq_sock)
+{
+    PROF_START(UBS_NATIVE_RETRY_PENDING_READS);
+    if (state == nullptr) {
+        PROF_END(UBS_NATIVE_RETRY_PENDING_READS, true);
+        return;
+    }
+    for (;;) {
+        UbsBigIoCtx *ctx = nullptr;
+        {
+            Locker lk(state->mutex);
+            if (state->pending_reads.empty()) {
+                PROF_END(UBS_NATIVE_RETRY_PENDING_READS, true);
+                return;
+            }
+            ctx = state->pending_reads.front();
+            state->pending_reads.pop_front();
+        }
+        umq_buf_t *head = ctx->wr_slots[0].pending;
+        umq_buf_t *bad = nullptr;
+        umq_io_option_t opt = TxOption();
+        const size_t read_wr_count = ctx->wr_slots.size();
+        int ret = UmqApi::umq_post(umqh, head, &opt, &bad);
+        if (ret == 0) {
+            /* Match the fetch_sub done in DoReadOffer so tx_queue_avail_num_
+             * stays balanced with HandleTxCompletion's fetch_add. */
+            if (umq_sock != nullptr) {
+                auto *tx_ops = umq_sock->GetTx()->GetTxOps();
+                if (tx_ops != nullptr) {
+                    tx_ops->tx_queue_avail_num_.fetch_sub(static_cast<uint16_t>(read_wr_count),
+                                                          std::memory_order_acq_rel);
+                }
+            }
+            ctx->next_post = ctx->wr_slots.size();
+            FinishPosting(ctx, false);
+            UBS_DATAPATH_LOG("[datapath] pending READ reposted (big), fd: %d, seq: %llu, read_wrs: %zu\n", ctx->fd,
+                             static_cast<unsigned long long>(ctx->seq), read_wr_count);
+            /* Same-thread (poller thread): mark inflight only. */
+            if (GlobalSetting::UBS_TX_UNIFIED_POLL_ENABLED) {
+                TxCqePoller::Instance().NotifyInflight();
+            }
+            continue;
+        }
+        const bool nothing_submitted = (bad == nullptr || bad == head);
+        if ((ret == -UMQ_ERR_EAGAIN || ret == -UMQ_ERR_ENOBUFS || ret == -UMQ_ERR_ENOMEM) && nothing_submitted) {
+            /* Still paused: put it back at the head and stop this retry round. */
+            Locker lk(state->mutex);
+            state->pending_reads.push_front(ctx);
+            UBS_DATAPATH_LOG("[datapath] pending READ still paused (big), fd: %d, seq: %llu, ret: %d\n", ctx->fd,
+                             static_cast<unsigned long long>(ctx->seq), ret);
+            PROF_END(UBS_NATIVE_RETRY_PENDING_READS, true);
+            return;
+        }
+        /* Other error or partial submit: finalize as failed. */
+        UBS_VLOG_ERR("RetryPendingReads umq_post failed, fd: %d, seq: %llu, ret: %d\n", ctx->fd,
+                     static_cast<unsigned long long>(ctx->seq), ret);
+        ctx->next_post = ctx->wr_slots.size();
+        FinishPosting(ctx, true);
+    }
+}
+
+bool validateSegs(const ubs_data_list_t *data_list)
+{
+    uint64_t total = 0;
+    for (uint16_t i = 0; i < data_list->nsegs; ++i) {
+        const ubs_segment_t &s = data_list->segments[i];
+        if (s.block == nullptr) {
+            errno = EINVAL;
+            UBS_VLOG_ERR("validateSegs segment block is null, data_list: %u, i: %u, nsegs: %u\n", data_list, i,
+                         data_list->nsegs);
+            return false;
+        }
+        if (s.offset > s.offset + s.len) { /* 32-bit overflow guard */
+            errno = EINVAL;
+            UBS_VLOG_ERR("validateSegs segment offset overflow, data_list: %u, i: %u, nsegs: %u\n", data_list, i,
+                         data_list->nsegs);
+            return false;
+        }
+        total += s.len;
+        if (total > static_cast<uint64_t>(std::numeric_limits<ssize_t>::max())) {
+            errno = EOVERFLOW;
+            UBS_VLOG_ERR("validateSegs total length overflow, data_list: %u, total: %llu, i: %u, nsegs: %u\n",
+                         data_list, total, i, data_list->nsegs);
+            return false;
+        }
+    }
+
+    return true;
+}
+
+/*
+ * Per-buffer bookkeeping for the batch submit (design §5.1). Each buf appended
+ * to the batch chain records how many input segments it covers (for translating
+ * umq_post's accepted-prefix buf count back to accepted segment count) and how
+ * many connection-level SNs were reserved for it (for rolling back the tail when
+ * umq_post accepts only a prefix).
+ */
+struct BatchBufMeta {
+    umq_buf_t *buf{nullptr};
+    uint32_t segs{0};     /* input segments covered by this buf (1 for SMALL, nsegs for an offer) */
+    uint32_t sn_count{0}; /* SNs reserved for this buf (1 each) */
+    uint64_t seq{0};      /* offer seq (0 for SMALL_DATA); for tail pin rollback */
+};
+
+/* Sender context shared across the per-segment routing loop in TrySenderPost. */
+struct SenderPostCtx {
+    int fd{0};
+    uint64_t umqh{0};
+    UmqSocket *umq_sock{nullptr};
+    UbsBigdataSocketState *state{nullptr};
+    OfferBuilder offer_builder;
+    std::vector<BatchBufMeta> batch; /* sealed bufs awaiting one umq_post */
+    bool built_any_big{false};
+    bool had_error{false};
+};
+
+/* Seal the in-flight offer into a buf and append it to the batch chain. */
+bool FlushPendingOffer(SenderPostCtx &ctx)
+{
+    if (ctx.offer_builder.nsegs == 0) {
+        return true;
+    }
+    PROF_START(UBS_NATIVE_FLUSH_PENDING_OFFER);
+    umq_buf_t *sealed = ctx.offer_builder.SealOnly(ctx.state);
+    if (sealed == nullptr) {
+        PROF_END(UBS_NATIVE_FLUSH_PENDING_OFFER, false);
+        UBS_VLOG_ERR("FlushPendingOffer SealOnly failed, fd: %d, umqh: %llu, nsegs: %u\n", ctx.fd, ctx.umqh,
+                     ctx.offer_builder.nsegs);
+        return false;
+    }
+    BatchBufMeta meta;
+    meta.buf = sealed;
+    meta.segs = ctx.offer_builder.nsegs_at_seal;
+    meta.sn_count = 1; /* an offer carries first_sn; slot i -> sn_add(first_sn, i) */
+    meta.seq = ctx.offer_builder.ctrl_hdr_seq;
+    ctx.batch.push_back(meta);
+    UBS_DATAPATH_LOG("[datapath] READ_OFFER sealed (big), fd: %d, umqh: %llu, nsegs: %u, seq: %llu, first_sn: %u\n",
+                     ctx.fd, ctx.umqh, ctx.offer_builder.nsegs_at_seal,
+                     static_cast<unsigned long long>(ctx.offer_builder.ctrl_hdr_seq), ctx.offer_builder.ctrl_sn);
+    PROF_END(UBS_NATIVE_FLUSH_PENDING_OFFER, true);
+    return true;
+}
+
+/* Allocate a fresh offer control buffer and reserve seq + first SN. */
+bool AllocNewOffer(SenderPostCtx &ctx)
+{
+    if (!ctx.offer_builder.Alloc(ctx.umqh)) {
+        return false;
+    }
+    ctx.offer_builder.ctrl_hdr_seq = g_seq.fetch_add(1, std::memory_order_relaxed);
+    ctx.offer_builder.ctrl_sn = ctx.umq_sock->FetchAddSeqNum(1);
+    ctx.offer_builder.has_sn = true;
+    UBS_DATAPATH_LOG("[datapath] new READ_OFFER allocated (big), fd: %d, umqh: %llu, seq: %llu, offer_sn: %u\n", ctx.fd,
+                     ctx.umqh, static_cast<unsigned long long>(ctx.offer_builder.ctrl_hdr_seq),
+                     ctx.offer_builder.ctrl_sn);
+    return true;
+}
+
+/* Small segment: interrupt any pending offer, then build a SMALL_DATA buf and
+ * append it to the batch chain (not posted yet). */
+void HandleSmallSegment(SenderPostCtx &ctx, const ubs_segment_t &s)
+{
+    PROF_START(UBS_NATIVE_HANDLE_SMALL_SEGMENT);
+    if (ctx.offer_builder.nsegs > 0 && !FlushPendingOffer(ctx)) {
+        ctx.had_error = true;
+        PROF_END(UBS_NATIVE_HANDLE_SMALL_SEGMENT, false);
+        UBS_VLOG_ERR("HandleSmallSegment FlushPendingOffer failed, fd: %d, umqh: %llu, nsegs: %u\n", ctx.fd, ctx.umqh,
+                     ctx.offer_builder.nsegs);
+        return;
+    }
+    const uint32_t sn = ctx.umq_sock->FetchAddSeqNum(1);
+    umq_buf_t *small = BuildSmallData(ctx.umqh, s, sn);
+    if (small == nullptr) {
+        ctx.umq_sock->FetchSubSeqNum(1); /* undo the SN reservation */
+        ctx.had_error = true;
+        PROF_END(UBS_NATIVE_HANDLE_SMALL_SEGMENT, false);
+        UBS_VLOG_ERR("HandleSmallSegment BuildSmallData failed, fd: %d, umqh: %llu, ubs_segment_t: %u, len: %llu\n",
+                     ctx.fd, ctx.umqh, s, s.len);
+        return;
+    }
+    BatchBufMeta meta;
+    meta.buf = small;
+    meta.segs = 1;
+    meta.sn_count = 1;
+    meta.seq = 0;
+    ctx.batch.push_back(meta);
+    UBS_DATAPATH_LOG("[datapath] SMALL_DATA SEND, fd: %d, umqh: %llu, sn: %u, len: %u, offset: %u, block: %p\n", ctx.fd,
+                     ctx.umqh, sn, s.len, s.offset, s.block);
+    PROF_END(UBS_NATIVE_HANDLE_SMALL_SEGMENT, true);
+}
+
+/*
+ * Coalesce count consecutive small segments into one with_data SMALL_DATA buf
+ * (design §5.2 optimization). Flushes any pending READ_OFFER first to preserve
+ * SN ordering, then builds one coalesced buf covering all segments with a
+ * single SN, and appends it to the batch chain.
+ */
+void HandleCoalescedSmallSegments(SenderPostCtx &ctx, const ubs_segment_t *segs, uint16_t count)
+{
+    PROF_START(UBS_NATIVE_HANDLE_COALESCED_SMALL_SEGMENT);
+    if (ctx.offer_builder.nsegs > 0 && !FlushPendingOffer(ctx)) {
+        ctx.had_error = true;
+        PROF_END(UBS_NATIVE_HANDLE_COALESCED_SMALL_SEGMENT, false);
+        UBS_VLOG_ERR("HandleCoalescedSmallSegments FlushPendingOffer failed, fd: %d, umqh: %llu, nsegs: %u\n",
+                     ctx.fd, ctx.umqh, ctx.offer_builder.nsegs);
+        return;
+    }
+    const uint32_t sn = ctx.umq_sock->FetchAddSeqNum(1);
+    umq_buf_t *coalesced = BuildCoalescedSmallData(ctx.umqh, segs, count, sn);
+    if (coalesced == nullptr) {
+        ctx.umq_sock->FetchSubSeqNum(1); /* undo the SN reservation */
+        ctx.had_error = true;
+        PROF_END(UBS_NATIVE_HANDLE_COALESCED_SMALL_SEGMENT, false);
+        UBS_VLOG_ERR("HandleCoalescedSmallSegments BuildCoalescedSmallData failed, fd: %d, umqh: %llu, count: %u\n",
+                     ctx.fd, ctx.umqh, count);
+        return;
+    }
+    BatchBufMeta meta;
+    meta.buf = coalesced;
+    meta.segs = static_cast<uint32_t>(count);
+    meta.sn_count = 1;
+    meta.seq = 0;
+    ctx.batch.push_back(meta);
+    PROF_END(UBS_NATIVE_HANDLE_COALESCED_SMALL_SEGMENT, true);
+}
+
+/* Large segment: route via READ_OFFER, sealing/reallocating as needed. */
+void HandleLargeSegment(SenderPostCtx &ctx, const ubs_segment_t &s, uint16_t idx)
+{
+    PROF_START(UBS_NATIVE_HANDLE_LARGE_SEGMENT);
+    ctx.built_any_big = true;
+    if (ctx.offer_builder.ctrl == nullptr) {
+        if (!AllocNewOffer(ctx)) {
+            ctx.had_error = true;
+            PROF_END(UBS_NATIVE_HANDLE_LARGE_SEGMENT, false);
+            UBS_VLOG_ERR("HandleLargeSegment AllocNewOffer failed, fd: %d, umqh: %llu, ubs_segment_t: %u, len: %llu\n",
+                         ctx.fd, ctx.umqh, s, s.len);
+            return;
+        }
+    }
+    if (!ctx.offer_builder.CanAppend()) {
+        /* Seal the current offer and start a new one for this segment. */
+        if (!FlushPendingOffer(ctx)) {
+            ctx.had_error = true;
+            PROF_END(UBS_NATIVE_HANDLE_LARGE_SEGMENT, false);
+            UBS_VLOG_ERR("HandleLargeSegment FlushPendingOffer failed, fd: %d, umqh: %llu, nsegs: %u, ubs_segment_t: "
+                         "%u, len: %llu\n",
+                         ctx.fd, ctx.umqh, ctx.offer_builder.nsegs, s, s.len);
+            return;
+        }
+        ctx.offer_builder = OfferBuilder{};
+        if (!AllocNewOffer(ctx)) {
+            ctx.had_error = true;
+            PROF_END(UBS_NATIVE_HANDLE_LARGE_SEGMENT, false);
+            UBS_VLOG_ERR("HandleLargeSegment AllocNewOffer failed, fd: %d, umqh: %llu, ubs_segment_t: %u, len: %llu\n",
+                         ctx.fd, ctx.umqh, s, s.len);
+            return;
+        }
+    }
+    if (!ctx.offer_builder.Append(ctx.umqh, s, ctx.fd, idx)) {
+        ctx.offer_builder.Rollback();
+        ctx.umq_sock->FetchSubSeqNum(1);
+        ctx.had_error = true;
+        PROF_END(UBS_NATIVE_HANDLE_LARGE_SEGMENT, false);
+        UBS_VLOG_ERR("HandleLargeSegment Append failed, fd: %d, umqh: %llu, nsegs: %u, ubs_segment_t: %u, len: %llu\n",
+                     ctx.fd, ctx.umqh, ctx.offer_builder.nsegs, s, s.len);
+        return;
+    }
+    UBS_DATAPATH_LOG("[datapath] READ_OFFER append (big), fd: %d, umqh: %llu, input_idx: %u, len: %u, offset: %u, "
+                     "offer_sn: %u, offer_nsegs: %u\n",
+                     ctx.fd, ctx.umqh, idx, s.len, s.offset, ctx.offer_builder.ctrl_sn, ctx.offer_builder.nsegs);
+    PROF_END(UBS_NATIVE_HANDLE_LARGE_SEGMENT, true);
+}
+
+} // namespace
+
+/* ---- UmqSocket state accessors (state type is complete here) ---- */
+
+namespace umq {
+
+UbsBigdataSocketState *UmqSocket::GetOrCreateBigdataState()
+{
+    UbsBigdataSocketState *state = bigdata_state_.load(std::memory_order_acquire);
+    if (state != nullptr) {
+        return state;
+    }
+    auto *candidate = new (std::nothrow) UbsBigdataSocketState;
+    if (candidate == nullptr) {
+        return nullptr;
+    }
+    if (!bigdata_state_.compare_exchange_strong(state, candidate, std::memory_order_release,
+                                                std::memory_order_acquire)) {
+        delete candidate;
+    } else {
+        state = candidate;
+    }
+    return state;
+}
+
+UbsBigdataSocketState *UmqSocket::GetBigdataState() const noexcept
+{
+    return bigdata_state_.load(std::memory_order_acquire);
+}
+
+UbsBigdataSocketState *UmqSocket::ReleaseBigdataState() noexcept
+{
+    return bigdata_state_.exchange(nullptr, std::memory_order_acq_rel);
+}
+
+} // namespace umq
+
+/* ---- Adaptive send path (design §5.1) ---- */
+
+bool UbsBigdata::TrySenderPost(int fd, const ubs_data_list_t *data_list, ssize_t *out)
+{
+    PROF_START(UBS_NATIVE_TRY_SENDER_POST);
+    if (data_list == nullptr || out == nullptr) {
+        if (out != nullptr) {
+            *out = -1;
+        }
+        PROF_END(UBS_NATIVE_TRY_SENDER_POST, false);
+        UBS_VLOG_ERR("TrySenderPost data_list is invalid, fd: %d, data_list: %u, out: %p\n", fd, data_list, out);
+        return false;
+    }
+    if (data_list->nsegs == 0) {
+        *out = 0;
+        PROF_END(UBS_NATIVE_TRY_SENDER_POST, true);
+        return true;
+    }
+    if (data_list->segments == nullptr) {
+        errno = EINVAL;
+        *out = -1;
+        PROF_END(UBS_NATIVE_TRY_SENDER_POST, false);
+        UBS_VLOG_ERR("TrySenderPost data_list segments is invalid, fd: %d, data_list: %u, out: %p\n", fd, data_list,
+                     out);
+        return false;
+    }
+
+    SocketPtr holder;
+    auto *umq_sock = GetUmqSocketLookup(fd, holder);
+    if (umq_sock == nullptr) {
+        errno = EPIPE;
+        *out = -1;
+        PROF_END(UBS_NATIVE_TRY_SENDER_POST, false);
+        UBS_VLOG_ERR("TrySenderPost not a umq socket, fd: %d, data_list: %u, out: %p\n", fd, data_list, out);
+        return false; /* not a umq socket: let the caller fall back */
+    }
+    UbsBigdataSocketState *state = umq_sock->GetOrCreateBigdataState();
+    if (state == nullptr) {
+        errno = ENOMEM;
+        *out = -1;
+        PROF_END(UBS_NATIVE_TRY_SENDER_POST, false);
+        UBS_VLOG_ERR("TrySenderPost bigdata state is null, fd: %d, data_list: %u, out: %p\n", fd, data_list, out);
+        return false;
+    }
+    /* Keep the state alive across the whole send: the socket may be closed
+     * concurrently (CleanupSocketState drops the owner ref). */
+    BigdataStateRef state_ref(state);
+    const uint64_t umqh = umq_sock->UmqHandle();
+
+    /* Validate segments and compute the checked total length (design §2.3). */
+    if (!validateSegs(data_list)) {
+        /* validateSegs sets errno */
+        *out = -1;
+        PROF_END(UBS_NATIVE_TRY_SENDER_POST, false);
+        UBS_VLOG_ERR("TrySenderPost data_list segments invalid, fd: %d, data_list: %u, out: %p\n", fd, data_list, out);
+        return false;
+    }
+
+    const uint32_t small_max = proto::small_data_payload_max(); /* 4064: full SMALL_DATA region is payload */
+    SenderPostCtx ctx;
+    ctx.fd = fd;
+    ctx.umqh = umqh;
+    ctx.umq_sock = umq_sock;
+    ctx.state = state;
+
+    uint16_t i = 0;
+    while (i < data_list->nsegs) {
+        const ubs_segment_t &s = data_list->segments[i];
+        if (s.len > small_max) {
+            HandleLargeSegment(ctx, s, i);
+            ++i;
+        } else {
+            /* s is small: scan forward for a run of consecutive small segments
+             * whose cumulative payload fits the 4064B SMALL_DATA budget. A run
+             * of count >= 2 is coalesced into one with_data WR (1 SN); a
+             * singleton falls back to the zero-copy BuildSmallData path. */
+            uint16_t j = i;
+            uint32_t total = 0;
+            while (j < data_list->nsegs && data_list->segments[j].len <= small_max) {
+                if (total + data_list->segments[j].len > small_max) {
+                    break;
+                }
+                total += data_list->segments[j].len;
+                ++j;
+            }
+            const uint16_t count = static_cast<uint16_t>(j - i);
+            if (count >= 2) {
+                HandleCoalescedSmallSegments(ctx, &data_list->segments[i], count);
+            } else {
+                HandleSmallSegment(ctx, s);
+            }
+            i = j;
+        }
+        if (ctx.had_error) {
+            UBS_VLOG_ERR("TrySenderPost prepare segment break, fd: %d, nsegs: %u, i: %u\n", fd, data_list->nsegs, i);
+            break;
+        }
+    }
+
+    /* Flush any trailing pending offer into the batch chain. */
+    if (!ctx.had_error && ctx.offer_builder.nsegs > 0 && !FlushPendingOffer(ctx)) {
+        ctx.had_error = true;
+        UBS_VLOG_ERR("TrySenderPost FlushPendingOffer failed, fd: %d, umqh: %llu, nsegs: %u\n", ctx.fd, ctx.umqh,
+                     ctx.offer_builder.nsegs);
+    }
+
+    if (ctx.had_error || ctx.batch.empty()) {
+        if (!ctx.had_error && ctx.batch.empty()) {
+            UBS_VLOG_ERR("TrySenderPost batch empty (no error), fd: %d, nsegs: %u, small_max: %u\n", fd,
+                         data_list->nsegs, small_max);
+            for (uint16_t i = 0; i < data_list->nsegs; ++i) {
+                UBS_VLOG_ERR("  seg[%u]: block=%p, offset=%u, len=%u, start_pos=%p\n", i, data_list->segments[i].block,
+                             data_list->segments[i].offset, data_list->segments[i].len,
+                             data_list->segments[i].start_pos);
+            }
+        }
+        ctx.offer_builder.Rollback();
+        /* Free any bufs already staged in the batch (none were posted yet).
+         * Sealed READ_OFFER bufs (seq != 0) already transferred their pinned
+         * Blocks into state->pinned[seq] in SealOnly; ReleasePinned undoes
+         * that, matching the post-umq_post tail rollback below. */
+        for (auto &m : ctx.batch) {
+            FreeQbufChain(m.buf);
+            umq_sock->FetchSubSeqNum(static_cast<uint32_t>(m.sn_count));
+            if (m.seq != 0) {
+                ReleasePinned(state, m.seq);
+            }
+        }
+        ctx.batch.clear();
+        if (ctx.had_error) {
+            errno = errno != 0 ? errno : EIO;
+            *out = -1;
+            PROF_END(UBS_NATIVE_TRY_SENDER_POST, false);
+            UBS_VLOG_ERR("TrySenderPost batch empty after validation, fd: %d, umqh: %llu, nsegs: %u\n", ctx.fd,
+                         ctx.umqh, ctx.offer_builder.nsegs);
+            return false;
+        }
+        *out = 0; /* batch empty after validation */
+        PROF_END(UBS_NATIVE_TRY_SENDER_POST, true);
+        return false;
+    }
+
+    /* Chain all sealed bufs into one list and submit in a single umq_post
+     * (design §5.1). umq_post may accept only a contiguous prefix; the rest is
+     * rolled back so KeepWrite can retry it in order. */
+    umq_buf_t *head = ctx.batch[0].buf;
+    umq_buf_t *tail = head;
+    for (size_t i = 1; i < ctx.batch.size(); ++i) {
+        tail->qbuf_next = ctx.batch[i].buf;
+        tail = ctx.batch[i].buf;
+    }
+    tail->qbuf_next = nullptr;
+
+    umq_buf_t *bad = nullptr;
+    umq_io_option_t opt = TxOption();
+    PROF_START(UBS_NATIVE_UMQ_POST_SEND);
+    int ret = UmqApi::umq_post(umqh, head, &opt, &bad);
+    PROF_END(UBS_NATIVE_UMQ_POST_SEND, ret == 0);
+
+    /* On EAGAIN/ENOBUFS/ENOMEM, return directly to the caller without
+     * retrying. Re-posting from `head` after PollTx is unsafe: TX CQE
+     * reclamation (umq_ub_poll_tx -> umq_buf_free) clears total_data_size
+     * of completed bufs, so re-posting them hits "total_data_size is 0"
+     * (umq_pro_ub.c) and double-frees the recycled qbufs. KeepWrite's
+     * WaitEpollOut fallback (50ms timeout in the UB native path) ensures
+     * forward progress by retrying the whole batch after the SQ drains.
+     * This also matches the original design documented in faa6f51f:
+     * "KeepWrite's WaitEpollOut timeout (50ms) ensures forward progress".
+     * The per-WR CQE fix (ConfigureOrderedReadCompletions) makes SQ-full
+     * rare, so this slow path is seldom hit. */
+
+    /* Determine the accepted prefix length (buf index) from bad_qbuf. umq_post
+     * reports the first unsubmitted buf in bad_qbuf; everything before it was
+     * accepted. If bad == nullptr (or == head only on total failure), prefix = 0. */
+    size_t accepted_bufs = ctx.batch.size();
+    if (ret != 0) {
+        if (bad == nullptr || bad == head) {
+            accepted_bufs = 0;
+        } else {
+            accepted_bufs = 0;
+            for (size_t i = 0; i < ctx.batch.size(); ++i) {
+                if (ctx.batch[i].buf == bad) {
+                    break;
+                }
+                ++accepted_bufs;
+            }
+        }
+    }
+
+    /* Roll back the unsubmitted tail: free its bufs, undo SN reservations, and
+       ReleasePinned any offer seqs in the tail. The accepted prefix is owned by
+       UMQ until its SEND TX CQE (small) / READ_DONE/ABORT (offer).
+       The batch was chained into one qbuf_next list before umq_post (above).
+       FreeQbufChain follows qbuf_next, so we must detach each buf first to
+       avoid double-freeing later bufs. Also detach the accepted tail's
+       qbuf_next so the UMQ-owned prefix doesn't walk into freed memory on
+       TX CQE reclamation. */
+    if (accepted_bufs > 0 && accepted_bufs < ctx.batch.size()) {
+        ctx.batch[accepted_bufs - 1].buf->qbuf_next = nullptr;
+
+        /* Partial accept: some bufs were posted but the rest hit flow-control
+         * backpressure.  Signal EAGAIN so the caller (ubs_post → PostMessage)
+         * retries the remaining segments instead of treating this as fatal. */
+        errno = EAGAIN;
+    }
+
+    for (size_t i = accepted_bufs; i < ctx.batch.size(); ++i) {
+        ctx.batch[i].buf->qbuf_next = nullptr;
+        FreeQbufChain(ctx.batch[i].buf);
+        umq_sock->FetchSubSeqNum(static_cast<uint32_t>(ctx.batch[i].sn_count));
+        if (ctx.batch[i].seq != 0) {
+            ReleasePinned(state, ctx.batch[i].seq);
+        }
+    }
+
+    if (accepted_bufs == 0) {
+        /* Whole batch rejected. Return true (handled) with EAGAIN so ubs_post
+         * passes errno through instead of overwriting with EPIPE. KeepWrite
+         * retries with the same list. */
+        errno = EAGAIN;
+        *out = -1;
+        PROF_END(UBS_NATIVE_TRY_SENDER_POST, true);
+        return true;
+    }
+
+    /* Cross-thread wake: TrySenderPost runs on the app thread (KeepWrite
+     * path), so we must both mark inflight and wake the poller via eventfd.
+     * Only wake when at least one buf was accepted (nothing_submitted →
+     * no inflight, no wake). flag=OFF: no-ops (poller not started). */
+    if (GlobalSetting::UBS_TX_UNIFIED_POLL_ENABLED) {
+        TxCqePoller::Instance().NotifyInflight();
+        TxCqePoller::Instance().NotifyPosted();
+    }
+
+    /* Account for ALL SEND WRs just submitted to the SQ (both SMALL_DATA
+     * seq==0 and BIG_CTRL control bufs seq!=0). Every buf in the batch is
+     * posted as SEND_IMM and consumes one SQ slot. The matching TX CQE path
+     * does fetch_add(1) for each: ProcessTxCqe for ordinary SENDs, and
+     * HandleTxCompletion (BIG_CTRL branch, via deferred_progress_fd) when
+     * bit 20 is preserved. When bit 20 is stripped by the URMA bond layer,
+     * BIG_CTRL CQEs also fall through to ProcessTxCqe, so fetch_add still
+     * fires. Without this fetch_sub, tx_queue_avail_num_ leaks upward past
+     * UBS_TX_DEPTH, causing TxSweepOnce to skip ForceDrainTx (avail ==
+     * UBS_TX_DEPTH) and READ completion CQEs to never be drained. */
+    if (accepted_bufs > 0) {
+        auto *tx_ops = umq_sock->GetTx()->GetTxOps();
+        if (tx_ops != nullptr) {
+            tx_ops->tx_queue_avail_num_.fetch_sub(static_cast<uint16_t>(accepted_bufs), std::memory_order_acq_rel);
+        }
+    }
+
+    /* Translate accepted buf count back to accepted input segment count (§5.1).
+     * A SMALL_DATA buf covers 1 segment; a READ_OFFER buf covers its nsegs. */
+    ssize_t accepted_segs = 0;
+    for (size_t i = 0; i < accepted_bufs; ++i) {
+        accepted_segs += ctx.batch[i].segs;
+    }
+    *out = accepted_segs;
+    (void)ctx.built_any_big;
+    UBS_DATAPATH_LOG("[datapath] umq_post done, fd: %d, umqh: %llu, in_nsegs: %u, batch_bufs: %zu, accepted_bufs: %zu, "
+                     "accepted_segs: %zd, ret: %d\n",
+                     fd, umqh, data_list->nsegs, ctx.batch.size(), accepted_bufs, accepted_segs, ret);
+    PROF_END(UBS_NATIVE_TRY_SENDER_POST, true);
+    return true;
+}
+
+/* ---- RX control hook (design §6.2) ---- */
+
+bool UbsBigdata::HandleRxControl(const SocketPtr &sock, umq_buf_t *qbuf)
+{
+    if (sock == nullptr || qbuf == nullptr) {
+        UBS_VLOG_WARN("HandleRxControl invalid parameter: sock=%p qbuf=%p\n", sock.Get(), qbuf);
+        return false;
+    }
+    if (qbuf->buf_data == nullptr || qbuf->data_size < UBS_CTRL_HDR_SIZE) {
+        return false;
+    }
+    /* Content-based classification: callers rely on these field checks as
+     * the primary classifier (not just defence-in-depth) because some URMA
+     * bond layers strip imm_data bit 20, making is_big_ctrl unreliable.
+     * A valid control header:
+     *   - type in {READ_OFFER, READ_DONE, READ_ABORT}
+     *   - total_len == data_size (control message fills the buffer exactly)
+     *   - nsegs and nmempool_infos within protocol bounds (<= 32) */
+    auto *ctrl = reinterpret_cast<const UbsCtrlHdr *>(qbuf->buf_data);
+    if (ctrl->type != UBS_READ_OFFER && ctrl->type != UBS_READ_DONE && ctrl->type != UBS_READ_ABORT) {
+        UBS_DATAPATH_LOG("[datapath] HandleRxControl reject: bad type, fd: %d, type: %u, data_size: %u\n",
+                         sock->raw_socket_, ctrl->type, qbuf->data_size);
+        return false;
+    }
+    if (ctrl->total_len != qbuf->data_size) {
+        UBS_DATAPATH_LOG("[datapath] HandleRxControl reject: total_len!=data_size, fd: %d, type: %u, total_len: %u, "
+                         "data_size: %u\n",
+                         sock->raw_socket_, ctrl->type, ctrl->total_len, qbuf->data_size);
+        return false;
+    }
+    if (ctrl->nsegs > UBS_SEG_MAX || ctrl->nmempool_infos > UBS_SEG_MAX) {
+        UBS_DATAPATH_LOG("[datapath] HandleRxControl reject: nsegs/ninfos out of range, fd: %d, type: %u, nsegs: %u, "
+                         "nmempool_infos: %u\n",
+                         sock->raw_socket_, ctrl->type, ctrl->nsegs, ctrl->nmempool_infos);
+        return false;
+    }
+    /* READ_OFFER must carry at least 1 segment with 1:1 mempool infos.
+     * READ_DONE/ABORT carry 0 segments. This filters data buffers whose
+     * first byte coincidentally matches a control type. */
+    if (ctrl->type == UBS_READ_OFFER) {
+        if (ctrl->nsegs == 0 || ctrl->nsegs != ctrl->nmempool_infos) {
+            UBS_DATAPATH_LOG("[datapath] HandleRxControl reject: offer nsegs!=nmempool_infos, fd: %d, nsegs: %u, "
+                             "nmempool_infos: %u\n",
+                             sock->raw_socket_, ctrl->nsegs, ctrl->nmempool_infos);
+            return false;
+        }
+    } else {
+        if (ctrl->nsegs != 0 || ctrl->nmempool_infos != 0) {
+            UBS_DATAPATH_LOG("[datapath] HandleRxControl reject: done/abort carries segs, fd: %d, type: %u, nsegs: %u, "
+                             "nmempool_infos: %u\n",
+                             sock->raw_socket_, ctrl->type, ctrl->nsegs, ctrl->nmempool_infos);
+            return false;
+        }
+    }
+    /* Structural validation: total_len must match the layout formula
+     * (hdr + segs + mempool_infos + inline). This catches ordinary data whose
+     * first byte happens to be 1/2/3 and whose bytes[4:6] happen to equal
+     * data_size — the layout check makes false positives astronomically
+     * unlikely. */
+    const uint32_t expected_len = proto::ctrl_total_len(ctrl->nsegs, ctrl->nmempool_infos, ctrl->inline_data_len);
+    if (ctrl->total_len != expected_len) {
+        UBS_DATAPATH_LOG("[datapath] HandleRxControl reject: layout mismatch, fd: %d, type: %u, total_len: %u, "
+                         "expected_len: %u, nsegs: %u, nmempool_infos: %u, inline_data_len: %u\n",
+                         sock->raw_socket_, ctrl->type, ctrl->total_len, expected_len, ctrl->nsegs,
+                         ctrl->nmempool_infos, ctrl->inline_data_len);
+        return false;
+    }
+    auto *umq_sock = RefConvert<Socket, UmqSocket>(sock).Get();
+    if (umq_sock == nullptr) {
+        UBS_VLOG_ERR("HandleRxControl convert to UmqSocket failed.\n");
+        return false;
+    }
+    const uint64_t umqh = umq_sock->UmqHandle();
+    UbsBigdataSocketState *state = GetBigdataState(sock, true);
+
+    PROF_START(UBS_NATIVE_HANDLE_RX_CONTROL);
+    switch (ctrl->type) {
+        case UBS_READ_OFFER: {
+            /* The RX buffer carrying the offer is retained in the transaction
+             * context (design 6.1): it is freed back to the general pool in
+             * FinalizeIo (NOT reposted - the share-JFR runner already posted a
+             * replacement when the OFFER's CQE was processed). The caller
+             * (RX drain) must NOT free it when HandleRxControl returns true. */
+            UBS_DATAPATH_LOG("[datapath] RX READ_OFFER (big), fd: %d, umqh: %llu, seq: %llu, nsegs: %u\n",
+                             sock->raw_socket_, umqh, static_cast<unsigned long long>(ctrl->seq), ctrl->nsegs);
+            DoReadOffer(sock, umqh, qbuf);
+            PROF_END(UBS_NATIVE_HANDLE_RX_CONTROL, true);
+            return true;
+        }
+        case UBS_READ_DONE:
+            /* Sender receives the peer's DONE: unpin the source Blocks. The
+             * DONE/ABORT control qbuf is a small one-shot buffer; free it. */
+            UBS_DATAPATH_LOG("[datapath] RX READ_DONE (big), fd: %d, umqh: %llu, seq: %llu\n", sock->raw_socket_, umqh,
+                             static_cast<unsigned long long>(ctrl->seq));
+            ReleasePinned(state, ctrl->seq);
+            UmqApi::umq_buf_free(qbuf);
+            PROF_END(UBS_NATIVE_HANDLE_RX_CONTROL, true);
+            return true;
+        case UBS_READ_ABORT:
+            /* Peer failed the transaction: unpin and drop it; free the qbuf. */
+            UBS_DATAPATH_LOG("[datapath] RX READ_ABORT (big), fd: %d, umqh: %llu, seq: %llu\n", sock->raw_socket_, umqh,
+                             static_cast<unsigned long long>(ctrl->seq));
+            ReleasePinned(state, ctrl->seq);
+            UmqApi::umq_buf_free(qbuf);
+            PROF_END(UBS_NATIVE_HANDLE_RX_CONTROL, true);
+            return true;
+        default:
+            UBS_VLOG_WARN("HandleRxControl unknown control type.\n");
+            PROF_END(UBS_NATIVE_HANDLE_RX_CONTROL, false);
+            return false; /* unknown control type: let the caller decide */
+    }
+}
+
+/* ---- TX completion hook (design §6.3) ---- */
+
+bool UbsBigdata::HandleTxCompletion(const SocketPtr &sock, umq_buf_t *qbuf, uint32_t *completion_span,
+                                    int *deferred_progress_fd)
+{
+    if (completion_span != nullptr) {
+        *completion_span = 0;
+    }
+    if (deferred_progress_fd != nullptr) {
+        *deferred_progress_fd = -1;
+    }
+    if (qbuf == nullptr) {
+        return false;
+    }
+    auto *pro = reinterpret_cast<umq_buf_pro_t *>(qbuf->qbuf_ext);
+    if (pro == nullptr) {
+        return false;
+    }
+
+    PROF_START(UBS_NATIVE_HANDLE_TX_COMPLETION);
+
+    /* READ completion (receiver side): attribute via the slot. Each WR
+     * produces its own CQE (span=1); FinalizeIo runs when all WRs of the
+     * transaction complete (design §6.3). */
+    if (pro->opcode == UMQ_OPC_READ) {
+        PROF_START(UBS_NATIVE_TX_CQE_READ);
+        auto *slot = reinterpret_cast<detail::UbsBigQbufSlot *>(pro->user_ctx);
+        if (slot == nullptr) {
+            qbuf->qbuf_next = nullptr;
+            UmqApi::umq_buf_free(qbuf);
+            PROF_END(UBS_NATIVE_TX_CQE_READ, true);
+            PROF_END(UBS_NATIVE_HANDLE_TX_COMPLETION, true);
+            return true;
+        }
+        auto *ctx = static_cast<UbsBigIoCtx *>(slot->owner);
+        /* Hold a state ref across FinalizeIo and the retry pumps below: the
+         * terminal CQE may delete the last ctx (and with it the state, once
+         * teardown dropped the owner ref) while this thread still uses it. */
+        BigdataStateRef state_ref(GetBigdataState(sock, false));
+        if (qbuf->status != 0) {
+            ctx->failed.store(true, std::memory_order_release);
+        }
+        const uint32_t span = slot->completion_span != 0 ? slot->completion_span : 1;
+        const BigDataCompletionProgress progress = MarkDataWrComplete(ctx, span);
+        if (completion_span != nullptr) {
+            *completion_span = span;
+        }
+        /* Report the READ CQE's fd so PollUmqTxInternal restores
+         * tx_queue_avail_num_ for the socket that submitted the READ WRs.
+         * DoReadOffer did fetch_sub(read_wr_count) on post; without this
+         * fetch_add the SQ slot count leaks downward and eventually stalls
+         * at SQ-full (status:12). */
+        if (deferred_progress_fd != nullptr) {
+            *deferred_progress_fd = ctx->fd;
+        }
+        UBS_DATAPATH_LOG("[datapath] READ TX CQE (big), fd: %d, seq: %llu, first_sn: %u, status: %d, span: %u, "
+                         "finalize: %d\n",
+                         ctx->fd, static_cast<unsigned long long>(ctx->seq), ctx->first_sn, qbuf->status, span,
+                         static_cast<int>(progress.finalize));
+        if (progress.finalize) {
+            FinalizeIo(ctx);
+        }
+        /* A READ WR completed: SQ slots freed. Retry EAGAIN/ENOMEM-paused READ
+         * transactions (design §9) and deferred control packets. This is
+         * essential when control SENDs also fail (ENOMEM) and flow control is
+         * disabled, since the control-SEND-completion and HandleFlowControlUpdate
+         * paths may never fire, leaving pending_reads stuck forever. */
+        UbsBigdataSocketState *state = state_ref.Get();
+        if (state != nullptr) {
+            DrainDeferredControls(state);
+            auto *umq_sock = RefConvert<Socket, UmqSocket>(sock).Get();
+            if (umq_sock != nullptr) {
+                RetryPendingReads(state, umq_sock->UmqHandle(), umq_sock);
+            }
+        }
+        PROF_END(UBS_NATIVE_TX_CQE_READ, true);
+        PROF_END(UBS_NATIVE_HANDLE_TX_COMPLETION, true);
+        return true;
+    }
+
+    /* Control SEND_IMM completion (both ends): release the control buffer and
+     * pump the EAGAIN-retry queues. Control packets use SEND_IMM (so umq_ub_fill_wr
+     * fills imm) with bit 20 set (is_big_ctrl); SMALL_DATA and ordinary data also
+     * use SEND_IMM but leave bit 20 clear, so they fall through to the normal
+     * ProcessTxCqe path. The buf_data guard rejects any non-control buffer that
+     * somehow reached here with bit 20 set but a too-small data region. */
+    if (pro->opcode == UMQ_OPC_SEND_IMM && proto::is_big_ctrl(pro->imm_data)) {
+        PROF_START(UBS_NATIVE_TX_CQE_CTRL);
+        if (qbuf->buf_data == nullptr || qbuf->data_size < UBS_CTRL_HDR_SIZE) {
+            PROF_END(UBS_NATIVE_TX_CQE_CTRL, false);
+            PROF_END(UBS_NATIVE_HANDLE_TX_COMPLETION, false);
+            return false;
+        }
+        UBS_DATAPATH_LOG("[datapath] control SEND TX CQE (big), status: %d\n", qbuf->status);
+        qbuf->qbuf_next = nullptr;
+        UmqApi::umq_buf_free(qbuf);
+        if (completion_span != nullptr) {
+            *completion_span = 1;
+        }
+        /* Balance TrySenderPost's fetch_sub for this BIG_CTRL control buf.
+         * When bit 20 is preserved (is_big_ctrl true), the CQE lands here
+         * instead of ProcessTxCqe; without setting deferred_progress_fd,
+         * PollUmqTxInternal would skip fetch_add, leaving fetch_sub
+         * unmatched and avail leaking downward. */
+        if (deferred_progress_fd != nullptr) {
+            *deferred_progress_fd = sock->raw_socket_;
+        }
+        /* A control SEND completed: retry any EAGAIN-paused control packets
+         * and EAGAIN-paused READ transactions (design §9). */
+        BigdataStateRef state_ref(GetBigdataState(sock, false));
+        UbsBigdataSocketState *state = state_ref.Get();
+        DrainDeferredControls(state);
+        auto *umq_sock = RefConvert<Socket, UmqSocket>(sock).Get();
+        if (umq_sock != nullptr && state != nullptr) {
+            RetryPendingReads(state, umq_sock->UmqHandle(), umq_sock);
+        }
+        PROF_END(UBS_NATIVE_TX_CQE_CTRL, true);
+        PROF_END(UBS_NATIVE_HANDLE_TX_COMPLETION, true);
+        return true;
+    }
+    /* Regular data SEND completion (SMALL_DATA / READ_OFFER): SQ slots freed.
+     * Retry EAGAIN/ENOMEM-paused READ transactions and deferred controls, since
+     * the control-SEND-completion path may not fire when control SENDs also
+     * fail with ENOMEM and flow control is disabled (design §9). */
+    PROF_START(UBS_NATIVE_TX_CQE_SEND);
+    {
+        BigdataStateRef state_ref(GetBigdataState(sock, false));
+        UbsBigdataSocketState *state = state_ref.Get();
+        if (state != nullptr) {
+            bool need_retry = false;
+            {
+                Locker lk(state->mutex);
+                need_retry = !state->pending_reads.empty() || !state->deferred_ctrl.empty();
+            }
+            if (need_retry) {
+                DrainDeferredControls(state);
+                auto *umq_sock = RefConvert<Socket, UmqSocket>(sock).Get();
+                if (umq_sock != nullptr) {
+                    RetryPendingReads(state, umq_sock->UmqHandle(), umq_sock);
+                }
+            }
+        }
+    }
+    PROF_END(UBS_NATIVE_TX_CQE_SEND, true);
+    PROF_END(UBS_NATIVE_HANDLE_TX_COMPLETION, true);
+    return false;
+}
+
+void UbsBigdata::HandleFlowControlUpdate(const SocketPtr &sock)
+{
+    BigdataStateRef state_ref(GetBigdataState(sock, false));
+    UbsBigdataSocketState *state = state_ref.Get();
+    UBS_DATAPATH_LOG("[datapath] FC_UPDATE, fd: %d, has_state: %d\n", sock != nullptr ? sock->raw_socket_ : -1,
+                     static_cast<int>(state != nullptr));
+    DrainDeferredControls(state);
+    /* TX credit / queue space may have recovered: retry EAGAIN-paused READ
+     * transactions (design §9). */
+    auto *umq_sock = RefConvert<Socket, UmqSocket>(sock).Get();
+    if (umq_sock != nullptr && state != nullptr) {
+        RetryPendingReads(state, umq_sock->UmqHandle(), umq_sock);
+    }
+}
+
+void UbsBigdata::RetryPendingReadsForSocket(const SocketPtr &sock)
+{
+    if (sock == nullptr) {
+        return;
+    }
+    UbsBigdataSocketState *state = GetBigdataState(sock, false);
+    if (state == nullptr) {
+        return;
+    }
+    bool need_retry = false;
+    {
+        Locker lk(state->mutex);
+        need_retry = !state->pending_reads.empty();
+    }
+    if (!need_retry) {
+        return;
+    }
+    auto *umq_sock = RefConvert<Socket, UmqSocket>(sock).Get();
+    if (umq_sock != nullptr) {
+        RetryPendingReads(state, umq_sock->UmqHandle(), umq_sock);
+    }
+}
+
+void UbsBigdata::CleanupSocketState(UmqSocket *sock)
+{
+    if (sock == nullptr) {
+        return;
+    }
+    UbsBigdataSocketState *state = sock->ReleaseBigdataState();
+    if (state == nullptr) {
+        return;
+    }
+    /* Mark the state as failed so in-flight completion handlers skip
+     * state access and avoid use-after-free during teardown. */
+    state->destroying.store(true, std::memory_order_release);
+    /* Release any still-pinned source Blocks and deferred control packets so
+     * they do not leak on close (design §8). */
+    std::unordered_map<uint64_t, std::vector<Block *>> pinned;
+    std::deque<UbsDeferredCtrl> deferred;
+    std::deque<UbsBigIoCtx *> pending;
+    std::unordered_set<UbsBigIoCtx *> active;
+    {
+        Locker lk(state->mutex);
+        pinned.swap(state->pinned);
+        deferred.swap(state->deferred_ctrl);
+        pending.swap(state->pending_reads);
+        active.swap(state->active_io);
+    }
+    for (auto &kv : pinned) {
+        for (Block *b : kv.second) {
+            if (b != nullptr) {
+                b->DecRef();
+            }
+        }
+    }
+    for (auto &item : deferred) {
+        FreeQbufChain(item.qbuf);
+    }
+    /* EAGAIN-paused READ transactions: their WRs were never posted, so no
+     * CQE will ever arrive — free their WRs and retained OFFER RX buffer
+     * here. A paused ctx is ALSO in active (it was inserted there before
+     * being enqueued as pending), so erase it from the active set first to
+     * avoid freeing the same ctx twice. */
+    for (auto *ctx : pending) {
+        active.erase(ctx);
+        for (auto &slot : ctx->wr_slots) {
+            if (slot.pending != nullptr) {
+                slot.pending->qbuf_next = nullptr; /* detach inter-slot chain */
+            }
+            FreeQbufChain(slot.pending);
+        }
+        FreeQbufChain(ctx->offer_rx_buf);
+        DeleteIoUctx(ctx);
+    }
+    /* In-flight READ transactions: their WRs are posted on the hardware.
+     * After teardown the hardware flushes them and emits error CQEs; the
+     * CQE path (HandleTxCompletion -> MarkDataWrComplete -> FinalizeIo)
+     * frees wr_slots / offer_rx_buf and deletes ctx. So here we only mark
+     * failed — freeing the buffers now would let the pending CQE double-free
+     * them. Each ctx keeps its state ref, so the state survives until the
+     * last in-flight ctx finalizes (DeleteIoUctx); only then does the CQE
+     * thread run the final DecreaseRef (this thread's owner ref is dropped below). */
+    for (auto *ctx : active) {
+        ctx->failed.store(true, std::memory_order_release);
+    }
+    /* Drop the owner ref. The state is deleted by the last DecreaseRef: here
+     * when no ctx (and no transient user such as DoReadOffer /
+     * HandleTxCompletion) is still holding it, otherwise on that thread. */
+    state->DecreaseRef();
+}
+
+} // namespace ubs
+} // namespace ock

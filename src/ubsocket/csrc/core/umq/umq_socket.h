@@ -27,6 +27,8 @@
 
 namespace ock {
 namespace ubs {
+class UbsBigdataSocketState;
+
 namespace umq {
 
 enum class JettyAllocState
@@ -45,6 +47,7 @@ public:
     explicit UmqSocket(int fd) : SocketBase(fd, SocketType::SOCK_TYPE_UMQ)
     {
         mutex_ = LockRegistry::LOCK_OPS.create(LT_EXCLUSIVE);
+        rx_enqueue_mutex_ = LockRegistry::LOCK_OPS.create(LT_EXCLUSIVE);
     }
 
     ~UmqSocket() override
@@ -54,6 +57,10 @@ public:
         if (mutex_ != nullptr) {
             LockRegistry::LOCK_OPS.destroy(mutex_);
             mutex_ = nullptr;
+        }
+        if (rx_enqueue_mutex_ != nullptr) {
+            LockRegistry::LOCK_OPS.destroy(rx_enqueue_mutex_);
+            rx_enqueue_mutex_ = nullptr;
         }
     }
 
@@ -78,6 +85,11 @@ public:
     {
         return share_umq_handle_;
     }
+
+    /* bigdata engine per-socket state (lazily created on first READ_OFFER). */
+    UbsBigdataSocketState *GetOrCreateBigdataState();
+    UbsBigdataSocketState *GetBigdataState() const noexcept;
+    UbsBigdataSocketState *ReleaseBigdataState() noexcept;
 
     bool IsBindRemote() override
     {
@@ -232,6 +244,19 @@ private:
     // 异常 CQE 时标记这些 port 不可用
     std::unique_ptr<umq_port_id_t[]> used_ports_;
     std::size_t used_ports_num_ = 0;
+
+    // bigdata engine per-socket state; nullptr until the first READ_OFFER.
+    std::atomic<UbsBigdataSocketState *> bigdata_state_{nullptr};
+
+    /* Protects AddQbuf (the SPSC RX queue producer side). The bigdata READ
+     * completion path calls AddQbuf from both the share-JFR runner thread
+     * (DoReadOffer → PollTx → HandleTxCompletion → FinalizeIo →
+     * DeliverToRxQueue → AddQbuf) and the TxCqePoller thread (PollTx → same
+     * chain). SPSC assumes a single producer; concurrent AddQbuf from two
+     * threads corrupts the ring and causes E22 parse errors. Uses the
+     * LockRegistry-registered lock (bthread::Mutex under brpc) so locking
+     * cooperates with bthread scheduling. */
+    u_mutex_t *rx_enqueue_mutex_{nullptr};
 };
 using UmqSocketPtr = Ref<UmqSocket>;
 

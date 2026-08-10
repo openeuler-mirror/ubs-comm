@@ -1,0 +1,167 @@
+/*
+ * Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
+ * ubs-comm is licensed under the Mulan PSL v2.
+ * You can use this software according to the terms and conditions of the Mulan PSL v2.
+ * You may obtain a copy of Mulan PSL v2 at:
+ * http://license.coscl.org.cn/MulanPSL2
+ * THIS SOFTWARE IS PROVIDED ON AN "AS IS" BASIS, WITHOUT WARRANTIES OF ANY KIND, EITHER EXPRESS OR
+ * IMPLIED, INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT, MERCHANTABILITY OR FIT FOR A PARTICULAR PURPOSE.
+ * See the Mulan PSL v2 for more details.
+ */
+
+/*
+ * UBSocket UMQ data-plane API entry points (design §2.3).
+ *
+ * ubs_post routes a data_list through the adaptive bigdata engine; segments the
+ * engine declines fall back to the normal SEND path. ubs_poll drains the
+ * connection's SN-ordered receive queue. Both are scaffold-grade here: post
+ * delegates small/all-declined batches to the existing SEND path, poll returns
+ * EAGAIN while the ordered-delivery path is being built.
+ */
+#include <cerrno>
+
+#include "common/ubsocket_common_includes.h"
+#include "core/ubsocket_bigdata.h"
+#include "core/ubsocket_socket.h"
+#include "core/umq/umq_socket.h"
+#include "include/ubsocket_data.h"
+#include "under_api/dl_umq_api.h"
+
+using namespace ock::ubs;
+using ock::ubs::umq::UmqSocket;
+
+namespace {
+
+/* fd -> UmqSocket lookup matching the rest of the ubsocket data path. The
+ * out-param holder keeps the SocketPtr alive across the call. */
+ALWAYS_INLINE UmqSocket *GetUmqSocket(int fd, SocketPtr &holder)
+{
+    holder = ArraySet<Socket>::GetInstance().GetItem(fd);
+    if (holder == nullptr) {
+        return nullptr;
+    }
+    return RefConvert<Socket, UmqSocket>(holder).Get();
+}
+
+} // namespace
+
+extern "C" {
+
+ssize_t ubs_post(int fd, const ubs_data_list_t *data_list)
+{
+    if (data_list == nullptr || (data_list->nsegs > 0 && data_list->segments == nullptr)) {
+        UBS_VLOG_ERR("ubs_post data_list is invalid, fd: %d, nsegs: %u, segments: %p\n", fd, data_list->nsegs, data_list->segments);
+        errno = EINVAL;
+        return -1;
+    }
+    if (data_list->nsegs == 0) {
+        /* Empty batch: no SN, no UMQ call (design §2.3). */
+        UBS_VLOG_WARN("ubs_post data_list empty, fd: %d, nsegs: %u\n", fd, data_list->nsegs);
+        return 0;
+    }
+
+    /* Adaptive bigdata path: per-segment routing by length. Small segments go
+     * inline as SMALL_DATA SEND; large segments are pulled via READ_OFFER. */
+    ssize_t big_ret = 0;
+    if (UbsBigdata::TrySenderPost(fd, data_list, &big_ret)) {
+        return big_ret;
+    }
+
+    /* Declined (e.g. not a umq socket) — no fallback path here. */
+    errno = EPIPE;
+    UBS_VLOG_ERR("ubs_post data_list declined, fd: %d, nsegs: %u, segments: %p\n", fd, data_list->nsegs, data_list->segments);
+    return -1;
+}
+
+int ubs_poll(int fd, ubs_data_list_t *out)
+{
+    if (out == nullptr || out->segments == nullptr || out->nsegs == 0) {
+        UBS_VLOG_ERR("ubs_poll out parameter is invalid, fd: %d\n", fd);
+        errno = EINVAL;
+        return -1;
+    }
+    const uint16_t capacity = out->nsegs;
+    out->nsegs = 0;
+
+    SocketPtr holder;
+    UmqSocket *umq_sock = GetUmqSocket(fd, holder);
+    if (umq_sock == nullptr) {
+        UBS_VLOG_ERR("ubs_poll get umq socket failed, fd: %d\n", fd);
+        errno = EPIPE;
+        return -1;
+    }
+
+    /* Drain up to `capacity` SN-ordered buffers into the caller-provided array.
+     * The receive queue's EnqueueInOrder guarantees only continuously-ready
+     * segments reach the head, so every dequeue is the next in-order segment
+     * (design §6.4). */
+    uint16_t filled = 0;
+    while (filled < capacity) {
+        umq_buf_t *qbuf = nullptr;
+        int ret = umq_sock->GetAndPopQbuf(&qbuf, 1);
+        if (ret < 0) {
+            /* Queue-full or transient error: return what we have, or EAGAIN. */
+            if (filled > 0) {
+                break;
+            }
+            UBS_VLOG_ERR("ubs_poll GetAndPopQbuf failed, fd: %d, ret: %d, errno: %d\n", fd, ret, errno);
+            return -1; /* errno already set */
+        }
+        if (ret == 0 || qbuf == nullptr) {
+            break; /* nothing more ready */
+        }
+        /* Skip non-data buffers (flow control, probe, error) — the _use_ub
+         * path handles these in PollRx; the native ubs_poll path must do
+         * the same to avoid returning empty segments to the caller. */
+        if (qbuf->status != 0 || qbuf->data_size == 0 || qbuf->buf_data == nullptr) {
+            qbuf->qbuf_next = nullptr;
+            UmqApi::umq_buf_free(qbuf);
+            continue;
+        }
+        /* Big-data control messages (READ_OFFER/READ_DONE/READ_ABORT) carry
+         * imm_data bit 20 set (UBS_IMM_BIG_CTRL_BIT). Only packets so marked
+         * are dispatched to the bigdata engine; ordinary SMALL_DATA falls
+         * through to the caller. */
+        if (qbuf->qbuf_ext != nullptr) {
+            auto *rx_pro = reinterpret_cast<umq_buf_pro_t *>(qbuf->qbuf_ext);
+            const bool big_ctrl = proto::is_big_ctrl(rx_pro->imm_data);
+            UBS_DATAPATH_LOG("[datapath] RX classify, fd: %d, imm_data: 0x%llx, big_ctrl: %d, sn: %u, len: %u\n", fd,
+                             static_cast<unsigned long long>(rx_pro->imm_data), static_cast<int>(big_ctrl),
+                             rx_pro->imm.user_data, qbuf->data_size);
+            if (big_ctrl) {
+                const bool consumed = UbsBigdata::HandleRxControl(holder, qbuf);
+                UBS_DATAPATH_LOG("[datapath] RX big_ctrl dispatch, fd: %d, imm_data: 0x%llx, consumed: %d\n", fd,
+                                 static_cast<unsigned long long>(rx_pro->imm_data), static_cast<int>(consumed));
+                if (consumed) {
+                    /* HandleRxControl consumed the buffer (DoReadOffer retained it
+                     * for the transaction; other controls freed it). Don't return
+                     * it to the caller and don't free it here. */
+                    continue;
+                }
+            }
+        }
+        ubs_segment_t &seg = out->segments[filled];
+        seg.block = qbuf;                                  /* IOBuf::Block* on the C++ side */
+        seg.offset = 0;                                     /* data starts at block->data (design §12.4) */
+        seg.len = qbuf->data_size;
+        seg.start_pos = qbuf->buf_data;                     /* == block->data */
+        seg.user_ctx = reinterpret_cast<uint64_t>(qbuf);
+        ++filled;
+        /* SN extraction lives inside the log args so it is only evaluated when
+         * UBS_DATAPATH_DEBUG is on (the macro is a no-op otherwise). */
+        UBS_DATAPATH_LOG(
+            "[datapath] ubs_poll deliver segment, fd: %d, idx: %u, sn: %u, len: %u\n", fd, filled - 1,
+            (qbuf->qbuf_ext != nullptr) ? reinterpret_cast<umq_buf_pro_t *>(qbuf->qbuf_ext)->imm.user_data : 0u,
+            seg.len);
+    }
+
+    if (filled == 0) {
+        errno = EAGAIN;
+        return 0;
+    }
+    out->nsegs = filled;
+    UBS_DATAPATH_LOG("[datapath] ubs_poll return, fd: %d, nsegs: %u\n", fd, filled);
+    return 1;
+}
+
+} // extern "C"

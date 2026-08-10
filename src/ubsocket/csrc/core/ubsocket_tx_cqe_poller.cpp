@@ -12,18 +12,38 @@
 #include "ubsocket_tx_cqe_poller.h"
 
 #include <sys/epoll.h>
+#include <sys/eventfd.h>
 #include <sys/timerfd.h>
 #include <unistd.h>
 
 #include "common/ubsocket_lock.h"
 #include "common/ubsocket_logger.h"
+#include "common/ubsocket_port_cooldown.h"
 #include "common/ubsocket_scope_exit.h"
+#include "core/ubsocket_event_epoll.h"
+#include "ubsocket_bigdata.h"
 #include "ubsocket_data_tx.h"
 #include "ubsocket_socket.h"
+#include "umq_socket.h"
+#include "umq_tx_helper.h"
+#include "under_api/dl_libc_api.h"
+#include "under_api/dl_umq_api.h"
 #include "profiling/statistics/tx_stat_reporter.h"  // TX-STAT: SINGLE 模式复用 ubs_tx_poller(100ms) 线程采样
 
 namespace ock {
 namespace ubs {
+TxCqePoller::TxCqePoller()
+{
+    /* mutex_ must exist before any RegisterOrphanSweep / SweepOrphanPools
+     * call. In POOL mode, UmqTransportPool::WarmUp invokes
+     * RegisterOrphanSweep during UmqBackend::UmqInit, which runs BEFORE
+     * Start() (Start() is called from SocketBase::Create, i.e. when the
+     * first UB socket is created). Without this ctor init, RegisterOrphanSweep
+     * would lock a null mutex_. Lock ops are already registered by brpc
+     * at this point. */
+    mutex_ = LockRegistry::LOCK_OPS.create(LT_EXCLUSIVE);
+}
+
 TxCqePoller::~TxCqePoller()
 {
     Stop();
@@ -37,25 +57,23 @@ int TxCqePoller::Start()
     }
     auto started_restorer = MakeScopeExit([this]() { started_ = false; });
 
-    mutex_ = LockRegistry::LOCK_OPS.create(LT_EXCLUSIVE);
+    /* mutex_ is created in the ctor so RegisterOrphanSweep (which runs
+     * before Start() in POOL mode) finds it valid. Just defend against
+     * a failed create (e.g. OOM) here. */
     if (mutex_ == nullptr) {
         UBS_VLOG_ERR("TxCqePoller mutex create failed.\n");
         return -1;
     }
-    auto mutex_destroyer = MakeScopeExit([this]() {
-        LockRegistry::LOCK_OPS.destroy(mutex_);
-        mutex_ = nullptr;
-    });
 
-    epoll_fd_ = LibcApi::epoll_create1(EPOLL_CLOEXEC);
-    if (epoll_fd_ < 0) {
-        UBS_VLOG_ERR("TxCqePoller epoll_create1 failed: %d.\n", errno);
-        return -1;
-    }
-    auto epfd_closer = MakeScopeExit([this]() {
-        LibcApi::close(epoll_fd_);
-        epoll_fd_ = -1;
-    });
+    /* Timer period: 1ms for both flag=ON and flag=OFF. flag=ON relies on
+     * the eventfd (NotifyPosted) for immediate wake, but when the poller
+     * is not in DEEP_IDLE (sleeping_=false), NotifyPosted skips the
+     * eventfd_write. The 1ms timer ensures TX CQEs are drained promptly
+     * even without the eventfd wake, preventing SQ-full (status:12) under
+     * burst. The 100ms UBS_TX_POLLER_FALLBACK_MS is only used as the
+     * RunUnifiedActiveLoop exit fallback (not as the timer period). */
+    const bool unifiedEnabled = GlobalSetting::UBS_TX_UNIFIED_POLL_ENABLED;
+    const auto timerPeriodNs = 1'000'000LL; /* 1ms */
 
     timer_fd_ = timerfd_create(CLOCK_MONOTONIC, TFD_NONBLOCK | TFD_CLOEXEC);
     if (timer_fd_ < 0) {
@@ -67,29 +85,68 @@ int TxCqePoller::Start()
         timer_fd_ = -1;
     });
 
-    struct epoll_event ev = {.events = EPOLLIN, .data = {.fd = timer_fd_}};
-    if (LibcApi::epoll_ctl(epoll_fd_, EPOLL_CTL_ADD, timer_fd_, &ev) < 0) {
-        UBS_VLOG_ERR("TxCqePoller epoll_ctl add timerfd failed: %d.\n", errno);
-        return -1;
-    }
-
-    // 设置定时器周期，例如 100ms
     struct itimerspec interval;
     interval.it_value.tv_sec = 0;
-    interval.it_value.tv_nsec = 100'000'000;
+    interval.it_value.tv_nsec = 1'000'000;
     interval.it_interval.tv_sec = 0;
-    interval.it_interval.tv_nsec = 100'000'000;
+    interval.it_interval.tv_nsec = timerPeriodNs;
     if (timerfd_settime(timer_fd_, 0, &interval, nullptr) < 0) {
         UBS_VLOG_ERR("TxCqePoller timerfd_settime failed: %d.\n", errno);
         return -1;
     }
 
+    /* flag=ON: create wake eventfd for NotifyPosted. */
+    if (unifiedEnabled) {
+        wake_fd_ = eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC);
+        if (wake_fd_ < 0) {
+            UBS_VLOG_ERR("TxCqePoller wake eventfd_create failed: %d.\n", errno);
+            return -1;
+        }
+    }
+    auto wake_destroyer = MakeScopeExit([this]() {
+        if (wake_fd_ >= 0) {
+            LibcApi::close(wake_fd_);
+            wake_fd_ = -1;
+        }
+    });
+
     stopped_ = false;
-    poll_thread_ = std::thread([this]() { RunInThread(); });
+    sleeping_.store(false, std::memory_order_relaxed);
+    any_inflight_.store(false, std::memory_order_relaxed);
+
+    /* Register the timer_fd onto the SHARE_JFR_RX_RUNNER epoll so that TX
+     * CQE polling shares the same bthread as RX CQE processing.  This
+     * eliminates a separate EventDispatcher consumer and avoids bthread
+     * scheduling latency between the two poll paths. */
+    auto &runner = EpollRunnerFactory::GetInstance(EpollRunnerType::SHARE_JFR_RX_RUNNER);
+    if (runner.Start() != 0) {
+        UBS_VLOG_ERR("TxCqePoller SHARE_JFR_RX_RUNNER start failed.\n");
+        return -1;
+    }
+
+    RunnerEventData event_data{};
+    event_data.event_data.type = RUNNER_EVENT_TYPE_TX_CQE_TIMER;
+    event_data.event_data.data = static_cast<uint64_t>(timer_fd_);
+    struct epoll_event ev = {.events = EPOLLIN, .data = {.u64 = event_data.u64}};
+    if (runner.AddEpollEvent(timer_fd_, &ev, nullptr) != 0) {
+        UBS_VLOG_ERR("TxCqePoller AddEpollEvent to SHARE_JFR_RX_RUNNER failed: %d.\n", errno);
+        return -1;
+    }
+
+    /* flag=ON: also register wake_fd_ as a TX_WAKE event. */
+    if (unifiedEnabled) {
+        RunnerEventData wake_data{};
+        wake_data.event_data.type = RUNNER_EVENT_TYPE_TX_WAKE;
+        wake_data.event_data.data = static_cast<uint64_t>(wake_fd_);
+        struct epoll_event wake_ev = {.events = EPOLLIN, .data = {.u64 = wake_data.u64}};
+        if (runner.AddEpollEvent(wake_fd_, &wake_ev, nullptr) != 0) {
+            UBS_VLOG_ERR("TxCqePoller AddEpollEvent(wake) to SHARE_JFR_RX_RUNNER failed: %d.\n", errno);
+            return -1;
+        }
+    }
 
     timer_destroyer.Deactivate();
-    epfd_closer.Deactivate();
-    mutex_destroyer.Deactivate();
+    wake_destroyer.Deactivate();
     started_restorer.Deactivate();
     return 0;
 }
@@ -103,29 +160,60 @@ void TxCqePoller::Stop()
 
     stopped_ = true;
 
-    // 直接关闭 epoll_fd_，这会唤醒 epoll_wait 并让它返回 EBADF
-    if (epoll_fd_ >= 0) {
-        LibcApi::close(epoll_fd_);
-        epoll_fd_ = -1;
+    /* Deregister wake_fd_ first (before timer_fd_) so that any in-flight
+     * NotifyPosted call observes stopped_=true and returns without writing
+     * the now-closed fd. Order matters for the close-race window. */
+    auto &runner = EpollRunnerFactory::GetInstance(EpollRunnerType::SHARE_JFR_RX_RUNNER);
+    if (wake_fd_ >= 0) {
+        runner.DelEpollEvent(wake_fd_);
+        LibcApi::close(wake_fd_);
+        wake_fd_ = -1;
     }
 
-    if (poll_thread_.joinable()) {
-        poll_thread_.join();
+    if (timer_fd_ >= 0) {
+        runner.DelEpollEvent(timer_fd_);
+        LibcApi::close(timer_fd_);
+        timer_fd_ = -1;
     }
 
     {
         Locker lock(mutex_);
         sockets_.clear();
-    }
-
-    if (timer_fd_ >= 0) {
-        LibcApi::close(timer_fd_);
-        timer_fd_ = -1;
+        orphan_main_umqs_.clear();
     }
 
     if (mutex_ != nullptr) {
         LockRegistry::LOCK_OPS.destroy(mutex_);
         mutex_ = nullptr;
+    }
+}
+
+void TxCqePoller::NotifyInflight() noexcept
+{
+    any_inflight_.store(true, std::memory_order_release);
+}
+
+bool TxCqePoller::AnyTxInflight() const noexcept
+{
+    return any_inflight_.load(std::memory_order_acquire);
+}
+
+void TxCqePoller::NotifyPosted() noexcept
+{
+    if (stopped_.load(std::memory_order_acquire)) {
+        return;
+    }
+    if (!sleeping_.load(std::memory_order_acquire)) {
+        return;
+    }
+    if (wake_fd_ < 0) {
+        return;
+    }
+    /* Only pay the syscall when the poller is in deep sleep. EBADF is
+     * expected during the close race window after Stop() flips stopped_
+     * but before NotifyPosted observes it; downgrade to DEBUG. */
+    if (eventfd_write(wake_fd_, 1) < 0 && errno != EBADF) {
+        UBS_VLOG_ERR("TxCqePoller NotifyPosted eventfd_write failed: %d.\n", errno);
     }
 }
 
@@ -159,70 +247,221 @@ void TxCqePoller::DelSocket(const SocketPtr &sock)
     }
 }
 
-void TxCqePoller::RunInThread() noexcept
+void TxCqePoller::DrainTimerFd() noexcept
 {
-    pthread_setname_np(pthread_self(), "ubs_tx_poller");
-    SplitTrace::SuppressTrace() = true;
+    /* Drain the timer fd so the runner does not re-fire immediately. */
+    if (timer_fd_ >= 0) {
+        uint64_t expirations = 0;
+        ssize_t s = LibcApi::read(timer_fd_, &expirations, sizeof(expirations));
+        (void)s;
+        txstat::TxStatReporter::Instance().OnTick(expirations);
+    }
+}
 
-    const std::size_t MaxEvents = 32;
-    struct epoll_event events[MaxEvents];
+void TxCqePoller::PollAllSockets() noexcept
+{
+    DrainTimerFd();
 
-    while (!stopped_.load(std::memory_order_relaxed)) {
-        // epoll_fd_ 可能会被 Stop() 关闭
-        const int epfd = epoll_fd_;
-        if (epfd < 0) {
-            break;
-        }
+    if (stopped_.load(std::memory_order_relaxed)) {
+        return;
+    }
 
-        int nfds = LibcApi::epoll_wait(epfd, events, MaxEvents, -1);
-        if (nfds < 0) {
-            if (errno == EINTR) {
-                continue;
-            }
-            break;
-        }
+    std::vector<SocketPtr> activeSockets;
+    {
+        Locker sLock(mutex_);
+        activeSockets = sockets_;
+    }
 
-        // TODO 后面可能还是得监听 tx interrupt fd 以快速响应错误 CQE
-        bool need_poll = false;
-        for (int i = 0; i < nfds; ++i) {
-            if (events[i].data.fd == timer_fd_) {
-                uint64_t expirations = 0;
-                ssize_t s = LibcApi::read(timer_fd_, &expirations, sizeof(expirations));
-                (void)s;
-                // TX-STAT: SINGLE 模式下复用本 100ms timer 线程触发采样落盘（零额外 syscall）。
-                txstat::TxStatReporter::Instance().OnTick(expirations);
-                need_poll = true;
-            }
-        }
-
+    for (const auto &sock : activeSockets) {
         if (stopped_.load(std::memory_order_relaxed)) {
             break;
         }
-
-        if (need_poll) {
-            std::vector<SocketPtr> activeSockets;
-            {
-                Locker sLock(mutex_);
-                activeSockets = sockets_;
-            }
-
-            for (const auto &sock : activeSockets) {
-                if (stopped_.load(std::memory_order_relaxed)) {
-                    break;
-                }
-                if (sock != nullptr) {
-                    // TODO dynamic_cast -> static_cast
-                    auto sockBase = RefDynamicCast<SocketBase>(sock);
-                    if (sockBase != nullptr) {
-                        DataTxOps *txOps = sockBase->GetTx()->GetTxOps();
-                        if (txOps != nullptr) {
-                            txOps->PollTx(sock.Get());
-                        }
+        if (sock != nullptr) {
+            auto sockBase = RefDynamicCast<SocketBase>(sock);
+            if (sockBase != nullptr) {
+                DataTxOps *txOps = sockBase->GetTx()->GetTxOps();
+                if (txOps != nullptr) {
+                    /* Skip sockets with no in-flight TX WRs: when all SQ
+                     * slots are available (tx_queue_avail_num_ ==
+                     * UBS_TX_DEPTH), there is nothing to drain. This
+                     * avoids a wasted umq_poll round-trip per idle socket
+                     * on every 1 ms timer tick. */
+                    if (txOps->tx_queue_avail_num_.load(std::memory_order_relaxed) == GlobalSetting::UBS_TX_DEPTH) {
+                        UbsBigdata::RetryPendingReadsForSocket(sock);
+                        continue;
                     }
+                    /* poll_to_empty: reclaim ALL pending TX CQEs, not just
+                     * one batch. PollTx's state-gated third branch only polls
+                     * once when tx_queue_avail_num_ > 0, which lets CQEs
+                     * accumulate under high throughput and stall the SQ
+                     * (status:12). ForceDrainTx loops until empty. */
+                    txOps->ForceDrainTx(sock.Get());
                 }
+                UbsBigdata::RetryPendingReadsForSocket(sock);
             }
         }
     }
+}
+
+bool TxCqePoller::TxSweepOnce(bool sweep_orphan) noexcept
+{
+    if (stopped_.load(std::memory_order_acquire)) {
+        return false;
+    }
+
+    std::vector<SocketPtr> activeSockets;
+    {
+        Locker sLock(mutex_);
+        activeSockets = sockets_;
+    }
+
+    bool anyProgress = false;
+    for (const auto &sock : activeSockets) {
+        if (stopped_.load(std::memory_order_relaxed)) {
+            break;
+        }
+        if (sock == nullptr) {
+            continue;
+        }
+        auto sockBase = RefDynamicCast<SocketBase>(sock);
+        if (sockBase == nullptr) {
+            continue;
+        }
+        DataTxOps *txOps = sockBase->GetTx()->GetTxOps();
+        if (txOps != nullptr) {
+            /* Skip sockets with no in-flight WRs — nothing to drain. */
+            if (txOps->tx_queue_avail_num_.load(std::memory_order_relaxed) == GlobalSetting::UBS_TX_DEPTH) {
+                UbsBigdata::RetryPendingReadsForSocket(sock);
+                continue;
+            }
+            /* ForceDrainTx reclaims CQEs until first empty. Infer progress
+             * from tx_queue_avail_num_ delta: slots increased → CQEs were
+             * reclaimed. */
+            uint16_t availBefore = txOps->tx_queue_avail_num_.load(std::memory_order_relaxed);
+            txOps->ForceDrainTx(sock.Get());
+            uint16_t availAfter = txOps->tx_queue_avail_num_.load(std::memory_order_relaxed);
+            if (availAfter > availBefore) {
+                anyProgress = true;
+            }
+        }
+        UbsBigdata::RetryPendingReadsForSocket(sock);
+    }
+
+    /* POOL mode (flag=ON): sweep registered main umqs for orphan CQEs and
+     * to free jetty nodes via UmqTpWaitQueue::WakeUp. This replaces the
+     * 1ms TP_TX_TIMER round-robin poll, raising the jetty-release cadence
+     * from 1ms to us-level (driven by the ACTIVE loop). Empty registry
+     * (SINGLE mode or flag=OFF) is a zero-cost branch.
+     * Only called when sweep_orphan=true (from RunUnifiedActiveLoop(main_umq)
+     * which also polls RX). The TX-only RunUnifiedActiveLoop() passes
+     * sweep_orphan=false to avoid starving RX with orphan polling. */
+    if (sweep_orphan && !orphan_main_umqs_.empty()) {
+        if (SweepOrphanPools()) {
+            anyProgress = true;
+        }
+    }
+
+    /* When no socket had CQEs to reclaim this round, clear the global
+     * in-flight flag so the active loop can enter backoff. Precision is
+     * not required for correctness (triple fallback: sleeping_ + eventfd
+     * + 100ms timer), only an optimization hint. */
+    if (!anyProgress) {
+        any_inflight_.store(false, std::memory_order_release);
+    }
+    return anyProgress;
+}
+
+void TxCqePoller::RegisterOrphanSweep(uint64_t main_umqh)
+{
+    if (main_umqh == UMQ_INVALID_HANDLE) {
+        return;
+    }
+    Locker sLock(mutex_);
+    for (const auto &h : orphan_main_umqs_) {
+        if (h == main_umqh) {
+            return;
+        }
+    }
+    orphan_main_umqs_.push_back(main_umqh);
+}
+
+bool TxCqePoller::SweepOrphanPools() noexcept
+{
+    if (stopped_.load(std::memory_order_acquire)) {
+        return false;
+    }
+
+    std::vector<uint64_t> mainUmqs;
+    {
+        Locker sLock(mutex_);
+        mainUmqs = orphan_main_umqs_;
+    }
+
+    bool anyProgress = false;
+    for (const auto &main_umqh : mainUmqs) {
+        if (stopped_.load(std::memory_order_relaxed)) {
+            break;
+        }
+        /* Round-robin poll of all jetty nodes via tp_idx=0 (umq dispatches
+         * to all nodes when FLAG_TP_HANDLE_IDX is set with tp_idx=0).
+         * Mirrors the TP_TX_TIMER branch (umq_tp_tx_epoll_runner_ops.cpp:65-114).
+         * PollUmqTxInternal produces freed_jettys -> UmqTpWaitQueue::WakeUp,
+         * releasing EMLINK-blocked sockets at us-level cadence. */
+        umq_io_option_t poll_option = {
+            UMQ_IO_OPTION_FLAG_DIRECTION | UMQ_IO_OPTION_FLAG_TP_HANDLE_IDX,
+            UMQ_IO_TX,
+            0, /* tp_idx=0: round-robin all nodes */
+        };
+        ops_error_code err = ops_error_code::OK;
+        umq::UmqTxHelper::PollArgs args(main_umqh, poll_option, err, nullptr);
+
+        int poll_cnt = 0;
+        do {
+            poll_cnt = umq::UmqTxHelper::PollUmqTx(args, [main_umqh](umq_buf_t *qbuf) {
+                /* Error CQE callback: resolve socket via buf_pro->umq_ctx.
+                 * Orphan CQEs (socket already destroyed) -> GetItem returns
+                 * null -> skip. This is the scavenger path for sockets that
+                 * closed with in-flight WRs (FlushTx timeout). */
+                auto buf_pro = reinterpret_cast<umq_buf_pro_t *>(qbuf->qbuf_ext);
+                if (buf_pro == nullptr) {
+                    return;
+                }
+                auto socket_fd = static_cast<int>(buf_pro->umq_ctx);
+                auto socket_ptr = ArraySet<Socket>::GetInstance().GetItem(socket_fd).Get();
+                if (socket_ptr == nullptr) {
+                    UBS_VLOG_DEBUG("orphan sweep: socket %d already gone (umq %llu)\n", socket_fd,
+                                   static_cast<unsigned long long>(main_umqh));
+                    return;
+                }
+                /* Live socket hit an error CQE: async-close via shutdown(SHUT_RD)
+                 * so brpc picks up EOF on the next EPOLLIN. Mirrors TP_TX_TIMER
+                 * and TP_TX branches. */
+                LibcApi::shutdown(socket_fd, SHUT_RD);
+                UBS_VLOG_DEBUG("orphan sweep: closing socket fd=%d in TX CQE error (umq %llu)\n", socket_fd,
+                               static_cast<unsigned long long>(main_umqh));
+                socket_ptr->State(SOCK_STAT_CLOSE);
+
+                /* CLOS topology: mark all used ports in cooldown on fatal CQE. */
+                auto *umq_sock = static_cast<umq::UmqSocket *>(socket_ptr);
+                if (umq_sock->GetTopoType() == UMQ_TOPO_TYPE_CLOS) {
+                    if (qbuf->status == UMQ_BUF_LOC_LEN_ERR || qbuf->status == UMQ_BUF_LOC_ACCESS_ERR ||
+                        qbuf->status == UMQ_BUF_ACK_TIMEOUT_ERR || qbuf->status == UMQ_FAKE_BUF_FC_ERR ||
+                        qbuf->status == UMQ_FAKE_BUF_FC_ERR_FATAL) {
+                        auto [ports, ports_num] = umq_sock->GetUsedPorts();
+                        for (std::size_t i = 0; i < ports_num; ++i) {
+                            UBS_VLOG_WARN("orphan sweep: port down (chip=%u,die=%u,port=%u)\n",
+                                          ports[i].bs.chip_id, ports[i].bs.die_id, ports[i].bs.port_idx);
+                            PortCooldownManager::MarkPortInCooldown(ports[i]);
+                        }
+                    }
+                }
+            });
+            if (poll_cnt > 0) {
+                anyProgress = true;
+            }
+        } while (poll_cnt > 0 && err == ops_error_code::OK);
+    }
+    return anyProgress;
 }
 
 } // namespace ubs

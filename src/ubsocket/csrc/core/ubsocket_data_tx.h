@@ -45,6 +45,12 @@ public:
 
     virtual int PollTx(Socket *sock) = 0;
 
+    /* Drain all pending TX CQEs to completion. Default falls back to PollTx;
+     * UmqTxOps overrides to poll-to-empty so the background TxCqePoller
+     * reclaims SQ slots that PollTx's state-gated branches would leave
+     * unprocessed, preventing status:12 (SQ full) under high throughput. */
+    virtual void ForceDrainTx(Socket *sock) { (void)PollTx(sock); }
+
     virtual uint32_t IOBufSize() = 0;
 
     // Flush

@@ -103,6 +103,14 @@ public:
     static bool UBS_ENABLE_DEGRADE;                  /* if enable degrade, from env */
     static uint32_t UBS_TX_DEPTH;                    /* tx queue depth, from env */
     static uint32_t UBS_RX_DEPTH;                    /* rx queue depth, from env */
+    /* TX/RX unified poller feature flag (default false: gradual rollout).
+     * flag=OFF reverts to 1ms timer + PollAllSockets; flag=ON creates wake
+     * eventfd + 100ms fallback timer (TX wake wired in slice 04). */
+    static bool UBS_TX_UNIFIED_POLL_ENABLED;
+    static bool UBS_TX_POLLER_ACTIVE_YIELD;       /* spin-then-yield in active loop */
+    static uint32_t UBS_TX_POLLER_SPIN_ROUNDS;    /* spin rounds before backoff */
+    static uint32_t UBS_TX_POLLER_BACKOFF_MAX_US; /* max backoff sleep in us */
+    static uint32_t UBS_TX_POLLER_FALLBACK_MS;    /* fallback timer period in ms */
     static bool UBS_PROF_ENABLE;
     static std::string UBS_PROF_MODE; /* profiling mode: "fast" or "ext" */
     static uint16_t UBS_PROF_DUMP_INTERVAL_MIN;

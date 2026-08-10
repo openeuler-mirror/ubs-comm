@@ -81,6 +81,29 @@ bool UmqBufferReceiveQueue::IsInitialized() const
     return true;
 }
 
+static void PushChainToRing(UmqIntrusiveBufQueue *ring, umq_buf_t *head,
+                            UmqBufferReceiveQueue::OpResult *error)
+{
+    umq_buf_t *cur = head;
+    while (cur != nullptr) {
+        umq_buf_t *next = cur->qbuf_next;
+        cur->qbuf_next = nullptr;
+        if (!ring->Push(cur)) {
+            UmqApi::umq_buf_free(cur);
+            while (next != nullptr) {
+                umq_buf_t *tmp = next->qbuf_next;
+                next->qbuf_next = nullptr;
+                UmqApi::umq_buf_free(next);
+                next = tmp;
+            }
+            *error = UmqBufferReceiveQueue::OpResult::QUEUE_FULL;
+            return;
+        }
+        cur = next;
+    }
+    *error = UmqBufferReceiveQueue::OpResult::OK;
+}
+
 UmqBufferReceiveQueue::OpResult UmqBufferReceiveQueue::Enqueue(umq_buf_t *buffer)
 {
     if (buffer == nullptr) {
@@ -93,9 +116,10 @@ UmqBufferReceiveQueue::OpResult UmqBufferReceiveQueue::Enqueue(umq_buf_t *buffer
         return OpResult::ERROR;
     }
     if (!use_o3_) {
-        if (!receive_queue_.Push(buffer)) {
+        OpResult push_err = OpResult::OK;
+        PushChainToRing(&receive_queue_, buffer, &push_err);
+        if (push_err != OpResult::OK) {
             UBS_VLOG_ERR("Receive queue is full (No buffer space available).\n");
-            UmqApi::umq_buf_free(buffer);
             pending_error_ = OpResult::QUEUE_FULL;
             return OpResult::QUEUE_FULL;
         }
@@ -158,7 +182,6 @@ UmqBufferReceiveQueue::OpResult UmqBufferReceiveQueue::EnqueueInOrder(umq_buf_t 
 
     uint32_t gap = UmqSeqTraits::Distance(current_expect, sn);
     if (gap > UmqSeqTraits::MAX_WINDOW) {
-        UBS_VLOG_WARN("Validate sn ahead failed, expect_sn: %u, sn: %u.\n", current_expect, sn);
         UmqApi::umq_buf_free(buffer);
         return OpResult::OK;
     }
@@ -217,10 +240,15 @@ void UmqBufferReceiveQueue::FlushReceiveQueueInternal() const
 
 UmqBufferReceiveQueue::OpResult UmqBufferReceiveQueue::ProcessNormalInOrder(uint64_t now, umq_buf_t *buffer)
 {
-    if (!receive_queue_.Push(buffer)) {
-        UmqApi::umq_buf_free(buffer);
-        pending_error_ = OpResult::QUEUE_FULL;
-        return OpResult::QUEUE_FULL;
+    /* buffer may be a chain head (shared-SN bigdata READ) — push each
+     * fragment individually so ring stores only single qbufs. */
+    {
+        OpResult push_err = OpResult::OK;
+        PushChainToRing(&receive_queue_, buffer, &push_err);
+        if (push_err != OpResult::OK) {
+            pending_error_ = OpResult::QUEUE_FULL;
+            return OpResult::QUEUE_FULL;
+        }
     }
     uint32_t current_expect = UmqSeqTraits::Next(m_expect_sn);
     while (!out_of_order_queue->IsEmpty()) {
@@ -229,8 +257,10 @@ UmqBufferReceiveQueue::OpResult UmqBufferReceiveQueue::ProcessNormalInOrder(uint
 
         if (current_expect == top_buf_sn) {
             out_of_order_queue->Pop();
-            if (!receive_queue_.Push(top_buf)) {
-                UmqApi::umq_buf_free(top_buf);
+            /* top_buf may also be a chain head — break it for the ring. */
+            OpResult push_err = OpResult::OK;
+            PushChainToRing(&receive_queue_, top_buf, &push_err);
+            if (push_err != OpResult::OK) {
                 pending_error_ = OpResult::QUEUE_FULL;
                 return OpResult::QUEUE_FULL;
             }
@@ -267,11 +297,34 @@ UmqBufferReceiveQueue::OpResult UmqBufferReceiveQueue::CheckAndTriggerMeltdown(u
     if (!is_gap_exceeded && !is_ooo_timed_out) {
         return OpResult::OK;
     }
-    if (is_gap_exceeded) {
-        UBS_VLOG_ERR("Out-of-order gap exceeded threshold! Gap: %u, Max: %u.\n", gap, m_max_ooo_gap);
-    } else {
-        UBS_VLOG_ERR("Packet loss timeout! Expect SN: %u stalled for %lu ns.\n", m_expect_sn,
-                     (now - m_ooo_start_time_ns));
+
+    UBS_VLOG_WARN("Intervention triggered: Flushing OOO queue to receive queue. Old expect_sn: %u\n", m_expect_sn);
+    while (!out_of_order_queue->IsEmpty()) {
+        umq_buf_t *top_buf = out_of_order_queue->Top();
+        if (top_buf == nullptr) {
+            out_of_order_queue->Pop();
+            continue;
+        }
+        out_of_order_queue->Pop();
+        uint32_t sn = GetSn(top_buf);
+        OpResult push_err = OpResult::OK;
+        /* top_buf may be a chain head — break and push each individually. */
+        PushChainToRing(&receive_queue_, top_buf, &push_err);
+        if (push_err == OpResult::OK) {
+            m_expect_sn = UmqSeqTraits::Add(sn, 1);
+        } else {
+            UBS_VLOG_ERR("Receive queue overflow during meltdown flush! Dropping remaining OOO packets.\n");
+            while (!out_of_order_queue->IsEmpty()) {
+                umq_buf_t *remain_buf = out_of_order_queue->Top();
+                out_of_order_queue->Pop();
+                if (remain_buf) {
+                    UmqApi::umq_buf_free(remain_buf);
+                }
+            }
+            m_ooo_start_time_ns = 0;
+            pending_error_ = OpResult::QUEUE_FULL;
+            return OpResult::QUEUE_FULL;
+        }
     }
     pending_error_ = OpResult::MELTDOWN_TRIGGERED;
     // 释放缓存

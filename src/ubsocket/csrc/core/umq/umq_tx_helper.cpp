@@ -10,6 +10,7 @@
  */
 
 #include "umq_tx_helper.h"
+#include "core/ubsocket_bigdata.h"
 #include "common/ubsocket_port_cooldown.h"
 #include "iobuf/ubsocket_iobuf.h"
 #include "profiling/statistics/tx_stat_block.h"  // TX-STAT: UMQ_CQE_ERR_ADD 宏
@@ -68,6 +69,17 @@ int UmqTxHelper::PollUmqTxInternal(PollArgs &poll_args, ICallback &error_cb)
     }
     std::unordered_map<int, int> socket_wr_cnt_map{};
     for (int i = 0; i < poll_num; ++i) {
+        // bigdata control-SEND / READ completion (additive: returns false for
+        // ordinary SEND_IMM traffic so the normal path below is unchanged).
+        uint32_t bigdata_span = 0;
+        int bigdata_progress_fd = -1;
+        if (UbsBigdata::HandleTxCompletion(poll_args.sock, buf[i], &bigdata_span, &bigdata_progress_fd)) {
+            wr_cnt += bigdata_span;
+            if (bigdata_progress_fd >= 0) {
+                socket_wr_cnt_map[bigdata_progress_fd] += bigdata_span;
+            }
+            continue;
+        }
         if (buf[i] == nullptr || buf[i]->status != 0 || (((umq_buf_pro_t *)buf[i]->qbuf_ext) == nullptr) ||
             (first_qbuf = (umq_buf_t *)((umq_buf_pro_t *)(buf[i]->qbuf_ext))->user_ctx) == nullptr) {
             // set err_code to true to force a quick exit from current function.
@@ -159,6 +171,14 @@ int UmqTxHelper::ProcessTxCqe(umq_buf_t *start_qbuf, umq_buf_t *end_qbuf, Socket
         int64_t left_size = (int64_t)wr_first_buf->total_data_size;
         while (cur_qbuf != nullptr && left_size > 0) {
             left_size -= cur_qbuf->data_size;
+            if (cur_qbuf->is_coalesced_small) {
+                /* Coalesced SMALL_DATA: data region is umq-allocated (with_data),
+                 * not a brpc Block — no Block to DecRef. umq_buf_free below
+                 * reclaims the with_data region. */
+                last_qbuf = cur_qbuf;
+                cur_qbuf = QBUF_LIST_NEXT(cur_qbuf);
+                continue;
+            }
             Block *block = DataToBlock(cur_qbuf->buf_data);
             if (block != nullptr) {
                 block->DecRef();
@@ -337,6 +357,11 @@ void UmqTxHelper::ProcessErrorTxCqe(umq_buf_t *first_qbuf)
     int64_t left_size = (int64_t)cur_qbuf->total_data_size;
     while (cur_qbuf != nullptr && left_size > 0) {
         left_size -= cur_qbuf->data_size;
+        if (cur_qbuf->is_coalesced_small) {
+            last_qbuf = cur_qbuf;
+            cur_qbuf = QBUF_LIST_NEXT(cur_qbuf);
+            continue;
+        }
         Block *block = DataToBlock(cur_qbuf->buf_data);
         if (block != nullptr) {
             block->DecRef();

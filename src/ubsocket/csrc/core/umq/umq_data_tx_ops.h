@@ -59,6 +59,19 @@ public:
 
     bool Writable(const SocketPtr &sock) override;
 
+    /* Drain pending TX CQEs to completion regardless of the get_and_ack_event_
+     * / tx_queue_avail_num_ state. Used by the background TxCqePoller (timer
+     * triggered) to reclaim SQ slots that PollTx's third branch would only
+     * poll once per call, leaving CQEs to accumulate under high throughput
+     * and eventually stall the SQ (status: 12). */
+    void ForceDrainTx(Socket *sock) override;
+
+    /* Poll TX CQEs once and return the number of CQEs reclaimed. Used by
+     * DoReadOffer's inline READ-completion wait loop to check if READ WRs
+     * have completed without the full poll-to-empty semantics of
+     * ForceDrainTx. */
+    int PollUmqTxOnce(Socket *sock);
+
 private:
     // 处理 umq_post 失败时的坏 buffer
     uint32_t HandleBadQBuf(const SocketPtr &sock, umq_buf_t *head_qbuf, umq_buf_t *bad_qbuf, umq_buf_t *last_head_qbuf,
@@ -66,7 +79,6 @@ private:
                            uint16_t unsignaled_wr_num, uint32_t *buf_num);
     Block *DataToBlock(void *data);
     int PollUmqTx(Socket *sock, bool poll_to_empty);
-    int PollUmqTxOnce(Socket *sock);
     int DoUmqTxPoll(Socket *sock, ops_error_code &err_code);
     int GetAndAckEvent();
     int DpRearmTxInterrupt();
