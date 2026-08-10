@@ -65,6 +65,14 @@ int UmqTpTxEpollRunnerOps::ProcessOneEvent(const struct epoll_event &event)
 {
     TxEpollEvent *tx_epoll_event = reinterpret_cast<TxEpollEvent *>(static_cast<uintptr_t>(event.data.u64));
     if (tx_epoll_event->type == RUNNER_EVENT_TYPE_TP_TX_TIMER) {
+        /* Legacy 1ms round-robin TX poll of main umq (flag=OFF path).
+         * When UBS_TX_UNIFIED_POLL_ENABLED=ON, this timer is no longer
+         * registered (see UmqTransportPool::WarmUp); the equivalent
+         * round-robin poll is performed by TxCqePoller::SweepOrphanPools
+         * inside the unified ACTIVE loop at us-level cadence. This branch
+         * is retained for the flag=OFF fallback and matches the
+         * SweepOrphanPools implementation (umq_io_option_t with
+         * FLAG_TP_HANDLE_IDX, tp_idx=0, umq_ctx-based error callback). */
         uint64_t expirations = 0;
         [[maybe_unused]] ssize_t s = LibcApi::read(tx_epoll_event->timer_fd, &expirations, sizeof(expirations));
 

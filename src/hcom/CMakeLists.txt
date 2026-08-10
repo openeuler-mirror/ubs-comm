@@ -160,6 +160,7 @@ message(STATUS "BUILD_WITH_HW_CRC: ${BUILD_WITH_HW_CRC}")
 
 #enable object statistics
 add_definitions(-DENABLE_OBJ_GLOBAL_STATISTICS)
+add_definitions(-DUMQ_QBUF_DEBUG)
 
 set(CMAKE_C_STANDARD 11)
 

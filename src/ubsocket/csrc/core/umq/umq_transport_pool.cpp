@@ -11,6 +11,7 @@
 
 #include "umq_transport_pool.h"
 #include "core/ubsocket_event_epoll.h"
+#include "core/ubsocket_tx_cqe_poller.h"
 #include "umq_conn_helper.h"
 #include "umq_eid_table.h"
 #include "umq_errno_converter.h"
@@ -27,12 +28,23 @@ namespace umq {
 
 Result UmqTransportPool::WarmUp(uint64_t main_umqh)
 {
-    // tx事件线程（jetty资源池tx/流控tx）
-    EpollRunnerBase &epoll_runner = EpollRunnerFactory::GetInstance(EpollRunnerType::TRANSPORT_POOL_TX_RUNNER);
-    uint64_t result = epoll_runner.Start();
-    if (result != UBS_OK) {
-        UBS_VLOG_ERR("Failed to start tx epoll runner.");
-        return result;
+    /* flag=ON + flow-control OFF: keep TRANSPORT_POOL_TX_RUNNER running
+     * as a fallback. SweepOrphanPools (on SHARE_JFR_RX_RUNNER) provides
+     * us-level jetty recycling, but the 1ms TP_TX_TIMER remains as a
+     * safety net for edge cases (e.g., SHARE_JFR interrupt missing late
+     * CQEs at test teardown causing 25s timeouts).
+     * The WakeUp fix (NotifyWritable in WakeUp) ensures both paths
+     * correctly wake EMLINK-blocked sockets. */
+    const bool unifiedEnabled = GlobalSetting::UBS_TX_UNIFIED_POLL_ENABLED;
+    const bool fcEnabled = UmqSetting::UMQ_FLOW_CONTROL_ENABLE;
+    const bool skipRunner = false;
+    if (!skipRunner) {
+        EpollRunnerBase &epoll_runner = EpollRunnerFactory::GetInstance(EpollRunnerType::TRANSPORT_POOL_TX_RUNNER);
+        uint64_t result = epoll_runner.Start();
+        if (result != UBS_OK) {
+            UBS_VLOG_ERR("Failed to start tx epoll runner.");
+            return result;
+        }
     }
     // RM模式 + 池化模式才开启
     if (UmqSetting::UMQ_UB_TP_MODE != UMQ_TM_RM || UmqSetting::UMQ_TP_TYPE != POOL) {
@@ -57,11 +69,19 @@ Result UmqTransportPool::WarmUp(uint64_t main_umqh)
     }
     UBS_VLOG_INFO("Umq transport pool finished to warm up, size: %zu.\n", PoolSize(main_umqh));
 
-    // 注册定时器定期 poll main_umq tx 释放共享 jetty 资源
-    if (AddTimerEvent(main_umqh) != UBS_OK) {
-        UBS_VLOG_ERR("Failed to add tx poll timer event for the main umq: %llu\n", main_umqh);
-        Clean();
-        return UBS_ERROR;
+    if (unifiedEnabled) {
+        /* flag=ON: TP_TX_TIMER (1ms round-robin poll of main umq) is
+         * replaced by TxCqePoller::SweepOrphanPools, which runs at us-level
+         * cadence inside the unified ACTIVE loop. Register the main umq
+         * so the poller sweeps it for orphan CQEs + jetty release. */
+        TxCqePoller::Instance().RegisterOrphanSweep(main_umqh);
+    } else {
+        /* flag=OFF: keep the 1ms TP_TX_TIMER (legacy path). */
+        if (AddTimerEvent(main_umqh) != UBS_OK) {
+            UBS_VLOG_ERR("Failed to add tx poll timer event for the main umq: %llu\n", main_umqh);
+            Clean();
+            return UBS_ERROR;
+        }
     }
 
     // 注册transport pool事件

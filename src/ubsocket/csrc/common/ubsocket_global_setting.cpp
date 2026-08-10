@@ -37,6 +37,11 @@ bool GlobalSetting::UBS_SHARE_JFR_LOOP_POLL_ENABLED = true;
 bool GlobalSetting::UBS_ENABLE_DEGRADE = true;
 uint32_t GlobalSetting::UBS_TX_DEPTH = 1024;
 uint32_t GlobalSetting::UBS_RX_DEPTH = 2048;
+bool GlobalSetting::UBS_TX_UNIFIED_POLL_ENABLED = false; /* gradual rollout, default off */
+bool GlobalSetting::UBS_TX_POLLER_ACTIVE_YIELD = true;
+uint32_t GlobalSetting::UBS_TX_POLLER_SPIN_ROUNDS = 64;
+uint32_t GlobalSetting::UBS_TX_POLLER_BACKOFF_MAX_US = 200;
+uint32_t GlobalSetting::UBS_TX_POLLER_FALLBACK_MS = 100;
 UBHandshakeMode GlobalSetting::UBS_HAND_SHAKE_MODE = UBHandshakeMode::UB_SOCK_OPT;
 uint32_t GlobalSetting::UBS_THREAD_POOL_SIZE = 1;
 u_external_poller_ops_t *GlobalSetting::UBS_POLLER_OPS = nullptr;
@@ -89,6 +94,11 @@ uint32_t GlobalSetting::UBS_PORT_COOLDOWN_SEC = 60;
 #define ENV_BACKUP_LINK_ENABLED "UBSOCKET_BACKUP_LINK_ENABLE"
 #define ENV_PORT_COOLDOWN_SEC "UBSOCKET_PORT_COOLDOWN_SEC"
 #define ENV_READV_UNLIMITED "UBSOCKET_READV_UNLIMITED"
+#define ENV_TX_UNIFIED_POLL_ENABLED "UBSOCKET_TX_UNIFIED_POLL_ENABLED"
+#define ENV_TX_POLLER_ACTIVE_YIELD "UBSOCKET_TX_POLLER_ACTIVE_YIELD"
+#define ENV_TX_POLLER_SPIN_ROUNDS "UBSOCKET_TX_POLLER_SPIN_ROUNDS"
+#define ENV_TX_POLLER_BACKOFF_MAX_US "UBSOCKET_TX_POLLER_BACKOFF_MAX_US"
+#define ENV_TX_POLLER_FALLBACK_MS "UBSOCKET_TX_POLLER_FALLBACK_MS"
 #define ENV_TX_STAT_ENABLE "UBSOCKET_TX_STAT_ENABLE"
 #define ENV_TX_STAT_INTERVAL_MS "UBSOCKET_TX_STAT_INTERVAL_MS"
 #define ENV_TX_STAT_FILE "UBSOCKET_TX_STAT_FILE"
@@ -114,6 +124,9 @@ void GlobalSetting::AddRules() noexcept
         {ENV_SPLIT_TRACE_MAX_SOCKETS, false, 1, UINT32_MAX},
         {ENV_UBS_THREAD_POOL_SIZE, false, 1, UINT32_MAX},
         {ENV_PORT_COOLDOWN_SEC, false, 1, 300},
+        {ENV_TX_POLLER_SPIN_ROUNDS, false, 1, 4096},
+        {ENV_TX_POLLER_BACKOFF_MAX_US, false, 1, 10000},
+        {ENV_TX_POLLER_FALLBACK_MS, false, 1, 1000},
         {ENV_TX_STAT_INTERVAL_MS, false, UBSOCKET_TX_STAT_INTERVAL_MS_MIN, UBSOCKET_TX_STAT_INTERVAL_MS_MAX},
         {ENV_TX_STAT_MAX_MB, false, UBSOCKET_TX_STAT_MAX_MB_MIN, UBSOCKET_TX_STAT_MAX_MB_MAX},
         {ENV_TX_STAT_HEARTBEAT_SEC, false, 0, UBSOCKET_TX_STAT_HEARTBEAT_SEC_MAX},
@@ -133,6 +146,8 @@ void GlobalSetting::AddRules() noexcept
                                     {ENV_VAR_PROBE, false, "true|false"},
                                     {ENV_BACKUP_LINK_ENABLED, true, "true|false"},
                                     {ENV_READV_UNLIMITED, true, "true|false"},
+                                    {ENV_TX_UNIFIED_POLL_ENABLED, false, "true|false"},
+                                    {ENV_TX_POLLER_ACTIVE_YIELD, false, "true|false"},
                                     {ENV_TX_STAT_ENABLE, false, "true|false"}};
 
     /* str not empty rules: name, required, maxLen */
@@ -385,6 +400,22 @@ Result GlobalSetting::LoadEnv() noexcept
     }
     if (GetEnvAndValidate(ENV_PROF_ENABLE, strEnvValue)) {
         UBS_READV_UNLIMITED = Func::BoolFromStr(strEnvValue);
+    }
+
+    if (GetEnvAndValidate(ENV_TX_UNIFIED_POLL_ENABLED, strEnvValue)) {
+        UBS_TX_UNIFIED_POLL_ENABLED = Func::BoolFromStr(strEnvValue);
+    }
+    if (GetEnvAndValidate(ENV_TX_POLLER_ACTIVE_YIELD, strEnvValue)) {
+        UBS_TX_POLLER_ACTIVE_YIELD = Func::BoolFromStr(strEnvValue);
+    }
+    if (GetEnvAndValidate(ENV_TX_POLLER_SPIN_ROUNDS, envValue)) {
+        UBS_TX_POLLER_SPIN_ROUNDS = static_cast<uint32_t>(envValue);
+    }
+    if (GetEnvAndValidate(ENV_TX_POLLER_BACKOFF_MAX_US, envValue)) {
+        UBS_TX_POLLER_BACKOFF_MAX_US = static_cast<uint32_t>(envValue);
+    }
+    if (GetEnvAndValidate(ENV_TX_POLLER_FALLBACK_MS, envValue)) {
+        UBS_TX_POLLER_FALLBACK_MS = static_cast<uint32_t>(envValue);
     }
     return UBS_OK;
 }

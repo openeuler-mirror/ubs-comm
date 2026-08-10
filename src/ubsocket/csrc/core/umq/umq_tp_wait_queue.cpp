@@ -24,7 +24,8 @@ int UmqTpWaitQueue::Enqueue(const SocketPtr &sock)
     }
     UmqSocketPtr umqSock = RefConvert<Socket, UmqSocket>(sock);
     if (umqSock->TryAcquireForWaiting()) {
-        if (Push(sock)) {
+        UmqTpWaitQueueElement element(sock);
+        if (Push(std::move(element))) {
             return UBS_OK;
         } else {
             umqSock->ResetToIdle();
@@ -37,37 +38,18 @@ int UmqTpWaitQueue::Enqueue(const SocketPtr &sock)
 
 int UmqTpWaitQueue::TryWakeupOne()
 {
-    SocketPtr sock = nullptr;
+    UmqTpWaitQueueElement element;
     if (Empty()) {
         UBS_VLOG_DEBUG("[Debug] umq tp wait queue is empty.\n");
         return UBS_OK;
     }
-    if (!Pop(sock)) {
+    if (!Pop(element)) {
         UBS_VLOG_ERR("Failed to wake up socket for available jetty.\n");
         return UBS_ERROR;
     }
 
-    // optimize：sock状态更改为等待资源，并唤醒
-    UmqSocketPtr umqSock = RefConvert<Socket, UmqSocket>(sock);
-    umqSock->ResetToIdle();
-    if (!umqSock->RxQueueEmpty()) {
-        umqSock->NotifyReadable(true);
-    } else {
-        umqSock->NotifyWritable();
-    }
-    UBS_VLOG_DEBUG("[Debug] umq tp wait queue wake up socket fd: %d.\n", sock->raw_socket_);
-    return UBS_OK;
-}
-
-uint32_t UmqTpWaitQueue::WakeUp(uint32_t wakeUpNum)
-{
-    if (wakeUpNum > UmqSetting::UMQ_TP_POOL_SIZE) {
-        return 0;
-    }
-    std::vector<SocketPtr> wakeUpBatch(wakeUpNum);
-    auto count = MultiPop(wakeUpBatch.data(), wakeUpNum);
-    for (uint32_t i = 0; i < count; ++i) {
-        SocketPtr sock = wakeUpBatch[i];
+    if (element.GetType() == UMQ_SOCKET) {
+        SocketPtr sock = element.GetSockPtr();
         // optimize：sock状态更改为等待资源，并唤醒
         UmqSocketPtr umqSock = RefConvert<Socket, UmqSocket>(sock);
         umqSock->ResetToIdle();
@@ -77,8 +59,60 @@ uint32_t UmqTpWaitQueue::WakeUp(uint32_t wakeUpNum)
             umqSock->NotifyWritable();
         }
         UBS_VLOG_DEBUG("[Debug] umq tp wait queue wake up socket fd: %d.\n", sock->raw_socket_);
+    } else if (element.GetType() == UMQ_HANDLE) {
+        uint64_t umq_handle = element.GetUmqHandle();
+        UmqTxHelper::PollUmqTxForFcReturn(umq_handle);
+        UBS_VLOG_DEBUG("[Debug] umq tp wait queue wake up umq handle: %lu.\n", umq_handle);
+    } else {
+        UBS_VLOG_WARN("Unsupported element type.\n");
+    }
+    return UBS_OK;
+}
+
+uint32_t UmqTpWaitQueue::WakeUp(uint32_t wakeUpNum)
+{
+    if (wakeUpNum > UmqSetting::UMQ_TP_POOL_SIZE) {
+        return 0;
+    }
+    std::vector<UmqTpWaitQueueElement> wakeUpBatch(wakeUpNum);
+    auto count = MultiPop(wakeUpBatch.data(), wakeUpNum);
+    for (uint32_t i = 0; i < count; ++i) {
+        auto &element = wakeUpBatch[i];
+        if (element.GetType() == UMQ_SOCKET) {
+            SocketPtr sock = element.GetSockPtr();
+            // optimize：sock状态更改为等待资源，并唤醒
+            UmqSocketPtr umqSock = RefConvert<Socket, UmqSocket>(sock);
+            umqSock->ResetToIdle();
+            if (!umqSock->RxQueueEmpty()) {
+                umqSock->NotifyReadable();
+            } else {
+                umqSock->NotifyWritable();
+            }
+            UBS_VLOG_DEBUG("[Debug] umq tp wait queue wake up socket fd: %d.\n", sock->raw_socket_);
+        } else if (element.GetType() == UMQ_HANDLE) {
+            uint64_t umq_handle = element.GetUmqHandle();
+            UmqTxHelper::PollUmqTxForFcReturn(umq_handle);
+            UBS_VLOG_DEBUG("[Debug] umq tp wait queue wake up umq handle: %lu.\n", umq_handle);
+        } else {
+            UBS_VLOG_WARN("Unsupported element type.\n");
+        }
     }
     return static_cast<uint32_t>(count);
+}
+
+int UmqTpWaitQueue::Enqueue(const uint64_t umq_handle)
+{
+    if (umq_handle != UMQ_INVALID_HANDLE) {
+        UmqTpWaitQueueElement element(umq_handle);
+        if (!Push(std::move(element))) {
+            return UBS_ERROR;
+        }
+    } else {
+        UBS_VLOG_WARN("Invalid umq handle, no need to wait jetty resource.\n");
+        return UBS_ERROR;
+    }
+
+    return UBS_OK;
 }
 
 } // namespace umq

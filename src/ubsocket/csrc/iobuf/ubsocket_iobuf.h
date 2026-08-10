@@ -23,6 +23,7 @@ namespace ubs {
 
 const uint16_t IOBUF_BLOCK_FLAGS_UB = 1 << 2;
 const uint16_t IOBUF_BLOCK_FLAGS_UB_TINY_POOL = 1 << 3;
+const uint16_t IOBUF_BLOCK_FLAGS_UB_HUGE_POOL = 1 << 4;
 struct Block {
     std::atomic<int> nshared;
     uint16_t flags;

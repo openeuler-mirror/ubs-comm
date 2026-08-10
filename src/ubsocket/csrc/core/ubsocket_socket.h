@@ -101,7 +101,7 @@ public:
         do {
             new_state = ((Version(old) + 1) << 1) | 1;
         } while (!versioned_writable_ready_.compare_exchange_weak(old, new_state, std::memory_order_acq_rel,
-                                                                  std::memory_order_relaxed));
+                                                                   std::memory_order_relaxed));
         return true;
     }
 

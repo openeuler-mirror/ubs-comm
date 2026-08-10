@@ -229,6 +229,13 @@ std::unique_ptr<EpollRunnerBackend> EpollRunner<T>::CreateBackend()
             GlobalSetting::UBS_POLLER_OPS->remove_direct_poller != nullptr) {
             return std::unique_ptr<EpollRunnerBackend>(new ExternalDirectPollerEpollRunnerBackend<T>(this));
         }
+        // 统一轮询循环禁用嵌套 ExternalPoller 形态(ACTIVE 驻留会阻塞全局
+        // EventDispatcher 的其他 fd 分发), 仅注册 add_consumer 时回退专职 pthread
+        if (GlobalSetting::UBS_TX_UNIFIED_POLL_ENABLED) {
+            UBS_VLOG_ERR("async_epoll nested external poller is disabled with unified poll, "
+                         "fallback to pthread backend\n");
+            return std::unique_ptr<EpollRunnerBackend>(new PthreadEpollRunnerBackend<T>(this));
+        }
         return std::unique_ptr<EpollRunnerBackend>(new ExternalPollerEpollRunnerBackend<T>(this));
     }
     return std::unique_ptr<EpollRunnerBackend>(new PthreadEpollRunnerBackend<T>(this));
@@ -463,7 +470,14 @@ int AsyncEventPoll::AddSockReadableEvent()
 
     struct epoll_event event {
     };
-    event.events = EPOLLIN | EPOLLET;
+    // Level-triggered (no EPOLLET): UB's internal poll thread pushes events
+    // to readable_sockets_event_queue_ and writes this eventfd to wake up
+    // brpc's epoll_wait. With edge-triggered, if multiple writes happen
+    // before epoll_wait re-arms (e.g. during ArrangeWakeUpEvents processing),
+    // only one EPOLLIN fires and subsequent wakeups are lost — brpc never
+    // sees new data and RPCs time out. Level-triggered ensures EPOLLIN
+    // stays asserted until read() drains the counter, so no wakeup is lost.
+    event.events = EPOLLIN;
     event.data.ptr = &sock_readable_event_;
     sock_readable_event_.socket_fd = fd;
     auto ret = epoll_ctl(epoll_fd_, EPOLL_CTL_ADD, fd, &event);
@@ -593,11 +607,19 @@ int AsyncEventPoll::ArrangeWakeUpEvents(struct epoll_event *events, int input_co
             if (remain > 0) {
                 int processed = wakeup_callback_(events + real_count, remain, socket_data_);
                 if (processed > 0) {
-                    UBS_VLOG_DEBUG("async_epoll(%d) ArrangeWakeUpEvents: processed %d ready events\n", epoll_fd_,
-                                   processed);
                     real_count += processed;
                 }
             }
+            // The wakeup eventfd is an internal notification channel, not a
+            // socket event. ProcessReadyEvents already filled events[real_count]
+            // with the listen_fd's epoll event (carrying brpc's SocketId in
+            // data.u64). Skip the per-fd dispatch below for the eventfd itself
+            // — its event_data is ready_event_ (EPOLL_EVENT_UB_SOCKET_IN,
+            // socket_fd=-1) which would hit the GetItem(-1) nullptr path and
+            // set socket_readable=true erroneously (both ready_event_ and
+            // sock_readable_event_ share EPOLL_EVENT_UB_SOCKET_IN type),
+            // causing the listen_fd event in events[0] to be mis-handled.
+            continue;
         }
 
         if (event_data->event_type == EPOLL_EVENT_RAW_SOCKET) {
@@ -673,6 +695,11 @@ int AsyncEventPoll::EpollCtlAdd(int fd, struct epoll_event *event)
     // 非 ubsocket_socket API 创建的 fd 不做特殊处理
     auto sock = ArraySet<Socket>::GetInstance().GetItem(fd);
     if (sock == nullptr) {
+        if (event->events & EPOLLET) {
+            struct epoll_event ev = *event;
+            ev.events &= ~EPOLLOUT;
+            return AddRawSocketEvent(fd, &ev);
+        }
         return AddRawSocketEvent(fd, event);
     }
 
@@ -710,10 +737,13 @@ int AsyncEventPoll::EpollCtlAdd(int fd, struct epoll_event *event)
                          strerror(errno));
             return -1;
         }
-
-        // 添加至后台 tx cqe poller
-        TxCqePoller::Instance().AddSocket(sock);
     }
+
+    // Always register to the background TX CQE poller: in POOL mode it is the
+    // only TX CQE drain channel for UB-native mode (brpc's ubs_post/ubs_poll
+    // bypass the writev path that normally calls PollTx). Without it, SQ slots
+    // are never reclaimed and status:12 (SQ full) stalls the connection.
+    TxCqePoller::Instance().AddSocket(sock);
 
     return 0;
 }

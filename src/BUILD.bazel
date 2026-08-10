@@ -94,6 +94,8 @@ cc_library(
         "-D_GNU_SOURCE",
         # 指定和umq一起编译
         "-DUMQ_ADAPTER_BACKEND_ENABLED",
+        # 启用链路级打点 (SplitTrace per-RPC trace, see brpc/docs/cn/bazel_brpc.md §9)
+        "-DUBS_SPLIT_TRACE_ENABLED_COMPILE",
         "-std=c++14",
         "-fPIC",
     ],

@@ -13,6 +13,7 @@
 #include "common/ubsocket_common_includes.h"
 #include "common/ubsocket_defines.h"
 #include "common/ubsocket_port_cooldown.h"
+#include "core/ubsocket_tx_cqe_poller.h"
 #include "umq_buf_converter.h"
 #include "umq_errno_converter.h"
 #include "umq_socket.h"
@@ -216,6 +217,12 @@ int UmqTxOps::PostSend(const SocketPtr &sock, uintptr_t buf, uint32_t batch, con
             }
         }
 
+        if (moved_total_len == 0) {
+            UBS_VLOG_ERR("PostSend: moved_total_len=0, skip empty WR, fd: %d, batch: %u, i: %u\n", fd_, batch, i);
+            next_buf = cur_wr_first->qbuf_next;
+            continue;
+        }
+
         tx_total_len += moved_total_len;
         cur_wr_first->total_data_size = moved_total_len;
         umq_buf_pro_t *buf_pro = (umq_buf_pro_t *)cur_wr_first->qbuf_ext;
@@ -229,7 +236,7 @@ int UmqTxOps::PostSend(const SocketPtr &sock, uintptr_t buf, uint32_t batch, con
         }
         ++sn_allocated;
 
-        if (tx_queue_avail_num_.load(std::memory_order_acq_rel) == 1 || i + 1 == batch) {
+        if (tx_queue_avail_num_.load(std::memory_order_acquire) == 1 || i + 1 == batch) {
             buf_pro->flag.bs.solicited_enable = 1;
         } else {
             if (unsolicited_wr_num_ > TX_REPORT_THRESHOLD || unsolicited_bytes_ > TX_UNSOLICITED_BYTES_MAX) {
@@ -280,6 +287,13 @@ int UmqTxOps::PostSend(const SocketPtr &sock, uintptr_t buf, uint32_t batch, con
             while (!trace->pack_size_list.empty()) {
                 trace->pack_size_list.pop();
             }
+        }
+        /* Cross-thread wake: PostSend runs on the app thread, so we must
+         * both mark inflight and wake the poller via eventfd. flag=OFF:
+         * NotifyInflight/NotifyPosted are no-ops (poller not started). */
+        if (GlobalSetting::UBS_TX_UNIFIED_POLL_ENABLED) {
+            TxCqePoller::Instance().NotifyInflight();
+            TxCqePoller::Instance().NotifyPosted();
         }
     } else if (bad_qbuf != nullptr) {
         const bool all_failed = bad_qbuf == tx_buf_list;
@@ -421,6 +435,12 @@ int UmqTxOps::PostSend(const SocketPtr &sock, uintptr_t buf, uint32_t batch, con
 
             umq_socket->FetchSubSeqNum(sn_allocated - buf_num);
         }
+        /* Partial success: some WRs were posted, so mark inflight and
+         * wake the poller. Same cross-thread path as full success. */
+        if (GlobalSetting::UBS_TX_UNIFIED_POLL_ENABLED) {
+            TxCqePoller::Instance().NotifyInflight();
+            TxCqePoller::Instance().NotifyPosted();
+        }
         if (trace != nullptr) {
             while (!trace->pack_size_list.empty()) {
                 trace->pack_size_list.pop();
@@ -473,10 +493,10 @@ int UmqTxOps::PollTx(Socket *sock)
                                                            std::memory_order_acquire));
 
         get_and_ack_event_ = false;
-    } else if (tx_queue_avail_num_.load(std::memory_order_acq_rel) == 0) {
+    } else if (tx_queue_avail_num_.load(std::memory_order_acquire) == 0) {
         PROF_START(CORE_WRITE_POLL_TX_SECOND);
         PollUmqTx(sock, false);
-        if (tx_queue_avail_num_.load(std::memory_order_acq_rel) == 0) {
+        if (tx_queue_avail_num_.load(std::memory_order_acquire) == 0) {
             // 暂时禁用，否则会关闭 solicited mode.
             // return DpRearmTxInterrupt();
         }
@@ -539,23 +559,16 @@ int UmqTxOps::PollUmqTx(Socket *sock, bool poll_to_empty)
 {
     uint32_t poll_total_cnt = 0;
     int poll_cnt = 0;
-    uint32_t poll_zero_cnt = 0;
     ops_error_code err_code = ops_error_code::OK;
     do {
         PROF_START(CORE_WRITE_DO_TX_POLL);
         poll_cnt = DoUmqTxPoll(sock, err_code);
         PROF_END(CORE_WRITE_DO_TX_POLL, poll_cnt >= 0);
-        if (poll_cnt < 0) {
+        if (poll_cnt <= 0) {
             break;
-        } else if (poll_cnt == 0) {
-            poll_zero_cnt++;
-        } else if (poll_zero_cnt != 0) {
-            // reset poll_zero_cnt when actually get tx cqe(s)
-            poll_zero_cnt = 0;
         }
         poll_total_cnt += (uint32_t)poll_cnt;
-    } while ((poll_total_cnt < TX_RETRIEVE_THRESHOLD || (poll_to_empty && poll_cnt > 0)) &&
-             poll_zero_cnt < POLL_TX_RETRY_MAX_CNT && err_code == ops_error_code::OK);
+    } while ((poll_total_cnt < TX_RETRIEVE_THRESHOLD || poll_to_empty) && err_code == ops_error_code::OK);
     return 0;
 }
 
@@ -565,7 +578,15 @@ int UmqTxOps::PollUmqTxOnce(Socket *sock)
     ops_error_code err_code = OK;
     int poll_cnt = DoUmqTxPoll(sock, err_code);
     PROF_END(CORE_WRITE_DO_TX_POLL, poll_cnt >= 0);
-    return 0;
+    return poll_cnt > 0 ? poll_cnt : 0;
+}
+
+void UmqTxOps::ForceDrainTx(Socket *sock)
+{
+    /* poll_to_empty=true: drain all pending TX CQEs until umq_poll returns
+     * 0 (first-empty-exit), reclaiming SQ slots. Used by the background
+     * TxCqePoller to prevent status:12 (SQ full) under high throughput. */
+    (void)PollUmqTx(sock, true);
 }
 
 void UmqTxOps::WakeUpTx(Socket *sock)
@@ -701,7 +722,7 @@ uint32_t UmqTxOps::HandleBadQBuf(const SocketPtr &sock, umq_buf_t *head_qbuf, um
 
 void UmqTxOps::FlushTx(Socket *sock, uint32_t timeout_ms)
 {
-    uint16_t threshold = GlobalSetting::UBS_TX_DEPTH - tx_queue_avail_num_.load(std::memory_order_acq_rel);
+    uint16_t threshold = GlobalSetting::UBS_TX_DEPTH - tx_queue_avail_num_.load(std::memory_order_acquire);
     if (threshold <= 0) {
         return;
     }
@@ -729,7 +750,7 @@ void UmqTxOps::FlushTx(Socket *sock, uint32_t timeout_ms)
 
     if (err_code != ops_error_code::FATAL_ERROR &&
         tx_queue_avail_num_.load(std::memory_order_relaxed) < GlobalSetting::UBS_TX_DEPTH && unsignaled_wr_num_ > 0) {
-        uint32_t left_wr_num = GlobalSetting::UBS_TX_DEPTH - tx_queue_avail_num_.load(std::memory_order_acq_rel);
+        uint32_t left_wr_num = GlobalSetting::UBS_TX_DEPTH - tx_queue_avail_num_.load(std::memory_order_acquire);
         umq_buf_t *cur_qbuf = QBUF_LIST_FIRST(&head_buf_);
         umq_buf_t *last_qbuf = nullptr;
         uint32_t cached_wr_cnt = 0;
@@ -774,9 +795,9 @@ void UmqTxOps::FlushTx(Socket *sock, uint32_t timeout_ms)
         tx_queue_avail_num_.fetch_add(cached_wr_cnt, std::memory_order_acq_rel);
     }
 
-    if (tx_queue_avail_num_.load(std::memory_order_acq_rel) < GlobalSetting::UBS_TX_DEPTH) {
+    if (tx_queue_avail_num_.load(std::memory_order_acquire) < GlobalSetting::UBS_TX_DEPTH) {
         UBS_VLOG_DEBUG("Failed to flush umq(TX), leak %u wr(s) of buffer\n",
-                       GlobalSetting::UBS_TX_DEPTH - tx_queue_avail_num_.load(std::memory_order_acq_rel));
+                       GlobalSetting::UBS_TX_DEPTH - tx_queue_avail_num_.load(std::memory_order_acquire));
     }
 }
 

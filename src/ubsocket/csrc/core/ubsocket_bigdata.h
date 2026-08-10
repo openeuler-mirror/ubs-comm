@@ -1,0 +1,105 @@
+/*
+ * Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
+ * ubs-comm is licensed under the Mulan PSL v2.
+ * You can use this software according to the terms and conditions of the Mulan PSL v2.
+ * You may obtain a copy of Mulan PSL v2 at:
+ * http://license.coscl.org.cn/MulanPSL2
+ * THIS SOFTWARE IS PROVIDED ON AN "AS IS" BASIS, WITHOUT WARRANTIES OF ANY KIND, EITHER EXPRESS OR
+ * IMPLIED, INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT, MERCHANTABILITY OR FIT FOR A PARTICULAR PURPOSE.
+ * See the Mulan PSL v2 for more details.
+ */
+
+/*
+ * UBSocket adaptive small/large I/O engine (design §5–§7).
+ *
+ * The regular ubsocket TX path only issues UMQ_OPC_SEND_IMM. This engine adds a
+ * one-sided READ ("pull") path so a large segment can be moved with UMQ_OPC_READ:
+ *   sender ubs_post -> adaptively route each segment: small ones go inline as
+ *   SMALL_DATA SEND; large ones are merged into READ_OFFER control messages
+ *   carrying UbsSeg[] + per-seg mempool info. The receiver imports the mempool,
+ *   posts UMQ_OPC_READ to pull the payload, then delivers it via rxQueue and acks.
+ *
+ * Routing is per-segment by length (design §5.1), NOT a caller-specified policy:
+ * a single ubs_post may carry small segments (SEND) and large segments (READ_OFFER)
+ * interleaved, all sharing one connection-level ordered SN space so the receiver
+ * delivers them in submission order regardless of path.
+ *
+ * Requires UMQ_FEATURE_ENABLE_REMOTE_MEM_ACCESS on both ends. Integration is
+ * additive: the RX / TX-completion hooks are no-ops for ordinary SEND traffic.
+ */
+#ifndef UBS_COMM_UBSOCKET_BIGDATA_H
+#define UBS_COMM_UBSOCKET_BIGDATA_H
+
+#include <cstdint>
+
+#include "core/ubsocket_core_types.h"
+#include "core/ubsocket_proto.h"
+#include "include/ubsocket_data.h"
+#include "under_api/dl_umq_api.h"
+
+namespace ock {
+namespace ubs {
+
+class UbsBigdataSocketState;
+
+namespace umq {
+class UmqSocket;
+}
+
+class UbsBigdata {
+public:
+    /*
+     * Sender entry from ubs_post. Routes data_list->segments adaptively:
+     * small segments (len <= UBS_SMALL_DATA_MAX) go inline as SMALL_DATA SEND
+     * (the region is pure payload; the kind is carried by imm_data bit 20 = 0);
+     * large segments are merged into READ_OFFER control messages (up to
+     * UBS_SEG_MAX UbsSeg per offer, respecting the 4064B wire budget). Returns
+     * true if the data_list was fully handled by the bigdata path (out set to
+     * accepted bytes or -1/errno); false to fall back to the normal SEND path.
+     * An empty or all-small batch may return false so the normal path handles
+     * it, but once any READ_OFFER is built the whole batch must be handled here
+     * to keep SN assignment coherent.
+     */
+    static bool TrySenderPost(int fd, const ubs_data_list_t *data_list, ssize_t *out);
+
+    /*
+     * RX hook for the umq RX drain path. Returns true if qbuf was a bigdata
+     * control message (READ_OFFER / READ_DONE / READ_ABORT) and was consumed;
+     * the caller must not surface it to the application.
+     */
+    static bool HandleRxControl(const SocketPtr &sock, umq_buf_t *qbuf);
+
+    /*
+     * TX-completion hook (called from UmqTxHelper::PollUmqTxInternal). Returns
+     * true if qbuf was a bigdata control-send or READ completion.
+     */
+    static bool HandleTxCompletion(const SocketPtr &sock, umq_buf_t *qbuf, uint32_t *completion_span,
+                                   int *deferred_progress_fd);
+
+    /*
+     * Drain bigdata control posts that were paused by UMQ flow control, then
+     * wake an outer ubs_post / KeepWrite waiter when protocol progress unblocks.
+     */
+    static void HandleFlowControlUpdate(const SocketPtr &sock);
+
+    /*
+     * Retry EAGAIN/ENOMEM-paused READ transactions for a socket. Called by the
+     * TxCqePoller background thread even when no TX CQE was polled (pollNum==0),
+     * because SQ space freed by the last CQE in a prior round may have left
+     * pending_reads stuck with no new CQE to trigger RetryPendingReads via
+     * HandleTxCompletion. Safe because AddQbuf is now serialised by
+     * rx_enqueue_mutex_.
+     */
+    static void RetryPendingReadsForSocket(const SocketPtr &sock);
+
+    /*
+     * Release state owned by one local UMQ generation after destroying its
+     * handle has stopped further completions.
+     */
+    static void CleanupSocketState(umq::UmqSocket *sock);
+};
+
+} // namespace ubs
+} // namespace ock
+
+#endif // UBS_COMM_UBSOCKET_BIGDATA_H

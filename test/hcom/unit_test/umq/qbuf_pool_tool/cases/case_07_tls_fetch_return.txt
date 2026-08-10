@@ -1,0 +1,29 @@
+# case 7: TLS fetch + return logic
+# Tests the core TLS cache lifecycle:
+#   1) fetch_from_global: alloc triggers batch prefetch (batch_count=64 for sc0)
+#   2) free -> TLS: free all returns bufs to TLS (TLS buf_cnt rises to fetch count)
+#   3) self_shrink -> return_to_global: next alloc triggers thread_cache_self_shrink
+#      (remaining/4 >= 64 threshold), returning excess TLS bufs to global pool
+#
+# Note: alloc num=300 prints 300 buf[i] lines; focus on the 3 status snapshots.
+init count=2 mult=16 base=4K mode=split scaleCap=on totalSz=200M threads=1
+
+# stage 1: fetch — alloc 300 sc0 bufs. fetch_from_global pulls 5 batches of 64
+# (320 bufs) into TLS; alloc consumes 300, TLS retains 20.
+thread_0 alloc 4096 300
+status  # expect: TLS sc0 buf=20, bytes=1310720 (320*4096); global sc0 -= 320
+
+# stage 2: free all — 300 bufs return to TLS (NOT global). TLS buf rises to 320
+# (= fetch count). return_to_global only fires when actual_bytes > cap_bytes
+# (umq_qbuf_pool.c:1750); here actual=320*4096=1310720 == cap=bytes_with_data
+# (set during fetch), so no return. Global stays 24504. The real return-to-global
+# happens at stage 3 via self_shrink (alloc path), not here.
+thread_0 free all
+status  # expect: TLS sc0 buf=320, bytes=1310720 (unchanged); global unchanged
+
+# stage 3: alloc 1 — triggers thread_cache_self_shrink: remaining=319, shrink=79
+# (>=64), returns ~78 bufs to global. TLS buf drops, global rises.
+thread_0 alloc 4096 1
+status  # expect: TLS sc0 buf drops (~241), bytes drops; global rises by ~78
+
+thread_0 free all

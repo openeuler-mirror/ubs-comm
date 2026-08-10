@@ -11,6 +11,7 @@
 #ifndef UBS_COMM_UBSOCKET_EPOLL_FD_H
 #define UBS_COMM_UBSOCKET_EPOLL_FD_H
 
+#include <sched.h>
 #include <memory>
 
 #include "common/ubsocket_global_setting.h"
@@ -26,10 +27,12 @@ constexpr auto MAX_READABLE_FD_COUNT = 0x10000U;
 constexpr int MAX_EPOLL_WAIT_COUNT = 128;
 
 /*
- * Direct dispatch mode: hand ready events to the external poller in place
- * instead of the readable queue + eventfd wakeup. Returns true if
- * dispatched; false if not enabled. Batch producers pass flush=false and
- * call FlushDirectDispatch() once at the end of the batch.
+ * 直接投递模式: 就绪事件当场交给外部 poller(如 brpc)处理,
+ * 不入 readable 队列、不写 sock_readable_fd_ 再唤醒外部 epoll_wait 一次。
+ * 返回 true 表示已投递; false 表示未启用, 调用方走原有队列+eventfd路径。
+ *
+ * 外部 poller 可能只入队不唤醒(NOSIGNAL 语义); 批量投递后必须调
+ * FlushDirectDispatch() 统一唤醒。单事件生产点用 flush=true 立即唤醒。
  */
 ALWAYS_INLINE void FlushDirectDispatch()
 {
@@ -52,8 +55,22 @@ ALWAYS_INLINE bool TryDirectDispatchEvent(uint32_t events, epoll_data_t data, bo
     return true;
 }
 
-enum EpollEventType : uint64_t
+/*
+ * 统一轮询 ACTIVE 循环轮间让出: 宿主注册了 poller_yield(如 brpc 的 bthread
+ * yield)时用之 —— 在共享 worker 上 sched_yield 会挂起整个内核线程, 伤及同
+ * worker 的其他 bthread; 专职 pthread 形态回退 sched_yield 维持原语义。
+ */
+ALWAYS_INLINE void PollerYield()
 {
+    auto *ops = GlobalSetting::UBS_POLLER_OPS;
+    if (ops != nullptr && ops->poller_yield != nullptr) {
+        ops->poller_yield();
+        return;
+    }
+    sched_yield();
+}
+
+enum EpollEventType : uint64_t {
     EPOLL_EVENT_RAW_SOCKET = 0,
     EPOLL_EVENT_UB_SOCKET_IN,
     EPOLL_EVENT_UB_SOCKET_OUT,
@@ -63,8 +80,7 @@ enum EpollEventType : uint64_t
 struct EpollEvent {
     EpollEventType event_type;
     int socket_fd = -1;
-    struct epoll_event event {
-    };
+    struct epoll_event event{};
     EpollEvent *next{nullptr};
     EpollEvent(EpollEventType type, int socket, const struct epoll_event &evt) noexcept
         : event_type{type},
@@ -84,8 +100,7 @@ union RunnerEventData {
     } event_data;
     uint64_t u64;
 };
-enum RunnerEventType : uint64_t
-{
+enum RunnerEventType : uint64_t {
     RUNNER_EVENT_TYPE_INVALID = 0,
     RUNNER_EVENT_TYPE_SHARE_JFR,
     RUNNER_EVENT_TYPE_SHARE_JFR_RETRY,
@@ -94,6 +109,8 @@ enum RunnerEventType : uint64_t
     RUNNER_EVENT_TYPE_TP_TX_TIMER,
     RUNNER_EVENT_TYPE_FC_TX,
     RUNNER_EVENT_TYPE_TP_EVENT,
+    RUNNER_EVENT_TYPE_TX_CQE_TIMER,
+    RUNNER_EVENT_TYPE_TX_WAKE,
     RUNNER_EVENT_TYPE_STOP,
     RUNNER_EVENT_TYPE_BUTT
 };

@@ -149,10 +149,19 @@ int UmqRxOps::UmqPollAndRefillRx(umq_buf_t **buf, uint32_t max_buf_size)
     PROF_END(UMQ_POLL_READ, true);
     rx_queue_avail_num_ -= static_cast<uint16_t>(poll_num);
     if (static_cast<uint16_t>(GlobalSetting::UBS_RX_DEPTH - rx_queue_avail_num_) > TX_REFILL_THRESHOLD) {
-        umq_alloc_option_t option = {UMQ_ALLOC_FLAG_HEAD_ROOM_SIZE, sizeof(Block)};
+        umq_alloc_option_t option = {UMQ_ALLOC_FLAG_HEAD_ROOM_SIZE | UMQ_ALLOC_FLAG_RX_POOL, sizeof(Block)};
         PROF_START(UMQ_BUF_ALLOC);
-        umq_buf_t *rx_buf_list =
-            UmqApi::umq_buf_alloc(UmqSetting::GetIOBufSize(), TX_REFILL_THRESHOLD, UMQ_INVALID_HANDLE, &option);
+        uint32_t sc_counts[UMQ_SIZE_CLASS_MAX] = {0};
+        sc_counts[0] = TX_REFILL_THRESHOLD;
+        UBS_VLOG_DEBUG("[RX_PREFILL] RefillRx: total=%u, sc0_count=%u (only 4K SC)\n", TX_REFILL_THRESHOLD, sc_counts[0]);
+        umq_buf_t *sc_lists[UMQ_SIZE_CLASS_MAX] = {nullptr};
+        for (uint32_t sc = 0; sc < UmqSetting::GetSizeClassCount(); sc++) {
+            if (sc_counts[sc] > 0) {
+                sc_lists[sc] = UmqApi::umq_buf_alloc(UmqSetting::GetIOBufSizeByClass(sc), sc_counts[sc],
+                                                     UMQ_INVALID_HANDLE, &option);
+            }
+        }
+        umq_buf_t *rx_buf_list = UmqSetting::MergeBufLists(sc_lists, sc_counts, UMQ_SIZE_CLASS_MAX);
         /* do nothing when failure occurs during refilling RX,
              * try to switch to tcp/ip until poll_num & m_rx.m_window_size both equal to zero */
         if (rx_buf_list != nullptr) {
