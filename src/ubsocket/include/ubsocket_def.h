@@ -136,6 +136,7 @@ enum class UbsocketLevel : int
 enum class UbSocketOpt : int
 {
     UBS_OPT_PROTOCOL = 1,
+    UBS_OPT_RPC_TIMEOUT_MS = 2, /* design §4.2: set connection-level RPC timeout (uint32, ms) */
 };
 
 #define UB_API_WRAP(FUNC) ubsocket_##FUNC

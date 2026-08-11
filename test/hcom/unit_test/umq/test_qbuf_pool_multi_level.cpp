@@ -249,7 +249,14 @@ protected:
         cfg.data_size = umq_buf_size_small();
         cfg.mode = mode;
         cfg.size_class_count = count;
-        cfg.size_class_step_multiplier = mult;
+        {
+            uint32_t baseBytes = umq_buf_size_small();
+            uint64_t bs = baseBytes;
+            for (uint32_t i = 0; i < count && i < UMQ_QBUF_SIZE_CLASS_MAX; i++) {
+                cfg.explicit_block_sizes[i] = (uint32_t)bs;
+                bs *= mult;
+            }
+        }
         cfg.disable_scale_cap = scaleCap;
         cfg.tls_qbuf_pool_depth = tlsBudget;
         cfg.tls_expand_qbuf_pool_depth = tlsExpandBudget;
@@ -503,36 +510,44 @@ TEST_F(TestQbufPoolMultiLevel, ConfigurationValidationComprehensive)
     cfg.mode = UMQ_BUF_SPLIT;
     cfg.disable_scale_cap = true;
 
-    /* mult=3 (not power of 2) -> EINVAL */
+    auto fillSizes = [&cfg](uint32_t count, uint32_t mult) {
+        cfg.size_class_count = count;
+        uint32_t baseBytes = umq_buf_size_small();
+        uint64_t bs = baseBytes;
+        for (uint32_t i = 0; i < count && i < UMQ_QBUF_SIZE_CLASS_MAX; i++) {
+            cfg.explicit_block_sizes[i] = (uint32_t)bs;
+            bs *= mult;
+        }
+    };
+
+    /* explicit_block_sizes not ascending -> EINVAL */
     (void)umq_buf_size_pow_small_set(BLOCK_SIZE_4K);
     cfg.size_class_count = 2;
-    cfg.size_class_step_multiplier = 3;
+    cfg.explicit_block_sizes[0] = 4096;
+    cfg.explicit_block_sizes[1] = 4096;
     EXPECT_EQ(umq_qbuf_pool_init(&cfg), -UMQ_ERR_EINVAL);
 
     /* count=17 (> 16) -> EINVAL */
-    cfg.size_class_count = 17;
-    cfg.size_class_step_multiplier = 16;
+    fillSizes(17, 16);
     EXPECT_EQ(umq_qbuf_pool_init(&cfg), -UMQ_ERR_EINVAL);
 
     /* base too small (pow=0 -> base=1 < 4096) -> EINVAL */
     (void)umq_buf_size_pow_small_set(BLOCK_SIZE_4K);
     g_umq_qbuf_size_pow_small = 0;
-    cfg.size_class_count = 2;
-    cfg.size_class_step_multiplier = 16;
+    fillSizes(2, 16);
     EXPECT_EQ(umq_qbuf_pool_init(&cfg), -UMQ_ERR_EINVAL);
 
-    /* max block > expansion_size (count=5, mult=16 -> max=256M > 32MB) -> EINVAL
-     * Requires disable_scale_cap=false to trigger the check */
+    /* max block > max allowed / expansion_size (count=5, mult=16 -> 16M/256M > 1M/32MB) -> EINVAL
+     * Requires disable_scale_cap=false to trigger the expansion_size check path */
     (void)umq_buf_size_pow_small_set(BLOCK_SIZE_4K);
-    cfg.size_class_count = 5;
-    cfg.size_class_step_multiplier = 16;
+    fillSizes(5, 16);
     cfg.disable_scale_cap = false;
     cfg.seg_ops.register_seg_callback = stub_register_seg;
     EXPECT_EQ(umq_qbuf_pool_init(&cfg), -UMQ_ERR_EINVAL);
 
     /* expansion_threshold=0 -> default 30, should succeed */
-    cfg.size_class_count = 2;
-    cfg.size_class_step_multiplier = 16;
+    cfg.disable_scale_cap = true;
+    fillSizes(2, 16);
     cfg.expansion_threshold = 0;
     EXPECT_EQ(umq_qbuf_pool_init(&cfg), 0);
     umq_qbuf_pool_uninit();
@@ -550,15 +565,15 @@ TEST_F(TestQbufPoolMultiLevel, ConfigurationValidationComprehensive)
     EXPECT_EQ(umq_qbuf_pool_init(&cfg), 0);
     umq_qbuf_pool_uninit();
 
-    /* All defaults=0 -> verify defaults applied */
+    /* Explicit defaults -> verify defaults applied */
     memset(&cfg, 0, sizeof(cfg));
     cfg.buf_addr = buf_addr;
     cfg.total_size = BUF_SIZE;
     cfg.mode = UMQ_BUF_SPLIT;
     cfg.disable_scale_cap = true;
+    fillSizes(2, 16);
     ASSERT_EQ(umq_qbuf_pool_init(&cfg), 0);
     EXPECT_EQ(g_qbuf_pool.size_class_count, 2u);
-    EXPECT_EQ(g_qbuf_pool.size_class_step_multiplier, 16u);
     EXPECT_EQ(g_qbuf_pool.expansion_size, 32ULL * 1024 * 1024);
     EXPECT_EQ(g_qbuf_pool.expansion_threshold, 30u);
     EXPECT_GT(g_qbuf_pool.tls_qbuf_pool_depth, 0u);
@@ -860,14 +875,6 @@ TEST_F(TestQbufPoolMultiLevel, BlkSizeToScMultiConfig)
     EXPECT_EQ(buf_data_to_size_class(QBUF_LIST_FIRST(&list1)->buf_data), 1u);
     umq_qbuf_free(&list1);
 
-    /* mult=1: all sizes map to sc=0 */
-    /* mult=1 is invalid (__builtin_ctz(1)=0), blk_size_to_sc returns SIZE_CLASS_MAX */
-    g_qbuf_pool.size_class_step_multiplier = 1;
-    EXPECT_EQ(blk_size_to_sc(4 * 1024), 16u);
-    EXPECT_EQ(blk_size_to_sc(64 * 1024), 16u);
-    EXPECT_EQ(blk_size_to_sc(0), 16u);
-    g_qbuf_pool.size_class_step_multiplier = 2;
-
     /* count=4, mult=4 -> [4K, 16K, 64K, 256K] */
     umq_qbuf_pool_uninit();
     InitPool(4, 4);
@@ -1103,7 +1110,9 @@ TEST_F(TestQbufPoolMultiLevel, UmqQbufConfigGet)
 
     /* Then: config matches init parameters */
     EXPECT_EQ(cfg.size_class_count, 3u);
-    EXPECT_EQ(cfg.size_class_step_multiplier, 8u);
+    EXPECT_EQ(cfg.explicit_block_sizes[0], 4u * 1024u);
+    EXPECT_EQ(cfg.explicit_block_sizes[1], 32u * 1024u);
+    EXPECT_EQ(cfg.explicit_block_sizes[2], 256u * 1024u);
     EXPECT_EQ(cfg.mode, UMQ_BUF_SPLIT);
     EXPECT_EQ(cfg.disable_scale_cap, true); /* InitPool default */
     EXPECT_EQ(cfg.data_size, 4u * 1024u);   /* block_sizes[0] */
@@ -1417,7 +1426,9 @@ TEST_F(TestQbufPoolMultiLevel, UmqQbufConfigGetAllFieldsVerified)
     EXPECT_EQ(cfg.headroom_size, g_qbuf_pool.headroom_size);
     EXPECT_EQ(cfg.mode, UMQ_BUF_SPLIT);
     EXPECT_EQ(cfg.size_class_count, 3u);
-    EXPECT_EQ(cfg.size_class_step_multiplier, 8u);
+    EXPECT_EQ(cfg.explicit_block_sizes[0], 4u * 1024u);
+    EXPECT_EQ(cfg.explicit_block_sizes[1], 32u * 1024u);
+    EXPECT_EQ(cfg.explicit_block_sizes[2], 256u * 1024u);
     EXPECT_EQ(cfg.expansion_size, 512ULL * 1024);
     EXPECT_EQ(cfg.expansion_threshold, 30u); /* default: 0 -> 30 */
     EXPECT_EQ(cfg.tls_qbuf_pool_depth, 2ULL * 1024 * 1024);
@@ -1479,7 +1490,8 @@ TEST_F(TestQbufPoolMultiLevel, AllocBranchEscapeDisabledReturnsError)
     cfg.data_size = umq_buf_size_small();
     cfg.mode = UMQ_BUF_SPLIT;
     cfg.size_class_count = 2;
-    cfg.size_class_step_multiplier = 16;
+    cfg.explicit_block_sizes[0] = 4u * 1024u;
+    cfg.explicit_block_sizes[1] = 64u * 1024u;
     cfg.disable_scale_cap = true;
     cfg.disable_malloc_escape = true; /* KEY: escape disabled */
     ASSERT_EQ(umq_qbuf_pool_init(&cfg), 0);

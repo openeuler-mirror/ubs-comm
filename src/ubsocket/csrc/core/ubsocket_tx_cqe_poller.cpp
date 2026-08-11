@@ -24,8 +24,8 @@
 #include "ubsocket_bigdata.h"
 #include "ubsocket_data_tx.h"
 #include "ubsocket_socket.h"
-#include "umq_socket.h"
-#include "umq_tx_helper.h"
+#include "core/umq/umq_socket.h"
+#include "core/umq/umq_tx_helper.h"
 #include "under_api/dl_libc_api.h"
 #include "under_api/dl_umq_api.h"
 #include "profiling/statistics/tx_stat_reporter.h"  // TX-STAT: SINGLE 模式复用 ubs_tx_poller(100ms) 线程采样
@@ -288,6 +288,7 @@ void TxCqePoller::PollAllSockets() noexcept
                      * on every 1 ms timer tick. */
                     if (txOps->tx_queue_avail_num_.load(std::memory_order_relaxed) == GlobalSetting::UBS_TX_DEPTH) {
                         UbsBigdata::RetryPendingReadsForSocket(sock);
+                        UbsBigdata::SweepExpiredForSocket(sock);
                         continue;
                     }
                     /* poll_to_empty: reclaim ALL pending TX CQEs, not just
@@ -298,6 +299,7 @@ void TxCqePoller::PollAllSockets() noexcept
                     txOps->ForceDrainTx(sock.Get());
                 }
                 UbsBigdata::RetryPendingReadsForSocket(sock);
+                UbsBigdata::SweepExpiredForSocket(sock);
             }
         }
     }
@@ -332,6 +334,7 @@ bool TxCqePoller::TxSweepOnce(bool sweep_orphan) noexcept
             /* Skip sockets with no in-flight WRs — nothing to drain. */
             if (txOps->tx_queue_avail_num_.load(std::memory_order_relaxed) == GlobalSetting::UBS_TX_DEPTH) {
                 UbsBigdata::RetryPendingReadsForSocket(sock);
+                UbsBigdata::SweepExpiredForSocket(sock);
                 continue;
             }
             /* ForceDrainTx reclaims CQEs until first empty. Infer progress
@@ -345,6 +348,7 @@ bool TxCqePoller::TxSweepOnce(bool sweep_orphan) noexcept
             }
         }
         UbsBigdata::RetryPendingReadsForSocket(sock);
+        UbsBigdata::SweepExpiredForSocket(sock);
     }
 
     /* POOL mode (flag=ON): sweep registered main umqs for orphan CQEs and

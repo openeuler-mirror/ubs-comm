@@ -610,6 +610,54 @@ target_sources(ubsocket_bigdata_proto_test
     ubsocket_bigdata_proto_test.cpp
 )
 
+add_executable(ubsocket_gen_check_test "")
+add_test(NAME ubsocket_gen_check_test COMMAND ubsocket_gen_check_test)
+set_target_properties(ubsocket_gen_check_test PROPERTIES RUNTIME_OUTPUT_DIRECTORY ${PROJECT_BINARY_DIR})
+
+target_compile_features(ubsocket_gen_check_test
+  PRIVATE
+    cxx_std_17
+)
+
+target_compile_definitions(ubsocket_gen_check_test
+  PRIVATE
+    UBSOCKET_UNIT_TEST
+)
+
+target_include_directories(ubsocket_gen_check_test
+  PRIVATE
+    ${UBSOCKET_BASE_DIR}/csrc
+    ${UBSOCKET_BASE_DIR}/csrc/core
+    ${UBSOCKET_BASE_DIR}/csrc/core/umq
+    ${UBSOCKET_BASE_DIR}/csrc/common
+    ${UBSOCKET_BASE_DIR}/csrc/iobuf
+    ${UBSOCKET_BASE_DIR}/include
+    ${UBSOCKET_BASE_DIR}/../hcom/umq/include/umq
+)
+
+target_link_directories(ubsocket_gen_check_test
+  PRIVATE
+    ${UMQ_LIB_DIR}
+    ${UMQ_QBUF_LIB_DIR}
+    ${UMQ_LIB_DIR}/umq_ub
+)
+
+target_link_libraries(ubsocket_gen_check_test
+  PRIVATE
+    ubsocket_static
+    umq
+    umq_buf
+    umq_ub
+    boundscheck
+    GTest::gtest_main
+    pthread
+)
+
+target_sources(ubsocket_gen_check_test
+  PRIVATE
+    ubsocket_gen_check_test.cpp
+)
+
 add_executable(ubsocket_tx_unified_poller_test "")
 add_test(NAME ubsocket_tx_unified_poller_test COMMAND ubsocket_tx_unified_poller_test)
 set_target_properties(ubsocket_tx_unified_poller_test PROPERTIES RUNTIME_OUTPUT_DIRECTORY ${PROJECT_BINARY_DIR})

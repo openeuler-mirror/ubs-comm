@@ -167,6 +167,10 @@ __attribute__((weak)) void urpc_thread_closure_register(urpc_thread_closure_type
     (void)closure;
 }
 
+/* --- rx_io_buf stubs (umq_qbuf_pool.c qbuf_log_non_pool_pointer references these) --- */
+void *umq_rx_io_buf_addr(void) { return NULL; }
+uint64_t umq_rx_io_buf_size(void) { return 0; }
+
 } /* extern "C" */
 
 /* umq_qbuf_alloc is defined in umq_qbuf_pool_helper.c which depends on

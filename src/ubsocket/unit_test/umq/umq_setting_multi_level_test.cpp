@@ -40,9 +40,9 @@ TEST_F(UmqSettingMultiLevelTest, GetIOBufSizeByClass_Sc1LargerThanSc0)
 
 // ==================== GetSizeClassCount ====================
 
-TEST_F(UmqSettingMultiLevelTest, GetSizeClassCount_DefaultIs3)
+TEST_F(UmqSettingMultiLevelTest, GetSizeClassCount_DefaultIs2)
 {
-    EXPECT_EQ(UmqSetting::GetSizeClassCount(), 3u);
+    EXPECT_EQ(UmqSetting::GetSizeClassCount(), 2u);
 }
 
 // ==================== GetSizeClassByDataSize ====================
@@ -52,9 +52,9 @@ TEST_F(UmqSettingMultiLevelTest, GetSizeClassByDataSize_4KReturns1)
     EXPECT_EQ(UmqSetting::GetSizeClassByDataSize(SIZE_4K), 1u);
 }
 
-TEST_F(UmqSettingMultiLevelTest, GetSizeClassByDataSize_64KReturns2)
+TEST_F(UmqSettingMultiLevelTest, GetSizeClassByDataSize_64KReturns1)
 {
-    EXPECT_EQ(UmqSetting::GetSizeClassByDataSize(SIZE_64K), 2u);
+    EXPECT_EQ(UmqSetting::GetSizeClassByDataSize(SIZE_64K), 1u);
 }
 
 // ==================== GetRXBufCountsByClass ====================

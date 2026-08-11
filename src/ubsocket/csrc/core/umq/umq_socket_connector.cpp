@@ -333,6 +333,7 @@ Result UmqConnectorOps::BuildNegotiateReq(NegotiateReq *req, const UmqSocketPtr 
     req->enable_share_jfr = GlobalSetting::UBS_ENABLE_SHARE_JFR ? 1 : 0;
     req->schedule_policy = static_cast<uint8_t>(schedulePolicy);
     req->local_eid = localEid;
+    req->rpc_timeout_ms = umq_socket->GetLocalRpcTimeoutMs(); /* design §4.2 */
     return UBS_OK;
 }
 

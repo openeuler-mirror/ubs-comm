@@ -151,6 +151,16 @@ public:
         peer_version_ = version;
     }
 
+    /* design §4.2: connection-level RPC timeout (ms). local_rpc_timeout_ms_ is
+     * set by the client via setsockopt(UBS_OPT_RPC_TIMEOUT_MS) before connect;
+     * peer_rpc_timeout_ms_ is learned from the peer's NegotiateReq at accept.
+     * The bigdata engine derives sender pinned deadline and receiver ctx deadline
+     * from effective_timeout = local!=0 ? local : peer. 0 = not set / old peer. */
+    uint32_t GetLocalRpcTimeoutMs() const noexcept { return local_rpc_timeout_ms_; }
+    void SetLocalRpcTimeoutMs(uint32_t ms) noexcept { local_rpc_timeout_ms_ = ms; }
+    uint32_t GetPeerRpcTimeoutMs() const noexcept { return peer_rpc_timeout_ms_; }
+    void SetPeerRpcTimeoutMs(uint32_t ms) noexcept { peer_rpc_timeout_ms_ = ms; }
+
     ALWAYS_INLINE void NewRxEpollIn()
     {
         DataRxOps *ops = rx_.GetRxOps();
@@ -196,7 +206,7 @@ public:
 
     Result UpdateRxQueueAvailNum();
     Result CreateLocalUmq(const umq_eid_t *conn_eid, umq_used_ports_t &used_ports, umq_topo_type_t &topo_type);
-    void UnbindAndFlushRemoteUmq(Socket *sock);
+    void UnbindAndFlushRemoteUmq(Socket *sock, uint32_t flush_timeout_ms = FLUSH_TIMEOUT_MS);
     void DestroyLocalUmq();
     int AddQbuf(umq_buf_t *qbuf);
     int GetAndPopQbuf(umq_buf_t **buf, uint32_t max_buf_size);
@@ -228,6 +238,8 @@ private:
     // 版本协商
     uint32_t negotiated_version_ = 0;
     uint32_t peer_version_ = 0;
+    uint32_t local_rpc_timeout_ms_ = 0; /* design §4.2: set by client via setsockopt */
+    uint32_t peer_rpc_timeout_ms_ = 0;  /* design §4.2: learned from peer NegotiateReq */
     // UMQ bind
     bool umq_is_bind_remote_ = false;
     // UMQ 句柄
@@ -273,6 +285,7 @@ struct NegotiateReq {
     uint8_t enable_share_jfr = 0;
     uint8_t schedule_policy = static_cast<uint8_t>(dev_schedule_policy::ROUND_ROBIN);
     umq_eid_t local_eid = {};
+    uint32_t rpc_timeout_ms = 0; /* design §4.2: client RPC timeout for receiver ctx deadline; 0 = not set */
 };
 
 struct NegotiateRsp {

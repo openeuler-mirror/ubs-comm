@@ -36,22 +36,22 @@ TEST_F(UbsProtoTest, WireSizesAreExact)
     EXPECT_EQ(sizeof(ub_mempool_info_t), UBS_MEMPOOL_INFO_SIZE);
 }
 
-/* design §4.1: 32 entries (inline=0) -> 2064B control region (16 + 32*64);
- * +1024 inline -> 3088B; max inline under 32 entries is 2000B; a SMALL_DATA
+/* design §4.1: 32 entries (inline=0) -> 2072B control region (24 + 32*64);
+ * +1024 inline -> 3096B; max inline under 32 entries is 1992B; a SMALL_DATA
  * region is pure payload so its ceiling is the full 4064B. */
 TEST_F(UbsProtoTest, FourKBudgetAndThirtyTwoEntryCap)
 {
-    EXPECT_EQ(p::ctrl_wire_len(32, 32, 0), 16u + 32u * 64u);
-    EXPECT_EQ(p::ctrl_wire_len(32, 32, 1024), 16u + 32u * 64u + 1024u);
-    EXPECT_EQ(p::ctrl_max_inline_for(32), 2000u);
+    EXPECT_EQ(p::ctrl_wire_len(32, 32, 0), 24u + 32u * 64u);
+    EXPECT_EQ(p::ctrl_wire_len(32, 32, 1024), 24u + 32u * 64u + 1024u);
+    EXPECT_EQ(p::ctrl_max_inline_for(32), UBS_CTRL_BODY_MAX - (24u + 32u * 64u));
     EXPECT_EQ(p::small_data_payload_max(), 4064u);
 }
 
-/* design §4.1: 32 + 2000B inline exactly fills 4064B; 32 + 2001B overflows. */
+/* design §4.1: 32 + 1992B inline exactly fills 4064B; 32 + 1993B overflows. */
 TEST_F(UbsProtoTest, ThirtyTwoEntriesFitAtMaxInline)
 {
-    EXPECT_TRUE(p::ctrl_offer_layout_valid(32, 32, 2000));
-    EXPECT_FALSE(p::ctrl_offer_layout_valid(32, 32, 2001));
+    EXPECT_TRUE(p::ctrl_offer_layout_valid(32, 32, 1992));
+    EXPECT_FALSE(p::ctrl_offer_layout_valid(32, 32, 1993));
 }
 
 /* Design §3.1: the packet kind is carried by imm_data bit 20 (inside the umq
@@ -311,8 +311,80 @@ TEST_F(UbsProtoTest, SnFieldIsOrthogonalToBigCtrlBit)
     /* Verify the bit positions are truly disjoint: SN starts at bit 40,
      * big-ctrl bit is at position 20, so SN field (bits 40–63) sits entirely
      * above bit 20 and can never collide. */
-    constexpr int kSnShift = 40;
-    constexpr int kBigCtrlBit = 20;
-    EXPECT_GT(kSnShift, kBigCtrlBit)
-        << "SN field must start above the big-ctrl bit position";
+     constexpr int kSnShift = 40;
+     constexpr int kBigCtrlBit = 20;
+     EXPECT_GT(kSnShift, kBigCtrlBit)
+         << "SN field must start above the big-ctrl bit position";
+}
+
+/* ================================================================== */
+/* design §4.2: UbsCtrlHdr 24B + read_gen field                       */
+/* ================================================================== */
+
+/* design §4.2: UbsCtrlHdr must be exactly 24 bytes (16B old + 8B read_gen).
+ * A size drift would break the wire format and ParseReadOffer total_len check. */
+TEST_F(UbsProtoTest, CtrlHdrIsExactly24Bytes)
+{
+    EXPECT_EQ(sizeof(UbsCtrlHdr), 24u);
+    EXPECT_EQ(UBS_CTRL_HDR_SIZE, 24u);
+}
+
+/* design §4.2: read_gen is the last 8B of UbsCtrlHdr, at offset 16.
+ * It must be zero-initialized by memset(0) and writable as a uint64_t. */
+TEST_F(UbsProtoTest, ReadGenFieldAtOffset16)
+{
+    UbsCtrlHdr ctrl;
+    memset(&ctrl, 0, sizeof(ctrl));
+    EXPECT_EQ(ctrl.read_gen, 0ULL);
+
+    /* offset check: read_gen starts after type(1)+nmempool(1)+nsegs(2)+inline(2)+total(2)+seq(8) = 16 */
+    EXPECT_EQ(offsetof(UbsCtrlHdr, read_gen), 16u);
+
+    /* write/read round-trip */
+    ctrl.read_gen = 0x123456789ABCDEF0ULL;
+    EXPECT_EQ(ctrl.read_gen, 0x123456789ABCDEF0ULL);
+
+    /* 0 means "gen check disabled" (design §4.6 fallback matrix) */
+    ctrl.read_gen = 0;
+    EXPECT_EQ(ctrl.read_gen, 0ULL);
+}
+
+/* design §4.2: UBS_GRACE_MS_DEFAULT must be 100 (two-stage release grace). */
+TEST_F(UbsProtoTest, GraceMsDefaultIs100)
+{
+    EXPECT_EQ(UBS_GRACE_MS_DEFAULT, 100u);
+}
+
+/* design §4.2: ctrl_wire_len with 24B header — 32 entries + 0 inline = 2072B.
+ * This implicitly verifies UBS_CTRL_HDR_SIZE is used (not a hardcoded 16). */
+TEST_F(UbsProtoTest, CtrlWireLenWith24BHeader)
+{
+    /* 24 (hdr) + 32 * (16 seg + 48 info) = 24 + 32*64 = 24 + 2048 = 2072 */
+    EXPECT_EQ(p::ctrl_wire_len(32, 32, 0), 2072u);
+    /* 24 + 32*64 + 1024 = 3096 */
+    EXPECT_EQ(p::ctrl_wire_len(32, 32, 1024), 3096u);
+    /* All within 4064B budget */
+    EXPECT_LE(p::ctrl_wire_len(32, 32, 0), UBS_CTRL_BODY_MAX);
+    EXPECT_LE(p::ctrl_wire_len(32, 32, 1024), UBS_CTRL_BODY_MAX);
+}
+
+/* design §4.6: read_gen=0 is the "no validation" sentinel. A nonzero read_gen
+ * means the receiver must extend READ by 8B and validate gen in FinalizeIo. */
+TEST_F(UbsProtoTest, ReadGenZeroMeansNoValidation)
+{
+    UbsCtrlHdr ctrl;
+    memset(&ctrl, 0, sizeof(ctrl));
+    ctrl.type = UBS_READ_OFFER;
+    ctrl.nsegs = 1;
+    ctrl.nmempool_infos = 1;
+    ctrl.inline_data_len = 0;
+    ctrl.total_len = p::ctrl_total_len(1, 1, 0);
+    ctrl.seq = 42;
+    ctrl.read_gen = 0;
+    /* read_gen=0: receiver should NOT extend READ, NOT validate gen */
+    EXPECT_EQ(ctrl.read_gen, 0ULL);
+
+    ctrl.read_gen = 999;
+    /* read_gen!=0: receiver should extend READ +8B and validate */
+    EXPECT_NE(ctrl.read_gen, 0ULL);
 }

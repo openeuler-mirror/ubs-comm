@@ -35,7 +35,8 @@ add_executable(qbuf_pool_tool
     main.cpp
     ${HCOM_ROOT}/src/hcom/umq/src/umq_dfx_api_str.c
     ${HCOM_ROOT}/src/hcom/umq/src/qbuf/umq_qbuf_pool.c
-    ${HCOM_ROOT}/src/hcom/umq/src/qbuf/umq_qbuf_pool_base.c)
+    ${HCOM_ROOT}/src/hcom/umq/src/qbuf/umq_qbuf_pool_base.c
+    ${HCOM_ROOT}/src/hcom/umq/util/urpc_thread_closure.cpp)
 target_include_directories(qbuf_pool_tool PRIVATE
     ${HCOM_ROOT}/src/hcom/umq/src/qbuf
     ${HCOM_ROOT}/src/hcom/umq/src
@@ -52,5 +53,7 @@ target_include_directories(qbuf_pool_tool PRIVATE
 target_compile_options(qbuf_pool_tool PRIVATE
     $<$<COMPILE_LANGUAGE:CXX>:-std=gnu++11>
     $<$<COMPILE_LANGUAGE:C>:-std=gnu11>
-    -D_GNU_SOURCE)
+    -D_GNU_SOURCE
+    -DUMQ_QBUF_DEBUG
+    -g)
 target_link_libraries(qbuf_pool_tool rt pthread dl)

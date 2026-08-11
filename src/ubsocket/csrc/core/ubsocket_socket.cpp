@@ -223,5 +223,45 @@ int SocketBase::GetSockOpt(int fd, int level, int optname, void *optval, socklen
     errno = EINVAL;
     return -1;
 }
+
+int SocketBase::SetSockOpt(int fd, int level, int optname, const void *optval, socklen_t optlen)
+{
+    if (optval == nullptr || optlen == 0) {
+        errno = EINVAL;
+        UBS_VLOG_ERR("SetSockOpt optval is null or optlen is 0\n");
+        return -1;
+    }
+
+    if (level == static_cast<int>(UbsocketLevel::SOL_UB)) {
+        switch (static_cast<UbSocketOpt>(optname)) {
+            case UbSocketOpt::UBS_OPT_RPC_TIMEOUT_MS: {
+                if (optlen < sizeof(uint32_t)) {
+                    errno = EINVAL;
+                    UBS_VLOG_ERR("SetSockOpt UBS_OPT_RPC_TIMEOUT_MS optlen too small: %u\n", optlen);
+                    return -1;
+                }
+                uint32_t timeout_ms = 0;
+                (void)memcpy(&timeout_ms, optval, sizeof(uint32_t));
+                SocketPtr sock = ArraySet<Socket>::GetInstance().GetItem(fd);
+                auto umq_sock = RefConvert<Socket, umq::UmqSocket>(sock);
+                if (umq_sock == nullptr) {
+                    errno = ENOTSOCK;
+                    UBS_VLOG_ERR("SetSockOpt UBS_OPT_RPC_TIMEOUT_MS fd %d is not a umq socket\n", fd);
+                    return -1;
+                }
+                umq_sock->SetLocalRpcTimeoutMs(timeout_ms);
+                UBS_VLOG_DEBUG("SetSockOpt UBS_OPT_RPC_TIMEOUT_MS fd %d, timeout_ms: %u\n", fd, timeout_ms);
+                return 0;
+            }
+            default: {
+                errno = EINVAL;
+                UBS_VLOG_ERR("SetSockOpt unknown SOL_UB optname: %d\n", optname);
+                return -1;
+            }
+        }
+    }
+    errno = EINVAL;
+    return -1;
+}
 } // namespace ubs
 } // namespace ock

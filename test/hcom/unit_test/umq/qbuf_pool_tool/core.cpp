@@ -236,16 +236,37 @@ void *WorkerMain(void *arg)
                     w->task.ret = 0;
                     break;
                 }
-                umq_buf_list_t list;
-                QBUF_LIST_INIT(&list);
+                /* Separate with_data and nodata bufs into independent lists,
+                 * matching production usage where they are freed separately. */
+                umq_buf_list_t wd_list;
+                umq_buf_list_t nd_list;
+                umq_buf_list_t es_list;
+                QBUF_LIST_INIT(&wd_list);
+                QBUF_LIST_INIT(&nd_list);
+                QBUF_LIST_INIT(&es_list);
                 for (auto &ab : w->alloced) {
-                    QBUF_LIST_NEXT(ab.buf) = QBUF_LIST_FIRST(&list);
-                    QBUF_LIST_FIRST(&list) = ab.buf;
+                    if (ab.buf->mempool_without_data == 1) {
+                        QBUF_LIST_NEXT(ab.buf) = QBUF_LIST_FIRST(&nd_list);
+                        QBUF_LIST_FIRST(&nd_list) = ab.buf;
+                    } else if (ab.buf->mempool_id == QBUF_POOL_MEMPOOL_ID_MAX) {
+                        QBUF_LIST_NEXT(ab.buf) = QBUF_LIST_FIRST(&es_list);
+                        QBUF_LIST_FIRST(&es_list) = ab.buf;
+                        umq_qbuf_free(&es_list);
+                        QBUF_LIST_INIT(&es_list);
+                    } else {
+                        QBUF_LIST_NEXT(ab.buf) = QBUF_LIST_FIRST(&wd_list);
+                        QBUF_LIST_FIRST(&wd_list) = ab.buf;
+                    }
                 }
                 uint32_t cnt = (uint32_t)w->alloced.size();
                 w->alloced.clear();
                 w->alloc_ops.clear();
-                umq_qbuf_free(&list);
+                if (QBUF_LIST_FIRST(&nd_list) != nullptr) {
+                    umq_qbuf_free(&nd_list);
+                }
+                if (QBUF_LIST_FIRST(&wd_list) != nullptr) {
+                    umq_qbuf_free(&wd_list);
+                }
                 w->task.ret = (int)cnt;
                 break;
             }
@@ -476,7 +497,7 @@ int DoInit(const std::vector<std::string> &args)
      * trigger_expand_block_num = expansion_block_count * threshold / 100.
      * Production validates [1, 100] (umq_qbuf_pool.c:1225-1228). */
     uint32_t expThreshold = 0;
-    /* tlsExpandBudget: per-thread TLS bytes cap (cfg.tls_expand_mem_budget,
+    /* tlsExpandBudget: per-thread TLS bytes cap (cfg.tls_expand_qbuf_pool_depth,
      * default 7/8 of tlsBudget when 0 — umq_qbuf_pool_expand_max). Caps
      * per-thread TLS fetch: local_total_bytes + delta > tlsExpandBudget
      * truncates delta (umq_qbuf_pool.c:1666-1669). Independent from
@@ -554,15 +575,23 @@ int DoInit(const std::vector<std::string> &args)
     cfg.data_size = umq_buf_size_small();
     cfg.mode = mode;
     cfg.size_class_count = count;
-    cfg.size_class_step_multiplier = mult;
+    /* Compute explicit_block_sizes[] from mult (power-of-2 step).
+     * block_sizes[i] = base * mult^i. E.g. base=4096 mult=16: [4K, 64K]. */
+    for (uint32_t i = 0; i < count; i++) {
+        uint64_t bs = (uint64_t)umq_buf_size_small();
+        for (uint32_t j = 0; j < i; j++) bs *= mult;
+        cfg.explicit_block_sizes[i] = (uint32_t)bs;
+    }
     cfg.disable_scale_cap = !scaleCapEnable;
-    cfg.tls_pool_mem_budget = tlsBudget;
+    /* tlsBudget/tlsExpandBudget: count-based depth caps (tls_qbuf_pool_depth/
+     * tls_expand_qbuf_pool_depth). When 0, production uses defaults. */
+    cfg.tls_qbuf_pool_depth = tlsBudget;
     cfg.expansion_size = expSlotSz;
     cfg.umq_buf_pool_max_size = poolMaxSz;
-    cfg.lazy_init_block_size_threshold = lazyThreshold;
+    (void)lazyThreshold; /* lazy SCs now controlled by per_sc_weights[sc]==0 */
     cfg.disable_malloc_escape = !escapeEnable;
     cfg.expansion_threshold = expThreshold;
-    cfg.tls_expand_mem_budget = tlsExpandBudget;
+    cfg.tls_expand_qbuf_pool_depth = tlsExpandBudget;
     if (scaleCapEnable) {
         cfg.seg_ops.register_seg_callback = stub_register_seg;
     }
@@ -1157,8 +1186,8 @@ int DoStatus(const std::vector<std::string> &args)
         }
         printf("    t%u (tid=%lu)\n", (match == 0xFFFFFFFFu ? 999 : match), (unsigned long)tls->tid);
         for (uint32_t i = 0; i < tls->sc_count; ++i) {
-            printf("      sc%u: buf=%-4lu bytes=%lu\n", i, (unsigned long)tls->sc_buf_cnt_with_data[i],
-                   (unsigned long)tls->sc_bytes_with_data[i]);
+            printf("      sc%u: buf=%-4lu cap=%lu\n", i, (unsigned long)tls->sc_buf_cnt_with_data[i],
+                   (unsigned long)tls->sc_capacity_with_data[i]);
         }
     }
     /* pool's OS memory claim — single line in status (info command shows the
