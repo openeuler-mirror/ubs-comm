@@ -356,6 +356,13 @@ Acceptor::~Acceptor()
     }
 
     if (ubSocket_async_accept_info.lock != nullptr) {
+        {
+            Locker sLock(ubSocket_async_accept_info.lock);
+            while (!ubSocket_async_accept_info.ready_queue.empty()) {
+                ubSocket_async_accept_info.ready_queue.pop();
+            }
+            ubSocket_async_accept_info.asyncTaskNum.store(0);
+        }
         LockRegistry::LOCK_OPS.destroy(ubSocket_async_accept_info.lock);
         ubSocket_async_accept_info.lock = nullptr;
     }

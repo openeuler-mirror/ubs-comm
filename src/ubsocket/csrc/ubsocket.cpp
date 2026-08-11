@@ -69,6 +69,8 @@ UBS_API int ubsocket_init(u_init_options_t *options)
         return UBS_OK;
     }
 
+    g_ubsocket_exiting = false;
+
     /* do initialization */
     /* step1: global setting */
     UBS_VLOG_DEBUG("init global setting");
@@ -234,6 +236,14 @@ void ubsocket_uninit()
     g_ubsocket_exiting = true;
     __sync_synchronize();
 
+    if (GlobalSetting::UBS_PROBE_ENABLED) {
+        Statistics::ProbeManager::GetInstance().Stop();
+    }
+
+    if (GlobalSetting::AsyncAcceptorEnabled()) {
+        ExecutorService::GetExecutorService()->Stop();
+    }
+
     if (GlobalSetting::UBS_PROF_ENABLE) {
         Profiling::Uninit();
     }
@@ -283,7 +293,18 @@ void ubsocket_uninit()
      * 此时落最后一窗口增量 + 进程累计总量，并关闭统计文件。 */
     txstat::TxStatReporter::Instance().Finalize();
 
+    if (g_zcopy_allocator != nullptr) {
+        delete g_zcopy_allocator;
+        g_zcopy_allocator = nullptr;
+    }
+
     umq::UmqBackend::UnInit();
+
+    if (g_socket_epoll_lock != nullptr) {
+        LockRegistry::RW_LOCK_OPS.destroy(g_socket_epoll_lock);
+        g_socket_epoll_lock = nullptr;
+    }
+
     GlobalSetting::UBS_INITED = false;
     return;
 }

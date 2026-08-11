@@ -235,7 +235,7 @@ Result UmqTransportPool::CreateOneTp(uint64_t main_umqh)
     }
 
     // 调用创建接口，返回tp_idx
-    uint32_t tp_idx = umq_transport_pool_resource_create(main_umqh, &tp_create_cfg);
+    uint32_t tp_idx = UmqApi::umq_transport_pool_resource_create(main_umqh, &tp_create_cfg);
     if (tp_idx == UINT32_MAX) {
         return UBS_ERROR;
     }
