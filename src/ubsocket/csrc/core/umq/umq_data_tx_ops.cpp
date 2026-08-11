@@ -206,6 +206,12 @@ int UmqTxOps::PostSend(const SocketPtr &sock, uintptr_t buf, uint32_t batch, con
             if (block == nullptr) {
                 errno = EINVAL;
                 UBS_VLOG_ERR("failed to locate brpc block for TX data %p, fd: %d\n", cur_buf->buf_data, fd_);
+                for (umq_buf_t *b = cur_wr_first; b != cur_buf; b = QBUF_LIST_NEXT(b)) {
+                    Block *prev = DataToBlock(b->buf_data);
+                    if (prev != nullptr) {
+                        prev->DecRef();
+                    }
+                }
                 return -1;
             }
             block->IncRef();
@@ -700,6 +706,7 @@ uint32_t UmqTxOps::HandleBadQBuf(const SocketPtr &sock, umq_buf_t *head_qbuf, um
         cur_qbuf = bad_qbuf;
         total_size += cur_qbuf->data_size;
         bad_qbuf = QBUF_LIST_NEXT(cur_qbuf);
+        last_qbuf = cur_qbuf;
         wr_cnt++;
     }
     wr_cnt = batch - wr_cnt;

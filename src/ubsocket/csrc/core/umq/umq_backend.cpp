@@ -321,6 +321,7 @@ Result UmqBackend::FindDevName()
 
     UmqSetting::UMQ_DEV_NAME = umqDevInfo[bondingIndex].dev_name;
     if (UmqSetting::UMQ_DEV_NAME.size() >= UMQ_DEV_NAME_SIZE) {
+        UmqApi::umq_dev_info_list_free(transMode, umqDevInfo);
         UBS_VLOG_ERR("Failed to set device name, name size: %zu\n", UmqSetting::UMQ_DEV_NAME.size());
         return UBS_ERROR;
     }
