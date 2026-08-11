@@ -152,14 +152,14 @@ ALWAYS_INLINE bool GlobalSetting::GetEnv(const std::string &name, int64_t &out) 
     // Regex mismatch: not an integer, e.g. "2min" will fail validation.
     static const std::regex num_regex("^-?[0-9]+$");
     if (!std::regex_match(envStr, num_regex)) {
-        UBS_VLOG_ERR("Invalid value for %s: %s, should be an integer.\n", name.c_str(), envStr.c_str());
+        UBS_VLOG_WARN("Invalid value for %s: %s, should be an integer.\n", name.c_str(), envStr.c_str());
         return false;
     }
     try {
         out = static_cast<int64_t>(std::stol(envStr));
         return true;
     } catch (...) {
-        UBS_VLOG_ERR("Invalid value for %s: %s, should be an integer.\n", name.c_str(), envStr.c_str());
+        UBS_VLOG_WARN("Invalid value for %s: %s, should be an integer.\n", name.c_str(), envStr.c_str());
         return false;
     }
 }
@@ -176,7 +176,7 @@ ALWAYS_INLINE bool GlobalSetting::GetEnv(const std::string &name, float &out) no
     // If regex mismatch, it is not a valid number → fail (e.g., "2.31min")
     static const std::regex float_regex("^-?[0-9]+(\\.[0-9]+)?$");
     if (!std::regex_match(envStr, float_regex)) {
-        UBS_VLOG_ERR("Invalid value for %s: %s, should be an number.\n", name.c_str(), envStr.c_str());
+        UBS_VLOG_WARN("Invalid value for %s: %s, should be an number.\n", name.c_str(), envStr.c_str());
         return false;
     }
 
@@ -184,7 +184,7 @@ ALWAYS_INLINE bool GlobalSetting::GetEnv(const std::string &name, float &out) no
         out = static_cast<int64_t>(std::stod(envStr));
         return true;
     } catch (...) {
-        UBS_VLOG_ERR("Invalid value for %s: %s, should be an number.\n", name.c_str(), envStr.c_str());
+        UBS_VLOG_WARN("Invalid value for %s: %s, should be an number.\n", name.c_str(), envStr.c_str());
         return false;
     }
 }
@@ -207,7 +207,7 @@ ALWAYS_INLINE bool GlobalSetting::GetEnvAndValidate(const std::string &name, int
     }
 
     if (!Validator::Instance().Validate(name, static_cast<int64_t>(out))) {
-        UBS_SLOG_ERR(Validator::Instance().LastErrMsg());
+        UBS_SLOG_WARN(Validator::Instance().LastErrMsg());
         return false;
     }
 
@@ -221,7 +221,7 @@ ALWAYS_INLINE bool GlobalSetting::GetEnvAndValidate(const std::string &name, flo
     }
 
     if (!Validator::Instance().Validate(name, static_cast<float>(out))) {
-        UBS_SLOG_ERR(Validator::Instance().LastErrMsg());
+        UBS_SLOG_WARN(Validator::Instance().LastErrMsg());
         return false;
     }
 
@@ -235,7 +235,7 @@ ALWAYS_INLINE bool GlobalSetting::GetEnvAndValidate(const std::string &name, std
     }
 
     if (!Validator::Instance().ValidateStrEnum(name, out)) {
-        UBS_SLOG_ERR(Validator::Instance().LastErrMsg());
+        UBS_SLOG_WARN(Validator::Instance().LastErrMsg());
         return false;
     }
 
@@ -249,7 +249,7 @@ ALWAYS_INLINE bool GlobalSetting::GetEnvAndValidateNotEmpty(const std::string &n
     }
 
     if (!Validator::Instance().ValidateStrEmpty(name, out)) {
-        UBS_SLOG_ERR(Validator::Instance().LastErrMsg());
+        UBS_SLOG_WARN(Validator::Instance().LastErrMsg());
         return false;
     }
 
