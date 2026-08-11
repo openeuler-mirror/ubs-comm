@@ -73,6 +73,14 @@ using umq_poll_api = int (*)(uint64_t umqh, umq_io_direction_t io_direction, umq
 using umq_interrupt_fd_get_api = int (*)(uint64_t umqh, umq_interrupt_option_t *option);
 using umq_get_cq_event_api = int (*)(uint64_t umqh, umq_interrupt_option_t *option);
 
+/* transport pool api */
+using umq_transport_pool_resource_create_api = uint32_t (*)(uint64_t umqh, umq_tp_resource_create_option_t *option);
+using umq_transport_pool_resource_destroy_api = int (*)(uint64_t umqh, uint32_t tp_handle_idx);
+using umq_transport_pool_resource_modify_api = int (*)(uint64_t umqh, uint32_t tp_handle_idx);
+using umq_transport_pool_eventfd_get_api = int (*)(uint64_t umqh);
+using umq_interrupt_fd_list_get_api = int (*)(uint64_t umqh, umq_interrupt_option_t *option,
+                                              umq_interrupt_fd_list_t *fd_list);
+
 class UmqApi {
 public:
     static Result Load() noexcept;
@@ -355,30 +363,30 @@ public:
         return umq_stats_trace_stop_ptr();
     }
 
-    static int umq_transport_pool_resource_create(uint64_t umqh)
+    static uint32_t umq_transport_pool_resource_create(uint64_t umqh, umq_tp_resource_create_option_t *option)
     {
-        return umq_transport_pool_resource_create(umqh);
+        return umq_transport_pool_resource_create_ptr(umqh, option);
     }
 
     static int umq_transport_pool_resource_destroy(uint64_t umqh, uint32_t tp_handle_idx)
     {
-        return ::umq_transport_pool_resource_destroy(umqh, tp_handle_idx);
+        return umq_transport_pool_resource_destroy_ptr(umqh, tp_handle_idx);
     }
 
     static int umq_transport_pool_resource_modify(uint64_t umqh, uint32_t tp_handle_idx)
     {
-        return ::umq_transport_pool_resource_modify(umqh, tp_handle_idx);
+        return umq_transport_pool_resource_modify_ptr(umqh, tp_handle_idx);
     }
 
     static int umq_transport_pool_eventfd_get(uint64_t umqh)
     {
-        return ::umq_transport_pool_eventfd_get(umqh);
+        return umq_transport_pool_eventfd_get_ptr(umqh);
     }
 
     static int umq_interrupt_fd_list_get(uint64_t umqh, umq_interrupt_option_t *option,
                                          umq_interrupt_fd_list_t *fd_list)
     {
-        return ::umq_interrupt_fd_list_get(umqh, option, fd_list);
+        return umq_interrupt_fd_list_get_ptr(umqh, option, fd_list);
     }
 
 private:
@@ -746,7 +754,7 @@ public:
         return ::umq_stats_trace_stop();
     }
 
-    static int umq_transport_pool_resource_create(uint64_t umqh, umq_tp_resource_create_option_t *option)
+    static uint32_t umq_transport_pool_resource_create(uint64_t umqh, umq_tp_resource_create_option_t *option)
     {
         return ::umq_transport_pool_resource_create(umqh, option);
     }

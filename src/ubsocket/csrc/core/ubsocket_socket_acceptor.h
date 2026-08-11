@@ -62,6 +62,11 @@ public:
     }
     ~Acceptor();
 
+    Acceptor(const Acceptor &) = delete;
+    Acceptor &operator=(const Acceptor &) = delete;
+    Acceptor(Acceptor &&) = delete;
+    Acceptor &operator=(Acceptor &&) = delete;
+
     int Listen(int backlog);
     int Accept(const SocketPtr &sock, struct sockaddr *address, socklen_t *address_len);
 
