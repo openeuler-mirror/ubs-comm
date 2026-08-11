@@ -41,7 +41,7 @@ int Acceptor::AcceptSync(const SocketPtr &sock, struct sockaddr *address, sockle
         return fd;
     }
 
-    if (address != nullptr) {
+    if (address != nullptr && address_len != nullptr) {
         *address = addr_tmp;
         *address_len = len_tmp;
     }

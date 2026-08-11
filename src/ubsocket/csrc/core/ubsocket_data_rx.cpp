@@ -148,7 +148,8 @@ ssize_t DataRxOps::RxDataSet(void *buf, uint32_t size)
             errno = EINTR;
             return UBS_ERROR;
         }
-        if (ArraySet<Socket>::GetInstance().GetItem(fd_)->State() == SOCK_STAT_CLOSE) {
+        auto trace_sock = ArraySet<Socket>::GetInstance().GetItem(fd_);
+        if (trace_sock != nullptr && trace_sock->State() == SOCK_STAT_CLOSE) {
             return 0;
         }
 
