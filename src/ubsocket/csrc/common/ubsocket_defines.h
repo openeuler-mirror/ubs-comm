@@ -156,6 +156,11 @@ constexpr uint32_t NEGOTIATE_TIMEOUT_MS = 10;
 constexpr uint32_t FLUSH_SOCKET_MSG_BUFFER_LEN = 1024;
 constexpr uint32_t FLUSH_TIMEOUT_MS = 200;
 constexpr uint32_t CONTROL_PLANE_TIMEOUT_MS = 200000;
+// 析构路径 flush 超时: 覆盖硬件 RNR 重试周期 (rnr_retry=6, err_timeout=2s => 12s) + 3s 余量
+constexpr uint32_t UMQ_DESTROY_FLUSH_TIMEOUT_MS = 15000;
+// umq_destroy 重试: jetty 仍 BUSY 时 (in-flight WR 未完成) 间隔重试
+constexpr int UMQ_DESTROY_MAX_RETRIES = 3;
+constexpr int UMQ_DESTROY_RETRY_INTERVAL_US = 500000;
 constexpr uint64_t UMQ_MEM_MIN_EXPAND_SIZE_MB = 64;
 constexpr uint32_t UBS_RX_PORT_NUM = 4;
 

@@ -191,6 +191,28 @@ enum ProfilingTPId : uint32_t {
     UBS_NATIVE_FINALIZE_DONE_ALLOC,
     UBS_NATIVE_FINALIZE_DONE_POST,
 
+    /* =========================================================================
+     * DIAG tracepoints: gen-check overhead breakdown (added to localise the
+     * +5us P99 regression in CORE_WRITE_DO_TX_POLL observed when gen-check
+     * feature was merged).
+     *   SWEEP_FOR_SOCK     - full SweepExpiredForSocket wall-time (4 calls/
+     *                        socket per poller tick). The "tax" we pay even
+     *                        when the feature is off.
+     *   SWEEP_FASTPATH     - time spent in the fast-path branch only (feature
+     *                        off OR zero-deadline counters). Should be ~30ns.
+     *   SWEEP_FULL         - time spent in the full sweep branch (mutex lock
+     *                        + container iteration). Non-zero only when
+     *                        effective_timeout != 0.
+     *   PINNED_SEAL_ONLY   - SealOnly wall-time incl. create_ns timestamp +
+     *                        PinnedEntry construction. Hot path on every READ.
+     *   READ_GEN_FETCH_ADD - g_read_gen.fetch_add(1) in TrySenderPost. */
+    UBS_NATIVE_SWEEP_FOR_SOCK,
+    UBS_NATIVE_SWEEP_FASTPATH,
+    UBS_NATIVE_SWEEP_FULL,
+    UBS_NATIVE_PINNED_SEAL_ONLY,
+    UBS_NATIVE_READ_GEN_FETCH_ADD,
+    UBS_NATIVE_RETRY_READS_FOR_SOCK,
+
     // count the number of ProfilingTPId
     UBSOCKET_PROF_COUNT,
 };

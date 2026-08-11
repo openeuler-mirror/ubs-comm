@@ -64,8 +64,12 @@ Result UmqBackend::Init() noexcept
     umq_config.flow_control.min_reserved_credit = UmqSetting::UMQ_FC_MIN_CREDIT;
     umq_config.buf_pool_cfg.small_block_size = UmqSetting::UMQ_POOL_BASE_BLOCK_SIZE;
     umq_config.buf_pool_cfg.size_class_count = UmqSetting::UMQ_SIZE_CLASS_COUNT;
-    umq_config.buf_pool_cfg.size_class_step_multiplier = UmqSetting::UMQ_SIZE_CLASS_STEP_MULTIPLIER;
-    umq_config.buf_pool_cfg.lazy_init_block_size_threshold = UmqSetting::UMQ_LAZY_INIT_BLOCK_SIZE_THRESHOLD;
+    memcpy(umq_config.buf_pool_cfg.explicit_block_sizes,
+           UmqSetting::UMQ_EXPLICIT_BLOCK_SIZES,
+           sizeof(uint32_t) * UmqSetting::UMQ_SIZE_CLASS_COUNT);
+    memcpy(umq_config.buf_pool_cfg.per_sc_weights,
+           UmqSetting::UMQ_PER_SC_WEIGHTS,
+           sizeof(uint32_t) * UmqSetting::UMQ_SIZE_CLASS_COUNT);
     umq_config.trans_info[0].dev_info.assign_mode = UMQ_DEV_ASSIGN_MODE_DUMMY;
     umq_config.trans_info[0].trans_mode = UmqSetting::UMQ_TRANS_MODE;
     umq_config.buf_pool_cfg.umq_mem_pool_init_size = UmqSetting::UMQ_MEM_POOL_INIT_SIZE_MB * IO_SIZE_MB;

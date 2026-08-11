@@ -15,12 +15,12 @@
 #include "common/ubsocket_global_setting.h"
 #include "include/ubsocket_def.h"
 #include "under_api/dl_umq_api.h"
+#include "umq/umq_types.h"
 
 namespace ock {
 namespace ubs {
 namespace umq {
 
-constexpr uint32_t UMQ_SIZE_CLASS_MAX = 16;
 
 class UmqSetting {
 public:
@@ -46,7 +46,6 @@ public:
     static std::string UMQ_DEV_IP;
     static std::string UMQ_DEV_NAME;
     static uint32_t UMQ_EID_INDEX;
-    static std::string UMQ_DEV_SRC_EID_STR;
     static umq_eid_t UMQ_LOCAL_EID;
     static uint16_t UMQ_FC_DEFAULT_CREDIT;
     static uint16_t UMQ_FC_MAX_CREDIT;
@@ -62,9 +61,8 @@ public:
     static umq_buf_block_size_t IO_BLOCK_TYPE;
     static umq_buf_block_size_t UMQ_POOL_BASE_BLOCK_SIZE;
     static uint32_t UMQ_SIZE_CLASS_COUNT;
-    static uint32_t UMQ_SIZE_CLASS_STEP_MULTIPLIER;
-    static uint64_t UMQ_LAZY_INIT_BLOCK_SIZE_THRESHOLD;
-    static umq_trans_mode_t IO_TRANS_MODE;
+    static uint32_t UMQ_EXPLICIT_BLOCK_SIZES[UMQ_SIZE_CLASS_MAX]; // [0..count-1] ascending block sizes, e.g. {4096, 32768, 131072}
+    static uint32_t UMQ_PER_SC_WEIGHTS[UMQ_SIZE_CLASS_MAX];         // [0..count-1] allocation weight, e.g. {2,1,1}
     static umq_trans_mode_t UMQ_TRANS_MODE;
     static int UMQ_PROCESS_SOCKET_ID;
     static std::vector<uint32_t> UMQ_ALL_SOCKET_IDS;
@@ -80,7 +78,6 @@ public:
     static pool_type_t UMQ_TP_TYPE;
     static uint32_t UMQ_TP_POOL_SIZE;
 
-    static uint32_t UMQ_MAX_O3_GAP;
     static uint64_t UMQ_O3_TIMEOUT_MS;
 
     static constexpr size_t UMQ_SOCKET_SEQ_NUM_BIT_WIDTH = 24;
@@ -100,7 +97,6 @@ private:
     static umq_buf_block_size_t DefaultBlockTypeCheck() noexcept;
     static umq_buf_block_size_t BlockTypeFromStr(const std::string &typeStr) noexcept;
     static umq_tiny_buf_block_size_t TinyBlockSizeFromStr(const std::string &typeStr) noexcept;
-    static umq_trans_mode_t TransModeFromStr(const std::string &typeStr) noexcept;
     static dev_schedule_policy SchedulePolicyFromStr(const std::string &policyStr) noexcept;
 
     friend class UmqBackend;

@@ -41,8 +41,6 @@ namespace umq {
 #define ENV_UMQ_TP_POOL_SIZE "UBSOCKET_JETTY_POOL_SIZE"
 #define ENV_UMQ_O3_TIMEOUT_MS "UBSOCKET_O3_TIMEOUT_MS"
 #define ENV_UMQ_SIZE_CLASS_COUNT "UBSOCKET_SIZE_CLASS_COUNT"
-#define ENV_UMQ_SIZE_CLASS_STEP_MULTIPLIER "UBSOCKET_SIZE_CLASS_STEP_MULTIPLIER"
-#define ENV_UMQ_LAZY_INIT_BLOCK_SIZE_THRESHOLD "UBSOCKET_LAZY_INIT_BLOCK_SIZE_THRESHOLD"
 
 #define DEFAULT_DEV_SCHEDULE_POLICY "affinity_priority"
 #define ROUND_ROBIN_DEV_SCHEDULE_POLICY "rr"
@@ -51,9 +49,10 @@ namespace umq {
 
 umq_buf_block_size_t UmqSetting::IO_BLOCK_TYPE = BLOCK_SIZE_4K;
 umq_buf_block_size_t UmqSetting::UMQ_POOL_BASE_BLOCK_SIZE = BLOCK_SIZE_4K;
-uint32_t UmqSetting::UMQ_SIZE_CLASS_COUNT = 3;
-uint32_t UmqSetting::UMQ_SIZE_CLASS_STEP_MULTIPLIER = 16;
-uint64_t UmqSetting::UMQ_LAZY_INIT_BLOCK_SIZE_THRESHOLD = 1048576;
+uint32_t UmqSetting::UMQ_SIZE_CLASS_COUNT = 2;
+
+uint32_t UmqSetting::UMQ_EXPLICIT_BLOCK_SIZES[UMQ_SIZE_CLASS_MAX] = {4096, 65536}; // 4K, 64K
+uint32_t UmqSetting::UMQ_PER_SC_WEIGHTS[UMQ_SIZE_CLASS_MAX] = {2, 1}; // 4K gets 2x share to avoid expansion
 uint16_t UmqSetting::UMQ_FC_DEFAULT_CREDIT = 16L;
 uint16_t UmqSetting::UMQ_FC_MAX_CREDIT = 256L;
 uint16_t UmqSetting::UMQ_FC_MIN_CREDIT = 2;
@@ -70,7 +69,6 @@ uint32_t UmqSetting::UMQ_POST_BATCH_MAX = 256UL;
 uint32_t UmqSetting::UMQ_EID_INDEX = 0;
 std::string UmqSetting::UMQ_DEV_NAME = "";
 std::string UmqSetting::UMQ_DEV_IP = "";
-std::string UmqSetting::UMQ_DEV_SRC_EID_STR = "";
 umq_eid_t UmqSetting::UMQ_LOCAL_EID = {};
 std::string UmqSetting::UMQ_DEV_SCHEDULE_POLICY_NAME = DEFAULT_DEV_SCHEDULE_POLICY;
 dev_schedule_policy UmqSetting::UMQ_DEV_SCHEDULE_POLICY = CPU_AFFINITY_PRIORITY;
@@ -103,9 +101,7 @@ void UmqSetting::AddRules() noexcept
                                 {ENV_UMQ_O3_TIMEOUT_MS, false, 2, std::numeric_limits<int64_t>::max()},
                                 {ENV_UMQ_UBF_POOL_DEPTH, false, 1, std::numeric_limits<int64_t>::max()},
                                 {ENV_UMQ_BUF_POOL_DEPTH, false, 1, 15360},
-                                {ENV_UMQ_SIZE_CLASS_STEP_MULTIPLIER, false, 2, 1024},
-                                {ENV_UMQ_SIZE_CLASS_COUNT, false, 1, UMQ_SIZE_CLASS_MAX},
-                                {ENV_UMQ_LAZY_INIT_BLOCK_SIZE_THRESHOLD, false, 0, std::numeric_limits<int64_t>::max()}};
+                                {ENV_UMQ_SIZE_CLASS_COUNT, false, 1, UMQ_SIZE_CLASS_MAX}};
 
     /* str enum rules: name, required, enum */
     StrEnumRule rules_str_enum[] = {{ENV_UMQ_BLOCK_TYPE, false, "default|large"},
@@ -149,22 +145,12 @@ Result UmqSetting::LoadEnv() noexcept
         UMQ_FC_MIN_CREDIT = static_cast<uint16_t>(int64EnvValue);
     }
 
-    if (GS::GetEnvAndValidate(ENV_UMQ_SIZE_CLASS_STEP_MULTIPLIER, int64EnvValue)) {
-        uint32_t val = static_cast<uint32_t>(int64EnvValue);
-        if ((val & (val - 1)) == 0 && val >= 2) {
-            UMQ_SIZE_CLASS_STEP_MULTIPLIER = val;
-        }
-    }
-
     if (GS::GetEnvAndValidate(ENV_UMQ_SIZE_CLASS_COUNT, int64EnvValue)) {
         uint32_t val = static_cast<uint32_t>(int64EnvValue);
         if (val >= 1 && val <= UMQ_SIZE_CLASS_MAX) {
             UMQ_SIZE_CLASS_COUNT = val;
         }
-    }
 
-    if (GS::GetEnvAndValidate(ENV_UMQ_LAZY_INIT_BLOCK_SIZE_THRESHOLD, int64EnvValue)) {
-        UMQ_LAZY_INIT_BLOCK_SIZE_THRESHOLD = static_cast<uint64_t>(int64EnvValue);
     }
 
     if (GS::GetEnvAndValidate(ENV_UMQ_MEM_POOL_INIT_SIZE, int64EnvValue)) {
@@ -318,10 +304,9 @@ Result UmqSetting::Init() noexcept
         return result;
     }
 
-    UBS_VLOG_INFO("IO_BLOCK_TYPE=%u, POOL_BASE=%u, SIZE_CLASS_STEP_MULTIPLIER=%u, SIZE_CLASS_COUNT=%u, LAZY_INIT_THRESHOLD=%llu",
+    UBS_VLOG_INFO("IO_BLOCK_TYPE=%u, POOL_BASE=%u, SIZE_CLASS_COUNT=%u",
                   static_cast<uint32_t>(IO_BLOCK_TYPE), static_cast<uint32_t>(UMQ_POOL_BASE_BLOCK_SIZE),
-                  UMQ_SIZE_CLASS_STEP_MULTIPLIER, GetSizeClassCount(),
-                  (unsigned long long)UMQ_LAZY_INIT_BLOCK_SIZE_THRESHOLD);
+                  GetSizeClassCount());
 
     return result;
 }
@@ -359,15 +344,10 @@ uint32_t UmqSetting::GetSizeClassCount() noexcept
 
 uint32_t UmqSetting::GetIOBufSizeByClass(uint32_t sc) noexcept
 {
-    uint64_t base = BlockSizeToBytes(UMQ_POOL_BASE_BLOCK_SIZE);
-    uint32_t mult = UMQ_SIZE_CLASS_STEP_MULTIPLIER;
-    uint32_t mult_pow = 0;
-    while ((1U << mult_pow) < mult)
-        mult_pow++;
-    uint64_t block_size = base << (sc * mult_pow);
-    if (block_size > SIZE_1M)
-        block_size = SIZE_1M;
-    return static_cast<uint32_t>(block_size - IOBUF_DIFF);
+    if (sc < UMQ_SIZE_CLASS_COUNT) {
+        return UMQ_EXPLICIT_BLOCK_SIZES[sc] - IOBUF_DIFF;
+    }
+    return UMQ_EXPLICIT_BLOCK_SIZES[UMQ_SIZE_CLASS_COUNT - 1] - IOBUF_DIFF;
 }
 
 uint32_t UmqSetting::GetIOBufSize() noexcept
@@ -377,16 +357,12 @@ uint32_t UmqSetting::GetIOBufSize() noexcept
 
 uint32_t UmqSetting::GetSizeClassByDataSize(uint32_t data_size) noexcept
 {
-    uint64_t base = BlockSizeToBytes(UMQ_POOL_BASE_BLOCK_SIZE);
-    uint32_t mult = UMQ_SIZE_CLASS_STEP_MULTIPLIER;
-    uint32_t count = GetSizeClassCount();
-    uint64_t block_size = base;
-    for (uint32_t sc = 0; sc < count; sc++) {
-        if (data_size <= block_size - IOBUF_DIFF)
+    for (uint32_t sc = 0; sc < UMQ_SIZE_CLASS_COUNT; sc++) {
+        if (data_size <= UMQ_EXPLICIT_BLOCK_SIZES[sc] - IOBUF_DIFF) {
             return sc;
-        block_size *= mult;
+        }
     }
-    return count - 1;
+    return UMQ_SIZE_CLASS_COUNT - 1;
 }
 
 void UmqSetting::GetRXBufCountsByClass(uint32_t total, uint32_t *counts, uint32_t count_size) noexcept
@@ -434,9 +410,6 @@ uint64_t UmqSetting::FloorMask() noexcept
 
 umq_buf_block_size_t UmqSetting::DefaultBlockTypeCheck() noexcept
 {
-    if (UMQ_UB_TRANS_MODE == ub_trans_mode::RM_CTP || UMQ_UB_TRANS_MODE == ub_trans_mode::RC_CTP) {
-        return BLOCK_SIZE_4K;
-    }
     return BLOCK_SIZE_4K;
 }
 
@@ -464,10 +437,6 @@ umq_tiny_buf_block_size_t UmqSetting::TinyBlockSizeFromStr(const std::string &ty
     return TINY_BLOCK_SIZE_1K;
 }
 
-umq_trans_mode_t UmqSetting::TransModeFromStr(const std::string &typeStr) noexcept
-{
-    return UMQ_TRANS_MODE_IB_PLUS;
-}
 
 dev_schedule_policy UmqSetting::SchedulePolicyFromStr(const std::string &typeStr) noexcept
 {

@@ -508,6 +508,9 @@ Result UmqAcceptorOps::AcceptNegotiate(SocketPtr socketPtr)
     // 5. 存储版本信息
     umqSocket->SetNegotiatedVersion(negotiated_version);
     umqSocket->SetPeerVersion(peer_version);
+    /* design §4.2: store peer RPC timeout for receiver ctx deadline and sender
+     * pinned deadline (effective_timeout = local!=0 ? local : peer). */
+    umqSocket->SetPeerRpcTimeoutMs(req.rpc_timeout_ms);
 
     // 在选择裸设备通信时，不需要再选路
     if (GlobalSetting::LINK_SELECTION_POLICY == LinkSelectionPolicy::RAW_DEVICE) {

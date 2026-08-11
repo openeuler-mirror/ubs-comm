@@ -179,3 +179,65 @@ TEST_F(GlobalSettingTest, GetEnv_String_EmptyValue)
     EXPECT_TRUE(out.empty());
     unsetenv("TEST_UBS_STR_EMPTY");
 }
+
+// ==================== Gen Check / Timeout Settings (design §6) ====================
+
+// --- Default values ---
+
+TEST_F(GlobalSettingTest, Defaults_ReadGenCheckEnabled)
+{
+    /* design §6: feature flag defaults to false (gradual rollout) */
+    EXPECT_FALSE(GlobalSetting::UBS_READ_GEN_CHECK_ENABLED);
+}
+
+TEST_F(GlobalSettingTest, Defaults_BigPinTimeoutMarginMs)
+{
+    /* design §6: 1000ms margin so brpc times out before ubsocket releases */
+    EXPECT_EQ(GlobalSetting::UBS_BIG_PIN_TIMEOUT_MARGIN_MS, 1000u);
+}
+
+TEST_F(GlobalSettingTest, Defaults_GraceMs)
+{
+    /* design §4.3: 100ms grace for two-stage release */
+    EXPECT_EQ(GlobalSetting::UBS_GRACE_MS, 100u);
+}
+
+// --- ENV loading ---
+
+TEST_F(GlobalSettingTest, Env_ReadGenCheckEnabled_True)
+{
+    setenv("UBS_READ_GEN_CHECK_ENABLED", "true", 1);
+    GlobalSetting::LoadEnv();
+    EXPECT_TRUE(GlobalSetting::UBS_READ_GEN_CHECK_ENABLED);
+    /* reset to default for other tests */
+    GlobalSetting::UBS_READ_GEN_CHECK_ENABLED = false;
+    unsetenv("UBS_READ_GEN_CHECK_ENABLED");
+}
+
+TEST_F(GlobalSettingTest, Env_ReadGenCheckEnabled_False)
+{
+    setenv("UBS_READ_GEN_CHECK_ENABLED", "false", 1);
+    GlobalSetting::LoadEnv();
+    EXPECT_FALSE(GlobalSetting::UBS_READ_GEN_CHECK_ENABLED);
+    unsetenv("UBS_READ_GEN_CHECK_ENABLED");
+}
+
+TEST_F(GlobalSettingTest, Env_BigPinTimeoutMarginMs)
+{
+    setenv("UBS_BIG_PIN_TIMEOUT_MARGIN_MS", "2500", 1);
+    GlobalSetting::LoadEnv();
+    EXPECT_EQ(GlobalSetting::UBS_BIG_PIN_TIMEOUT_MARGIN_MS, 2500u);
+    /* reset to default */
+    GlobalSetting::UBS_BIG_PIN_TIMEOUT_MARGIN_MS = 1000;
+    unsetenv("UBS_BIG_PIN_TIMEOUT_MARGIN_MS");
+}
+
+TEST_F(GlobalSettingTest, Env_GraceMs)
+{
+    setenv("UBS_GRACE_MS", "200", 1);
+    GlobalSetting::LoadEnv();
+    EXPECT_EQ(GlobalSetting::UBS_GRACE_MS, 200u);
+    /* reset to default */
+    GlobalSetting::UBS_GRACE_MS = 100;
+    unsetenv("UBS_GRACE_MS");
+}

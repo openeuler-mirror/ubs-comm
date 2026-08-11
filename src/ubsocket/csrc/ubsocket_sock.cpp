@@ -285,6 +285,19 @@ UBS_API int UB_API_WRAP(setsockopt)(int fd, int level, int optname, const void *
         return LibcApi::setsockopt(fd, level, optname, optval, optlen);
     }
 
+    /* design §4.2: intercept SOL_UB level options (e.g. UBS_OPT_RPC_TIMEOUT_MS)
+     * and route them to the SocketBase::SetSockOpt handler. Lower levels fall
+     * through to the libc setsockopt. */
+    if (level >= static_cast<int>(UbsocketLevel::SOL_UB)) {
+        SocketPtr sock = ArraySet<Socket>::GetInstance().GetItem(fd);
+        auto sockBase = RefConvert<Socket, SocketBase>(sock);
+        if (sockBase == nullptr) {
+            errno = ENOTSOCK;
+            return -1;
+        }
+        return sockBase->SetSockOpt(fd, level, optname, optval, optlen);
+    }
+
     return LibcApi::setsockopt(fd, level, optname, optval, optlen);
 }
 

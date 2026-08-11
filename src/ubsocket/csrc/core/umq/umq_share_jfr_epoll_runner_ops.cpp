@@ -337,29 +337,73 @@ void UmqShareJfrEpollRunnerOps::RunUnifiedActiveLoop(uint64_t main_umq)
         return;
     }
 
-    /* Bounded spin: drain RX+TX for a limited number of rounds, then
-     * return to DrainReadyEvents so other fds (sub-umq RX, TX_WAKE)
-     * can be served. Without the cap, continuous TX inflight would
-     * spin forever and starve sub-umq RX events → RPC deadlock.
-     * Early-break: if neither RX nor TX makes progress for 2 consecutive
-     * rounds, return promptly to reduce epoll_wait re-entry latency. */
+    /* Three-state active loop (design §3.3):
+     *   ACTIVE  : bounded spin (64 rounds, 2 idle exit) — same as original
+     *   BACKOFF : exponential usleep (10us→200us) when idle but inflight
+     *   DEEP_IDLE: exit to epoll_wait with sleeping_=true + recheck
+     * The ACTIVE phase is identical to the original code, preserving
+     * high-QPS behavior (spin 64 rounds, yield to other events). The
+     * BACKOFF phase only triggers on idle exit when inflight WRs are
+     * pending, catching CQEs that arrive ~10-50us after post without
+     * waiting for the 0~1ms timer. The sleeping_ protocol (design §4.3)
+     * lets NotifyPosted's eventfd wake us from epoll_wait with us-level
+     * latency when a post happens during DEEP_IDLE. */
     constexpr uint32_t MAX_ACTIVE_ROUNDS = 64;
     constexpr uint32_t MAX_IDLE_ROUNDS = 2;
-    uint32_t rounds = 0;
-    uint32_t idleRounds = 0;
+    constexpr uint32_t BACKOFF_MIN_US = 10;
+    const uint32_t BACKOFF_MAX_US = GlobalSetting::UBS_TX_POLLER_BACKOFF_MAX_US;
+    uint32_t backoffUs = BACKOFF_MIN_US;
     const bool activeYield = GlobalSetting::UBS_TX_POLLER_ACTIVE_YIELD;
 
-    for (; rounds < MAX_ACTIVE_ROUNDS; ++rounds) {
-        bool progress = RxPollQuantum(main_umq);
-        progress = TxCqePoller::Instance().TxSweepOnce(true) || progress;
-        if (progress) {
-            idleRounds = 0;
-        } else if (++idleRounds >= MAX_IDLE_ROUNDS) {
+    for (;;) {
+        /* ACTIVE: bounded spin — same structure as original. Exits on
+         * 2 idle rounds or MAX_ACTIVE_ROUNDS cap. */
+        uint32_t idleRounds = 0;
+        bool idleExit = false;
+        for (uint32_t round = 0; round < MAX_ACTIVE_ROUNDS; ++round) {
+            bool progress = RxPollQuantum(main_umq);
+            progress = TxCqePoller::Instance().TxSweepOnce(true) || progress;
+            if (progress) {
+                idleRounds = 0;
+                backoffUs = BACKOFF_MIN_US;
+            } else if (++idleRounds >= MAX_IDLE_ROUNDS) {
+                idleExit = true;
+                break;
+            }
+            if (activeYield) {
+                PollerYield();
+            }
+        }
+
+        /* If we hit the cap (not idle exit), return to let other events
+         * run. The next event re-enters this loop. */
+        if (!idleExit) {
+            return;
+        }
+
+        /* Idle exit: if no inflight WRs, enter DEEP_IDLE. */
+        if (!TxCqePoller::Instance().AnyTxInflight()) {
             break;
         }
-        if (activeYield) {
-            PollerYield();
+
+        /* Inflight WRs pending but no CQE yet: BACKOFF to wait for
+         * hardware completion (~10-50us). Catches CQEs without the
+         * 0~1ms timer phase latency. */
+        if (backoffUs >= BACKOFF_MAX_US) {
+            break; /* backoff exhausted → DEEP_IDLE */
         }
+        usleep(backoffUs);
+        backoffUs <<= 1;
+    }
+
+    /* DEEP_IDLE: set sleeping_ + recheck (design §4.3).
+     * Recheck AnyTxInflight after store-release to close the lost-wakeup
+     * window: if a post raced between our last sweep and sleeping_=true,
+     * the recheck sees inflight and clears sleeping_ so NotifyPosted
+     * doesn't need to write eventfd. */
+    TxCqePoller::Instance().SetSleeping(true, std::memory_order_release);
+    if (TxCqePoller::Instance().AnyTxInflight()) {
+        TxCqePoller::Instance().SetSleeping(false, std::memory_order_release);
     }
 }
 
@@ -392,44 +436,59 @@ void UmqShareJfrEpollRunnerOps::RunUnifiedActiveLoop()
         return;
     }
 
-    /* Bounded spin: drain TX for a limited number of rounds, then return
-     * to DrainReadyEvents so SHARE_JFR / sub-umq RX events can be served.
-     * The DEEP_IDLE/sleeping_ protocol (Issue 04) is preserved: when the
-     * cap is reached while still inflight, return without sleeping so the
-     * 1ms timer re-enters this loop. Early-break: 2 idle rounds → exit. */
+    /* Three-state active loop (design §3.3), tx-only variant. Same
+     * ACTIVE→BACKOFF→DEEP_IDLE structure as RunUnifiedActiveLoop(main_umq)
+     * but without RxPollQuantum. PollMainUmqRxAll is called during
+     * BACKOFF to catch CQEs that missed the SHARE_JFR interrupt. */
     constexpr uint32_t MAX_ACTIVE_ROUNDS = 64;
     constexpr uint32_t MAX_IDLE_ROUNDS = 2;
-    uint32_t idleRounds = 0;
-    uint32_t activeRounds = 0;
+    constexpr uint32_t BACKOFF_MIN_US = 10;
+    const uint32_t BACKOFF_MAX_US = GlobalSetting::UBS_TX_POLLER_BACKOFF_MAX_US;
+    uint32_t backoffUs = BACKOFF_MIN_US;
     const bool activeYield = GlobalSetting::UBS_TX_POLLER_ACTIVE_YIELD;
 
     for (;;) {
-        if (++activeRounds > MAX_ACTIVE_ROUNDS) {
-            break; /* cap reached: yield to DrainReadyEvents */
-        }
-        bool progress = TxCqePoller::Instance().TxSweepOnce(false);
-        if (progress) {
-            idleRounds = 0;
+        uint32_t idleRounds = 0;
+        bool idleExit = false;
+        for (uint32_t round = 0; round < MAX_ACTIVE_ROUNDS; ++round) {
+            bool progress = TxCqePoller::Instance().TxSweepOnce(false);
+            if (progress) {
+                idleRounds = 0;
+                backoffUs = BACKOFF_MIN_US;
+            } else if (++idleRounds >= MAX_IDLE_ROUNDS) {
+                idleExit = true;
+                break;
+            }
             if (activeYield) {
                 PollerYield();
             }
-            continue;
         }
-        if (++idleRounds >= MAX_IDLE_ROUNDS) {
-            /* TX idle: poll RX to catch CQEs that missed the SHARE_JFR
-             * interrupt, then exit. Only polled at the idle threshold,
-             * not every round, so the TX-busy fast path pays no RX poll. */
-            if (PollMainUmqRxAll()) {
-                idleRounds = 0;
-                continue;
-            }
-            break; /* early-break: no TX/RX progress */
+
+        if (!idleExit) {
+            return;
         }
-        if (activeYield) {
-            PollerYield();
+
+        if (!TxCqePoller::Instance().AnyTxInflight()) {
+            break;
         }
-        continue;
+
+        if (backoffUs >= BACKOFF_MAX_US) {
+            break;
+        }
+        usleep(backoffUs);
+        backoffUs <<= 1;
+        /* Poll RX during backoff to catch CQEs that missed the
+         * SHARE_JFR interrupt (ack-rearm race in POOL mode). */
+        PollMainUmqRxAll();
     }
+
+    /* DEEP_IDLE: set sleeping_ + recheck (design §4.3). */
+    TxCqePoller::Instance().SetSleeping(true, std::memory_order_release);
+    if (TxCqePoller::Instance().AnyTxInflight()) {
+        TxCqePoller::Instance().SetSleeping(false, std::memory_order_release);
+    }
+    /* Final RX poll before sleeping to catch stragglers. */
+    PollMainUmqRxAll();
 }
 
 void UmqShareJfrEpollRunnerOps::SiftSocketEventsWithUmqBuffers(umq_buf_t **buf, int count,

@@ -118,6 +118,7 @@ include_directories(
         ${UBSOCKET_BASE_DIR}/csrc
         ${CMAKE_CURRENT_BINARY_DIR}/csrc/common   # generated ubsocket_version_defs.h
         ${UBSOCKET_BASE_DIR}/../hcom
+        ${UBSOCKET_BASE_DIR}/../hcom/umq/include
         ${UBSOCKET_BASE_DIR}/../hcom/umq/include/umq
         ${UBSOCKET_BASE_DIR}/csrc/core/umq
 )

@@ -486,8 +486,9 @@ TEST_F(TxUnifiedPollerTest, RunUnifiedActiveLoop_LostWakeupRecheck_SleepingStays
     ops.RunUnifiedActiveLoop(TEST_UMQ_HANDLE);
 
     GlobalMockObject::verify();
-    // SHARE_JFR path does not set sleeping_ (no DEEP_IDLE state machine)
-    EXPECT_FALSE(poller.IsSleeping());
+    // SHARE_JFR + no inflight → DEEP_IDLE sets sleeping_=true (design §4.3)
+    EXPECT_TRUE(poller.IsSleeping());
+    poller.SetSleeping(false, std::memory_order_relaxed);
     GlobalSetting::UBS_TX_POLLER_ACTIVE_YIELD = true;
 }
 
@@ -559,8 +560,9 @@ TEST_F(TxUnifiedPollerTest, RunUnifiedActiveLoop_DeepIdle_SleepingStaysTrue)
     ops.RunUnifiedActiveLoop(TEST_UMQ_HANDLE);
 
     GlobalMockObject::verify();
-    // SHARE_JFR path does not set sleeping_
-    EXPECT_FALSE(poller.IsSleeping());
+    // SHARE_JFR + no inflight → DEEP_IDLE sets sleeping_=true (design §4.3)
+    EXPECT_TRUE(poller.IsSleeping());
+    poller.SetSleeping(false, std::memory_order_relaxed);
     GlobalSetting::UBS_TX_POLLER_ACTIVE_YIELD = true;
 }
 

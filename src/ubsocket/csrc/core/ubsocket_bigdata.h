@@ -93,6 +93,31 @@ public:
     static void RetryPendingReadsForSocket(const SocketPtr &sock);
 
     /*
+     * design §4.3: two-stage timeout release for expired pinned entries.
+     * Called from the TX poller sweep cycle. Stage 1: clear headroom gen.
+     * Stage 2: after grace period, DecRef blocks and erase.
+     */
+    static void SweepExpiredForSocket(const SocketPtr &sock);
+
+    /*
+     * design §9 (A8): monitoring counters for gen check / timeout release.
+     * Returns the four counters by out-params; any nullptr is skipped.
+     *   pin_timeout     — sender stage-1 triggers (pinned entry deadline hit)
+     *   gen_mismatch    — receiver stale READ discards (gen check failed)
+     *   gen_fallback    — offers degraded to read_gen=0 (sliced/no-timeout/off)
+     *   rx_ctx_timeout  — receiver ctx timeout reclaims (pending or active)
+     */
+    struct GenCheckStats {
+        uint64_t pin_timeout{0};       /* big_pin_timeout_count */
+        uint64_t gen_mismatch{0};      /* read_gen_mismatch_count */
+        uint64_t gen_fallback{0};      /* read_gen_fallback_count (numerator) */
+        uint64_t rx_ctx_timeout{0};    /* big_rx_ctx_timeout_count */
+        uint64_t offer_total{0};       /* total offers sealed (fallback denominator) */
+        uint64_t pin_alive_max_ms{0};  /* big_pin_alive_max_ms */
+    };
+    static GenCheckStats GetGenCheckStats();
+
+    /*
      * Release state owned by one local UMQ generation after destroying its
      * handle has stopped further completions.
      */

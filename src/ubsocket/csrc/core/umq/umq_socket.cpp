@@ -43,7 +43,8 @@ void UmqSocket::UnInitialize() noexcept
     }
     // FC TX 事件的 DelEpollEvent 由 UnbindAndFlushRemoteUmq 内部统一处理，
     // 覆盖所有 3 个调用点 (UnInitialize / DoUbAcceptRetry / DoUbConnectRetry)
-    UnbindAndFlushRemoteUmq(this);
+    // 析构路径使用更长的 flush 超时，覆盖 RNR 重试周期 (rnr_retry=6, err_timeout=2s => 12s)
+    UnbindAndFlushRemoteUmq(this, UMQ_DESTROY_FLUSH_TIMEOUT_MS);
     DestroyLocalUmq();
 
     rxQueue.reset();
@@ -292,7 +293,7 @@ Result UmqSocket::UpdateRxQueueAvailNum()
     return 0;
 }
 
-void UmqSocket::UnbindAndFlushRemoteUmq(Socket *sock)
+void UmqSocket::UnbindAndFlushRemoteUmq(Socket *sock, uint32_t flush_timeout_ms)
 {
     if (!umq_is_bind_remote_) {
         return;
@@ -321,9 +322,9 @@ void UmqSocket::UnbindAndFlushRemoteUmq(Socket *sock)
                      static_cast<unsigned long long>(umq_handle_), ret);
     }
     umq_is_bind_remote_ = false;
-    tx_.GetTxOps()->FlushTx(sock);
+    tx_.GetTxOps()->FlushTx(sock, flush_timeout_ms);
 
-    GlobalSetting::UBS_ENABLE_SHARE_JFR ? FlushRxQueue() : rx_.GetRxOps()->FlushRx(sock);
+    GlobalSetting::UBS_ENABLE_SHARE_JFR ? FlushRxQueue() : rx_.GetRxOps()->FlushRx(sock, flush_timeout_ms);
 }
 
 void UmqSocket::DestroyLocalUmq()
@@ -335,10 +336,27 @@ void UmqSocket::DestroyLocalUmq()
         if (UmqSetting::UMQ_FLOW_CONTROL_ENABLE) {
             UnregisterFcTxEvent();
         }
-        // need to flush
-        int ret = UmqApi::umq_destroy(umq_handle_);
+        // umq_destroy 在 jetty 仍 BUSY (in-flight WR 未完成) 时会失败。
+        // 析构路径已通过 UnbindAndFlushRemoteUmq 用长超时 drain TX/RX，但
+        // 硬件 RNR 重试可能仍在进行。此处重试给额外时间窗口让 jetty 转为 IDLE，
+        // 避免 umq_destroy 失败导致 URMA 资源 (jetty/JFR/JFC/context) 泄漏 → 退出段错误。
+        int ret = UMQ_FAIL;
+        for (int i = 0; i < UMQ_DESTROY_MAX_RETRIES; ++i) {
+            ret = UmqApi::umq_destroy(umq_handle_);
+            if (ret == UMQ_SUCCESS) {
+                break;
+            }
+            UBS_VLOG_ERR("umq_destroy() retry %d/%d failed, local umq: %llu, ret: %d\n",
+                         i + 1, UMQ_DESTROY_MAX_RETRIES,
+                         static_cast<unsigned long long>(umq_handle_), ret);
+            if (i < UMQ_DESTROY_MAX_RETRIES - 1) {
+                usleep(UMQ_DESTROY_RETRY_INTERVAL_US);
+            }
+        }
         if (ret != UMQ_SUCCESS) {
-            UBS_VLOG_ERR("umq_destroy() failed, local umq: %llu, ret: %d\n",
+            UBS_VLOG_ERR("umq_destroy() failed after %d retries, local umq: %llu, ret: %d, "
+                         "URMA resources will leak\n",
+                         UMQ_DESTROY_MAX_RETRIES,
                          static_cast<unsigned long long>(umq_handle_), ret);
         }
         /**

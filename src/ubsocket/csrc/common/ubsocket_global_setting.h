@@ -111,6 +111,20 @@ public:
     static uint32_t UBS_TX_POLLER_SPIN_ROUNDS;    /* spin rounds before backoff */
     static uint32_t UBS_TX_POLLER_BACKOFF_MAX_US; /* max backoff sleep in us */
     static uint32_t UBS_TX_POLLER_FALLBACK_MS;    /* fallback timer period in ms */
+
+    /* Design UBSOCKET-READ-TIMEOUT-GEN-CHECK §6: READ_OFFER generation-check
+     * feature flag (default off: gradual rollout). When off, the engine reverts
+     * to the legacy behavior (no headroom, no sender timeout release, no
+     * receiver gen validation). */
+    static bool UBS_READ_GEN_CHECK_ENABLED;
+    /* Design §6: fixed margin added to the RPC timeout to derive both the
+     * sender pinned deadline and the receiver ctx deadline. Guarantees brpc
+     * times out first, ubsocket releases second. */
+    static uint32_t UBS_BIG_PIN_TIMEOUT_MARGIN_MS;
+    /* Design §4.3: two-stage release grace period (ms) between headroom gen
+     * invalidation (stage 1) and Block DecRef (stage 2). Must outlast a single
+     * fallback tick so a late RDMA READ crossing the window reads gen=0. */
+    static uint32_t UBS_GRACE_MS;
     static bool UBS_PROF_ENABLE;
     static std::string UBS_PROF_MODE; /* profiling mode: "fast" or "ext" */
     static uint16_t UBS_PROF_DUMP_INTERVAL_MIN;

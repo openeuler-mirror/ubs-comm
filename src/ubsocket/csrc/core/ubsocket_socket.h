@@ -69,6 +69,7 @@ public:
     int WriteV(const SocketPtr &sock, const struct iovec *iov, int iovcnt);
     int ReadV(const SocketPtr &sock, const struct iovec *iov, int iovcnt);
     int GetSockOpt(int fd, int level, int optname, void *optval, socklen_t *optlen);
+    int SetSockOpt(int fd, int level, int optname, const void *optval, socklen_t optlen);
 
     EventPoll *GetAddedEpollFd(epoll_data_t &data) const;
     virtual void SetAddedEpollFd(EventPoll *fd, const epoll_data_t &data = {});

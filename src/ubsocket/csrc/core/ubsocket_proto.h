@@ -41,10 +41,15 @@ extern "C" {
 #define UBS_SMALL_DATA_MAX 4064u   /* full SMALL_DATA wire length (pure payload) */
 #define UBS_CTRL_BODY_MAX 4064u    /* full control packet wire length, from UbsCtrlHdr */
 #define UBS_UMQ_MIN_DATA_BLOCK_SIZE 4096u /* umq_buf_alloc minimum with_data region (smallest qbuf size_class) */
-#define UBS_CTRL_HDR_SIZE 16u      /* sizeof(UbsCtrlHdr) */
+#define UBS_CTRL_HDR_SIZE 24u      /* sizeof(UbsCtrlHdr) — design §4.2: read_gen added */
 #define UBS_SEG_SIZE 16u           /* sizeof(UbsSeg) */
 #define UBS_MEMPOOL_INFO_SIZE 48u  /* sizeof(ub_mempool_info_t) */
 #define UBS_SEG_MAX 32u            /* protocol cap on nsegs / nmempool_infos */
+
+/* Design §4.3 / §6: two-stage release grace period (ms) between headroom
+ * invalidation (stage 1) and Block DecRef (stage 2). Must be >= a single
+ * fallback tick so a late RDMA READ crossing the window reads gen=0. */
+#define UBS_GRACE_MS_DEFAULT 100u
 
 /* ---------------------------------------------------------------------------
  * Packet-kind discriminator (design §3.1). Lives in imm_data bit 20, which is
@@ -64,8 +69,10 @@ enum UbsCtrlType {
 };
 
 /* ---------------------------------------------------------------------------
- * UbsCtrlHdr (16B) — design §3.3. Sits at the start of a BIG_CTRL data region
- * (imm_data bit 20 set); there is no preceding UbsHdr.
+ * UbsCtrlHdr (24B) — design §3.3 / §4.2. Sits at the start of a BIG_CTRL data
+ * region (imm_data bit 20 set); there is no preceding UbsHdr. read_gen is the
+ * 8B headroom generation carried per offer batch (design §4.2): 0 = this offer
+ * does not enable gen check (sliced seg / feature off / old peer fallback).
  * ------------------------------------------------------------------------- */
 #pragma pack(push, 1)
 struct UbsCtrlHdr {
@@ -75,6 +82,7 @@ struct UbsCtrlHdr {
     uint16_t inline_data_len; /* length of trailing inline business data */
     uint16_t total_len;       /* full control message length from UbsCtrlHdr, incl inline_data */
     uint64_t seq;             /* process-wide bigdata transaction id for pin/unpin */
+    uint64_t read_gen;        /* design §4.2: per-batch generation; 0 = gen check disabled */
 };
 #pragma pack(pop)
 
@@ -120,7 +128,7 @@ typedef struct ub_mempool_info {
 } /* extern "C" */
 
 /* Compile-time wire-size guards required by design §11.1 / §11.4. */
-static_assert(sizeof(struct UbsCtrlHdr) == UBS_CTRL_HDR_SIZE, "UbsCtrlHdr wire size must be 16 bytes");
+static_assert(sizeof(struct UbsCtrlHdr) == UBS_CTRL_HDR_SIZE, "UbsCtrlHdr wire size must be 24 bytes");
 static_assert(sizeof(struct UbsSeg) == UBS_SEG_SIZE, "UbsSeg wire size must be 16 bytes");
 static_assert(sizeof(ub_mempool_info_t) == UBS_MEMPOOL_INFO_SIZE,
               "ub_mempool_info_t wire size must be 48 bytes (design §11.1)");
@@ -258,7 +266,7 @@ constexpr inline uint32_t small_data_payload_max() noexcept
 #else /* __cplusplus */
 
 /* C-side wire-size guards via the typedef trick. */
-typedef char UBS_CTRL_HDR_IS_16_C[(sizeof(struct UbsCtrlHdr) == UBS_CTRL_HDR_SIZE) ? 1 : -1];
+typedef char UBS_CTRL_HDR_IS_24_C[(sizeof(struct UbsCtrlHdr) == UBS_CTRL_HDR_SIZE) ? 1 : -1];
 typedef char UBS_SEG_IS_16_C[(sizeof(struct UbsSeg) == UBS_SEG_SIZE) ? 1 : -1];
 typedef char UBS_MEMPOOL_INFO_IS_48_C[(sizeof(ub_mempool_info_t) == UBS_MEMPOOL_INFO_SIZE) ? 1 : -1];
 _Static_assert(MEMPOOL_UBVA_SIZE == 28u, "MEMPOOL_UBVA_SIZE must be 28 so ub_mempool_info_t is 48B");
