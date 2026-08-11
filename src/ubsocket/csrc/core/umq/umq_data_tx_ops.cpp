@@ -414,6 +414,10 @@ int UmqTxOps::PostSend(const SocketPtr &sock, uintptr_t buf, uint32_t batch, con
             uint32_t buf_num = 0;
             tx_total_len -= HandleBadQBuf(sock, tx_buf_list, bad_qbuf, head_qbuf, batch, _unsolicited_wr_num,
                                           _unsolicited_bytes, _unsignaled_wr_num, &buf_num);
+            if (GlobalSetting::UBS_TRACE_ENABLED && buf_num > 0) {
+                SocketBasePtr sockptr = RefConvert<Socket, SocketBase>(sock);
+                sockptr->GetStatsMgr()->UpdateTraceStats(Statistics::StatsMgr::TX_PACKET_COUNT, buf_num);
+            }
             if (trace != nullptr) {
                 // 要恢复的大小等于当前已发完的数据大小
                 auto tmp_remaining_len = tx_total_len;
