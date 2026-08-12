@@ -51,6 +51,13 @@ public:
      * unprocessed, preventing status:12 (SQ full) under high throughput. */
     virtual void ForceDrainTx(Socket *sock) { (void)PollTx(sock); }
 
+    /* Single-shot TX poll: reclaim at most one batch of CQEs (up to
+     * POLL_BATCH_MAX) without drain-to-empty. Used by TxSweepOnce in the
+     * RX active loop to bound per-socket TX poll latency; the remaining
+     * CQEs are reclaimed by the TX-only active loop (ForceDrainTx).
+     * Default falls back to ForceDrainTx. */
+    virtual void QuickPollTx(Socket *sock) { ForceDrainTx(sock); }
+
     virtual uint32_t IOBufSize() = 0;
 
     // Flush

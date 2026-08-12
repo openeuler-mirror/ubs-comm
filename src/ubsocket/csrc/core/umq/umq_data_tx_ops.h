@@ -66,6 +66,11 @@ public:
      * and eventually stall the SQ (status: 12). */
     void ForceDrainTx(Socket *sock) override;
 
+    /* Single-shot TX CQE poll: reclaim at most POLL_BATCH_MAX CQEs in one
+     * umq_poll call, without drain-to-empty. Bounded latency per socket
+     * in the RX active loop; remaining CQEs reclaimed by TX-only events. */
+    void QuickPollTx(Socket *sock) override;
+
     /* Poll TX CQEs once and return the number of CQEs reclaimed. Used by
      * DoReadOffer's inline READ-completion wait loop to check if READ WRs
      * have completed without the full poll-to-empty semantics of

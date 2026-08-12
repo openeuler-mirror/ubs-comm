@@ -65,15 +65,15 @@ int TxCqePoller::Start()
         return -1;
     }
 
-    /* Timer period: 1ms for both flag=ON and flag=OFF. flag=ON relies on
+    /* Timer period: 100us for both flag=ON and flag=OFF. flag=ON relies on
      * the eventfd (NotifyPosted) for immediate wake, but when the poller
      * is not in DEEP_IDLE (sleeping_=false), NotifyPosted skips the
-     * eventfd_write. The 1ms timer ensures TX CQEs are drained promptly
+     * eventfd_write. The 100us timer ensures TX CQEs are drained promptly
      * even without the eventfd wake, preventing SQ-full (status:12) under
      * burst. The 100ms UBS_TX_POLLER_FALLBACK_MS is only used as the
      * RunUnifiedActiveLoop exit fallback (not as the timer period). */
     const bool unifiedEnabled = GlobalSetting::UBS_TX_UNIFIED_POLL_ENABLED;
-    const auto timerPeriodNs = 1'000'000LL; /* 1ms */
+    const auto timerPeriodNs = 100'000LL; /* 100us */
 
     timer_fd_ = timerfd_create(CLOCK_MONOTONIC, TFD_NONBLOCK | TFD_CLOEXEC);
     if (timer_fd_ < 0) {
@@ -87,7 +87,7 @@ int TxCqePoller::Start()
 
     struct itimerspec interval;
     interval.it_value.tv_sec = 0;
-    interval.it_value.tv_nsec = 1'000'000;
+    interval.it_value.tv_nsec = 100'000;
     interval.it_interval.tv_sec = 0;
     interval.it_interval.tv_nsec = timerPeriodNs;
     if (timerfd_settime(timer_fd_, 0, &interval, nullptr) < 0) {
@@ -305,7 +305,7 @@ void TxCqePoller::PollAllSockets() noexcept
     }
 }
 
-bool TxCqePoller::TxSweepOnce(bool sweep_orphan) noexcept
+bool TxCqePoller::TxSweepOnce(bool sweep_orphan, bool quick_poll) noexcept
 {
     if (stopped_.load(std::memory_order_acquire)) {
         return false;
@@ -337,11 +337,20 @@ bool TxCqePoller::TxSweepOnce(bool sweep_orphan) noexcept
                 UbsBigdata::SweepExpiredForSocket(sock);
                 continue;
             }
-            /* ForceDrainTx reclaims CQEs until first empty. Infer progress
-             * from tx_queue_avail_num_ delta: slots increased → CQEs were
-             * reclaimed. */
+            /* quick_poll=true (RX active loop): QuickPollTx — single-shot
+             * CQE reclaim to bound per-socket TX poll latency so RX polling
+             * is not blocked by large CQE batches. Remaining CQEs are
+             * reclaimed by the TX-only active loop (TX_CQE_TIMER / TX_WAKE)
+             * which passes quick_poll=false → ForceDrainTx.
+             * quick_poll=false (TX-only active loop): ForceDrainTx — drain
+             * all pending CQEs to completion, preventing SQ-full (status:12).
+             * Infer progress from tx_queue_avail_num_ delta. */
             uint16_t availBefore = txOps->tx_queue_avail_num_.load(std::memory_order_relaxed);
-            txOps->ForceDrainTx(sock.Get());
+            if (quick_poll) {
+                txOps->QuickPollTx(sock.Get());
+            } else {
+                txOps->ForceDrainTx(sock.Get());
+            }
             uint16_t availAfter = txOps->tx_queue_avail_num_.load(std::memory_order_relaxed);
             if (availAfter > availBefore) {
                 anyProgress = true;

@@ -599,6 +599,15 @@ void UmqTxOps::ForceDrainTx(Socket *sock)
     (void)PollUmqTx(sock, true);
 }
 
+void UmqTxOps::QuickPollTx(Socket *sock)
+{
+    /* Single-shot poll: reclaim at most one batch of CQEs (POLL_BATCH_MAX=256)
+     * without drain-to-empty. Bounds per-socket TX poll latency in the RX
+     * active loop; remaining CQEs are reclaimed by the TX-only active loop
+     * (TX_CQE_TIMER / TX_WAKE events) which calls ForceDrainTx. */
+    (void)PollUmqTxOnce(sock);
+}
+
 void UmqTxOps::WakeUpTx(Socket *sock)
 {
     bool need_fc_awake = need_fc_awake_.exchange(false, std::memory_order_acq_rel);

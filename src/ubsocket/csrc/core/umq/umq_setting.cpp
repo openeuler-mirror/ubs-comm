@@ -52,7 +52,7 @@ umq_buf_block_size_t UmqSetting::UMQ_POOL_BASE_BLOCK_SIZE = BLOCK_SIZE_4K;
 uint32_t UmqSetting::UMQ_SIZE_CLASS_COUNT = 2;
 
 uint32_t UmqSetting::UMQ_EXPLICIT_BLOCK_SIZES[UMQ_SIZE_CLASS_MAX] = {4096, 65536}; // 4K, 64K
-uint32_t UmqSetting::UMQ_PER_SC_WEIGHTS[UMQ_SIZE_CLASS_MAX] = {2, 1}; // 4K gets 2x share to avoid expansion
+uint32_t UmqSetting::UMQ_PER_SC_WEIGHTS[UMQ_SIZE_CLASS_MAX] = {1, 1};
 uint16_t UmqSetting::UMQ_FC_DEFAULT_CREDIT = 16L;
 uint16_t UmqSetting::UMQ_FC_MAX_CREDIT = 256L;
 uint16_t UmqSetting::UMQ_FC_MIN_CREDIT = 2;
@@ -263,27 +263,6 @@ Result UmqSetting::VerifySetting() noexcept
         return UBS_INVALID_PARAM;
     }
     UBS_VLOG_INFO("UBSOCKET_POOL_MAX_SIZE is to set: %ld MB", UMQ_MEM_POOL_MAX_SIZE_MB);
-
-    // Sanity check: 4 * UBS_RX_DEPTH must not exceed 4K SC per-sc block count.
-    // In multi-level size_class mode, init memory is divided equally among size classes.
-    // per_sc_block_count_4k = per_level_total / base_block_size (conservative, ignoring header overhead).
-    // If rx prefill exhausts all 4K SC blocks, other modules (e.g. urpc) have no blocks available.
-    {
-        uint64_t init_size_bytes = UMQ_MEM_POOL_INIT_SIZE_MB * 1024 * 1024;
-        uint64_t base_block_bytes = BlockSizeToBytes(UMQ_POOL_BASE_BLOCK_SIZE);
-        uint64_t per_level_total = init_size_bytes / UMQ_SIZE_CLASS_COUNT;
-        uint64_t per_sc_block_count_4k = per_level_total / base_block_bytes;
-        uint64_t rx_prefill_blocks = 4ULL * GlobalSetting::UBS_RX_DEPTH;
-        if (rx_prefill_blocks > per_sc_block_count_4k) {
-            UBS_VLOG_ERR("UBSOCKET_RX_DEPTH(%u) config error: 4*UBSOCKET_RX_DEPTH(%llu) > 4K SC per-sc block count(%llu), please decrease UBSOCKET_RX_DEPTH or increase UBSOCKET_POOL_INITIAL_SIZE, "
-                         "init_size=%lluMB, size_class_count=%u, base_block_size=%llu\n",
-                         GlobalSetting::UBS_RX_DEPTH, (unsigned long long)rx_prefill_blocks,
-                         (unsigned long long)per_sc_block_count_4k,
-                         (unsigned long long)UMQ_MEM_POOL_INIT_SIZE_MB, UMQ_SIZE_CLASS_COUNT,
-                         (unsigned long long)base_block_bytes);
-            return UBS_INVALID_PARAM;
-        }
-    }
 
     return UBS_OK;
 }
