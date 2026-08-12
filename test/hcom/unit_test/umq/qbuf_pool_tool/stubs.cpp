@@ -85,75 +85,10 @@ uint64_t urpc_get_cpu_hz(void)
     return 1000000000ULL;
 }
 
-/* --- urpc_id_generator stubs (simple bitmap, range [0, 766)) --- */
-static int stub_id_gen_init(urpc_id_generator_t *gen, unsigned int size)
-{
-    gen->private_data = calloc(1, (size + 7) / 8);
-    return gen->private_data != NULL ? 0 : -1;
-}
-
-static void stub_id_gen_uninit(urpc_id_generator_t *gen)
-{
-    free(gen->private_data);
-    gen->private_data = NULL;
-}
-
-static int stub_id_gen_alloc(urpc_id_generator_t *gen, unsigned int min, uint32_t *id)
-{
-    unsigned char *bm = (unsigned char *)gen->private_data;
-    if (bm == NULL) {
-        return -1;
-    }
-    for (uint32_t i = min; i < 766; i++) {
-        if (!(bm[i / 8] & (1U << (i % 8)))) {
-            bm[i / 8] |= (unsigned char)(1U << (i % 8));
-            *id = i;
-            return 0;
-        }
-    }
-    return -1;
-}
-
-static void stub_id_gen_free(urpc_id_generator_t *gen, uint32_t id)
-{
-    unsigned char *bm = (unsigned char *)gen->private_data;
-    if (bm != NULL && id < 766) {
-        bm[id / 8] &= (unsigned char)~(1U << (id % 8));
-    }
-}
-
-int urpc_id_generator_init(urpc_id_generator_t *gen, urpc_id_generator_type_e type, unsigned int size)
-{
-    (void)type;
-    gen->init = stub_id_gen_init;
-    gen->uninit = stub_id_gen_uninit;
-    gen->alloc = stub_id_gen_alloc;
-    gen->free = stub_id_gen_free;
-    gen->private_data = NULL;
-    return stub_id_gen_init(gen, size);
-}
-
-void urpc_id_generator_uninit(urpc_id_generator_t *gen)
-{
-    if (gen->uninit != NULL) {
-        gen->uninit(gen);
-    }
-}
-
-int urpc_id_generator_alloc(urpc_id_generator_t *gen, unsigned int min, uint32_t *id)
-{
-    if (gen->alloc == NULL) {
-        return -1;
-    }
-    return gen->alloc(gen, min, id);
-}
-
-void urpc_id_generator_free(urpc_id_generator_t *gen, uint32_t id)
-{
-    if (gen->free != NULL) {
-        gen->free(gen, id);
-    }
-}
+/* urpc_id_generator: linked from production code (urpc_id_generator.c +
+ * urpc_bitmap.c + urpc_dbuf_stat.c) via CMakeLists. The previous stub
+ * implementation lacked spinlock protection, causing duplicate slot_id
+ * allocation under multi-threaded stress. */
 
 /* Stub for urpc_thread_closure_register (C linkage).
  * umq_qbuf_pool.c calls this during init/uninit/TLS-register paths to register

@@ -36,7 +36,10 @@ add_executable(qbuf_pool_tool
     ${HCOM_ROOT}/src/hcom/umq/src/umq_dfx_api_str.c
     ${HCOM_ROOT}/src/hcom/umq/src/qbuf/umq_qbuf_pool.c
     ${HCOM_ROOT}/src/hcom/umq/src/qbuf/umq_qbuf_pool_base.c
-    ${HCOM_ROOT}/src/hcom/umq/util/urpc_thread_closure.cpp)
+    ${HCOM_ROOT}/src/hcom/umq/util/urpc_thread_closure.cpp
+    ${HCOM_ROOT}/src/hcom/umq/util/urpc_id_generator.c
+    ${HCOM_ROOT}/src/hcom/umq/util/urpc_bitmap.c
+    ${HCOM_ROOT}/src/hcom/umq/util/urpc_dbuf_stat.c)
 target_include_directories(qbuf_pool_tool PRIVATE
     ${HCOM_ROOT}/src/hcom/umq/src/qbuf
     ${HCOM_ROOT}/src/hcom/umq/src
@@ -44,6 +47,7 @@ target_include_directories(qbuf_pool_tool PRIVATE
     ${HCOM_ROOT}/src/hcom/umq/include
     ${HCOM_ROOT}/src/hcom/umq/include/umq/transport_layer
     ${HCOM_ROOT}/src/hcom/umq/include/umq/umq_ub
+    ${HCOM_ROOT}/src/hcom/umq/include/framework
     ${HCOM_ROOT}/src/hcom/umq/util)
 # gnu++11 (not strict c++11): umq_qbuf_pool.c pulls in urpc_util.h which uses
 # the GNU 'typeof' extension; strict c++11 rejects it on some toolchains.
@@ -57,3 +61,9 @@ target_compile_options(qbuf_pool_tool PRIVATE
     -DUMQ_QBUF_DEBUG
     -g)
 target_link_libraries(qbuf_pool_tool rt pthread dl)
+
+# Stub for util_log_ctx_get (needed by urpc_dbuf_stat.c)
+target_sources(qbuf_pool_tool PRIVATE
+    ${CMAKE_CURRENT_BINARY_DIR}/util_log_stub.c)
+file(WRITE ${CMAKE_CURRENT_BINARY_DIR}/util_log_stub.c
+    "#include <stddef.h>\nvoid *util_log_ctx_get(void) { return NULL; }\n")
