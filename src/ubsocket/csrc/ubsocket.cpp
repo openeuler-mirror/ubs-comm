@@ -31,10 +31,6 @@
 
 using namespace ock::ubs;
 
-/* weak 定义兜底: USE_URMA_STUB=ON 时 umq_ub 不编译, libumq.so 无此符号。
- * umq_ub 存在时其 strong 定义优先, weak 被忽略。 */
-__attribute__((weak)) volatile bool g_ubsocket_exiting = false;
-
 UBS_API int ubsocket_init_options(u_init_options_t *options)
 {
     if (options == nullptr) {
@@ -231,10 +227,9 @@ void ubsocket_uninit()
 {
     /* 标记进程退出：后续 ReleaseAll(Socket) 会释放 jfc/jetty 等 urma 资源，
      * 但 TX/RX runner 的 worker 线程在 Stop() 通知到达前仍可能 poll 这些
-     * 已释放资源。置此标志后，umq_ub_poll_fc_tx 等 poll 入口会跳过访问，
+     * 已释放资源。经 umq 接口置位后，umq_ub_poll_fc_tx 等 poll 入口会跳过访问，
      * 避免退出时序竞态导致的 UAF (SEGV in urma_poll_jfc)。 */
-    g_ubsocket_exiting = true;
-    __sync_synchronize();
+    UmqApi::umq_exiting_set(true);
 
     if (GlobalSetting::UBS_PROBE_ENABLED) {
         Statistics::ProbeManager::GetInstance().Stop();

@@ -41,6 +41,8 @@ DL_API_DEFINE(UmqApi, umq_get_async_event);
 DL_API_DEFINE(UmqApi, umq_ack_async_event);
 DL_API_DEFINE(UmqApi, umq_log_config_set);
 DL_API_DEFINE(UmqApi, umq_log_config_get);
+DL_API_DEFINE(UmqApi, umq_exiting_set);
+DL_API_DEFINE(UmqApi, umq_exiting_get);
 DL_API_DEFINE(UmqApi, umq_dev_add);
 DL_API_DEFINE(UmqApi, umq_get_route_list);
 DL_API_DEFINE(UmqApi, umq_user_ctl);
@@ -120,6 +122,8 @@ Result UmqApi::Load() noexcept
     DL_API_LOAD(umq_ack_async_event);
     DL_API_LOAD(umq_log_config_set);
     DL_API_LOAD(umq_log_config_get);
+    DL_API_LOAD(umq_exiting_set);
+    DL_API_LOAD(umq_exiting_get);
     DL_API_LOAD(umq_dev_add);
     DL_API_LOAD(umq_get_route_list);
     DL_API_LOAD(umq_user_ctl);
@@ -202,6 +206,8 @@ void UmqApi::UnLoadInner() noexcept
     DL_API_SET_NULL(umq_ack_async_event);
     DL_API_SET_NULL(umq_log_config_set);
     DL_API_SET_NULL(umq_log_config_get);
+    DL_API_SET_NULL(umq_exiting_set);
+    DL_API_SET_NULL(umq_exiting_get);
     DL_API_SET_NULL(umq_dev_add);
     DL_API_SET_NULL(umq_get_route_list);
     DL_API_SET_NULL(umq_user_ctl);

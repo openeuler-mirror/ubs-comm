@@ -47,6 +47,8 @@ using umq_get_async_event_api = int (*)(umq_trans_info_t *trans_info, umq_async_
 using umq_ack_async_event_api = void (*)(umq_async_event_t *event);
 using umq_log_config_set_api = int (*)(umq_log_config_t *config);
 using umq_log_config_get_api = int (*)(umq_log_config_t *config);
+using umq_exiting_set_api = void (*)(bool exiting);
+using umq_exiting_get_api = bool (*)(void);
 using umq_dev_add_api = int (*)(umq_trans_info_t *trans_info);
 using umq_get_route_list_api = int (*)(const umq_route_key_t *route_key, umq_trans_mode_t umq_trans_mode,
                                        umq_route_list_t *route_list);
@@ -220,6 +222,16 @@ public:
     static int umq_log_config_get(umq_log_config_t *config)
     {
         return umq_log_config_get_ptr(config);
+    }
+
+    static void umq_exiting_set(bool exiting)
+    {
+        umq_exiting_set_ptr(exiting);
+    }
+
+    static bool umq_exiting_get(void)
+    {
+        return umq_exiting_get_ptr();
     }
 
     static int umq_dev_add(umq_trans_info_t *trans_info)
@@ -417,6 +429,8 @@ private:
     DL_API_DECLARE(umq_ack_async_event);
     DL_API_DECLARE(umq_log_config_set);
     DL_API_DECLARE(umq_log_config_get);
+    DL_API_DECLARE(umq_exiting_set);
+    DL_API_DECLARE(umq_exiting_get);
     DL_API_DECLARE(umq_dev_add);
     DL_API_DECLARE(umq_get_route_list);
     DL_API_DECLARE(umq_user_ctl);
@@ -609,6 +623,16 @@ public:
     static int umq_log_config_get(umq_log_config_t *config)
     {
         return ::umq_log_config_get(config);
+    }
+
+    static void umq_exiting_set(bool exiting)
+    {
+        ::umq_exiting_set(exiting);
+    }
+
+    static bool umq_exiting_get(void)
+    {
+        return ::umq_exiting_get();
     }
 
     static int umq_dev_add(umq_trans_info_t *trans_info)
