@@ -43,7 +43,7 @@ extern "C" {
 #define UBS_UMQ_MIN_DATA_BLOCK_SIZE 4096u /* umq_buf_alloc minimum with_data region (smallest qbuf size_class) */
 #define UBS_CTRL_HDR_SIZE 24u      /* sizeof(UbsCtrlHdr) — design §4.2: read_gen added */
 #define UBS_SEG_SIZE 16u           /* sizeof(UbsSeg) */
-#define UBS_MEMPOOL_INFO_SIZE 48u  /* sizeof(ub_mempool_info_t) */
+#define UBS_MEMPOOL_INFO_HDR_SIZE 20u  /* sizeof(ub_mempool_info_t) header only */
 #define UBS_SEG_MAX 32u            /* protocol cap on nsegs / nmempool_infos */
 
 /* Design §4.3 / §6: two-stage release grace period (ms) between headroom
@@ -89,38 +89,62 @@ struct UbsCtrlHdr {
 /* ---------------------------------------------------------------------------
  * UbsSeg (16B) — design §3.4. Each UbsSeg has a strictly 1:1 paired mempool
  * info at the same array index: UbsSeg[i].mempool_info_idx == i.
+ *
+ * mempool_info_len: byte length of the paired ub_mempool_info_t entry that
+ * follows in the mempool-info region. Required because ub_mempool_info_t is
+ * now variable-length (it carries the urma_get_seg_ctx blob, which includes a
+ * has_user_info extension tail on bonding devices). The receiver steps through
+ * the mempool-info region by UbsSeg[i].mempool_info_len rather than by a fixed
+ * stride. Reuses 2 bytes of the former resv[3], so UBS_SEG_SIZE stays 16.
  * ------------------------------------------------------------------------- */
 #pragma pack(push, 1)
 struct UbsSeg {
     uint64_t addr;
     uint32_t length;
     uint8_t mempool_info_idx; /* index of the paired ub_mempool_info_t */
-    uint8_t resv[3];          /* reserved, sender must zero, receiver ignores */
+    uint8_t resv;             /* reserved, sender must zero, receiver ignores */
+    uint16_t mempool_info_len;/* byte length of the paired variable-length ub_mempool_info_t */
 };
 #pragma pack(pop)
 
 /* ---------------------------------------------------------------------------
- * ub_mempool_info_t (48B) — design §3.5. Carried per-UbsSeg, never reused or
+ * ub_mempool_info_t — design §3.5. Carried per-UbsSeg, never reused or
  * elided even when multiple UbsSeg reference the same mempool.
  *
- * Design §11.1: MEMPOOL_UBVA_SIZE must make sizeof(ub_mempool_info_t) == 48.
- * Field budget: version(4) + mempool_ubva[?] + seg_flag(4) + length(4) +
- * token_id:mempool_id(4) + token_value(4) = 20 + MEMPOOL_UBVA_SIZE, so the
- * field is fixed to 28. The static_assert below catches any drift immediately.
+ * Variable-length: carries the seg context blob produced on the peer by
+ * urma_get_seg_ctx (an urma_seg_t, optionally followed by a has_user_info
+ * extension tail on bonding devices). The peer forwards &seg verbatim to
+ * urma_import_seg, so no field reassembly is needed at import. seg_size is the
+ * byte length of the seg blob (>= sizeof(urma_seg_t)); the receiver copies and
+ * steps by UbsSeg[i].mempool_info_len (which covers this whole entry).
+ *
+ * Fixed header (version/mempool_id/token_id/token_value/seg_size) is the umq
+ * metadata not present inside urma_seg_t; seg[] carries the blob. ubsocket
+ * does not pull urma types here, so the embedded urma_seg_t is mirrored as raw
+ * bytes by the caller (UbsInternalMempoolInfo in ubsocket_bigdata.cpp).
  * ------------------------------------------------------------------------- */
 #ifndef MEMPOOL_UBVA_SIZE
 #define MEMPOOL_UBVA_SIZE 28u
 #endif
 
+/* Conservative upper bound on the seg extension tail carried over the wire.
+ * Two umdk variants must both fit:
+ *   - uncompressed (old umdk): urma_bond_seg_ext_t with peer_p_seg[20] of
+ *     urma_seg_base_t (48B each) = 4 + (1+8+20*48) ≈ 973B
+ *   - compressed (new umdk): urma_bond_seg_ext_v0_t with peer_p_seg[] of
+ *     bondp_seg_peer_ctx_t (~21B each) = 4 + 13 + 20*21 ≈ 424B
+ * 1024B covers the uncompressed worst case with slack, so the same ubsocket
+ * build runs against either umdk variant without recompiling. */
+#define UBS_MEMPOOL_INFO_SEG_EXT_MAX 1024u
+
 #pragma pack(push, 1)
 typedef struct ub_mempool_info {
     uint32_t version;  /* bumped on mempool resize; peer re-imports on change */
-    char mempool_ubva[MEMPOOL_UBVA_SIZE];
-    uint32_t mempool_seg_flag;
-    uint32_t mempool_length;
-    uint32_t token_id : 20;
-    uint32_t mempool_id : 12;
+    uint32_t mempool_id;
+    uint32_t token_id;
     uint32_t token_value;
+    uint32_t seg_size;             /* byte length of the seg blob below (>= sizeof(urma_seg_t)) */
+    char seg[0];                   /* seg_size bytes: urma_seg_t + optional has_user_info ext tail */
 } ub_mempool_info_t;
 #pragma pack(pop)
 
@@ -130,8 +154,8 @@ typedef struct ub_mempool_info {
 /* Compile-time wire-size guards required by design §11.1 / §11.4. */
 static_assert(sizeof(struct UbsCtrlHdr) == UBS_CTRL_HDR_SIZE, "UbsCtrlHdr wire size must be 24 bytes");
 static_assert(sizeof(struct UbsSeg) == UBS_SEG_SIZE, "UbsSeg wire size must be 16 bytes");
-static_assert(sizeof(ub_mempool_info_t) == UBS_MEMPOOL_INFO_SIZE,
-              "ub_mempool_info_t wire size must be 48 bytes (design §11.1)");
+static_assert(sizeof(ub_mempool_info_t) == UBS_MEMPOOL_INFO_HDR_SIZE,
+              "ub_mempool_info_t header must be UBS_MEMPOOL_INFO_HDR_SIZE");
 
 #include <cstdint>
 #include <limits>
@@ -187,12 +211,17 @@ constexpr inline uint64_t mark_small_data(uint64_t imm_data) noexcept
     return imm_data & ~UBS_IMM_BIG_CTRL_BIT;
 }
 
-constexpr inline uint32_t ctrl_total_len(uint16_t nsegs, uint16_t nmempool_infos,
+constexpr inline uint32_t ctrl_total_len(uint16_t nsegs, uint32_t infos_bytes,
                                          uint16_t inline_data_len) noexcept
 {
+    /* Variable-length mempool-info region: infos_bytes is the runtime sum of
+     * UbsSeg[i].mempool_info_len over all entries (caller accumulates it), not
+     * nmempool_infos * fixed-size. nmempool_infos is no longer needed here
+     * because the 1:1 invariant is checked separately and the byte length is
+     * what matters for the wire budget. */
     const uint32_t body = UBS_CTRL_HDR_SIZE;
     const uint32_t segs = static_cast<uint32_t>(nsegs) * UBS_SEG_SIZE;
-    const uint32_t infos = static_cast<uint32_t>(nmempool_infos) * UBS_MEMPOOL_INFO_SIZE;
+    const uint32_t infos = infos_bytes;
     const uint32_t inline_bytes = inline_data_len;
     /* At the protocol cap (nsegs <= 32) the sum is far below UINT32_MAX; the
      * guards below only ever trigger for intentionally malformed inputs. */
@@ -205,10 +234,10 @@ constexpr inline uint32_t ctrl_total_len(uint16_t nsegs, uint16_t nmempool_infos
 }
 
 /* Control wire length == ctrl_total_len now that there is no UbsHdr prefix. */
-constexpr inline uint32_t ctrl_wire_len(uint16_t nsegs, uint16_t nmempool_infos,
+constexpr inline uint32_t ctrl_wire_len(uint16_t nsegs, uint32_t infos_bytes,
                                        uint16_t inline_data_len) noexcept
 {
-    return ctrl_total_len(nsegs, nmempool_infos, inline_data_len);
+    return ctrl_total_len(nsegs, infos_bytes, inline_data_len);
 }
 
 /* Whether (nsegs, nmempool_infos) is a legal READ_OFFER layout: 1:1, 1..32. */
@@ -220,30 +249,33 @@ constexpr inline bool ctrl_offer_counts_valid(uint16_t nsegs, uint16_t nmempool_
     return nsegs == nmempool_infos;
 }
 
-/* Whether a control packet fits the 4064B wire budget (design §4.1). */
-constexpr inline bool ctrl_wire_fits(uint16_t nsegs, uint16_t nmempool_infos,
+/* Whether a control packet fits the 4064B wire budget (design §4.1). infos_bytes
+ * is the runtime-accumulated byte length of the variable-length mempool-info
+ * region (sum of UbsSeg[i].mempool_info_len). */
+constexpr inline bool ctrl_wire_fits(uint16_t nsegs, uint32_t infos_bytes,
                                      uint16_t inline_data_len) noexcept
 {
-    const uint32_t wire = ctrl_wire_len(nsegs, nmempool_infos, inline_data_len);
+    const uint32_t wire = ctrl_wire_len(nsegs, infos_bytes, inline_data_len);
     return wire != std::numeric_limits<uint32_t>::max() && wire <= UBS_CTRL_BODY_MAX;
 }
 
 /* Combined READ_OFFER capacity check: 1:1 counts, 1..32, and 4064B budget. */
 constexpr inline bool ctrl_offer_layout_valid(uint16_t nsegs, uint16_t nmempool_infos,
+                                               uint32_t infos_bytes,
                                                uint16_t inline_data_len) noexcept
 {
     return ctrl_offer_counts_valid(nsegs, nmempool_infos) &&
-           ctrl_wire_fits(nsegs, nmempool_infos, inline_data_len);
+           ctrl_wire_fits(nsegs, infos_bytes, inline_data_len);
 }
 
-/* Largest inline_data_len that fits for a given 1:1 nsegs. Returns 0 when even
- * the empty layout overflows (cannot happen at the protocol cap). */
-constexpr inline uint16_t ctrl_max_inline_for(uint16_t nsegs) noexcept
+/* Largest inline_data_len that fits given nsegs and the already-accumulated
+ * infos_bytes. Returns 0 when even the empty layout overflows. */
+constexpr inline uint16_t ctrl_max_inline_for(uint16_t nsegs, uint32_t infos_bytes) noexcept
 {
     if (nsegs == 0 || nsegs > UBS_SEG_MAX) {
         return 0;
     }
-    const uint32_t used = ctrl_wire_len(nsegs, nsegs, 0);
+    const uint32_t used = ctrl_wire_len(nsegs, infos_bytes, 0);
     if (used == std::numeric_limits<uint32_t>::max() || used > UBS_CTRL_BODY_MAX) {
         return 0;
     }
@@ -268,8 +300,7 @@ constexpr inline uint32_t small_data_payload_max() noexcept
 /* C-side wire-size guards via the typedef trick. */
 typedef char UBS_CTRL_HDR_IS_24_C[(sizeof(struct UbsCtrlHdr) == UBS_CTRL_HDR_SIZE) ? 1 : -1];
 typedef char UBS_SEG_IS_16_C[(sizeof(struct UbsSeg) == UBS_SEG_SIZE) ? 1 : -1];
-typedef char UBS_MEMPOOL_INFO_IS_48_C[(sizeof(ub_mempool_info_t) == UBS_MEMPOOL_INFO_SIZE) ? 1 : -1];
-_Static_assert(MEMPOOL_UBVA_SIZE == 28u, "MEMPOOL_UBVA_SIZE must be 28 so ub_mempool_info_t is 48B");
+typedef char UBS_MEMPOOL_INFO_HDR_C[(sizeof(ub_mempool_info_t) == UBS_MEMPOOL_INFO_HDR_SIZE) ? 1 : -1];
 
 #endif /* __cplusplus */
 

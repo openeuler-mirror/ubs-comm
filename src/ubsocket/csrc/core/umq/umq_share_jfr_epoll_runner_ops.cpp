@@ -140,7 +140,7 @@ ALWAYS_INLINE int UmqShareJfrEpollRunnerOps::ProcessOneEvent(const struct epoll_
     /* flag=ON: interleave a TX sweep after sub-umq RX so TX CQEs posted
      * by DoReadOffer/RetryPendingReads on this thread get reaped promptly. */
     if (GlobalSetting::UBS_TX_UNIFIED_POLL_ENABLED) {
-        TxCqePoller::Instance().TxSweepOnce();
+        TxCqePoller::Instance().TxSweepOnce(true, true);
     }
     return 0;
 }
@@ -333,7 +333,7 @@ void UmqShareJfrEpollRunnerOps::RunUnifiedActiveLoop(uint64_t main_umq)
          * the runner fall through to DrainReadyEvents and the 100ms
          * fallback timer handles idle. */
         RxPollQuantum(main_umq);
-        TxCqePoller::Instance().TxSweepOnce(true);
+        TxCqePoller::Instance().TxSweepOnce(true, true);
         return;
     }
 
@@ -362,7 +362,7 @@ void UmqShareJfrEpollRunnerOps::RunUnifiedActiveLoop(uint64_t main_umq)
         bool idleExit = false;
         for (uint32_t round = 0; round < MAX_ACTIVE_ROUNDS; ++round) {
             bool progress = RxPollQuantum(main_umq);
-            progress = TxCqePoller::Instance().TxSweepOnce(true) || progress;
+            progress = TxCqePoller::Instance().TxSweepOnce(true, true) || progress;
             if (progress) {
                 idleRounds = 0;
                 backoffUs = BACKOFF_MIN_US;
@@ -585,12 +585,12 @@ void UmqShareJfrEpollRunnerOps::SiftSocketEventsWithUmqBuffers(umq_buf_t **buf, 
                 auto *tx_ops = ((UmqSocket *)socket_ptr.Get())->GetTx()->GetTxOps();
                 if (tx_ops != nullptr) {
                     // Dedup per (batch, socket): only the first big_ctrl on a
-                    // given socket in this umq_poll batch triggers ForceDrainTx.
-                    // Background TxCqePoller handles the rest. Preserves order
-                    // and semantics; only eliminates redundant synchronous TX
-                    // polls under bursty traffic (Stage 15 root cause).
+                    // given socket in this umq_poll batch triggers a TX poll.
+                    // Use QuickPollTx (single-shot) instead of ForceDrainTx
+                    // (drain-to-empty) to bound latency in the RX dispatch
+                    // path. Background TxCqePoller handles full drain.
                     if (socket_fd != last_force_drained_fd) {
-                        tx_ops->ForceDrainTx(socket_ptr.Get());
+                        tx_ops->QuickPollTx(socket_ptr.Get());
                         last_force_drained_fd = socket_fd;
                     }
                 }

@@ -65,8 +65,6 @@ UBS_API int ubsocket_init(u_init_options_t *options)
         return UBS_OK;
     }
 
-    g_ubsocket_exiting = false;
-
     /* do initialization */
     /* step1: global setting */
     UBS_VLOG_DEBUG("init global setting");
@@ -155,6 +153,8 @@ UBS_API int ubsocket_init(u_init_options_t *options)
         return UBS_ERROR;
     }
     //#endif
+
+    UmqApi::umq_exiting_set(false);
 
     // Init ubsocket async acceptor thread pool
     if (GlobalSetting::AsyncAcceptorEnabled()) {

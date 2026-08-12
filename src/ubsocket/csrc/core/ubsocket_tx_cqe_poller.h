@@ -70,7 +70,7 @@ public:
     ///        that also polls RX (RunUnifiedActiveLoop(main_umq)), to avoid
     ///        starving RX in TX-only contexts (RunUnifiedActiveLoop() from
     ///        TX_CQE_TIMER/TX_WAKE).
-    bool TxSweepOnce(bool sweep_orphan = true) noexcept;
+    bool TxSweepOnce(bool sweep_orphan = true, bool quick_poll = false) noexcept;
 
     /// @brief Mark that at least one socket has in-flight TX WRs. Called
     ///        from umq_post(TX) paths so the poller knows there is work

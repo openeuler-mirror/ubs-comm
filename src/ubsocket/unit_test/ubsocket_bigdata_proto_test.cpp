@@ -33,7 +33,7 @@ TEST_F(UbsProtoTest, WireSizesAreExact)
 {
     EXPECT_EQ(sizeof(UbsCtrlHdr), UBS_CTRL_HDR_SIZE);
     EXPECT_EQ(sizeof(UbsSeg), UBS_SEG_SIZE);
-    EXPECT_EQ(sizeof(ub_mempool_info_t), UBS_MEMPOOL_INFO_SIZE);
+    EXPECT_EQ(sizeof(ub_mempool_info_t), UBS_MEMPOOL_INFO_HDR_SIZE);
 }
 
 /* design §4.1: 32 entries (inline=0) -> 2072B control region (24 + 32*64);
@@ -41,17 +41,21 @@ TEST_F(UbsProtoTest, WireSizesAreExact)
  * region is pure payload so its ceiling is the full 4064B. */
 TEST_F(UbsProtoTest, FourKBudgetAndThirtyTwoEntryCap)
 {
-    EXPECT_EQ(p::ctrl_wire_len(32, 32, 0), 24u + 32u * 64u);
-    EXPECT_EQ(p::ctrl_wire_len(32, 32, 1024), 24u + 32u * 64u + 1024u);
-    EXPECT_EQ(p::ctrl_max_inline_for(32), UBS_CTRL_BODY_MAX - (24u + 32u * 64u));
+    EXPECT_EQ(p::ctrl_wire_len(32, 32 * UBS_MEMPOOL_INFO_HDR_SIZE, 0), 24u + 32u * (16u + UBS_MEMPOOL_INFO_HDR_SIZE));
+    EXPECT_EQ(p::ctrl_wire_len(32, 32 * UBS_MEMPOOL_INFO_HDR_SIZE, 1024),
+              24u + 32u * (16u + UBS_MEMPOOL_INFO_HDR_SIZE) + 1024u);
+    EXPECT_EQ(p::ctrl_max_inline_for(32, 32 * UBS_MEMPOOL_INFO_HDR_SIZE),
+              UBS_CTRL_BODY_MAX - (24u + 32u * (16u + UBS_MEMPOOL_INFO_HDR_SIZE)));
     EXPECT_EQ(p::small_data_payload_max(), 4064u);
 }
 
-/* design §4.1: 32 + 1992B inline exactly fills 4064B; 32 + 1993B overflows. */
+/* design §4.1: 32 entries (info=20B each) -> 1176B control region; max inline
+ * = 4064 - 1176 = 2888B; 32 + 2888B exactly fills 4064B; 32 + 2889B overflows. */
 TEST_F(UbsProtoTest, ThirtyTwoEntriesFitAtMaxInline)
 {
-    EXPECT_TRUE(p::ctrl_offer_layout_valid(32, 32, 1992));
-    EXPECT_FALSE(p::ctrl_offer_layout_valid(32, 32, 1993));
+    const uint32_t infos = 32 * UBS_MEMPOOL_INFO_HDR_SIZE;
+    EXPECT_TRUE(p::ctrl_offer_layout_valid(32, 32, infos, 2888));
+    EXPECT_FALSE(p::ctrl_offer_layout_valid(32, 32, infos, 2889));
 }
 
 /* Design §3.1: the packet kind is carried by imm_data bit 20 (inside the umq
@@ -97,8 +101,8 @@ TEST_F(UbsProtoTest, DoneAbortLayoutDoesNotCarryVariableRegion)
 /* ctrl_max_inline_for must reject nsegs==0 and nsegs>32. */
 TEST_F(UbsProtoTest, MaxInlineGuardsRange)
 {
-    EXPECT_EQ(p::ctrl_max_inline_for(0), 0u);
-    EXPECT_EQ(p::ctrl_max_inline_for(33), 0u);
+    EXPECT_EQ(p::ctrl_max_inline_for(0, 0), 0u);
+    EXPECT_EQ(p::ctrl_max_inline_for(33, 0), 0u);
 }
 
 /* Design §3.4: UbsSeg[i].mempool_info_idx must equal i. A helper mirrors the
@@ -128,12 +132,13 @@ TEST_F(UbsProtoTest, MempoolInfoIndexMustMatchArrayPosition)
 }
 
 /* Design §3.3: total_len for a READ_OFFER with nsegs and inline_data_len==0
- * must equal p::ctrl_total_len(nsegs, nsegs, 0). */
+ * must equal hdr + nsegs*(seg_size + info_hdr_size). */
 TEST_F(UbsProtoTest, OfferTotalLenMatchesCounts)
 {
     for (uint16_t n = 1; n <= 32; ++n) {
-        const uint32_t want = p::ctrl_total_len(n, n, 0);
-        EXPECT_EQ(want, UBS_CTRL_HDR_SIZE + static_cast<uint32_t>(n) * (UBS_SEG_SIZE + UBS_MEMPOOL_INFO_SIZE));
+        const uint32_t infos = static_cast<uint32_t>(n) * UBS_MEMPOOL_INFO_HDR_SIZE;
+        const uint32_t want = p::ctrl_total_len(n, infos, 0);
+        EXPECT_EQ(want, UBS_CTRL_HDR_SIZE + static_cast<uint32_t>(n) * (UBS_SEG_SIZE + UBS_MEMPOOL_INFO_HDR_SIZE));
         EXPECT_LE(want, UBS_CTRL_BODY_MAX);
     }
 }
@@ -355,17 +360,19 @@ TEST_F(UbsProtoTest, GraceMsDefaultIs100)
     EXPECT_EQ(UBS_GRACE_MS_DEFAULT, 100u);
 }
 
-/* design §4.2: ctrl_wire_len with 24B header — 32 entries + 0 inline = 2072B.
+/* design §4.2: ctrl_wire_len with 24B header — 32 entries + 0 inline.
+ * UBS_MEMPOOL_INFO_HDR_SIZE=20 so 24 + 32*(16+20) = 24 + 1152 = 1176.
  * This implicitly verifies UBS_CTRL_HDR_SIZE is used (not a hardcoded 16). */
 TEST_F(UbsProtoTest, CtrlWireLenWith24BHeader)
 {
-    /* 24 (hdr) + 32 * (16 seg + 48 info) = 24 + 32*64 = 24 + 2048 = 2072 */
-    EXPECT_EQ(p::ctrl_wire_len(32, 32, 0), 2072u);
-    /* 24 + 32*64 + 1024 = 3096 */
-    EXPECT_EQ(p::ctrl_wire_len(32, 32, 1024), 3096u);
+    const uint32_t infos = 32 * UBS_MEMPOOL_INFO_HDR_SIZE;
+    /* 24 (hdr) + 32 * (16 seg + 20 info) = 24 + 1152 = 1176 */
+    EXPECT_EQ(p::ctrl_wire_len(32, infos, 0), 1176u);
+    /* 1176 + 1024 = 2200 */
+    EXPECT_EQ(p::ctrl_wire_len(32, infos, 1024), 2200u);
     /* All within 4064B budget */
-    EXPECT_LE(p::ctrl_wire_len(32, 32, 0), UBS_CTRL_BODY_MAX);
-    EXPECT_LE(p::ctrl_wire_len(32, 32, 1024), UBS_CTRL_BODY_MAX);
+    EXPECT_LE(p::ctrl_wire_len(32, infos, 0), UBS_CTRL_BODY_MAX);
+    EXPECT_LE(p::ctrl_wire_len(32, infos, 1024), UBS_CTRL_BODY_MAX);
 }
 
 /* design §4.6: read_gen=0 is the "no validation" sentinel. A nonzero read_gen
