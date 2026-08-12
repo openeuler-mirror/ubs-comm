@@ -81,6 +81,28 @@ umq_buf_block_size_t BaseStrToEnum(const char *s)
     return BLOCK_SIZE_4K;
 }
 
+/* Reverse map: byte count → umq_buf_block_size_t enum. Mirrors the forward
+ * mapping in UmqSetting::BlockSizeToBytes (umq_setting.cpp:314-338). Used by
+ * DoInit to derive base from blockSizes[0] automatically — eliminates the
+ * redundant `base=` init param (base must equal explicit_block_sizes[0]
+ * per umq_qbuf_pool.c:1529 validation). Default fallback BLOCK_SIZE_4K
+ * for invalid sizes; production init will reject via :1519 check. */
+umq_buf_block_size_t BlkSizeToEnum(uint32_t bytes)
+{
+    switch (bytes) {
+        case 4096:    return BLOCK_SIZE_4K;
+        case 8192:    return BLOCK_SIZE_8K;
+        case 16384:   return BLOCK_SIZE_16K;
+        case 32768:   return BLOCK_SIZE_32K;
+        case 65536:   return BLOCK_SIZE_64K;
+        case 131072:  return BLOCK_SIZE_128K;
+        case 262144:  return BLOCK_SIZE_256K;
+        case 524288:  return BLOCK_SIZE_512K;
+        case 1048576: return BLOCK_SIZE_1M;
+        default:      return BLOCK_SIZE_4K;
+    }
+}
+
 umq_buf_mode_t ModeStrToEnum(const char *s)
 {
     if (s == nullptr) {

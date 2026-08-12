@@ -173,6 +173,11 @@ extern StressCounters g_stress;
 /* ===================== utils.cpp ===================== */
 uint64_t ParseSize(const char *s);
 umq_buf_block_size_t BaseStrToEnum(const char *s);
+/* Reverse map: byte count (e.g. 4096) → umq_buf_block_size_t enum (BLOCK_SIZE_4K).
+ * Used by DoInit to derive base from blockSizes[0] automatically, removing
+ * the need for a separate `base=` init parameter (base must equal
+ * explicit_block_sizes[0], enforced by umq_qbuf_pool.c:1529). */
+umq_buf_block_size_t BlkSizeToEnum(uint32_t bytes);
 umq_buf_mode_t ModeStrToEnum(const char *s);
 bool OnOffToBool(const char *s, bool def);
 bool SplitKv(const std::string &tok, std::string &k, std::string &v);
