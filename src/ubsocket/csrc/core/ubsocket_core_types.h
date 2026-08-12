@@ -148,12 +148,6 @@ struct RawConnInfoV4 {
     std::chrono::system_clock::time_point create_time;
 };
 
-struct AsyncAcceptInfo {
-    std::queue<std::tuple<int, struct sockaddr, socklen_t>> ready_queue;
-    std::atomic<int32_t> asyncTaskNum{0U};
-    u_mutex_t *lock = nullptr;
-};
-
 const std::string &SocketStateToStr(SocketState value);
 const std::string &SocketTypeToStr(SocketType value);
 const std::string &SocketCreateTypeToStr(SocketCreateType value);
