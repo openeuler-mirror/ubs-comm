@@ -54,6 +54,17 @@ ssize_t ubs_post(int fd, const ubs_data_list_t *data_list)
         errno = EINVAL;
         return -1;
     }
+    SocketPtr holder;
+    if (GetUmqSocket(fd, holder) == nullptr) {
+        UBS_VLOG_ERR("ubs_post get umq socket failed, fd: %d\n", fd);
+        errno = EPIPE;
+        return -1;
+    }
+    if (holder->State() == SOCK_STAT_CLOSE) {
+        UBS_VLOG_ERR("ubs_post socket is closed, fd: %d\n", fd);
+        errno = EPIPE;
+        return -1;
+    }
     if (data_list->nsegs == 0) {
         /* Empty batch: no SN, no UMQ call (design §2.3). */
         UBS_VLOG_WARN("ubs_post data_list empty, fd: %d, nsegs: %u\n", fd, data_list->nsegs);
@@ -88,6 +99,11 @@ int ubs_poll(int fd, ubs_data_list_t *out)
     if (umq_sock == nullptr) {
         UBS_VLOG_ERR("ubs_poll get umq socket failed, fd: %d\n", fd);
         errno = EPIPE;
+        return -1;
+    }
+    if (holder->State() == SOCK_STAT_CLOSE) {
+        UBS_VLOG_ERR("ubs_poll socket is closed, fd: %d\n", fd);
+        errno = ECONNRESET;
         return -1;
     }
 
