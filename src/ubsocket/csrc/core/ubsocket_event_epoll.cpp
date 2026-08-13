@@ -695,11 +695,6 @@ int AsyncEventPoll::EpollCtlAdd(int fd, struct epoll_event *event)
     // 非 ubsocket_socket API 创建的 fd 不做特殊处理
     auto sock = ArraySet<Socket>::GetInstance().GetItem(fd);
     if (sock == nullptr) {
-        if (event->events & EPOLLET) {
-            struct epoll_event ev = *event;
-            ev.events &= ~EPOLLOUT;
-            return AddRawSocketEvent(fd, &ev);
-        }
         return AddRawSocketEvent(fd, event);
     }
 
