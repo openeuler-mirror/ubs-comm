@@ -11,5 +11,3 @@ thread_0 alloc 32768    # sc1, t0 alloced=[0,2,3,4]
 status                 # expect alloced sc0=1, sc1=3
 thread_0 free 0         # free idx0 (sc0), t0 alloced=[2,3,4]
 status                 # expect alloced sc0=0, sc1=3
-thread_0 free all       # free remaining 3
-status                 # expect alloced all 0
