@@ -471,8 +471,6 @@ void Cleanup()
 int DoInit(const std::vector<std::string> &args)
 {
     uint32_t count = 2;
-    uint32_t mult = 16;
-    umq_buf_block_size_t base = BLOCK_SIZE_4K;
     umq_buf_mode_t mode = UMQ_BUF_SPLIT;
     bool scaleCapEnable = true; /* enable expansion/shrink */
     uint64_t totalSz = 200ULL * 1024 * 1024;
@@ -486,7 +484,24 @@ int DoInit(const std::vector<std::string> &args)
      * can never fit under the cap, so any expansion trigger fails with ENOMEM. */
     uint64_t expSlotSz = 0;
     uint64_t poolMaxSz = 0;
-    uint64_t lazyThreshold = UINT64_MAX;
+    /* blockSizes: explicit per-SC block sizes (cfg.explicit_block_sizes[],
+     * umq_qbuf_pool_base.h:106). Format: "4K,64K" or "4096,65536" — comma
+     * separated, count must match `count` param. REQUIRED (no fallback) —
+     * previous `mult` parameter was removed because all cases now use
+     * blockSizes= directly. Production sets this to UmqSetting::UMQ_EXPLICIT_BLOCK_SIZES
+     * via memcpy (umq_backend.cpp:67-69). */
+    uint32_t blockSizes[UMQ_SIZE_CLASS_MAX] = {0};
+    bool blockSizesSet = false;
+    /* weights: per-SC allocation weight (cfg.per_sc_weights[],
+     * umq_qbuf_pool_base.h:107). Format: "2,1" — comma separated, count must
+     * match `count` param. Special value 0 means lazy SC (no initial reserve,
+     * first alloc triggers expansion — replaces the old lazy_init_block_size_threshold
+     * mechanism that was removed in commit 600d24a). When not set, cfg.per_sc_weights
+     * stays all-zero and production code falls back to all-1 equal weights
+     * (umq_qbuf_pool.c:1595-1597). Production sets this to
+     * UmqSetting::UMQ_PER_SC_WEIGHTS = {2, 1} via memcpy (umq_backend.cpp:70-72). */
+    uint32_t weights[UMQ_SIZE_CLASS_MAX] = {0};
+    bool weightsSet = false;
     /* escapeEnable: malloc escape fallback switch (cfg.disable_malloc_escape =
      * !escapeEnable). Default true — escape enabled, matches production default.
      * When off, umq_qbuf_escape_alloc returns EINVAL immediately (umq_qbuf_pool.c:2034)
@@ -513,10 +528,6 @@ int DoInit(const std::vector<std::string> &args)
         }
         if (k == "count") {
             count = (uint32_t)strtoul(v.c_str(), nullptr, 10);
-        } else if (k == "mult") {
-            mult = (uint32_t)strtoul(v.c_str(), nullptr, 10);
-        } else if (k == "base") {
-            base = BaseStrToEnum(v.c_str());
         } else if (k == "mode") {
             mode = ModeStrToEnum(v.c_str());
         } else if (k == "scaleCap") {
@@ -529,8 +540,63 @@ int DoInit(const std::vector<std::string> &args)
             expSlotSz = ParseSize(v.c_str());
         } else if (k == "poolMaxSz") {
             poolMaxSz = ParseSize(v.c_str());
-        } else if (k == "lazyThreshold") {
-            lazyThreshold = ParseSize(v.c_str());
+        } else if (k == "blockSizes") {
+            /* Parse "4K,64K" / "4096,65536" / "4K,32K,128K" into blockSizes[].
+             * Each token supports K/M/G suffix (ParseSize). Token count must
+             * equal `count` — checked after loop. */
+            uint32_t bi = 0;
+            std::string tok;
+            for (size_t p = 0; p <= v.size(); ++p) {
+                if (p == v.size() || v[p] == ',') {
+                    if (!tok.empty()) {
+                        if (bi >= UMQ_SIZE_CLASS_MAX) {
+                            fprintf(stderr, "ERROR: blockSizes has > %u tokens\n", UMQ_SIZE_CLASS_MAX);
+                            return -1;
+                        }
+                        blockSizes[bi++] = (uint32_t)ParseSize(tok.c_str());
+                        tok.clear();
+                    }
+                } else {
+                    tok.push_back(v[p]);
+                }
+            }
+            if (bi == 0) {
+                fprintf(stderr, "ERROR: blockSizes is empty\n");
+                return -1;
+            }
+            if (bi != count) {
+                fprintf(stderr, "ERROR: blockSizes has %u tokens but count=%u\n", bi, count);
+                return -1;
+            }
+            blockSizesSet = true;
+        } else if (k == "weights") {
+            /* Parse "2,1" / "1,1,0" into weights[]. Token count must equal
+             * `count`. Value 0 means lazy SC (no initial reserve). */
+            uint32_t wi = 0;
+            std::string tok;
+            for (size_t p = 0; p <= v.size(); ++p) {
+                if (p == v.size() || v[p] == ',') {
+                    if (!tok.empty()) {
+                        if (wi >= UMQ_SIZE_CLASS_MAX) {
+                            fprintf(stderr, "ERROR: weights has > %u tokens\n", UMQ_SIZE_CLASS_MAX);
+                            return -1;
+                        }
+                        weights[wi++] = (uint32_t)strtoul(tok.c_str(), nullptr, 10);
+                        tok.clear();
+                    }
+                } else {
+                    tok.push_back(v[p]);
+                }
+            }
+            if (wi == 0) {
+                fprintf(stderr, "ERROR: weights is empty\n");
+                return -1;
+            }
+            if (wi != count) {
+                fprintf(stderr, "ERROR: weights has %u tokens but count=%u\n", wi, count);
+                return -1;
+            }
+            weightsSet = true;
         } else if (k == "escape") {
             escapeEnable = OnOffToBool(v.c_str(), true);
         } else if (k == "expThreshold") {
@@ -547,6 +613,10 @@ int DoInit(const std::vector<std::string> &args)
 
     if (threads == 0) {
         fprintf(stderr, "ERROR: threads must be >= 1\n");
+        return -1;
+    }
+    if (!blockSizesSet) {
+        fprintf(stderr, "ERROR: blockSizes= is required (e.g. blockSizes=4K,64K)\n");
         return -1;
     }
 
@@ -566,7 +636,12 @@ int DoInit(const std::vector<std::string> &args)
     memset(g_buf_addr, 0, totalSz);
     g_buf_size = totalSz;
 
-    (void)umq_buf_size_pow_small_set(base);
+    /* Derive base enum from blockSizes[0]. Production umq_qbuf_pool.c:1529
+     * requires explicit_block_sizes[0] == umq_buf_size_small() (which is
+     * set by umq_buf_size_pow_small_set). The old `base=` init parameter
+     * was removed — base is now derived automatically from blockSizes[0],
+     * removing the redundant param that had to match blockSizes[0] anyway. */
+    (void)umq_buf_size_pow_small_set(BlkSizeToEnum(blockSizes[0]));
 
     qbuf_pool_cfg_t cfg;
     memset(&cfg, 0, sizeof(cfg));
@@ -575,12 +650,10 @@ int DoInit(const std::vector<std::string> &args)
     cfg.data_size = umq_buf_size_small();
     cfg.mode = mode;
     cfg.size_class_count = count;
-    /* Compute explicit_block_sizes[] from mult (power-of-2 step).
-     * block_sizes[i] = base * mult^i. E.g. base=4096 mult=16: [4K, 64K]. */
+    /* explicit_block_sizes[]: required, set from blockSizes= param. Matches
+     * production umq_backend.cpp:67-69 memcpy of UmqSetting::UMQ_EXPLICIT_BLOCK_SIZES. */
     for (uint32_t i = 0; i < count; i++) {
-        uint64_t bs = (uint64_t)umq_buf_size_small();
-        for (uint32_t j = 0; j < i; j++) bs *= mult;
-        cfg.explicit_block_sizes[i] = (uint32_t)bs;
+        cfg.explicit_block_sizes[i] = blockSizes[i];
     }
     cfg.disable_scale_cap = !scaleCapEnable;
     /* tlsBudget/tlsExpandBudget: count-based depth caps (tls_qbuf_pool_depth/
@@ -588,7 +661,18 @@ int DoInit(const std::vector<std::string> &args)
     cfg.tls_qbuf_pool_depth = tlsBudget;
     cfg.expansion_size = expSlotSz;
     cfg.umq_buf_pool_max_size = poolMaxSz;
-    (void)lazyThreshold; /* lazy SCs now controlled by per_sc_weights[sc]==0 */
+    /* per_sc_weights[]: when weights= is set, use the explicit values (matches
+     * production umq_backend.cpp:70-72 memcpy of UmqSetting::UMQ_PER_SC_WEIGHTS).
+     * Otherwise leave all-zero — production init_size_class_config() in
+     * umq_qbuf_pool.c:1595-1597 detects all-zero and falls back to all-1 equal
+     * weights. Setting weights[i]=0 makes SC i lazy (no initial reserve,
+     * expansion-pool-only — same semantics as the removed
+     * lazy_init_block_size_threshold field, but per-SC instead of threshold-based). */
+    if (weightsSet) {
+        for (uint32_t i = 0; i < count; i++) {
+            cfg.per_sc_weights[i] = weights[i];
+        }
+    }
     cfg.disable_malloc_escape = !escapeEnable;
     cfg.expansion_threshold = expThreshold;
     cfg.tls_expand_qbuf_pool_depth = tlsExpandBudget;
@@ -626,21 +710,39 @@ int DoInit(const std::vector<std::string> &args)
         g_workers.push_back(std::move(w));
     }
 
-    printf("pool inited ok (threads=%u count=%u mult=%u base=%u mode=%s scaleCap=%s totalSz=%lu poolMaxSz=%lu "
-           "expSlotSz=%lu lazyThreshold=%lu escape=%s expThreshold=%u tlsExpandBudget=%lu)\n",
-           threads, count, mult, umq_buf_size_small(), (mode == UMQ_BUF_SPLIT ? "split" : "combine"),
+    /* Build blockSizes/weights display strings for printf + action log.
+     * When not set, show "default" so the log reflects which path was taken
+     * (all-zero → production all-1 fallback). */
+    char blockSizesStr[128] = {0};
+    {
+        int n = 0;
+        for (uint32_t i = 0; i < count; i++) {
+            n += snprintf(blockSizesStr + n, sizeof(blockSizesStr) - n, "%s%u", (i ? "," : ""), blockSizes[i]);
+        }
+    }
+    char weightsStr[128] = {0};
+    if (weightsSet) {
+        int n = 0;
+        for (uint32_t i = 0; i < count; i++) {
+            n += snprintf(weightsStr + n, sizeof(weightsStr) - n, "%s%u", (i ? "," : ""), weights[i]);
+        }
+    } else {
+        snprintf(weightsStr, sizeof(weightsStr), "default(1,1)");
+    }
+
+    printf("pool inited ok (threads=%u count=%u mode=%s scaleCap=%s totalSz=%lu poolMaxSz=%lu "
+           "expSlotSz=%lu blockSizes=%s weights=%s escape=%s expThreshold=%u tlsExpandBudget=%lu)\n",
+           threads, count, (mode == UMQ_BUF_SPLIT ? "split" : "combine"),
            (scaleCapEnable ? "on" : "off"), (unsigned long)totalSz, (unsigned long)poolMaxSz,
-           (unsigned long)expSlotSz,
-           (lazyThreshold == UINT64_MAX ? (unsigned long)0 : (unsigned long)lazyThreshold),
+           (unsigned long)expSlotSz, blockSizesStr, weightsStr,
            (escapeEnable ? "on" : "off"), expThreshold, (unsigned long)tlsExpandBudget);
     char act[512];
     snprintf(act, sizeof(act),
-             "init threads=%u count=%u mult=%u base=%u mode=%s scaleCap=%s totalSz=%lu poolMaxSz=%lu "
-             "expSlotSz=%lu lazyThreshold=%lu escape=%s expThreshold=%u tlsExpandBudget=%lu",
-             threads, count, mult, umq_buf_size_small(), (mode == UMQ_BUF_SPLIT ? "split" : "combine"),
+             "init threads=%u count=%u mode=%s scaleCap=%s totalSz=%lu poolMaxSz=%lu "
+             "expSlotSz=%lu blockSizes=%s weights=%s escape=%s expThreshold=%u tlsExpandBudget=%lu",
+             threads, count, (mode == UMQ_BUF_SPLIT ? "split" : "combine"),
              (scaleCapEnable ? "on" : "off"), (unsigned long)totalSz, (unsigned long)poolMaxSz,
-             (unsigned long)expSlotSz,
-             (lazyThreshold == UINT64_MAX ? (unsigned long)0 : (unsigned long)lazyThreshold),
+             (unsigned long)expSlotSz, blockSizesStr, weightsStr,
              (escapeEnable ? "on" : "off"), expThreshold, (unsigned long)tlsExpandBudget);
     g_actions.push_back(act);
     return 0;

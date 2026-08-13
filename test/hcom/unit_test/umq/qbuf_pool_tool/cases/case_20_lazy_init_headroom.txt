@@ -1,6 +1,7 @@
 # case 20: lazy 1M alloc with headroom=512
 # Format: alloc <size> [num] [headroom]
-init count=3 mult=16 base=4K mode=split scaleCap=on totalSz=200M lazyThreshold=1M threads=1
+# weights=1,1,0 — sc2 (1M) is lazy (weight 0).
+init count=3 blockSizes=4K,64K,1M mode=split scaleCap=on totalSz=200M weights=1,1,0 threads=1
 thread_0 alloc 524288 1 512
 info
 thread_0 free all

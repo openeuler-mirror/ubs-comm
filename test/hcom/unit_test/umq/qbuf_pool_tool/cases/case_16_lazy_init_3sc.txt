@@ -1,7 +1,8 @@
 # case 16: 3-SC [4K, 64K, 1M] with lazy 1M — basic alloc/free
-# Verifies: 1M SC starts empty, expansion triggered on first 1M alloc,
+# Verifies: 1M SC starts empty (weight=0 → lazy), expansion triggered on first 1M alloc,
 #           alloc from all 3 SCs works, free works.
-init count=3 mult=16 base=4K mode=split scaleCap=on totalSz=200M lazyThreshold=1M threads=1
+# weights=1,1,0 — sc2 (1M) has weight 0, no initial reserve (lazy SC).
+init count=3 blockSizes=4K,64K,1M mode=split scaleCap=on totalSz=200M weights=1,1,0 threads=1
 info
 thread_0 alloc 4096
 thread_0 alloc 65536

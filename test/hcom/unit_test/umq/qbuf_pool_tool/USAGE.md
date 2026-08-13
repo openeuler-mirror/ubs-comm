@@ -32,7 +32,7 @@ done
 
 | 命令 | 形式 | 执行者 | 说明 |
 |---|---|---|---|
-| `init` | `init count=2 mult=16 base=4K mode=split scaleCap=on totalSz=200M tlsBudget=0 poolMaxSz=0 expSlotSz=0 lazyThreshold=0 escape=on expThreshold=0 tlsExpandBudget=0 threads=1` | 主线程 | key=value 顺序无关,缺省用默认;`threads=N` 启动 N 工作线程。**下限:threads≥1**(无上限,但 threads>8 时 spinlock 自旋烧 CPU,见 case_13) |
+| `init` | `init count=2 blockSizes=4K,64K mode=split scaleCap=on totalSz=200M tlsBudget=0 poolMaxSz=0 expSlotSz=0 weights=2,1 escape=on expThreshold=0 tlsExpandBudget=0 threads=1` | 主线程 | key=value 顺序无关,缺省用默认;`threads=N` 启动 N 工作线程。**下限:threads≥1**(无上限,但 threads>8 时 spinlock 自旋烧 CPU,见 case_13)。`blockSizes=` 必填(无 `mult` 几何级数回退),`weights=` 缺省时生产代码兜底 `{1,1}` 等权 |
 | `thread_K alloc` | `thread_K alloc <size> [num=1] [headroom=0]` | worker K | 分配,size 支持 `4K`/`64K`/`1M` 后缀;输出每个 buf 的 sc/ptr/buf_size。**上限:num≤1000** |
 | `thread_K free` | `thread_K free <idx>` 或 `thread_K free all` | worker K | idx 是该 worker 的 alloced 索引(per-thread,erase 后前移);free all 清该线程全部 |
 | `info` | `info` | 主线程 | 全量状态(开发调试用,~50 行) |
@@ -47,11 +47,22 @@ done
 | `poolMaxSz` | `umq_buf_pool_max_size` | 2GB(=0 时) | **总内存 ceiling** = 初始池 + 全部 expansion 槽。硬上限 6GB(`scaleCap=on` 时 `poolMaxSz>6G` 会被 umq_qbuf_pool_init 拒绝) |
 | `expSlotSz` | `expansion_size` | 32MB(=0 时) | **per-slot 目标内存**(每次 expansion 想"加"多少)。经量化(÷blk_size→÷sub_slot_blk_count→×2MB)后变成实际 `slot.total_buf_size`,与 `expSlotSz` 不严格相等 |
 | `tlsBudget` | `tls_pool_mem_budget` | 96MB(=0 时) | 全局 TLS bytes cap |
-| `lazyThreshold` | `lazy_init_block_size_threshold` | UINT64_MAX(=0 时) | **lazy init 块大小阈值**。`blk_size >= lazyThreshold` 的 SC 在 init 时不预分配内存,首次 alloc 才触发 expansion。设为 1M 即让 1M SC 走 lazy 路径。默认 UINT64_MAX(显示为 0)= 关闭 lazy init(所有 SC 在 init 时全量预分配) |
+| `blockSizes` | `explicit_block_sizes[]` | 未设置→mult 几何级数回退 | **显式 per-SC block_size 数组**(commit 600d24a 后替代 `size_class_step_multiplier`)。格式:`blockSizes=4K,64K` 或 `4K,32K,128K`,逗号分隔,token 数必须等于 `count`。生产路径见 `umq_backend.cpp:67-69` memcpy `UmqSetting::UMQ_EXPLICIT_BLOCK_SIZES = {4096, 65536}`。**未设置时**工具用 `mult` 计算几何级数 `base * mult^i`(默认 `mult=16 base=4K` → `{4K, 64K}` 巧合与生产一致),但只能表达几何级数——非几何分布(如 `{4K, 32K, 128K}`)必须用 `blockSizes=`。token 支持 K/M/G 后缀(`ParseSize`) |
+| `weights` | `per_sc_weights[]` | 未设置→全 0→生产兜底 {1,1} | **per-SC 分配权重数组**(commit 600d24a 后替代 `lazy_init_block_size_threshold`)。格式:`weights=2,1` 或 `1,1,0`,逗号分隔,token 数必须等于 `count`。**特殊值 0 = lazy SC**(init 时不预分配,首次 alloc 触发 expansion,替代旧的 `lazyThreshold` 阈值机制,改为 per-SC 粒度控制)。生产路径见 `umq_backend.cpp:70-72` memcpy `UmqSetting::UMQ_PER_SC_WEIGHTS = {2, 1}`(4K 拿 2x 份额避免 expansion)。**未设置时** `cfg.per_sc_weights[]` 全 0,生产代码 `umq_qbuf_pool.c:1595-1597` 检测全 0 → 回退默认 `{1, 1}` 等权 |
 | `escape` | `disable_malloc_escape`(取反) | on(=启用 escape) | **malloc escape 开关**。`escape=off` 时 `cfg.disable_malloc_escape=true`,escape 路径关闭:`umq_qbuf_escape_alloc` 立即返回 EINVAL(`umq_qbuf_pool.c:2034`)、`umq_normal_qbuf_alloc` 跳过内部 escape 分支(`:2143`/`:2182`)。用于测试 pool 耗尽时返回 ENOMEM 而非 fallback 到 malloc escape 的场景 |
 | `expThreshold` | `expansion_threshold` | 0(→生产默认 30) | **expansion 触发水位百分比**。控制 `trigger_expand_block_num = expansion_block_count * threshold / 100`。0 时生产代码取 `QBUF_POOL_DEFAULT_EXPANSION_THRESHOLD`(=30%)。范围 **[1, 100]**,越界 init 返回 EINVAL(`umq_qbuf_pool.c:1225-1228`)。高值(如 90)= expansion 更早触发;低值(如 5)= 滞后触发 |
 | `tlsExpandBudget` | `tls_expand_mem_budget` | 0(→生产默认 7/8 tlsBudget) | **per-thread TLS bytes cap**。0 时生产代码取 `umq_qbuf_pool_expand_max(tls_pool_mem_budget)` = 7/8 的 `tlsBudget`(`umq_qbuf_pool.c:1214-1216`)。控制 TLS fetch 截断:`local_total_bytes + delta > tlsExpandBudget` 时截断 delta(`:1666-1669`)。与 `tlsBudget`(全局所有线程总 cap)独立语义 |
-| `count`/`mult`/`base`/`mode`/`scaleCap`/`threads` | (对应字段) | 见示例 | 见上表说明 |
+| `count`/`mode`/`scaleCap`/`threads` | (对应字段) | 见示例 | `count` 是 SC 数量(1..UMQ_SIZE_CLASS_MAX,默认 2);**`mult` 和 `base` 参数已移除**——`base` 从 `blockSizes[0]` 自动推导(经 `BlkSizeToEnum` 反向映射) |
+
+**`blockSizes=` 历史**(commit 600d24a 后):
+- 旧字段 `size_class_step_multiplier`(单一整数,几何级数 `base * mult^i`)已从 `qbuf_pool_cfg_t` 移除,改为显式数组 `explicit_block_sizes[]`
+- 工具原 `mult` 参数(几何级数回退)和 `base` 参数(显式枚举)已**彻底移除**——`base` 现从 `blockSizes[0]` 自动推导(经 `utils.cpp` 的 `BlkSizeToEnum()` 反向映射,4096→`BLOCK_SIZE_4K` 等),避免冗余参数
+- `blockSizes=` 现为**必填**参数(无回退);token 支持 K/M/G 后缀(`ParseSize`),如 `4K,64K` 或 `4096,65536`
+
+**`weights=` 与旧 `lazyThreshold` 的关系**(commit 600d24a 后):
+- 旧字段 `lazy_init_block_size_threshold`(单一阈值,blk_size ≥ 阈值的 SC 走 lazy)已被移除,改为 per-SC 数组 `per_sc_weights[]`
+- `weights[i]=0` 即该 SC lazy(语义与旧 `lazyThreshold` 等价,但粒度从"阈值"改为"per-SC")
+- 旧用例 `case_16~20` 已从 `lazyThreshold=1M` 迁移到 `weights=1,1,0`(3 SCs,sc2 即 1M lazy)
 
 **`poolMaxSz` 与 `expSlotSz` 的关键区别**(易混):
 - `poolMaxSz` 是**总上限**,经派生 `expansion_mem_size_max = poolMaxSz - 初始池大小` 后,用 CAS 限制 `exp_total_mem_pool_size`(当前已用 expansion 内存)。**这才是真正"限制总内存"的配置**。
@@ -256,21 +267,23 @@ done
 
 | 用例 | 场景 | 验证点 | 退出码 |
 |---|---|---|---|
-| `case_14_burst_alloc_free_shrink.txt` | 10000 sc1 buf burst(10 批×1000,共 655360000 字节)+ free all + 5 次 status + 最终 info | 修复前 TLS sc1 bytes=62MB(inflated)、`expansion_count=15`(不收缩);修复后 <10MB、`expansion_count<=2`(大部分收缩)。**注意**:工具限制单次 alloc num≤1000,故 10000 拆 10 批 | 0 |
+| `case_14_burst_alloc_free_shrink.txt` | 10000 sc1 buf burst(10 批×1000,共 655360000 字节)+ free all + 5 次 status + 最终 info | 修复前 TLS sc1 buf=62K(inflated)、`expansion_count=15`(不收缩);修复后 <10K、`expansion_count<=2`(大部分收缩)。**注意**:工具限制单次 alloc num≤1000,故 10000 拆 10 批 | 0 |
 | `case_15_sustained_burst_stability.txt` | `repeat 1000` 轮 burst alloc 1000 sc1 + free all + 最终 status/info | 修复前 expansion memory 单调增长(每轮 burst 留 residual);修复后稳定(cap 不膨胀、slot 收缩) | 0 |
 
-### 4.6 lazy init 用例(新增 case_16~20)
+### 4.6 lazy init 用例(case_16~20)
 
 > **编号说明**:`case_16_lazy_init_3sc` 与 §4.3 的 `case_16_field_mapping_rejected` 共用编号 case_16;`case_17_lazy_init_multi_expand` 与 §4.7 的 `case_17_without_data` 共用编号 case_17。batch 跑批时同号用例都会执行——建议未来重编号(见 §10 已知问题)。
 
-验证 `lazyThreshold` 参数:blk_size ≥ 阈值的 SC 在 init 时不预分配,首次 alloc 触发 expansion。
+验证 `weights=` 参数中 weight=0 的 lazy SC 行为:weight=0 的 SC 在 init 时不预分配,首次 alloc 触发 expansion。
+
+> **历史**:这 5 个用例原使用 `lazyThreshold=1M`(基于 `lazy_init_block_size_threshold` 阈值字段),commit `600d24a` 移除该字段改为 per-SC `per_sc_weights[]` 数组后,用例迁移到 `weights=1,1,0`(sc2 即 1M SC weight=0 = lazy)。同时把 `mult=16 base=4K` 改为更显式的 `blockSizes=4K,64K,1M`,并修复 case_17/19 中误用的 `expSz=` 旧名(应 `expSlotSz=`)。
 
 | 用例 | 场景 | 验证点 |
 |---|---|---|
-| `case_16_lazy_init_3sc.txt` | 3-SC [4K, 64K, 1M] with `lazyThreshold=1M`,基础 alloc/free | 1M SC init 时为空(`info` 段3 `g_w_data=0`);首次 alloc 1M 触发 expansion;3 个 SC alloc + free all 正常 |
-| `case_17_lazy_init_multi_expand.txt` | lazy 1M 多轮 expansion,`expSz=2M`(2 块/轮),4 个 1M alloc | 触发 2 轮 expansion(每轮 2 块);`info` 段3 `exp_count`/`exp_total_blk` 反映多轮累积 |
+| `case_16_lazy_init_3sc.txt` | 3-SC `blockSizes=4K,64K,1M` `weights=1,1,0`,基础 alloc/free | 1M SC init 时为空(`info` 段3 `glbl_free=0`);首次 alloc 1M 触发 expansion;3 个 SC alloc + free all 正常 |
+| `case_17_lazy_init_multi_expand.txt` | lazy 1M 多轮 expansion,`expSlotSz=2M`(2 块/轮),4 个 1M alloc | 触发 2 轮 expansion(每轮 2 块);`info` 段3 `exp_count`/`exp_total_blk` 反映多轮累积 |
 | `case_18_lazy_init_combine.txt` | lazy 1M + COMBINE 模式(`mode=combine`) | lazy init 与 COMBINE 模式叠加正确:buf_size = block_size(无 header 分离);1M SC 同样走 lazy 路径 |
-| `case_19_lazy_init_concurrent.txt` | 8 worker 并发跨 SC alloc(t0-3 alloc 4K、t4-5 alloc 64K、t6-7 alloc 1M),`expSz=4M` | per-sc expansion 隔离:1M SC 的 expansion 不被 4K/64K 并发 alloc 干扰;`status` 守恒 + per-thread TLS 隔离 |
+| `case_19_lazy_init_concurrent.txt` | 8 worker 并发跨 SC alloc(t0-3 alloc 4K、t4-5 alloc 64K、t6-7 alloc 1M),`expSlotSz=4M` | per-sc expansion 隔离:1M SC 的 expansion 不被 4K/64K 并发 alloc 干扰;`status` 守恒 + per-thread TLS 隔离 |
 | `case_20_lazy_init_headroom.txt` | lazy 1M + `headroom=512`(`thread_0 alloc 524288 1 512`) | lazy init 与 headroom 叠加:alloc 时携带 headroom 元数据,buf_size 反映 block_size + headroom |
 
 ### 4.7 without_data 路径用例(新增 case_17_without_data)
@@ -285,15 +298,16 @@ done
 
 **关键配置**:`scaleCap=off`(`disable_scale_cap=true`)让 `init_split_mode_layout` 预分配 without_data pool(`umq_qbuf_pool.c:1283-1299`,`head_without_data_count = total_blk_num * UMQ_EMPTY_HEADER_COEFFICIENT`),使 alloc 0 N 直接命中 global without_data pool 无需 expansion。
 
-### 4.8 新增 init 参数用例(case_24~26)
+### 4.8 新增 init 参数用例(case_24~27)
 
-补齐 `qbuf_pool_cfg_t` 中此前工具未暴露的 3 个字段:`disable_malloc_escape`、`expansion_threshold`、`tls_expand_mem_budget`。
+补齐 `qbuf_pool_cfg_t` 中此前工具未暴露的字段:`disable_malloc_escape`、`expansion_threshold`、`tls_expand_mem_budget`、`explicit_block_sizes[]`、`per_sc_weights[]`。
 
 | 用例 | 场景 | 验证点 | 退出码 |
 |---|---|---|---|
 | `case_24_escape_disabled.txt` | `escape=off` + 小 pool(4M),alloc 100(范围内)+ alloc 700(超 pool) | (1) init 段2 `disable_malloc_escape=1` (2) 范围内 alloc 成功 (3) 超 pool alloc **失败**(ret≠0),无 escape fallback (4) 段9 `escape_buf_cnt=0`(无 escape buf 创建)。对比默认 `escape=on`:同场景会静默创建 escape buf | 0 |
 | `case_25_expansion_threshold.txt` | `expThreshold=90`(激进早 expansion) + alloc 100 | (1) init 段2 `expansion_threshold=90` (2) expansion 在 90% 水位触发(比默认 30% 更早)。注:`expThreshold=0` 不报错,生产代码取默认 30(`:1223-1224`);`expThreshold=200` 越界 init 返回 EINVAL(`:1225-1228`) | 0 |
-| `case_26_tls_expand_budget.txt` | `tlsBudget=96M` + `tlsExpandBudget=1M` + 2 线程各 alloc 100 | (1) init 段2 `tls_expand_mem_budget=1048576` (2) 段5 每线程 `CurCap ≤ 1M`(对比默认 84M = 7/8×96M) (3) 段7 每线程 `sc0 tls_bytes ≤ 1M`。证明 per-thread cap 独立于全局 `tlsBudget` | 0 |
+| `case_26_tls_expand_budget.txt` | `tlsBudget=96M` + `tlsExpandBudget=1M` + 2 线程各 alloc 100 | (1) init 段2 `tls_expand_qbuf_pool_depth=1048576` (2) 段5 每线程 `CurCap ≤ 256`（1M/4K=256，对比默认 84M/4K=21504） (3) 段7 每线程 `sc0 tls_cap_cnt ≤ 256`。证明 per-thread cap 独立于全局 `tlsBudget` | 0 |
+| `case_27_blockSizes_weights_field_mapping.txt` | `blockSizes=4K,64K` `weights=2,1` 正向(对齐生产默认) | (1) init 段2 `explicit_block_sizes=[4096,65536]` (2) 段3 `sc0 initial_blocks` 约为 `sc1` 的 32x(`2x weight × 64K/4K`)(3) 跨 SC alloc/free 正常。**对齐生产**:`UmqSetting::UMQ_EXPLICIT_BLOCK_SIZES={4096,65536}` `UMQ_PER_SC_WEIGHTS={2,1}` 经 `umq_backend.cpp:67-72` memcpy 路径,工具与生产走相同代码路径 | 0 |
 
 **字段对照**:
 
@@ -302,6 +316,8 @@ done
 | `escape` | `disable_malloc_escape`(取反) | false(escape 启用) | `umq_qbuf_pool.c:2034/2143/2182/2481` |
 | `expThreshold` | `expansion_threshold` | 30(`QBUF_POOL_DEFAULT_EXPANSION_THRESHOLD`) | `umq_qbuf_pool.c:1111/1229/1311/1330/1393/1412` |
 | `tlsExpandBudget` | `tls_expand_mem_budget` | 7/8 × `tlsBudget`(`umq_qbuf_pool_expand_max`) | `umq_qbuf_pool.c:1214-1216/1666-1669` |
+| `blockSizes` | `explicit_block_sizes[]` | 未设→`mult` 几何级数回退(`base * mult^i`) | `umq_backend.cpp:67-69`(memcpy `UmqSetting::UMQ_EXPLICIT_BLOCK_SIZES`) |
+| `weights` | `per_sc_weights[]` | 未设→全 0→生产兜底 `{1,1}` | `umq_backend.cpp:70-72`(memcpy `UmqSetting::UMQ_PER_SC_WEIGHTS`),`umq_qbuf_pool.c:1586-1599`(默认回退) |
 
 
 ## 5. status 输出示例（case_06 actions 段后）
@@ -309,7 +325,7 @@ done
 ```
 ====================[ status ]====================
 actions (8):
-  [1] init threads=3 count=2 mult=16 base=4096 mode=split scaleCap=on totalSz=209715200
+  [1] init threads=3 count=2 mode=split scaleCap=on totalSz=209715200 poolMaxSz=0 expSlotSz=0 blockSizes=4096,65536 weights=default(1,1) escape=on expThreshold=0 tlsExpandBudget=0
   [2] [t0] alloc 4096 -> sc=0, 1 buf
   [3] [t0] alloc 32768 -> sc=1, 1 buf
   [4] [t1] alloc 65536 -> sc=1, 1 buf
@@ -325,18 +341,19 @@ held allocs:
   [t2][7] alloc 70000 -> sc=1, 1/2 bufs held
 pool state (per-sc global/alloced/exp + per-thread tls):
   sc | blk_size | global | alloced | exp
-  0  | 4096     | 24504  | 1        | 0
-  1  | 65536    | 1580   | 5        | 0
+  0  | 4096     | 2816   | 1        | 0
+  1  | 65536    | 2816   | 5        | 0
   per-thread TLS:
-    t0 (tid=129814476351168)
-      sc0: buf=63   bytes=262144
-      sc1: buf=8    bytes=524288
-    t1 (tid=129814467958464)
-      sc0: buf=0    bytes=0
-      sc1: buf=16   bytes=1048576
-    t2 (tid=129814459565760)
-      sc0: buf=0    bytes=0
-      sc1: buf=8    bytes=524288
+    t0 (tid=1265)
+      sc0: buf=63   cap=64
+      sc1: buf=8    cap=64
+    t1 (tid=1266)
+      sc0: buf=0    cap=0
+      sc1: buf=16   cap=64
+    t2 (tid=1267)
+      sc0: buf=0    cap=0
+      sc1: buf=8    cap=64
+  Pool OS Mem Claimed: 209715200 bytes (initial=209715200 + expansion=0 + escape=0)
 ==================================================
 ```
 
@@ -344,11 +361,13 @@ pool state (per-sc global/alloced/exp + per-thread tls):
 
 1. **actions** — 完整动作历史（含 `[tK]` 前缀，alloc/free 都记录）
 2. **held allocs** — 当前持有（去掉 alloc 又 free 的，`[tK][actions_idx]` 格式，显示 `remaining/total` 如 `1/2 bufs held`）
-3. **pool state** — per-sc `global/alloced/exp`（全局总和）+ `per-thread TLS` 子表（每 thread 一块含 tid，sc 分行 buf/bytes）
+3. **pool state** — per-sc `global/alloced/exp`（全局总和）+ `per-thread TLS` 子表（每 thread 一块含 kernel tid，sc 分行 `buf/cap`）+ `Pool OS Mem Claimed` 行（initial + expansion + escape 三部分总和）
 
 ### 守恒一眼可见
 
-每 sc `global + tls + alloced` 恒定。如 sc0：`global 24504 + tls 63 + alloced 1 = 24568`（初始 fetch 后）；sc1：`global 1580 + tls(t0 8 + t1 16 + t2 8) 32 + alloced 5 = 1617`。
+每 sc `global + tls + alloced` 恒定。如 sc0：`global 2816 + tls 63 + alloced 1 = 2880`（init 总块数）；sc1：`global 2816 + tls(t0 8 + t1 16 + t2 8) 32 + alloced 5 = 2853` ≈ 2880（alloc 70000 占用 2 个 64K buf，故 tls 略多于 fetch）。
+
+> **注**：`tid` 是 kernel TID（`syscall(SYS_gettid)`，小数字），与生产代码 `g_thread_cache.stats.tid` 一致；非 `pthread_self()` 地址（旧文档示例如 `129814476351168` 是 pthread_t 地址，已废弃）。`cap` 是 TLS per-SC 容量上限（count，非 bytes），`buf` 是当前 TLS 缓存的 buf 数。
 
 ## 6. info 输出（全量，~9 段）
 
@@ -356,14 +375,14 @@ pool state (per-sc global/alloced/exp + per-thread tls):
 
 | 段 | 标题 | 关键列 | 说明 |
 |----|------|--------|------|
-| 1 | Global Pool Config | Type/Mode/TotalSize/TotalBlk/BlkSize/Headroom/DataSize/BufSize/UmqBufSize/FreeBlk/FreeSize | 池总览（raw 数值） |
-| 2 | Pool Config [Small] | size_class_count/size_class_step_multiplier/per_sc_block_count/disable_scale_cap/disable_malloc_escape/expansion_size/expansion_threshold/expansion_mem_size_max/exp_total_mem_pool_size/tls_pool_mem_budget/exp_slot_used_count | 配置参数（init key=value 直接对照） |
-| 3 | Per-SizeClass State | sc/blk_size/data_off/data_len/header_off/g_w_data/g_wo_data/exp_count/exp_total_blk/exp_total_exp/exp_total_shrink | per-sc 状态；地址列改相对偏移（pool base = sc[0].data_region_start）；`g_with`→`g_w_data`、`g_without`→`g_wo_data` |
-| 4 | Expansion Pool | Type/ExpandCnt/TotalBlk/FreeBlk/MemSize/AccExpCnt/AccShrinkCnt | WithData + WithoutData 两行 |
+| 1 | Global Pool Config | Type/Mode/TotalSize/TotalBlk/BlkSize/Headroom/DataSize/BufSize/UmqBufSize/FreeBlk/FreeSize/NoBufFreeBlk/NoBufFreeSize | 池总览（raw 数值），含 without_data pool 的 NoBuf 列 |
+| 2 | Pool Config [Normal] | size_class_count/blk_size[]/per_sc_block_count/disable_scale_cap/disable_malloc_escape/expansion_size/expansion_threshold/batch_count/expansion_mem_size_max/exp_total_mem_pool_size/tls_qbuf_pool_depth/tls_expand_qbuf_pool_depth/exp_slot_used_count | 配置参数（init key=value 直接对照）；`blk_size[]` 是 `explicit_block_sizes[]` 的 DFX 别名；**`per_sc_weights[]` 不在 DFX 输出中**（生产代码内部使用，仅在 init 时影响 `per_sc_block_count` 分配） |
+| 3 | Per-SizeClass State | sc/blk_size/glbl_free/hdr_free/exp_slots/exp_total_blk/exp_total_exp/exp_total_shrink/glbl_total/cap/exp_free/trig_expand | per-sc 状态；`glbl_free` 是 global 可用 buf 数（with_data）；`hdr_free` 是 without_data pool 可用数（sc0 列）；`exp_slots`/`exp_free` 是 expansion 槽位与可用块；`trig_expand` 是触发 expansion 的水位阈值 |
+| 4 | Expansion Pool | Type/ExpandCnt/TotalBlk/FreeBlk/MemSize/AccExpCnt/SyncExpCnt/AsyncExpCnt/AccShrinkCnt + `partial_slot_count: WithData=N WithoutData=N` | WithData + WithoutData 两行 + partial_slot_count 单行（部分填充槽统计） |
 | 5 | Per-Thread TLS Pool Stats (WithData) | Type/TID/CurCap/CurBuf/AccFetchCnt/AccFetchBuf/AccReturnCnt/AccReturnBuf/AccAllocCnt/AccFreeCnt | `total` 行 + 每 thread 一行；`AccAlloc`→`AccAllocCnt`、`AccFree`→`AccFreeCnt`（Cnt 后缀统一） |
 | 6 | Per-Thread TLS Pool Stats (WithoutData) | 同上列名 | 借用 header 场景，多数情况下全 0 |
-| 7 | Per-Thread Per-SC TLS (WithData) | sc/tls_buf_cnt/tls_bytes | per-thread per-sc 细分（`local_qbuf_pool_num==0` 时整段跳过） |
-| 8 | Derived Metrics | Pool/TotalSize/FreeSize/Utilization/TlsLocality/AllocMinusFree | 派生指标：`utilization=(total-free)/total%`、`tls_locality=tls/(tls+global)%`、`alloc_minus_free=AccAlloc-AccFree`（leak 探针，应=0 或=tls cur_buf 总和）；size 列同时显示 raw + K/M/G 单位 |
+| 7 | Per-Thread Per-SC TLS (WithData) | sc/tls_buf_cnt/tls_cap_cnt | per-thread per-sc 细分（`local_qbuf_pool_num==0` 时整段跳过）；`tls_buf_cnt` 是当前 TLS 缓存 buf 数，`tls_cap_cnt` 是 per-SC 容量上限（count，非 bytes） |
+| 8 | Derived Metrics | Pool/TotalSize/TotalCnt/FreeSize/FreeCnt/Utilization/TlsLocality/AllocMinusFree + 每行 `Normal-scN` 子行 | 派生指标：`utilization=(total-free)/total%`、`tls_locality=tls/(tls+global)%`、`alloc_minus_free=AccAlloc-AccFree`（leak 探针，应=0 或=tls cur_buf 总和）；size 列同时显示 raw + K/M/G 单位；per-SC 子行独立显示各 SC 利用率 |
 | 9 | Escape | escape_buf_cnt | 加 `== [ Escape ] ==` 三段式框架，与其他段一致 |
 
 ## 7. 测试场景对照表
@@ -371,14 +390,14 @@ pool state (per-sc global/alloced/exp + per-thread tls):
 | 测试目的 | 用例 / 命令 | 关键观察点 |
 |---|---|---|
 | 多级 sc 路由正确 | case_01 / `alloc 4096`+`alloc 65536` | alloc 输出 `sc=0` / `sc=1`；info 段 3 Per-SizeClass `blk_size=4096/65536` 反推 |
-| 多级结构初始化 | case_01 `info` 段 2+3 | 段 2 `size_class_count=2`、`size_class_step_multiplier=16`；段 3 `blk_size=4096`(sc0) / `65536`(sc1)、`data_off/data_len` 分段 |
-| TLS 字节预算机制 | case_01 `info` 段 5+7 alloc 前后 | 段 5 `CurCap`（=bytes_with_data）累加（不随 alloc 递减）；段 7 per-sc `tls_bytes` |
+| 多级结构初始化 | case_01 `info` 段 2+3 | 段 2 `size_class_count=2`、`blk_size[0]=4096`/`blk_size[1]=65536`；段 3 `blk_size=4096`(sc0) / `65536`(sc1)、`glbl_free`/`hdr_free` 分行 |
+| TLS 字节预算机制 | case_01 `info` 段 5+7 alloc 前后 | 段 5 `CurCap`（=TLS 总 buf 容量）累加（不随 alloc 递减）；段 7 per-sc `tls_cap_cnt` 是 per-SC 容量上限 |
 | TLS fetch 批量预取 | case_07 阶段1 `info` 段 5 | `AccFetchBuf=320`（5 批×64），`AccAllocCnt=300` |
 | free 还 TLS 非 global | case_07 阶段2 `info` 段 5 | free all 后 `CurBuf` 升到 fetch 量（320），`FreeBlk` 不变（actual==cap） |
 | self_shrink 归还 global | case_07 阶段3 `info` 段 5+段 8 | alloc 1 触发 shrink，`CurBuf` 降、`FreeBlk` 升；段 8 `TlsLocality` 同步下降 |
-| 多线程 TLS 隔离 | case_05/06 `status` 或 `info` 段 5 | 段 5 不同 `TID` 的行各自 `AccFetchBuf`/`CurBuf` 独立 |
+| 多线程 TLS 隔离 | case_05/06 `status` 或 `info` 段 5 | 段 5 不同 `TID`（kernel TID 小数字）的行各自 `AccFetchBuf`/`CurBuf` 独立 |
 | per-thread 泄漏检测 | case_03/06 | `info` 段 8 `AllocMinusFree > 0`（运行中可见）；退出 `NOTE: thread K has N bufs unfreed` |
-| 守恒一眼可见 | case_04 `info` 段 3+5+8 | 每 sc：段 3 `g_w_data` + 段 5 `CurBuf` + alloced（=AccAlloc-AccFree） 恒等于 init 总块数；段 8 `Utilization` 与之对齐 |
+| 守恒一眼可见 | case_04 `info` 段 3+5+8 | 每 sc：段 3 `glbl_free` + 段 5 `CurBuf` + alloced（=AccAlloc-AccFree） 恒等于 init 总块数；段 8 `Utilization` 与之对齐 |
 | held allocs 过滤 | case_04 status | alloc+free 对隐藏，只显示仍持有的（`remaining/total`） |
 
 ## 8. 常见问题
@@ -507,7 +526,8 @@ test/hcom/unit_test/umq/qbuf_pool_tool/
     ├── case_23_stress_free_idx.txt          # 长稳 free <idx> 模式 (alloc_ops 清空验证)
     ├── case_24_escape_disabled.txt          # escape=off + pool 耗尽验证 — §4.8
     ├── case_25_expansion_threshold.txt       # expThreshold 水位控制 — §4.8
-    └── case_26_tls_expand_budget.txt        # tlsExpandBudget per-thread cap — §4.8
+    ├── case_26_tls_expand_budget.txt          # tlsExpandBudget per-thread cap — §4.8
+    └── case_27_blockSizes_weights_field_mapping.txt  # blockSizes=/weights= 字段映射 — §4.8
 ```
 
 ## 10. 已知问题
@@ -539,6 +559,10 @@ cases/ 目录存在 4 组共用编号的文件:
 | `disable_malloc_escape` | 不支持 | 已补齐(§4.8) | init 参数 `escape`,case_24 验证 |
 | `expansion_threshold` | 不支持 | 已补齐(§4.8) | init 参数 `expThreshold`,case_25 验证 |
 | `tls_expand_mem_budget` | 不支持 | 已补齐(§4.8) | init 参数 `tlsExpandBudget`,case_26 验证 |
+| `explicit_block_sizes` | (commit 600d24a 新增字段) | 已补齐(§4.8) | init 参数 `blockSizes`,case_27 验证。此前工具用 `mult` 几何级数近似,凑巧与生产 `{4K, 64K}` 一致但无法表达非几何分布 |
+| `per_sc_weights` | (commit 600d24a 新增字段) | 已补齐(§4.8) | init 参数 `weights`,case_27 验证。此前工具 `cfg.per_sc_weights[]` 全 0→生产代码兜底 `{1,1}`,与生产 `{2,1}` 不一致 |
+| `lazy_init_block_size_threshold` | (旧字段,已移除) | **已删除** | commit `600d24a` 移除该字段,改为 per-SC `per_sc_weights[i]==0` 表达 lazy。工具 `lazyThreshold` 参数同步移除,旧用例迁移到 `weights=1,1,0`(见 §4.6) |
+| `size_class_step_multiplier` | (旧字段,已移除) | **已删除** | commit `600d24a` 移除该字段,改为显式数组 `explicit_block_sizes[]`。工具原 `mult` 参数(几何级数回退)和 `base` 参数(显式枚举)已彻底移除——`base` 现从 `blockSizes[0]` 自动推导,`blockSizes=` 必填 |
 | `batch_mem_size` | 不支持 | **字段不存在** | `qbuf_pool_cfg_t` 中无此字段;全仓 grep 返回 0 匹配。疑为拼写错误或幻觉字段名,需向测试团队核实来源 |
 
 ### 10.3 build_qbuf_tool/ 构建产物目录

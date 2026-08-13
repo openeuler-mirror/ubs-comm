@@ -15,10 +15,11 @@
 # 本用例仅验证字段映射, 不涉及 expansion 触发, 故该差异不影响观察。
 #
 # 退出码: 0 (所有命令成功)
-init count=2 mult=16 base=4K mode=split scaleCap=on totalSz=200M poolMaxSz=6G threads=1
+init count=2 blockSizes=4K,64K mode=split scaleCap=on totalSz=200M poolMaxSz=6G threads=1
 # Expect stdout:
-#   pool inited ok (threads=1 count=2 mult=16 base=4096 mode=split
-#                  scaleCap=on totalSz=209715200 poolMaxSz=6442450944 expSlotSz=0)
+#   pool inited ok (threads=1 count=2 mode=split
+#                  scaleCap=on totalSz=209715200 poolMaxSz=6442450944 expSlotSz=0
+#                  blockSizes=4096,65536 weights=default(1,1) ...)
 #                  ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ 6G 边界值被接受, ==6G 通过
 
 # info 段2 Pool Config [Small] 应显示:
