@@ -11,6 +11,7 @@
 #ifndef STATISTICS_STATSMGR_H
 #define STATISTICS_STATSMGR_H
 
+#include <array>
 #include <atomic>
 #include <cmath>
 #include <iomanip>
@@ -18,7 +19,6 @@
 #include <limits>
 #include <mutex>
 #include <string>
-#include <vector>
 
 #include "cli_message.h"
 #include "common/ubsocket_logger.h"
@@ -35,18 +35,12 @@ public:
     const static uint32_t DEFAULT_PRECISION = 3;
     const static uint32_t TOTAL_PRECISION = 7;
 
-    Recorder(const char *name)
-    {
-        if (name == nullptr) {
-            throw std::runtime_error("Input invalid name");
-        }
-
-        m_name = name;
-        if (m_name.length() > NAME_WIDTH_MAX) {
-            throw std::runtime_error("Input name length(" + std::to_string(m_name.length()) + ") exceeds upper limit(" +
-                                     std::to_string(NAME_WIDTH_MAX) + ")");
-        }
-    }
+    /*
+     * Recorder 不再持有名字副本：统计项名字是编译期静态表（GetStatsStr），
+     * 每个 socket 的 Recorder 各存一份 std::string 纯属浪费（每链路 16~32B + 超过
+     * SSO 的名字还会额外堆分配）。打印时由调用方传入名字。
+     */
+    Recorder() = default;
 
     ALWAYS_INLINE void Update(uint32_t input)
     {
@@ -101,17 +95,17 @@ public:
         m_min = UINT32_MAX;
     }
 
-    void GetInfo(int fd, std::ostringstream &oss)
+    void GetInfo(int fd, const char *name, std::ostringstream &oss)
     {
         if (m_min == UINT32_MAX && m_max == 0) {
             /* When both the maximum and minimum values remain unchanged, it is considered that no statistical
              * information for this variable has been recorded, and a '-' is directly output. */
-            oss << std::left << std::setw(FD_WIDTH_MAX) << std::to_string(fd) << std::setw(NAME_WIDTH_MAX) << m_name
+            oss << std::left << std::setw(FD_WIDTH_MAX) << std::to_string(fd) << std::setw(NAME_WIDTH_MAX) << name
                 << std::setw(FIELD_WIDTH_MAX) << "-" << std::endl;
             return;
         }
 
-        oss << std::left << std::setw(FD_WIDTH_MAX) << std::to_string(fd) << std::setw(NAME_WIDTH_MAX) << m_name
+        oss << std::left << std::setw(FD_WIDTH_MAX) << std::to_string(fd) << std::setw(NAME_WIDTH_MAX) << name
             << std::setw(FIELD_WIDTH_MAX) << m_cnt << std::endl;
     }
 
@@ -152,7 +146,6 @@ private:
     double m_m2 = 0;
     uint32_t m_max = 0;
     uint32_t m_min = UINT32_MAX;
-    std::string m_name;
     static uint32_t m_title_len;
 };
 class StatsMgr {
@@ -179,17 +172,13 @@ public:
 
     bool InitStatsMgr()
     {
-        for (int i = 0; i < TRACE_STATE_TYPE_MAX; ++i) {
-            try {
-                m_recorder_vec.emplace_back(GetStatsStr((enum trace_stats_type)i));
-            } catch (std::exception &e) {
-                UBS_VLOG_ERR("Failed to construct statistics manager, %s\n", e.what());
-                return false;
-            }
-        }
-
+        /*
+         * 统计槽为定长内联数组，构造零堆分配（原实现按链路 emplace 16 个 Recorder：
+         * 构造函数与 SocketBase 构造函数各初始化一次，vector 无 reserve 倍增至
+         * capacity 16，每链路 _M_realloc_insert 常驻 1KB + 5 次扩容搬移）。
+         * 方法保留且幂等，兼容既有调用点。
+         */
         m_stats_enable = true;
-
         return true;
     }
 
@@ -343,7 +332,7 @@ public:
         }
 
         for (int i = 0; i < TRACE_STATE_TYPE_MAX; ++i) {
-            m_recorder_vec[i].GetInfo(fd, oss);
+            m_recorder_vec[i].GetInfo(fd, GetStatsStr(static_cast<enum trace_stats_type>(i)), oss);
         }
     }
 
@@ -371,7 +360,8 @@ public:
     }
 
 protected:
-    std::vector<Statistics::Recorder> m_recorder_vec;
+    /* 定长内联统计槽：随 Socket 对象一次分配，无独立堆内存，名字打印时查静态表 */
+    std::array<Statistics::Recorder, TRACE_STATE_TYPE_MAX> m_recorder_vec = {};
     bool m_stats_enable = false;
 };
 } // namespace Statistics

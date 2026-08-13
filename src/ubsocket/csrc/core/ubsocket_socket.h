@@ -37,10 +37,9 @@ public:
     static Result GenerateSocketCommOps(const SocketPtr &sock);
 
 public:
-    SocketBase(int fd, SocketType type) : Socket(fd, type)
-    {
-        stats_mgr_.InitStatsMgr();
-    }
+    /* stats_mgr_ 成员构造时已完成初始化；此处不再重复调用 InitStatsMgr（原先的
+     * 二次调用使每链路 Recorder 数量翻倍至 16 个，是统计内存翻倍的来源之一） */
+    SocketBase(int fd, SocketType type) : Socket(fd, type) {}
 
     ~SocketBase() override
     {
