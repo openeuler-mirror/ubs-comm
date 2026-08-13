@@ -50,7 +50,6 @@ public:
     static uint16_t UMQ_FC_DEFAULT_CREDIT;
     static uint16_t UMQ_FC_MAX_CREDIT;
     static uint16_t UMQ_FC_MIN_CREDIT;
-    static uint64_t UMQ_MEM_POOL_INIT_SIZE_MB;
     static uint64_t UMQ_MEM_POOL_MAX_SIZE_MB;
     static uint64_t UMQ_BUF_POOL_DEPTH;
     static bool UMQ_TINY_POOL_ENABLE;
@@ -61,8 +60,12 @@ public:
     static umq_buf_block_size_t IO_BLOCK_TYPE;
     static umq_buf_block_size_t UMQ_POOL_BASE_BLOCK_SIZE;
     static uint32_t UMQ_SIZE_CLASS_COUNT;
-    static uint32_t UMQ_EXPLICIT_BLOCK_SIZES[UMQ_SIZE_CLASS_MAX]; // [0..count-1] ascending block sizes, e.g. {4096, 32768, 131072}
-    static uint32_t UMQ_PER_SC_WEIGHTS[UMQ_SIZE_CLASS_MAX];         // [0..count-1] allocation weight, e.g. {2,1,1}
+    static uint32_t UMQ_EXPLICIT_BLOCK_SIZES[UMQ_SIZE_CLASS_MAX];
+    static uint64_t UMQ_SMALL_BUF_POOL_DEPTH;
+    static uint64_t UMQ_SMALL_GLOBAL_POOL_DEPTH;
+    static uint64_t UMQ_MIDDLE_BUF_POOL_DEPTH;
+    static uint64_t UMQ_MIDDLE_GLOBAL_POOL_DEPTH;
+    static uint32_t UMQ_MIDDLE_POOL_BLOCK_SIZE;
     static umq_trans_mode_t UMQ_TRANS_MODE;
     static int UMQ_PROCESS_SOCKET_ID;
     static std::vector<uint32_t> UMQ_ALL_SOCKET_IDS;
