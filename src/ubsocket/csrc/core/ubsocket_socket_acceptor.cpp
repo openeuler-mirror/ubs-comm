@@ -100,20 +100,21 @@ int Acceptor::AcceptAsync(const SocketPtr &sock, struct sockaddr *address, sockl
 
         UBS_VLOG_DEBUG("async accept execute. fd:%d", fd);
         ubSocket_async_accept_info.asyncTaskNum.fetch_add(1U);
-        bool exec_ret = ExecutorService::GetExecutorService()->Execute([this, fd, addr_tmp, len_tmp, peerIp, peerPort]() {
-            UBS_VLOG_DEBUG("async accept start. fd:%d\n", fd);
-            ProcessUBConnection(fd, peerIp);
-            TracePeerIp(fd, peerIp, peerPort);
-            {
-                Locker sLock(ubSocket_async_accept_info.lock);
-                ubSocket_async_accept_info.ready_queue.push(std::make_tuple(fd, addr_tmp, len_tmp));
-            }
+        bool exec_ret =
+            ExecutorService::GetExecutorService()->Execute([this, fd, addr_tmp, len_tmp, peerIp, peerPort]() {
+                UBS_VLOG_DEBUG("async accept start. fd:%d\n", fd);
+                ProcessUBConnection(fd, peerIp);
+                TracePeerIp(fd, peerIp, peerPort);
+                {
+                    Locker sLock(ubSocket_async_accept_info.lock);
+                    ubSocket_async_accept_info.ready_queue.push(std::make_tuple(fd, addr_tmp, len_tmp));
+                }
 
-            // 触发 eventfd 唤醒主 epoll 线程读取 ready_queue
-            wakeup_event_.WakeUpReadyEventFd(raw_fd_);
-            ubSocket_async_accept_info.asyncTaskNum.fetch_sub(1U);
-            UBS_VLOG_DEBUG("async accept success. fd:%d\n", fd);
-        });
+                // 触发 eventfd 唤醒主 epoll 线程读取 ready_queue
+                wakeup_event_.WakeUpReadyEventFd(raw_fd_);
+                ubSocket_async_accept_info.asyncTaskNum.fetch_sub(1U);
+                UBS_VLOG_DEBUG("async accept success. fd:%d\n", fd);
+            });
 
         if (!exec_ret) {
             ubSocket_async_accept_info.asyncTaskNum.fetch_sub(1U);
@@ -167,8 +168,8 @@ void Acceptor::TracePeerIp(int fd, const std::string &peerIp, int peerPort)
                 std::string local_ip = SocketConnHelper::ExtractIpFromSockAddr((struct sockaddr *)&local_addr);
                 int local_port = SocketConnHelper::ExtractPortFromSockAddr((struct sockaddr *)&local_addr);
 
-                UBS_VLOG_INFO("tcp accept local ip %s port %d, peer ip %s port %d, fd: %d\n", local_ip.c_str(), local_port,
-                              peerIp.c_str(), peerPort, fd);
+                UBS_VLOG_INFO("tcp accept local ip %s port %d, peer ip %s port %d, fd: %d\n", local_ip.c_str(),
+                              local_port, peerIp.c_str(), peerPort, fd);
             }
         }
     }
@@ -226,7 +227,7 @@ void Acceptor::ProcessUBConnection(int fd, const std::string &peerIp)
     uint64_t protocol_negotiation = 0;
     ssize_t protocol_negotiation_recv_size = 0;
     int ret = acceptor_ops_->ValidateProtocol(fd, protocol_negotiation, protocol_negotiation_recv_size);
-    if (ret > 0) {
+    if (ret > 0 || ret == -1) {
         UBS_VLOG_ERR("Protocol dismatch,Peer IP:%s, fd: %d\n", GetPeerIp().c_str(), fd);
         LibcApi::close(fd);
         return;
@@ -267,7 +268,7 @@ Result Acceptor::DoAccept(int new_fd, const std::string &peerIp)
     }
 
 #ifdef UBS_SPLIT_TRACE_ENABLED_COMPILE
-        new_socket_obj->TryCreateSplitTrace();
+    new_socket_obj->TryCreateSplitTrace();
 #endif
 
     auto newSocket = RefConvert<Socket, SocketBase>(new_socket_obj);
