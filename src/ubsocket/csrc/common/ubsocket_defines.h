@@ -152,7 +152,7 @@ constexpr uint32_t TX_SGE_MAX = 1;
 /* unsolicited bytes use the same setting as brpc
  * accumulated bytes exceed UNSOLICITED_BYTES_MAX will generate a solicited interrupt event at remote */
 constexpr uint32_t TX_UNSOLICITED_BYTES_MAX = 1048576;
-constexpr uint32_t NEGOTIATE_TIMEOUT_MS = 10;
+constexpr uint32_t NEGOTIATE_TIMEOUT_MS = 200000;
 constexpr uint32_t FLUSH_SOCKET_MSG_BUFFER_LEN = 1024;
 constexpr uint32_t FLUSH_TIMEOUT_MS = 200;
 constexpr uint32_t CONTROL_PLANE_TIMEOUT_MS = 200000;
@@ -222,13 +222,13 @@ constexpr uint32_t UBSOCKET_PROBE_BATCH_MAX = 500;
 
 /* TX-STAT: 发送侧流控统计探测（默认开启；采样间隔/落盘文件可配置） */
 constexpr bool UBSOCKET_TX_STAT_ENABLE_DEFAULT = true;
-constexpr uint32_t UBSOCKET_TX_STAT_INTERVAL_MS_DEFAULT = 1000;    /* 1s */
-constexpr uint32_t UBSOCKET_TX_STAT_INTERVAL_MS_MIN = 1000;       /* 下限 1s 硬约束 */
-constexpr uint32_t UBSOCKET_TX_STAT_INTERVAL_MS_MAX = 3600000;    /* 1h */
+constexpr uint32_t UBSOCKET_TX_STAT_INTERVAL_MS_DEFAULT = 1000; /* 1s */
+constexpr uint32_t UBSOCKET_TX_STAT_INTERVAL_MS_MIN = 1000;     /* 下限 1s 硬约束 */
+constexpr uint32_t UBSOCKET_TX_STAT_INTERVAL_MS_MAX = 3600000;  /* 1h */
 constexpr uint32_t UBSOCKET_TX_STAT_MAX_MB_DEFAULT = 64;
 constexpr uint32_t UBSOCKET_TX_STAT_MAX_MB_MIN = 1;
 constexpr uint32_t UBSOCKET_TX_STAT_MAX_MB_MAX = 4096;
-constexpr uint32_t UBSOCKET_TX_STAT_HEARTBEAT_SEC_DEFAULT = 0;    /* 0=关闭心跳 */
+constexpr uint32_t UBSOCKET_TX_STAT_HEARTBEAT_SEC_DEFAULT = 0; /* 0=关闭心跳 */
 constexpr uint32_t UBSOCKET_TX_STAT_HEARTBEAT_SEC_MAX = 3600;
 constexpr uint32_t UBSOCKET_TX_STAT_FILE_LEN_MAX = 256;
 constexpr const char *UBSOCKET_TX_STAT_FILE_DEFAULT = "/tmp/ubsocket/stat/tx_stat_<pid>.log";
