@@ -45,15 +45,13 @@ Result SocketBase::Create(int fd, ock::ubs::SocketType t, SocketPtr &outSocket)
             return result;
         }
 
-        ConnectorOps *connectorOps = nullptr;
-        result = CreateConnectorOps(t, sock, connectorOps);
-        if (result != UBS_OK) {
-            delete acceptorOps;
-            return result;
-        }
-
         sockBase->acceptor_ = new Acceptor(sock, acceptorOps);
-        sockBase->connector_ = new Connector(sock, connectorOps);
+        /*
+         * connector 仅 connect 路径需要，accepted 链路终生不用（每链路 UmqConnectorOps
+         * 约 0.3KB），改为 Connect() 首次调用时经 EnsureConnector 惰性创建。
+         * acceptor 无法惰性：conn_info/type_fd/Negotiate 挂在 acceptor_ops_ 上，
+         * accepted 与 connected 两种角色都会读取。
+         */
 
         /* Start the background TX CQE poller for all TP modes: in POOL mode
          * it is the only TX CQE drain channel for UB-native mode. */
@@ -196,6 +194,26 @@ Result SocketBase::CreateConnectorOps(SocketType value, const SocketPtr &sock, C
         /* invalid type */
         return UBS_INVALID_PARAM;
     }
+}
+
+Result SocketBase::EnsureConnector(const SocketPtr &sock)
+{
+    /*
+     * 惰性创建 connector：仅 connect 路径进入。connect(2) 对单个 fd 由单一线程
+     * 发起（与 Accept/Connect 既有的单线程使用约定一致），无并发创建风险。
+     */
+    ConnectorOps *connectorOps = nullptr;
+    Result result = CreateConnectorOps(type_, sock, connectorOps);
+    if (result != UBS_OK) {
+        return result;
+    }
+
+    connector_ = new (std::nothrow) Connector(sock, connectorOps);
+    if (connector_ == nullptr) {
+        delete connectorOps;
+        return UBS_MALLOC_FAILED;
+    }
+    return UBS_OK;
 }
 
 int SocketBase::GetSockOpt(int fd, int level, int optname, void *optval, socklen_t *optlen)

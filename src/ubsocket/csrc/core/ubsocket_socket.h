@@ -168,7 +168,8 @@ public:
 
     bool IsClient()
     {
-        return connector_->IsClient();
+        /* connector 惰性创建：未走过 connect 路径（如 accepted 链路）即无 connector_，天然非 client */
+        return connector_ != nullptr && connector_->IsClient();
     }
 
 private:
@@ -179,6 +180,7 @@ protected:
     static Result CreateRxOps(SocketType value, const SocketPtr &sock, DataRxOps *&ops);
     static Result CreateAcceptorOps(SocketType value, const SocketPtr &sock, AcceptorOps *&acceptor);
     static Result CreateConnectorOps(SocketType value, const SocketPtr &sock, ConnectorOps *&connector);
+    Result EnsureConnector(const SocketPtr &sock);
 
 protected:
     DataTx tx_;                      /* take charge of send */
@@ -212,8 +214,9 @@ ALWAYS_INLINE int SocketBase::Accept(const SocketPtr &sock, struct sockaddr *add
 
 ALWAYS_INLINE int SocketBase::Connect(const SocketPtr &sock, const struct sockaddr *address, socklen_t address_len)
 {
-    if (connector_ == nullptr) {
-        errno = EINVAL;
+    /* connector 惰性创建：首次 connect 时构建（accepted 链路不再为其付出 ~0.3KB） */
+    if (connector_ == nullptr && EnsureConnector(sock) != UBS_OK) {
+        errno = ENOMEM;
         return UBS_ERROR;
     }
 
