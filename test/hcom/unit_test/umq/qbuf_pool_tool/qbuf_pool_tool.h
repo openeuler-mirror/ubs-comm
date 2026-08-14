@@ -37,6 +37,14 @@ uint64_t NowMicros();
 bool VerboseEnabled();
 
 /* ===================== tool state ===================== */
+/* Per-worker total held buf cap. Bounds alloced vector memory and O(n) scan
+ * time in FREE_IDX (which now scans by orig_idx). Pool exhaustion (umq_normal_qbuf_alloc
+ * returns ENOMEM) is the natural backstop and usually kicks in first; this cap
+ * is a safety net for cases where the pool is large but a worker accumulates
+ * bufs without freeing (e.g. user error in stress_repeat without free all).
+ * 65536 bufs × sizeof(AllocedBuf) ≈ 1.8 MB per worker — acceptable. */
+constexpr uint32_t WORKER_ALLOCED_CAP = 65536;
+
 struct AllocOp {
     uint32_t size;       /* request size */
     uint32_t sc;         /* size_class routed */
@@ -44,10 +52,12 @@ struct AllocOp {
     uint32_t remaining;  /* bufs still held */
     size_t actions_idx;  /* index into g_actions, for cross-reference */
     uint32_t thread_idx; /* which worker performed this alloc */
+    uint32_t orig_idx_start; /* first buf's stable orig_idx; subsequent bufs are +1, +2, ... */
 };
 struct AllocedBuf {
     umq_buf_t *buf;
-    size_t op_idx; /* index into owning worker's alloc_ops */
+    size_t op_idx;     /* index into owning worker's alloc_ops */
+    uint32_t orig_idx; /* stable per-buf index, assigned at drain time, monotonic per worker */
 };
 /* Task passed from main thread to a worker via Dispatch(). Worker executes
  * it, fills result fields (alloc_list/first_sc/ret), then signals done. */
@@ -62,7 +72,12 @@ struct ThreadTask {
     uint32_t size;
     uint32_t num;
     uint16_t headroom;
-    long free_idx;
+    /* free_indices: orig_idx list for FREE_IDX (supports `free 0,1,2` multi-idx
+     * syntax so parallel blocks can free multiple bufs per worker in one command,
+     * avoiding the "thread_K appears more than once" validation rule).
+     * free_count = number of valid entries; 0 = not a multi-idx free. */
+    uint32_t free_indices[64];
+    uint32_t free_count;
     /* sync */
     pthread_mutex_t mtx;
     pthread_cond_t ready;
@@ -101,6 +116,11 @@ struct Worker {
     std::vector<AllocOp> alloc_ops;
     std::vector<AllocedBuf> alloced;
     bool running;
+    /* next_orig_idx: monotonic counter for AllocedBuf::orig_idx. Incremented
+     * each time a buf is pushed into alloced (in DrainWorkerResult). Reset to 0
+     * on Worker construction, on FREE_ALL, and on DoInit reinit. Stable across
+     * individual FREE_IDX (orig_idx of other bufs doesn't change on erase). */
+    uint32_t next_orig_idx;
     /* Parallel-mode state:
      *   has_async — worker has a dispatched-but-not-yet-drained async task
      *   pending_action_idx — slot in g_actions pre-reserved at dispatch time,
@@ -109,7 +129,7 @@ struct Worker {
      *       into g_actions[pending_action_idx] at SyncAll() time. */
     bool has_async;
     size_t pending_action_idx;
-    Worker() : idx(0), kernel_tid(0), running(false), has_async(false), pending_action_idx(0)
+    Worker() : idx(0), kernel_tid(0), running(false), next_orig_idx(0), has_async(false), pending_action_idx(0)
     {
         pthread_mutex_init(&task.mtx, NULL);
         pthread_cond_init(&task.ready, NULL);
@@ -120,7 +140,8 @@ struct Worker {
         task.size = 0;
         task.num = 1;
         task.headroom = 0;
-        task.free_idx = 0;
+        task.free_count = 0;
+        memset(task.free_indices, 0, sizeof(task.free_indices));
         task.ret = 0;
         task.alloc_cnt = 0;
         task.first_sc = 0;
@@ -194,12 +215,12 @@ void *WorkerMain(void *arg);
 /* Synchronous dispatch: fill task → signal ready → block on done → return.
  * Used by serial commands (default execution path). */
 void Dispatch(size_t widx, ThreadTask::Type type, uint32_t size = 0, uint32_t num = 1, uint16_t headroom = 0,
-              long free_idx = 0);
+              const uint32_t *free_indices = nullptr, uint32_t free_count = 0);
 /* Asynchronous dispatch: fill task → signal ready → return immediately
  * WITHOUT waiting for done. Result is drained later by SyncAll().
  * Caller must NOT touch w.task fields after this returns until SyncAll(). */
 void DispatchAsync(size_t widx, ThreadTask::Type type, uint32_t size = 0, uint32_t num = 1, uint16_t headroom = 0,
-                   long free_idx = 0);
+                   const uint32_t *free_indices = nullptr, uint32_t free_count = 0);
 /* SyncAll: barrier — wait for every worker with has_async==true to finish
  * its pending async task, drain the result into w.alloced/g_actions/
  * alloc_ops, clear has_async. Safe to call DFX (umq_stats_qbuf_pool_get)

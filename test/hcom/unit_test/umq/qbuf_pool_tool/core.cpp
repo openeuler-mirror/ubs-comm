@@ -25,6 +25,7 @@
 #include <string.h>
 #include <sys/syscall.h>
 #include <unistd.h>
+#include <algorithm>
 #include <map>
 #include <memory>
 #include <string>
@@ -77,6 +78,26 @@ uint64_t NowMicros()
     struct timespec ts;
     clock_gettime(CLOCK_MONOTONIC, &ts);
     return (uint64_t)ts.tv_sec * 1000000ULL + (uint64_t)ts.tv_nsec / 1000ULL;
+}
+
+/* GetRssKb: read VmRSS from /proc/self/status (Linux-only, matches `ps` RSS).
+ * Used by stress snapshot to track memory growth — if RSS grows linearly with
+ * iterations, there's a leak; if it's stable, alloc/free is balanced. */
+static uint64_t GetRssKb()
+{
+    FILE *f = fopen("/proc/self/status", "r");
+    if (f == nullptr) {
+        return 0;
+    }
+    char line[256];
+    uint64_t rss = 0;
+    while (fgets(line, sizeof(line), f) != nullptr) {
+        if (sscanf(line, "VmRSS: %lu kB", (unsigned long *)&rss) == 1) {
+            break;
+        }
+    }
+    fclose(f);
+    return rss;
 }
 
 /* Stub for mempool_segment_ops_t.register_seg_callback (C linkage). Used by
@@ -212,23 +233,38 @@ void *WorkerMain(void *arg)
                 break;
             }
             case ThreadTask::FREE_IDX: {
-                long idx = w->task.free_idx;
-                if (idx < 0 || (size_t)idx >= w->alloced.size()) {
-                    w->task.ret = -1;
-                    break;
+                /* Stable orig_idx lookup: scan alloced for each buf whose orig_idx
+                 * matches the user-requested index. orig_idx is assigned at drain
+                 * time (DrainWorkerResult) and doesn't shift on erase — so
+                 * `free 0; free 1; free 2; free 3; free 4` correctly frees 5
+                 * bufs in original allocation order, regardless of prior frees.
+                 * Supports multi-idx syntax `free 0,1,2` — one command frees
+                 * multiple bufs, so parallel blocks can free multiple bufs per
+                 * worker without violating "thread_K appears more than once" rule. */
+                int freed_cnt = 0;
+                int not_found_cnt = 0;
+                for (uint32_t fi = 0; fi < w->task.free_count; fi++) {
+                    uint32_t target = w->task.free_indices[fi];
+                    auto it = std::find_if(w->alloced.begin(), w->alloced.end(),
+                                           [target](const AllocedBuf &ab) { return ab.orig_idx == target; });
+                    if (it == w->alloced.end()) {
+                        ++not_found_cnt;
+                        continue; /* orig_idx not found — already freed or never allocated */
+                    }
+                    AllocedBuf &ab = *it;
+                    umq_buf_t *buf = ab.buf;
+                    umq_buf_list_t list;
+                    QBUF_LIST_INIT(&list);
+                    QBUF_LIST_NEXT(buf) = QBUF_LIST_FIRST(&list);
+                    QBUF_LIST_FIRST(&list) = buf;
+                    if (w->alloc_ops[ab.op_idx].remaining > 0) {
+                        --w->alloc_ops[ab.op_idx].remaining;
+                    }
+                    w->alloced.erase(it); /* erase doesn't affect other bufs' orig_idx */
+                    umq_qbuf_free(&list);
+                    ++freed_cnt;
                 }
-                AllocedBuf &ab = w->alloced[(size_t)idx];
-                umq_buf_t *buf = ab.buf;
-                umq_buf_list_t list;
-                QBUF_LIST_INIT(&list);
-                QBUF_LIST_NEXT(buf) = QBUF_LIST_FIRST(&list);
-                QBUF_LIST_FIRST(&list) = buf;
-                if (w->alloc_ops[ab.op_idx].remaining > 0) {
-                    --w->alloc_ops[ab.op_idx].remaining;
-                }
-                w->alloced.erase(w->alloced.begin() + idx);
-                umq_qbuf_free(&list);
-                w->task.ret = 0;
+                w->task.ret = (not_found_cnt > 0) ? -not_found_cnt : freed_cnt;
                 break;
             }
             case ThreadTask::FREE_ALL: {
@@ -261,6 +297,7 @@ void *WorkerMain(void *arg)
                 uint32_t cnt = (uint32_t)w->alloced.size();
                 w->alloced.clear();
                 w->alloc_ops.clear();
+                w->next_orig_idx = 0; /* reset stable index counter — next alloc starts from 0 */
                 if (QBUF_LIST_FIRST(&nd_list) != nullptr) {
                     umq_qbuf_free(&nd_list);
                 }
@@ -291,7 +328,8 @@ void *WorkerMain(void *arg)
  * Used by serial commands. After return, worker is idle and task results
  * (task.ret / task.alloc_list / task.first_blk_size) are stable for the
  * caller to read. */
-void Dispatch(size_t widx, ThreadTask::Type type, uint32_t size, uint32_t num, uint16_t headroom, long free_idx)
+void Dispatch(size_t widx, ThreadTask::Type type, uint32_t size, uint32_t num, uint16_t headroom,
+              const uint32_t *free_indices, uint32_t free_count)
 {
     Worker &w = *g_workers[widx];
     pthread_mutex_lock(&w.task.mtx);
@@ -299,7 +337,12 @@ void Dispatch(size_t widx, ThreadTask::Type type, uint32_t size, uint32_t num, u
     w.task.size = size;
     w.task.num = num;
     w.task.headroom = headroom;
-    w.task.free_idx = free_idx;
+    if (free_indices != nullptr && free_count > 0) {
+        memcpy(w.task.free_indices, free_indices, sizeof(uint32_t) * free_count);
+        w.task.free_count = free_count;
+    } else {
+        w.task.free_count = 0;
+    }
     w.task.has_task = true;
     w.task.finished = false;
     QBUF_LIST_INIT(&w.task.alloc_list);
@@ -314,7 +357,8 @@ void Dispatch(size_t widx, ThreadTask::Type type, uint32_t size, uint32_t num, u
  * waiting for done. The worker begins executing in parallel with other
  * workers dispatched in the same parallel/join block. Results must be
  * drained by SyncAll() before the caller touches w.task fields again. */
-void DispatchAsync(size_t widx, ThreadTask::Type type, uint32_t size, uint32_t num, uint16_t headroom, long free_idx)
+void DispatchAsync(size_t widx, ThreadTask::Type type, uint32_t size, uint32_t num, uint16_t headroom,
+                   const uint32_t *free_indices, uint32_t free_count)
 {
     Worker &w = *g_workers[widx];
     pthread_mutex_lock(&w.task.mtx);
@@ -322,7 +366,12 @@ void DispatchAsync(size_t widx, ThreadTask::Type type, uint32_t size, uint32_t n
     w.task.size = size;
     w.task.num = num;
     w.task.headroom = headroom;
-    w.task.free_idx = free_idx;
+    if (free_indices != nullptr && free_count > 0) {
+        memcpy(w.task.free_indices, free_indices, sizeof(uint32_t) * free_count);
+        w.task.free_count = free_count;
+    } else {
+        w.task.free_count = 0;
+    }
     w.task.has_task = true;
     w.task.finished = false;
     QBUF_LIST_INIT(&w.task.alloc_list);
@@ -798,6 +847,18 @@ int DoAlloc(const std::vector<std::string> &args, size_t widx, bool async)
 
     Worker &w = *g_workers[widx];
 
+    /* Per-worker total held buf cap. Bounds alloced vector memory and O(n)
+     * scan time in FREE_IDX (which scans by orig_idx). Pool exhaustion
+     * (umq_normal_qbuf_alloc returns ENOMEM) is the natural backstop and
+     * usually kicks in first; this cap is a safety net for cases where the
+     * pool is large but a worker accumulates bufs without freeing. */
+    if (w.alloced.size() + num > WORKER_ALLOCED_CAP) {
+        fprintf(stderr, "ERROR: [t%zu] alloc %u would exceed per-worker buf cap %u (current=%zu, requested=%u). "
+                        "Free some bufs first (free <orig_idx>) or use `free all` to reset.\n",
+                widx, num, WORKER_ALLOCED_CAP, w.alloced.size(), num);
+        return -1;
+    }
+
     if (async) {
         /* Reserve g_actions slot at dispatch time so the actions log
          * preserves dispatch order regardless of completion order.
@@ -840,15 +901,16 @@ void DrainWorkerResult(Worker &w)
     /* Non-ALLOC tasks: action string already back-filled at dispatch time.
      * Defensive: patch action if worker reported failure. */
     if (w.task.type == ThreadTask::FREE_IDX) {
-        if (w.task.ret == 0) {
+        /* ret > 0: freed count; ret < 0: -(not found count); ret = 0: empty list (shouldn't happen) */
+        if (w.task.ret > 0) {
             g_stress.total_frees++;
-            g_stress.total_bufs_freed++;
+            g_stress.total_bufs_freed += (uint64_t)w.task.ret;
         } else {
             g_stress.total_free_errors++;
         }
-        if (w.task.ret != 0 && w.has_async && !g_stress_mode) {
+        if (w.task.ret < 0 && w.has_async && !g_stress_mode) {
             char act[128];
-            snprintf(act, sizeof(act), "[t%u] free FAILED ret=%d", w.idx, w.task.ret);
+            snprintf(act, sizeof(act), "[t%u] free FAILED (%d not found)", w.idx, -w.task.ret);
             g_actions[w.pending_action_idx] = act;
         }
         return;
@@ -918,8 +980,12 @@ void DrainWorkerResult(Worker &w)
 
     /* Drain the buf list into w.alloced, print sc routing for each buf.
      * In stress mode, skip per-buf printf to keep output bounded for
-     * long-running tests (millions of iters × N bufs would flood stdout). */
-    w.alloc_ops.push_back({w.task.size, 0, 0, 0, 0, w.idx});
+     * long-running tests (millions of iters × N bufs would flood stdout).
+     * orig_idx_start: captured before the buf loop — first buf of this op
+     * gets orig_idx = orig_idx_start, subsequent bufs get +1, +2, ...
+     * Display uses buf#<orig_idx> so user can directly `free <orig_idx>`. */
+    uint32_t orig_idx_start = w.next_orig_idx;
+    w.alloc_ops.push_back({w.task.size, 0, 0, 0, 0, w.idx, orig_idx_start});
     size_t op_idx = w.alloc_ops.size() - 1;
     uint32_t idx = 0;
     umq_buf_t *buf = QBUF_LIST_FIRST(&w.task.alloc_list);
@@ -931,19 +997,21 @@ void DrainWorkerResult(Worker &w)
             if (isNoData) {
                 /* without_data buf: buf_size=sizeof(umq_buf_t), buf_data=NULL,
                  * no sc concept. Print [nodata] tag so tester can distinguish
-                 * from with_data bufs (which would show sc=N ptr=0x... data_size=N). */
-                printf("[t%u] buf[%u]: sc=- ptr=%p buf_size=%u data_size=%u headroom=%u [nodata]\n", w.idx, idx,
-                       (void *)buf->buf_data, buf->buf_size, buf->data_size, buf->headroom_size);
+                 * from with_data bufs (which would show sc=N ptr=0x... data_size=N).
+                 * buf#<orig_idx> is the stable index for `free <orig_idx>`. */
+                printf("[t%u] buf#%u: sc=- ptr=%p buf_size=%u data_size=%u headroom=%u [nodata]\n", w.idx,
+                       w.next_orig_idx, (void *)buf->buf_data, buf->buf_size, buf->data_size, buf->headroom_size);
             } else {
                 uint32_t blk = BufToBlkSize(buf);
                 uint32_t sc = BlkSizeToSc(blk, pinfo->sc_info, pinfo->sc_count);
                 bool isEscape = (buf->mempool_id == QBUF_POOL_MEMPOOL_ID_MAX);
-                printf("[t%u] buf[%u]: sc=%u ptr=%p buf_size=%u data_size=%u headroom=%u%s\n", w.idx, idx, sc,
-                       (void *)buf->buf_data, buf->buf_size, buf->data_size, buf->headroom_size,
+                printf("[t%u] buf#%u: sc=%u ptr=%p buf_size=%u data_size=%u headroom=%u%s\n", w.idx, w.next_orig_idx,
+                       sc, (void *)buf->buf_data, buf->buf_size, buf->data_size, buf->headroom_size,
                        isEscape ? " [escape]" : "");
             }
         }
-        w.alloced.push_back({buf, op_idx});
+        w.alloced.push_back({buf, op_idx, w.next_orig_idx});
+        ++w.next_orig_idx;
         buf = next;
         ++idx;
     }
@@ -961,7 +1029,7 @@ void DrainWorkerResult(Worker &w)
         }
         g_actions[actions_idx] = act;
     }
-    w.alloc_ops[op_idx] = {w.task.size, first_sc, idx, idx, actions_idx, w.idx};
+    w.alloc_ops[op_idx] = {w.task.size, first_sc, idx, idx, actions_idx, w.idx, orig_idx_start};
 }
 
 int DoFree(const std::vector<std::string> &args, size_t widx, bool async)
@@ -1029,10 +1097,45 @@ int DoFree(const std::vector<std::string> &args, size_t widx, bool async)
         return 0;
     }
 
-    long idx = strtol(args[1].c_str(), nullptr, 10);
-    if (idx < 0 || (size_t)idx >= w.alloced.size()) {
-        fprintf(stderr, "ERROR: [t%zu] free idx %ld out of range [0, %zu]\n", widx, idx, w.alloced.size());
+    /* Parse free idx list: "0" (single) or "0,1,2" (multi-idx).
+     * Multi-idx allows parallel blocks to free multiple bufs per worker
+     * in one command, avoiding the "thread_K appears more than once" rule. */
+    uint32_t free_indices[64];
+    uint32_t free_count = 0;
+    {
+        std::string tok;
+        const std::string &s = args[1];
+        for (size_t p = 0; p <= s.size(); ++p) {
+            if (p == s.size() || s[p] == ',') {
+                if (!tok.empty()) {
+                    if (free_count >= 64) {
+                        fprintf(stderr, "ERROR: [t%zu] free idx list too long (>64)\n", widx);
+                        return -1;
+                    }
+                    long v = strtol(tok.c_str(), nullptr, 10);
+                    if (v < 0) {
+                        fprintf(stderr, "ERROR: [t%zu] free idx %ld must be non-negative\n", widx, v);
+                        return -1;
+                    }
+                    free_indices[free_count++] = (uint32_t)v;
+                    tok.clear();
+                }
+            } else {
+                tok.push_back(s[p]);
+            }
+        }
+    }
+    if (free_count == 0) {
+        fprintf(stderr, "ERROR: [t%zu] free needs <idx|idx,idx,...|all>\n", widx);
         return -1;
+    }
+    /* Build display string of requested indices for action log/printf */
+    char idxStr[128] = {0};
+    {
+        int n = 0;
+        for (uint32_t i = 0; i < free_count; i++) {
+            n += snprintf(idxStr + n, sizeof(idxStr) - n, "%s%u", (i ? "," : ""), free_indices[i]);
+        }
     }
     if (async) {
         /* Reserve g_actions slot for the free action (skip in stress mode). */
@@ -1042,28 +1145,33 @@ int DoFree(const std::vector<std::string> &args, size_t widx, bool async)
         } else {
             w.pending_action_idx = SIZE_MAX;
         }
-        DispatchAsync(widx, ThreadTask::FREE_IDX, 0, 1, 0, idx);
+        DispatchAsync(widx, ThreadTask::FREE_IDX, 0, 1, 0, free_indices, free_count);
         if (!g_stress_mode) {
-            char act[64];
-            snprintf(act, sizeof(act), "[t%zu] free %ld -> 1 buf", widx, idx);
+            char act[128];
+            snprintf(act, sizeof(act), "[t%zu] free %s -> dispatched", widx, idxStr);
             g_actions[w.pending_action_idx] = act;
-            printf("[t%zu] free %ld dispatched (async)\n", widx, idx);
+            printf("[t%zu] free %s dispatched (async, %u bufs)\n", widx, idxStr, free_count);
         }
         return 0;
     }
-    Dispatch(widx, ThreadTask::FREE_IDX, 0, 1, 0, idx);
-    if (w.task.ret != 0) {
-        fprintf(stderr, "ERROR: [t%zu] free idx %ld failed\n", widx, idx);
+    Dispatch(widx, ThreadTask::FREE_IDX, 0, 1, 0, free_indices, free_count);
+    /* WorkerMain FREE_IDX returns: positive = freed count, negative = -(not found count) */
+    if (w.task.ret < 0) {
+        fprintf(stderr, "ERROR: [t%zu] free %s: %d orig_idx not found (already freed or never allocated; "
+                        "use 'status' to see held allocs with valid orig_idx range)\n",
+                widx, idxStr, -w.task.ret);
         g_stress.total_free_errors++;
         return -1;
     }
+    uint32_t freed_cnt = (uint32_t)w.task.ret;
     /* Bump stress counters in serial path (async path bumps in DrainWorkerResult). */
     g_stress.total_frees++;
-    g_stress.total_bufs_freed++;
+    g_stress.total_bufs_freed += freed_cnt;
     if (!g_stress_mode) {
-        printf("[t%zu] freed 1 buf (idx %ld)\n", widx, idx);
-        char act[64];
-        snprintf(act, sizeof(act), "[t%zu] free %ld -> 1 buf", widx, idx);
+        printf("[t%zu] freed %u buf%s (%s)\n", widx, freed_cnt, freed_cnt > 1 ? "s" : "", idxStr);
+        char act[128];
+        snprintf(act, sizeof(act), "[t%zu] free %s -> %u buf%s", widx, idxStr, freed_cnt,
+                 freed_cnt > 1 ? "s" : "");
         g_actions.push_back(act);
     }
     return 0;
@@ -1175,7 +1283,8 @@ int DoStatus(const std::vector<std::string> &args)
     }
 
     /* section 2: currently held allocs — per-worker alloc ops still alive,
-     * excluding alloc-then-freed pairs (what each thread is still holding) */
+     * excluding alloc-then-freed pairs (what each thread is still holding).
+     * Shows the orig_idx range so user knows which `free N` to use. */
     printf("held allocs:\n");
     bool any_held = false;
     for (auto &w : g_workers) {
@@ -1185,14 +1294,22 @@ int DoStatus(const std::vector<std::string> &args)
                 continue; /* fully freed — drop the alloc+free pair */
             }
             any_held = true;
+            /* Build orig_idx hint: e.g. "free 3-4" for 2 bufs, "free 0" for 1 buf */
+            char origHint[64];
+            if (op.total > 1) {
+                snprintf(origHint, sizeof(origHint), " (free %u-%u)", op.orig_idx_start,
+                         op.orig_idx_start + op.total - 1);
+            } else {
+                snprintf(origHint, sizeof(origHint), " (free %u)", op.orig_idx_start);
+            }
             if (op.size == 0) {
                 /* without_data alloc — no sc concept, mark as nodata so tester
                  * doesn't confuse it with sc=0 with_data bufs. */
-                printf("  [t%u][%zu] alloc 0 -> nodata, %u/%u buf%s held\n", w->idx, op.actions_idx + 1,
-                       op.remaining, op.total, op.total > 1 ? "s" : "");
+                printf("  [t%u][%zu] alloc 0 -> nodata, %u/%u buf%s held%s\n", w->idx, op.actions_idx + 1,
+                       op.remaining, op.total, op.total > 1 ? "s" : "", origHint);
             } else {
-                printf("  [t%u][%zu] alloc %u -> sc=%u, %u/%u buf%s held\n", w->idx, op.actions_idx + 1, op.size,
-                       op.sc, op.remaining, op.total, op.total > 1 ? "s" : "");
+                printf("  [t%u][%zu] alloc %u -> sc=%u, %u/%u buf%s held%s\n", w->idx, op.actions_idx + 1, op.size,
+                       op.sc, op.remaining, op.total, op.total > 1 ? "s" : "", origHint);
             }
         }
     }
@@ -1739,12 +1856,17 @@ int DoStressRepeatBlock(const std::vector<std::vector<std::string>> &block)
         }
         /* Per-iter memory bounding: if user paired alloc/free correctly,
          * alloced is empty at iter end — safe to clear alloc_ops (no held
-         * bufs reference it). If user leaked, leave alloc_ops alone to
+         * bufs reference it) AND reset next_orig_idx (next iter starts from 0,
+         * keeping orig_idx bounded across infinite iterations). This mirrors
+         * FREE_ALL's reset behavior for the `free <idx>` pattern (case_23)
+         * which doesn't call FREE_ALL. If user leaked, leave both alone to
          * preserve FREE_IDX cross-ref; memory grows linearly with leak
-         * count (exit-time Cleanup NOTE will report the leak). */
+         * count (exit-time Cleanup NOTE will report the leak) and per-worker
+         * cap (WORKER_ALLOCED_CAP=65536) eventually aborts the stress loop. */
         for (auto &w : g_workers) {
             if (w->alloced.empty()) {
                 w->alloc_ops.clear();
+                w->next_orig_idx = 0;
             }
         }
         g_stress.iters_done = i + 1;
@@ -1756,11 +1878,15 @@ int DoStressRepeatBlock(const std::vector<std::vector<std::string>> &block)
                 sum_alloced += w->alloced.size();
             }
             printf("[stress] iter=%lu uptime=%luh %lum %lus allocs=%lu frees=%lu "
-                   "errors=%lu alloced_held=%zu\n",
+                   "errors=%lu bufs_alloced=%lu bufs_freed=%lu alloced_held=%zu\n",
                    (unsigned long)g_stress.iters_done, (unsigned long)(uptime_s / 3600),
                    (unsigned long)((uptime_s % 3600) / 60), (unsigned long)(uptime_s % 60),
                    (unsigned long)g_stress.total_allocs, (unsigned long)g_stress.total_frees,
-                   (unsigned long)(g_stress.total_alloc_errors + g_stress.total_free_errors), sum_alloced);
+                   (unsigned long)(g_stress.total_alloc_errors + g_stress.total_free_errors),
+                   (unsigned long)g_stress.total_bufs_alloced, (unsigned long)g_stress.total_bufs_freed,
+                   sum_alloced);
+            printf("[stress]   RSS=%luMB\n", (unsigned long)(GetRssKb() / 1024));
+            DoInfo(std::vector<std::string>{});
             fflush(stdout);
         }
     }

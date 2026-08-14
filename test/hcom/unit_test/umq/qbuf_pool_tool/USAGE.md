@@ -34,7 +34,7 @@ done
 |---|---|---|---|
 | `init` | `init count=2 blockSizes=4K,64K mode=split scaleCap=on totalSz=200M tlsBudget=0 poolMaxSz=0 expSlotSz=0 weights=2,1 escape=on expThreshold=0 tlsExpandBudget=0 threads=1` | 主线程 | key=value 顺序无关,缺省用默认;`threads=N` 启动 N 工作线程。**下限:threads≥1**(无上限,但 threads>8 时 spinlock 自旋烧 CPU,见 case_13)。`blockSizes=` 必填(无 `mult` 几何级数回退),`weights=` 缺省时生产代码兜底 `{1,1}` 等权 |
 | `thread_K alloc` | `thread_K alloc <size> [num=1] [headroom=0]` | worker K | 分配,size 支持 `4K`/`64K`/`1M` 后缀;输出每个 buf 的 sc/ptr/buf_size。**上限:num≤1000** |
-| `thread_K free` | `thread_K free <idx>` 或 `thread_K free all` | worker K | idx 是该 worker 的 alloced 索引(per-thread,erase 后前移);free all 清该线程全部 |
+| `thread_K free` | `thread_K free <orig_idx>` 或 `thread_K free all` | worker K | `orig_idx` 是 buf 的**稳定索引**(alloc 时分配,单调递增,erase 不前移);`free all` 清该线程全部并重置 orig_idx 计数器 |
 | `info` | `info` | 主线程 | 全量状态(开发调试用,~50 行) |
 | `status` | `status` | 主线程 | 精简状态(测试用,3 段一个框) |
 | `quit` | `quit` | 主线程 | 提前退出(触发 Cleanup:泄漏检查 + join workers) |
@@ -132,7 +132,7 @@ end
 **与 `repeat` 的关键区别**(memory-bounded 设计):
 1. **不记录 action 历史**:`g_actions` 在 stress 模式下不 push 任何条目,无限循环后 `g_actions` 大小恒等于 stress_repeat 之前的条目数(通常只有 1 条 `init`)。`DrainWorkerResult` 在 `g_stress_mode==true` 时跳过所有 `g_actions` 写入
 2. **不打印 per-buf 详情**:`DrainWorkerResult` 在 stress 模式下跳过 `printf("[tN] buf[i]...")`,避免无限迭代 × 1000 buf 输出洪水
-3. **每轮末尾清空 `Worker::alloc_ops`**:当某 worker 的 `alloced.empty()`(用户保证 alloc/free 配对)时,`DoStressRepeatBlock` 静默 `alloc_ops.clear()`。这覆盖 `free <idx>` 模式(不像 `free all` 自动清)。**用户必须保证每轮 alloc 和 free 配对**,否则 `alloced` 非空时 `alloc_ops` 不会被清(保护 `FREE_IDX` cross-ref),内存会随泄漏线性增长——在无限循环下会很快 OOM
+3. **每轮末尾清空 `Worker::alloc_ops` 并重置 `next_orig_idx`**:当某 worker 的 `alloced.empty()`(用户保证 alloc/free 配对)时,`DoStressRepeatBlock` 静默 `alloc_ops.clear()` + `next_orig_idx = 0`。这覆盖 `free <idx>` 模式(不像 `free all` 自动重置)——让 `free 0`/`free 1` 等稳定索引在无限循环下每轮都能正确匹配(否则 `next_orig_idx` 持续增长,第二轮起 `free 0` 找不到 orig_idx=0 的 buf)。**用户必须保证每轮 alloc 和 free 配对**,否则 `alloced` 非空时 `alloc_ops` 和 `next_orig_idx` 都不会重置(保护 `FREE_IDX` cross-ref),内存会随泄漏线性增长,最终触发 `WORKER_ALLOCED_CAP=65536` 上限终止 stress
 4. **StressCounters 汇总**:`g_stress` 全局计数器(total_allocs / total_frees / total_bufs_alloced / total_bufs_freed / errors)在 `DrainWorkerResult` + `DoFree` serial 路径 bump,主线程单线程无需 atomic。`status` 在 `g_stress_mode==true` 或 `g_stress.iters_done>0` 时在顶部追加 `stress running` / `stress interrupted` / `stress done` 段
 5. **无限循环 ≠ 无界内存**:工具自身内存恒定(g_actions 不增长、alloc_ops 每轮清空、counters 1 个 struct、snapshot 直输 stdout 不存)。可放心跑天级别长稳
 
@@ -235,7 +235,7 @@ end
 |------|------|--------|
 | `case_21_stress_repeat.txt` | 8 worker 无限 `stress_repeat` + `snapshot 100` | g_actions 不增长(只 17 条 bootstrap);Ctrl-C 后 stress summary 段显示 allocs=frees/errors=0;状态=interrupted |
 | `case_22_stress_infinite.txt` | 8 worker 无限 `stress_repeat` + `snapshot 10000` | 长稳压力:RSS 恒定 ~204MB(=200MB pool + 4MB 工具);配合外部 `ps -o rss= -p <pid>` 监控 |
-| `case_23_stress_free_idx.txt` | 2 worker 无限 `stress_repeat` 用 `free <idx>` 而非 `free all` | 验证 `alloc_ops` 在 iter 边界被静默清空(否则 `free <idx>` 模式 alloc_ops 跨轮累积,无限循环下必 OOM) |
+| `case_23_stress_free_idx.txt` | 2 worker 无限 `stress_repeat` 用 `free <idx>` 而非 `free all` | 验证 `alloc_ops` 和 `next_orig_idx` 在 iter 边界被静默清空/重置(否则 `free <idx>` 模式下 `next_orig_idx` 持续增长,第二轮起 `free 0` 找不到匹配 buf,无限循环下立即失败) |
 
 **手动验证流程**:
 ```bash
@@ -334,11 +334,11 @@ actions (8):
   [7] [t2] alloc 70000 -> sc=1, 2 bufs
   [8] [t2] free 0 -> 1 buf
 held allocs:
-  [t0][2] alloc 4096 -> sc=0, 1/1 buf held
-  [t0][3] alloc 32768 -> sc=1, 1/1 buf held
-  [t1][4] alloc 65536 -> sc=1, 1/1 buf held
-  [t1][5] alloc 70000 -> sc=1, 1/2 bufs held
-  [t2][7] alloc 70000 -> sc=1, 1/2 bufs held
+  [t0][2] alloc 4096 -> sc=0, 1/1 buf held (free 0)
+  [t0][3] alloc 32768 -> sc=1, 1/1 buf held (free 1)
+  [t1][4] alloc 65536 -> sc=1, 1/1 buf held (free 2)
+  [t1][5] alloc 70000 -> sc=1, 1/2 bufs held (free 3-4)
+  [t2][7] alloc 70000 -> sc=1, 1/2 bufs held (free 5-6)
 pool state (per-sc global/alloced/exp + per-thread tls):
   sc | blk_size | global | alloced | exp
   0  | 4096     | 2816   | 1        | 0
@@ -360,7 +360,7 @@ pool state (per-sc global/alloced/exp + per-thread tls):
 ### 三段分工
 
 1. **actions** — 完整动作历史（含 `[tK]` 前缀，alloc/free 都记录）
-2. **held allocs** — 当前持有（去掉 alloc 又 free 的，`[tK][actions_idx]` 格式，显示 `remaining/total` 如 `1/2 bufs held`）
+2. **held allocs** — 当前持有（去掉 alloc 又 free 的，`[tK][actions_idx]` 格式，显示 `remaining/total` 如 `1/2 bufs held`，括号内 `(free N)` 或 `(free N-M)` 提示该 op 的稳定 orig_idx 范围）
 3. **pool state** — per-sc `global/alloced/exp`（全局总和）+ `per-thread TLS` 子表（每 thread 一块含 kernel tid，sc 分行 `buf/cap`）+ `Pool OS Mem Claimed` 行（initial + expansion + escape 三部分总和）
 
 ### 守恒一眼可见
@@ -404,15 +404,30 @@ pool state (per-sc global/alloced/exp + per-thread tls):
 
 ### Q1: free all 后 TLS buf 没下降、global 没升，为什么不归还？
 `umq_qbuf_free` 把 buf 还到 **TLS 缓存**（with_data 池），不是直接 global。`return_to_global` 只在 `actual_bytes > cap_bytes`（`umq_qbuf_pool.c:1750`）触发，`cap_bytes = bytes_with_data[sc]`（fetch 时累加）。free all 后 `actual = fetch×block = bytes_with_data = cap`，相等不超，不归还。归还 global 在 `self_shrink`（alloc 路径，`remaining/4 >= 64`）。见 case_07 阶段3。
-
 ### Q2: `alloc 4096 num=300` 报 "size/num invalid"？
+
 alloc 的 num 是**位置参数**（args[2] 直接 strtoul），不是 key=value。`num=300` 被解析成 0。用 `alloc 4096 300`（位置参数）。init 才用 key=value。
+
+**alloc 上限**（三层）：
+1. **单次 alloc**: `num ≤ 1000`（`DoAlloc` 检查，防止单次过大）
+2. **per-worker 累计**: `alloced.size() ≤ WORKER_ALLOCED_CAP=65536`（防止 `alloced` vector 无界增长 + O(n) 扫描退化）。超限时 `DoAlloc` 返回错误，提示 "Free some bufs first or use `free all` to reset"
+3. **池子耗尽**: `umq_normal_qbuf_alloc` 返回 ENOMEM（自然上限，通常最先触发）
+
+per-worker 上限是安全网——池子通常只有 ~5760 bufs（200M totalSz），8 worker 平均每个 ~720 bufs，远低于 65536。只有当用户忘记 `free all` 而持续 alloc 时才会撞上限。
 
 ### Q3: 多线程时 actions 序号和 held allocs 序号怎么对应？
 held allocs 的 `[tK][N]` 中 `N` 是 `actions_idx+1`，对应 actions 段的序号（含 alloc+free 对，alloc 操作的序号）。alloc 又 free 的 `remaining=0` 时从 held allocs 隐藏，但 actions 段保留全历史。
+### Q4: `thread_K free <orig_idx>` 的 orig_idx 是全局还是 per-thread？
 
-### Q4: `thread_K free <idx>` 的 idx 是全局还是 per-thread？
-**per-thread**。`thread_K free <idx>` 只 free worker K 自己的 `alloced[idx]`，不支持跨线程 free。erase 后后续 idx 前移。
+**per-thread**。`thread_K free <orig_idx>` 只 free worker K 自己的 `alloced` 中 `orig_idx` 匹配的 buf，不支持跨线程 free。
+
+**orig_idx 语义**（稳定索引，不会因 erase 前移）：
+- 每个 buf 在 drain 时分配一个单调递增的 `orig_idx`（从 0 开始）
+- `free N` 通过扫描 `alloced` 查找 `orig_idx == N` 的 buf，erase 该 buf 后**其他 buf 的 orig_idx 不变**
+- `free all` 清空 `alloced` 并重置 `next_orig_idx = 0`，下次 alloc 从 0 重新开始
+- `held allocs` 段每行末尾的 `(free N)` 或 `(free N-M)` 提示该 op 的 orig_idx 范围，用户直接照抄即可
+
+**与旧版本（erase 前移）的区别**：旧版 `free 0; free 1; free 2; free 3; free 4` 因 erase 前移只释放 3 个 buf（b0/b2/b4），剩 2 个泄漏；新版稳定索引下 5 个全部正确释放。
 
 ### Q5: 退出码怎么看？
 0=全部命令成功，非0=有命令失败（ERROR 打到 stderr）。脚本结束自动 Cleanup（泄漏检查 + join workers + uninit）。
@@ -459,7 +474,7 @@ Verbose 模式默认关闭，stress 用例(case_10/12)若开 verbose 会产生�
 | 退出条件 | 跑完 N 次 | Ctrl-C(SIGINT/SIGTERM)或 alloc/free 失败 |
 | g_actions | 每轮 push,线性增长 | 不 push,恒定 |
 | per-buf printf | 每轮打印 | 跳过 |
-| Worker::alloc_ops | 不主动清(由 `free all` 清) | 每轮末尾静默清(当 `alloced.empty()`) |
+| Worker::alloc_ops | 不主动清(由 `free all` 清) | 每轮末尾静默清+重置 `next_orig_idx`(当 `alloced.empty()`) |
 | 适用场景 | 调试竞态、放大 race window | 天级别长稳、内存压力验证 |
 | 出错时调试 | g_actions 完整历史可回溯 | 只有 iter 号 + 失败行(stress 模式不记历史) |
 | batch 自动化 | ✅ 可在 `for f in cases/*.txt; do ...` 中跑 | ❌ 无限循环,不能进 batch(会卡住) |
