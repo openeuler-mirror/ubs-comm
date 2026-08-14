@@ -126,10 +126,22 @@ int ubs_poll(int fd, ubs_data_list_t *out)
         if (ret == 0 || qbuf == nullptr) {
             break; /* nothing more ready */
         }
-        /* Skip non-data buffers (flow control, probe, error) — the _use_ub
-         * path handles these in PollRx; the native ubs_poll path must do
-         * the same to avoid returning empty segments to the caller. */
-        if (qbuf->status != 0 || qbuf->data_size == 0 || qbuf->buf_data == nullptr) {
+        /* Error buffer (status != 0): remote side unbound or transport error.
+        * Must surface as ECONNRESET so the caller (DoUbsNativeRead →
+        * OnUbNativeMessages) can detect the disconnect and tear down the
+        * socket. Silently dropping it leaves the connection alive forever. */
+        if (qbuf->status != 0) {
+            UBS_VLOG_ERR("ubs_poll error buffer, fd: %d, status: %d\n", fd, qbuf->status);
+            qbuf->qbuf_next = nullptr;
+            UmqApi::umq_buf_free(qbuf);
+            if (filled > 0) {
+                break; /* return already-collected data first */
+            }
+            errno = ECONNRESET;
+            return -1;
+        }
+        
+        if (qbuf->data_size == 0 || qbuf->buf_data == nullptr) {
             qbuf->qbuf_next = nullptr;
             UmqApi::umq_buf_free(qbuf);
             continue;
@@ -172,6 +184,19 @@ int ubs_poll(int fd, ubs_data_list_t *out)
     }
 
     if (filled == 0) {
+        /* UMQ queue empty but EPOLLIN fired — likely TCP FIN from peer's
+        * shutdown(fd, SHUT_RDWR) during ubsocket_close. Mirror the readv
+        * path (ubsocket_data_rx.cpp:170-181): probe the raw fd with
+        * recv(MSG_PEEK) to detect TCP EOF and return ECONNRESET so the
+        * caller (DoUbsNativeRead → OnUbNativeMessages) tears down the
+        * socket. Without this, warmup connections leak on the server. */
+        char probe;
+        ssize_t tcp_ret = LibcApi::recv(fd, &probe, 1, MSG_PEEK | MSG_DONTWAIT);
+        if (tcp_ret == 0) {
+            UBS_DATAPATH_LOG("ubs_poll: TCP connection closed by peer, fd: %d\n", fd);
+            errno = ECONNRESET;
+            return -1;
+        }
         errno = EAGAIN;
         return 0;
     }
