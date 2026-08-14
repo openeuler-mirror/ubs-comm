@@ -34,7 +34,7 @@ Result UmqAcceptorOps::Negotiate(SocketPtr socketPtr)
     if (!IsOk(ret)) {
         if (!IsDegradable(ret)) {
             UBS_VLOG_ERR("Failed to negotiate in accept,Peer eid:" EID_FMT ",Peer IP:%s, fd: %d\n",
-                         EID_ARGS(umq_conn_info_.peer_eid), conn_info.peer_ip.data(), fd);
+                         EID_ARGS(umq_conn_info_.peer_eid), socketPtr->conn_info_.peer_ip, fd);
         }
         return ret;
     }
@@ -53,7 +53,7 @@ Result UmqAcceptorOps::CheckRouteDevAddForAccept(const umq_eid_t &conn_eid, cons
     // 主设备
     if (sk->CheckDevAdd(conn_eid) != 0) {
         UBS_VLOG_ERR("Failed to check main dev add in accept, target eid:" EID_FMT ", Peer IP:%s, fd: %d\n",
-                     EID_ARGS(conn_eid), umq_conn_info_.peer_ip.c_str(), sk->Fd());
+                     EID_ARGS(conn_eid), umq_conn_info_.peer_ip, sk->Fd());
         return UBS_UMQ_ERROR;
     }
 
@@ -102,13 +102,13 @@ Result UmqAcceptorOps::CreateSocketResources(SocketPtr socketPtr)
                 }
                 if (!IsOk(ackRet)) {
                     UBS_VLOG_ERR("Failed to finish ub bind in accept, Peer eid:" EID_FMT ", Peer IP:%s, fd: %d\n",
-                                 EID_ARGS(umq_conn_info_.peer_eid), umq_conn_info_.peer_ip.c_str(), fd);
+                                 EID_ARGS(umq_conn_info_.peer_eid), umq_conn_info_.peer_ip, fd);
                 }
 
                 if (SocketConnHelper::RecvSocketData(fd, &peerRet, sizeof(peerRet), CONTROL_PLANE_TIMEOUT_MS) !=
                     sizeof(peerRet)) {
                     UBS_VLOG_ERR("Failed to receive peer ack ret, Peer eid:" EID_FMT ",Peer IP:%s, fd: %d\n",
-                                 EID_ARGS(umq_conn_info_.peer_eid), umq_conn_info_.peer_ip.c_str(), fd);
+                                 EID_ARGS(umq_conn_info_.peer_eid), umq_conn_info_.peer_ip, fd);
                     return UBS_TCP_EXCHANGE;
                 }
 
@@ -118,7 +118,7 @@ Result UmqAcceptorOps::CreateSocketResources(SocketPtr socketPtr)
                 if (SocketConnHelper::SendSocketData(fd, &ackRet, sizeof(ackRet), CONTROL_PLANE_TIMEOUT_MS) !=
                     sizeof(ackRet)) {
                     UBS_VLOG_ERR("Failed to send ack ret, Peer eid:" EID_FMT ",Peer IP:%s, fd: %d\n",
-                                 EID_ARGS(umq_conn_info_.peer_eid), umq_conn_info_.peer_ip.c_str(), fd);
+                                 EID_ARGS(umq_conn_info_.peer_eid), umq_conn_info_.peer_ip, fd);
                     return UBS_TCP_EXCHANGE;
                 }
 
@@ -141,11 +141,11 @@ Result UmqAcceptorOps::CreateSocketResources(SocketPtr socketPtr)
                 auto ret = DoUbAcceptRetry(socketPtr, ackRet, peerRet);
                 if (ret == UBS_OK) {
                     UBS_VLOG_DEBUG("Success to retry accept, Peer eid:" EID_FMT ", Peer IP:%s, fd: %d\n",
-                                   EID_ARGS(umq_conn_info_.peer_eid), umq_conn_info_.peer_ip.c_str(), fd);
+                                   EID_ARGS(umq_conn_info_.peer_eid), umq_conn_info_.peer_ip, fd);
                     break;
                 } else {
                     UBS_VLOG_ERR("Failed to retry accept, Peer eid:" EID_FMT ", Peer IP:%s, fd: %d, err: %d\n",
-                                 EID_ARGS(umq_conn_info_.peer_eid), umq_conn_info_.peer_ip.c_str(), fd, ret);
+                                 EID_ARGS(umq_conn_info_.peer_eid), umq_conn_info_.peer_ip, fd, ret);
                     return ret;
                 }
             }
@@ -164,7 +164,7 @@ Result UmqAcceptorOps::CreateSocketResources(SocketPtr socketPtr)
             }
             case UBHandshakeState::kFAILED: {
                 UBS_VLOG_ERR("Failed to get new connect in accept,Peer eid:" EID_FMT ",Peer IP:%s, fd: %d\n",
-                             EID_ARGS(umq_conn_info_.conn_eid), umq_conn_info_.peer_ip.c_str(), fd);
+                             EID_ARGS(umq_conn_info_.conn_eid), umq_conn_info_.peer_ip, fd);
                 return UBS_UB_ACCEPT;
             }
         }
@@ -233,7 +233,7 @@ Result UmqAcceptorOps::DoUbAccept(SocketPtr socketPtr, umq_used_ports_t &used_po
                 UBS_VLOG_WARN("used_ports[%u]: src_port(chip=%u,die=%u,port=%u) is down, skipped. Peer eid: " EID_FMT
                               ", Peer IP: %s, fd: %d\n",
                               i, p.chip_id, p.die_id, p.port_idx, EID_ARGS(umq_conn_info_.peer_eid),
-                              umq_conn_info_.peer_ip.c_str(), fd);
+                              umq_conn_info_.peer_ip, fd);
                 return UBS_UMQ_BIND | UBS_DEGRADABLE_MASK;
             }
         }
@@ -303,7 +303,7 @@ Result UmqAcceptorOps::DoUbAcceptRetry(SocketPtr socketPtr, Result &ack_ret, Res
     if (peer_schedule_policy_ == dev_schedule_policy::CPU_AFFINITY) {
         UBS_VLOG_ERR("CPU_AFFINITY: %d failed, accept no need to retry,Peer eid:" EID_FMT ",Peer IP:%s, fd: %d\n",
                      static_cast<int>(peer_schedule_policy_), EID_ARGS(umq_conn_info_.peer_eid),
-                     umq_conn_info_.peer_ip.c_str(), fd);
+                     umq_conn_info_.peer_ip, fd);
         if (degradable_) {
             retry_state_ = UBHandshakeState::kDEGRADE;
         } else {
@@ -339,13 +339,13 @@ Result UmqAcceptorOps::DoUbAcceptRetry(SocketPtr socketPtr, Result &ack_ret, Res
 
     if (!IsOk(ack_ret)) {
         UBS_VLOG_ERR("Failed to finish ub bind in accept, Peer eid:" EID_FMT ", Peer IP:%s, fd: %d\n",
-                     EID_ARGS(umq_conn_info_.peer_eid), umq_conn_info_.peer_ip.c_str(), fd);
+                     EID_ARGS(umq_conn_info_.peer_eid), umq_conn_info_.peer_ip, fd);
     }
 
     if (SocketConnHelper::RecvSocketData(fd, &peer_ret, sizeof(peer_ret), CONTROL_PLANE_TIMEOUT_MS) !=
         sizeof(peer_ret)) {
         UBS_VLOG_ERR("Failed to recv peer ret message,Peer eid:" EID_FMT ",Peer IP:%s, fd: %d, peer_ret: %d",
-                     EID_ARGS(umq_conn_info_.peer_eid), umq_conn_info_.peer_ip.c_str(), fd, peer_ret);
+                     EID_ARGS(umq_conn_info_.peer_eid), umq_conn_info_.peer_ip, fd, peer_ret);
         return UBS_TCP_EXCHANGE;
     }
 
@@ -354,7 +354,7 @@ Result UmqAcceptorOps::DoUbAcceptRetry(SocketPtr socketPtr, Result &ack_ret, Res
     }
     if (SocketConnHelper::SendSocketData(fd, &ack_ret, sizeof(ack_ret), CONTROL_PLANE_TIMEOUT_MS) != sizeof(ack_ret)) {
         UBS_VLOG_ERR("Failed to send ack ret message,Peer eid:" EID_FMT ",Peer IP:%s, fd: %d, ack_ret: %d",
-                     EID_ARGS(umq_conn_info_.peer_eid), umq_conn_info_.peer_ip.c_str(), fd, ack_ret);
+                     EID_ARGS(umq_conn_info_.peer_eid), umq_conn_info_.peer_ip, fd, ack_ret);
         return UBS_TCP_EXCHANGE;
     }
 
@@ -412,7 +412,7 @@ Result UmqAcceptorOps::FillLocalSocketIdsForNegotiate(uint32_t *socket_ids, uint
 {
     std::vector<uint32_t> ids = UmqSetting::UMQ_ALL_SOCKET_IDS;
     if (ids.empty() || ids.size() > NEGOTIATE_SOCKET_ID_MAX_NUM) {
-        UBS_VLOG_ERR("Invalid local socket ids, size %zu, Peer IP:%s\n", ids.size(), umq_conn_info_.peer_ip.c_str());
+        UBS_VLOG_ERR("Invalid local socket ids, size %zu, Peer IP:%s\n", ids.size(), umq_conn_info_.peer_ip);
         return UBS_ERROR;
     }
     socket_id_count = static_cast<uint32_t>(ids.size());
@@ -447,7 +447,7 @@ Result UmqAcceptorOps::AcceptNegotiate(SocketPtr socketPtr)
     VersionCheckResult vc_result = ValidateVersion(fd, negotiated_version, peer_version);
     if (vc_result == VersionCheckResult::kMajorMismatch) {
         UBS_SLOG_WARN("Version major mismatch: peer=" << UBSVersion(peer_version) << " local=" << UBS_PROTOCOL_VERSION
-                                                      << " fd=" << fd << " Peer IP:" << conn_info.peer_ip.c_str()
+                                                      << " fd=" << fd << " Peer IP:" << nego_peer_ip_
                                                       << " fallback to TCP");
         uint32_t mismatch_version = UBS_PROTOCOL_VERSION.GetWhole();
         SocketConnHelper::SendSocketData(fd, &mismatch_version, sizeof(mismatch_version), CONTROL_PLANE_TIMEOUT_MS);
@@ -530,7 +530,7 @@ Result UmqAcceptorOps::AcceptNegotiate(SocketPtr socketPtr)
     return rsp.ret_code == 0 ? 0 : -1;
 }
 
-Result UmqAcceptorOps::AcceptExchangeSocketIDs(int fd)
+Result UmqAcceptorOps::AcceptExchangeSocketIDs(const SocketPtr &socketPtr, int fd)
 {
     // 发送本端的all socket ids
     std::vector<uint32_t> sendAllSocketIds = UmqSetting::UMQ_ALL_SOCKET_IDS;
@@ -538,13 +538,13 @@ Result UmqAcceptorOps::AcceptExchangeSocketIDs(int fd)
     size_t dataSize = count * sizeof(uint32_t);
 
     if (SocketConnHelper::SendSocketData(fd, &count, sizeof(count), CONTROL_PLANE_TIMEOUT_MS) != sizeof(count)) {
-        UBS_VLOG_ERR("Failed to send local all socket ids in accept,Peer IP:%s, fd: %d\n", conn_info.peer_ip.c_str(),
+        UBS_VLOG_ERR("Failed to send local all socket ids in accept,Peer IP:%s, fd: %d\n", socketPtr->conn_info_.peer_ip,
                      fd);
         return UBS_ERROR;
     }
     if (SocketConnHelper::SendSocketData(fd, sendAllSocketIds.data(), dataSize, CONTROL_PLANE_TIMEOUT_MS) !=
         static_cast<ssize_t>(dataSize)) {
-        UBS_VLOG_ERR("Failed to send local all socket ids in accept,Peer IP:%s, fd: %d\n", conn_info.peer_ip.c_str(),
+        UBS_VLOG_ERR("Failed to send local all socket ids in accept,Peer IP:%s, fd: %d\n", socketPtr->conn_info_.peer_ip,
                      fd);
         return UBS_ERROR;
     }

@@ -13,18 +13,11 @@
 namespace ock {
 namespace ubs {
 
-UbsocketWakeupEvent::UbsocketWakeupEvent() : epollFd_(-1), readyEventFd_(-1), ready_event_mutex_(nullptr)
-{
-    ready_event_mutex_ = LockRegistry::LOCK_OPS.create(LT_EXCLUSIVE);
-}
+UbsocketWakeupEvent::UbsocketWakeupEvent() : epollFd_(-1), readyEventFd_(-1) {}
 
 UbsocketWakeupEvent::~UbsocketWakeupEvent()
 {
     CleanUp();
-    if (ready_event_mutex_ != nullptr) {
-        LockRegistry::LOCK_OPS.destroy(ready_event_mutex_);
-        ready_event_mutex_ = nullptr;
-    }
 }
 
 int UbsocketWakeupEvent::Initialize(int epollFd)
@@ -65,13 +58,6 @@ void UbsocketWakeupEvent::CleanUp()
         }
         close(readyEventFd_);
         readyEventFd_ = -1;
-    }
-
-    if (ready_event_mutex_ != nullptr) {
-        Locker sLock(ready_event_mutex_);
-        while (!ready_event_queue_.empty()) {
-            ready_event_queue_.pop();
-        }
     }
 }
 
