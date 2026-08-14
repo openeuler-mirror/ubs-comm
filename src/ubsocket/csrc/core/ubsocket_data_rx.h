@@ -68,7 +68,7 @@ public:
 
     DataRxOps *GetRxOps()
     {
-        return rx_ops_;
+        return rx_ops_.get();
     }
 
 private:
@@ -81,8 +81,7 @@ private:
     uint32_t protocol_negotiation_recv_size_ = 0;
     uint32_t protocol_negotiation_offset_ = 0;
 
-    /* 非拥有指针：ops 按值内嵌于 UmqSocket，生命周期随 socket 本体 */
-    DataRxOps *rx_ops_ = nullptr;
+    std::unique_ptr<DataRxOps> rx_ops_;
 };
 } // namespace ubs
 } // namespace ock

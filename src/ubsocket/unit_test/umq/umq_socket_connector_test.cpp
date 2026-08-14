@@ -659,8 +659,7 @@ TEST_F(UmqConnectorOpsTest, PrepareConnect_NullAddress_NoPeerIp)
     errno = 0;
     ock::ubs::Result ret = connector_.PrepareConnect(TEST_NEW_FD, nullptr, 0, sock);
     EXPECT_EQ(ret, UBS_OK);
-    /* peer_ip 已改为定长 char 数组（原 std::string）：用内容比较而非指针比较 */
-    EXPECT_STREQ(connector_.umq_conn_info_.peer_ip, "");
+    EXPECT_EQ(connector_.umq_conn_info_.peer_ip, "");
 
     GlobalMockObject::verify();
 }

@@ -125,9 +125,7 @@ TEST_F(TxUnifiedPollerTest, ForceDrainTx_DrainMode_ReturnsCqeThenZero_ExitsOnSec
 TEST_F(TxUnifiedPollerTest, PollAllSockets_NoInflightSocket_SkipsForceDrainTx)
 {
     UmqSocketPtr umqSock = MakeRef<UmqSocket>(TEST_FD);
-    /* tx_ops_ 已是非拥有指针（ops 内嵌于 UmqSocket）：测试以栈对象注入 */
-    UmqTxOps txOps(TEST_FD, TEST_UMQ_HANDLE);
-    umqSock->GetTx()->tx_ops_ = &txOps;
+    umqSock->GetTx()->tx_ops_.reset(new UmqTxOps(TEST_FD, TEST_UMQ_HANDLE));
     SocketPtr sock = RefConvert<UmqSocket, Socket>(umqSock);
     AddSocketToPoller(sock);
 
@@ -145,10 +143,9 @@ TEST_F(TxUnifiedPollerTest, PollAllSockets_NoInflightSocket_SkipsForceDrainTx)
 TEST_F(TxUnifiedPollerTest, PollAllSockets_InflightSocket_CallsForceDrainTx)
 {
     UmqSocketPtr umqSock = MakeRef<UmqSocket>(TEST_FD);
-    /* tx_ops_ 已是非拥有指针（ops 内嵌于 UmqSocket）：测试以栈对象注入 */
-    UmqTxOps txOps(TEST_FD, TEST_UMQ_HANDLE);
-    txOps.tx_queue_avail_num_.store(GlobalSetting::UBS_TX_DEPTH - 1, std::memory_order_relaxed);
-    umqSock->GetTx()->tx_ops_ = &txOps;
+    auto *txOps = new UmqTxOps(TEST_FD, TEST_UMQ_HANDLE);
+    txOps->tx_queue_avail_num_.store(GlobalSetting::UBS_TX_DEPTH - 1, std::memory_order_relaxed);
+    umqSock->GetTx()->tx_ops_.reset(txOps);
     SocketPtr sock = RefConvert<UmqSocket, Socket>(umqSock);
     AddSocketToPoller(sock);
 
@@ -317,9 +314,7 @@ TEST_F(TxUnifiedPollerTest, TxSweepOnce_AllSocketsIdle_ReturnsFalseClearsInfligh
     poller.any_inflight_.store(true, std::memory_order_relaxed);
 
     UmqSocketPtr umqSock = MakeRef<UmqSocket>(TEST_FD);
-    /* tx_ops_ 已是非拥有指针（ops 内嵌于 UmqSocket）：测试以栈对象注入 */
-    UmqTxOps txOps(TEST_FD, TEST_UMQ_HANDLE);
-    umqSock->GetTx()->tx_ops_ = &txOps;
+    umqSock->GetTx()->tx_ops_.reset(new UmqTxOps(TEST_FD, TEST_UMQ_HANDLE));
     SocketPtr sock = RefConvert<UmqSocket, Socket>(umqSock);
     AddSocketToPoller(sock);
 
@@ -340,10 +335,9 @@ TEST_F(TxUnifiedPollerTest, TxSweepOnce_InflightButEmptyPoll_ReturnsFalseClearsI
     poller.any_inflight_.store(true, std::memory_order_relaxed);
 
     UmqSocketPtr umqSock = MakeRef<UmqSocket>(TEST_FD);
-    /* tx_ops_ 已是非拥有指针（ops 内嵌于 UmqSocket）：测试以栈对象注入 */
-    UmqTxOps txOps(TEST_FD, TEST_UMQ_HANDLE);
-    txOps.tx_queue_avail_num_.store(GlobalSetting::UBS_TX_DEPTH - 1, std::memory_order_relaxed);
-    umqSock->GetTx()->tx_ops_ = &txOps;
+    auto *txOps = new UmqTxOps(TEST_FD, TEST_UMQ_HANDLE);
+    txOps->tx_queue_avail_num_.store(GlobalSetting::UBS_TX_DEPTH - 1, std::memory_order_relaxed);
+    umqSock->GetTx()->tx_ops_.reset(txOps);
     SocketPtr sock = RefConvert<UmqSocket, Socket>(umqSock);
     AddSocketToPoller(sock);
 

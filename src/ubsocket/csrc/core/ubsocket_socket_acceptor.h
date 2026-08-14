@@ -11,8 +11,6 @@
 #ifndef UBS_COMM_UBSOCKET_SOCKET_ACCEPTOR_H
 #define UBS_COMM_UBSOCKET_SOCKET_ACCEPTOR_H
 
-#include <memory>
-
 #include "common/ubsocket_common_includes.h"
 #include "ubsocket_core_types.h"
 #include "ubsocket_socket_helper.h"
@@ -26,8 +24,7 @@ class AcceptorOps {
 public:
     virtual ~AcceptorOps() = default;
 
-    /* 握手期日志用对端 IP 暂存（监听 ops 复用）；连接的持久身份在 Socket::conn_info_ */
-    char nego_peer_ip_[INET6_ADDRSTRLEN] = {};
+    RawConnInfoV4 conn_info;
 
     // ======================== 主流程方法 ========================
     // 阶段0：准备连接( TCP 辅助建链, 包括 TFO 发送 等 DoConnect 和 DoAccept 的前置操作)
@@ -59,21 +56,11 @@ using AcceptorOpsPtr = Ref<AcceptorOps>;
 // accept 建链通用实现层：TCP 建链，协商，建链
 class Acceptor {
 public:
-    /* 按值内嵌于 SocketBase：先默认构造，fd/ops 就绪后经 Init 装配。
-     * 异步 accept 上下文仍延迟到监听路径创建，普通数据链路不承担其分配 */
-    Acceptor() = default;
+    Acceptor(const SocketPtr &sock, AcceptorOps *acceptorOps) : raw_fd_(sock->raw_socket_), acceptor_ops_(acceptorOps)
+    {
+        ubSocket_async_accept_info.lock = LockRegistry::LOCK_OPS.create(LT_EXCLUSIVE);
+    }
     ~Acceptor();
-
-    void Init(const SocketPtr &sock, AcceptorOps *acceptorOps)
-    {
-        raw_fd_ = sock->raw_socket_;
-        acceptor_ops_ = acceptorOps;
-    }
-
-    ALWAYS_INLINE bool HasOps() const
-    {
-        return acceptor_ops_ != nullptr;
-    }
 
     Acceptor(const Acceptor &) = delete;
     Acceptor &operator=(const Acceptor &) = delete;
@@ -89,10 +76,9 @@ public:
         return acceptor_ops_;
     }
 
-    /* 建链完成后释放协商 ops（数据链路不再回读；监听 socket 不得调用） */
-    void ReleaseOps()
+    ALWAYS_INLINE bool IsClient(void)
     {
-        acceptor_ops_ = nullptr;
+        return acceptor_ops_->conn_info.type_fd == 1 ? true : false;
     }
 
 private:
@@ -127,53 +113,15 @@ private:
     static constexpr int kNegotiateTimeoutMs = 10000;
 
     // ======================== 成员变量 ========================
-    int raw_fd_ = -1; // 传入 sock 的原生 socket fd（Init 时装配）
+    int raw_fd_; // 传入 sock 的原生 socket fd
     Ref<AcceptorOps> acceptor_ops_ = nullptr;
-
-    /*
-     * 异步 accept 上下文：ready 队列 + 锁 + eventfd 唤醒机制。
-     * 仅监听套接字的异步 accept 路径使用，但 Acceptor 会随每条链路创建
-     * （accepted/connected 链路的 conn_info 也挂在 Acceptor 上），故所有成员
-     * 收拢到本结构并惰性创建。原实现按值内嵌：std::queue 底层 deque 默认
-     * 构造即预分配 512B 块（此处与 wakeup_event_ 内各一个）+ 每链路一把锁，
-     * 数据链路白付约 1.2KB。
-     */
     struct AsyncAcceptInfo {
-        AsyncAcceptInfo()
-        {
-            lock = LockRegistry::LOCK_OPS.create(LT_EXCLUSIVE);
-        }
-        ~AsyncAcceptInfo()
-        {
-            if (lock != nullptr) {
-                {
-                    Locker sLock(lock);
-                    while (!ready_queue.empty()) {
-                        ready_queue.pop();
-                    }
-                    asyncTaskNum.store(0);
-                }
-                LockRegistry::LOCK_OPS.destroy(lock);
-                lock = nullptr;
-            }
-        }
         std::queue<std::tuple<int, struct sockaddr, socklen_t>> ready_queue;
         std::atomic<int32_t> asyncTaskNum{0U};
         u_mutex_t *lock = nullptr;
-        // 唤醒机制：异步Accept任务完成后，通过 WakeUpReadyEventFd() 写 eventfd 唤醒 epoll_wait
-        UbsocketWakeupEvent wakeup_event;
-    };
-
-    /* 首次进入异步 accept 路径时创建；创建失败返回 nullptr，调用方需判空 */
-    AsyncAcceptInfo *EnsureAsyncAcceptCtx()
-    {
-        if (async_accept_ == nullptr) {
-            async_accept_.reset(new (std::nothrow) AsyncAcceptInfo());
-        }
-        return async_accept_.get();
-    }
-
-    std::unique_ptr<AsyncAcceptInfo> async_accept_;
+    } ubSocket_async_accept_info;
+    // 唤醒机制：异步Accept任务完成后，通过 WakeUpReadyEventFd() 写 eventfd 唤醒 epoll_wait
+    UbsocketWakeupEvent wakeup_event_;
 };
 
 } // namespace ubs
