@@ -39,6 +39,24 @@ bool SocketConnHelper::IsUbsConnection(const int &fd)
     return false;
 }
 
+void SocketConnHelper::ExtractIpFromSockAddr(const struct sockaddr *address, char *buf, size_t buf_len)
+{
+    if (buf == nullptr || buf_len == 0) {
+        return;
+    }
+    buf[0] = '\0';
+    if (address == nullptr) {
+        return;
+    }
+    if (address->sa_family == AF_INET && buf_len >= INET_ADDRSTRLEN) {
+        const sockaddr_in *addr_in = reinterpret_cast<const sockaddr_in *>(address);
+        static_cast<void>(inet_ntop(AF_INET, &addr_in->sin_addr, buf, buf_len));
+    } else if (address->sa_family == AF_INET6 && buf_len >= INET6_ADDRSTRLEN) {
+        const sockaddr_in6 *addr_in6 = reinterpret_cast<const sockaddr_in6 *>(address);
+        static_cast<void>(inet_ntop(AF_INET6, &addr_in6->sin6_addr, buf, buf_len));
+    }
+}
+
 std::string SocketConnHelper::ExtractIpFromSockAddr(const struct sockaddr *address)
 {
     if (address == nullptr) {

@@ -92,12 +92,13 @@ public:
 
     DataTxOps *GetTxOps()
     {
-        return tx_ops_.get();
+        return tx_ops_;
     }
 
 private:
     int fd_ = -1;
-    std::unique_ptr<DataTxOps> tx_ops_;
+    /* 非拥有指针：ops 按值内嵌于 UmqSocket，生命周期随 socket 本体 */
+    DataTxOps *tx_ops_ = nullptr;
 };
 } // namespace ubs
 } // namespace ock

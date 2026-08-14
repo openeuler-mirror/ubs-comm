@@ -54,6 +54,8 @@ public:
     static Result RecvLengthPrefixed(int fd, void *body, uint32_t obj_size, uint32_t timeout_ms);
 
     static std::string ExtractIpFromSockAddr(const struct sockaddr *address);
+    /* 零分配版本：直接 inet_ntop 写入调用方缓冲（建议容量 INET6_ADDRSTRLEN） */
+    static void ExtractIpFromSockAddr(const struct sockaddr *address, char *buf, size_t buf_len);
     static uint16_t ExtractPortFromSockAddr(const struct sockaddr *address);
     static int GetCurrentProcessSocketId();
     // 获取所有 Socket ID
