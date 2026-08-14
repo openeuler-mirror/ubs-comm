@@ -913,8 +913,8 @@ int AsyncEventPoll::EpollCtlDel(int fd, struct epoll_event *event)
 
     if (sock->ShouldRegisterTxEvent()) {
         DelProtoTxEvent(sock);
-        TxCqePoller::Instance().DelSocket(sock);
     }
+    TxCqePoller::Instance().DelSocket(sock);
     auto sk_base = RefStaticCast<SocketBase>(sock);
     sk_base->SetEvents(0);
     sk_base->SetEpollData({});
