@@ -386,54 +386,22 @@ void SweepExpiredPinned(UbsBigdataSocketState *state)
 }
 
 /*
- * Mirror of the umq-internal mempool descriptor (ub_import_mempool_info_t in
- * umq_ub_private.h) without pulling that private header's urma dependency into
- * the ubsocket layer. umq_mempool_info_get fills a buffer with exactly this
- * layout, so reinterpreting its output through this struct is safe.
+ * The mempool descriptor carried in the bigdata control packet is an opaque blob
+ * to ubsocket: umq's umq_mempool_info_get writes the (ptr, len) and ubsocket only
+ * memcpy's it into the wire entry; on receive it forwards the blob verbatim to
+ * umq_mempool_info_set / umq_remote_mempool_state_check, and extracts the READ
+ * addressing fields via umq_mempool_info_get_remote_fields. ubsocket neither
+ * defines nor inspects the blob struct — that layout is umq-private
+ * (ub_import_mempool_info_t). addr/length for the READ sge come from the offer's
+ * UbsSeg; mempool_id/token_id/token_value come from umq's getter on the blob.
  *
- * Layout mirrors umq's ub_import_mempool_info_t: a fixed header
- * (seg_size, mempool_id, token_value, version) followed by an embedded urma_seg_t
- * (48B = ubva[28] + 4B padding + len(8) + attr(4) + token_id(4)) and, on bonding
- * devices, a has_user_info extension tail (urma_user_info_ext_hdr + bond seg ext).
- * umq obtains the seg blob via urma_get_seg_ctx and the peer forwards it verbatim
- * to urma_import_seg. ubsocket only bridges between this internal layout and the
- * variable-length ub_mempool_info_t wire format, so the urma_seg_t is mirrored
- * here as raw fields (no urma types). seg_size marks the real byte length of the
- * seg blob (>= 48); only seg_size bytes of the seg region are valid, the rest is
- * reserved slack so the struct can be stack-instantiated for the worst case.
- *
- * ext[] reserves space for the bonding extension tail (up to
- * UBS_MEMPOOL_INFO_SEG_EXT_MAX bytes); seg_size <= sizeof(urma_seg_t) + that.
- * Non-packed: the natural layout keeps seg_len 8B-aligned at offset 48, matching
- * the non-packed umq struct; packing would only force unaligned urma_seg_t access.
+ * Cross-check: ubsocket's wire budget constant UBS_MEMPOOL_INFO_HDR_SIZE must equal
+ * umq's UMQ_MEMPOOL_INFO_HDR_SIZE so the sizes ubsocket pre-allocates match what
+ * umq writes. ubsocket_bigdata.cpp is the single translation unit that sees both.
  */
-struct UbsInternalMempoolInfo {
-    uint32_t seg_size;            /* real byte length of the seg blob below */
-    uint32_t mempool_id;
-    uint32_t mempool_token_value; /* = tseg->user_ctx */
-    uint32_t version;
-    /* urma_seg_t (48B), mirrored field-by-field without urma types: */
-    uint8_t seg_ubva[MEMPOOL_UBVA_SIZE]; /* urma_ubva_t, packed 28B */
-    uint8_t seg_pad[4];                 /* urma_seg_t internal padding to align len */
-    uint64_t seg_len;
-    uint32_t seg_attr;                  /* urma_seg_attr_t value */
-    uint32_t seg_token_id;
-    /* Reserved slack for the variable-length has_user_info extension tail
-     * (bonding). Only the first (seg_size - 48) bytes are used; the rest is
-     * uninitialized and ignored. Stack-instantiable worst-case buffer. */
-    uint8_t ext[UBS_MEMPOOL_INFO_SEG_EXT_MAX];
-};
-static_assert(offsetof(UbsInternalMempoolInfo, seg_ubva) == 16, "seg_ubva must follow the 16B header");
-static_assert(offsetof(UbsInternalMempoolInfo, seg_len) == 48, "seg_len offset must match urma_seg_t");
-static_assert(offsetof(UbsInternalMempoolInfo, seg_attr) == 56, "seg_attr offset must match urma_seg_t");
-static_assert(offsetof(UbsInternalMempoolInfo, seg_token_id) == 60, "seg_token_id offset must match urma_seg_t");
-/* The embedded urma_seg_t region starts at seg_ubva and is 48B; the ext[] tail
- * follows. seg_size (runtime) bounds the valid bytes within [seg_ubva, ext+...]. */
-static_assert(offsetof(UbsInternalMempoolInfo, ext) ==
-              offsetof(UbsInternalMempoolInfo, seg_ubva) + 48,
-              "ext must follow the 48B urma_seg_t region");
-/* Worst case: seg_size can cover the full urma_seg_t + reserved ext slack. */
-constexpr uint32_t UBS_URMA_SEG_T_SIZE = 48;
+static_assert(UBS_MEMPOOL_INFO_HDR_SIZE == UMQ_MEMPOOL_INFO_HDR_SIZE,
+              "ubsocket and umq mempool-info header sizes must match");
+constexpr uint32_t UBS_URMA_SEG_T_SIZE = 48; /* sizeof(urma_seg_t), for sanity bounds */
 constexpr uint32_t UBS_URMA_SEG_BLOB_MAX = UBS_URMA_SEG_T_SIZE + UBS_MEMPOOL_INFO_SEG_EXT_MAX;
 
 /*
@@ -559,11 +527,11 @@ struct OfferBuilder {
     umq_buf_t *ctrl{nullptr};
     UbsCtrlHdr *ctrl_hdr{nullptr};
     UbsSeg *segs{nullptr};
-    ub_mempool_info_t *infos{nullptr};
+    uint8_t *infos{nullptr};
     uint16_t nsegs{0};
     uint16_t nsegs_at_seal{0}; /* snapshot of nsegs when SealOnly produced the buf */
     uint32_t infos_bytes{0};
-    ub_mempool_info_t *info_cursor{nullptr};
+    uint8_t *info_cursor{nullptr};
     uint32_t ctrl_sn{0};
     uint64_t ctrl_hdr_seq{0};
     std::vector<Block *> pinned;
@@ -605,7 +573,7 @@ struct OfferBuilder {
         segs = reinterpret_cast<UbsSeg *>(ctrl_hdr + 1);
         /* mempool_info entries are appended sequentially at info_cursor; the
          * wire format packs them right after segs[nsegs] at seal time. */
-        infos = reinterpret_cast<ub_mempool_info_t *>(segs + UBS_SEG_MAX);
+        infos = reinterpret_cast<uint8_t *>(segs + UBS_SEG_MAX);
         info_cursor = infos;
         return true;
     }
@@ -626,7 +594,7 @@ struct OfferBuilder {
         }
         segs[nsegs].mempool_info_len = static_cast<uint16_t>(info_len);
         infos_bytes += info_len;
-        info_cursor = reinterpret_cast<ub_mempool_info_t *>(
+        info_cursor = reinterpret_cast<uint8_t *>(
             reinterpret_cast<char *>(info_cursor) + info_len);
 
         Block *block = reinterpret_cast<Block *>(seg.block);
@@ -683,42 +651,26 @@ struct OfferBuilder {
             return false;
         }
 
-        /* Fetch the umq-internal mempool descriptor (variable-length: carries the
-         * urma_get_seg_ctx seg blob, including any bonding has_user_info ext tail). */
-        UbsInternalMempoolInfo internal_info;
-        (void)memset(&internal_info, 0, sizeof(internal_info));
-        if (UmqApi::umq_mempool_info_get(umqh, qbuf->mempool_id, reinterpret_cast<uint8_t *>(&internal_info),
-                                         sizeof(internal_info)) != 0) {
+        /* umq serializes the mempool descriptor directly into the wire entry at
+         * info_cursor (umq's private layout, opaque to ubsocket). ubsocket treats
+         * the blob as opaque (ptr, len) — it neither defines nor inspects fields;
+         * umq's returned blob_len is the exact entry byte length to carry. */
+        uint8_t *out = info_cursor;
+        uint32_t blob_len = 0;
+        if (UmqApi::umq_mempool_info_get(umqh, qbuf->mempool_id, out,
+                                         UBS_MEMPOOL_INFO_HDR_SIZE + UBS_URMA_SEG_BLOB_MAX, &blob_len) != 0) {
             UBS_VLOG_ERR("PostRead umq_mempool_info_get failed, data: %u, seg: %u, mempool_id: %u\n", data, seg,
                          qbuf->mempool_id);
             return false;
         }
-
-        /* internal_info layout (mirrors umq ub_import_mempool_info_t):
-         *   seg_size | mempool_id | mempool_token_value | version | seg_ubva[28] |
-         *   seg_pad[4] | seg_len | seg_attr | seg_token_id | ext[]
-         * The seg region [seg_ubva, ext+seg_size-48) is a valid urma_seg_t blob
-         * (urma_seg_t base + optional has_user_info ext tail) and is forwarded
-         * verbatim — the peer's urma_import_seg reads it directly. */
-        UbsInternalMempoolInfo *in = &internal_info;
-        if (in->seg_size < UBS_URMA_SEG_T_SIZE || in->seg_size > UBS_URMA_SEG_BLOB_MAX) {
-            UBS_VLOG_ERR("FillWireMempoolInfo bad seg_size=%u, mempool_id: %u\n", in->seg_size, qbuf->mempool_id);
+        /* Sanity bounds only: umq wrote blob_len bytes; trust it within the
+         * [header+plain_seg, header+max_seg] range without inspecting fields. */
+        if (blob_len < UBS_MEMPOOL_INFO_HDR_SIZE + UBS_URMA_SEG_T_SIZE ||
+            blob_len > UBS_MEMPOOL_INFO_HDR_SIZE + UBS_URMA_SEG_BLOB_MAX) {
+            UBS_VLOG_ERR("FillWireMempoolInfo bad blob_len=%u, mempool_id: %u\n", blob_len, qbuf->mempool_id);
             return false;
         }
-        /* Total wire entry = fixed header + seg blob. */
-        const uint32_t total = UBS_MEMPOOL_INFO_HDR_SIZE + in->seg_size;
-
-        /* Project umq header fields into the wire ub_mempool_info_t layout
-         * (different field order), then copy the seg blob verbatim. */
-        ub_mempool_info_t *out = info_cursor;
-        out->version = in->version;
-        out->mempool_id = in->mempool_id;
-        out->token_id = in->seg_token_id;
-        out->token_value = in->mempool_token_value;
-        out->seg_size = in->seg_size;
-        (void)memcpy(out->seg, in->seg_ubva, in->seg_size);
-
-        out_len = total;
+        out_len = blob_len;
         return true;
     }
 
@@ -833,7 +785,7 @@ struct OfferBuilder {
  */
 struct UbsReadOfferView {
     const UbsSeg *segs;
-    const ub_mempool_info_t *infos; /* region base; entry i at infos + Σ_{j<i} segs[j].mempool_info_len */
+    const uint8_t *infos; /* region base; entry i at infos + Σ_{j<i} segs[j].mempool_info_len */
     uint32_t infos_bytes;          /* total byte length of the mempool_info region */
 };
 
@@ -899,7 +851,7 @@ bool ParseReadOffer(const UbsCtrlHdr *ctrl, const umq_buf_t *qbuf, UbsReadOfferV
         UBS_VLOG_ERR("ParseReadOffer data_size too small, data_size: %u, end: %u\n", qbuf->data_size, end);
         return false;
     }
-    view->infos = reinterpret_cast<const ub_mempool_info_t *>(qbuf->buf_data + infos_off);
+    view->infos = reinterpret_cast<const uint8_t *>(qbuf->buf_data + infos_off);
     view->infos_bytes = infos_bytes;
     return true;
 }
@@ -1477,43 +1429,34 @@ void DoReadOffer(const SocketPtr &sock, uint64_t umqh, umq_buf_t *qbuf)
     PROF_START(UBS_NATIVE_MEMPOOL_IMPORT);
     const uint8_t *info_ptr = reinterpret_cast<const uint8_t *>(offer.infos);
     for (uint16_t i = 0; i < nsegs; ++i) {
-        const ub_mempool_info_t *info = reinterpret_cast<const ub_mempool_info_t *>(info_ptr);
+        const uint8_t *info = info_ptr;
         const uint16_t info_len = offer.segs[i].mempool_info_len;
-        int st = UmqApi::umq_remote_mempool_state_get(umqh, info->mempool_id, info->version);
-        UBS_DATAPATH_LOG("[datapath] mempool state, fd: %d, seq: %llu, slot: %u, mempool_id: %u, wire_version: %u, "
-                         "token_id: %u, state: %d\n",
-                         recv_fd, static_cast<unsigned long long>(ctrl->seq), i, info->mempool_id, info->version,
-                         info->token_id, st);
+        int st = UmqApi::umq_remote_mempool_state_check(umqh, info, info_len);
+        UBS_DATAPATH_LOG("[datapath] mempool state, fd: %d, seq: %llu, slot: %u, info_len: %u, state: %d\n",
+                         recv_fd, static_cast<unsigned long long>(ctrl->seq), i, info_len, st);
         if (st == proto::UBS_REMOTE_MEMPOOL_STATE_REUSE) {
             info_ptr += info_len;
             continue;
         }
         if (st == proto::UBS_REMOTE_MEMPOOL_STATE_ERR) {
-            UBS_VLOG_ERR("DoReadOffer mempool state query failed, fd: %d, seq: %llu, mempool_id: %u\n", recv_fd,
-                         static_cast<unsigned long long>(ctrl->seq), info->mempool_id);
+            UBS_VLOG_ERR("DoReadOffer mempool state query failed, fd: %d, seq: %llu, info_len: %u\n", recv_fd,
+                         static_cast<unsigned long long>(ctrl->seq), info_len);
             SendSimpleCtrl(state, recv_fd, umqh, UBS_READ_ABORT, ctrl->seq, sock);
             free_offer_on_return();
             return;
         }
         if (st == proto::UBS_REMOTE_MEMPOOL_STATE_VERSION_ROLLBACK) {
-            UBS_VLOG_ERR("DoReadOffer mempool version rollback, fd: %d, seq: %llu, mempool_id: %u, "
-                         "wire_version: %u\n",
-                         recv_fd, static_cast<unsigned long long>(ctrl->seq), info->mempool_id, info->version);
+            UBS_VLOG_ERR("DoReadOffer mempool version rollback, fd: %d, seq: %llu, info_len: %u\n", recv_fd,
+                         static_cast<unsigned long long>(ctrl->seq), info_len);
             SendSimpleCtrl(state, recv_fd, umqh, UBS_READ_ABORT, ctrl->seq, sock);
             free_offer_on_return();
             return;
         }
-        UbsInternalMempoolInfo internal{};
-        internal.seg_size = info->seg_size;
-        internal.mempool_id = info->mempool_id;
-        internal.mempool_token_value = info->token_value;
-        internal.version = info->version;
-        (void)memcpy(internal.seg_ubva, info->seg, info->seg_size);
-        if (UmqApi::umq_mempool_info_set(umqh, info->mempool_id, reinterpret_cast<uint8_t *>(&internal),
-                                         static_cast<uint32_t>(offsetof(UbsInternalMempoolInfo, seg_ubva) + info->seg_size),
-                                         info->version) != 0) {
-            UBS_VLOG_ERR("DoReadOffer mempool import failed, fd: %d, seq: %llu, mempool_id: %u\n", recv_fd,
-                         static_cast<unsigned long long>(ctrl->seq), info->mempool_id);
+        /* Forward the wire blob verbatim to umq for import — ubsocket does not
+         * parse or reassemble fields (umq reads mempool_id/version/seg internally). */
+        if (UmqApi::umq_mempool_info_set(umqh, info, info_len) != 0) {
+            UBS_VLOG_ERR("DoReadOffer mempool import failed, fd: %d, seq: %llu, info_len: %u\n", recv_fd,
+                         static_cast<unsigned long long>(ctrl->seq), info_len);
             SendSimpleCtrl(state, recv_fd, umqh, UBS_READ_ABORT, ctrl->seq, sock);
             free_offer_on_return();
             return;
@@ -1568,7 +1511,7 @@ void DoReadOffer(const SocketPtr &sock, uint64_t umqh, umq_buf_t *qbuf)
     const uint8_t *info_ptr2 = reinterpret_cast<const uint8_t *>(offer.infos);
     for (uint16_t i = 0; i < nsegs; ++i) {
         const UbsSeg &sge = offer.segs[i];
-        const ub_mempool_info_t *info = reinterpret_cast<const ub_mempool_info_t *>(info_ptr2);
+        const uint16_t info_len = sge.mempool_info_len;
         /* design §4.4: when gen_check is on, extend READ range by 8B to pull
          * the headroom (gen) back along with the payload. The dest buf must
          * be large enough to hold gen + payload. */
@@ -1591,11 +1534,24 @@ void DoReadOffer(const SocketPtr &sock, uint64_t umqh, umq_buf_t *qbuf)
         auto *pro = reinterpret_cast<umq_buf_pro_t *>(dest->qbuf_ext);
         (void)memset(pro, 0, sizeof(*pro));
         pro->opcode = UMQ_OPC_READ;
-        pro->remote_sge.addr = read_addr;
-        pro->remote_sge.length = read_len;
-        pro->remote_sge.token_id = info->token_id;
-        pro->remote_sge.mempool_id = info->mempool_id;
-        pro->remote_sge.token_value = info->token_value;
+        pro->remote_sge.addr = read_addr;   /* from the offer's UbsSeg, not the blob */
+        pro->remote_sge.length = read_len;  /* from the offer's UbsSeg, not the blob */
+        /* umq parses the opaque blob and extracts mempool_id/token_id/token_value;
+         * ubsocket never inspects blob fields. */
+        uint32_t mp_id = 0, tok_id = 0, tok_val = 0;
+        if (UmqApi::umq_mempool_info_get_remote_fields(umqh, info_ptr2, info_len, &mp_id, &tok_id,
+                                                        &tok_val) != 0) {
+            UBS_VLOG_ERR("DoReadOffer get_remote_fields failed, fd: %d, seq: %llu, info_len: %u\n", recv_fd,
+                         static_cast<unsigned long long>(ctrl->seq), info_len);
+            FreeQbufChain(dest);
+            SendSimpleCtrl(state, recv_fd, umqh, UBS_READ_ABORT, ctrl->seq, sock);
+            PROF_END(UBS_NATIVE_READ_WR_ALLOC, false);
+            PROF_END(UBS_NATIVE_DO_READ_OFFER, false);
+            return;
+        }
+        pro->remote_sge.mempool_id = mp_id;
+        pro->remote_sge.token_id = tok_id;
+        pro->remote_sge.token_value = tok_val;
         ctx->wr_slots.emplace_back();
         detail::UbsBigQbufSlot &slot = ctx->wr_slots.back();
         slot.owner = ctx;
@@ -1605,8 +1561,7 @@ void DoReadOffer(const SocketPtr &sock, uint64_t umqh, umq_buf_t *qbuf)
         UBS_DATAPATH_LOG("[datapath] READ WR built (big), fd: %d, seq: %llu, slot: %u, remote_addr: 0x%llx, len: %u, "
                          "mempool_id: %u, token_id: %u\n",
                          recv_fd, static_cast<unsigned long long>(ctrl->seq), i,
-                         static_cast<unsigned long long>(sge.addr), sge.length, info->mempool_id,
-                         info->token_id);
+                         static_cast<unsigned long long>(sge.addr), sge.length, mp_id, tok_id);
     }
     PROF_END(UBS_NATIVE_READ_WR_ALLOC, true);
 

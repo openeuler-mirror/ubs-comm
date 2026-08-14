@@ -43,7 +43,7 @@ extern "C" {
 #define UBS_UMQ_MIN_DATA_BLOCK_SIZE 4096u /* umq_buf_alloc minimum with_data region (smallest qbuf size_class) */
 #define UBS_CTRL_HDR_SIZE 24u      /* sizeof(UbsCtrlHdr) — design §4.2: read_gen added */
 #define UBS_SEG_SIZE 16u           /* sizeof(UbsSeg) */
-#define UBS_MEMPOOL_INFO_HDR_SIZE 20u  /* sizeof(ub_mempool_info_t) header only */
+#define UBS_MEMPOOL_INFO_HDR_SIZE 24u  /* sizeof(ub_mempool_info_t) header: 5*u32 + 4B reserved (flex-array seg[] excluded) */
 #define UBS_SEG_MAX 32u            /* protocol cap on nsegs / nmempool_infos */
 
 /* Design §4.3 / §6: two-stage release grace period (ms) between headroom
@@ -108,20 +108,18 @@ struct UbsSeg {
 #pragma pack(pop)
 
 /* ---------------------------------------------------------------------------
- * ub_mempool_info_t — design §3.5. Carried per-UbsSeg, never reused or
- * elided even when multiple UbsSeg reference the same mempool.
+ * Mempool-info region — design §3.5. Carried per-UbsSeg (UbsSeg.mempool_info_idx
+ * / mempool_info_len), never reused or elided even when multiple UbsSeg
+ * reference the same mempool.
  *
- * Variable-length: carries the seg context blob produced on the peer by
- * urma_get_seg_ctx (an urma_seg_t, optionally followed by a has_user_info
- * extension tail on bonding devices). The peer forwards &seg verbatim to
- * urma_import_seg, so no field reassembly is needed at import. seg_size is the
- * byte length of the seg blob (>= sizeof(urma_seg_t)); the receiver copies and
- * steps by UbsSeg[i].mempool_info_len (which covers this whole entry).
- *
- * Fixed header (version/mempool_id/token_id/token_value/seg_size) is the umq
- * metadata not present inside urma_seg_t; seg[] carries the blob. ubsocket
- * does not pull urma types here, so the embedded urma_seg_t is mirrored as raw
- * bytes by the caller (UbsInternalMempoolInfo in ubsocket_bigdata.cpp).
+ * Opaque to ubsocket: the entry is a umq-owned blob (uint8_t[] + len). umq
+ * serializes it on get, parses/imports it on set/check, and extracts the
+ * addressing fields on get_remote_fields. ubsocket only memcpy's the blob
+ * in/out of the wire packet and steps by UbsSeg[i].mempool_info_len — it never
+ * defines or inspects the entry struct. The internal layout is umq's
+ * ub_import_mempool_info_t (private header umq_ub_private.h), pinned by umq
+ * static_asserts; UBS_MEMPOOL_INFO_HDR_SIZE below must equal umq's
+ * UMQ_MEMPOOL_INFO_HDR_SIZE (cross-checked in ubsocket_bigdata.cpp).
  * ------------------------------------------------------------------------- */
 #ifndef MEMPOOL_UBVA_SIZE
 #define MEMPOOL_UBVA_SIZE 28u
@@ -137,16 +135,11 @@ struct UbsSeg {
  * build runs against either umdk variant without recompiling. */
 #define UBS_MEMPOOL_INFO_SEG_EXT_MAX 1024u
 
-#pragma pack(push, 1)
-typedef struct ub_mempool_info {
-    uint32_t version;  /* bumped on mempool resize; peer re-imports on change */
-    uint32_t mempool_id;
-    uint32_t token_id;
-    uint32_t token_value;
-    uint32_t seg_size;             /* byte length of the seg blob below (>= sizeof(urma_seg_t)) */
-    char seg[0];                   /* seg_size bytes: urma_seg_t + optional has_user_info ext tail */
-} ub_mempool_info_t;
-#pragma pack(pop)
+/* Fixed header byte length of one wire mempool-info entry (the part before the
+ * variable-length seg tail). Must match umq's UMQ_MEMPOOL_INFO_HDR_SIZE; the
+ * two are cross-checked at compile time in ubsocket_bigdata.cpp. Kept here as a
+ * wire budget constant (ubsocket computes control-packet capacity from it). */
+#define UBS_MEMPOOL_INFO_HDR_SIZE 24u
 
 #ifdef __cplusplus
 } /* extern "C" */
@@ -154,8 +147,6 @@ typedef struct ub_mempool_info {
 /* Compile-time wire-size guards required by design §11.1 / §11.4. */
 static_assert(sizeof(struct UbsCtrlHdr) == UBS_CTRL_HDR_SIZE, "UbsCtrlHdr wire size must be 24 bytes");
 static_assert(sizeof(struct UbsSeg) == UBS_SEG_SIZE, "UbsSeg wire size must be 16 bytes");
-static_assert(sizeof(ub_mempool_info_t) == UBS_MEMPOOL_INFO_HDR_SIZE,
-              "ub_mempool_info_t header must be UBS_MEMPOOL_INFO_HDR_SIZE");
 
 #include <cstdint>
 #include <limits>
@@ -300,7 +291,6 @@ constexpr inline uint32_t small_data_payload_max() noexcept
 /* C-side wire-size guards via the typedef trick. */
 typedef char UBS_CTRL_HDR_IS_24_C[(sizeof(struct UbsCtrlHdr) == UBS_CTRL_HDR_SIZE) ? 1 : -1];
 typedef char UBS_SEG_IS_16_C[(sizeof(struct UbsSeg) == UBS_SEG_SIZE) ? 1 : -1];
-typedef char UBS_MEMPOOL_INFO_HDR_C[(sizeof(ub_mempool_info_t) == UBS_MEMPOOL_INFO_HDR_SIZE) ? 1 : -1];
 
 #endif /* __cplusplus */
 
