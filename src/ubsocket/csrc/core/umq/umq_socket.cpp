@@ -468,16 +468,9 @@ int UmqSocket::AddQbuf(umq_buf_t *qbuf)
     /* The RX queue is SPSC; the bigdata READ completion path can call AddQbuf
      * from both the share-JFR runner thread and the TxCqePoller thread, so
      * serialise the producer side with the registered lock (bthread::Mutex
-     * under brpc). The lock exists only in share-JFR mode — with share JFR
-     * off, AddQbuf has no callers (bigdata's receiver entry lives in the
-     * share-JFR runner), so a null lock means single-producer by contract. */
-    UmqBufferReceiveQueue::OpResult enqueue_ret;
-    if (rx_enqueue_mutex_ != nullptr) {
-        Locker lk(rx_enqueue_mutex_);
-        enqueue_ret = rxQueue->Enqueue(qbuf);
-    } else {
-        enqueue_ret = rxQueue->Enqueue(qbuf);
-    }
+     * under brpc). */
+    Locker lk(rx_enqueue_mutex_);
+    UmqBufferReceiveQueue::OpResult enqueue_ret = rxQueue->Enqueue(qbuf);
     if (enqueue_ret != UmqBufferReceiveQueue::OpResult::OK) {
         UBS_VLOG_ERR("AddQbuf failed, fd: %d, ret: %d\n", raw_socket_, static_cast<int>(enqueue_ret));
         return UBS_ERROR;
@@ -554,7 +547,8 @@ void UmqSocket::OutputStats(std::ostringstream &oss)
 
 void UmqSocket::GetSocketFlowControlData(Statistics::CLIFlowControlData *data)
 {
-    auto duration = std::chrono::duration_cast<std::chrono::seconds>(conn_info_.create_time.time_since_epoch());
+    UmqAcceptorOps *ops = (UmqAcceptorOps *)(acceptor_->GetAcceptorOps().Get());
+    auto duration = std::chrono::duration_cast<std::chrono::seconds>(ops->conn_info.create_time.time_since_epoch());
     data->createTime = static_cast<uint64_t>(duration.count());
 
     if (umq_stats_flow_control_get(umq_handle_, &(data->umqFlowControlStat)) != 0) {
@@ -564,7 +558,8 @@ void UmqSocket::GetSocketFlowControlData(Statistics::CLIFlowControlData *data)
 
 void UmqSocket::GetSocketQbufPoolData(Statistics::CLIQbufPoolData *data)
 {
-    auto duration = std::chrono::duration_cast<std::chrono::seconds>(conn_info_.create_time.time_since_epoch());
+    UmqAcceptorOps *ops = (UmqAcceptorOps *)(acceptor_->GetAcceptorOps().Get());
+    auto duration = std::chrono::duration_cast<std::chrono::seconds>(ops->conn_info.create_time.time_since_epoch());
     data->createTime = static_cast<uint64_t>(duration.count());
 
     if (umq_stats_qbuf_pool_get(umq_handle_, &(data->umqQbufPoolStat)) != 0) {
@@ -574,7 +569,8 @@ void UmqSocket::GetSocketQbufPoolData(Statistics::CLIQbufPoolData *data)
 
 void UmqSocket::GetSocketUmqInfoData(Statistics::CLIUmqInfoData *data)
 {
-    auto duration = std::chrono::duration_cast<std::chrono::seconds>(conn_info_.create_time.time_since_epoch());
+    UmqAcceptorOps *ops = (UmqAcceptorOps *)(acceptor_->GetAcceptorOps().Get());
+    auto duration = std::chrono::duration_cast<std::chrono::seconds>(ops->conn_info.create_time.time_since_epoch());
     data->createTime = static_cast<uint64_t>(duration.count());
 
     if (umq_info_get(umq_handle_, &(data->umqInfo)) != 0) {
@@ -584,7 +580,8 @@ void UmqSocket::GetSocketUmqInfoData(Statistics::CLIUmqInfoData *data)
 
 void UmqSocket::GetSocketIoPacketData(Statistics::CLIIoPacketData *data)
 {
-    auto duration = std::chrono::duration_cast<std::chrono::seconds>(conn_info_.create_time.time_since_epoch());
+    UmqAcceptorOps *ops = (UmqAcceptorOps *)(acceptor_->GetAcceptorOps().Get());
+    auto duration = std::chrono::duration_cast<std::chrono::seconds>(ops->conn_info.create_time.time_since_epoch());
     data->createTime = static_cast<uint64_t>(duration.count());
 
     if (umq_stats_io_get(umq_handle_, &(data->umqPacketStat)) != 0) {
@@ -594,7 +591,8 @@ void UmqSocket::GetSocketIoPacketData(Statistics::CLIIoPacketData *data)
 
 void UmqSocket::GetSocketUmqPerfData(Statistics::CLIUmqPerfData *data)
 {
-    auto duration = std::chrono::duration_cast<std::chrono::seconds>(conn_info_.create_time.time_since_epoch());
+    UmqAcceptorOps *ops = (UmqAcceptorOps *)(acceptor_->GetAcceptorOps().Get());
+    auto duration = std::chrono::duration_cast<std::chrono::seconds>(ops->conn_info.create_time.time_since_epoch());
     data->createTime = static_cast<uint64_t>(duration.count());
 
     if (UmqApi::umq_stats_perf_get(&(data->umqPerfStat)) != 0) {
@@ -630,51 +628,35 @@ void UmqSocket::GetSocketCLIData(Statistics::CLISocketData *data)
 
     const bool use_bonding_eid = GlobalSetting::LINK_SELECTION_POLICY == LinkSelectionPolicy::BONDING_BACKUP;
 
-    /* 身份信息统一读取 socket 本体（conn_info_ + eids_ 快照），
-     * 不再区分角色回查协商 ops——ops 已随建链完成释放 */
-    auto duration = std::chrono::duration_cast<std::chrono::seconds>(conn_info_.create_time.time_since_epoch());
-    data->createTime = static_cast<uint64_t>(duration.count());
-
-    strcpy(data->remoteIp, conn_info_.peer_ip);
-    if (use_bonding_eid) {
-        memcpy(data->localEid, eids_.bonding_eid.raw, UMQ_EID_SIZE);
-        memcpy(data->remoteEid, eids_.peer_bonding_eid.raw, UMQ_EID_SIZE);
-    } else {
-        memcpy(data->localEid, eids_.conn_eid.raw, UMQ_EID_SIZE);
-        memcpy(data->remoteEid, eids_.peer_eid.raw, UMQ_EID_SIZE);
-    }
-}
-
-void UmqSocket::OnEstablished()
-{
-    /* 收拢 EID 快照并释放协商 ops。谁协商、从谁收拢：服务端走 acceptor ops，
-     * 客户端走 connector ops；另一角色的 ops 建链后同样无人读取，一并释放。 */
     if (IsClient()) {
-        if (connector_ != nullptr) {
-            auto *cops = static_cast<UmqConnectorOps *>(connector_->GetConnectorOps().Get());
-            if (cops != nullptr) {
-                /* 客户端身份信息此前仅存于 connector ops，此处落到 conn_info_ */
-                conn_info_.SetPeerIp(cops->umq_conn_info_.peer_ip);
-                conn_info_.peer_fd = cops->umq_conn_info_.peer_fd;
-                conn_info_.create_time = cops->umq_conn_info_.create_time;
-                eids_.conn_eid = cops->umq_conn_info_.conn_eid;
-                eids_.peer_eid = cops->umq_conn_info_.peer_eid;
-                eids_.bonding_eid = cops->umq_conn_info_.bonding_eid;
-                eids_.peer_bonding_eid = cops->umq_conn_info_.peer_bonding_eid;
-                connector_->ReleaseOps();
-            }
+        UmqConnectorOps *ops = (UmqConnectorOps *)(connector_->GetConnectorOps().Get());
+        auto duration =
+            std::chrono::duration_cast<std::chrono::seconds>(ops->umq_conn_info_.create_time.time_since_epoch());
+        data->createTime = static_cast<uint64_t>(duration.count());
+
+        strcpy(data->remoteIp, ops->umq_conn_info_.peer_ip.c_str());
+        if (use_bonding_eid) {
+            memcpy(data->localEid, ops->umq_conn_info_.bonding_eid.raw, UMQ_EID_SIZE);
+            memcpy(data->remoteEid, ops->umq_conn_info_.peer_bonding_eid.raw, UMQ_EID_SIZE);
+        } else {
+            memcpy(data->localEid, ops->umq_conn_info_.conn_eid.raw, UMQ_EID_SIZE);
+            memcpy(data->remoteEid, ops->umq_conn_info_.peer_eid.raw, UMQ_EID_SIZE);
         }
     } else {
-        auto *aops = static_cast<UmqAcceptorOps *>(acceptor_.GetAcceptorOps().Get());
-        if (aops != nullptr) {
-            /* peer_ip/create_time 已由 DoAccept 直接写入 conn_info_，仅需收拢 EID */
-            eids_.conn_eid = aops->umq_conn_info_.conn_eid;
-            eids_.peer_eid = aops->umq_conn_info_.peer_eid;
-            eids_.bonding_eid = aops->umq_conn_info_.bonding_eid;
-            eids_.peer_bonding_eid = aops->umq_conn_info_.peer_bonding_eid;
+        UmqAcceptorOps *ops = (UmqAcceptorOps *)(acceptor_->GetAcceptorOps().Get());
+        auto duration =
+            std::chrono::duration_cast<std::chrono::seconds>(ops->umq_conn_info_.create_time.time_since_epoch());
+        data->createTime = static_cast<uint64_t>(duration.count());
+
+        strcpy(data->remoteIp, ops->umq_conn_info_.peer_ip.c_str());
+        if (use_bonding_eid) {
+            memcpy(data->localEid, ops->umq_conn_info_.bonding_eid.raw, UMQ_EID_SIZE);
+            memcpy(data->remoteEid, ops->umq_conn_info_.peer_bonding_eid.raw, UMQ_EID_SIZE);
+        } else {
+            memcpy(data->localEid, ops->umq_conn_info_.conn_eid.raw, UMQ_EID_SIZE);
+            memcpy(data->remoteEid, ops->umq_conn_info_.peer_eid.raw, UMQ_EID_SIZE);
         }
     }
-    acceptor_.ReleaseOps();
 }
 
 uint64_t UmqSocket::RegisterFcTxEvent()

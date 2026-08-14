@@ -14,15 +14,11 @@
 #include <memory>
 #include <tuple>
 
-#include <new>
-
 #include "common/ubsocket_common_includes.h"
 #include "common/ubsocket_version.h"
 #include "core/ubsocket_socket.h"
 #include "core/umq/umq_bounded_seq.h"
 #include "core/umq/umq_buffer_receive_queue.h"
-#include "core/umq/umq_data_rx_ops.h"
-#include "core/umq/umq_data_tx_ops.h"
 #include "core/umq/umq_setting.h"
 #include "iobuf/ubsocket_iobuf.h"
 #include "profiling/statistics/cli_message.h"
@@ -50,19 +46,18 @@ class UmqSocket
 public:
     explicit UmqSocket(int fd) : SocketBase(fd, SocketType::SOCK_TYPE_UMQ)
     {
-        /* rx_enqueue_mutex_ 仅在 share-JFR 模式创建：AddQbuf 的双生产者
-         * （runner 线程 + TxCqePoller 的 bigdata READ 完成链）只存在于该模式，
-         * 非 share-JFR 下 AddQbuf 无调用方，不再为每链路白付一把锁
-         * （bthread::Mutex 包装对象 + 池化 Butex）。 */
-        if (GlobalSetting::UBS_ENABLE_SHARE_JFR) {
-            rx_enqueue_mutex_ = LockRegistry::LOCK_OPS.create(LT_EXCLUSIVE);
-        }
+        mutex_ = LockRegistry::LOCK_OPS.create(LT_EXCLUSIVE);
+        rx_enqueue_mutex_ = LockRegistry::LOCK_OPS.create(LT_EXCLUSIVE);
     }
 
     ~UmqSocket() override
     {
         UnInitialize();
 
+        if (mutex_ != nullptr) {
+            LockRegistry::LOCK_OPS.destroy(mutex_);
+            mutex_ = nullptr;
+        }
         if (rx_enqueue_mutex_ != nullptr) {
             LockRegistry::LOCK_OPS.destroy(rx_enqueue_mutex_);
             rx_enqueue_mutex_ = nullptr;
@@ -230,47 +225,11 @@ public:
     virtual void GetSocketIoPacketData(Statistics::CLIIoPacketData *data);
     virtual void GetSocketUmqPerfData(Statistics::CLIUmqPerfData *data);
 
-    /* 建链成功：把此后仍会读取的 EID/身份信息收拢到 socket 本体，随后释放
-     * 两个协商 ops（UmqAcceptorOps/UmqConnectorOps，每链路合计 ~0.3-0.6KB）。 */
-    void OnEstablished() override;
-
-    /* Rx/Tx ops 按值内嵌：建链/重协商（DoUbAcceptRetry/DoUbConnectRetry 后重进
-     * GenerateSocketCommOps）时以 placement-new 重建，语义等价于旧实现的
-     * 释放旧 ops + new 新 ops。返回非拥有指针，由 DataTx/DataRx 持有。 */
-    UmqTxOps *ReinitTxOps()
-    {
-        umq_tx_ops_.~UmqTxOps();
-        new (&umq_tx_ops_) UmqTxOps(raw_socket_, umq_handle_);
-        return &umq_tx_ops_;
-    }
-
-    UmqRxOps *ReinitRxOps()
-    {
-        umq_rx_ops_.~UmqRxOps();
-        new (&umq_rx_ops_) UmqRxOps(raw_socket_, umq_handle_);
-        return &umq_rx_ops_;
-    }
-
 private:
     uint64_t CreateSubUmq(umq_create_option_t *cfg, umq_eid_t *local_eid);
     uint64_t GetOrCreateMainUmq(umq_create_option_t *cfg, umq_eid_t *localEid);
     uint64_t RegisterFcTxEvent();
     void UnregisterFcTxEvent();
-
-    /* Rx/Tx ops 按值内嵌（原实现每链路两次堆分配 ~0.2KB 及分配器舍入）。
-     * 经 ReinitTxOps/ReinitRxOps 装配，DataTx/DataRx 仅持非拥有指针。 */
-    UmqTxOps umq_tx_ops_{-1};
-    UmqRxOps umq_rx_ops_{-1};
-
-    /* 建链完成后从协商 ops 收拢的 EID 快照（64B），供 CLI 查询使用；
-     * 快照落位后协商 ops 即释放，不再随链路常驻 */
-    struct EstablishedEids {
-        umq_eid_t conn_eid{};
-        umq_eid_t peer_eid{};
-        umq_eid_t bonding_eid{};
-        umq_eid_t peer_bonding_eid{};
-    };
-    EstablishedEids eids_{};
 
     // 链接类型相关
     bool is_bonding_ = false;
@@ -287,6 +246,7 @@ private:
     uint64_t umq_handle_ = UMQ_INVALID_HANDLE;
     int fc_event_fd_ = -1;
 
+    u_mutex_t *mutex_;
     uint64_t share_umq_handle_ = UMQ_INVALID_HANDLE;
 
     std::unique_ptr<UmqBufferReceiveQueue> rxQueue;
@@ -307,11 +267,7 @@ private:
      * chain). SPSC assumes a single producer; concurrent AddQbuf from two
      * threads corrupts the ring and causes E22 parse errors. Uses the
      * LockRegistry-registered lock (bthread::Mutex under brpc) so locking
-     * cooperates with bthread scheduling.
-     * Created ONLY in share-JFR mode (see the constructor): both AddQbuf
-     * producers live in the share-JFR runner / bigdata chains, and bigdata's
-     * receiver entry (HandleRxControl) exists only in the share-JFR runner —
-     * with share JFR off, AddQbuf has no callers and stays nullptr. */
+     * cooperates with bthread scheduling. */
     u_mutex_t *rx_enqueue_mutex_{nullptr};
 };
 using UmqSocketPtr = Ref<UmqSocket>;

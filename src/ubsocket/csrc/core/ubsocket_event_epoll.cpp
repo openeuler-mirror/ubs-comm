@@ -68,17 +68,6 @@ void CleanSocketEpollMapper(int socket_fd)
     mapper = nullptr;
 }
 
-void ReserveSocketEpollMappers(size_t capacity)
-{
-    /*
-     * 预留桶数组，规模建链时免除全表反复 rehash。上限 16384：40000 链路场景仅剩
-     * 一次尾部扩容（一次性搬移），而小规模部署不为空表付出数百 KB 桶数组。
-     */
-    constexpr size_t RESERVE_CAP_MAX = 16384;
-    WriteLocker s_lock(g_socket_epoll_lock);
-    g_socket_epoll_mappers.reserve(std::min(capacity, RESERVE_CAP_MAX));
-}
-
 void CleanAllSocketEpollMappers()
 {
     if (g_socket_epoll_lock == nullptr) {
@@ -438,14 +427,6 @@ ALWAYS_INLINE std::string EpollRunner<T>::GetRunnerName()
     } else {
         return "ubs_runner";
     }
-}
-
-AsyncEventPoll::AsyncEventPoll(int epoll_fd) noexcept : EventPoll{epoll_fd}
-{
-    /* 预留 fd->EpollEvent 表桶数组，规模建链时免除反复 rehash（上限同全局 mapper 表） */
-    constexpr size_t RESERVE_CAP_MAX = 16384;
-    socket_data_.reserve(
-        std::min(static_cast<size_t>(ArraySet<Socket>::GetInstance().Capacity()), RESERVE_CAP_MAX));
 }
 
 AsyncEventPoll::~AsyncEventPoll() noexcept

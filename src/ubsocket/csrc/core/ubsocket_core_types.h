@@ -11,8 +11,6 @@
 #ifndef UBS_COMM_UBSOCKET_CORE_TYPES_H
 #define UBS_COMM_UBSOCKET_CORE_TYPES_H
 
-#include <arpa/inet.h> // INET6_ADDRSTRLEN
-
 #include "common/ubsocket_common_includes.h"
 #include "common/ubsocket_defines.h"
 #include "profiling/trace/ubsocket_trace.h"
@@ -53,39 +51,6 @@ enum class EpollRunnerType : uint8_t
     SHARE_JFR_RX_RUNNER = 0,     /* Share JFR Rx Epoll Runner */
     TRANSPORT_POOL_TX_RUNNER,    /* Transport Pool Tx Epoll Runner */
     TRANSPORT_POOL_EVENT_RUNNER, /* Transport Pool Event Epoll Runner */
-};
-
-struct ConnInfo {
-    /* 定长 IP 字符串，理由同 RawConnInfoV4::peer_ip */
-    char peer_ip[INET6_ADDRSTRLEN] = {}; // 对端IP地址
-    int peer_fd = -1;                    // 对端socket fd
-    int type_fd = 0;                     // 0 server; 1 client
-    std::chrono::system_clock::time_point create_time;
-
-    void SetPeerIp(const char *ip)
-    {
-        int ret = snprintf(peer_ip, sizeof(peer_ip), "%s", (ip != nullptr) ? ip : "");
-        if (ret < 0) {
-            peer_ip[0] = '\0';
-        }
-    }
-};
-
-struct RawConnInfoV4 {
-    /* 定长 IP 字符串：std::string 每链路一份堆分配（IPv6 超 SSO 还会二次分配），
-     * 改为 INET6_ADDRSTRLEN 内联缓冲，消除 basic_string::_M_mutate 热点 */
-    char peer_ip[INET6_ADDRSTRLEN] = {}; // 对端IP地址
-    int peer_fd = -1;                    // 对端socket fd
-    int type_fd = 0;                     // 0 server; 1 client
-    std::chrono::system_clock::time_point create_time;
-
-    void SetPeerIp(const char *ip)
-    {
-        int ret = snprintf(peer_ip, sizeof(peer_ip), "%s", (ip != nullptr) ? ip : "");
-        if (ret < 0) {
-            peer_ip[0] = '\0';
-        }
-    }
 };
 
 class Socket;
@@ -149,13 +114,6 @@ public:
         }
     }
 
-    /* 连接身份由 socket 自持（原分散在 acceptor/connector 两份 ops 的 conn_info 中），
-     * 无 connector 亦可判定角色：未走过 connect 路径即非 client */
-    ALWAYS_INLINE bool IsClient() const noexcept
-    {
-        return conn_info_.type_fd == 1;
-    }
-
 public:
     virtual int GetTxFd() = 0;
     virtual bool IsBindRemote() = 0;
@@ -173,7 +131,21 @@ public:
     SocketCreateType create_type_ = SOCK_CREATE_TYPE_UNKNOWN; /* created because of what */
     SplitTrace *split_trace_ = nullptr;
     static std::atomic<uint32_t> split_trace_count_;
-    RawConnInfoV4 conn_info_;                                 /* 连接身份（对端IP/fd/角色/建链时间） */
+};
+
+struct ConnInfo {
+    std::string peer_ip; // 对端IP地址
+    int peer_fd = -1;    // 对端socket fd
+    int type_fd = 0;     // 0 server; 1 client
+    std::chrono::system_clock::time_point create_time;
+};
+
+struct RawConnInfoV4 {
+    // TODO: 考虑内存分配, 优化变量类型
+    std::string peer_ip; // 对端IP地址
+    int peer_fd = -1;    // 对端socket fd
+    int type_fd = 0;     // 0 server; 1 client
+    std::chrono::system_clock::time_point create_time;
 };
 
 const std::string &SocketStateToStr(SocketState value);

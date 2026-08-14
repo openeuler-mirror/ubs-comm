@@ -45,7 +45,7 @@ Result SocketBase::Create(int fd, ock::ubs::SocketType t, SocketPtr &outSocket)
             return result;
         }
 
-        sockBase->acceptor_.Init(sock, acceptorOps);
+        sockBase->acceptor_ = new Acceptor(sock, acceptorOps);
         /*
          * connector 仅 connect 路径需要，accepted 链路终生不用（每链路 UmqConnectorOps
          * 约 0.3KB），改为 Connect() 首次调用时经 EnsureConnector 惰性创建。
@@ -73,23 +73,76 @@ Result SocketBase::Create(int fd, ock::ubs::SocketType t, SocketPtr &outSocket)
 
 Result SocketBase::GenerateSocketCommOps(const SocketPtr &sock)
 {
-    if (sock == nullptr) {
-        return UBS_INVALID_PARAM;
-    }
     auto sockBase = RefConvert<Socket, SocketBase>(sock);
-    if (sock->type_ != SocketType::SOCK_TYPE_UMQ) {
-        /* invalid type（与原 CreateTxOps/CreateRxOps 对非 UMQ 类型的行为一致） */
-        return UBS_INVALID_PARAM;
+    DataTxOps *txOps = nullptr;
+    Result result = CreateTxOps(sock->type_, sock, txOps);
+    if (result != UBS_OK) {
+        return result;
     }
 
-    /* Rx/Tx ops 按值内嵌于 UmqSocket：此处仅重建并接线，无堆分配。
-     * 重协商路径重复进入时，placement-new 重建等价于旧实现的 ops 替换。 */
-    umq::UmqSocketPtr umqSock = RefConvert<Socket, umq::UmqSocket>(sock);
-    sockBase->tx_ = DataTx(sock, umqSock->ReinitTxOps());
-    sockBase->rx_ = DataRx(sock, umqSock->ReinitRxOps());
+    DataRxOps *rxOps = nullptr;
+    result = CreateRxOps(sock->type_, sock, rxOps);
+    if (result != UBS_OK) {
+        delete txOps;
+        return result;
+    }
+
+    sockBase->tx_ = DataTx(sock, txOps);
+    sockBase->rx_ = DataRx(sock, rxOps);
     return UBS_OK;
 }
 
+Result SocketBase::CreateTxOps(SocketType value, const SocketPtr &sock, DataTxOps *&ops)
+{
+    if (sock == nullptr) {
+        return UBS_INVALID_PARAM;
+    }
+
+    if (value == SocketType::SOCK_TYPE_UMQ) {
+        using namespace umq;
+        /* convert to umq socket */
+        UmqSocketPtr umqSock = RefConvert<Socket, UmqSocket>(sock);
+
+        /* create umq ops */
+        auto umqOps = new (std::nothrow) UmqTxOps(umqSock->raw_socket_, umqSock->UmqHandle());
+        if (umqOps == nullptr) {
+            return UBS_MALLOC_FAILED;
+        }
+
+        /* set out ops */
+        ops = umqOps;
+        return UBS_OK;
+    } else {
+        /* invalid type */
+        return UBS_INVALID_PARAM;
+    }
+}
+
+Result SocketBase::CreateRxOps(SocketType value, const SocketPtr &sock, DataRxOps *&ops)
+{
+    if (sock == nullptr) {
+        return UBS_INVALID_PARAM;
+    }
+
+    if (value == SocketType::SOCK_TYPE_UMQ) {
+        using namespace umq;
+        /* convert to umq socket */
+        UmqSocketPtr umqSock = RefConvert<Socket, UmqSocket>(sock);
+
+        /* create umq ops */
+        auto umqOps = new (std::nothrow) UmqRxOps(umqSock->raw_socket_, umqSock->UmqHandle());
+        if (umqOps == nullptr) {
+            return UBS_MALLOC_FAILED;
+        }
+
+        /* set out ops */
+        ops = umqOps;
+        return UBS_OK;
+    } else {
+        /* invalid type */
+        return UBS_INVALID_PARAM;
+    }
+}
 Result SocketBase::CreateAcceptorOps(SocketType value, const SocketPtr &sock, AcceptorOps *&acceptorOps)
 {
     if (sock == nullptr) {

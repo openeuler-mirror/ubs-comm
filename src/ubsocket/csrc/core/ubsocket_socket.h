@@ -45,10 +45,15 @@ public:
     {
         if (GlobalSetting::UBS_TRACE_ENABLED) {
             Statistics::StatsMgr::SubMConnCount();
-            if (IsClient()) {
+            if (connector_ != nullptr && IsClient()) {
                 Statistics::StatsMgr::SubMActiveConnCount();
             }
         }
+        if (acceptor_ != nullptr) {
+            delete acceptor_;
+            acceptor_ = nullptr;
+        }
+
         if (connector_ != nullptr) {
             delete connector_;
             connector_ = nullptr;
@@ -57,10 +62,6 @@ public:
 
     virtual Result Initialize() noexcept = 0;
     virtual void UnInitialize() noexcept = 0;
-
-    /* 建链成功钩子：accept/connect 成功后由核心层调用一次。派生层在此收拢
-     * 建链期仍需保留的数据并释放协商 ops（见 UmqSocket::OnEstablished）。 */
-    virtual void OnEstablished() {}
 
     int Accept(const SocketPtr &sock, struct sockaddr *address, socklen_t *address_len);
     int Connect(const SocketPtr &sock, const struct sockaddr *address, socklen_t address_len);
@@ -165,10 +166,18 @@ public:
         return &stats_mgr_;
     }
 
+    bool IsClient()
+    {
+        /* connector 惰性创建：未走过 connect 路径（如 accepted 链路）即无 connector_，天然非 client */
+        return connector_ != nullptr && connector_->IsClient();
+    }
+
 private:
     int DoNotifyWritable();
 
 protected:
+    static Result CreateTxOps(SocketType value, const SocketPtr &sock, DataTxOps *&ops);
+    static Result CreateRxOps(SocketType value, const SocketPtr &sock, DataRxOps *&ops);
     static Result CreateAcceptorOps(SocketType value, const SocketPtr &sock, AcceptorOps *&acceptor);
     static Result CreateConnectorOps(SocketType value, const SocketPtr &sock, ConnectorOps *&connector);
     Result EnsureConnector(const SocketPtr &sock);
@@ -176,7 +185,7 @@ protected:
 protected:
     DataTx tx_;                      /* take charge of send */
     DataRx rx_;                      /* take charge of receive */
-    Acceptor acceptor_;              /* acceptor of ubsocket（按值内嵌，仅 ~24B，省去堆分配与指针） */
+    Acceptor *acceptor_ = nullptr;   /* acceptor of ubsocket */
     Connector *connector_ = nullptr; /* connector of ubsocket */
     EventPoll *added_epoll_fd_ = nullptr;
     std::atomic<uint32_t> events_{0};                     // 上层关注的 epoll events 事件
@@ -195,12 +204,12 @@ protected:
 
 ALWAYS_INLINE int SocketBase::Accept(const SocketPtr &sock, struct sockaddr *address, socklen_t *address_len)
 {
-    if (!acceptor_.HasOps()) {
+    if (acceptor_ == nullptr) {
         errno = EINVAL;
         return UBS_ERROR;
     }
 
-    return acceptor_.Accept(sock, address, address_len);
+    return acceptor_->Accept(sock, address, address_len);
 }
 
 ALWAYS_INLINE int SocketBase::Connect(const SocketPtr &sock, const struct sockaddr *address, socklen_t address_len)

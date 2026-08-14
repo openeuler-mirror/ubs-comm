@@ -66,7 +66,7 @@ private:
     Result AcceptNegotiate(SocketPtr socketPtr);
     Result DoUbAccept(SocketPtr socketPtr, umq_used_ports_t &mUsedPorts);
     Result DoUbAcceptRetry(SocketPtr socketPtr, Result &ackRet, Result &peerRet);
-    Result AcceptExchangeSocketIDs(const SocketPtr &socketPtr, int fd);
+    Result AcceptExchangeSocketIDs(int fd);
     Result FillLocalSocketIdsForNegotiate(uint32_t *socket_ids, uint32_t &socket_id_count);
     Result CheckRouteDevAddForAccept(const umq_eid_t &conn_eid, const UmqSocketPtr &sk);
     void BuildNegotiateRsp(NegotiateRsp &rsp);

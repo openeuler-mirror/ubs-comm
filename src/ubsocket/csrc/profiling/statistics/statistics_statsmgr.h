@@ -24,6 +24,7 @@
 #include "common/ubsocket_logger.h"
 #include "under_api/umq_api.h"
 
+#define RPC_VAR (2)
 
 namespace Statistics {
 class Recorder {
@@ -41,14 +42,17 @@ public:
      */
     Recorder() = default;
 
-    /*
-     * Recorder 收敛为单一累加计数器：原 Welford 统计字段（m_mean/m_m2/m_max/m_min）
-     * 与其读取接口（GetMean/GetVar/GetStd/GetCV）全仓无任何调用者，Update 亦从未
-     * 更新过它们（仅累加 m_cnt），属死数据。删除后每槽位 32B -> 8B，
-     * 每链路统计内联占用 264B -> ~72B。
-     */
     ALWAYS_INLINE void Update(uint32_t input)
     {
+        /* Here use Welford algorithm to calculate mean and variance
+         * (1) mean update equation: M(new) = M(old) + (x(new) - M(old)) / n
+         * (2) variance update equation: M2(new) = M2(old) + (x(new) - M(old)) * (x(new) - M(new))
+         * (3) sample variance: s^2 = M2 / (n - 1)
+         * M: mean of inputsamples
+         * x: new input
+         * n: number of total input
+         * M2: Intermediate quantilties used for calculating sample variance,
+         * the sum of squares of differences from the current mean */
         m_cnt += input;
     }
 
@@ -57,15 +61,45 @@ public:
         return m_cnt;
     }
 
+    double GetMean()
+    {
+        return m_mean;
+    }
+
+    double GetVar()
+    {
+        return (m_cnt < RPC_VAR) ? 0 : m_m2 / (m_cnt - 1);
+    }
+
+    double GetStd()
+    {
+        return std::sqrt(GetVar());
+    }
+
+    double GetCV()
+    {
+        /* CV < 1: Indicates it has relatively low dispersion. The volatility is below the average level.
+         * CV = 1: Indicates it has dispersion comparable to the average level.
+         * CV > 1: Indicates it has relatively high dispersion. The volatility is above the average level.
+         * CV >1.5 or higher: Typically suggests it has very high volatility, possibly containing extreme
+         * values or multipe distinct groups. */
+        return (m_cnt == 0 || IsZero(m_mean)) ? 0 : GetStd() / m_mean;
+    }
+
     void Reset()
     {
         m_cnt = 0;
+        m_mean = 0.0;
+        m_m2 = 0.0;
+        m_max = 0;
+        m_min = UINT32_MAX;
     }
 
     void GetInfo(int fd, const char *name, std::ostringstream &oss)
     {
-        if (m_cnt == 0) {
-            /* Nothing has been accumulated for this variable, output a '-' directly. */
+        if (m_min == UINT32_MAX && m_max == 0) {
+            /* When both the maximum and minimum values remain unchanged, it is considered that no statistical
+             * information for this variable has been recorded, and a '-' is directly output. */
             oss << std::left << std::setw(FD_WIDTH_MAX) << std::to_string(fd) << std::setw(NAME_WIDTH_MAX) << name
                 << std::setw(FIELD_WIDTH_MAX) << "-" << std::endl;
             return;
@@ -102,7 +136,16 @@ public:
     }
 
 private:
+    bool IsZero(double a)
+    {
+        return std::fabs(a) < std::numeric_limits<double>::epsilon();
+    }
+
     uint64_t m_cnt = 0;
+    double m_mean = 0;
+    double m_m2 = 0;
+    uint32_t m_max = 0;
+    uint32_t m_min = UINT32_MAX;
     static uint32_t m_title_len;
 };
 class StatsMgr {
