@@ -107,6 +107,19 @@ int ubs_poll(int fd, ubs_data_list_t *out)
         return -1;
     }
 
+    /* Peer-close probe at ENTRY, not only on the empty-queue path. The raw
+     * TCP fd's FIN is a single edge-triggered EPOLLIN; if that one wakeup
+     * happens to find the UMQ queue non-empty, the old filled==0-only probe
+     * is skipped, the edge is consumed, and nothing ever re-checks the
+     * socket — the server-side link leaks forever (reproduces readily under
+     * mass teardown, e.g. 48 clients releasing warmup links at once). A
+     * non-blocking MSG_PEEK costs one syscall and makes detection
+     * independent of which branch this poll takes. rc > 0 (stale bytes in
+     * the TCP buffer, e.g. negotiation residue) is NOT a close and is
+     * ignored; only rc == 0 means EOF. */
+    char probe;
+    const bool peer_closed = (LibcApi::recv(fd, &probe, 1, MSG_PEEK | MSG_DONTWAIT) == 0);
+
     /* Drain up to `capacity` SN-ordered buffers into the caller-provided array.
      * The receive queue's EnqueueInOrder guarantees only continuously-ready
      * segments reach the head, so every dequeue is the next in-order segment
@@ -184,15 +197,11 @@ int ubs_poll(int fd, ubs_data_list_t *out)
     }
 
     if (filled == 0) {
-        /* UMQ queue empty but EPOLLIN fired — likely TCP FIN from peer's
-        * shutdown(fd, SHUT_RDWR) during ubsocket_close. Mirror the readv
-        * path (ubsocket_data_rx.cpp:170-181): probe the raw fd with
-        * recv(MSG_PEEK) to detect TCP EOF and return ECONNRESET so the
-        * caller (DoUbsNativeRead → OnUbNativeMessages) tears down the
-        * socket. Without this, warmup connections leak on the server. */
-        char probe;
-        ssize_t tcp_ret = LibcApi::recv(fd, &probe, 1, MSG_PEEK | MSG_DONTWAIT);
-        if (tcp_ret == 0) {
+        /* Nothing to deliver. If the entry probe saw TCP EOF (peer's
+         * shutdown/close during ubsocket_close), surface ECONNRESET so the
+         * caller (DoUbsNativeRead → OnUbNativeMessages) tears the socket
+         * down; otherwise plain EAGAIN. */
+        if (peer_closed) {
             UBS_DATAPATH_LOG("ubs_poll: TCP connection closed by peer, fd: %d\n", fd);
             errno = ECONNRESET;
             return -1;
@@ -200,8 +209,13 @@ int ubs_poll(int fd, ubs_data_list_t *out)
         errno = EAGAIN;
         return 0;
     }
+    /* Data collected AND peer closed: deliver the data first (never drop
+     * in-order payload); the caller's edge-triggered loop polls again
+     * immediately, and that next call finds an empty queue with the probe
+     * still reporting EOF and reports the close then. */
     out->nsegs = filled;
-    UBS_DATAPATH_LOG("[datapath] ubs_poll return, fd: %d, nsegs: %u\n", fd, filled);
+    UBS_DATAPATH_LOG("[datapath] ubs_poll return, fd: %d, nsegs: %u%s\n", fd, filled,
+                     peer_closed ? " (peer closed, reported on next poll)" : "");
     return 1;
 }
 
