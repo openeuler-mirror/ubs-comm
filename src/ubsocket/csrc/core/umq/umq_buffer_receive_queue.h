@@ -61,6 +61,7 @@ private:
 
     void ClearAllocations();
     OpResult EnqueueInOrder(umq_buf_t *buffer);
+    bool EnsureOooQueue();
     void FlushOooQueueInternal() const;
     void FlushReceiveQueueInternal() const;
     OpResult ProcessNormalInOrder(uint64_t now, umq_buf_t *buffer);
@@ -73,6 +74,10 @@ private:
      * next_pow2(1.2 * UBS_RX_DEPTH) * 8B ≈ 32KB，4 万链路即 1.2GB+）。
      */
     UmqIntrusiveBufQueue receive_queue_;
+    /*
+     * 乱序堆懒创建：常态在序链路（及 RM_TP 模式）从不分配，首个乱序包到达时才 new。
+     * nullptr 语义上等价于空堆。
+     */
     FastHeap<umq_buf_t *, O3QueueComparator> *out_of_order_queue = nullptr;
 
     // 期望接收的序列号
@@ -81,6 +86,8 @@ private:
 
     bool use_o3_{false};
     bool is_shutdown_{false};
+    // 乱序堆容量上限（构造时确定，懒创建时使用）
+    uint32_t o3_max_depth_{0};
     volatile OpResult pending_error_ = OpResult::OK;
 
     // 应用层配置：最大允许乱序度距离（不超过rx_depth）

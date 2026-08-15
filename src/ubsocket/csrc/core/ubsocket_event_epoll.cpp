@@ -9,6 +9,7 @@
  * See the Mulan PSL v2 for more details.
  */
 #include <cerrno>
+#include <new>
 
 #include "common/ubsocket_common_includes.h"
 #include "common/ubsocket_global_setting.h"
@@ -66,6 +67,17 @@ void CleanSocketEpollMapper(int socket_fd)
     mapper->Clear();
     delete mapper;
     mapper = nullptr;
+}
+
+void ReserveSocketEpollMappers(size_t capacity)
+{
+    /*
+     * 预留桶数组，规模建链时免除全表反复 rehash。上限 16384：40000 链路场景仅剩
+     * 一次尾部扩容（一次性搬移），而小规模部署不为空表付出数百 KB 桶数组。
+     */
+    constexpr size_t RESERVE_CAP_MAX = 16384;
+    WriteLocker s_lock(g_socket_epoll_lock);
+    g_socket_epoll_mappers.reserve(std::min(capacity, RESERVE_CAP_MAX));
 }
 
 void CleanAllSocketEpollMappers()
@@ -426,6 +438,18 @@ ALWAYS_INLINE std::string EpollRunner<T>::GetRunnerName()
         return "ubs_tp_evt";
     } else {
         return "ubs_runner";
+    }
+}
+
+AsyncEventPoll::AsyncEventPoll(int epoll_fd) noexcept : EventPoll{epoll_fd}
+{
+    /* 预留 fd->EpollEvent 表桶数组，规模建链时免除反复 rehash（上限同全局 mapper 表） */
+    constexpr size_t RESERVE_CAP_MAX = 16384;
+    try {
+        socket_data_.reserve(
+            std::min(static_cast<size_t>(ArraySet<Socket>::GetInstance().Capacity()), RESERVE_CAP_MAX));
+    } catch (const std::bad_alloc &) {
+        /* 预分配仅优化 rehash，失败可忽略，emplace 时会自动扩容 */
     }
 }
 
