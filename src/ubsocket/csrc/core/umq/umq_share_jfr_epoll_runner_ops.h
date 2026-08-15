@@ -58,6 +58,10 @@ public:
     ~UmqShareJfrEpollRunnerOps()
     {
         LockRegistry::LOCK_OPS.destroy(mutex_);
+        FlashDynamicBitSet* bitset = nullptr;
+        while (socket_fd_bit_set.Pop(bitset)) {
+            delete bitset;
+        }
     }
 
     /**
