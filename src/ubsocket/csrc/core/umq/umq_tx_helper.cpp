@@ -131,6 +131,11 @@ int UmqTxHelper::PollUmqTxInternal(PollArgs &poll_args, ICallback &error_cb)
         auto umq_sk = RefStaticCast<UmqSocket>(sock);
         auto tx_ops = umq_sk->GetTx()->GetTxOps();
 
+        if (tx_ops == nullptr) {
+            UBS_VLOG_DEBUG("Socket %d tx_ops is null, skipping tx_queue_avail update\n", fd);
+            continue;
+        }
+
         // jetty node 被 poll 空，它"可能"会被其他 socket 绑定
         tx_ops->tx_queue_avail_num_.fetch_add(count, std::memory_order_acq_rel);
 
