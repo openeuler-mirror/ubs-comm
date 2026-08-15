@@ -14,6 +14,7 @@
 #include "core/ubsocket_data_tx.h"
 #include "core/ubsocket_socket.h"
 #include "core/ubsocket_socket_helper.h"
+#include "core/ubsocket_tx_cqe_poller.h"
 #include "include/ubsocket.h"
 
 using namespace ock::ubs;
@@ -66,7 +67,25 @@ UBS_API int UB_API_WRAP(close)(int fd)
         // writev 拿到 EPIPE，并立即向对端发 FIN。shutdown 仅置状态，fd 在 UMQ 拆除期间仍有效。
         LibcApi::shutdown(fd, SHUT_RDWR);
     }
-    ArraySet<Socket>::GetInstance().OverrideItem(fd, nullptr);
+    /* OverrideItem hands back the ArraySet's ref — for a socket brpc has already
+     * deregistered (RemoveConsumer precedes close) that is the LAST ref, and
+     * dropping it here would run ~UmqSocket's UB teardown (unbind + up to
+     * UMQ_DESTROY_FLUSH_TIMEOUT_MS of CQE drain + destroy) inline on this —
+     * typically a brpc worker — thread. Hand it to the reaper instead; the
+     * fd itself is closed right away. If the reaper is not running, the ref
+     * drops at scope exit → inline teardown exactly as before. */
+    SocketPtr last_ref = ArraySet<Socket>::GetInstance().OverrideItem(fd, nullptr);
+    if (last_ref != nullptr && last_ref->create_type_ != SOCK_CREATE_TYPE_LISTEN) {
+        /* The fd goes with the socket: the reaper closes it only after the
+         * UMQ is destroyed, so the kernel cannot recycle this number for a
+         * new link while the old UMQ (umq_ctx == fd) is still alive and its
+         * completions could be misrouted to the newcomer. shutdown() above
+         * already sent FIN and blocks any further I/O on the number. */
+        if (TxCqePoller::Instance().RetireSocket(fd, std::move(last_ref))) {
+            return 0; /* parked: reaper owns fd + socket from here */
+        }
+        /* reaper not running: last_ref (if still held) drops at scope exit → inline teardown */
+    }
     return close(fd);
 }
 

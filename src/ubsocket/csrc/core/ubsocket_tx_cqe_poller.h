@@ -13,6 +13,9 @@
 #define UBS_COMM_UBSOCKET_TX_CQE_POLLER_H
 
 #include <atomic>
+#include <condition_variable>
+#include <mutex>
+#include <thread>
 #include <vector>
 
 #include "common/ubsocket_leaky_singleton.h"
@@ -42,9 +45,81 @@ public:
     /// @param sock The socket pointer.
     void AddSocket(const SocketPtr &sock);
 
-    /// @brief Remove a socket from the detection queue.
+    /// @brief Remove a socket from the detection queue (unchanged: plain
+    ///        removal; runs from EpollCtlDel, i.e. brpc's RemoveConsumer,
+    ///        which precedes brpc's close — the socket is still live here).
     /// @param sock The socket pointer.
     void DelSocket(const SocketPtr &sock);
+
+    /// @brief Hand a fully-closed socket to the dedicated reaper thread,
+    ///        which drives its UB teardown (unbind + bounded TX/RX drain +
+    ///        umq_destroy) in paced batches instead of letting the caller's
+    ///        ref drop run the drain inline. Called from ubsocket close() with
+    ///        the last ref that ArraySet::OverrideItem hands back: at that
+    ///        point brpc has deregistered and closed the fd and the ArraySet
+    ///        slot is cleared, so no new refs can be minted — the retire entry
+    ///        is the sole owner (this is why the handoff is NOT in DelSocket,
+    ///        where brpc may still touch the socket).
+    ///        Why: the drain (up to UMQ_DESTROY_FLUSH_TIMEOUT_MS of busy CQE
+    ///        polling per link when the peer left WRs in flight) used to run
+    ///        inside ~UmqSocket on the brpc worker doing the close; under mass
+    ///        teardown a few dozen such closes pinned the whole worker pool and
+    ///        starved link establishment.
+    ///        NOTE: teardown must NOT run on the poller/RX-runner thread
+    ///        either — that thread is the shared-JFR RX data plane for every
+    ///        link, and establishment completions flow through it (an earlier
+    ///        revision hosted the sweep there and made the contention worse).
+    ///        The raw fd travels WITH the socket and is closed by the reaper
+    ///        only AFTER the UMQ is torn down (release point). Closing the fd
+    ///        up front let the kernel recycle that number for a new link while
+    ///        the old socket's UMQ (whose umq_ctx IS the fd, used by the
+    ///        share-JFR runner to route completions) was still alive in the
+    ///        reaper — the new link's completions were misrouted and its
+    ///        handshake hung until brpc's timeout: exactly one such collision
+    ///        per run at the warmup→establish boundary ("1 of N fails").
+    ///        develop's inline path never had this window because
+    ///        umq_destroy ran before close(fd) returned; this restores that
+    ///        ordering guarantee while keeping the drain off the workers.
+    /// @param fd   The raw fd (already shutdown()'d by the caller); -1 = none.
+    /// @param sock The last reference (moved in).
+    /// @return true if the socket was parked (the reaper now owns fd + sock);
+    ///         false if the reaper is not running — the caller must close the
+    ///         fd itself and let its ref drop (inline teardown as before).
+    bool RetireSocket(int fd, SocketPtr &&sock);
+
+    /// @brief One reaper round: step EVERY retired socket
+    ///        (UmqSocket::RetireStep — unbind on first call; in POOL mode
+    ///        that is the whole job, in SINGLE mode also ForceDrainTx of the
+    ///        socket's private CQ), and release (~UmqSocket → umq_destroy,
+    ///        then close the fd) at most kRetireBatch of those that are done
+    ///        or past their deadline (UMQ_DESTROY_FLUSH_TIMEOUT_MS); the rest
+    ///        go back on the list.
+    ///        POOL mode never polls from the reaper: a logic queue's TX CQ is
+    ///        the shared jetty-pool node's CQ, polled by the RX runner for
+    ///        live sockets and re-borrowable by new links after unbind —
+    ///        polling it from a second thread races that runner and
+    ///        misdispatches other sockets' completions (field: server
+    ///        segfault). umq_destroy returns the borrowed node itself and the
+    ///        runner's orphan sweep reaps any residual CQEs single-threaded;
+    ///        the node goes back to the (small, shared) pool at ioctl speed.
+    ///        Only releases are capped: they are the driver ioctls that
+    ///        serialize against create/bind. Runs on the reaper thread;
+    ///        exposed for tests.
+    /// @return true if any retired socket was released this round.
+    bool RetireSweep() noexcept;
+
+    /// @brief Number of sockets currently awaiting deferred teardown.
+    size_t RetiredCount() const noexcept;
+
+    /// @brief Max releases (umq_destroy + fd close) per reaper round. Bounds
+    ///        how long the reaper holds the per-device verbs path (destroy
+    ///        serializes against umq_create / bind of links being
+    ///        established), so a mass-delete burst is interleaved with
+    ///        establishment instead of monopolizing the driver. Does NOT cap
+    ///        draining — see RetireSweep.
+    static constexpr size_t kRetireBatch = 64;
+    /// @brief Sleep between reaper rounds while work remains (pacing).
+    static constexpr uint32_t kRetireRoundIntervalUs = 500;
 
     /// @brief Poll TX CQEs for all registered sockets.  Called by the
     ///        SHARE_JFR_RX_RUNNER when the timer_fd fires.
@@ -128,6 +203,29 @@ private:
 
     u_mutex_t *mutex_ = nullptr;
     std::vector<SocketPtr> sockets_;
+    /* retired_: sockets handed over by DelSocket, awaiting incremental
+     * teardown on the reaper thread (see RetireSweep / ReaperLoop). Guarded
+     * by retire_mutex_ (a plain std::mutex + condvar: this list is touched by
+     * brpc workers on close and by the reaper — never by the RX runner — so
+     * it must not share mutex_ with the poller's hot sweep). Each entry
+     * keeps the socket alive (SocketPtr) until its drain is complete or its
+     * deadline passes; deadline is absolute ms. */
+    struct RetiredSocket {
+        SocketPtr sock;
+        int fd;               /* closed by the reaper after UMQ teardown; -1 = none */
+        uint64_t deadline_ms;
+    };
+    std::vector<RetiredSocket> retired_;
+    mutable std::mutex retire_mutex_;
+    std::condition_variable retire_cv_;
+    std::thread reaper_thread_;
+    std::atomic<bool> reaper_stop_{false};
+
+    /// @brief Reaper thread body: wait for retired sockets, then run paced
+    ///        RetireSweep rounds until the list is empty or stop is requested.
+    void ReaperLoop() noexcept;
+    void StartReaper();
+    void StopReaper();
     /* orphan_main_umqs_: main umq handles registered by UmqTransportPool
      * for round-robin orphan CQE sweep (POOL mode, flag=ON). Replaces the
      * 1ms TP_TX_TIMER. Guarded by mutex_. Empty in SINGLE mode or when

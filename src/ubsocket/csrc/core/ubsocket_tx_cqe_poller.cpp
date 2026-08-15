@@ -11,16 +11,20 @@
 
 #include "ubsocket_tx_cqe_poller.h"
 
+#include <pthread.h>
 #include <sys/epoll.h>
 #include <sys/eventfd.h>
 #include <sys/timerfd.h>
 #include <unistd.h>
+#include <algorithm>
+#include <iterator>
 
 #include "common/ubsocket_lock.h"
 #include "common/ubsocket_logger.h"
 #include "common/ubsocket_port_cooldown.h"
 #include "common/ubsocket_scope_exit.h"
 #include "core/ubsocket_event_epoll.h"
+#include "core/ubsocket_socket_helper.h"
 #include "ubsocket_bigdata.h"
 #include "ubsocket_data_tx.h"
 #include "ubsocket_socket.h"
@@ -148,6 +152,10 @@ int TxCqePoller::Start()
     timer_destroyer.Deactivate();
     wake_destroyer.Deactivate();
     started_restorer.Deactivate();
+
+    /* Dedicated teardown thread: retired sockets are drained/destroyed here,
+     * off both the brpc workers and the shared-JFR RX runner. */
+    StartReaper();
     return 0;
 }
 
@@ -181,6 +189,8 @@ void TxCqePoller::Stop()
         sockets_.clear();
         orphan_main_umqs_.clear();
     }
+    /* Join the reaper; it drains the retire list before exiting (see StopReaper). */
+    StopReaper();
 
     if (mutex_ != nullptr) {
         LockRegistry::LOCK_OPS.destroy(mutex_);
@@ -245,6 +255,143 @@ void TxCqePoller::DelSocket(const SocketPtr &sock)
             break;
         }
     }
+    /* NOTE: no deferral here. EpollCtlDel (our caller) runs from brpc's
+     * RemoveConsumer, which happens BEFORE brpc closes the fd — the socket
+     * is still live in the ArraySet and brpc may still touch it. Retiring
+     * at this point would race the reaper's umq_unbind against brpc's
+     * final ubs_poll/close (observed as a client-side segfault). The safe
+     * handoff is RetireSocket(), called from ubsocket close() with the ref
+     * that OverrideItem hands back — by then brpc is done with the socket
+     * and no new refs can be minted. */
+}
+
+bool TxCqePoller::RetireSocket(int fd, SocketPtr &&sock)
+{
+    if (sock == nullptr) {
+        return false;
+    }
+    /* If the reaper is not running (poller stopped/never started), tell the
+     * caller to close the fd and drop the ref itself → inline teardown as
+     * before; nothing dangles. */
+    if (!started_.load(std::memory_order_acquire) || stopped_.load(std::memory_order_acquire)) {
+        return false;
+    }
+    {
+        std::lock_guard<std::mutex> lk(retire_mutex_);
+        retired_.push_back(RetiredSocket{std::move(sock), fd, SocketConnHelper::GetTimeMs() + UMQ_DESTROY_FLUSH_TIMEOUT_MS});
+    }
+    retire_cv_.notify_one();
+    return true;
+}
+
+bool TxCqePoller::RetireSweep() noexcept
+{
+    /* Take the WHOLE list for this round. Every retired socket gets a drain
+     * step each round — draining is a cheap, non-contending CQE poll, and it
+     * is what returns the socket's borrowed jetty-pool node (POOL mode: the
+     * node is released by the poll path once tx_outstanding hits 0). The
+     * pool is small (default 800, field 100) and establishment borrows from
+     * the same pool, so retired sockets must give their nodes back as fast
+     * as the hardware flushes — pacing the DRAIN starves establishment
+     * (EMLINK → wait queue → brpc timeout). Only the RELEASES (~UmqSocket →
+     * umq_destroy, driver ioctls that serialize against create/bind) are
+     * capped per round by kRetireBatch to interleave with establishment. */
+    std::vector<RetiredSocket> batch;
+    {
+        std::lock_guard<std::mutex> lk(retire_mutex_);
+        if (retired_.empty()) {
+            return false;
+        }
+        batch.swap(retired_);
+    }
+    const uint64_t now_ms = SocketConnHelper::GetTimeMs();
+    std::vector<RetiredSocket> keep;
+    keep.reserve(batch.size());
+    size_t released = 0;
+    bool progress = false;
+    for (auto &entry : batch) {
+        bool done = true;
+        auto *umqSock = dynamic_cast<umq::UmqSocket *>(entry.sock.Get());
+        if (umqSock != nullptr) {
+            done = umqSock->RetireStep() || now_ms >= entry.deadline_ms;
+        }
+        if (done && released < kRetireBatch) {
+            ++released;
+            progress = true;
+            const int fd = entry.fd;
+            entry.sock = nullptr; /* release: ~UmqSocket (umq_destroy) runs on this (reaper) thread */
+            /* Only now may the kernel recycle the fd number: the UMQ whose
+             * umq_ctx was this fd is gone, so no completion can be misrouted
+             * to a new link that inherits the number. */
+            if (fd >= 0) {
+                LibcApi::close(fd);
+            }
+        } else {
+            /* not drained yet, or drained but over this round's release cap */
+            keep.push_back(std::move(entry));
+        }
+    }
+    if (!keep.empty()) {
+        std::lock_guard<std::mutex> lk(retire_mutex_);
+        retired_.insert(retired_.begin(), std::make_move_iterator(keep.begin()), std::make_move_iterator(keep.end()));
+    }
+    return progress;
+}
+
+size_t TxCqePoller::RetiredCount() const noexcept
+{
+    std::lock_guard<std::mutex> lk(retire_mutex_);
+    return retired_.size();
+}
+
+void TxCqePoller::ReaperLoop() noexcept
+{
+    pthread_setname_np(pthread_self(), "ubs_reaper");
+    while (true) {
+        {
+            std::unique_lock<std::mutex> lk(retire_mutex_);
+            retire_cv_.wait(lk, [this] { return reaper_stop_.load(std::memory_order_acquire) || !retired_.empty(); });
+            if (reaper_stop_.load(std::memory_order_acquire) && retired_.empty()) {
+                return;
+            }
+        }
+        (void)RetireSweep();
+        /* Pace: give the per-device verbs path (and everything else) room
+         * between rounds while work remains. */
+        if (RetiredCount() > 0) {
+            usleep(kRetireRoundIntervalUs);
+        }
+    }
+}
+
+void TxCqePoller::StartReaper()
+{
+    reaper_stop_.store(false, std::memory_order_release);
+    reaper_thread_ = std::thread([this]() { ReaperLoop(); });
+}
+
+void TxCqePoller::StopReaper()
+{
+    reaper_stop_.store(true, std::memory_order_release);
+    retire_cv_.notify_all();
+    if (reaper_thread_.joinable()) {
+        reaper_thread_.join(); /* ReaperLoop drains retired_ before returning */
+    }
+    /* Belt and braces: anything still parked (reaper never started) is
+     * released here on the caller's thread — the pre-existing inline path. */
+    std::vector<RetiredSocket> leftovers;
+    {
+        std::lock_guard<std::mutex> lk(retire_mutex_);
+        leftovers.swap(retired_);
+    }
+    for (auto &entry : leftovers) {
+        const int fd = entry.fd;
+        entry.sock = nullptr; /* inline teardown on the caller's thread */
+        if (fd >= 0) {
+            LibcApi::close(fd);
+        }
+    }
+    leftovers.clear();
 }
 
 void TxCqePoller::DrainTimerFd() noexcept

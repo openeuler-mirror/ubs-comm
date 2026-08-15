@@ -44,10 +44,91 @@ void UmqSocket::UnInitialize() noexcept
     // FC TX 事件的 DelEpollEvent 由 UnbindAndFlushRemoteUmq 内部统一处理，
     // 覆盖所有 3 个调用点 (UnInitialize / DoUbAcceptRetry / DoUbConnectRetry)
     // 析构路径使用更长的 flush 超时，覆盖 RNR 重试周期 (rnr_retry=6, err_timeout=2s => 12s)
-    UnbindAndFlushRemoteUmq(this, UMQ_DESTROY_FLUSH_TIMEOUT_MS);
+    //
+    // 延迟拆链：若本 socket 已经过 TxCqePoller 的 retire 流程（RetireStep 已 unbind 并在 poller
+    // 线程上完成/超时 drain），此处不再重复 unbind、也不再同步忙轮询——那正是原先在 brpc worker
+    // 上阻塞最长 15s 的部分。未 retire 的路径（如握手重试、poller 未启动）保持原行为。
+    if (!retiring_) {
+        UnbindAndFlushRemoteUmq(this, UMQ_DESTROY_FLUSH_TIMEOUT_MS);
+    } else if (!retire_drained_) {
+        // deadline 到期仍未 drain 完：与原实现超时分支等价（原实现同样在超时后继续 destroy），
+        // 只是等待发生在 poller 线程而非 worker 上。此处不再等待。
+        UBS_VLOG_DEBUG("retire drain hit deadline, proceeding to destroy, fd: %d\n", raw_socket_);
+    }
     DestroyLocalUmq();
 
     rxQueue.reset();
+}
+
+bool UmqSocket::RetireStep() noexcept
+{
+    if (umq_handle_ == UMQ_INVALID_HANDLE) {
+        retiring_ = true;
+        retire_drained_ = true;
+        return true;
+    }
+    /* 防御：ops 仅在握手成功（GenerateSocketCommOps）后接线；虽然 bind 成功蕴含 ops 已接线，
+     * 但 retire 路径运行在独立线程、面对所有历史状态的 socket，这里不依赖该不变量。 */
+    DataTxOps *tx_ops = tx_.GetTxOps();
+    DataRxOps *rx_ops = rx_.GetRxOps();
+    if (tx_ops == nullptr || rx_ops == nullptr) {
+        retiring_ = true;
+        retire_drained_ = true; /* 无数据面，无在途 WR；析构走 destroy 即可 */
+        return true;
+    }
+    if (!retiring_) {
+        // 首次：与 UnbindAndFlushRemoteUmq 的前半段一致（ack 中断、注销 FC 事件、unbind），
+        // 但不进入长时 flush 循环——drain 改为下面的有界切片，跨多个 reaper 轮次完成。
+        retiring_ = true;
+        if (umq_is_bind_remote_) {
+            if (tx_ops->ack_event_num_ > 0) {
+                umq_interrupt_option_t option = {UMQ_INTERRUPT_FLAG_IO_DIRECTION, UMQ_IO_TX, UMQ_FD_IO};
+                UmqApi::umq_ack_interrupt(umq_handle_, tx_ops->ack_event_num_, &option);
+                tx_ops->ack_event_num_ = 0;
+            }
+            if (rx_ops->ack_event_num_ > 0) {
+                umq_interrupt_option_t option = {UMQ_INTERRUPT_FLAG_IO_DIRECTION, UMQ_IO_RX, UMQ_FD_IO};
+                UmqApi::umq_ack_interrupt(umq_handle_, rx_ops->ack_event_num_, &option);
+                rx_ops->ack_event_num_ = 0;
+            }
+            if (UmqSetting::UMQ_FLOW_CONTROL_ENABLE) {
+                UnregisterFcTxEvent();
+            }
+            int ret = UmqApi::umq_unbind(umq_handle_);
+            if (ret != UMQ_SUCCESS) {
+                UBS_VLOG_ERR("[UMQ_API] umq_unbind() failed (retire), local umq: %llu, ret: %d\n",
+                             static_cast<unsigned long long>(umq_handle_), ret);
+            }
+            umq_is_bind_remote_ = false;
+        } else {
+            // 从未绑定远端：无在途 WR，无需 drain
+            retire_drained_ = true;
+            return true;
+        }
+    }
+    if (UmqSetting::UMQ_TP_TYPE == POOL) {
+        /* POOL 模式：本 socket 是逻辑队列，其 TX CQ 就是所借 jetty node 的 CQ，而 node 与其他
+         * 存活 socket 共享，且 unbind 后可被新链路再借。在 reaper 线程上对它 poll（哪怕只收一轮）
+         * 就是与 RX runner 双线程无锁 poll 同一个共享 CQ，并按 umq_ctx 把别人的完成分发给别的
+         * socket——现场表现为 server 段错误。POOL 模式下正确的做法是根本不 drain：
+         * umq_destroy 会强制归还所借 node（析构路径注释："destroy is the only remaining
+         * opportunity to return it"），残余 CQE 由 runner 上既有的 orphan sweep（flag=ON 的
+         * SweepOrphanPools / flag=OFF 的 TP_TX_TIMER 轮询）单线程回收。因此 unbind 完即视为
+         * "已 drain"，直接放行到 destroy——node 以 ioctl 速度而非硬件 flush 速度回池，对小池子
+         * （现场 100）的建链反而最友好。 */
+        retire_drained_ = true;
+        return true;
+    }
+    // SINGLE 模式：队列独占自己的 jetty/CQ，无共享，reaper 单线程 drain 是安全且必要的
+    // （destroy 前收完自己的 CQE，避免 URMA 资源泄漏）。drain-to-empty，首空即返，单次有界。
+    tx_ops->ForceDrainTx(this);
+    if (tx_ops->tx_queue_avail_num_.load(std::memory_order_acquire) >= GlobalSetting::UBS_TX_DEPTH) {
+        // TX 已 drain；RX 队列/缓存最后清一次（share-JFR 下为清空本 socket 接收队列，非阻塞）
+        GlobalSetting::UBS_ENABLE_SHARE_JFR ? FlushRxQueue() : rx_ops->FlushRx(this, 1);
+        retire_drained_ = true;
+        return true;
+    }
+    return false;
 }
 
 Result UmqSocket::CreateLocalUmq(const umq_eid_t *conn_eid, umq_used_ports_t &used_ports, umq_topo_type_t &topo_type)

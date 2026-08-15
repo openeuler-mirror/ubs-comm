@@ -12,6 +12,8 @@
 #include "umq_data_tx_ops.h"
 
 #include <gtest/gtest.h>
+#include <fcntl.h>
+#include <unistd.h>
 #include <sys/epoll.h>
 #include <sys/eventfd.h>
 #include <mockcpp/mockcpp.hpp>
@@ -23,6 +25,7 @@
 #include "ubsocket_tx_cqe_poller.h"
 #include "umq_share_jfr_epoll_runner_ops.h"
 #include "umq_socket.h"
+#include "under_api/dl_libc_api.h"
 #include "under_api/dl_umq_api.h"
 
 using namespace ock::ubs;
@@ -235,6 +238,143 @@ TEST_F(TxUnifiedPollerTest, NotifyPosted_Sleeping_WritesEventfdOnce)
     GlobalMockObject::verify();
     close(fd);
     poller.wake_fd_ = -1;
+}
+
+// ==================== S3b: deferred teardown (retire list) ====================
+
+// RetireSocket on a running poller must NOT release the socket inline: it
+// parks it on the retire list, keeping it alive, for the reaper thread to
+// drive. A socket that never bound a remote (no in-flight WRs) is released on
+// the first RetireSweep. This keeps the 15s CQE drain off the brpc worker
+// that closed the fd. (Handoff point is ubsocket close(), with the last ref
+// that ArraySet::OverrideItem returns — NOT DelSocket, which runs while brpc
+// may still touch the socket.)
+TEST_F(TxUnifiedPollerTest, RetireSocket_RunningPoller_DefersReleaseUntilRetireSweep)
+{
+    auto &poller = TxCqePoller::Instance();
+    poller.started_.store(true, std::memory_order_relaxed);
+    poller.stopped_.store(false, std::memory_order_relaxed);
+
+    UmqSocketPtr umqSock = MakeRef<UmqSocket>(TEST_FD);
+    ASSERT_EQ(poller.RetiredCount(), 0u);
+
+    EXPECT_TRUE(poller.RetireSocket(-1, RefConvert<UmqSocket, Socket>(umqSock))); // moved-in extra ref, no fd
+    EXPECT_EQ(poller.RetiredCount(), 1u);
+    EXPECT_FALSE(umqSock->IsRetiring());
+
+    // Never bound a remote → RetireStep completes on the first call and the
+    // reaper's ref is dropped (the test still holds its own, so no dtor yet).
+    EXPECT_TRUE(poller.RetireSweep());
+    EXPECT_EQ(poller.RetiredCount(), 0u);
+    EXPECT_TRUE(umqSock->IsRetiring());
+
+    EXPECT_FALSE(poller.RetireSweep()); // idempotent
+    poller.started_.store(false, std::memory_order_relaxed);
+}
+
+// The retired socket's fd must stay OPEN until the reaper releases the socket
+// (i.e. after ~UmqSocket / umq_destroy), and be closed at that point. Closing
+// it early let the kernel recycle the number for a new link while the old
+// UMQ (umq_ctx == fd) was still alive in the reaper — misrouted completions,
+// one hung handshake per run. A pipe fd stands in for the socket fd.
+TEST_F(TxUnifiedPollerTest, RetireSocket_FdClosedOnlyAtRelease)
+{
+    auto &poller = TxCqePoller::Instance();
+    poller.started_.store(true, std::memory_order_relaxed);
+    poller.stopped_.store(false, std::memory_order_relaxed);
+
+    /* Product code closes through LibcApi::close (dlsym'd close_ptr, resolved at
+     * library init). In the UT process it is unset, so route it to libc close so
+     * the fd-lifetime assertions below run against a real descriptor. */
+    auto saved_close = LibcApi::close_ptr;
+    LibcApi::close_ptr = ::close;
+
+    int pfd[2] = {-1, -1};
+    ASSERT_EQ(pipe(pfd), 0);
+    const int retired_fd = pfd[0];
+
+    UmqSocketPtr umqSock = MakeRef<UmqSocket>(TEST_FD);
+    ASSERT_TRUE(poller.RetireSocket(retired_fd, RefConvert<UmqSocket, Socket>(umqSock)));
+
+    // Still parked → fd must still be valid.
+    EXPECT_EQ(fcntl(retired_fd, F_GETFD), 0) << "fd closed too early (before UMQ teardown)";
+
+    // Release (never-bound socket → done on first sweep) → fd closed by the reaper path.
+    EXPECT_TRUE(poller.RetireSweep());
+    EXPECT_EQ(poller.RetiredCount(), 0u);
+    EXPECT_EQ(fcntl(retired_fd, F_GETFD), -1) << "fd must be closed at release";
+    EXPECT_EQ(errno, EBADF);
+
+    close(pfd[1]);
+    LibcApi::close_ptr = saved_close;
+    poller.started_.store(false, std::memory_order_relaxed);
+}
+
+// A reaper round is bounded by kRetireBatch so a mass-delete burst is paced
+// against concurrent establishment (the destroy verbs serialize per device
+// with create/bind). With kRetireBatch+1 retired sockets, one RetireSweep
+// must release exactly kRetireBatch and leave one behind.
+TEST_F(TxUnifiedPollerTest, RetireSweep_BoundedByRetireBatch)
+{
+    auto &poller = TxCqePoller::Instance();
+    poller.started_.store(true, std::memory_order_relaxed);
+    poller.stopped_.store(false, std::memory_order_relaxed);
+
+    const size_t n = TxCqePoller::kRetireBatch + 1;
+    std::vector<UmqSocketPtr> keep_alive;
+    for (size_t i = 0; i < n; ++i) {
+        UmqSocketPtr s = MakeRef<UmqSocket>(TEST_FD + static_cast<int>(i));
+        keep_alive.push_back(s);
+        EXPECT_TRUE(poller.RetireSocket(-1, RefConvert<UmqSocket, Socket>(s)));
+    }
+    ASSERT_EQ(poller.RetiredCount(), n);
+
+    EXPECT_TRUE(poller.RetireSweep());
+    EXPECT_EQ(poller.RetiredCount(), 1u); // one left for the next paced round
+
+    EXPECT_TRUE(poller.RetireSweep());
+    EXPECT_EQ(poller.RetiredCount(), 0u);
+    poller.started_.store(false, std::memory_order_relaxed);
+}
+
+// When the poller is not running there is no reaper to drive the retire
+// list, so RetireSocket must fall back to the pre-existing inline behaviour:
+// it does not park the ref, and the caller's drop tears the socket down as
+// before — nothing may be left dangling on the list.
+TEST_F(TxUnifiedPollerTest, RetireSocket_StoppedPoller_NoDeferral)
+{
+    auto &poller = TxCqePoller::Instance();
+    poller.started_.store(false, std::memory_order_relaxed);
+    poller.stopped_.store(true, std::memory_order_relaxed);
+
+    UmqSocketPtr umqSock = MakeRef<UmqSocket>(TEST_FD);
+    SocketPtr ref = RefConvert<UmqSocket, Socket>(umqSock);
+    // Returns false and must NOT consume the ref: the caller closes the fd and
+    // lets its ref drop (inline teardown), exactly the pre-existing path.
+    EXPECT_FALSE(poller.RetireSocket(-1, std::move(ref)));
+    EXPECT_NE(ref, nullptr);
+    EXPECT_EQ(poller.RetiredCount(), 0u);
+    poller.stopped_.store(false, std::memory_order_relaxed);
+}
+
+// DelSocket is unchanged: plain removal from the live list, no deferral —
+// it runs from EpollCtlDel (brpc RemoveConsumer) while the socket is live.
+TEST_F(TxUnifiedPollerTest, DelSocket_PlainRemoval_NoRetire)
+{
+    auto &poller = TxCqePoller::Instance();
+    poller.started_.store(true, std::memory_order_relaxed);
+    poller.stopped_.store(false, std::memory_order_relaxed);
+
+    UmqSocketPtr umqSock = MakeRef<UmqSocket>(TEST_FD);
+    SocketPtr sock = RefConvert<UmqSocket, Socket>(umqSock);
+    AddSocketToPoller(sock);
+    poller.DelSocket(sock);
+    {
+        Locker lock(poller.mutex_);
+        EXPECT_TRUE(poller.sockets_.empty());
+    }
+    EXPECT_EQ(poller.RetiredCount(), 0u);
+    poller.started_.store(false, std::memory_order_relaxed);
 }
 
 // ==================== S4: Stop idempotency ====================
