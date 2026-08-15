@@ -102,7 +102,11 @@ private:
     void TracePeerIp(int fd, const std::string &peerIp, int peerPort);
     void HandleAcceptError(const SocketPtr &sock, int fd);
     bool TryPopAsyncReadyFd(int &fd, struct sockaddr *address, socklen_t *address_len);
-    void ProcessUBConnection(int fd, const std::string &peerIp);
+    /* 对已 accept 的 fd 执行 UB 协商。
+     * @return true  fd 可交付上层（UB 建链成功，或可降级为 TCP 继续使用）；
+     *         false fd 已在本函数内关闭（协议不匹配 / 对端在握手中途离开等致命失败），
+     *               调用方不得再把该 fd 号交给上层或入 ready 队列。 */
+    bool ProcessUBConnection(int fd, const std::string &peerIp);
     Result DoAccept(int new_fd, const std::string &peerIp);
 
     // 懒初始化：启动 ExecutorService + 初始化 wakeup_event_

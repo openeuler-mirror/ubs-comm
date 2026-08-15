@@ -53,7 +53,12 @@ int Acceptor::AcceptSync(const SocketPtr &sock, struct sockaddr *address, sockle
 
     std::string peerIp = SocketConnHelper::ExtractIpFromSockAddr(&addr_tmp);
     int peerPort = SocketConnHelper::ExtractPortFromSockAddr(&addr_tmp);
-    ProcessUBConnection(fd, peerIp);
+    if (!ProcessUBConnection(fd, peerIp)) {
+        /* fd 已在协商失败时关闭：不得把已关闭（可能已被复用）的 fd 号交给上层。
+         * 以 EAGAIN 让上层 accept 循环视作本轮无新连接，下一次可读事件再来。 */
+        errno = EAGAIN;
+        return -1;
+    }
     TracePeerIp(fd, peerIp, peerPort);
     return fd;
 }
@@ -109,7 +114,13 @@ int Acceptor::AcceptAsync(const SocketPtr &sock, struct sockaddr *address, sockl
         bool exec_ret =
             ExecutorService::GetExecutorService()->Execute([this, asyncCtx, fd, addr_tmp, len_tmp, peerIp, peerPort]() {
             UBS_VLOG_DEBUG("async accept start. fd:%d\n", fd);
-            ProcessUBConnection(fd, peerIp);
+            if (!ProcessUBConnection(fd, peerIp)) {
+                /* fd 已关闭：不入 ready 队列（否则上层会拿到一个已关闭/可能被复用的 fd 号）。
+                 * 仍需回收任务计数；无需唤醒——没有可交付的连接。 */
+                asyncCtx->asyncTaskNum.fetch_sub(1U);
+                UBS_VLOG_DEBUG("async accept: handshake failed, fd closed, not delivered. fd:%d\n", fd);
+                return;
+            }
             TracePeerIp(fd, peerIp, peerPort);
             {
                 Locker sLock(asyncCtx->lock);
@@ -126,7 +137,10 @@ int Acceptor::AcceptAsync(const SocketPtr &sock, struct sockaddr *address, sockl
             asyncCtx->asyncTaskNum.fetch_sub(1U);
             // 线程池满/提交失败，退化为同步处理，防止连接饥饿
             UBS_VLOG_DEBUG("submit async accept task failed, fallback sync. fd:%d\n", fd);
-            ProcessUBConnection(fd, peerIp);
+            if (!ProcessUBConnection(fd, peerIp)) {
+                /* fd 已关闭：继续抽干内核队列，本条不交付 */
+                continue;
+            }
             return fd;
         }
     }
@@ -230,7 +244,7 @@ bool Acceptor::TryPopAsyncReadyFd(int &fd, struct sockaddr *address, socklen_t *
     return false;
 }
 
-void Acceptor::ProcessUBConnection(int fd, const std::string &peerIp)
+bool Acceptor::ProcessUBConnection(int fd, const std::string &peerIp)
 {
     bool is_blocking = SocketConnHelper::IsBlocking(fd);
     if (is_blocking) {
@@ -243,7 +257,7 @@ void Acceptor::ProcessUBConnection(int fd, const std::string &peerIp)
     if (ret > 0 || ret == -1) {
         UBS_VLOG_ERR("Protocol dismatch,Peer IP:%s, fd: %d\n", GetPeerIp().c_str(), fd);
         LibcApi::close(fd);
-        return;
+        return false;
     }
     if (ret == 0) {
         auto err = DoAccept(fd, peerIp);
@@ -253,10 +267,20 @@ void Acceptor::ProcessUBConnection(int fd, const std::string &peerIp)
                 // 降级至 TCP，客户端可正确工作，不应清理数据.
                 UBS_VLOG_INFO("ubsocket is degraded to TCP, fd: %d\n", fd);
             } else {
-                UBS_VLOG_WARN("Fatal error occurred,Peer IP:%s, fd: %d fallback to TCP/IP\n", peerIp.data(), fd);
-                // Clear messages that already exist on the TCP link to prevent
-                // dirty messages from affecting user data transmission
-                SocketConnHelper::FlushSocketMsg(fd);
+                /* 致命失败（典型：客户端在握手中途超时离开 —— 服务端在最终 ack 交换处读到 EOF，
+                 * 返回 UBS_TCP_EXCHANGE）。原实现在此“回退到 TCP/IP”后把 fd 原样交给上层，
+                 * 而对端早已不在：brpc 会把这个 fd 注册为一条正常连接，可对端的 FIN 早在注册前
+                 * 就到达并耗尽了唯一一次 EPOLLIN 边沿（ET），此后再无任何路径会碰这条链路——
+                 * 服务端出现“对端已消失却永远处于 established”的连接。
+                 * 无对端可回退，唯一正确的处理是关闭 fd 并告知调用方不要上交。
+                 * DoAccept 内建的 Socket/UMQ 资源已随其局部 SocketPtr 析构释放，此处只需收 fd。 */
+                UBS_VLOG_WARN("Fatal handshake error, peer IP:%s, fd: %d, err: %d — closing (peer gone or "
+                              "negotiation aborted; nothing to fall back to)\n", peerIp.data(), fd, err);
+                if (is_blocking) {
+                    SocketConnHelper::SetBlocking(fd);
+                }
+                LibcApi::close(fd);
+                return false;
             }
         }
     }
@@ -265,6 +289,7 @@ void Acceptor::ProcessUBConnection(int fd, const std::string &peerIp)
         // reset
         SocketConnHelper::SetBlocking(fd);
     }
+    return true;
 }
 
 Result Acceptor::DoAccept(int new_fd, const std::string &peerIp)
