@@ -141,6 +141,7 @@ UBS_API int ubsocket_init(u_init_options_t *options)
     /* step3: socket related initialization */
     ArraySet<Socket>::GetInstance().Init();
     g_socket_epoll_lock = LockRegistry::RW_LOCK_OPS.create();
+    ReserveSocketEpollMappers(ArraySet<Socket>::GetInstance().Capacity());
     ArraySet<EventPoll>::GetInstance().Init();
 
     /* step5: umq backend init */

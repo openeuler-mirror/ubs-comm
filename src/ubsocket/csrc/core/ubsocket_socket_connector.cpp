@@ -21,6 +21,13 @@ int Connector::Connect(const SocketPtr &sock, const struct sockaddr *address, so
     PROF_START(CORE_CONNECT);
     auto sockBase = RefConvert<Socket, SocketBase>(sock);
     Result ret = 0;
+    if (connector_ops_ == nullptr) {
+        /* 协商 ops 已随上一次建链成功释放：链路已建立，重复 connect 直接拒绝 */
+        UBS_VLOG_ERR("Connect on an established socket (negotiation ops released), fd: %d\n", raw_fd_);
+        errno = EISCONN;
+        PROF_END(CORE_CONNECT, false);
+        return UBS_ERROR;
+    }
     if (connector_ops_ != nullptr) {
         ret = connector_ops_->PrepareConnect(raw_fd_, address, address_len, sock);
         if (ret != 0) {
@@ -53,8 +60,14 @@ int Connector::Connect(const SocketPtr &sock, const struct sockaddr *address, so
         SocketConnHelper::SetBlocking(raw_fd_);
     }
 
-    connector_ops_->conn_info.type_fd = 1;
+    sock->conn_info_.type_fd = 1;
     sock->create_type_ = SOCK_CREATE_TYPE_CONNECT;
+
+    if (ret == UBS_OK) {
+        /* 建链完成（含降级 TCP 成功）：钩子内把身份/EID 收拢到 socket 本体
+         * 并释放协商 ops（此后重复 connect 由入口 EISCONN 拦截） */
+        sockBase->OnEstablished();
+    }
 
 #ifdef UBS_SPLIT_TRACE_ENABLED_COMPILE
     sock->TryCreateSplitTrace();

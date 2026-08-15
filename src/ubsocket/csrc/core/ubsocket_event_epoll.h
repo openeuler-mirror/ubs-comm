@@ -11,8 +11,10 @@
 #ifndef UBS_COMM_UBSOCKET_EPOLL_FD_H
 #define UBS_COMM_UBSOCKET_EPOLL_FD_H
 
-#include <sched.h>
+#include <algorithm>
 #include <memory>
+#include <sched.h>
+#include <vector>
 
 #include "common/ubsocket_global_setting.h"
 #include "common/ubsocket_leaky_singleton.h"
@@ -115,41 +117,48 @@ enum RunnerEventType : uint64_t {
     RUNNER_EVENT_TYPE_BUTT
 };
 
+extern u_rw_lock_t *g_socket_epoll_lock;
+
+/*
+ * 每 socket 一个 EpollMapper（随链路创建）。内存收敛改造：
+ * 1. 不再持有实例级互斥锁（原每链路一次 LOCK_OPS.create，即一个 bthread::Mutex +
+ *    池化 Butex）。并发保护复用全局 g_socket_epoll_lock：Add/Del 写锁、QueryFirst
+ *    读锁。所有调用点（EpollCtl 的 ADD/DEL、Acceptor::InitWakeupEvent）在调用时
+ *    均未持有该全局锁，无重入死锁风险；Add/Del 属建链/拆链冷路径，锁粒度可接受。
+ * 2. epoll fd 集合由 unordered_set 改为 vector：一个 socket 通常只属于 1~2 个
+ *    epoll，哈希表的桶数组与节点开销纯属浪费。
+ */
 class EpollMapper {
 public:
-    explicit EpollMapper(int fd) : fd_(fd)
-    {
-        mutex_ = LockRegistry::LOCK_OPS.create(LT_EXCLUSIVE);
-    }
+    explicit EpollMapper(int fd) : fd_(fd) {}
 
-    ~EpollMapper()
-    {
-        if (mutex_ != nullptr) {
-            LockRegistry::LOCK_OPS.destroy(mutex_);
-            mutex_ = nullptr;
-        }
-    }
+    ~EpollMapper() = default;
 
     void Add(int epoll_fd)
     {
-        Locker sLock(mutex_);
-        epoll_set_.insert(epoll_fd);
+        WriteLocker sLock(g_socket_epoll_lock);
+        if (std::find(epoll_fds_.begin(), epoll_fds_.end(), epoll_fd) == epoll_fds_.end()) {
+            epoll_fds_.push_back(epoll_fd);
+        }
     }
 
     bool Del(int epoll_fd)
     {
-        Locker sLock(mutex_);
-        epoll_set_.erase(epoll_fd);
-        return epoll_set_.empty();
+        WriteLocker sLock(g_socket_epoll_lock);
+        auto iter = std::find(epoll_fds_.begin(), epoll_fds_.end(), epoll_fd);
+        if (iter != epoll_fds_.end()) {
+            epoll_fds_.erase(iter);
+        }
+        return epoll_fds_.empty();
     }
 
     int QueryFirst()
     {
-        Locker sLock(mutex_);
-        if (epoll_set_.empty()) {
+        ReadLocker sLock(g_socket_epoll_lock);
+        if (epoll_fds_.empty()) {
             return -1;
         } else {
-            return *epoll_set_.begin();
+            return epoll_fds_.front();
         }
     }
 
@@ -157,12 +166,12 @@ public:
 
 private:
     const int fd_;
-    u_mutex_t *mutex_ = nullptr;
-    std::unordered_set<int> epoll_set_;
+    std::vector<int> epoll_fds_;
 };
-extern u_rw_lock_t *g_socket_epoll_lock;
 EpollMapper *GetSocketEpollMapper(int socket_fd);
 void CleanAllSocketEpollMappers();
+/* 预留 socket->EpollMapper 全局表桶数组，避免大规模建链期间反复 rehash */
+void ReserveSocketEpollMappers(size_t capacity);
 
 class EpollRunnerOps {
 public:
@@ -415,7 +424,7 @@ public:
         free(ptr);
     }
 
-    explicit AsyncEventPoll(int epoll_fd) noexcept : EventPoll{epoll_fd} {}
+    explicit AsyncEventPoll(int epoll_fd) noexcept;
 
     ~AsyncEventPoll() override;
 

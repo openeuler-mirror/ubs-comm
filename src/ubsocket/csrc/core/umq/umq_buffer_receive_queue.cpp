@@ -51,15 +51,22 @@ UmqBufferReceiveQueue::UmqBufferReceiveQueue() : receive_queue_(ComputeQueueDept
             o3_queue_depth = static_cast<uint32_t>(queue_depth);
             UBS_VLOG_WARN("O3 queue depth exceeds shared jfr rx queue depth; use share jfr rx depth instead.\n");
         }
-        /* 乱序堆按需增长：初始仅 O3_QUEUE_INIT_DEPTH，上限仍为 o3_queue_depth */
-        uint32_t o3_init_depth = std::min(static_cast<uint32_t>(O3_QUEUE_INIT_DEPTH), o3_queue_depth);
-        out_of_order_queue = new (std::nothrow)
-            FastHeap<umq_buf_t *, O3QueueComparator>(o3_init_depth, o3_queue_depth);
-        if (out_of_order_queue == nullptr) {
-            ClearAllocations();
-            return;
-        }
+        /* 乱序堆懒创建：此处仅记录容量上限，首个乱序包到达时才分配（见 EnsureOooQueue）。
+         * 常态在序链路每链路省下 (O3_QUEUE_INIT_DEPTH+1)*8B 堆数组 + FastHeap 对象本身。 */
+        o3_max_depth_ = o3_queue_depth;
     }
+}
+
+/* 仅在收包线程（共享 JFR poller）调用，无并发创建问题 */
+bool UmqBufferReceiveQueue::EnsureOooQueue()
+{
+    if (out_of_order_queue != nullptr) {
+        return true;
+    }
+    uint32_t o3_init_depth = std::min(static_cast<uint32_t>(O3_QUEUE_INIT_DEPTH), o3_max_depth_);
+    out_of_order_queue = new (std::nothrow)
+        FastHeap<umq_buf_t *, O3QueueComparator>(o3_init_depth, o3_max_depth_);
+    return out_of_order_queue != nullptr;
 }
 
 UmqBufferReceiveQueue::~UmqBufferReceiveQueue()
@@ -75,9 +82,7 @@ void UmqBufferReceiveQueue::Shutdown()
 
 bool UmqBufferReceiveQueue::IsInitialized() const
 {
-    if (use_o3_ && out_of_order_queue == nullptr) {
-        return false;
-    }
+    /* 乱序堆已改为懒创建（nullptr = 空堆），构造不再有可失败的分配 */
     return true;
 }
 
@@ -195,6 +200,13 @@ UmqBufferReceiveQueue::OpResult UmqBufferReceiveQueue::EnqueueInOrder(umq_buf_t 
     if (current_expect == sn) {
         return ProcessNormalInOrder(now, buffer);
     }
+    /* 首个乱序包：懒创建乱序堆；创建失败按堆满同等处理 */
+    if (!EnsureOooQueue()) {
+        UBS_VLOG_ERR("Failed to create Out-Of-Order receive queue (No memory available).\n");
+        UmqApi::umq_buf_free(buffer);
+        pending_error_ = OpResult::QUEUE_FULL;
+        return OpResult::QUEUE_FULL;
+    }
     if (out_of_order_queue->IsEmpty()) {
         m_ooo_start_time_ns = now;
     }
@@ -251,6 +263,11 @@ UmqBufferReceiveQueue::OpResult UmqBufferReceiveQueue::ProcessNormalInOrder(uint
         }
     }
     uint32_t current_expect = UmqSeqTraits::Next(m_expect_sn);
+    /* 懒创建：堆尚未分配 == 空堆，直接走无乱序快路径 */
+    if (out_of_order_queue == nullptr) {
+        m_expect_sn = current_expect;
+        return OpResult::OK;
+    }
     while (!out_of_order_queue->IsEmpty()) {
         umq_buf_t *top_buf = out_of_order_queue->Top();
         uint32_t top_buf_sn = GetSn(top_buf);
@@ -291,14 +308,20 @@ UmqBufferReceiveQueue::OpResult UmqBufferReceiveQueue::CheckAndTriggerMeltdown(u
     }
 
     const bool is_gap_exceeded = gap > m_max_ooo_gap;
-    const bool is_ooo_timed_out = !out_of_order_queue->IsEmpty() && m_ooo_start_time_ns != 0 &&
-                            now - m_ooo_start_time_ns > m_ooo_timeout_ns;
+    const bool is_ooo_timed_out = out_of_order_queue != nullptr && !out_of_order_queue->IsEmpty() &&
+                            m_ooo_start_time_ns != 0 && now - m_ooo_start_time_ns > m_ooo_timeout_ns;
 
     if (!is_gap_exceeded && !is_ooo_timed_out) {
         return OpResult::OK;
     }
 
     UBS_VLOG_WARN("Intervention triggered: Flushing OOO queue to receive queue. Old expect_sn: %u\n", m_expect_sn);
+    if (out_of_order_queue == nullptr) {
+        /* 懒创建：堆从未分配（首包即超 gap 上限触发熔断），无乱序包可回灌 */
+        pending_error_ = OpResult::MELTDOWN_TRIGGERED;
+        m_ooo_start_time_ns = 0;
+        return pending_error_;
+    }
     while (!out_of_order_queue->IsEmpty()) {
         umq_buf_t *top_buf = out_of_order_queue->Top();
         if (top_buf == nullptr) {

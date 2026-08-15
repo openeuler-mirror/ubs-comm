@@ -11,7 +11,6 @@
 #include "ubsocket_socket_acceptor.h"
 #include "common/ubsocket_common_includes.h"
 #include "common/ubsocket_thread_pool.h"
-#include "core/umq/umq_socket_acceptor.h"
 #include "profiling/statistics/statistics_statsmgr.h"
 #include "ubsocket_core_types.h"
 #include "ubsocket_event_epoll.h"
@@ -61,7 +60,14 @@ int Acceptor::AcceptSync(const SocketPtr &sock, struct sockaddr *address, sockle
 
 int Acceptor::AcceptAsync(const SocketPtr &sock, struct sockaddr *address, socklen_t *address_len)
 {
-    // 懒初始化：启动 ExecutorService + 初始化 wakeup_event_
+    AsyncAcceptInfo *asyncCtx = EnsureAsyncAcceptCtx();
+    if (UNLIKELY(asyncCtx == nullptr)) {
+        UBS_VLOG_ERR("async accept: failed to create async accept context, fd=%d\n", raw_fd_);
+        errno = ENOMEM;
+        return -1;
+    }
+
+    // 懒初始化：启动 ExecutorService + 初始化 wakeup_event
     InitWakeupEvent();
 
     struct sockaddr addr_tmp;
@@ -91,7 +97,7 @@ int Acceptor::AcceptAsync(const SocketPtr &sock, struct sockaddr *address, sockl
 
         // 非 UBS 特殊连接，直接入队准备返回，无需异步协商
         if (!SocketConnHelper::IsUbsConnection(fd)) {
-            ubSocket_async_accept_info.ready_queue.push(std::make_tuple(fd, addr_tmp, len_tmp));
+            asyncCtx->ready_queue.push(std::make_tuple(fd, addr_tmp, len_tmp));
             continue;
         }
 
@@ -99,25 +105,25 @@ int Acceptor::AcceptAsync(const SocketPtr &sock, struct sockaddr *address, sockl
         int peerPort = SocketConnHelper::ExtractPortFromSockAddr(&addr_tmp);
 
         UBS_VLOG_DEBUG("async accept execute. fd:%d", fd);
-        ubSocket_async_accept_info.asyncTaskNum.fetch_add(1U);
+        asyncCtx->asyncTaskNum.fetch_add(1U);
         bool exec_ret =
-            ExecutorService::GetExecutorService()->Execute([this, fd, addr_tmp, len_tmp, peerIp, peerPort]() {
-                UBS_VLOG_DEBUG("async accept start. fd:%d\n", fd);
-                ProcessUBConnection(fd, peerIp);
-                TracePeerIp(fd, peerIp, peerPort);
-                {
-                    Locker sLock(ubSocket_async_accept_info.lock);
-                    ubSocket_async_accept_info.ready_queue.push(std::make_tuple(fd, addr_tmp, len_tmp));
-                }
+            ExecutorService::GetExecutorService()->Execute([this, asyncCtx, fd, addr_tmp, len_tmp, peerIp, peerPort]() {
+            UBS_VLOG_DEBUG("async accept start. fd:%d\n", fd);
+            ProcessUBConnection(fd, peerIp);
+            TracePeerIp(fd, peerIp, peerPort);
+            {
+                Locker sLock(asyncCtx->lock);
+                asyncCtx->ready_queue.push(std::make_tuple(fd, addr_tmp, len_tmp));
+            }
 
-                // 触发 eventfd 唤醒主 epoll 线程读取 ready_queue
-                wakeup_event_.WakeUpReadyEventFd(raw_fd_);
-                ubSocket_async_accept_info.asyncTaskNum.fetch_sub(1U);
-                UBS_VLOG_DEBUG("async accept success. fd:%d\n", fd);
-            });
+            // 触发 eventfd 唤醒主 epoll 线程读取 ready_queue
+            asyncCtx->wakeup_event.WakeUpReadyEventFd(raw_fd_);
+            asyncCtx->asyncTaskNum.fetch_sub(1U);
+            UBS_VLOG_DEBUG("async accept success. fd:%d\n", fd);
+        });
 
         if (!exec_ret) {
-            ubSocket_async_accept_info.asyncTaskNum.fetch_sub(1U);
+            asyncCtx->asyncTaskNum.fetch_sub(1U);
             // 线程池满/提交失败，退化为同步处理，防止连接饥饿
             UBS_VLOG_DEBUG("submit async accept task failed, fallback sync. fd:%d\n", fd);
             ProcessUBConnection(fd, peerIp);
@@ -150,9 +156,12 @@ void Acceptor::ProcessAcceptedFd(int fd, struct sockaddr *addr_tmp)
     SocketPtr sock_obj = ArraySet<Socket>::GetInstance().GetItem(fd);
     if (sock_obj != nullptr) {
         auto sockBase = RefConvert<Socket, SocketBase>(sock_obj);
-        sockBase->acceptor_->acceptor_ops_->conn_info.peer_ip = SocketConnHelper::ExtractIpFromSockAddr(addr_tmp);
-        sockBase->acceptor_->acceptor_ops_->conn_info.peer_fd = fd;
-        sockBase->acceptor_->acceptor_ops_->conn_info.create_time = std::chrono::system_clock::now();
+        AcceptorOps *listenOps = sockBase->acceptor_.acceptor_ops_.Get();
+        /* 已建链 socket 的协商 ops 会在建链完成后释放（fd 复用可能命中旧表项），判空 */
+        if (listenOps != nullptr) {
+            SocketConnHelper::ExtractIpFromSockAddr(addr_tmp, listenOps->nego_peer_ip_,
+                                                    sizeof(listenOps->nego_peer_ip_));
+        }
     }
 }
 
@@ -202,10 +211,14 @@ void Acceptor::SetAcceptorOps(const AcceptorOpsPtr &acceptor_ops)
 // ======================== Accept 主流程辅助函数 ========================
 bool Acceptor::TryPopAsyncReadyFd(int &fd, struct sockaddr *address, socklen_t *address_len)
 {
-    Locker sLock(ubSocket_async_accept_info.lock);
-    if (!ubSocket_async_accept_info.ready_queue.empty()) {
-        auto tmp = ubSocket_async_accept_info.ready_queue.front();
-        ubSocket_async_accept_info.ready_queue.pop();
+    if (async_accept_ == nullptr) {
+        /* 尚未进入过异步 accept 路径，必然无就绪 fd；不为查询而创建上下文 */
+        return false;
+    }
+    Locker sLock(async_accept_->lock);
+    if (!async_accept_->ready_queue.empty()) {
+        auto tmp = async_accept_->ready_queue.front();
+        async_accept_->ready_queue.pop();
         fd = std::get<0>(tmp);
         if (address != nullptr) {
             *address = std::get<1>(tmp);
@@ -272,17 +285,17 @@ Result Acceptor::DoAccept(int new_fd, const std::string &peerIp)
 #endif
 
     auto newSocket = RefConvert<Socket, SocketBase>(new_socket_obj);
-    newSocket->acceptor_->acceptor_ops_->conn_info.peer_ip = peerIp;
-    newSocket->acceptor_->acceptor_ops_->conn_info.peer_fd = new_fd;
-    newSocket->acceptor_->acceptor_ops_->conn_info.type_fd = 0;
+    newSocket->conn_info_.SetPeerIp(peerIp.c_str());
+    newSocket->conn_info_.peer_fd = new_fd;
+    newSocket->conn_info_.type_fd = 0;
 
-    ret = newSocket->acceptor_->acceptor_ops_->Negotiate(new_socket_obj);
+    ret = newSocket->acceptor_.acceptor_ops_->Negotiate(new_socket_obj);
     if (ret != UBS_OK) {
         PROF_END(CORE_ACCEPT, false);
         return ret;
     }
     ArraySet<Socket>::GetInstance().OverrideItem(new_fd, new_socket_obj.Get());
-    ret = newSocket->acceptor_->acceptor_ops_->CreateSocketResources(new_socket_obj);
+    ret = newSocket->acceptor_.acceptor_ops_->CreateSocketResources(new_socket_obj);
     if (ret != UBS_OK) {
         ArraySet<Socket>::GetInstance().OverrideItem(new_fd, nullptr);
         PROF_END(CORE_ACCEPT, false);
@@ -290,12 +303,10 @@ Result Acceptor::DoAccept(int new_fd, const std::string &peerIp)
     }
 
     new_socket_obj->create_type_ = SOCK_CREATE_TYPE_ACCEPT;
-    newSocket->acceptor_->acceptor_ops_->conn_info.create_time = std::chrono::system_clock::now();
-    auto *umqOps = static_cast<umq::UmqAcceptorOps *>(newSocket->acceptor_->acceptor_ops_.Get());
-    umqOps->umq_conn_info_.peer_ip = peerIp;
-    umqOps->umq_conn_info_.peer_fd = new_fd;
-    umqOps->umq_conn_info_.type_fd = 0;
-    umqOps->umq_conn_info_.create_time = std::chrono::system_clock::now();
+    newSocket->conn_info_.create_time = std::chrono::system_clock::now();
+    /* 建链完成：身份信息已在 conn_info_ 上（不再回写 ops 的副本），
+     * 钩子内收拢 EID 快照并释放协商 ops */
+    newSocket->OnEstablished();
 
     if (GlobalSetting::UBS_TRACE_ENABLED) {
         newSocket->GetStatsMgr()->UpdateTraceStats(Statistics::StatsMgr::CONN_COUNT, 1);
@@ -312,6 +323,11 @@ void Acceptor::InitWakeupEvent()
 {
     static std::once_flag initFlag;
     std::call_once(initFlag, [this]() {
+        AsyncAcceptInfo *asyncCtx = EnsureAsyncAcceptCtx();
+        if (asyncCtx == nullptr) {
+            UBS_VLOG_ERR("async accept: failed to create async accept context, fd=%d\n", raw_fd_);
+            return;
+        }
         // 1. 启动 ExecutorService 线程池
         // 线程池已前移到ubsocket.cpp 初始化阶段
 
@@ -327,16 +343,16 @@ void Acceptor::InitWakeupEvent()
             return;
         }
 
-        wakeup_event_.Initialize(epoll_fd);
-        wakeup_event_.SetListenFd(raw_fd_);
-        UBS_VLOG_DEBUG("async accept: wakeup_event_ init, epoll_fd=%d, listen_fd=%d\n", epoll_fd, raw_fd_);
+        asyncCtx->wakeup_event.Initialize(epoll_fd);
+        asyncCtx->wakeup_event.SetListenFd(raw_fd_);
+        UBS_VLOG_DEBUG("async accept: wakeup_event init, epoll_fd=%d, listen_fd=%d\n", epoll_fd, raw_fd_);
 
         EventPollPtr aepRef = ArraySet<EventPoll>::GetInstance().GetItem(epoll_fd);
         auto *aep = (AsyncEventPoll *)aepRef.Get();
         if (aep != nullptr) {
-            aep->SetWakeupCallback(wakeup_event_.GetReadyEvent(),
-                                   [this](struct epoll_event *ev, int me, std::unordered_map<int, EpollEvent *> &sd) {
-                                       return wakeup_event_.ProcessReadyEvents(ev, me, sd);
+            aep->SetWakeupCallback(asyncCtx->wakeup_event.GetReadyEvent(),
+                                   [asyncCtx](struct epoll_event *ev, int me, std::unordered_map<int, EpollEvent *> &sd) {
+                                       return asyncCtx->wakeup_event.ProcessReadyEvents(ev, me, sd);
                                    });
             UBS_VLOG_DEBUG("async accept: SetWakeupCallback() called for epoll_fd: %d\n", epoll_fd);
         } else {
@@ -355,18 +371,7 @@ Acceptor::~Acceptor()
     if (GlobalSetting::UBS_TRACE_ENABLED) {
         Statistics::StatsMgr::SubMConnCount();
     }
-
-    if (ubSocket_async_accept_info.lock != nullptr) {
-        {
-            Locker sLock(ubSocket_async_accept_info.lock);
-            while (!ubSocket_async_accept_info.ready_queue.empty()) {
-                ubSocket_async_accept_info.ready_queue.pop();
-            }
-            ubSocket_async_accept_info.asyncTaskNum.store(0);
-        }
-        LockRegistry::LOCK_OPS.destroy(ubSocket_async_accept_info.lock);
-        ubSocket_async_accept_info.lock = nullptr;
-    }
+    /* async_accept_ 上下文（含锁、队列排空与 wakeup 事件）由 unique_ptr 析构统一释放 */
 }
 } // namespace ubs
 } // namespace ock
