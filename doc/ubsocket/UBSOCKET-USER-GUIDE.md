@@ -76,7 +76,7 @@ int epoll_wait(int epfd, struct epoll_event *events, int maxevents, int timeout)
 | UBSOCKET_MONITOR_ENABLE                | 是否打开维测数据统计                                     | false, true                                                                                                                                                             | true              | 否                                  |
 | UBSOCKET_MONITOR_INTERVAL                  | 控制维测数据输出间隔（单位s）                                 | [1, 300]                                                                                                                                                                | 10                | 否                                  |
 | UBSOCKET_MONITOR_FILE_PATH             | 控制维测数据输出路径，路径长度范围在1到512bytes                    | [1, 512]                                                                                                                                                                | /tmp/ubsocket/log | 否                                  |
-| UBSOCKET_MONITOR_FILE_SIZE             | 控制维测数据文件大小（MB）                                  | [1, 300]                                                                                                                                                                | 10                | 否                                  |
+| UBSOCKET_MONITOR_FILE_SIZE             | 控制 KPI 维测数据落盘磁盘总占用上限（MB）；落盘最多 2 个文件（1活动+1槽位），单文件轮转大小 = 上限/2，活动文件超阈值后整文件轮转进唯一槽位、循环覆写最旧文件 | [10, 600]                                                                                                                                                              | 40                | 否                                  |
 | UBSOCKET_CLI_ENABLE                   | 是否启用trace cli功能                                 | true, false                                                                                                                                                             | false             | 否                                  |
 | UBSOCKET_SHARE_JFR_ENABLE            | 设置是否开启共享JFR                                     | false, true                                                                                                                                                             | true              | 否                                  |
 | UBSOCKET_LINK_PRIORITY               | 设置流量优先级，按照环境配置映射到SL上                            | [-1, 15], -1表示不设置                                                                                                                                                                | 4                | 否 |
@@ -386,7 +386,7 @@ UBSocket提供了两种日志输出方式。
 </td>
 <td class="cellrowborder" valign="top" width="25.72742725727427%" headers="mcps1.2.6.1.4 "><p id="p2482210182011"><a name="p2482210182011"></a><a name="p2482210182011"></a>控制UB Socket输出流量指标文件的大小</p>
 </td>
-<td class="cellrowborder" valign="top" width="29.187081291870815%" headers="mcps1.2.6.1.5 "><p id="p24820106206"><a name="p24820106206"></a><a name="p24820106206"></a>默认10MB，可根据客户监控需求调整；超过大小指标文件会进程转储，转储文件格式为ubsocket_kpi_timestamp.json</p>
+<td class="cellrowborder" valign="top" width="29.187081291870815%" headers="mcps1.2.6.1.5 "><p id="p24820106206"><a name="p24820106206"></a><a name="p24820106206"></a>默认上限40MB，由 UBSOCKET_MONITOR_FILE_SIZE 配置（范围 [10,600]MB）；落盘最多 2 个文件（1活动+1槽位），单文件轮转大小 = 上限/2，活动文件超过单文件大小后整文件轮转进唯一槽位、循环覆写最旧文件，转储文件格式为 ubsocket_kpi_<pid>.1.json，磁盘占用有上限</p>
 </td>
 </tr>
 </tbody>
@@ -404,7 +404,7 @@ $ export UBSOCKET_MONITOR_ENABLE=true
 -   文件输出路径：默认路径为/tmp/ubsocket/log/，支持通过环境变量指定路径
 -   文件名称：ubsocket\_kpi\.json; 容器内存在多个ubsockt进程时，每个UB socket会输出到同一份文件
 -   文件权限：640
--   文件转储：日志文件超过10M后自动归档，由客户容器内的日志agent负责文件的删除
+-   文件转储：当前 kpi 活动文件超过单文件上限后整文件轮转进唯一槽位、循环覆写最旧文件；磁盘总占用上限由 UBSOCKET_MONITOR_FILE_SIZE 控制（默认 40MB，范围 [10,600]MB），落盘最多 2 个文件（1活动+1槽位），单文件轮转大小 = 上限/2，峰值占用恒不超上限
 -   文件格式：输出文件为一个json格式格式内容，格式如下：
 
     ```json

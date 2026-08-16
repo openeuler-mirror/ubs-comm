@@ -207,9 +207,12 @@ constexpr uint32_t UBSOCKET_TRACE_TIME_DEFAULT = 10;
 constexpr uint32_t UBSOCKET_TRACE_TIME_MIN = 1;
 constexpr uint32_t UBSOCKET_TRACE_TIME_MAX = 300;
 
-constexpr uint32_t UBSOCKET_TRACE_FILE_SIZE_DEFAULT = 10;
-constexpr uint32_t UBSOCKET_TRACE_FILE_SIZE_MIN = 1;
-constexpr uint32_t UBSOCKET_TRACE_FILE_SIZE_MAX = 300;
+/* KPI 落盘：UBSOCKET_MONITOR_FILE_SIZE 现为磁盘总占用上限（覆盖式轮转，单位 MB），
+   环境变量可配，默认 40MB，范围 [10, 600]。落盘最多 2 个文件（1 活动 + 1 轮转槽位），
+   单文件轮转大小 = 上限 / 2，超阈值后循环覆写最旧的槽位文件。 */
+constexpr uint32_t UBSOCKET_TRACE_FILE_SIZE_DEFAULT = 40;
+constexpr uint32_t UBSOCKET_TRACE_FILE_SIZE_MIN = 10;
+constexpr uint32_t UBSOCKET_TRACE_FILE_SIZE_MAX = 600;
 
 constexpr uint32_t UBSOCKET_TRACE_FILE_PATH_LEN_MIN = 1;
 constexpr uint32_t UBSOCKET_TRACE_FILE_PATH_LEN_MAX = 512;

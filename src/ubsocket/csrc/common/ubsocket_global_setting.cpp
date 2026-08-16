@@ -53,8 +53,8 @@ std::string GlobalSetting::UBS_PROF_MODE = "fast";
 uint16_t GlobalSetting::UBS_PROF_DUMP_INTERVAL_MIN = 1;
 std::string GlobalSetting::UBS_PROF_DUMP_PATH = "/tmp/ubsocket/profiling";
 uint64_t GlobalSetting::UBS_TRACE_TIME = UBSOCKET_TRACE_TIME_DEFAULT;
-uint64_t GlobalSetting::UBS_TRACE_FILE_SIZE = UBSOCKET_TRACE_FILE_SIZE_DEFAULT;
 std::string GlobalSetting::UBS_TRACE_FILE_PATH = "/tmp/ubsocket/log";
+uint64_t GlobalSetting::UBS_TRACE_DISK_LIMIT_MB = UBSOCKET_TRACE_FILE_SIZE_DEFAULT;
 uint32_t GlobalSetting::UBS_PROBE_MS = 1000;
 uint32_t GlobalSetting::UBS_PROBE_BATCH = 10;
 bool GlobalSetting::UBS_TX_STAT_ENABLE = UBSOCKET_TX_STAT_ENABLE_DEFAULT;
@@ -353,7 +353,7 @@ Result GlobalSetting::LoadEnv() noexcept
     }
 
     if (GetEnvAndValidate(ENV_TRACE_FILE_SIZE, envValue)) {
-        UBS_TRACE_FILE_SIZE = static_cast<uint32_t>(envValue);
+        UBS_TRACE_DISK_LIMIT_MB = static_cast<uint64_t>(envValue);
     }
 
     if (GetEnvAndValidateNotEmpty(ENV_TRACE_FILE_PATH, strEnvValue)) {

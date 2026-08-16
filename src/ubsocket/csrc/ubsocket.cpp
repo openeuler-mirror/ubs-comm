@@ -199,7 +199,7 @@ UBS_API int ubsocket_init(u_init_options_t *options)
         umq_trans_mode_t transMode = umq::UmqSetting::UMQ_TRANS_MODE;
         Statistics::PrintStatsMgr::StartStatsCollection(GlobalSetting::UBS_TRACE_TIME,
                                                         GlobalSetting::UBS_TRACE_FILE_PATH,
-                                                        GlobalSetting::UBS_TRACE_FILE_SIZE, transMode);
+                                                        GlobalSetting::UBS_TRACE_DISK_LIMIT_MB, transMode);
     }
 #ifdef UBS_SPLIT_TRACE_ENABLED_COMPILE
     if (GlobalSetting::UBS_SPLIT_TRACE_ENABLED) {
