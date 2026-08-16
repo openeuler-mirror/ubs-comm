@@ -145,8 +145,10 @@ public:
 
     /* trace statistic related */
     static uint64_t UBS_TRACE_TIME;
-    static uint64_t UBS_TRACE_FILE_SIZE;
     static std::string UBS_TRACE_FILE_PATH;
+    /* KPI 落盘磁盘总占用上限（MB），默认 40，范围 [10,600]，由 UBSOCKET_MONITOR_FILE_SIZE 配置；
+       单文件轮转大小由该上限按固定文件数推导 */
+    static uint64_t UBS_TRACE_DISK_LIMIT_MB;
 
     // 通信链路选择，不直接由外部环境变量控制
     static LinkSelectionPolicy LINK_SELECTION_POLICY;

@@ -77,12 +77,23 @@ public:
         mgr->DrainExternalLines();  // 退出前刷净
     }
 
-    static void StartStatsCollection(uint64_t traceTime, const std::string &tracePath, uint64_t traceFileSize,
+    static void StartStatsCollection(uint64_t traceTime, const std::string &tracePath, uint64_t diskLimitMB,
                                      const umq_trans_mode_t trans_mode = UMQ_TRANS_MODE_UB)
     {
         PrintStatsMgr *mgr = GetPrintStatsMgr();
         mgr->ubsocketTraceTime = traceTime;
-        mgr->ubsocketTraceFileSize = traceFileSize;
+        // 覆盖式轮转：UBSOCKET_MONITOR_FILE_SIZE 现为 KPI 落盘磁盘总占用上限（默认 40MB，范围 [10,600]MB）。
+        // 落盘最多 2 个文件（1 活动 + 1 轮转槽位）：单文件 = 上限 / 2，活动文件超阈值即整文件 rename 进槽位，
+        // 循环覆写最旧的槽位文件，峰值磁盘占用 = 2 * 单文件 <= 上限。磁盘占用恒有上限。
+        {
+            constexpr uint32_t kFileCount = 2;  // 1 活动文件 + 1 轮转槽位，固定最多 2 个文件
+            uint64_t budgetMB = (diskLimitMB > 0 ? diskLimitMB : 1);  // 磁盘总上限（MB）
+            uint64_t perFileMB = budgetMB / kFileCount;               // 单文件轮转大小由上限推导
+            if (perFileMB < 1) perFileMB = 1;
+            mgr->ubsocketPerFileThreshold = perFileMB;  // 生效的单文件轮转上限（由磁盘上限推导）
+            mgr->m_archive_count_ = kFileCount - 1;  // 轮转槽位数（=1）
+            mgr->m_archive_idx_ = 0;
+        }
         mgr->pidVal = static_cast<uint32_t>(getpid());
         mgr->m_trans_mode = trans_mode;
 
@@ -195,7 +206,7 @@ public:
 private:
     PrintStatsMgr()
         : ubsocketTraceTime(ock::ubs::UBSOCKET_TRACE_TIME_DEFAULT),
-          ubsocketTraceFileSize(ock::ubs::UBSOCKET_TRACE_FILE_SIZE_DEFAULT),
+          ubsocketPerFileThreshold(ock::ubs::UBSOCKET_TRACE_FILE_SIZE_DEFAULT),
           m_running(false),
           m_event_loop(nullptr),
           pidVal(0),
@@ -247,50 +258,46 @@ private:
         mkdir(tmpStr.c_str(), DEFAULT_DIR_PERMISSION);
     }
 
+    /* 覆盖式轮转（最多 2 个文件）：当前 kpi 活动文件超过单文件上限时，整文件 rename 进唯一槽位
+       ubsocket_kpi_<pid>.1.json，覆盖“最旧”槽位；下一轮再转回同一槽位循环覆写。单文件大小由
+       StartStatsCollection 按 UBSOCKET_MONITOR_FILE_SIZE 磁盘总上限推导（= 上限 / 2）。
+       磁盘占用恒 <= 2 * 单文件上限（<= 磁盘总上限），杜绝无限增长撑爆磁盘。 */
     void ArchiveJSON(const std::string &cleanPath, const uint32_t pid, const char *filename)
     {
         struct stat st;
-        if (stat(filename, &st) == 0) {
-            uint64_t currentSize = static_cast<uint64_t>(st.st_size);
-            uint64_t threshold = ubsocketTraceFileSize * 1024ULL * 1024ULL;
-
-            if (currentSize > threshold) {
-                constexpr mode_t DEFAULT_FILE_PERMISSION = 0440;
-
-                constexpr int timeBufSize = 32;
-                time_t now = time(nullptr);
-                char timeBuf[timeBufSize];
-                struct tm timeInfo;
-                if (localtime_r(&now, &timeInfo) != nullptr) {
-                    std::strftime(timeBuf, sizeof(timeBuf), "%Y%m%d%H%M%S", &timeInfo);
-                } else {
-                    timeBuf[0] = '\0';
-                    UBS_VLOG_ERR("Failed to create timeStamp.\n");
-                }
-
-                char archiveFilename[ock::ubs::UBSOCKET_TRACE_FILE_PATH_LEN_MAX] = {0};
-
-                int ret = snprintf(archiveFilename, sizeof(archiveFilename), "%s/ubsocket_kpi_%s.json",
-                                   cleanPath.c_str(), timeBuf);
-                if (ret < 0) {
-                    UBS_VLOG_ERR("Failed to create archive filename for kpi json\n");
-                    return;
-                }
-
-                if (std::rename(filename, archiveFilename) != 0) {
-                    UBS_VLOG_ERR("Failed to create archiveFilename\n");
-                    return;
-                }
-
-                if (chmod(archiveFilename, DEFAULT_FILE_PERMISSION) != 0) {
-                    UBS_VLOG_ERR("Failed to set readonly for archiveFilename\n");
-                    return;
-                }
-
-                UBS_VLOG_DEBUG("Successfully archive ubsocket kpi json: %s -> %s (size: %ld bytes)\n", filename,
-                               archiveFilename, st.st_size);
-            }
+        if (stat(filename, &st) != 0) {
+            return;
         }
+        uint64_t currentSize = static_cast<uint64_t>(st.st_size);
+        uint64_t threshold = ubsocketPerFileThreshold * 1024ULL * 1024ULL;
+        if (currentSize <= threshold || m_archive_count_ == 0) {
+            return;
+        }
+
+        constexpr mode_t DEFAULT_FILE_PERMISSION = 0440;
+        uint32_t slot = (m_archive_idx_ % m_archive_count_) + 1;
+        ++m_archive_idx_;
+
+        char archiveFilename[ock::ubs::UBSOCKET_TRACE_FILE_PATH_LEN_MAX] = {0};
+        int ret = snprintf(archiveFilename, sizeof(archiveFilename), "%s/ubsocket_kpi_%u.%u.json",
+                           cleanPath.c_str(), pid, slot);
+        if (ret < 0) {
+            UBS_VLOG_ERR("Failed to create archive filename for kpi json\n");
+            return;
+        }
+
+        if (std::rename(filename, archiveFilename) != 0) {
+            UBS_VLOG_ERR("Failed to rotate kpi json to %s\n", archiveFilename);
+            return;
+        }
+
+        if (chmod(archiveFilename, DEFAULT_FILE_PERMISSION) != 0) {
+            UBS_VLOG_ERR("Failed to set readonly for %s\n", archiveFilename);
+            return;
+        }
+
+        UBS_VLOG_DEBUG("Rotated ubsocket kpi json: %s -> %s (size: %ld bytes)\n", filename, archiveFilename,
+                       st.st_size);
     }
 
     void OutputJSON(std::ostringstream &oss)
@@ -347,7 +354,9 @@ private:
     }
 
     uint64_t ubsocketTraceTime;
-    uint64_t ubsocketTraceFileSize;
+    uint64_t ubsocketPerFileThreshold;
+    uint32_t m_archive_count_ = 0;  // 覆盖式轮转槽位数（由 StartStatsCollection 按 UBSOCKET_MONITOR_FILE_SIZE 磁盘总上限推导），= 文件总数 - 1
+    uint32_t m_archive_idx_ = 0;    // 轮转序号，取模得到被覆盖的最旧槽位
     volatile bool m_running;
     std::thread *m_event_loop;
     uint32_t pidVal;

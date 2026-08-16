@@ -126,7 +126,7 @@ When starting `UBSocket`, you can configure environment variables. The following
 | UBSOCKET_MONITOR_ENABLE      | Whether to enable trace statistics      | false, true                                                 | true    | No                               |
 | UBSOCKET_MONITOR_INTERVAL        | Interval for outputting maintenance and test data (unit: s)  | [1, 300]                                                    | 10       | No                              |
 | UBSOCKET_MONITOR_FILE_PATH   | Output path of maintenance and test data. The path length ranges from 1 to 512 bytes. | [1, 512]                                                    | /tmp/ubsocket/log | No                       |
-| UBSOCKET_MONITOR_FILE_SIZE   | Size of the maintenance and test data file (MB)  | [1, 300]                                                   | 10 | No                       |
+| UBSOCKET_MONITOR_FILE_SIZE   | Total disk usage cap for KPI maintenance/test data (MB); at most 2 files (1 active + 1 slot), per-file rotation size = cap / 2; when the active file exceeds the per-file size it is rotated into the single slot and the oldest file is overwritten in rotation | [10, 600] | 40 | No |
 | UBSOCKET_CLI_ENABLE         | Whether to enable the trace CLI function| true, false                                                | false   | No                               |
 | UBSOCKET_SHARE_JFR_ENABLE  | Whether to enable JFR sharing| false, true                                              | true   | No                               |
 | UBSOCKET_USE_BRPC_ZCOPY    | Whether to use the brpc zcopy function| false, true                                               | true   | No                               |
