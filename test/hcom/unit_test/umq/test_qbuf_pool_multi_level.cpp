@@ -72,7 +72,7 @@ uint64_t urpc_get_cpu_hz(void)
     return 1000000000ULL;
 }
 
-/* --- urpc_id_generator stubs (simple bitmap, range [0, 766)) --- */
+/* --- urpc_id_generator stubs (simple bitmap, range [0, QBUF_POOL_EXP_SLOT_TABLE_SIZE)) --- */
 static int stub_id_gen_init(urpc_id_generator_t *gen, unsigned int size)
 {
     gen->private_data = calloc(1, (size + 7) / 8);
@@ -91,7 +91,7 @@ static int stub_id_gen_alloc(urpc_id_generator_t *gen, unsigned int min, uint32_
     if (bm == NULL) {
         return -1;
     }
-    for (uint32_t i = min; i < 766; i++) {
+    for (uint32_t i = min; i < QBUF_POOL_EXP_SLOT_TABLE_SIZE; i++) {
         if (!(bm[i / 8] & (1U << (i % 8)))) {
             bm[i / 8] |= (unsigned char)(1U << (i % 8));
             *id = i;
@@ -104,7 +104,7 @@ static int stub_id_gen_alloc(urpc_id_generator_t *gen, unsigned int min, uint32_
 static void stub_id_gen_free(urpc_id_generator_t *gen, uint32_t id)
 {
     unsigned char *bm = (unsigned char *)gen->private_data;
-    if (bm != NULL && id < 766) {
+    if (bm != NULL && id < QBUF_POOL_EXP_SLOT_TABLE_SIZE) {
         bm[id / 8] &= (unsigned char)~(1U << (id % 8));
     }
 }
@@ -375,7 +375,7 @@ TEST_F(TestQbufPoolMultiLevel, GlobalIdPoolMixedAllocation)
         EXPECT_GT(g_qbuf_pool.exp_pool_with_data[sc].expansion_count, 0u) << "sc=" << sc << " did not expand";
     }
 
-    /* Then: verify all slot ids in g_exp_slot_table are unique and in [0, 766) */
+    /* Then: verify all slot ids in g_exp_slot_table are unique and in [0, TABLE_SIZE) */
     std::vector<uint32_t> usedIds;
     for (uint32_t i = 0; i < QBUF_POOL_EXP_SLOT_TABLE_SIZE; i++) {
         if (g_exp_slot_table[i] != NULL) {
@@ -385,7 +385,7 @@ TEST_F(TestQbufPoolMultiLevel, GlobalIdPoolMixedAllocation)
     }
     /* At least 3 slots allocated (one per sc) */
     EXPECT_GE(usedIds.size(), 3u);
-    /* All mempool_ids map to [257, 1023) */
+    /* All mempool_ids map to [257, 1021) — 1021/1022/1023 reserved for rx/tiny/escape */
     for (uint32_t id : usedIds) {
         EXPECT_GE(id + QBUF_POOL_EXP_SLOT_ID_MIN, QBUF_POOL_EXP_SLOT_ID_MIN);
         EXPECT_LT(id + QBUF_POOL_EXP_SLOT_ID_MIN, QBUF_POOL_EXP_SLOT_ID_MAX);
@@ -2632,7 +2632,7 @@ TEST_F(TestQbufPoolMultiLevel, FreeAllTriggersShrink)
 {
     /* Use generous TLS budget so expansion pool is exercised.
      * expSz=4MB gives 64 blocks/slot (matching batch_count) so ~110 expansion
-     * slots are needed for 10000 bufs -- well under the 766-entry slot table. */
+     * slots are needed for 10000 bufs -- well under the QBUF_POOL_EXP_SLOT_TABLE_SIZE-entry slot table. */
     const uint64_t tlsBudget = 96 * 1024 * 1024; /* 96 MB global TLS cap */
     const uint64_t tlsExpand = 84 * 1024 * 1024; /* 84 MB per-thread cap */
     const uint64_t expSz = 4ULL * 1024 * 1024;   /* 4 MB per expansion (64 sc1 blocks) */
