@@ -293,7 +293,7 @@ TEST_F(TestQbufPoolMultiLevel, MultiLevelSizeClassSelection)
     EXPECT_EQ(select_size_class(2 * 1024), 0u);   /* 2K  -> sc=0 (4K >= 2K)  */
     EXPECT_EQ(select_size_class(4 * 1024), 0u);   /* 4K  -> sc=0 (4K >= 4K)  */
     EXPECT_EQ(select_size_class(50 * 1024), 1u);  /* 50K -> sc=1 (64K >= 50K) */
-    EXPECT_EQ(select_size_class(200 * 1024), 1u); /* 200K > 64K -> sc=count-1=1 (multi-block) */
+    EXPECT_EQ(select_size_class(200 * 1024), UMQ_QBUF_SIZE_CLASS_MAX); /* 200K > 64K -> no single block, fail sentinel */
 
     /* Given: custom config count=7, mult=2 -> [4K,8K,16K,32K,64K,128K,256K] */
     umq_qbuf_pool_uninit();
