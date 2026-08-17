@@ -724,8 +724,15 @@ int AsyncEventPoll::EpollCtlAdd(int fd, struct epoll_event *event)
 
     // brpc 在 Connect 后会监听 EPOLLOUT, 当 EPOLLOUT 发生后触发 KeepWrite. 之后 brpc 会删除对 EPOLLOUT 的关注，
     // 只关注 EPOLLIN. 不再关注 TCP fd 的 EPOLLOUT, 首次触发由 NotifyWritable() 上送.
+    //
+    // 附加 EPOLLRDHUP: 对端 shutdown(SHUT_WR)/close 时内核单独产生该事件，与「数据 EPOLLIN」是两个不同的
+    // 边沿。UB native 模式下 FIN 只有一次 EPOLLIN 边沿；若恰逢 ubs_poll 因 UMQ 队列非空而返回数据、未走到
+    // FIN 探测分支，该边沿即被消耗且不再重触发，server 侧链路永久残留（规模拆链时高概率复现）。
+    // RDHUP 保证对端关闭必定再唤醒一次，由 ubs_poll 入口探测收口。brpc dispatcher 已把
+    // EPOLLERR|EPOLLHUP 当作可读处理，ArrangeWakeUpEvents 对 RAW 事件原样透传，无需其他配合。
     struct epoll_event ev = *event;
     ev.events &= ~EPOLLOUT;
+    ev.events |= EPOLLRDHUP;
     if (UNLIKELY(AddRawSocketEvent(fd, &ev) != 0)) {
         UBS_VLOG_ERR("async_epoll epoll ctl add raw socket: %d failed\n", fd);
         return -1;
@@ -875,8 +882,11 @@ int AsyncEventPoll::EpollCtlMod(int fd, struct epoll_event *event)
     // 在后续通信时，brpc 只会注册 EPOLLIN (绝大多数)。如果 writev 返回 EAGAIN 则 brpc 开始关注
     // `EPOLLIN | EPOLLOUT`. 此时需去除 EPOLLOUT, 令 tcp fd 只监听 EPOLLIN, 否则会因为 tcp fd 可写而持续触发以
     // 下死循环: Write -> EAGAIN -> WaitEpollOut -> Write -> EAGAIN ...
+    // EPOLL_CTL_MOD 会整体覆盖 fd 的关注集，此处同样附加 EPOLLRDHUP（理由见 EpollCtlAdd），
+    // 否则 brpc 首次重新 arm 就会把断链感知能力剥掉。
     struct epoll_event ev = *event;
     ev.events &= ~EPOLLOUT;
+    ev.events |= EPOLLRDHUP;
     if (UNLIKELY(ModRawSocketEvent(fd, &ev) != 0)) {
         UBS_VLOG_ERR("async_epoll EpollCtlMod(socket:%d) failed, not added\n", fd);
         errno = ENOENT;

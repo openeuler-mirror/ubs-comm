@@ -213,6 +213,23 @@ public:
     Result CreateLocalUmq(const umq_eid_t *conn_eid, umq_used_ports_t &used_ports, umq_topo_type_t &topo_type);
     void UnbindAndFlushRemoteUmq(Socket *sock, uint32_t flush_timeout_ms = FLUSH_TIMEOUT_MS);
     void DestroyLocalUmq();
+
+    /* ---- 延迟拆链（由 TxCqePoller::RetireSweep 在 poller 线程驱动） ----
+     * 原路径：brpc 关闭 fd → 最后一个引用释放 → ~UmqSocket → UnInitialize 在 brpc worker 上
+     * 同步 unbind + 忙轮询 drain（对端遗留在途 WR 时最长 UMQ_DESTROY_FLUSH_TIMEOUT_MS）+ destroy。
+     * 规模拆链下数十个这样的关闭即可占满 worker 池，令建链严重变慢。
+     * 现改为：DelSocket 把 socket 挂到 poller 的 retire 列表；poller 每 tick 对其调用
+     * RetireStep() 推进一个有界切片；drain 完成或到达 deadline 后释放最后引用，
+     * 此时 ~UmqSocket 里的 UnInitialize 只剩 destroy（drain 已完成，不再阻塞）。 */
+
+    /* 第一次调用：解绑远端 + 注销 FC 事件；之后每次调用：推进一次有界 TX/RX drain 切片。
+     * @return true = drain 已完成（TX 队列已空或无在途 WR），可释放；false = 仍有在途 WR。 */
+    bool RetireStep() noexcept;
+
+    bool IsRetiring() const noexcept
+    {
+        return retiring_;
+    }
     int AddQbuf(umq_buf_t *qbuf);
     int GetAndPopQbuf(umq_buf_t **buf, uint32_t max_buf_size);
     void FlushRxQueue();
@@ -283,6 +300,9 @@ private:
     uint32_t peer_rpc_timeout_ms_ = 0;  /* design §4.2: learned from peer NegotiateReq */
     // UMQ bind
     bool umq_is_bind_remote_ = false;
+    /* 延迟拆链状态：RetireStep 首次调用后置位；~UmqSocket 据此跳过同步 drain */
+    bool retiring_ = false;
+    bool retire_drained_ = false;
     // UMQ 句柄
     uint64_t umq_handle_ = UMQ_INVALID_HANDLE;
     int fc_event_fd_ = -1;
