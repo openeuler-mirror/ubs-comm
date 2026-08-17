@@ -44,7 +44,7 @@ int Connector::Connect(const SocketPtr &sock, const struct sockaddr *address, so
         }
     }
     if (ret != UBS_OK) {
-        if (IsDegradable(ret)) {
+        if (IsDegradable(ret) && GlobalSetting::UBS_ENABLE_DEGRADE) {
             UBS_VLOG_INFO("Version mismatch, fallback to TCP, fd: %d\n", raw_fd_);
             ret = UBS_OK;
         } else {

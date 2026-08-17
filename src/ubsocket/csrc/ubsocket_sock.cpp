@@ -17,6 +17,31 @@
 #include "include/ubsocket.h"
 
 using namespace ock::ubs;
+
+// ===== Public C API for UB degradation support =====
+
+UBS_API int ubsocket_is_ub_transport(int fd)
+{
+    if (fd < 0 || GlobalSetting::UBS_NATIVE_TCP_MODE || !GlobalSetting::UBS_INITED) {
+        return -1;
+    }
+    SocketPtr sock = ArraySet<Socket>::GetInstance().GetItem(fd);
+    if (sock == nullptr) {
+        return 0; // not in ArraySet → TCP (degraded or plain TCP)
+    }
+    return 1; // in ArraySet → UB transport active
+}
+
+UBS_API int ubsocket_set_degrade_enable(int enable)
+{
+    // Set directly even if UBS_INITED is false, so that brpc can set
+    // the flag before ubsocket_init() runs (GlobalInitialize may be
+    // deferred). LoadEnv will not override this if the env var is
+    // not set.
+    GlobalSetting::UBS_ENABLE_DEGRADE = (enable != 0);
+    return 0;
+}
+
 UBS_API int UB_API_WRAP(socket)(int domain, int type, int protocol)
 {
     if (GlobalSetting::UBS_NATIVE_TCP_MODE) {

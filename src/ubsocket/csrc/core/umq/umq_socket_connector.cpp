@@ -379,12 +379,12 @@ Result UmqConnectorOps::ConnectNegotiate(const UmqSocketPtr &umq_socket)
         uint8_t send_buf[NEGOTIATE_REQ_BUFFER_SIZE];
         int buf_len = 0;
         if (BuildNegotiateReqBuffer(send_buf, umq_socket, buf_len) != UBS_OK) {
-            return UBS_ERROR;
+            return UBS_ERROR | UBS_DEGRADABLE_MASK;
         }
         if (SocketConnHelper::SendSocketData(raw_fd_, send_buf, buf_len, CONTROL_PLANE_TIMEOUT_MS) != buf_len) {
             UBS_VLOG_ERR("Failed to send negotiate request, Peer IP:%s, fd: %d\n", umq_conn_info_.peer_ip,
                          raw_fd_);
-            return UBS_ERROR;
+            return UBS_ERROR | UBS_DEGRADABLE_MASK;
         }
     }
     // TFO模式: SYN包携带send_buf内容(见ConnectViaTfo，需同步改造)
@@ -395,7 +395,7 @@ Result UmqConnectorOps::ConnectNegotiate(const UmqSocketPtr &umq_socket)
                                          CONTROL_PLANE_TIMEOUT_MS) != sizeof(negotiated_version)) {
         UBS_VLOG_ERR("Failed to receive negotiated version in connect, Peer IP:%s, fd: %d\n",
                      umq_conn_info_.peer_ip, raw_fd_);
-        return UBS_ERROR;
+        return UBS_ERROR | UBS_DEGRADABLE_MASK;
     }
 
     // 校验协商结果：Major必须一致
@@ -420,12 +420,12 @@ Result UmqConnectorOps::ConnectNegotiate(const UmqSocketPtr &umq_socket)
     if (SocketConnHelper::RecvLengthPrefixed(raw_fd_, &rsp, sizeof(rsp), CONTROL_PLANE_TIMEOUT_MS) < 0) {
         UBS_VLOG_ERR("Failed to receive negotiate response in connect,Peer IP:%s, fd: %d\n",
                      umq_conn_info_.peer_ip, raw_fd_);
-        return UBS_ERROR;
+        return UBS_ERROR | UBS_DEGRADABLE_MASK;
     }
     if (rsp.ret_code != 0) {
         UBS_VLOG_ERR("Failed to negotiate in connect, peer ret %d, Peer IP:%s, fd: %d\n", rsp.ret_code,
                      umq_conn_info_.peer_ip, raw_fd_);
-        return UBS_ERROR;
+        return UBS_ERROR | UBS_DEGRADABLE_MASK;
     }
 
     // UB 传输模式优先级协商，值越小优先级越高。例如当服务端为 RM_TP 而客户端是 RC_TP 会协商至 RC_TP.
