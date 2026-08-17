@@ -82,6 +82,33 @@ void *ubsocket_iobuf_allocate(size_t size, const ubs_iobuf_alloc_option_t *optio
 
 void ubsocket_iobuf_deallocate(void *addr);
 
+/**
+ * @brief Check whether a fd is using UB native transport.
+ *
+ * After connect/accept, ubscomm may degrade a connection to TCP
+ * (fd removed from ArraySet). This function provides a direct query
+ * for the upper layer (e.g. brpc) to detect degradation.
+ *
+ * @param fd          [in] file descriptor to check
+ * @return 1 if fd is UB transport (in ArraySet)
+ *         0 if fd is TCP (not in ArraySet, degraded or plain TCP)
+ *         -1 on error (UBS_NATIVE_TCP_MODE or not initialized)
+ */
+int ubsocket_is_ub_transport(int fd);
+
+/**
+ * @brief Enable or disable UB-to-TCP degradation at runtime.
+ *
+ * Sets GlobalSetting::UBS_ENABLE_DEGRADE directly, avoiding the need
+ * to call setenv("UBSOCKET_DEGRADE_ENABLE") before ubsocket_init().
+ * When degradation is disabled, ubscomm will not degrade connections
+ * to TCP during connect/accept negotiation — failures are hard errors.
+ *
+ * @param enable      [in] 1 to enable degradation, 0 to disable
+ * @return 0 on success, -1 if ubsocket not initialized
+ */
+int ubsocket_set_degrade_enable(int enable);
+
 #ifdef __cplusplus
 }
 #endif
