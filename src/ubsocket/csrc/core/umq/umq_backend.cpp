@@ -71,7 +71,6 @@ Result UmqBackend::Init() noexcept
     umq_config.trans_info[0].trans_mode = UmqSetting::UMQ_TRANS_MODE;
     umq_config.buf_pool_cfg.rx_block_count = UBS_RX_PORT_NUM * GlobalSetting::UBS_RX_DEPTH;
     umq_config.buf_pool_cfg.umq_buf_pool_max_size = UmqSetting::UMQ_MEM_POOL_MAX_SIZE_MB * IO_SIZE_MB;
-    umq_config.buf_pool_cfg.tls_qbuf_pool_depth = UmqSetting::UMQ_BUF_POOL_DEPTH;
     umq_config.buf_pool_cfg.per_sc_block_counts[0] = UmqSetting::UMQ_SMALL_BUF_POOL_DEPTH + UmqSetting::UMQ_SMALL_GLOBAL_POOL_DEPTH;
     umq_config.buf_pool_cfg.per_sc_tls_qbuf_pool_depth[0] = UmqSetting::UMQ_SMALL_BUF_POOL_DEPTH;
     umq_config.buf_pool_cfg.per_sc_block_counts[1] = UmqSetting::UMQ_MIDDLE_BUF_POOL_DEPTH + UmqSetting::UMQ_MIDDLE_GLOBAL_POOL_DEPTH;

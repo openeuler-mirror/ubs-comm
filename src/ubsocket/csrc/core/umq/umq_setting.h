@@ -51,7 +51,6 @@ public:
     static uint16_t UMQ_FC_MAX_CREDIT;
     static uint16_t UMQ_FC_MIN_CREDIT;
     static uint64_t UMQ_MEM_POOL_MAX_SIZE_MB;
-    static uint64_t UMQ_BUF_POOL_DEPTH;
     static bool UMQ_TINY_POOL_ENABLE;
     static umq_tiny_buf_block_size_t UMQ_TINY_POOL_BLOCK_SIZE;
     static uint32_t UMQ_TINY_POOL_BLOCK_COUNT;

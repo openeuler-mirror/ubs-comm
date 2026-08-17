@@ -24,8 +24,6 @@ namespace umq {
 #define ENV_UMQ_MIN_RESERVED_CREDIT "UBSOCKET_MIN_RESERVED_CREDIT"
 #define ENV_UMQ_BLOCK_TYPE "UBSOCKET_BLOCK_TYPE"
 #define ENV_UMQ_MEM_POOL_MAX_SIZE "UBSOCKET_POOL_MAX_SIZE"
-#define ENV_UMQ_BUF_POOL_DEPTH "UBSOCKET_BUF_POOL_DEPTH"
-#define ENV_UMQ_UBF_POOL_DEPTH "UBSOCKET_BUF_POOL_DEPTH"
 #define ENV_UMQ_TINY_POOL_ENABLE "UBSOCKET_UMQ_TINY_POOL_ENABLE"
 #define ENV_UMQ_TINY_POOL_BLOCK_SIZE "UBSOCKET_UMQ_TINY_POOL_BLOCK_SIZE"
 #define ENV_UMQ_TINY_POOL_BLOCK_COUNT "UBSOCKET_UMQ_TINY_POOL_BLOCK_COUNT"
@@ -65,7 +63,6 @@ uint16_t UmqSetting::UMQ_FC_DEFAULT_CREDIT = 16L;
 uint16_t UmqSetting::UMQ_FC_MAX_CREDIT = 256L;
 uint16_t UmqSetting::UMQ_FC_MIN_CREDIT = 2;
 uint64_t UmqSetting::UMQ_MEM_POOL_MAX_SIZE_MB = 2048;
-uint64_t UmqSetting::UMQ_BUF_POOL_DEPTH = 1536;
 bool UmqSetting::UMQ_TINY_POOL_ENABLE = true;
 umq_tiny_buf_block_size_t UmqSetting::UMQ_TINY_POOL_BLOCK_SIZE = TINY_BLOCK_SIZE_1K;
 uint32_t UmqSetting::UMQ_TINY_POOL_BLOCK_COUNT = 8192;
@@ -110,8 +107,6 @@ void UmqSetting::AddRules() noexcept
                                 {ENV_UMQ_TLS_TINY_POOL_DEPTH, false, 0, 131072},
                                 {ENV_UMQ_TLS_EXPAND_TINY_POOL_DEPTH, false, 0, std::numeric_limits<int64_t>::max()},
                                 {ENV_UMQ_O3_TIMEOUT_MS, false, 2, std::numeric_limits<int64_t>::max()},
-                                {ENV_UMQ_UBF_POOL_DEPTH, false, 1, std::numeric_limits<int64_t>::max()},
-                                {ENV_UMQ_BUF_POOL_DEPTH, false, 1, 15360},
                                 {ENV_UMQ_SMALL_BUF_POOL_DEPTH, false, 1, 15360},
                                 {ENV_UMQ_SMALL_GLOBAL_POOL_DEPTH, false, 0, 15360},
                                 {ENV_UMQ_MIDDLE_BUF_POOL_DEPTH, false, 1, 15360},
@@ -195,10 +190,6 @@ Result UmqSetting::LoadEnv() noexcept
 
     if (GS::GetEnvAndValidate(ENV_UMQ_TINY_POOL_BLOCK_COUNT, int64EnvValue)) {
         UMQ_TINY_POOL_BLOCK_COUNT = static_cast<uint32_t>(int64EnvValue);
-    }
-
-    if (GS::GetEnvAndValidate(ENV_UMQ_BUF_POOL_DEPTH, int64EnvValue)) {
-        UMQ_BUF_POOL_DEPTH = static_cast<uint64_t>(int64EnvValue);
     }
 
     if (GS::GetEnvAndValidate(ENV_UMQ_TLS_TINY_POOL_DEPTH, int64EnvValue)) {
