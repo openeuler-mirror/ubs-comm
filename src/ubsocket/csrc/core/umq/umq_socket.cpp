@@ -11,8 +11,9 @@
 #include <chrono>
 #include <iostream>
 
-#include "core/ubsocket_tx_cqe_poller.h"
+#include "common/ubsocket_link_trace.h"
 #include "core/ubsocket_bigdata.h"
+#include "core/ubsocket_tx_cqe_poller.h"
 #include "profiling/statistics/statistics.h"
 #include "umq_conn_helper.h"
 #include "umq_dfx_api.h"
@@ -20,7 +21,6 @@
 #include "umq_errno_converter.h"
 #include "umq_share_jfr_epoll_runner_ops.h"
 #include "umq_socket.h"
-#include "common/ubsocket_link_trace.h"
 #include "umq_socket_acceptor.h"
 #include "umq_socket_connector.h"
 #include "umq_tp_tx_epoll_runner_ops.h"
@@ -171,7 +171,7 @@ Result UmqSocket::CreateLocalUmq(const umq_eid_t *conn_eid, umq_used_ports_t &us
         // TODO: 待补充指定 ip 情况
         UBS_VLOG_ERR("Unsupported to set umq ip address\n");
         errno = ENOTSUP;
-        return UBS_SET_DEV_INFO | UBS_DEGRADABLE_MASK;  // 让上层走降级
+        return UBS_SET_DEV_INFO | UBS_DEGRADABLE_MASK; // 让上层走降级
 #ifdef ENABLED
         if (context->IsDevIpv6()) {
             queue_cfg.dev_info.assign_mode = UMQ_DEV_ASSIGN_MODE_IPV6;
@@ -228,8 +228,8 @@ Result UmqSocket::CreateLocalUmq(const umq_eid_t *conn_eid, umq_used_ports_t &us
     }
     Result fcRet = RegisterFcTxEvent();
     if (fcRet != UBS_OK) {
-        UBS_VLOG_ERR("RegisterFcTxEvent() failed, ret: %llu, fd: %d\n",
-                     static_cast<unsigned long long>(fcRet), raw_socket_);
+        UBS_VLOG_ERR("RegisterFcTxEvent() failed, ret: %llu, fd: %d\n", static_cast<unsigned long long>(fcRet),
+                     raw_socket_);
         return UBS_ERROR | UBS_DEGRADABLE_MASK;
     }
     // 防御 rxQueue 指针覆盖泄露(泄漏点 D):DoUbConnectRetry 二次 CreateLocalUmq 时,
@@ -428,8 +428,7 @@ void UmqSocket::DestroyLocalUmq()
             if (ret == UMQ_SUCCESS) {
                 break;
             }
-            UBS_VLOG_ERR("umq_destroy() retry %d/%d failed, local umq: %llu, ret: %d\n",
-                         i + 1, UMQ_DESTROY_MAX_RETRIES,
+            UBS_VLOG_ERR("umq_destroy() retry %d/%d failed, local umq: %llu, ret: %d\n", i + 1, UMQ_DESTROY_MAX_RETRIES,
                          static_cast<unsigned long long>(umq_handle_), ret);
             if (i < UMQ_DESTROY_MAX_RETRIES - 1) {
                 usleep(UMQ_DESTROY_RETRY_INTERVAL_US);
@@ -438,8 +437,7 @@ void UmqSocket::DestroyLocalUmq()
         if (ret != UMQ_SUCCESS) {
             UBS_VLOG_ERR("umq_destroy() failed after %d retries, local umq: %llu, ret: %d, "
                          "URMA resources will leak\n",
-                         UMQ_DESTROY_MAX_RETRIES,
-                         static_cast<unsigned long long>(umq_handle_), ret);
+                         UMQ_DESTROY_MAX_RETRIES, static_cast<unsigned long long>(umq_handle_), ret);
         }
         /**
          * (1) 暂时无需 DeleteSubUmq(): umq_handle_ 会在此处释放, share_umq_handle_ 无需在此处删除,
@@ -540,6 +538,87 @@ int UmqSocket::GetTxFd()
     }
     return tx_interrupt_fd;
 }
+
+void UmqSocket::OnRnrEnter() noexcept
+{
+    rnr_enter_cnt_.fetch_add(1, std::memory_order_relaxed);
+    rnr_block_start_ns_.store(ubsocket_get_timeNs(), std::memory_order_relaxed);
+}
+
+void UmqSocket::OnRnrRecover() noexcept
+{
+    rnr_recover_cnt_.fetch_add(1, std::memory_order_relaxed);
+    const uint64_t start_ns = rnr_block_start_ns_.load(std::memory_order_relaxed);
+    if (start_ns == 0) {
+        return;
+    }
+    const uint64_t now_ns = ubsocket_get_timeNs();
+    const uint64_t latency_us = (now_ns > start_ns) ? (now_ns - start_ns) / 1000 : 0;
+
+    rnr_latency_sum_us_.fetch_add(latency_us, std::memory_order_relaxed);
+    uint64_t min_us = rnr_latency_min_us_.load(std::memory_order_relaxed);
+    while ((min_us == 0 || latency_us < min_us) &&
+           !rnr_latency_min_us_.compare_exchange_weak(min_us, latency_us, std::memory_order_relaxed)) {}
+    uint64_t max_us = rnr_latency_max_us_.load(std::memory_order_relaxed);
+    while (latency_us > max_us &&
+           !rnr_latency_max_us_.compare_exchange_weak(max_us, latency_us, std::memory_order_relaxed)) {}
+    const uint64_t sample_cnt = rnr_latency_cnt_.fetch_add(1, std::memory_order_relaxed) + 1;
+    if (sample_cnt >= UMQ_RNR_LATENCY_PRINT_CNT) {
+        const uint64_t sum_us = rnr_latency_sum_us_.load(std::memory_order_relaxed);
+        UBS_VLOG_WARN("RNR latency stats, socket fd: %d, enter: %llu, recover: %llu, timeout: %llu, "
+                      "samples: %llu, avg_us: %llu, min_us: %llu, max_us: %llu\n",
+                      raw_socket_, static_cast<unsigned long long>(rnr_enter_cnt_.load(std::memory_order_relaxed)),
+                      static_cast<unsigned long long>(rnr_recover_cnt_.load(std::memory_order_relaxed)),
+                      static_cast<unsigned long long>(rnr_timeout_cnt_.load(std::memory_order_relaxed)),
+                      static_cast<unsigned long long>(sample_cnt), static_cast<unsigned long long>(sum_us / sample_cnt),
+                      static_cast<unsigned long long>(rnr_latency_min_us_.load(std::memory_order_relaxed)),
+                      static_cast<unsigned long long>(rnr_latency_max_us_.load(std::memory_order_relaxed)));
+        rnr_latency_sum_us_.store(0, std::memory_order_relaxed);
+        rnr_latency_cnt_.store(0, std::memory_order_relaxed);
+        rnr_latency_min_us_.store(0, std::memory_order_relaxed);
+        rnr_latency_max_us_.store(0, std::memory_order_relaxed);
+        rnr_block_start_ns_.store(0, std::memory_order_relaxed);
+    }
+}
+
+void UmqSocket::OnRnrTimeout() noexcept
+{
+    rnr_timeout_cnt_.fetch_add(1, std::memory_order_relaxed);
+}
+
+bool UmqSocket::IsRnrBlockFatal() const noexcept
+{
+    if (!IsRnrBlocked()) {
+        return false;
+    }
+    const uint32_t timeout_ms = GlobalSetting::UBS_RNR_FATAL_TIMEOUT_MS;
+    if (timeout_ms == 0) {
+        return false;
+    }
+    /* 时间戳 rnr_block_start_ns_ 仅在 first_entry 由 OnRnrEnter 设置，反复通知
+     * 不刷新——保证持续反压期间 elapsed 只增不减，最终触发超时。 */
+    const uint64_t start_ns = rnr_block_start_ns_.load(std::memory_order_relaxed);
+    if (start_ns == 0) {
+        return false;
+    }
+    const uint64_t now_ns = ubsocket_get_timeNs();
+    const uint64_t elapsed_ms = (now_ns > start_ns) ? (now_ns - start_ns) / 1000000 : 0;
+    return elapsed_ms >= timeout_ms;
+}
+
+bool UmqSocket::TryRnrBlockFatal() noexcept
+{
+    if (!IsRnrBlockFatal()) {
+        return false;
+    }
+    bool expected = true;
+    if (!rnr_blocked_.compare_exchange_strong(expected, false, std::memory_order_acq_rel, std::memory_order_relaxed)) {
+        return false;
+    }
+    OnRnrTimeout();
+    return true;
+}
+
 int UmqSocket::AddQbuf(umq_buf_t *qbuf)
 {
     if (rxQueue == nullptr) {
@@ -580,7 +659,8 @@ int UmqSocket::GetAndPopQbuf(umq_buf_t **buf, uint32_t max_buf_size)
         return dequeued_count;
     }
     UBS_VLOG_ERR("GetAndPopQbuf failed, fd: %d, ret: %d\n", raw_socket_, static_cast<int>(ret));
-    errno = std::abs(static_cast<int>(ret));;
+    errno = std::abs(static_cast<int>(ret));
+    ;
     return UBS_ERROR;
 }
 
@@ -781,7 +861,8 @@ uint64_t UmqSocket::RegisterFcTxEvent()
         return UBS_ERROR;
     }
 
-    struct epoll_event umq_tx_event {};
+    struct epoll_event umq_tx_event {
+    };
     umq_tx_event.events = EPOLLIN | EPOLLET;
     umq_tx_event.data.u64 = reinterpret_cast<uintptr_t>(tx_epoll_event);
 
