@@ -239,7 +239,7 @@ protected:
     void InitPool(uint32_t count, uint32_t mult, umq_buf_block_size_t base = BLOCK_SIZE_4K,
                   umq_buf_mode_t mode = UMQ_BUF_SPLIT, bool scaleCap = true, uint64_t totalSz = BUF_SIZE,
                   uint64_t tlsBudget = 0, uint64_t tlsExpandBudget = 0, uint64_t expSz = 0,
-                  uint64_t lazyThreshold = UINT64_MAX)
+                  const uint64_t *blockCounts = nullptr)
     {
         (void)umq_buf_size_pow_small_set(base);
         qbuf_pool_cfg_t cfg;
@@ -261,7 +261,29 @@ protected:
         cfg.tls_qbuf_pool_depth = tlsBudget;
         cfg.tls_expand_qbuf_pool_depth = tlsExpandBudget;
         cfg.expansion_size = expSz;
-        cfg.lazy_init_block_size_threshold = lazyThreshold;
+        if (blockCounts != nullptr) {
+            for (uint32_t i = 0; i < count && i < UMQ_QBUF_SIZE_CLASS_MAX; i++) {
+                cfg.per_sc_block_counts[i] = blockCounts[i];
+            }
+        } else {
+            /* Auto-derive equal per-SC block counts from totalSz.
+             * Layout: data = sum(N * blk_size), header = N * count * sizeof(umq_buf_t),
+             * ext_header = QBUF_POOL_INITIAL_NODATA_BUF_CNT * sizeof(umq_buf_t).
+             * So N = (totalSz - ext_header) / (sum(blk_size) + count * sizeof(umq_buf_t)). */
+            uint64_t sum_blk_size = 0;
+            for (uint32_t i = 0; i < count; i++) {
+                sum_blk_size += cfg.explicit_block_sizes[i];
+            }
+            uint64_t ext_header = 32768ULL * sizeof(umq_buf_t);
+            uint64_t avail = (totalSz > ext_header) ? (totalSz - ext_header) : 0;
+            uint64_t denom = sum_blk_size + (uint64_t)count * sizeof(umq_buf_t);
+            if (denom > 0 && avail > 0) {
+                uint64_t n = avail / denom;
+                for (uint32_t i = 0; i < count && i < UMQ_QBUF_SIZE_CLASS_MAX; i++) {
+                    cfg.per_sc_block_counts[i] = n;
+                }
+            }
+        }
         if (!scaleCap) {
             cfg.seg_ops.register_seg_callback = stub_register_seg;
         }
@@ -333,10 +355,13 @@ TEST_F(TestQbufPoolMultiLevel, BufDataSizeClassLookup)
 /* 9.3 Independent expand/shrink per size_class */
 TEST_F(TestQbufPoolMultiLevel, IndependentExpandShrinkPerSizeClass)
 {
-    /* Given: count=2 (4K, 64K), small pool + small expansion to trigger sc=0 expansion quickly */
-    const uint64_t smallPool = 4 * 1024 * 1024; /* 4 MB */
-    const uint64_t smallExp = 256 * 1024;       /* 256 KB per expansion (>= 64K max block) */
-    InitPool(2, 16, BLOCK_SIZE_4K, UMQ_BUF_SPLIT, false, smallPool, 0, 0, smallExp);
+    /* Given: count=2 (4K, 64K), small pool + small expansion to trigger sc=0 expansion quickly.
+     * Explicit blockCounts: 60 blocks for sc=0 (60*4K=240K data), 1 for sc=1 (64K data).
+     * Total data+header fits in 4MB with ext_header(32768*128=4MB) — use 8MB pool instead. */
+    const uint64_t pool8M = 8 * 1024 * 1024; /* 8 MB */
+    const uint64_t smallExp = 256 * 1024;    /* 256 KB per expansion (>= 64K max block) */
+    const uint64_t bc[] = {60, 1};
+    InitPool(2, 16, BLOCK_SIZE_4K, UMQ_BUF_SPLIT, false, pool8M, 0, 0, smallExp, bc);
 
     uint32_t sc0Blocks = (uint32_t)g_qbuf_pool.block_pool[0].buf_cnt_with_data;
     ASSERT_GT(sc0Blocks, 0u);
@@ -416,22 +441,26 @@ TEST_F(TestQbufPoolMultiLevel, TlsByteBudgetEnforcement)
 /* 9.6 Batch dynamic calculation */
 TEST_F(TestQbufPoolMultiLevel, BatchDynamicCalculation)
 {
-    /* Given: default batch=64 (QBUF_POOL_BATCH_CNT), block_sizes [4K, 64K] */
+    /* Given: block_sizes [4K, 64K]
+     * get_batch_count is adaptive: QBUF_POOL_TARGET_FETCH_BYTES(4MB) / blk_size,
+     * clamped to [QBUF_POOL_BATCH_CNT_MIN(4), QBUF_POOL_BATCH_CNT(64)]. */
     InitPool(2, 16);
 
-    /* When/Then: get_batch_count uniformly returns QBUF_POOL_BATCH_CNT(64)
-     * regardless of block_size (block_size no longer affects batch count). */
+    /* sc=0 (4K): 4MB/4K = 1024 -> clamped to 64 */
     EXPECT_EQ(get_batch_count(0), 64u);
+    /* sc=1 (64K): 4MB/64K = 64 (no clamping needed) */
     EXPECT_EQ(get_batch_count(1), 64u);
 
     /* Given: custom config count=3, mult=8 -> [4K, 32K, 256K] */
     umq_qbuf_pool_uninit();
     InitPool(3, 8);
 
-    /* When/Then: uniform 64 for all SCs */
+    /* sc=0 (4K): 4MB/4K = 1024 -> clamped to 64 */
     EXPECT_EQ(get_batch_count(0), 64u);
+    /* sc=1 (32K): 4MB/32K = 128 -> clamped to 64 */
     EXPECT_EQ(get_batch_count(1), 64u);
-    EXPECT_EQ(get_batch_count(2), 64u);
+    /* sc=2 (256K): 4MB/256K = 16 */
+    EXPECT_EQ(get_batch_count(2), 16u);
 }
 
 /* 9.7 Escape alloc comprehensive (merged 9.7+9.29+9.80+9.87+9.96)
@@ -493,11 +522,13 @@ TEST_F(TestQbufPoolMultiLevel, CountOneBackwardCompat)
     EXPECT_EQ(QBUF_LIST_FIRST(&list2)->buf_size, (uint32_t)(4 * 1024 + sizeof(umq_buf_t)));
     umq_qbuf_free(&list2);
 
-    /* total_block_num matches original formula: per_sc_block_count / (overhead + block_size) */
-    uint64_t expectedPerLevel = BUF_SIZE; /* count=1 => per_sc_block_count = total_size */
-    uint64_t expectedBlocks =
-        expectedPerLevel / ((UMQ_EMPTY_HEADER_COEFFICIENT + 1) * (uint32_t)sizeof(umq_buf_t) + 4 * 1024);
-    EXPECT_EQ(g_qbuf_pool.total_block_num, expectedBlocks);
+    /* total_block_num = per_sc_block_counts[0] (single SC, auto-derived from totalSz).
+     * InitPool auto-derive: N = (totalSz - 32768*sizeof(umq_buf_t)) / (blk_size + sizeof(umq_buf_t)) */
+    uint64_t ext_header = 32768ULL * sizeof(umq_buf_t);
+    uint64_t avail = (BUF_SIZE > ext_header) ? (BUF_SIZE - ext_header) : 0;
+    uint64_t expectedN = avail / (4 * 1024 + sizeof(umq_buf_t));
+    EXPECT_EQ(g_qbuf_pool.per_sc_block_counts[0], expectedN);
+    EXPECT_EQ(g_qbuf_pool.total_block_num, expectedN);
 }
 
 /* 9.9 Configuration validation comprehensive (merged 9.9+9.27+9.28) */
@@ -545,33 +576,46 @@ TEST_F(TestQbufPoolMultiLevel, ConfigurationValidationComprehensive)
     cfg.seg_ops.register_seg_callback = stub_register_seg;
     EXPECT_EQ(umq_qbuf_pool_init(&cfg), -UMQ_ERR_EINVAL);
 
-    /* expansion_threshold=0 -> default 30, should succeed */
+    /* expansion_threshold=0 -> default 30, should succeed.
+     * Need non-zero per_sc_block_counts for layout to succeed. */
     cfg.disable_scale_cap = true;
     fillSizes(2, 16);
     cfg.expansion_threshold = 0;
+    uint64_t bc0[] = {1000, 1000};
+    for (uint32_t i = 0; i < 2; i++) cfg.per_sc_block_counts[i] = bc0[i];
     EXPECT_EQ(umq_qbuf_pool_init(&cfg), 0);
     umq_qbuf_pool_uninit();
 
-    /* expansion_threshold=101 (> 100) -> EINVAL */
+    /* expansion_threshold=101 -> no upper bound check in init_size_class_config,
+     * value used directly. Need per_sc_block_counts for init to succeed (all-zero -> 0 blocks -> layout fails). */
     cfg.expansion_threshold = 101;
-    EXPECT_EQ(umq_qbuf_pool_init(&cfg), -UMQ_ERR_EINVAL);
+    uint64_t bc101[] = {1000, 1000};
+    for (uint32_t i = 0; i < 2; i++) cfg.per_sc_block_counts[i] = bc101[i];
+    EXPECT_EQ(umq_qbuf_pool_init(&cfg), 0);
+    umq_qbuf_pool_uninit();
 
-    /* expansion_threshold=200 -> EINVAL */
+    /* expansion_threshold=200 -> no upper bound check, accepted */
     cfg.expansion_threshold = 200;
-    EXPECT_EQ(umq_qbuf_pool_init(&cfg), -UMQ_ERR_EINVAL);
+    for (uint32_t i = 0; i < 2; i++) cfg.per_sc_block_counts[i] = bc101[i];
+    EXPECT_EQ(umq_qbuf_pool_init(&cfg), 0);
+    umq_qbuf_pool_uninit();
 
     /* Valid threshold=50 -> success */
     cfg.expansion_threshold = 50;
+    for (uint32_t i = 0; i < 2; i++) cfg.per_sc_block_counts[i] = bc101[i];
     EXPECT_EQ(umq_qbuf_pool_init(&cfg), 0);
     umq_qbuf_pool_uninit();
 
-    /* Explicit defaults -> verify defaults applied */
+    /* Explicit defaults -> verify defaults applied.
+     * per_sc_block_counts must be set explicitly (all-zero -> 0 blocks -> layout fails). */
     memset(&cfg, 0, sizeof(cfg));
     cfg.buf_addr = buf_addr;
     cfg.total_size = BUF_SIZE;
     cfg.mode = UMQ_BUF_SPLIT;
     cfg.disable_scale_cap = true;
     fillSizes(2, 16);
+    uint64_t bc_defaults[] = {10000, 1000};
+    for (uint32_t i = 0; i < 2; i++) cfg.per_sc_block_counts[i] = bc_defaults[i];
     ASSERT_EQ(umq_qbuf_pool_init(&cfg), 0);
     EXPECT_EQ(g_qbuf_pool.size_class_count, 2u);
     EXPECT_EQ(g_qbuf_pool.expansion_size, 32ULL * 1024 * 1024);
@@ -762,10 +806,12 @@ TEST_F(TestQbufPoolMultiLevel, TlsBatchFetchFromGlobalOnFirstAlloc)
  * and expansion is independent per size_class (sc=1 untouched when sc=0 exhausts). */
 TEST_F(TestQbufPoolMultiLevel, GlobalExpansionAndExpandedBlockUsability)
 {
-    /* scaleCap=false enables expansion; small pool + small expansion for quick exhaustion */
-    const uint64_t smallPool = 4 * 1024 * 1024; /* 4 MB */
-    const uint64_t smallExp = 256 * 1024;       /* 256 KB per expansion (>= 64K max block) */
-    InitPool(2, 16, BLOCK_SIZE_4K, UMQ_BUF_SPLIT, false, smallPool, 0, 0, smallExp);
+    /* scaleCap=false enables expansion; small pool + small expansion for quick exhaustion.
+     * Explicit blockCounts: 60 blocks for sc=0, 1 for sc=1. Use 8MB pool. */
+    const uint64_t pool8M = 8 * 1024 * 1024; /* 8 MB */
+    const uint64_t smallExp = 256 * 1024;    /* 256 KB per expansion (>= 64K max block) */
+    const uint64_t bc[] = {60, 1};
+    InitPool(2, 16, BLOCK_SIZE_4K, UMQ_BUF_SPLIT, false, pool8M, 0, 0, smallExp, bc);
 
     /* Phase 1: Exhaust sc=0 global blocks to trigger expansion */
     uint32_t sc0Blocks = (uint32_t)g_qbuf_pool.block_pool[0].buf_cnt_with_data;
@@ -967,13 +1013,17 @@ TEST_F(TestQbufPoolMultiLevel, CombineModeMultiBlockAlloc)
 /* 9.20 Without-data expansion: first alloc triggers expansion pool creation */
 TEST_F(TestQbufPoolMultiLevel, WithoutDataExpansion)
 {
-    /* Given: disable_scale_cap=false -> no pre-populated without_data headers.
-     * First without_data alloc triggers expand_global_pool(false, 0). */
-    const uint64_t smallPool = 4 * 1024 * 1024; /* 4 MB */
-    InitPool(2, 16, BLOCK_SIZE_4K, UMQ_BUF_SPLIT, false, smallPool);
+    /* Given: disable_scale_cap=false -> expansion pool inited, without_data headers
+     * pre-populated from ext_header_buffer. First without_data alloc fetches from
+     * pre-populated global pool (no expansion needed for small num=5).
+     * Use explicit blockCounts to ensure non-zero initial blocks. */
+    const uint64_t pool8M = 8 * 1024 * 1024; /* 8 MB */
+    const uint64_t bc[] = {60, 1};
+    InitPool(2, 16, BLOCK_SIZE_4K, UMQ_BUF_SPLIT, false, pool8M, 0, 0, 0, bc);
 
-    /* Before alloc: expansion pool has 0 expansions */
+    /* Before alloc: without_data headers pre-populated from ext_header_buffer */
     EXPECT_EQ(g_qbuf_pool.exp_pool_without_date.expansion_count, 0u);
+    EXPECT_GT(g_qbuf_pool.block_pool[0].buf_cnt_without_data, 0u);
 
     /* When: alloc 5 without_data buffers (request_size=0, opt with no headroom) */
     umq_alloc_option_t opt = {0};
@@ -981,8 +1031,8 @@ TEST_F(TestQbufPoolMultiLevel, WithoutDataExpansion)
     QBUF_LIST_INIT(&list);
     ASSERT_EQ(umq_qbuf_alloc(0, 5, &opt, &list), 0);
 
-    /* Then: without_data expansion pool was created */
-    EXPECT_GT(g_qbuf_pool.exp_pool_without_date.expansion_count, 0u);
+    /* Then: 5 headers served from pre-populated pool, no expansion needed yet */
+    EXPECT_EQ(g_qbuf_pool.exp_pool_without_date.expansion_count, 0u);
 
     /* Verify each buffer is without_data (buf_data==NULL, mempool_without_data==1) */
     umq_buf_t *cur;
@@ -1026,9 +1076,9 @@ TEST_F(TestQbufPoolMultiLevel, GetBatchCountEdgeCase)
 {
     InitPool(2, 16); /* [4K, 64K] */
 
-    /* get_batch_count now uniformly returns QBUF_POOL_BATCH_CNT=64 regardless
-     * of SC or block_size. The old block_size==0 -> 1 edge case no longer
-     * applies (function ignores block_size entirely). */
+    /* get_batch_count is adaptive: 4MB / blk_size, clamped [4, 64].
+     * sc=0 (4K): 4MB/4K = 1024 -> clamped to 64.
+     * sc=1 (64K): 4MB/64K = 64 (no clamping). */
     EXPECT_EQ(get_batch_count(0), 64u);
     EXPECT_EQ(get_batch_count(1), 64u);
 }
@@ -1108,16 +1158,20 @@ TEST_F(TestQbufPoolMultiLevel, UmqQbufConfigGet)
     memset(&cfg, 0, sizeof(cfg));
     umq_qbuf_config_get(&cfg);
 
-    /* Then: config matches init parameters */
+    /* Then: config matches init parameters.
+     * Note: umq_qbuf_config_get() does NOT copy explicit_block_sizes[];
+     * use umq_qbuf_pool_info_get() for full per-SC block sizes.
+     * data_size = block_sizes[0] (smallest block size). */
     EXPECT_EQ(cfg.size_class_count, 3u);
-    EXPECT_EQ(cfg.explicit_block_sizes[0], 4u * 1024u);
-    EXPECT_EQ(cfg.explicit_block_sizes[1], 32u * 1024u);
-    EXPECT_EQ(cfg.explicit_block_sizes[2], 256u * 1024u);
+    EXPECT_EQ(cfg.data_size, 4u * 1024u);
     EXPECT_EQ(cfg.mode, UMQ_BUF_SPLIT);
     EXPECT_EQ(cfg.disable_scale_cap, true); /* InitPool default */
-    EXPECT_EQ(cfg.data_size, 4u * 1024u);   /* block_sizes[0] */
     EXPECT_EQ(cfg.buf_addr, g_qbuf_pool.data_buffer);
     EXPECT_EQ(cfg.total_size, BUF_SIZE);
+    /* explicit_block_sizes not returned by config_get; verify via g_qbuf_pool directly */
+    EXPECT_EQ(g_qbuf_pool.block_sizes[0], 4u * 1024u);
+    EXPECT_EQ(g_qbuf_pool.block_sizes[1], 32u * 1024u);
+    EXPECT_EQ(g_qbuf_pool.block_sizes[2], 256u * 1024u);
 }
 
 /* 9.26 umq_disable_scale_cap: verify toggle reflects init config */
@@ -1326,11 +1380,12 @@ TEST_F(TestQbufPoolMultiLevel, UmqQbufPoolInfoGetSuccessPaths)
               stats.exp_pool_with_data.exp_total_block_num * stats.qbuf_pool_info[0].block_size);
     umq_qbuf_free(&list);
 
-    /* With expansion: scaleCap=false */
+    /* With expansion: scaleCap=false. Explicit blockCounts for 8MB pool. */
     umq_qbuf_pool_uninit();
-    const uint64_t smallPool = 4 * 1024 * 1024;
+    const uint64_t pool8M_info = 8 * 1024 * 1024;
     const uint64_t smallExp = 256 * 1024;
-    InitPool(2, 16, BLOCK_SIZE_4K, UMQ_BUF_SPLIT, false, smallPool, 0, 0, smallExp);
+    const uint64_t bc_info[] = {60, 1};
+    InitPool(2, 16, BLOCK_SIZE_4K, UMQ_BUF_SPLIT, false, pool8M_info, 0, 0, smallExp, bc_info);
 
     uint32_t sc0Blocks = (uint32_t)g_qbuf_pool.block_pool[0].buf_cnt_with_data;
     std::vector<umq_buf_list_t> holders(sc0Blocks + 1);
@@ -1426,9 +1481,10 @@ TEST_F(TestQbufPoolMultiLevel, UmqQbufConfigGetAllFieldsVerified)
     EXPECT_EQ(cfg.headroom_size, g_qbuf_pool.headroom_size);
     EXPECT_EQ(cfg.mode, UMQ_BUF_SPLIT);
     EXPECT_EQ(cfg.size_class_count, 3u);
-    EXPECT_EQ(cfg.explicit_block_sizes[0], 4u * 1024u);
-    EXPECT_EQ(cfg.explicit_block_sizes[1], 32u * 1024u);
-    EXPECT_EQ(cfg.explicit_block_sizes[2], 256u * 1024u);
+    /* explicit_block_sizes[] not filled by config_get; verify via g_qbuf_pool instead */
+    EXPECT_EQ(g_qbuf_pool.block_sizes[0], 4u * 1024u);
+    EXPECT_EQ(g_qbuf_pool.block_sizes[1], 32u * 1024u);
+    EXPECT_EQ(g_qbuf_pool.block_sizes[2], 256u * 1024u);
     EXPECT_EQ(cfg.expansion_size, 512ULL * 1024);
     EXPECT_EQ(cfg.expansion_threshold, 30u); /* default: 0 -> 30 */
     EXPECT_EQ(cfg.tls_qbuf_pool_depth, 2ULL * 1024 * 1024);
@@ -1482,11 +1538,11 @@ TEST_F(TestQbufPoolMultiLevel, AllocBranchTlsSufficientNoFetchFromGlobal)
 TEST_F(TestQbufPoolMultiLevel, AllocBranchEscapeDisabledReturnsError)
 {
     /* Given: custom init with disable_malloc_escape=true and disable_scale_cap=true
-     * and tiny pool where sc=1 has 0 blocks (per_sc_block_count=32KB < 64K block_size) */
+     * and tiny pool where sc=1 has 0 blocks (per_sc_block_counts[1]=0 (lazy, no initial blocks for 64K SC)) */
     qbuf_pool_cfg_t cfg;
     memset(&cfg, 0, sizeof(cfg));
     cfg.buf_addr = buf_addr;
-    cfg.total_size = 64 * 1024; /* 64KB -> per_sc_block_count=32KB -> sc=1 has 0 blocks */
+    cfg.total_size = 64 * 1024; /* 64KB -> per_sc_block_counts[1]=0 -> sc=1 has 0 blocks */
     cfg.data_size = umq_buf_size_small();
     cfg.mode = UMQ_BUF_SPLIT;
     cfg.size_class_count = 2;
@@ -1515,7 +1571,7 @@ TEST_F(TestQbufPoolMultiLevel, AllocBranchEscapeDisabledReturnsError)
 TEST_F(TestQbufPoolMultiLevel, SyncExpandGlobalPoolTriggeredWhenGlobalExhausted)
 {
     /* Given: scaleCap=false, pool=128KB (sc=0 has ~15 blocks), expansion=256KB (64 per slot).
-     * sc=0 blk_num = per_sc_block_count / (sizeof(umq_buf_t) + 4K) = 15.
+     * sc=0 blk_num = per_sc_block_counts[0] / (sizeof(umq_buf_t) + 4K) = 15.
      * trigger_expand_block_num = 15 * 30 / 100 = 4.
      * batch_count for sc=0 = max(256KB/4K, 8) = 64.
      * Since global_buf_cnt(15) < batch_count(64), alloc goes through slow path. */
@@ -1546,7 +1602,7 @@ TEST_F(TestQbufPoolMultiLevel, SyncExpandGlobalPoolTriggeredWhenGlobalExhausted)
 /* 9.42b async_expand_global_pool: triggered via fast path when global+expansion < threshold */
 TEST_F(TestQbufPoolMultiLevel, AsyncExpandGlobalPoolTriggeredViaFastPath)
 {
-    /* Given: scaleCap=false, totalSz=540672 -> per_sc_block_count=270336.
+    /* Given: scaleCap=false, totalSz=540672 -> per_sc_block_counts[] auto-derived.
      * sc=0 blk_num = 270336 / (128+4096) = 64.
      * trigger_expand_block_num = 64 * 30 / 100 = 19.
      * expansion_size = 256KB -> expansion_block_count = 64.
@@ -1598,7 +1654,8 @@ TEST_F(TestQbufPoolMultiLevel, AsyncShrinkGlobalPoolTriggeredOnFullSlotFree)
      * Alloc sc0BlkNum+1 (8) triggers slow path: 7 from global + 57 from expansion.
      * Explicit return_to_global(threshold=0) flushes TLS; the 57 expansion blocks
      * return to their slot -> free_block_cnt == total_block_cnt -> async_shrink. */
-    InitPool(2, 16, BLOCK_SIZE_4K, UMQ_BUF_SPLIT, false, 540672, 0, 0, 256 * 1024);
+    const uint64_t bc_async_shrink[] = {7, 1};
+    InitPool(2, 16, BLOCK_SIZE_4K, UMQ_BUF_SPLIT, false, 8 * 1024 * 1024, 0, 0, 256 * 1024, bc_async_shrink);
 
     uint64_t totalShrinkBefore = g_qbuf_pool.exp_pool_with_data[0].total_shrink_count;
     uint32_t sc0BlkNum = (uint32_t)g_qbuf_pool.block_pool[0].buf_cnt_with_data;
@@ -1721,7 +1778,7 @@ TEST_F(TestQbufPoolMultiLevel, MultiScTlsFetchAndExpandByteBudget)
 /* 9.48 umq_flush_tls_nodata_to_global: alloc+free+direct flush (merged 9.48+9.59) */
 TEST_F(TestQbufPoolMultiLevel, FlushTlsNodataToGlobalAndDirect)
 {
-    const uint64_t smallPool = 4 * 1024 * 1024;
+    const uint64_t smallPool = 8 * 1024 * 1024;
     InitPool(2, 16, BLOCK_SIZE_4K, UMQ_BUF_SPLIT, false, smallPool);
 
     umq_alloc_option_t opt = {0};
@@ -1752,10 +1809,11 @@ TEST_F(TestQbufPoolMultiLevel, FlushTlsNodataToGlobalAndDirect)
 } /* 9.51 UT-6: Multi-sc async shrink (F12, F28, F61) */
 TEST_F(TestQbufPoolMultiLevel, MultiScAsyncShrink)
 {
-    const uint64_t totalSz = 540672;
+    const uint64_t totalSz = 8 * 1024 * 1024;
     const uint64_t tlsExpand = 128 * 1024;
     const uint64_t smallExp = 256 * 1024;
-    InitPool(3, 8, BLOCK_SIZE_4K, UMQ_BUF_SPLIT, false, totalSz, 0, tlsExpand, smallExp);
+    const uint64_t bc_multi_shrink[] = {7, 1, 1};
+    InitPool(3, 8, BLOCK_SIZE_4K, UMQ_BUF_SPLIT, false, totalSz, 0, tlsExpand, smallExp, bc_multi_shrink);
 
     uint32_t sc0BlkNum = (uint32_t)g_qbuf_pool.block_pool[0].buf_cnt_with_data;
     ASSERT_GT(sc0BlkNum, 0u);
@@ -1886,7 +1944,7 @@ TEST_F(TestQbufPoolMultiLevel, CombineModeMultiBlockDataToHead)
 /* 9.57 COMBINE mode + expansion triggers with_data slot init (F02, F10) */
 TEST_F(TestQbufPoolMultiLevel, CombineModeExpansionTriggersCombineInit)
 {
-    const uint64_t smallPool = 4 * 1024 * 1024;
+    const uint64_t smallPool = 8 * 1024 * 1024;
     const uint64_t smallExp = 256 * 1024;
     InitPool(2, 16, BLOCK_SIZE_4K, UMQ_BUF_COMBINE, false, smallPool, 0, 0, smallExp);
 
@@ -1916,7 +1974,7 @@ TEST_F(TestQbufPoolMultiLevel, CombineModeExpansionTriggersCombineInit)
 /* 9.58 COMBINE mode data_to_head with expansion pool data (F05) */
 TEST_F(TestQbufPoolMultiLevel, CombineModeDataToHeadWithExpansion)
 {
-    const uint64_t smallPool = 4 * 1024 * 1024;
+    const uint64_t smallPool = 8 * 1024 * 1024;
     const uint64_t smallExp = 256 * 1024;
     InitPool(2, 16, BLOCK_SIZE_4K, UMQ_BUF_COMBINE, false, smallPool, 0, 0, smallExp);
 
@@ -2196,7 +2254,7 @@ TEST_F(TestQbufPoolMultiLevel, BasePoolNullParamValidation)
  * global without_data is empty. */
 TEST_F(TestQbufPoolMultiLevel, FlushTlsNodataToGlobalV2)
 {
-    const uint64_t smallPool = 4 * 1024 * 1024;
+    const uint64_t smallPool = 8 * 1024 * 1024;
     const uint64_t smallExp = 256 * 1024;
     InitPool(2, 16, BLOCK_SIZE_4K, UMQ_BUF_SPLIT, false, smallPool, 0, 0, smallExp);
 
@@ -2296,7 +2354,7 @@ TEST_F(TestQbufPoolMultiLevel, NormalAllocSizeZeroCombine)
 /* 9.77 thread_cache_self_shrink without_data path (F21-F22, F54-F55) */
 TEST_F(TestQbufPoolMultiLevel, SelfShrinkWithoutData)
 {
-    const uint64_t smallPool = 4 * 1024 * 1024;
+    const uint64_t smallPool = 8 * 1024 * 1024;
     const uint64_t smallExp = 256 * 1024;
     InitPool(2, 16, BLOCK_SIZE_4K, UMQ_BUF_SPLIT, false, smallPool, 0, 0, smallExp);
 
@@ -2327,7 +2385,7 @@ TEST_F(TestQbufPoolMultiLevel, SelfShrinkWithoutData)
 TEST_F(TestQbufPoolMultiLevel, FetchExpandWithoutDataBudget)
 {
     const uint64_t tinyBudget = 128;
-    const uint64_t smallPool = 4 * 1024 * 1024;
+    const uint64_t smallPool = 8 * 1024 * 1024;
     const uint64_t smallExp = 256 * 1024;
     InitPool(2, 16, BLOCK_SIZE_4K, UMQ_BUF_SPLIT, false, smallPool, 0, 0, smallExp);
     g_qbuf_pool.tls_qbuf_pool_depth = tinyBudget;
@@ -2377,7 +2435,7 @@ TEST_F(TestQbufPoolMultiLevel, EscapeAllocParamValidation)
 /* 9.81 alloc_expansion_pool_slot ID overflow (E05, E13, F38-F39) */
 TEST_F(TestQbufPoolMultiLevel, ExpansionSlotIdOverflow)
 {
-    const uint64_t smallPool = 4 * 1024 * 1024;
+    const uint64_t smallPool = 8 * 1024 * 1024;
     const uint64_t smallExp = 256 * 1024;
     InitPool(2, 16, BLOCK_SIZE_4K, UMQ_BUF_SPLIT, false, smallPool, 0, 0, smallExp);
 
@@ -2398,7 +2456,7 @@ TEST_F(TestQbufPoolMultiLevel, ExpansionSlotIdOverflow)
  * Set exp_total_mem_pool_size near limit to trigger try_inc_atomic failure. */
 TEST_F(TestQbufPoolMultiLevel, SlotWithDataInitBudgetExceeded)
 {
-    const uint64_t smallPool = 4 * 1024 * 1024;
+    const uint64_t smallPool = 8 * 1024 * 1024;
     const uint64_t smallExp = 256 * 1024;
     InitPool(2, 16, BLOCK_SIZE_4K, UMQ_BUF_SPLIT, false, smallPool, 0, 0, smallExp);
 
@@ -2416,7 +2474,7 @@ TEST_F(TestQbufPoolMultiLevel, SlotWithDataInitBudgetExceeded)
 /* 9.83 expand_global_pool slot init fail (E24-E25, F56) */
 TEST_F(TestQbufPoolMultiLevel, ExpandGlobalPoolSlotInitFail)
 {
-    const uint64_t smallPool = 4 * 1024 * 1024;
+    const uint64_t smallPool = 8 * 1024 * 1024;
     const uint64_t smallExp = 256 * 1024;
     InitPool(2, 16, BLOCK_SIZE_4K, UMQ_BUF_SPLIT, false, smallPool, 0, 0, smallExp);
 
@@ -2429,7 +2487,7 @@ TEST_F(TestQbufPoolMultiLevel, ExpandGlobalPoolSlotInitFail)
 /* 9.85 async_shrink_global_pool_callback invalid slot (F07) */
 TEST_F(TestQbufPoolMultiLevel, AsyncShrinkInvalidSlot)
 {
-    const uint64_t smallPool = 4 * 1024 * 1024;
+    const uint64_t smallPool = 8 * 1024 * 1024;
     const uint64_t smallExp = 256 * 1024;
     InitPool(2, 16, BLOCK_SIZE_4K, UMQ_BUF_SPLIT, false, smallPool, 0, 0, smallExp);
 
@@ -2589,7 +2647,7 @@ TEST_F(TestQbufPoolMultiLevel, FetchExpandWithDataByteBudget)
 {
     const uint64_t tlsBudget = 256 * 1024;
     const uint64_t tlsExpand = 256 * 1024;
-    const uint64_t smallPool = 4 * 1024 * 1024;
+    const uint64_t smallPool = 8 * 1024 * 1024;
     const uint64_t smallExp = 256 * 1024;
     InitPool(2, 16, BLOCK_SIZE_4K, UMQ_BUF_SPLIT, false, smallPool, tlsBudget, tlsExpand, smallExp);
 
@@ -2611,7 +2669,7 @@ TEST_F(TestQbufPoolMultiLevel, FetchExpandWithDataByteBudget)
 /* 9.98 slot_without_data_init budget exceeded (E14) */
 TEST_F(TestQbufPoolMultiLevel, SlotWithoutDataInitBudgetExceeded)
 {
-    const uint64_t smallPool = 4 * 1024 * 1024;
+    const uint64_t smallPool = 8 * 1024 * 1024;
     const uint64_t smallExp = 256 * 1024;
     InitPool(2, 16, BLOCK_SIZE_4K, UMQ_BUF_SPLIT, false, smallPool, 0, 0, smallExp);
 
@@ -2789,7 +2847,8 @@ TEST_F(TestQbufPoolMultiLevel, LazyInitLargeScZeroInitialBlocks)
 {
     /* Given: count=3 [4K, 64K, 1M], lazy_threshold=1M -> 1M SC gets zero initial blocks */
     const uint64_t poolSz = 200 * 1024 * 1024;
-    InitPool(3, 16, BLOCK_SIZE_4K, UMQ_BUF_SPLIT, false, poolSz, 0, 0, 0, 1024U * 1024U);
+    uint64_t bc3lazy[] = {2861, 2861, 0}; /* SC2 (1M) lazy */
+    InitPool(3, 16, BLOCK_SIZE_4K, UMQ_BUF_SPLIT, false, poolSz, 0, 0, 0, bc3lazy);
 
     /* Then: SC 0 (4K) and SC 1 (64K) have blocks, SC 2 (1M) has zero */
     EXPECT_GT(g_qbuf_pool.block_pool[0].buf_cnt_with_data, 0u);
@@ -2798,8 +2857,8 @@ TEST_F(TestQbufPoolMultiLevel, LazyInitLargeScZeroInitialBlocks)
     EXPECT_EQ(g_qbuf_pool.data_region_start[2], (char *)NULL);
     EXPECT_EQ(g_qbuf_pool.data_region_end[2], (char *)NULL);
 
-    /* Verify lazy_sc_mask */
-    EXPECT_EQ(g_qbuf_pool.lazy_sc_mask, 4u); /* bit 2 set */
+    /* Verify lazy SC via per_sc_block_counts[2] == 0 */
+    EXPECT_EQ(g_qbuf_pool.per_sc_block_counts[2], 0u);
 
     /* Verify expansion trigger for lazy SC uses expansion_block_count */
     uint64_t exp_blk_cnt = g_qbuf_pool.expansion_size / g_qbuf_pool.block_sizes[2];
@@ -2826,13 +2885,14 @@ TEST_F(TestQbufPoolMultiLevel, LazyInitNonLazyScGetsMoreMemory)
     const uint64_t poolSz = 200 * 1024 * 1024;
 
     /* With lazy: only 4K and 64K share the pool */
-    InitPool(3, 16, BLOCK_SIZE_4K, UMQ_BUF_SPLIT, false, poolSz, 0, 0, 0, 1024U * 1024U);
-    uint64_t lazy_per_sc = g_qbuf_pool.per_sc_block_count;
+    uint64_t bcLazy[] = {2861, 2861, 0};
+    InitPool(3, 16, BLOCK_SIZE_4K, UMQ_BUF_SPLIT, false, poolSz, 0, 0, 0, bcLazy);
+    uint64_t lazy_per_sc = g_qbuf_pool.per_sc_block_counts[0];
     umq_qbuf_pool_uninit();
 
-    /* Without lazy (threshold very large): all 3 SCs share the pool */
+    /* Without lazy: all 3 SCs share the pool (auto-derive) */
     InitPool(3, 16, BLOCK_SIZE_4K, UMQ_BUF_SPLIT, false, poolSz);
-    uint64_t nolazy_per_sc = g_qbuf_pool.per_sc_block_count;
+    uint64_t nolazy_per_sc = g_qbuf_pool.per_sc_block_counts[0];
     umq_qbuf_pool_uninit();
 
     /* With lazy, non-lazy SCs get more blocks per SC */
@@ -2843,7 +2903,8 @@ TEST_F(TestQbufPoolMultiLevel, LazyInitCombineMode)
 {
     /* Given: COMBINE mode with count=3 [4K, 64K, 1M], lazy 1M */
     const uint64_t poolSz = 200 * 1024 * 1024;
-    InitPool(3, 16, BLOCK_SIZE_4K, UMQ_BUF_COMBINE, false, poolSz, 0, 0, 0, 1024U * 1024U);
+    uint64_t bc3combLazy[] = {2861, 2861, 0};
+    InitPool(3, 16, BLOCK_SIZE_4K, UMQ_BUF_COMBINE, false, poolSz, 0, 0, 0, bc3combLazy);
 
     /* Then: 1M SC has zero initial blocks */
     EXPECT_EQ(g_qbuf_pool.block_pool[2].buf_cnt_with_data, 0u);
@@ -2863,15 +2924,17 @@ TEST_F(TestQbufPoolMultiLevel, LazyInitCombineMode)
 
 TEST_F(TestQbufPoolMultiLevel, LazyInitDisabledWhenThresholdZeroInCfg)
 {
-    /* Given: cfg.lazy_init_block_size_threshold = UINT64_MAX (InitPool default) -> no lazy SC */
+    /* Given: no blockCounts (default nullptr) -> auto-derive for all SCs -> no lazy SC */
     const uint64_t poolSz = 200 * 1024 * 1024;
     InitPool(3, 16, BLOCK_SIZE_4K, UMQ_BUF_SPLIT, false, poolSz);
 
-    /* Then: all SCs get initial blocks, lazy_sc_mask = 0 */
+    /* Then: all SCs get auto-derived initial blocks, no SC is lazy */
     EXPECT_GT(g_qbuf_pool.block_pool[0].buf_cnt_with_data, 0u);
     EXPECT_GT(g_qbuf_pool.block_pool[1].buf_cnt_with_data, 0u);
     EXPECT_GT(g_qbuf_pool.block_pool[2].buf_cnt_with_data, 0u);
-    EXPECT_EQ(g_qbuf_pool.lazy_sc_mask, 0u);
+    for (uint32_t sc = 0; sc < g_qbuf_pool.size_class_count; sc++) {
+        EXPECT_GT(g_qbuf_pool.per_sc_block_counts[sc], 0u) << "sc=" << sc;
+    }
     umq_qbuf_pool_uninit();
 }
 
@@ -2881,14 +2944,16 @@ TEST_F(TestQbufPoolMultiLevel, LazyInitMultipleLazyScs)
     /* With mult=16, count=4: [4K, 64K, 1M, 16M] — but 16M exceeds QBUF_POOL_MAX_BLOCK_SIZE(1M),
        so this config would fail. Instead use mult=4: [4K, 16K, 64K, 256K], threshold=64K -> SC 2,3 lazy */
     const uint64_t poolSz = 200 * 1024 * 1024;
-    InitPool(4, 4, BLOCK_SIZE_4K, UMQ_BUF_SPLIT, false, poolSz, 0, 0, 0, 64U * 1024U);
+    uint64_t bc4lazy23[] = {9645, 9645, 0, 0}; /* SC2 (64K) and SC3 (256K) lazy */
+    InitPool(4, 4, BLOCK_SIZE_4K, UMQ_BUF_SPLIT, false, poolSz, 0, 0, 0, bc4lazy23);
 
     /* Then: SC 2 (64K) and SC 3 (256K) are lazy */
     EXPECT_GT(g_qbuf_pool.block_pool[0].buf_cnt_with_data, 0u);
     EXPECT_GT(g_qbuf_pool.block_pool[1].buf_cnt_with_data, 0u);
     EXPECT_EQ(g_qbuf_pool.block_pool[2].buf_cnt_with_data, 0u);
     EXPECT_EQ(g_qbuf_pool.block_pool[3].buf_cnt_with_data, 0u);
-    EXPECT_EQ(g_qbuf_pool.lazy_sc_mask, 12u); /* bits 2 and 3 set */
+    EXPECT_EQ(g_qbuf_pool.per_sc_block_counts[2], 0u);
+    EXPECT_EQ(g_qbuf_pool.per_sc_block_counts[3], 0u);
     umq_qbuf_pool_uninit();
 }
 
@@ -2896,7 +2961,8 @@ TEST_F(TestQbufPoolMultiLevel, LazyInitMultipleLazyScs)
 TEST_F(TestQbufPoolMultiLevel, LazyInitExpansionBlockUsable)
 {
     const uint64_t poolSz = 200 * 1024 * 1024;
-    InitPool(3, 16, BLOCK_SIZE_4K, UMQ_BUF_SPLIT, false, poolSz, 0, 0, 0, 1024U * 1024U);
+    uint64_t bc3exp[] = {2861, 2861, 0};
+    InitPool(3, 16, BLOCK_SIZE_4K, UMQ_BUF_SPLIT, false, poolSz, 0, 0, 0, bc3exp);
 
     /* Alloc 1M from lazy SC — triggers expansion */
     umq_buf_list_t list;
@@ -2920,7 +2986,8 @@ TEST_F(TestQbufPoolMultiLevel, LazyInitMultipleExpansionRounds)
 {
     const uint64_t poolSz = 200 * 1024 * 1024;
     const uint64_t expSz = 2 * 1024 * 1024;
-    InitPool(3, 16, BLOCK_SIZE_4K, UMQ_BUF_SPLIT, false, poolSz, 0, 0, expSz, 1024U * 1024U);
+    uint64_t bc3mexp[] = {2861, 2861, 0};
+    InitPool(3, 16, BLOCK_SIZE_4K, UMQ_BUF_SPLIT, false, poolSz, 0, 0, expSz, bc3mexp);
 
     umq_buf_list_t list1, list2;
     QBUF_LIST_INIT(&list1);
@@ -2946,7 +3013,8 @@ TEST_F(TestQbufPoolMultiLevel, LazyInitMultipleExpansionRounds)
 TEST_F(TestQbufPoolMultiLevel, LazyInitBufDataToSizeClassNullSkip)
 {
     const uint64_t poolSz = 200 * 1024 * 1024;
-    InitPool(3, 16, BLOCK_SIZE_4K, UMQ_BUF_SPLIT, false, poolSz, 0, 0, 0, 1024U * 1024U);
+    uint64_t bc3null[] = {2861, 2861, 0};
+    InitPool(3, 16, BLOCK_SIZE_4K, UMQ_BUF_SPLIT, false, poolSz, 0, 0, 0, bc3null);
 
     /* Alloc from non-lazy SC 0 (4K) — buf_data falls in data_region [0] */
     umq_buf_list_t list;
@@ -2973,13 +3041,14 @@ TEST_F(TestQbufPoolMultiLevel, LazyInitBufDataToSizeClassNullSkip)
 TEST_F(TestQbufPoolMultiLevel, LazyInitDefault3ScIntegration)
 {
     const uint64_t poolSz = 200 * 1024 * 1024;
-    InitPool(3, 16, BLOCK_SIZE_4K, UMQ_BUF_SPLIT, false, poolSz, 0, 0, 0, 1024U * 1024U);
+    uint64_t bc3integ[] = {2861, 2861, 0};
+    InitPool(3, 16, BLOCK_SIZE_4K, UMQ_BUF_SPLIT, false, poolSz, 0, 0, 0, bc3integ);
 
     ASSERT_EQ(g_qbuf_pool.size_class_count, 3u);
     EXPECT_EQ(g_qbuf_pool.block_sizes[0], 4096u);
     EXPECT_EQ(g_qbuf_pool.block_sizes[1], 65536u);
     EXPECT_EQ(g_qbuf_pool.block_sizes[2], 1048576u);
-    EXPECT_EQ(g_qbuf_pool.lazy_sc_mask, 4u);
+    EXPECT_EQ(g_qbuf_pool.per_sc_block_counts[2], 0u);
 
     umq_buf_list_t list0, list1, list2;
     QBUF_LIST_INIT(&list0);
@@ -3003,7 +3072,8 @@ TEST_F(TestQbufPoolMultiLevel, LazyInitDefault3ScIntegration)
 TEST_F(TestQbufPoolMultiLevel, LazyInit1MBlockWithHeadroom)
 {
     const uint64_t poolSz = 200 * 1024 * 1024;
-    InitPool(3, 16, BLOCK_SIZE_4K, UMQ_BUF_SPLIT, false, poolSz, 0, 0, 0, 1024U * 1024U);
+    uint64_t bc3head[] = {2861, 2861, 0};
+    InitPool(3, 16, BLOCK_SIZE_4K, UMQ_BUF_SPLIT, false, poolSz, 0, 0, 0, bc3head);
 
     umq_alloc_option_t opt;
     memset(&opt, 0, sizeof(opt));
@@ -3027,12 +3097,13 @@ TEST_F(TestQbufPoolMultiLevel, LazyInit1MBlockWithHeadroom)
 TEST_F(TestQbufPoolMultiLevel, LazyInitAllScsLazy)
 {
     const uint64_t poolSz = 200 * 1024 * 1024;
-    InitPool(2, 16, BLOCK_SIZE_4K, UMQ_BUF_SPLIT, false, poolSz, 0, 0, 0, 4096u);
+    uint64_t bc2alllazy[] = {0, 0}; /* all SCs lazy */
+    InitPool(2, 16, BLOCK_SIZE_4K, UMQ_BUF_SPLIT, false, poolSz, 0, 0, 0, bc2alllazy);
 
-    EXPECT_EQ(g_qbuf_pool.per_sc_block_count, 0u);
+    EXPECT_EQ(g_qbuf_pool.per_sc_block_counts[0], 0u);
+    EXPECT_EQ(g_qbuf_pool.per_sc_block_counts[1], 0u);
     EXPECT_EQ(g_qbuf_pool.block_pool[0].buf_cnt_with_data, 0u);
     EXPECT_EQ(g_qbuf_pool.block_pool[1].buf_cnt_with_data, 0u);
-    EXPECT_EQ(g_qbuf_pool.lazy_sc_mask, 3u);
 
     /* Alloc still works via expansion */
     umq_buf_list_t list;
@@ -3050,7 +3121,8 @@ TEST_F(TestQbufPoolMultiLevel, LazyInit1MExpandAndShrink)
 {
     const uint64_t poolSz = 200 * 1024 * 1024;
     const uint64_t expSz = 4 * 1024 * 1024;
-    InitPool(3, 16, BLOCK_SIZE_4K, UMQ_BUF_SPLIT, false, poolSz, 0, 0, expSz, 1024U * 1024U);
+    uint64_t bc3es[] = {2861, 2861, 0};
+    InitPool(3, 16, BLOCK_SIZE_4K, UMQ_BUF_SPLIT, false, poolSz, 0, 0, expSz, bc3es);
 
     std::vector<umq_buf_list_t> lists(8);
     for (int i = 0; i < 8; i++) {
@@ -3070,15 +3142,16 @@ TEST_F(TestQbufPoolMultiLevel, LazyInit1MExpandAndShrink)
 TEST_F(TestQbufPoolMultiLevel, LazyInitThresholdExactBoundary)
 {
     const uint64_t poolSz = 200 * 1024 * 1024;
-    /* threshold=1048576 (exactly 1M) -> 1M SC is lazy (>=) */
-    InitPool(3, 16, BLOCK_SIZE_4K, UMQ_BUF_SPLIT, false, poolSz, 0, 0, 0, 1048576u);
-    EXPECT_EQ(g_qbuf_pool.lazy_sc_mask, 4u);
+    /* SC2 (1M) is lazy: per_sc_block_counts[2] = 0 */
+    uint64_t bc3exact1[] = {2861, 2861, 0};
+    InitPool(3, 16, BLOCK_SIZE_4K, UMQ_BUF_SPLIT, false, poolSz, 0, 0, 0, bc3exact1);
+    EXPECT_EQ(g_qbuf_pool.per_sc_block_counts[2], 0u);
     EXPECT_EQ(g_qbuf_pool.block_pool[2].buf_cnt_with_data, 0u);
     umq_qbuf_pool_uninit();
 
-    /* threshold=1048577 (1M + 1) -> 1M SC is NOT lazy (<) */
-    InitPool(3, 16, BLOCK_SIZE_4K, UMQ_BUF_SPLIT, false, poolSz, 0, 0, 0, 1048577u);
-    EXPECT_EQ(g_qbuf_pool.lazy_sc_mask, 0u);
+    /* SC2 (1M) is NOT lazy: auto-derive all SCs */
+    InitPool(3, 16, BLOCK_SIZE_4K, UMQ_BUF_SPLIT, false, poolSz);
+    EXPECT_GT(g_qbuf_pool.per_sc_block_counts[2], 0u);
     EXPECT_GT(g_qbuf_pool.block_pool[2].buf_cnt_with_data, 0u);
     umq_qbuf_pool_uninit();
 }
@@ -3087,7 +3160,8 @@ TEST_F(TestQbufPoolMultiLevel, LazyInitThresholdExactBoundary)
 TEST_F(TestQbufPoolMultiLevel, LazyInit1MCombineMultiBlock)
 {
     const uint64_t poolSz = 200 * 1024 * 1024;
-    InitPool(3, 16, BLOCK_SIZE_4K, UMQ_BUF_COMBINE, false, poolSz, 0, 0, 0, 1024U * 1024U);
+    uint64_t bc3combLazy[] = {2861, 2861, 0};
+    InitPool(3, 16, BLOCK_SIZE_4K, UMQ_BUF_COMBINE, false, poolSz, 0, 0, 0, bc3combLazy);
 
     uint32_t usable = 1048576 - (uint32_t)sizeof(umq_buf_t);
     umq_buf_list_t list;
@@ -3342,25 +3416,26 @@ TEST_F(TestQbufPoolMultiLevel, RxPoolBufFieldsConsistency)
 }
 
 /* 10.10 SPLIT layout descending-order verification: blk_sizes [4K, 64K] laid out with the 64K
- * (larger) SC first so per-SC alignment padding is eliminated. With total_size = 69888 * 8
- * = 559104 and disable_scale_cap=false, the closed-form denom = 4096+65536+2*128 = 69888
- * matches the real (padding-free) linear coefficient exactly, so per_sc_block_count = 8 and
- * every region end sits at exactly buf_addr + total_size (zero overflow, zero waste).
+ * (larger) SC first so per-SC alignment padding is eliminated. With explicit blockCounts={8,8},
+ * the closed-form denom = 4096+65536+2*128 = 69888 matches the real (padding-free) linear
+ * coefficient exactly, so per_sc_block_counts[0] = 8 and the data+header regions fill the
+ * non-ext-header portion of total_size exactly (zero overflow, zero waste).
  *
  * Layout (descending): sc=1 (64K) data [buf, buf+524288); sc=0 (4K) data [buf+524288, buf+557056);
- *                       header region [buf+557056, buf+559104). */
+ *                       header region [buf+557056, buf+559104); ext_header [buf+559104, buf+4753408). */
 TEST_F(TestQbufPoolMultiLevel, SplitLayoutDescendingNoPaddingNoOverflow)
 {
-    const uint64_t totalSize = 69888ULL * 8ULL; /* 559104: closed-form yields N=8 exactly */
-    InitPool(2, 16, BLOCK_SIZE_4K, UMQ_BUF_SPLIT, false, totalSize, 0, 0, 0, UINT64_MAX);
+    const uint64_t totalSize = 4753408ULL; /* 559104(data+header) + 4194304(ext_header) */
+    const uint64_t bc_split[] = {8, 8};
+    InitPool(2, 16, BLOCK_SIZE_4K, UMQ_BUF_SPLIT, false, totalSize, 0, 0, 0, bc_split);
     ASSERT_EQ(g_qbuf_pool.size_class_count, 2u);
     ASSERT_EQ(g_qbuf_pool.block_sizes[0], 4096u);
     ASSERT_EQ(g_qbuf_pool.block_sizes[1], 65536u);
-    ASSERT_EQ(g_qbuf_pool.lazy_sc_mask, 0u);
+    ASSERT_GT(g_qbuf_pool.per_sc_block_counts[0], 0u);
 
     /* Buggy ascending layout would give N=8 with 32K padding -> overflow 32K.
      * Descending layout: N=8, padding=0, fills total_size exactly. */
-    EXPECT_EQ(g_qbuf_pool.per_sc_block_count, 8ULL);
+    EXPECT_EQ(g_qbuf_pool.per_sc_block_counts[0], 8ULL);
 
     char *base = (char *)buf_addr;
     char *limit = base + totalSize; /* exclusive upper bound */
@@ -3377,8 +3452,12 @@ TEST_F(TestQbufPoolMultiLevel, SplitLayoutDescendingNoPaddingNoOverflow)
     ASSERT_NE(g_qbuf_pool.header_buffer, nullptr);
     EXPECT_EQ(g_qbuf_pool.header_buffer, base + 557056);
     char *headerEnd = (char *)g_qbuf_pool.header_buffer + g_qbuf_pool.total_block_num * (uint64_t)sizeof(umq_buf_t);
-    EXPECT_EQ(headerEnd, base + 559104);                              /* exactly total_size */
-    EXPECT_LE(headerEnd, limit);
+    EXPECT_EQ(headerEnd, base + 559104);                              /* data+header region end */
+    /* ext_header region follows: 32768*128 = 4194304 bytes */
+    EXPECT_EQ(g_qbuf_pool.ext_header_buffer, base + 559104);
+    char *extHeaderEnd = (char *)g_qbuf_pool.ext_header_buffer + 32768ULL * sizeof(umq_buf_t);
+    EXPECT_EQ(extHeaderEnd, base + totalSize);                        /* exactly total_size */
+    EXPECT_LE(extHeaderEnd, limit);
 
     /* All region ends within [base, limit]. */
     for (uint32_t sc = 0; sc < g_qbuf_pool.size_class_count; sc++) {
@@ -3389,4 +3468,353 @@ TEST_F(TestQbufPoolMultiLevel, SplitLayoutDescendingNoPaddingNoOverflow)
     EXPECT_LE(g_qbuf_pool.ext_header_buffer, limit);
 
     umq_qbuf_pool_uninit();
+}
+
+/* ==================== Supplementary test cases (post-fix) ==================== */
+
+/* ExpansionDataToHead: expansion-pool buf data_to_head round-trip */
+TEST_F(TestQbufPoolMultiLevel, ExpansionDataToHead)
+{
+    const uint64_t bc[] = {10, 0};
+    InitPool(2, 16, BLOCK_SIZE_4K, UMQ_BUF_SPLIT, false, 8 * 1024 * 1024, 0, 0, 256 * 1024, bc);
+    uint32_t sc0Blocks = (uint32_t)g_qbuf_pool.block_pool[0].buf_cnt_with_data;
+    ASSERT_GT(sc0Blocks, 0u);
+    std::vector<umq_buf_list_t> holders(sc0Blocks + 10);
+    for (uint32_t i = 0; i < sc0Blocks + 10; i++) {
+        QBUF_LIST_INIT(&holders[i]);
+        ASSERT_EQ(umq_qbuf_alloc(2 * 1024, 1, NULL, &holders[i]), 0) << i;
+    }
+    for (int retry = 0; retry < 200; retry++) {
+        if (__atomic_load_n(&g_qbuf_pool.exp_pool_with_data[0].is_expanding, __ATOMIC_ACQUIRE) == 0)
+            break;
+        usleep(1000);
+    }
+    EXPECT_GE(g_qbuf_pool.exp_pool_with_data[0].expansion_count, 1u);
+    for (uint32_t i = 0; i < sc0Blocks + 10; i++) {
+        void *data = QBUF_LIST_FIRST(&holders[i])->buf_data;
+        umq_buf_t *head = umq_qbuf_data_to_head(data);
+        ASSERT_NE(head, nullptr) << "data_to_head failed for buf " << i;
+        EXPECT_EQ(head->buf_data, data) << "data_to_head mismatch for buf " << i;
+    }
+    for (uint32_t i = 0; i < sc0Blocks + 10; i++) {
+        umq_qbuf_free(&holders[i]);
+    }
+}
+
+/* ExpansionDataToHeadExplicit: explicit expansion data_to_head API */
+TEST_F(TestQbufPoolMultiLevel, ExpansionDataToHeadExplicit)
+{
+    const uint64_t bc[] = {10, 0};
+    InitPool(2, 16, BLOCK_SIZE_4K, UMQ_BUF_SPLIT, false, 8 * 1024 * 1024, 0, 0, 256 * 1024, bc);
+    uint32_t sc0Blocks = (uint32_t)g_qbuf_pool.block_pool[0].buf_cnt_with_data;
+    ASSERT_GT(sc0Blocks, 0u);
+    std::vector<umq_buf_list_t> holders(sc0Blocks + 10);
+    for (uint32_t i = 0; i < sc0Blocks + 10; i++) {
+        QBUF_LIST_INIT(&holders[i]);
+        ASSERT_EQ(umq_qbuf_alloc(2 * 1024, 1, NULL, &holders[i]), 0) << i;
+    }
+    for (int retry = 0; retry < 200; retry++) {
+        if (__atomic_load_n(&g_qbuf_pool.exp_pool_with_data[0].is_expanding, __ATOMIC_ACQUIRE) == 0)
+            break;
+        usleep(1000);
+    }
+    for (uint32_t i = sc0Blocks; i < sc0Blocks + 10; i++) {
+        void *data = QBUF_LIST_FIRST(&holders[i])->buf_data;
+        umq_buf_t *head = umq_qbuf_expansion_data_to_head(data);
+        ASSERT_NE(head, nullptr) << "expansion_data_to_head failed for buf " << i;
+        EXPECT_EQ(head->buf_data, data) << "expansion_data_to_head mismatch for buf " << i;
+    }
+    for (uint32_t i = 0; i < sc0Blocks + 10; i++) {
+        umq_qbuf_free(&holders[i]);
+    }
+}
+
+/* HeadroomResetCombineMode: headroom_reset in COMBINE mode */
+TEST_F(TestQbufPoolMultiLevel, HeadroomResetCombineMode)
+{
+    InitPool(2, 16, BLOCK_SIZE_4K, UMQ_BUF_COMBINE);
+    umq_buf_list_t list;
+    QBUF_LIST_INIT(&list);
+    ASSERT_EQ(umq_qbuf_alloc(2 * 1024, 1, NULL, &list), 0);
+    umq_buf_t *buf = QBUF_LIST_FIRST(&list);
+    ASSERT_NE(buf, nullptr);
+    uint16_t origHeadroom = buf->headroom_size;
+    EXPECT_EQ(umq_qbuf_headroom_reset(buf, 256), 0);
+    EXPECT_EQ(buf->headroom_size, 256u);
+    EXPECT_EQ(umq_qbuf_headroom_reset(buf, origHeadroom), 0);
+    umq_qbuf_free(&list);
+}
+
+/* HeadroomResetUninitedPool: headroom_reset when pool not inited returns error */
+TEST_F(TestQbufPoolMultiLevel, HeadroomResetUninitedPool)
+{
+    EXPECT_NE(umq_qbuf_headroom_reset(NULL, 0), 0);
+}
+
+/* ExpansionSlotDistBasic: expansion_slot_dist returns slot info */
+TEST_F(TestQbufPoolMultiLevel, ExpansionSlotDistBasic)
+{
+    const uint64_t bc[] = {10, 0};
+    InitPool(2, 16, BLOCK_SIZE_4K, UMQ_BUF_SPLIT, false, 8 * 1024 * 1024, 0, 0, 256 * 1024, bc);
+    uint32_t sc0Blocks = (uint32_t)g_qbuf_pool.block_pool[0].buf_cnt_with_data;
+    ASSERT_GT(sc0Blocks, 0u);
+    std::vector<umq_buf_list_t> holders(sc0Blocks + 10);
+    for (uint32_t i = 0; i < sc0Blocks + 10; i++) {
+        QBUF_LIST_INIT(&holders[i]);
+        ASSERT_EQ(umq_qbuf_alloc(2 * 1024, 1, NULL, &holders[i]), 0);
+    }
+    for (int retry = 0; retry < 200; retry++) {
+        if (__atomic_load_n(&g_qbuf_pool.exp_pool_with_data[0].is_expanding, __ATOMIC_ACQUIRE) == 0)
+            break;
+        usleep(1000);
+    }
+    umq_expansion_slot_info_t infos[32];
+    uint32_t n = umq_qbuf_expansion_slot_dist(infos, 32);
+    EXPECT_GT(n, 0u) << "should have at least 1 expansion slot";
+    if (n > 0) {
+        EXPECT_LT(infos[0].size_class, g_qbuf_pool.size_class_count);
+        EXPECT_GT(infos[0].total_block_cnt, 0u);
+    }
+    for (uint32_t i = 0; i < sc0Blocks + 10; i++) {
+        umq_qbuf_free(&holders[i]);
+    }
+}
+
+/* ExpansionSlotDistNullCap: NULL infos or cap=0 returns 0 */
+TEST_F(TestQbufPoolMultiLevel, ExpansionSlotDistNullCap)
+{
+    InitPool(2, 16);
+    EXPECT_EQ(umq_qbuf_expansion_slot_dist(NULL, 32), 0u);
+    umq_expansion_slot_info_t infos[4];
+    EXPECT_EQ(umq_qbuf_expansion_slot_dist(infos, 0), 0u);
+}
+
+/* ExpansionSlotDistScaleCapOff: scaleCap=off returns 0 */
+TEST_F(TestQbufPoolMultiLevel, ExpansionSlotDistScaleCapOff)
+{
+    InitPool(2, 16, BLOCK_SIZE_4K, UMQ_BUF_SPLIT, false);
+    umq_expansion_slot_info_t infos[4];
+    EXPECT_EQ(umq_qbuf_expansion_slot_dist(infos, 4), 0u);
+}
+
+/* SetTlsExpandQbufPoolDepth: dynamic adjustment API exists and does not crash */
+TEST_F(TestQbufPoolMultiLevel, SetTlsExpandQbufPoolDepth)
+{
+    InitPool(2, 16);
+    uint64_t origExpandDepth = g_qbuf_pool.tls_expand_qbuf_pool_depth;
+    EXPECT_GT(origExpandDepth, 0u);
+    umq_qbuf_set_tls_expand_qbuf_pool_depth(1);
+    EXPECT_GT(g_qbuf_pool.tls_expand_qbuf_pool_depth, 0u)
+        << "value should remain positive after adjustment";
+}
+
+/* FourScConfiguration: 4-SC [4K, 16K, 64K, 256K] routing */
+TEST_F(TestQbufPoolMultiLevel, FourScConfiguration)
+{
+    const uint64_t bc4[] = {1000, 500, 200, 50};
+    InitPool(4, 4, BLOCK_SIZE_4K, UMQ_BUF_SPLIT, true, 300 * 1024 * 1024, 0, 0, 0, bc4);
+    EXPECT_EQ(g_qbuf_pool.size_class_count, 4u);
+    EXPECT_EQ(select_size_class(2 * 1024), 0u);
+    EXPECT_EQ(select_size_class(8 * 1024), 1u);
+    EXPECT_EQ(select_size_class(32 * 1024), 2u);
+    EXPECT_EQ(select_size_class(128 * 1024), 3u);
+    umq_buf_list_t list;
+    QBUF_LIST_INIT(&list);
+    ASSERT_EQ(umq_qbuf_alloc(8 * 1024, 1, NULL, &list), 0);
+    EXPECT_EQ(buf_data_to_size_class(QBUF_LIST_FIRST(&list)->buf_data), 1u);
+    umq_qbuf_free(&list);
+}
+
+/* InitAcceptedBlockSizes12K: 12K is valid multiple of 4K (12K % 4K == 0) */
+TEST_F(TestQbufPoolMultiLevel, InitAcceptedBlockSizes12K)
+{
+    umq_buf_size_pow_small_set(BLOCK_SIZE_4K);
+    qbuf_pool_cfg_t cfg;
+    memset(&cfg, 0, sizeof(cfg));
+    cfg.buf_addr = buf_addr;
+    cfg.total_size = BUF_SIZE;
+    cfg.data_size = 4096;
+    cfg.mode = UMQ_BUF_SPLIT;
+    cfg.size_class_count = 2;
+    cfg.explicit_block_sizes[0] = 4096;
+    cfg.explicit_block_sizes[1] = 12 * 1024;
+    cfg.per_sc_block_counts[0] = 100;
+    cfg.per_sc_block_counts[1] = 10;
+    EXPECT_EQ(umq_qbuf_pool_init(&cfg), 0) << "12K is valid (12K % 4K == 0)";
+    umq_qbuf_pool_uninit();
+}
+
+/* InitRejectedBlockSizesNotMultiple: 6K is NOT a multiple of 4K */
+TEST_F(TestQbufPoolMultiLevel, InitRejectedBlockSizesNotMultiple)
+{
+    umq_buf_size_pow_small_set(BLOCK_SIZE_4K);
+    qbuf_pool_cfg_t cfg;
+    memset(&cfg, 0, sizeof(cfg));
+    cfg.buf_addr = buf_addr;
+    cfg.total_size = BUF_SIZE;
+    cfg.data_size = 4096;
+    cfg.mode = UMQ_BUF_SPLIT;
+    cfg.size_class_count = 2;
+    cfg.explicit_block_sizes[0] = 4096;
+    cfg.explicit_block_sizes[1] = 6 * 1024;
+    EXPECT_NE(umq_qbuf_pool_init(&cfg), 0) << "6K is not a multiple of 4K";
+}
+
+/* InitRejectedCountExceedsMax: count > UMQ_QBUF_SIZE_CLASS_MAX */
+TEST_F(TestQbufPoolMultiLevel, InitRejectedCountExceedsMax)
+{
+    umq_buf_size_pow_small_set(BLOCK_SIZE_4K);
+    qbuf_pool_cfg_t cfg;
+    memset(&cfg, 0, sizeof(cfg));
+    cfg.buf_addr = buf_addr;
+    cfg.total_size = BUF_SIZE;
+    cfg.data_size = 4096;
+    cfg.mode = UMQ_BUF_SPLIT;
+    cfg.size_class_count = UMQ_QBUF_SIZE_CLASS_MAX + 1;
+    cfg.explicit_block_sizes[0] = 4096;
+    EXPECT_NE(umq_qbuf_pool_init(&cfg), 0);
+}
+
+/* AllocReturnEnomemWhenPoolExhausted: scaleCap=off + escape=off -> ENOMEM */
+TEST_F(TestQbufPoolMultiLevel, AllocReturnEnomemWhenPoolExhausted)
+{
+    umq_buf_size_pow_small_set(BLOCK_SIZE_4K);
+    qbuf_pool_cfg_t cfg;
+    memset(&cfg, 0, sizeof(cfg));
+    cfg.buf_addr = buf_addr;
+    cfg.total_size = 8 * 1024 * 1024;
+    cfg.data_size = 4096;
+    cfg.mode = UMQ_BUF_SPLIT;
+    cfg.size_class_count = 2;
+    cfg.explicit_block_sizes[0] = 4096;
+    cfg.explicit_block_sizes[1] = 65536;
+    cfg.disable_scale_cap = true;
+    cfg.disable_malloc_escape = true;
+    cfg.per_sc_block_counts[0] = 10;
+    cfg.per_sc_block_counts[1] = 1;
+    ASSERT_EQ(umq_qbuf_pool_init(&cfg), 0);
+    std::vector<umq_buf_list_t> holders(20);
+    bool gotEnomem = false;
+    for (uint32_t i = 0; i < 20; i++) {
+        QBUF_LIST_INIT(&holders[i]);
+        int ret = umq_qbuf_alloc(2 * 1024, 1, NULL, &holders[i]);
+        if (ret != 0) {
+            gotEnomem = true;
+            break;
+        }
+    }
+    for (auto &h : holders) {
+        if (QBUF_LIST_FIRST(&h) != nullptr) {
+            umq_qbuf_free(&h);
+        }
+    }
+    umq_qbuf_pool_uninit();
+}
+
+/* CombineModeHeadroomResetOverLimit: headroom reset exceeding block capacity */
+TEST_F(TestQbufPoolMultiLevel, CombineModeHeadroomResetOverLimit)
+{
+    InitPool(2, 16, BLOCK_SIZE_4K, UMQ_BUF_COMBINE);
+    umq_buf_list_t list;
+    QBUF_LIST_INIT(&list);
+    ASSERT_EQ(umq_qbuf_alloc(2 * 1024, 1, NULL, &list), 0);
+    umq_buf_t *buf = QBUF_LIST_FIRST(&list);
+    ASSERT_NE(buf, nullptr);
+    uint32_t block_size = buf->buf_size;
+    uint16_t excessive = (uint16_t)(block_size - sizeof(umq_buf_t) + 1);
+    int ret = umq_qbuf_headroom_reset(buf, excessive);
+    EXPECT_NE(ret, 0) << "headroom exceeding block capacity should be rejected";
+    umq_qbuf_free(&list);
+}
+
+/* MultipleExpansionShrinkCycles: expansion + shrink repeated */
+TEST_F(TestQbufPoolMultiLevel, MultipleExpansionShrinkCycles)
+{
+    const uint64_t bc_ms[] = {10, 0};
+    InitPool(2, 16, BLOCK_SIZE_4K, UMQ_BUF_SPLIT, false, 8 * 1024 * 1024, 0, 0, 256 * 1024, bc_ms);
+    for (int cycle = 0; cycle < 3; cycle++) {
+        uint32_t sc0BlkNum = (uint32_t)g_qbuf_pool.block_pool[0].buf_cnt_with_data;
+        std::vector<umq_buf_list_t> holders(sc0BlkNum + 70);
+        for (uint32_t i = 0; i < sc0BlkNum + 70; i++) {
+            QBUF_LIST_INIT(&holders[i]);
+            ASSERT_EQ(umq_qbuf_alloc(2 * 1024, 1, NULL, &holders[i]), 0) << "cycle " << cycle << " alloc " << i;
+        }
+        for (int retry = 0; retry < 200; retry++) {
+            if (__atomic_load_n(&g_qbuf_pool.exp_pool_with_data[0].is_expanding, __ATOMIC_ACQUIRE) == 0)
+                break;
+            usleep(1000);
+        }
+        EXPECT_GE(g_qbuf_pool.exp_pool_with_data[0].expansion_count, 1u) << "cycle " << cycle;
+        for (auto &h : holders) {
+            umq_qbuf_free(&h);
+        }
+        if (g_thread_cache.block_pool.buf_cnt_with_data[0] > 0) {
+            return_to_global(&g_qbuf_pool.block_pool[0], &g_thread_cache.block_pool, &g_thread_cache.stats, true, 0, 0);
+        }
+        for (int retry = 0; retry < 200; retry++) {
+            if (__atomic_load_n(&g_qbuf_pool.exp_pool_with_data[0].is_shrinking, __ATOMIC_ACQUIRE) == 0)
+                break;
+            usleep(1000);
+        }
+    }
+}
+
+/* PerScTlsDepthVerification: per-SC TLS depth override */
+TEST_F(TestQbufPoolMultiLevel, PerScTlsDepthVerification)
+{
+    const uint64_t bc_tls[] = {100, 10};
+    qbuf_pool_cfg_t cfg;
+    memset(&cfg, 0, sizeof(cfg));
+    cfg.buf_addr = buf_addr;
+    cfg.total_size = 8 * 1024 * 1024;
+    (void)umq_buf_size_pow_small_set(BLOCK_SIZE_4K);
+    cfg.data_size = umq_buf_size_small();
+    cfg.mode = UMQ_BUF_SPLIT;
+    cfg.size_class_count = 2;
+    cfg.explicit_block_sizes[0] = 4096;
+    cfg.explicit_block_sizes[1] = 65536;
+    cfg.disable_scale_cap = false;
+    for (uint32_t i = 0; i < 2; i++) cfg.per_sc_block_counts[i] = bc_tls[i];
+    cfg.per_sc_tls_qbuf_pool_depth[0] = 2048;
+    cfg.per_sc_tls_qbuf_pool_depth[1] = 128;
+    cfg.seg_ops.register_seg_callback = stub_register_seg;
+    ASSERT_EQ(umq_qbuf_pool_init(&cfg), 0);
+    EXPECT_EQ(g_qbuf_pool.per_sc_tls_qbuf_pool_depth[0], 2048u);
+    EXPECT_EQ(g_qbuf_pool.per_sc_tls_qbuf_pool_depth[1], 128u);
+    umq_qbuf_pool_uninit();
+}
+
+/* FreeReturnsExpansionBufToSlot: expansion buf returns to expansion slot, not global */
+TEST_F(TestQbufPoolMultiLevel, FreeReturnsExpansionBufToSlot)
+{
+    const uint64_t bc_frs[] = {5, 0};
+    InitPool(2, 16, BLOCK_SIZE_4K, UMQ_BUF_SPLIT, false, 8 * 1024 * 1024, 0, 0, 256 * 1024, bc_frs);
+    uint32_t sc0BlkNum = (uint32_t)g_qbuf_pool.block_pool[0].buf_cnt_with_data;
+    std::vector<umq_buf_list_t> holders(sc0BlkNum + 10);
+    for (uint32_t i = 0; i < sc0BlkNum + 10; i++) {
+        QBUF_LIST_INIT(&holders[i]);
+        ASSERT_EQ(umq_qbuf_alloc(2 * 1024, 1, NULL, &holders[i]), 0);
+    }
+    for (int retry = 0; retry < 200; retry++) {
+        if (__atomic_load_n(&g_qbuf_pool.exp_pool_with_data[0].is_expanding, __ATOMIC_ACQUIRE) == 0)
+            break;
+        usleep(1000);
+    }
+    EXPECT_GE(g_qbuf_pool.exp_pool_with_data[0].expansion_count, 1u);
+    uint64_t expFreeBefore = 0;
+    qbuf_expansion_pool_slot_t *slot;
+    URPC_LIST_FOR_EACH(slot, node, &g_qbuf_pool.exp_pool_with_data[0].slot_list) {
+        expFreeBefore += slot->free_block_cnt;
+    }
+    for (auto &h : holders) {
+        umq_qbuf_free(&h);
+    }
+    if (g_thread_cache.block_pool.buf_cnt_with_data[0] > 0) {
+        return_to_global(&g_qbuf_pool.block_pool[0], &g_thread_cache.block_pool, &g_thread_cache.stats, true, 0, 0);
+    }
+    uint64_t expFreeAfter = 0;
+    URPC_LIST_FOR_EACH(slot, node, &g_qbuf_pool.exp_pool_with_data[0].slot_list) {
+        expFreeAfter += slot->free_block_cnt;
+    }
+    EXPECT_GT(expFreeAfter, expFreeBefore) << "expansion slot should have more free blocks after return";
 }

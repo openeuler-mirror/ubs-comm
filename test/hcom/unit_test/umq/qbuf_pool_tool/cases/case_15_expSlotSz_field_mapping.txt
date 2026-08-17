@@ -23,7 +23,7 @@ init count=2 blockSizes=4K,64K mode=split scaleCap=on totalSz=200M expSlotSz=64M
 # Expect stdout:
 #   pool inited ok (threads=1 count=2 mode=split
 #                  scaleCap=on totalSz=209715200 poolMaxSz=0 expSlotSz=67108864
-#                  blockSizes=4096,65536 weights=default(1,1) ...)
+#                  blockSizes=4096,65536 blockCounts=auto tlsDepths=default ...)
 #                                                              ^^^^^^^^^^^^^ 64M 生效
 
 # info 段2 Pool Config [Small] 应显示:

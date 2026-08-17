@@ -41,6 +41,18 @@ std::vector<std::string> g_actions;
 void *g_buf_addr = nullptr;
 uint64_t g_buf_size = 0;
 bool g_inited = false;
+bool g_scale_cap_enabled = true;
+uint32_t g_block_sizes[UMQ_SIZE_CLASS_MAX] = {0};
+uint32_t g_block_size_count = 0;
+
+static uint32_t BlkSizeToScFallback(uint32_t blk_size)
+{
+    for (uint32_t s = 0; s < g_block_size_count; s++) {
+        if (blk_size == g_block_sizes[s]) return s;
+    }
+    return 0;
+}
+
 
 /* stress mode globals — set by DoStressRepeatBlock via StressModeGuard RAII.
  * DrainWorkerResult reads g_stress_mode to skip g_actions writes + per-buf
@@ -541,16 +553,17 @@ int DoInit(const std::vector<std::string> &args)
      * via memcpy (umq_backend.cpp:67-69). */
     uint32_t blockSizes[UMQ_SIZE_CLASS_MAX] = {0};
     bool blockSizesSet = false;
-    /* weights: per-SC allocation weight (cfg.per_sc_weights[],
-     * umq_qbuf_pool_base.h:107). Format: "2,1" — comma separated, count must
-     * match `count` param. Special value 0 means lazy SC (no initial reserve,
-     * first alloc triggers expansion — replaces the old lazy_init_block_size_threshold
-     * mechanism that was removed in commit 600d24a). When not set, cfg.per_sc_weights
-     * stays all-zero and production code falls back to all-1 equal weights
-     * (umq_qbuf_pool.c:1595-1597). Production sets this to
-     * UmqSetting::UMQ_PER_SC_WEIGHTS = {2, 1} via memcpy (umq_backend.cpp:70-72). */
-    uint32_t weights[UMQ_SIZE_CLASS_MAX] = {0};
-    bool weightsSet = false;
+    /* blockCounts: per-SC initial block counts (cfg.per_sc_block_counts[],
+     * umq_qbuf_pool_base.h:103). Format: "1024,16" — comma separated, count must
+     * match `count` param. Value 0 means lazy SC (no initial reserve, expansion pool
+     * only — replaces the old lazy_init_block_size_threshold
+     * When not set, cfg.per_sc_block_counts stays all-zero; production
+     * init_size_class_config() uses total_size to auto-derive block counts.
+     * Replaces the removed per_sc_weights[] (commit 099abae). */
+    uint64_t blockCounts[UMQ_SIZE_CLASS_MAX] = {0};
+    bool blockCountsSet = false;
+    uint64_t tlsDepths[UMQ_SIZE_CLASS_MAX] = {0};
+    bool tlsDepthsSet = false;
     /* escapeEnable: malloc escape fallback switch (cfg.disable_malloc_escape =
      * !escapeEnable). Default true — escape enabled, matches production default.
      * When off, umq_qbuf_escape_alloc returns EINVAL immediately (umq_qbuf_pool.c:2034)
@@ -618,35 +631,63 @@ int DoInit(const std::vector<std::string> &args)
                 return -1;
             }
             blockSizesSet = true;
-        } else if (k == "weights") {
-            /* Parse "2,1" / "1,1,0" into weights[]. Token count must equal
-             * `count`. Value 0 means lazy SC (no initial reserve). */
-            uint32_t wi = 0;
+        } else if (k == "blockCounts") {
+            /* Parse "1024,16" / "1024,16,0" into blockCounts[]. Token count must equal
+             * `count`. Value 0 means lazy SC (no initial reserve, expansion pool only). */
+            uint32_t bi = 0;
             std::string tok;
             for (size_t p = 0; p <= v.size(); ++p) {
                 if (p == v.size() || v[p] == ',') {
                     if (!tok.empty()) {
-                        if (wi >= UMQ_SIZE_CLASS_MAX) {
-                            fprintf(stderr, "ERROR: weights has > %u tokens\n", UMQ_SIZE_CLASS_MAX);
+                        if (bi >= UMQ_SIZE_CLASS_MAX) {
+                            fprintf(stderr, "ERROR: blockCounts has > %u tokens\n", UMQ_SIZE_CLASS_MAX);
                             return -1;
                         }
-                        weights[wi++] = (uint32_t)strtoul(tok.c_str(), nullptr, 10);
+                        blockCounts[bi++] = ParseSize(tok.c_str());
                         tok.clear();
                     }
                 } else {
                     tok.push_back(v[p]);
                 }
             }
-            if (wi == 0) {
-                fprintf(stderr, "ERROR: weights is empty\n");
+            if (bi == 0) {
+                fprintf(stderr, "ERROR: blockCounts is empty\n");
                 return -1;
             }
-            if (wi != count) {
-                fprintf(stderr, "ERROR: weights has %u tokens but count=%u\n", wi, count);
+            if (bi != count) {
+                fprintf(stderr, "ERROR: blockCounts has %u tokens but count=%u\n", bi, count);
                 return -1;
             }
-            weightsSet = true;
-        } else if (k == "escape") {
+            blockCountsSet = true;
+                } else if (k == "tlsDepths") {
+            /* Parse "2048,256" into tlsDepths[]. Token count must equal `count`.
+             * Value 0 means use global tls_qbuf_pool_depth default. */
+            uint32_t di = 0;
+            std::string tok;
+            for (size_t p = 0; p <= v.size(); ++p) {
+                if (p == v.size() || v[p] == ',') {
+                    if (!tok.empty()) {
+                        if (di >= UMQ_SIZE_CLASS_MAX) {
+                            fprintf(stderr, "ERROR: tlsDepths has > %u tokens\n", UMQ_SIZE_CLASS_MAX);
+                            return -1;
+                        }
+                        tlsDepths[di++] = ParseSize(tok.c_str());
+                        tok.clear();
+                    }
+                } else {
+                    tok.push_back(v[p]);
+                }
+            }
+            if (di == 0) {
+                fprintf(stderr, "ERROR: tlsDepths is empty\n");
+                return -1;
+            }
+            if (di != count) {
+                fprintf(stderr, "ERROR: tlsDepths has %u tokens but count=%u\n", di, count);
+                return -1;
+            }
+            tlsDepthsSet = true;
+} else if (k == "escape") {
             escapeEnable = OnOffToBool(v.c_str(), true);
         } else if (k == "expThreshold") {
             expThreshold = (uint32_t)strtoul(v.c_str(), nullptr, 10);
@@ -704,22 +745,29 @@ int DoInit(const std::vector<std::string> &args)
     for (uint32_t i = 0; i < count; i++) {
         cfg.explicit_block_sizes[i] = blockSizes[i];
     }
-    cfg.disable_scale_cap = !scaleCapEnable;
+    cfg.disable_scale_cap = !scaleCapEnable; g_scale_cap_enabled = scaleCapEnable; g_block_size_count = count; for (uint32_t i = 0; i < count; i++) g_block_sizes[i] = blockSizes[i];
     /* tlsBudget/tlsExpandBudget: count-based depth caps (tls_qbuf_pool_depth/
      * tls_expand_qbuf_pool_depth). When 0, production uses defaults. */
     cfg.tls_qbuf_pool_depth = tlsBudget;
     cfg.expansion_size = expSlotSz;
     cfg.umq_buf_pool_max_size = poolMaxSz;
-    /* per_sc_weights[]: when weights= is set, use the explicit values (matches
-     * production umq_backend.cpp:70-72 memcpy of UmqSetting::UMQ_PER_SC_WEIGHTS).
+    /* per_sc_block_counts[]: when blockCounts= is set, use the explicit values.
      * Otherwise leave all-zero — production init_size_class_config() in
-     * umq_qbuf_pool.c:1595-1597 detects all-zero and falls back to all-1 equal
-     * weights. Setting weights[i]=0 makes SC i lazy (no initial reserve,
+     * init_size_class_config() uses total_size to auto-derive block counts.
+     * Setting blockCounts[i]=0 makes SC i lazy (no initial reserve,
      * expansion-pool-only — same semantics as the removed
-     * lazy_init_block_size_threshold field, but per-SC instead of threshold-based). */
-    if (weightsSet) {
+     */
+    if (blockCountsSet) {
         for (uint32_t i = 0; i < count; i++) {
-            cfg.per_sc_weights[i] = weights[i];
+            cfg.per_sc_block_counts[i] = blockCounts[i];
+        }
+    }
+    /* per_sc_tls_qbuf_pool_depth[]: when tlsDepths= is set, use the explicit
+     * values. Otherwise leave all-zero; production init_size_class_config()
+     * uses tls_qbuf_pool_depth as fallback for each sc. */
+    if (tlsDepthsSet) {
+        for (uint32_t i = 0; i < count; i++) {
+            cfg.per_sc_tls_qbuf_pool_depth[i] = tlsDepths[i];
         }
     }
     cfg.disable_malloc_escape = !escapeEnable;
@@ -769,29 +817,38 @@ int DoInit(const std::vector<std::string> &args)
             n += snprintf(blockSizesStr + n, sizeof(blockSizesStr) - n, "%s%u", (i ? "," : ""), blockSizes[i]);
         }
     }
-    char weightsStr[128] = {0};
-    if (weightsSet) {
+    char blockCountsStr[128] = {0};
+    if (blockCountsSet) {
         int n = 0;
         for (uint32_t i = 0; i < count; i++) {
-            n += snprintf(weightsStr + n, sizeof(weightsStr) - n, "%s%u", (i ? "," : ""), weights[i]);
+            n += snprintf(blockCountsStr + n, sizeof(blockCountsStr) - n, "%s%lu", (i ? "," : ""), (unsigned long)blockCounts[i]);
         }
     } else {
-        snprintf(weightsStr, sizeof(weightsStr), "default(1,1)");
+        snprintf(blockCountsStr, sizeof(blockCountsStr), "auto");
+    }
+    char tlsDepthsStr[128] = {0};
+    if (tlsDepthsSet) {
+        int n = 0;
+        for (uint32_t i = 0; i < count; i++) {
+            n += snprintf(tlsDepthsStr + n, sizeof(tlsDepthsStr) - n, "%s%lu", (i ? "," : ""), (unsigned long)tlsDepths[i]);
+        }
+    } else {
+        snprintf(tlsDepthsStr, sizeof(tlsDepthsStr), "default");
     }
 
     printf("pool inited ok (threads=%u count=%u mode=%s scaleCap=%s totalSz=%lu poolMaxSz=%lu "
-           "expSlotSz=%lu blockSizes=%s weights=%s escape=%s expThreshold=%u tlsExpandBudget=%lu)\n",
+           "expSlotSz=%lu blockSizes=%s blockCounts=%s tlsDepths=%s escape=%s expThreshold=%u tlsExpandBudget=%lu)\n",
            threads, count, (mode == UMQ_BUF_SPLIT ? "split" : "combine"),
            (scaleCapEnable ? "on" : "off"), (unsigned long)totalSz, (unsigned long)poolMaxSz,
-           (unsigned long)expSlotSz, blockSizesStr, weightsStr,
+           (unsigned long)expSlotSz, blockSizesStr, blockCountsStr, tlsDepthsStr,
            (escapeEnable ? "on" : "off"), expThreshold, (unsigned long)tlsExpandBudget);
     char act[512];
     snprintf(act, sizeof(act),
              "init threads=%u count=%u mode=%s scaleCap=%s totalSz=%lu poolMaxSz=%lu "
-             "expSlotSz=%lu blockSizes=%s weights=%s escape=%s expThreshold=%u tlsExpandBudget=%lu",
+             "expSlotSz=%lu blockSizes=%s blockCounts=%s tlsDepths=%s escape=%s expThreshold=%u tlsExpandBudget=%lu",
              threads, count, (mode == UMQ_BUF_SPLIT ? "split" : "combine"),
              (scaleCapEnable ? "on" : "off"), (unsigned long)totalSz, (unsigned long)poolMaxSz,
-             (unsigned long)expSlotSz, blockSizesStr, weightsStr,
+             (unsigned long)expSlotSz, blockSizesStr, blockCountsStr, tlsDepthsStr,
              (escapeEnable ? "on" : "off"), expThreshold, (unsigned long)tlsExpandBudget);
     g_actions.push_back(act);
     return 0;
@@ -944,23 +1001,30 @@ void DrainWorkerResult(Worker &w)
 
     /* Fetch DFX sc_info[] so we can map blk_size -> sc for each drained buf.
      * Safe to call here: serial path has only one worker active (others idle);
-     * parallel path requires SyncAll() to wait for all workers first. */
-    umq_qbuf_pool_stats_t stats;
-    memset(&stats, 0, sizeof(stats));
-    if (umq_stats_qbuf_pool_get(UMQ_INVALID_HANDLE, &stats) != 0 || stats.num == 0) {
-        fprintf(stderr, "ERROR: [t%u] umq_stats_qbuf_pool_get failed during drain\n", w.idx);
-        g_stress.total_alloc_errors++;
-        /* Still need to back-fill action slot in async path to avoid empty
-         * g_actions entry — record the failure inline. */
-        if (!g_stress_mode && w.has_async) {
-            char act[128];
-            snprintf(act, sizeof(act), "[t%u] alloc %u -> DFX FAILED", w.idx, w.task.size);
-            g_actions[w.pending_action_idx] = act;
+     * parallel path requires SyncAll() to wait for all workers first.
+     * scaleCap=off skips DFX: exp_pool slot_list is uninitialized, causing
+     * SIGSEGV in umq_qbuf_pool_info_get. Use simple size-class fallback. */
+    uint32_t first_sc = 0;
+    if (g_scale_cap_enabled) {
+        umq_qbuf_pool_stats_t stats;
+        memset(&stats, 0, sizeof(stats));
+        if (umq_stats_qbuf_pool_get(UMQ_INVALID_HANDLE, &stats) != 0 || stats.num == 0) {
+            fprintf(stderr, "ERROR: [t%u] umq_stats_qbuf_pool_get failed during drain\n", w.idx);
+            g_stress.total_alloc_errors++;
+            if (!g_stress_mode && w.has_async) {
+                char act[128];
+                snprintf(act, sizeof(act), "[t%u] alloc %u -> DFX FAILED", w.idx, w.task.size);
+                g_actions[w.pending_action_idx] = act;
+            }
+            return;
         }
-        return;
+        const umq_qbuf_pool_info_t *pinfo = &stats.qbuf_pool_info[0];
+        first_sc = BlkSizeToSc(w.task.first_blk_size, pinfo->sc_info, pinfo->sc_count);
+    } else if (w.task.first_blk_size > 0) {
+        for (uint32_t s = 0; s < g_block_size_count; s++) {
+            if (w.task.first_blk_size == g_block_sizes[s]) { first_sc = s; break; }
+        }
     }
-    const umq_qbuf_pool_info_t *pinfo = &stats.qbuf_pool_info[0];
-    uint32_t first_sc = BlkSizeToSc(w.task.first_blk_size, pinfo->sc_info, pinfo->sc_count);
 
     /* For async path: g_actions slot already reserved at dispatch time
      * (SIZE_MAX sentinel in stress mode — see DoAlloc async path).
@@ -1003,7 +1067,7 @@ void DrainWorkerResult(Worker &w)
                        w.next_orig_idx, (void *)buf->buf_data, buf->buf_size, buf->data_size, buf->headroom_size);
             } else {
                 uint32_t blk = BufToBlkSize(buf);
-                uint32_t sc = BlkSizeToSc(blk, pinfo->sc_info, pinfo->sc_count);
+                uint32_t sc = 0; if (g_scale_cap_enabled) { sc = BlkSizeToScFallback(blk); } else { for (uint32_t s = 0; s < g_block_size_count; s++) { if (blk == g_block_sizes[s]) { sc = s; break; } } }
                 bool isEscape = (buf->mempool_id == QBUF_POOL_MEMPOOL_ID_MAX);
                 printf("[t%u] buf#%u: sc=%u ptr=%p buf_size=%u data_size=%u headroom=%u%s\n", w.idx, w.next_orig_idx,
                        sc, (void *)buf->buf_data, buf->buf_size, buf->data_size, buf->headroom_size,
@@ -1193,7 +1257,12 @@ int DoInfo(const std::vector<std::string> &args)
     /* Pure DFX output: call umq_stats_qbuf_pool_get + umq_qbuf_pool_stats_to_str
      * and print the formatted string. Replaces the previous direct reads of
      * g_qbuf_pool.* / g_tls_register_head / g_exp_slot_table (the tool no
-     * longer #includes umq_qbuf_pool.c). */
+     * longer #includes umq_qbuf_pool.c).
+     * scaleCap=off: exp_pool slot_list uninitialized, DFX would SIGSEGV. */
+    if (!g_scale_cap_enabled) {
+        printf("(info unavailable: scaleCap=off, expansion pool not initialized)\n");
+        return 0;
+    }
     umq_qbuf_pool_stats_t stats;
     memset(&stats, 0, sizeof(stats));
     int ret = umq_stats_qbuf_pool_get(UMQ_INVALID_HANDLE, &stats);
@@ -1321,7 +1390,13 @@ int DoStatus(const std::vector<std::string> &args)
      * Pool state now sourced from DFX stats (umq_stats_qbuf_pool_get) instead
      * of direct reads of g_qbuf_pool.* / g_tls_register_head; the alloced
      * column stays tool-tracked (umq does not know which bufs are outstanding).
-     * The three-section visual frame is preserved. */
+     * The three-section visual frame is preserved.
+     * scaleCap=off: exp_pool slot_list uninitialized, DFX would SIGSEGV. */
+    if (!g_scale_cap_enabled) {
+        printf("pool state: (DFX unavailable: scaleCap=off)\n");
+        printf("==================================================\n");
+        return 0;
+    }
     printf("pool state (per-sc global/alloced/exp + per-thread tls):\n");
     umq_qbuf_pool_stats_t stats;
     memset(&stats, 0, sizeof(stats));
