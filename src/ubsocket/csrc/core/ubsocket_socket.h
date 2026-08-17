@@ -153,6 +153,14 @@ public:
     int NotifyReadable(bool epollout = false);
     int NotifyWritable();
 
+    /* RNR backpressure gate: transport implementations (e.g. UmqSocket) override
+     * this to suppress EPOLLOUT while the receiver is not ready. Default returns
+     * true so pure-TCP / non-RNR transports are unaffected. */
+    virtual bool CanNotifyWritable() const
+    {
+        return true;
+    }
+
     DataRx *GetRx()
     {
         return &rx_;
@@ -271,6 +279,11 @@ ALWAYS_INLINE int SocketBase::NotifyReadable(bool epollout)
 
 ALWAYS_INLINE int SocketBase::NotifyWritable()
 {
+    // RNR 反压期间不主动产生 EPOLLOUT 事件
+    if (!CanNotifyWritable()) {
+        return 0;
+    }
+
     const uint32_t current = events_.load(std::memory_order_acquire);
 
     // 如果上层还未关注 EPOLLOUT 事件，说明 UB 链路上的流控回复报文先于 `epoll_ctl(.., MOD, ..)` 到达了.

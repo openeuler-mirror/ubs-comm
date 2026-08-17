@@ -55,7 +55,8 @@ ssize_t ubs_post(int fd, const ubs_data_list_t *data_list)
         return -1;
     }
     SocketPtr holder;
-    if (GetUmqSocket(fd, holder) == nullptr) {
+    UmqSocket *umq_sock = GetUmqSocket(fd, holder);
+    if (umq_sock == nullptr) {
         UBS_VLOG_ERR("ubs_post get umq socket failed, fd: %d\n", fd);
         errno = EPIPE;
         return -1;
@@ -63,6 +64,11 @@ ssize_t ubs_post(int fd, const ubs_data_list_t *data_list)
     if (holder->State() == SOCK_STAT_CLOSE) {
         UBS_VLOG_ERR("ubs_post socket is closed, fd: %d\n", fd);
         errno = EPIPE;
+        return -1;
+    }
+    if (umq_sock->IsRnrBlocked()) {
+        UBS_VLOG_DEBUG("ubs_post socket is rnr blocked, fd: %d\n", fd);
+        errno = EAGAIN;
         return -1;
     }
     if (data_list->nsegs == 0) {

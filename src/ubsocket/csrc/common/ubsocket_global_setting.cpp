@@ -42,6 +42,7 @@ bool GlobalSetting::UBS_TX_POLLER_ACTIVE_YIELD = true;
 uint32_t GlobalSetting::UBS_TX_POLLER_SPIN_ROUNDS = 64;
 uint32_t GlobalSetting::UBS_TX_POLLER_BACKOFF_MAX_US = 200;
 uint32_t GlobalSetting::UBS_TX_POLLER_FALLBACK_MS = 100;
+bool GlobalSetting::UBS_RNR_BACKPRESSURE_ENABLED = true;      /* rnr backpressure flow control, default on */
 bool GlobalSetting::UBS_READ_GEN_CHECK_ENABLED = false;       /* design §6: gradual rollout, default off */
 uint32_t GlobalSetting::UBS_BIG_PIN_TIMEOUT_MARGIN_MS = 1000; /* design §6: brpc times out first */
 uint32_t GlobalSetting::UBS_GRACE_MS = 100;                 /* design §4.3: two-stage release grace */
@@ -108,6 +109,7 @@ uint32_t GlobalSetting::UBS_PORT_COOLDOWN_SEC = 60;
 #define ENV_TX_STAT_MAX_MB "UBSOCKET_TX_STAT_MAX_MB"
 #define ENV_TX_STAT_HEARTBEAT_SEC "UBSOCKET_TX_STAT_HEARTBEAT_SEC"
 #define ENV_READ_GEN_CHECK_ENABLED "UBS_READ_GEN_CHECK_ENABLED"
+#define ENV_RNR_BACKPRESSURE_ENABLED "UBSOCKET_RNR_BACKPRESSURE_ENABLED"
 #define ENV_BIG_PIN_TIMEOUT_MARGIN_MS "UBS_BIG_PIN_TIMEOUT_MARGIN_MS"
 #define ENV_GRACE_MS "UBS_GRACE_MS"
 
@@ -157,7 +159,8 @@ void GlobalSetting::AddRules() noexcept
                                     {ENV_TX_UNIFIED_POLL_ENABLED, false, "true|false"},
                                     {ENV_TX_POLLER_ACTIVE_YIELD, false, "true|false"},
                                     {ENV_TX_STAT_ENABLE, false, "true|false"},
-                                    {ENV_READ_GEN_CHECK_ENABLED, false, "true|false"}};
+                                    {ENV_READ_GEN_CHECK_ENABLED, false, "true|false"},
+                                    {ENV_RNR_BACKPRESSURE_ENABLED, false, "true|false"}};
 
     /* str not empty rules: name, required, maxLen */
     StrNotEmptyRule rules_str_not_empty[] = {{ENV_PROF_DUMP_PATH, false, UBSOCKET_TRACE_FILE_PATH_LEN_MAX},
@@ -428,6 +431,9 @@ Result GlobalSetting::LoadEnv() noexcept
     }
     if (GetEnvAndValidate(ENV_READ_GEN_CHECK_ENABLED, strEnvValue)) {
         UBS_READ_GEN_CHECK_ENABLED = Func::BoolFromStr(strEnvValue);
+    }
+    if (GetEnvAndValidate(ENV_RNR_BACKPRESSURE_ENABLED, strEnvValue)) {
+        UBS_RNR_BACKPRESSURE_ENABLED = Func::BoolFromStr(strEnvValue);
     }
     UBS_VLOG_INFO("[GlobalSetting] UBS_READ_GEN_CHECK_ENABLED=%d, UBS_BIG_PIN_TIMEOUT_MARGIN_MS=%u, UBS_GRACE_MS=%u\n",
                   static_cast<int>(UBS_READ_GEN_CHECK_ENABLED), UBS_BIG_PIN_TIMEOUT_MARGIN_MS, UBS_GRACE_MS);

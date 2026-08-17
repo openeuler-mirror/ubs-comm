@@ -197,6 +197,24 @@ public:
         return jetty_alloc_state_.load(std::memory_order_acquire);
     }
 
+    /* RNR backpressure: set when a soft RNR notification (透传) arrives from
+     * URMA while the WR is still being retried in flight. While blocked, the
+     * socket must not produce EPOLLOUT and writev/ubs_post must return EAGAIN. */
+    ALWAYS_INLINE bool IsRnrBlocked() const noexcept
+    {
+        return rnr_blocked_.load(std::memory_order_acquire);
+    }
+
+    ALWAYS_INLINE void SetRnrBlocked(bool blocked) noexcept
+    {
+        rnr_blocked_.store(blocked, std::memory_order_release);
+    }
+
+    bool CanNotifyWritable() const override
+    {
+        return !IsRnrBlocked();
+    }
+
     Result AddTxEvent(const SocketPtr &sock, int epoll_fd, struct epoll_event *event) override;
     Result DelTxEvent(const SocketPtr &sock, int epoll_fd) override;
     bool ShouldRegisterTxEvent() override;
@@ -252,6 +270,9 @@ private:
     std::unique_ptr<UmqBufferReceiveQueue> rxQueue;
 
     std::atomic<JettyAllocState> jetty_alloc_state_{JettyAllocState::IDLE};
+
+    // RNR 反压标志：置位期间抑制 EPOLLOUT 并使 writev/ubs_post 返回 EAGAIN
+    std::atomic<bool> rnr_blocked_{false};
 
     // 异常 CQE 时标记这些 port 不可用
     std::unique_ptr<umq_port_id_t[]> used_ports_;
