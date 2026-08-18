@@ -87,6 +87,9 @@ ssize_t DataTx::WriteV(const SocketPtr &sock, const struct iovec *iov, int iovcn
         PROF_END(CORE_WRITE_POST_SEND, false);
         PROF_END(CORE_WRITE, false);
         PROF_END(CORE_WRITE_BUILD_IOV, false);
+        errno = ENOBUFS;
+        UBS_VLOG_ERR("WriteV AllocTxBuf failed, fd: %d, ret: %d, errno: %d, errmsg: %s\n", fd_, -1, errno,
+                     Func::Error2Str(errno));
         return -1;
     }
 
