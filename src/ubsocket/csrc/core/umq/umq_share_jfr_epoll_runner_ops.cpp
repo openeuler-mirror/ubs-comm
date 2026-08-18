@@ -426,10 +426,13 @@ void UmqShareJfrEpollRunnerOps::RunUnifiedActiveLoop()
 {
     /* Tx-only overload: no main_umq available (TX_WAKE / TX_CQE_TIMER
      * branches), so skip RxPollQuantum and only sweep TX.
-     * sweep_orphan=false: don't poll orphan UMQs here, as this TX-only
-     * loop has no RX polling — orphan polling could spin and starve RX. */
+     * sweep_orphan=true: also poll main UMQ for orphan CQEs. Without this,
+     * during warmup RebuildTp, CQEs on stale jetty nodes are never reclaimed
+     * (TX-only path is the only poller running when no RX traffic), causing
+     * SQ-full (status:12) and packet loss. SweepOrphanPools is bounded
+     * (poll-to-empty), so the added latency is minimal. */
     if (!GlobalSetting::UBS_SHARE_JFR_LOOP_POLL_ENABLED) {
-        TxCqePoller::Instance().TxSweepOnce(false);
+        TxCqePoller::Instance().TxSweepOnce(true);
         /* Poll main umq RX: the 1ms timer fires this path; without RX poll,
          * CQEs that miss the SHARE_JFR interrupt cause multi-second stalls. */
         PollMainUmqRxAll();
@@ -451,7 +454,7 @@ void UmqShareJfrEpollRunnerOps::RunUnifiedActiveLoop()
         uint32_t idleRounds = 0;
         bool idleExit = false;
         for (uint32_t round = 0; round < MAX_ACTIVE_ROUNDS; ++round) {
-            bool progress = TxCqePoller::Instance().TxSweepOnce(false);
+            bool progress = TxCqePoller::Instance().TxSweepOnce(true);
             if (progress) {
                 idleRounds = 0;
                 backoffUs = BACKOFF_MIN_US;
