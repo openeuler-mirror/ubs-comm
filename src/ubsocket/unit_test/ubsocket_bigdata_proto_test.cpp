@@ -34,8 +34,9 @@ TEST_F(UbsProtoTest, WireSizesAreExact)
     EXPECT_EQ(sizeof(UbsCtrlHdr), UBS_CTRL_HDR_SIZE);
     EXPECT_EQ(sizeof(UbsSeg), UBS_SEG_SIZE);
     /* ub_mempool_info_t is opaque to ubsocket (no struct defined here); its
-     * header size is a wire-budget constant that must match umq's. */
-    EXPECT_EQ(UBS_MEMPOOL_INFO_HDR_SIZE, UMQ_MEMPOOL_INFO_HDR_SIZE);
+     * header size's match with umq's UMQ_MEMPOOL_INFO_HDR_SIZE is cross-checked
+     * at compile time in ubsocket_bigdata.cpp (sees both headers); this pure-
+     * header test does not pull in umq headers. */
 }
 
 /* design §4.1: 32 entries (inline=0) -> 2072B control region (24 + 32*64);
