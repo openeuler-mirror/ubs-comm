@@ -9,6 +9,7 @@
 
 #include "cli_client.h"
 #include <cstring>
+#include <vector>
 
 #include "common/ubsocket_common_includes.h"
 #include "core/ubsocket_socket_helper.h"
@@ -169,21 +170,48 @@ int CLIClient::ProcessQbufPool(int sockfd, CLIMessage &response)
         return -1;
     }
     uint32_t payloadLen = header.mDataSize;
-    if (payloadLen == 0 || payloadLen > maxResponseSize) {
-        CLI_LOG("Invalid paylaod size: %d\n", payloadLen);
+    if (payloadLen < sizeof(CLIDataHeader)) {
+        CLI_LOG("Invalid payload size: %d\n", payloadLen);
         return -1;
     }
 
-    if (!response.AllocateIfNeed(payloadLen)) {
+    uint32_t oneSockSize = sizeof(CLIDataHeader) + sizeof(CLIQbufPoolData);
+    if (payloadLen < oneSockSize) {
+        if (!response.AllocateIfNeed(sizeof(CLIDataHeader))) {
+            CLI_LOG("Failed to alloc response memory\n");
+            return -1;
+        }
+        if (SocketConnHelper::RecvSocketData(sockfd, response.Data(), sizeof(CLIDataHeader),
+              cliclientIoTimeoutMs) != static_cast<ssize_t>(sizeof(CLIDataHeader))) {
+            CLI_LOG("Failed to recv qbuf pool header\n");
+            return -1;
+        }
+        response.SetDataLen(sizeof(CLIDataHeader));
+        return 0;
+    }
+    if (!response.AllocateIfNeed(oneSockSize)) {
         CLI_LOG("Failed to alloc reponsese memory\n");
         return -1;
     }
-
-    if (SocketConnHelper::RecvSocketData(sockfd, response.Data(), payloadLen, cliclientIoTimeoutMs) != payloadLen) {
-        CLI_LOG("Failed to recv server msg\n");
+    if (SocketConnHelper::RecvSocketData(sockfd, response.Data(), oneSockSize, cliclientIoTimeoutMs) !=
+        static_cast<ssize_t>(oneSockSize)) {
+        CLI_LOG("Failed to recv first socket qbuf pool data\n");
         return -1;
     }
-    response.SetDataLen(payloadLen);
+    response.SetDataLen(oneSockSize);
+    uint32_t remainingLen = payloadLen - oneSockSize;
+    constexpr size_t discardBufSize = 4096;
+    std::vector<uint8_t> discardBuf(discardBufSize);
+    while (remainingLen > 0) {
+        uint32_t chunkSize = (remainingLen > discardBuf.size()) ? static_cast<uint32_t>(discardBuf.size()) :
+                                                                  remainingLen;
+        if (SocketConnHelper::RecvSocketData(sockfd, discardBuf.data(), chunkSize, cliclientIoTimeoutMs) !=
+            static_cast<ssize_t>(chunkSize)) {
+            CLI_LOG("Failed to discard remaining qbuf pool data\n");
+            return -1;
+        }
+        remainingLen -= chunkSize;
+    }
     return 0;
 }
 
