@@ -369,10 +369,10 @@ TEST_F(UbsProtoTest, GraceMsDefaultIs100)
 TEST_F(UbsProtoTest, CtrlWireLenWith24BHeader)
 {
     const uint32_t infos = 32 * UBS_MEMPOOL_INFO_HDR_SIZE;
-    /* 24 (hdr) + 32 * (16 seg + 20 info) = 24 + 1152 = 1176 */
-    EXPECT_EQ(p::ctrl_wire_len(32, infos, 0), 1176u);
-    /* 1176 + 1024 = 2200 */
-    EXPECT_EQ(p::ctrl_wire_len(32, infos, 1024), 2200u);
+    /* 24 (hdr) + 32 * (16 seg + 24 info) = 24 + 1280 = 1304 */
+    EXPECT_EQ(p::ctrl_wire_len(32, infos, 0), 1304u);
+    /* 1304 + 1024 = 2328 */
+    EXPECT_EQ(p::ctrl_wire_len(32, infos, 1024), 2328u);
     /* All within 4064B budget */
     EXPECT_LE(p::ctrl_wire_len(32, infos, 0), UBS_CTRL_BODY_MAX);
     EXPECT_LE(p::ctrl_wire_len(32, infos, 1024), UBS_CTRL_BODY_MAX);
