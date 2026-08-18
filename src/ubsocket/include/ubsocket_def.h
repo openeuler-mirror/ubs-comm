@@ -101,9 +101,10 @@ typedef struct {
      */
     void (*dispatch_flush)();
     /*
-     * optional; host-provided yield for the unified active loop's
-     * inter-round yield (e.g. brpc's bthread yield). NULL falls back to
-     * sched_yield (dedicated-pthread semantics).
+     * Optional host-provided cooperative yield. It may be called from a
+     * poller loop or synchronous teardown, on either a worker fiber or a
+     * regular pthread, and must not depend on poller-local state. NULL falls
+     * back to sched_yield (dedicated-pthread semantics).
      */
     void (*poller_yield)();
 } u_external_poller_ops_t;

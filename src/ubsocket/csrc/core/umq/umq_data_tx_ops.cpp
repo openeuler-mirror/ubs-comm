@@ -13,6 +13,7 @@
 #include "common/ubsocket_common_includes.h"
 #include "common/ubsocket_defines.h"
 #include "common/ubsocket_port_cooldown.h"
+#include "core/ubsocket_event_epoll.h"
 #include "core/ubsocket_tx_cqe_poller.h"
 #include "umq_buf_converter.h"
 #include "umq_errno_converter.h"
@@ -755,6 +756,7 @@ void UmqTxOps::FlushTx(Socket *sock, uint32_t timeout_ms)
     int poll_cnt = 0;
     ops_error_code err_code = ops_error_code::OK;
     auto start_ms = SocketConnHelper::GetTimeMs();
+    uint64_t next_yield_ms = start_ms + 1;
     do {
         if (SocketConnHelper::IsTimeout(start_ms, timeout_ms)) {
             /* If a timeout is triggered here, it would indicate a memory leak.
@@ -769,6 +771,17 @@ void UmqTxOps::FlushTx(Socket *sock, uint32_t timeout_ms)
         }
 
         poll_total_cnt += static_cast<uint32_t>(poll_cnt);
+        /* Fallback synchronous teardown may wait for the full destroy timeout.
+         * Yield periodically while no CQE arrives so it cannot monopolize a
+         * host worker for that entire interval. */
+        const uint64_t now_ms = SocketConnHelper::GetTimeMs();
+        if (poll_cnt == 0 && now_ms >= next_yield_ms && sock->Type() != SocketType::SOCK_TYPE_COUNT &&
+            poll_total_cnt < threshold && err_code != ops_error_code::FATAL_ERROR) {
+            PollerYield();
+            next_yield_ms = SocketConnHelper::GetTimeMs() + 1;
+        } else if (poll_cnt > 0) {
+            next_yield_ms = now_ms + 1;
+        }
     } while (sock->Type() != SocketType::SOCK_TYPE_COUNT && poll_total_cnt < threshold &&
              err_code != ops_error_code::FATAL_ERROR);
 
