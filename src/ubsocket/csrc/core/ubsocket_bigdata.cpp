@@ -402,7 +402,6 @@ void SweepExpiredPinned(UbsBigdataSocketState *state)
 static_assert(UBS_MEMPOOL_INFO_HDR_SIZE == UMQ_MEMPOOL_INFO_HDR_SIZE,
               "ubsocket and umq mempool-info header sizes must match");
 constexpr uint32_t UBS_URMA_SEG_T_SIZE = 48; /* sizeof(urma_seg_t), for sanity bounds */
-constexpr uint32_t UBS_URMA_SEG_BLOB_MAX = UBS_URMA_SEG_T_SIZE + UBS_MEMPOOL_INFO_SEG_EXT_MAX;
 
 /*
  * Build a SMALL_DATA packet for one small segment (design §5.2). The data region
@@ -551,7 +550,7 @@ struct OfferBuilder {
         if (nsegs >= UBS_SEG_MAX) {
             return false;
         }
-        const uint32_t next_infos = infos_bytes + UBS_MEMPOOL_INFO_HDR_SIZE + UBS_URMA_SEG_BLOB_MAX;
+        const uint32_t next_infos = infos_bytes + UMQ_MEMPOOL_INFO_MAX_SIZE;
         return proto::ctrl_offer_layout_valid(static_cast<uint16_t>(nsegs + 1),
                                               static_cast<uint16_t>(nsegs + 1),
                                               next_infos, 0);
@@ -562,7 +561,7 @@ struct OfferBuilder {
         /* Allocate for the maximum possible fill (32 entries) up front; the
          * 4064B budget is always <= 2072B at inline_data_len=0 (24 + 32*64) so
          * this is bounded and cheap. */
-        const uint32_t per_entry = UBS_SEG_SIZE + UBS_MEMPOOL_INFO_HDR_SIZE + UBS_URMA_SEG_BLOB_MAX;
+        const uint32_t per_entry = UBS_SEG_SIZE + UMQ_MEMPOOL_INFO_MAX_SIZE;
         const uint32_t cap = UBS_CTRL_HDR_SIZE + UBS_SEG_MAX * per_entry;
         ctrl = UmqApi::umq_buf_alloc(cap, 1, umqh, nullptr);
         if (ctrl == nullptr) {
@@ -658,7 +657,7 @@ struct OfferBuilder {
         uint8_t *out = info_cursor;
         uint32_t blob_len = 0;
         if (UmqApi::umq_mempool_info_get(umqh, qbuf->mempool_id, out,
-                                         UBS_MEMPOOL_INFO_HDR_SIZE + UBS_URMA_SEG_BLOB_MAX, &blob_len) != 0) {
+                                         UMQ_MEMPOOL_INFO_MAX_SIZE, &blob_len) != 0) {
             UBS_VLOG_ERR("PostRead umq_mempool_info_get failed, data: %u, seg: %u, mempool_id: %u\n", data, seg,
                          qbuf->mempool_id);
             return false;
@@ -666,7 +665,7 @@ struct OfferBuilder {
         /* Sanity bounds only: umq wrote blob_len bytes; trust it within the
          * [header+plain_seg, header+max_seg] range without inspecting fields. */
         if (blob_len < UBS_MEMPOOL_INFO_HDR_SIZE + UBS_URMA_SEG_T_SIZE ||
-            blob_len > UBS_MEMPOOL_INFO_HDR_SIZE + UBS_URMA_SEG_BLOB_MAX) {
+            blob_len > UMQ_MEMPOOL_INFO_MAX_SIZE) {
             UBS_VLOG_ERR("FillWireMempoolInfo bad blob_len=%u, mempool_id: %u\n", blob_len, qbuf->mempool_id);
             return false;
         }
