@@ -187,8 +187,9 @@ static PoolMemBreakdown CalcPoolOsMemClaimed(const umq_qbuf_pool_stats_t &stats)
         return r;
     }
     const umq_qbuf_pool_info_t *pinfo = &stats.qbuf_pool_info[0];
-    r.initial = pinfo->total_size;
+    /* total_size now includes expansion memory; subtract it to get init-only size. */
     r.expansion = pinfo->config.exp_total_mem_pool_size;
+    r.initial = pinfo->total_size - r.expansion;
     /* escape_alloc硬编码 sc=0 (umq_qbuf_pool.c:1919); each escape buf occupies
      * blk_size(sc0) + sizeof(umq_buf_t) bytes (umq_qbuf_pool.c:1877). */
     r.escape = stats.escape_buf_cnt * (uint64_t)(pinfo->sc_info[0].blk_size + pinfo->umq_buf_t_size);

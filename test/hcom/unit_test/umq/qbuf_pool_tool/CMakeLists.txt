@@ -36,6 +36,7 @@ add_executable(qbuf_pool_tool
     ${HCOM_ROOT}/src/hcom/umq/src/umq_dfx_api_str.c
     ${HCOM_ROOT}/src/hcom/umq/src/qbuf/umq_qbuf_pool.c
     ${HCOM_ROOT}/src/hcom/umq/src/qbuf/umq_qbuf_pool_base.c
+    ${HCOM_ROOT}/src/hcom/umq/src/qbuf/umq_rx_qbuf_pool.c
     ${HCOM_ROOT}/src/hcom/umq/util/urpc_thread_closure.cpp
     ${HCOM_ROOT}/src/hcom/umq/util/urpc_id_generator.c
     ${HCOM_ROOT}/src/hcom/umq/util/urpc_bitmap.c
