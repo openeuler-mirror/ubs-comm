@@ -189,14 +189,6 @@ constexpr inline uint64_t mark_big_ctrl(uint64_t imm_data) noexcept
     return imm_data | UBS_IMM_BIG_CTRL_BIT;
 }
 
-/* Remote mempool import state (mirrors umq_ub_impl.h definitions).
- * Used by DoReadOffer to decide import/reuse/re-import/abort. */
-constexpr int UBS_REMOTE_MEMPOOL_STATE_ERR             = -1;  /* parameter error */
-constexpr int UBS_REMOTE_MEMPOOL_STATE_REUSE           = 0;   /* version matches: reuse */
-constexpr int UBS_REMOTE_MEMPOOL_STATE_NEED_IMPORT     = 1;   /* not imported: first import */
-constexpr int UBS_REMOTE_MEMPOOL_STATE_NEED_REIMPORT   = 2;   /* version grew: re-import */
-constexpr int UBS_REMOTE_MEMPOOL_STATE_VERSION_ROLLBACK = 3;  /* version rollback: protocol error */
-
 constexpr inline uint64_t mark_small_data(uint64_t imm_data) noexcept
 {
     return imm_data & ~UBS_IMM_BIG_CTRL_BIT;

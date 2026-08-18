@@ -1422,8 +1422,8 @@ void DoReadOffer(const SocketPtr &sock, uint64_t umqh, umq_buf_t *qbuf)
 
     /* Import every carried mempool per its version (design §3.5). The backend
      * returns UBS_REMOTE_MEMPOOL_STATE_REUSE = cached version matches, UBS_REMOTE_MEMPOOL_STATE_NEED_IMPORT = need import,
-     * UBS_REMOTE_MEMPOOL_STATE_NEED_REIMPORT = version grew (unimport & re-import), UBS_REMOTE_MEMPOOL_STATE_VERSION_ROLLBACK = version rollback (protocol
-     * error, send READ_ABORT), UBS_REMOTE_MEMPOOL_STATE_ERR = error. For 1/2 we feed the wire info back
+     * UBS_REMOTE_MEMPOOL_STATE_NEED_REIMPORT = version grew (unimport & re-import)
+     * UBS_REMOTE_MEMPOOL_STATE_ERR = error.
      * through umq_mempool_info_set, which records the carried version on the
      * imported entry for the next decision. */
     PROF_START(UBS_NATIVE_MEMPOOL_IMPORT);
@@ -1434,19 +1434,12 @@ void DoReadOffer(const SocketPtr &sock, uint64_t umqh, umq_buf_t *qbuf)
         int st = UmqApi::umq_remote_mempool_state_check(umqh, info, info_len);
         UBS_DATAPATH_LOG("[datapath] mempool state, fd: %d, seq: %llu, slot: %u, info_len: %u, state: %d\n",
                          recv_fd, static_cast<unsigned long long>(ctrl->seq), i, info_len, st);
-        if (st == proto::UBS_REMOTE_MEMPOOL_STATE_REUSE) {
+        if (st == UMQ_REMOTE_MEMPOOL_STATE_REUSE) {
             info_ptr += info_len;
             continue;
         }
-        if (st == proto::UBS_REMOTE_MEMPOOL_STATE_ERR) {
+        if (st == UMQ_REMOTE_MEMPOOL_STATE_ERR) {
             UBS_VLOG_ERR("DoReadOffer mempool state query failed, fd: %d, seq: %llu, info_len: %u\n", recv_fd,
-                         static_cast<unsigned long long>(ctrl->seq), info_len);
-            SendSimpleCtrl(state, recv_fd, umqh, UBS_READ_ABORT, ctrl->seq, sock);
-            free_offer_on_return();
-            return;
-        }
-        if (st == proto::UBS_REMOTE_MEMPOOL_STATE_VERSION_ROLLBACK) {
-            UBS_VLOG_ERR("DoReadOffer mempool version rollback, fd: %d, seq: %llu, info_len: %u\n", recv_fd,
                          static_cast<unsigned long long>(ctrl->seq), info_len);
             SendSimpleCtrl(state, recv_fd, umqh, UBS_READ_ABORT, ctrl->seq, sock);
             free_offer_on_return();
