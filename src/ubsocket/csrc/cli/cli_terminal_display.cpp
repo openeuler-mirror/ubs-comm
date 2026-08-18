@@ -23,6 +23,9 @@ static constexpr int MAX_FLOW_CONTROL_STR = 4096;
 constexpr int COL_WIDTH_MIN = 20;
 constexpr int COL_WIDTH_MAX = 30;
 constexpr int PROF_VALUE_SUM = 7;
+constexpr int STAT_STR_BUF_SIZE = 8192;
+constexpr int PERF_STAT_STR_BUF_SIZE = 16384;
+constexpr int TIME_STR_BUF_SIZE = 80;
 
 char *In6AddrToFullStr(const struct in6_addr *in6Addr, char *dstBuf, size_t bufSize)
 {
@@ -393,7 +396,7 @@ std::string TerminalDisplay::ConvertTimeToString(uint64_t timestamp)
     struct tm time_struct;
     time_t time_seconds = static_cast<time_t>(timestamp);
     localtime_r(&time_seconds, &time_struct);
-    char buffer[80];
+    char buffer[TIME_STR_BUF_SIZE];
     (void)strftime(buffer, sizeof(buffer), "%Y-%m-%d %H:%M:%S", &time_struct);
     return std::string(buffer);
 }
@@ -417,34 +420,23 @@ void TerminalDisplay::DisplayQbufPoolInfo(uint8_t *data, uint32_t dataLen)
         CLI_LOG("Invalid data, data is null\n");
         return;
     }
-    uint32_t headerSize = sizeof(CLIDataHeader);
-    if (dataLen < headerSize) {
+    uint32_t oneSockSize = sizeof(CLIDataHeader) + sizeof(CLIQbufPoolData);
+    if (dataLen < oneSockSize) {
         CLI_LOG("Invalid data size\n");
         return;
     }
     CLIDataHeader header{};
-    memcpy(&header, data, headerSize);
+    memcpy(&header, data, sizeof(CLIDataHeader));
 
-    uint32_t SocketNum = header.socketNum;
-    uint32_t expectedSize = headerSize + SocketNum * sizeof(CLIQbufPoolData);
-    if (dataLen != expectedSize) {
-        CLI_LOG("Invalid data size\n");
-        return;
-    }
-    // print data
     Refresh();
     PrintHeader(header);
 
-    char qbufPoolStatStr[8192] = {}; // 8KB buffer for qbuf pool stats
-    CLIQbufPoolData *sockData = reinterpret_cast<CLIQbufPoolData *>(data + headerSize);
-    for (uint32_t i = 0; i < SocketNum; i++) {
-        if (umq_qbuf_pool_stats_to_str(&(sockData->umqQbufPoolStat), qbufPoolStatStr, sizeof(qbufPoolStatStr)) < 0) {
-            CLI_LOG("Failed to generate qbuf pool info string\n");
-        }
-        printf("Socket %d:\n", i);
-        printf("%s", qbufPoolStatStr);
-        sockData += 1;
+    char qbufPoolStatStr[STAT_STR_BUF_SIZE] = {};
+    CLIQbufPoolData *sockData = reinterpret_cast<CLIQbufPoolData *>(data + sizeof(CLIDataHeader));
+    if (umq_qbuf_pool_stats_to_str(&(sockData->umqQbufPoolStat), qbufPoolStatStr, sizeof(qbufPoolStatStr)) < 0) {
+        CLI_LOG("Failed to generate qbuf pool info string\n");
     }
+    printf("%s", qbufPoolStatStr);
     NewLine();
     printf("%sPress Ctrl+C to exit%s\n", colorBold, colorReset);
 }
@@ -473,7 +465,7 @@ void TerminalDisplay::DisplayUmqInfo(uint8_t *data, uint32_t dataLen)
     Refresh();
     PrintHeader(header);
 
-    char umqInfoStr[8192] = {}; // 8KB buffer for umq info
+    char umqInfoStr[STAT_STR_BUF_SIZE] = {};
     CLIUmqInfoData *sockData = reinterpret_cast<CLIUmqInfoData *>(data + headerSize);
     for (uint32_t i = 0; i < SocketNum; i++) {
         if (umq_info_to_str(&(sockData->umqInfo), umqInfoStr, sizeof(umqInfoStr)) < 0) {
@@ -511,7 +503,7 @@ void TerminalDisplay::DisplayIoPacketInfo(uint8_t *data, uint32_t dataLen)
     Refresh();
     PrintHeader(header);
 
-    char ioPacketStatStr[8192] = {}; // 8KB buffer for io packet stats
+    char ioPacketStatStr[STAT_STR_BUF_SIZE] = {};
     CLIIoPacketData *sockData = reinterpret_cast<CLIIoPacketData *>(data + headerSize);
     for (uint32_t i = 0; i < SocketNum; i++) {
         if (umq_io_stats_to_str(&(sockData->umqPacketStat), ioPacketStatStr, sizeof(ioPacketStatStr)) < 0) {
@@ -549,7 +541,7 @@ void TerminalDisplay::DisplayUmqPerfInfo(uint8_t *data, uint32_t dataLen)
     Refresh();
     PrintHeader(header);
 
-    char umqPerfStatStr[16384] = {}; // 16KB buffer for umq perf stats
+    char umqPerfStatStr[PERF_STAT_STR_BUF_SIZE] = {};
     CLIUmqPerfData *sockData = reinterpret_cast<CLIUmqPerfData *>(data + headerSize);
     for (uint32_t i = 0; i < SocketNum; i++) {
         if (umq_stats_perf_to_str(&(sockData->umqPerfStat), umqPerfStatStr, sizeof(umqPerfStatStr)) < 0) {
