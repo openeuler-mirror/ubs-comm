@@ -299,7 +299,8 @@ bool UmqShareJfrEpollRunnerOps::RxPollQuantum(uint64_t main_umq)
     }
 
     if (ioPollNum != 0) {
-        umq_alloc_option_t alloc_option = {UMQ_ALLOC_FLAG_HEAD_ROOM_SIZE, sizeof(ock::ubs::Block)};
+        umq_alloc_option_t alloc_option = {UMQ_ALLOC_FLAG_HEAD_ROOM_SIZE | UMQ_ALLOC_FLAG_POOL_TYPE,
+                                           sizeof(ock::ubs::Block), UMQ_ALLOC_POOL_RX};
         uint32_t sc_counts[UMQ_SIZE_CLASS_MAX] = {0};
         UmqSetting::CountBufByClass(buf, ioPollNum, sc_counts, UMQ_SIZE_CLASS_MAX);
         umq_buf_t *sc_lists[UMQ_SIZE_CLASS_MAX] = {nullptr};
