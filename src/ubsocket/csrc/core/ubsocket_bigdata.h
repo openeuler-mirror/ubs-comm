@@ -98,6 +98,12 @@ public:
      * Stage 2: after grace period, DecRef blocks and erase.
      */
     static void SweepExpiredForSocket(const SocketPtr &sock);
+    /* True when this socket still needs the TX poller's per-round attention
+     * on the bigdata side: READs queued in pending_reads (RetryPendingReads),
+     * pinned entries / receiver ctxs with a deadline (SweepExpired). Used by
+     * TxCqePoller to decide whether a socket stays in its active set (see
+     * TxCqePoller::MarkActive). */
+    static bool NeedsPollerAttention(const SocketPtr &sock);
 
     /*
      * design §9 (A8): monitoring counters for gen check / timeout release.

@@ -189,6 +189,10 @@ void TxCqePoller::Stop()
         sockets_.clear();
         orphan_main_umqs_.clear();
     }
+    {
+        std::lock_guard<std::mutex> lk(active_mutex_);
+        active_.clear();
+    }
     /* Join the reaper; it drains the retire list before exiting (see StopReaper). */
     StopReaper();
 
@@ -201,6 +205,90 @@ void TxCqePoller::Stop()
 void TxCqePoller::NotifyInflight() noexcept
 {
     any_inflight_.store(true, std::memory_order_release);
+}
+
+void TxCqePoller::MarkActive(Socket *sock) noexcept
+{
+    if (sock == nullptr) {
+        return;
+    }
+    /* Dekker with RetainOrDrop: the caller has just made this socket need a
+     * sweep (posted a WR / queued a READ / armed a deadline); the fence
+     * orders that store before the flag load below, and RetainOrDrop fences
+     * between its flag clear and its re-check — so either we see the flag
+     * cleared (and enqueue) or the sweep sees our work (and retains). */
+    std::atomic_thread_fence(std::memory_order_seq_cst);
+    if (sock->tx_poller_active_.load(std::memory_order_relaxed)) {
+        return; /* already in the active set (common case: 2nd+ WR on a busy link) */
+    }
+    if (stopped_.load(std::memory_order_acquire)) {
+        return;
+    }
+    if (sock->tx_poller_active_.exchange(true, std::memory_order_acq_rel)) {
+        return;
+    }
+    SocketPtr ref(sock);
+    std::lock_guard<std::mutex> lk(active_mutex_);
+    active_.push_back(std::move(ref));
+}
+
+size_t TxCqePoller::ActiveCount() const noexcept
+{
+    std::lock_guard<std::mutex> lk(active_mutex_);
+    return active_.size();
+}
+
+void TxCqePoller::SnapshotActive(std::vector<SocketPtr> &out) noexcept
+{
+    std::lock_guard<std::mutex> lk(active_mutex_);
+    out = active_;
+}
+
+void TxCqePoller::RebuildActive(std::vector<SocketPtr> &survivors, size_t snapshot_size) noexcept
+{
+    std::lock_guard<std::mutex> lk(active_mutex_);
+    /* Producers only append, so active_[0, snapshot_size) is exactly what we
+     * snapshotted; everything after it arrived during the sweep and is kept. */
+    if (active_.size() > snapshot_size) {
+        survivors.insert(survivors.end(), std::make_move_iterator(active_.begin() + snapshot_size),
+                         std::make_move_iterator(active_.end()));
+    }
+    active_.swap(survivors);
+}
+
+static bool SocketNeedsSweep(const SocketPtr &sock, SocketBase *sockBase) noexcept
+{
+    if (sockBase != nullptr) {
+        DataTxOps *txOps = sockBase->GetTx()->GetTxOps();
+        if (txOps != nullptr &&
+            txOps->tx_queue_avail_num_.load(std::memory_order_acquire) != GlobalSetting::UBS_TX_DEPTH) {
+            return true; /* in-flight TX WRs: CQEs to reap */
+        }
+    }
+    return UbsBigdata::NeedsPollerAttention(sock); /* pending/posted READs, deadline pins/ctxs */
+}
+
+void TxCqePoller::RetainOrDrop(const SocketPtr &sock, SocketBase *sockBase, std::vector<SocketPtr> &survivors) noexcept
+{
+    if (sock->tx_poller_slot_.load(std::memory_order_acquire) < 0) {
+        /* Deregistered (DelSocket ran): nobody polls it any more, drop. */
+        sock->tx_poller_active_.store(false, std::memory_order_release);
+        return;
+    }
+    if (SocketNeedsSweep(sock, sockBase)) {
+        survivors.push_back(sock);
+        return;
+    }
+    /* Looks idle: clear the flag, fence, re-check (see MarkActive). */
+    sock->tx_poller_active_.store(false, std::memory_order_relaxed);
+    std::atomic_thread_fence(std::memory_order_seq_cst);
+    if (SocketNeedsSweep(sock, sockBase)) {
+        if (!sock->tx_poller_active_.exchange(true, std::memory_order_acq_rel)) {
+            survivors.push_back(sock); /* we re-own the entry */
+        }
+        /* else a producer already re-marked it and appended a fresh entry
+         * after our snapshot — RebuildActive keeps that one; drop ours. */
+    }
 }
 
 bool TxCqePoller::AnyTxInflight() const noexcept
@@ -234,12 +322,23 @@ void TxCqePoller::AddSocket(const SocketPtr &sock)
     }
 
     Locker sLock(mutex_);
-    for (const auto &item : sockets_) {
-        if (item == sock) {
-            return;
-        }
+    /* O(1) membership via the socket's slot: a valid slot that still points
+     * at this very socket means "already registered". (A stale slot — e.g.
+     * after Stop() cleared the registry — is treated as not registered.) */
+    const int32_t slot = sock->tx_poller_slot_.load(std::memory_order_relaxed);
+    if (slot >= 0 && static_cast<size_t>(slot) < sockets_.size() && sockets_[slot].Get() == sock.Get()) {
+        return;
     }
+    sock->tx_poller_slot_.store(static_cast<int32_t>(sockets_.size()), std::memory_order_release);
     sockets_.push_back(sock);
+    sLock.Unlock();
+    /* If the socket already has work (a WR posted before registration, e.g.
+     * a handshake-time send), put it into the active set now: a sweep that
+     * ran in between dropped it as "not registered". */
+    auto sockBase = RefDynamicCast<SocketBase>(sock);
+    if (SocketNeedsSweep(sock, sockBase.Get())) {
+        MarkActive(sock);
+    }
 }
 
 void TxCqePoller::DelSocket(const SocketPtr &sock)
@@ -249,12 +348,19 @@ void TxCqePoller::DelSocket(const SocketPtr &sock)
     }
 
     Locker sLock(mutex_);
-    for (auto it = sockets_.begin(); it != sockets_.end(); ++it) {
-        if (*it == sock) {
-            sockets_.erase(it);
-            break;
+    /* O(1) swap-remove via the slot; the moved-in socket gets the vacated
+     * slot. Deregistration is what makes a later sweep drop this socket
+     * from the active set (see RetainOrDrop). */
+    const int32_t slot = sock->tx_poller_slot_.load(std::memory_order_relaxed);
+    if (slot >= 0 && static_cast<size_t>(slot) < sockets_.size() && sockets_[slot].Get() == sock.Get()) {
+        const size_t last = sockets_.size() - 1;
+        if (static_cast<size_t>(slot) != last) {
+            sockets_[slot] = std::move(sockets_[last]);
+            sockets_[slot]->tx_poller_slot_.store(slot, std::memory_order_release);
         }
+        sockets_.pop_back();
     }
+    sock->tx_poller_slot_.store(-1, std::memory_order_release);
     /* NOTE: no deferral here. EpollCtlDel (our caller) runs from brpc's
      * RemoveConsumer, which happens BEFORE brpc closes the fd — the socket
      * is still live in the ArraySet and brpc may still touch it. Retiring
@@ -413,43 +519,46 @@ void TxCqePoller::PollAllSockets() noexcept
         return;
     }
 
+    /* Only the ACTIVE set is visited (see MarkActive): sockets with in-flight
+     * TX WRs or bigdata work. Idle links — the vast majority at scale — are
+     * not touched at all, so a round costs O(active), not O(all sockets). */
     std::vector<SocketPtr> activeSockets;
-    {
-        Locker sLock(mutex_);
-        activeSockets = sockets_;
-    }
+    SnapshotActive(activeSockets);
+    const size_t snapshot_size = activeSockets.size();
+    std::vector<SocketPtr> survivors;
+    survivors.reserve(snapshot_size);
 
     for (const auto &sock : activeSockets) {
         if (stopped_.load(std::memory_order_relaxed)) {
             break;
         }
-        if (sock != nullptr) {
-            auto sockBase = RefDynamicCast<SocketBase>(sock);
-            if (sockBase != nullptr) {
-                DataTxOps *txOps = sockBase->GetTx()->GetTxOps();
-                if (txOps != nullptr) {
-                    /* Skip sockets with no in-flight TX WRs: when all SQ
-                     * slots are available (tx_queue_avail_num_ ==
-                     * UBS_TX_DEPTH), there is nothing to drain. This
-                     * avoids a wasted umq_poll round-trip per idle socket
-                     * on every 1 ms timer tick. */
-                    if (txOps->tx_queue_avail_num_.load(std::memory_order_relaxed) == GlobalSetting::UBS_TX_DEPTH) {
-                        UbsBigdata::RetryPendingReadsForSocket(sock);
-                        UbsBigdata::SweepExpiredForSocket(sock);
-                        continue;
-                    }
-                    /* poll_to_empty: reclaim ALL pending TX CQEs, not just
-                     * one batch. PollTx's state-gated third branch only polls
-                     * once when tx_queue_avail_num_ > 0, which lets CQEs
-                     * accumulate under high throughput and stall the SQ
-                     * (status:12). ForceDrainTx loops until empty. */
-                    txOps->ForceDrainTx(sock.Get());
-                }
-                UbsBigdata::RetryPendingReadsForSocket(sock);
-                UbsBigdata::SweepExpiredForSocket(sock);
-            }
+        if (sock == nullptr) {
+            continue;
         }
+        if (sock->tx_poller_slot_.load(std::memory_order_acquire) < 0) {
+            /* DelSocket ran (brpc RemoveConsumer; the reaper may already be
+             * tearing the UMQ down): do not touch it, just forget it. */
+            sock->tx_poller_active_.store(false, std::memory_order_release);
+            continue;
+        }
+        auto sockBase = RefDynamicCast<SocketBase>(sock);
+        if (sockBase != nullptr) {
+            DataTxOps *txOps = sockBase->GetTx()->GetTxOps();
+            if (txOps != nullptr &&
+                txOps->tx_queue_avail_num_.load(std::memory_order_relaxed) != GlobalSetting::UBS_TX_DEPTH) {
+                /* poll_to_empty: reclaim ALL pending TX CQEs, not just
+                 * one batch. PollTx's state-gated third branch only polls
+                 * once when tx_queue_avail_num_ > 0, which lets CQEs
+                 * accumulate under high throughput and stall the SQ
+                 * (status:12). ForceDrainTx loops until empty. */
+                txOps->ForceDrainTx(sock.Get());
+            }
+            UbsBigdata::RetryPendingReadsForSocket(sock);
+            UbsBigdata::SweepExpiredForSocket(sock);
+        }
+        RetainOrDrop(sock, sockBase.Get(), survivors);
     }
+    RebuildActive(survivors, snapshot_size);
 }
 
 bool TxCqePoller::TxSweepOnce(bool sweep_orphan, bool quick_poll) noexcept
@@ -458,11 +567,12 @@ bool TxCqePoller::TxSweepOnce(bool sweep_orphan, bool quick_poll) noexcept
         return false;
     }
 
+    /* Only the ACTIVE set is visited (see MarkActive / PollAllSockets). */
     std::vector<SocketPtr> activeSockets;
-    {
-        Locker sLock(mutex_);
-        activeSockets = sockets_;
-    }
+    SnapshotActive(activeSockets);
+    const size_t snapshot_size = activeSockets.size();
+    std::vector<SocketPtr> survivors;
+    survivors.reserve(snapshot_size);
 
     bool anyProgress = false;
     for (const auto &sock : activeSockets) {
@@ -472,8 +582,13 @@ bool TxCqePoller::TxSweepOnce(bool sweep_orphan, bool quick_poll) noexcept
         if (sock == nullptr) {
             continue;
         }
+        if (sock->tx_poller_slot_.load(std::memory_order_acquire) < 0) {
+            sock->tx_poller_active_.store(false, std::memory_order_release); /* deregistered: forget it */
+            continue;
+        }
         auto sockBase = RefDynamicCast<SocketBase>(sock);
         if (sockBase == nullptr) {
+            RetainOrDrop(sock, nullptr, survivors);
             continue;
         }
         DataTxOps *txOps = sockBase->GetTx()->GetTxOps();
@@ -482,6 +597,7 @@ bool TxCqePoller::TxSweepOnce(bool sweep_orphan, bool quick_poll) noexcept
             if (txOps->tx_queue_avail_num_.load(std::memory_order_relaxed) == GlobalSetting::UBS_TX_DEPTH) {
                 UbsBigdata::RetryPendingReadsForSocket(sock);
                 UbsBigdata::SweepExpiredForSocket(sock);
+                RetainOrDrop(sock, sockBase.Get(), survivors);
                 continue;
             }
             /* quick_poll=true (RX active loop): QuickPollTx — single-shot
@@ -505,7 +621,9 @@ bool TxCqePoller::TxSweepOnce(bool sweep_orphan, bool quick_poll) noexcept
         }
         UbsBigdata::RetryPendingReadsForSocket(sock);
         UbsBigdata::SweepExpiredForSocket(sock);
+        RetainOrDrop(sock, sockBase.Get(), survivors);
     }
+    RebuildActive(survivors, snapshot_size);
 
     /* POOL mode (flag=ON): sweep registered main umqs for orphan CQEs and
      * to free jetty nodes via UmqTpWaitQueue::WakeUp. This replaces the

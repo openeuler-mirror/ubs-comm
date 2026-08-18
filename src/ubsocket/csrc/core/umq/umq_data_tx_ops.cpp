@@ -284,6 +284,7 @@ int UmqTxOps::PostSend(const SocketPtr &sock, uintptr_t buf, uint32_t batch, con
         // 全部 post成功
         UMQ_POST_OK_ADD();  // TX-STAT: 提交成功计数
         tx_queue_avail_num_.fetch_sub(batch, std::memory_order_acq_rel);
+        TxCqePoller::Instance().MarkActive(sock);
         PROF_END(CORE_WRITE_UMQ_POST, true);
         if (GlobalSetting::UBS_TRACE_ENABLED) {
             SocketBasePtr sockptr = RefConvert<Socket, SocketBase>(sock);
@@ -724,6 +725,9 @@ uint32_t UmqTxOps::HandleBadQBuf(const SocketPtr &sock, umq_buf_t *head_qbuf, um
     unsolicited_bytes_ = _unsolicited_bytes;
     unsignaled_wr_num_ = _unsignaled_wr_num;
     tx_queue_avail_num_.fetch_sub(wr_cnt, std::memory_order_acq_rel);
+    if (wr_cnt > 0) {
+        TxCqePoller::Instance().MarkActive(sock);
+    }
     *buf_num = wr_cnt;
 
     QBUF_LIST_FIRST(&head_buf_) = head_qbuf_;
