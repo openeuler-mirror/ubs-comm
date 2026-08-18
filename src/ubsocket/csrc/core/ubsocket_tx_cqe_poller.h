@@ -23,6 +23,8 @@
 
 namespace ock {
 namespace ubs {
+class SocketBase;
+
 class TxCqePoller : public LeakySingleton<TxCqePoller> {
     friend LeakySingleton<TxCqePoller>;
 
@@ -151,6 +153,29 @@ public:
     ///        from umq_post(TX) paths so the poller knows there is work
     ///        to drain. The flag is cleared by an all-empty sweep.
     void NotifyInflight() noexcept;
+    /// @brief Put a socket into the poller's ACTIVE set. Call it whenever
+    ///        this socket starts to need per-round attention: a TX WR was
+    ///        posted (SEND / ctrl / READ), a READ was queued to
+    ///        pending_reads, or a pinned entry / receiver ctx got a
+    ///        deadline. Idempotent and cheap (one atomic on the socket;
+    ///        the mutex is taken only on the false->true transition), safe
+    ///        from any thread. The sweeps (PollAllSockets / TxSweepOnce)
+    ///        visit ONLY the active set and drop a socket from it once it
+    ///        has no in-flight TX WRs and no bigdata work left — so 40k
+    ///        idle links cost the poller nothing per round (previously
+    ///        every round copied and walked the whole registry: O(N) on the
+    ///        RX runner thread, which is what made first-RPC latency grow
+    ///        with the number of open links).
+    /// @param sock the socket (raw pointer: the caller must hold a ref, as
+    ///        every post path does; a SocketPtr is taken internally when
+    ///        the socket is enqueued).
+    void MarkActive(Socket *sock) noexcept;
+    void MarkActive(const SocketPtr &sock) noexcept
+    {
+        MarkActive(sock.Get());
+    }
+    /// @brief Number of sockets currently in the active set (tests / stats).
+    size_t ActiveCount() const noexcept;
 
     /// @brief Query whether any socket has in-flight TX WRs.
     /// @return true if any in-flight WRs exist.
@@ -202,7 +227,31 @@ private:
     bool SweepOrphanPools() noexcept;
 
     u_mutex_t *mutex_ = nullptr;
+    /* sockets_: registry of every socket registered via AddSocket (used by
+     * Stop and as the ground truth of membership). Guarded by mutex_. Each
+     * socket's tx_poller_slot_ is its index here (-1 = not registered) so
+     * AddSocket/DelSocket are O(1) — with 40k links the former linear
+     * scans cost ~1 ms per call under mutex_, contending with the sweeps. */
     std::vector<SocketPtr> sockets_;
+    /* active_: the sockets a sweep has to look at (see MarkActive). Producers
+     * append under active_mutex_ (tiny critical section); the sweep — which
+     * only ever runs on the SHARE_JFR_RX_RUNNER thread — snapshots it, works
+     * off the snapshot, then rebuilds it from the survivors plus whatever was
+     * appended meanwhile. Membership is mirrored in Socket::tx_poller_active_
+     * so a socket has at most one entry. */
+    std::vector<SocketPtr> active_;
+    mutable std::mutex active_mutex_;
+    /// @brief Snapshot the active set (append-only from producers, so the
+    ///        first @p n entries of active_ stay stable until RebuildActive).
+    void SnapshotActive(std::vector<SocketPtr> &out) noexcept;
+    /// @brief Replace active_ by @p survivors plus the entries appended after
+    ///        the snapshot of size @p snapshot_size.
+    void RebuildActive(std::vector<SocketPtr> &survivors, size_t snapshot_size) noexcept;
+    /// @brief Decide whether a swept socket stays in the active set. Drops
+    ///        deregistered sockets; for the rest clears tx_poller_active_ and
+    ///        re-checks (Dekker with MarkActive's fence) so a post that races
+    ///        with the drop can never leave a needy socket outside the set.
+    void RetainOrDrop(const SocketPtr &sock, SocketBase *sockBase, std::vector<SocketPtr> &survivors) noexcept;
     /* retired_: sockets handed over by DelSocket, awaiting incremental
      * teardown on the reaper thread (see RetireSweep / ReaperLoop). Guarded
      * by retire_mutex_ (a plain std::mutex + condvar: this list is touched by

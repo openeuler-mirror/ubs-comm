@@ -73,6 +73,10 @@ protected:
             LockRegistry::LOCK_OPS.destroy(poller.mutex_);
             poller.mutex_ = nullptr;
         }
+        {
+            std::lock_guard<std::mutex> lk(poller.active_mutex_);
+            poller.active_.clear();
+        }
         // Reset transient state for next test
         poller.stopped_.store(true, std::memory_order_relaxed);
         poller.wake_fd_ = -1;
@@ -80,11 +84,14 @@ protected:
         poller.any_inflight_.store(false, std::memory_order_relaxed);
     }
 
+    /* Register the socket the way production does (AddSocket keeps the O(1)
+     * slot bookkeeping) and put it into the active set — sweeps only visit
+     * active sockets. */
     void AddSocketToPoller(const SocketPtr &sock)
     {
         auto &poller = TxCqePoller::Instance();
-        Locker lock(poller.mutex_);
-        poller.sockets_.push_back(sock);
+        poller.AddSocket(sock);
+        poller.MarkActive(sock);
     }
 };
 
@@ -160,6 +167,137 @@ TEST_F(TxUnifiedPollerTest, PollAllSockets_InflightSocket_CallsForceDrainTx)
     TxCqePoller::Instance().PollAllSockets();
 
     GlobalMockObject::verify();
+}
+
+// ==================== active set (O(active) sweeps) ====================
+
+// A socket with nothing in flight and no bigdata work is dropped from the
+// active set by the first sweep and its tx_poller_active_ flag is cleared —
+// this is what makes 40k idle links cost the poller nothing per round.
+TEST_F(TxUnifiedPollerTest, ActiveSet_IdleSocket_DroppedBySweep)
+{
+    UmqSocketPtr umqSock = MakeRef<UmqSocket>(TEST_FD);
+    UmqTxOps txOps(TEST_FD, TEST_UMQ_HANDLE);
+    umqSock->GetTx()->tx_ops_ = &txOps;
+    SocketPtr sock = RefConvert<UmqSocket, Socket>(umqSock);
+    AddSocketToPoller(sock);
+    auto &poller = TxCqePoller::Instance();
+    EXPECT_EQ(poller.ActiveCount(), 1u);
+    EXPECT_TRUE(sock->tx_poller_active_.load(std::memory_order_relaxed));
+
+    MOCKER_CPP(::umq_poll).expects(exactly(0)).will(returnValue(0));
+    poller.PollAllSockets();
+    GlobalMockObject::verify();
+
+    EXPECT_EQ(poller.ActiveCount(), 0u);
+    EXPECT_FALSE(sock->tx_poller_active_.load(std::memory_order_relaxed));
+    /* still registered: only the active-set membership changed */
+    {
+        Locker lock(poller.mutex_);
+        EXPECT_EQ(poller.sockets_.size(), 1u);
+    }
+}
+
+// A socket with in-flight WRs stays in the active set across sweeps as long
+// as its SQ is not fully available again.
+TEST_F(TxUnifiedPollerTest, ActiveSet_InflightSocket_Retained)
+{
+    UmqSocketPtr umqSock = MakeRef<UmqSocket>(TEST_FD);
+    UmqTxOps txOps(TEST_FD, TEST_UMQ_HANDLE);
+    txOps.tx_queue_avail_num_.store(GlobalSetting::UBS_TX_DEPTH - 1, std::memory_order_relaxed);
+    umqSock->GetTx()->tx_ops_ = &txOps;
+    SocketPtr sock = RefConvert<UmqSocket, Socket>(umqSock);
+    AddSocketToPoller(sock);
+    auto &poller = TxCqePoller::Instance();
+
+    MOCKER_CPP(::umq_poll).expects(exactly(2)).will(returnValue(0));
+    poller.PollAllSockets();
+    EXPECT_EQ(poller.ActiveCount(), 1u);
+    poller.TxSweepOnce(false);
+    EXPECT_EQ(poller.ActiveCount(), 1u);
+    GlobalMockObject::verify();
+    EXPECT_TRUE(sock->tx_poller_active_.load(std::memory_order_relaxed));
+}
+
+// MarkActive is idempotent: a busy link marking itself on every post yields
+// exactly one active entry, and re-marking after a drop re-adds exactly one.
+TEST_F(TxUnifiedPollerTest, ActiveSet_MarkActive_Idempotent)
+{
+    UmqSocketPtr umqSock = MakeRef<UmqSocket>(TEST_FD);
+    UmqTxOps txOps(TEST_FD, TEST_UMQ_HANDLE);
+    umqSock->GetTx()->tx_ops_ = &txOps;
+    SocketPtr sock = RefConvert<UmqSocket, Socket>(umqSock);
+    auto &poller = TxCqePoller::Instance();
+    poller.AddSocket(sock);
+    poller.MarkActive(sock);
+    poller.MarkActive(sock);
+    poller.MarkActive(sock.Get());
+    EXPECT_EQ(poller.ActiveCount(), 1u);
+
+    poller.PollAllSockets(); /* idle → dropped */
+    EXPECT_EQ(poller.ActiveCount(), 0u);
+    poller.MarkActive(sock);
+    EXPECT_EQ(poller.ActiveCount(), 1u);
+}
+
+// A deregistered socket (DelSocket) is dropped by the next sweep even if it
+// still has in-flight WRs — nobody polls it any more.
+TEST_F(TxUnifiedPollerTest, ActiveSet_DeregisteredSocket_Dropped)
+{
+    UmqSocketPtr umqSock = MakeRef<UmqSocket>(TEST_FD);
+    UmqTxOps txOps(TEST_FD, TEST_UMQ_HANDLE);
+    txOps.tx_queue_avail_num_.store(GlobalSetting::UBS_TX_DEPTH - 1, std::memory_order_relaxed);
+    umqSock->GetTx()->tx_ops_ = &txOps;
+    SocketPtr sock = RefConvert<UmqSocket, Socket>(umqSock);
+    AddSocketToPoller(sock);
+    auto &poller = TxCqePoller::Instance();
+    poller.DelSocket(sock);
+    EXPECT_EQ(sock->tx_poller_slot_.load(std::memory_order_relaxed), -1);
+
+    MOCKER_CPP(::umq_poll).expects(exactly(0)).will(returnValue(0));
+    poller.PollAllSockets(); /* not touched any more (the reaper may own its UMQ), just forgotten */
+    GlobalMockObject::verify();
+    EXPECT_EQ(poller.ActiveCount(), 0u);
+    EXPECT_FALSE(sock->tx_poller_active_.load(std::memory_order_relaxed));
+}
+
+// AddSocket/DelSocket are O(1) via tx_poller_slot_: adding twice keeps one
+// entry, deleting the middle of three keeps the other two with correct slots.
+TEST_F(TxUnifiedPollerTest, Registry_SlotBookkeeping_AddTwiceDelMiddle)
+{
+    auto &poller = TxCqePoller::Instance();
+    UmqSocketPtr a = MakeRef<UmqSocket>(TEST_FD);
+    UmqSocketPtr b = MakeRef<UmqSocket>(TEST_FD + 1);
+    UmqSocketPtr c = MakeRef<UmqSocket>(TEST_FD + 2);
+    SocketPtr sa = RefConvert<UmqSocket, Socket>(a);
+    SocketPtr sb = RefConvert<UmqSocket, Socket>(b);
+    SocketPtr sc = RefConvert<UmqSocket, Socket>(c);
+    poller.AddSocket(sa);
+    poller.AddSocket(sa); /* duplicate: no second entry */
+    poller.AddSocket(sb);
+    poller.AddSocket(sc);
+    {
+        Locker lock(poller.mutex_);
+        EXPECT_EQ(poller.sockets_.size(), 3u);
+    }
+    EXPECT_EQ(sa->tx_poller_slot_.load(), 0);
+    EXPECT_EQ(sb->tx_poller_slot_.load(), 1);
+    EXPECT_EQ(sc->tx_poller_slot_.load(), 2);
+    poller.DelSocket(sb);
+    {
+        Locker lock(poller.mutex_);
+        EXPECT_EQ(poller.sockets_.size(), 2u);
+        EXPECT_EQ(poller.sockets_[1].Get(), sc.Get()); /* c moved into b's slot */
+    }
+    EXPECT_EQ(sb->tx_poller_slot_.load(), -1);
+    EXPECT_EQ(sc->tx_poller_slot_.load(), 1);
+    poller.DelSocket(sb); /* second delete: no-op */
+    poller.DelSocket(sa);
+    poller.DelSocket(sc);
+    {
+        Locker lock(poller.mutex_);
+        EXPECT_TRUE(poller.sockets_.empty());
+    }
 }
 
 // ==================== S1: TxCqePoller state primitives ====================

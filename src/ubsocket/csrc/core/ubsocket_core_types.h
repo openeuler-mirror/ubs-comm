@@ -172,6 +172,15 @@ public:
     SocketType type_ = SocketType::SOCK_TYPE_TCP;             /* type of ubsocket */
     SocketCreateType create_type_ = SOCK_CREATE_TYPE_UNKNOWN; /* created because of what */
     SplitTrace *split_trace_ = nullptr;
+    /* TxCqePoller bookkeeping (see TxCqePoller::MarkActive / AddSocket):
+     * tx_poller_active_ — this socket is in the poller's active set (needs
+     *   per-round attention: in-flight TX WRs, pending/posted READs, deadline
+     *   pins). Set by whoever creates such work, cleared by the poller once
+     *   it finds nothing left to do. Idle sockets cost the poller nothing.
+     * tx_poller_slot_ — index in the poller's registry (-1 = not registered);
+     *   makes AddSocket/DelSocket O(1). Guarded by the poller's mutex_. */
+    std::atomic<bool> tx_poller_active_{false};
+    std::atomic<int32_t> tx_poller_slot_{-1};
     static std::atomic<uint32_t> split_trace_count_;
     RawConnInfoV4 conn_info_;                                 /* 连接身份（对端IP/fd/角色/建链时间） */
 };

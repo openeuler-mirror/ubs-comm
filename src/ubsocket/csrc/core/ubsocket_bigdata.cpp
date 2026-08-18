@@ -941,6 +941,7 @@ void DrainDeferredControls(UbsBigdataSocketState *state)
                 if (tx_ops != nullptr) {
                     tx_ops->tx_queue_avail_num_.fetch_sub(1, std::memory_order_acq_rel);
                 }
+                TxCqePoller::Instance().MarkActive(sock);
             }
             /* Same-thread (RX thread): mark inflight only, no eventfd wake. */
             if (GlobalSetting::UBS_TX_UNIFIED_POLL_ENABLED) {
@@ -1027,6 +1028,7 @@ void SendSimpleCtrl(UbsBigdataSocketState *state, int fd, uint64_t umqh, uint8_t
             if (tx_ops != nullptr) {
                 tx_ops->tx_queue_avail_num_.fetch_sub(1, std::memory_order_acq_rel);
             }
+            TxCqePoller::Instance().MarkActive(sock);
         }
         /* Same-thread (RX thread): mark inflight only, no eventfd wake. */
         if (GlobalSetting::UBS_TX_UNIFIED_POLL_ENABLED) {
@@ -1554,6 +1556,7 @@ void DoReadOffer(const SocketPtr &sock, uint64_t umqh, umq_buf_t *qbuf)
             ctx->deadline_ns = now_ns + timeout_ns + margin_ns;
             /* design §9 perf: track ctxs with non-zero deadline for sweep fast-path */
             state->ctx_with_deadline.fetch_add(1, std::memory_order_relaxed);
+            TxCqePoller::Instance().MarkActive(sock); /* SweepExpiredCtxs must visit this socket */
         }
     }
 
@@ -1657,6 +1660,7 @@ void DoReadOffer(const SocketPtr &sock, uint64_t umqh, umq_buf_t *qbuf)
                 tx_ops->tx_queue_avail_num_.fetch_sub(static_cast<uint16_t>(read_wr_count), std::memory_order_acq_rel);
             }
         }
+        TxCqePoller::Instance().MarkActive(sock);
         /* Same-thread (RX thread): mark inflight only, no eventfd wake.
          * DoReadOffer's post is on the share-JFR RX thread which is the
          * same thread running RunUnifiedActiveLoop, so the poller is by
@@ -1691,6 +1695,7 @@ void DoReadOffer(const SocketPtr &sock, uint64_t umqh, umq_buf_t *qbuf)
                 }
             }
             if (enqueued) {
+                TxCqePoller::Instance().MarkActive(sock); /* RetryPendingReads must visit this socket */
                 UBS_DATAPATH_LOG("[datapath] READ deferred to pending_reads (big), fd: %d, seq: %llu, read_wrs: %zu, "
                                  "ret: %d\n",
                                  recv_fd, static_cast<unsigned long long>(ctrl->seq), read_wr_count, ret);
@@ -1768,6 +1773,7 @@ void RetryPendingReads(UbsBigdataSocketState *state, uint64_t umqh, UmqSocket *u
                     tx_ops->tx_queue_avail_num_.fetch_sub(static_cast<uint16_t>(read_wr_count),
                                                           std::memory_order_acq_rel);
                 }
+                TxCqePoller::Instance().MarkActive(umq_sock);
             }
             ctx->next_post = ctx->wr_slots.size();
             FinishPosting(ctx, false);
@@ -1864,6 +1870,12 @@ bool FlushPendingOffer(SenderPostCtx &ctx)
     }
     PROF_START(UBS_NATIVE_FLUSH_PENDING_OFFER);
     umq_buf_t *sealed = ctx.offer_builder.SealOnly(ctx.state);
+    if (sealed != nullptr && ctx.umq_sock != nullptr) {
+        /* The pinned entry (possibly with a deadline) exists from here on,
+         * whether or not the offer's SEND gets posted below — make sure
+         * SweepExpiredPinned will visit this socket. */
+        TxCqePoller::Instance().MarkActive(ctx.umq_sock);
+    }
     if (sealed == nullptr) {
         PROF_END(UBS_NATIVE_FLUSH_PENDING_OFFER, false);
         UBS_VLOG_ERR("FlushPendingOffer SealOnly failed, fd: %d, umqh: %llu, nsegs: %u\n", ctx.fd, ctx.umqh,
@@ -2335,6 +2347,7 @@ bool UbsBigdata::TrySenderPost(int fd, const ubs_data_list_t *data_list, ssize_t
         if (tx_ops != nullptr) {
             tx_ops->tx_queue_avail_num_.fetch_sub(static_cast<uint16_t>(accepted_bufs), std::memory_order_acq_rel);
         }
+        TxCqePoller::Instance().MarkActive(umq_sock);
     }
 
     /* Translate accepted buf count back to accepted input segment count (§5.1).
@@ -2713,6 +2726,23 @@ static void SweepExpiredCtxs(UbsBigdataSocketState *state)
         ctx->offer_rx_buf = nullptr;
         DeleteIoUctx(ctx);
     }
+}
+
+bool UbsBigdata::NeedsPollerAttention(const SocketPtr &sock)
+{
+    if (sock == nullptr) {
+        return false;
+    }
+    UbsBigdataSocketState *state = GetBigdataState(sock, false);
+    if (state == nullptr) {
+        return false;
+    }
+    if (state->pinned_with_deadline.load(std::memory_order_acquire) != 0 ||
+        state->ctx_with_deadline.load(std::memory_order_acquire) != 0) {
+        return true;
+    }
+    Locker lk(state->mutex);
+    return !state->pending_reads.empty();
 }
 
 void UbsBigdata::SweepExpiredForSocket(const SocketPtr &sock)
