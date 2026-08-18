@@ -58,9 +58,10 @@ ALWAYS_INLINE bool TryDirectDispatchEvent(uint32_t events, epoll_data_t data, bo
 }
 
 /*
- * 统一轮询 ACTIVE 循环轮间让出: 宿主注册了 poller_yield(如 brpc 的 bthread
- * yield)时用之 —— 在共享 worker 上 sched_yield 会挂起整个内核线程, 伤及同
- * worker 的其他 bthread; 专职 pthread 形态回退 sched_yield 维持原语义。
+ * Cooperative scheduler yield. This helper may be called from either the
+ * unified polling ACTIVE loop or synchronous teardown. A host callback must
+ * not depend on poller-thread-local state and must support both worker fibers
+ * and regular pthread contexts. Fall back to sched_yield when unregistered.
  */
 ALWAYS_INLINE void PollerYield()
 {
