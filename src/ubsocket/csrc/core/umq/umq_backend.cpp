@@ -194,14 +194,13 @@ Result UmqBackend::Init() noexcept
 
 void UmqBackend::UmqCleanup() noexcept
 {
+    if (GlobalSetting::UBS_PROF_ENABLE) {
+        UmqApi::umq_stats_tp_perf_stop(UmqSetting::UMQ_TRANS_MODE);
+    }
+
     DestroyShareMainUmq();
     UmqApi::umq_uninit();
     UMQ_INITED = false;
-
-    if (GlobalSetting::UBS_PROF_ENABLE) {
-        UmqApi::umq_stats_perf_stop();
-        UmqApi::umq_stats_tp_perf_stop(UmqSetting::UMQ_TRANS_MODE);
-    }
 }
 
 void UmqBackend::DestroyShareMainUmq()
