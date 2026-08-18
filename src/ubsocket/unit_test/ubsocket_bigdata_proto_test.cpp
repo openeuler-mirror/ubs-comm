@@ -33,7 +33,10 @@ TEST_F(UbsProtoTest, WireSizesAreExact)
 {
     EXPECT_EQ(sizeof(UbsCtrlHdr), UBS_CTRL_HDR_SIZE);
     EXPECT_EQ(sizeof(UbsSeg), UBS_SEG_SIZE);
-    EXPECT_EQ(sizeof(ub_mempool_info_t), UBS_MEMPOOL_INFO_HDR_SIZE);
+    /* ub_mempool_info_t is opaque to ubsocket (no struct defined here); its
+     * header size's match with umq's UMQ_MEMPOOL_INFO_HDR_SIZE is cross-checked
+     * at compile time in ubsocket_bigdata.cpp (sees both headers); this pure-
+     * header test does not pull in umq headers. */
 }
 
 /* design §4.1: 32 entries (inline=0) -> 2072B control region (24 + 32*64);
@@ -49,13 +52,13 @@ TEST_F(UbsProtoTest, FourKBudgetAndThirtyTwoEntryCap)
     EXPECT_EQ(p::small_data_payload_max(), 4064u);
 }
 
-/* design §4.1: 32 entries (info=20B each) -> 1176B control region; max inline
- * = 4064 - 1176 = 2888B; 32 + 2888B exactly fills 4064B; 32 + 2889B overflows. */
+/* design §4.1: 32 entries (info=24B each) -> 1304B control region; max inline
+ * = 4064 - 1304 = 2760B; 32 + 2760B exactly fills 4064B; 32 + 2761B overflows. */
 TEST_F(UbsProtoTest, ThirtyTwoEntriesFitAtMaxInline)
 {
     const uint32_t infos = 32 * UBS_MEMPOOL_INFO_HDR_SIZE;
-    EXPECT_TRUE(p::ctrl_offer_layout_valid(32, 32, infos, 2888));
-    EXPECT_FALSE(p::ctrl_offer_layout_valid(32, 32, infos, 2889));
+    EXPECT_TRUE(p::ctrl_offer_layout_valid(32, 32, infos, 2760));
+    EXPECT_FALSE(p::ctrl_offer_layout_valid(32, 32, infos, 2761));
 }
 
 /* Design §3.1: the packet kind is carried by imm_data bit 20 (inside the umq
@@ -361,15 +364,15 @@ TEST_F(UbsProtoTest, GraceMsDefaultIs100)
 }
 
 /* design §4.2: ctrl_wire_len with 24B header — 32 entries + 0 inline.
- * UBS_MEMPOOL_INFO_HDR_SIZE=20 so 24 + 32*(16+20) = 24 + 1152 = 1176.
+ * UBS_MEMPOOL_INFO_HDR_SIZE=24 so 24 + 32*(16+24) = 24 + 1280 = 1304.
  * This implicitly verifies UBS_CTRL_HDR_SIZE is used (not a hardcoded 16). */
 TEST_F(UbsProtoTest, CtrlWireLenWith24BHeader)
 {
     const uint32_t infos = 32 * UBS_MEMPOOL_INFO_HDR_SIZE;
-    /* 24 (hdr) + 32 * (16 seg + 20 info) = 24 + 1152 = 1176 */
-    EXPECT_EQ(p::ctrl_wire_len(32, infos, 0), 1176u);
-    /* 1176 + 1024 = 2200 */
-    EXPECT_EQ(p::ctrl_wire_len(32, infos, 1024), 2200u);
+    /* 24 (hdr) + 32 * (16 seg + 24 info) = 24 + 1280 = 1304 */
+    EXPECT_EQ(p::ctrl_wire_len(32, infos, 0), 1304u);
+    /* 1304 + 1024 = 2328 */
+    EXPECT_EQ(p::ctrl_wire_len(32, infos, 1024), 2328u);
     /* All within 4064B budget */
     EXPECT_LE(p::ctrl_wire_len(32, infos, 0), UBS_CTRL_BODY_MAX);
     EXPECT_LE(p::ctrl_wire_len(32, infos, 1024), UBS_CTRL_BODY_MAX);

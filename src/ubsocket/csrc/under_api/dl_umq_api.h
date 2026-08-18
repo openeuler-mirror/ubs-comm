@@ -55,13 +55,15 @@ using umq_get_route_list_api = int (*)(const umq_route_key_t *route_key, umq_tra
 using umq_user_ctl_api = int (*)(uint64_t umqh, umq_user_ctl_in_t *in, umq_user_ctl_out_t *out);
 using umq_mempool_state_get_api = int (*)(uint64_t umqh, uint32_t mempool_id, umq_mempool_state_t *mempool_state);
 using umq_mempool_state_refresh_api = int (*)(uint64_t umqh, uint32_t mempool_id);
-using umq_mempool_info_get_api =
-    int (*)(uint64_t umqh, uint32_t mempool_id, uint8_t *mempool_info, uint32_t mempool_info_size);
+using umq_mempool_info_get_api = int (*)(uint64_t umqh, uint32_t mempool_id, uint8_t *mempool_info,
+                                         uint32_t mempool_info_size, uint32_t *mempool_info_len);
 using umq_mempool_info_set_api =
-    int (*)(uint64_t umqh, uint32_t mempool_id, uint8_t *mempool_info, uint32_t mempool_info_size,
-            uint32_t version);
-using umq_remote_mempool_state_get_api =
-    int (*)(uint64_t umqh, uint32_t mempool_id, uint32_t version);
+    int (*)(uint64_t umqh, const uint8_t *mempool_info, uint32_t mempool_info_len);
+using umq_remote_mempool_state_check_api =
+    int (*)(uint64_t umqh, const uint8_t *mempool_info, uint32_t mempool_info_len);
+using umq_mempool_info_get_remote_fields_api =
+    int (*)(uint64_t umqh, const uint8_t *mempool_info, uint32_t mempool_info_len,
+            uint32_t *out_mempool_id, uint32_t *out_token_id, uint32_t *out_token_value);
 using umq_dev_info_get_api = int (*)(char *dev_name, umq_trans_mode_t umq_trans_mode, umq_dev_info_t *umq_dev_info);
 using umq_dev_info_list_get_api = umq_dev_info_t *(*)(umq_trans_mode_t umq_trans_mode, int *dev_num);
 using umq_dev_info_list_free_api = void (*)(umq_trans_mode_t umq_trans_mode, umq_dev_info_t *umq_dev_info);
@@ -261,20 +263,28 @@ public:
     }
 
     static int umq_mempool_info_get(uint64_t umqh, uint32_t mempool_id, uint8_t *mempool_info,
-                                    uint32_t mempool_info_size)
+                                    uint32_t mempool_info_size, uint32_t *mempool_info_len)
     {
-        return umq_mempool_info_get_ptr(umqh, mempool_id, mempool_info, mempool_info_size);
+        return umq_mempool_info_get_ptr(umqh, mempool_id, mempool_info, mempool_info_size, mempool_info_len);
     }
 
-    static int umq_mempool_info_set(uint64_t umqh, uint32_t mempool_id, uint8_t *mempool_info,
-                                    uint32_t mempool_info_size, uint32_t version)
+    static int umq_mempool_info_set(uint64_t umqh, const uint8_t *mempool_info, uint32_t mempool_info_len)
     {
-        return umq_mempool_info_set_ptr(umqh, mempool_id, mempool_info, mempool_info_size, version);
+        return umq_mempool_info_set_ptr(umqh, mempool_info, mempool_info_len);
     }
 
-    static int umq_remote_mempool_state_get(uint64_t umqh, uint32_t mempool_id, uint32_t version)
+    static int umq_remote_mempool_state_check(uint64_t umqh, const uint8_t *mempool_info,
+                                              uint32_t mempool_info_len)
     {
-        return umq_remote_mempool_state_get_ptr(umqh, mempool_id, version);
+        return umq_remote_mempool_state_check_ptr(umqh, mempool_info, mempool_info_len);
+    }
+
+    static int umq_mempool_info_get_remote_fields(uint64_t umqh, const uint8_t *mempool_info,
+                                                  uint32_t mempool_info_len, uint32_t *out_mempool_id,
+                                                  uint32_t *out_token_id, uint32_t *out_token_value)
+    {
+        return umq_mempool_info_get_remote_fields_ptr(umqh, mempool_info, mempool_info_len,
+                                                      out_mempool_id, out_token_id, out_token_value);
     }
 
     static int umq_dev_info_get(char *dev_name, umq_trans_mode_t umq_trans_mode, umq_dev_info_t *umq_dev_info)
@@ -438,7 +448,8 @@ private:
     DL_API_DECLARE(umq_mempool_state_refresh);
     DL_API_DECLARE(umq_mempool_info_get);
     DL_API_DECLARE(umq_mempool_info_set);
-    DL_API_DECLARE(umq_remote_mempool_state_get);
+    DL_API_DECLARE(umq_remote_mempool_state_check);
+    DL_API_DECLARE(umq_mempool_info_get_remote_fields);
     DL_API_DECLARE(umq_dev_info_get);
     DL_API_DECLARE(umq_dev_info_list_get);
     DL_API_DECLARE(umq_dev_info_list_free);
@@ -662,20 +673,28 @@ public:
     }
 
     static int umq_mempool_info_get(uint64_t umqh, uint32_t mempool_id, uint8_t *mempool_info,
-                                    uint32_t mempool_info_size)
+                                    uint32_t mempool_info_size, uint32_t *mempool_info_len)
     {
-        return ::umq_mempool_info_get(umqh, mempool_id, mempool_info, mempool_info_size);
+        return ::umq_mempool_info_get(umqh, mempool_id, mempool_info, mempool_info_size, mempool_info_len);
     }
 
-    static int umq_mempool_info_set(uint64_t umqh, uint32_t mempool_id, uint8_t *mempool_info,
-                                    uint32_t mempool_info_size, uint32_t version)
+    static int umq_mempool_info_set(uint64_t umqh, const uint8_t *mempool_info, uint32_t mempool_info_len)
     {
-        return ::umq_mempool_info_set(umqh, mempool_id, mempool_info, mempool_info_size, version);
+        return ::umq_mempool_info_set(umqh, mempool_info, mempool_info_len);
     }
 
-    static int umq_remote_mempool_state_get(uint64_t umqh, uint32_t mempool_id, uint32_t version)
+    static int umq_remote_mempool_state_check(uint64_t umqh, const uint8_t *mempool_info,
+                                              uint32_t mempool_info_len)
     {
-        return ::umq_remote_mempool_state_get(umqh, mempool_id, version);
+        return ::umq_remote_mempool_state_check(umqh, mempool_info, mempool_info_len);
+    }
+
+    static int umq_mempool_info_get_remote_fields(uint64_t umqh, const uint8_t *mempool_info,
+                                                  uint32_t mempool_info_len, uint32_t *out_mempool_id,
+                                                  uint32_t *out_token_id, uint32_t *out_token_value)
+    {
+        return ::umq_mempool_info_get_remote_fields(umqh, mempool_info, mempool_info_len,
+                                                    out_mempool_id, out_token_id, out_token_value);
     }
 
     static int umq_dev_info_get(char *dev_name, umq_trans_mode_t umq_trans_mode, umq_dev_info_t *umq_dev_info)
