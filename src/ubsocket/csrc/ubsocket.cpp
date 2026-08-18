@@ -22,9 +22,9 @@
 #include "include/ubsocket.h"
 #include "profiling/probe/probe_manager.h"
 #include "profiling/statistics/statistics.h"
+#include "profiling/statistics/tx_stat_reporter.h" // TX-STAT: Init/Finalize 生命周期挂载
 #include "profiling/statistics/ubsocket_print_stats_mgr.h"
 #include "profiling/trace/ubsocket_trace.h"
-#include "profiling/statistics/tx_stat_reporter.h"  // TX-STAT: Init/Finalize 生命周期挂载
 #include "ubsocket_struct_helper.h"
 #include "under_api/dl_api.h"
 #include "under_api/dl_libc_api.h"
@@ -156,6 +156,11 @@ UBS_API int ubsocket_init(u_init_options_t *options)
     //#endif
 
     UmqApi::umq_exiting_set(false);
+
+    if (g_zcopy_allocator == nullptr && (GlobalSetting::UBS_ALLOWED_PROTOCOL == UBS_PROTOCOL_UB_RM_RTP ||
+                                         GlobalSetting::UBS_ALLOWED_PROTOCOL == UBS_PROTOCOL_UB_RC_RTP)) {
+        g_zcopy_allocator = new (std::nothrow) umq::UmqZeroCopyAllocator();
+    }
 
     // Init ubsocket async acceptor thread pool
     if (GlobalSetting::AsyncAcceptorEnabled()) {
@@ -366,19 +371,6 @@ UBS_API int ubsocket_set_log_level(int level)
 
 UBS_API void *ubsocket_iobuf_allocate(size_t size, const ubs_iobuf_alloc_option_t *option)
 {
-    if (g_zcopy_allocator != nullptr) {
-        return g_zcopy_allocator->allocate(size, option);
-    }
-
-    uint32_t type = GlobalSetting::UBS_ALLOWED_PROTOCOL;
-    if (type == UBS_PROTOCOL_UB_RM_RTP || type == UBS_PROTOCOL_UB_RC_RTP) {
-        // delete at ubsocket_uninit
-        g_zcopy_allocator = new (std::nothrow) umq::UmqZeroCopyAllocator();
-    } else {
-        UBS_VLOG_WARN("unknown zcopy allocator type");
-        return nullptr;
-    }
-
     if (g_zcopy_allocator == nullptr) {
         return nullptr;
     }
