@@ -20,6 +20,7 @@
 #include "umq_errno_converter.h"
 #include "umq_share_jfr_epoll_runner_ops.h"
 #include "umq_socket.h"
+#include "common/ubsocket_link_trace.h"
 #include "umq_socket_acceptor.h"
 #include "umq_socket_connector.h"
 #include "umq_tp_tx_epoll_runner_ops.h"
@@ -818,7 +819,24 @@ void UmqSocket::SetAddedEpollFd(EventPoll *fd, const epoll_data_t &data)
 {
     SocketBase::SetAddedEpollFd(fd, data);
 
-    if (rxQueue && !rxQueue->Empty()) {
+    /* Handoff with the share-JFR RX runner (lock-free, two threads):
+     *   runner:  enqueue(rxQueue); FENCE; if (added_epoll_fd_) notify
+     *   here:    added_epoll_fd_ = fd;  FENCE; if (!rxQueue.Empty()) notify
+     * Without the two seq_cst fences this is the classic store->load
+     * (Dekker) race: on ARM (and x86 TSO) both threads may read the other's
+     * pre-store value — the runner sees "no epoll yet" and skips, we see
+     * "queue empty" and skip — and the data that arrived while brpc was
+     * doing epoll_ctl(ADD) sits in the RX queue with nobody ever told. For a
+     * request/response link that means the peer's first request is never
+     * read and the peer times out, although both handshakes were perfect. */
+    std::atomic_thread_fence(std::memory_order_seq_cst);
+
+    const bool pending = rxQueue && !rxQueue->Empty();
+    if (fd != nullptr) {
+        UBS_LINK_TRACE(raw_socket_, "EPOLL_ADD", "rx_pending=%d", pending ? 1 : 0);
+    }
+    if (pending) {
+        UBS_LINK_TRACE(raw_socket_, "RX_RESCUE", "");
         NotifyReadable();
     }
 }

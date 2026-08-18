@@ -178,9 +178,13 @@ protected:
     DataRx rx_;                      /* take charge of receive */
     Acceptor acceptor_;              /* acceptor of ubsocket（按值内嵌，仅 ~24B，省去堆分配与指针） */
     Connector *connector_ = nullptr; /* connector of ubsocket */
-    EventPoll *added_epoll_fd_ = nullptr;
+    /* Which host epoll this socket is registered in (nullptr = not yet). Read
+     * lock-free by the share-JFR RX runner while another thread is doing the
+     * epoll_ctl(ADD): see the handoff protocol at UmqSocket::SetAddedEpollFd. */
+    std::atomic<EventPoll *> added_epoll_fd_{nullptr};
     std::atomic<uint32_t> events_{0};                     // 上层关注的 epoll events 事件
-    epoll_data_t added_epoll_data_ = {};                  // 上层关注的 epoll data
+    epoll_data_t added_epoll_data_ = {};                  // 上层关注的 epoll data (written before
+                                                          // added_epoll_fd_ is published, read after it is seen)
     std::atomic<uint32_t> versioned_writable_ready_{0x1}; // bit0 为 1 表示已经接收到对端的流控回复报文、poll
                                                           // tx 已释放出资源，可写。其余 bit1-bit31 表示版本号，
                                                           // 用以判断在 umq_post 过程中如果有可写通知的情况
@@ -226,19 +230,24 @@ ALWAYS_INLINE int SocketBase::ReadV(const SocketPtr &sock, const struct iovec *i
 
 ALWAYS_INLINE EventPoll *SocketBase::GetAddedEpollFd(epoll_data_t &data) const
 {
+    /* fd first (acquire), data second: whoever sees the fd also sees the data
+     * that was stored before it was published. The old order (data, then fd)
+     * could hand a dispatcher a valid epoll with a stale/zero epoll_data. */
+    EventPoll *fd = added_epoll_fd_.load(std::memory_order_acquire);
     data = added_epoll_data_;
-    return added_epoll_fd_;
+    return fd;
 }
 
 ALWAYS_INLINE void SocketBase::SetAddedEpollFd(EventPoll *fd, const epoll_data_t &data)
 {
-    added_epoll_fd_ = fd;
     added_epoll_data_ = data;
+    added_epoll_fd_.store(fd, std::memory_order_release);
 }
 
 ALWAYS_INLINE int SocketBase::NotifyReadable(bool epollout)
 {
-    if (added_epoll_fd_ == nullptr) {
+    auto *ep = static_cast<AsyncEventPoll *>(added_epoll_fd_.load(std::memory_order_acquire));
+    if (ep == nullptr) {
         UBS_VLOG_WARN("NotifyReadable: socket not registered to any epoll, notification dropped\n");
         return -1;
     }
@@ -252,12 +261,11 @@ ALWAYS_INLINE int SocketBase::NotifyReadable(bool epollout)
         return 0;
     }
 
-    auto *ep = static_cast<AsyncEventPoll *>(added_epoll_fd_);
     if (ep->AddReadableEvent(events, added_epoll_data_) != 0) {
         return -1;
     }
 
-    return ((AsyncEventPoll *)added_epoll_fd_)->SetReadableEventFd();
+    return ep->SetReadableEventFd();
 }
 
 ALWAYS_INLINE int SocketBase::NotifyWritable()
@@ -285,7 +293,8 @@ ALWAYS_INLINE int SocketBase::NotifyWritable()
 
 ALWAYS_INLINE int SocketBase::DoNotifyWritable()
 {
-    if (added_epoll_fd_ == nullptr) {
+    auto *ep = static_cast<AsyncEventPoll *>(added_epoll_fd_.load(std::memory_order_acquire));
+    if (ep == nullptr) {
         UBS_VLOG_WARN("DoNotifyWritable: socket not registered to any epoll, notification dropped\n");
         return -1;
     }
@@ -294,12 +303,11 @@ ALWAYS_INLINE int SocketBase::DoNotifyWritable()
         return 0;
     }
 
-    auto *ep = static_cast<AsyncEventPoll *>(added_epoll_fd_);
     if (ep->AddReadableEvent(EPOLLOUT, added_epoll_data_) != 0) {
         return -1;
     }
 
-    return ((AsyncEventPoll *)added_epoll_fd_)->SetReadableEventFd();
+    return ep->SetReadableEventFd();
 }
 
 } // namespace ubs

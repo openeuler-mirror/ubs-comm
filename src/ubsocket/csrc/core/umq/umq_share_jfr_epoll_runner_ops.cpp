@@ -11,6 +11,7 @@
 
 #include "umq_share_jfr_epoll_runner_ops.h"
 #include "common/ubsocket_common_includes.h"
+#include "common/ubsocket_link_trace.h"
 #include "core/ubsocket_bigdata.h"
 #include "core/ubsocket_tx_cqe_poller.h"
 #include "umq_backend.h"
@@ -261,10 +262,20 @@ bool UmqShareJfrEpollRunnerOps::RxPollQuantum(uint64_t main_umq)
     std::vector<AsyncEventPoll *> readable_epoll_fds;
     bool direct_dispatched = false;
     SiftSocketEventsWithUmqBuffers(buf, pollNum, *event_reach_sockets_, socket_ptrs);
+    /* All of this batch's RX enqueues are done; order them before the
+     * added_epoll_fd_ loads below (pairs with the fence in
+     * UmqSocket::SetAddedEpollFd — see the handoff comment there). */
+    std::atomic_thread_fence(std::memory_order_seq_cst);
     for (auto &obj : socket_ptrs) {
         auto socket_obj = obj.Get();
-        ((UmqSocket *)socket_obj)->NewRxEpollIn();
+        auto *umq_obj = (UmqSocket *)socket_obj;
+        umq_obj->NewRxEpollIn();
         auto epoll_fd_obj = (AsyncEventPoll *)(((SocketBase *)socket_obj)->GetAddedEpollFd(event_data));
+        if (UNLIKELY(epoll_fd_obj == nullptr)) {
+            /* data delivered before the host registered the fd: the ADD
+             * path's rescue (SetAddedEpollFd) must pick it up */
+            UBS_LINK_TRACE(socket_obj->raw_socket_, "RX_NOTIFY_SKIP", "");
+        }
         if (LIKELY(epoll_fd_obj != nullptr)) {
             // 直接投递模式: 只入队不唤醒(NOSIGNAL), 整批投递完统一 flush,
             // 保证统一轮询循环(rearm/poll/post 数据面)不被逐 socket 抢占
