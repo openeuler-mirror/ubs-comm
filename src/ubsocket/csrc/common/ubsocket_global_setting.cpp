@@ -56,6 +56,10 @@ std::string GlobalSetting::UBS_TRACE_FILE_PATH = "/tmp/ubsocket/log";
 uint64_t GlobalSetting::UBS_TRACE_DISK_LIMIT_MB = UBSOCKET_TRACE_FILE_SIZE_DEFAULT;
 uint32_t GlobalSetting::UBS_PROBE_MS = 1000;
 uint32_t GlobalSetting::UBS_PROBE_BATCH = 10;
+bool GlobalSetting::UBS_STAT_ENABLE = true;
+std::string GlobalSetting::UBS_STAT_EXPORT_PATH = "/tmp/ubsocket/statistics";
+uint32_t GlobalSetting::UBS_STAT_EXPORT_INTERVAL = 10;
+uint32_t GlobalSetting::UBS_STAT_EXPORT_COPIES = 3;
 bool GlobalSetting::UBS_TX_STAT_ENABLE = UBSOCKET_TX_STAT_ENABLE_DEFAULT;
 uint32_t GlobalSetting::UBS_TX_STAT_INTERVAL_MS = UBSOCKET_TX_STAT_INTERVAL_MS_DEFAULT;
 std::string GlobalSetting::UBS_TX_STAT_FILE = UBSOCKET_TX_STAT_FILE_DEFAULT;
@@ -102,6 +106,10 @@ uint32_t GlobalSetting::UBS_PORT_COOLDOWN_SEC = 60;
 #define ENV_TX_POLLER_BACKOFF_MAX_US "UBSOCKET_TX_POLLER_BACKOFF_MAX_US"
 #define ENV_TX_POLLER_FALLBACK_MS "UBSOCKET_TX_POLLER_FALLBACK_MS"
 #define ENV_TX_STAT_ENABLE "UBSOCKET_TX_STAT_ENABLE"
+#define ENV_STAT_ENABLE "UBS_STAT_ENABLE"
+#define ENV_STAT_EXPORT_PATH "UBS_STAT_EXPORT_PATH"
+#define ENV_STAT_EXPORT_INTERVAL "UBS_STAT_EXPORT_INTERVAL"
+#define ENV_STAT_EXPORT_COPIES "UBS_STAT_EXPORT_COPIES"
 #define ENV_TX_STAT_INTERVAL_MS "UBSOCKET_TX_STAT_INTERVAL_MS"
 #define ENV_TX_STAT_FILE "UBSOCKET_TX_STAT_FILE"
 #define ENV_TX_STAT_MAX_MB "UBSOCKET_TX_STAT_MAX_MB"
@@ -137,6 +145,8 @@ void GlobalSetting::AddRules() noexcept
         {ENV_TX_STAT_HEARTBEAT_SEC, false, 0, UBSOCKET_TX_STAT_HEARTBEAT_SEC_MAX},
         {ENV_BIG_PIN_TIMEOUT_MARGIN_MS, false, 1, 60000},
         {ENV_GRACE_MS, false, 1, 10000},
+        {ENV_STAT_EXPORT_INTERVAL, false, 1, 3600},
+        {ENV_STAT_EXPORT_COPIES, false, 1, 10},
     };
 
     /* str enum rules: name, required, enum */
@@ -156,13 +166,15 @@ void GlobalSetting::AddRules() noexcept
                                     {ENV_TX_UNIFIED_POLL_ENABLED, false, "true|false"},
                                     {ENV_TX_POLLER_ACTIVE_YIELD, false, "true|false"},
                                     {ENV_TX_STAT_ENABLE, false, "true|false"},
-                                    {ENV_READ_GEN_CHECK_ENABLED, false, "true|false"}};
+                                     {ENV_READ_GEN_CHECK_ENABLED, false, "true|false"},
+                                     {ENV_STAT_ENABLE, true, "on|off"}};
 
     /* str not empty rules: name, required, maxLen */
     StrNotEmptyRule rules_str_not_empty[] = {{ENV_PROF_DUMP_PATH, false, UBSOCKET_TRACE_FILE_PATH_LEN_MAX},
                                              {ENV_TRACE_FILE_PATH, false, UBSOCKET_TRACE_FILE_PATH_LEN_MAX},
                                              {ENV_SPLIT_TRACE_LEVEL, false, UBSOCKET_TRACE_FILE_PATH_LEN_MAX},
-                                             {ENV_TX_STAT_FILE, false, UBSOCKET_TX_STAT_FILE_LEN_MAX}};
+                                             {ENV_TX_STAT_FILE, false, UBSOCKET_TX_STAT_FILE_LEN_MAX},
+                                             {ENV_STAT_EXPORT_PATH, false, UBSOCKET_TRACE_FILE_PATH_LEN_MAX}};
 
     for (auto &item : rules_int64) {
         Validator::Instance().AddNumRule(item);
@@ -389,6 +401,18 @@ Result GlobalSetting::LoadEnv() noexcept
 
     if (GetEnvAndValidate(ENV_TX_STAT_ENABLE, strEnvValue)) {
         UBS_TX_STAT_ENABLE = Func::BoolFromStr(strEnvValue);
+    }
+    if (GetEnvAndValidate(ENV_STAT_ENABLE, strEnvValue)) {
+        UBS_STAT_ENABLE = (strEnvValue == "on");
+    }
+    if (GetEnvAndValidateNotEmpty(ENV_STAT_EXPORT_PATH, strEnvValue)) {
+        UBS_STAT_EXPORT_PATH = strEnvValue;
+    }
+    if (GetEnvAndValidate(ENV_STAT_EXPORT_INTERVAL, envValue)) {
+        UBS_STAT_EXPORT_INTERVAL = static_cast<uint32_t>(envValue);
+    }
+    if (GetEnvAndValidate(ENV_STAT_EXPORT_COPIES, envValue)) {
+        UBS_STAT_EXPORT_COPIES = static_cast<uint32_t>(envValue);
     }
     if (GetEnvAndValidate(ENV_TX_STAT_INTERVAL_MS, envValue)) {
         UBS_TX_STAT_INTERVAL_MS = static_cast<uint32_t>(envValue);

@@ -282,8 +282,6 @@ int UmqTxOps::PostSend(const SocketPtr &sock, uintptr_t buf, uint32_t batch, con
 
     TRACE_UPDATE_WRITE_LAST_END(trace, CORE_WRITE_UMQ_POST);
     if (ret == UMQ_SUCCESS) {
-        // 全部 post成功
-        UMQ_POST_OK_ADD();  // TX-STAT: 提交成功计数
         tx_queue_avail_num_.fetch_sub(batch, std::memory_order_acq_rel);
         TxCqePoller::Instance().MarkActive(sock);
         PROF_END(CORE_WRITE_UMQ_POST, true);

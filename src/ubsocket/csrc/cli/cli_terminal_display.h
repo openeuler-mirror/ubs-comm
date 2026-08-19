@@ -76,6 +76,9 @@ public:
 
     void DisplayDelayTraceInfo(uint8_t *data, uint32_t dataLen);
 
+    void DisplayTxStatInfo(uint8_t *data, uint32_t dataLen);
+    void DisplayRxStatInfo(uint8_t *data, uint32_t dataLen);
+
 private:
     void PrintProfTitle(std::ostringstream &oss);
     void PrintProfData(std::string &outPutData);

@@ -12,6 +12,7 @@
 #include "umq_data_rx_ops.h"
 #include "common/ubsocket_common_includes.h"
 #include "profiling/probe/probe_manager.h"
+#include "profiling/statistics/rx_stat_block.h"
 #include "umq_errno_converter.h"
 #include "umq_socket.h"
 #include "umq_tp_wait_queue.h"
@@ -25,6 +26,7 @@ int UmqRxOps::PollRx(const SocketPtr &sock)
         PROF_START(CORE_READ_REARM);
         if (GetAndAckEvent() < 0) {
             PROF_END(CORE_READ_REARM, false);
+            RX_POLL_ERR_ADD(rxstat::RX_POLL_GET_EVENT_FAIL);
             UBS_VLOG_ERR("ReadV GetAndAckEvent() failed, fd: %d, ret: %d, errno: %d, errmsg: %s\n", fd_, -1, errno,
                          Func::Error2Str(errno));
             return -1;
@@ -72,6 +74,7 @@ int UmqRxOps::PollRx(const SocketPtr &sock)
             if (buf[i]->status >= UMQ_FAKE_BUF_FC_UPDATE) {
                 if (buf[i]->status == UMQ_FAKE_BUF_FC_UPDATE) {
                     // 对端的流控回复，已在共享 JFR 接收处 inline 处理
+                    RX_CQE_ERR_ADD(rxstat::RXCQE_FC);
                 } else if (buf[i]->status == UMQ_FAKE_BUF_FC_ERR || buf[i]->status == UMQ_FAKE_BUF_FC_ERR_FATAL) {
                     flow_control_failed_ = true;
                     HandleErrorRxCqe(buf[i]);
@@ -79,6 +82,7 @@ int UmqRxOps::PollRx(const SocketPtr &sock)
                     // 异步关闭. 当前处于 readv 中，等到下次 EPOLLIN 事件到来时会触发关闭
                     sock->State(SOCK_STAT_CLOSE);
                 } else {
+                    RX_CQE_ERR_ADD(rxstat::RXCQE_OTHER);
                     UBS_VLOG_DEBUG("[Debug] Unknown buffer status: %d", static_cast<int>(buf[i]->status));
                 }
             } else {
@@ -123,6 +127,7 @@ int UmqRxOps::GetQbuf(const SocketPtr &sock, umq_buf_t **buf, int max_num)
     auto umqSock = dynamic_cast<UmqSocket *>(sock.Get());
     int poll_num = umqSock->GetAndPopQbuf(buf, max_num);
     if (poll_num < 0) {
+        RX_POLL_ERR_ADD(rxstat::RX_QBUF_POP_FAIL);
         UBS_VLOG_ERR("GetQbuf failed, fd: %d, ret: %d\n", fd_, poll_num);
         return -1;
     }
@@ -139,6 +144,7 @@ int UmqRxOps::UmqPollAndRefillRx(umq_buf_t **buf, uint32_t max_buf_size)
         PROF_END(UMQ_POLL_READ, false);
         if (poll_num < 0) {
             int savedErrno = errno;
+            RX_POLL_ERR_ADD(rxstat::RX_POLL_FAIL);
             errno = UmqErrnoConverter::Convert(UmqOperation::READV, poll_num, savedErrno);
             UBS_VLOG_ERR("[UMQ_API] umq_poll() failed, local umq: %llu, ret: %d, mapped: %d(%s), original: %d\n",
                          static_cast<unsigned long long>(local_umqh_), poll_num, errno,
@@ -174,6 +180,7 @@ int UmqRxOps::UmqPollAndRefillRx(umq_buf_t **buf, uint32_t max_buf_size)
                 rx_queue_avail_num_ += TX_REFILL_THRESHOLD;
             } else if ((rx_queue_avail_num_ += HandleBadQBuf(rx_buf_list, bad_qbuf)) == 0) {
                 int savedErrno = errno;
+                RX_POLL_ERR_ADD(rxstat::RX_REFILL_POST_FAIL);
                 errno = UmqErrnoConverter::Convert(UmqOperation::READV, umq_ret, savedErrno);
                 UBS_VLOG_ERR("[UMQ_API] umq_post() prefill failed, ret: %d, mapped errno: %d(%s), original errno: %d\n",
                              umq_ret, errno, UmqErrnoConverter::GetErrorDescription(UmqOperation::READV, umq_ret),
@@ -182,6 +189,7 @@ int UmqRxOps::UmqPollAndRefillRx(umq_buf_t **buf, uint32_t max_buf_size)
             }
         } else {
             PROF_END(UMQ_BUF_ALLOC, false);
+            RX_POLL_ERR_ADD(rxstat::RX_REFILL_ALLOC_FAIL);
         }
     }
     return poll_num;
@@ -246,56 +254,69 @@ void UmqRxOps::HandleErrorRxCqe(umq_buf_t *buf)
     const char *desc = UmqErrnoConverter::GetBufStatusDescription(UmqOperation::READV, bufStatus);
     UBS_VLOG_ERR("cqe error: buf status %lu, mapped errno: %d, desc: %s\n", buf->status, mappedErrno, desc);
 
+    rxstat::RxCqeErr cqe_bucket = rxstat::RXCQE_OTHER;
     switch (buf->status) {
         case UMQ_BUF_SUCCESS:
             return;
 
         case UMQ_FAKE_BUF_FC_ERR:
             UBS_VLOG_ERR("[UMQ_CQE] cqe error: flow control failed\n");
+            cqe_bucket = rxstat::RXCQE_FC;
             break;
 
         case UMQ_FAKE_BUF_FC_ERR_FATAL:
             UBS_VLOG_ERR("[UMQ_CQE] cqe error: flow control fatal failed\n");
+            cqe_bucket = rxstat::RXCQE_FC;
             break;
 
         case UMQ_BUF_UNSUPPORTED_OPCODE_ERR:
             UBS_VLOG_ERR("[UMQ_CQE] cqe error: unsupported opcode\n");
+            cqe_bucket = rxstat::RXCQE_OTHER;
             break;
 
         case UMQ_BUF_LOC_LEN_ERR:
             UBS_VLOG_ERR("[UMQ_CQE] cqe error: local length too long\n");
+            cqe_bucket = rxstat::RXCQE_LOCAL;
             break;
 
         case UMQ_BUF_LOC_OPERATION_ERR:
             UBS_VLOG_ERR("[UMQ_CQE] cqe error: local op err\n");
+            cqe_bucket = rxstat::RXCQE_LOCAL;
             break;
 
         case UMQ_BUF_LOC_ACCESS_ERR:
             UBS_VLOG_ERR("[UMQ_CQE] cqe error: access to local memory error\n");
+            cqe_bucket = rxstat::RXCQE_LOCAL;
             break;
 
         case UMQ_BUF_REM_RESP_LEN_ERR:
             UBS_VLOG_ERR("[UMQ_CQE] cqe error: remote rx buffer length error\n");
+            cqe_bucket = rxstat::RXCQE_REMOTE;
             break;
 
         case UMQ_BUF_REM_UNSUPPORTED_REQ_ERR:
             UBS_VLOG_ERR("[UMQ_CQE] cqe error: remote does not support req\n");
+            cqe_bucket = rxstat::RXCQE_REMOTE;
             break;
 
         case UMQ_BUF_REM_OPERATION_ERR:
             UBS_VLOG_ERR("[UMQ_CQE] cqe error: remote jetty can not complete op\n");
+            cqe_bucket = rxstat::RXCQE_REMOTE;
             break;
 
         case UMQ_BUF_REM_ACCESS_ABORT_ERR:
             UBS_VLOG_ERR("[UMQ_CQE] cqe error: remote jetty access memory error\n");
+            cqe_bucket = rxstat::RXCQE_REMOTE;
             break;
 
         case UMQ_BUF_ACK_TIMEOUT_ERR:
             UBS_VLOG_ERR("[UMQ_CQE] cqe error: remote jetty does not send ack\n");
+            cqe_bucket = rxstat::RXCQE_ACK_TIMEOUT;
             break;
 
         case UMQ_BUF_RNR_RETRY_CNT_EXC_ERR:
             UBS_VLOG_ERR("[UMQ_CQE] cqe error: remote jetty has no enough RQE\n");
+            cqe_bucket = rxstat::RXCQE_RNR;
             break;
 
         case UMQ_BUF_WR_FLUSH_ERR:
@@ -332,6 +353,7 @@ void UmqRxOps::HandleErrorRxCqe(umq_buf_t *buf)
             UBS_VLOG_ERR("[UMQ_CQE] unreachable! status=%d\n", buf->status);
             break;
     }
+    RX_CQE_ERR_ADD(cqe_bucket);
     // 异步关闭. 当前处于 writev 尾部, 等待下次 EPOLLIN 事件时关闭
     // TODO: 快速退出, 如果 brpc-adapter 正好在 readv/writev 中可以不经过一次 epoll_wait.
     // m_closed.store(true, std::memory_order_relaxed);

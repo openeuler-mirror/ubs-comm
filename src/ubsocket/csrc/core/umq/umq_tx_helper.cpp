@@ -13,11 +13,12 @@
 #include "core/ubsocket_bigdata.h"
 #include "common/ubsocket_port_cooldown.h"
 #include "iobuf/ubsocket_iobuf.h"
-#include "profiling/statistics/tx_stat_block.h"  // TX-STAT: UMQ_CQE_ERR_ADD 宏
+#include "profiling/statistics/tx_stat_block.h"
 #include "profiling/trace/ubsocket_trace.h"
 #include "umq_errno_converter.h"
 #include "umq_qbuf_list.h"
 #include "umq_setting.h"
+#include "umq_socket.h"
 
 namespace ock {
 namespace ubs {
@@ -92,7 +93,7 @@ int UmqTxHelper::PollUmqTxInternal(PollArgs &poll_args, ICallback &error_cb)
 
             if (buf[i]->status != 0) {
                 error_cb.invoke(buf[i]);
-                HandleTxCqeError(buf[i], wr_cnt);
+                HandleTxCqeError(buf[i], wr_cnt, poll_args.sock);
                 continue;
             }
 
@@ -218,7 +219,7 @@ int UmqTxHelper::ProcessTxCqe(umq_buf_t *start_qbuf, umq_buf_t *end_qbuf, Socket
     return wr_cnt;
 }
 
-void UmqTxHelper::HandleTxCqeError(umq_buf_t *qbuf, int &wr_cnt)
+void UmqTxHelper::HandleTxCqeError(umq_buf_t *qbuf, int &wr_cnt, Socket *sock)
 {
     // 探测包错误处理
     if (HandleProbePacket(qbuf)) {
@@ -226,7 +227,7 @@ void UmqTxHelper::HandleTxCqeError(umq_buf_t *qbuf, int &wr_cnt)
     }
 
     // 正常错误处理流程
-    LogTxCqeErrorMsg(qbuf);
+    LogTxCqeErrorMsg(qbuf, sock);
     ProcessErrorTxCqe(qbuf);
     wr_cnt++;
 }
@@ -243,16 +244,13 @@ bool UmqTxHelper::HandleProbePacket(umq_buf_t *qbuf)
     return false; // 不是探测包
 }
 
-void UmqTxHelper::LogTxCqeErrorMsg(umq_buf_t *buf)
+void UmqTxHelper::LogTxCqeErrorMsg(umq_buf_t *buf, Socket *sock)
 {
     auto bufStatus = static_cast<umq_buf_status_t>(buf->status);
     int mappedErrno = UmqErrnoConverter::ConvertBufStatus(UmqOperation::WRITEV, bufStatus, errno);
     const char *desc = UmqErrnoConverter::GetBufStatusDescription(UmqOperation::WRITEV, bufStatus);
     UBS_VLOG_ERR("cqe error: buf status %lu, mapped errno: %d, desc: %s\n", buf->status, mappedErrno, desc);
 
-    // TX-STAT: 发送完成侧异常计数（埋点 B）。调用方已保证 status != 0（成功态 UMQ_BUF_SUCCESS 在下方 switch 提前返回）。
-    // 防御性守卫：显式拦截成功态，确保即便未来调用方变化（成功 CQE 也进入本函数），也不会被误计为 CQE_ERR_OTHER。
-    //            （当前 UMQ_BUF_SUCCESS==0 且调用方用 status!=0 过滤，正常路径不会命中此处；此拦截为双重保险。）
     if (bufStatus == UMQ_BUF_SUCCESS) {
         return;
     }
@@ -270,7 +268,13 @@ void UmqTxHelper::LogTxCqeErrorMsg(umq_buf_t *buf)
         case UMQ_BUF_LOC_ACCESS_ERR:          cqe_bucket = ::ock::ubs::txstat::CQE_ERR_LOCAL;  break;
         default:                              cqe_bucket = ::ock::ubs::txstat::CQE_ERR_OTHER; break;
     }
-    UMQ_CQE_ERR_ADD(cqe_bucket);
+
+    UmqTxOps *tx_ops = nullptr;
+    if (sock != nullptr) {
+        auto *umq_sock = static_cast<UmqSocket *>(sock);
+        tx_ops = umq_sock->GetUmqTxOps();
+    }
+    UMQ_CQE_ERR_ADD(tx_ops, cqe_bucket);
 
     switch (buf->status) {
         case UMQ_BUF_SUCCESS:

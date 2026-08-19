@@ -118,6 +118,8 @@ void CLIArgsParser::PrintUsage(const char *progName)
     printf("  io        Query IO packet statistics in the specified process\n");
     printf("  umq       Query UMQ performance statistics in the specified process\n");
     printf("  probe     Query probe packet trace data and communication latency in the specified process\n");
+    printf("  txstat    Query per-socket TX error bucket statistics in the specified process\n");
+    printf("  rxstat    Query per-socket RX error bucket statistics in the specified process\n");
     printf("\n");
     printf("Global Options (applicable to all commands):\n");
     printf("  -p, --pid <pid>        Required, specify the process ID to query (Range: 0~%d)\n", INT32_MAX);
@@ -172,16 +174,25 @@ void CLIArgsParser::PrintUsage(const char *progName)
     printf("     %s umq -p 1234 -w\n", progName);
     printf(" 16. Query probe packet trace data and communication latency of process 1234:\n");
     printf("     %s probe -p 1234\n", progName);
+    printf(" 17. Query per-socket TX error bucket statistics of process 1234:\n");
+    printf("     %s txstat -p 1234\n", progName);
+    printf(" 18. Real-time monitor per-socket TX error bucket statistics of process 1234:\n");
+    printf("     %s txstat -p 1234 -w\n", progName);
+    printf(" 19. Query per-socket RX error bucket statistics of process 1234:\n");
+    printf("     %s rxstat -p 1234\n", progName);
+    printf(" 20. Real-time monitor per-socket RX error bucket statistics of process 1234:\n");
+    printf("     %s rxstat -p 1234 -w\n", progName);
     printf("=============================================\n");
 }
 
 bool CLIArgsParser::IsCommandValid(std::string &cmd)
 {
     static const std::vector<std::string> cmdSet = {"stat",    "topo", "delay", "fc",   "qbuf",
-                                                    "umqinfo", "io",   "umq",   "probe"};
+                                                     "umqinfo", "io",   "umq",   "probe", "txstat", "rxstat"};
     auto it = std::find(cmdSet.begin(), cmdSet.end(), cmd);
     if (it == cmdSet.end()) {
-        CLI_LOG("Invalid command (e.g., 'stat', 'topo', 'delay', 'fc', 'qbuf', 'umqinfo', 'io', 'umq', 'probe')\n");
+        CLI_LOG("Invalid command (e.g., 'stat', 'topo', 'delay', 'fc', 'qbuf', 'umqinfo', 'io', 'umq', 'probe', "
+                "'txstat', 'rxstat')\n");
         return false;
     }
     return true;
@@ -207,6 +218,10 @@ CLICommand CLIArgsParser::GetCmd(std::string &cmd)
         return CLICommand::UMQ;
     } else if (cmd == "probe") {
         return CLICommand::PROBE;
+    } else if (cmd == "txstat") {
+        return CLICommand::TX_STAT;
+    } else if (cmd == "rxstat") {
+        return CLICommand::RX_STAT;
     }
     return CLICommand::INVALID;
 }

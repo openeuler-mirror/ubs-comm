@@ -18,6 +18,7 @@
 
 #include "common/ubsocket_common_includes.h"
 #include "iobuf/ubsocket_iobuf.h"
+#include "profiling/statistics/rx_stat_defs.h"
 #include "ubsocket_core_types.h"
 
 namespace ock {
@@ -36,6 +37,8 @@ public:
     ssize_t RxDataSet(void *buf, uint32_t size);
     virtual int RearmRxInterrupt() = 0;
     virtual void FlushRx(Socket *sock, uint32_t timeout_ms = FLUSH_TIMEOUT_MS) = 0;
+
+    virtual rxstat::RxStatCounters *GetRxStatCounters() { return nullptr; }
 
 public:
     int fd_ = -1;

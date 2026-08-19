@@ -14,9 +14,12 @@
 
 #include <cstdint>
 #include <cstdlib>
+#include <cstring>
+#include <memory>
 
 #include "common/ubsocket_qbuf_queue.h"
 #include "core/ubsocket_data_rx.h"
+#include "profiling/statistics/rx_stat_defs.h"
 #include "umq_backend.h"
 #include "umq_setting.h"
 
@@ -29,9 +32,15 @@ public:
     explicit UmqRxOps(int fd, uint64_t umq_handle = UMQ_INVALID_HANDLE) : local_umqh_(umq_handle)
     {
         fd_ = fd;
+        if (GlobalSetting::UBS_STAT_ENABLE) {
+            rx_stat_counters_.reset(new rxstat::RxStatCounters());
+            std::memset(rx_stat_counters_.get(), 0, sizeof(rxstat::RxStatCounters));
+        }
     }
 
     ~UmqRxOps() override = default;
+
+    rxstat::RxStatCounters *GetRxStatCounters() override { return rx_stat_counters_.get(); }
 
     int PollRx(const SocketPtr &sock) override;
 
@@ -53,6 +62,8 @@ private:
 private:
     // umq 相关的句柄
     uint64_t local_umqh_ = UMQ_INVALID_HANDLE;
+
+    std::unique_ptr<rxstat::RxStatCounters> rx_stat_counters_;
 };
 } // namespace umq
 } // namespace ubs

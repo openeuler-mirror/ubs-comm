@@ -268,6 +268,9 @@ public:
         return &umq_rx_ops_;
     }
 
+    UmqTxOps *GetUmqTxOps() { return &umq_tx_ops_; }
+    UmqRxOps *GetUmqRxOps() { return &umq_rx_ops_; }
+
 private:
     uint64_t CreateSubUmq(umq_create_option_t *cfg, umq_eid_t *local_eid);
     uint64_t GetOrCreateMainUmq(umq_create_option_t *cfg, umq_eid_t *localEid);

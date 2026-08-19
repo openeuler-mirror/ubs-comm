@@ -40,6 +40,8 @@ enum class CLICommand : uint8_t
     IO = 7,
     UMQ = 8,
     PROBE = 9,
+    TX_STAT = 10,
+    RX_STAT = 11,
 };
 
 enum class CLITypeParam : uint8_t
@@ -127,6 +129,19 @@ struct __attribute__((packed)) CLISocketData {
     uint64_t sendBytes;
     uint64_t errorPackets;
     uint64_t lostPackets;
+};
+
+struct __attribute__((packed)) CLITxStatData {
+    uint64_t socketId;
+    uint32_t post_err[9];
+    uint32_t cqe_err[6];
+};
+
+struct __attribute__((packed)) CLIRxStatData {
+    uint64_t socketId;
+    uint32_t poll_err[5];
+    uint32_t cqe_err[6];
+    uint32_t dataset_err[4];
 };
 
 struct CLIFlowControlData {

@@ -10,7 +10,7 @@
  */
 
 /*
- * TX-STAT: 发送方向流控定界统计 — 枚举与桶名定义。
+ * TX-STAT: per-socket 发送方向流控定界统计 — 枚举、桶名、计数器结构。
  *
  * 发送方向包含两类埋点：
  *   A) umq_post 失败（提交侧，UmqTxOps::PostSend）
@@ -19,6 +19,7 @@
  *      —— 提交成功但发送完成失败（对端 RNR / ACK 超时 / 远端错误 / 本端错误 / 流控失败）。
  * 维度：失败原因桶 PostErr（9 桶）+ 完成异常桶 CqeErr（6 桶）。
  * 范围：只覆盖发送方向；接收方向（RX 数据面 umq_poll）不在此范畴。
+ * 作用域：per-socket, 惰性分配（UBS_STAT_ENABLE=on 时才 new）。
  */
 
 #ifndef UBS_COMM_TX_STAT_DEFS_H
@@ -61,6 +62,11 @@ enum CqeErr : uint8_t {
 
 constexpr const char *TX_STAT_CQE_NAME[CQE_ERR_MAX] = {
     "rnr", "ack_timeout", "fc", "remote", "local", "other"};
+
+struct TxStatCounters {
+    volatile uint32_t post_err[POST_ERR_MAX];
+    volatile uint32_t cqe_err[CQE_ERR_MAX];
+};
 
 }  // namespace txstat
 }  // namespace ubs

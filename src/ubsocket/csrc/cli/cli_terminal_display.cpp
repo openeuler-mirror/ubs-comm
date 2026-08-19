@@ -13,6 +13,9 @@
 #include "umq_dfx_types.h"
 #include "umq_types.h"
 
+#include "profiling/statistics/tx_stat_defs.h"
+#include "profiling/statistics/rx_stat_defs.h"
+
 namespace Statistics {
 
 static constexpr int IPV6_HEXTET_COUNT = 8;
@@ -649,5 +652,108 @@ void TerminalDisplay::PrintProfValue()
     std::ostringstream oss;
     oss << "Success to deal delay operation. \n";
     printf("%s", oss.str().c_str());
+}
+
+static void PrintTxStatRow(const CLITxStatData *d)
+{
+    using namespace ock::ubs::txstat;
+    printf("%-8llu | %-10u | %-11u | %-10u | %-13u | %-6u | %-7u | %-8u | %-10u | %-5u | "
+           "%-7u | %-15u | %-6u | %-10u | %-9u | %-9u\n",
+           static_cast<unsigned long long>(d->socketId),
+           d->post_err[POST_ERR_EAGAIN_ALL], d->post_err[POST_ERR_EAGAIN_PART],
+           d->post_err[POST_ERR_ENOBUFS_ALL], d->post_err[POST_ERR_ENOBUFS_PART],
+           d->post_err[POST_ERR_EMLINK], d->post_err[POST_ERR_ETIMEDOUT],
+           d->post_err[POST_ERR_EFLOWCTL], d->post_err[POST_ERR_NO_BADQBUF],
+           d->post_err[POST_ERR_OTHER],
+           d->cqe_err[CQE_ERR_RNR], d->cqe_err[CQE_ERR_ACK_TIMEOUT], d->cqe_err[CQE_ERR_FC],
+           d->cqe_err[CQE_ERR_REMOTE], d->cqe_err[CQE_ERR_LOCAL], d->cqe_err[CQE_ERR_OTHER]);
+}
+
+void TerminalDisplay::DisplayTxStatInfo(uint8_t *data, const uint32_t dataLen)
+{
+    if (data == nullptr) {
+        CLI_LOG("Invalid data, data is null\n");
+        return;
+    }
+    uint32_t headerSize = sizeof(CLIDataHeader);
+    if (dataLen < headerSize) {
+        CLI_LOG("Invalid data size\n");
+        return;
+    }
+    CLIDataHeader header{};
+    memcpy(&header, data, headerSize);
+    uint32_t sockNum = header.socketNum;
+    uint32_t expectedSize = headerSize + sockNum * sizeof(CLITxStatData);
+    if (dataLen != expectedSize) {
+        CLI_LOG("Invalid data size\n");
+        return;
+    }
+    Refresh();
+    PrintTitle("CLI TX STATISTICS MONITOR");
+    NewLine();
+    printf("%-8s | %-10s | %-11s | %-10s | %-13s | %-6s | %-7s | %-8s | %-10s | %-5s | "
+           "%-7s | %-15s | %-6s | %-10s | %-9s | %-9s\n",
+           "SocketFd", "eagain_all", "eagain_part", "enobufs_all", "enobufs_part",
+           "emlink", "timeout", "eflowctl", "no_badqbuf", "other",
+           "cqe_rnr", "cqe_ack_timeout", "cqe_fc", "cqe_remote", "cqe_local", "cqe_other");
+    CLITxStatData *sockData = reinterpret_cast<CLITxStatData *>(data + headerSize);
+    for (uint32_t i = 0; i < sockNum; i++) {
+        PrintTxStatRow(sockData);
+        sockData += 1;
+    }
+    NewLine();
+    printf("%sPress Ctrl+C to exit%s\n", colorBold, colorReset);
+}
+
+static void PrintRxStatRow(const CLIRxStatData *d)
+{
+    using namespace ock::ubs::rxstat;
+    printf("%-8llu | %-14u | %-9u | %-17u | %-16u | %-13u | %-6u | %-10u | %-9u | %-13u | "
+           "%-8u | %-9u | %-16u | %-16u | %-10u | %-11u\n",
+           static_cast<unsigned long long>(d->socketId),
+           d->poll_err[RX_POLL_GET_EVENT_FAIL], d->poll_err[RX_POLL_FAIL],
+           d->poll_err[RX_REFILL_ALLOC_FAIL], d->poll_err[RX_REFILL_POST_FAIL],
+           d->poll_err[RX_QBUF_POP_FAIL],
+           d->cqe_err[RXCQE_FC], d->cqe_err[RXCQE_REMOTE], d->cqe_err[RXCQE_LOCAL],
+           d->cqe_err[RXCQE_ACK_TIMEOUT], d->cqe_err[RXCQE_RNR], d->cqe_err[RXCQE_OTHER],
+           d->dataset_err[RX_DATASET_NO_BLOCK], d->dataset_err[RX_FLOW_CTRL_FAILED],
+           d->dataset_err[RX_REARM_FAIL], d->dataset_err[RX_PEER_CLOSED]);
+}
+
+void TerminalDisplay::DisplayRxStatInfo(uint8_t *data, const uint32_t dataLen)
+{
+    if (data == nullptr) {
+        CLI_LOG("Invalid data, data is null\n");
+        return;
+    }
+    uint32_t headerSize = sizeof(CLIDataHeader);
+    if (dataLen < headerSize) {
+        CLI_LOG("Invalid data size\n");
+        return;
+    }
+    CLIDataHeader header{};
+    memcpy(&header, data, headerSize);
+    uint32_t sockNum = header.socketNum;
+    uint32_t expectedSize = headerSize + sockNum * sizeof(CLIRxStatData);
+    if (dataLen != expectedSize) {
+        CLI_LOG("Invalid data size\n");
+        return;
+    }
+    Refresh();
+    PrintTitle("CLI RX STATISTICS MONITOR");
+    NewLine();
+    printf("%-8s | %-14s | %-9s | %-17s | %-16s | %-13s | %-6s | %-10s | %-9s | %-13s | "
+           "%-8s | %-9s | %-16s | %-16s | %-10s | %-11s\n",
+           "SocketFd", "get_event_fail", "poll_fail", "refill_alloc_fail",
+           "refill_post_fail", "qbuf_pop_fail", "rxe_fc", "rxe_remote", "rxe_local",
+           "rxe_ack_timeout", "rxe_rnr", "rxe_other", "dataset_no_block",
+           "flow_ctrl_failed", "rearm_fail", "peer_closed");
+    CLIRxStatData *sockData = reinterpret_cast<CLIRxStatData *>(data + headerSize);
+    for (uint32_t i = 0; i < sockNum; i++) {
+        PrintRxStatRow(sockData);
+        sockData += 1;
+    }
+    NewLine();
+    printf("%sPress Ctrl+C to exit%s\n", colorBold, colorReset);
 }
 } // namespace Statistics

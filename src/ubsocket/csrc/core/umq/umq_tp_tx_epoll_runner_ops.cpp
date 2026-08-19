@@ -17,8 +17,6 @@
 #include "umq_tx_helper.h"
 #include "under_api/dl_libc_api.h"
 #include "under_api/dl_umq_api.h"
-#include "profiling/statistics/tx_stat_reporter.h"  // TX-STAT: TxStatReporter::OnTick (复用 1ms timer 线程)
-#include "profiling/statistics/tx_stat_block.h"     // TX-STAT: TxStatReporter::OnTick 采样触发
 
 namespace ock {
 namespace ubs {
@@ -119,10 +117,8 @@ int UmqTpTxEpollRunnerOps::ProcessOneEvent(const struct epoll_event &event)
                     }
                 }
             });
-        } while (poll_cnt > 0 && err == ops_error_code::OK);  // TX-STAT: fatal CQE 错误立即停止 timer 收割
+        } while (poll_cnt > 0 && err == ops_error_code::OK);  // fatal CQE 错误立即停止 timer 收割
 
-        // TX-STAT: 复用已 read 出的 expirations（原 [[maybe_unused]]），零额外 syscall 触发采样落盘。
-        txstat::TxStatReporter::Instance().OnTick(expirations);
         return UBS_OK;
     } else if (tx_epoll_event->type == RUNNER_EVENT_TYPE_TP_TX) {
         Locker slock(mutex_);
