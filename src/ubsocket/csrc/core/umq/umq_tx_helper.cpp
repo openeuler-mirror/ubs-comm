@@ -345,7 +345,7 @@ void UmqTxHelper::LogTxCqeErrorMsg(umq_buf_t *buf)
             UBS_VLOG_ERR("[UMQ_CQE] cqe error: remote jetty has no enough RQE\n");
             break;
 
-        case 99:
+        case UMQ_BUF_RNR_RETRY_CNT_EXC_ERR_FATAL:
             /* URMA 透传的 RNR 重试彻底失败新码（fatal）：区别于
              * UMQ_BUF_RNR_RETRY_CNT_EXC_ERR(=10, 软反压信号)，本码走通用
              * error_cb 断链路径，此处仅补充日志跟踪。 */

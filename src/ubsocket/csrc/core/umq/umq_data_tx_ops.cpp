@@ -620,7 +620,9 @@ void UmqTxOps::WakeUpTx(Socket *sock)
 
 bool UmqTxOps::Writable(const SocketPtr &sock)
 {
-    UmqSocketPtr umqSock = RefConvert<Socket, UmqSocket>(sock);
+    // writev 热路径：调用方 DataTx::WriteV 持有 SocketPtr(sock) 保证本次调用内存活，
+    // 无需自持引用；static_cast 省去 RefConvert 的 RTTI(dynamic_cast) + 两次原子 refcount。
+    auto *umqSock = static_cast<UmqSocket *>(sock.Get());
 
     // RNR 反压期间不可写，writev 返回 EAGAIN
     if (umqSock->IsRnrBlocked()) {
