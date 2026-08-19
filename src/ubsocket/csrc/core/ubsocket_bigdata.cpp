@@ -2188,12 +2188,23 @@ bool UbsBigdata::TrySenderPost(int fd, const ubs_data_list_t *data_list, ssize_t
         return false;
     }
 
-    /* Chain all sealed bufs into one list and submit in a single umq_post
-     * (design §5.1). umq_post may accept only a contiguous prefix; the rest is
-     * rolled back so KeepWrite can retry it in order. */
+    /* Submit at most UMQ_BATCH_SIZE WRs per umq_post: umq_ub refuses a single
+     * SEND chain longer than UMQ_BATCH_SIZE (256, the bond layer's
+     * BONDP_BATCH_POST_MAX_NUM counterpart) with "wr count exceeds 256, not
+     * supported" (umq_pro_ub.c). One 150MiB request over a bonding device seals
+     * several hundred READ_OFFERs, which must not be posted as a single chain.
+     *
+     * Only the first post_count bufs are chained and submitted; bufs beyond
+     * post_count are never chained and stay owned by ubsocket, so the tail
+     * rollback below frees them and the partial-accept path (accepted_bufs <
+     * batch.size()) signals EAGAIN, handing the remainder back to KeepWrite to
+     * re-enter TrySenderPost for the next chunk, in order. umq_post may still
+     * accept only a contiguous prefix within the chunk (FC backpressure); that
+     * prefix is resolved by the same bad_qbuf logic. */
+    const size_t post_count = std::min(ctx.batch.size(), static_cast<size_t>(UMQ_BATCH_SIZE));
     umq_buf_t *head = ctx.batch[0].buf;
     umq_buf_t *tail = head;
-    for (size_t i = 1; i < ctx.batch.size(); ++i) {
+    for (size_t i = 1; i < post_count; ++i) {
         tail->qbuf_next = ctx.batch[i].buf;
         tail = ctx.batch[i].buf;
     }
@@ -2219,14 +2230,16 @@ bool UbsBigdata::TrySenderPost(int fd, const ubs_data_list_t *data_list, ssize_t
 
     /* Determine the accepted prefix length (buf index) from bad_qbuf. umq_post
      * reports the first unsubmitted buf in bad_qbuf; everything before it was
-     * accepted. If bad == nullptr (or == head only on total failure), prefix = 0. */
-    size_t accepted_bufs = ctx.batch.size();
+     * accepted. If bad == nullptr (or == head only on total failure), prefix = 0.
+     * Only the first post_count bufs were submitted, so the prefix is bounded by
+     * post_count; bufs beyond it were never posted and are rolled back below. */
+    size_t accepted_bufs = post_count;
     if (ret != 0) {
         if (bad == nullptr || bad == head) {
             accepted_bufs = 0;
         } else {
             accepted_bufs = 0;
-            for (size_t i = 0; i < ctx.batch.size(); ++i) {
+            for (size_t i = 0; i < post_count; ++i) {
                 if (ctx.batch[i].buf == bad) {
                     break;
                 }
