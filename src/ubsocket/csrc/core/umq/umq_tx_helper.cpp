@@ -10,10 +10,10 @@
  */
 
 #include "umq_tx_helper.h"
-#include "core/ubsocket_bigdata.h"
 #include "common/ubsocket_port_cooldown.h"
+#include "core/ubsocket_bigdata.h"
 #include "iobuf/ubsocket_iobuf.h"
-#include "profiling/statistics/tx_stat_block.h"  // TX-STAT: UMQ_CQE_ERR_ADD 宏
+#include "profiling/statistics/tx_stat_block.h" // TX-STAT: UMQ_CQE_ERR_ADD 宏
 #include "profiling/trace/ubsocket_trace.h"
 #include "umq_errno_converter.h"
 #include "umq_qbuf_list.h"
@@ -68,6 +68,7 @@ int UmqTxHelper::PollUmqTxInternal(PollArgs &poll_args, ICallback &error_cb)
         cqe_start = ubsocket_get_timeNs_compile();
     }
     std::unordered_map<int, int> socket_wr_cnt_map{};
+    std::unordered_set<int> rnr_notify_fds{};
     for (int i = 0; i < poll_num; ++i) {
         // bigdata control-SEND / READ completion (additive: returns false for
         // ordinary SEND_IMM traffic so the normal path below is unchanged).
@@ -78,6 +79,13 @@ int UmqTxHelper::PollUmqTxInternal(PollArgs &poll_args, ICallback &error_cb)
             if (bigdata_progress_fd >= 0) {
                 socket_wr_cnt_map[bigdata_progress_fd] += bigdata_span;
             }
+            continue;
+        }
+        // RNR 软反压通知：URMA 透传 RNR 但仍在重传 WR，这里不做断链，而是
+        // 置位反压状态（抑制 EPOLLOUT / writev 返回 EAGAIN），数据 WR 仍在途。
+        if (buf[i] != nullptr && buf[i]->status == UMQ_BUF_RNR_RETRY_CNT_EXC_ERR &&
+            GlobalSetting::UBS_RNR_BACKPRESSURE_ENABLED) {
+            HandleRnrNotify(poll_args.sock, buf[i], rnr_notify_fds);
             continue;
         }
         if (buf[i] == nullptr || buf[i]->status != 0 || (((umq_buf_pro_t *)buf[i]->qbuf_ext) == nullptr) ||
@@ -138,6 +146,12 @@ int UmqTxHelper::PollUmqTxInternal(PollArgs &poll_args, ICallback &error_cb)
 
         // jetty node 被 poll 空，它"可能"会被其他 socket 绑定
         tx_ops->tx_queue_avail_num_.fetch_add(count, std::memory_order_acq_rel);
+
+        // 本批有成功 CQE 且无新的 RNR 反压通知，说明接收端已恢复，解除反压。
+        if (rnr_notify_fds.count(fd) == 0 && umq_sk->IsRnrBlocked()) {
+            umq_sk->SetRnrBlocked(false);
+            UBS_VLOG_WARN("RNR backpressure released, socket fd: %d\n", fd);
+        }
 
         // socket 会因为 ENOBUFS 而 EAGAIN、阻塞，这种情况下会被唤醒；但也有可能 socket 只是发送了一些数据未遇
         // 到阻塞，这时的 NotifyWritable() 不会生效，后续 brpc 也不会主动调用 EpollCtlMod 来触发。
@@ -258,17 +272,29 @@ void UmqTxHelper::LogTxCqeErrorMsg(umq_buf_t *buf)
     }
     ::ock::ubs::txstat::CqeErr cqe_bucket;
     switch (bufStatus) {
-        case UMQ_BUF_RNR_RETRY_CNT_EXC_ERR:  cqe_bucket = ::ock::ubs::txstat::CQE_ERR_RNR;  break;
-        case UMQ_BUF_ACK_TIMEOUT_ERR:         cqe_bucket = ::ock::ubs::txstat::CQE_ERR_ACK_TIMEOUT; break;
-        case UMQ_FAKE_BUF_FC_ERR:             cqe_bucket = ::ock::ubs::txstat::CQE_ERR_FC;   break;
+        case UMQ_BUF_RNR_RETRY_CNT_EXC_ERR:
+            cqe_bucket = ::ock::ubs::txstat::CQE_ERR_RNR;
+            break;
+        case UMQ_BUF_ACK_TIMEOUT_ERR:
+            cqe_bucket = ::ock::ubs::txstat::CQE_ERR_ACK_TIMEOUT;
+            break;
+        case UMQ_FAKE_BUF_FC_ERR:
+            cqe_bucket = ::ock::ubs::txstat::CQE_ERR_FC;
+            break;
         case UMQ_BUF_REM_RESP_LEN_ERR:
         case UMQ_BUF_REM_UNSUPPORTED_REQ_ERR:
         case UMQ_BUF_REM_OPERATION_ERR:
-        case UMQ_BUF_REM_ACCESS_ABORT_ERR:    cqe_bucket = ::ock::ubs::txstat::CQE_ERR_REMOTE; break;
+        case UMQ_BUF_REM_ACCESS_ABORT_ERR:
+            cqe_bucket = ::ock::ubs::txstat::CQE_ERR_REMOTE;
+            break;
         case UMQ_BUF_LOC_LEN_ERR:
         case UMQ_BUF_LOC_OPERATION_ERR:
-        case UMQ_BUF_LOC_ACCESS_ERR:          cqe_bucket = ::ock::ubs::txstat::CQE_ERR_LOCAL;  break;
-        default:                              cqe_bucket = ::ock::ubs::txstat::CQE_ERR_OTHER; break;
+        case UMQ_BUF_LOC_ACCESS_ERR:
+            cqe_bucket = ::ock::ubs::txstat::CQE_ERR_LOCAL;
+            break;
+        default:
+            cqe_bucket = ::ock::ubs::txstat::CQE_ERR_OTHER;
+            break;
     }
     UMQ_CQE_ERR_ADD(cqe_bucket);
 
@@ -322,6 +348,14 @@ void UmqTxHelper::LogTxCqeErrorMsg(umq_buf_t *buf)
 
         case UMQ_BUF_RNR_RETRY_CNT_EXC_ERR:
             UBS_VLOG_ERR("[UMQ_CQE] cqe error: remote jetty has no enough RQE\n");
+            break;
+
+        case UMQ_BUF_RNR_RETRY_CNT_EXC_ERR_FATAL:
+            /* URMA 透传的 RNR 重试彻底失败新码（fatal）：区别于
+             * UMQ_BUF_RNR_RETRY_CNT_EXC_ERR(=10, 软反压信号)，本码走通用
+             * error_cb 断链路径，此处仅补充日志跟踪。 */
+            UBS_VLOG_ERR("[UMQ_CQE] cqe error: RNR retry exhausted (fatal), status=%lu\n",
+                         static_cast<unsigned long>(buf->status));
             break;
 
         case UMQ_BUF_WR_FLUSH_ERR:
@@ -383,6 +417,39 @@ void UmqTxHelper::ProcessErrorTxCqe(umq_buf_t *first_qbuf)
     PROF_START(UMQ_BUF_FREE);
     UmqApi::umq_buf_free(first_qbuf);
     PROF_END(UMQ_BUF_FREE, true);
+}
+
+void UmqTxHelper::HandleRnrNotify(Socket *sock, umq_buf_t *buf, std::unordered_set<int> &rnr_notify_fds)
+{
+    Socket *target = sock;
+    if (target == nullptr && buf != nullptr && buf->qbuf_ext != nullptr) {
+        auto *buf_pro = reinterpret_cast<umq_buf_pro_t *>(buf->qbuf_ext);
+        int fd = static_cast<int>(buf_pro->umq_ctx);
+        auto sock_ptr = ArraySet<Socket>::GetInstance().GetItem(fd);
+        target = sock_ptr.Get();
+    }
+
+    if (target != nullptr) {
+        auto *umq_sk = static_cast<UmqSocket *>(target);
+        const bool first_entry = !umq_sk->IsRnrBlocked();
+        umq_sk->SetRnrBlocked(true);
+        // 清空可写就绪位，避免 EpollCtlMod 期间补发 EPOLLOUT 事件
+        umq_sk->ReadyAndExchange();
+        rnr_notify_fds.insert(target->raw_socket_);
+        // 反压异常事件：首次进入打 WARN 便于跟踪；重传中重复上报 status=10 仅打 DEBUG 防刷屏。
+        if (first_entry) {
+            UBS_VLOG_WARN("RNR backpressure entered, socket fd: %d, status: %lu\n", target->raw_socket_,
+                          static_cast<unsigned long>(buf != nullptr ? buf->status : 0));
+        } else {
+            UBS_VLOG_DEBUG("RNR backpressure notification repeated, socket fd: %d\n", target->raw_socket_);
+        }
+    }
+
+    // 软反压通知 buffer：数据 WR 仍在途，仅释放通知 buffer，不 decref 数据 Block
+    if (buf != nullptr) {
+        QBUF_LIST_NEXT(buf) = nullptr;
+        UmqApi::umq_buf_free(buf);
+    }
 }
 
 Block *UmqTxHelper::DataToBlock(void *data)
