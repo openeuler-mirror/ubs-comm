@@ -111,12 +111,6 @@ public:
     static uint32_t UBS_TX_POLLER_BACKOFF_MAX_US; /* max backoff sleep in us */
     static uint32_t UBS_TX_POLLER_FALLBACK_MS;    /* fallback timer period in ms */
 
-    /* RNR backpressure flow control (default on): treat the RNR soft signal as
-     * a backpressure notification instead of a fatal error. When on, the socket
-     * is blocked (no EPOLLOUT, writev/ubs_post return EAGAIN) until a successful
-     * TX completion is observed again. The fatal RNR code still disconnects. */
-    static bool UBS_RNR_BACKPRESSURE_ENABLED;
-
     /* Design UBSOCKET-READ-TIMEOUT-GEN-CHECK §6: READ_OFFER generation-check
      * feature flag (default off: gradual rollout). When off, the engine reverts
      * to the legacy behavior (no headroom, no sender timeout release, no
