@@ -108,8 +108,12 @@ ssize_t ubs_post(int fd, const ubs_data_list_t *data_list);
  * @param fd  [in]  ubsocket file descriptor.
  * @param out [inout] caller-provided; on success segments[0..nsegs) filled.
  * @return >0 - number of segments retrieved (also stored in out->nsegs);
- *          0 - nothing ready right now (out left untouched);
- *         -1 - failure with errno set.
+ *          0 - peer gracefully closed (TCP EOF); out left untouched;
+ *         -1 - failure or nothing ready, with errno set:
+ *                EAGAIN      - nothing ready right now (out left untouched);
+ *                ECONNRESET  - transport error (error CQE / qbuf->status != 0);
+ *                EPIPE       - fd not found / not a umq socket;
+ *                EINVAL      - invalid out parameter.
  *         No half-filled out is ever published on 0 or -1.
  */
 int ubs_poll(int fd, ubs_data_list_t *out);

@@ -66,7 +66,7 @@
  *   TX_FIRST        first successful umq_post on this socket
  *   EMLINK_PARK     post got EMLINK (no free jetty node) → parked on wait queue
  *   EMLINK_WAKE     wait queue woke this socket (NotifyWritable)
- *   PEER_CLOSED     ubs_poll saw TCP EOF / error buffer → ECONNRESET
+ *   PEER_CLOSED     ubs_poll saw TCP EOF → return 0 (graceful close)
  *   RETIRED         close(): handed to reaper (fd held), or inline (rc=0)
  *   RELEASED        reaper released socket (umq_destroy) and closed fd
  *

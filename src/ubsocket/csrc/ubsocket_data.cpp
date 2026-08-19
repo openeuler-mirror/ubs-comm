@@ -108,9 +108,13 @@ int ubs_poll(int fd, ubs_data_list_t *out)
         return -1;
     }
     if (holder->State() == SOCK_STAT_CLOSE) {
-        UBS_VLOG_ERR("ubs_poll socket is closed, fd: %d\n", fd);
-        errno = ECONNRESET;
-        return -1;
+        /* SOCK_STAT_CLOSE in ubs_poll is only reached when the TCP peer
+         * gracefully closed the connection (EOF). Abnormal resets surface
+         * through error CQE / GetAndPopQbuf paths below, not here.
+         * Return 0 with errno=0 to signal normal close to the caller. */
+        UBS_VLOG_INFO("ubs_poll socket peer closed (EOF), fd: %d\n", fd);
+        errno = 0;
+        return 0;
     }
 
     /* Peer-close probe at ENTRY, not only on the empty-queue path. The raw
@@ -204,16 +208,16 @@ int ubs_poll(int fd, ubs_data_list_t *out)
 
     if (filled == 0) {
         /* Nothing to deliver. If the entry probe saw TCP EOF (peer's
-         * shutdown/close during ubsocket_close), surface ECONNRESET so the
-         * caller (DoUbsNativeRead → OnUbNativeMessages) tears the socket
-         * down; otherwise plain EAGAIN. */
+         * graceful close), return 0 to signal EOF to the caller
+         * (DoUbsNativeRead → OnUbNativeMessages), mirroring readv's
+         * RxDataSet EOF semantics; otherwise plain EAGAIN. */
         if (peer_closed) {
             UBS_DATAPATH_LOG("ubs_poll: TCP connection closed by peer, fd: %d\n", fd);
-            errno = ECONNRESET;
-            return -1;
+            errno = 0;
+            return 0;
         }
         errno = EAGAIN;
-        return 0;
+        return -1;
     }
     /* Data collected AND peer closed: deliver the data first (never drop
      * in-order payload); the caller's edge-triggered loop polls again
