@@ -618,10 +618,10 @@ struct OfferBuilder {
 
         ++nsegs;
         UBS_DATAPATH_LOG("[datapath] offer UbsSeg filled (big), fd: %d, offer_sn: %u, seq: %llu, slot: %u, addr: 0x%llx, "
-                         "len: %u, mempool_id: %u, version: %u\n",
+                         "len: %u, mempool_info_idx: %u, mempool_info_len: %u\n",
                          fd, ctrl_sn, static_cast<unsigned long long>(ctrl_hdr_seq), nsegs - 1,
                          static_cast<unsigned long long>(segs[nsegs - 1].addr), segs[nsegs - 1].length,
-                         infos[nsegs - 1].mempool_id, infos[nsegs - 1].version);
+                         segs[nsegs - 1].mempool_info_idx, segs[nsegs - 1].mempool_info_len);
         return true;
     }
 
