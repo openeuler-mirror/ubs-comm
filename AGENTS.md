@@ -373,3 +373,17 @@ ssize_t RxDataSet(void *buf, uint32_t size, SplitTrace *trace = nullptr, int raw
 #### 陷阱8: ProfilingTPId 枚举新增值必须追加在 UBSOCKET_PROF_COUNT 之前
 
 所有新 enum 值放在 `UBSOCKET_PROF_COUNT` 之前，保持已有类型号不变。
+
+## Agent skills
+
+### Issue tracker
+
+Issues are tracked as local markdown files under `.scratch/<feature-slug>/` in this repo. See `docs/agents/issue-tracker.md`.
+
+### Triage labels
+
+Five canonical roles, label strings equal to their names (`needs-triage`, `needs-info`, `ready-for-agent`, `ready-for-human`, `wontfix`). See `docs/agents/triage-labels.md`.
+
+### Domain docs
+
+Single-context layout — one `CONTEXT.md` + `docs/adr/` at this repo's root. See `docs/agents/domain.md`.
