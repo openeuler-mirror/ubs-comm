@@ -34,6 +34,8 @@ bool GlobalSetting::UBS_READV_UNLIMITED = true;
 bool GlobalSetting::UBS_ENABLE_SHARE_JFR = true;
 bool GlobalSetting::UBS_SHARE_JFR_LOOP_POLL_ENABLED = true;
 bool GlobalSetting::UBS_ENABLE_DEGRADE = true;
+bool GlobalSetting::UBS_CONNECT_PRECREATE = true;
+bool GlobalSetting::UBS_EARLY_ACK = true;
 uint32_t GlobalSetting::UBS_TX_DEPTH = 256;
 uint32_t GlobalSetting::UBS_RX_DEPTH = 1024;
 bool GlobalSetting::UBS_TX_UNIFIED_POLL_ENABLED = false; /* gradual rollout, default off */
@@ -93,6 +95,8 @@ uint32_t GlobalSetting::UBS_PORT_COOLDOWN_SEC = 60;
 #define ENV_TRACE_FILE_SIZE "UBSOCKET_MONITOR_FILE_SIZE"
 #define ENV_TRACE_FILE_PATH "UBSOCKET_MONITOR_FILE_PATH"
 #define ENV_VAR_DEGRADE "UBSOCKET_DEGRADE_ENABLE"
+#define ENV_VAR_CONNECT_PRECREATE "UBSOCKET_CONNECT_PRECREATE"
+#define ENV_VAR_EARLY_ACK "UBSOCKET_EARLY_ACK"
 #define ENV_VAR_CLI "UBSOCKET_CLI_ENABLE"
 #define ENV_VAR_PROBE "UBSOCKET_PROBE_ENABLE"
 #define ENV_VAR_PROBE_TIME "UBSOCKET_PROBE_INTERVAL_MS"
@@ -159,6 +163,8 @@ void GlobalSetting::AddRules() noexcept
                                     {ENV_PROF_MODE, false, "fast|ext"},
                                     {ENV_ASYNC_ACCEPTOR, false, "true|false"},
                                     {ENV_VAR_DEGRADE, false, "true|false"},
+                                    {ENV_VAR_CONNECT_PRECREATE, false, "true|false"},
+                                    {ENV_VAR_EARLY_ACK, false, "true|false"},
                                     {ENV_VAR_CLI, false, "true|false"},
                                     {ENV_VAR_PROBE, false, "true|false"},
                                     {ENV_BACKUP_LINK_ENABLED, true, "true|false"},
@@ -373,6 +379,14 @@ Result GlobalSetting::LoadEnv() noexcept
 
     if (GetEnvAndValidate(ENV_VAR_DEGRADE, strEnvValue)) {
         UBS_ENABLE_DEGRADE = Func::BoolFromStr(strEnvValue);
+    }
+
+    if (GetEnvAndValidate(ENV_VAR_CONNECT_PRECREATE, strEnvValue)) {
+        UBS_CONNECT_PRECREATE = Func::BoolFromStr(strEnvValue);
+    }
+
+    if (GetEnvAndValidate(ENV_VAR_EARLY_ACK, strEnvValue)) {
+        UBS_EARLY_ACK = Func::BoolFromStr(strEnvValue);
     }
 
     if (GetEnvAndValidate(ENV_VAR_CLI, strEnvValue)) {
