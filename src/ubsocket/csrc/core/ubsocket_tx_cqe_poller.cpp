@@ -440,6 +440,7 @@ bool TxCqePoller::RetireSweep() noexcept
         std::lock_guard<std::mutex> lk(retire_mutex_);
         retired_.insert(retired_.begin(), std::make_move_iterator(keep.begin()), std::make_move_iterator(keep.end()));
     }
+    ArraySet<Socket>::GetInstance().DrainDeferredRelease();
     return progress;
 }
 
@@ -703,7 +704,8 @@ bool TxCqePoller::SweepOrphanPools() noexcept
                     return;
                 }
                 auto socket_fd = static_cast<int>(buf_pro->umq_ctx);
-                auto socket_ptr = ArraySet<Socket>::GetInstance().GetItem(socket_fd).Get();
+                auto sock_ref = ArraySet<Socket>::GetInstance().GetItem(socket_fd);
+                auto *socket_ptr = sock_ref.Get();
                 if (socket_ptr == nullptr) {
                     UBS_VLOG_DEBUG("orphan sweep: socket %d already gone (umq %llu)\n", socket_fd,
                                    static_cast<unsigned long long>(main_umqh));

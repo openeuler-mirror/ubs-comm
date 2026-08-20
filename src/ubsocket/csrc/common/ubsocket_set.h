@@ -13,6 +13,7 @@
 
 #include "ubsocket_defines.h"
 #include "ubsocket_leaky_singleton.h"
+#include "ubsocket_lock.h"
 #include "ubsocket_logger.h"
 #include "ubsocket_ref.h"
 
@@ -20,6 +21,7 @@
 
 #include <functional>
 #include <memory>
+#include <vector>
 
 namespace ock {
 namespace ubs {
@@ -52,6 +54,13 @@ public:
             return -1;
         }
         set_obj_.reset(new std::atomic<T *>[capacity_]());
+        deferred_mtx_ = LockRegistry::LOCK_OPS.create(LT_EXCLUSIVE);
+        if (deferred_mtx_ == nullptr) {
+            UBS_VLOG_ERR("ArraySet Init failed to create deferred_mtx_\n");
+            set_obj_.reset();
+            capacity_ = 0;
+            return -1;
+        }
         UBS_VLOG_DEBUG("ArraySet Init capacity: %u (rlim_cur: %llu, hard_limit: %u)\n", capacity_,
                        static_cast<unsigned long long>(rl.rlim_cur), static_cast<uint32_t>(FD_CAPACITY_HARD_LIMIT));
         return 0;
@@ -74,11 +83,11 @@ public:
             new_item->IncreaseRef();
         }
         T *old_item = set_obj_[idx].exchange(new_item, std::memory_order_acq_rel);
-        Ref<T> ref(old_item);
         if (old_item != nullptr) {
-            old_item->DecreaseRef();
+            old_item->IncreaseRef();
+            EnqueueDeferred(old_item);
         }
-        return ref;
+        return Ref<T>(old_item, Ref<T>::adopt_ref);
     }
 
     Ref<T> RemoveItem(int idx)
@@ -87,7 +96,11 @@ public:
             return Ref<T>();
         }
         T *item = set_obj_[idx].exchange(nullptr, std::memory_order_acq_rel);
-        return Ref<T>(item);
+        if (item != nullptr) {
+            item->IncreaseRef();
+            EnqueueDeferred(item);
+        }
+        return Ref<T>(item, Ref<T>::adopt_ref);
     }
 
     void ReleaseAll()
@@ -97,6 +110,23 @@ public:
             if (old_item != nullptr) {
                 old_item->DecreaseRef();
             }
+        }
+        DrainDeferredRelease();
+    }
+
+    void DrainDeferredRelease()
+    {
+        if (deferred_mtx_ == nullptr) {
+            return;
+        }
+        std::vector<T *> batch;
+        {
+            Locker lk(deferred_mtx_);
+            batch.swap(deferred_pending_);
+            lk.Unlock();
+        }
+        for (auto *p : batch) {
+            p->DecreaseRef();
         }
     }
 
@@ -141,6 +171,19 @@ private:
     static constexpr uint32_t FD_CAPACITY_HARD_LIMIT = 65536;
     uint32_t capacity_ = 0;
     std::unique_ptr<std::atomic<T *>[]> set_obj_;
+
+    void EnqueueDeferred(T *p)
+    {
+        if (deferred_mtx_ == nullptr) {
+            return;
+        }
+        Locker lk(deferred_mtx_);
+        deferred_pending_.push_back(p);
+        lk.Unlock();
+    }
+
+    u_mutex_t *deferred_mtx_ = nullptr;
+    std::vector<T *> deferred_pending_;
 };
 
 } // namespace ubs

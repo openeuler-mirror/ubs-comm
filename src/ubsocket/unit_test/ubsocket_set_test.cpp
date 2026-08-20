@@ -10,6 +10,7 @@
 #include <vector>
 
 #include "common/ubsocket_set.h"
+#include "common/ubsocket_lock.h"
 
 using namespace ock::ubs;
 
@@ -41,6 +42,11 @@ struct ThreadItem : public Referable {
 
 class ArraySetTest : public ::testing::Test {
 protected:
+    static void SetUpTestSuite()
+    {
+        LockRegistry::RegisterDefaultOps();
+    }
+
     void SetUp() override
     {
         ArraySet<TestItem>::GetInstance().ReleaseAll();
