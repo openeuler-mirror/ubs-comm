@@ -18,6 +18,7 @@
 #include "umq_errno.h"
 #include "umq_qbuf_pool.h"
 #include "umq_dfx_api.h"
+#include "umq_rx_qbuf_pool.h"
 #include "umq_tiny_qbuf_pool.h"
 #include "umq_huge_qbuf_pool.h"
 #include "umq_vlog.h"
@@ -115,13 +116,12 @@ typedef struct qbuf_pool {
     void *ext_header_buffer;
     uint64_t total_size;
 
-    // multi-level size_class: block_sizes[0..size_class_count-1] from explicit config
     uint32_t size_class_count;
     uint32_t block_sizes[UMQ_QBUF_SIZE_CLASS_MAX];
     char *data_region_start[UMQ_QBUF_SIZE_CLASS_MAX];
     char *data_region_end[UMQ_QBUF_SIZE_CLASS_MAX];
     char *header_region_start[UMQ_QBUF_SIZE_CLASS_MAX];
-    uint64_t per_sc_block_counts[UMQ_QBUF_SIZE_CLASS_MAX]; // per-SC initial block count (weighted)
+    uint64_t per_sc_block_counts[UMQ_QBUF_SIZE_CLASS_MAX];
     uint32_t headroom_size;
     uint32_t data_size;
 
@@ -138,12 +138,19 @@ typedef struct qbuf_pool {
     qbuf_expansion_pool_t exp_pool_with_data[UMQ_QBUF_SIZE_CLASS_MAX];
     qbuf_expansion_pool_t exp_pool_without_date;
 
-    uint64_t tls_qbuf_pool_depth;        // global TLS count cap (default 1.5K, per-SC for normal pool)
-    uint64_t tls_expand_qbuf_pool_depth; // per-thread TLS count cap (default 1/2 of global)
+    uint64_t tls_qbuf_pool_depth;
+    uint64_t tls_expand_qbuf_pool_depth;
+    uint64_t per_sc_tls_qbuf_pool_depth[UMQ_QBUF_SIZE_CLASS_MAX];
 
     bool disable_scale_cap;
     bool disable_malloc_escape;
     uint32_t per_sc_weights[UMQ_QBUF_SIZE_CLASS_MAX]; // 0=lazy(no reserve), >0=weight
+    // per-SC cumulative alloc/free counters (atomic, for DFX leak analysis)
+    volatile uint64_t alloc_count[UMQ_QBUF_SIZE_CLASS_MAX];
+    volatile uint64_t free_count[UMQ_QBUF_SIZE_CLASS_MAX];
+    // without_data cumulative alloc/free counters (single pool, no per-SC split)
+    volatile uint64_t nodata_alloc_count;
+    volatile uint64_t nodata_free_count;
 } qbuf_pool_t;
 
 static qbuf_pool_t g_qbuf_pool = {0};
@@ -161,9 +168,20 @@ static pthread_spinlock_t g_tls_stats_lock;
 static volatile uint64_t g_total_local_cap_with_data_cnt[UMQ_QBUF_SIZE_CLASS_MAX] = {0};
 static volatile uint64_t g_total_local_cap_without_data = 0;
 
-static volatile uint64_t g_total_escape_buf_cnt = 0;
+static volatile uint64_t g_escape_buf_cnt[UMQ_QBUF_SIZE_CLASS_MAX] = {0};
 
-#define QBUF_POOL_TLS_QBUF_POOL_DEPTH (1536) // without_data global TLS pool capacity sum budget
+static inline bool any_escape_buf_exists(void)
+{
+    uint32_t sc_count = g_qbuf_pool.size_class_count;
+    for (uint32_t i = 0; i < UMQ_QBUF_SIZE_CLASS_MAX && i < sc_count; i++) {
+        if (__atomic_load_n(&g_escape_buf_cnt[i], __ATOMIC_RELAXED) != 0) {
+            return true;
+        }
+    }
+    return false;
+}
+
+#define QBUF_POOL_TLS_QBUF_POOL_DEPTH (QBUF_POOL_INITIAL_NODATA_BUF_CNT)
 
 static inline uint32_t umq_qbuf_pool_tls_depth(void)
 {
@@ -456,7 +474,7 @@ static void qbuf_dbg_print_summary(void)
         umq_qbuf_pool_info_get(&pool_stats);
         umq_tiny_qbuf_pool_info_get(&pool_stats);
         umq_huge_qbuf_pool_info_get(&pool_stats);
-        char pool_buf[16384]; /* 16KB: stats_to_str output can be large */
+        char pool_buf[32768]; /* 32KB: stats_to_str output grew with per-SC breakdown */
         int ret = umq_qbuf_pool_stats_to_str(&pool_stats, pool_buf, sizeof(pool_buf));
         if (ret > 0) {
             fprintf(stderr, "[UMQ TIMING] pool state:\n%s\n", pool_buf);
@@ -484,10 +502,10 @@ void qbuf_log_non_pool_pointer(const char *caller, void *data)
     UMQ_VLOG_ERR(VLOG_UMQ,
         "Caller %s passed data=%p, but it does not belong to any normal/tiny/expansion pool.\n",
         caller, data);
-    UMQ_VLOG_ERR(VLOG_UMQ, "mode=%s size_class_count=%u size_class_count=%u\n",
+    UMQ_VLOG_ERR(VLOG_UMQ, "mode=%s size_class_count=%u total_block_num=%llu\n",
         g_qbuf_pool.mode == UMQ_BUF_SPLIT ? "SPLIT" : "COMBINE",
         g_qbuf_pool.size_class_count,
-        (unsigned)g_qbuf_pool.size_class_count);
+        (unsigned long long)g_qbuf_pool.total_block_num);
     for (uint32_t sc = 0; sc < g_qbuf_pool.size_class_count; sc++) {
         UMQ_VLOG_ERR(VLOG_UMQ,
             "  sc=%u blk_size=%u data_region=[%p, %p) header_region_start=%p\n",
@@ -497,9 +515,15 @@ void qbuf_log_non_pool_pointer(const char *caller, void *data)
             (void *)g_qbuf_pool.header_region_start[sc]);
     }
     UMQ_VLOG_ERR(VLOG_UMQ,
-        "  expansion_without_data_block_num=%llu escape_buf_cnt=%llu\n",
-        (unsigned long long)g_qbuf_pool.exp_pool_without_date.exp_total_block_num,
-        (unsigned long long)__atomic_load_n(&g_total_escape_buf_cnt, __ATOMIC_RELAXED));
+        "  expansion_without_data_block_num=%llu escape_buf_cnt:\n",
+        (unsigned long long)g_qbuf_pool.exp_pool_without_date.exp_total_block_num);
+    for (uint32_t esc_sc = 0; esc_sc < g_qbuf_pool.size_class_count; esc_sc++) {
+        uint64_t sc_cnt = __atomic_load_n(&g_escape_buf_cnt[esc_sc], __ATOMIC_RELAXED);
+        if (sc_cnt > 0) {
+            UMQ_VLOG_ERR(VLOG_UMQ, "  escape_buf_cnt_sc%u=%llu (blk_size=%u)\n", esc_sc,
+                         (unsigned long long)sc_cnt, g_qbuf_pool.block_sizes[esc_sc]);
+        }
+    }
 
     /* Dump RX pool and tiny pool ranges (extern from their respective modules) */
     extern void *umq_rx_io_buf_addr(void);
@@ -780,7 +804,7 @@ static int slot_with_data_init(uint32_t sc, qbuf_expansion_pool_slot_t *slot)
     uint64_t sub_slot_data_buf_size = exp_pool->sub_slot_data_buf_size;
     uint64_t total_size = QBUF_MEMALIGN_SIZE * sub_slot_count;
     if (!try_inc_atomic_exp_mem_size(total_size)) {
-        if (__atomic_load_n(&g_total_escape_buf_cnt, __ATOMIC_RELAXED) == 0) {
+        if (!any_escape_buf_exists()) {
             UMQ_LIMIT_VLOG_ERR(
                 VLOG_UMQ,
                 "expand mem size max: %llu, now expand mem size: %llu, expand buf pool need: %llu, expand failed\n",
@@ -808,7 +832,7 @@ static int slot_with_data_init(uint32_t sc, qbuf_expansion_pool_slot_t *slot)
             sub_slot_with_data_slplt_init(sub_data_buf_head, slot, mempool_id, blk_size,
                                           sub_slot_blk_count < remain_blk_count ? sub_slot_blk_count : remain_blk_count,
                                           sub_slot_data_buf_size);
-            remain_blk_count -= sub_slot_blk_count;
+            remain_blk_count -= sub_slot_blk_count < remain_blk_count ? sub_slot_blk_count : remain_blk_count;
         }
     } else {
         for (uint64_t i = 0; i < sub_slot_count; i++) {
@@ -816,7 +840,7 @@ static int slot_with_data_init(uint32_t sc, qbuf_expansion_pool_slot_t *slot)
             sub_slot_with_data_combine_init(
                 sub_data_buf_head, slot, mempool_id, blk_size,
                 sub_slot_blk_count < remain_blk_count ? sub_slot_blk_count : remain_blk_count);
-            remain_blk_count -= sub_slot_blk_count;
+            remain_blk_count -= sub_slot_blk_count < remain_blk_count ? sub_slot_blk_count : remain_blk_count;
         }
     }
 
@@ -1267,6 +1291,9 @@ uint64_t umq_buf_to_id_with_header(umq_buf_list_t *header, char *buf, bool shm, 
 
 void umq_qbuf_config_get(qbuf_pool_cfg_t *cfg)
 {
+    if (cfg == NULL) {
+        return;
+    }
     cfg->buf_addr = g_qbuf_pool.data_buffer;
     cfg->total_size = g_qbuf_pool.total_size;
     cfg->data_size = g_qbuf_pool.block_sizes[0];
@@ -1368,6 +1395,7 @@ static ALWAYS_INLINE void release_thread_cache(uint64_t id)
                                               &g_qbuf_pool.block_pool[sc].buf_cnt_with_data, true, sc);
         local_pool->buf_cnt_with_data[sc] -= return_buf_cnt;
         g_thread_cache.stats.tls_return_buf_cnt_with_data += return_buf_cnt;
+        g_thread_cache.stats.sc_tls_return_buf_cnt[sc] += return_buf_cnt;
         (void)pthread_spin_unlock(&g_qbuf_pool.block_pool[sc].global_mutex);
         total_tls_cap[sc] = local_pool->capacity_with_data[sc];
     }
@@ -1576,7 +1604,6 @@ static int init_size_class_config(const qbuf_pool_cfg_t *cfg, uint64_t max_umq_b
         return -UMQ_ERR_EINVAL;
     }
 
-    // Read block sizes from explicit_block_sizes[]
     if (cfg->explicit_block_sizes[0] == 0) {
         UMQ_VLOG_ERR(VLOG_UMQ, "explicit_block_sizes[] is not filled (size_class_count=%u)\n", count);
         return -UMQ_ERR_EINVAL;
@@ -1618,6 +1645,11 @@ static int init_size_class_config(const qbuf_pool_cfg_t *cfg, uint64_t max_umq_b
     g_qbuf_pool.headroom_size = cfg->headroom_size;
     g_qbuf_pool.data_size = base;
     g_qbuf_pool.disable_scale_cap = cfg->disable_scale_cap;
+    if (max_umq_buf_pool_size < g_total_len) {
+        UMQ_VLOG_ERR(VLOG_UMQ, "max_umq_buf_pool_size %llu < g_total_len %llu, expansion_mem_size_max would underflow\n",
+                     (unsigned long long)max_umq_buf_pool_size, (unsigned long long)g_total_len);
+        return -UMQ_ERR_EINVAL;
+    }
     g_qbuf_pool.expansion_mem_size_max = max_umq_buf_pool_size - g_total_len;
     g_qbuf_pool.seg_ops = cfg->seg_ops;
     g_qbuf_pool.tls_qbuf_pool_depth = (cfg->tls_qbuf_pool_depth == 0) ?
@@ -1630,102 +1662,16 @@ static int init_size_class_config(const qbuf_pool_cfg_t *cfg, uint64_t max_umq_b
         QBUF_POOL_DEFAULT_EXPANSION_THRESHOLD : cfg->expansion_threshold;
     g_qbuf_pool.disable_malloc_escape = cfg->disable_malloc_escape;
 
-    // SCs with per_sc_weights[sc]==0 are lazy: no initial reserve, alloc from expansion pool.
-    // This replaces the old lazy_sc_mask / lazy_init_block_size_threshold mechanism.
-
-    // Per-SC block count with weighted allocation.
-    // per_sc_weights[i] controls relative share of initial memory for SC i.
-    // Default: all weights = 1 (equal division). For 4K-heavy workloads use e.g. {2,1,1}.
-    // Allocation: per_sc[i] = (total_size * weight[i]) / (sum(weight[j] * blk_size[j]))
-    // then auto-shrink via layout simulation until it fits.
-    uint32_t weights[UMQ_QBUF_SIZE_CLASS_MAX];
-    uint64_t weight_sum = 0;
-    bool has_explicit_weights = false;
-    for (uint32_t i = 0; i < count && i < UMQ_QBUF_SIZE_CLASS_MAX; i++) {
-        if (cfg->per_sc_weights[i] != 0) { has_explicit_weights = true; break; }
-    }
     for (uint32_t i = 0; i < count; i++) {
-        // per_sc_weights[i]==0 means lazy (no reserve, alloc from expansion pool)
-        // per_sc_weights[i]>0 means reserve with this weight
-        // If ALL per_sc_weights are 0 (not explicitly set), default to 1
-        weights[i] = (i < UMQ_QBUF_SIZE_CLASS_MAX && has_explicit_weights) ?
-                     cfg->per_sc_weights[i] : 1;
-        weight_sum += (uint64_t)weights[i] * g_qbuf_pool.block_sizes[i];
+        g_qbuf_pool.per_sc_block_counts[i] = cfg->per_sc_block_counts[i];
+        g_qbuf_pool.per_sc_tls_qbuf_pool_depth[i] = cfg->per_sc_tls_qbuf_pool_depth[i];
     }
 
-    if (weight_sum == 0) {
-        for (uint32_t i = 0; i < count; i++) {
-            g_qbuf_pool.per_sc_block_counts[i] = 0;
-        }
-    } else {
-        // Initial estimate per SC, then simulate layout to auto-fit
-        for (uint32_t i = 0; i < count; i++) {
-            if (weights[i] == 0) {
-                g_qbuf_pool.per_sc_block_counts[i] = 0;
-                continue;
-            }
-            uint64_t sc_budget = cfg->total_size * (uint64_t)weights[i] * g_qbuf_pool.block_sizes[i] / weight_sum;
-            g_qbuf_pool.per_sc_block_counts[i] = sc_budget / g_qbuf_pool.block_sizes[i];
-        }
-        // Auto-shrink: simulate the real layout and decrement counts until it fits.
-        // Layout is descending block_size order (same as init_split_mode_layout).
-        // Since larger SCs are exact multiples of smaller, no alignment padding needed.
-        for (int iter = 0; iter < 10000; iter++) {
-            uint64_t data_end = 0;
-            uint64_t hdr_size = 0;
-            // Process in descending order (largest SC first)
-            for (int32_t si = (int32_t)count - 1; si >= 0; si--) {
-                uint32_t sc = (uint32_t)si;
-                uint64_t n = g_qbuf_pool.per_sc_block_counts[sc];
-                if (n == 0) continue;
-                uint32_t bs = g_qbuf_pool.block_sizes[sc];
-                data_end = (data_end + bs - 1) & ~((uint64_t)bs - 1);
-                data_end += n * bs;
-                if (cfg->mode == UMQ_BUF_SPLIT) {
-                    hdr_size += n * sizeof(umq_buf_t);
-                }
-            }
-            uint64_t layout_end = data_end;
-            if (cfg->mode == UMQ_BUF_SPLIT) {
-                layout_end += hdr_size;
-                layout_end += (uint64_t)QBUF_POOL_INITIAL_NODATA_BUF_CNT * sizeof(umq_buf_t);
-            }
-            if (layout_end <= cfg->total_size) {
-                break; // fits!
-            }
-            // Shrink: reduce the SC with the highest (blocks/weight) ratio,
-            // preserving the per_sc_weights proportion during auto-shrink.
-            // E.g. weights={2,1} means sc0 should have 2x blocks of sc1;
-            // if sc0 has more than 2x, shrink sc0; otherwise shrink sc1.
-            {
-                uint32_t shrink_sc = count;
-                uint64_t best_num = 0;
-                uint32_t best_den = 1;
-                for (uint32_t sc = 0; sc < count; sc++) {
-                    if (g_qbuf_pool.per_sc_block_counts[sc] == 0 || weights[sc] == 0) {
-                        continue;
-                    }
-                    // Compare n[sc]/weights[sc] vs best_num/best_den via cross-multiply
-                    if ((uint64_t)g_qbuf_pool.per_sc_block_counts[sc] * best_den > best_num * (uint64_t)weights[sc]) {
-                        best_num = g_qbuf_pool.per_sc_block_counts[sc];
-                        best_den = weights[sc];
-                        shrink_sc = sc;
-                    }
-                }
-                if (shrink_sc >= count) {
-                    break;
-                }
-                g_qbuf_pool.per_sc_block_counts[shrink_sc]--;
-            }
-        }
-    }
-
-    // Save resolved weights to g_qbuf_pool for layout functions to check lazy SCs
     for (uint32_t _sc = 0; _sc < count; _sc++) {
-        g_qbuf_pool.per_sc_weights[_sc] = weights[_sc];
-        UMQ_VLOG_INFO(VLOG_UMQ, "  sc=%u: blk_size=%u weight=%u initial_blocks=%llu\n", _sc,
-                      g_qbuf_pool.block_sizes[_sc], weights[_sc],
-                      (unsigned long long)g_qbuf_pool.per_sc_block_counts[_sc]);
+        UMQ_VLOG_INFO(VLOG_UMQ, "  sc=%u: blk_size=%u initial_blocks=%llu tls_depth=%llu\n", _sc,
+                      g_qbuf_pool.block_sizes[_sc],
+                      (unsigned long long)g_qbuf_pool.per_sc_block_counts[_sc],
+                      (unsigned long long)g_qbuf_pool.per_sc_tls_qbuf_pool_depth[_sc]);
     }
 
     return 0;
@@ -1748,17 +1694,15 @@ static void init_split_mode_layout(const qbuf_pool_cfg_t *cfg, uint32_t count)
     uint32_t order_cnt = 0;
     for (int32_t si = (int32_t)count - 1; si >= 0; si--) {
         uint32_t sc = (uint32_t)si;
-        if (g_qbuf_pool.per_sc_weights[sc] == 0) {
+        if (g_qbuf_pool.per_sc_block_counts[sc] == 0) {
             continue;
         }
         order[order_cnt++] = sc;
     }
 
-    // Initialize bookkeeping for ALL SCs first (lazy SCs get zero regions), then write
-    // non-lazy data regions in descending order.
     for (uint32_t sc = 0; sc < count; sc++) {
         blk_nums[sc] = 0;
-        if (g_qbuf_pool.per_sc_weights[sc] == 0) {
+        if (g_qbuf_pool.per_sc_block_counts[sc] == 0) {
             g_qbuf_pool.data_region_start[sc] = NULL;
             g_qbuf_pool.data_region_end[sc] = NULL;
         }
@@ -1814,7 +1758,7 @@ static void init_split_mode_layout(const qbuf_pool_cfg_t *cfg, uint32_t count)
     }
     // Lazy SCs: zero block pool counts + expansion trigger (no data region allocated).
     for (uint32_t sc = 0; sc < count; sc++) {
-        if (g_qbuf_pool.per_sc_weights[sc] != 0) {
+        if (g_qbuf_pool.per_sc_block_counts[sc] != 0) {
             continue;
         }
         uint32_t blk_size = g_qbuf_pool.block_sizes[sc];
@@ -1859,7 +1803,7 @@ static void init_combine_mode_layout(const qbuf_pool_cfg_t *cfg, uint32_t count)
     uint32_t order_cnt = 0;
     for (int32_t si = (int32_t)count - 1; si >= 0; si--) {
         uint32_t sc = (uint32_t)si;
-        if (g_qbuf_pool.per_sc_weights[sc] == 0) {
+        if (g_qbuf_pool.per_sc_block_counts[sc] == 0) {
             continue;
         }
         order[order_cnt++] = sc;
@@ -1867,7 +1811,7 @@ static void init_combine_mode_layout(const qbuf_pool_cfg_t *cfg, uint32_t count)
 
     for (uint32_t sc = 0; sc < count; sc++) {
         blk_nums[sc] = 0;
-        if (g_qbuf_pool.per_sc_weights[sc] == 0) {
+        if (g_qbuf_pool.per_sc_block_counts[sc] == 0) {
             g_qbuf_pool.data_region_start[sc] = NULL;
             g_qbuf_pool.data_region_end[sc] = NULL;
         }
@@ -1892,7 +1836,7 @@ static void init_combine_mode_layout(const qbuf_pool_cfg_t *cfg, uint32_t count)
     for (uint32_t sc = 0; sc < count; sc++) {
         uint32_t blk_size = g_qbuf_pool.block_sizes[sc];
         uint64_t blk_num = blk_nums[sc];
-        if (g_qbuf_pool.per_sc_weights[sc] == 0) {
+        if (g_qbuf_pool.per_sc_block_counts[sc] == 0) {
             g_qbuf_pool.block_pool[sc].buf_cnt_with_data = 0;
             g_qbuf_pool.block_pool[sc].buf_cnt_without_data = 0;
             uint64_t exp_blk_cnt = g_qbuf_pool.expansion_size / blk_size;
@@ -1923,7 +1867,7 @@ static void init_combine_mode_layout(const qbuf_pool_cfg_t *cfg, uint32_t count)
 int umq_qbuf_pool_init(qbuf_pool_cfg_t *cfg)
 {
     if (g_qbuf_pool.inited) {
-        UMQ_VLOG_INFO(VLOG_UMQ, "qbuf pool has already been inited\n");
+        UMQ_VLOG_WARN(VLOG_UMQ, "qbuf pool has already been inited\n");
         return -UMQ_ERR_EEXIST;
     }
 
@@ -1979,7 +1923,9 @@ int umq_qbuf_pool_init(qbuf_pool_cfg_t *cfg)
     (void)pthread_spin_init(&g_tls_stats_lock, PTHREAD_PROCESS_PRIVATE);
     urpc_list_init(&g_tls_register_head);
     g_qbuf_pool.inited = true;
-    g_total_escape_buf_cnt = 0;
+    for (uint32_t i = 0; i < UMQ_QBUF_SIZE_CLASS_MAX; i++) {
+        g_escape_buf_cnt[i] = 0;
+    }
 #ifdef UMQ_QBUF_DEBUG
     if (getenv("UMQ_QBUF_DEBUG") != NULL)
         umq_qbuf_set_debug(1);
@@ -1988,13 +1934,13 @@ int umq_qbuf_pool_init(qbuf_pool_cfg_t *cfg)
     UMQ_VLOG_INFO(VLOG_UMQ, "mode=%s size_class_count=%u\n",
                   g_qbuf_pool.mode == UMQ_BUF_SPLIT ? "SPLIT" : "COMBINE", g_qbuf_pool.size_class_count);
     for (uint32_t _sc = 0; _sc < g_qbuf_pool.size_class_count; _sc++) {
-        UMQ_VLOG_INFO(VLOG_UMQ, "  sc=%u: blk_size=%u global_with_data=%llu trigger_expand=%llu\n", _sc,
+        UMQ_VLOG_INFO(VLOG_UMQ, "  sc=%u: blk_size=%u global_with_data=%llu tls_depth=%llu trigger_expand=%llu\n", _sc,
                       g_qbuf_pool.block_sizes[_sc], (unsigned long long)g_qbuf_pool.block_pool[_sc].buf_cnt_with_data,
+                      (unsigned long long)g_qbuf_pool.per_sc_tls_qbuf_pool_depth[_sc],
                       (unsigned long long)g_qbuf_pool.exp_pool_with_data[_sc].trigger_expand_block_num);
     }
     UMQ_VLOG_INFO(VLOG_UMQ, "  global_without_data=%llu\n",
                   (unsigned long long)g_qbuf_pool.block_pool[0].buf_cnt_without_data);
-    UMQ_VLOG_INFO(VLOG_UMQ, "  zero-reserve SCs (weight=0): alloc from expansion pool only\n");
     UMQ_VLOG_INFO(VLOG_UMQ, "  total_size=%llu expansion_mem_max=%llu\n",
                   (unsigned long long)g_qbuf_pool.total_size,
                   (unsigned long long)g_qbuf_pool.expansion_mem_size_max);
@@ -2128,7 +2074,7 @@ static ALWAYS_INLINE int umq_qbuf_local_pool_fetch_and_expand(uint32_t needed, l
                 g_dbg_stats.alloc_with_data_fetch_global += ret;
         }
         if (ret <= 0) {
-            if (__atomic_load_n(&g_total_escape_buf_cnt, __ATOMIC_RELAXED) == 0) {
+            if (!any_escape_buf_exists()) {
                 UMQ_LIMIT_VLOG_ERR(VLOG_UMQ, "fetch from global failed, fetch count: %u\n", need_batch);
                 if (with_data) {
                     if (qbuf_debug_on())
@@ -2171,8 +2117,8 @@ static ALWAYS_INLINE int umq_qbuf_local_pool_fetch_and_expand(uint32_t needed, l
             }
             // Clamp by global budget
             uint64_t g_total = __atomic_load_n(&g_total_local_cap_with_data_cnt[sc], __ATOMIC_RELAXED);
-            if (g_total + delta > g_qbuf_pool.tls_qbuf_pool_depth) {
-                delta = (g_total >= g_qbuf_pool.tls_qbuf_pool_depth) ? 0 : (g_qbuf_pool.tls_qbuf_pool_depth - g_total);
+            if (g_total + delta > g_qbuf_pool.per_sc_tls_qbuf_pool_depth[sc]) {
+                delta = (g_total >= g_qbuf_pool.per_sc_tls_qbuf_pool_depth[sc]) ? 0 : (g_qbuf_pool.per_sc_tls_qbuf_pool_depth[sc] - g_total);
             }
             if (delta > 0) {
                 local_pool->capacity_with_data[sc] += delta;
@@ -2201,6 +2147,9 @@ static ALWAYS_INLINE int umq_qbuf_local_pool_fetch_and_expand(uint32_t needed, l
     }
 
     *stats_fetch_buf_cnt += fetch_count;
+    if (with_data) {
+        g_thread_cache.stats.sc_tls_fetch_buf_cnt[sc] += fetch_count;
+    }
     return UMQ_SUCCESS;
 
 ROLLBACK:
@@ -2236,6 +2185,7 @@ static ALWAYS_INLINE void thread_cache_self_shrink(bool with_data, uint32_t sc)
             return_to_global(&g_qbuf_pool.block_pool[sc], &g_thread_cache.block_pool, &g_thread_cache.stats, true, sc,
                              (uint32_t)new_cap);
             g_thread_cache.stats.tls_return_cnt_with_data++;
+            g_thread_cache.stats.sc_tls_return_cnt[sc]++;
             if (qbuf_debug_on())
                 g_dbg_stats.self_shrink_with_data++;
         }
@@ -2289,7 +2239,7 @@ int expand_global_pool(bool with_data, uint32_t sc)
 
     ret = with_data ? slot_with_data_init(sc, slot) : slot_without_data_init(exp_pool, slot);
     if (ret != UMQ_SUCCESS) {
-        if (__atomic_load_n(&g_total_escape_buf_cnt, __ATOMIC_RELAXED) == 0) {
+        if (!any_escape_buf_exists()) {
             UMQ_LIMIT_VLOG_ERR(VLOG_UMQ, "init %s slot failed\n", with_data ? "with data" : "without_data\n");
         }
         goto FREE_SLOT;
@@ -2496,7 +2446,8 @@ uint32_t umq_qbuf_expansion_slot_dist(umq_expansion_slot_info_t *infos, uint32_t
             infos[n].slot_id = slot->slot_id;
             infos[n].total_block_cnt = slot->total_block_cnt;
             infos[n].free_block_cnt = slot->free_block_cnt;
-            infos[n].in_use_cnt = slot->total_block_cnt - slot->free_block_cnt;
+            infos[n].in_use_cnt = slot->total_block_cnt > slot->free_block_cnt ?
+                                  slot->total_block_cnt - slot->free_block_cnt : 0;
             n++;
         }
         (void)pthread_spin_unlock(&exp_pool->expansion_pool_lock);
@@ -2517,7 +2468,8 @@ uint32_t umq_qbuf_expansion_slot_dist(umq_expansion_slot_info_t *infos, uint32_t
         infos[n].slot_id = slot->slot_id;
         infos[n].total_block_cnt = slot->total_block_cnt;
         infos[n].free_block_cnt = slot->free_block_cnt;
-        infos[n].in_use_cnt = slot->total_block_cnt - slot->free_block_cnt;
+        infos[n].in_use_cnt = slot->total_block_cnt > slot->free_block_cnt ?
+                              slot->total_block_cnt - slot->free_block_cnt : 0;
         n++;
     }
     (void)pthread_spin_unlock(&exp_pool->expansion_pool_lock);
@@ -2546,11 +2498,11 @@ static ALWAYS_INLINE int umq_qbuf_alloc_escape(umq_buf_list_t *list, uint32_t sc
     qbuf->mempool_without_data = 0;
 
     QBUF_LIST_FIRST(list) = qbuf;
-    (void)__atomic_add_fetch(&g_total_escape_buf_cnt, 1, __ATOMIC_RELAXED);
+    (void)__atomic_add_fetch(&g_escape_buf_cnt[sc], 1, __ATOMIC_RELAXED);
     if (qbuf_debug_on())
         g_dbg_stats.alloc_with_data_escape++;
-    UMQ_VLOG_DEBUG(VLOG_UMQ, "ALLOC_ESCAPE: sc=%u blk_size=%u total_escape=%llu mpool=1023\n", sc, blk_size,
-                   (unsigned long long)__atomic_load_n(&g_total_escape_buf_cnt, __ATOMIC_RELAXED));
+    UMQ_VLOG_DEBUG(VLOG_UMQ, "ALLOC_ESCAPE: sc=%u blk_size=%u sc_escape=%llu mpool=1023\n", sc, blk_size,
+                   (unsigned long long)__atomic_load_n(&g_escape_buf_cnt[sc], __ATOMIC_RELAXED));
     return UMQ_SUCCESS;
 }
 
@@ -2569,7 +2521,9 @@ int umq_qbuf_escape_alloc(uint32_t request_size, uint32_t num, umq_alloc_option_
     if (request_size + headroom_size > g_qbuf_pool.block_sizes[0]) {
         return -UMQ_ERR_EINVAL;
     }
-    return umq_qbuf_alloc_escape(list, 0);
+    uint32_t need = request_size + headroom_size;
+    uint32_t sc = select_size_class(need);
+    return umq_qbuf_alloc_escape(list, sc);
 }
 
 int umq_normal_qbuf_alloc(uint32_t request_size, uint32_t num, umq_alloc_option_t *option, umq_buf_list_t *list)
@@ -2631,6 +2585,7 @@ int umq_normal_qbuf_alloc(uint32_t request_size, uint32_t num, umq_alloc_option_
         umq_qbuf_alloc_nodata(local_pool, num, list, param.shm);
         thread_cache_self_shrink(false, 0);
         g_thread_cache.stats.alloc_cnt_without_data += num;
+        __atomic_add_fetch(&g_qbuf_pool.nodata_alloc_count, num, __ATOMIC_RELAXED);
         if (qbuf_debug_on() &&
             __atomic_add_fetch(&g_dbg_alloc_count, num, __ATOMIC_RELAXED) % QBUF_DBG_SUMMARY_INTERVAL < num) {
             qbuf_dbg_print_summary();
@@ -2701,6 +2656,7 @@ int umq_normal_qbuf_alloc(uint32_t request_size, uint32_t num, umq_alloc_option_
             return ret;
         }
         g_thread_cache.stats.tls_fetch_cnt_with_data++;
+        g_thread_cache.stats.sc_tls_fetch_cnt[sc]++;
     }
 
     if (g_qbuf_pool.mode == UMQ_BUF_SPLIT) {
@@ -2711,6 +2667,8 @@ int umq_normal_qbuf_alloc(uint32_t request_size, uint32_t num, umq_alloc_option_
 
     thread_cache_self_shrink(true, sc);
     g_thread_cache.stats.alloc_cnt_with_data += param.actual_buf_count;
+    g_thread_cache.stats.sc_alloc_cnt[sc] += param.actual_buf_count;
+    __atomic_add_fetch(&g_qbuf_pool.alloc_count[sc], param.actual_buf_count, __ATOMIC_RELAXED);
     if (qbuf_debug_on())
         g_dbg_stats.alloc_with_data_by_sc[sc] += param.actual_buf_count;
     if (qbuf_debug_on())
@@ -2730,12 +2688,20 @@ void umq_qbuf_free(umq_buf_list_t *list)
         UMQ_LIMIT_VLOG_ERR(VLOG_UMQ, "qbuf pool has not been inited\n");
         return;
     }
+    if (list == NULL || QBUF_LIST_FIRST(list) == NULL) {
+        return;
+    }
 
     if (QBUF_LIST_FIRST(list)->mempool_id == QBUF_POOL_MEMPOOL_ID_MAX && !g_qbuf_pool.disable_malloc_escape) {
-        free(QBUF_LIST_FIRST(list)->buf_data);
-        (void)__atomic_sub_fetch(&g_total_escape_buf_cnt, 1, __ATOMIC_RELAXED);
-        UMQ_VLOG_DEBUG(VLOG_UMQ, "FREE_ESCAPE: buf=%p remaining_escape=%llu mpool=1023\n", QBUF_LIST_FIRST(list),
-                       (unsigned long long)__atomic_load_n(&g_total_escape_buf_cnt, __ATOMIC_RELAXED));
+        umq_buf_t *esc_buf = QBUF_LIST_FIRST(list);
+        uint32_t esc_sc = blk_size_to_sc(esc_buf->data_size);
+        free(esc_buf->buf_data);
+        if (esc_sc < UMQ_QBUF_SIZE_CLASS_MAX) {
+            (void)__atomic_sub_fetch(&g_escape_buf_cnt[esc_sc], 1, __ATOMIC_RELAXED);
+        }
+        UMQ_VLOG_DEBUG(VLOG_UMQ, "FREE_ESCAPE: buf=%p sc=%u sc_escape=%llu mpool=1023\n", esc_buf, esc_sc,
+                       (esc_sc < UMQ_QBUF_SIZE_CLASS_MAX) ?
+                           (unsigned long long)__atomic_load_n(&g_escape_buf_cnt[esc_sc], __ATOMIC_RELAXED) : 0ULL);
         return;
     }
 
@@ -2762,6 +2728,7 @@ void umq_qbuf_free(umq_buf_list_t *list)
         thread_cache_self_shrink(false, 0);
 
         g_thread_cache.stats.free_cnt_without_data += cnt;
+        __atomic_add_fetch(&g_qbuf_pool.nodata_free_count, cnt, __ATOMIC_RELAXED);
         if (qbuf_debug_on())
             g_dbg_stats.free_without_data += cnt;
         return;
@@ -2838,6 +2805,7 @@ void umq_qbuf_free(umq_buf_list_t *list)
             g_thread_cache.stats.tls_return_cnt_without_data++;
         }
         g_thread_cache.stats.free_cnt_without_data += cnt;
+        __atomic_add_fetch(&g_qbuf_pool.nodata_free_count, cnt, __ATOMIC_RELAXED);
         if (qbuf_debug_on())
             g_dbg_stats.free_without_data += cnt;
     }
@@ -2852,19 +2820,22 @@ void umq_qbuf_free(umq_buf_list_t *list)
         uint32_t cnt = release_batch(&tmp, &local_pool->head_with_data[sc], false);
         local_pool->buf_cnt_with_data[sc] += cnt;
         (void)pthread_spin_unlock(&local_pool->list_lock);
+        __atomic_add_fetch(&g_qbuf_pool.free_count[sc], cnt, __ATOMIC_RELAXED);
+        g_thread_cache.stats.sc_free_cnt[sc] += cnt;
 
         if (qbuf_debug_on())
             g_dbg_stats.free_sc_count[sc] += 1;  // per-release_batch call count (same granularity as alloc_sc_count++)
 
         uint32_t batch_cnt = get_batch_count(sc);
         uint64_t cap_cnt = g_qbuf_pool.disable_scale_cap ? (uint64_t)QBUF_POOL_TLS_MAX :
-                                                           local_pool->capacity_with_data[sc];
+                                                           (uint64_t)__atomic_load_n(&local_pool->capacity_with_data[sc], __ATOMIC_RELAXED);
         uint64_t actual_cnt = local_pool->buf_cnt_with_data[sc];
         if (actual_cnt > cap_cnt) {
             uint64_t threshold_cnt = (cap_cnt > (uint64_t)batch_cnt) ? cap_cnt - (uint64_t)batch_cnt : 0;
             return_to_global(&g_qbuf_pool.block_pool[sc], local_pool, &g_thread_cache.stats, true, sc,
                              (uint32_t)threshold_cnt);
             g_thread_cache.stats.tls_return_cnt_with_data++;
+            g_thread_cache.stats.sc_tls_return_cnt[sc]++;
         }
 
         thread_cache_self_shrink(true, sc);
@@ -2899,11 +2870,11 @@ int umq_qbuf_headroom_reset(umq_buf_t *qbuf, uint16_t headroom_size)
 
 static inline umq_buf_t *escape_data_to_head(void *data)
 {
-    /* Escape-pool blocks are only allocated when g_total_escape_buf_cnt > 0. Without this guard
+    /* Escape-pool blocks are only allocated when any escape buf exists. Without this guard
      * the speculative dereference of (data + block_size) below would read out-of-bounds for
      * pointers that belong to other pools (e.g. rx / tiny), which allocate their data buffers
      * independently and do not place a umq_buf_t header right after each data block. */
-    if (__atomic_load_n(&g_total_escape_buf_cnt, __ATOMIC_RELAXED) == 0) {
+    if (!any_escape_buf_exists()) {
         return NULL;
     }
     /* Escape bufs are allocated via memalign(blk_size, blk_size + sizeof(umq_buf_t)),
@@ -2962,8 +2933,12 @@ static ALWAYS_INLINE umq_buf_t *umq_qbuf_data_to_head_escape(void *data)
 }
 umq_buf_t *umq_qbuf_data_to_head(void *data)
 {
-    if (!g_qbuf_pool.inited || data == NULL) {
+    if (!g_qbuf_pool.inited) {
         UMQ_LIMIT_VLOG_ERR(VLOG_UMQ, "qbuf pool has not been inited\n");
+        return NULL;
+    }
+    if (data == NULL) {
+        UMQ_LIMIT_VLOG_ERR(VLOG_UMQ, "data is NULL\n");
         return NULL;
     }
 
@@ -3006,7 +2981,7 @@ umq_buf_t *umq_qbuf_data_to_head(void *data)
         }
 
         /* Always try expansion pool / escape lookup. Expansion-pool blocks
-         * don't increment g_total_escape_buf_cnt, so we can't gate on it. */
+         * don't increment g_escape_buf_cnt[], so we can't gate on it. */
         umq_buf_t *esc = umq_qbuf_data_to_head_escape(data);
         if (esc != NULL && esc->buf_data != NULL && esc->buf_data <= (char *)data &&
             esc->buf_data + esc->buf_size > (char *)data) {
@@ -3102,7 +3077,22 @@ int umq_qbuf_pool_info_get(umq_qbuf_pool_stats_t *qbuf_pool_stats)
     /* batch_count: legacy uniform batch granularity reported for compatibility.
      * The actual per-sc batch count is now adaptive via get_batch_count(sc). */
     qbuf_pool_info->config.batch_count = umq_qbuf_pool_batch_cnt();
+    for (uint32_t sc = 0; sc < g_qbuf_pool.size_class_count; sc++) {
+        qbuf_pool_info->config.per_sc_batch_count[sc] = get_batch_count(sc);
+    }
     qbuf_pool_info->sc_count = g_qbuf_pool.size_class_count;
+    /* Global pool-granularity alloc/free counters (atomic, cross-thread).
+     * Collected once into alloc_stats (not per-pool-type, since counters are global). */
+    qbuf_pool_stats->alloc_stats.nodata_alloc_count = __atomic_load_n(&g_qbuf_pool.nodata_alloc_count, __ATOMIC_RELAXED);
+    qbuf_pool_stats->alloc_stats.nodata_free_count  = __atomic_load_n(&g_qbuf_pool.nodata_free_count, __ATOMIC_RELAXED);
+    umq_rx_qbuf_pool_alloc_free_count_get(&qbuf_pool_stats->alloc_stats.rx_pool_alloc_count,
+                                          &qbuf_pool_stats->alloc_stats.rx_pool_free_count);
+    /* Fill rx_pool_* config fields for DFX display (RX pool has no expansion,
+     * so these are the initial reserved totals; free_depth is the current free). */
+    umq_rx_qbuf_pool_depth_get(&qbuf_pool_info->config.rx_pool_total_size,
+                               &qbuf_pool_info->config.rx_pool_block_size,
+                               &qbuf_pool_info->config.rx_pool_depth,
+                               &qbuf_pool_info->config.rx_pool_free_depth);
     for (uint32_t sc = 0; sc < g_qbuf_pool.size_class_count; sc++) {
         umq_qbuf_sc_info_t *sci = &qbuf_pool_info->sc_info[sc];
         sci->blk_size = g_qbuf_pool.block_sizes[sc];
@@ -3110,13 +3100,15 @@ int umq_qbuf_pool_info_get(umq_qbuf_pool_stats_t *qbuf_pool_stats)
         sci->data_region_end = (uint64_t)(uintptr_t)g_qbuf_pool.data_region_end[sc];
         sci->header_region_start = (uint64_t)(uintptr_t)g_qbuf_pool.header_region_start[sc];
         sci->buf_cnt_with_data = g_qbuf_pool.block_pool[sc].buf_cnt_with_data;
-        sci->buf_cnt_without_data = g_qbuf_pool.block_pool[sc].buf_cnt_without_data;
         /* When disable_scale_cap is true, the expansion pool's slot_list is
          * not initialized and traversing it causes SEGV (slot==NULL). Skip
          * all expansion info; the output fields remain zero from caller's
          * memset. global_total/capacity reflect the initial pool only. */
         sci->global_total = g_qbuf_pool.per_sc_block_counts[sc];
         sci->capacity = g_qbuf_pool.per_sc_block_counts[sc];
+        sci->init_block_count = g_qbuf_pool.per_sc_block_counts[sc];
+        qbuf_pool_stats->alloc_stats.sc_alloc_count[sc] = __atomic_load_n(&g_qbuf_pool.alloc_count[sc], __ATOMIC_RELAXED);
+        qbuf_pool_stats->alloc_stats.sc_free_count[sc]  = __atomic_load_n(&g_qbuf_pool.free_count[sc], __ATOMIC_RELAXED);
         if (g_qbuf_pool.disable_scale_cap) {
             continue;
         }
@@ -3131,6 +3123,8 @@ int umq_qbuf_pool_info_get(umq_qbuf_pool_stats_t *qbuf_pool_stats)
         sci->exp_total_block_num = e->exp_total_block_num;
         sci->exp_total_expansion_count = e->total_expansion_count;
         sci->exp_total_shrink_count = e->total_shrink_count;
+        sci->exp_sync_expansion_count = e->sync_expansion_count;
+        sci->exp_async_expansion_count = e->async_expansion_count;
         sci->global_total = g_qbuf_pool.per_sc_block_counts[sc] + e->exp_total_block_num;
         /* count expansion slots and free blocks for this sc */
         uint32_t slot_cnt = 0;
@@ -3188,6 +3182,7 @@ int umq_qbuf_pool_info_get(umq_qbuf_pool_stats_t *qbuf_pool_stats)
         uint64_t exp_count = 0;
         uint64_t exp_free_blocks = 0;
         uint64_t exp_total_blocks = 0;
+        uint64_t exp_total_mem = 0;
         uint64_t exp_total_expansion = 0;
         uint64_t exp_total_shrink = 0;
         uint32_t exp_partial_slots = 0;
@@ -3195,7 +3190,15 @@ int umq_qbuf_pool_info_get(umq_qbuf_pool_stats_t *qbuf_pool_stats)
             qbuf_expansion_pool_t *e = &g_qbuf_pool.exp_pool_with_data[sc];
             exp_count += e->expansion_count;
             exp_free_blocks += e->exp_total_block_num;
-            exp_total_blocks += (uint64_t)e->expansion_count * e->expansion_block_count;
+            /* Fix P1-5: use exp_total_block_num (currently alive blocks) instead of
+             * expansion_count * expansion_block_count (cumulative allocated).
+             * After shrink, the latter overstates alive blocks. */
+            exp_total_blocks += e->exp_total_block_num;
+            if (mode == UMQ_BUF_SPLIT) {
+                exp_total_mem += e->exp_total_block_num * (g_qbuf_pool.block_sizes[sc] + umq_buf_t_size);
+            } else {
+                exp_total_mem += e->exp_total_block_num * g_qbuf_pool.block_sizes[sc];
+            }
             exp_total_expansion += e->total_expansion_count;
             exp_total_shrink += e->total_shrink_count;
             exp_partial_slots += __atomic_load_n(&e->partial_slot_count, __ATOMIC_RELAXED);
@@ -3216,11 +3219,8 @@ int umq_qbuf_pool_info_get(umq_qbuf_pool_stats_t *qbuf_pool_stats)
         }
         qbuf_pool_stats->exp_pool_with_data.total_shrink_count = exp_total_shrink;
         qbuf_pool_stats->exp_pool_with_data.exp_total_block_num = exp_total_blocks;
-        if (mode == UMQ_BUF_SPLIT) {
-            qbuf_pool_stats->exp_pool_with_data.exp_total_mem_size = exp_total_blocks * (block_size + umq_buf_t_size);
-        } else {
-            qbuf_pool_stats->exp_pool_with_data.exp_total_mem_size = exp_total_blocks * block_size;
-        }
+        /* Fix P1-5: use per-sc accumulated mem instead of sc0 block_size * total_blocks */
+        qbuf_pool_stats->exp_pool_with_data.exp_total_mem_size = exp_total_mem;
 
         qbuf_expansion_pool_t *exp_without_data = &g_qbuf_pool.exp_pool_without_date;
         qbuf_pool_stats->exp_pool_without_data.expansion_count = exp_without_data->expansion_count;
@@ -3285,11 +3285,21 @@ int umq_qbuf_pool_info_get(umq_qbuf_pool_stats_t *qbuf_pool_stats)
             s->alloc_cnt_without_data = pool_iter->stats.alloc_cnt_without_data;
             s->free_cnt_with_data = pool_iter->stats.free_cnt_with_data;
             s->free_cnt_without_data = pool_iter->stats.free_cnt_without_data;
+            for (uint32_t sc = 0; sc < s->sc_count && sc < UMQ_DFX_QBUF_SIZE_CLASS_MAX; sc++) {
+                s->sc_tls_fetch_cnt[sc] = pool_iter->stats.sc_tls_fetch_cnt[sc];
+                s->sc_tls_fetch_buf_cnt[sc] = pool_iter->stats.sc_tls_fetch_buf_cnt[sc];
+                s->sc_tls_return_cnt[sc] = pool_iter->stats.sc_tls_return_cnt[sc];
+                s->sc_tls_return_buf_cnt[sc] = pool_iter->stats.sc_tls_return_buf_cnt[sc];
+                s->sc_alloc_cnt[sc] = pool_iter->stats.sc_alloc_cnt[sc];
+                s->sc_free_cnt[sc] = pool_iter->stats.sc_free_cnt[sc];
+            }
             qbuf_pool_stats->local_qbuf_pool_num++;
         }
         (void)pthread_spin_unlock(&g_tls_stats_lock);
     } /* end if (!g_tls_dtors_running) */
-    qbuf_pool_stats->escape_buf_cnt = __atomic_load_n(&g_total_escape_buf_cnt, __ATOMIC_RELAXED);
+    for (uint32_t i = 0; i < UMQ_QBUF_SIZE_CLASS_MAX; i++) {
+        qbuf_pool_stats->escape_buf_cnt_by_sc[i] = __atomic_load_n(&g_escape_buf_cnt[i], __ATOMIC_RELAXED);
+    }
 
     /* count non-NULL slots in g_exp_slot_table (new DFX field) */
     if (!g_qbuf_pool.disable_scale_cap) {
@@ -3306,6 +3316,10 @@ int umq_qbuf_pool_info_get(umq_qbuf_pool_stats_t *qbuf_pool_stats)
 
 int umq_qbuf_register_seg(uint8_t *ctx, mempool_segment_ops_t *ops)
 {
+    if (ops == NULL || ops->register_seg_callback == NULL) {
+        return -UMQ_ERR_EINVAL;
+    }
+
     int ret =
         ops->register_seg_callback(ctx, UMQ_QBUF_DEFAULT_MEMPOOL_ID, g_qbuf_pool.data_buffer, g_qbuf_pool.total_size);
     if (ret != UMQ_SUCCESS) {
@@ -3344,6 +3358,9 @@ UNREGISTER_SEG:
 
 void umq_qbuf_unregister_seg(uint8_t *ctx, mempool_segment_ops_t *ops)
 {
+    if (ops == NULL || ops->unregister_seg_callback == NULL) {
+        return;
+    }
     ops->unregister_seg_callback(ctx, UMQ_QBUF_DEFAULT_MEMPOOL_ID);
     for (uint32_t sc = 0; sc < g_qbuf_pool.size_class_count; sc++) {
         qbuf_expansion_pool_t *exp_pool = &g_qbuf_pool.exp_pool_with_data[sc];

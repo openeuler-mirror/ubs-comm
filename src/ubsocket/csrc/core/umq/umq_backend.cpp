@@ -67,15 +67,14 @@ Result UmqBackend::Init() noexcept
     memcpy(umq_config.buf_pool_cfg.explicit_block_sizes,
            UmqSetting::UMQ_EXPLICIT_BLOCK_SIZES,
            sizeof(uint32_t) * UmqSetting::UMQ_SIZE_CLASS_COUNT);
-    memcpy(umq_config.buf_pool_cfg.per_sc_weights,
-           UmqSetting::UMQ_PER_SC_WEIGHTS,
-           sizeof(uint32_t) * UmqSetting::UMQ_SIZE_CLASS_COUNT);
     umq_config.trans_info[0].dev_info.assign_mode = UMQ_DEV_ASSIGN_MODE_DUMMY;
     umq_config.trans_info[0].trans_mode = UmqSetting::UMQ_TRANS_MODE;
-    umq_config.buf_pool_cfg.umq_mem_pool_init_size = UmqSetting::UMQ_MEM_POOL_INIT_SIZE_MB * IO_SIZE_MB;
     umq_config.buf_pool_cfg.rx_block_count = UBS_RX_PORT_NUM * GlobalSetting::UBS_RX_DEPTH;
     umq_config.buf_pool_cfg.umq_buf_pool_max_size = UmqSetting::UMQ_MEM_POOL_MAX_SIZE_MB * IO_SIZE_MB;
-    umq_config.buf_pool_cfg.tls_qbuf_pool_depth = UmqSetting::UMQ_BUF_POOL_DEPTH;
+    umq_config.buf_pool_cfg.per_sc_block_counts[0] = UmqSetting::UMQ_SMALL_BUF_POOL_DEPTH + UmqSetting::UMQ_SMALL_GLOBAL_POOL_DEPTH;
+    umq_config.buf_pool_cfg.per_sc_tls_qbuf_pool_depth[0] = UmqSetting::UMQ_SMALL_BUF_POOL_DEPTH;
+    umq_config.buf_pool_cfg.per_sc_block_counts[1] = UmqSetting::UMQ_MIDDLE_BUF_POOL_DEPTH + UmqSetting::UMQ_MIDDLE_GLOBAL_POOL_DEPTH;
+    umq_config.buf_pool_cfg.per_sc_tls_qbuf_pool_depth[1] = UmqSetting::UMQ_MIDDLE_BUF_POOL_DEPTH;
     umq_config.buf_pool_cfg.enable_tiny_pool = UmqSetting::UMQ_TINY_POOL_ENABLE;
     umq_config.buf_pool_cfg.tiny_pool_block_size = UmqSetting::UMQ_TINY_POOL_BLOCK_SIZE;
     umq_config.buf_pool_cfg.tiny_pool_block_count = UmqSetting::UMQ_TINY_POOL_BLOCK_COUNT;

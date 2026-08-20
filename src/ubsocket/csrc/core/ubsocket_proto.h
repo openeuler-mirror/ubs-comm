@@ -125,16 +125,6 @@ struct UbsSeg {
 #define MEMPOOL_UBVA_SIZE 28u
 #endif
 
-/* Conservative upper bound on the seg extension tail carried over the wire.
- * Two umdk variants must both fit:
- *   - uncompressed (old umdk): urma_bond_seg_ext_t with peer_p_seg[20] of
- *     urma_seg_base_t (48B each) = 4 + (1+8+20*48) ≈ 973B
- *   - compressed (new umdk): urma_bond_seg_ext_v0_t with peer_p_seg[] of
- *     bondp_seg_peer_ctx_t (~21B each) = 4 + 13 + 20*21 ≈ 424B
- * 1024B covers the uncompressed worst case with slack, so the same ubsocket
- * build runs against either umdk variant without recompiling. */
-#define UBS_MEMPOOL_INFO_SEG_EXT_MAX 1024u
-
 /* Fixed header byte length of one wire mempool-info entry (the part before the
  * variable-length seg tail). Must match umq's UMQ_MEMPOOL_INFO_HDR_SIZE; the
  * two are cross-checked at compile time in ubsocket_bigdata.cpp. Kept here as a

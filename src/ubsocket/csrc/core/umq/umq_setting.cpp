@@ -23,10 +23,7 @@ namespace umq {
 #define ENV_UMQ_MAX_CREDIT_PER_REQUEST "UBSOCKET_MAX_CREDIT_PER_REQUEST"
 #define ENV_UMQ_MIN_RESERVED_CREDIT "UBSOCKET_MIN_RESERVED_CREDIT"
 #define ENV_UMQ_BLOCK_TYPE "UBSOCKET_BLOCK_TYPE"
-#define ENV_UMQ_MEM_POOL_INIT_SIZE "UBSOCKET_POOL_INITIAL_SIZE"
 #define ENV_UMQ_MEM_POOL_MAX_SIZE "UBSOCKET_POOL_MAX_SIZE"
-#define ENV_UMQ_BUF_POOL_DEPTH "UBSOCKET_BUF_POOL_DEPTH"
-#define ENV_UMQ_UBF_POOL_DEPTH "UBSOCKET_BUF_POOL_DEPTH"
 #define ENV_UMQ_TINY_POOL_ENABLE "UBSOCKET_UMQ_TINY_POOL_ENABLE"
 #define ENV_UMQ_TINY_POOL_BLOCK_SIZE "UBSOCKET_UMQ_TINY_POOL_BLOCK_SIZE"
 #define ENV_UMQ_TINY_POOL_BLOCK_COUNT "UBSOCKET_UMQ_TINY_POOL_BLOCK_COUNT"
@@ -40,29 +37,41 @@ namespace umq {
 #define ENV_UMQ_TP_TYPE "UBSOCKET_JETTY_TYPE"
 #define ENV_UMQ_TP_POOL_SIZE "UBSOCKET_JETTY_POOL_SIZE"
 #define ENV_UMQ_O3_TIMEOUT_MS "UBSOCKET_O3_TIMEOUT_MS"
-#define ENV_UMQ_SIZE_CLASS_COUNT "UBSOCKET_SIZE_CLASS_COUNT"
+#define ENV_UMQ_SMALL_BUF_POOL_DEPTH "UBSOCKET_SMALL_BUF_POOL_DEPTH"
+#define ENV_UMQ_SMALL_GLOBAL_POOL_DEPTH "UBSOCKET_SMALL_GLOBAL_POOL_DEPTH"
+#define ENV_UMQ_MIDDLE_BUF_POOL_DEPTH "UBSOCKET_MIDDLE_BUF_POOL_DEPTH"
+#define ENV_UMQ_MIDDLE_GLOBAL_POOL_DEPTH "UBSOCKET_MIDDLE_GLOBAL_POOL_DEPTH"
+#define ENV_UMQ_MIDDLE_POOL_BLOCK_SIZE "UBSOCKET_MIDDLE_POOL_BLOCK_SIZE"
 
 #define DEFAULT_DEV_SCHEDULE_POLICY "affinity_priority"
 #define ROUND_ROBIN_DEV_SCHEDULE_POLICY "rr"
 #define CPU_AFFINITY_DEV_SCHEDULE_POLICY "affinity"
 #define CPU_AFFINITY_PRIORITY_DEV_SCHEDULE_POLICY "affinity_priority"
 
+// AddRules 与 VerifySetting 共用, 避免约束不一致
+constexpr uint32_t UMQ_MIDDLE_POOL_BLOCK_SIZE_MIN = static_cast<uint32_t>(SIZE_8K);
+constexpr uint32_t UMQ_MIDDLE_POOL_BLOCK_SIZE_MAX = static_cast<uint32_t>(SIZE_1M);
+constexpr uint32_t UMQ_MIDDLE_POOL_BLOCK_SIZE_ALIGN = static_cast<uint32_t>(SIZE_4K);
+constexpr uint32_t UMQ_DEFAULT_SIZE_CLASS_COUNT = 2;
+
 umq_buf_block_size_t UmqSetting::IO_BLOCK_TYPE = BLOCK_SIZE_4K;
 umq_buf_block_size_t UmqSetting::UMQ_POOL_BASE_BLOCK_SIZE = BLOCK_SIZE_4K;
 uint32_t UmqSetting::UMQ_SIZE_CLASS_COUNT = 2;
 
-uint32_t UmqSetting::UMQ_EXPLICIT_BLOCK_SIZES[UMQ_SIZE_CLASS_MAX] = {4096, 65536}; // 4K, 64K
-uint32_t UmqSetting::UMQ_PER_SC_WEIGHTS[UMQ_SIZE_CLASS_MAX] = {1, 1};
+uint32_t UmqSetting::UMQ_EXPLICIT_BLOCK_SIZES[UMQ_SIZE_CLASS_MAX] = {4096, 65536};
 uint16_t UmqSetting::UMQ_FC_DEFAULT_CREDIT = 16L;
 uint16_t UmqSetting::UMQ_FC_MAX_CREDIT = 256L;
 uint16_t UmqSetting::UMQ_FC_MIN_CREDIT = 2;
-uint64_t UmqSetting::UMQ_MEM_POOL_INIT_SIZE_MB = 200;
 uint64_t UmqSetting::UMQ_MEM_POOL_MAX_SIZE_MB = 2048;
-uint64_t UmqSetting::UMQ_BUF_POOL_DEPTH = 1536;
 bool UmqSetting::UMQ_TINY_POOL_ENABLE = true;
 umq_tiny_buf_block_size_t UmqSetting::UMQ_TINY_POOL_BLOCK_SIZE = TINY_BLOCK_SIZE_1K;
 uint32_t UmqSetting::UMQ_TINY_POOL_BLOCK_COUNT = 8192;
 uint64_t UmqSetting::UMQ_TLS_TINY_POOL_DEPTH = 8192;
+uint64_t UmqSetting::UMQ_SMALL_BUF_POOL_DEPTH = 1024;
+uint64_t UmqSetting::UMQ_SMALL_GLOBAL_POOL_DEPTH = 512;
+uint64_t UmqSetting::UMQ_MIDDLE_BUF_POOL_DEPTH = 1024;
+uint64_t UmqSetting::UMQ_MIDDLE_GLOBAL_POOL_DEPTH = 512;
+uint32_t UmqSetting::UMQ_MIDDLE_POOL_BLOCK_SIZE = 65536;
 int UmqSetting::UMQ_PROCESS_SOCKET_ID = -1;
 std::vector<uint32_t> UmqSetting::UMQ_ALL_SOCKET_IDS = {};
 uint32_t UmqSetting::UMQ_POST_BATCH_MAX = 256UL;
@@ -88,10 +97,9 @@ uint64_t UmqSetting::UMQ_O3_TIMEOUT_MS = 60000;
 void UmqSetting::AddRules() noexcept
 {
     /* int64 rule: name, required, min, max */
-    Int64Rule rules_int64[] = {{ENV_UMQ_INITIAL_CREDIT, false, 1, 1024}, // See UMQ_UB_FC_MAX_IMM_DATA
+    Int64Rule rules_int64[] = {{ENV_UMQ_INITIAL_CREDIT, false, 1, 1024},
                                {ENV_UMQ_MAX_CREDIT_PER_REQUEST, false, 1, 1024},
                                {ENV_UMQ_MIN_RESERVED_CREDIT, false, 1, 1024},
-                               {ENV_UMQ_MEM_POOL_INIT_SIZE, false, 1, 6144},
                                {ENV_UMQ_MEM_POOL_MAX_SIZE, false, 1, 6144},
                                {ENV_UMQ_LINK_PRIORITY, false, -1, 15},
                                {ENV_UMQ_TP_POOL_SIZE, false, 1, 1000},
@@ -99,9 +107,12 @@ void UmqSetting::AddRules() noexcept
                                 {ENV_UMQ_TLS_TINY_POOL_DEPTH, false, 0, 131072},
                                 {ENV_UMQ_TLS_EXPAND_TINY_POOL_DEPTH, false, 0, std::numeric_limits<int64_t>::max()},
                                 {ENV_UMQ_O3_TIMEOUT_MS, false, 2, std::numeric_limits<int64_t>::max()},
-                                {ENV_UMQ_UBF_POOL_DEPTH, false, 1, std::numeric_limits<int64_t>::max()},
-                                {ENV_UMQ_BUF_POOL_DEPTH, false, 1, 15360},
-                                {ENV_UMQ_SIZE_CLASS_COUNT, false, 1, UMQ_SIZE_CLASS_MAX}};
+                                {ENV_UMQ_SMALL_BUF_POOL_DEPTH, false, 1, 15360},
+                                {ENV_UMQ_SMALL_GLOBAL_POOL_DEPTH, false, 0, 15360},
+                                {ENV_UMQ_MIDDLE_BUF_POOL_DEPTH, false, 1, 15360},
+                                {ENV_UMQ_MIDDLE_GLOBAL_POOL_DEPTH, false, 0, 15360},
+                                {ENV_UMQ_MIDDLE_POOL_BLOCK_SIZE, false, UMQ_MIDDLE_POOL_BLOCK_SIZE_MIN,
+                                 UMQ_MIDDLE_POOL_BLOCK_SIZE_MAX}};
 
     /* str enum rules: name, required, enum */
     StrEnumRule rules_str_enum[] = {{ENV_UMQ_BLOCK_TYPE, false, "default|large"},
@@ -145,20 +156,28 @@ Result UmqSetting::LoadEnv() noexcept
         UMQ_FC_MIN_CREDIT = static_cast<uint16_t>(int64EnvValue);
     }
 
-    if (GS::GetEnvAndValidate(ENV_UMQ_SIZE_CLASS_COUNT, int64EnvValue)) {
-        uint32_t val = static_cast<uint32_t>(int64EnvValue);
-        if (val >= 1 && val <= UMQ_SIZE_CLASS_MAX) {
-            UMQ_SIZE_CLASS_COUNT = val;
-        }
-
-    }
-
-    if (GS::GetEnvAndValidate(ENV_UMQ_MEM_POOL_INIT_SIZE, int64EnvValue)) {
-        UMQ_MEM_POOL_INIT_SIZE_MB = static_cast<uint64_t>(int64EnvValue);
-    }
-
-    if (GS::GetEnv(ENV_UMQ_MEM_POOL_MAX_SIZE, int64EnvValue)) {
+    if (GS::GetEnvAndValidate(ENV_UMQ_MEM_POOL_MAX_SIZE, int64EnvValue)) {
         UMQ_MEM_POOL_MAX_SIZE_MB = static_cast<uint64_t>(int64EnvValue);
+    }
+
+    if (GS::GetEnvAndValidate(ENV_UMQ_SMALL_BUF_POOL_DEPTH, int64EnvValue)) {
+        UMQ_SMALL_BUF_POOL_DEPTH = static_cast<uint64_t>(int64EnvValue);
+    }
+
+    if (GS::GetEnvAndValidate(ENV_UMQ_SMALL_GLOBAL_POOL_DEPTH, int64EnvValue)) {
+        UMQ_SMALL_GLOBAL_POOL_DEPTH = static_cast<uint64_t>(int64EnvValue);
+    }
+
+    if (GS::GetEnvAndValidate(ENV_UMQ_MIDDLE_BUF_POOL_DEPTH, int64EnvValue)) {
+        UMQ_MIDDLE_BUF_POOL_DEPTH = static_cast<uint64_t>(int64EnvValue);
+    }
+
+    if (GS::GetEnvAndValidate(ENV_UMQ_MIDDLE_GLOBAL_POOL_DEPTH, int64EnvValue)) {
+        UMQ_MIDDLE_GLOBAL_POOL_DEPTH = static_cast<uint64_t>(int64EnvValue);
+    }
+
+    if (GS::GetEnvAndValidate(ENV_UMQ_MIDDLE_POOL_BLOCK_SIZE, int64EnvValue)) {
+        UMQ_MIDDLE_POOL_BLOCK_SIZE = static_cast<uint32_t>(int64EnvValue);
     }
 
     if (GS::GetEnvAndValidate(ENV_UMQ_TINY_POOL_ENABLE, strEnvValue)) {
@@ -171,10 +190,6 @@ Result UmqSetting::LoadEnv() noexcept
 
     if (GS::GetEnvAndValidate(ENV_UMQ_TINY_POOL_BLOCK_COUNT, int64EnvValue)) {
         UMQ_TINY_POOL_BLOCK_COUNT = static_cast<uint32_t>(int64EnvValue);
-    }
-
-    if (GS::GetEnvAndValidate(ENV_UMQ_BUF_POOL_DEPTH, int64EnvValue)) {
-        UMQ_BUF_POOL_DEPTH = static_cast<uint64_t>(int64EnvValue);
     }
 
     if (GS::GetEnvAndValidate(ENV_UMQ_TLS_TINY_POOL_DEPTH, int64EnvValue)) {
@@ -251,18 +266,40 @@ Result UmqSetting::VerifySetting() noexcept
 {
     auto &validator = Validator::Instance();
 
-    // UMQ_MEM_POOL_MAX_SIZE_MB MAX
     if (!validator.Validate(ENV_UMQ_MEM_POOL_MAX_SIZE, (int64_t)UMQ_MEM_POOL_MAX_SIZE_MB, "ubsocket_pool_max_size")) {
         UBS_SLOG_ERR(validator.LastErrMsg());
         return UBS_INVALID_PARAM;
     }
-    // UMQ_MEM_POOL_MAX_SIZE_MB MIN
-    if (UMQ_MEM_POOL_MAX_SIZE_MB < UMQ_MEM_POOL_INIT_SIZE_MB + UMQ_MEM_MIN_EXPAND_SIZE_MB) {
-        UBS_VLOG_ERR("UBSOCKET_POOL_MAX_SIZE(%ld) is smaller than UBSOCKET_POOL_INITIAL_SIZE(%ld) + 64M.\n",
-                     UMQ_MEM_POOL_MAX_SIZE_MB, UMQ_MEM_POOL_INIT_SIZE_MB);
-        return UBS_INVALID_PARAM;
+
+    {
+        uint32_t bs = UMQ_MIDDLE_POOL_BLOCK_SIZE;
+        if (bs < UMQ_MIDDLE_POOL_BLOCK_SIZE_MIN || bs > UMQ_MIDDLE_POOL_BLOCK_SIZE_MAX ||
+            bs % UMQ_MIDDLE_POOL_BLOCK_SIZE_ALIGN != 0) {
+            UBS_VLOG_ERR("UBSOCKET_MIDDLE_POOL_BLOCK_SIZE(%u) must be 4K*2^n in [%u, %u]\n", bs,
+                         UMQ_MIDDLE_POOL_BLOCK_SIZE_MIN, UMQ_MIDDLE_POOL_BLOCK_SIZE_MAX);
+            return UBS_INVALID_PARAM;
+        }
+        if ((bs & (bs - 1)) != 0) {
+            UBS_VLOG_ERR("UBSOCKET_MIDDLE_POOL_BLOCK_SIZE(%u) must be power of 2\n", bs);
+            return UBS_INVALID_PARAM;
+        }
     }
+
+    UMQ_EXPLICIT_BLOCK_SIZES[0] = static_cast<uint32_t>(SIZE_4K);
+    UMQ_EXPLICIT_BLOCK_SIZES[1] = UMQ_MIDDLE_POOL_BLOCK_SIZE;
+    UMQ_SIZE_CLASS_COUNT = UMQ_DEFAULT_SIZE_CLASS_COUNT;
+
+    UMQ_SMALL_BUF_POOL_DEPTH = UMQ_SMALL_BUF_POOL_DEPTH;
+    UMQ_SMALL_GLOBAL_POOL_DEPTH = UMQ_SMALL_GLOBAL_POOL_DEPTH;
+    UMQ_MIDDLE_BUF_POOL_DEPTH = UMQ_MIDDLE_BUF_POOL_DEPTH;
+    UMQ_MIDDLE_GLOBAL_POOL_DEPTH = UMQ_MIDDLE_GLOBAL_POOL_DEPTH;
+
     UBS_VLOG_INFO("UBSOCKET_POOL_MAX_SIZE is to set: %ld MB", UMQ_MEM_POOL_MAX_SIZE_MB);
+    UBS_VLOG_INFO("Pool config: small(tls=%llu,global=%llu) middle(tls=%llu,global=%llu,blk_size=%u)\n",
+                  (unsigned long long)UMQ_SMALL_BUF_POOL_DEPTH, (unsigned long long)UMQ_SMALL_GLOBAL_POOL_DEPTH,
+                  (unsigned long long)UMQ_MIDDLE_BUF_POOL_DEPTH, (unsigned long long)UMQ_MIDDLE_GLOBAL_POOL_DEPTH,
+                  UMQ_MIDDLE_POOL_BLOCK_SIZE);
+
 
     return UBS_OK;
 }

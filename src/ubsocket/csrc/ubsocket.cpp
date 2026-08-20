@@ -322,14 +322,10 @@ void UmqLogger(int level, char *log_msg)
 {
     auto new_level = umq_log_level::UMQ_LOG_LEVEL_DEBUG - level;
     if (new_level <= LogLevel::LEVEL_ERR) {
-        std::ostringstream oss;
-        oss << log_msg;
-        Logger::Instance().Log(new_level, oss, UBS_LOG_FILENAME, UBS_LOG_LINE);
+        UBS_LOG_STREAM_RAW(new_level, log_msg);
     } else {
         static const char *OTHER_LEVEL[] = {"EMERG", "ALERT", "CRIT"};
-        std::ostringstream oss;
-        oss << OTHER_LEVEL[level % (sizeof(OTHER_LEVEL))] << ", " << log_msg;
-        Logger::Instance().Log(LogLevel::LEVEL_ERR, oss, UBS_LOG_FILENAME, UBS_LOG_LINE);
+        UBS_LOG_STREAM_RAW(LogLevel::LEVEL_ERR, OTHER_LEVEL[level % (sizeof(OTHER_LEVEL))] << ", " << log_msg);
     }
 }
 
@@ -337,14 +333,11 @@ void UmqExtLogger(int level, const char *file, const char *function, int line, c
 {
     auto new_level = umq_log_level::UMQ_LOG_LEVEL_DEBUG - level;
     if (new_level <= LogLevel::LEVEL_ERR) {
-        std::ostringstream oss;
-        oss << "[UMQ " << function << "] " << log_msg;
-        Logger::Instance().Log(new_level, oss, file, line);
+        UBS_LOG_STREAM_EXT_RAW(new_level, file, function, line, log_msg);
     } else {
         static const char *OTHER_LEVEL[] = {"EMERG", "ALERT", "CRIT"};
-        std::ostringstream oss;
-        oss << "[UMQ " << function << "] " << OTHER_LEVEL[level % (sizeof(OTHER_LEVEL))] << ", " << log_msg;
-        Logger::Instance().Log(LogLevel::LEVEL_ERR, oss, file, line);
+        UBS_LOG_STREAM_EXT_RAW(LogLevel::LEVEL_ERR, file, function, line,
+                               OTHER_LEVEL[level % (sizeof(OTHER_LEVEL))] << ", " << log_msg);
     }
 }
 

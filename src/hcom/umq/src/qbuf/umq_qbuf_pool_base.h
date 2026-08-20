@@ -53,10 +53,19 @@ extern "C" {
 // Multi-level size_class defaults
 #define QBUF_POOL_DEFAULT_SIZE_CLASS_COUNT (2)
 // QBUF_POOL_DEFAULT_STEP_MULTIPLIER removed (replaced by explicit_block_sizes[])
+
+// Size class indices: identify the role of each slot in per_sc_block_counts[] /
+// per_sc_tls_qbuf_pool_depth[] / explicit_block_sizes[].
+//   [SMALL]  -> block size = small_block_size (validated in init_size_class_config)
+//   [MIDDLE] -> block size defaults to QBUF_POOL_MIDDLE_BLOCK_SIZE_DEFAULT when caller passes 0
+//   [LARGE+] -> block size must be set explicitly (no default, cfg_check rejects 0)
+#define QBUF_POOL_SMALL_SIZE_CLASS_ID      (0)
+#define QBUF_POOL_MIDDLE_SIZE_CLASS_ID     (1)
+#define QBUF_POOL_LARGE_SIZE_CLASS_ID_MIN  (2)
 #define QBUF_POOL_DEFAULT_EXPANSION_SIZE (32ULL * 1024 * 1024)
 #define QBUF_POOL_DEFAULT_EXPANSION_THRESHOLD (30)
 #define QBUF_POOL_DEFAULT_BASE_BLOCK_SIZE (4096)
-// Lazy SCs now controlled by per_sc_weights[sc]==0 (no reserve, expansion pool only)
+// Lazy SCs now controlled by per_sc_block_counts[sc]==0 (no reserve, expansion pool only)
 
 // Expansion pool global shared id range [257, 1021), table size 764.
 // The upper bound excludes reserved ids: UMQ_RX_QBUF_MEMPOOL_ID (1021),
@@ -85,39 +94,47 @@ extern "C" {
 #define QBUF_POOL_MAX_BLOCK_SIZE (1024U * 1024U)
 #define QBUF_POOL_LOW_MEMORY_LIMIT_OF_WITHOUT_DATA (4 * 1024 * 1024)
 
+// per_sc_tls_qbuf_pool_depth[] default / range bounds (cfg_check fills default when caller passes 0)
+#define QBUF_POOL_TLS_DEPTH_DEFAULT          (1024)
+#define QBUF_POOL_TLS_DEPTH_MIN              (1)
+#define QBUF_POOL_TLS_DEPTH_MAX              (15360)
+// per_sc_block_counts[] default / range bounds
+#define QBUF_POOL_BLOCK_COUNT_DEFAULT        (1536)
+#define QBUF_POOL_BLOCK_COUNT_MIN            (1)
+#define QBUF_POOL_BLOCK_COUNT_MAX            (30720)
+// explicit_block_sizes[i>=1] default / range bounds (i==0 must equal small_block_size, validated in init_size_class_config)
+#define QBUF_POOL_MIDDLE_BLOCK_SIZE_DEFAULT  (64 * 1024)
+#define QBUF_POOL_MIDDLE_BLOCK_SIZE_MIN      (8 * 1024)
+#define QBUF_POOL_MIDDLE_BLOCK_SIZE_MAX      (1024 * 1024)
+#define QBUF_POOL_BLOCK_SIZE_ALIGN           (4096)
+
 typedef struct mempool_segment_ops {
     int (*register_seg_callback)(uint8_t *ctx, uint16_t mempool_id, void *addr, uint64_t size);
     void (*unregister_seg_callback)(uint8_t *ctx, uint16_t mempool_id);
 } mempool_segment_ops_t;
 
 typedef struct qbuf_pool_cfg {
-    void *buf_addr;         // buffer addr
-    uint64_t total_size;    // total buffer size
-    uint32_t data_size;     // base block size (smallest size_class, i.e. block_sizes[0])
-    uint32_t headroom_size; // reserve head room size
+    void *buf_addr;
+    uint64_t total_size;
+    uint32_t data_size;
+    uint32_t headroom_size;
     umq_buf_mode_t mode;
-    uint64_t umq_buf_pool_max_size; // default 2G
+    uint64_t umq_buf_pool_max_size;
 
-    // global expansion pool
-    uint64_t expansion_size;      // per-expansion memory size, default 32MB
-    uint32_t expansion_threshold; // water level percentage (1-100) that triggers expansion, default 30
+    uint64_t expansion_size;
+    uint32_t expansion_threshold;
     mempool_segment_ops_t seg_ops;
 
-    // Multi-level size_class config: explicit_block_sizes[0..size_class_count-1]
-    // specifies each SC's block size in ascending order. Caller must always fill valid values.
-    // Constraints: each size must be 4096*2^n, ascending, and larger size must be exact multiple
-    // of smaller size (required for memory layout alignment).
-    uint32_t size_class_count;           // 1..UMQ_QBUF_SIZE_CLASS_MAX, default 2
-    uint32_t explicit_block_sizes[UMQ_QBUF_SIZE_CLASS_MAX]; // [0..count-1] ascending block sizes
-    uint32_t per_sc_weights[UMQ_QBUF_SIZE_CLASS_MAX];       // [0..count-1] weight for per-SC block allocation, default all-1 (equal)
+    uint32_t size_class_count;
+    uint32_t explicit_block_sizes[UMQ_QBUF_SIZE_CLASS_MAX];
+    uint64_t per_sc_block_counts[UMQ_QBUF_SIZE_CLASS_MAX];
+    uint64_t per_sc_tls_qbuf_pool_depth[UMQ_QBUF_SIZE_CLASS_MAX];
 
-    // thread local qbuf pool (count-based depth cap)
-    uint64_t tls_qbuf_pool_depth; // TLS depth cap (count-based, per-SC for normal pool; single-level for tiny/huge/shm)
-    uint64_t tls_expand_qbuf_pool_depth; // per-thread TLS depth cap, default 1/2 of tls_qbuf_pool_depth
+    uint64_t tls_qbuf_pool_depth;
+    uint64_t tls_expand_qbuf_pool_depth;
 
-    bool disable_scale_cap; // expansion and shrink switch
-    // escape
-    bool disable_malloc_escape; // disable the escape mechanism
+    bool disable_scale_cap;
+    bool disable_malloc_escape;
 } qbuf_pool_cfg_t;
 
 typedef struct qbuf_alloc_param {
@@ -161,6 +178,13 @@ typedef struct local_qbuf_pool_stats {
     uint64_t alloc_cnt_without_data;
     uint64_t free_cnt_with_data;
     uint64_t free_cnt_without_data;
+    /* per-SC fetch/return/alloc/free counters (valid [0..sc_count-1]) */
+    uint64_t sc_tls_fetch_cnt[UMQ_QBUF_SIZE_CLASS_MAX];
+    uint64_t sc_tls_fetch_buf_cnt[UMQ_QBUF_SIZE_CLASS_MAX];
+    uint64_t sc_tls_return_cnt[UMQ_QBUF_SIZE_CLASS_MAX];
+    uint64_t sc_tls_return_buf_cnt[UMQ_QBUF_SIZE_CLASS_MAX];
+    uint64_t sc_alloc_cnt[UMQ_QBUF_SIZE_CLASS_MAX];
+    uint64_t sc_free_cnt[UMQ_QBUF_SIZE_CLASS_MAX];
 } local_qbuf_pool_stats_t;
 
 typedef struct thread_local_qbuf_pool {
@@ -925,11 +949,13 @@ static ALWAYS_INLINE uint32_t umq_qbuf_base_actual_buf_count(const qbuf_pool_bas
                                                              uint32_t num, uint32_t headroom_size)
 {
     if (base->mode == UMQ_BUF_SPLIT) {
-        return num * ((request_size + headroom_size + base->block_size - 1) / base->block_size);
+        uint64_t count = (uint64_t)num * ((request_size + headroom_size + base->block_size - 1) / base->block_size);
+        return count > UINT32_MAX ? UINT32_MAX : (uint32_t)count;
     }
 
     uint32_t align_size = base->block_size - sizeof(umq_buf_t);
-    return num * ((request_size + headroom_size + align_size - 1) / align_size);
+    uint64_t count = (uint64_t)num * ((request_size + headroom_size + align_size - 1) / align_size);
+    return count > UINT32_MAX ? UINT32_MAX : (uint32_t)count;
 }
 
 static ALWAYS_INLINE int headroom_reset_with_split(umq_buf_t *qbuf, uint16_t headroom_size, uint32_t block_size)

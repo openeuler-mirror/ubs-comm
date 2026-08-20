@@ -102,9 +102,7 @@ __attribute__((weak)) void urpc_thread_closure_register(urpc_thread_closure_type
     (void)closure;
 }
 
-/* --- rx_io_buf stubs (umq_qbuf_pool.c qbuf_log_non_pool_pointer references these) --- */
-void *umq_rx_io_buf_addr(void) { return NULL; }
-uint64_t umq_rx_io_buf_size(void) { return 0; }
+/* --- rx_io_buf stubs removed: umq_rx_qbuf_pool.c now compiled into the tool --- */
 
 } /* extern "C" */
 

@@ -65,11 +65,15 @@ int epoll_wait(int epfd, struct epoll_event *events, int maxevents, int timeout)
 
 | 名称                                   | 含义                                              | 取值范围                                                                                                                                                                    | 默认值               | 必填                                |
 |:-------------------------------------|:------------------------------------------------|:------------------------------------------------------------------------------------------------------------------------------------------------------------------------|:------------------| ----------------------------------- |
-| UBSOCKET_TX_DEPTH                    | 发送队列深度                                          | 最小值是2，设置上限由实际机器环境决定（根据命令`urma_admin show --whole`中`max_jfc_depth`与`max_jfs_depth`两者的最小值）                                                                                | 1024              | 否                                  |
-| UBSOCKET_RX_DEPTH                    | 接受队列深度                                          | 最小值是2，设置上限由实际机器环境决定（根据命令`urma_admin show --whole`中`max_jfc_depth`与`max_jfr_depth`两者的最小值）                                                                                | 2048              | 否                                  |
+| UBSOCKET_TX_DEPTH                    | 发送队列深度                                          | 最小值是2，设置上限由实际机器环境决定（根据命令`urma_admin show --whole`中`max_jfc_depth`与`max_jfs_depth`两者的最小值）                                                                                | 256              | 否                                  |
+| UBSOCKET_RX_DEPTH                    | 接受队列深度                                          | 最小值是2，设置上限由实际机器环境决定（根据命令`urma_admin show --whole`中`max_jfc_depth`与`max_jfr_depth`两者的最小值）                                                                                | 1024              | 否                                  |
 | UBSOCKET_READV_UNLIMITED             | 是否打开readv上报限制                                   | false，true                                                                                                                                                              | true              | 否                                  |
 | UBSOCKET_BLOCK_TYPE                  | 内存池的最小分片                                        | default：4k(CTP)/8k(TP),large:64k      | default           | 否                                  |
-| UBSOCKET_POOL_INITIAL_SIZE           | IO内存总大小（MB）                                   | 正整数                                                                                                                                                                 | 1024              | 否                                  |
+| UBSOCKET_SMALL_BUF_POOL_DEPTH        | Small(4K) SC per-thread TLS深度上限                  | [1, 15360]                                                                                                                                                              | 1024              | 否                                  |
+| UBSOCKET_SMALL_GLOBAL_POOL_DEPTH     | Small(4K) SC全局池初始块数（TLS之外额外预分配）        | [0, 15360]                                                                                                                                                              | 512               | 否                                  |
+| UBSOCKET_MIDDLE_BUF_POOL_DEPTH       | Middle SC per-thread TLS深度上限                     | [1, 15360]                                                                                                                                                              | 1024              | 否                                  |
+| UBSOCKET_MIDDLE_GLOBAL_POOL_DEPTH    | Middle SC全局池初始块数（TLS之外额外预分配）        | [0, 15360]                                                                                                                                                              | 512               | 否                                  |
+| UBSOCKET_MIDDLE_POOL_BLOCK_SIZE      | Middle SC块大小（字节），必须为4K*2^n               | [8192, 1048576]且为4K*2^n                                                                                                                                               | 65536             | 否                                  |
 | UBSOCKET_USE_UB_FORCE                | 是否强制使用UB协议加速TCP                                 | false：通过接口参数设置socket是否开启UB加速。<br>true：强制所有socket开启UB加速。                                                                                                                 | false             | 否                                  |
 | UBSOCKET_SCHEDULE_POLICY             | 设置多平面负载分担策略                                     | affinity_priority:亲和优先策略，优先尝试使用和业务线程所在CPU亲和的IODIE进行UB通信，失败则轮询查找可用平面建链。<br>affinity：亲和策略，使用和业务线程所在CPU亲和的IODIE进行UB通信。<br>rr：轮转策略，多个socket采用round robin的策略使用不同IODIE进行UB通信。 | affinity_priority | 否                                  |
 | UBSOCKET_SHARE_JFR_LOOP_POLL_ENABLED | 设置是否开启共享JFR循环轮询模式                                     | false, true                                                                                                                                                             | true              | 否                                  |
@@ -80,8 +84,7 @@ int epoll_wait(int epfd, struct epoll_event *events, int maxevents, int timeout)
 | UBSOCKET_CLI_ENABLE                   | 是否启用trace cli功能                                 | true, false                                                                                                                                                             | false             | 否                                  |
 | UBSOCKET_SHARE_JFR_ENABLE            | 设置是否开启共享JFR                                     | false, true                                                                                                                                                             | true              | 否                                  |
 | UBSOCKET_LINK_PRIORITY               | 设置流量优先级，按照环境配置映射到SL上                            | [-1, 15], -1表示不设置                                                                                                                                                                | 4                | 否 |
-| UBSOCKET_POOL_MAX_SIZE               | 单bRPC 进程UB 通信内存占用弹性扩容最大值，单位MB                   | `[UBSOCKET_POOL_INITIAL_SIZE + 64, 6144]`, 单次最小扩容大小为 64M，因此 `UBSOCKET_POOL_MAX_SIZE - UBSOCKET_POOL_INITIAL_SIZE >= 64M`                                                | 2048              | 否                                  |
-| UBSOCKET_BUF_POOL_DEPTH              | 单bRPC进程线程内存池深度                                  | 应用按需配置                                                                                                                                                                  | 24576             | 否                                  |
+| UBSOCKET_POOL_MAX_SIZE               | 单bRPC 进程UB 通信内存占用弹性扩容最大值，单位MB（控制所有内存池总量：tiny+rx+normal）                   | `[1, 6144]`                                                                                                                                                             | 2048              | 否                                  |
 | UBSOCKET_PROBE_ENABLE                | 是否打开探测功能                                        | false, true                                                                                                                                                             | false             | 否                                  |
 | UBSOCKET_PROBE_INTERVAL_MS               | 每次探测的时间间隔（单位ms）                                 | [1, 360000ULL]                                                                                                                                                          | 1000              | 否                                  |
 | UBSOCKET_PROBE_BATCH_SIZE                 | 每次探测的连接数量                                       | [1, 500]                                                                                                                                                                | 10                | 否                                  |
@@ -117,7 +120,7 @@ int epoll_wait(int epfd, struct epoll_event *events, int maxevents, int timeout)
 > - 环境变量仅在通过`LD_PRELOAD`方式使用`UBSocket`时生效；`bRPC`与`UBSocket`集成在一起的场景下，`bRPC`在启动时通过gflags重新设置了全部环境变量的值，故此时各配置的值以gflags的值为准。
 > - `UBSocket`支持使用bonding设备和普通udma设备，默认使用bonding设备（不需要用户配置`UBSOCKET_DEV_NAME`、`UBSOCKET_EID_IDX`、`UBSOCKET_DEV_NAME`等）。普通udma设备通常在调试时使用，需通过`urma_admin show`查看设备情况和填充对应信息。
 > - `UBSOCKET_JETTY_POOL_SIZE`参数设定值初始化时需要占用fd，因此需要确保有足够的fd，建议ulimit -n 65535。
-> - `UBSOCKET_POOL_INITIAL_SIZE` 最小值参考（单位 MB）：((UBSOCKET_RX_DEPTH * 4 + UBSOCKET_BUF_POOL_DEPTH) * (UBSOCKET_BLOCK_TYPE分片 + 128)) / 1024 / 1024；若 `UBSOCKET_UMQ_TINY_POOL_ENABLE=true`，还需加上 ((UBSOCKET_UMQ_TINY_POOL_BLOCK_SIZE + 128) * UBSOCKET_UMQ_TINY_POOL_BLOCK_COUNT) / 1024 / 1024。该参数是在初始化时需要分配的内存池的大小，必须配置充足保证初始化成功；若运行时内存池不足，会在 `UBSOCKET_POOL_MAX_SIZE` 限制范围内弹性扩容。
+> - 内存池总量由`UBSOCKET_POOL_MAX_SIZE`控制（含tiny+rx+normal所有池），初始块数由`UBSOCKET_SMALL_BUF_POOL_DEPTH`+`UBSOCKET_SMALL_GLOBAL_POOL_DEPTH`（4K SC）和`UBSOCKET_MIDDLE_BUF_POOL_DEPTH`+`UBSOCKET_MIDDLE_GLOBAL_POOL_DEPTH`（Middle SC）决定。各SC的TLS深度上限独立控制。
 > - `UBSOCKET_UB_TRANS_MODE` 设置为 CTP 模式（`RM_CTP`/`RC_CTP`）时，`UBSOCKET_BLOCK_TYPE` 设为 `default`此时size大小为4k，且 `UBSOCKET_UMQ_TINY_POOL_BLOCK_SIZE` 最大不超过 4096，否则会超出分片大小。
 
 参考如下命令进行环境变量配置即可。
@@ -952,7 +955,7 @@ urma_admin dev set <dev> sl --priority <priority> --sl <sl>
 
 > 说明：
 >
-> 启用更大的内存块后，可能需要消耗更多内存，可以通过`UBSOCKET_POOL_INITIAL_SIZE`配置`UBSocket`内存池大小。
+> 启用更大的内存块后，可能需要消耗更多内存，可以通过`UBSOCKET_POOL_MAX_SIZE`配置`UBSocket`内存池弹性扩容上限。
 
 ### 2 内存不足问题如何处理
 
@@ -970,7 +973,7 @@ urma_admin dev set <dev> sl --priority <priority> --sl <sl>
 
 - 确认内存池大小配置是否合理
 
-  `UBSocket`默认的内存池大小为1G，可以需要根据程序的需要，通过`UBSOCKET_POOL_INITIAL_SIZE`环境变量等合理配置内存池大小。
+  `UBSocket`默认的内存池弹性扩容上限为2048MB，可以需要根据程序的需要，通过`UBSOCKET_POOL_MAX_SIZE`环境变量等合理配置内存池大小上限。
 
 ### 3 通信超时卡死问题如何排查
 
