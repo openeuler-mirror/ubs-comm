@@ -50,6 +50,9 @@ public:
 
     int ProcessProbeQuery(int sockfd, CLIMessage &response);
 
+    int ProcessTxStat(int sockfd, CLIMessage &response);
+    int ProcessRxStat(int sockfd, CLIMessage &response);
+
 private:
     std::string mServerPath;
 };

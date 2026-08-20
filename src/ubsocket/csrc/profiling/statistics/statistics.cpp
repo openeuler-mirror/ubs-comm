@@ -75,7 +75,7 @@ void Statistics::StatsMgr::UpdateReTxCount(const umq_trans_mode_t umq_trans_mode
     if (ret == 0 && perfLen > 0) {
         uint64_t retryCount = 0;
         if (TryGetRetryCount(perfBuf, perfLen, retryCount)) {
-            mReTxCount.store(retryCount);
+            mReTxCount.store(static_cast<uint32_t>(retryCount));
         } else {
             UBS_VLOG_ERR("Failed to parse retry_count from perf info.\n");
         }

@@ -155,6 +155,48 @@ int CLIClient::ProcessProbeQuery(int sockfd, CLIMessage &response)
     return 0;
 }
 
+static int SendSimpleCmd(int sockfd, CLIMessage &response, CLICommand cmd, uint32_t maxResponseSize,
+                         uint32_t timeoutMs)
+{
+    CLIControlHeader header{};
+    header.mCmdId = cmd;
+    if (SocketConnHelper::SendSocketData(sockfd, &header, sizeof(CLIControlHeader), timeoutMs) !=
+        sizeof(CLIControlHeader)) {
+        CLI_LOG("Failed to send CLIControlHeader\n");
+        return -1;
+    }
+    if (SocketConnHelper::RecvSocketData(sockfd, &header, sizeof(CLIControlHeader), timeoutMs) !=
+        sizeof(CLIControlHeader)) {
+        CLI_LOG("Failed to recv CLIControlHeader\n");
+        return -1;
+    }
+    uint32_t payloadLen = header.mDataSize;
+    if (payloadLen == 0 || payloadLen > maxResponseSize) {
+        CLI_LOG("Invalid payload size: %d\n", payloadLen);
+        return -1;
+    }
+    if (!response.AllocateIfNeed(payloadLen)) {
+        CLI_LOG("Failed to alloc response memory\n");
+        return -1;
+    }
+    if (SocketConnHelper::RecvSocketData(sockfd, response.Data(), payloadLen, timeoutMs) != payloadLen) {
+        CLI_LOG("Failed to recv server msg\n");
+        return -1;
+    }
+    response.SetDataLen(payloadLen);
+    return 0;
+}
+
+int CLIClient::ProcessTxStat(int sockfd, CLIMessage &response)
+{
+    return SendSimpleCmd(sockfd, response, CLICommand::TX_STAT, maxResponseSize, cliclientIoTimeoutMs);
+}
+
+int CLIClient::ProcessRxStat(int sockfd, CLIMessage &response)
+{
+    return SendSimpleCmd(sockfd, response, CLICommand::RX_STAT, maxResponseSize, cliclientIoTimeoutMs);
+}
+
 int CLIClient::ProcessQbufPool(int sockfd, CLIMessage &response)
 {
     CLIControlHeader header{};
@@ -446,6 +488,16 @@ int CLIClient::Query(CLIArgsParser::ParsedArgs &args, CLIMessage &response)
 
     if (args.command == CLICommand::PROBE) {
         ret = ProcessProbeQuery(sockfd, response);
+        return ret;
+    }
+
+    if (args.command == CLICommand::TX_STAT) {
+        ret = ProcessTxStat(sockfd, response);
+        return ret;
+    }
+
+    if (args.command == CLICommand::RX_STAT) {
+        ret = ProcessRxStat(sockfd, response);
         return ret;
     }
     return 0;

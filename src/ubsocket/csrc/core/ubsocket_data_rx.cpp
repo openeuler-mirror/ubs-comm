@@ -11,6 +11,7 @@
 
 #include "ubsocket_data_rx.h"
 #include "common/ubsocket_common_includes.h"
+#include "profiling/statistics/rx_stat_block.h"
 #include "profiling/ubsocket_prof.h"
 #include "ubsocket_socket.h"
 
@@ -131,6 +132,7 @@ ssize_t DataRxOps::RxDataSet(void *buf, uint32_t size)
 {
     Block *out_first_block = DataToBlock(buf);
     if (out_first_block == nullptr) {
+        RX_DATASET_ERR_ADD(this, rxstat::RX_DATASET_NO_BLOCK);
         errno = EINVAL;
         UBS_VLOG_ERR("ReadV failed to locate brpc block for data %p, fd: %d\n", buf, fd_);
         return UBS_ERROR;
@@ -154,6 +156,7 @@ ssize_t DataRxOps::RxDataSet(void *buf, uint32_t size)
         }
 
         if (flow_control_failed_) {
+            RX_DATASET_ERR_ADD(this, rxstat::RX_FLOW_CTRL_FAILED);
             errno = EIO;
             UBS_VLOG_ERR("ReadV flow control failed, fd: %d, ret: %d, errno: %d, errmsg: %s\n", fd_, -1, errno,
                          Func::Error2Str(errno));
@@ -161,6 +164,7 @@ ssize_t DataRxOps::RxDataSet(void *buf, uint32_t size)
         }
 
         if (RearmRxInterrupt() < 0) {
+            RX_DATASET_ERR_ADD(this, rxstat::RX_REARM_FAIL);
             errno = EIO;
             UBS_VLOG_ERR("ReadV RearmRxInterrupt() failed, fd: %d, ret: %d, errno: %d, errmsg: %s\n", fd_, -1, errno,
                          Func::Error2Str(errno));
@@ -172,6 +176,7 @@ ssize_t DataRxOps::RxDataSet(void *buf, uint32_t size)
         char b[1];
         int n = LibcApi::recv(fd_, b, sizeof(b), MSG_PEEK | MSG_DONTWAIT);
         if (n == 0) {
+            RX_DATASET_ERR_ADD(this, rxstat::RX_PEER_CLOSED);
             UBS_VLOG_INFO("The TCP connection has been closed by peer.\n");
             auto trace_sock = ArraySet<Socket>::GetInstance().GetItem(fd_);
             if (trace_sock != nullptr) {

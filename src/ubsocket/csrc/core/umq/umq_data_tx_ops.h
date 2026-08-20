@@ -12,8 +12,10 @@
 #define UBS_COMM_UMQ_DATA_TX_H
 
 #include <cstdint>
+#include <memory>
 
 #include "core/ubsocket_data_tx.h"
+#include "profiling/statistics/tx_stat_defs.h"
 #include "umq_backend.h"
 #include "umq_setting.h"
 
@@ -29,14 +31,19 @@ public:
         // 初始化链表头尾为空
         QBUF_LIST_INIT(&head_buf_);
         QBUF_LIST_INIT(&tail_buf_);
-
         // 初始化流控与统计计数器为 0
         unsolicited_bytes_ = 0;
         unsolicited_wr_num_ = 0;
         unsignaled_wr_num_ = 0;
+        if (GlobalSetting::UBS_STAT_ENABLE) {
+            tx_stat_counters_.reset(new txstat::TxStatCounters());
+            std::memset(tx_stat_counters_.get(), 0, sizeof(txstat::TxStatCounters));
+        }
     }
 
     ~UmqTxOps() override = default;
+
+    txstat::TxStatCounters *GetTxStatCounters() const { return tx_stat_counters_.get(); }
 
     ConverterPtr BuildIovConverter(const struct iovec *iov, int iovcnt) override;
 
@@ -101,6 +108,8 @@ private:
     uint32_t unsolicited_bytes_ = 0;  // length of accumulated work request without setting solicited
     uint16_t unsolicited_wr_num_ = 0; // number of accumulated work request without setting solicited
     uint16_t unsignaled_wr_num_ = 0;  // number of accumulated work request without setting signaled
+
+    std::unique_ptr<txstat::TxStatCounters> tx_stat_counters_;
 };
 } // namespace umq
 } // namespace ubs

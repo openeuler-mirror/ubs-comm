@@ -32,7 +32,6 @@
 #include "core/umq/umq_tx_helper.h"
 #include "under_api/dl_libc_api.h"
 #include "under_api/dl_umq_api.h"
-#include "profiling/statistics/tx_stat_reporter.h"  // TX-STAT: SINGLE 模式复用 ubs_tx_poller(100ms) 线程采样
 
 namespace ock {
 namespace ubs {
@@ -507,7 +506,6 @@ void TxCqePoller::DrainTimerFd() noexcept
         uint64_t expirations = 0;
         ssize_t s = LibcApi::read(timer_fd_, &expirations, sizeof(expirations));
         (void)s;
-        txstat::TxStatReporter::Instance().OnTick(expirations);
     }
 }
 

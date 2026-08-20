@@ -337,6 +337,67 @@ public:
         });
     }
 
+    void GetAllTxStatData(CLITxStatData *data, uint32_t sockNum)
+    {
+        if (data == nullptr) {
+            return;
+        }
+        uint32_t doneNum = 0;
+        ArraySet<Socket>::GetInstance().ForEach([&](int fd, Socket *sock) {
+            if (doneNum >= sockNum) {
+                return;
+            }
+            if (sock == nullptr || sock->Type() == SocketType::SOCK_TYPE_TCP ||
+                sock->create_type_ == SOCK_CREATE_TYPE_LISTEN) {
+                return;
+            }
+            data->socketId = fd;
+            auto *umqSock = static_cast<UmqSocket *>(sock);
+            auto *txc = umqSock->GetUmqTxOps()->GetTxStatCounters();
+            if (txc != nullptr) {
+                memcpy(data->post_err, const_cast<const uint32_t *>(txc->post_err), sizeof(data->post_err));
+                memcpy(data->cqe_err, const_cast<const uint32_t *>(txc->cqe_err), sizeof(data->cqe_err));
+            } else {
+                memset(data->post_err, 0, sizeof(data->post_err));
+                memset(data->cqe_err, 0, sizeof(data->cqe_err));
+            }
+            data += 1;
+            doneNum += 1;
+        });
+    }
+
+    void GetAllRxStatData(CLIRxStatData *data, uint32_t sockNum)
+    {
+        if (data == nullptr) {
+            return;
+        }
+        uint32_t doneNum = 0;
+        ArraySet<Socket>::GetInstance().ForEach([&](int fd, Socket *sock) {
+            if (doneNum >= sockNum) {
+                return;
+            }
+            if (sock == nullptr || sock->Type() == SocketType::SOCK_TYPE_TCP ||
+                sock->create_type_ == SOCK_CREATE_TYPE_LISTEN) {
+                return;
+            }
+            data->socketId = fd;
+            auto *umqSock = static_cast<UmqSocket *>(sock);
+            auto *rxc = umqSock->GetUmqRxOps()->GetRxStatCounters();
+            if (rxc != nullptr) {
+                memcpy(data->poll_err, const_cast<const uint32_t *>(rxc->poll_err), sizeof(data->poll_err));
+                memcpy(data->cqe_err, const_cast<const uint32_t *>(rxc->cqe_err), sizeof(data->cqe_err));
+                memcpy(data->dataset_err, const_cast<const uint32_t *>(rxc->dataset_err),
+                       sizeof(data->dataset_err));
+            } else {
+                memset(data->poll_err, 0, sizeof(data->poll_err));
+                memset(data->cqe_err, 0, sizeof(data->cqe_err));
+                memset(data->dataset_err, 0, sizeof(data->dataset_err));
+            }
+            data += 1;
+            doneNum += 1;
+        });
+    }
+
     void Poll(void)
     {
         struct epoll_event events[MAX_EPOLL_EVENT_NUM];
@@ -762,6 +823,66 @@ public:
         }
     }
 
+    void ProcessTxStatRequest(int fd, CLIMessage &msg, CLIControlHeader &header)
+    {
+        uint32_t headerSize = sizeof(CLIDataHeader);
+        uint32_t sockNum = GetSockNum(true);
+        uint32_t sockDataSize = sockNum * sizeof(CLITxStatData);
+        uint32_t totalSize = headerSize + sockDataSize;
+        if (!msg.AllocateIfNeed(totalSize)) {
+            UBS_VLOG_ERR("Failed to alloc response memory\n");
+            return;
+        }
+        msg.ResetBuf();
+        CLIDataHeader CLIheader{};
+        CLIheader.socketNum = sockNum;
+        memcpy(msg.Data(), &CLIheader, headerSize);
+
+        uint8_t *data = reinterpret_cast<uint8_t *>(msg.Data()) + sizeof(CLIDataHeader);
+        GetAllTxStatData(reinterpret_cast<CLITxStatData *>(data), sockNum);
+        header.Reset();
+        header.mDataSize = totalSize;
+        if (SocketConnHelper::SendSocketData(fd, &header, sizeof(CLIControlHeader), LISTENER_SEND_RECV_TIMEOUT_MS) !=
+            sizeof(CLIControlHeader)) {
+            UBS_VLOG_ERR("Failed to send CLIControlHeader\n");
+            return;
+        }
+        if (SocketConnHelper::SendSocketData(fd, msg.Data(), totalSize, LISTENER_SEND_RECV_TIMEOUT_MS) != totalSize) {
+            UBS_VLOG_ERR("Failed to send CLITxStatData\n");
+            return;
+        }
+    }
+
+    void ProcessRxStatRequest(int fd, CLIMessage &msg, CLIControlHeader &header)
+    {
+        uint32_t headerSize = sizeof(CLIDataHeader);
+        uint32_t sockNum = GetSockNum(true);
+        uint32_t sockDataSize = sockNum * sizeof(CLIRxStatData);
+        uint32_t totalSize = headerSize + sockDataSize;
+        if (!msg.AllocateIfNeed(totalSize)) {
+            UBS_VLOG_ERR("Failed to alloc response memory\n");
+            return;
+        }
+        msg.ResetBuf();
+        CLIDataHeader CLIheader{};
+        CLIheader.socketNum = sockNum;
+        memcpy(msg.Data(), &CLIheader, headerSize);
+
+        uint8_t *data = reinterpret_cast<uint8_t *>(msg.Data()) + sizeof(CLIDataHeader);
+        GetAllRxStatData(reinterpret_cast<CLIRxStatData *>(data), sockNum);
+        header.Reset();
+        header.mDataSize = totalSize;
+        if (SocketConnHelper::SendSocketData(fd, &header, sizeof(CLIControlHeader), LISTENER_SEND_RECV_TIMEOUT_MS) !=
+            sizeof(CLIControlHeader)) {
+            UBS_VLOG_ERR("Failed to send CLIControlHeader\n");
+            return;
+        }
+        if (SocketConnHelper::SendSocketData(fd, msg.Data(), totalSize, LISTENER_SEND_RECV_TIMEOUT_MS) != totalSize) {
+            UBS_VLOG_ERR("Failed to send CLIRxStatData\n");
+            return;
+        }
+    }
+
     uint64_t GetFirstUmqHandle()
     {
         auto mainUmq =
@@ -846,6 +967,10 @@ public:
             ProcessUmqRequest(fd, msg, header);
         } else if (header.mCmdId == CLICommand::PROBE) {
             ProcessProbeRequest(fd, msg, header);
+        } else if (header.mCmdId == CLICommand::TX_STAT) {
+            ProcessTxStatRequest(fd, msg, header);
+        } else if (header.mCmdId == CLICommand::RX_STAT) {
+            ProcessRxStatRequest(fd, msg, header);
         }
         return;
     }

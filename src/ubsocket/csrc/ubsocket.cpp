@@ -22,7 +22,7 @@
 #include "include/ubsocket.h"
 #include "profiling/probe/probe_manager.h"
 #include "profiling/statistics/statistics.h"
-#include "profiling/statistics/tx_stat_reporter.h" // TX-STAT: Init/Finalize 生命周期挂载
+#include "profiling/statistics/stat_exporter.h"
 #include "profiling/statistics/ubsocket_print_stats_mgr.h"
 #include "profiling/trace/ubsocket_trace.h"
 #include "ubsocket_struct_helper.h"
@@ -170,11 +170,6 @@ UBS_API int ubsocket_init(u_init_options_t *options)
         }
     }
 
-    /* TX-STAT: 发送侧流控统计探测初始化（单线程，持 GlobalSetting::MUTEX）。
-     * 置于 UmqBackend::Init() 之后、UBS_INITED=true 之前：配置已 LoadEnv 完成，
-     * 且先于任何 TX 收割线程启动，保证 g_tx_stat_on 就绪。 */
-    txstat::TxStatReporter::Instance().Init();
-
     /* step6: register signal handler */
     std::signal(SIGUSR2, ubsocket_handle_signal);
 
@@ -193,6 +188,15 @@ UBS_API int ubsocket_init(u_init_options_t *options)
     if (GlobalSetting::UBS_PROBE_ENABLED) {
         (void)Statistics::ProbeManager::GetInstance().Start(GlobalSetting::UBS_PROBE_MS, GlobalSetting::UBS_PROBE_BATCH,
                                                             -1);
+    }
+
+    /* StatExporter: 后台自动导出统计快照 */
+    if (!GlobalSetting::UBS_STAT_EXPORT_PATH.empty()) {
+        StatExportConfig exportCfg;
+        exportCfg.export_path = GlobalSetting::UBS_STAT_EXPORT_PATH;
+        exportCfg.interval_sec = GlobalSetting::UBS_STAT_EXPORT_INTERVAL;
+        exportCfg.copies = GlobalSetting::UBS_STAT_EXPORT_COPIES;
+        StatExporter::Instance().Init(exportCfg);
     }
 
     /* last step: set initialized */
@@ -265,6 +269,9 @@ void ubsocket_uninit()
         Statistics::PrintStatsMgr::StopStatsCollection();
     }
 
+    /* StatExporter: 退出前最后一次导出 + 注销回调 */
+    StatExporter::Instance().Finalize();
+
     // 用户需要在程序退出时调用 ubsocket_uninit 保证所有的 socket ref 释放，否则会延迟至 ArraySet 单例析构。在 brpc 场
     // 景下，由于 brpc worker 不会主动 join, worker 可能仍会尝试访问 ArraySet<Socket> 或者 ArraySet<EventPoll>
     TxCqePoller::Instance().Stop();
@@ -289,10 +296,6 @@ void ubsocket_uninit()
     EpollRunnerFactory::GetInstance(EpollRunnerType::SHARE_JFR_RX_RUNNER).Stop();
     EpollRunnerFactory::GetInstance(EpollRunnerType::TRANSPORT_POOL_TX_RUNNER).Stop();
     EpollRunnerFactory::GetInstance(EpollRunnerType::TRANSPORT_POOL_EVENT_RUNNER).Stop();
-
-    /* TX-STAT: 所有 TX 收割线程（ubs_tp_tx / ubs_tx_poller / 等待队列）均已 Stop，
-     * 此时落最后一窗口增量 + 进程累计总量，并关闭统计文件。 */
-    txstat::TxStatReporter::Instance().Finalize();
 
     if (g_zcopy_allocator != nullptr) {
         delete g_zcopy_allocator;

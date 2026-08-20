@@ -17,10 +17,12 @@
 #include <iomanip>
 #include <iostream>
 #include <limits>
+#include <memory>
 #include <mutex>
 #include <string>
 
 #include "cli_message.h"
+#include "common/ubsocket_global_setting.h"
 #include "common/ubsocket_logger.h"
 #include "under_api/umq_api.h"
 
@@ -115,8 +117,6 @@ public:
         TX_PACKET_COUNT,
         RX_BYTE_COUNT,
         TX_BYTE_COUNT,
-        TX_ERROR_PACKET_COUNT,
-        TX_LOST_PACKET_COUNT,
 
         TRACE_STATE_TYPE_MAX
     };
@@ -129,38 +129,32 @@ public:
 
     bool InitStatsMgr()
     {
-        /*
-         * 统计槽为定长内联数组，构造零堆分配（原实现按链路 emplace 16 个 Recorder：
-         * 构造函数与 SocketBase 构造函数各初始化一次，vector 无 reserve 倍增至
-         * capacity 16，每链路 _M_realloc_insert 常驻 1KB + 5 次扩容搬移）。
-         * 方法保留且幂等，兼容既有调用点。
-         */
-        m_stats_enable = true;
+        if (ock::ubs::GlobalSetting::UBS_STAT_ENABLE) {
+            m_recorder_vec.reset(new std::array<Recorder, TRACE_STATE_TYPE_MAX>());
+            for (auto &r : *m_recorder_vec) {
+                r.Reset();
+            }
+            m_stats_enable = true;
+        }
         return true;
     }
 
-    inline static std::atomic<uint64_t> mConnCount{0};
-    inline static std::atomic<uint64_t> mActiveConnCount{0};
-    inline static std::atomic<uint64_t> mReTxCount{0};
-    inline static std::atomic<uint64_t> mRxPacketCount{0};
-    inline static std::atomic<uint64_t> mTxPacketCount{0};
-    inline static std::atomic<uint64_t> mRxByteCount{0};
-    inline static std::atomic<uint64_t> mTxByteCount{0};
-    inline static std::atomic<uint64_t> mTxErrorPacketCount{0};
-    inline static std::atomic<uint64_t> mTxLostPacketCount{0};
+    inline static std::atomic<uint32_t> mConnCount{0};
+    inline static std::atomic<uint32_t> mActiveConnCount{0};
+    inline static std::atomic<uint32_t> mReTxCount{0};
     inline static std::mutex gTpPerfSeqMutex;
 
-    static uint64_t GetConnCount()
+    static uint32_t GetConnCount()
     {
         return mConnCount.load(std::memory_order_relaxed);
     }
 
-    static uint64_t GetActiveConnCount()
+    static uint32_t GetActiveConnCount()
     {
         return mActiveConnCount.load(std::memory_order_relaxed);
     }
 
-    static uint64_t GetReTxCount()
+    static uint32_t GetReTxCount()
     {
         return mReTxCount.load(std::memory_order_relaxed);
     }
@@ -191,25 +185,7 @@ public:
             << "\":" << mActiveConnCount.load() << ",";
         oss << "\""
             << "reTxCount"
-            << "\":" << mReTxCount.load() << ",";
-        oss << "\""
-            << "sendPackets"
-            << "\":" << mTxPacketCount.load() << ",";
-        oss << "\""
-            << "receivePackets"
-            << "\":" << mRxPacketCount.load() << ",";
-        oss << "\""
-            << "sendBytes"
-            << "\":" << mTxByteCount.load() << ",";
-        oss << "\""
-            << "receiveBytes"
-            << "\":" << mRxByteCount.load() << ",";
-        oss << "\""
-            << "errorPackets"
-            << "\":" << mTxErrorPacketCount.load() << ",";
-        oss << "\""
-            << "lostPackets"
-            << "\":" << mTxLostPacketCount.load() << "";
+            << "\":" << mReTxCount.load() << "";
 
         oss << "}"
             << "}";
@@ -220,10 +196,6 @@ public:
     // data plane interface, caller ensure input validation
     ALWAYS_INLINE void UpdateTraceStats(enum trace_stats_type type, uint32_t value)
     {
-        if (!m_stats_enable) {
-            return;
-        }
-
         switch (type) {
             case CONN_COUNT:
                 mConnCount.fetch_add(value, std::memory_order_relaxed);
@@ -234,33 +206,12 @@ public:
                 break;
 
             case RX_PACKET_COUNT:
-                mRxPacketCount.fetch_add(value, std::memory_order_relaxed);
-                m_recorder_vec[type].Update(value);
-                break;
-
             case TX_PACKET_COUNT:
-                mTxPacketCount.fetch_add(value, std::memory_order_relaxed);
-                m_recorder_vec[type].Update(value);
-                break;
-
             case RX_BYTE_COUNT:
-                mRxByteCount.fetch_add(value, std::memory_order_relaxed);
-                m_recorder_vec[type].Update(value);
-                break;
-
             case TX_BYTE_COUNT:
-                mTxByteCount.fetch_add(value, std::memory_order_relaxed);
-                m_recorder_vec[type].Update(value);
-                break;
-
-            case TX_ERROR_PACKET_COUNT:
-                mTxErrorPacketCount.fetch_add(value, std::memory_order_relaxed);
-                m_recorder_vec[type].Update(value);
-                break;
-
-            case TX_LOST_PACKET_COUNT:
-                mTxLostPacketCount.fetch_add(value, std::memory_order_relaxed);
-                m_recorder_vec[type].Update(value);
+                if (m_recorder_vec != nullptr) {
+                    (*m_recorder_vec)[type].Update(value);
+                }
                 break;
 
             default:
@@ -284,12 +235,12 @@ public:
 
     void OutputStats(int fd, std::ostringstream &oss)
     {
-        if (!m_stats_enable) {
+        if (m_recorder_vec == nullptr) {
             return;
         }
 
         for (int i = 0; i < TRACE_STATE_TYPE_MAX; ++i) {
-            m_recorder_vec[i].GetInfo(fd, GetStatsStr(static_cast<enum trace_stats_type>(i)), oss);
+            (*m_recorder_vec)[i].GetInfo(fd, GetStatsStr(static_cast<enum trace_stats_type>(i)), oss);
         }
     }
 
@@ -297,7 +248,7 @@ public:
     {
         const static char *state_type_str[TRACE_STATE_TYPE_MAX] = {
             "totalConnections", "activeConnections", "sendPackets",  "receivePackets",
-            "sendBytes",        "receiveBytes",      "errorPackets", "lostPackets",
+            "sendBytes",        "receiveBytes",
         };
 
         return state_type_str[type];
@@ -305,20 +256,27 @@ public:
 
     void GetSocketCLIData(Statistics::CLISocketData *data)
     {
-        if (!m_stats_enable || data == nullptr) {
+        if (m_recorder_vec == nullptr || data == nullptr) {
+            if (data != nullptr) {
+                data->sendPackets = 0;
+                data->recvPackets = 0;
+                data->sendBytes = 0;
+                data->recvBytes = 0;
+                data->errorPackets = 0;
+                data->lostPackets = 0;
+            }
             return;
         }
-        data->sendPackets = m_recorder_vec[TX_PACKET_COUNT].GetCnt();
-        data->recvPackets = m_recorder_vec[RX_PACKET_COUNT].GetCnt();
-        data->sendBytes = m_recorder_vec[TX_BYTE_COUNT].GetCnt();
-        data->recvBytes = m_recorder_vec[RX_BYTE_COUNT].GetCnt();
-        data->errorPackets = m_recorder_vec[TX_ERROR_PACKET_COUNT].GetCnt();
-        data->lostPackets = m_recorder_vec[TX_LOST_PACKET_COUNT].GetCnt();
+        data->sendPackets = (*m_recorder_vec)[TX_PACKET_COUNT].GetCnt();
+        data->recvPackets = (*m_recorder_vec)[RX_PACKET_COUNT].GetCnt();
+        data->sendBytes = (*m_recorder_vec)[TX_BYTE_COUNT].GetCnt();
+        data->recvBytes = (*m_recorder_vec)[RX_BYTE_COUNT].GetCnt();
+        data->errorPackets = 0;
+        data->lostPackets = 0;
     }
 
 protected:
-    /* 定长内联统计槽：随 Socket 对象一次分配，无独立堆内存，名字打印时查静态表 */
-    std::array<Statistics::Recorder, TRACE_STATE_TYPE_MAX> m_recorder_vec = {};
+    std::unique_ptr<std::array<Statistics::Recorder, TRACE_STATE_TYPE_MAX>> m_recorder_vec;
     bool m_stats_enable = false;
 };
 } // namespace Statistics

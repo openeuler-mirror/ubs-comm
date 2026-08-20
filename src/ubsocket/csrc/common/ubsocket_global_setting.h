@@ -131,6 +131,14 @@ public:
     static uint32_t UBS_PROBE_MS;
     static uint32_t UBS_PROBE_BATCH;
 
+    /* 统计总开关（默认开启, UBS_STAT_ENABLE=off 可关闭, 关闭后 per-socket 计数器不分配内存） */
+    static bool UBS_STAT_ENABLE;
+
+    /* StatExporter: 后台自动导出配置 */
+    static std::string UBS_STAT_EXPORT_PATH;     /* 导出目录路径, 默认 /tmp/ubsocket/statistics */
+    static uint32_t UBS_STAT_EXPORT_INTERVAL;    /* 导出周期 (秒), 默认 10, 范围 1~3600 */
+    static uint32_t UBS_STAT_EXPORT_COPIES;      /* 保留副本数, 默认 3, 范围 1~10 */
+
     /* TX-STAT: 发送侧流控统计探测（默认开启） */
     static bool UBS_TX_STAT_ENABLE;
     static uint32_t UBS_TX_STAT_INTERVAL_MS; /* 采样/落盘间隔，下限 1s */
