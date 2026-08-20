@@ -468,7 +468,7 @@ TEST_F(TestQbufPoolMultiLevel, BatchDynamicCalculation)
  * Block-equal (SPLIT, disable_scale_cap=true): N = 64KB / (4096+65536+2*17*128)
  *   = 65536 / 73984 = 0 -> both SCs have 0 blocks -> escape fallback.
  * Covers: escape alloc, escape free, escape_data_to_head, multi-block EINVAL,
- *         AUTO fallback, buf_size verification, g_total_escape_buf_cnt. */
+ *         AUTO fallback, buf_size verification, g_escape_buf_cnt. */
 TEST_F(TestQbufPoolMultiLevel, EscapeAllocComprehensive)
 {
     const uint64_t tinyPool = 64 * 1024;
@@ -489,9 +489,9 @@ TEST_F(TestQbufPoolMultiLevel, EscapeAllocComprehensive)
     umq_buf_t *found = escape_data_to_head(data);
     EXPECT_NE(found, nullptr);
 
-    /* 3. Escape free -> g_total_escape_buf_cnt returns to 0 */
+    /* 3. Escape free -> g_escape_buf_cnt returns to 0 */
     umq_qbuf_free(&escList);
-    EXPECT_EQ(__atomic_load_n(&g_total_escape_buf_cnt, __ATOMIC_RELAXED), 0u);
+    EXPECT_FALSE(any_escape_buf_exists());
 
     /* 4. Multi-block escape fail (actual_buf_count>1 -> EINVAL) */
     umq_buf_list_t failList;
@@ -1564,7 +1564,7 @@ TEST_F(TestQbufPoolMultiLevel, AllocBranchEscapeDisabledReturnsError)
     /* Then: returns -UMQ_ERR_EINVAL (NOT success, NOT escape) */
     EXPECT_EQ(ret, -UMQ_ERR_EINVAL);
     /* No escape buf was created */
-    EXPECT_EQ(__atomic_load_n(&g_total_escape_buf_cnt, __ATOMIC_RELAXED), 0u);
+    EXPECT_FALSE(any_escape_buf_exists());
 }
 
 /* 9.42 async_expand_global_pool: triggered after fetch, completes within 100ms */

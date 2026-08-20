@@ -163,10 +163,9 @@ uint32_t BlkSizeToSc(uint32_t blk_size, const umq_qbuf_sc_info_t *sc_info, uint3
  *                  slot_without_data_init). Sum tracked by CAS-protected
  *                  g_qbuf_pool.exp_total_mem_pool_size (see
  *                  try_inc_atomic_exp_mem_size / slot_uninit).
- *   3) escape    — buf_data (memalign in umq_qbuf_alloc_escape, sc=0 only —
- *                  umq_qbuf_pool.c:1919 hardcodes sc=0). Per-buf size =
- *                  sc_info[0].blk_size + umq_buf_t_size. Count tracked by
- *                  g_total_escape_buf_cnt.
+ *   3) escape    — buf_data (memalign in umq_qbuf_alloc_escape). Per-buf size =
+ *                  sc_info[sc].blk_size + umq_buf_t_size. Count tracked by
+ *                  g_escape_buf_cnt[sc] (per-size_class).
  *
  * NOT in pool's claim (tool's own bookkeeping, separate from this number):
  *   - g_actions vector buffer / std::string heap chunks (tool's history log)
@@ -177,7 +176,7 @@ uint32_t BlkSizeToSc(uint32_t blk_size, const umq_qbuf_sc_info_t *sc_info, uint3
 struct PoolMemBreakdown {
     uint64_t initial;   /* cfg.total_size (g_buf_addr) */
     uint64_t expansion; /* exp_total_mem_pool_size (CAS-tracked) */
-    uint64_t escape;    /* escape_buf_cnt * (sc0.blk_size + umq_buf_t_size) */
+    uint64_t escape;    /* sum(escape_buf_cnt_by_sc[sc] * (blk_size[sc] + umq_buf_t_size)) */
     uint64_t total;     /* sum of the three */
 };
 static PoolMemBreakdown CalcPoolOsMemClaimed(const umq_qbuf_pool_stats_t &stats)
@@ -190,9 +189,11 @@ static PoolMemBreakdown CalcPoolOsMemClaimed(const umq_qbuf_pool_stats_t &stats)
     /* total_size now includes expansion memory; subtract it to get init-only size. */
     r.expansion = pinfo->config.exp_total_mem_pool_size;
     r.initial = pinfo->total_size - r.expansion;
-    /* escape_alloc硬编码 sc=0 (umq_qbuf_pool.c:1919); each escape buf occupies
-     * blk_size(sc0) + sizeof(umq_buf_t) bytes (umq_qbuf_pool.c:1877). */
-    r.escape = stats.escape_buf_cnt * (uint64_t)(pinfo->sc_info[0].blk_size + pinfo->umq_buf_t_size);
+    /* escape alloc: per-sc buf count * (blk_size[sc] + sizeof(umq_buf_t)). */
+    r.escape = 0;
+    for (uint32_t sc = 0; sc < pinfo->sc_count && sc < UMQ_SIZE_CLASS_MAX; sc++) {
+        r.escape += stats.escape_buf_cnt_by_sc[sc] * (uint64_t)(pinfo->sc_info[sc].blk_size + pinfo->umq_buf_t_size);
+    }
     r.total = r.initial + r.expansion + r.escape;
     return r;
 }
@@ -1294,9 +1295,20 @@ int DoInfo(const std::vector<std::string> &args)
     printf("  expansion: %lu bytes (sum of slot.total_buf_size, CAS-tracked)\n",
            (unsigned long)mem.expansion);
     if (pinfo != nullptr) {
-        printf("  escape:    %lu bytes (%lu bufs * (sc0.blk_size %u + umq_buf_t_size %u) = %u)\n",
-               (unsigned long)mem.escape, (unsigned long)stats.escape_buf_cnt, pinfo->sc_info[0].blk_size,
-               pinfo->umq_buf_t_size, pinfo->sc_info[0].blk_size + pinfo->umq_buf_t_size);
+        uint64_t escape_cnt_total = 0;
+        for (uint32_t sc = 0; sc < pinfo->sc_count && sc < UMQ_SIZE_CLASS_MAX; sc++) {
+            escape_cnt_total += stats.escape_buf_cnt_by_sc[sc];
+        }
+        printf("  escape:    %lu bytes (%lu bufs, per-sc breakdown:\n",
+               (unsigned long)mem.escape, (unsigned long)escape_cnt_total);
+        for (uint32_t sc = 0; sc < pinfo->sc_count && sc < UMQ_SIZE_CLASS_MAX; sc++) {
+            if (stats.escape_buf_cnt_by_sc[sc] > 0) {
+                printf("             sc%u: %lu bufs * (blk_size %u + umq_buf_t_size %u)\n", sc,
+                       (unsigned long)stats.escape_buf_cnt_by_sc[sc], pinfo->sc_info[sc].blk_size,
+                       pinfo->umq_buf_t_size);
+            }
+        }
+        printf("  )\n");
     }
     return 0;
 }
