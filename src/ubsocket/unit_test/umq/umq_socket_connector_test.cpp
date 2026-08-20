@@ -737,7 +737,7 @@ TEST_F(UmqConnectorOpsTest, Negotiate_RecvFail_ReturnsUbsError)
 
     errno = 0;
     ock::ubs::Result ret = connector_.Negotiate(TEST_NEW_FD, sock);
-    EXPECT_EQ(ret, UBS_ERROR | UBS_DEGRADABLE_MASK);
+    EXPECT_EQ(ret, UBS_ERROR);
 
     GlobalMockObject::verify();
 }
