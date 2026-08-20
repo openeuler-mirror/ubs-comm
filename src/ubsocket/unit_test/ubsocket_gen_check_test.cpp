@@ -12,6 +12,7 @@
  */
 #include <gtest/gtest.h>
 
+#include <cstddef>
 #include <cstdint>
 #include <cstring>
 
@@ -61,6 +62,17 @@ TEST_F(GenCheckTest, GenHeadroomFlagDoesNotCollideWithExistingFlags)
 /* ================================================================== */
 /* design §4.2: NegotiateReq carries rpc_timeout_ms                   */
 /* ================================================================== */
+
+/* 建链快路径：能力位必须是 NegotiateReq 的尾部追加字段——线缆前后兼容
+ *（RecvLengthPrefixed 对短 body 零填充、长 body 丢弃）的结构性前提。 */
+TEST_F(GenCheckTest, NegotiateReqCapFlagsAreTrailingAppendOnly)
+{
+    umq::NegotiateReq req{};
+    EXPECT_EQ(offsetof(umq::NegotiateReq, cap_flags) + sizeof(req.cap_flags) + sizeof(req.cap_rsv),
+              sizeof(umq::NegotiateReq));
+    EXPECT_EQ(umq::NEGO_CAP_EARLY_ACK & umq::NEGO_CAP_DEGRADE_CONSENT, 0); // 位不重叠
+    EXPECT_EQ(req.cap_flags, 0); // 默认值必须为 0：不声明能力
+}
 
 TEST_F(GenCheckTest, NegotiateReqHasRpcTimeoutMsField)
 {

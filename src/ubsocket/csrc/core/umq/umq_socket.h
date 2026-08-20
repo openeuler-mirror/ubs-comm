@@ -208,6 +208,11 @@ public:
     Result ProcessEpollEvent(struct epoll_event &event) override;
     int GetTxFd() override;
     void SetAddedEpollFd(EventPoll *fd, const epoll_data_t &data = {}) override;
+/* ↑ RX/EPOLL_ADD 交接竞态兜底（RX_RESCUE）实现于此 override：EPOLL_ADD 时发现 RX 队列已有
+ * 早到数据则补发通知。交叉 ack（UBSOCKET_EARLY_ACK）令客户端提前 ~1 RTT ESTABLISHED，
+ * 首包可能早于服务端把 fd 交付数据面——强依赖该兜底。下方为存在性标记：把建链快路径
+ * cherry-pick 到无此兜底的分支时，umq_socket_acceptor.cpp 的 #error 会在编译期拦截。 */
+#define UBS_HAS_RX_EPOLL_ADD_RESCUE 1
 
     Result UpdateRxQueueAvailNum();
     Result CreateLocalUmq(const umq_eid_t *conn_eid, umq_used_ports_t &used_ports, umq_topo_type_t &topo_type);
@@ -346,6 +351,12 @@ struct CpMsg {
     uint8_t queue_bind_info[UMQ_BIND_INFO_SIZE_MAX];
 };
 
+/* NegotiateReq.cap_flags / NegotiateRsp.reserved[0] 建链能力位：
+ * NEGO_CAP_EARLY_ACK       交叉 ack 轮 —— 服务端先发本端结果再收对端 ack（应答不含回声）
+ * NEGO_CAP_DEGRADE_CONSENT 仅 rsp 使用 —— 服务端 UBS_ENABLE_DEGRADE=true（替代回声中的降级共识） */
+constexpr uint8_t NEGO_CAP_EARLY_ACK = 0x1;
+constexpr uint8_t NEGO_CAP_DEGRADE_CONSENT = 0x2;
+
 struct NegotiateReq {
     ub_trans_mode trans_mode = RM_TP;
     uint8_t is_bonding = 0;
@@ -353,6 +364,10 @@ struct NegotiateReq {
     uint8_t schedule_policy = static_cast<uint8_t>(dev_schedule_policy::ROUND_ROBIN);
     umq_eid_t local_eid = {};
     uint32_t rpc_timeout_ms = 0; /* design §4.2: client RPC timeout for receiver ctx deadline; 0 = not set */
+    /* 建链能力位（NEGO_CAP_*）。新增尾部字段的前后兼容由 RecvLengthPrefixed 保证：
+     * 老服务端对超长 body 静默丢弃多余字节；新服务端对老客户端的短 body 零填充。 */
+    uint8_t cap_flags = 0;
+    uint8_t cap_rsv[3] = {0};
 };
 
 struct NegotiateRsp {
@@ -360,7 +375,7 @@ struct NegotiateRsp {
     int32_t aff_sock_id = 0;
     ub_trans_mode peer_trans_mode = RM_TP;
     uint8_t is_bonding = 0;
-    uint8_t reserved[2] = {0};
+    uint8_t reserved[2] = {0}; /* [0]: 服务端能力位 NEGO_CAP_*（老服务端恒为 0） */
     uint32_t socket_id_count = 0;
     uint32_t socket_ids[NEGOTIATE_SOCKET_ID_MAX_NUM] = {0};
     umq_eid_t local_eid = {};
@@ -396,6 +411,8 @@ struct OtherRouteMessage {
 // BuildNegotiateReqBuffer total wire size: magic(8) + version(4) + body_len(4) + NegotiateReq
 constexpr uint32_t NEGOTIATE_REQ_WIRE_SIZE =
     sizeof(uint64_t) + sizeof(uint32_t) + sizeof(uint32_t) + sizeof(NegotiateReq);
+static_assert(NEGOTIATE_REQ_WIRE_SIZE <= NEGOTIATE_REQ_BUFFER_SIZE,
+              "NegotiateReq grew beyond NEGOTIATE_REQ_BUFFER_SIZE");
 
 #ifndef EID_FMT
 #define EID_FMT "%2.2x%2.2x:%2.2x%2.2x:%2.2x%2.2x:%2.2x%2.2x:%2.2x%2.2x:%2.2x%2.2x:%2.2x%2.2x:%2.2x%2.2x"

@@ -372,6 +372,75 @@ TEST_F(UmqConnectorOpsTest, BuildNegotiateReq_ShareJfrEnabled_SetsEnableShareJfr
     GlobalMockObject::verify();
 }
 
+// ==================== 建链快路径：能力位与降级共识合成 ====================
+
+TEST_F(UmqConnectorOpsTest, BuildNegotiateReq_EarlyAckEnabled_SetsCapFlag)
+{
+    GlobalSetting::UBS_EARLY_ACK = true;
+    UmqSocketPtr umqSocket = MakeRef<UmqSocket>(TEST_FD);
+    NegotiateReq req{};
+    EXPECT_EQ(connector_.BuildNegotiateReq(&req, umqSocket), static_cast<ock::ubs::Result>(UBS_OK));
+    EXPECT_EQ(req.cap_flags, NEGO_CAP_EARLY_ACK);
+    GlobalMockObject::verify();
+}
+
+TEST_F(UmqConnectorOpsTest, BuildNegotiateReq_EarlyAckDisabled_ClearsCapFlag)
+{
+    GlobalSetting::UBS_EARLY_ACK = false;
+    UmqSocketPtr umqSocket = MakeRef<UmqSocket>(TEST_FD);
+    NegotiateReq req{};
+    EXPECT_EQ(connector_.BuildNegotiateReq(&req, umqSocket), static_cast<ock::ubs::Result>(UBS_OK));
+    EXPECT_EQ(req.cap_flags, 0);
+    GlobalSetting::UBS_EARLY_ACK = true;
+    GlobalMockObject::verify();
+}
+
+/* 交叉 ack 的降级共识合成必须与经典回声(echo)逐组合等价：
+ * 经典：服务端发出前执行 if (IsDegradable(客户端ack) && 服务端允许降级) 应答 |= DEGRADABLE，
+ *       客户端 degradable_ = IsDegradable(应答)；
+ * 交叉：应答为服务端原始结果（无回声），客户端 ClientDegradableVerdict 本地合成。
+ * 对 服务端结果可降级 × 客户端结果可降级 × 服务端允许降级 全 8 组合断言两路一致。
+ * 注：srvDeg=1 且 consent=0 的线上组合实际不可达（服务端发出前会剥掉自身掩码），
+ * 此处仍纳入枚举——公式对该组合同样等价，覆盖更严。 */
+TEST_F(UmqConnectorPureLogicTest, ClientDegradableVerdict_EquivalentToClassicEchoAcrossAllCombos)
+{
+    for (int srvDeg = 0; srvDeg <= 1; ++srvDeg) {
+        for (int cliDeg = 0; cliDeg <= 1; ++cliDeg) {
+            for (int srvConsent = 0; srvConsent <= 1; ++srvConsent) {
+                const ock::ubs::Result server_own = srvDeg != 0 ?
+                    static_cast<ock::ubs::Result>(UBS_ERROR | UBS_DEGRADABLE_MASK) :
+                    static_cast<ock::ubs::Result>(UBS_OK);
+                const ock::ubs::Result client_own = cliDeg != 0 ?
+                    static_cast<ock::ubs::Result>(UBS_ERROR | UBS_DEGRADABLE_MASK) :
+                    static_cast<ock::ubs::Result>(UBS_OK);
+
+                // 经典路径：回声
+                ock::ubs::Result classic_reply = server_own;
+                if (IsDegradable(client_own) && (srvConsent != 0)) {
+                    classic_reply |= UBS_DEGRADABLE_MASK;
+                }
+                const bool classic = IsDegradable(classic_reply);
+
+                // 交叉路径：无回声 + 本地合成（consent 位 = 服务端允许降级）
+                const bool crossed = UmqConnectorOps::ClientDegradableVerdict(server_own, client_own, true,
+                                                                              srvConsent != 0);
+                EXPECT_EQ(classic, crossed)
+                    << "srvDeg=" << srvDeg << " cliDeg=" << cliDeg << " consent=" << srvConsent;
+            }
+        }
+    }
+}
+
+TEST_F(UmqConnectorPureLogicTest, ClientDegradableVerdict_OldServerBitsZero_MatchesClassic)
+{
+    // 老服务端：能力位全 0（early=false, consent=false）——公式退化为经典 IsDegradable(peer_ret)
+    const ock::ubs::Result reply_deg = static_cast<ock::ubs::Result>(UBS_ERROR | UBS_DEGRADABLE_MASK);
+    const ock::ubs::Result reply_ok = static_cast<ock::ubs::Result>(UBS_OK);
+    const ock::ubs::Result own_deg = static_cast<ock::ubs::Result>(UBS_ERROR | UBS_DEGRADABLE_MASK);
+    EXPECT_TRUE(UmqConnectorOps::ClientDegradableVerdict(reply_deg, own_deg, false, false));
+    EXPECT_FALSE(UmqConnectorOps::ClientDegradableVerdict(reply_ok, own_deg, false, false));
+}
+
 // ==================== PrepareConnect - UB_SOCK_OPT mode ====================
 
 TEST_F(UmqConnectorOpsTest, PrepareConnect_HandshakeOpt_SetsockoptSuccess_ConnectSuccess)

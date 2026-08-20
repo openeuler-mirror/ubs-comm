@@ -220,8 +220,13 @@ Result UmqConnectorOps::CreateSocketResources(const SocketPtr &sock)
 
                 umq_used_ports_t used_ports = {.port = used_port_vector.data(),
                                                .num = static_cast<uint8_t>(used_port_vector.size())};
+                const bool umq_precreated = precreate_done_;
+                precreate_done_ = false; // 一次性消费：重试轮（DoUbConnectRetry）走全新创建
                 if (ack_ret == UBS_OK) {
-                    ack_ret = DoUbConnect(umq_socket, used_ports);
+                    ack_ret = DoUbConnect(umq_socket, used_ports, umq_precreated);
+                } else if (umq_precreated) {
+                    // 前置检查失败：预建资源不进入后续流程，销毁以保持经典路径语义
+                    umq_socket->DestroyLocalUmq();
                 }
                 if (ack_ret != UBS_OK) {
                     UBS_VLOG_ERR("Failed to finish ub bind in connect, Peer eid:" EID_FMT ", Peer IP:%s, fd: %d\n",
@@ -241,8 +246,10 @@ Result UmqConnectorOps::CreateSocketResources(const SocketPtr &sock)
                     return UBS_TCP_EXCHANGE;
                 }
 
-                // 如果服务端支持降级则客户端需要配合
-                degradable_ = IsDegradable(peer_ret);
+                // 如果服务端支持降级则客户端需要配合。
+                // 交叉 ack 下服务端应答不含回声(echo)，由本端合成等价共识
+                //（ClientDegradableVerdict，8 组合等价性见单元测试）。
+                degradable_ = ClientDegradableVerdict(peer_ret, ack_ret, peer_early_ack_, peer_degrade_consent_);
                 if (IsOk(ack_ret) && IsOk(peer_ret)) {
                     retry_state_ = UBHandshakeState::kOK;
                 } else if ((IsRetryable(ack_ret) || IsRetryable(peer_ret)) &&
@@ -332,6 +339,8 @@ Result UmqConnectorOps::BuildNegotiateReq(NegotiateReq *req, const UmqSocketPtr 
     req->schedule_policy = static_cast<uint8_t>(schedulePolicy);
     req->local_eid = localEid;
     req->rpc_timeout_ms = umq_socket->GetLocalRpcTimeoutMs(); /* design §4.2 */
+    /* 交叉 ack 能力声明（服务端在 NegotiateRsp.reserved[0] 确认；老服务端丢弃该尾部字段） */
+    req->cap_flags = GlobalSetting::UBS_EARLY_ACK ? NEGO_CAP_EARLY_ACK : 0;
     return UBS_OK;
 }
 
@@ -389,12 +398,17 @@ Result UmqConnectorOps::ConnectNegotiate(const UmqSocketPtr &umq_socket)
     }
     // TFO模式: SYN包携带send_buf内容(见ConnectViaTfo，需同步改造)
 
+    // 重叠优化：等待协商应答的 RTT 期间预建本地 umq（客户端建链最重的本地步骤）。
+    // 应答到达后校验协商结果是否与预建假设一致（见下方 SetTransMode 之后）。
+    TryPrecreateLocalUmq(umq_socket);
+
     // 接收negotiated_version(4B) — 独立于Rsp body
     uint32_t negotiated_version = 0;
     if (SocketConnHelper::RecvSocketData(raw_fd_, &negotiated_version, sizeof(negotiated_version),
                                          CONTROL_PLANE_TIMEOUT_MS) != sizeof(negotiated_version)) {
         UBS_VLOG_ERR("Failed to receive negotiated version in connect, Peer IP:%s, fd: %d\n",
                      umq_conn_info_.peer_ip, raw_fd_);
+        DiscardPrecreatedUmq(umq_socket);
         return UBS_ERROR;
     }
 
@@ -404,6 +418,7 @@ Result UmqConnectorOps::ConnectNegotiate(const UmqSocketPtr &umq_socket)
         UBS_SLOG_WARN("Version major mismatch: negotiated="
                       << UBSVersion(negotiated_version) << " local=" << UBS_PROTOCOL_VERSION << " fd=" << raw_fd_
                       << " Peer IP:" << umq_conn_info_.peer_ip << " fallback to TCP");
+        DiscardPrecreatedUmq(umq_socket);
         return UBS_TCP_EXCHANGE;
     }
 
@@ -420,17 +435,29 @@ Result UmqConnectorOps::ConnectNegotiate(const UmqSocketPtr &umq_socket)
     if (SocketConnHelper::RecvLengthPrefixed(raw_fd_, &rsp, sizeof(rsp), CONTROL_PLANE_TIMEOUT_MS) < 0) {
         UBS_VLOG_ERR("Failed to receive negotiate response in connect,Peer IP:%s, fd: %d\n",
                      umq_conn_info_.peer_ip, raw_fd_);
+        DiscardPrecreatedUmq(umq_socket);
         return UBS_ERROR;
     }
     if (rsp.ret_code != 0) {
         UBS_VLOG_ERR("Failed to negotiate in connect, peer ret %d, Peer IP:%s, fd: %d\n", rsp.ret_code,
                      umq_conn_info_.peer_ip, raw_fd_);
+        DiscardPrecreatedUmq(umq_socket);
         return UBS_ERROR;
     }
 
     // UB 传输模式优先级协商，值越小优先级越高。例如当服务端为 RM_TP 而客户端是 RC_TP 会协商至 RC_TP.
     ub_trans_mode local_trans_mode = UmqSetting::UMQ_UB_TRANS_MODE;
     umq_socket->SetTransMode(std::min(rsp.peer_trans_mode, local_trans_mode));
+
+    // 服务端能力位（老服务端 reserved 恒 0 ⇒ 两标志均 false，自动回退经典 ack 轮）
+    peer_early_ack_ = GlobalSetting::UBS_EARLY_ACK && ((rsp.reserved[0] & NEGO_CAP_EARLY_ACK) != 0);
+    peer_degrade_consent_ = (rsp.reserved[0] & NEGO_CAP_DEGRADE_CONSENT) != 0;
+
+    // 预建假设校验：协商降到了对端更高优先级的传输模式 ⇒ 预建 umq 形态不符，
+    // 丢弃并回退经典路径（DoUbConnect 将按协商后的模式重新创建）。
+    if (precreate_done_ && umq_socket->GetTransMode() != UmqSetting::UMQ_UB_TRANS_MODE) {
+        DiscardPrecreatedUmq(umq_socket);
+    }
 
     const dev_schedule_policy schedule_policy = UmqSetting::UMQ_DEV_SCHEDULE_POLICY;
     if (schedule_policy == dev_schedule_policy::CPU_AFFINITY ||
@@ -455,6 +482,7 @@ Result UmqConnectorOps::ConnectNegotiate(const UmqSocketPtr &umq_socket)
     peer_socket_id_ = rsp.aff_sock_id;
     if (UNLIKELY(rsp.socket_id_count == 0 || (rsp.socket_id_count > NEGOTIATE_SOCKET_ID_MAX_NUM))) {
         UBS_VLOG_ERR("Invalid peer socket count, fd: %d\n", raw_fd_);
+        DiscardPrecreatedUmq(umq_socket);
         return UBS_ERROR;
     }
     peer_all_socket_ids_.reserve(rsp.socket_id_count);
@@ -474,7 +502,7 @@ Result UmqConnectorOps::ConnectNegotiate(const UmqSocketPtr &umq_socket)
     return UBS_OK;
 }
 
-Result UmqConnectorOps::DoUbConnect(const UmqSocketPtr &umq_socket, umq_used_ports_t &used_ports)
+Result UmqConnectorOps::DoUbConnect(const UmqSocketPtr &umq_socket, umq_used_ports_t &used_ports, bool umq_precreated)
 {
     CpMsg local_cp_msg;
     CpMsg remote_cp_msg;
@@ -486,7 +514,12 @@ Result UmqConnectorOps::DoUbConnect(const UmqSocketPtr &umq_socket, umq_used_por
     const umq_eid_t eid = GlobalSetting::LINK_SELECTION_POLICY == LinkSelectionPolicy::BONDING_ROUTE ?
                               umq_conn_info_.conn_eid :
                               UmqSetting::UMQ_LOCAL_EID;
-    ret = umq_socket->CreateLocalUmq(&eid, used_ports, topo_type_);
+    if (umq_precreated) {
+        // 预建路径：CreateLocalUmq 已在协商等待期以相同参数完成（见 TryPrecreateLocalUmq）
+        ret = UBS_OK;
+    } else {
+        ret = umq_socket->CreateLocalUmq(&eid, used_ports, topo_type_);
+    }
 
     if (ret != UBS_OK || SocketBase::GenerateSocketCommOps(socket) != UBS_OK) {
         UBS_VLOG_ERR("Failed to create umq,Peer eid:" EID_FMT ",Peer IP:%s, fd: %d\n",
@@ -628,7 +661,8 @@ Result UmqConnectorOps::DoUbConnectRetry(SocketPtr socket_ptr, Result &ack_ret, 
     std::vector<umq_port_id_t> used_port_vector = UmqBackend::GetUsedPorts();
     umq_used_ports_t used_ports = {.port = used_port_vector.data(),
                                    .num = static_cast<uint8_t>(used_port_vector.size())};
-    ack_ret = DoUbConnect(umq_socket, used_ports);
+    // 重试轮总是全新创建（预建仅供首轮 kSTART 消费），显式传 false，勿依赖默认参
+    ack_ret = DoUbConnect(umq_socket, used_ports, false);
     if (!IsOk(ack_ret)) {
         UBS_VLOG_ERR("Failed to finish ub bind in retry connect, Peer eid:" EID_FMT ", Peer IP:%s, fd: %d\n",
                      EID_ARGS(umq_conn_info_.peer_eid), umq_conn_info_.peer_ip, raw_fd_);
@@ -677,6 +711,51 @@ uint32_t UmqConnectorOps::GetTargetChipId(const std::vector<uint32_t> &socket_id
     }
 
     return chip_id_list[index];
+}
+
+void UmqConnectorOps::TryPrecreateLocalUmq(const UmqSocketPtr &umq_socket)
+{
+    /* 重叠优化：在等待协商应答的 RTT 内预建本地 umq（CreateLocalUmq 是客户端建链
+     * 最重的本地步骤）。仅当协商结果不可能改变本地资源形态时才预建：
+     *  - BONDING_ROUTE 需要选路结果决定 eid，不预建（首轮 conn_eid 虽等于本端 EID，
+     *    但保持该路径与现状完全一致）；
+     *  - 传输模式按 min(对端, 本端) 协商。预建假设协商结果 == 本端模式；若对端为更高
+     *    优先级（更小枚举值）导致降模式，应答处理处会丢弃预建并回退经典路径。
+     * 预建失败不缓存错误：销毁半程资源后回退经典路径，由 DoUbConnect 重新创建，
+     * 保持原有的错误码与重试语义。 */
+    if (!GlobalSetting::UBS_CONNECT_PRECREATE ||
+        GlobalSetting::LINK_SELECTION_POLICY == LinkSelectionPolicy::BONDING_ROUTE) {
+        return;
+    }
+    if (GlobalSetting::LINK_SELECTION_POLICY != LinkSelectionPolicy::RAW_DEVICE) {
+        // 与 ConnectNegotiate 中的赋值等价提前；RAW_DEVICE 保持成员默认值（与现状一致）
+        topo_type_ = UmqBackend::GetTopoType();
+    }
+    // 预建假设：协商结果为本端模式（UmqSocket 成员默认值是 RM_TP，须显式覆盖）。
+    // 不变量说明：从此处到 ConnectNegotiate 收到应答后重新 SetTransMode(min(对端,本端))
+    // 之间，socket 的 trans mode 暂为未经协商的假设值；建链在单线程内串行执行，
+    // 该窗口无并发观察者。若协商结果不同，预建 umq 会被丢弃（见应答处理处）。
+    umq_socket->SetTransMode(UmqSetting::UMQ_UB_TRANS_MODE);
+
+    std::vector<umq_port_id_t> used_port_vector = UmqBackend::GetUsedPorts();
+    umq_used_ports_t used_ports = {.port = used_port_vector.data(),
+                                   .num = static_cast<uint8_t>(used_port_vector.size())};
+    // 首轮尝试 conn_eid == 本端 EID（见 ConnectNegotiate 对 umq_conn_info_ 的赋值）
+    const umq_eid_t eid = UmqSetting::UMQ_LOCAL_EID;
+    if (umq_socket->CreateLocalUmq(&eid, used_ports, topo_type_) == UBS_OK) {
+        precreate_done_ = true;
+    } else {
+        // 半程失败兜底：确保后续经典路径 CreateLocalUmq 不会命中"重复创建"防御
+        umq_socket->DestroyLocalUmq();
+    }
+}
+
+void UmqConnectorOps::DiscardPrecreatedUmq(const UmqSocketPtr &umq_socket)
+{
+    if (precreate_done_) {
+        umq_socket->DestroyLocalUmq();
+        precreate_done_ = false;
+    }
 }
 
 Result UmqConnectorOps::CheckRouteDevAddForConnect(const umq_eid_t &conn_eid, const UmqSocketPtr &umq_socket)

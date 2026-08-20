@@ -41,14 +41,25 @@ public:
     };
     UmqConnInfo umq_conn_info_;
 
+    /* 交叉 ack（NEGO_CAP_EARLY_ACK）下客户端的降级共识合成。
+     * 经典路径由服务端把 "客户端可降级失败 && 服务端允许降级" 回声(echo)进应答；
+     * 交叉路径应答不含回声，客户端用协商轮下发的 consent 位本地合成同一结果。
+     * 两者对全部组合逐一等价（见 umq_socket_connector_test.cpp 的 8 组合等价性测试）。 */
+    static bool ClientDegradableVerdict(Result peer_ret, Result ack_ret, bool peer_early_ack, bool peer_degrade_consent)
+    {
+        return IsDegradable(peer_ret) || (peer_early_ack && peer_degrade_consent && IsDegradable(ack_ret));
+    }
+
 private:
     // ======================== 建链辅助方法 ========================
     Result BuildNegotiateReq(NegotiateReq *req, const UmqSocketPtr &umq_socket);
     Result BuildNegotiateReqBuffer(uint8_t *buf, const UmqSocketPtr &umq_socket, int &buf_len);
     Result ConnectNegotiate(const UmqSocketPtr &umq_socket);
-    Result DoUbConnect(const UmqSocketPtr &umq_socket, umq_used_ports_t &used_ports);
+    Result DoUbConnect(const UmqSocketPtr &umq_socket, umq_used_ports_t &used_ports, bool umq_precreated = false);
     Result DoUbConnectRetry(SocketPtr socketPtr, Result &ack_ret, Result &peer_ret);
     Result CheckRouteDevAddForConnect(const umq_eid_t &conn_eid, const UmqSocketPtr &umq_socket);
+    void TryPrecreateLocalUmq(const UmqSocketPtr &umq_socket);
+    void DiscardPrecreatedUmq(const UmqSocketPtr &umq_socket);
 
     uint32_t GetTargetChipId(const std::vector<uint32_t> &socket_ids, const std::vector<uint32_t> &chip_id_list,
                              int processSocketId);
@@ -63,6 +74,11 @@ private:
     umq_topo_type_t topo_type_ = UMQ_TOPO_TYPE_FULLMESH_1D;
     // retry & degrade
     bool degradable_ = false;
+    // 协商等待期预建本地 umq（见 TryPrecreateLocalUmq；仅首轮 kSTART 消费）
+    bool precreate_done_ = false;
+    // 交叉 ack 能力（协商轮从 NegotiateRsp.reserved[0] 解析）
+    bool peer_early_ack_ = false;
+    bool peer_degrade_consent_ = false;
     OtherRouteMessage other_route_message_;
     UBHandshakeState retry_state_ = UBHandshakeState::kSTART;
 };

@@ -75,6 +75,8 @@ private:
 
     // degrade & retry
     bool degradable_ = false;
+    // 交叉 ack 能力（AcceptNegotiate 从 NegotiateReq.cap_flags 解析；仅 kSTART 轮使用）
+    bool peer_early_ack_ = false;
     OtherRouteMessage other_route_message_;
     UBHandshakeState retry_state_ = UBHandshakeState::kSTART;
 };

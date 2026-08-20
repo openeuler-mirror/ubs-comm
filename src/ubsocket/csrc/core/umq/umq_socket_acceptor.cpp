@@ -60,6 +60,12 @@ Result UmqAcceptorOps::CheckRouteDevAddForAccept(const umq_eid_t &conn_eid, cons
     return UBS_OK;
 }
 
+/* 交叉 ack 依赖 RX/EPOLL_ADD 交接兜底（RX_RESCUE，UmqSocket::SetAddedEpollFd）：
+ * 缺失该修复的分支上启用交叉 ack 会出现静默丢包窗口，用存在性宏在编译期拦截。 */
+#ifndef UBS_HAS_RX_EPOLL_ADD_RESCUE
+#error "crossed ack (UBSOCKET_EARLY_ACK) requires the RX/EPOLL_ADD rescue (RX_RESCUE)"
+#endif
+
 Result UmqAcceptorOps::CreateSocketResources(SocketPtr socketPtr)
 {
     /**
@@ -105,21 +111,45 @@ Result UmqAcceptorOps::CreateSocketResources(SocketPtr socketPtr)
                                  EID_ARGS(umq_conn_info_.peer_eid), umq_conn_info_.peer_ip, fd);
                 }
 
-                if (SocketConnHelper::RecvSocketData(fd, &peerRet, sizeof(peerRet), CONTROL_PLANE_TIMEOUT_MS) !=
-                    sizeof(peerRet)) {
-                    UBS_VLOG_ERR("Failed to receive peer ack ret, Peer eid:" EID_FMT ",Peer IP:%s, fd: %d\n",
-                                 EID_ARGS(umq_conn_info_.peer_eid), umq_conn_info_.peer_ip, fd);
-                    return UBS_TCP_EXCHANGE;
-                }
+                if (peer_early_ack_) {
+                    /* 交叉 ack：先发本端结果、再收对端 ack —— 两条消息在链路上交叉（与
+                     * CpMsg 轮同型），客户端在本地 bind 期间即可收到应答，关键路径上省去
+                     * 一个 RTT 等待；本端 executor 线程的 ack 等待也相应缩短。
+                     * 应答不含回声(echo)：降级共识已在协商轮以 NEGO_CAP_DEGRADE_CONSENT
+                     * 下发，客户端自行合成；收到 peerRet 后仍按原逻辑并入 ackRet，本端
+                     * 状态机语义与经典路径完全一致。 */
+                    if (SocketConnHelper::SendSocketData(fd, &ackRet, sizeof(ackRet), CONTROL_PLANE_TIMEOUT_MS) !=
+                        sizeof(ackRet)) {
+                        UBS_VLOG_ERR("Failed to send ack ret, Peer eid:" EID_FMT ",Peer IP:%s, fd: %d\n",
+                                     EID_ARGS(umq_conn_info_.peer_eid), umq_conn_info_.peer_ip, fd);
+                        return UBS_TCP_EXCHANGE;
+                    }
+                    if (SocketConnHelper::RecvSocketData(fd, &peerRet, sizeof(peerRet), CONTROL_PLANE_TIMEOUT_MS) !=
+                        sizeof(peerRet)) {
+                        UBS_VLOG_ERR("Failed to receive peer ack ret, Peer eid:" EID_FMT ",Peer IP:%s, fd: %d\n",
+                                     EID_ARGS(umq_conn_info_.peer_eid), umq_conn_info_.peer_ip, fd);
+                        return UBS_TCP_EXCHANGE;
+                    }
+                    if (IsDegradable(peerRet) && GlobalSetting::UBS_ENABLE_DEGRADE) {
+                        ackRet |= UBS_DEGRADABLE_MASK; // 仅影响本端 degradable_/状态机，与经典路径等价
+                    }
+                } else {
+                    if (SocketConnHelper::RecvSocketData(fd, &peerRet, sizeof(peerRet), CONTROL_PLANE_TIMEOUT_MS) !=
+                        sizeof(peerRet)) {
+                        UBS_VLOG_ERR("Failed to receive peer ack ret, Peer eid:" EID_FMT ",Peer IP:%s, fd: %d\n",
+                                     EID_ARGS(umq_conn_info_.peer_eid), umq_conn_info_.peer_ip, fd);
+                        return UBS_TCP_EXCHANGE;
+                    }
 
-                if (IsDegradable(peerRet) && GlobalSetting::UBS_ENABLE_DEGRADE) {
-                    ackRet |= UBS_DEGRADABLE_MASK;
-                }
-                if (SocketConnHelper::SendSocketData(fd, &ackRet, sizeof(ackRet), CONTROL_PLANE_TIMEOUT_MS) !=
-                    sizeof(ackRet)) {
-                    UBS_VLOG_ERR("Failed to send ack ret, Peer eid:" EID_FMT ",Peer IP:%s, fd: %d\n",
-                                 EID_ARGS(umq_conn_info_.peer_eid), umq_conn_info_.peer_ip, fd);
-                    return UBS_TCP_EXCHANGE;
+                    if (IsDegradable(peerRet) && GlobalSetting::UBS_ENABLE_DEGRADE) {
+                        ackRet |= UBS_DEGRADABLE_MASK;
+                    }
+                    if (SocketConnHelper::SendSocketData(fd, &ackRet, sizeof(ackRet), CONTROL_PLANE_TIMEOUT_MS) !=
+                        sizeof(ackRet)) {
+                        UBS_VLOG_ERR("Failed to send ack ret, Peer eid:" EID_FMT ",Peer IP:%s, fd: %d\n",
+                                     EID_ARGS(umq_conn_info_.peer_eid), umq_conn_info_.peer_ip, fd);
+                        return UBS_TCP_EXCHANGE;
+                    }
                 }
 
                 // 服务端判断是否可降级
@@ -486,6 +516,15 @@ Result UmqAcceptorOps::AcceptNegotiate(SocketPtr socketPtr)
     // 本端、对端必须同时启用/关闭 bonding，否则建链失败
     rsp.ret_code = (UmqSetting::UMQ_IS_BONDING == (req.is_bonding != 0)) ? 0 : -1;
     rsp.local_eid = UmqSetting::UMQ_LOCAL_EID;
+    // 交叉 ack 能力协商：客户端声明支持时本端确认，并附带降级共识位
+    //（老客户端的短 body 由 RecvLengthPrefixed 零填充 ⇒ cap_flags 恒 0，走经典路径）
+    peer_early_ack_ = GlobalSetting::UBS_EARLY_ACK && ((req.cap_flags & NEGO_CAP_EARLY_ACK) != 0);
+    if (peer_early_ack_) {
+        rsp.reserved[0] |= NEGO_CAP_EARLY_ACK;
+        if (GlobalSetting::UBS_ENABLE_DEGRADE) {
+            rsp.reserved[0] |= NEGO_CAP_DEGRADE_CONSENT;
+        }
+    }
     if (UNLIKELY(rsp.ret_code != 0)) {
         UBS_VLOG_ERR("client bonding mode is not equal to server bonding mode, client:%d, server:%d\n", req.is_bonding,
                      UmqSetting::UMQ_IS_BONDING);
