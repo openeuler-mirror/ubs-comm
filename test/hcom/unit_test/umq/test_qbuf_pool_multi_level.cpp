@@ -189,9 +189,6 @@ volatile bool g_tls_dtors_running = false;
  * the test scenarios: option==NULL → AUTO → NORMAL, fallback to ESCAPE. */
 extern "C" int umq_qbuf_alloc(uint32_t request_size, uint32_t num, umq_alloc_option_t *option, umq_buf_list_t *list)
 {
-    if (option != NULL && (option->flag & UMQ_ALLOC_FLAG_RX_POOL) != 0) {
-        return umq_rx_qbuf_alloc(request_size, num, option, list);
-    }
     umq_alloc_pool_type_t pool_type = UMQ_ALLOC_POOL_AUTO;
     if (option != NULL && (option->flag & UMQ_ALLOC_FLAG_POOL_TYPE) != 0) {
         if (option->pool_type >= UMQ_ALLOC_POOL_MAX) {
@@ -200,6 +197,9 @@ extern "C" int umq_qbuf_alloc(uint32_t request_size, uint32_t num, umq_alloc_opt
         pool_type = option->pool_type;
     }
 
+    if (pool_type == UMQ_ALLOC_POOL_RX) {
+        return umq_rx_qbuf_alloc(request_size, num, option, list);
+    }
     if (pool_type == UMQ_ALLOC_POOL_AUTO || pool_type == UMQ_ALLOC_POOL_NORMAL) {
         int ret = umq_normal_qbuf_alloc(request_size, num, option, list);
         if (ret != UMQ_SUCCESS && pool_type == UMQ_ALLOC_POOL_AUTO) {
@@ -3236,9 +3236,14 @@ TEST_F(TestQbufPoolMultiLevel, RxPoolAllocBatch)
     EXPECT_EQ(g_rx_pool.buf_cnt_with_data, totalBlocks);
 }
 
-/* 11.3 RX pool alloc exhaustion */
-TEST_F(TestQbufPoolMultiLevel, RxPoolAllocExhaustion)
+/* 11.3 RX pool exhaustion triggers fallback to normal pool (success path).
+ * Pre-fix: this test only called InitRxPool() (no InitPool), so the fallback
+ * path's umq_normal_qbuf_alloc returned -UMQ_ERR_ENOMEM (normal pool not inited)
+ * and the test passed for the wrong reason. Now: InitPool + InitRxPool, expect
+ * fallback success. */
+TEST_F(TestQbufPoolMultiLevel, RxPoolFallbackToNormalSuccess)
 {
+    InitPool(2, 16);
     InitRxPool();
     uint64_t totalBlocks = g_rx_pool.buf_cnt_with_data;
 
@@ -3249,9 +3254,17 @@ TEST_F(TestQbufPoolMultiLevel, RxPoolAllocExhaustion)
 
     umq_buf_list_t list2;
     QBUF_LIST_INIT(&list2);
-    EXPECT_EQ(umq_rx_qbuf_alloc(4096, 1, NULL, &list2), -UMQ_ERR_ENOMEM);
+    EXPECT_EQ(umq_rx_qbuf_alloc(4096, 1, NULL, &list2), 0);
+    umq_buf_t *buf = QBUF_LIST_FIRST(&list2);
+    ASSERT_NE(buf, nullptr);
+    EXPECT_NE(buf->mempool_id, UMQ_RX_QBUF_MEMPOOL_ID);
+    EXPECT_EQ(buf->mempool_id, UMQ_QBUF_DEFAULT_MEMPOOL_ID);
+    EXPECT_EQ(buf->buf_size, 4096u + (uint32_t)sizeof(umq_buf_t));
+    EXPECT_EQ(buf->headroom_size, 0u);
 
+    /* list from RX pool, list2 from normal pool (auto-routed by mempool_id) */
     umq_rx_qbuf_free(&list);
+    umq_qbuf_free(&list2);
     EXPECT_EQ(g_rx_pool.buf_cnt_with_data, totalBlocks);
 }
 
@@ -3285,7 +3298,7 @@ TEST_F(TestQbufPoolMultiLevel, RxPoolHeadroomOption)
 
     umq_buf_list_t list;
     QBUF_LIST_INIT(&list);
-    ASSERT_EQ(umq_rx_qbuf_alloc(4096, 1, &opt, &list), 0);
+    ASSERT_EQ(umq_rx_qbuf_alloc(UMQ_RX_QBUF_BLOCK_SIZE - 128, 1, &opt, &list), 0);
 
     umq_buf_t *buf = QBUF_LIST_FIRST(&list);
     ASSERT_NE(buf, nullptr);
@@ -3297,12 +3310,12 @@ TEST_F(TestQbufPoolMultiLevel, RxPoolHeadroomOption)
     umq_rx_qbuf_free(&list);
 }
 
-/* 11.6 RX pool routing via UMQ_ALLOC_FLAG_RX_POOL */
+/* 11.6 RX pool routing via UMQ_ALLOC_FLAG_POOL_TYPE + pool_type=RX */
 TEST_F(TestQbufPoolMultiLevel, RxPoolRoutingViaFlag)
 {
     InitRxPool();
 
-    umq_alloc_option_t opt = {UMQ_ALLOC_FLAG_RX_POOL, 0};
+    umq_alloc_option_t opt = {UMQ_ALLOC_FLAG_POOL_TYPE, 0, UMQ_ALLOC_POOL_RX};
 
     umq_buf_list_t list;
     QBUF_LIST_INIT(&list);
@@ -3388,6 +3401,34 @@ TEST_F(TestQbufPoolMultiLevel, RxPoolAllocWhenNotInited)
     EXPECT_EQ(umq_rx_qbuf_alloc(4096, 0, NULL, &list), -UMQ_ERR_ENOMEM);
 }
 
+/* 11.11b RX pool alloc request_size exceeds block capacity after headroom */
+TEST_F(TestQbufPoolMultiLevel, RxPoolAllocRequestSizeExceedsCapacity)
+{
+    InitRxPool();
+
+    umq_buf_list_t list;
+    QBUF_LIST_INIT(&list);
+
+    /* headroom=0: request_size > 4096 should fail */
+    EXPECT_EQ(umq_rx_qbuf_alloc(4097, 1, NULL, &list), -UMQ_ERR_EINVAL);
+
+    /* headroom=32: request_size > 4064 should fail */
+    umq_alloc_option_t opt;
+    memset(&opt, 0, sizeof(opt));
+    opt.flag = UMQ_ALLOC_FLAG_HEAD_ROOM_SIZE;
+    opt.headroom_size = 32;
+    EXPECT_EQ(umq_rx_qbuf_alloc(4065, 1, &opt, &list), -UMQ_ERR_EINVAL);
+
+    /* headroom=128: request_size > 3968 should fail */
+    opt.headroom_size = 128;
+    EXPECT_EQ(umq_rx_qbuf_alloc(3969, 1, &opt, &list), -UMQ_ERR_EINVAL);
+
+    /* boundary: request_size == block_size - headroom should succeed */
+    opt.headroom_size = 32;
+    EXPECT_EQ(umq_rx_qbuf_alloc(4064, 1, &opt, &list), 0);
+    umq_rx_qbuf_free(&list);
+}
+
 /* 11.12 RX pool buf fields consistency across batch */
 TEST_F(TestQbufPoolMultiLevel, RxPoolBufFieldsConsistency)
 {
@@ -3413,6 +3454,114 @@ TEST_F(TestQbufPoolMultiLevel, RxPoolBufFieldsConsistency)
     EXPECT_EQ(count, 5u);
 
     umq_rx_qbuf_free(&list);
+}
+
+/* 11.13 RX pool fallback cross-path consistency: direct (headroom=32),
+ * Style A fallback (headroom=32, ubsocket), Style B fallback (headroom=0, umq_ub).
+ * All produce SC[0] (4K) block_size; fallback data_size matches direct path. */
+TEST_F(TestQbufPoolMultiLevel, RxPoolFallbackBufDataConsistency)
+{
+    InitPool(2, 16);
+    InitRxPool();
+    uint64_t totalBlocks = g_rx_pool.buf_cnt_with_data;
+
+    /* Path 1: RX direct with headroom=32 */
+    umq_alloc_option_t optRx;
+    memset(&optRx, 0, sizeof(optRx));
+    optRx.flag = UMQ_ALLOC_FLAG_HEAD_ROOM_SIZE;
+    optRx.headroom_size = 32;
+
+    umq_buf_list_t listRx;
+    QBUF_LIST_INIT(&listRx);
+    ASSERT_EQ(umq_rx_qbuf_alloc(UMQ_RX_QBUF_BLOCK_SIZE - 32, 1, &optRx, &listRx), 0);
+    umq_buf_t *bufRx = QBUF_LIST_FIRST(&listRx);
+    ASSERT_NE(bufRx, nullptr);
+    EXPECT_EQ(bufRx->mempool_id, UMQ_RX_QBUF_MEMPOOL_ID);
+    EXPECT_EQ(bufRx->headroom_size, 32u);
+    EXPECT_EQ(bufRx->data_size, UMQ_RX_QBUF_BLOCK_SIZE - 32u);
+
+    /* Exhaust remaining RX pool */
+    umq_buf_list_t listExhaust;
+    QBUF_LIST_INIT(&listExhaust);
+    ASSERT_EQ(umq_rx_qbuf_alloc(4096, static_cast<uint32_t>(totalBlocks - 1), NULL, &listExhaust), 0);
+    EXPECT_EQ(g_rx_pool.buf_cnt_with_data, 0u);
+
+    /* Path 2: Style A fallback (headroom=32 preserved) */
+    const uint32_t reqSize = 4096 - 32;
+    umq_alloc_option_t optA;
+    memset(&optA, 0, sizeof(optA));
+    optA.flag = UMQ_ALLOC_FLAG_HEAD_ROOM_SIZE | UMQ_ALLOC_FLAG_POOL_TYPE;
+    optA.headroom_size = 32;
+    optA.pool_type = UMQ_ALLOC_POOL_RX;
+
+    umq_buf_list_t listFallbackA;
+    QBUF_LIST_INIT(&listFallbackA);
+    EXPECT_EQ(umq_rx_qbuf_alloc(reqSize, 1, &optA, &listFallbackA), 0);
+    umq_buf_t *bufFallbackA = QBUF_LIST_FIRST(&listFallbackA);
+    ASSERT_NE(bufFallbackA, nullptr);
+    EXPECT_NE(bufFallbackA->mempool_id, UMQ_RX_QBUF_MEMPOOL_ID);
+    EXPECT_EQ(bufFallbackA->headroom_size, 32u);
+    EXPECT_EQ(bufFallbackA->data_size, 4096u - 32u);
+
+    /* Path 3: Style B fallback (headroom=0 explicit) */
+    umq_alloc_option_t optB = {UMQ_ALLOC_FLAG_POOL_TYPE, 0, UMQ_ALLOC_POOL_RX};
+
+    umq_buf_list_t listFallbackB;
+    QBUF_LIST_INIT(&listFallbackB);
+    EXPECT_EQ(umq_rx_qbuf_alloc(reqSize, 1, &optB, &listFallbackB), 0);
+    umq_buf_t *bufFallbackB = QBUF_LIST_FIRST(&listFallbackB);
+    ASSERT_NE(bufFallbackB, nullptr);
+    EXPECT_NE(bufFallbackB->mempool_id, UMQ_RX_QBUF_MEMPOOL_ID);
+    EXPECT_EQ(bufFallbackB->headroom_size, 0u);
+    EXPECT_EQ(bufFallbackB->data_size, 4096u);
+
+    EXPECT_EQ(bufRx->headroom_size, bufFallbackA->headroom_size);
+    EXPECT_NE(bufFallbackA->headroom_size, bufFallbackB->headroom_size);
+
+    EXPECT_EQ(bufRx->buf_size, 4096u + (uint32_t)sizeof(umq_buf_t));
+    EXPECT_EQ(bufFallbackA->buf_size, 4096u + (uint32_t)sizeof(umq_buf_t));
+    EXPECT_EQ(bufFallbackB->buf_size, 4096u + (uint32_t)sizeof(umq_buf_t));
+
+    umq_rx_qbuf_free(&listRx);
+    umq_rx_qbuf_free(&listExhaust);
+    umq_qbuf_free(&listFallbackA);
+    umq_qbuf_free(&listFallbackB);
+    EXPECT_EQ(g_rx_pool.buf_cnt_with_data, totalBlocks);
+}
+
+/* 11.14 RX pool exhaustion -> fallback -> free RX -> re-alloc via RX direct path. */
+TEST_F(TestQbufPoolMultiLevel, RxPoolExhaustionThenFallbackInterleaved)
+{
+    InitPool(2, 16);
+    InitRxPool();
+    uint64_t totalBlocks = g_rx_pool.buf_cnt_with_data;
+
+    umq_buf_list_t listExhaust;
+    QBUF_LIST_INIT(&listExhaust);
+    ASSERT_EQ(umq_rx_qbuf_alloc(4096, static_cast<uint32_t>(totalBlocks), NULL, &listExhaust), 0);
+    EXPECT_EQ(g_rx_pool.buf_cnt_with_data, 0u);
+
+    umq_buf_list_t listFallback;
+    QBUF_LIST_INIT(&listFallback);
+    EXPECT_EQ(umq_rx_qbuf_alloc(4096, 1, NULL, &listFallback), 0);
+    umq_buf_t *bufFallback = QBUF_LIST_FIRST(&listFallback);
+    ASSERT_NE(bufFallback, nullptr);
+    EXPECT_NE(bufFallback->mempool_id, UMQ_RX_QBUF_MEMPOOL_ID);
+
+    umq_rx_qbuf_free(&listExhaust);
+    EXPECT_EQ(g_rx_pool.buf_cnt_with_data, totalBlocks);
+
+    umq_qbuf_free(&listFallback);
+
+    umq_buf_list_t listRealloc;
+    QBUF_LIST_INIT(&listRealloc);
+    EXPECT_EQ(umq_rx_qbuf_alloc(4096, 1, NULL, &listRealloc), 0);
+    umq_buf_t *bufRealloc = QBUF_LIST_FIRST(&listRealloc);
+    ASSERT_NE(bufRealloc, nullptr);
+    EXPECT_EQ(bufRealloc->mempool_id, UMQ_RX_QBUF_MEMPOOL_ID);
+
+    umq_rx_qbuf_free(&listRealloc);
+    EXPECT_EQ(g_rx_pool.buf_cnt_with_data, totalBlocks);
 }
 
 /* 10.10 SPLIT layout descending-order verification: blk_sizes [4K, 64K] laid out with the 64K

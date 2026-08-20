@@ -55,7 +55,8 @@ Result UmqConnHelper::PrefillRx(uint64_t umq_handle)
     }
 
     uint32_t cur_post_rx_num = 0;
-    umq_alloc_option_t option = {UMQ_ALLOC_FLAG_HEAD_ROOM_SIZE | UMQ_ALLOC_FLAG_RX_POOL, sizeof(Block)};
+    umq_alloc_option_t option = {UMQ_ALLOC_FLAG_HEAD_ROOM_SIZE | UMQ_ALLOC_FLAG_POOL_TYPE, sizeof(Block),
+                                 UMQ_ALLOC_POOL_RX};
     do {
         cur_post_rx_num = left_post_rx_num > UmqSetting::UMQ_POST_BATCH_MAX ? UmqSetting::UMQ_POST_BATCH_MAX :
                                                                               left_post_rx_num;

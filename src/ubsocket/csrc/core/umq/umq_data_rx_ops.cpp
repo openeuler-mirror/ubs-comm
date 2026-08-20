@@ -155,7 +155,8 @@ int UmqRxOps::UmqPollAndRefillRx(umq_buf_t **buf, uint32_t max_buf_size)
     PROF_END(UMQ_POLL_READ, true);
     rx_queue_avail_num_ -= static_cast<uint16_t>(poll_num);
     if (static_cast<uint16_t>(GlobalSetting::UBS_RX_DEPTH - rx_queue_avail_num_) > TX_REFILL_THRESHOLD) {
-        umq_alloc_option_t option = {UMQ_ALLOC_FLAG_HEAD_ROOM_SIZE | UMQ_ALLOC_FLAG_RX_POOL, sizeof(Block)};
+        umq_alloc_option_t option = {UMQ_ALLOC_FLAG_HEAD_ROOM_SIZE | UMQ_ALLOC_FLAG_POOL_TYPE, sizeof(Block),
+                                     UMQ_ALLOC_POOL_RX};
         PROF_START(UMQ_BUF_ALLOC);
         uint32_t sc_counts[UMQ_SIZE_CLASS_MAX] = {0};
         sc_counts[0] = TX_REFILL_THRESHOLD;
