@@ -34,6 +34,8 @@
 
 #include "qbuf_pool_tool.h"
 #include "umq_dfx_api.h" /* umq_stats_qbuf_pool_get + umq_qbuf_pool_stats_to_str */
+#include "umq_rx_qbuf_pool.h"
+#include "umq_tiny_qbuf_pool.h"
 
 /* ===================== tool state (definitions) ===================== */
 std::vector<std::unique_ptr<Worker>> g_workers;
@@ -754,22 +756,27 @@ int DoInit(const std::vector<std::string> &args)
     cfg.expansion_size = expSlotSz;
     cfg.umq_buf_pool_max_size = poolMaxSz;
     /* per_sc_block_counts[]: when blockCounts= is set, use the explicit values.
-     * Otherwise leave all-zero — production init_size_class_config() in
-     * init_size_class_config() uses total_size to auto-derive block counts.
-     * Setting blockCounts[i]=0 makes SC i lazy (no initial reserve,
-     * expansion-pool-only — same semantics as the removed
-     */
+     * Otherwise fill defaults (QBUF_POOL_BLOCK_COUNT_DEFAULT) to match production
+     * umq_qbuf_pool_cfg_check() behavior — without this, init_split_mode_layout
+     * skips SCs with count==0 (no data region allocated, TotalSize shows 0). */
     if (blockCountsSet) {
         for (uint32_t i = 0; i < count; i++) {
             cfg.per_sc_block_counts[i] = blockCounts[i];
         }
+    } else {
+        for (uint32_t i = 0; i < count; i++) {
+            cfg.per_sc_block_counts[i] = QBUF_POOL_BLOCK_COUNT_DEFAULT;
+        }
     }
     /* per_sc_tls_qbuf_pool_depth[]: when tlsDepths= is set, use the explicit
-     * values. Otherwise leave all-zero; production init_size_class_config()
-     * uses tls_qbuf_pool_depth as fallback for each sc. */
+     * values. Otherwise fill defaults (QBUF_POOL_TLS_DEPTH_DEFAULT). */
     if (tlsDepthsSet) {
         for (uint32_t i = 0; i < count; i++) {
             cfg.per_sc_tls_qbuf_pool_depth[i] = tlsDepths[i];
+        }
+    } else {
+        for (uint32_t i = 0; i < count; i++) {
+            cfg.per_sc_tls_qbuf_pool_depth[i] = QBUF_POOL_TLS_DEPTH_DEFAULT;
         }
     }
     cfg.disable_malloc_escape = !escapeEnable;
@@ -786,6 +793,42 @@ int DoInit(const std::vector<std::string> &args)
         g_buf_addr = nullptr;
         g_buf_size = 0;
         return -1;
+    }
+
+    /* RX pool: production sets rx_block_count = UBS_RX_PORT_NUM * UBS_RX_DEPTH (default 4*1024=4096).
+     * Each RX block = 4K data + 128B header = 4224B; total = 4096 * 4224 ≈ 16.5MB. */
+    const uint32_t rx_blk_count = 4096;
+    const uint32_t rx_blk_size = UMQ_RX_QBUF_BLOCK_SIZE;
+    const uint64_t rx_total_size = (uint64_t)rx_blk_count * (rx_blk_size + sizeof(umq_buf_t));
+    if (umq_rx_io_buf_malloc(mode, rx_total_size) != NULL) {
+        qbuf_pool_cfg_t rx_cfg;
+        memset(&rx_cfg, 0, sizeof(rx_cfg));
+        rx_cfg.buf_addr = umq_rx_io_buf_addr();
+        rx_cfg.total_size = umq_rx_io_buf_size();
+        rx_cfg.data_size = rx_blk_size;
+        rx_cfg.mode = mode;
+        int rx_ret = umq_rx_qbuf_pool_init(&rx_cfg);
+        if (rx_ret != 0 && rx_ret != -UMQ_ERR_EEXIST) {
+            fprintf(stderr, "WARN: umq_rx_qbuf_pool_init failed ret=%d (RX pool will show 0)\n", rx_ret);
+        }
+    }
+
+    /* Tiny pool: production defaults block_count=8192, block_size=1024.
+     * Each tiny block = 1K data + 128B header = 1152B; total = 8192 * 1152 ≈ 9MB. */
+    const uint32_t tiny_blk_count = TINY_QBUF_POOL_DEFAULT_BLOCK_COUNT;
+    const uint32_t tiny_blk_size = UMQ_TINY_QBUF_BLOCK_SIZE;
+    const uint64_t tiny_total_size = (uint64_t)tiny_blk_count * (tiny_blk_size + sizeof(umq_buf_t));
+    if (umq_tiny_io_buf_malloc(mode, tiny_total_size) != NULL) {
+        qbuf_pool_cfg_t tiny_cfg;
+        memset(&tiny_cfg, 0, sizeof(tiny_cfg));
+        tiny_cfg.buf_addr = umq_tiny_io_buf_addr();
+        tiny_cfg.total_size = umq_tiny_io_buf_size();
+        tiny_cfg.data_size = tiny_blk_size;
+        tiny_cfg.mode = mode;
+        int tiny_ret = umq_tiny_qbuf_pool_init(&tiny_cfg);
+        if (tiny_ret != 0 && tiny_ret != -UMQ_ERR_EEXIST) {
+            fprintf(stderr, "WARN: umq_tiny_qbuf_pool_init failed ret=%d (Tiny pool will show 0)\n", tiny_ret);
+        }
     }
     g_inited = true;
 
