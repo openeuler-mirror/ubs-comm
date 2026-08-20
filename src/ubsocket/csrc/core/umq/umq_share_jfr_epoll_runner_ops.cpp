@@ -100,14 +100,24 @@ ALWAYS_INLINE int UmqShareJfrEpollRunnerOps::ProcessOneEvent(const struct epoll_
          * only arm the hardware for FUTURE events and are pure overhead on
          * the current response's critical path. At ms-spaced RPCs the window
          * is safe — no new CQE arrives during the ~us processing window. */
+        const uint32_t rx_batch_threshold = GlobalSetting::UBS_RX_BATCH_PRINT_THRESHOLD;
+        const uint64_t rx_poll_start_ns = (rx_batch_threshold > 0) ? ubsocket_get_timeNs() : 0;
+        int total_polled = 0;
         traced_socket_fds_.clear();
-        RunUnifiedActiveLoop(main_umq);
+        RunUnifiedActiveLoop(main_umq, &total_polled);
         if (shouldRearm) {
             ProcessMainUmqRearm(main_umq);
             /* Post-rearm poll: catch CQEs that raced the ack→rearm window. */
-            if (RxPollQuantum(main_umq)) {
-                RunUnifiedActiveLoop(main_umq);
+            if (RxPollQuantum(main_umq, &total_polled)) {
+                RunUnifiedActiveLoop(main_umq, &total_polled);
             }
+        }
+        if (rx_batch_threshold > 0 && total_polled >= static_cast<int>(rx_batch_threshold)) {
+            const uint64_t elapsed_us = (ubsocket_get_timeNs() - rx_poll_start_ns) / 1000;
+            UBS_VLOG_INFO("RNR RX high-water batch: main_umq: %llu, packets: %d, threshold: %u, "
+                          "elapsed_us: %llu\n",
+                          static_cast<unsigned long long>(main_umq), total_polled, rx_batch_threshold,
+                          static_cast<unsigned long long>(elapsed_us));
         }
         traceTime_.process_share_jfr_end_timestamp_ = ubsocket_get_timeNs_compile();
         return 0;
@@ -168,11 +178,15 @@ ALWAYS_INLINE int UmqShareJfrEpollRunnerOps::ProcessShareJfrEvent(const struct e
                                                                   bool should_rearm_interrupt)
 {
     int ret = 0;
+    const uint32_t rx_batch_threshold = GlobalSetting::UBS_RX_BATCH_PRINT_THRESHOLD;
+    const uint64_t rx_poll_start_ns = (rx_batch_threshold > 0) ? ubsocket_get_timeNs() : 0;
+    int total_polled = 0;
 
     traced_socket_fds_.clear();
     do {
-        if (!RxPollQuantum(main_umq)) {
-            return -1;
+        if (!RxPollQuantum(main_umq, &total_polled)) {
+            ret = -1;
+            goto rx_poll_done;
         }
     } while (GlobalSetting::UBS_SHARE_JFR_LOOP_POLL_ENABLED);
 
@@ -185,8 +199,9 @@ do_rearm:
     traceTime_.umq_rearm_end_timestamp_ = ubsocket_get_timeNs_compile();
     /* Post-rearm poll: catch CQEs that raced the ack→rearm window. */
     if (should_rearm_interrupt && ret == 0) {
-        if (!RxPollQuantum(main_umq)) {
-            return -1;
+        if (!RxPollQuantum(main_umq, &total_polled)) {
+            ret = -1;
+            goto rx_poll_done;
         }
     }
     for (int trace_socket_fd : traced_socket_fds_) {
@@ -199,10 +214,18 @@ do_rearm:
                                         traceTime_.umq_rearm_start_timestamp_, traceTime_.umq_rearm_end_timestamp_);
         TRACE_TRY_SWAP_EPOLL(trace);
     }
+
+rx_poll_done:
+    if (rx_batch_threshold > 0 && total_polled >= static_cast<int>(rx_batch_threshold)) {
+        const uint64_t elapsed_us = (ubsocket_get_timeNs() - rx_poll_start_ns) / 1000;
+        UBS_VLOG_INFO("RNR RX high-water batch: main_umq: %llu, packets: %d, threshold: %u, elapsed_us: %llu\n",
+                      static_cast<unsigned long long>(main_umq), total_polled, rx_batch_threshold,
+                      static_cast<unsigned long long>(elapsed_us));
+    }
     return ret;
 }
 
-bool UmqShareJfrEpollRunnerOps::RxPollQuantum(uint64_t main_umq)
+bool UmqShareJfrEpollRunnerOps::RxPollQuantum(uint64_t main_umq, int *total_polled)
 {
     if (UNLIKELY(event_reach_sockets_.get() == nullptr)) {
         event_reach_sockets_.reset(new (std::nothrow) FlashDynamicBitSet(ArraySet<Socket>::GetInstance().Capacity()));
@@ -248,6 +271,9 @@ bool UmqShareJfrEpollRunnerOps::RxPollQuantum(uint64_t main_umq)
     }
 
     int ioPollNum = pollNum - fcBufCnt;
+    if (total_polled != nullptr) {
+        *total_polled += ioPollNum;
+    }
 
     // [H1] Dispatch received data to the host (brpc) BEFORE refilling the RX
     // pool. The refill (umq_buf_alloc + umq_post doorbell) only arms the queue
@@ -338,13 +364,13 @@ bool UmqShareJfrEpollRunnerOps::RxPollQuantum(uint64_t main_umq)
     return true;
 }
 
-void UmqShareJfrEpollRunnerOps::RunUnifiedActiveLoop(uint64_t main_umq)
+void UmqShareJfrEpollRunnerOps::RunUnifiedActiveLoop(uint64_t main_umq, int *total_polled)
 {
     if (!GlobalSetting::UBS_SHARE_JFR_LOOP_POLL_ENABLED) {
         /* Degenerate single round: no spin, return immediately. This lets
          * the runner fall through to DrainReadyEvents and the 100ms
          * fallback timer handles idle. */
-        RxPollQuantum(main_umq);
+        RxPollQuantum(main_umq, total_polled);
         TxCqePoller::Instance().TxSweepOnce(true, true);
         return;
     }
@@ -373,7 +399,7 @@ void UmqShareJfrEpollRunnerOps::RunUnifiedActiveLoop(uint64_t main_umq)
         uint32_t idleRounds = 0;
         bool idleExit = false;
         for (uint32_t round = 0; round < MAX_ACTIVE_ROUNDS; ++round) {
-            bool progress = RxPollQuantum(main_umq);
+            bool progress = RxPollQuantum(main_umq, total_polled);
             progress = TxCqePoller::Instance().TxSweepOnce(true, true) || progress;
             if (progress) {
                 idleRounds = 0;
@@ -570,7 +596,7 @@ void UmqShareJfrEpollRunnerOps::SiftSocketEventsWithUmqBuffers(umq_buf_t **buf, 
                 TRACE_ADD_EPOLL_FULL(trace, CORE_PROCESS_JRF_END, socket_ptr->raw_socket_, buf_pro->imm.user_data,
                                      buf[i]->data_size, count, traceTime_.process_share_jfr_end_timestamp_, 0);
                 TRACE_ADD_EPOLL_DETAIL(trace, CORE_EPOLL_REARM, socket_ptr->raw_socket_, buf_pro->imm.user_data,
-                                     buf[i]->data_size, count);
+                                       buf[i]->data_size, count);
             }
             if (traced_socket_fd_trace_map_.find(socket_ptr->raw_socket_) == traced_socket_fd_trace_map_.end()) {
                 traced_socket_fd_trace_map_[socket_ptr->raw_socket_] = trace;

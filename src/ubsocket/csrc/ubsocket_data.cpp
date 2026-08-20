@@ -50,12 +50,14 @@ extern "C" {
 ssize_t ubs_post(int fd, const ubs_data_list_t *data_list)
 {
     if (data_list == nullptr || (data_list->nsegs > 0 && data_list->segments == nullptr)) {
-        UBS_VLOG_ERR("ubs_post data_list is invalid, fd: %d, nsegs: %u, segments: %p\n", fd, data_list->nsegs, data_list->segments);
+        UBS_VLOG_ERR("ubs_post data_list is invalid, fd: %d, nsegs: %u, segments: %p\n", fd, data_list->nsegs,
+                     data_list->segments);
         errno = EINVAL;
         return -1;
     }
     SocketPtr holder;
-    if (GetUmqSocket(fd, holder) == nullptr) {
+    UmqSocket *umq_sock = GetUmqSocket(fd, holder);
+    if (umq_sock == nullptr) {
         UBS_VLOG_ERR("ubs_post get umq socket failed, fd: %d\n", fd);
         errno = EPIPE;
         return -1;
@@ -63,6 +65,18 @@ ssize_t ubs_post(int fd, const ubs_data_list_t *data_list)
     if (holder->State() == SOCK_STAT_CLOSE) {
         UBS_VLOG_ERR("ubs_post socket is closed, fd: %d\n", fd);
         errno = EPIPE;
+        return -1;
+    }
+    if (umq_sock->IsRnrBlocked()) {
+        if (umq_sock->TryRnrBlockFatal()) {
+            UBS_VLOG_WARN("RNR backpressure fatal timeout, fd: %d, disconnecting\n", fd);
+            LibcApi::shutdown(fd, SHUT_RD);
+            holder->State(SOCK_STAT_CLOSE);
+            errno = EPIPE;
+        } else {
+            UBS_VLOG_DEBUG("ubs_post socket is rnr blocked, fd: %d\n", fd);
+            errno = EAGAIN;
+        }
         return -1;
     }
     if (data_list->nsegs == 0) {
@@ -80,7 +94,8 @@ ssize_t ubs_post(int fd, const ubs_data_list_t *data_list)
 
     /* Declined (e.g. not a umq socket) — no fallback path here. */
     errno = EPIPE;
-    UBS_VLOG_ERR("ubs_post data_list declined, fd: %d, nsegs: %u, segments: %p\n", fd, data_list->nsegs, data_list->segments);
+    UBS_VLOG_ERR("ubs_post data_list declined, fd: %d, nsegs: %u, segments: %p\n", fd, data_list->nsegs,
+                 data_list->segments);
     return -1;
 }
 
@@ -157,7 +172,7 @@ int ubs_poll(int fd, ubs_data_list_t *out)
             errno = ECONNRESET;
             return -1;
         }
-        
+
         if (qbuf->data_size == 0 || qbuf->buf_data == nullptr) {
             qbuf->qbuf_next = nullptr;
             UmqApi::umq_buf_free(qbuf);
@@ -186,10 +201,10 @@ int ubs_poll(int fd, ubs_data_list_t *out)
             }
         }
         ubs_segment_t &seg = out->segments[filled];
-        seg.block = qbuf;                                  /* IOBuf::Block* on the C++ side */
-        seg.offset = 0;                                     /* data starts at block->data (design §12.4) */
+        seg.block = qbuf; /* IOBuf::Block* on the C++ side */
+        seg.offset = 0;   /* data starts at block->data (design §12.4) */
         seg.len = qbuf->data_size;
-        seg.start_pos = qbuf->buf_data;                     /* == block->data */
+        seg.start_pos = qbuf->buf_data; /* == block->data */
         seg.user_ctx = reinterpret_cast<uint64_t>(qbuf);
         ++filled;
         /* SN extraction lives inside the log args so it is only evaluated when

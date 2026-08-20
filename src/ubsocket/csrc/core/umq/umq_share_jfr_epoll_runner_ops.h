@@ -58,7 +58,7 @@ public:
     ~UmqShareJfrEpollRunnerOps()
     {
         LockRegistry::LOCK_OPS.destroy(mutex_);
-        FlashDynamicBitSet* bitset = nullptr;
+        FlashDynamicBitSet *bitset = nullptr;
         while (socket_fd_bit_set.Pop(bitset)) {
             delete bitset;
         }
@@ -81,15 +81,20 @@ public:
      * Per-round state: traced_socket_fd_trace_map_ cleared each call;
      * event_reach_sockets/epoll_fds ClearAll before Sift. Cross-loop
      * state: traced_socket_fds_ accumulates across the whole ACTIVE loop
-     * (caller clears it once before the loop). */
-    bool RxPollQuantum(uint64_t main_umq);
+     * (caller clears it once before the loop).
+     * total_polled: optional accumulator for the number of data bufs
+     * actually polled this round (ioPollNum, flow-control bufs excluded).
+     * When non-null, *total_polled is incremented by ioPollNum. */
+    bool RxPollQuantum(uint64_t main_umq, int *total_polled = nullptr);
 
     /* Unified active loop: interleaves RxPollQuantum and TxSweepOnce with
      * a two-state (ACTIVE + DEEP_IDLE) backoff gradient. Used by the
      * SHARE_JFR event branch when UBS_TX_UNIFIED_POLL_ENABLED=ON.
      * When UBS_SHARE_JFR_LOOP_POLL_ENABLED=false, degenerates to a single
-     * round (no spin) and returns immediately. */
-    void RunUnifiedActiveLoop(uint64_t main_umq);
+     * round (no spin) and returns immediately.
+     * total_polled (optional) accumulates ioPollNum across all RxPollQuantum
+     * calls for the high-water print. */
+    void RunUnifiedActiveLoop(uint64_t main_umq, int *total_polled = nullptr);
 
     /* Tx-only overload: used by TX_WAKE and TX_CQE_TIMER branches. Runs
      * only TxSweepOnce (no RX poll) to avoid the multi-main-umq parameter

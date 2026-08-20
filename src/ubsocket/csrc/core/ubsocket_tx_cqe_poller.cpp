@@ -25,11 +25,11 @@
 #include "common/ubsocket_scope_exit.h"
 #include "core/ubsocket_event_epoll.h"
 #include "core/ubsocket_socket_helper.h"
+#include "core/umq/umq_socket.h"
+#include "core/umq/umq_tx_helper.h"
 #include "ubsocket_bigdata.h"
 #include "ubsocket_data_tx.h"
 #include "ubsocket_socket.h"
-#include "core/umq/umq_socket.h"
-#include "core/umq/umq_tx_helper.h"
 #include "under_api/dl_libc_api.h"
 #include "under_api/dl_umq_api.h"
 
@@ -383,7 +383,8 @@ bool TxCqePoller::RetireSocket(int fd, SocketPtr &&sock)
     }
     {
         std::lock_guard<std::mutex> lk(retire_mutex_);
-        retired_.push_back(RetiredSocket{std::move(sock), fd, SocketConnHelper::GetTimeMs() + UMQ_DESTROY_FLUSH_TIMEOUT_MS});
+        retired_.push_back(
+            RetiredSocket{std::move(sock), fd, SocketConnHelper::GetTimeMs() + UMQ_DESTROY_FLUSH_TIMEOUT_MS});
     }
     retire_cv_.notify_one();
     return true;
@@ -685,8 +686,7 @@ bool TxCqePoller::SweepOrphanPools() noexcept
          * PollUmqTxInternal produces freed_jettys -> UmqTpWaitQueue::WakeUp,
          * releasing EMLINK-blocked sockets at us-level cadence. */
         umq_io_option_t poll_option = {
-            UMQ_IO_OPTION_FLAG_DIRECTION | UMQ_IO_OPTION_FLAG_TP_HANDLE_IDX,
-            UMQ_IO_TX,
+            UMQ_IO_OPTION_FLAG_DIRECTION | UMQ_IO_OPTION_FLAG_TP_HANDLE_IDX, UMQ_IO_TX,
             0, /* tp_idx=0: round-robin all nodes */
         };
         ops_error_code err = ops_error_code::OK;
@@ -727,8 +727,8 @@ bool TxCqePoller::SweepOrphanPools() noexcept
                         qbuf->status == UMQ_FAKE_BUF_FC_ERR_FATAL) {
                         auto [ports, ports_num] = umq_sock->GetUsedPorts();
                         for (std::size_t i = 0; i < ports_num; ++i) {
-                            UBS_VLOG_WARN("orphan sweep: port down (chip=%u,die=%u,port=%u)\n",
-                                          ports[i].bs.chip_id, ports[i].bs.die_id, ports[i].bs.port_idx);
+                            UBS_VLOG_WARN("orphan sweep: port down (chip=%u,die=%u,port=%u)\n", ports[i].bs.chip_id,
+                                          ports[i].bs.die_id, ports[i].bs.port_idx);
                             PortCooldownManager::MarkPortInCooldown(ports[i]);
                         }
                     }

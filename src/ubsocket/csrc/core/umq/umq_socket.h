@@ -44,6 +44,9 @@ enum class JettyAllocState
 using UmqSocketSeq =
     UmqSocketBoundedSequence<UmqSetting::UMQ_SOCKET_SEQ_NUM_BIT_WIDTH, uint32_t, UmqSetting::UMQ_SOCKET_SEQ_NUM_MAX>;
 
+/* RNR 时延汇总打印阈值：累计到该样本数后打印一次 min/avg/max 并清零累计 */
+constexpr uint32_t UMQ_RNR_LATENCY_PRINT_CNT = 10;
+
 class UmqSocket
     : public SocketBase
     , public UmqSocketSeq {
@@ -161,10 +164,22 @@ public:
      * peer_rpc_timeout_ms_ is learned from the peer's NegotiateReq at accept.
      * The bigdata engine derives sender pinned deadline and receiver ctx deadline
      * from effective_timeout = local!=0 ? local : peer. 0 = not set / old peer. */
-    uint32_t GetLocalRpcTimeoutMs() const noexcept { return local_rpc_timeout_ms_; }
-    void SetLocalRpcTimeoutMs(uint32_t ms) noexcept { local_rpc_timeout_ms_ = ms; }
-    uint32_t GetPeerRpcTimeoutMs() const noexcept { return peer_rpc_timeout_ms_; }
-    void SetPeerRpcTimeoutMs(uint32_t ms) noexcept { peer_rpc_timeout_ms_ = ms; }
+    uint32_t GetLocalRpcTimeoutMs() const noexcept
+    {
+        return local_rpc_timeout_ms_;
+    }
+    void SetLocalRpcTimeoutMs(uint32_t ms) noexcept
+    {
+        local_rpc_timeout_ms_ = ms;
+    }
+    uint32_t GetPeerRpcTimeoutMs() const noexcept
+    {
+        return peer_rpc_timeout_ms_;
+    }
+    void SetPeerRpcTimeoutMs(uint32_t ms) noexcept
+    {
+        peer_rpc_timeout_ms_ = ms;
+    }
 
     ALWAYS_INLINE void NewRxEpollIn()
     {
@@ -201,6 +216,44 @@ public:
     {
         return jetty_alloc_state_.load(std::memory_order_acquire);
     }
+
+    /* RNR backpressure: set when a soft RNR notification (透传) arrives from
+     * URMA while the WR is still being retried in flight. While blocked, the
+     * socket must not produce EPOLLOUT and writev/ubs_post must return EAGAIN. */
+    ALWAYS_INLINE bool IsRnrBlocked() const noexcept
+    {
+        return rnr_blocked_.load(std::memory_order_acquire);
+    }
+
+    ALWAYS_INLINE void SetRnrBlocked(bool blocked) noexcept
+    {
+        rnr_blocked_.store(blocked, std::memory_order_release);
+    }
+
+    /* RNR 反压 fatal 超时判定 + 断链认领：连续反压超过
+     * GlobalSetting::UBS_RNR_FATAL_TIMEOUT_MS 后返回 true；TryRnrBlockFatal
+     * 通过 CAS 把 rnr_blocked_ 从 true 抢到 false（防与恢复路径/其他检查点并发
+     * 竞态导致重复断链），返回 true 表示本线程负责执行断链（shutdown + State(CLOSE)）。
+     * 定义在 umq_socket.cpp。 */
+    bool IsRnrBlockFatal() const noexcept;
+    bool TryRnrBlockFatal() noexcept;
+
+    bool CanNotifyWritable() const override
+    {
+        return !IsRnrBlocked();
+    }
+
+    /* 写路径 (writev/ubs_post) 因 RNR 反压返回 EAGAIN 时的断链认领钩子：
+     * 返回 true 表示本线程已执行断链。 */
+    bool FatalIfWriteBlocked() override
+    {
+        return TryRnrBlockFatal();
+    }
+
+    /* RNR 定位统计：进入/恢复/超时断链 per-socket 计数 + 进入→恢复时延（累计 10 次打印一次汇总）。 */
+    void OnRnrEnter() noexcept;
+    void OnRnrRecover() noexcept;
+    void OnRnrTimeout() noexcept;
 
     Result AddTxEvent(const SocketPtr &sock, int epoll_fd, struct epoll_event *event) override;
     Result DelTxEvent(const SocketPtr &sock, int epoll_fd) override;
@@ -320,6 +373,19 @@ private:
     std::unique_ptr<UmqBufferReceiveQueue> rxQueue;
 
     std::atomic<JettyAllocState> jetty_alloc_state_{JettyAllocState::IDLE};
+
+    // RNR 反压标志：置位期间抑制 EPOLLOUT 并使 writev/ubs_post 返回 EAGAIN
+    std::atomic<bool> rnr_blocked_{false};
+
+    // RNR 定位统计（per-socket，诊断用，非原子线程安全由调用点串行保证）
+    std::atomic<uint64_t> rnr_enter_cnt_{0};      /* 进入反压次数 */
+    std::atomic<uint64_t> rnr_recover_cnt_{0};    /* 解除反压（恢复）次数 */
+    std::atomic<uint64_t> rnr_timeout_cnt_{0};    /* 重传耗尽断链（status=99）次数 */
+    std::atomic<uint64_t> rnr_block_start_ns_{0}; /* 最近一次进入反压的时间戳 */
+    std::atomic<uint64_t> rnr_latency_sum_us_{0}; /* 时延累计（us） */
+    std::atomic<uint64_t> rnr_latency_cnt_{0};    /* 已累计时延样本数 */
+    std::atomic<uint64_t> rnr_latency_min_us_{0}; /* 时延最小值（us） */
+    std::atomic<uint64_t> rnr_latency_max_us_{0}; /* 时延最大值（us） */
 
     // 异常 CQE 时标记这些 port 不可用
     std::unique_ptr<umq_port_id_t[]> used_ports_;

@@ -36,16 +36,19 @@ bool GlobalSetting::UBS_SHARE_JFR_LOOP_POLL_ENABLED = true;
 bool GlobalSetting::UBS_ENABLE_DEGRADE = true;
 bool GlobalSetting::UBS_CONNECT_PRECREATE = true;
 bool GlobalSetting::UBS_EARLY_ACK = true;
-uint32_t GlobalSetting::UBS_TX_DEPTH = 256;
-uint32_t GlobalSetting::UBS_RX_DEPTH = 1024;
+uint32_t GlobalSetting::UBS_TX_DEPTH = 255;
+uint32_t GlobalSetting::UBS_RX_DEPTH = 2048;
 bool GlobalSetting::UBS_TX_UNIFIED_POLL_ENABLED = false; /* gradual rollout, default off */
 bool GlobalSetting::UBS_TX_POLLER_ACTIVE_YIELD = true;
 uint32_t GlobalSetting::UBS_TX_POLLER_SPIN_ROUNDS = 64;
 uint32_t GlobalSetting::UBS_TX_POLLER_BACKOFF_MAX_US = 200;
 uint32_t GlobalSetting::UBS_TX_POLLER_FALLBACK_MS = 100;
+bool GlobalSetting::UBS_RNR_BACKPRESSURE_ENABLED = true;      /* rnr backpressure flow control, default on */
+uint32_t GlobalSetting::UBS_RX_BATCH_PRINT_THRESHOLD = 256;   /* rx high-water batch print threshold */
+uint32_t GlobalSetting::UBS_RNR_FATAL_TIMEOUT_MS = 60000;       /* rnr block fatal timeout ms, 0 = disabled */
 bool GlobalSetting::UBS_READ_GEN_CHECK_ENABLED = false;       /* design §6: gradual rollout, default off */
 uint32_t GlobalSetting::UBS_BIG_PIN_TIMEOUT_MARGIN_MS = 1000; /* design §6: brpc times out first */
-uint32_t GlobalSetting::UBS_GRACE_MS = 100;                 /* design §4.3: two-stage release grace */
+uint32_t GlobalSetting::UBS_GRACE_MS = 100;                   /* design §4.3: two-stage release grace */
 UBHandshakeMode GlobalSetting::UBS_HAND_SHAKE_MODE = UBHandshakeMode::UB_SOCK_OPT;
 uint32_t GlobalSetting::UBS_THREAD_POOL_SIZE = 1;
 u_external_poller_ops_t *GlobalSetting::UBS_POLLER_OPS = nullptr;
@@ -119,6 +122,9 @@ uint32_t GlobalSetting::UBS_PORT_COOLDOWN_SEC = 60;
 #define ENV_TX_STAT_MAX_MB "UBSOCKET_TX_STAT_MAX_MB"
 #define ENV_TX_STAT_HEARTBEAT_SEC "UBSOCKET_TX_STAT_HEARTBEAT_SEC"
 #define ENV_READ_GEN_CHECK_ENABLED "UBS_READ_GEN_CHECK_ENABLED"
+#define ENV_RNR_BACKPRESSURE_ENABLED "UBSOCKET_RNR_BACKPRESSURE_ENABLED"
+#define ENV_RX_BATCH_PRINT_THRESHOLD "UBSOCKET_RX_BATCH_PRINT_THRESHOLD"
+#define ENV_RNR_FATAL_TIMEOUT_MS "UBSOCKET_RNR_FATAL_TIMEOUT_MS"
 #define ENV_BIG_PIN_TIMEOUT_MARGIN_MS "UBS_BIG_PIN_TIMEOUT_MARGIN_MS"
 #define ENV_GRACE_MS "UBS_GRACE_MS"
 
@@ -151,6 +157,8 @@ void GlobalSetting::AddRules() noexcept
         {ENV_GRACE_MS, false, 1, 10000},
         {ENV_STAT_EXPORT_INTERVAL, false, 1, 3600},
         {ENV_STAT_EXPORT_COPIES, false, 1, 10},
+        {ENV_RX_BATCH_PRINT_THRESHOLD, false, 0, POLL_BATCH_MAX},
+        {ENV_RNR_FATAL_TIMEOUT_MS, false, 0, 600000},
     };
 
     /* str enum rules: name, required, enum */
@@ -173,7 +181,8 @@ void GlobalSetting::AddRules() noexcept
                                     {ENV_TX_POLLER_ACTIVE_YIELD, false, "true|false"},
                                     {ENV_TX_STAT_ENABLE, false, "true|false"},
                                      {ENV_READ_GEN_CHECK_ENABLED, false, "true|false"},
-                                     {ENV_STAT_ENABLE, true, "on|off"}};
+                                     {ENV_STAT_ENABLE, true, "on|off"},
+                                     {ENV_RNR_BACKPRESSURE_ENABLED, false, "true|false"}};
 
     /* str not empty rules: name, required, maxLen */
     StrNotEmptyRule rules_str_not_empty[] = {{ENV_PROF_DUMP_PATH, false, UBSOCKET_TRACE_FILE_PATH_LEN_MAX},
@@ -465,6 +474,15 @@ Result GlobalSetting::LoadEnv() noexcept
     }
     if (GetEnvAndValidate(ENV_READ_GEN_CHECK_ENABLED, strEnvValue)) {
         UBS_READ_GEN_CHECK_ENABLED = Func::BoolFromStr(strEnvValue);
+    }
+    if (GetEnvAndValidate(ENV_RNR_BACKPRESSURE_ENABLED, strEnvValue)) {
+        UBS_RNR_BACKPRESSURE_ENABLED = Func::BoolFromStr(strEnvValue);
+    }
+    if (GetEnvAndValidate(ENV_RX_BATCH_PRINT_THRESHOLD, envValue)) {
+        UBS_RX_BATCH_PRINT_THRESHOLD = static_cast<uint32_t>(envValue);
+    }
+    if (GetEnvAndValidate(ENV_RNR_FATAL_TIMEOUT_MS, envValue)) {
+        UBS_RNR_FATAL_TIMEOUT_MS = static_cast<uint32_t>(envValue);
     }
     UBS_VLOG_INFO("[GlobalSetting] UBS_READ_GEN_CHECK_ENABLED=%d, UBS_BIG_PIN_TIMEOUT_MARGIN_MS=%u, UBS_GRACE_MS=%u\n",
                   static_cast<int>(UBS_READ_GEN_CHECK_ENABLED), UBS_BIG_PIN_TIMEOUT_MARGIN_MS, UBS_GRACE_MS);

@@ -160,7 +160,8 @@ int UmqRxOps::UmqPollAndRefillRx(umq_buf_t **buf, uint32_t max_buf_size)
         PROF_START(UMQ_BUF_ALLOC);
         uint32_t sc_counts[UMQ_SIZE_CLASS_MAX] = {0};
         sc_counts[0] = TX_REFILL_THRESHOLD;
-        UBS_VLOG_DEBUG("[RX_PREFILL] RefillRx: total=%u, sc0_count=%u (only 4K SC)\n", TX_REFILL_THRESHOLD, sc_counts[0]);
+        UBS_VLOG_DEBUG("[RX_PREFILL] RefillRx: total=%u, sc0_count=%u (only 4K SC)\n", TX_REFILL_THRESHOLD,
+                       sc_counts[0]);
         umq_buf_t *sc_lists[UMQ_SIZE_CLASS_MAX] = {nullptr};
         for (uint32_t sc = 0; sc < UmqSetting::GetSizeClassCount(); sc++) {
             if (sc_counts[sc] > 0) {

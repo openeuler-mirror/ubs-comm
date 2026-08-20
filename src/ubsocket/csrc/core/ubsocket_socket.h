@@ -100,7 +100,7 @@ public:
         do {
             new_state = ((Version(old) + 1) << 1) | 1;
         } while (!versioned_writable_ready_.compare_exchange_weak(old, new_state, std::memory_order_acq_rel,
-                                                                   std::memory_order_relaxed));
+                                                                  std::memory_order_relaxed));
         return true;
     }
 
@@ -152,6 +152,22 @@ public:
     int NotifyReadable(bool epollout = false);
     int NotifyWritable();
 
+    /* RNR backpressure gate: transport implementations (e.g. UmqSocket) override
+     * this to suppress EPOLLOUT while the receiver is not ready. Default returns
+     * true so pure-TCP / non-RNR transports are unaffected. */
+    virtual bool CanNotifyWritable() const
+    {
+        return true;
+    }
+
+    /* RNR 反压 fatal 断链认领钩子：写路径 (writev/ubs_post) 因反压返回 EAGAIN 时
+     * 调用，顺带检查反压超时；默认无操作，UmqSocket 重载后执行断链。
+     * 返回 true 表示本线程已执行断链（shutdown + State(CLOSE)）。 */
+    virtual bool FatalIfWriteBlocked()
+    {
+        return false;
+    }
+
     DataRx *GetRx()
     {
         return &rx_;
@@ -186,8 +202,8 @@ protected:
     epoll_data_t added_epoll_data_ = {};                  // 上层关注的 epoll data (written before
                                                           // added_epoll_fd_ is published, read after it is seen)
     std::atomic<uint32_t> versioned_writable_ready_{0x1}; // bit0 为 1 表示已经接收到对端的流控回复报文、poll
-                                                          // tx 已释放出资源，可写。其余 bit1-bit31 表示版本号，
-                                                          // 用以判断在 umq_post 过程中如果有可写通知的情况
+        // tx 已释放出资源，可写。其余 bit1-bit31 表示版本号，
+        // 用以判断在 umq_post 过程中如果有可写通知的情况
 
     Statistics::StatsMgr stats_mgr_ = {};
 
@@ -270,6 +286,11 @@ ALWAYS_INLINE int SocketBase::NotifyReadable(bool epollout)
 
 ALWAYS_INLINE int SocketBase::NotifyWritable()
 {
+    // RNR 反压期间不主动产生 EPOLLOUT 事件
+    if (!CanNotifyWritable()) {
+        return 0;
+    }
+
     const uint32_t current = events_.load(std::memory_order_acquire);
 
     // 如果上层还未关注 EPOLLOUT 事件，说明 UB 链路上的流控回复报文先于 `epoll_ctl(.., MOD, ..)` 到达了.

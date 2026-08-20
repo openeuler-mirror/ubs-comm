@@ -86,7 +86,7 @@ public:
     static uint32_t UBS_SPLIT_TRACE_BUF_CAPACITY;      /* split trace buffer capacity per socket, from env */
     static uint32_t UBS_SPLIT_TRACE_DRAIN_INTERVAL_MS; /* split trace drain interval in ms, from env */
     static SplitTraceLevel UBS_SPLIT_TRACE_LEVEL;      /* split trace level 0 only ubsocket trace, 1 ubsocket and umq */
-    static uint32_t UBS_SPLIT_TRACE_MAX_SOCKETS;      /* max number of sockets to trace, from env */
+    static uint32_t UBS_SPLIT_TRACE_MAX_SOCKETS;       /* max number of sockets to trace, from env */
     static bool UBS_CLI_ENABLED;
     static bool UBS_PROBE_ENABLED;
     static bool UBS_BACKUP_LINK_ENABLED;
@@ -112,6 +112,23 @@ public:
     static uint32_t UBS_TX_POLLER_SPIN_ROUNDS;    /* spin rounds before backoff */
     static uint32_t UBS_TX_POLLER_BACKOFF_MAX_US; /* max backoff sleep in us */
     static uint32_t UBS_TX_POLLER_FALLBACK_MS;    /* fallback timer period in ms */
+
+    /* RNR backpressure flow control (default on): treat the RNR soft signal as
+     * a backpressure notification instead of a fatal error. When on, the socket
+     * is blocked (no EPOLLOUT, writev/ubs_post return EAGAIN) until a successful
+     * TX completion is observed again. The fatal RNR code still disconnects. */
+    static bool UBS_RNR_BACKPRESSURE_ENABLED;
+
+    /* RX high-water batch print threshold: when a single share-JFR event
+     * cycle polls >= this many packets, print a diagnostic line (packet
+     * count + elapsed time). Default POLL_BATCH_MAX (256). 0 disables the
+     * print. */
+    static uint32_t UBS_RX_BATCH_PRINT_THRESHOLD;
+
+    /* RNR 反压 fatal 超时（ms）：写路径 (writev/ubs_post) 与 per-socket poll 路径
+     * 检查到连续反压超过该时长后主动断链（shutdown(SHUT_RD) + State(CLOSE)，
+     * brpc 读到 EOF 后 SetFailed）。0 = 关闭该机制，仅依赖 status=99 重传耗尽断链。 */
+    static uint32_t UBS_RNR_FATAL_TIMEOUT_MS;
 
     /* Design UBSOCKET-READ-TIMEOUT-GEN-CHECK §6: READ_OFFER generation-check
      * feature flag (default off: gradual rollout). When off, the engine reverts
@@ -143,9 +160,9 @@ public:
 
     /* TX-STAT: 发送侧流控统计探测（默认开启） */
     static bool UBS_TX_STAT_ENABLE;
-    static uint32_t UBS_TX_STAT_INTERVAL_MS; /* 采样/落盘间隔，下限 1s */
-    static std::string UBS_TX_STAT_FILE;     /* 落盘文件路径，<pid> 自动展开 */
-    static uint32_t UBS_TX_STAT_MAX_MB;      /* 单文件上限，超限轮转 */
+    static uint32_t UBS_TX_STAT_INTERVAL_MS;   /* 采样/落盘间隔，下限 1s */
+    static std::string UBS_TX_STAT_FILE;       /* 落盘文件路径，<pid> 自动展开 */
+    static uint32_t UBS_TX_STAT_MAX_MB;        /* 单文件上限，超限轮转 */
     static uint32_t UBS_TX_STAT_HEARTBEAT_SEC; /* 0=关闭；>0 时即使无异常也周期打一行 */
 
     static UBHandshakeMode UBS_HAND_SHAKE_MODE;
