@@ -24,6 +24,7 @@
 #include <stdlib.h>
 
 #include "umq_qbuf_pool.h" /* pulls in util_vlog_ctx_t, urpc_id_generator_t, etc. */
+#include "umq_tiny_qbuf_pool.h"
 
 extern "C" {
 
@@ -135,19 +136,13 @@ extern "C" int umq_qbuf_alloc(uint32_t request_size, uint32_t num, umq_alloc_opt
     return -UMQ_ERR_EINVAL;
 }
 
-/* Stubs for umq_huge_qbuf_pool_info_get / umq_tiny_qbuf_pool_info_get.
+/* Stubs for umq_huge_qbuf_pool_info_get.
  * umq_dfx_api.c (now compiled into the tool target) calls these via the
  * umq_stats_qbuf_pool_get(UMQ_INVALID_HANDLE, ...) path. The tool only
- * initialises the normal (SMALL) pool, so huge/tiny pools are not exercised.
- * Returning 0 without modifying stats->num leaves only the normal pool's
- * info entry populated in the stats struct. */
+ * initialises the normal + RX + tiny pools, so huge pool is not exercised.
+ * Returning 0 without modifying stats->num leaves the normal/RX/tiny pools'
+ * info entries populated in the stats struct. */
 extern "C" int umq_huge_qbuf_pool_info_get(umq_qbuf_pool_stats_t *qbuf_pool_stats)
-{
-    (void)qbuf_pool_stats;
-    return 0;
-}
-
-extern "C" int umq_tiny_qbuf_pool_info_get(umq_qbuf_pool_stats_t *qbuf_pool_stats)
 {
     (void)qbuf_pool_stats;
     return 0;
@@ -156,10 +151,10 @@ extern "C" int umq_tiny_qbuf_pool_info_get(umq_qbuf_pool_stats_t *qbuf_pool_stat
 /* Tool-local umq_stats_qbuf_pool_get wrapper.
  * The real umq_dfx_api.c implementation calls umq_qbuf_pool_info_get() +
  * umq_huge_qbuf_pool_info_get() + umq_tiny_qbuf_pool_info_get() when umqh is
- * UMQ_INVALID_HANDLE. The tool only initialises the normal (SMALL) pool, so
- * the huge/tiny calls are no-ops (the stubs above). This wrapper forwards
- * directly to umq_qbuf_pool_info_get (compiled into the tool target via
- * umq_qbuf_pool.c) — skipping the huge/tiny dispatch — and lets the tool
+ * UMQ_INVALID_HANDLE. The tool initialises normal + RX + tiny pools, so
+ * the huge call is a no-op (the stub above). This wrapper forwards
+ * directly to umq_qbuf_pool_info_get + umq_tiny_qbuf_pool_info_get (both
+ * compiled into the tool target) — skipping the huge dispatch — and lets the tool
  * avoid linking umq_dfx_api.c (which would drag in umq_inner.h / perf.h and
  * the transport-layer dependency chain). */
 extern "C" int umq_stats_qbuf_pool_get(uint64_t umqh, umq_qbuf_pool_stats_t *qbuf_pool_stats)
@@ -172,5 +167,7 @@ extern "C" int umq_stats_qbuf_pool_get(uint64_t umqh, umq_qbuf_pool_stats_t *qbu
         return -UMQ_ERR_EINVAL;
     }
     qbuf_pool_stats->num = 0;
-    return umq_qbuf_pool_info_get(qbuf_pool_stats);
+    (void)umq_qbuf_pool_info_get(qbuf_pool_stats);
+    (void)umq_tiny_qbuf_pool_info_get(qbuf_pool_stats);
+    return 0;
 }
