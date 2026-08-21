@@ -89,7 +89,8 @@ int UmqTpTxEpollRunnerOps::ProcessOneEvent(const struct epoll_event &event)
             poll_cnt = UmqTxHelper::PollUmqTx(args, [tx_epoll_event](umq_buf_t *qbuf) {
                 auto buf_pro = (umq_buf_pro_t *)qbuf->qbuf_ext;
                 auto socket_fd = static_cast<int>(buf_pro->umq_ctx);
-                auto socket_ptr = ArraySet<Socket>::GetInstance().GetItem(socket_fd).Get();
+                auto sock_ref = ArraySet<Socket>::GetInstance().GetItem(socket_fd);
+                auto *socket_ptr = sock_ref.Get();
                 if (socket_ptr == nullptr) {
                     UBS_VLOG_DEBUG("socket is NULL in socket fd=%d\n in TX CQE error", socket_fd);
                     return;
@@ -146,8 +147,9 @@ int UmqTpTxEpollRunnerOps::ProcessOneEvent(const struct epoll_event &event)
                 // 取数据, 预期返回 0 表示 EOF. 之后 brpc 会自动处理 socket 的关闭.
                 auto buf_pro = (umq_buf_pro_t *)qbuf->qbuf_ext;
                 auto socket_fd = static_cast<int>(buf_pro->umq_ctx);
-                auto socket_ptr = ArraySet<Socket>::GetInstance().GetItem(socket_fd).Get();
-                if (socket_ptr) {
+                auto sock_ref = ArraySet<Socket>::GetInstance().GetItem(socket_fd);
+                auto *socket_ptr = sock_ref.Get();
+                if (socket_ptr != nullptr) {
                     LibcApi::shutdown(socket_fd, SHUT_RD);
                     UBS_VLOG_DEBUG("closing socket fd=%d\n in TX CQE error for TP TX", socket_fd);
                     socket_ptr->State(SOCK_STAT_CLOSE);

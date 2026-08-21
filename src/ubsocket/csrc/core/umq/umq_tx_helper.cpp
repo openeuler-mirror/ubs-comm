@@ -409,7 +409,8 @@ int UmqTxHelper::PollUmqTxForFcReturn(uint64_t umq_handle)
     int ret = PollUmqTx(poll_args, [](umq_buf_t *qbuf) {
         auto buf_pro = (umq_buf_pro_t *)qbuf->qbuf_ext;
         auto socket_fd = static_cast<int>(buf_pro->umq_ctx);
-        auto socket_ptr = ArraySet<Socket>::GetInstance().GetItem(socket_fd).Get();
+        auto sock_ref = ArraySet<Socket>::GetInstance().GetItem(socket_fd);
+        auto *socket_ptr = sock_ref.Get();
         if (socket_ptr == nullptr) {
             UBS_VLOG_DEBUG("socket is NULL in socket fd=%d\n in TX CQE error for FC", socket_fd);
             return;

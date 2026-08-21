@@ -36,6 +36,7 @@
 
 using ock::ubs::ArraySet;
 using ock::ubs::Socket;
+using ock::ubs::SocketPtr;
 using ock::ubs::umq::UmqSetting;
 using ock::ubs::umq::UmqSocket;
 
@@ -471,6 +472,7 @@ private:
 
         while (sentCount < mProbeBatch) {
             ProbeTimeInfo info;
+            SocketPtr sockRef;
             UmqSocket *sockObj = nullptr;
 
             {
@@ -481,7 +483,8 @@ private:
                 }
                 // 获取 fd 和 对象指针
                 int fd = mRecvQueue[mQueueSt].mSockFd;
-                sockObj = ((UmqSocket *)ArraySet<Socket>::GetInstance().GetItem(fd).Get());
+                sockRef = ArraySet<Socket>::GetInstance().GetItem(fd);
+                sockObj = static_cast<UmqSocket *>(sockRef.Get());
                 // 获取有效数据
                 if (sockObj) {
                     info = mRecvQueue[mQueueSt].mProbeInfo;
