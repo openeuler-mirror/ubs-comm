@@ -460,12 +460,11 @@ void UmqTxHelper::HandleRnrNotify(Socket *sock, umq_buf_t *buf, std::unordered_s
         }
     }
 
-    // RNR 软反压通知 buffer：数据 WR 仍在途（URMA 持续重传 / bonding 路径切换
-    // 可能复用该 userctx 重发），不能提前释放。若此处 umq_buf_free，bonding
-    // 重发完成后新 CQE 携带同一已释放 buf 回来 → double free。buf 及 qbuf 链表
-    // 保持完整，由最终 CQE（重传成功 status=0，或重试耗尽 status=99）走正常
-    // 释放路径处理；若此处切断 QBUF_LIST_NEXT，最终 CQE 遍历链表时会因
-    // total_data_size 未归零而误判 FATAL。
+    // 软反压通知 buffer：数据 WR 仍在途，仅释放通知 buffer，不 decref 数据 Block
+    if (buf != nullptr) {
+        QBUF_LIST_NEXT(buf) = nullptr;
+        UmqApi::umq_buf_free(buf);
+    }
 }
 
 Block *UmqTxHelper::DataToBlock(void *data)

@@ -331,12 +331,8 @@ bool UmqShareJfrEpollRunnerOps::RxPollQuantum(uint64_t main_umq, int *total_poll
         /* Classify by raw block size (not IOBUF_DIFF-adjusted): UMQ-internal
          * prefill bufs carry data_size=4096 (no headroom), which would be
          * misclassified as SC[1] by the IOBUF_DIFF-adjusted boundary (4064).
-         * RX pool only has 4KB blocks (SC[0]); SC[1]+ counts are dropped.
-         * 用 pollNum 而非 ioPollNum 遍历：被 SiftSocketEventsWithUmqBuffers
-         * 释放的 big_ctrl buf 已置 null（仍占用数组槽位），CountRXBufByClass
-         * 内部跳过 null，故遍历范围须覆盖全部 pollNum 个槽位才能统计到
-         * 数组尾部的存活 buf。 */
-        UmqSetting::CountRXBufByClass(buf, pollNum, sc_counts, UMQ_SIZE_CLASS_MAX);
+         * RX pool only has 4KB blocks (SC[0]); SC[1]+ counts are dropped. */
+        UmqSetting::CountRXBufByClass(buf, ioPollNum, sc_counts, UMQ_SIZE_CLASS_MAX);
         for (uint32_t sc = UMQ_RX_POOL_SIZE_CLASS_COUNT; sc < UMQ_SIZE_CLASS_MAX; ++sc) {
             sc_counts[sc] = 0;
         }
@@ -577,7 +573,6 @@ void UmqShareJfrEpollRunnerOps::SiftSocketEventsWithUmqBuffers(umq_buf_t **buf, 
             }
             QBUF_LIST_NEXT(buf[i]) = nullptr;
             UmqApi::umq_buf_free(buf[i]);
-            buf[i] = nullptr;
             continue;
         }
 
@@ -647,10 +642,6 @@ void UmqShareJfrEpollRunnerOps::SiftSocketEventsWithUmqBuffers(umq_buf_t **buf, 
                         last_force_drained_fd = socket_fd;
                     }
                 }
-                /* HandleRxControl 已消费/释放该 buf（READ_DONE/ABORT 分支会
-                 * umq_buf_free(qbuf)），置 null 避免后续 CountBufByClass
-                 * 遍历到已释放 buf（UAF → data_size 垃圾值 → rx pool 报错）。 */
-                buf[i] = nullptr;
                 continue;
             }
         }
