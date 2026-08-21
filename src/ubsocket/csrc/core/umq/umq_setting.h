@@ -21,6 +21,10 @@ namespace ock {
 namespace ubs {
 namespace umq {
 
+/* RX pool only carries 4KB blocks (SC[0]). Bigger bufs (READ dest from
+ * DoReadOffer) belong to NORMAL pool and must not be refilled into RX pool. */
+constexpr uint32_t UMQ_RX_POOL_SIZE_CLASS_COUNT = 1;
+
 
 class UmqSetting {
 public:
@@ -32,11 +36,15 @@ public:
 
     static uint32_t GetSizeClassCount() noexcept;
 
-    static uint32_t GetSizeClassByDataSize(uint32_t data_size) noexcept;
-
     static void GetRXBufCountsByClass(uint32_t total, uint32_t *counts, uint32_t count_size) noexcept;
 
-    static void CountBufByClass(umq_buf_t **buf, int buf_num, uint32_t *counts, uint32_t count_size) noexcept;
+    /* Classify polled RX bufs by total block footprint (data_size +
+     * headroom_size) against the raw block size. RX pool blocks are 4KB;
+     * UMQ-internal prefill bufs carry data_size=4096 with headroom=0 (total
+     * 4096), while ubsocket bufs carry data_size=4064 with headroom=32 (total
+     * 4096). Both fit in SC[0]. The IOBUF_DIFF-adjusted boundary (4064) or
+     * data_size-only check would misclassify the former as SC[1]. */
+    static void CountRXBufByClass(umq_buf_t **buf, int buf_num, uint32_t *counts, uint32_t count_size) noexcept;
 
     static umq_buf_t *MergeBufLists(umq_buf_t **lists, uint32_t *counts, uint32_t count_size) noexcept;
 
