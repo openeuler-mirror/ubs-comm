@@ -383,11 +383,6 @@ void UmqSetting::CountRXBufByClass(umq_buf_t **buf, int buf_num, uint32_t *count
 {
     memset(counts, 0, sizeof(uint32_t) * count_size);
     for (int i = 0; i < buf_num; i++) {
-        /* 被 SiftSocketEventsWithUmqBuffers 释放的 big_ctrl buf 已置 null（仍占
-         * 数组槽位），跳过避免 UAF 读已释放 buf。 */
-        if (buf[i] == nullptr) {
-            continue;
-        }
         /* Classify by total block footprint (data + headroom), which reflects
          * the physical block size the buf occupies. UMQ-internal prefill bufs
          * carry data_size=4096 with headroom_size=0 (total 4096); ubsocket
