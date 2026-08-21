@@ -2468,6 +2468,18 @@ bool UbsBigdata::HandleTxCompletion(const SocketPtr &sock, umq_buf_t *qbuf, uint
      * transaction complete (design §6.3). */
     if (pro->opcode == UMQ_OPC_READ) {
         PROF_START(UBS_NATIVE_TX_CQE_READ);
+        /* RNR 软反压通知（status=10）：URMA bondp 重试中上报的通知 CQE，数据 WR
+         * 仍在途，不是最终完成。若在此处累计完成计数（MarkDataWrComplete），
+         * wr_total=1 时第一次 status=10 即 completed==wr_total → 误触发 FinalizeIo
+         * 提前释放 READ buf + 断链，而 bondp 重试完成后新 CQE 携带同一 buf →
+         * double free / UAF。此处返回 false，让 PollUmqTxInternal 统一走
+         * HandleRnrNotify（仅置反压、不释放 buf），由最终 CQE（status=0 成功 /
+         * status=99 耗尽）走正常路径释放。 */
+        if (qbuf->status == static_cast<umq_buf_status_t>(10)) {
+            PROF_END(UBS_NATIVE_TX_CQE_READ, true);
+            PROF_END(UBS_NATIVE_HANDLE_TX_COMPLETION, true);
+            return false;
+        }
         auto *slot = reinterpret_cast<detail::UbsBigQbufSlot *>(pro->user_ctx);
         if (slot == nullptr) {
             qbuf->qbuf_next = nullptr;
@@ -2532,6 +2544,15 @@ bool UbsBigdata::HandleTxCompletion(const SocketPtr &sock, umq_buf_t *qbuf, uint
         if (qbuf->buf_data == nullptr || qbuf->data_size < UBS_CTRL_HDR_SIZE) {
             PROF_END(UBS_NATIVE_TX_CQE_CTRL, false);
             PROF_END(UBS_NATIVE_HANDLE_TX_COMPLETION, false);
+            return false;
+        }
+        /* RNR 软反压通知（status=10）：控制消息 WR 仍在 bondp 重试中，不能提前
+         * umq_buf_free——否则 bondp 复用 user_ctx 重发完成后新 CQE 携带同一 buf
+         * → double free。返回 false，由 PollUmqTxInternal 统一走 HandleRnrNotify
+         * （仅置反压不释放），最终 CQE 走正常路径释放。 */
+        if (qbuf->status == static_cast<umq_buf_status_t>(10)) {
+            PROF_END(UBS_NATIVE_TX_CQE_CTRL, true);
+            PROF_END(UBS_NATIVE_HANDLE_TX_COMPLETION, true);
             return false;
         }
         UBS_DATAPATH_LOG("[datapath] control SEND TX CQE (big), status: %d\n", qbuf->status);
