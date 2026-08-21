@@ -371,16 +371,6 @@ uint32_t UmqSetting::GetIOBufSize() noexcept
     return GetIOBufSizeByClass(0);
 }
 
-uint32_t UmqSetting::GetSizeClassByDataSize(uint32_t data_size) noexcept
-{
-    for (uint32_t sc = 0; sc < UMQ_SIZE_CLASS_COUNT; sc++) {
-        if (data_size <= UMQ_EXPLICIT_BLOCK_SIZES[sc] - IOBUF_DIFF) {
-            return sc;
-        }
-    }
-    return UMQ_SIZE_CLASS_COUNT - 1;
-}
-
 void UmqSetting::GetRXBufCountsByClass(uint32_t total, uint32_t *counts, uint32_t count_size) noexcept
 {
     memset(counts, 0, sizeof(uint32_t) * count_size);
@@ -389,13 +379,28 @@ void UmqSetting::GetRXBufCountsByClass(uint32_t total, uint32_t *counts, uint32_
     }
 }
 
-void UmqSetting::CountBufByClass(umq_buf_t **buf, int buf_num, uint32_t *counts, uint32_t count_size) noexcept
+void UmqSetting::CountRXBufByClass(umq_buf_t **buf, int buf_num, uint32_t *counts, uint32_t count_size) noexcept
 {
     memset(counts, 0, sizeof(uint32_t) * count_size);
     for (int i = 0; i < buf_num; i++) {
-        uint32_t sc = GetSizeClassByDataSize(buf[i]->data_size);
-        if (sc < count_size)
+        /* Classify by total block footprint (data + headroom), which reflects
+         * the physical block size the buf occupies. UMQ-internal prefill bufs
+         * carry data_size=4096 with headroom_size=0 (total 4096); ubsocket
+         * PrefillRx bufs carry data_size=4064 with headroom_size=32 (total
+         * 4096). Both fit in a 4KB RX pool block → SC[0]. */
+        uint32_t total = buf[i]->data_size + buf[i]->headroom_size;
+        uint32_t sc = 0;
+        for (; sc < UMQ_SIZE_CLASS_COUNT; sc++) {
+            if (total <= UMQ_EXPLICIT_BLOCK_SIZES[sc]) {
+                break;
+            }
+        }
+        if (sc == UMQ_SIZE_CLASS_COUNT) {
+            sc = UMQ_SIZE_CLASS_COUNT - 1;
+        }
+        if (sc < count_size) {
             counts[sc]++;
+        }
     }
 }
 

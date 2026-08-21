@@ -328,7 +328,14 @@ bool UmqShareJfrEpollRunnerOps::RxPollQuantum(uint64_t main_umq, int *total_poll
         umq_alloc_option_t alloc_option = {UMQ_ALLOC_FLAG_HEAD_ROOM_SIZE | UMQ_ALLOC_FLAG_POOL_TYPE,
                                            sizeof(ock::ubs::Block), UMQ_ALLOC_POOL_RX};
         uint32_t sc_counts[UMQ_SIZE_CLASS_MAX] = {0};
-        UmqSetting::CountBufByClass(buf, ioPollNum, sc_counts, UMQ_SIZE_CLASS_MAX);
+        /* Classify by raw block size (not IOBUF_DIFF-adjusted): UMQ-internal
+         * prefill bufs carry data_size=4096 (no headroom), which would be
+         * misclassified as SC[1] by the IOBUF_DIFF-adjusted boundary (4064).
+         * RX pool only has 4KB blocks (SC[0]); SC[1]+ counts are dropped. */
+        UmqSetting::CountRXBufByClass(buf, ioPollNum, sc_counts, UMQ_SIZE_CLASS_MAX);
+        for (uint32_t sc = UMQ_RX_POOL_SIZE_CLASS_COUNT; sc < UMQ_SIZE_CLASS_MAX; ++sc) {
+            sc_counts[sc] = 0;
+        }
         umq_buf_t *sc_lists[UMQ_SIZE_CLASS_MAX] = {nullptr};
         for (uint32_t sc = 0; sc < UmqSetting::GetSizeClassCount(); sc++) {
             if (sc_counts[sc] > 0) {
