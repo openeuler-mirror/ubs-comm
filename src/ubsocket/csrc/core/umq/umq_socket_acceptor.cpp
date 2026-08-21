@@ -259,11 +259,11 @@ Result UmqAcceptorOps::DoUbAccept(SocketPtr socketPtr, umq_used_ports_t &used_po
     if (topo_type_ == UMQ_TOPO_TYPE_CLOS) {
         for (uint8_t i = 0; i < used_ports.num; ++i) {
             const auto &p = used_ports.port[i].bs;
-            if (PortCooldownManager::IsPortInCooldown(socketPtr->conn_info_.peer_ip, used_ports.port[i])) {
+            if (PortCooldownManager::IsPortInCooldown(used_ports.port[i])) {
                 UBS_VLOG_WARN("used_ports[%u]: src_port(chip=%u,die=%u,port=%u) is down, skipped. Peer eid: " EID_FMT
                               ", Peer IP: %s, fd: %d\n",
                               i, p.chip_id, p.die_id, p.port_idx, EID_ARGS(umq_conn_info_.peer_eid),
-                              socketPtr->conn_info_.peer_ip, fd);
+                              umq_conn_info_.peer_ip, fd);
                 return UBS_UMQ_BIND | UBS_DEGRADABLE_MASK;
             }
         }
@@ -544,16 +544,13 @@ Result UmqAcceptorOps::AcceptNegotiate(SocketPtr socketPtr)
         }
     }
 
-    // 存储版本信息
+    // 5. 存储版本信息
     umqSocket->SetNegotiatedVersion(negotiated_version);
     umqSocket->SetPeerVersion(peer_version);
     /* design §4.2: store peer RPC timeout for receiver ctx deadline and sender
      * pinned deadline (effective_timeout = local!=0 ? local : peer). */
     umqSocket->SetPeerRpcTimeoutMs(req.rpc_timeout_ms);
 
-    topo_type_ = UmqBackend::GetTopoType();
-    umq_conn_info_.SetPeerIp(socketPtr->conn_info_.peer_ip);
-    
     // 在选择裸设备通信时，不需要再选路
     if (GlobalSetting::LINK_SELECTION_POLICY == LinkSelectionPolicy::RAW_DEVICE) {
         umq_conn_info_.conn_eid = UmqSetting::UMQ_LOCAL_EID;

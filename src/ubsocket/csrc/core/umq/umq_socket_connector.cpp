@@ -571,7 +571,7 @@ Result UmqConnectorOps::DoUbConnect(const UmqSocketPtr &umq_socket, umq_used_por
     if (topo_type_ == UMQ_TOPO_TYPE_CLOS) {
         for (uint8_t i = 0; i < used_ports.num; ++i) {
             const auto &p = used_ports.port[i].bs;
-            if (PortCooldownManager::IsPortInCooldown(umq_conn_info_.peer_ip, used_ports.port[i])) {
+            if (PortCooldownManager::IsPortInCooldown(used_ports.port[i])) {
                 UBS_VLOG_WARN("used_ports[%u]: src_port(chip=%u,die=%u,port=%u) is down, skipped. Peer eid: " EID_FMT
                               ", Peer IP: %s, fd: %d\n",
                               i, p.chip_id, p.die_id, p.port_idx, EID_ARGS(umq_conn_info_.peer_bonding_eid),
