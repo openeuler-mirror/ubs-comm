@@ -10,6 +10,8 @@
 */
 #include "ubsocket_socket_helper.h"
 
+#include "core/ubsocket_event_epoll.h"
+
 namespace ock {
 namespace ubs {
 bool SocketConnHelper::IsUbsConnection(const int &fd)
@@ -97,30 +99,56 @@ ssize_t SocketConnHelper::SendSocketData(int fd, const void *buf, size_t size, u
     ssize_t sent = 0;
     size_t total = size;
     auto start_ms = GetTimeMs();
+
+    struct pollfd pfd;
+    pfd.fd = fd;
+    pfd.events = POLLOUT;
+
     while (total != 0) {
-        if (IsTimeout(start_ms, timeout_ms)) {
-            errno = ETIMEDOUT;
-            return sent;
-        }
         sent = LibcApi::send(fd, cur, total, MSG_NOSIGNAL);
-        if (errno == EAGAIN) {
-            // reset errno to 0
-            errno = 0;
-            if (sent > 0) {
-                total -= sent;
-                cur += sent;
-            }
+        if (sent >= 0) {
+            total -= sent;
+            cur += sent;
             continue;
         }
-        if (sent <= 0 || errno != 0) {
+
+        if (errno == EAGAIN || errno == EWOULDBLOCK) {
+            uint64_t now_ms = GetTimeMs();
+            uint64_t elapsed_ms = now_ms - start_ms;
+            if (elapsed_ms >= timeout_ms) {
+                errno = ETIMEDOUT;
+                return sent;
+            }
+
+            // 先尝试 yield, 不再占着 brpc worker 不放
+            PollerYield();
+
+            // 当再次调度到时，大概率可写了
+            uint32_t remaining_ms = std::min(timeout_ms - elapsed_ms, static_cast<uint64_t>(SEND_RECV_POLL_SLICE_MS));
+            int poll_ret = poll(&pfd, 1, remaining_ms);
+            if (poll_ret > 0) {
+                continue;
+            }
+
+            // 在限定时间内仍旧不可写，再次尝试 yield 出去，不占着 brpc worker.
+            if (poll_ret == 0) {
+                PollerYield();
+            } else if (errno == EINTR) {
+                continue;
+            } else {
+                UBS_VLOG_ERR("poll() failed, ret: %d, errno: %d, errmsg: %s, fd: %d\n", poll_ret, errno,
+                             Func::Error2Str(errno), fd);
+                return sent;
+            }
+        } else {
+            if (errno == EINTR) {
+                continue;
+            }
+
             UBS_VLOG_ERR("send() failed, ret: %zd, errno: %d, errmsg: %s, sent: %zd\n", sent, errno,
                          Func::Error2Str(errno), sent);
             return sent;
-        } else {
-            UBS_VLOG_DEBUG("Send socket message successful, fd: %d, sent = %zd, total: %zu\n", fd, sent, size);
         }
-        total -= sent;
-        cur += sent;
     }
     return size;
 }
@@ -152,7 +180,6 @@ ssize_t SocketConnHelper::RecvSocketData(int fd, const void *buf, size_t size, u
         }
 
         if (errno == EAGAIN || errno == EWOULDBLOCK) {
-            errno = 0;
             uint64_t now_ms = GetTimeMs();
             uint64_t elapsed_ms = now_ms - start_ms;
             if (elapsed_ms >= timeout_ms) {
@@ -160,21 +187,25 @@ ssize_t SocketConnHelper::RecvSocketData(int fd, const void *buf, size_t size, u
                 return received;
             }
 
-            uint32_t remaining_ms = timeout_ms - elapsed_ms;
-            int poll_ret = poll(&pfd, 1, remaining_ms);
-            if (poll_ret < 0) {
-                if (errno == EINTR) {
-                    continue;
-                }
+            // 先尝试 yield，不再占着 brpc worker 不放
+            PollerYield();
 
+            // 当再次调度到时，大概率可读了
+            uint32_t remaining_ms = std::min(timeout_ms - elapsed_ms, static_cast<uint64_t>(SEND_RECV_POLL_SLICE_MS));
+            int poll_ret = poll(&pfd, 1, remaining_ms);
+            if (poll_ret > 0) {
+                continue;
+            }
+
+            // 在限定时间内仍旧无数据可读，再次尝试 yield 出去，不占着 brpc worker.
+            if (poll_ret == 0) {
+                PollerYield();
+            } else if (errno == EINTR) {
+                continue;
+            } else {
                 UBS_VLOG_ERR("poll() failed, ret: %d, errno: %d, errmsg: %s, fd: %d\n", poll_ret, errno,
                              Func::Error2Str(errno), fd);
                 return received;
-            } else if (poll_ret == 0) {
-                errno = ETIMEDOUT;
-                return received;
-            } else {
-                continue;
             }
         } else {
             if (errno == EINTR) {

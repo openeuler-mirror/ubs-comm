@@ -153,6 +153,7 @@ constexpr uint32_t TX_SGE_MAX = 1;
  * accumulated bytes exceed UNSOLICITED_BYTES_MAX will generate a solicited interrupt event at remote */
 constexpr uint32_t TX_UNSOLICITED_BYTES_MAX = 1048576;
 constexpr uint32_t NEGOTIATE_TIMEOUT_MS = 200000;
+constexpr uint32_t SEND_RECV_POLL_SLICE_MS = 10;
 constexpr uint32_t FLUSH_SOCKET_MSG_BUFFER_LEN = 1024;
 constexpr uint32_t FLUSH_TIMEOUT_MS = 200;
 constexpr uint32_t CONTROL_PLANE_TIMEOUT_MS = 200000;

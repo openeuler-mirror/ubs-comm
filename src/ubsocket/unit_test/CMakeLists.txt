@@ -1,3 +1,9 @@
+add_compile_definitions(UBSOCKET_UNIT_TEST)
+include_directories(
+  ${UBSOCKET_BASE_DIR}/csrc/
+  ${UBSOCKET_BASE_DIR}/csrc/common
+)
+
 add_subdirectory(umq)
 
 add_executable(ubsocket_signal_handler_test "")
@@ -32,6 +38,17 @@ target_link_libraries(ubsocket_signal_handler_test
 target_sources(ubsocket_signal_handler_test
   PRIVATE
     ubsocket_signal_handler_test.cpp
+)
+
+add_executable(ubsocket_socket_helper_test ubsocket_socket_helper_test.cpp)
+add_test(NAME ubsocket_socket_helper_test COMMAND ubsocket_socket_helper_test)
+set_target_properties(ubsocket_socket_helper_test PROPERTIES RUNTIME_OUTPUT_DIRECTORY ${PROJECT_BINARY_DIR})
+target_link_libraries(ubsocket_socket_helper_test
+  PRIVATE
+    ubsocket_static
+    mockcpp
+    GTest::gtest_main
+    pthread
 )
 
 add_executable(ubsocket_ring_buffer_test "")
