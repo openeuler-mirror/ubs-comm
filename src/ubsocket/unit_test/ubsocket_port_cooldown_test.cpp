@@ -63,49 +63,85 @@ TEST_F(PortCooldownTest, GetCooldownSec_ReturnsConfiguredValue)
     EXPECT_EQ(PortCooldownManager::GetCooldownSec(), 120u);
 }
 
-// --- Mark and Is ---
+// --- Mark and Is (same peer) ---
 
 TEST_F(PortCooldownTest, IsPortInCooldown_NotMarkedReturnsFalse)
 {
     umq_port_id_t port = MakePort(0, 0, 1);
-    EXPECT_FALSE(PortCooldownManager::IsPortInCooldown(port));
+    EXPECT_FALSE(PortCooldownManager::IsPortInCooldown("10.0.0.1", port));
 }
 
 TEST_F(PortCooldownTest, MarkPortInCooldown_ThenIsPortInCooldownReturnsTrue)
 {
     umq_port_id_t port = MakePort(1, 0, 5);
-    PortCooldownManager::MarkPortInCooldown(port);
-    EXPECT_TRUE(PortCooldownManager::IsPortInCooldown(port));
+    PortCooldownManager::MarkPortInCooldown("10.0.0.1", port);
+    EXPECT_TRUE(PortCooldownManager::IsPortInCooldown("10.0.0.1", port));
 }
 
 TEST_F(PortCooldownTest, DifferentPorts_IndependentCooldown)
 {
+    const char *peer = "10.0.0.1";
     umq_port_id_t portA = MakePort(0, 0, 10);
     umq_port_id_t portB = MakePort(0, 0, 20);
 
-    PortCooldownManager::MarkPortInCooldown(portA);
-    EXPECT_TRUE(PortCooldownManager::IsPortInCooldown(portA));
-    EXPECT_FALSE(PortCooldownManager::IsPortInCooldown(portB));
+    PortCooldownManager::MarkPortInCooldown(peer, portA);
+    EXPECT_TRUE(PortCooldownManager::IsPortInCooldown(peer, portA));
+    EXPECT_FALSE(PortCooldownManager::IsPortInCooldown(peer, portB));
 }
 
 TEST_F(PortCooldownTest, DifferentChips_DifferentPorts)
 {
+    const char *peer = "10.0.0.1";
     umq_port_id_t portA = MakePort(0, 0, 3);
     umq_port_id_t portB = MakePort(1, 0, 3);
 
-    PortCooldownManager::MarkPortInCooldown(portA);
-    EXPECT_TRUE(PortCooldownManager::IsPortInCooldown(portA));
-    EXPECT_FALSE(PortCooldownManager::IsPortInCooldown(portB));
+    PortCooldownManager::MarkPortInCooldown(peer, portA);
+    EXPECT_TRUE(PortCooldownManager::IsPortInCooldown(peer, portA));
+    EXPECT_FALSE(PortCooldownManager::IsPortInCooldown(peer, portB));
 }
 
 TEST_F(PortCooldownTest, DifferentDies_DifferentPorts)
 {
+    const char *peer = "10.0.0.1";
     umq_port_id_t portA = MakePort(0, 0, 7);
     umq_port_id_t portB = MakePort(0, 1, 7);
 
-    PortCooldownManager::MarkPortInCooldown(portA);
-    EXPECT_TRUE(PortCooldownManager::IsPortInCooldown(portA));
-    EXPECT_FALSE(PortCooldownManager::IsPortInCooldown(portB));
+    PortCooldownManager::MarkPortInCooldown(peer, portA);
+    EXPECT_TRUE(PortCooldownManager::IsPortInCooldown(peer, portA));
+    EXPECT_FALSE(PortCooldownManager::IsPortInCooldown(peer, portB));
+}
+
+// --- Peer isolation (the core new behavior) ---
+
+TEST_F(PortCooldownTest, SamePort_DifferentPeers_IndependentCooldown)
+{
+    umq_port_id_t port = MakePort(7, 7, 7);
+
+    PortCooldownManager::MarkPortInCooldown("10.0.0.1", port);
+    EXPECT_TRUE(PortCooldownManager::IsPortInCooldown("10.0.0.1", port));
+    EXPECT_FALSE(PortCooldownManager::IsPortInCooldown("10.0.0.2", port));
+}
+
+TEST_F(PortCooldownTest, MarkPeerA_DoesNotAffectPeerB_SamePort)
+{
+    umq_port_id_t port = MakePort(8, 8, 8);
+
+    PortCooldownManager::MarkPortInCooldown("172.16.0.1", port);
+    PortCooldownManager::MarkPortInCooldown("172.16.0.2", MakePort(8, 8, 9)); // different port on B
+    EXPECT_TRUE(PortCooldownManager::IsPortInCooldown("172.16.0.1", port));
+    EXPECT_FALSE(PortCooldownManager::IsPortInCooldown("172.16.0.2", port));
+}
+
+// --- Null/empty/invalid peer fallback (global port cooldown, backward compatible) ---
+
+TEST_F(PortCooldownTest, NullPeer_FallbackToGlobalPortCooldown)
+{
+    umq_port_id_t port = MakePort(10, 10, 10);
+    PortCooldownManager::MarkPortInCooldown(nullptr, port);
+    // nullptr / empty string / invalid string all normalize to 0 and share the same fallback key
+    EXPECT_TRUE(PortCooldownManager::IsPortInCooldown(nullptr, port));
+    EXPECT_TRUE(PortCooldownManager::IsPortInCooldown("", port));
+    EXPECT_TRUE(PortCooldownManager::IsPortInCooldown("not-an-ip", port));
 }
 
 // --- Cooldown expiration ---
@@ -113,31 +149,34 @@ TEST_F(PortCooldownTest, DifferentDies_DifferentPorts)
 TEST_F(PortCooldownTest, CooldownExpires_AfterDuration)
 {
     GlobalSetting::UBS_PORT_COOLDOWN_SEC = 1;
+    const char *peer = "10.0.0.1";
     umq_port_id_t port = MakePort(2, 0, 99);
 
-    PortCooldownManager::MarkPortInCooldown(port);
-    EXPECT_TRUE(PortCooldownManager::IsPortInCooldown(port));
+    PortCooldownManager::MarkPortInCooldown(peer, port);
+    EXPECT_TRUE(PortCooldownManager::IsPortInCooldown(peer, port));
 
     // Wait for cooldown to expire (1 sec + small margin for timing)
     std::this_thread::sleep_for(std::chrono::milliseconds(1100));
 
     // IsPortInCooldown does lazy cleanup of expired entries
-    EXPECT_FALSE(PortCooldownManager::IsPortInCooldown(port));
+    EXPECT_FALSE(PortCooldownManager::IsPortInCooldown(peer, port));
 }
 
 TEST_F(PortCooldownTest, CooldownNotExpired_BeforeDuration)
 {
     GlobalSetting::UBS_PORT_COOLDOWN_SEC = 60;
+    const char *peer = "10.0.0.1";
     umq_port_id_t port = MakePort(3, 0, 42);
 
-    PortCooldownManager::MarkPortInCooldown(port);
-    EXPECT_TRUE(PortCooldownManager::IsPortInCooldown(port));
+    PortCooldownManager::MarkPortInCooldown(peer, port);
+    EXPECT_TRUE(PortCooldownManager::IsPortInCooldown(peer, port));
 }
 
-// --- GetPortHash ---
+// --- reserved field does not affect identity ---
 
-TEST_F(PortCooldownTest, GetPortHash_SameChipDiePort_ProducesSameHash)
+TEST_F(PortCooldownTest, SameChipDiePort_DifferentReserved_ProducesSameEntry)
 {
+    const char *peer = "10.0.0.1";
     umq_port_id_t p1 = MakePort(0xAA, 0xBB, 0xCC);
     umq_port_id_t p2 = MakePort(0xAA, 0xBB, 0xCC);
     // reserved field differs but should not affect hash
@@ -145,18 +184,19 @@ TEST_F(PortCooldownTest, GetPortHash_SameChipDiePort_ProducesSameHash)
     p2.bs.reserved = 0x22;
 
     // Both should map to same cooldown state
-    PortCooldownManager::MarkPortInCooldown(p1);
-    EXPECT_TRUE(PortCooldownManager::IsPortInCooldown(p2));
+    PortCooldownManager::MarkPortInCooldown(peer, p1);
+    EXPECT_TRUE(PortCooldownManager::IsPortInCooldown(peer, p2));
 }
 
-// --- Mark same port multiple times ---
+// --- Mark same (peer, port) multiple times ---
 
-TEST_F(PortCooldownTest, MarkSamePortTwice_StillInCooldown)
+TEST_F(PortCooldownTest, MarkSamePeerPortTwice_StillInCooldown)
 {
+    const char *peer = "10.0.0.1";
     umq_port_id_t port = MakePort(4, 0, 50);
-    PortCooldownManager::MarkPortInCooldown(port);
-    PortCooldownManager::MarkPortInCooldown(port);
-    EXPECT_TRUE(PortCooldownManager::IsPortInCooldown(port));
+    PortCooldownManager::MarkPortInCooldown(peer, port);
+    PortCooldownManager::MarkPortInCooldown(peer, port);
+    EXPECT_TRUE(PortCooldownManager::IsPortInCooldown(peer, port));
 }
 
 // --- Lazy cleanup (non-expired entries survive) ---
@@ -164,17 +204,18 @@ TEST_F(PortCooldownTest, MarkSamePortTwice_StillInCooldown)
 TEST_F(PortCooldownTest, LazyCleanup_OnlyRemovesExpiredEntries)
 {
     GlobalSetting::UBS_PORT_COOLDOWN_SEC = 1;
+    const char *peer = "10.0.0.1";
     umq_port_id_t expiredPort = MakePort(5, 0, 0);
     umq_port_id_t activePort = MakePort(5, 0, 1);
 
     // Mark first port, wait for it to expire
-    PortCooldownManager::MarkPortInCooldown(expiredPort);
+    PortCooldownManager::MarkPortInCooldown(peer, expiredPort);
     std::this_thread::sleep_for(std::chrono::milliseconds(1100));
 
     // Mark second port (still active)
-    PortCooldownManager::MarkPortInCooldown(activePort);
+    PortCooldownManager::MarkPortInCooldown(peer, activePort);
 
     // Check active port — this triggers lazy cleanup of expired
-    EXPECT_FALSE(PortCooldownManager::IsPortInCooldown(expiredPort));
-    EXPECT_TRUE(PortCooldownManager::IsPortInCooldown(activePort));
+    EXPECT_FALSE(PortCooldownManager::IsPortInCooldown(peer, expiredPort));
+    EXPECT_TRUE(PortCooldownManager::IsPortInCooldown(peer, activePort));
 }

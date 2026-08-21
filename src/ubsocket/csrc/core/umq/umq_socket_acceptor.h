@@ -71,7 +71,7 @@ private:
     Result CheckRouteDevAddForAccept(const umq_eid_t &conn_eid, const UmqSocketPtr &sk);
     void BuildNegotiateRsp(NegotiateRsp &rsp);
 
-    umq_topo_type_t topo_type_;
+    umq_topo_type_t topo_type_ = UMQ_TOPO_TYPE_FULLMESH_1D;
 
     // degrade & retry
     bool degradable_ = false;
