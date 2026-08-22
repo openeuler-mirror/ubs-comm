@@ -85,12 +85,19 @@ public:
 
     static void FillEmptyForm(std::ostringstream &oss)
     {
-        static std::once_flag once_flag;
-        std::call_once(once_flag, []() {
-            std::ostringstream title_oss;
-            GetTitle(title_oss);
-            m_title_len = title_oss.str().length();
-        });
+        /* bthread 上禁用 std::call_once（原因见 ubsocket_leaky_singleton.h） */
+        static pthread_mutex_t once_mtx = PTHREAD_MUTEX_INITIALIZER;
+        static std::atomic<bool> once_done{false};
+        if (!once_done.load(std::memory_order_acquire)) {
+            (void)pthread_mutex_lock(&once_mtx);
+            if (!once_done.load(std::memory_order_relaxed)) {
+                std::ostringstream title_oss;
+                GetTitle(title_oss);
+                m_title_len = title_oss.str().length();
+                once_done.store(true, std::memory_order_release);
+            }
+            (void)pthread_mutex_unlock(&once_mtx);
+        }
 
         /* Here, the use if length rather than content comparison is to enhance the efficiency of the comparsion,
          * with the caller ensuring that the content does not deviate from expectations. */

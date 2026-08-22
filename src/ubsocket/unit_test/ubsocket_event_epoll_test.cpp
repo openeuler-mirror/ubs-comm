@@ -2006,7 +2006,7 @@ protected:
     void ResetOnceFlag(EpollRunnerBase &runner)
     {
         auto *cr = reinterpret_cast<EpollRunner<EpollRunnerType::SHARE_JFR_RX_RUNNER> *>(&runner);
-        *reinterpret_cast<int *>(&cr->flag_) = 0;
+        cr->once_done_ = false;
     }
     void CleanupRunner(EpollRunnerBase &runner)
     {
@@ -2034,15 +2034,15 @@ TEST_F(EpollRunnerResetTest, Start_MutexCreateFail_ReturnsError)
     // Actually, the check is: if (mutex_ == nullptr) after create.
     // We need create to return nullptr. Let's use a custom lock ops.
     u_external_lock_ops_t failOps = {};
-    failOps.create = [](int) -> u_mutex_t * { return nullptr; };
-    failOps.destroy = [](u_mutex_t *) {};
+    failOps.create = [](u_mutex_type_t) -> u_mutex_t * { return nullptr; };
+    failOps.destroy = [](u_mutex_t *) -> int { return 0; };
     auto *cr = reinterpret_cast<EpollRunner<EpollRunnerType::SHARE_JFR_RX_RUNNER> *>(&runner);
     auto savedLockOps = LockRegistry::LOCK_OPS;
     LockRegistry::LOCK_OPS = failOps;
     EXPECT_EQ(runner.Start(), -1);
     LockRegistry::LOCK_OPS = savedLockOps;
     // Clean up
-    *reinterpret_cast<int *>(&cr->flag_) = 0;
+    cr->once_done_ = false;
 }
 
 TEST_F(EpollRunnerResetTest, Start_EpollCtlAddFail_ReturnsError)
@@ -2059,7 +2059,7 @@ TEST_F(EpollRunnerResetTest, Start_EpollCtlAddFail_ReturnsError)
     if (cr->mutex_ != nullptr) { LockRegistry::LOCK_OPS.destroy(cr->mutex_); cr->mutex_ = nullptr; }
     if (cr->exit_efd_ >= 0) { close(cr->exit_efd_); cr->exit_efd_ = -1; }
     if (cr->epoll_fd_ >= 0) { close(cr->epoll_fd_); cr->epoll_fd_ = -1; }
-    *reinterpret_cast<int *>(&cr->flag_) = 0;
+    cr->once_done_ = false;
 }
 
 static int MockEventfdWriteFail(int fd, uint64_t value)
@@ -2088,7 +2088,7 @@ TEST_F(EpollRunnerResetTest, Start_BackendStartFail_ReturnsError)
     if (cr->exit_efd_ >= 0) { close(cr->exit_efd_); cr->exit_efd_ = -1; }
     if (cr->epoll_fd_ >= 0) { close(cr->epoll_fd_); cr->epoll_fd_ = -1; }
     if (cr->ops_ != nullptr) { delete cr->ops_; cr->ops_ = nullptr; }
-    *reinterpret_cast<int *>(&cr->flag_) = 0;
+    cr->once_done_ = false;
 }
 
 TEST_F(EpollRunnerResetTest, Start_Success_ThenStop_CoversTxAndEventOps)
@@ -2096,7 +2096,7 @@ TEST_F(EpollRunnerResetTest, Start_Success_ThenStop_CoversTxAndEventOps)
     // Test TX runner Start to cover ops_ = new UmqTpTxEpollRunnerOps()
     auto &txRunner = EpollRunnerFactory::GetInstance(EpollRunnerType::TRANSPORT_POOL_TX_RUNNER);
     auto *crTx = reinterpret_cast<EpollRunner<EpollRunnerType::TRANSPORT_POOL_TX_RUNNER> *>(&txRunner);
-    *reinterpret_cast<int *>(&crTx->flag_) = 0;
+    crTx->once_done_ = false;
     if (crTx->mutex_ != nullptr) { LockRegistry::LOCK_OPS.destroy(crTx->mutex_); crTx->mutex_ = nullptr; }
     if (crTx->exit_efd_ >= 0) { close(crTx->exit_efd_); crTx->exit_efd_ = -1; }
     if (crTx->epoll_fd_ >= 0) { close(crTx->epoll_fd_); crTx->epoll_fd_ = -1; }
@@ -2104,12 +2104,12 @@ TEST_F(EpollRunnerResetTest, Start_Success_ThenStop_CoversTxAndEventOps)
     crTx->backend_.reset();
     EXPECT_EQ(txRunner.Start(), 0);
     txRunner.Stop();
-    *reinterpret_cast<int *>(&crTx->flag_) = 0;
+    crTx->once_done_ = false;
 
     // Test Event runner Start to cover ops_ = new UmqTpEventEpollRunnerOps()
     auto &evtRunner = EpollRunnerFactory::GetInstance(EpollRunnerType::TRANSPORT_POOL_EVENT_RUNNER);
     auto *crEvt = reinterpret_cast<EpollRunner<EpollRunnerType::TRANSPORT_POOL_EVENT_RUNNER> *>(&evtRunner);
-    *reinterpret_cast<int *>(&crEvt->flag_) = 0;
+    crEvt->once_done_ = false;
     if (crEvt->mutex_ != nullptr) { LockRegistry::LOCK_OPS.destroy(crEvt->mutex_); crEvt->mutex_ = nullptr; }
     if (crEvt->exit_efd_ >= 0) { close(crEvt->exit_efd_); crEvt->exit_efd_ = -1; }
     if (crEvt->epoll_fd_ >= 0) { close(crEvt->epoll_fd_); crEvt->epoll_fd_ = -1; }
@@ -2117,7 +2117,7 @@ TEST_F(EpollRunnerResetTest, Start_Success_ThenStop_CoversTxAndEventOps)
     crEvt->backend_.reset();
     EXPECT_EQ(evtRunner.Start(), 0);
     evtRunner.Stop();
-    *reinterpret_cast<int *>(&crEvt->flag_) = 0;
+    crEvt->once_done_ = false;
 }
 
 // ==================== CreateBackend direct tests ====================
@@ -2360,7 +2360,7 @@ TEST_F(EpollRunnerResetTest, Start_Success_Stop_EventfdWriteFail)
     if (cr->epoll_fd_ >= 0) { close(cr->epoll_fd_); cr->epoll_fd_ = -1; }
     if (cr->ops_ != nullptr) { delete cr->ops_; cr->ops_ = nullptr; }
     if (cr->mutex_ != nullptr) { LockRegistry::LOCK_OPS.destroy(cr->mutex_); cr->mutex_ = nullptr; }
-    *reinterpret_cast<int *>(&cr->flag_) = 0;
+    cr->once_done_ = false;
 }
 
 // ==================== ArrangeWakeUpEvents null event_data ====================
