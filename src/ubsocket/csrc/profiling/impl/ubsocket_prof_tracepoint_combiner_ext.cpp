@@ -46,6 +46,9 @@ int TraceCombinerExt::OutputTraceGroupCliExt(char **out_buf, const TraceGroupExt
 
 void TraceCombinerExt::OutputTracePointCliExt(std::ostringstream &oss, const TracepointExt &totalTracePoint)
 {
+    if (totalTracePoint.has_name == 0) {
+        return;
+    }
     uint64_t avgTime = totalTracePoint.data.success_count > 0 ?
                            totalTracePoint.data.total_time / totalTracePoint.data.success_count :
                            0;
@@ -58,16 +61,18 @@ void TraceCombinerExt::OutputTracePointCliExt(std::ostringstream &oss, const Tra
         maxTime = 0;
     }
 
-    oss << "[" << (totalTracePoint.has_name ? totalTracePoint.GetNameExt() : std::string("--")) << "],"
+    oss << "[" << totalTracePoint.GetNameExt() << "],"
         << totalTracePoint.data.success_count << "," << totalTracePoint.data.failure_count << ","
-        << totalTracePoint.data.total_time << "," << avgTime << "," << maxTime << "," << minTime << ","
-        << totalTracePoint.data.pp50_time << "," << totalTracePoint.data.pp90_time << ","
-        << totalTracePoint.data.pp95_time << "," << totalTracePoint.data.pp99_time << ","
-        << totalTracePoint.data.pp999_time << ";";
+        << totalTracePoint.data.total_time << "," << avgTime << ","
+        << totalTracePoint.data.pp99_time << "," << totalTracePoint.data.pp9999_time << ","
+        << maxTime << "," << minTime << ";";
 }
 
 void TraceCombinerExt::OutputTracePointStatsExt(std::ostringstream &oss, const TracepointExt &totalTracePoint)
 {
+    if (totalTracePoint.has_name == 0) {
+        return;
+    }
     uint64_t avgTime = totalTracePoint.data.success_count > 0 ?
                            totalTracePoint.data.total_time / totalTracePoint.data.success_count :
                            0;
@@ -80,15 +85,13 @@ void TraceCombinerExt::OutputTracePointStatsExt(std::ostringstream &oss, const T
         maxTime = 0;
     }
 
-    std::string traceName = "[" + (totalTracePoint.has_name ? totalTracePoint.GetNameExt() : std::string("--")) + "]";
+    std::string traceName = std::string("[") + totalTracePoint.GetNameExt() + "]";
     oss << std::left << std::setw(COL_WIDTH_MAX_EXT) << traceName << std::setw(COL_WIDTH_MIN_EXT)
         << totalTracePoint.data.success_count << std::setw(COL_WIDTH_MIN_EXT) << totalTracePoint.data.failure_count
         << std::setw(COL_WIDTH_MIN_EXT) << totalTracePoint.data.total_time << std::setw(COL_WIDTH_MIN_EXT) << avgTime
-        << std::setw(COL_WIDTH_MIN_EXT) << maxTime << std::setw(COL_WIDTH_MIN_EXT) << minTime
-        << std::setw(COL_WIDTH_MIN_EXT) << totalTracePoint.data.pp50_time << std::setw(COL_WIDTH_MIN_EXT)
-        << totalTracePoint.data.pp90_time << std::setw(COL_WIDTH_MIN_EXT) << totalTracePoint.data.pp95_time
         << std::setw(COL_WIDTH_MIN_EXT) << totalTracePoint.data.pp99_time << std::setw(COL_WIDTH_MIN_EXT)
-        << totalTracePoint.data.pp999_time << "\n";
+        << totalTracePoint.data.pp9999_time << std::setw(COL_WIDTH_MIN_EXT) << maxTime
+        << std::setw(COL_WIDTH_MIN_EXT) << minTime << "\n";
 }
 } // namespace profiling
 } // namespace ubs

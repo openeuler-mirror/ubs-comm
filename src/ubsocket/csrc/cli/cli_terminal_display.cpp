@@ -24,8 +24,9 @@ static constexpr int IPV6_HEXTET_BYTE_COUNT = 2;
 static constexpr int BYTE_BIT_WIDTH = 8;
 static constexpr int MAX_FLOW_CONTROL_STR = 4096;
 constexpr int COL_WIDTH_MIN = 20;
-constexpr int COL_WIDTH_MAX = 30;
-constexpr int PROF_VALUE_SUM = 7;
+constexpr int COL_WIDTH_MAX = 45;    // 45 is the max width of the column
+constexpr int PROF_VALUE_SUM = 7;   // fast mode: name + 6 stats
+constexpr int PROF_VALUE_SUM_EXT = 9; // ext mode: name + 6 stats + p99 + p9999
 constexpr int STAT_STR_BUF_SIZE = 8192;
 constexpr int PERF_STAT_STR_BUF_SIZE = 16384;
 constexpr int TIME_STR_BUF_SIZE = 80;
@@ -599,7 +600,7 @@ void TerminalDisplay::DisplayDelayTraceInfo(uint8_t *data, uint32_t dataLen)
     PrintProfData(recvDataStr);
 }
 
-void TerminalDisplay::PrintProfTitle(std::ostringstream &oss)
+void TerminalDisplay::PrintProfTitle(std::ostringstream &oss, bool extMode)
 {
     constexpr int timeBufSize = 32;
     time_t now = time(nullptr);
@@ -614,22 +615,38 @@ void TerminalDisplay::PrintProfTitle(std::ostringstream &oss)
     oss << "timeStamp: " << timeBuf << "\n";
     oss << std::left << std::setw(COL_WIDTH_MAX) << "[TRACE_NAME]" << std::setw(COL_WIDTH_MIN) << "SUCCESS"
         << std::setw(COL_WIDTH_MIN) << "FAILURE" << std::setw(COL_WIDTH_MIN) << "TOTAL(ns)" << std::setw(COL_WIDTH_MIN)
-        << "AVG(ns)" << std::setw(COL_WIDTH_MIN) << "MAX(ns)" << std::setw(COL_WIDTH_MIN) << "MIN(ns)"
-        << "\n";
+        << "AVG(ns)";
+    if (extMode) {
+        oss << std::setw(COL_WIDTH_MIN) << "P99(ns)" << std::setw(COL_WIDTH_MIN) << "P9999(ns)";
+    }
+    oss << std::setw(COL_WIDTH_MIN) << "MAX(ns)" << std::setw(COL_WIDTH_MIN) << "MIN(ns)";
+    oss << "\n";
 }
 
 void TerminalDisplay::PrintProfData(std::string &outPutData)
 {
     std::ostringstream oss;
-    PrintProfTitle(oss);
 
     auto tp_items = Split(outPutData, ';');
+    bool extMode = false;
+    for (const auto &item : tp_items) {
+        if (item.empty()) {
+            continue;
+        }
+        if (Split(item, ',').size() == PROF_VALUE_SUM_EXT) {
+            extMode = true;
+        }
+        break;
+    }
+
+    PrintProfTitle(oss, extMode);
+
     for (const auto &item : tp_items) {
         if (item.empty()) {
             continue;
         }
         auto fields = Split(item, ',');
-        if (fields.size() != PROF_VALUE_SUM) {
+        if (fields.size() != PROF_VALUE_SUM && fields.size() != PROF_VALUE_SUM_EXT) {
             continue;
         }
         oss << std::left;

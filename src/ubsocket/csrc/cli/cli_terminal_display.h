@@ -80,7 +80,7 @@ public:
     void DisplayRxStatInfo(uint8_t *data, uint32_t dataLen);
 
 private:
-    void PrintProfTitle(std::ostringstream &oss);
+    void PrintProfTitle(std::ostringstream &oss, bool extMode);
     void PrintProfData(std::string &outPutData);
     void PrintProfValue();
 
