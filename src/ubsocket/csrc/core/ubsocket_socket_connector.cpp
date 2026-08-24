@@ -26,7 +26,7 @@ int Connector::Connect(const SocketPtr &sock, const struct sockaddr *address, so
         UBS_VLOG_ERR("Connect on an established socket (negotiation ops released), fd: %d\n", raw_fd_);
         errno = EISCONN;
         PROF_END(CORE_CONNECT, false);
-        return UBS_ERROR;
+        return -1;
     }
     if (connector_ops_ != nullptr) {
         ret = connector_ops_->PrepareConnect(raw_fd_, address, address_len, sock);
@@ -34,7 +34,10 @@ int Connector::Connect(const SocketPtr &sock, const struct sockaddr *address, so
             PROF_END(CORE_CONNECT, false);
             ArraySet<Socket>::GetInstance().OverrideItem(raw_fd_, nullptr);
             SocketConnHelper::FlushSocketMsg(raw_fd_);
-            return ret;
+            if (ret != -1) {
+                errno = ECONNREFUSED;
+            }
+            return -1;
         }
 
         ret = connector_ops_->Negotiate(raw_fd_, sock);
@@ -44,10 +47,8 @@ int Connector::Connect(const SocketPtr &sock, const struct sockaddr *address, so
         }
     }
     if (ret != UBS_OK) {
-        errno = EISCONN;
+        ret = -1;
         ArraySet<Socket>::GetInstance().OverrideItem(raw_fd_, nullptr);
-        /* Clear messages that already exist on the TCP link to prevent 
-                 * dirty messages from affecting user data transmission*/
         SocketConnHelper::FlushSocketMsg(raw_fd_);
     }
     bool is_blocking = SocketConnHelper::IsBlocking(raw_fd_);
@@ -78,6 +79,9 @@ int Connector::Connect(const SocketPtr &sock, const struct sockaddr *address, so
         }
     }
 
+    if (ret == -1 && errno == 0) {
+        errno = ECONNREFUSED;
+    }
     PROF_END(CORE_CONNECT, !ret);
     return ret;
 }
