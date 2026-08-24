@@ -4,7 +4,7 @@ namespace ock {
 namespace ubs {
 namespace profiling {
 constexpr int COL_WIDTH_MIN = 20;
-constexpr int COL_WIDTH_MAX = 30;
+constexpr int COL_WIDTH_MAX = 45;
 
 int TraceCombiner::CombinerTracePoint(Tracepoint &outTracePoint, const Tracepoint &pointB)
 {

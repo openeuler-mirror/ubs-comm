@@ -14,7 +14,7 @@ namespace ock {
 namespace ubs {
 namespace profiling {
 constexpr int COL_WIDTH_MIN_EXT = 20;
-constexpr int COL_WIDTH_MAX_EXT = 30;
+constexpr int COL_WIDTH_MAX_EXT = 45;
 
 void TraceCombinerExt::OutputTraceGroupExt(std::ostringstream &oss, const TraceGroupExtPtr &allTraceGroup)
 {
@@ -89,9 +89,9 @@ void TraceCombinerExt::OutputTracePointStatsExt(std::ostringstream &oss, const T
     oss << std::left << std::setw(COL_WIDTH_MAX_EXT) << traceName << std::setw(COL_WIDTH_MIN_EXT)
         << totalTracePoint.data.success_count << std::setw(COL_WIDTH_MIN_EXT) << totalTracePoint.data.failure_count
         << std::setw(COL_WIDTH_MIN_EXT) << totalTracePoint.data.total_time << std::setw(COL_WIDTH_MIN_EXT) << avgTime
-        << std::setw(COL_WIDTH_MIN_EXT) << totalTracePoint.data.pp99_time << std::setw(COL_WIDTH_MIN_EXT)
-        << totalTracePoint.data.pp9999_time << std::setw(COL_WIDTH_MIN_EXT) << maxTime
-        << std::setw(COL_WIDTH_MIN_EXT) << minTime << "\n";
+        << std::setw(COL_WIDTH_MIN_EXT) << maxTime << std::setw(COL_WIDTH_MIN_EXT)
+        << minTime << std::setw(COL_WIDTH_MIN_EXT) << totalTracePoint.data.pp99_time
+        << std::setw(COL_WIDTH_MIN_EXT) << totalTracePoint.data.pp9999_time << "\n";
 }
 } // namespace profiling
 } // namespace ubs

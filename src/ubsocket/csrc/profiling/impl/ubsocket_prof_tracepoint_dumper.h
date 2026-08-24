@@ -34,7 +34,7 @@ constexpr uint16_t INTERVAL_DEFAULT_MIN = 1;
 constexpr uint16_t INTERVAL_MIN_MIN = 1;
 constexpr uint16_t INTERVAL_MAX_MIN = 5;
 constexpr int COL_WIDTH_MIN = 20;
-constexpr int COL_WIDTH_MAX = 30;
+constexpr int COL_WIDTH_MAX = 45;
 constexpr int SLEEP_CHUNK_MS = 10;
 constexpr int UT_SLEEP_DURATION_MS = 10;
 
@@ -71,7 +71,6 @@ public:
         dump_thread_ = std::thread(&DumpThread::DumpLoop, this);
     }
 
-    // stop dump thread
     void DumpStop()
     {
         std::lock_guard<std::mutex> lock(start_mutex_);
@@ -111,6 +110,10 @@ private:
             }
             DumpData();
         }
+
+        // Final drain before exit: guarantee the last batch of samples is
+        // flushed to disk.
+        DumpData();
     }
 
     std::chrono::milliseconds GetSleepDuration() const
