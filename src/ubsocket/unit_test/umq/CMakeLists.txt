@@ -59,6 +59,22 @@ target_sources(umq_setting_multi_level_test PRIVATE
     umq_setting_multi_level_test.cpp
 )
 
+add_umq_test(umq_setting_test)
+target_include_directories(umq_setting_test PRIVATE
+    ${UBSOCKET_BASE_DIR}/csrc
+    ${UBSOCKET_BASE_DIR}/csrc/core
+    ${UBSOCKET_BASE_DIR}/csrc/common
+    ${UBSOCKET_BASE_DIR}/csrc/iobuf
+    ${UBSOCKET_BASE_DIR}/csrc/under_api
+    ${UBSOCKET_BASE_DIR}/include
+)
+target_link_libraries(umq_setting_test PRIVATE
+    ubsocket_static mockcpp GTest::gtest_main pthread
+)
+target_sources(umq_setting_test PRIVATE
+    umq_setting_test.cpp
+)
+
 add_umq_test(umq_tx_helper_multi_level_test)
 target_include_directories(umq_tx_helper_multi_level_test PRIVATE
     ${UBSOCKET_BASE_DIR}/csrc
