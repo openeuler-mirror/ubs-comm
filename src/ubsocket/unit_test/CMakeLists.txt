@@ -726,7 +726,6 @@ target_link_directories(ubsocket_gen_check_test
   PRIVATE
     ${UMQ_LIB_DIR}
     ${UMQ_QBUF_LIB_DIR}
-    ${UMQ_LIB_DIR}/umq_ub
 )
 
 target_link_libraries(ubsocket_gen_check_test
@@ -734,7 +733,6 @@ target_link_libraries(ubsocket_gen_check_test
     ubsocket_static
     umq
     umq_buf
-    umq_ub
     boundscheck
     GTest::gtest_main
     pthread
