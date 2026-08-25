@@ -108,12 +108,12 @@ public:
 
     ALWAYS_INLINE SocketState State() const noexcept
     {
-        return state_;
+        return state_.load(std::memory_order_acquire);
     }
 
     void State(SocketState state)
     {
-        state_ = state;
+        state_.store(state, std::memory_order_release);
         if (state == SOCK_STAT_CLOSE) {
             TRACE_FLUSH(split_trace_);
         }
@@ -168,7 +168,7 @@ public:
 public:
     DECLARE_REF_COUNT_VARIABLE;                               /* ref count int16_t */
     int raw_socket_ = -1;                                     /* fd of raw socket */
-    SocketState state_ = SOCK_STAT_INIT;                      /* state of ubsocket */
+    std::atomic<SocketState> state_{SOCK_STAT_INIT};            /* state of ubsocket */
     SocketType type_ = SocketType::SOCK_TYPE_TCP;             /* type of ubsocket */
     SocketCreateType create_type_ = SOCK_CREATE_TYPE_UNKNOWN; /* created because of what */
     SplitTrace *split_trace_ = nullptr;

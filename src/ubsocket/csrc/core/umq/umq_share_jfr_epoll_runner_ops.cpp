@@ -629,19 +629,41 @@ void UmqShareJfrEpollRunnerOps::SiftSocketEventsWithUmqBuffers(umq_buf_t **buf, 
         // dispatched to the bigdata engine; ordinary SMALL_DATA falls through.
         if (buf[i]->status == 0 && buf[i]->qbuf_ext != nullptr) {
             auto *rx_pro = reinterpret_cast<umq_buf_pro_t *>(buf[i]->qbuf_ext);
-            if (proto::is_big_ctrl(rx_pro->imm_data) && UbsBigdata::HandleRxControl(socket_ptr, buf[i])) {
-                auto *tx_ops = ((UmqSocket *)socket_ptr.Get())->GetTx()->GetTxOps();
-                if (tx_ops != nullptr) {
-                    // Dedup per (batch, socket): only the first big_ctrl on a
-                    // given socket in this umq_poll batch triggers a TX poll.
-                    // Use QuickPollTx (single-shot) instead of ForceDrainTx
-                    // (drain-to-empty) to bound latency in the RX dispatch
-                    // path. Background TxCqePoller handles full drain.
-                    if (socket_fd != last_force_drained_fd) {
-                        tx_ops->QuickPollTx(socket_ptr.Get());
-                        last_force_drained_fd = socket_fd;
-                    }
+            if (proto::is_big_ctrl(rx_pro->imm_data)) {
+                auto *umq_sock_ptr = static_cast<UmqSocket *>(socket_ptr.Get());
+                if (socket_ptr->State() == SOCK_STAT_CLOSE ||
+                    (umq_sock_ptr != nullptr && umq_sock_ptr->IsRetiring())) {
+                    QBUF_LIST_NEXT(buf[i]) = nullptr;
+                    UmqApi::umq_buf_free(buf[i]);
+                    continue;
                 }
+                if (UbsBigdata::HandleRxControl(socket_ptr, buf[i])) {
+                    auto *tx_ops = ((UmqSocket *)socket_ptr.Get())->GetTx()->GetTxOps();
+                    if (tx_ops != nullptr) {
+                        // Dedup per (batch, socket): only the first big_ctrl on a
+                        // given socket in this umq_poll batch triggers a TX poll.
+                        // Use QuickPollTx (single-shot) instead of ForceDrainTx
+                        // (drain-to-empty) to bound latency in the RX dispatch
+                        // path. Background TxCqePoller handles full drain.
+                        if (socket_fd != last_force_drained_fd) {
+                            tx_ops->QuickPollTx(socket_ptr.Get());
+                            last_force_drained_fd = socket_fd;
+                        }
+                    }
+                    continue;
+                }
+            }
+        }
+
+        /* Socket 正在拆链：丢弃普通数据 buffer，不再入 rxQueue。
+         * 与 big_ctrl 路径一致，避免 AddQbuf 在 rxQueue 已关闭/已 null 时
+         * 产生 EPIPE/-105 错误日志。 */
+        {
+            auto *umq_sock_ptr = static_cast<UmqSocket *>(socket_ptr.Get());
+            if (socket_ptr->State() == SOCK_STAT_CLOSE ||
+                (umq_sock_ptr != nullptr && umq_sock_ptr->IsRetiring())) {
+                QBUF_LIST_NEXT(buf[i]) = nullptr;
+                UmqApi::umq_buf_free(buf[i]);
                 continue;
             }
         }

@@ -49,7 +49,7 @@ void UmqSocket::UnInitialize() noexcept
     // 延迟拆链：若本 socket 已经过 TxCqePoller 的 retire 流程（RetireStep 已 unbind 并在 poller
     // 线程上完成/超时 drain），此处不再重复 unbind、也不再同步忙轮询——那正是原先在 brpc worker
     // 上阻塞最长 15s 的部分。未 retire 的路径（如握手重试、poller 未启动）保持原行为。
-    if (!retiring_) {
+    if (!retiring_.load(std::memory_order_acquire)) {
         UnbindAndFlushRemoteUmq(this, UMQ_DESTROY_FLUSH_TIMEOUT_MS);
     } else if (!retire_drained_) {
         // deadline 到期仍未 drain 完：与原实现超时分支等价（原实现同样在超时后继续 destroy），
@@ -64,7 +64,7 @@ void UmqSocket::UnInitialize() noexcept
 bool UmqSocket::RetireStep() noexcept
 {
     if (umq_handle_ == UMQ_INVALID_HANDLE) {
-        retiring_ = true;
+        retiring_.store(true, std::memory_order_release);
         retire_drained_ = true;
         return true;
     }
@@ -73,14 +73,17 @@ bool UmqSocket::RetireStep() noexcept
     DataTxOps *tx_ops = tx_.GetTxOps();
     DataRxOps *rx_ops = rx_.GetRxOps();
     if (tx_ops == nullptr || rx_ops == nullptr) {
-        retiring_ = true;
+        retiring_.store(true, std::memory_order_release);
         retire_drained_ = true; /* 无数据面，无在途 WR；析构走 destroy 即可 */
         return true;
     }
-    if (!retiring_) {
+    if (!retiring_.load(std::memory_order_acquire)) {
         // 首次：与 UnbindAndFlushRemoteUmq 的前半段一致（ack 中断、注销 FC 事件、unbind），
         // 但不进入长时 flush 循环——drain 改为下面的有界切片，跨多个 reaper 轮次完成。
-        retiring_ = true;
+        // CleanupSocketState 必须在 umq_unbind 之前调用：排空 pending_reads 并设置
+        // destroying 标志，防止 RetryPendingReads 在 unbind 后对已释放的 handle 调用 umq_post。
+        retiring_.store(true, std::memory_order_release);
+        UbsBigdata::CleanupSocketState(this);
         if (umq_is_bind_remote_) {
             if (tx_ops->ack_event_num_ > 0) {
                 umq_interrupt_option_t option = {UMQ_INTERRUPT_FLAG_IO_DIRECTION, UMQ_IO_TX, UMQ_FD_IO};
@@ -381,6 +384,10 @@ void UmqSocket::UnbindAndFlushRemoteUmq(Socket *sock, uint32_t flush_timeout_ms)
         return;
     }
 
+    // CleanupSocketState 必须在 umq_unbind 之前调用：排空 pending_reads 并设置
+    // destroying 标志，防止 RetryPendingReads 在 unbind 后对已释放的 handle 调用 umq_post。
+    UbsBigdata::CleanupSocketState(static_cast<UmqSocket *>(sock));
+
     if (tx_.GetTxOps()->ack_event_num_ > 0) {
         umq_interrupt_option_t option = {UMQ_INTERRUPT_FLAG_IO_DIRECTION, UMQ_IO_TX, UMQ_FD_IO};
         UmqApi::umq_ack_interrupt(umq_handle_, tx_.GetTxOps()->ack_event_num_, &option);
@@ -623,6 +630,11 @@ int UmqSocket::AddQbuf(umq_buf_t *qbuf)
 {
     if (rxQueue == nullptr) {
         UBS_VLOG_ERR("AddQbuf failed, fd: %d, reason: rxQueue is null\n", raw_socket_);
+        if (qbuf != nullptr) {
+            int savedErrno = errno;
+            UmqApi::umq_buf_free(qbuf);
+            errno = savedErrno;
+        }
         return UBS_ERROR;
     }
 

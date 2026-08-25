@@ -11,6 +11,7 @@
 #ifndef UBS_COMM_UMQ_SOCKET_H
 #define UBS_COMM_UMQ_SOCKET_H
 
+#include <atomic>
 #include <memory>
 #include <tuple>
 
@@ -286,7 +287,7 @@ public:
 
     bool IsRetiring() const noexcept
     {
-        return retiring_;
+        return retiring_.load(std::memory_order_acquire);
     }
     int AddQbuf(umq_buf_t *qbuf);
     int GetAndPopQbuf(umq_buf_t **buf, uint32_t max_buf_size);
@@ -361,8 +362,9 @@ private:
     uint32_t peer_rpc_timeout_ms_ = 0;  /* design §4.2: learned from peer NegotiateReq */
     // UMQ bind
     bool umq_is_bind_remote_ = false;
-    /* 延迟拆链状态：RetireStep 首次调用后置位；~UmqSocket 据此跳过同步 drain */
-    bool retiring_ = false;
+    /* 延迟拆链状态：RetireStep 首次调用后置位；~UmqSocket 据此跳过同步 drain。
+     * 跨线程访问：reaper 写，数据面线程（share-JFR runner / TxCqePoller）读 */
+    std::atomic<bool> retiring_{false};
     bool retire_drained_ = false;
     // UMQ 句柄
     uint64_t umq_handle_ = UMQ_INVALID_HANDLE;
