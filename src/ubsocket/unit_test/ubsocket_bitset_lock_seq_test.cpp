@@ -4,7 +4,10 @@
  */
 
 #include <gtest/gtest.h>
+#include <pthread.h>
+#include <semaphore.h>
 #include <sstream>
+#include <cstring>
 
 #include "common/ubsocket_flash_dynamic_bitset.h"
 #include "common/ubsocket_lock.h"
@@ -756,4 +759,212 @@ TEST_F(LockTest, RegisterCustomOps)
 
     // Restore
     LockRegistry::LOCK_OPS = saved;
+}
+
+// --- Lock: nullptr checks ---
+
+TEST_F(LockTest, LockOps_Nullptr_Destroy)
+{
+    EXPECT_EQ(LockRegistry::LOCK_OPS.destroy(nullptr), -1);
+}
+
+TEST_F(LockTest, LockOps_Nullptr_Lock)
+{
+    EXPECT_EQ(LockRegistry::LOCK_OPS.lock(nullptr), -1);
+}
+
+TEST_F(LockTest, LockOps_Nullptr_Unlock)
+{
+    EXPECT_EQ(LockRegistry::LOCK_OPS.unlock(nullptr), -1);
+}
+
+TEST_F(LockTest, LockOps_Nullptr_TryLock)
+{
+    EXPECT_EQ(LockRegistry::LOCK_OPS.try_lock(nullptr), -1);
+}
+
+TEST_F(LockTest, RwLockOps_Nullptr_Destroy)
+{
+    EXPECT_EQ(LockRegistry::RW_LOCK_OPS.destroy(nullptr), -1);
+}
+
+TEST_F(LockTest, RwLockOps_Nullptr_LockRead)
+{
+    EXPECT_EQ(LockRegistry::RW_LOCK_OPS.lock_read(nullptr), -1);
+}
+
+TEST_F(LockTest, RwLockOps_Nullptr_LockWrite)
+{
+    EXPECT_EQ(LockRegistry::RW_LOCK_OPS.lock_write(nullptr), -1);
+}
+
+TEST_F(LockTest, RwLockOps_Nullptr_UnlockRw)
+{
+    EXPECT_EQ(LockRegistry::RW_LOCK_OPS.unlock_rw(nullptr), -1);
+}
+
+TEST_F(LockTest, RwLockOps_Nullptr_TryLockRead)
+{
+    EXPECT_EQ(LockRegistry::RW_LOCK_OPS.try_lock_read(nullptr), -1);
+}
+
+TEST_F(LockTest, RwLockOps_Nullptr_TryLockWrite)
+{
+    EXPECT_EQ(LockRegistry::RW_LOCK_OPS.try_lock_write(nullptr), -1);
+}
+
+// --- Lock: recursive mutex ---
+
+TEST_F(LockTest, Create_RecursiveMutex)
+{
+    auto *m = LockRegistry::LOCK_OPS.create(LT_RECURSIVE);
+    EXPECT_NE(m, nullptr);
+    EXPECT_EQ(LockRegistry::LOCK_OPS.lock(m), 0);
+    // Recursive lock should succeed (not deadlock)
+    EXPECT_EQ(LockRegistry::LOCK_OPS.try_lock(m), 0);
+    LockRegistry::LOCK_OPS.unlock(m);
+    LockRegistry::LOCK_OPS.unlock(m);
+    LockRegistry::LOCK_OPS.destroy(m);
+}
+
+// --- Semaphore operations ---
+
+TEST_F(LockTest, Semaphore_CreateInitWaitPost_Destroy)
+{
+    auto *s = LockRegistry::SEM_OPS.create();
+    ASSERT_NE(s, nullptr);
+    ASSERT_EQ(LockRegistry::SEM_OPS.init(s, 0, 0), 0);
+    ASSERT_EQ(LockRegistry::SEM_OPS.post(s), 0);
+    ASSERT_EQ(LockRegistry::SEM_OPS.wait(s), 0);
+    ASSERT_EQ(LockRegistry::SEM_OPS.destroy(s), 0);
+}
+
+TEST_F(LockTest, Semaphore_Nullptr_Destroy)
+{
+    EXPECT_EQ(LockRegistry::SEM_OPS.destroy(nullptr), -1);
+}
+
+TEST_F(LockTest, Semaphore_Nullptr_Init)
+{
+    EXPECT_EQ(LockRegistry::SEM_OPS.init(nullptr, 0, 0), -1);
+}
+
+TEST_F(LockTest, Semaphore_Nullptr_Wait)
+{
+    EXPECT_EQ(LockRegistry::SEM_OPS.wait(nullptr), -1);
+}
+
+TEST_F(LockTest, Semaphore_Nullptr_Post)
+{
+    EXPECT_EQ(LockRegistry::SEM_OPS.post(nullptr), -1);
+}
+
+// --- Registration validation ---
+
+TEST_F(LockTest, RegisterLockOps_NullOps_ReturnsInvalid)
+{
+    EXPECT_EQ(LockRegistry::RegisterLockOps(nullptr), UBS_INVALID_PARAM);
+}
+
+TEST_F(LockTest, RegisterLockOps_MissingFunctions_ReturnsInvalid)
+{
+    u_external_lock_ops_t incomplete = {nullptr, nullptr, nullptr, nullptr, nullptr};
+    EXPECT_EQ(LockRegistry::RegisterLockOps(&incomplete), UBS_INVALID_PARAM);
+}
+
+TEST_F(LockTest, RegisterRwLockOps_NullOps_ReturnsInvalid)
+{
+    EXPECT_EQ(LockRegistry::RegisterRwLockOps(nullptr), UBS_INVALID_PARAM);
+}
+
+TEST_F(LockTest, RegisterRwLockOps_MissingFunctions_ReturnsInvalid)
+{
+    u_external_rw_lock_ops_t incomplete = {nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr};
+    EXPECT_EQ(LockRegistry::RegisterRwLockOps(&incomplete), UBS_INVALID_PARAM);
+}
+
+TEST_F(LockTest, RegisterSemOps_NullOps_ReturnsInvalid)
+{
+    EXPECT_EQ(LockRegistry::RegisterSemOps(nullptr), UBS_INVALID_PARAM);
+}
+
+TEST_F(LockTest, RegisterSemOps_MissingFunctions_ReturnsInvalid)
+{
+    u_external_semaphore_ops_t incomplete = {nullptr, nullptr, nullptr, nullptr, nullptr};
+    EXPECT_EQ(LockRegistry::RegisterSemOps(&incomplete), UBS_INVALID_PARAM);
+}
+
+TEST_F(LockTest, RegisterRwLockOps_CompleteOps_ReturnsOk)
+{
+    u_external_rw_lock_ops_t ops = {
+        .create = +[]() -> u_rw_lock_t * { return reinterpret_cast<u_rw_lock_t *>(0x1); },
+        .destroy = +[](u_rw_lock_t *) -> int { return 0; },
+        .lock_read = +[](u_rw_lock_t *) -> int { return 0; },
+        .lock_write = +[](u_rw_lock_t *) -> int { return 0; },
+        .unlock_rw = +[](u_rw_lock_t *) -> int { return 0; },
+        .try_lock_read = +[](u_rw_lock_t *) -> int { return 0; },
+        .try_lock_write = +[](u_rw_lock_t *) -> int { return 0; },
+    };
+    auto saved = LockRegistry::RW_LOCK_OPS;
+    EXPECT_EQ(LockRegistry::RegisterRwLockOps(&ops), UBS_OK);
+    LockRegistry::RW_LOCK_OPS = saved;
+}
+
+TEST_F(LockTest, RegisterSemOps_CompleteOps_ReturnsOk)
+{
+    u_external_semaphore_ops_t ops = {
+        .create = +[]() -> u_semaphore_t * { return reinterpret_cast<u_semaphore_t *>(0x1); },
+        .destroy = +[](u_semaphore_t *) -> int { return 0; },
+        .init = +[](u_semaphore_t *, int, unsigned int) -> int { return 0; },
+        .wait = +[](u_semaphore_t *) -> int { return 0; },
+        .post = +[](u_semaphore_t *) -> int { return 0; },
+    };
+    EXPECT_EQ(LockRegistry::RegisterSemOps(&ops), UBS_OK);
+}
+
+TEST_F(LockTest, RegisterLockOps_CompleteOps_ReturnsOk)
+{
+    u_external_lock_ops_t ops = {
+        .create = +[](u_mutex_type_t) -> u_mutex_t * { return reinterpret_cast<u_mutex_t *>(0x1); },
+        .destroy = +[](u_mutex_t *) -> int { return 0; },
+        .lock = +[](u_mutex_t *) -> int { return 0; },
+        .unlock = +[](u_mutex_t *) -> int { return 0; },
+        .try_lock = +[](u_mutex_t *) -> int { return 0; },
+    };
+    auto saved = LockRegistry::LOCK_OPS;
+    EXPECT_EQ(LockRegistry::RegisterLockOps(&ops), UBS_OK);
+    LockRegistry::LOCK_OPS = saved;
+}
+
+TEST_F(LockTest, Destroy_CorruptedMutex_HandledSafely)
+{
+    auto *raw = new pthread_mutex_t();
+    memset(raw, 0xFF, sizeof(pthread_mutex_t));
+    auto m = reinterpret_cast<u_mutex_t *>(raw);
+    int ret = LockRegistry::LOCK_OPS.destroy(m);
+    if (ret != 0) {
+        delete raw;
+    }
+}
+
+TEST_F(LockTest, RwLock_DestroyCorrupted_HandledSafely)
+{
+    auto *raw = new pthread_rwlock_t();
+    memset(raw, 0xFF, sizeof(pthread_rwlock_t));
+    auto rw = reinterpret_cast<u_rw_lock_t *>(raw);
+    int ret = LockRegistry::RW_LOCK_OPS.destroy(rw);
+    if (ret != 0) {
+        delete raw;
+    }
+}
+
+TEST_F(LockTest, Semaphore_DestroyCorrupted_HandledSafely)
+{
+    auto *raw = new sem_t();
+    memset(raw, 0xFF, sizeof(sem_t));
+    auto s = reinterpret_cast<u_semaphore_t *>(raw);
+    int ret = LockRegistry::SEM_OPS.destroy(s);
+    if (ret != 0) {
+        delete raw;
+    }
 }
