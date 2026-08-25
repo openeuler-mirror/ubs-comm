@@ -309,6 +309,11 @@ target_compile_definitions(ubsocket_bitset_lock_seq_test
     UBSOCKET_UNIT_TEST
 )
 
+target_compile_options(ubsocket_bitset_lock_seq_test
+  PRIVATE
+    -fno-access-control
+)
+
 target_include_directories(ubsocket_bitset_lock_seq_test
   PRIVATE
     ${UBSOCKET_BASE_DIR}
@@ -542,6 +547,11 @@ target_compile_features(ubsocket_global_setting_test
 target_compile_definitions(ubsocket_global_setting_test
   PRIVATE
     UBSOCKET_UNIT_TEST
+)
+
+target_compile_options(ubsocket_global_setting_test
+  PRIVATE
+    -fno-access-control
 )
 
 target_include_directories(ubsocket_global_setting_test
