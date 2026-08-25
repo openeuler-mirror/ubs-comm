@@ -17,12 +17,14 @@
  	 
  	 add_compile_options(-fno-access-control)
  	 
- 	 target_include_directories(profiling_test
- 	   PRIVATE
- 	     ${UBSOCKET_BASE_DIR}/csrc/profiling
- 	     ${UBSOCKET_BASE_DIR}/csrc/profiling/impl
+  target_include_directories(profiling_test
+  	   PRIVATE
+  	     ${UBSOCKET_BASE_DIR}/csrc/profiling
+  	     ${UBSOCKET_BASE_DIR}/csrc/profiling/impl
+  	     ${UBSOCKET_BASE_DIR}/csrc/common
+  	     ${UBSOCKET_BASE_DIR}/csrc
 
- 	 )
+  	 )
  	 
  	 target_link_libraries(profiling_test
  	   PRIVATE

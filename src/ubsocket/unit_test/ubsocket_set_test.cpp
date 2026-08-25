@@ -374,3 +374,84 @@ TEST_F(ArraySetTest, ThreadSafety_ConcurrentOverrideAndGet)
     EXPECT_EQ(errors.load(), 0);
     set.ReleaseAll();
 }
+
+// ==================== ArraySet: edge cases ====================
+
+TEST_F(ArraySetTest, GetItem_OutOfRange_ReturnsNullRef)
+{
+    auto &set = ArraySet<TestItem>::GetInstance();
+    auto ref = set.GetItem(-1);
+    EXPECT_EQ(ref.Get(), nullptr);
+    ref = set.GetItem(99999);
+    EXPECT_EQ(ref.Get(), nullptr);
+}
+
+TEST_F(ArraySetTest, OverrideItem_OutOfRange_ReturnsNullRef)
+{
+    auto &set = ArraySet<TestItem>::GetInstance();
+    auto ref = set.OverrideItem(-1, nullptr);
+    EXPECT_EQ(ref.Get(), nullptr);
+    ref = set.OverrideItem(99999, nullptr);
+    EXPECT_EQ(ref.Get(), nullptr);
+}
+
+TEST_F(ArraySetTest, RemoveItem_OutOfRange_ReturnsNullRef)
+{
+    auto &set = ArraySet<TestItem>::GetInstance();
+    auto ref = set.RemoveItem(-1);
+    EXPECT_EQ(ref.Get(), nullptr);
+    ref = set.RemoveItem(99999);
+    EXPECT_EQ(ref.Get(), nullptr);
+}
+
+TEST_F(ArraySetTest, OverrideItem_NullNewItem_NoOp)
+{
+    auto &set = ArraySet<TestItem>::GetInstance();
+    auto ref = set.OverrideItem(0, nullptr);
+    EXPECT_EQ(ref.Get(), nullptr);
+}
+
+TEST_F(ArraySetTest, RemoveItem_EmptySlot_ReturnsNullRef)
+{
+    auto &set = ArraySet<TestItem>::GetInstance();
+    auto ref = set.RemoveItem(0);
+    EXPECT_EQ(ref.Get(), nullptr);
+}
+
+TEST_F(ArraySetTest, DrainDeferredRelease_NoMutex_NoCrash)
+{
+    auto &set = ArraySet<TestItem>::GetInstance();
+    auto *saved = set.deferred_mtx_;
+    set.deferred_mtx_ = nullptr;
+    set.DrainDeferredRelease();
+    set.deferred_mtx_ = saved;
+}
+
+TEST_F(ArraySetTest, EnqueueDeferred_NoMutex_NoCrash)
+{
+    auto &set = ArraySet<TestItem>::GetInstance();
+    auto *saved = set.deferred_mtx_;
+    set.deferred_mtx_ = nullptr;
+    set.EnqueueDeferred(nullptr);
+    set.deferred_mtx_ = saved;
+}
+
+TEST_F(ArraySetTest, Size_ZeroWhenEmpty)
+{
+    auto &set = ArraySet<TestItem>::GetInstance();
+    EXPECT_EQ(set.Size(), 0u);
+}
+
+TEST_F(ArraySetTest, Capacity_NonZero)
+{
+    auto &set = ArraySet<TestItem>::GetInstance();
+    EXPECT_GT(set.Capacity(), 0u);
+}
+
+TEST_F(ArraySetTest, ForEach_EmptySet_NoCalls)
+{
+    auto &set = ArraySet<TestItem>::GetInstance();
+    uint32_t count = 0;
+    set.ForEach([&count](int fd, TestItem *p) { count++; });
+    EXPECT_EQ(count, 0u);
+}
