@@ -562,6 +562,10 @@ struct CpMsg {
  * NEGO_CAP_DEGRADE_CONSENT 仅 rsp 使用 —— 服务端 UBS_ENABLE_DEGRADE=true（替代回声中的降级共识） */
 constexpr uint8_t NEGO_CAP_EARLY_ACK = 0x1;
 constexpr uint8_t NEGO_CAP_DEGRADE_CONSENT = 0x2;
+/* 方案A'（NEGO_CAP_CARRY_BINDINFO）：客户端声明可解析 NegotiateRsp 尾部携带的
+ * 服务端 bind_info（NegotiateRspExt），服务端确认后不再单独发送 CpMsg——
+ * 握手 6 腿减为 5 腿，客户端消除一整轮对服务端 CpMsg 的等待。 */
+constexpr uint8_t NEGO_CAP_CARRY_BINDINFO = 0x4;
 
 struct NegotiateReq {
     ub_trans_mode trans_mode = RM_TP;
@@ -585,6 +589,16 @@ struct NegotiateRsp {
     uint32_t socket_id_count = 0;
     uint32_t socket_ids[NEGOTIATE_SOCKET_ID_MAX_NUM] = {0};
     umq_eid_t local_eid = {};
+};
+
+/* 方案A' 扩展应答：NegotiateRsp 尾部携带服务端 bind_info。两侧共用同一结构
+ * 保证内存布局一致（发送长度 = offsetof(bind_info) + 实际 size）。老客户端按
+ * sizeof(NegotiateRsp) 接收、多余字节被 RecvLengthPrefixed 丢弃；新客户端整体
+ * 接收、老服务端的短 body 被零填充 ⇒ bind_info_size==0 且能力位不置，自描述回退。 */
+struct NegotiateRspExt {
+    NegotiateRsp rsp;
+    uint64_t bind_info_size = 0;
+    uint8_t bind_info[UMQ_BIND_INFO_SIZE_MAX] = {};
 };
 
 struct NegotiateRoute {

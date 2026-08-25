@@ -573,7 +573,7 @@ TEST_F(UmqConnectorOpsTest, BuildNegotiateReq_EarlyAckEnabled_SetsCapFlag)
     UmqSocketPtr umqSocket = MakeRef<UmqSocket>(TEST_FD);
     NegotiateReq req{};
     EXPECT_EQ(connector_.BuildNegotiateReq(&req, umqSocket), static_cast<ock::ubs::Result>(UBS_OK));
-    EXPECT_EQ(req.cap_flags, NEGO_CAP_EARLY_ACK);
+    EXPECT_NE(req.cap_flags & NEGO_CAP_EARLY_ACK, 0); /* 按位断言：cap_flags 还承载其他能力位（如 CARRY_BINDINFO） */
     GlobalMockObject::verify();
 }
 
@@ -583,7 +583,7 @@ TEST_F(UmqConnectorOpsTest, BuildNegotiateReq_EarlyAckDisabled_ClearsCapFlag)
     UmqSocketPtr umqSocket = MakeRef<UmqSocket>(TEST_FD);
     NegotiateReq req{};
     EXPECT_EQ(connector_.BuildNegotiateReq(&req, umqSocket), static_cast<ock::ubs::Result>(UBS_OK));
-    EXPECT_EQ(req.cap_flags, 0);
+    EXPECT_EQ(req.cap_flags & NEGO_CAP_EARLY_ACK, 0); /* 按位断言：其余能力位（如 CARRY_BINDINFO）独立于 EARLY_ACK */
     GlobalSetting::UBS_EARLY_ACK = true;
     GlobalMockObject::verify();
 }

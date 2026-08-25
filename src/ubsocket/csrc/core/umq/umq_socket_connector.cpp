@@ -9,6 +9,7 @@
  * See the Mulan PSL v2 for more details.
  */
 
+#include "common/ubsocket_link_trace.h"
 #include "umq_socket_connector.h"
 
 #include <netinet/tcp.h>
@@ -341,6 +342,10 @@ Result UmqConnectorOps::BuildNegotiateReq(NegotiateReq *req, const UmqSocketPtr 
     req->rpc_timeout_ms = umq_socket->GetLocalRpcTimeoutMs(); /* design §4.2 */
     /* 交叉 ack 能力声明（服务端在 NegotiateRsp.reserved[0] 确认；老服务端丢弃该尾部字段） */
     req->cap_flags = GlobalSetting::UBS_EARLY_ACK ? NEGO_CAP_EARLY_ACK : 0;
+    /* 方案A'：声明可解析应答尾部携带的服务端 bind_info（免去一整轮 CpMsg 等待） */
+    if (GlobalSetting::UBS_NEGO_CARRY_BINDINFO) {
+        req->cap_flags |= NEGO_CAP_CARRY_BINDINFO;
+    }
     return UBS_OK;
 }
 
@@ -431,8 +436,11 @@ Result UmqConnectorOps::ConnectNegotiate(const UmqSocketPtr &umq_socket)
     UBS_SLOG_DEBUG("Version negotiated: local " << UBS_PROTOCOL_VERSION << " -> " << UBSVersion(negotiated_version));
 
     // 接收NegotiateRsp body — length-prefixed
-    NegotiateRsp rsp{};
-    if (SocketConnHelper::RecvLengthPrefixed(raw_fd_, &rsp, sizeof(rsp), CONTROL_PLANE_TIMEOUT_MS) < 0) {
+    /* 方案A'：按扩展布局接收——新服务端尾部携带 bind_info；
+       老服务端短 body 被零填充 => bind_info_size==0 自回退 */
+    NegotiateRspExt rsp_ext{};
+    NegotiateRsp &rsp = rsp_ext.rsp;
+    if (SocketConnHelper::RecvLengthPrefixed(raw_fd_, &rsp_ext, sizeof(rsp_ext), CONTROL_PLANE_TIMEOUT_MS) < 0) {
         UBS_VLOG_ERR("Failed to receive negotiate response in connect,Peer IP:%s, fd: %d\n",
                      umq_conn_info_.peer_ip, raw_fd_);
         DiscardPrecreatedUmq(umq_socket);
@@ -452,6 +460,14 @@ Result UmqConnectorOps::ConnectNegotiate(const UmqSocketPtr &umq_socket)
     // 服务端能力位（老服务端 reserved 恒 0 ⇒ 两标志均 false，自动回退经典 ack 轮）
     peer_early_ack_ = GlobalSetting::UBS_EARLY_ACK && ((rsp.reserved[0] & NEGO_CAP_EARLY_ACK) != 0);
     peer_degrade_consent_ = (rsp.reserved[0] & NEGO_CAP_DEGRADE_CONSENT) != 0;
+
+    /* 方案A'：服务端确认携带时暂存其 bind_info，DoUbConnect 免收 CpMsg */
+    peer_bind_info_len_ = 0;
+    if ((rsp.reserved[0] & NEGO_CAP_CARRY_BINDINFO) != 0 && rsp_ext.bind_info_size > 0 &&
+        rsp_ext.bind_info_size <= UMQ_BIND_INFO_SIZE_MAX) {
+        peer_bind_info_len_ = rsp_ext.bind_info_size;
+        std::copy_n(rsp_ext.bind_info, rsp_ext.bind_info_size, peer_bind_info_);
+    }
 
     // 预建假设校验：协商降到了对端更高优先级的传输模式 ⇒ 预建 umq 形态不符，
     // 丢弃并回退经典路径（DoUbConnect 将按协商后的模式重新创建）。
@@ -558,11 +574,18 @@ Result UmqConnectorOps::DoUbConnect(const UmqSocketPtr &umq_socket, umq_used_por
     UBS_VLOG_DEBUG("send local control message, fd: %d, cp msg size: %zu, bind info len: %lu", raw_fd_,
                    sizeof(local_cp_msg), local_cp_msg.queue_bind_info_size);
 
-    if (SocketConnHelper::RecvLengthPrefixed(raw_fd_, &remote_cp_msg, sizeof(remote_cp_msg), CONTROL_PLANE_TIMEOUT_MS) <
-        0) {
+    if (peer_bind_info_len_ > 0) {
+        /* 方案A'：服务端 bind_info 已随协商应答到达——免收 CpMsg，整轮等待消失 */
+        remote_cp_msg.queue_bind_info_size = peer_bind_info_len_;
+        std::copy_n(peer_bind_info_, peer_bind_info_len_, remote_cp_msg.queue_bind_info);
+        UBS_LINK_TRACE(raw_fd_, "C_CPMSG_RCVD", "carried=1");
+    } else if (SocketConnHelper::RecvLengthPrefixed(raw_fd_, &remote_cp_msg, sizeof(remote_cp_msg),
+                                                    CONTROL_PLANE_TIMEOUT_MS) < 0) {
         UBS_VLOG_ERR("Failed to receive remote control message,Peer eid:" EID_FMT ",Peer IP:%s, fd: %d",
                      EID_ARGS(umq_conn_info_.peer_eid), umq_conn_info_.peer_ip, raw_fd_);
         return UBS_ERROR;
+    } else {
+        UBS_LINK_TRACE(raw_fd_, "C_CPMSG_RCVD", "");
     }
     /* 串台防御：与 accept 侧对称——魔数不符即控制面已错位，立即失败（见 DoUbAccept） */
     if (remote_cp_msg.protocol_negotiation != CONTROL_PLANE_PROTOCOL_NEGOTIATION) {
@@ -649,6 +672,7 @@ Result UmqConnectorOps::DoUbConnect(const UmqSocketPtr &umq_socket, umq_used_por
 
 Result UmqConnectorOps::DoUbConnectRetry(SocketPtr socket_ptr, Result &ack_ret, Result &peer_ret)
 {
+    peer_bind_info_len_ = 0; /* 方案A' 一次性消费：重试轮回退经典 CpMsg 双向交换 */
     auto umq_socket = RefConvert<Socket, UmqSocket>(socket_ptr);
     // ub降级后检查other链路时，是否检查成功的ret值
     if (UmqSetting::UMQ_DEV_SCHEDULE_POLICY == dev_schedule_policy::CPU_AFFINITY) {

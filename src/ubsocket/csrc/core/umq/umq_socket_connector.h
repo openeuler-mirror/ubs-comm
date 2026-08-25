@@ -78,6 +78,9 @@ private:
     bool precreate_done_ = false;
     // 交叉 ack 能力（协商轮从 NegotiateRsp.reserved[0] 解析）
     bool peer_early_ack_ = false;
+    // 方案A'：NegotiateRsp 尾部携带的服务端 bind_info（len==0 = 未携带/回退经典 CpMsg 轮）
+    uint64_t peer_bind_info_len_ = 0;
+    uint8_t peer_bind_info_[UMQ_BIND_INFO_SIZE_MAX] = {};
     bool peer_degrade_consent_ = false;
     OtherRouteMessage other_route_message_;
     UBHandshakeState retry_state_ = UBHandshakeState::kSTART;
