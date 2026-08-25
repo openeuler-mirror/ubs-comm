@@ -4,6 +4,7 @@
  */
 
 #include <gtest/gtest.h>
+#include <sstream>
 
 #include "common/ubsocket_flash_dynamic_bitset.h"
 #include "common/ubsocket_lock.h"
@@ -13,8 +14,75 @@ using namespace ock::ubs;
 using namespace umq;
 
 // ==================== FlashDynamicBitSet ====================
+//
+// FlashDynamicBitSet methods are ALWAYS_INLINE, so each call site generates
+// separate branch counters in gcov. To make 100% branch coverage achievable,
+// noinline helper wrappers consolidate each method to a single call site.
+
+__attribute__((noinline)) static void SetBit(FlashDynamicBitSet &bs, uint32_t pos)
+{
+    bs.Set(pos);
+}
+
+__attribute__((noinline)) static bool ClearBit(FlashDynamicBitSet &bs, uint32_t pos)
+{
+    return bs.Clear(pos);
+}
+
+__attribute__((noinline)) static void ClearAllBits(FlashDynamicBitSet &bs)
+{
+    bs.ClearAll();
+}
+
+__attribute__((noinline)) static bool TestBit(const FlashDynamicBitSet &bs, uint32_t pos)
+{
+    return bs.Test(pos);
+}
+
+__attribute__((noinline)) static bool FindAndSetBit(FlashDynamicBitSet &bs, uint32_t startPos, uint32_t &resultPos)
+{
+    return bs.FindAndSet(startPos, resultPos);
+}
+
+__attribute__((noinline)) static uint64_t GetMemSizeHelper(uint32_t capacity)
+{
+    return FlashDynamicBitSet::GetMemSize(capacity);
+}
+
+__attribute__((noinline)) static std::string BitsetToString(const FlashDynamicBitSet &bs, bool failStream = false)
+{
+    std::ostringstream oss;
+    if (failStream) {
+        oss.setstate(std::ios::failbit);
+    }
+    oss << bs;
+    return oss.str();
+}
+
+static void MockExternalLog(int level, const char *msg, const char *filename, int line)
+{
+    (void)level;
+    (void)msg;
+    (void)filename;
+    (void)line;
+}
 
 class FlashDynamicBitSetTest : public ::testing::Test {
+protected:
+    void SetUp() override
+    {
+        savedLogLevel_ = Logger::Instance().GetLogLevel();
+        Logger::Instance().logLevel = LEVEL_DEBUG;
+    }
+
+    void TearDown() override
+    {
+        Logger::Instance().mLogFunc = nullptr;
+        Logger::Instance().SetLogLevel(savedLogLevel_);
+    }
+
+private:
+    int savedLogLevel_{LEVEL_INFO};
 };
 
 TEST_F(FlashDynamicBitSetTest, ConstructWithCapacity)
@@ -25,126 +93,213 @@ TEST_F(FlashDynamicBitSetTest, ConstructWithCapacity)
     EXPECT_FALSE(bs.Full());
 }
 
-TEST_F(FlashDynamicBitSetTest, GetMemSize)
+TEST_F(FlashDynamicBitSetTest, GetMemSize_ValidCapacity)
 {
-    EXPECT_GT(FlashDynamicBitSet::GetMemSize(64), 0U);
-    EXPECT_GT(FlashDynamicBitSet::GetMemSize(128), FlashDynamicBitSet::GetMemSize(64));
+    EXPECT_GT(GetMemSizeHelper(64), 0U);
+    EXPECT_GT(GetMemSizeHelper(128), GetMemSizeHelper(64));
 }
 
-TEST_F(FlashDynamicBitSetTest, GetMemSize_ZeroCapacityReturnsZero)
+TEST_F(FlashDynamicBitSetTest, GetMemSize_ZeroCapacity_ReturnsZero)
 {
-    EXPECT_EQ(FlashDynamicBitSet::GetMemSize(0), 0U);
+    EXPECT_EQ(GetMemSizeHelper(0), 0U);
+}
+
+TEST_F(FlashDynamicBitSetTest, GetMemSize_DebugLogSuppressed_ByHighLogLevel)
+{
+    Logger::Instance().logLevel = LEVEL_ERR;
+    EXPECT_EQ(GetMemSizeHelper(64), 8U);
+    Logger::Instance().logLevel = LEVEL_DEBUG;
+}
+
+TEST_F(FlashDynamicBitSetTest, GetMemSize_ErrLogSuppressed_ByHighLogLevel)
+{
+    Logger::Instance().logLevel = static_cast<LogLevel>(LEVEL_COUNT);
+    EXPECT_EQ(GetMemSizeHelper(0), 0U);
+    Logger::Instance().logLevel = LEVEL_DEBUG;
+}
+
+TEST_F(FlashDynamicBitSetTest, Log_WithDefaultLogFunction)
+{
+    EXPECT_EQ(GetMemSizeHelper(0), 0U);
+    EXPECT_GT(GetMemSizeHelper(64), 0U);
+    FlashDynamicBitSet bs(64);
+    SetBit(bs, 64);
+    uint32_t pos = 0;
+    FindAndSetBit(bs, 64, pos);
+}
+
+TEST_F(FlashDynamicBitSetTest, Log_WithExternalLogFunction)
+{
+    Logger::Instance().mLogFunc = MockExternalLog;
+    EXPECT_EQ(GetMemSizeHelper(0), 0U);
+    EXPECT_GT(GetMemSizeHelper(64), 0U);
+    FlashDynamicBitSet bs(64);
+    SetBit(bs, 64);
+    uint32_t pos = 0;
+    FindAndSetBit(bs, 64, pos);
+    Logger::Instance().mLogFunc = nullptr;
 }
 
 TEST_F(FlashDynamicBitSetTest, SetAndTest)
 {
     FlashDynamicBitSet bs(64);
-    bs.Set(0);
-    EXPECT_TRUE(bs.Test(0));
-    EXPECT_FALSE(bs.Test(1));
+    SetBit(bs, 0);
+    EXPECT_TRUE(TestBit(bs, 0));
+    EXPECT_FALSE(TestBit(bs, 1));
     EXPECT_EQ(bs.Count(), 1U);
 }
 
 TEST_F(FlashDynamicBitSetTest, SetMultiple)
 {
     FlashDynamicBitSet bs(64);
-    bs.Set(0);
-    bs.Set(10);
-    bs.Set(63);
-    EXPECT_TRUE(bs.Test(0));
-    EXPECT_TRUE(bs.Test(10));
-    EXPECT_TRUE(bs.Test(63));
+    SetBit(bs, 0);
+    SetBit(bs, 10);
+    SetBit(bs, 63);
+    EXPECT_TRUE(TestBit(bs, 0));
+    EXPECT_TRUE(TestBit(bs, 10));
+    EXPECT_TRUE(TestBit(bs, 63));
     EXPECT_EQ(bs.Count(), 3U);
 }
 
 TEST_F(FlashDynamicBitSetTest, SetOutOfRange)
 {
     FlashDynamicBitSet bs(64);
-    bs.Set(64);
+    SetBit(bs, 64);
     EXPECT_EQ(bs.Count(), 0U);
-    bs.Set(1000);
+    SetBit(bs, 1000);
     EXPECT_EQ(bs.Count(), 0U);
+}
+
+TEST_F(FlashDynamicBitSetTest, SetWarnLogSuppressed_ByHighLogLevel)
+{
+    FlashDynamicBitSet bs(64);
+    Logger::Instance().logLevel = LEVEL_ERR;
+    SetBit(bs, 64);
+    EXPECT_EQ(bs.Count(), 0U);
+    Logger::Instance().logLevel = LEVEL_DEBUG;
 }
 
 TEST_F(FlashDynamicBitSetTest, SetAlreadySet)
 {
     FlashDynamicBitSet bs(64);
-    bs.Set(5);
+    SetBit(bs, 5);
     EXPECT_EQ(bs.Count(), 1U);
-    bs.Set(5);
+    SetBit(bs, 5);
     EXPECT_EQ(bs.Count(), 1U);
+}
+
+TEST_F(FlashDynamicBitSetTest, SetMultipleChunks_UpdatesMaxTouchedChunk)
+{
+    FlashDynamicBitSet bs(128);
+    SetBit(bs, 0);
+    EXPECT_EQ(bs.Count(), 1U);
+    SetBit(bs, 64);
+    EXPECT_EQ(bs.Count(), 2U);
+    EXPECT_TRUE(TestBit(bs, 64));
 }
 
 TEST_F(FlashDynamicBitSetTest, Clear)
 {
     FlashDynamicBitSet bs(64);
-    bs.Set(5);
-    EXPECT_TRUE(bs.Test(5));
-    EXPECT_TRUE(bs.Clear(5));
-    EXPECT_FALSE(bs.Test(5));
+    SetBit(bs, 5);
+    EXPECT_TRUE(TestBit(bs, 5));
+    EXPECT_TRUE(ClearBit(bs, 5));
+    EXPECT_FALSE(TestBit(bs, 5));
     EXPECT_EQ(bs.Count(), 0U);
 }
 
 TEST_F(FlashDynamicBitSetTest, ClearOutOfRange)
 {
     FlashDynamicBitSet bs(64);
-    bs.Set(0);
-    EXPECT_FALSE(bs.Clear(64));
+    SetBit(bs, 0);
+    EXPECT_FALSE(ClearBit(bs, 64));
     EXPECT_EQ(bs.Count(), 1U);
 }
 
 TEST_F(FlashDynamicBitSetTest, ClearAlreadyCleared)
 {
     FlashDynamicBitSet bs(64);
-    EXPECT_TRUE(bs.Clear(5));
-    EXPECT_TRUE(bs.Clear(5));
+    EXPECT_TRUE(ClearBit(bs, 5));
+    EXPECT_TRUE(ClearBit(bs, 5));
     EXPECT_EQ(bs.Count(), 0U);
 }
 
 TEST_F(FlashDynamicBitSetTest, ClearAll)
 {
     FlashDynamicBitSet bs(64);
-    bs.Set(0);
-    bs.Set(10);
-    bs.Set(63);
+    SetBit(bs, 0);
+    SetBit(bs, 10);
+    SetBit(bs, 63);
     EXPECT_EQ(bs.Count(), 3U);
-    bs.ClearAll();
+    ClearAllBits(bs);
     EXPECT_EQ(bs.Count(), 0U);
-    EXPECT_FALSE(bs.Test(0));
-    EXPECT_FALSE(bs.Test(10));
-    EXPECT_FALSE(bs.Test(63));
+    EXPECT_FALSE(TestBit(bs, 0));
+    EXPECT_FALSE(TestBit(bs, 10));
+    EXPECT_FALSE(TestBit(bs, 63));
+}
+
+TEST_F(FlashDynamicBitSetTest, ClearAll_OnEmptyBitSet)
+{
+    FlashDynamicBitSet bs(0);
+    EXPECT_EQ(bs.Capacity(), 0U);
+    ClearAllBits(bs);
+    EXPECT_EQ(bs.Count(), 0U);
+}
+
+TEST_F(FlashDynamicBitSetTest, ClearAll_NoTouchedRange_WithTrueCount)
+{
+    FlashDynamicBitSet bs(64);
+    SetBit(bs, 5);
+    bs.minTouchedChunk_ = UINT32_MAX;
+    bs.maxTouchedChunk_ = 0;
+    ClearAllBits(bs);
+    EXPECT_EQ(bs.Count(), 0U);
+}
+
+TEST_F(FlashDynamicBitSetTest, ClearAll_NoBitsSet)
+{
+    FlashDynamicBitSet bs(64);
+    ClearAllBits(bs);
+    EXPECT_EQ(bs.Count(), 0U);
 }
 
 TEST_F(FlashDynamicBitSetTest, Full)
 {
     FlashDynamicBitSet bs(4);
     EXPECT_FALSE(bs.Full());
-    bs.Set(0);
-    bs.Set(1);
-    bs.Set(2);
+    SetBit(bs, 0);
+    SetBit(bs, 1);
+    SetBit(bs, 2);
     EXPECT_FALSE(bs.Full());
-    bs.Set(3);
+    SetBit(bs, 3);
     EXPECT_TRUE(bs.Full());
+}
+
+TEST_F(FlashDynamicBitSetTest, TestOutOfRange)
+{
+    FlashDynamicBitSet bs(64);
+    EXPECT_FALSE(TestBit(bs, 64));
+    EXPECT_FALSE(TestBit(bs, 1000));
 }
 
 TEST_F(FlashDynamicBitSetTest, FindAndSet_Normal)
 {
     FlashDynamicBitSet bs(128);
     uint32_t pos = UINT32_MAX;
-    EXPECT_TRUE(bs.FindAndSet(0, pos));
+    EXPECT_TRUE(FindAndSetBit(bs, 0, pos));
     EXPECT_EQ(pos, 0U);
-    EXPECT_TRUE(bs.Test(0));
+    EXPECT_TRUE(TestBit(bs, 0));
     EXPECT_EQ(bs.Count(), 1U);
 }
 
 TEST_F(FlashDynamicBitSetTest, FindAndSet_SkipsUsedBits)
 {
     FlashDynamicBitSet bs(64);
-    bs.Set(0);
-    bs.Set(1);
-    bs.Set(2);
+    SetBit(bs, 0);
+    SetBit(bs, 1);
+    SetBit(bs, 2);
     uint32_t pos = UINT32_MAX;
-    EXPECT_TRUE(bs.FindAndSet(0, pos));
+    EXPECT_TRUE(FindAndSetBit(bs, 0, pos));
     EXPECT_EQ(pos, 3U);
     EXPECT_EQ(bs.Count(), 4U);
 }
@@ -152,36 +307,99 @@ TEST_F(FlashDynamicBitSetTest, FindAndSet_SkipsUsedBits)
 TEST_F(FlashDynamicBitSetTest, FindAndSet_StartPos)
 {
     FlashDynamicBitSet bs(64);
-    bs.Set(0);
+    SetBit(bs, 0);
     uint32_t pos = UINT32_MAX;
-    EXPECT_TRUE(bs.FindAndSet(1, pos));
+    EXPECT_TRUE(FindAndSetBit(bs, 1, pos));
     EXPECT_EQ(pos, 1U);
 }
 
 TEST_F(FlashDynamicBitSetTest, FindAndSet_FullReturnsFalse)
 {
     FlashDynamicBitSet bs(4);
-    bs.Set(0);
-    bs.Set(1);
-    bs.Set(2);
-    bs.Set(3);
+    SetBit(bs, 0);
+    SetBit(bs, 1);
+    SetBit(bs, 2);
+    SetBit(bs, 3);
     EXPECT_TRUE(bs.Full());
     uint32_t pos = 0;
-    EXPECT_FALSE(bs.FindAndSet(0, pos));
+    EXPECT_FALSE(FindAndSetBit(bs, 0, pos));
 }
 
 TEST_F(FlashDynamicBitSetTest, FindAndSet_StartPosOutOfRange)
 {
     FlashDynamicBitSet bs(64);
     uint32_t pos = 0;
-    EXPECT_FALSE(bs.FindAndSet(64, pos));
-    EXPECT_FALSE(bs.FindAndSet(100, pos));
+    EXPECT_FALSE(FindAndSetBit(bs, 64, pos));
+    EXPECT_FALSE(FindAndSetBit(bs, 100, pos));
 }
 
-TEST_F(FlashDynamicBitSetTest, ConstructWithExternalMemory)
+TEST_F(FlashDynamicBitSetTest, FindAndSet_ErrLogSuppressed_ByHighLogLevel)
+{
+    FlashDynamicBitSet bs(64);
+    uint32_t pos = 0;
+    Logger::Instance().logLevel = static_cast<LogLevel>(LEVEL_COUNT);
+    EXPECT_FALSE(FindAndSetBit(bs, 64, pos));
+    Logger::Instance().logLevel = LEVEL_DEBUG;
+}
+
+TEST_F(FlashDynamicBitSetTest, FindAndSet_SkipsFullChunk)
+{
+    FlashDynamicBitSet bs(128);
+    for (uint32_t i = 0; i < 64; ++i) {
+        SetBit(bs, i);
+    }
+    uint32_t pos = UINT32_MAX;
+    EXPECT_TRUE(FindAndSetBit(bs, 0, pos));
+    EXPECT_EQ(pos, 64U);
+}
+
+TEST_F(FlashDynamicBitSetTest, FindAndSet_BitIdxZero_ContinuesToNextChunk)
+{
+    FlashDynamicBitSet bs(128);
+    for (uint32_t i = 1; i < 64; ++i) {
+        SetBit(bs, i);
+    }
+    uint32_t pos = UINT32_MAX;
+    EXPECT_TRUE(FindAndSetBit(bs, 1, pos));
+    EXPECT_EQ(pos, 64U);
+}
+
+TEST_F(FlashDynamicBitSetTest, FindAndSet_ResultPosExceedsCapacity)
+{
+    FlashDynamicBitSet bs(65);
+    for (uint32_t i = 0; i < 65; ++i) {
+        SetBit(bs, i);
+    }
+    bs.trueCount_ = 64;
+    uint32_t pos = UINT32_MAX;
+    EXPECT_FALSE(FindAndSetBit(bs, 0, pos));
+}
+
+TEST_F(FlashDynamicBitSetTest, FindAndSet_LoopExhaust_ReturnsFalse)
+{
+    FlashDynamicBitSet bs(64);
+    for (uint32_t i = 0; i < 64; ++i) {
+        SetBit(bs, i);
+    }
+    bs.trueCount_ = 63;
+    uint32_t pos = 0;
+    EXPECT_FALSE(FindAndSetBit(bs, 0, pos));
+}
+
+TEST_F(FlashDynamicBitSetTest, FindAndSet_UpdatesMaxTouchedChunk)
+{
+    FlashDynamicBitSet bs(128);
+    uint32_t pos = 0;
+    FindAndSetBit(bs, 0, pos);
+    pos = 0;
+    FindAndSetBit(bs, 64, pos);
+    EXPECT_EQ(pos, 64U);
+}
+
+TEST_F(FlashDynamicBitSetTest, ConstructWithExternalMemory_ClearBits)
 {
     uint32_t cap = 64;
-    auto memSize = FlashDynamicBitSet::GetMemSize(cap);
+    auto memSize = GetMemSizeHelper(cap);
     auto *mem = new uint8_t[memSize];
     bzero(mem, memSize);
 
@@ -189,17 +407,92 @@ TEST_F(FlashDynamicBitSetTest, ConstructWithExternalMemory)
         FlashDynamicBitSet bs(reinterpret_cast<uintptr_t>(mem), cap, true);
         EXPECT_EQ(bs.Capacity(), cap);
         EXPECT_EQ(bs.Count(), 0U);
-        bs.Set(10);
-        EXPECT_TRUE(bs.Test(10));
+        SetBit(bs, 10);
+        EXPECT_TRUE(TestBit(bs, 10));
     }
     delete[] mem;
 }
 
-TEST_F(FlashDynamicBitSetTest, TestOutOfRange)
+TEST_F(FlashDynamicBitSetTest, ConstructWithExternalMemory_NoClear_WithBitsSet)
+{
+    uint32_t cap = 66;
+    auto memSize = GetMemSizeHelper(cap);
+    auto *mem = new uint8_t[memSize];
+    bzero(mem, memSize);
+
+    auto *chunks = reinterpret_cast<uint64_t *>(mem);
+    chunks[0] = 0x1;
+    chunks[1] = 0x2;
+
+    {
+        FlashDynamicBitSet bs(reinterpret_cast<uintptr_t>(mem), cap, false);
+        EXPECT_EQ(bs.Capacity(), cap);
+        EXPECT_EQ(bs.Count(), 2U);
+        EXPECT_TRUE(TestBit(bs, 0));
+        EXPECT_TRUE(TestBit(bs, 65));
+    }
+    delete[] mem;
+}
+
+TEST_F(FlashDynamicBitSetTest, ConstructWithExternalMemory_NoClear_NoBitsSet)
+{
+    uint32_t cap = 64;
+    auto memSize = GetMemSizeHelper(cap);
+    auto *mem = new uint8_t[memSize];
+    bzero(mem, memSize);
+
+    {
+        FlashDynamicBitSet bs(reinterpret_cast<uintptr_t>(mem), cap, false);
+        EXPECT_EQ(bs.Capacity(), cap);
+        EXPECT_EQ(bs.Count(), 0U);
+    }
+    delete[] mem;
+}
+
+TEST_F(FlashDynamicBitSetTest, ConstructWithExternalMemory_NoClear_ZeroCapacity)
+{
+    uint32_t cap = 0;
+    auto *mem = new uint8_t[8];
+
+    {
+        FlashDynamicBitSet bs(reinterpret_cast<uintptr_t>(mem), cap, false);
+        EXPECT_EQ(bs.Capacity(), 0U);
+        EXPECT_EQ(bs.Count(), 0U);
+    }
+    delete[] mem;
+}
+
+TEST_F(FlashDynamicBitSetTest, OperatorStreamOutput)
+{
+    FlashDynamicBitSet bs(128);
+    SetBit(bs, 0);
+    SetBit(bs, 64);
+    std::string s = BitsetToString(bs);
+    EXPECT_NE(s.find("FlashDynamicBitSet"), std::string::npos);
+    EXPECT_NE(s.find("capacity: 128"), std::string::npos);
+    EXPECT_NE(s.find("bit allocated: 2"), std::string::npos);
+}
+
+TEST_F(FlashDynamicBitSetTest, OperatorStreamOutput_NullBitChunks)
+{
+    FlashDynamicBitSet bs(0);
+    std::string s = BitsetToString(bs);
+    EXPECT_NE(s.find("initialized: 0"), std::string::npos);
+}
+
+TEST_F(FlashDynamicBitSetTest, OperatorStreamOutput_BadStream)
 {
     FlashDynamicBitSet bs(64);
-    EXPECT_FALSE(bs.Test(64));
-    EXPECT_FALSE(bs.Test(1000));
+    SetBit(bs, 0);
+    std::string s = BitsetToString(bs, true);
+    EXPECT_TRUE(s.empty());
+}
+
+TEST_F(FlashDynamicBitSetTest, OperatorStreamOutput_BadStream_NullBitChunks)
+{
+    FlashDynamicBitSet bs(0);
+    std::string s = BitsetToString(bs, true);
+    EXPECT_TRUE(s.empty());
 }
 
 // ==================== UmqBoundedSeqTraits ====================
