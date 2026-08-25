@@ -90,3 +90,19 @@ target_link_libraries(umq_zcopy_allocator_multi_level_test PRIVATE
 target_sources(umq_zcopy_allocator_multi_level_test PRIVATE
     umq_zcopy_allocator_multi_level_test.cpp
 )
+
+add_umq_test(umq_buffer_receive_queue_test)
+target_include_directories(umq_buffer_receive_queue_test PRIVATE
+    ${UBSOCKET_BASE_DIR}/csrc
+    ${UBSOCKET_BASE_DIR}/csrc/core
+    ${UBSOCKET_BASE_DIR}/csrc/common
+    ${UBSOCKET_BASE_DIR}/csrc/iobuf
+    ${UBSOCKET_BASE_DIR}/csrc/under_api
+    ${UBSOCKET_BASE_DIR}/include
+)
+target_link_libraries(umq_buffer_receive_queue_test PRIVATE
+    ubsocket_static mockcpp GTest::gtest_main pthread
+)
+target_sources(umq_buffer_receive_queue_test PRIVATE
+    umq_buffer_receive_queue_test.cpp
+)

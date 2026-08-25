@@ -60,8 +60,8 @@ cd src/ubsocket/build && make coverage
 
 | 文件 | 认领人 | 状态 | 测试 target | 优先级 | 依赖/说明 |
 |------|--------|------|------------|--------|-----------|
-| umq_buffer_receive_queue.cpp | wangshun-1999 | in_progress | umq_buffer_receive_queue_test | P0 | 外部依赖最少(仅 `umq_buf_free` + clock_gettime);`umq_intrusive_buf_queue.h` 顺带 |
-| umq_setting.cpp | wangshun-1999 | unclaimed | | P1 | 补 env 解析/规则区间/字符串解析;现有 target 已覆盖公共纯函数 |
+| umq_buffer_receive_queue.cpp | wangshun-1999 | done | umq_buffer_receive_queue_test | P0 | 50 用例;行 92.8%/分支 71.0%;`umq_intrusive_buf_queue.h` 顺带(行 100%/分支 93.8%,含 2 个直接用例);ctest 30/30 全绿;已提交 e4f19f2c |
+| umq_setting.cpp | wangshun-1999 | in_progress | umq_setting_test | P1 | 补 env 解析/规则区间/字符串解析;现有 target 已覆盖公共纯函数 |
 | umq_conn_helper.cpp | wangshun-1999 | unclaimed | | P1 | 纯函数先覆盖,`PrefillRx`/`GetRouteList` 需 UMQ mock |
 | umq_tp_wait_queue.cpp | wangshun-1999 | unclaimed | | P1 | 逻辑短;mock `UmqSocket` 类方法 |
 | umq_tx_helper.cpp | wangshun-1999 | unclaimed | | P2 | CQE 分发 status 大 switch |
