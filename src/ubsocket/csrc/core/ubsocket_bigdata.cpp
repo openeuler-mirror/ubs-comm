@@ -1040,7 +1040,6 @@ bool DeliverToRxQueue(const SocketPtr &sock, umq_buf_t *head)
     PROF_END(UBS_NATIVE_FINALIZE_DELIVER_ENQ, enq_ok);
     if (!enq_ok) {
         UBS_VLOG_ERR("DeliverToRxQueue enqueue failed, fd: %d, errno: %d\n", sock->raw_socket_, errno);
-        FreeQbufChain(head);
         PROF_END(UBS_NATIVE_DELIVER_TO_RX_QUEUE, false);
         return false;
     }
@@ -1207,13 +1206,19 @@ void FinalizeIo(UbsBigIoCtx *ctx)
                     slot.pending = nullptr;
                 }
                 FreeQbufChain(ctx->offer_rx_buf);
-                DeleteIoUctx(ctx);
-                PROF_END(UBS_NATIVE_FINALIZE_STATE_LOCK, true);
-                PROF_END(UBS_NATIVE_FINALIZE_IO, true);
-                return;
             }
         }
         PROF_END(UBS_NATIVE_FINALIZE_STATE_LOCK, true);
+        if (ctx->state->destroying.load(std::memory_order_relaxed)) {
+            /* DeleteIoUctx must run OUTSIDE the lock: it calls
+             * state->DecreaseRef() which may delete state (and its
+             * mutex) when this is the last ref. Deleting state while
+             * the Locker still holds its mutex would crash in the
+             * Locker destructor's unlock. */
+            DeleteIoUctx(ctx);
+            PROF_END(UBS_NATIVE_FINALIZE_IO, true);
+            return;
+        }
     }
 
     /* Free the retained OFFER RX buffer instead of reposting it. The
@@ -1428,6 +1433,11 @@ void DoReadOffer(const SocketPtr &sock, uint64_t umqh, umq_buf_t *qbuf)
     PROF_START(UBS_NATIVE_MEMPOOL_IMPORT);
     const uint8_t *info_ptr = reinterpret_cast<const uint8_t *>(offer.infos);
     for (uint16_t i = 0; i < nsegs; ++i) {
+        if (state->destroying.load(std::memory_order_acquire)) {
+            free_offer_on_return();
+            PROF_END(UBS_NATIVE_DO_READ_OFFER, false);
+            return;
+        }
         const uint8_t *info = info_ptr;
         const uint16_t info_len = offer.segs[i].mempool_info_len;
         int st = UmqApi::umq_remote_mempool_state_check(umqh, info, info_len);
@@ -1699,7 +1709,8 @@ void RetryPendingReads(UbsBigdataSocketState *state, uint64_t umqh, UmqSocket *u
         UbsBigIoCtx *ctx = nullptr;
         {
             Locker lk(state->mutex);
-            if (state->pending_reads.empty()) {
+            if (state->pending_reads.empty() ||
+                state->destroying.load(std::memory_order_acquire)) {
                 PROF_END(UBS_NATIVE_RETRY_PENDING_READS, true);
                 return;
             }
@@ -1745,10 +1756,34 @@ void RetryPendingReads(UbsBigdataSocketState *state, uint64_t umqh, UmqSocket *u
             return;
         }
         /* Other error or partial submit: finalize as failed. */
-        UBS_VLOG_ERR("RetryPendingReads umq_post failed, fd: %d, seq: %llu, ret: %d\n", ctx->fd,
-                     static_cast<unsigned long long>(ctx->seq), ret);
+        if (umq_sock != nullptr && umq_sock->IsRetiring()) {
+            UBS_VLOG_DEBUG("RetryPendingReads umq_post failed during retire, fd: %d, seq: %llu, ret: %d\n", ctx->fd,
+                         static_cast<unsigned long long>(ctx->seq), ret);
+        } else {
+            UBS_VLOG_ERR("RetryPendingReads umq_post failed, fd: %d, seq: %llu, ret: %d\n", ctx->fd,
+                         static_cast<unsigned long long>(ctx->seq), ret);
+        }
         ctx->next_post = ctx->wr_slots.size();
         FinishPosting(ctx, true);
+        /* Drain all remaining pending_reads to prevent retry on a potentially
+         * unbound handle. Each remaining ctx is finalized as failed without
+         * attempting umq_post. UBS_BIG_PENDING_READ_MAX (64) bounds the
+         * iteration count so the poller thread is not starved. */
+        for (size_t drain_cnt = 0; drain_cnt < UBS_BIG_PENDING_READ_MAX; ++drain_cnt) {
+            UbsBigIoCtx *next_ctx = nullptr;
+            {
+                Locker lk(state->mutex);
+                if (state->pending_reads.empty()) {
+                    break;
+                }
+                next_ctx = state->pending_reads.front();
+                state->pending_reads.pop_front();
+            }
+            next_ctx->next_post = next_ctx->wr_slots.size();
+            FinishPosting(next_ctx, true);
+        }
+        PROF_END(UBS_NATIVE_RETRY_PENDING_READS, true);
+        return;
     }
 }
 
@@ -2409,6 +2444,10 @@ bool UbsBigdata::HandleRxControl(const SocketPtr &sock, umq_buf_t *qbuf)
         UBS_VLOG_ERR("HandleRxControl convert to UmqSocket failed.\n");
         return false;
     }
+    if (umq_sock->State() == SOCK_STAT_CLOSE || umq_sock->IsRetiring()) {
+        UBS_VLOG_WARN("HandleRxControl skip: socket tearing down, fd: %d\n", sock->raw_socket_);
+        return false;
+    }
     const uint64_t umqh = umq_sock->UmqHandle();
     UbsBigdataSocketState *state = GetBigdataState(sock, true);
 
@@ -2523,7 +2562,7 @@ bool UbsBigdata::HandleTxCompletion(const SocketPtr &sock, umq_buf_t *qbuf, uint
             if (state != nullptr) {
                 DrainDeferredControls(state);
                 auto *umq_sock = RefConvert<Socket, UmqSocket>(sock).Get();
-                if (umq_sock != nullptr) {
+                if (umq_sock != nullptr && !umq_sock->IsRetiring()) {
                     RetryPendingReads(state, umq_sock->UmqHandle(), umq_sock);
                 }
             }
@@ -2575,7 +2614,7 @@ bool UbsBigdata::HandleTxCompletion(const SocketPtr &sock, umq_buf_t *qbuf, uint
         UbsBigdataSocketState *state = state_ref.Get();
         DrainDeferredControls(state);
         auto *umq_sock = RefConvert<Socket, UmqSocket>(sock).Get();
-        if (umq_sock != nullptr && state != nullptr) {
+        if (umq_sock != nullptr && state != nullptr && !umq_sock->IsRetiring()) {
             RetryPendingReads(state, umq_sock->UmqHandle(), umq_sock);
         }
         PROF_END(UBS_NATIVE_TX_CQE_CTRL, true);
@@ -2599,7 +2638,7 @@ bool UbsBigdata::HandleTxCompletion(const SocketPtr &sock, umq_buf_t *qbuf, uint
             if (need_retry) {
                 DrainDeferredControls(state);
                 auto *umq_sock = RefConvert<Socket, UmqSocket>(sock).Get();
-                if (umq_sock != nullptr) {
+                if (umq_sock != nullptr && !umq_sock->IsRetiring()) {
                     RetryPendingReads(state, umq_sock->UmqHandle(), umq_sock);
                 }
             }
@@ -2620,7 +2659,7 @@ void UbsBigdata::HandleFlowControlUpdate(const SocketPtr &sock)
     /* TX credit / queue space may have recovered: retry EAGAIN-paused READ
      * transactions (design §9). */
     auto *umq_sock = RefConvert<Socket, UmqSocket>(sock).Get();
-    if (umq_sock != nullptr && state != nullptr) {
+    if (umq_sock != nullptr && state != nullptr && !umq_sock->IsRetiring()) {
         RetryPendingReads(state, umq_sock->UmqHandle(), umq_sock);
     }
 }
@@ -2630,6 +2669,12 @@ void UbsBigdata::RetryPendingReadsForSocket(const SocketPtr &sock)
     PROF_START(UBS_NATIVE_RETRY_READS_FOR_SOCK);
     if (sock == nullptr) {
         PROF_END(UBS_NATIVE_RETRY_READS_FOR_SOCK, false);
+        return;
+    }
+    auto *umq_sock = RefConvert<Socket, UmqSocket>(sock).Get();
+    if (umq_sock != nullptr &&
+        (umq_sock->State() == SOCK_STAT_CLOSE || umq_sock->IsRetiring())) {
+        PROF_END(UBS_NATIVE_RETRY_READS_FOR_SOCK, true);
         return;
     }
     UbsBigdataSocketState *state = GetBigdataState(sock, false);
@@ -2646,7 +2691,6 @@ void UbsBigdata::RetryPendingReadsForSocket(const SocketPtr &sock)
         PROF_END(UBS_NATIVE_RETRY_READS_FOR_SOCK, true);
         return;
     }
-    auto *umq_sock = RefConvert<Socket, UmqSocket>(sock).Get();
     if (umq_sock != nullptr) {
         RetryPendingReads(state, umq_sock->UmqHandle(), umq_sock);
     }
