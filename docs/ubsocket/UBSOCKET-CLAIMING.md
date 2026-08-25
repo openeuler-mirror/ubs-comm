@@ -6,7 +6,7 @@
 
 ## 目标
 
-将 `src/ubsocket/csrc/` 每个模块的行覆盖率提升到 ≥80%、分支 ≥50%,越高越好(仓根 `docs/adr/0003-coverage-policy-per-module-80-50-no-cap.md`)。起点见覆盖率数据源 §1 快照。软性强制: 不设 CI 门禁,全仓行覆盖到 ~60% 时重议。
+将 `src/ubsocket/csrc/` 每个模块的行覆盖率提升到 ≥80%、分支 ≥50%,越高越好(仓根 `docs/adr/0001-coverage-policy-per-module-80-50-no-cap.md`)。起点见覆盖率数据源 §1 快照。软性强制: 不设 CI 门禁,全仓行覆盖到 ~60% 时重议。
 
 ## 快速上手(5 步)
 
@@ -56,24 +56,28 @@ cd src/ubsocket/build && make coverage
 
 ### core/umq
 
-| 文件 | 认领人 | 状态 | 测试 target |
-|------|--------|------|------------|
-| umq_socket.cpp | | unclaimed | |
-| umq_data_tx_ops.cpp | | unclaimed | |
-| umq_socket_connector.cpp | | unclaimed | |
-| umq_share_jfr_epoll_runner_ops.cpp | | unclaimed | |
-| umq_backend.cpp | | unclaimed | |
-| umq_socket_acceptor.cpp | | unclaimed | |
-| umq_tx_helper.cpp | | unclaimed | |
-| umq_data_rx_ops.cpp | | unclaimed | |
-| umq_transport_pool.cpp | | unclaimed | |
-| umq_setting.cpp | | unclaimed | |
-| umq_buffer_receive_queue.cpp | | unclaimed | |
-| umq_conn_helper.cpp | | unclaimed | |
-| umq_tp_tx_epoll_runner_ops.cpp | | unclaimed | |
-| umq_errno_converter.cpp | | unclaimed | |
-| umq_tp_wait_queue.cpp | | unclaimed | |
-| umq_tp_event_epoll_runner_ops.cpp | | unclaimed | |
+> 认领与状态仅在此表维护(单一状态源);9 个目标文件按优先级自上而下认领(先 P0,同优先级按表序),同一时刻仅一个 `in_progress`。依据 `docs/ubsocket/UBSOCKET-UMQ-CORE-UT-RESEARCH.ch.md` §6.1。
+
+| 文件 | 认领人 | 状态 | 测试 target | 优先级 | 依赖/说明 |
+|------|--------|------|------------|--------|-----------|
+| umq_buffer_receive_queue.cpp | wangshun-1999 | in_progress | umq_buffer_receive_queue_test | P0 | 外部依赖最少(仅 `umq_buf_free` + clock_gettime);`umq_intrusive_buf_queue.h` 顺带 |
+| umq_setting.cpp | wangshun-1999 | unclaimed | | P1 | 补 env 解析/规则区间/字符串解析;现有 target 已覆盖公共纯函数 |
+| umq_conn_helper.cpp | wangshun-1999 | unclaimed | | P1 | 纯函数先覆盖,`PrefillRx`/`GetRouteList` 需 UMQ mock |
+| umq_tp_wait_queue.cpp | wangshun-1999 | unclaimed | | P1 | 逻辑短;mock `UmqSocket` 类方法 |
+| umq_tx_helper.cpp | wangshun-1999 | unclaimed | | P2 | CQE 分发 status 大 switch |
+| umq_data_rx_ops.cpp | wangshun-1999 | unclaimed | | P2 | `PollRx` 状态机 + refill 窗口 |
+| umq_data_tx_ops.cpp | wangshun-1999 | unclaimed | | P2 | `umq_post` 五路错误分流 |
+| umq_transport_pool.cpp | wangshun-1999 | unclaimed | | P2 | 依赖最重(epoll runner + timerfd),放最后 |
+| umq_backend.cpp | wangshun-1999 | unclaimed | | P3 | **blocked**: 全局副作用大(UMQ_INITED/sysfs),先拆纯函数设计决策再认领 |
+| umq_socket.cpp | | unclaimed | | | |
+| umq_socket_connector.cpp | | unclaimed | | | |
+| umq_share_jfr_epoll_runner_ops.cpp | | unclaimed | | | |
+| umq_socket_acceptor.cpp | | unclaimed | | | |
+| umq_tp_tx_epoll_runner_ops.cpp | | unclaimed | | | |
+| umq_errno_converter.cpp | | unclaimed | | | |
+| umq_tp_event_epoll_runner_ops.cpp | | unclaimed | | | |
+
+> 附注: 零覆盖纯头文件 `umq_buf_converter.h`/`umq_eid_table.h` 需专项或随相关任务顺带;`umq_errno_converter.*` 冻结且已达标不产生任务;`umq_qbuf_list.h` 纯宏、`umq_epoll_ops.h` 死代码,均不补测。
 
 ### core(不含 umq)
 

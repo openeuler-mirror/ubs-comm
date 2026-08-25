@@ -18,3 +18,7 @@
 1. **ABI 无编译期校验** — Block 结构体与 brpc 版本靠手工维护;测试可锁住 `sizeof`/字段偏移(若发现与上层库不符是产品 bug,不是测试问题)
 2. **`RecordAndSetBrpcAllocator` 修改指针指向的值** — 若测试涉及 allocator 回调注册,断言前保存旧值(`alloc_addr_origin_` 语义),别直接比较已被改写的变量(旧文档陷阱,当前代码如已重构需先 grep 验证)
 3. **qbuf 生命周期** — 测试 mock `umq_buf_alloc/umq_buf_free` 时注意 `buf_data` headroom 语义(placement-new Block 于 `buf_data - sizeof(Block)`),构造 mock buffer 时留出 headroom
+
+## 边界清单
+
+(占位——本模块无 .cpp 认领任务;如顺带覆盖 `.h` 中边界敏感 inline 代码,在此登记实例。规则见 `ut-gen/SKILL.md` §2 质量加固目标;iobuf 层候选: `Block` ABI 的 `sizeof`/字段偏移锁定、headroom 恰等于 `sizeof(Block)` 的零拷贝边界)。

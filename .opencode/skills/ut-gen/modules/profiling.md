@@ -31,4 +31,8 @@
 
 ## 打点设计参考
 
-性能打点分析与子阶段诊断见 `doc/ubsocket/performance/UBSOCKET-PERF-TRACEPOINT-ANALYSIS.ch.md`(FinalizeIo p99 长尾、NotifyReadable 批处理等)——写 profiling 测试前先读,避免踩已修复的坑。
+性能打点分析与子阶段诊断见 `docs/ubsocket/performance/UBSOCKET-PERF-TRACEPOINT-ANALYSIS.ch.md`(FinalizeIo p99 长尾、NotifyReadable 批处理等)——写 profiling 测试前先读,避免踩已修复的坑。
+
+## 边界清单
+
+(占位——本模块首次认领时填写) 列出文件内**边界敏感类判定点**的具体实例(规则见 `ut-gen/SKILL.md` §2 质量加固目标;profiling 层候选: trace 缓冲满/空、`RPC_ADPT_FD_MAX` 固定环形队列边界、统计导出阈值、`ProfilingTPId` 枚举边界 `UBSOCKET_PROF_COUNT`)。评审按此清单核对边界值 + 相邻值用例;认领时发现的新边界判定点先登记再写用例。

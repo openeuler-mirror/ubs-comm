@@ -26,3 +26,7 @@
 
 - `ubsocket_tx_unified_poller_test.cpp` — 成员函数 mock(`MOCKER_CPP(&UmqTxOps::DoUmqTxPoll)`)、精确次数断言、`LibcApi::close_ptr` 保存/恢复路由到真实 `::close`
 - `ubsocket_socket_helper_test.cpp` — 类静态方法 mock(`MOCKER(&LibcApi::recv)`)与全局 C 函数 mock 混合使用
+
+## 边界清单
+
+(占位——本模块首次认领时填写) 列出文件内**边界敏感类判定点**的具体实例(规则见 `ut-gen/SKILL.md` §2 质量加固目标;core 层候选: 长度截断如 `RecvLengthPrefixed` 的 body_len vs obj_size、版本/协议协商、fd 容量上限)。评审按此清单核对边界值 + 相邻值用例;认领时发现的新边界判定点先登记再写用例。

@@ -38,3 +38,7 @@
 2. **`LibcApi::xxx_ptr` 未设置 → segfault** — 每个用到的 `xxx_ptr` 在 `SetUp` 设置、`TearDown` 恢复 `nullptr`(实测清理函数 `SetLibcApiPtrsToNull()` 一次性归零 9 个指针)
 3. **variadic 函数走 `xxx_ptr`** — `LibcApi::open`;同理适用于所有 `DL_API_DECLARE` 生成的 variadic 成员
 4. **include 顺序** — `umq_data_tx_ops.h` 必须在 `umq_buf_converter.h` 之前(后者用 `umq_buf_t`);clang-format `IncludeBlocks: Preserve` 不会自动重排,手动遵守依赖链
+
+## 边界清单
+
+(占位——本模块首次认领时填写) 列出文件内**边界敏感类判定点**的具体实例(规则见 `ut-gen/SKILL.md` §2 质量加固目标;under_api 层候选: 双后端分界 `#ifdef UMQ_DLOPEN_BACKEND_ENABLED` 的编译边界、`dlsym` 查表命中/未命中边界、`xxx_ptr` nullptr/已赋值分界)。评审按此清单核对边界值 + 相邻值用例;认领时发现的新边界判定点先登记再写用例。
