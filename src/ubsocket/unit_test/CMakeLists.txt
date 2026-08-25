@@ -239,6 +239,11 @@ target_compile_definitions(ubsocket_queue_heap_test
     UBSOCKET_UNIT_TEST
 )
 
+target_compile_options(ubsocket_queue_heap_test
+  PRIVATE
+    -fno-access-control
+)
+
 target_include_directories(ubsocket_queue_heap_test
   PRIVATE
     ${UBSOCKET_BASE_DIR}/csrc
@@ -797,6 +802,44 @@ target_link_libraries(ubsocket_tx_unified_poller_test
 target_sources(ubsocket_tx_unified_poller_test
   PRIVATE
     ubsocket_tx_unified_poller_test.cpp
+)
+
+add_executable(ubsocket_link_trace_test "")
+add_test(NAME ubsocket_link_trace_test COMMAND ubsocket_link_trace_test)
+set_target_properties(ubsocket_link_trace_test PROPERTIES RUNTIME_OUTPUT_DIRECTORY ${PROJECT_BINARY_DIR})
+
+target_compile_features(ubsocket_link_trace_test
+  PRIVATE
+    cxx_std_17
+)
+
+target_compile_definitions(ubsocket_link_trace_test
+  PRIVATE
+    UBSOCKET_UNIT_TEST
+)
+
+target_compile_options(ubsocket_link_trace_test
+  PRIVATE
+    -fno-access-control
+)
+
+target_include_directories(ubsocket_link_trace_test
+  PRIVATE
+    ${UBSOCKET_BASE_DIR}/csrc
+    ${UBSOCKET_BASE_DIR}/csrc/common
+)
+
+target_link_libraries(ubsocket_link_trace_test
+  PRIVATE
+    ubsocket_static
+    boundscheck
+    GTest::gtest_main
+    pthread
+)
+
+target_sources(ubsocket_link_trace_test
+  PRIVATE
+    ubsocket_link_trace_test.cpp
 )
 
 add_subdirectory(profiling)
