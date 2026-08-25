@@ -17,6 +17,7 @@
 | `unit_test/umq/umq_errno_converter_test.cpp` | `umq_errno_converter_test` | converter-only(仅 gtest_main,直接编入 converter .cpp) |
 | `unit_test/umq/umq_socket_connector_test.cpp` | `umq_socket_connector_test` | ops 级(mockcpp) |
 | `unit_test/umq/umq_setting_multi_level_test.cpp` | `umq_setting_multi_level_test` | ops 级 |
+| `unit_test/umq/umq_setting_test.cpp` | `umq_setting_test` | ops 级(纯逻辑,真实路径,无 mock) |
 | `unit_test/umq/umq_tx_helper_multi_level_test.cpp` | `umq_tx_helper_multi_level_test` | ops 级 |
 | `unit_test/umq/umq_zcopy_allocator_multi_level_test.cpp` | `umq_zcopy_allocator_multi_level_test` | ops 级 |
 | `unit_test/umq/umq_buffer_receive_queue_test.cpp` | `umq_buffer_receive_queue_test` | ops 级(mockcpp;`umq_intrusive_buf_queue.h` 纯头文件直接用例 2 个) |
@@ -130,6 +131,8 @@
 | `CountRXBufByClass` 分类超界 | `data_size + headroom_size` 与 block size 比较,超界归入最大 class | `:391-404` |
 | 字符串解析默认回退 | `TinyBlockSizeFromStr` → 1K;`SchedulePolicyFromStr` → affinity_priority;`BlockTypeFromStr` → 4K | `:445-459`、`:462-473`、`:437-443` |
 
+**死代码/防御性分支**(实测不可覆盖,勿补用例): `:249-251` `ub_trans_mode` else 分支(枚举规则四值被四个 if 全覆盖,Validator 保证 else 不可达);`:312-313` `Init` 中 LoadEnv 失败分支(`LoadEnv` 恒返回 `UBS_OK`,无失败路径)。
+
 ### umq_tp_wait_queue.cpp
 
 | 判定点 | 边界值(+相邻值) | 位置 |
@@ -194,13 +197,15 @@
 
 ## 特有陷阱
 
-1. **UmqApi adapter 后端无 `_ptr`** — 只能 `MOCKER_CPP(::umq_xxx)`;`UmqApi::xxx_ptr` 赋值仅 dlopen 后端存在(未启用),写了编译不过
-2. **`UBS_ENABLE_SHARE_JFR` 默认 `true`** — 测试 SetUp 必须显式 `GlobalSetting::UBS_ENABLE_SHARE_JFR = false`,否则走 share 路径
-3. **Share-JFR 双 handle 语义** — `PrefillRx` 本地变量 `umq_handle` 在 share 模式下解析为 `share_umq_handle_`(主 UMQ);等 ready 逻辑必须查 `umq_handle_`(子 UMQ,新创建需 IDLE→READY)。提取 `WaitUntilReady` 之类子函数时传 `umq_handle_` 成员,不传本地变量
-4. **`DpRearmTxInterrupt` 成功路径不走 Convert** — `umq_rearm_interrupt` ret==0 时直接设 errno=EAGAIN 返回 -1;仅 ret≠0 走 Convert(WRITEV)。`DpRearmTxInterrupt` 在 `umq_data_tx_ops.h:96`
-5. **`UmqBackend::UMQ_INITED` 是 static bool** — SetUp 重置 false,否则跨测试状态污染
-6. **方法名已演进**(旧文档失效): `PrefillRx` 现属 `UmqConnHelper`(umq_conn_helper.h:28);数据路径现为 `PollRx`/`RearmRxInterrupt`/`GetAndAckEvent`/`UmqPollAndRefillRx`/`PollTx`/`PollUmqTx`/`DoUmqTxPoll`。写测试前 grep 验证
-7. **`UmqBufferReceiveQueue` 陷阱**(umq_buffer_receive_queue_test 实战发现):
+1. **`GlobalSetting::GetEnv/GetEnvAndValidate` 全链 ALWAYS_INLINE**(`ubsocket_global_setting.h`,带 `always_inline` 属性,`-fno-inline` 也拦不住)→ mockcpp **无法 mock** 任何一层。`umq_setting.cpp` 的 `LoadEnv` 测试只能走**真实路径**: `setenv` + `UmqSetting::AddRules()` 注册规则 → `LoadEnv`,Validator 区间/枚举校验真实执行。`Validator` 单例全 inline、`map::emplace` 幂等,重复 AddRules 安全且无清理接口
+2. **`UmqSetting` 静态成员是全局状态** — 测试 SetUp/TearDown 必须恢复默认值(见 `umq_setting_test.cpp` 的 `ResetStatics()`),否则用例间污染;用例内多次 `LoadEnv` 是**累积语义**(被拒绝的 env 保留上一次 LoadEnv 的值,不是默认值)
+3. **UmqApi adapter 后端无 `_ptr`** — 只能 `MOCKER_CPP(::umq_xxx)`;`UmqApi::xxx_ptr` 赋值仅 dlopen 后端存在(未启用),写了编译不过
+4. **`UBS_ENABLE_SHARE_JFR` 默认 `true`** — 测试 SetUp 必须显式 `GlobalSetting::UBS_ENABLE_SHARE_JFR = false`,否则走 share 路径
+5. **Share-JFR 双 handle 语义** — `PrefillRx` 本地变量 `umq_handle` 在 share 模式下解析为 `share_umq_handle_`(主 UMQ);等 ready 逻辑必须查 `umq_handle_`(子 UMQ,新创建需 IDLE→READY)。提取 `WaitUntilReady` 之类子函数时传 `umq_handle_` 成员,不传本地变量
+6. **`DpRearmTxInterrupt` 成功路径不走 Convert** — `umq_rearm_interrupt` ret==0 时直接设 errno=EAGAIN 返回 -1;仅 ret≠0 走 Convert(WRITEV)。`DpRearmTxInterrupt` 在 `umq_data_tx_ops.h:96`
+7. **`UmqBackend::UMQ_INITED` 是 static bool** — SetUp 重置 false,否则跨测试状态污染
+8. **方法名已演进**(旧文档失效): `PrefillRx` 现属 `UmqConnHelper`(umq_conn_helper.h:28);数据路径现为 `PollRx`/`RearmRxInterrupt`/`GetAndAckEvent`/`UmqPollAndRefillRx`/`PollTx`/`PollUmqTx`/`DoUmqTxPoll`。写测试前 grep 验证
+9. **`UmqBufferReceiveQueue` 陷阱**(umq_buffer_receive_queue_test 实战发现):
    - **FastHeap 初始容量强制 4**: `MIN_CAPACITY=4`,`m_max_capacity` 仅在扩容路径(`m_size >= m_capacity`)检查 → rx=1 时乱序堆实际容量是 4 而非 o3_max_depth 指定的 1。断言堆满(QUEUE_FULL)前必须按容量 4 前置填充
    - **`m_ooo_timeout_ns` 构造时固化**: `(UMQ_O3_TIMEOUT_MS!=0 ? UMQ_O3_TIMEOUT_MS : 5) * 1e6` 在构造函数里确定 → 超时相关用例必须在**构造对象之前**设置环境变量;测试中拨时间用 `queue.m_ooo_start_time_ns = 1`(`-fno-access-control` 可直写)
    - **重复 SN 触发 stale 分支**: `UmqSeqTraits::Distance(2,1)=MODULUS-1 > MAX_WINDOW` → 判定"在后方"→ 走 free 分支。制造 stale 分支的最短路径是重复 SN,不需要完整窗口回绕

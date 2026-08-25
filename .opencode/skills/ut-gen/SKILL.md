@@ -11,8 +11,8 @@ description: Use when generating or modifying C++ unit tests for the ubsocket co
 
 | 术语 | 定义 |
 |------|------|
-| 用例 (case) | 一个 `TEST` / `TEST_F` 宏,当前全仓 645 个 |
-| 测试二进制 (target) | 一个 ctest 单元,当前 30 个,对应一个 `<feature>_test` 可执行文件 |
+| 用例 (case) | 一个 `TEST` / `TEST_F` 宏,当前全仓 702 个 |
+| 测试二进制 (target) | 一个 ctest 单元,当前 31 个,对应一个 `<feature>_test` 可执行文件 |
 | mock | 用 mockcpp 在 API 边界模拟依赖——**UT 中唯一允许的依赖替换手段** |
 | 桩 (stub) | UT 语境已废弃(旧 `unit_test/stub/` 已于 commit `61db74c0` 删除)。"桩"另有编译桩与行为级 URMA 桩两种含义,与本语境无关,见 `CONTEXT.md` §桩体系 |
 | 冻结 (frozen) | `umq_errno_converter.h` 的 API/枚举/映射表——永久不得修改 |
@@ -49,7 +49,7 @@ description: Use when generating or modifying C++ unit tests for the ubsocket co
 
 ```
 src/ubsocket/unit_test/            ← 通用/顶层测试(23 个 target)
-src/ubsocket/unit_test/umq/        ← UMQ 模块测试(6 个 target)
+src/ubsocket/unit_test/umq/        ← UMQ 模块测试(7 个 target)
 src/ubsocket/unit_test/profiling/  ← profiling 模块测试(1 个 target)
 ```
 
