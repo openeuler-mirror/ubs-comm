@@ -204,6 +204,11 @@ target_compile_definitions(ubsocket_ring_queue_test
     UBSOCKET_UNIT_TEST
 )
 
+target_compile_options(ubsocket_ring_queue_test
+  PRIVATE
+    -fno-access-control
+)
+
 target_include_directories(ubsocket_ring_queue_test
   PRIVATE
     ${UBSOCKET_BASE_DIR}/csrc
@@ -455,6 +460,11 @@ target_compile_definitions(ubsocket_set_test
     UBSOCKET_UNIT_TEST
 )
 
+target_compile_options(ubsocket_set_test
+  PRIVATE
+    -fno-access-control
+)
+
 target_include_directories(ubsocket_set_test
   PRIVATE
     ${UBSOCKET_BASE_DIR}/csrc
@@ -519,6 +529,11 @@ target_compile_features(ubsocket_thread_pool_test
 target_compile_definitions(ubsocket_thread_pool_test
   PRIVATE
     UBSOCKET_UNIT_TEST
+)
+
+target_compile_options(ubsocket_thread_pool_test
+  PRIVATE
+    -fno-access-control
 )
 
 target_include_directories(ubsocket_thread_pool_test
@@ -625,6 +640,11 @@ target_compile_features(ubsocket_version_test
 target_compile_definitions(ubsocket_version_test
   PRIVATE
     UBSOCKET_UNIT_TEST
+)
+
+target_compile_options(ubsocket_version_test
+  PRIVATE
+    -fno-access-control
 )
 
 target_include_directories(ubsocket_version_test
@@ -840,6 +860,44 @@ target_link_libraries(ubsocket_link_trace_test
 target_sources(ubsocket_link_trace_test
   PRIVATE
     ubsocket_link_trace_test.cpp
+)
+
+add_executable(ubsocket_logger_test "")
+add_test(NAME ubsocket_logger_test COMMAND ubsocket_logger_test)
+set_target_properties(ubsocket_logger_test PROPERTIES RUNTIME_OUTPUT_DIRECTORY ${PROJECT_BINARY_DIR})
+
+target_compile_features(ubsocket_logger_test
+  PRIVATE
+    cxx_std_17
+)
+
+target_compile_definitions(ubsocket_logger_test
+  PRIVATE
+    UBSOCKET_UNIT_TEST
+)
+
+target_compile_options(ubsocket_logger_test
+  PRIVATE
+    -fno-access-control
+)
+
+target_include_directories(ubsocket_logger_test
+  PRIVATE
+    ${UBSOCKET_BASE_DIR}/csrc
+    ${UBSOCKET_BASE_DIR}/csrc/common
+)
+
+target_link_libraries(ubsocket_logger_test
+  PRIVATE
+    ubsocket_static
+    boundscheck
+    GTest::gtest_main
+    pthread
+)
+
+target_sources(ubsocket_logger_test
+  PRIVATE
+    ubsocket_logger_test.cpp
 )
 
 add_subdirectory(profiling)

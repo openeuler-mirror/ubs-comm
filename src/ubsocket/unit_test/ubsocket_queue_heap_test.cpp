@@ -635,3 +635,117 @@ TEST_F(FastHeapTest, LargeDataset_MaintainsHeapProperty)
     }
     EXPECT_TRUE(h.IsEmpty());
 }
+
+// ==================== FastHeap: error paths ====================
+
+TEST_F(FastHeapTest, Constructor_BelowMinCapacity_ClampedToMin)
+{
+    FastHeap<int, IntGreater> h(1); // below MIN_CAPACITY (4)
+    h.Push(42);
+    EXPECT_EQ(h.Size(), 1u);
+    EXPECT_EQ(h.Top(), 42);
+}
+
+TEST_F(FastHeapTest, Pop_NullHeap_NoCrash)
+{
+    FastHeap<int, IntGreater> h(8);
+    h.m_heap = nullptr;
+    h.Pop(); // should not crash, just log error
+    h.m_heap = static_cast<int *>(malloc(72)); // restore for destructor
+}
+
+TEST_F(FastHeapTest, Contains_NullHeap_ReturnsFalse)
+{
+    FastHeap<int, IntGreater> h(8);
+    h.Push(42);
+    h.m_heap = nullptr;
+    EXPECT_FALSE(h.Contains([](int v) { return v == 42; }));
+    h.m_heap = static_cast<int *>(malloc(72)); // restore
+}
+
+TEST_F(FastHeapTest, Push_NullHeap_ReturnsError)
+{
+    FastHeap<int, IntGreater> h(8);
+    h.m_heap = nullptr;
+    EXPECT_EQ(h.Push(42), UBS_ERROR);
+    h.m_heap = static_cast<int *>(malloc(72)); // restore
+}
+
+TEST_F(FastHeapTest, Push_ReachesMaxCapacity_ReturnsError)
+{
+    FastHeap<int, IntGreater> h(4, 4); // capacity=4, max_capacity=4
+    for (int i = 0; i < 4; i++) {
+        EXPECT_EQ(h.Push(i), UBS_OK);
+    }
+    // Now at max capacity, next push should fail
+    EXPECT_EQ(h.Push(100), UBS_ERROR);
+}
+
+TEST_F(FastHeapTest, TryShrink_EmptyHeap_ShrinksToInitial)
+{
+    FastHeap<int, IntGreater> h(8);
+    for (int i = 0; i < 8; i++) {
+        h.Push(i);
+    }
+    h.clear(); // empty the heap
+    h.TryShrink();
+    // Should have shrunk to initial capacity (8)
+    EXPECT_EQ(h.m_capacity, 8u);
+}
+
+TEST_F(FastHeapTest, TryShrink_NonEmptyHeap_NoShrink)
+{
+    heap_.Push(1);
+    heap_.Push(2);
+    size_t capBefore = heap_.m_capacity;
+    heap_.TryShrink();
+    EXPECT_EQ(heap_.m_capacity, capBefore); // no change
+}
+
+TEST_F(FastHeapTest, TryShrink_AtInitialCapacity_NoShrink)
+{
+    size_t capBefore = heap_.m_capacity;
+    heap_.TryShrink();
+    EXPECT_EQ(heap_.m_capacity, capBefore);
+}
+
+TEST_F(FastHeapTest, Reserve_SameCapacity_ReturnsError)
+{
+    EXPECT_EQ(heap_.Reserve(8), UBS_ERROR); // same as initial
+}
+
+TEST_F(FastHeapTest, GetMaxCapacity_CustomMax_Used)
+{
+    FastHeap<int, IntGreater> h(8, 16);
+    EXPECT_EQ(h.GetMaxCapacity(), 16u);
+}
+
+TEST_F(FastHeapTest, GetMaxCapacity_DefaultMax_UsesMax)
+{
+    FastHeap<int, IntGreater> h(8, 0);
+    EXPECT_EQ(h.GetMaxCapacity(), 0x3FFFFFFFu);
+}
+
+TEST_F(FastHeapTest, Push_ExceedsCustomMax_CappedToMax)
+{
+    FastHeap<int, IntGreater> h(4, 8);
+    for (int i = 0; i < 8; i++) {
+        EXPECT_EQ(h.Push(i), UBS_OK);
+    }
+    // At max (8), push should fail
+    EXPECT_EQ(h.Push(100), UBS_ERROR);
+}
+
+TEST_F(FastHeapTest, MoveAssignment_SelfAssignment_NoChange)
+{
+    FastHeap<int, IntGreater> h(8);
+    h.Push(42);
+    h = std::move(h); // self-assignment
+    EXPECT_EQ(h.Size(), 1u);
+    EXPECT_EQ(h.Top(), 42);
+}
+
+TEST_F(FastHeapTest, Contains_EmptyHeap_ReturnsFalse)
+{
+    EXPECT_FALSE(heap_.Contains([](int v) { return v == 42; }));
+}
