@@ -19,6 +19,7 @@
 | `unit_test/umq/umq_setting_multi_level_test.cpp` | `umq_setting_multi_level_test` | ops 级 |
 | `unit_test/umq/umq_tx_helper_multi_level_test.cpp` | `umq_tx_helper_multi_level_test` | ops 级 |
 | `unit_test/umq/umq_zcopy_allocator_multi_level_test.cpp` | `umq_zcopy_allocator_multi_level_test` | ops 级 |
+| `unit_test/umq/umq_buffer_receive_queue_test.cpp` | `umq_buffer_receive_queue_test` | ops 级(mockcpp;`umq_intrusive_buf_queue.h` 纯头文件直接用例 2 个) |
 
 另: `umq_setting_multi_level_test.cpp` 在顶层 CMakeLists 被重复注册为 `ubsocket_umq_setting_multi_level_test`(历史遗留,新测试不要学)。
 
@@ -73,7 +74,9 @@
 |--------|----------------|------|
 | 队列深度 2 的幂取整 | `queue_depth <= 1` → 1;否则 `1ULL << (64 - clzll(queue_depth-1))`(`QUEUE_DEPTH_FACTOR=1.2`) | `:36` / `h:100` |
 | O3 深度截断 | `o3_queue_depth > queue_depth` → clamp 到队列容量;懒创建 `min(O3_QUEUE_INIT_DEPTH=4, o3_max_depth_)` | `:50-53`、`:66` |
-| 队列满/空 | 环 Push 满 → `QUEUE_FULL` + `pending_error_` 置位;乱序堆满 → `QUEUE_FULL`;`DequeueBatch` 在 `pending_error_ != OK` 反复返回错误 | `:175-179/127-129`、`:213-220`、`:149-151` |
+| 队列满/空 | 环 Push 满 → `QUEUE_FULL` + `pending_error_` 置位;乱序堆满 → `QUEUE_FULL`;`DequeueBatch` 在 `pending_error_ != OK` 反复返回错误;链入队时首元素推失败 → 释放整条链;快路径(FC_UPDATE/probe)同样受环容量约束 | `:175-179/127-129`、`:213-220`、`:149-151`、`:98-104` |
+
+**死代码/防御性分支**(实测不可覆盖,勿补用例): `:50-53` O3 clamp(`next_pow2(ceil(1.2*rx)) >= rx` 数学恒不等式,永不触发);`:205-206` `EnsureOooQueue` malloc 失败(`new (std::nothrow)` 防御);`:216-218` 堆满后 `IsEmpty()` 回退(堆满时堆必非空)。
 | O3 熔断 | `gap > m_max_ooo_gap` 或 `now - m_ooo_start_time_ns > m_ooo_timeout_ns`(默认 `UMQ_O3_TIMEOUT_MS=60000`)→ 熔断回灌;回灌中环溢出 → 丢弃剩余乱序包 + `QUEUE_FULL` | `:310-312`、`:336-349` |
 | 序列号窗口 | `gap > UmqSeqTraits::MAX_WINDOW` → 丢包;`status >= UMQ_FAKE_BUF_FC_UPDATE || raw_sn == UMQ_PROBE_USER_DATA_ID` 快路径 | `:189`、`:174` |
 | 参数校验与 shutdown | `DequeueBatch`:`buffers==nullptr || max_count==0 || dequeued_count==nullptr`;`Enqueue(nullptr)`;`is_shutdown_` 拒绝入队/出队 | `:139`、`:114`、`:118-122/144-147` |
@@ -183,7 +186,10 @@
 | 判定点 | 边界值(+相邻值) | 位置 |
 |--------|----------------|------|
 | SPSC 容量上限 | `enq_local_ - deq >= capacity_` → 入队返回 false | `umq_intrusive_buf_queue.h:58` |
+| Push(nullptr) 校验 | `buf == nullptr` → 返回 false,不提交计数 | `umq_intrusive_buf_queue.h:54` |
 
+> **覆盖方式**: 模板经 `umq_buffer_receive_queue.cpp` 间接实例化已覆盖大部分成员;`Push(nullptr)` 与 `Capacity()` 无间接调用点,需直接实例化 `UmqIntrusiveBufQueue` 补用例(命名空间 `ock::ubs::umq`,已 `using`)。行 74 CAS 失败重试分支需消费者并发摘链,单线程 UT 不可达,豁免。
+>
 > 维护: 认领时发现清单外的新边界敏感判定点,先在此登记再写用例;新发现经 §11 回流通道同步本清单。行号若因重构漂移,以源码为准更新本清单。
 
 ## 特有陷阱
@@ -194,6 +200,12 @@
 4. **`DpRearmTxInterrupt` 成功路径不走 Convert** — `umq_rearm_interrupt` ret==0 时直接设 errno=EAGAIN 返回 -1;仅 ret≠0 走 Convert(WRITEV)。`DpRearmTxInterrupt` 在 `umq_data_tx_ops.h:96`
 5. **`UmqBackend::UMQ_INITED` 是 static bool** — SetUp 重置 false,否则跨测试状态污染
 6. **方法名已演进**(旧文档失效): `PrefillRx` 现属 `UmqConnHelper`(umq_conn_helper.h:28);数据路径现为 `PollRx`/`RearmRxInterrupt`/`GetAndAckEvent`/`UmqPollAndRefillRx`/`PollTx`/`PollUmqTx`/`DoUmqTxPoll`。写测试前 grep 验证
+7. **`UmqBufferReceiveQueue` 陷阱**(umq_buffer_receive_queue_test 实战发现):
+   - **FastHeap 初始容量强制 4**: `MIN_CAPACITY=4`,`m_max_capacity` 仅在扩容路径(`m_size >= m_capacity`)检查 → rx=1 时乱序堆实际容量是 4 而非 o3_max_depth 指定的 1。断言堆满(QUEUE_FULL)前必须按容量 4 前置填充
+   - **`m_ooo_timeout_ns` 构造时固化**: `(UMQ_O3_TIMEOUT_MS!=0 ? UMQ_O3_TIMEOUT_MS : 5) * 1e6` 在构造函数里确定 → 超时相关用例必须在**构造对象之前**设置环境变量;测试中拨时间用 `queue.m_ooo_start_time_ns = 1`(`-fno-access-control` 可直写)
+   - **重复 SN 触发 stale 分支**: `UmqSeqTraits::Distance(2,1)=MODULUS-1 > MAX_WINDOW` → 判定"在后方"→ 走 free 分支。制造 stale 分支的最短路径是重复 SN,不需要完整窗口回绕
+   - **nullptr 入堆安全边界**: 乱序堆 comparator 会对元素调 `GetSn`,`Push(nullptr)` 仅当 nullptr 是**唯一堆元素**时安全;之后任何 Push 都会崩溃
+   - **侵入式链表复用 `rsvd1`**(`umq_buf_pro_t::rsvd1`,offset 56)作为 `qbuf_next` 链接字段 → 测试手工构造链时不能碰 `rsvd1`,否则破坏链表
 
 ## 测试范例
 
