@@ -79,7 +79,7 @@ HCOM_BUILD_TESTS=on ./build_bazel.sh          # falls back to CMake for UT (no B
 - `-DMOCK_VERBS` enables fake ibverbs stub
 - Test fixture pattern: `class Test<Module> : public testing::Test`, `TEST_F(Test<Module>, <Scenario>)`
 - HCOM test binaries: `hcom_ut` (UT), `hcom_test` (LLT)
-- UBSocket test binaries (5): `umq_errno_converter_test`, `umq_socket_connector_test`, `ubsocket_signal_handler_test`, `profiling_test`, `iobuf_block_cache_test`
+- UBSocket test binaries: 29 个 target / 595 个 case(顶层 `unit_test/` 23 个 + `unit_test/umq/` 5 个 + `unit_test/profiling/` 1 个),完整清单以 `src/ubsocket/unit_test/CMakeLists.txt` 为准
 - 已删除: `umq_ops_errno_test`、`mock_infrastructure_test`、`iobuf_zcopy_adapter_test` — commit `61db74c0` 连同 `unit_test/stub/` 基础设施(含 `fake_epoll_static` 等)整体删除
 
 ### UT约束
@@ -93,15 +93,9 @@ opencode skill系统位于`.opencode/skills/`，指导AI生成符合项目约定
 
 | Skill | 触发关键词 | 覆盖模块 |
 |-------|-----------|---------|
-| `ut-gen` | UT, 单元测试, mockcpp, gtest | 通用UT模式(root skill) |
-| `ut-gen-umq` | UMQ, umq, Share-JFR | `csrc/core/umq/` |
-| `ut-gen-core` | epoll, SocketConnector, SocketAcceptor | `csrc/core/`(不含umq/) |
-| `ut-gen-common` | GlobalSetting, LeakySingleton, ThreadPool | `csrc/common/` |
-| `ut-gen-under-api` | DlApi, dlopen, dlsym | `csrc/under_api/` |
-| `ut-gen-profiling` | ProfTracer, profiling | `csrc/profiling/` |
-| `ut-coverage-coord` | coverage, 进度, 认领 | 协调层 |
+| `ut-gen` | UT, 单元测试, mockcpp, gtest | 统一UT规范(root),按模块分支披露于 `ut-gen/modules/<module>.md`(umq/core/common/under-api/profiling/iobuf) |
 
-写模块UT时需同时加载`ut-gen`+对应子skill。发现新模式/陷阱时按skill"知识回流"规则更新。
+写模块UT时加载 `ut-gen` + 对应 `modules/<module>.md`。协调/认领/进度不在 skill 系统,见 `doc/ubsocket/UBSOCKET-CLAIMING.md`(协调页)。发现新模式/陷阱时按skill"知识回流"规则更新。
 
 ## Architecture & Package Boundaries
 
@@ -145,17 +139,11 @@ clang-tidy 已启用白名单检查(见 `.clang-tidy`，bugprone/cert/clang-anal
 
 ## Coverage Baseline (csrc UT)
 
-> **详细分析**: `doc/ubsocket/UBSOCKET-COVERAGE-ANALYSIS.ch.md`
-
-| 指标 | 基线 | 目标 | 缺口 |
-|------|------|------|------|
-| 行覆盖率 | 15.1% (850/5637) | ≥80% | +3650行 |
-| 分支覆盖率 | 7.0% (479/6861) | ≥50% | +2953分支 |
+> **唯一数字来源**: `doc/ubsocket/UBSOCKET-COVERAGE-ANALYSIS.ch.md`(最新快照、模块/逐文件数据、刷新方法)。本文件不再重复任何覆盖率数字,数字一律以数据源为准。
+> **协调/认领**: `doc/ubsocket/UBSOCKET-CLAIMING.md`;**政策**: 仓根 `docs/adr/0003-coverage-policy-per-module-80-50-no-cap.md`(每模块 行≥80%/分支≥50%)
 
 - 构建: `UMQ_BUILD=on UBSOCKET_UT=on UBSOCKET_COVERAGE=on bash build/build_umq_and_ubsocket.sh`
-- 报告: `src/ubsocket/build/coverage_report/`, `coverage_summary.txt`, `coverage_detailed.txt`
-- 79个文件已纳入; 24个未纳入(urma条件编译+纯声明头文件+无可执行行.cpp)
-- profiling 已达标84.2%; core/umq和core/socket是主力战场(共+2586行)
+- 报告: `src/ubsocket/build/coverage_report/`, `coverage_summary.txt`, `coverage_detailed.txt`, `coverage_filtered.info`
 
 ## Errno 映射
 
