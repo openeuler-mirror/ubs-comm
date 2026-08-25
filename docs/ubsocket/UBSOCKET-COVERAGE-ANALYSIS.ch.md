@@ -1,7 +1,7 @@
 # UBSocket csrc 覆盖率数据源
 
 > **唯一权威**: 本文是 ubsocket 覆盖率数字的唯一来源——所有行/函数/分支百分比只在本文件出现一次。
-> 写 UT 的规则见 `.opencode/skills/ut-gen/SKILL.md`(含 `modules/` 分支附录);分工与认领见 `UBSOCKET-CLAIMING.md`(协调页);政策见仓根 `docs/adr/0003-coverage-policy-per-module-80-50-no-cap.md`。
+> 写 UT 的规则见 `.opencode/skills/ut-gen/SKILL.md`(含 `modules/` 分支附录);分工与认领见 `UBSOCKET-CLAIMING.md`(协调页);政策见仓根 `docs/adr/0001-coverage-policy-per-module-80-50-no-cap.md`。
 > **禁止手改数字**: 本文件所有数字由覆盖率重跑生成。数字过期 → 按 §10 刷新,不手改;认领状态、进度、人员分工属于协调页,不写在本文件。
 
 ## 1. 快照信息
@@ -23,7 +23,7 @@
 
 ## 3. 覆盖率政策(口径)
 
-- 每个模块目标: 行 ≥80% / 分支 ≥50%,越高越好(`docs/adr/0003-coverage-policy-per-module-80-50-no-cap.md`)
+- 每个模块目标: 行 ≥80% / 分支 ≥50%,越高越好(`docs/adr/0001-coverage-policy-per-module-80-50-no-cap.md`)
 - 软性强制: 当前不设 CI 门禁;全仓行覆盖到 ~60% 时重新讨论是否收紧
 - 认领、分工、验收均以 §4 模块汇总 + §5 逐文件表为准;数字变化只来自 §10 重跑
 

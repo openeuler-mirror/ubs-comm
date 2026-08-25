@@ -124,7 +124,7 @@ enum ProfilingTPId : uint32_t {
 
     /* =========================================================================
      * ub_native / bigdata adaptive send-receive flow overhead tracepoints.
-     * Maps 1:1 to the stages in doc/ubsocket/UBSOCKET-BRPC-UB-NATIVE-FLOW.ch.md.
+     * Maps 1:1 to the stages in docs/ubsocket/UBSOCKET-BRPC-UB-NATIVE-FLOW.ch.md.
      * Safe on poller/RX threads (thread_local storage, no locks).
      * ========================================================================= */
 

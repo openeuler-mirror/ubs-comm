@@ -55,6 +55,137 @@
 - 共享调用点(同一 UMQ API 多处调用)取枚举最小值;独立调用点取实际流程 op
 - 共享调用点实例: `umq_bind`(connector:440 op=CONNECT / acceptor:169 op=ACCEPT)、`umq_dev_add`(backend init op=CONNECT / acceptor op=ACCEPT)、`umq_rearm_interrupt`(建立 CONNECT / TX WRITEV / RX READV)、`umq_post`(PrefillRx CONNECT / TX WRITEV / RX refill READV)
 
+## 边界清单
+
+> 播种 2026-08-25;首批登记 2026-08-25,候选来源 `docs/ubsocket/UBSOCKET-UMQ-CORE-UT-RESEARCH.ch.md` §4,位置行号以源码为准。评审按此清单核对边界值 + 相邻值用例(规则见 `ut-gen/SKILL.md` §2 质量加固目标)。
+
+### 冻结文件(已有)
+
+| 判定点 | 边界值(+相邻值) | 位置 |
+|--------|----------------|------|
+| Convert 三 API 的 override 边界 | `UMQ_FAIL` + savedErrno ∈ {EINVAL, ENODEV, ENOMEM, ENOEXEC, EIO} → 返 savedErrno;`UMQ_ERR_ENODEV` + {EINVAL, EIO} → 返 savedErrno;未命中: savedErrno>0 → 回退 savedErrno,==0 → EIO | `umq_errno_converter.cpp`(冻结) |
+| GET_STATE 特殊路径 | `QUEUE_STATE_ERR`/`QUEUE_STATE_MAX` → EIO;`QUEUE_STATE_IDLE`/`QUEUE_STATE_READY` → 0;savedErrno 无关 | 同上 |
+| ConvertHandleResult 返回边界 | ret==0(失败)与 ret>0(成功)分界,`umq_create` 场景 | 同上 |
+
+### umq_buffer_receive_queue.cpp
+
+| 判定点 | 边界值(+相邻值) | 位置 |
+|--------|----------------|------|
+| 队列深度 2 的幂取整 | `queue_depth <= 1` → 1;否则 `1ULL << (64 - clzll(queue_depth-1))`(`QUEUE_DEPTH_FACTOR=1.2`) | `:36` / `h:100` |
+| O3 深度截断 | `o3_queue_depth > queue_depth` → clamp 到队列容量;懒创建 `min(O3_QUEUE_INIT_DEPTH=4, o3_max_depth_)` | `:50-53`、`:66` |
+| 队列满/空 | 环 Push 满 → `QUEUE_FULL` + `pending_error_` 置位;乱序堆满 → `QUEUE_FULL`;`DequeueBatch` 在 `pending_error_ != OK` 反复返回错误 | `:175-179/127-129`、`:213-220`、`:149-151` |
+| O3 熔断 | `gap > m_max_ooo_gap` 或 `now - m_ooo_start_time_ns > m_ooo_timeout_ns`(默认 `UMQ_O3_TIMEOUT_MS=60000`)→ 熔断回灌;回灌中环溢出 → 丢弃剩余乱序包 + `QUEUE_FULL` | `:310-312`、`:336-349` |
+| 序列号窗口 | `gap > UmqSeqTraits::MAX_WINDOW` → 丢包;`status >= UMQ_FAKE_BUF_FC_UPDATE || raw_sn == UMQ_PROBE_USER_DATA_ID` 快路径 | `:189`、`:174` |
+| 参数校验与 shutdown | `DequeueBatch`:`buffers==nullptr || max_count==0 || dequeued_count==nullptr`;`Enqueue(nullptr)`;`is_shutdown_` 拒绝入队/出队 | `:139`、`:114`、`:118-122/144-147` |
+
+### umq_conn_helper.cpp
+
+| 判定点 | 边界值(+相邻值) | 位置 |
+|--------|----------------|------|
+| `PrefillRx` 批量边界 | `left_post_rx_num == 0` → 错误;`left > UMQ_POST_BATCH_MAX(256)` → 截断为 256;`do-while ((left_post_rx_num -= cur_post_rx_num) > 0)` 循环尾 | `:52`、`:61`、`:102` |
+| `trans_mode_str[trans_mode]` 索引 | 枚举直接索引,`trans_mode > RC_CTP` 越界(仅影响日志,先于 GetTpInfo 校验) | `:145-146` |
+| `GetTpInfo` 分支 | 四分支 + 默认报错 | `:160-176` |
+| `GetRouteList` 空路由 | `route_num == 0` → 错误 | `:205` |
+| `GetTargetChipId` 哨兵 | socket_id 未找到 → `UINT32_MAX`;`index >= chip_id_list.size()` → `UINT32_MAX` | `:256-258`、`:260-263` |
+| 优先级 flag | `UMQ_LINK_PRIORITY != UBSOCKET_LINK_PRIORITY_NOT_SET` → 置 `UMQ_CREATE_FLAG_PRIORITY` | `:140-143` |
+| `RegisterSharedJfrForRead` | `umq_interrupt_fd_get < 0` → 错误;`AddEpollEvent` 非 0 → 错误 | `:222`、`:245` |
+
+### umq_data_rx_ops.cpp
+
+| 判定点 | 边界值(+相邻值) | 位置 |
+|--------|----------------|------|
+| 探测包判定 | `opcode == UMQ_OPC_SEND_IMM && imm.user_data == UMQ_PROBE_USER_DATA_ID(0xFFFFFF)` | `:59` |
+| CQE 状态分支 | `status != 0` 且 `>= UMQ_FAKE_BUF_FC_UPDATE` 三种细分;`HandleErrorRxCqe` ~20 个 status case | `:72-93`、`:260-357` |
+| refill 窗口阈值 | `(UBS_RX_DEPTH - rx_queue_avail_num_) > TX_REFILL_THRESHOLD(32)` 触发 refill;refill 失败不致命,`poll_num==0 && rx_queue_avail_num_==0` 才整体失败 | `:157`、`:143` |
+| ack 批量 | `(ack_event_num_ += events) >= GET_PER_ACK(32)` 触发 ack | `:243` |
+| `RearmRxInterrupt` | `UMQ_TP_TYPE == POOL` 直接 OK;`ret < 0` 才走 Convert | `:371`、`:378` |
+| `FlushRx` 超时与循环 | `SocketConnHelper::IsTimeout` 熔断;循环条件 `Type() != SOCK_TYPE_COUNT && poll_total_cnt < rx_queue_avail_num_`;泄漏计数 `(avail -= total) > 0` | `:419`、`:449`、`:451` |
+| `HandleBadQBuf` | `while (cur_qbuf != bad_qbuf)` + `rest_size` 递减到 0 | `:205-215` |
+
+### umq_data_tx_ops.cpp
+
+| 判定点 | 边界值(+相邻值) | 位置 |
+|--------|----------------|------|
+| WR 切分 | `++sge_idx >= TX_SGE_MAX(1) || moved_total_len >= io_buf_size(4064)` 切分 WR;`moved_total_len == 0` 跳过空 WR | `:222`、`:227-231` |
+| solicited/unsignaled 阈值 | `tx_queue_avail_num_ == 1 || i+1 == batch`;`unsolicited_wr_num_ > TX_REPORT_THRESHOLD(1) || unsolicited_bytes_ > TX_UNSOLICITED_BYTES_MAX(1MB)`;`++unsignaled_wr_num_ >= TX_REPORT_THRESHOLD(1)` → `complete_enable=1` | `:246`、`:249`、`:263-268` |
+| `umq_post` 五路错误分流 | EAGAIN 全败/部分(`SetNotWritableReadyIfUnchanged` CAS);ETIMEDOUT → EIO;EFLOWCTL → EIO;EMLINK → 入等待队列 + EAGAIN;ENOBUFS;其余 → EIO;`bad_qbuf==nullptr` 分支 | `:304-387`、`:463-478` |
+| 全败恢复 | `bad_qbuf == tx_buf_list` → 恢复 unsolicited/unsignaled 计数与 head/tail | `:399-418` |
+| `PollTx` CAS 循环 | `compare_exchange_strong(expect_epoll_event_num_, 0)` 循环 | `:502-503` |
+| `PollUmqTx` 循环 | `(poll_total_cnt < TX_RETRIEVE_THRESHOLD(32) || poll_to_empty)` | `:581` |
+| `DpRearmTxInterrupt` 成功路径 | `ret==0` → 直接 `errno=EAGAIN; return -1`,不走 Convert(AGENTS.md 已知陷阱) | `:693-697` |
+| `Writable` 反压 | `IsRnrBlocked()`;jetty `WAITING` 状态 | `:628`、`:636` |
+| `DoUmqTxPoll` 断链与冷却 | `TryRnrBlockFatal()` 断链;CLOS 拓扑 status ∈ {LOC_LEN, LOC_ACCESS, ACK_TIMEOUT, FC_ERR, FC_ERR_FATAL} → 全部 port 冷却 | `:651-656`、`:673-684` |
+| `FlushTx` 熔断与缓存释放 | 超时熔断;`cached_wr_cnt < left_wr_num` 循环释放 unsignaled 缓存 WR | `:782`、`:810-854` |
+
+### umq_setting.cpp
+
+| 判定点 | 边界值(+相邻值) | 位置 |
+|--------|----------------|------|
+| `AddRules` 区间边界 | credit 1..1024、`UBSOCKET_POOL_MAX_SIZE` 1..6144、`UBSOCKET_LINK_PRIORITY` -1..15、`UBSOCKET_JETTY_POOL_SIZE` 1..1000、O3 超时 ≥2、pool depth 0..15360;枚举串(block type/tiny size/schedule policy/trans mode/tp type) | `:100-115` |
+| `VerifySetting` 约束 | `UMQ_MIDDLE_POOL_BLOCK_SIZE` ∈ [8K, 1M] 且 4K 对齐且 2 的幂;`UMQ_MEM_POOL_MAX_SIZE_MB` 过 Validator | `:274-286`、`:269` |
+| `GetIOBufSizeByClass` 越界回退 | `sc >= UMQ_SIZE_CLASS_COUNT` → 回退末位 class;`UMQ_EXPLICIT_BLOCK_SIZES` 与 `IOBUF_DIFF` 截断 | `:363-366` |
+| `CountRXBufByClass` 分类超界 | `data_size + headroom_size` 与 block size 比较,超界归入最大 class | `:391-404` |
+| 字符串解析默认回退 | `TinyBlockSizeFromStr` → 1K;`SchedulePolicyFromStr` → affinity_priority;`BlockTypeFromStr` → 4K | `:445-459`、`:462-473`、`:437-443` |
+
+### umq_tp_wait_queue.cpp
+
+| 判定点 | 边界值(+相邻值) | 位置 |
+|--------|----------------|------|
+| `WakeUp` 早退 | `wakeUpNum > UMQ_TP_POOL_SIZE(800)` → 直接返回 0;`MultiPop` 实际弹出数分界 | `:74` |
+| `Enqueue(sock)` 拒绝路径 | null 检查;`TryAcquireForWaiting()` 失败 → 不排队返回 OK;`Push` 失败 → `ResetToIdle` + UBS_ERROR | `:21-24`、`:26-36`、`:31-33` |
+| `Enqueue(handle)` | `UMQ_INVALID_HANDLE` → UBS_ERROR | `:105-113` |
+| 元素类型三分支 | `UMQ_SOCKET`/`UMQ_HANDLE`/other(仅打日志) | `:51-68`、`:81-98` |
+| 队列容量 | `MPSCRingQueue` 容量 = `next_pow2(UBS_RX_DEPTH)`;`cap==0` 回退 `DEFAULT_CAPACITY=1024` | `h:84-92`、`h:71` |
+
+### umq_transport_pool.cpp
+
+| 判定点 | 边界值(+相邻值) | 位置 |
+|--------|----------------|------|
+| `WarmUp` 前置返回与分流 | 非 RM 模式或非 POOL → 提前返回;已预热去重 `umq_tp_pool.count(main_umqh)`;`unifiedEnabled` → `RegisterOrphanSweep`,否则 `AddTimerEvent`;任一失败 → `Clean()` | `:50-52`、`:54`、`:72-85` |
+| `CreateOneTp` 轮转与哨兵 | `aff_ports.empty()`/`all_ports.empty()` → 错误;`aff_rr_num_ %= aff_ports.size()`、`rr_num_ %= all_ports.size()` 轮转;port 去重保序;`tp_idx == UINT32_MAX` → 错误;`fd < UBS_OK` → 错误 | `:174-177`、`:190-193`、`:179/195`、`:209-219`、`:239`、`:249` |
+| `RebuildTp` 三查 | 池空/umq 不存在/tp_idx 不存在;modify/destroy 返回负 → 错误 | `:261-275` |
+| `AddTimerEvent` 失败路径 | `timerfd_create < 0`;`tx_epoll_event` 分配失败;`timerfd_settime < 0`;`AddEpollEvent < 0`;ScopeExit 双重清理语义 | `:308`、`:320-323`、`:343-346`、`:352` |
+| `Clean` | 池空直接 OK;`resource_modify < 0` continue、`resource_destroy < 0` 记日志 | `:114-117`、`:124-132` |
+
+### umq_tx_helper.cpp
+
+| 判定点 | 边界值(+相邻值) | 位置 |
+|--------|----------------|------|
+| 无效 CQE 判定 | `buf[i]==nullptr || status != 0 || qbuf_ext==nullptr || user_ctx==nullptr`;status!=0 → `error_cb.invoke` + `HandleTxCqeError` | `:92-93`、`:102-105` |
+| 静默轮询 | `silent_poll_err && poll_num < 0` → Convert 后 `errno == EMLINK` 只打 DEBUG | `:45-59` |
+| RNR 软反压 | `status == UMQ_BUF_RNR_RETRY_CNT_EXC_ERR && UBS_RNR_BACKPRESSURE_ENABLED`;`HandleRnrNotify` 首/重复进入,不释放 buf(bonding 重发 double free 注释) | `:87-91`、`:448-468` |
+| `ProcessTxCqe` 链遍历 | `left_size` 递减循环;`is_coalesced_small` 跳过 DecRef;`wr_first_buf == nullptr` → -1 | `:192-211`、`:195-201`、`:220-223` |
+| `LogTxCqeErrorMsg` status 桶 | 桶归类 + 日志分支;`UMQ_BUF_RNR_RETRY_CNT_EXC_ERR_FATAL` → `OnRnrTimeout` 路径 | `:273-297`、`:306-398`、`:358-372` |
+| `ProcessErrorTxCqe` | `status >= UMQ_FAKE_BUF_FC_UPDATE` → 直接 free 不走链 | `:403-406` |
+| `PollUmqTxForFcReturn` | `silent_poll_err = (UMQ_TP_TYPE == POOL)`;`ret < 0` 时 EMLINK 静默、其余 Convert + UBS_ERROR | `:486`、`:520-535` |
+
+### umq_backend.cpp
+
+| 判定点 | 边界值(+相邻值) | 位置 |
+|--------|----------------|------|
+| 重复初始化守卫 | `UMQ_INITED` static bool: 首次 Init 成功、再次 Init 直接返回(测试 SetUp 需置 false) | `:40` |
+| 设备名长度上限 | `UMQ_DEV_NAME.length() >= DEV_NAME_STR_LEN_MAX(64)` → 失败;`>= UMQ_DEV_NAME_SIZE` → 失败;sprintf 返回值 `ret < 0 || ret >= UMQ_DEV_NAME_SIZE` 截断判定 | `:253`、`:325`、`:263-264` |
+| 设备名匹配分支 | `strncmp(name, "udma", 4) == 0`;`strstr(name, "bonding_dev")`;`strcmp(name, "bonding_dev_0")` | `:246`、`:269`、`:311` |
+| 设备枚举数量边界 | `devCount <= 0` → 失败;`bondingIndex == -1 || bondingIndex > devCount || eid_cnt == 0` → 失败 | `:297/341`、`:319` |
+| trans mode 三态 | `UMQ_TRANS_MODE_IB` / `UMQ_TRANS_MODE_UB` / default | `:99-110` |
+| 路由去重与哨兵 | `route_num` 循环、`unique_chip_ids` 去重、`targetChipId = UINT32_MAX` 哨兵;`used_ports` 按 chip/die/port 排序 + 去重 | `:390-397`、`:410-437` |
+| `strncpy` 检查 | `strncpy(...) == nullptr` → 失败 | `:450/456` |
+
+### umq_buf_converter.h
+
+| 判定点 | 边界值(+相邻值) | 位置 |
+|--------|----------------|------|
+| `UmqIovConverter::MemCopy` iov 边界 | iov 耗尽、零长度 iov 跳过、`iov_offset_ + len >= iov_[iov_idx_].iov_len` 跨段回退 | `umq_buf_converter.h:21-48` |
+| `UmqBufferConverter::MemCopy` 截断 | `m_offset + len >= m_size` → `buf_len = m_size - m_offset`;末尾 `m_offset >= m_size` 返回 | `umq_buf_converter.h:62-67` |
+
+### umq_intrusive_buf_queue.h
+
+| 判定点 | 边界值(+相邻值) | 位置 |
+|--------|----------------|------|
+| SPSC 容量上限 | `enq_local_ - deq >= capacity_` → 入队返回 false | `umq_intrusive_buf_queue.h:58` |
+
+> 维护: 认领时发现清单外的新边界敏感判定点,先在此登记再写用例;新发现经 §11 回流通道同步本清单。行号若因重构漂移,以源码为准更新本清单。
+
 ## 特有陷阱
 
 1. **UmqApi adapter 后端无 `_ptr`** — 只能 `MOCKER_CPP(::umq_xxx)`;`UmqApi::xxx_ptr` 赋值仅 dlopen 后端存在(未启用),写了编译不过

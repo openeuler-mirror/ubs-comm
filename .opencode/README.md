@@ -15,7 +15,7 @@ ut-gen (root)              ← 统一UT规范：mockcpp模式、fixture模板、
 add-tracepoint (standalone)  ← tracer/tracepoint新增：SplitTrace/PROF打点, ProfilingTPId枚举, 传参, 陷阱
 ```
 
-**加载规则:** 写特定模块UT时加载 `ut-gen` + 对应 `modules/<module>.md`(按被测模块选择)。协调/认领/进度不是 skill,见 `doc/ubsocket/UBSOCKET-CLAIMING.md`(协调页)。
+**加载规则:** 写特定模块UT时加载 `ut-gen` + 对应 `modules/<module>.md`(按被测模块选择)。协调/认领/进度不是 skill,见 `docs/ubsocket/UBSOCKET-CLAIMING.md`(协调页)。
 
 ## YAML Frontmatter 格式
 
@@ -32,10 +32,10 @@ description: <描述>            # 含触发关键词的完整说明，opencode�
 
 以下规则适用于所有skill，各SKILL.md不再单独复述:
 
-1. **加载规则**: 写特定模块UT时加载 `ut-gen` + 对应 `modules/<module>.md`。协调/认领/进度见 `doc/ubsocket/UBSOCKET-CLAIMING.md`(不是 skill)。
+1. **加载规则**: 写特定模块UT时加载 `ut-gen` + 对应 `modules/<module>.md`。协调/认领/进度见 `docs/ubsocket/UBSOCKET-CLAIMING.md`(不是 skill)。
 2. **触发关键词**: 各skill YAML frontmatter的`description`字段是权威触发定义，SKILL.md正文不再复述关键词列表。
 3. **构建命令**: 所有构建/运行命令见`ut-gen/SKILL.md` §构建与运行和`AGENTS.md` §Build Commands，modules/ 分支引用而不复述。
-4. **知识回流**: 覆盖率数据变更统一回流到`doc/ubsocket/UBSOCKET-COVERAGE-ANALYSIS.ch.md`(唯一数字来源)，各skill不再逐条列出。
+4. **知识回流**: 覆盖率数据变更统一回流到`docs/ubsocket/UBSOCKET-COVERAGE-ANALYSIS.ch.md`(唯一数字来源)，各skill不再逐条列出。
 
 ## 如何使用 Skill
 
@@ -68,7 +68,7 @@ description: <描述>            # 含触发关键词的完整说明，opencode�
 | 决策矩阵表 | ut-gen/modules/core.md 等 §特有模式 | 4列(类→依赖→默认mock→stub可选)，每行明确决策 |
 | 陷阱结构化条目 | ut-gen §常见陷阱 | **粗体标题**一句话 + 解释 + 具体case/代码，参见Share-JFR条目格式 |
 | 完整映射表 | ut-gen/modules/umq.md §Errno映射要点 | 方法→API→op→Converter API，消除op赋值歧义 |
-| 双受众 | doc/ubsocket/UBSOCKET-CLAIMING.md | 对协调者/对同事分角色职责，流程不同 |
+| 双受众 | docs/ubsocket/UBSOCKET-CLAIMING.md | 对协调者/对同事分角色职责，流程不同 |
 | 三段式类测试 | ut-gen/modules/common.md §单例清理三件套 | 测试设置代码 + 清理代码 + "**关键:**"警告段 |
 | 条件分支 | ut-gen §ALWAYS_INLINE函数策略 | 分支类型→测试方法→示例表格，不可mock时给出替代策略 |
 
@@ -85,7 +85,7 @@ description: <描述>            # 含触发关键词的完整说明，opencode�
    - 知识回流(更新目标+检查清单)
    - 参考文件
 3. 在父skill的description中添加触发关键词(如需联动)
-4. 模块特定内容 → 在 `ut-gen/modules/` 新增或更新 `<module>.md`;协调/认领变化 → `doc/ubsocket/UBSOCKET-CLAIMING.md`
+4. 模块特定内容 → 在 `ut-gen/modules/` 新增或更新 `<module>.md`;协调/认领变化 → `docs/ubsocket/UBSOCKET-CLAIMING.md`
 
 ## 文档语言规则
 
@@ -100,6 +100,6 @@ description: <描述>            # 含触发关键词的完整说明，opencode�
 | 文档 | 职责 | 与Skill关系 |
 |------|------|------------|
 | `AGENTS.md` | 项目级上下文(构建/架构/陷阱) | Skill的"知识回流"目标之一 |
-| `doc/ubsocket/UBSOCKET-COVERAGE-ANALYSIS.ch.md` | 权威覆盖率数据源 | Skill的"权威数据源"引用 |
-| `doc/ubsocket/UBSOCKET-CLAIMING.md` | 协调页(认领/进度/里程碑/分工) | 不重复skill规则与覆盖率数字 |
+| `docs/ubsocket/UBSOCKET-COVERAGE-ANALYSIS.ch.md` | 权威覆盖率数据源 | Skill的"权威数据源"引用 |
+| `docs/ubsocket/UBSOCKET-CLAIMING.md` | 协调页(认领/进度/里程碑/分工) | 不重复skill规则与覆盖率数字 |
 | `.opencode/skills/*/SKILL.md` | 模块级UT指导 | 本系统的组成单元 |

@@ -1,6 +1,6 @@
 ---
 name: ut-gen
-description: Use when generating or modifying C++ unit tests for the ubsocket component of ubs-comm. Trigger on keywords: UT, 单元测试, unit test, test generation, 测试生成, mockcpp, gtest, ctest, CMake test target, unit_test. Use ONLY when the task involves writing or modifying C++ unit test code for ubsocket. Module-specific detail: modules/<module>.md (load on demand); coverage data: doc/ubsocket/UBSOCKET-COVERAGE-ANALYSIS.ch.md; claiming/coordination: doc/ubsocket/UBSOCKET-CLAIMING.md.
+description: Use when generating or modifying C++ unit tests for the ubsocket component of ubs-comm. Trigger on keywords: UT, 单元测试, unit test, test generation, 测试生成, mockcpp, gtest, ctest, CMake test target, unit_test. Use ONLY when the task involves writing or modifying C++ unit test code for ubsocket. Module-specific detail: modules/<module>.md (load on demand); coverage data: docs/ubsocket/UBSOCKET-COVERAGE-ANALYSIS.ch.md; claiming/coordination: docs/ubsocket/UBSOCKET-CLAIMING.md.
 ---
 
 # UBSocket UT 生成 Skill
@@ -16,16 +16,20 @@ description: Use when generating or modifying C++ unit tests for the ubsocket co
 | mock | 用 mockcpp 在 API 边界模拟依赖——**UT 中唯一允许的依赖替换手段** |
 | 桩 (stub) | UT 语境已废弃(旧 `unit_test/stub/` 已于 commit `61db74c0` 删除)。"桩"另有编译桩与行为级 URMA 桩两种含义,与本语境无关,见 `CONTEXT.md` §桩体系 |
 | 冻结 (frozen) | `umq_errno_converter.h` 的 API/枚举/映射表——永久不得修改 |
+| 验证 (verification) | 质量轴——边界敏感类判定点用**边界值+相邻值**显式断言行为,与覆盖率正交(术语定义见 `CONTEXT.md` §覆盖/验证) |
+| 边界敏感类判定点 | 六类强制边界验证的判定点: 长度/容量截断、队列满/空、容量上限、超时/熔断、枚举/映射表、版本/协议协商;实例清单见模块附录"边界清单" |
 
 模块范围的每个文件与测试清单见 `modules/<module>.md`(按目标模块加载,见 §11 指针表)。
 
 ## 2. 覆盖率目标与验收
 
-- **模块目标**: 每个模块 行 ≥80% / 分支 ≥50%,**越高越好不设上限**;全局达标靠模块超额兜底(决策依据见 `docs/adr/0003-coverage-policy-per-module-80-50-no-cap.md`)
-- **数字唯一权威**: `doc/ubsocket/UBSOCKET-COVERAGE-ANALYSIS.ch.md`——任何覆盖率数字只写在那里,本 skill 与模块附录不复制任何数字
+- **模块目标**: 每个模块 行 ≥80% / 分支 ≥50%,**越高越好不设上限**;全局达标靠模块超额兜底(决策依据见 `docs/adr/0001-coverage-policy-per-module-80-50-no-cap.md`)
+- **数字唯一权威**: `docs/ubsocket/UBSOCKET-COVERAGE-ANALYSIS.ch.md`——任何覆盖率数字只写在那里,本 skill 与模块附录不复制任何数字
 - **强制方式**: 软强制,不设 CI 门槛。每轮 sprint 末协调人重跑 `make coverage` 更新数据源;合入前按模块目标逐文件核对
-- **认领与分工**: `doc/ubsocket/UBSOCKET-CLAIMING.md`(协调页:认领表/进度/里程碑,分工由负责人填写)
-- **完成定义 (DoD)**: 目标文件达到模块目标(80/50)→ 全量 `ctest` 通过 → 用例全部 mockcpp(无桩)→ 过 §9 评审清单
+- **认领与分工**: `docs/ubsocket/UBSOCKET-CLAIMING.md`(协调页:认领表/进度/里程碑,分工由负责人填写)
+- **质量加固目标(验证轴)**: 边界敏感类判定点(长度/容量截断、队列满/空、容量上限、超时/熔断、枚举/映射表、版本/协议协商)须用**边界值 + 相邻值**显式断言行为,与覆盖率正交——分支被覆盖 ≠ 边界语义被验证。只产生清单项,**不产生新数字**;实例见各模块附录"边界清单"(首次认领时填写)
+- **问题记录**: 写测试发现 **csrc 生产缺陷** → 发现即记,经 `/record-issue` 进 `.scratch/<feature-slug>/`(状态 `needs-triage`,记录即放行);**测试模式/陷阱** → §11 知识回流;阻塞类(测试无法编写/需设计决策)必须解决或协调人接受后才过 DoD
+- **完成定义 (DoD)**: 目标文件达到模块目标(80/50)→ 全量 `ctest` 通过 → 用例全部 mockcpp(无桩)→ 边界清单逐项有对应用例 → 发现的问题已按"问题记录"条款处理 → 过 §9 评审清单
 
 ## 3. 构建与运行
 
@@ -244,6 +248,12 @@ target_link_libraries(<test_name> PRIVATE
 - [ ] 单例已清理(`ReleaseAll()`/`UnregisterEid()`/`Stop()`);环境变量在单例首次访问前设置
 - [ ] 无重复测试名;单用例 ≤1s
 
+**边界验证与问题记录**
+- [ ] 模块附录"边界清单"列出的每个边界敏感判定点有边界值 + 相邻值用例(断言行为,非仅执行)
+- [ ] 写测试时发现的 csrc 生产缺陷已 `/record-issue`(状态 `needs-triage`)
+- [ ] 阻塞类问题已解决,或协调人明确接受
+- [ ] 新的测试模式/陷阱已按 §11 回流(本 skill 或模块附录)
+
 **代码质量**
 - [ ] 命名符合 §4 约定(`<Method>_<Scenario>_<ExpectedResult>`)
 - [ ] 命名常量无幻数;全局变量 `g_` 前缀;mock 函数 CamelCase
@@ -254,13 +264,13 @@ target_link_libraries(<test_name> PRIVATE
 
 | 步骤 | 动作 | 完成标准 |
 |------|------|---------|
-| 1. 分析源文件 | 读目标 `.cpp`,识别检查返回值的 UMQ/系统调用点、各调用点 `UmqOperation`、用的哪个 Convert API、errno 是否先存(§深度分析 4 步) | 列出调用点清单,每个标注 op + Converter API + savedErrno 行为 |
-| 2. 设计用例 | 每个错误路径 ≥1 case(参照 §5 示例与 `modules/umq.md` §Errno 映射要点) | 用例名全部符合 `<Method>_<Scenario>_<ExpectedResult>` |
+| 1. 分析源文件 | 读目标 `.cpp`,识别检查返回值的 UMQ/系统调用点、各调用点 `UmqOperation`、用的哪个 Convert API、errno 是否先存(§深度分析 4 步);对照模块附录"边界清单"标记本文件边界敏感判定点 | 列出调用点清单,每个标注 op + Converter API + savedErrno 行为;边界敏感判定点清单 |
+| 2. 设计用例 | 每个错误路径 ≥1 case(参照 §5 示例与 `modules/umq.md` §Errno 映射要点);边界清单每个判定点有边界值 + 相邻值用例 | 用例名全部符合 `<Method>_<Scenario>_<ExpectedResult>`;边界用例齐全 |
 | 3. 编写测试文件 | §4 fixture 模板 + §5 mock 策略;新引用的类/函数先 grep 验证存在 | 文件自含所有 mock 函数与常量(匿名 namespace),`verify()` 齐 |
 | 4. 注册 CMake target | §6 模板,注册到正确 CMakeLists | `ctest -N` 列出新 target;无孤儿文件 |
 | 5. 构建运行 | §3 命令 | 单 target 通过 + 全量 `ctest` 29/29 通过 |
 | 6. 覆盖率自检 | lcov `--extract` 单文件,记录行/分支 | 达到模块目标(80/50);未达则补 case 回到第 2 步 |
-| 7. 评审与回流 | 过 §9 评审清单;新陷阱按 §11 回流 | 清单全勾;合入后向协调人汇报该文件数字 |
+| 7. 评审与回流 | 过 §9 评审清单(含边界与记录组);新陷阱按 §11 回流;发现的生产缺陷已 `/record-issue` | 清单全勾;合入后向协调人汇报该文件数字与记录的问题 |
 
 ### 深度分析 4 步
 
@@ -292,8 +302,9 @@ target_link_libraries(<test_name> PRIVATE
 |---------|---------|
 | mockcpp/fixture/CMake 通用模式 | 本 skill §5/§6 |
 | 模块特有陷阱、文件清单变化 | 对应 `modules/<module>.md` |
-| 覆盖率数字(任何百分比/行数) | `doc/ubsocket/UBSOCKET-COVERAGE-ANALYSIS.ch.md`(唯一权威,本 skill 不写数字) |
+| 覆盖率数字(任何百分比/行数) | `docs/ubsocket/UBSOCKET-COVERAGE-ANALYSIS.ch.md`(唯一权威,本 skill 不写数字) |
 | 构建系统/架构问题 | `AGENTS.md` §关键陷阱 / §Known Gotchas |
 | 协调/认领状态 | `UBSOCKET-CLAIMING.md`(协调页) |
+| 边界清单实例变化(新增/更正边界敏感判定点) | 对应 `modules/<module>.md` §边界清单 |
 
 回流纪律详见 `.opencode/README.md` §如何更新 Skill。

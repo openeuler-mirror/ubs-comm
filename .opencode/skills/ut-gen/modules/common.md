@@ -38,3 +38,7 @@
 3. **`ArraySet` 相关语义** — `RPC_ADPT_FD_MAX=8192` 是编译时常量(仅 ProbeManager 环形队列用),不可替换为运行时 `ArraySet::Capacity()`(动态值,`min(rlim_cur, 65536)`)
 4. **热路径不加日志** — `GetItem/OverrideItem/RemoveItem/ForEach` 是高频路径,测试不应验证日志输出
 5. **C++11 `static constexpr` ODR-use**(严重,链接 undefined reference) — 模板类 `static constexpr` 成员传给引用参数函数(如 `std::min/max/clamp`)必须 `static_cast` 成临时 rvalue,否则 C++11 下需要类外定义而链接失败。HCOM 以 C++11 编译,common 层写测试时注意
+
+## 边界清单
+
+(占位——本模块首次认领时填写) 列出文件内**边界敏感类判定点**的具体实例(规则见 `ut-gen/SKILL.md` §2 质量加固目标;common 层候选: 队列满/空与动态扩缩容阈值如 `qbuf_queue`/`ring_queue`、`ArraySet::Capacity()` 上限、`RPC_ADPT_FD_MAX` 边界、`port_cooldown` 时间边界、O3 `FastHeap` 熔断阈值)。评审按此清单核对边界值 + 相邻值用例;认领时发现的新边界判定点先登记再写用例。
