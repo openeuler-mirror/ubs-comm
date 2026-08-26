@@ -9,17 +9,17 @@
 | 项 | 值 |
 |----|----|
 | 快照日期 | 2026-08-26 |
-| 最近刷新人 | wuxinyue |
+| 最近刷新人 | wangshun-1999 |
 | 生成方式 | `make coverage`(见 §10) |
 | 工具链 | gtest 1.12.1 / mockcpp v2.7 / lcov 1.16 |
-| 测试现状 | 41 个 target / 1147 个 case,41/41 通过 |
+| 测试现状 | 42 个 target / 1219 个 case,42/42 通过 |
 | 报告文件数 | 127(50 `.cpp` + 77 `.h`) |
 
 ## 2. 全局指标
 
 | 行 | 函数 | 分支 |
 |----|------|------|
-| 32.8%(4585/13963) | 50.8%(810/1596) | 24.2%(4676/19309) |
+| 36.5%(5119/14012) | 54.6%(911/1667) | 26.4%(5117/19375) |
 
 ## 3. 覆盖率政策(口径)
 
@@ -31,14 +31,14 @@
 
 | 模块 | 文件数 | 行% | 函数% | 分支% |
 |------|-------|-----|-------|-------|
-| common | 29 | 95.0 | 79.7 | 65.3 |
-| core | 24 | 33.4 | 47.0 | 17.1 |
-| core/umq | 33 | 30.6 | 49.4 | 16.5 |
-| iobuf | 2 | 43.3 | 44.4 | 22.7 |
+| common | 29 | 95.2 | 79.8 | 65.4 |
+| core | 24 | 33.6 | 47.8 | 17.1 |
+| core/umq | 33 | 36.8 | 55.7 | 21.0 |
+| iobuf | 2 | 46.4 | 55.6 | 25.0 |
 | profiling | 28 | 14.5 | 20.4 | 8.4 |
 | top-level | 5 | 1.9 | 4.3 | 1.3 |
 | under_api | 6 | 9.1 | 31.5 | 0.2 |
-| **全仓** | **127** | **34.3** | **52.9** | **24.9** |
+| **全仓** | **127** | **36.5** | **54.6** | **26.4** |
 注: iobuf 唯一的 `.cpp`(`ubsocket_zcopy_adapter.cpp`)无可执行行未纳入(见 §7),两行数据全部来自 `.h`。
 
 ## 5. 逐文件明细(.cpp,50 个)
@@ -56,7 +56,7 @@
 | common | common/ubsocket_signal_handler.cpp | 4 | 100.0 | 100.0 | 56.2 |
 | core | core/ubsocket_bigdata.cpp | 1484 | 3.5 | 15.5 | 1.2 |
 | core | core/ubsocket_event_epoll.cpp | 550 | 61.6 | 44.4 | 30.0 |
-| core | core/ubsocket_socket_helper.cpp | 431 | 22.0 | 38.5 | 9.0 |
+| core | core/ubsocket_socket_helper.cpp | 431 | 22.0 | 38.5 | 9.1 |
 | core | core/ubsocket_tx_cqe_poller.cpp | 392 | 85.7 | 87.5 | 59.6 |
 | core | core/ubsocket_socket_acceptor.cpp | 201 | 0.0 | 0.0 | 0.0 |
 | core | core/ubsocket_socket.cpp | 140 | 0.0 | 0.0 | 0.0 |
@@ -67,18 +67,18 @@
 | core | core/ubsocket_core_types.cpp | 21 | 90.5 | 100.0 | 43.9 |
 | core/umq | core/umq/umq_socket.cpp | 638 | 9.9 | 28.3 | 3.4 |
 | core/umq | core/umq/umq_data_tx_ops.cpp | 496 | 6.9 | 25.0 | 2.7 |
-| core/umq | core/umq/umq_socket_connector.cpp | 403 | 28.5 | 50.0 | 13.6 |
+| core/umq | core/umq/umq_socket_connector.cpp | 402 | 28.4 | 50.0 | 13.7 |
 | core/umq | core/umq/umq_share_jfr_epoll_runner_ops.cpp | 384 | 27.6 | 77.8 | 11.7 |
 | core/umq | core/umq/umq_backend.cpp | 349 | 0.0 | 0.0 | 0.0 |
-| core/umq | core/umq/umq_socket_acceptor.cpp | 324 | 0.0 | 0.0 | 0.0 |
-| core/umq | core/umq/umq_tx_helper.cpp | 314 | 5.4 | 20.0 | 3.7 |
+| core/umq | core/umq/umq_socket_acceptor.cpp | 325 | 0.0 | 0.0 | 0.0 |
+| core/umq | core/umq/umq_tx_helper.cpp | 314 | 98.1 | 100.0 | 66.2 |
 | core/umq | core/umq/umq_data_rx_ops.cpp | 290 | 0.7 | 8.3 | 0.2 |
 | core/umq | core/umq/umq_transport_pool.cpp | 229 | 0.0 | 0.0 | 0.0 |
 | core/umq | core/umq/umq_setting.cpp | 209 | 97.6 | 100.0 | 82.6 |
 | core/umq | core/umq/umq_buffer_receive_queue.cpp | 208 | 92.8 | 100.0 | 71.0 |
-| core/umq | core/umq/umq_conn_helper.cpp | 159 | 100.0 | 100.0 | 54.5 |
+| core/umq | core/umq/umq_conn_helper.cpp | 159 | 100.0 | 100.0 | 54.4 |
 | core/umq | core/umq/umq_tp_tx_epoll_runner_ops.cpp | 148 | 99.3 | 85.7 | 61.5 |
-| core/umq | core/umq/umq_errno_converter.cpp | 73 | 82.2 | 100.0 | 88.2 |
+| core/umq | core/umq/umq_errno_converter.cpp | 73 | 83.6 | 100.0 | 89.7 |
 | core/umq | core/umq/umq_tp_wait_queue.cpp | 66 | 97.0 | 100.0 | 58.7 |
 | core/umq | core/umq/umq_tp_event_epoll_runner_ops.cpp | 19 | 100.0 | 100.0 | 62.5 |
 | profiling | profiling/statistics/stat_exporter.cpp | 172 | 0.0 | 0.0 | 0.0 |
@@ -98,7 +98,7 @@
 | under_api | under_api/urma/dl_urma_api.cpp | 267 | 0.0 | 0.0 | 0.0 |
 | under_api | under_api/dl_libc_api.cpp | 124 | 0.0 | 0.0 | 0.0 |
 | under_api | under_api/dl_api.cpp | 25 | 0.0 | 0.0 | 0.0 |
-## 6. 零覆盖 .h(19 个,共 1688 行)
+## 6. 零覆盖 .h(18 个,共 1683 行)
 
 > 仅列零覆盖的 `.h`;部分覆盖的 `.h` 在 `coverage_report/index.html` 查。文件路径相对 `csrc/<模块>/`。
 > 刷新: 用 §10 命令 C 的输出整表替换本节。
@@ -107,7 +107,6 @@
 |------|------|-----|
 | core | core/ubsocket_bigdata_order.h | 51 |
 | core | core/ubsocket_socket_acceptor.h | 29 |
-| core | core/ubsocket_wakeup_event.h | 5 |
 | core/umq | core/umq/umq_eid_table.h | 98 |
 | core/umq | core/umq/umq_buf_converter.h | 30 |
 | core/umq | core/umq/umq_socket_acceptor.h | 5 |
