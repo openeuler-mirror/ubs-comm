@@ -1015,9 +1015,15 @@ void DataPlaneTable::DestroyEntry(DataPlaneEntry *e)
 PeerEidTable &PeerEidTable::Instance()
 {
     /* 函数级静态：初始化用 __cxa_guard（futex），不经 std::call_once 的
-     * TLS 传参机制，bthread 栈上安全（#10 结案的排除范围）。 */
-    static PeerEidTable table;
-    return table;
+     * TLS 传参机制，bthread 栈上安全（#10 结案的排除范围）——因此不能直接
+     * 继承 LeakySingleton 模板（其 Instance 走 std::call_once）。
+     * 故意堆分配且永不 delete（等效 LeakySingleton 语义）：TxCqePoller 的
+     * reaper 线程在 main 返回后的 static destruction 阶段仍会经
+     * ~UmqSocket → Release() 触达本表；Meyers 单例会随 __cxa_atexit 析构，
+     * 分片 unordered_map 释放桶数组/节点后，reaper 的 find() 即
+     * use-after-free（退出期 coredump，栈顶 _Hashtable::_M_find_before_node）。 */
+    static PeerEidTable *table = new PeerEidTable();
+    return *table;
 }
 
 PeerEidTable::Key PeerEidTable::MakeKey(const Entry &e)
