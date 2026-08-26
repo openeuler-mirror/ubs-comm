@@ -44,7 +44,7 @@ uint32_t GlobalSetting::UBS_TX_POLLER_SPIN_ROUNDS = 64;
 uint32_t GlobalSetting::UBS_TX_POLLER_BACKOFF_MAX_US = 200;
 uint32_t GlobalSetting::UBS_TX_POLLER_FALLBACK_MS = 100;
 bool GlobalSetting::UBS_RNR_BACKPRESSURE_ENABLED = true;      /* rnr backpressure flow control, default on */
-uint32_t GlobalSetting::UBS_RX_BATCH_PRINT_THRESHOLD = 256;   /* rx high-water batch print threshold */
+uint32_t GlobalSetting::UBS_RX_BATCH_PRINT_THRESHOLD = 1000;  /* rx high-water batch print threshold */
 uint32_t GlobalSetting::UBS_RNR_FATAL_TIMEOUT_MS = 60000;       /* rnr block fatal timeout ms, 0 = disabled */
 bool GlobalSetting::UBS_READ_GEN_CHECK_ENABLED = false;       /* design §6: gradual rollout, default off */
 uint32_t GlobalSetting::UBS_BIG_PIN_TIMEOUT_MARGIN_MS = 1000; /* design §6: brpc times out first */
@@ -157,7 +157,7 @@ void GlobalSetting::AddRules() noexcept
         {ENV_GRACE_MS, false, 1, 10000},
         {ENV_STAT_EXPORT_INTERVAL, false, 1, 3600},
         {ENV_STAT_EXPORT_COPIES, false, 1, 10},
-        {ENV_RX_BATCH_PRINT_THRESHOLD, false, 0, POLL_BATCH_MAX},
+        {ENV_RX_BATCH_PRINT_THRESHOLD, false, 0, UINT32_MAX},
         {ENV_RNR_FATAL_TIMEOUT_MS, false, 0, 600000},
     };
 

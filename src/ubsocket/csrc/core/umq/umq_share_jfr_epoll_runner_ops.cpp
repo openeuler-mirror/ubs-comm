@@ -114,10 +114,10 @@ ALWAYS_INLINE int UmqShareJfrEpollRunnerOps::ProcessOneEvent(const struct epoll_
         }
         if (rx_batch_threshold > 0 && total_polled >= static_cast<int>(rx_batch_threshold)) {
             const uint64_t elapsed_us = (ubsocket_get_timeNs() - rx_poll_start_ns) / 1000;
-            UBS_VLOG_INFO("RNR RX high-water batch: main_umq: %llu, packets: %d, threshold: %u, "
-                          "elapsed_us: %llu\n",
-                          static_cast<unsigned long long>(main_umq), total_polled, rx_batch_threshold,
-                          static_cast<unsigned long long>(elapsed_us));
+            UBS_VLOG_DEBUG("RNR RX high-water batch: main_umq: %llu, packets: %d, threshold: %u, "
+                           "elapsed_us: %llu\n",
+                           static_cast<unsigned long long>(main_umq), total_polled, rx_batch_threshold,
+                           static_cast<unsigned long long>(elapsed_us));
         }
         traceTime_.process_share_jfr_end_timestamp_ = ubsocket_get_timeNs_compile();
         return 0;
@@ -218,9 +218,9 @@ do_rearm:
 rx_poll_done:
     if (rx_batch_threshold > 0 && total_polled >= static_cast<int>(rx_batch_threshold)) {
         const uint64_t elapsed_us = (ubsocket_get_timeNs() - rx_poll_start_ns) / 1000;
-        UBS_VLOG_INFO("RNR RX high-water batch: main_umq: %llu, packets: %d, threshold: %u, elapsed_us: %llu\n",
-                      static_cast<unsigned long long>(main_umq), total_polled, rx_batch_threshold,
-                      static_cast<unsigned long long>(elapsed_us));
+        UBS_VLOG_DEBUG("RNR RX high-water batch: main_umq: %llu, packets: %d, threshold: %u, elapsed_us: %llu\n",
+                       static_cast<unsigned long long>(main_umq), total_polled, rx_batch_threshold,
+                       static_cast<unsigned long long>(elapsed_us));
     }
     return ret;
 }
