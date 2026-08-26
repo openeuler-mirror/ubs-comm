@@ -212,7 +212,8 @@ target_link_libraries(<test_name> PRIVATE
 | 单用例执行 ≤1s | 禁止长 sleep、阻塞等待、密集计算;等待异步事件用短超时(≤100ms)+轮询 |
 | 测试 C++17 / 生产不受此约束 | test target `cxx_std_17`;生产代码不引入 C++17-only 特性 |
 | `umq_errno_converter.h` 冻结 | 枚举值、函数签名、映射数据数组永不修改;Doxygen 注释可更新 |
-| 命名 | 幻数用命名常量(`TEST_FD_42` 而非 `42`);全局变量 `g_` 前缀;mock 函数 CamelCase |
+| 命名 | 全局变量 `g_` 前缀;mock 函数 CamelCase |
+| 幻数 | 用命名常量(`TEST_FD_42` 而非 `42`),**含枚举强转注入值**(`static_cast<ub_trans_mode>(100)` → `TEST_TRANS_MODE_INVALID_POSITIVE`,umq_conn_helper/connector 实战);豁免: 0/1/±1、枚举成员、API 返回码常量、纯测试数据集合(`{0, 1, 2}`) |
 
 ## 8. 常见陷阱(通用)
 

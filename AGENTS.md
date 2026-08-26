@@ -77,7 +77,7 @@ HCOM_BUILD_TESTS=on ./build_bazel.sh          # falls back to CMake for UT (no B
 - **GoogleTest** 1.12.1 — test runner
 - HCOM tests: `-fno-access-control` allows accessing private members
 - `-DMOCK_VERBS` enables fake ibverbs stub
-- Test fixture pattern: `class Test<Module> : public testing::Test`, `TEST_F(Test<Module>, <Scenario>)`
+- Test fixture pattern: `class <Module>Test : public testing::Test`, `TEST_F(<Module>Test, <Scenario>)`(如 `UmqConnectorOpsTest`,与 ut-gen §4 命名约定一致)
 - HCOM test binaries: `hcom_ut` (UT), `hcom_test` (LLT)
 - UBSocket test binaries: 31 个 target / 702 个 case(顶层 `unit_test/` 23 个 + `unit_test/umq/` 7 个 + `unit_test/profiling/` 1 个),完整清单以 `src/ubsocket/unit_test/CMakeLists.txt` 为准
 - 已删除: `umq_ops_errno_test`、`mock_infrastructure_test`、`iobuf_zcopy_adapter_test` — commit `61db74c0` 连同 `unit_test/stub/` 基础设施(含 `fake_epoll_static` 等)整体删除
