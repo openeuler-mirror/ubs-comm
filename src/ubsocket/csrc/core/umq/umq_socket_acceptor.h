@@ -67,7 +67,7 @@ private:
     Result DoUbAccept(SocketPtr socketPtr, umq_used_ports_t &mUsedPorts, bool early_prepared = false);
     /* DoUbAccept 的后半段（cooldown 校验 + umq_bind + prefill/注册收尾），供
      * 方案B 在协商应答前提前执行；info/info_len 为对端 bind_info。 */
-    Result BindPeerAndFinalize(SocketPtr socketPtr, umq_used_ports_t &used_ports, const uint8_t *info,
+    Result BindPeerAndFinalize(SocketPtr socketPtr, umq_used_ports_t &used_ports, uint8_t *info,
                                uint64_t info_len);
     Result DoUbAcceptRetry(SocketPtr socketPtr, Result &ackRet, Result &peerRet);
     Result AcceptExchangeSocketIDs(const SocketPtr &socketPtr, int fd);

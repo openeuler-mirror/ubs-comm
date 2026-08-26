@@ -301,7 +301,7 @@ Result UmqAcceptorOps::DoUbAccept(SocketPtr socketPtr, umq_used_ports_t &used_po
 /* DoUbAccept 的后半段：对端 bind_info 就绪后的 cooldown 校验 + umq_bind + prefill/
  * 注册收尾。方案B 在协商应答前提前调用（req 携带对端 bind_info）；经典/方案A'
  * 路径由 DoUbAccept 在收到 CpMsg 后调用。 */
-Result UmqAcceptorOps::BindPeerAndFinalize(SocketPtr socketPtr, umq_used_ports_t &used_ports, const uint8_t *info,
+Result UmqAcceptorOps::BindPeerAndFinalize(SocketPtr socketPtr, umq_used_ports_t &used_ports, uint8_t *info,
                                            uint64_t info_len)
 {
     auto umqSocket = RefConvert<Socket, UmqSocket>(socketPtr);
