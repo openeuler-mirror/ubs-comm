@@ -168,6 +168,12 @@
 | `ProcessErrorTxCqe` | `status >= UMQ_FAKE_BUF_FC_UPDATE` → 直接 free 不走链 | `:403-406` |
 | `PollUmqTxForFcReturn` | `silent_poll_err = (UMQ_TP_TYPE == POOL)`;`ret < 0` 时 EMLINK 静默、其余 Convert + UBS_ERROR | `:486`、`:520-535` |
 
+> **死代码豁免(umq_tx_helper_test 实战,不可覆盖已登记)**: 
+> - 无效 CQE 判定中 `qbuf_ext==nullptr` 子条件(`:92-93`): `qbuf_ext` 是 `uint64_t[8]` 定长数组(umq_types.h:433)非指针,强转 `(umq_buf_pro_t *)qbuf_ext` 后恒非空——该子条件不可达,剩余 3 个子条件(`buf[i]==nullptr`/`status!=0`/`user_ctx==nullptr`)均有独立用例
+> - `ProcessTxCqe` 返回 <0 → FATAL_ERROR 早退(`:120-121`): 仅当 `wr_first_buf==nullptr` 时返回 -1,而该路径本身不可达(见下),单线程 UT 无法触发
+> - `wr_first_buf == nullptr` 防御(`:221-222`): do-while 首迭代必有 first_qbuf,防御性代码,不可达
+> - 第二 switch `case UMQ_BUF_SUCCESS`(`:307-308`): 被函数开头 `if (bufStatus == UMQ_BUF_SUCCESS) return;`(`:269-271`)早退拦截,不可达
+
 ### umq_backend.cpp
 
 | 判定点 | 边界值(+相邻值) | 位置 |
@@ -216,6 +222,10 @@
    - **侵入式链表复用 `rsvd1`**(`umq_buf_pro_t::rsvd1`,offset 56)作为 `qbuf_next` 链接字段 → 测试手工构造链时不能碰 `rsvd1`,否则破坏链表
 8. **纯虚接口用 `MOCKER_CPP_VIRTUAL` 经 vtable 拦截**(umq_conn_helper_test 实战验证): `EpollRunnerBase::Start/AddEpollEvent` 是纯虚,`MOCKER(&Base::method)` 直接 segfault。正解: 对具体模板实例单例对象 `EpollRunner<EpollRunnerType::SHARE_JFR_RX_RUNNER>::Instance()` 用 `MOCKER_CPP_VIRTUAL(obj, &ShareJfrRunner::Start)` patch 共享 vtable 槽位,被测代码经基类引用调用同样被拦截;`EpollRunnerFactory::GetInstance` 返回 `EpollRunnerBase&`,无法 returnValue 引用,让真实路径走(Start 被 mock 不启动线程)
 9. **`GetTpInfo` 默认参数陷阱**: `GetRouteList` 内部调用 `GetTpInfo(tp_mode, tp_type)` **不带 trans_mode 参数**,用的是声明默认值 `UmqSetting::UMQ_UB_TRANS_MODE`(调用时求值)。触发其 GetTpInfo 失败分支必须 `UmqSetting::UMQ_UB_TRANS_MODE = 非法值`,传形参无效。**例外**: `NewBaseUmqCreateOptions` 经 trans_mode_str 越界读修复后已显式传 trans_mode 形参——触发它的失败分支直接传非法形参即可(见 `NewBaseUmqCreateOptions_UnsupportedTransMode_ReturnsError`),无需动全局设置
+10. **`DataToBlock` 的 mock 语义(umq_tx_helper_test 实战)**: `UmqTxHelper::DataToBlock(void *data)` 调 `UmqApi::umq_data_to_head(data)` 返回 qbuf,再从**返回 qbuf 的 `buf_data` 字段**提取 Block(`reinterpret_cast<Block *>(qbuf->buf_data)`,umq_tx_helper.cpp:203)。mock `::umq_data_to_head` 时返回值必须是一个 qbuf 且其 `buf_data` 指向**真实 Block**(placement-new 构造,测试用 nshared=2 断言 DecRef 递减);多 qbuf 链需按 data 入参分发(`std::unordered_map<void*, umq_buf_t*>`,不能只回一个固定值)。真实签名 `umq_buf_t *umq_data_to_head(void *data)`(umq_api.h:152)
+11. **探测包/正常包用例必须设 `user_ctx` 非空**: 外层分发顺序中无效 CQE 判定(`buf[i]==nullptr || status!=0 || qbuf_ext==nullptr || user_ctx==nullptr` → err_code=NORMAL_ERROR,:92-93)在探测包判定(:113)之前 — user_ctx==nullptr 的探测包会先走无效分支。用例需 `MakeBasePro()->user_ctx = reinterpret_cast<uint64_t>(cqe)`
+12. **fd 解析依赖 `umq_ctx`**: 未传 `poll_args.sock` 时 `raw_socket = -1` 回退到 `MakeBasePro()->umq_ctx`(:27-29 一带);不设 `umq_ctx = TEST_FD` 则 fd=0 → `GetItem(0)` 为 null → 跳过 tx_queue_avail 更新与 RNR 解除,用例断言落空
+13. **freed_jettys 处理只在 `poll_num > 0` 路径**: `std::exchange(poll_args.poll_option.tp_handle_free_num, 0)` + `UmqTpWaitQueue::Instance().WakeUp(freed_jettys)` 只在正常分发路径尾部(:165-168);`poll_num <= 0` 早退(:43-61)不执行。`PollArgs::poll_option` 是**引用**(`umq_io_option_t &poll_option`)— std::exchange 直接改外部对象,用例可断言调用后外部值被清零。`WakeUp` 是**非虚成员**,mockcpp 不可 mock — 让真实 `Instance()` 空队列运行(安全,返回 0)
 
 ## 测试范例
 

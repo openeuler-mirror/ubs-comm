@@ -63,9 +63,9 @@ cd src/ubsocket/build && make coverage
 | umq_buffer_receive_queue.cpp | wangshun-1999 | done | umq_buffer_receive_queue_test | P0 | 50 用例;行 92.8%/分支 71.0%;`umq_intrusive_buf_queue.h` 顺带(行 100%/分支 93.8%,含 2 个直接用例);ctest 30/30 全绿;已提交 e4f19f2c |
 | umq_setting.cpp | wangshun-1999 | done | umq_setting_test | P1 | 57 用例;行 97.6%/分支 82.6%;ctest 31/31 全绿;边界清单 5 条全过;已提交 b43c9281 |
 | umq_conn_helper.cpp | wangshun-1999 | done | umq_conn_helper_test | P1 | 34 用例;行 100%/分支 54.4%;ctest 32/32 全绿;边界清单 7 条全过;`MOCKER_CPP_VIRTUAL` 拦截纯虚 EpollRunner;已提交 ca65b79c |
-| umq_tp_wait_queue.cpp | wangshun-1999 | review | umq_tp_wait_queue_test | P1 | 19 用例;行 97.0%/分支 58.7%;ctest 37/37 全绿;边界清单 5 条全过(容量行镜像断言,`cap==0` 回退标注死代码);已提交 0360a45c |
-| umq_tx_helper.cpp | wangshun-1999 | unclaimed | | P2 | CQE 分发 status 大 switch |
-| umq_data_rx_ops.cpp | wangshun-1999 | unclaimed | | P2 | `PollRx` 状态机 + refill 窗口 |
+| umq_tp_wait_queue.cpp | wangshun-1999 | done | umq_tp_wait_queue_test | P1 | 19 用例;行 97.0%/分支 58.7%;ctest 37/37 全绿;边界清单 5 条全过(容量行镜像断言,`cap==0` 回退标注死代码);已提交 0360a45c |
+| umq_tx_helper.cpp | wangshun-1999 | done | umq_tx_helper_test | P2 | 72 用例;行 98.1%/分支 66.2%;ctest 40/40 全绿;边界清单 7 条全过;已提交 121cbb3b |
+| umq_data_rx_ops.cpp | wangshun-1999 | in_progress | umq_data_rx_ops_test | P2 | `PollRx` 状态机 + refill 窗口 |
 | umq_data_tx_ops.cpp | wangshun-1999 | unclaimed | | P2 | `umq_post` 五路错误分流 |
 | umq_transport_pool.cpp | wangshun-1999 | unclaimed | | P2 | 依赖最重(epoll runner + timerfd),放最后 |
 | umq_backend.cpp | wangshun-1999 | unclaimed | | P3 | **blocked**: 全局副作用大(UMQ_INITED/sysfs),先拆纯函数设计决策再认领 |
