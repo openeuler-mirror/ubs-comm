@@ -80,12 +80,20 @@ int main(int argc, char *argv[])
             player.DisplayUmqPerfInfo(reinterpret_cast<uint8_t *>(response.Data()), response.DataLen());
         }
     } else if (args.command == Statistics::CLICommand::PROBE) {
-        client.Query(args, response);
-        player.DisplayProbeInfo(reinterpret_cast<uint8_t *>(response.Data()), response.DataLen());
-        while (args.watch) {
-            sleep(1);
+        if (args.type == "enable" || args.type == "disable") {
+            if (client.Query(args, response) == 0) {
+                printf("Probe %s successfully\n", args.type.c_str());
+            } else {
+                printf("Failed to %s probe\n", args.type.c_str());
+            }
+        } else {
             client.Query(args, response);
             player.DisplayProbeInfo(reinterpret_cast<uint8_t *>(response.Data()), response.DataLen());
+            while (args.watch) {
+                sleep(1);
+                client.Query(args, response);
+                player.DisplayProbeInfo(reinterpret_cast<uint8_t *>(response.Data()), response.DataLen());
+            }
         }
     } else if (args.command == Statistics::CLICommand::TX_STAT) {
         client.Query(args, response);

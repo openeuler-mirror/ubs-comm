@@ -642,6 +642,28 @@ public:
         }
     }
 
+    void ProcessProbeControl(int fd, CLIControlHeader &header, bool enable)
+    {
+        if (enable) {
+            GlobalSetting::UBS_PROBE_ENABLED = true;
+            ProbeManager::GetInstance().Start(
+                GlobalSetting::UBS_PROBE_MS, GlobalSetting::UBS_PROBE_BATCH, -1);
+            UBS_VLOG_DEBUG("Probe dynamically enabled (interval=%u ms, batch=%u)\n",
+                           GlobalSetting::UBS_PROBE_MS, GlobalSetting::UBS_PROBE_BATCH);
+        } else {
+            ProbeManager::GetInstance().Stop();
+            GlobalSetting::UBS_PROBE_ENABLED = false;
+            UBS_VLOG_DEBUG("Probe dynamically disabled\n");
+        }
+
+        header.mErrorCode = CLIErrorCode::OK;
+        header.mDataSize = 0;
+        if (SocketConnHelper::SendSocketData(fd, &header, sizeof(CLIControlHeader), LISTENER_SEND_RECV_TIMEOUT_MS) !=
+            sizeof(CLIControlHeader)) {
+            UBS_VLOG_ERR("Failed to send CLIControlHeader\n");
+        }
+    }
+
     void ProcessTopoRequest(int fd, CLIControlHeader &header)
     {
         umq_route_key_t route{};
@@ -966,7 +988,13 @@ public:
         } else if (header.mCmdId == CLICommand::UMQ) {
             ProcessUmqRequest(fd, msg, header);
         } else if (header.mCmdId == CLICommand::PROBE) {
-            ProcessProbeRequest(fd, msg, header);
+            if (header.mType == CLITypeParam::PROBE_OP_ENABLE) {
+                ProcessProbeControl(fd, header, true);
+            } else if (header.mType == CLITypeParam::PROBE_OP_DISABLE) {
+                ProcessProbeControl(fd, header, false);
+            } else {
+                ProcessProbeRequest(fd, msg, header);
+            }
         } else if (header.mCmdId == CLICommand::TX_STAT) {
             ProcessTxStatRequest(fd, msg, header);
         } else if (header.mCmdId == CLICommand::RX_STAT) {

@@ -50,6 +50,9 @@ enum class CLITypeParam : uint8_t
     TRACE_OP_QUERY,
     TRACE_OP_RESET,
     TRACE_OP_ENABLE_TRACE,
+    PROBE_OP_QUERY,
+    PROBE_OP_ENABLE,
+    PROBE_OP_DISABLE,
 };
 
 enum class CLISwitchPosition : uint8_t
