@@ -123,11 +123,43 @@ public:
     std::atomic<bool> destroying{false}; /* set during cleanup so completion handlers skip state access */
     std::unordered_map<uint64_t, PinnedEntry> pinned; /* seq -> pinned source Blocks + gen metadata */
     std::unordered_set<UbsBigIoCtx *> active_io;               /* in-flight READ transactions (receiver) */
-    std::deque<UbsDeferredCtrl> deferred_ctrl;                 /* EAGAIN-paused control packets */
+    /* 惰性 deque：libstdc++ 空 deque 的构造（_Deque_base::_M_initialize_map）
+     * 就做 2 次堆分配（8 指针 map 64B + 一个 ~512B 数据节点），两个成员即
+     * ≈1.1KB/链路——而 TrySenderPost 对每条发过包的链路无条件创建本 state，
+     * 常规链路两个队列终生为空。nullptr == 空；首次入队时在 mutex 内创建。 */
+    std::unique_ptr<std::deque<UbsDeferredCtrl>> deferred_ctrl; /* EAGAIN-paused control packets */
     /* EAGAIN-paused READ transactions whose READ WRs have not been submitted
      * yet (post_read_list returned EAGAIN with nothing accepted). Retried on
      * the next flow-control / TX completion cycle (design §9). */
-    std::deque<UbsBigIoCtx *> pending_reads;
+    std::unique_ptr<std::deque<UbsBigIoCtx *>> pending_reads;
+
+    bool DeferredCtrlEmpty() const
+    {
+        return deferred_ctrl == nullptr || deferred_ctrl->empty();
+    }
+    std::size_t DeferredCtrlSize() const
+    {
+        return deferred_ctrl == nullptr ? 0 : deferred_ctrl->size();
+    }
+    /* 分配失败返回 nullptr，调用方按"无法入队"降级（与有界队列打满同路） */
+    std::deque<UbsDeferredCtrl> *EnsureDeferredCtrl()
+    {
+        if (deferred_ctrl == nullptr) {
+            deferred_ctrl.reset(new (std::nothrow) std::deque<UbsDeferredCtrl>());
+        }
+        return deferred_ctrl.get();
+    }
+    bool PendingReadsEmpty() const
+    {
+        return pending_reads == nullptr || pending_reads->empty();
+    }
+    std::deque<UbsBigIoCtx *> *EnsurePendingReads()
+    {
+        if (pending_reads == nullptr) {
+            pending_reads.reset(new (std::nothrow) std::deque<UbsBigIoCtx *>());
+        }
+        return pending_reads.get();
+    }
 
     /* design §9 perf: fast-path counters for SweepExpiredForSocket. Track the
      * number of entries with non-zero deadline_ns. When both are 0, the poller
@@ -869,12 +901,12 @@ void DrainDeferredControls(UbsBigdataSocketState *state)
         UbsDeferredCtrl item{};
         {
             Locker lk(state->mutex);
-            if (state->deferred_ctrl.empty()) {
+            if (state->DeferredCtrlEmpty()) {
                 PROF_END(UBS_NATIVE_DRAIN_DEFERRED_CTRL, true);
                 return;
             }
-            item = state->deferred_ctrl.front();
-            state->deferred_ctrl.pop_front();
+            item = state->deferred_ctrl->front();
+            state->deferred_ctrl->pop_front();
         }
         umq_buf_t *bad = nullptr;
         umq_io_option_t opt = TxOption();
@@ -888,7 +920,7 @@ void DrainDeferredControls(UbsBigdataSocketState *state)
             auto sock = ArraySet<Socket>::GetInstance().GetItem(item.fd);
             if (sock.Get() != nullptr) {
                 auto umq_sk = RefStaticCast<UmqSocket>(sock);
-                auto *tx_ops = umq_sk->GetTx()->GetTxOps();
+                auto *tx_ops = umq_sk->GetTxOps();
                 if (tx_ops != nullptr) {
                     tx_ops->tx_queue_avail_num_.fetch_sub(1, std::memory_order_acq_rel);
                 }
@@ -910,7 +942,7 @@ void DrainDeferredControls(UbsBigdataSocketState *state)
              * transient and resolves as jettys are released by TX completions
              * (UmqTpWaitQueue::WakeUp). */
             Locker lk(state->mutex);
-            state->deferred_ctrl.push_front(std::move(item));
+            state->deferred_ctrl->push_front(std::move(item));
             UBS_DATAPATH_LOG("[datapath] deferred ctrl still paused (big), fd: %d, ret: %d\n", item.fd, ret);
             PROF_END(UBS_NATIVE_DRAIN_DEFERRED_CTRL, true);
             return;
@@ -975,7 +1007,7 @@ void SendSimpleCtrl(UbsBigdataSocketState *state, int fd, uint64_t umqh, uint8_t
         }
         if (sock.Get() != nullptr) {
             auto umq_sk = RefStaticCast<UmqSocket>(sock);
-            auto *tx_ops = umq_sk->GetTx()->GetTxOps();
+            auto *tx_ops = umq_sk->GetTxOps();
             if (tx_ops != nullptr) {
                 tx_ops->tx_queue_avail_num_.fetch_sub(1, std::memory_order_acq_rel);
             }
@@ -992,15 +1024,24 @@ void SendSimpleCtrl(UbsBigdataSocketState *state, int fd, uint64_t umqh, uint8_t
          ret == -UMQ_ERR_EMLINK) &&
         state != nullptr) {
         Locker lk(state->mutex);
-        if (state->deferred_ctrl.size() >= UBS_BIG_DEFERRED_CTRL_MAX) {
+        std::deque<UbsDeferredCtrl> *dq = state->EnsureDeferredCtrl();
+        if (dq == nullptr) {
+            /* 惰性 deque 分配失败：无处可延迟，按打满同路丢弃本包，靠 RPC 超时兜底 */
+            UBS_DATAPATH_LOG("[datapath] ctrl deferred queue alloc failed, drop (big), fd: %d, seq: %llu, type: %u\n",
+                             fd, static_cast<unsigned long long>(seq), ctrl_type);
+            FreeQbufChain(ctrl);
+            PROF_END(UBS_NATIVE_SEND_SIMPLE_CTRL, true);
+            return;
+        }
+        if (dq->size() >= UBS_BIG_DEFERRED_CTRL_MAX) {
             /* Bounded queue full: drop the oldest, rely on RPC timeout. */
             UBS_DATAPATH_LOG("[datapath] ctrl deferred queue full, drop oldest (big), fd: %d, seq: %llu, type: %u\n",
                              fd, static_cast<unsigned long long>(seq), ctrl_type);
-            UbsDeferredCtrl &oldest = state->deferred_ctrl.front();
+            UbsDeferredCtrl &oldest = dq->front();
             FreeQbufChain(oldest.qbuf);
-            state->deferred_ctrl.pop_front();
+            dq->pop_front();
         }
-        state->deferred_ctrl.push_back(UbsDeferredCtrl{fd, umqh, ctrl});
+        dq->push_back(UbsDeferredCtrl{fd, umqh, ctrl});
         UBS_DATAPATH_LOG("[datapath] ctrl SEND deferred (big), fd: %d, seq: %llu, type: %u, ret: %d\n", fd,
                          static_cast<unsigned long long>(seq), ctrl_type, ret);
         PROF_END(UBS_NATIVE_SEND_SIMPLE_CTRL, true);
@@ -1612,7 +1653,7 @@ void DoReadOffer(const SocketPtr &sock, uint64_t umqh, umq_buf_t *qbuf)
          * status:12 (SQ full) stalls. */
         auto *umq_sock = RefConvert<Socket, UmqSocket>(sock).Get();
         if (umq_sock != nullptr) {
-            auto *tx_ops = umq_sock->GetTx()->GetTxOps();
+            auto *tx_ops = umq_sock->GetTxOps();
             if (tx_ops != nullptr) {
                 tx_ops->tx_queue_avail_num_.fetch_sub(static_cast<uint16_t>(read_wr_count), std::memory_order_acq_rel);
             }
@@ -1646,8 +1687,9 @@ void DoReadOffer(const SocketPtr &sock, uint64_t umqh, umq_buf_t *qbuf)
             bool enqueued = false;
             {
                 Locker lk(state->mutex);
-                if (state->pending_reads.size() < UBS_BIG_PENDING_READ_MAX) {
-                    state->pending_reads.push_back(ctx);
+                std::deque<UbsBigIoCtx *> *pr = state->EnsurePendingReads();
+                if (pr != nullptr && pr->size() < UBS_BIG_PENDING_READ_MAX) {
+                    pr->push_back(ctx);
                     enqueued = true;
                 }
             }
@@ -1709,13 +1751,13 @@ void RetryPendingReads(UbsBigdataSocketState *state, uint64_t umqh, UmqSocket *u
         UbsBigIoCtx *ctx = nullptr;
         {
             Locker lk(state->mutex);
-            if (state->pending_reads.empty() ||
+            if (state->PendingReadsEmpty() ||
                 state->destroying.load(std::memory_order_acquire)) {
                 PROF_END(UBS_NATIVE_RETRY_PENDING_READS, true);
                 return;
             }
-            ctx = state->pending_reads.front();
-            state->pending_reads.pop_front();
+            ctx = state->pending_reads->front();
+            state->pending_reads->pop_front();
         }
         umq_buf_t *head = ctx->wr_slots[0].pending;
         umq_buf_t *bad = nullptr;
@@ -1726,7 +1768,7 @@ void RetryPendingReads(UbsBigdataSocketState *state, uint64_t umqh, UmqSocket *u
             /* Match the fetch_sub done in DoReadOffer so tx_queue_avail_num_
              * stays balanced with HandleTxCompletion's fetch_add. */
             if (umq_sock != nullptr) {
-                auto *tx_ops = umq_sock->GetTx()->GetTxOps();
+                auto *tx_ops = umq_sock->GetTxOps();
                 if (tx_ops != nullptr) {
                     tx_ops->tx_queue_avail_num_.fetch_sub(static_cast<uint16_t>(read_wr_count),
                                                           std::memory_order_acq_rel);
@@ -1749,7 +1791,7 @@ void RetryPendingReads(UbsBigdataSocketState *state, uint64_t umqh, UmqSocket *u
             nothing_submitted) {
             /* Still paused: put it back at the head and stop this retry round. */
             Locker lk(state->mutex);
-            state->pending_reads.push_front(ctx);
+            state->pending_reads->push_front(ctx);
             UBS_DATAPATH_LOG("[datapath] pending READ still paused (big), fd: %d, seq: %llu, ret: %d\n", ctx->fd,
                              static_cast<unsigned long long>(ctx->seq), ret);
             PROF_END(UBS_NATIVE_RETRY_PENDING_READS, true);
@@ -1773,11 +1815,11 @@ void RetryPendingReads(UbsBigdataSocketState *state, uint64_t umqh, UmqSocket *u
             UbsBigIoCtx *next_ctx = nullptr;
             {
                 Locker lk(state->mutex);
-                if (state->pending_reads.empty()) {
+                if (state->PendingReadsEmpty()) {
                     break;
                 }
-                next_ctx = state->pending_reads.front();
-                state->pending_reads.pop_front();
+                next_ctx = state->pending_reads->front();
+                state->pending_reads->pop_front();
             }
             next_ctx->next_post = next_ctx->wr_slots.size();
             FinishPosting(next_ctx, true);
@@ -2019,31 +2061,39 @@ namespace umq {
 
 UbsBigdataSocketState *UmqSocket::GetOrCreateBigdataState()
 {
-    UbsBigdataSocketState *state = bigdata_state_.load(std::memory_order_acquire);
+    SocketExt *ext = EnsureExt();
+    if (ext == nullptr) {
+        return nullptr;
+    }
+    void *state = ext->bigdata.load(std::memory_order_acquire);
     if (state != nullptr) {
-        return state;
+        return static_cast<UbsBigdataSocketState *>(state);
     }
     auto *candidate = new (std::nothrow) UbsBigdataSocketState;
     if (candidate == nullptr) {
         return nullptr;
     }
-    if (!bigdata_state_.compare_exchange_strong(state, candidate, std::memory_order_release,
-                                                std::memory_order_acquire)) {
+    if (!ext->bigdata.compare_exchange_strong(state, candidate, std::memory_order_release,
+                                              std::memory_order_acquire)) {
         delete candidate;
-    } else {
-        state = candidate;
+        return static_cast<UbsBigdataSocketState *>(state);
     }
-    return state;
+    return candidate;
 }
 
 UbsBigdataSocketState *UmqSocket::GetBigdataState() const noexcept
 {
-    return bigdata_state_.load(std::memory_order_acquire);
+    SocketExt *ext = ExtOrNull();
+    return ext != nullptr ? static_cast<UbsBigdataSocketState *>(ext->bigdata.load(std::memory_order_acquire))
+                          : nullptr;
 }
 
 UbsBigdataSocketState *UmqSocket::ReleaseBigdataState() noexcept
 {
-    return bigdata_state_.exchange(nullptr, std::memory_order_acq_rel);
+    SocketExt *ext = ExtOrNull();
+    return ext != nullptr
+               ? static_cast<UbsBigdataSocketState *>(ext->bigdata.exchange(nullptr, std::memory_order_acq_rel))
+               : nullptr;
 }
 
 } // namespace umq
@@ -2084,17 +2134,17 @@ bool UbsBigdata::TrySenderPost(int fd, const ubs_data_list_t *data_list, ssize_t
         UBS_VLOG_ERR("TrySenderPost not a umq socket, fd: %d, data_list: %u, out: %p\n", fd, data_list, out);
         return false; /* not a umq socket: let the caller fall back */
     }
-    UbsBigdataSocketState *state = umq_sock->GetOrCreateBigdataState();
-    if (state == nullptr) {
-        errno = ENOMEM;
-        *out = -1;
-        PROF_END(UBS_NATIVE_TRY_SENDER_POST, false);
-        UBS_VLOG_ERR("TrySenderPost bigdata state is null, fd: %d, data_list: %u, out: %p\n", fd, data_list, out);
-        return false;
-    }
+    /* 惰性获取 bigdata state：全小包批次（常规 RPC 的绝对主流）根本不需要它——
+     * state 只服务大段（READ_OFFER 的 pin/回滚簿记）与 ctrl 回压。此前无条件
+     * GetOrCreateBigdataState 让每条发过包的链路都付 ~0.26KB 的 state 对象
+     * （外加其构造的 LockRegistry 锁），profiler 上即 GetOrCreateBigdataState
+     * 帧。现在仅在批次遇到首个大段时创建；已存在的 state（此前用过单边）照常
+     * 取用并全程持引用。 */
+    UbsBigdataSocketState *state = umq_sock->GetBigdataState();
     /* Keep the state alive across the whole send: the socket may be closed
      * concurrently (CleanupSocketState drops the owner ref). */
     BigdataStateRef state_ref(state);
+    std::unique_ptr<BigdataStateRef> lazy_state_ref;
     const uint64_t umqh = umq_sock->UmqHandle();
 
     /* design §4.2: compute effective RPC timeout = local!=0 ? local : peer.
@@ -2138,6 +2188,19 @@ bool UbsBigdata::TrySenderPost(int fd, const ubs_data_list_t *data_list, ssize_t
 
     const uint32_t small_max = proto::small_data_payload_max(); /* 4064: full SMALL_DATA region is payload */
     SenderPostCtx ctx;
+    auto ensure_state = [&]() -> UbsBigdataSocketState * {
+        if (state == nullptr) {
+            state = umq_sock->GetOrCreateBigdataState();
+            if (state != nullptr) {
+                lazy_state_ref.reset(new (std::nothrow) BigdataStateRef(state));
+                if (lazy_state_ref == nullptr) {
+                    state = nullptr; /* 无法持引用则视为获取失败 */
+                }
+            }
+            ctx.state = state;
+        }
+        return state;
+    };
     ctx.fd = fd;
     ctx.umqh = umqh;
     ctx.umq_sock = umq_sock;
@@ -2149,6 +2212,14 @@ bool UbsBigdata::TrySenderPost(int fd, const ubs_data_list_t *data_list, ssize_t
     while (i < data_list->nsegs) {
         const ubs_segment_t &s = data_list->segments[i];
         if (s.len > small_max) {
+            if (ensure_state() == nullptr) {
+                /* 大段需要 state（pin/回滚簿记）；分配失败按资源不足终止本批，
+                 * 语义与旧实现的入口 ENOMEM 一致，只是收敛到真正需要的批次 */
+                errno = ENOMEM;
+                ctx.had_error = true;
+                UBS_VLOG_ERR("TrySenderPost bigdata state alloc failed, fd: %d\n", fd);
+                break;
+            }
             HandleLargeSegment(ctx, s, i);
             ++i;
         } else {
@@ -2204,7 +2275,8 @@ bool UbsBigdata::TrySenderPost(int fd, const ubs_data_list_t *data_list, ssize_t
         for (auto &m : ctx.batch) {
             FreeQbufChain(m.buf);
             umq_sock->FetchSubSeqNum(static_cast<uint32_t>(m.sn_count));
-            if (m.seq != 0) {
+            if (state != nullptr && m.seq != 0) {
+                /* seq != 0 蕴含大段已走过 ensure_state；判空纯防御 */
                 ReleasePinned(state, m.seq);
             }
         }
@@ -2303,7 +2375,7 @@ bool UbsBigdata::TrySenderPost(int fd, const ubs_data_list_t *data_list, ssize_t
         ctx.batch[i].buf->qbuf_next = nullptr;
         FreeQbufChain(ctx.batch[i].buf);
         umq_sock->FetchSubSeqNum(static_cast<uint32_t>(ctx.batch[i].sn_count));
-        if (ctx.batch[i].seq != 0) {
+        if (state != nullptr && ctx.batch[i].seq != 0) {
             ReleasePinned(state, ctx.batch[i].seq);
         }
     }
@@ -2338,7 +2410,7 @@ bool UbsBigdata::TrySenderPost(int fd, const ubs_data_list_t *data_list, ssize_t
      * UBS_TX_DEPTH, causing TxSweepOnce to skip ForceDrainTx (avail ==
      * UBS_TX_DEPTH) and READ completion CQEs to never be drained. */
     if (accepted_bufs > 0) {
-        auto *tx_ops = umq_sock->GetTx()->GetTxOps();
+        auto *tx_ops = umq_sock->GetTxOps();
         if (tx_ops != nullptr) {
             tx_ops->tx_queue_avail_num_.fetch_sub(static_cast<uint16_t>(accepted_bufs), std::memory_order_acq_rel);
         }
@@ -2633,7 +2705,7 @@ bool UbsBigdata::HandleTxCompletion(const SocketPtr &sock, umq_buf_t *qbuf, uint
             bool need_retry = false;
             {
                 Locker lk(state->mutex);
-                need_retry = !state->pending_reads.empty() || !state->deferred_ctrl.empty();
+                need_retry = !state->PendingReadsEmpty() || !state->DeferredCtrlEmpty();
             }
             if (need_retry) {
                 DrainDeferredControls(state);
@@ -2685,7 +2757,7 @@ void UbsBigdata::RetryPendingReadsForSocket(const SocketPtr &sock)
     bool need_retry = false;
     {
         Locker lk(state->mutex);
-        need_retry = !state->pending_reads.empty();
+        need_retry = !state->PendingReadsEmpty();
     }
     if (!need_retry) {
         PROF_END(UBS_NATIVE_RETRY_READS_FOR_SOCK, true);
@@ -2713,14 +2785,16 @@ static void SweepExpiredCtxs(UbsBigdataSocketState *state)
             return;
         }
         /* pending_reads: WRs never posted → safe to free bufs and delete ctx */
-        for (auto it = state->pending_reads.begin(); it != state->pending_reads.end();) {
-            UbsBigIoCtx *ctx = *it;
-            if (ctx->deadline_ns != 0 && now_ns >= ctx->deadline_ns) {
-                it = state->pending_reads.erase(it);
-                to_delete.push_back(ctx);
-                g_rx_ctx_timeout_count.fetch_add(1, std::memory_order_relaxed);
-            } else {
-                ++it;
+        if (state->pending_reads != nullptr) {
+            for (auto it = state->pending_reads->begin(); it != state->pending_reads->end();) {
+                UbsBigIoCtx *ctx = *it;
+                if (ctx->deadline_ns != 0 && now_ns >= ctx->deadline_ns) {
+                    it = state->pending_reads->erase(it);
+                    to_delete.push_back(ctx);
+                    g_rx_ctx_timeout_count.fetch_add(1, std::memory_order_relaxed);
+                } else {
+                    ++it;
+                }
             }
         }
         /* active_io: WRs in flight → mark failed, let FinalizeIo clean up.
@@ -2767,7 +2841,7 @@ bool UbsBigdata::NeedsPollerAttention(const SocketPtr &sock)
         return true;
     }
     Locker lk(state->mutex);
-    return !state->pending_reads.empty();
+    return !state->PendingReadsEmpty();
 }
 
 void UbsBigdata::SweepExpiredForSocket(const SocketPtr &sock)
@@ -2832,8 +2906,12 @@ void UbsBigdata::CleanupSocketState(UmqSocket *sock)
     {
         Locker lk(state->mutex);
         pinned.swap(state->pinned);
-        deferred.swap(state->deferred_ctrl);
-        pending.swap(state->pending_reads);
+        if (state->deferred_ctrl != nullptr) {
+            deferred.swap(*state->deferred_ctrl);
+        }
+        if (state->pending_reads != nullptr) {
+            pending.swap(*state->pending_reads);
+        }
         active.swap(state->active_io);
     }
     for (auto &kv : pinned) {

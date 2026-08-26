@@ -70,8 +70,8 @@ bool UmqSocket::RetireStep() noexcept
     }
     /* 防御：ops 仅在握手成功（GenerateSocketCommOps）后接线；虽然 bind 成功蕴含 ops 已接线，
      * 但 retire 路径运行在独立线程、面对所有历史状态的 socket，这里不依赖该不变量。 */
-    DataTxOps *tx_ops = tx_.GetTxOps();
-    DataRxOps *rx_ops = rx_.GetRxOps();
+    DataTxOps *tx_ops = GetTxOps();
+    DataRxOps *rx_ops = GetRxOps();
     if (tx_ops == nullptr || rx_ops == nullptr) {
         retiring_.store(true, std::memory_order_release);
         retire_drained_ = true; /* 无数据面，无在途 WR；析构走 destroy 即可 */
@@ -141,11 +141,11 @@ Result UmqSocket::CreateLocalUmq(const umq_eid_t *conn_eid, umq_used_ports_t &us
         UBS_VLOG_ERR("Create umq on a created umq.\n");
         return UBS_ERROR;
     }
-    topo_type_ = topo_type;
+    topo_type_ = static_cast<uint8_t>(topo_type);
 
     umq_create_option_t queue_cfg;
     memset(&queue_cfg, 0, sizeof(queue_cfg));
-    UmqConnHelper::NewBaseUmqCreateOptions(queue_cfg, trans_mode_);
+    UmqConnHelper::NewBaseUmqCreateOptions(queue_cfg, GetTransMode());
 
     // 共享 JFR、AE 事件依赖 umq_ctx.
     queue_cfg.umq_ctx = raw_socket_;
@@ -269,21 +269,54 @@ Result UmqSocket::CreateLocalUmq(const umq_eid_t *conn_eid, umq_used_ports_t &us
     }
 
     // 保存 used_ports, 之后的遇到异常 CQE 时可以确定这些 port 都不可用（光组网）
-    auto *ports = new (std::nothrow) umq_port_id_t[used_ports.num];
-    if (ports == nullptr) {
-        UBS_VLOG_ERR("Failed to init used_ports for fd: %d\n", raw_socket_);
-        return UBS_ERROR;
+    // num==0（非光组网常态）不再分配任何东西——原实现此处会做一次 0 长度堆分配
+    if (used_ports.num > 0) {
+        UmqSocketCold *cold = GetOrCreateCold();
+        if (cold == nullptr) {
+            UBS_VLOG_ERR("Failed to init used_ports for fd: %d\n", raw_socket_);
+            return UBS_ERROR;
+        }
+        auto *ports = new (std::nothrow) umq_port_id_t[used_ports.num];
+        if (ports == nullptr) {
+            UBS_VLOG_ERR("Failed to init used_ports for fd: %d\n", raw_socket_);
+            return UBS_ERROR;
+        }
+        std::copy_n(used_ports.port, used_ports.num, ports);
+        cold->used_ports.reset(ports);
+        cold->used_ports_num = used_ports.num;
     }
-
-    std::copy_n(used_ports.port, used_ports.num, ports);
-    used_ports_.reset(ports);
-    used_ports_num_ = used_ports.num;
     return UBS_OK;
 }
 
 std::tuple<const umq_port_id_t *, std::size_t> UmqSocket::GetUsedPorts() const
 {
-    return {used_ports_.get(), used_ports_num_};
+    const UmqSocketCold *cold = GetCold();
+    if (cold == nullptr) {
+        return {nullptr, 0};
+    }
+    return {cold->used_ports.get(), cold->used_ports_num};
+}
+
+UmqSocketCold *UmqSocket::GetOrCreateCold() noexcept
+{
+    SocketExt *ext = EnsureExt();
+    if (ext == nullptr) {
+        return nullptr;
+    }
+    void *cold = ext->cold.load(std::memory_order_acquire);
+    if (cold != nullptr) {
+        return static_cast<UmqSocketCold *>(cold);
+    }
+    auto *candidate = new (std::nothrow) UmqSocketCold;
+    if (candidate == nullptr) {
+        return nullptr;
+    }
+    /* CAS 安装，败者回收自己的副本。不用 std::call_once（#10 结案）。 */
+    if (!ext->cold.compare_exchange_strong(cold, candidate, std::memory_order_release, std::memory_order_acquire)) {
+        delete candidate;
+        return static_cast<UmqSocketCold *>(cold);
+    }
+    return candidate;
 }
 
 uint64_t UmqSocket::CreateSubUmq(umq_create_option_t *cfg, umq_eid_t *local_eid)
@@ -374,7 +407,7 @@ Result UmqSocket::UpdateRxQueueAvailNum()
     }
     PROF_END(UMQ_STATE_GET, true);
 
-    rx_.GetRxOps()->rx_queue_avail_num_ = GlobalSetting::UBS_RX_DEPTH;
+    GetRxOps()->rx_queue_avail_num_ = GlobalSetting::UBS_RX_DEPTH;
     return 0;
 }
 
@@ -388,16 +421,16 @@ void UmqSocket::UnbindAndFlushRemoteUmq(Socket *sock, uint32_t flush_timeout_ms)
     // destroying 标志，防止 RetryPendingReads 在 unbind 后对已释放的 handle 调用 umq_post。
     UbsBigdata::CleanupSocketState(static_cast<UmqSocket *>(sock));
 
-    if (tx_.GetTxOps()->ack_event_num_ > 0) {
+    if (GetTxOps()->ack_event_num_ > 0) {
         umq_interrupt_option_t option = {UMQ_INTERRUPT_FLAG_IO_DIRECTION, UMQ_IO_TX, UMQ_FD_IO};
-        UmqApi::umq_ack_interrupt(umq_handle_, tx_.GetTxOps()->ack_event_num_, &option);
-        tx_.GetTxOps()->ack_event_num_ = 0;
+        UmqApi::umq_ack_interrupt(umq_handle_, GetTxOps()->ack_event_num_, &option);
+        GetTxOps()->ack_event_num_ = 0;
     }
 
-    if (rx_.GetRxOps()->ack_event_num_ > 0) {
+    if (GetRxOps()->ack_event_num_ > 0) {
         umq_interrupt_option_t option = {UMQ_INTERRUPT_FLAG_IO_DIRECTION, UMQ_IO_RX, UMQ_FD_IO};
-        UmqApi::umq_ack_interrupt(umq_handle_, rx_.GetRxOps()->ack_event_num_, &option);
-        rx_.GetRxOps()->ack_event_num_ = 0;
+        UmqApi::umq_ack_interrupt(umq_handle_, GetRxOps()->ack_event_num_, &option);
+        GetRxOps()->ack_event_num_ = 0;
     }
 
     // 先从 TX poller 注销 FC TX 事件（标记 umq_handle 无效），防止 in-flight poll 与 umq_destroy 并发
@@ -411,9 +444,9 @@ void UmqSocket::UnbindAndFlushRemoteUmq(Socket *sock, uint32_t flush_timeout_ms)
                      static_cast<unsigned long long>(umq_handle_), ret);
     }
     umq_is_bind_remote_ = false;
-    tx_.GetTxOps()->FlushTx(sock, flush_timeout_ms);
+    GetTxOps()->FlushTx(sock, flush_timeout_ms);
 
-    GlobalSetting::UBS_ENABLE_SHARE_JFR ? FlushRxQueue() : rx_.GetRxOps()->FlushRx(sock, flush_timeout_ms);
+    GlobalSetting::UBS_ENABLE_SHARE_JFR ? FlushRxQueue() : GetRxOps()->FlushRx(sock, flush_timeout_ms);
 }
 
 void UmqSocket::DestroyLocalUmq()
@@ -548,49 +581,64 @@ int UmqSocket::GetTxFd()
 
 void UmqSocket::OnRnrEnter() noexcept
 {
-    rnr_enter_cnt_.fetch_add(1, std::memory_order_relaxed);
-    rnr_block_start_ns_.store(ubsocket_get_timeNs(), std::memory_order_relaxed);
+    /* 首次进入反压时惰性创建冷侧构；分配失败则本轮统计丢弃（反压功能本身不受影响，
+     * rnr_blocked_ 仍在热侧），下次进入重试。 */
+    UmqSocketCold *cold = GetOrCreateCold();
+    if (cold == nullptr) {
+        return;
+    }
+    cold->rnr_enter_cnt.fetch_add(1, std::memory_order_relaxed);
+    cold->rnr_block_start_ns.store(ubsocket_get_timeNs(), std::memory_order_relaxed);
 }
 
 void UmqSocket::OnRnrRecover() noexcept
 {
-    rnr_recover_cnt_.fetch_add(1, std::memory_order_relaxed);
-    const uint64_t start_ns = rnr_block_start_ns_.load(std::memory_order_relaxed);
+    UmqSocketCold *cold = GetCold();
+    if (cold == nullptr) {
+        /* OnRnrEnter 分配失败的对偶路径：无起点时间戳，无统计可记 */
+        return;
+    }
+    cold->rnr_recover_cnt.fetch_add(1, std::memory_order_relaxed);
+    const uint64_t start_ns = cold->rnr_block_start_ns.load(std::memory_order_relaxed);
     if (start_ns == 0) {
         return;
     }
     const uint64_t now_ns = ubsocket_get_timeNs();
     const uint64_t latency_us = (now_ns > start_ns) ? (now_ns - start_ns) / 1000 : 0;
 
-    rnr_latency_sum_us_.fetch_add(latency_us, std::memory_order_relaxed);
-    uint64_t min_us = rnr_latency_min_us_.load(std::memory_order_relaxed);
+    cold->rnr_latency_sum_us.fetch_add(latency_us, std::memory_order_relaxed);
+    uint64_t min_us = cold->rnr_latency_min_us.load(std::memory_order_relaxed);
     while ((min_us == 0 || latency_us < min_us) &&
-           !rnr_latency_min_us_.compare_exchange_weak(min_us, latency_us, std::memory_order_relaxed)) {}
-    uint64_t max_us = rnr_latency_max_us_.load(std::memory_order_relaxed);
+           !cold->rnr_latency_min_us.compare_exchange_weak(min_us, latency_us, std::memory_order_relaxed)) {}
+    uint64_t max_us = cold->rnr_latency_max_us.load(std::memory_order_relaxed);
     while (latency_us > max_us &&
-           !rnr_latency_max_us_.compare_exchange_weak(max_us, latency_us, std::memory_order_relaxed)) {}
-    const uint64_t sample_cnt = rnr_latency_cnt_.fetch_add(1, std::memory_order_relaxed) + 1;
+           !cold->rnr_latency_max_us.compare_exchange_weak(max_us, latency_us, std::memory_order_relaxed)) {}
+    const uint64_t sample_cnt = cold->rnr_latency_cnt.fetch_add(1, std::memory_order_relaxed) + 1;
     if (sample_cnt >= UMQ_RNR_LATENCY_PRINT_CNT) {
-        const uint64_t sum_us = rnr_latency_sum_us_.load(std::memory_order_relaxed);
+        const uint64_t sum_us = cold->rnr_latency_sum_us.load(std::memory_order_relaxed);
         UBS_VLOG_WARN("RNR latency stats, socket fd: %d, enter: %llu, recover: %llu, timeout: %llu, "
                       "samples: %llu, avg_us: %llu, min_us: %llu, max_us: %llu\n",
-                      raw_socket_, static_cast<unsigned long long>(rnr_enter_cnt_.load(std::memory_order_relaxed)),
-                      static_cast<unsigned long long>(rnr_recover_cnt_.load(std::memory_order_relaxed)),
-                      static_cast<unsigned long long>(rnr_timeout_cnt_.load(std::memory_order_relaxed)),
+                      raw_socket_, static_cast<unsigned long long>(cold->rnr_enter_cnt.load(std::memory_order_relaxed)),
+                      static_cast<unsigned long long>(cold->rnr_recover_cnt.load(std::memory_order_relaxed)),
+                      static_cast<unsigned long long>(cold->rnr_timeout_cnt.load(std::memory_order_relaxed)),
                       static_cast<unsigned long long>(sample_cnt), static_cast<unsigned long long>(sum_us / sample_cnt),
-                      static_cast<unsigned long long>(rnr_latency_min_us_.load(std::memory_order_relaxed)),
-                      static_cast<unsigned long long>(rnr_latency_max_us_.load(std::memory_order_relaxed)));
-        rnr_latency_sum_us_.store(0, std::memory_order_relaxed);
-        rnr_latency_cnt_.store(0, std::memory_order_relaxed);
-        rnr_latency_min_us_.store(0, std::memory_order_relaxed);
-        rnr_latency_max_us_.store(0, std::memory_order_relaxed);
-        rnr_block_start_ns_.store(0, std::memory_order_relaxed);
+                      static_cast<unsigned long long>(cold->rnr_latency_min_us.load(std::memory_order_relaxed)),
+                      static_cast<unsigned long long>(cold->rnr_latency_max_us.load(std::memory_order_relaxed)));
+        cold->rnr_latency_sum_us.store(0, std::memory_order_relaxed);
+        cold->rnr_latency_cnt.store(0, std::memory_order_relaxed);
+        cold->rnr_latency_min_us.store(0, std::memory_order_relaxed);
+        cold->rnr_latency_max_us.store(0, std::memory_order_relaxed);
+        cold->rnr_block_start_ns.store(0, std::memory_order_relaxed);
     }
 }
 
 void UmqSocket::OnRnrTimeout() noexcept
 {
-    rnr_timeout_cnt_.fetch_add(1, std::memory_order_relaxed);
+    UmqSocketCold *cold = GetCold();
+    if (cold == nullptr) {
+        return;
+    }
+    cold->rnr_timeout_cnt.fetch_add(1, std::memory_order_relaxed);
 }
 
 bool UmqSocket::IsRnrBlockFatal() const noexcept
@@ -602,9 +650,14 @@ bool UmqSocket::IsRnrBlockFatal() const noexcept
     if (timeout_ms == 0) {
         return false;
     }
-    /* 时间戳 rnr_block_start_ns_ 仅在 first_entry 由 OnRnrEnter 设置，反复通知
-     * 不刷新——保证持续反压期间 elapsed 只增不减，最终触发超时。 */
-    const uint64_t start_ns = rnr_block_start_ns_.load(std::memory_order_relaxed);
+    /* 时间戳 rnr_block_start_ns 仅在 first_entry 由 OnRnrEnter 设置，反复通知
+     * 不刷新——保证持续反压期间 elapsed 只增不减，最终触发超时。
+     * 冷侧构缺失（OnRnrEnter 分配失败）等价于无起点时间戳：不判超时。 */
+    const UmqSocketCold *cold = GetCold();
+    if (cold == nullptr) {
+        return false;
+    }
+    const uint64_t start_ns = cold->rnr_block_start_ns.load(std::memory_order_relaxed);
     if (start_ns == 0) {
         return false;
     }
@@ -626,6 +679,31 @@ bool UmqSocket::TryRnrBlockFatal() noexcept
     return true;
 }
 
+u_mutex_t *UmqSocket::RxEnqueueLockFor(int fd) noexcept
+{
+    /* Created on first use (LockRegistry ops may be registered by the host
+     * after static init), published once; the table lives for the process. */
+    static std::atomic<u_mutex_t **> table{nullptr};
+    u_mutex_t **t = table.load(std::memory_order_acquire);
+    if (UNLIKELY(t == nullptr)) {
+        auto *fresh = new u_mutex_t *[RX_ENQ_LOCK_STRIPES];
+        for (uint32_t i = 0; i < RX_ENQ_LOCK_STRIPES; ++i) {
+            fresh[i] = LockRegistry::LOCK_OPS.create(LT_EXCLUSIVE);
+        }
+        u_mutex_t **expected = nullptr;
+        if (table.compare_exchange_strong(expected, fresh, std::memory_order_acq_rel)) {
+            t = fresh;
+        } else {
+            for (uint32_t i = 0; i < RX_ENQ_LOCK_STRIPES; ++i) {
+                LockRegistry::LOCK_OPS.destroy(fresh[i]);
+            }
+            delete[] fresh;
+            t = expected;
+        }
+    }
+    return t[static_cast<uint32_t>(fd) % RX_ENQ_LOCK_STRIPES];
+}
+
 int UmqSocket::AddQbuf(umq_buf_t *qbuf)
 {
     if (rxQueue == nullptr) {
@@ -645,8 +723,8 @@ int UmqSocket::AddQbuf(umq_buf_t *qbuf)
      * off, AddQbuf has no callers (bigdata's receiver entry lives in the
      * share-JFR runner), so a null lock means single-producer by contract. */
     UmqBufferReceiveQueue::OpResult enqueue_ret;
-    if (rx_enqueue_mutex_ != nullptr) {
-        Locker lk(rx_enqueue_mutex_);
+    if (GlobalSetting::UBS_ENABLE_SHARE_JFR) {
+        Locker lk(RxEnqueueLockFor(raw_socket_));
         enqueue_ret = rxQueue->Enqueue(qbuf);
     } else {
         enqueue_ret = rxQueue->Enqueue(qbuf);
@@ -723,13 +801,14 @@ Result UmqSocket::CheckDevAdd(const umq_eid_t &conn_eid)
 
 void UmqSocket::OutputStats(std::ostringstream &oss)
 {
-    stats_mgr_.OutputStats(raw_socket_, oss);
+    if (GetStatsMgr() != nullptr) {
+        GetStatsMgr()->OutputStats(raw_socket_, oss);
+    }
 }
 
 void UmqSocket::GetSocketFlowControlData(Statistics::CLIFlowControlData *data)
 {
-    auto duration = std::chrono::duration_cast<std::chrono::seconds>(conn_info_.create_time.time_since_epoch());
-    data->createTime = static_cast<uint64_t>(duration.count());
+    data->createTime = CreateTimeSec();
 
     if (umq_stats_flow_control_get(umq_handle_, &(data->umqFlowControlStat)) != 0) {
         UBS_VLOG_WARN("Failed to get umq flow control info\n");
@@ -738,8 +817,7 @@ void UmqSocket::GetSocketFlowControlData(Statistics::CLIFlowControlData *data)
 
 void UmqSocket::GetSocketQbufPoolData(Statistics::CLIQbufPoolData *data)
 {
-    auto duration = std::chrono::duration_cast<std::chrono::seconds>(conn_info_.create_time.time_since_epoch());
-    data->createTime = static_cast<uint64_t>(duration.count());
+    data->createTime = CreateTimeSec();
 
     if (umq_stats_qbuf_pool_get(umq_handle_, &(data->umqQbufPoolStat)) != 0) {
         UBS_VLOG_WARN("Failed to get umq qbuf pool info\n");
@@ -748,8 +826,7 @@ void UmqSocket::GetSocketQbufPoolData(Statistics::CLIQbufPoolData *data)
 
 void UmqSocket::GetSocketUmqInfoData(Statistics::CLIUmqInfoData *data)
 {
-    auto duration = std::chrono::duration_cast<std::chrono::seconds>(conn_info_.create_time.time_since_epoch());
-    data->createTime = static_cast<uint64_t>(duration.count());
+    data->createTime = CreateTimeSec();
 
     if (umq_info_get(umq_handle_, &(data->umqInfo)) != 0) {
         UBS_VLOG_WARN("Failed to get umq info\n");
@@ -758,8 +835,7 @@ void UmqSocket::GetSocketUmqInfoData(Statistics::CLIUmqInfoData *data)
 
 void UmqSocket::GetSocketIoPacketData(Statistics::CLIIoPacketData *data)
 {
-    auto duration = std::chrono::duration_cast<std::chrono::seconds>(conn_info_.create_time.time_since_epoch());
-    data->createTime = static_cast<uint64_t>(duration.count());
+    data->createTime = CreateTimeSec();
 
     if (umq_stats_io_get(umq_handle_, &(data->umqPacketStat)) != 0) {
         UBS_VLOG_WARN("Failed to get umq io packet stats\n");
@@ -768,8 +844,7 @@ void UmqSocket::GetSocketIoPacketData(Statistics::CLIIoPacketData *data)
 
 void UmqSocket::GetSocketUmqPerfData(Statistics::CLIUmqPerfData *data)
 {
-    auto duration = std::chrono::duration_cast<std::chrono::seconds>(conn_info_.create_time.time_since_epoch());
-    data->createTime = static_cast<uint64_t>(duration.count());
+    data->createTime = CreateTimeSec();
 
     if (UmqApi::umq_stats_perf_get(&(data->umqPerfStat)) != 0) {
         UBS_VLOG_WARN("Failed to get umq perf stats\n");
@@ -800,22 +875,31 @@ void UmqSocket::GetSocketUmqPerfData(Statistics::CLIUmqPerfData *data)
 
 void UmqSocket::GetSocketCLIData(Statistics::CLISocketData *data)
 {
-    stats_mgr_.GetSocketCLIData(data);
+    if (GetStatsMgr() != nullptr) {
+        GetStatsMgr()->GetSocketCLIData(data);
+    }
 
     const bool use_bonding_eid = GlobalSetting::LINK_SELECTION_POLICY == LinkSelectionPolicy::BONDING_BACKUP;
 
-    /* 身份信息统一读取 socket 本体（conn_info_ + eids_ 快照），
+    /* 身份信息统一读取 socket 本体（conn_info_ + PeerEidTable 共享快照），
      * 不再区分角色回查协商 ops——ops 已随建链完成释放 */
-    auto duration = std::chrono::duration_cast<std::chrono::seconds>(conn_info_.create_time.time_since_epoch());
-    data->createTime = static_cast<uint64_t>(duration.count());
+    data->createTime = CreateTimeSec();
 
-    strcpy(data->remoteIp, conn_info_.peer_ip);
-    if (use_bonding_eid) {
-        memcpy(data->localEid, eids_.bonding_eid.raw, UMQ_EID_SIZE);
-        memcpy(data->remoteEid, eids_.peer_bonding_eid.raw, UMQ_EID_SIZE);
+    PeerIpStr(data->remoteIp, sizeof(data->remoteIp));
+    const SocketExt *cli_ext = ExtOrNull();
+    const PeerEidTable::Entry *eids =
+        cli_ext != nullptr ? static_cast<PeerEidTable::Entry *>(cli_ext->eids_entry.load(std::memory_order_acquire))
+                           : nullptr;
+    if (eids == nullptr) {
+        /* 建链未完成或条目分配失败：与旧实现零初始化快照的显示一致 */
+        memset(data->localEid, 0, UMQ_EID_SIZE);
+        memset(data->remoteEid, 0, UMQ_EID_SIZE);
+    } else if (use_bonding_eid) {
+        memcpy(data->localEid, eids->bonding_eid.raw, UMQ_EID_SIZE);
+        memcpy(data->remoteEid, eids->peer_bonding_eid.raw, UMQ_EID_SIZE);
     } else {
-        memcpy(data->localEid, eids_.conn_eid.raw, UMQ_EID_SIZE);
-        memcpy(data->remoteEid, eids_.peer_eid.raw, UMQ_EID_SIZE);
+        memcpy(data->localEid, eids->conn_eid.raw, UMQ_EID_SIZE);
+        memcpy(data->remoteEid, eids->peer_eid.raw, UMQ_EID_SIZE);
     }
 }
 
@@ -823,32 +907,170 @@ void UmqSocket::OnEstablished()
 {
     /* 收拢 EID 快照并释放协商 ops。谁协商、从谁收拢：服务端走 acceptor ops，
      * 客户端走 connector ops；另一角色的 ops 建链后同样无人读取，一并释放。 */
+    HandshakeCtx *hs = Hs();
+    if (hs == nullptr) {
+        /* 重复调用/异常路径防御：上下文已释放，无可收拢 */
+        return;
+    }
     if (IsClient()) {
-        if (connector_ != nullptr) {
-            auto *cops = static_cast<UmqConnectorOps *>(connector_->GetConnectorOps().Get());
+        if (hs->connector != nullptr) {
+            auto *cops = static_cast<UmqConnectorOps *>(hs->connector->GetConnectorOps().Get());
             if (cops != nullptr) {
                 /* 客户端身份信息此前仅存于 connector ops，此处落到 conn_info_ */
-                conn_info_.SetPeerIp(cops->umq_conn_info_.peer_ip);
-                conn_info_.peer_fd = cops->umq_conn_info_.peer_fd;
-                conn_info_.create_time = cops->umq_conn_info_.create_time;
-                eids_.conn_eid = cops->umq_conn_info_.conn_eid;
-                eids_.peer_eid = cops->umq_conn_info_.peer_eid;
-                eids_.bonding_eid = cops->umq_conn_info_.bonding_eid;
-                eids_.peer_bonding_eid = cops->umq_conn_info_.peer_bonding_eid;
-                connector_->ReleaseOps();
+                if (RawConnInfoV4 *ci = MutableConnInfo()) {
+                    ci->SetPeerIp(cops->umq_conn_info_.peer_ip);
+                    ci->peer_fd = cops->umq_conn_info_.peer_fd;
+                    ci->create_time_sec = static_cast<uint32_t>(std::chrono::duration_cast<std::chrono::seconds>(
+                                                                    cops->umq_conn_info_.create_time.time_since_epoch())
+                                                                    .count());
+                }
+                if (SocketExt *sx = EnsureExt()) {
+                    sx->eids_entry.store(PeerEidTable::Instance().Acquire(
+                                             cops->umq_conn_info_.conn_eid, cops->umq_conn_info_.peer_eid,
+                                             cops->umq_conn_info_.bonding_eid, cops->umq_conn_info_.peer_bonding_eid),
+                                         std::memory_order_release);
+                }
+                hs->connector->ReleaseOps();
             }
         }
     } else {
-        auto *aops = static_cast<UmqAcceptorOps *>(acceptor_.GetAcceptorOps().Get());
+        auto *aops = static_cast<UmqAcceptorOps *>(hs->acceptor.GetAcceptorOps().Get());
         if (aops != nullptr) {
             /* peer_ip/create_time 已由 DoAccept 直接写入 conn_info_，仅需收拢 EID */
-            eids_.conn_eid = aops->umq_conn_info_.conn_eid;
-            eids_.peer_eid = aops->umq_conn_info_.peer_eid;
-            eids_.bonding_eid = aops->umq_conn_info_.bonding_eid;
-            eids_.peer_bonding_eid = aops->umq_conn_info_.peer_bonding_eid;
+            if (SocketExt *sx = EnsureExt()) {
+                sx->eids_entry.store(PeerEidTable::Instance().Acquire(
+                                         aops->umq_conn_info_.conn_eid, aops->umq_conn_info_.peer_eid,
+                                         aops->umq_conn_info_.bonding_eid, aops->umq_conn_info_.peer_bonding_eid),
+                                     std::memory_order_release);
+            }
         }
     }
-    acceptor_.ReleaseOps();
+    /* 稳态链路不再保留握手期上下文：acceptor 壳、connector 及其 ops 一并释放。
+     * 本钩子由 acceptor/connector 的建链收尾单线程调用一次；此后 Accept/Connect
+     * 对本 fd 的误用由 hs_ 判空拦截（EINVAL，与旧语义等价）。 */
+    if (SocketExt *sx = ExtOrNull()) {
+        delete static_cast<HandshakeCtx *>(sx->hs);
+        sx->hs = nullptr;
+    }
+}
+
+DataPlaneTable &DataPlaneTable::Instance()
+{
+    /* 函数级静态（__cxa_guard），非 std::call_once——bthread 栈上安全（#10 结案） */
+    static DataPlaneTable table;
+    return table;
+}
+
+DataPlaneEntry *DataPlaneTable::SlotFor(int fd)
+{
+    if (fd < 0) {
+        return nullptr;
+    }
+    const std::size_t idx = static_cast<std::size_t>(fd);
+    const std::size_t pi = idx >> PAGE_SHIFT;
+    if (pi >= MAX_PAGES) {
+        return nullptr;
+    }
+    Page *page = pages_[pi].load(std::memory_order_acquire);
+    if (page == nullptr) {
+        auto *candidate = new (std::nothrow) Page();
+        if (candidate == nullptr) {
+            return nullptr;
+        }
+        if (!pages_[pi].compare_exchange_strong(page, candidate, std::memory_order_release,
+                                                std::memory_order_acquire)) {
+            delete candidate; /* 败者回收；page 已被胜者填充 */
+        } else {
+            page = candidate;
+        }
+    }
+    return reinterpret_cast<DataPlaneEntry *>(page->raw + (idx & (PAGE_SIZE - 1)) * sizeof(DataPlaneEntry));
+}
+
+DataPlaneEntry *DataPlaneTable::Peek(int fd) const
+{
+    if (fd < 0) {
+        return nullptr;
+    }
+    const std::size_t idx = static_cast<std::size_t>(fd);
+    const std::size_t pi = idx >> PAGE_SHIFT;
+    if (pi >= MAX_PAGES) {
+        return nullptr;
+    }
+    Page *page = pages_[pi].load(std::memory_order_acquire);
+    if (page == nullptr) {
+        return nullptr;
+    }
+    return reinterpret_cast<DataPlaneEntry *>(page->raw + (idx & (PAGE_SIZE - 1)) * sizeof(DataPlaneEntry));
+}
+
+void DataPlaneTable::DestroyEntry(DataPlaneEntry *e)
+{
+    e->~DataPlaneEntry();
+    /* 原始存储约定：owner 槽清零 = "未构造"。析构后按字节写回，供下一次
+     * SlotFor/Peek 的 owner 判定使用。 */
+    memset(reinterpret_cast<unsigned char *>(e) + offsetof(DataPlaneEntry, owner), 0, sizeof(UmqSocket *));
+}
+
+PeerEidTable &PeerEidTable::Instance()
+{
+    /* 函数级静态：初始化用 __cxa_guard（futex），不经 std::call_once 的
+     * TLS 传参机制，bthread 栈上安全（#10 结案的排除范围）。 */
+    static PeerEidTable table;
+    return table;
+}
+
+PeerEidTable::Key PeerEidTable::MakeKey(const Entry &e)
+{
+    Key k;
+    memcpy(k.raw, e.conn_eid.raw, UMQ_EID_SIZE);
+    memcpy(k.raw + UMQ_EID_SIZE, e.peer_eid.raw, UMQ_EID_SIZE);
+    memcpy(k.raw + UMQ_EID_SIZE * 2, e.bonding_eid.raw, UMQ_EID_SIZE);
+    memcpy(k.raw + UMQ_EID_SIZE * 3, e.peer_bonding_eid.raw, UMQ_EID_SIZE);
+    return k;
+}
+
+PeerEidTable::Entry *PeerEidTable::Acquire(const umq_eid_t &conn, const umq_eid_t &peer, const umq_eid_t &bonding,
+                                           const umq_eid_t &peer_bonding)
+{
+    Entry probe;
+    probe.conn_eid = conn;
+    probe.peer_eid = peer;
+    probe.bonding_eid = bonding;
+    probe.peer_bonding_eid = peer_bonding;
+    const Key key = MakeKey(probe);
+    Stripe &stripe = stripes_[KeyHash{}(key) % STRIPE_NUM];
+
+    std::lock_guard<std::mutex> guard(stripe.mtx);
+    auto it = stripe.map.find(key);
+    if (it == stripe.map.end()) {
+        auto entry = std::unique_ptr<Entry>(new (std::nothrow) Entry(probe));
+        if (entry == nullptr) {
+            return nullptr;
+        }
+        it = stripe.map.emplace(key, std::move(entry)).first;
+    }
+    it->second->ref_cnt++;
+    return it->second.get();
+}
+
+void PeerEidTable::Release(Entry *entry)
+{
+    if (entry == nullptr) {
+        return;
+    }
+    const Key key = MakeKey(*entry);
+    Stripe &stripe = stripes_[KeyHash{}(key) % STRIPE_NUM];
+
+    std::lock_guard<std::mutex> guard(stripe.mtx);
+    auto it = stripe.map.find(key);
+    if (it == stripe.map.end() || it->second.get() != entry) {
+        /* 不可达防御：条目只能经本表 Acquire 获得 */
+        return;
+    }
+    if (--it->second->ref_cnt == 0) {
+        stripe.map.erase(it);
+    }
 }
 
 uint64_t UmqSocket::RegisterFcTxEvent()
@@ -889,18 +1111,27 @@ uint64_t UmqSocket::RegisterFcTxEvent()
         return UBS_ERROR;
     }
 
-    fc_event_fd_ = fc_event_fd;
+    /* FC 打开的部署里每条链路都会走到这里：冷侧构在此处安装（FC 关闭的常规
+     * 部署不受影响）。分配失败按注册失败处理，与上面的错误路径一致。 */
+    UmqSocketCold *cold = GetOrCreateCold();
+    if (cold == nullptr) {
+        UBS_VLOG_ERR("Unable to alloc cold part for FC TX event, fd: %d\n", raw_socket_);
+        EpollRunnerFactory::GetInstance(EpollRunnerType::TRANSPORT_POOL_TX_RUNNER).DelEpollEvent(fc_event_fd);
+        return UBS_ERROR;
+    }
+    cold->fc_event_fd = fc_event_fd;
     return 0;
 }
 
 void UmqSocket::UnregisterFcTxEvent()
 {
-    if (fc_event_fd_ < 0) {
+    UmqSocketCold *cold = GetCold();
+    if (cold == nullptr || cold->fc_event_fd < 0) {
         return;
     }
 
-    int event_fd = fc_event_fd_;
-    fc_event_fd_ = -1;
+    int event_fd = cold->fc_event_fd;
+    cold->fc_event_fd = -1;
 
     int ret = EpollRunnerFactory::GetInstance(EpollRunnerType::TRANSPORT_POOL_TX_RUNNER).DelEpollEvent(event_fd);
     if (ret != UBS_OK) {

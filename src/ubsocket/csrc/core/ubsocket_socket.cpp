@@ -45,12 +45,24 @@ Result SocketBase::Create(int fd, ock::ubs::SocketType t, SocketPtr &outSocket)
             return result;
         }
 
-        sockBase->acceptor_.Init(sock, acceptorOps);
+        SocketExt *ext = sockBase->EnsureExt();
+        if (ext == nullptr) {
+            delete acceptorOps;
+            return UBS_MALLOC_FAILED;
+        }
+        auto *hs = new (std::nothrow) HandshakeCtx;
+        if (hs == nullptr) {
+            delete acceptorOps;
+            return UBS_MALLOC_FAILED;
+        }
+        ext->hs = hs;
+        hs->acceptor.Init(sock, acceptorOps);
         /*
          * connector 仅 connect 路径需要，accepted 链路终生不用（每链路 UmqConnectorOps
          * 约 0.3KB），改为 Connect() 首次调用时经 EnsureConnector 惰性创建。
-         * acceptor 无法惰性：conn_info/type_fd/Negotiate 挂在 acceptor_ops_ 上，
-         * accepted 与 connected 两种角色都会读取。
+         * acceptor 无法惰性创建：conn_info/type_fd/Negotiate 挂在 acceptor_ops_ 上，
+         * accepted 与 connected 两种角色都会读取——但可以随 HandshakeCtx 在
+         * OnEstablished 收尾时整体释放（监听/TCP 链路保留到析构）。
          */
 
         /* Start the background TX CQE poller for all TP modes: in POOL mode
@@ -85,8 +97,18 @@ Result SocketBase::GenerateSocketCommOps(const SocketPtr &sock)
     /* Rx/Tx ops 按值内嵌于 UmqSocket：此处仅重建并接线，无堆分配。
      * 重协商路径重复进入时，placement-new 重建等价于旧实现的 ops 替换。 */
     umq::UmqSocketPtr umqSock = RefConvert<Socket, umq::UmqSocket>(sock);
-    sockBase->tx_ = DataTx(sock, umqSock->ReinitTxOps());
-    sockBase->rx_ = DataRx(sock, umqSock->ReinitRxOps());
+    DataTxOps *tx_ops = umqSock->ReinitTxOps();
+    DataRxOps *rx_ops = umqSock->ReinitRxOps();
+    if (tx_ops == nullptr || rx_ops == nullptr) {
+        /* 数据面表页分配失败：按建链资源不足处理 */
+        return UBS_MALLOC_FAILED;
+    }
+    umq::DataPlaneEntry *entry = umq::DataPlaneTable::Live(sock->Fd());
+    if (entry == nullptr) {
+        return UBS_MALLOC_FAILED;
+    }
+    entry->txw = DataTx(sock, tx_ops);
+    entry->rxw = DataRx(sock, rx_ops);
     return UBS_OK;
 }
 
@@ -155,8 +177,22 @@ Result SocketBase::EnsureConnector(const SocketPtr &sock)
         return result;
     }
 
-    connector_ = new (std::nothrow) Connector(sock, connectorOps);
-    if (connector_ == nullptr) {
+    SocketExt *ext = EnsureExt();
+    if (ext == nullptr) {
+        delete connectorOps;
+        return UBS_MALLOC_FAILED;
+    }
+    if (ext->hs == nullptr) {
+        /* 防御：正常路径 Create 已分配；此处兜底纯 connect 用法 */
+        ext->hs = new (std::nothrow) HandshakeCtx;
+        if (ext->hs == nullptr) {
+            delete connectorOps;
+            return UBS_MALLOC_FAILED;
+        }
+    }
+    HandshakeCtx *hs = static_cast<HandshakeCtx *>(ext->hs);
+    hs->connector = new (std::nothrow) Connector(sock, connectorOps);
+    if (hs->connector == nullptr) {
         delete connectorOps;
         return UBS_MALLOC_FAILED;
     }

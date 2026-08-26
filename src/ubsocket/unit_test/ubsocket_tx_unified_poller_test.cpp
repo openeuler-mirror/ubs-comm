@@ -138,6 +138,8 @@ TEST_F(TxUnifiedPollerTest, PollAllSockets_NoInflightSocket_SkipsForceDrainTx)
     UmqSocketPtr umqSock = MakeRef<UmqSocket>(TEST_FD);
     /* tx_ops_ 已是非拥有指针（ops 内嵌于 UmqSocket）：测试以栈对象注入 */
     UmqTxOps txOps(TEST_FD, TEST_UMQ_HANDLE);
+    umqSock->ReinitTxOps(); /* 数据面条目按需物化（生产路径由 GenerateSocketCommOps 完成） */
+    ASSERT_NE(umqSock->GetTx(), nullptr);
     umqSock->GetTx()->tx_ops_ = &txOps;
     SocketPtr sock = RefConvert<UmqSocket, Socket>(umqSock);
     AddSocketToPoller(sock);
@@ -159,6 +161,8 @@ TEST_F(TxUnifiedPollerTest, PollAllSockets_InflightSocket_CallsForceDrainTx)
     /* tx_ops_ 已是非拥有指针（ops 内嵌于 UmqSocket）：测试以栈对象注入 */
     UmqTxOps txOps(TEST_FD, TEST_UMQ_HANDLE);
     txOps.tx_queue_avail_num_.store(GlobalSetting::UBS_TX_DEPTH - 1, std::memory_order_relaxed);
+    umqSock->ReinitTxOps(); /* 数据面条目按需物化（生产路径由 GenerateSocketCommOps 完成） */
+    ASSERT_NE(umqSock->GetTx(), nullptr);
     umqSock->GetTx()->tx_ops_ = &txOps;
     SocketPtr sock = RefConvert<UmqSocket, Socket>(umqSock);
     AddSocketToPoller(sock);
@@ -179,6 +183,8 @@ TEST_F(TxUnifiedPollerTest, ActiveSet_IdleSocket_DroppedBySweep)
 {
     UmqSocketPtr umqSock = MakeRef<UmqSocket>(TEST_FD);
     UmqTxOps txOps(TEST_FD, TEST_UMQ_HANDLE);
+    umqSock->ReinitTxOps(); /* 数据面条目按需物化（生产路径由 GenerateSocketCommOps 完成） */
+    ASSERT_NE(umqSock->GetTx(), nullptr);
     umqSock->GetTx()->tx_ops_ = &txOps;
     SocketPtr sock = RefConvert<UmqSocket, Socket>(umqSock);
     AddSocketToPoller(sock);
@@ -206,6 +212,8 @@ TEST_F(TxUnifiedPollerTest, ActiveSet_InflightSocket_Retained)
     UmqSocketPtr umqSock = MakeRef<UmqSocket>(TEST_FD);
     UmqTxOps txOps(TEST_FD, TEST_UMQ_HANDLE);
     txOps.tx_queue_avail_num_.store(GlobalSetting::UBS_TX_DEPTH - 1, std::memory_order_relaxed);
+    umqSock->ReinitTxOps(); /* 数据面条目按需物化（生产路径由 GenerateSocketCommOps 完成） */
+    ASSERT_NE(umqSock->GetTx(), nullptr);
     umqSock->GetTx()->tx_ops_ = &txOps;
     SocketPtr sock = RefConvert<UmqSocket, Socket>(umqSock);
     AddSocketToPoller(sock);
@@ -226,6 +234,8 @@ TEST_F(TxUnifiedPollerTest, ActiveSet_MarkActive_Idempotent)
 {
     UmqSocketPtr umqSock = MakeRef<UmqSocket>(TEST_FD);
     UmqTxOps txOps(TEST_FD, TEST_UMQ_HANDLE);
+    umqSock->ReinitTxOps(); /* 数据面条目按需物化（生产路径由 GenerateSocketCommOps 完成） */
+    ASSERT_NE(umqSock->GetTx(), nullptr);
     umqSock->GetTx()->tx_ops_ = &txOps;
     SocketPtr sock = RefConvert<UmqSocket, Socket>(umqSock);
     auto &poller = TxCqePoller::Instance();
@@ -248,6 +258,8 @@ TEST_F(TxUnifiedPollerTest, ActiveSet_DeregisteredSocket_Dropped)
     UmqSocketPtr umqSock = MakeRef<UmqSocket>(TEST_FD);
     UmqTxOps txOps(TEST_FD, TEST_UMQ_HANDLE);
     txOps.tx_queue_avail_num_.store(GlobalSetting::UBS_TX_DEPTH - 1, std::memory_order_relaxed);
+    umqSock->ReinitTxOps(); /* 数据面条目按需物化（生产路径由 GenerateSocketCommOps 完成） */
+    ASSERT_NE(umqSock->GetTx(), nullptr);
     umqSock->GetTx()->tx_ops_ = &txOps;
     SocketPtr sock = RefConvert<UmqSocket, Socket>(umqSock);
     AddSocketToPoller(sock);
@@ -598,6 +610,8 @@ TEST_F(TxUnifiedPollerTest, TxSweepOnce_AllSocketsIdle_ReturnsFalseClearsInfligh
     UmqSocketPtr umqSock = MakeRef<UmqSocket>(TEST_FD);
     /* tx_ops_ 已是非拥有指针（ops 内嵌于 UmqSocket）：测试以栈对象注入 */
     UmqTxOps txOps(TEST_FD, TEST_UMQ_HANDLE);
+    umqSock->ReinitTxOps(); /* 数据面条目按需物化（生产路径由 GenerateSocketCommOps 完成） */
+    ASSERT_NE(umqSock->GetTx(), nullptr);
     umqSock->GetTx()->tx_ops_ = &txOps;
     SocketPtr sock = RefConvert<UmqSocket, Socket>(umqSock);
     AddSocketToPoller(sock);
@@ -622,6 +636,8 @@ TEST_F(TxUnifiedPollerTest, TxSweepOnce_InflightButEmptyPoll_ReturnsFalseClearsI
     /* tx_ops_ 已是非拥有指针（ops 内嵌于 UmqSocket）：测试以栈对象注入 */
     UmqTxOps txOps(TEST_FD, TEST_UMQ_HANDLE);
     txOps.tx_queue_avail_num_.store(GlobalSetting::UBS_TX_DEPTH - 1, std::memory_order_relaxed);
+    umqSock->ReinitTxOps(); /* 数据面条目按需物化（生产路径由 GenerateSocketCommOps 完成） */
+    ASSERT_NE(umqSock->GetTx(), nullptr);
     umqSock->GetTx()->tx_ops_ = &txOps;
     SocketPtr sock = RefConvert<UmqSocket, Socket>(umqSock);
     AddSocketToPoller(sock);
@@ -1140,6 +1156,7 @@ TEST_F(TxUnifiedPollerTest, TxSweepOnce_QuickPoll_CallsQuickPollTx)
     UmqSocketPtr umqSock = MakeRef<UmqSocket>(TEST_FD);
     UmqTxOps txOps(TEST_FD, TEST_UMQ_HANDLE);
     txOps.tx_queue_avail_num_.store(GlobalSetting::UBS_TX_DEPTH - 1, std::memory_order_relaxed);
+    umqSock->ReinitTxOps(); /* 数据面条目按需物化（生产路径由 GenerateSocketCommOps 完成） */
     umqSock->GetTx()->tx_ops_ = &txOps;
     SocketPtr sock = RefConvert<UmqSocket, Socket>(umqSock);
     AddSocketToPoller(sock);
@@ -1421,6 +1438,7 @@ TEST_F(TxUnifiedPollerTest, PollAllSockets_DeregisteredSocket_Dropped)
 
     UmqSocketPtr umqSock = MakeRef<UmqSocket>(TEST_FD);
     UmqTxOps txOps(TEST_FD, TEST_UMQ_HANDLE);
+    umqSock->ReinitTxOps(); /* 数据面条目按需物化（生产路径由 GenerateSocketCommOps 完成） */
     umqSock->GetTx()->tx_ops_ = &txOps;
     SocketPtr sock = RefConvert<UmqSocket, Socket>(umqSock);
     AddSocketToPoller(sock);
@@ -1466,6 +1484,7 @@ TEST_F(TxUnifiedPollerTest, TxSweepOnce_DeregisteredSocket_Dropped)
 
     UmqSocketPtr umqSock = MakeRef<UmqSocket>(TEST_FD);
     UmqTxOps txOps(TEST_FD, TEST_UMQ_HANDLE);
+    umqSock->ReinitTxOps(); /* 数据面条目按需物化（生产路径由 GenerateSocketCommOps 完成） */
     umqSock->GetTx()->tx_ops_ = &txOps;
     SocketPtr sock = RefConvert<UmqSocket, Socket>(umqSock);
     AddSocketToPoller(sock);
@@ -1488,6 +1507,7 @@ TEST_F(TxUnifiedPollerTest, TxSweepOnce_InflightWithProgress_ReturnsTrue)
     UmqSocketPtr umqSock = MakeRef<UmqSocket>(TEST_FD);
     UmqTxOps txOps(TEST_FD, TEST_UMQ_HANDLE);
     txOps.tx_queue_avail_num_.store(GlobalSetting::UBS_TX_DEPTH - 2, std::memory_order_relaxed);
+    umqSock->ReinitTxOps(); /* 数据面条目按需物化（生产路径由 GenerateSocketCommOps 完成） */
     umqSock->GetTx()->tx_ops_ = &txOps;
     SocketPtr sock = RefConvert<UmqSocket, Socket>(umqSock);
     AddSocketToPoller(sock);
@@ -1562,6 +1582,7 @@ TEST_F(TxUnifiedPollerTest, MarkActive_AlreadyActive_Returns)
 
     UmqSocketPtr umqSock = MakeRef<UmqSocket>(TEST_FD);
     UmqTxOps txOps(TEST_FD, TEST_UMQ_HANDLE);
+    umqSock->ReinitTxOps(); /* 数据面条目按需物化（生产路径由 GenerateSocketCommOps 完成） */
     umqSock->GetTx()->tx_ops_ = &txOps;
     SocketPtr sock = RefConvert<UmqSocket, Socket>(umqSock);
     // Pre-set active flag so exchange returns true
@@ -1579,6 +1600,7 @@ TEST_F(TxUnifiedPollerTest, RetainOrDrop_Deregistered_Drops)
 
     UmqSocketPtr umqSock = MakeRef<UmqSocket>(TEST_FD);
     UmqTxOps txOps(TEST_FD, TEST_UMQ_HANDLE);
+    umqSock->ReinitTxOps(); /* 数据面条目按需物化（生产路径由 GenerateSocketCommOps 完成） */
     umqSock->GetTx()->tx_ops_ = &txOps;
     SocketPtr sock = RefConvert<UmqSocket, Socket>(umqSock);
     AddSocketToPoller(sock);
@@ -1601,6 +1623,7 @@ TEST_F(TxUnifiedPollerTest, RetainOrDrop_NeedsSweep_Retained)
     UmqSocketPtr umqSock = MakeRef<UmqSocket>(TEST_FD);
     UmqTxOps txOps(TEST_FD, TEST_UMQ_HANDLE);
     txOps.tx_queue_avail_num_.store(GlobalSetting::UBS_TX_DEPTH - 1, std::memory_order_relaxed);
+    umqSock->ReinitTxOps(); /* 数据面条目按需物化（生产路径由 GenerateSocketCommOps 完成） */
     umqSock->GetTx()->tx_ops_ = &txOps;
     SocketPtr sock = RefConvert<UmqSocket, Socket>(umqSock);
     AddSocketToPoller(sock);
@@ -1619,6 +1642,7 @@ TEST_F(TxUnifiedPollerTest, RetainOrDrop_IdleRecheckIdle_Dropped)
 
     UmqSocketPtr umqSock = MakeRef<UmqSocket>(TEST_FD);
     UmqTxOps txOps(TEST_FD, TEST_UMQ_HANDLE);
+    umqSock->ReinitTxOps(); /* 数据面条目按需物化（生产路径由 GenerateSocketCommOps 完成） */
     umqSock->GetTx()->tx_ops_ = &txOps;
     SocketPtr sock = RefConvert<UmqSocket, Socket>(umqSock);
     AddSocketToPoller(sock);
@@ -1641,6 +1665,7 @@ TEST_F(TxUnifiedPollerTest, PollAllSockets_StoppedMidLoop_Breaks)
     UmqSocketPtr umqSock = MakeRef<UmqSocket>(TEST_FD);
     UmqTxOps txOps(TEST_FD, TEST_UMQ_HANDLE);
     txOps.tx_queue_avail_num_.store(GlobalSetting::UBS_TX_DEPTH - 1, std::memory_order_relaxed);
+    umqSock->ReinitTxOps(); /* 数据面条目按需物化（生产路径由 GenerateSocketCommOps 完成） */
     umqSock->GetTx()->tx_ops_ = &txOps;
     SocketPtr sock = RefConvert<UmqSocket, Socket>(umqSock);
     AddSocketToPoller(sock);
@@ -1682,6 +1707,7 @@ TEST_F(TxUnifiedPollerTest, TxSweepOnce_QuickPollTrue_Inflight)
     UmqSocketPtr umqSock = MakeRef<UmqSocket>(TEST_FD);
     UmqTxOps txOps(TEST_FD, TEST_UMQ_HANDLE);
     txOps.tx_queue_avail_num_.store(GlobalSetting::UBS_TX_DEPTH - 1, std::memory_order_relaxed);
+    umqSock->ReinitTxOps(); /* 数据面条目按需物化（生产路径由 GenerateSocketCommOps 完成） */
     umqSock->GetTx()->tx_ops_ = &txOps;
     SocketPtr sock = RefConvert<UmqSocket, Socket>(umqSock);
     AddSocketToPoller(sock);
@@ -1873,6 +1899,7 @@ TEST_F(TxUnifiedPollerTest, PollAllSockets_StoppedMidLoop_SecondSocketBreaks)
     UmqSocketPtr umqSock1 = MakeRef<UmqSocket>(TEST_FD);
     UmqTxOps txOps1(TEST_FD, TEST_UMQ_HANDLE);
     txOps1.tx_queue_avail_num_.store(GlobalSetting::UBS_TX_DEPTH - 1, std::memory_order_relaxed);
+    umqSock1->ReinitTxOps(); /* 数据面条目按需物化 */
     umqSock1->GetTx()->tx_ops_ = &txOps1;
     SocketPtr sock1 = RefConvert<UmqSocket, Socket>(umqSock1);
     AddSocketToPoller(sock1);
@@ -1898,6 +1925,7 @@ TEST_F(TxUnifiedPollerTest, TxSweepOnce_AvailIncreases_Progress)
     UmqSocketPtr umqSock = MakeRef<UmqSocket>(TEST_FD);
     UmqTxOps txOps(TEST_FD, TEST_UMQ_HANDLE);
     txOps.tx_queue_avail_num_.store(GlobalSetting::UBS_TX_DEPTH - 2, std::memory_order_relaxed);
+    umqSock->ReinitTxOps(); /* 数据面条目按需物化（生产路径由 GenerateSocketCommOps 完成） */
     umqSock->GetTx()->tx_ops_ = &txOps;
     SocketPtr sock = RefConvert<UmqSocket, Socket>(umqSock);
     AddSocketToPoller(sock);
@@ -1919,6 +1947,7 @@ TEST_F(TxUnifiedPollerTest, TxSweepOnce_QuickPoll_Progress)
     UmqSocketPtr umqSock = MakeRef<UmqSocket>(TEST_FD);
     UmqTxOps txOps(TEST_FD, TEST_UMQ_HANDLE);
     txOps.tx_queue_avail_num_.store(GlobalSetting::UBS_TX_DEPTH - 2, std::memory_order_relaxed);
+    umqSock->ReinitTxOps(); /* 数据面条目按需物化（生产路径由 GenerateSocketCommOps 完成） */
     umqSock->GetTx()->tx_ops_ = &txOps;
     SocketPtr sock = RefConvert<UmqSocket, Socket>(umqSock);
     AddSocketToPoller(sock);

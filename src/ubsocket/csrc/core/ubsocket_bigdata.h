@@ -87,8 +87,8 @@ public:
      * TxCqePoller background thread even when no TX CQE was polled (pollNum==0),
      * because SQ space freed by the last CQE in a prior round may have left
      * pending_reads stuck with no new CQE to trigger RetryPendingReads via
-     * HandleTxCompletion. Safe because AddQbuf is now serialised by
-     * rx_enqueue_mutex_.
+     * HandleTxCompletion. Safe because AddQbuf is serialised per socket by
+     * the RX-enqueue stripe lock (UmqSocket::RxEnqueueLockFor(fd)).
      */
     static void RetryPendingReadsForSocket(const SocketPtr &sock);
 

@@ -26,9 +26,9 @@ namespace umq {
  *
  * 与 SPSCRingQueue 不同，本队列不预留任何与容量成正比的数组：队列节点就是 umq_buf_t 本身，
  * 链接指针复用每个 qbuf 的 qbuf_ext 扩展区中 umq_buf_pro_t::rsvd1 保留字段（qbuf 在
- * ubsocket 持有期间该字段无任何使用者）。因此每条链路的队列固定开销为 O(1)（约 3 个
- * cache line），排队元素的存储完全由 qbuf 自身承载 —— 总内存受"缓冲区数量"约束，
- * 与链路数量无关。
+ * ubsocket 持有期间该字段无任何使用者）。因此每条链路的队列固定开销为 O(1)（2 个
+ * cache line：生产者行 + 消费者行），排队元素的存储完全由 qbuf 自身承载 —— 总内存受
+ * "缓冲区数量"约束，与链路数量无关。
  *
  * 注意：绝不能复用 qbuf_next 作为链接字段 —— umq_buf_free() 会沿 qbuf_next 遍历并
  * 级联释放整条链，复用会导致排队中的其他 qbuf 被误释放。
@@ -139,12 +139,21 @@ private:
     }
 
 private:
-    /* 生产者/消费者共同触碰的热点行 */
+    /*
+     * 两条 cache line（原为三条：inbox_ 单独一行）：
+     *   生产者行：inbox_ + commit_enq_ + enq_local_ —— 生产者每次 Push 都要写这三者，
+     *             合并到一行反而少碰一行；消费者只在 pending 耗尽时 exchange 一次 inbox_
+     *             （每批一次而非每个元素一次），代价是生产者随后的一次写 miss；
+     *   消费者行：commit_deq_ + deq_local_ + pending_head_ + capacity_ —— 生产者本就
+     *             每次 Push 读 commit_deq_ 与 capacity_（容量检查），共处一行不新增抖动。
+     * 每链路省 64 B（对象 256 → 128 B），几万条链路下是可观的常驻内存；
+     * 生产者与消费者各自独占写入的字段仍分居两行，不引入新的伪共享。
+     */
+    /* 生产者行 */
     alignas(64) umq_buf_t *inbox_{nullptr};
-    /* 生产者独占行 */
-    alignas(64) uint64_t commit_enq_{0};
+    uint64_t commit_enq_{0};
     uint64_t enq_local_{0};
-    /* 消费者独占行 */
+    /* 消费者行 */
     alignas(64) uint64_t commit_deq_{0};
     uint64_t deq_local_{0};
     umq_buf_t *pending_head_{nullptr};

@@ -14,18 +14,19 @@
 
 namespace ock {
 namespace ubs {
-DataTx::DataTx(const SocketPtr &sock, DataTxOps *ops) : fd_(sock->raw_socket_), tx_ops_(ops)
+DataTx::DataTx(const SocketPtr &sock, DataTxOps *ops) : tx_ops_(ops)
 {
     /* caller must make sure ops is not null */
+    (void)sock;
 }
 
 ssize_t DataTx::WriteV(const SocketPtr &sock, const struct iovec *iov, int iovcnt)
 {
-    auto *trace = sock->split_trace_;
-    TRACE_ADD_WRITE_SIMPLE(trace, CORE_WRITE, fd_);
+    auto *trace = sock->GetSplitTrace();
+    TRACE_ADD_WRITE_SIMPLE(trace, CORE_WRITE, sock->raw_socket_);
     PROF_START(CORE_WRITE);
     if (sock->State() == SOCK_STAT_RAW_ESTABLISHED) {
-        ssize_t size = LibcApi::writev(fd_, iov, iovcnt);
+        ssize_t size = LibcApi::writev(sock->raw_socket_, iov, iovcnt);
         PROF_END(CORE_WRITE, size >= 0);
         TRACE_TRY_SWAP(trace);
         return size;
@@ -33,7 +34,7 @@ ssize_t DataTx::WriteV(const SocketPtr &sock, const struct iovec *iov, int iovcn
 
     if (iov == nullptr || iovcnt == 0) {
         errno = EINVAL;
-        UBS_VLOG_ERR("WriteV invalid argument, fd: %d, ret: %d, errno: %d, errmsg: %s\n", fd_, -1, errno,
+        UBS_VLOG_ERR("WriteV invalid argument, fd: %d, ret: %d, errno: %d, errmsg: %s\n", sock->raw_socket_, -1, errno,
                      Func::Error2Str(errno));
         PROF_END(CORE_WRITE, false);
         return UBS_ERROR;
@@ -41,7 +42,7 @@ ssize_t DataTx::WriteV(const SocketPtr &sock, const struct iovec *iov, int iovcn
 
     if (sock->State() == SOCK_STAT_CLOSE) {
         errno = EPIPE;
-        UBS_VLOG_ERR("WriteV socket is closed, fd: %d, ret: %d, errno: %d, errmsg: %s\n", fd_, -1, errno,
+        UBS_VLOG_ERR("WriteV socket is closed, fd: %d, ret: %d, errno: %d, errmsg: %s\n", sock->raw_socket_, -1, errno,
                      Func::Error2Str(errno));
         PROF_END(CORE_WRITE, false);
         return UBS_ERROR;
@@ -49,15 +50,15 @@ ssize_t DataTx::WriteV(const SocketPtr &sock, const struct iovec *iov, int iovcn
 
     if (!tx_ops_->Writable(sock)) {
         if (RefConvert<Socket, SocketBase>(sock)->FatalIfWriteBlocked()) {
-            UBS_VLOG_WARN("RNR backpressure fatal timeout, fd: %d, disconnecting\n", fd_);
-            LibcApi::shutdown(fd_, SHUT_RD);
+            UBS_VLOG_WARN("RNR backpressure fatal timeout, fd: %d, disconnecting\n", sock->raw_socket_);
+            LibcApi::shutdown(sock->raw_socket_, SHUT_RD);
             sock->State(SOCK_STAT_CLOSE);
             errno = EPIPE;
             PROF_END(CORE_WRITE, false);
             return -1;
         }
         errno = EAGAIN;
-        UBS_VLOG_DEBUG("WriteV socket is not writable, fd: %d, ret: %d, errno: %d, errmsg: %s\n", fd_, -1, errno,
+        UBS_VLOG_DEBUG("WriteV socket is not writable, fd: %d, ret: %d, errno: %d, errmsg: %s\n", sock->raw_socket_, -1, errno,
                        Func::Error2Str(errno));
         PROF_END(CORE_WRITE, false);
         return -1;
@@ -96,7 +97,7 @@ ssize_t DataTx::WriteV(const SocketPtr &sock, const struct iovec *iov, int iovcn
         PROF_END(CORE_WRITE, false);
         PROF_END(CORE_WRITE_BUILD_IOV, false);
         errno = ENOBUFS;
-        UBS_VLOG_ERR("WriteV AllocTxBuf failed, fd: %d, ret: %d, errno: %d, errmsg: %s\n", fd_, -1, errno,
+        UBS_VLOG_ERR("WriteV AllocTxBuf failed, fd: %d, ret: %d, errno: %d, errmsg: %s\n", sock->raw_socket_, -1, errno,
                      Func::Error2Str(errno));
         return -1;
     }
@@ -115,7 +116,9 @@ ssize_t DataTx::WriteV(const SocketPtr &sock, const struct iovec *iov, int iovcn
 
     if (GlobalSetting::UBS_TRACE_ENABLED) {
         SocketBasePtr sockptr = RefConvert<Socket, SocketBase>(sock);
-        sockptr->GetStatsMgr()->UpdateTraceStats(Statistics::StatsMgr::TX_BYTE_COUNT, tx_total_len);
+        if (auto *mgr = sockptr->GetStatsMgr()) {
+            mgr->UpdateTraceStats(Statistics::StatsMgr::TX_BYTE_COUNT, tx_total_len);
+        }
     }
     PROF_END(CORE_WRITE, true);
     TRACE_TRY_SWAP(trace);

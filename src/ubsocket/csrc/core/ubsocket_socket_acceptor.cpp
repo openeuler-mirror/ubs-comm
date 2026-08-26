@@ -170,8 +170,9 @@ void Acceptor::ProcessAcceptedFd(int fd, struct sockaddr *addr_tmp)
     SocketPtr sock_obj = ArraySet<Socket>::GetInstance().GetItem(fd);
     if (sock_obj != nullptr) {
         auto sockBase = RefConvert<Socket, SocketBase>(sock_obj);
-        AcceptorOps *listenOps = sockBase->acceptor_.acceptor_ops_.Get();
-        /* 已建链 socket 的协商 ops 会在建链完成后释放（fd 复用可能命中旧表项），判空 */
+        SocketBase::HandshakeCtx *listen_hs = sockBase->Hs();
+        AcceptorOps *listenOps = (listen_hs != nullptr) ? listen_hs->acceptor.acceptor_ops_.Get() : nullptr;
+        /* 已建链 socket 的握手上下文/协商 ops 会在建链完成后释放（fd 复用可能命中旧表项），判空 */
         if (listenOps != nullptr) {
             SocketConnHelper::ExtractIpFromSockAddr(addr_tmp, listenOps->nego_peer_ip_,
                                                     sizeof(listenOps->nego_peer_ip_));
@@ -184,7 +185,7 @@ void Acceptor::TracePeerIp(int fd, const std::string &peerIp, int peerPort)
 #ifdef UBS_SPLIT_TRACE_ENABLED_COMPILE
     if (GlobalSetting::UBS_SPLIT_TRACE_ENABLED) {
         SocketPtr sock_obj = ArraySet<Socket>::GetInstance().GetItem(fd);
-        if (sock_obj != nullptr && sock_obj->split_trace_ != nullptr) {
+        if (sock_obj != nullptr && sock_obj->GetSplitTrace() != nullptr) {
             struct sockaddr_storage local_addr;
             socklen_t local_addr_len = sizeof(local_addr);
             if (getsockname(fd, (struct sockaddr *)&local_addr, &local_addr_len) == 0) {
@@ -310,17 +311,19 @@ Result Acceptor::DoAccept(int new_fd, const std::string &peerIp)
 #endif
 
     auto newSocket = RefConvert<Socket, SocketBase>(new_socket_obj);
-    newSocket->conn_info_.SetPeerIp(peerIp.c_str());
-    newSocket->conn_info_.peer_fd = new_fd;
-    newSocket->conn_info_.type_fd = 0;
+    if (RawConnInfoV4 *ci = newSocket->MutableConnInfo()) {
+        ci->SetPeerIp(peerIp.c_str());
+        ci->peer_fd = new_fd;
+        ci->type_fd = 0;
+    }
 
-    ret = newSocket->acceptor_.acceptor_ops_->Negotiate(new_socket_obj);
+    ret = newSocket->Hs()->acceptor.acceptor_ops_->Negotiate(new_socket_obj);
     if (ret != UBS_OK) {
         PROF_END(CORE_ACCEPT, false);
         return ret;
     }
     ArraySet<Socket>::GetInstance().OverrideItem(new_fd, new_socket_obj.Get());
-    ret = newSocket->acceptor_.acceptor_ops_->CreateSocketResources(new_socket_obj);
+    ret = newSocket->Hs()->acceptor.acceptor_ops_->CreateSocketResources(new_socket_obj);
     if (ret != UBS_OK) {
         ArraySet<Socket>::GetInstance().OverrideItem(new_fd, nullptr);
         PROF_END(CORE_ACCEPT, false);
@@ -328,13 +331,17 @@ Result Acceptor::DoAccept(int new_fd, const std::string &peerIp)
     }
 
     new_socket_obj->create_type_ = SOCK_CREATE_TYPE_ACCEPT;
-    newSocket->conn_info_.create_time = std::chrono::system_clock::now();
+    if (RawConnInfoV4 *ci = newSocket->MutableConnInfo()) {
+        ci->SetCreateTimeNow();
+    }
     /* 建链完成：身份信息已在 conn_info_ 上（不再回写 ops 的副本），
      * 钩子内收拢 EID 快照并释放协商 ops */
     newSocket->OnEstablished();
 
     if (GlobalSetting::UBS_TRACE_ENABLED) {
-        newSocket->GetStatsMgr()->UpdateTraceStats(Statistics::StatsMgr::CONN_COUNT, 1);
+        if (auto *mgr = newSocket->GetStatsMgr()) {
+            mgr->UpdateTraceStats(Statistics::StatsMgr::CONN_COUNT, 1);
+        }
     }
     //TODO: 优化建链成功的打印日志
     UBS_VLOG_DEBUG("UB connection has been successfully established new fd: %d\n", new_fd);

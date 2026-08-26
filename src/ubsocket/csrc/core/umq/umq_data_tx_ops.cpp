@@ -24,18 +24,32 @@
 
 namespace ock {
 namespace ubs {
-namespace umq {
+/* 去虚化合并：类本体已下沉到 ock::ubs；umq 命名空间符号经 using 引入 */
+using namespace umq;
+
+/* 生产实例（DataPlaneEntry 内）owner_ 非空：fd/句柄恒读 socket 本体；
+ * 独立实例（UT 栈对象等）回退构造参数。 */
+int DataTxOps::OwnerFd() const
+{
+    return owner_ != nullptr ? owner_->Fd() : fd_;
+}
+
+uint64_t DataTxOps::OwnerUmqh() const
+{
+    return owner_ != nullptr ? owner_->UmqHandle() : fallback_umqh_;
+}
+
 
 using namespace txstat; // TX-STAT: PostErr/POST_ERR_* 位于 txstat 命名空间
 
-uintptr_t UmqTxOps::AllocTxBuf(uint32_t size, uint32_t count)
+uintptr_t DataTxOps::AllocTxBuf(uint32_t size, uint32_t count)
 {
     PROF_START(UMQ_BUF_ALLOC);
     umq_buf_t *tx_buf_list = UmqApi::umq_buf_alloc(size, count, UMQ_INVALID_HANDLE, nullptr);
     if (tx_buf_list == nullptr) {
         PROF_END(UMQ_BUF_ALLOC, false);
         UBS_VLOG_ERR("[UMQ_API] umq_buf_alloc() failed for TX, local umq: %llu, ret: %p\n",
-                     static_cast<unsigned long long>(local_umqh_), tx_buf_list);
+                     static_cast<unsigned long long>(OwnerUmqh()), tx_buf_list);
         DpRearmTxInterrupt();
     } else {
         PROF_END(UMQ_BUF_ALLOC, true);
@@ -44,10 +58,10 @@ uintptr_t UmqTxOps::AllocTxBuf(uint32_t size, uint32_t count)
     return reinterpret_cast<uintptr_t>(tx_buf_list);
 }
 
-void UmqTxOps::ProcessTracePacket(const SocketPtr &sock, umq_buf_t *cur_buf, int seq_no, int i, uint64_t tx_total_len)
+void DataTxOps::ProcessTracePacket(const SocketPtr &sock, umq_buf_t *cur_buf, int seq_no, int i, uint64_t tx_total_len)
 {
     bool is_first = false;
-    auto *trace = sock->split_trace_;
+    auto *trace = sock->GetSplitTrace();
 
     auto try_assemble_header = [&](size_t offset, uint8_t *assembled, uint32_t &assembled_size) -> bool {
         auto *p_data = reinterpret_cast<uint8_t *>(cur_buf->buf_data) + offset;
@@ -158,11 +172,11 @@ void UmqTxOps::ProcessTracePacket(const SocketPtr &sock, umq_buf_t *cur_buf, int
     }
 }
 
-int UmqTxOps::PostSend(const SocketPtr &sock, uintptr_t buf, uint32_t batch, const ConverterPtr &cvt)
+int DataTxOps::PostSend(const SocketPtr &sock, uintptr_t buf, uint32_t batch, const ConverterPtr &cvt)
 {
     umq_buf_t *tx_buf_list = reinterpret_cast<umq_buf_t *>(buf);
     auto umq_socket = RefConvert<Socket, UmqSocket>(sock);
-    auto *trace = sock->split_trace_;
+    auto *trace = sock->GetSplitTrace();
     int flagEIO = -1;
     umq_buf_t *head_qbuf = QBUF_LIST_FIRST(&head_buf_);
     umq_buf_t *tail_qbuf = QBUF_LIST_FIRST(&tail_buf_);
@@ -206,7 +220,7 @@ int UmqTxOps::PostSend(const SocketPtr &sock, uintptr_t buf, uint32_t batch, con
             Block *block = DataToBlock(cur_buf->buf_data);
             if (block == nullptr) {
                 errno = EINVAL;
-                UBS_VLOG_ERR("failed to locate brpc block for TX data %p, fd: %d\n", cur_buf->buf_data, fd_);
+                UBS_VLOG_ERR("failed to locate brpc block for TX data %p, fd: %d\n", cur_buf->buf_data, OwnerFd());
                 for (umq_buf_t *b = cur_wr_first; b != cur_buf; b = QBUF_LIST_NEXT(b)) {
                     Block *prev = DataToBlock(b->buf_data);
                     if (prev != nullptr) {
@@ -225,7 +239,7 @@ int UmqTxOps::PostSend(const SocketPtr &sock, uintptr_t buf, uint32_t batch, con
         }
 
         if (moved_total_len == 0) {
-            UBS_VLOG_ERR("PostSend: moved_total_len=0, skip empty WR, fd: %d, batch: %u, i: %u\n", fd_, batch, i);
+            UBS_VLOG_ERR("PostSend: moved_total_len=0, skip empty WR, fd: %d, batch: %u, i: %u\n", OwnerFd(), batch, i);
             next_buf = cur_wr_first->qbuf_next;
             continue;
         }
@@ -278,7 +292,7 @@ int UmqTxOps::PostSend(const SocketPtr &sock, uintptr_t buf, uint32_t batch, con
     umq_buf_t *bad_qbuf = nullptr;
     TRACE_UPDATE_WRITE_LAST(trace, CORE_WRITE_UMQ_POST, cur_buf->data_size, tx_total_len);
     umq_io_option_t option = {UMQ_IO_OPTION_FLAG_DIRECTION, UMQ_IO_TX, UmqSetting::UMQ_IO_OPTION_DEFAULT_TP_HANDLE_IDX};
-    int ret = UmqApi::umq_post(local_umqh_, tx_buf_list, &option, &bad_qbuf);
+    int ret = UmqApi::umq_post(OwnerUmqh(), tx_buf_list, &option, &bad_qbuf);
 
     TRACE_UPDATE_WRITE_LAST_END(trace, CORE_WRITE_UMQ_POST);
     if (ret == UMQ_SUCCESS) {
@@ -287,7 +301,9 @@ int UmqTxOps::PostSend(const SocketPtr &sock, uintptr_t buf, uint32_t batch, con
         PROF_END(CORE_WRITE_UMQ_POST, true);
         if (GlobalSetting::UBS_TRACE_ENABLED) {
             SocketBasePtr sockptr = RefConvert<Socket, SocketBase>(sock);
-            sockptr->GetStatsMgr()->UpdateTraceStats(Statistics::StatsMgr::TX_PACKET_COUNT, batch);
+            if (auto *mgr = sockptr->GetStatsMgr()) {
+                mgr->UpdateTraceStats(Statistics::StatsMgr::TX_PACKET_COUNT, batch);
+            }
         }
         if (trace != nullptr) {
             while (!trace->pack_size_list.empty()) {
@@ -380,7 +396,7 @@ int UmqTxOps::PostSend(const SocketPtr &sock, uintptr_t buf, uint32_t batch, con
         } else {
             UBS_VLOG_ERR("[UMQ_API] umq_post() failed for TX, local umq: %llu, ret: %d, "
                          "mapped errno: %d(%s), original errno: %d\n",
-                         static_cast<unsigned long long>(local_umqh_), ret, errno,
+                         static_cast<unsigned long long>(OwnerUmqh()), ret, errno,
                          UmqErrnoConverter::GetErrorDescription(UmqOperation::WRITEV, ret), savedErrno);
             UMQ_POST_ERR_ADD(POST_ERR_OTHER); // TX-STAT
             flagEIO = 1;
@@ -393,7 +409,7 @@ int UmqTxOps::PostSend(const SocketPtr &sock, uintptr_t buf, uint32_t batch, con
             if (block != nullptr) {
                 block->DecRef();
             } else {
-                UBS_VLOG_ERR("failed to locate brpc block for bad TX data %p, fd: %d\n", cur->buf_data, fd_);
+                UBS_VLOG_ERR("failed to locate brpc block for bad TX data %p, fd: %d\n", cur->buf_data, OwnerFd());
             }
         }
         if (bad_qbuf == tx_buf_list) {
@@ -422,7 +438,9 @@ int UmqTxOps::PostSend(const SocketPtr &sock, uintptr_t buf, uint32_t batch, con
                                           _unsolicited_bytes, _unsignaled_wr_num, &buf_num);
             if (GlobalSetting::UBS_TRACE_ENABLED && buf_num > 0) {
                 SocketBasePtr sockptr = RefConvert<Socket, SocketBase>(sock);
-                sockptr->GetStatsMgr()->UpdateTraceStats(Statistics::StatsMgr::TX_PACKET_COUNT, buf_num);
+                if (auto *mgr = sockptr->GetStatsMgr()) {
+                    mgr->UpdateTraceStats(Statistics::StatsMgr::TX_PACKET_COUNT, buf_num);
+                }
             }
             if (trace != nullptr) {
                 // 要恢复的大小等于当前已发完的数据大小
@@ -467,7 +485,7 @@ int UmqTxOps::PostSend(const SocketPtr &sock, uintptr_t buf, uint32_t batch, con
         errno = UmqErrnoConverter::Convert(UmqOperation::WRITEV, ret, savedErrno);
         UBS_VLOG_ERR("[UMQ_API] umq_post() failed for TX without bad_qbuf, "
                      "local umq: %llu, ret: %d, mapped errno: %d(%s), original errno: %d\n",
-                     static_cast<unsigned long long>(local_umqh_), ret, errno,
+                     static_cast<unsigned long long>(OwnerUmqh()), ret, errno,
                      UmqErrnoConverter::GetErrorDescription(UmqOperation::WRITEV, ret), savedErrno);
         if (trace != nullptr) {
             while (!trace->pack_size_list.empty()) {
@@ -480,7 +498,7 @@ int UmqTxOps::PostSend(const SocketPtr &sock, uintptr_t buf, uint32_t batch, con
     return tx_total_len;
 }
 
-int UmqTxOps::PollTx(Socket *sock)
+int DataTxOps::PollTx(Socket *sock)
 {
     if (get_and_ack_event_) {
         // handle tx epollin epoll event
@@ -488,7 +506,7 @@ int UmqTxOps::PollTx(Socket *sock)
             PROF_START(CORE_WRITE_REARM);
             if (GetAndAckEvent() < 0) {
                 PROF_END(CORE_WRITE_REARM, false);
-                UBS_VLOG_ERR("WriteV GetAndAckEvent() failed, fd: %d, ret: %d, errno: %d, errmsg: %s\n", fd_, -1, errno,
+                UBS_VLOG_ERR("WriteV GetAndAckEvent() failed, fd: %d, ret: %d, errno: %d, errmsg: %s\n", OwnerFd(), -1, errno,
                              Func::Error2Str(errno));
                 return -1;
             }
@@ -521,24 +539,24 @@ int UmqTxOps::PollTx(Socket *sock)
     return 0;
 }
 
-ConverterPtr UmqTxOps::BuildIovConverter(const struct iovec *iov, int iovcnt)
+ConverterPtr DataTxOps::BuildIovConverter(const struct iovec *iov, int iovcnt)
 {
     auto umqConverter = MakeRef<UmqIovConverter>(iov, iovcnt);
     return RefConvert<UmqIovConverter, UbSocketBufConverter>(umqConverter);
 }
 
-ConverterPtr UmqTxOps::BuildBufferConverter(const void *buf, size_t size)
+ConverterPtr DataTxOps::BuildBufferConverter(const void *buf, size_t size)
 {
     auto umqConverter = MakeRef<UmqBufferConverter>(buf, size);
     return RefConvert<UmqBufferConverter, UbSocketBufConverter>(umqConverter);
 }
 
-int UmqTxOps::GetAndAckEvent()
+int DataTxOps::GetAndAckEvent()
 {
     int ret = 0;
     umq_interrupt_option_t option = {UMQ_INTERRUPT_FLAG_IO_DIRECTION, UMQ_IO_TX, UMQ_FD_IO};
     PROF_START(UMQ_GET_CQ_EVENT);
-    int events = UmqApi::umq_get_cq_event(local_umqh_, &option);
+    int events = UmqApi::umq_get_cq_event(OwnerUmqh(), &option);
     if (events == 0) {
         PROF_END(UMQ_GET_CQ_EVENT, true);
         return 0;
@@ -547,25 +565,25 @@ int UmqTxOps::GetAndAckEvent()
         int savedErrno = errno;
         errno = UmqErrnoConverter::Convert(UmqOperation::WRITEV, events, savedErrno);
         UBS_VLOG_ERR("[UMQ_API] umq_get_cq_event() failed, local umq: %llu, ret: %d, mapped: %d(%s), original: %d\n",
-                     static_cast<unsigned long long>(local_umqh_), events, errno,
+                     static_cast<unsigned long long>(OwnerUmqh()), events, errno,
                      UmqErrnoConverter::GetErrorDescription(UmqOperation::WRITEV, events), savedErrno);
         return -1;
     }
     PROF_END(UMQ_GET_CQ_EVENT, true);
     if ((ack_event_num_ += events) >= 1) {
         PROF_START(UMQ_ACK_INTERRUPT);
-        UmqApi::umq_ack_interrupt(local_umqh_, ack_event_num_, &option);
+        UmqApi::umq_ack_interrupt(OwnerUmqh(), ack_event_num_, &option);
         PROF_END(UMQ_ACK_INTERRUPT, true);
         ack_event_num_ = 0;
         // TODO: 返回值判断
         PROF_START(UMQ_REARM_INTERRUPT);
-        ret = UmqApi::umq_rearm_interrupt(local_umqh_, false, &option);
+        ret = UmqApi::umq_rearm_interrupt(OwnerUmqh(), false, &option);
         PROF_END(UMQ_REARM_INTERRUPT, ret == 0);
     }
     return 0;
 }
 
-int UmqTxOps::PollUmqTx(Socket *sock, bool poll_to_empty)
+int DataTxOps::PollUmqTx(Socket *sock, bool poll_to_empty)
 {
     uint32_t poll_total_cnt = 0;
     int poll_cnt = 0;
@@ -582,7 +600,7 @@ int UmqTxOps::PollUmqTx(Socket *sock, bool poll_to_empty)
     return 0;
 }
 
-int UmqTxOps::PollUmqTxOnce(Socket *sock)
+int DataTxOps::PollUmqTxOnce(Socket *sock)
 {
     PROF_START(CORE_WRITE_DO_TX_POLL);
     ops_error_code err_code = OK;
@@ -591,7 +609,7 @@ int UmqTxOps::PollUmqTxOnce(Socket *sock)
     return poll_cnt > 0 ? poll_cnt : 0;
 }
 
-void UmqTxOps::ForceDrainTx(Socket *sock)
+void DataTxOps::ForceDrainTx(Socket *sock)
 {
     /* poll_to_empty=true: drain all pending TX CQEs until umq_poll returns
      * 0 (first-empty-exit), reclaiming SQ slots. Used by the background
@@ -599,7 +617,7 @@ void UmqTxOps::ForceDrainTx(Socket *sock)
     (void)PollUmqTx(sock, true);
 }
 
-void UmqTxOps::QuickPollTx(Socket *sock)
+void DataTxOps::QuickPollTx(Socket *sock)
 {
     /* Single-shot poll: reclaim at most one batch of CQEs (POLL_BATCH_MAX=256)
      * without drain-to-empty. Bounds per-socket TX poll latency in the RX
@@ -608,7 +626,7 @@ void UmqTxOps::QuickPollTx(Socket *sock)
     (void)PollUmqTxOnce(sock);
 }
 
-void UmqTxOps::WakeUpTx(Socket *sock)
+void DataTxOps::WakeUpTx(Socket *sock)
 {
     bool need_fc_awake = need_fc_awake_.exchange(false, std::memory_order_acq_rel);
     auto sockBase = RefConvert<Socket, SocketBase>(sock);
@@ -618,7 +636,7 @@ void UmqTxOps::WakeUpTx(Socket *sock)
     }
 }
 
-bool UmqTxOps::Writable(const SocketPtr &sock)
+bool DataTxOps::Writable(const SocketPtr &sock)
 {
     // writev 热路径：调用方 DataTx::WriteV 持有 SocketPtr(sock) 保证本次调用内存活，
     // 无需自持引用；static_cast 省去 RefConvert 的 RTTI(dynamic_cast) + 两次原子 refcount。
@@ -640,7 +658,7 @@ bool UmqTxOps::Writable(const SocketPtr &sock)
     }
 }
 
-int UmqTxOps::DoUmqTxPoll(Socket *sock, ops_error_code &err_code)
+int DataTxOps::DoUmqTxPoll(Socket *sock, ops_error_code &err_code)
 {
     // RNR 反压 fatal 超时检查（周期触发点：active loop / TX timer / writev 尾部
     // QuickPollTx 均经此进入）。放在批处理前，纯 RNR 通知（无 wr_cnt 贡献）的
@@ -657,14 +675,14 @@ int UmqTxOps::DoUmqTxPoll(Socket *sock, ops_error_code &err_code)
     }
     umq_io_option_t poll_option = {UMQ_IO_OPTION_FLAG_DIRECTION, UMQ_IO_TX,
                                    UmqSetting::UMQ_IO_OPTION_DEFAULT_TP_HANDLE_IDX};
-    UmqTxHelper::PollArgs poll_args(local_umqh_, poll_option, err_code, sock);
+    UmqTxHelper::PollArgs poll_args(OwnerUmqh(), poll_option, err_code, sock);
     return UmqTxHelper::PollUmqTx(poll_args, [this, sock](umq_buf_t *qbuf) {
         // 异步关闭. 当前处于 writev 尾部, 等待下次 EPOLLIN 事件时关闭
         // brpc 总是会关注 EPOLLIN 事件, 将读端关闭会产生一次 epoll 事件, 之后 brpc 会尝试从 m_fd 读
         // 取数据, 预期返回 0 表示 EOF. 之后 brpc 会自动处理 socket 的关闭.
-        LibcApi::shutdown(fd_, SHUT_RD);
+        LibcApi::shutdown(OwnerFd(), SHUT_RD);
         // TX CQE 异常断链：记录实际 status，便于区分 status=99(RNR 重试耗尽) 等 fatal 码。
-        UBS_VLOG_WARN("closing socket fd=%d on TX CQE error, status: %lu\n", fd_,
+        UBS_VLOG_WARN("closing socket fd=%d on TX CQE error, status: %lu\n", OwnerFd(),
                       static_cast<unsigned long>(qbuf->status));
         sock->State(SOCK_STAT_CLOSE);
 
@@ -685,11 +703,11 @@ int UmqTxOps::DoUmqTxPoll(Socket *sock, ops_error_code &err_code)
     });
 }
 
-int UmqTxOps::DpRearmTxInterrupt()
+int DataTxOps::DpRearmTxInterrupt()
 {
     PROF_START(CORE_WRITE_REARM);
     umq_interrupt_option_t tx_option = {UMQ_INTERRUPT_FLAG_IO_DIRECTION, UMQ_IO_TX, UMQ_FD_IO};
-    int ret = UmqApi::umq_rearm_interrupt(local_umqh_, false, &tx_option);
+    int ret = UmqApi::umq_rearm_interrupt(OwnerUmqh(), false, &tx_option);
     if (ret == 0) {
         PROF_END(CORE_WRITE_REARM, true);
         errno = EAGAIN;
@@ -700,13 +718,13 @@ int UmqTxOps::DpRearmTxInterrupt()
     errno = UmqErrnoConverter::Convert(UmqOperation::WRITEV, ret, savedErrno);
     UBS_VLOG_ERR("[UMQ_API] umq_rearm_interrupt() failed for TX, local umq: %llu, "
                  "ret: %d, mapped errno: %d(%s), original errno: %d\n",
-                 static_cast<unsigned long long>(local_umqh_), ret, errno,
+                 static_cast<unsigned long long>(OwnerUmqh()), ret, errno,
                  UmqErrnoConverter::GetErrorDescription(UmqOperation::WRITEV, ret), savedErrno);
     PROF_END(CORE_WRITE_REARM, false);
     return -1;
 }
 
-Block *UmqTxOps::DataToBlock(void *data)
+Block *DataTxOps::DataToBlock(void *data)
 {
     umq_buf_t *qbuf = UmqApi::umq_data_to_head(data);
     if (qbuf == nullptr || qbuf->buf_data == nullptr) {
@@ -715,12 +733,15 @@ Block *UmqTxOps::DataToBlock(void *data)
     return reinterpret_cast<Block *>(qbuf->buf_data);
 }
 
-inline uint32_t UmqTxOps::IOBufSize()
+/* 去虚化后本方法被跨 TU 直接调用（原先经 vtable 间接、符号必然发射）：
+ * cpp 内 inline 定义在其它 TU 只留下未定义引用（ld: undefined reference，
+ * 见 issue #12）。去掉 inline，按普通外部符号发射。 */
+uint32_t DataTxOps::IOBufSize()
 {
     return UmqSetting::GetIOBufSize();
 }
 
-uint32_t UmqTxOps::HandleBadQBuf(const SocketPtr &sock, umq_buf_t *head_qbuf, umq_buf_t *bad_qbuf,
+uint32_t DataTxOps::HandleBadQBuf(const SocketPtr &sock, umq_buf_t *head_qbuf, umq_buf_t *bad_qbuf,
                                  umq_buf_t *last_head_qbuf, uint32_t batch, uint16_t unsolicited_wr_num,
                                  uint32_t unsolicited_bytes, uint16_t unsignaled_wr_num, uint32_t *buf_num)
 {
@@ -766,7 +787,7 @@ uint32_t UmqTxOps::HandleBadQBuf(const SocketPtr &sock, umq_buf_t *head_qbuf, um
     return total_size;
 }
 
-void UmqTxOps::FlushTx(Socket *sock, uint32_t timeout_ms)
+void DataTxOps::FlushTx(Socket *sock, uint32_t timeout_ms)
 {
     uint16_t threshold = GlobalSetting::UBS_TX_DEPTH - tx_queue_avail_num_.load(std::memory_order_acquire);
     if (threshold <= 0) {
@@ -835,7 +856,7 @@ void UmqTxOps::FlushTx(Socket *sock, uint32_t timeout_ms)
                     block->DecRef();
                 } else {
                     UBS_VLOG_ERR("failed to locate brpc block for cached TX data %p, fd: %d\n", cur_qbuf->buf_data,
-                                 fd_);
+                                 OwnerFd());
                 }
                 cur_qbuf = QBUF_LIST_NEXT(cur_qbuf);
             }
@@ -859,6 +880,6 @@ void UmqTxOps::FlushTx(Socket *sock, uint32_t timeout_ms)
     }
 }
 
-} // namespace umq
+
 } // namespace ubs
 } // namespace ock

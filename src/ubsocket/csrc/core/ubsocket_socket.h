@@ -20,6 +20,7 @@
 #include "ubsocket_core_types.h"
 #include "ubsocket_data_rx.h"
 #include "ubsocket_data_tx.h"
+#include "core/umq/umq_data_plane.h"
 #include "ubsocket_event_epoll.h"
 #include "ubsocket_socket_acceptor.h"
 #include "ubsocket_socket_connector.h"
@@ -32,14 +33,42 @@ using SocketBasePtr = Ref<SocketBase>;
 
 class SocketBase : public Socket {
 public:
+    /* 握手期上下文：acceptor 壳 + 惰性 connector。两者只在握手期有意义——
+     * UMQ 链路在 OnEstablished 收尾时整体释放（监听/TCP 链路随析构释放），
+     * 稳态链路不再为 24B Acceptor 壳 + connector 指针付费。 */
+    struct HandshakeCtx {
+        Acceptor acceptor;              /* acceptor of ubsocket */
+        Connector *connector = nullptr; /* connector of ubsocket（Connect 首次调用惰性创建） */
+        ~HandshakeCtx()
+        {
+            if (connector != nullptr) {
+                delete connector;
+                connector = nullptr;
+            }
+        }
+    };
+
+
     static Result Create(int fd, SocketType t, SocketPtr &sock);
 
     static Result GenerateSocketCommOps(const SocketPtr &sock);
 
 public:
-    /* stats_mgr_ 成员构造时已完成初始化；此处不再重复调用 InitStatsMgr（原先的
-     * 二次调用使每链路 Recorder 数量翻倍至 16 个，是统计内存翻倍的来源之一） */
-    SocketBase(int fd, SocketType type) : Socket(fd, type) {}
+    /* Per-link statistics (8 recorders, 72 B) only exist when UBS_TRACE_ENABLED:
+     * every UpdateTraceStats call site is gated by that flag, and the flag is
+     * fixed at process init, so a socket created with tracing off can never be
+     * asked to record. Allocated once here (not lazily on the data path); the
+     * CLI/output readers tolerate a null manager. Saves 64 B per link when
+     * tracing is off (the common production setting). */
+    SocketBase(int fd, SocketType type) : Socket(fd, type)
+    {
+        if (GlobalSetting::UBS_TRACE_ENABLED) {
+            SocketExt *ext = EnsureExt();
+            if (ext != nullptr) {
+                ext->stats_mgr = new (std::nothrow) Statistics::StatsMgr();
+            }
+        }
+    }
 
     ~SocketBase() override
     {
@@ -49,9 +78,13 @@ public:
                 Statistics::StatsMgr::SubMActiveConnCount();
             }
         }
-        if (connector_ != nullptr) {
-            delete connector_;
-            connector_ = nullptr;
+        SocketExt *ext = ExtOrNull();
+        if (ext != nullptr) {
+            /* 本层拥有的侧车槽：握手上下文与 trace 统计（侧车本体由 ~Socket 释放） */
+            delete static_cast<HandshakeCtx *>(ext->hs);
+            ext->hs = nullptr;
+            delete ext->stats_mgr;
+            ext->stats_mgr = nullptr;
         }
     }
 
@@ -168,17 +201,44 @@ public:
         return false;
     }
 
+    /* 数据面壳/ops 直达访问器：条目未装配（握手前/表分配失败）时为 nullptr。
+     * 已建链上下文（poller/bigdata/数据路径）条目恒存在。 */
     DataRx *GetRx()
     {
-        return &rx_;
+        umq::DataPlaneEntry *e = umq::DataPlaneTable::Live(raw_socket_);
+        return e != nullptr ? &e->rxw : nullptr;
     }
     DataTx *GetTx()
     {
-        return &tx_;
+        umq::DataPlaneEntry *e = umq::DataPlaneTable::Live(raw_socket_);
+        return e != nullptr ? &e->txw : nullptr;
     }
+    /* 经壳转发而非直取条目内 ops：生产路径两者等价（Generate 把壳指向条目），
+     * 但保留壳指针这一"可替换接缝"——UT 以栈上 mock ops 注入壳（见
+     * tx_unified_poller UT），直取会把 mock 短路。 */
+    DataTxOps *GetTxOps()
+    {
+        umq::DataPlaneEntry *e = umq::DataPlaneTable::Live(raw_socket_);
+        return e != nullptr ? e->txw.GetTxOps() : nullptr;
+    }
+    DataRxOps *GetRxOps()
+    {
+        umq::DataPlaneEntry *e = umq::DataPlaneTable::Live(raw_socket_);
+        return e != nullptr ? e->rxw.GetRxOps() : nullptr;
+    }
+    /* nullptr when UBS_TRACE_ENABLED is off — callers on the data path are
+     * gated by that flag; CLI/output readers must null-check. */
     Statistics::StatsMgr *GetStatsMgr()
     {
-        return &stats_mgr_;
+        SocketExt *ext = ExtOrNull();
+        return ext != nullptr ? ext->stats_mgr : nullptr;
+    }
+
+    /* 握手期上下文槽（存于 SocketExt，类型由本层收敛） */
+    HandshakeCtx *Hs() const noexcept
+    {
+        SocketExt *ext = ExtOrNull();
+        return ext != nullptr ? static_cast<HandshakeCtx *>(ext->hs) : nullptr;
     }
 
 private:
@@ -190,10 +250,6 @@ protected:
     Result EnsureConnector(const SocketPtr &sock);
 
 protected:
-    DataTx tx_;                      /* take charge of send */
-    DataRx rx_;                      /* take charge of receive */
-    Acceptor acceptor_;              /* acceptor of ubsocket（按值内嵌，仅 ~24B，省去堆分配与指针） */
-    Connector *connector_ = nullptr; /* connector of ubsocket */
     /* Which host epoll this socket is registered in (nullptr = not yet). Read
      * lock-free by the share-JFR RX runner while another thread is doing the
      * epoll_ctl(ADD): see the handoff protocol at UmqSocket::SetAddedEpollFd. */
@@ -205,8 +261,6 @@ protected:
         // tx 已释放出资源，可写。其余 bit1-bit31 表示版本号，
         // 用以判断在 umq_post 过程中如果有可写通知的情况
 
-    Statistics::StatsMgr stats_mgr_ = {};
-
     friend class DataTx;
     friend class DataRx;
     friend class Acceptor;
@@ -215,33 +269,51 @@ protected:
 
 ALWAYS_INLINE int SocketBase::Accept(const SocketPtr &sock, struct sockaddr *address, socklen_t *address_len)
 {
-    if (!acceptor_.HasOps()) {
+    HandshakeCtx *hs = Hs();
+    if (hs == nullptr || !hs->acceptor.HasOps()) {
         errno = EINVAL;
         return UBS_ERROR;
     }
 
-    return acceptor_.Accept(sock, address, address_len);
+    return hs->acceptor.Accept(sock, address, address_len);
 }
 
 ALWAYS_INLINE int SocketBase::Connect(const SocketPtr &sock, const struct sockaddr *address, socklen_t address_len)
 {
     /* connector 惰性创建：首次 connect 时构建（accepted 链路不再为其付出 ~0.3KB） */
-    if (connector_ == nullptr && EnsureConnector(sock) != UBS_OK) {
+    if ((Hs() == nullptr || Hs()->connector == nullptr) && EnsureConnector(sock) != UBS_OK) {
         errno = ENOMEM;
         return UBS_ERROR;
     }
 
-    return connector_->Connect(sock, address, address_len);
+    return Hs()->connector->Connect(sock, address, address_len);
 }
 
 ALWAYS_INLINE int SocketBase::WriteV(const SocketPtr &sock, const struct iovec *iov, int iovcnt)
 {
-    return tx_.WriteV(sock, iov, iovcnt);
+    /* TCP 直通在此短路（原在 DataTx::WriteV 内）；UMQ 链路经数据面条目 */
+    if (State() == SOCK_STAT_RAW_ESTABLISHED) {
+        return LibcApi::writev(raw_socket_, iov, iovcnt);
+    }
+    umq::DataPlaneEntry *e = umq::DataPlaneTable::Live(raw_socket_);
+    if (e == nullptr) {
+        errno = ENOTCONN;
+        return UBS_ERROR;
+    }
+    return e->txw.WriteV(sock, iov, iovcnt);
 }
 
 ALWAYS_INLINE int SocketBase::ReadV(const SocketPtr &sock, const struct iovec *iov, int iovcnt)
 {
-    return rx_.ReadV(sock, iov, iovcnt);
+    if (State() == SOCK_STAT_RAW_ESTABLISHED) {
+        return LibcApi::readv(raw_socket_, iov, iovcnt);
+    }
+    umq::DataPlaneEntry *e = umq::DataPlaneTable::Live(raw_socket_);
+    if (e == nullptr) {
+        errno = ENOTCONN;
+        return UBS_ERROR;
+    }
+    return e->rxw.ReadV(sock, iov, iovcnt);
 }
 
 ALWAYS_INLINE EventPoll *SocketBase::GetAddedEpollFd(epoll_data_t &data) const

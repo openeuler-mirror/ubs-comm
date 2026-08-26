@@ -141,7 +141,7 @@ ALWAYS_INLINE int UmqShareJfrEpollRunnerOps::ProcessOneEvent(const struct epoll_
                          static_cast<unsigned long long>(umqSock->UmqHandle()), pollNum, errno,
                          UmqErrnoConverter::GetErrorDescription(UmqOperation::READV, pollNum), savedErrno);
         }
-        if (umqSock->GetRx()->GetRxOps()->RearmRxInterrupt() < 0) {
+        if (umqSock->GetRxOps()->RearmRxInterrupt() < 0) {
             UBS_VLOG_ERR("Rearm sub umq failed, socket fd:%d\n", socket_object->raw_socket_);
         }
         return -1;
@@ -162,10 +162,10 @@ void UmqShareJfrEpollRunnerOps::HandleSubUmqPollBuffers(Socket *socketObject, um
     for (int i = 0; i < pollNum; ++i) {
         if (buf[i]->status != 0) {
             if (buf[i]->status != UMQ_FAKE_BUF_FC_UPDATE) {
-                auto rxOps = dynamic_cast<UmqRxOps *>(umqSock->GetRx()->GetRxOps());
+                auto rxOps = umqSock->GetRxOps(); /* 去虚化后 UmqRxOps == DataRxOps，无需 dynamic_cast */
                 rxOps->HandleErrorRxCqe(buf[i]);
             } else {
-                auto txOps = dynamic_cast<UmqTxOps *>(umqSock->GetTx()->GetTxOps());
+                auto txOps = dynamic_cast<UmqTxOps *>(umqSock->GetTxOps());
                 txOps->WakeUpTx(socketObject);
             }
             QBUF_LIST_NEXT(buf[i]) = nullptr;
@@ -209,7 +209,7 @@ do_rearm:
         if (socket_ptr.Get() == nullptr) {
             continue;
         }
-        auto *trace = socket_ptr->split_trace_;
+        auto *trace = socket_ptr->GetSplitTrace();
         TRACE_UPDATE_EPOLL_DETAIL_BY_FD(trace, socket_ptr->raw_socket_, CORE_EPOLL_REARM,
                                         traceTime_.umq_rearm_start_timestamp_, traceTime_.umq_rearm_end_timestamp_);
         TRACE_TRY_SWAP_EPOLL(trace);
@@ -596,7 +596,7 @@ void UmqShareJfrEpollRunnerOps::SiftSocketEventsWithUmqBuffers(umq_buf_t **buf, 
             // 流控报文错误需要透传给具体 socket 对象，主动触发断链
         }
 
-        auto *trace = socket_ptr->split_trace_;
+        auto *trace = socket_ptr->GetSplitTrace();
         if (trace != nullptr) {
             if (traced_socket_fds_.find(socket_ptr->raw_socket_) == traced_socket_fds_.end()) {
                 traced_socket_fds_.insert(socket_ptr->raw_socket_);
@@ -638,7 +638,7 @@ void UmqShareJfrEpollRunnerOps::SiftSocketEventsWithUmqBuffers(umq_buf_t **buf, 
                     continue;
                 }
                 if (UbsBigdata::HandleRxControl(socket_ptr, buf[i])) {
-                    auto *tx_ops = ((UmqSocket *)socket_ptr.Get())->GetTx()->GetTxOps();
+                    auto *tx_ops = umq_sock_ptr->GetTxOps();
                     if (tx_ops != nullptr) {
                         // Dedup per (batch, socket): only the first big_ctrl on a
                         // given socket in this umq_poll batch triggers a TX poll.
