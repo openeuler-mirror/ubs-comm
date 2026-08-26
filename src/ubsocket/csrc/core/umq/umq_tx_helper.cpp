@@ -84,7 +84,7 @@ int UmqTxHelper::PollUmqTxInternal(PollArgs &poll_args, ICallback &error_cb)
         }
         // RNR 软反压通知：URMA 透传 RNR 但仍在重传 WR，这里不做断链，而是
         // 置位反压状态（抑制 EPOLLOUT / writev 返回 EAGAIN），数据 WR 仍在途。
-        if (buf[i] != nullptr && buf[i]->status == UMQ_BUF_RNR_RETRY_CNT_EXC_ERR &&
+        if (buf[i] != nullptr && buf[i]->status == UMQ_BUF_RNR_RETRY_CNT_EXC &&
             GlobalSetting::UBS_RNR_BACKPRESSURE_ENABLED) {
             HandleRnrNotify(poll_args.sock, buf[i], rnr_notify_fds);
             continue;
@@ -352,13 +352,6 @@ void UmqTxHelper::LogTxCqeErrorMsg(umq_buf_t *buf, Socket *sock)
             break;
 
         case UMQ_BUF_RNR_RETRY_CNT_EXC_ERR:
-            UBS_VLOG_ERR("[UMQ_CQE] cqe error: remote jetty has no enough RQE\n");
-            break;
-
-        case UMQ_BUF_RNR_RETRY_CNT_EXC_ERR_FATAL:
-            /* URMA 透传的 RNR 重试彻底失败新码（fatal）：区别于
-             * UMQ_BUF_RNR_RETRY_CNT_EXC_ERR(=10, 软反压信号)，本码走通用
-             * error_cb 断链路径，此处仅补充日志跟踪。 */
             UBS_VLOG_ERR("[UMQ_CQE] cqe error: RNR retry exhausted (fatal), status=%lu\n",
                          static_cast<unsigned long>(buf->status));
             if (buf->qbuf_ext != nullptr) {
@@ -369,6 +362,14 @@ void UmqTxHelper::LogTxCqeErrorMsg(umq_buf_t *buf, Socket *sock)
                     static_cast<UmqSocket *>(rnr_sock.Get())->OnRnrTimeout();
                 }
             }
+            break;
+
+        case UMQ_BUF_RNR_RETRY_CNT_EXC:
+            /* URMA 透传的 RNR 软反压信号（status=99）：正常由 PollUmqTxInternal
+             * 的软反压拦截处理（HandleRnrNotify，不断链）。仅在
+             * UBS_RNR_BACKPRESSURE_ENABLED=false 时落此（旧行为断链），仅打日志。 */
+            UBS_VLOG_ERR("[UMQ_CQE] cqe error: RNR soft backpressure signal (backpressure disabled), status=%lu\n",
+                         static_cast<unsigned long>(buf->status));
             break;
 
         case UMQ_BUF_WR_FLUSH_ERR:
