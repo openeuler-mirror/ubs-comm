@@ -17,6 +17,11 @@
 #include "common/ubsocket_defines.h"
 #include "profiling/trace/ubsocket_trace.h"
 
+/* StatsMgr 定义于全局 ::Statistics 命名空间（statistics_statsmgr.h）；此处仅前置声明 */
+namespace Statistics {
+class StatsMgr;
+}
+
 namespace ock {
 namespace ubs {
 enum SocketState : uint8_t
@@ -72,24 +77,67 @@ struct ConnInfo {
 };
 
 struct RawConnInfoV4 {
-    /* 定长 IP 字符串：std::string 每链路一份堆分配（IPv6 超 SSO 还会二次分配），
-     * 改为 INET6_ADDRSTRLEN 内联缓冲，消除 basic_string::_M_mutate 热点 */
-    char peer_ip[INET6_ADDRSTRLEN] = {}; // 对端IP地址
-    int peer_fd = -1;                    // 对端socket fd
-    int type_fd = 0;                     // 0 server; 1 client
-    std::chrono::system_clock::time_point create_time;
+    /* 二进制对端地址 + 秒粒度建链时间：原实现为 46B 字符串缓冲 + 8B time_point
+     * （64B/链路），而地址只在 CLI 查询与个别错误日志时才需要字符串形态、
+     * CLI 展示的建链时间本就是秒——改为存 16B 二进制地址（v4 占前 4 字节）
+     * 与 u32 epoch 秒，查询时 inet_ntop 现场重建（28B/链路）。 */
+    uint8_t peer_addr[16] = {};   // 对端地址二进制（v4 取前 4 字节）
+    int32_t peer_fd = -1;         // 对端socket fd
+    uint32_t create_time_sec = 0; // 建链时刻（epoch 秒）
+    uint8_t type_fd = 0;          // 0 server; 1 client
+    uint8_t addr_family = 0;      // 0 未设置；AF_INET / AF_INET6
 
     void SetPeerIp(const char *ip)
     {
-        int ret = snprintf(peer_ip, sizeof(peer_ip), "%s", (ip != nullptr) ? ip : "");
-        if (ret < 0) {
-            peer_ip[0] = '\0';
+        if (ip != nullptr && inet_pton(AF_INET, ip, peer_addr) == 1) {
+            addr_family = AF_INET;
+        } else if (ip != nullptr && inet_pton(AF_INET6, ip, peer_addr) == 1) {
+            addr_family = AF_INET6;
+        } else {
+            /* 上游恒为 inet_ntop 产物；异常输入按未设置处理（重建为空串） */
+            addr_family = 0;
         }
+    }
+
+    /* buf 建议至少 INET6_ADDRSTRLEN；未设置/失败得到空串，返回 buf */
+    const char *GetPeerIpStr(char *buf, size_t len) const
+    {
+        if (len == 0) {
+            return buf;
+        }
+        buf[0] = '\0';
+        if (addr_family != 0) {
+            inet_ntop(addr_family, peer_addr, buf, static_cast<socklen_t>(len));
+        }
+        return buf;
+    }
+
+    void SetCreateTimeNow()
+    {
+        create_time_sec = static_cast<uint32_t>(std::chrono::duration_cast<std::chrono::seconds>(
+                                                    std::chrono::system_clock::now().time_since_epoch())
+                                                    .count());
     }
 };
 
 class Socket;
 using SocketPtr = Ref<Socket>;
+
+class SplitTrace;
+
+/* 单 ext 侧车：把"每链路必有但不在每包路径上"的身份/诊断/生命周期指针从
+ * Socket 对象移到一块惰性分配的侧车里——对象本体只留 8B 指针。
+ * 各层通过本结构的槽位存取自己的部分（跨层指针以 void* 存放、由所属层的
+ * 访问器做类型收敛，见 SocketBase/UmqSocket 的包装方法）。 */
+struct SocketExt {
+    RawConnInfoV4 conn_info;                      /* 连接身份（对端地址/角色/建链秒） */
+    SplitTrace *split_trace = nullptr;            /* 分段 trace（trace 模式） */
+    Statistics::StatsMgr *stats_mgr = nullptr;    /* SocketBase：trace 统计（惰性） */
+    void *hs = nullptr;                           /* SocketBase::HandshakeCtx*（建链期，完成即释放） */
+    std::atomic<void *> eids_entry{nullptr};      /* umq::PeerEidTable::Entry* */
+    std::atomic<void *> cold{nullptr};            /* umq::UmqSocketCold* */
+    std::atomic<void *> bigdata{nullptr};         /* UbsBigdataSocketState* */
+};
 
 class Socket {
 public:
@@ -98,24 +146,28 @@ public:
     }
     virtual ~Socket()
     {
-        if (split_trace_ != nullptr) {
-            TRACE_FLUSH(split_trace_);
-            delete split_trace_;
-            split_trace_ = nullptr;
-            split_trace_count_.fetch_sub(1);
+        SocketExt *ext = ext_.load(std::memory_order_acquire);
+        if (ext != nullptr) {
+            if (ext->split_trace != nullptr) {
+                TRACE_FLUSH(ext->split_trace);
+                delete ext->split_trace;
+                ext->split_trace = nullptr;
+                split_trace_count_.fetch_sub(1);
+            }
+            delete ext;
         }
     }
 
     ALWAYS_INLINE SocketState State() const noexcept
     {
-        return state_;
+        return state_.load(std::memory_order_acquire);
     }
 
     void State(SocketState state)
     {
-        state_ = state;
+        state_.store(state, std::memory_order_release);
         if (state == SOCK_STAT_CLOSE) {
-            TRACE_FLUSH(split_trace_);
+            TRACE_FLUSH(GetSplitTrace());
         }
     }
 
@@ -143,7 +195,15 @@ public:
         while (current_count < GlobalSetting::UBS_SPLIT_TRACE_MAX_SOCKETS) {
             uint32_t new_count = current_count + 1;
             if (split_trace_count_.compare_exchange_weak(current_count, new_count, std::memory_order_acq_rel)) {
-                split_trace_ = new SplitTrace();
+                SocketExt *ext = EnsureExt();
+                if (ext == nullptr) {
+                    split_trace_count_.fetch_sub(1);
+                    break;
+                }
+                ext->split_trace = new (std::nothrow) SplitTrace();
+                if (ext->split_trace == nullptr) {
+                    split_trace_count_.fetch_sub(1);
+                }
                 break;
             }
         }
@@ -153,7 +213,8 @@ public:
      * 无 connector 亦可判定角色：未走过 connect 路径即非 client */
     ALWAYS_INLINE bool IsClient() const noexcept
     {
-        return conn_info_.type_fd == 1;
+        const SocketExt *ext = ExtOrNull();
+        return ext != nullptr && ext->conn_info.type_fd == 1;
     }
 
 public:
@@ -168,10 +229,10 @@ public:
 public:
     DECLARE_REF_COUNT_VARIABLE;                               /* ref count int16_t */
     int raw_socket_ = -1;                                     /* fd of raw socket */
-    SocketState state_ = SOCK_STAT_INIT;                      /* state of ubsocket */
+    std::atomic<SocketState> state_{SOCK_STAT_INIT};            /* state of ubsocket */
     SocketType type_ = SocketType::SOCK_TYPE_TCP;             /* type of ubsocket */
     SocketCreateType create_type_ = SOCK_CREATE_TYPE_UNKNOWN; /* created because of what */
-    SplitTrace *split_trace_ = nullptr;
+
     /* TxCqePoller bookkeeping (see TxCqePoller::MarkActive / AddSocket):
      * tx_poller_active_ — this socket is in the poller's active set (needs
      *   per-round attention: in-flight TX WRs, pending/posted READs, deadline
@@ -182,7 +243,62 @@ public:
     std::atomic<bool> tx_poller_active_{false};
     std::atomic<int32_t> tx_poller_slot_{-1};
     static std::atomic<uint32_t> split_trace_count_;
-    RawConnInfoV4 conn_info_;                                 /* 连接身份（对端IP/fd/角色/建链时间） */
+    /* 单 ext 侧车（见 SocketExt）：CAS 惰性创建；分配失败时读者按空侧车降级 */
+    std::atomic<SocketExt *> ext_{nullptr};
+
+    SocketExt *ExtOrNull() const noexcept
+    {
+        return ext_.load(std::memory_order_acquire);
+    }
+    SocketExt *EnsureExt() noexcept
+    {
+        SocketExt *ext = ext_.load(std::memory_order_acquire);
+        if (ext != nullptr) {
+            return ext;
+        }
+        auto *candidate = new (std::nothrow) SocketExt();
+        if (candidate == nullptr) {
+            return nullptr;
+        }
+        if (!ext_.compare_exchange_strong(ext, candidate, std::memory_order_release, std::memory_order_acquire)) {
+            delete candidate;
+        } else {
+            ext = candidate;
+        }
+        return ext;
+    }
+    SplitTrace *GetSplitTrace() const noexcept
+    {
+        SocketExt *ext = ExtOrNull();
+        return ext != nullptr ? ext->split_trace : nullptr;
+    }
+    /* 连接身份访问器：读侧空侧车按"未设置"降级，写侧 EnsureExt 失败丢弃写入 */
+    const RawConnInfoV4 *ConnInfoOrNull() const noexcept
+    {
+        SocketExt *ext = ExtOrNull();
+        return ext != nullptr ? &ext->conn_info : nullptr;
+    }
+    RawConnInfoV4 *MutableConnInfo() noexcept
+    {
+        SocketExt *ext = EnsureExt();
+        return ext != nullptr ? &ext->conn_info : nullptr;
+    }
+    uint32_t CreateTimeSec() const noexcept
+    {
+        const RawConnInfoV4 *ci = ConnInfoOrNull();
+        return ci != nullptr ? ci->create_time_sec : 0;
+    }
+    const char *PeerIpStr(char *buf, size_t len) const noexcept
+    {
+        const RawConnInfoV4 *ci = ConnInfoOrNull();
+        if (ci != nullptr) {
+            return ci->GetPeerIpStr(buf, len);
+        }
+        if (len > 0) {
+            buf[0] = '\0';
+        }
+        return buf;
+    }
 };
 
 const std::string &SocketStateToStr(SocketState value);

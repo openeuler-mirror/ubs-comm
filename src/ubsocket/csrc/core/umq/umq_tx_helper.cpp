@@ -26,7 +26,7 @@ namespace umq {
 
 int UmqTxHelper::PollUmqTxInternal(PollArgs &poll_args, ICallback &error_cb)
 {
-    auto *trace = (poll_args.sock && !SplitTrace::SuppressTrace()) ? poll_args.sock->split_trace_ : nullptr;
+    auto *trace = (poll_args.sock && !SplitTrace::SuppressTrace()) ? poll_args.sock->GetSplitTrace() : nullptr;
     int raw_socket = poll_args.sock ? poll_args.sock->raw_socket_ : -1;
     umq_buf_t *buf[POLL_BATCH_MAX];
     uint64_t umq_poll_start = 0;
@@ -138,7 +138,7 @@ int UmqTxHelper::PollUmqTxInternal(PollArgs &poll_args, ICallback &error_cb)
         }
 
         auto umq_sk = RefStaticCast<UmqSocket>(sock);
-        auto tx_ops = umq_sk->GetTx()->GetTxOps();
+        auto tx_ops = umq_sk->GetTxOps();
 
         if (tx_ops == nullptr) {
             UBS_VLOG_DEBUG("Socket %d tx_ops is null, skipping tx_queue_avail update\n", fd);
@@ -181,7 +181,7 @@ int UmqTxHelper::ProcessTxCqe(umq_buf_t *start_qbuf, umq_buf_t *end_qbuf, Socket
     umq_buf_t *last_qbuf = nullptr;
     umq_buf_t *wr_first_buf;
     uint64_t decref_start = 0;
-    auto *trace = (sock && !SplitTrace::SuppressTrace()) ? sock->split_trace_ : nullptr;
+    auto *trace = (sock && !SplitTrace::SuppressTrace()) ? sock->GetSplitTrace() : nullptr;
     int raw_socket = sock ? sock->raw_socket_ : -1;
     bool do_trace = (trace != nullptr && is_first_cqe);
     if (do_trace) {

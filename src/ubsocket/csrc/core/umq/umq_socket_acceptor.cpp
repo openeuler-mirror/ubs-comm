@@ -33,8 +33,10 @@ Result UmqAcceptorOps::Negotiate(SocketPtr socketPtr)
     Result ret = AcceptNegotiate(socketPtr);
     if (!IsOk(ret)) {
         if (!IsDegradable(ret)) {
+            char peer_ip_buf[INET6_ADDRSTRLEN];
             UBS_VLOG_ERR("Failed to negotiate in accept,Peer eid:" EID_FMT ",Peer IP:%s, fd: %d\n",
-                         EID_ARGS(umq_conn_info_.peer_eid), socketPtr->conn_info_.peer_ip, fd);
+                         EID_ARGS(umq_conn_info_.peer_eid),
+                         socketPtr->PeerIpStr(peer_ip_buf, sizeof(peer_ip_buf)), fd);
         }
         return ret;
     }
@@ -576,15 +578,16 @@ Result UmqAcceptorOps::AcceptExchangeSocketIDs(const SocketPtr &socketPtr, int f
     uint32_t count = static_cast<uint32_t>(sendAllSocketIds.size());
     size_t dataSize = count * sizeof(uint32_t);
 
+    char peer_ip_buf[INET6_ADDRSTRLEN];
     if (SocketConnHelper::SendSocketData(fd, &count, sizeof(count), CONTROL_PLANE_TIMEOUT_MS) != sizeof(count)) {
-        UBS_VLOG_ERR("Failed to send local all socket ids in accept,Peer IP:%s, fd: %d\n", socketPtr->conn_info_.peer_ip,
-                     fd);
+        UBS_VLOG_ERR("Failed to send local all socket ids in accept,Peer IP:%s, fd: %d\n",
+                     socketPtr->PeerIpStr(peer_ip_buf, sizeof(peer_ip_buf)), fd);
         return UBS_ERROR;
     }
     if (SocketConnHelper::SendSocketData(fd, sendAllSocketIds.data(), dataSize, CONTROL_PLANE_TIMEOUT_MS) !=
         static_cast<ssize_t>(dataSize)) {
-        UBS_VLOG_ERR("Failed to send local all socket ids in accept,Peer IP:%s, fd: %d\n", socketPtr->conn_info_.peer_ip,
-                     fd);
+        UBS_VLOG_ERR("Failed to send local all socket ids in accept,Peer IP:%s, fd: %d\n",
+                     socketPtr->PeerIpStr(peer_ip_buf, sizeof(peer_ip_buf)), fd);
         return UBS_ERROR;
     }
 

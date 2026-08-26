@@ -204,6 +204,11 @@ target_compile_definitions(ubsocket_ring_queue_test
     UBSOCKET_UNIT_TEST
 )
 
+target_compile_options(ubsocket_ring_queue_test
+  PRIVATE
+    -fno-access-control
+)
+
 target_include_directories(ubsocket_ring_queue_test
   PRIVATE
     ${UBSOCKET_BASE_DIR}/csrc
@@ -237,6 +242,11 @@ target_compile_features(ubsocket_queue_heap_test
 target_compile_definitions(ubsocket_queue_heap_test
   PRIVATE
     UBSOCKET_UNIT_TEST
+)
+
+target_compile_options(ubsocket_queue_heap_test
+  PRIVATE
+    -fno-access-control
 )
 
 target_include_directories(ubsocket_queue_heap_test
@@ -307,6 +317,11 @@ target_compile_features(ubsocket_bitset_lock_seq_test
 target_compile_definitions(ubsocket_bitset_lock_seq_test
   PRIVATE
     UBSOCKET_UNIT_TEST
+)
+
+target_compile_options(ubsocket_bitset_lock_seq_test
+  PRIVATE
+    -fno-access-control
 )
 
 target_include_directories(ubsocket_bitset_lock_seq_test
@@ -445,6 +460,11 @@ target_compile_definitions(ubsocket_set_test
     UBSOCKET_UNIT_TEST
 )
 
+target_compile_options(ubsocket_set_test
+  PRIVATE
+    -fno-access-control
+)
+
 target_include_directories(ubsocket_set_test
   PRIVATE
     ${UBSOCKET_BASE_DIR}/csrc
@@ -511,6 +531,11 @@ target_compile_definitions(ubsocket_thread_pool_test
     UBSOCKET_UNIT_TEST
 )
 
+target_compile_options(ubsocket_thread_pool_test
+  PRIVATE
+    -fno-access-control
+)
+
 target_include_directories(ubsocket_thread_pool_test
   PRIVATE
     ${UBSOCKET_BASE_DIR}/csrc
@@ -542,6 +567,11 @@ target_compile_features(ubsocket_global_setting_test
 target_compile_definitions(ubsocket_global_setting_test
   PRIVATE
     UBSOCKET_UNIT_TEST
+)
+
+target_compile_options(ubsocket_global_setting_test
+  PRIVATE
+    -fno-access-control
 )
 
 target_include_directories(ubsocket_global_setting_test
@@ -610,6 +640,11 @@ target_compile_features(ubsocket_version_test
 target_compile_definitions(ubsocket_version_test
   PRIVATE
     UBSOCKET_UNIT_TEST
+)
+
+target_compile_options(ubsocket_version_test
+  PRIVATE
+    -fno-access-control
 )
 
 target_include_directories(ubsocket_version_test
@@ -726,7 +761,6 @@ target_link_directories(ubsocket_gen_check_test
   PRIVATE
     ${UMQ_LIB_DIR}
     ${UMQ_QBUF_LIB_DIR}
-    ${UMQ_LIB_DIR}/umq_ub
 )
 
 target_link_libraries(ubsocket_gen_check_test
@@ -734,7 +768,6 @@ target_link_libraries(ubsocket_gen_check_test
     ubsocket_static
     umq
     umq_buf
-    umq_ub
     boundscheck
     GTest::gtest_main
     pthread
@@ -789,6 +822,220 @@ target_link_libraries(ubsocket_tx_unified_poller_test
 target_sources(ubsocket_tx_unified_poller_test
   PRIVATE
     ubsocket_tx_unified_poller_test.cpp
+)
+
+add_executable(ubsocket_link_trace_test "")
+add_test(NAME ubsocket_link_trace_test COMMAND ubsocket_link_trace_test)
+set_target_properties(ubsocket_link_trace_test PROPERTIES RUNTIME_OUTPUT_DIRECTORY ${PROJECT_BINARY_DIR})
+
+target_compile_features(ubsocket_link_trace_test
+  PRIVATE
+    cxx_std_17
+)
+
+target_compile_definitions(ubsocket_link_trace_test
+  PRIVATE
+    UBSOCKET_UNIT_TEST
+)
+
+target_compile_options(ubsocket_link_trace_test
+  PRIVATE
+    -fno-access-control
+)
+
+target_include_directories(ubsocket_link_trace_test
+  PRIVATE
+    ${UBSOCKET_BASE_DIR}/csrc
+    ${UBSOCKET_BASE_DIR}/csrc/common
+)
+
+target_link_libraries(ubsocket_link_trace_test
+  PRIVATE
+    ubsocket_static
+    boundscheck
+    GTest::gtest_main
+    pthread
+)
+
+target_sources(ubsocket_link_trace_test
+  PRIVATE
+    ubsocket_link_trace_test.cpp
+)
+
+add_executable(ubsocket_logger_test "")
+add_test(NAME ubsocket_logger_test COMMAND ubsocket_logger_test)
+set_target_properties(ubsocket_logger_test PROPERTIES RUNTIME_OUTPUT_DIRECTORY ${PROJECT_BINARY_DIR})
+
+target_compile_features(ubsocket_logger_test
+  PRIVATE
+    cxx_std_17
+)
+
+target_compile_definitions(ubsocket_logger_test
+  PRIVATE
+    UBSOCKET_UNIT_TEST
+)
+
+target_compile_options(ubsocket_logger_test
+  PRIVATE
+    -fno-access-control
+)
+
+target_include_directories(ubsocket_logger_test
+  PRIVATE
+    ${UBSOCKET_BASE_DIR}/csrc
+    ${UBSOCKET_BASE_DIR}/csrc/common
+)
+
+target_link_libraries(ubsocket_logger_test
+  PRIVATE
+    ubsocket_static
+    boundscheck
+    GTest::gtest_main
+    pthread
+)
+
+target_sources(ubsocket_logger_test
+  PRIVATE
+    ubsocket_logger_test.cpp
+)
+
+add_executable(ubsocket_data_rx_test "")
+add_test(NAME ubsocket_data_rx_test COMMAND ubsocket_data_rx_test)
+set_target_properties(ubsocket_data_rx_test PROPERTIES RUNTIME_OUTPUT_DIRECTORY ${PROJECT_BINARY_DIR})
+
+target_compile_features(ubsocket_data_rx_test
+  PRIVATE
+    cxx_std_17
+)
+
+target_compile_definitions(ubsocket_data_rx_test
+  PRIVATE
+    UBSOCKET_UNIT_TEST
+)
+
+target_compile_options(ubsocket_data_rx_test
+  PRIVATE
+    -fno-access-control
+)
+
+target_include_directories(ubsocket_data_rx_test
+  PRIVATE
+    ${UBSOCKET_BASE_DIR}/csrc
+    ${UBSOCKET_BASE_DIR}/csrc/common
+    ${UBSOCKET_BASE_DIR}/csrc/core
+    ${UBSOCKET_BASE_DIR}/csrc/core/umq
+    ${UBSOCKET_BASE_DIR}/csrc/iobuf
+    ${UBSOCKET_BASE_DIR}/csrc/profiling
+    ${UBSOCKET_BASE_DIR}/csrc/under_api
+    ${UBSOCKET_BASE_DIR}/../hcom/umq/include
+    ${UBSOCKET_BASE_DIR}/../hcom/umq/include/umq
+)
+
+target_link_libraries(ubsocket_data_rx_test
+  PRIVATE
+    ubsocket_static
+    boundscheck
+    mockcpp
+    GTest::gtest_main
+    pthread
+)
+
+target_sources(ubsocket_data_rx_test
+  PRIVATE
+    ubsocket_data_rx_test.cpp
+)
+
+add_executable(ubsocket_data_tx_test "")
+add_test(NAME ubsocket_data_tx_test COMMAND ubsocket_data_tx_test)
+set_target_properties(ubsocket_data_tx_test PROPERTIES RUNTIME_OUTPUT_DIRECTORY ${PROJECT_BINARY_DIR})
+
+target_compile_features(ubsocket_data_tx_test
+  PRIVATE
+    cxx_std_17
+)
+
+target_compile_definitions(ubsocket_data_tx_test
+  PRIVATE
+    UBSOCKET_UNIT_TEST
+)
+
+target_compile_options(ubsocket_data_tx_test
+  PRIVATE
+    -fno-access-control
+)
+
+target_include_directories(ubsocket_data_tx_test
+  PRIVATE
+    ${UBSOCKET_BASE_DIR}/csrc
+    ${UBSOCKET_BASE_DIR}/csrc/common
+    ${UBSOCKET_BASE_DIR}/csrc/core
+    ${UBSOCKET_BASE_DIR}/csrc/core/umq
+    ${UBSOCKET_BASE_DIR}/csrc/iobuf
+    ${UBSOCKET_BASE_DIR}/csrc/profiling
+    ${UBSOCKET_BASE_DIR}/csrc/under_api
+    ${UBSOCKET_BASE_DIR}/../hcom/umq/include
+    ${UBSOCKET_BASE_DIR}/../hcom/umq/include/umq
+)
+
+target_link_libraries(ubsocket_data_tx_test
+  PRIVATE
+    ubsocket_static
+    boundscheck
+    mockcpp
+    GTest::gtest_main
+    pthread
+)
+
+target_sources(ubsocket_data_tx_test
+  PRIVATE
+    ubsocket_data_tx_test.cpp
+)
+
+add_executable(ubsocket_event_epoll_test "")
+add_test(NAME ubsocket_event_epoll_test COMMAND ubsocket_event_epoll_test)
+set_target_properties(ubsocket_event_epoll_test PROPERTIES RUNTIME_OUTPUT_DIRECTORY ${PROJECT_BINARY_DIR})
+
+target_compile_features(ubsocket_event_epoll_test
+  PRIVATE
+    cxx_std_17
+)
+
+target_compile_definitions(ubsocket_event_epoll_test
+  PRIVATE
+    UBSOCKET_UNIT_TEST
+)
+
+target_compile_options(ubsocket_event_epoll_test
+  PRIVATE
+    -fno-access-control
+)
+
+target_include_directories(ubsocket_event_epoll_test
+  PRIVATE
+    ${UBSOCKET_BASE_DIR}/csrc
+    ${UBSOCKET_BASE_DIR}/csrc/common
+    ${UBSOCKET_BASE_DIR}/csrc/core
+    ${UBSOCKET_BASE_DIR}/csrc/core/umq
+    ${UBSOCKET_BASE_DIR}/csrc/iobuf
+    ${UBSOCKET_BASE_DIR}/csrc/profiling
+    ${UBSOCKET_BASE_DIR}/csrc/under_api
+    ${UBSOCKET_BASE_DIR}/../hcom/umq/include
+    ${UBSOCKET_BASE_DIR}/../hcom/umq/include/umq
+)
+
+target_link_libraries(ubsocket_event_epoll_test
+  PRIVATE
+    ubsocket_static
+    boundscheck
+    mockcpp
+    GTest::gtest_main
+    pthread
+)
+
+target_sources(ubsocket_event_epoll_test
+  PRIVATE
+    ubsocket_event_epoll_test.cpp
 )
 
 add_subdirectory(profiling)

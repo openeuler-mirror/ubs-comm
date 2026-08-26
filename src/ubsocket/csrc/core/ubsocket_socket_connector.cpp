@@ -56,7 +56,9 @@ int Connector::Connect(const SocketPtr &sock, const struct sockaddr *address, so
         SocketConnHelper::SetBlocking(raw_fd_);
     }
 
-    sock->conn_info_.type_fd = 1;
+    if (RawConnInfoV4 *ci = sock->MutableConnInfo()) {
+        ci->type_fd = 1;
+    }
     sock->create_type_ = SOCK_CREATE_TYPE_CONNECT;
 
     if (ret == UBS_OK) {
@@ -72,8 +74,10 @@ int Connector::Connect(const SocketPtr &sock, const struct sockaddr *address, so
     if (GlobalSetting::UBS_TRACE_ENABLED) {
         SocketBasePtr sockptr = RefConvert<Socket, SocketBase>(sock);
         if (sockptr != nullptr) {
-            sockptr->GetStatsMgr()->UpdateTraceStats(Statistics::StatsMgr::CONN_COUNT, 1);
-            sockptr->GetStatsMgr()->UpdateTraceStats(Statistics::StatsMgr::ACTIVE_OPEN_COUNT, 1);
+            if (auto *mgr = sockptr->GetStatsMgr()) {
+                mgr->UpdateTraceStats(Statistics::StatsMgr::CONN_COUNT, 1);
+                mgr->UpdateTraceStats(Statistics::StatsMgr::ACTIVE_OPEN_COUNT, 1);
+            }
         } else {
             UBS_VLOG_DEBUG("socket is Null, no UpdateTraceStats!");
         }
@@ -88,10 +92,8 @@ int Connector::Connect(const SocketPtr &sock, const struct sockaddr *address, so
 
 Connector::~Connector()
 {
-    if (GlobalSetting::UBS_TRACE_ENABLED) {
-        Statistics::StatsMgr::SubMConnCount();
-        Statistics::StatsMgr::SubMActiveConnCount();
-    }
+    /* CONN_COUNT/ACTIVE_CONN_COUNT 的递减已统一收敛到 SocketBase 析构，
+     * 此处不再单独递减，避免与内嵌 acceptor_ 造成双重递减。 */
 }
 } // namespace ubs
 } // namespace ock

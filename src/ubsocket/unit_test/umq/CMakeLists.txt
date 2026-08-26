@@ -59,6 +59,22 @@ target_sources(umq_setting_multi_level_test PRIVATE
     umq_setting_multi_level_test.cpp
 )
 
+add_umq_test(umq_setting_test)
+target_include_directories(umq_setting_test PRIVATE
+    ${UBSOCKET_BASE_DIR}/csrc
+    ${UBSOCKET_BASE_DIR}/csrc/core
+    ${UBSOCKET_BASE_DIR}/csrc/common
+    ${UBSOCKET_BASE_DIR}/csrc/iobuf
+    ${UBSOCKET_BASE_DIR}/csrc/under_api
+    ${UBSOCKET_BASE_DIR}/include
+)
+target_link_libraries(umq_setting_test PRIVATE
+    ubsocket_static mockcpp GTest::gtest_main pthread
+)
+target_sources(umq_setting_test PRIVATE
+    umq_setting_test.cpp
+)
+
 add_umq_test(umq_tx_helper_multi_level_test)
 target_include_directories(umq_tx_helper_multi_level_test PRIVATE
     ${UBSOCKET_BASE_DIR}/csrc
@@ -89,4 +105,39 @@ target_link_libraries(umq_zcopy_allocator_multi_level_test PRIVATE
 )
 target_sources(umq_zcopy_allocator_multi_level_test PRIVATE
     umq_zcopy_allocator_multi_level_test.cpp
+)
+
+add_umq_test(umq_buffer_receive_queue_test)
+target_include_directories(umq_buffer_receive_queue_test PRIVATE
+    ${UBSOCKET_BASE_DIR}/csrc
+    ${UBSOCKET_BASE_DIR}/csrc/core
+    ${UBSOCKET_BASE_DIR}/csrc/common
+    ${UBSOCKET_BASE_DIR}/csrc/iobuf
+    ${UBSOCKET_BASE_DIR}/csrc/under_api
+    ${UBSOCKET_BASE_DIR}/include
+)
+target_link_libraries(umq_buffer_receive_queue_test PRIVATE
+    ubsocket_static mockcpp GTest::gtest_main pthread
+)
+target_sources(umq_buffer_receive_queue_test PRIVATE
+    umq_buffer_receive_queue_test.cpp
+)
+
+add_umq_test(umq_conn_helper_test)
+target_include_directories(umq_conn_helper_test PRIVATE
+    ${UBSOCKET_BASE_DIR}/csrc
+    ${UBSOCKET_BASE_DIR}/csrc/core
+    ${UBSOCKET_BASE_DIR}/csrc/common
+    ${UBSOCKET_BASE_DIR}/csrc/iobuf
+    ${UBSOCKET_BASE_DIR}/csrc/under_api
+    ${UBSOCKET_BASE_DIR}/csrc/profiling
+    ${UBSOCKET_BASE_DIR}/csrc/profiling/impl
+    ${UBSOCKET_BASE_DIR}/csrc/profiling/statistics
+    ${UBSOCKET_BASE_DIR}/include
+)
+target_link_libraries(umq_conn_helper_test PRIVATE
+    ubsocket_static boundscheck mockcpp GTest::gtest_main pthread
+)
+target_sources(umq_conn_helper_test PRIVATE
+    umq_conn_helper_test.cpp
 )

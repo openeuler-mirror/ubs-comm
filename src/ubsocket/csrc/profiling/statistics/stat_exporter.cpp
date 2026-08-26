@@ -177,7 +177,8 @@ void StatExporter::ExportTxStat(const std::string &path, uint32_t pid, time_t ts
             return;
         }
         auto *umqSock = static_cast<UmqSocket *>(sock);
-        auto *txc = umqSock->GetUmqTxOps()->GetTxStatCounters();
+        auto *tx_ops = umqSock->GetUmqTxOps(); /* 数据面条目未装配（握手前）时为空 */
+        auto *txc = (tx_ops != nullptr) ? tx_ops->GetTxStatCounters() : nullptr;
         ofs << fd;
         if (txc != nullptr) {
             for (int i = 0; i < POST_ERR_MAX; ++i) {
@@ -215,7 +216,8 @@ void StatExporter::ExportRxStat(const std::string &path, uint32_t pid, time_t ts
             return;
         }
         auto *umqSock = static_cast<UmqSocket *>(sock);
-        auto *rxc = umqSock->GetUmqRxOps()->GetRxStatCounters();
+        auto *rx_ops = umqSock->GetUmqRxOps(); /* 数据面条目未装配（握手前）时为空 */
+        auto *rxc = (rx_ops != nullptr) ? rx_ops->GetRxStatCounters() : nullptr;
         ofs << fd;
         if (rxc != nullptr) {
             for (int i = 0; i < RX_POLL_ERR_MAX; ++i) {
