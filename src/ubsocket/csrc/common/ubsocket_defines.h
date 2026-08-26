@@ -140,7 +140,9 @@ inline SplitTraceLevel operator|(SplitTraceLevel lhs, SplitTraceLevel rhs)
 constexpr uint64_t CONTROL_PLANE_PROTOCOL_NEGOTIATION = 0xff52504341445054;
 constexpr uint32_t NEGOTIATE_SOCKET_ID_MAX_NUM = 256;
 constexpr uint32_t UMQ_BIND_INFO_SIZE_MAX = 8192;
-constexpr uint32_t NEGOTIATE_REQ_BUFFER_SIZE = 64;
+/* 方案B：NegotiateReq 尾部可携带客户端 bind_info（≤ UMQ_BIND_INFO_SIZE_MAX），
+ * 发送缓冲随之扩大：magic+version+len(16) + req(≤64) + size(8) + bind_info(8192)。 */
+constexpr uint32_t NEGOTIATE_REQ_BUFFER_SIZE = 8320;
 constexpr uint32_t DIVIDED_NUMBER = 2;
 constexpr uint32_t CACHE_LINE_ALIGNMENT = 64;
 constexpr uint16_t TX_HANDLE_THRESHOLD = 2;

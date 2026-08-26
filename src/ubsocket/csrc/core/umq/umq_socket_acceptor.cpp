@@ -104,7 +104,12 @@ Result UmqAcceptorOps::CreateSocketResources(SocketPtr socketPtr)
 
                 umq_used_ports_t used_ports = {.port = used_port_vector.data(),
                                                .num = static_cast<uint8_t>(used_port_vector.size())};
-                if (IsOk(ackRet)) {
+                const bool ack_carried = early_bound_;
+                early_bound_ = false; /* 方案B 一次性消费：重试轮走全新经典路径 */
+                if (ack_carried) {
+                    /* 方案B：create+bind 已在协商应答前完成，腿⑥ 已随应答送出 */
+                    ackRet = early_ack_ret_;
+                } else if (IsOk(ackRet)) {
                     ackRet = DoUbAccept(socketPtr, used_ports, early_prepared_);
                 }
                 early_prepared_ = false; // 一次性消费：重试轮走全新经典路径
@@ -117,7 +122,18 @@ Result UmqAcceptorOps::CreateSocketResources(SocketPtr socketPtr)
                                  EID_ARGS(umq_conn_info_.peer_eid), umq_conn_info_.peer_ip, fd);
                 }
 
-                if (peer_early_ack_) {
+                if (ack_carried) {
+                    /* 方案B：腿⑥ 已随协商应答送出——只收对端 ack（腿⑤） */
+                    if (SocketConnHelper::RecvSocketData(fd, &peerRet, sizeof(peerRet), CONTROL_PLANE_TIMEOUT_MS) !=
+                        sizeof(peerRet)) {
+                        UBS_VLOG_ERR("Failed to receive peer ack ret, Peer eid:" EID_FMT ",Peer IP:%s, fd: %d\n",
+                                     EID_ARGS(umq_conn_info_.peer_eid), umq_conn_info_.peer_ip, fd);
+                        return UBS_TCP_EXCHANGE;
+                    }
+                    if (IsDegradable(peerRet) && GlobalSetting::UBS_ENABLE_DEGRADE) {
+                        ackRet |= UBS_DEGRADABLE_MASK;
+                    }
+                } else if (peer_early_ack_) {
                     /* 交叉 ack：先发本端结果、再收对端 ack —— 两条消息在链路上交叉（与
                      * CpMsg 轮同型），客户端在本地 bind 期间即可收到应答，关键路径上省去
                      * 一个 RTT 等待；本端 executor 线程的 ack 等待也相应缩短。
@@ -277,6 +293,18 @@ Result UmqAcceptorOps::DoUbAccept(SocketPtr socketPtr, umq_used_ports_t &used_po
     UBS_VLOG_DEBUG("recv remote control message, fd: %d, cp msg size: %zu, bind info len: %lu\n", fd,
                    sizeof(remote_cp_msg), remote_cp_msg.queue_bind_info_size);
 
+    return BindPeerAndFinalize(socketPtr, used_ports, remote_cp_msg.queue_bind_info,
+                               remote_cp_msg.queue_bind_info_size);
+}
+
+
+/* DoUbAccept 的后半段：对端 bind_info 就绪后的 cooldown 校验 + umq_bind + prefill/
+ * 注册收尾。方案B 在协商应答前提前调用（req 携带对端 bind_info）；经典/方案A'
+ * 路径由 DoUbAccept 在收到 CpMsg 后调用。 */
+Result UmqAcceptorOps::BindPeerAndFinalize(SocketPtr socketPtr, umq_used_ports_t &used_ports, const uint8_t *info,
+                                           uint64_t info_len)
+{
+    auto umqSocket = RefConvert<Socket, UmqSocket>(socketPtr);
     // 光组网下会一次性使用所有 port，如果它出现在 cooldown 表中，则表示所有路径
     // 均已尝试过，无需再重试，可直接降级至 TCP.
     if (topo_type_ == UMQ_TOPO_TYPE_CLOS) {
@@ -296,7 +324,7 @@ Result UmqAcceptorOps::DoUbAccept(SocketPtr socketPtr, umq_used_ports_t &used_po
     gettimeofday(&start_tv, NULL);
     PROF_START(UMQ_BIND);
     int umq_ret =
-        UmqApi::umq_bind(umqSocket->UmqHandle(), remote_cp_msg.queue_bind_info, remote_cp_msg.queue_bind_info_size);
+        UmqApi::umq_bind(umqSocket->UmqHandle(), info, info_len);
     struct timeval end_tv;
     gettimeofday(&end_tv, NULL);
     long long costms = (end_tv.tv_sec - start_tv.tv_sec) * 1000LL + (end_tv.tv_usec - start_tv.tv_usec) / 1000LL;
@@ -550,8 +578,11 @@ Result UmqAcceptorOps::AcceptNegotiate(SocketPtr socketPtr)
     // 2. Minor/Patch差异适配 — 本次只记录，不做具体操作
 
     // 3. 读取NegotiateReq body — length-prefixed
-    NegotiateReq req{};
-    if (SocketConnHelper::RecvLengthPrefixed(fd, &req, sizeof(req), CONTROL_PLANE_TIMEOUT_MS) < 0) {
+    /* 方案B：按扩展布局接收——新客户端尾部携带其 bind_info；老客户端短 body
+     * 被零填充 ⇒ bind_info_size==0，自描述回退。 */
+    NegotiateReqExt req_ext{};
+    NegotiateReq &req = req_ext.req;
+    if (SocketConnHelper::RecvLengthPrefixed(fd, &req_ext, sizeof(req_ext), CONTROL_PLANE_TIMEOUT_MS) < 0) {
         UBS_VLOG_ERR("Failed to receive negotiate request in accept, fd: %d\n", fd);
         return UBS_ERROR;
     }
@@ -601,12 +632,37 @@ Result UmqAcceptorOps::AcceptNegotiate(SocketPtr socketPtr)
             GlobalSetting::UBS_NEGO_CARRY_BINDINFO && ((req.cap_flags & NEGO_CAP_CARRY_BINDINFO) != 0);
         early_prepared_ = false;
         bool rsp_sent = false;
+        /* 方案B：请求携带了客户端 bind_info、模式协商未降级（客户端按其提议模式
+         * 预建）且开关开 ⇒ 应答前完成 create+bind，把 bind 结果（腿⑥）随应答
+         * 送出；任一条件不满足则只走 方案A'（服务端 bind_info 随应答）或经典。 */
+        const bool req_carried = GlobalSetting::UBS_NEGO_REQ_CARRY_BINDINFO &&
+                                 ((req.cap_flags & NEGO_CAP_REQ_CARRY_BINDINFO) != 0) &&
+                                 req_ext.bind_info_size > 0 && req_ext.bind_info_size <= UMQ_BIND_INFO_SIZE_MAX &&
+                                 umqSocket->GetTransMode() == req.trans_mode;
+        early_bound_ = false;
+        early_ack_ret_ = UBS_OK;
         if (peer_nego_carry_) {
             NegotiateRspExt ext{};
             if (IsOk(PrepareLocalUmqEarly(socketPtr, ext))) {
                 ext.rsp = rsp;
                 ext.rsp.reserved[0] |= NEGO_CAP_CARRY_BINDINFO;
                 early_prepared_ = true;
+                if (req_carried) {
+                    std::vector<umq_port_id_t> early_ports = UmqBackend::GetUsedPorts();
+                    umq_used_ports_t early_used = {.port = early_ports.data(),
+                                                   .num = static_cast<uint8_t>(early_ports.size())};
+                    early_ack_ret_ = BindPeerAndFinalize(socketPtr, early_used, req_ext.bind_info,
+                                                         req_ext.bind_info_size);
+                    if (IsDegradable(early_ack_ret_) && !GlobalSetting::UBS_ENABLE_DEGRADE) {
+                        early_ack_ret_ = early_ack_ret_ - UBS_DEGRADABLE_MASK;
+                    }
+                    early_bound_ = true;
+                    ext.server_bind_ret = static_cast<int32_t>(early_ack_ret_);
+                    ext.rsp.reserved[0] |= NEGO_CAP_REQ_CARRY_BINDINFO;
+                    if (GlobalSetting::UBS_ENABLE_DEGRADE) {
+                        ext.rsp.reserved[0] |= NEGO_CAP_DEGRADE_CONSENT;
+                    }
+                }
                 const uint32_t wire_len =
                     static_cast<uint32_t>(offsetof(NegotiateRspExt, bind_info) + ext.bind_info_size);
                 if (SocketConnHelper::SendLengthPrefixed(fd, &ext, wire_len, CONTROL_PLANE_TIMEOUT_MS) < 0) {

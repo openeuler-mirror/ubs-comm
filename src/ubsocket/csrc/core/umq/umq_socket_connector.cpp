@@ -91,15 +91,39 @@ Result UmqConnectorOps::ConnectViaTfo(const SocketPtr &sock, const struct sockad
         }
     } else {
         UBS_VLOG_DEBUG("TFO Cookie exists, continue...\n");
-        return UBS_OK;
     }
-    errno = saved_sendto_errno;
-    return sendto_ret < 0 ? UBS_ERROR : UBS_OK;
+    if (sendto_ret < 0) {
+        errno = saved_sendto_errno;
+        return UBS_ERROR;
+    }
+    /* 方案B：req 尾部携带 bind_info 后 send_buf 可能超过单次 SYN 载荷（≈MSS）。
+     * 剩余字节在握手完成后的普通流上续发——服务端按 length-prefix 读满为止，
+     * 语义与 ub_sock_opt 路径完全一致。 */
+    if (sendto_ret < buf_len &&
+        SocketConnHelper::SendSocketData(raw_fd_, send_buf + sendto_ret, buf_len - sendto_ret,
+                                         CONTROL_PLANE_TIMEOUT_MS) != buf_len - sendto_ret) {
+        UBS_VLOG_ERR("TFO remainder send failed, sent: %zd, total: %d, errno %d\n", sendto_ret, buf_len, errno);
+        return UBS_ERROR;
+    }
+    return UBS_OK;
 }
 
 Result UmqConnectorOps::PrepareConnect(int new_fd, const struct sockaddr *address, socklen_t address_len,
                                        const SocketPtr &sock)
 {
+    /* 方案B：把本端 bind_info 挂上 NegotiateReq 需要先有本端 umq——预建从"协商
+     * RTT 内"提前到"发起连接前"（ub_sock_opt 下与 TCP 三次握手重叠；TFO 下这是
+     * SYN 携带的前置条件）。预建或取 bind_info 失败仅意味着本轮不携带（不置能力
+     * 位），自动回退 方案A'/经典 路径。 */
+    local_bind_info_len_ = 0;
+    if (GlobalSetting::UBS_NEGO_REQ_CARRY_BINDINFO) {
+        auto umq_socket_pre = RefConvert<Socket, UmqSocket>(sock);
+        TryPrecreateLocalUmq(umq_socket_pre);
+        if (precreate_done_) {
+            local_bind_info_len_ = UmqApi::umq_bind_info_get(umq_socket_pre->UmqHandle(), local_bind_info_,
+                                                             sizeof(local_bind_info_));
+        }
+    }
     Result ret = UBS_OK;
     UBHandshakeMode handshake_mode = GlobalSetting::UBS_HAND_SHAKE_MODE;
     if (handshake_mode == UBHandshakeMode::UB_SOCK_OPT) {
@@ -233,15 +257,19 @@ Result UmqConnectorOps::CreateSocketResources(const SocketPtr &sock)
                     UBS_VLOG_ERR("Failed to finish ub bind in connect, Peer eid:" EID_FMT ", Peer IP:%s, fd: %d\n",
                                  EID_ARGS(umq_conn_info_.peer_eid), umq_conn_info_.peer_ip, raw_fd_);
                 }
+const bool ack_carried = peer_req_carry_consumed_;
+                peer_req_carry_consumed_ = false; /* 一次性消费：重试轮回退经典 ack 轮 */
                 if (SocketConnHelper::SendSocketData(raw_fd_, &ack_ret, sizeof(ack_ret), CONTROL_PLANE_TIMEOUT_MS) !=
                     sizeof(ack_ret)) {
                     UBS_VLOG_ERR("Failed to send ack ret, Peer eid:" EID_FMT ",Peer IP:%s, fd: %d\n",
                                  EID_ARGS(umq_conn_info_.peer_eid), umq_conn_info_.peer_ip, raw_fd_);
                     return UBS_TCP_EXCHANGE;
                 }
-
-                if (SocketConnHelper::RecvSocketData(raw_fd_, &peer_ret, sizeof(peer_ret), CONTROL_PLANE_TIMEOUT_MS) !=
-                    sizeof(peer_ret)) {
+                if (ack_carried) {
+                    /* 方案B：腿⑥ 已随协商应答到达（server_bind_ret），免收 */
+                    peer_ret = peer_carried_ack_;
+                } else if (SocketConnHelper::RecvSocketData(raw_fd_, &peer_ret, sizeof(peer_ret),
+                                                            CONTROL_PLANE_TIMEOUT_MS) != sizeof(peer_ret)) {
                     UBS_VLOG_ERR("Failed to receive peer ack ret, Peer eid:" EID_FMT ",Peer IP:%s, fd: %d\n",
                                  EID_ARGS(umq_conn_info_.peer_eid), umq_conn_info_.peer_ip, raw_fd_);
                     return UBS_TCP_EXCHANGE;
@@ -250,7 +278,9 @@ Result UmqConnectorOps::CreateSocketResources(const SocketPtr &sock)
                 // 如果服务端支持降级则客户端需要配合。
                 // 交叉 ack 下服务端应答不含回声(echo)，由本端合成等价共识
                 //（ClientDegradableVerdict，8 组合等价性见单元测试）。
-                degradable_ = ClientDegradableVerdict(peer_ret, ack_ret, peer_early_ack_, peer_degrade_consent_);
+                /* 方案B 携带的腿⑥ 无回声，与交叉 ack 同款：按 early 语义合成共识 */
+                degradable_ = ClientDegradableVerdict(peer_ret, ack_ret, peer_early_ack_ || ack_carried,
+                                                      peer_degrade_consent_);
                 if (IsOk(ack_ret) && IsOk(peer_ret)) {
                     retry_state_ = UBHandshakeState::kOK;
                 } else if ((IsRetryable(ack_ret) || IsRetryable(peer_ret)) &&
@@ -346,6 +376,11 @@ Result UmqConnectorOps::BuildNegotiateReq(NegotiateReq *req, const UmqSocketPtr 
     if (GlobalSetting::UBS_NEGO_CARRY_BINDINFO) {
         req->cap_flags |= NEGO_CAP_CARRY_BINDINFO;
     }
+    /* 方案B：本端 bind_info 已预建并暂存 ⇒ 声明随请求携带（服务端消费后应答将
+     * 直接携带其 bind 结果，ack 轮免收） */
+    if (local_bind_info_len_ > 0) {
+        req->cap_flags |= NEGO_CAP_REQ_CARRY_BINDINFO;
+    }
     return UBS_OK;
 }
 
@@ -363,13 +398,25 @@ Result UmqConnectorOps::BuildNegotiateReqBuffer(uint8_t *buf, const UmqSocketPtr
 
     NegotiateReq req{};
     BuildNegotiateReq(&req, umq_socket);
-
+    const bool carry_req = (req.cap_flags & NEGO_CAP_REQ_CARRY_BINDINFO) != 0;
     uint32_t body_len = static_cast<uint32_t>(sizeof(req));
+    if (carry_req) {
+        /* 方案B：body = NegotiateReqExt 截断到实际 bind_info 长度（与 Rsp 同款） */
+        body_len = static_cast<uint32_t>(offsetof(NegotiateReqExt, bind_info) + local_bind_info_len_);
+    }
     memcpy(buf + offset, &body_len, sizeof(body_len));
     offset += sizeof(body_len);
-    memcpy(buf + offset, &req, sizeof(req));
-    offset += sizeof(req);
-
+    if (carry_req) {
+        NegotiateReqExt ext{}; /* 栈上 ~8.3KB，与 CpMsg 局部量同级 */
+        ext.req = req;
+        ext.bind_info_size = local_bind_info_len_;
+        std::copy_n(local_bind_info_, local_bind_info_len_, ext.bind_info);
+        memcpy(buf + offset, &ext, body_len);
+        offset += static_cast<int>(body_len);
+    } else {
+        memcpy(buf + offset, &req, sizeof(req));
+        offset += sizeof(req);
+    }
     buf_len = offset;
     return UBS_OK;
 }
@@ -474,6 +521,21 @@ Result UmqConnectorOps::ConnectNegotiate(const UmqSocketPtr &umq_socket)
     if (precreate_done_ && umq_socket->GetTransMode() != UmqSetting::UMQ_UB_TRANS_MODE) {
         DiscardPrecreatedUmq(umq_socket);
     }
+    /* 方案B：服务端确认消费了请求携带的 bind_info ⇒ 应答已含其提前 bind 的结果
+     *（经典腿⑥，server_bind_ret），本端 ack 轮免收。防御：服务端只应在模式匹配
+     * 且请求确实携带时确认——违反即协议错误。 */
+    peer_req_carry_consumed_ = false;
+    peer_carried_ack_ = UBS_OK;
+    if ((rsp.reserved[0] & NEGO_CAP_REQ_CARRY_BINDINFO) != 0) {
+        if (local_bind_info_len_ == 0 || umq_socket->GetTransMode() != UmqSetting::UMQ_UB_TRANS_MODE) {
+            UBS_VLOG_ERR("peer confirmed req-carry without a valid carry (len %lu, mode %d), fd: %d\n",
+                         local_bind_info_len_, static_cast<int>(umq_socket->GetTransMode()), raw_fd_);
+            DiscardPrecreatedUmq(umq_socket);
+            return UBS_ERROR;
+        }
+        peer_req_carry_consumed_ = true;
+        peer_carried_ack_ = static_cast<Result>(rsp_ext.server_bind_ret);
+    }
 
     const dev_schedule_policy schedule_policy = UmqSetting::UMQ_DEV_SCHEDULE_POLICY;
     if (schedule_policy == dev_schedule_policy::CPU_AFFINITY ||
@@ -530,10 +592,14 @@ Result UmqConnectorOps::DoUbConnect(const UmqSocketPtr &umq_socket, umq_used_por
     const umq_eid_t eid = GlobalSetting::LINK_SELECTION_POLICY == LinkSelectionPolicy::BONDING_ROUTE ?
                               umq_conn_info_.conn_eid :
                               UmqSetting::UMQ_LOCAL_EID;
-    if (umq_precreated) {
-        // 预建路径：CreateLocalUmq 已在协商等待期以相同参数完成（见 TryPrecreateLocalUmq）
+    if (umq_precreated && umq_socket->UmqHandle() != UMQ_INVALID_HANDLE) {
+        // 预建路径：CreateLocalUmq 已在预建阶段以相同参数完成（见 TryPrecreateLocalUmq）
         ret = UBS_OK;
     } else {
+        if (umq_precreated) {
+            /* 第二道防线（fix_precreate_reentry）：标志与句柄不一致时回退全新创建 */
+            UBS_VLOG_WARN("precreate flag set but umq handle invalid, fall back to create, fd: %d\n", raw_fd_);
+        }
         ret = umq_socket->CreateLocalUmq(&eid, used_ports, topo_type_);
     }
 
@@ -549,30 +615,35 @@ Result UmqConnectorOps::DoUbConnect(const UmqSocketPtr &umq_socket, umq_used_por
         return ret;
     }
 
-    PROF_START(UMQ_BIND_INFO_GET);
-    local_cp_msg.queue_bind_info_size =
-        UmqApi::umq_bind_info_get(umq_socket->UmqHandle(), local_cp_msg.queue_bind_info, UMQ_BIND_INFO_SIZE_MAX);
-    if (local_cp_msg.queue_bind_info_size == 0) {
-        PROF_END(UMQ_BIND_INFO_GET, false);
-        int savedErrno = errno;
-        errno = UmqErrnoConverter::ConvertHandleResult(UmqOperation::BIND_INFO_GET, savedErrno);
-        UBS_VLOG_ERR("[UMQ_API] umq_bind_info_get() failed, Peer eid:" EID_FMT ",Peer IP:%s, "
-                     "fd: %d, ret: %ld, mapped errno: %d(%s), original errno: %d\n",
-                     EID_ARGS(umq_conn_info_.peer_eid), umq_conn_info_.peer_ip, raw_fd_,
-                     local_cp_msg.queue_bind_info_size, errno,
-                     UmqErrnoConverter::GetErrorDescription(UmqOperation::BIND_INFO_GET, UMQ_FAIL), savedErrno);
-        return UBS_UMQ_BIND_INFO_GET | UBS_RETRYABLE_MASK | UBS_DEGRADABLE_MASK;
-    }
-    PROF_END(UMQ_BIND_INFO_GET, true);
+    if (peer_req_carry_consumed_) {
+        /* 方案B：本端 bind_info 已随 NegotiateReq 送达服务端——免取免发（腿③ 已并入请求） */
+        UBS_LINK_TRACE(raw_fd_, "C_CPMSG_SENT", "carried=1");
+    } else {
+        PROF_START(UMQ_BIND_INFO_GET);
+        local_cp_msg.queue_bind_info_size =
+            UmqApi::umq_bind_info_get(umq_socket->UmqHandle(), local_cp_msg.queue_bind_info, UMQ_BIND_INFO_SIZE_MAX);
+        if (local_cp_msg.queue_bind_info_size == 0) {
+            PROF_END(UMQ_BIND_INFO_GET, false);
+            int savedErrno = errno;
+            errno = UmqErrnoConverter::ConvertHandleResult(UmqOperation::BIND_INFO_GET, savedErrno);
+            UBS_VLOG_ERR("[UMQ_API] umq_bind_info_get() failed, Peer eid:" EID_FMT ",Peer IP:%s, "
+                         "fd: %d, ret: %ld, mapped errno: %d(%s), original errno: %d\n",
+                         EID_ARGS(umq_conn_info_.peer_eid), umq_conn_info_.peer_ip, raw_fd_,
+                         local_cp_msg.queue_bind_info_size, errno,
+                         UmqErrnoConverter::GetErrorDescription(UmqOperation::BIND_INFO_GET, UMQ_FAIL), savedErrno);
+            return UBS_UMQ_BIND_INFO_GET | UBS_RETRYABLE_MASK | UBS_DEGRADABLE_MASK;
+        }
+        PROF_END(UMQ_BIND_INFO_GET, true);
 
-    if (SocketConnHelper::SendLengthPrefixed(raw_fd_, &local_cp_msg, sizeof(local_cp_msg), CONTROL_PLANE_TIMEOUT_MS) <
-        0) {
-        UBS_VLOG_ERR("Failed to send local control message,Peer eid:" EID_FMT ",Peer IP:%s, fd: %d",
-                     EID_ARGS(umq_conn_info_.peer_eid), umq_conn_info_.peer_ip, raw_fd_);
-        return UBS_ERROR;
+        if (SocketConnHelper::SendLengthPrefixed(raw_fd_, &local_cp_msg, sizeof(local_cp_msg), CONTROL_PLANE_TIMEOUT_MS) <
+            0) {
+            UBS_VLOG_ERR("Failed to send local control message,Peer eid:" EID_FMT ",Peer IP:%s, fd: %d",
+                         EID_ARGS(umq_conn_info_.peer_eid), umq_conn_info_.peer_ip, raw_fd_);
+            return UBS_ERROR;
+        }
+        UBS_VLOG_DEBUG("send local control message, fd: %d, cp msg size: %zu, bind info len: %lu", raw_fd_,
+                       sizeof(local_cp_msg), local_cp_msg.queue_bind_info_size);
     }
-    UBS_VLOG_DEBUG("send local control message, fd: %d, cp msg size: %zu, bind info len: %lu", raw_fd_,
-                   sizeof(local_cp_msg), local_cp_msg.queue_bind_info_size);
 
     if (peer_bind_info_len_ > 0) {
         /* 方案A'：服务端 bind_info 已随协商应答到达——免收 CpMsg，整轮等待消失 */
@@ -673,6 +744,9 @@ Result UmqConnectorOps::DoUbConnect(const UmqSocketPtr &umq_socket, umq_used_por
 Result UmqConnectorOps::DoUbConnectRetry(SocketPtr socket_ptr, Result &ack_ret, Result &peer_ret)
 {
     peer_bind_info_len_ = 0; /* 方案A' 一次性消费：重试轮回退经典 CpMsg 双向交换 */
+    peer_req_carry_consumed_ = false; /* 方案B 一次性消费 */
+    peer_carried_ack_ = UBS_OK;
+    local_bind_info_len_ = 0;
     auto umq_socket = RefConvert<Socket, UmqSocket>(socket_ptr);
     // ub降级后检查other链路时，是否检查成功的ret值
     if (UmqSetting::UMQ_DEV_SCHEDULE_POLICY == dev_schedule_policy::CPU_AFFINITY) {
@@ -765,6 +839,12 @@ void UmqConnectorOps::TryPrecreateLocalUmq(const UmqSocketPtr &umq_socket)
         GlobalSetting::LINK_SELECTION_POLICY == LinkSelectionPolicy::BONDING_ROUTE) {
         return;
     }
+    /* 再入护栏（fix_precreate_reentry）：同一 connector ops 上的第二次协商（重试/
+     * 方案B 已在 PrepareConnect 预建）不得重复预建——否则 CreateLocalUmq 命中
+     * "重复创建"防御后，下方失败兜底会销毁仍然有效的 umq。 */
+    if (precreate_done_ || umq_socket->UmqHandle() != UMQ_INVALID_HANDLE) {
+        return;
+    }
     if (GlobalSetting::LINK_SELECTION_POLICY != LinkSelectionPolicy::RAW_DEVICE) {
         // 与 ConnectNegotiate 中的赋值等价提前；RAW_DEVICE 保持成员默认值（与现状一致）
         topo_type_ = UmqBackend::GetTopoType();
@@ -785,6 +865,7 @@ void UmqConnectorOps::TryPrecreateLocalUmq(const UmqSocketPtr &umq_socket)
     } else {
         // 半程失败兜底：确保后续经典路径 CreateLocalUmq 不会命中"重复创建"防御
         umq_socket->DestroyLocalUmq();
+        precreate_done_ = false; /* 显式复位（fix_precreate_reentry） */
     }
 }
 

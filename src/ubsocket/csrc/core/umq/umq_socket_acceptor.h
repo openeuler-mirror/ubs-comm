@@ -65,6 +65,10 @@ public:
 private:
     Result AcceptNegotiate(SocketPtr socketPtr);
     Result DoUbAccept(SocketPtr socketPtr, umq_used_ports_t &mUsedPorts, bool early_prepared = false);
+    /* DoUbAccept 的后半段（cooldown 校验 + umq_bind + prefill/注册收尾），供
+     * 方案B 在协商应答前提前执行；info/info_len 为对端 bind_info。 */
+    Result BindPeerAndFinalize(SocketPtr socketPtr, umq_used_ports_t &used_ports, const uint8_t *info,
+                               uint64_t info_len);
     Result DoUbAcceptRetry(SocketPtr socketPtr, Result &ackRet, Result &peerRet);
     Result AcceptExchangeSocketIDs(const SocketPtr &socketPtr, int fd);
     Result FillLocalSocketIdsForNegotiate(uint32_t *socket_ids, uint32_t &socket_id_count);
@@ -80,6 +84,9 @@ private:
     // 方案A'（NEGO_CAP_CARRY_BINDINFO）：对端能力位 + 本轮已提前建好本地 umq（一次性消费）
     bool peer_nego_carry_ = false;
     bool early_prepared_ = false;
+    /* 方案B：create+bind+腿⑥ 已在协商应答前完成并随应答送出；kSTART 一次性消费。 */
+    bool early_bound_ = false;
+    Result early_ack_ret_ = UBS_OK;
 
     // degrade & retry
     bool degradable_ = false;

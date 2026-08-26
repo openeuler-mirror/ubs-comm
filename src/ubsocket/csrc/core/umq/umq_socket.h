@@ -566,6 +566,13 @@ constexpr uint8_t NEGO_CAP_DEGRADE_CONSENT = 0x2;
  * 服务端 bind_info（NegotiateRspExt），服务端确认后不再单独发送 CpMsg——
  * 握手 6 腿减为 5 腿，客户端消除一整轮对服务端 CpMsg 的等待。 */
 constexpr uint8_t NEGO_CAP_CARRY_BINDINFO = 0x4;
+/* 方案B（NEGO_CAP_REQ_CARRY_BINDINFO）：客户端把本端（预建 umq 的）bind_info 挂在
+ * NegotiateReq 尾部（NegotiateReqExt）随请求送达；服务端在协商应答前完成
+ * create+bind，应答尾部除自身 bind_info 外再携带 bind 结果（server_bind_ret，
+ * 即经典腿⑥）——握手 5 腿减为 3 条消息，客户端整轮 ack 等待消失。
+ * 服务端仅在（开关开 && 协商后的 trans_mode == 客户端提议值）时确认并消费；
+ * 其余情况不置位，双方自动回退 方案A'/经典 路径。 */
+constexpr uint8_t NEGO_CAP_REQ_CARRY_BINDINFO = 0x8;
 
 struct NegotiateReq {
     ub_trans_mode trans_mode = RM_TP;
@@ -597,6 +604,21 @@ struct NegotiateRsp {
  * 接收、老服务端的短 body 被零填充 ⇒ bind_info_size==0 且能力位不置，自描述回退。 */
 struct NegotiateRspExt {
     NegotiateRsp rsp;
+    /* 方案B：服务端提前 bind 的结果（经典腿⑥ 的 Result 语义）。仅当
+     * reserved[0] 置 NEGO_CAP_REQ_CARRY_BINDINFO 时有意义；老服务端短 body
+     * 零填充 ⇒ 恒 0 且能力位不置，客户端自动回退经典 ack 轮。 */
+    int32_t server_bind_ret = 0;
+    uint32_t ext_rsv = 0;
+    uint64_t bind_info_size = 0;
+    uint8_t bind_info[UMQ_BIND_INFO_SIZE_MAX] = {};
+};
+
+/* 方案B 扩展请求：NegotiateReq 尾部携带客户端（预建 umq 的）bind_info。
+ * 兼容支柱与 Rsp 同款：老服务端 RecvLengthPrefixed 丢弃超长 body；新服务端对
+ * 老客户端的短 body 零填充 ⇒ bind_info_size==0。发送长度 = offsetof(bind_info)
+ * + 实际 size。 */
+struct NegotiateReqExt {
+    NegotiateReq req;
     uint64_t bind_info_size = 0;
     uint8_t bind_info[UMQ_BIND_INFO_SIZE_MAX] = {};
 };
@@ -628,11 +650,12 @@ struct OtherRouteMessage {
     umq_route_t other_back_route;
 };
 
-// BuildNegotiateReqBuffer total wire size: magic(8) + version(4) + body_len(4) + NegotiateReq
+// BuildNegotiateReqBuffer total wire size: magic(8) + version(4) + body_len(4) + body
+// 方案B：body 上限为 NegotiateReqExt 的 offsetof(bind_info) + 实际 bind_info 长度
 constexpr uint32_t NEGOTIATE_REQ_WIRE_SIZE =
-    sizeof(uint64_t) + sizeof(uint32_t) + sizeof(uint32_t) + sizeof(NegotiateReq);
+    sizeof(uint64_t) + sizeof(uint32_t) + sizeof(uint32_t) + sizeof(NegotiateReqExt);
 static_assert(NEGOTIATE_REQ_WIRE_SIZE <= NEGOTIATE_REQ_BUFFER_SIZE,
-              "NegotiateReq grew beyond NEGOTIATE_REQ_BUFFER_SIZE");
+              "NegotiateReqExt grew beyond NEGOTIATE_REQ_BUFFER_SIZE");
 
 #ifndef EID_FMT
 #define EID_FMT "%2.2x%2.2x:%2.2x%2.2x:%2.2x%2.2x:%2.2x%2.2x:%2.2x%2.2x:%2.2x%2.2x:%2.2x%2.2x:%2.2x%2.2x"

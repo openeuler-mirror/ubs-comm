@@ -460,6 +460,9 @@ protected:
         GlobalSetting::UBS_CONNECT_PRECREATE = false;
         GlobalSetting::LINK_SELECTION_POLICY = LinkSelectionPolicy::BONDING_BACKUP;
         ResetExtMockState();
+        /* 方案B 的"发起连接前预建"默认开；既有 PrepareConnect 用例聚焦 TCP 层
+         * 行为，这里关闭以保持它们逐字节不变。方案B 的行为由专门用例覆盖。 */
+        GlobalSetting::UBS_NEGO_REQ_CARRY_BINDINFO = false;
     }
 
     void TearDown() override
@@ -468,6 +471,7 @@ protected:
         SetLibcApiPtrsToNull();
         ArraySet<Socket>::GetInstance().ReleaseAll();
         UmqEidTable::Instance().Clean();
+        GlobalSetting::UBS_NEGO_REQ_CARRY_BINDINFO = true; /* 恢复默认 */
         errno = 0;
     }
 
@@ -1738,4 +1742,76 @@ TEST_F(UmqConnectorOpsTest, ConnectNegotiate_PrecreateTransModeMismatch_Discards
     EXPECT_EQ(ret, UBS_OK);
     EXPECT_FALSE(connector_.precreate_done_);
     GlobalMockObject::verify();
+}
+
+// ==================== 方案B: req 携带 bind_info / 预建再入护栏 ====================
+
+/* 再入护栏（fix_precreate_reentry）：precreate_done_ 已置位时二次调用不得再走
+ * 创建路径（否则"重复创建"防御触发后，失败兜底会销毁仍然有效的 umq）。 */
+TEST_F(UmqConnectorOpsTest, TryPrecreate_ReentryFlagSet_SkipsCreate)
+{
+    GlobalSetting::UBS_CONNECT_PRECREATE = true;
+    UmqSocketPtr umqSocket = MakeRef<UmqSocket>(TEST_FD);
+    connector_.precreate_done_ = true;
+    connector_.TryPrecreateLocalUmq(umqSocket);
+    EXPECT_TRUE(connector_.precreate_done_); /* 未被清除、未走失败兜底 */
+}
+
+/* 同上：socket 已持有有效 umq 句柄时（重试轮）同样跳过。 */
+TEST_F(UmqConnectorOpsTest, TryPrecreate_HandleAlreadyValid_SkipsCreate)
+{
+    GlobalSetting::UBS_CONNECT_PRECREATE = true;
+    UmqSocketPtr umqSocket = MakeRef<UmqSocket>(TEST_FD);
+    umqSocket->umq_handle_ = 0x1234; /* -fno-access-control */
+    connector_.precreate_done_ = false;
+    connector_.TryPrecreateLocalUmq(umqSocket);
+    EXPECT_FALSE(connector_.precreate_done_); /* 没有假装预建成功 */
+    EXPECT_EQ(umqSocket->umq_handle_, 0x1234u); /* 现有 umq 未被动过 */
+    umqSocket->umq_handle_ = UMQ_INVALID_HANDLE; /* 防析构走真实销毁 */
+}
+
+/* 方案B：暂存了本端 bind_info 时，请求缓冲改为 NegotiateReqExt 布局——
+ * cap_flags 置 REQ_CARRY 位，body_len = offsetof(bind_info)+实际长度，尾部字节
+ * 与暂存一致。 */
+TEST_F(UmqConnectorOpsTest, BuildReqBuffer_WithStashedBindInfo_AppendsTail)
+{
+    GlobalSetting::UBS_EARLY_ACK = true;
+    GlobalSetting::UBS_NEGO_CARRY_BINDINFO = true;
+    UmqSocketPtr umqSocket = MakeRef<UmqSocket>(TEST_FD);
+    connector_.local_bind_info_len_ = 32;
+    for (int i = 0; i < 32; ++i) {
+        connector_.local_bind_info_[i] = static_cast<uint8_t>(i + 1);
+    }
+    uint8_t buf[NEGOTIATE_REQ_BUFFER_SIZE];
+    int buf_len = 0;
+    EXPECT_EQ(connector_.BuildNegotiateReqBuffer(buf, umqSocket, buf_len), static_cast<ock::ubs::Result>(UBS_OK));
+    const int head = static_cast<int>(sizeof(uint64_t) + sizeof(uint32_t)); /* magic + version */
+    uint32_t body_len = 0;
+    memcpy(&body_len, buf + head, sizeof(body_len));
+    EXPECT_EQ(body_len, static_cast<uint32_t>(offsetof(umq::NegotiateReqExt, bind_info) + 32));
+    EXPECT_EQ(buf_len, head + static_cast<int>(sizeof(uint32_t) + body_len));
+    umq::NegotiateReqExt ext{};
+    memcpy(&ext, buf + head + sizeof(uint32_t), body_len);
+    EXPECT_NE(ext.req.cap_flags & umq::NEGO_CAP_REQ_CARRY_BINDINFO, 0);
+    EXPECT_EQ(ext.bind_info_size, 32u);
+    EXPECT_EQ(ext.bind_info[0], 1u);
+    EXPECT_EQ(ext.bind_info[31], 32u);
+    connector_.local_bind_info_len_ = 0;
+}
+
+/* 未携带时布局与经典逐字节一致（body_len == sizeof(NegotiateReq)、无 REQ_CARRY 位）。 */
+TEST_F(UmqConnectorOpsTest, BuildReqBuffer_NoStash_ClassicLayout)
+{
+    UmqSocketPtr umqSocket = MakeRef<UmqSocket>(TEST_FD);
+    connector_.local_bind_info_len_ = 0;
+    uint8_t buf[NEGOTIATE_REQ_BUFFER_SIZE];
+    int buf_len = 0;
+    EXPECT_EQ(connector_.BuildNegotiateReqBuffer(buf, umqSocket, buf_len), static_cast<ock::ubs::Result>(UBS_OK));
+    const int head = static_cast<int>(sizeof(uint64_t) + sizeof(uint32_t));
+    uint32_t body_len = 0;
+    memcpy(&body_len, buf + head, sizeof(body_len));
+    EXPECT_EQ(body_len, static_cast<uint32_t>(sizeof(umq::NegotiateReq)));
+    umq::NegotiateReq req{};
+    memcpy(&req, buf + head + sizeof(uint32_t), sizeof(req));
+    EXPECT_EQ(req.cap_flags & umq::NEGO_CAP_REQ_CARRY_BINDINFO, 0);
 }
