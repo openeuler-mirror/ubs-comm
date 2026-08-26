@@ -73,9 +73,9 @@ cd src/ubsocket/build && make coverage
 | umq_socket_connector.cpp | | unclaimed | | | |
 | umq_share_jfr_epoll_runner_ops.cpp | | unclaimed | | | |
 | umq_socket_acceptor.cpp | | unclaimed | | | |
-| umq_tp_tx_epoll_runner_ops.cpp | | unclaimed | | | |
+| umq_tp_tx_epoll_runner_ops.cpp | wuxinyue | done | umq_tp_tx_epoll_runner_ops_test | | 27 用例;行 99.3%(147/148)/分支 61.5%;仅剩 D0 deleting-destructor(需多态 delete,非业务遗漏);ctest 39/39 全绿 |
 | umq_errno_converter.cpp | | unclaimed | | | |
-| umq_tp_event_epoll_runner_ops.cpp | | unclaimed | | | |
+| umq_tp_event_epoll_runner_ops.cpp | wuxinyue | done | umq_tp_event_epoll_runner_ops_test | | 5 用例;行 100%/分支 62.5%;`umq_tp_wait_queue.h` 顺带(行 87.5%);ctest 33/33 全绿;分支业务路径全双边(仅剩 throw 异常边);已提交 3e2a20c7 |
 
 > 附注: 零覆盖纯头文件 `umq_buf_converter.h`/`umq_eid_table.h` 需专项或随相关任务顺带;`umq_errno_converter.*` 冻结且已达标不产生任务;`umq_qbuf_list.h` 纯宏、`umq_epoll_ops.h` 死代码,均不补测。
 

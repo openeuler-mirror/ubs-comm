@@ -79,7 +79,7 @@ HCOM_BUILD_TESTS=on ./build_bazel.sh          # falls back to CMake for UT (no B
 - `-DMOCK_VERBS` enables fake ibverbs stub
 - Test fixture pattern: `class <Module>Test : public testing::Test`, `TEST_F(<Module>Test, <Scenario>)`(如 `UmqConnectorOpsTest`,与 ut-gen §4 命名约定一致)
 - HCOM test binaries: `hcom_ut` (UT), `hcom_test` (LLT)
-- UBSocket test binaries: 37 个 target / 1037 个 case(顶层 `unit_test/` 27 个 + `unit_test/umq/` 9 个 + `unit_test/profiling/` 1 个),完整清单以 `src/ubsocket/unit_test/CMakeLists.txt` 为准;注: `umq_setting_multi_level_test.cpp` 历史遗留被顶层与 `umq/` 各注册一次(对应 `ubsocket_umq_setting_multi_level_test` 与 `umq_setting_multi_level_test` 两个 target)
+- UBSocket test binaries: 41 个 target / 1147 个 case(顶层 `unit_test/` 29 个 + `unit_test/umq/` 11 个 + `unit_test/profiling/` 1 个),完整清单以 `src/ubsocket/unit_test/CMakeLists.txt` 为准;注: `umq_setting_multi_level_test.cpp` 历史遗留被顶层与 `umq/` 各注册一次(对应 `ubsocket_umq_setting_multi_level_test` 与 `umq_setting_multi_level_test` 两个 target)
 - 已删除: `umq_ops_errno_test`、`mock_infrastructure_test`、`iobuf_zcopy_adapter_test` — commit `61db74c0` 连同 `unit_test/stub/` 基础设施(含 `fake_epoll_static` 等)整体删除
 
 ### UT约束
@@ -162,6 +162,9 @@ Errno 映射工作已完成，最终成果与验收清单见 `docs/ubsocket/UBSO
 - **`LibcApi::open` 是 variadic**: mockcpp无法mock variadic函数，改用`LibcApi::open_ptr`函数指针直接替换(`-fno-access-control`)
 - **mockcpp `.stubs()` 默认返回Void**: 非void返回函数必须加`.will(returnValue(...))`
 - **`LibcApi::_ptr` 初始为nullptr**: 未调用`LibcApi::Load()`时通过nullptr函数指针调用→segfault，SetUp中必须设置`_ptr`或调用`Load()`
+- **mockcpp `returnValue` 类型严格匹配**: 被mock函数声明返回`int`时，`returnValue(UBS_OK)`(InnerCode枚举)运行时抛"Returned type does NOT match the method declaration"异常(编译期不报错)。所有枚举/隐式转换类型必须显式转换成声明类型: `returnValue(static_cast<int>(UBS_OK))`
+- **mockcpp 重编后旧二进制 gcda stamp mismatch**: 重编 mockcpp(`_deps`下)后，未重链的旧测试二进制写出的`.gcda`与新`.gcno`不匹配 → `geninfo: ERROR: expected TraceFile`，`make coverage`失败。修复: 全量重链所有测试target + `find build -name '*.gcda' -delete`后再收集
+- **`coverage_detailed.txt` 表格列可能错位**: perl locale warning会污染lcov表格对齐，单文件数字显示错乱(如显示10.5%实际100%)。核对单文件覆盖率以`lcov --extract`顶部Summary行或`gcov`直读为准
 
 ## Known Gotchas
 
