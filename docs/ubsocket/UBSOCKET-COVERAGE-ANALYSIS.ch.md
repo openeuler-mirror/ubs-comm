@@ -12,14 +12,14 @@
 | 最近刷新人 | wangshun-1999 |
 | 生成方式 | `make coverage`(见 §10) |
 | 工具链 | gtest 1.12.1 / mockcpp v2.7 / lcov 1.16 |
-| 测试现状 | 36 个 target / 951 个 case,36/36 通过 |
+| 测试现状 | 37 个 target / 1037 个 case,37/37 通过 |
 | 报告文件数 | 128(50 `.cpp` + 78 `.h`) |
 
 ## 2. 全局指标
 
 | 行 | 函数 | 分支 |
 |----|------|------|
-| 27.2%(3677/13502) | 42.9%(669/1561) | 21.7%(4058/18703) |
+| 29.7%(4011/13496) | 47.1%(737/1564) | 23.0%(4298/18669) |
 
 ## 3. 覆盖率政策(口径)
 
@@ -31,14 +31,14 @@
 
 | 模块 | 文件数 | 行% | 函数% | 分支% |
 |------|-------|-----|-------|-------|
-| common | 29 | 95.0 | 73.1 | 65.2 |
-| core | 24 | 16.0 | 24.6 | 7.7 |
-| core/umq | 34 | 24.8 | 37.9 | 13.2 |
-| iobuf | 2 | 10.3 | 22.2 | 0.0 |
-| profiling | 28 | 14.5 | 21.2 | 8.4 |
+| common | 29 | 95.0 | 78.4 | 65.3 |
+| core | 24 | 22.2 | 31.0 | 11.7 |
+| core/umq | 34 | 26.2 | 41.6 | 13.8 |
+| iobuf | 2 | 43.3 | 44.4 | 22.7 |
+| profiling | 28 | 14.8 | 21.2 | 8.5 |
 | top-level | 5 | 1.9 | 4.3 | 1.3 |
-| under_api | 6 | 7.7 | 26.0 | 0.2 |
-| **全仓** | **128** | **27.2** | **42.9** | **21.7** |
+| under_api | 6 | 8.0 | 27.4 | 0.2 |
+| **全仓** | **128** | **29.7** | **47.1** | **23.0** |
 注: iobuf 唯一的 `.cpp`(`ubsocket_zcopy_adapter.cpp`)无可执行行未纳入(见 §7),两行数据全部来自 `.h`。
 
 ## 5. 逐文件明细(.cpp,50 个)
@@ -55,20 +55,20 @@
 | common | common/ubsocket_link_trace.cpp | 10 | 100.0 | 100.0 | 87.5 |
 | common | common/ubsocket_signal_handler.cpp | 4 | 100.0 | 100.0 | 56.2 |
 | core | core/ubsocket_bigdata.cpp | 1446 | 3.3 | 17.0 | 1.1 |
-| core | core/ubsocket_event_epoll.cpp | 550 | 0.0 | 0.0 | 0.0 |
-| core | core/ubsocket_tx_cqe_poller.cpp | 392 | 56.6 | 62.5 | 33.6 |
+| core | core/ubsocket_event_epoll.cpp | 550 | 9.6 | 13.3 | 3.1 |
+| core | core/ubsocket_tx_cqe_poller.cpp | 392 | 85.7 | 87.5 | 59.6 |
 | core | core/ubsocket_socket_helper.cpp | 267 | 19.1 | 20.0 | 7.3 |
-| core | core/ubsocket_socket_acceptor.cpp | 199 | 1.5 | 6.2 | 0.3 |
+| core | core/ubsocket_socket_acceptor.cpp | 198 | 1.0 | 6.2 | 0.0 |
 | core | core/ubsocket_socket.cpp | 114 | 0.0 | 0.0 | 0.0 |
-| core | core/ubsocket_data_rx.cpp | 103 | 58.3 | 100.0 | 30.3 |
+| core | core/ubsocket_data_rx.cpp | 103 | 100.0 | 100.0 | 68.9 |
 | core | core/ubsocket_data_tx.cpp | 74 | 86.5 | 100.0 | 55.1 |
 | core | core/ubsocket_wakeup_event.cpp | 48 | 0.0 | 0.0 | 0.0 |
-| core | core/ubsocket_socket_connector.cpp | 47 | 0.0 | 0.0 | 0.0 |
+| core | core/ubsocket_socket_connector.cpp | 46 | 0.0 | 0.0 | 0.0 |
 | core | core/ubsocket_core_types.cpp | 21 | 90.5 | 100.0 | 43.9 |
-| core/umq | core/umq/umq_socket.cpp | 504 | 3.0 | 11.1 | 0.6 |
-| core/umq | core/umq/umq_data_tx_ops.cpp | 491 | 4.7 | 13.6 | 2.0 |
-| core/umq | core/umq/umq_socket_connector.cpp | 402 | 35.8 | 55.6 | 16.5 |
-| core/umq | core/umq/umq_share_jfr_epoll_runner_ops.cpp | 384 | 25.0 | 66.7 | 9.8 |
+| core/umq | core/umq/umq_socket.cpp | 504 | 3.4 | 13.9 | 0.8 |
+| core/umq | core/umq/umq_data_tx_ops.cpp | 491 | 6.5 | 22.7 | 2.5 |
+| core/umq | core/umq/umq_socket_connector.cpp | 402 | 28.4 | 50.0 | 13.8 |
+| core/umq | core/umq/umq_share_jfr_epoll_runner_ops.cpp | 384 | 27.6 | 77.8 | 11.7 |
 | core/umq | core/umq/umq_backend.cpp | 349 | 0.0 | 0.0 | 0.0 |
 | core/umq | core/umq/umq_socket_acceptor.cpp | 324 | 0.0 | 0.0 | 0.0 |
 | core/umq | core/umq/umq_tx_helper.cpp | 314 | 5.4 | 20.0 | 3.7 |
@@ -76,10 +76,10 @@
 | core/umq | core/umq/umq_transport_pool.cpp | 229 | 0.0 | 0.0 | 0.0 |
 | core/umq | core/umq/umq_setting.cpp | 209 | 97.6 | 100.0 | 82.6 |
 | core/umq | core/umq/umq_buffer_receive_queue.cpp | 208 | 92.8 | 100.0 | 71.0 |
-| core/umq | core/umq/umq_conn_helper.cpp | 160 | 100.0 | 100.0 | 55.2 |
+| core/umq | core/umq/umq_conn_helper.cpp | 159 | 100.0 | 100.0 | 54.4 |
 | core/umq | core/umq/umq_tp_tx_epoll_runner_ops.cpp | 148 | 0.0 | 0.0 | 0.0 |
 | core/umq | core/umq/umq_errno_converter.cpp | 73 | 82.2 | 100.0 | 88.2 |
-| core/umq | core/umq/umq_tp_wait_queue.cpp | 66 | 0.0 | 0.0 | 0.0 |
+| core/umq | core/umq/umq_tp_wait_queue.cpp | 66 | 97.0 | 100.0 | 58.7 |
 | core/umq | core/umq/umq_tp_event_epoll_runner_ops.cpp | 19 | 0.0 | 0.0 | 0.0 |
 | profiling | profiling/statistics/stat_exporter.cpp | 170 | 0.0 | 0.0 | 0.0 |
 | profiling | profiling/impl/ubsocket_prof_tracer_ext.cpp | 144 | 0.0 | 0.0 | 0.0 |
@@ -98,7 +98,7 @@
 | under_api | under_api/urma/dl_urma_api.cpp | 267 | 0.0 | 0.0 | 0.0 |
 | under_api | under_api/dl_libc_api.cpp | 124 | 0.0 | 0.0 | 0.0 |
 | under_api | under_api/dl_api.cpp | 25 | 0.0 | 0.0 | 0.0 |
-## 6. 零覆盖 .h(21 个,共 1627 行)
+## 6. 零覆盖 .h(20 个,共 1613 行)
 
 > 仅列零覆盖的 `.h`;部分覆盖的 `.h` 在 `coverage_report/index.html` 查。文件路径相对 `csrc/<模块>/`。
 > 刷新: 用 §10 命令 C 的输出整表替换本节。
@@ -110,7 +110,6 @@
 | core/umq | core/umq/umq_eid_table.h | 98 |
 | core/umq | core/umq/umq_buf_converter.h | 30 |
 | core/umq | core/umq/umq_tp_tx_epoll_runner_ops.h | 18 |
-| core/umq | core/umq/umq_tp_wait_queue.h | 14 |
 | core/umq | core/umq/umq_tp_event_epoll_runner_ops.h | 8 |
 | core/umq | core/umq/umq_transport_pool.h | 7 |
 | core/umq | core/umq/umq_socket_acceptor.h | 5 |

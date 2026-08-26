@@ -61,9 +61,9 @@ cd src/ubsocket/build && make coverage
 | 文件 | 认领人 | 状态 | 测试 target | 优先级 | 依赖/说明 |
 |------|--------|------|------------|--------|-----------|
 | umq_buffer_receive_queue.cpp | wangshun-1999 | done | umq_buffer_receive_queue_test | P0 | 50 用例;行 92.8%/分支 71.0%;`umq_intrusive_buf_queue.h` 顺带(行 100%/分支 93.8%,含 2 个直接用例);ctest 30/30 全绿;已提交 e4f19f2c |
-| umq_setting.cpp | wangshun-1999 | done | umq_setting_test | P1 | 57 用例;行 97.6%/分支 82.6%;ctest 31/31 全绿;边界清单 5 条全过;已提交 f2d725fd |
-| umq_conn_helper.cpp | wangshun-1999 | done | umq_conn_helper_test | P1 | 34 用例;行 100%/分支 54.4%;ctest 32/32 全绿;边界清单 7 条全过;`MOCKER_CPP_VIRTUAL` 拦截纯虚 EpollRunner;已提交 |
-| umq_tp_wait_queue.cpp | wangshun-1999 | in_progress | umq_tp_wait_queue_test | P1 | 逻辑短;mock `UmqSocket` 类方法 |
+| umq_setting.cpp | wangshun-1999 | done | umq_setting_test | P1 | 57 用例;行 97.6%/分支 82.6%;ctest 31/31 全绿;边界清单 5 条全过;已提交 b43c9281 |
+| umq_conn_helper.cpp | wangshun-1999 | done | umq_conn_helper_test | P1 | 34 用例;行 100%/分支 54.4%;ctest 32/32 全绿;边界清单 7 条全过;`MOCKER_CPP_VIRTUAL` 拦截纯虚 EpollRunner;已提交 ca65b79c |
+| umq_tp_wait_queue.cpp | wangshun-1999 | review | umq_tp_wait_queue_test | P1 | 19 用例;行 97.0%/分支 58.7%;ctest 37/37 全绿;边界清单 5 条全过(容量行镜像断言,`cap==0` 回退标注死代码);已提交 0360a45c |
 | umq_tx_helper.cpp | wangshun-1999 | unclaimed | | P2 | CQE 分发 status 大 switch |
 | umq_data_rx_ops.cpp | wangshun-1999 | unclaimed | | P2 | `PollRx` 状态机 + refill 窗口 |
 | umq_data_tx_ops.cpp | wangshun-1999 | unclaimed | | P2 | `umq_post` 五路错误分流 |
