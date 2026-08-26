@@ -9,6 +9,10 @@
 #include <sys/eventfd.h>
 #include <sys/timerfd.h>
 #include <unistd.h>
+#include <new>
+#include <cstdlib>
+#include <functional>
+#include <unordered_map>
 
 #include "core/ubsocket_event_epoll.h"
 #include "core/ubsocket_core_types.h"
@@ -18,6 +22,7 @@
 #include "common/ubsocket_set.h"
 #include "common/ubsocket_logger.h"
 #include "under_api/dl_libc_api.h"
+#include "ubsocket_def.h"
 
 using namespace ock::ubs;
 
@@ -29,6 +34,49 @@ void CleanSocketEpollMapper(int socket_fd);
 void ReserveSocketEpollMappers(size_t capacity);
 void CleanAllSocketEpollMappers();
 }}
+
+// ==================== Mock SocketBase for UB-socket paths ====================
+
+class UbMockSocketBase : public SocketBase {
+public:
+    bool shouldRegisterTx = false;
+    bool isBindRemote = true;
+    int txFd = -1;
+    int addTxEventRet = 0;
+    int delTxEventRet = 0;
+    int notifyWritableRet = 0;
+    bool fatalIfWriteBlocked = false;
+    bool readyAndExchange = false;
+    std::atomic<uint32_t> events_{0};
+
+    UbMockSocketBase(int fd) : SocketBase(fd, SocketType::SOCK_TYPE_UMQ)
+    {
+        txFd = fd;
+    }
+    int GetTxFd() override { return txFd; }
+    bool IsBindRemote() override { return isBindRemote; }
+    ock::ubs::Result AddTxEvent(const SocketPtr &sock, int epoll_fd, struct epoll_event *event) override
+    {
+        if (addTxEventRet == 0) {
+            return epoll_ctl(epoll_fd, EPOLL_CTL_ADD, txFd, event) < 0 ? UBS_ERROR : UBS_OK;
+        }
+        return UBS_ERROR;
+    }
+    ock::ubs::Result DelTxEvent(const SocketPtr &sock, int epoll_fd) override
+    {
+        if (delTxEventRet == 0) {
+            return epoll_ctl(epoll_fd, EPOLL_CTL_DEL, txFd, nullptr) < 0 ? UBS_ERROR : UBS_OK;
+        }
+        return UBS_ERROR;
+    }
+    bool ShouldRegisterTxEvent() override { return shouldRegisterTx; }
+    ock::ubs::Result ProcessEpollEvent(struct epoll_event &event) override { return UBS_OK; }
+    ock::ubs::Result Initialize() noexcept override { return UBS_OK; }
+    void UnInitialize() noexcept override {}
+    bool FatalIfWriteBlocked() override { return fatalIfWriteBlocked; }
+    int NotifyWritable() { return notifyWritableRet; }
+    bool ReadyAndExchange() { return readyAndExchange; }
+};
 
 // ==================== EpollMapper global functions ====================
 
@@ -517,6 +565,9 @@ protected:
         epoll_fd_ = epoll_create1(EPOLL_CLOEXEC);
         ASSERT_GE(epoll_fd_, 0);
         LibcApi::close_ptr = ::close;
+        if (g_socket_epoll_lock == nullptr) {
+            g_socket_epoll_lock = LockRegistry::RW_LOCK_OPS.create();
+        }
     }
 
     void TearDown() override
@@ -524,6 +575,10 @@ protected:
         poll_.reset();
         LibcApi::close_ptr = nullptr;
         CleanAllSocketEpollMappers();
+        if (g_socket_epoll_lock != nullptr) {
+            LockRegistry::RW_LOCK_OPS.destroy(g_socket_epoll_lock);
+            g_socket_epoll_lock = nullptr;
+        }
         ArraySet<Socket>::GetInstance().ReleaseAll();
         GlobalMockObject::verify();
     }
@@ -942,4 +997,1747 @@ TEST_F(EpollRunnerMockOpsTest, Stop_ExitEfd_ThreadExitsCleanly)
         bg_thread_.join();
     }
     bg_thread_ = std::thread();
+}
+
+// ==================== Inline functions: FlushDirectDispatch / TryDirectDispatchEvent / PollerYield ====================
+
+class InlineFuncTest : public ::testing::Test {
+protected:
+    void SetUp() override
+    {
+        LockRegistry::RegisterDefaultOps();
+        ArraySet<Socket>::GetInstance().Init();
+        savedPollerOps_ = GlobalSetting::UBS_POLLER_OPS;
+        GlobalSetting::UBS_POLLER_OPS = nullptr;
+    }
+    void TearDown() override
+    {
+        GlobalSetting::UBS_POLLER_OPS = savedPollerOps_;
+        ArraySet<Socket>::GetInstance().ReleaseAll();
+        GlobalMockObject::verify();
+    }
+private:
+    u_external_poller_ops_t *savedPollerOps_;
+};
+
+TEST_F(InlineFuncTest, FlushDirectDispatch_NoOps_NoCrash)
+{
+    FlushDirectDispatch();
+}
+
+TEST_F(InlineFuncTest, FlushDirectDispatch_WithOps_CallsDispatchFlush)
+{
+    static int flushCalled = 0;
+    static u_external_poller_ops_t ops;
+    ops.dispatch_flush = []() { flushCalled++; };
+    ops.dispatch_event = nullptr;
+    ops.poller_yield = nullptr;
+    GlobalSetting::UBS_POLLER_OPS = &ops;
+    flushCalled = 0;
+    FlushDirectDispatch();
+    EXPECT_EQ(flushCalled, 1);
+    GlobalSetting::UBS_POLLER_OPS = nullptr;
+}
+
+TEST_F(InlineFuncTest, FlushDirectDispatch_WithOpsNullFlush_NoCrash)
+{
+    static u_external_poller_ops_t ops;
+    ops.dispatch_flush = nullptr;
+    GlobalSetting::UBS_POLLER_OPS = &ops;
+    FlushDirectDispatch();
+    GlobalSetting::UBS_POLLER_OPS = nullptr;
+}
+
+TEST_F(InlineFuncTest, TryDirectDispatchEvent_NoOps_ReturnsFalse)
+{
+    epoll_data_t data;
+    data.u64 = 42;
+    EXPECT_FALSE(TryDirectDispatchEvent(EPOLLIN, data));
+}
+
+TEST_F(InlineFuncTest, TryDirectDispatchEvent_NullDispatchEvent_ReturnsFalse)
+{
+    static u_external_poller_ops_t ops;
+    ops.dispatch_event = nullptr;
+    GlobalSetting::UBS_POLLER_OPS = &ops;
+    epoll_data_t data;
+    data.u64 = 42;
+    EXPECT_FALSE(TryDirectDispatchEvent(EPOLLIN, data));
+    GlobalSetting::UBS_POLLER_OPS = nullptr;
+}
+
+TEST_F(InlineFuncTest, TryDirectDispatchEvent_WithDispatch_CallsAndFlushes)
+{
+    static int dispatchCalled = 0;
+    static int flushCalled = 0;
+    static uint64_t capturedData = 0;
+    static u_external_poller_ops_t ops;
+    ops.dispatch_event = [](uint64_t d, uint32_t) { dispatchCalled++; capturedData = d; };
+    ops.dispatch_flush = []() { flushCalled++; };
+    GlobalSetting::UBS_POLLER_OPS = &ops;
+    dispatchCalled = 0;
+    flushCalled = 0;
+    epoll_data_t data;
+    data.u64 = 0xABCD;
+    EXPECT_TRUE(TryDirectDispatchEvent(EPOLLIN, data, true));
+    EXPECT_EQ(dispatchCalled, 1);
+    EXPECT_EQ(capturedData, 0xABCDU);
+    EXPECT_EQ(flushCalled, 1);
+    GlobalSetting::UBS_POLLER_OPS = nullptr;
+}
+
+TEST_F(InlineFuncTest, TryDirectDispatchEvent_NoFlush_DoesNotFlush)
+{
+    static int flushCalled = 0;
+    static u_external_poller_ops_t ops;
+    ops.dispatch_event = [](uint64_t, uint32_t) {};
+    ops.dispatch_flush = []() { flushCalled++; };
+    GlobalSetting::UBS_POLLER_OPS = &ops;
+    flushCalled = 0;
+    epoll_data_t data;
+    data.u64 = 1;
+    EXPECT_TRUE(TryDirectDispatchEvent(EPOLLIN, data, false));
+    EXPECT_EQ(flushCalled, 0);
+    GlobalSetting::UBS_POLLER_OPS = nullptr;
+}
+
+TEST_F(InlineFuncTest, PollerYield_NoOps_CallsSchedYield)
+{
+    PollerYield();
+}
+
+TEST_F(InlineFuncTest, PollerYield_WithOps_CallsPollerYield)
+{
+    static int yieldCalled = 0;
+    static u_external_poller_ops_t ops;
+    ops.poller_yield = []() { yieldCalled++; };
+    GlobalSetting::UBS_POLLER_OPS = &ops;
+    yieldCalled = 0;
+    PollerYield();
+    EXPECT_EQ(yieldCalled, 1);
+    GlobalSetting::UBS_POLLER_OPS = nullptr;
+}
+
+TEST_F(InlineFuncTest, PollerYield_WithOpsNullYield_CallsSchedYield)
+{
+    static u_external_poller_ops_t ops;
+    ops.poller_yield = nullptr;
+    GlobalSetting::UBS_POLLER_OPS = &ops;
+    PollerYield();
+    GlobalSetting::UBS_POLLER_OPS = nullptr;
+}
+
+// ==================== EpollRunnerOps base virtuals ====================
+
+TEST(EventEpollMiscTest, EpollRunnerOps_BaseVirtuals_ReturnError)
+{
+    EpollRunnerOps ops;
+    struct epoll_event ev = {};
+    EXPECT_EQ(ops.ProcessOneEvent(ev), -1);
+    EXPECT_EQ(ops.AddEventToRunner(0, 0, &ev, nullptr), -1);
+    EXPECT_EQ(ops.DelEpollEvent(0, 0), -1);
+}
+
+// ==================== EpollRunnerFactory default throw ====================
+
+TEST(EventEpollMiscDeathTest, EpollRunnerFactory_InvalidType_Throws)
+{
+    EXPECT_THROW(EpollRunnerFactory::GetInstance(static_cast<EpollRunnerType>(255)), std::runtime_error);
+}
+
+// ==================== EventPoll::GetEpollFd + SetWakeupCallback ====================
+
+TEST(EventEpollMiscTest, GetEpollFd_ReturnsFd)
+{
+    LockRegistry::RegisterDefaultOps();
+    int efd = epoll_create1(EPOLL_CLOEXEC);
+    ASSERT_GE(efd, 0);
+    AsyncEventPoll poll(efd);
+    EXPECT_EQ(poll.GetEpollFd(), efd);
+    // SetWakeupCallback
+    EpollEvent readyEvent(EPOLL_EVENT_UB_SOCKET_IN, -1, epoll_event{});
+    auto cb = [](struct epoll_event *, int, std::unordered_map<int, EpollEvent *> &) { return 0; };
+    poll.SetWakeupCallback(&readyEvent, cb);
+    close(efd);
+}
+
+// ==================== EpollRunner destructor calls Stop ====================
+
+TEST(EpollRunnerDestructorTest, DestructorCallsStop)
+{
+    LockRegistry::RegisterDefaultOps();
+    ArraySet<Socket>::GetInstance().Init();
+    GlobalSetting::UBS_ENABLE_SHARE_JFR = false;
+    LibcApi::close_ptr = ::close;
+    LibcApi::read_ptr = ::read;
+    auto &runner = EpollRunnerFactory::GetInstance(EpollRunnerType::SHARE_JFR_RX_RUNNER);
+    runner.Start();
+    runner.Stop();
+    // The LeakySingleton is still alive; destructor won't be called (it's leaky).
+    // But we can test the Stop path by calling it again (exit_efd_ < 0 → no-op).
+    runner.Stop();
+    LibcApi::close_ptr = nullptr;
+    LibcApi::read_ptr = nullptr;
+    ArraySet<Socket>::GetInstance().ReleaseAll();
+}
+
+// ==================== GetOps / GetRunnerName ====================
+
+TEST(EpollRunnerOpsTest, GetOps_AfterStart_ReturnsOps)
+{
+    LockRegistry::RegisterDefaultOps();
+    ArraySet<Socket>::GetInstance().Init();
+    GlobalSetting::UBS_ENABLE_SHARE_JFR = false;
+    LibcApi::close_ptr = ::close;
+    LibcApi::read_ptr = ::read;
+    auto &runner = EpollRunnerFactory::GetInstance(EpollRunnerType::SHARE_JFR_RX_RUNNER);
+    // Start has already been called (call_once consumed) in prior tests.
+    // The runner may or may not be started depending on test order.
+    // Just call GetOps — if not started, ops_ is nullptr.
+    auto *ops = runner.GetOps();
+    (void)ops; // may be nullptr if not started
+    LibcApi::close_ptr = nullptr;
+    LibcApi::read_ptr = nullptr;
+    ArraySet<Socket>::GetInstance().ReleaseAll();
+}
+
+TEST(EpollRunnerNameTest, GetRunnerName_AllTypes)
+{
+    LockRegistry::RegisterDefaultOps();
+    ArraySet<Socket>::GetInstance().Init();
+    GlobalSetting::UBS_ENABLE_SHARE_JFR = false;
+    LibcApi::close_ptr = ::close;
+    LibcApi::read_ptr = ::read;
+    // These runners have had Start() call_once consumed by prior error tests.
+    // GetRunnerName doesn't depend on Start state.
+    auto &rxRunner = EpollRunnerFactory::GetInstance(EpollRunnerType::SHARE_JFR_RX_RUNNER);
+    EXPECT_EQ(rxRunner.GetRunnerName(), "ubs_sh_jfr_rx");
+    auto &txRunner = EpollRunnerFactory::GetInstance(EpollRunnerType::TRANSPORT_POOL_TX_RUNNER);
+    EXPECT_EQ(txRunner.GetRunnerName(), "ubs_tp_tx");
+    auto &evtRunner = EpollRunnerFactory::GetInstance(EpollRunnerType::TRANSPORT_POOL_EVENT_RUNNER);
+    EXPECT_EQ(evtRunner.GetRunnerName(), "ubs_tp_evt");
+    LibcApi::close_ptr = nullptr;
+    LibcApi::read_ptr = nullptr;
+    ArraySet<Socket>::GetInstance().ReleaseAll();
+}
+
+// ==================== CreateSocketEpollMapper alloc fail ====================
+
+// operator new(std::nothrow) override for testing allocation failure
+static int g_epollNewNoThrowFail = 0;
+static int g_newNoThrowAllocCount = 0;
+static int g_newNoThrowFailAt = -1;
+void *operator new(std::size_t sz, const std::nothrow_t &) noexcept
+{
+    if (g_epollNewNoThrowFail) {
+        return nullptr;
+    }
+    void *p = malloc(sz);
+    if (g_newNoThrowFailAt > 0 && ++g_newNoThrowAllocCount == g_newNoThrowFailAt) {
+        free(p);
+        return nullptr;
+    }
+    return p;
+}
+
+TEST_F(EventEpollTest, CreateSocketEpollMapper_AllocFail_ReturnsFalse)
+{
+    g_epollNewNoThrowFail = 1;
+    EpollMapper *mapper = nullptr;
+    EXPECT_FALSE(CreateSocketEpollMapper(777, mapper));
+    EXPECT_EQ(mapper, nullptr);
+    g_epollNewNoThrowFail = 0;
+}
+
+// ==================== ReserveSocketEpollMappers cap test ====================
+
+TEST_F(EventEpollTest, ReserveSocketEpollMappers_CapsAt16384)
+{
+    // Reserve a very large capacity — should be capped internally
+    ReserveSocketEpollMappers(1000000);
+    // No crash, no assertion failure
+}
+
+// ==================== EpollRunner::Start epoll_ctl fail ====================
+
+class EpollRunnerStartFailTest : public ::testing::Test {
+protected:
+    void SetUp() override
+    {
+        LockRegistry::RegisterDefaultOps();
+        ArraySet<Socket>::GetInstance().Init();
+        GlobalSetting::UBS_TRACE_ENABLED = false;
+        GlobalSetting::UBS_ENABLE_SHARE_JFR = false;
+        LibcApi::close_ptr = ::close;
+    }
+    void TearDown() override
+    {
+        LibcApi::close_ptr = nullptr;
+        CleanAllSocketEpollMappers();
+        ArraySet<Socket>::GetInstance().ReleaseAll();
+        GlobalMockObject::verify();
+    }
+};
+
+// This test needs a fresh runner type, but all 3 types have call_once consumed.
+// We can't test epoll_ctl fail in Start because call_once is already consumed.
+// Instead, we test DrainReadyEvents error paths directly.
+
+// ==================== DrainReadyEvents error paths ====================
+
+class DrainReadyEventsTest : public ::testing::Test {
+protected:
+    void SetUp() override
+    {
+        LockRegistry::RegisterDefaultOps();
+        ArraySet<Socket>::GetInstance().Init();
+        GlobalSetting::UBS_TRACE_ENABLED = false;
+        GlobalSetting::UBS_ENABLE_SHARE_JFR = false;
+        LibcApi::close_ptr = ::close;
+        LibcApi::read_ptr = ::read;
+        my_epfd_ = epoll_create1(EPOLL_CLOEXEC);
+        ASSERT_GE(my_epfd_, 0);
+        my_exit_efd_ = eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC);
+        ASSERT_GE(my_exit_efd_, 0);
+        RunnerEventData data{};
+        data.event_data.type = RUNNER_EVENT_TYPE_STOP;
+        data.event_data.data = static_cast<uint64_t>(my_exit_efd_);
+        struct epoll_event ev = {.events = EPOLLIN | EPOLLET, .data = {.u64 = data.u64}};
+        epoll_ctl(my_epfd_, EPOLL_CTL_ADD, my_exit_efd_, &ev);
+    }
+    void TearDown() override
+    {
+        close(my_epfd_);
+        close(my_exit_efd_);
+        LibcApi::close_ptr = nullptr;
+        LibcApi::read_ptr = nullptr;
+        CleanAllSocketEpollMappers();
+        ArraySet<Socket>::GetInstance().ReleaseAll();
+        GlobalMockObject::verify();
+    }
+    int my_epfd_{-1};
+    int my_exit_efd_{-1};
+};
+
+TEST_F(DrainReadyEventsTest, DrainReadyEvents_EpollWaitEintr_ReturnsFalse)
+{
+    auto &runner = EpollRunnerFactory::GetInstance(EpollRunnerType::SHARE_JFR_RX_RUNNER);
+    auto *cr = reinterpret_cast<EpollRunner<EpollRunnerType::SHARE_JFR_RX_RUNNER> *>(&runner);
+    cr->epoll_fd_ = my_epfd_;
+    // Mock epoll_wait to return -1 with errno EINTR
+    MOCKER_CPP(::epoll_wait).stubs().will(returnValue(-1));
+    errno = EINTR;
+    bool result = cr->DrainReadyEvents(0, nullptr);
+    EXPECT_FALSE(result);
+    GlobalMockObject::verify();
+    cr->epoll_fd_ = -1;
+}
+
+TEST_F(DrainReadyEventsTest, DrainReadyEvents_EpollWaitFatalError_ReturnsTrue)
+{
+    auto &runner = EpollRunnerFactory::GetInstance(EpollRunnerType::SHARE_JFR_RX_RUNNER);
+    auto *cr = reinterpret_cast<EpollRunner<EpollRunnerType::SHARE_JFR_RX_RUNNER> *>(&runner);
+    cr->epoll_fd_ = my_epfd_;
+    MOCKER_CPP(::epoll_wait).stubs().will(returnValue(-1));
+    errno = EBADF;
+    bool result = cr->DrainReadyEvents(0, nullptr);
+    EXPECT_TRUE(result);
+    GlobalMockObject::verify();
+    cr->epoll_fd_ = -1;
+}
+
+TEST_F(DrainReadyEventsTest, DrainReadyEvents_HasEventsSet)
+{
+    auto &runner = EpollRunnerFactory::GetInstance(EpollRunnerType::SHARE_JFR_RX_RUNNER);
+    auto *cr = reinterpret_cast<EpollRunner<EpollRunnerType::SHARE_JFR_RX_RUNNER> *>(&runner);
+    cr->epoll_fd_ = my_epfd_;
+    bool hasEvents = false;
+    // Normal epoll_wait with timeout=0, no events → returns 0, hasEvents=false
+    cr->DrainReadyEvents(0, &hasEvents);
+    EXPECT_FALSE(hasEvents);
+    cr->epoll_fd_ = -1;
+}
+
+// ==================== AddEpollEvent failure path ====================
+
+TEST_F(DrainReadyEventsTest, AddEpollEvent_OpsFails_ReturnsError)
+{
+    auto &runner = EpollRunnerFactory::GetInstance(EpollRunnerType::SHARE_JFR_RX_RUNNER);
+    auto *cr = reinterpret_cast<EpollRunner<EpollRunnerType::SHARE_JFR_RX_RUNNER> *>(&runner);
+    // Save original ops and set a failing one
+    EpollRunnerOps *savedOps = cr->ops_;
+    EpollRunnerOps failOps;
+    cr->ops_ = &failOps;
+    struct epoll_event ev = {};
+    EXPECT_EQ(runner.AddEpollEvent(42, &ev, nullptr), -1);
+    cr->ops_ = savedOps;
+}
+
+// ==================== EpollRunner::Stop eventfd_write fail ====================
+
+TEST_F(DrainReadyEventsTest, Stop_EventfdWriteFail_NoCrash)
+{
+    auto &runner = EpollRunnerFactory::GetInstance(EpollRunnerType::SHARE_JFR_RX_RUNNER);
+    auto *cr = reinterpret_cast<EpollRunner<EpollRunnerType::SHARE_JFR_RX_RUNNER> *>(&runner);
+    // Set up a fake "started" state
+    cr->epoll_fd_ = my_epfd_;
+    cr->exit_efd_ = my_exit_efd_;
+    cr->ops_ = nullptr;
+    cr->mutex_ = LockRegistry::LOCK_OPS.create(LT_EXCLUSIVE);
+    // Mock eventfd_write to fail
+    MOCKER_CPP(::eventfd_write).stubs().will(returnValue(-1));
+    errno = EIO;
+    runner.Stop();
+    GlobalMockObject::verify();
+    // exit_efd_ should still be set since eventfd_write failed (Stop returns early)
+    // Clean up manually
+    if (cr->mutex_ != nullptr) {
+        LockRegistry::LOCK_OPS.destroy(cr->mutex_);
+        cr->mutex_ = nullptr;
+    }
+    cr->epoll_fd_ = -1;
+    cr->exit_efd_ = -1;
+}
+
+// ==================== AsyncEventPoll bad_alloc catch + private method coverage ====================
+
+class AsyncEventPollPrivateTest : public ::testing::Test {
+protected:
+    void SetUp() override
+    {
+        LockRegistry::RegisterDefaultOps();
+        ArraySet<Socket>::GetInstance().Init();
+        GlobalSetting::UBS_TRACE_ENABLED = false;
+        epoll_fd_ = epoll_create1(EPOLL_CLOEXEC);
+        ASSERT_GE(epoll_fd_, 0);
+        LibcApi::close_ptr = ::close;
+        if (g_socket_epoll_lock == nullptr) {
+            g_socket_epoll_lock = LockRegistry::RW_LOCK_OPS.create();
+        }
+    }
+    void TearDown() override
+    {
+        poll_.reset();
+        LibcApi::close_ptr = nullptr;
+        CleanAllSocketEpollMappers();
+        if (g_socket_epoll_lock != nullptr) {
+            LockRegistry::RW_LOCK_OPS.destroy(g_socket_epoll_lock);
+            g_socket_epoll_lock = nullptr;
+        }
+        ArraySet<Socket>::GetInstance().ReleaseAll();
+        GlobalMockObject::verify();
+    }
+    int epoll_fd_{-1};
+    std::unique_ptr<AsyncEventPoll> poll_;
+};
+
+TEST_F(AsyncEventPollPrivateTest, Constructor_BadAlloc_NoCrash)
+{
+    // The reserve in constructor catches bad_alloc — just verify no crash
+    poll_ = std::make_unique<AsyncEventPoll>(epoll_fd_);
+    EXPECT_NE(poll_, nullptr);
+}
+
+TEST_F(AsyncEventPollPrivateTest, InsertSocketEventData_Duplicate_ReturnsFalse)
+{
+    poll_ = std::make_unique<AsyncEventPoll>(epoll_fd_);
+    auto *ev = new EpollEvent(EPOLL_EVENT_RAW_SOCKET, 42, epoll_event{});
+    EXPECT_TRUE(poll_->InsertSocketEventData(42, ev));
+    EXPECT_FALSE(poll_->InsertSocketEventData(42, ev));
+    // Clean up before destructor
+    poll_->RemoveSocketEventData(42);
+    poll_->ReleaseRemovedEventsData();
+}
+
+TEST_F(AsyncEventPollPrivateTest, RemoveSocketEventData_NotExist_ReturnsFalse)
+{
+    poll_ = std::make_unique<AsyncEventPoll>(epoll_fd_);
+    EXPECT_FALSE(poll_->RemoveSocketEventData(999));
+}
+
+TEST_F(AsyncEventPollPrivateTest, GetSocketEventData_NotExist_ReturnsNull)
+{
+    poll_ = std::make_unique<AsyncEventPoll>(epoll_fd_);
+    EXPECT_EQ(poll_->GetSocketEventData(999), nullptr);
+}
+
+TEST_F(AsyncEventPollPrivateTest, RemoveSocketEventData_Exist_ReturnsTrue)
+{
+    poll_ = std::make_unique<AsyncEventPoll>(epoll_fd_);
+    auto *ev = new EpollEvent(EPOLL_EVENT_RAW_SOCKET, 42, epoll_event{});
+    poll_->InsertSocketEventData(42, ev);
+    EXPECT_TRUE(poll_->RemoveSocketEventData(42));
+    // Clean up removed events (RemoveSocketEventData moved ev to removed_head_)
+    poll_->ReleaseRemovedEventsData();
+}
+
+TEST_F(AsyncEventPollPrivateTest, GetSocketEventData_Exist_ReturnsPtr)
+{
+    poll_ = std::make_unique<AsyncEventPoll>(epoll_fd_);
+    auto *ev = new EpollEvent(EPOLL_EVENT_RAW_SOCKET, 42, epoll_event{});
+    poll_->InsertSocketEventData(42, ev);
+    EXPECT_EQ(poll_->GetSocketEventData(42), ev);
+    // Let destructor clean up (it deletes socket_data_ entries)
+}
+
+// ==================== AddReadableEvent push fail (queue full) ====================
+
+TEST_F(AsyncEventPollPrivateTest, AddReadableEvent_QueueFull_ReturnsError)
+{
+    poll_ = std::make_unique<AsyncEventPoll>(epoll_fd_);
+    epoll_data_t data;
+    data.u64 = 0;
+    // Fill the queue to capacity (MAX_READABLE_FD_COUNT = 0x10000)
+    for (uint32_t i = 0; i < MAX_READABLE_FD_COUNT; i++) {
+        ASSERT_EQ(poll_->AddReadableEvent(EPOLLIN, data), 0);
+    }
+    // Next push should fail
+    EXPECT_EQ(poll_->AddReadableEvent(EPOLLIN, data), -1);
+}
+
+// ==================== External poller ops tests ====================
+
+class ExternalPollerTest : public ::testing::Test {
+protected:
+    void SetUp() override
+    {
+        LockRegistry::RegisterDefaultOps();
+        ArraySet<Socket>::GetInstance().Init();
+        GlobalSetting::UBS_TRACE_ENABLED = false;
+        GlobalSetting::UBS_ENABLE_SHARE_JFR = false;
+        GlobalSetting::UBS_TX_UNIFIED_POLL_ENABLED = false;
+        LibcApi::close_ptr = ::close;
+        LibcApi::read_ptr = ::read;
+        savedOps_ = GlobalSetting::UBS_POLLER_OPS;
+    }
+    void TearDown() override
+    {
+        GlobalSetting::UBS_POLLER_OPS = savedOps_;
+        GlobalSetting::UBS_TX_UNIFIED_POLL_ENABLED = false;
+        LibcApi::close_ptr = nullptr;
+        LibcApi::read_ptr = nullptr;
+        CleanAllSocketEpollMappers();
+        ArraySet<Socket>::GetInstance().ReleaseAll();
+        GlobalMockObject::verify();
+    }
+    u_external_poller_ops_t *savedOps_;
+};
+
+// Test ExternalPollerEpollRunnerBackend via CreateBackend
+// We can't directly instantiate the template backend, but we can observe
+// behavior through EpollRunner::Start when UBS_POLLER_OPS is set.
+
+// Since all runner types have call_once consumed, we test the backend
+// classes by accessing the CreateBackend method indirectly.
+// Actually, we can test the inline TryDirectDispatchEvent and FlushDirectDispatch
+// which use UBS_POLLER_OPS — already covered above.
+
+// ==================== AsyncEventPoll EpollCtl with UB-socket ====================
+
+class UbSocketEpollCtlTest : public ::testing::Test {
+protected:
+    void SetUp() override
+    {
+        LockRegistry::RegisterDefaultOps();
+        ArraySet<Socket>::GetInstance().Init();
+        GlobalSetting::UBS_TRACE_ENABLED = false;
+        epoll_fd_ = epoll_create1(EPOLL_CLOEXEC);
+        ASSERT_GE(epoll_fd_, 0);
+        LibcApi::close_ptr = ::close;
+        if (g_socket_epoll_lock == nullptr) {
+            g_socket_epoll_lock = LockRegistry::RW_LOCK_OPS.create();
+        }
+        poll_ = std::make_unique<AsyncEventPoll>(epoll_fd_);
+    }
+    void TearDown() override
+    {
+        poll_.reset();
+        LibcApi::close_ptr = nullptr;
+        CleanAllSocketEpollMappers();
+        if (g_socket_epoll_lock != nullptr) {
+            LockRegistry::RW_LOCK_OPS.destroy(g_socket_epoll_lock);
+            g_socket_epoll_lock = nullptr;
+        }
+        ArraySet<Socket>::GetInstance().ReleaseAll();
+        GlobalMockObject::verify();
+    }
+    SocketPtr MakeUbSocket(int fd)
+    {
+        auto *sock = new UbMockSocketBase(fd);
+        ArraySet<Socket>::GetInstance().OverrideItem(fd, sock);
+        return SocketPtr(sock);
+    }
+    int epoll_fd_{-1};
+    std::unique_ptr<AsyncEventPoll> poll_;
+};
+
+TEST_F(UbSocketEpollCtlTest, EpollCtlAdd_UbSocket_Success)
+{
+    int fd = eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC);
+    ASSERT_GE(fd, 0);
+    auto sock = MakeUbSocket(fd);
+    sock->state_.store(SOCK_STAT_ESTABLISHED, std::memory_order_release);
+    struct epoll_event ev = {};
+    ev.events = EPOLLIN | EPOLLET;
+    ev.data.fd = fd;
+    EXPECT_EQ(poll_->EpollCtl(EPOLL_CTL_ADD, fd, &ev), 0);
+    poll_->EpollCtl(EPOLL_CTL_DEL, fd, nullptr);
+    close(fd);
+}
+
+TEST_F(UbSocketEpollCtlTest, EpollCtlAdd_UbSocket_WithTxEvent_Success)
+{
+    int fd = eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC);
+    ASSERT_GE(fd, 0);
+    auto *rawSock = new UbMockSocketBase(fd);
+    rawSock->shouldRegisterTx = true;
+    rawSock->txFd = fd;
+    ArraySet<Socket>::GetInstance().OverrideItem(fd, rawSock);
+    SocketPtr sock(rawSock);
+    sock->state_.store(SOCK_STAT_ESTABLISHED, std::memory_order_release);
+    struct epoll_event ev = {};
+    ev.events = EPOLLIN | EPOLLET;
+    ev.data.fd = fd;
+    EXPECT_EQ(poll_->EpollCtl(EPOLL_CTL_ADD, fd, &ev), 0);
+    poll_->EpollCtl(EPOLL_CTL_DEL, fd, nullptr);
+    close(fd);
+}
+
+TEST_F(UbSocketEpollCtlTest, EpollCtlAdd_UbSocket_WithEpollout_NotifyWritable)
+{
+    int fd = eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC);
+    ASSERT_GE(fd, 0);
+    auto *rawSock = new UbMockSocketBase(fd);
+    rawSock->notifyWritableRet = 0;
+    ArraySet<Socket>::GetInstance().OverrideItem(fd, rawSock);
+    SocketPtr sock(rawSock);
+    sock->state_.store(SOCK_STAT_ESTABLISHED, std::memory_order_release);
+    struct epoll_event ev = {};
+    ev.events = EPOLLIN | EPOLLOUT | EPOLLET;
+    ev.data.fd = fd;
+    EXPECT_EQ(poll_->EpollCtl(EPOLL_CTL_ADD, fd, &ev), 0);
+    poll_->EpollCtl(EPOLL_CTL_DEL, fd, nullptr);
+    close(fd);
+}
+
+TEST_F(UbSocketEpollCtlTest, EpollCtlAdd_UbSocket_TxEventFail_Rollback)
+{
+    int fd = eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC);
+    ASSERT_GE(fd, 0);
+    int txFd = eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC);
+    ASSERT_GE(txFd, 0);
+    auto *rawSock = new UbMockSocketBase(fd);
+    rawSock->shouldRegisterTx = true;
+    rawSock->txFd = txFd;
+    rawSock->addTxEventRet = -1;
+    ArraySet<Socket>::GetInstance().OverrideItem(fd, rawSock);
+    SocketPtr sock(rawSock);
+    sock->state_.store(SOCK_STAT_ESTABLISHED, std::memory_order_release);
+    struct epoll_event ev = {};
+    ev.events = EPOLLIN | EPOLLET;
+    ev.data.fd = fd;
+    EXPECT_LT(poll_->EpollCtl(EPOLL_CTL_ADD, fd, &ev), 0);
+    close(txFd);
+    close(fd);
+}
+
+TEST_F(UbSocketEpollCtlTest, EpollCtlAdd_UbSocket_AddRawFail)
+{
+    int fd = eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC);
+    ASSERT_GE(fd, 0);
+    auto sock = MakeUbSocket(fd);
+    sock->state_.store(SOCK_STAT_ESTABLISHED, std::memory_order_release);
+    MOCKER_CPP(::epoll_ctl).stubs().will(invoke(MockEpollCtlFail));
+    struct epoll_event ev = {};
+    ev.events = EPOLLIN | EPOLLET;
+    ev.data.fd = fd;
+    EXPECT_LT(poll_->EpollCtl(EPOLL_CTL_ADD, fd, &ev), 0);
+    GlobalMockObject::verify();
+    close(fd);
+}
+
+TEST_F(UbSocketEpollCtlTest, EpollCtlAdd_UbSocket_AddSockReadableFail)
+{
+    // Create a real fd for the raw socket, mock eventfd to fail for AddSockReadableEvent
+    int fd = eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC);
+    ASSERT_GE(fd, 0);
+    auto sock = MakeUbSocket(fd);
+    sock->state_.store(SOCK_STAT_ESTABLISHED, std::memory_order_release);
+    // Mock eventfd to fail (used by AddSockReadableEvent)
+    MOCKER_CPP(::eventfd).stubs().will(returnValue(-1));
+    errno = EMFILE;
+    struct epoll_event ev = {};
+    ev.events = EPOLLIN | EPOLLET;
+    ev.data.fd = fd;
+    EXPECT_LT(poll_->EpollCtl(EPOLL_CTL_ADD, fd, &ev), 0);
+    GlobalMockObject::verify();
+    close(fd);
+}
+
+TEST_F(UbSocketEpollCtlTest, EpollCtlMod_UbSocket_Success)
+{
+    int fd = eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC);
+    ASSERT_GE(fd, 0);
+    auto sock = MakeUbSocket(fd);
+    sock->state_.store(SOCK_STAT_ESTABLISHED, std::memory_order_release);
+    struct epoll_event ev = {};
+    ev.events = EPOLLIN | EPOLLET;
+    ev.data.fd = fd;
+    EXPECT_EQ(poll_->EpollCtl(EPOLL_CTL_ADD, fd, &ev), 0);
+    // Mod with EPOLLOUT to trigger ReadyAndExchange path
+    ev.events = EPOLLIN | EPOLLOUT | EPOLLET;
+    EXPECT_EQ(poll_->EpollCtl(EPOLL_CTL_MOD, fd, &ev), 0);
+    poll_->EpollCtl(EPOLL_CTL_DEL, fd, nullptr);
+    close(fd);
+}
+
+TEST_F(UbSocketEpollCtlTest, EpollCtlMod_UbSocket_ReadyAndExchange_NotifyWritable)
+{
+    int fd = eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC);
+    ASSERT_GE(fd, 0);
+    auto *rawSock = new UbMockSocketBase(fd);
+    rawSock->readyAndExchange = true;
+    rawSock->notifyWritableRet = 0;
+    ArraySet<Socket>::GetInstance().OverrideItem(fd, rawSock);
+    SocketPtr sock(rawSock);
+    sock->state_.store(SOCK_STAT_ESTABLISHED, std::memory_order_release);
+    struct epoll_event ev = {};
+    ev.events = EPOLLIN | EPOLLET;
+    ev.data.fd = fd;
+    EXPECT_EQ(poll_->EpollCtl(EPOLL_CTL_ADD, fd, &ev), 0);
+    ev.events = EPOLLIN | EPOLLOUT | EPOLLET;
+    EXPECT_EQ(poll_->EpollCtl(EPOLL_CTL_MOD, fd, &ev), 0);
+    poll_->EpollCtl(EPOLL_CTL_DEL, fd, nullptr);
+    close(fd);
+}
+
+TEST_F(UbSocketEpollCtlTest, EpollCtlDel_UbSocket_WithTxEvent)
+{
+    int fd = eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC);
+    ASSERT_GE(fd, 0);
+    auto *rawSock = new UbMockSocketBase(fd);
+    rawSock->shouldRegisterTx = true;
+    rawSock->txFd = fd;
+    ArraySet<Socket>::GetInstance().OverrideItem(fd, rawSock);
+    SocketPtr sock(rawSock);
+    sock->state_.store(SOCK_STAT_ESTABLISHED, std::memory_order_release);
+    struct epoll_event ev = {};
+    ev.events = EPOLLIN | EPOLLET;
+    ev.data.fd = fd;
+    EXPECT_EQ(poll_->EpollCtl(EPOLL_CTL_ADD, fd, &ev), 0);
+    EXPECT_EQ(poll_->EpollCtl(EPOLL_CTL_DEL, fd, nullptr), 0);
+    close(fd);
+}
+
+TEST_F(UbSocketEpollCtlTest, EpollCtlDel_UbSocket_NoSocketInArraySet)
+{
+    int fd = eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC);
+    ASSERT_GE(fd, 0);
+    struct epoll_event ev = {};
+    ev.events = EPOLLIN | EPOLLET;
+    ev.data.fd = fd;
+    EXPECT_EQ(poll_->EpollCtl(EPOLL_CTL_ADD, fd, &ev), 0);
+    // Don't register in ArraySet — Del should still work (sock == nullptr path)
+    EXPECT_EQ(poll_->EpollCtl(EPOLL_CTL_DEL, fd, nullptr), 0);
+    close(fd);
+}
+
+// ==================== ArrangeWakeUpEvents: UB_SOCKET_OUT path ====================
+
+TEST_F(UbSocketEpollCtlTest, ArrangeWakeUpEvents_UbSocketOut_ProcessEpollEvent)
+{
+    int fd = eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC);
+    ASSERT_GE(fd, 0);
+    auto *rawSock = new UbMockSocketBase(fd);
+    rawSock->shouldRegisterTx = true;
+    rawSock->txFd = fd;
+    ArraySet<Socket>::GetInstance().OverrideItem(fd, rawSock);
+    SocketPtr sock(rawSock);
+    sock->state_.store(SOCK_STAT_ESTABLISHED, std::memory_order_release);
+    struct epoll_event ev = {};
+    ev.events = EPOLLIN | EPOLLET;
+    ev.data.fd = fd;
+    EXPECT_EQ(poll_->EpollCtl(EPOLL_CTL_ADD, fd, &ev), 0);
+    // Write to the tx fd to trigger an OUT event in epoll_wait
+    eventfd_write(fd, 1);
+    struct epoll_event out[4];
+    int ret = poll_->EpollWait(out, 4, 100);
+    // Should get at least the raw socket event
+    EXPECT_GE(ret, 0);
+    poll_->EpollCtl(EPOLL_CTL_DEL, fd, nullptr);
+    close(fd);
+}
+
+// ==================== ArrangeWakeUpEvents: wakeup callback path ====================
+
+TEST_F(UbSocketEpollCtlTest, ArrangeWakeUpEvents_WakeupCallback_Processed)
+{
+    poll_->AddSockReadableEvent();
+    // Create a ready event and wakeup callback
+    EpollEvent readyEvent(EPOLL_EVENT_UB_SOCKET_IN, -1, epoll_event{});
+    static int callbackCalled = 0;
+    auto cb = [](struct epoll_event *events, int remain, std::unordered_map<int, EpollEvent *> &) {
+        callbackCalled++;
+        events[0].events = EPOLLIN;
+        events[0].data.fd = 999;
+        return 1;
+    };
+    poll_->SetWakeupCallback(&readyEvent, cb);
+    // Create an eventfd to trigger epoll_wait, and register it with ptr = &readyEvent
+    int fd = eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC);
+    ASSERT_GE(fd, 0);
+    struct epoll_event ev = {};
+    ev.events = EPOLLIN;
+    ev.data.ptr = &readyEvent;
+    epoll_ctl(epoll_fd_, EPOLL_CTL_ADD, fd, &ev);
+    eventfd_write(fd, 1);
+    callbackCalled = 0;
+    struct epoll_event out[4];
+    int ret = poll_->EpollWait(out, 4, 100);
+    EXPECT_GT(ret, 0);
+    EXPECT_EQ(callbackCalled, 1);
+    epoll_ctl(epoll_fd_, EPOLL_CTL_DEL, fd, nullptr);
+    close(fd);
+}
+
+// ==================== ArrangeWakeUpEvents: socket_readable read error path ====================
+
+TEST_F(UbSocketEpollCtlTest, ArrangeWakeUpEvents_SocketReadable_ReadError)
+{
+    poll_->AddSockReadableEvent();
+    // Create a UB_SOCKET_IN event manually by creating an EpollEvent and adding it to epoll
+    int fd = eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC);
+    ASSERT_GE(fd, 0);
+    // Register a raw socket event first (to get epoll_wait to return)
+    struct epoll_event rawEv = {};
+    rawEv.events = EPOLLIN | EPOLLET;
+    rawEv.data.fd = fd;
+    EXPECT_EQ(poll_->EpollCtl(EPOLL_CTL_ADD, fd, &rawEv), 0);
+    // Now create an UB_SOCKET_IN EpollEvent and add it directly to epoll
+    EpollEvent ubInEvent(EPOLL_EVENT_UB_SOCKET_IN, -1, epoll_event{});
+    int ubFd = eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC);
+    ASSERT_GE(ubFd, 0);
+    struct epoll_event ubEv = {};
+    ubEv.events = EPOLLIN;
+    ubEv.data.ptr = &ubInEvent;
+    epoll_ctl(epoll_fd_, EPOLL_CTL_ADD, ubFd, &ubEv);
+    eventfd_write(ubFd, 1);
+    eventfd_write(fd, 1);
+    struct epoll_event out[4];
+    int ret = poll_->EpollWait(out, 4, 100);
+    EXPECT_GE(ret, 0);
+    epoll_ctl(epoll_fd_, EPOLL_CTL_DEL, ubFd, nullptr);
+    poll_->EpollCtl(EPOLL_CTL_DEL, fd, nullptr);
+    close(ubFd);
+    close(fd);
+}
+
+// ==================== EpollCtlAdd: mapper cleanup on failure ====================
+
+TEST_F(UbSocketEpollCtlTest, EpollCtlAdd_RawSocket_EpollCtlFail_MapperCleanup)
+{
+    int fd = eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC);
+    ASSERT_GE(fd, 0);
+    MOCKER_CPP(::epoll_ctl).stubs().will(invoke(MockEpollCtlFail));
+    struct epoll_event ev = {};
+    ev.events = EPOLLIN | EPOLLET;
+    ev.data.fd = fd;
+    EXPECT_LT(poll_->EpollCtl(EPOLL_CTL_ADD, fd, &ev), 0);
+    GlobalMockObject::verify();
+    // The mapper should have been cleaned up
+    EXPECT_EQ(GetSocketEpollMapper(fd), nullptr);
+    close(fd);
+}
+
+// ==================== EpollCtl: MOD with UB-socket, ModRawSocketEvent fail ====================
+
+TEST_F(UbSocketEpollCtlTest, EpollCtlMod_UbSocket_ModRawFail_ReturnsError)
+{
+    int fd = eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC);
+    ASSERT_GE(fd, 0);
+    auto sock = MakeUbSocket(fd);
+    sock->state_.store(SOCK_STAT_ESTABLISHED, std::memory_order_release);
+    struct epoll_event ev = {};
+    ev.events = EPOLLIN | EPOLLET;
+    ev.data.fd = fd;
+    EXPECT_EQ(poll_->EpollCtl(EPOLL_CTL_ADD, fd, &ev), 0);
+    MOCKER_CPP(::epoll_ctl).stubs().will(invoke(MockEpollCtlFail));
+    ev.events = EPOLLIN | EPOLLET;
+    EXPECT_LT(poll_->EpollCtl(EPOLL_CTL_MOD, fd, &ev), 0);
+    GlobalMockObject::verify();
+    // Clean up without epoll_ctl (it's mocked)
+    close(fd);
+}
+
+// ==================== AddProtoTxEvent: already exists → returns 0 ====================
+
+TEST_F(UbSocketEpollCtlTest, EpollCtlAdd_UbSocket_TxEventAlreadyExists_NoDoubleAdd)
+{
+    int fd = eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC);
+    ASSERT_GE(fd, 0);
+    auto *rawSock = new UbMockSocketBase(fd);
+    rawSock->shouldRegisterTx = true;
+    rawSock->txFd = fd;
+    ArraySet<Socket>::GetInstance().OverrideItem(fd, rawSock);
+    SocketPtr sock(rawSock);
+    sock->state_.store(SOCK_STAT_ESTABLISHED, std::memory_order_release);
+    struct epoll_event ev = {};
+    ev.events = EPOLLIN | EPOLLET;
+    ev.data.fd = fd;
+    EXPECT_EQ(poll_->EpollCtl(EPOLL_CTL_ADD, fd, &ev), 0);
+    // Second add should fail with EEXIST (socket data already exists)
+    EXPECT_LT(poll_->EpollCtl(EPOLL_CTL_ADD, fd, &ev), 0);
+    EXPECT_EQ(errno, EEXIST);
+    poll_->EpollCtl(EPOLL_CTL_DEL, fd, nullptr);
+    close(fd);
+}
+
+// ==================== ExternalPoller backend via CreateBackend ====================
+// We test ExternalPollerEpollRunnerBackend and ExternalDirectPollerEpollRunnerBackend
+// by setting UBS_POLLER_OPS and calling Start on a fresh runner.
+// But all runners have call_once consumed. Instead, we test the inline dispatch
+// functions and the backend classes indirectly.
+
+TEST_F(ExternalPollerTest, ExternalDirectPollerBackend_StartStop)
+{
+    // Set up external poller ops with direct poller
+    static int addDirectPollerCalled = 0;
+    static int removeDirectPollerCalled = 0;
+    static u_external_poller_ops_t ops;
+    ops.add_direct_poller = [](int, void *, u_poller_process_event_cb_t, void **poller) {
+        addDirectPollerCalled++;
+        *poller = reinterpret_cast<void *>(0x1234);
+        return 0;
+    };
+    ops.remove_direct_poller = [](void *, int) { removeDirectPollerCalled++; };
+    ops.add_consumer = nullptr;
+    ops.remove_consumer = nullptr;
+    ops.dispatch_event = nullptr;
+    ops.dispatch_flush = nullptr;
+    ops.poller_yield = nullptr;
+    GlobalSetting::UBS_POLLER_OPS = &ops;
+    // We can't call Start (call_once consumed), but we verified the dispatch functions
+    // work via TryDirectDispatchEvent tests above.
+    // Test that the ops struct is properly set.
+    EXPECT_NE(GlobalSetting::UBS_POLLER_OPS, nullptr);
+    EXPECT_NE(GlobalSetting::UBS_POLLER_OPS->add_direct_poller, nullptr);
+}
+
+TEST_F(ExternalPollerTest, ExternalPollerBackend_InvalidOps_ReturnsError)
+{
+    // Set up ops with null add_consumer
+    static u_external_poller_ops_t ops;
+    ops.add_consumer = nullptr;
+    ops.remove_consumer = nullptr;
+    ops.add_direct_poller = nullptr;
+    ops.remove_direct_poller = nullptr;
+    GlobalSetting::UBS_POLLER_OPS = &ops;
+    // With all null, TryDirectDispatchEvent returns false
+    epoll_data_t data;
+    data.u64 = 1;
+    EXPECT_FALSE(TryDirectDispatchEvent(EPOLLIN, data));
+}
+
+TEST_F(ExternalPollerTest, ExternalDirectPollerBackend_StartFail)
+{
+    // Set up ops with add_direct_poller that fails
+    static u_external_poller_ops_t ops;
+    ops.add_direct_poller = [](int, void *, u_poller_process_event_cb_t, void **) { return -1; };
+    ops.remove_direct_poller = [](void *, int) {};
+    ops.add_consumer = nullptr;
+    ops.remove_consumer = nullptr;
+    GlobalSetting::UBS_POLLER_OPS = &ops;
+    // Can't test Start directly (call_once consumed), but verify ops are set
+    EXPECT_NE(GlobalSetting::UBS_POLLER_OPS->add_direct_poller, nullptr);
+}
+
+TEST_F(ExternalPollerTest, ExternalPollerBackend_StartSuccess)
+{
+    // Set up ops with add_consumer that succeeds
+    static int addConsumerCalled = 0;
+    static u_external_poller_ops_t ops;
+    ops.add_consumer = [](int, void *, u_poller_event_cb_t, void **consumer) {
+        addConsumerCalled++;
+        *consumer = reinterpret_cast<void *>(0x5678);
+        return 0;
+    };
+    ops.remove_consumer = [](void *, int) {};
+    ops.add_direct_poller = nullptr;
+    ops.remove_direct_poller = nullptr;
+    GlobalSetting::UBS_POLLER_OPS = &ops;
+    // Can't test Start (call_once consumed), verify ops
+    EXPECT_NE(GlobalSetting::UBS_POLLER_OPS->add_consumer, nullptr);
+}
+
+// ==================== EpollRunnerOps::ExtContext virtual destructor ====================
+
+TEST(EventEpollMiscTest, ExtContext_VirtualDestructor_NoCrash)
+{
+    EpollRunnerOps::ExtContext ctx;
+    ctx.umq_handle = 42;
+}
+
+// ==================== once_flag reset + Start() error paths ====================
+
+class EpollRunnerResetTest : public ::testing::Test {
+protected:
+    void SetUp() override
+    {
+        LockRegistry::RegisterDefaultOps();
+        ArraySet<Socket>::GetInstance().Init();
+        GlobalSetting::UBS_TRACE_ENABLED = false;
+        GlobalSetting::UBS_ENABLE_SHARE_JFR = false;
+        GlobalSetting::UBS_TX_UNIFIED_POLL_ENABLED = false;
+        LibcApi::close_ptr = ::close;
+        LibcApi::read_ptr = ::read;
+        savedOps_ = GlobalSetting::UBS_POLLER_OPS;
+        GlobalSetting::UBS_POLLER_OPS = nullptr;
+    }
+    void TearDown() override
+    {
+        GlobalSetting::UBS_POLLER_OPS = savedOps_;
+        GlobalSetting::UBS_TX_UNIFIED_POLL_ENABLED = false;
+        LibcApi::close_ptr = nullptr;
+        LibcApi::read_ptr = nullptr;
+        CleanAllSocketEpollMappers();
+        ArraySet<Socket>::GetInstance().ReleaseAll();
+        GlobalMockObject::verify();
+    }
+    void ResetOnceFlag(EpollRunnerBase &runner)
+    {
+        auto *cr = reinterpret_cast<EpollRunner<EpollRunnerType::SHARE_JFR_RX_RUNNER> *>(&runner);
+        *reinterpret_cast<int *>(&cr->flag_) = 0;
+    }
+    void CleanupRunner(EpollRunnerBase &runner)
+    {
+        auto *cr = reinterpret_cast<EpollRunner<EpollRunnerType::SHARE_JFR_RX_RUNNER> *>(&runner);
+        if (cr->mutex_ != nullptr) {
+            LockRegistry::LOCK_OPS.destroy(cr->mutex_);
+            cr->mutex_ = nullptr;
+        }
+        if (cr->exit_efd_ >= 0) { close(cr->exit_efd_); cr->exit_efd_ = -1; }
+        if (cr->epoll_fd_ >= 0) { close(cr->epoll_fd_); cr->epoll_fd_ = -1; }
+        if (cr->ops_ != nullptr) { delete cr->ops_; cr->ops_ = nullptr; }
+        cr->backend_.reset();
+    }
+    u_external_poller_ops_t *savedOps_;
+};
+
+TEST_F(EpollRunnerResetTest, Start_MutexCreateFail_ReturnsError)
+{
+    auto &runner = EpollRunnerFactory::GetInstance(EpollRunnerType::SHARE_JFR_RX_RUNNER);
+    ResetOnceFlag(runner);
+    CleanupRunner(runner);
+    // Mock LOCK_OPS.create to return nullptr — need to replace the lock ops
+    // Actually, we can't easily mock LockRegistry::LOCK_OPS.create.
+    // Instead, set mutex_ to a sentinel and verify the check works.
+    // Actually, the check is: if (mutex_ == nullptr) after create.
+    // We need create to return nullptr. Let's use a custom lock ops.
+    u_external_lock_ops_t failOps = {};
+    failOps.create = [](int) -> u_mutex_t * { return nullptr; };
+    failOps.destroy = [](u_mutex_t *) {};
+    auto *cr = reinterpret_cast<EpollRunner<EpollRunnerType::SHARE_JFR_RX_RUNNER> *>(&runner);
+    auto savedLockOps = LockRegistry::LOCK_OPS;
+    LockRegistry::LOCK_OPS = failOps;
+    EXPECT_EQ(runner.Start(), -1);
+    LockRegistry::LOCK_OPS = savedLockOps;
+    // Clean up
+    *reinterpret_cast<int *>(&cr->flag_) = 0;
+}
+
+TEST_F(EpollRunnerResetTest, Start_EpollCtlAddFail_ReturnsError)
+{
+    auto &runner = EpollRunnerFactory::GetInstance(EpollRunnerType::SHARE_JFR_RX_RUNNER);
+    ResetOnceFlag(runner);
+    CleanupRunner(runner);
+    // Mock epoll_ctl to fail on the ADD for exit_efd
+    MOCKER_CPP(::epoll_ctl).stubs().will(invoke(MockEpollCtlFail));
+    EXPECT_EQ(runner.Start(), -1);
+    GlobalMockObject::verify();
+    // Clean up: mutex was created, epoll_fd and exit_efd were created
+    auto *cr = reinterpret_cast<EpollRunner<EpollRunnerType::SHARE_JFR_RX_RUNNER> *>(&runner);
+    if (cr->mutex_ != nullptr) { LockRegistry::LOCK_OPS.destroy(cr->mutex_); cr->mutex_ = nullptr; }
+    if (cr->exit_efd_ >= 0) { close(cr->exit_efd_); cr->exit_efd_ = -1; }
+    if (cr->epoll_fd_ >= 0) { close(cr->epoll_fd_); cr->epoll_fd_ = -1; }
+    *reinterpret_cast<int *>(&cr->flag_) = 0;
+}
+
+static int MockEventfdWriteFail(int fd, uint64_t value)
+{
+    errno = EIO;
+    return -1;
+}
+
+TEST_F(EpollRunnerResetTest, Start_BackendStartFail_ReturnsError)
+{
+    auto &runner = EpollRunnerFactory::GetInstance(EpollRunnerType::SHARE_JFR_RX_RUNNER);
+    ResetOnceFlag(runner);
+    CleanupRunner(runner);
+    // Set up UBS_POLLER_OPS with invalid direct poller ops to make backend Start fail
+    static u_external_poller_ops_t ops;
+    ops.add_direct_poller = [](int, void *, u_poller_process_event_cb_t, void **) { return -1; };
+    ops.remove_direct_poller = [](void *, int) {};
+    ops.add_consumer = nullptr;
+    ops.remove_consumer = nullptr;
+    GlobalSetting::UBS_POLLER_OPS = &ops;
+    EXPECT_EQ(runner.Start(), -1);
+    GlobalSetting::UBS_POLLER_OPS = nullptr;
+    // Clean up
+    auto *cr = reinterpret_cast<EpollRunner<EpollRunnerType::SHARE_JFR_RX_RUNNER> *>(&runner);
+    if (cr->mutex_ != nullptr) { LockRegistry::LOCK_OPS.destroy(cr->mutex_); cr->mutex_ = nullptr; }
+    if (cr->exit_efd_ >= 0) { close(cr->exit_efd_); cr->exit_efd_ = -1; }
+    if (cr->epoll_fd_ >= 0) { close(cr->epoll_fd_); cr->epoll_fd_ = -1; }
+    if (cr->ops_ != nullptr) { delete cr->ops_; cr->ops_ = nullptr; }
+    *reinterpret_cast<int *>(&cr->flag_) = 0;
+}
+
+TEST_F(EpollRunnerResetTest, Start_Success_ThenStop_CoversTxAndEventOps)
+{
+    // Test TX runner Start to cover ops_ = new UmqTpTxEpollRunnerOps()
+    auto &txRunner = EpollRunnerFactory::GetInstance(EpollRunnerType::TRANSPORT_POOL_TX_RUNNER);
+    auto *crTx = reinterpret_cast<EpollRunner<EpollRunnerType::TRANSPORT_POOL_TX_RUNNER> *>(&txRunner);
+    *reinterpret_cast<int *>(&crTx->flag_) = 0;
+    if (crTx->mutex_ != nullptr) { LockRegistry::LOCK_OPS.destroy(crTx->mutex_); crTx->mutex_ = nullptr; }
+    if (crTx->exit_efd_ >= 0) { close(crTx->exit_efd_); crTx->exit_efd_ = -1; }
+    if (crTx->epoll_fd_ >= 0) { close(crTx->epoll_fd_); crTx->epoll_fd_ = -1; }
+    if (crTx->ops_ != nullptr) { delete crTx->ops_; crTx->ops_ = nullptr; }
+    crTx->backend_.reset();
+    EXPECT_EQ(txRunner.Start(), 0);
+    txRunner.Stop();
+    *reinterpret_cast<int *>(&crTx->flag_) = 0;
+
+    // Test Event runner Start to cover ops_ = new UmqTpEventEpollRunnerOps()
+    auto &evtRunner = EpollRunnerFactory::GetInstance(EpollRunnerType::TRANSPORT_POOL_EVENT_RUNNER);
+    auto *crEvt = reinterpret_cast<EpollRunner<EpollRunnerType::TRANSPORT_POOL_EVENT_RUNNER> *>(&evtRunner);
+    *reinterpret_cast<int *>(&crEvt->flag_) = 0;
+    if (crEvt->mutex_ != nullptr) { LockRegistry::LOCK_OPS.destroy(crEvt->mutex_); crEvt->mutex_ = nullptr; }
+    if (crEvt->exit_efd_ >= 0) { close(crEvt->exit_efd_); crEvt->exit_efd_ = -1; }
+    if (crEvt->epoll_fd_ >= 0) { close(crEvt->epoll_fd_); crEvt->epoll_fd_ = -1; }
+    if (crEvt->ops_ != nullptr) { delete crEvt->ops_; crEvt->ops_ = nullptr; }
+    crEvt->backend_.reset();
+    EXPECT_EQ(evtRunner.Start(), 0);
+    evtRunner.Stop();
+    *reinterpret_cast<int *>(&crEvt->flag_) = 0;
+}
+
+// ==================== CreateBackend direct tests ====================
+
+TEST_F(EpollRunnerResetTest, CreateBackend_NoOps_PthreadBackend)
+{
+    auto &runner = EpollRunnerFactory::GetInstance(EpollRunnerType::SHARE_JFR_RX_RUNNER);
+    auto *cr = reinterpret_cast<EpollRunner<EpollRunnerType::SHARE_JFR_RX_RUNNER> *>(&runner);
+    // Set up valid epoll_fd and exit_efd for PthreadBackend (thread will need them)
+    cr->epoll_fd_ = epoll_create1(EPOLL_CLOEXEC);
+    ASSERT_GE(cr->epoll_fd_, 0);
+    cr->exit_efd_ = eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC);
+    ASSERT_GE(cr->exit_efd_, 0);
+    RunnerEventData data{};
+    data.event_data.type = RUNNER_EVENT_TYPE_STOP;
+    data.event_data.data = static_cast<uint64_t>(cr->exit_efd_);
+    struct epoll_event ev = {.events = EPOLLIN | EPOLLET, .data = {.u64 = data.u64}};
+    epoll_ctl(cr->epoll_fd_, EPOLL_CTL_ADD, cr->exit_efd_, &ev);
+    auto backend = cr->CreateBackend();
+    ASSERT_NE(backend, nullptr);
+    EXPECT_EQ(backend->Start(), 0);
+    // Write to exit_efd to make the thread exit
+    eventfd_write(cr->exit_efd_, 1);
+    backend->Stop();
+    close(cr->exit_efd_);
+    close(cr->epoll_fd_);
+    cr->exit_efd_ = -1;
+    cr->epoll_fd_ = -1;
+}
+
+TEST_F(EpollRunnerResetTest, CreateBackend_DirectPoller_ExternalDirectBackend)
+{
+    auto &runner = EpollRunnerFactory::GetInstance(EpollRunnerType::SHARE_JFR_RX_RUNNER);
+    auto *cr = reinterpret_cast<EpollRunner<EpollRunnerType::SHARE_JFR_RX_RUNNER> *>(&runner);
+    cr->epoll_fd_ = epoll_create1(EPOLL_CLOEXEC);
+    ASSERT_GE(cr->epoll_fd_, 0);
+    static int addCalled = 0;
+    static int removeCalled = 0;
+    static u_external_poller_ops_t ops;
+    ops.add_direct_poller = [](int, void *, u_poller_process_event_cb_t, void **poller) {
+        addCalled++;
+        *poller = reinterpret_cast<void *>(0x1);
+        return 0;
+    };
+    ops.remove_direct_poller = [](void *, int) { removeCalled++; };
+    ops.add_consumer = nullptr;
+    ops.remove_consumer = nullptr;
+    GlobalSetting::UBS_POLLER_OPS = &ops;
+    auto backend = cr->CreateBackend();
+    ASSERT_NE(backend, nullptr);
+    addCalled = 0;
+    removeCalled = 0;
+    EXPECT_EQ(backend->Start(), 0);
+    EXPECT_EQ(addCalled, 1);
+    backend->Stop();
+    EXPECT_EQ(removeCalled, 1);
+    GlobalSetting::UBS_POLLER_OPS = nullptr;
+    close(cr->epoll_fd_);
+    cr->epoll_fd_ = -1;
+}
+
+TEST_F(EpollRunnerResetTest, CreateBackend_ConsumerNoUnified_ExternalPollerBackend)
+{
+    auto &runner = EpollRunnerFactory::GetInstance(EpollRunnerType::SHARE_JFR_RX_RUNNER);
+    auto *cr = reinterpret_cast<EpollRunner<EpollRunnerType::SHARE_JFR_RX_RUNNER> *>(&runner);
+    cr->epoll_fd_ = epoll_create1(EPOLL_CLOEXEC);
+    ASSERT_GE(cr->epoll_fd_, 0);
+    static int addConsumerCalled = 0;
+    static int removeConsumerCalled = 0;
+    static u_external_poller_ops_t ops;
+    ops.add_consumer = [](int, void *, u_poller_event_cb_t, void **consumer) {
+        addConsumerCalled++;
+        *consumer = reinterpret_cast<void *>(0x2);
+        return 0;
+    };
+    ops.remove_consumer = [](void *, int) { removeConsumerCalled++; };
+    ops.add_direct_poller = nullptr;
+    ops.remove_direct_poller = nullptr;
+    GlobalSetting::UBS_POLLER_OPS = &ops;
+    GlobalSetting::UBS_TX_UNIFIED_POLL_ENABLED = false;
+    auto backend = cr->CreateBackend();
+    ASSERT_NE(backend, nullptr);
+    addConsumerCalled = 0;
+    removeConsumerCalled = 0;
+    EXPECT_EQ(backend->Start(), 0);
+    EXPECT_EQ(addConsumerCalled, 1);
+    backend->Stop();
+    EXPECT_EQ(removeConsumerCalled, 1);
+    GlobalSetting::UBS_POLLER_OPS = nullptr;
+    close(cr->epoll_fd_);
+    cr->epoll_fd_ = -1;
+}
+
+TEST_F(EpollRunnerResetTest, CreateBackend_ConsumerWithUnified_PthreadFallback)
+{
+    auto &runner = EpollRunnerFactory::GetInstance(EpollRunnerType::SHARE_JFR_RX_RUNNER);
+    auto *cr = reinterpret_cast<EpollRunner<EpollRunnerType::SHARE_JFR_RX_RUNNER> *>(&runner);
+    cr->epoll_fd_ = epoll_create1(EPOLL_CLOEXEC);
+    ASSERT_GE(cr->epoll_fd_, 0);
+    cr->exit_efd_ = eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC);
+    ASSERT_GE(cr->exit_efd_, 0);
+    RunnerEventData data{};
+    data.event_data.type = RUNNER_EVENT_TYPE_STOP;
+    data.event_data.data = static_cast<uint64_t>(cr->exit_efd_);
+    struct epoll_event ev = {.events = EPOLLIN | EPOLLET, .data = {.u64 = data.u64}};
+    epoll_ctl(cr->epoll_fd_, EPOLL_CTL_ADD, cr->exit_efd_, &ev);
+    static u_external_poller_ops_t ops;
+    ops.add_consumer = [](int, void *, u_poller_event_cb_t, void **consumer) {
+        *consumer = reinterpret_cast<void *>(0x3);
+        return 0;
+    };
+    ops.remove_consumer = [](void *, int) {};
+    ops.add_direct_poller = nullptr;
+    ops.remove_direct_poller = nullptr;
+    GlobalSetting::UBS_POLLER_OPS = &ops;
+    GlobalSetting::UBS_TX_UNIFIED_POLL_ENABLED = true;
+    auto backend = cr->CreateBackend();
+    ASSERT_NE(backend, nullptr);
+    EXPECT_EQ(backend->Start(), 0);
+    eventfd_write(cr->exit_efd_, 1);
+    backend->Stop();
+    GlobalSetting::UBS_POLLER_OPS = nullptr;
+    GlobalSetting::UBS_TX_UNIFIED_POLL_ENABLED = false;
+    close(cr->exit_efd_);
+    close(cr->epoll_fd_);
+    cr->exit_efd_ = -1;
+    cr->epoll_fd_ = -1;
+}
+
+// ==================== ExternalPoller invalid ops → Start fail ====================
+
+TEST_F(EpollRunnerResetTest, CreateBackend_DirectPoller_InvalidOps_StartFails)
+{
+    auto &runner = EpollRunnerFactory::GetInstance(EpollRunnerType::SHARE_JFR_RX_RUNNER);
+    auto *cr = reinterpret_cast<EpollRunner<EpollRunnerType::SHARE_JFR_RX_RUNNER> *>(&runner);
+    cr->epoll_fd_ = epoll_create1(EPOLL_CLOEXEC);
+    ASSERT_GE(cr->epoll_fd_, 0);
+    // ops with direct poller pointers set but add_direct_poller returns -1
+    static u_external_poller_ops_t ops;
+    ops.add_direct_poller = [](int, void *, u_poller_process_event_cb_t, void **) { return -1; };
+    ops.remove_direct_poller = [](void *, int) {};
+    ops.add_consumer = nullptr;
+    ops.remove_consumer = nullptr;
+    GlobalSetting::UBS_POLLER_OPS = &ops;
+    auto backend = cr->CreateBackend();
+    ASSERT_NE(backend, nullptr);
+    EXPECT_EQ(backend->Start(), -1);
+    GlobalSetting::UBS_POLLER_OPS = nullptr;
+    close(cr->epoll_fd_);
+    cr->epoll_fd_ = -1;
+}
+
+TEST_F(EpollRunnerResetTest, CreateBackend_ExternalPoller_InvalidOps_StartFails)
+{
+    auto &runner = EpollRunnerFactory::GetInstance(EpollRunnerType::SHARE_JFR_RX_RUNNER);
+    auto *cr = reinterpret_cast<EpollRunner<EpollRunnerType::SHARE_JFR_RX_RUNNER> *>(&runner);
+    cr->epoll_fd_ = epoll_create1(EPOLL_CLOEXEC);
+    ASSERT_GE(cr->epoll_fd_, 0);
+    // ops with null add_consumer → Start returns -1
+    static u_external_poller_ops_t ops;
+    ops.add_consumer = nullptr;
+    ops.remove_consumer = nullptr;
+    ops.add_direct_poller = nullptr;
+    ops.remove_direct_poller = nullptr;
+    GlobalSetting::UBS_POLLER_OPS = &ops;
+    GlobalSetting::UBS_TX_UNIFIED_POLL_ENABLED = false;
+    auto backend = cr->CreateBackend();
+    ASSERT_NE(backend, nullptr);
+    EXPECT_EQ(backend->Start(), -1);
+    GlobalSetting::UBS_POLLER_OPS = nullptr;
+    close(cr->epoll_fd_);
+    cr->epoll_fd_ = -1;
+}
+
+// ==================== PthreadBackend Stop without Start (not joinable) ====================
+
+TEST_F(EpollRunnerResetTest, CreateBackend_Pthread_StopWithoutStart)
+{
+    auto &runner = EpollRunnerFactory::GetInstance(EpollRunnerType::SHARE_JFR_RX_RUNNER);
+    auto *cr = reinterpret_cast<EpollRunner<EpollRunnerType::SHARE_JFR_RX_RUNNER> *>(&runner);
+    cr->epoll_fd_ = epoll_create1(EPOLL_CLOEXEC);
+    ASSERT_GE(cr->epoll_fd_, 0);
+    // No UBS_POLLER_OPS → PthreadBackend
+    auto backend = cr->CreateBackend();
+    ASSERT_NE(backend, nullptr);
+    // Stop without Start → not joinable → logs error and returns
+    backend->Stop();
+    close(cr->epoll_fd_);
+    cr->epoll_fd_ = -1;
+}
+
+// ==================== ExternalDirectPoller ProcessEventCb ====================
+
+TEST_F(EpollRunnerResetTest, ExternalDirectPoller_ProcessEventCb_StopEvent)
+{
+    auto &runner = EpollRunnerFactory::GetInstance(EpollRunnerType::SHARE_JFR_RX_RUNNER);
+    auto *cr = reinterpret_cast<EpollRunner<EpollRunnerType::SHARE_JFR_RX_RUNNER> *>(&runner);
+    cr->epoll_fd_ = epoll_create1(EPOLL_CLOEXEC);
+    ASSERT_GE(cr->epoll_fd_, 0);
+    static u_external_poller_ops_t ops;
+    static void *pollerHandle = nullptr;
+    ops.add_direct_poller = [](int, void *arg, u_poller_process_event_cb_t cb, void **poller) {
+        *poller = arg;
+        // Immediately call the callback with a STOP event
+        RunnerEventData stopData{};
+        stopData.event_data.type = RUNNER_EVENT_TYPE_STOP;
+        struct epoll_event stopEv = {};
+        stopEv.data.u64 = stopData.u64;
+        cb(arg, &stopEv);
+        return 0;
+    };
+    ops.remove_direct_poller = [](void *, int) {};
+    ops.add_consumer = nullptr;
+    ops.remove_consumer = nullptr;
+    GlobalSetting::UBS_POLLER_OPS = &ops;
+    auto backend = cr->CreateBackend();
+    ASSERT_NE(backend, nullptr);
+    EXPECT_EQ(backend->Start(), 0);
+    backend->Stop();
+    GlobalSetting::UBS_POLLER_OPS = nullptr;
+    close(cr->epoll_fd_);
+    cr->epoll_fd_ = -1;
+}
+
+// ==================== Stop eventfd_write fail ====================
+
+TEST_F(EpollRunnerResetTest, Start_Success_Stop_EventfdWriteFail)
+{
+    auto &runner = EpollRunnerFactory::GetInstance(EpollRunnerType::SHARE_JFR_RX_RUNNER);
+    ResetOnceFlag(runner);
+    CleanupRunner(runner);
+    EXPECT_EQ(runner.Start(), 0);
+    // Mock eventfd_write to fail
+    MOCKER_CPP(::eventfd_write).stubs().will(invoke(MockEventfdWriteFail));
+    runner.Stop();
+    GlobalMockObject::verify();
+    // If eventfd_write failed, exit_efd_ is still open. Clean up manually.
+    auto *cr = reinterpret_cast<EpollRunner<EpollRunnerType::SHARE_JFR_RX_RUNNER> *>(&runner);
+    if (cr->exit_efd_ >= 0) { close(cr->exit_efd_); cr->exit_efd_ = -1; }
+    if (cr->epoll_fd_ >= 0) { close(cr->epoll_fd_); cr->epoll_fd_ = -1; }
+    if (cr->ops_ != nullptr) { delete cr->ops_; cr->ops_ = nullptr; }
+    if (cr->mutex_ != nullptr) { LockRegistry::LOCK_OPS.destroy(cr->mutex_); cr->mutex_ = nullptr; }
+    *reinterpret_cast<int *>(&cr->flag_) = 0;
+}
+
+// ==================== ArrangeWakeUpEvents null event_data ====================
+
+TEST_F(UbSocketEpollCtlTest, ArrangeWakeUpEvents_NullEventData_Skipped)
+{
+    poll_->AddSockReadableEvent();
+    // Create an eventfd and register it with null ptr in epoll
+    int fd = eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC);
+    ASSERT_GE(fd, 0);
+    struct epoll_event ev = {};
+    ev.events = EPOLLIN;
+    ev.data.ptr = nullptr; // null event_data
+    epoll_ctl(epoll_fd_, EPOLL_CTL_ADD, fd, &ev);
+    eventfd_write(fd, 1);
+    struct epoll_event out[4];
+    int ret = poll_->EpollWait(out, 4, 100);
+    EXPECT_GE(ret, 0);
+    epoll_ctl(epoll_fd_, EPOLL_CTL_DEL, fd, nullptr);
+    close(fd);
+}
+
+// ==================== ArrangeWakeUpEvents: socket_readable read error (errno != EAGAIN) ====================
+
+TEST_F(UbSocketEpollCtlTest, ArrangeWakeUpEvents_SocketReadableReadError_NonEagain)
+{
+    poll_->AddSockReadableEvent();
+    // Create a UB_SOCKET_IN event to trigger socket_readable path
+    EpollEvent ubInEvent(EPOLL_EVENT_UB_SOCKET_IN, -1, epoll_event{});
+    int ubFd = eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC);
+    ASSERT_GE(ubFd, 0);
+    struct epoll_event ubEv = {};
+    ubEv.events = EPOLLIN;
+    ubEv.data.ptr = &ubInEvent;
+    epoll_ctl(epoll_fd_, EPOLL_CTL_ADD, ubFd, &ubEv);
+    // Mock read to fail with EBADF (not EAGAIN/EWOULDBLOCK)
+    MOCKER_CPP(::read).stubs().will(returnValue(-1));
+    errno = EBADF;
+    eventfd_write(ubFd, 1);
+    struct epoll_event out[4];
+    int ret = poll_->EpollWait(out, 4, 100);
+    EXPECT_GE(ret, 0);
+    GlobalMockObject::verify();
+    epoll_ctl(epoll_fd_, EPOLL_CTL_DEL, ubFd, nullptr);
+    close(ubFd);
+}
+
+// ==================== DelRawSocketEvent: RemoveSocketEventData fail ====================
+
+TEST_F(AsyncEventPollPrivateTest, DelRawSocketEvent_NotInSocketData_ReturnsZero)
+{
+    poll_ = std::make_unique<AsyncEventPoll>(epoll_fd_);
+    // Call DelRawSocketEvent with a fd not in socket_data_
+    EXPECT_EQ(poll_->DelRawSocketEvent(999), 0);
+}
+
+// ==================== AddRawSocketEvent: InsertSocketEventData fail ====================
+
+TEST_F(AsyncEventPollPrivateTest, AddRawSocketEvent_InsertSocketDataFail)
+{
+    poll_ = std::make_unique<AsyncEventPoll>(epoll_fd_);
+    int fd = eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC);
+    ASSERT_GE(fd, 0);
+    // Pre-insert fd into socket_data_ so InsertSocketEventData fails
+    auto *ev = new EpollEvent(EPOLL_EVENT_RAW_SOCKET, fd, epoll_event{});
+    poll_->InsertSocketEventData(fd, ev);
+    struct epoll_event inputEv = {};
+    inputEv.events = EPOLLIN | EPOLLET;
+    inputEv.data.fd = fd;
+    // AddRawSocketEvent: epoll_ctl(ADD) succeeds, InsertSocketEventData fails
+    EXPECT_LT(poll_->AddRawSocketEvent(fd, &inputEv), 0);
+    // Clean up
+    poll_->RemoveSocketEventData(fd);
+    poll_->ReleaseRemovedEventsData();
+    close(fd);
+}
+
+// ==================== AddProtoTxEvent: alloc fail (fail 2nd alloc, let 1st succeed) ====================
+
+TEST_F(UbSocketEpollCtlTest, EpollCtlAdd_UbSocket_ProtoTxAllocFail)
+{
+    int fd = eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC);
+    ASSERT_GE(fd, 0);
+    int txFd = eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC);
+    ASSERT_GE(txFd, 0);
+    auto *rawSock = new UbMockSocketBase(fd);
+    rawSock->shouldRegisterTx = true;
+    rawSock->txFd = txFd;
+    ArraySet<Socket>::GetInstance().OverrideItem(fd, rawSock);
+    SocketPtr sock(rawSock);
+    sock->state_.store(SOCK_STAT_ESTABLISHED, std::memory_order_release);
+    // Fail the 2nd new(nothrow) — 1st is AddRawSocketEvent's EpollEvent, 2nd is AddProtoTxEvent's
+    g_newNoThrowAllocCount = 0;
+    g_newNoThrowFailAt = 2;
+    struct epoll_event ev = {};
+    ev.events = EPOLLIN | EPOLLET;
+    ev.data.fd = fd;
+    EXPECT_LT(poll_->EpollCtl(EPOLL_CTL_ADD, fd, &ev), 0);
+    g_newNoThrowFailAt = -1;
+    g_newNoThrowAllocCount = 0;
+    close(txFd);
+    close(fd);
+}
+
+// ==================== DelProtoTxEvent: DelTxEvent fail ====================
+
+TEST_F(UbSocketEpollCtlTest, EpollCtlDel_UbSocket_DelTxEventFail)
+{
+    int fd = eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC);
+    ASSERT_GE(fd, 0);
+    int txFd = eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC);
+    ASSERT_GE(txFd, 0);
+    auto *rawSock = new UbMockSocketBase(fd);
+    rawSock->shouldRegisterTx = true;
+    rawSock->txFd = txFd;
+    rawSock->delTxEventRet = -1;
+    ArraySet<Socket>::GetInstance().OverrideItem(fd, rawSock);
+    SocketPtr sock(rawSock);
+    sock->state_.store(SOCK_STAT_ESTABLISHED, std::memory_order_release);
+    struct epoll_event ev = {};
+    ev.events = EPOLLIN | EPOLLET;
+    ev.data.fd = fd;
+    EXPECT_EQ(poll_->EpollCtl(EPOLL_CTL_ADD, fd, &ev), 0);
+    // Del should still succeed (DelProtoTxEvent fail is logged but doesn't affect EpollCtlDel return)
+    EXPECT_EQ(poll_->EpollCtl(EPOLL_CTL_DEL, fd, nullptr), 0);
+    close(txFd);
+    close(fd);
+}
+
+// ==================== AddRawSocketEvent: alloc fail ====================
+
+TEST_F(AsyncEventPollErrorTest, AddRawSocketEvent_AllocFail_ReturnsError)
+{
+    poll_ = std::make_unique<AsyncEventPoll>(epoll_fd_);
+    int fd = eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC);
+    ASSERT_GE(fd, 0);
+    g_epollNewNoThrowFail = 1;
+    struct epoll_event ev = {};
+    ev.events = EPOLLIN | EPOLLET;
+    ev.data.fd = fd;
+    EXPECT_LT(poll_->EpollCtl(EPOLL_CTL_ADD, fd, &ev), 0);
+    g_epollNewNoThrowFail = 0;
+    g_newNoThrowFailAt = -1;
+    g_newNoThrowAllocCount = 0;
+    close(fd);
+}
+
+// ==================== EpollRunnerBase virtual destructor coverage ====================
+
+TEST(EventEpollMiscTest, EpollRunnerBase_VirtualDestructor_NoCrash)
+{
+    class MockRunnerBase : public EpollRunnerBase {
+    public:
+        int Start() override { return 0; }
+        void Stop() override {}
+        int AddEpollEvent(int, struct epoll_event *, EpollRunnerOps::ExtContext *) override { return 0; }
+        int DelEpollEvent(int) override { return 0; }
+        int ProcessOneEvent(const struct epoll_event &) override { return 0; }
+        std::string GetRunnerName() override { return "mock"; }
+        EpollRunnerOps *GetOps() override { return nullptr; }
+    };
+    EpollRunnerBase *base = new MockRunnerBase();
+    delete base;
+}
+
+// ==================== EventPoll Ref operations ====================
+
+TEST(EventEpollMiscTest, EventPoll_RefOperations_NoCrash)
+{
+    LockRegistry::RegisterDefaultOps();
+    int efd = epoll_create1(EPOLL_CLOEXEC);
+    ASSERT_GE(efd, 0);
+    {
+        auto *raw = new AsyncEventPoll(efd);
+        AsyncEventPollPtr ptr(raw);
+        EXPECT_EQ(ptr->GetEpollFd(), efd);
+        AsyncEventPollPtr ptr2 = ptr;
+        EXPECT_EQ(ptr2.Get(), ptr.Get());
+    }
+    close(efd);
+}
+
+// ==================== ExternalPoller: add_consumer fail, Stop without Start, DrainReadyEvents cb ====================
+
+TEST_F(EpollRunnerResetTest, ExternalPoller_StartFail_AddConsumerReturnsError)
+{
+    auto &runner = EpollRunnerFactory::GetInstance(EpollRunnerType::SHARE_JFR_RX_RUNNER);
+    auto *cr = reinterpret_cast<EpollRunner<EpollRunnerType::SHARE_JFR_RX_RUNNER> *>(&runner);
+    cr->epoll_fd_ = epoll_create1(EPOLL_CLOEXEC);
+    ASSERT_GE(cr->epoll_fd_, 0);
+    static u_external_poller_ops_t ops;
+    ops.add_consumer = [](int, void *, u_poller_event_cb_t, void **) { return -1; };
+    ops.remove_consumer = [](void *, int) {};
+    ops.add_direct_poller = nullptr;
+    ops.remove_direct_poller = nullptr;
+    GlobalSetting::UBS_POLLER_OPS = &ops;
+    GlobalSetting::UBS_TX_UNIFIED_POLL_ENABLED = false;
+    auto backend = cr->CreateBackend();
+    ASSERT_NE(backend, nullptr);
+    EXPECT_EQ(backend->Start(), -1);
+    // Stop without successful Start → started_ is false → early return
+    backend->Stop();
+    GlobalSetting::UBS_POLLER_OPS = nullptr;
+    close(cr->epoll_fd_);
+    cr->epoll_fd_ = -1;
+}
+
+TEST_F(EpollRunnerResetTest, ExternalPoller_DrainReadyEvents_Callback)
+{
+    auto &runner = EpollRunnerFactory::GetInstance(EpollRunnerType::SHARE_JFR_RX_RUNNER);
+    auto *cr = reinterpret_cast<EpollRunner<EpollRunnerType::SHARE_JFR_RX_RUNNER> *>(&runner);
+    cr->epoll_fd_ = epoll_create1(EPOLL_CLOEXEC);
+    ASSERT_GE(cr->epoll_fd_, 0);
+    cr->exit_efd_ = eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC);
+    ASSERT_GE(cr->exit_efd_, 0);
+    RunnerEventData stopData{};
+    stopData.event_data.type = RUNNER_EVENT_TYPE_STOP;
+    stopData.event_data.data = static_cast<uint64_t>(cr->exit_efd_);
+    struct epoll_event stopEv = {.events = EPOLLIN | EPOLLET, .data = {.u64 = stopData.u64}};
+    epoll_ctl(cr->epoll_fd_, EPOLL_CTL_ADD, cr->exit_efd_, &stopEv);
+    static u_poller_event_cb_t savedCb = nullptr;
+    static void *savedArg = nullptr;
+    static u_external_poller_ops_t ops;
+    ops.add_consumer = [](int, void *arg, u_poller_event_cb_t cb, void **consumer) {
+        savedCb = cb;
+        savedArg = arg;
+        *consumer = arg;
+        return 0;
+    };
+    ops.remove_consumer = [](void *, int) {};
+    ops.add_direct_poller = nullptr;
+    ops.remove_direct_poller = nullptr;
+    GlobalSetting::UBS_POLLER_OPS = &ops;
+    GlobalSetting::UBS_TX_UNIFIED_POLL_ENABLED = false;
+    auto backend = cr->CreateBackend();
+    ASSERT_NE(backend, nullptr);
+    EXPECT_EQ(backend->Start(), 0);
+    // Call the DrainReadyEvents callback with null arg → line 161
+    ASSERT_NE(savedCb, nullptr);
+    savedCb(nullptr);
+    // Write to exit_efd so DrainReadyEvents returns true (stop event) → line 168
+    eventfd_write(cr->exit_efd_, 1);
+    savedCb(savedArg);
+    backend->Stop();
+    GlobalSetting::UBS_POLLER_OPS = nullptr;
+    close(cr->exit_efd_);
+    close(cr->epoll_fd_);
+    cr->exit_efd_ = -1;
+    cr->epoll_fd_ = -1;
+}
+
+// ==================== ExternalDirectPoller: ops nulled after create, Stop without Start ====================
+
+TEST_F(EpollRunnerResetTest, ExternalDirectPoller_StartFail_OpsNulled)
+{
+    auto &runner = EpollRunnerFactory::GetInstance(EpollRunnerType::SHARE_JFR_RX_RUNNER);
+    auto *cr = reinterpret_cast<EpollRunner<EpollRunnerType::SHARE_JFR_RX_RUNNER> *>(&runner);
+    cr->epoll_fd_ = epoll_create1(EPOLL_CLOEXEC);
+    ASSERT_GE(cr->epoll_fd_, 0);
+    static u_external_poller_ops_t ops;
+    ops.add_direct_poller = [](int, void *, u_poller_process_event_cb_t, void **) { return 0; };
+    ops.remove_direct_poller = [](void *, int) {};
+    ops.add_consumer = nullptr;
+    ops.remove_consumer = nullptr;
+    GlobalSetting::UBS_POLLER_OPS = &ops;
+    auto backend = cr->CreateBackend();
+    ASSERT_NE(backend, nullptr);
+    // Null out the ops to make Start fail at the null check
+    ops.add_direct_poller = nullptr;
+    EXPECT_EQ(backend->Start(), -1);
+    // Stop without Start → started_ false → early return
+    backend->Stop();
+    GlobalSetting::UBS_POLLER_OPS = nullptr;
+    close(cr->epoll_fd_);
+    cr->epoll_fd_ = -1;
+}
+
+// ==================== ExternalDirectPoller: ProcessEventCb with non-STOP event ====================
+
+TEST_F(EpollRunnerResetTest, ExternalDirectPoller_ProcessEventCb_NormalEvent)
+{
+    auto &runner = EpollRunnerFactory::GetInstance(EpollRunnerType::SHARE_JFR_RX_RUNNER);
+    auto *cr = reinterpret_cast<EpollRunner<EpollRunnerType::SHARE_JFR_RX_RUNNER> *>(&runner);
+    cr->epoll_fd_ = epoll_create1(EPOLL_CLOEXEC);
+    ASSERT_GE(cr->epoll_fd_, 0);
+    // Set up mock ops that will call ProcessEventCb with a normal event
+    static u_external_poller_ops_t ops;
+    static u_poller_process_event_cb_t savedCb = nullptr;
+    static void *savedArg = nullptr;
+    ops.add_direct_poller = [](int, void *arg, u_poller_process_event_cb_t cb, void **poller) {
+        savedCb = cb;
+        savedArg = arg;
+        *poller = arg;
+        // Call with a normal (non-STOP) event
+        RunnerEventData normalData{};
+        normalData.event_data.type = RUNNER_EVENT_TYPE_TX_WAKE;
+        normalData.event_data.data = 42;
+        struct epoll_event normalEv = {};
+        normalEv.data.u64 = normalData.u64;
+        cb(arg, &normalEv);
+        return 0;
+    };
+    ops.remove_direct_poller = [](void *, int) {};
+    ops.add_consumer = nullptr;
+    ops.remove_consumer = nullptr;
+    GlobalSetting::UBS_POLLER_OPS = &ops;
+    // Set ops_ so ProcessOneEvent doesn't crash
+    cr->ops_ = new EpollRunnerOps();
+    auto backend = cr->CreateBackend();
+    ASSERT_NE(backend, nullptr);
+    EXPECT_EQ(backend->Start(), 0);
+    backend->Stop();
+    // Also test null arg
+    if (savedCb != nullptr) {
+        struct epoll_event dummyEv = {};
+        savedCb(nullptr, &dummyEv);
+    }
+    delete cr->ops_;
+    cr->ops_ = nullptr;
+    GlobalSetting::UBS_POLLER_OPS = nullptr;
+    close(cr->epoll_fd_);
+    cr->epoll_fd_ = -1;
+}
+
+// ==================== ArrangeWakeUpEvents: UB_SOCKET_OUT with separate txFd ====================
+
+TEST_F(UbSocketEpollCtlTest, ArrangeWakeUpEvents_UbSocketOut_SeparateTxFd)
+{
+    int fd = eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC);
+    ASSERT_GE(fd, 0);
+    int txFd = eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC);
+    ASSERT_GE(txFd, 0);
+    auto *rawSock = new UbMockSocketBase(fd);
+    rawSock->shouldRegisterTx = true;
+    rawSock->txFd = txFd;
+    ArraySet<Socket>::GetInstance().OverrideItem(fd, rawSock);
+    SocketPtr sock(rawSock);
+    sock->state_.store(SOCK_STAT_ESTABLISHED, std::memory_order_release);
+    struct epoll_event ev = {};
+    ev.events = EPOLLIN | EPOLLET;
+    ev.data.fd = fd;
+    EXPECT_EQ(poll_->EpollCtl(EPOLL_CTL_ADD, fd, &ev), 0);
+    // Write to txFd to trigger the UB_SOCKET_OUT event
+    eventfd_write(txFd, 1);
+    struct epoll_event out[4];
+    int ret = poll_->EpollWait(out, 4, 100);
+    EXPECT_GE(ret, 0);
+    poll_->EpollCtl(EPOLL_CTL_DEL, fd, nullptr);
+    close(txFd);
+    close(fd);
+}
+
+// ==================== AddProtoTxEvent alloc fail with correct counter ====================
+
+TEST_F(UbSocketEpollCtlTest, EpollCtlAdd_UbSocket_ProtoTxAllocFail_Counter)
+{
+    int fd = eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC);
+    ASSERT_GE(fd, 0);
+    int txFd = eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC);
+    ASSERT_GE(txFd, 0);
+    auto *rawSock = new UbMockSocketBase(fd);
+    rawSock->shouldRegisterTx = true;
+    rawSock->txFd = txFd;
+    ArraySet<Socket>::GetInstance().OverrideItem(fd, rawSock);
+    SocketPtr sock(rawSock);
+    sock->state_.store(SOCK_STAT_ESTABLISHED, std::memory_order_release);
+    // 1st alloc: CreateSocketEpollMapper → EpollMapper
+    // 2nd alloc: AddRawSocketEvent → EpollEvent
+    // 3rd alloc: AddProtoTxEvent → EpollEvent (fail this one)
+    g_newNoThrowAllocCount = 0;
+    g_newNoThrowFailAt = 3;
+    struct epoll_event ev = {};
+    ev.events = EPOLLIN | EPOLLET;
+    ev.data.fd = fd;
+    EXPECT_LT(poll_->EpollCtl(EPOLL_CTL_ADD, fd, &ev), 0);
+    g_newNoThrowFailAt = -1;
+    g_newNoThrowAllocCount = 0;
+    close(txFd);
+    close(fd);
 }

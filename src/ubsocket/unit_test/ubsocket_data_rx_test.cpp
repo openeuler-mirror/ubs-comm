@@ -460,6 +460,16 @@ TEST_F(DataRxTest, ReadV_RxDataSet_Success_WithTraceEnabled)
     GlobalSetting::UBS_TRACE_ENABLED = false;
 }
 
+// ==================== GetRxOps ====================
+
+TEST_F(DataRxTest, GetRxOps_ReturnsOps)
+{
+    auto sock = MakeSocket(42, SOCK_STAT_INIT);
+    MockDataRxOps rxOps;
+    DataRx rx(sock, &rxOps);
+    EXPECT_EQ(rx.GetRxOps(), &rxOps);
+}
+
 // ==================== OutputErrorMagicNumber: multi-iov ====================
 
 
