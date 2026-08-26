@@ -393,9 +393,7 @@ int Acceptor::Listen(int backlog)
 
 Acceptor::~Acceptor()
 {
-    if (GlobalSetting::UBS_TRACE_ENABLED) {
-        Statistics::StatsMgr::SubMConnCount();
-    }
+    /* CONN_COUNT 的递减已统一收敛到 SocketBase 析构，此处不再单独递减。 */
     /* async_accept_ 上下文（含锁、队列排空与 wakeup 事件）由 unique_ptr 析构统一释放 */
 }
 } // namespace ubs

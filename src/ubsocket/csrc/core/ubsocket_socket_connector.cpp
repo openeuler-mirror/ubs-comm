@@ -88,10 +88,8 @@ int Connector::Connect(const SocketPtr &sock, const struct sockaddr *address, so
 
 Connector::~Connector()
 {
-    if (GlobalSetting::UBS_TRACE_ENABLED) {
-        Statistics::StatsMgr::SubMConnCount();
-        Statistics::StatsMgr::SubMActiveConnCount();
-    }
+    /* CONN_COUNT/ACTIVE_CONN_COUNT 的递减已统一收敛到 SocketBase 析构，
+     * 此处不再单独递减，避免与内嵌 acceptor_ 造成双重递减。 */
 }
 } // namespace ubs
 } // namespace ock
