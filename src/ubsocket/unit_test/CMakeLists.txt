@@ -1031,6 +1031,7 @@ target_include_directories(ubsocket_event_epoll_test
     ${UBSOCKET_BASE_DIR}/csrc/iobuf
     ${UBSOCKET_BASE_DIR}/csrc/profiling
     ${UBSOCKET_BASE_DIR}/csrc/under_api
+    ${UBSOCKET_BASE_DIR}/include
     ${UBSOCKET_BASE_DIR}/../hcom/umq/include
     ${UBSOCKET_BASE_DIR}/../hcom/umq/include/umq
 )

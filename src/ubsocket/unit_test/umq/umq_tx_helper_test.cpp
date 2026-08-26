@@ -351,7 +351,7 @@ TEST_F(UmqTxHelperTest, PollUmqTx_CqeRnrBackpressureEnabled_NotifiesAndKeepsBuf)
     UmqSocketPtr sock = MakeRef<UmqSocket>(TEST_FD);
     RegisterSocket(sock);
     umq_buf_t *cqe = MakeBaseQbuf();
-    cqe->status = UMQ_BUF_RNR_RETRY_CNT_EXC_ERR;
+    cqe->status = UMQ_BUF_RNR_RETRY_CNT_EXC;
     MakeBasePro()->umq_ctx = TEST_FD;
     g_pollNum = 1;
     g_cqeBufs[0] = cqe;
@@ -559,7 +559,7 @@ TEST_F(UmqTxHelperTest, PollUmqTx_RnrNotifyWithNormalCqe_SkipsRecover)
     std::memset(&rnrCqe, 0, sizeof(rnrCqe));
     std::memset(&rnrPro, 0, sizeof(rnrPro));
     std::memcpy(rnrCqe.qbuf_ext, &rnrPro, sizeof(rnrPro));
-    rnrCqe.status = UMQ_BUF_RNR_RETRY_CNT_EXC_ERR;
+    rnrCqe.status = UMQ_BUF_RNR_RETRY_CNT_EXC;
     reinterpret_cast<umq_buf_pro_t *>(rnrCqe.qbuf_ext)->umq_ctx = TEST_FD;
     umq_buf_t *cqe = MakeBaseQbuf();
     MakeBasePro()->user_ctx = reinterpret_cast<uint64_t>(cqe);
@@ -1006,7 +1006,7 @@ TEST_F(UmqTxHelperTest, LogTxCqeErrorMsg_RnrFatalStatus_OnRnrTimeoutCalled)
     UmqSocketPtr sock = MakeRef<UmqSocket>(TEST_FD);
     RegisterSocket(sock);
     umq_buf_t *cqe = MakeBaseQbuf();
-    cqe->status = UMQ_BUF_RNR_RETRY_CNT_EXC_ERR_FATAL;
+    cqe->status = UMQ_BUF_RNR_RETRY_CNT_EXC_ERR;
     MakeBasePro()->umq_ctx = TEST_FD;
     errno = 0;
 
@@ -1019,7 +1019,7 @@ TEST_F(UmqTxHelperTest, LogTxCqeErrorMsg_RnrFatalStatus_OnRnrTimeoutCalled)
 TEST_F(UmqTxHelperTest, LogTxCqeErrorMsg_RnrFatalSocketRemoved_SkipsOnRnrTimeout)
 {
     umq_buf_t *cqe = MakeBaseQbuf();
-    cqe->status = UMQ_BUF_RNR_RETRY_CNT_EXC_ERR_FATAL;
+    cqe->status = UMQ_BUF_RNR_RETRY_CNT_EXC_ERR;
     MakeBasePro()->umq_ctx = TEST_FD; /* 未注册到 ArraySet */
     errno = 0;
 

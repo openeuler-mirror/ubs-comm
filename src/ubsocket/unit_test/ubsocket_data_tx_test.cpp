@@ -311,3 +311,34 @@ TEST_F(DataTxTest, WriteV_BatchLoop_PostSendSuccess)
     auto ret = tx.WriteV(sock, &iov, 1);
     EXPECT_EQ(ret, 200);
 }
+
+// ==================== GetTxStatCounters ====================
+
+TEST_F(DataTxTest, GetTxStatCounters_ReturnsCounters)
+{
+    bool savedStat = GlobalSetting::UBS_STAT_ENABLE;
+    GlobalSetting::UBS_STAT_ENABLE = false;
+    MockDataTxOps txOps;
+    EXPECT_EQ(txOps.GetTxStatCounters(), nullptr);
+    GlobalSetting::UBS_STAT_ENABLE = savedStat;
+}
+
+TEST_F(DataTxTest, GetTxStatCounters_WithStatEnabled)
+{
+    bool savedStat = GlobalSetting::UBS_STAT_ENABLE;
+    GlobalSetting::UBS_STAT_ENABLE = true;
+    MockDataTxOps txOps;
+    auto *counters = txOps.GetTxStatCounters();
+    EXPECT_NE(counters, nullptr);
+    GlobalSetting::UBS_STAT_ENABLE = savedStat;
+}
+
+// ==================== GetTxOps ====================
+
+TEST_F(DataTxTest, GetTxOps_ReturnsOps)
+{
+    auto sock = MakeSocket(42, SOCK_STAT_INIT);
+    MockDataTxOps txOps;
+    DataTx tx(sock, &txOps);
+    EXPECT_EQ(tx.GetTxOps(), &txOps);
+}
