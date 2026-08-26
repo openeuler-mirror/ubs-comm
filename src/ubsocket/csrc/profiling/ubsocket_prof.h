@@ -179,7 +179,7 @@ enum ProfilingTPId : uint32_t {
      *   FINALIZE_LINK           - LinkReadQbufsInOrder chain walk
      *   FINALIZE_STATE_LOCK     - state->mutex + active_io.erase + destroying check
      *   FINALIZE_ARRAYSET_GET   - ArraySet<Socket>::GetItem(fd) for DeliverToRxQueue
-     *   FINALIZE_DELIVER_ENQ    - rx_enqueue_mutex_ + rxQueue->Enqueue (incl. OOO)
+     *   FINALIZE_DELIVER_ENQ    - RX-enqueue stripe lock + rxQueue->Enqueue (incl. OOO)
      *   FINALIZE_DELIVER_WAKE   - NotifyReadable (eventfd_write / epoll dispatch)
      *   FINALIZE_DONE_ALLOC     - SendSimpleCtrl umq_buf_alloc
      *   FINALIZE_DONE_POST      - SendSimpleCtrl umq_post doorbell */

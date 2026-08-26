@@ -258,7 +258,7 @@ void TxCqePoller::RebuildActive(std::vector<SocketPtr> &survivors, size_t snapsh
 static bool SocketNeedsSweep(const SocketPtr &sock, SocketBase *sockBase) noexcept
 {
     if (sockBase != nullptr) {
-        DataTxOps *txOps = sockBase->GetTx()->GetTxOps();
+        DataTxOps *txOps = sockBase->GetTxOps();
         if (txOps != nullptr &&
             txOps->tx_queue_avail_num_.load(std::memory_order_acquire) != GlobalSetting::UBS_TX_DEPTH) {
             return true; /* in-flight TX WRs: CQEs to reap */
@@ -543,7 +543,7 @@ void TxCqePoller::PollAllSockets() noexcept
         }
         auto sockBase = RefDynamicCast<SocketBase>(sock);
         if (sockBase != nullptr) {
-            DataTxOps *txOps = sockBase->GetTx()->GetTxOps();
+            DataTxOps *txOps = sockBase->GetTxOps();
             if (txOps != nullptr &&
                 txOps->tx_queue_avail_num_.load(std::memory_order_relaxed) != GlobalSetting::UBS_TX_DEPTH) {
                 /* poll_to_empty: reclaim ALL pending TX CQEs, not just
@@ -591,7 +591,7 @@ bool TxCqePoller::TxSweepOnce(bool sweep_orphan, bool quick_poll) noexcept
             RetainOrDrop(sock, nullptr, survivors);
             continue;
         }
-        DataTxOps *txOps = sockBase->GetTx()->GetTxOps();
+        DataTxOps *txOps = sockBase->GetTxOps();
         if (txOps != nullptr) {
             /* Skip sockets with no in-flight WRs — nothing to drain. */
             if (txOps->tx_queue_avail_num_.load(std::memory_order_relaxed) == GlobalSetting::UBS_TX_DEPTH) {

@@ -17,9 +17,10 @@
 
 namespace ock {
 namespace ubs {
-DataRx::DataRx(const SocketPtr &sock, DataRxOps *ops) : fd_(sock->raw_socket_), rx_ops_(ops)
+DataRx::DataRx(const SocketPtr &sock, DataRxOps *ops) : rx_ops_(ops)
 {
     /* caller must make sure ops is not null */
+    (void)sock;
 }
 
 ssize_t DataRx::ReadV(const SocketPtr &sock, const struct iovec *iov, int iovcnt)
@@ -28,14 +29,14 @@ ssize_t DataRx::ReadV(const SocketPtr &sock, const struct iovec *iov, int iovcnt
     PROF_START(CORE_READ_EAGAIN);
     uint64_t read_start_time = ubsocket_get_timeNs_compile();
     if (sock->State() == SOCK_STAT_RAW_ESTABLISHED) {
-        ssize_t size = LibcApi::readv(fd_, iov, iovcnt);
+        ssize_t size = LibcApi::readv(sock->raw_socket_, iov, iovcnt);
         PROF_END(CORE_READ, size >= 0);
         return size;
     }
 
     if (iov == nullptr || iovcnt == 0) {
         errno = EINVAL;
-        UBS_VLOG_WARN("ReadV invalid argument, fd: %d, ret: %d, errno: %d, errmsg: %s\n", fd_, -1, errno,
+        UBS_VLOG_WARN("ReadV invalid argument, fd: %d, ret: %d, errno: %d, errmsg: %s\n", sock->raw_socket_, -1, errno,
                       Func::Error2Str(errno));
         PROF_END(CORE_READ, false);
         return UBS_ERROR;
@@ -44,23 +45,19 @@ ssize_t DataRx::ReadV(const SocketPtr &sock, const struct iovec *iov, int iovcnt
     for (int i = 0; i < iovcnt; i++) {
         if (iov[i].iov_base == nullptr) {
             errno = EINVAL;
-            UBS_VLOG_WARN("ReadV invalid argument, fd: %d, ret: %d, errno: %d, errmsg: %s\n", fd_, -1, errno,
+            UBS_VLOG_WARN("ReadV invalid argument, fd: %d, ret: %d, errno: %d, errmsg: %s\n", sock->raw_socket_, -1, errno,
                           Func::Error2Str(errno));
             PROF_END(CORE_READ, false);
             return UBS_ERROR;
         }
     }
 
-    auto *trace = sock->split_trace_;
+    auto *trace = sock->GetSplitTrace();
 
-    /* if socket failed to pass protocol negotiation validation, then
-     * (1) pass the received protocol negotiation as message to caller;
-     * (2) when all the received message passed to caller, fallback to tcp/ip */
-    ssize_t rx_total_len = OutputErrorMagicNumber(sock, iov, iovcnt);
-    if (rx_total_len > 0) {
-        PROF_END(CORE_READ, false);
-        return rx_total_len;
-    }
+    /* 原 OutputErrorMagicNumber（协议嗅探字节回放）已删除：其状态从无写点
+     * （recv_size 恒 0，函数恒返 0），协议失配路径直接 close fd，降级链路在
+     * 上方 RAW_ESTABLISHED 分支短路——三个字段与函数均为死代码。 */
+    ssize_t rx_total_len = 0;
 
     PROF_START(CORE_READ_POLL_RX);
     int ret = rx_ops_->PollRx(sock);
@@ -88,43 +85,23 @@ ssize_t DataRx::ReadV(const SocketPtr &sock, const struct iovec *iov, int iovcnt
             PROF_END(CORE_READ, false);
         } else {
             PROF_END(CORE_READ_EAGAIN, true);
-            TRACE_ADD_READ(trace, CORE_READ_EAGAIN, fd_, read_start_time, ubsocket_get_timeNs_compile());
+            TRACE_ADD_READ(trace, CORE_READ_EAGAIN, sock->raw_socket_, read_start_time, ubsocket_get_timeNs_compile());
         }
         return ret;
     }
     rx_total_len = ret;
     if (GlobalSetting::UBS_TRACE_ENABLED) {
         SocketBasePtr sockptr = RefConvert<Socket, SocketBase>(sock);
-        sockptr->GetStatsMgr()->UpdateTraceStats(Statistics::StatsMgr::RX_BYTE_COUNT, rx_total_len);
+        /* mgr 为惰性指针（trace 开而 mgr 缺失 = 分配失败或非工厂构造的测试 socket） */
+        if (auto *mgr = sockptr->GetStatsMgr()) {
+            mgr->UpdateTraceStats(Statistics::StatsMgr::RX_BYTE_COUNT, rx_total_len);
+        }
     }
     if (rx_total_len != 0) {
-        TRACE_ADD_READ(trace, CORE_READ, fd_, read_start_time, ubsocket_get_timeNs_compile());
+        TRACE_ADD_READ(trace, CORE_READ, sock->raw_socket_, read_start_time, ubsocket_get_timeNs_compile());
     }
     PROF_END(CORE_READ, true);
     TRACE_TRY_SWAP(trace);
-    return rx_total_len;
-}
-
-ssize_t DataRx::OutputErrorMagicNumber(const SocketPtr &sock, const struct iovec *iov, int iovcnt)
-{
-    if (protocol_negotiation_recv_size_ == 0) {
-        return 0;
-    }
-
-    ssize_t rx_total_len = 0;
-    int iov_idx = 0;
-    do {
-        size_t copy_size = iov[iov_idx].iov_len < protocol_negotiation_recv_size_ ? iov[iov_idx].iov_len :
-                                                                                    protocol_negotiation_recv_size_;
-        (void)memcpy(iov[iov_idx++].iov_base, (char *)&protocol_negotiation_ + protocol_negotiation_offset_, copy_size);
-        protocol_negotiation_recv_size_ -= copy_size;
-        protocol_negotiation_offset_ += copy_size;
-        rx_total_len += copy_size;
-    } while (protocol_negotiation_recv_size_ > 0 && iov_idx < iovcnt);
-
-    if (protocol_negotiation_recv_size_ == 0) {
-        sock->State(SOCK_STAT_RAW_ESTABLISHED);
-    }
     return rx_total_len;
 }
 
@@ -134,7 +111,7 @@ ssize_t DataRxOps::RxDataSet(void *buf, uint32_t size)
     if (out_first_block == nullptr) {
         RX_DATASET_ERR_ADD(this, rxstat::RX_DATASET_NO_BLOCK);
         errno = EINVAL;
-        UBS_VLOG_ERR("ReadV failed to locate brpc block for data %p, fd: %d\n", buf, fd_);
+        UBS_VLOG_ERR("ReadV failed to locate brpc block for data %p, fd: %d\n", buf, OwnerFd());
         return UBS_ERROR;
     }
     ssize_t rx_total_len = block_cache_.CutAndInsertAfter(size, out_first_block);
@@ -150,7 +127,7 @@ ssize_t DataRxOps::RxDataSet(void *buf, uint32_t size)
             errno = EINTR;
             return UBS_ERROR;
         }
-        auto trace_sock = ArraySet<Socket>::GetInstance().GetItem(fd_);
+        auto trace_sock = ArraySet<Socket>::GetInstance().GetItem(OwnerFd());
         if (trace_sock != nullptr && trace_sock->State() == SOCK_STAT_CLOSE) {
             return 0;
         }
@@ -158,7 +135,7 @@ ssize_t DataRxOps::RxDataSet(void *buf, uint32_t size)
         if (flow_control_failed_) {
             RX_DATASET_ERR_ADD(this, rxstat::RX_FLOW_CTRL_FAILED);
             errno = EIO;
-            UBS_VLOG_ERR("ReadV flow control failed, fd: %d, ret: %d, errno: %d, errmsg: %s\n", fd_, -1, errno,
+            UBS_VLOG_ERR("ReadV flow control failed, fd: %d, ret: %d, errno: %d, errmsg: %s\n", OwnerFd(), -1, errno,
                          Func::Error2Str(errno));
             return UBS_ERROR;
         }
@@ -166,7 +143,7 @@ ssize_t DataRxOps::RxDataSet(void *buf, uint32_t size)
         if (RearmRxInterrupt() < 0) {
             RX_DATASET_ERR_ADD(this, rxstat::RX_REARM_FAIL);
             errno = EIO;
-            UBS_VLOG_ERR("ReadV RearmRxInterrupt() failed, fd: %d, ret: %d, errno: %d, errmsg: %s\n", fd_, -1, errno,
+            UBS_VLOG_ERR("ReadV RearmRxInterrupt() failed, fd: %d, ret: %d, errno: %d, errmsg: %s\n", OwnerFd(), -1, errno,
                          Func::Error2Str(errno));
             return UBS_ERROR;
         }
@@ -174,13 +151,13 @@ ssize_t DataRxOps::RxDataSet(void *buf, uint32_t size)
         // UB 链路上无数据，但还是触发了 EPOLLIN 事件，可能是对端 TCP 连接关闭了，此种场景下向 brpc
         // 返回 0 暗示读到 EOF, brpc 随后会主动关闭连接.
         char b[1];
-        int n = LibcApi::recv(fd_, b, sizeof(b), MSG_PEEK | MSG_DONTWAIT);
+        int n = LibcApi::recv(OwnerFd(), b, sizeof(b), MSG_PEEK | MSG_DONTWAIT);
         if (n == 0) {
             RX_DATASET_ERR_ADD(this, rxstat::RX_PEER_CLOSED);
             UBS_VLOG_INFO("The TCP connection has been closed by peer.\n");
-            auto trace_sock = ArraySet<Socket>::GetInstance().GetItem(fd_);
+            auto trace_sock = ArraySet<Socket>::GetInstance().GetItem(OwnerFd());
             if (trace_sock != nullptr) {
-                TRACE_FLUSH(trace_sock->split_trace_);
+                TRACE_FLUSH(trace_sock->GetSplitTrace());
             }
             return 0;
         }

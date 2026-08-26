@@ -43,6 +43,8 @@ public:
     void Reset() override {}
 };
 
+/* DataTxOps 已去虚化（数据面 SoA 改造）：行为控制改为 mockcpp MOCKER 钩
+ * 非虚成员，fake 经 this 读 mock 字段——每用例语义与原测试逐一等价。 */
 class MockDataTxOps : public DataTxOps {
 public:
     ConverterPtr converter;
@@ -52,27 +54,58 @@ public:
     uint32_t iobufSize = 4096;
     uint16_t txAvail = 255;
 
-    MockDataTxOps()
-    {
-        tx_queue_avail_num_.store(txAvail, std::memory_order_release);
-        auto *raw = new MockBufConverter();
-        raw->indexMoveReturn = 0;
-        converter = ConverterPtr(raw);
-    }
+    MockDataTxOps();
+    ~MockDataTxOps();
 
-    ConverterPtr BuildIovConverter(const struct iovec *iov, int iovcnt) override { return converter; }
-    ConverterPtr BuildBufferConverter(const void *buf, size_t size) override { return converter; }
-    uintptr_t AllocTxBuf(uint32_t size, uint32_t count) override { return allocTxBufReturn; }
-    int PostSend(const SocketPtr &sock, uintptr_t buf_list, uint32_t batch, const ConverterPtr &cvt) override
-    {
-        return postSendReturn;
-    }
-    int PollTx(Socket *sock) override { return 0; }
-    uint32_t IOBufSize() override { return iobufSize; }
-    void FlushTx(Socket *sock, uint32_t timeout_ms = FLUSH_TIMEOUT_MS) override {}
-    void WakeUpTx(Socket *sock) override {}
-    bool Writable(const SocketPtr &sock) override { return writable; }
+    using DataTxOps::tx_queue_avail_num_;
 };
+
+/* mockcpp 成员钩子的 fake 不接收 this（实参即成员实参）——用"当前 mock"
+ * 全局指针传递每用例控制字段；每个用例恰构造一个 mock，构造/析构自登记。 */
+static MockDataTxOps *g_tx_mock = nullptr;
+
+MockDataTxOps::MockDataTxOps() : DataTxOps(42)
+{
+    tx_queue_avail_num_.store(txAvail, std::memory_order_release);
+    auto *raw = new MockBufConverter();
+    raw->indexMoveReturn = 0;
+    converter = ConverterPtr(raw);
+    g_tx_mock = this;
+}
+MockDataTxOps::~MockDataTxOps()
+{
+    if (g_tx_mock == this) {
+        g_tx_mock = nullptr;
+    }
+}
+
+static ConverterPtr FakeBuildIovConverter(const struct iovec *, int)
+{
+    return g_tx_mock->converter;
+}
+static ConverterPtr FakeBuildBufferConverter(const void *, size_t)
+{
+    return g_tx_mock->converter;
+}
+static uintptr_t FakeAllocTxBuf(uint32_t, uint32_t)
+{
+    return g_tx_mock->allocTxBufReturn;
+}
+static int FakePostSend(const SocketPtr &, uintptr_t, uint32_t, const ConverterPtr &)
+{
+    return g_tx_mock->postSendReturn;
+}
+static int FakePollTx(Socket *) { return 0; }
+static uint32_t FakeIOBufSize()
+{
+    return g_tx_mock->iobufSize;
+}
+static void FakeFlushTx(Socket *, uint32_t) {}
+static void FakeWakeUpTx(Socket *) {}
+static bool FakeWritable(const SocketPtr &)
+{
+    return g_tx_mock->writable;
+}
 
 // ==================== LibcApi Mock Helpers ====================
 
@@ -108,6 +141,15 @@ protected:
         opt.dump_file_path = "/tmp/ubsocket/test_prof";
         opt.dump_interval_min = 1;
         ubsocket_prof_init(&opt);
+        MOCKER(&DataTxOps::BuildIovConverter).stubs().will(invoke(FakeBuildIovConverter));
+        MOCKER(&DataTxOps::BuildBufferConverter).stubs().will(invoke(FakeBuildBufferConverter));
+        MOCKER(&DataTxOps::AllocTxBuf).stubs().will(invoke(FakeAllocTxBuf));
+        MOCKER(&DataTxOps::PostSend).stubs().will(invoke(FakePostSend));
+        MOCKER(&DataTxOps::PollTx).stubs().will(invoke(FakePollTx));
+        MOCKER(&DataTxOps::IOBufSize).stubs().will(invoke(FakeIOBufSize));
+        MOCKER(&DataTxOps::FlushTx).stubs().will(invoke(FakeFlushTx));
+        MOCKER(&DataTxOps::WakeUpTx).stubs().will(invoke(FakeWakeUpTx));
+        MOCKER(&DataTxOps::Writable).stubs().will(invoke(FakeWritable));
         ubsocket_prof_enabled = 1;
         savedLogLevel_ = Logger::Instance().GetLogLevel();
         Logger::Instance().SetLogLevel(LEVEL_DEBUG);

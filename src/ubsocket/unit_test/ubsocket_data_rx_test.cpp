@@ -37,20 +37,50 @@ public:
     void UnInitialize() noexcept override {}
 };
 
+/* DataRxOps 已去虚化（数据面 SoA 改造）：控制行为不再走子类 override，
+ * 而是 fixture 里用 mockcpp MOCKER 钩非虚成员，fake 经 this 指针读本
+ * mock 对象的控制字段——每用例语义与原测试逐一等价。 */
 class MockDataRxOps : public DataRxOps {
 public:
+    MockDataRxOps();
+    ~MockDataRxOps();
     int pollRxReturn = 0;
     int rearmReturn = 0;
     Block *mockBlock = nullptr;
 
-    int PollRx(const SocketPtr &sock) override { return pollRxReturn; }
-    int RearmRxInterrupt() override { return rearmReturn; }
-    void FlushRx(Socket *sock, uint32_t timeout_ms = FLUSH_TIMEOUT_MS) override {}
-    rxstat::RxStatCounters *GetRxStatCounters() override { return nullptr; }
-
-protected:
-    Block *DataToBlock(void *data) override { return mockBlock; }
+    using DataRxOps::epoll_event_num_;
+    using DataRxOps::flow_control_failed_;
+    using DataRxOps::fd_;
+    using DataRxOps::block_cache_;
+    using DataRxOps::DataToBlock; /* 提权以便 MOCKER 取成员指针 */
 };
+
+/* mockcpp 成员钩子的 fake 不接收 this——同 tx 侧的"当前 mock"全局指针方案 */
+static MockDataRxOps *g_rx_mock = nullptr;
+MockDataRxOps::MockDataRxOps() : DataRxOps(42)
+{
+    g_rx_mock = this;
+}
+MockDataRxOps::~MockDataRxOps()
+{
+    if (g_rx_mock == this) {
+        g_rx_mock = nullptr;
+    }
+}
+
+static int FakePollRx(const SocketPtr &)
+{
+    return g_rx_mock->pollRxReturn;
+}
+static int FakeRearmRxInterrupt()
+{
+    return g_rx_mock->rearmReturn;
+}
+static Block *FakeDataToBlock(void *)
+{
+    return g_rx_mock->mockBlock;
+}
+static void FakeFlushRx(Socket *, uint32_t) {}
 
 // ==================== LibcApi Mock Helpers ====================
 
@@ -98,6 +128,10 @@ protected:
         ubsocket_prof_enabled = 1;
         savedLogLevel_ = Logger::Instance().GetLogLevel();
         Logger::Instance().SetLogLevel(LEVEL_DEBUG);
+        MOCKER(&DataRxOps::PollRx).stubs().will(invoke(FakePollRx));
+        MOCKER(&DataRxOps::RearmRxInterrupt).stubs().will(invoke(FakeRearmRxInterrupt));
+        MOCKER(&MockDataRxOps::DataToBlock).stubs().will(invoke(FakeDataToBlock));
+        MOCKER(&DataRxOps::FlushRx).stubs().will(invoke(FakeFlushRx));
     }
 
     void TearDown() override
@@ -125,6 +159,9 @@ private:
 };
 
 // ==================== DataRx::ReadV Tests ====================
+// 注：原 OutputErrorMagicNumber 系列 3 个用例已随功能删除——协议嗅探字节
+// 回放在数据面 SoA 改造中被判定为死代码移除（recv_size 生产无写点恒 0，
+// 协议失配直接 close fd），相关字段不复存在。
 
 TEST_F(DataRxTest, ReadV_Established_CallsReadv)
 {
@@ -190,21 +227,6 @@ TEST_F(DataRxTest, ReadV_NullIovBase_ReturnsError)
     EXPECT_EQ(errno, EINVAL);
 }
 
-TEST_F(DataRxTest, ReadV_OutputErrorMagicNumber_HasData)
-{
-    auto sock = MakeSocket(42, SOCK_STAT_INIT);
-    MockDataRxOps rxOps;
-    DataRx rx(sock, &rxOps);
-    rx.protocol_negotiation_recv_size_ = 8;
-    rx.protocol_negotiation_ = 0x4242424242424242ULL;
-    struct iovec iov;
-    char buf[16] = {0};
-    iov.iov_base = buf;
-    iov.iov_len = sizeof(buf);
-    auto ret = rx.ReadV(sock, &iov, 1);
-    EXPECT_GT(ret, 0);
-    EXPECT_EQ(sock->State(), SOCK_STAT_RAW_ESTABLISHED);
-}
 
 TEST_F(DataRxTest, ReadV_PollFails_ReturnsError)
 {
@@ -440,39 +462,4 @@ TEST_F(DataRxTest, ReadV_RxDataSet_Success_WithTraceEnabled)
 
 // ==================== OutputErrorMagicNumber: multi-iov ====================
 
-TEST_F(DataRxTest, ReadV_OutputErrorMagicNumber_MultiIov_PartialCopy)
-{
-    auto sock = MakeSocket(42, SOCK_STAT_INIT);
-    MockDataRxOps rxOps;
-    DataRx rx(sock, &rxOps);
-    rx.protocol_negotiation_recv_size_ = 20;
-    rx.protocol_negotiation_ = 0x4242424242424242ULL;
-    struct iovec iov[2];
-    char buf1[8] = {0};
-    char buf2[16] = {0};
-    iov[0].iov_base = buf1;
-    iov[0].iov_len = 8;
-    iov[1].iov_base = buf2;
-    iov[1].iov_len = 16;
-    auto ret = rx.ReadV(sock, iov, 2);
-    EXPECT_GT(ret, 0);
-    EXPECT_EQ(rx.protocol_negotiation_recv_size_, 0u);
-    EXPECT_EQ(sock->State(), SOCK_STAT_RAW_ESTABLISHED);
-}
 
-TEST_F(DataRxTest, ReadV_OutputErrorMagicNumber_InsufficientIov)
-{
-    auto sock = MakeSocket(42, SOCK_STAT_INIT);
-    MockDataRxOps rxOps;
-    DataRx rx(sock, &rxOps);
-    rx.protocol_negotiation_recv_size_ = 100;
-    rx.protocol_negotiation_ = 0x4242424242424242ULL;
-    struct iovec iov;
-    char buf[16] = {0};
-    iov.iov_base = buf;
-    iov.iov_len = 16;
-    auto ret = rx.ReadV(sock, &iov, 1);
-    EXPECT_EQ(ret, 16);
-    EXPECT_GT(rx.protocol_negotiation_recv_size_, 0u);
-    EXPECT_NE(sock->State(), SOCK_STAT_RAW_ESTABLISHED);
-}

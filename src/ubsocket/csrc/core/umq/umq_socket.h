@@ -11,9 +11,13 @@
 #ifndef UBS_COMM_UMQ_SOCKET_H
 #define UBS_COMM_UMQ_SOCKET_H
 
+#include <algorithm>
 #include <atomic>
+#include <cstring>
 #include <memory>
+#include <mutex>
 #include <tuple>
+#include <unordered_map>
 
 #include <new>
 
@@ -22,6 +26,7 @@
 #include "core/ubsocket_socket.h"
 #include "core/umq/umq_bounded_seq.h"
 #include "core/umq/umq_buffer_receive_queue.h"
+#include "core/umq/umq_data_plane.h"
 #include "core/umq/umq_data_rx_ops.h"
 #include "core/umq/umq_data_tx_ops.h"
 #include "core/umq/umq_setting.h"
@@ -36,7 +41,7 @@ class UbsBigdataSocketState;
 
 namespace umq {
 
-enum class JettyAllocState
+enum class JettyAllocState : uint8_t
 {
     IDLE,    // 空闲状态
     WAITING, // 等待Jetty资源分配
@@ -48,28 +53,100 @@ using UmqSocketSeq =
 /* RNR 时延汇总打印阈值：累计到该样本数后打印一次 min/avg/max 并清零累计 */
 constexpr uint32_t UMQ_RNR_LATENCY_PRINT_CNT = 10;
 
+/* 冷侧构：仅在罕见路径（进入 RNR 反压 / 光组网 used_ports / FC 事件注册 /
+ * setsockopt 指定 RPC 超时）首次触达时经 CAS 惰性创建（模式与 bigdata_state_
+ * 一致，禁 std::call_once）。常规链路终生不分配，UmqSocket 本体只留 8B 指针。 */
+struct UmqSocketCold {
+    /* RNR 定位统计（诊断用） */
+    std::atomic<uint64_t> rnr_enter_cnt{0};      /* 进入反压次数 */
+    std::atomic<uint64_t> rnr_recover_cnt{0};    /* 解除反压（恢复）次数 */
+    std::atomic<uint64_t> rnr_timeout_cnt{0};    /* 重传耗尽断链（status=99）次数 */
+    std::atomic<uint64_t> rnr_block_start_ns{0}; /* 最近一次进入反压的时间戳 */
+    std::atomic<uint64_t> rnr_latency_sum_us{0}; /* 时延累计（us） */
+    std::atomic<uint64_t> rnr_latency_cnt{0};    /* 已累计时延样本数 */
+    std::atomic<uint64_t> rnr_latency_min_us{0}; /* 时延最小值（us） */
+    std::atomic<uint64_t> rnr_latency_max_us{0}; /* 时延最大值（us） */
+    /* 异常 CQE 时标记这些 port 不可用（光组网；num==0 的链路不再分配） */
+    std::unique_ptr<umq_port_id_t[]> used_ports;
+    std::size_t used_ports_num = 0;
+    /* design §4.2: setsockopt(UBS_OPT_RPC_TIMEOUT_MS) 指定的本端超时，0 = 未设 */
+    uint32_t local_rpc_timeout_ms = 0;
+    int fc_event_fd = -1;
+};
+
+/* 进程级 EID 四元组共享表：同一 (本端 conn/bonding, 对端 peer/peer_bonding)
+ * 组合的所有链路共享一份 64B 快照条目。典型现场 4 万链路对 ~48 个对端×少量本端
+ * 设备 → 数百倍去重，每链路只留 8B 条目指针。仅建链（Acquire）、拆链（Release）、
+ * 首次 CLI 查询触达，全部操作持分片互斥锁，临界区为 O(1) 哈希操作，无阻塞调用。 */
+class PeerEidTable {
+public:
+    struct Entry {
+        umq_eid_t conn_eid{};
+        umq_eid_t peer_eid{};
+        umq_eid_t bonding_eid{};
+        umq_eid_t peer_bonding_eid{};
+        uint32_t ref_cnt = 0; /* 由所在分片锁保护 */
+    };
+
+    static PeerEidTable &Instance();
+
+    /* 查找或插入四元组条目并加引用；分配失败返回 nullptr（CLI 显示回退为全零）。 */
+    Entry *Acquire(const umq_eid_t &conn, const umq_eid_t &peer, const umq_eid_t &bonding,
+                   const umq_eid_t &peer_bonding);
+    /* 解引用；归零即从表中摘除并释放。entry 为 nullptr 时空操作。 */
+    void Release(Entry *entry);
+
+private:
+    static constexpr std::size_t STRIPE_NUM = 16;
+    struct Key {
+        uint8_t raw[UMQ_EID_SIZE * 4];
+        bool operator==(const Key &o) const
+        {
+            return memcmp(raw, o.raw, sizeof(raw)) == 0;
+        }
+    };
+    struct KeyHash {
+        std::size_t operator()(const Key &k) const
+        {
+            /* FNV-1a */
+            std::size_t h = 1469598103934665603ULL;
+            for (uint8_t b : k.raw) {
+                h = (h ^ b) * 1099511628211ULL;
+            }
+            return h;
+        }
+    };
+    struct Stripe {
+        std::mutex mtx;
+        std::unordered_map<Key, std::unique_ptr<Entry>, KeyHash> map;
+    };
+    static Key MakeKey(const Entry &e);
+    Stripe stripes_[STRIPE_NUM];
+};
+
 class UmqSocket
     : public SocketBase
     , public UmqSocketSeq {
 public:
-    explicit UmqSocket(int fd) : SocketBase(fd, SocketType::SOCK_TYPE_UMQ)
-    {
-        /* rx_enqueue_mutex_ 仅在 share-JFR 模式创建：AddQbuf 的双生产者
-         * （runner 线程 + TxCqePoller 的 bigdata READ 完成链）只存在于该模式，
-         * 非 share-JFR 下 AddQbuf 无调用方，不再为每链路白付一把锁
-         * （bthread::Mutex 包装对象 + 池化 Butex）。 */
-        if (GlobalSetting::UBS_ENABLE_SHARE_JFR) {
-            rx_enqueue_mutex_ = LockRegistry::LOCK_OPS.create(LT_EXCLUSIVE);
-        }
-    }
+    /* container_of 回查（ops → DataPlaneEntry → owner） */
+    friend class ::ock::ubs::DataTxOps;
+    friend class ::ock::ubs::DataRxOps;
+
+    explicit UmqSocket(int fd) : SocketBase(fd, SocketType::SOCK_TYPE_UMQ) {}
 
     ~UmqSocket() override
     {
         UnInitialize();
-
-        if (rx_enqueue_mutex_ != nullptr) {
-            LockRegistry::LOCK_OPS.destroy(rx_enqueue_mutex_);
-            rx_enqueue_mutex_ = nullptr;
+        /* 数据面条目：仅当仍归本 socket 所有（fd 复用后新 socket 可能已重建）才销毁 */
+        DataPlaneEntry *e = DataPlaneTable::Instance().Peek(raw_socket_);
+        if (e != nullptr && e->owner == this) {
+            DataPlaneTable::DestroyEntry(e);
+        }
+        SocketExt *ext = ExtOrNull();
+        if (ext != nullptr) {
+            delete static_cast<UmqSocketCold *>(ext->cold.load(std::memory_order_acquire));
+            PeerEidTable::Instance().Release(
+                static_cast<PeerEidTable::Entry *>(ext->eids_entry.load(std::memory_order_acquire)));
         }
     }
 
@@ -100,6 +177,14 @@ public:
     UbsBigdataSocketState *GetBigdataState() const noexcept;
     UbsBigdataSocketState *ReleaseBigdataState() noexcept;
 
+    /* 冷侧构（见 UmqSocketCold）：CAS 惰性创建，失败返回 nullptr（调用方降级）。 */
+    UmqSocketCold *GetOrCreateCold() noexcept;
+    UmqSocketCold *GetCold() const noexcept
+    {
+        SocketExt *ext = ExtOrNull();
+        return ext != nullptr ? static_cast<UmqSocketCold *>(ext->cold.load(std::memory_order_acquire)) : nullptr;
+    }
+
     bool IsBindRemote() override
     {
         return umq_is_bind_remote_;
@@ -122,22 +207,22 @@ public:
 
     ub_trans_mode GetTransMode() const
     {
-        return trans_mode_;
+        return static_cast<ub_trans_mode>(trans_mode_);
     }
 
     void SetTransMode(ub_trans_mode mode)
     {
-        trans_mode_ = mode;
+        trans_mode_ = static_cast<uint8_t>(mode);
     }
 
     umq_topo_type_t GetTopoType()
     {
-        return topo_type_;
+        return static_cast<umq_topo_type_t>(topo_type_);
     }
 
     void SetTopoType(umq_topo_type_t type)
     {
-        topo_type_ = type;
+        topo_type_ = static_cast<uint8_t>(type);
     }
 
     uint32_t GetNegotiatedVersion() const
@@ -147,7 +232,8 @@ public:
 
     void SetNegotiatedVersion(uint32_t version)
     {
-        negotiated_version_ = version;
+        /* 协商结果 = min(本端, 对端)，恒 ≤ 本端版本，u16 足够 */
+        negotiated_version_ = static_cast<uint16_t>(std::min<uint32_t>(version, UINT16_MAX));
     }
 
     uint32_t GetPeerVersion() const
@@ -157,21 +243,30 @@ public:
 
     void SetPeerVersion(uint32_t version)
     {
-        peer_version_ = version;
+        /* 仅诊断展示；异常对端的超大版本号钳位到 u16 上限 */
+        peer_version_ = static_cast<uint16_t>(std::min<uint32_t>(version, UINT16_MAX));
     }
 
-    /* design §4.2: connection-level RPC timeout (ms). local_rpc_timeout_ms_ is
-     * set by the client via setsockopt(UBS_OPT_RPC_TIMEOUT_MS) before connect;
-     * peer_rpc_timeout_ms_ is learned from the peer's NegotiateReq at accept.
+    /* design §4.2: connection-level RPC timeout (ms). local timeout is set by
+     * the client via setsockopt(UBS_OPT_RPC_TIMEOUT_MS) before connect (opt-in,
+     * lives in UmqSocketCold); peer_rpc_timeout_ms_ is learned from the peer's
+     * NegotiateReq at accept (per-RPC deadline input, stays in the hot object).
      * The bigdata engine derives sender pinned deadline and receiver ctx deadline
      * from effective_timeout = local!=0 ? local : peer. 0 = not set / old peer. */
     uint32_t GetLocalRpcTimeoutMs() const noexcept
     {
-        return local_rpc_timeout_ms_;
+        const UmqSocketCold *cold = GetCold();
+        return cold != nullptr ? cold->local_rpc_timeout_ms : 0;
     }
     void SetLocalRpcTimeoutMs(uint32_t ms) noexcept
     {
-        local_rpc_timeout_ms_ = ms;
+        UmqSocketCold *cold = GetOrCreateCold();
+        if (cold == nullptr) {
+            /* 分配失败：放弃记录（等价于未设置，走 peer/默认超时），不影响链路可用性 */
+            UBS_VLOG_ERR("SetLocalRpcTimeoutMs dropped, fd: %d, reason: cold-part alloc failed\n", raw_socket_);
+            return;
+        }
+        cold->local_rpc_timeout_ms = ms;
     }
     uint32_t GetPeerRpcTimeoutMs() const noexcept
     {
@@ -184,7 +279,7 @@ public:
 
     ALWAYS_INLINE void NewRxEpollIn()
     {
-        DataRxOps *ops = rx_.GetRxOps();
+        DataRxOps *ops = GetRxOps();
         if (ops->epoll_event_num_.fetch_add(1, std::memory_order_acq_rel) == 0) {
             ops->get_and_ack_event_ = true;
             ops->poll_ = true;
@@ -194,7 +289,7 @@ public:
 
     ALWAYS_INLINE void NewTxEpollIn()
     {
-        DataTxOps *ops = tx_.GetTxOps();
+        DataTxOps *ops = GetTxOps();
         if (ops->epoll_event_num_.fetch_add(1, std::memory_order_acq_rel) == 0) {
             ops->get_and_ack_event_ = true;
             ops->expect_epoll_event_num_ = 1;
@@ -313,22 +408,42 @@ public:
     /* Rx/Tx ops 按值内嵌：建链/重协商（DoUbAcceptRetry/DoUbConnectRetry 后重进
      * GenerateSocketCommOps）时以 placement-new 重建，语义等价于旧实现的
      * 释放旧 ops + new 新 ops。返回非拥有指针，由 DataTx/DataRx 持有。 */
+    /* 数据面条目装配。调用顺序约定（GenerateSocketCommOps 是唯一调用点）：
+     * ReinitTxOps 先行、负责（重）构造整个条目——重协商路径上等价于旧实现
+     * 对两个 ops 的 placement-new 重建；ReinitRxOps 仅取址。
+     * 页/条目分配失败返回 nullptr，Generate 侧按 UBS_MALLOC_FAILED 处理。 */
     UmqTxOps *ReinitTxOps()
     {
-        umq_tx_ops_.~UmqTxOps();
-        new (&umq_tx_ops_) UmqTxOps(raw_socket_, umq_handle_);
-        return &umq_tx_ops_;
+        DataPlaneEntry *e = DataPlaneTable::Instance().SlotFor(raw_socket_);
+        if (e == nullptr) {
+            return nullptr;
+        }
+        if (e->owner != nullptr) {
+            e->~DataPlaneEntry();
+        }
+        new (e) DataPlaneEntry(raw_socket_, umq_handle_, this);
+        return &e->tx;
     }
 
     UmqRxOps *ReinitRxOps()
     {
-        umq_rx_ops_.~UmqRxOps();
-        new (&umq_rx_ops_) UmqRxOps(raw_socket_, umq_handle_);
-        return &umq_rx_ops_;
+        DataPlaneEntry *e = DataPlaneTable::Instance().Peek(raw_socket_);
+        if (e == nullptr || e->owner != this) {
+            return nullptr;
+        }
+        return &e->rx;
     }
 
-    UmqTxOps *GetUmqTxOps() { return &umq_tx_ops_; }
-    UmqRxOps *GetUmqRxOps() { return &umq_rx_ops_; }
+    UmqTxOps *GetUmqTxOps()
+    {
+        DataPlaneEntry *e = DataPlaneTable::Instance().Peek(raw_socket_);
+        return (e != nullptr && e->owner == this) ? &e->tx : nullptr;
+    }
+    UmqRxOps *GetUmqRxOps()
+    {
+        DataPlaneEntry *e = DataPlaneTable::Instance().Peek(raw_socket_);
+        return (e != nullptr && e->owner == this) ? &e->rx : nullptr;
+    }
 
 private:
     uint64_t CreateSubUmq(umq_create_option_t *cfg, umq_eid_t *local_eid);
@@ -336,30 +451,19 @@ private:
     uint64_t RegisterFcTxEvent();
     void UnregisterFcTxEvent();
 
-    /* Rx/Tx ops 按值内嵌（原实现每链路两次堆分配 ~0.2KB 及分配器舍入）。
-     * 经 ReinitTxOps/ReinitRxOps 装配，DataTx/DataRx 仅持非拥有指针。 */
-    UmqTxOps umq_tx_ops_{-1};
-    UmqRxOps umq_rx_ops_{-1};
 
     /* 建链完成后从协商 ops 收拢的 EID 快照（64B），供 CLI 查询使用；
      * 快照落位后协商 ops 即释放，不再随链路常驻 */
-    struct EstablishedEids {
-        umq_eid_t conn_eid{};
-        umq_eid_t peer_eid{};
-        umq_eid_t bonding_eid{};
-        umq_eid_t peer_bonding_eid{};
-    };
-    EstablishedEids eids_{};
-
+    
     // 链接类型相关
     bool is_bonding_ = false;
-    ub_trans_mode trans_mode_ = RM_TP;
-    umq_topo_type_t topo_type_ = UMQ_TOPO_TYPE_FULLMESH_1D;
-    // 版本协商
-    uint32_t negotiated_version_ = 0;
-    uint32_t peer_version_ = 0;
-    uint32_t local_rpc_timeout_ms_ = 0; /* design §4.2: set by client via setsockopt */
-    uint32_t peer_rpc_timeout_ms_ = 0;  /* design §4.2: learned from peer NegotiateReq */
+    /* 枚举值域极小，u8 存储；访问器收敛类型 */
+    uint8_t trans_mode_ = static_cast<uint8_t>(RM_TP);
+    uint8_t topo_type_ = static_cast<uint8_t>(UMQ_TOPO_TYPE_FULLMESH_1D);
+    /* 版本协商（u16 存储：协商结果恒 ≤ 本端版本；对端原始值仅诊断用，钳位存放） */
+    uint16_t negotiated_version_ = 0;
+    uint16_t peer_version_ = 0;
+    uint32_t peer_rpc_timeout_ms_ = 0; /* design §4.2: learned from peer NegotiateReq（每请求 deadline 输入，留热侧） */
     // UMQ bind
     bool umq_is_bind_remote_ = false;
     /* 延迟拆链状态：RetireStep 首次调用后置位；~UmqSocket 据此跳过同步 drain。
@@ -368,7 +472,6 @@ private:
     bool retire_drained_ = false;
     // UMQ 句柄
     uint64_t umq_handle_ = UMQ_INVALID_HANDLE;
-    int fc_event_fd_ = -1;
 
     uint64_t share_umq_handle_ = UMQ_INVALID_HANDLE;
 
@@ -379,36 +482,23 @@ private:
     // RNR 反压标志：置位期间抑制 EPOLLOUT 并使 writev/ubs_post 返回 EAGAIN
     std::atomic<bool> rnr_blocked_{false};
 
-    // RNR 定位统计（per-socket，诊断用，非原子线程安全由调用点串行保证）
-    std::atomic<uint64_t> rnr_enter_cnt_{0};      /* 进入反压次数 */
-    std::atomic<uint64_t> rnr_recover_cnt_{0};    /* 解除反压（恢复）次数 */
-    std::atomic<uint64_t> rnr_timeout_cnt_{0};    /* 重传耗尽断链（status=99）次数 */
-    std::atomic<uint64_t> rnr_block_start_ns_{0}; /* 最近一次进入反压的时间戳 */
-    std::atomic<uint64_t> rnr_latency_sum_us_{0}; /* 时延累计（us） */
-    std::atomic<uint64_t> rnr_latency_cnt_{0};    /* 已累计时延样本数 */
-    std::atomic<uint64_t> rnr_latency_min_us_{0}; /* 时延最小值（us） */
-    std::atomic<uint64_t> rnr_latency_max_us_{0}; /* 时延最大值（us） */
+    /* 冷侧构 / bigdata state / EID 条目均存于 SocketExt 侧车槽位（见 core_types） */
 
-    // 异常 CQE 时标记这些 port 不可用
-    std::unique_ptr<umq_port_id_t[]> used_ports_;
-    std::size_t used_ports_num_ = 0;
-
-    // bigdata engine per-socket state; nullptr until the first READ_OFFER.
-    std::atomic<UbsBigdataSocketState *> bigdata_state_{nullptr};
-
-    /* Protects AddQbuf (the SPSC RX queue producer side). The bigdata READ
-     * completion path calls AddQbuf from both the share-JFR runner thread
-     * (DoReadOffer → PollTx → HandleTxCompletion → FinalizeIo →
-     * DeliverToRxQueue → AddQbuf) and the TxCqePoller thread (PollTx → same
-     * chain). SPSC assumes a single producer; concurrent AddQbuf from two
-     * threads corrupts the ring and causes E22 parse errors. Uses the
-     * LockRegistry-registered lock (bthread::Mutex under brpc) so locking
-     * cooperates with bthread scheduling.
-     * Created ONLY in share-JFR mode (see the constructor): both AddQbuf
-     * producers live in the share-JFR runner / bigdata chains, and bigdata's
-     * receiver entry (HandleRxControl) exists only in the share-JFR runner —
-     * with share JFR off, AddQbuf has no callers and stays nullptr. */
-    u_mutex_t *rx_enqueue_mutex_{nullptr};
+    /* AddQbuf (the SPSC RX queue producer side) can be entered from two
+     * threads in share-JFR mode: the share-JFR runner and the TxCqePoller's
+     * bigdata READ-completion chain (PollTx → HandleTxCompletion → FinalizeIo
+     * → DeliverToRxQueue → AddQbuf). SPSC assumes one producer, so the two
+     * are serialised per socket. This used to be one LockRegistry lock per
+     * socket (bthread::Mutex wrapper + pooled Butex ≈ 0.1 KB per link, the
+     * "brpc_external_lock_create" line of the per-link profile). It is now
+     * a process-wide table of RX_ENQ_LOCK_STRIPES locks indexed by fd: all
+     * producers of one socket always hit the same stripe, so mutual
+     * exclusion per socket is unchanged; two sockets sharing a stripe only
+     * ever contend when both are in the (rare) bigdata READ-completion
+     * path at the same instant. Non-share-JFR builds never take it (AddQbuf
+     * has no callers there). */
+    static constexpr uint32_t RX_ENQ_LOCK_STRIPES = 64;
+    static u_mutex_t *RxEnqueueLockFor(int fd) noexcept;
 };
 using UmqSocketPtr = Ref<UmqSocket>;
 
