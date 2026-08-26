@@ -152,24 +152,25 @@ if (UBSOCKET_BUILD_TESTS)
                 --directory ${CMAKE_BINARY_DIR}
                 --base-directory ${UBSOCKET_BASE_DIR}/csrc
                 --initial --capture --output-file ${UBSOCKET_COVERAGE_INITIAL}
-                --ignore-errors gcov
+                --ignore-errors gcov,mismatch,negative
             COMMAND ${CMAKE_COMMAND} -E echo "Capturing runtime coverage data..."
             COMMAND ${LCOV_PATH} --rc lcov_branch_coverage=1
                 --directory ${CMAKE_BINARY_DIR}
                 --base-directory ${UBSOCKET_BASE_DIR}/csrc
                 --capture --output-file ${UBSOCKET_COVERAGE_INFO}
-                --ignore-errors gcov
+                --ignore-errors gcov,mismatch,negative
             COMMAND ${CMAKE_COMMAND} -E echo "Combining initial and runtime coverage..."
             COMMAND ${LCOV_PATH} --rc lcov_branch_coverage=1
                 -a ${UBSOCKET_COVERAGE_INITIAL}
                 -a ${UBSOCKET_COVERAGE_INFO}
                 --output-file ${UBSOCKET_COVERAGE_COMBINED}
+                --ignore-errors gcov,mismatch,negative
             COMMAND ${CMAKE_COMMAND} -E echo "Filtering coverage data..."
             COMMAND ${LCOV_PATH} --rc lcov_branch_coverage=1
                 --remove ${UBSOCKET_COVERAGE_COMBINED}
                 '*/_deps/*' '/usr/include/*' '*/3rdparty/*' '*/unit_test/*' '*/tools/*'
                 --output-file ${UBSOCKET_COVERAGE_FILTERED}
-                --ignore-errors gcov
+                --ignore-errors gcov,mismatch,negative,unused
             COMMAND ${CMAKE_COMMAND} -E echo "Generating TXT summary report..."
             COMMAND ${LCOV_PATH} --rc lcov_branch_coverage=1
                 --summary ${UBSOCKET_COVERAGE_FILTERED}

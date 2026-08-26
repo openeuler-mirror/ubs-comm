@@ -42,6 +42,38 @@ target_sources(umq_socket_connector_test PRIVATE
     umq_socket_connector_test.cpp
 )
 
+add_umq_test(umq_tp_event_epoll_runner_ops_test)
+target_include_directories(umq_tp_event_epoll_runner_ops_test PRIVATE
+    ${UBSOCKET_BASE_DIR}/csrc
+    ${UBSOCKET_BASE_DIR}/csrc/core
+    ${UBSOCKET_BASE_DIR}/csrc/common
+    ${UBSOCKET_BASE_DIR}/csrc/iobuf
+    ${UBSOCKET_BASE_DIR}/csrc/under_api
+    ${UBSOCKET_BASE_DIR}/include
+)
+target_link_libraries(umq_tp_event_epoll_runner_ops_test PRIVATE
+    ubsocket_static boundscheck mockcpp GTest::gtest_main pthread
+)
+target_sources(umq_tp_event_epoll_runner_ops_test PRIVATE
+    umq_tp_event_epoll_runner_ops_test.cpp
+)
+
+add_umq_test(umq_tp_tx_epoll_runner_ops_test)
+target_include_directories(umq_tp_tx_epoll_runner_ops_test PRIVATE
+    ${UBSOCKET_BASE_DIR}/csrc
+    ${UBSOCKET_BASE_DIR}/csrc/core
+    ${UBSOCKET_BASE_DIR}/csrc/common
+    ${UBSOCKET_BASE_DIR}/csrc/iobuf
+    ${UBSOCKET_BASE_DIR}/csrc/under_api
+    ${UBSOCKET_BASE_DIR}/include
+)
+target_link_libraries(umq_tp_tx_epoll_runner_ops_test PRIVATE
+    ubsocket_static boundscheck mockcpp GTest::gtest_main pthread
+)
+target_sources(umq_tp_tx_epoll_runner_ops_test PRIVATE
+    umq_tp_tx_epoll_runner_ops_test.cpp
+)
+
 add_umq_test(umq_setting_multi_level_test)
 target_include_directories(umq_setting_multi_level_test PRIVATE
     ${UBSOCKET_BASE_DIR}/csrc
