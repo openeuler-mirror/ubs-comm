@@ -553,6 +553,7 @@ Result UmqAcceptorOps::AcceptNegotiate(SocketPtr socketPtr)
      * pinned deadline (effective_timeout = local!=0 ? local : peer). */
     umqSocket->SetPeerRpcTimeoutMs(req.rpc_timeout_ms);
 
+    topo_type_ = UmqBackend::GetTopoType();
     // 在选择裸设备通信时，不需要再选路
     if (GlobalSetting::LINK_SELECTION_POLICY == LinkSelectionPolicy::RAW_DEVICE) {
         umq_conn_info_.conn_eid = UmqSetting::UMQ_LOCAL_EID;
