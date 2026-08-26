@@ -122,10 +122,42 @@ int CLIClient::ProcessTopo(int sockfd, CLIMessage &response, CLIArgsParser::Pars
     return 0;
 }
 
-int CLIClient::ProcessProbeQuery(int sockfd, CLIMessage &response)
+static std::unordered_map<std::string, CLITypeParam> probeTypeNameToType = {
+    {"query", CLITypeParam::PROBE_OP_QUERY},
+    {"enable", CLITypeParam::PROBE_OP_ENABLE},
+    {"disable", CLITypeParam::PROBE_OP_DISABLE},
+};
+
+static std::unordered_map<std::string, CLITypeParam> delayTypeNameToType = {
+    {"query", CLITypeParam::TRACE_OP_QUERY},
+    {"enable", CLITypeParam::TRACE_OP_ENABLE_TRACE},
+    {"reset", CLITypeParam::TRACE_OP_RESET},
+};
+
+CLITypeParam tranCliTypeParam(const std::string &name, CLITypeParam *type,
+                              const std::unordered_map<std::string, CLITypeParam> &nameToType)
+{
+    auto it = nameToType.find(name);
+    if (it != nameToType.end()) {
+        *type = it->second;
+        return it->second;
+    }
+    return CLITypeParam::INVALID;
+}
+
+int CLIClient::ProcessProbe(int sockfd, CLIMessage &response, CLIArgsParser::ParsedArgs &args)
 {
     CLIControlHeader header{};
+    header.Reset();
     header.mCmdId = CLICommand::PROBE;
+
+    if (args.type.empty()) {
+        header.mType = CLITypeParam::PROBE_OP_QUERY;
+    } else if (tranCliTypeParam(args.type, &header.mType, probeTypeNameToType) == CLITypeParam::INVALID) {
+        CLI_LOG("Invalid type param for probe (expected: query, enable, disable)\n");
+        return -1;
+    }
+
     if (SocketConnHelper::SendSocketData(sockfd, &header, sizeof(CLIControlHeader), cliclientIoTimeoutMs) !=
         sizeof(CLIControlHeader)) {
         CLI_LOG("Failed to send CLIControlHeader\n");
@@ -136,6 +168,12 @@ int CLIClient::ProcessProbeQuery(int sockfd, CLIMessage &response)
         CLI_LOG("Failed to recv CLIControlHeader\n");
         return -1;
     }
+
+    if (header.mType == CLITypeParam::PROBE_OP_ENABLE || header.mType == CLITypeParam::PROBE_OP_DISABLE) {
+        response.SetDataLen(0);
+        return (header.mErrorCode == CLIErrorCode::OK) ? 0 : -1;
+    }
+
     uint32_t payloadLen = header.mDataSize;
     if (payloadLen == 0 || payloadLen > maxResponseSize) {
         CLI_LOG("Invalid payload size: %d\n", payloadLen);
@@ -356,23 +394,6 @@ int CLIClient::ProcessUmq(int sockfd, CLIMessage &response)
     return 0;
 }
 
-static std::unordered_map<std::string, CLITypeParam> delayTypeNameToType = {
-    {"query", CLITypeParam::TRACE_OP_QUERY},
-    {"enable", CLITypeParam::TRACE_OP_ENABLE_TRACE},
-    {"reset", CLITypeParam::TRACE_OP_RESET},
-};
-
-CLITypeParam tranCliTypeParam(const std::string &name, CLITypeParam *type,
-                              const std::unordered_map<std::string, CLITypeParam> &nameToType)
-{
-    auto it = nameToType.find(name);
-    if (it != nameToType.end()) {
-        *type = it->second;
-        return it->second;
-    }
-    return CLITypeParam::INVALID;
-}
-
 int CLIClient::ProcessDelayQuery(int sockfd, CLIMessage &response, CLIArgsParser::ParsedArgs &args)
 {
     CLIControlHeader header{};
@@ -487,7 +508,7 @@ int CLIClient::Query(CLIArgsParser::ParsedArgs &args, CLIMessage &response)
     }
 
     if (args.command == CLICommand::PROBE) {
-        ret = ProcessProbeQuery(sockfd, response);
+        ret = ProcessProbe(sockfd, response, args);
         return ret;
     }
 
