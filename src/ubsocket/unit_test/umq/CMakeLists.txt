@@ -122,3 +122,22 @@ target_link_libraries(umq_buffer_receive_queue_test PRIVATE
 target_sources(umq_buffer_receive_queue_test PRIVATE
     umq_buffer_receive_queue_test.cpp
 )
+
+add_umq_test(umq_conn_helper_test)
+target_include_directories(umq_conn_helper_test PRIVATE
+    ${UBSOCKET_BASE_DIR}/csrc
+    ${UBSOCKET_BASE_DIR}/csrc/core
+    ${UBSOCKET_BASE_DIR}/csrc/common
+    ${UBSOCKET_BASE_DIR}/csrc/iobuf
+    ${UBSOCKET_BASE_DIR}/csrc/under_api
+    ${UBSOCKET_BASE_DIR}/csrc/profiling
+    ${UBSOCKET_BASE_DIR}/csrc/profiling/impl
+    ${UBSOCKET_BASE_DIR}/csrc/profiling/statistics
+    ${UBSOCKET_BASE_DIR}/include
+)
+target_link_libraries(umq_conn_helper_test PRIVATE
+    ubsocket_static boundscheck mockcpp GTest::gtest_main pthread
+)
+target_sources(umq_conn_helper_test PRIVATE
+    umq_conn_helper_test.cpp
+)

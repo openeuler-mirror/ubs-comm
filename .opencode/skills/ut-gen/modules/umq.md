@@ -211,6 +211,8 @@
    - **重复 SN 触发 stale 分支**: `UmqSeqTraits::Distance(2,1)=MODULUS-1 > MAX_WINDOW` → 判定"在后方"→ 走 free 分支。制造 stale 分支的最短路径是重复 SN,不需要完整窗口回绕
    - **nullptr 入堆安全边界**: 乱序堆 comparator 会对元素调 `GetSn`,`Push(nullptr)` 仅当 nullptr 是**唯一堆元素**时安全;之后任何 Push 都会崩溃
    - **侵入式链表复用 `rsvd1`**(`umq_buf_pro_t::rsvd1`,offset 56)作为 `qbuf_next` 链接字段 → 测试手工构造链时不能碰 `rsvd1`,否则破坏链表
+8. **纯虚接口用 `MOCKER_CPP_VIRTUAL` 经 vtable 拦截**(umq_conn_helper_test 实战验证): `EpollRunnerBase::Start/AddEpollEvent` 是纯虚,`MOCKER(&Base::method)` 直接 segfault。正解: 对具体模板实例单例对象 `EpollRunner<EpollRunnerType::SHARE_JFR_RX_RUNNER>::Instance()` 用 `MOCKER_CPP_VIRTUAL(obj, &ShareJfrRunner::Start)` patch 共享 vtable 槽位,被测代码经基类引用调用同样被拦截;`EpollRunnerFactory::GetInstance` 返回 `EpollRunnerBase&`,无法 returnValue 引用,让真实路径走(Start 被 mock 不启动线程)
+9. **`GetTpInfo` 默认参数陷阱**: `GetRouteList` 内部调用 `GetTpInfo(tp_mode, tp_type)` **不带 trans_mode 参数**,用的是声明默认值 `UmqSetting::UMQ_UB_TRANS_MODE`(调用时求值)。触发其 GetTpInfo 失败分支必须 `UmqSetting::UMQ_UB_TRANS_MODE = 非法值`,传形参无效。**例外**: `NewBaseUmqCreateOptions` 经 trans_mode_str 越界读修复后已显式传 trans_mode 形参——触发它的失败分支直接传非法形参即可(见 `NewBaseUmqCreateOptions_UnsupportedTransMode_ReturnsError`),无需动全局设置
 
 ## 测试范例
 
