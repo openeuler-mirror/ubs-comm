@@ -21,6 +21,7 @@
 | `unit_test/umq/umq_tx_helper_multi_level_test.cpp` | `umq_tx_helper_multi_level_test` | ops 级 |
 | `unit_test/umq/umq_zcopy_allocator_multi_level_test.cpp` | `umq_zcopy_allocator_multi_level_test` | ops 级 |
 | `unit_test/umq/umq_buffer_receive_queue_test.cpp` | `umq_buffer_receive_queue_test` | ops 级(mockcpp;`umq_intrusive_buf_queue.h` 纯头文件直接用例 2 个) |
+| `unit_test/umq/umq_tp_wait_queue_test.cpp` | `umq_tp_wait_queue_test` | ops 级(mockcpp;公开 `Pop` 清空 / 公开 `Push` 填满环隔离 LeakySingleton,容量用例走行为断言) |
 
 另: `umq_setting_multi_level_test.cpp` 在顶层 CMakeLists 被重复注册为 `ubsocket_umq_setting_multi_level_test`(历史遗留,新测试不要学)。
 
@@ -141,7 +142,9 @@
 | `Enqueue(sock)` 拒绝路径 | null 检查;`TryAcquireForWaiting()` 失败 → 不排队返回 OK;`Push` 失败 → `ResetToIdle` + UBS_ERROR | `:21-24`、`:26-36`、`:31-33` |
 | `Enqueue(handle)` | `UMQ_INVALID_HANDLE` → UBS_ERROR | `:105-113` |
 | 元素类型三分支 | `UMQ_SOCKET`/`UMQ_HANDLE`/other(仅打日志) | `:51-68`、`:81-98` |
-| 队列容量 | `MPSCRingQueue` 容量 = `next_pow2(UBS_RX_DEPTH)`;`cap==0` 回退 `DEFAULT_CAPACITY=1024` | `h:84-92`、`h:71` |
+| 队列容量 | `MPSCRingQueue` 容量 = `next_pow2(UBS_RX_DEPTH)`(用例 `GetCapacity_DefaultRxDepth_NextPow2RoundUp` 镜像算法断言 `capacity_`) | `h:84-92` |
+
+**死代码/防御性分支**(实测不可覆盖,勿补用例): `h:88-89` `cap==0` 回退 `DEFAULT_CAPACITY`(`h:87` `(cap <= 1) ? 1 : …` 已包含 0,`GetCapacity` 永不返回 0);`h:71` `DEFAULT_CAPACITY` 常量仅被死代码分支引用。
 
 ### umq_transport_pool.cpp
 

@@ -4,6 +4,8 @@
 > 全部论断基于源码一级资料,标注 `文件路径:行号`。覆盖率数字来源与日期见 [§5 覆盖率汇总](#5-覆盖率汇总)。
 > 政策: 每模块行 ≥80% / 分支 ≥50%(`docs/adr/0001-coverage-policy-per-module-80-50-no-cap.md`)。
 
+**刷新记录(2026-08-26)**: 上次快照 2026-08-25 16:51。本次变更: 新增 4 个 umq 测试 target——`umq_setting_test`(b43c9281)/`umq_buffer_receive_queue_test`(e4f19f2c)/`umq_conn_helper_test`(ca65b79c)/`umq_tp_wait_queue_test`(0360a45c);通用层 data tx/rx 测试(473c24e4/8284c103,测 `core/ubsocket_data_*`,不影响 `umq_data_*_ops`);源码重构 30dfed7f(intrusive RX queue 双 cache line 化、UmqSocket 热/冷拆分、新增 `umq_data_plane.h`;`umq_data_rx_ops.*` 位移 +14~16 行、`umq_data_tx_ops.*` 位移 +14~21 行;`umq_tx_helper.cpp` 仅 3 处行内替换、引用行号未漂移)。覆盖率数字来源: `UBSOCKET-COVERAGE-ANALYSIS.ch.md`(快照 2026-08-26,mtime 12:38)+ `build/coverage_filtered.info`(mtime 2026-08-26 12:24),两来源完全一致。§4 行号已按重构后源码逐条重核;认领/流转状态以 `UBSOCKET-CLAIMING.md` 为准。
+
 ## 1. 目标范围清单
 
 源码目录: `src/ubsocket/csrc/core/umq/`(下文路径省略此前缀)。
@@ -13,9 +15,9 @@
 | 1 | `umq_backend.cpp` | 584 | `umq_backend.h`(含 inline 类 `UmqZeroCopyAllocator`) |
 | 2 | `umq_buffer_receive_queue.cpp` | 366 | `umq_buffer_receive_queue.h` |
 | 3 | `umq_conn_helper.cpp` | 270 | `umq_conn_helper.h` |
-| 4 | `umq_data_rx_ops.cpp` | 457 | `umq_data_rx_ops.h` |
-| 5 | `umq_data_tx_ops.cpp` | 864 | `umq_data_tx_ops.h` |
-| 6 | `umq_errno_converter.cpp` | 139 | `umq_errno_converter.h`(冻结,见 §6.6) |
+| 4 | `umq_data_rx_ops.cpp` | 473 | `umq_data_rx_ops.h` |
+| 5 | `umq_data_tx_ops.cpp` | 885 | `umq_data_tx_ops.h` |
+| 6 | `umq_errno_converter.cpp` | 139 | `umq_errno_converter.h`(冻结,见 §4.6) |
 | 7 | `umq_setting.cpp` | 476 | `umq_setting.h` |
 | 8 | `umq_tp_wait_queue.cpp` | 120 | `umq_tp_wait_queue.h` |
 | 9 | `umq_transport_pool.cpp` | 389 | `umq_transport_pool.h` |
@@ -26,9 +28,10 @@
 | A | `umq_bounded_seq.h` | 161 | header-only 模板 (`UmqBoundedSeqTraits`/`UmqSocketBoundedSequence`) |
 | B | `umq_buf_converter.h` | 72 | header-only (`UmqIovConverter`/`UmqBufferConverter`) |
 | C | `umq_eid_table.h` | 348 | header-only (`UmqEidTable`/`EidRegistry`/`RouteListRegistry`/`MainUmqState`) |
-| D | `umq_epoll_ops.h` | 29 | header-only,死代码(见 §6.9) |
-| E | `umq_intrusive_buf_queue.h` | 158 | header-only SPSC 侵入式队列 (`UmqIntrusiveBufQueue`) |
+| D | `umq_epoll_ops.h` | 29 | header-only,死代码(见 §6.3) |
+| E | `umq_intrusive_buf_queue.h` | 167 | header-only SPSC 侵入式队列 (`UmqIntrusiveBufQueue`) |
 | F | `umq_qbuf_list.h` | 79 | 纯宏(无可执行行,无需 UT) |
+| G | `umq_data_plane.h` | 81 | 数据面分页全局表(`DataPlaneTable`/`DataPlaneEntry`),30dfed7f 新增;仅被 `umq_socket.h:29` include,inline `Live` 未被实例化、无 LF 记录,实现体在 `umq_socket.cpp:957-1013`(目标范围外) |
 
 ## 2. 现有测试与目标文件的对应关系
 
@@ -39,29 +42,35 @@
 | `umq_errno_converter_test` | 仅 `umq_errno_converter_test.cpp` + `umq_errno_converter.cpp`(CMakeLists:21-24) | 仅 `GTest::gtest_main`(CMakeLists:20),不链 mockcpp | `umq_errno_converter.*` |
 | `umq_socket_connector_test` | 仅测试 .cpp(CMakeLists:41-43) | `ubsocket_static` + `boundscheck` + `mockcpp`(CMakeLists:38-40) | `umq_socket_connector.*`(不在目标范围) |
 | `umq_setting_multi_level_test` | 仅测试 .cpp(CMakeLists:58-60) | `ubsocket_static` + `mockcpp`(CMakeLists:55-57) | `umq_setting.cpp` 部分公共 API |
-| `umq_tx_helper_multi_level_test` | 仅测试 .cpp(CMakeLists:74-76) | `ubsocket_static` + `mockcpp`(CMakeLists:71-73) | `UmqTxHelper::DataToBlock` 单函数 |
-| `umq_zcopy_allocator_multi_level_test` | 仅测试 .cpp(CMakeLists:90-92) | `ubsocket_static` + `mockcpp`(CMakeLists:87-89) | `umq_backend.h` 内 `UmqZeroCopyAllocator` |
+| `umq_setting_test` | 仅测试 .cpp(CMakeLists:74-76) | `ubsocket_static` + `mockcpp`(CMakeLists:71-72) | `umq_setting.cpp`(57 用例,b43c9281,见 §4.7) |
+| `umq_tx_helper_multi_level_test` | 仅测试 .cpp(CMakeLists:90-91) | `ubsocket_static` + `mockcpp`(CMakeLists:87-88) | `UmqTxHelper::DataToBlock` 单函数 |
+| `umq_zcopy_allocator_multi_level_test` | 仅测试 .cpp(CMakeLists:106-108) | `ubsocket_static` + `mockcpp`(CMakeLists:103-104) | `umq_backend.h` 内 `UmqZeroCopyAllocator` |
+| `umq_buffer_receive_queue_test` | 仅测试 .cpp(CMakeLists:122-124) | `ubsocket_static` + `mockcpp`(CMakeLists:119-120) | `umq_buffer_receive_queue.*`(+ 顺带 `umq_bounded_seq.h`/`umq_intrusive_buf_queue.h`) |
+| `umq_conn_helper_test` | 仅测试 .cpp(CMakeLists:141-143) | `ubsocket_static` + `boundscheck` + `mockcpp`(CMakeLists:138-139) | `umq_conn_helper.*` |
+| `umq_tp_wait_queue_test` | 仅测试 .cpp(CMakeLists:158-160) | `ubsocket_static` + `boundscheck` + `mockcpp`(CMakeLists:155-156) | `umq_tp_wait_queue.*` |
 
 要点:
 
 - **`umq_zcopy_allocator_multi_level_test` 测的是什么**: 被测对象是 `umq_backend.h:52-135` 内联定义的 `UmqZeroCopyAllocator`(无单独 .cpp 文件,这就是目录里找不到 `umq_zcopy_allocator.*` 的原因)。8 个用例(`umq_zcopy_allocator_multi_level_test.cpp:117-273`): `allocate` 的 4 种 pool type + 分配失败;`deallocate` 的 null 指针 / 正常路径 / `block->data==nullptr` 逃逸路径 / 二次 `umq_data_to_head` 间接路径。全部用 `MOCKER_CPP(::umq_buf_alloc)` / `MOCKER_CPP(::umq_data_to_head)` / `MOCKER_CPP(::umq_buf_free)` mock 全局 C 函数。
-- 除 `umq_errno_converter_test` 外,其余 target 都链 `ubsocket_static`(libubsocket 全量静态库),因此**测试执行时可能顺带执行到目标文件**——这是 `umq_data_tx_ops.cpp`/`umq_tx_helper.cpp` 那 4.7%/5.4% 低覆盖率的来源,但都不是有意覆盖。
+- 除 `umq_errno_converter_test` 外,其余 target 都链 `ubsocket_static`(libubsocket 全量静态库),因此**测试执行时可能顺带执行到目标文件**——这是 `umq_data_tx_ops.cpp`/`umq_tx_helper.cpp` 那 6.5%/5.4% 低覆盖率的来源,但都不是有意覆盖。
 - **历史遗留**: `umq_setting_multi_level_test.cpp` 在顶层 `src/ubsocket/unit_test/CMakeLists.txt:158-190` 被重复注册为 `ubsocket_umq_setting_multi_level_test`(不链 mockcpp,仅 `ubsocket_static` + `boundscheck` + `gtest_main`),与 `umq/CMakeLists.txt:45-60` 的 `umq_setting_multi_level_test` 编同一份源码。新测试不要学这个模式。
 
 ### 2.2 目标范围外的测试也在贡献覆盖(实测数据,见 §5)
 
 | 测试文件(非 umq 目录) | 顺带覆盖的目标文件 |
 |----------------------|-------------------|
-| `unit_test/ubsocket_bitset_lock_seq_test.cpp` | `umq_bounded_seq.h`(85.7% 行覆盖率来源) |
-| `unit_test/ubsocket_tx_unified_poller_test.cpp` | `umq_data_rx_ops.h`/`umq_data_tx_ops.h` 内联构造体 + `umq_data_tx_ops.cpp` 的 23 行 |
+| `unit_test/ubsocket_bitset_lock_seq_test.cpp` | `umq_bounded_seq.h`(95.9% 行 / 79.2% 分支来源;另 `umq_buffer_receive_queue_test` 经 `umq_buffer_receive_queue.h:14` 引入也执行其 `UmqSeqTraits` 逻辑) |
+| `unit_test/ubsocket_tx_unified_poller_test.cpp` | `umq_data_rx_ops.h`/`umq_data_tx_ops.h` 内联构造体 + `umq_data_tx_ops.cpp` 的 32 行(6.5%;153 用例直接构造 `UmqSocket` + `ReinitTxOps`,见该测试 :138-141) |
+
+> 注: `473c24e4`/`8284c103` 新增的 `ubsocket_data_rx_test`/`ubsocket_data_tx_test` 只 include 通用层头文件(`core/ubsocket_data_rx.h`/`core/ubsocket_data_tx.h`),测的是通用层 shell,不触碰 `umq_data_*_ops`——`umq_data_rx_ops.cpp` 因此仍为 0.0%。
 
 ## 3. 外部依赖与可 mock 点总览
 
 所有目标文件的外部依赖分三类:
 
 1. **UmqApi**(`under_api/dl_umq_api.h`): 全局 C 函数指针封装。测试只能 `MOCKER_CPP(::umq_xxx)`(adapter 后端无 `_ptr`,`UmqApi::xxx_ptr` 赋值编译不过——见 `.opencode/skills/ut-gen/modules/umq.md` 陷阱 1)。
-2. **LibcApi**(`under_api/dl_libc_api.h`): `LibcApi::shutdown`(`umq_data_rx_ops.cpp:365`、`umq_data_tx_ops.cpp:653/665`、`umq_tx_helper.cpp:501`);`LibcApi::close`(`umq_transport_pool.cpp:313`);`LibcApi::open` 为 variadic 需用 `open_ptr` 替换。测试需 `LibcApi::Load()` 或逐个设 `_ptr`。
-3. **进程内组件**: `EpollRunnerFactory`/`EpollRunnerBase`(`umq_backend.cpp:515`、`umq_conn_helper.cpp:214`、`umq_transport_pool.cpp:305/365/286`)、`TxCqePoller`(`umq_data_tx_ops.cpp:286/301/302/451/452/751`、`umq_transport_pool.cpp:77`)、`UmqEidTable`/`UmqTpWaitQueue`/`Statistics::ProbeManager`/`ArraySet<Socket>`/`PortCooldownManager`/`Validator` 等单例。
+2. **LibcApi**(`under_api/dl_libc_api.h`): `LibcApi::shutdown`(`umq_data_rx_ops.cpp:381`、`umq_data_tx_ops.cpp:671/683`、`umq_tx_helper.cpp:501`);`LibcApi::close`(`umq_transport_pool.cpp:313`);`LibcApi::open` 为 variadic 需用 `open_ptr` 替换。测试需 `LibcApi::Load()` 或逐个设 `_ptr`。
+3. **进程内组件**: `EpollRunnerFactory`/`EpollRunnerBase`(`umq_backend.cpp:515`、`umq_conn_helper.cpp:214`、`umq_transport_pool.cpp:305/365/286`)、`TxCqePoller`(`umq_data_tx_ops.cpp:300/317/318/469/470/772`、`umq_transport_pool.cpp:77`)、`UmqEidTable`/`UmqTpWaitQueue`/`Statistics::ProbeManager`/`ArraySet<Socket>`/`PortCooldownManager`/`Validator` 等单例。
 
 ## 4. 逐文件分析
 
@@ -105,7 +114,7 @@
 - 参数校验: `DequeueBatch` 的 `buffers==nullptr || max_count==0 || dequeued_count==nullptr`(:139);`Enqueue(nullptr)`(:114);`is_shutdown_` 拒绝(:118-122/144-147)。
 - `IsInitialized()` 恒返回 true(:83-87,历史残留,无分支价值)。
 
-**现状覆盖**: .cpp 0.0%;h 仅 4 行可执行,0.0%。
+**现状覆盖**: .cpp 92.8% 行 / 100% 函数 / 71.0% 分支(来源: `umq_buffer_receive_queue_test`,50 用例,commit `e4f19f2c`,协调页 done);h 4 行 100.0%(无分支数据)。**已达标**。
 
 ### 4.3 `umq_conn_helper.cpp` / `umq_conn_helper.h`
 
@@ -125,53 +134,53 @@
 - 优先级: `UMQ_LINK_PRIORITY != UBSOCKET_LINK_PRIORITY_NOT_SET` → 置 `UMQ_CREATE_FLAG_PRIORITY`(:140-143)。
 - `RegisterSharedJfrForRead`: `umq_interrupt_fd_get` 返回 `< 0`(:222);`AddEpollEvent` 非 0(:245)。
 
-**现状覆盖**: .cpp 0.0%。(注意: `umq_socket_connector_test.cpp:301-336` 的 `GetTargetChipId_*` 用例测的是 `UmqConnectorOps::GetTargetChipId`,不是本文件 `UmqConnHelper::GetTargetChipId`,别混。)
+**现状覆盖**: .cpp 100.0% 行 / 100% 函数 / 54.4% 分支(来源: `umq_conn_helper_test`,34 用例,commit `ca65b79c`,`MOCKER_CPP_VIRTUAL` 拦截纯虚 EpollRunner,协调页 done)。**已达标**。(注意: `umq_socket_connector_test.cpp:301-336` 的 `GetTargetChipId_*` 用例测的是 `UmqConnectorOps::GetTargetChipId`,不是本文件 `UmqConnHelper::GetTargetChipId`,别混。)
 
 ### 4.4 `umq_data_rx_ops.cpp` / `umq_data_rx_ops.h`
 
-**职责**: RX 数据通路。`PollRx` 处理共享 JFR 弹出/`umq_poll` 的 qbuf: 探测包、流控/错误状态、`block_cache_` 记账;`UmqPollAndRefillRx` 维护 RX 窗口;`FlushRx` 关闭时排空。
+**职责**: RX 数据通路。`PollRx` 处理共享 JFR 弹出/`umq_poll` 的 qbuf: 探测包、流控/错误状态、`block_cache_` 记账;`UmqPollAndRefillRx` 维护 RX 窗口;`FlushRx` 关闭时排空。(30dfed7f 重构后本文件整体位移 +14~16 行,并新增 `OwnerFd` 访问器。)
 
-**关键函数**: `PollRx`(:23-111)、`GetQbuf`(:122-135)、`UmqPollAndRefillRx`(:137-198)、`HandleBadQBuf`(:200-223)、`GetAndAckEvent`(:225-250)、`HandleErrorRxCqe`(:252-367)、`RearmRxInterrupt`(:369-388)、`PollSubUmqRx`(:390-405)、`FlushRx`(:407-454)、`DataToBlock`(:113-120)。
+**关键函数**: `OwnerFd`(:27-35,新增)、`PollRx`(:37-127)、`DataToBlock`(:129-137)、`GetQbuf`(:138-152)、`UmqPollAndRefillRx`(:153-214)、`HandleBadQBuf`(:216-239)、`GetAndAckEvent`(:241-266)、`HandleErrorRxCqe`(:268-383)、`RearmRxInterrupt`(:385-404)、`PollSubUmqRx`(:406-421)、`FlushRx`(:423-473)。
 
-**UMQ API 依赖**: `umq_poll`(:142/395/427)、`umq_post`(:180)、`umq_get_cq_event`(:229)、`umq_ack_interrupt`(:245)、`umq_rearm_interrupt`(:377)、`umq_buf_free`、`umq_data_to_head`(:115)。进程内依赖: `UmqSocket::GetAndPopQbuf`(:128)、`Statistics::ProbeManager`(:61)、`sock->State/NotifyReadable`、`LibcApi::shutdown`(:365)。
+**UMQ API 依赖**: `umq_poll`(:158/411/443)、`umq_post`(:196)、`umq_get_cq_event`(:245)、`umq_ack_interrupt`(:261)、`umq_rearm_interrupt`(:393)、`umq_buf_free`、`umq_data_to_head`(:131)。进程内依赖: `UmqSocket::GetAndPopQbuf`(:144)、`Statistics::ProbeManager`(:75)、`sock->State/NotifyReadable`、`LibcApi::shutdown`(:381)。
 
-**errno 处理**: `Convert(UmqOperation::READV, ...)`(:148/186/236/380);`ConvertBufStatus(UmqOperation::READV, ...)`(:255)。RX 数据通路统一 READV。
+**errno 处理**: `Convert(UmqOperation::READV, ...)`(:164/202/252/396);`ConvertBufStatus(UmqOperation::READV, ...)`(:271)。RX 数据通路统一 READV。
 
 **边界敏感判定点**(§边界清单新候选):
-- 探测包判定: `opcode == UMQ_OPC_SEND_IMM && imm.user_data == UMQ_PROBE_USER_DATA_ID(0xFFFFFF)`(:59)。
-- CQE 状态分支: `status != 0` 时 `>= UMQ_FAKE_BUF_FC_UPDATE` 的三种细分(:72-93);`HandleErrorRxCqe` 的 ~20 个 status case 大 switch(:260-357)。
-- 窗口阈值: `(UBS_RX_DEPTH - rx_queue_avail_num_) > TX_REFILL_THRESHOLD(32)` 触发 refill(:157);refill 失败不致命,`poll_num==0 && rx_queue_avail_num_==0` 才整体失败(:143)。
-- ack 批量: `(ack_event_num_ += events) >= GET_PER_ACK(32)`(:243)。
-- `RearmRxInterrupt`: `UMQ_TP_TYPE == POOL` 直接 OK(:371);`ret < 0` 才 Convert(:378)。
-- `FlushRx`: 超时熔断 `SocketConnHelper::IsTimeout`(:419);循环条件 `Type() != SOCK_TYPE_COUNT && poll_total_cnt < rx_queue_avail_num_`(:449);泄漏计数 `(avail -= total) > 0`(:451)。
-- `HandleBadQBuf` 的 `while (cur_qbuf != bad_qbuf)` + `rest_size` 递减(:205-215)。
+- 探测包判定: `opcode == UMQ_OPC_SEND_IMM && imm.user_data == UMQ_PROBE_USER_DATA_ID(0xFFFFFF)`(:73)。
+- CQE 状态分支: `status != 0` 时 `>= UMQ_FAKE_BUF_FC_UPDATE` 的三种细分(:86-110);`HandleErrorRxCqe` 的 ~20 个 status case 大 switch(:276-373)。
+- 窗口阈值: `(UBS_RX_DEPTH - rx_queue_avail_num_) > TX_REFILL_THRESHOLD(32)` 触发 refill(:173);refill 失败不致命,`poll_num==0 && rx_queue_avail_num_==0` 才整体失败(:159)。
+- ack 批量: `(ack_event_num_ += events) >= GET_PER_ACK(32)`(:259)。
+- `RearmRxInterrupt`: `UMQ_TP_TYPE == POOL` 直接 OK(:387);`ret < 0` 才 Convert(:394)。
+- `FlushRx`: 超时熔断 `SocketConnHelper::IsTimeout`(:435);循环条件 `Type() != SOCK_TYPE_COUNT && poll_total_cnt < rx_queue_avail_num_`(:465);泄漏计数 `(rx_queue_avail_num_ -= poll_total_cnt) > 0`(:467-468)。
+- `HandleBadQBuf` 的 `while (cur_qbuf != bad_qbuf)` + `rest_size` 递减(:221-231)。
 
-**现状覆盖**: .cpp 0.0%;h 8 行可执行 87.5%(仅内联构造体,来自 `ubsocket_tx_unified_poller_test`)。
+**现状覆盖**: .cpp 0.0%(`umq_data_rx_ops.cpp` 仍无任何测试触碰——`473c24e4`/`8284c103` 的 data_rx 测试测的是通用层 `core/ubsocket_data_rx.cpp`,不触及本文件);h 8 行可执行 87.5%(仅内联构造体,来自 `ubsocket_tx_unified_poller_test`)。
 
 ### 4.5 `umq_data_tx_ops.cpp` / `umq_data_tx_ops.h`
 
-**职责**: TX 数据通路。`PostSend` 把 brpc iov/buffer 转成 umq WR 链(seq/solicited/unsignaled 标记),`umq_post` 失败按 EAGAIN/ETIMEDOUT/EFLOWCTL/EMLINK/ENOBUFS 分流;`PollTx`/`DoUmqTxPoll` 回收 TX CQE;`FlushTx` 关闭排空;`AllocTxBuf` 分配。
+**职责**: TX 数据通路。`PostSend` 把 brpc iov/buffer 转成 umq WR 链(seq/solicited/unsignaled 标记),`umq_post` 失败按 EAGAIN/ETIMEDOUT/EFLOWCTL/EMLINK/ENOBUFS 分流;`PollTx`/`DoUmqTxPoll` 回收 TX CQE;`FlushTx` 关闭排空;`AllocTxBuf` 分配。(30dfed7f 重构后本文件整体位移 +14~21 行,并新增 `OwnerFd`/`IOBufSize` 访问器。)
 
-**关键函数**: `AllocTxBuf`(:31-45)、`PostSend`(:161-481)、`PollTx`(:483-522)、`GetAndAckEvent`(:536-566)、`PollUmqTx`(:568-583)、`PollUmqTxOnce`(:585-592)、`ForceDrainTx`(:594-600)、`QuickPollTx`(:602-609)、`WakeUpTx`(:611-619)、`Writable`(:621-641)、`DoUmqTxPoll`(:643-686)、`DpRearmTxInterrupt`(:688-707)、`HandleBadQBuf`(:723-767)、`FlushTx`(:769-860)、`DataToBlock`(:709-716)、`ProcessTracePacket`(:47-159)。
+**关键函数**: `OwnerFd`(:32-43,新增)、`AllocTxBuf`(:45-59)、`ProcessTracePacket`(:61-173)、`PostSend`(:175-499)、`PollTx`(:501-552)、`GetAndAckEvent`(:554-584)、`PollUmqTx`(:586-601)、`PollUmqTxOnce`(:603-610)、`ForceDrainTx`(:612-618)、`QuickPollTx`(:620-627)、`WakeUpTx`(:629-637)、`Writable`(:639-659)、`DoUmqTxPoll`(:661-704)、`DpRearmTxInterrupt`(:706-725)、`DataToBlock`(:727-737)、`IOBufSize`(:739-742,新增)、`HandleBadQBuf`(:744-788)、`FlushTx`(:790-885)。
 
-**UMQ API 依赖**: `umq_buf_alloc`(:34)、`umq_post`(:281)、`umq_poll`(经 `UmqTxHelper::PollUmqTx`,:660-661)、`umq_get_cq_event`(:541)、`umq_ack_interrupt`(:557)、`umq_rearm_interrupt`(:562/692)、`umq_data_to_head`(:711)、`umq_buf_free`。进程内依赖: `TxCqePoller`(MarkActive/NotifyInflight/NotifyPosted)、`UmqTpWaitQueue::Enqueue`(:360)、`PortCooldownManager::MarkPortInCooldown`(:681)、`LibcApi::shutdown`(:653/665)、`UmqTxHelper`(PollArgs/PollUmqTx,:660)。
+**UMQ API 依赖**: `umq_buf_alloc`(:48)、`umq_post`(:295)、`umq_poll`(经 `UmqTxHelper::PollUmqTx`,:679)、`umq_get_cq_event`(:559)、`umq_ack_interrupt`(:575)、`umq_rearm_interrupt`(:580/710)、`umq_data_to_head`(:729)、`umq_buf_free`。进程内依赖: `TxCqePoller`(MarkActive/NotifyInflight/NotifyPosted,:300/317/318/469/470/772)、`UmqTpWaitQueue::Enqueue`(:376)、`PortCooldownManager::MarkPortInCooldown`(:699)、`LibcApi::shutdown`(:671/683)、`UmqTxHelper`(PollArgs/PollUmqTx,:679)。
 
-**errno 处理**: `Convert(UmqOperation::WRITEV, ...)`(:308/467/700);`GetAndAckEvent` 用 WRITEV(:548)。TX 数据通路统一 WRITEV。
+**errno 处理**: `Convert(UmqOperation::WRITEV, ...)`(:324/485/718);`GetAndAckEvent` 用 WRITEV(:566)。TX 数据通路统一 WRITEV。
 
 **边界敏感判定点**(§边界清单新候选):
-- WR 分组: `++sge_idx >= TX_SGE_MAX(1) || moved_total_len >= io_buf_size(4064)` 切分 WR(:222);`moved_total_len == 0` 跳过空 WR(:227-231)。
-- solicited 阈值: `tx_queue_avail_num_ == 1 || i+1 == batch`(:246)、`unsolicited_wr_num_ > TX_REPORT_THRESHOLD(1) || unsolicited_bytes_ > TX_UNSOLICITED_BYTES_MAX(1MB)`(:249)。
-- unsignaled 批量: `++unsignaled_wr_num_ >= TX_REPORT_THRESHOLD(1)` → `complete_enable=1`(:263-268)。
-- `umq_post` 错误分流(:304-387): `bad_qbuf==nullptr` 分支(:463-478)、EAGAIN 全败/部分(:309-341,`SetNotWritableReadyIfUnchanged` CAS 语义)、ETIMEDOUT → EIO(:342-346)、`ret==-UMQ_ERR_EFLOWCTL*` → EIO(:347-350)、EMLINK → 入等待队列 + EAGAIN(:351-362)、ENOBUFS(:363-379)、其余 → EIO(:380-387)。
-- 全败恢复: `bad_qbuf == tx_buf_list` 时恢复 unsolicited/unsignaled 计数与 head/tail(:399-418)。
-- `PollTx` 的 `compare_exchange_strong(expect_epoll_event_num_, 0)` 循环(:502-503)。
-- `PollUmqTx` 循环条件 `(poll_total_cnt < TX_RETRIEVE_THRESHOLD(32) || poll_to_empty)`(:581)。
-- `DpRearmTxInterrupt` 成功路径不走 Convert: `ret==0` → 直接 `errno=EAGAIN; return -1`(:693-697,AGENTS.md 已知陷阱)。
-- `Writable`: RNR 反压 `IsRnrBlocked()`(:628)与 jetty `WAITING` 状态(:636)。
-- `DoUmqTxPoll`: `TryRnrBlockFatal()` 断链(:651-656);CLOS 拓扑下 status ∈ {LOC_LEN, LOC_ACCESS, ACK_TIMEOUT, FC_ERR, FC_ERR_FATAL} → 全部 port 冷却(:673-684)。
-- `FlushTx`: 超时熔断(:782)、PollerYield 周期(:798-805)、unsignaled 缓存 WR 释放(`cached_wr_cnt < left_wr_num` 循环,:810-854)、泄漏日志(:856-859)。
+- WR 分组: `++sge_idx >= TX_SGE_MAX(1) || moved_total_len >= io_buf_size(4064)` 切分 WR(:236);`moved_total_len == 0` 跳过空 WR(:241-245)。
+- solicited 阈值: `tx_queue_avail_num_ == 1 || i+1 == batch`(:260)、`unsolicited_wr_num_ > TX_REPORT_THRESHOLD(1) || unsolicited_bytes_ > TX_UNSOLICITED_BYTES_MAX(1MB)`(:263)。
+- unsignaled 批量: `++unsignaled_wr_num_ >= TX_REPORT_THRESHOLD(1)` → `complete_enable=1`(:277-281)。
+- `umq_post` 错误分流(:318-399): `bad_qbuf==nullptr` 分支(:481-499)、EAGAIN 全败/部分(:321-356,`SetNotWritableReadyIfUnchanged` CAS 语义,:341/375/391)、ETIMEDOUT → EIO(:358-361)、`ret==-UMQ_ERR_EFLOWCTL*` → EIO(:363-366)、EMLINK → 入等待队列 + EAGAIN(:367-378,`UmqTpWaitQueue::Enqueue` :376)、ENOBUFS(:379-395)、其余 → EIO(:396-399)。
+- 全败恢复: `bad_qbuf == tx_buf_list` 时恢复 unsolicited/unsignaled 计数与 head/tail(:414-432)。
+- `PollTx` 的 `compare_exchange_strong(expect_epoll_event_num_, 0)` 循环(:519-520)。
+- `PollUmqTx` 循环条件 `(poll_total_cnt < TX_RETRIEVE_THRESHOLD(32) || poll_to_empty)`(:599)。
+- `DpRearmTxInterrupt` 成功路径不走 Convert: `ret==0` → 直接 `errno=EAGAIN; return -1`(:710-716,AGENTS.md 已知陷阱)。
+- `Writable`: RNR 反压 `IsRnrBlocked()`(:646)与 jetty `WAITING` 状态(:654)。
+- `DoUmqTxPoll`: `TryRnrBlockFatal()` 断链(:669-674);CLOS 拓扑下 status ∈ {LOC_LEN, LOC_ACCESS, ACK_TIMEOUT, FC_ERR, FC_ERR_FATAL} → 全部 port 冷却(:691-702)。
+- `FlushTx`: 超时熔断(:803)、PollerYield 周期(:822)、unsignaled 缓存 WR 释放(`cached_wr_cnt < left_wr_num` 循环,:835-875)、泄漏日志(:878)。
 
-**现状覆盖**: .cpp 4.7% 行 / 2.0% 分支(LH=23,来自 `ubsocket_tx_unified_poller_test` 顺带执行);h 92.3% 行(内联构造体)。
+**现状覆盖**: .cpp 6.5% 行 / 22.7% 函数 / 2.5% 分支(LH=32,较上轮 4.7% 略升,来自 `ubsocket_tx_unified_poller_test` 顺带执行);h 92.3% 行(内联构造体)。
 
 ### 4.6 `umq_errno_converter.cpp` / `umq_errno_converter.h`(冻结)
 
@@ -202,7 +211,7 @@
 - `CountRXBufByClass`: `data_size + headroom_size` 与 block size 比较分类,超界归入最大 class(:391-404)。
 - 字符串解析回退: `TinyBlockSizeFromStr` 默认 1K(:445-459)、`SchedulePolicyFromStr` 默认 affinity_priority(:462-473)、`BlockTypeFromStr` 默认 4K(:437-443)。
 
-**现状覆盖**: .cpp 14.4% 行 / 43.8% 函数 / 5.3% 分支。已覆盖的是公共纯函数(GetIOBufSize*、GetRXBufCountsByClass、CountRXBufByClass、FloorMask,来自 `umq_setting_multi_level_test`);`AddRules`/`LoadEnv`/`VerifySetting`/`Init`(private)与字符串解析函数 0 覆盖。
+**现状覆盖**: .cpp 97.6% 行 / 100% 函数 / 82.6% 分支(来源: `umq_setting_test`,57 用例,commit `b43c9281`,协调页 done;209 可执行行,5 行未命中)。`AddRules`/`LoadEnv`/`VerifySetting`/`Init`(private,friend `UmqBackend`)与字符串解析函数均已覆盖,边界清单 5 条全过。**已达标**。旧的 `umq_setting_multi_level_test` 仅覆盖公共纯函数的历史已成过去式。
 
 ### 4.8 `umq_tp_wait_queue.cpp` / `umq_tp_wait_queue.h`
 
@@ -221,7 +230,7 @@
 - 元素类型三分支: `UMQ_SOCKET`/`UMQ_HANDLE`/other(:51-68/81-98,other 只打日志)。
 - 队列容量: `MPSCRingQueue` 容量 = `next_pow2(UBS_RX_DEPTH)`(h:84-92,`cap==0` 回退 `DEFAULT_CAPACITY=1024`,h:71)。
 
-**现状覆盖**: .cpp 0.0%;h 14 行 0.0%。
+**现状覆盖**: .cpp 97.0% 行 / 100% 函数 / 58.7% 分支(来源: `umq_tp_wait_queue_test`,19 用例,commit `0360a45c`,协调页 review);h 14 行 92.9% 行 / 50.0% 分支。**已达标**。
 
 ### 4.9 `umq_transport_pool.cpp` / `umq_transport_pool.h`
 
@@ -270,10 +279,10 @@
 
 | 来源 | 日期/时间 | 说明 |
 |------|----------|------|
-| A: `docs/ubsocket/UBSOCKET-COVERAGE-ANALYSIS.ch.md` | 快照日期 2026-08-24(文件 mtime 2026-08-25 11:11) | 唯一权威数字源,§5 逐文件 .cpp 表 + §6 零覆盖 .h 表 |
-| B: `src/ubsocket/build/coverage_filtered.info` 实测 | mtime 2026-08-25 10:33(同批 `coverage_summary.txt`/`coverage_detailed.txt`) | 本次读取的实测数据,与 A 的逐文件 .cpp 数字完全一致;全局数字略新(A: 行18.1%/函数34.5%/分支10.9% vs B: 行19.4%/函数36.0%/分支11.5%) |
+| A: `docs/ubsocket/UBSOCKET-COVERAGE-ANALYSIS.ch.md` | 快照日期 2026-08-26(文件 mtime 2026-08-26 12:38) | 唯一权威数字源,§5 逐文件 .cpp 表 + §6 零覆盖 .h 表 |
+| B: `src/ubsocket/build/coverage_filtered.info` 实测 | mtime 2026-08-26 12:24(同批 `coverage_summary.txt`/`coverage_detailed.txt`) | 本次读取的实测数据;全局指标与 A 完全一致(行 29.7%(4011/13496)、函数 47.1%(737/1564)、分支 23.0%(4298/18669)) |
 
-两来源逐文件数字一致,下文统一列出并注明"来源 A/B 一致";仅全局指标有差异。
+两来源逐文件与全局数字完全一致,下文统一列出并注明"来源 A/B 一致"。
 
 ### 5.2 目标范围逐文件覆盖率
 
@@ -281,56 +290,58 @@
 |------|-----|-------|------|----------------------|
 | `umq_errno_converter.cpp` | 82.2 | 88.2 | A/B 一致 | 达标(冻结,测试已存在) |
 | `umq_backend.cpp` | 0.0 | 0.0 | A/B 一致 | 未覆盖 |
-| `umq_buffer_receive_queue.cpp` | 0.0 | 0.0 | A/B 一致 | 未覆盖 |
-| `umq_conn_helper.cpp` | 0.0 | 0.0 | A/B 一致 | 未覆盖 |
+| `umq_buffer_receive_queue.cpp` | 92.8 | 71.0 | A/B 一致 | 达标(来源: `umq_buffer_receive_queue_test` e4f19f2c) |
+| `umq_conn_helper.cpp` | 100.0 | 54.4 | A/B 一致 | 达标(来源: `umq_conn_helper_test` ca65b79c) |
 | `umq_data_rx_ops.cpp` | 0.0 | 0.0 | A/B 一致 | 未覆盖 |
-| `umq_data_tx_ops.cpp` | 4.7 | 2.0 | A/B 一致 | 未达标 |
-| `umq_setting.cpp` | 14.4 | 5.3 | A/B 一致 | 未达标 |
-| `umq_tp_wait_queue.cpp` | 0.0 | 0.0 | A/B 一致 | 未覆盖 |
+| `umq_data_tx_ops.cpp` | 6.5 | 2.5 | A/B 一致 | 未达标 |
+| `umq_setting.cpp` | 97.6 | 82.6 | A/B 一致 | 达标(来源: `umq_setting_test` b43c9281) |
+| `umq_tp_wait_queue.cpp` | 97.0 | 58.7 | A/B 一致 | 达标(来源: `umq_tp_wait_queue_test` 0360a45c) |
 | `umq_transport_pool.cpp` | 0.0 | 0.0 | A/B 一致 | 未覆盖 |
 | `umq_tx_helper.cpp` | 5.4 | 3.7 | A/B 一致 | 未达标 |
 | `umq_backend.h` | 84.9 | 75.0 | 仅 B(header 非零覆盖在 A 中需查 index.html) | 达标(来源: zcopy 测试) |
-| `umq_bounded_seq.h` | 85.7 | 58.3 | 仅 B | 达标(来源: bitset_lock_seq 测试) |
+| `umq_bounded_seq.h` | 95.9 | 79.2 | 仅 B | 达标(来源: bitset_lock_seq 测试 + buffer_receive_queue 测试) |
 | `umq_buf_converter.h` | 0.0 | 0.0 | A/B 一致(A §6 登记 30 行) | 未覆盖 |
-| `umq_buffer_receive_queue.h` | 0.0 | 0.0 | A/B 一致(A §6 登记 4 行) | 未覆盖 |
+| `umq_buffer_receive_queue.h` | 100.0 | —(4 行,无分支) | 仅 B | 达标 |
 | `umq_data_rx_ops.h` | 87.5 | 50.0 | 仅 B | 达标(仅内联构造体) |
 | `umq_data_tx_ops.h` | 92.3 | 50.0 | 仅 B | 达标(仅内联构造体) |
 | `umq_eid_table.h` | 0.0 | 0.0 | A/B 一致(A §6 登记 98 行) | 未覆盖 |
-| `umq_epoll_ops.h` | — | — | 无可执行行记录 | 死代码(见 §6.9) |
+| `umq_epoll_ops.h` | — | — | 无可执行行记录 | 死代码(见 §6.3) |
 | `umq_errno_converter.h` | 91.7 | 90.0 | 仅 B | 达标(冻结) |
-| `umq_intrusive_buf_queue.h` | 0.0 | 0.0 | A/B 一致(A §6 登记 47 行) | 未覆盖 |
+| `umq_intrusive_buf_queue.h` | 100.0 | 93.8 | 仅 B | 达标(来源: buffer_receive_queue 测试,含 2 个直接用例) |
 | `umq_qbuf_list.h` | — | — | 纯宏,无 LF 记录 | 无需 UT |
 | `umq_setting.h` | — | — | 无 LF 记录(纯声明+constexpr) | — |
-| `umq_tp_wait_queue.h` | 0.0 | 0.0 | A/B 一致(A §6 登记 14 行) | 未覆盖 |
+| `umq_tp_wait_queue.h` | 92.9 | 50.0 | 仅 B | 达标 |
 | `umq_transport_pool.h` | 0.0 | 0.0 | A/B 一致(A §6 登记 7 行) | 未覆盖 |
 | `umq_tx_helper.h` | 80.0 | 50.0 | 仅 B | 达标(仅模板与 DataToBlock) |
+| `umq_data_plane.h` | — | — | 无 LF 记录(见 §1 行 G) | 随 `umq_socket.cpp`(目标范围外) |
 
-**结论**: 目标范围内真正需要补 UT 的 .cpp 有 9 个(除冻结且达标的 `umq_errno_converter.cpp` 外,6 个零覆盖 + 3 个低覆盖);需要补的纯头文件 3 个(`umq_buf_converter.h`/`umq_eid_table.h`/`umq_intrusive_buf_queue.h`,另 `umq_tp_wait_queue.h`/`umq_transport_pool.h`/`umq_buffer_receive_queue.h` 随 .cpp 覆盖顺带覆盖)。
+**结论**: 目标范围内 10 个 .cpp 中 4 个本轮已达标(`umq_buffer_receive_queue.cpp`/`umq_conn_helper.cpp`/`umq_setting.cpp`/`umq_tp_wait_queue.cpp`)+ 冻结且达标的 `umq_errno_converter.cpp`;剩余待补 5 个(3 个零覆盖: `umq_backend.cpp`/`umq_data_rx_ops.cpp`/`umq_transport_pool.cpp`;2 个低覆盖: `umq_data_tx_ops.cpp` 6.5%/`umq_tx_helper.cpp` 5.4%)。需要补的纯头文件 2 个(`umq_buf_converter.h`/`umq_eid_table.h`;`umq_transport_pool.h` 随 .cpp 覆盖顺带;`umq_buffer_receive_queue.h`/`umq_tp_wait_queue.h`/`umq_intrusive_buf_queue.h` 已随各自 .cpp 测试覆盖)。
 
 ## 6. 补 UT 优先级建议
 
 ### 6.1 优先级排序(建议认领顺序)
 
-| 优先级 | 文件 | 理由 | 主要 mock 点 | 已登记的边界清单(ut-gen §边界清单) |
-|--------|------|------|-------------|-----------------------------------|
-| P0 | `umq_buffer_receive_queue.cpp` | 208 可执行行全零;外部依赖最少(仅 `umq_buf_free` + clock_gettime);纯逻辑(seq/熔断/队列满)是边界用例富矿 | `::umq_buf_free` | 新候选: 2 的幂深度、O3 容量截断、队列满/空、熔断 gap/超时 |
-| P0 | `umq_intrusive_buf_queue.h` | 47 行全零;无任何外部依赖;SPSC 入队/批量出队/容量上限纯逻辑 | 无(构造 `umq_buf_t` 堆栈对象,`qbuf_ext` 指向 `umq_buf_pro_t` 即可) | 新候选: `enq-deq >= capacity_` 返回 false |
-| P1 | `umq_setting.cpp` | 14.4%→目标;env 解析/校验/字符串解析的边界(区间、幂次、对齐)已登记;现有测试只覆盖公共纯函数 | `GlobalSetting::GetEnvAndValidate`(可 mockcpp)、`Validator`(单例,可直接用) | 新候选: AddRules 区间、middle block 8K..1M/4K 对齐/2 的幂、GetIOBufSizeByClass 越界回退 |
-| P1 | `umq_conn_helper.cpp` | 159 行全零;`GetTpInfo`/`GetTargetChipId`/`NewBaseUmqCreateOptions` 纯逻辑先覆盖,`PrefillRx`/`GetRouteList`/`RegisterSharedJfrForRead` 需 UMQ mock | `::umq_dev_info_get`/`::umq_post`/`::umq_cfg_get`/`::umq_get_route_list`/`::umq_interrupt_fd_get`、`EpollRunnerBase`(mockcpp 类方法) | 新候选: `left_post_rx_num==0`、`UMQ_POST_BATCH_MAX` 批量、`GetTargetChipId` 越界、trans_mode_str 索引 |
-| P1 | `umq_tp_wait_queue.cpp` | 66 行全零;逻辑短;依赖 `UmqSocket` 方法(mockcpp 可 mock)与 `UmqTxHelper::PollUmqTxForFcReturn` | `UmqSocket::TryAcquireForWaiting/ResetToIdle/RxQueueEmpty/NotifyReadable/NotifyWritable`、`::umq_poll`(经 FC-return) | 新候选: `wakeUpNum > UMQ_TP_POOL_SIZE → 0`、invalid handle |
-| P2 | `umq_tx_helper.cpp` | 314 行 5.4%;CQE 分发的分支面极大(status switch、RNR、probe、bigdata),但单个函数可独立测 | `::umq_poll`/`::umq_buf_free`/`::umq_data_to_head`、`UbsBigdata::HandleTxCompletion`、`ArraySet<Socket>` | 新候选: `UMQ_BUF_RNR_RETRY_CNT_EXC_ERR`+`UBS_RNR_BACKPRESSURE_ENABLED` 分支、status 大 switch |
-| P2 | `umq_data_rx_ops.cpp` | 286 行全零;`PollRx` 状态机 + `UmqPollAndRefillRx` 窗口维护边界多 | `::umq_poll`/`::umq_post`/`::umq_get_cq_event`/`::umq_ack_interrupt`/`::umq_rearm_interrupt`、`UmqSocket`/`ProbeManager`(单例需注意清理)、`LibcApi::shutdown` | 新候选: refill 阈值 32、`GET_PER_ACK=32`、`rx_queue_avail_num_==0 && poll_num==0` |
-| P2 | `umq_data_tx_ops.cpp` | 491 行 4.7%;`PostSend` 的 umq_post 错误分流(EAGAIN/ETIMEDOUT/EMLINK/ENOBUFS/EFLOWCTL)是核心边界 | `::umq_post`/`::umq_buf_alloc`/`::umq_get_cq_event`、`TxCqePoller`(单例)、`UmqTpWaitQueue`、`UmqTxHelper::PollUmqTx` | 新候选: solicited/unsignaled 阈值、`TX_SGE_MAX`/`io_buf_size` 切分、`bad_qbuf==tx_buf_list` 全败恢复 |
-| P2 | `umq_transport_pool.cpp` | 229 行全零;依赖最重(epoll runner + timerfd + UMQ pool API),放最后 | `::umq_transport_pool_resource_*`、`::umq_interrupt_fd_get`、`timerfd_create`/`timerfd_settime`、`LibcApi::close`、`EpollRunnerBase` | 新候选: `tp_idx==UINT32_MAX`、`rr_num_ %= size` 轮转、port 去重 |
-| P3 | `umq_backend.cpp` | 349 行全零;静态初始化流,全局副作用大(UMQ_INITED、LINK_SELECTION_POLICY、sysfs 读取),建议最后攻坚或拆纯函数测 | `::umq_init`/`::umq_dev_add`/`::umq_dev_info_list_get`/`::umq_create` 等全链路 + `SocketConnHelper::GetCurrentProcessSocketId`/`GetSocketIdsViaNumaSysfs` | 新候选: 设备名长度 64 上限、`devCount<=0`、sprintf 截断 |
+| 优先级 | 文件 | 现状与理由 | 主要 mock 点 | 已登记的边界清单(ut-gen §边界清单) |
+|--------|------|-----------|-------------|-----------------------------------|
+| 已完成 | `umq_buffer_receive_queue.cpp` | 92.8%/71.0% 达标;`umq_buffer_receive_queue_test`(50 用例,e4f19f2c);协调页 done | — | 已登记(2 的幂深度、O3 截断、队列满/熔断) |
+| 已完成 | `umq_intrusive_buf_queue.h` | 100%/93.8% 达标;随 buffer_receive_queue 测试覆盖(含 2 个直接用例) | — | — |
+| 已完成 | `umq_setting.cpp` | 97.6%/82.6% 达标;`umq_setting_test`(57 用例,b43c9281);协调页 done | — | 已登记(AddRules 区间、8K..1M/4K 对齐、越界回退,5 条全过) |
+| 已完成 | `umq_conn_helper.cpp` | 100%/54.4% 达标;`umq_conn_helper_test`(34 用例,ca65b79c);协调页 done | — | 已登记(7 条全过) |
+| 已完成 | `umq_tp_wait_queue.cpp` | 97.0%/58.7% 达标;`umq_tp_wait_queue_test`(19 用例,0360a45c);协调页 review | — | 已登记(5 条全过) |
+| P2 | `umq_tx_helper.cpp` | 314 行 5.4%;CQE 分发的分支面极大(status switch、RNR、probe、bigdata),但单个函数可独立测;协调页 unclaimed | `::umq_poll`/`::umq_buf_free`/`::umq_data_to_head`、`UbsBigdata::HandleTxCompletion`、`ArraySet<Socket>` | 新候选: `UMQ_BUF_RNR_RETRY_CNT_EXC_ERR`+`UBS_RNR_BACKPRESSURE_ENABLED` 分支、status 大 switch |
+| P2 | `umq_data_rx_ops.cpp` | 286 行全零;`PollRx` 状态机 + `UmqPollAndRefillRx` 窗口维护边界多;协调页 unclaimed | `::umq_poll`/`::umq_post`/`::umq_get_cq_event`/`::umq_ack_interrupt`/`::umq_rearm_interrupt`、`UmqSocket`/`ProbeManager`(单例需注意清理)、`LibcApi::shutdown` | 新候选: refill 阈值 32、`GET_PER_ACK=32`、`rx_queue_avail_num_==0 && poll_num==0` |
+| P2 | `umq_data_tx_ops.cpp` | 491 行 6.5%(LH=32,顺带覆盖);`PostSend` 的 umq_post 错误分流(EAGAIN/ETIMEDOUT/EMLINK/ENOBUFS/EFLOWCTL)是核心边界;协调页 unclaimed | `::umq_post`/`::umq_buf_alloc`/`::umq_get_cq_event`、`TxCqePoller`(单例)、`UmqTpWaitQueue`、`UmqTxHelper::PollUmqTx` | 新候选: solicited/unsignaled 阈值、`TX_SGE_MAX`/`io_buf_size` 切分、`bad_qbuf==tx_buf_list` 全败恢复 |
+| P2 | `umq_transport_pool.cpp` | 229 行全零;依赖最重(epoll runner + timerfd + UMQ pool API),放最后;协调页 unclaimed | `::umq_transport_pool_resource_*`、`::umq_interrupt_fd_get`、`timerfd_create`/`timerfd_settime`、`LibcApi::close`、`EpollRunnerBase` | 新候选: `tp_idx==UINT32_MAX`、`rr_num_ %= size` 轮转、port 去重 |
+| P3 | `umq_backend.cpp` | 349 行全零;静态初始化流,全局副作用大(UMQ_INITED、LINK_SELECTION_POLICY、sysfs 读取),建议最后攻坚或拆纯函数测;**blocked**(协调页标注: 先拆纯函数设计决策再认领) | `::umq_init`/`::umq_dev_add`/`::umq_dev_info_list_get`/`::umq_create` 等全链路 + `SocketConnHelper::GetCurrentProcessSocketId`/`GetSocketIdsViaNumaSysfs` | 新候选: 设备名长度 64 上限、`devCount<=0`、sprintf 截断 |
 | 冻结 | `umq_errno_converter.*` | 已达标,测试已存在,不动 | — | 已登记(3 条) |
 
 ### 6.2 头文件补测说明
 
 - `umq_buf_converter.h`(30 行,零覆盖): `UmqIovConverter::MemCopy` 的 iov 边界(iov 耗尽、零长度 iov 跳过、`iov_offset_+len >= iov_len` 跨段)与 `UmqBufferConverter::MemCopy` 的长度截断(`m_offset+len >= m_size`)都是现成边界用例。注意通用层 `ubsocket_buf_converter_test` 测的是基类,不含这两个子类。
 - `umq_eid_table.h`(98 行,零覆盖): `UmqEidTable`/`EidRegistry`/`RouteListRegistry` 是 `LeakySingleton` + `LockRegistry`,测试需注意 `EidRegistry` 是 LeakySingleton → 用例间用 `UnregisterEid()` 清理(AGENTS.md 已知陷阱)。
-- `umq_intrusive_buf_queue.h` 见 P0。
-- `umq_qbuf_list.h` 纯宏无需 UT;`umq_epoll_ops.h` 是死代码(见 §6.9),**不列入补测范围**。
+- `umq_intrusive_buf_queue.h`(47 行)已达标(100%/93.8%,随 `umq_buffer_receive_queue_test` 覆盖,含 2 个直接用例),不再产生任务。
+- `umq_tp_wait_queue.h`(14 行,92.9%)/`umq_buffer_receive_queue.h`(4 行,100%)已随各自 .cpp 测试覆盖;`umq_transport_pool.h`(7 行,零覆盖)随 `umq_transport_pool.cpp` 任务顺带。
+- `umq_qbuf_list.h` 纯宏无需 UT;`umq_epoll_ops.h` 是死代码(见 §6.3),**不列入补测范围**。
 
 ### 6.3 其他要点
 
