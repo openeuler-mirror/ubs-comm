@@ -11,9 +11,334 @@
 #include "ubsocket_socket_helper.h"
 
 #include "core/ubsocket_event_epoll.h"
+#include <sys/epoll.h>
+#include <sys/eventfd.h>
+#include <algorithm>
+#include <atomic>
+#include <map>
+#include <mutex>
+#include <vector>
+#include "common/ubsocket_lock.h"
 
 namespace ock {
 namespace ubs {
+
+/* ============================================================================
+ * issue #15 治本：握手期事件等待器（HandshakeWaitPoller）
+ *
+ * 背景：握手期 fd 未注册任何 epoll，原实现（下方 LegacyPollWait 保留为回退）
+ * 用 PollerYield + poll(fd, ≤10ms 切片) 自旋——poll 把 brpc worker *pthread*
+ * 钉住最长 10ms；EventDispatcher epoll_wait(-1) 占住 worker 的场景下，被
+ * yield 的握手 bthread 可能饿死（本 issue 的 8 连接超时）；每条消息每腿还要
+ * 付一次调度往返 + 切片量化的时延税（issue #11 的"薄摊膨胀"）。
+ *
+ * 机制（按可用性自动降级，三档）：
+ *  1) 外部 sem（LockRegistry::ExternalSemOpsRegistered，如 brpc 注册的
+ *     bthread 信号量）：waiter 直接 sem.wait 被正确 park，poller 事件/超时
+ *     到达 post 唤醒——最优路径；
+ *  2) 外部 lock（现网 brpc 已注册 bthread::Mutex）：闸门交接——waiter 入队
+ *     并 yield 等 poller 把闸门锁上（arm，一个 poller 循环内完成，eventfd
+ *     催促），随后 waiter 加锁即 park 在 butex 上；poller 事件/超时开闸。
+ *     bthread::Mutex 的 unlock 从 poller pthread 调用仅做唤醒，不阻塞；
+ *  3) 都不可用（纯工具/UT 环境）：LegacyPollWait 原样回退。
+ *
+ * 并发契约：
+ *  - poller 单线程处理事件与超时；对每个 waiter 恰好动作一次
+ *    （done CAS 兜底）；动作序 = 写结果 → 唤醒；唤醒后 poller 不再触碰 waiter。
+ *  - waiter 被唤醒后自行清理：先在 timers 表中摘除自己（防过期扫描摸到已释放
+ *    栈对象），再 epoll DEL（超时路径 poller 已 DEL，重复 DEL 的 ENOENT 无害），
+ *    最后销毁同步原语。
+ * ========================================================================== */
+namespace {
+
+class HandshakeWaitPoller {
+public:
+    enum class Mech { NONE, EXT_SEM, GATE };
+
+    static HandshakeWaitPoller *Instance()
+    {
+        static std::atomic<HandshakeWaitPoller *> inst{nullptr};
+        HandshakeWaitPoller *p = inst.load(std::memory_order_acquire);
+        if (p != nullptr) {
+            return p;
+        }
+        auto *cand = new (std::nothrow) HandshakeWaitPoller();
+        if (cand == nullptr || !cand->Init()) {
+            delete cand;
+            /* 初始化失败：缓存一个哨兵，避免每次重试。nullptr = 回退 legacy */
+            return nullptr;
+        }
+        if (!inst.compare_exchange_strong(p, cand, std::memory_order_release, std::memory_order_acquire)) {
+            cand->Shutdown();
+            delete cand;
+            return p;
+        }
+        return cand;
+    }
+
+    Mech PickMech() const
+    {
+        if (LockRegistry::ExternalSemOpsRegistered()) {
+            return Mech::EXT_SEM;
+        }
+        if (LockRegistry::ExternalLockOpsRegistered()) {
+            return Mech::GATE;
+        }
+        return Mech::NONE;
+    }
+
+    /* 等待 fd 就绪（events: EPOLLIN/EPOLLOUT）或超时。
+     * 返回 true = 已被唤醒（就绪或超时，调用方重试 IO 并自查全局超时）；
+     * false = 本等待器不可用，调用方走 legacy 回退。 */
+    bool Wait(int fd, uint32_t events, uint32_t timeout_ms)
+    {
+        const Mech mech = PickMech();
+        if (mech == Mech::NONE) {
+            return false;
+        }
+
+        Waiter w;
+        w.mech = mech;
+        if (mech == Mech::EXT_SEM) {
+            w.sem = LockRegistry::SEM_OPS.create();
+            if (w.sem == nullptr || LockRegistry::SEM_OPS.init(w.sem, 0, 0) != 0) {
+                if (w.sem != nullptr) {
+                    LockRegistry::SEM_OPS.destroy(w.sem);
+                }
+                return false;
+            }
+        } else {
+            w.gate = LockRegistry::LOCK_OPS.create(LT_EXCLUSIVE);
+            if (w.gate == nullptr) {
+                return false;
+            }
+        }
+
+        struct epoll_event ev;
+        memset(&ev, 0, sizeof(ev));
+        ev.events = events | EPOLLONESHOT | EPOLLERR | EPOLLHUP | EPOLLRDHUP;
+        ev.data.ptr = &w;
+        if (epoll_ctl(epfd_, EPOLL_CTL_ADD, fd, &ev) != 0) {
+            DestroyPrimitives(w);
+            return false;
+        }
+
+        const uint64_t deadline = SocketConnHelper::GetTimeMs() + timeout_ms;
+        w.fd = fd;
+        {
+            std::lock_guard<std::mutex> lk(mtx_);
+            timers_.emplace(deadline, &w);
+            if (mech == Mech::GATE) {
+                arm_queue_.push_back(&w);
+            }
+        }
+        Nudge();
+
+        if (mech == Mech::EXT_SEM) {
+            LockRegistry::SEM_OPS.wait(w.sem); /* bthread 感知 sem：正确 park */
+        } else {
+            /* 等 poller 把闸门锁上（一个循环内，eventfd 已催促）；
+             * 短自旋 + yield，随后加锁即 park 到事件/超时开闸 */
+            while (!w.armed.load(std::memory_order_acquire)) {
+                if (w.done.load(std::memory_order_acquire)) {
+                    break; /* 极短等待即完成（poller 抢先跑完了事件） */
+                }
+                PollerYield();
+            }
+            if (!w.done.load(std::memory_order_acquire)) {
+                LockRegistry::LOCK_OPS.lock(w.gate); /* park until 开闸 */
+                LockRegistry::LOCK_OPS.unlock(w.gate);
+            }
+        }
+
+        /* 醒来自清理（并发契约见文件头注释）：timers 与 arm_queue 都要摘，
+         * 否则"事件先于 arm 到达"时 poller 的 arm 阶段会摸到已释放的栈对象 */
+        {
+            std::lock_guard<std::mutex> lk(mtx_);
+            for (auto it = timers_.begin(); it != timers_.end(); ++it) {
+                if (it->second == &w) {
+                    timers_.erase(it);
+                    break;
+                }
+            }
+            arm_queue_.erase(std::remove(arm_queue_.begin(), arm_queue_.end(), &w), arm_queue_.end());
+        }
+        epoll_ctl(epfd_, EPOLL_CTL_DEL, fd, nullptr); /* 超时路径已 DEL，ENOENT 无害 */
+        DestroyPrimitives(w);
+        return true;
+    }
+
+private:
+    struct Waiter {
+        Mech mech = Mech::NONE;
+        u_semaphore_t *sem = nullptr;
+        u_mutex_t *gate = nullptr;
+        int fd = -1;
+        std::atomic<bool> armed{false};
+        std::atomic<bool> done{false};
+    };
+
+    static void DestroyPrimitives(Waiter &w)
+    {
+        if (w.sem != nullptr) {
+            LockRegistry::SEM_OPS.destroy(w.sem);
+            w.sem = nullptr;
+        }
+        if (w.gate != nullptr) {
+            LockRegistry::LOCK_OPS.destroy(w.gate);
+            w.gate = nullptr;
+        }
+    }
+
+    bool Init()
+    {
+        epfd_ = epoll_create1(EPOLL_CLOEXEC);
+        if (epfd_ < 0) {
+            return false;
+        }
+        evfd_ = eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK);
+        if (evfd_ < 0) {
+            close(epfd_);
+            return false;
+        }
+        struct epoll_event ev;
+        memset(&ev, 0, sizeof(ev));
+        ev.events = EPOLLIN;
+        ev.data.ptr = nullptr; /* nullptr = nudge 标记 */
+        if (epoll_ctl(epfd_, EPOLL_CTL_ADD, evfd_, &ev) != 0 ||
+            pthread_create(&thr_, nullptr, &HandshakeWaitPoller::ThreadMain, this) != 0) {
+            close(evfd_);
+            close(epfd_);
+            return false;
+        }
+        pthread_setname_np(thr_, "ubs_hs_poller");
+        return true;
+    }
+
+    /* 仅 Instance() CAS 败者调用：其 Init 已启动线程，必须停线程再释放 */
+    void Shutdown()
+    {
+        stop_.store(true, std::memory_order_release);
+        Nudge();
+        pthread_join(thr_, nullptr);
+        close(evfd_);
+        close(epfd_);
+    }
+
+    void Nudge()
+    {
+        uint64_t one = 1;
+        ssize_t wr = write(evfd_, &one, sizeof(one));
+        (void)wr;
+    }
+
+    /* 唤醒一个 waiter：写结果序 → armed 之后仅 poller 开闸/post 一次 */
+    void WakeOne(Waiter *w)
+    {
+        if (w->done.exchange(true, std::memory_order_acq_rel)) {
+            return;
+        }
+        if (w->mech == Mech::EXT_SEM) {
+            LockRegistry::SEM_OPS.post(w->sem);
+        } else {
+            /* GATE：若已 arm，开闸；若尚未 arm（事件先到），done 已置位，
+             * waiter 的 arm 自旋会看到 done 直接返回，无需开闸 */
+            if (w->armed.load(std::memory_order_acquire)) {
+                LockRegistry::LOCK_OPS.unlock(w->gate);
+            }
+        }
+    }
+
+    static void *ThreadMain(void *arg)
+    {
+        static_cast<HandshakeWaitPoller *>(arg)->Loop();
+        return nullptr;
+    }
+
+    void Loop()
+    {
+        constexpr int MAX_EVENTS = 64;
+        struct epoll_event evs[MAX_EVENTS];
+        for (;;) {
+            int timeout = -1;
+            {
+                std::lock_guard<std::mutex> lk(mtx_);
+                /* 先处理 GATE arm 队列：poller 持闸（锁上），waiter 随后加锁被 park */
+                for (Waiter *w : arm_queue_) {
+                    if (!w->done.load(std::memory_order_acquire)) {
+                        LockRegistry::LOCK_OPS.lock(w->gate); /* bthread::Mutex 无竞争加锁，瞬时 */
+                        w->armed.store(true, std::memory_order_release);
+                    } else {
+                        w->armed.store(true, std::memory_order_release);
+                    }
+                }
+                arm_queue_.clear();
+                if (!timers_.empty()) {
+                    const uint64_t now = SocketConnHelper::GetTimeMs();
+                    const uint64_t next = timers_.begin()->first;
+                    timeout = next <= now ? 0 : static_cast<int>(std::min<uint64_t>(next - now, 60000));
+                }
+            }
+            int n = epoll_wait(epfd_, evs, MAX_EVENTS, timeout);
+            if (stop_.load(std::memory_order_acquire)) {
+                return;
+            }
+            if (n < 0) {
+                if (errno == EINTR) {
+                    continue;
+                }
+                UBS_VLOG_ERR("hs poller epoll_wait failed, errno: %d\n", errno);
+                usleep(1000);
+                continue;
+            }
+            for (int i = 0; i < n; ++i) {
+                if (evs[i].data.ptr == nullptr) { /* nudge */
+                    uint64_t drain;
+                    while (read(evfd_, &drain, sizeof(drain)) > 0) {
+                    }
+                    continue;
+                }
+                WakeOne(static_cast<Waiter *>(evs[i].data.ptr));
+            }
+            /* 过期扫描：仅摘除并唤醒仍在表内的（醒来的 waiter 已自摘） */
+            std::vector<Waiter *> expired;
+            {
+                std::lock_guard<std::mutex> lk(mtx_);
+                const uint64_t now = SocketConnHelper::GetTimeMs();
+                while (!timers_.empty() && timers_.begin()->first <= now) {
+                    Waiter *w = timers_.begin()->second;
+                    timers_.erase(timers_.begin());
+                    epoll_ctl(epfd_, EPOLL_CTL_DEL, w->fd, nullptr);
+                    expired.push_back(w);
+                }
+            }
+            for (Waiter *w : expired) {
+                WakeOne(w);
+            }
+        }
+    }
+
+    int epfd_ = -1;
+    int evfd_ = -1;
+    std::atomic<bool> stop_{false};
+    pthread_t thr_{};
+    std::mutex mtx_;
+    std::multimap<uint64_t, Waiter *> timers_;
+    std::vector<Waiter *> arm_queue_;
+};
+
+/* 事件化等待入口：true = 已等待（就绪或超时），false = 回退 legacy */
+bool EventWait(int fd, uint32_t epoll_events, uint32_t timeout_ms)
+{
+    HandshakeWaitPoller *poller = HandshakeWaitPoller::Instance();
+    if (poller == nullptr) {
+        return false;
+    }
+    return poller->Wait(fd, epoll_events, timeout_ms);
+}
+
+} // namespace
+
 bool SocketConnHelper::IsUbsConnection(const int &fd)
 {
     if (GlobalSetting::UBS_HAND_SHAKE_MODE == UBHandshakeMode::TFO) {
@@ -120,17 +445,18 @@ ssize_t SocketConnHelper::SendSocketData(int fd, const void *buf, size_t size, u
                 return sent;
             }
 
-            // 先尝试 yield, 不再占着 brpc worker 不放
-            PollerYield();
+            /* issue #15 治本：同 RecvSocketData——事件化等待优先，回退旧路径 */
+            if (EventWait(fd, EPOLLOUT, static_cast<uint32_t>(timeout_ms - elapsed_ms))) {
+                continue;
+            }
 
-            // 当再次调度到时，大概率可写了
+            // 回退：先尝试 yield, 不再占着 brpc worker 不放
+            PollerYield();
             uint32_t remaining_ms = std::min(timeout_ms - elapsed_ms, static_cast<uint64_t>(SEND_RECV_POLL_SLICE_MS));
             int poll_ret = poll(&pfd, 1, remaining_ms);
             if (poll_ret > 0) {
                 continue;
             }
-
-            // 在限定时间内仍旧不可写，再次尝试 yield 出去，不占着 brpc worker.
             if (poll_ret == 0) {
                 PollerYield();
             } else if (errno == EINTR) {
@@ -187,17 +513,22 @@ ssize_t SocketConnHelper::RecvSocketData(int fd, const void *buf, size_t size, u
                 return received;
             }
 
-            // 先尝试 yield，不再占着 brpc worker 不放
-            PollerYield();
+            /* issue #15 治本：优先事件化等待——fd 注册进专职握手 poller，
+             * 调用方（bthread）被正确 park，brpc worker 不再被 poll 切片
+             * 钉住，也不再依赖 yield 自旋推进（饿死场景消失）。唤醒即重试
+             * recv；全局超时由循环头 elapsed 判定。等待器不可用（外部
+             * lock/sem ops 均未注册的工具/UT 环境）回退旧路径。 */
+            if (EventWait(fd, EPOLLIN, static_cast<uint32_t>(timeout_ms - elapsed_ms))) {
+                continue;
+            }
 
-            // 当再次调度到时，大概率可读了
+            // 回退：先尝试 yield，不再占着 brpc worker 不放
+            PollerYield();
             uint32_t remaining_ms = std::min(timeout_ms - elapsed_ms, static_cast<uint64_t>(SEND_RECV_POLL_SLICE_MS));
             int poll_ret = poll(&pfd, 1, remaining_ms);
             if (poll_ret > 0) {
                 continue;
             }
-
-            // 在限定时间内仍旧无数据可读，再次尝试 yield 出去，不占着 brpc worker.
             if (poll_ret == 0) {
                 PollerYield();
             } else if (errno == EINTR) {
