@@ -418,11 +418,42 @@ public:
         if (e == nullptr) {
             return nullptr;
         }
-        if (e->owner != nullptr) {
+        if (e->owner == this) {
+            /* 本 socket 重协商：销毁自己的旧条目后原地重建（原语义） */
             e->~DataPlaneEntry();
+        } else if (e->owner != nullptr) {
+            /* 槽位仍归另一个 socket 所有 —— 该 socket 尚未走到 ~UmqSocket
+             * （DestroyEntry 会把 owner 清零），即它仍然活着并在使用这个条目：
+             * 它的 DataTx/DataRx 壳指向此处，共享 JFR runner 也可能正在向它派发。
+             * 此时销毁+重建等于把别人的 TxStatCounters 释放掉、并让它的壳悬空，
+             * 现场表现为 free() 处 glibc abort（SIGABRT）或随后 SIGSEGV。
+             * 该窗口来自 fd 复用：旧 socket 的 fd 已关闭并被内核复用给新 accept，
+             * 而旧 socket 对象仍被引用（brpc 侧未放手 / 未走 reaper 的关闭路径）。
+             * 安全出口是拒绝而非破坏：返回 nullptr，Generate 侧按
+             * UBS_MALLOC_FAILED 处理（本条链建链失败，对端可重试），
+             * 与析构侧 "仅当 owner == this 才销毁" 的保护对称。 */
+            UBS_VLOG_ERR("data-plane slot for fd %d still owned by another socket (%p != %p); "
+                         "refusing to reinit (fd reuse window)\n",
+                         raw_socket_, static_cast<void *>(e->owner), static_cast<void *>(this));
+            return nullptr;
         }
         new (e) DataPlaneEntry(raw_socket_, umq_handle_, this);
         return &e->tx;
+    }
+
+    /* 建链失败路径的急切清槽：socket 的最后一个引用可能进入 ArraySet 的延迟释放
+     * 队列（OverrideItem → EnqueueDeferred），~UmqSocket 要等 reaper 的
+     * DrainDeferredRelease 才执行；而 fd 在那之前就被关闭并可能被内核复用，于是
+     * 新 socket 会在同一槽位上撞见"仍归旧 socket"的条目——这正是 fork#24 那批
+     * core 的窗口来源。在制造该窗口的路径上主动清槽，窗口就不存在。
+     * 安全性：拆除路径（UnbindAndFlushRemoteUmq / DestroyLocalUmq）只用
+     * umq_handle_ 与 SocketExt，不依赖本条目；空 ops 已有判空保护。 */
+    void ReleaseDataPlane() noexcept override
+    {
+        DataPlaneEntry *e = DataPlaneTable::Instance().Peek(raw_socket_);
+        if (e != nullptr && e->owner == this) {
+            DataPlaneTable::DestroyEntry(e);
+        }
     }
 
     UmqRxOps *ReinitRxOps()

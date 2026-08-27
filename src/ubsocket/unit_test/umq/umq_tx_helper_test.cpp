@@ -187,6 +187,31 @@ protected:
     umq_buf_pro_t m_pro;
 };
 
+/* ==================== 数据面条目归属保护（fork#24 现场 core 回归） ==================== */
+
+/* 背景：fd 复用窗口下，新 socket 会在同一 fd 的槽位上调 ReinitTxOps，而旧
+ * socket 可能仍活着并持有该条目（其 DataTx/DataRx 壳指向此处）。原实现只判
+ * `owner != nullptr` 就地析构+重建，等于释放了旧 socket 的 TxStatCounters 并
+ * 让它的壳悬空——现场表现为 free() 处 glibc abort，或随后 SIGSEGV。
+ * 修复后：槽位归属他人时拒绝重建（返回 nullptr，上层按资源不足处理）。 */
+TEST_F(UmqTxHelperTest, ReinitTxOps_SlotOwnedByOtherSocket_RefusesInsteadOfDestroying)
+{
+    UmqSocketPtr first = MakeRef<UmqSocket>(TEST_FD);
+    ASSERT_NE(first->ReinitTxOps(), nullptr);
+    auto *entry = DataPlaneTable::Instance().SlotFor(TEST_FD);
+    ASSERT_NE(entry, nullptr);
+    ASSERT_EQ(entry->owner, first.Get());
+
+    /* 同一 fd 上的第二个 socket（fd 复用形态）：必须拒绝，且不得改动条目 */
+    UmqSocketPtr second = MakeRef<UmqSocket>(TEST_FD);
+    EXPECT_EQ(second->ReinitTxOps(), nullptr);
+    EXPECT_EQ(entry->owner, first.Get()); /* 归属未被抢走 */
+
+    /* 第一个 socket 自己重协商仍应成功（owner == this 的原语义保持） */
+    EXPECT_NE(first->ReinitTxOps(), nullptr);
+    EXPECT_EQ(entry->owner, first.Get());
+}
+
 /* ==================== PollUmqTx: 外层 poll 返回 <= 0 ==================== */
 
 TEST_F(UmqTxHelperTest, PollUmqTx_PollNumZero_ReturnsZero)
