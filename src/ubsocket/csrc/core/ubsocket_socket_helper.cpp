@@ -151,6 +151,13 @@ public:
             }
         }
 
+        /* 析构竞态防护：等 poller 的 WakeOne 彻底走完（post/unlock 的第二步
+         * butex_wake 仍在触碰原语内存），wake_done 是它的完成回执。唤醒来源
+         * 只有 WakeOne（事件/超时/关停三路皆是），故必有人置位；窗口纳秒级。 */
+        while (!w.wake_done.load(std::memory_order_acquire)) {
+            PollerYield();
+        }
+
         /* 醒来自清理（并发契约见文件头注释）：timers 与 arm_queue 都要摘，
          * 否则"事件先于 arm 到达"时 poller 的 arm 阶段会摸到已释放的栈对象 */
         {
@@ -176,6 +183,13 @@ private:
         int fd = -1;
         std::atomic<bool> armed{false};
         std::atomic<bool> done{false};
+        /* 析构竞态防护（fork#21 现场 core）：bthread 的 sem_post / mutex_unlock
+         * 内部是两步（计数/状态位落地 → butex_wake），waiter 可在第一步后就从
+         * wait 返回并销毁原语，poller 的第二步随即摸到已释放内存（core 中
+         * butex=0x100000000 即被复写的尸体）。契约：poller 在原语操作全部完成后
+         * 才置 wake_done（这是它对本 waiter 内存的最后一触）；waiter 醒来后必须
+         * 自旋等到 wake_done 才允许销毁原语/解栈。窗口为 post 尾段，纳秒~微秒级。 */
+        std::atomic<bool> wake_done{false};
     };
 
     static void DestroyPrimitives(Waiter &w)
@@ -232,12 +246,23 @@ private:
         (void)wr;
     }
 
-    /* 唤醒一个 waiter：写结果序 → armed 之后仅 poller 开闸/post 一次 */
-    void WakeOne(Waiter *w)
+    /* 唤醒协议拆成两半（fork#21 第二洞的修复）：
+     *  Claim   —— done 的 exchange 认领唤醒责任。调用前提：W 可证明存活
+     *             （事件路径：done 未置则 waiter 必睡在 wait 里；
+     *              过期路径：必须持 mtx_ 且 W 仍在 timers_ ——自摘需持锁）。
+     *             认领失败 = 别人已负责唤醒，此后不得再触碰该 waiter。
+     *  Deliver —— post/unlock + wake_done 盖章。只对认领成功者调用；该
+     *             waiter 仍睡在 wait 里（无人 post 过）或自旋等章，必活。
+     * 旧实现把两半合在 WakeOne 里、过期批在锁外整批调用——事件路径先完整
+     * 唤醒某 waiter 后，锁外批里的 done.exchange 就是对已解栈内存写 0x01
+     * （0x01@+4 正是三份 core 里 0x100000000 的来源）。 */
+    static bool Claim(Waiter *w)
     {
-        if (w->done.exchange(true, std::memory_order_acq_rel)) {
-            return;
-        }
+        return !w->done.exchange(true, std::memory_order_acq_rel);
+    }
+
+    void DeliverWake(Waiter *w)
+    {
         if (w->mech == Mech::EXT_SEM) {
             LockRegistry::SEM_OPS.post(w->sem);
         } else {
@@ -246,6 +271,14 @@ private:
             if (w->armed.load(std::memory_order_acquire)) {
                 LockRegistry::LOCK_OPS.unlock(w->gate);
             }
+        }
+        w->wake_done.store(true, std::memory_order_release);
+    }
+
+    void WakeOne(Waiter *w)
+    {
+        if (Claim(w)) {
+            DeliverWake(w);
         }
     }
 
@@ -300,20 +333,29 @@ private:
                 }
                 WakeOne(static_cast<Waiter *>(evs[i].data.ptr));
             }
-            /* 过期扫描：仅摘除并唤醒仍在表内的（醒来的 waiter 已自摘） */
-            std::vector<Waiter *> expired;
+            /* 过期扫描（两阶段，fork#21 第二洞）：
+             * 阶段1 锁内认领 —— W 仍在 timers_ 且 mtx_ 在手 ⇒ waiter 尚未
+             * 自摘 ⇒ 必未销毁，touch 安全。认领失败（事件路径已赢）从此不再
+             * 触碰该 waiter——旧实现在锁外对整批 WakeOne，正是对这类已解栈
+             * waiter 的 UAF 写（三份现场 core 的 0x100000000 来源）。
+             * 阶段2 锁外投递 —— 认领成功者仍睡在 wait 里（无人 post 过），
+             * 必活到 post + wake_done 盖章完成。post 保持在锁外，不与建链
+             * 热路径争 mtx_。 */
+            std::vector<Waiter *> claimed;
             {
                 std::lock_guard<std::mutex> lk(mtx_);
                 const uint64_t now = SocketConnHelper::GetTimeMs();
                 while (!timers_.empty() && timers_.begin()->first <= now) {
                     Waiter *w = timers_.begin()->second;
                     timers_.erase(timers_.begin());
-                    epoll_ctl(epfd_, EPOLL_CTL_DEL, w->fd, nullptr);
-                    expired.push_back(w);
+                    if (Claim(w)) {
+                        epoll_ctl(epfd_, EPOLL_CTL_DEL, w->fd, nullptr);
+                        claimed.push_back(w);
+                    }
                 }
             }
-            for (Waiter *w : expired) {
-                WakeOne(w);
+            for (Waiter *w : claimed) {
+                DeliverWake(w);
             }
         }
     }
