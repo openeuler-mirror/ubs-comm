@@ -47,9 +47,12 @@ enum class CLICommand : uint8_t
 enum class CLITypeParam : uint8_t
 {
     INVALID = 0,
-    TRACE_OP_QUERY,
-    TRACE_OP_RESET,
-    TRACE_OP_ENABLE_TRACE,
+    PROF_OP_QUERY,
+    PROF_OP_RESET,
+    PROF_OP_ENABLE,
+    PROF_OP_DISABLE,
+    PROF_OP_INTERVAL,
+    PROF_OP_PATH,
     PROBE_OP_QUERY,
     PROBE_OP_ENABLE,
     PROBE_OP_DISABLE,
