@@ -147,6 +147,7 @@ public:
     static std::string UBS_PROF_MODE; /* profiling mode: "fast" or "ext" */
     static uint16_t UBS_PROF_DUMP_INTERVAL_MIN;
     static std::string UBS_PROF_DUMP_PATH;
+    static std::mutex ProfDumpMutex; /* protects concurrent read/write of UBS_PROF_DUMP_PATH */
     static uint32_t UBS_PROBE_MS;
     static uint32_t UBS_PROBE_BATCH;
 

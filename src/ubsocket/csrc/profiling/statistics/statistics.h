@@ -10,6 +10,7 @@
 #define STATISTICS_H
 
 #include <arpa/inet.h>
+#include <limits.h>
 #include <sys/eventfd.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
@@ -431,28 +432,48 @@ public:
         return true;
     }
 
-    void DealDelayOperation(CLIDelayHeader &delayHeader, std::string &outTracePointStr, CLIControlHeader header)
+    void DealDelayOperation(CLIDelayHeader &delayHeader, std::string &outTracePointStr, CLIControlHeader header,
+                            const std::string &pathPayload = "")
     {
         int ret = UBS_OK;
         switch (header.mType) {
-            case CLITypeParam::TRACE_OP_QUERY:
+            case CLITypeParam::PROF_OP_QUERY:
                 ret = Profiling::Combine(outTracePointStr);
                 delayHeader.tracePointDataSize = outTracePointStr.size();
                 if (ret != UBS_OK) {
                     UBS_VLOG_WARN("Cli request profiling combine is not completed.");
                 }
                 break;
-            case CLITypeParam::TRACE_OP_RESET:
+            case CLITypeParam::PROF_OP_RESET:
                 Profiling::Reset();
                 break;
-            case CLITypeParam::TRACE_OP_ENABLE_TRACE:
+            case CLITypeParam::PROF_OP_ENABLE:
                 ret = Profiling::Init(ProfilingTPId::UBSOCKET_PROF_COUNT, GlobalSetting::UBS_PROF_DUMP_PATH.c_str(),
                                       GlobalSetting::UBS_PROF_DUMP_INTERVAL_MIN);
                 if (ret != UBS_OK) {
                     UBS_VLOG_WARN("Profiling is not initialize.");
+                    delayHeader.retCode = -1;
+                } else {
+                    GlobalSetting::UBS_PROF_ENABLE = true;
                 }
-                GlobalSetting::UBS_PROF_ENABLE = true;
                 break;
+            case CLITypeParam::PROF_OP_DISABLE:
+                Profiling::Uninit();
+                GlobalSetting::UBS_PROF_ENABLE = false;
+                break;
+            case CLITypeParam::PROF_OP_INTERVAL: {
+                uint16_t newInterval = static_cast<uint16_t>(header.mValue);
+                GlobalSetting::UBS_PROF_DUMP_INTERVAL_MIN = newInterval;
+                break;
+            }
+            case CLITypeParam::PROF_OP_PATH: {
+                std::string newPath = pathPayload;
+                if (!newPath.empty()) {
+                    std::lock_guard<std::mutex> lock(GlobalSetting::ProfDumpMutex);
+                    GlobalSetting::UBS_PROF_DUMP_PATH = newPath;
+                }
+                break;
+            }
             case CLITypeParam::INVALID:
             default:
                 delayHeader.retCode = -1;
@@ -463,9 +484,18 @@ public:
 
     void ProcessDelayRequest(int fd, CLIMessage &msg, CLIControlHeader header)
     {
+        std::string pathPayload;
+        if (header.mType == CLITypeParam::PROF_OP_PATH && header.mDataSize > 0 && header.mDataSize <= PATH_MAX) {
+            std::vector<char> pathBuf(header.mDataSize + 1, '\0');
+            if (SocketConnHelper::RecvSocketData(fd, pathBuf.data(), header.mDataSize,
+                                                  LISTENER_SEND_RECV_TIMEOUT_MS) == static_cast<ssize_t>(header.mDataSize)) {
+                pathPayload = std::string(pathBuf.data());
+            }
+        }
+
         CLIDelayHeader delayHeader{};
         std::string outTracePointStr;
-        DealDelayOperation(delayHeader, outTracePointStr, header);
+        DealDelayOperation(delayHeader, outTracePointStr, header, pathPayload);
         uint32_t headerSize = sizeof(CLIDelayHeader);
         uint32_t traceDataSize = outTracePointStr.size();
         uint32_t totalSize = headerSize + traceDataSize;
@@ -484,6 +514,9 @@ public:
         }
         header.Reset();
         header.mDataSize = totalSize;
+        if (delayHeader.retCode != 0) {
+            header.mErrorCode = CLIErrorCode::INTERNAL_ERROR;
+        }
         if (SocketConnHelper::SendSocketData(fd, &header, sizeof(CLIControlHeader), LISTENER_SEND_RECV_TIMEOUT_MS) !=
             sizeof(CLIControlHeader)) {
             UBS_VLOG_ERR("Failed to send CLIControlHeader.");

@@ -129,9 +129,12 @@ static std::unordered_map<std::string, CLITypeParam> probeTypeNameToType = {
 };
 
 static std::unordered_map<std::string, CLITypeParam> delayTypeNameToType = {
-    {"query", CLITypeParam::TRACE_OP_QUERY},
-    {"enable", CLITypeParam::TRACE_OP_ENABLE_TRACE},
-    {"reset", CLITypeParam::TRACE_OP_RESET},
+    {"query", CLITypeParam::PROF_OP_QUERY},
+    {"enable", CLITypeParam::PROF_OP_ENABLE},
+    {"disable", CLITypeParam::PROF_OP_DISABLE},
+    {"reset", CLITypeParam::PROF_OP_RESET},
+    {"interval", CLITypeParam::PROF_OP_INTERVAL},
+    {"path", CLITypeParam::PROF_OP_PATH},
 };
 
 CLITypeParam tranCliTypeParam(const std::string &name, CLITypeParam *type,
@@ -405,11 +408,38 @@ int CLIClient::ProcessDelayQuery(int sockfd, CLIMessage &response, CLIArgsParser
         return -1;
     }
 
+    if (header.mType == CLITypeParam::PROF_OP_PATH) {
+        if (args.enable.empty()) {
+            CLI_LOG("set_path requires -e <path> argument\n");
+            return -1;
+        }
+        header.mDataSize = static_cast<uint32_t>(args.enable.size());
+    }
+
     if (SocketConnHelper::SendSocketData(sockfd, &header, sizeof(CLIControlHeader), cliclientIoTimeoutMs) !=
         sizeof(CLIControlHeader)) {
         CLI_LOG("Failed to send CLIControlHeader\n");
         return -1;
     }
+
+    if (header.mType == CLITypeParam::PROF_OP_PATH && header.mDataSize > 0) {
+        if (SocketConnHelper::SendSocketData(sockfd, args.enable.c_str(), header.mDataSize,
+                                              cliclientIoTimeoutMs) != static_cast<ssize_t>(header.mDataSize)) {
+            CLI_LOG("Failed to send path payload\n");
+            return -1;
+        }
+    }
+
+    if (header.mType == CLITypeParam::PROF_OP_INTERVAL || header.mType == CLITypeParam::PROF_OP_PATH) {
+        if (SocketConnHelper::RecvSocketData(sockfd, &header, sizeof(CLIControlHeader), cliclientIoTimeoutMs) !=
+            sizeof(CLIControlHeader)) {
+            CLI_LOG("Failed to recv CLIControlHeader\n");
+            return -1;
+        }
+        response.SetDataLen(0);
+        return (header.mErrorCode == CLIErrorCode::OK) ? 0 : -1;
+    }
+
     if (SocketConnHelper::RecvSocketData(sockfd, &header, sizeof(CLIControlHeader), cliclientIoTimeoutMs) !=
         sizeof(CLIControlHeader)) {
         CLI_LOG("Failed to recv CLIControlHeader\n");

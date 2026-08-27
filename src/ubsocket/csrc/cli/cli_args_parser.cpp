@@ -137,10 +137,10 @@ void CLIArgsParser::PrintUsage(const char *progName)
     printf("    Note: The topo command does NOT support the -w parameter\n");
     printf("\n");
     printf("  [delay command only]:\n");
-    printf("    -t, --type <op_type>   Required, specify operation you want (must in query, enable, reset)\n");
-    printf("    -v, --value <quantile>   Optional, when type is 'query' could be used\n");
-    printf("    -e, --enable <enable_switches>   Required when type is 'enable', specify trace switches you want"
-           " (could be a combination of (trace,quantile,log), which not use will be closed)\n");
+    printf("    -t, --type <op_type>   Required, specify operation you want"
+           " (must in query, enable, disable, reset, interval, path)\n");
+    printf("    -v, --value <interval>   Required when type is 'interval', specify dump interval in minutes (1~5)\n");
+    printf("    -e, --enable <path>   Required when type is 'path', specify new dump file directory path\n");
     printf("\n");
     printf("Examples:\n");
     printf("  1. Query socket info of process 1234:\n");
@@ -151,8 +151,14 @@ void CLIArgsParser::PrintUsage(const char *progName)
     printf("     %s topo -p 1234 -s 2001:db8::1 -d 2001:db8::2\n", progName);
     printf("  4. Show the delay time of trace point delay in the specified process:\n");
     printf("     %s delay -p 1234 -t query\n", progName);
-    printf("  5. Change the switch status of trace:\n");
+    printf("  5. Enable profiling trace in process 1234:\n");
     printf("     %s delay -p 1234 -t enable\n", progName);
+    printf("  5b. Disable profiling trace in process 1234:\n");
+    printf("     %s delay -p 1234 -t disable\n", progName);
+    printf("  5c. Set dump interval to 3 minutes in process 1234:\n");
+    printf("     %s delay -p 1234 -t interval -v 3\n", progName);
+    printf("  5d. Set dump file path in process 1234:\n");
+    printf("     %s delay -p 1234 -t path -e /tmp/ubsocket/prof\n", progName);
     printf("  6. Query Flow Control statistics of process 1234:\n");
     printf("     %s fc -p 1234\n", progName);
     printf("  7. Real-time monitor Flow Control statistics of process 1234:\n");

@@ -597,71 +597,8 @@ void TerminalDisplay::DisplayDelayTraceInfo(uint8_t *data, uint32_t dataLen)
     }
 
     std::string recvDataStr(reinterpret_cast<char *>(data + headerSize), header.tracePointDataSize);
-    PrintProfData(recvDataStr);
-}
-
-void TerminalDisplay::PrintProfTitle(std::ostringstream &oss, bool extMode)
-{
-    constexpr int timeBufSize = 32;
-    time_t now = time(nullptr);
-    char timeBuf[timeBufSize];
-    struct tm timeInfo;
-    if (localtime_r(&now, &timeInfo) != nullptr) {
-        std::strftime(timeBuf, sizeof(timeBuf), "%Y-%m-%d %H:%M:%S", &timeInfo);
-    } else {
-        timeBuf[0] = '\0';
-        CLI_LOG("Failed to create timeStamp.\n");
-    }
-    oss << "timeStamp: " << timeBuf << "\n";
-    oss << std::left << std::setw(COL_WIDTH_MAX) << "[TRACE_NAME]" << std::setw(COL_WIDTH_MIN) << "SUCCESS"
-        << std::setw(COL_WIDTH_MIN) << "FAILURE" << std::setw(COL_WIDTH_MIN) << "TOTAL(ns)" << std::setw(COL_WIDTH_MIN)
-        << "AVG(ns)";
-    if (extMode) {
-        oss << std::setw(COL_WIDTH_MIN) << "P99(ns)" << std::setw(COL_WIDTH_MIN) << "P9999(ns)";
-    }
-    oss << std::setw(COL_WIDTH_MIN) << "MAX(ns)" << std::setw(COL_WIDTH_MIN) << "MIN(ns)";
-    oss << "\n";
-}
-
-void TerminalDisplay::PrintProfData(std::string &outPutData)
-{
-    std::ostringstream oss;
-
-    auto tp_items = Split(outPutData, ';');
-    bool extMode = false;
-    for (const auto &item : tp_items) {
-        if (item.empty()) {
-            continue;
-        }
-        if (Split(item, ',').size() == PROF_VALUE_SUM_EXT) {
-            extMode = true;
-        }
-        break;
-    }
-
-    PrintProfTitle(oss, extMode);
-
-    for (const auto &item : tp_items) {
-        if (item.empty()) {
-            continue;
-        }
-        auto fields = Split(item, ',');
-        if (fields.size() != PROF_VALUE_SUM && fields.size() != PROF_VALUE_SUM_EXT) {
-            continue;
-        }
-        oss << std::left;
-        for (auto i = 0; i < fields.size(); ++i) {
-            if (!i) {
-                oss << std::setw(COL_WIDTH_MAX);
-            } else {
-                oss << std::setw(COL_WIDTH_MIN);
-            }
-            oss << fields[i];
-        }
-        oss << "\n";
-    }
-    oss << "Success to deal delay operation. \n";
-    printf("%s", oss.str().c_str());
+    printf("%s", recvDataStr.c_str());
+    printf("Success to deal delay operation. \n");
 }
 
 void TerminalDisplay::PrintProfValue()
