@@ -127,6 +127,13 @@
 | `DoUmqTxPoll` 断链与冷却 | `TryRnrBlockFatal()` 断链;CLOS 拓扑 status ∈ {LOC_LEN, LOC_ACCESS, ACK_TIMEOUT, FC_ERR, FC_ERR_FATAL} → 全部 port 冷却 | `:651-656`、`:673-684` |
 | `FlushTx` 熔断与缓存释放 | 超时熔断;`cached_wr_cnt < left_wr_num` 循环释放 unsignaled 缓存 WR | `:782`、`:810-854` |
 
+> **状态**: 已合入(协调页 done,commit `ae60b08e`);实测陷阱见 §特有陷阱 #14。`-EFLOWCTL_FATAL`/`-EFLOWCTL_EAGAIN` 是 Convert 表独立表项,删其用例会掉分支——勿并入 EFLOWCTL 主用例。
+
+### umq_socket.cpp(认领中)
+
+> 研究文档范围不含 `umq_socket*`(见 UBSOCKET-UMQ-CORE-UT-RESEARCH.ch.md 头注),无现成边界清单。
+> **认领人先在此登记边界敏感判定点再写用例**(维护纪律);638 行,起点行 12.9%/分支 6.8%(数据源 §5,data_tx_ops_test 顺带)。依赖: socket 状态机、ArraySet 全局注册、`DataPlaneTable::Live`(umq_socket.cpp:957-1013 实现体)。
+
 ### umq_setting.cpp
 
 | 判定点 | 边界值(+相邻值) | 位置 |
@@ -231,6 +238,14 @@
 11. **探测包/正常包用例必须设 `user_ctx` 非空**: 外层分发顺序中无效 CQE 判定(`buf[i]==nullptr || status!=0 || qbuf_ext==nullptr || user_ctx==nullptr` → err_code=NORMAL_ERROR,:92-93)在探测包判定(:113)之前 — user_ctx==nullptr 的探测包会先走无效分支。用例需 `MakeBasePro()->user_ctx = reinterpret_cast<uint64_t>(cqe)`
 12. **fd 解析依赖 `umq_ctx`**: 未传 `poll_args.sock` 时 `raw_socket = -1` 回退到 `MakeBasePro()->umq_ctx`(:27-29 一带);不设 `umq_ctx = TEST_FD` 则 fd=0 → `GetItem(0)` 为 null → 跳过 tx_queue_avail 更新与 RNR 解除,用例断言落空
 13. **freed_jettys 处理只在 `poll_num > 0` 路径**: `std::exchange(poll_args.poll_option.tp_handle_free_num, 0)` + `UmqTpWaitQueue::Instance().WakeUp(freed_jettys)` 只在正常分发路径尾部(:165-168);`poll_num <= 0` 早退(:43-61)不执行。`PollArgs::poll_option` 是**引用**(`umq_io_option_t &poll_option`)— std::exchange 直接改外部对象,用例可断言调用后外部值被清零。`WakeUp` 是**非虚成员**,mockcpp 不可 mock — 让真实 `Instance()` 空队列运行(安全,返回 0)
+14. **`umq_data_tx_ops_test` 实战陷阱**(2026-08-27):
+    - **mockcpp 只替换被 `MOCKER_CPP` 引用过的符号**: PostSend/FlushTx 测试若只 mock 了 `::umq_post`,真实 `::umq_data_to_head`/`::umq_buf_free` 仍会执行 → 释放路径的 `g_bufFreeCount` 断言落空。FlushTx 缓存释放用例必须一并 mock `::umq_data_to_head`(DataToBlock 需要)+ `::umq_buf_free`
+    - **`LoadSeqNum` 在 `UmqSocketSeq` 上,基类 `Socket` 不可见**;`events_`/`GetVersionedWritableReady`/`SetWritableReady` 在 `SocketBase` 上(继承链 Socket→SocketBase→UmqSocket)。测试用 `static_cast<UmqSocket*>`/`static_cast<SocketBase*>` 下行转换(对象恒为 UmqSocket,安全)
+    - **PostSend block-lookup 失败(`DataToBlock` 返回 nullptr → EINVAL)不回退 seq**: 失败发生在 `FetchAddSeqNum` 之后,之前 WR 的 seq 保留
+    - **`PollTx` CAS 循环每次迭代都调 `GetAndAckEvent` + `PollUmqTx`**: expect≠epoll 时重试 N 次 = 两者各 N 次调用,不是只调一次
+    - **`ProcessTracePacket` pending 组装**: 第二片 WR 的数据必须从 header 偏移 `header_cache_size` 处开始(组装 = 缓存 + 当前数据前 N 字节);`pack_size = val_second + 12 - prev_cache_size`,随后统一 `pack_size -= data_size`。`val_second = ntohl(*(assembled+4))`,魔数不匹配仅置 `is_first=false`(打警告),解析照常 → 断言 pack_size 时按真实计算值写,别想当然
+    - **`ProcessTracePacket` 的 `available < 8` 分支会 `memcpy` 到 `buf_data + offset`**: 测试必须给 `buf_data` 真实缓冲(`data_size-1` 的 pack_size 用例最易漏 → 段错误);pack_size==data_size 恰好减到 0 的用例不触碰 buf_data,可不设
+    - **`FlushTx` 缓存释放块在轮询循环外**: 超时熔断后仍执行释放;`err_code == FATAL_ERROR` 才跳过。断言 `avail` 回补用 `fetch_add(cached_wr_cnt)`,先 poll 后释放,别在 poll 前断言 avail
 
 ## 测试范例
 

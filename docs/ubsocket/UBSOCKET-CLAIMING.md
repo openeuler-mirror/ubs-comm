@@ -66,10 +66,10 @@ cd src/ubsocket/build && make coverage
 | umq_tp_wait_queue.cpp | wangshun-1999 | done | umq_tp_wait_queue_test | P1 | 19 用例;行 97.0%/分支 58.7%;ctest 37/37 全绿;边界清单 5 条全过(容量行镜像断言,`cap==0` 回退标注死代码);已提交 0360a45c |
 | umq_tx_helper.cpp | wangshun-1999 | done | umq_tx_helper_test | P2 | 72 用例;行 98.1%/分支 66.2%;ctest 40/40 全绿;边界清单 7 条全过;已提交 121cbb3b |
 | umq_data_rx_ops.cpp | wangshun-1999 | done | umq_data_rx_ops_test | P2 | 58 用例;行 100%/分支 62.1%;ctest 43/43 全绿;边界清单 7 条全过;已提交 62bf268b |
-| umq_data_tx_ops.cpp | wangshun-1999 | in_progress | umq_data_tx_ops_test | P2 | `umq_post` 五路错误分流 |
+| umq_data_tx_ops.cpp | wangshun-1999 | done | umq_data_tx_ops_test | P2 | 81 用例;行 94.8%/分支 61.0%;ctest 45/45 全绿;边界清单 10 条全过(审查修复 wr_num 阈值归因 batch=3);陷阱已回流 umq.md #14;已提交 ae60b08e |
 | umq_transport_pool.cpp | wangshun-1999 | unclaimed | | P2 | 依赖最重(epoll runner + timerfd),放最后 |
 | umq_backend.cpp | wangshun-1999 | unclaimed | | P3 | **blocked**: 全局副作用大(UMQ_INITED/sysfs),先拆纯函数设计决策再认领 |
-| umq_socket.cpp | | unclaimed | | | |
+| umq_socket.cpp | wangshun-1999 | in_progress | umq_socket_test | P1 | 638 行,起点行 12.9%/分支 6.8%(data_tx_ops_test 顺带);依赖最重(socket 状态机/全局 ArraySet),先读研究文档 §4.5 |
 | umq_socket_connector.cpp | | unclaimed | | | |
 | umq_share_jfr_epoll_runner_ops.cpp | | unclaimed | | | |
 | umq_socket_acceptor.cpp | | unclaimed | | | |
@@ -145,7 +145,7 @@ cd src/ubsocket/build && make coverage
 | 里程碑 | 判定 | 达成日期 | 备注 |
 |--------|------|----------|------|
 | 基线 | 2026-08-24 快照 | 2026-08-24 | 18.1% 行 / 10.9% 分支(数据源 §2) |
-| 30% 行覆盖 | 数据源 §2 全局行% ≥30 | _待定_ | |
+| 30% 行覆盖 | 数据源 §2 全局行% ≥30 | 2026-08-27 | 48.3% 达成(umq_data_tx_ops 合入后快照) |
 | 50% 行 / 25% 分支 | 数据源 §2 | _待定_ | 到 ~60% 时重议是否加 CI 门禁(ADR-0003) |
 | 每模块 80% 行 / 50% 分支 | 数据源 §4 逐模块 | _待定_ | 最终目标 |
 
