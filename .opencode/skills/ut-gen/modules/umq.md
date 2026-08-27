@@ -168,6 +168,8 @@
 | `AddTimerEvent` 失败路径 | `timerfd_create < 0`;`tx_epoll_event` 分配失败;`timerfd_settime < 0`;`AddEpollEvent < 0`;ScopeExit 双重清理语义 | `:308`、`:320-323`、`:343-346`、`:352` |
 | `Clean` | 池空直接 OK;`resource_modify < 0` continue、`resource_destroy < 0` 记日志 | `:114-117`、`:124-132` |
 
+> **状态**: 完成(39 用例,达标 80/50,ctest 全绿,数字见数据源);死代码豁免 3 处(实测不可覆盖,勿补用例): `WarmUp:66-69`(CreatePool 恒返回 UBS_OK,内部失败只记日志)、`CreateOneTp:174` `aff_ports.empty()`(targetChipId 必来自 routes chip 集合,不可能空)、`AddTimerEvent:320` `new(std::nothrow)` 失败(固定 struct 无法注入 OOM);新陷阱见 §特有陷阱 #15。
+
 ### umq_tx_helper.cpp
 
 | 判定点 | 边界值(+相邻值) | 位置 |
@@ -246,6 +248,11 @@
     - **`ProcessTracePacket` pending 组装**: 第二片 WR 的数据必须从 header 偏移 `header_cache_size` 处开始(组装 = 缓存 + 当前数据前 N 字节);`pack_size = val_second + 12 - prev_cache_size`,随后统一 `pack_size -= data_size`。`val_second = ntohl(*(assembled+4))`,魔数不匹配仅置 `is_first=false`(打警告),解析照常 → 断言 pack_size 时按真实计算值写,别想当然
     - **`ProcessTracePacket` 的 `available < 8` 分支会 `memcpy` 到 `buf_data + offset`**: 测试必须给 `buf_data` 真实缓冲(`data_size-1` 的 pack_size 用例最易漏 → 段错误);pack_size==data_size 恰好减到 0 的用例不触碰 buf_data,可不设
     - **`FlushTx` 缓存释放块在轮询循环外**: 超时熔断后仍执行释放;`err_code == FATAL_ERROR` 才跳过。断言 `avail` 回补用 `fetch_add(cached_wr_cnt)`,先 poll 后释放,别在 poll 前断言 avail
+
+15. **`umq_transport_pool_test` 实战陷阱**(2026-08-27):
+    - **mock 全局数据喂不进成员**: 直接调用被测类私有方法时(如 `CreateOneTp`),方法读的是成员 `route_list_tp_` 而非 mock 全局(`g_mockRoutes` 只供走 `MockGetRouteList` 的 WarmUp 路径)。漏预填 → route_num=0 → `all_ports.empty()` → 返回 UBS_ERROR,EXPECT_EQ 失败且无 crash(不像 OOM 那样直接暴露)。修复: 设置 helper(`SetRouteList`)同步写 `UmqTransportPool::Instance().route_list_tp_`,与真实 GetRouteList 填充路径语义一致;空 route 用例靠 SetUp 的 `ResetPoolState` 清 route_num=0,顺序无关
+    - **`RebuildTp_Success` 内部 CreateOneTp 走真实 route 选择**: 重建成功用例必须预填 route 数据,否则重建阶段返回 UBS_ERROR
+    - **`operator[]` 副作用即断言点**: `umq_tp_pool[main_umqh][tp_idx]` 在 `umq_interrupt_fd_get` 失败前已插入空 fd_vec 条目——失败用例断言 `pool.umq_tp_pool[handle].size()==1` 验证"条目已插入但 fd 为空"
 
 ## 测试范例
 

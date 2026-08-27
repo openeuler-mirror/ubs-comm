@@ -12,14 +12,14 @@
 | 最近刷新人 | wangshun-1999 |
 | 生成方式 | `build/build_umq_and_ubsocket.sh`(USE_URMA_STUB=on UMQ_BUILD=on UBSOCKET_UT=on UBSOCKET_COVERAGE=on,见 §10) |
 | 工具链 | gtest 1.12.1 / mockcpp v2.7 / lcov 1.16 |
-| 测试现状 | 45 个 target / 1496 个 case,45/45 通过 |
+| 测试现状 | 46 个 target / 1535 个 case,46/46 通过 |
 | 报告文件数 | 121(47 `.cpp` + 74 `.h`) |
 
 ## 2. 全局指标
 
 | 行 | 函数 | 分支 |
 |----|------|------|
-| 48.3%(6518/13505) | 65.8%(1045/1589) | 36.7%(5452/14865) |
+| 49.9%(6741/13505) | 67.2%(1068/1589) | 37.7%(5603/14865) |
 
 ## 3. 覆盖率政策(口径)
 
@@ -31,13 +31,13 @@
 
 | 模块 | 文件数 | 行% | 函数% | 分支% |
 |------|-------|-----|-------|-------|
-| common | 29 | 95.0 | 86.0 | 70.0 |
+| common | 29 | 95.0 | 88.3 | 70.0 |
 | core | 24 | 47.2 | 66.8 | 28.0 |
-| core/umq | 33 | 54.0 | 67.1 | 37.5 |
+| core/umq | 33 | 58.6 | 69.7 | 41.0 |
 | iobuf | 2 | 53.1 | 66.7 | 29.5 |
 | profiling | 28 | 16.2 | 25.0 | 10.6 |
 | top-level | 5 | 1.9 | 4.3 | 1.9 |
-| **全仓** | **121** | **48.3** | **65.8** | **36.7** |
+| **全仓** | **121** | **49.9** | **67.2** | **37.7** |
 注: iobuf 唯一的 `.cpp`(`ubsocket_zcopy_adapter.cpp`)无可执行行未纳入(见 §7),两行数据全部来自 `.h`。
 
 ## 5. 逐文件明细(.cpp,47 个)
@@ -72,7 +72,7 @@
 | core/umq | core/umq/umq_socket_acceptor.cpp | 325 | 18.2 | 21.4 | 11.7 |
 | core/umq | core/umq/umq_tx_helper.cpp | 314 | 97.1 | 100.0 | 78.6 |
 | core/umq | core/umq/umq_data_rx_ops.cpp | 290 | 100.0 | 100.0 | 62.1 |
-| core/umq | core/umq/umq_transport_pool.cpp | 229 | 0.0 | 0.0 | 0.0 |
+| core/umq | core/umq/umq_transport_pool.cpp | 229 | 97.4 | 100.0 | 69.3 |
 | core/umq | core/umq/umq_setting.cpp | 209 | 97.6 | 100.0 | 97.9 |
 | core/umq | core/umq/umq_buffer_receive_queue.cpp | 208 | 92.8 | 100.0 | 81.1 |
 | core/umq | core/umq/umq_conn_helper.cpp | 159 | 100.0 | 100.0 | 60.0 |

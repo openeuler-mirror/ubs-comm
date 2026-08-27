@@ -67,9 +67,9 @@ cd src/ubsocket/build && make coverage
 | umq_tx_helper.cpp | wangshun-1999 | done | umq_tx_helper_test | P2 | 72 用例;行 98.1%/分支 66.2%;ctest 40/40 全绿;边界清单 7 条全过;已提交 121cbb3b |
 | umq_data_rx_ops.cpp | wangshun-1999 | done | umq_data_rx_ops_test | P2 | 58 用例;行 100%/分支 62.1%;ctest 43/43 全绿;边界清单 7 条全过;已提交 62bf268b |
 | umq_data_tx_ops.cpp | wangshun-1999 | done | umq_data_tx_ops_test | P2 | 81 用例;行 94.8%/分支 61.0%;ctest 45/45 全绿;边界清单 10 条全过(审查修复 wr_num 阈值归因 batch=3);陷阱已回流 umq.md #14;已提交 ae60b08e |
-| umq_transport_pool.cpp | wangshun-1999 | unclaimed | | P2 | 依赖最重(epoll runner + timerfd),放最后 |
-| umq_backend.cpp | wangshun-1999 | unclaimed | | P3 | **blocked**: 全局副作用大(UMQ_INITED/sysfs),先拆纯函数设计决策再认领 |
-| umq_socket.cpp | wangshun-1999 | in_progress | umq_socket_test | P1 | 638 行,起点行 12.9%/分支 6.8%(data_tx_ops_test 顺带);依赖最重(socket 状态机/全局 ArraySet),先读研究文档 §4.5 |
+| umq_transport_pool.cpp | wangshun-1999 | done | umq_transport_pool_test | P2 | 39 用例;行 97.4%/分支 69.3%;ctest 46/46 全绿;边界清单 5 条全过(审查修复 mock 漏挂载);死代码豁免 3 处登记;陷阱已回流 umq.md #15;已提交 85786f21 |
+| umq_backend.cpp | wangshun-1999 | in_progress | umq_backend_test | P3 | 全局副作用大(UMQ_INITED/sysfs),先按研究文档拆纯函数设计决策再写用例 |
+| umq_socket.cpp | | unclaimed | | P1 | 638 行,起点行 12.9%/分支 6.8%(data_tx_ops_test 顺带);依赖最重(socket 状态机/全局 ArraySet),先读研究文档 §4.5 |
 | umq_socket_connector.cpp | | unclaimed | | | |
 | umq_share_jfr_epoll_runner_ops.cpp | | unclaimed | | | |
 | umq_socket_acceptor.cpp | | unclaimed | | | |
