@@ -48,6 +48,8 @@ int Connector::Connect(const SocketPtr &sock, const struct sockaddr *address, so
     }
     if (ret != UBS_OK) {
         ret = -1;
+        /* 与 accept 失败路径同理：延迟释放 + fd 复用的窗口，先清槽再摘除 */
+        sockBase->ReleaseDataPlane();
         ArraySet<Socket>::GetInstance().OverrideItem(raw_fd_, nullptr);
         SocketConnHelper::FlushSocketMsg(raw_fd_);
     }

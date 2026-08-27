@@ -407,7 +407,14 @@ Result UmqSocket::UpdateRxQueueAvailNum()
     }
     PROF_END(UMQ_STATE_GET, true);
 
-    GetRxOps()->rx_queue_avail_num_ = GlobalSetting::UBS_RX_DEPTH;
+    /* 同上：条目可能已不归本 socket（fd 复用窗口），此处曾是 fork#21 第三份
+     * core 的崩溃点（umq_socket.cpp:410 空指针成员写）。 */
+    DataRxOps *rx_ops = GetRxOps();
+    if (UNLIKELY(rx_ops == nullptr)) {
+        UBS_VLOG_ERR("data-plane entry not owned by socket, fd: %d, skip rx avail init\n", raw_socket_);
+        return UBS_ERROR;
+    }
+    rx_ops->rx_queue_avail_num_ = GlobalSetting::UBS_RX_DEPTH;
     return 0;
 }
 
@@ -421,16 +428,29 @@ void UmqSocket::UnbindAndFlushRemoteUmq(Socket *sock, uint32_t flush_timeout_ms)
     // destroying 标志，防止 RetryPendingReads 在 unbind 后对已释放的 handle 调用 umq_post。
     UbsBigdata::CleanupSocketState(static_cast<UmqSocket *>(sock));
 
-    if (GetTxOps()->ack_event_num_ > 0) {
-        umq_interrupt_option_t option = {UMQ_INTERRUPT_FLAG_IO_DIRECTION, UMQ_IO_TX, UMQ_FD_IO};
-        UmqApi::umq_ack_interrupt(umq_handle_, GetTxOps()->ack_event_num_, &option);
-        GetTxOps()->ack_event_num_ = 0;
+    /* 拆除路径必须容忍"数据面条目已不归本 socket"：GetTxOps/GetRxOps 在
+     * owner != this（fd 复用窗口被接管）或条目从未构造时返回 nullptr。
+     * 原实现在本函数里 8 次无保护解引用，现场 core 即 FlushTx(this=0x0)
+     * 与 424 行的 ack_event_num_ 读取（fork#24，reaper 线程）。
+     * 空 ops 只跳过依赖 ops 的清理，unbind 本身仍须完成。 */
+    DataTxOps *tx_ops = GetTxOps();
+    DataRxOps *rx_ops = GetRxOps();
+    if (UNLIKELY(tx_ops == nullptr || rx_ops == nullptr)) {
+        UBS_VLOG_ERR("data-plane entry not owned by socket during teardown, fd: %d, tx: %p, rx: %p; "
+                     "unbinding without ops cleanup\n",
+                     raw_socket_, static_cast<void *>(tx_ops), static_cast<void *>(rx_ops));
     }
 
-    if (GetRxOps()->ack_event_num_ > 0) {
+    if (tx_ops != nullptr && tx_ops->ack_event_num_ > 0) {
+        umq_interrupt_option_t option = {UMQ_INTERRUPT_FLAG_IO_DIRECTION, UMQ_IO_TX, UMQ_FD_IO};
+        UmqApi::umq_ack_interrupt(umq_handle_, tx_ops->ack_event_num_, &option);
+        tx_ops->ack_event_num_ = 0;
+    }
+
+    if (rx_ops != nullptr && rx_ops->ack_event_num_ > 0) {
         umq_interrupt_option_t option = {UMQ_INTERRUPT_FLAG_IO_DIRECTION, UMQ_IO_RX, UMQ_FD_IO};
-        UmqApi::umq_ack_interrupt(umq_handle_, GetRxOps()->ack_event_num_, &option);
-        GetRxOps()->ack_event_num_ = 0;
+        UmqApi::umq_ack_interrupt(umq_handle_, rx_ops->ack_event_num_, &option);
+        rx_ops->ack_event_num_ = 0;
     }
 
     // 先从 TX poller 注销 FC TX 事件（标记 umq_handle 无效），防止 in-flight poll 与 umq_destroy 并发
@@ -444,9 +464,15 @@ void UmqSocket::UnbindAndFlushRemoteUmq(Socket *sock, uint32_t flush_timeout_ms)
                      static_cast<unsigned long long>(umq_handle_), ret);
     }
     umq_is_bind_remote_ = false;
-    GetTxOps()->FlushTx(sock, flush_timeout_ms);
+    if (tx_ops != nullptr) {
+        tx_ops->FlushTx(sock, flush_timeout_ms);
+    }
 
-    GlobalSetting::UBS_ENABLE_SHARE_JFR ? FlushRxQueue() : GetRxOps()->FlushRx(sock, flush_timeout_ms);
+    if (GlobalSetting::UBS_ENABLE_SHARE_JFR) {
+        FlushRxQueue();
+    } else if (rx_ops != nullptr) {
+        rx_ops->FlushRx(sock, flush_timeout_ms);
+    }
 }
 
 void UmqSocket::DestroyLocalUmq()
