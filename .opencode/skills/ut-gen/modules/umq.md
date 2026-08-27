@@ -22,6 +22,11 @@
 | `unit_test/umq/umq_zcopy_allocator_multi_level_test.cpp` | `umq_zcopy_allocator_multi_level_test` | ops 级 |
 | `unit_test/umq/umq_buffer_receive_queue_test.cpp` | `umq_buffer_receive_queue_test` | ops 级(mockcpp;`umq_intrusive_buf_queue.h` 纯头文件直接用例 2 个) |
 | `unit_test/umq/umq_tp_wait_queue_test.cpp` | `umq_tp_wait_queue_test` | ops 级(mockcpp;公开 `Pop` 清空 / 公开 `Push` 填满环隔离 LeakySingleton,容量用例走行为断言) |
+| `unit_test/umq/umq_tx_helper_test.cpp` | `umq_tx_helper_test` | ops 级(mockcpp) |
+| `unit_test/umq/umq_data_rx_ops_test.cpp` | `umq_data_rx_ops_test` | ops 级(mockcpp;mock 全部 `::umq_poll/::umq_post/::umq_buf_alloc/::umq_get_cq_event` C API,`PollRx` 状态机全覆盖) |
+| `unit_test/umq/umq_conn_helper_test.cpp` | `umq_conn_helper_test` | ops 级(mockcpp;`MOCKER_CPP_VIRTUAL` 拦截纯虚 EpollRunner) |
+| `unit_test/umq/umq_tp_tx_epoll_runner_ops_test.cpp` | `umq_tp_tx_epoll_runner_ops_test` | ops 级(mockcpp) |
+| `unit_test/umq/umq_tp_event_epoll_runner_ops_test.cpp` | `umq_tp_event_epoll_runner_ops_test` | ops 级(mockcpp) |
 
 另: `umq_setting_multi_level_test.cpp` 在顶层 CMakeLists 被重复注册为 `ubsocket_umq_setting_multi_level_test`(历史遗留,新测试不要学)。
 
