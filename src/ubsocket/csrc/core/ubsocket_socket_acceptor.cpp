@@ -353,8 +353,20 @@ Result Acceptor::DoAccept(int new_fd, const std::string &peerIp)
 // ======================== 异步 Accept 唤醒初始化 ========================
 void Acceptor::InitWakeupEvent()
 {
-    static std::once_flag initFlag;
-    std::call_once(initFlag, [this]() {
+    /* 进程级一次，与原 static once_flag 语义一致（多监听端口仅首个完成初始化的
+     * 既有限制不在本补丁范围）。bthread 上禁用 std::call_once，原因见
+     * ubsocket_leaky_singleton.h::Instance 的注释。 */
+    static pthread_mutex_t initMtx = PTHREAD_MUTEX_INITIALIZER;
+    static std::atomic<bool> initDone{false};
+    if (initDone.load(std::memory_order_acquire)) {
+        return;
+    }
+    (void)pthread_mutex_lock(&initMtx);
+    if (initDone.load(std::memory_order_relaxed)) {
+        (void)pthread_mutex_unlock(&initMtx);
+        return;
+    }
+    [this]() {
         AsyncAcceptInfo *asyncCtx = EnsureAsyncAcceptCtx();
         if (asyncCtx == nullptr) {
             UBS_VLOG_ERR("async accept: failed to create async accept context, fd=%d\n", raw_fd_);
@@ -390,7 +402,9 @@ void Acceptor::InitWakeupEvent()
         } else {
             UBS_VLOG_ERR("async accept: failed to get AsyncEventPoll for epoll_fd: %d\n", epoll_fd);
         }
-    });
+    }();
+    initDone.store(true, std::memory_order_release);
+    (void)pthread_mutex_unlock(&initMtx);
 }
 
 int Acceptor::Listen(int backlog)

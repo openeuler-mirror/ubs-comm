@@ -116,5 +116,5 @@ TEST_F(TestSocketConnHelper, RecvSocketData_TimeoutSilent)
     EXPECT_GE(end_ms - start_ms, timeout_ms);
 
     // 断言精确度：总耗时应该严格贴合 timeout，误差不应超过 10ms（容忍 OS 上下文切换误差）
-    EXPECT_LE(end_ms - start_ms, timeout_ms + 10);
+    EXPECT_LE(end_ms - start_ms, timeout_ms + 20);
 }

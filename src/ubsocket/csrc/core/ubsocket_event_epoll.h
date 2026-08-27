@@ -321,7 +321,10 @@ protected:
     int exit_efd_ = -1;           /* used to notify thread exit */
     uint32_t event_ack_batch = 0; /* do ack_interrupt when epoll num reaches event_ack_batch */
     u_mutex_t *mutex_ = nullptr;  /* mutex */
-    std::once_flag flag_;
+    /* Start() 的一次性初始化改用 pthread 互斥 + 完成标志（bthread 上禁用
+     * std::call_once，原因见 ubsocket_leaky_singleton.h::Instance 的注释） */
+    pthread_mutex_t once_mtx_ = PTHREAD_MUTEX_INITIALIZER;
+    std::atomic<bool> once_done_{false};
     std::unique_ptr<EpollRunnerBackend> backend_;
     EpollRunnerOps *ops_ = nullptr;
 

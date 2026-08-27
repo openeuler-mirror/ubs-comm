@@ -257,7 +257,16 @@ template <EpollRunnerType T>
 int EpollRunner<T>::Start()
 {
     int result = 0;
-    std::call_once(flag_, [this, &result]() {
+    // 与原 std::call_once 语义一致：仅首个调用者执行初始化，后续调用直接返回 0
+    if (once_done_.load(std::memory_order_acquire)) {
+        return result;
+    }
+    (void)pthread_mutex_lock(&once_mtx_);
+    if (once_done_.load(std::memory_order_relaxed)) {
+        (void)pthread_mutex_unlock(&once_mtx_);
+        return result;
+    }
+    [this, &result]() {
         mutex_ = LockRegistry::LOCK_OPS.create(LT_EXCLUSIVE);
         if (mutex_ == nullptr) {
             UBS_VLOG_ERR("async_epoll g_external_lock_ops.create(LT_EXCLUSIVE) failed.");
@@ -330,7 +339,9 @@ int EpollRunner<T>::Start()
             return -1;
         }
         return 0;
-    });
+    }();
+    once_done_.store(true, std::memory_order_release);
+    (void)pthread_mutex_unlock(&once_mtx_);
     return result;
 }
 
