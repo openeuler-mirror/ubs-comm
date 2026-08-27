@@ -230,6 +230,7 @@ target_link_libraries(<test_name> PRIVATE
 9. **`IO_SIZE_MB` 是宏** — `ubsocket_defines.h` 中定义,测试不可重定义为 `constexpr`
 10. **单例测试必须清理** — LeakySingleton 显式 unregister;类单例 `ReleaseAll()`;`ProbeManager::GetInstance().Stop()`(详见 `modules/common.md` §单例清理三件套)
 11. **`UBS_VLOG_ERR` 行宽 120** — 超宽字符串拆分为相邻字面量,续行与调用位置缩进对齐,非列 0
+12. **mock 漏挂载 = 静默打真实库(假阳性)** — 想覆盖某 API 失败路径却忘挂 `MOCKER_CPP`,adapter 后端会直接调真实 `::umq_xxx`;若真实库对该输入恰好也返回失败(如非法句柄),用例"通过"但断言依赖库副作用(如未初始化句柄的 errno),`g_xxxRet` 注入值成死代码,且库行为一变就挂。**失败路径用例写完必须自查: 注入的 mock 全局是否有对应的 `MOCKER_CPP` 挂载**(umq_transport_pool_test 实战,审查硬违规)
 
 ## 9. 评审清单(提测前逐项勾选)
 
