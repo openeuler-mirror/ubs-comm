@@ -58,7 +58,7 @@ static int MockUmqPoll(uint64_t umqh, umq_io_option_t *option, umq_buf_t **buf, 
     for (uint32_t i = 0; i < n; ++i) {
         buf[i] = g_cqeBufs[i];
     }
-    return g_pollNum;
+    return static_cast<int>(n);
 }
 
 /* ---- ::umq_buf_free mock 状态 ---- */
