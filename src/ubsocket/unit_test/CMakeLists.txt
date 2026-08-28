@@ -864,6 +864,7 @@ target_link_libraries(ubsocket_link_trace_test
   PRIVATE
     ubsocket_static
     boundscheck
+    mockcpp
     GTest::gtest_main
     pthread
 )
@@ -1094,6 +1095,23 @@ target_sources(ubsocket_wakeup_event_test
   PRIVATE
     ubsocket_wakeup_event_test.cpp
 )
+
+add_executable(ubsocket_iobuf_test "")
+add_test(NAME ubsocket_iobuf_test COMMAND ubsocket_iobuf_test)
+set_target_properties(ubsocket_iobuf_test PROPERTIES RUNTIME_OUTPUT_DIRECTORY ${PROJECT_BINARY_DIR})
+
+target_compile_features(ubsocket_iobuf_test PRIVATE cxx_std_17)
+target_compile_definitions(ubsocket_iobuf_test PRIVATE UBSOCKET_UNIT_TEST)
+target_compile_options(ubsocket_iobuf_test PRIVATE -fno-access-control)
+target_include_directories(ubsocket_iobuf_test PRIVATE
+    ${UBSOCKET_BASE_DIR}/csrc
+    ${UBSOCKET_BASE_DIR}/csrc/iobuf
+    ${UBSOCKET_BASE_DIR}/include
+)
+target_link_libraries(ubsocket_iobuf_test PRIVATE
+    ubsocket_static GTest::gtest_main pthread
+)
+target_sources(ubsocket_iobuf_test PRIVATE ubsocket_iobuf_test.cpp)
 
 add_executable(ubsocket_socket_acceptor_test "")
 add_test(NAME ubsocket_socket_acceptor_test COMMAND ubsocket_socket_acceptor_test)

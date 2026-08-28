@@ -9,7 +9,11 @@
 #include <unistd.h>
 
 #include <cstdlib>
+#include <cstring>
 
+#include <mockcpp/mockcpp.hpp>
+
+#include <netinet/tcp.h>
 #include "common/ubsocket_link_trace.h"
 #include "common/ubsocket_logger.h"
 
@@ -40,6 +44,15 @@ __attribute__((noinline)) static long CallAcceptQueueWaitMs(int fd)
 __attribute__((noinline)) static long CallPendingBytes(int fd)
 {
     return LinkTrace::PendingBytes(fd);
+}
+
+static int MockGetsockoptSuccess(int, int, int, void *optval, socklen_t *optlen)
+{
+    auto *info = static_cast<tcp_info *>(optval);
+    std::memset(info, 0, sizeof(*info));
+    info->tcpi_last_ack_recv = 7;
+    *optlen = sizeof(*info);
+    return 0;
 }
 
 __attribute__((noinline)) static void CallLinkTraceMacro(int fd, const char *stage)
@@ -124,10 +137,9 @@ TEST_F(LinkTraceTest, AcceptQueueWaitMs_InvalidFd_ReturnsMinus1)
 
 TEST_F(LinkTraceTest, AcceptQueueWaitMs_ValidTcpSocket)
 {
-    int fd = socket(AF_INET, SOCK_STREAM, 0);
-    ASSERT_GE(fd, 0);
-    CallAcceptQueueWaitMs(fd);
-    close(fd);
+    MOCKER_CPP(::getsockopt).stubs().will(invoke(MockGetsockoptSuccess));
+    EXPECT_EQ(CallAcceptQueueWaitMs(42), 7L);
+    GlobalMockObject::verify();
 }
 
 TEST_F(LinkTraceTest, PendingBytes_InvalidFd_ReturnsMinus1)
@@ -138,10 +150,11 @@ TEST_F(LinkTraceTest, PendingBytes_InvalidFd_ReturnsMinus1)
 
 TEST_F(LinkTraceTest, PendingBytes_ValidSocket_NoData)
 {
-    int fd = socket(AF_INET, SOCK_STREAM, 0);
-    ASSERT_GE(fd, 0);
-    EXPECT_EQ(CallPendingBytes(fd), 0L);
-    close(fd);
+    int pipefd[2];
+    ASSERT_EQ(pipe(pipefd), 0);
+    EXPECT_EQ(CallPendingBytes(pipefd[0]), 0L);
+    close(pipefd[0]);
+    close(pipefd[1]);
 }
 
 TEST_F(LinkTraceTest, PendingBytes_ValidSocketPipe_WithData)

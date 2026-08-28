@@ -21,4 +21,12 @@
 
 ## 边界清单
 
-(占位——本模块无 .cpp 认领任务;如顺带覆盖 `.h` 中边界敏感 inline 代码,在此登记实例。规则见 `ut-gen/SKILL.md` §2 质量加固目标;iobuf 层候选: `Block` ABI 的 `sizeof`/字段偏移锁定、headroom 恰等于 `sizeof(Block)` 的零拷贝边界)。
+| 判定点 | 边界值(+相邻值) | 对应用例 |
+|--------|----------------|----------|
+| `Block::Full`/`LeftSpace` | `size = cap - 1`、`size = cap` | `Block_ConstructorAndSpaceState` |
+| `Block::DecRef` | `nshared = 2`、`nshared = 1` | `Block_ReferenceAndLinkedListOperations` |
+| `CutAndInsertAfter` 空输入 | 空 cache、`block == nullptr`，以及非空 cache + `nullptr` | `CutAndInsertAfter_EmptyOrNullInputReturnsZero` |
+| partial block 截断 | `cut_size < partial.length`、`cut_size == partial.length`、`cut_size = 0` | `CutAndInsertAfter_PartialBlockCanBeConsumedInPieces`、`CutAndInsertAfter_ZeroCutKeepsPartialBlock` |
+| 多 block 截断 | 首 block 后遇到 non-first block、cut 超过总 cache 长度 | `CutAndInsertAfter_NonFirstBlockStopsBeforeCut`、`CutAndInsertAfter_CutBeyondAllBlocksReturnsAvailableBytes` |
+| output 链拼接 | output 已有 next block | `CutAndInsertAfter_PreservesExistingOutputChain` |
+| Flush 生命周期 | 仅缓存链、partial block、partial + 剩余缓存链 | `InsertAndFlush_ReleasesAllCachedBlocks`、`Flush_WithPartialBlock_ReleasesPartialReference`、`Flush_WithPartialAndRemainingBlocks_ClearsBothLists` |
