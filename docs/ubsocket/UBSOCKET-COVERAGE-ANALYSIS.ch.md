@@ -9,23 +9,17 @@
 | 项 | 值 |
 |----|----|
 | 快照日期 | 2026-08-28 |
-| 最近刷新人 | AI(opencode) — `ubsocket_trace.{h,cpp}` 分支覆盖修复 |
-| 生成方式 | `make coverage`(见 §10) |
-| 工具链 | gtest 1.12.1 / mockcpp v2.7 / lcov 2.5 |
-| 测试现状 | 34 个 target / 865 个 case,34/34 通过 |
-| 报告文件数 | 128(50 `.cpp` + 78 `.h`) |
-| 快照日期 | 2026-08-27 |
-| 最近刷新人 | yankai |
+| 最近刷新人 | wangshun-1999 |
 | 生成方式 | `build/build_umq_and_ubsocket.sh`(USE_URMA_STUB=on UMQ_BUILD=on UBSOCKET_UT=on UBSOCKET_COVERAGE=on,见 §10) |
 | 工具链 | gtest 1.12.1 / mockcpp v2.7 / lcov 1.16 |
-| 测试现状 | 47 个 target / 1540 个 case,47/47 通过 |
+| 测试现状 | 53 个 target / 1876 个 case,53/53 通过 |
 | 报告文件数 | 121(47 `.cpp` + 74 `.h`) |
 
 ## 2. 全局指标
 
 | 行 | 函数 | 分支 |
 |----|------|------|
-| 49.9%(6824/13686) | 67.7%(1084/1602) | 37.5%(5650/15050) |
+| 65.5%(9215/14074) | 81.6%(1342/1645) | 45.7%(7234/15836) |
 
 ## 3. 覆盖率政策(口径)
 
@@ -37,16 +31,15 @@
 
 | 模块 | 文件数 | 行% | 函数% | 分支% |
 |------|-------|-----|-------|-------|
-| common | 29 | 94.9 | 89.3 | 70.0 |
-| core | 24 | 48.5 | 68.0 | 29.2 |
-| core/umq | 33 | 58.5 | 69.4 | 41.1 |
+| common | 29 | 95.1 | 95.6 | 70.1 |
+| core | 24 | 48.7 | 68.1 | 29.2 |
+| core/umq | 33 | 68.6 | 80.2 | 47.2 |
 | iobuf | 2 | 53.1 | 66.7 | 29.5 |
-| profiling | 28 | 15.9 | 25.2 | 9.3 |
+| profiling | 28 | 79.2 | 89.3 | 48.4 |
 | top-level | 5 | 1.9 | 4.3 | 1.9 |
-| **全仓** | **121** | **49.9** | **67.7** | **37.5** |
+| **全仓** | **121** | **65.5** | **81.6** | **45.7** |
 注: iobuf 唯一的 `.cpp`(`ubsocket_zcopy_adapter.cpp`)无可执行行未纳入(见 §7),两行数据全部来自 `.h`。
 
-## 5. 逐文件明细(.cpp,51 个)
 ## 5. 逐文件明细(.cpp,47 个)
 
 > 认领与分工的输入表。文件路径相对 `csrc/<模块>/`;行数 = 可执行行(LF);百分比 = 行 / 函数 / 分支。`0.0` 即零覆盖。
@@ -54,49 +47,6 @@
 
 | 模块 | 文件 | 行数 | 行% | 函数% | 分支% |
 |------|------|-----|-----|-------|-------|
-| common | ubsocket_global_setting.cpp | 177 | 42.4 | 40.0 | 36.4 |
-| common | ubsocket_link_trace.cpp | 10 | 0.0 | 0.0 | 0.0 |
-| common | ubsocket_lock.cpp | 143 | 47.6 | 61.9 | 19.1 |
-| common | ubsocket_port_cooldown.cpp | 17 | 100.0 | 100.0 | 61.1 |
-| common | ubsocket_signal_handler.cpp | 4 | 100.0 | 100.0 | 56.2 |
-| common | ubsocket_thread_pool.cpp | 86 | 87.2 | 100.0 | 49.2 |
-| core | ubsocket_bigdata.cpp | 1422 | 3.2 | 17.0 | 0.9 |
-| core | ubsocket_core_types.cpp | 21 | 90.5 | 100.0 | 43.9 |
-| core | ubsocket_data_rx.cpp | 103 | 0.0 | 0.0 | 0.0 |
-| core | ubsocket_data_tx.cpp | 74 | 0.0 | 0.0 | 0.0 |
-| core | ubsocket_event_epoll.cpp | 550 | 0.0 | 0.0 | 0.0 |
-| core | ubsocket_socket.cpp | 114 | 0.0 | 0.0 | 0.0 |
-| core | ubsocket_socket_acceptor.cpp | 199 | 1.5 | 6.2 | 0.6 |
-| core | ubsocket_socket_connector.cpp | 47 | 0.0 | 0.0 | 0.0 |
-| core | ubsocket_socket_helper.cpp | 267 | 19.1 | 20.0 | 7.3 |
-| core | ubsocket_tx_cqe_poller.cpp | 392 | 56.6 | 62.5 | 33.6 |
-| core | ubsocket_wakeup_event.cpp | 48 | 0.0 | 0.0 | 0.0 |
-| core/umq | umq_backend.cpp | 349 | 0.0 | 0.0 | 0.0 |
-| core/umq | umq_buffer_receive_queue.cpp | 208 | 0.0 | 0.0 | 0.0 |
-| core/umq | umq_conn_helper.cpp | 159 | 0.0 | 0.0 | 0.0 |
-| core/umq | umq_data_rx_ops.cpp | 286 | 0.0 | 0.0 | 0.0 |
-| core/umq | umq_data_tx_ops.cpp | 491 | 4.7 | 18.2 | 2.0 |
-| core/umq | umq_errno_converter.cpp | 73 | 82.2 | 100.0 | 88.2 |
-| core/umq | umq_setting.cpp | 209 | 14.4 | 43.8 | 5.3 |
-| core/umq | umq_share_jfr_epoll_runner_ops.cpp | 371 | 25.9 | 66.7 | 10.1 |
-| core/umq | umq_socket.cpp | 498 | 15.7 | 36.1 | 5.7 |
-| core/umq | umq_socket_acceptor.cpp | 324 | 0.0 | 0.0 | 0.0 |
-| core/umq | umq_socket_connector.cpp | 402 | 28.4 | 50.0 | 13.8 |
-| core/umq | umq_tp_event_epoll_runner_ops.cpp | 19 | 0.0 | 0.0 | 0.0 |
-| core/umq | umq_tp_tx_epoll_runner_ops.cpp | 148 | 0.0 | 0.0 | 0.0 |
-| core/umq | umq_tp_wait_queue.cpp | 66 | 0.0 | 0.0 | 0.0 |
-| core/umq | umq_transport_pool.cpp | 229 | 0.0 | 0.0 | 0.0 |
-| core/umq | umq_tx_helper.cpp | 314 | 5.4 | 20.0 | 3.7 |
-| profiling | ubsocket_prof_tracepoint_combiner.cpp | 50 | 52.0 | 60.0 | 24.4 |
-| profiling | ubsocket_prof_tracepoint_combiner_ext.cpp | 53 | 90.6 | 100.0 | 58.9 |
-| profiling | ubsocket_prof_tracepoint_dumper.cpp | 9 | 77.8 | 100.0 | 25.0 |
-| profiling | ubsocket_prof_tracepoint_dumper_ext.cpp | 9 | 77.8 | 100.0 | 25.0 |
-| profiling | ubsocket_prof_tracer.cpp | 99 | 64.6 | 71.4 | 28.7 |
-| profiling | ubsocket_prof_tracer_ext.cpp | 144 | 92.4 | 100.0 | 64.9 |
-| profiling | stat_exporter.cpp | 170 | 99.4 | 100.0 | 67.1 |
-| profiling | statistics.cpp | 48 | 97.9 | 100.0 | 69.7 |
-| profiling | ubsocket_trace.cpp | 44 | 100.0 | 100.0 | 66.7 |
-| profiling | ubsocket_prof.cpp | 55 | 49.1 | 60.0 | 21.1 |
 | common | common/ubsocket_global_setting.cpp | 177 | 99.4 | 100.0 | 98.7 |
 | common | common/ubsocket_lock.cpp | 149 | 92.6 | 100.0 | 71.4 |
 | common | common/ubsocket_thread_pool.cpp | 86 | 94.2 | 90.0 | 61.2 |
@@ -104,7 +54,7 @@
 | common | common/ubsocket_link_trace.cpp | 10 | 100.0 | 100.0 | 87.5 |
 | common | common/ubsocket_signal_handler.cpp | 4 | 100.0 | 100.0 | 100.0 |
 | core | core/ubsocket_bigdata.cpp | 1484 | 3.6 | 15.5 | 1.4 |
-| core | core/ubsocket_event_epoll.cpp | 559 | 98.4 | 75.6 | 64.5 |
+| core | core/ubsocket_event_epoll.cpp | 559 | 98.4 | 75.6 | 64.3 |
 | core | core/ubsocket_socket_helper.cpp | 439 | 26.7 | 46.4 | 13.3 |
 | core | core/ubsocket_tx_cqe_poller.cpp | 392 | 85.7 | 87.5 | 66.8 |
 | core | core/ubsocket_socket_acceptor.cpp | 209 | 93.3 | 93.8 | 62.7 |
@@ -114,11 +64,11 @@
 | core | core/ubsocket_wakeup_event.cpp | 48 | 100.0 | 100.0 | 83.3 |
 | core | core/ubsocket_socket_connector.cpp | 47 | 97.9 | 100.0 | 58.6 |
 | core | core/ubsocket_core_types.cpp | 21 | 100.0 | 100.0 | 47.0 |
-| core/umq | core/umq/umq_socket.cpp | 650 | 12.6 | 30.4 | 6.7 |
+| core/umq | core/umq/umq_socket.cpp | 650 | 22.2 | 50.0 | 11.1 |
 | core/umq | core/umq/umq_data_tx_ops.cpp | 496 | 94.8 | 100.0 | 61.0 |
 | core/umq | core/umq/umq_socket_connector.cpp | 402 | 28.4 | 50.0 | 18.4 |
-| core/umq | core/umq/umq_share_jfr_epoll_runner_ops.cpp | 384 | 27.6 | 77.8 | 13.9 |
-| core/umq | core/umq/umq_backend.cpp | 349 | 0.0 | 0.0 | 0.0 |
+| core/umq | core/umq/umq_share_jfr_epoll_runner_ops.cpp | 384 | 26.6 | 77.8 | 12.7 |
+| core/umq | core/umq/umq_backend.cpp | 349 | 97.4 | 100.0 | 74.3 |
 | core/umq | core/umq/umq_socket_acceptor.cpp | 325 | 18.2 | 21.4 | 11.7 |
 | core/umq | core/umq/umq_tx_helper.cpp | 314 | 97.1 | 100.0 | 78.6 |
 | core/umq | core/umq/umq_data_rx_ops.cpp | 290 | 100.0 | 100.0 | 62.1 |
@@ -130,55 +80,29 @@
 | core/umq | core/umq/umq_errno_converter.cpp | 73 | 83.6 | 100.0 | 89.7 |
 | core/umq | core/umq/umq_tp_wait_queue.cpp | 66 | 97.0 | 100.0 | 78.8 |
 | core/umq | core/umq/umq_tp_event_epoll_runner_ops.cpp | 19 | 100.0 | 100.0 | 68.8 |
-| profiling | profiling/statistics/stat_exporter.cpp | 172 | 0.0 | 0.0 | 0.0 |
-| profiling | profiling/impl/ubsocket_prof_tracer_ext.cpp | 150 | 0.0 | 0.0 | 0.0 |
+| profiling | profiling/statistics/stat_exporter.cpp | 172 | 99.4 | 93.8 | 68.9 |
+| profiling | profiling/impl/ubsocket_prof_tracer_ext.cpp | 150 | 92.7 | 100.0 | 86.8 |
 | profiling | profiling/impl/ubsocket_prof_tracer.cpp | 99 | 82.8 | 100.0 | 76.1 |
 | profiling | profiling/ubsocket_prof.cpp | 55 | 61.8 | 100.0 | 32.1 |
-| profiling | profiling/impl/ubsocket_prof_tracepoint_combiner_ext.cpp | 40 | 0.0 | 0.0 | 0.0 |
+| profiling | profiling/statistics/statistics.cpp | 48 | 97.9 | 100.0 | 81.0 |
 | profiling | profiling/impl/ubsocket_prof_tracepoint_combiner.cpp | 44 | 86.4 | 80.0 | 63.6 |
-| profiling | profiling/statistics/statistics.cpp | 48 | 0.0 | 0.0 | 0.0 |
-| profiling | profiling/trace/ubsocket_trace.cpp | 44 | 0.0 | 0.0 | 0.0 |
+| profiling | profiling/trace/ubsocket_trace.cpp | 44 | 100.0 | 88.9 | 80.0 |
+| profiling | profiling/impl/ubsocket_prof_tracepoint_combiner_ext.cpp | 40 | 85.0 | 75.0 | 56.2 |
 | profiling | profiling/impl/ubsocket_prof_tracepoint_dumper.cpp | 9 | 77.8 | 100.0 | 50.0 |
-| profiling | profiling/impl/ubsocket_prof_tracepoint_dumper_ext.cpp | 9 | 0.0 | 0.0 | 0.0 |
+| profiling | profiling/impl/ubsocket_prof_tracepoint_dumper_ext.cpp | 9 | 77.8 | 100.0 | 50.0 |
 | top-level | ubsocket_sock.cpp | 180 | 5.6 | 7.4 | 4.6 |
 | top-level | ubsocket.cpp | 169 | 0.0 | 0.0 | 0.0 |
 | top-level | ubsocket_data.cpp | 101 | 0.0 | 0.0 | 0.0 |
 | top-level | ubsocket_epoll.cpp | 68 | 0.0 | 0.0 | 0.0 |
-| top-level | ubsocket_sock.cpp | 180 | 5.6 | 7.4 | 4.1 |
-| under_api | dl_api.cpp | 25 | 0.0 | 0.0 | 0.0 |
-| under_api | dl_libc_api.cpp | 124 | 0.0 | 0.0 | 0.0 |
-| under_api | dl_urma_api.cpp | 267 | 0.0 | 0.0 | 0.0 |
 
-## 6. 零覆盖 .h(12 个,共 1372 行)
+## 6. 零覆盖 .h(2 个,共 59 行)
 
 > 仅列零覆盖的 `.h`;部分覆盖的 `.h` 在 `coverage_report/index.html` 查。文件路径相对 `csrc/<模块>/`。
 > 刷新: 用 §10 命令 C 的输出整表替换本节。
 
 | 模块 | 文件 | 行数 |
 |------|------|-----|
-| common | ubsocket_link_trace.h | 11 |
-| common | ubsocket_profiling.h | 20 |
-| core | ubsocket_bigdata_order.h | 51 |
-| core | ubsocket_wakeup_event.h | 5 |
-| core/umq | umq_buf_converter.h | 30 |
-| core/umq | umq_buffer_receive_queue.h | 4 |
-| core/umq | umq_intrusive_buf_queue.h | 47 |
-| core/umq | umq_socket_acceptor.h | 5 |
-| core/umq | umq_tp_event_epoll_runner_ops.h | 8 |
-| core/umq | umq_tp_tx_epoll_runner_ops.h | 18 |
-| core/umq | umq_tp_wait_queue.h | 14 |
-| core/umq | umq_transport_pool.h | 7 |
 | core | core/ubsocket_bigdata_order.h | 51 |
-| core/umq | core/umq/umq_eid_table.h | 98 |
-| profiling | profiling/statistics/statistics.h | 667 |
-| profiling | profiling/statistics/ubsocket_print_stats_mgr.h | 198 |
-| profiling | profiling/impl/ubsocket_prof_tracepoint_ext.h | 108 |
-| profiling | profiling/impl/ubsocket_prof_tracepoint_dumper_ext.h | 158 |
-| profiling | profiling/statistics/cli_message.h | 39 |
-| profiling | profiling/impl/ubsocket_prof_tracepoint_group_ext.h | 24 |
-| profiling | profiling/impl/ubsocket_prof_tracer_ext.h | 15 |
-| profiling | profiling/statistics/stat_exporter.h | 5 |
-| profiling | profiling/impl/ubsocket_prof_tracepoint_combiner_ext.h | 1 |
 | top-level | ubsocket_struct_helper.h | 8 |
 
 ## 7. 未纳入报告的文件(11 个)

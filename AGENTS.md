@@ -34,6 +34,7 @@ ctest 从仓库根执行: `ctest --test-dir src/ubsocket/build --output-on-failu
 
 **构建选项补充:**
 - `USE_URMA_STUB`(optional, default `OFF`): 无完整 URMA SDK 时设为 `ON`，使用 `src/hcom/umq/stub/urma/` 下的 stub 头文件构建 UMQ。
+- **本地缺 3rdparty urma 头时必须 `USE_URMA_STUB=on` 构建**(`build/build_umq_and_ubsocket.sh` 默认 `OFF`): 全局构建/刷覆盖率统一用 `USE_URMA_STUB=on UMQ_BUILD=on UBSOCKET_UT=on UBSOCKET_COVERAGE=on bash build/build_umq_and_ubsocket.sh`。**勿在已配置的 build 目录裸跑 `cmake ..`** — 会覆盖缓存里的 `USE_URMA_STUB` 配置破坏构建;如需重新配置,显式带 `-DUSE_URMA_STUB=ON`。
 
 ### Bazel (alternative)
 ```bash
@@ -79,7 +80,7 @@ HCOM_BUILD_TESTS=on ./build_bazel.sh          # falls back to CMake for UT (no B
 - `-DMOCK_VERBS` enables fake ibverbs stub
 - Test fixture pattern: `class <Module>Test : public testing::Test`, `TEST_F(<Module>Test, <Scenario>)`(如 `UmqConnectorOpsTest`,与 ut-gen §4 命名约定一致)
 - HCOM test binaries: `hcom_ut` (UT), `hcom_test` (LLT)
-- UBSocket test binaries: 47 个 target / 1540 个 case(顶层 `unit_test/` 31 个 + `unit_test/umq/` 15 个 + `unit_test/profiling/` 1 个),完整清单以 `src/ubsocket/unit_test/CMakeLists.txt` 为准;注: `umq_setting_multi_level_test.cpp` 历史遗留被顶层与 `umq/` 各注册一次(对应 `ubsocket_umq_setting_multi_level_test` 与 `umq_setting_multi_level_test` 两个 target)
+- UBSocket test binaries: 53 个 target / 1876 个 case(2026-08-28 实测 `ctest --show-only=json-v1`),完整清单以 `src/ubsocket/unit_test/CMakeLists.txt` 为准;注: `umq_setting_multi_level_test.cpp` 历史遗留被顶层与 `umq/` 各注册一次(对应 `ubsocket_umq_setting_multi_level_test` 与 `umq_setting_multi_level_test` 两个 target)
 - 已删除: `umq_ops_errno_test`、`mock_infrastructure_test`、`iobuf_zcopy_adapter_test` — commit `61db74c0` 连同 `unit_test/stub/` 基础设施(含 `fake_epoll_static` 等)整体删除
 
 ### UT约束

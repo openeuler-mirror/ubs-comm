@@ -27,6 +27,7 @@
 | `unit_test/umq/umq_conn_helper_test.cpp` | `umq_conn_helper_test` | ops 级(mockcpp;`MOCKER_CPP_VIRTUAL` 拦截纯虚 EpollRunner) |
 | `unit_test/umq/umq_tp_tx_epoll_runner_ops_test.cpp` | `umq_tp_tx_epoll_runner_ops_test` | ops 级(mockcpp) |
 | `unit_test/umq/umq_tp_event_epoll_runner_ops_test.cpp` | `umq_tp_event_epoll_runner_ops_test` | ops 级(mockcpp) |
+| `unit_test/umq/umq_backend_test.cpp` | `umq_backend_test` | ops 级(mockcpp;`MOCKER` 挂 SocketConnHelper 静态方法、挂载 helper 提取、`umq_eid_table.h` 顺带覆盖) |
 
 另: `umq_setting_multi_level_test.cpp` 在顶层 CMakeLists 被重复注册为 `ubsocket_umq_setting_multi_level_test`(历史遗留,新测试不要学)。
 
@@ -129,10 +130,10 @@
 
 > **状态**: 已合入(协调页 done,commit `ae60b08e`);实测陷阱见 §特有陷阱 #14。`-EFLOWCTL_FATAL`/`-EFLOWCTL_EAGAIN` 是 Convert 表独立表项,删其用例会掉分支——勿并入 EFLOWCTL 主用例。
 
-### umq_socket.cpp(认领中)
+### umq_socket.cpp(待认领)
 
 > 研究文档范围不含 `umq_socket*`(见 UBSOCKET-UMQ-CORE-UT-RESEARCH.ch.md 头注),无现成边界清单。
-> **认领人先在此登记边界敏感判定点再写用例**(维护纪律);638 行,起点行 12.9%/分支 6.8%(数据源 §5,data_tx_ops_test 顺带)。依赖: socket 状态机、ArraySet 全局注册、`DataPlaneTable::Live`(umq_socket.cpp:957-1013 实现体)。
+> **认领人先在此登记边界敏感判定点再写用例**(维护纪律);650 行,起点行 22.2%/分支 11.1%(数据源 §5,umq_socket_connector_test、data_tx_ops_test 等顺带)。依赖: socket 状态机、ArraySet 全局注册、`DataPlaneTable::Live`(umq_socket.cpp:957-1013 实现体)。
 
 ### umq_setting.cpp
 
@@ -193,6 +194,7 @@
 | 判定点 | 边界值(+相邻值) | 位置 |
 |--------|----------------|------|
 | 重复初始化守卫 | `UMQ_INITED` static bool: 首次 Init 成功、再次 Init 直接返回(测试 SetUp 需置 false) | `:40` |
+| LINK_SELECTION_POLICY 三目 | bonding+backup → `BONDING_BACKUP`;bonding 非 backup → `BONDING_ROUTE`;RAW → `RAW_DEVICE`(BONDING_ROUTE 分支已补用例,`:118` 全覆盖) | `:116-119` |
 | 设备名长度上限 | `UMQ_DEV_NAME.length() >= DEV_NAME_STR_LEN_MAX(64)` → 失败;`>= UMQ_DEV_NAME_SIZE` → 失败;sprintf 返回值 `ret < 0 || ret >= UMQ_DEV_NAME_SIZE` 截断判定 | `:253`、`:325`、`:263-264` |
 | 设备名匹配分支 | `strncmp(name, "udma", 4) == 0`;`strstr(name, "bonding_dev")`;`strcmp(name, "bonding_dev_0")` | `:246`、`:269`、`:311` |
 | 设备枚举数量边界 | `devCount <= 0` → 失败;`bondingIndex == -1 || bondingIndex > devCount || eid_cnt == 0` → 失败 | `:297/341`、`:319` |
@@ -253,6 +255,20 @@
     - **mock 全局数据喂不进成员**: 直接调用被测类私有方法时(如 `CreateOneTp`),方法读的是成员 `route_list_tp_` 而非 mock 全局(`g_mockRoutes` 只供走 `MockGetRouteList` 的 WarmUp 路径)。漏预填 → route_num=0 → `all_ports.empty()` → 返回 UBS_ERROR,EXPECT_EQ 失败且无 crash(不像 OOM 那样直接暴露)。修复: 设置 helper(`SetRouteList`)同步写 `UmqTransportPool::Instance().route_list_tp_`,与真实 GetRouteList 填充路径语义一致;空 route 用例靠 SetUp 的 `ResetPoolState` 清 route_num=0,顺序无关
     - **`RebuildTp_Success` 内部 CreateOneTp 走真实 route 选择**: 重建成功用例必须预填 route 数据,否则重建阶段返回 UBS_ERROR
     - **`operator[]` 副作用即断言点**: `umq_tp_pool[main_umqh][tp_idx]` 在 `umq_interrupt_fd_get` 失败前已插入空 fd_vec 条目——失败用例断言 `pool.umq_tp_pool[handle].size()==1` 验证"条目已插入但 fd 为空"
+16. **`umq_backend_test` 实战陷阱**(2026-08-27):
+    - **`LoadEnv` 对非法 env 只警告不阻断**: `GetEnvAndValidate` 失败仅打警告并跳过(不 return),`LoadEnv` 恒返回 `UBS_OK`;`UmqSetting::Init()` 唯一失败路径是 `VerifySetting`(`Validator.Validate` 区间校验失败 → `UBS_INVALID_PARAM` + `errno=EINVAL`)。所以"非法环境变量"用例用 `setenv` 测不到 `UmqBackend::Init` 的 `:47-49` 失败分支,必须直接置静态成员(`UmqSetting::UMQ_MEM_POOL_MAX_SIZE_MB = 0`)触发 VerifySetting 失败
+    - **`UmqCleanup` 链路上所有 `::umq_*` 必须挂 mock**: 走到 `CreateShareMainUmq` 成功再失败的用例(Prefill/JfrMonitor/WarmUp 失败)会 `UmqCleanup → DestroyShareMainUmq → umq_destroy`(EidTable 里有 handle);漏挂 `::umq_destroy` 会真实调 libumq.so 对假 handle 解引用 → **SEGV**(不是静默失败)。同理 `::umq_uninit` 必挂
+    - **`umq_create` 计数断言必须用 invoke 而非 returnValue**: `returnValue(g_mockCreateRet)` 不经过计数函数,`g_mockUmqCreateCnt` 恒为 0(断言静默失败)。统一 `MOCKER_CPP(::umq_create).stubs().will(invoke(&MockUmqCreate))`,invoke 内 `++cnt` 并返回 `g_mockCreateRet`
+    - **`::umq_stats_tp_perf_stop` 返回 int 不是 void**: mock 签名用 `static int`(声明见 umq_dfx_api.h),void 签名会在调用时抛 `mockcpp::Exception` terminate
+    - **类静态方法用 `MOCKER` 不用 `MOCKER_CPP`**(见 SKILL.md §5 三选表): `SocketConnHelper::GetCurrentProcessSocketId/GetSocketIdsViaNumaSysfs` 是 static,挂载统一收进 `MountSocketIdMocks()` helper;`returnValue` 直挂静态方法返回值,计数或动态值用 `invoke`(同 `umq_create` 规则)
+    - **code-review 修复模式**: 同值 `.will(returnValue(0)).then(returnValue(0))` 链是冗余;断言增强用 `errno=EINVAL` + `EXPECT_EQ(errno, EINVAL)`;删除与已有用例同打同一行的冗余用例(如 `CreateShareMainUmq_Bonding_EmptyRouteList` 与 `GetRouteListFail` 同打 `:385`);死 mock 函数删除见 SKILL.md 陷阱 #13
+
+### umq_backend.cpp 死代码豁免(4 处)
+
+1. `:263-264` AddUbDev 的 sprintf 截断检查 — `dev_info` 由 `strncpy(..., DEV_NAME_STR_LEN_MAX - 1)` 产生 ≤63 字符,sprintf 返回值恒 <64,`ret < 0 || ret >= UMQ_DEV_NAME_SIZE` 不可达
+2. `:326-328` FindDevName 的 `UMQ_DEV_NAME.size() >= UMQ_DEV_NAME_SIZE` — 源串由 `strncpy(name, ..., UMQ_DEV_NAME_SIZE - 1)` 封顶,std::string 长度恒 ≤63,无法安全构造 64+ 字符名(char[64] null 终止约束)
+3. `:450/456` CreateShareMainUmq 的 `strncpy(...) == nullptr` — C 库 `strncpy` 恒返回 dst,恒非 nullptr
+4. `:319` `bondingIndex > devCount` — `bondingIndex` 在 `index < devCount` 循环内赋值,恒 ≤devCount-1,不可达(相邻分支 `==-1` 与 `eid_cnt==0` 已有用例覆盖)
 
 ## 测试范例
 
