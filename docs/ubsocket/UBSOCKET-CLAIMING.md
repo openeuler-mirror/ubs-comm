@@ -88,7 +88,7 @@ cd src/ubsocket/build && make coverage
 | ubsocket_tx_cqe_poller.cpp | | unclaimed | |
 | ubsocket_socket_helper.cpp | | unclaimed | |
 | ubsocket_socket_acceptor.cpp | yankai | done | ubsocket_socket_acceptor_test |
-| ubsocket_socket.cpp | | unclaimed | |
+| ubsocket_socket.cpp | yankai | in process | ubsocket_socket_test |
 | ubsocket_data_rx.cpp | | unclaimed | |
 | ubsocket_data_tx.cpp | | unclaimed | |
 | ubsocket_wakeup_event.cpp | | unclaimed | |
