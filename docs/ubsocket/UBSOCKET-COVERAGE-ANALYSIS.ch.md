@@ -9,17 +9,17 @@
 | 项 | 值 |
 |----|----|
 | 快照日期 | 2026-08-28 |
-| 最近刷新人 | wangshun-1999 |
+| 最近刷新人 | yankai |
 | 生成方式 | `build/build_umq_and_ubsocket.sh`(USE_URMA_STUB=on UMQ_BUILD=on UBSOCKET_UT=on UBSOCKET_COVERAGE=on,见 §10) |
 | 工具链 | gtest 1.12.1 / mockcpp v2.7 / lcov 1.16 |
-| 测试现状 | 53 个 target / 1876 个 case,53/53 通过 |
+| 测试现状 | 56 个 target / 1976 个 case,56/56 通过 |
 | 报告文件数 | 121(47 `.cpp` + 74 `.h`) |
 
 ## 2. 全局指标
 
 | 行 | 函数 | 分支 |
 |----|------|------|
-| 65.5%(9215/14074) | 81.6%(1342/1645) | 45.7%(7234/15836) |
+| 69.6%(9822/14103) | 83.2%(1377/1655) | 48.5%(7706/15898) |
 
 ## 3. 覆盖率政策(口径)
 
@@ -31,13 +31,13 @@
 
 | 模块 | 文件数 | 行% | 函数% | 分支% |
 |------|-------|-----|-------|-------|
-| common | 29 | 95.1 | 95.6 | 70.1 |
-| core | 24 | 48.7 | 68.1 | 29.2 |
-| core/umq | 33 | 68.6 | 80.2 | 47.2 |
-| iobuf | 2 | 53.1 | 66.7 | 29.5 |
+| common | 29 | 95.0 | 96.0 | 70.4 |
+| core | 24 | 53.8 | 71.9 | 32.3 |
+| core/umq | 33 | 75.4 | 81.8 | 53.6 |
+| iobuf | 2 | 100.0 | 90.9 | 55.2 |
 | profiling | 28 | 79.2 | 89.3 | 48.4 |
-| top-level | 5 | 1.9 | 4.3 | 1.9 |
-| **全仓** | **121** | **65.5** | **81.6** | **45.7** |
+| top-level | 5 | 2.5 | 6.5 | 2.3 |
+| **全仓** | **121** | **69.6** | **83.2** | **48.5** |
 注: iobuf 唯一的 `.cpp`(`ubsocket_zcopy_adapter.cpp`)无可执行行未纳入(见 §7),两行数据全部来自 `.h`。
 
 ## 5. 逐文件明细(.cpp,47 个)
@@ -53,25 +53,25 @@
 | common | common/ubsocket_port_cooldown.cpp | 17 | 100.0 | 100.0 | 61.1 |
 | common | common/ubsocket_link_trace.cpp | 10 | 100.0 | 100.0 | 87.5 |
 | common | common/ubsocket_signal_handler.cpp | 4 | 100.0 | 100.0 | 100.0 |
-| core | core/ubsocket_bigdata.cpp | 1484 | 3.6 | 15.5 | 1.4 |
+| core | core/ubsocket_bigdata.cpp | 1484 | 8.8 | 25.9 | 4.3 |
 | core | core/ubsocket_event_epoll.cpp | 559 | 98.4 | 75.6 | 64.3 |
 | core | core/ubsocket_socket_helper.cpp | 439 | 26.7 | 46.4 | 13.3 |
 | core | core/ubsocket_tx_cqe_poller.cpp | 392 | 85.7 | 87.5 | 66.8 |
 | core | core/ubsocket_socket_acceptor.cpp | 209 | 93.3 | 93.8 | 62.7 |
-| core | core/ubsocket_socket.cpp | 140 | 0.0 | 0.0 | 0.0 |
+| core | core/ubsocket_socket.cpp | 140 | 89.3 | 100.0 | 58.1 |
 | core | core/ubsocket_data_rx.cpp | 87 | 98.9 | 100.0 | 68.4 |
 | core | core/ubsocket_data_tx.cpp | 74 | 86.5 | 100.0 | 56.8 |
 | core | core/ubsocket_wakeup_event.cpp | 48 | 100.0 | 100.0 | 83.3 |
 | core | core/ubsocket_socket_connector.cpp | 47 | 97.9 | 100.0 | 58.6 |
 | core | core/ubsocket_core_types.cpp | 21 | 100.0 | 100.0 | 47.0 |
-| core/umq | core/umq/umq_socket.cpp | 650 | 22.2 | 50.0 | 11.1 |
+| core/umq | core/umq/umq_socket.cpp | 650 | 28.2 | 60.9 | 14.9 |
 | core/umq | core/umq/umq_data_tx_ops.cpp | 496 | 94.8 | 100.0 | 61.0 |
 | core/umq | core/umq/umq_socket_connector.cpp | 402 | 28.4 | 50.0 | 18.4 |
-| core/umq | core/umq/umq_share_jfr_epoll_runner_ops.cpp | 384 | 26.6 | 77.8 | 12.7 |
+| core/umq | core/umq/umq_share_jfr_epoll_runner_ops.cpp | 384 | 98.2 | 100.0 | 70.1 |
 | core/umq | core/umq/umq_backend.cpp | 349 | 97.4 | 100.0 | 74.3 |
 | core/umq | core/umq/umq_socket_acceptor.cpp | 325 | 18.2 | 21.4 | 11.7 |
 | core/umq | core/umq/umq_tx_helper.cpp | 314 | 97.1 | 100.0 | 78.6 |
-| core/umq | core/umq/umq_data_rx_ops.cpp | 290 | 100.0 | 100.0 | 62.1 |
+| core/umq | core/umq/umq_data_rx_ops.cpp | 290 | 100.0 | 100.0 | 62.7 |
 | core/umq | core/umq/umq_transport_pool.cpp | 229 | 97.4 | 100.0 | 69.3 |
 | core/umq | core/umq/umq_setting.cpp | 209 | 97.6 | 100.0 | 97.9 |
 | core/umq | core/umq/umq_buffer_receive_queue.cpp | 208 | 92.8 | 100.0 | 81.1 |
@@ -91,7 +91,7 @@
 | profiling | profiling/impl/ubsocket_prof_tracepoint_dumper.cpp | 9 | 77.8 | 100.0 | 50.0 |
 | profiling | profiling/impl/ubsocket_prof_tracepoint_dumper_ext.cpp | 9 | 77.8 | 100.0 | 50.0 |
 | top-level | ubsocket_sock.cpp | 180 | 5.6 | 7.4 | 4.6 |
-| top-level | ubsocket.cpp | 169 | 0.0 | 0.0 | 0.0 |
+| top-level | ubsocket.cpp | 169 | 1.8 | 9.1 | 1.4 |
 | top-level | ubsocket_data.cpp | 101 | 0.0 | 0.0 | 0.0 |
 | top-level | ubsocket_epoll.cpp | 68 | 0.0 | 0.0 | 0.0 |
 

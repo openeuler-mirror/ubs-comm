@@ -51,6 +51,53 @@ target_link_libraries(ubsocket_socket_helper_test
     pthread
 )
 
+add_executable(ubsocket_socket_test "")
+add_test(NAME ubsocket_socket_test COMMAND ubsocket_socket_test)
+set_target_properties(ubsocket_socket_test PROPERTIES RUNTIME_OUTPUT_DIRECTORY ${PROJECT_BINARY_DIR})
+
+target_compile_features(ubsocket_socket_test
+  PRIVATE
+    cxx_std_17
+)
+
+target_compile_definitions(ubsocket_socket_test
+  PRIVATE
+    UBSOCKET_UNIT_TEST
+)
+
+target_compile_options(ubsocket_socket_test
+  PRIVATE
+    -fno-access-control
+)
+
+target_include_directories(ubsocket_socket_test
+  PRIVATE
+    ${UBSOCKET_BASE_DIR}
+    ${UBSOCKET_BASE_DIR}/csrc
+    ${UBSOCKET_BASE_DIR}/csrc/core
+    ${UBSOCKET_BASE_DIR}/csrc/core/umq
+    ${UBSOCKET_BASE_DIR}/csrc/common
+    ${UBSOCKET_BASE_DIR}/csrc/iobuf
+    ${UBSOCKET_BASE_DIR}/csrc/under_api
+    ${UBSOCKET_BASE_DIR}/csrc/profiling
+    ${UBSOCKET_BASE_DIR}/../hcom/umq/include/umq
+    ${UBSOCKET_BASE_DIR}/include
+)
+
+target_link_libraries(ubsocket_socket_test
+  PRIVATE
+    ubsocket_static
+    boundscheck
+    mockcpp
+    GTest::gtest_main
+    pthread
+)
+
+target_sources(ubsocket_socket_test
+  PRIVATE
+    ubsocket_socket_test.cpp
+)
+
 add_executable(ubsocket_ring_buffer_test "")
 add_test(NAME ubsocket_ring_buffer_test COMMAND ubsocket_ring_buffer_test)
 set_target_properties(ubsocket_ring_buffer_test PROPERTIES RUNTIME_OUTPUT_DIRECTORY ${PROJECT_BINARY_DIR})
