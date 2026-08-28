@@ -87,12 +87,12 @@ cd src/ubsocket/build && make coverage
 | ubsocket_event_epoll.cpp | | unclaimed | |
 | ubsocket_tx_cqe_poller.cpp | | unclaimed | |
 | ubsocket_socket_helper.cpp | | unclaimed | |
-| ubsocket_socket_acceptor.cpp | yankai | in_progress | ubsocket_socket_acceptor_test |
+| ubsocket_socket_acceptor.cpp | yankai | done | ubsocket_socket_acceptor_test |
 | ubsocket_socket.cpp | | unclaimed | |
 | ubsocket_data_rx.cpp | | unclaimed | |
 | ubsocket_data_tx.cpp | | unclaimed | |
 | ubsocket_wakeup_event.cpp | | unclaimed | |
-| ubsocket_socket_connector.cpp | | unclaimed | |
+| ubsocket_socket_connector.cpp | yankai | done | ubsocket_socket_connector_test |
 | ubsocket_core_types.cpp | | unclaimed | |
 
 ### common
