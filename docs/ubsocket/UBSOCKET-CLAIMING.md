@@ -41,7 +41,7 @@ cd src/ubsocket/build && make coverage
 | 4 | top-level(csrc/ 根) | 4 | 3 | 与 #3 合并 1 人 | |
 | 5 | profiling | 10 | 8 | 1 人 | |
 | 6 | under_api | 3 | 3 | 1 人 | |
-| — | iobuf | 0(唯一 .cpp 无可执行行) | — | 无需认领;零覆盖 `.h` 顺带覆盖 | |
+| — | iobuf | 0(唯一 .cpp 无可执行行) | — | wuxinyue | `ubsocket_iobuf_test` 补充 `.h` inline UT;专项口径行 100%/分支 55.2%;分支统计受 inline CFG 重复展开影响,当前进行中 |
 
 ## 认领规则(自助登记)
 
