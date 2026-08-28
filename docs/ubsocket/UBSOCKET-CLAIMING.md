@@ -27,7 +27,7 @@ cd src/ubsocket/build && make coverage
 2. **读规则** — `.opencode/skills/ut-gen/SKILL.md` + 对应 `modules/<module>.md`(必读)
 3. **认领** — 直接在下方认领表登记(认领人/状态/测试 target),一次只认领一个 `.cpp`;优先零覆盖大文件
 4. **写** — 按 ut-gen 工作流;状态流转 `unclaimed → in_progress → review → done`
-5. **验证** — 单用例 ≤1s,`ctest` 全绿,再看覆盖率增量;完成后通知协调人
+5. **验证** — 单用例 ≤100ms,`ctest` 全绿,再看覆盖率增量;完成后通知协调人
 
 ## 分工框架(6 人)
 
@@ -48,7 +48,7 @@ cd src/ubsocket/build && make coverage
 - 每人同一时间只认领一个 `.cpp` 文件;`.h` inline 代码可被任何人顺带覆盖(零覆盖 `.h` 清单见数据源 §6)
 - **认领**: 在下表找到目标文件,直接填"认领人"并把状态改为 `in_progress`,同时登记测试 target 名(命名规则见 ut-gen §4)。填表前先确认该文件当前无人认领;改完**立即 git 提交**,把撞车窗口缩到最小
 - **状态流转**: `unclaimed → in_progress → review → done`,由认领人自己流转,不需要批准
-- **完成标准(自查)**: 该文件测试全绿、无 crash、单用例 ≤1s、未引入全局状态泄漏(单例清理见 ut-gen §8);覆盖率提升以自己按 §协作规则-2 重跑后的数据源快照确认
+- **完成标准(自查)**: 该文件测试全绿、无 crash、单用例 ≤100ms、未引入全局状态泄漏(单例清理见 ut-gen §8);覆盖率提升以自己按 §协作规则-2 重跑后的数据源快照确认
 
 ## 文件认领表(.cpp,50 个)
 
@@ -119,14 +119,14 @@ cd src/ubsocket/build && make coverage
 
 | 文件 | 认领人 | 状态 | 测试 target |
 |------|--------|------|------------|
-| statistics/stat_exporter.cpp | | unclaimed | |
-| impl/ubsocket_prof_tracer_ext.cpp | | unclaimed | |
+| statistics/stat_exporter.cpp | 宋锐 | unclaimed | |
+| impl/ubsocket_prof_tracer_ext.cpp | 宋锐 | unclaimed | |
 | impl/ubsocket_prof_tracer.cpp | | unclaimed | |
 | ubsocket_prof.cpp | | unclaimed | |
 | impl/ubsocket_prof_tracepoint_combiner_ext.cpp | | unclaimed | |
 | impl/ubsocket_prof_tracepoint_combiner.cpp | | unclaimed | |
 | statistics/statistics.cpp | | unclaimed | |
-| trace/ubsocket_trace.cpp | | unclaimed | |
+| trace/ubsocket_trace.cpp | AI(opencode) | done | ubsocket_trace_test(顺带覆盖 `trace/ubsocket_trace.h` 内联 `SplitTrace` 全方法,单用例 ≤100ms) |
 | impl/ubsocket_prof_tracepoint_dumper.cpp | | unclaimed | |
 | impl/ubsocket_prof_tracepoint_dumper_ext.cpp | | unclaimed | |
 
@@ -145,6 +145,7 @@ cd src/ubsocket/build && make coverage
 | 里程碑 | 判定 | 达成日期 | 备注 |
 |--------|------|----------|------|
 | 基线 | 2026-08-24 快照 | 2026-08-24 | 18.1% 行 / 10.9% 分支(数据源 §2) |
+| 30% 行覆盖 | 数据源 §2 全局行% ≥30 | 2026-08-25 | 32.0% 行(数据源 §2) |
 | 30% 行覆盖 | 数据源 §2 全局行% ≥30 | 2026-08-27 | 48.3% 达成(umq_data_tx_ops 合入后快照) |
 | 50% 行 / 25% 分支 | 数据源 §2 | _待定_ | 到 ~60% 时重议是否加 CI 门禁(ADR-0003) |
 | 每模块 80% 行 / 50% 分支 | 数据源 §4 逐模块 | _待定_ | 最终目标 |
@@ -161,7 +162,7 @@ cd src/ubsocket/build && make coverage
   2. 认领: 填认领人 + 状态改 `in_progress` + 登记测试 target 名(命名见 ut-gen §4)
   3. 改完**立即 `git pull` 后提交**,把并发撞车窗口缩到最小
   4. 状态语义: `in_progress` = 开始写;`review` = 写完、自测全绿、准备合入;`done` = 已合入
-  5. 标记 `done` 前自查: 测试全绿、无 crash、单用例 ≤1s、无全局状态泄漏(单例清理见 ut-gen §8),并按规则 2 重跑确认覆盖率提升
+  5. 标记 `done` 前自查: 测试全绿、无 crash、单用例 ≤100ms、无全局状态泄漏(单例清理见 ut-gen §8),并按规则 2 重跑确认覆盖率提升
 
 ### 2. 刷新覆盖率数据(任何人,随时)
 

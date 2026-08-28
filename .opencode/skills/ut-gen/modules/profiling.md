@@ -2,32 +2,65 @@
 
 与 `ut-gen/SKILL.md` 配合使用。性能追踪与统计(打点、tracepoint、统计导出)。
 
-## 模块范围(2026-08-24 实测)——四层结构
+## 模块范围(2026-08-25 实测)——四层结构
 
 - 顶层: `ubsocket_prof.{h,cpp}`
 - `impl/`(17 个文件): `ubsocket_prof_tracer.{h,cpp}`、`ubsocket_prof_tracer_ext.{h,cpp}`、`ubsocket_prof_tracepoint.{h,cpp}`、`ubsocket_prof_tracepoint_combiner.{h,cpp}`、`ubsocket_prof_tracepoint_combiner_ext.{h,cpp}`、`ubsocket_prof_tracepoint_dumper.{h,cpp}`、`ubsocket_prof_tracepoint_dumper_ext.{h,cpp}`、`ubsocket_prof_tracepoint_ext.h`、`ubsocket_prof_tracepoint_group.h`、`ubsocket_prof_tracepoint_group_ext.h`
 - `probe/`: `probe_manager.h`(纯头,259 行)
-- `statistics/`(11 个文件): `cli_message.h`、`rx_stat_block.h`、`rx_stat_defs.h`、`stat_exporter.{h,cpp}`、`stat_exporter_defs.h`、`statistics.{h,cpp}`、`statistics_statsmgr.h`、`tx_stat_block.h`、`tx_stat_defs.h`、`ubsocket_print_stats_mgr.h`
+- `statistics/`(12 个文件): `cli_message.h`、`rx_stat_block.h`、`rx_stat_defs.h`、`stat_exporter.{h,cpp}`、`stat_exporter_defs.h`、`statistics.{h,cpp}`、`statistics_statsmgr.h`、`tx_stat_block.h`、`tx_stat_defs.h`、`ubsocket_print_stats_mgr.{h,cpp}`
 - `trace/`: `ubsocket_trace.{h,cpp}`
 
-## 现状(2026-08-24 实测)
+## 测试文件清单(2026-08-28 实测)
 
-- **旧"84.2% 已达标"结论失效**——四层结构下新增文件大量 0% 覆盖: `probe/probe_manager.h` 0%(259 行)、`statistics/statistics.cpp` 0%、`statistics/stat_exporter.cpp` 0%(170 行)、`impl/ubsocket_prof_tracer_ext.cpp` 0%(144 行)、`trace/ubsocket_trace.cpp` 0%;仅 `ubsocket_prof.cpp` 49.1%
+`unit_test/profiling/CMakeLists.txt` 注册 6 个 target:
+
+| 测试文件 | target | 被测代码 | 构建形态 |
+|---------|--------|---------|---------|
+| `ubsocket_profiling_test.cpp` | `profiling_test` | `ubsocket_prof.cpp` / impl 系列 | 轻量(gtest+mockcpp, 8 个实现 `.cpp` + `ubsocket_global_setting.cpp` 直编) |
+| `ubsocket_prof_tracer_ext_test.cpp` | `ubsocket_prof_tracer_ext_test` | `impl/ubsocket_prof_tracer_ext` 系列 | 轻量 |
+| `stat_exporter_test.cpp` | `ubsocket_stat_exporter_test` | `stat_exporter.{h,cpp}` | 重(链 `ubsocket_static`) |
+| `statistics_test.cpp` | `ubsocket_statistics_test` | `statistics.{h,cpp}`、`statistics_statsmgr.h`、`ubsocket_print_stats_mgr.h` | 重(链 `ubsocket_static`, `-fno-access-control`) |
+| `ubsocket_trace_test.cpp` | `ubsocket_trace_test` | `trace/ubsocket_trace.{h,cpp}`(`TracePrintThread` + 内联 `SplitTrace` 全方法) | 重(链 `ubsocket_static`, `-fno-access-control`) |
+| `cli_message_test.cpp` | `ubsocket_cli_message_test` | `cli_message.h` | 极轻(仅 `GTest::gtest_main`, 零外部依赖) |
+
+**形态选择**: 依赖 ArraySet/UmqSocket/线程 的统计逻辑走重形态链 `ubsocket_static`;纯逻辑头(`cli_message.h`)走极轻形态——`cli_message.h` 只依赖 `umq_dfx_types.h`,无需 mockcpp。
+
+## 现状(2026-08-28 实测)
+
+- `statistics/` 子目录文件均已有专属 UT(`statistics.cpp`、`stat_exporter.cpp`、`statistics_statsmgr.h`、`cli_message.h`、`ubsocket_print_stats_mgr.h`、`statistics.h` 纯逻辑子集),其中 `statistics.h` 的 `Listener` 类重路径(Process\*/GetAll\*/InternalEpollEnable/Poll 等)已覆盖
+- **`statistics.h` 剩余缺口: `GlobalStatsMgr` 类(构造即起线程,退出析构必崩)不可测**,见陷阱 9
+- `ubsocket_print_stats_mgr.h` 已覆盖(行 97%+ / 分支 ~70%,含异常分支: rename/chmod 失败、fd 失效落盘、事件循环 ProcessStats/周期导出触发)
+- **`trace/ubsocket_trace.{h,cpp}` 已全量覆盖**: `.cpp`(TracePrintThread 全分支)与内联 `SplitTrace` 类(Add/Update/TrySwap/Flush/Drain 全部方法及其 empty/full/dropped/not-found 分支)均由 `ubsocket_trace_test` 覆盖,详见陷阱 18-24。注意 `ubsocket_trace.h` 分支% 会因插桩口径变化出现"下降"假象(方法从不在调用到全被调用,新增分支含 ~1/4 不可达噪音)——看增量用行% + 逻辑分支数,别只看百分比(见数据源 §4 注2)
+- 剩余主要未覆盖文件: `probe/probe_manager.h`、`impl/` 部分实现
 - 模块目标与全仓一致: 行 ≥80% / 分支 ≥50%(ADR-0003),无豁免
-
-## 现有测试
-
-`unit_test/profiling/ubsocket_profiling_test.cpp` → target `profiling_test`。
-
-**构建形态(轻量模板)**: 不链 `ubsocket_static`,只链 `GTest::gtest_main + mockcpp`,8 个 profiling 实现 `.cpp` + `csrc/common/ubsocket_global_setting.cpp` 直接编入 source(见 `unit_test/profiling/CMakeLists.txt`)。此形态适合"单模块、依赖少"的测试;依赖多时仍用 §6 顶层模板链 `ubsocket_static`。
+- **数字唯一权威**: 任何百分比/行数只写 `doc/ubsocket/UBSOCKET-COVERAGE-ANALYSIS.ch.md`,本文件不写数字
 
 ## 特有陷阱
 
 1. **`ProfilingTPId` 枚举新增值必须追加在 `UBSOCKET_PROF_COUNT` 之前** — 保持已有类型号不变,否则打点语义错乱
-2. **`ProbeManager` 是 LeakySingleton 类** — 测试需 `ProbeManager::GetInstance().Stop()` 清理(§单例清理三件套)
+2. **`ProbeManager` 是 LeakySingleton 类** — 测试需 `ProbeManager::GetInstance().Stop()` 清理(§单例清理三件套);空数据时 `GetCLIProbeData` 直接返回空 vector,可安全调用
 3. **poller 线程 trace 爆炸** — `TxCqePoller` 周期调用 `PollUmqTxInternal` 会写 SplitTrace;生产代码已走 `DrainTxCqe(trace=nullptr)` 独立路径。测试涉及 poller 时同样避免触发打点路径,或验证 trace 计数而非内容
 4. **本地变量命名冲突** — 中段新增变量需检查后续同名变量(`conflicting declaration`),用独立命名(`poll_ret` 而非 `ret`)
 5. **头文件签名与 .cpp 不一致** — 打点参数变更后必须同步 `.h` 与 `.cpp`(Bazel/GCC release 报 `no declaration matches`)
+6. **`UmqSocket` 析构陷阱**(严重 — 测试 socket 置 `umq_handle_` 后必现 segfault): `~UmqSocket` → `UnInitialize` → `DestroyLocalUmq`,只要 `umq_handle_ != UMQ_INVALID_HANDLE` 就会对真实 libumq 调 `::umq_destroy`(bogus handle → crash)。**修复**: 测试置 handle 前必须 `UmqSetting::UMQ_FLOW_CONTROL_ENABLE = false` + `MOCKER_CPP(::umq_destroy).stubs().will(returnValue(UMQ_SUCCESS))`。`umq_is_bind_remote_` 默认 false,`UnbindAndFlushRemoteUmq` 会早退,无需 mock unbind
+7. **TearDown 顺序: 先释放 socket 再 `verify()`** — 与陷阱 6 配套。socket 析构发生在 `ReleaseAll()`/`sockets_.clear()` 时,此时 `::umq_destroy` mock 必须仍存活;若 `GlobalMockObject::verify()` 在前,mock 先被重置 → 析构调真实 `umq_destroy` → crash。**正确顺序**: `ReleaseAll()` → `sockets_.clear()` → `verify()` → 恢复 `LibcApi::xxx_ptr`
+8. **`returnValue(nullptr)` 类型不匹配** — mock 返回指针的函数(如 `MOCKER_CPP(::localtime_r)` 返回 `struct tm*`)时,`returnValue(nullptr)` 推导为 `decltype(nullptr)` → 运行期抛 `Returned type does NOT match`。**修复**: `returnValue(static_cast<struct tm *>(nullptr))`
+9. **`GlobalStatsMgr` 不可测** — 函数局部静态单例,构造函数即 `new std::thread(GlobalStatsMgrEventLoop)`;析构在进程退出时跑 `WakeupEpoll()`(`LibcApi::write`)与 `LibcApi::close`,此时测试已把 `_ptr` 恢复 nullptr → **静态析构必 segfault**。任何创建单例的测试都会污染进程,无法安全清理。**结论**: 不为其写单例创建测试;与协调人确认豁免口径
+10. **`std::getline` 尾部分隔符语义** — `Split(",a,", ',')` 返回 `{"", "a"}`(2 个 token)而非 3 个: 末位分隔符后的 EOF 不产生空 token(立即 EOF → `getline` 返回 false)。断言前用实测行为
+11. **packed struct 零初始化** — `CLIDataHeader`/`CLIControlHeader` 等 `__attribute__((packed))` 无默认构造,`CLIDataHeader header;` 是栈垃圾。断言字段前必须 `= {}` 零初始化
+12. **variadic `::open` 不可 mock,改用真实文件** — `ubsocket_print_stats_mgr.h` 内 `::open(path, O_WRONLY|O_CREAT|O_APPEND|O_CLOEXEC, 0640)` 是 variadic,mockcpp 无法拦截。**策略**: 像 `stat_exporter_test` 一样用真实 `/tmp` 目录(`std::filesystem` 建目录/清理),避免 mock 文件操作。触发 `DrainExternalLines` 轮转: `SetExternalSink` 不更新 `m_ext_written_`,直接 `mgr->m_ext_max_bytes_ = 1`(private, `-fno-access-control`)后写一行即触发 close+rename+reopen
+13. **静态类方法可 mock** — `SocketConnHelper::SendSocketData/RecvSocketData`、`ock::ubs::Profiling::Combine/Reset/Init` 均为静态方法,用 `MOCKER(&Class::method).stubs().will(invoke(&Fake))`(invoke 函数签名须与真实完全一致)。这让 `Process\*Request` 全家族无需真实 socket 即可测(返回 `size` 即成功、返回 `0` 即失败)
+14. **`PrintStatsMgr` 单例/线程生命周期** — `SetPeriodicExport`/`EnsureExternalDrain`/`StartStatsCollection` 都 `new std::thread`,循环内 `m_cv.wait_for(seconds(ubsocketTraceTime))`。**TearDown 必须三连停**: `StopStatsCollection()` + `StopExternalDrain()` + `ClearPeriodicExport()`,并复位 `m_running`/`m_event_loop`/`m_ext_fd_`/`m_ext_lines_` 等成员,防跨用例污染。线程退出靠置 `m_running=false` + `notify_all`(wait_for 谓词立即返回),join 在 mock 重置前完成
+15. **`UmqEidTable::Add` 注入真实 handle 避开 socket 析构陷阱** — 测 `GetFirstUmqHandle` 成功路径时,与其在 socket 上置 `umq_handle_`(触发陷阱 6),不如 `UmqEidTable::Instance().Add(UmqSetting::UMQ_LOCAL_EID, UmqSetting::UMQ_UB_TRANS_MODE, handle)` 让 `GetFirst` 直接返回 handle;用例末尾 `UmqEidTable::Instance().Clean()` 清理
+16. **`InternalEpollEnable` 直接调 `::eventfd`** — 非 `LibcApi` 封装,需 `MOCKER_CPP(::eventfd)`(返回 `g_mockEventfdRet`);epoll 系列走 `LibcApi::epoll_create_ptr`/`epoll_ctl_ptr`/`epoll_wait_ptr` 替换。`ProcessEpollEvents` 先判 `m_wakeup_fd` 再判 `m_uds_fd`;`GlobalStatsMgr::ProcessEpollEvents` 用 `Listener::ProcessEpollEvents(...) && (UpdateReTxCount, true)` 短路——wakeup 返回 false 时 `UpdateReTxCount` 不被调用
+17. **头文件内联 static 局部单例的分支噪音(实测严重)**: `ubsocket_print_stats_mgr.h` 原 `static ALWAYS_INLINE GetPrintStatsMgr()` 内 `static PrintStatsMgr mgr;` 的 guard + 内联构造函数成员初始化异常分支全部记到 `mgr;` 声明行(实测一行 300~400 条 BRDA),且头文件被多个 TU 包含时各自插桩、合并后成倍膨胀——**分支% 被噪音拖到 30% 以下,逻辑分支全绿也上不去**。**修复处方(当前仓库树未应用)**: 把 `GetPrintStatsMgr`/构造/析构**移出到头文件外的 `.cpp`**(如 `statistics/ubsocket_print_stats_mgr.cpp`,GLOB_RECURSE 自动纳入),单 TU 插桩 + 构造函数不再内联到 guard 行,header 分支% 可从 ~30% 跃升到 ~70%。**注意**: 本仓库当前 `ubsocket_print_stats_mgr.h` 仍含内联 static-local 单例(行 45 附近),`statistics/ubsocket_print_stats_mgr.cpp` **并不存在**——陷阱描述的是问题模式与修法,不是已完成的改动;数据源 §5 也不含该 `.cpp` 行。**规律**: 头文件里"函数局部 static + 重量级成员构造"的组合,构造函数的 `(throw)` 异常分支会记到 static 声明行而非构造函数体,欲降噪必须把定义移到 `.cpp`
+18. **`TRACE_*` 宏在测试构建编译为空** — `ubsocket_trace.h` 的 `TRACE_ADD_WRITE`/`TRACE_DRAIN_AND_PRINT`/`TRACE_FLUSH` 等全部包在 `#ifdef UBS_SPLIT_TRACE_ENABLED_COMPILE` 内,测试构建未定义该宏 → 宏体为空、生产代码从不调用 `SplitTrace` 方法 → 头文件分支覆盖率只能靠测试**直接调用方法**补。同理 `ubsocket_get_timeNs_compile()` 展开为常量 0,断言时间戳时**不能** `EXPECT_NE(ts, 0)`
+19. **头文件内联类方法的分支归属(`-O0` 下可测)** — 测试构建是 `-O0`(不是 `-fno-inline`),头文件内联方法以外部函数形式落盘 → 其分支归属到头文件行;测试里直接调用 `SplitTrace` 各方法即可把分支记到 `ubsocket_trace.h`。若优化开内联,分支会被记到调用方 `.cpp`,头文件覆盖上不去
+20. **`UpdateWriteFirstTrace` 语义** — 后向扫描找**最后一个**匹配 type 的条目,再**前向**回填其后所有 `seq_no==0` 的条目(不回填匹配点之前的、也不看 type)。测试断言前先用实测行为核对,勿假设"回填第一个";回填量/断点用"非 0 seq 遇断"来构造
+21. **`AddReadTrace`/`AddWriteTrace` 5 参重载歧义** — detail 版 `(type, fd, uint32_t, uint32_t, uint32_t)` vs time 版 `(type, fd, uint64_t, uint64_t, uint32_t)`。传裸 int 字面量两版都隐式转换 → 歧义编译错。**修复**: detail 用 `u` 后缀字面量(`3u, 100u`),time 用 `static_cast<uint64_t>(...)`
+22. **`Logger::SetLogLevel(LEVEL_DEBUG)` 覆盖 `UBS_VLOG_DEBUG` 使能分支** — `Start/Stop/Run` 里的 DEBUG 日志"使能"路径(含 `Logv` 内联的 `len<0` 假分支)只有把日志级别降到 DEBUG 才被覆盖;WARN(3)≥DEBUG(0) 仍使能,不破坏已有 WARN 分支。注意"级别禁用"分支与使能路径互斥,单进程只能二选一
+23. **析构 join 分支用局部对象测,勿依赖进程退出** — 覆盖 `~TracePrintThread` 的 `thread_.joinable()==true` 分支,用 `TracePrintThread thread;`(栈上局部、非单例)start 后靠作用域退出触发析构 join,确定性高、无 UB;单例函数局部静态的进程退出析构(线程已 Stop)负责 false 分支,两次都在同一次运行内拿到
+24. **单用例 ≤100ms 时间预算** — `TracePrintThread` 测试的 `sleep_for` 是主要耗时。`TEST_RUN_MS` 保持小值(如 10ms)即可让 `Run()` 线程循环 ≥1 次(覆盖 `while(true)` 分支 + 循环内 `DrainAllSockets`),实测单用例 ~15ms,余量充足;线程启动/join 各态无需长 sleep 也能稳定覆盖
 
 ## 打点设计参考
 
