@@ -123,6 +123,23 @@ target_sources(umq_tx_helper_multi_level_test PRIVATE
     umq_tx_helper_multi_level_test.cpp
 )
 
+add_umq_test(umq_share_jfr_epoll_runner_ops_test)
+target_include_directories(umq_share_jfr_epoll_runner_ops_test PRIVATE
+    ${UBSOCKET_BASE_DIR}/csrc
+    ${UBSOCKET_BASE_DIR}/csrc/core
+    ${UBSOCKET_BASE_DIR}/csrc/common
+    ${UBSOCKET_BASE_DIR}/csrc/iobuf
+    ${UBSOCKET_BASE_DIR}/csrc/under_api
+    ${UBSOCKET_BASE_DIR}/csrc/profiling
+    ${UBSOCKET_BASE_DIR}/include
+)
+target_link_libraries(umq_share_jfr_epoll_runner_ops_test PRIVATE
+    ubsocket_static mockcpp GTest::gtest_main pthread
+)
+target_sources(umq_share_jfr_epoll_runner_ops_test PRIVATE
+    umq_share_jfr_epoll_runner_ops_test.cpp
+)
+
 add_umq_test(umq_zcopy_allocator_multi_level_test)
 target_include_directories(umq_zcopy_allocator_multi_level_test PRIVATE
     ${UBSOCKET_BASE_DIR}/csrc
