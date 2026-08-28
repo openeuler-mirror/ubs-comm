@@ -11,8 +11,8 @@ description: Use when generating or modifying C++ unit tests for the ubsocket co
 
 | 术语 | 定义 |
 |------|------|
-| 用例 (case) | 一个 `TEST` / `TEST_F` 宏,当前全仓 1501 个 |
-| 测试二进制 (target) | 一个 ctest 单元,当前 46 个,对应一个 `<feature>_test` 可执行文件 |
+| 用例 (case) | 一个 `TEST` / `TEST_F` 宏,当前全仓 1876 个(2026-08-28 实测) |
+| 测试二进制 (target) | 一个 ctest 单元,当前 53 个,对应一个 `<feature>_test` 可执行文件 |
 | mock | 用 mockcpp 在 API 边界模拟依赖——**UT 中唯一允许的依赖替换手段** |
 | 桩 (stub) | UT 语境已废弃(旧 `unit_test/stub/` 已于 commit `61db74c0` 删除)。"桩"另有编译桩与行为级 URMA 桩两种含义,与本语境无关,见 `CONTEXT.md` §桩体系 |
 | 冻结 (frozen) | `umq_errno_converter.h` 的 API/枚举/映射表——永久不得修改 |
@@ -37,7 +37,7 @@ description: Use when generating or modifying C++ unit tests for the ubsocket co
 
 | 目的 | 命令 |
 |------|------|
-| 构建 UT+覆盖率 | `UMQ_BUILD=on UBSOCKET_UT=on UBSOCKET_COVERAGE=on bash build/build_umq_and_ubsocket.sh` |
+| 构建 UT+覆盖率 | `USE_URMA_STUB=on UMQ_BUILD=on UBSOCKET_UT=on UBSOCKET_COVERAGE=on bash build/build_umq_and_ubsocket.sh`(本地缺 3rdparty urma 头必须 `USE_URMA_STUB=on`;勿裸跑 `cmake ..` 覆盖缓存,详见 `AGENTS.md` §构建选项补充) |
 | 跑全量 UT | `ctest --test-dir src/ubsocket/build --output-on-failure` |
 | 跑单个 target | `cd src/ubsocket/build && ./<test_name>`(链了 `ubsocket_static` 的 target 需 `LD_LIBRARY_PATH=src/hcom/umq/build/src:src/hcom/umq/build/src/qbuf`) |
 
@@ -48,8 +48,8 @@ description: Use when generating or modifying C++ unit tests for the ubsocket co
 ### 位置
 
 ```
-src/ubsocket/unit_test/            ← 通用/顶层测试(31 个 target)
-src/ubsocket/unit_test/umq/        ← UMQ 模块测试(15 个 target)
+src/ubsocket/unit_test/            ← 通用/顶层测试(30 个 target)
+src/ubsocket/unit_test/umq/        ← UMQ 模块测试(16 个 target)
 src/ubsocket/unit_test/profiling/  ← profiling 模块测试(1 个 target)
 ```
 
@@ -160,6 +160,7 @@ TEST_F(UmqRxOpsTest, RearmRxInterrupt_FailEpermSavedEinval_MapsEinval)
 - mockcpp `.stubs()` 默认返回 Void: 非 void 返回类型必须加 `.will(returnValue(...))`,否则运行期抛异常
 - 资源一致性: 同一路径全 mock 或全真实,不混用
 - mock 必须在**对象构造之前**设置(构造函数可能已调用真实依赖);析构调用的 `close` 等必须 mock
+- **重复挂载序列提取 helper**(umq_backend_test 实战): 多个用例共用的一组 `MOCKER_CPP` 挂载(如 Init 全链 = umq_init + dev_info_list_get/free + dev_add + socket id)提取为 `MountXxxMocks()` static 函数,用例一行调用;配套的全局状态准备(设备数组/计数/静态成员)提取为 `PrepareXxx()` helper,避免每用例 10+ 行样板且保证各用例状态一致
 
 ## 6. CMake 注册模板
 
@@ -234,6 +235,7 @@ target_link_libraries(<test_name> PRIVATE
 10. **单例测试必须清理** — LeakySingleton 显式 unregister;类单例 `ReleaseAll()`;`ProbeManager::GetInstance().Stop()`(详见 `modules/common.md` §单例清理三件套)
 11. **`UBS_VLOG_ERR` 行宽 120** — 超宽字符串拆分为相邻字面量,续行与调用位置缩进对齐,非列 0
 12. **mock 漏挂载 = 静默打真实库(假阳性)** — 想覆盖某 API 失败路径却忘挂 `MOCKER_CPP`,adapter 后端会直接调真实 `::umq_xxx`;若真实库对该输入恰好也返回失败(如非法句柄),用例"通过"但断言依赖库副作用(如未初始化句柄的 errno),`g_xxxRet` 注入值成死代码,且库行为一变就挂。**失败路径用例写完必须自查: 注入的 mock 全局是否有对应的 `MOCKER_CPP` 挂载**(umq_transport_pool_test 实战,审查硬违规)
+13. **死 mock 函数 = 陷阱 #12 反向形态(假阴性)** — 定义了 `MockXxx` static 函数 + `g_xxxRet` 注入变量,但**从未**有 `MOCKER_CPP(...).will(invoke(&MockXxx))` 挂载: 注入变量成死代码、用例断言恒为默认值,覆盖率无损失但被测失败分支从未真正触发,代码改错也测不出(umq_backend_test 实战,审查发现 4 个)。自查: mock 函数定义处 `grep` 反向引用——只被"定义 + 测试内引用注入变量"而从未被 `invoke` 引用的函数即死 mock,**删除函数 + 注入变量**(若某用例需 `returnValue` 直挂则保留注入变量,仅删函数;计数仍要 invoke 的用例见 umq.md #16)
 
 ## 9. 评审清单(提测前逐项勾选)
 
