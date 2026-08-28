@@ -11,8 +11,8 @@ description: Use when generating or modifying C++ unit tests for the ubsocket co
 
 | 术语 | 定义 |
 |------|------|
-| 用例 (case) | 一个 `TEST` / `TEST_F` 宏,当前全仓 1410 个 |
-| 测试二进制 (target) | 一个 ctest 单元,当前 44 个,对应一个 `<feature>_test` 可执行文件 |
+| 用例 (case) | 一个 `TEST` / `TEST_F` 宏,当前全仓 1501 个 |
+| 测试二进制 (target) | 一个 ctest 单元,当前 46 个,对应一个 `<feature>_test` 可执行文件 |
 | mock | 用 mockcpp 在 API 边界模拟依赖——**UT 中唯一允许的依赖替换手段** |
 | 桩 (stub) | UT 语境已废弃(旧 `unit_test/stub/` 已于 commit `61db74c0` 删除)。"桩"另有编译桩与行为级 URMA 桩两种含义,与本语境无关,见 `CONTEXT.md` §桩体系 |
 | 冻结 (frozen) | `umq_errno_converter.h` 的 API/枚举/映射表——永久不得修改 |
@@ -48,8 +48,8 @@ description: Use when generating or modifying C++ unit tests for the ubsocket co
 ### 位置
 
 ```
-src/ubsocket/unit_test/            ← 通用/顶层测试(30 个 target)
-src/ubsocket/unit_test/umq/        ← UMQ 模块测试(13 个 target)
+src/ubsocket/unit_test/            ← 通用/顶层测试(31 个 target)
+src/ubsocket/unit_test/umq/        ← UMQ 模块测试(15 个 target)
 src/ubsocket/unit_test/profiling/  ← profiling 模块测试(1 个 target)
 ```
 
@@ -89,13 +89,16 @@ protected:
 
 ## 5. mock 策略
 
-**一律使用 mockcpp**——不重建、不引用任何桩设施。依赖在 API 边界上 mock,分三种语法:
+**一律使用 mockcpp**——不重建、不引用任何桩设施。依赖在 API 边界上 mock,分四类语法:
 
 | 目标 | 语法 | 实测示例 |
 |------|------|---------|
 | 全局 C 函数(含 libc、`::umq_*`) | `MOCKER_CPP(::func)` | `MOCKER_CPP(::umq_data_to_head).stubs().will(returnValue(&m_qbuf))` |
 | 类成员函数 | `MOCKER_CPP(&Class::method)` | `MOCKER_CPP(&UmqTxOps::DoUmqTxPoll).expects(exactly(2)).will(returnValue(1)).then(returnValue(0))` |
 | 类静态方法 | `MOCKER(&Class::method)` | `MOCKER(&LibcApi::recv).stubs().will(invoke(&FakeRecv))` |
+| 类虚成员函数 | `MOCKER_CPP_VIRTUAL(实例, &Class::method)` | `MOCKER_CPP_VIRTUAL(ops, &UmqConnectorOps::PrepareConnect).expects(exactly(1)).will(returnValue(UBS_OK))` |
+
+虚成员函数不能用 `MOCKER_CPP(&Class::method)`(member-pointer 编码成 vtable 偏移,被当代码地址打桩即 SEGV);必须用 `MOCKER_CPP_VIRTUAL` 从实例 vtable 槽位读出真实地址后再函数级打桩,且实例须在注册打桩到 `GlobalMockObject::verify()` 期间存活(实测示例: `ubsocket_socket_connector_test.cpp`、`umq_conn_helper_test.cpp`)。
 
 include 一律 `<mockcpp/mockcpp.hpp>`(不是 `.h`)。
 
