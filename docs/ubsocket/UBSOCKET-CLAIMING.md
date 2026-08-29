@@ -120,6 +120,7 @@ cd src/ubsocket/build && make coverage
 | 文件 | 认领人 | 状态 | 测试 target |
 |------|--------|------|------------|
 | statistics/stat_exporter.cpp | 宋锐 | unclaimed | |
+| probe/probe_manager.h | wuxinyue | in_progress | ubsocket_probe_manager_test |
 | impl/ubsocket_prof_tracer_ext.cpp | 宋锐 | unclaimed | |
 | impl/ubsocket_prof_tracer.cpp | | unclaimed | |
 | ubsocket_prof.cpp | | unclaimed | |

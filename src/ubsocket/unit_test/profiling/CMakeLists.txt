@@ -178,6 +178,28 @@ target_sources(ubsocket_statistics_test
     statistics_test.cpp
 )
 
+# ProbeManager header-only logic and UMQ callback paths
+add_executable(ubsocket_probe_manager_test "")
+add_test(NAME ubsocket_probe_manager_test COMMAND ubsocket_probe_manager_test)
+set_target_properties(ubsocket_probe_manager_test PROPERTIES RUNTIME_OUTPUT_DIRECTORY ${PROJECT_BINARY_DIR})
+target_compile_features(ubsocket_probe_manager_test PRIVATE cxx_std_17)
+target_compile_definitions(ubsocket_probe_manager_test PRIVATE UBSOCKET_UNIT_TEST)
+target_compile_options(ubsocket_probe_manager_test PRIVATE -fno-access-control)
+target_include_directories(ubsocket_probe_manager_test PRIVATE
+  ${UBSOCKET_BASE_DIR}/csrc
+  ${UBSOCKET_BASE_DIR}/csrc/profiling
+  ${UBSOCKET_BASE_DIR}/csrc/profiling/impl
+  ${UBSOCKET_BASE_DIR}/csrc/profiling/statistics
+  ${UBSOCKET_BASE_DIR}/csrc/common
+  ${UBSOCKET_BASE_DIR}/csrc/core
+  ${UBSOCKET_BASE_DIR}/csrc/core/umq
+  ${UBSOCKET_BASE_DIR}/csrc/iobuf
+  ${UBSOCKET_BASE_DIR}/csrc/under_api
+  ${UBSOCKET_BASE_DIR}/../hcom/umq/include/umq
+  ${UBSOCKET_BASE_DIR}/include)
+target_link_libraries(ubsocket_probe_manager_test PRIVATE ubsocket_static boundscheck mockcpp GTest::gtest_main pthread)
+target_sources(ubsocket_probe_manager_test PRIVATE probe_manager_test.cpp)
+
 # ubsocket_trace.cpp 依赖 ArraySet/Socket/GlobalSetting，走 ubsocket_static 重形态
 add_executable(ubsocket_trace_test "")
 add_test(NAME ubsocket_trace_test COMMAND ubsocket_trace_test)
