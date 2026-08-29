@@ -380,3 +380,32 @@ TEST_F(ConnectorConnectTest, Destructor_TraceEnabled_SubCounts)
     } /* 作用域结束触发 ~Connector */
     GlobalMockObject::verify();
 }
+
+// ==================== GetConnectorOps ====================
+
+/* 建链中(协商 ops 未释放) GetConnectorOps 返回持有中的 ops(非空) */
+TEST_F(ConnectorConnectTest, GetConnectorOps_ReturnsOps)
+{
+    SocketPtr sock = MakeSocketBase();
+    ock::ubs::umq::UmqConnectorOps *ops = new (std::nothrow) ock::ubs::umq::UmqConnectorOps(TEST_FD);
+
+    Connector connector(sock, ops);
+    ConnectorOpsPtr got = connector.GetConnectorOps();
+
+    EXPECT_EQ(got.Get(), ops);
+    GlobalMockObject::verify();
+}
+
+/* ReleaseOps 后协商 ops 已释放, GetConnectorOps 返回空 */
+TEST_F(ConnectorConnectTest, GetConnectorOps_AfterRelease_ReturnsNull)
+{
+    SocketPtr sock = MakeSocketBase();
+    ock::ubs::umq::UmqConnectorOps *ops = new (std::nothrow) ock::ubs::umq::UmqConnectorOps(TEST_FD);
+
+    Connector connector(sock, ops);
+    connector.ReleaseOps();
+    ConnectorOpsPtr got = connector.GetConnectorOps();
+
+    EXPECT_EQ(got.Get(), nullptr);
+    GlobalMockObject::verify();
+}

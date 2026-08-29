@@ -43,6 +43,10 @@ target_sources(ubsocket_signal_handler_test
 add_executable(ubsocket_socket_helper_test ubsocket_socket_helper_test.cpp)
 add_test(NAME ubsocket_socket_helper_test COMMAND ubsocket_socket_helper_test)
 set_target_properties(ubsocket_socket_helper_test PROPERTIES RUNTIME_OUTPUT_DIRECTORY ${PROJECT_BINARY_DIR})
+target_compile_options(ubsocket_socket_helper_test
+  PRIVATE
+    -fno-access-control
+)
 target_link_libraries(ubsocket_socket_helper_test
   PRIVATE
     ubsocket_static
