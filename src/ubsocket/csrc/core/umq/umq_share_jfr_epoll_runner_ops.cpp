@@ -14,6 +14,7 @@
 #include "common/ubsocket_link_trace.h"
 #include "core/ubsocket_bigdata.h"
 #include "core/ubsocket_tx_cqe_poller.h"
+#include "profiling/probe/probe_manager.h"
 #include "umq_backend.h"
 #include "umq_data_rx_ops.h"
 #include "umq_data_tx_ops.h"
@@ -588,7 +589,14 @@ void UmqShareJfrEpollRunnerOps::SiftSocketEventsWithUmqBuffers(umq_buf_t **buf, 
                            socket_fd);
             continue;
         }
-
+        // Probe packets are intercepted before trace/bigdata/AddQbuf — they carry
+        // no business data and must not pollute trace state or enter rx queues.
+        if (buf_pro->opcode == UMQ_OPC_SEND_IMM && buf_pro->imm.user_data == UmqSetting::UMQ_PROBE_USER_DATA_ID) {
+            Statistics::ProbeManager::GetInstance().HandleReceivedPacket(socket_fd, buf[i]);
+            QBUF_LIST_NEXT(buf[i]) = nullptr;
+            UmqApi::umq_buf_free(buf[i]);
+            continue;
+        }
         if (buf[i]->status == UMQ_FAKE_BUF_FC_UPDATE) {
             // 收到对端流控回复报文，此 socket 对象可写，唤醒写端
             sk_base->NotifyWritable();
@@ -627,16 +635,15 @@ void UmqShareJfrEpollRunnerOps::SiftSocketEventsWithUmqBuffers(umq_buf_t **buf, 
         // bigData control messages (READ_OFFER / READ_DONE / READ_ABORT) carry
         // imm_data bit 20 set (UBS_IMM_BIG_CTRL_BIT). Only packets so marked are
         // dispatched to the bigdata engine; ordinary SMALL_DATA falls through.
-        if (buf[i]->status == 0 && buf[i]->qbuf_ext != nullptr) {
-            auto *rx_pro = reinterpret_cast<umq_buf_pro_t *>(buf[i]->qbuf_ext);
-            if (proto::is_big_ctrl(rx_pro->imm_data)) {
+        if (buf[i]->status == 0) {
+            if (proto::is_big_ctrl(buf_pro->imm_data)) {
                 auto *umq_sock_ptr = static_cast<UmqSocket *>(socket_ptr.Get());
                 if (socket_ptr->State() == SOCK_STAT_CLOSE ||
                     (umq_sock_ptr != nullptr && umq_sock_ptr->IsRetiring())) {
                     QBUF_LIST_NEXT(buf[i]) = nullptr;
                     UmqApi::umq_buf_free(buf[i]);
                     continue;
-                }
+                    }
                 if (UbsBigdata::HandleRxControl(socket_ptr, buf[i])) {
                     auto *tx_ops = umq_sock_ptr->GetTxOps();
                     if (tx_ops != nullptr) {

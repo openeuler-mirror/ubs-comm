@@ -280,8 +280,8 @@ public:
         buf_pro->opcode = UMQ_OPC_SEND_IMM;
         buf_pro->flag.value = 0;
         buf_pro->flag.bs.complete_enable = 1;
-        buf_pro->user_ctx = 0;
-        buf_pro->imm.user_data = PROBE_USER_DATA_ID; // 标记为探针包
+        buf_pro->imm_data = 0;                                // 清零整个 imm 联合体 (含 rsvd0)
+        buf_pro->imm.user_data = PROBE_USER_DATA_ID;          // 标记为探针包
 
         // --- 初始化 ProbeTimeInfo ---
         {
