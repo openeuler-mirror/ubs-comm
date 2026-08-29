@@ -83,7 +83,7 @@ cd src/ubsocket/build && make coverage
 
 | 文件 | 认领人 | 状态 | 测试 target |
 |------|--------|------|------------|
-| ubsocket_bigdata.cpp | | unclaimed | |
+| ubsocket_bigdata.cpp | wangshun-1999 | done | ubsocket_bigdata_test |
 | ubsocket_event_epoll.cpp | | unclaimed | |
 | ubsocket_tx_cqe_poller.cpp | | unclaimed | |
 | ubsocket_socket_helper.cpp | yankai | done | ubsocket_socket_helper_test |

@@ -204,7 +204,7 @@ target_include_directories(umq_conn_helper_test PRIVATE
     ${UBSOCKET_BASE_DIR}/include
 )
 target_link_libraries(umq_conn_helper_test PRIVATE
-    ubsocket_static boundscheck mockcpp GTest::gtest_main pthread
+    ubsocket_static mockcpp GTest::gtest_main pthread
 )
 target_sources(umq_conn_helper_test PRIVATE
     umq_conn_helper_test.cpp
@@ -221,7 +221,7 @@ target_include_directories(umq_tp_wait_queue_test PRIVATE
     ${UBSOCKET_BASE_DIR}/include
 )
 target_link_libraries(umq_tp_wait_queue_test PRIVATE
-    ubsocket_static boundscheck mockcpp GTest::gtest_main pthread
+    ubsocket_static mockcpp GTest::gtest_main pthread
 )
 target_sources(umq_tp_wait_queue_test PRIVATE
     umq_tp_wait_queue_test.cpp
@@ -240,7 +240,7 @@ target_include_directories(umq_tx_helper_test PRIVATE
     ${UBSOCKET_BASE_DIR}/include
 )
 target_link_libraries(umq_tx_helper_test PRIVATE
-    ubsocket_static boundscheck mockcpp GTest::gtest_main pthread
+    ubsocket_static mockcpp GTest::gtest_main pthread
 )
 target_sources(umq_tx_helper_test PRIVATE
     umq_tx_helper_test.cpp
@@ -259,7 +259,7 @@ target_include_directories(umq_data_rx_ops_test PRIVATE
     ${UBSOCKET_BASE_DIR}/include
 )
 target_link_libraries(umq_data_rx_ops_test PRIVATE
-    ubsocket_static boundscheck mockcpp GTest::gtest_main pthread
+    ubsocket_static mockcpp GTest::gtest_main pthread
 )
 target_sources(umq_data_rx_ops_test PRIVATE
     umq_data_rx_ops_test.cpp
@@ -278,7 +278,7 @@ target_include_directories(umq_data_tx_ops_test PRIVATE
     ${UBSOCKET_BASE_DIR}/include
 )
 target_link_libraries(umq_data_tx_ops_test PRIVATE
-    ubsocket_static boundscheck mockcpp GTest::gtest_main pthread
+    ubsocket_static mockcpp GTest::gtest_main pthread
 )
 target_sources(umq_data_tx_ops_test PRIVATE
     umq_data_tx_ops_test.cpp
@@ -297,7 +297,7 @@ target_include_directories(umq_transport_pool_test PRIVATE
     ${UBSOCKET_BASE_DIR}/include
 )
 target_link_libraries(umq_transport_pool_test PRIVATE
-    ubsocket_static boundscheck mockcpp GTest::gtest_main pthread
+    ubsocket_static mockcpp GTest::gtest_main pthread
 )
 target_sources(umq_transport_pool_test PRIVATE
     umq_transport_pool_test.cpp
@@ -316,7 +316,7 @@ target_include_directories(umq_backend_test PRIVATE
     ${UBSOCKET_BASE_DIR}/include
 )
 target_link_libraries(umq_backend_test PRIVATE
-    ubsocket_static boundscheck mockcpp GTest::gtest_main pthread
+    ubsocket_static mockcpp GTest::gtest_main pthread
 )
 target_sources(umq_backend_test PRIVATE
     umq_backend_test.cpp

@@ -181,7 +181,10 @@ target_include_directories(ubsocket_ring_buffer_test PRIVATE
     ${UBSOCKET_BASE_DIR}/csrc/core
 )
 target_link_libraries(ubsocket_ring_buffer_test PRIVATE
-    ubsocket_static boundscheck mockcpp GTest::gtest_main pthread
+    # 不链 boundscheck(securec 安全库): csrc 生产代码与测试代码均无 securec 函数调用,
+    # 链了会给动态库版本引入多余 DT_NEEDED。实测对照(2026-08-28):
+    # ubsocket_socket_helper_test 不链 boundscheck,构建运行正常
+    ubsocket_static mockcpp GTest::gtest_main pthread
 )
 target_sources(ubsocket_ring_buffer_test PRIVATE ubsocket_ring_buffer_test.cpp)
 ```
@@ -198,7 +201,7 @@ target_sources(<test_name> PRIVATE
 )
 # ops 级形态:
 target_link_libraries(<test_name> PRIVATE
-    ubsocket_static boundscheck mockcpp GTest::gtest_main pthread
+    ubsocket_static mockcpp GTest::gtest_main pthread   # 不链 boundscheck,理由见 §6 顶层模板注释
 )
 ```
 
