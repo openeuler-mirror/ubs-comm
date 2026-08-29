@@ -55,7 +55,6 @@ Result UmqBackend::Init() noexcept
     umq_config.feature = UMQ_FEATURE_API_PRO | UMQ_FEATURE_ENABLE_REMOTE_MEM_ACCESS |
                          (UmqSetting::UMQ_FLOW_CONTROL_ENABLE ? UMQ_FEATURE_ENABLE_FLOW_CONTROL : 0);
     umq_config.buf_mode = UMQ_BUF_SPLIT;
-    umq_config.io_lock_free = true;
     umq_config.trans_info_num = 1;
     umq_config.headroom_size = sizeof(Block); /* reserve headroom for brpc IOBuf::Block placement-new */
     umq_config.flow_control.use_atomic_window = true;
@@ -79,7 +78,21 @@ Result UmqBackend::Init() noexcept
     umq_config.buf_pool_cfg.tiny_pool_block_size = UmqSetting::UMQ_TINY_POOL_BLOCK_SIZE;
     umq_config.buf_pool_cfg.tiny_pool_block_count = UmqSetting::UMQ_TINY_POOL_BLOCK_COUNT;
     umq_config.buf_pool_cfg.tls_tiny_pool_depth = UmqSetting::UMQ_TLS_TINY_POOL_DEPTH;
+    /* io_lock_free MUST stay false: umq brackets every poll with
+     * umq_inc_ref/umq_dec_ref on the queue and gates umq_destroy on
+     * ref_cnt==1 (EBUSY otherwise, we retry). With lock_free=true those
+     * refs become plain ++/-- ("user should ensure thread safety",
+     * umq_api.h) and the whole poll-vs-destroy protection is void — we
+     * poll from dispatchers, the share-jfr runner AND the reaper. A dead
+     * `io_lock_free = true` used to sit earlier in this function; it was
+     * harmless only because this later assignment won. Removed so nobody
+     * "cleans up" the wrong line and silently voids every refcount. */
     umq_config.io_lock_free = false;
+    /* rq_lock_free=true is safe ONLY under the current single-RX-poster
+     * invariant: per queue, RQ ops (prefill at handshake, runtime refill)
+     * are done by one thread at a time (share-jfr RX runner; prefill is
+     * pre-bind single-threaded). Adding a second concurrent RX poster
+     * breaks the ring per umq's contract — flip this to false first. */
     umq_config.rq_lock_free = true;
 
     if (UmqSetting::UMQ_TP_TYPE == POOL) {

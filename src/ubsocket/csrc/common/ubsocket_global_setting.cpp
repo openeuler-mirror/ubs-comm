@@ -38,6 +38,7 @@ bool GlobalSetting::UBS_CONNECT_PRECREATE = true;
 bool GlobalSetting::UBS_EARLY_ACK = true;
 uint32_t GlobalSetting::UBS_TX_DEPTH = 255;
 uint32_t GlobalSetting::UBS_RX_DEPTH = 2048;
+std::atomic<bool> GlobalSetting::UBS_EXITING{false};
 bool GlobalSetting::UBS_TX_UNIFIED_POLL_ENABLED = false; /* gradual rollout, default off */
 bool GlobalSetting::UBS_TX_POLLER_ACTIVE_YIELD = true;
 uint32_t GlobalSetting::UBS_TX_POLLER_SPIN_ROUNDS = 64;

@@ -240,6 +240,7 @@ void ubsocket_uninit()
      * 已释放资源。经 umq 接口置位后，umq_ub_poll_fc_tx 等 poll 入口会跳过访问，
      * 避免退出时序竞态导致的 UAF (SEGV in urma_poll_jfc)。 */
     UmqApi::umq_exiting_set(true);
+    GlobalSetting::MarkExiting(); /* 本仓拆链路径用（见 RetireSweep / UnbindAndFlushRemoteUmq） */
 
     if (GlobalSetting::UBS_PROBE_ENABLED) {
         Statistics::ProbeManager::GetInstance().Stop();

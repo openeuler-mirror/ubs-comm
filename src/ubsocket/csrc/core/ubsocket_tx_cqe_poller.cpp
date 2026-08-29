@@ -54,6 +54,13 @@ TxCqePoller::~TxCqePoller()
 
 int TxCqePoller::Start()
 {
+    std::lock_guard<std::mutex> lifecycle(lifecycle_mutex_);
+    if (shutdown_.load(std::memory_order_acquire)) {
+        /* Process is tearing down; refuse to rebuild. The caller
+         * (SocketBase::Create) fails the socket create, which is the
+         * correct outcome for a create racing process exit. */
+        return -1;
+    }
     bool expected = false;
     if (!started_.compare_exchange_strong(expected, true)) {
         return 0;
@@ -160,6 +167,8 @@ int TxCqePoller::Start()
 
 void TxCqePoller::Stop()
 {
+    std::lock_guard<std::mutex> lifecycle(lifecycle_mutex_);
+    shutdown_.store(true, std::memory_order_release);
     bool expected = true;
     if (!started_.compare_exchange_strong(expected, false)) {
         return;
@@ -411,17 +420,25 @@ bool TxCqePoller::RetireSweep() noexcept
         batch.swap(retired_);
     }
     const uint64_t now_ms = SocketConnHelper::GetTimeMs();
+    /* 退出期（fork#28）：umq 的 poll 入口恒返回 0，drain 不可能推进——继续等
+     * 只是把每条链的 deadline 全额烧完，StopReaper 的 join 因此卡住十几秒，
+     * 而这个窗口里仍活着的 UbsEventDispatcher 正是三份 core 的现场。退出期
+     * 直接视 drain 为已完成（对端要么已死要么将收到 RST，内核会回收一切），
+     * 并撤掉每轮释放上限（kRetireBatch 是为了给建链让路——退出期没有建链）。 */
+    const bool exiting = GlobalSetting::IsExiting();
     std::vector<RetiredSocket> keep;
     keep.reserve(batch.size());
     size_t released = 0;
     bool progress = false;
     for (auto &entry : batch) {
+        /* Pool-touch serialization vs TxSweepOnce (see tx_pool_touch_mutex_). */
+        std::lock_guard<std::mutex> pool_lk(tx_pool_touch_mutex_);
         bool done = true;
         auto *umqSock = dynamic_cast<umq::UmqSocket *>(entry.sock.Get());
         if (umqSock != nullptr) {
-            done = umqSock->RetireStep() || now_ms >= entry.deadline_ms;
+            done = exiting || umqSock->RetireStep() || now_ms >= entry.deadline_ms;
         }
-        if (done && released < kRetireBatch) {
+        if (done && (released < kRetireBatch || exiting)) {
             ++released;
             progress = true;
             const int fd = entry.fd;
@@ -441,7 +458,17 @@ bool TxCqePoller::RetireSweep() noexcept
         std::lock_guard<std::mutex> lk(retire_mutex_);
         retired_.insert(retired_.begin(), std::make_move_iterator(keep.begin()), std::make_move_iterator(keep.end()));
     }
-    ArraySet<Socket>::GetInstance().DrainDeferredRelease();
+    {
+        /* Second door of the pool race (issue #30 core 8a, found by the
+         * fix-branch soak at exactly this line): deferred releases run
+         * ~UmqSocket -> UnInitialize -> umq_destroy on this thread, and
+         * were the one destroy path left outside tx_pool_touch_mutex_.
+         * Same rule as the batch releases above. The only other drain
+         * site is ArraySet::ReleaseAll — exit-path only, after Stop()
+         * has already refused further sweeps, race-free by ordering. */
+        std::lock_guard<std::mutex> pool_lk(tx_pool_touch_mutex_);
+        ArraySet<Socket>::GetInstance().DrainDeferredRelease();
+    }
     return progress;
 }
 
@@ -473,6 +500,12 @@ void TxCqePoller::ReaperLoop() noexcept
 
 void TxCqePoller::StartReaper()
 {
+    /* Belt and braces: with Start/Stop serialized by lifecycle_mutex_ an old
+     * thread here can only be one that already returned; reap it before the
+     * assignment so the move-assign never sees a joinable target. */
+    if (reaper_thread_.joinable()) {
+        reaper_thread_.join();
+    }
     reaper_stop_.store(false, std::memory_order_release);
     reaper_thread_ = std::thread([this]() { ReaperLoop(); });
 }
@@ -492,6 +525,7 @@ void TxCqePoller::StopReaper()
         leftovers.swap(retired_);
     }
     for (auto &entry : leftovers) {
+        std::lock_guard<std::mutex> pool_lk(tx_pool_touch_mutex_); /* vs an in-flight sweep */
         const int fd = entry.fd;
         entry.sock = nullptr; /* inline teardown on the caller's thread */
         if (fd >= 0) {
@@ -565,6 +599,10 @@ bool TxCqePoller::TxSweepOnce(bool sweep_orphan, bool quick_poll) noexcept
 {
     if (stopped_.load(std::memory_order_acquire)) {
         return false;
+    }
+    std::unique_lock<std::mutex> pool_lk(tx_pool_touch_mutex_, std::try_to_lock);
+    if (!pool_lk.owns_lock()) {
+        return false; /* another sweeper or the reaper is on the pool; the 100us timer retries */
     }
 
     /* Only the ACTIVE set is visited (see MarkActive / PollAllSockets). */

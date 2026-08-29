@@ -280,6 +280,13 @@ public:
     ALWAYS_INLINE void NewRxEpollIn()
     {
         DataRxOps *ops = GetRxOps();
+        if (UNLIKELY(ops == nullptr)) {
+            /* Close-vs-deliver race: the socket object is still ref-held by the
+             * delivery batch, but its DataPlane slot is already torn down
+             * (issue #30 core 6: fetch_add on nullptr+8). The link is closing —
+             * drop the event; the close path drains/acks its own queue. */
+            return;
+        }
         if (ops->epoll_event_num_.fetch_add(1, std::memory_order_acq_rel) == 0) {
             ops->get_and_ack_event_ = true;
             ops->poll_ = true;
@@ -290,6 +297,9 @@ public:
     ALWAYS_INLINE void NewTxEpollIn()
     {
         DataTxOps *ops = GetTxOps();
+        if (UNLIKELY(ops == nullptr)) {
+            return; /* same close-vs-deliver window as NewRxEpollIn */
+        }
         if (ops->epoll_event_num_.fetch_add(1, std::memory_order_acq_rel) == 0) {
             ops->get_and_ack_event_ = true;
             ops->expect_epoll_event_num_ = 1;

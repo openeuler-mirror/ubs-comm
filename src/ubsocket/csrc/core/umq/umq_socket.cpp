@@ -423,6 +423,13 @@ void UmqSocket::UnbindAndFlushRemoteUmq(Socket *sock, uint32_t flush_timeout_ms)
     if (!umq_is_bind_remote_) {
         return;
     }
+    if (UNLIKELY(GlobalSetting::IsExiting())) {
+        /* 退出期 umq poll 恒返回 0（umq_pro_ub.c 的 exiting 守卫），FlushTx/FlushRx
+         * 的等待不可能推进，只会把超时全额烧完（每链最长 flush_timeout_ms，
+         * 4 万链串行 = fork#28 的 StopReaper 卡住）。清零超时：unbind/ack/destroy
+         * 全部照常执行，只去掉等待。 */
+        flush_timeout_ms = 0;
+    }
 
     // CleanupSocketState 必须在 umq_unbind 之前调用：排空 pending_reads 并设置
     // destroying 标志，防止 RetryPendingReads 在 unbind 后对已释放的 handle 调用 umq_post。

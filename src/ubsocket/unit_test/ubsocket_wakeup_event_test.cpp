@@ -11,18 +11,40 @@
 #include <cstring>
 
 #include "core/ubsocket_wakeup_event.h"
+#include "core/ubsocket_socket.h"
 #include "common/ubsocket_global_setting.h"
 #include "common/ubsocket_lock.h"
 #include "common/ubsocket_logger.h"
+#include "common/ubsocket_set.h"
 #include "under_api/dl_libc_api.h"
 
 using namespace ock::ubs;
+
+// 最小 SocketBase mock：ProcessReadyEvents 仅使用 SocketBase 的具体接口
+// （dynamic_cast + GetEvents/GetEpollData）。需实现 Socket/SocketBase 的全部
+// 纯虚函数；注意 mockcpp::Result 与 ock::ubs::Result 同名，必须全限定。
+class WakeupMockSocket : public SocketBase {
+public:
+    WakeupMockSocket(int fd) : SocketBase(fd, SocketType::SOCK_TYPE_UMQ) {}
+    ock::ubs::Result Initialize() noexcept override { return UBS_OK; }
+    void UnInitialize() noexcept override {}
+    int GetTxFd() override { return -1; }
+    bool IsBindRemote() override { return false; }
+    ock::ubs::Result AddTxEvent(const SocketPtr &sock, int epoll_fd, struct epoll_event *event) override
+    {
+        return UBS_OK;
+    }
+    ock::ubs::Result DelTxEvent(const SocketPtr &sock, int epoll_fd) override { return UBS_OK; }
+    bool ShouldRegisterTxEvent() override { return false; }
+    ock::ubs::Result ProcessEpollEvent(struct epoll_event &event) override { return UBS_OK; }
+};
 
 class WakeupEventTest : public ::testing::Test {
 protected:
     void SetUp() override
     {
         LockRegistry::RegisterDefaultOps();
+        ArraySet<Socket>::GetInstance().Init();
         GlobalSetting::UBS_TRACE_ENABLED = false;
         LibcApi::close_ptr = ::close;
         LibcApi::read_ptr = ::read;
@@ -35,6 +57,7 @@ protected:
         ev_.reset();
         LibcApi::close_ptr = nullptr;
         LibcApi::read_ptr = nullptr;
+        ArraySet<Socket>::GetInstance().ReleaseAll();
         if (epoll_fd_ >= 0) {
             close(epoll_fd_);
             epoll_fd_ = -1;
@@ -160,17 +183,25 @@ TEST_F(WakeupEventTest, ProcessReadyEvents_ListenFdFound_ReturnsOne)
     ev_->Initialize(epoll_fd_);
     ev_->SetListenFd(42);
 
-    // Set up socket_data with listen_fd entry
-    EpollEvent ep_event(EPOLL_EVENT_RAW_SOCKET, 42, {});
-    std::unordered_map<int, EpollEvent *> socket_data;
-    socket_data[42] = &ep_event;
+    // 新实现：listen_fd 对应的 SocketBase 注册在 ArraySet<Socket> 中，
+    // 事件内容取自注册 epoll 时保存的 events/epoll_data（socket_data 参数已不参与）。
+    auto *sock = new WakeupMockSocket(42);
+    sock->SetEvents(EPOLLIN);
+    epoll_data_t data = {};
+    data.fd = 42;
+    sock->SetEpollData(data);
+    ArraySet<Socket>::GetInstance().OverrideItem(42, sock);
+    SocketPtr sockRef(sock); // 持引用，TearDown 的 ReleaseAll 负责最终释放
 
     // Wake up
     ev_->WakeUpReadyEventFd(42);
 
+    std::unordered_map<int, EpollEvent *> socket_data;
     struct epoll_event events[4] = {};
     int ret = ev_->ProcessReadyEvents(events, 4, socket_data);
     EXPECT_EQ(ret, 1);
+    EXPECT_EQ(events[0].events, EPOLLIN);
+    EXPECT_EQ(events[0].data.fd, 42);
 }
 
 TEST_F(WakeupEventTest, ProcessReadyEvents_ReadFails_LogsError)
@@ -179,14 +210,15 @@ TEST_F(WakeupEventTest, ProcessReadyEvents_ReadFails_LogsError)
     ev_->Initialize(epoll_fd_);
     ev_->SetListenFd(42);
 
-    EpollEvent ep_event(EPOLL_EVENT_RAW_SOCKET, 42, {});
-    std::unordered_map<int, EpollEvent *> socket_data;
-    socket_data[42] = &ep_event;
+    auto *sock = new WakeupMockSocket(42);
+    ArraySet<Socket>::GetInstance().OverrideItem(42, sock);
+    SocketPtr sockRef(sock);
 
     // Don't wake up (no eventfd_write) → read() will fail on empty eventfd
+    std::unordered_map<int, EpollEvent *> socket_data;
     struct epoll_event events[4] = {};
     int ret = ev_->ProcessReadyEvents(events, 4, socket_data);
-    // read fails but ProcessReadyEvents still processes socket_data
+    // read fails but ProcessReadyEvents still processes the listen socket
     EXPECT_EQ(ret, 1);
 }
 
