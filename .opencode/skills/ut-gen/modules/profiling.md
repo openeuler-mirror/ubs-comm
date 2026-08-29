@@ -10,14 +10,17 @@
 - `statistics/`(12 个文件): `cli_message.h`、`rx_stat_block.h`、`rx_stat_defs.h`、`stat_exporter.{h,cpp}`、`stat_exporter_defs.h`、`statistics.{h,cpp}`、`statistics_statsmgr.h`、`tx_stat_block.h`、`tx_stat_defs.h`、`ubsocket_print_stats_mgr.{h,cpp}`
 - `trace/`: `ubsocket_trace.{h,cpp}`
 
-## 测试文件清单(2026-08-28 实测)
+## 测试文件清单(2026-08-29 实测)
 
-`unit_test/profiling/CMakeLists.txt` 注册 6 个 target:
+`unit_test/profiling/CMakeLists.txt` 注册 9 个 target:
 
 | 测试文件 | target | 被测代码 | 构建形态 |
 |---------|--------|---------|---------|
-| `ubsocket_profiling_test.cpp` | `profiling_test` | `ubsocket_prof.cpp`(fast/ext 双模式分派 + 全 error 路径)/ impl 系列 | 轻量(gtest+mockcpp, 8 个实现 `.cpp` + `ubsocket_global_setting.cpp` 直编) |
-| `ubsocket_prof_tracer_ext_test.cpp` | `ubsocket_prof_tracer_ext_test` | `impl/ubsocket_prof_tracer_ext` 系列 | 轻量 |
+| `ubsocket_profiling_test.cpp` | `profiling_test` | `ubsocket_prof.cpp`(fast/ext 双模式分派 + 全 error 路径)/ impl 系列(含非 ext `DumpThread` 全分支) | 轻量(gtest+mockcpp, 8 个实现 `.cpp` + `ubsocket_global_setting.cpp` 直编, `-fno-access-control`) |
+| `ubsocket_prof_tracer_ext_test.cpp` | `ubsocket_prof_tracer_ext_test` | `impl/ubsocket_prof_tracer_ext` 系列 + `impl/ubsocket_prof_tracepoint_dumper_ext.cpp`(`DumpDataExt` 全分支) | 轻量(gtest+mockcpp, `-fno-access-control`) |
+| `ubsocket_prof_tracepoint_combiner_test.cpp` | `ubsocket_prof_tracepoint_combiner_test` | `impl/ubsocket_prof_tracepoint_combiner.{h,cpp}`(含 private `OutputTracePointCli/OutputTracePointStats` 直测) | 轻量(gtest+mockcpp, `-fno-access-control`) |
+| `ubsocket_prof_tracepoint_combiner_ext_test.cpp` | `ubsocket_prof_tracepoint_combiner_ext_test` | `impl/ubsocket_prof_tracepoint_combiner_ext.{h,cpp}`(含 private `OutputTracePointCliExt/OutputTracePointStatsExt` 直测) | 轻量(gtest+mockcpp, `-fno-access-control`) |
+| `probe_manager_test.cpp` | `ubsocket_probe_manager_test` | `probe/probe_manager.h` | 重(链 `ubsocket_static`, `-fno-access-control`) |
 | `stat_exporter_test.cpp` | `ubsocket_stat_exporter_test` | `stat_exporter.{h,cpp}` | 重(链 `ubsocket_static`) |
 | `statistics_test.cpp` | `ubsocket_statistics_test` | `statistics.{h,cpp}`、`statistics_statsmgr.h`、`ubsocket_print_stats_mgr.h` | 重(链 `ubsocket_static`, `-fno-access-control`) |
 | `ubsocket_trace_test.cpp` | `ubsocket_trace_test` | `trace/ubsocket_trace.{h,cpp}`(`TracePrintThread` + 内联 `SplitTrace` 全方法) | 重(链 `ubsocket_static`, `-fno-access-control`) |
@@ -32,6 +35,7 @@
 - `ubsocket_print_stats_mgr.h` 已覆盖(行 97%+ / 分支 ~70%,含异常分支: rename/chmod 失败、fd 失效落盘、事件循环 ProcessStats/周期导出触发)
 - **`trace/ubsocket_trace.{h,cpp}` 已全量覆盖**: `.cpp`(TracePrintThread 全分支)与内联 `SplitTrace` 类(Add/Update/TrySwap/Flush/Drain 全部方法及其 empty/full/dropped/not-found 分支)均由 `ubsocket_trace_test` 覆盖,详见陷阱 18-24。注意 `ubsocket_trace.h` 分支% 会因插桩口径变化出现"下降"假象(方法从不在调用到全被调用,新增分支含 ~1/4 不可达噪音)——看增量用行% + 逻辑分支数,别只看百分比(见数据源 §4 注2)
 - **`ubsocket_prof.cpp` 已全量覆盖(2026-08-29 实测)**: `ubsocket_profiling_test`(target `profiling_test`,16 case / 32ms)覆盖 `ubsocket_prof_init/uninit/record/combind/reset` 五个 C API 的 **fast/ext 双模式分派**与全部 error 路径(option null / tracepoint_count=0 / enable_dump+null path / tracepoint_count 过大 / 成功路径 `ubsocket_prof_enabled=1`),行已满、分支剩余为 UBS_VLOG `('0','3')` 日志噪音 + `std::string` 构造异常边(不可覆盖,见陷阱 27/29-31;数字见数据源 §5)。顺带提升 `impl/ubsocket_prof_tracepoint_combiner_ext.cpp` 与 `impl/ubsocket_prof_tracer.cpp` 行覆盖。`ubsocket_prof.h` 本身无可执行缺口: 枚举/结构/声明不计覆盖,`ubsocket_get_timeNs()` 3 行由 data_tx/rx 测试置 `ubsocket_prof_enabled=1` 触发宏覆盖,`ubsocket_get_timeNs_compile()` 测试构建下展开为 0(陷阱 18)
+- **`impl/ubsocket_prof_tracepoint_dumper_ext.cpp` 的 `DumpDataExt` 已覆盖(2026-08-29 实测)**: `ubsocket_prof_tracer_ext_test`(target `ubsocket_prof_tracer_ext_test`)新增 4 用例覆盖 `if (WriteDumpDataExt(oss) != 0)` 双分支 + `UBS_VLOG_WARN/DEBUG` 使能/禁用分支;失败路径靠 mock `::mkdir`(置 `errno=EACCES` 返回 -1)触发 `CreateDirectoryExt` 首个 `/` 前缀即返回 -1 → `WriteDumpDataExt` 返回 -1。剩余为 `UBS_VLOG` `('0','3')` 噪音分支(见陷阱 32)
 - 剩余主要未覆盖文件: `probe/probe_manager.h`、`impl/` 部分实现
 - 模块目标与全仓一致: 行 ≥80% / 分支 ≥50%(ADR-0003),无豁免
 - **数字唯一权威**: 任何百分比/行数只写 `doc/ubsocket/UBSOCKET-COVERAGE-ANALYSIS.ch.md`,本文件不写数字
@@ -69,6 +73,8 @@
 29. **全局 static 模式 latch(`ubsocket_prof_mode_ext`)+ `GlobalSetting` 驱动**(实测,ubsocket_profiling_test): `ubsocket_prof_*` 五函数都按 `ubsocket_prof_mode_ext`(ubsocket_prof.cpp 文件内 static,无 getter)分派到 `Tracer`(fast)或 `TracerExt`(ext)。latch 由**每次** `ubsocket_prof_init` 重读 `GlobalSetting::UBS_PROF_MODE`。**测 ext 分支的 record/combind/reset 前,必须先用 `UBS_PROF_MODE="ext"` 调过 init 把 latch 置 1**,否则 latch 停留在上次 fast,断言落在 fast 实现上(mock `::sched_getcpu` 成死代码,假阳性)。`SetUp` 显式复位 `UBS_PROF_MODE = "fast"` + `TearDown` 调 `ubsocket_prof_uninit()`(latch 归 0),防跨用例污染
 30. **ext 模式依赖裸 `::sched_getcpu`**(实测): `ubsocket_prof_tracer_ext.h:75` `RecordExt` 内直接调 `sched_getcpu()` 按 CPU 聚合百分位,**不经 `LibcApi`**。测 ext 模式 record/combind 时 `MOCKER_CPP(::sched_getcpu).stubs().will(invoke(&MockSchedGetCpu))`(static 函数 `int()` 签名精确匹配,返回 `g_mockCpuId`);不 mock 也能跑(glibc 返回真实 cpu 号)但行为不确定,规范应显式 mock 消除假阳性
 31. **`ubsocket_prof_combind` 返回 malloc 的 `out_buf` + `ubsocket_prof_enabled` 语义**(实测): combind 成功时 `*out_buf` 由内部 malloc,测试后必须 `free(outBuf)`。`ubsocket_prof_enabled` 在 fast/ext 两种 init 成功路径都置 1——**区分模式靠 `ubsocket_prof_init` 返回值,不能靠该 flag**;init 失败路径 flag 保持 0(可 `EXPECT_EQ(ubsocket_prof_enabled, 0)` 验证失败路径)
+32. **`DumpThreadExt::DumpDataExt` 测试需先 `InitExt` 建立 `trace_combiner_`**(实测,ubsocket_prof_tracer_ext_test): `DumpDataExt()`(在 `impl/ubsocket_prof_tracepoint_dumper_ext.cpp`,此文件仅此一函数)内部调 `TracerExt::Instance().CombineExt(oss)`,未 init 时 `trace_combiner_` 为 nullptr → `CombineExt(out)` 返回 0 后走 `trace_combiner_->OutputTraceGroupExt(oss, out)` **空指针崩溃**。测试必须先 `InitExt`(复用 `InitTracer`)建立 combiner。`DumpDataExt` 是 private,成员 `file_name_/dir_created_/dump_file_` 同理,需 `-fno-access-control`(见陷阱 33)。失败分支靠 `MOCKER_CPP(::mkdir).stubs().will(invoke(&MockMkdirFail))`(置 `errno=EACCES` 返回 -1)触发 `CreateDirectoryExt` 首个 `/` 前缀即返回 -1;`WriteDumpDataExt` 返回值 !=0 走 `UBS_VLOG_WARN` + return。日志使能/禁用分支用 `Logger::SetLogLevel(LEVEL_DEBUG/LEVEL_ERR)` 切换,用例内保存/恢复原级别(该 fixture 无日志级别复位),防跨用例污染
+33. **轻量 profiling test target 访问私有成员必须显式加 `-fno-access-control`**(实测严重 — 编译报 access control 错误): 全局 `add_compile_options(-fpermissive ...)`(`src/ubsocket/CMakeLists.txt:41`) **不会**降级 C++ 访问控制错误(仅降级部分语义错误),私有成员/方法访问必须靠 test target 自身 `target_compile_options(... PRIVATE -fno-access-control)`。受影响: `TraceCombiner::OutputTracePointCli/OutputTracePointStats` 及 `TraceCombinerExt::OutputTracePointCliExt/OutputTracePointStatsExt` 为 private,其中 `OutputTracePointCli`(非 ext)生产代码无调用路径(死代码,见 `ubsocket_prof_tracepoint_combiner.cpp` 仅 `OutputTraceGroup` 调 `OutputTracePointStats`),只能直测;`TracerExt::CreateAgentExt/agents_/inited_/trace_combiner_/dump_thread_`、`DumpThreadExt::DumpDataExt/file_name_/dir_created_/dump_file_` 同理。`ubsocket_prof_tracer_ext_test`、`ubsocket_prof_tracepoint_combiner_test`、`ubsocket_prof_tracepoint_combiner_ext_test` 三个轻量 target 均已补 `-fno-access-control`
 
 ## 打点设计参考
 
