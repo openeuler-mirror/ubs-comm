@@ -185,6 +185,23 @@ constexpr int64_t MAX_QPS = 100000;
 /* Max segments one ubs_poll batch returns (bRPC design §12.4 scratch buffer). */
 constexpr uint16_t kUbNativePollMaxSegs = 64;
 
+static uint64_t MonotonicTimeUs()
+{
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return static_cast<uint64_t>(ts.tv_sec) * static_cast<uint64_t>(MICROSECONDS_PER_SECOND) +
+           static_cast<uint64_t>(ts.tv_nsec) / 1000ULL;
+}
+
+static uint64_t CalculatePercentile(const std::vector<uint64_t> &sortedSamples, double percentile)
+{
+    size_t index = static_cast<size_t>(sortedSamples.size() * percentile);
+    if (index >= sortedSamples.size()) {
+        index = sortedSamples.size() - 1;
+    }
+    return sortedSamples[index];
+}
+
 static volatile sig_atomic_t g_quitFlag = 0;
 
 static void HandleSignal(int sig)
@@ -439,6 +456,8 @@ private:
     ssize_t recvOffset_ = 0;
     size_t sendOffset_ = 0;  // tracks partial TCP writev progress for the current message
     std::vector<bool> acked_;
+    std::vector<uint64_t> sendStartTimes_;
+    std::vector<uint64_t> rttSamples_;
 
     void Cleanup();
     int InitSocket();
@@ -604,8 +623,12 @@ int SubCommandUbNativeData::UbNativeDataClient::SendOneMessage(TokenBucket &toke
         return 0;
     }
 
-    uint32_t crc = CalculateCRC32(sendBuf_ + HEADER_SIZE, static_cast<size_t>(cmd_.msgSize_));
     uint32_t seq = static_cast<uint32_t>(msgSent_);
+    if (seq < sendStartTimes_.size() && sendStartTimes_[seq] == 0) {
+        sendStartTimes_[seq] = MonotonicTimeUs();
+    }
+
+    uint32_t crc = CalculateCRC32(sendBuf_ + HEADER_SIZE, static_cast<size_t>(cmd_.msgSize_));
     uint32_t msgSize = static_cast<uint32_t>(cmd_.msgSize_);
 
     // Pack header at the beginning of sendBuf_ (idempotent — safe to call on each retry)
@@ -761,13 +784,22 @@ int SubCommandUbNativeData::UbNativeDataClient::ProcessRecvBuffer()
 
         uint32_t recvCrc = ReadUint32Le(recvBuf_ + sizeof(uint32_t));
         uint32_t calcCrc = CalculateCRC32(recvBuf_ + HEADER_SIZE, recvMsgSize);
-        if (recvCrc != calcCrc) {
+        bool crcValid = recvCrc == calcCrc;
+        if (!crcValid) {
             errorCount_++;
             std::cout << "[CLIENT] Warning: CRC mismatch at message " << seq
                       << ", direction: Server->Client, expected: " << calcCrc << ", got: " << recvCrc << std::endl;
         }
 
-        if (!acked_[seq]) {
+        bool firstEcho = !acked_[seq];
+        if (firstEcho && crcValid && sendStartTimes_[seq] != 0) {
+            uint64_t receiveTime = MonotonicTimeUs();
+            if (receiveTime >= sendStartTimes_[seq]) {
+                rttSamples_.push_back(receiveTime - sendStartTimes_[seq]);
+            }
+        }
+
+        if (firstEcho) {
             acked_[seq] = true;
             outstanding_--;
 
@@ -840,6 +872,34 @@ void SubCommandUbNativeData::UbNativeDataClient::PrintReport(uint64_t totalBytes
     std::cout << "Total bytes received: " << totalBytesRecv << std::endl;
     std::cout << "Duration: " << durationMs << " ms" << std::endl;
     std::cout << "Throughput: " << throughputMbps << " Mbps" << std::endl;
+
+    if (rttSamples_.empty()) {
+        std::cout << "Avg-Latency: N/A" << std::endl;
+        std::cout << "Min-Latency: N/A" << std::endl;
+        std::cout << "50th-Latency: N/A" << std::endl;
+        std::cout << "90th-Latency: N/A" << std::endl;
+        std::cout << "99th-Latency: N/A" << std::endl;
+        std::cout << "99.9th-Latency: N/A" << std::endl;
+        std::cout << "99.99th-Latency: N/A" << std::endl;
+        std::cout << "Max-Latency: N/A" << std::endl;
+        return;
+    }
+
+    uint64_t totalRttUs = 0;
+    for (uint64_t rttUs : rttSamples_) {
+        totalRttUs += rttUs;
+    }
+
+    std::sort(rttSamples_.begin(), rttSamples_.end());
+    uint64_t avgRttUs = totalRttUs / rttSamples_.size();
+    std::cout << "Avg-Latency: " << avgRttUs << "us" << std::endl;
+    std::cout << "Min-Latency: " << rttSamples_.front() << "us" << std::endl;
+    std::cout << "50th-Latency: " << CalculatePercentile(rttSamples_, 0.5) << "us" << std::endl;
+    std::cout << "90th-Latency: " << CalculatePercentile(rttSamples_, 0.9) << "us" << std::endl;
+    std::cout << "99th-Latency: " << CalculatePercentile(rttSamples_, 0.99) << "us" << std::endl;
+    std::cout << "99.9th-Latency: " << CalculatePercentile(rttSamples_, 0.999) << "us" << std::endl;
+    std::cout << "99.99th-Latency: " << CalculatePercentile(rttSamples_, 0.9999) << "us" << std::endl;
+    std::cout << "Max-Latency: " << rttSamples_.back() << "us" << std::endl;
 }
 
 int SubCommandUbNativeData::UbNativeDataClient::Run()
@@ -862,6 +922,9 @@ int SubCommandUbNativeData::UbNativeDataClient::Run()
     sendBuf_ = reinterpret_cast<uint8_t *>(malloc(sendDataSize));
 
     acked_.resize(cmd_.msgCount_, false);
+    sendStartTimes_.assign(static_cast<size_t>(cmd_.msgCount_), 0);
+    rttSamples_.clear();
+    rttSamples_.reserve(static_cast<size_t>(cmd_.msgCount_));
     if (!sendBuf_ || !recvBuf_) {
         std::cout << "Error: failed to allocate buffer" << std::endl;
         if (sendBuf_) {
