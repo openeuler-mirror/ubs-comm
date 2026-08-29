@@ -152,11 +152,11 @@ constexpr uint32_t TX_SGE_MAX = 1;
 /* unsolicited bytes use the same setting as brpc
  * accumulated bytes exceed UNSOLICITED_BYTES_MAX will generate a solicited interrupt event at remote */
 constexpr uint32_t TX_UNSOLICITED_BYTES_MAX = 1048576;
-constexpr uint32_t NEGOTIATE_TIMEOUT_MS = 200000;
+constexpr uint32_t NEGOTIATE_TIMEOUT_MS = 20000;
 constexpr uint32_t SEND_RECV_POLL_SLICE_MS = 10;
 constexpr uint32_t FLUSH_SOCKET_MSG_BUFFER_LEN = 1024;
 constexpr uint32_t FLUSH_TIMEOUT_MS = 200;
-constexpr uint32_t CONTROL_PLANE_TIMEOUT_MS = 200000;
+constexpr uint32_t CONTROL_PLANE_TIMEOUT_MS = 20000;
 // 析构路径 flush 超时: 覆盖硬件 RNR 重试周期 (rnr_retry=6, err_timeout=2s => 12s) + 3s 余量
 constexpr uint32_t UMQ_DESTROY_FLUSH_TIMEOUT_MS = 15000;
 // umq_destroy 重试: jetty 仍 BUSY 时 (in-flight WR 未完成) 间隔重试
