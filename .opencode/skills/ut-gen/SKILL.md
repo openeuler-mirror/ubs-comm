@@ -11,8 +11,8 @@ description: Use when generating or modifying C++ unit tests for the ubsocket co
 
 | 术语 | 定义 |
 |------|------|
-| 用例 (case) | 一个 `TEST` / `TEST_F` 宏,当前全仓 1876 个(2026-08-28 实测) |
-| 测试二进制 (target) | 一个 ctest 单元,当前 53 个,对应一个 `<feature>_test` 可执行文件 |
+| 用例 (case) | 一个 `TEST` / `TEST_F` 宏,当前全仓 2177 个(2026-08-29 实测) |
+| 测试二进制 (target) | 一个 ctest 单元,当前 59 个,对应一个 `<feature>_test` 可执行文件 |
 | mock | 用 mockcpp 在 API 边界模拟依赖——**UT 中唯一允许的依赖替换手段** |
 | 桩 (stub) | UT 语境已废弃(旧 `unit_test/stub/` 已于 commit `61db74c0` 删除)。"桩"另有编译桩与行为级 URMA 桩两种含义,与本语境无关,见 `CONTEXT.md` §桩体系 |
 | 冻结 (frozen) | `umq_errno_converter.h` 的 API/枚举/映射表——永久不得修改 |
@@ -48,9 +48,9 @@ description: Use when generating or modifying C++ unit tests for the ubsocket co
 ### 位置
 
 ```
-src/ubsocket/unit_test/            ← 通用/顶层测试(30 个 target)
-src/ubsocket/unit_test/umq/        ← UMQ 模块测试(16 个 target)
-src/ubsocket/unit_test/profiling/  ← profiling 模块测试(1 个 target)
+src/ubsocket/unit_test/            ← 通用/顶层测试(35 个 target)
+src/ubsocket/unit_test/umq/        ← UMQ 模块测试(17 个 target)
+src/ubsocket/unit_test/profiling/  ← profiling 模块测试(7 个 target)
 ```
 
 新测试文件**必须注册 CMake target**,否则 ctest 不跑。反例: `ubsocket_bigdata_handler_test.cpp` 是孤儿文件(无任何 CMakeLists 引用)。同一源文件**不要**注册到两个 CMakeLists(历史遗留: `umq_setting_multi_level_test.cpp` 被顶层与 `umq/` 各注册了一次)。
@@ -274,7 +274,7 @@ target_link_libraries(<test_name> PRIVATE
 | 2. 设计用例 | 每个错误路径 ≥1 case(参照 §5 示例与 `modules/umq.md` §Errno 映射要点);边界清单每个判定点有边界值 + 相邻值用例 | 用例名全部符合 `<Method>_<Scenario>_<ExpectedResult>`;边界用例齐全 |
 | 3. 编写测试文件 | §4 fixture 模板 + §5 mock 策略;新引用的类/函数先 grep 验证存在 | 文件自含所有 mock 函数与常量(匿名 namespace),`verify()` 齐 |
 | 4. 注册 CMake target | §6 模板,注册到正确 CMakeLists | `ctest -N` 列出新 target;无孤儿文件 |
-| 5. 构建运行 | §3 命令 | 单 target 通过 + 全量 `ctest` 30/30 通过 |
+| 5. 构建运行 | §3 命令 | 单 target 通过 + 全量 `ctest` 59/59 通过 |
 | 6. 覆盖率自检 | lcov `--extract` 单文件,记录行/分支 | 达到模块目标(80/50);未达则补 case 回到第 2 步 |
 | 7. 评审与回流 | 过 §9 评审清单(含边界与记录组);新陷阱按 §11 回流;发现的生产缺陷已 `/record-issue` | 清单全勾;合入后向协调人汇报该文件数字与记录的问题 |
 

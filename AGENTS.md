@@ -80,7 +80,7 @@ HCOM_BUILD_TESTS=on ./build_bazel.sh          # falls back to CMake for UT (no B
 - `-DMOCK_VERBS` enables fake ibverbs stub
 - Test fixture pattern: `class <Module>Test : public testing::Test`, `TEST_F(<Module>Test, <Scenario>)`(如 `UmqConnectorOpsTest`,与 ut-gen §4 命名约定一致)
 - HCOM test binaries: `hcom_ut` (UT), `hcom_test` (LLT)
-- UBSocket test binaries: 53 个 target / 1876 个 case(2026-08-28 实测 `ctest --show-only=json-v1`),完整清单以 `src/ubsocket/unit_test/CMakeLists.txt` 为准;注: `umq_setting_multi_level_test.cpp` 历史遗留被顶层与 `umq/` 各注册一次(对应 `ubsocket_umq_setting_multi_level_test` 与 `umq_setting_multi_level_test` 两个 target)
+- UBSocket test binaries: 59 个 target / 2177 个 case(2026-08-29 grep 实测),完整清单以 `src/ubsocket/unit_test/CMakeLists.txt` 为准;注: `umq_setting_multi_level_test.cpp` 历史遗留被顶层与 `umq/` 各注册一次(对应 `ubsocket_umq_setting_multi_level_test` 与 `umq_setting_multi_level_test` 两个 target)
 - 已删除: `umq_ops_errno_test`、`mock_infrastructure_test`、`iobuf_zcopy_adapter_test` — commit `61db74c0` 连同 `unit_test/stub/` 基础设施(含 `fake_epoll_static` 等)整体删除
 
 ### UT约束
