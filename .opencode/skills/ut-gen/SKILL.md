@@ -236,6 +236,7 @@ target_link_libraries(<test_name> PRIVATE
 11. **`UBS_VLOG_ERR` 行宽 120** — 超宽字符串拆分为相邻字面量,续行与调用位置缩进对齐,非列 0
 12. **mock 漏挂载 = 静默打真实库(假阳性)** — 想覆盖某 API 失败路径却忘挂 `MOCKER_CPP`,adapter 后端会直接调真实 `::umq_xxx`;若真实库对该输入恰好也返回失败(如非法句柄),用例"通过"但断言依赖库副作用(如未初始化句柄的 errno),`g_xxxRet` 注入值成死代码,且库行为一变就挂。**失败路径用例写完必须自查: 注入的 mock 全局是否有对应的 `MOCKER_CPP` 挂载**(umq_transport_pool_test 实战,审查硬违规)
 13. **死 mock 函数 = 陷阱 #12 反向形态(假阴性)** — 定义了 `MockXxx` static 函数 + `g_xxxRet` 注入变量,但**从未**有 `MOCKER_CPP(...).will(invoke(&MockXxx))` 挂载: 注入变量成死代码、用例断言恒为默认值,覆盖率无损失但被测失败分支从未真正触发,代码改错也测不出(umq_backend_test 实战,审查发现 4 个)。自查: mock 函数定义处 `grep` 反向引用——只被"定义 + 测试内引用注入变量"而从未被 `invoke` 引用的函数即死 mock,**删除函数 + 注入变量**(若某用例需 `returnValue` 直挂则保留注入变量,仅删函数;计数仍要 invoke 的用例见 umq.md #16)
+14. **全局 static 模式 latch + 配置驱动的双实现分派 C API** — 某 C API 按文件内 static latch(无 getter,由 init 重读全局配置,如 `ubsocket_prof_mode_ext`←`GlobalSetting::UBS_PROF_MODE`)分派到两个实现类。**测非默认分支的 record/combind/reset 类入口前,必须先调 init 把 latch 置到目标值**,否则入口落在默认实现、针对另一实现的 mock 成死代码(假阳性);`SetUp` 显式复位默认配置值 + `TearDown` 调 uninit 复位 latch,防跨用例污染(ubsocket_profiling_test 实战,详见 `modules/profiling.md` #29)
 
 ## 9. 评审清单(提测前逐项勾选)
 

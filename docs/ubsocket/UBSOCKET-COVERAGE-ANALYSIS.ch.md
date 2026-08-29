@@ -8,11 +8,11 @@
 
 | 项 | 值 |
 |----|----|
-| 快照日期 | 2026-08-28 |
-| 最近刷新人 | yankai |
+| 快照日期 | 2026-08-29 |
+| 最近刷新人 | songrui42 |
 | 生成方式 | `build/build_umq_and_ubsocket.sh`(USE_URMA_STUB=on UMQ_BUILD=on UBSOCKET_UT=on UBSOCKET_COVERAGE=on,见 §10) |
-| 工具链 | gtest 1.12.1 / mockcpp v2.7 / lcov 1.16 |
-| 测试现状 | 56 个 target / 1976 个 case,56/56 通过 |
+| 工具链 | gtest 1.12.1 / mockcpp v2.7 / lcov 2.5(GCC 12.3.1);08-29 起分支% 口径与 08-28 快照(lcov 1.16)不同,不可直接对比,见 §8 注 |
+| 测试现状 | 56 个 target / 2026 个 case,56/56 通过 |
 | 报告文件数 | 121(47 `.cpp` + 74 `.h`) |
 
 ## 2. 全局指标
@@ -82,12 +82,12 @@
 | core/umq | core/umq/umq_tp_event_epoll_runner_ops.cpp | 19 | 100.0 | 100.0 | 68.8 |
 | profiling | profiling/statistics/stat_exporter.cpp | 172 | 99.4 | 93.8 | 68.9 |
 | profiling | profiling/impl/ubsocket_prof_tracer_ext.cpp | 150 | 92.7 | 100.0 | 86.8 |
-| profiling | profiling/impl/ubsocket_prof_tracer.cpp | 99 | 82.8 | 100.0 | 76.1 |
-| profiling | profiling/ubsocket_prof.cpp | 55 | 61.8 | 100.0 | 32.1 |
+| profiling | profiling/impl/ubsocket_prof_tracer.cpp | 99 | 84.8 | 100.0 | 48.9 |
+| profiling | profiling/ubsocket_prof.cpp | 55 | 100.0 | 100.0 | 65.8 |
 | profiling | profiling/statistics/statistics.cpp | 48 | 97.9 | 100.0 | 81.0 |
 | profiling | profiling/impl/ubsocket_prof_tracepoint_combiner.cpp | 44 | 86.4 | 80.0 | 63.6 |
 | profiling | profiling/trace/ubsocket_trace.cpp | 44 | 100.0 | 88.9 | 80.0 |
-| profiling | profiling/impl/ubsocket_prof_tracepoint_combiner_ext.cpp | 40 | 85.0 | 75.0 | 56.2 |
+| profiling | profiling/impl/ubsocket_prof_tracepoint_combiner_ext.cpp | 40 | 90.0 | 75.0 | 60.4 |
 | profiling | profiling/impl/ubsocket_prof_tracepoint_dumper.cpp | 9 | 77.8 | 100.0 | 50.0 |
 | profiling | profiling/impl/ubsocket_prof_tracepoint_dumper_ext.cpp | 9 | 77.8 | 100.0 | 50.0 |
 | top-level | ubsocket_sock.cpp | 180 | 5.6 | 7.4 | 4.6 |
@@ -122,6 +122,7 @@
 - 报告源: `src/ubsocket/build/coverage_filtered.info`;过滤规则(CMakeLists `coverage` target 实际值): `*/_deps/*` `*/usr/include/*` `/opt/*` `*/3rdparty/*` `*/unit_test/*` `*/tools/*` `*/csrc/under_api/*`
 - lcov 1.16 只支持 `--ignore-errors gcov`(旧配置的 `unused,range` 不支持,会报 unknown argument)
 - 必须含 `--initial --capture` 步骤,否则零覆盖文件不纳入
+- **分支% 工具链口径注**: 本仓 08-28 前快照由 lcov 1.16 生成;08-29 起本地为 lcov 2.5 + GCC 12.3.1(`CMakeLists.txt` 已按 lcov 2.x 调整 RC 选项与 `--ignore-errors gcov,inconsistent,negative`)。lcov 2.5 下 `lcov_excl_br_line = UBS_VLOG_|...` 对日志宏行未生效,`('0','3')` 等日志内部噪音计入 BRF,导致**分支% 系统性偏低**——分支% 只在**同一次工具链运行内**可比,跨 1.16/2.5 快照对比分支% 会得出虚假回归(行%/函数% 不受影响,可比)。刷新时若工具链与上次不同,在 §1 注明
 - 模块划分与 `ut-gen/modules/` 分支一致;`top-level` = `csrc/` 根目录的 entry 文件
 
 ## 9. 报告产出物

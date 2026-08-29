@@ -123,7 +123,7 @@ cd src/ubsocket/build && make coverage
 | probe/probe_manager.h | wuxinyue | in_progress | ubsocket_probe_manager_test |
 | impl/ubsocket_prof_tracer_ext.cpp | 宋锐 | unclaimed | |
 | impl/ubsocket_prof_tracer.cpp | | unclaimed | |
-| ubsocket_prof.cpp | | unclaimed | |
+| ubsocket_prof.cpp | songrui42 | done | profiling_test(覆盖 fast/ext 双模式分派 + init/record/combind/reset/uninit 全路径;行已满,分支剩余为 UBS_VLOG 噪音 + std::string 异常边,数字见数据源 §5) |
 | impl/ubsocket_prof_tracepoint_combiner_ext.cpp | | unclaimed | |
 | impl/ubsocket_prof_tracepoint_combiner.cpp | | unclaimed | |
 | statistics/statistics.cpp | | unclaimed | |
