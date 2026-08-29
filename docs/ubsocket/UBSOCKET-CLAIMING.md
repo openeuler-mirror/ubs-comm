@@ -72,7 +72,7 @@ cd src/ubsocket/build && make coverage
 | umq_socket.cpp | | unclaimed | | P1 | 650 行,起点行 22.2%/分支 11.1%(umq_socket_connector_test、data_tx_ops_test 等顺带);依赖最重(socket 状态机/全局 ArraySet),先读研究文档 §4.5 |
 | umq_socket_connector.cpp | | unclaimed | | | |
 | umq_share_jfr_epoll_runner_ops.cpp | wuxinyue | review | umq_share_jfr_epoll_runner_ops_test | | 58 用例;官方过滤口径行 98.7%(379/384)/分支 71.1%(297/418)/函数 100%(9/9);可达业务行全覆盖,仅剩 4 行 `nothrow` OOM 防御分支和 1 行前置 `continue` 后的冗余死分支;全量 ctest 47/47 全绿 |
-| umq_socket_acceptor.cpp | | unclaimed | | | |
+| umq_socket_acceptor.cpp | yankai_ | done | umq_socket_acceptor_test | | 73 用例;行 100%/函数 100%/分支 75.4%;ctest 60/60 全绿;单用例均 ≤100ms;边界清单全过;发现缺陷 1 处(DoUbAccept 中 GenerateSocketCommOps 失败被静默吞掉,UT 已记录实际行为,见提测说明);2026-08-29 流转 done |
 | umq_tp_tx_epoll_runner_ops.cpp | wuxinyue | done | umq_tp_tx_epoll_runner_ops_test | | 27 用例;行 99.3%(147/148)/分支 61.5%;仅剩 D0 deleting-destructor(需多态 delete,非业务遗漏);ctest 39/39 全绿 |
 | umq_errno_converter.cpp | | unclaimed | | | |
 | umq_tp_event_epoll_runner_ops.cpp | wuxinyue | done | umq_tp_event_epoll_runner_ops_test | | 5 用例;行 100%/分支 62.5%;`umq_tp_wait_queue.h` 顺带(行 87.5%);ctest 33/33 全绿;分支业务路径全双边(仅剩 throw 异常边);已提交 3e2a20c7 |
@@ -86,9 +86,9 @@ cd src/ubsocket/build && make coverage
 | ubsocket_bigdata.cpp | | unclaimed | |
 | ubsocket_event_epoll.cpp | | unclaimed | |
 | ubsocket_tx_cqe_poller.cpp | | unclaimed | |
-| ubsocket_socket_helper.cpp | | unclaimed | |
+| ubsocket_socket_helper.cpp | yankai | done | ubsocket_socket_helper_test |
 | ubsocket_socket_acceptor.cpp | yankai | done | ubsocket_socket_acceptor_test |
-| ubsocket_socket.cpp | yankai | in process | ubsocket_socket_test |
+| ubsocket_socket.cpp | yankai | done | ubsocket_socket_test |
 | ubsocket_data_rx.cpp | | unclaimed | |
 | ubsocket_data_tx.cpp | | unclaimed | |
 | ubsocket_wakeup_event.cpp | | unclaimed | |

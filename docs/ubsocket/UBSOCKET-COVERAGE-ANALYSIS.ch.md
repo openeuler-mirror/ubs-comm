@@ -12,14 +12,14 @@
 | 最近刷新人 | yankai |
 | 生成方式 | `build/build_umq_and_ubsocket.sh`(USE_URMA_STUB=on UMQ_BUILD=on UBSOCKET_UT=on UBSOCKET_COVERAGE=on,见 §10) |
 | 工具链 | gtest 1.12.1 / mockcpp v2.7 / lcov 1.16 |
-| 测试现状 | 59 个 target / 2170 个 case,59/59 通过 |
+| 测试现状 | 60 个 target / 2250 个 case,60/60 通过 |
 | 报告文件数 | 121(47 `.cpp` + 74 `.h`) |
 
 ## 2. 全局指标
 
 | 行 | 函数 | 分支 |
 |----|------|------|
-| 75.1%(10596/14106) | 85.4%(1415/1657) | 52.0%(8417/16184) |
+| 77.2%(10887/14103) | 87.0%(1441/1657) | 53.4%(8642/16192) |
 
 ## 3. 覆盖率政策(口径)
 
@@ -31,13 +31,13 @@
 
 | 模块 | 文件数 | 行% | 函数% | 分支% |
 |------|-------|-----|-------|-------|
-| common | 29 | 95.1 | 96.6 | 70.4 |
-| core | 24 | 61.4 | 75.7 | 36.3 |
-| core/umq | 33 | 75.5 | 81.8 | 53.8 |
+| common | 29 | 95.2 | 97.5 | 70.4 |
+| core | 24 | 61.5 | 76.0 | 36.4 |
+| core/umq | 33 | 81.4 | 86.6 | 58.8 |
 | iobuf | 2 | 100.0 | 90.9 | 55.2 |
 | profiling | 28 | 89.4 | 93.9 | 59.1 |
 | top-level | 5 | 33.5 | 21.7 | 25.7 |
-| **全仓** | **121** | **75.1** | **85.4** | **52.0** |
+| **全仓** | **121** | **77.2** | **87.0** | **53.4** |
 注: iobuf 唯一的 `.cpp`(`ubsocket_zcopy_adapter.cpp`)无可执行行未纳入(见 §7),两行数据全部来自 `.h`。
 
 ## 5. 逐文件明细(.cpp,47 个)
@@ -67,9 +67,9 @@
 | core/umq | core/umq/umq_socket.cpp | 650 | 28.6 | 60.9 | 16.0 |
 | core/umq | core/umq/umq_data_tx_ops.cpp | 496 | 94.8 | 100.0 | 61.0 |
 | core/umq | core/umq/umq_socket_connector.cpp | 402 | 28.4 | 50.0 | 18.4 |
-| core/umq | core/umq/umq_share_jfr_epoll_runner_ops.cpp | 384 | 98.7 | 100.0 | 71.1 |
+| core/umq | core/umq/umq_share_jfr_epoll_runner_ops.cpp | 388 | 97.7 | 100.0 | 69.7 |
 | core/umq | core/umq/umq_backend.cpp | 349 | 97.4 | 100.0 | 74.3 |
-| core/umq | core/umq/umq_socket_acceptor.cpp | 325 | 18.2 | 21.4 | 11.7 |
+| core/umq | core/umq/umq_socket_acceptor.cpp | 325 | 100.0 | 100.0 | 75.4 |
 | core/umq | core/umq/umq_tx_helper.cpp | 314 | 97.1 | 100.0 | 78.6 |
 | core/umq | core/umq/umq_data_rx_ops.cpp | 290 | 100.0 | 100.0 | 62.7 |
 | core/umq | core/umq/umq_transport_pool.cpp | 229 | 97.4 | 100.0 | 69.3 |
