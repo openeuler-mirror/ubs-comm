@@ -111,6 +111,8 @@ int epoll_wait(int epfd, struct epoll_event *events, int maxevents, int timeout)
 | UBSOCKET_SPLIT_TRACE_DRAIN_INTERVAL_MS | 链路级打点工具日志打印的间隔 | [1, 10000] | 10                      |否|
 | UBSOCKET_SPLIT_TRACE_LEVEL | 链路级打点工具级别,默认会打印所有的点位，可以设置只打印ubsocket或者umq的点位信息 | "all", "ubsocket", "umq" | all                     |否|
 |UBSOCKET_BACKUP_LINK_ENABLE | 是否打开切换主备链路功能|false, true | true |否|
+| UBSOCKET_RNR_BACKPRESSURE_ENABLED | 是否开启RNR反压流控；开启后RNR不再直接断链，而是作为软反压信号阻塞发送并等待重传恢复；`false` 恢复旧行为（RNR → 断链） | false, true | true | 否 |
+| UBSOCKET_RNR_FATAL_TIMEOUT_MS | RNR反压惰性超时断链阈值（单位ms）；连续反压超过该时长后触发`TryRnrBlockFatal`断链；`0` 表示禁用超时断链 | [0, 600000] | 60000 | 否 |
 
 
 
