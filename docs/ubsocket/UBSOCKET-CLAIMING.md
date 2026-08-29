@@ -123,13 +123,13 @@ cd src/ubsocket/build && make coverage
 | probe/probe_manager.h | wuxinyue | in_progress | ubsocket_probe_manager_test |
 | impl/ubsocket_prof_tracer_ext.cpp | 宋锐 | unclaimed | |
 | impl/ubsocket_prof_tracer.cpp | | unclaimed | |
-| ubsocket_prof.cpp | songrui42 | done | profiling_test(覆盖 fast/ext 双模式分派 + init/record/combind/reset/uninit 全路径;行已满,分支剩余为 UBS_VLOG 噪音 + std::string 异常边,数字见数据源 §5) |
+| ubsocket_prof.cpp | songrui42 | done | profiling_test(覆盖 fast/ext 双模式分派 + init/record/combind/reset/uninit 全路径,顺带内联 `Tracer::Record`/`TracerExt::RecordExt` 错误路径: 未初始化/负 CPU/越界 CPU;行已满,分支剩余为 UBS_VLOG 噪音 + std::string 异常边,数字见数据源 §5) |
 | impl/ubsocket_prof_tracepoint_combiner_ext.cpp | AI(opencode) | review | ubsocket_prof_tracepoint_combiner_ext_test | private `OutputTracePointCliExt/OutputTracePointStatsExt` 直测(生产无公开入口);target 已补 `-fno-access-control`(陷阱 profiling.md #33) |
 | impl/ubsocket_prof_tracepoint_combiner.cpp | AI(opencode) | review | ubsocket_prof_tracepoint_combiner_test | private `OutputTracePointCli/OutputTracePointStats` 直测(`OutputTracePointCli` 生产死代码);target 已补 `-fno-access-control`(陷阱 profiling.md #33) |
 | statistics/statistics.cpp | | unclaimed | |
 | trace/ubsocket_trace.cpp | AI(opencode) | done | ubsocket_trace_test(顺带覆盖 `trace/ubsocket_trace.h` 内联 `SplitTrace` 全方法,单用例 ≤100ms) |
 | impl/ubsocket_prof_tracepoint_dumper.cpp | | unclaimed | |
-| impl/ubsocket_prof_tracepoint_dumper_ext.cpp | AI(opencode) | review | ubsocket_prof_tracer_ext_test | `DumpDataExt` 双分支 + WARN/DEBUG 使能/禁用 4 用例(陷阱 profiling.md #32);需 `-fno-access-control`(陷阱 #33) |
+| impl/ubsocket_prof_tracepoint_dumper_ext.cpp | AI(opencode) | review | ubsocket_prof_tracer_ext_test | `DumpDataExt` 双分支 + WARN/DEBUG 使能/禁用 4 用例(陷阱 profiling.md #32),顺带内联 `RotateDumpFileExt`/`WriteDumpTitleExt` 分支(陷阱 profiling.md #34/#35);需 `-fno-access-control`(陷阱 #33) |
 
 ### under_api
 

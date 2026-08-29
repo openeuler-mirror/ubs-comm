@@ -140,4 +140,29 @@ TEST_F(TraceGroupTest, Reset_ClearsAllPoints)
     EXPECT_EQ(group.Get(TEST_TP_ID_1).data.failure_count, 0);
 }
 
+TEST_F(TraceGroupTest, RefCount_SharedRefs_DecreaseRefKeepsObjectAlive)
+{
+    TraceGroupPtr p1 = MakeRef<TraceGroup>(TEST_TP_COUNT);
+    ASSERT_NE(p1.Get(), nullptr);
+    TraceGroup *raw = p1.Get();
+    EXPECT_EQ(raw->ref_count_, 1);
+
+    {
+        TraceGroupPtr p2 = p1;
+        EXPECT_EQ(raw->ref_count_, 2);
+    }
+
+    EXPECT_EQ(raw->ref_count_, 1);
+}
+
+TEST_F(TraceGroupTest, RefCount_LastRefRelease_DeletesObject)
+{
+    TraceGroupPtr p1 = MakeRef<TraceGroup>(TEST_TP_COUNT);
+    ASSERT_NE(p1.Get(), nullptr);
+    EXPECT_EQ(p1.Get()->ref_count_, 1);
+
+    p1 = nullptr;
+    EXPECT_EQ(p1.Get(), nullptr);
+}
+
 } // namespace

@@ -119,7 +119,7 @@
 ## 8. 数据口径
 
 - 报告源: `src/ubsocket/build/coverage_filtered.info`;过滤规则(CMakeLists `coverage` target 实际值): `*/_deps/*` `*/usr/include/*` `/opt/*` `*/3rdparty/*` `*/unit_test/*` `*/tools/*` `*/csrc/under_api/*`
-- lcov 1.16 只支持 `--ignore-errors gcov`(旧配置的 `unused,range` 不支持,会报 unknown argument)
+- lcov `--ignore-errors` 与 branch coverage key 随主版本变化:`coverage` target 已在 `src/ubsocket/CMakeLists.txt` 探测 lcov 主版本自动适配——lcov ≥2.x 用 `--ignore-errors gcov,inconsistent,negative,unused,corrupt` + `branch_coverage` key;lcov 1.x 只用 `--ignore-errors gcov` + `lcov_branch_coverage` key(旧配置的 `unused,range` 在 1.x 不支持,会报 unknown argument)
 - 必须含 `--initial --capture` 步骤,否则零覆盖文件不纳入
 - **分支% 工具链口径注**: 分支% 只在**同一次工具链运行内**可比。lcov 2.x 下 `lcov_excl_br_line` 对日志宏行可能不生效,日志内部噪音(`('0','3')` 等)计入 BRF,导致**分支% 系统性偏低**——跨 lcov 1.16 / 2.x 快照对比分支% 会得出虚假回归(行%/函数% 不受影响,可比)。本快照由 lcov 1.16 + GCC 12.3.1 生成(与 08-28 前快照同口径,分支% 可直接对比)。刷新时若工具链与上次不同,在 §1 注明
 - 模块划分与 `ut-gen/modules/` 分支一致;`top-level` = `csrc/` 根目录的 entry 文件

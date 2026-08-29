@@ -20,6 +20,8 @@
 #include "common/ubsocket_logger.h"
 #include "common/ubsocket_profiling.h"
 #include "ubsocket_prof_tracepoint_dumper.h"
+#include "ubsocket_prof_tracer.h"
+#include "ubsocket_prof_tracer_ext.h"
 
 using namespace ock::ubs;
 
@@ -296,6 +298,54 @@ TEST_F(UProfilingTest, Tracer_UninitThenInit_ReleasesOldCombiner)
     option.dump_file_path = nullptr;
     option.dump_interval_min = INTERVAL_DEFAULT_MIN;
     EXPECT_EQ(ubsocket_prof_init(&option), 0);
+}
+
+// ==================== Tracer (fast) inline Record error paths ====================
+
+TEST_F(UProfilingTest, Tracer_Record_NotInitialized_ReturnsError)
+{
+    ock::ubs::profiling::Tracer &tracer = ock::ubs::profiling::Tracer::Instance();
+    tracer.UnInit();
+    ock::ubs::profiling::Tracer::tls_group = nullptr;
+    EXPECT_EQ(tracer.Record(TP0, "TP0", 100, true), UBS_ERROR);
+}
+
+// ==================== TracerExt inline RecordExt error paths ====================
+
+TEST_F(UProfilingTest, ProfExtMode_Record_NegativeCpuId_ReturnsError)
+{
+    GlobalSetting::UBS_PROF_MODE = "ext";
+    g_mockCpuId = -1;
+    MOCKER_CPP(::sched_getcpu).stubs().will(invoke(&MockSchedGetCpu));
+    ubsocket_prof_option_t option{};
+    option.tracepoint_count = TP_MAX;
+    option.enable_dump = 0;
+    option.dump_file_path = nullptr;
+    option.dump_interval_min = INTERVAL_DEFAULT_MIN;
+    EXPECT_EQ(ubsocket_prof_init(&option), 0);
+    EXPECT_EQ(ubsocket_prof_record(TP0, "TP0", 100, true), UBS_ERROR);
+}
+
+TEST_F(UProfilingTest, ProfExtMode_Record_CpuIdOutOfRange_ReturnsError)
+{
+    GlobalSetting::UBS_PROF_MODE = "ext";
+    g_mockCpuId = static_cast<int>(ock::ubs::profiling::MAX_CPU_AGENTS_EXT);
+    MOCKER_CPP(::sched_getcpu).stubs().will(invoke(&MockSchedGetCpu));
+    ubsocket_prof_option_t option{};
+    option.tracepoint_count = TP_MAX;
+    option.enable_dump = 0;
+    option.dump_file_path = nullptr;
+    option.dump_interval_min = INTERVAL_DEFAULT_MIN;
+    EXPECT_EQ(ubsocket_prof_init(&option), 0);
+    EXPECT_EQ(ubsocket_prof_record(TP0, "TP0", 100, true), UBS_ERROR);
+}
+
+TEST_F(UProfilingTest, TracerExt_RecordExt_NotInitialized_ReturnsError)
+{
+    g_mockCpuId = CPU_ID_MOCK_0;
+    MOCKER_CPP(::sched_getcpu).stubs().will(invoke(&MockSchedGetCpu));
+    ock::ubs::profiling::TracerExt::Instance().UnInitExt();
+    EXPECT_EQ(ock::ubs::profiling::TracerExt::Instance().RecordExt(TP0, "TP0", 100, true), UBS_ERROR);
 }
 
 // ==================== DumpThread (ubsocket_prof_tracepoint_dumper) tests ====================

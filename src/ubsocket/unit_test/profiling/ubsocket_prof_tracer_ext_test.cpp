@@ -739,6 +739,55 @@ TEST_F(DumpThreadExtTest, RotateDumpFileExt_TooLarge_CompressFail_UnlinksAndClea
     EXPECT_TRUE(dumper.file_name_.empty());
 }
 
+TEST_F(DumpThreadExtTest, RotateDumpFileExt_OpenFileTooLarge_ClosesFileAndClearsName)
+{
+    MOCKER_CPP(::stat).stubs().will(invoke(&MockStatLarge));
+    MOCKER_CPP(::fork).stubs().will(returnValue(-1));
+
+    DumpThreadExt dumper;
+    dumper.last_file_path_ = "/tmp";
+    dumper.file_name_ = "/tmp/ubsocket_profiling_rotate_test.log";
+    dumper.dump_file_.open(dumper.file_name_, std::ios::out);
+    ASSERT_TRUE(dumper.dump_file_.is_open());
+
+    dumper.RotateDumpFileExt();
+
+    EXPECT_FALSE(dumper.dump_file_.is_open());
+    EXPECT_TRUE(dumper.file_name_.empty());
+}
+
+TEST_F(DumpThreadExtTest, RotateDumpFileExt_CompressSuccess_UnlinkNotCalled)
+{
+    MOCKER_CPP(::stat).stubs().will(invoke(&MockStatLarge));
+    MOCKER_CPP(::fork).stubs().will(invoke(&MockForkParent));
+    MOCKER_CPP(::waitpid).stubs().will(invoke(&MockWaitpidExitZero));
+
+    DumpThreadExt dumper;
+    dumper.last_file_path_ = "/tmp";
+    dumper.file_name_ = "/tmp/ubsocket_profiling_rotate_ok.log";
+    dumper.dump_file_.open(dumper.file_name_, std::ios::out);
+    ASSERT_TRUE(dumper.dump_file_.is_open());
+
+    dumper.RotateDumpFileExt();
+
+    EXPECT_FALSE(dumper.dump_file_.is_open());
+    EXPECT_TRUE(dumper.file_name_.empty());
+}
+
+TEST_F(DumpThreadExtTest, WriteDumpTitleExt_LocaltimeRFails_LogDisabled_EmptyTimestamp)
+{
+    int origLogLevel = ock::ubs::Logger::Instance().GetLogLevel();
+    ock::ubs::Logger::Instance().SetLogLevel(ock::ubs::LEVEL_ERR);
+    MOCKER_CPP(::localtime_r).stubs().will(returnValue(static_cast<struct tm *>(nullptr)));
+
+    DumpThreadExt dumper;
+    std::ostringstream oss;
+    dumper.WriteDumpTitleExt(oss);
+
+    ock::ubs::Logger::Instance().SetLogLevel(origLogLevel);
+    EXPECT_NE(oss.str().find("timeStamp: "), std::string::npos);
+}
+
 TEST_F(DumpThreadExtTest, DumpStartExt_AlreadyRunning_ReturnsEarly)
 {
     DumpThreadExt dumper;
