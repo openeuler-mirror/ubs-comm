@@ -1051,6 +1051,40 @@ target_sources(ubsocket_data_tx_test
     ubsocket_data_tx_test.cpp
 )
 
+add_executable(ubsocket_data_test "")
+add_test(NAME ubsocket_data_test COMMAND ubsocket_data_test)
+set_target_properties(ubsocket_data_test PROPERTIES RUNTIME_OUTPUT_DIRECTORY ${PROJECT_BINARY_DIR})
+target_compile_features(ubsocket_data_test PRIVATE cxx_std_17)
+target_compile_definitions(ubsocket_data_test PRIVATE UBSOCKET_UNIT_TEST)
+target_compile_options(ubsocket_data_test PRIVATE -fno-access-control)
+target_include_directories(ubsocket_data_test PRIVATE
+  ${UBSOCKET_BASE_DIR}/csrc
+  ${UBSOCKET_BASE_DIR}/csrc/common
+  ${UBSOCKET_BASE_DIR}/csrc/core
+  ${UBSOCKET_BASE_DIR}/csrc/core/umq
+  ${UBSOCKET_BASE_DIR}/csrc/iobuf
+  ${UBSOCKET_BASE_DIR}/csrc/profiling
+  ${UBSOCKET_BASE_DIR}/csrc/under_api
+  ${UBSOCKET_BASE_DIR}/../hcom/umq/include
+  ${UBSOCKET_BASE_DIR}/../hcom/umq/include/umq
+  ${UBSOCKET_BASE_DIR}/include)
+target_link_libraries(ubsocket_data_test PRIVATE ubsocket_static boundscheck mockcpp GTest::gtest_main pthread)
+target_sources(ubsocket_data_test PRIVATE ubsocket_data_test.cpp ${UBSOCKET_BASE_DIR}/csrc/ubsocket_data.cpp)
+
+add_executable(ubsocket_epoll_api_test "")
+add_test(NAME ubsocket_epoll_api_test COMMAND ubsocket_epoll_api_test)
+set_target_properties(ubsocket_epoll_api_test PROPERTIES RUNTIME_OUTPUT_DIRECTORY ${PROJECT_BINARY_DIR})
+target_compile_features(ubsocket_epoll_api_test PRIVATE cxx_std_17)
+target_compile_definitions(ubsocket_epoll_api_test PRIVATE UBSOCKET_UNIT_TEST)
+target_compile_options(ubsocket_epoll_api_test PRIVATE -fno-access-control)
+target_include_directories(ubsocket_epoll_api_test PRIVATE
+  ${UBSOCKET_BASE_DIR}/csrc ${UBSOCKET_BASE_DIR}/csrc/common ${UBSOCKET_BASE_DIR}/csrc/core
+  ${UBSOCKET_BASE_DIR}/csrc/core/umq ${UBSOCKET_BASE_DIR}/csrc/iobuf ${UBSOCKET_BASE_DIR}/csrc/profiling
+  ${UBSOCKET_BASE_DIR}/csrc/under_api ${UBSOCKET_BASE_DIR}/../hcom/umq/include
+  ${UBSOCKET_BASE_DIR}/../hcom/umq/include/umq ${UBSOCKET_BASE_DIR}/include)
+target_link_libraries(ubsocket_epoll_api_test PRIVATE ubsocket_static boundscheck mockcpp GTest::gtest_main pthread)
+target_sources(ubsocket_epoll_api_test PRIVATE ubsocket_epoll_test.cpp ${UBSOCKET_BASE_DIR}/csrc/ubsocket_epoll.cpp)
+
 add_executable(ubsocket_event_epoll_test "")
 add_test(NAME ubsocket_event_epoll_test COMMAND ubsocket_event_epoll_test)
 set_target_properties(ubsocket_event_epoll_test PROPERTIES RUNTIME_OUTPUT_DIRECTORY ${PROJECT_BINARY_DIR})
