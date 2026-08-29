@@ -48,9 +48,9 @@ description: Use when generating or modifying C++ unit tests for the ubsocket co
 ### 位置
 
 ```
-src/ubsocket/unit_test/            ← 通用/顶层测试(35 个 target)
-src/ubsocket/unit_test/umq/        ← UMQ 模块测试(17 个 target)
-src/ubsocket/unit_test/profiling/  ← profiling 模块测试(7 个 target)
+src/ubsocket/unit_test/            ← 通用/顶层测试(38 个 target)
+src/ubsocket/unit_test/umq/        ← UMQ 模块测试(19 个 target)
+src/ubsocket/unit_test/profiling/  ← profiling 模块测试(10 个 target)
 ```
 
 新测试文件**必须注册 CMake target**,否则 ctest 不跑。反例: `ubsocket_bigdata_handler_test.cpp` 是孤儿文件(无任何 CMakeLists 引用)。同一源文件**不要**注册到两个 CMakeLists(历史遗留: `umq_setting_multi_level_test.cpp` 被顶层与 `umq/` 各注册了一次)。

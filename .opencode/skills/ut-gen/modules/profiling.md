@@ -12,7 +12,7 @@
 
 ## 测试文件清单(2026-08-29 实测)
 
-`unit_test/profiling/CMakeLists.txt` 注册 9 个 target:
+`unit_test/profiling/CMakeLists.txt` 注册 10 个 target:
 
 | 测试文件 | target | 被测代码 | 构建形态 |
 |---------|--------|---------|---------|
@@ -20,6 +20,7 @@
 | `ubsocket_prof_tracer_ext_test.cpp` | `ubsocket_prof_tracer_ext_test` | `impl/ubsocket_prof_tracer_ext` 系列 + `impl/ubsocket_prof_tracepoint_dumper_ext.cpp`(`DumpDataExt` 全分支) | 轻量(gtest+mockcpp, `-fno-access-control`) |
 | `ubsocket_prof_tracepoint_combiner_test.cpp` | `ubsocket_prof_tracepoint_combiner_test` | `impl/ubsocket_prof_tracepoint_combiner.{h,cpp}`(含 private `OutputTracePointCli/OutputTracePointStats` 直测) | 轻量(gtest+mockcpp, `-fno-access-control`) |
 | `ubsocket_prof_tracepoint_combiner_ext_test.cpp` | `ubsocket_prof_tracepoint_combiner_ext_test` | `impl/ubsocket_prof_tracepoint_combiner_ext.{h,cpp}`(含 private `OutputTracePointCliExt/OutputTracePointStatsExt` 直测) | 轻量(gtest+mockcpp, `-fno-access-control`) |
+| `ubsocket_prof_tracepoint_group_test.cpp` | `ubsocket_prof_tracepoint_group_test` | `impl/ubsocket_prof_tracepoint_group.h`(group 头文件直测) | 轻量(gtest+mockcpp) |
 | `probe_manager_test.cpp` | `ubsocket_probe_manager_test` | `probe/probe_manager.h` | 重(链 `ubsocket_static`, `-fno-access-control`) |
 | `stat_exporter_test.cpp` | `ubsocket_stat_exporter_test` | `stat_exporter.{h,cpp}` | 重(链 `ubsocket_static`) |
 | `statistics_test.cpp` | `ubsocket_statistics_test` | `statistics.{h,cpp}`、`statistics_statsmgr.h`、`ubsocket_print_stats_mgr.h` | 重(链 `ubsocket_static`, `-fno-access-control`) |

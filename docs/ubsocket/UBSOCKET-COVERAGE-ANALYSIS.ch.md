@@ -12,14 +12,14 @@
 | 最近刷新人 | yankai |
 | 生成方式 | `build/build_umq_and_ubsocket.sh`(USE_URMA_STUB=on UMQ_BUILD=on UBSOCKET_UT=on UBSOCKET_COVERAGE=on,见 §10) |
 | 工具链 | gtest 1.12.1 / mockcpp v2.7 / lcov 1.16 |
-| 测试现状 | 66 个 target / 2418 个 case,66/66 通过 |
+| 测试现状 | 67 个 target / 2542 个 case,67/67 通过 |
 | 报告文件数 | 121(47 `.cpp` + 74 `.h`) |
 
 ## 2. 全局指标
 
 | 行 | 函数 | 分支 |
 |----|------|------|
-| 81.7%(11589/14178) | 90.1%(1505/1671) | 56.3%(9177/16288) |
+| 84.8%(11997/14154) | 91.6%(1531/1671) | 58.0%(9440/16262) |
 
 ## 3. 覆盖率政策(口径)
 
@@ -31,13 +31,13 @@
 
 | 模块 | 文件数 | 行% | 函数% | 分支% |
 |------|-------|-----|-------|-------|
-| common | 29 | 95.2 | 97.6 | 70.5 |
+| common | 29 | 95.2 | 97.8 | 70.5 |
 | core | 24 | 61.7 | 76.0 | 36.6 |
-| core/umq | 33 | 86.4 | 88.9 | 63.0 |
+| core/umq | 33 | 95.2 | 94.8 | 69.4 |
 | iobuf | 2 | 100.0 | 90.9 | 55.2 |
 | profiling | 28 | 93.5 | 95.8 | 63.5 |
 | top-level | 5 | 84.8 | 97.8 | 57.2 |
-| **全仓** | **121** | **81.7** | **90.1** | **56.3** |
+| **全仓** | **121** | **84.8** | **91.6** | **58.0** |
 注: iobuf 唯一的 `.cpp`(`ubsocket_zcopy_adapter.cpp`)无可执行行未纳入(见 §7),两行数据全部来自 `.h`。
 
 ## 5. 逐文件明细(.cpp,47 个)
@@ -64,7 +64,7 @@
 | core | core/ubsocket_wakeup_event.cpp | 54 | 96.3 | 100.0 | 76.7 |
 | core | core/ubsocket_socket_connector.cpp | 47 | 97.9 | 100.0 | 58.6 |
 | core | core/ubsocket_core_types.cpp | 21 | 100.0 | 100.0 | 47.0 |
-| core/umq | core/umq/umq_socket.cpp | 652 | 29.9 | 63.0 | 16.8 |
+| core/umq | core/umq/umq_socket.cpp | 652 | 87.0 | 100.0 | 61.2 |
 | core/umq | core/umq/umq_data_tx_ops.cpp | 496 | 94.8 | 100.0 | 61.0 |
 | core/umq | core/umq/umq_socket_connector.cpp | 402 | 92.0 | 94.4 | 66.3 |
 | core/umq | core/umq/umq_share_jfr_epoll_runner_ops.cpp | 388 | 97.7 | 100.0 | 69.7 |
@@ -77,7 +77,7 @@
 | core/umq | core/umq/umq_buffer_receive_queue.cpp | 208 | 92.8 | 100.0 | 81.1 |
 | core/umq | core/umq/umq_conn_helper.cpp | 159 | 100.0 | 100.0 | 60.0 |
 | core/umq | core/umq/umq_tp_tx_epoll_runner_ops.cpp | 148 | 99.3 | 100.0 | 70.4 |
-| core/umq | core/umq/umq_errno_converter.cpp | 73 | 83.6 | 100.0 | 89.7 |
+| core/umq | core/umq/umq_errno_converter.cpp | 73 | 87.7 | 100.0 | 92.6 |
 | core/umq | core/umq/umq_tp_wait_queue.cpp | 66 | 97.0 | 100.0 | 78.8 |
 | core/umq | core/umq/umq_tp_event_epoll_runner_ops.cpp | 19 | 100.0 | 100.0 | 68.8 |
 | profiling | profiling/statistics/stat_exporter.cpp | 172 | 99.4 | 93.8 | 68.9 |
