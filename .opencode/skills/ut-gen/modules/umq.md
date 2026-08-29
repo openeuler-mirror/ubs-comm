@@ -28,6 +28,7 @@
 | `unit_test/umq/umq_tp_tx_epoll_runner_ops_test.cpp` | `umq_tp_tx_epoll_runner_ops_test` | ops 级(mockcpp) |
 | `unit_test/umq/umq_tp_event_epoll_runner_ops_test.cpp` | `umq_tp_event_epoll_runner_ops_test` | ops 级(mockcpp) |
 | `unit_test/umq/umq_backend_test.cpp` | `umq_backend_test` | ops 级(mockcpp;`MOCKER` 挂 SocketConnHelper 静态方法、挂载 helper 提取、`umq_eid_table.h` 顺带覆盖) |
+| `unit_test/umq/umq_socket_test.cpp` | `umq_socket_test` | ops 级(mockcpp;`MOCKER_CPP` 挂全局 C API + `MOCKER_CPP_VIRTUAL` 拦截 TxRunner 虚方法,`ArraySet<Socket>` 单例清理) |
 
 另: `umq_setting_multi_level_test.cpp` 在顶层 CMakeLists 被重复注册为 `ubsocket_umq_setting_multi_level_test`(历史遗留,新测试不要学)。
 
@@ -130,10 +131,27 @@
 
 > **状态**: 已合入(协调页 done,commit `ae60b08e`);实测陷阱见 §特有陷阱 #14。`-EFLOWCTL_FATAL`/`-EFLOWCTL_EAGAIN` 是 Convert 表独立表项,删其用例会掉分支——勿并入 EFLOWCTL 主用例。
 
-### umq_socket.cpp(待认领)
+### umq_socket.cpp(已合入)
 
-> 研究文档范围不含 `umq_socket*`(见 UBSOCKET-UMQ-CORE-UT-RESEARCH.ch.md 头注),无现成边界清单。
-> **认领人先在此登记边界敏感判定点再写用例**(维护纪律);650 行,起点行 22.2%/分支 11.1%(数据源 §5,umq_socket_connector_test、data_tx_ops_test 等顺带)。依赖: socket 状态机、ArraySet 全局注册、`DataPlaneTable::Live`(umq_socket.cpp:957-1013 实现体)。
+> 研究文档原范围不含 `umq_socket*`(见 UBSOCKET-UMQ-CORE-UT-RESEARCH.ch.md 头注),边界清单由 `umq_socket_test`(124 用例)2026-08-29 建立。依赖: socket 状态机、`ArraySet<Socket>` 全局注册、`DataPlaneTable::Live`(umq_socket.cpp:957-1013 实现体)、`TxRunner` 虚方法、`::umq_create` 等全局 C API。
+
+| 判定点 | 边界值(+相邻值) | 位置 |
+|--------|----------------|------|
+| `ShouldRegisterTxEvent` | SINGLE 有效 handle → true;无效 handle → false;POOL → 恒 false | `ShouldRegisterTxEvent` |
+| `CreateLocalUmq` | 已创建 → 错误;DevIp → degradable 错误;DevName 非 bonding/bonding backup;无 Dev → 默认 bonding dev0;`::umq_create` 失败;used_ports 非 0 存储;SingleTp interrupt_fd_get/rearm 失败;`RegisterFcTxEvent` 失败;bonding 无 DevName → ConnEid;`::umq_dev_add` 失败 | `CreateLocalUmq` |
+| `GetOrCreateCold/GetCold/GetUsedPorts` | 无 ext → cold 空/get null/ports 0;二次调用同实例 | `GetOrCreateCold` |
+| `UnbindAndFlushRemoteUmq` | 未 bind → 早退;ack_event_num_ 正/负;`::umq_unbind` 失败;NoOps 跳过 ops 清理 | `UnbindAndFlushRemoteUmq` |
+| `DestroyLocalUmq` | 无效 handle → 早退;`::umq_destroy` 重试后成功;重试全败 → 重置 handle | `DestroyLocalUmq` |
+| `AddTxEvent/DelTxEvent/GetTxFd` | interrupt_fd_get 失败 → -1;epoll_ctl 失败 → -1;DelTxEvent 无效 handle → 0;uninit 时 epoll_ctl 失败 | `AddTxEvent` |
+| RNR 状态机 | `OnRnrEnter` 创建 cold 并记 count/start;`OnRnrRecover` 无 cold 早退/更新统计/start==0 无 latency/超阈值重置;`OnRnrTimeout` 无 cold 早退/递增;`IsRnrBlockFatal` 未 block/超时 0/无 cold/start 0/elapsed 分界(超时→true);`TryRnrBlockFatal` 致命成功清冷+超时;`CanNotifyWritable` RnrBlocked→false | `OnRnrEnter` |
+| `AddQbuf/GetAndPopQbuf/FlushRxQueue/RxQueueEmpty` | 无 RxQueue → 释放/返回 -1/早退;空队 → 0/true;shutdown → error;share_jfr 使能入队;非空队 → false | `AddQbuf` |
+| `CheckDevAdd` | 已注册 → OK;dev_add OK/Eexist → 注册;失败 → error | `CheckDevAdd` |
+| `ReinitTxOps/ReinitRxOps/GetUmqTxOps` | 新条目/本对象所有 → 重建;他对象所有 → null;无条目 → null | `ReinitTxOps` |
+| `RegisterFcTxEvent/UnregisterFcTxEvent` | flow control off → 0;无效 handle → 0;interrupt_fd_get 失败;`TxRunner::AddEpollEvent` 失败;成功 set fd;Del 失败打日志 | `RegisterFcTxEvent` |
+| `RetireStep/UnInitialize` | 无效 handle;NoOps 置 retiring;首调 bound 单/pool drain 成功/未完成;二调 already retiring 跳过首块;not retiring 全 teardown;retiring 未 drain 跳 flush 仍 destroy;drain 后仅 destroy | `RetireStep` |
+| `SetAddedEpollFd` | null fd/无 queue 不 crash;pending queue → 通知 dropped | `SetAddedEpollFd` |
+
+> **状态**: 已合入(协调页 done,2026-08-29);行 87.0%/函数 100%/分支 61.2%(数据源 §5);124 用例,单用例均 ≤100ms;实测陷阱见 §特有陷阱 #18。剩余未覆盖多为 `nothrow` OOM 防御分支与个别日志路径。
 
 ### umq_setting.cpp
 
@@ -268,6 +286,15 @@
     - **kDEGRADE 触发条件**: 需两端均不可重试且带降级标记。`g_recvPeerRet` 设 `UBS_UMQ_BIND | UBS_DEGRADABLE_MASK`(不是 `UBS_OK | UBS_DEGRADABLE_MASK`——后者被 `IsOk()` 判为成功),再配合 `ack_ret` 非 OK/非可重试才能落 kDEGRADE(降级共识合成见 `UmqConnectorOps::ClientDegradableVerdict`)
     - **code-review 修复模式**: 删除空函数死代码(`SaveAndResetLibcApiPtrs/RestoreLibcApiPtrs`);mock 辅助函数定长拷贝用 `memcpy_s`(需 `#include <securec.h>`);类静态方法统一用 `MOCKER`(同 §16)
 
+18. **`umq_socket_test` 实战陷阱**(2026-08-29):
+    - **`ArraySet<Socket>` 全局注册必须清理**: 用例后 `ArraySet<Socket>::GetInstance().ReleaseAll()` 清空,否则跨用例 handle 复用/残留污染 `GetSocket`/EidTable/`GetOrCreateMainUmq` 主表(主表残留会改变后续用例命中路径)
+    - **虚成员方法用 `MOCKER_CPP_VIRTUAL`**: `TxRunner::AddEpollEvent/DelEpollEvent` 等实例虚方法必须 `MOCKER_CPP_VIRTUAL(runner, &TxRunner::AddEpollEvent)` 从 vtable 取址打桩,不能 `MOCKER_CPP(&Class::method)`(member-pointer 编码成 vtable 偏移,打桩即 SEGV,同 core.md #6)
+    - **全局 C API 用 `MOCKER_CPP` + invoke**: `::umq_create` 等返回 int 的全局 C 函数统一 `MOCKER_CPP(::umq_create).stubs().will(invoke(&MockUmqCreate))`,invoke 内自增计数并返回 mock 值;直接 `returnValue` 会跳过计数,断言静默失败(同 umq_backend #16)
+    - **errno 前置**: 在调用被测函数之前设置 errno——生产代码在 UMQ API 返回后立即保存 errno,漏设会导致 Convert 断言落空
+    - **`CreateLocalUmq`/`DestroyLocalUmq` 重试循环**: 断言重试边界(首败后成功/全败重置 handle),mock 用 `.will(returnValue(...)).then(returnValue(...))` 链模拟多次调用不同返回值
+    - **`UnbindAndFlushRemoteUmq` 依赖 `TxOps` 存在**: 走 ops 清理的用例需先挂好 Tx/Rx ops 实例,NoOps 场景单独覆盖"跳过 ops 清理"分支
+    - **code-review 修复模式**: 同值 `.will(returnValue(0)).then(returnValue(0))` 链冗余要删;断言增强用 `errno=EINVAL` + `EXPECT_EQ(errno, EINVAL)`;删与已有用例同打同一行的冗余用例
+
 ### umq_backend.cpp 死代码豁免(4 处)
 
 1. `:263-264` AddUbDev 的 sprintf 截断检查 — `dev_info` 由 `strncpy(..., DEV_NAME_STR_LEN_MAX - 1)` 产生 ≤63 字符,sprintf 返回值恒 <64,`ret < 0 || ret >= UMQ_DEV_NAME_SIZE` 不可达
@@ -279,3 +306,4 @@
 
 - `umq_socket_connector_test.cpp` — ops 级完整模板: LibcApi `xxx_ptr` 替换、connector 状态机(`PrepareConnect_*` 用例组)、`SetLibcApiPtrsToNull()` 清理函数
 - `umq_tx_helper_multi_level_test.cpp` — 全局 C 函数 mock + fixture 持有被测对象成员
+- `umq_socket_test.cpp` — 虚方法 mock(`MOCKER_CPP_VIRTUAL`) + 全局 C API mock(`MOCKER_CPP`+invoke) + `ArraySet<Socket>` 单例清理模板(`GetInstance().ReleaseAll()`)
