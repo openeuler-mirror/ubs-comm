@@ -110,8 +110,8 @@ cd src/ubsocket/build && make coverage
 
 | 文件 | 认领人 | 状态 | 测试 target |
 |------|--------|------|------------|
-| ubsocket_sock.cpp | | unclaimed | |
-| ubsocket.cpp | | unclaimed | |
+| ubsocket_sock.cpp | wuxinyue | in_progress | ubsocket_sock_api_test |
+| ubsocket.cpp | wuxinyue | in_progress | ubsocket_test |
 | ubsocket_data.cpp | wuxinyue | in_progress | ubsocket_data_test |
 | ubsocket_epoll.cpp | wuxinyue | in_progress | ubsocket_epoll_api_test |
 

@@ -6,6 +6,7 @@
 #include <gtest/gtest.h>
 
 #include "include/ubsocket.h"
+#include "include/ubsocket_def.h"
 #include "common/ubsocket_global_setting.h"
 #include "common/ubsocket_set.h"
 #include "core/ubsocket_socket.h"
