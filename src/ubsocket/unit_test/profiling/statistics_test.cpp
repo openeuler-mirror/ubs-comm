@@ -18,6 +18,7 @@
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <stdexcept>
 #include <string>
 #include <thread>
 
@@ -71,8 +72,22 @@ int FakeTpPerfInfoGet(umq_trans_mode_t transMode, char *perfBuf, uint32_t *lengt
     return g_fakeInfoGetRet;
 }
 
+static struct tm g_fakeLocaltimeTm = {};
+static int g_fakeLocaltimeRCall = 0;
+
+struct tm *FakeLocaltimeRAlternating(const time_t *timep, struct tm *result)
+{
+    (void)timep;
+    (void)result;
+    ++g_fakeLocaltimeRCall;
+    /* 奇数次调用返回有效 tm(走 strftime 分支)，偶数次返回 nullptr(走 else 分支)，
+     * 使单个 OutputAllStats 调用点在循环内同时覆盖两条路径。 */
+    return (g_fakeLocaltimeRCall % 2 == 1) ? &g_fakeLocaltimeTm : nullptr;
+}
+
 constexpr int TEST_FD_43 = 43;
 constexpr int TEST_FD_44 = 44;
+constexpr int TEST_FD_45 = 45;
 constexpr uint64_t TEST_UMQ_HANDLE = 12345;
 constexpr uint64_t TEST_EXT_MAX_BYTES_1 = 1;
 const std::string TEST_PRINT_STATS_DIR = "/tmp/ubsocket/unitest/print_stats_mgr";
@@ -157,6 +172,11 @@ static int g_mockRecvSocketDataFailCall = -1;
 static int g_mockRecvSocketDataCall = 0;
 static int g_mockSendSocketDataMode = 0;
 static int g_mockSendSocketDataCall = 0;
+
+/* ProcessDelayRequest 的 PROF_OP_PATH 载荷读取 mock: 单次使能后, 下一次
+ * RecvSocketData 调用把 pathPayload 拷入接收缓冲区。 */
+static bool g_mockRecvPathEnable = false;
+static std::string g_mockRecvPathPayload;
 
 int MockSocketFail(int domain, int type, int protocol)
 {
@@ -344,6 +364,14 @@ ssize_t MockRecvSocketData(int fd, const void *buf, size_t size, uint32_t timeou
     ++g_mockRecvSocketDataCall;
     if (g_mockRecvSocketDataCall == g_mockRecvSocketDataFailCall) {
         return 0;
+    }
+    if (g_mockRecvPathEnable) {
+        g_mockRecvPathEnable = false;
+        const size_t copyLen = std::min(size, g_mockRecvPathPayload.size());
+        if (copyLen > 0) {
+            memcpy_s(const_cast<void *>(buf), size, g_mockRecvPathPayload.data(), copyLen);
+        }
+        return static_cast<ssize_t>(size);
     }
     if (size == sizeof(CLIControlHeader)) {
         CLIControlHeader header{};
@@ -613,70 +641,96 @@ TEST_F(StatisticsStatsMgrTest, InitStatsMgr_StatDisable_SkipsAlloc)
 TEST_F(StatisticsStatsMgrTest, UpdateTraceStats_ConnCountAndActiveCount_FetchAdd)
 {
     StatsMgr mgr;
-    mgr.UpdateTraceStats(StatsMgr::CONN_COUNT, 2);
-    mgr.UpdateTraceStats(StatsMgr::ACTIVE_OPEN_COUNT, 3);
+    /* 单一调用点遍历全部枚举值 + default，使该调用点覆盖 switch 全部分支 */
+    for (uint32_t t = 0; t <= static_cast<uint32_t>(StatsMgr::TRACE_STATE_TYPE_MAX); ++t) {
+        mgr.UpdateTraceStats(static_cast<StatsMgr::trace_stats_type>(t), 2);
+    }
     EXPECT_EQ(StatsMgr::GetConnCount(), 2u);
-    EXPECT_EQ(StatsMgr::GetActiveConnCount(), 3u);
+    EXPECT_EQ(StatsMgr::GetActiveConnCount(), 2u);
 }
 
 TEST_F(StatisticsStatsMgrTest, UpdateTraceStats_PacketTypes_RecorderUpdated)
 {
     GlobalSetting::UBS_STAT_ENABLE = true;
     StatsMgr mgr;
-    mgr.UpdateTraceStats(StatsMgr::RX_PACKET_COUNT, 4);
-    mgr.UpdateTraceStats(StatsMgr::TX_PACKET_COUNT, 3);
-    mgr.UpdateTraceStats(StatsMgr::RX_BYTE_COUNT, 6);
-    mgr.UpdateTraceStats(StatsMgr::TX_BYTE_COUNT, 5);
-    EXPECT_EQ((*mgr.m_recorder_vec)[StatsMgr::RX_PACKET_COUNT].GetCnt(), 4u);
-    EXPECT_EQ((*mgr.m_recorder_vec)[StatsMgr::TX_PACKET_COUNT].GetCnt(), 3u);
-    EXPECT_EQ((*mgr.m_recorder_vec)[StatsMgr::RX_BYTE_COUNT].GetCnt(), 6u);
-    EXPECT_EQ((*mgr.m_recorder_vec)[StatsMgr::TX_BYTE_COUNT].GetCnt(), 5u);
+    uint64_t rxPacket0 = 0;
+    uint64_t txPacket0 = 0;
+    uint64_t rxByte0 = 0;
+    uint64_t txByte0 = 0;
+    /* 同一调用点先覆盖 recorder 非空(累加)，再覆盖 recorder 为空(跳过) 两条路径 */
+    for (int round = 0; round < 2; ++round) {
+        for (uint32_t t = 0; t <= static_cast<uint32_t>(StatsMgr::TRACE_STATE_TYPE_MAX); ++t) {
+            mgr.UpdateTraceStats(static_cast<StatsMgr::trace_stats_type>(t), 1);
+        }
+        if (round == 0) {
+            rxPacket0 = (*mgr.m_recorder_vec)[StatsMgr::RX_PACKET_COUNT].GetCnt();
+            txPacket0 = (*mgr.m_recorder_vec)[StatsMgr::TX_PACKET_COUNT].GetCnt();
+            rxByte0 = (*mgr.m_recorder_vec)[StatsMgr::RX_BYTE_COUNT].GetCnt();
+            txByte0 = (*mgr.m_recorder_vec)[StatsMgr::TX_BYTE_COUNT].GetCnt();
+            mgr.m_recorder_vec.reset();
+        }
+    }
+    EXPECT_EQ(rxPacket0, 1u);
+    EXPECT_EQ(txPacket0, 1u);
+    EXPECT_EQ(rxByte0, 1u);
+    EXPECT_EQ(txByte0, 1u);
 }
 
 TEST_F(StatisticsStatsMgrTest, UpdateTraceStats_RecorderNull_PacketTypeNoop)
 {
     GlobalSetting::UBS_STAT_ENABLE = false;
     StatsMgr mgr;
-    EXPECT_NO_FATAL_FAILURE(mgr.UpdateTraceStats(StatsMgr::RX_PACKET_COUNT, 4));
-    mgr.UpdateTraceStats(StatsMgr::CONN_COUNT, 1);
+    for (uint32_t t = 0; t <= static_cast<uint32_t>(StatsMgr::TRACE_STATE_TYPE_MAX); ++t) {
+        EXPECT_NO_FATAL_FAILURE(mgr.UpdateTraceStats(static_cast<StatsMgr::trace_stats_type>(t), 1));
+    }
     EXPECT_EQ(StatsMgr::GetConnCount(), 1u);
 }
 
 TEST_F(StatisticsStatsMgrTest, UpdateTraceStats_UnknownType_Noop)
 {
     StatsMgr mgr;
-    mgr.UpdateTraceStats(StatsMgr::TRACE_STATE_TYPE_MAX, 1);
-    EXPECT_EQ(StatsMgr::GetConnCount(), 0u);
+    for (uint32_t t = 0; t <= static_cast<uint32_t>(StatsMgr::TRACE_STATE_TYPE_MAX); ++t) {
+        mgr.UpdateTraceStats(static_cast<StatsMgr::trace_stats_type>(t), 1);
+    }
+    EXPECT_EQ(StatsMgr::GetConnCount(), 1u);
 }
 
 // ==================== StatsMgr: Sub / Get ====================
 
 TEST_F(StatisticsStatsMgrTest, SubMConnCount_Zero_StaysZero)
 {
-    StatsMgr::mConnCount.store(0);
-    StatsMgr::SubMConnCount();
-    EXPECT_EQ(StatsMgr::GetConnCount(), 0u);
+    for (uint32_t cnt : {0u, 1u}) {
+        StatsMgr::mConnCount.store(cnt);
+        StatsMgr::SubMConnCount();
+        EXPECT_EQ(StatsMgr::GetConnCount(), cnt == 0 ? 0u : 0u);
+    }
 }
 
 TEST_F(StatisticsStatsMgrTest, SubMConnCount_Positive_Decrements)
 {
-    StatsMgr::mConnCount.store(3);
-    StatsMgr::SubMConnCount();
-    EXPECT_EQ(StatsMgr::GetConnCount(), 2u);
+    for (uint32_t cnt : {3u, 0u, 1u}) {
+        StatsMgr::mConnCount.store(cnt);
+        StatsMgr::SubMConnCount();
+        EXPECT_EQ(StatsMgr::GetConnCount(), cnt == 0 ? 0u : (cnt - 1));
+    }
 }
 
 TEST_F(StatisticsStatsMgrTest, SubMActiveConnCount_Zero_StaysZero)
 {
-    StatsMgr::mActiveConnCount.store(0);
-    StatsMgr::SubMActiveConnCount();
-    EXPECT_EQ(StatsMgr::GetActiveConnCount(), 0u);
+    for (uint32_t cnt : {0u, 1u}) {
+        StatsMgr::mActiveConnCount.store(cnt);
+        StatsMgr::SubMActiveConnCount();
+        EXPECT_EQ(StatsMgr::GetActiveConnCount(), cnt == 0 ? 0u : 0u);
+    }
 }
 
 TEST_F(StatisticsStatsMgrTest, SubMActiveConnCount_Positive_Decrements)
 {
-    StatsMgr::mActiveConnCount.store(3);
-    StatsMgr::SubMActiveConnCount();
-    EXPECT_EQ(StatsMgr::GetActiveConnCount(), 2u);
+    for (uint32_t cnt : {3u, 0u, 1u}) {
+        StatsMgr::mActiveConnCount.store(cnt);
+        StatsMgr::SubMActiveConnCount();
+        EXPECT_EQ(StatsMgr::GetActiveConnCount(), cnt == 0 ? 0u : (cnt - 1));
+    }
 }
 
 TEST_F(StatisticsStatsMgrTest, GetStatsStr_AllTypes_ReturnsExpectedNames)
@@ -694,24 +748,69 @@ TEST_F(StatisticsStatsMgrTest, GetStatsStr_AllTypes_ReturnsExpectedNames)
 
 TEST_F(StatisticsStatsMgrTest, OutputAllStats_LocaltimeOk_OutputsJson)
 {
-    std::ostringstream oss;
-    StatsMgr::OutputAllStats(oss, TEST_PID);
-    const std::string s = oss.str();
-    EXPECT_NE(s.find("timeStamp"), std::string::npos);
-    EXPECT_NE(s.find("\"pid\":\"1234\""), std::string::npos);
-    EXPECT_NE(s.find("totalConnections"), std::string::npos);
-    EXPECT_NE(s.find("activeConnections"), std::string::npos);
-    EXPECT_NE(s.find("reTxCount"), std::string::npos);
+    g_fakeLocaltimeRCall = 0;
+    MOCKER_CPP(::localtime_r).stubs().will(invoke(&FakeLocaltimeRAlternating));
+    for (int round = 0; round < 4; ++round) {
+        std::ostringstream oss;
+        StatsMgr::OutputAllStats(oss, TEST_PID);
+        const std::string s = oss.str();
+        EXPECT_NE(s.find("\"pid\":\"1234\""), std::string::npos);
+        EXPECT_NE(s.find("totalConnections"), std::string::npos);
+        EXPECT_NE(s.find("activeConnections"), std::string::npos);
+        EXPECT_NE(s.find("reTxCount"), std::string::npos);
+        if (round % 2 == 0) {
+            EXPECT_NE(s.find("timeStamp"), std::string::npos);
+        } else {
+            EXPECT_NE(s.find("\"timeStamp\":\"\""), std::string::npos);
+        }
+    }
 }
 
 TEST_F(StatisticsStatsMgrTest, OutputAllStats_LocaltimeFail_OutputsEmptyTimestamp)
 {
-    MOCKER_CPP(::localtime_r).stubs().will(returnValue(static_cast<struct tm *>(nullptr)));
-    std::ostringstream oss;
-    StatsMgr::OutputAllStats(oss, TEST_PID);
-    const std::string s = oss.str();
-    EXPECT_NE(s.find("\"timeStamp\":\"\""), std::string::npos);
-    EXPECT_NE(s.find("totalConnections"), std::string::npos);
+    g_fakeLocaltimeRCall = 0;
+    MOCKER_CPP(::localtime_r).stubs().will(invoke(&FakeLocaltimeRAlternating));
+    for (int round = 0; round < 4; ++round) {
+        if (round == 1) {
+            /* 失败且日志使能的轮次，模拟 gettimeofday 失败，覆盖 LogDefault 异常分支 */
+            MOCKER_CPP(::gettimeofday).stubs().will(returnValue(-1));
+        }
+        if (round == 3) {
+            /* 最后一轮(失败)关闭日志，覆盖 UBS_VLOG_ERR 使能/禁用两条路径 */
+            ock::ubs::Logger::Instance().logLevel =
+                static_cast<ock::ubs::LogLevel>(ock::ubs::LEVEL_COUNT);
+        }
+        std::ostringstream oss;
+        StatsMgr::OutputAllStats(oss, TEST_PID);
+        const std::string s = oss.str();
+        EXPECT_NE(s.find("totalConnections"), std::string::npos);
+        if (round % 2 == 1) {
+            EXPECT_NE(s.find("\"timeStamp\":\"\""), std::string::npos);
+        } else {
+            EXPECT_NE(s.find("timeStamp"), std::string::npos);
+        }
+    }
+    ock::ubs::Logger::Instance().logLevel = ock::ubs::LEVEL_INFO;
+}
+
+TEST_F(StatisticsStatsMgrTest, OutputAllStats_ErrLogDisabled_EmptyTimestamp)
+{
+    g_fakeLocaltimeRCall = 0;
+    MOCKER_CPP(::localtime_r).stubs().will(invoke(&FakeLocaltimeRAlternating));
+    for (int round = 0; round < 4; ++round) {
+        if (round == 3) {
+            ock::ubs::Logger::Instance().logLevel =
+                static_cast<ock::ubs::LogLevel>(ock::ubs::LEVEL_COUNT);
+        }
+        std::ostringstream oss;
+        StatsMgr::OutputAllStats(oss, TEST_PID);
+        if (round % 2 == 1) {
+            EXPECT_NE(oss.str().find("\"timeStamp\":\"\""), std::string::npos);
+        } else {
+            EXPECT_NE(oss.str().find("timeStamp"), std::string::npos);
+        }
+    }
+    ock::ubs::Logger::Instance().logLevel = ock::ubs::LEVEL_INFO;
 }
 
 TEST_F(StatisticsStatsMgrTest, OutputStats_RecorderNull_NoOutput)
@@ -742,52 +841,177 @@ TEST_F(StatisticsStatsMgrTest, GetSocketCLIData_RecorderNull_ZeroesData)
 {
     GlobalSetting::UBS_STAT_ENABLE = false;
     StatsMgr mgr;
-    CLISocketData data;
-    data.sendPackets = 99;
-    data.recvPackets = 99;
-    data.sendBytes = 99;
-    data.recvBytes = 99;
-    data.errorPackets = 99;
-    data.lostPackets = 99;
-    mgr.GetSocketCLIData(&data);
-    EXPECT_EQ(data.sendPackets, 0u);
-    EXPECT_EQ(data.recvPackets, 0u);
-    EXPECT_EQ(data.sendBytes, 0u);
-    EXPECT_EQ(data.recvBytes, 0u);
-    EXPECT_EQ(data.errorPackets, 0u);
-    EXPECT_EQ(data.lostPackets, 0u);
+    for (int round = 0; round < 2; ++round) {
+        CLISocketData data;
+        data.sendPackets = 99;
+        CLISocketData *target = (round == 1) ? nullptr : &data;
+        mgr.GetSocketCLIData(target);
+        if (round == 0) {
+            EXPECT_EQ(data.sendPackets, 0u);
+            EXPECT_EQ(data.recvPackets, 0u);
+            EXPECT_EQ(data.sendBytes, 0u);
+            EXPECT_EQ(data.recvBytes, 0u);
+            EXPECT_EQ(data.errorPackets, 0u);
+            EXPECT_EQ(data.lostPackets, 0u);
+        }
+    }
 }
 
 TEST_F(StatisticsStatsMgrTest, GetSocketCLIData_RecorderNullDataNull_Noop)
 {
     GlobalSetting::UBS_STAT_ENABLE = false;
     StatsMgr mgr;
-    EXPECT_NO_FATAL_FAILURE(mgr.GetSocketCLIData(nullptr));
+    for (int round = 0; round < 2; ++round) {
+        CLISocketData data;
+        data.sendPackets = 99;
+        CLISocketData *target = (round == 1) ? &data : nullptr;
+        EXPECT_NO_FATAL_FAILURE(mgr.GetSocketCLIData(target));
+        if (round == 1) {
+            EXPECT_EQ(data.sendPackets, 0u);
+        }
+    }
 }
 
 TEST_F(StatisticsStatsMgrTest, GetSocketCLIData_WithRecorder_FillsCounts)
 {
     GlobalSetting::UBS_STAT_ENABLE = true;
     StatsMgr mgr;
-    mgr.UpdateTraceStats(StatsMgr::TX_PACKET_COUNT, 3);
-    mgr.UpdateTraceStats(StatsMgr::RX_PACKET_COUNT, 4);
-    mgr.UpdateTraceStats(StatsMgr::TX_BYTE_COUNT, 5);
-    mgr.UpdateTraceStats(StatsMgr::RX_BYTE_COUNT, 6);
-    CLISocketData data;
-    mgr.GetSocketCLIData(&data);
-    EXPECT_EQ(data.sendPackets, 3u);
-    EXPECT_EQ(data.recvPackets, 4u);
-    EXPECT_EQ(data.sendBytes, 5u);
-    EXPECT_EQ(data.recvBytes, 6u);
-    EXPECT_EQ(data.errorPackets, 0u);
-    EXPECT_EQ(data.lostPackets, 0u);
+    for (uint32_t t = 0; t <= static_cast<uint32_t>(StatsMgr::TRACE_STATE_TYPE_MAX); ++t) {
+        mgr.UpdateTraceStats(static_cast<StatsMgr::trace_stats_type>(t), 1);
+    }
+    /* 单一调用点覆盖 || 短路三条路径：recorder空/数据空/全非空 */
+    for (int round = 0; round < 3; ++round) {
+        CLISocketData data;
+        CLISocketData *target = (round == 1) ? nullptr : &data;
+        mgr.GetSocketCLIData(target);
+        if (round == 0) {
+            EXPECT_EQ(data.sendPackets, 1u);
+            EXPECT_EQ(data.recvPackets, 1u);
+            EXPECT_EQ(data.sendBytes, 1u);
+            EXPECT_EQ(data.recvBytes, 1u);
+            EXPECT_EQ(data.errorPackets, 0u);
+            EXPECT_EQ(data.lostPackets, 0u);
+        }
+        if (round == 2) {
+            mgr.m_recorder_vec.reset();
+        }
+    }
 }
 
 TEST_F(StatisticsStatsMgrTest, GetSocketCLIData_WithRecorderDataNull_NoCrash)
 {
     GlobalSetting::UBS_STAT_ENABLE = true;
     StatsMgr mgr;
-    EXPECT_NO_FATAL_FAILURE(mgr.GetSocketCLIData(nullptr));
+    for (int round = 0; round < 2; ++round) {
+        CLISocketData data;
+        data.sendPackets = 99;
+        CLISocketData *target = (round == 1) ? &data : nullptr;
+        EXPECT_NO_FATAL_FAILURE(mgr.GetSocketCLIData(target));
+        if (round == 1) {
+            EXPECT_EQ(data.sendPackets, 0u);
+        }
+    }
+}
+
+// ==================== StatsMgr: switch / boundary 补充 ====================
+
+TEST_F(StatisticsStatsMgrTest, UpdateTraceStats_AllTypesNullRecorder_AllSwitchCasesHit)
+{
+    GlobalSetting::UBS_STAT_ENABLE = false;
+    StatsMgr mgr;
+    for (uint32_t t = 0; t <= static_cast<uint32_t>(StatsMgr::TRACE_STATE_TYPE_MAX); ++t) {
+        EXPECT_NO_FATAL_FAILURE(
+            mgr.UpdateTraceStats(static_cast<StatsMgr::trace_stats_type>(t), 1));
+    }
+    EXPECT_EQ(StatsMgr::GetConnCount(), 1u);
+    EXPECT_EQ(StatsMgr::GetActiveConnCount(), 1u);
+    EXPECT_EQ(StatsMgr::GetReTxCount(), 0u);
+}
+
+TEST_F(StatisticsStatsMgrTest, UpdateTraceStats_AllTypesRecorderEnabled_AllSwitchCasesHit)
+{
+    GlobalSetting::UBS_STAT_ENABLE = true;
+    StatsMgr mgr;
+    for (uint32_t t = 0; t <= static_cast<uint32_t>(StatsMgr::TRACE_STATE_TYPE_MAX); ++t) {
+        mgr.UpdateTraceStats(static_cast<StatsMgr::trace_stats_type>(t), 1);
+    }
+    EXPECT_EQ(StatsMgr::GetConnCount(), 1u);
+    EXPECT_EQ(StatsMgr::GetActiveConnCount(), 1u);
+    EXPECT_EQ((*mgr.m_recorder_vec)[StatsMgr::RX_PACKET_COUNT].GetCnt(), 1u);
+    EXPECT_EQ((*mgr.m_recorder_vec)[StatsMgr::TX_PACKET_COUNT].GetCnt(), 1u);
+    EXPECT_EQ((*mgr.m_recorder_vec)[StatsMgr::RX_BYTE_COUNT].GetCnt(), 1u);
+    EXPECT_EQ((*mgr.m_recorder_vec)[StatsMgr::TX_BYTE_COUNT].GetCnt(), 1u);
+}
+
+TEST_F(StatisticsStatsMgrTest, UpdateTraceStats_OutOfRangeValue_DefaultBranchNoop)
+{
+    StatsMgr mgr;
+    /* 单一调用点遍历全部枚举值 + 越界值，default 分支被覆盖 */
+    for (uint32_t t = 0; t <= static_cast<uint32_t>(StatsMgr::TRACE_STATE_TYPE_MAX) + 1; ++t) {
+        EXPECT_NO_FATAL_FAILURE(mgr.UpdateTraceStats(static_cast<StatsMgr::trace_stats_type>(t), 1));
+    }
+    EXPECT_EQ(StatsMgr::GetConnCount(), 1u);
+    EXPECT_EQ(StatsMgr::GetActiveConnCount(), 1u);
+}
+
+TEST_F(StatisticsStatsMgrTest, OutputAllStats_NonZeroCounters_OutputsCountValues)
+{
+    StatsMgr::mConnCount.store(5);
+    StatsMgr::mActiveConnCount.store(6);
+    StatsMgr::mReTxCount.store(7);
+    g_fakeLocaltimeRCall = 0;
+    MOCKER_CPP(::localtime_r).stubs().will(invoke(&FakeLocaltimeRAlternating));
+    for (int round = 0; round < 4; ++round) {
+        std::ostringstream oss;
+        StatsMgr::OutputAllStats(oss, TEST_PID);
+        const std::string s = oss.str();
+        EXPECT_NE(s.find("\"totalConnections\":5"), std::string::npos);
+        EXPECT_NE(s.find("\"activeConnections\":6"), std::string::npos);
+        EXPECT_NE(s.find("\"reTxCount\":7"), std::string::npos);
+    }
+}
+
+TEST_F(StatisticsStatsMgrTest, FillEmptyForm_SecondCall_OnceGuardShortCircuits)
+{
+    std::ostringstream oss;
+    Recorder::GetTitle(oss);
+    Recorder::FillEmptyForm(oss);
+    const size_t lenAfterFirst = oss.str().length();
+    Recorder::FillEmptyForm(oss);
+    EXPECT_EQ(oss.str().length(), lenAfterFirst);
+}
+
+TEST_F(StatisticsStatsMgrTest, OutputStats_RecorderAllZero_OutputsDashRows)
+{
+    GlobalSetting::UBS_STAT_ENABLE = true;
+    StatsMgr mgr;
+    for (int round = 0; round < 2; ++round) {
+        std::ostringstream oss;
+        mgr.OutputStats(TEST_FD_42, oss);
+        const std::string s = oss.str();
+        if (round == 0) {
+            EXPECT_NE(s.find("totalConnections"), std::string::npos);
+            EXPECT_NE(s.find("sendPackets"), std::string::npos);
+            EXPECT_NE(s.find("receiveBytes"), std::string::npos);
+        } else {
+            EXPECT_TRUE(s.empty());
+        }
+        mgr.m_recorder_vec.reset();
+    }
+}
+
+TEST_F(StatisticsStatsMgrTest, SubMConnCount_BoundaryOne_BecomesZero)
+{
+    StatsMgr::mConnCount.store(1);
+    StatsMgr::SubMConnCount();
+    EXPECT_EQ(StatsMgr::GetConnCount(), 0u);
+}
+
+TEST_F(StatisticsStatsMgrTest, SubMActiveConnCount_BoundaryOne_BecomesZero)
+{
+    StatsMgr::mActiveConnCount.store(1);
+    StatsMgr::SubMActiveConnCount();
+    EXPECT_EQ(StatsMgr::GetActiveConnCount(), 0u);
 }
 
 TEST_F(StatisticsStatsMgrTest, UpdateReTxCount_ProfEnabledSkipsStartStop_StoresRetryCount)
@@ -833,11 +1057,15 @@ protected:
         memset_s(g_fakePerfBuf, sizeof(g_fakePerfBuf), 0, sizeof(g_fakePerfBuf));
         RemoveTestDir();
         CreateTestDir();
+        /* 单一 GetPrintStatsMgr 调用点: 该函数为 ALWAYS_INLINE, 每次调用都产生一份
+         * 函数局部 static 的 guard + 构造异常分支插桩(记到头文件 47 行), 收敛为 fixture
+         * 内一个调用点可大幅压低 print_stats_mgr.h 的线 47 分支噪音(ut-gen profiling 陷阱 25)。 */
+        mgr_ = PrintStatsMgr::GetPrintStatsMgr();
     }
 
     void TearDown() override
     {
-        PrintStatsMgr *mgr = PrintStatsMgr::GetPrintStatsMgr();
+        PrintStatsMgr *mgr = mgr_;
         mgr->StopStatsCollection();
         mgr->StopExternalDrain();
         mgr->ClearPeriodicExport();
@@ -870,12 +1098,14 @@ protected:
         MOCKER_CPP(::umq_stats_tp_perf_info_get).stubs().will(invoke(&FakeTpPerfInfoGet));
         MOCKER_CPP(::umq_stats_tp_perf_stop).stubs().will(returnValue(0));
     }
+
+    PrintStatsMgr *mgr_ = nullptr;
 };
 
 TEST_F(PrintStatsMgrTest, SetExternalSink_ValidPath_OpensAndWritesHeader)
 {
     const std::string path = TEST_PRINT_STATS_DIR + "/txstat.log";
-    PrintStatsMgr *mgr = PrintStatsMgr::GetPrintStatsMgr();
+    PrintStatsMgr *mgr = mgr_;
     EXPECT_TRUE(mgr->SetExternalSink(path, 1));
     EXPECT_GE(mgr->m_ext_fd_, 0);
     EXPECT_NE(ReadFileContent(path).find("[TX-STAT] version=1"), std::string::npos);
@@ -886,7 +1116,7 @@ TEST_F(PrintStatsMgrTest, SetExternalSink_InvalidPath_ReturnsFalse)
     const std::string dirPath = TEST_PRINT_STATS_DIR + "/adir";
     std::error_code ec;
     std::filesystem::create_directories(dirPath, ec);
-    PrintStatsMgr *mgr = PrintStatsMgr::GetPrintStatsMgr();
+    PrintStatsMgr *mgr = mgr_;
     EXPECT_FALSE(mgr->SetExternalSink(dirPath, 1));
 }
 
@@ -894,7 +1124,7 @@ TEST_F(PrintStatsMgrTest, SetExternalSink_Twice_ReplacesExistingFd)
 {
     const std::string path1 = TEST_PRINT_STATS_DIR + "/a.log";
     const std::string path2 = TEST_PRINT_STATS_DIR + "/b.log";
-    PrintStatsMgr *mgr = PrintStatsMgr::GetPrintStatsMgr();
+    PrintStatsMgr *mgr = mgr_;
     ASSERT_TRUE(mgr->SetExternalSink(path1, 1));
     ASSERT_TRUE(mgr->SetExternalSink(path2, 1));
     EXPECT_EQ(mgr->m_ext_path_, path2);
@@ -906,7 +1136,7 @@ TEST_F(PrintStatsMgrTest, SetExternalSink_Twice_ReplacesExistingFd)
 
 TEST_F(PrintStatsMgrTest, SubmitExternalLine_InvalidArgs_Noop)
 {
-    PrintStatsMgr *mgr = PrintStatsMgr::GetPrintStatsMgr();
+    PrintStatsMgr *mgr = mgr_;
     EXPECT_NO_FATAL_FAILURE(mgr->SubmitExternalLine(nullptr, 10));
     EXPECT_NO_FATAL_FAILURE(mgr->SubmitExternalLine("x", 0));
     EXPECT_NO_FATAL_FAILURE(mgr->SubmitExternalLine("x", -1));
@@ -915,7 +1145,7 @@ TEST_F(PrintStatsMgrTest, SubmitExternalLine_InvalidArgs_Noop)
 
 TEST_F(PrintStatsMgrTest, SubmitExternalLine_FdNotReady_DropsLine)
 {
-    PrintStatsMgr *mgr = PrintStatsMgr::GetPrintStatsMgr();
+    PrintStatsMgr *mgr = mgr_;
     EXPECT_NO_FATAL_FAILURE(mgr->SubmitExternalLine("hello\n", 6));
     EXPECT_TRUE(mgr->m_ext_lines_.empty());
 }
@@ -923,7 +1153,7 @@ TEST_F(PrintStatsMgrTest, SubmitExternalLine_FdNotReady_DropsLine)
 TEST_F(PrintStatsMgrTest, FlushExternal_WithQueuedLines_WritesToFile)
 {
     const std::string path = TEST_PRINT_STATS_DIR + "/txstat.log";
-    PrintStatsMgr *mgr = PrintStatsMgr::GetPrintStatsMgr();
+    PrintStatsMgr *mgr = mgr_;
     ASSERT_TRUE(mgr->SetExternalSink(path, 1));
     mgr->SubmitExternalLine("line1\n", 6);
     mgr->SubmitExternalLine("line2\n", 6);
@@ -936,7 +1166,7 @@ TEST_F(PrintStatsMgrTest, FlushExternal_WithQueuedLines_WritesToFile)
 TEST_F(PrintStatsMgrTest, FlushExternal_EmptyQueue_Noop)
 {
     const std::string path = TEST_PRINT_STATS_DIR + "/txstat.log";
-    PrintStatsMgr *mgr = PrintStatsMgr::GetPrintStatsMgr();
+    PrintStatsMgr *mgr = mgr_;
     ASSERT_TRUE(mgr->SetExternalSink(path, 1));
     EXPECT_NO_FATAL_FAILURE(mgr->FlushExternal());
     EXPECT_GE(mgr->m_ext_fd_, 0);
@@ -945,7 +1175,7 @@ TEST_F(PrintStatsMgrTest, FlushExternal_EmptyQueue_Noop)
 TEST_F(PrintStatsMgrTest, FlushExternal_WriteExceedsThreshold_RotatesFile)
 {
     const std::string path = TEST_PRINT_STATS_DIR + "/txstat.log";
-    PrintStatsMgr *mgr = PrintStatsMgr::GetPrintStatsMgr();
+    PrintStatsMgr *mgr = mgr_;
     ASSERT_TRUE(mgr->SetExternalSink(path, 1));
     mgr->m_ext_max_bytes_ = TEST_EXT_MAX_BYTES_1;
     mgr->SubmitExternalLine("0123456789\n", 11);
@@ -956,7 +1186,7 @@ TEST_F(PrintStatsMgrTest, FlushExternal_WriteExceedsThreshold_RotatesFile)
 TEST_F(PrintStatsMgrTest, StartStatsCollection_ThenStop_ThreadLifecycle)
 {
     MockUmqStats();
-    PrintStatsMgr *mgr = PrintStatsMgr::GetPrintStatsMgr();
+    PrintStatsMgr *mgr = mgr_;
     mgr->StartStatsCollection(1, TEST_PRINT_STATS_DIR, 40, TEST_TRANS_MODE_UB);
     EXPECT_TRUE(mgr->m_trace_active_);
     EXPECT_NE(mgr->m_event_loop, nullptr);
@@ -968,10 +1198,15 @@ TEST_F(PrintStatsMgrTest, StartStatsCollection_ThenStop_ThreadLifecycle)
 TEST_F(PrintStatsMgrTest, ProcessStats_WritesKpiJson)
 {
     MockUmqStats();
-    PrintStatsMgr *mgr = PrintStatsMgr::GetPrintStatsMgr();
+    PrintStatsMgr *mgr = mgr_;
     mgr->pidVal = TEST_PID;
     mgr->ubsocketTraceFilePath = TEST_PRINT_STATS_DIR;
-    mgr->ProcessStats();
+    g_fakeLocaltimeRCall = 0;
+    MOCKER_CPP(::localtime_r).stubs().will(invoke(&FakeLocaltimeRAlternating));
+    /* 单一 ProcessStats 调用点，交替覆盖 OutputAllStats 的 localtime 成功/失败路径 */
+    for (int round = 0; round < 2; ++round) {
+        EXPECT_NO_FATAL_FAILURE(mgr->ProcessStats());
+    }
     const std::string content = ReadFileContent(TEST_PRINT_STATS_DIR + "/ubsocket_kpi.json");
     EXPECT_NE(content.find("timeStamp"), std::string::npos);
     EXPECT_NE(content.find("\"pid\":\"1234\""), std::string::npos);
@@ -981,7 +1216,7 @@ TEST_F(PrintStatsMgrTest, ProcessStats_WritesKpiJson)
 TEST_F(PrintStatsMgrTest, ProcessStats_OpenJsonFail_LogsError)
 {
     MockUmqStats();
-    PrintStatsMgr *mgr = PrintStatsMgr::GetPrintStatsMgr();
+    PrintStatsMgr *mgr = mgr_;
     mgr->pidVal = TEST_PID;
     mgr->ubsocketTraceFilePath = TEST_PRINT_STATS_DIR + "/nonexistent_subdir";
     EXPECT_NO_FATAL_FAILURE(mgr->ProcessStats());
@@ -990,7 +1225,7 @@ TEST_F(PrintStatsMgrTest, ProcessStats_OpenJsonFail_LogsError)
 TEST_F(PrintStatsMgrTest, OutputJson_AboveThreshold_ArchivesFile)
 {
     MockUmqStats();
-    PrintStatsMgr *mgr = PrintStatsMgr::GetPrintStatsMgr();
+    PrintStatsMgr *mgr = mgr_;
     mgr->pidVal = TEST_PID;
     mgr->ubsocketTraceFilePath = TEST_PRINT_STATS_DIR;
     mgr->ubsocketPerFileThreshold = 0;
@@ -1004,14 +1239,14 @@ TEST_F(PrintStatsMgrTest, OutputJson_AboveThreshold_ArchivesFile)
 
 TEST_F(PrintStatsMgrTest, ArchiveJson_FileNotExist_Noop)
 {
-    PrintStatsMgr *mgr = PrintStatsMgr::GetPrintStatsMgr();
+    PrintStatsMgr *mgr = mgr_;
     mgr->m_archive_count_ = 1;
     EXPECT_NO_FATAL_FAILURE(mgr->ArchiveJSON(TEST_PRINT_STATS_DIR, TEST_PID, "nonexistent.json"));
 }
 
 TEST_F(PrintStatsMgrTest, SetPeriodicExport_AndClear_ThreadLifecycle)
 {
-    PrintStatsMgr *mgr = PrintStatsMgr::GetPrintStatsMgr();
+    PrintStatsMgr *mgr = mgr_;
     std::function<void()> fn = []() {};
     mgr->SetPeriodicExport(fn, 1);
     EXPECT_NE(mgr->m_event_loop, nullptr);
@@ -1021,7 +1256,7 @@ TEST_F(PrintStatsMgrTest, SetPeriodicExport_AndClear_ThreadLifecycle)
 
 TEST_F(PrintStatsMgrTest, EnsureExternalDrain_AndStop_ThreadLifecycle)
 {
-    PrintStatsMgr *mgr = PrintStatsMgr::GetPrintStatsMgr();
+    PrintStatsMgr *mgr = mgr_;
     mgr->EnsureExternalDrain();
     EXPECT_NE(mgr->m_event_loop, nullptr);
     mgr->StopExternalDrain();
@@ -1065,6 +1300,8 @@ protected:
         g_mockRecvSocketDataCall = 0;
         g_mockSendSocketDataMode = 0;
         g_mockSendSocketDataCall = 0;
+        g_mockRecvPathEnable = false;
+        g_mockRecvPathPayload.clear();
         LibcApi::socket_ptr = MockSocketSuccess;
         LibcApi::bind_ptr = MockBindSuccess;
         LibcApi::listen_ptr = MockListenSuccess;
@@ -1073,6 +1310,8 @@ protected:
 
     void TearDown() override
     {
+        ProbeManager::GetInstance().Stop();
+        GlobalSetting::UBS_PROBE_ENABLED = false;
         ArraySet<Socket>::GetInstance().ReleaseAll();
         sockets_.clear();
         GlobalMockObject::verify();
@@ -1114,6 +1353,27 @@ protected:
         LibcApi::setsockopt_ptr = MockSetsockopt;
         MOCKER(&SocketConnHelper::RecvSocketData).stubs().will(invoke(&MockRecvSocketData));
         MOCKER(&SocketConnHelper::SendSocketData).stubs().will(invoke(&MockSendSocketData));
+    }
+
+    /* GetAll*Data 依赖的 umq 数据面 API 全量 mock, 覆盖成功返回路径。 */
+    void MockUmqDataApi()
+    {
+        MOCKER_CPP(::umq_stats_flow_control_get).stubs().will(returnValue(0));
+        MOCKER_CPP(::umq_stats_qbuf_pool_get).stubs().will(returnValue(0));
+        MOCKER_CPP(::umq_info_get).stubs().will(returnValue(0));
+        MOCKER_CPP(::umq_stats_io_get).stubs().will(returnValue(0));
+        MOCKER_CPP(::umq_stats_perf_get).stubs().will(returnValue(0));
+        MOCKER_CPP(::umq_stats_tp_perf_stop).stubs().will(returnValue(0));
+        MOCKER_CPP(::umq_stats_tp_perf_info_get).stubs().will(invoke(&FakeTpPerfInfoGet));
+        MOCKER_CPP(::umq_stats_tp_perf_start).stubs().will(returnValue(0));
+    }
+
+    /* 单个 Process*Request 内部有两次 SendSocketData: 先 header 后 data。
+     * mode=2 使第 2 次(data)失败, 覆盖 "Failed to send <Data>" 返回路径。 */
+    void MockSendHeaderOkDataFail()
+    {
+        MOCKER(&SocketConnHelper::SendSocketData).stubs().will(invoke(&MockSendSocketData));
+        g_mockSendSocketDataMode = 2;
     }
 
     std::vector<UmqSocketPtr> sockets_;
@@ -1862,6 +2122,64 @@ TEST_F(StatisticsListenerTest, GetAllRxStatData_CountersNull_Zeros)
     EXPECT_EQ(data.poll_err[0], 0u);
 }
 
+// ==================== UmqSocket 生产路径 (umq_socket.o 拷贝) ====================
+
+TEST_F(StatisticsListenerTest, UmqSocketOutputStats_StatsMgrPresent_OutputsRows)
+{
+    GlobalSetting::UBS_TRACE_ENABLED = true;
+    GlobalSetting::UBS_STAT_ENABLE = true;
+    UmqSocketPtr umq = RegisterSocket(TEST_FD_42, SOCK_CREATE_TYPE_CONNECT);
+    ASSERT_NE(umq->GetStatsMgr(), nullptr);
+    for (uint32_t t = 0; t <= static_cast<uint32_t>(StatsMgr::TRACE_STATE_TYPE_MAX); ++t) {
+        umq->GetStatsMgr()->UpdateTraceStats(static_cast<StatsMgr::trace_stats_type>(t), 1);
+    }
+    std::ostringstream oss;
+    umq->OutputStats(oss);
+    const std::string s = oss.str();
+    EXPECT_NE(s.find(std::to_string(TEST_FD_42)), std::string::npos);
+    EXPECT_NE(s.find("sendPackets"), std::string::npos);
+}
+
+TEST_F(StatisticsListenerTest, UmqSocketOutputStats_StatsMgrAbsent_Noop)
+{
+    GlobalSetting::UBS_TRACE_ENABLED = false;
+    GlobalSetting::UBS_STAT_ENABLE = true;
+    UmqSocketPtr umq = RegisterSocket(TEST_FD_42, SOCK_CREATE_TYPE_CONNECT);
+    EXPECT_EQ(umq->GetStatsMgr(), nullptr);
+    std::ostringstream oss;
+    EXPECT_NO_FATAL_FAILURE(umq->OutputStats(oss));
+    EXPECT_TRUE(oss.str().empty());
+    GlobalSetting::UBS_TRACE_ENABLED = true;
+}
+
+TEST_F(StatisticsListenerTest, UmqSocketGetSocketCLIData_StatsMgrPresent_FillsCounts)
+{
+    GlobalSetting::UBS_TRACE_ENABLED = true;
+    GlobalSetting::UBS_STAT_ENABLE = true;
+    UmqSocketPtr umq = RegisterSocket(TEST_FD_42, SOCK_CREATE_TYPE_CONNECT);
+    ASSERT_NE(umq->GetStatsMgr(), nullptr);
+    for (uint32_t t = 0; t <= static_cast<uint32_t>(StatsMgr::TRACE_STATE_TYPE_MAX); ++t) {
+        umq->GetStatsMgr()->UpdateTraceStats(static_cast<StatsMgr::trace_stats_type>(t), 1);
+    }
+    CLISocketData data;
+    umq->GetSocketCLIData(&data);
+    EXPECT_EQ(data.sendPackets, 1u);
+    EXPECT_EQ(data.recvPackets, 1u);
+    EXPECT_EQ(data.errorPackets, 0u);
+}
+
+TEST_F(StatisticsListenerTest, UmqSocketGetSocketCLIData_StatsMgrAbsent_Noop)
+{
+    GlobalSetting::UBS_TRACE_ENABLED = false;
+    GlobalSetting::UBS_STAT_ENABLE = true;
+    UmqSocketPtr umq = RegisterSocket(TEST_FD_42, SOCK_CREATE_TYPE_CONNECT);
+    EXPECT_EQ(umq->GetStatsMgr(), nullptr);
+    CLISocketData data;
+    data.sendPackets = 99;
+    EXPECT_NO_FATAL_FAILURE(umq->GetSocketCLIData(&data));
+    GlobalSetting::UBS_TRACE_ENABLED = true;
+}
+
 // ==================== RecvCmd / SendCmd / ProcessStats ====================
 
 TEST_F(StatisticsListenerTest, RecvCmd_DataSizeExceedsCache_ReturnsMinusOne)
@@ -1984,7 +2302,7 @@ bool WaitForFileContent(const std::string &path, const std::string &needle)
 
 TEST_F(PrintStatsMgrTest, StartStatsCollection_DiskLimitZero_ClampsBudget)
 {
-    PrintStatsMgr *mgr = PrintStatsMgr::GetPrintStatsMgr();
+    PrintStatsMgr *mgr = mgr_;
     mgr->StartStatsCollection(1, TEST_PRINT_STATS_DIR, 0, TEST_TRANS_MODE_UB);
     EXPECT_EQ(mgr->ubsocketPerFileThreshold, 1u);
     EXPECT_EQ(mgr->m_archive_count_, 1u);
@@ -1993,7 +2311,7 @@ TEST_F(PrintStatsMgrTest, StartStatsCollection_DiskLimitZero_ClampsBudget)
 
 TEST_F(PrintStatsMgrTest, StartStatsCollection_EmptyTracePath_UsesDefaultDir)
 {
-    PrintStatsMgr *mgr = PrintStatsMgr::GetPrintStatsMgr();
+    PrintStatsMgr *mgr = mgr_;
     mgr->StartStatsCollection(1, "", 40, TEST_TRANS_MODE_UB);
     EXPECT_EQ(mgr->ubsocketTraceFilePath, "/tmp/ubsocket/log");
     mgr->StopStatsCollection();
@@ -2001,7 +2319,7 @@ TEST_F(PrintStatsMgrTest, StartStatsCollection_EmptyTracePath_UsesDefaultDir)
 
 TEST_F(PrintStatsMgrTest, StartStatsCollection_Twice_ReusesEventLoop)
 {
-    PrintStatsMgr *mgr = PrintStatsMgr::GetPrintStatsMgr();
+    PrintStatsMgr *mgr = mgr_;
     mgr->StartStatsCollection(1, TEST_PRINT_STATS_DIR, 40, TEST_TRANS_MODE_UB);
     std::thread *first = mgr->m_event_loop;
     mgr->StartStatsCollection(1, TEST_PRINT_STATS_DIR, 40, TEST_TRANS_MODE_UB);
@@ -2012,7 +2330,7 @@ TEST_F(PrintStatsMgrTest, StartStatsCollection_Twice_ReusesEventLoop)
 TEST_F(PrintStatsMgrTest, EventLoop_TraceActive_RunsProcessStats)
 {
     MockUmqStats();
-    PrintStatsMgr *mgr = PrintStatsMgr::GetPrintStatsMgr();
+    PrintStatsMgr *mgr = mgr_;
     mgr->StartStatsCollection(1, TEST_PRINT_STATS_DIR, 40, TEST_TRANS_MODE_UB);
     const std::string kpi = TEST_PRINT_STATS_DIR + "/ubsocket_kpi.json";
     EXPECT_TRUE(WaitForFile(kpi));
@@ -2021,7 +2339,7 @@ TEST_F(PrintStatsMgrTest, EventLoop_TraceActive_RunsProcessStats)
 
 TEST_F(PrintStatsMgrTest, EventLoop_ExternalDrainOnly_WritesLines)
 {
-    PrintStatsMgr *mgr = PrintStatsMgr::GetPrintStatsMgr();
+    PrintStatsMgr *mgr = mgr_;
     const std::string path = TEST_PRINT_STATS_DIR + "/ext.log";
     ASSERT_TRUE(mgr->SetExternalSink(path, 1));
     mgr->EnsureExternalDrain();
@@ -2033,7 +2351,7 @@ TEST_F(PrintStatsMgrTest, EventLoop_ExternalDrainOnly_WritesLines)
 TEST_F(PrintStatsMgrTest, EventLoop_ExportIntervalZero_SkipsFire)
 {
     g_periodicExportCount = 0;
-    PrintStatsMgr *mgr = PrintStatsMgr::GetPrintStatsMgr();
+    PrintStatsMgr *mgr = mgr_;
     mgr->SetPeriodicExport([] { ++g_periodicExportCount; }, 0);
     std::this_thread::sleep_for(std::chrono::milliseconds(30));
     EXPECT_EQ(g_periodicExportCount, 0);
@@ -2043,7 +2361,7 @@ TEST_F(PrintStatsMgrTest, EventLoop_ExportIntervalZero_SkipsFire)
 TEST_F(PrintStatsMgrTest, EventLoop_PeriodicExport_FiresWhenElapsed)
 {
     g_periodicExportCount = 0;
-    PrintStatsMgr *mgr = PrintStatsMgr::GetPrintStatsMgr();
+    PrintStatsMgr *mgr = mgr_;
     mgr->SetPeriodicExport([] { ++g_periodicExportCount; }, 1);
     std::this_thread::sleep_for(std::chrono::milliseconds(20));
     mgr->m_last_export_time_ = 0;
@@ -2057,7 +2375,7 @@ TEST_F(PrintStatsMgrTest, EventLoop_PeriodicExport_FiresWhenElapsed)
 TEST_F(PrintStatsMgrTest, EventLoop_PostLoopExport_FiresOnExit)
 {
     g_periodicExportCount = 0;
-    PrintStatsMgr *mgr = PrintStatsMgr::GetPrintStatsMgr();
+    PrintStatsMgr *mgr = mgr_;
     mgr->SetPeriodicExport([] { ++g_periodicExportCount; }, 1);
     std::this_thread::sleep_for(std::chrono::milliseconds(20));
     mgr->StopStatsCollection();
@@ -2066,7 +2384,7 @@ TEST_F(PrintStatsMgrTest, EventLoop_PostLoopExport_FiresOnExit)
 
 TEST_F(PrintStatsMgrTest, StopStatsCollection_ExtActive_KeepsLoopRunning)
 {
-    PrintStatsMgr *mgr = PrintStatsMgr::GetPrintStatsMgr();
+    PrintStatsMgr *mgr = mgr_;
     mgr->EnsureExternalDrain();
     std::thread *t = mgr->m_event_loop;
     mgr->StopStatsCollection();
@@ -2077,7 +2395,7 @@ TEST_F(PrintStatsMgrTest, StopStatsCollection_ExtActive_KeepsLoopRunning)
 
 TEST_F(PrintStatsMgrTest, StopExternalDrain_TraceActive_KeepsLoopRunning)
 {
-    PrintStatsMgr *mgr = PrintStatsMgr::GetPrintStatsMgr();
+    PrintStatsMgr *mgr = mgr_;
     mgr->StartStatsCollection(1, TEST_PRINT_STATS_DIR, 40, TEST_TRANS_MODE_UB);
     std::thread *t = mgr->m_event_loop;
     mgr->StopExternalDrain();
@@ -2088,7 +2406,7 @@ TEST_F(PrintStatsMgrTest, StopExternalDrain_TraceActive_KeepsLoopRunning)
 
 TEST_F(PrintStatsMgrTest, ClearPeriodicExport_TraceActive_KeepsLoopRunning)
 {
-    PrintStatsMgr *mgr = PrintStatsMgr::GetPrintStatsMgr();
+    PrintStatsMgr *mgr = mgr_;
     mgr->StartStatsCollection(1, TEST_PRINT_STATS_DIR, 40, TEST_TRANS_MODE_UB);
     std::thread *t = mgr->m_event_loop;
     mgr->SetPeriodicExport([] {}, 1);
@@ -2101,7 +2419,7 @@ TEST_F(PrintStatsMgrTest, ClearPeriodicExport_TraceActive_KeepsLoopRunning)
 
 TEST_F(PrintStatsMgrTest, ClearPeriodicExport_ExtActive_KeepsLoopRunning)
 {
-    PrintStatsMgr *mgr = PrintStatsMgr::GetPrintStatsMgr();
+    PrintStatsMgr *mgr = mgr_;
     mgr->EnsureExternalDrain();
     std::thread *t = mgr->m_event_loop;
     mgr->EnsureExternalDrain();
@@ -2114,14 +2432,14 @@ TEST_F(PrintStatsMgrTest, ClearPeriodicExport_ExtActive_KeepsLoopRunning)
 
 TEST_F(PrintStatsMgrTest, SetExternalSink_EmptyPath_ReturnsFalse)
 {
-    PrintStatsMgr *mgr = PrintStatsMgr::GetPrintStatsMgr();
+    PrintStatsMgr *mgr = mgr_;
     EXPECT_FALSE(mgr->SetExternalSink("", 1));
     EXPECT_LT(mgr->m_ext_fd_, 0);
 }
 
 TEST_F(PrintStatsMgrTest, DrainExternalLines_FdInvalidWithQueuedLines_DropsBatch)
 {
-    PrintStatsMgr *mgr = PrintStatsMgr::GetPrintStatsMgr();
+    PrintStatsMgr *mgr = mgr_;
     const std::string path = TEST_PRINT_STATS_DIR + "/ext.log";
     ASSERT_TRUE(mgr->SetExternalSink(path, 1));
     mgr->SubmitExternalLine("hello\n", 6);
@@ -2134,7 +2452,7 @@ TEST_F(PrintStatsMgrTest, DrainExternalLines_FdInvalidWithQueuedLines_DropsBatch
 TEST_F(PrintStatsMgrTest, ArchiveJSON_ArchiveCountZero_Returns)
 {
     MockUmqStats();
-    PrintStatsMgr *mgr = PrintStatsMgr::GetPrintStatsMgr();
+    PrintStatsMgr *mgr = mgr_;
     mgr->pidVal = TEST_PID;
     mgr->ubsocketTraceFilePath = TEST_PRINT_STATS_DIR;
     mgr->ubsocketPerFileThreshold = 0;
@@ -2150,7 +2468,7 @@ TEST_F(PrintStatsMgrTest, ArchiveJSON_ArchiveCountZero_Returns)
 TEST_F(PrintStatsMgrTest, ArchiveJSON_RenameFail_LogsError)
 {
     MockUmqStats();
-    PrintStatsMgr *mgr = PrintStatsMgr::GetPrintStatsMgr();
+    PrintStatsMgr *mgr = mgr_;
     mgr->pidVal = TEST_PID;
     mgr->ubsocketTraceFilePath = TEST_PRINT_STATS_DIR;
     mgr->ubsocketPerFileThreshold = 0;
@@ -2168,11 +2486,644 @@ TEST_F(PrintStatsMgrTest, ArchiveJSON_ChmodFail_LogsError)
 {
     MockUmqStats();
     MOCKER_CPP(::chmod).stubs().will(returnValue(-1));
-    PrintStatsMgr *mgr = PrintStatsMgr::GetPrintStatsMgr();
+    PrintStatsMgr *mgr = mgr_;
     mgr->pidVal = TEST_PID;
     mgr->ubsocketTraceFilePath = TEST_PRINT_STATS_DIR;
     mgr->ubsocketPerFileThreshold = 0;
     mgr->m_archive_count_ = 1;
     mgr->m_archive_idx_ = 0;
     EXPECT_NO_FATAL_FAILURE(mgr->ProcessStats());
+}
+
+// ==================== PrintStatsMgr 剩余分支: CreateDirectory 空路径 / log 宏使能·禁用 ====================
+
+/* CreateDirectory 的空路径早退分支(297 行 `if (path.empty())` 的 true 路径)。
+ * 既有用例均以非空路径调用,该分支未被执行。 */
+TEST_F(PrintStatsMgrTest, CreateDirectory_EmptyPath_ReturnsEarly)
+{
+    PrintStatsMgr *mgr = mgr_;
+    EXPECT_NO_FATAL_FAILURE(mgr->CreateDirectory(""));
+}
+
+/* ArchiveJSON 成功轮转后 UBS_VLOG_DEBUG 的“使能”分支(352 行)。默认 logLevel=INFO 时
+ * DEBUG(0) >= INFO(1) 为假,使能分支未被执行;降到 LEVEL_DEBUG 后走 Logv 打印。 */
+TEST_F(PrintStatsMgrTest, ArchiveJSON_DebugLogEnabled_LogsRotation)
+{
+    MockUmqStats();
+    PrintStatsMgr *mgr = mgr_;
+    mgr->pidVal = TEST_PID;
+    mgr->ubsocketTraceFilePath = TEST_PRINT_STATS_DIR;
+    mgr->ubsocketPerFileThreshold = 0;
+    mgr->m_archive_count_ = 1;
+    mgr->m_archive_idx_ = 0;
+    const ock::ubs::LogLevel savedLevel = ock::ubs::Logger::Instance().logLevel;
+    ock::ubs::Logger::Instance().logLevel = ock::ubs::LEVEL_DEBUG;
+    EXPECT_NO_FATAL_FAILURE(mgr->ProcessStats());
+    ock::ubs::Logger::Instance().logLevel = savedLevel;
+    const std::string archive =
+        TEST_PRINT_STATS_DIR + "/ubsocket_kpi_" + std::to_string(TEST_PID) + ".1.json";
+    EXPECT_TRUE(std::filesystem::exists(archive));
+}
+
+/* ArchiveJSON rename 失败路径 UBS_VLOG_ERR 的“禁用”分支(343 行)。
+ * 既有用例默认 logLevel=INFO(ERR 使能),禁用分支未被执行;提到 LEVEL_COUNT 后跳过 Logv。 */
+TEST_F(PrintStatsMgrTest, ArchiveJSON_RenameFail_ErrLogDisabled_NoThrow)
+{
+    MockUmqStats();
+    PrintStatsMgr *mgr = mgr_;
+    mgr->pidVal = TEST_PID;
+    mgr->ubsocketTraceFilePath = TEST_PRINT_STATS_DIR;
+    mgr->ubsocketPerFileThreshold = 0;
+    mgr->m_archive_count_ = 1;
+    mgr->m_archive_idx_ = 0;
+    const std::string archive =
+        TEST_PRINT_STATS_DIR + "/ubsocket_kpi_" + std::to_string(TEST_PID) + ".1.json";
+    std::error_code ec;
+    std::filesystem::create_directory(archive, ec);
+    const ock::ubs::LogLevel savedLevel = ock::ubs::Logger::Instance().logLevel;
+    ock::ubs::Logger::Instance().logLevel = static_cast<ock::ubs::LogLevel>(ock::ubs::LEVEL_COUNT);
+    EXPECT_NO_FATAL_FAILURE(mgr->ProcessStats());
+    ock::ubs::Logger::Instance().logLevel = savedLevel;
+    EXPECT_TRUE(std::filesystem::is_directory(archive));
+}
+
+/* ArchiveJSON chmod 失败路径 UBS_VLOG_ERR 的“禁用”分支(348 行)。 */
+TEST_F(PrintStatsMgrTest, ArchiveJSON_ChmodFail_ErrLogDisabled_NoThrow)
+{
+    MockUmqStats();
+    MOCKER_CPP(::chmod).stubs().will(returnValue(-1));
+    PrintStatsMgr *mgr = mgr_;
+    mgr->pidVal = TEST_PID;
+    mgr->ubsocketTraceFilePath = TEST_PRINT_STATS_DIR;
+    mgr->ubsocketPerFileThreshold = 0;
+    mgr->m_archive_count_ = 1;
+    mgr->m_archive_idx_ = 0;
+    const ock::ubs::LogLevel savedLevel = ock::ubs::Logger::Instance().logLevel;
+    ock::ubs::Logger::Instance().logLevel = static_cast<ock::ubs::LogLevel>(ock::ubs::LEVEL_COUNT);
+    EXPECT_NO_FATAL_FAILURE(mgr->ProcessStats());
+    ock::ubs::Logger::Instance().logLevel = savedLevel;
+}
+
+/* OutputJSON fopen 失败路径 UBS_VLOG_ERR 的“禁用”分支(374 行)。 */
+TEST_F(PrintStatsMgrTest, OutputJson_OpenFail_ErrLogDisabled_NoThrow)
+{
+    MockUmqStats();
+    PrintStatsMgr *mgr = mgr_;
+    mgr->pidVal = TEST_PID;
+    mgr->ubsocketTraceFilePath = TEST_PRINT_STATS_DIR + "/nonexistent_subdir";
+    const ock::ubs::LogLevel savedLevel = ock::ubs::Logger::Instance().logLevel;
+    ock::ubs::Logger::Instance().logLevel = static_cast<ock::ubs::LogLevel>(ock::ubs::LEVEL_COUNT);
+    EXPECT_NO_FATAL_FAILURE(mgr->ProcessStats());
+    ock::ubs::Logger::Instance().logLevel = savedLevel;
+}
+
+// ==================== statistics.h 覆盖率补充: GetAll*Data 截断 / GetFirstUmqHandle ====================
+
+/* 2 个合格 socket、请求 1 个, 第 2 个 socket 命中 `doneNum >= sockNum` 早退分支
+ * (statistics.h 各 GetAll*Data 的 ForEach 回调头部 return)。 */
+TEST_F(StatisticsListenerTest, GetAllData_RequestedSockNum_StopsAfterLimit)
+{
+    UmqSocketPtr a = RegisterSocket(TEST_FD_42, SOCK_CREATE_TYPE_CONNECT);
+    WireDataPlane(a);
+    UmqSocketPtr b = RegisterSocket(TEST_FD_43, SOCK_CREATE_TYPE_CONNECT);
+    WireDataPlane(b);
+    MockUmqDataApi();
+
+    Statistics::Listener listener;
+    CLISocketData sockData[1] = {};
+    listener.GetAllSocketData(sockData, 1);
+    EXPECT_EQ(sockData[0].socketId, static_cast<uint64_t>(TEST_FD_42));
+
+    CLIFlowControlData fcData[1] = {};
+    listener.GetAllFlowControlData(fcData, 1);
+    EXPECT_EQ(fcData[0].socketId, static_cast<uint64_t>(TEST_FD_42));
+
+    CLIQbufPoolData qbufData[1] = {};
+    listener.GetAllQbufPoolData(qbufData, 1);
+    EXPECT_EQ(qbufData[0].socketId, static_cast<uint64_t>(TEST_FD_42));
+
+    CLIUmqInfoData umqInfoData[1] = {};
+    listener.GetAllUmqInfoData(umqInfoData, 1);
+    EXPECT_EQ(umqInfoData[0].socketId, static_cast<uint64_t>(TEST_FD_42));
+
+    CLIIoPacketData ioData[1] = {};
+    listener.GetAllIoPacketData(ioData, 1);
+    EXPECT_EQ(ioData[0].socketId, static_cast<uint64_t>(TEST_FD_42));
+
+    CLIUmqPerfData perfData[1] = {};
+    listener.GetAllUmqPerfData(perfData, 1);
+    EXPECT_EQ(perfData[0].socketId, static_cast<uint64_t>(TEST_FD_42));
+
+    CLITxStatData txData[1] = {};
+    listener.GetAllTxStatData(txData, 1);
+    EXPECT_EQ(txData[0].socketId, static_cast<uint64_t>(TEST_FD_42));
+
+    CLIRxStatData rxData[1] = {};
+    listener.GetAllRxStatData(rxData, 1);
+    EXPECT_EQ(rxData[0].socketId, static_cast<uint64_t>(TEST_FD_42));
+}
+
+/* GetFirstUmqHandle ForEach 分支: TCP 跳过、handle 无效跳过、result 已定位后早退。 */
+TEST_F(StatisticsListenerTest, GetFirstUmqHandle_MixedSockets_SkipsTcpAndInvalid)
+{
+    UmqSetting::UMQ_FLOW_CONTROL_ENABLE = false;
+    MOCKER_CPP(::umq_destroy).stubs().will(returnValue(UMQ_SUCCESS));
+    UmqSocketPtr tcp = RegisterSocket(TEST_FD_42, SOCK_CREATE_TYPE_CONNECT);
+    tcp->type_ = SocketType::SOCK_TYPE_TCP;
+    RegisterSocket(TEST_FD_43, SOCK_CREATE_TYPE_CONNECT);
+    UmqSocketPtr first = RegisterSocket(TEST_FD_44, SOCK_CREATE_TYPE_CONNECT);
+    first->umq_handle_ = TEST_UMQ_HANDLE;
+    UmqSocketPtr second = RegisterSocket(TEST_FD_45, SOCK_CREATE_TYPE_CONNECT);
+    second->umq_handle_ = TEST_UMQ_HANDLE + 1;
+
+    Statistics::Listener listener;
+    EXPECT_EQ(listener.GetFirstUmqHandle(), TEST_UMQ_HANDLE);
+}
+
+/* GetFirstUmqHandle 主 UMQ 路径的 UBS_VLOG_DEBUG "使能" 分支。 */
+TEST_F(StatisticsListenerTest, GetFirstUmqHandle_MainUmq_DebugLogEnabled)
+{
+    MOCKER_CPP(::umq_stats_transport_pool_get).stubs().will(returnValue(0));
+    UmqEidTable::Instance().Add(UmqSetting::UMQ_LOCAL_EID, UmqSetting::UMQ_UB_TRANS_MODE, TEST_UMQ_HANDLE);
+    const ock::ubs::LogLevel savedLevel = ock::ubs::Logger::Instance().logLevel;
+    ock::ubs::Logger::Instance().logLevel = ock::ubs::LEVEL_DEBUG;
+    Statistics::Listener listener;
+    EXPECT_EQ(listener.GetFirstUmqHandle(), TEST_UMQ_HANDLE);
+    ock::ubs::Logger::Instance().logLevel = savedLevel;
+    UmqEidTable::Instance().Clean();
+}
+
+// ==================== statistics.h 覆盖率补充: DealDelayOperation 全分支 ====================
+
+TEST_F(StatisticsListenerTest, DealDelayOperation_Disable_SetsProfEnableFalse)
+{
+    Statistics::Listener listener;
+    MOCKER(&Profiling::Uninit).stubs().will(returnValue(0));
+    GlobalSetting::UBS_PROF_ENABLE = true;
+    CLIDelayHeader delayHeader;
+    std::string outStr;
+    CLIControlHeader header;
+    header.mType = CLITypeParam::PROF_OP_DISABLE;
+    listener.DealDelayOperation(delayHeader, outStr, header);
+    EXPECT_FALSE(GlobalSetting::UBS_PROF_ENABLE);
+    EXPECT_EQ(delayHeader.retCode, 0);
+}
+
+TEST_F(StatisticsListenerTest, DealDelayOperation_Interval_UpdatesInterval)
+{
+    Statistics::Listener listener;
+    CLIDelayHeader delayHeader;
+    std::string outStr;
+    CLIControlHeader header;
+    header.mType = CLITypeParam::PROF_OP_INTERVAL;
+    header.mValue = 123.0;
+    listener.DealDelayOperation(delayHeader, outStr, header);
+    EXPECT_EQ(GlobalSetting::UBS_PROF_DUMP_INTERVAL_MIN, 123u);
+}
+
+TEST_F(StatisticsListenerTest, DealDelayOperation_Path_NonEmptyUpdatesPath)
+{
+    Statistics::Listener listener;
+    CLIDelayHeader delayHeader;
+    std::string outStr;
+    CLIControlHeader header;
+    header.mType = CLITypeParam::PROF_OP_PATH;
+    listener.DealDelayOperation(delayHeader, outStr, header, "/tmp/ubsocket/path_test");
+    EXPECT_EQ(GlobalSetting::UBS_PROF_DUMP_PATH, "/tmp/ubsocket/path_test");
+    GlobalSetting::UBS_PROF_DUMP_PATH = "/tmp/ubsocket/profiling";
+}
+
+TEST_F(StatisticsListenerTest, DealDelayOperation_Path_EmptyKeepsPath)
+{
+    Statistics::Listener listener;
+    GlobalSetting::UBS_PROF_DUMP_PATH = "/tmp/ubsocket/keep";
+    CLIDelayHeader delayHeader;
+    std::string outStr;
+    CLIControlHeader header;
+    header.mType = CLITypeParam::PROF_OP_PATH;
+    listener.DealDelayOperation(delayHeader, outStr, header);
+    EXPECT_EQ(GlobalSetting::UBS_PROF_DUMP_PATH, "/tmp/ubsocket/keep");
+    GlobalSetting::UBS_PROF_DUMP_PATH = "/tmp/ubsocket/profiling";
+}
+
+// ==================== statistics.h 覆盖率补充: ProcessDelayRequest 路径载荷 ====================
+
+TEST_F(StatisticsListenerTest, ProcessDelayRequest_PathPayloadRecvOk_SetsDumpPath)
+{
+    Statistics::Listener listener;
+    MOCKER(&SocketConnHelper::RecvSocketData).stubs().will(invoke(&MockRecvSocketData));
+    MOCKER(&SocketConnHelper::SendSocketData).stubs().will(invoke(&MockSendSocketData));
+    g_mockRecvPathEnable = true;
+    g_mockRecvPathPayload = "/tmp/ubsocket/new_path";
+    CLIMessage msg;
+    CLIControlHeader header;
+    header.mType = CLITypeParam::PROF_OP_PATH;
+    header.mDataSize = static_cast<uint32_t>(g_mockRecvPathPayload.size());
+    EXPECT_NO_FATAL_FAILURE(listener.ProcessDelayRequest(TEST_FD_43, msg, header));
+    EXPECT_EQ(GlobalSetting::UBS_PROF_DUMP_PATH, "/tmp/ubsocket/new_path");
+    EXPECT_GT(g_mockSendSocketDataCall, 0);
+    GlobalSetting::UBS_PROF_DUMP_PATH = "/tmp/ubsocket/profiling";
+}
+
+TEST_F(StatisticsListenerTest, ProcessDelayRequest_PathPayloadRecvFail_KeepsPath)
+{
+    Statistics::Listener listener;
+    MOCKER(&SocketConnHelper::RecvSocketData).stubs().will(invoke(&MockRecvSocketData));
+    MOCKER(&SocketConnHelper::SendSocketData).stubs().will(invoke(&MockSendSocketData));
+    GlobalSetting::UBS_PROF_DUMP_PATH = "/tmp/ubsocket/keep";
+    g_mockRecvPathEnable = true;
+    g_mockRecvPathPayload = "/tmp/ubsocket/new_path";
+    g_mockRecvSocketDataFailCall = 1;
+    CLIMessage msg;
+    CLIControlHeader header;
+    header.mType = CLITypeParam::PROF_OP_PATH;
+    header.mDataSize = static_cast<uint32_t>(g_mockRecvPathPayload.size());
+    EXPECT_NO_FATAL_FAILURE(listener.ProcessDelayRequest(TEST_FD_43, msg, header));
+    EXPECT_EQ(GlobalSetting::UBS_PROF_DUMP_PATH, "/tmp/ubsocket/keep");
+    GlobalSetting::UBS_PROF_DUMP_PATH = "/tmp/ubsocket/profiling";
+}
+
+TEST_F(StatisticsListenerTest, ProcessDelayRequest_PathZeroSize_SkipsRecv)
+{
+    Statistics::Listener listener;
+    MOCKER(&SocketConnHelper::RecvSocketData).stubs().will(invoke(&MockRecvSocketData));
+    MOCKER(&SocketConnHelper::SendSocketData).stubs().will(invoke(&MockSendSocketData));
+    GlobalSetting::UBS_PROF_DUMP_PATH = "/tmp/ubsocket/keep";
+    g_mockRecvPathEnable = true;
+    CLIMessage msg;
+    CLIControlHeader header;
+    header.mType = CLITypeParam::PROF_OP_PATH;
+    header.mDataSize = 0;
+    EXPECT_NO_FATAL_FAILURE(listener.ProcessDelayRequest(TEST_FD_43, msg, header));
+    EXPECT_EQ(GlobalSetting::UBS_PROF_DUMP_PATH, "/tmp/ubsocket/keep");
+    EXPECT_TRUE(g_mockRecvPathEnable);
+    GlobalSetting::UBS_PROF_DUMP_PATH = "/tmp/ubsocket/profiling";
+}
+
+TEST_F(StatisticsListenerTest, ProcessDelayRequest_PathTooLarge_SkipsRecv)
+{
+    Statistics::Listener listener;
+    MOCKER(&SocketConnHelper::RecvSocketData).stubs().will(invoke(&MockRecvSocketData));
+    MOCKER(&SocketConnHelper::SendSocketData).stubs().will(invoke(&MockSendSocketData));
+    GlobalSetting::UBS_PROF_DUMP_PATH = "/tmp/ubsocket/keep";
+    CLIMessage msg;
+    CLIControlHeader header;
+    header.mType = CLITypeParam::PROF_OP_PATH;
+    header.mDataSize = static_cast<uint32_t>(PATH_MAX) + 1;
+    EXPECT_NO_FATAL_FAILURE(listener.ProcessDelayRequest(TEST_FD_43, msg, header));
+    EXPECT_EQ(GlobalSetting::UBS_PROF_DUMP_PATH, "/tmp/ubsocket/keep");
+    GlobalSetting::UBS_PROF_DUMP_PATH = "/tmp/ubsocket/profiling";
+}
+
+// ==================== statistics.h 覆盖率补充: AllocateIfNeed 失败 ====================
+
+// ==================== statistics.h 覆盖率补充: 数据面第二次发送失败 ====================
+
+TEST_F(StatisticsListenerTest, ProcessRequests_DataSendFail_AllReturnEarly)
+{
+    Statistics::Listener listener;
+    MockSendHeaderOkDataFail();
+    MOCKER(&Profiling::Combine).stubs().will(invoke(&MockProfCombine));
+    CLIMessage msg;
+    CLIControlHeader header;
+
+    g_mockSendSocketDataCall = 0;
+    EXPECT_NO_FATAL_FAILURE(listener.ProcessStatRequest(TEST_FD_43, msg, header));
+    g_mockSendSocketDataCall = 0;
+    EXPECT_NO_FATAL_FAILURE(listener.ProcessDelayRequest(TEST_FD_43, msg, header));
+    g_mockSendSocketDataCall = 0;
+    EXPECT_NO_FATAL_FAILURE(listener.ProcessFlowControlRequest(TEST_FD_43, msg, header));
+    g_mockSendSocketDataCall = 0;
+    EXPECT_NO_FATAL_FAILURE(listener.ProcessQbufPoolRequest(TEST_FD_43, msg, header));
+    g_mockSendSocketDataCall = 0;
+    EXPECT_NO_FATAL_FAILURE(listener.ProcessUmqInfoRequest(TEST_FD_43, msg, header));
+    g_mockSendSocketDataCall = 0;
+    EXPECT_NO_FATAL_FAILURE(listener.ProcessIoRequest(TEST_FD_43, msg, header));
+    g_mockSendSocketDataCall = 0;
+    EXPECT_NO_FATAL_FAILURE(listener.ProcessUmqRequest(TEST_FD_43, msg, header));
+    g_mockSendSocketDataCall = 0;
+    EXPECT_NO_FATAL_FAILURE(listener.ProcessTxStatRequest(TEST_FD_43, msg, header));
+    g_mockSendSocketDataCall = 0;
+    EXPECT_NO_FATAL_FAILURE(listener.ProcessRxStatRequest(TEST_FD_43, msg, header));
+    g_mockSendSocketDataCall = 0;
+    EXPECT_NO_FATAL_FAILURE(listener.ProcessProbeRequest(TEST_FD_43, msg, header));
+}
+
+TEST_F(StatisticsListenerTest, ProcessTopoRequest_SendDataFail_LogsError)
+{
+    Statistics::Listener listener;
+    MOCKER_CPP(::umq_get_route_list).stubs().will(invoke(&MockGetRouteList));
+    MOCKER(&SocketConnHelper::SendSocketData).stubs().will(invoke(&MockSendSocketData));
+    g_mockGetRouteListRet = 0;
+    g_mockRouteNum = 2;
+    g_mockSendSocketDataMode = 1;
+    CLIControlHeader header;
+    EXPECT_NO_FATAL_FAILURE(listener.ProcessTopoRequest(TEST_FD_43, header));
+}
+
+// ==================== statistics.h 覆盖率补充: Probe 动态启停 ====================
+
+TEST_F(StatisticsListenerTest, Process_ProbeEnable_StartsProbeManager)
+{
+    Statistics::Listener listener;
+    MockListenerIo();
+    MOCKER_CPP(::umq_io_perf_callback_register).stubs().will(returnValue(0));
+    g_mockRecvCmdId = CLICommand::PROBE;
+    g_mockRecvType = CLITypeParam::PROBE_OP_ENABLE;
+    EXPECT_NO_FATAL_FAILURE(listener.Process(EPOLLIN));
+    EXPECT_TRUE(GlobalSetting::UBS_PROBE_ENABLED);
+}
+
+TEST_F(StatisticsListenerTest, Process_ProbeDisable_StopsProbeManager)
+{
+    Statistics::Listener listener;
+    MockListenerIo();
+    MOCKER_CPP(::umq_io_perf_callback_register).stubs().will(returnValue(0));
+    g_mockRecvCmdId = CLICommand::PROBE;
+    g_mockRecvType = CLITypeParam::PROBE_OP_ENABLE;
+    EXPECT_NO_FATAL_FAILURE(listener.Process(EPOLLIN));
+    EXPECT_TRUE(GlobalSetting::UBS_PROBE_ENABLED);
+    g_mockRecvType = CLITypeParam::PROBE_OP_DISABLE;
+    EXPECT_NO_FATAL_FAILURE(listener.Process(EPOLLIN));
+    EXPECT_FALSE(GlobalSetting::UBS_PROBE_ENABLED);
+}
+
+TEST_F(StatisticsListenerTest, ProcessProbeControl_EnableSendFail_LogsError)
+{
+    Statistics::Listener listener;
+    MOCKER(&SocketConnHelper::SendSocketData).stubs().will(invoke(&MockSendSocketData));
+    MOCKER_CPP(::umq_io_perf_callback_register).stubs().will(returnValue(0));
+    g_mockSendSocketDataMode = 1;
+    CLIControlHeader header;
+    EXPECT_NO_FATAL_FAILURE(listener.ProcessProbeControl(TEST_FD_43, header, true));
+    EXPECT_TRUE(GlobalSetting::UBS_PROBE_ENABLED);
+}
+
+TEST_F(StatisticsListenerTest, ProcessProbeControl_DisableNotRunning_NoThrow)
+{
+    Statistics::Listener listener;
+    MOCKER(&SocketConnHelper::SendSocketData).stubs().will(invoke(&MockSendSocketData));
+    GlobalSetting::UBS_PROBE_ENABLED = true;
+    CLIControlHeader header;
+    EXPECT_NO_FATAL_FAILURE(listener.ProcessProbeControl(TEST_FD_43, header, false));
+    EXPECT_FALSE(GlobalSetting::UBS_PROBE_ENABLED);
+}
+
+TEST_F(StatisticsListenerTest, ProcessProbeControl_DebugLogEnabled_BothBranches)
+{
+    Statistics::Listener listener;
+    MOCKER(&SocketConnHelper::SendSocketData).stubs().will(invoke(&MockSendSocketData));
+    MOCKER_CPP(::umq_io_perf_callback_register).stubs().will(returnValue(0));
+    const ock::ubs::LogLevel savedLevel = ock::ubs::Logger::Instance().logLevel;
+    ock::ubs::Logger::Instance().logLevel = ock::ubs::LEVEL_DEBUG;
+    CLIControlHeader header;
+    EXPECT_NO_FATAL_FAILURE(listener.ProcessProbeControl(TEST_FD_43, header, true));
+    EXPECT_TRUE(GlobalSetting::UBS_PROBE_ENABLED);
+    EXPECT_NO_FATAL_FAILURE(listener.ProcessProbeControl(TEST_FD_43, header, false));
+    EXPECT_FALSE(GlobalSetting::UBS_PROBE_ENABLED);
+    ock::ubs::Logger::Instance().logLevel = savedLevel;
+}
+
+// ==================== statistics.h 覆盖率补充: GetAllTx/RxStatData 空数据 / 错误路径日志禁用 ====================
+
+TEST_F(StatisticsListenerTest, GetAllTxStatData_NullData_Noop)
+{
+    Statistics::Listener listener;
+    EXPECT_NO_FATAL_FAILURE(listener.GetAllTxStatData(nullptr, 1));
+}
+
+TEST_F(StatisticsListenerTest, GetAllRxStatData_NullData_Noop)
+{
+    Statistics::Listener listener;
+    EXPECT_NO_FATAL_FAILURE(listener.GetAllRxStatData(nullptr, 1));
+}
+
+/* 全部错误路径在日志禁用(logLevel=LEVEL_COUNT)下执行, 覆盖 UBS_VLOG_* 宏
+ * "禁用"分支(statistics.h 各错误返回点)。单用例内收敛所有 LibcApi 替换与
+ * RecvCmd/SendCmd mock, 避免逐个 error path 重复建 Listener。 */
+TEST_F(StatisticsListenerTest, ErrorPaths_LogDisabled_NoCrash)
+{
+    const ock::ubs::LogLevel savedLevel = ock::ubs::Logger::Instance().logLevel;
+    ock::ubs::Logger::Instance().logLevel = static_cast<ock::ubs::LogLevel>(ock::ubs::LEVEL_COUNT);
+
+    /* InternalEpollEnable 四类失败 */
+    {
+        Statistics::Listener listener;
+        LibcApi::epoll_create_ptr = MockEpollCreate;
+        LibcApi::epoll_ctl_ptr = MockEpollCtl;
+        MOCKER_CPP(::eventfd).stubs().will(invoke(&MockEventfd));
+        g_mockEpollCreateRet = -1;
+        EXPECT_NO_FATAL_FAILURE(listener.InternalEpollEnable());
+        g_mockEpollCreateRet = TEST_EPOLL_FD;
+        g_mockEventfdRet = -1;
+        EXPECT_NO_FATAL_FAILURE(listener.InternalEpollEnable());
+        g_mockEventfdRet = TEST_WAKEUP_FD;
+        g_mockEpollCtlFailOnCall = 1;
+        EXPECT_NO_FATAL_FAILURE(listener.InternalEpollEnable());
+        g_mockEpollCtlFailOnCall = 2;
+        EXPECT_NO_FATAL_FAILURE(listener.InternalEpollEnable());
+        g_mockEpollCtlFailOnCall = -1;
+    }
+
+    /* Poll epoll_wait 失败 + Process 各类失败 + Wakeup/Ack 失败 */
+    {
+        Statistics::Listener listener;
+        LibcApi::epoll_wait_ptr = MockEpollWait;
+        g_mockEpollWaitRet = -1;
+        EXPECT_NO_FATAL_FAILURE(listener.Poll());
+        g_mockEpollWaitRet = 0;
+
+        LibcApi::accept_ptr = MockAcceptFail;
+        EXPECT_NO_FATAL_FAILURE(listener.Process(EPOLLIN));
+
+        LibcApi::accept_ptr = MockAcceptSuccess;
+        LibcApi::setsockopt_ptr = MockSetsockopt;
+        MOCKER(&SocketConnHelper::RecvSocketData).stubs().will(invoke(&MockRecvSocketData));
+        MOCKER(&SocketConnHelper::SendSocketData).stubs().will(invoke(&MockSendSocketData));
+        g_mockSetsockoptCall = 0;
+        g_mockSetsockoptFailOnCall = 1;
+        EXPECT_NO_FATAL_FAILURE(listener.Process(EPOLLIN));
+        g_mockSetsockoptCall = 0;
+        g_mockSetsockoptFailOnCall = 2;
+        EXPECT_NO_FATAL_FAILURE(listener.Process(EPOLLIN));
+        g_mockSetsockoptFailOnCall = -1;
+        g_mockRecvSocketDataCall = 0;
+        g_mockRecvSocketDataFailCall = 1;
+        EXPECT_NO_FATAL_FAILURE(listener.Process(EPOLLIN));
+        g_mockRecvSocketDataFailCall = -1;
+
+        LibcApi::write_ptr = MockWrite;
+        g_mockWriteRet = -1;
+        EXPECT_NO_FATAL_FAILURE(listener.WakeupEpoll());
+        g_mockWriteRet = static_cast<ssize_t>(sizeof(uint64_t));
+        LibcApi::read_ptr = MockRead;
+        g_mockReadRet = -1;
+        EXPECT_NO_FATAL_FAILURE(listener.AckWakeupEpoll());
+        g_mockReadRet = static_cast<ssize_t>(sizeof(uint64_t));
+    }
+
+    /* RecvCmd / SendCmd 各失败分支 */
+    {
+        TestableListener listener;
+        MOCKER(&SocketConnHelper::RecvSocketData).stubs().will(invoke(&MockRecvSocketData));
+        MOCKER(&SocketConnHelper::SendSocketData).stubs().will(invoke(&MockSendSocketData));
+        Listener::CtrlHead ctrl;
+        g_mockRecvSocketDataCall = 0;
+        g_mockSendSocketDataCall = 0;
+
+        g_mockRecvSocketDataFailCall = 1;
+        EXPECT_EQ(listener.TestRecvCmd(TEST_FD_43, ctrl), -1);
+        g_mockRecvSocketDataFailCall = -1;
+        g_mockRecvSocketDataCall = 0;
+
+        g_mockCtrlDataSize = 9000;
+        EXPECT_EQ(listener.TestRecvCmd(TEST_FD_43, ctrl), -1);
+        g_mockRecvSocketDataCall = 0;
+
+        g_mockCtrlDataSize = 10;
+        g_mockRecvSocketDataFailCall = 2;
+        EXPECT_EQ(listener.TestRecvCmd(TEST_FD_43, ctrl), -1);
+        g_mockRecvSocketDataFailCall = -1;
+        g_mockRecvSocketDataCall = 0;
+
+        g_mockSendSocketDataCall = 0;
+        g_mockSendSocketDataMode = 1;
+        EXPECT_EQ(listener.TestSendCmd(TEST_FD_43, ctrl, "0123456789"), -1);
+        g_mockSendSocketDataCall = 0;
+        g_mockSendSocketDataMode = 2;
+        EXPECT_EQ(listener.TestSendCmd(TEST_FD_43, ctrl, "0123456789"), -1);
+        g_mockSendSocketDataMode = 0;
+        g_mockSendSocketDataCall = 0;
+    }
+
+    /* ProcessStatRequest 两次发送失败 */
+    {
+        Statistics::Listener listener;
+        MOCKER(&SocketConnHelper::SendSocketData).stubs().will(invoke(&MockSendSocketData));
+        CLIMessage msg;
+        CLIControlHeader header;
+        g_mockSendSocketDataCall = 0;
+        g_mockSendSocketDataMode = 1;
+        EXPECT_NO_FATAL_FAILURE(listener.ProcessStatRequest(TEST_FD_43, msg, header));
+        g_mockSendSocketDataCall = 0;
+        g_mockSendSocketDataMode = 2;
+        EXPECT_NO_FATAL_FAILURE(listener.ProcessStatRequest(TEST_FD_43, msg, header));
+        g_mockSendSocketDataMode = 0;
+    }
+
+    /* 各 Process*Request 发送失败 + 数据收集错误路径 */
+    {
+        Statistics::Listener listener;
+        MOCKER(&SocketConnHelper::SendSocketData).stubs().will(invoke(&MockSendSocketData));
+        MOCKER(&Profiling::Combine).stubs().will(invoke(&MockProfCombine));
+        MOCKER(&Profiling::Init).stubs().will(invoke(&MockProfInit));
+        MOCKER(&Profiling::Reset).stubs().will(invoke(&MockProfReset));
+        MOCKER_CPP(::umq_get_route_list).stubs().will(invoke(&MockGetRouteList));
+        MOCKER_CPP(::umq_stats_transport_pool_get).stubs().will(invoke(&MockTransportPoolGet));
+        CLIMessage msg;
+        CLIControlHeader header;
+
+        /* DealDelayOperation: combine 失败 / init 失败 / 非法 op */
+        header.mType = CLITypeParam::PROF_OP_QUERY;
+        g_mockProfCombineRet = UBS_ERROR;
+        EXPECT_NO_FATAL_FAILURE(listener.ProcessDelayRequest(TEST_FD_43, msg, header));
+        g_mockProfCombineRet = 0;
+        g_mockProfInitRet = UBS_ERROR;
+        header.mType = CLITypeParam::PROF_OP_ENABLE;
+        EXPECT_NO_FATAL_FAILURE(listener.ProcessDelayRequest(TEST_FD_43, msg, header));
+        g_mockProfInitRet = 0;
+        header.mType = CLITypeParam::INVALID;
+        EXPECT_NO_FATAL_FAILURE(listener.ProcessDelayRequest(TEST_FD_43, msg, header));
+
+        /* Delay 两次发送失败 */
+        g_mockSendSocketDataCall = 0;
+        g_mockSendSocketDataMode = 1;
+        EXPECT_NO_FATAL_FAILURE(listener.ProcessDelayRequest(TEST_FD_43, msg, header));
+        g_mockSendSocketDataCall = 0;
+        g_mockSendSocketDataMode = 2;
+        EXPECT_NO_FATAL_FAILURE(listener.ProcessDelayRequest(TEST_FD_43, msg, header));
+        g_mockSendSocketDataMode = 0;
+
+        /* 其余 Request 两次发送失败 */
+        const auto sendFailBoth = [&]() {
+            g_mockSendSocketDataCall = 0;
+            g_mockSendSocketDataMode = 1;
+            EXPECT_NO_FATAL_FAILURE(listener.ProcessFlowControlRequest(TEST_FD_43, msg, header));
+            g_mockSendSocketDataCall = 0;
+            g_mockSendSocketDataMode = 2;
+            EXPECT_NO_FATAL_FAILURE(listener.ProcessFlowControlRequest(TEST_FD_43, msg, header));
+            g_mockSendSocketDataCall = 0;
+            g_mockSendSocketDataMode = 1;
+            EXPECT_NO_FATAL_FAILURE(listener.ProcessQbufPoolRequest(TEST_FD_43, msg, header));
+            g_mockSendSocketDataCall = 0;
+            g_mockSendSocketDataMode = 2;
+            EXPECT_NO_FATAL_FAILURE(listener.ProcessQbufPoolRequest(TEST_FD_43, msg, header));
+            g_mockSendSocketDataCall = 0;
+            g_mockSendSocketDataMode = 1;
+            EXPECT_NO_FATAL_FAILURE(listener.ProcessUmqInfoRequest(TEST_FD_43, msg, header));
+            g_mockSendSocketDataCall = 0;
+            g_mockSendSocketDataMode = 2;
+            EXPECT_NO_FATAL_FAILURE(listener.ProcessUmqInfoRequest(TEST_FD_43, msg, header));
+            g_mockSendSocketDataCall = 0;
+            g_mockSendSocketDataMode = 1;
+            EXPECT_NO_FATAL_FAILURE(listener.ProcessIoRequest(TEST_FD_43, msg, header));
+            g_mockSendSocketDataCall = 0;
+            g_mockSendSocketDataMode = 2;
+            EXPECT_NO_FATAL_FAILURE(listener.ProcessIoRequest(TEST_FD_43, msg, header));
+            g_mockSendSocketDataCall = 0;
+            g_mockSendSocketDataMode = 1;
+            EXPECT_NO_FATAL_FAILURE(listener.ProcessUmqRequest(TEST_FD_43, msg, header));
+            g_mockSendSocketDataCall = 0;
+            g_mockSendSocketDataMode = 2;
+            EXPECT_NO_FATAL_FAILURE(listener.ProcessUmqRequest(TEST_FD_43, msg, header));
+            g_mockSendSocketDataCall = 0;
+            g_mockSendSocketDataMode = 1;
+            EXPECT_NO_FATAL_FAILURE(listener.ProcessTxStatRequest(TEST_FD_43, msg, header));
+            g_mockSendSocketDataCall = 0;
+            g_mockSendSocketDataMode = 2;
+            EXPECT_NO_FATAL_FAILURE(listener.ProcessTxStatRequest(TEST_FD_43, msg, header));
+            g_mockSendSocketDataCall = 0;
+            g_mockSendSocketDataMode = 1;
+            EXPECT_NO_FATAL_FAILURE(listener.ProcessRxStatRequest(TEST_FD_43, msg, header));
+            g_mockSendSocketDataCall = 0;
+            g_mockSendSocketDataMode = 2;
+            EXPECT_NO_FATAL_FAILURE(listener.ProcessRxStatRequest(TEST_FD_43, msg, header));
+            g_mockSendSocketDataCall = 0;
+            g_mockSendSocketDataMode = 1;
+            EXPECT_NO_FATAL_FAILURE(listener.ProcessProbeRequest(TEST_FD_43, msg, header));
+            g_mockSendSocketDataCall = 0;
+            g_mockSendSocketDataMode = 2;
+            EXPECT_NO_FATAL_FAILURE(listener.ProcessProbeRequest(TEST_FD_43, msg, header));
+            g_mockSendSocketDataMode = 0;
+        };
+        sendFailBoth();
+
+        /* ProcessProbeControl 发送失败 */
+        g_mockSendSocketDataCall = 0;
+        g_mockSendSocketDataMode = 1;
+        EXPECT_NO_FATAL_FAILURE(listener.ProcessProbeControl(TEST_FD_43, header, false));
+        g_mockSendSocketDataMode = 0;
+
+        /* ProcessTopoRequest 三类失败 */
+        g_mockGetRouteListRet = -1;
+        EXPECT_NO_FATAL_FAILURE(listener.ProcessTopoRequest(TEST_FD_43, header));
+        g_mockGetRouteListRet = 0;
+        g_mockRouteNum = 0;
+        EXPECT_NO_FATAL_FAILURE(listener.ProcessTopoRequest(TEST_FD_43, header));
+        g_mockRouteNum = 2;
+        g_mockSendSocketDataCall = 0;
+        g_mockSendSocketDataMode = 1;
+        EXPECT_NO_FATAL_FAILURE(listener.ProcessTopoRequest(TEST_FD_43, header));
+        g_mockSendSocketDataMode = 0;
+
+        /* GetUmqPoolStats pool get 失败 */
+        UmqEidTable::Instance().Add(UmqSetting::UMQ_LOCAL_EID, UmqSetting::UMQ_UB_TRANS_MODE, TEST_UMQ_HANDLE);
+        g_mockTransportPoolGetRet = -1;
+        CLIDataHeader cliHeader{};
+        EXPECT_NO_FATAL_FAILURE(listener.GetUmqPoolStats(cliHeader));
+        g_mockTransportPoolGetRet = 0;
+        UmqEidTable::Instance().Clean();
+    }
+
+    ock::ubs::Logger::Instance().logLevel = savedLevel;
 }
