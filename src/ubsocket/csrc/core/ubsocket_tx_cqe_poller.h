@@ -269,6 +269,28 @@ private:
     std::condition_variable retire_cv_;
     std::thread reaper_thread_;
     std::atomic<bool> reaper_stop_{false};
+    /* Serializes Start()/Stop(). started_ alone cannot: Stop() flips it at
+     * entry and then tears down for milliseconds (reaper join), during which
+     * a concurrent Start() from SocketBase::Create sees started_==false and
+     * rebuilds the poller — including `reaper_thread_ = std::thread(...)`
+     * over a still-joinable thread → std::terminate (issue #30, core 1). */
+    std::mutex lifecycle_mutex_;
+    /* Latched by the first Stop(). Stop() only runs at process teardown
+     * (ubsocket_uninit / dtor), so once set, Start() must refuse forever:
+     * a poller half-rebuilt behind the exit path dangles timer/wake fds on
+     * a runner that is being dismantled. */
+    std::atomic<bool> shutdown_{false};
+    /* Serializes every TX-side touch of the shared transport pool between
+     * the unified-loop sweeps (TxSweepOnce / SweepOrphanPools — the runner
+     * event can be picked up by any dispatcher, nothing stops two entering
+     * at once) and the reaper's per-socket drain/destroy (RetireStep /
+     * ~UmqSocket -> umq_destroy). umq's TX poll round-robins shared
+     * jetty-pool state that destroy tears down (issue #30 runtime cores:
+     * SIGSEGV inside umq_ub_poll_tx on the shared umqh_tp). Sweeps
+     * try-lock and skip a round on contention (the 100us timer retries);
+     * the reaper locks per retired entry, never for the whole batch, so
+     * active-TX drains are not starved during mass teardown. */
+    std::mutex tx_pool_touch_mutex_;
 
     /// @brief Reaper thread body: wait for retired sockets, then run paced
     ///        RetireSweep rounds until the list is empty or stop is requested.

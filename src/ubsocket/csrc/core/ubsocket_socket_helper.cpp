@@ -509,12 +509,17 @@ ssize_t SocketConnHelper::SendSocketData(int fd, const void *buf, size_t size, u
                 return sent;
             }
         } else {
-            if (errno == EINTR) {
+            /* Snapshot before anything (the log gate included) can clobber
+             * errno — issue #30 client logs showed "ret:-1, errno:0/EROFS"
+             * where the true cause was ECONNREFUSED/EPIPE. */
+            const int send_errno = errno;
+            if (send_errno == EINTR) {
                 continue;
             }
 
-            UBS_VLOG_ERR("send() failed, ret: %zd, errno: %d, errmsg: %s, sent: %zd\n", sent, errno,
-                         Func::Error2Str(errno), sent);
+            UBS_VLOG_ERR("send() failed, ret: %zd, errno: %d, errmsg: %s, sent: %zd\n", sent, send_errno,
+                         Func::Error2Str(send_errno), sent);
+            errno = send_errno;
             return sent;
         }
     }

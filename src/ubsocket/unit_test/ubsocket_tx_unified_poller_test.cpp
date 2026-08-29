@@ -80,6 +80,7 @@ protected:
         }
         // Reset transient state for next test
         poller.stopped_.store(true, std::memory_order_relaxed);
+        poller.shutdown_.store(false, std::memory_order_relaxed); /* issue#30 lifecycle latch — leaky singleton needs manual reset */
         poller.wake_fd_ = -1;
         poller.sleeping_.store(false, std::memory_order_relaxed);
         poller.any_inflight_.store(false, std::memory_order_relaxed);
@@ -1956,4 +1957,91 @@ TEST_F(TxUnifiedPollerTest, TxSweepOnce_QuickPoll_Progress)
     poller.TxSweepOnce(true, true); // sweep_orphan=true, quick_poll=true
     GlobalMockObject::verify();
     poller.any_inflight_.store(false, std::memory_order_relaxed);
+}
+
+
+// ==================== issue #30 fixes: lifecycle / guards / pool gate ====================
+
+/* 根因①·闩锁语义：Stop() 在 CAS 之前就落 shutdown_ 闩（哪怕这次 Stop 因为
+ * started_==false 而空转），此后 Start() 必须永久拒绝且不产生任何副作用
+ * （不建 fd、不碰 runner——拒绝发生在函数第一步）。 */
+TEST_F(TxUnifiedPollerTest, Lifecycle_StopLatchesShutdown_StartRefusedForever)
+{
+    auto &poller = TxCqePoller::Instance();
+    ASSERT_FALSE(poller.shutdown_.load());
+    poller.Stop(); /* started_==false: CAS 失败早退——但闩必须已落下 */
+    EXPECT_TRUE(poller.shutdown_.load());
+    EXPECT_EQ(poller.Start(), -1);
+    EXPECT_EQ(poller.Start(), -1); /* 永久性：再来一次仍拒绝 */
+    EXPECT_FALSE(poller.started_.load());
+    poller.shutdown_.store(false, std::memory_order_relaxed); /* 归还干净的单例 */
+}
+
+/* 根因①·join 保险带：StartReaper 赋值前先收割已结束的旧线程。旧线程
+ * finished-but-joinable 是修复前 std_thread.h:184 terminate 的现场——本用例
+ * 在修复前直接把测试进程打死，修复后应平安走完两轮 start。 */
+TEST_F(TxUnifiedPollerTest, Lifecycle_StartReaperJoinBelt_SurvivesFinishedPredecessor)
+{
+    auto &poller = TxCqePoller::Instance();
+    /* 注意：StartReaper 自己会把 reaper_stop_ 复位成 false（本用例第一版在
+     * Start 之前预置 stop=true，被这行复位坑成了永久 park + join 死等 →
+     * UT 超时。教训入注释。）正确的确定性构造：先让第一任 park，再叫停。 */
+    {
+        std::lock_guard<std::mutex> lk(poller.retire_mutex_);
+        poller.retired_.clear(); /* 保证 (stop && empty) 退出条件可达 */
+    }
+    poller.StartReaper();          /* 第一任：park 在 retire_cv_ 上 */
+    poller.reaper_stop_.store(true, std::memory_order_release);
+    poller.retire_cv_.notify_all();   /* 第一任醒来 → (stop && empty) → 返回 */
+    poller.StartReaper();          /* 第二任：保险带 join 已/将结束的前任再赋值——
+                                    * 修复前此行对 joinable 前任 move-assign 直接 terminate */
+    EXPECT_TRUE(poller.reaper_thread_.joinable());
+    poller.StopReaper();           /* 正常收尾（对第二任设 stop+notify+join） */
+    EXPECT_FALSE(poller.reaper_thread_.joinable());
+    poller.reaper_stop_.store(false, std::memory_order_relaxed);
+}
+
+/* 根因③·投递空守卫：socket 外壳被引用计数保活、但 DataPlane 槽位已拆时，
+ * NewRx/TxEpollIn 必须静默丢弃而不是解引用 nullptr（修复前 = core 6/7 的
+ * fetch_add(this=0x8) SIGSEGV，本用例在修复前直接段错误）。 */
+TEST_F(TxUnifiedPollerTest, EpollIn_NoDataPlane_DropsInsteadOfCrash)
+{
+    UmqSocketPtr umqSock = MakeRef<UmqSocket>(TEST_FD); /* 未建 DataPlane 条目 */
+    ASSERT_EQ(umqSock->GetRxOps(), nullptr);
+    ASSERT_EQ(umqSock->GetTxOps(), nullptr);
+    umqSock->NewRxEpollIn(); /* 存活即通过 */
+    umqSock->NewTxEpollIn();
+}
+
+/* 根因②·池门：TxSweepOnce 对 tx_pool_touch_mutex_ 是 try-lock——被占时跳过
+ * 本轮且不触碰任何状态（用 active 标志作判据：竞争轮不清、空闲轮清）。 */
+TEST_F(TxUnifiedPollerTest, TxSweepOnce_PoolLockContended_SkipsRoundUntouched)
+{
+    auto &poller = TxCqePoller::Instance();
+    UmqSocketPtr umqSock = MakeRef<UmqSocket>(TEST_FD);
+    SocketPtr sock = RefConvert<UmqSocket, Socket>(umqSock);
+    AddSocketToPoller(sock); /* 无在途工作：正常一轮 sweep 会把它按 idle 清出 active */
+    ASSERT_TRUE(sock->tx_poller_active_.load());
+    {
+        /* 持锁方放在独立线程：同线程对 std::mutex try_lock 属 UB（glibc 恰好
+         * 返回 EBUSY，但不赌实现）。 */
+        std::atomic<bool> locked{false}, release{false};
+        std::thread holder([&] {
+            std::lock_guard<std::mutex> hold(poller.tx_pool_touch_mutex_);
+            locked.store(true, std::memory_order_release);
+            while (!release.load(std::memory_order_acquire)) {
+                usleep(100);
+            }
+        });
+        while (!locked.load(std::memory_order_acquire)) {
+            usleep(100);
+        }
+        EXPECT_FALSE(poller.TxSweepOnce(false));
+        EXPECT_TRUE(sock->tx_poller_active_.load()) << "竞争轮不得触碰 active 状态";
+        release.store(true, std::memory_order_release);
+        holder.join();
+    }
+    poller.TxSweepOnce(false); /* 无竞争：本轮应把 idle socket 清出 */
+    EXPECT_FALSE(sock->tx_poller_active_.load());
+    poller.DelSocket(sock);
 }

@@ -23,12 +23,26 @@
 #include "ubsocket_defines.h"
 #include "ubsocket_errno.h"
 #include "ubsocket_logger.h"
+#include <atomic>
 #include "ubsocket_setting_validator.h"
 
 namespace ock {
 namespace ubs {
 class GlobalSetting {
 public:
+    /* 进程退出标志：ubsocket_uninit() 置位一次。拆链路径据此跳过退出期
+     * 无法推进的 drain 等待——umq 侧的 poll 入口在退出期被 g_ubsocket_exiting
+     * 拦截、恒返回 0（umq_pro_ub.c），此时等 tx_outstanding 归零只会把每条
+     * 链的超时全额烧完（fork#28：StopReaper 卡住的根因）。 */
+    static void MarkExiting() noexcept
+    {
+        UBS_EXITING.store(true, std::memory_order_release);
+    }
+    static bool IsExiting() noexcept
+    {
+        return UBS_EXITING.load(std::memory_order_acquire);
+    }
+
     static bool AsyncAcceptorEnabled() noexcept;
     static bool AsyncConnectorEnabled() noexcept;
     static bool AsyncEpollEnabled() noexcept;
@@ -182,6 +196,9 @@ public:
 
     // 故障 port 口冷却时间
     static uint32_t UBS_PORT_COOLDOWN_SEC;
+
+    // 进程退出标志（见 MarkExiting/IsExiting）
+    static std::atomic<bool> UBS_EXITING;
 };
 
 ALWAYS_INLINE bool GlobalSetting::GetEnv(const std::string &name, int64_t &out) noexcept
