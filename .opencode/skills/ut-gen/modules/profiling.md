@@ -16,7 +16,7 @@
 
 | 测试文件 | target | 被测代码 | 构建形态 |
 |---------|--------|---------|---------|
-| `ubsocket_profiling_test.cpp` | `profiling_test` | `ubsocket_prof.cpp` / impl 系列 | 轻量(gtest+mockcpp, 8 个实现 `.cpp` + `ubsocket_global_setting.cpp` 直编) |
+| `ubsocket_profiling_test.cpp` | `profiling_test` | `ubsocket_prof.cpp`(fast/ext 双模式分派 + 全 error 路径)/ impl 系列 | 轻量(gtest+mockcpp, 8 个实现 `.cpp` + `ubsocket_global_setting.cpp` 直编) |
 | `ubsocket_prof_tracer_ext_test.cpp` | `ubsocket_prof_tracer_ext_test` | `impl/ubsocket_prof_tracer_ext` 系列 | 轻量 |
 | `stat_exporter_test.cpp` | `ubsocket_stat_exporter_test` | `stat_exporter.{h,cpp}` | 重(链 `ubsocket_static`) |
 | `statistics_test.cpp` | `ubsocket_statistics_test` | `statistics.{h,cpp}`、`statistics_statsmgr.h`、`ubsocket_print_stats_mgr.h` | 重(链 `ubsocket_static`, `-fno-access-control`) |
@@ -31,6 +31,7 @@
 - **`statistics.h` 剩余缺口: `GlobalStatsMgr` 类(构造即起线程,退出析构必崩)不可测**,见陷阱 9
 - `ubsocket_print_stats_mgr.h` 已覆盖(行 97%+ / 分支 ~70%,含异常分支: rename/chmod 失败、fd 失效落盘、事件循环 ProcessStats/周期导出触发)
 - **`trace/ubsocket_trace.{h,cpp}` 已全量覆盖**: `.cpp`(TracePrintThread 全分支)与内联 `SplitTrace` 类(Add/Update/TrySwap/Flush/Drain 全部方法及其 empty/full/dropped/not-found 分支)均由 `ubsocket_trace_test` 覆盖,详见陷阱 18-24。注意 `ubsocket_trace.h` 分支% 会因插桩口径变化出现"下降"假象(方法从不在调用到全被调用,新增分支含 ~1/4 不可达噪音)——看增量用行% + 逻辑分支数,别只看百分比(见数据源 §4 注2)
+- **`ubsocket_prof.cpp` 已全量覆盖(2026-08-29 实测)**: `ubsocket_profiling_test`(target `profiling_test`,16 case / 32ms)覆盖 `ubsocket_prof_init/uninit/record/combind/reset` 五个 C API 的 **fast/ext 双模式分派**与全部 error 路径(option null / tracepoint_count=0 / enable_dump+null path / tracepoint_count 过大 / 成功路径 `ubsocket_prof_enabled=1`),行已满、分支剩余为 UBS_VLOG `('0','3')` 日志噪音 + `std::string` 构造异常边(不可覆盖,见陷阱 27/29-31;数字见数据源 §5)。顺带提升 `impl/ubsocket_prof_tracepoint_combiner_ext.cpp` 与 `impl/ubsocket_prof_tracer.cpp` 行覆盖。`ubsocket_prof.h` 本身无可执行缺口: 枚举/结构/声明不计覆盖,`ubsocket_get_timeNs()` 3 行由 data_tx/rx 测试置 `ubsocket_prof_enabled=1` 触发宏覆盖,`ubsocket_get_timeNs_compile()` 测试构建下展开为 0(陷阱 18)
 - 剩余主要未覆盖文件: `probe/probe_manager.h`、`impl/` 部分实现
 - 模块目标与全仓一致: 行 ≥80% / 分支 ≥50%(ADR-0003),无豁免
 - **数字唯一权威**: 任何百分比/行数只写 `doc/ubsocket/UBSOCKET-COVERAGE-ANALYSIS.ch.md`,本文件不写数字
@@ -65,6 +66,9 @@
 26. **mockcpp 无法 mock `malloc`(实测严重 — 无限递归 SIGSEGV)**: mockcpp 用 `JmpOnlyApiHook` **改写目标函数前几条指令**(`changeCode(m_api, ...)` 直接把函数体首个字节替换为跳转)。因此想"先 `dlsym(RTLD_NEXT, "malloc")` 拿真身、mock 内对其他 size 透传"的做法**必然递归崩溃**——mock 装的 `::malloc` 与 `dlsym` 返回的 `malloc` 是同一地址,`MockMalloc` 调 `g_realMalloc` 又跳回 `MockMalloc` → 栈溢出。**结论**: `CLIMessage::AllocateIfNeed` 的 malloc 失败分支(`if (!msg.AllocateIfNeed(totalSize))` 的失败返回路径,statistics.h 各 `Process*Request` 的 `Failed to alloc response memory`)**不可通过 mock 覆盖**,与其配套的 `UBS_VLOG_ERR` 行同理。这些分支计入 BRF 且长期不可达,属噪声(statistics_test 实测)。若要覆盖必须改源码(注入失败点),UT 侧无解
 27. **`statistics.h` `UBS_VLOG_*` 宏行的 `('0','3')` 分支是日志内部噪音(实测不可覆盖)**: lcov 报告里各 `UBS_VLOG_ERR/WARN/DEBUG` 行常见一个永远 take=0 的 `('0','3')` 分支——既不是"使能/禁用"侧(两侧都可通过默认 logLevel + `LEVEL_COUNT` 覆盖),也不是 `Logger::Log` 的 `mLogFunc != nullptr` 侧(实测设 `SetExternalLogFunction` 无效),而是 `Logv` 内 `vsnprintf len<0` 之类的不可达边。**别为它加测试**——收益为零,只增加用例噪音。lcorc 的 `excl_br_line = UBS_VLOG_|...` 在本仓 lcov 2.5 下对这些行未生效(`('0','3')` 仍计入 BRF)
 28. **错误路径日志"禁用"分支可用单用例批量覆盖**: 把多个错误场景(mock 各 `LibcApi::xxx_ptr` 失败、`RecvCmd/SendCmd` 失败、各 `Process*Request` 发送失败)收敛进一个 `logLevel=LEVEL_COUNT` 的 `TEST_F`,一次 `make coverage` 即可给 ~20 个 `UBS_VLOG_*` 行的"禁用"分支 +N。注意各 mock 调用计数(`g_mockRecvSocketDataCall`/`g_mockSendSocketDataCall`/`g_mockSetsockoptCall`)是**跨场景累计**的,每个场景前必须归零,否则 `FailOnCall` 语义错乱(statistics_test `ErrorPaths_LogDisabled_NoCrash` 实测)
+29. **全局 static 模式 latch(`ubsocket_prof_mode_ext`)+ `GlobalSetting` 驱动**(实测,ubsocket_profiling_test): `ubsocket_prof_*` 五函数都按 `ubsocket_prof_mode_ext`(ubsocket_prof.cpp 文件内 static,无 getter)分派到 `Tracer`(fast)或 `TracerExt`(ext)。latch 由**每次** `ubsocket_prof_init` 重读 `GlobalSetting::UBS_PROF_MODE`。**测 ext 分支的 record/combind/reset 前,必须先用 `UBS_PROF_MODE="ext"` 调过 init 把 latch 置 1**,否则 latch 停留在上次 fast,断言落在 fast 实现上(mock `::sched_getcpu` 成死代码,假阳性)。`SetUp` 显式复位 `UBS_PROF_MODE = "fast"` + `TearDown` 调 `ubsocket_prof_uninit()`(latch 归 0),防跨用例污染
+30. **ext 模式依赖裸 `::sched_getcpu`**(实测): `ubsocket_prof_tracer_ext.h:75` `RecordExt` 内直接调 `sched_getcpu()` 按 CPU 聚合百分位,**不经 `LibcApi`**。测 ext 模式 record/combind 时 `MOCKER_CPP(::sched_getcpu).stubs().will(invoke(&MockSchedGetCpu))`(static 函数 `int()` 签名精确匹配,返回 `g_mockCpuId`);不 mock 也能跑(glibc 返回真实 cpu 号)但行为不确定,规范应显式 mock 消除假阳性
+31. **`ubsocket_prof_combind` 返回 malloc 的 `out_buf` + `ubsocket_prof_enabled` 语义**(实测): combind 成功时 `*out_buf` 由内部 malloc,测试后必须 `free(outBuf)`。`ubsocket_prof_enabled` 在 fast/ext 两种 init 成功路径都置 1——**区分模式靠 `ubsocket_prof_init` 返回值,不能靠该 flag**;init 失败路径 flag 保持 0(可 `EXPECT_EQ(ubsocket_prof_enabled, 0)` 验证失败路径)
 
 ## 打点设计参考
 
