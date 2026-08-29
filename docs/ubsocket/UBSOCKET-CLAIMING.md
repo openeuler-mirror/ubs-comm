@@ -70,7 +70,7 @@ cd src/ubsocket/build && make coverage
 | umq_transport_pool.cpp | wangshun-1999 | done | umq_transport_pool_test | P2 | 39 用例;行 97.4%/分支 69.3%;ctest 46/46 全绿;边界清单 5 条全过(审查修复 mock 漏挂载);死代码豁免 3 处登记;陷阱已回流 umq.md #15;已提交 85786f21 |
 | umq_backend.cpp | wangshun-1999 | done | umq_backend_test | P3 | 61 用例;行 97.4%/分支 74.3%/函数 100%;ctest 47/47 全绿;边界清单 7 条全过;code-review 修复(删冗余 1、补 BONDING_ROUTE、断言增强、挂载 helper 提取,未覆盖分支尽数为豁免);死代码豁免 4 处登记 umq.md;已提交 00298325;2026-08-28 流转 done |
 | umq_socket.cpp | | unclaimed | | P1 | 650 行,起点行 22.2%/分支 11.1%(umq_socket_connector_test、data_tx_ops_test 等顺带);依赖最重(socket 状态机/全局 ArraySet),先读研究文档 §4.5 |
-| umq_socket_connector.cpp | | unclaimed | | | |
+| umq_socket_connector.cpp | yankai | done | umq_socket_connector_test | P2 | 74 用例;行 92.0%/分支 66.3%/函数 94.4%;全量 ctest 59/59 全绿;code-review 修复(删死代码 2、memcpy_s、类静态方法统一 MOCKER、TFO 限制注释);2026-08-29 流转 done |
 | umq_share_jfr_epoll_runner_ops.cpp | wuxinyue | review | umq_share_jfr_epoll_runner_ops_test | | 58 用例;官方过滤口径行 98.7%(379/384)/分支 71.1%(297/418)/函数 100%(9/9);可达业务行全覆盖,仅剩 4 行 `nothrow` OOM 防御分支和 1 行前置 `continue` 后的冗余死分支;全量 ctest 47/47 全绿 |
 | umq_socket_acceptor.cpp | yankai_ | done | umq_socket_acceptor_test | | 73 用例;行 100%/函数 100%/分支 75.4%;ctest 60/60 全绿;单用例均 ≤100ms;边界清单全过;发现缺陷 1 处(DoUbAccept 中 GenerateSocketCommOps 失败被静默吞掉,UT 已记录实际行为,见提测说明);2026-08-29 流转 done |
 | umq_tp_tx_epoll_runner_ops.cpp | wuxinyue | done | umq_tp_tx_epoll_runner_ops_test | | 27 用例;行 99.3%(147/148)/分支 61.5%;仅剩 D0 deleting-destructor(需多态 delete,非业务遗漏);ctest 39/39 全绿 |

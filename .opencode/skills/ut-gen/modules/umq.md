@@ -263,6 +263,11 @@
     - **类静态方法用 `MOCKER` 不用 `MOCKER_CPP`**(见 SKILL.md §5 三选表): `SocketConnHelper::GetCurrentProcessSocketId/GetSocketIdsViaNumaSysfs` 是 static,挂载统一收进 `MountSocketIdMocks()` helper;`returnValue` 直挂静态方法返回值,计数或动态值用 `invoke`(同 `umq_create` 规则)
     - **code-review 修复模式**: 同值 `.will(returnValue(0)).then(returnValue(0))` 链是冗余;断言增强用 `errno=EINVAL` + `EXPECT_EQ(errno, EINVAL)`;删除与已有用例同打同一行的冗余用例(如 `CreateShareMainUmq_Bonding_EmptyRouteList` 与 `GetRouteListFail` 同打 `:385`);死 mock 函数删除见 SKILL.md 陷阱 #13
 
+17. **`umq_socket_connector_test` 实战陷阱**(2026-08-29):
+    - **TFO fallback 的 `dup3` 是真实 syscall,不可 mock**: `ConnectViaTfo` 末尾 `dup3(new_fd, fd, O_CLOEXEC)` 无法用 LibcApi 函数指针 mock;测试用 fake fd(200→42)必然 EBADF 失败 → "dup3 成功"的完整成功 fallback 分支不可达。`PrepareConnect_HandshakeOpt_SetsockoptFailEnoprotoopt/Eopnotsupp_FallbackTfo` 因此只断言 `UBS_HAND_SHAKE_MODE` 切到 TFO,不断言返回值
+    - **kDEGRADE 触发条件**: 需两端均不可重试且带降级标记。`g_recvPeerRet` 设 `UBS_UMQ_BIND | UBS_DEGRADABLE_MASK`(不是 `UBS_OK | UBS_DEGRADABLE_MASK`——后者被 `IsOk()` 判为成功),再配合 `ack_ret` 非 OK/非可重试才能落 kDEGRADE(降级共识合成见 `UmqConnectorOps::ClientDegradableVerdict`)
+    - **code-review 修复模式**: 删除空函数死代码(`SaveAndResetLibcApiPtrs/RestoreLibcApiPtrs`);mock 辅助函数定长拷贝用 `memcpy_s`(需 `#include <securec.h>`);类静态方法统一用 `MOCKER`(同 §16)
+
 ### umq_backend.cpp 死代码豁免(4 处)
 
 1. `:263-264` AddUbDev 的 sprintf 截断检查 — `dev_info` 由 `strncpy(..., DEV_NAME_STR_LEN_MAX - 1)` 产生 ≤63 字符,sprintf 返回值恒 <64,`ret < 0 || ret >= UMQ_DEV_NAME_SIZE` 不可达

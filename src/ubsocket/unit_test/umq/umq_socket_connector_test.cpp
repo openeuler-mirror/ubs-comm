@@ -4,6 +4,7 @@
  */
 
 #include "umq_socket_connector.h"
+#include "umq_conn_helper.h"
 #include "umq_eid_table.h"
 #include "umq_errno_converter.h"
 #include "umq_setting.h"
@@ -11,13 +12,16 @@
 
 #include <netinet/in.h>
 #include <netinet/tcp.h>
+#include <securec.h>
 
 #include <gtest/gtest.h>
 #include <mockcpp/mockcpp.hpp>
 
 #include "common/ubsocket_common_includes.h"
 #include "common/ubsocket_lock.h"
+#include "common/ubsocket_port_cooldown.h"
 #include "common/ubsocket_scope_exit.h"
+#include "common/ubsocket_version.h"
 #include "core/ubsocket_core_types.h"
 #include "core/ubsocket_socket.h"
 #include "core/ubsocket_socket_helper.h"
@@ -141,6 +145,16 @@ static int MockGetsockoptFail(int fd, int level, int optname, void *optval, sock
     return -1;
 }
 
+// TFO 模式下 IsUbsConnection 读取 TCP_INFO 的 tcpi_options，需设置 TCPI_OPT_SYN_DATA
+static int MockGetsockoptTfoSynData(int fd, int level, int optname, void *optval, socklen_t *optlen)
+{
+    if (optname == TCP_INFO && optval != nullptr) {
+        auto *info = static_cast<tcp_info *>(optval);
+        info->tcpi_options = TCPI_OPT_SYN_DATA;
+    }
+    return 0;
+}
+
 static int MockSocketSuccess(int domain, int type, int protocol)
 {
     return 200;
@@ -232,10 +246,6 @@ void ResetCallCounts()
     g_mockFcntlCallCount = 0;
 }
 
-void SaveAndResetLibcApiPtrs() {}
-
-void RestoreLibcApiPtrs() {}
-
 void SetLibcApiPtrsToNull()
 {
     LibcApi::setsockopt_ptr = nullptr;
@@ -247,6 +257,182 @@ void SetLibcApiPtrsToNull()
     LibcApi::sendto_ptr = nullptr;
     LibcApi::send_ptr = nullptr;
     LibcApi::recv_ptr = nullptr;
+}
+
+// ==================== 扩展测试的 mock 控制变量与 fake ====================
+static const umq_eid_t g_connEid = {};  // 零初始化 eid
+
+static ock::ubs::Result g_createLocalUmqRet = UBS_OK;
+static ock::ubs::Result g_generateCommOpsRet = UBS_OK;
+static uint32_t g_bindInfoGetRet = 0;
+static int g_bindRet = 0;
+static ock::ubs::Result g_prefillRxRet = UBS_OK;
+static ock::ubs::Result g_registerJfrRet = UBS_OK;
+static ock::ubs::Result g_checkDevAddRet = UBS_OK;
+static bool g_isPortInCooldown = false;
+static ock::ubs::Result g_recvPeerRet = UBS_OK;
+static uint32_t g_recvCpMsgBindSize = 0;
+static uint32_t g_recvVersionRaw = 0;  // 0 => 默认 UBS_PROTOCOL_VERSION
+static int32_t g_recvRspRetCode = 0;
+static uint32_t g_recvRspSocketIdCount = 0;
+static int32_t g_recvRspAffSockId = 0;
+static ub_trans_mode g_recvRspPeerTransMode = RM_TP;
+static uint8_t g_recvRspReserved0 = 0;
+
+static ock::ubs::Result MockCreateLocalUmqForState(const umq_eid_t *conn_eid, umq_used_ports_t &used_ports,
+                                                   umq_topo_type_t &topo_type)
+{
+    return g_createLocalUmqRet;
+}
+
+static ock::ubs::Result MockGenerateSocketCommOpsForState(const SocketPtr &sock)
+{
+    return g_generateCommOpsRet;
+}
+
+static uint32_t MockBindInfoGetForState(uint64_t umqh, uint8_t *bind_info, uint32_t bind_info_size)
+{
+    errno = 0;
+    return g_bindInfoGetRet;
+}
+
+static int MockBindForState(uint64_t umqh, uint8_t *bind_info, uint32_t bind_info_size)
+{
+    errno = 0;
+    return g_bindRet;
+}
+
+static ock::ubs::Result MockPrefillRxForState(uint64_t umq_handle)
+{
+    return g_prefillRxRet;
+}
+
+static ock::ubs::Result MockRegisterSharedJfrForReadForState(uint64_t main_umq_handle)
+{
+    return g_registerJfrRet;
+}
+
+static ock::ubs::Result MockCheckDevAddForState(const umq_eid_t &conn_eid)
+{
+    return g_checkDevAddRet;
+}
+
+static bool MockIsPortInCooldownForState(const umq_port_id_t &port)
+{
+    return g_isPortInCooldown;
+}
+
+static ssize_t MockSendSocketDataSize(int fd, const void *buf, size_t size, uint32_t timeout_ms)
+{
+    return static_cast<ssize_t>(size);
+}
+
+static ssize_t MockSendSocketDataFail(int fd, const void *buf, size_t size, uint32_t timeout_ms)
+{
+    return -1;
+}
+
+static ock::ubs::Result MockSendLengthPrefixedOk(int fd, const void *body, uint32_t obj_size, uint32_t timeout_ms)
+{
+    return UBS_OK;
+}
+
+static ock::ubs::Result MockRecvLengthPrefixedCpMsg(int fd, void *body, uint32_t obj_size, uint32_t timeout_ms)
+{
+    auto *cp_msg = static_cast<CpMsg *>(body);
+    cp_msg->queue_bind_info_size = g_recvCpMsgBindSize;
+    return UBS_OK;
+}
+
+static ssize_t MockRecvSocketDataPeer(int fd, const void *buf, size_t size, uint32_t timeout_ms)
+{
+    memcpy_s(const_cast<void *>(buf), size, &g_recvPeerRet, sizeof(g_recvPeerRet));
+    return static_cast<ssize_t>(size);
+}
+
+static ssize_t MockRecvSocketDataVersion(int fd, const void *buf, size_t size, uint32_t timeout_ms)
+{
+    const uint32_t version = g_recvVersionRaw != 0 ? g_recvVersionRaw : UBS_PROTOCOL_VERSION.GetWhole();
+    memcpy_s(const_cast<void *>(buf), size, &version, sizeof(version));
+    return static_cast<ssize_t>(size);
+}
+
+static ock::ubs::Result MockRecvLengthPrefixedRsp(int fd, void *body, uint32_t obj_size, uint32_t timeout_ms)
+{
+    auto *rsp = static_cast<NegotiateRsp *>(body);
+    rsp->ret_code = g_recvRspRetCode;
+    rsp->aff_sock_id = g_recvRspAffSockId;
+    rsp->peer_trans_mode = g_recvRspPeerTransMode;
+    rsp->reserved[0] = g_recvRspReserved0;
+    rsp->socket_id_count = g_recvRspSocketIdCount;
+    for (uint32_t i = 0; i < g_recvRspSocketIdCount && i < NEGOTIATE_SOCKET_ID_MAX_NUM; ++i) {
+        rsp->socket_ids[i] = i + 1;
+    }
+    return UBS_OK;
+}
+
+static int g_bindSeqCallCount = 0;
+static int g_sendLenPrefixedSeqCallCount = 0;
+
+void ResetExtMockState()
+{
+    g_createLocalUmqRet = UBS_OK;
+    g_generateCommOpsRet = UBS_OK;
+    g_bindInfoGetRet = 0;
+    g_bindRet = 0;
+    g_prefillRxRet = UBS_OK;
+    g_registerJfrRet = UBS_OK;
+    g_checkDevAddRet = UBS_OK;
+    g_isPortInCooldown = false;
+    g_recvPeerRet = UBS_OK;
+    g_recvCpMsgBindSize = 0;
+    g_recvVersionRaw = 0;
+    g_recvRspRetCode = 0;
+    g_recvRspSocketIdCount = 0;
+    g_recvRspAffSockId = 0;
+    g_recvRspPeerTransMode = RM_TP;
+    g_recvRspReserved0 = 0;
+    g_bindSeqCallCount = 0;
+    g_sendLenPrefixedSeqCallCount = 0;
+}
+
+// 安装 DoUbConnect 成功路径所需的公共下游 mock（含 EidTable 预置）。
+// SendLengthPrefixed / RecvLengthPrefixed 因不同场景需要不同 fake，由各用例自行安装。
+void InstallDoUbConnectSuccessMocks(UmqSocketPtr &umq_socket)
+{
+    g_bindInfoGetRet = UMQ_BIND_INFO_SIZE_MAX;
+    MOCKER_CPP(&UmqSocket::CreateLocalUmq).stubs().will(invoke(&MockCreateLocalUmqForState));
+    MOCKER_CPP(&SocketBase::GenerateSocketCommOps).stubs().will(invoke(&MockGenerateSocketCommOpsForState));
+    MOCKER_CPP(::umq_bind_info_get).stubs().will(invoke(&MockBindInfoGetForState));
+    MOCKER_CPP(::umq_bind).stubs().will(invoke(&MockBindForState));
+    MOCKER_CPP(::umq_state_get).stubs().will(returnValue(QUEUE_STATE_READY));
+    umq_socket->SetTransMode(UmqSetting::UMQ_UB_TRANS_MODE);
+    UmqEidTable::Instance().Add(g_connEid, UmqSetting::UMQ_UB_TRANS_MODE, TEST_UMQ_HANDLE);
+    MOCKER(&UmqConnHelper::PrefillRx).stubs().will(invoke(&MockPrefillRxForState));
+    MOCKER(&UmqConnHelper::RegisterSharedJfrForRead).stubs().will(invoke(&MockRegisterSharedJfrForReadForState));
+}
+
+// ---- 状态机/重试/协商路径扩展 mock ----
+
+static int MockBindForStateSeq(uint64_t umqh, uint8_t *bind_info, uint32_t bind_info_size)
+{
+    errno = 0;
+    ++g_bindSeqCallCount;
+    // 首轮失败以触发重试，重试轮成功
+    return g_bindSeqCallCount == 1 ? -1 : 0;
+}
+
+static ock::ubs::Result MockSendLengthPrefixedOkThenFail(int fd, const void *body, uint32_t obj_size,
+                                                         uint32_t timeout_ms)
+{
+    ++g_sendLenPrefixedSeqCallCount;
+    // 首轮(kSTART DoUbConnect 控制信令)成功；第二轮(kRETRY DoUbConnectRetry 重试信令)失败
+    return g_sendLenPrefixedSeqCallCount == 1 ? UBS_OK : UBS_ERROR;
+}
+
+static ssize_t MockRecvSocketDataFail(int fd, const void *buf, size_t size, uint32_t timeout_ms)
+{
+    return -1;
 }
 } // namespace
 
@@ -268,6 +454,12 @@ protected:
         UmqSetting::UMQ_DEV_SCHEDULE_POLICY = dev_schedule_policy::ROUND_ROBIN;
         UmqSetting::UMQ_ALL_SOCKET_IDS = {0, 1};
         UmqSetting::UMQ_PROCESS_SOCKET_ID = 0;
+        UmqSetting::UMQ_DEV_NAME = "";
+        UmqSetting::UMQ_DEV_IP = "";
+        GlobalSetting::UBS_EARLY_ACK = false;
+        GlobalSetting::UBS_CONNECT_PRECREATE = false;
+        GlobalSetting::LINK_SELECTION_POLICY = LinkSelectionPolicy::BONDING_BACKUP;
+        ResetExtMockState();
     }
 
     void TearDown() override
@@ -275,6 +467,7 @@ protected:
         GlobalMockObject::verify();
         SetLibcApiPtrsToNull();
         ArraySet<Socket>::GetInstance().ReleaseAll();
+        UmqEidTable::Instance().Clean();
         errno = 0;
     }
 
@@ -468,6 +661,12 @@ TEST_F(UmqConnectorOpsTest, PrepareConnect_HandshakeOpt_SetsockoptSuccess_Connec
     GlobalMockObject::verify();
 }
 
+/* TFO fallback 用例说明：
+ * 本用例的握手目标仅是验证 UB_SOCK_OPT 失败后模式切换到 TFO 且 TFO 路径被走到。
+ * 注意:fallback 中 ConnectViaTfo 末尾的 dup3 是真实系统调用,而测试使用 fake fd
+ * (新 fd=200, 旧 fd=42)并非真实 fd,dup3 必然失败,因此"dup3 成功"的完整成功 fallback
+ * 分支在此用例中不可达(无法用 LibcApi 函数指针 mock dup3),本用例实际覆盖的是
+ * fallback 的失败返回路径;成功路径的覆盖由真实建链/集成场景承担。 */
 TEST_F(UmqConnectorOpsTest, PrepareConnect_HandshakeOpt_SetsockoptFailEnoprotoopt_FallbackTfo)
 {
     GlobalSetting::UBS_HAND_SHAKE_MODE = UBHandshakeMode::UB_SOCK_OPT;
@@ -808,5 +1007,737 @@ TEST_F(UmqConnectorOpsTest, Negotiate_RecvFail_ReturnsUbsError)
     ock::ubs::Result ret = connector_.Negotiate(TEST_NEW_FD, sock);
     EXPECT_EQ(ret, UBS_ERROR);
 
+    GlobalMockObject::verify();
+}
+
+// ==================== Negotiate 成功路径 ====================
+
+TEST_F(UmqConnectorOpsTest, Negotiate_Success_ReturnsOk)
+{
+    GlobalSetting::UBS_HAND_SHAKE_MODE = UBHandshakeMode::UB_SOCK_OPT;
+    UmqSocketPtr umqSocket = MakeRef<UmqSocket>(TEST_FD);
+    SocketPtr sock = RefConvert<UmqSocket, Socket>(umqSocket);
+    MOCKER_CPP(&SocketConnHelper::SendSocketData).stubs().will(invoke(&MockSendSocketDataSize));
+    MOCKER_CPP(&SocketConnHelper::RecvSocketData).stubs().will(invoke(&MockRecvSocketDataVersion));
+    MOCKER_CPP(&SocketConnHelper::RecvLengthPrefixed).stubs().will(invoke(&MockRecvLengthPrefixedRsp));
+    g_recvRspSocketIdCount = 1;
+    ock::ubs::Result ret = connector_.Negotiate(TEST_NEW_FD, sock);
+    EXPECT_EQ(ret, UBS_OK);
+    GlobalMockObject::verify();
+}
+
+// ==================== PrepareConnect - TFO 已建立 UBS 连接 ====================
+
+TEST_F(UmqConnectorOpsTest, PrepareConnect_TfoMode_UbsConnectionExists_ReturnsOk)
+{
+    GlobalSetting::UBS_HAND_SHAKE_MODE = UBHandshakeMode::TFO;
+    LibcApi::setsockopt_ptr = MockSetsockoptSuccess;
+    LibcApi::fcntl_ptr = MockFcntlBlocking;
+    LibcApi::sendto_ptr = MockSendtoSuccess;
+    LibcApi::connect_ptr = MockConnectSuccess;
+    LibcApi::getsockopt_ptr = MockGetsockoptTfoSynData;
+
+    UmqSocketPtr umqSocket = MakeRef<UmqSocket>(TEST_FD);
+    umqSocket->state_ = SOCK_STAT_RAW_ESTABLISHED;
+    SocketPtr sock = RefConvert<UmqSocket, Socket>(umqSocket);
+
+    struct sockaddr_in addr {
+    };
+    addr.sin_family = AF_INET;
+    addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    addr.sin_port = htons(8080);
+
+    errno = 0;
+    ock::ubs::Result ret =
+        connector_.PrepareConnect(TEST_NEW_FD, reinterpret_cast<struct sockaddr *>(&addr), sizeof(addr), sock);
+    EXPECT_EQ(ret, UBS_OK);
+
+    GlobalMockObject::verify();
+}
+
+// ==================== CheckRouteDevAddForConnect ====================
+
+TEST_F(UmqConnectorOpsTest, CheckRouteDevAddForConnect_BondingBackup_ReturnsOk)
+{
+    UmqSocketPtr umqSocket = MakeRef<UmqSocket>(TEST_FD);
+    ock::ubs::Result ret = connector_.CheckRouteDevAddForConnect(g_connEid, umqSocket);
+    EXPECT_EQ(ret, UBS_OK);
+    GlobalMockObject::verify();
+}
+
+TEST_F(UmqConnectorOpsTest, CheckRouteDevAddForConnect_RawDevice_ReturnsOk)
+{
+    GlobalSetting::LINK_SELECTION_POLICY = LinkSelectionPolicy::RAW_DEVICE;
+    UmqSocketPtr umqSocket = MakeRef<UmqSocket>(TEST_FD);
+    ock::ubs::Result ret = connector_.CheckRouteDevAddForConnect(g_connEid, umqSocket);
+    EXPECT_EQ(ret, UBS_OK);
+    GlobalMockObject::verify();
+}
+
+TEST_F(UmqConnectorOpsTest, CheckRouteDevAddForConnect_BondingRoute_DevAddOk_ReturnsOk)
+{
+    GlobalSetting::LINK_SELECTION_POLICY = LinkSelectionPolicy::BONDING_ROUTE;
+    MOCKER_CPP(&UmqSocket::CheckDevAdd).stubs().will(invoke(&MockCheckDevAddForState));
+    g_checkDevAddRet = UBS_OK;
+    UmqSocketPtr umqSocket = MakeRef<UmqSocket>(TEST_FD);
+    ock::ubs::Result ret = connector_.CheckRouteDevAddForConnect(g_connEid, umqSocket);
+    EXPECT_EQ(ret, UBS_OK);
+    GlobalMockObject::verify();
+}
+
+TEST_F(UmqConnectorOpsTest, CheckRouteDevAddForConnect_BondingRoute_DevAddFail_ReturnsUmqError)
+{
+    GlobalSetting::LINK_SELECTION_POLICY = LinkSelectionPolicy::BONDING_ROUTE;
+    MOCKER_CPP(&UmqSocket::CheckDevAdd).stubs().will(invoke(&MockCheckDevAddForState));
+    g_checkDevAddRet = -1;
+    UmqSocketPtr umqSocket = MakeRef<UmqSocket>(TEST_FD);
+    ock::ubs::Result ret = connector_.CheckRouteDevAddForConnect(g_connEid, umqSocket);
+    EXPECT_EQ(ret, UBS_UMQ_ERROR);
+    GlobalMockObject::verify();
+}
+
+// ==================== DoUbConnect ====================
+
+TEST_F(UmqConnectorOpsTest, DoUbConnect_Success_BondingBackup_ReturnsOk)
+{
+    UmqSocketPtr umqSocket = MakeRef<UmqSocket>(TEST_FD);
+    InstallDoUbConnectSuccessMocks(umqSocket);
+    MOCKER_CPP(&SocketConnHelper::SendLengthPrefixed).stubs().will(invoke(&MockSendLengthPrefixedOk));
+    MOCKER_CPP(&SocketConnHelper::RecvLengthPrefixed).stubs().will(invoke(&MockRecvLengthPrefixedCpMsg));
+    g_recvCpMsgBindSize = 64;
+    std::vector<umq_port_id_t> usedPortsVec;
+    umq_used_ports_t usedPorts = {.port = usedPortsVec.data(), .num = 0};
+    ock::ubs::Result ret = connector_.DoUbConnect(umqSocket, usedPorts, false);
+    EXPECT_EQ(ret, UBS_OK);
+    GlobalMockObject::verify();
+}
+
+TEST_F(UmqConnectorOpsTest, DoUbConnect_CreateLocalUmqFail_ReturnsCreateError)
+{
+    UmqSocketPtr umqSocket = MakeRef<UmqSocket>(TEST_FD);
+    g_createLocalUmqRet = UBS_UMQ_CREATE;
+    MOCKER_CPP(&UmqSocket::CreateLocalUmq).stubs().will(invoke(&MockCreateLocalUmqForState));
+    MOCKER_CPP(&SocketBase::GenerateSocketCommOps).stubs().will(invoke(&MockGenerateSocketCommOpsForState));
+    std::vector<umq_port_id_t> usedPortsVec;
+    umq_used_ports_t usedPorts = {.port = usedPortsVec.data(), .num = 0};
+    ock::ubs::Result ret = connector_.DoUbConnect(umqSocket, usedPorts, false);
+    EXPECT_EQ(ret, UBS_UMQ_CREATE);
+    GlobalMockObject::verify();
+}
+
+/* 缺陷记录：CreateLocalUmq 成功、但 GenerateSocketCommOps 失败时，
+ * DoUbConnect 返回了 ret(=UBS_OK)，把 GenerateSocketCommOps 的失败吞掉了。 */
+TEST_F(UmqConnectorOpsTest, DoUbConnect_GenerateCommOpsFail_ErrorSwallowedReturnsOk)
+{
+    UmqSocketPtr umqSocket = MakeRef<UmqSocket>(TEST_FD);
+    g_createLocalUmqRet = UBS_OK;
+    g_generateCommOpsRet = UBS_UMQ_ERROR;
+    MOCKER_CPP(&UmqSocket::CreateLocalUmq).stubs().will(invoke(&MockCreateLocalUmqForState));
+    MOCKER_CPP(&SocketBase::GenerateSocketCommOps).stubs().will(invoke(&MockGenerateSocketCommOpsForState));
+    std::vector<umq_port_id_t> usedPortsVec;
+    umq_used_ports_t usedPorts = {.port = usedPortsVec.data(), .num = 0};
+    ock::ubs::Result ret = connector_.DoUbConnect(umqSocket, usedPorts, false);
+    // 记录缺陷：正确行为应返回 UBS_UMQ_ERROR，实际返回 UBS_OK
+    EXPECT_EQ(ret, UBS_OK);
+    GlobalMockObject::verify();
+}
+
+TEST_F(UmqConnectorOpsTest, DoUbConnect_BindInfoGetFail_ReturnsRetryableDegradable)
+{
+    UmqSocketPtr umqSocket = MakeRef<UmqSocket>(TEST_FD);
+    InstallDoUbConnectSuccessMocks(umqSocket);
+    g_bindInfoGetRet = 0;
+    std::vector<umq_port_id_t> usedPortsVec;
+    umq_used_ports_t usedPorts = {.port = usedPortsVec.data(), .num = 0};
+    ock::ubs::Result ret = connector_.DoUbConnect(umqSocket, usedPorts, false);
+    EXPECT_EQ(ret, static_cast<ock::ubs::Result>(UBS_UMQ_BIND_INFO_GET | UBS_RETRYABLE_MASK | UBS_DEGRADABLE_MASK));
+    GlobalMockObject::verify();
+}
+
+TEST_F(UmqConnectorOpsTest, DoUbConnect_SendCpMsgFail_ReturnsError)
+{
+    UmqSocketPtr umqSocket = MakeRef<UmqSocket>(TEST_FD);
+    InstallDoUbConnectSuccessMocks(umqSocket);
+    MOCKER_CPP(&SocketConnHelper::SendLengthPrefixed).stubs().will(
+        returnValue(static_cast<ock::ubs::Result>(UBS_ERROR)));
+    std::vector<umq_port_id_t> usedPortsVec;
+    umq_used_ports_t usedPorts = {.port = usedPortsVec.data(), .num = 0};
+    ock::ubs::Result ret = connector_.DoUbConnect(umqSocket, usedPorts, false);
+    EXPECT_EQ(ret, UBS_ERROR);
+    GlobalMockObject::verify();
+}
+
+TEST_F(UmqConnectorOpsTest, DoUbConnect_RecvCpMsgFail_ReturnsError)
+{
+    UmqSocketPtr umqSocket = MakeRef<UmqSocket>(TEST_FD);
+    InstallDoUbConnectSuccessMocks(umqSocket);
+    MOCKER_CPP(&SocketConnHelper::SendLengthPrefixed).stubs().will(invoke(&MockSendLengthPrefixedOk));
+    MOCKER_CPP(&SocketConnHelper::RecvLengthPrefixed).stubs().will(
+        returnValue(static_cast<ock::ubs::Result>(UBS_ERROR)));
+    std::vector<umq_port_id_t> usedPortsVec;
+    umq_used_ports_t usedPorts = {.port = usedPortsVec.data(), .num = 0};
+    ock::ubs::Result ret = connector_.DoUbConnect(umqSocket, usedPorts, false);
+    EXPECT_EQ(ret, UBS_ERROR);
+    GlobalMockObject::verify();
+}
+
+TEST_F(UmqConnectorOpsTest, DoUbConnect_RecvCpMsgInvalidSize_ReturnsError)
+{
+    UmqSocketPtr umqSocket = MakeRef<UmqSocket>(TEST_FD);
+    InstallDoUbConnectSuccessMocks(umqSocket);
+    MOCKER_CPP(&SocketConnHelper::SendLengthPrefixed).stubs().will(invoke(&MockSendLengthPrefixedOk));
+    MOCKER_CPP(&SocketConnHelper::RecvLengthPrefixed).stubs().will(invoke(&MockRecvLengthPrefixedCpMsg));
+    g_recvCpMsgBindSize = UMQ_BIND_INFO_SIZE_MAX + 1;
+    std::vector<umq_port_id_t> usedPortsVec;
+    umq_used_ports_t usedPorts = {.port = usedPortsVec.data(), .num = 0};
+    ock::ubs::Result ret = connector_.DoUbConnect(umqSocket, usedPorts, false);
+    EXPECT_EQ(ret, UBS_ERROR);
+    GlobalMockObject::verify();
+}
+
+TEST_F(UmqConnectorOpsTest, DoUbConnect_ClosPortInCooldown_ReturnsDegradable)
+{
+    UmqSocketPtr umqSocket = MakeRef<UmqSocket>(TEST_FD);
+    InstallDoUbConnectSuccessMocks(umqSocket);
+    MOCKER_CPP(&SocketConnHelper::SendLengthPrefixed).stubs().will(invoke(&MockSendLengthPrefixedOk));
+    MOCKER_CPP(&SocketConnHelper::RecvLengthPrefixed).stubs().will(invoke(&MockRecvLengthPrefixedCpMsg));
+    MOCKER(&PortCooldownManager::IsPortInCooldown).stubs().will(invoke(&MockIsPortInCooldownForState));
+    g_recvCpMsgBindSize = 64;
+    g_isPortInCooldown = true;
+    connector_.topo_type_ = UMQ_TOPO_TYPE_CLOS;
+    umq_port_id_t port{};
+    std::vector<umq_port_id_t> usedPortsVec = {port};
+    umq_used_ports_t usedPorts = {.port = usedPortsVec.data(), .num = 1};
+    ock::ubs::Result ret = connector_.DoUbConnect(umqSocket, usedPorts, false);
+    EXPECT_EQ(ret, static_cast<ock::ubs::Result>(UBS_UMQ_BIND | UBS_DEGRADABLE_MASK));
+    GlobalMockObject::verify();
+}
+
+TEST_F(UmqConnectorOpsTest, DoUbConnect_BindFail_ReturnsRetryableDegradable)
+{
+    UmqSocketPtr umqSocket = MakeRef<UmqSocket>(TEST_FD);
+    InstallDoUbConnectSuccessMocks(umqSocket);
+    MOCKER_CPP(&SocketConnHelper::SendLengthPrefixed).stubs().will(invoke(&MockSendLengthPrefixedOk));
+    MOCKER_CPP(&SocketConnHelper::RecvLengthPrefixed).stubs().will(invoke(&MockRecvLengthPrefixedCpMsg));
+    g_recvCpMsgBindSize = 64;
+    g_bindRet = -1;
+    std::vector<umq_port_id_t> usedPortsVec;
+    umq_used_ports_t usedPorts = {.port = usedPortsVec.data(), .num = 0};
+    ock::ubs::Result ret = connector_.DoUbConnect(umqSocket, usedPorts, false);
+    EXPECT_EQ(ret, static_cast<ock::ubs::Result>(UBS_UMQ_BIND | UBS_RETRYABLE_MASK | UBS_DEGRADABLE_MASK));
+    GlobalMockObject::verify();
+}
+
+TEST_F(UmqConnectorOpsTest, DoUbConnect_BondingRouteMainUmqNull_ReturnsError)
+{
+    GlobalSetting::LINK_SELECTION_POLICY = LinkSelectionPolicy::BONDING_ROUTE;
+    UmqSocketPtr umqSocket = MakeRef<UmqSocket>(TEST_FD);
+    g_bindInfoGetRet = UMQ_BIND_INFO_SIZE_MAX;
+    MOCKER_CPP(&UmqSocket::CreateLocalUmq).stubs().will(invoke(&MockCreateLocalUmqForState));
+    MOCKER_CPP(&SocketBase::GenerateSocketCommOps).stubs().will(invoke(&MockGenerateSocketCommOpsForState));
+    MOCKER_CPP(::umq_bind_info_get).stubs().will(invoke(&MockBindInfoGetForState));
+    MOCKER_CPP(::umq_bind).stubs().will(invoke(&MockBindForState));
+    MOCKER_CPP(::umq_state_get).stubs().will(returnValue(QUEUE_STATE_READY));
+    umqSocket->SetTransMode(UmqSetting::UMQ_UB_TRANS_MODE);
+    MOCKER_CPP(&SocketConnHelper::SendLengthPrefixed).stubs().will(invoke(&MockSendLengthPrefixedOk));
+    MOCKER_CPP(&SocketConnHelper::RecvLengthPrefixed).stubs().will(invoke(&MockRecvLengthPrefixedCpMsg));
+    g_recvCpMsgBindSize = 64;
+    std::vector<umq_port_id_t> usedPortsVec;
+    umq_used_ports_t usedPorts = {.port = usedPortsVec.data(), .num = 0};
+    // 未预置 EidTable(conn_eid=0) → GetFirst 返回 nullptr → UBS_ERROR
+    ock::ubs::Result ret = connector_.DoUbConnect(umqSocket, usedPorts, false);
+    EXPECT_EQ(ret, UBS_ERROR);
+    GlobalMockObject::verify();
+}
+
+TEST_F(UmqConnectorOpsTest, DoUbConnect_BondingRouteEnsurePrefilledFail_ReturnsPrefillError)
+{
+    GlobalSetting::LINK_SELECTION_POLICY = LinkSelectionPolicy::BONDING_ROUTE;
+    UmqSocketPtr umqSocket = MakeRef<UmqSocket>(TEST_FD);
+    InstallDoUbConnectSuccessMocks(umqSocket);
+    MOCKER_CPP(&SocketConnHelper::SendLengthPrefixed).stubs().will(invoke(&MockSendLengthPrefixedOk));
+    MOCKER_CPP(&SocketConnHelper::RecvLengthPrefixed).stubs().will(invoke(&MockRecvLengthPrefixedCpMsg));
+    g_recvCpMsgBindSize = 64;
+    g_prefillRxRet = UBS_PREFILL_RX;
+    std::vector<umq_port_id_t> usedPortsVec;
+    umq_used_ports_t usedPorts = {.port = usedPortsVec.data(), .num = 0};
+    ock::ubs::Result ret = connector_.DoUbConnect(umqSocket, usedPorts, false);
+    EXPECT_EQ(ret, UBS_PREFILL_RX);
+    GlobalMockObject::verify();
+}
+
+// ==================== DoUbConnectRetry ====================
+
+TEST_F(UmqConnectorOpsTest, DoUbConnectRetry_CpuAffinityDegradable_SetsDegradeState)
+{
+    UmqSetting::UMQ_DEV_SCHEDULE_POLICY = dev_schedule_policy::CPU_AFFINITY;
+    connector_.degradable_ = true;
+    UmqSocketPtr umqSocket = MakeRef<UmqSocket>(TEST_FD);
+    SocketPtr sock = RefConvert<UmqSocket, Socket>(umqSocket);
+    ock::ubs::Result ack_ret = UBS_OK;
+    ock::ubs::Result peer_ret = UBS_OK;
+    ock::ubs::Result ret = connector_.DoUbConnectRetry(sock, ack_ret, peer_ret);
+    EXPECT_EQ(ret, UBS_OK);
+    EXPECT_EQ(connector_.retry_state_, UBHandshakeState::kDEGRADE);
+    GlobalMockObject::verify();
+}
+
+TEST_F(UmqConnectorOpsTest, DoUbConnectRetry_CpuAffinityNotDegradable_SetsFailedState)
+{
+    UmqSetting::UMQ_DEV_SCHEDULE_POLICY = dev_schedule_policy::CPU_AFFINITY;
+    connector_.degradable_ = false;
+    UmqSocketPtr umqSocket = MakeRef<UmqSocket>(TEST_FD);
+    SocketPtr sock = RefConvert<UmqSocket, Socket>(umqSocket);
+    ock::ubs::Result ack_ret = UBS_OK;
+    ock::ubs::Result peer_ret = UBS_OK;
+    ock::ubs::Result ret = connector_.DoUbConnectRetry(sock, ack_ret, peer_ret);
+    EXPECT_EQ(ret, UBS_OK);
+    EXPECT_EQ(connector_.retry_state_, UBHandshakeState::kFAILED);
+    GlobalMockObject::verify();
+}
+
+TEST_F(UmqConnectorOpsTest, DoUbConnectRetry_SendRetryMsgFail_ReturnsTcpExchange)
+{
+    UmqSocketPtr umqSocket = MakeRef<UmqSocket>(TEST_FD);
+    SocketPtr sock = RefConvert<UmqSocket, Socket>(umqSocket);
+    MOCKER_CPP(&SocketConnHelper::SendLengthPrefixed).stubs().will(
+        returnValue(static_cast<ock::ubs::Result>(UBS_ERROR)));
+    ock::ubs::Result ack_ret = UBS_OK;
+    ock::ubs::Result peer_ret = UBS_OK;
+    ock::ubs::Result ret = connector_.DoUbConnectRetry(sock, ack_ret, peer_ret);
+    EXPECT_EQ(ret, UBS_TCP_EXCHANGE);
+    GlobalMockObject::verify();
+}
+
+TEST_F(UmqConnectorOpsTest, DoUbConnectRetry_SendAckFail_ReturnsTcpExchange)
+{
+    UmqSocketPtr umqSocket = MakeRef<UmqSocket>(TEST_FD);
+    SocketPtr sock = RefConvert<UmqSocket, Socket>(umqSocket);
+    InstallDoUbConnectSuccessMocks(umqSocket);
+    MOCKER_CPP(&SocketConnHelper::SendLengthPrefixed).stubs().will(invoke(&MockSendLengthPrefixedOk));
+    MOCKER_CPP(&SocketConnHelper::RecvLengthPrefixed).stubs().will(invoke(&MockRecvLengthPrefixedCpMsg));
+    g_recvCpMsgBindSize = 64;
+    MOCKER_CPP(&SocketConnHelper::SendSocketData).stubs().will(returnValue(static_cast<ssize_t>(0)));
+    ock::ubs::Result ack_ret = UBS_OK;
+    ock::ubs::Result peer_ret = UBS_OK;
+    ock::ubs::Result ret = connector_.DoUbConnectRetry(sock, ack_ret, peer_ret);
+    EXPECT_EQ(ret, UBS_TCP_EXCHANGE);
+    GlobalMockObject::verify();
+}
+
+TEST_F(UmqConnectorOpsTest, DoUbConnectRetry_RecvPeerRetFail_ReturnsTcpExchange)
+{
+    UmqSocketPtr umqSocket = MakeRef<UmqSocket>(TEST_FD);
+    SocketPtr sock = RefConvert<UmqSocket, Socket>(umqSocket);
+    InstallDoUbConnectSuccessMocks(umqSocket);
+    MOCKER_CPP(&SocketConnHelper::SendLengthPrefixed).stubs().will(invoke(&MockSendLengthPrefixedOk));
+    MOCKER_CPP(&SocketConnHelper::RecvLengthPrefixed).stubs().will(invoke(&MockRecvLengthPrefixedCpMsg));
+    g_recvCpMsgBindSize = 64;
+    MOCKER_CPP(&SocketConnHelper::SendSocketData).stubs().will(invoke(&MockSendSocketDataSize));
+    MOCKER_CPP(&SocketConnHelper::RecvSocketData).stubs().will(returnValue(static_cast<ssize_t>(-1)));
+    ock::ubs::Result ack_ret = UBS_OK;
+    ock::ubs::Result peer_ret = UBS_OK;
+    ock::ubs::Result ret = connector_.DoUbConnectRetry(sock, ack_ret, peer_ret);
+    EXPECT_EQ(ret, UBS_TCP_EXCHANGE);
+    GlobalMockObject::verify();
+}
+
+TEST_F(UmqConnectorOpsTest, DoUbConnectRetry_Success_SetsOkState)
+{
+    UmqSocketPtr umqSocket = MakeRef<UmqSocket>(TEST_FD);
+    SocketPtr sock = RefConvert<UmqSocket, Socket>(umqSocket);
+    InstallDoUbConnectSuccessMocks(umqSocket);
+    MOCKER_CPP(&SocketConnHelper::SendLengthPrefixed).stubs().will(invoke(&MockSendLengthPrefixedOk));
+    MOCKER_CPP(&SocketConnHelper::RecvLengthPrefixed).stubs().will(invoke(&MockRecvLengthPrefixedCpMsg));
+    MOCKER_CPP(&SocketConnHelper::SendSocketData).stubs().will(invoke(&MockSendSocketDataSize));
+    MOCKER_CPP(&SocketConnHelper::RecvSocketData).stubs().will(invoke(&MockRecvSocketDataPeer));
+    g_recvCpMsgBindSize = 64;
+    ock::ubs::Result ack_ret = UBS_OK;
+    ock::ubs::Result peer_ret = UBS_OK;
+    ock::ubs::Result ret = connector_.DoUbConnectRetry(sock, ack_ret, peer_ret);
+    EXPECT_EQ(ret, UBS_OK);
+    EXPECT_EQ(connector_.retry_state_, UBHandshakeState::kOK);
+    GlobalMockObject::verify();
+}
+
+TEST_F(UmqConnectorOpsTest, DoUbConnectRetry_PeerDegradable_SetsDegradeState)
+{
+    UmqSocketPtr umqSocket = MakeRef<UmqSocket>(TEST_FD);
+    SocketPtr sock = RefConvert<UmqSocket, Socket>(umqSocket);
+    InstallDoUbConnectSuccessMocks(umqSocket);
+    MOCKER_CPP(&SocketConnHelper::SendLengthPrefixed).stubs().will(invoke(&MockSendLengthPrefixedOk));
+    MOCKER_CPP(&SocketConnHelper::RecvLengthPrefixed).stubs().will(invoke(&MockRecvLengthPrefixedCpMsg));
+    MOCKER_CPP(&SocketConnHelper::SendSocketData).stubs().will(invoke(&MockSendSocketDataSize));
+    MOCKER_CPP(&SocketConnHelper::RecvSocketData).stubs().will(invoke(&MockRecvSocketDataPeer));
+    g_recvCpMsgBindSize = 64;
+    // peer_ret 非 OK 但带降级标记：IsOk(ack_ret)=true 但 IsOk(peer_ret)=false，
+    // 且 IsDegradable(peer_ret)=true → 走 kDEGRADE（若为 UBS_OK|DEGRADABLE 则 IsOk=true 走 kOK）
+    g_recvPeerRet = static_cast<ock::ubs::Result>(UBS_UMQ_BIND | UBS_DEGRADABLE_MASK);
+    ock::ubs::Result ack_ret = UBS_OK;
+    ock::ubs::Result peer_ret = UBS_OK;
+    ock::ubs::Result ret = connector_.DoUbConnectRetry(sock, ack_ret, peer_ret);
+    EXPECT_EQ(ret, UBS_OK);
+    EXPECT_EQ(connector_.retry_state_, UBHandshakeState::kDEGRADE);
+    GlobalMockObject::verify();
+}
+
+TEST_F(UmqConnectorOpsTest, DoUbConnectRetry_NotOkNotDegradable_SetsFailedState)
+{
+    UmqSocketPtr umqSocket = MakeRef<UmqSocket>(TEST_FD);
+    SocketPtr sock = RefConvert<UmqSocket, Socket>(umqSocket);
+    g_createLocalUmqRet = UBS_UMQ_ERROR; // ack_ret 非 OK 且非可降级
+    MOCKER_CPP(&UmqSocket::CreateLocalUmq).stubs().will(invoke(&MockCreateLocalUmqForState));
+    MOCKER_CPP(&SocketBase::GenerateSocketCommOps).stubs().will(invoke(&MockGenerateSocketCommOpsForState));
+    MOCKER_CPP(&SocketConnHelper::SendLengthPrefixed).stubs().will(invoke(&MockSendLengthPrefixedOk));
+    MOCKER_CPP(&SocketConnHelper::SendSocketData).stubs().will(invoke(&MockSendSocketDataSize));
+    MOCKER_CPP(&SocketConnHelper::RecvSocketData).stubs().will(invoke(&MockRecvSocketDataPeer));
+    ock::ubs::Result ack_ret = UBS_OK;
+    ock::ubs::Result peer_ret = UBS_OK;
+    ock::ubs::Result ret = connector_.DoUbConnectRetry(sock, ack_ret, peer_ret);
+    EXPECT_EQ(ret, UBS_OK);
+    EXPECT_EQ(connector_.retry_state_, UBHandshakeState::kFAILED);
+    GlobalMockObject::verify();
+}
+
+// ==================== CreateSocketResources 状态机 ====================
+
+TEST_F(UmqConnectorOpsTest, CreateSocketResources_Success_ReturnsOk)
+{
+    UmqSocketPtr umqSocket = MakeRef<UmqSocket>(TEST_FD);
+    SocketPtr sock = RefConvert<UmqSocket, Socket>(umqSocket);
+    InstallDoUbConnectSuccessMocks(umqSocket);
+    MOCKER_CPP(&SocketConnHelper::SendLengthPrefixed).stubs().will(invoke(&MockSendLengthPrefixedOk));
+    MOCKER_CPP(&SocketConnHelper::RecvLengthPrefixed).stubs().will(invoke(&MockRecvLengthPrefixedCpMsg));
+    MOCKER_CPP(&SocketConnHelper::SendSocketData).stubs().will(invoke(&MockSendSocketDataSize));
+    MOCKER_CPP(&SocketConnHelper::RecvSocketData).stubs().will(invoke(&MockRecvSocketDataPeer));
+    g_recvCpMsgBindSize = 64;
+    ock::ubs::Result ret = connector_.CreateSocketResources(sock);
+    EXPECT_EQ(ret, UBS_OK);
+    GlobalMockObject::verify();
+}
+
+TEST_F(UmqConnectorOpsTest, CreateSocketResources_SendAckFail_ReturnsTcpExchange)
+{
+    UmqSocketPtr umqSocket = MakeRef<UmqSocket>(TEST_FD);
+    SocketPtr sock = RefConvert<UmqSocket, Socket>(umqSocket);
+    InstallDoUbConnectSuccessMocks(umqSocket);
+    MOCKER_CPP(&SocketConnHelper::SendLengthPrefixed).stubs().will(invoke(&MockSendLengthPrefixedOk));
+    MOCKER_CPP(&SocketConnHelper::RecvLengthPrefixed).stubs().will(invoke(&MockRecvLengthPrefixedCpMsg));
+    MOCKER_CPP(&SocketConnHelper::SendSocketData).stubs().will(returnValue(static_cast<ssize_t>(0)));
+    g_recvCpMsgBindSize = 64;
+    ock::ubs::Result ret = connector_.CreateSocketResources(sock);
+    EXPECT_EQ(ret, UBS_TCP_EXCHANGE);
+    GlobalMockObject::verify();
+}
+
+TEST_F(UmqConnectorOpsTest, CreateSocketResources_RecvPeerAckFail_ReturnsTcpExchange)
+{
+    UmqSocketPtr umqSocket = MakeRef<UmqSocket>(TEST_FD);
+    SocketPtr sock = RefConvert<UmqSocket, Socket>(umqSocket);
+    InstallDoUbConnectSuccessMocks(umqSocket);
+    MOCKER_CPP(&SocketConnHelper::SendLengthPrefixed).stubs().will(invoke(&MockSendLengthPrefixedOk));
+    MOCKER_CPP(&SocketConnHelper::RecvLengthPrefixed).stubs().will(invoke(&MockRecvLengthPrefixedCpMsg));
+    MOCKER_CPP(&SocketConnHelper::SendSocketData).stubs().will(invoke(&MockSendSocketDataSize));
+    MOCKER_CPP(&SocketConnHelper::RecvSocketData).stubs().will(returnValue(static_cast<ssize_t>(-1)));
+    g_recvCpMsgBindSize = 64;
+    ock::ubs::Result ret = connector_.CreateSocketResources(sock);
+    EXPECT_EQ(ret, UBS_TCP_EXCHANGE);
+    GlobalMockObject::verify();
+}
+
+TEST_F(UmqConnectorOpsTest, CreateSocketResources_RetryableAck_RetriesAndSucceeds)
+{
+    UmqSocketPtr umqSocket = MakeRef<UmqSocket>(TEST_FD);
+    SocketPtr sock = RefConvert<UmqSocket, Socket>(umqSocket);
+    // 手工安装：umq_bind 首轮失败 → kRETRY，重试轮成功 → kOK
+    g_bindInfoGetRet = UMQ_BIND_INFO_SIZE_MAX;
+    MOCKER_CPP(&UmqSocket::CreateLocalUmq).stubs().will(invoke(&MockCreateLocalUmqForState));
+    MOCKER_CPP(&SocketBase::GenerateSocketCommOps).stubs().will(invoke(&MockGenerateSocketCommOpsForState));
+    MOCKER_CPP(::umq_bind_info_get).stubs().will(invoke(&MockBindInfoGetForState));
+    MOCKER_CPP(::umq_bind).stubs().will(invoke(&MockBindForStateSeq));
+    MOCKER_CPP(::umq_state_get).stubs().will(returnValue(QUEUE_STATE_READY));
+    umqSocket->SetTransMode(UmqSetting::UMQ_UB_TRANS_MODE);
+    UmqEidTable::Instance().Add(g_connEid, UmqSetting::UMQ_UB_TRANS_MODE, TEST_UMQ_HANDLE);
+    MOCKER(&UmqConnHelper::PrefillRx).stubs().will(invoke(&MockPrefillRxForState));
+    MOCKER(&UmqConnHelper::RegisterSharedJfrForRead).stubs().will(invoke(&MockRegisterSharedJfrForReadForState));
+    MOCKER_CPP(&SocketConnHelper::SendLengthPrefixed).stubs().will(invoke(&MockSendLengthPrefixedOk));
+    MOCKER_CPP(&SocketConnHelper::RecvLengthPrefixed).stubs().will(invoke(&MockRecvLengthPrefixedCpMsg));
+    MOCKER_CPP(&SocketConnHelper::SendSocketData).stubs().will(invoke(&MockSendSocketDataSize));
+    MOCKER_CPP(&SocketConnHelper::RecvSocketData).stubs().will(invoke(&MockRecvSocketDataPeer));
+    g_recvCpMsgBindSize = 64;
+    g_bindSeqCallCount = 0;
+    ock::ubs::Result ret = connector_.CreateSocketResources(sock);
+    EXPECT_EQ(ret, UBS_OK);
+    GlobalMockObject::verify();
+}
+
+TEST_F(UmqConnectorOpsTest, CreateSocketResources_RetrySendMsgFail_ReturnsTcpExchange)
+{
+    UmqSocketPtr umqSocket = MakeRef<UmqSocket>(TEST_FD);
+    SocketPtr sock = RefConvert<UmqSocket, Socket>(umqSocket);
+    g_bindInfoGetRet = UMQ_BIND_INFO_SIZE_MAX;
+    MOCKER_CPP(&UmqSocket::CreateLocalUmq).stubs().will(invoke(&MockCreateLocalUmqForState));
+    MOCKER_CPP(&SocketBase::GenerateSocketCommOps).stubs().will(invoke(&MockGenerateSocketCommOpsForState));
+    MOCKER_CPP(::umq_bind_info_get).stubs().will(invoke(&MockBindInfoGetForState));
+    MOCKER_CPP(::umq_bind).stubs().will(invoke(&MockBindForState)); // g_bindRet=-1 → 首轮失败触发重试
+    MOCKER_CPP(::umq_state_get).stubs().will(returnValue(QUEUE_STATE_READY));
+    MOCKER_CPP(&SocketConnHelper::SendLengthPrefixed).stubs().will(invoke(&MockSendLengthPrefixedOkThenFail));
+    MOCKER_CPP(&SocketConnHelper::RecvLengthPrefixed).stubs().will(invoke(&MockRecvLengthPrefixedCpMsg));
+    MOCKER_CPP(&SocketConnHelper::SendSocketData).stubs().will(invoke(&MockSendSocketDataSize));
+    MOCKER_CPP(&SocketConnHelper::RecvSocketData).stubs().will(invoke(&MockRecvSocketDataPeer));
+    g_recvCpMsgBindSize = 64;
+    g_bindRet = -1;
+    g_sendLenPrefixedSeqCallCount = 0;
+    ock::ubs::Result ret = connector_.CreateSocketResources(sock);
+    // 首轮 ack retryable → kRETRY；重试信令发送失败 → UBS_TCP_EXCHANGE
+    EXPECT_EQ(ret, UBS_TCP_EXCHANGE);
+    GlobalMockObject::verify();
+}
+
+TEST_F(UmqConnectorOpsTest, CreateSocketResources_DegradablePeer_SetsDegradeState)
+{
+    UmqSocketPtr umqSocket = MakeRef<UmqSocket>(TEST_FD);
+    SocketPtr sock = RefConvert<UmqSocket, Socket>(umqSocket);
+    // ack_ret = UBS_UMQ_ERROR（非 OK、非可重试、非可降级）
+    g_createLocalUmqRet = UBS_UMQ_ERROR;
+    MOCKER_CPP(&UmqSocket::CreateLocalUmq).stubs().will(invoke(&MockCreateLocalUmqForState));
+    MOCKER_CPP(&SocketBase::GenerateSocketCommOps).stubs().will(invoke(&MockGenerateSocketCommOpsForState));
+    MOCKER_CPP(&SocketConnHelper::SendSocketData).stubs().will(invoke(&MockSendSocketDataSize));
+    MOCKER_CPP(&SocketConnHelper::RecvSocketData).stubs().will(invoke(&MockRecvSocketDataPeer));
+    // peer_ret 非 OK 但带降级标记 → degradable_=true；两端均不可重试 → kDEGRADE
+    g_recvPeerRet = static_cast<ock::ubs::Result>(UBS_UMQ_BIND | UBS_DEGRADABLE_MASK);
+    ock::ubs::Result ret = connector_.CreateSocketResources(sock);
+    // kDEGRADE → OverrideItem(raw_fd_, nullptr) + 返回 UBS_OK
+    EXPECT_EQ(ret, UBS_OK);
+    EXPECT_EQ(connector_.retry_state_, UBHandshakeState::kDEGRADE);
+    GlobalMockObject::verify();
+}
+
+TEST_F(UmqConnectorOpsTest, CreateSocketResources_NotRetryableNotDegradable_ReturnsConnRetryFailed)
+{
+    UmqSocketPtr umqSocket = MakeRef<UmqSocket>(TEST_FD);
+    SocketPtr sock = RefConvert<UmqSocket, Socket>(umqSocket);
+    g_createLocalUmqRet = UBS_UMQ_ERROR; // ack_ret 非重试非可降级
+    MOCKER_CPP(&UmqSocket::CreateLocalUmq).stubs().will(invoke(&MockCreateLocalUmqForState));
+    MOCKER_CPP(&SocketBase::GenerateSocketCommOps).stubs().will(invoke(&MockGenerateSocketCommOpsForState));
+    MOCKER_CPP(&SocketConnHelper::SendSocketData).stubs().will(invoke(&MockSendSocketDataSize));
+    MOCKER_CPP(&SocketConnHelper::RecvSocketData).stubs().will(invoke(&MockRecvSocketDataPeer));
+    ock::ubs::Result ret = connector_.CreateSocketResources(sock);
+    EXPECT_EQ(ret, UBS_CONN_RETRY_FAILED);
+    GlobalMockObject::verify();
+}
+
+// ==================== TryPrecreateLocalUmq / DiscardPrecreatedUmq ====================
+
+TEST_F(UmqConnectorOpsTest, TryPrecreateLocalUmq_Disabled_NoOp)
+{
+    GlobalSetting::UBS_CONNECT_PRECREATE = false;
+    UmqSocketPtr umqSocket = MakeRef<UmqSocket>(TEST_FD);
+    connector_.TryPrecreateLocalUmq(umqSocket);
+    EXPECT_FALSE(connector_.precreate_done_);
+    GlobalMockObject::verify();
+}
+
+TEST_F(UmqConnectorOpsTest, TryPrecreateLocalUmq_BondingRoute_NoOp)
+{
+    GlobalSetting::UBS_CONNECT_PRECREATE = true;
+    GlobalSetting::LINK_SELECTION_POLICY = LinkSelectionPolicy::BONDING_ROUTE;
+    UmqSocketPtr umqSocket = MakeRef<UmqSocket>(TEST_FD);
+    connector_.TryPrecreateLocalUmq(umqSocket);
+    EXPECT_FALSE(connector_.precreate_done_);
+    GlobalMockObject::verify();
+}
+
+TEST_F(UmqConnectorOpsTest, TryPrecreateLocalUmq_RawDevice_Success)
+{
+    GlobalSetting::UBS_CONNECT_PRECREATE = true;
+    GlobalSetting::LINK_SELECTION_POLICY = LinkSelectionPolicy::RAW_DEVICE;
+    MOCKER_CPP(&UmqSocket::CreateLocalUmq).stubs().will(invoke(&MockCreateLocalUmqForState));
+    UmqSocketPtr umqSocket = MakeRef<UmqSocket>(TEST_FD);
+    connector_.TryPrecreateLocalUmq(umqSocket);
+    EXPECT_TRUE(connector_.precreate_done_);
+    GlobalMockObject::verify();
+}
+
+TEST_F(UmqConnectorOpsTest, TryPrecreateLocalUmq_CreateFail_DestroysLocal)
+{
+    GlobalSetting::UBS_CONNECT_PRECREATE = true;
+    GlobalSetting::LINK_SELECTION_POLICY = LinkSelectionPolicy::RAW_DEVICE;
+    g_createLocalUmqRet = UBS_UMQ_CREATE;
+    MOCKER_CPP(&UmqSocket::CreateLocalUmq).stubs().will(invoke(&MockCreateLocalUmqForState));
+    UmqSocketPtr umqSocket = MakeRef<UmqSocket>(TEST_FD);
+    connector_.TryPrecreateLocalUmq(umqSocket);
+    EXPECT_FALSE(connector_.precreate_done_);
+    GlobalMockObject::verify();
+}
+
+TEST_F(UmqConnectorOpsTest, DiscardPrecreatedUmq_NotDone_NoOp)
+{
+    UmqSocketPtr umqSocket = MakeRef<UmqSocket>(TEST_FD);
+    connector_.precreate_done_ = false;
+    connector_.DiscardPrecreatedUmq(umqSocket);
+    EXPECT_FALSE(connector_.precreate_done_);
+    GlobalMockObject::verify();
+}
+
+TEST_F(UmqConnectorOpsTest, DiscardPrecreatedUmq_Done_ClearsFlag)
+{
+    UmqSocketPtr umqSocket = MakeRef<UmqSocket>(TEST_FD);
+    connector_.precreate_done_ = true;
+    connector_.DiscardPrecreatedUmq(umqSocket);
+    EXPECT_FALSE(connector_.precreate_done_);
+    GlobalMockObject::verify();
+}
+
+// ==================== ConnectNegotiate ====================
+
+TEST_F(UmqConnectorOpsTest, ConnectNegotiate_SendReqFail_ReturnsError)
+{
+    GlobalSetting::UBS_HAND_SHAKE_MODE = UBHandshakeMode::UB_SOCK_OPT;
+    UmqSocketPtr umqSocket = MakeRef<UmqSocket>(TEST_FD);
+    MOCKER_CPP(&SocketConnHelper::SendSocketData).stubs().will(returnValue(static_cast<ssize_t>(0)));
+    ock::ubs::Result ret = connector_.ConnectNegotiate(umqSocket);
+    EXPECT_EQ(ret, UBS_ERROR);
+    GlobalMockObject::verify();
+}
+
+TEST_F(UmqConnectorOpsTest, ConnectNegotiate_RecvVersionFail_ReturnsError)
+{
+    GlobalSetting::UBS_HAND_SHAKE_MODE = UBHandshakeMode::UB_SOCK_OPT;
+    UmqSocketPtr umqSocket = MakeRef<UmqSocket>(TEST_FD);
+    MOCKER_CPP(&SocketConnHelper::SendSocketData).stubs().will(invoke(&MockSendSocketDataSize));
+    MOCKER_CPP(&SocketConnHelper::RecvSocketData).stubs().will(returnValue(static_cast<ssize_t>(-1)));
+    ock::ubs::Result ret = connector_.ConnectNegotiate(umqSocket);
+    EXPECT_EQ(ret, UBS_ERROR);
+    GlobalMockObject::verify();
+}
+
+TEST_F(UmqConnectorOpsTest, ConnectNegotiate_VersionMajorMismatch_ReturnsTcpExchange)
+{
+    GlobalSetting::UBS_HAND_SHAKE_MODE = UBHandshakeMode::UB_SOCK_OPT;
+    UmqSocketPtr umqSocket = MakeRef<UmqSocket>(TEST_FD);
+    MOCKER_CPP(&SocketConnHelper::SendSocketData).stubs().will(invoke(&MockSendSocketDataSize));
+    MOCKER_CPP(&SocketConnHelper::RecvSocketData).stubs().will(invoke(&MockRecvSocketDataVersion));
+    const uint32_t major = (UBS_PROTOCOL_VERSION.major + 1) % kProtocolMajorMax;
+    g_recvVersionRaw = UBSVersion(major, UBS_PROTOCOL_VERSION.minor, UBS_PROTOCOL_VERSION.patch).GetWhole();
+    ock::ubs::Result ret = connector_.ConnectNegotiate(umqSocket);
+    EXPECT_EQ(ret, UBS_TCP_EXCHANGE);
+    GlobalMockObject::verify();
+}
+
+TEST_F(UmqConnectorOpsTest, ConnectNegotiate_RecvRspFail_ReturnsError)
+{
+    GlobalSetting::UBS_HAND_SHAKE_MODE = UBHandshakeMode::UB_SOCK_OPT;
+    UmqSocketPtr umqSocket = MakeRef<UmqSocket>(TEST_FD);
+    MOCKER_CPP(&SocketConnHelper::SendSocketData).stubs().will(invoke(&MockSendSocketDataSize));
+    MOCKER_CPP(&SocketConnHelper::RecvSocketData).stubs().will(invoke(&MockRecvSocketDataVersion));
+    MOCKER_CPP(&SocketConnHelper::RecvLengthPrefixed).stubs().will(
+        returnValue(static_cast<ock::ubs::Result>(UBS_ERROR)));
+    ock::ubs::Result ret = connector_.ConnectNegotiate(umqSocket);
+    EXPECT_EQ(ret, UBS_ERROR);
+    GlobalMockObject::verify();
+}
+
+TEST_F(UmqConnectorOpsTest, ConnectNegotiate_RspRetCodeNonZero_ReturnsError)
+{
+    GlobalSetting::UBS_HAND_SHAKE_MODE = UBHandshakeMode::UB_SOCK_OPT;
+    UmqSocketPtr umqSocket = MakeRef<UmqSocket>(TEST_FD);
+    MOCKER_CPP(&SocketConnHelper::SendSocketData).stubs().will(invoke(&MockSendSocketDataSize));
+    MOCKER_CPP(&SocketConnHelper::RecvSocketData).stubs().will(invoke(&MockRecvSocketDataVersion));
+    MOCKER_CPP(&SocketConnHelper::RecvLengthPrefixed).stubs().will(invoke(&MockRecvLengthPrefixedRsp));
+    g_recvRspRetCode = -1;
+    ock::ubs::Result ret = connector_.ConnectNegotiate(umqSocket);
+    EXPECT_EQ(ret, UBS_ERROR);
+    GlobalMockObject::verify();
+}
+
+TEST_F(UmqConnectorOpsTest, ConnectNegotiate_RawDevice_ReturnsOk)
+{
+    GlobalSetting::UBS_HAND_SHAKE_MODE = UBHandshakeMode::UB_SOCK_OPT;
+    GlobalSetting::LINK_SELECTION_POLICY = LinkSelectionPolicy::RAW_DEVICE;
+    UmqSocketPtr umqSocket = MakeRef<UmqSocket>(TEST_FD);
+    MOCKER_CPP(&SocketConnHelper::SendSocketData).stubs().will(invoke(&MockSendSocketDataSize));
+    MOCKER_CPP(&SocketConnHelper::RecvSocketData).stubs().will(invoke(&MockRecvSocketDataVersion));
+    MOCKER_CPP(&SocketConnHelper::RecvLengthPrefixed).stubs().will(invoke(&MockRecvLengthPrefixedRsp));
+    ock::ubs::Result ret = connector_.ConnectNegotiate(umqSocket);
+    EXPECT_EQ(ret, UBS_OK);
+    EXPECT_EQ(connector_.umq_conn_info_.conn_eid.raw[0], UmqSetting::UMQ_LOCAL_EID.raw[0]);
+    GlobalMockObject::verify();
+}
+
+TEST_F(UmqConnectorOpsTest, ConnectNegotiate_InvalidSocketIdCount_ReturnsError)
+{
+    GlobalSetting::UBS_HAND_SHAKE_MODE = UBHandshakeMode::UB_SOCK_OPT;
+    UmqSocketPtr umqSocket = MakeRef<UmqSocket>(TEST_FD);
+    MOCKER_CPP(&SocketConnHelper::SendSocketData).stubs().will(invoke(&MockSendSocketDataSize));
+    MOCKER_CPP(&SocketConnHelper::RecvSocketData).stubs().will(invoke(&MockRecvSocketDataVersion));
+    MOCKER_CPP(&SocketConnHelper::RecvLengthPrefixed).stubs().will(invoke(&MockRecvLengthPrefixedRsp));
+    g_recvRspSocketIdCount = 0;
+    ock::ubs::Result ret = connector_.ConnectNegotiate(umqSocket);
+    EXPECT_EQ(ret, UBS_ERROR);
+    GlobalMockObject::verify();
+}
+
+TEST_F(UmqConnectorOpsTest, ConnectNegotiate_TooManySocketIds_ReturnsError)
+{
+    GlobalSetting::UBS_HAND_SHAKE_MODE = UBHandshakeMode::UB_SOCK_OPT;
+    UmqSocketPtr umqSocket = MakeRef<UmqSocket>(TEST_FD);
+    MOCKER_CPP(&SocketConnHelper::SendSocketData).stubs().will(invoke(&MockSendSocketDataSize));
+    MOCKER_CPP(&SocketConnHelper::RecvSocketData).stubs().will(invoke(&MockRecvSocketDataVersion));
+    MOCKER_CPP(&SocketConnHelper::RecvLengthPrefixed).stubs().will(invoke(&MockRecvLengthPrefixedRsp));
+    g_recvRspSocketIdCount = NEGOTIATE_SOCKET_ID_MAX_NUM + 1;
+    ock::ubs::Result ret = connector_.ConnectNegotiate(umqSocket);
+    EXPECT_EQ(ret, UBS_ERROR);
+    GlobalMockObject::verify();
+}
+
+TEST_F(UmqConnectorOpsTest, ConnectNegotiate_Success_SetsPeerSocketIds)
+{
+    GlobalSetting::UBS_HAND_SHAKE_MODE = UBHandshakeMode::UB_SOCK_OPT;
+    UmqSocketPtr umqSocket = MakeRef<UmqSocket>(TEST_FD);
+    MOCKER_CPP(&SocketConnHelper::SendSocketData).stubs().will(invoke(&MockSendSocketDataSize));
+    MOCKER_CPP(&SocketConnHelper::RecvSocketData).stubs().will(invoke(&MockRecvSocketDataVersion));
+    MOCKER_CPP(&SocketConnHelper::RecvLengthPrefixed).stubs().will(invoke(&MockRecvLengthPrefixedRsp));
+    g_recvRspSocketIdCount = 2;
+    g_recvRspAffSockId = 1;
+    ock::ubs::Result ret = connector_.ConnectNegotiate(umqSocket);
+    EXPECT_EQ(ret, UBS_OK);
+    EXPECT_EQ(connector_.peer_all_socket_ids_.size(), 2u);
+    EXPECT_EQ(connector_.peer_all_socket_ids_[0], 1u);
+    EXPECT_EQ(connector_.peer_all_socket_ids_[1], 2u);
+    EXPECT_EQ(connector_.peer_socket_id_, 1);
+    GlobalMockObject::verify();
+}
+
+TEST_F(UmqConnectorOpsTest, ConnectNegotiate_CpuAffinity_DisablesRoundRobin)
+{
+    GlobalSetting::UBS_HAND_SHAKE_MODE = UBHandshakeMode::UB_SOCK_OPT;
+    UmqSetting::UMQ_DEV_SCHEDULE_POLICY = dev_schedule_policy::CPU_AFFINITY;
+    UmqSocketPtr umqSocket = MakeRef<UmqSocket>(TEST_FD);
+    MOCKER_CPP(&SocketConnHelper::SendSocketData).stubs().will(invoke(&MockSendSocketDataSize));
+    MOCKER_CPP(&SocketConnHelper::RecvSocketData).stubs().will(invoke(&MockRecvSocketDataVersion));
+    MOCKER_CPP(&SocketConnHelper::RecvLengthPrefixed).stubs().will(invoke(&MockRecvLengthPrefixedRsp));
+    g_recvRspSocketIdCount = 1;
+    ock::ubs::Result ret = connector_.ConnectNegotiate(umqSocket);
+    EXPECT_EQ(ret, UBS_OK);
+    EXPECT_FALSE(connector_.use_round_robin_);
+    GlobalMockObject::verify();
+}
+
+TEST_F(UmqConnectorOpsTest, ConnectNegotiate_PrecreateTransModeMismatch_DiscardsPrecreated)
+{
+    GlobalSetting::UBS_HAND_SHAKE_MODE = UBHandshakeMode::UB_SOCK_OPT;
+    GlobalSetting::UBS_CONNECT_PRECREATE = true;
+    GlobalSetting::LINK_SELECTION_POLICY = LinkSelectionPolicy::BONDING_BACKUP;
+    MOCKER_CPP(&UmqSocket::CreateLocalUmq).stubs().will(invoke(&MockCreateLocalUmqForState));
+    UmqSocketPtr umqSocket = MakeRef<UmqSocket>(TEST_FD);
+    MOCKER_CPP(&SocketConnHelper::SendSocketData).stubs().will(invoke(&MockSendSocketDataSize));
+    MOCKER_CPP(&SocketConnHelper::RecvSocketData).stubs().will(invoke(&MockRecvSocketDataVersion));
+    MOCKER_CPP(&SocketConnHelper::RecvLengthPrefixed).stubs().will(invoke(&MockRecvLengthPrefixedRsp));
+    g_recvRspSocketIdCount = 1;
+    g_recvRspPeerTransMode = RC_TP; // 对端更高优先级 → min 后低于预建假设的本端 RM_TP → 丢弃预建
+    ock::ubs::Result ret = connector_.ConnectNegotiate(umqSocket);
+    EXPECT_EQ(ret, UBS_OK);
+    EXPECT_FALSE(connector_.precreate_done_);
     GlobalMockObject::verify();
 }
