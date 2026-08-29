@@ -922,6 +922,89 @@ target_sources(ubsocket_tx_unified_poller_test
     ubsocket_tx_unified_poller_test.cpp
 )
 
+add_executable(ubsocket_bigdata_test "")
+add_test(NAME ubsocket_bigdata_test COMMAND ubsocket_bigdata_test)
+set_target_properties(ubsocket_bigdata_test PROPERTIES RUNTIME_OUTPUT_DIRECTORY ${PROJECT_BINARY_DIR})
+
+target_compile_features(ubsocket_bigdata_test
+  PRIVATE
+    cxx_std_17
+)
+
+target_compile_definitions(ubsocket_bigdata_test
+  PRIVATE
+    UBSOCKET_UNIT_TEST
+)
+
+target_compile_options(ubsocket_bigdata_test
+  PRIVATE
+    -fno-access-control
+)
+
+target_include_directories(ubsocket_bigdata_test
+  PRIVATE
+    ${UBSOCKET_BASE_DIR}/csrc
+    ${UBSOCKET_BASE_DIR}/csrc/core
+    ${UBSOCKET_BASE_DIR}/csrc/core/umq
+    ${UBSOCKET_BASE_DIR}/csrc/common
+    ${UBSOCKET_BASE_DIR}/csrc/iobuf
+    ${UBSOCKET_BASE_DIR}/csrc/under_api
+    ${UBSOCKET_BASE_DIR}/csrc/profiling
+    ${UBSOCKET_BASE_DIR}/../hcom/umq/include/umq
+    ${UBSOCKET_BASE_DIR}/include
+)
+
+target_link_libraries(ubsocket_bigdata_test
+  PRIVATE
+    # 不链 boundscheck(securec 安全库): csrc 生产代码与测试代码均无 securec
+    # 函数调用,链了会给动态库版本引入多余 DT_NEEDED(见 SKILL.md §6 模板)
+    ubsocket_static
+    mockcpp
+    GTest::gtest_main
+    pthread
+)
+
+target_sources(ubsocket_bigdata_test
+  PRIVATE
+    ubsocket_bigdata_test.cpp
+)
+
+# ubsocket_bigdata_order.h 纯头 inline 辅助直测(拆分自 ubsocket_bigdata_test
+# §1, 依据 research §9.1): 零 mock 零 fixture 零 UMQ 调用, 不链
+# ubsocket_static/mockcpp, 仅 GTest::gtest_main(极轻形态, 仿 SKILL.md §6
+# converter-only 模板; 依赖 umq_pro_types.h/umq_types.h 纯类型头, 故保留
+# ${UBSOCKET_BASE_DIR}/../hcom/umq/include/umq include 路径)
+add_executable(ubsocket_bigdata_order_test "")
+add_test(NAME ubsocket_bigdata_order_test COMMAND ubsocket_bigdata_order_test)
+set_target_properties(ubsocket_bigdata_order_test PROPERTIES RUNTIME_OUTPUT_DIRECTORY ${PROJECT_BINARY_DIR})
+
+target_compile_features(ubsocket_bigdata_order_test
+  PRIVATE
+    cxx_std_17
+)
+
+target_compile_definitions(ubsocket_bigdata_order_test
+  PRIVATE
+    UBSOCKET_UNIT_TEST
+)
+
+target_include_directories(ubsocket_bigdata_order_test
+  PRIVATE
+    ${UBSOCKET_BASE_DIR}/csrc
+    ${UBSOCKET_BASE_DIR}/csrc/core
+    ${UBSOCKET_BASE_DIR}/../hcom/umq/include/umq
+)
+
+target_link_libraries(ubsocket_bigdata_order_test
+  PRIVATE
+    GTest::gtest_main
+)
+
+target_sources(ubsocket_bigdata_order_test
+  PRIVATE
+    ubsocket_bigdata_order_test.cpp
+)
+
 add_executable(ubsocket_link_trace_test "")
 add_test(NAME ubsocket_link_trace_test COMMAND ubsocket_link_trace_test)
 set_target_properties(ubsocket_link_trace_test PROPERTIES RUNTIME_OUTPUT_DIRECTORY ${PROJECT_BINARY_DIR})
