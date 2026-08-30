@@ -153,7 +153,19 @@ int ubs_poll(int fd, ubs_data_list_t *out)
                 break;
             }
             UBS_VLOG_ERR("ubs_poll GetAndPopQbuf failed, fd: %d, ret: %d, errno: %d\n", fd, ret, errno);
-            return -1; /* errno already set */
+            /* 无队列且对端已关：按 EOF 收尾而非 EAGAIN——否则边沿事件被消费后
+             * 再无唤醒，连接以"永远暂不可读"泄漏（issue#33 分析的伴生洞） */
+            if (peer_closed) {
+                errno = 0;
+                return 0;
+            }
+            /* errno 契约兜底：下层任何 <0 都应带非零 errno（GetAndPopQbuf 已
+             * 显式赋值）；此处再拦一道，0 一律视为暂不可读，绝不放行进
+             * brpc Controller::SetFailed 的 CHECK(error_code != 0)（issue#33） */
+            if (errno == 0) {
+                errno = EAGAIN;
+            }
+            return -1;
         }
         if (ret == 0 || qbuf == nullptr) {
             break; /* nothing more ready */

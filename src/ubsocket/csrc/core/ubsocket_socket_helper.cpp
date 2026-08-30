@@ -19,6 +19,7 @@
 #include <mutex>
 #include <vector>
 #include "common/ubsocket_lock.h"
+#include "common/ubsocket_thread_errno.h"
 
 namespace ock {
 namespace ubs {
@@ -473,17 +474,23 @@ ssize_t SocketConnHelper::SendSocketData(int fd, const void *buf, size_t size, u
 
     while (total != 0) {
         sent = LibcApi::send(fd, cur, total, MSG_NOSIGNAL);
+        /* issue#33：本循环含 bthread 停泊点（EventWait / PollerYield），停泊后可能
+         * 迁移 pthread，而高优化构建会把 __errno_location() 按函数缓存——迁移后
+         * errno 宏读写的全是旧 pthread 的 TLS（现网 753×753：真实 ECONNREFUSED
+         * 被读成陈值 0）。故本循环所有 errno 访问一律经 ThreadErrno/SetThreadErrno
+         * （独立编译单元、禁内联）现取现写，紧贴各自的系统调用。 */
+        const int send_err = ThreadErrno();
         if (sent >= 0) {
             total -= sent;
             cur += sent;
             continue;
         }
 
-        if (errno == EAGAIN || errno == EWOULDBLOCK) {
+        if (send_err == EAGAIN || send_err == EWOULDBLOCK) {
             uint64_t now_ms = GetTimeMs();
             uint64_t elapsed_ms = now_ms - start_ms;
             if (elapsed_ms >= timeout_ms) {
-                errno = ETIMEDOUT;
+                SetThreadErrno(ETIMEDOUT);
                 return sent;
             }
 
@@ -496,30 +503,31 @@ ssize_t SocketConnHelper::SendSocketData(int fd, const void *buf, size_t size, u
             PollerYield();
             uint32_t remaining_ms = std::min(timeout_ms - elapsed_ms, static_cast<uint64_t>(SEND_RECV_POLL_SLICE_MS));
             int poll_ret = poll(&pfd, 1, remaining_ms);
+            const int poll_err = ThreadErrno();
             if (poll_ret > 0) {
                 continue;
             }
             if (poll_ret == 0) {
                 PollerYield();
-            } else if (errno == EINTR) {
+            } else if (poll_err == EINTR) {
                 continue;
             } else {
-                UBS_VLOG_ERR("poll() failed, ret: %d, errno: %d, errmsg: %s, fd: %d\n", poll_ret, errno,
-                             Func::Error2Str(errno), fd);
+                UBS_VLOG_ERR("poll() failed, ret: %d, errno: %d, errmsg: %s, fd: %d\n", poll_ret, poll_err,
+                             Func::Error2Str(poll_err), fd);
+                SetThreadErrno(poll_err);
                 return sent;
             }
         } else {
             /* Snapshot before anything (the log gate included) can clobber
              * errno — issue #30 client logs showed "ret:-1, errno:0/EROFS"
              * where the true cause was ECONNREFUSED/EPIPE. */
-            const int send_errno = errno;
-            if (send_errno == EINTR) {
+            if (send_err == EINTR) {
                 continue;
             }
 
-            UBS_VLOG_ERR("send() failed, ret: %zd, errno: %d, errmsg: %s, sent: %zd\n", sent, send_errno,
-                         Func::Error2Str(send_errno), sent);
-            errno = send_errno;
+            UBS_VLOG_ERR("send() failed, ret: %zd, errno: %d, errmsg: %s, sent: %zd\n", sent, send_err,
+                         Func::Error2Str(send_err), sent);
+            SetThreadErrno(send_err);
             return sent;
         }
     }
@@ -541,6 +549,8 @@ ssize_t SocketConnHelper::RecvSocketData(int fd, const void *buf, size_t size, u
 
     while (total != 0) {
         received = LibcApi::recv(fd, cur, total, MSG_NOSIGNAL);
+        /* issue#33：errno 访问纪律同 SendSocketData——停泊点后经不透明访问器现取现写 */
+        const int recv_err = ThreadErrno();
         if (received > 0) {
             total -= received;
             cur += received;
@@ -552,11 +562,11 @@ ssize_t SocketConnHelper::RecvSocketData(int fd, const void *buf, size_t size, u
             return 0;
         }
 
-        if (errno == EAGAIN || errno == EWOULDBLOCK) {
+        if (recv_err == EAGAIN || recv_err == EWOULDBLOCK) {
             uint64_t now_ms = GetTimeMs();
             uint64_t elapsed_ms = now_ms - start_ms;
             if (elapsed_ms >= timeout_ms) {
-                errno = ETIMEDOUT;
+                SetThreadErrno(ETIMEDOUT);
                 return received;
             }
 
@@ -573,24 +583,27 @@ ssize_t SocketConnHelper::RecvSocketData(int fd, const void *buf, size_t size, u
             PollerYield();
             uint32_t remaining_ms = std::min(timeout_ms - elapsed_ms, static_cast<uint64_t>(SEND_RECV_POLL_SLICE_MS));
             int poll_ret = poll(&pfd, 1, remaining_ms);
+            const int poll_err = ThreadErrno();
             if (poll_ret > 0) {
                 continue;
             }
             if (poll_ret == 0) {
                 PollerYield();
-            } else if (errno == EINTR) {
+            } else if (poll_err == EINTR) {
                 continue;
             } else {
-                UBS_VLOG_ERR("poll() failed, ret: %d, errno: %d, errmsg: %s, fd: %d\n", poll_ret, errno,
-                             Func::Error2Str(errno), fd);
+                UBS_VLOG_ERR("poll() failed, ret: %d, errno: %d, errmsg: %s, fd: %d\n", poll_ret, poll_err,
+                             Func::Error2Str(poll_err), fd);
+                SetThreadErrno(poll_err);
                 return received;
             }
         } else {
-            if (errno == EINTR) {
+            if (recv_err == EINTR) {
                 continue;
             }
-            UBS_VLOG_ERR("recv() failed, ret: %zd, errno: %d, errmsg: %s, received: %zd, fd: %d\n", received, errno,
-                         Func::Error2Str(errno), received, fd);
+            UBS_VLOG_ERR("recv() failed, ret: %zd, errno: %d, errmsg: %s, received: %zd, fd: %d\n", received, recv_err,
+                         Func::Error2Str(recv_err), received, fd);
+            SetThreadErrno(recv_err);
             return received;
         }
     }
