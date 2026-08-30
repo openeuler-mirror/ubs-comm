@@ -161,6 +161,8 @@ static void ResetFakeState()
     g_recvLenPrefRet = UBS_OK;
     g_negoReq = NegotiateReq{};
     g_remoteCpMsg = CpMsg{};
+    /* 收端新增 size==0 拒收后，默认桩必须携带合法长度（魔数由 CpMsg 成员默认值自带） */
+    g_remoteCpMsg.queue_bind_info_size = 100;
     g_otherRouteMsg = OtherRouteMessage{};
 }
 
@@ -446,6 +448,30 @@ TEST_F(UmqAcceptorOpsTest, DoUbAccept_RemoteBindInfoTooLarge_ReturnsError)
     MOCKER(&SocketBase::GenerateSocketCommOps).stubs().will(returnValue(static_cast<ock::ubs::Result>(UBS_OK)));
     MOCKER_CPP(::umq_bind_info_get).stubs().will(returnValue(100u));
     g_remoteCpMsg.queue_bind_info_size = UMQ_BIND_INFO_SIZE_MAX + 1;
+    umq_used_ports_t usedPorts = {};
+    EXPECT_EQ(acceptor_.DoUbAccept(socketPtr_, usedPorts), UBS_ERROR);
+}
+
+TEST_F(UmqAcceptorOpsTest, DoUbAccept_MisalignedMagic_ReturnsError)
+{
+    /* issue#32 现网形态：错位小帧（如重试轮 OtherRouteMessage）被零填充成 CpMsg——
+     * 魔数必然不符，必须在喂给 umq_bind 之前拒收 */
+    InstallSocketDataFakes();
+    MOCKER_CPP(&UmqSocket::CreateLocalUmq).stubs().will(returnValue(static_cast<ock::ubs::Result>(UBS_OK)));
+    MOCKER(&SocketBase::GenerateSocketCommOps).stubs().will(returnValue(static_cast<ock::ubs::Result>(UBS_OK)));
+    MOCKER_CPP(::umq_bind_info_get).stubs().will(returnValue(100u));
+    g_remoteCpMsg.protocol_negotiation = 0x2; /* 形如 UBHandshakeState 的枚举值 */
+    umq_used_ports_t usedPorts = {};
+    EXPECT_EQ(acceptor_.DoUbAccept(socketPtr_, usedPorts), UBS_ERROR);
+}
+
+TEST_F(UmqAcceptorOpsTest, DoUbAccept_ZeroBindInfoSize_ReturnsError)
+{
+    InstallSocketDataFakes();
+    MOCKER_CPP(&UmqSocket::CreateLocalUmq).stubs().will(returnValue(static_cast<ock::ubs::Result>(UBS_OK)));
+    MOCKER(&SocketBase::GenerateSocketCommOps).stubs().will(returnValue(static_cast<ock::ubs::Result>(UBS_OK)));
+    MOCKER_CPP(::umq_bind_info_get).stubs().will(returnValue(100u));
+    g_remoteCpMsg.queue_bind_info_size = 0;
     umq_used_ports_t usedPorts = {};
     EXPECT_EQ(acceptor_.DoUbAccept(socketPtr_, usedPorts), UBS_ERROR);
 }

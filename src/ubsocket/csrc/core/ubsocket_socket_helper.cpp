@@ -620,6 +620,14 @@ Result SocketConnHelper::RecvLengthPrefixed(int fd, void *body, uint32_t obj_siz
                      Func::Error2Str(errno));
         return UBS_ERROR;
     }
+    /* 越界必须在读 body 之前判：控制面存在裸 4 字节 ack 与前缀帧同流的场景，错位时
+     * ack 值会被当成前缀读到——若先读 body 再判，会在死流上阻塞满 timeout_ms 才失败 */
+    constexpr uint32_t kMaxDiscardBytes = 64 * 1024;
+    if (body_len > obj_size && body_len - obj_size > kMaxDiscardBytes) {
+        UBS_VLOG_ERR("RecvLengthPrefixed body_len overflow, fd=%d, body_len=%u, obj_size=%u, excess=%u", fd,
+                     body_len, obj_size, body_len - obj_size);
+        return UBS_ERROR;
+    }
     uint32_t read_len = std::min(body_len, obj_size);
     std::vector<uint8_t> buf(read_len);
     if (RecvSocketData(fd, buf.data(), read_len, timeout_ms) != static_cast<int>(read_len)) {
@@ -632,12 +640,6 @@ Result SocketConnHelper::RecvLengthPrefixed(int fd, void *body, uint32_t obj_siz
         memset(static_cast<uint8_t *>(body) + read_len, 0, obj_size - read_len);
     }
     if (body_len > obj_size) {
-        constexpr uint32_t kMaxDiscardBytes = 64 * 1024;
-        if (body_len - obj_size > kMaxDiscardBytes) {
-            UBS_VLOG_ERR("RecvLengthPrefixed body_len overflow, fd=%d, body_len=%u, obj_size=%u, excess=%u", fd,
-                         body_len, obj_size, body_len - obj_size);
-            return UBS_ERROR;
-        }
         uint32_t discard_len = body_len - obj_size;
         std::vector<uint8_t> discard(discard_len);
         if (RecvSocketData(fd, discard.data(), discard_len, timeout_ms) != static_cast<int>(discard_len)) {

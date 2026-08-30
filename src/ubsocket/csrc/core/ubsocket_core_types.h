@@ -226,6 +226,13 @@ public:
     virtual Result ProcessEpollEvent(struct epoll_event &event) = 0;
     DEFINE_REF_OPERATION_FUNC
 
+    /* 引用是否仅剩调用方一份：retire 收尾用（close(fd) 押后到独占时刻）。
+     * 前提：socket 已从 ArraySet 摘除（OverrideItem），引用只减不增，读到 1 即稳定 */
+    ALWAYS_INLINE bool SoleRef() const
+    {
+        return __atomic_load_n(&ref_count_, __ATOMIC_ACQUIRE) == 1;
+    }
+
 public:
     DECLARE_REF_COUNT_VARIABLE;                               /* ref count int16_t */
     int raw_socket_ = -1;                                     /* fd of raw socket */

@@ -414,11 +414,15 @@ TEST_F(TxUnifiedPollerTest, RetireSocket_RunningPoller_DefersReleaseUntilRetireS
     EXPECT_EQ(poller.RetiredCount(), 1u);
     EXPECT_FALSE(umqSock->IsRetiring());
 
-    // Never bound a remote → RetireStep completes on the first call and the
-    // reaper's ref is dropped (the test still holds its own, so no dtor yet).
+    // Never bound a remote → RetireStep completes on the first call，但本测试
+    // 仍持一份引用：释放（连同随之的 close）押后到引用独占（issue#32 fd 复用）。
+    EXPECT_FALSE(poller.RetireSweep());
+    EXPECT_EQ(poller.RetiredCount(), 1u);
+    EXPECT_TRUE(umqSock->IsRetiring());
+
+    umqSock = nullptr; // 滞留引用放手 → 下一轮释放
     EXPECT_TRUE(poller.RetireSweep());
     EXPECT_EQ(poller.RetiredCount(), 0u);
-    EXPECT_TRUE(umqSock->IsRetiring());
 
     EXPECT_FALSE(poller.RetireSweep()); // idempotent
     poller.started_.store(false, std::memory_order_relaxed);
@@ -451,7 +455,12 @@ TEST_F(TxUnifiedPollerTest, RetireSocket_FdClosedOnlyAtRelease)
     // Still parked → fd must still be valid.
     EXPECT_EQ(fcntl(retired_fd, F_GETFD), 0) << "fd closed too early (before UMQ teardown)";
 
-    // Release (never-bound socket → done on first sweep) → fd closed by the reaper path.
+    // 首轮已 drain，但本测试仍持引用：号码继续保留——此刻 close 会让内核把号码
+    // 复用到仍被旧 socket 拥有的数据面槽位上（issue#32 连环拒绝的窗口）。
+    EXPECT_FALSE(poller.RetireSweep());
+    EXPECT_EQ(fcntl(retired_fd, F_GETFD), 0) << "fd closed while socket still referenced";
+
+    umqSock = nullptr; // 独占 → 释放 + 关号
     EXPECT_TRUE(poller.RetireSweep());
     EXPECT_EQ(poller.RetiredCount(), 0u);
     EXPECT_EQ(fcntl(retired_fd, F_GETFD), -1) << "fd must be closed at release";
@@ -480,6 +489,7 @@ TEST_F(TxUnifiedPollerTest, RetireSweep_BoundedByRetireBatch)
         EXPECT_TRUE(poller.RetireSocket(-1, RefConvert<UmqSocket, Socket>(s)));
     }
     ASSERT_EQ(poller.RetiredCount(), n);
+    keep_alive.clear(); // 放手滞留引用：本测试只验证 batch 上限，不验证押后
 
     EXPECT_TRUE(poller.RetireSweep());
     EXPECT_EQ(poller.RetiredCount(), 1u); // one left for the next paced round
@@ -1412,6 +1422,65 @@ TEST_F(TxUnifiedPollerTest, StopReaper_WithLeftovers_ReleasesInline)
     LibcApi::close_ptr = nullptr;
 }
 
+// --- RetireSweep: 外部引用滞留时押后 close，独占后才释放（issue#32 fd 复用连环拒） ---
+TEST_F(TxUnifiedPollerTest, RetireSweep_RefPinned_DefersCloseUntilSole)
+{
+    auto &poller = TxCqePoller::Instance();
+    LibcApi::close_ptr = ::close;
+
+    int pfd[2] = {-1, -1};
+    ASSERT_EQ(pipe(pfd), 0);
+
+    UmqSocketPtr pinned = MakeRef<UmqSocket>(TEST_FD); /* 模拟 brpc 侧滞留引用 */
+    {
+        std::lock_guard<std::mutex> lk(poller.retire_mutex_);
+        poller.retired_.push_back(TxCqePoller::RetiredSocket{
+            RefConvert<UmqSocket, Socket>(pinned), pfd[0],
+            SocketConnHelper::GetTimeMs() + 60000}); /* deadline 远：不触发兜底 */
+    }
+
+    /* 未独占：release 与 close 都必须押后 —— fd 不关，号码就不会被内核复用 */
+    EXPECT_FALSE(poller.RetireSweep());
+    EXPECT_EQ(poller.RetiredCount(), 1u);
+    EXPECT_NE(fcntl(pfd[0], F_GETFD), -1);
+
+    pinned = nullptr; /* 滞留引用放手 → 独占 */
+    EXPECT_TRUE(poller.RetireSweep());
+    EXPECT_EQ(poller.RetiredCount(), 0u);
+    EXPECT_EQ(fcntl(pfd[0], F_GETFD), -1); /* 独占后才关号 */
+    EXPECT_EQ(errno, EBADF);
+
+    close(pfd[1]);
+    LibcApi::close_ptr = nullptr;
+}
+
+// --- RetireSweep: 引用被长期持有的 deadline 兜底 —— 先空槽再关号，不无限押后 ---
+TEST_F(TxUnifiedPollerTest, RetireSweep_RefPinnedPastDeadline_FreesSlotAndCloses)
+{
+    auto &poller = TxCqePoller::Instance();
+    LibcApi::close_ptr = ::close;
+
+    int pfd[2] = {-1, -1};
+    ASSERT_EQ(pipe(pfd), 0);
+
+    UmqSocketPtr pinned = MakeRef<UmqSocket>(TEST_FD);
+    {
+        std::lock_guard<std::mutex> lk(poller.retire_mutex_);
+        poller.retired_.push_back(TxCqePoller::RetiredSocket{
+            RefConvert<UmqSocket, Socket>(pinned), pfd[0], 0}); /* deadline 已过 */
+    }
+
+    EXPECT_TRUE(poller.RetireSweep());
+    EXPECT_EQ(poller.RetiredCount(), 0u);
+    EXPECT_EQ(fcntl(pfd[0], F_GETFD), -1);
+    EXPECT_EQ(errno, EBADF);
+    EXPECT_TRUE(pinned->RetireDrained()); /* 对象仍存活于滞留引用，槽位已按兜底清空 */
+
+    pinned = nullptr;
+    close(pfd[1]);
+    LibcApi::close_ptr = nullptr;
+}
+
 // --- PollAllSockets: socket null in active set → continue ---
 TEST_F(TxUnifiedPollerTest, PollAllSockets_NullSocketInActive_Continue)
 {
@@ -1776,6 +1845,7 @@ TEST_F(TxUnifiedPollerTest, RetireSweep_NonUmqSocket_Released)
     UmqSocketPtr umqSock = MakeRef<UmqSocket>(TEST_FD);
     umqSock->state_.store(SOCK_STAT_CLOSE, std::memory_order_relaxed);
     EXPECT_TRUE(poller.RetireSocket(pfd[0], RefConvert<UmqSocket, Socket>(umqSock)));
+    umqSock = nullptr; // 引用独占后 release 才放行（押后语义见 RefPinned 系列）
     // RetireSweep: umqSock != nullptr, RetireStep returns true (state=CLOSE) → done
     EXPECT_TRUE(poller.RetireSweep());
     // fd should be closed
@@ -1833,8 +1903,9 @@ TEST_F(TxUnifiedPollerTest, RetireSweep_NotDoneOverBatchCap_Kept)
         }
     }
 
-    // RetireSweep: all not done (state=INIT, RetireStep returns false), deadline far future
-    // → none released → keep all → progress=false
+    keep.clear(); // 放手滞留引用：本测试验证 batch 上限，不验证押后
+
+    // RetireSweep: never-bound → done on first step; released up to kRetireBatch
     EXPECT_TRUE(poller.RetireSweep());
     EXPECT_EQ(poller.RetiredCount(), 1u);
 
