@@ -243,6 +243,24 @@ protected:
     UmqSocket sock_{TEST_FD};
 };
 
+// ==================== GetAndPopQbuf errno 契约 ====================
+
+/* issue#33（0830 753×753 core）：rxQueue 空指针分支曾裸返 -1，线程残留 errno（可为 0）
+ * 经 ubs_poll → DoUbsNativeRead → OnUbNativeMessages 透传进 brpc
+ * Controller::SetFailed 的 CHECK(error_code != 0)，整进程 abort。
+ * 契约：本函数任何 <0 返回都必须携带非零 errno；空队列语义 = EAGAIN（已注册
+ * 未就绪的暂态，与 PollRegisteredSocketWithoutQueueReturnsEagain 一致——
+ * 此前靠 MSG_PEEK 的 EAGAIN 残留碰巧兑现，本测试把它钉成显式契约）。 */
+TEST_F(UmqSocketTest, GetAndPopQbuf_NullRxQueue_SetsExplicitEagain)
+{
+    umq_buf_t *buf = nullptr;
+    ASSERT_EQ(sock_.rxQueue, nullptr); /* 新建 socket 未走建链，rxQueue 天然为空 */
+    errno = 0;                         /* 复刻现场：残留 errno 恰为 0 */
+    EXPECT_EQ(sock_.GetAndPopQbuf(&buf, 1), -1);
+    EXPECT_EQ(errno, EAGAIN);
+    GlobalMockObject::verify();
+}
+
 // ==================== ShouldRegisterTxEvent ====================
 
 TEST_F(UmqSocketTest, ShouldRegisterTxEvent_Single_ValidHandle_ReturnsTrue)

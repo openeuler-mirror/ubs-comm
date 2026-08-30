@@ -17,6 +17,7 @@
 #include "common/ubsocket_defines.h"
 #include "common/ubsocket_global_setting.h"
 #include "common/ubsocket_lock.h"
+#include "common/ubsocket_thread_errno.h"
 #include "core/ubsocket_socket_helper.h"
 #include "ubsocket_errno.h"
 #include "under_api/dl_libc_api.h"
@@ -829,6 +830,20 @@ TEST_F(SocketConnHelperTest, RecvLengthPrefixed_PoisonedAckAsPrefix_FailsBeforeB
 
     EXPECT_EQ(SocketConnHelper::RecvLengthPrefixed(TEST_FD_100, body, TEST_OBJ_SIZE, TEST_TIMEOUT_50_MS), UBS_ERROR);
     EXPECT_EQ(g_recvScriptPos, 1u);
+}
+
+/* ==================== ThreadErrno 不透明访问器（issue#33） ==================== */
+
+TEST_F(SocketConnHelperTest, ThreadErrno_RoundTripAndMacroAlias)
+{
+    SetThreadErrno(0);
+    EXPECT_EQ(ThreadErrno(), 0);
+    SetThreadErrno(ECONNREFUSED);
+    EXPECT_EQ(ThreadErrno(), ECONNREFUSED);
+    errno = EPIPE; /* 宏路径与访问器路径必须指向同一 TLS 槽位 */
+    EXPECT_EQ(ThreadErrno(), EPIPE);
+    SetThreadErrno(0);
+    EXPECT_EQ(errno, 0);
 }
 
 /* ======================== FlushSocketMsg ======================== */

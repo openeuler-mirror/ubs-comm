@@ -773,6 +773,13 @@ int UmqSocket::GetAndPopQbuf(umq_buf_t **buf, uint32_t max_buf_size)
 {
     if (rxQueue == nullptr) {
         UBS_VLOG_ERR("GetAndPopQbuf failed, rx queue is null, fd: %d, ret: %d\n", raw_socket_, -1);
+        /* errno 契约：ubs_poll 对本函数的 <0 返回按"errno 已设置"透传给 brpc；
+         * 裸 -1 会把线程残留 errno（可能为 0）一路送进 Controller::SetFailed 的
+         * CHECK(error_code != 0)——0830 现网 753×753 全进程 abort 即此路（issue#33）。
+         * 语义取 EAGAIN：已注册未就绪（建链完成前的暂态窗口）= 暂不可读，
+         * 与既有契约测试 PollRegisteredSocketWithoutQueueReturnsEagain 一致——
+         * 此前该语义靠入口 MSG_PEEK 的 EAGAIN 残留碰巧兑现，残留非 EAGAIN 即事故 */
+        errno = EAGAIN;
         return -1;
     }
 
@@ -783,7 +790,9 @@ int UmqSocket::GetAndPopQbuf(umq_buf_t **buf, uint32_t max_buf_size)
     }
     UBS_VLOG_ERR("GetAndPopQbuf failed, fd: %d, ret: %d\n", raw_socket_, static_cast<int>(ret));
     errno = std::abs(static_cast<int>(ret));
-    ;
+    if (errno == 0) { /* 同上契约：任何 <0 返回都必须带非零 errno */
+        errno = EIO;
+    }
     return UBS_ERROR;
 }
 
