@@ -805,15 +805,30 @@ TEST_F(SocketConnHelperTest, RecvLengthPrefixed_DiscardFail_ReturnsError)
 
 TEST_F(SocketConnHelperTest, RecvLengthPrefixed_Overflow_ReturnsError)
 {
-    /* excess = bodyLen - obj_size 超过 kMaxDiscardBytes(64KB) → 拒绝丢弃，报错 */
+    /* excess = bodyLen - obj_size 超过 kMaxDiscardBytes(64KB) → 拒绝丢弃，报错。
+     * 且必须在读 body 之前失败（脚本只消费前缀一步）——否则错位流上会阻塞满 timeout */
     constexpr uint32_t bodyLen = TEST_OBJ_SIZE + K_MAX_DISCARD_BYTES + 1;
     uint8_t body[TEST_OBJ_SIZE] = {0};
 
-    g_recvScript = {{static_cast<ssize_t>(sizeof(bodyLen)), 0, bodyLen},
-                    {static_cast<ssize_t>(TEST_OBJ_SIZE), 0, 0}};
+    g_recvScript = {{static_cast<ssize_t>(sizeof(bodyLen)), 0, bodyLen}};
     MOCKER(&LibcApi::recv).stubs().will(invoke(&ScriptedRecv));
 
     EXPECT_EQ(SocketConnHelper::RecvLengthPrefixed(TEST_FD_100, body, TEST_OBJ_SIZE, TEST_TIMEOUT_50_MS), UBS_ERROR);
+    EXPECT_EQ(g_recvScriptPos, 1u);
+}
+
+TEST_F(SocketConnHelperTest, RecvLengthPrefixed_PoisonedAckAsPrefix_FailsBeforeBodyRead)
+{
+    /* issue#32 现网形态：控制面错位后，对端裸发的 4 字节 ack（带错误掩码的 Result）
+     * 被当成长度前缀。前缀值巨大 → 必须立即失败，不得再对 body 发起阻塞读 */
+    constexpr uint32_t poisonedAck = 0x40000014U;
+    uint8_t body[TEST_OBJ_SIZE] = {0};
+
+    g_recvScript = {{static_cast<ssize_t>(sizeof(poisonedAck)), 0, poisonedAck}};
+    MOCKER(&LibcApi::recv).stubs().will(invoke(&ScriptedRecv));
+
+    EXPECT_EQ(SocketConnHelper::RecvLengthPrefixed(TEST_FD_100, body, TEST_OBJ_SIZE, TEST_TIMEOUT_50_MS), UBS_ERROR);
+    EXPECT_EQ(g_recvScriptPos, 1u);
 }
 
 /* ======================== FlushSocketMsg ======================== */

@@ -558,8 +558,16 @@ Result UmqConnectorOps::DoUbConnect(const UmqSocketPtr &umq_socket, umq_used_por
                      EID_ARGS(umq_conn_info_.peer_eid), umq_conn_info_.peer_ip, raw_fd_);
         return UBS_ERROR;
     }
-    if (remote_cp_msg.queue_bind_info_size > UMQ_BIND_INFO_SIZE_MAX) {
-        UBS_VLOG_ERR("Receive remote invalid control message,Peer eid:" EID_FMT ",Peer IP:%s, fd: %d",
+    /* 串台防御：与 accept 侧对称——魔数不符即控制面已错位，立即失败（见 DoUbAccept） */
+    if (remote_cp_msg.protocol_negotiation != CONTROL_PLANE_PROTOCOL_NEGOTIATION) {
+        UBS_VLOG_ERR("Receive misaligned control message, magic: 0x%llx,Peer eid:" EID_FMT ",Peer IP:%s, fd: %d",
+                     static_cast<unsigned long long>(remote_cp_msg.protocol_negotiation),
+                     EID_ARGS(umq_conn_info_.peer_eid), umq_conn_info_.peer_ip, raw_fd_);
+        return UBS_ERROR;
+    }
+    if (remote_cp_msg.queue_bind_info_size == 0 || remote_cp_msg.queue_bind_info_size > UMQ_BIND_INFO_SIZE_MAX) {
+        UBS_VLOG_ERR("Receive remote invalid control message, bind info len: %lu,Peer eid:" EID_FMT ",Peer IP:%s, fd: %d",
+                     static_cast<unsigned long>(remote_cp_msg.queue_bind_info_size),
                      EID_ARGS(umq_conn_info_.peer_eid), umq_conn_info_.peer_ip, raw_fd_);
         return UBS_ERROR;
     }

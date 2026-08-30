@@ -394,6 +394,13 @@ public:
     {
         return retiring_.load(std::memory_order_acquire);
     }
+
+    /* retire 已推进到"无在途 WR"。仅 reaper 线程读写（retire_drained_ 无原子），
+     * 供 RetireSweep 的 deadline 兜底判断（提前释放数据面槽位的安全前提） */
+    bool RetireDrained() const noexcept
+    {
+        return retire_drained_;
+    }
     int AddQbuf(umq_buf_t *qbuf);
     int GetAndPopQbuf(umq_buf_t **buf, uint32_t max_buf_size);
     void FlushRxQueue();

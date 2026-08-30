@@ -438,7 +438,18 @@ bool TxCqePoller::RetireSweep() noexcept
         if (umqSock != nullptr) {
             done = exiting || umqSock->RetireStep() || now_ms >= entry.deadline_ms;
         }
-        if (done && (released < kRetireBatch || exiting)) {
+        /* fd 号与对象同生共死：外部（如 brpc 健康检查）仍持引用时，此处 close(fd)
+         * 会让内核立即复用号码，而对象与其数据面槽位未亡——新 accept 在同一槽位上
+         * 撞 stale owner 被连环拒绝（issue#32 fd 605/704 现场，同一 owner 钉死槽位
+         * 13s+）。FIN 已在 wrapper close 的 shutdown() 发出，押后 close 无对端可见
+         * 影响；socket 已从 ArraySet 摘除，引用只减不增，等到独占即可。deadline
+         * 兜底：drained 后先空槽再关号（访问器 owner 判空安全），号码复用无害。 */
+        bool close_safe = exiting || umqSock == nullptr || entry.sock->SoleRef();
+        if (done && !close_safe && now_ms >= entry.deadline_ms && umqSock->RetireDrained()) {
+            umqSock->ReleaseDataPlane();
+            close_safe = true;
+        }
+        if (done && close_safe && (released < kRetireBatch || exiting)) {
             ++released;
             progress = true;
             const int fd = entry.fd;
@@ -450,7 +461,7 @@ bool TxCqePoller::RetireSweep() noexcept
                 LibcApi::close(fd);
             }
         } else {
-            /* not drained yet, or drained but over this round's release cap */
+            /* not drained yet, drained but ref-pinned (close deferred), or over cap */
             keep.push_back(std::move(entry));
         }
     }

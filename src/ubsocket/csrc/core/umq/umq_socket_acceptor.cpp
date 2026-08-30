@@ -249,8 +249,16 @@ Result UmqAcceptorOps::DoUbAccept(SocketPtr socketPtr, umq_used_ports_t &used_po
         UBS_VLOG_ERR("Failed to receive remote control message, fd: %d\n", fd);
         return UBS_ERROR;
     }
-    if (remote_cp_msg.queue_bind_info_size > UMQ_BIND_INFO_SIZE_MAX) {
-        UBS_VLOG_ERR("Receive remote invalid control message, fd: %d\n", fd);
+    /* 串台防御：CpMsg 槽位可能读到错位的其它控制帧（短帧被零填充、或裸 ack 污染后的
+     * 残流）。魔数不符即控制面已错位，立即失败，绝不把垃圾长度喂给 umq_bind */
+    if (remote_cp_msg.protocol_negotiation != CONTROL_PLANE_PROTOCOL_NEGOTIATION) {
+        UBS_VLOG_ERR("Receive misaligned control message, magic: 0x%llx, fd: %d\n",
+                     static_cast<unsigned long long>(remote_cp_msg.protocol_negotiation), fd);
+        return UBS_ERROR;
+    }
+    if (remote_cp_msg.queue_bind_info_size == 0 || remote_cp_msg.queue_bind_info_size > UMQ_BIND_INFO_SIZE_MAX) {
+        UBS_VLOG_ERR("Receive remote invalid control message, bind info len: %lu, fd: %d\n",
+                     static_cast<unsigned long>(remote_cp_msg.queue_bind_info_size), fd);
         return UBS_ERROR;
     }
     UBS_VLOG_DEBUG("recv remote control message, fd: %d, cp msg size: %zu, bind info len: %lu\n", fd,
