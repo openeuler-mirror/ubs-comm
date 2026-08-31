@@ -521,8 +521,14 @@ Result UmqConnectorOps::DoUbConnect(const UmqSocketPtr &umq_socket, umq_used_por
         ret = umq_socket->CreateLocalUmq(&eid, used_ports, topo_type_);
     }
 
-    if (ret != UBS_OK || SocketBase::GenerateSocketCommOps(socket) != UBS_OK) {
+    if (ret != UBS_OK) {
         UBS_VLOG_ERR("Failed to create umq,Peer eid:" EID_FMT ",Peer IP:%s, fd: %d\n",
+                     EID_ARGS(umq_conn_info_.peer_eid), umq_conn_info_.peer_ip, raw_fd_);
+        return ret;
+    }
+    ret = SocketBase::GenerateSocketCommOps(socket);
+    if (ret != UBS_OK) {
+        UBS_VLOG_ERR("Failed to generate socket comm ops,Peer eid:" EID_FMT ",Peer IP:%s, fd: %d\n",
                      EID_ARGS(umq_conn_info_.peer_eid), umq_conn_info_.peer_ip, raw_fd_);
         return ret;
     }

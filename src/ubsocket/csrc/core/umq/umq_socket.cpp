@@ -220,6 +220,10 @@ Result UmqSocket::CreateLocalUmq(const umq_eid_t *conn_eid, umq_used_ports_t &us
         }
     }
 
+    // 资源创建分界点:CreateSubUmq 内部调用 umq_create,从这里才开始分配真实的 UMQ 硬件资源
+    // (queue/jetty/JFR/JFC)。此前的代码只是在填充 queue_cfg 配置 + 本地校验,无资源可清理,失败直接 return;
+    // 此处成功后 umq_handle_ 变为有效 handle,后续任何失败路径都必须 DestroyLocalUmq() 释放,否则硬件 handle 泄露。
+    
     umq_handle_ = CreateSubUmq(&queue_cfg, &local_eid);
     if (umq_handle_ == UMQ_INVALID_HANDLE) {
         int savedErrno = errno;
@@ -233,6 +237,8 @@ Result UmqSocket::CreateLocalUmq(const umq_eid_t *conn_eid, umq_used_ports_t &us
     if (fcRet != UBS_OK) {
         UBS_VLOG_ERR("RegisterFcTxEvent() failed, ret: %llu, fd: %d\n", static_cast<unsigned long long>(fcRet),
                      raw_socket_);
+        // umq_handle_ 已创建，销毁避免硬件 handle 泄露（UnregisterFcTxEvent 兜底清理半程注册的 FC 事件）
+        DestroyLocalUmq();
         return UBS_ERROR | UBS_DEGRADABLE_MASK;
     }
     // 防御 rxQueue 指针覆盖泄露(泄漏点 D):DoUbConnectRetry 二次 CreateLocalUmq 时,
@@ -240,6 +246,8 @@ Result UmqSocket::CreateLocalUmq(const umq_eid_t *conn_eid, umq_used_ports_t &us
     rxQueue.reset(new (std::nothrow) UmqBufferReceiveQueue());
     if (rxQueue == nullptr) {
         UBS_VLOG_ERR("Failed to init share jfr rx queue for fd: %d \n", raw_socket_);
+        // umq_handle_ 已创建，销毁避免硬件 handle 泄露
+        DestroyLocalUmq();
         return UBS_INIT_SHARED_JFR_RX_QUEUE;
     }
 
@@ -253,6 +261,8 @@ Result UmqSocket::CreateLocalUmq(const umq_eid_t *conn_eid, umq_used_ports_t &us
             PROF_END(UMQ_INTERRUPT_FD_GET, false);
             UBS_VLOG_ERR("[UMQ_API] Failed to get TX interrupt fd, local umq: %llu\n",
                          static_cast<unsigned long long>(umq_handle_));
+            // umq_handle_ 已创建，销毁避免硬件 handle 泄露
+            DestroyLocalUmq();
             return UBS_ERROR;
         }
         PROF_END(UMQ_INTERRUPT_FD_GET, true);
@@ -263,6 +273,8 @@ Result UmqSocket::CreateLocalUmq(const umq_eid_t *conn_eid, umq_used_ports_t &us
             PROF_END(UMQ_REARM_INTERRUPT, false);
             UBS_VLOG_ERR("[UMQ_API] Failed to enable solicited mode for umq: %llu\n",
                          static_cast<unsigned long long>(umq_handle_));
+            // umq_handle_ 已创建，销毁避免硬件 handle 泄露
+            DestroyLocalUmq();
             return UBS_ERROR;
         }
         PROF_END(UMQ_REARM_INTERRUPT, true);

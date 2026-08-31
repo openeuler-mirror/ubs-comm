@@ -1125,9 +1125,8 @@ TEST_F(UmqConnectorOpsTest, DoUbConnect_CreateLocalUmqFail_ReturnsCreateError)
     GlobalMockObject::verify();
 }
 
-/* 缺陷记录：CreateLocalUmq 成功、但 GenerateSocketCommOps 失败时，
- * DoUbConnect 返回了 ret(=UBS_OK)，把 GenerateSocketCommOps 的失败吞掉了。 */
-TEST_F(UmqConnectorOpsTest, DoUbConnect_GenerateCommOpsFail_ErrorSwallowedReturnsOk)
+/* CreateLocalUmq 成功、但 GenerateSocketCommOps 失败时，DoUbConnect 返回 GenerateSocketCommOps 的结果。 */
+TEST_F(UmqConnectorOpsTest, DoUbConnect_GenerateCommOpsFail_ReturnsOpsError)
 {
     UmqSocketPtr umqSocket = MakeRef<UmqSocket>(TEST_FD);
     g_createLocalUmqRet = UBS_OK;
@@ -1137,8 +1136,7 @@ TEST_F(UmqConnectorOpsTest, DoUbConnect_GenerateCommOpsFail_ErrorSwallowedReturn
     std::vector<umq_port_id_t> usedPortsVec;
     umq_used_ports_t usedPorts = {.port = usedPortsVec.data(), .num = 0};
     ock::ubs::Result ret = connector_.DoUbConnect(umqSocket, usedPorts, false);
-    // 记录缺陷：正确行为应返回 UBS_UMQ_ERROR，实际返回 UBS_OK
-    EXPECT_EQ(ret, UBS_OK);
+    EXPECT_EQ(ret, UBS_UMQ_ERROR);
     GlobalMockObject::verify();
 }
 

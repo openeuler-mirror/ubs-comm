@@ -119,10 +119,12 @@ Result UmqBackend::Init() noexcept
             break;
         default:
             UBS_VLOG_ERR("Un-supported protocol.\n");
+            UmqCleanup();
             return UBS_ERROR;
     }
     if (ret != 0) {
         UBS_VLOG_ERR("AddIbDev()/AddUbDev() failed, ret: %d\n", ret);
+        UmqCleanup();
         return UBS_ERROR;
     }
 
@@ -135,6 +137,7 @@ Result UmqBackend::Init() noexcept
     UmqSetting::UMQ_ALL_SOCKET_IDS = SocketConnHelper::GetSocketIdsViaNumaSysfs();
     if (UmqSetting::UMQ_ALL_SOCKET_IDS.empty() || UmqSetting::UMQ_PROCESS_SOCKET_ID == -1) {
         UBS_VLOG_ERR("Failed get socket id in cpu affinity policy.\n");
+        UmqCleanup();
         return UBS_ERROR;
     }
 
@@ -497,7 +500,13 @@ uint64_t UmqBackend::CreateShareMainUmq(umq_eid_t &local_eid)
     if (!UmqEidTable::Instance().Get(local_eid, UmqSetting::UMQ_UB_TRANS_MODE, main_umq_list)) {
         share_main_umq_cfg.create_flag |= UMQ_CREATE_FLAG_MAIN_UMQ;
         main_umq_handle = UmqApi::umq_create(&share_main_umq_cfg);
+        if (main_umq_handle == UMQ_INVALID_HANDLE) {
+            UBS_VLOG_ERR("[UMQ_API] umq_create() failed for main umq\n");
+            return UMQ_INVALID_HANDLE;
+        }
         UmqEidTable::Instance().Add(local_eid, UmqSetting::UMQ_UB_TRANS_MODE, main_umq_handle);
+    } else if (!main_umq_list.empty()) {
+        main_umq_handle = main_umq_list.front()->GetUmqHandle();
     }
     return main_umq_handle;
 }
