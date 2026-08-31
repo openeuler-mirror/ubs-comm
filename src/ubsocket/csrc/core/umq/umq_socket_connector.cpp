@@ -419,7 +419,7 @@ Result UmqConnectorOps::ConnectNegotiate(const UmqSocketPtr &umq_socket)
                       << UBSVersion(negotiated_version) << " local=" << UBS_PROTOCOL_VERSION << " fd=" << raw_fd_
                       << " Peer IP:" << umq_conn_info_.peer_ip << " fallback to TCP");
         DiscardPrecreatedUmq(umq_socket);
-        return UBS_TCP_EXCHANGE;
+        return UBS_TCP_EXCHANGE | UBS_DEGRADABLE_MASK;
     }
 
     if (UBSVersion(negotiated_version).minor != UBS_PROTOCOL_VERSION.minor) {
