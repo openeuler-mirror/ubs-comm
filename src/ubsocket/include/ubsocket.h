@@ -28,17 +28,26 @@ extern "C" {
 int ubsocket_init_options(u_init_options_t *options);
 
 /**
- * @brief Initialize ubsocket library
+ * @brief Initialize ubsocket library.
  *
- * @param options          [in] options for
- * @return
+ * Must be called at most once per process. A second call before
+ * ubsocket_uninit() is a no-op (returns UBS_OK). After ubsocket_uninit() has
+ * been called, re-initialization is NOT supported: ubsocket_init() fails with
+ * errno EPERM.
+ *
+ * @param options          [in] init options
+ * @return UBS_OK on success; negative on failure with errno set:
+ *           EINVAL - null or invalid options;
+ *           EBADF  - underlying API load / lock registration failed;
+ *           EPERM  - ubsocket_uninit() was already called.
  */
 int ubsocket_init(u_init_options_t *options);
 
 /**
- * @brief Un-initialize ubsocket library
+ * @brief Un-initialize ubsocket library.
  *
- * @param flags
+ * Must be called at most once per process, typically before exit. This is
+ * irreversible: after it returns, the library cannot be re-initialized.
  */
 void ubsocket_uninit();
 

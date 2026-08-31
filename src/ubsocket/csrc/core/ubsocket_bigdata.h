@@ -55,7 +55,8 @@ public:
      * large segments are merged into READ_OFFER control messages (up to
      * UBS_SEG_MAX UbsSeg per offer, respecting the 4064B wire budget). Returns
      * true if the data_list was fully handled by the bigdata path (out set to
-     * accepted bytes or -1/errno); false to fall back to the normal SEND path.
+     * the accepted segment count or -1/errno); false to fall back to the normal
+     * SEND path.
      * An empty or all-small batch may return false so the normal path handles
      * it, but once any READ_OFFER is built the whole batch must be handled here
      * to keep SN assignment coherent.
