@@ -998,7 +998,7 @@ TEST_F(UmqBackendTest, CreateShareMainUmq_AlreadyExists_SkipsCreate)
     umq_eid_t local_eid{};
     uint64_t ret = UmqBackend::CreateShareMainUmq(local_eid);
 
-    EXPECT_EQ(ret, UMQ_INVALID_HANDLE); /* 已存在 → 不创建,返回默认 handle */
+    EXPECT_EQ(ret, TEST_UMQ_HANDLE_2); /* 已存在 → 不创建,返回已存在 handle */
     GlobalMockObject::verify();
 }
 

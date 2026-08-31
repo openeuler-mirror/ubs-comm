@@ -219,8 +219,13 @@ Result UmqAcceptorOps::DoUbAccept(SocketPtr socketPtr, umq_used_ports_t &used_po
     ret = umqSocket->CreateLocalUmq(&eid, used_ports, topo_type_);
 
     // 校验 bind 是否成功
-    if (ret != UBS_OK || SocketBase::GenerateSocketCommOps(socketPtr) != UBS_OK) {
+    if (ret != UBS_OK) {
         UBS_VLOG_ERR("Failed to create umq\n");
+        return ret;
+    }
+    ret = SocketBase::GenerateSocketCommOps(socketPtr);
+    if (ret != UBS_OK) {
+        UBS_VLOG_ERR("Failed to generate socket comm ops\n");
         return ret;
     }
     PROF_START(UMQ_BIND_INFO_GET);

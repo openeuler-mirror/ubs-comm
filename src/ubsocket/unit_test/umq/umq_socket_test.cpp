@@ -451,6 +451,7 @@ TEST_F(UmqSocketTest, CreateLocalUmq_SingleTp_InterruptFdGetFail_ReturnsError)
     UmqSetting::UMQ_TP_TYPE = SINGLE;
     MOCKER_CPP(::umq_create).stubs().will(invoke(&MockUmqCreate));
     MOCKER_CPP(::umq_interrupt_fd_get).stubs().will(returnValue(-1));
+    MOCKER_CPP(::umq_destroy).stubs().will(invoke(&MockUmqDestroy));
     umq_eid_t connEid{};
     umq_used_ports_t usedPorts{};
     umq_topo_type_t topoType = UMQ_TOPO_TYPE_FULLMESH_1D;
@@ -464,6 +465,7 @@ TEST_F(UmqSocketTest, CreateLocalUmq_SingleTp_RearmInterruptFail_ReturnsError)
     MOCKER_CPP(::umq_create).stubs().will(invoke(&MockUmqCreate));
     MOCKER_CPP(::umq_interrupt_fd_get).stubs().will(returnValue(100));
     MOCKER_CPP(::umq_rearm_interrupt).stubs().will(returnValue(-1));
+    MOCKER_CPP(::umq_destroy).stubs().will(invoke(&MockUmqDestroy));
     umq_eid_t connEid{};
     umq_used_ports_t usedPorts{};
     umq_topo_type_t topoType = UMQ_TOPO_TYPE_FULLMESH_1D;
@@ -1564,6 +1566,7 @@ TEST_F(UmqSocketTest, CreateLocalUmq_RegisterFcFails_ReturnsError)
     g_interruptFd = -1;
     MOCKER_CPP(::umq_create).stubs().will(invoke(&MockUmqCreate));
     MOCKER_CPP(::umq_interrupt_fd_get).stubs().will(invoke(&MockUmqInterruptFdGet));
+    MOCKER_CPP(::umq_destroy).stubs().will(invoke(&MockUmqDestroy));
     umq_eid_t connEid{};
     umq_used_ports_t usedPorts{};
     umq_topo_type_t topoType = UMQ_TOPO_TYPE_FULLMESH_1D;

@@ -395,16 +395,15 @@ TEST_F(UmqAcceptorOpsTest, DoUbAccept_CreateLocalUmqFail_ReturnsError)
     EXPECT_EQ(acceptor_.DoUbAccept(socketPtr_, usedPorts), UBS_UMQ_CREATE);
 }
 
-/* 说明：CreateLocalUmq 成功但 GenerateSocketCommOps 失败时，当前实现 return ret(即 UBS_OK)，
- * 静默吞掉数据面重建失败，调用方误判 bind 成功。此处记录实际行为（潜在缺陷，见提测说明）。 */
-TEST_F(UmqAcceptorOpsTest, DoUbAccept_GenerateSocketCommOpsFail_ReturnsCreateResultNotOpsResult)
+/* CreateLocalUmq 成功但 GenerateSocketCommOps 失败时，返回 GenerateSocketCommOps 的结果，
+ * 不再静默吞掉数据面重建失败。 */
+TEST_F(UmqAcceptorOpsTest, DoUbAccept_GenerateSocketCommOpsFail_ReturnsOpsResult)
 {
     InstallSocketDataFakes();
     MOCKER_CPP(&UmqSocket::CreateLocalUmq).stubs().will(returnValue(static_cast<ock::ubs::Result>(UBS_OK)));
     MOCKER(&SocketBase::GenerateSocketCommOps).stubs().will(returnValue(static_cast<ock::ubs::Result>(UBS_MALLOC_FAILED)));
     umq_used_ports_t usedPorts = {};
-    /* 缺陷：期望返回 UBS_MALLOC_FAILED，实际返回 UBS_OK */
-    EXPECT_EQ(acceptor_.DoUbAccept(socketPtr_, usedPorts), UBS_OK);
+    EXPECT_EQ(acceptor_.DoUbAccept(socketPtr_, usedPorts), UBS_MALLOC_FAILED);
 }
 
 TEST_F(UmqAcceptorOpsTest, DoUbAccept_BindInfoGetZero_ReturnsRetryableDegradable)
