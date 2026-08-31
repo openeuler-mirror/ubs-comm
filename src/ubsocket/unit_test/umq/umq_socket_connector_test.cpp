@@ -1621,7 +1621,7 @@ TEST_F(UmqConnectorOpsTest, ConnectNegotiate_VersionMajorMismatch_ReturnsTcpExch
     const uint32_t major = (UBS_PROTOCOL_VERSION.major + 1) % kProtocolMajorMax;
     g_recvVersionRaw = UBSVersion(major, UBS_PROTOCOL_VERSION.minor, UBS_PROTOCOL_VERSION.patch).GetWhole();
     ock::ubs::Result ret = connector_.ConnectNegotiate(umqSocket);
-    EXPECT_EQ(ret, UBS_TCP_EXCHANGE);
+    EXPECT_EQ(ret, UBS_TCP_EXCHANGE | UBS_DEGRADABLE_MASK);
     GlobalMockObject::verify();
 }
 

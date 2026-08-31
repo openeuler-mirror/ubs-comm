@@ -47,7 +47,13 @@ int Connector::Connect(const SocketPtr &sock, const struct sockaddr *address, so
         }
     }
     if (ret != UBS_OK) {
-        ret = -1;
+        if (IsDegradable(ret) && GlobalSetting::UBS_ENABLE_DEGRADE) {
+            UBS_VLOG_INFO("Version mismatch, fallback to TCP, fd: %d\n", raw_fd_);
+            ret = UBS_OK;
+        } else {
+            UBS_VLOG_ERR("Failed to establish UB connection, fd: %d\n", raw_fd_);
+            ret = -1;
+        }
         /* 与 accept 失败路径同理：延迟释放 + fd 复用的窗口，先清槽再摘除 */
         sockBase->ReleaseDataPlane();
         ArraySet<Socket>::GetInstance().OverrideItem(raw_fd_, nullptr);
