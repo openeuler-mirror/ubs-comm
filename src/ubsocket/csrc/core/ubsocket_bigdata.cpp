@@ -2340,6 +2340,8 @@ bool UbsBigdata::TrySenderPost(int fd, const ubs_data_list_t *data_list, ssize_t
      * Only the first post_count bufs were submitted, so the prefix is bounded by
      * post_count; bufs beyond it were never posted and are rolled back below. */
     size_t accepted_bufs = post_count;
+    const bool eagain = ret == -UMQ_ERR_EAGAIN || ret == -UMQ_ERR_ENOBUFS || ret == -UMQ_ERR_ENOMEM ||
+                        ret == -UMQ_ERR_EMLINK;
     if (ret != 0) {
         if (bad == nullptr || bad == head) {
             accepted_bufs = 0;
@@ -2383,8 +2385,9 @@ bool UbsBigdata::TrySenderPost(int fd, const ubs_data_list_t *data_list, ssize_t
     if (accepted_bufs == 0) {
         /* Whole batch rejected. Return true (handled) with EAGAIN so ubs_post
          * passes errno through instead of overwriting with EPIPE. KeepWrite
-         * retries with the same list. */
-        errno = EAGAIN;
+         * retries with the same list. Or EPIPE if the underlying UMQ is in
+         * error state. */
+        errno = eagain ? EAGAIN : EPIPE;
         *out = -1;
         PROF_END(UBS_NATIVE_TRY_SENDER_POST, true);
         return true;
