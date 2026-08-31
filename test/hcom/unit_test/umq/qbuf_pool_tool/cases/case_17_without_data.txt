@@ -26,7 +26,7 @@
 #     "without_data: N bufs (not counted in per-sc with_data)")
 #   - held allocs shows "alloc 0 -> nodata, N/M bufs held"
 #   - multi-thread without_data isolation (per-thread TLS WithoutData stats)
-init count=2 blockSizes=4K,64K mode=split scaleCap=off totalSz=200M threads=2
+init count=2 blockSizes=4K,64K mode=split scaleCap=off threads=2
 
 # Verify init pre-allocated without_data pool:
 # info Per-SizeClass State hdr_free column (sc0) should be non-zero

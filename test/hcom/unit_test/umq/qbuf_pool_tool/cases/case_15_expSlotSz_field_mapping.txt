@@ -19,10 +19,10 @@
 #   必败 (见 umq_qbuf_pool.c:425 try_inc_atomic_exp_mem_size)。
 #
 # 退出码: 0 (所有命令成功)
-init count=2 blockSizes=4K,64K mode=split scaleCap=on totalSz=200M expSlotSz=64M threads=1
+init count=2 blockSizes=4K,64K mode=split scaleCap=on expSlotSz=64M threads=1
 # Expect stdout:
 #   pool inited ok (threads=1 count=2 mode=split
-#                  scaleCap=on totalSz=209715200 poolMaxSz=0 expSlotSz=67108864
+#                  scaleCap=on poolMaxSz=0 expSlotSz=67108864
 #                  blockSizes=4096,65536 blockCounts=auto tlsDepths=default ...)
 #                                                              ^^^^^^^^^^^^^ 64M 生效
 
