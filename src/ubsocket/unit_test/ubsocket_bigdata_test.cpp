@@ -457,7 +457,7 @@ protected:
     bool SimulateReadCqe(umq_buf_t *qbuf, uint32_t status, uint32_t *span, int *deferred_fd)
     {
         qbuf->status = status;
-        return UbsBigdata::HandleTxCompletion(RefConvert<UmqSocket, Socket>(umqSock_), qbuf, span, deferred_fd);
+        return UbsBigdata::HandleTxCompletion(umqSock_.Get(), qbuf, span, deferred_fd);
     }
 
     /* 构造单段 data_list */
@@ -1793,7 +1793,7 @@ TEST_F(UbsBigdataTest, HandleTxCompletion_NullQbuf_ReturnsFalse)
 {
     uint32_t span = 77;
     int deferred_fd = 5;
-    EXPECT_FALSE(UbsBigdata::HandleTxCompletion(RefConvert<UmqSocket, Socket>(umqSock_), nullptr, &span, &deferred_fd));
+    EXPECT_FALSE(UbsBigdata::HandleTxCompletion(umqSock_.Get(), nullptr, &span, &deferred_fd));
     EXPECT_EQ(span, 0u);
     EXPECT_EQ(deferred_fd, -1);
 }
@@ -1810,7 +1810,7 @@ TEST_F(UbsBigdataTest, HandleTxCompletion_ReadCqe_NoSlot_FreesBuf)
     uint32_t span = 99;
     int deferred_fd = -1;
     EXPECT_TRUE(
-        UbsBigdata::HandleTxCompletion(RefConvert<UmqSocket, Socket>(umqSock_), &tbuf.qbuf, &span, &deferred_fd));
+        UbsBigdata::HandleTxCompletion(umqSock_.Get(), &tbuf.qbuf, &span, &deferred_fd));
 
     /* user_ctx 无槽位指向 → 无法归属事务, 直接释放 CQE buf */
     EXPECT_EQ(fake_.free_count, 1u);
@@ -2037,7 +2037,7 @@ TEST_F(UbsBigdataTest, HandleTxCompletion_CtrlSqe_Valid_FreesAndSpans)
     uint32_t span = 0;
     int deferred_fd = -1;
     EXPECT_TRUE(
-        UbsBigdata::HandleTxCompletion(RefConvert<UmqSocket, Socket>(umqSock_), &tbuf.qbuf, &span, &deferred_fd));
+        UbsBigdata::HandleTxCompletion(umqSock_.Get(), &tbuf.qbuf, &span, &deferred_fd));
 
     /* 控制 SEND 完成: 释放 ctrl buf, span=1, deferred_progress_fd=fd */
     EXPECT_EQ(fake_.free_count, 1u);
@@ -2058,7 +2058,7 @@ TEST_F(UbsBigdataTest, HandleTxCompletion_CtrlSqe_BufDataNull_ReturnsFalse)
     uint32_t span = 0;
     int deferred_fd = -1;
     EXPECT_FALSE(
-        UbsBigdata::HandleTxCompletion(RefConvert<UmqSocket, Socket>(umqSock_), &tbuf.qbuf, &span, &deferred_fd));
+        UbsBigdata::HandleTxCompletion(umqSock_.Get(), &tbuf.qbuf, &span, &deferred_fd));
     EXPECT_EQ(fake_.free_count, 0u);
     EXPECT_EQ(span, 0u);
     EXPECT_EQ(deferred_fd, -1);
@@ -2079,7 +2079,7 @@ TEST_F(UbsBigdataTest, HandleTxCompletion_CtrlSqe_Rnr_ReturnsFalse)
     uint32_t span = 0;
     int deferred_fd = -1;
     EXPECT_FALSE(
-        UbsBigdata::HandleTxCompletion(RefConvert<UmqSocket, Socket>(umqSock_), &tbuf.qbuf, &span, &deferred_fd));
+        UbsBigdata::HandleTxCompletion(umqSock_.Get(), &tbuf.qbuf, &span, &deferred_fd));
     EXPECT_EQ(fake_.free_count, 0u); /* RNR 中不能提前 free, 防 bondp 复用 double free */
     EXPECT_EQ(span, 0u);
     EXPECT_EQ(deferred_fd, -1);
@@ -2107,7 +2107,7 @@ TEST_F(UbsBigdataTest, HandleTxCompletion_SendCqe_NoPending_ReturnsFalse)
     uint32_t span = 0;
     int deferred_fd = -1;
     EXPECT_FALSE(
-        UbsBigdata::HandleTxCompletion(RefConvert<UmqSocket, Socket>(umqSock_), &send.qbuf, &span, &deferred_fd));
+        UbsBigdata::HandleTxCompletion(umqSock_.Get(), &send.qbuf, &span, &deferred_fd));
     EXPECT_EQ(span, 0u);
     EXPECT_EQ(deferred_fd, -1);
 }
@@ -2136,7 +2136,7 @@ TEST_F(UbsBigdataTest, HandleTxCompletion_SendCqe_PendingReads_RetriesAndFinaliz
     uint32_t span = 0;
     int deferred_fd = -1;
     EXPECT_FALSE(
-        UbsBigdata::HandleTxCompletion(RefConvert<UmqSocket, Socket>(umqSock_), &send.qbuf, &span, &deferred_fd));
+        UbsBigdata::HandleTxCompletion(umqSock_.Get(), &send.qbuf, &span, &deferred_fd));
     ASSERT_EQ(fake_.posts.size(), 2u); /* 重投的 READ */
     EXPECT_EQ(reinterpret_cast<umq_buf_pro_t *>(fake_.posts[1]->qbuf_ext)->opcode, UMQ_OPC_READ);
 
@@ -2171,7 +2171,7 @@ TEST_F(UbsBigdataTest, HandleTxCompletion_SendCqe_PendingReads_PersistentEagain_
     send.qbuf.buf_data = reinterpret_cast<char *>(send.data);
     send.qbuf.data_size = 100;
     EXPECT_FALSE(
-        UbsBigdata::HandleTxCompletion(RefConvert<UmqSocket, Socket>(umqSock_), &send.qbuf, &span, &deferred_fd));
+        UbsBigdata::HandleTxCompletion(umqSock_.Get(), &send.qbuf, &span, &deferred_fd));
     ASSERT_EQ(fake_.posts.size(), 2u); /* 初投 READ + 重投尝试 */
     EXPECT_EQ(fake_.free_count, 0u);
     EXPECT_NE(umqSock_->State(), SOCK_STAT_CLOSE); /* 无最终化, 不 ABORT 不断链 */
@@ -2179,7 +2179,7 @@ TEST_F(UbsBigdataTest, HandleTxCompletion_SendCqe_PendingReads_PersistentEagain_
     /* 下一轮 SEND CQE 重投成功 → 事务继续, 等待其 READ CQE */
     fake_.post_ret = 0;
     EXPECT_FALSE(
-        UbsBigdata::HandleTxCompletion(RefConvert<UmqSocket, Socket>(umqSock_), &send.qbuf, &span, &deferred_fd));
+        UbsBigdata::HandleTxCompletion(umqSock_.Get(), &send.qbuf, &span, &deferred_fd));
     ASSERT_EQ(fake_.posts.size(), 3u);
     EXPECT_EQ(reinterpret_cast<umq_buf_pro_t *>(fake_.posts[2]->qbuf_ext)->opcode, UMQ_OPC_READ);
 
@@ -2218,7 +2218,7 @@ TEST_F(UbsBigdataTest, HandleTxCompletion_SendCqe_PendingReads_OtherError_Drains
     send.qbuf.buf_data = reinterpret_cast<char *>(send.data);
     send.qbuf.data_size = 100;
     EXPECT_FALSE(
-        UbsBigdata::HandleTxCompletion(RefConvert<UmqSocket, Socket>(umqSock_), &send.qbuf, &span, &deferred_fd));
+        UbsBigdata::HandleTxCompletion(umqSock_.Get(), &send.qbuf, &span, &deferred_fd));
     ASSERT_EQ(fake_.posts.size(), 3u); /* 初投2 + 重投尝试1 */
     EXPECT_EQ(fake_.free_count, 0u);
     EXPECT_NE(umqSock_->State(), SOCK_STAT_CLOSE); /* 均在等终端 CQE */

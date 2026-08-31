@@ -73,7 +73,10 @@ public:
      * TX-completion hook (called from UmqTxHelper::PollUmqTxInternal). Returns
      * true if qbuf was a bigdata control-send or READ completion.
      */
-    static bool HandleTxCompletion(const SocketPtr &sock, umq_buf_t *qbuf, uint32_t *completion_span,
+    /* issue#38 根因修复：形参改裸指针——本函数会在 ~UmqSocket 内部的冲刷路径上被调到，
+     * 彼时 ref_count_ 已为 0；任何 SocketPtr 形参都会让编译器用 Ref(T*) 隐式构造临时
+     * 引用，临时析构时 delete this 重入正在执行的析构（死亡环 idx1584 铁证）。 */
+    static bool HandleTxCompletion(Socket *sock, umq_buf_t *qbuf, uint32_t *completion_span,
                                    int *deferred_progress_fd);
 
     /*
