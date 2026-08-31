@@ -1619,41 +1619,69 @@ void DoReadOffer(const SocketPtr &sock, uint64_t umqh, umq_buf_t *qbuf)
     }
     PROF_END(UBS_NATIVE_READ_WR_ALLOC, true);
 
+    /* issue#38 (unbind race): HandleRxControl's teardown guard is
+     * check-then-act — between it and the post below, the reaper's
+     * RetireStep (or UnbindAndFlushRemoteUmq) can run umq_unbind and free
+     * queue->bind_ctx; the post then faults in umq_ub_fill_wr. Every unbind
+     * path runs UbsBigdata::CleanupSocketState BEFORE umq_unbind, and
+     * CleanupSocketState must take this same state->mutex to drain — so
+     * holding the mutex from the destroying/retiring recheck through
+     * umq_post guarantees the unbind has not started when the WRs hit the
+     * SQ. MarkActive / SendSimpleCtrl / DeleteIoUctx stay outside the hold:
+     * the first two take the poller pool lock (reaper order is pool→state;
+     * taking pool under state would invert it), and DeleteIoUctx can drop
+     * the last state ref (must not destroy a held mutex). */
+    auto *guard_sock = dynamic_cast<UmqSocket *>(sock.Get());
+    bool teardown_bail = false;
+    bool configure_failed = false;
+    umq_buf_t *head = nullptr;
+    umq_buf_t *bad = nullptr;
+    int ret = 0;
+    const size_t read_wr_count = ctx->wr_slots.size();
     {
         Locker lk(state->mutex);
-        state->active_io.insert(ctx);
+        if (state->destroying.load(std::memory_order_acquire) || guard_sock == nullptr ||
+            guard_sock->IsRetiring()) {
+            teardown_bail = true;
+        } else {
+            state->active_io.insert(ctx);
+            /* Configure each READ WR to produce its own CQE so SQ slots are
+             * reclaimed independently, then post the chain in one batch
+             * (design §6.3). */
+            PROF_START(UBS_NATIVE_CONFIGURE_ORDERED_READ);
+            const bool configure_ok =
+                detail::ConfigureOrderedReadCompletions(ctx->wr_slots.data(), ctx->wr_slots.size());
+            PROF_END(UBS_NATIVE_CONFIGURE_ORDERED_READ, configure_ok);
+            if (!configure_ok) {
+                state->active_io.erase(ctx);
+                configure_failed = true;
+            } else {
+                head = ctx->wr_slots[0].pending;
+                for (size_t i = 0; i + 1 < ctx->wr_slots.size(); ++i) {
+                    detail::FindReadWrTail(ctx->wr_slots[i].pending)->qbuf_next = ctx->wr_slots[i + 1].pending;
+                }
+                umq_io_option_t opt = TxOption();
+                PROF_START(UBS_NATIVE_UMQ_POST_READ);
+                ret = UmqApi::umq_post(umqh, head, &opt, &bad);
+                PROF_END(UBS_NATIVE_UMQ_POST_READ, ret == 0);
+            }
+        }
     }
-
-    /* Configure each READ WR to produce its own CQE so SQ slots are reclaimed
-     * independently, then post the chain in one batch (design §6.3). */
-    PROF_START(UBS_NATIVE_CONFIGURE_ORDERED_READ);
-    const bool configure_ok = detail::ConfigureOrderedReadCompletions(ctx->wr_slots.data(), ctx->wr_slots.size());
-    PROF_END(UBS_NATIVE_CONFIGURE_ORDERED_READ, configure_ok);
-    if (!configure_ok) {
+    if (teardown_bail || configure_failed) {
         for (auto &slot : ctx->wr_slots) {
             FreeQbufChain(slot.pending);
         }
         FreeQbufChain(ctx->offer_rx_buf); /* nothing was posted: free the retained RX buffer */
         ctx->offer_rx_buf = nullptr;
-        {
-            Locker lk(state->mutex);
-            state->active_io.erase(ctx);
-        }
         DeleteIoUctx(ctx);
-        SendSimpleCtrl(state, recv_fd, umqh, UBS_READ_ABORT, ctrl->seq, sock);
+        if (configure_failed) {
+            /* teardown_bail sends nothing: the ABORT would be one more post
+             * racing the same unbind; the peer learns via disconnect. */
+            SendSimpleCtrl(state, recv_fd, umqh, UBS_READ_ABORT, ctrl->seq, sock);
+        }
         PROF_END(UBS_NATIVE_DO_READ_OFFER, false);
         return;
     }
-    umq_buf_t *head = ctx->wr_slots[0].pending;
-    for (size_t i = 0; i + 1 < ctx->wr_slots.size(); ++i) {
-        detail::FindReadWrTail(ctx->wr_slots[i].pending)->qbuf_next = ctx->wr_slots[i + 1].pending;
-    }
-    umq_buf_t *bad = nullptr;
-    umq_io_option_t opt = TxOption();
-    const size_t read_wr_count = ctx->wr_slots.size();
-    PROF_START(UBS_NATIVE_UMQ_POST_READ);
-    int ret = UmqApi::umq_post(umqh, head, &opt, &bad);
-    PROF_END(UBS_NATIVE_UMQ_POST_READ, ret == 0);
     if (ret == 0) {
         /* Account for the READ WRs just submitted to the SQ. HandleTxCompletion
          * does fetch_add(completion_span) for each READ CQE; with per-WR CQEs
@@ -1760,6 +1788,10 @@ void RetryPendingReads(UbsBigdataSocketState *state, uint64_t umqh, UmqSocket *u
     }
     for (;;) {
         UbsBigIoCtx *ctx = nullptr;
+        umq_buf_t *head = nullptr;
+        umq_buf_t *bad = nullptr;
+        size_t read_wr_count = 0;
+        int ret = 0;
         {
             Locker lk(state->mutex);
             if (state->PendingReadsEmpty() ||
@@ -1769,12 +1801,15 @@ void RetryPendingReads(UbsBigdataSocketState *state, uint64_t umqh, UmqSocket *u
             }
             ctx = state->pending_reads->front();
             state->pending_reads->pop_front();
+            /* issue#38 (unbind race): post while still holding the mutex the
+             * destroying check above was made under — same reasoning as
+             * DoReadOffer. Popping under the lock and posting outside it
+             * reopens the window against umq_unbind. */
+            head = ctx->wr_slots[0].pending;
+            read_wr_count = ctx->wr_slots.size();
+            umq_io_option_t opt = TxOption();
+            ret = UmqApi::umq_post(umqh, head, &opt, &bad);
         }
-        umq_buf_t *head = ctx->wr_slots[0].pending;
-        umq_buf_t *bad = nullptr;
-        umq_io_option_t opt = TxOption();
-        const size_t read_wr_count = ctx->wr_slots.size();
-        int ret = UmqApi::umq_post(umqh, head, &opt, &bad);
         if (ret == 0) {
             /* Match the fetch_sub done in DoReadOffer so tx_queue_avail_num_
              * stays balanced with HandleTxCompletion's fetch_add. */
@@ -2079,6 +2114,16 @@ UbsBigdataSocketState *UmqSocket::GetOrCreateBigdataState()
     void *state = ext->bigdata.load(std::memory_order_acquire);
     if (state != nullptr) {
         return static_cast<UbsBigdataSocketState *>(state);
+    }
+    /* issue#38 (unbind race): once teardown starts, CleanupSocketState has
+     * detached-and-drained the state (or found none). Minting a fresh one
+     * here would hand callers a destroying=false state that no cleanup will
+     * ever visit, and their post would race umq_unbind unguarded. The
+     * refusal is ordered by ext->bigdata itself: a creator that observed
+     * cleanup's nullptr store also observes the retiring_ store that
+     * precedes it. */
+    if (retiring_.load(std::memory_order_acquire)) {
+        return nullptr;
     }
     auto *candidate = new (std::nothrow) UbsBigdataSocketState;
     if (candidate == nullptr) {
