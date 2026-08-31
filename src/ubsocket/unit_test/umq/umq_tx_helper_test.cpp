@@ -91,7 +91,7 @@ static bool g_bigdataReturn = false;
 static uint32_t g_bigdataSpan = 0;
 static int g_bigdataProgressFd = -1;
 
-static bool MockBigdataHandleTxCompletion(const SocketPtr &sock, umq_buf_t *qbuf, uint32_t *completion_span,
+static bool MockBigdataHandleTxCompletion(ock::ubs::Socket *sock, umq_buf_t *qbuf, uint32_t *completion_span,
                                           int *deferred_progress_fd)
 {
     if (completion_span != nullptr) {

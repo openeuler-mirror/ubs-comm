@@ -245,6 +245,17 @@ UbsBigdataSocketState *GetBigdataState(const SocketPtr &sock, bool create)
     return create ? umq_sock->GetOrCreateBigdataState() : umq_sock->GetBigdataState();
 }
 
+/* issue#38 根因修复：裸指针版——零引用操作，供析构可达的 TX 完成路径使用
+ * （SocketPtr 版会经 RefConvert 造临时引用，在 ref_count_==0 的对象上=复活再杀）。 */
+UbsBigdataSocketState *GetBigdataState(Socket *sock, bool create)
+{
+    auto *umq_sock = dynamic_cast<UmqSocket *>(sock);
+    if (umq_sock == nullptr) {
+        return nullptr;
+    }
+    return create ? umq_sock->GetOrCreateBigdataState() : umq_sock->GetBigdataState();
+}
+
 /* fd -> UmqSocket lookup. The out-param holder keeps the SocketPtr alive
  * across the call; returns nullptr if fd is not a umq socket. */
 UmqSocket *GetUmqSocketLookup(int fd, SocketPtr &holder)
@@ -2558,7 +2569,7 @@ bool UbsBigdata::HandleRxControl(const SocketPtr &sock, umq_buf_t *qbuf)
 
 /* ---- TX completion hook (design §6.3) ---- */
 
-bool UbsBigdata::HandleTxCompletion(const SocketPtr &sock, umq_buf_t *qbuf, uint32_t *completion_span,
+bool UbsBigdata::HandleTxCompletion(Socket *sock, umq_buf_t *qbuf, uint32_t *completion_span,
                                     int *deferred_progress_fd)
 {
     if (completion_span != nullptr) {
@@ -2636,7 +2647,7 @@ bool UbsBigdata::HandleTxCompletion(const SocketPtr &sock, umq_buf_t *qbuf, uint
             UbsBigdataSocketState *state = state_ref.Get();
             if (state != nullptr) {
                 DrainDeferredControls(state);
-                auto *umq_sock = RefConvert<Socket, UmqSocket>(sock).Get();
+                auto *umq_sock = dynamic_cast<UmqSocket *>(sock); /* issue#38：裸转换，零引用操作 */
                 if (umq_sock != nullptr && !umq_sock->IsRetiring()) {
                     RetryPendingReads(state, umq_sock->UmqHandle(), umq_sock);
                 }
