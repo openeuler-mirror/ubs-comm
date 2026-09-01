@@ -65,6 +65,15 @@ UBS_API int ubsocket_init(u_init_options_t *options)
         return UBS_OK;
     }
 
+    /* ubsocket_uninit() 是不可逆的进程级收尾：它置位的 UBS_EXITING（MarkExiting）
+     * 与 TxCqePoller 的 shutdown_ 闩锁均无法复位，此时重新 init 只会得到"表面成功、
+     * 实则无法建链"的半残状态。此处明确拒绝，把"不支持重新初始化"暴露为 API 契约。 */
+    if (GlobalSetting::IsExiting()) {
+        UBS_VLOG_ERR("ubsocket_init rejected after ubsocket_uninit: re-initialization is not supported\n");
+        errno = EPERM;
+        return UBS_ERROR;
+    }
+
     /* do initialization */
     /* step1: global setting */
     UBS_VLOG_DEBUG("init global setting");

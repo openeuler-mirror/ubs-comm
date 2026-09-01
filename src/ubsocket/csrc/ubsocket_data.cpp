@@ -287,7 +287,7 @@ int ubs_poll(int fd, ubs_data_list_t *out)
 
     UBS_DATAPATH_LOG("[datapath] ubs_poll return, fd: %d, nsegs: %u%s\n", fd, filled,
                      peer_closed ? " (peer closed, reported on next poll)" : "");
-    return 1;
+    return filled;
 }
 
 } // extern "C"

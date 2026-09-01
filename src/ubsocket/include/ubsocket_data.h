@@ -79,7 +79,7 @@ typedef struct {
  *
  * @param fd        [in] ubsocket file descriptor.
  * @param data_list [in] segments to submit; the array is read-only here.
- * @return accepted bytes (== sum of segment lengths) on success;
+ * @return accepted segment count on success;
  *         -1 on failure with errno set:
  *           EINVAL  - nsegs > 0 but segments == NULL, segment out of range,
  *                     or batch length overflow;

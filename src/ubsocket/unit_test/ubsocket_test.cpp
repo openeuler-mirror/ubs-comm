@@ -251,6 +251,11 @@ TEST(UbsocketTest, InitContinuesWhenAsyncAcceptorStartFails)
 {
     u_init_options_t options{};
     options.async_acceptor_thread_count = 1U;
+    /* 上一用例 InitCompletesWithBackendIsolated 的 ubsocket_uninit() 会不可逆地置位
+     * UBS_EXITING。本用例测的是"正常 init 流程"，先复位退出标志与 UBS_INITED，
+     * 模拟未 uninit 的干净初始状态，避免被 init 的重新初始化守卫拦截。 */
+    GlobalSetting::UBS_INITED = false;
+    GlobalSetting::UBS_EXITING.store(false, std::memory_order_release);
     GlobalSetting::UBS_PROF_ENABLE = false;
     GlobalSetting::UBS_PROBE_ENABLED = false;
     GlobalSetting::UBS_CLI_ENABLED = false;

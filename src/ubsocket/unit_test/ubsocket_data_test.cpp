@@ -285,6 +285,40 @@ TEST(UbsocketDataTest, PollDeliversQueuedPayload)
     ArraySet<Socket>::GetInstance().ReleaseAll();
 }
 
+TEST(UbsocketDataTest, PollReturnsSegmentCountForMultipleSegments)
+{
+    LockRegistry::RegisterDefaultOps();
+    ASSERT_EQ(ArraySet<Socket>::GetInstance().Init(), 0);
+    UmqSocket *socket = new UmqSocket(57);
+    SocketPtr keep(socket);
+    socket->rxQueue.reset(new ock::ubs::umq::UmqBufferReceiveQueue());
+    ArraySet<Socket>::GetInstance().OverrideItem(57, socket);
+    auto oldRecv = ock::ubs::LibcApi::recv_ptr;
+    ock::ubs::LibcApi::recv_ptr = MockRecvEagain;
+    umq_buf_t first{};
+    umq_buf_pro_t firstPro{};
+    char payload1[] = "one";
+    first.buf_data = payload1;
+    first.data_size = sizeof(payload1);
+    std::memcpy(first.qbuf_ext, &firstPro, sizeof(firstPro));
+    umq_buf_t second{};
+    umq_buf_pro_t secondPro{};
+    char payload2[] = "two";
+    second.buf_data = payload2;
+    second.data_size = sizeof(payload2);
+    std::memcpy(second.qbuf_ext, &secondPro, sizeof(secondPro));
+    ASSERT_EQ(socket->rxQueue->Enqueue(&first), ock::ubs::umq::UmqBufferReceiveQueue::OpResult::OK);
+    ASSERT_EQ(socket->rxQueue->Enqueue(&second), ock::ubs::umq::UmqBufferReceiveQueue::OpResult::OK);
+    ubs_segment_t segments[2]{};
+    ubs_data_list_t list{segments, 2};
+    const int rc = ubs_poll(57, &list);
+    EXPECT_EQ(rc, 2);
+    EXPECT_EQ(list.nsegs, 2U);
+    EXPECT_EQ(rc, static_cast<int>(list.nsegs));
+    ock::ubs::LibcApi::recv_ptr = oldRecv;
+    ArraySet<Socket>::GetInstance().ReleaseAll();
+}
+
 TEST(UbsocketDataTest, PollErrorBufferReturnsEconnreset)
 {
     LockRegistry::RegisterDefaultOps();

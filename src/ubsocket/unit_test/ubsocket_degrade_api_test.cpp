@@ -5,6 +5,8 @@
 
 #include <gtest/gtest.h>
 
+#include <cerrno>
+
 #include "include/ubsocket.h"
 #include "include/ubsocket_def.h"
 #include "common/ubsocket_global_setting.h"
@@ -95,4 +97,22 @@ TEST_F(UbDegradeApiTest, AutoFallbackTcpFieldRemoved)
     // UBS_ENABLE_DEGRADE is the only degrade-related boolean.
     // If UBS_AUTO_FALLBACK_TCP still existed, this would be a compile error.
     EXPECT_TRUE(GlobalSetting::UBS_ENABLE_DEGRADE);
+}
+
+// ==================== ubsocket_init / ubsocket_uninit 生命周期契约 ====================
+
+TEST(UbsocketInitLifecycle, ReinitAfterUninitFails)
+{
+    // 模拟 ubsocket_uninit() 之后的进程状态：UBS_INITED 已复位、退出标志已置位。
+    GlobalSetting::UBS_INITED = false;
+    GlobalSetting::MarkExiting();
+
+    u_init_options_t options{};
+    errno = 0;
+    EXPECT_EQ(ubsocket_init(&options), static_cast<int>(UBS_ERROR));
+    EXPECT_EQ(errno, EPERM);
+
+    // 恢复全局状态，避免污染其它用例。
+    GlobalSetting::UBS_EXITING.store(false, std::memory_order_release);
+    GlobalSetting::UBS_INITED = false;
 }
