@@ -564,6 +564,18 @@ void TxCqePoller::PollAllSockets() noexcept
         return;
     }
 
+    /* Pool-touch serialization vs the reaper (issue #41 review): this legacy
+     * 1ms-tick path (unified poll OFF — the default) drains TX and touches
+     * bigdata state exactly like TxSweepOnce, so it must take the same
+     * try-lock. Contention means the reaper is running umq_destroy on the
+     * shared pool; skip this tick — the 1ms timer retries. DrainTimerFd()
+     * already ran above, so the skipped tick does not leave the timerfd
+     * level-set and re-firing in a hot loop. */
+    std::unique_lock<std::mutex> pool_lk(tx_pool_touch_mutex_, std::try_to_lock);
+    if (!pool_lk.owns_lock()) {
+        return;
+    }
+
     /* Only the ACTIVE set is visited (see MarkActive): sockets with in-flight
      * TX WRs or bigdata work. Idle links — the vast majority at scale — are
      * not touched at all, so a round costs O(active), not O(all sockets). */

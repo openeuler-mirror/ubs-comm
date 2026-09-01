@@ -175,6 +175,41 @@ TEST_F(TxUnifiedPollerTest, PollAllSockets_InflightSocket_CallsForceDrainTx)
     GlobalMockObject::verify();
 }
 
+// ==================== pool-touch serialization (issue #41 review) ====================
+
+// While tx_pool_touch_mutex_ is held (reaper destroying on the shared pool),
+// PollAllSockets must skip the whole tick instead of draining concurrently
+// with umq_destroy: with an in-flight socket registered and the mutex held
+// by the test, umq_poll must NOT be called. Once the lock is released, the
+// very next tick drains normally — the guard skips, never wedges.
+TEST_F(TxUnifiedPollerTest, PollAllSockets_PoolMutexHeld_SkipsTick)
+{
+    UmqSocketPtr umqSock = MakeRef<UmqSocket>(TEST_FD);
+    /* tx_ops_ 已是非拥有指针（ops 内嵌于 UmqSocket）：测试以栈对象注入 */
+    UmqTxOps txOps(TEST_FD, TEST_UMQ_HANDLE);
+    txOps.tx_queue_avail_num_.store(GlobalSetting::UBS_TX_DEPTH - 1, std::memory_order_relaxed);
+    umqSock->ReinitTxOps(); /* 数据面条目按需物化（生产路径由 GenerateSocketCommOps 完成） */
+    ASSERT_NE(umqSock->GetTx(), nullptr);
+    umqSock->GetTx()->tx_ops_ = &txOps;
+    SocketPtr sock = RefConvert<UmqSocket, Socket>(umqSock);
+    AddSocketToPoller(sock);
+
+    auto &poller = TxCqePoller::Instance();
+
+    /* 争用轮：持锁期间整个 tick 必须被跳过（-fno-access-control 直取私有锁） */
+    MOCKER_CPP(::umq_poll).expects(exactly(0)).will(returnValue(0));
+    {
+        std::lock_guard<std::mutex> reaper_stand_in(poller.tx_pool_touch_mutex_);
+        poller.PollAllSockets();
+    }
+    GlobalMockObject::verify();
+
+    /* 释放后下一 tick 正常排水：跳过语义不会卡死 */
+    MOCKER_CPP(::umq_poll).expects(exactly(1)).will(returnValue(0));
+    poller.PollAllSockets();
+    GlobalMockObject::verify();
+}
+
 // ==================== active set (O(active) sweeps) ====================
 
 // A socket with nothing in flight and no bigdata work is dropped from the
