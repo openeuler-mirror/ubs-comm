@@ -78,6 +78,17 @@ private:
     bool precreate_done_ = false;
     // 交叉 ack 能力（协商轮从 NegotiateRsp.reserved[0] 解析）
     bool peer_early_ack_ = false;
+    // 方案A'：NegotiateRsp 尾部携带的服务端 bind_info（len==0 = 未携带/回退经典 CpMsg 轮）
+    uint64_t peer_bind_info_len_ = 0;
+    uint8_t peer_bind_info_[UMQ_BIND_INFO_SIZE_MAX] = {};
+    /* 方案B：发起连接前预建 umq 并暂存本端 bind_info（挂 NegotiateReq 尾部）。
+     * len==0 表示本轮不携带（预建失败/开关关/BONDING_ROUTE）。 */
+    uint64_t local_bind_info_len_ = 0;
+    uint8_t local_bind_info_[UMQ_BIND_INFO_SIZE_MAX] = {};
+    /* 方案B：服务端确认消费了请求携带的 bind_info ⇒ 应答已含其 bind 结果（腿⑥），
+     * ack 轮免收；一次性消费，重试轮回退经典。 */
+    bool peer_req_carry_consumed_ = false;
+    Result peer_carried_ack_ = UBS_OK;
     bool peer_degrade_consent_ = false;
     OtherRouteMessage other_route_message_;
     UBHandshakeState retry_state_ = UBHandshakeState::kSTART;

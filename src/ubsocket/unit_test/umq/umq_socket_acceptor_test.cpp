@@ -130,6 +130,13 @@ static ock::ubs::Result FakeRecvLengthPrefixed(int, void *body, uint32_t obj_siz
     }
     if (obj_size == sizeof(NegotiateReq)) {
         *static_cast<NegotiateReq *>(body) = g_negoReq;
+    } else if (obj_size == sizeof(NegotiateReqExt)) {
+        /* 方案B 后 accept 侧按扩展布局收请求；老客户端的短 body 会被零填充。
+         * 这里按"老客户端"喂包：仅 req 有效、尾部全零（bind_info_size==0 ⇒
+         * 自描述回退经典路径），既有用例的原语义因此保持不变。 */
+        auto *ext = static_cast<NegotiateReqExt *>(body);
+        memset(ext, 0, sizeof(*ext));
+        ext->req = g_negoReq;
     } else if (obj_size == sizeof(CpMsg)) {
         *static_cast<CpMsg *>(body) = g_remoteCpMsg;
     } else if (obj_size == sizeof(OtherRouteMessage)) {

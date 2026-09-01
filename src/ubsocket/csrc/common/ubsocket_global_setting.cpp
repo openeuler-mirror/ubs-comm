@@ -36,6 +36,8 @@ bool GlobalSetting::UBS_SHARE_JFR_LOOP_POLL_ENABLED = true;
 bool GlobalSetting::UBS_ENABLE_DEGRADE = true;
 bool GlobalSetting::UBS_CONNECT_PRECREATE = true;
 bool GlobalSetting::UBS_EARLY_ACK = true;
+bool GlobalSetting::UBS_NEGO_CARRY_BINDINFO = true;
+bool GlobalSetting::UBS_NEGO_REQ_CARRY_BINDINFO = true;
 uint32_t GlobalSetting::UBS_TX_DEPTH = 255;
 uint32_t GlobalSetting::UBS_RX_DEPTH = 2048;
 std::atomic<bool> GlobalSetting::UBS_EXITING{false};
@@ -102,6 +104,8 @@ uint32_t GlobalSetting::UBS_PORT_COOLDOWN_SEC = 60;
 #define ENV_VAR_DEGRADE "UBSOCKET_DEGRADE_ENABLE"
 #define ENV_VAR_CONNECT_PRECREATE "UBSOCKET_CONNECT_PRECREATE"
 #define ENV_VAR_EARLY_ACK "UBSOCKET_EARLY_ACK"
+#define ENV_VAR_NEGO_CARRY_BINDINFO "UBSOCKET_NEGO_CARRY_BINDINFO"
+#define ENV_VAR_NEGO_REQ_CARRY_BINDINFO "UBSOCKET_NEGO_REQ_CARRY_BINDINFO"
 #define ENV_VAR_CLI "UBSOCKET_CLI_ENABLE"
 #define ENV_VAR_PROBE "UBSOCKET_PROBE_ENABLE"
 #define ENV_VAR_PROBE_TIME "UBSOCKET_PROBE_INTERVAL_MS"
@@ -175,6 +179,8 @@ void GlobalSetting::AddRules() noexcept
                                     {ENV_VAR_DEGRADE, false, "true|false"},
                                     {ENV_VAR_CONNECT_PRECREATE, false, "true|false"},
                                     {ENV_VAR_EARLY_ACK, false, "true|false"},
+                                    {ENV_VAR_NEGO_CARRY_BINDINFO, false, "true|false"},
+                                    {ENV_VAR_NEGO_REQ_CARRY_BINDINFO, false, "true|false"},
                                     {ENV_VAR_CLI, false, "true|false"},
                                     {ENV_VAR_PROBE, false, "true|false"},
                                     {ENV_BACKUP_LINK_ENABLED, true, "true|false"},
@@ -398,6 +404,14 @@ Result GlobalSetting::LoadEnv() noexcept
 
     if (GetEnvAndValidate(ENV_VAR_EARLY_ACK, strEnvValue)) {
         UBS_EARLY_ACK = Func::BoolFromStr(strEnvValue);
+    }
+
+    if (GetEnvAndValidate(ENV_VAR_NEGO_CARRY_BINDINFO, strEnvValue)) {
+        UBS_NEGO_CARRY_BINDINFO = Func::BoolFromStr(strEnvValue);
+    }
+
+    if (GetEnvAndValidate(ENV_VAR_NEGO_REQ_CARRY_BINDINFO, strEnvValue)) {
+        UBS_NEGO_REQ_CARRY_BINDINFO = Func::BoolFromStr(strEnvValue);
     }
 
     if (GetEnvAndValidate(ENV_VAR_CLI, strEnvValue)) {

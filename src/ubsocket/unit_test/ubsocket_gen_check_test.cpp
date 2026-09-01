@@ -74,6 +74,24 @@ TEST_F(GenCheckTest, NegotiateReqCapFlagsAreTrailingAppendOnly)
     EXPECT_EQ(req.cap_flags, 0); // 默认值必须为 0：不声明能力
 }
 
+/* 方案B：扩展请求/应答必须是"原结构 + 纯尾部追加"——RecvLengthPrefixed 的
+ * 零填充/丢弃兼容机制的结构性前提；能力位互不重叠。 */
+TEST_F(GenCheckTest, NegotiateExtStructsAreTrailingAppendOnly)
+{
+    EXPECT_EQ(offsetof(umq::NegotiateReqExt, req), 0u);
+    EXPECT_EQ(offsetof(umq::NegotiateReqExt, bind_info_size), sizeof(umq::NegotiateReq));
+    EXPECT_EQ(offsetof(umq::NegotiateReqExt, bind_info) + UMQ_BIND_INFO_SIZE_MAX, sizeof(umq::NegotiateReqExt));
+    EXPECT_EQ(offsetof(umq::NegotiateRspExt, rsp), 0u);
+    EXPECT_EQ(offsetof(umq::NegotiateRspExt, server_bind_ret), sizeof(umq::NegotiateRsp));
+    EXPECT_EQ(offsetof(umq::NegotiateRspExt, bind_info) + UMQ_BIND_INFO_SIZE_MAX, sizeof(umq::NegotiateRspExt));
+    EXPECT_EQ(umq::NEGO_CAP_REQ_CARRY_BINDINFO &
+                  (umq::NEGO_CAP_EARLY_ACK | umq::NEGO_CAP_DEGRADE_CONSENT | umq::NEGO_CAP_CARRY_BINDINFO),
+              0);
+    umq::NegotiateRspExt ext{};
+    EXPECT_EQ(ext.server_bind_ret, 0); /* 老服务端零填充 ⇒ 恒 0 */
+    EXPECT_EQ(ext.bind_info_size, 0u);
+}
+
 TEST_F(GenCheckTest, NegotiateReqHasRpcTimeoutMsField)
 {
     umq::NegotiateReq req;

@@ -317,12 +317,19 @@ Result Acceptor::DoAccept(int new_fd, const std::string &peerIp)
         ci->type_fd = 0;
     }
 
+    /* 注册必须先于协商：方案B 下应答（含 server_bind_ret）在 Negotiate 内部就已
+     * 发出，客户端 3 消息握手完成后立刻发首包——共享 JFR runner 按 fd 经 ArraySet
+     * 解析归属，若此时还没 OverrideItem，首包 CQE 被按"无主"吞掉（消费不投递），
+     * 客户端首个 RPC 静默丢失直至超时。经典/A' 路径客户端必须等到服务端进入
+     * CreateSocketResources（注册之后）才能完成建链，天然无此窗口；把注册提到
+     * 协商之前对它们无行为变化（协商期间无 UMQ、无 epoll 挂接，条目惰性）。 */
+    ArraySet<Socket>::GetInstance().OverrideItem(new_fd, new_socket_obj.Get());
     ret = newSocket->Hs()->acceptor.acceptor_ops_->Negotiate(new_socket_obj);
     if (ret != UBS_OK) {
+        ArraySet<Socket>::GetInstance().OverrideItem(new_fd, nullptr);
         PROF_END(CORE_ACCEPT, false);
         return ret;
     }
-    ArraySet<Socket>::GetInstance().OverrideItem(new_fd, new_socket_obj.Get());
     ret = newSocket->Hs()->acceptor.acceptor_ops_->CreateSocketResources(new_socket_obj);
     if (ret != UBS_OK) {
         /* 先清数据面槽位，再从 ArraySet 摘除：OverrideItem 会把最后一个引用交给

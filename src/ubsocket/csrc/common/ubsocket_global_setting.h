@@ -116,6 +116,9 @@ public:
     static bool UBS_ENABLE_DEGRADE;                  /* if enable degrade, from env */
     static bool UBS_CONNECT_PRECREATE;               /* connect: precreate local umq during negotiate RTT, from env */
     static bool UBS_EARLY_ACK;                       /* handshake: crossed (early) ack round capability, from env */
+    static bool UBS_NEGO_CARRY_BINDINFO;             /* handshake 方案A': server bind_info piggybacks on NegotiateRsp */
+    static bool UBS_NEGO_REQ_CARRY_BINDINFO;         /* handshake 方案B: client bind_info piggybacks on NegotiateReq,
+                                                        server ack piggybacks on NegotiateRsp */
     static uint32_t UBS_TX_DEPTH;                    /* tx queue depth, from env */
     static uint32_t UBS_RX_DEPTH;                    /* rx queue depth, from env */
     /* TX/RX unified poller feature flag (default false: gradual rollout).
