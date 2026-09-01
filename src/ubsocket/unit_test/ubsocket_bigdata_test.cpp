@@ -1330,7 +1330,7 @@ TEST_F(UbsBigdataTest, TrySenderPost_BatchOver256_FirstChunkPosted)
     EXPECT_EQ(fake_.post_buf_count, static_cast<size_t>(UMQ_BATCH_SIZE));
     EXPECT_EQ(fake_.free_count, static_cast<size_t>(NSEGS - UMQ_BATCH_SIZE)); /* 尾部 44 回滚 */
     EXPECT_EQ(umqSock_->LoadSeqNum(), static_cast<uint32_t>(UMQ_BATCH_SIZE)); /* SN 回退 44 */
-    EXPECT_EQ(block.nshared.load(), 1 + NSEGS);                               /* 每段 IncRef,无 CQE DecRef */
+    EXPECT_EQ(block.nshared.load(), 1 + UMQ_BATCH_SIZE); /* 256 posted: IncRef无CQE DecRef; 44 rolled back: IncRef+DecRef */
 }
 
 TEST_F(UbsBigdataTest, TrySenderPost_GenCheckOn_HeadroomWritten)

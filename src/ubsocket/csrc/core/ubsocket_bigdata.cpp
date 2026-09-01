@@ -1916,6 +1916,7 @@ struct BatchBufMeta {
     uint32_t segs{0};     /* input segments covered by this buf (1 for SMALL, nsegs for an offer) */
     uint32_t sn_count{0}; /* SNs reserved for this buf (1 each) */
     uint64_t seq{0};      /* offer seq (0 for SMALL_DATA); for tail pin rollback */
+    Block *block{nullptr}; /* BuildSmallData: brpc Block that was IncRef'd (needs DecRef on rollback) */
 };
 
 /* Sender context shared across the per-segment routing loop in TrySenderPost. */
@@ -2010,6 +2011,7 @@ void HandleSmallSegment(SenderPostCtx &ctx, const ubs_segment_t &s)
     meta.segs = 1;
     meta.sn_count = 1;
     meta.seq = 0;
+    meta.block = reinterpret_cast<Block *>(s.block);
     ctx.batch.push_back(meta);
     UBS_DATAPATH_LOG("[datapath] SMALL_DATA SEND, fd: %d, umqh: %llu, sn: %u, len: %u, offset: %u, block: %p\n", ctx.fd,
                      ctx.umqh, sn, s.len, s.offset, s.block);
@@ -2329,6 +2331,9 @@ bool UbsBigdata::TrySenderPost(int fd, const ubs_data_list_t *data_list, ssize_t
          * Blocks into state->pinned[seq] in SealOnly; ReleasePinned undoes
          * that, matching the post-umq_post tail rollback below. */
         for (auto &m : ctx.batch) {
+            if (m.block != nullptr) {
+                m.block->DecRef();
+            }
             FreeQbufChain(m.buf);
             umq_sock->FetchSubSeqNum(static_cast<uint32_t>(m.sn_count));
             if (state != nullptr && m.seq != 0) {
@@ -2431,6 +2436,9 @@ bool UbsBigdata::TrySenderPost(int fd, const ubs_data_list_t *data_list, ssize_t
 
     for (size_t i = accepted_bufs; i < ctx.batch.size(); ++i) {
         ctx.batch[i].buf->qbuf_next = nullptr;
+        if (ctx.batch[i].block != nullptr) {
+            ctx.batch[i].block->DecRef();
+        }
         FreeQbufChain(ctx.batch[i].buf);
         umq_sock->FetchSubSeqNum(static_cast<uint32_t>(ctx.batch[i].sn_count));
         if (state != nullptr && ctx.batch[i].seq != 0) {
