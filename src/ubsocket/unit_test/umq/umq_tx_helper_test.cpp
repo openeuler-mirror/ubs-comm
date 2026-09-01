@@ -1493,7 +1493,6 @@ TEST_F(UmqTxHelperTest, PollUmqTx_TraceEnabled_AddsWriteTrace)
     UmqSocketPtr sock = MakeRef<UmqSocket>(TEST_FD);
     RegisterSocket(sock);
     WireTxOps(sock);
-    sock->TryCreateSplitTrace(); /* 创建 split_trace_ → 覆盖 TRACE_ADD_WRITE 分支 */
     alignas(alignof(Block)) char storage[sizeof(Block)] = {};
     Block *block = new (storage) Block(nullptr, SIZE_4K, 2);
     umq_buf_t *cqe = MakeBaseQbuf();
@@ -1516,5 +1515,6 @@ TEST_F(UmqTxHelperTest, PollUmqTx_TraceEnabled_AddsWriteTrace)
     EXPECT_EQ(g_polledHandle, TEST_HANDLE);
     EXPECT_EQ(block->nshared.load(std::memory_order_relaxed), 1);
     block->~Block();
+    GlobalSetting::UBS_SPLIT_TRACE_ENABLED = false;
     GlobalMockObject::verify();
 }

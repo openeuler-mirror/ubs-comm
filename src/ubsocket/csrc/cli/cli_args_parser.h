@@ -30,6 +30,8 @@ public:
         std::string type;
         std::string enable;
         double value = 0;
+        uint32_t sampleRate = 0;
+        uint32_t drainInterval = 0;
     };
 
     static bool Parse(int argc, char *argv[], ParsedArgs &args);

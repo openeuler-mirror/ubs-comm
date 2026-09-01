@@ -97,9 +97,8 @@ static const EnvInt64 G_INT64_ENVS[] = {
     {"UBSOCKET_MONITOR_FILE_SIZE", 40, 5},
     {"UBSOCKET_PROBE_INTERVAL_MS", 1000, 0},
     {"UBSOCKET_PROBE_BATCH_SIZE", 10, 0},
-    {"UBSOCKET_SPLIT_TRACE_BUF_CAPACITY", 16384, 100},
+    {"UBSOCKET_SPLIT_TRACE_SAMPLE_RATE", 1, 1000},
     {"UBSOCKET_SPLIT_TRACE_DRAIN_INTERVAL_MS", 10, 0},
-    {"UBSOCKET_SPLIT_TRACE_MAX_SOCKETS", 100, 0},
     {"UBSOCKET_ASYNC_ACCEPT_THREAD_NUM", 2, 0},
     {"UBSOCKET_PORT_COOLDOWN_SEC", 30, 0},
     {"UBSOCKET_TX_POLLER_SPIN_ROUNDS", 32, 0},
@@ -151,7 +150,6 @@ static const EnvStrEnum G_STR_ENUM_ENVS[] = {
 static const char *G_STR_NOTEMPTY_ENVS[] = {
     "UBSOCKET_PROF_DUMP_FILE_PATH",
     "UBSOCKET_MONITOR_FILE_PATH",
-    "UBSOCKET_SPLIT_TRACE_LEVEL",
     "UBSOCKET_TX_STAT_FILE",
     "UBS_STAT_EXPORT_PATH",
 };
@@ -529,7 +527,6 @@ TEST_F(GlobalSettingTest, LoadEnv_AllEnvsValid)
     }
     setenv("UBSOCKET_PROF_DUMP_FILE_PATH", "/tmp/prof", 1);
     setenv("UBSOCKET_MONITOR_FILE_PATH", "/tmp/mon", 1);
-    setenv("UBSOCKET_SPLIT_TRACE_LEVEL", "all", 1);
     setenv("UBSOCKET_TX_STAT_FILE", "/tmp/tx_stat", 1);
     setenv("UBS_STAT_EXPORT_PATH", "/tmp/stat", 1);
 
@@ -747,86 +744,6 @@ TEST_F(GlobalSettingTest, LoadEnv_HandShakeMode_Invalid_DefaultsToUbSockOpt)
     CallLoadEnv();
     // Invalid value fails ValidateStrEnum → GetEnvAndValidate returns false → not loaded
     EXPECT_EQ(GlobalSetting::UBS_HAND_SHAKE_MODE, UBHandshakeMode::UB_SOCK_OPT);
-}
-
-// --- SplitTraceLevelFromStr (tested indirectly via LoadEnv) ---
-
-TEST_F(GlobalSettingTest, LoadEnv_SplitTraceLevel_All)
-{
-    setenv("UBSOCKET_SPLIT_TRACE_LEVEL", "all", 1);
-    CallLoadEnv();
-    EXPECT_EQ(GlobalSetting::UBS_SPLIT_TRACE_LEVEL, SplitTraceLevel::LEVEL_ALL);
-}
-
-TEST_F(GlobalSettingTest, LoadEnv_SplitTraceLevel_Ubsocket)
-{
-    setenv("UBSOCKET_SPLIT_TRACE_LEVEL", "ubsocket", 1);
-    CallLoadEnv();
-    EXPECT_EQ(GlobalSetting::UBS_SPLIT_TRACE_LEVEL, SplitTraceLevel::LEVEL_UBSOCKET);
-}
-
-TEST_F(GlobalSettingTest, LoadEnv_SplitTraceLevel_Umq)
-{
-    setenv("UBSOCKET_SPLIT_TRACE_LEVEL", "umq", 1);
-    CallLoadEnv();
-    EXPECT_EQ(GlobalSetting::UBS_SPLIT_TRACE_LEVEL, SplitTraceLevel::LEVEL_UMQ);
-}
-
-TEST_F(GlobalSettingTest, LoadEnv_SplitTraceLevel_Combination)
-{
-    setenv("UBSOCKET_SPLIT_TRACE_LEVEL", "ubsocket,umq", 1);
-    CallLoadEnv();
-    EXPECT_EQ(GlobalSetting::UBS_SPLIT_TRACE_LEVEL, SplitTraceLevel::LEVEL_ALL);
-}
-
-TEST_F(GlobalSettingTest, LoadEnv_SplitTraceLevel_Unknown_WarnsAndIgnores)
-{
-    setenv("UBSOCKET_SPLIT_TRACE_LEVEL", "unknown_level", 1);
-    CallLoadEnv();
-    // Unknown → no valid level → defaults to ALL
-    EXPECT_EQ(GlobalSetting::UBS_SPLIT_TRACE_LEVEL, SplitTraceLevel::LEVEL_ALL);
-}
-
-TEST_F(GlobalSettingTest, LoadEnv_SplitTraceLevel_Empty_ReturnsNone)
-{
-    setenv("UBSOCKET_SPLIT_TRACE_LEVEL", "", 1);
-    CallLoadEnv();
-    // Empty string → ValidateStrEmpty fails → not loaded, stays default
-}
-
-TEST_F(GlobalSettingTest, LoadEnv_SplitTraceLevel_WhitespaceOnly)
-{
-    setenv("UBSOCKET_SPLIT_TRACE_LEVEL", "   ", 1);
-    CallLoadEnv();
-}
-
-TEST_F(GlobalSettingTest, LoadEnv_SplitTraceLevel_ConsecutiveCommas)
-{
-    setenv("UBSOCKET_SPLIT_TRACE_LEVEL", "ubsocket,,umq", 1);
-    CallLoadEnv();
-    EXPECT_EQ(GlobalSetting::UBS_SPLIT_TRACE_LEVEL, SplitTraceLevel::LEVEL_ALL);
-}
-
-TEST_F(GlobalSettingTest, LoadEnv_SplitTraceLevel_OnlyCommas)
-{
-    setenv("UBSOCKET_SPLIT_TRACE_LEVEL", ",,,", 1);
-    CallLoadEnv();
-    // All empty tokens → no valid level → defaults to ALL
-    EXPECT_EQ(GlobalSetting::UBS_SPLIT_TRACE_LEVEL, SplitTraceLevel::LEVEL_ALL);
-}
-
-TEST_F(GlobalSettingTest, LoadEnv_SplitTraceLevel_MixedValidInvalid)
-{
-    setenv("UBSOCKET_SPLIT_TRACE_LEVEL", "ubsocket,bad,umq", 1);
-    CallLoadEnv();
-    EXPECT_EQ(GlobalSetting::UBS_SPLIT_TRACE_LEVEL, SplitTraceLevel::LEVEL_ALL);
-}
-
-TEST_F(GlobalSettingTest, LoadEnv_SplitTraceLevel_WithSpaces)
-{
-    setenv("UBSOCKET_SPLIT_TRACE_LEVEL", "  ubsocket  ,  umq  ", 1);
-    CallLoadEnv();
-    EXPECT_EQ(GlobalSetting::UBS_SPLIT_TRACE_LEVEL, SplitTraceLevel::LEVEL_ALL);
 }
 
 // --- Gen Check / Timeout Settings (design §6) ---

@@ -18,10 +18,8 @@ uint32_t GlobalSetting::UBS_ALLOWED_PROTOCOL = 0; /* no protocol by default */
 bool GlobalSetting::UBS_NATIVE_TCP_MODE = false;  /* use ubsocket by default */
 bool GlobalSetting::UBS_TRACE_ENABLED = true;
 bool GlobalSetting::UBS_SPLIT_TRACE_ENABLED = false;
-uint32_t GlobalSetting::UBS_SPLIT_TRACE_BUF_CAPACITY = 65535;
+uint32_t GlobalSetting::UBS_SPLIT_TRACE_SAMPLE_RATE = 100;
 uint32_t GlobalSetting::UBS_SPLIT_TRACE_DRAIN_INTERVAL_MS = 10;
-SplitTraceLevel GlobalSetting::UBS_SPLIT_TRACE_LEVEL = SplitTraceLevel::LEVEL_ALL;
-uint32_t GlobalSetting::UBS_SPLIT_TRACE_MAX_SOCKETS = 65536; /* default to trace all sockets */
 bool GlobalSetting::UBS_CLI_ENABLED = false;
 bool GlobalSetting::UBS_PROBE_ENABLED = false;
 bool GlobalSetting::UBS_INITED = false;                      /* not inited by default */
@@ -81,10 +79,8 @@ uint32_t GlobalSetting::UBS_PORT_COOLDOWN_SEC = 60;
 /* environment variable name */
 #define ENV_TRACE_ENABLED "UBSOCKET_MONITOR_ENABLE"
 #define ENV_SPLIT_TRACE_ENABLED "UBSOCKET_SPLIT_TRACE_ENABLE"
-#define ENV_SPLIT_TRACE_BUF_CAPACITY "UBSOCKET_SPLIT_TRACE_BUF_CAPACITY"
+#define ENV_SPLIT_TRACE_SAMPLE_RATE "UBSOCKET_SPLIT_TRACE_SAMPLE_RATE"
 #define ENV_SPLIT_TRACE_DRAIN_INTERVAL_MS "UBSOCKET_SPLIT_TRACE_DRAIN_INTERVAL_MS"
-#define ENV_SPLIT_TRACE_LEVEL "UBSOCKET_SPLIT_TRACE_LEVEL"
-#define ENV_SPLIT_TRACE_MAX_SOCKETS "UBSOCKET_SPLIT_TRACE_MAX_SOCKETS"
 #define ENV_ASYNC_ACCEPTOR "UBSOCKET_ASYNC_ACCEPT_ENABLE" /* match brpc_test FLAGS_ubsocket_async_accept */
 #define ENV_ASYNC_CONNECTOR "UBSOCKET_ASYNC_CONNECTOR_THREAD_COUNT"
 #define ENV_ASYNC_EPOLL "UBSOCKET_ASYNC_EPOLL_WAIT_THREAD_COUNT"
@@ -148,9 +144,8 @@ void GlobalSetting::AddRules() noexcept
         {ENV_TRACE_FILE_SIZE, false, UBSOCKET_TRACE_FILE_SIZE_MIN, UBSOCKET_TRACE_FILE_SIZE_MAX},
         {ENV_VAR_PROBE_TIME, false, UBSOCKET_PROBE_TIME_MS_MIN, UBSOCKET_PROBE_TIME_MS_MAX},
         {ENV_VAR_PROBE_BATCH, false, UBSOCKET_PROBE_BATCH_MIN, UBSOCKET_PROBE_BATCH_MAX},
-        {ENV_SPLIT_TRACE_BUF_CAPACITY, false, 16384, 10240000},
+        {ENV_SPLIT_TRACE_SAMPLE_RATE, false, 1, 1000},
         {ENV_SPLIT_TRACE_DRAIN_INTERVAL_MS, false, 1, 10000},
-        {ENV_SPLIT_TRACE_MAX_SOCKETS, false, 1, UINT32_MAX},
         {ENV_UBS_THREAD_POOL_SIZE, false, 1, UINT32_MAX},
         {ENV_PORT_COOLDOWN_SEC, false, 1, 300},
         {ENV_TX_POLLER_SPIN_ROUNDS, false, 1, 4096},
@@ -195,7 +190,6 @@ void GlobalSetting::AddRules() noexcept
     /* str not empty rules: name, required, maxLen */
     StrNotEmptyRule rules_str_not_empty[] = {{ENV_PROF_DUMP_PATH, false, UBSOCKET_TRACE_FILE_PATH_LEN_MAX},
                                              {ENV_TRACE_FILE_PATH, false, UBSOCKET_TRACE_FILE_PATH_LEN_MAX},
-                                             {ENV_SPLIT_TRACE_LEVEL, false, UBSOCKET_TRACE_FILE_PATH_LEN_MAX},
                                              {ENV_TX_STAT_FILE, false, UBSOCKET_TX_STAT_FILE_LEN_MAX},
                                              {ENV_STAT_EXPORT_PATH, false, UBSOCKET_TRACE_FILE_PATH_LEN_MAX}};
 
@@ -259,49 +253,6 @@ UBHandshakeMode HandShakeFromStr(const std::string &typeStr) noexcept
     return UBHandshakeMode::UB_SOCK_OPT;
 }
 
-SplitTraceLevel SplitTraceLevelFromStr(const std::string &env_str) noexcept
-{
-    // 1. 默认打开所有 Trace 模块
-    SplitTraceLevel level = SplitTraceLevel::LEVEL_NONE;
-
-    // 2. 如果环境变量为空或纯空格，直接返回默认的 ALL
-    if (env_str.empty() || env_str.find_first_not_of(" \t") == std::string::npos) {
-        return level;
-    }
-
-    std::stringstream ss(env_str);
-    std::string token;
-
-    while (std::getline(ss, token, ',')) {
-        // 去除可能存在的前后空格
-        size_t start = token.find_first_not_of(" \t");
-        size_t end = token.find_last_not_of(" \t");
-        // 3. 处理连续逗号导致的空串（如 "ubsocket,,umq"），直接跳过
-        if (start == std::string::npos) {
-            continue;
-        }
-
-        std::string level_str = token.substr(start, end - start + 1);
-        UBS_VLOG_DEBUG("split trace level config str: [%s].\n", level_str.c_str());
-        if (level_str == "ubsocket") {
-            level = level | SplitTraceLevel::LEVEL_UBSOCKET;
-        } else if (level_str == "umq") {
-            level = level | SplitTraceLevel::LEVEL_UMQ;
-        } else if (level_str == "all") {
-            level = SplitTraceLevel::LEVEL_ALL;
-        } else {
-            // 4. 遇到未知配置项，打印警告日志
-            UBS_VLOG_WARN("Unknown split trace level config: [%s], ignor.\n", level_str.c_str());
-        }
-    }
-
-    if (level == SplitTraceLevel::LEVEL_NONE) {
-        UBS_VLOG_WARN("no valid level config, use default trace level all.\n");
-        level = SplitTraceLevel::LEVEL_ALL;
-    }
-    return level;
-}
-
 Result GlobalSetting::LoadEnv() noexcept
 {
     /* shared value from env */
@@ -315,14 +266,11 @@ Result GlobalSetting::LoadEnv() noexcept
     if (GetEnvAndValidate(ENV_SPLIT_TRACE_ENABLED, strEnvValue)) {
         UBS_SPLIT_TRACE_ENABLED = Func::BoolFromStr(strEnvValue);
     }
-    if (GetEnvAndValidate(ENV_SPLIT_TRACE_BUF_CAPACITY, envValue)) {
-        UBS_SPLIT_TRACE_BUF_CAPACITY = static_cast<uint32_t>(envValue);
+    if (GetEnvAndValidate(ENV_SPLIT_TRACE_SAMPLE_RATE, envValue)) {
+        UBS_SPLIT_TRACE_SAMPLE_RATE = static_cast<uint32_t>(envValue);
     }
     if (GetEnvAndValidate(ENV_SPLIT_TRACE_DRAIN_INTERVAL_MS, envValue)) {
         UBS_SPLIT_TRACE_DRAIN_INTERVAL_MS = static_cast<uint32_t>(envValue);
-    }
-    if (GetEnvAndValidate(ENV_SPLIT_TRACE_MAX_SOCKETS, envValue)) {
-        UBS_SPLIT_TRACE_MAX_SOCKETS = static_cast<uint32_t>(envValue);
     }
     // 正确处理 ENV_ASYNC_ACCEPTOR (字符串类型 "true"|"false")
     std::string strAsyncAccept;
@@ -466,9 +414,6 @@ Result GlobalSetting::LoadEnv() noexcept
         UBS_TX_STAT_FILE = strEnvValue;
     }
 
-    if (GetEnvAndValidateNotEmpty(ENV_SPLIT_TRACE_LEVEL, strEnvValue)) {
-        UBS_SPLIT_TRACE_LEVEL = SplitTraceLevelFromStr(strEnvValue);
-    }
     if (GetEnvAndValidate(ENV_READV_UNLIMITED, strEnvValue)) {
         UBS_READV_UNLIMITED = Func::BoolFromStr(strEnvValue);
     }

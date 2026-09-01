@@ -67,7 +67,6 @@ int DataRxOps::PollRx(const SocketPtr &sock)
 
     PROF_START(CORE_READ_HANDLE_BUF);
     uint32_t polled_size = 0;
-    auto *trace = sock->GetSplitTrace();
     for (int i = 0; i < poll_num; ++i) {
         umq_buf_pro_t *buf_pro = reinterpret_cast<umq_buf_pro_t *>(buf[i]->qbuf_ext);
         if (buf_pro->opcode == UMQ_OPC_SEND_IMM && buf_pro->imm.user_data == UmqSetting::UMQ_PROBE_USER_DATA_ID) {
@@ -119,8 +118,9 @@ int DataRxOps::PollRx(const SocketPtr &sock)
         }
         block_cache_.Insert((char *)(buf[i]->buf_data), buf[i]->data_size);
         polled_size += buf[i]->data_size;
-        TRACE_ADD_READ_DETAIL(trace, CORE_READ_HANDLE_BUF, sock->raw_socket_,
-                              static_cast<uint32_t>(buf_pro->imm.user_data), buf[i]->data_size, polled_size);
+        if (buf_pro != nullptr) {
+            last_rx_seq_no_ = buf_pro->imm.user_data;
+        }
     }
     PROF_END(CORE_READ_HANDLE_BUF, true);
     return 0;

@@ -382,17 +382,6 @@ protected:
         return qb[0];
     }
 
-    /* 在 sock 上创建 SplitTrace 侧车(带 header_cache/previous 预置) */
-    SplitTrace *MakeSplitTrace(const SocketPtr &sock, uint32_t pack_size = 0)
-    {
-        SocketExt *ext = sock->EnsureExt();
-        if (ext->split_trace == nullptr) {
-            ext->split_trace = new SplitTrace();
-        }
-        ext->split_trace->pack_size = pack_size;
-        return ext->split_trace;
-    }
-
     /* PostSend 公共骨架: mock 三件套 + socket + 发送链 + 标准单数据区转换器。
      * 自定义转换器(iov/5000 切分等)的用例先调本 helper 再覆盖 cvt。 */
     umq_buf_t *PreparePostSend(DataTxOps &ops, SocketPtr &sock, ConverterPtr &cvt, int chainLen)
@@ -422,15 +411,6 @@ protected:
             cold->used_ports[i].bs.port_idx = startPort + i;
         }
         return umqSock;
-    }
-
-    /* 在 data 起始处写入 brpc 头: 8 字节 = magic(LE 转置) + 第二值(BE) */
-    void WriteTraceHeader(char *data, uint32_t val_second)
-    {
-        const uint32_t magic_le = htonl(BRPC_TRACE_FIRST_MAGIC);
-        const uint32_t val_be = htonl(val_second);
-        std::memcpy(data, &magic_le, sizeof(magic_le));
-        std::memcpy(data + BRPC_TRACE_SECOND_VALUE_SIZE, &val_be, sizeof(val_be));
     }
 
     umq_buf_t m_qbuf1{};
@@ -986,78 +966,6 @@ TEST_F(UmqDataTxOpsTest, PostSend_BlockLookupFail_ReturnsMinusOneEINVAL)
     ASSERT_EQ(0, g_postCallCount);     /* 未到达 umq_post */
     ASSERT_EQ(1u, LoadSeqNumOf(sock)); /* WR0 已 FetchAddSeqNum, 失败路径不回退 seq */
     ASSERT_EQ(0, g_bufFreeCount);
-}
-
-/* ==================== PostSend: trace 处理 ==================== */
-
-TEST_F(UmqDataTxOpsTest, PostSend_TraceSuccess_ConsumesPackSizeList)
-{
-    DataTxOps ops = MakeOps();
-    SocketPtr sock = MakeSock();
-    MOCKER_CPP(::umq_post).stubs().will(invoke(&MockUmqPost));
-    MOCKER_CPP(::umq_data_to_head).stubs().will(invoke(&MockUmqDataToHead));
-    MOCKER_CPP(::umq_buf_free).stubs().will(invoke(&MockUmqBufFree));
-    umq_buf_t *head = InitPostChain(1);
-    SplitTrace *trace = MakeSplitTrace(sock, 100); /* 剩余 100 字节的包 */
-    ConverterPtr cvt = ops.BuildBufferConverter(m_data1, TEST_DATA_SIZE);
-
-    int ret = ops.PostSend(sock, reinterpret_cast<uintptr_t>(head), 1, cvt);
-
-    ASSERT_EQ(static_cast<int>(TEST_DATA_SIZE), ret);
-    /* 开始: push(100); ProcessTracePacket: 100>=40 → pack_size=60; 成功: 清空 list */
-    ASSERT_EQ(60u, trace->pack_size);
-    ASSERT_TRUE(trace->pack_size_list.empty());
-    ASSERT_EQ(0u, trace->previous_write_cache_size);
-}
-
-TEST_F(UmqDataTxOpsTest, PostSend_TraceAllFailed_RestoresTraceState)
-{
-    DataTxOps ops = MakeOps();
-    SocketPtr sock = MakeSock();
-    MOCKER_CPP(::umq_post).stubs().will(invoke(&MockUmqPost));
-    MOCKER_CPP(::umq_data_to_head).stubs().will(invoke(&MockUmqDataToHead));
-    MOCKER_CPP(::umq_buf_free).stubs().will(invoke(&MockUmqBufFree));
-    umq_buf_t *head = InitPostChain(1);
-    SplitTrace *trace = MakeSplitTrace(sock, 100);
-    trace->header_cache_size = 5;
-    std::memset(trace->header_cache, 0xAA, 5);
-    trace->pending_header = true;
-    ConverterPtr cvt = ops.BuildBufferConverter(m_data1, TEST_DATA_SIZE);
-    g_postRet = -UMQ_ERR_EAGAIN;
-    g_postBadQbuf = &m_qbuf1;
-    errno = EIO;
-
-    int ret = ops.PostSend(sock, reinterpret_cast<uintptr_t>(head), 1, cvt);
-
-    ASSERT_EQ(-1, ret);
-    /* 全败恢复: pack_size 从 list front 恢复, header_cache/pending 恢复 */
-    ASSERT_EQ(100u, trace->pack_size);
-    ASSERT_EQ(5u, trace->header_cache_size);
-    ASSERT_EQ(0xAA, trace->header_cache[0]);
-    ASSERT_TRUE(trace->pending_header);
-    ASSERT_TRUE(trace->pack_size_list.empty()); /* 末尾统一清空 */
-}
-
-TEST_F(UmqDataTxOpsTest, PostSend_TracePartial_RestoresRemainingPack)
-{
-    DataTxOps ops = MakeOps();
-    SocketPtr sock = MakeSock();
-    MOCKER_CPP(::umq_post).stubs().will(invoke(&MockUmqPost));
-    MOCKER_CPP(::umq_data_to_head).stubs().will(invoke(&MockUmqDataToHead));
-    MOCKER_CPP(::umq_buf_free).stubs().will(invoke(&MockUmqBufFree));
-    umq_buf_t *head = InitPostChain(2);
-    SplitTrace *trace = MakeSplitTrace(sock, 100);
-    ConverterPtr cvt = ops.BuildBufferConverter(m_data1, TEST_DATA_SIZE);
-    g_postRet = -UMQ_ERR_EAGAIN;
-    g_postBadQbuf = &m_qbuf2;
-    errno = EIO;
-
-    int ret = ops.PostSend(sock, reinterpret_cast<uintptr_t>(head), 2, cvt);
-
-    ASSERT_EQ(static_cast<int>(TEST_DATA_SIZE), ret);
-    /* 部分失败: 已发 40 字节, 包剩余 100-40=60 */
-    ASSERT_EQ(60u, trace->pack_size);
-    ASSERT_TRUE(trace->pack_size_list.empty());
 }
 
 /* ==================== GetAndAckEvent ==================== */
@@ -1656,153 +1564,6 @@ TEST_F(UmqDataTxOpsTest, FlushTx_TimeoutWithCache_ReleasesCache)
     ASSERT_EQ(1, g_bufFreeCount);
     ASSERT_EQ(&m_qbuf1, g_freedBuf);
     ASSERT_EQ(static_cast<uint16_t>(TEST_TX_DEPTH), ops.tx_queue_avail_num_.load());
-}
-
-/* ==================== ProcessTracePacket ==================== */
-
-TEST_F(UmqDataTxOpsTest, ProcessTracePacket_NewPack_FullHeaderParsed)
-{
-    DataTxOps ops = MakeOps();
-    SocketPtr sock = MakeSock();
-    SplitTrace *trace = MakeSplitTrace(sock, 0);
-    InitQbuf(&m_qbuf1, &m_pro1, m_data1, &m_headQbuf1);
-    char hdr[TEST_DATA_SIZE] = {0};
-    WriteTraceHeader(hdr, 42);
-    m_qbuf1.buf_data = hdr;
-
-    ops.ProcessTracePacket(sock, &m_qbuf1, 1, 0, TEST_DATA_SIZE);
-
-    /* pack_size==0 + available>=8: 解析新包头, pack_size=42+12=54, 再减 40 → 14 */
-    ASSERT_EQ(14u, trace->pack_size);
-    ASSERT_EQ(1u, trace->pack_size_list.size());
-    ASSERT_EQ(54u, trace->pack_size_list.front());
-}
-
-TEST_F(UmqDataTxOpsTest, ProcessTracePacket_NewPack_PartialHeaderCached)
-{
-    DataTxOps ops = MakeOps();
-    SocketPtr sock = MakeSock();
-    SplitTrace *trace = MakeSplitTrace(sock, 0);
-    InitQbuf(&m_qbuf1, &m_pro1, m_data1, &m_headQbuf1);
-    char hdr[4] = {0x50, 0x52, 0x50, 0x43}; /* 仅 4 字节头 */
-    m_qbuf1.buf_data = hdr;
-    m_qbuf1.data_size = 4;
-
-    ops.ProcessTracePacket(sock, &m_qbuf1, 1, 0, 4);
-
-    ASSERT_TRUE(trace->pending_header);
-    ASSERT_EQ(4u, trace->header_cache_size);
-    ASSERT_EQ(0u, trace->pack_size);
-    ASSERT_TRUE(trace->pack_size_list.empty());
-}
-
-TEST_F(UmqDataTxOpsTest, ProcessTracePacket_PendingHeader_AssembledWithPrevCache)
-{
-    DataTxOps ops = MakeOps();
-    SocketPtr sock = MakeSock();
-    SplitTrace *trace = MakeSplitTrace(sock, 0);
-    InitQbuf(&m_qbuf1, &m_pro1, m_data1, &m_headQbuf1);
-    char hdr[TEST_DATA_SIZE] = {0};
-    WriteTraceHeader(hdr, 42);
-    m_qbuf1.buf_data = hdr;
-    trace->pending_header = true;
-    trace->header_cache_size = 4; /* 前 4 字节已在缓存 */
-    std::memcpy(trace->header_cache, hdr, 4);
-    trace->previous_write_cache_size = 4; /* 上一片缓存了 4 字节 */
-    m_qbuf1.buf_data = hdr + 4;           /* 本 WR 的数据从头偏移 4 起: 与缓存拼出完整头 */
-
-    ops.ProcessTracePacket(sock, &m_qbuf1, 1, 1, TEST_DATA_SIZE);
-
-    /* pending 组装成功: push(42+12-4=50), pack_size=54-4=50, 再减 40 → 10 */
-    ASSERT_FALSE(trace->pending_header);
-    ASSERT_EQ(10u, trace->pack_size);
-    ASSERT_EQ(0u, trace->header_cache_size);
-    ASSERT_EQ(0u, trace->previous_write_cache_size);
-    ASSERT_EQ(1u, trace->pack_size_list.size());
-    ASSERT_EQ(50u, trace->pack_size_list.front());
-}
-
-TEST_F(UmqDataTxOpsTest, ProcessTracePacket_PendingHeader_Insufficient_CachesMore)
-{
-    DataTxOps ops = MakeOps();
-    SocketPtr sock = MakeSock();
-    SplitTrace *trace = MakeSplitTrace(sock, 0);
-    InitQbuf(&m_qbuf1, &m_pro1, m_data1, &m_headQbuf1);
-    char hdr[1] = {0x50};
-    m_qbuf1.buf_data = hdr;
-    m_qbuf1.data_size = 1;
-    trace->pending_header = true;
-    trace->header_cache_size = 6; /* 还需 2 字节, 但只有 1 字节 */
-
-    ops.ProcessTracePacket(sock, &m_qbuf1, 1, 0, 1);
-
-    ASSERT_TRUE(trace->pending_header);
-    ASSERT_EQ(7u, trace->header_cache_size);
-}
-
-TEST_F(UmqDataTxOpsTest, ProcessTracePacket_PackSizeEqualData_SubtractedToZero)
-{
-    DataTxOps ops = MakeOps();
-    SocketPtr sock = MakeSock();
-    SplitTrace *trace = MakeSplitTrace(sock, TEST_DATA_SIZE); /* 边界值: pack_size == data_size */
-    InitQbuf(&m_qbuf1, &m_pro1, m_data1, &m_headQbuf1);
-
-    ops.ProcessTracePacket(sock, &m_qbuf1, 1, 0, TEST_DATA_SIZE);
-
-    ASSERT_EQ(0u, trace->pack_size); /* 40-40=0, 不进 else 分支 */
-    ASSERT_TRUE(trace->pack_size_list.empty());
-}
-
-TEST_F(UmqDataTxOpsTest, ProcessTracePacket_PackSizeJustBelow_CachesNextHeader)
-{
-    DataTxOps ops = MakeOps();
-    SocketPtr sock = MakeSock();
-    SplitTrace *trace = MakeSplitTrace(sock, TEST_DATA_SIZE - 1); /* 相邻值: pack_size == data_size-1 */
-    InitDataBlock(&m_headQbuf1, &m_block1, &m_data1, TEST_DATA_SIZE);
-    InitQbuf(&m_qbuf1, &m_pro1, m_data1, &m_headQbuf1);
-
-    ops.ProcessTracePacket(sock, &m_qbuf1, 1, 0, TEST_DATA_SIZE);
-
-    /* 剩余 1 字节 < 8: 缓存不足的头, pack_size 置 0 */
-    ASSERT_EQ(0u, trace->pack_size);
-    ASSERT_TRUE(trace->pending_header);
-    ASSERT_EQ(1u, trace->header_cache_size);
-}
-
-TEST_F(UmqDataTxOpsTest, ProcessTracePacket_PackSizeBelow_AssemblesNextPack)
-{
-    DataTxOps ops = MakeOps();
-    SocketPtr sock = MakeSock();
-    SplitTrace *trace = MakeSplitTrace(sock, 30); /* 包剩余 30 字节 < data_size 40 */
-    InitQbuf(&m_qbuf1, &m_pro1, m_data1, &m_headQbuf1);
-    char hdr[TEST_DATA_SIZE] = {0};
-    WriteTraceHeader(hdr + 30, 42); /* 新包 header 从 offset=30 起(前 30 字节是旧包数据) */
-    m_qbuf1.buf_data = hdr;
-
-    ops.ProcessTracePacket(sock, &m_qbuf1, 1, 0, TEST_DATA_SIZE);
-
-    /* offset=30 处解析新包头: push(42+12=54), pack_size=54-(40-30)=44 */
-    ASSERT_EQ(44u, trace->pack_size);
-    ASSERT_EQ(1u, trace->pack_size_list.size());
-    ASSERT_EQ(54u, trace->pack_size_list.front());
-}
-
-TEST_F(UmqDataTxOpsTest, ProcessTracePacket_MagicMismatch_ParsesAnyway)
-{
-    DataTxOps ops = MakeOps();
-    SocketPtr sock = MakeSock();
-    SplitTrace *trace = MakeSplitTrace(sock, 0);
-    InitQbuf(&m_qbuf1, &m_pro1, m_data1, &m_headQbuf1);
-    char hdr[TEST_DATA_SIZE] = {0};
-    std::memset(hdr, 0xAB, 8); /* 魔数不匹配: is_first=false, 仍解析第二值 */
-    m_qbuf1.buf_data = hdr;
-
-    ops.ProcessTracePacket(sock, &m_qbuf1, 1, 0, TEST_DATA_SIZE);
-
-    /* 魔数不匹配只影响 is_first(仅日志), pack_size 仍由第二值算出: 0xABABABAB+12-40 */
-    ASSERT_EQ(2880154511u, trace->pack_size);
-    ASSERT_EQ(1u, trace->pack_size_list.size());
-    ASSERT_EQ(2880154551u, trace->pack_size_list.front());
 }
 
 } // namespace

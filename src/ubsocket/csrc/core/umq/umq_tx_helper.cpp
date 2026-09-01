@@ -26,19 +26,25 @@ namespace umq {
 
 int UmqTxHelper::PollUmqTxInternal(PollArgs &poll_args, ICallback &error_cb)
 {
-    auto *trace = (poll_args.sock && !SplitTrace::SuppressTrace()) ? poll_args.sock->GetSplitTrace() : nullptr;
+    Socket *sock_raw = poll_args.sock;
     int raw_socket = poll_args.sock ? poll_args.sock->raw_socket_ : -1;
     umq_buf_t *buf[POLL_BATCH_MAX];
-    uint64_t umq_poll_start = 0;
-    if (trace != nullptr) {
-        umq_poll_start = ubsocket_get_timeNs_compile();
-    }
+    uint64_t umq_poll_start = ubsocket_get_timeNs_compile();
     PROF_START(UMQ_POLL_WRITE);
     int poll_num = UmqApi::umq_poll(poll_args.umq_handle, &poll_args.poll_option, buf, POLL_BATCH_MAX);
-    if (trace != nullptr) {
-        uint64_t umq_poll_end = ubsocket_get_timeNs_compile();
-        TRACE_ADD_WRITE(trace, CORE_WRITE_UMQ_POLL, raw_socket, umq_poll_start, umq_poll_end,
-                        static_cast<uint32_t>(poll_num));
+    uint64_t umq_poll_end = ubsocket_get_timeNs_compile();
+    if (poll_num > 0 && sock_raw != nullptr) {
+        for (int i = 0; i < poll_num; i++) {
+            umq_buf_pro_t *buf_pro = (umq_buf_pro_t *)buf[i]->qbuf_ext;
+            if (buf_pro == nullptr) {
+                continue;
+            }
+            uint32_t seq_no = buf_pro->imm.user_data;
+            STRACE_SAMPLED(raw_socket, PATH_TX_WRITEV, TX_WV_ASYNC_UMQ_POLL, seq_no,
+                          umq_poll_start, umq_poll_end);
+            STRACE_SAMPLED(raw_socket, PATH_TX_POST, TX_POST_ASYNC_UMQ_POLL, seq_no,
+                          umq_poll_start, umq_poll_end);
+        }
     }
     if (poll_num <= 0) {
         PROF_END(UMQ_POLL_WRITE, false);
@@ -64,10 +70,6 @@ int UmqTxHelper::PollUmqTxInternal(PollArgs &poll_args, ICallback &error_cb)
     int wr_cnt = 0;
     int cur_wr_cnt;
     umq_buf_t *first_qbuf = nullptr;
-    uint64_t cqe_start = 0;
-    if (trace != nullptr) {
-        cqe_start = ubsocket_get_timeNs_compile();
-    }
     std::unordered_map<int, int> socket_wr_cnt_map{};
     std::unordered_set<int> rnr_notify_fds{};
     for (int i = 0; i < poll_num; ++i) {
@@ -157,7 +159,13 @@ int UmqTxHelper::PollUmqTxInternal(PollArgs &poll_args, ICallback &error_cb)
 
         // socket 会因为 ENOBUFS 而 EAGAIN、阻塞，这种情况下会被唤醒；但也有可能 socket 只是发送了一些数据未遇
         // 到阻塞，这时的 NotifyWritable() 不会生效，后续 brpc 也不会主动调用 EpollCtlMod 来触发。
+        uint64_t notify_start = ubsocket_get_timeNs_compile();
         umq_sk->NotifyWritable();
+        uint64_t notify_end = ubsocket_get_timeNs_compile();
+        STRACE_SAMPLED(raw_socket, PATH_TX_WRITEV, TX_WV_ASYNC_NOTIFY, 0,
+                       notify_start, notify_end);
+        STRACE_SAMPLED(raw_socket, PATH_TX_POST, TX_POST_ASYNC_NOTIFY, 0,
+                       notify_start, notify_end);
     }
 
     // 唤醒因为 EMLINK 而被挂起的 socket. jetty node 被 poll 空不代表之前与它绑定的 socket 就不会占用它了，因
@@ -167,26 +175,17 @@ int UmqTxHelper::PollUmqTxInternal(PollArgs &poll_args, ICallback &error_cb)
         UmqTpWaitQueue::Instance().WakeUp(freed_jettys);
     }
 
-    if (trace != nullptr) {
-        uint64_t cqe_end = ubsocket_get_timeNs_compile();
-        TRACE_ADD_WRITE(trace, CORE_WRITE_POLL_CQE, raw_socket, cqe_start, cqe_end, 0);
-    }
     return wr_cnt;
 }
 
 int UmqTxHelper::ProcessTxCqe(umq_buf_t *start_qbuf, umq_buf_t *end_qbuf, Socket *sock, bool is_first_cqe)
 {
     int wr_cnt = 0;
+    int raw_socket = sock ? sock->raw_socket_ : -1;
     umq_buf_t *cur_qbuf = start_qbuf;
     umq_buf_t *last_qbuf = nullptr;
     umq_buf_t *wr_first_buf;
-    uint64_t decref_start = 0;
-    auto *trace = (sock && !SplitTrace::SuppressTrace()) ? sock->GetSplitTrace() : nullptr;
-    int raw_socket = sock ? sock->raw_socket_ : -1;
-    bool do_trace = (trace != nullptr && is_first_cqe);
-    if (do_trace) {
-        decref_start = ubsocket_get_timeNs_compile();
-    }
+    uint64_t decref_start = ubsocket_get_timeNs_compile();
     do {
         wr_first_buf = cur_qbuf;
         int64_t left_size = (int64_t)wr_first_buf->total_data_size;
@@ -212,9 +211,16 @@ int UmqTxHelper::ProcessTxCqe(umq_buf_t *start_qbuf, umq_buf_t *end_qbuf, Socket
         wr_cnt++;
     } while (cur_qbuf != nullptr && wr_first_buf != end_qbuf);
 
-    if (do_trace) {
-        uint64_t decref_end = ubsocket_get_timeNs_compile();
-        TRACE_ADD_WRITE(trace, CORE_WRITE_POLL_CQE_DECREF, raw_socket, decref_start, decref_end, 0);
+    uint64_t decref_end = ubsocket_get_timeNs_compile();
+    if (sock != nullptr && is_first_cqe) {
+        auto *buf_pro = (umq_buf_pro_t *)start_qbuf->qbuf_ext;
+        if (buf_pro != nullptr) {
+            uint32_t seq_no = buf_pro->imm.user_data;
+            STRACE_SAMPLED(raw_socket, PATH_TX_WRITEV, TX_WV_ASYNC_PROCESS_CQE, seq_no,
+                          decref_start, decref_end);
+            STRACE_SAMPLED(raw_socket, PATH_TX_POST, TX_POST_ASYNC_PROCESS_CQE, seq_no,
+                          decref_start, decref_end);
+        }
     }
 
     if (wr_first_buf == nullptr) {
@@ -230,6 +236,18 @@ int UmqTxHelper::ProcessTxCqe(umq_buf_t *start_qbuf, umq_buf_t *end_qbuf, Socket
     PROF_START(UMQ_BUF_FREE);
     UmqApi::umq_buf_free(start_qbuf);
     PROF_END(UMQ_BUF_FREE, true);
+
+    if (sock != nullptr && is_first_cqe) {
+        auto *buf_pro = (umq_buf_pro_t *)start_qbuf->qbuf_ext;
+        if (buf_pro != nullptr) {
+            uint32_t seq_no = buf_pro->imm.user_data;
+            uint64_t buf_free_end = ubsocket_get_timeNs_compile();
+            STRACE_SAMPLED(raw_socket, PATH_TX_WRITEV, TX_WV_ASYNC_BUF_FREE, seq_no,
+                          decref_end, buf_free_end);
+            STRACE_SAMPLED(raw_socket, PATH_TX_POST, TX_POST_ASYNC_BUF_FREE, seq_no,
+                          decref_end, buf_free_end);
+        }
+    }
 
     return wr_cnt;
 }

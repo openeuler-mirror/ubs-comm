@@ -148,12 +148,6 @@ public:
     {
         SocketExt *ext = ext_.load(std::memory_order_acquire);
         if (ext != nullptr) {
-            if (ext->split_trace != nullptr) {
-                TRACE_FLUSH(ext->split_trace);
-                delete ext->split_trace;
-                ext->split_trace = nullptr;
-                split_trace_count_.fetch_sub(1);
-            }
             delete ext;
         }
     }
@@ -166,9 +160,6 @@ public:
     void State(SocketState state)
     {
         state_.store(state, std::memory_order_release);
-        if (state == SOCK_STAT_CLOSE) {
-            TRACE_FLUSH(GetSplitTrace());
-        }
     }
 
     SocketType Type() const noexcept
@@ -179,34 +170,6 @@ public:
     int Fd() const noexcept
     {
         return raw_socket_;
-    }
-
-    void TryCreateSplitTrace()
-    {
-        if (!GlobalSetting::UBS_SPLIT_TRACE_ENABLED) {
-            return;
-        }
-
-        if ((GlobalSetting::UBS_SPLIT_TRACE_LEVEL & SplitTraceLevel::LEVEL_UBSOCKET) == SplitTraceLevel::LEVEL_NONE) {
-            return;
-        }
-
-        uint32_t current_count = split_trace_count_.load(std::memory_order_relaxed);
-        while (current_count < GlobalSetting::UBS_SPLIT_TRACE_MAX_SOCKETS) {
-            uint32_t new_count = current_count + 1;
-            if (split_trace_count_.compare_exchange_weak(current_count, new_count, std::memory_order_acq_rel)) {
-                SocketExt *ext = EnsureExt();
-                if (ext == nullptr) {
-                    split_trace_count_.fetch_sub(1);
-                    break;
-                }
-                ext->split_trace = new (std::nothrow) SplitTrace();
-                if (ext->split_trace == nullptr) {
-                    split_trace_count_.fetch_sub(1);
-                }
-                break;
-            }
-        }
     }
 
     /* 连接身份由 socket 自持（原分散在 acceptor/connector 两份 ops 的 conn_info 中），
@@ -249,7 +212,6 @@ public:
      *   makes AddSocket/DelSocket O(1). Guarded by the poller's mutex_. */
     std::atomic<bool> tx_poller_active_{false};
     std::atomic<int32_t> tx_poller_slot_{-1};
-    static std::atomic<uint32_t> split_trace_count_;
     /* 单 ext 侧车（见 SocketExt）：CAS 惰性创建；分配失败时读者按空侧车降级 */
     std::atomic<SocketExt *> ext_{nullptr};
 
@@ -273,11 +235,6 @@ public:
             ext = candidate;
         }
         return ext;
-    }
-    SplitTrace *GetSplitTrace() const noexcept
-    {
-        SocketExt *ext = ExtOrNull();
-        return ext != nullptr ? ext->split_trace : nullptr;
     }
     /* 连接身份访问器：读侧空侧车按"未设置"降级，写侧 EnsureExt 失败丢弃写入 */
     const RawConnInfoV4 *ConnInfoOrNull() const noexcept

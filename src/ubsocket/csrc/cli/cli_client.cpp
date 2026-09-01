@@ -238,6 +238,48 @@ int CLIClient::ProcessRxStat(int sockfd, CLIMessage &response)
     return SendSimpleCmd(sockfd, response, CLICommand::RX_STAT, maxResponseSize, cliclientIoTimeoutMs);
 }
 
+int CLIClient::ProcessSplitTrace(int sockfd, CLIMessage &response, CLIArgsParser::ParsedArgs &args)
+{
+    (void)response;
+    CLIControlHeader header{};
+    header.Reset();
+    header.mCmdId = CLICommand::SPLIT_TRACE;
+
+    if (args.sampleRate > 0) {
+        header.mType = CLITypeParam::SPLIT_TRACE_OP_SET_SAMPLE_RATE;
+        header.mValue = static_cast<double>(args.sampleRate);
+    } else if (args.drainInterval > 0) {
+        header.mType = CLITypeParam::SPLIT_TRACE_OP_SET_DRAIN_INTERVAL;
+        header.mValue = static_cast<double>(args.drainInterval);
+    } else {
+        bool enable = (args.enable == "true" || args.enable == "1" || args.enable == "on");
+        header.SetSwitch(CLISwitchPosition::IS_TRACE_ENABLE, enable);
+    }
+
+    if (SocketConnHelper::SendSocketData(sockfd, &header, sizeof(CLIControlHeader), cliclientIoTimeoutMs) !=
+        sizeof(CLIControlHeader)) {
+        CLI_LOG("Failed to send SplitTrace CLIControlHeader\n");
+        return -1;
+    }
+
+    CLIControlHeader respHeader{};
+    if (SocketConnHelper::RecvSocketData(sockfd, &respHeader, sizeof(CLIControlHeader), cliclientIoTimeoutMs) !=
+        sizeof(CLIControlHeader)) {
+        CLI_LOG("Failed to recv SplitTrace response\n");
+        return -1;
+    }
+
+    if (header.mType == CLITypeParam::SPLIT_TRACE_OP_SET_SAMPLE_RATE) {
+        CLI_LOG("SplitTrace sample-rate set to %u\n", args.sampleRate);
+    } else if (header.mType == CLITypeParam::SPLIT_TRACE_OP_SET_DRAIN_INTERVAL) {
+        CLI_LOG("SplitTrace drain-interval set to %u ms\n", args.drainInterval);
+    } else {
+        bool enable = (args.enable == "true" || args.enable == "1" || args.enable == "on");
+        CLI_LOG("SplitTrace %s\n", enable ? "enabled" : "disabled");
+    }
+    return 0;
+}
+
 int CLIClient::ProcessQbufPool(int sockfd, CLIMessage &response)
 {
     CLIControlHeader header{};
@@ -549,6 +591,11 @@ int CLIClient::Query(CLIArgsParser::ParsedArgs &args, CLIMessage &response)
 
     if (args.command == CLICommand::RX_STAT) {
         ret = ProcessRxStat(sockfd, response);
+        return ret;
+    }
+
+    if (args.command == CLICommand::SPLIT_TRACE) {
+        ret = ProcessSplitTrace(sockfd, response, args);
         return ret;
     }
     return 0;

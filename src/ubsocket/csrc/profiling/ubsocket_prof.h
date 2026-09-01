@@ -237,13 +237,12 @@ void ubsocket_prof_reset();
 
 /*
  * ubsocket_get_timeNs_compile
- * 受 UBS_SPLIT_TRACE_ENABLED_COMPILE 控制，编译时未使能，无法使用
- * 
+ * 始终返回真实时间戳, 供 SplitTrace 等模块使用 (运行时开关控制)
+ *
  * ubsocket_get_timeNs
  * 受到 ubsocket_prof_enabled 控制，只用于 高性能打点宏
  * 主流程中不调用该函数
  */
-#ifdef UBS_SPLIT_TRACE_ENABLED_COMPILE
 #if defined(ENABLE_CPU_MONOTONIC) && defined(__aarch64__)
 #define ubsocket_get_timeNs_compile()                              \
     ({                                                             \
@@ -263,9 +262,6 @@ void ubsocket_prof_reset();
         _result;                                                                      \
     })
 #endif
-#else // UBS_SPLIT_TRACE_ENABLED_COMPILE
-#define ubsocket_get_timeNs_compile() 0
-#endif // UBS_SPLIT_TRACE_ENABLED_COMPILE
 
 static __always_inline uint64_t ubsocket_get_timeNs()
 {
