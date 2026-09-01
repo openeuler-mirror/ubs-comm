@@ -113,7 +113,6 @@ private:
     int DoUmqTxPoll(Socket *sock, ops_error_code &err_code);
     int GetAndAckEvent();
     int DpRearmTxInterrupt();
-    void ProcessTracePacket(const SocketPtr &sock, umq_buf_t *cur_buf, int seq_no, int i, uint64_t tx_total_len);
 
 private:
     umq::UmqSocket *Owner() const

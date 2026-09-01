@@ -11,6 +11,7 @@
 #include "ubsocket_data_tx.h"
 #include "profiling/ubsocket_prof.h"
 #include "ubsocket_socket.h"
+#include "core/umq/umq_socket.h"
 
 namespace ock {
 namespace ubs {
@@ -22,13 +23,11 @@ DataTx::DataTx(const SocketPtr &sock, DataTxOps *ops) : tx_ops_(ops)
 
 ssize_t DataTx::WriteV(const SocketPtr &sock, const struct iovec *iov, int iovcnt)
 {
-    auto *trace = sock->GetSplitTrace();
-    TRACE_ADD_WRITE_SIMPLE(trace, CORE_WRITE, sock->raw_socket_);
+    auto ts_entry_start = ubsocket_get_timeNs_compile();
     PROF_START(CORE_WRITE);
     if (sock->State() == SOCK_STAT_RAW_ESTABLISHED) {
         ssize_t size = LibcApi::writev(sock->raw_socket_, iov, iovcnt);
         PROF_END(CORE_WRITE, size >= 0);
-        TRACE_TRY_SWAP(trace);
         return size;
     }
 
@@ -64,10 +63,14 @@ ssize_t DataTx::WriteV(const SocketPtr &sock, const struct iovec *iov, int iovcn
         return -1;
     }
 
+    auto ts_entry_end = ubsocket_get_timeNs_compile();
+
     PROF_START(CORE_WRITE_POST_SEND);
 
     PROF_START(CORE_WRITE_BUILD_IOV);
+    auto ts_iov_start = ubsocket_get_timeNs_compile();
     ConverterPtr converterPtr = tx_ops_->BuildIovConverter(iov, iovcnt);
+    auto ts_iov_end = ubsocket_get_timeNs_compile();
     uint32_t input_total_len = 0;
     uint32_t batch = 0;
     uint32_t post_batch_max = tx_ops_->tx_queue_avail_num_.load(std::memory_order_acquire) > TX_POST_BATCH_MAX ?
@@ -90,7 +93,9 @@ ssize_t DataTx::WriteV(const SocketPtr &sock, const struct iovec *iov, int iovcn
         input_total_len += cut_total_len;
     } while (cut_total_len != 0 && ++batch < post_batch_max);
 
+    auto ts_alloc_start = ubsocket_get_timeNs_compile();
     uintptr_t txBuf = tx_ops_->AllocTxBuf(0, buf_cnt);
+    auto ts_alloc_end = ubsocket_get_timeNs_compile();
 
     if (txBuf == 0) {
         PROF_END(CORE_WRITE_POST_SEND, false);
@@ -105,7 +110,11 @@ ssize_t DataTx::WriteV(const SocketPtr &sock, const struct iovec *iov, int iovcn
     PROF_END(CORE_WRITE_BUILD_IOV, true);
 
     uint32_t tx_total_len;
+    auto *umq_socket = RefConvert<Socket, umq::UmqSocket>(sock).Get();
+    uint32_t pre_seq = umq_socket != nullptr ? umq_socket->LoadSeqNum() : 0;
+    auto ts_post_start = ubsocket_get_timeNs_compile();
     int64_t ret = tx_ops_->PostSend(sock, txBuf, batch, converterPtr);
+    auto ts_post_end = ubsocket_get_timeNs_compile();
     if (ret < 0) {
         PROF_END(CORE_WRITE_POST_SEND, false);
         PROF_END(CORE_WRITE, false);
@@ -114,6 +123,21 @@ ssize_t DataTx::WriteV(const SocketPtr &sock, const struct iovec *iov, int iovcn
     PROF_END(CORE_WRITE_POST_SEND, true);
     tx_total_len = ret;
 
+    /* SplitTrace: approach A (delayed write) — PostSend returns, get seq_no, sample + batch write */
+    uint32_t post_seq = umq_socket != nullptr ? umq_socket->LoadSeqNum() : 0;
+    if (post_seq != pre_seq) {
+        uint32_t seq_no = post_seq - 1;
+        bool do_trace = STRACE_TRY_SAMPLE(sock.Get(), sock->raw_socket_, seq_no, PATH_TX_WRITEV);
+        if (do_trace) {
+            STRACE_ADD(sock.Get(), PATH_TX_WRITEV, TX_WV_ENTRY, seq_no, ts_entry_start, ts_entry_end);
+            STRACE_ADD(sock.Get(), PATH_TX_WRITEV, TX_WV_BUILD_IOV, seq_no, ts_iov_start, ts_iov_end);
+            STRACE_ADD(sock.Get(), PATH_TX_WRITEV, TX_WV_ALLOC_BUF, seq_no, ts_alloc_start, ts_alloc_end);
+            STRACE_ADD(sock.Get(), PATH_TX_WRITEV, TX_WV_MEM_COPY, seq_no, ts_post_start, ts_post_end);
+            STRACE_ADD(sock.Get(), PATH_TX_WRITEV, TX_WV_UMQ_POST, seq_no, ts_post_start, ts_post_end);
+            STRACE_END(sock.Get(), PATH_TX_WRITEV, seq_no, tx_total_len, 0);
+        }
+    }
+
     if (GlobalSetting::UBS_TRACE_ENABLED) {
         SocketBasePtr sockptr = RefConvert<Socket, SocketBase>(sock);
         if (auto *mgr = sockptr->GetStatsMgr()) {
@@ -121,7 +145,6 @@ ssize_t DataTx::WriteV(const SocketPtr &sock, const struct iovec *iov, int iovcn
         }
     }
     PROF_END(CORE_WRITE, true);
-    TRACE_TRY_SWAP(trace);
     return tx_total_len;
 }
 } // namespace ubs

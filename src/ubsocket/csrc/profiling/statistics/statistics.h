@@ -32,6 +32,7 @@
 #include "core/umq/umq_setting.h"
 #include "core/umq/umq_socket.h"
 #include "profiling/probe/probe_manager.h"
+#include "profiling/trace/ubsocket_trace.h"
 #include "statistics_statsmgr.h"
 #include "umq_api.h"
 #include "umq_dfx_api.h"
@@ -841,6 +842,52 @@ public:
         }
     }
 
+    void ProcessSplitTraceRequest(int fd, CLIMessage &msg, CLIControlHeader &header)
+    {
+        (void)msg;
+        if (header.mType == CLITypeParam::SPLIT_TRACE_OP_SET_SAMPLE_RATE) {
+            uint32_t rate = static_cast<uint32_t>(header.mValue);
+            if (rate >= 1 && rate <= 1000) {
+                GlobalSetting::UBS_SPLIT_TRACE_SAMPLE_RATE = rate;
+                UBS_VLOG_INFO("SplitTrace sample-rate set to %u via CLI\n", rate);
+            } else {
+                UBS_VLOG_ERR("SplitTrace sample-rate %u out of range (1~1000)\n", rate);
+            }
+        } else if (header.mType == CLITypeParam::SPLIT_TRACE_OP_SET_DRAIN_INTERVAL) {
+            uint32_t interval = static_cast<uint32_t>(header.mValue);
+            if (interval >= 1 && interval <= 10000) {
+                GlobalSetting::UBS_SPLIT_TRACE_DRAIN_INTERVAL_MS = interval;
+                UBS_VLOG_INFO("SplitTrace drain-interval set to %u ms via CLI\n", interval);
+            } else {
+                UBS_VLOG_ERR("SplitTrace drain-interval %u out of range (1~10000)\n", interval);
+            }
+        } else {
+            bool enable = header.GetSwitch(CLISwitchPosition::IS_TRACE_ENABLE);
+            bool wasEnabled = GlobalSetting::UBS_SPLIT_TRACE_ENABLED;
+            GlobalSetting::UBS_SPLIT_TRACE_ENABLED = enable;
+
+            if (enable && !wasEnabled) {
+                if (GlobalTracePool::Instance().LazyInit()) {
+                    SplitTraceDrainThread::Instance().Start();
+                    UBS_VLOG_INFO("SplitTrace enabled via CLI (was disabled)\n");
+                } else {
+                    GlobalSetting::UBS_SPLIT_TRACE_ENABLED = false;
+                    UBS_VLOG_ERR("SplitTrace LazyInit failed, memory allocation error\n");
+                }
+            } else if (!enable && wasEnabled) {
+                SplitTraceDrainThread::Instance().Stop();
+                UBS_VLOG_INFO("SplitTrace disabled via CLI (was enabled)\n");
+            }
+        }
+
+        header.Reset();
+        header.mDataSize = 0;
+        if (SocketConnHelper::SendSocketData(fd, &header, sizeof(CLIControlHeader),
+                                             LISTENER_SEND_RECV_TIMEOUT_MS) != sizeof(CLIControlHeader)) {
+            UBS_VLOG_ERR("Failed to send SplitTrace CLI response\n");
+        }
+    }
+
     void ProcessUmqRequest(int fd, CLIMessage &msg, CLIControlHeader &header)
     {
         // collect socket count
@@ -1032,6 +1079,8 @@ public:
             ProcessTxStatRequest(fd, msg, header);
         } else if (header.mCmdId == CLICommand::RX_STAT) {
             ProcessRxStatRequest(fd, msg, header);
+        } else if (header.mCmdId == CLICommand::SPLIT_TRACE) {
+            ProcessSplitTraceRequest(fd, msg, header);
         }
         return;
     }

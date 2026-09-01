@@ -58,142 +58,16 @@ uintptr_t DataTxOps::AllocTxBuf(uint32_t size, uint32_t count)
     return reinterpret_cast<uintptr_t>(tx_buf_list);
 }
 
-void DataTxOps::ProcessTracePacket(const SocketPtr &sock, umq_buf_t *cur_buf, int seq_no, int i, uint64_t tx_total_len)
-{
-    bool is_first = false;
-    auto *trace = sock->GetSplitTrace();
-
-    auto try_assemble_header = [&](size_t offset, uint8_t *assembled, uint32_t &assembled_size) -> bool {
-        auto *p_data = reinterpret_cast<uint8_t *>(cur_buf->buf_data) + offset;
-        uint32_t available = cur_buf->data_size - offset;
-
-        if (trace->pending_header) {
-            uint32_t needed = 8 - trace->header_cache_size;
-            if (available >= needed) {
-                memcpy(assembled, trace->header_cache, trace->header_cache_size);
-                memcpy(assembled + trace->header_cache_size, p_data, needed);
-                assembled_size = 8;
-                trace->header_cache_size = 0;
-                trace->pending_header = false;
-                return true;
-            } else {
-                memcpy(trace->header_cache + trace->header_cache_size, p_data, available);
-                trace->header_cache_size += available;
-                return false;
-            }
-        } else {
-            if (available >= 8) {
-                memcpy(assembled, p_data, 8);
-                assembled_size = 8;
-                return true;
-            } else {
-                memcpy(trace->header_cache, p_data, available);
-                trace->header_cache_size = available;
-                trace->pending_header = true;
-                return false;
-            }
-        }
-    };
-
-    auto parse_header = [&](const uint8_t *assembled, uint32_t &val_second, bool &is_first) {
-        uint32_t first_raw = *reinterpret_cast<const uint32_t *>(assembled);
-        if (first_raw == htonl(BRPC_TRACE_FIRST_MAGIC)) {
-            is_first = true;
-        } else {
-            UBS_VLOG_WARN("trace seq %d pack_size is 0, but first magic 0x%08X not match 0x%08X \n ", seq_no, first_raw,
-                          BRPC_TRACE_FIRST_MAGIC);
-        }
-        val_second = ntohl(*reinterpret_cast<const uint32_t *>(assembled + BRPC_TRACE_SECOND_VALUE_SIZE));
-    };
-
-    if (trace->pending_header) {
-        uint8_t assembled[8];
-        uint32_t assembled_size = 0;
-        uint32_t prev_cache_size = trace->header_cache_size;
-        if (try_assemble_header(0, assembled, assembled_size)) {
-            uint32_t val_second = 0;
-            parse_header(assembled, val_second, is_first);
-            if (trace->previous_write_cache_size > 0) {
-                trace->pack_size_list.push(val_second + BRPC_TRACE_HEADER_SIZE - trace->previous_write_cache_size);
-                trace->previous_write_cache_size = 0;
-            } else {
-                trace->pack_size_list.push(val_second + BRPC_TRACE_HEADER_SIZE);
-            }
-            trace->pack_size = val_second + BRPC_TRACE_HEADER_SIZE - prev_cache_size;
-        } else {
-            if (i == 0) {
-                TRACE_UPDATE_WRITE_FIRST(trace, CORE_WRITE, seq_no, cur_buf->data_size, tx_total_len, is_first);
-            } else {
-                TRACE_ADD_WRITE_DETAIL(trace, CORE_WRITE_MEM_COPY, sock->raw_socket_, seq_no, cur_buf->data_size,
-                                       tx_total_len, is_first);
-            }
-            return;
-        }
-    } else if (trace->pack_size == 0) {
-        uint8_t assembled[8];
-        uint32_t assembled_size = 0;
-        if (try_assemble_header(0, assembled, assembled_size)) {
-            uint32_t val_second = 0;
-            parse_header(assembled, val_second, is_first);
-            trace->pack_size = val_second + BRPC_TRACE_HEADER_SIZE;
-            trace->pack_size_list.push(trace->pack_size);
-        } else {
-            if (i == 0) {
-                TRACE_UPDATE_WRITE_FIRST(trace, CORE_WRITE, seq_no, cur_buf->data_size, tx_total_len, is_first);
-            } else {
-                TRACE_ADD_WRITE_DETAIL(trace, CORE_WRITE_MEM_COPY, sock->raw_socket_, seq_no, cur_buf->data_size,
-                                       tx_total_len, is_first);
-            }
-            return;
-        }
-    }
-
-    if (trace->pack_size >= cur_buf->data_size) {
-        trace->pack_size -= cur_buf->data_size;
-    } else {
-        uint8_t assembled[8];
-        uint32_t assembled_size = 0;
-        if (try_assemble_header(trace->pack_size, assembled, assembled_size)) {
-            uint32_t val_second = 0;
-            parse_header(assembled, val_second, is_first);
-            val_second += BRPC_TRACE_HEADER_SIZE;
-            trace->pack_size_list.push(val_second);
-            trace->pack_size = val_second - (cur_buf->data_size - trace->pack_size);
-        } else {
-            trace->pack_size = 0;
-        }
-    }
-
-    if (i == 0) {
-        TRACE_UPDATE_WRITE_FIRST(trace, CORE_WRITE, seq_no, cur_buf->data_size, tx_total_len, is_first);
-    } else {
-        TRACE_ADD_WRITE_DETAIL(trace, CORE_WRITE_MEM_COPY, sock->raw_socket_, seq_no, cur_buf->data_size, tx_total_len,
-                               is_first);
-    }
-}
-
 int DataTxOps::PostSend(const SocketPtr &sock, uintptr_t buf, uint32_t batch, const ConverterPtr &cvt)
 {
     umq_buf_t *tx_buf_list = reinterpret_cast<umq_buf_t *>(buf);
     auto umq_socket = RefConvert<Socket, UmqSocket>(sock);
-    auto *trace = sock->GetSplitTrace();
     int flagEIO = -1;
     umq_buf_t *head_qbuf = QBUF_LIST_FIRST(&head_buf_);
     umq_buf_t *tail_qbuf = QBUF_LIST_FIRST(&tail_buf_);
     uint16_t _unsolicited_wr_num = unsolicited_wr_num_;
     uint32_t _unsolicited_bytes = unsolicited_bytes_;
     uint16_t _unsignaled_wr_num = unsignaled_wr_num_;
-    uint8_t _header_cache[8] = {0};
-    uint8_t _header_cache_size = 0;
-    bool _pending_header = false;
-
-    if (trace != nullptr) {
-        memcpy(_header_cache, trace->header_cache, sizeof(_header_cache));
-        _header_cache_size = trace->header_cache_size;
-        _pending_header = trace->pending_header;
-        trace->previous_write_cache_size = _header_cache_size;
-        trace->pack_size_list.push(trace->pack_size);
-    }
 
     PROF_START(CORE_WRITE_MEM_COPY);
     umq_buf_t *cur_buf = tx_buf_list;
@@ -252,9 +126,6 @@ int DataTxOps::PostSend(const SocketPtr &sock, uintptr_t buf, uint32_t batch, co
         buf_pro->user_ctx = 0;
         auto seq_no = umq_socket->FetchAddSeqNum(1);
         buf_pro->imm.user_data = seq_no;
-        if (trace != nullptr) {
-            ProcessTracePacket(sock, cur_buf, seq_no, i, tx_total_len);
-        }
         ++sn_allocated;
 
         if (tx_queue_avail_num_.load(std::memory_order_acquire) == 1 || i + 1 == batch) {
@@ -290,11 +161,9 @@ int DataTxOps::PostSend(const SocketPtr &sock, uintptr_t buf, uint32_t batch, co
     // update last seqno type to CORE_WRITE_UMQ_POST, and add the timestamp
     PROF_START(CORE_WRITE_UMQ_POST);
     umq_buf_t *bad_qbuf = nullptr;
-    TRACE_UPDATE_WRITE_LAST(trace, CORE_WRITE_UMQ_POST, cur_buf->data_size, tx_total_len);
     umq_io_option_t option = {UMQ_IO_OPTION_FLAG_DIRECTION, UMQ_IO_TX, UmqSetting::UMQ_IO_OPTION_DEFAULT_TP_HANDLE_IDX};
     int ret = UmqApi::umq_post(OwnerUmqh(), tx_buf_list, &option, &bad_qbuf);
 
-    TRACE_UPDATE_WRITE_LAST_END(trace, CORE_WRITE_UMQ_POST);
     if (ret == UMQ_SUCCESS) {
         tx_queue_avail_num_.fetch_sub(batch, std::memory_order_acq_rel);
         TxCqePoller::Instance().MarkActive(sock);
@@ -303,11 +172,6 @@ int DataTxOps::PostSend(const SocketPtr &sock, uintptr_t buf, uint32_t batch, co
             SocketBasePtr sockptr = RefConvert<Socket, SocketBase>(sock);
             if (auto *mgr = sockptr->GetStatsMgr()) {
                 mgr->UpdateTraceStats(Statistics::StatsMgr::TX_PACKET_COUNT, batch);
-            }
-        }
-        if (trace != nullptr) {
-            while (!trace->pack_size_list.empty()) {
-                trace->pack_size_list.pop();
             }
         }
         /* Cross-thread wake: PostSend runs on the app thread, so we must
@@ -422,14 +286,6 @@ int DataTxOps::PostSend(const SocketPtr &sock, uintptr_t buf, uint32_t batch, co
             PROF_START(UMQ_BUF_FREE);
             UmqApi::umq_buf_free(bad_qbuf);
             PROF_END(UMQ_BUF_FREE, true);
-            if (trace != nullptr) {
-                UBS_VLOG_DEBUG("trace seq all failed trace->pack_size %u trace->pack_size_list.front() %u \n",
-                               trace->pack_size, trace->pack_size_list.front());
-                trace->pack_size = trace->pack_size_list.front();
-                memcpy(trace->header_cache, _header_cache, sizeof(_header_cache));
-                trace->header_cache_size = _header_cache_size;
-                trace->pending_header = _pending_header;
-            }
             tx_total_len = -1;
             umq_socket->FetchSubSeqNum(sn_allocated);
         } else {
@@ -442,24 +298,6 @@ int DataTxOps::PostSend(const SocketPtr &sock, uintptr_t buf, uint32_t batch, co
                     mgr->UpdateTraceStats(Statistics::StatsMgr::TX_PACKET_COUNT, buf_num);
                 }
             }
-            if (trace != nullptr) {
-                // 要恢复的大小等于当前已发完的数据大小
-                auto tmp_remaining_len = tx_total_len;
-                // 没恢复完成则循环恢复
-                while (tmp_remaining_len > 0 && !trace->pack_size_list.empty()) {
-                    // 获取当前包发送前的总数量
-                    uint32_t cur_pack = trace->pack_size_list.front();
-                    if (tmp_remaining_len <= cur_pack) {
-                        cur_pack -= tmp_remaining_len;
-                        trace->pack_size = cur_pack;
-                        break;
-                    } else if (tmp_remaining_len > cur_pack) {
-                        tmp_remaining_len -= cur_pack;
-                        trace->pack_size_list.pop();
-                        continue;
-                    }
-                }
-            }
 
             umq_socket->FetchSubSeqNum(sn_allocated - buf_num);
         }
@@ -468,11 +306,6 @@ int DataTxOps::PostSend(const SocketPtr &sock, uintptr_t buf, uint32_t batch, co
         if (GlobalSetting::UBS_TX_UNIFIED_POLL_ENABLED) {
             TxCqePoller::Instance().NotifyInflight();
             TxCqePoller::Instance().NotifyPosted();
-        }
-        if (trace != nullptr) {
-            while (!trace->pack_size_list.empty()) {
-                trace->pack_size_list.pop();
-            }
         }
         if (flagEIO == 1) {
             UBS_VLOG_ERR("write failed, destroy UB\n");
@@ -487,12 +320,6 @@ int DataTxOps::PostSend(const SocketPtr &sock, uintptr_t buf, uint32_t batch, co
                      "local umq: %llu, ret: %d, mapped errno: %d(%s), original errno: %d\n",
                      static_cast<unsigned long long>(OwnerUmqh()), ret, errno,
                      UmqErrnoConverter::GetErrorDescription(UmqOperation::WRITEV, ret), savedErrno);
-        if (trace != nullptr) {
-            while (!trace->pack_size_list.empty()) {
-                trace->pack_size_list.pop();
-            }
-            trace->pack_size = 0;
-        }
     }
 
     return tx_total_len;

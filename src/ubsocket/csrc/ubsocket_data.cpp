@@ -25,6 +25,8 @@
 #include "core/ubsocket_socket.h"
 #include "core/umq/umq_socket.h"
 #include "include/ubsocket_data.h"
+#include "profiling/trace/ubsocket_trace.h"
+#include "profiling/ubsocket_prof.h"
 #include "under_api/dl_umq_api.h"
 
 using namespace ock::ubs;
@@ -49,6 +51,7 @@ extern "C" {
 
 ssize_t ubs_post(int fd, const ubs_data_list_t *data_list)
 {
+    auto ts_entry_start = ubsocket_get_timeNs_compile();
     if (data_list == nullptr || (data_list->nsegs > 0 && data_list->segments == nullptr)) {
         UBS_VLOG_ERR("ubs_post data_list is invalid, fd: %d, nsegs: %u, segments: %p\n", fd, data_list->nsegs,
                      data_list->segments);
@@ -67,6 +70,7 @@ ssize_t ubs_post(int fd, const ubs_data_list_t *data_list)
         errno = EPIPE;
         return -1;
     }
+    auto ts_entry_end = ubsocket_get_timeNs_compile();
     if (umq_sock->IsRnrBlocked()) {
         if (umq_sock->TryRnrBlockFatal()) {
             UBS_VLOG_WARN("RNR backpressure fatal timeout, fd: %d, disconnecting\n", fd);
@@ -85,10 +89,29 @@ ssize_t ubs_post(int fd, const ubs_data_list_t *data_list)
         return 0;
     }
 
+    /* SplitTrace: capture seq_no before/after TrySenderPost (approach A delayed write) */
+    uint32_t pre_seq = umq_sock->LoadSeqNum();
+
     /* Adaptive bigdata path: per-segment routing by length. Small segments go
      * inline as SMALL_DATA SEND; large segments are pulled via READ_OFFER. */
+    auto ts_sender_start = ubsocket_get_timeNs_compile();
     ssize_t big_ret = 0;
-    if (UbsBigdata::TrySenderPost(fd, data_list, &big_ret)) {
+    bool sent = UbsBigdata::TrySenderPost(fd, data_list, &big_ret);
+    auto ts_sender_end = ubsocket_get_timeNs_compile();
+
+    if (sent) {
+        /* SplitTrace: approach A — TrySenderPost succeeded, sample + batch write */
+        uint32_t post_seq = umq_sock->LoadSeqNum();
+        if (post_seq != pre_seq) {
+            uint32_t seq_no = post_seq - 1;
+            bool do_trace = STRACE_TRY_SAMPLE(holder.Get(), fd, seq_no, PATH_TX_POST);
+            if (do_trace) {
+                STRACE_ADD(holder.Get(), PATH_TX_POST, TX_POST_ENTRY, seq_no, ts_entry_start, ts_entry_end);
+                STRACE_ADD(holder.Get(), PATH_TX_POST, TX_POST_SENDER_POST, seq_no, ts_sender_start, ts_sender_end);
+                STRACE_ADD(holder.Get(), PATH_TX_POST, TX_POST_UMQ_POST, seq_no, ts_sender_start, ts_sender_end);
+                STRACE_END(holder.Get(), PATH_TX_POST, seq_no, static_cast<uint32_t>(big_ret > 0 ? big_ret : 0), 0);
+            }
+        }
         return big_ret;
     }
 
@@ -101,6 +124,7 @@ ssize_t ubs_post(int fd, const ubs_data_list_t *data_list)
 
 int ubs_poll(int fd, ubs_data_list_t *out)
 {
+    auto ts_entry_start = ubsocket_get_timeNs_compile();
     if (out == nullptr || out->segments == nullptr || out->nsegs == 0) {
         UBS_VLOG_ERR("ubs_poll out parameter is invalid, fd: %d\n", fd);
         errno = EINVAL;
@@ -125,6 +149,7 @@ int ubs_poll(int fd, ubs_data_list_t *out)
         errno = 0;
         return 0;
     }
+    auto ts_entry_end = ubsocket_get_timeNs_compile();
 
     /* Peer-close probe at ENTRY, not only on the empty-queue path. The raw
      * TCP fd's FIN is a single edge-triggered EPOLLIN; if that one wakeup
@@ -144,6 +169,7 @@ int ubs_poll(int fd, ubs_data_list_t *out)
      * segments reach the head, so every dequeue is the next in-order segment
      * (design §6.4). */
     uint16_t filled = 0;
+    uint32_t first_seq_no = 0;
     while (filled < capacity) {
         umq_buf_t *qbuf = nullptr;
         int ret = umq_sock->GetAndPopQbuf(&qbuf, 1);
@@ -218,6 +244,9 @@ int ubs_poll(int fd, ubs_data_list_t *out)
         seg.len = qbuf->data_size;
         seg.start_pos = qbuf->buf_data; /* == block->data */
         seg.user_ctx = reinterpret_cast<uint64_t>(qbuf);
+        if (filled == 0 && qbuf->qbuf_ext != nullptr) {
+            first_seq_no = reinterpret_cast<umq_buf_pro_t *>(qbuf->qbuf_ext)->imm.user_data;
+        }
         ++filled;
         /* SN extraction lives inside the log args so it is only evaluated when
          * UBS_DATAPATH_DEBUG is on (the macro is a no-op otherwise). */
@@ -245,6 +274,17 @@ int ubs_poll(int fd, ubs_data_list_t *out)
      * immediately, and that next call finds an empty queue with the probe
      * still reporting EOF and reports the close then. */
     out->nsegs = filled;
+    auto ts_exit = ubsocket_get_timeNs_compile();
+
+    /* SplitTrace: ubs_poll path — RX side, seq_no from first delivered segment */
+    bool do_trace = STRACE_TRY_SAMPLE(holder.Get(), fd, first_seq_no, PATH_RX_POLL);
+    if (do_trace) {
+        STRACE_ADD(holder.Get(), PATH_RX_POLL, RX_POLL_ENTRY, first_seq_no, ts_entry_start, ts_entry_end);
+        STRACE_ADD(holder.Get(), PATH_RX_POLL, RX_POLL_GET_AND_POP, first_seq_no, ts_entry_end, ts_exit);
+        STRACE_ADD(holder.Get(), PATH_RX_POLL, RX_POLL_DELIVER_SEG, first_seq_no, ts_entry_end, ts_exit);
+        STRACE_END(holder.Get(), PATH_RX_POLL, first_seq_no, filled, 0);
+    }
+
     UBS_DATAPATH_LOG("[datapath] ubs_poll return, fd: %d, nsegs: %u%s\n", fd, filled,
                      peer_closed ? " (peer closed, reported on next poll)" : "");
     return 1;

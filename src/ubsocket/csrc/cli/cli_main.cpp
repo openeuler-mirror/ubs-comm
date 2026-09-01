@@ -120,6 +120,8 @@ int main(int argc, char *argv[])
             client.Query(args, response);
             player.DisplayRxStatInfo(reinterpret_cast<uint8_t *>(response.Data()), response.DataLen());
         }
+    } else if (args.command == Statistics::CLICommand::SPLIT_TRACE) {
+        client.Query(args, response);
     } else {
         CLI_LOG("Invalid command\n");
     }

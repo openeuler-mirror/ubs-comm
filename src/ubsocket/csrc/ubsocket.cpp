@@ -210,25 +210,15 @@ UBS_API int ubsocket_init(u_init_options_t *options)
                                                         GlobalSetting::UBS_TRACE_FILE_PATH,
                                                         GlobalSetting::UBS_TRACE_DISK_LIMIT_MB, transMode);
     }
-#ifdef UBS_SPLIT_TRACE_ENABLED_COMPILE
+    /* SplitTrace: lazy init — memory allocated when feature enabled, not at init */
     if (GlobalSetting::UBS_SPLIT_TRACE_ENABLED) {
-        if ((GlobalSetting::UBS_SPLIT_TRACE_LEVEL & SplitTraceLevel::LEVEL_UBSOCKET) != SplitTraceLevel::LEVEL_NONE) {
-            TracePrintThread::Instance().Start();
-        }
-
-        if ((GlobalSetting::UBS_SPLIT_TRACE_LEVEL & SplitTraceLevel::LEVEL_UMQ) != SplitTraceLevel::LEVEL_NONE) {
-            umq_trace_cfg_t cfg = {};
-            cfg.flag = UMQ_TRACE_FLAG_RECORD_NUM | UMQ_TRACE_FLAG_OUTPUT_LIMIT;
-            cfg.record_num = GlobalSetting::UBS_SPLIT_TRACE_BUF_CAPACITY;
-            cfg.output_limit = 0;
-
-            int trace_ret = UmqApi::umq_stats_trace_start(&cfg);
-            if (trace_ret != 0) {
-                UBS_VLOG_WARN("umq stats trace start failed, ret: %d\n", trace_ret);
-            }
+        if (GlobalTracePool::Instance().LazyInit()) {
+            SplitTraceDrainThread::Instance().Start();
+            UBS_VLOG_INFO("SplitTrace initialized at ubsocket_init (LazyInit ok, drain thread started)\n");
+        } else {
+            UBS_VLOG_ERR("SplitTrace LazyInit failed at ubsocket_init (memory allocation error)\n");
         }
     }
-#endif
 
     return UBS_OK;
 }
@@ -253,19 +243,9 @@ void ubsocket_uninit()
     if (GlobalSetting::UBS_PROF_ENABLE) {
         Profiling::Uninit();
     }
-#ifdef UBS_SPLIT_TRACE_ENABLED_COMPILE
-    /* do trace log destroy */
-    if (GlobalSetting::UBS_SPLIT_TRACE_ENABLED) {
-        if ((GlobalSetting::UBS_SPLIT_TRACE_LEVEL & SplitTraceLevel::LEVEL_UBSOCKET) != SplitTraceLevel::LEVEL_NONE) {
-            TracePrintThread::Instance().Stop();
-            ArraySet<Socket>::GetInstance().ForEach([](int, Socket *sock) { TRACE_FLUSH(sock->GetSplitTrace()); });
-        }
-
-        if ((GlobalSetting::UBS_SPLIT_TRACE_LEVEL & SplitTraceLevel::LEVEL_UMQ) != SplitTraceLevel::LEVEL_NONE) {
-            UmqApi::umq_stats_trace_stop();
-        }
-    }
-#endif
+    /* SplitTrace: stop drain thread, then release pool memory */
+    SplitTraceDrainThread::Instance().Stop();
+    GlobalTracePool::Instance().DestroyPool();
     if (GlobalSetting::UBS_TRACE_ENABLED) {
         Statistics::PrintStatsMgr::StopStatsCollection();
     }

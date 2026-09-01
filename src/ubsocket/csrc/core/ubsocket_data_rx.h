@@ -72,6 +72,7 @@ public:
     BlockCache block_cache_;
     size_t remaining_size_ = 0;
     bool flow_control_failed_ = false;
+    uint32_t last_rx_seq_no_{0};
 
 protected:
     Block *DataToBlock(void *data);

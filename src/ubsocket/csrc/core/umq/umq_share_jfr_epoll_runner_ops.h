@@ -50,7 +50,6 @@ public:
         mutex_ = LockRegistry::LOCK_OPS.create(LT_EXCLUSIVE);
         // for avoid expand memory
         traced_socket_fds_.reserve(TRACED_SOCKET_FDS_RESERVE_SIZE);
-        traced_socket_fd_trace_map_.reserve(MAX_EPOLL_WAIT_COUNT);
         for (int i = 0; i < SOCKED_BIT_SET_INIT_SIZE; ++i) {
             socket_fd_bit_set.Push(new (std::nothrow) FlashDynamicBitSet(ArraySet<Socket>::GetInstance().Capacity()));
         }
@@ -137,7 +136,6 @@ private:
     u_mutex_t *mutex_{nullptr};
     UmqPollTraceTime traceTime_{};
     std::unordered_set<int> traced_socket_fds_{};
-    std::unordered_map<int, SplitTrace *> traced_socket_fd_trace_map_{};
     SPSCRingQueue<FlashDynamicBitSet *> socket_fd_bit_set{SOCKED_BIT_SET_INIT_SIZE};
     // Members instead of thread_local: the processing context may migrate
     // between worker threads under direct dispatch. Lazily initialized from

@@ -33,7 +33,7 @@ static int test_snprintf(char *str, size_t size, const char *format, ...)
 using namespace ock::ubs;
 
 /* ====== operator new(std::nothrow_t&) override ======
- * Used to cover defensive branches in Socket::EnsureExt / TryCreateSplitTrace
+ * Used to cover defensive branches in Socket::EnsureExt
  * that require allocation failure or CAS race.  Mode 0 = normal (pass-through
  * to malloc), mode 1 = always return nullptr, mode 2 = inject a pre-allocated
  * SocketExt into the target atomic during the allocation to force CAS failure.
@@ -272,119 +272,6 @@ TEST_F(SocketMethodsTest, Socket_IsClient_SetTrue)
     EXPECT_TRUE(sock.IsClient());
 }
 
-// --- Socket destructor with split_trace = nullptr (no crash) ---
-TEST_F(SocketMethodsTest, Socket_Destructor_NullSplitTrace_NoCrash)
-{
-    {
-        TestSocketBase sock(1);
-        EXPECT_EQ(sock.GetSplitTrace(), nullptr);
-    }
-}
-
-// --- Socket State with SOCK_STAT_CLOSE triggers TRACE_FLUSH (split_trace null, no crash) ---
-TEST_F(SocketMethodsTest, Socket_StateClose_NoSplitTrace_NoCrash)
-{
-    TestSocketBase sock(1);
-    EXPECT_EQ(sock.GetSplitTrace(), nullptr);
-    sock.State(SOCK_STAT_CLOSE);
-}
-
-// --- TryCreateSplitTrace: UBS_SPLIT_TRACE_ENABLED=false → no-op ---
-TEST_F(SocketMethodsTest, Socket_TryCreateSplitTrace_Disabled_NoOp)
-{
-    GlobalSetting::UBS_SPLIT_TRACE_ENABLED = false;
-    TestSocketBase sock(1);
-    sock.TryCreateSplitTrace();
-    EXPECT_EQ(sock.GetSplitTrace(), nullptr);
-    GlobalSetting::UBS_SPLIT_TRACE_ENABLED = false;
-}
-
-// --- TryCreateSplitTrace: UBS_SPLIT_TRACE_LEVEL=NONE → no-op ---
-TEST_F(SocketMethodsTest, Socket_TryCreateSplitTrace_LevelNone_NoOp)
-{
-    GlobalSetting::UBS_SPLIT_TRACE_ENABLED = true;
-    GlobalSetting::UBS_SPLIT_TRACE_LEVEL = SplitTraceLevel::LEVEL_NONE;
-    TestSocketBase sock(1);
-    sock.TryCreateSplitTrace();
-    EXPECT_EQ(sock.GetSplitTrace(), nullptr);
-    GlobalSetting::UBS_SPLIT_TRACE_ENABLED = false;
-    GlobalSetting::UBS_SPLIT_TRACE_LEVEL = SplitTraceLevel::LEVEL_ALL;
-}
-
-// --- TryCreateSplitTrace: enabled + level matches → creates trace ---
-TEST_F(SocketMethodsTest, Socket_TryCreateSplitTrace_Enabled_CreatesTrace)
-{
-    GlobalSetting::UBS_SPLIT_TRACE_ENABLED = true;
-    GlobalSetting::UBS_SPLIT_TRACE_LEVEL = SplitTraceLevel::LEVEL_UBSOCKET;
-    GlobalSetting::UBS_SPLIT_TRACE_MAX_SOCKETS = 65536;
-    TestSocketBase sock(1);
-    sock.TryCreateSplitTrace();
-    EXPECT_NE(sock.GetSplitTrace(), nullptr);
-    GlobalSetting::UBS_SPLIT_TRACE_ENABLED = false;
-    GlobalSetting::UBS_SPLIT_TRACE_LEVEL = SplitTraceLevel::LEVEL_ALL;
-}
-
-// --- Socket destructor with split_trace != nullptr ---
-TEST_F(SocketMethodsTest, Socket_Destructor_WithSplitTrace_CleansUp)
-{
-    GlobalSetting::UBS_SPLIT_TRACE_ENABLED = true;
-    GlobalSetting::UBS_SPLIT_TRACE_LEVEL = SplitTraceLevel::LEVEL_UBSOCKET;
-    GlobalSetting::UBS_SPLIT_TRACE_MAX_SOCKETS = 65536;
-    {
-        TestSocketBase sock(1);
-        sock.TryCreateSplitTrace();
-        ASSERT_NE(sock.GetSplitTrace(), nullptr);
-        // Destructor should TRACE_FLUSH + delete + decrement count
-    }
-    GlobalSetting::UBS_SPLIT_TRACE_ENABLED = false;
-    GlobalSetting::UBS_SPLIT_TRACE_LEVEL = SplitTraceLevel::LEVEL_ALL;
-}
-
-// --- Socket State(SOCK_STAT_CLOSE) with split_trace != nullptr ---
-TEST_F(SocketMethodsTest, Socket_StateClose_WithSplitTrace_FlushesTrace)
-{
-    GlobalSetting::UBS_SPLIT_TRACE_ENABLED = true;
-    GlobalSetting::UBS_SPLIT_TRACE_LEVEL = SplitTraceLevel::LEVEL_UBSOCKET;
-    GlobalSetting::UBS_SPLIT_TRACE_MAX_SOCKETS = 65536;
-    TestSocketBase sock(1);
-    sock.TryCreateSplitTrace();
-    ASSERT_NE(sock.GetSplitTrace(), nullptr);
-    sock.State(SOCK_STAT_CLOSE); // Should call TRACE_FLUSH(split_trace)
-    EXPECT_EQ(sock.State(), SOCK_STAT_CLOSE);
-    GlobalSetting::UBS_SPLIT_TRACE_ENABLED = false;
-    GlobalSetting::UBS_SPLIT_TRACE_LEVEL = SplitTraceLevel::LEVEL_ALL;
-}
-
-// --- Socket State(non-CLOSE) with split_trace does not flush ---
-TEST_F(SocketMethodsTest, Socket_StateNonClose_WithSplitTrace_NoFlush)
-{
-    GlobalSetting::UBS_SPLIT_TRACE_ENABLED = true;
-    GlobalSetting::UBS_SPLIT_TRACE_LEVEL = SplitTraceLevel::LEVEL_UBSOCKET;
-    GlobalSetting::UBS_SPLIT_TRACE_MAX_SOCKETS = 65536;
-    TestSocketBase sock(1);
-    sock.TryCreateSplitTrace();
-    ASSERT_NE(sock.GetSplitTrace(), nullptr);
-    sock.State(SOCK_STAT_ESTABLISHED); // Non-CLOSE, should NOT TRACE_FLUSH
-    EXPECT_EQ(sock.State(), SOCK_STAT_ESTABLISHED);
-    GlobalSetting::UBS_SPLIT_TRACE_ENABLED = false;
-    GlobalSetting::UBS_SPLIT_TRACE_LEVEL = SplitTraceLevel::LEVEL_ALL;
-}
-
-// --- TryCreateSplitTrace: max sockets reached (CAS fails) ---
-TEST_F(SocketMethodsTest, Socket_TryCreateSplitTrace_MaxSocketsReached_NoAlloc)
-{
-    GlobalSetting::UBS_SPLIT_TRACE_ENABLED = true;
-    GlobalSetting::UBS_SPLIT_TRACE_LEVEL = SplitTraceLevel::LEVEL_UBSOCKET;
-    // Set max to 0 so CAS always fails (current_count 0 < 0 is false)
-    GlobalSetting::UBS_SPLIT_TRACE_MAX_SOCKETS = 0;
-    TestSocketBase sock(1);
-    sock.TryCreateSplitTrace();
-    EXPECT_EQ(sock.GetSplitTrace(), nullptr); // Should not create trace
-    GlobalSetting::UBS_SPLIT_TRACE_ENABLED = false;
-    GlobalSetting::UBS_SPLIT_TRACE_LEVEL = SplitTraceLevel::LEVEL_ALL;
-    GlobalSetting::UBS_SPLIT_TRACE_MAX_SOCKETS = 65536;
-}
-
 // ==================== RawConnInfoV4 additional tests ====================
 
 TEST_F(SocketMethodsTest, RawConnInfoV4_SetPeerIp_IPv6)
@@ -455,23 +342,6 @@ TEST_F(SocketMethodsTest, Socket_EnsureExt_CasFail_ReturnsExisting)
     g_casRaceTarget = nullptr;
     g_casRaceExt = nullptr;
     EXPECT_EQ(result, raceExt);
-}
-
-// ==================== Socket::TryCreateSplitTrace EnsureExt failure ====================
-
-TEST_F(SocketMethodsTest, Socket_TryCreateSplitTrace_EnsureExtFail)
-{
-    GlobalSetting::UBS_SPLIT_TRACE_ENABLED = true;
-    GlobalSetting::UBS_SPLIT_TRACE_LEVEL = SplitTraceLevel::LEVEL_UBSOCKET;
-    GlobalSetting::UBS_SPLIT_TRACE_MAX_SOCKETS = 65536;
-    g_newNoThrowMode = 1;
-    TestSocketBase sock(1);
-    sock.TryCreateSplitTrace();
-    EXPECT_EQ(sock.GetSplitTrace(), nullptr);
-    g_newNoThrowMode = 0;
-    GlobalSetting::UBS_SPLIT_TRACE_ENABLED = false;
-    GlobalSetting::UBS_SPLIT_TRACE_LEVEL = SplitTraceLevel::LEVEL_ALL;
-    GlobalSetting::UBS_SPLIT_TRACE_MAX_SOCKETS = 65536;
 }
 
 // ==================== Socket::ConnInfoOrNull ====================

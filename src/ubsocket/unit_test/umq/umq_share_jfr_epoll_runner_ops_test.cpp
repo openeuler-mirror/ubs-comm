@@ -155,7 +155,6 @@ protected:
         GlobalSetting::UBS_TX_POLLER_ACTIVE_YIELD = false;
         GlobalSetting::UBS_TX_POLLER_BACKOFF_MAX_US = 200;
         GlobalSetting::UBS_SPLIT_TRACE_ENABLED = false;
-        GlobalSetting::UBS_SPLIT_TRACE_LEVEL = SplitTraceLevel::LEVEL_ALL;
         GlobalSetting::UBS_POLLER_OPS = nullptr;
         auto &poller = TxCqePoller::Instance();
         poller.stopped_.store(false, std::memory_order_release);
@@ -172,7 +171,6 @@ protected:
         LibcApi::shutdown_ptr = nullptr;
         GlobalSetting::UBS_POLLER_OPS = nullptr;
         GlobalSetting::UBS_SPLIT_TRACE_ENABLED = false;
-        GlobalSetting::UBS_SPLIT_TRACE_LEVEL = SplitTraceLevel::LEVEL_ALL;
         GlobalMockObject::verify();
         ArraySet<Socket>::GetInstance().ReleaseAll();
         errno = 0;
@@ -997,10 +995,7 @@ TEST_F(UmqShareJfrEpollRunnerOpsTest, ProcessShareJfrEvent_TraceAndBatchThreshol
     ops.jfr_main_umq_[TEST_EVENT_FD] = TEST_UMQ_HANDLE;
     GlobalSetting::UBS_RX_BATCH_PRINT_THRESHOLD = 1;
     GlobalSetting::UBS_SPLIT_TRACE_ENABLED = true;
-    GlobalSetting::UBS_SPLIT_TRACE_LEVEL = SplitTraceLevel::LEVEL_UBSOCKET;
     UmqSocketPtr socket = MakeRef<UmqSocket>(TEST_EVENT_FD);
-    socket->TryCreateSplitTrace();
-    ASSERT_NE(socket->GetSplitTrace(), nullptr);
     socket->State(SOCK_STAT_CLOSE);
     ArraySet<Socket>::GetInstance().OverrideItem(TEST_EVENT_FD, socket.Get());
     umq_buf_t buffer{};
@@ -1014,7 +1009,6 @@ TEST_F(UmqShareJfrEpollRunnerOpsTest, ProcessShareJfrEvent_TraceAndBatchThreshol
     MOCKER_CPP(::umq_buf_alloc).expects(once()).will(returnValue(static_cast<umq_buf_t *>(nullptr)));
 
     EXPECT_EQ(ops.ProcessOneEvent(event), 0);
-    EXPECT_EQ(ops.traced_socket_fds_.count(TEST_EVENT_FD), 1U);
     GlobalSetting::UBS_SPLIT_TRACE_ENABLED = false;
     GlobalMockObject::verify();
 }
@@ -1024,10 +1018,7 @@ TEST_F(UmqShareJfrEpollRunnerOpsTest, ProcessShareJfrEvent_RearmFailsAfterSocket
     UmqShareJfrEpollRunnerOps ops;
     ops.jfr_main_umq_[TEST_EVENT_FD] = TEST_UMQ_HANDLE;
     GlobalSetting::UBS_SPLIT_TRACE_ENABLED = true;
-    GlobalSetting::UBS_SPLIT_TRACE_LEVEL = SplitTraceLevel::LEVEL_UBSOCKET;
     UmqSocketPtr socket = MakeRef<UmqSocket>(TEST_EVENT_FD);
-    socket->TryCreateSplitTrace();
-    ASSERT_NE(socket->GetSplitTrace(), nullptr);
     socket->State(SOCK_STAT_CLOSE);
     ArraySet<Socket>::GetInstance().OverrideItem(TEST_EVENT_FD, socket.Get());
     umq_buf_t buffer{};

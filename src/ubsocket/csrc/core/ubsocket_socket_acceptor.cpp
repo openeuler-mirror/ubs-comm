@@ -182,10 +182,9 @@ void Acceptor::ProcessAcceptedFd(int fd, struct sockaddr *addr_tmp)
 
 void Acceptor::TracePeerIp(int fd, const std::string &peerIp, int peerPort)
 {
-#ifdef UBS_SPLIT_TRACE_ENABLED_COMPILE
     if (GlobalSetting::UBS_SPLIT_TRACE_ENABLED) {
         SocketPtr sock_obj = ArraySet<Socket>::GetInstance().GetItem(fd);
-        if (sock_obj != nullptr && sock_obj->GetSplitTrace() != nullptr) {
+        if (sock_obj != nullptr) {
             struct sockaddr_storage local_addr;
             socklen_t local_addr_len = sizeof(local_addr);
             if (getsockname(fd, (struct sockaddr *)&local_addr, &local_addr_len) == 0) {
@@ -197,7 +196,6 @@ void Acceptor::TracePeerIp(int fd, const std::string &peerIp, int peerPort)
             }
         }
     }
-#endif
 }
 
 void Acceptor::HandleAcceptError(const SocketPtr &sock, int fd)
@@ -305,10 +303,6 @@ Result Acceptor::DoAccept(int new_fd, const std::string &peerIp)
         PROF_END(CORE_ACCEPT, false);
         return ret;
     }
-
-#ifdef UBS_SPLIT_TRACE_ENABLED_COMPILE
-    new_socket_obj->TryCreateSplitTrace();
-#endif
 
     auto newSocket = RefConvert<Socket, SocketBase>(new_socket_obj);
     if (RawConnInfoV4 *ci = newSocket->MutableConnInfo()) {

@@ -18,8 +18,11 @@ const struct option CLIArgsParser::options[] = {
     {"srceid", required_argument, nullptr, 's'},
     {"dsteid", required_argument, nullptr, 'd'},
     {"type", required_argument, nullptr, 't'},
-    {"enable", required_argument, nullptr, 'e'},
+    {"enable", no_argument, nullptr, 'e'},
+    {"disable", no_argument, nullptr, 'x'},
     {"value", required_argument, nullptr, 'v'},
+    {"sample-rate", required_argument, nullptr, 'r'},
+    {"drain-interval", required_argument, nullptr, 'i'},
     {nullptr, 0, nullptr, 0},
 };
 
@@ -46,7 +49,7 @@ bool CLIArgsParser::Parse(int argc, char *argv[], ParsedArgs &args)
 {
     optind = 0;
     int opt;
-    while ((opt = getopt_long(argc, argv, "hwp:s:d:t:e:v:", options, nullptr)) != -1) {
+    while ((opt = getopt_long(argc, argv, "hwp:s:d:t:v:r:i:", options, nullptr)) != -1) {
         switch (opt) {
             case 'p': {
                 int pid = static_cast<int>(strtol(optarg, nullptr, 10));
@@ -81,8 +84,29 @@ bool CLIArgsParser::Parse(int argc, char *argv[], ParsedArgs &args)
                 }
                 break;
             case 'e':
-                args.enable = optarg;
+                args.enable = "true";
                 break;
+            case 'x':
+                args.enable = "false";
+                break;
+            case 'r': {
+                unsigned long rate = strtoul(optarg, nullptr, 10);
+                if (rate < 1 || rate > 1000) {
+                    CLI_LOG("Invalid sample-rate %lu, must be 1~1000\n", rate);
+                    return false;
+                }
+                args.sampleRate = static_cast<uint32_t>(rate);
+                break;
+            }
+            case 'i': {
+                unsigned long interval = strtoul(optarg, nullptr, 10);
+                if (interval < 1 || interval > 10000) {
+                    CLI_LOG("Invalid drain-interval %lu, must be 1~10000\n", interval);
+                    return false;
+                }
+                args.drainInterval = static_cast<uint32_t>(interval);
+                break;
+            }
             case 'h':
             default:
                 PrintUsage(argv[0]);
@@ -141,6 +165,11 @@ void CLIArgsParser::PrintUsage(const char *progName)
            " (must in query, enable, disable, reset, interval, path)\n");
     printf("    -v, --value <interval>   Required when type is 'interval', specify dump interval in minutes (1~5)\n");
     printf("    -e, --enable <path>   Required when type is 'path', specify new dump file directory path\n");
+    printf("  [strace command only]:\n");
+    printf("    --enable             Enable SplitTrace in the specified process\n");
+    printf("    --disable            Disable SplitTrace in the specified process\n");
+    printf("    --sample-rate <N>    Set sample rate to 1/N (range: 1~1000)\n");
+    printf("    --drain-interval <ms>  Set drain thread interval in ms (range: 1~10000)\n");
     printf("\n");
     printf("Examples:\n");
     printf("  1. Query socket info of process 1234:\n");
@@ -189,17 +218,26 @@ void CLIArgsParser::PrintUsage(const char *progName)
     printf("     %s rxstat -p 1234\n", progName);
     printf(" 20. Real-time monitor per-socket RX error bucket statistics of process 1234:\n");
     printf("     %s rxstat -p 1234 -w\n", progName);
+    printf(" 21. Enable SplitTrace for process 1234:\n");
+    printf("     %s strace -p 1234 --enable\n", progName);
+    printf(" 22. Disable SplitTrace for process 1234:\n");
+    printf("     %s strace -p 1234 --disable\n", progName);
+    printf(" 23. Set SplitTrace sample rate to 1/1000 for process 1234:\n");
+    printf("     %s strace -p 1234 --sample-rate 1000\n", progName);
+    printf(" 24. Set SplitTrace drain interval to 50ms for process 1234:\n");
+    printf("     %s strace -p 1234 --drain-interval 50\n", progName);
     printf("=============================================\n");
 }
 
 bool CLIArgsParser::IsCommandValid(std::string &cmd)
 {
     static const std::vector<std::string> cmdSet = {"stat",    "topo", "delay", "fc",   "qbuf",
-                                                     "umqinfo", "io",   "umq",   "probe", "txstat", "rxstat"};
+                                                     "umqinfo", "io",   "umq",   "probe", "txstat", "rxstat",
+                                                     "strace"};
     auto it = std::find(cmdSet.begin(), cmdSet.end(), cmd);
     if (it == cmdSet.end()) {
         CLI_LOG("Invalid command (e.g., 'stat', 'topo', 'delay', 'fc', 'qbuf', 'umqinfo', 'io', 'umq', 'probe', "
-                "'txstat', 'rxstat')\n");
+                "'txstat', 'rxstat', 'strace')\n");
         return false;
     }
     return true;
@@ -229,6 +267,8 @@ CLICommand CLIArgsParser::GetCmd(std::string &cmd)
         return CLICommand::TX_STAT;
     } else if (cmd == "rxstat") {
         return CLICommand::RX_STAT;
+    } else if (cmd == "strace") {
+        return CLICommand::SPLIT_TRACE;
     }
     return CLICommand::INVALID;
 }

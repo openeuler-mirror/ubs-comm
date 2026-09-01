@@ -13,8 +13,6 @@
 namespace ock {
 namespace ubs {
 
-std::atomic<uint32_t> Socket::split_trace_count_{0};
-
 const std::string &SocketStateToStr(SocketState value)
 {
     static std::string strings[SOCK_STATE_COUNT + 1L] = {
