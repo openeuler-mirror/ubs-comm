@@ -455,7 +455,7 @@ void UmqSocket::UnbindAndFlushRemoteUmq(Socket *sock, uint32_t flush_timeout_ms)
     DataTxOps *tx_ops = GetTxOps();
     DataRxOps *rx_ops = GetRxOps();
     if (UNLIKELY(tx_ops == nullptr || rx_ops == nullptr)) {
-        UBS_VLOG_ERR("data-plane entry not owned by socket during teardown, fd: %d, tx: %p, rx: %p; "
+        UBS_VLOG_WARN("data-plane entry not owned by socket during teardown, fd: %d, tx: %p, rx: %p; "
                      "unbinding without ops cleanup\n",
                      raw_socket_, static_cast<void *>(tx_ops), static_cast<void *>(rx_ops));
     }
