@@ -35,7 +35,7 @@ int Connector::Connect(const SocketPtr &sock, const struct sockaddr *address, so
             ArraySet<Socket>::GetInstance().OverrideItem(raw_fd_, nullptr);
             SocketConnHelper::FlushSocketMsg(raw_fd_);
             if (ret != -1) {
-                errno = ECONNREFUSED;
+                errno = EBADE;
             }
             return -1;
         }
@@ -88,7 +88,7 @@ int Connector::Connect(const SocketPtr &sock, const struct sockaddr *address, so
     }
 
     if (ret == -1 && errno == 0) {
-        errno = ECONNREFUSED;
+        errno = EBADE;
     }
     PROF_END(CORE_CONNECT, !ret);
     return ret;

@@ -181,11 +181,14 @@ TEST_F(ConnectorConnectTest, Connect_OpsReleased_ReturnsMinusOneErrnoEisconn)
     ock::ubs::umq::UmqConnectorOps *ops = new (std::nothrow) ock::ubs::umq::UmqConnectorOps(TEST_FD);
 
     /* 协商 ops 将释放: 三个阶段均不应被调用(打桩须在 ReleaseOps 析构实例前注册) */
-    MOCKER_CPP_VIRTUAL(ops, &ock::ubs::umq::UmqConnectorOps::PrepareConnect).expects(never())
+    MOCKER_CPP_VIRTUAL(ops, &ock::ubs::umq::UmqConnectorOps::PrepareConnect)
+        .expects(never())
         .will(returnValue(static_cast<ock::ubs::Result>(UBS_OK)));
-    MOCKER_CPP_VIRTUAL(ops, &ock::ubs::umq::UmqConnectorOps::Negotiate).expects(never())
+    MOCKER_CPP_VIRTUAL(ops, &ock::ubs::umq::UmqConnectorOps::Negotiate)
+        .expects(never())
         .will(returnValue(static_cast<ock::ubs::Result>(UBS_OK)));
-    MOCKER_CPP_VIRTUAL(ops, &ock::ubs::umq::UmqConnectorOps::CreateSocketResources).expects(never())
+    MOCKER_CPP_VIRTUAL(ops, &ock::ubs::umq::UmqConnectorOps::CreateSocketResources)
+        .expects(never())
         .will(returnValue(static_cast<ock::ubs::Result>(UBS_OK)));
 
     Connector connector(sock, ops);
@@ -199,16 +202,19 @@ TEST_F(ConnectorConnectTest, Connect_OpsReleased_ReturnsMinusOneErrnoEisconn)
     GlobalMockObject::verify();
 }
 
-/* PrepareConnect 返回非 0 且非 -1(UBS_ERROR): 设置 ECONNREFUSED */
-TEST_F(ConnectorConnectTest, Connect_PrepareConnectFailNonMinusOne_ErrnoConnrefused)
+/* PrepareConnect 返回非 0 且非 -1(UBS_ERROR): 设置 EBADE */
+TEST_F(ConnectorConnectTest, Connect_PrepareConnectFailNonMinusOne_ErrnoEbade)
 {
     SocketPtr sock = MakeSocketBase();
     ock::ubs::umq::UmqConnectorOps *ops = new (std::nothrow) ock::ubs::umq::UmqConnectorOps(TEST_FD);
-    MOCKER_CPP_VIRTUAL(ops, &ock::ubs::umq::UmqConnectorOps::PrepareConnect).expects(exactly(1))
+    MOCKER_CPP_VIRTUAL(ops, &ock::ubs::umq::UmqConnectorOps::PrepareConnect)
+        .expects(exactly(1))
         .will(returnValue(static_cast<ock::ubs::Result>(UBS_ERROR)));
-    MOCKER_CPP_VIRTUAL(ops, &ock::ubs::umq::UmqConnectorOps::Negotiate).expects(never())
+    MOCKER_CPP_VIRTUAL(ops, &ock::ubs::umq::UmqConnectorOps::Negotiate)
+        .expects(never())
         .will(returnValue(static_cast<ock::ubs::Result>(UBS_OK)));
-    MOCKER_CPP_VIRTUAL(ops, &ock::ubs::umq::UmqConnectorOps::CreateSocketResources).expects(never())
+    MOCKER_CPP_VIRTUAL(ops, &ock::ubs::umq::UmqConnectorOps::CreateSocketResources)
+        .expects(never())
         .will(returnValue(static_cast<ock::ubs::Result>(UBS_OK)));
     MOCKER(&LibcApi::recv).stubs().will(returnValue(static_cast<ssize_t>(0)));
 
@@ -217,21 +223,24 @@ TEST_F(ConnectorConnectTest, Connect_PrepareConnectFailNonMinusOne_ErrnoConnrefu
     int ret = connector.Connect(sock, reinterpret_cast<sockaddr *>(&addr), sizeof(addr));
 
     EXPECT_EQ(ret, -1);
-    EXPECT_EQ(errno, ECONNREFUSED);
+    EXPECT_EQ(errno, EBADE);
     EXPECT_EQ(TestSocket::g_establishedCount, 0);
     GlobalMockObject::verify();
 }
 
-/* PrepareConnect 返回 -1: 不设置 ECONNREFUSED(errno 保持 FlushSocketMsg 后的 0) */
+/* PrepareConnect 返回 -1: 不设置 EBADE(errno 保持 FlushSocketMsg 后的 0) */
 TEST_F(ConnectorConnectTest, Connect_PrepareConnectFailMinusOne_KeepsErrnoZero)
 {
     SocketPtr sock = MakeSocketBase();
     ock::ubs::umq::UmqConnectorOps *ops = new (std::nothrow) ock::ubs::umq::UmqConnectorOps(TEST_FD);
-    MOCKER_CPP_VIRTUAL(ops, &ock::ubs::umq::UmqConnectorOps::PrepareConnect).expects(exactly(1))
+    MOCKER_CPP_VIRTUAL(ops, &ock::ubs::umq::UmqConnectorOps::PrepareConnect)
+        .expects(exactly(1))
         .will(returnValue(static_cast<ock::ubs::Result>(-1)));
-    MOCKER_CPP_VIRTUAL(ops, &ock::ubs::umq::UmqConnectorOps::Negotiate).expects(never())
+    MOCKER_CPP_VIRTUAL(ops, &ock::ubs::umq::UmqConnectorOps::Negotiate)
+        .expects(never())
         .will(returnValue(static_cast<ock::ubs::Result>(UBS_OK)));
-    MOCKER_CPP_VIRTUAL(ops, &ock::ubs::umq::UmqConnectorOps::CreateSocketResources).expects(never())
+    MOCKER_CPP_VIRTUAL(ops, &ock::ubs::umq::UmqConnectorOps::CreateSocketResources)
+        .expects(never())
         .will(returnValue(static_cast<ock::ubs::Result>(UBS_OK)));
     MOCKER(&LibcApi::recv).stubs().will(returnValue(static_cast<ssize_t>(0)));
 
@@ -244,16 +253,19 @@ TEST_F(ConnectorConnectTest, Connect_PrepareConnectFailMinusOne_KeepsErrnoZero)
     GlobalMockObject::verify();
 }
 
-/* Negotiate 失败: 跳过 CreateSocketResources, 设置 ECONNREFUSED */
-TEST_F(ConnectorConnectTest, Connect_NegotiateFail_SkipsCreateResources_ErrnoConnrefused)
+/* Negotiate 失败: 跳过 CreateSocketResources, 设置 EBADE */
+TEST_F(ConnectorConnectTest, Connect_NegotiateFail_SkipsCreateResources_ErrnoEbade)
 {
     SocketPtr sock = MakeSocketBase();
     ock::ubs::umq::UmqConnectorOps *ops = new (std::nothrow) ock::ubs::umq::UmqConnectorOps(TEST_FD);
-    MOCKER_CPP_VIRTUAL(ops, &ock::ubs::umq::UmqConnectorOps::PrepareConnect).expects(exactly(1))
+    MOCKER_CPP_VIRTUAL(ops, &ock::ubs::umq::UmqConnectorOps::PrepareConnect)
+        .expects(exactly(1))
         .will(returnValue(static_cast<ock::ubs::Result>(UBS_OK)));
-    MOCKER_CPP_VIRTUAL(ops, &ock::ubs::umq::UmqConnectorOps::Negotiate).expects(exactly(1))
+    MOCKER_CPP_VIRTUAL(ops, &ock::ubs::umq::UmqConnectorOps::Negotiate)
+        .expects(exactly(1))
         .will(returnValue(static_cast<ock::ubs::Result>(UBS_ERROR)));
-    MOCKER_CPP_VIRTUAL(ops, &ock::ubs::umq::UmqConnectorOps::CreateSocketResources).expects(never())
+    MOCKER_CPP_VIRTUAL(ops, &ock::ubs::umq::UmqConnectorOps::CreateSocketResources)
+        .expects(never())
         .will(returnValue(static_cast<ock::ubs::Result>(UBS_OK)));
     MOCKER(&LibcApi::recv).stubs().will(returnValue(static_cast<ssize_t>(0)));
 
@@ -262,21 +274,24 @@ TEST_F(ConnectorConnectTest, Connect_NegotiateFail_SkipsCreateResources_ErrnoCon
     int ret = connector.Connect(sock, reinterpret_cast<sockaddr *>(&addr), sizeof(addr));
 
     EXPECT_EQ(ret, -1);
-    EXPECT_EQ(errno, ECONNREFUSED);
+    EXPECT_EQ(errno, EBADE);
     EXPECT_EQ(TestSocket::g_establishedCount, 0);
     GlobalMockObject::verify();
 }
 
-/* CreateSocketResources 失败: 设置 ECONNREFUSED */
-TEST_F(ConnectorConnectTest, Connect_CreateResourcesFail_ErrnoConnrefused)
+/* CreateSocketResources 失败: 设置 EBADE */
+TEST_F(ConnectorConnectTest, Connect_CreateResourcesFail_ErrnoEbade)
 {
     SocketPtr sock = MakeSocketBase();
     ock::ubs::umq::UmqConnectorOps *ops = new (std::nothrow) ock::ubs::umq::UmqConnectorOps(TEST_FD);
-    MOCKER_CPP_VIRTUAL(ops, &ock::ubs::umq::UmqConnectorOps::PrepareConnect).expects(exactly(1))
+    MOCKER_CPP_VIRTUAL(ops, &ock::ubs::umq::UmqConnectorOps::PrepareConnect)
+        .expects(exactly(1))
         .will(returnValue(static_cast<ock::ubs::Result>(UBS_OK)));
-    MOCKER_CPP_VIRTUAL(ops, &ock::ubs::umq::UmqConnectorOps::Negotiate).expects(exactly(1))
+    MOCKER_CPP_VIRTUAL(ops, &ock::ubs::umq::UmqConnectorOps::Negotiate)
+        .expects(exactly(1))
         .will(returnValue(static_cast<ock::ubs::Result>(UBS_OK)));
-    MOCKER_CPP_VIRTUAL(ops, &ock::ubs::umq::UmqConnectorOps::CreateSocketResources).expects(exactly(1))
+    MOCKER_CPP_VIRTUAL(ops, &ock::ubs::umq::UmqConnectorOps::CreateSocketResources)
+        .expects(exactly(1))
         .will(returnValue(static_cast<ock::ubs::Result>(UBS_ERROR)));
     MOCKER(&LibcApi::recv).stubs().will(returnValue(static_cast<ssize_t>(0)));
 
@@ -285,7 +300,7 @@ TEST_F(ConnectorConnectTest, Connect_CreateResourcesFail_ErrnoConnrefused)
     int ret = connector.Connect(sock, reinterpret_cast<sockaddr *>(&addr), sizeof(addr));
 
     EXPECT_EQ(ret, -1);
-    EXPECT_EQ(errno, ECONNREFUSED);
+    EXPECT_EQ(errno, EBADE);
     EXPECT_EQ(TestSocket::g_establishedCount, 0);
     GlobalMockObject::verify();
 }
@@ -295,11 +310,14 @@ TEST_F(ConnectorConnectTest, Connect_Success_Blocking_CallsOnEstablished)
 {
     SocketPtr sock = MakeSocketBase();
     ock::ubs::umq::UmqConnectorOps *ops = new (std::nothrow) ock::ubs::umq::UmqConnectorOps(TEST_FD);
-    MOCKER_CPP_VIRTUAL(ops, &ock::ubs::umq::UmqConnectorOps::PrepareConnect).expects(exactly(1))
+    MOCKER_CPP_VIRTUAL(ops, &ock::ubs::umq::UmqConnectorOps::PrepareConnect)
+        .expects(exactly(1))
         .will(returnValue(static_cast<ock::ubs::Result>(UBS_OK)));
-    MOCKER_CPP_VIRTUAL(ops, &ock::ubs::umq::UmqConnectorOps::Negotiate).expects(exactly(1))
+    MOCKER_CPP_VIRTUAL(ops, &ock::ubs::umq::UmqConnectorOps::Negotiate)
+        .expects(exactly(1))
         .will(returnValue(static_cast<ock::ubs::Result>(UBS_OK)));
-    MOCKER_CPP_VIRTUAL(ops, &ock::ubs::umq::UmqConnectorOps::CreateSocketResources).expects(exactly(1))
+    MOCKER_CPP_VIRTUAL(ops, &ock::ubs::umq::UmqConnectorOps::CreateSocketResources)
+        .expects(exactly(1))
         .will(returnValue(static_cast<ock::ubs::Result>(UBS_OK)));
 
     Connector connector(sock, ops);
@@ -322,11 +340,14 @@ TEST_F(ConnectorConnectTest, Connect_Success_NonBlocking_SkipsSetBlocking)
     LibcApi::fcntl_ptr = MockFcntlNonBlocking;
     SocketPtr sock = MakeSocketBase();
     ock::ubs::umq::UmqConnectorOps *ops = new (std::nothrow) ock::ubs::umq::UmqConnectorOps(TEST_FD);
-    MOCKER_CPP_VIRTUAL(ops, &ock::ubs::umq::UmqConnectorOps::PrepareConnect).expects(exactly(1))
+    MOCKER_CPP_VIRTUAL(ops, &ock::ubs::umq::UmqConnectorOps::PrepareConnect)
+        .expects(exactly(1))
         .will(returnValue(static_cast<ock::ubs::Result>(UBS_OK)));
-    MOCKER_CPP_VIRTUAL(ops, &ock::ubs::umq::UmqConnectorOps::Negotiate).expects(exactly(1))
+    MOCKER_CPP_VIRTUAL(ops, &ock::ubs::umq::UmqConnectorOps::Negotiate)
+        .expects(exactly(1))
         .will(returnValue(static_cast<ock::ubs::Result>(UBS_OK)));
-    MOCKER_CPP_VIRTUAL(ops, &ock::ubs::umq::UmqConnectorOps::CreateSocketResources).expects(exactly(1))
+    MOCKER_CPP_VIRTUAL(ops, &ock::ubs::umq::UmqConnectorOps::CreateSocketResources)
+        .expects(exactly(1))
         .will(returnValue(static_cast<ock::ubs::Result>(UBS_OK)));
 
     Connector connector(sock, ops);
@@ -347,11 +368,14 @@ TEST_F(ConnectorConnectTest, Connect_Success_TraceEnabled_SocketBase_UpdateTrace
     GlobalSetting::UBS_TRACE_ENABLED = true;
     SocketPtr sock = MakeSocketBase();
     ock::ubs::umq::UmqConnectorOps *ops = new (std::nothrow) ock::ubs::umq::UmqConnectorOps(TEST_FD);
-    MOCKER_CPP_VIRTUAL(ops, &ock::ubs::umq::UmqConnectorOps::PrepareConnect).expects(exactly(1))
+    MOCKER_CPP_VIRTUAL(ops, &ock::ubs::umq::UmqConnectorOps::PrepareConnect)
+        .expects(exactly(1))
         .will(returnValue(static_cast<ock::ubs::Result>(UBS_OK)));
-    MOCKER_CPP_VIRTUAL(ops, &ock::ubs::umq::UmqConnectorOps::Negotiate).expects(exactly(1))
+    MOCKER_CPP_VIRTUAL(ops, &ock::ubs::umq::UmqConnectorOps::Negotiate)
+        .expects(exactly(1))
         .will(returnValue(static_cast<ock::ubs::Result>(UBS_OK)));
-    MOCKER_CPP_VIRTUAL(ops, &ock::ubs::umq::UmqConnectorOps::CreateSocketResources).expects(exactly(1))
+    MOCKER_CPP_VIRTUAL(ops, &ock::ubs::umq::UmqConnectorOps::CreateSocketResources)
+        .expects(exactly(1))
         .will(returnValue(static_cast<ock::ubs::Result>(UBS_OK)));
 
     Connector connector(sock, ops);
