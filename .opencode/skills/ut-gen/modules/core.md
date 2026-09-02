@@ -36,7 +36,7 @@
 16. **sweep 测试必须显式清零 `UBS_BIG_PIN_TIMEOUT_MARGIN_MS`(默认 1000ms)** — 1ms 级 deadline(`SetLocalRpcTimeoutMs(1)`/`SetPeerRpcTimeoutMs(1)` → deadline = now+1ms)会被默认 1000ms margin 拖成 1001ms,睡 5ms 根本过不了,两阶段 sweep 用例"静默失效"而非报错。正面: 用例开头 `GlobalSetting::UBS_BIG_PIN_TIMEOUT_MARGIN_MS = 0;`。`UBS_GRACE_MS`(默认 100)同理: stage-2 到达/未到达分支要显式设 0/1000。确定性时序: deadline=now+1ms, `SleepPastDeadline`(5ms)即过期;timeout=100ms 且不 sleep 即未过期(单用例仍 ≤100ms)。
 17. **`SweepExpiredForSocket` 的第一个 gate 是 `UBS_READ_GEN_CHECK_ENABLED`** — feature off 时直接 return,即使 state 有 deadline 也会跳过两个 sweep(慢路径全跳过,连计数器都不动)。测试 sweep 的用例必须显式 `GlobalSetting::UBS_READ_GEN_CHECK_ENABLED = true;`(与 pinned 条目创建的 flag 一致,且记得恢复)。
 18. **offer RX buf 生命周期: `DoReadOffer` 保留 `offer_rx_buf = &tbuf.qbuf` 直到 ctx 收尾**(FinalizeIo/CleanupSocketState/sweep)。TestBuf 若活在 helper 局部,helper 返回后 qbuf 内存被覆盖,后续 `FreeQbufChain` 读 `qbuf_next` 直接崩(实测间歇 SEGFAULT,valgrind 级难查)。**供 offer 的 TestBuf 必须是 fixture 成员**(`offerTbuf_`),不能是 helper 局部;TestBody 局部的 TestBuf 只要 FinalizeIo/CQE 模拟在 TestBody 内完成就安全。
-19. **`SweepExpiredCtxs` pending 超时分支必须 `state->active_io.erase(ctx)`** — paused ctx 在 enqueue 进 pending_reads 前已被插入 active_io(DoReadOffer post 前插入);不 erase 则同一次 sweep 的 active 分支对同一 ctx 重复计数 `rx_ctx_timeout`(delta=2 而非 1),且 ctx delete 后 active_io 残留 stale 指针 → 后续 sweep / CleanupSocketState 解引用已 free 的 ctx(UAF)。批 3(2026-08-29)发现并开发修复(`state->active_io.erase(ctx)`,与 CleanupSocketState 既有模式一致),**按用户指示暂缓上库、后续分开提交**(issue: `.scratch/ubsocket-bigdata/issues/02`);对应 §5.2 3 用例(含 `SweepExpiredForSocket_PendingCtxExpired_FreedAndCounterUp` 断言 delta=1 + free 计数)同撤,修复上库后一并恢复。
+19. **`SweepExpiredCtxs` pending 超时分支必须 `state->active_io.erase(ctx)`** — paused ctx 在 enqueue 进 pending_reads 前已被插入 active_io(DoReadOffer post 前插入);不 erase 则同一次 sweep 的 active 分支对同一 ctx 重复计数 `rx_ctx_timeout`(delta=2 而非 1),且 ctx delete 后 active_io 残留 stale 指针 → 后续 sweep / CleanupSocketState 解引用已 free 的 ctx(UAF)。批 3(2026-08-29)发现并开发修复(`state->active_io.erase(ctx)`,与 CleanupSocketState 既有模式一致,issue: `.scratch/ubsocket-bigdata/issues/02`);§5.2 3 用例(含 `SweepExpiredForSocket_PendingCtxExpired_FreedAndCounterUp` 断言 delta=1 + free 计数)须显式置 `UBS_READ_GEN_CHECK_ENABLED=true` + `UBS_BIG_PIN_TIMEOUT_MARGIN_MS=0`(fixture SetUp 默认 gate off + margin 1000ms,陷阱 #16/#17)。
 
 ## 测试范例
 
@@ -58,7 +58,7 @@
 | `deferred_ctrl` 满 `UBS_BIG_DEFERRED_CTRL_MAX=128` 丢最旧 | 127(入队)/128(pop_front 丢旧) | `HandleFlowControlUpdate_DeferredQueueFull128_DropsOldest`(129 offer→128 入队,断言 free 130/posts 257) | 3 |
 | `pending_reads` 满 `UBS_BIG_PENDING_READ_MAX=64` 丢交易 | 63(入队)/64(丢弃 finalize-as-failed) | `HandleRxControl_OfferPostEagain_PendingFull_DroppedAndClosed` | 2 |
 | 两阶段 sweep: `now >= deadline_ns`(stage-1)与 `now >= grace_deadline_ns`(stage-2) | deadline 前 1ms/后 5ms;grace 0/1000 | §5.1 8 用例(确定性: margin 清零 + 1ms timeout + 5ms sleep) | 3 |
-| `SweepExpiredCtxs` pending 删/active 置 failed | 到期前/后 | §5.2 3 用例(**已开发,随缺陷修复暂缓上库,待批 3 修复提交后恢复**) | 3 |
+| `SweepExpiredCtxs` pending 删/active 置 failed | 到期前/后 | §5.2 3 用例(已提交) | 3 |
 | RNR 软反压 `status==99` 不累计不释放 | 99/非 99 | 批 2 CQE 用例 | 2 |
 | mempool 状态四态 REUSE/ERR/NEED_IMPORT/NEED_REIMPORT | 四态各一 | 批 2 offer 用例 | 2 |
 

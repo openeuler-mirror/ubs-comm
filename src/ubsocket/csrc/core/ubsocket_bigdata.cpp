@@ -1598,6 +1598,12 @@ void DoReadOffer(const SocketPtr &sock, uint64_t umqh, umq_buf_t *qbuf)
             UBS_VLOG_ERR("DoReadOffer get_remote_fields failed, fd: %d, seq: %llu, info_len: %u\n", recv_fd,
                          static_cast<unsigned long long>(ctrl->seq), info_len);
             FreeQbufChain(dest);
+            for (auto &slot : ctx->wr_slots) {
+                FreeQbufChain(slot.pending);
+            }
+            FreeQbufChain(ctx->offer_rx_buf); /* nothing was posted: free the retained RX buffer */
+            ctx->offer_rx_buf = nullptr;
+            DeleteIoUctx(ctx);
             SendSimpleCtrl(state, recv_fd, umqh, UBS_READ_ABORT, ctrl->seq, sock);
             PROF_END(UBS_NATIVE_READ_WR_ALLOC, false);
             PROF_END(UBS_NATIVE_DO_READ_OFFER, false);
@@ -2857,6 +2863,10 @@ static void SweepExpiredCtxs(UbsBigdataSocketState *state)
                 UbsBigIoCtx *ctx = *it;
                 if (ctx->deadline_ns != 0 && now_ns >= ctx->deadline_ns) {
                     it = state->pending_reads->erase(it);
+                    /* paused ctx 在 DoReadOffer 也被插入 active_io: 必须同步移除,
+                     * 否则同一次 sweep 的 active_io 循环对存活 ctx 重复计数
+                     * rx_ctx_timeout(delta=2),且下次 sweep 解引用已删除 ctx(UAF) */
+                    state->active_io.erase(ctx);
                     to_delete.push_back(ctx);
                     g_rx_ctx_timeout_count.fetch_add(1, std::memory_order_relaxed);
                 } else {

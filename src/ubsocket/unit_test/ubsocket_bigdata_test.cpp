@@ -153,6 +153,9 @@ struct FakeUmqApi {
     int info_set_ret{0};
     size_t info_set_count{0};
     int get_remote_fields_ret{0};
+    size_t get_remote_fields_count{0};
+    /* 从第 N 次调用起返回 get_remote_fields_ret(默认 0: 恒失败, 兼容既有语义) */
+    size_t get_remote_fields_fail_after{0};
     /* READ dest buf 需 total_data_size==request_size 才能过
      * ValidateStandaloneReadQbufChain(真实池语义);发送侧用例不关心,
      * 保持默认 false 以零影响批 1 行为 */
@@ -298,7 +301,8 @@ static int FakeGetRemoteFields(uint64_t umqh, const uint8_t *mempool_info, uint3
     (void)mempool_info;
     (void)mempool_info_len;
     FakeUmqApi *f = FakeUmqApi::g_current;
-    if (f->get_remote_fields_ret != 0) {
+    ++f->get_remote_fields_count;
+    if (f->get_remote_fields_ret != 0 && f->get_remote_fields_count >= f->get_remote_fields_fail_after) {
         return f->get_remote_fields_ret;
     }
     *mp_id = 7;
@@ -1688,10 +1692,27 @@ TEST_F(UbsBigdataTest, HandleRxControl_OfferGetRemoteFieldsFail_AbortSent)
 
     ASSERT_EQ(fake_.posts.size(), 1u);
     EXPECT_NE(FindBufWithType(fake_.posts[0], UBS_READ_ABORT), nullptr);
-    /* 已知缺陷(见批次小结): get_remote_fields 失败路径只释放 dest,
-     * ctx 与其 offer_rx_buf 泄漏(对照 alloc 失败路径的完整清理)。
-     * 断言如实记录当前行为, 不虚构干净状态。 */
-    EXPECT_EQ(fake_.free_count, 1u);
+    /* 修复后(issue 01): 完整清理 dest + offer_rx_buf, ctx 经 DeleteIoUctx 释放 */
+    EXPECT_EQ(fake_.free_count, 2u);
+}
+
+/* 多段 offer 中途 get_remote_fields 失败(第 2 段): 已入队段全部释放(issue 01) */
+TEST_F(UbsBigdataTest, HandleRxControl_OfferGetRemoteFieldsFailMidChain_QueuedSegsFreed)
+{
+    PrepareReceiveSocket();
+    MountReceiveMocks();
+    fake_.get_remote_fields_ret = -1;
+    fake_.get_remote_fields_fail_after = 2; /* 第 1 段成功, 第 2 段起失败 */
+    TestBuf tbuf;
+    BuildReadOffer(tbuf, 2, 12, 0, 72, 4065);
+
+    EXPECT_TRUE(UbsBigdata::HandleRxControl(RefConvert<UmqSocket, Socket>(umqSock_), &tbuf.qbuf));
+
+    /* 第 1 段 READ WR 已构建入队, 第 2 段失败: 无 READ post, 全部清理 */
+    ASSERT_EQ(fake_.posts.size(), 1u);
+    EXPECT_NE(FindBufWithType(fake_.posts[0], UBS_READ_ABORT), nullptr);
+    EXPECT_EQ(fake_.free_count, 3u); /* 已入队 dest + 当前 dest + offer */
+    EXPECT_NE(umqSock_->State(), SOCK_STAT_CLOSE);
 }
 
 TEST_F(UbsBigdataTest, HandleRxControl_OfferPostEagain_NothingSubmitted_DeferredNoAbort)
@@ -2310,8 +2331,7 @@ TEST_F(UbsBigdataTest, HandleTxCompletion_ReadCqe_GenCheckDataSizeUnder8_Discard
 
 /* ================================================================== */
 /* §5 超时/回压/清理组(批 3)                                            */
-/* 覆盖: SweepExpiredForSocket 两阶段(pin 超时;rx-ctx 半边                */
-/* SweepExpiredCtxs 3 用例随缺陷修复暂缓,待单独提交)、                          */
+/* 覆盖: SweepExpiredForSocket 两阶段、SweepExpiredCtxs、               */
 /* RetryPendingReadsForSocket、DrainDeferredControls(经                 */
 /* HandleFlowControlUpdate)、NeedsPollerAttention、CleanupSocketState、 */
 /* GetGenCheckStats 计数增减。                                         */
@@ -2482,6 +2502,87 @@ TEST_F(UbsBigdataTest, SweepExpiredForSocket_PinStage2_GraceElapsed_BlocksReleas
     EXPECT_FALSE(UbsBigdata::NeedsPollerAttention(RefConvert<UmqSocket, Socket>(umqSock_)));
     UbsBigdata::GenCheckStats after = GenStats();
     EXPECT_EQ(after.pin_timeout - before.pin_timeout, 1u);
+}
+
+/* ---------------- §5.2 SweepExpiredCtxs ---------------- */
+
+/* pending ctx 过期: 直接释放 dest + offer, rx_ctx_timeout +1, 队列清空 */
+TEST_F(UbsBigdataTest, SweepExpiredForSocket_PendingCtxExpired_FreedAndCounterUp)
+{
+    PrepareReceiveSocket();
+    MountReceiveMocks();
+    GlobalSetting::UBS_READ_GEN_CHECK_ENABLED = true;
+    GlobalSetting::UBS_BIG_PIN_TIMEOUT_MARGIN_MS = 0;
+    fake_.post_ret = -UMQ_ERR_EAGAIN;
+    fake_.post_bad_index = 0;
+    OfferIntoPending(171, 1); /* peer 超时 1ms → ctx 带 deadline; EAGAIN → 未提交入 pending_reads */
+    ASSERT_EQ(fake_.posts.size(), 1u);
+    EXPECT_EQ(fake_.free_count, 0u);
+    SleepPastDeadline();
+    UbsBigdata::GenCheckStats before = GenStats();
+
+    UbsBigdata::SweepExpiredForSocket(RefConvert<UmqSocket, Socket>(umqSock_));
+
+    EXPECT_EQ(fake_.free_count, 2u); /* dest + offer */
+    EXPECT_FALSE(UbsBigdata::NeedsPollerAttention(RefConvert<UmqSocket, Socket>(umqSock_)));
+    UbsBigdata::GenCheckStats after = GenStats();
+    EXPECT_EQ(after.rx_ctx_timeout - before.rx_ctx_timeout, 1u);
+}
+
+/* deadline 未到达(相邻值): ctx 留在队列, 计数不动 */
+TEST_F(UbsBigdataTest, SweepExpiredForSocket_PendingCtxNotYetExpired_StaysQueued)
+{
+    PrepareReceiveSocket();
+    MountReceiveMocks();
+    GlobalSetting::UBS_READ_GEN_CHECK_ENABLED = true;
+    GlobalSetting::UBS_BIG_PIN_TIMEOUT_MARGIN_MS = 0;
+    fake_.post_ret = -UMQ_ERR_EAGAIN;
+    fake_.post_bad_index = 0;
+    OfferIntoPending(172, 100); /* deadline = now + 100ms(未到达) */
+    UbsBigdata::GenCheckStats before = GenStats();
+
+    UbsBigdata::SweepExpiredForSocket(RefConvert<UmqSocket, Socket>(umqSock_)); /* 立即 sweep */
+
+    EXPECT_EQ(fake_.free_count, 0u);
+    EXPECT_TRUE(UbsBigdata::NeedsPollerAttention(RefConvert<UmqSocket, Socket>(umqSock_))); /* 仍在队 */
+    UbsBigdata::GenCheckStats after = GenStats();
+    EXPECT_EQ(after.rx_ctx_timeout - before.rx_ctx_timeout, 0u);
+}
+
+/* active ctx 过期: 仅标 failed(不释放); 双重 sweep 不重复计数; 终端 CQE →
+ * failed 路径: 释放 dest + offer + ABORT + 断链 */
+TEST_F(UbsBigdataTest, SweepExpiredForSocket_ActiveCtxExpired_MarkedFailedNoFree)
+{
+    PrepareReceiveSocket();
+    MountReceiveMocks();
+    GlobalSetting::UBS_READ_GEN_CHECK_ENABLED = true;
+    GlobalSetting::UBS_BIG_PIN_TIMEOUT_MARGIN_MS = 0;
+    OfferIntoActive(173, 1); /* peer 超时 1ms; post 成功 → active_io 带 deadline */
+    std::vector<umq_buf_t *> dests = FindReadDestBufs(fake_);
+    ASSERT_EQ(dests.size(), 1u);
+    ASSERT_EQ(fake_.posts.size(), 1u);
+    SleepPastDeadline();
+    UbsBigdata::GenCheckStats before = GenStats();
+
+    UbsBigdata::SweepExpiredForSocket(RefConvert<UmqSocket, Socket>(umqSock_));
+    EXPECT_EQ(fake_.free_count, 0u); /* 在途 WR: 只标 failed, 不释放 */
+    EXPECT_NE(umqSock_->State(), SOCK_STAT_CLOSE);
+    UbsBigdata::GenCheckStats after = GenStats();
+    EXPECT_EQ(after.rx_ctx_timeout - before.rx_ctx_timeout, 1u);
+
+    /* 已标 failed 的 ctx 不再重复计数 */
+    UbsBigdata::SweepExpiredForSocket(RefConvert<UmqSocket, Socket>(umqSock_));
+    UbsBigdata::GenCheckStats after2 = GenStats();
+    EXPECT_EQ(after2.rx_ctx_timeout - after.rx_ctx_timeout, 0u);
+
+    /* 终端 CQE → failed 路径: free slots + ABORT + 断链 */
+    uint32_t span = 0;
+    int deferred_fd = -1;
+    EXPECT_TRUE(SimulateReadCqe(dests[0], 0, &span, &deferred_fd));
+    ASSERT_EQ(fake_.posts.size(), 2u);
+    EXPECT_NE(FindBufWithType(fake_.posts[1], UBS_READ_ABORT), nullptr);
+    EXPECT_EQ(umqSock_->State(), SOCK_STAT_CLOSE);
+    EXPECT_EQ(fake_.free_count, 2u); /* dest + offer */
 }
 
 /* ---------------- §5.3 RetryPendingReadsForSocket ---------------- */

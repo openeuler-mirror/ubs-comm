@@ -316,7 +316,7 @@
 - **`GlobalSetting::UBS_TX_UNIFIED_POLL_ENABLED` 是全局 flag**: 用例内临时开启覆盖 NotifyInflight 后必须恢复,否则后续用例顺序依赖失败。
 
 **④ 遗留事项/新陷阱**:
-- **新发现真实代码缺陷(未修,已如实断言)**: `DoReadOffer` get_remote_fields 失败路径(ubsocket_bigdata.cpp:1589-1593) `FreeQbufChain(dest)` 后发 READ_ABORT 再 return——`ctx`(new'ed)、`ctx->offer_rx_buf`(offer RX buf)与 state 引用全部泄漏:未 DeleteIoUctx,且 ctx 尚未入 active_io,CleanupSocketState 扫不到。对照 alloc 失败路径(1564-1575)的完整清理(FreeQbufChain(offer_rx_buf)+DeleteIoUctx+ABORT),明显遗漏。建议修复批处理;测试 `HandleRxControl_OfferGetRemoteFieldsFail_AbortSent` 断言 ABORT 发出 + free==1 如实记录当前行为。
+- **新发现真实代码缺陷(已修复,2026-08-31 commit `ad8c3639`)**: `DoReadOffer` get_remote_fields 失败路径(ubsocket_bigdata.cpp:1589-1593) 原只 `FreeQbufChain(dest)` 后发 READ_ABORT 即 return——`ctx`(new'ed)、`ctx->offer_rx_buf`(offer RX buf)与 state 引用全部泄漏:未 DeleteIoUctx,且 ctx 尚未入 active_io,CleanupSocketState 扫不到。对照 alloc 失败路径(1564-1575)的完整清理(FreeQbufChain(offer_rx_buf)+DeleteIoUctx+ABORT),明显遗漏。修复镜像 alloc 失败分支(issue 01): 释放已入队 wr_slots pending + offer_rx_buf(置空)+ DeleteIoUctx + ABORT;测试 `HandleRxControl_OfferGetRemoteFieldsFail_AbortSent` 断言更新为 free==2(移除"已知缺陷"注释),新增多段中途失败用例(free==3)。
 - 新陷阱(待回流 `ut-gen/modules/core.md`): bad==head 语义、RNR 不释放、post_ret 残留、data_size==total_data_size 链校验、gen 计数 delta、全局 flag 恢复。
 - 遗留: 超时/回压/清理组(HandleFlowControlUpdate/SweepExpiredForSocket/NeedsPollerAttention/CleanupSocketState 细节)→ 批 3;DoReadOffer destroying-mid-import、FinalizeIo ctx->state==nullptr 等防御分支继续豁免。
 - 批 2 全量 ctest 55/55 全绿;单 target 113/113(审查修复补 NEED_REIMPORT 四态用例后,2026-08-29);单用例均 ≤100ms。
@@ -330,20 +330,20 @@
 - NeedsPollerAttention(6): null/无 state/pinned deadline true→done 后 false/ctx deadline→Cleanup 后 false/仅 pending/空 state false。
 - CleanupSocketState(4): null/无 state/full-state 四容器收尾(DecRef+deferred 释放+pending 删 ctx+active 留待 CQE destroying 静默收尾,无 ABORT 不 close)/幂等。
 - GetGenCheckStats(1): 六字段快照一致性。
-**已发现并修复 1 处真实生产缺陷(SweepExpiredCtxs active_io 残留,见 ③),但按用户指示"问题、修复代码和对应 UT 暂不上库,后续分开提交"——修复与 §5.2 ctx sweep 3 用例已从本次提交撤下,本地保留待后续单独提交**。
+**已发现并修复 1 处真实生产缺陷(SweepExpiredCtxs active_io 残留,见 ③),修复与 §5.2 ctx sweep 3 用例见 ④。**
 
-**② 覆盖率增量**(2026-08-29 全局重跑,gcov 直读): `ubsocket_bigdata.cpp` 行 79.4% → **88.14%**(1484 行),分支 executed 67.6% → **76.6%**,taken-once 43.5% → **50.21%**;`ubsocket_bigdata_order.h` 保持 100%。**门禁双达标(行≥80%/分支≥50%)**。全仓快照与模块/逐文件数字入 `UBSOCKET-COVERAGE-ANALYSIS.ch.md`(2026-08-29 刷新: 全仓行 81.8%/函数 87.8%/分支 57.1%,60 target / 2213 case,60/60 通过;bigdata 行 88.1%/96.6%/53.4%)。剩余未覆盖: 防御性/不可达(§9.2 豁免登记)+ 批 2 遗留未修缺陷路径(get_remote_fields 失败泄漏)+ 待修复后单独提交的 §5.2 ctx sweep 3 用例(修复上库后预计可达 89%/51%+)。
+**② 覆盖率增量**(2026-08-29 全局重跑,gcov 直读): `ubsocket_bigdata.cpp` 行 79.4% → **88.14%**(1484 行),分支 executed 67.6% → **76.6%**,taken-once 43.5% → **50.21%**;`ubsocket_bigdata_order.h` 保持 100%。**门禁双达标(行≥80%/分支≥50%)**。全仓快照与模块/逐文件数字入 `UBSOCKET-COVERAGE-ANALYSIS.ch.md`(2026-08-29 刷新: 全仓行 81.8%/函数 87.8%/分支 57.1%,60 target / 2213 case,60/60 通过;bigdata 行 88.1%/96.6%/53.4%)。剩余未覆盖: 防御性/不可达(§9.2 豁免登记)。修复后实测(2026-08-31,issue 01/02 提交 `ad8c3639`/`24c83402`): 行 89.3% / 函数 96.6% / 分支 54.7%,双达标无回退(`UBSOCKET-COVERAGE-ANALYSIS.ch.md` 快照仍为 2026-08-29,待下次全仓刷新同步)。
 
 **③ 已验证 mock 模式结论与遗留缺陷**:
 - **确定性两阶段 sweep 时序**: `UBS_BIG_PIN_TIMEOUT_MARGIN_MS=0` + `SetLocalRpcTimeoutMs(1)` → deadline=now+1ms,`SleepPastDeadline`(5ms)即过期;timeout=100ms 不 sleep 即未过期;`UBS_GRACE_MS=0` → stage-2 下次 sweep 触发,1000 → 跳过。**默认 margin=1000ms 会吞掉 1ms deadline,用例必须显式清零**(否则"静默失效")。
 - **`SweepExpiredForSocket` 双 gate**: `sock==nullptr`/无 state 直接 return;`!UBS_READ_GEN_CHECK_ENABLED` → 连 sweep 都不进(快路径跳过基于两个 deadline 计数器全零)。
 - **offer_rx_buf 生命周期陷阱(测试侧,已修复)**: DoReadOffer 保留 `offer_rx_buf=&tbuf.qbuf` 直到 ctx 收尾;helper 局部 TestBuf 在 helper 返回后被覆盖 → FreeQbufChain 读 qbuf_next 崩(实测间歇 SEGFAULT,整组崩溃堆栈地址 `0x2a6675625f716d75`="umq_buf*")。§5 的 offer 载体改为 **fixture 成员 `offerTbuf_`**。
-- **新发现真实代码缺陷(已开发修复,暂缓上库)**: `SweepExpiredCtxs` pending 超时分支删除 ctx 后未从 `active_io` 移除——paused ctx 在 enqueue 前也被插入 active_io(DoReadOffer 1613 行),缺失 erase 导致同一次 sweep 重复计数 `rx_ctx_timeout`(delta=2 而非 1)+ ctx delete 后 stale 指针 UAF(后续 sweep/CleanupSocketState 解引用已 free ctx)。修复: `state->active_io.erase(ctx)`(与 CleanupSocketState 2933 行既有模式一致),本地验证 150/150。**按用户指示暂不上库,后续分开提交**(对应 §5.2 3 用例同撤)。
+- **新发现真实代码缺陷(已开发修复)**: `SweepExpiredCtxs` pending 超时分支删除 ctx 后未从 `active_io` 移除——paused ctx 在 enqueue 前也被插入 active_io(DoReadOffer 1613 行),缺失 erase 导致同一次 sweep 重复计数 `rx_ctx_timeout`(delta=2 而非 1)+ ctx delete 后 stale 指针 UAF(后续 sweep/CleanupSocketState 解引用已 free ctx)。修复: `state->active_io.erase(ctx)`(与 CleanupSocketState 2933 行既有模式一致),本地验证 150/150。对应 §5.2 3 用例见 ④。
 - 全局计数断言: `GetGenCheckStats()` before/after delta(6 字段: pin_timeout/gen_mismatch/gen_fallback/rx_ctx_timeout/offer_total/pin_alive_max_ms)。
 
 **④ 遗留事项/新陷阱**:
-- 批 2 遗留缺陷(get_remote_fields 泄漏)仍**未修**——不在批 3 范围,维持"已如实断言"状态,建议后续修复批处理。
-- 批 3 缺陷(SweepExpiredCtxs active_io 残留)修复 + §5.2 3 用例**待单独提交**(见 ①/③);issue 已登记 `.scratch/ubsocket-bigdata/issues/02`(resolved,待上库)。
+- 批 2 遗留缺陷(get_remote_fields 泄漏)**已修复**(2026-08-31,commit `ad8c3639`,见批 2 小结 ④)。
+- 批 3 缺陷(SweepExpiredCtxs active_io 残留)修复 + §5.2 3 用例已提交(issue `.scratch/ubsocket-bigdata/issues/02`,resolved)。
 - 新陷阱已回流 `ut-gen/modules/core.md` #16-19: margin 默认 1000ms 掩盖 1ms deadline;SweepExpiredForSocket 的 feature-gate;offer_rx_buf TestBuf 栈悬垂;SweepExpiredCtxs active_io.erase 缺陷。边界清单已登记(deferred_ctrl 128/pending_reads 64/两阶段 timing/mempool 四态等)。
 - 豁免登记(core.md 边界清单): destroying 并发守卫、ctx alloc 失败、GetOrCreateBigdataState 失败、BigdataOrderDebugEnabled env-on、StatsDumpThread。
 - 批 3 全量 ctest 55/55 全绿(含修复后多次复跑);单 target 147/147(含修复时 150/150);单用例均 ≤100ms。**bigdata 认领已流转 done**。
