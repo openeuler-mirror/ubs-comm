@@ -584,16 +584,35 @@ int AsyncEventPoll::EpollWait(struct epoll_event *events, int maxevents, int tim
         return -1;
     }
 
-    auto exist_count = readable_sockets_event_queue_.Size();
-    if (UNLIKELY(exist_count > 0)) {
+    /* issue#43：数据面注入队列不得无限期抢占内核 epoll 集合。
+     * readable_sockets_event_queue_ 由 RX 侧（share-JFR runner 等）持续灌入；
+     * 原实现只要它非空就直接返回，**永不执行下面的 epoll_wait**——而监听 fd
+     * 正在那个内核集合里。于是"边发包边建链"时 accept 事件永远得不到处理，
+     * 内核全连接队列涨满后握手 ACK 被丢弃，客户端表现为建链失败
+     * （现网实测：ListenOverflows 43 万/72 万次，用户态零日志）。
+     * 护栏：连续 kMaxRingDrainStreak 次从注入队列取事件后，强制让位一次
+     * 内核 epoll，使监听/裸 fd 获得确定的服务机会。 */
+    const bool ring_pending = (readable_sockets_event_queue_.Size() > 0);
+    if (ring_pending && ring_drain_streak_ < kMaxRingDrainStreak) {
         auto count = readable_sockets_event_queue_.MultiPop(events, maxevents);
         if (count > 0) {
+            ++ring_drain_streak_;
             return (int)count;
         }
     }
+    ring_drain_streak_ = 0;
 
     int ret = 0;
-    if (UNLIKELY(maxevents == 0 || (ret = epoll_wait(epoll_fd_, events, maxevents, timeout)) <= 0)) {
+    /* 注入队列尚有存货时不得阻塞：让位只做一次非阻塞轮询，数据面时延不受影响 */
+    const int wait_timeout = ring_pending ? 0 : timeout;
+    if (UNLIKELY(maxevents == 0 || (ret = epoll_wait(epoll_fd_, events, maxevents, wait_timeout)) <= 0)) {
+        /* 让位轮询无内核事件：回到注入队列，避免本次调用空转 */
+        if (ring_pending) {
+            auto count = readable_sockets_event_queue_.MultiPop(events, maxevents);
+            if (count > 0) {
+                return (int)count;
+            }
+        }
         return ret;
     }
 
