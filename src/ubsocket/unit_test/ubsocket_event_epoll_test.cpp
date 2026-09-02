@@ -219,6 +219,55 @@ TEST_F(AsyncEventPollTest, AddReadableEvent_Success)
     EXPECT_EQ(poll_->AddReadableEvent(EPOLLIN, data), 0);
 }
 
+/* issue#43 回归：注入队列（数据面）持续非空时，内核 epoll 集合（监听 fd 所在）
+ * 必须仍能被服务。修复前 EpollWait 只要注入队列非空就直接返回、永不执行
+ * epoll_wait，accept 事件被无限期饿死 ⇒ 内核全连接队列溢出、建链失败。
+ * 本用例：内核侧挂一个恒可读的裸 fd，注入队列灌满；断言在有限次调用内
+ * 一定能拿到裸 fd 事件。修复前该断言永远失败（循环耗尽）。 */
+TEST_F(AsyncEventPollTest, EpollWait_RingQueueDoesNotStarveKernelEpoll)
+{
+    poll_ = std::make_unique<AsyncEventPoll>(epoll_fd_);
+
+    constexpr uint64_t kKernelMagic = 0xBEEF43;
+    constexpr uint64_t kRingMagic = 0x1111;
+
+    int raw_fd = eventfd(1, EFD_NONBLOCK); /* 初值 1：恒为可读 */
+    ASSERT_GE(raw_fd, 0);
+
+    struct epoll_event raw_evt = {};
+    raw_evt.events = EPOLLIN;
+    raw_evt.data.u64 = kKernelMagic;
+    EpollEvent raw_event_data{EPOLL_EVENT_RAW_SOCKET, raw_fd, raw_evt};
+
+    struct epoll_event reg_evt = {};
+    reg_evt.events = EPOLLIN;
+    reg_evt.data.ptr = &raw_event_data;
+    ASSERT_EQ(::epoll_ctl(epoll_fd_, EPOLL_CTL_ADD, raw_fd, &reg_evt), 0);
+
+    /* 注入队列灌到远多于让位阈值，模拟数据面持续有包 */
+    for (int i = 0; i < 64; ++i) {
+        epoll_data_t data;
+        data.u64 = kRingMagic;
+        ASSERT_EQ(poll_->AddReadableEvent(EPOLLIN, data), 0);
+    }
+
+    bool kernel_event_served = false;
+    struct epoll_event out[4] = {};
+    /* 上限给足：只要护栏存在，让位必然发生在阈值+1 次之内 */
+    for (int call = 0; call < 32 && !kernel_event_served; ++call) {
+        int n = poll_->EpollWait(out, 1, 0);
+        for (int i = 0; i < n; ++i) {
+            if (out[i].data.u64 == kKernelMagic) {
+                kernel_event_served = true;
+            }
+        }
+    }
+    EXPECT_TRUE(kernel_event_served) << "kernel epoll starved by the injected readable queue (issue#43)";
+
+    ::epoll_ctl(epoll_fd_, EPOLL_CTL_DEL, raw_fd, nullptr);
+    ::close(raw_fd);
+}
+
 TEST_F(AsyncEventPollTest, EpollCtl_InvalidOp_ReturnsError)
 {
     poll_ = std::make_unique<AsyncEventPoll>(epoll_fd_);

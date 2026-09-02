@@ -592,6 +592,12 @@ private:
     EpollEvent *removed_head_ = nullptr; // 待删除的event data列表，用wait唤醒时统一释放
     MPSCRingQueue<struct epoll_event> readable_sockets_event_queue_{MAX_READABLE_FD_COUNT};
 
+    /* issue#43 饿死护栏：连续从注入队列取事件的次数。达到 kMaxRingDrainStreak
+     * 时强制让位一次内核 epoll，保证监听 fd（accept）不被数据面无限期抢占。
+     * 仅由 EpollWait 的单一消费者线程读写（队列为 MPSC，消费侧单线程）。 */
+    static constexpr uint32_t kMaxRingDrainStreak = 8;
+    uint32_t ring_drain_streak_ = 0;
+
     // For async accept wakeup
     EpollEvent *ready_event_ = nullptr;
     std::function<int(struct epoll_event *, int, std::unordered_map<int, EpollEvent *> &)> wakeup_callback_;
