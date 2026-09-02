@@ -55,6 +55,19 @@ namespace golden {
 
 using namespace ock::ubs;
 
+/* Close a socket fd through the matching protocol lifecycle.  Epoll fds must
+ * remain on the native close path. */
+static void CloseSocketByProtocol(int fd, bool isUbProtocol)
+{
+    const int savedErrno = errno;
+    if (isUbProtocol) {
+        (void)ubsocket_close(fd);
+    } else {
+        (void)::close(fd);
+    }
+    errno = savedErrno;
+}
+
 /* Locate the Block header that owns a UB page data pointer.  AllocUbBuf places
  * the Block at the page floor, so the floor of any data pointer is the Block. */
 static void *PtrFloorToBoundary(void *ptr)
@@ -495,9 +508,9 @@ void SubCommandUbNativeData::UbNativeDataClient::Cleanup()
     }
     if (fd_ >= 0) {
         if (cmd_.IsUbProtocol()) {
-            ::shutdown(fd_, SHUT_RDWR);
+            ubsocket_shutdown(fd_, SHUT_RDWR);
         }
-        close(fd_);
+        CloseSocketByProtocol(fd_, cmd_.IsUbProtocol());
         fd_ = -1;
     }
 }
@@ -1043,11 +1056,11 @@ void SubCommandUbNativeData::UbNativeDataServer::Cleanup()
         golden::UbNativeClientState &state = pair.second;
         if (cmd_.IsUbProtocol()) {
             ubsocket_epoll_ctl(epollFd_, EPOLL_CTL_DEL, fd, nullptr);
-            ::shutdown(fd, SHUT_RDWR);
+            ubsocket_shutdown(fd, SHUT_RDWR);
         } else {
             ::epoll_ctl(epollFd_, EPOLL_CTL_DEL, fd, nullptr);
         }
-        close(fd);
+        CloseSocketByProtocol(fd, cmd_.IsUbProtocol());
         if (state.recvBuf) {
             free(state.recvBuf);
         }
@@ -1062,7 +1075,7 @@ void SubCommandUbNativeData::UbNativeDataServer::Cleanup()
         epollFd_ = -1;
     }
     if (listenFd_ >= 0) {
-        close(listenFd_);
+        CloseSocketByProtocol(listenFd_, cmd_.IsUbProtocol());
         listenFd_ = -1;
     }
 }
@@ -1145,7 +1158,7 @@ int SubCommandUbNativeData::UbNativeDataServer::AcceptClient()
 
     if (SetNonBlocking(fd) < 0) {
         std::cout << "Error: set non-blocking failed, errno: " << errno << std::endl;
-        close(fd);
+        CloseSocketByProtocol(fd, cmd_.IsUbProtocol());
         return -errno;
     }
 
@@ -1160,7 +1173,7 @@ int SubCommandUbNativeData::UbNativeDataServer::AcceptClient()
         if (sendBuf) {
             free(sendBuf);
         }
-        close(fd);
+        CloseSocketByProtocol(fd, cmd_.IsUbProtocol());
         return -1;
     }
 
@@ -1175,7 +1188,7 @@ int SubCommandUbNativeData::UbNativeDataServer::AcceptClient()
         std::cout << "Error: epoll_ctl add client failed, errno: " << errno << std::endl;
         free(recvBuf);
         free(sendBuf);
-        close(fd);
+        CloseSocketByProtocol(fd, cmd_.IsUbProtocol());
         clients_.erase(fd);
         return -errno;
     }
@@ -1447,12 +1460,12 @@ void SubCommandUbNativeData::UbNativeDataServer::ResetClientState(int fd, uint64
         // Shut down the UB connection gracefully before closing.  This allows the
         // UMQ layer to flush in-flight TX completions and DecRef the associated
         // Blocks, returning UB pages to the memory pool.
-        ::shutdown(fd, SHUT_RDWR);
+        ubsocket_shutdown(fd, SHUT_RDWR);
         usleep(100000);  // 100 ms — give EpollRunner time to drain TX CQEs
     } else {
         ::epoll_ctl(epollFd_, EPOLL_CTL_DEL, fd, nullptr);
     }
-    close(fd);
+    CloseSocketByProtocol(fd, cmd_.IsUbProtocol());
 
     if (state.recvBuf) {
         free(state.recvBuf);
