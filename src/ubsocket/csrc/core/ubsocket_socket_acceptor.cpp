@@ -208,6 +208,27 @@ void Acceptor::HandleAcceptError(const SocketPtr &sock, int fd)
      * a. fd为非阻塞，则返回-1，errno为EAGAIN/EWOULDBLOCK，保持原错误码直接返回上层
      * b. fd为阻塞，则等待直到有连接完成或者触发异常，比如被信号中断，返回-1，errno为EINTR，保持原错误码直接返回上层
      */
+    if ((errno == EMFILE) || (errno == ENFILE)) {
+        /* fd 耗尽是持久性硬错误：只要没有 fd 释放，连接压力越大 accept 失败越频繁，
+         * 不作抑制会在高负载下持续刷屏。固定时间窗内仅打印一次，并附带被抑制的错误次数。
+         * 免锁：竞态下后者只需累加计数即可，不阻塞 accept 路径。 */
+        constexpr uint64_t kRatelimitNs = 1000000000ULL; // 1s
+        static std::atomic<uint64_t> lastLogNs(0);
+        static std::atomic<uint64_t> suppressed{0};
+        const uint64_t nowNs = Func::CurrentTimeNs();
+        uint64_t prev = lastLogNs.load(std::memory_order_relaxed);
+        if ((nowNs - prev) >= kRatelimitNs) { // monotonic 时钟，无回绕
+            if (lastLogNs.compare_exchange_strong(prev, nowNs, std::memory_order_relaxed)) {
+                const uint64_t dropped = suppressed.exchange(0, std::memory_order_relaxed);
+                UBS_VLOG_ERR("accept() failed: fd exhausted (ret:%d, errno:%d, errmsg:%s), %llu errors suppressed "
+                             "in window, Peer IP:%s, fd:%d\n", fd, errno, Func::Error2Str(errno),
+                             (unsigned long long)dropped, GetPeerIp().c_str(), sock->raw_socket_);
+                return;
+            }
+        }
+        suppressed.fetch_add(1, std::memory_order_relaxed);
+        return;
+    }
     if ((errno != EAGAIN) && (errno != EWOULDBLOCK)) {
         UBS_VLOG_ERR("accept() failed, Peer IP:%s, fd: %d, ret: %d, errno: %d, errmsg: %s\n", GetPeerIp().c_str(),
                      sock->raw_socket_, fd, errno, Func::Error2Str(errno));
