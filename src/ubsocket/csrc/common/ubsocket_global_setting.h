@@ -95,7 +95,7 @@ public:
     static std::mutex MUTEX;
     static uint32_t UBS_ALLOWED_PROTOCOL;              /* allowed protocol, from API */
     static bool UBS_NATIVE_TCP_MODE;                   /* native tcp mode, pass all logic of this library, from API */
-    static bool UBS_TRACE_ENABLED;                     /* if enable tracing, from env */
+    static bool UBS_MONITOR_ENABLE;                    /* if enable statistics/monitor, from env */
     static bool UBS_SPLIT_TRACE_ENABLED;               /* if enable split trace, from env */
     static uint32_t UBS_SPLIT_TRACE_SAMPLE_RATE;       /* split trace sample rate (1/N), from env */
     static uint32_t UBS_SPLIT_TRACE_DRAIN_INTERVAL_MS; /* split trace drain interval in ms, from env */
@@ -174,14 +174,6 @@ public:
     static uint32_t UBS_PROBE_MS;
     static uint32_t UBS_PROBE_BATCH;
 
-    /* 统计总开关（默认开启, UBS_STAT_ENABLE=off 可关闭, 关闭后 per-socket 计数器不分配内存） */
-    static bool UBS_STAT_ENABLE;
-
-    /* StatExporter: 后台自动导出配置 */
-    static std::string UBS_STAT_EXPORT_PATH;     /* 导出目录路径, 默认 /tmp/ubsocket/statistics */
-    static uint32_t UBS_STAT_EXPORT_INTERVAL;    /* 导出周期 (秒), 默认 10, 范围 1~3600 */
-    static uint32_t UBS_STAT_EXPORT_COPIES;      /* 保留副本数, 默认 3, 范围 1~10 */
-
     /* TX-STAT: 发送侧流控统计探测（默认开启） */
     static bool UBS_TX_STAT_ENABLE;
     static uint32_t UBS_TX_STAT_INTERVAL_MS;   /* 采样/落盘间隔，下限 1s */
@@ -194,11 +186,11 @@ public:
     static u_external_poller_ops_t *UBS_POLLER_OPS;
 
     /* trace statistic related */
-    static uint64_t UBS_TRACE_TIME;
-    static std::string UBS_TRACE_FILE_PATH;
+    static uint64_t UBS_MONITOR_INTERVAL;
+    static std::string UBS_MONITOR_FILE_PATH;
     /* KPI 落盘磁盘总占用上限（MB），默认 40，范围 [10,600]，由 UBSOCKET_MONITOR_FILE_SIZE 配置；
        单文件轮转大小由该上限按固定文件数推导 */
-    static uint64_t UBS_TRACE_DISK_LIMIT_MB;
+    static uint64_t UBS_MONITOR_FILE_SIZE_MB;
 
     // 通信链路选择，不直接由外部环境变量控制
     static LinkSelectionPolicy LINK_SELECTION_POLICY;

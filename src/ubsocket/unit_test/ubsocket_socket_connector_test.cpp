@@ -150,7 +150,7 @@ protected:
         LockRegistry::RegisterDefaultOps();
         ArraySet<Socket>::GetInstance().Init();
         GlobalSetting::UBS_ENABLE_SHARE_JFR = false;
-        GlobalSetting::UBS_TRACE_ENABLED = false;
+        GlobalSetting::UBS_MONITOR_ENABLE = false;
 
         /* LibcApi 指针默认安装安全 fake, 防止未设置即调用的 segfault */
         LibcApi::fcntl_ptr = MockFcntlBlocking;
@@ -161,7 +161,7 @@ protected:
         GlobalMockObject::verify();
         SetLibcApiPtrsToNull();
         ArraySet<Socket>::GetInstance().ReleaseAll();
-        GlobalSetting::UBS_TRACE_ENABLED = false;
+        GlobalSetting::UBS_MONITOR_ENABLE = false;
         errno = 0;
     }
 
@@ -362,10 +362,10 @@ TEST_F(ConnectorConnectTest, Connect_Success_NonBlocking_SkipsSetBlocking)
     GlobalMockObject::verify();
 }
 
-/* 成功路径 + UBS_TRACE_ENABLED + SocketBase: 全局统计 +1 */
+/* 成功路径 + UBS_MONITOR_ENABLE + SocketBase: 全局统计 +1 */
 TEST_F(ConnectorConnectTest, Connect_Success_TraceEnabled_SocketBase_UpdateTraceStats)
 {
-    GlobalSetting::UBS_TRACE_ENABLED = true;
+    GlobalSetting::UBS_MONITOR_ENABLE = true;
     SocketPtr sock = MakeSocketBase();
     ock::ubs::umq::UmqConnectorOps *ops = new (std::nothrow) ock::ubs::umq::UmqConnectorOps(TEST_FD);
     MOCKER_CPP_VIRTUAL(ops, &ock::ubs::umq::UmqConnectorOps::PrepareConnect)
@@ -397,7 +397,7 @@ TEST_F(ConnectorConnectTest, Connect_Success_TraceEnabled_SocketBase_UpdateTrace
 /* ~Connector 为空实现(统计递减已收敛到 SocketBase 析构), 用例仅验证销毁路径无异常 */
 TEST_F(ConnectorConnectTest, Destructor_TraceEnabled_SubCounts)
 {
-    GlobalSetting::UBS_TRACE_ENABLED = true;
+    GlobalSetting::UBS_MONITOR_ENABLE = true;
     SocketPtr sock = MakeSocketBase();
     {
         Connector connector(sock, new (std::nothrow) ock::ubs::umq::UmqConnectorOps(TEST_FD));

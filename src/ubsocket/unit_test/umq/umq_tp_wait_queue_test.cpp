@@ -68,7 +68,7 @@ protected:
         g_fcHandle = 0;
         LockRegistry::RegisterDefaultOps();
         ArraySet<Socket>::GetInstance().Init();
-        GlobalSetting::UBS_TRACE_ENABLED = false;
+        GlobalSetting::UBS_MONITOR_ENABLE = false;
         GlobalSetting::UBS_ENABLE_SHARE_JFR = false;
         UmqSetting::UMQ_TP_POOL_SIZE = TEST_TP_POOL_SIZE;
         /* 必须在首次访问 Instance() 之前设置(GetCapacity 在构造函数内读取,单例 capacity_ 固化) */

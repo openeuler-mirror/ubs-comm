@@ -132,7 +132,7 @@ protected:
     void SetUp() override
     {
         LockRegistry::RegisterDefaultOps();
-        GlobalSetting::UBS_TRACE_ENABLED = false;
+        GlobalSetting::UBS_MONITOR_ENABLE = false;
         savedWritev_ = LibcApi::writev_ptr;
         savedShutdown_ = LibcApi::shutdown_ptr;
         ubsocket_prof_option_t opt{};
@@ -316,21 +316,21 @@ TEST_F(DataTxTest, WriteV_BatchLoop_PostSendSuccess)
 
 TEST_F(DataTxTest, GetTxStatCounters_ReturnsCounters)
 {
-    bool savedStat = GlobalSetting::UBS_STAT_ENABLE;
-    GlobalSetting::UBS_STAT_ENABLE = false;
+    bool savedStat = GlobalSetting::UBS_MONITOR_ENABLE;
+    GlobalSetting::UBS_MONITOR_ENABLE = false;
     MockDataTxOps txOps;
     EXPECT_EQ(txOps.GetTxStatCounters(), nullptr);
-    GlobalSetting::UBS_STAT_ENABLE = savedStat;
+    GlobalSetting::UBS_MONITOR_ENABLE = savedStat;
 }
 
 TEST_F(DataTxTest, GetTxStatCounters_WithStatEnabled)
 {
-    bool savedStat = GlobalSetting::UBS_STAT_ENABLE;
-    GlobalSetting::UBS_STAT_ENABLE = true;
+    bool savedStat = GlobalSetting::UBS_MONITOR_ENABLE;
+    GlobalSetting::UBS_MONITOR_ENABLE = true;
     MockDataTxOps txOps;
     auto *counters = txOps.GetTxStatCounters();
     EXPECT_NE(counters, nullptr);
-    GlobalSetting::UBS_STAT_ENABLE = savedStat;
+    GlobalSetting::UBS_MONITOR_ENABLE = savedStat;
 }
 
 // ==================== GetTxOps ====================

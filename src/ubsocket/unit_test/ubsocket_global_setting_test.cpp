@@ -109,9 +109,7 @@ static const EnvInt64 G_INT64_ENVS[] = {
     {"UBSOCKET_TX_STAT_HEARTBEAT_SEC", 60, 99999},
     {"UBS_BIG_PIN_TIMEOUT_MARGIN_MS", 500, 0},
     {"UBS_GRACE_MS", 50, 0},
-    {"UBSOCKET_BIG_CTRL_RESERVED_SLOTS", 1, 65}, /* valid=1: TX_DEPTH=4 时 1 < 4/2 不触发钳制 */
-    {"UBS_STAT_EXPORT_INTERVAL", 30, 0},
-    {"UBS_STAT_EXPORT_COPIES", 2, 0},
+    {"UBSOCKET_BIG_CTRL_RESERVED_SLOTS", 1, 65},
     {"UBSOCKET_RX_BATCH_PRINT_THRESHOLD", 128, 999},
     {"UBSOCKET_RNR_FATAL_TIMEOUT_MS", 30000, 999999},
 };
@@ -144,7 +142,6 @@ static const EnvStrEnum G_STR_ENUM_ENVS[] = {
     {"UBSOCKET_TX_POLLER_ACTIVE_YIELD", "false", "xyz", false},
     {"UBSOCKET_TX_STAT_ENABLE", "true", "xyz", false},
     {"UBS_READ_GEN_CHECK_ENABLED", "true", "xyz", false},
-    {"UBS_STAT_ENABLE", "on", "bad", true},
     {"UBSOCKET_RNR_BACKPRESSURE_ENABLED", "false", "xyz", false},
 };
 
@@ -152,7 +149,6 @@ static const char *G_STR_NOTEMPTY_ENVS[] = {
     "UBSOCKET_PROF_DUMP_FILE_PATH",
     "UBSOCKET_MONITOR_FILE_PATH",
     "UBSOCKET_TX_STAT_FILE",
-    "UBS_STAT_EXPORT_PATH",
 };
 
 static void UnsetAllEnvs()
@@ -529,7 +525,6 @@ TEST_F(GlobalSettingTest, LoadEnv_AllEnvsValid)
     setenv("UBSOCKET_PROF_DUMP_FILE_PATH", "/tmp/prof", 1);
     setenv("UBSOCKET_MONITOR_FILE_PATH", "/tmp/mon", 1);
     setenv("UBSOCKET_TX_STAT_FILE", "/tmp/tx_stat", 1);
-    setenv("UBS_STAT_EXPORT_PATH", "/tmp/stat", 1);
 
     EXPECT_EQ(CallLoadEnv(), UBS_OK);
 
@@ -537,7 +532,7 @@ TEST_F(GlobalSettingTest, LoadEnv_AllEnvsValid)
     EXPECT_EQ(GlobalSetting::UBS_TX_DEPTH, 4u);
     EXPECT_EQ(GlobalSetting::UBS_CONNECTOR_ASYNC_THREAD_COUNT, 2);
     EXPECT_EQ(GlobalSetting::UBS_EPOLL_ASYNC_THREAD_COUNT, 1);
-    EXPECT_TRUE(GlobalSetting::UBS_TRACE_ENABLED);
+    EXPECT_TRUE(GlobalSetting::UBS_MONITOR_ENABLE);
     EXPECT_FALSE(GlobalSetting::UBS_SPLIT_TRACE_ENABLED);
     EXPECT_TRUE(GlobalSetting::UBS_ENABLE_SHARE_JFR);
     EXPECT_FALSE(GlobalSetting::UBS_SHARE_JFR_LOOP_POLL_ENABLED);
@@ -556,12 +551,11 @@ TEST_F(GlobalSettingTest, LoadEnv_AllEnvsValid)
     EXPECT_FALSE(GlobalSetting::UBS_TX_POLLER_ACTIVE_YIELD);
     EXPECT_TRUE(GlobalSetting::UBS_TX_STAT_ENABLE);
     EXPECT_TRUE(GlobalSetting::UBS_READ_GEN_CHECK_ENABLED);
-    EXPECT_TRUE(GlobalSetting::UBS_STAT_ENABLE);
+    EXPECT_TRUE(GlobalSetting::UBS_MONITOR_ENABLE);
     EXPECT_FALSE(GlobalSetting::UBS_RNR_BACKPRESSURE_ENABLED);
     EXPECT_EQ(GlobalSetting::UBS_PROF_DUMP_PATH, "/tmp/prof");
-    EXPECT_EQ(GlobalSetting::UBS_TRACE_FILE_PATH, "/tmp/mon");
+    EXPECT_EQ(GlobalSetting::UBS_MONITOR_FILE_PATH, "/tmp/mon");
     EXPECT_EQ(GlobalSetting::UBS_TX_STAT_FILE, "/tmp/tx_stat");
-    EXPECT_EQ(GlobalSetting::UBS_STAT_EXPORT_PATH, "/tmp/stat");
     EXPECT_EQ(GlobalSetting::UBS_BIG_CTRL_RESERVED_SLOTS, 1u); /* 1 < TX_DEPTH(4)/2, 不被钳制 */
 }
 
@@ -571,7 +565,6 @@ TEST_F(GlobalSettingTest, LoadEnv_BigCtrlReservedSlots_TooLargeForTxDepth_Disabl
     setenv("UBSOCKET_MONITOR_ENABLE", "true", 1);
     setenv("UBSOCKET_BACKUP_LINK_ENABLE", "true", 1);
     setenv("UBSOCKET_READV_UNLIMITED", "true", 1);
-    setenv("UBS_STAT_ENABLE", "on", 1);
     setenv("UBSOCKET_TX_DEPTH", "8", 1);
     setenv("UBSOCKET_BIG_CTRL_RESERVED_SLOTS", "4", 1); /* 4 >= 8/2 → 关闭 */
 
@@ -592,7 +585,7 @@ TEST_F(GlobalSettingTest, LoadEnv_Int64EnvsNonNumeric_AllFail)
     setenv("UBSOCKET_MONITOR_ENABLE", "true", 1);
     setenv("UBSOCKET_BACKUP_LINK_ENABLE", "true", 1);
     setenv("UBSOCKET_READV_UNLIMITED", "true", 1);
-    setenv("UBS_STAT_ENABLE", "on", 1);
+    setenv("UBSOCKET_MONITOR_ENABLE", "true", 1);
 
     EXPECT_EQ(CallLoadEnv(), UBS_OK);
 }
@@ -607,7 +600,7 @@ TEST_F(GlobalSettingTest, LoadEnv_Int64EnvsOverflow_AllFail)
     setenv("UBSOCKET_MONITOR_ENABLE", "true", 1);
     setenv("UBSOCKET_BACKUP_LINK_ENABLE", "true", 1);
     setenv("UBSOCKET_READV_UNLIMITED", "true", 1);
-    setenv("UBS_STAT_ENABLE", "on", 1);
+    setenv("UBSOCKET_MONITOR_ENABLE", "true", 1);
 
     EXPECT_EQ(CallLoadEnv(), UBS_OK);
 }
@@ -622,7 +615,7 @@ TEST_F(GlobalSettingTest, LoadEnv_Int64EnvsOutOfRange_AllFail)
     setenv("UBSOCKET_MONITOR_ENABLE", "true", 1);
     setenv("UBSOCKET_BACKUP_LINK_ENABLE", "true", 1);
     setenv("UBSOCKET_READV_UNLIMITED", "true", 1);
-    setenv("UBS_STAT_ENABLE", "on", 1);
+    setenv("UBSOCKET_MONITOR_ENABLE", "true", 1);
 
     EXPECT_EQ(CallLoadEnv(), UBS_OK);
 }
@@ -648,7 +641,7 @@ TEST_F(GlobalSettingTest, LoadEnv_StrNotEmptyEnvsTooLong_AllFail)
     setenv("UBSOCKET_MONITOR_ENABLE", "true", 1);
     setenv("UBSOCKET_BACKUP_LINK_ENABLE", "true", 1);
     setenv("UBSOCKET_READV_UNLIMITED", "true", 1);
-    setenv("UBS_STAT_ENABLE", "on", 1);
+    setenv("UBSOCKET_MONITOR_ENABLE", "true", 1);
 
     EXPECT_EQ(CallLoadEnv(), UBS_OK);
 }

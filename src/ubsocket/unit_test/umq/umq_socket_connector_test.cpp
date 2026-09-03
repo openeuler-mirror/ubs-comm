@@ -447,7 +447,7 @@ protected:
         GlobalSetting::UBS_ENABLE_SHARE_JFR = false;
         GlobalSetting::UBS_HAND_SHAKE_MODE = UBHandshakeMode::UB_SOCK_OPT;
         GlobalSetting::UBS_BACKUP_LINK_ENABLED = false;
-        GlobalSetting::UBS_TRACE_ENABLED = false;
+        GlobalSetting::UBS_MONITOR_ENABLE = false;
         UmqSetting::UMQ_IS_BONDING = false;
         UmqSetting::UMQ_UB_TRANS_MODE = RM_TP;
         UmqSetting::UMQ_LOCAL_EID = {};

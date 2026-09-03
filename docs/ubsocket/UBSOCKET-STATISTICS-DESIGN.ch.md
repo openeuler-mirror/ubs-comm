@@ -27,11 +27,11 @@ Node A (进程)                              Node B (进程)
 
 ### 统计开关
 
-三种统计功能默认**开启**, 在 socket 创建时分配 per-socket 计数器。通过环境变量 `UBS_STAT_ENABLE=off` 可关闭, 关闭后 per-socket 计数器为 `nullptr`, 热路径宏通过 `nullptr` 判断短路返回 (no-op)。CLI 命令在关闭时返回空结果。
+三种统计功能默认**开启**, 在 socket 创建时分配 per-socket 计数器。通过环境变量 `UBSOCKET_MONITOR_ENABLE=false` 可关闭, 关闭后 per-socket 计数器为 `nullptr`, 热路径宏通过 `nullptr` 判断短路返回 (no-op)。CLI 命令在关闭时返回空结果。
 
 | 配置项 | 说明 | 默认值 |
 |--------|------|--------|
-| `UBS_STAT_ENABLE` | 统计总开关, `on` 开启, `off` 关闭 | 开启 |
+| `UBSOCKET_MONITOR_ENABLE` | 统计总开关, `true` 开启, `false` 关闭 | 开启 |
 
 > 关闭后, 已分配的计数器不释放 (避免热路径加锁), 仅停止计数。再次开启后, 既有 socket 的计数器在下次 CLI 查询时按需补分配; 新建 socket 在构造时分配。
 
@@ -39,7 +39,14 @@ Node A (进程)                              Node B (进程)
 
 StatsMgr 提供进程级和链路级两个层面的流量计数。全局指标反映进程整体连接与收发概况, per-socket 指标反映每条链路的收发明细, 两端对比可定位丢包方向和链路质量问题。
 
-#### 1.1.1 全局指标
+#### 1.1.1 CLI 命令行展示
+
+```bash
+ubstat stat -p <pid>        # 单次查询
+ubstat stat -p <pid> -w     # 持续刷新 (每秒)
+```
+
+**全局指标** (输出在表格头部):
 
 | 指标 | 说明 |
 |------|------|
@@ -51,7 +58,7 @@ StatsMgr 提供进程级和链路级两个层面的流量计数。全局指标�
 | Pool Available Count | qbuf 池可用数 |
 | Pool In Use Count | qbuf 池在用数 |
 
-#### 1.1.2 per-socket 指标
+**per-socket 指标** (每行一条链路):
 
 | 指标 | 说明 |
 |------|------|
@@ -59,15 +66,11 @@ StatsMgr 提供进程级和链路级两个层面的流量计数。全局指标�
 | Send Packets | 该 socket 累计发包数 |
 | Recv Bytes | 该 socket 累计收字节数 (人类可读: B/K/M/G/T) |
 | Send Bytes | 该 socket 累计发字节数 (人类可读) |
+| Bigdata CtrlRcv | 该 socket 累计收到的 bigdata ctrl 报文数 (READ_OFFER + READ_DONE + READ_ABORT) |
+| Bigdata Read | 该 socket 基于 READ_OFFER 成功发起的 RDMA READ 次数 |
+| Bigdata CtrlSnd | 该 socket 累计发送的 bigdata ctrl 报文数 (READ_OFFER + READ_DONE + READ_ABORT) |
 
 > 此外, per-socket 输出中还附带 socket 标识信息 (fd、建链时间、对端 IP、本端/对端 EID), 这些不是统计指标, 仅用于标识和区分链路。
-
-#### 1.1.3 命令行展示
-
-```bash
-ubstat stat -p <pid>        # 单次查询
-ubstat stat -p <pid> -w     # 持续刷新 (每秒)
-```
 
 全局指标输出:
 
@@ -86,13 +89,13 @@ Pool In Use Count   : 224
 per-socket 指标输出 (每行一条链路, 前几列为标识信息, 后面为统计指标):
 
 ```
-SocketFd | Creation Time        | Remote Ip          | Local Eid                          | Remote Eid                         | Recv Packets | Send Packets | Recv Bytes | Send Bytes
-5        | 2026-08-19 10:00:00  | fe80::1234:5678    | 0000:0000:0000:0000:0000:0000:0001 | 0000:0000:0000:0000:0000:0000:0002 | 500000       | 500002       | 52.42M     | 52.42M
-8        | 2026-08-19 10:01:30  | fe80::abcd:ef01    | 0000:0000:0000:0000:0000:0000:0003 | 0000:0000:0000:0000:0000:0000:0004 | 0            | 0            | 0.00B      | 0.00B
-12       | 2026-08-19 10:02:00  | fe80::5678:9abc    | 0000:0000:0000:0000:0000:0000:0005 | 0000:0000:0000:0000:0000:0000:0006 | 1            | 1            | 1.02K      | 1.02K
+SocketFd | Creation Time        | Remote Ip          | Local Eid                          | Remote Eid                         | Recv Packets | Send Packets | Recv Bytes | Send Bytes | Error Packets | Lost Packets | Bigdata CtrlRcv | Bigdata Read | Bigdata CtrlSnd
+5        | 2026-08-19 10:00:00  | fe80::1234:5678    | 0000:0000:0000:0000:0000:0000:0001 | 0000:0000:0000:0000:0000:0000:0002 | 500000       | 500002       | 52.42M     | 52.42M     | 0             | 0            | 128             | 126          | 127
+8        | 2026-08-19 10:01:30  | fe80::abcd:ef01    | 0000:0000:0000:0000:0000:0000:0003 | 0000:0000:0000:0000:0000:0000:0004 | 0            | 0            | 0.00B      | 0.00B      | 0             | 0            | 0            | 0            | 0
+12       | 2026-08-19 10:02:00  | fe80::5678:9abc    | 0000:0000:0000:0000:0000:0000:0005 | 0000:0000:0000:0000:0000:0000:0006 | 1            | 1            | 1.02K      | 1.02K      | 0             | 0            | 0            | 0            | 0
 ```
 
-> 值为 0 的列显示为灰色; 收发包绿色, 字节数黄色。
+> 值为 0 的列显示为灰色; 收发包绿色, 字节数黄色, bigdata ctrlRcv/read/ctrlSnd 青色。
 
 ### 1.2 TxStatReporter — TX 方向流控定界统计
 
@@ -225,50 +228,108 @@ SocketFd | get_event_fail | poll_fail | refill_alloc_fail | refill_post_fail | q
 
 > 值为 0 的列显示为灰色; 错误桶非 0 时显示红色。
 
-### 1.4 后台自动导出
+### 1.4 后台自动导出功能
 
-三种统计 (StatsMgr / TxStatReporter / RxStatReporter) 均支持后台自动导出, 导出内容与 CLI 显示相同。默认启用导出, 导出到 `UBS_STAT_EXPORT_PATH` 指定目录; 将路径设为空可关闭导出。
+后台自动导出功能由 `PrintStatsMgr` 单线程驱动, 在 `ubsocket_init()` 时启动, 每个周期同时输出两类文件: KPI JSON (进程级流量指标) 和统计快照 (三种统计的完整 per-socket 明细)。
 
-#### 配置项
+#### 1.4.1 自动导出功能的开关控制
 
-| 配置项 | 说明 | 默认值 | 范围 |
-|--------|------|--------|------|
-| `UBS_STAT_EXPORT_PATH` | 导出目录路径, 留空则不导出 | `/tmp/ubsocket/statistics` | 合法目录路径 |
-| `UBS_STAT_EXPORT_INTERVAL` | 导出周期 (秒) | 10 | 1 ~ 3600 |
-| `UBS_STAT_EXPORT_COPIES` | 保留副本数, 超过后轮转删除最旧文件 | 3 | 1 ~ 10 |
+后台导出功能与 per-socket 统计共用同一个开关 `UBSOCKET_MONITOR_ENABLE`。开关关闭时, 后台线程不启动, KPI JSON 和统计快照均不落盘。
 
-#### 导出行为
+| 配置项 | 环境变量 | C++ 成员 | 默认值 | 说明 |
+|--------|---------|---------|--------|------|
+| 统计开关 | `UBSOCKET_MONITOR_ENABLE` | `UBS_MONITOR_ENABLE` | true | 是否启用后台导出及 per-socket 统计 |
+| 导出周期 | `UBSOCKET_MONITOR_INTERVAL` | `UBS_MONITOR_INTERVAL` | 10 (秒) | 后台线程每轮间隔 |
+| 导出路径 | `UBSOCKET_MONITOR_FILE_PATH` | `UBS_MONITOR_FILE_PATH` | `/tmp/ubsocket/log` | 导出文件目录 |
+| 磁盘总上限 | `UBSOCKET_MONITOR_FILE_SIZE` | `UBS_MONITOR_FILE_SIZE_MB` | 40 (MB) | 每类文件的总磁盘占用上限 |
 
-- **触发**: 后台线程按 `UBS_STAT_EXPORT_INTERVAL` 周期触发, 每次导出三类统计的完整快照
-- **文件**: 每次导出在 `UBS_STAT_EXPORT_PATH` 下生成 3 个文件:
-  - `<pid>_stat_<timestamp>.txt` — StatsMgr (全局指标 + per-socket 指标)
-  - `<pid>_txstat_<timestamp>.txt` — TxStatReporter (per-socket TX 错误桶)
-  - `<pid>_rxstat_<timestamp>.txt` — RxStatReporter (per-socket RX 错误桶)
-- **内容**: 与 CLI 输出格式一致 (文本表格, 含全局汇总行 + per-socket 行)
-- **轮转**: 目录内保留最近 `UBS_STAT_EXPORT_COPIES` 轮文件, 超出时删除最旧的一轮 (3 个文件为 1 轮)
-- **退出**: 进程退出时执行最后一次导出
+> 每类文件 (KPI JSON / 统计快照) 独立轮转, 各自最多 2 个文件 (1 活动 + 1 归档), 单文件阈值 = `UBSOCKET_MONITOR_FILE_SIZE / 2` (默认 20MB)。两类文件合计磁盘占用上限 = 2 × `UBSOCKET_MONITOR_FILE_SIZE` (默认 80MB)。
 
-#### 示例
+#### 1.4.2 KPI JSON 落盘
 
-```bash
-# 启用导出, 周期 30 秒, 保留 5 副本
-export UBS_STAT_EXPORT_PATH=/var/log/ubsocket_stats
-export UBS_STAT_EXPORT_INTERVAL=30
-export UBS_STAT_EXPORT_COPIES=5
+> **对外接口约束**: KPI JSON 的文件格式、字段名、字段顺序、JSON 结构以及默认导出路径 (`/tmp/ubsocket/log/ubsocket_kpi.json`) 是对外约定的稳定接口, 下游工具 (如监控采集、日志分析) 依赖此格式解析。**不得随意变动** — 如需新增字段, 只能追加到 `trafficRecords` 对象末尾, 不得修改或删除已有字段名、不得改变字段顺序、不得改变文件命名和默认路径。
+
+`UBSOCKET_MONITOR_ENABLE=true` (默认) 时, `PrintStatsMgr` 后台线程以 `UBSOCKET_MONITOR_INTERVAL` (默认 10 秒) 为周期, 将进程级流量指标以 JSON 格式自动落盘。
+
+每行一个完整 JSON 对象, 追加写入活动文件:
+
+```json
+{"timeStamp":"2026-08-19 10:30:00","pid":"12345","trafficRecords":{"totalConnections":100,"activeConnections":50,"reTxCount":3,"sendPackets":500000,"receivePackets":499998,"sendBytes":52420000,"receiveBytes":52399000,"errorPackets":0,"lostPackets":0}}
 ```
 
-导出目录内容:
+| 字段 | 类型 | 说明 |
+|------|------|------|
+| timeStamp | string | 落盘时刻 (`%Y-%m-%d %H:%M:%S` 格式) |
+| pid | string | 进程 PID |
+| totalConnections | uint32 | 进程累计连接数 (全局 atomic) |
+| activeConnections | uint32 | 主动发起连接数 (全局 atomic) |
+| reTxCount | uint32 | UMQ 底层重传计数 (后台线程从 UMQ tp perf 查询) |
+| sendPackets | uint64 | 进程累计发包数 (Σ per-socket Recorder 聚合) |
+| receivePackets | uint64 | 进程累计收包数 (Σ per-socket Recorder 聚合) |
+| sendBytes | uint64 | 进程累计发字节数 (Σ per-socket Recorder 聚合) |
+| receiveBytes | uint64 | 进程累计收字节数 (Σ per-socket Recorder 聚合) |
+| errorPackets | uint64 | 发送错误包数 (Σ per-socket Recorder 聚合) |
+| lostPackets | uint64 | 丢失包数 (Σ per-socket Recorder 聚合) |
+
+> 收发数据通过 `AggregatePerSocketStats` 遍历 `ArraySet<Socket>` 聚合 per-socket Recorder 获得 (非全局 atomic), 聚合在后台线程执行, 不影响热路径。详细实现见 §2.1.3。
+
+**文件命名与轮转** — 覆盖式轮转, 最多 2 个文件:
+
+- 活动文件: `ubsocket_kpi.json` (固定名, 追加写)
+- 归档文件: `ubsocket_kpi_<pid>.1.json` (轮转时 rename 生成, 只读 0440)
+- 单文件阈值: `UBSOCKET_MONITOR_FILE_SIZE / 2` (默认 20MB), 超过即 rename 归档
+- 磁盘总占用恒 ≤ `UBSOCKET_MONITOR_FILE_SIZE` (峰值 ≤ 2 × 单文件阈值)
+
+> 详细轮转逻辑见 §2.1.3。
+
+#### 1.4.3 三种统计落盘
+
+每个导出周期, 将三种统计 (StatsMgr / TxStatReporter / RxStatReporter) 的完整快照输出到**同一个文件**中。文件格式与 CLI 命令行输出一致 (纯文本表格, 无 ANSI 颜色码), 但每个周期的输出以时间戳分隔行开头 (格式 `==================== <timeStamp> ====================`, 便于在连续追加的文件中区分不同周期)。
+
+**文件命名与轮转** — 与 KPI JSON 相同的覆盖式轮转策略:
+
+- 活动文件: `ubsocket_stats.txt` (固定名, 追加写)
+- 归档文件: `ubsocket_stats_<pid>.1.txt` (轮转时 rename 生成, 只读 0440)
+- 单文件阈值: `UBSOCKET_MONITOR_FILE_SIZE / 2` (默认 20MB), 超过即 rename 归档
+
+**文件内容示例** (每个周期输出如下结构, 追加到活动文件):
 
 ```
-/var/log/ubsocket_stats/
-  12345_stat_1724040000.txt       # StatsMgr 快照
-  12345_txstat_1724040000.txt     # TxStatReporter 快照
-  12345_rxstat_1724040000.txt     # RxStatReporter 快照
-  12345_stat_1724040030.txt       # 下一轮
-  12345_txstat_1724040030.txt
-  12345_rxstat_1724040030.txt
-  ...                              # 保留最近 5 轮 (15 个文件)
+==================== 2026-08-19 10:30:00 ====================
+CLI STATISTICS MONITOR
+Total Sockets       : 3
+Connect Calls       : 100
+Active Conns        : 50
+ReTx Count          : 3
+Pool Total Capacity : 1024
+Pool Available Count: 800
+Pool In Use Count   : 224
+
+ SocketFd  | Creation Time       | Remote Ip         | Local Eid                                        | Remote Eid                                       | Recv Packets | Send Packets | Recv Bytes | Send Bytes | Error Packets | Lost Packets | Bigdata CtrlRcv | Bigdata Read | Bigdata CtrlSnd
+ 5         | 2026-08-19 10:00:00 | fe80::1234:5678   | 00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:01  | 00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:02  | 500000       | 500002       | 52.42M     | 52.42M     | 0             | 0            | 128             | 126          | 127
+ 8         | 2026-08-19 10:01:30 | fe80::abcd:ef01   | 00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:03  | 00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:04  | 0            | 0            | 0.00B      | 0.00B      | 0             | 0            | 0               | 0            | 0
+
+CLI TX STATISTICS MONITOR
+ SocketFd  | eagain_all   | eagain_part   | enobufs_all   | enobufs_part   | emlink  | timeout  | eflowctl  | no_badqbuf  | other  | cqe_rnr  | cqe_ack_timeout  | cqe_fc  | cqe_remote | cqe_local | cqe_other
+ 5         | 0            | 0             | 0             | 0              | 0       | 0        | 0         | 0           | 0      | 0        | 1                | 0       | 0          | 0         | 0
+ 8         | 0            | 0             | 0             | 0              | 0       | 0        | 0         | 0           | 0      | 0        | 0                | 0       | 0          | 0         | 0
+
+CLI RX STATISTICS MONITOR
+ SocketFd  | get_event_fail | poll_fail   | refill_alloc_fail | refill_post_fail | qbuf_pop_fail | rxe_fc  | rxe_remote | rxe_local  | rxe_ack_timeout | rxe_rnr  | rxe_other | dataset_no_block | flow_ctrl_failed | rearm_fail  | peer_closed
+ 5         | 0              | 0           | 0                 | 0                | 0             | 1       | 0          | 0          | 0               | 0        | 0         | 0                | 0                | 0           | 1
+ 8         | 0              | 0           | 0                 | 0                | 0             | 0       | 0          | 0          | 0               | 0        | 0         | 0                | 0                | 0           | 0
+
 ```
+
+**三个分区说明**:
+
+| 分区 | 标题行 | 数据来源 | 格式 |
+|------|--------|---------|------|
+| StatsMgr | `CLI STATISTICS MONITOR` | 全局 atomic + per-socket `GetSocketCLIData()` | 全局指标键值对 + per-socket 表格行 |
+| TxStatReporter | `CLI TX STATISTICS MONITOR` | per-socket `UmqTxOps::GetTxStatCounters()` | per-socket 错误桶表格行 (9 post + 6 cqe) |
+| RxStatReporter | `CLI RX STATISTICS MONITOR` | per-socket `UmqRxOps::GetRxStatCounters()` | per-socket 错误桶表格行 (5 poll + 6 cqe + 4 dataset) |
+
+> **与 CLI 的区别**: CLI 输出带 ANSI 颜色码、每秒可刷新; 落盘输出为纯文本、每个周期 (默认 10s) 追加一次, 以 `==================== <timeStamp> ====================` 分隔行开头便于离线时序分析。数据采集调用与 CLI 相同的函数, 保证一致性。详细实现见 §2.1.3。
 
 ---
 
@@ -278,11 +339,13 @@ export UBS_STAT_EXPORT_COPIES=5
 
 **核心文件**: `profiling/statistics/statistics_statsmgr.h:108-323`
 
+> 注: 行号为设计阶段基线, 代码变更后可能偏移。
+
 #### 2.1.1 统计项定义
 
 StatsMgr 维护两类计数: **全局静态计数** (进程级) 和 **per-socket Recorder 数组** (链路级)。
 
-**全局静态计数** (`statistics_statsmgr.h:142-150`):
+**全局静态计数** (`statistics_statsmgr.h`):
 
 ```cpp
 inline static std::atomic<uint32_t> mConnCount{0};           // 总连接数
@@ -297,11 +360,26 @@ inline static std::atomic<uint32_t> mReTxCount{0};           // 重传计数 (�
 **Per-socket Recorder** (`statistics_statsmgr.h`):
 
 ```cpp
-// 指针惰性分配: UBS_STAT_ENABLE=on (默认) 时在 socket 构造时 new, 否则 nullptr
+// 指针惰性分配: UBSOCKET_MONITOR_ENABLE=on (默认) 时在 socket 构造时 new, 否则 nullptr
 std::unique_ptr<std::array<Recorder, TRACE_STATE_TYPE_MAX>> m_recorder_vec;
 ```
 
-每个 `SocketBase` 对象内嵌一个 `StatsMgr stats_mgr_` (`ubsocket_socket.h`)。统计未开启时 `m_recorder_vec` 为 `nullptr`, **不占用 per-socket 内存**; 开启时分配 6 槽 `Recorder` 数组 (堆分配, 每槽 1 个 `uint64_t m_cnt`)。
+每个 `SocketBase` 对象内嵌一个 `StatsMgr stats_mgr_` (`ubsocket_socket.h`)。统计未开启时 `m_recorder_vec` 为 `nullptr`, **不占用 per-socket 内存**; 开启时分配 9 槽 `Recorder` 数组 (堆分配, 每槽 1 个 `uint64_t m_cnt`)。
+
+```cpp
+enum trace_stats_type {
+    CONN_COUNT,
+    ACTIVE_OPEN_COUNT,
+    RX_PACKET_COUNT,
+    TX_PACKET_COUNT,
+    RX_BYTE_COUNT,
+    TX_BYTE_COUNT,
+    BIGDATA_CTRL_RECV_COUNT,   // bigdata ctrl 报文接收计数
+    BIGDATA_READ_COUNT,        // 基于 READ_OFFER 成功发起 RDMA READ 计数
+    BIGDATA_CTRL_SEND_COUNT,   // bigdata ctrl 报文发送计数
+    TRACE_STATE_TYPE_MAX
+};
+```
 
 `UpdateTraceStats` 更新 per-socket Recorder:
 
@@ -321,7 +399,7 @@ ALWAYS_INLINE void UpdateTraceStats(enum trace_stats_type type, uint32_t value)
 }
 ```
 
-> 连接计数 (`CONN_COUNT` / `ACTIVE_OPEN_COUNT`) 同时更新全局 atomic 和 per-socket Recorder; 收发计数 (`RX_PACKET_COUNT` / `TX_PACKET_COUNT` / `RX_BYTE_COUNT` / `TX_BYTE_COUNT`) 仅更新 per-socket Recorder, 不再更新全局 atomic。
+> 连接计数 (`CONN_COUNT` / `ACTIVE_OPEN_COUNT`) 同时更新全局 atomic 和 per-socket Recorder; 收发计数 (`RX_PACKET_COUNT` / `TX_PACKET_COUNT` / `RX_BYTE_COUNT` / `TX_BYTE_COUNT`) 仅更新 per-socket Recorder, 不再更新全局 atomic。bigdata 计数 (`BIGDATA_CTRL_RECV_COUNT` / `BIGDATA_READ_COUNT` / `BIGDATA_CTRL_SEND_COUNT`) 同样仅更新 per-socket Recorder。
 
 #### 2.1.2 统计采集位置 (全量调用点)
 
@@ -361,22 +439,72 @@ ALWAYS_INLINE void UpdateTraceStats(enum trace_stats_type type, uint32_t value)
 | 采集位置 | 文件:行 | 统计项 | 触发时机 |
 |---------|---------|--------|---------|
 | `GlobalStatsMgr::ProcessEpollEvents` | `statistics.h:970` | `UpdateReTxCount` | 每个 epoll 周期 |
-| `PrintStatsMgr::ProcessStats` | `ubsocket_print_stats_mgr.h:54` | `UpdateReTxCount` | 每个统计周期 (默认 UBS_TRACE_TIME) |
+| `PrintStatsMgr::ProcessStats` | `ubsocket_print_stats_mgr.h:54` | `UpdateReTxCount` | 每个统计周期 (默认 10s) |
 
 `UpdateReTxCount` (`statistics.cpp:56-91`) 通过 `umq_stats_tp_perf_info_get` 从 UMQ 传输层查询 `retry_count` 字符串并解析为数值, 写入 `mReTxCount`。这是**唯一从 UMQ 底层反向获取的统计**，反映跨节点链路质量。
 
+##### Bigdata (大数据 ctrl 报文 / RDMA READ)
+
+| 采集位置 | 文件:行 | 统计项 | 触发时机 |
+|---------|---------|--------|---------|
+| `UbsBigdata::HandleRxControl` 验证通过后 | `ubsocket_bigdata.cpp` | `BIGDATA_CTRL_RECV_COUNT +1` | 收到合法的 bigdata ctrl 报文 (READ_OFFER / READ_DONE / READ_ABORT), 内容验证通过后、switch 分发前 |
+| `DoReadOffer` 中 `umq_post(READ)` 成功后 | `ubsocket_bigdata.cpp` | `BIGDATA_READ_COUNT += read_wr_count` | 基于 READ_OFFER 构建的 READ WR 链 `umq_post` 返回 0 (成功提交到 SQ), 一次 OFFER 中的每个段对应一个 READ WR |
+| `FlushPendingOffer` 中 `SealOnly` 成功后 | `ubsocket_bigdata.cpp` | `BIGDATA_CTRL_SEND_COUNT +1` | 发送侧: READ_OFFER ctrl 报文封帧成功 (SealOnly 返回非空), 即将随 batch umq_post 发出 |
+| `SendSimpleCtrl` 中 `umq_post` 成功后 | `ubsocket_bigdata.cpp` | `BIGDATA_CTRL_SEND_COUNT +1` | 接收侧: READ_DONE / READ_ABORT ctrl 报文 `umq_post` 返回 0 (成功提交到 SQ) |
+
+> **ctrl recv 计数**: 每次 `HandleRxControl` 验证通过即 `+1`, 覆盖全部三种 ctrl 类型 (READ_OFFER / READ_DONE / READ_ABORT)。不区分类型 — 按类型细分可通过 RX-STAT 的 CQE 桶间接观察, 此处仅看 ctrl 报文总流量。
+>
+> **read 计数**: 每次 `DoReadOffer` 中 `umq_post` 返回 0 时累加 `read_wr_count` (即 OFFER 中的 `nsegs`, 1~32), 而非固定 +1 — 一个 READ_OFFER ctrl 报文携带 `nsegs` 个段, 每个段对应一个 RDMA READ WR, 所以一次成功的 OFFER 对应 `nsegs` 次 READ。EAGAIN 重试不重复计数 — 仅首次 `umq_post` 成功时累加, 进入 pending_reads 队列的重试不触发计数。
+>
+> **ctrl send 计数**: 覆盖两条发送路径:
+> - **READ_OFFER** (发送侧): `FlushPendingOffer` 中 `SealOnly` 成功即 `+1` — ctrl 报文已封帧并加入 batch, 即将随 `umq_post` 发出。此时 `ctx.umq_sock` 已就绪, 无需额外查找。
+> - **READ_DONE / READ_ABORT** (接收侧): `SendSimpleCtrl` 中 `umq_post` 返回 0 即 `+1` — ctrl 报文已成功提交到 SQ。EAGAIN 进入 deferred-ctrl 队列的重试**不重复计数** (仅在首次成功 post 时 `+1`)。
+>
+> **统计开关**: 所有采集均由 `GlobalSetting::UBS_MONITOR_ENABLE` 守卫, 关闭时零开销。`GetStatsMgr()` 返回 nullptr 时 (UBSOCKET_MONITOR_ENABLE=off) 同样短路。
+
 #### 2.1.3 统计输出
 
-**CLI 查询** (`statistics.h:458-494` `ProcessStatRequest`): 遍历 `ArraySet<Socket>`，对每个 UmqSocket 调用 `GetSocketCLIData` (`statistics_statsmgr.h:306-317`)，读取 per-socket Recorder 的 `GetCnt()`，填充 `CLISocketData` 结构。全局计数 (`mConnCount` / `mActiveConnCount` / `mReTxCount`) 填入 `CLIDataHeader`。
+**CLI 查询** (`statistics.h` `ProcessStatRequest`): 遍历 `ArraySet<Socket>`，对每个 UmqSocket 调用 `GetSocketCLIData` (`statistics_statsmgr.h`)，读取 per-socket Recorder 的 `GetCnt()`，填充 `CLISocketData` 结构 (含 `bigdataCtrlRecv` / `bigdataRead` / `bigdataCtrlSend` 字段)。全局计数 (`mConnCount` / `mActiveConnCount` / `mReTxCount`) 填入 `CLIDataHeader`。
 
-**JSON 落盘** (`statistics_statsmgr.h:168-216` `OutputAllStats`): 由 `PrintStatsMgr` 后台线程周期调用，仅输出全局连接计数:
+**后台导出** (`statistics_statsmgr.h` `OutputAllStats` + `statistics.cpp` `ExportStatsSnapshot` + `ubsocket_print_stats_mgr.h` `PrintStatsMgr`): 由 `PrintStatsMgr` 后台线程周期调用, 每轮同时输出 KPI JSON 文件和统计快照文件。输出格式、配置项、文件命名与轮转策略见 §1.4, 此处仅描述实现细节。
 
-```json
-{"timeStamp":"2026-08-19 10:30:00","pid":"12345","trafficRecords":{
-  "totalConnections":100,"activeConnections":50,"reTxCount":3}}
+##### ProcessStats 调用链
+
+`ubsocket_init()` → `StartStatsCollection()` 启动后台线程, 每轮执行 `ProcessStats()`:
+
+```
+ProcessStats():
+    1. UpdateReTxCount()          — 从 UMQ tp perf 查询重传计数
+    2. AggregatePerSocketStats()  — 遍历 ArraySet<Socket> 聚合 per-socket Recorder
+    3. OutputAllStats()           — 拼装 KPI JSON 字符串
+    4. OutputJSON()               — 写入 ubsocket_kpi.json + ArchiveJSON 检查轮转
+    5. ExportStatsSnapshot()      — 写入 ubsocket_stats.txt + ArchiveStatsTxt 检查轮转
 ```
 
-> 原 JSON 中的 `sendPackets` / `receivePackets` / `sendBytes` / `receiveBytes` / `errorPackets` / `lostPackets` 字段已删除 — 对应的全局 atomic 已移除, 收发数据仅通过 CLI per-socket 查询获取。
+##### KPI JSON 数据来源
+
+KPI JSON 中 9 个字段的数据来源:
+
+| 字段 | 数据来源 | 采集方式 |
+|------|---------|---------|
+| totalConnections / activeConnections | `mConnCount` / `mActiveConnCount` 全局 atomic | 热路径 `UpdateTraceStats` 累加, socket 析构时减 |
+| reTxCount | `mReTxCount` 全局 atomic | 后台线程 `UpdateReTxCount()` 从 UMQ `umq_stats_tp_perf_info_get` 查询 |
+| sendPackets / receivePackets / sendBytes / receiveBytes | Σ per-socket `Recorder[TX/RX_PACKET/BYTE_COUNT]` | `AggregatePerSocketStats` 遍历 `ArraySet<Socket>` 聚合 |
+| errorPackets / lostPackets | Σ per-socket (当前硬编码 0) | 同上 (PR-222 删除了全局 atomic, per-socket Recorder 中无对应枚举) |
+
+> **聚合实现** (`statistics.cpp` `AggregatePerSocketStats`): 遍历 `ArraySet<Socket>`, 跳过纯 TCP socket 和 listen fd, 对每个 UmqSocket 调用 `GetSocketCLIData()` 获取 per-socket Recorder 值并累加。聚合在后台线程执行, 不影响热路径。
+
+##### 统计快照数据来源
+
+`ExportStatsSnapshot` (`statistics.cpp`) 遍历 `ArraySet<Socket>`, 采集三种统计的完整 per-socket 数据:
+
+| 分区 | 采集函数 | 数据结构 | 说明 |
+|------|---------|---------|------|
+| StatsMgr | `UmqSocket::GetSocketCLIData()` | `CLISocketData` | 全局指标 (连接数/重传/qbuf pool) + per-socket 流量计数 |
+| TxStatReporter | `UmqTxOps::GetTxStatCounters()` | `TxStatCounters` | per-socket 15 个错误桶 (9 post + 6 cqe) |
+| RxStatReporter | `UmqRxOps::GetRxStatCounters()` | `RxStatCounters` | per-socket 15 个错误桶 (5 poll + 6 cqe + 4 dataset) |
+
+> 每个周期的输出以时间戳分隔行 (`==================== %Y-%m-%d %H:%M:%S ====================`) 开头, 后接三个分区 (格式同 CLI 输出, 纯文本无 ANSI 码)。三个分区写入同一文件 `ubsocket_stats.txt`。两类文件各自独立轮转, 策略见 §1.4.2 / §1.4.3。
 
 #### 2.1.4 跨节点诊断场景
 
@@ -746,148 +874,6 @@ struct CLIRxStatData {
 
 ---
 
-### 2.4 StatExporter — 后台自动导出
-
-**核心文件**:
-- `profiling/statistics/stat_exporter.h` / `.cpp` — 导出器实现
-- `profiling/statistics/stat_exporter_defs.h` — 配置项与常量
-
-#### 2.4.1 设计目标
-
-将三种统计 (StatsMgr / TxStatReporter / RxStatReporter) 的完整快照按周期自动导出到文件, 导出内容与 CLI 显示一致, 便于离线分析和跨节点问题回溯。默认导出到 `/tmp/ubsocket/statistics`, 将路径设为空可关闭导出。
-
-#### 2.4.2 配置项
-
-通过环境变量配置, 在 `ubsocket_init()` 时读取并生效:
-
-```cpp
-struct StatExportConfig {
-    std::string export_path;       // UBS_STAT_EXPORT_PATH, 默认 /tmp/ubsocket/statistics, 空则不导出
-    uint32_t interval_sec;         // UBS_STAT_EXPORT_INTERVAL, 默认 10, 范围 1~3600
-    uint32_t copies;               // UBS_STAT_EXPORT_COPIES, 默认 3, 范围 1~10
-};
-```
-
-| 配置项 | 环境变量 | 默认值 | 范围 | 说明 |
-|--------|---------|--------|------|------|
-| 导出路径 | `UBS_STAT_EXPORT_PATH` | `/tmp/ubsocket/statistics` | 合法目录路径 | 留空则不启用导出 |
-| 导出周期 | `UBS_STAT_EXPORT_INTERVAL` | 10 | 1 ~ 3600 | 秒 |
-| 保留副本 | `UBS_STAT_EXPORT_COPIES` | 3 | 1 ~ 10 | 每轮 3 个文件, 超出轮转删除最旧 |
-
-**校验逻辑** (`stat_exporter.cpp:Init()`):
-- `export_path` 为空 → 不启动导出线程, `IsEnabled()` 返回 false
-- `export_path` 非空但目录不存在 → 尝试 `mkdir -p` 创建; 失败则记日志, 不启动
-- `interval_sec` < 1 → 钳位为 1; > 3600 → 钳位为 3600
-- `copies` < 1 → 钳位为 1; > 10 → 钳位为 10
-
-#### 2.4.3 导出线程
-
-**线程模型**: 复用现有 `PrintStatsMgr` 后台线程 (`ubsocket_print_stats_mgr.h`), 不新增线程。
-
-```
-PrintStatsMgr 后台线程
-    |
-    +-- 每个 interval_sec 周期:
-        |
-        +-- if (!StatExporter::IsEnabled()) return
-        |
-        +-- StatExporter::ExportAll(now):
-        |   |
-        |   +-- ExportStatsMgr(now)     -> <pid>_stat_<timestamp>.txt
-        |   |   +-- 遍历 ArraySet<Socket>, 调用 GetSocketCLIData()
-        |   |   +-- 格式化为文本表格 (同 CLI stat 输出)
-        |   |   +-- 写入文件
-        |   |
-        |   +-- ExportTxStat(now)       -> <pid>_txstat_<timestamp>.txt
-        |   |   +-- 遍历 ArraySet<Socket>, 读取 UmqTxOps::tx_stat_counters_
-        |   |   +-- 格式化为文本表格 (同 CLI txstat 输出)
-        |   |   +-- 写入文件
-        |   |
-        |   +-- ExportRxStat(now)       -> <pid>_rxstat_<timestamp>.txt
-        |   |   +-- 遍历 ArraySet<Socket>, 读取 UmqRxOps::rx_stat_counters_
-        |   |   +-- 格式化为文本表格 (同 CLI rxstat 输出)
-        |   |   +-- 写入文件
-        |   |
-        |   +-- RotateFiles():
-        |       +-- 扫描目录, 按 <pid>_* 前缀匹配
-        |       +-- 按时间戳排序, 每类保留最近 copies 轮
-        |       +-- 删除超出 copies 的最旧文件
-        |
-        +-- sleep(interval_sec)
-```
-
-**退出处理** (`StatExporter::Finalize()`): 进程退出 (`ubsocket_uninit()`) 时执行最后一次导出, 确保最后一批数据落盘。
-
-#### 2.4.4 文件格式
-
-文件命名: `<pid>_<type>_<unix_timestamp>.txt`
-
-- `<pid>`: 进程 ID
-- `<type>`: `stat` / `txstat` / `rxstat`
-- `<unix_timestamp>`: 导出时刻的 Unix 时间戳 (秒)
-
-文件内容与 CLI 终端输出格式一致 (纯文本表格, 无 ANSI 颜色码):
-
-**`<pid>_stat_<timestamp>.txt`** (StatsMgr):
-```
-CLI STATISTICS MONITOR
-
-Total Sockets       : 3
-Connect Calls       : 100
-Active Conns        : 50
-ReTx Count          : 3
-Pool Total Capacity : 1024
-Pool Available Count: 800
-Pool In Use Count   : 224
-
-SocketFd | Creation Time        | Remote Ip          | Local Eid                          | Remote Eid                         | Recv Packets | Send Packets | Recv Bytes | Send Bytes
-5        | 2026-08-19 10:00:00  | fe80::1234:5678    | 0000:0000:0000:0000:0000:0000:0001 | 0000:0000:0000:0000:0000:0000:0002 | 500000       | 500002       | 52.42M     | 52.42M
-...
-```
-
-**`<pid>_txstat_<timestamp>.txt`** (TxStatReporter):
-```
-CLI TX STATISTICS MONITOR
-
-SocketFd | eagain_all | eagain_part | enobufs_all | enobufs_part | emlink | timeout | eflowctl | no_badqbuf | other | cqe_rnr | cqe_ack_timeout | cqe_fc | cqe_remote | cqe_local | cqe_other
-5        | 0          | 0           | 0           | 0            | 0      | 0       | 0        | 0          | 0     | 0       | 1               | 0      | 0          | 0         | 0
-...
-```
-
-**`<pid>_rxstat_<timestamp>.txt`** (RxStatReporter):
-```
-CLI RX STATISTICS MONITOR
-
-SocketFd | get_event_fail | poll_fail | refill_alloc_fail | refill_post_fail | qbuf_pop_fail | rxe_fc | rxe_remote | rxe_local | rxe_ack_timeout | rxe_rnr | rxe_other | dataset_no_block | flow_ctrl_failed | rearm_fail | peer_closed
-5        | 0              | 0         | 0                 | 0                | 0             | 1      | 0          | 0         | 0               | 0       | 0         | 0                | 0                | 0          | 1
-...
-```
-
-#### 2.4.5 轮转策略
-
-- 每次导出生成 3 个文件 (1 轮)
-- 目录内按 `<pid>_*` 前缀匹配, 按时间戳排序
-- 每类 (`stat` / `txstat` / `rxstat`) 保留最近 `copies` 轮, 超出的最旧文件删除
-- 最大磁盘占用: `copies` × 3 文件 × 单文件大小 (取决于 socket 数量)
-
-**磁盘占用估算** (N=40000, 每行约 200B):
-- 单文件 ≈ 40000 × 200B ≈ 8MB
-- 3 文件/轮 × 3 轮 (默认) ≈ 72MB 上限
-
-#### 2.4.6 数据采集与 CLI 查询复用
-
-导出器调用与 CLI 响应相同的采集函数, 保证数据一致:
-
-| 导出项 | CLI 命令 | 共用采集函数 | 共用格式化函数 |
-|--------|---------|-------------|---------------|
-| StatsMgr | `ubstat stat` | `StatsMgr::GetSocketCLIData()` | `TerminalDisplay::PrintHeader()` + `PrintData()` (去除颜色码) |
-| TxStatReporter | `ubstat txstat` | `UmqTxOps::GetTxStatCLIData()` | `TerminalDisplay::DisplayTxStatInfo()` (去除颜色码) |
-| RxStatReporter | `ubstat rxstat` | `UmqRxOps::GetRxStatCLIData()` | `TerminalDisplay::DisplayRxStatInfo()` (去除颜色码) |
-
-> **格式复用**: CLI 输出中的 ANSI 颜色码 (`\033[...m`) 在导出时通过 `TerminalDisplay` 的 `plain_text` 模式跳过, 输出纯文本表格。
-
----
-
 ## 3. 影响性分析
 
 ### 3.1 内存影响
@@ -899,8 +885,8 @@ SocketFd | get_event_fail | poll_fail | refill_alloc_fail | refill_post_fail | q
 | 对比项 | 统计未开启 | 统计开启 | 本次调整变化 |
 |--------|-----------|---------|-------------|
 | 全局内存 | 12B (连接计数 atomic 始终存在) | 12B | -60B (删除 6 个 `atomic<uint64_t>`) |
-| per-socket 内存 | 0 (`m_recorder_vec` 为 nullptr) | 56B (6 槽 Recorder, 堆分配) | -16B (删除 2 个空槽, 且改为惰性分配) |
-| N=40000 总量 | ≈ 12B | ≈ 2.1MB | 未开启时节省 2.1MB; 开启时节省 640KB |
+| per-socket 内存 | 0 (`m_recorder_vec` 为 nullptr) | 72B (9 槽 Recorder, 堆分配) | +24B (新增 3 槽 bigdata 计数, 6→9 槽) |
+| N=40000 总量 | ≈ 12B | ≈ 2.7MB | 未开启时节省 2.7MB; 开启时新增 960KB (bigdata 槽) |
 
 #### TxStatReporter
 
@@ -923,20 +909,26 @@ SocketFd | get_event_fail | poll_fail | refill_alloc_fail | refill_post_fail | q
 | 对比项 | 统计未开启 | 统计开启 | 说明 |
 |--------|-----------|---------|------|
 | 全局内存 | 12B | 12B | 连接计数始终存在 |
-| per-socket 内存 | **0** | 176B (56 + 60 + 60) | 未开启时全部 nullptr |
-| N=40000 总量 | **≈ 12B** | ≈ 6.7MB | 未开启时仅 12B, 开启时 6.7MB，本次新增4.6MB（原来就有StatsMgr消耗） |
+| per-socket 内存 | **0** | 192B (72 + 60 + 60) | 未开启时全部 nullptr; StatsMgr 9 槽 + TxStat 60B + RxStat 60B |
+| N=40000 总量 | **≈ 12B** | ≈ 7.5MB | 未开启时仅 12B, 开启时 7.5MB, 其中 bigdata 新增 960KB |
 
 ### 3.2 热路径性能影响
 
-统计默认开启。关闭时 (`UBS_STAT_ENABLE=off`) 所有热路径宏通过 `nullptr` 判断短路返回, **零开销**。
+统计默认开启。关闭时 (`UBSOCKET_MONITOR_ENABLE=off`) 所有热路径宏通过 `nullptr` 判断短路返回, **零开销**。
 
 #### StatsMgr
 
 | 对比项 | 统计未开启 | 统计开启 |
 |--------|-----------|---------|
 | 正常路径 (收发包/字节) | 0 (`m_recorder_vec == nullptr` 短路) | <1ns (per-socket `Recorder::m_cnt +=`, 非 atomic) |
+| bigdata ctrl 接收路径 | 0 (`UBS_MONITOR_ENABLE` 短路) | <1ns (1 次 nullptr 判断 + 1 次 `m_cnt += 1`) |
+| bigdata read 提交路径 | 0 (同上短路) | <1ns (复用已有 `umq_sock` 变量, 1 次 nullptr 判断 + 1 次 `m_cnt += 1`) |
+| bigdata ctrl 发送路径 (READ_OFFER) | 0 (同上短路) | <1ns (复用已有 `ctx.umq_sock`, 1 次 nullptr 判断 + 1 次 `m_cnt += 1`) |
+| bigdata ctrl 发送路径 (DONE/ABORT) | 0 (同上短路) | <1ns (复用已有 `umq_sk` 变量, 1 次 nullptr 判断 + 1 次 `m_cnt += 1`) |
 | 连接建立/断开 | ~5ns (全局 atomic, 始终生效) | ~5ns (同左, 连接计数不受开关影响) |
 | CLI 查询 | 返回空 | 遍历 `ArraySet<Socket>` 读 `Recorder::GetCnt()`, 仅 CLI 请求时触发 |
+| KPI JSON 聚合 | 无 (后台线程关闭) | 遍历 `ArraySet<Socket>` 聚合 per-socket Recorder, 仅后台线程周期触发 |
+| 统计快照导出 | 无 (后台线程关闭) | 遍历 `ArraySet<Socket>` 采集三种统计, 仅后台线程周期触发 |
 | 跨核竞争 | 无 | 无 (收发计数 per-socket, 连接计数低频) |
 
 #### TxStatReporter
@@ -966,7 +958,40 @@ SocketFd | get_event_fail | poll_fail | refill_alloc_fail | refill_post_fail | q
 
 | 对比项 | 统计未开启 | 统计开启 | 增量 |
 |--------|-----------|---------|------|
-| 正常路径开销 | **0** | <1ns (仅 StatsMgr 收发计数) | <1ns |
+| 正常路径开销 | **0** | <1ns (StatsMgr 收发计数 + bigdata 计数) | <1ns |
 | 失败路径开销 | **0** (nullptr 短路) | ~1ns (per-socket volatile ++) | ~1ns |
 | 跨核 cache line bounce | 无 | 无 (全部 per-socket) | 消除 |
 | CLI 查询对数据面影响 | 无 | 无 (仅 CLI 请求时触发) | 0 |
+
+### 3.3 性能基准测试
+
+在双节点 UB 环境 (Kunpeng 920, URMA bonding) 下, 使用 brpc UB echo 性能测试工具进行 3 轮 monitor 开/关对比测试, 每轮 30 秒, 单连接 queue_depth=10, req_size=100KB。
+
+**测试环境**:
+- Server: 141.62.33.71, 16 threads, UB native data-plane
+- Client: 141.62.33.45, 1 thread, queue_depth=10
+- 两轮之间等待 10s 释放 UB jetty 资源
+- 通过 brpc gflag `--ubsocket_monitor_enable=true/false` 控制 server 和 client 的 monitor 开关
+
+**测试结果 (3 轮)**:
+
+| 轮次 | Mode | QPS | Avg-Latency (us) | p99 (us) | p999 (us) | Throughput (MB/s) | Total-Req | Errors |
+|------|------|-----|------------------|----------|-----------|-------------------|-----------|--------|
+| R1 | ON  | 999.7 | 87 | 122 | 143 | 97.62 | 30001 | 0 |
+| R1 | OFF | 1000.0 | 92 | 137 | 158 | 97.65 | 29999 | 0 |
+| R2 | ON  | 999.8 | 91 | 138 | 163 | 97.64 | 30005 | 0 |
+| R2 | OFF | 999.8 | 86 | 124 | 150 | 97.63 | 30003 | 0 |
+| R3 | ON  | 999.8 | 82 | 116 | 143 | 97.64 | 30005 | 0 |
+| R3 | OFF | 999.8 | 83 | 123 | 151 | 97.64 | 30005 | 0 |
+
+**统计分析**:
+
+| 指标 | ON 平均 | OFF 平均 | 差异 |
+|------|---------|----------|------|
+| QPS | 999.8 | 999.9 | -0.01% (噪声) |
+| Avg-Latency | 86.7us | 87.0us | -0.3% (噪声) |
+| p99 | 125.3us | 128.0us | -2.1% (噪声) |
+| p999 | 149.7us | 153.0us | -2.2% (噪声) |
+| Throughput | 97.63MB/s | 97.64MB/s | -0.01% (噪声) |
+
+**结论**: monitor 开启与关闭相比, QPS、平均延迟、p99/p999 延迟、吞吐量均在正常波动范围内, **statistics 统计对 UB native 热路径性能无可观测影响**, 与 §3.2 理论分析一致 (<1ns 增量相对微秒级 UMQ 操作, 占比 <0.1%)。

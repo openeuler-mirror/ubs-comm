@@ -37,7 +37,7 @@ public:
     explicit DataRxOps(int fd, uint64_t umq_handle = 0, umq::UmqSocket *owner = nullptr)
         : fd_(fd), fallback_umqh_(umq_handle), owner_(owner)
     {
-        if (GlobalSetting::UBS_STAT_ENABLE) {
+        if (GlobalSetting::UBS_MONITOR_ENABLE) {
             rx_stat_counters_.reset(new rxstat::RxStatCounters());
             std::memset(rx_stat_counters_.get(), 0, sizeof(rxstat::RxStatCounters));
         }

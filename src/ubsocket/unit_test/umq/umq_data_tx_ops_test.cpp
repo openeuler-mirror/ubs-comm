@@ -239,9 +239,9 @@ protected:
         LockRegistry::RegisterDefaultOps();
         ArraySet<Socket>::GetInstance().Init();
         GlobalSetting::UBS_ENABLE_SHARE_JFR = false; /* 陷阱: 默认 true, UT 必须显式关闭 */
-        GlobalSetting::UBS_TRACE_ENABLED = false;
+        GlobalSetting::UBS_MONITOR_ENABLE = false;
         GlobalSetting::UBS_SPLIT_TRACE_ENABLED = false;
-        GlobalSetting::UBS_STAT_ENABLE = true; /* 计数器可观测: post_err */
+        GlobalSetting::UBS_MONITOR_ENABLE = true; /* 计数器可观测: post_err */
         GlobalSetting::UBS_TX_DEPTH = TEST_TX_DEPTH;
         GlobalSetting::UBS_TX_UNIFIED_POLL_ENABLED = false;
         GlobalSetting::UBS_RNR_FATAL_TIMEOUT_MS = 0;
@@ -258,7 +258,7 @@ protected:
         LibcApi::shutdown_ptr = nullptr;
         UmqSetting::UMQ_TP_TYPE = POOL;
         GlobalSetting::UBS_ENABLE_SHARE_JFR = true; /* 恢复默认 */
-        GlobalSetting::UBS_TRACE_ENABLED = true;
+        GlobalSetting::UBS_MONITOR_ENABLE = true;
         GlobalSetting::UBS_SPLIT_TRACE_ENABLED = false;
         GlobalSetting::UBS_TX_DEPTH = TEST_TX_DEPTH;
         GlobalSetting::UBS_TX_UNIFIED_POLL_ENABLED = false;

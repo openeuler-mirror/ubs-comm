@@ -287,7 +287,7 @@ protected:
         if (g_socket_epoll_lock == nullptr) {
             g_socket_epoll_lock = LockRegistry::RW_LOCK_OPS.create();
         }
-        GlobalSetting::UBS_TRACE_ENABLED = false;
+        GlobalSetting::UBS_MONITOR_ENABLE = false;
         GlobalSetting::UBS_ACCEPTOR_ASYNC_ENABLED = false;
         GlobalSetting::UBS_ACCEPTOR_ASYNC_THREAD_COUNT = 0;
         LibcApi::accept_ptr = MockAccept;
@@ -305,7 +305,7 @@ protected:
         SetLibcApiPtrsToNull();
         ArraySet<EventPoll>::GetInstance().ReleaseAll();
         ArraySet<Socket>::GetInstance().ReleaseAll();
-        GlobalSetting::UBS_TRACE_ENABLED = false;
+        GlobalSetting::UBS_MONITOR_ENABLE = false;
         GlobalSetting::UBS_ACCEPTOR_ASYNC_ENABLED = false;
         GlobalSetting::UBS_ACCEPTOR_ASYNC_THREAD_COUNT = 0;
         GlobalSetting::UBS_THREAD_POOL_SIZE = g_defaultThreadPoolSize;
@@ -604,7 +604,7 @@ TEST_F(AcceptorTest, DoAccept_SuccessWithTraceEnabled_UpdatesTraceStats)
     g_activeOps = umq_ops_;
     InstallHandshakeMocks(static_cast<ock::ubs::Result>(UBS_OK));
     MOCKER(&SocketBase::Create).stubs().will(invoke(&MockCreateSocketSuccess));
-    GlobalSetting::UBS_TRACE_ENABLED = true;
+    GlobalSetting::UBS_MONITOR_ENABLE = true;
     int ret = acceptor_.Accept(MakeListenSocket(), nullptr, nullptr);
     EXPECT_EQ(ret, TEST_NEW_FD);
     EXPECT_EQ(ArraySet<Socket>::GetInstance().GetItem(TEST_NEW_FD).Get() != nullptr, true);
@@ -818,13 +818,13 @@ TEST_F(AcceptorTest, SetAcceptorOps_UpdatesOpsRef)
 
 TEST_F(AcceptorTest, AcceptorDestructor_TraceEnabled_DecrementsConnCount)
 {
-    GlobalSetting::UBS_TRACE_ENABLED = true;
+    GlobalSetting::UBS_MONITOR_ENABLE = true;
     {
         Acceptor tracedAcceptor;
         tracedAcceptor.Init(MakeListenSocket(), listen_ops_);
     }
 
     SUCCEED();
-    GlobalSetting::UBS_TRACE_ENABLED = false;
+    GlobalSetting::UBS_MONITOR_ENABLE = false;
     GlobalMockObject::verify();
 }

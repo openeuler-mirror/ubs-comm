@@ -178,12 +178,12 @@ protected:
     void SetUp() override
     {
         LockRegistry::RegisterDefaultOps();
-        savedTraceEnabled_ = GlobalSetting::UBS_TRACE_ENABLED;
-        GlobalSetting::UBS_TRACE_ENABLED = false;
+        savedTraceEnabled_ = GlobalSetting::UBS_MONITOR_ENABLE;
+        GlobalSetting::UBS_MONITOR_ENABLE = false;
     }
     void TearDown() override
     {
-        GlobalSetting::UBS_TRACE_ENABLED = savedTraceEnabled_;
+        GlobalSetting::UBS_MONITOR_ENABLE = savedTraceEnabled_;
         g_newNoThrowMode = 0;
         g_casRaceTarget = nullptr;
         g_casRaceExt = nullptr;

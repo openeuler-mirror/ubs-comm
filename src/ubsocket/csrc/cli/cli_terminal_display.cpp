@@ -320,6 +320,12 @@ void TerminalDisplay::PrintSubTitle()
     PrintSubTitleItem("Error Packets");
     PrintDelimiter();
     PrintSubTitleItem("Lost Packets");
+    PrintDelimiter();
+    PrintSubTitleItem("Bigdata CtrlRcv");
+    PrintDelimiter();
+    PrintSubTitleItem("Bigdata Read");
+    PrintDelimiter();
+    PrintSubTitleItem("Bigdata CtrlSnd");
     NewLine();
 }
 
@@ -358,6 +364,12 @@ void TerminalDisplay::PrintData(CLISocketData *sockData)
     PrintDataItem("Error Packets", std::to_string(sockData->errorPackets), colorRed, sockData->errorPackets == 0);
     PrintDelimiter();
     PrintDataItem("Lost Packets", std::to_string(sockData->lostPackets), colorRed, sockData->lostPackets == 0);
+    PrintDelimiter();
+    PrintDataItem("Bigdata CtrlRcv", std::to_string(sockData->bigdataCtrlRecv), colorCyan, sockData->bigdataCtrlRecv == 0);
+    PrintDelimiter();
+    PrintDataItem("Bigdata Read", std::to_string(sockData->bigdataRead), colorCyan, sockData->bigdataRead == 0);
+    PrintDelimiter();
+    PrintDataItem("Bigdata CtrlSnd", std::to_string(sockData->bigdataCtrlSend), colorCyan, sockData->bigdataCtrlSend == 0);
     NewLine();
 }
 

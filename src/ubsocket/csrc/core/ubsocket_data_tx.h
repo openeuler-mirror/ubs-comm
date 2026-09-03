@@ -47,7 +47,7 @@ public:
     {
         QBUF_LIST_INIT(&head_buf_);
         QBUF_LIST_INIT(&tail_buf_);
-        if (GlobalSetting::UBS_STAT_ENABLE) {
+        if (GlobalSetting::UBS_MONITOR_ENABLE) {
             tx_stat_counters_.reset(new txstat::TxStatCounters());
             std::memset(tx_stat_counters_.get(), 0, sizeof(txstat::TxStatCounters));
         }

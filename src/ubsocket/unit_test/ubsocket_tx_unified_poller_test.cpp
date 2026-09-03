@@ -45,7 +45,7 @@ protected:
         errno = 0;
         LockRegistry::RegisterDefaultOps();
         ArraySet<Socket>::GetInstance().Init();
-        GlobalSetting::UBS_TRACE_ENABLED = false;
+        GlobalSetting::UBS_MONITOR_ENABLE = false;
         GlobalSetting::UBS_ENABLE_SHARE_JFR = false;
         SetupPoller();
     }

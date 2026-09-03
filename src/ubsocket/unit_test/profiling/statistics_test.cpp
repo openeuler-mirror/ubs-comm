@@ -417,7 +417,7 @@ protected:
     {
         errno = 0;
         GlobalSetting::UBS_PROF_ENABLE = false;
-        GlobalSetting::UBS_STAT_ENABLE = true;
+        GlobalSetting::UBS_MONITOR_ENABLE = true;
         StatsMgr::mReTxCount.store(0);
         StatsMgr::mConnCount.store(0);
         StatsMgr::mActiveConnCount.store(0);
@@ -626,7 +626,7 @@ TEST_F(StatisticsStatsMgrTest, Recorder_FillEmptyForm_MismatchedLengthNoop)
 
 TEST_F(StatisticsStatsMgrTest, InitStatsMgr_StatEnable_AllocatesRecorderVec)
 {
-    GlobalSetting::UBS_STAT_ENABLE = true;
+    GlobalSetting::UBS_MONITOR_ENABLE = true;
     StatsMgr mgr;
     ASSERT_NE(mgr.m_recorder_vec, nullptr);
     EXPECT_TRUE(mgr.m_stats_enable);
@@ -634,7 +634,7 @@ TEST_F(StatisticsStatsMgrTest, InitStatsMgr_StatEnable_AllocatesRecorderVec)
 
 TEST_F(StatisticsStatsMgrTest, InitStatsMgr_StatDisable_SkipsAlloc)
 {
-    GlobalSetting::UBS_STAT_ENABLE = false;
+    GlobalSetting::UBS_MONITOR_ENABLE = false;
     StatsMgr mgr;
     EXPECT_EQ(mgr.m_recorder_vec, nullptr);
     EXPECT_FALSE(mgr.m_stats_enable);
@@ -653,7 +653,7 @@ TEST_F(StatisticsStatsMgrTest, UpdateTraceStats_ConnCountAndActiveCount_FetchAdd
 
 TEST_F(StatisticsStatsMgrTest, UpdateTraceStats_PacketTypes_RecorderUpdated)
 {
-    GlobalSetting::UBS_STAT_ENABLE = true;
+    GlobalSetting::UBS_MONITOR_ENABLE = true;
     StatsMgr mgr;
     uint64_t rxPacket0 = 0;
     uint64_t txPacket0 = 0;
@@ -680,7 +680,7 @@ TEST_F(StatisticsStatsMgrTest, UpdateTraceStats_PacketTypes_RecorderUpdated)
 
 TEST_F(StatisticsStatsMgrTest, UpdateTraceStats_RecorderNull_PacketTypeNoop)
 {
-    GlobalSetting::UBS_STAT_ENABLE = false;
+    GlobalSetting::UBS_MONITOR_ENABLE = false;
     StatsMgr mgr;
     for (uint32_t t = 0; t <= static_cast<uint32_t>(StatsMgr::TRACE_STATE_TYPE_MAX); ++t) {
         EXPECT_NO_FATAL_FAILURE(mgr.UpdateTraceStats(static_cast<StatsMgr::trace_stats_type>(t), 1));
@@ -754,7 +754,8 @@ TEST_F(StatisticsStatsMgrTest, OutputAllStats_LocaltimeOk_OutputsJson)
     MOCKER_CPP(::localtime_r).stubs().will(invoke(&FakeLocaltimeRAlternating));
     for (int round = 0; round < 4; ++round) {
         std::ostringstream oss;
-        StatsMgr::OutputAllStats(oss, TEST_PID);
+        StatsMgr::AggregatedStats agg;
+        StatsMgr::OutputAllStats(oss, TEST_PID, agg);
         const std::string s = oss.str();
         EXPECT_NE(s.find("\"pid\":\"1234\""), std::string::npos);
         EXPECT_NE(s.find("totalConnections"), std::string::npos);
@@ -783,7 +784,8 @@ TEST_F(StatisticsStatsMgrTest, OutputAllStats_LocaltimeFail_OutputsEmptyTimestam
                 static_cast<ock::ubs::LogLevel>(ock::ubs::LEVEL_COUNT);
         }
         std::ostringstream oss;
-        StatsMgr::OutputAllStats(oss, TEST_PID);
+        StatsMgr::AggregatedStats agg;
+        StatsMgr::OutputAllStats(oss, TEST_PID, agg);
         const std::string s = oss.str();
         EXPECT_NE(s.find("totalConnections"), std::string::npos);
         if (round % 2 == 1) {
@@ -805,7 +807,8 @@ TEST_F(StatisticsStatsMgrTest, OutputAllStats_ErrLogDisabled_EmptyTimestamp)
                 static_cast<ock::ubs::LogLevel>(ock::ubs::LEVEL_COUNT);
         }
         std::ostringstream oss;
-        StatsMgr::OutputAllStats(oss, TEST_PID);
+        StatsMgr::AggregatedStats agg;
+        StatsMgr::OutputAllStats(oss, TEST_PID, agg);
         if (round % 2 == 1) {
             EXPECT_NE(oss.str().find("\"timeStamp\":\"\""), std::string::npos);
         } else {
@@ -817,7 +820,7 @@ TEST_F(StatisticsStatsMgrTest, OutputAllStats_ErrLogDisabled_EmptyTimestamp)
 
 TEST_F(StatisticsStatsMgrTest, OutputStats_RecorderNull_NoOutput)
 {
-    GlobalSetting::UBS_STAT_ENABLE = false;
+    GlobalSetting::UBS_MONITOR_ENABLE = false;
     StatsMgr mgr;
     std::ostringstream oss;
     mgr.OutputStats(TEST_FD_42, oss);
@@ -826,7 +829,7 @@ TEST_F(StatisticsStatsMgrTest, OutputStats_RecorderNull_NoOutput)
 
 TEST_F(StatisticsStatsMgrTest, OutputStats_WithRecorder_OutputsRows)
 {
-    GlobalSetting::UBS_STAT_ENABLE = true;
+    GlobalSetting::UBS_MONITOR_ENABLE = true;
     StatsMgr mgr;
     mgr.UpdateTraceStats(StatsMgr::TX_PACKET_COUNT, 3);
     std::ostringstream oss;
@@ -841,7 +844,7 @@ TEST_F(StatisticsStatsMgrTest, OutputStats_WithRecorder_OutputsRows)
 
 TEST_F(StatisticsStatsMgrTest, GetSocketCLIData_RecorderNull_ZeroesData)
 {
-    GlobalSetting::UBS_STAT_ENABLE = false;
+    GlobalSetting::UBS_MONITOR_ENABLE = false;
     StatsMgr mgr;
     for (int round = 0; round < 2; ++round) {
         CLISocketData data;
@@ -861,7 +864,7 @@ TEST_F(StatisticsStatsMgrTest, GetSocketCLIData_RecorderNull_ZeroesData)
 
 TEST_F(StatisticsStatsMgrTest, GetSocketCLIData_RecorderNullDataNull_Noop)
 {
-    GlobalSetting::UBS_STAT_ENABLE = false;
+    GlobalSetting::UBS_MONITOR_ENABLE = false;
     StatsMgr mgr;
     for (int round = 0; round < 2; ++round) {
         CLISocketData data;
@@ -876,7 +879,7 @@ TEST_F(StatisticsStatsMgrTest, GetSocketCLIData_RecorderNullDataNull_Noop)
 
 TEST_F(StatisticsStatsMgrTest, GetSocketCLIData_WithRecorder_FillsCounts)
 {
-    GlobalSetting::UBS_STAT_ENABLE = true;
+    GlobalSetting::UBS_MONITOR_ENABLE = true;
     StatsMgr mgr;
     for (uint32_t t = 0; t <= static_cast<uint32_t>(StatsMgr::TRACE_STATE_TYPE_MAX); ++t) {
         mgr.UpdateTraceStats(static_cast<StatsMgr::trace_stats_type>(t), 1);
@@ -902,7 +905,7 @@ TEST_F(StatisticsStatsMgrTest, GetSocketCLIData_WithRecorder_FillsCounts)
 
 TEST_F(StatisticsStatsMgrTest, GetSocketCLIData_WithRecorderDataNull_NoCrash)
 {
-    GlobalSetting::UBS_STAT_ENABLE = true;
+    GlobalSetting::UBS_MONITOR_ENABLE = true;
     StatsMgr mgr;
     for (int round = 0; round < 2; ++round) {
         CLISocketData data;
@@ -919,7 +922,7 @@ TEST_F(StatisticsStatsMgrTest, GetSocketCLIData_WithRecorderDataNull_NoCrash)
 
 TEST_F(StatisticsStatsMgrTest, UpdateTraceStats_AllTypesNullRecorder_AllSwitchCasesHit)
 {
-    GlobalSetting::UBS_STAT_ENABLE = false;
+    GlobalSetting::UBS_MONITOR_ENABLE = false;
     StatsMgr mgr;
     for (uint32_t t = 0; t <= static_cast<uint32_t>(StatsMgr::TRACE_STATE_TYPE_MAX); ++t) {
         EXPECT_NO_FATAL_FAILURE(
@@ -932,7 +935,7 @@ TEST_F(StatisticsStatsMgrTest, UpdateTraceStats_AllTypesNullRecorder_AllSwitchCa
 
 TEST_F(StatisticsStatsMgrTest, UpdateTraceStats_AllTypesRecorderEnabled_AllSwitchCasesHit)
 {
-    GlobalSetting::UBS_STAT_ENABLE = true;
+    GlobalSetting::UBS_MONITOR_ENABLE = true;
     StatsMgr mgr;
     for (uint32_t t = 0; t <= static_cast<uint32_t>(StatsMgr::TRACE_STATE_TYPE_MAX); ++t) {
         mgr.UpdateTraceStats(static_cast<StatsMgr::trace_stats_type>(t), 1);
@@ -965,7 +968,8 @@ TEST_F(StatisticsStatsMgrTest, OutputAllStats_NonZeroCounters_OutputsCountValues
     MOCKER_CPP(::localtime_r).stubs().will(invoke(&FakeLocaltimeRAlternating));
     for (int round = 0; round < 4; ++round) {
         std::ostringstream oss;
-        StatsMgr::OutputAllStats(oss, TEST_PID);
+        StatsMgr::AggregatedStats agg;
+        StatsMgr::OutputAllStats(oss, TEST_PID, agg);
         const std::string s = oss.str();
         EXPECT_NE(s.find("\"totalConnections\":5"), std::string::npos);
         EXPECT_NE(s.find("\"activeConnections\":6"), std::string::npos);
@@ -985,7 +989,7 @@ TEST_F(StatisticsStatsMgrTest, FillEmptyForm_SecondCall_OnceGuardShortCircuits)
 
 TEST_F(StatisticsStatsMgrTest, OutputStats_RecorderAllZero_OutputsDashRows)
 {
-    GlobalSetting::UBS_STAT_ENABLE = true;
+    GlobalSetting::UBS_MONITOR_ENABLE = true;
     StatsMgr mgr;
     for (int round = 0; round < 2; ++round) {
         std::ostringstream oss;
@@ -1050,7 +1054,7 @@ protected:
     {
         errno = 0;
         GlobalSetting::UBS_PROF_ENABLE = false;
-        GlobalSetting::UBS_STAT_ENABLE = true;
+        GlobalSetting::UBS_MONITOR_ENABLE = true;
         StatsMgr::mReTxCount.store(0);
         StatsMgr::mConnCount.store(0);
         StatsMgr::mActiveConnCount.store(0);
@@ -1070,7 +1074,6 @@ protected:
         PrintStatsMgr *mgr = mgr_;
         mgr->StopStatsCollection();
         mgr->StopExternalDrain();
-        mgr->ClearPeriodicExport();
         if (mgr->m_ext_fd_ >= 0) {
             ::close(mgr->m_ext_fd_);
             mgr->m_ext_fd_ = -1;
@@ -1079,9 +1082,6 @@ protected:
         mgr->m_trace_active_ = false;
         mgr->m_ext_active_ = false;
         mgr->m_running = false;
-        mgr->m_periodic_export_fn_ = nullptr;
-        mgr->m_export_interval_sec_ = 0;
-        mgr->m_last_export_time_ = 0;
         mgr->m_ext_written_ = 0;
         mgr->m_ext_max_bytes_ = 64ULL * 1024 * 1024;
         mgr->ubsocketTraceTime = ock::ubs::UBSOCKET_TRACE_TIME_DEFAULT;
@@ -1246,16 +1246,6 @@ TEST_F(PrintStatsMgrTest, ArchiveJson_FileNotExist_Noop)
     EXPECT_NO_FATAL_FAILURE(mgr->ArchiveJSON(TEST_PRINT_STATS_DIR, TEST_PID, "nonexistent.json"));
 }
 
-TEST_F(PrintStatsMgrTest, SetPeriodicExport_AndClear_ThreadLifecycle)
-{
-    PrintStatsMgr *mgr = mgr_;
-    std::function<void()> fn = []() {};
-    mgr->SetPeriodicExport(fn, 1);
-    EXPECT_NE(mgr->m_event_loop, nullptr);
-    mgr->ClearPeriodicExport();
-    EXPECT_EQ(mgr->m_event_loop, nullptr);
-}
-
 TEST_F(PrintStatsMgrTest, EnsureExternalDrain_AndStop_ThreadLifecycle)
 {
     PrintStatsMgr *mgr = mgr_;
@@ -1275,7 +1265,7 @@ protected:
         LockRegistry::RegisterDefaultOps();
         ArraySet<Socket>::GetInstance().Init();
         GlobalSetting::UBS_ENABLE_SHARE_JFR = false;
-        GlobalSetting::UBS_STAT_ENABLE = true;
+        GlobalSetting::UBS_MONITOR_ENABLE = true;
         g_mockCloseCount = 0;
         g_mockSetsockoptRet = 0;
         g_mockSetsockoptCall = 0;
@@ -1343,8 +1333,8 @@ protected:
 
     /* 装配数据面条目，使 GetUmqTxOps()/GetUmqRxOps() 返回非空（握手前为空）。
      * GetAllTxStatData/GetAllRxStatData 会解引用这两个返回指针，未装配会导致空指针崩溃。
-     * 必须在 GlobalSetting::UBS_STAT_ENABLE 设好之后再调用：计数器分配由
-     * DataTxOps/DataRxOps 构造时的 UBS_STAT_ENABLE 决定。 */
+     * 必须在 GlobalSetting::UBS_MONITOR_ENABLE 设好之后再调用：计数器分配由
+     * DataTxOps/DataRxOps 构造时的 UBS_MONITOR_ENABLE 决定。 */
     void WireDataPlane(const UmqSocketPtr &sock)
     {
         ASSERT_NE(sock->ReinitTxOps(), nullptr);
@@ -2093,7 +2083,7 @@ TEST_F(StatisticsListenerTest, GetAllTxStatData_CountersNonNull_Copies)
 
 TEST_F(StatisticsListenerTest, GetAllTxStatData_CountersNull_Zeros)
 {
-    GlobalSetting::UBS_STAT_ENABLE = false;
+    GlobalSetting::UBS_MONITOR_ENABLE = false;
     UmqSocketPtr umq = RegisterSocket(TEST_FD_42, SOCK_CREATE_TYPE_CONNECT);
     WireDataPlane(umq);
     Statistics::Listener listener;
@@ -2115,7 +2105,7 @@ TEST_F(StatisticsListenerTest, GetAllRxStatData_CountersNonNull_Copies)
 
 TEST_F(StatisticsListenerTest, GetAllRxStatData_CountersNull_Zeros)
 {
-    GlobalSetting::UBS_STAT_ENABLE = false;
+    GlobalSetting::UBS_MONITOR_ENABLE = false;
     UmqSocketPtr umq = RegisterSocket(TEST_FD_42, SOCK_CREATE_TYPE_CONNECT);
     WireDataPlane(umq);
     Statistics::Listener listener;
@@ -2129,8 +2119,8 @@ TEST_F(StatisticsListenerTest, GetAllRxStatData_CountersNull_Zeros)
 
 TEST_F(StatisticsListenerTest, UmqSocketOutputStats_StatsMgrPresent_OutputsRows)
 {
-    GlobalSetting::UBS_TRACE_ENABLED = true;
-    GlobalSetting::UBS_STAT_ENABLE = true;
+    GlobalSetting::UBS_MONITOR_ENABLE = true;
+    GlobalSetting::UBS_MONITOR_ENABLE = true;
     UmqSocketPtr umq = RegisterSocket(TEST_FD_42, SOCK_CREATE_TYPE_CONNECT);
     ASSERT_NE(umq->GetStatsMgr(), nullptr);
     for (uint32_t t = 0; t <= static_cast<uint32_t>(StatsMgr::TRACE_STATE_TYPE_MAX); ++t) {
@@ -2145,20 +2135,18 @@ TEST_F(StatisticsListenerTest, UmqSocketOutputStats_StatsMgrPresent_OutputsRows)
 
 TEST_F(StatisticsListenerTest, UmqSocketOutputStats_StatsMgrAbsent_Noop)
 {
-    GlobalSetting::UBS_TRACE_ENABLED = false;
-    GlobalSetting::UBS_STAT_ENABLE = true;
+    GlobalSetting::UBS_MONITOR_ENABLE = false;
     UmqSocketPtr umq = RegisterSocket(TEST_FD_42, SOCK_CREATE_TYPE_CONNECT);
     EXPECT_EQ(umq->GetStatsMgr(), nullptr);
     std::ostringstream oss;
     EXPECT_NO_FATAL_FAILURE(umq->OutputStats(oss));
     EXPECT_TRUE(oss.str().empty());
-    GlobalSetting::UBS_TRACE_ENABLED = true;
+    GlobalSetting::UBS_MONITOR_ENABLE = true;
 }
 
 TEST_F(StatisticsListenerTest, UmqSocketGetSocketCLIData_StatsMgrPresent_FillsCounts)
 {
-    GlobalSetting::UBS_TRACE_ENABLED = true;
-    GlobalSetting::UBS_STAT_ENABLE = true;
+    GlobalSetting::UBS_MONITOR_ENABLE = true;
     UmqSocketPtr umq = RegisterSocket(TEST_FD_42, SOCK_CREATE_TYPE_CONNECT);
     ASSERT_NE(umq->GetStatsMgr(), nullptr);
     for (uint32_t t = 0; t <= static_cast<uint32_t>(StatsMgr::TRACE_STATE_TYPE_MAX); ++t) {
@@ -2173,14 +2161,13 @@ TEST_F(StatisticsListenerTest, UmqSocketGetSocketCLIData_StatsMgrPresent_FillsCo
 
 TEST_F(StatisticsListenerTest, UmqSocketGetSocketCLIData_StatsMgrAbsent_Noop)
 {
-    GlobalSetting::UBS_TRACE_ENABLED = false;
-    GlobalSetting::UBS_STAT_ENABLE = true;
+    GlobalSetting::UBS_MONITOR_ENABLE = false;
     UmqSocketPtr umq = RegisterSocket(TEST_FD_42, SOCK_CREATE_TYPE_CONNECT);
     EXPECT_EQ(umq->GetStatsMgr(), nullptr);
     CLISocketData data;
     data.sendPackets = 99;
     EXPECT_NO_FATAL_FAILURE(umq->GetSocketCLIData(&data));
-    GlobalSetting::UBS_TRACE_ENABLED = true;
+    GlobalSetting::UBS_MONITOR_ENABLE = true;
 }
 
 // ==================== RecvCmd / SendCmd / ProcessStats ====================
@@ -2279,7 +2266,6 @@ TEST_F(StatisticsListenerTest, ProcessStats_WithSocket_OutputsTitle)
 
 // ==================== PrintStatsMgr 异常/事件循环分支覆盖 ====================
 
-static std::atomic<int> g_periodicExportCount{0};
 
 bool WaitForFile(const std::string &path)
 {
@@ -2351,40 +2337,6 @@ TEST_F(PrintStatsMgrTest, EventLoop_ExternalDrainOnly_WritesLines)
     mgr->StopExternalDrain();
 }
 
-TEST_F(PrintStatsMgrTest, EventLoop_ExportIntervalZero_SkipsFire)
-{
-    g_periodicExportCount = 0;
-    PrintStatsMgr *mgr = mgr_;
-    mgr->SetPeriodicExport([] { ++g_periodicExportCount; }, 0);
-    std::this_thread::sleep_for(std::chrono::milliseconds(30));
-    EXPECT_EQ(g_periodicExportCount, 0);
-    mgr->ClearPeriodicExport();
-}
-
-TEST_F(PrintStatsMgrTest, EventLoop_PeriodicExport_FiresWhenElapsed)
-{
-    g_periodicExportCount = 0;
-    PrintStatsMgr *mgr = mgr_;
-    mgr->SetPeriodicExport([] { ++g_periodicExportCount; }, 1);
-    std::this_thread::sleep_for(std::chrono::milliseconds(20));
-    mgr->m_last_export_time_ = 0;
-    mgr->m_ext_lines_.emplace_back("wake", 4);
-    mgr->m_cv.notify_all();
-    std::this_thread::sleep_for(std::chrono::milliseconds(30));
-    EXPECT_GT(g_periodicExportCount, 0);
-    mgr->ClearPeriodicExport();
-}
-
-TEST_F(PrintStatsMgrTest, EventLoop_PostLoopExport_FiresOnExit)
-{
-    g_periodicExportCount = 0;
-    PrintStatsMgr *mgr = mgr_;
-    mgr->SetPeriodicExport([] { ++g_periodicExportCount; }, 1);
-    std::this_thread::sleep_for(std::chrono::milliseconds(20));
-    mgr->StopStatsCollection();
-    EXPECT_GE(g_periodicExportCount, 1);
-}
-
 TEST_F(PrintStatsMgrTest, StopStatsCollection_ExtActive_KeepsLoopRunning)
 {
     PrintStatsMgr *mgr = mgr_;
@@ -2404,32 +2356,6 @@ TEST_F(PrintStatsMgrTest, StopExternalDrain_TraceActive_KeepsLoopRunning)
     mgr->StopExternalDrain();
     EXPECT_EQ(mgr->m_event_loop, t);
     mgr->StopStatsCollection();
-    EXPECT_EQ(mgr->m_event_loop, nullptr);
-}
-
-TEST_F(PrintStatsMgrTest, ClearPeriodicExport_TraceActive_KeepsLoopRunning)
-{
-    PrintStatsMgr *mgr = mgr_;
-    mgr->StartStatsCollection(1, TEST_PRINT_STATS_DIR, 40, TEST_TRANS_MODE_UB);
-    std::thread *t = mgr->m_event_loop;
-    mgr->SetPeriodicExport([] {}, 1);
-    EXPECT_EQ(mgr->m_event_loop, t);
-    mgr->ClearPeriodicExport();
-    EXPECT_EQ(mgr->m_event_loop, t);
-    mgr->StopStatsCollection();
-    EXPECT_EQ(mgr->m_event_loop, nullptr);
-}
-
-TEST_F(PrintStatsMgrTest, ClearPeriodicExport_ExtActive_KeepsLoopRunning)
-{
-    PrintStatsMgr *mgr = mgr_;
-    mgr->EnsureExternalDrain();
-    std::thread *t = mgr->m_event_loop;
-    mgr->EnsureExternalDrain();
-    EXPECT_EQ(mgr->m_event_loop, t);
-    mgr->ClearPeriodicExport();
-    EXPECT_EQ(mgr->m_event_loop, t);
-    mgr->StopExternalDrain();
     EXPECT_EQ(mgr->m_event_loop, nullptr);
 }
 

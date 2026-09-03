@@ -93,7 +93,7 @@ ssize_t DataRx::ReadV(const SocketPtr &sock, const struct iovec *iov, int iovcnt
         return ret;
     }
     rx_total_len = ret;
-    if (GlobalSetting::UBS_TRACE_ENABLED) {
+    if (GlobalSetting::UBS_MONITOR_ENABLE) {
         SocketBasePtr sockptr = RefConvert<Socket, SocketBase>(sock);
         /* mgr 为惰性指针（trace 开而 mgr 缺失 = 分配失败或非工厂构造的测试 socket） */
         if (auto *mgr = sockptr->GetStatsMgr()) {

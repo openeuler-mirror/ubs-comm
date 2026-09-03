@@ -129,6 +129,17 @@ ssize_t ubs_post(int fd, const ubs_data_list_t *data_list)
                 STRACE_END(holder.Get(), PATH_TX_POST, seq_no, static_cast<uint32_t>(big_ret > 0 ? big_ret : 0), 0);
             }
         }
+        if (GlobalSetting::UBS_MONITOR_ENABLE && big_ret > 0) {
+            SocketBasePtr sockptr = RefConvert<Socket, SocketBase>(holder);
+            if (auto *mgr = sockptr->GetStatsMgr()) {
+                mgr->UpdateTraceStats(Statistics::StatsMgr::TX_PACKET_COUNT, static_cast<uint32_t>(big_ret));
+                uint32_t tx_bytes = 0;
+                for (ssize_t i = 0; i < big_ret; ++i) {
+                    tx_bytes += data_list->segments[i].len;
+                }
+                mgr->UpdateTraceStats(Statistics::StatsMgr::TX_BYTE_COUNT, tx_bytes);
+            }
+        }
         return big_ret;
     }
 
@@ -300,6 +311,18 @@ int ubs_poll(int fd, ubs_data_list_t *out)
      * still reporting EOF and reports the close then. */
     out->nsegs = filled;
     auto ts_exit = ubsocket_get_timeNs_compile();
+
+    if (GlobalSetting::UBS_MONITOR_ENABLE) {
+        SocketBasePtr sockptr = RefConvert<Socket, SocketBase>(holder);
+        if (auto *mgr = sockptr->GetStatsMgr()) {
+            mgr->UpdateTraceStats(Statistics::StatsMgr::RX_PACKET_COUNT, filled);
+            uint32_t rx_bytes = 0;
+            for (uint16_t i = 0; i < filled; ++i) {
+                rx_bytes += out->segments[i].len;
+            }
+            mgr->UpdateTraceStats(Statistics::StatsMgr::RX_BYTE_COUNT, rx_bytes);
+        }
+    }
 
     /* SplitTrace: ubs_poll path — RX side, seq_no from first delivered segment */
     bool do_trace = STRACE_TRY_SAMPLE(holder.Get(), fd, first_seq_no, PATH_RX_POLL);

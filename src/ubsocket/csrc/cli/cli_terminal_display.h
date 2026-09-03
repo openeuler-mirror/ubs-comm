@@ -25,6 +25,7 @@ class TerminalDisplay {
     static constexpr const char *colorGreen = "\033[32m";
     static constexpr const char *colorYellow = "\033[33m";
     static constexpr const char *colorBlue = "\033[34m";
+    static constexpr const char *colorCyan = "\033[36m";
     static constexpr const char *colorGrey = "\033[30m";
     static constexpr const char *colorBold = "\033[1m";
     static constexpr const char *colorReset = "\033[0m";

@@ -50,6 +50,7 @@
 #include "include/ubsocket_data.h"
 #include "iobuf/ubsocket_iobuf.h"
 #include "profiling/ubsocket_prof.h"
+#include "profiling/statistics/statistics_statsmgr.h"
 #include "umq_errno.h"
 #include "under_api/dl_umq_api.h"
 
@@ -1062,6 +1063,11 @@ void SendSimpleCtrl(UbsBigdataSocketState *state, int fd, uint64_t umqh, uint8_t
                 tx_ops->tx_queue_avail_num_.fetch_sub(1, std::memory_order_acq_rel);
             }
             TxCqePoller::Instance().MarkActive(sock);
+            if (GlobalSetting::UBS_MONITOR_ENABLE) {
+                if (auto *mgr = umq_sk->GetStatsMgr()) {
+                    mgr->UpdateTraceStats(Statistics::StatsMgr::BIGDATA_CTRL_SEND_COUNT, 1);
+                }
+            }
         }
         /* Same-thread (RX thread): mark inflight only, no eventfd wake. */
         if (GlobalSetting::UBS_TX_UNIFIED_POLL_ENABLED) {
@@ -1750,6 +1756,12 @@ void DoReadOffer(const SocketPtr &sock, uint64_t umqh, umq_buf_t *qbuf)
             if (tx_ops != nullptr) {
                 tx_ops->tx_queue_avail_num_.fetch_sub(static_cast<uint16_t>(read_wr_count), std::memory_order_acq_rel);
             }
+            if (GlobalSetting::UBS_MONITOR_ENABLE) {
+                if (auto *mgr = umq_sock->GetStatsMgr()) {
+                    mgr->UpdateTraceStats(Statistics::StatsMgr::BIGDATA_READ_COUNT,
+                                          static_cast<uint32_t>(read_wr_count));
+                }
+            }
         }
         TxCqePoller::Instance().MarkActive(sock);
         /* Same-thread (RX thread): mark inflight only, no eventfd wake.
@@ -2088,6 +2100,11 @@ bool FlushPendingOffer(SenderPostCtx &ctx)
          * whether or not the offer's SEND gets posted below — make sure
          * SweepExpiredPinned will visit this socket. */
         TxCqePoller::Instance().MarkActive(ctx.umq_sock);
+        if (GlobalSetting::UBS_MONITOR_ENABLE) {
+            if (auto *mgr = ctx.umq_sock->GetStatsMgr()) {
+                mgr->UpdateTraceStats(Statistics::StatsMgr::BIGDATA_CTRL_SEND_COUNT, 1);
+            }
+        }
     }
     if (sealed == nullptr) {
         PROF_END(UBS_NATIVE_FLUSH_PENDING_OFFER, false);
@@ -2746,6 +2763,15 @@ bool UbsBigdata::HandleRxControl(const SocketPtr &sock, umq_buf_t *qbuf)
     }
     const uint64_t umqh = umq_sock->UmqHandle();
     UbsBigdataSocketState *state = GetBigdataState(sock, true);
+
+    if (GlobalSetting::UBS_MONITOR_ENABLE) {
+        auto *sockBase = RefConvert<Socket, SocketBase>(sock).Get();
+        if (sockBase != nullptr) {
+            if (auto *mgr = sockBase->GetStatsMgr()) {
+                mgr->UpdateTraceStats(Statistics::StatsMgr::BIGDATA_CTRL_RECV_COUNT, 1);
+            }
+        }
+    }
 
     PROF_START(UBS_NATIVE_HANDLE_RX_CONTROL);
     switch (ctrl->type) {

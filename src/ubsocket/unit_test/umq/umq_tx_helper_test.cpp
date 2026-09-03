@@ -122,7 +122,7 @@ protected:
         errno = 0;
         LockRegistry::RegisterDefaultOps();
         ArraySet<Socket>::GetInstance().Init();
-        GlobalSetting::UBS_TRACE_ENABLED = false;
+        GlobalSetting::UBS_MONITOR_ENABLE = false;
         GlobalSetting::UBS_ENABLE_SHARE_JFR = false;
         GlobalSetting::UBS_RNR_BACKPRESSURE_ENABLED = true;
         GlobalSetting::UBS_SPLIT_TRACE_ENABLED = false;
@@ -1116,6 +1116,7 @@ TEST_F(UmqTxHelperTest, LogTxCqeErrorMsg_UnknownStatus_LogsUnreachable)
 
 TEST_F(UmqTxHelperTest, LogTxCqeErrorMsg_TxOpsWired_IncrementsRnrCounter)
 {
+    GlobalSetting::UBS_MONITOR_ENABLE = true;
     UmqSocketPtr sock = MakeRef<UmqSocket>(TEST_FD);
     RegisterSocket(sock);
     WireTxOps(sock);
@@ -1127,7 +1128,7 @@ TEST_F(UmqTxHelperTest, LogTxCqeErrorMsg_TxOpsWired_IncrementsRnrCounter)
     auto *tx_ops = sock->GetTxOps();
     ASSERT_NE(tx_ops, nullptr);
     auto *counters = tx_ops->GetTxStatCounters();
-    ASSERT_NE(counters, nullptr); /* UBS_STAT_ENABLE 默认 on */
+    ASSERT_NE(counters, nullptr); /* UBS_MONITOR_ENABLE 默认 on */
     EXPECT_EQ(counters->cqe_err[txstat::CQE_ERR_RNR], 1u);
     GlobalMockObject::verify();
 }

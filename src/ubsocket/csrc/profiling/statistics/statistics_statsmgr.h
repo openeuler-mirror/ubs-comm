@@ -124,6 +124,9 @@ public:
         TX_PACKET_COUNT,
         RX_BYTE_COUNT,
         TX_BYTE_COUNT,
+        BIGDATA_CTRL_RECV_COUNT,
+        BIGDATA_READ_COUNT,
+        BIGDATA_CTRL_SEND_COUNT,
 
         TRACE_STATE_TYPE_MAX
     };
@@ -136,7 +139,7 @@ public:
 
     bool InitStatsMgr()
     {
-        if (ock::ubs::GlobalSetting::UBS_STAT_ENABLE) {
+        if (ock::ubs::GlobalSetting::UBS_MONITOR_ENABLE) {
             m_recorder_vec.reset(new std::array<Recorder, TRACE_STATE_TYPE_MAX>());
             for (auto &r : *m_recorder_vec) {
                 r.Reset();
@@ -166,7 +169,21 @@ public:
         return mReTxCount.load(std::memory_order_relaxed);
     }
 
-    static ALWAYS_INLINE void OutputAllStats(std::ostringstream &oss, uint32_t pid)
+    /* Aggregated per-socket totals (summed across all UmqSocket in ArraySet).
+     * Filled by AggregatePerSocketStats() before OutputAllStats() so the KPI
+     * JSON includes sendPackets/receivePackets/sendBytes/receiveBytes/errorPackets/
+     * lostPackets without relying on the deleted global atomics. */
+    struct AggregatedStats {
+        uint64_t sendPackets = 0;
+        uint64_t receivePackets = 0;
+        uint64_t sendBytes = 0;
+        uint64_t receiveBytes = 0;
+        uint64_t errorPackets = 0;
+        uint64_t lostPackets = 0;
+    };
+
+    static ALWAYS_INLINE void OutputAllStats(std::ostringstream &oss, uint32_t pid,
+                                             const AggregatedStats &agg)
     {
         constexpr int timeBufSize = 32;
         time_t now = time(nullptr);
@@ -192,13 +209,35 @@ public:
             << "\":" << mActiveConnCount.load() << ",";
         oss << "\""
             << "reTxCount"
-            << "\":" << mReTxCount.load() << "";
+            << "\":" << mReTxCount.load() << ",";
+        oss << "\""
+            << "sendPackets"
+            << "\":" << agg.sendPackets << ",";
+        oss << "\""
+            << "receivePackets"
+            << "\":" << agg.receivePackets << ",";
+        oss << "\""
+            << "sendBytes"
+            << "\":" << agg.sendBytes << ",";
+        oss << "\""
+            << "receiveBytes"
+            << "\":" << agg.receiveBytes << ",";
+        oss << "\""
+            << "errorPackets"
+            << "\":" << agg.errorPackets << ",";
+        oss << "\""
+            << "lostPackets"
+            << "\":" << agg.lostPackets << "";
 
         oss << "}"
             << "}";
     }
 
     static void UpdateReTxCount(umq_trans_mode_t umq_trans_mode);
+
+    /* Sum per-socket Recorder values across all UmqSocket in ArraySet<Socket>.
+     * Implemented in statistics.cpp (has access to ArraySet and UmqSocket). */
+    static void AggregatePerSocketStats(AggregatedStats &out);
 
     // data plane interface, caller ensure input validation
     ALWAYS_INLINE void UpdateTraceStats(enum trace_stats_type type, uint32_t value)
@@ -216,6 +255,9 @@ public:
             case TX_PACKET_COUNT:
             case RX_BYTE_COUNT:
             case TX_BYTE_COUNT:
+            case BIGDATA_CTRL_RECV_COUNT:
+            case BIGDATA_READ_COUNT:
+            case BIGDATA_CTRL_SEND_COUNT:
                 if (m_recorder_vec != nullptr) {
                     (*m_recorder_vec)[type].Update(value);
                 }
@@ -255,8 +297,8 @@ public:
     {
         const static char *state_type_str[TRACE_STATE_TYPE_MAX] = {
             "totalConnections", "activeConnections", "sendPackets",  "receivePackets",
-            "sendBytes",        "receiveBytes",
-        };
+            "sendBytes",        "receiveBytes",      "bigdataCtrlRecv", "bigdataRead",
+            "bigdataCtrlSend"};
 
         return state_type_str[type];
     }
@@ -269,6 +311,9 @@ public:
                 data->recvPackets = 0;
                 data->sendBytes = 0;
                 data->recvBytes = 0;
+                data->bigdataCtrlRecv = 0;
+                data->bigdataRead = 0;
+                data->bigdataCtrlSend = 0;
                 data->errorPackets = 0;
                 data->lostPackets = 0;
             }
@@ -278,6 +323,9 @@ public:
         data->recvPackets = (*m_recorder_vec)[RX_PACKET_COUNT].GetCnt();
         data->sendBytes = (*m_recorder_vec)[TX_BYTE_COUNT].GetCnt();
         data->recvBytes = (*m_recorder_vec)[RX_BYTE_COUNT].GetCnt();
+        data->bigdataCtrlRecv = (*m_recorder_vec)[BIGDATA_CTRL_RECV_COUNT].GetCnt();
+        data->bigdataRead = (*m_recorder_vec)[BIGDATA_READ_COUNT].GetCnt();
+        data->bigdataCtrlSend = (*m_recorder_vec)[BIGDATA_CTRL_SEND_COUNT].GetCnt();
         data->errorPackets = 0;
         data->lostPackets = 0;
     }

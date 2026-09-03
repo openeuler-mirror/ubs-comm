@@ -186,9 +186,9 @@ protected:
         LockRegistry::RegisterDefaultOps();
         ArraySet<Socket>::GetInstance().Init();
         GlobalSetting::UBS_ENABLE_SHARE_JFR = false;
-        GlobalSetting::UBS_TRACE_ENABLED = false;
+        GlobalSetting::UBS_MONITOR_ENABLE = false;
         GlobalSetting::UBS_SPLIT_TRACE_ENABLED = false;
-        GlobalSetting::UBS_STAT_ENABLE = true; /* 计数器可观测: cqe_err/poll_err */
+        GlobalSetting::UBS_MONITOR_ENABLE = true; /* 计数器可观测: cqe_err/poll_err */
         GlobalSetting::UBS_RX_DEPTH = TEST_RX_DEPTH;
         UmqSetting::UMQ_TP_TYPE = POOL;
         ResetMockState();
@@ -202,7 +202,7 @@ protected:
         LibcApi::shutdown_ptr = nullptr;
         UmqSetting::UMQ_TP_TYPE = POOL;
         GlobalSetting::UBS_ENABLE_SHARE_JFR = true; /* 恢复默认 */
-        GlobalSetting::UBS_TRACE_ENABLED = true;
+        GlobalSetting::UBS_MONITOR_ENABLE = true;
         GlobalSetting::UBS_SPLIT_TRACE_ENABLED = false;
         GlobalSetting::UBS_RX_DEPTH = TEST_RX_DEPTH;
         errno = 0;
@@ -903,14 +903,14 @@ TEST_F(UmqDataRxOpsTest, PollRx_TraceEnabledWithoutStatsMgr_NoTraceUpdate)
     char *buf_data = AllocBufData(TEST_DATA_SIZE);
     m_qbuf.buf_data = buf_data;
     m_qbuf.data_size = TEST_DATA_SIZE;
-    GlobalSetting::UBS_TRACE_ENABLED = true; /* 无 ext -> GetStatsMgr 为 nullptr, 内层不进入 */
+    GlobalSetting::UBS_MONITOR_ENABLE = true; /* 无 ext -> GetStatsMgr 为 nullptr, 内层不进入 */
     MOCKER_CPP(::umq_poll).stubs().will(invoke(&MockUmqPoll));
     SocketPtr sock = MakeSock();
 
     int ret = ops.PollRx(sock);
     EXPECT_EQ(ret, 0);
     EXPECT_EQ(ops.block_cache_.GetCacheLen(), TEST_DATA_SIZE);
-    GlobalSetting::UBS_TRACE_ENABLED = false;
+    GlobalSetting::UBS_MONITOR_ENABLE = false;
     FreeBufData(buf_data);
 }
 

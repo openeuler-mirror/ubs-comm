@@ -111,7 +111,7 @@ int DataRxOps::PollRx(const SocketPtr &sock)
             PROF_END(UMQ_BUF_FREE, true);
             continue;
         }
-        if (GlobalSetting::UBS_TRACE_ENABLED) {
+        if (GlobalSetting::UBS_MONITOR_ENABLE) {
             if (auto *mgr = sockBase->GetStatsMgr()) {
                 mgr->UpdateTraceStats(Statistics::StatsMgr::RX_PACKET_COUNT, 1);
             }

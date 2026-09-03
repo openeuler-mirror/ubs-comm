@@ -189,7 +189,7 @@ protected:
         LockRegistry::RegisterDefaultOps();
         ArraySet<Socket>::GetInstance().Init();
         GlobalSetting::UBS_ENABLE_SHARE_JFR = false;
-        GlobalSetting::UBS_TRACE_ENABLED = false;
+        GlobalSetting::UBS_MONITOR_ENABLE = false;
         GlobalSetting::UBS_RNR_BACKPRESSURE_ENABLED = true;
         GlobalSetting::UBS_RNR_FATAL_TIMEOUT_MS = 0;
         GlobalSetting::UBS_ENABLE_SHARE_JFR = false;

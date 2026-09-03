@@ -139,6 +139,9 @@ struct __attribute__((packed)) CLISocketData {
     uint64_t sendBytes;
     uint64_t errorPackets;
     uint64_t lostPackets;
+    uint64_t bigdataCtrlRecv;
+    uint64_t bigdataRead;
+    uint64_t bigdataCtrlSend;
 };
 
 struct __attribute__((packed)) CLITxStatData {
