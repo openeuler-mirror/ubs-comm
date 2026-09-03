@@ -464,6 +464,13 @@ public:
                 break;
             case CLITypeParam::PROF_OP_INTERVAL: {
                 uint16_t newInterval = static_cast<uint16_t>(header.mValue);
+                /* 范围须与 DumpThread 的 clamp 及环境变量校验规则(1~5)一致；
+                 * 越界直接拒绝，避免写入后被 DumpThread 静默回退默认值造成"不生效" */
+                if (newInterval < 1 || newInterval > 5) {
+                    delayHeader.retCode = -1;
+                    UBS_VLOG_WARN("Invalid prof dump interval: %u, must be 1~5 minutes.", newInterval);
+                    break;
+                }
                 GlobalSetting::UBS_PROF_DUMP_INTERVAL_MIN = newInterval;
                 break;
             }

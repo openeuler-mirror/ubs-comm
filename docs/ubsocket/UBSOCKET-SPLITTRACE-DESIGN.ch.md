@@ -890,7 +890,7 @@ ubstat 工具通过 Unix domain socket 连接到目标进程, 发送 `CLICommand
 | `--sample-rate <N>` | `SPLIT_TRACE_OP_SET_SAMPLE_RATE` (新增) | N (1~1000) | 设置 `UBS_SPLIT_TRACE_SAMPLE_RATE` |
 | `--drain-interval <ms>` | `SPLIT_TRACE_OP_SET_DRAIN_INTERVAL` (新增) | ms (1~10000) | 设置 `UBS_SPLIT_TRACE_DRAIN_INTERVAL_MS` |
 
-> **设计约束**: `CLIControlHeader` 仅有一个 `mValue` 字段, 因此 `--sample-rate` 和 `--drain-interval` 需分两次 CLI 调用设置。这与 `delay` 命令 (`-t interval -v 3` 或 `-t path -e /tmp`) 的单次单操作模式一致。
+> **设计约束**: `CLIControlHeader` 仅有一个 `mValue` 字段, 因此 `--sample-rate` 和 `--drain-interval` 需分两次 CLI 调用设置。这与 `delay` 命令 (`-t interval -v 3` 或 `-t path -v /tmp`) 的单次单操作模式一致。
 
 **`ProcessSplitTraceRequest` 处理逻辑**:
 

@@ -2601,13 +2601,38 @@ TEST_F(StatisticsListenerTest, DealDelayOperation_Disable_SetsProfEnableFalse)
 TEST_F(StatisticsListenerTest, DealDelayOperation_Interval_UpdatesInterval)
 {
     Statistics::Listener listener;
+    GlobalSetting::UBS_PROF_DUMP_INTERVAL_MIN = 1;
     CLIDelayHeader delayHeader;
     std::string outStr;
     CLIControlHeader header;
     header.mType = CLITypeParam::PROF_OP_INTERVAL;
+    header.mValue = 3.0;
+    listener.DealDelayOperation(delayHeader, outStr, header);
+    EXPECT_EQ(delayHeader.retCode, 0);
+    EXPECT_EQ(GlobalSetting::UBS_PROF_DUMP_INTERVAL_MIN, 3u);
+    GlobalSetting::UBS_PROF_DUMP_INTERVAL_MIN = 1;
+}
+
+TEST_F(StatisticsListenerTest, DealDelayOperation_Interval_OutOfRange_Rejected)
+{
+    Statistics::Listener listener;
+    GlobalSetting::UBS_PROF_DUMP_INTERVAL_MIN = 2;
+    CLIDelayHeader delayHeader;
+    std::string outStr;
+    CLIControlHeader header;
+    header.mType = CLITypeParam::PROF_OP_INTERVAL;
+    /* 超上限：须拒绝且不修改配置，避免 DumpThread clamp 后静默回退默认值 */
     header.mValue = 123.0;
     listener.DealDelayOperation(delayHeader, outStr, header);
-    EXPECT_EQ(GlobalSetting::UBS_PROF_DUMP_INTERVAL_MIN, 123u);
+    EXPECT_EQ(delayHeader.retCode, -1);
+    EXPECT_EQ(GlobalSetting::UBS_PROF_DUMP_INTERVAL_MIN, 2u);
+    /* 低于下限 */
+    delayHeader.retCode = 0;
+    header.mValue = 0.0;
+    listener.DealDelayOperation(delayHeader, outStr, header);
+    EXPECT_EQ(delayHeader.retCode, -1);
+    EXPECT_EQ(GlobalSetting::UBS_PROF_DUMP_INTERVAL_MIN, 2u);
+    GlobalSetting::UBS_PROF_DUMP_INTERVAL_MIN = 1;
 }
 
 TEST_F(StatisticsListenerTest, DealDelayOperation_Path_NonEmptyUpdatesPath)
