@@ -3,6 +3,8 @@
  * ubs-comm is licensed under the Mulan PSL v2.
  */
 
+#include <sys/resource.h>
+#include <algorithm>
 #include <gtest/gtest.h>
 
 #include <atomic>
@@ -85,7 +87,42 @@ TEST_F(ArraySetTest, Capacity_AfterInit)
     set.Init();
     uint32_t cap = set.Capacity();
     EXPECT_GT(cap, 0u);
-    EXPECT_LE(cap, 65536u);
+    /* issue #44: the ceiling follows RLIMIT_NOFILE up to 1M; 65536 was a hidden wall */
+    struct rlimit rl {};
+    ASSERT_EQ(getrlimit(RLIMIT_NOFILE, &rl), 0);
+    EXPECT_LE(cap, 1u << 20);
+    EXPECT_EQ(cap, std::min(static_cast<uint32_t>(rl.rlim_cur), 1u << 20));
+}
+
+/* issue #44: capacity used to be min(rlimit, 65536); a process allowed 1M fds still could not register
+ * fd >= 65536 and only found out at the first ubs_poll. Capacity must follow the rlimit up to 1M. */
+struct FdCapacityProbe : public Referable {};
+
+TEST_F(ArraySetTest, Capacity_FollowsRlimitAboveLegacy65536)
+{
+    struct rlimit saved {};
+    ASSERT_EQ(getrlimit(RLIMIT_NOFILE, &saved), 0);
+    constexpr rlim_t WANT = 70000;
+    if (saved.rlim_max != RLIM_INFINITY && saved.rlim_max < WANT) {
+        GTEST_SKIP() << "hard nofile limit " << saved.rlim_max << " below " << WANT;
+    }
+    struct rlimit rl = saved;
+    rl.rlim_cur = WANT;
+    ASSERT_EQ(setrlimit(RLIMIT_NOFILE, &rl), 0);
+
+    auto &set = ArraySet<FdCapacityProbe>::GetInstance();
+    const int init_ret = set.Init();
+    (void)setrlimit(RLIMIT_NOFILE, &saved);
+    ASSERT_EQ(init_ret, 0);
+    EXPECT_EQ(set.Capacity(), static_cast<uint32_t>(WANT));
+
+    auto *probe = new FdCapacityProbe();
+    const int last_fd = static_cast<int>(WANT) - 1;
+    set.OverrideItem(last_fd, probe);
+    EXPECT_EQ(set.GetItem(last_fd).Get(), probe);
+    EXPECT_EQ(set.GetItem(static_cast<int>(WANT)).Get(), nullptr);
+    set.OverrideItem(last_fd, nullptr);
+    set.DrainDeferredRelease();
 }
 
 // --- GetItem ---

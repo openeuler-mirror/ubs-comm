@@ -26,6 +26,21 @@ namespace ock {
 namespace ubs {
 
 constexpr auto MAX_READABLE_FD_COUNT = 0x10000U;
+constexpr uint64_t MAX_READABLE_RING_CAPACITY = 1ULL << 18;
+
+/*
+ * 可读事件注入环的容量：随 ArraySet<Socket> 容量取整到 2 的幂，下限保持旧值 64K，上限 256K（≈3MB，
+ * 覆盖 8W 链规格的 3 倍深度；再往上是底噪成本——nofile=1M 时 1M 槽要 12MB/dispatcher，见 issue #26）。
+ * 环是 MPSC，满时 Push 返回 false；若环比 fd 表小，同时可读的 socket 一多，可读通知就会被丢（issue #44）。
+ */
+inline uint64_t ReadableRingCapacityFor(uint64_t fd_capacity) noexcept
+{
+    uint64_t cap = MAX_READABLE_FD_COUNT;
+    while (cap < fd_capacity && cap < MAX_READABLE_RING_CAPACITY) {
+        cap <<= 1U;
+    }
+    return cap;
+}
 constexpr int MAX_EPOLL_WAIT_COUNT = 128;
 
 /*
