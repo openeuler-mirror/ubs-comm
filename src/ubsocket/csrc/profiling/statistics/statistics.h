@@ -475,6 +475,33 @@ public:
                 }
                 break;
             }
+            case CLITypeParam::PROF_OP_MODE: {
+                std::string newMode = pathPayload;
+                if (newMode != "fast" && newMode != "ext") {
+                    delayHeader.retCode = -1;
+                    UBS_VLOG_WARN("Invalid prof mode: %s, expected 'fast' or 'ext'", newMode.c_str());
+                    break;
+                }
+                if (GlobalSetting::UBS_PROF_MODE == newMode) {
+                    break; // 模式未变化，幂等返回
+                }
+                GlobalSetting::UBS_PROF_MODE = newMode;
+                if (GlobalSetting::UBS_PROF_ENABLE) {
+                    /* 已在运行 → Uninit + 按新模式重新 Init。
+                     * Uninit 先置 ubsocket_prof_enabled=0，切换窗口内打点静默，不会访问已析构的 tracer。 */
+                    Profiling::Uninit();
+                    ret = Profiling::Init(ProfilingTPId::UBSOCKET_PROF_COUNT,
+                                          GlobalSetting::UBS_PROF_DUMP_PATH.c_str(),
+                                          GlobalSetting::UBS_PROF_DUMP_INTERVAL_MIN);
+                    if (ret != UBS_OK) {
+                        GlobalSetting::UBS_PROF_ENABLE = false; /* 兜底：re-init 失败等同 disable */
+                        delayHeader.retCode = -1;
+                        UBS_VLOG_WARN("Profiling re-init with mode %s failed.", newMode.c_str());
+                    }
+                }
+                /* 未启用时只更新 GlobalSetting，下次 enable 按新模式生效 */
+                break;
+            }
             case CLITypeParam::INVALID:
             default:
                 delayHeader.retCode = -1;
@@ -486,7 +513,8 @@ public:
     void ProcessDelayRequest(int fd, CLIMessage &msg, CLIControlHeader header)
     {
         std::string pathPayload;
-        if (header.mType == CLITypeParam::PROF_OP_PATH && header.mDataSize > 0 && header.mDataSize <= PATH_MAX) {
+        if ((header.mType == CLITypeParam::PROF_OP_PATH || header.mType == CLITypeParam::PROF_OP_MODE) &&
+            header.mDataSize > 0 && header.mDataSize <= PATH_MAX) {
             std::vector<char> pathBuf(header.mDataSize + 1, '\0');
             if (SocketConnHelper::RecvSocketData(fd, pathBuf.data(), header.mDataSize,
                                                   LISTENER_SEND_RECV_TIMEOUT_MS) == static_cast<ssize_t>(header.mDataSize)) {

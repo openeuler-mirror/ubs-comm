@@ -135,6 +135,7 @@ static std::unordered_map<std::string, CLITypeParam> delayTypeNameToType = {
     {"reset", CLITypeParam::PROF_OP_RESET},
     {"interval", CLITypeParam::PROF_OP_INTERVAL},
     {"path", CLITypeParam::PROF_OP_PATH},
+    {"mode", CLITypeParam::PROF_OP_MODE},
 };
 
 CLITypeParam tranCliTypeParam(const std::string &name, CLITypeParam *type,
@@ -444,18 +445,36 @@ int CLIClient::ProcessDelayQuery(int sockfd, CLIMessage &response, CLIArgsParser
     CLIControlHeader header{};
     header.Reset();
     header.mCmdId = CLICommand::DELAY;
-    header.mValue = args.value;
     if (tranCliTypeParam(args.type, &header.mType, delayTypeNameToType) == CLITypeParam::INVALID) {
         CLI_LOG("Invalid type param for delay\n");
         return -1;
     }
 
+    /* 各操作取参并校验 */
+    std::string payloadStr;
     if (header.mType == CLITypeParam::PROF_OP_PATH) {
         if (args.enable.empty()) {
             CLI_LOG("set_path requires -e <path> argument\n");
             return -1;
         }
-        header.mDataSize = static_cast<uint32_t>(args.enable.size());
+        payloadStr = args.enable;
+    } else if (header.mType == CLITypeParam::PROF_OP_MODE) {
+        if (args.valueStr.empty()) {
+            CLI_LOG("set_mode requires -v <fast|ext> argument\n");
+            return -1;
+        }
+        payloadStr = args.valueStr;
+    } else if (header.mType == CLITypeParam::PROF_OP_INTERVAL) {
+        /* -v 现接受字符串参数，interval 需数字校验（解析阶段不再提前失败） */
+        try {
+            header.mValue = std::stod(args.valueStr);
+        } catch (...) {
+            CLI_LOG("Invalid interval value: %s, must be a number (1~5)\n", args.valueStr.c_str());
+            return -1;
+        }
+    }
+    if (!payloadStr.empty()) {
+        header.mDataSize = static_cast<uint32_t>(payloadStr.size());
     }
 
     if (SocketConnHelper::SendSocketData(sockfd, &header, sizeof(CLIControlHeader), cliclientIoTimeoutMs) !=
@@ -464,15 +483,16 @@ int CLIClient::ProcessDelayQuery(int sockfd, CLIMessage &response, CLIArgsParser
         return -1;
     }
 
-    if (header.mType == CLITypeParam::PROF_OP_PATH && header.mDataSize > 0) {
-        if (SocketConnHelper::SendSocketData(sockfd, args.enable.c_str(), header.mDataSize,
+    if (!payloadStr.empty() && header.mDataSize > 0) {
+        if (SocketConnHelper::SendSocketData(sockfd, payloadStr.c_str(), header.mDataSize,
                                               cliclientIoTimeoutMs) != static_cast<ssize_t>(header.mDataSize)) {
-            CLI_LOG("Failed to send path payload\n");
+            CLI_LOG("Failed to send payload\n");
             return -1;
         }
     }
 
-    if (header.mType == CLITypeParam::PROF_OP_INTERVAL || header.mType == CLITypeParam::PROF_OP_PATH) {
+    if (header.mType == CLITypeParam::PROF_OP_INTERVAL || header.mType == CLITypeParam::PROF_OP_PATH ||
+        header.mType == CLITypeParam::PROF_OP_MODE) {
         if (SocketConnHelper::RecvSocketData(sockfd, &header, sizeof(CLIControlHeader), cliclientIoTimeoutMs) !=
             sizeof(CLIControlHeader)) {
             CLI_LOG("Failed to recv CLIControlHeader\n");
