@@ -54,7 +54,7 @@ public:
     static Result GenerateSocketCommOps(const SocketPtr &sock);
 
 public:
-    /* Per-link statistics (8 recorders, 72 B) only exist when UBS_TRACE_ENABLED:
+    /* Per-link statistics (8 recorders, 72 B) only exist when UBS_MONITOR_ENABLE:
      * every UpdateTraceStats call site is gated by that flag, and the flag is
      * fixed at process init, so a socket created with tracing off can never be
      * asked to record. Allocated once here (not lazily on the data path); the
@@ -62,7 +62,7 @@ public:
      * tracing is off (the common production setting). */
     SocketBase(int fd, SocketType type) : Socket(fd, type)
     {
-        if (GlobalSetting::UBS_TRACE_ENABLED) {
+        if (GlobalSetting::UBS_MONITOR_ENABLE) {
             SocketExt *ext = EnsureExt();
             if (ext != nullptr) {
                 ext->stats_mgr = new (std::nothrow) Statistics::StatsMgr();
@@ -72,7 +72,7 @@ public:
 
     ~SocketBase() override
     {
-        if (GlobalSetting::UBS_TRACE_ENABLED) {
+        if (GlobalSetting::UBS_MONITOR_ENABLE) {
             Statistics::StatsMgr::SubMConnCount();
             if (IsClient()) {
                 Statistics::StatsMgr::SubMActiveConnCount();
@@ -230,7 +230,7 @@ public:
         umq::DataPlaneEntry *e = umq::DataPlaneTable::Live(raw_socket_);
         return e != nullptr ? e->rxw.GetRxOps() : nullptr;
     }
-    /* nullptr when UBS_TRACE_ENABLED is off — callers on the data path are
+    /* nullptr when UBS_MONITOR_ENABLE is off — callers on the data path are
      * gated by that flag; CLI/output readers must null-check. */
     Statistics::StatsMgr *GetStatsMgr()
     {

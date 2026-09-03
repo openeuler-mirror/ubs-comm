@@ -114,7 +114,7 @@ protected:
     {
         LockRegistry::RegisterDefaultOps();
         ArraySet<Socket>::GetInstance().Init();
-        GlobalSetting::UBS_TRACE_ENABLED = false;
+        GlobalSetting::UBS_MONITOR_ENABLE = false;
         savedReadv_ = LibcApi::readv_ptr;
         savedRecv_ = LibcApi::recv_ptr;
         // Set recv_ptr to a safe mock (some tests reach recv path)
@@ -441,7 +441,7 @@ TEST_F(DataRxTest, ReadV_RxDataSet_Success_ReturnsData)
 TEST_F(DataRxTest, ReadV_RxDataSet_Success_WithTraceEnabled)
 {
     auto sock = MakeSocket(42, SOCK_STAT_INIT);
-    GlobalSetting::UBS_TRACE_ENABLED = true;
+    GlobalSetting::UBS_MONITOR_ENABLE = true;
     MockDataRxOps rxOps;
     char blockBuf[1024];
     Block block(blockBuf, sizeof(blockBuf));
@@ -457,7 +457,7 @@ TEST_F(DataRxTest, ReadV_RxDataSet_Success_WithTraceEnabled)
     iov.iov_len = sizeof(blockBuf);
     auto ret = rx.ReadV(sock, &iov, 1);
     EXPECT_GT(ret, 0);
-    GlobalSetting::UBS_TRACE_ENABLED = false;
+    GlobalSetting::UBS_MONITOR_ENABLE = false;
 }
 
 // ==================== GetRxOps ====================

@@ -75,16 +75,16 @@ protected:
         LockRegistry::RegisterDefaultOps();
         ArraySet<Socket>::GetInstance().Init();
         GlobalSetting::UBS_ENABLE_SHARE_JFR = false;
-        GlobalSetting::UBS_TRACE_ENABLED = false;
-        GlobalSetting::UBS_STAT_ENABLE = false;
+        GlobalSetting::UBS_MONITOR_ENABLE = false;
+        GlobalSetting::UBS_MONITOR_ENABLE = false;
     }
 
     void TearDown() override
     {
         GlobalMockObject::verify();
         ArraySet<Socket>::GetInstance().ReleaseAll();
-        GlobalSetting::UBS_TRACE_ENABLED = true;
-        GlobalSetting::UBS_STAT_ENABLE = true;
+        GlobalSetting::UBS_MONITOR_ENABLE = true;
+        GlobalSetting::UBS_MONITOR_ENABLE = true;
         errno = 0;
     }
 
@@ -880,10 +880,10 @@ TEST_F(SocketBaseTest, HandshakeCtxDtor_DeletesConnector)
     delete hs; /* 触发 delete connector + connector = nullptr */
 }
 
-/* 构造+析构 trace 路径：UBS_TRACE_ENABLED 下分配 stats_mgr，client 角色走活跃连接计数 */
+/* 构造+析构 trace 路径：UBS_MONITOR_ENABLE 下分配 stats_mgr，client 角色走活跃连接计数 */
 TEST_F(SocketBaseTest, ConstructorTraceEnabled_DestructorReleasesActiveConnCount)
 {
-    GlobalSetting::UBS_TRACE_ENABLED = true;
+    GlobalSetting::UBS_MONITOR_ENABLE = true;
     {
         umq::UmqSocketPtr sock = NewUmqSocket();
         SocketBase *sockBase = dynamic_cast<SocketBase *>(sock.Get());
@@ -892,7 +892,7 @@ TEST_F(SocketBaseTest, ConstructorTraceEnabled_DestructorReleasesActiveConnCount
         EXPECT_NE(sockBase->GetStatsMgr(), nullptr); /* 构造时按 trace 使能分配 */
         sockBase->EnsureExt()->conn_info.type_fd = 1; /* 标记为 client 角色 */
     }
-    GlobalSetting::UBS_TRACE_ENABLED = false;
+    GlobalSetting::UBS_MONITOR_ENABLE = false;
 }
 
 /* NotifyReadable：尚未注册 epoll → 返回错误 */

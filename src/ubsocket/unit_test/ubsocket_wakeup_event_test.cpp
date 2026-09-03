@@ -45,7 +45,7 @@ protected:
     {
         LockRegistry::RegisterDefaultOps();
         ArraySet<Socket>::GetInstance().Init();
-        GlobalSetting::UBS_TRACE_ENABLED = false;
+        GlobalSetting::UBS_MONITOR_ENABLE = false;
         LibcApi::close_ptr = ::close;
         LibcApi::read_ptr = ::read;
         epoll_fd_ = epoll_create1(EPOLL_CLOEXEC);

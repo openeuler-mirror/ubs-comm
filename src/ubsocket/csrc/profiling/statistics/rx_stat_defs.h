@@ -16,7 +16,7 @@
  *   A) Poll 阶段失败 (umq_poll / refill)
  *   B) CQE 处理阶段 (RX buf status 异常)
  *   C) 数据提取阶段 (RxDataSet 失败)
- * 作用域：per-socket, 惰性分配（UBS_STAT_ENABLE=on 时才 new）。
+ * 作用域：per-socket, 惰性分配（UBS_MONITOR_ENABLE=on 时才 new）。
  */
 
 #ifndef UBS_COMM_RX_STAT_DEFS_H

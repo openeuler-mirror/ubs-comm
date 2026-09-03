@@ -19,7 +19,7 @@
  *      —— 提交成功但发送完成失败（对端 RNR / ACK 超时 / 远端错误 / 本端错误 / 流控失败）。
  * 维度：失败原因桶 PostErr（9 桶）+ 完成异常桶 CqeErr（6 桶）。
  * 范围：只覆盖发送方向；接收方向（RX 数据面 umq_poll）不在此范畴。
- * 作用域：per-socket, 惰性分配（UBS_STAT_ENABLE=on 时才 new）。
+ * 作用域：per-socket, 惰性分配（UBS_MONITOR_ENABLE=on 时才 new）。
  */
 
 #ifndef UBS_COMM_TX_STAT_DEFS_H

@@ -40,6 +40,9 @@
 
 namespace Statistics {
 
+/* Forward declaration: implemented in statistics.cpp, declared in statistics.h */
+void ExportStatsSnapshot(const std::string &path, uint32_t pid, uint64_t perFileThresholdMB);
+
 class PrintStatsMgr {
 public:
     static ALWAYS_INLINE PrintStatsMgr *GetPrintStatsMgr()
@@ -53,8 +56,11 @@ public:
         std::ostringstream oss;
         PrintStatsMgr *mgr = GetPrintStatsMgr();
         StatsMgr::UpdateReTxCount(mgr->m_trans_mode);
-        StatsMgr::OutputAllStats(oss, mgr->pidVal);
+        StatsMgr::AggregatedStats agg;
+        StatsMgr::AggregatePerSocketStats(agg);
+        StatsMgr::OutputAllStats(oss, mgr->pidVal, agg);
         mgr->OutputJSON(oss);
+        ExportStatsSnapshot(mgr->ubsocketTraceFilePath, mgr->pidVal, mgr->ubsocketPerFileThreshold);
     }
 
     static void PrintStatsMgrEventLoop()
@@ -71,33 +77,11 @@ public:
                 mgr->ProcessStats();
             }
             mgr->DrainExternalLines();  // 在锁外执行，避免递归加锁
-            std::function<void()> export_fn;
-            uint32_t export_interval = 0;
-            {
-                std::lock_guard<std::mutex> lock(mgr->m_mutex);
-                export_fn = mgr->m_periodic_export_fn_;
-                export_interval = mgr->m_export_interval_sec_;
-            }
-            if (export_fn && export_interval > 0) {
-                time_t now = time(nullptr);
-                if (static_cast<uint64_t>(now - mgr->m_last_export_time_) >= export_interval) {
-                    export_fn();
-                    mgr->m_last_export_time_ = now;
-                }
-            }
             std::unique_lock<std::mutex> lock(mgr->m_mutex);
             mgr->m_cv.wait_for(lock, std::chrono::seconds(mgr->ubsocketTraceTime),
                                [mgr] { return !mgr->m_running || !mgr->m_ext_lines_.empty(); });
         }
         mgr->DrainExternalLines();  // 退出前刷净
-        std::function<void()> export_fn;
-        {
-            std::lock_guard<std::mutex> lock(mgr->m_mutex);
-            export_fn = mgr->m_periodic_export_fn_;
-        }
-        if (export_fn) {
-            export_fn();
-        }
     }
 
     static void StartStatsCollection(uint64_t traceTime, const std::string &tracePath, uint64_t diskLimitMB,
@@ -220,36 +204,6 @@ public:
             mgr->m_cv.notify_all();
             std::thread *t = mgr->m_event_loop;
             mgr->m_event_loop = nullptr;
-            lock.unlock();
-            t->join();
-            delete t;
-        }
-    }
-
-    /* StatExporter 调用：注册周期导出回调, 复用本后台线程。 */
-    void SetPeriodicExport(std::function<void()> fn, uint32_t intervalSec) noexcept
-    {
-        std::lock_guard<std::mutex> lock(m_mutex);
-        m_periodic_export_fn_ = std::move(fn);
-        m_export_interval_sec_ = intervalSec;
-        m_last_export_time_ = time(nullptr);
-        if (m_event_loop == nullptr) {
-            m_running = true;
-            m_event_loop = new std::thread(PrintStatsMgrEventLoop);
-        }
-    }
-
-    /* StatExporter 调用：注销周期导出回调。 */
-    void ClearPeriodicExport() noexcept
-    {
-        std::unique_lock<std::mutex> lock(m_mutex);
-        m_periodic_export_fn_ = nullptr;
-        m_export_interval_sec_ = 0;
-        if (!m_trace_active_ && !m_ext_active_ && m_event_loop != nullptr) {
-            m_running = false;
-            m_cv.notify_all();
-            std::thread *t = m_event_loop;
-            m_event_loop = nullptr;
             lock.unlock();
             t->join();
             delete t;
@@ -426,11 +380,6 @@ private:
     int m_ext_fd_ = -1;
     uint64_t m_ext_written_ = 0;
     uint64_t m_ext_max_bytes_ = 64ULL * 1024 * 1024;
-
-    /* StatExporter 周期导出 */
-    std::function<void()> m_periodic_export_fn_;
-    uint32_t m_export_interval_sec_ = 0;
-    time_t m_last_export_time_ = 0;
 };
 
 }; // namespace Statistics

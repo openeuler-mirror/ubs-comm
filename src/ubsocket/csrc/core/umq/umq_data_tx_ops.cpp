@@ -168,7 +168,7 @@ int DataTxOps::PostSend(const SocketPtr &sock, uintptr_t buf, uint32_t batch, co
         tx_queue_avail_num_.fetch_sub(batch, std::memory_order_acq_rel);
         TxCqePoller::Instance().MarkActive(sock);
         PROF_END(CORE_WRITE_UMQ_POST, true);
-        if (GlobalSetting::UBS_TRACE_ENABLED) {
+        if (GlobalSetting::UBS_MONITOR_ENABLE) {
             SocketBasePtr sockptr = RefConvert<Socket, SocketBase>(sock);
             if (auto *mgr = sockptr->GetStatsMgr()) {
                 mgr->UpdateTraceStats(Statistics::StatsMgr::TX_PACKET_COUNT, batch);
@@ -292,7 +292,7 @@ int DataTxOps::PostSend(const SocketPtr &sock, uintptr_t buf, uint32_t batch, co
             uint32_t buf_num = 0;
             tx_total_len -= HandleBadQBuf(sock, tx_buf_list, bad_qbuf, head_qbuf, batch, _unsolicited_wr_num,
                                           _unsolicited_bytes, _unsignaled_wr_num, &buf_num);
-            if (GlobalSetting::UBS_TRACE_ENABLED && buf_num > 0) {
+            if (GlobalSetting::UBS_MONITOR_ENABLE && buf_num > 0) {
                 SocketBasePtr sockptr = RefConvert<Socket, SocketBase>(sock);
                 if (auto *mgr = sockptr->GetStatsMgr()) {
                     mgr->UpdateTraceStats(Statistics::StatsMgr::TX_PACKET_COUNT, buf_num);

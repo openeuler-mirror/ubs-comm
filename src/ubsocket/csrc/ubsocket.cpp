@@ -22,7 +22,6 @@
 #include "include/ubsocket.h"
 #include "profiling/probe/probe_manager.h"
 #include "profiling/statistics/statistics.h"
-#include "profiling/statistics/stat_exporter.h"
 #include "profiling/statistics/ubsocket_print_stats_mgr.h"
 #include "profiling/trace/ubsocket_trace.h"
 #include "ubsocket_struct_helper.h"
@@ -199,25 +198,16 @@ UBS_API int ubsocket_init(u_init_options_t *options)
                                                             -1);
     }
 
-    /* StatExporter: 后台自动导出统计快照 */
-    if (!GlobalSetting::UBS_STAT_EXPORT_PATH.empty()) {
-        StatExportConfig exportCfg;
-        exportCfg.export_path = GlobalSetting::UBS_STAT_EXPORT_PATH;
-        exportCfg.interval_sec = GlobalSetting::UBS_STAT_EXPORT_INTERVAL;
-        exportCfg.copies = GlobalSetting::UBS_STAT_EXPORT_COPIES;
-        StatExporter::Instance().Init(exportCfg);
-    }
-
     /* last step: set initialized */
     GlobalSetting::UBS_INITED = true;
 
     UBS_VLOG_DEBUG("UBSOCKET_ASYNC_ACCEPT_ENABLE:%d\n", GlobalSetting::AsyncAcceptorEnabled() ? 1 : 0);
     /* do trace log initial */
-    if (GlobalSetting::UBS_TRACE_ENABLED) {
+    if (GlobalSetting::UBS_MONITOR_ENABLE) {
         umq_trans_mode_t transMode = umq::UmqSetting::UMQ_TRANS_MODE;
-        Statistics::PrintStatsMgr::StartStatsCollection(GlobalSetting::UBS_TRACE_TIME,
-                                                        GlobalSetting::UBS_TRACE_FILE_PATH,
-                                                        GlobalSetting::UBS_TRACE_DISK_LIMIT_MB, transMode);
+        Statistics::PrintStatsMgr::StartStatsCollection(GlobalSetting::UBS_MONITOR_INTERVAL,
+                                                        GlobalSetting::UBS_MONITOR_FILE_PATH,
+                                                        GlobalSetting::UBS_MONITOR_FILE_SIZE_MB, transMode);
     }
     /* SplitTrace: lazy init — memory allocated when feature enabled, not at init */
     if (GlobalSetting::UBS_SPLIT_TRACE_ENABLED) {
@@ -255,12 +245,22 @@ void ubsocket_uninit()
     /* SplitTrace: stop drain thread, then release pool memory */
     SplitTraceDrainThread::Instance().Stop();
     GlobalTracePool::Instance().DestroyPool();
-    if (GlobalSetting::UBS_TRACE_ENABLED) {
+#ifdef UBS_SPLIT_TRACE_ENABLED_COMPILE
+    /* do trace log destroy */
+    if (GlobalSetting::UBS_SPLIT_TRACE_ENABLED) {
+        if ((GlobalSetting::UBS_SPLIT_TRACE_LEVEL & SplitTraceLevel::LEVEL_UBSOCKET) != SplitTraceLevel::LEVEL_NONE) {
+            TracePrintThread::Instance().Stop();
+            ArraySet<Socket>::GetInstance().ForEach([](int, Socket *sock) { TRACE_FLUSH(sock->GetSplitTrace()); });
+        }
+
+        if ((GlobalSetting::UBS_SPLIT_TRACE_LEVEL & SplitTraceLevel::LEVEL_UMQ) != SplitTraceLevel::LEVEL_NONE) {
+            UmqApi::umq_stats_trace_stop();
+        }
+    }
+#endif
+    if (GlobalSetting::UBS_MONITOR_ENABLE) {
         Statistics::PrintStatsMgr::StopStatsCollection();
     }
-
-    /* StatExporter: 退出前最后一次导出 + 注销回调 */
-    StatExporter::Instance().Finalize();
 
     // 用户需要在程序退出时调用 ubsocket_uninit 保证所有的 socket ref 释放，否则会延迟至 ArraySet 单例析构。在 brpc 场
     // 景下，由于 brpc worker 不会主动 join, worker 可能仍会尝试访问 ArraySet<Socket> 或者 ArraySet<EventPoll>

@@ -114,7 +114,7 @@ protected:
         errno = 0;
         LockRegistry::RegisterDefaultOps();
         GlobalSetting::UBS_ENABLE_SHARE_JFR = false;
-        GlobalSetting::UBS_TRACE_ENABLED = false;
+        GlobalSetting::UBS_MONITOR_ENABLE = false;
         GlobalSetting::UBS_PORT_COOLDOWN_SEC = 60;
         ArraySet<Socket>::GetInstance().Init();
 

@@ -86,7 +86,7 @@ protected:
     {
         LockRegistry::RegisterDefaultOps();
         ArraySet<Socket>::GetInstance().Init();
-        GlobalSetting::UBS_TRACE_ENABLED = false;
+        GlobalSetting::UBS_MONITOR_ENABLE = false;
         if (g_socket_epoll_lock == nullptr) {
             g_socket_epoll_lock = LockRegistry::RW_LOCK_OPS.create();
         }
@@ -177,7 +177,7 @@ protected:
     {
         LockRegistry::RegisterDefaultOps();
         ArraySet<Socket>::GetInstance().Init();
-        GlobalSetting::UBS_TRACE_ENABLED = false;
+        GlobalSetting::UBS_MONITOR_ENABLE = false;
         epoll_fd_ = epoll_create1(EPOLL_CLOEXEC);
         ASSERT_GE(epoll_fd_, 0);
         LibcApi::close_ptr = ::close;
@@ -512,7 +512,7 @@ protected:
     {
         LockRegistry::RegisterDefaultOps();
         ArraySet<Socket>::GetInstance().Init();
-        GlobalSetting::UBS_TRACE_ENABLED = false;
+        GlobalSetting::UBS_MONITOR_ENABLE = false;
         GlobalSetting::UBS_ENABLE_SHARE_JFR = false;
         LibcApi::close_ptr = ::close;
         LibcApi::read_ptr = ::read;
@@ -563,7 +563,7 @@ protected:
     {
         LockRegistry::RegisterDefaultOps();
         ArraySet<Socket>::GetInstance().Init();
-        GlobalSetting::UBS_TRACE_ENABLED = false;
+        GlobalSetting::UBS_MONITOR_ENABLE = false;
         GlobalSetting::UBS_ENABLE_SHARE_JFR = false;
         LibcApi::close_ptr = ::close;
     }
@@ -610,7 +610,7 @@ protected:
     {
         LockRegistry::RegisterDefaultOps();
         ArraySet<Socket>::GetInstance().Init();
-        GlobalSetting::UBS_TRACE_ENABLED = false;
+        GlobalSetting::UBS_MONITOR_ENABLE = false;
         epoll_fd_ = epoll_create1(EPOLL_CLOEXEC);
         ASSERT_GE(epoll_fd_, 0);
         LibcApi::close_ptr = ::close;
@@ -757,7 +757,7 @@ protected:
     {
         LockRegistry::RegisterDefaultOps();
         ArraySet<Socket>::GetInstance().Init();
-        GlobalSetting::UBS_TRACE_ENABLED = false;
+        GlobalSetting::UBS_MONITOR_ENABLE = false;
         epoll_fd_ = epoll_create1(EPOLL_CLOEXEC);
         ASSERT_GE(epoll_fd_, 0);
         LibcApi::close_ptr = ::close;
@@ -890,7 +890,7 @@ protected:
     {
         LockRegistry::RegisterDefaultOps();
         ArraySet<Socket>::GetInstance().Init();
-        GlobalSetting::UBS_TRACE_ENABLED = false;
+        GlobalSetting::UBS_MONITOR_ENABLE = false;
         GlobalSetting::UBS_TX_UNIFIED_POLL_ENABLED = false;
         LibcApi::close_ptr = ::close;
         LibcApi::read_ptr = ::read;
@@ -1315,7 +1315,7 @@ protected:
     {
         LockRegistry::RegisterDefaultOps();
         ArraySet<Socket>::GetInstance().Init();
-        GlobalSetting::UBS_TRACE_ENABLED = false;
+        GlobalSetting::UBS_MONITOR_ENABLE = false;
         GlobalSetting::UBS_ENABLE_SHARE_JFR = false;
         LibcApi::close_ptr = ::close;
     }
@@ -1340,7 +1340,7 @@ protected:
     {
         LockRegistry::RegisterDefaultOps();
         ArraySet<Socket>::GetInstance().Init();
-        GlobalSetting::UBS_TRACE_ENABLED = false;
+        GlobalSetting::UBS_MONITOR_ENABLE = false;
         GlobalSetting::UBS_ENABLE_SHARE_JFR = false;
         LibcApi::close_ptr = ::close;
         LibcApi::read_ptr = ::read;
@@ -1456,7 +1456,7 @@ protected:
     {
         LockRegistry::RegisterDefaultOps();
         ArraySet<Socket>::GetInstance().Init();
-        GlobalSetting::UBS_TRACE_ENABLED = false;
+        GlobalSetting::UBS_MONITOR_ENABLE = false;
         epoll_fd_ = epoll_create1(EPOLL_CLOEXEC);
         ASSERT_GE(epoll_fd_, 0);
         LibcApi::close_ptr = ::close;
@@ -1554,7 +1554,7 @@ protected:
     {
         LockRegistry::RegisterDefaultOps();
         ArraySet<Socket>::GetInstance().Init();
-        GlobalSetting::UBS_TRACE_ENABLED = false;
+        GlobalSetting::UBS_MONITOR_ENABLE = false;
         GlobalSetting::UBS_ENABLE_SHARE_JFR = false;
         GlobalSetting::UBS_TX_UNIFIED_POLL_ENABLED = false;
         LibcApi::close_ptr = ::close;
@@ -1591,7 +1591,7 @@ protected:
     {
         LockRegistry::RegisterDefaultOps();
         ArraySet<Socket>::GetInstance().Init();
-        GlobalSetting::UBS_TRACE_ENABLED = false;
+        GlobalSetting::UBS_MONITOR_ENABLE = false;
         epoll_fd_ = epoll_create1(EPOLL_CLOEXEC);
         ASSERT_GE(epoll_fd_, 0);
         LibcApi::close_ptr = ::close;
@@ -2036,7 +2036,7 @@ protected:
     {
         LockRegistry::RegisterDefaultOps();
         ArraySet<Socket>::GetInstance().Init();
-        GlobalSetting::UBS_TRACE_ENABLED = false;
+        GlobalSetting::UBS_MONITOR_ENABLE = false;
         GlobalSetting::UBS_ENABLE_SHARE_JFR = false;
         GlobalSetting::UBS_TX_UNIFIED_POLL_ENABLED = false;
         LibcApi::close_ptr = ::close;

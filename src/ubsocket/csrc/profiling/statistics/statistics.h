@@ -1264,6 +1264,12 @@ private:
     umq_trans_mode_t m_trans_mode;
 };
 
+/* Export StatsMgr + TxStatReporter + RxStatReporter snapshot to a single text file.
+ * Called by PrintStatsMgr::ProcessStats each cycle. Format: timestamp header + three
+ * statistics sections (same as CLI output, plain text, no ANSI codes).
+ * File rotation: same strategy as KPI JSON (overwrite-style, 2 files max). */
+void ExportStatsSnapshot(const std::string &path, uint32_t pid, uint64_t perFileThresholdMB);
+
 }; // namespace Statistics
 
 #endif

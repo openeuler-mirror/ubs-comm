@@ -236,7 +236,6 @@ TEST(UbsocketTest, InitCompletesWithBackendIsolated)
     GlobalSetting::UBS_PROF_ENABLE = true;
     GlobalSetting::UBS_PROBE_ENABLED = false;
     GlobalSetting::UBS_CLI_ENABLED = false;
-    GlobalSetting::UBS_STAT_EXPORT_PATH.clear();
     GlobalSetting::UBS_ALLOWED_PROTOCOL = UBS_PROTOCOL_TCP;
     MOCKER(&Profiling::Init).stubs().will(returnValue(0));
     MOCKER(&Profiling::Uninit).stubs().will(returnValue(0));
@@ -259,7 +258,6 @@ TEST(UbsocketTest, InitContinuesWhenAsyncAcceptorStartFails)
     GlobalSetting::UBS_PROF_ENABLE = false;
     GlobalSetting::UBS_PROBE_ENABLED = false;
     GlobalSetting::UBS_CLI_ENABLED = false;
-    GlobalSetting::UBS_STAT_EXPORT_PATH.clear();
     MOCKER(&umq::UmqBackend::Init).stubs().will(returnValue(static_cast<ock::ubs::Result>(UBS_OK)));
     MOCKER_CPP(&ExecutorService::Start).stubs().will(returnValue(false));
     EXPECT_EQ(UBS_OK, ubsocket_init(&options));

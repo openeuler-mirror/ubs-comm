@@ -376,7 +376,7 @@ Result Acceptor::DoAccept(int new_fd, const std::string &peerIp)
      * 钩子内收拢 EID 快照并释放协商 ops */
     newSocket->OnEstablished();
 
-    if (GlobalSetting::UBS_TRACE_ENABLED) {
+    if (GlobalSetting::UBS_MONITOR_ENABLE) {
         if (auto *mgr = newSocket->GetStatsMgr()) {
             mgr->UpdateTraceStats(Statistics::StatsMgr::CONN_COUNT, 1);
         }

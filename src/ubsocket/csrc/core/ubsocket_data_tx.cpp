@@ -138,7 +138,7 @@ ssize_t DataTx::WriteV(const SocketPtr &sock, const struct iovec *iov, int iovcn
         }
     }
 
-    if (GlobalSetting::UBS_TRACE_ENABLED) {
+    if (GlobalSetting::UBS_MONITOR_ENABLE) {
         SocketBasePtr sockptr = RefConvert<Socket, SocketBase>(sock);
         if (auto *mgr = sockptr->GetStatsMgr()) {
             mgr->UpdateTraceStats(Statistics::StatsMgr::TX_BYTE_COUNT, tx_total_len);
