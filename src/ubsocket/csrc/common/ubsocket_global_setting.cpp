@@ -50,6 +50,7 @@ uint32_t GlobalSetting::UBS_RNR_FATAL_TIMEOUT_MS = 60000;       /* rnr block fat
 bool GlobalSetting::UBS_READ_GEN_CHECK_ENABLED = false;       /* design §6: gradual rollout, default off */
 uint32_t GlobalSetting::UBS_BIG_PIN_TIMEOUT_MARGIN_MS = 1000; /* design §6: brpc times out first */
 uint32_t GlobalSetting::UBS_GRACE_MS = 100;                   /* design §4.3: two-stage release grace */
+uint32_t GlobalSetting::UBS_BIG_CTRL_RESERVED_SLOTS = 0;      /* SQ slots reserved for ctrl frames; 0 = off */
 UBHandshakeMode GlobalSetting::UBS_HAND_SHAKE_MODE = UBHandshakeMode::UB_SOCK_OPT;
 uint32_t GlobalSetting::UBS_THREAD_POOL_SIZE = 1;
 u_external_poller_ops_t *GlobalSetting::UBS_POLLER_OPS = nullptr;
@@ -129,6 +130,7 @@ uint32_t GlobalSetting::UBS_PORT_COOLDOWN_SEC = 60;
 #define ENV_RNR_FATAL_TIMEOUT_MS "UBSOCKET_RNR_FATAL_TIMEOUT_MS"
 #define ENV_BIG_PIN_TIMEOUT_MARGIN_MS "UBS_BIG_PIN_TIMEOUT_MARGIN_MS"
 #define ENV_GRACE_MS "UBS_GRACE_MS"
+#define ENV_BIG_CTRL_RESERVED_SLOTS "UBSOCKET_BIG_CTRL_RESERVED_SLOTS"
 
 void GlobalSetting::AddRules() noexcept
 {
@@ -156,6 +158,7 @@ void GlobalSetting::AddRules() noexcept
         {ENV_TX_STAT_HEARTBEAT_SEC, false, 0, UBSOCKET_TX_STAT_HEARTBEAT_SEC_MAX},
         {ENV_BIG_PIN_TIMEOUT_MARGIN_MS, false, 1, 60000},
         {ENV_GRACE_MS, false, 1, 10000},
+        {ENV_BIG_CTRL_RESERVED_SLOTS, false, 0, 64},
         {ENV_STAT_EXPORT_INTERVAL, false, 1, 3600},
         {ENV_STAT_EXPORT_COPIES, false, 1, 10},
         {ENV_RX_BATCH_PRINT_THRESHOLD, false, 0, UINT32_MAX},
@@ -452,6 +455,20 @@ Result GlobalSetting::LoadEnv() noexcept
     }
     if (GetEnvAndValidate(ENV_GRACE_MS, envValue)) {
         UBS_GRACE_MS = static_cast<uint32_t>(envValue);
+    }
+    if (GetEnvAndValidate(ENV_BIG_CTRL_RESERVED_SLOTS, envValue)) {
+        UBS_BIG_CTRL_RESERVED_SLOTS = static_cast<uint32_t>(envValue);
+    }
+    /* 预留数必须显著小于 SQ 深度，否则数据路径额度不足（单条 READ 链最长
+     * UBS_SEG_MAX=32 个 WR，额度长期低于链长会饿死 READ）。越界时告警并关闭。 */
+    if (UBS_BIG_CTRL_RESERVED_SLOTS != 0 && UBS_BIG_CTRL_RESERVED_SLOTS >= UBS_TX_DEPTH / 2) {
+        UBS_VLOG_WARN("UBSOCKET_BIG_CTRL_RESERVED_SLOTS %u >= UBSOCKET_TX_DEPTH %u / 2, feature disabled\n",
+                      UBS_BIG_CTRL_RESERVED_SLOTS, UBS_TX_DEPTH);
+        UBS_BIG_CTRL_RESERVED_SLOTS = 0;
+    }
+    if (UBS_BIG_CTRL_RESERVED_SLOTS != 0) {
+        UBS_VLOG_INFO("[GlobalSetting] UBS_BIG_CTRL_RESERVED_SLOTS=%u (tx_depth=%u)\n", UBS_BIG_CTRL_RESERVED_SLOTS,
+                      UBS_TX_DEPTH);
     }
     return UBS_OK;
 }

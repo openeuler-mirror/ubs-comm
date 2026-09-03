@@ -18,9 +18,11 @@
 #include "core/ubsocket_core_types.h"
 #include "core/umq/umq_buffer_receive_queue.h"
 #include "core/umq/umq_socket.h"
+#include "iobuf/ubsocket_iobuf.h"
 #include "under_api/dl_libc_api.h"
 
 using ock::ubs::ArraySet;
+using ock::ubs::Block;
 using ock::ubs::LockRegistry;
 using ock::ubs::Socket;
 using ock::ubs::SocketPtr;
@@ -69,6 +71,25 @@ bool MockHandleRxNotConsumed(const SocketPtr &, umq_buf_t *)
 {
     return false;
 }
+
+/* Layout: [Block headroom][payload] so ubs_poll can placement-new Block. */
+struct PollTestBuf {
+    alignas(alignof(Block)) char storage[sizeof(Block) + 128];
+    umq_buf_t qbuf{};
+
+    void InitPayload(const char *payload, size_t len, uint32_t sn = 0)
+    {
+        umq_buf_pro_t pro{};
+        memset(&pro, 0, sizeof(pro));
+        pro.imm.user_data = sn;
+        memcpy(qbuf.qbuf_ext, &pro, sizeof(pro));
+        qbuf.buf_data = storage + sizeof(Block);
+        memcpy(qbuf.buf_data, payload, len);
+        qbuf.data_size = static_cast<uint32_t>(len);
+        qbuf.headroom_size = static_cast<uint16_t>(sizeof(Block));
+        qbuf.status = 0;
+    }
+};
 
 TEST(UbsocketDataTest, PostNullListCurrentlyCrashes)
 {
@@ -267,20 +288,19 @@ TEST(UbsocketDataTest, PollDeliversQueuedPayload)
     ArraySet<Socket>::GetInstance().OverrideItem(47, socket);
     auto oldRecv = ock::ubs::LibcApi::recv_ptr;
     ock::ubs::LibcApi::recv_ptr = MockRecvEagain;
-    umq_buf_t qbuf{};
-    umq_buf_pro_t pro{};
-    char payload[] = "payload";
-    pro.imm.user_data = 0;
-    std::memcpy(qbuf.qbuf_ext, &pro, sizeof(pro));
-    qbuf.buf_data = payload;
-    qbuf.data_size = sizeof(payload);
-    ASSERT_EQ(socket->rxQueue->Enqueue(&qbuf), ock::ubs::umq::UmqBufferReceiveQueue::OpResult::OK);
+    PollTestBuf tbuf;
+    tbuf.InitPayload("payload", sizeof("payload"));
+    ASSERT_EQ(socket->rxQueue->Enqueue(&tbuf.qbuf), ock::ubs::umq::UmqBufferReceiveQueue::OpResult::OK);
     ubs_segment_t segment{};
     ubs_data_list_t list{&segment, 1};
     EXPECT_EQ(ubs_poll(47, &list), 1);
     EXPECT_EQ(list.nsegs, 1U);
-    EXPECT_EQ(list.segments[0].len, sizeof(payload));
-    EXPECT_EQ(list.segments[0].start_pos, payload);
+    EXPECT_EQ(list.segments[0].len, sizeof("payload"));
+    EXPECT_EQ(list.segments[0].start_pos, tbuf.qbuf.buf_data);
+    auto *blk = static_cast<Block *>(list.segments[0].block);
+    ASSERT_NE(blk, nullptr);
+    EXPECT_EQ(blk->data, tbuf.qbuf.buf_data);
+    EXPECT_EQ(reinterpret_cast<char *>(blk), tbuf.qbuf.buf_data - sizeof(Block));
     ock::ubs::LibcApi::recv_ptr = oldRecv;
     ArraySet<Socket>::GetInstance().ReleaseAll();
 }
@@ -289,29 +309,21 @@ TEST(UbsocketDataTest, PollReturnsSegmentCountForMultipleSegments)
 {
     LockRegistry::RegisterDefaultOps();
     ASSERT_EQ(ArraySet<Socket>::GetInstance().Init(), 0);
-    UmqSocket *socket = new UmqSocket(57);
+    UmqSocket *socket = new UmqSocket(58);
     SocketPtr keep(socket);
     socket->rxQueue.reset(new ock::ubs::umq::UmqBufferReceiveQueue());
-    ArraySet<Socket>::GetInstance().OverrideItem(57, socket);
+    ArraySet<Socket>::GetInstance().OverrideItem(58, socket);
     auto oldRecv = ock::ubs::LibcApi::recv_ptr;
     ock::ubs::LibcApi::recv_ptr = MockRecvEagain;
-    umq_buf_t first{};
-    umq_buf_pro_t firstPro{};
-    char payload1[] = "one";
-    first.buf_data = payload1;
-    first.data_size = sizeof(payload1);
-    std::memcpy(first.qbuf_ext, &firstPro, sizeof(firstPro));
-    umq_buf_t second{};
-    umq_buf_pro_t secondPro{};
-    char payload2[] = "two";
-    second.buf_data = payload2;
-    second.data_size = sizeof(payload2);
-    std::memcpy(second.qbuf_ext, &secondPro, sizeof(secondPro));
-    ASSERT_EQ(socket->rxQueue->Enqueue(&first), ock::ubs::umq::UmqBufferReceiveQueue::OpResult::OK);
-    ASSERT_EQ(socket->rxQueue->Enqueue(&second), ock::ubs::umq::UmqBufferReceiveQueue::OpResult::OK);
+    PollTestBuf first{};
+    first.InitPayload("one", sizeof("one"), 1);
+    PollTestBuf second{};
+    second.InitPayload("two", sizeof("two"), 2);
+    ASSERT_EQ(socket->rxQueue->Enqueue(&first.qbuf), ock::ubs::umq::UmqBufferReceiveQueue::OpResult::OK);
+    ASSERT_EQ(socket->rxQueue->Enqueue(&second.qbuf), ock::ubs::umq::UmqBufferReceiveQueue::OpResult::OK);
     ubs_segment_t segments[2]{};
     ubs_data_list_t list{segments, 2};
-    const int rc = ubs_poll(57, &list);
+    const int rc = ubs_poll(58, &list);
     EXPECT_EQ(rc, 2);
     EXPECT_EQ(list.nsegs, 2U);
     EXPECT_EQ(rc, static_cast<int>(list.nsegs));
@@ -401,19 +413,15 @@ TEST(UbsocketDataTest, PollReturnsPayloadBeforeLaterError)
     auto oldRecv = ock::ubs::LibcApi::recv_ptr;
     ock::ubs::LibcApi::recv_ptr = MockRecvEagain;
     MOCKER_CPP(::umq_buf_free).stubs().will(invoke(MockBufFree));
-    char payload[] = "ok";
-    umq_buf_t first{};
-    umq_buf_pro_t firstPro{};
-    first.buf_data = payload;
-    first.data_size = sizeof(payload);
-    std::memcpy(first.qbuf_ext, &firstPro, sizeof(firstPro));
+    PollTestBuf first;
+    first.InitPayload("ok", sizeof("ok"));
     umq_buf_t second{};
     umq_buf_pro_t secondPro{};
     second.buf_data = reinterpret_cast<char *>(0x1);
     second.data_size = 1;
     second.status = 1;
     std::memcpy(second.qbuf_ext, &secondPro, sizeof(secondPro));
-    ASSERT_EQ(socket->rxQueue->Enqueue(&first), ock::ubs::umq::UmqBufferReceiveQueue::OpResult::OK);
+    ASSERT_EQ(socket->rxQueue->Enqueue(&first.qbuf), ock::ubs::umq::UmqBufferReceiveQueue::OpResult::OK);
     ASSERT_EQ(socket->rxQueue->Enqueue(&second), ock::ubs::umq::UmqBufferReceiveQueue::OpResult::OK);
     ubs_segment_t segments[2]{};
     ubs_data_list_t list{segments, 2};
@@ -461,13 +469,11 @@ TEST(UbsocketDataTest, PollBigdataControlFallsThroughWhenNotConsumed)
     auto oldRecv = ock::ubs::LibcApi::recv_ptr;
     ock::ubs::LibcApi::recv_ptr = MockRecvEof;
     MOCKER(&UbsBigdata::HandleRxControl).stubs().will(invoke(MockHandleRxNotConsumed));
-    umq_buf_t qbuf{};
-    umq_buf_pro_t pro{};
-    pro.imm_data = (1ULL << 20);
-    qbuf.buf_data = reinterpret_cast<char *>(0x1);
-    qbuf.data_size = 1;
-    std::memcpy(qbuf.qbuf_ext, &pro, sizeof(pro));
-    ASSERT_EQ(socket->rxQueue->Enqueue(&qbuf), ock::ubs::umq::UmqBufferReceiveQueue::OpResult::OK);
+    PollTestBuf tbuf;
+    tbuf.InitPayload("x", 1);
+    auto *pro = reinterpret_cast<umq_buf_pro_t *>(tbuf.qbuf.qbuf_ext);
+    pro->imm_data = (1ULL << 20);
+    ASSERT_EQ(socket->rxQueue->Enqueue(&tbuf.qbuf), ock::ubs::umq::UmqBufferReceiveQueue::OpResult::OK);
     ubs_segment_t segment{};
     ubs_data_list_t list{&segment, 1};
     EXPECT_EQ(ubs_poll(56, &list), 1);
@@ -501,6 +507,34 @@ TEST(UbsocketDataTest, PollZeroCapacityReturnsEinval)
     errno = 0;
     EXPECT_EQ(ubs_poll(1, &list), -1);
     EXPECT_EQ(errno, EINVAL);
+}
+
+TEST(UbsocketDataTest, PollInsufficientHeadroomSkipsSegment)
+{
+    LockRegistry::RegisterDefaultOps();
+    ASSERT_EQ(ArraySet<Socket>::GetInstance().Init(), 0);
+    UmqSocket *socket = new UmqSocket(57);
+    SocketPtr keep(socket);
+    socket->rxQueue.reset(new ock::ubs::umq::UmqBufferReceiveQueue());
+    ArraySet<Socket>::GetInstance().OverrideItem(57, socket);
+    auto oldRecv = ock::ubs::LibcApi::recv_ptr;
+    ock::ubs::LibcApi::recv_ptr = MockRecvEagain;
+    MOCKER_CPP(::umq_buf_free).stubs().will(invoke(MockBufFree));
+    umq_buf_t qbuf{};
+    umq_buf_pro_t pro{};
+    char payload[] = "no-headroom";
+    memset(&pro, 0, sizeof(pro));
+    memcpy(qbuf.qbuf_ext, &pro, sizeof(pro));
+    qbuf.buf_data = payload;
+    qbuf.data_size = sizeof(payload);
+    qbuf.headroom_size = 0;
+    ASSERT_EQ(socket->rxQueue->Enqueue(&qbuf), ock::ubs::umq::UmqBufferReceiveQueue::OpResult::OK);
+    ubs_segment_t segment{};
+    ubs_data_list_t list{&segment, 1};
+    EXPECT_EQ(ubs_poll(57, &list), -1);
+    EXPECT_EQ(errno, EAGAIN);
+    ock::ubs::LibcApi::recv_ptr = oldRecv;
+    ArraySet<Socket>::GetInstance().ReleaseAll();
 }
 
 TEST(UbsocketDataTest, PollUnknownFdReturnsEpipe)

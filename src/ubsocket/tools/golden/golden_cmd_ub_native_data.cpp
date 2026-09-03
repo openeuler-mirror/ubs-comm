@@ -722,7 +722,7 @@ int SubCommandUbNativeData::UbNativeDataClient::ReceiveResponses(uint64_t &total
                 }
                 if (recvOffset_ + static_cast<ssize_t>(seg.len) > static_cast<ssize_t>(recvBufSize_)) {
                     std::cout << "Error: client receive buffer overflow" << std::endl;
-                    UmqApi::umq_buf_free(reinterpret_cast<umq_buf_t *>(seg.block));
+                    ubsocket_iobuf_deallocate(seg.block);
                     return -1;
                 }
                 memcpy(recvBuf_ + recvOffset_, seg.start_pos, seg.len);
@@ -1391,7 +1391,7 @@ int SubCommandUbNativeData::UbNativeDataServer::ProcessRecvData(int fd, uint64_t
                 }
                 if (state.recvOffset + static_cast<ssize_t>(seg.len) > static_cast<ssize_t>(recvBufSize)) {
                     std::cout << "Error: server receive buffer overflow" << std::endl;
-                    UmqApi::umq_buf_free(reinterpret_cast<umq_buf_t *>(seg.block));
+                    ubsocket_iobuf_deallocate(seg.block);
                     return -1;
                 }
                 memcpy(state.recvBuf + state.recvOffset, seg.start_pos, seg.len);
