@@ -452,7 +452,9 @@ ALWAYS_INLINE std::string EpollRunner<T>::GetRunnerName()
     }
 }
 
-AsyncEventPoll::AsyncEventPoll(int epoll_fd) noexcept : EventPoll{epoll_fd}
+AsyncEventPoll::AsyncEventPoll(int epoll_fd) noexcept
+    : EventPoll{epoll_fd},
+      readable_sockets_event_queue_(ReadableRingCapacityFor(ArraySet<Socket>::GetInstance().Capacity()))
 {
     /* 预留 fd->EpollEvent 表桶数组，规模建链时免除反复 rehash（上限同全局 mapper 表） */
     constexpr size_t RESERVE_CAP_MAX = 16384;

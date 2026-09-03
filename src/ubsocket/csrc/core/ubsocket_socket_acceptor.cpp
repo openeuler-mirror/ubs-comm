@@ -317,6 +317,18 @@ Result Acceptor::DoAccept(int new_fd, const std::string &peerIp)
     PROF_START(CORE_ACCEPT);
     Result ret = UBS_OK;
 
+    /* fd 超出 ArraySet 容量时 OverrideItem 会静默返回空引用，socket "建成功"却按 fd 查不到，
+     * 直到首次 ubs_poll 才以 EPIPE 报出（issue #44：nofile 抬到 1M 后 fd 65556）。
+     * 在这里显式拒绝：ERROR 日志 + errno=EMFILE + 致命错误码，调用方关 fd、不上交。 */
+    const uint32_t fd_capacity = ArraySet<Socket>::GetInstance().Capacity();
+    if (UNLIKELY(static_cast<uint32_t>(new_fd) >= fd_capacity)) {
+        UBS_VLOG_ERR("Accept fd %d exceeds socket table capacity %u (RLIMIT_NOFILE / FD_CAPACITY_HARD_LIMIT), "
+                     "rejecting UB connection from %s\n", new_fd, fd_capacity, peerIp.c_str());
+        errno = EMFILE;
+        PROF_END(CORE_ACCEPT, false);
+        return UBS_ERROR;
+    }
+
     // TODO；使用 Socket 工厂方法统一创建, create 增加三种create fd透传
     SocketPtr new_socket_obj;
     ret = SocketBase::Create(new_fd, SocketType::SOCK_TYPE_UMQ, new_socket_obj);

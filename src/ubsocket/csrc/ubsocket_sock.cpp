@@ -54,6 +54,18 @@ UBS_API int UB_API_WRAP(socket)(int domain, int type, int protocol)
     } else {
         return LibcApi::socket(domain, type, protocol);
     }
+    if (fd < 0) {
+        return fd;
+    }
+    /* 同 Acceptor::DoAccept：fd 超出 ArraySet 容量时登记会静默失败（issue #44），这里按 EMFILE 明确拒绝 */
+    const uint32_t fd_capacity = ArraySet<Socket>::GetInstance().Capacity();
+    if (UNLIKELY(static_cast<uint32_t>(fd) >= fd_capacity)) {
+        UBS_VLOG_ERR("socket() fd %d exceeds socket table capacity %u (RLIMIT_NOFILE / FD_CAPACITY_HARD_LIMIT)\n", fd,
+                     fd_capacity);
+        LibcApi::close(fd);
+        errno = EMFILE;
+        return -1;
+    }
     SocketPtr socketPtr;
     Result ret = SocketBase::Create(fd, SocketType::SOCK_TYPE_UMQ, socketPtr);
     if (ret != UBS_OK) {

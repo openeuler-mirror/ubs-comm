@@ -10,6 +10,7 @@
  */
 
 #include "umq_share_jfr_epoll_runner_ops.h"
+#include <atomic>
 #include "common/ubsocket_common_includes.h"
 #include "common/ubsocket_link_trace.h"
 #include "core/ubsocket_bigdata.h"
@@ -306,7 +307,18 @@ bool UmqShareJfrEpollRunnerOps::RxPollQuantum(uint64_t main_umq, int *total_poll
                 direct_dispatched = true;
                 continue;
             }
-            epoll_fd_obj->AddReadableEvent(EPOLLIN, event_data);
+            if (UNLIKELY(epoll_fd_obj->AddReadableEvent(EPOLLIN, event_data) != 0)) {
+                /* 注入环满：这条可读通知丢了，该 socket 要等下一次事件才被拉起。环容量已随 fd 表取，
+                 * 走到这里说明同时可读的 socket 超过了环容量——首次与每 4096 次记一条 ERROR（issue #44）。 */
+                static std::atomic<uint64_t> ring_full_count{0};
+                const uint64_t n = ring_full_count.fetch_add(1, std::memory_order_relaxed);
+                if ((n & 0xFFFU) == 0) {
+                    UBS_VLOG_ERR("readable event ring full on epoll fd %d, dropped readable notify (data: %lu, "
+                                 "total drops: %lu)\n",
+                                 epoll_fd_obj->GetEpollFd(), static_cast<unsigned long>(event_data.u64),
+                                 static_cast<unsigned long>(n + 1));
+                }
+            }
             if (!event_reach_epoll_fds_->Test(epoll_fd_obj->GetEpollFd())) {
                 readable_epoll_fds.emplace_back(epoll_fd_obj);
                 event_reach_epoll_fds_->Set(epoll_fd_obj->GetEpollFd());

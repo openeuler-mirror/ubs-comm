@@ -1536,8 +1536,10 @@ TEST_F(AsyncEventPollPrivateTest, AddReadableEvent_QueueFull_ReturnsError)
     poll_ = std::make_unique<AsyncEventPoll>(epoll_fd_);
     epoll_data_t data;
     data.u64 = 0;
-    // Fill the queue to capacity (MAX_READABLE_FD_COUNT = 0x10000)
-    for (uint32_t i = 0; i < MAX_READABLE_FD_COUNT; i++) {
+    // Fill the queue to capacity: the ring is sized from the fd table (issue #44), floor MAX_READABLE_FD_COUNT
+    const uint64_t ring_capacity = ReadableRingCapacityFor(ArraySet<Socket>::GetInstance().Capacity());
+    ASSERT_GE(ring_capacity, static_cast<uint64_t>(MAX_READABLE_FD_COUNT));
+    for (uint64_t i = 0; i < ring_capacity; i++) {
         ASSERT_EQ(poll_->AddReadableEvent(EPOLLIN, data), 0);
     }
     // Next push should fail
@@ -2789,4 +2791,17 @@ TEST_F(UbSocketEpollCtlTest, EpollCtlAdd_UbSocket_ProtoTxAllocFail_Counter)
     g_newNoThrowAllocCount = 0;
     close(txFd);
     close(fd);
+}
+
+/* issue #44: the readable-event ring was a fixed 65536 while the fd table may now hold up to 1M sockets;
+ * a ring smaller than the table drops readable notifications once that many sockets are readable at once. */
+TEST(ReadableRingCapacityTest, TracksFdTableAsPowerOfTwoWithinBounds)
+{
+    using ock::ubs::ReadableRingCapacityFor;
+    EXPECT_EQ(ReadableRingCapacityFor(0), 65536ULL);
+    EXPECT_EQ(ReadableRingCapacityFor(65536), 65536ULL);
+    EXPECT_EQ(ReadableRingCapacityFor(65537), 131072ULL);
+    EXPECT_EQ(ReadableRingCapacityFor(80000), 131072ULL);
+    EXPECT_EQ(ReadableRingCapacityFor(1ULL << 18), 1ULL << 18);
+    EXPECT_EQ(ReadableRingCapacityFor(1ULL << 20), 1ULL << 18);
 }
