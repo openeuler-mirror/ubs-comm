@@ -89,6 +89,7 @@ public:
     static uint32_t UMQ_TP_POOL_SIZE;
 
     static uint64_t UMQ_O3_TIMEOUT_MS;
+    static uint32_t UMQ_SHRINK_DECAY_MS;
 
     static constexpr size_t UMQ_SOCKET_SEQ_NUM_BIT_WIDTH = 24;
     static constexpr size_t UMQ_SOCKET_SEQ_NUM_MAX = (1ULL << UMQ_SOCKET_SEQ_NUM_BIT_WIDTH) - 2;
