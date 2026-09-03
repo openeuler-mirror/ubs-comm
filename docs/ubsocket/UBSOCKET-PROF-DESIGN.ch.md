@@ -76,8 +76,8 @@ CLI 命令  ubstat delay -t enable/disable (运行时动态)
 | `ubstat delay -t enable` | `Profiling::Init()` → `ubsocket_prof_init()` | 运行时初始化 PROF，置 `ubsocket_prof_enabled=1` |
 | `ubstat delay -t disable` | `Profiling::Uninit()` → `ubsocket_prof_uninit()` | 运行时关闭 PROF，置 `ubsocket_prof_enabled=0`，停止 DumpThread |
 | `ubstat delay -t reset` | `Profiling::Reset()` → `ubsocket_prof_reset()` | 清零所有 tracepoint 统计数据 |
-| `ubstat delay -t interval -v <N>` | `GlobalSetting::UBS_PROF_DUMP_INTERVAL_MIN = N` | 动态修改 dump 周期为 N 分钟（1~5），DumpThread 下次循环从 GlobalSetting 读取，立即生效 |
-| `ubstat delay -t path -e <path>` | `GlobalSetting::UBS_PROF_DUMP_PATH = path` | 动态修改 dump 目录，DumpThread 下次 dump 检测到路径变化后关闭当前文件、写入新路径，立即生效 |
+| `ubstat delay -t interval -v <N>` | `GlobalSetting::UBS_PROF_DUMP_INTERVAL_MIN = N` | 动态修改 dump 周期为 N 分钟（1~5，越界拒绝），DumpThread 下次循环从 GlobalSetting 读取，立即生效 |
+| `ubstat delay -t path -v <path>` | `GlobalSetting::UBS_PROF_DUMP_PATH = path` | 动态修改 dump 目录，DumpThread 下次 dump 检测到路径变化后关闭当前文件、写入新路径，立即生效 |
 | `ubstat delay -t mode -v <fast\|ext>` | `GlobalSetting::UBS_PROF_MODE = mode`（若已启用则 Uninit + 按新模式重新 Init） | 动态切换统计模式，详见下文模式切换语义 |
 
 #### 2.1.5 模式切换语义

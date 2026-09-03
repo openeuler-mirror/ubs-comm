@@ -450,14 +450,15 @@ int CLIClient::ProcessDelayQuery(int sockfd, CLIMessage &response, CLIArgsParser
         return -1;
     }
 
-    /* 各操作取参并校验 */
+    /* 各操作取参并校验（-e 是无参布尔开关，供 probe enable/disable 使用，
+     * 无法携带取值，path 与 mode/interval 统一从 -v 取参） */
     std::string payloadStr;
     if (header.mType == CLITypeParam::PROF_OP_PATH) {
-        if (args.enable.empty()) {
-            CLI_LOG("set_path requires -e <path> argument\n");
+        if (args.valueStr.empty()) {
+            CLI_LOG("set_path requires -v <path> argument\n");
             return -1;
         }
-        payloadStr = args.enable;
+        payloadStr = args.valueStr;
     } else if (header.mType == CLITypeParam::PROF_OP_MODE) {
         if (args.valueStr.empty()) {
             CLI_LOG("set_mode requires -v <fast|ext> argument\n");
@@ -465,9 +466,14 @@ int CLIClient::ProcessDelayQuery(int sockfd, CLIMessage &response, CLIArgsParser
         }
         payloadStr = args.valueStr;
     } else if (header.mType == CLITypeParam::PROF_OP_INTERVAL) {
-        /* -v 现接受字符串参数，interval 需数字校验（解析阶段不再提前失败） */
+        /* -v 现接受字符串参数，interval 需数字及范围校验（解析阶段不再提前失败） */
         try {
-            header.mValue = std::stod(args.valueStr);
+            double intervalVal = std::stod(args.valueStr);
+            if (intervalVal < 1 || intervalVal > 5) {
+                CLI_LOG("Invalid interval value: %s, must be 1~5 minutes\n", args.valueStr.c_str());
+                return -1;
+            }
+            header.mValue = intervalVal;
         } catch (...) {
             CLI_LOG("Invalid interval value: %s, must be a number (1~5)\n", args.valueStr.c_str());
             return -1;

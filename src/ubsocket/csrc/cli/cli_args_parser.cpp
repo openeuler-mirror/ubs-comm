@@ -166,9 +166,9 @@ void CLIArgsParser::PrintUsage(const char *progName)
     printf("  [delay command only]:\n");
     printf("    -t, --type <op_type>   Required, specify operation you want"
            " (must in query, enable, disable, reset, interval, path, mode)\n");
-    printf("    -v, --value <interval>   Required when type is 'interval', specify dump interval in minutes (1~5)\n");
-    printf("    -e, --enable <path>   Required when type is 'path', specify new dump file directory path\n");
-    printf("    -v, --value <mode>       Required when type is 'mode', specify prof mode (must be 'fast' or 'ext')\n");
+    printf("    -v, --value <interval>  Required when type is 'interval', specify dump interval in minutes (1~5)\n");
+    printf("    -v, --value <path>      Required when type is 'path', specify new dump file directory path\n");
+    printf("    -v, --value <mode>      Required when type is 'mode', specify prof mode (must be 'fast' or 'ext')\n");
     printf("  [strace command only]:\n");
     printf("    --enable             Enable SplitTrace in the specified process\n");
     printf("    --disable            Disable SplitTrace in the specified process\n");
@@ -191,7 +191,7 @@ void CLIArgsParser::PrintUsage(const char *progName)
     printf("  5c. Set dump interval to 3 minutes in process 1234:\n");
     printf("     %s delay -p 1234 -t interval -v 3\n", progName);
     printf(" 5d. Set dump file path in process 1234:\n");
-    printf("     %s delay -p 1234 -t path -e /tmp/ubsocket/prof\n", progName);
+    printf("     %s delay -p 1234 -t path -v /tmp/ubsocket/prof\n", progName);
     printf(" 5e. Switch prof mode to 'fast' (basic stats) in process 1234:\n");
     printf("     %s delay -p 1234 -t mode -v fast\n", progName);
     printf(" 5f. Switch prof mode to 'ext' (percentile stats) in process 1234:\n");
