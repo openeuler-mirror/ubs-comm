@@ -109,6 +109,7 @@ static const EnvInt64 G_INT64_ENVS[] = {
     {"UBSOCKET_TX_STAT_HEARTBEAT_SEC", 60, 99999},
     {"UBS_BIG_PIN_TIMEOUT_MARGIN_MS", 500, 0},
     {"UBS_GRACE_MS", 50, 0},
+    {"UBSOCKET_BIG_CTRL_RESERVED_SLOTS", 1, 65}, /* valid=1: TX_DEPTH=4 时 1 < 4/2 不触发钳制 */
     {"UBS_STAT_EXPORT_INTERVAL", 30, 0},
     {"UBS_STAT_EXPORT_COPIES", 2, 0},
     {"UBSOCKET_RX_BATCH_PRINT_THRESHOLD", 128, 999},
@@ -561,6 +562,23 @@ TEST_F(GlobalSettingTest, LoadEnv_AllEnvsValid)
     EXPECT_EQ(GlobalSetting::UBS_TRACE_FILE_PATH, "/tmp/mon");
     EXPECT_EQ(GlobalSetting::UBS_TX_STAT_FILE, "/tmp/tx_stat");
     EXPECT_EQ(GlobalSetting::UBS_STAT_EXPORT_PATH, "/tmp/stat");
+    EXPECT_EQ(GlobalSetting::UBS_BIG_CTRL_RESERVED_SLOTS, 1u); /* 1 < TX_DEPTH(4)/2, 不被钳制 */
+}
+
+/* 控制帧槽位预留: 预留数 >= TX_DEPTH/2 时钳制为 0(关闭特性)并告警 */
+TEST_F(GlobalSettingTest, LoadEnv_BigCtrlReservedSlots_TooLargeForTxDepth_Disabled)
+{
+    setenv("UBSOCKET_MONITOR_ENABLE", "true", 1);
+    setenv("UBSOCKET_BACKUP_LINK_ENABLE", "true", 1);
+    setenv("UBSOCKET_READV_UNLIMITED", "true", 1);
+    setenv("UBS_STAT_ENABLE", "on", 1);
+    setenv("UBSOCKET_TX_DEPTH", "8", 1);
+    setenv("UBSOCKET_BIG_CTRL_RESERVED_SLOTS", "4", 1); /* 4 >= 8/2 → 关闭 */
+
+    EXPECT_EQ(CallLoadEnv(), UBS_OK);
+    EXPECT_EQ(GlobalSetting::UBS_BIG_CTRL_RESERVED_SLOTS, 0u);
+    unsetenv("UBSOCKET_TX_DEPTH");
+    unsetenv("UBSOCKET_BIG_CTRL_RESERVED_SLOTS");
 }
 
 // --- LoadEnv: all int64 envs set with non-numeric values (regex fail) ---

@@ -74,7 +74,7 @@ struct UbsDeferredCtrl {
     umq_buf_t *qbuf;
 };
 
-constexpr size_t UBS_BIG_DEFERRED_CTRL_MAX = 128;
+constexpr size_t UBS_BIG_DEFERRED_CTRL_MAX = 2048; /* 对齐 pending_reads：cover 单连接 ~1–2GiB DONE 积压 */
 
 /* design §4.1: global monotonically increasing generation counter for read_gen
  * validation. fetch_add per post batch; 0 is reserved (means "no validation").
@@ -192,8 +192,10 @@ public:
 };
 
 /* Bounded cap for the pending-read retry queue (design §9). When full and no
- * READ was submitted, the transaction is dropped (ABORT + repost RX). */
-constexpr size_t UBS_BIG_PENDING_READ_MAX = 64;
+ * READ was submitted, the transaction is dropped (ABORT + repost RX).
+ * Default 2048 covers a single ~1–2GiB body at ~64KB/seg (ceil(2GiB/64K/32)
+ * ≈ 1025 offers) with headroom under TX_DEPTH≈255. */
+constexpr size_t UBS_BIG_PENDING_READ_MAX = 2048;
 
 /*
  * One bigdata READ transaction (receiver-side). Each READ WR points at a stable
@@ -270,6 +272,41 @@ UmqSocket *GetUmqSocketLookup(int fd, SocketPtr &holder)
 ALWAYS_INLINE umq_io_option_t TxOption()
 {
     return umq_io_option_t{UMQ_IO_OPTION_FLAG_DIRECTION, UMQ_IO_TX, UmqSetting::UMQ_IO_OPTION_DEFAULT_TP_HANDLE_IDX};
+}
+
+/* 控制帧 SQ 槽位预留（env UBSOCKET_BIG_CTRL_RESERVED_SLOTS，默认 0 = 关闭）。
+ * 返回数据路径本次 post 可用的 WR 额度：tx_queue_avail_num_ - 预留数。数据
+ * 路径（DoReadOffer / RetryPendingReads 的 READ 链、TrySenderPost 的批量
+ * SEND）按额度让路，保证 READ_DONE/READ_ABORT 等控制帧总有 SQ 槽可用，不被
+ * 挤进 deferred-ctrl 队列直至溢出丢帧（丢 DONE → 发送端 pin 到超时才解）。
+ * 控制路径（SendSimpleCtrl / DrainDeferredControls）不查额度。关闭或无
+ * tx_ops 时返回 SIZE_MAX（不限制）。软计数是近似值（CQE 回补有延迟），预留
+ * 是软下限而非硬保证，但配合 DrainDeferredControls 先于 RetryPendingReads
+ * 的排水顺序足以避免控制帧长期饿死。 */
+size_t DataPostBudget(UmqSocket *umq_sock)
+{
+    const uint32_t reserved = GlobalSetting::UBS_BIG_CTRL_RESERVED_SLOTS;
+    if (reserved == 0 || umq_sock == nullptr) {
+        return SIZE_MAX;
+    }
+    auto *tx_ops = umq_sock->GetTxOps();
+    if (tx_ops == nullptr) {
+        return SIZE_MAX;
+    }
+    const uint16_t avail = tx_ops->tx_queue_avail_num_.load(std::memory_order_acquire);
+    return avail > reserved ? static_cast<size_t>(avail - reserved) : 0;
+}
+
+/* 发送端单次 post 上限：再与硬件 SQ 深度取 min，避免 UMQ_BATCH_SIZE(256)
+ * 硬顶默认 TX_DEPTH(255) 导致整批 EAGAIN 空转（1G 会封出数百个 OFFER）。 */
+size_t SenderPostBudget(UmqSocket *umq_sock)
+{
+    size_t n = DataPostBudget(umq_sock);
+    const uint32_t tx_depth = GlobalSetting::UBS_TX_DEPTH;
+    if (tx_depth > 0 && static_cast<size_t>(tx_depth) < n) {
+        n = static_cast<size_t>(tx_depth);
+    }
+    return n;
 }
 
 ALWAYS_INLINE void ConfigureControlSend(umq_buf_t *ctrl, uint32_t sn, bool has_sn, bool big_ctrl)
@@ -475,6 +512,7 @@ umq_buf_t *BuildSmallData(uint64_t umqh, const ubs_segment_t &seg, uint32_t sn)
     }
     Block *block = reinterpret_cast<Block *>(seg.block);
     block->IncRef();
+    buf->rsvd4 = reinterpret_cast<uint64_t>(block);
 
     char *data = (seg.start_pos != nullptr) ? static_cast<char *>(seg.start_pos) + seg.offset :
                                               (block->data + seg.offset);
@@ -647,10 +685,11 @@ struct OfferBuilder {
 
         /* design §4.1: write gen into headroom if the block has one and the
          * seg starts at the block's data origin (whole-block seg, not sliced).
-         * Sliced segs (start_pos != nullptr or offset > 0) fall back to
-         * read_gen=0 — see §4.6 compatibility matrix. */
-        if (gen != 0 && (block->flags & IOBUF_BLOCK_FLAGS_GEN_HEADROOM) &&
-            seg.start_pos == nullptr && seg.offset == 0) {
+         * start_pos may alias block->data; arbitrary start_pos with offset>0
+         * is sliced — see §4.6 compatibility matrix. */
+        const bool at_block_origin =
+            seg.offset == 0 && (seg.start_pos == nullptr || seg.start_pos == block->data);
+        if (gen != 0 && (block->flags & IOBUF_BLOCK_FLAGS_GEN_HEADROOM) && at_block_origin) {
             *reinterpret_cast<volatile uint64_t *>(data - 8) = gen;
             headrooms.push_back(data - 8);
         } else if (gen != 0) {
@@ -770,9 +809,9 @@ struct OfferBuilder {
             entry.blocks = std::move(pinned);
             entry.gen = ctrl_hdr->read_gen; /* 0 if has_sliced_seg */
             entry.headrooms = std::move(headrooms);
-            /* design §4.6: no timeout release when read_gen=0 (no validation
-             * protection → releasing would risk stale reads; leak instead). */
-            entry.deadline_ns = (ctrl_hdr->read_gen != 0) ? deadline_ns : 0;
+            /* Pin reclaim: always set deadline so SweepExpiredPinned can release
+             * blocks even when read_gen=0 (sliced / no receiver validation). */
+            entry.deadline_ns = deadline_ns;
             entry.stage1_done = false;
             entry.create_ns = Func::CurrentTimeNs(); /* design §9: for alive_max_ms */
             /* design §9 perf: track entries with non-zero deadline for sweep fast-path */
@@ -1666,10 +1705,19 @@ void DoReadOffer(const SocketPtr &sock, uint64_t umqh, umq_buf_t *qbuf)
                 for (size_t i = 0; i + 1 < ctx->wr_slots.size(); ++i) {
                     detail::FindReadWrTail(ctx->wr_slots[i].pending)->qbuf_next = ctx->wr_slots[i + 1].pending;
                 }
-                umq_io_option_t opt = TxOption();
-                PROF_START(UBS_NATIVE_UMQ_POST_READ);
-                ret = UmqApi::umq_post(umqh, head, &opt, &bad);
-                PROF_END(UBS_NATIVE_UMQ_POST_READ, ret == 0);
+                /* 控制帧槽位预留：额度不足整链时不 post（一条 READ 链最长
+                 * UBS_SEG_MAX=32 WR，远小于预留后的额度上限，不会永久饿死），
+                 * 按"整链被拒 EAGAIN"走下方 pending_reads 入队路径，链保持
+                 * 完整，由 RetryPendingReads 在额度恢复后续投。 */
+                if (read_wr_count > DataPostBudget(guard_sock)) {
+                    ret = -UMQ_ERR_EAGAIN;
+                    bad = head; /* nothing submitted */
+                } else {
+                    umq_io_option_t opt = TxOption();
+                    PROF_START(UBS_NATIVE_UMQ_POST_READ);
+                    ret = UmqApi::umq_post(umqh, head, &opt, &bad);
+                    PROF_END(UBS_NATIVE_UMQ_POST_READ, ret == 0);
+                }
             }
         }
     }
@@ -1720,11 +1768,7 @@ void DoReadOffer(const SocketPtr &sock, uint64_t umqh, umq_buf_t *qbuf)
          * enqueue the transaction on pending_reads and let
          * RetryPendingReadsForSocket (in the TxCqePoller bthread) retry the
          * post once SQ slots free up. This keeps the RX (share-JFR) thread
-         * focused on RX CQE processing.
-         * ONLY the nothing-submitted case (bad == nullptr or bad == head) can
-         * be retried. If the first call partially submitted (bad != head),
-         * the accepted prefix is already owned by UMQ; retrying from head
-         * would double-post those bufs and cause a double-free. */
+         * focused on RX CQE processing. */
         const bool nothing_submitted = (bad == nullptr || bad == head);
         if ((ret == -UMQ_ERR_EAGAIN || ret == -UMQ_ERR_ENOBUFS || ret == -UMQ_ERR_ENOMEM ||
              ret == -UMQ_ERR_EMLINK) &&
@@ -1750,6 +1794,53 @@ void DoReadOffer(const SocketPtr &sock, uint64_t umqh, umq_buf_t *qbuf)
              * timeout (design §9). Fall through to finalize-as-failed. */
             UBS_DATAPATH_LOG("[datapath] pending_reads full, dropping transaction (big), fd: %d, seq: %llu\n", recv_fd,
                              static_cast<unsigned long long>(ctrl->seq));
+        }
+        /* Partial submit: some WRs were accepted by the SQ but not all.
+         * Advance next_post past the submitted WRs and enqueue for retry
+         * instead of finalizing (which would close the connection). */
+        if ((ret == -UMQ_ERR_EAGAIN || ret == -UMQ_ERR_ENOBUFS || ret == -UMQ_ERR_ENOMEM ||
+             ret == -UMQ_ERR_EMLINK) &&
+            !nothing_submitted) {
+            size_t submitted_wrs = 0;
+            for (size_t i = 0; i < ctx->wr_slots.size(); ++i) {
+                if (ctx->wr_slots[i].pending == bad) {
+                    submitted_wrs = i;
+                    break;
+                }
+            }
+            /* Account for the submitted WRs. */
+            if (submitted_wrs > 0) {
+                auto *umq_sock_p = RefConvert<Socket, UmqSocket>(sock).Get();
+                if (umq_sock_p != nullptr) {
+                    auto *tx_ops = umq_sock_p->GetTxOps();
+                    if (tx_ops != nullptr) {
+                        tx_ops->tx_queue_avail_num_.fetch_sub(static_cast<uint16_t>(submitted_wrs),
+                                                              std::memory_order_acq_rel);
+                    }
+                }
+            }
+            ctx->next_post = submitted_wrs;
+            bool enqueued = false;
+            {
+                Locker lk(state->mutex);
+                std::deque<UbsBigIoCtx *> *pr = state->EnsurePendingReads();
+                if (pr != nullptr && pr->size() < UBS_BIG_PENDING_READ_MAX) {
+                    pr->push_back(ctx);
+                    enqueued = true;
+                }
+            }
+            if (enqueued) {
+                TxCqePoller::Instance().MarkActive(sock);
+                UBS_DATAPATH_LOG("[datapath] READ partial submit deferred (big), fd: %d, seq: %llu, "
+                                 "submitted: %zu, remaining: %zu\n",
+                                 recv_fd, static_cast<unsigned long long>(ctrl->seq),
+                                 submitted_wrs, ctx->wr_slots.size() - submitted_wrs);
+                PROF_END(UBS_NATIVE_DO_READ_OFFER, true);
+                return;
+            }
+            /* Queue full: fall through to finalize-as-failed. */
+            UBS_DATAPATH_LOG("[datapath] pending_reads full on partial submit, dropping transaction (big), "
+                             "fd: %d, seq: %llu\n", recv_fd, static_cast<unsigned long long>(ctrl->seq));
         }
         UBS_VLOG_ERR("DoReadOffer umq_post(READ) failed, fd: %d, seq: %llu, errno: %d\n", recv_fd,
                      static_cast<unsigned long long>(ctrl->seq), errno);
@@ -1796,7 +1887,8 @@ void RetryPendingReads(UbsBigdataSocketState *state, uint64_t umqh, UmqSocket *u
         UbsBigIoCtx *ctx = nullptr;
         umq_buf_t *head = nullptr;
         umq_buf_t *bad = nullptr;
-        size_t read_wr_count = 0;
+        size_t start = 0;
+        size_t remaining_wr_count = 0;
         int ret = 0;
         {
             Locker lk(state->mutex);
@@ -1811,18 +1903,30 @@ void RetryPendingReads(UbsBigdataSocketState *state, uint64_t umqh, UmqSocket *u
              * destroying check above was made under — same reasoning as
              * DoReadOffer. Popping under the lock and posting outside it
              * reopens the window against umq_unbind. */
-            head = ctx->wr_slots[0].pending;
-            read_wr_count = ctx->wr_slots.size();
-            umq_io_option_t opt = TxOption();
-            ret = UmqApi::umq_post(umqh, head, &opt, &bad);
+            /* Resume from next_post: WRs before next_post were already submitted
+             * in a previous partial retry; only post the remaining WRs. The
+             * qbuf_next chain from wr_slots[next_post] to the end is still intact
+             * (umq_post reads but never modifies qbuf_next). */
+            start = ctx->next_post;
+            head = ctx->wr_slots[start].pending;
+            remaining_wr_count = ctx->wr_slots.size() - start;
+            /* 控制帧槽位预留：剩余链长超过额度时不 post，按"仍被暂停"放回
+             * 队头结束本轮；DrainDeferredControls 在本函数之前排水，控制帧
+             * 优先拿到刚回补的槽位。 */
+            if (remaining_wr_count > DataPostBudget(umq_sock)) {
+                ret = -UMQ_ERR_EAGAIN;
+                bad = head; /* nothing submitted */
+            } else {
+                umq_io_option_t opt = TxOption();
+                ret = UmqApi::umq_post(umqh, head, &opt, &bad);
+            }
         }
         if (ret == 0) {
-            /* Match the fetch_sub done in DoReadOffer so tx_queue_avail_num_
-             * stays balanced with HandleTxCompletion's fetch_add. */
+            /* All remaining WRs submitted. Account for them. */
             if (umq_sock != nullptr) {
                 auto *tx_ops = umq_sock->GetTxOps();
                 if (tx_ops != nullptr) {
-                    tx_ops->tx_queue_avail_num_.fetch_sub(static_cast<uint16_t>(read_wr_count),
+                    tx_ops->tx_queue_avail_num_.fetch_sub(static_cast<uint16_t>(remaining_wr_count),
                                                           std::memory_order_acq_rel);
                 }
                 TxCqePoller::Instance().MarkActive(umq_sock);
@@ -1830,7 +1934,7 @@ void RetryPendingReads(UbsBigdataSocketState *state, uint64_t umqh, UmqSocket *u
             ctx->next_post = ctx->wr_slots.size();
             FinishPosting(ctx, false);
             UBS_DATAPATH_LOG("[datapath] pending READ reposted (big), fd: %d, seq: %llu, read_wrs: %zu\n", ctx->fd,
-                             static_cast<unsigned long long>(ctx->seq), read_wr_count);
+                             static_cast<unsigned long long>(ctx->seq), remaining_wr_count);
             /* Same-thread (poller thread): mark inflight only. */
             if (GlobalSetting::UBS_TX_UNIFIED_POLL_ENABLED) {
                 TxCqePoller::Instance().NotifyInflight();
@@ -1849,7 +1953,54 @@ void RetryPendingReads(UbsBigdataSocketState *state, uint64_t umqh, UmqSocket *u
             PROF_END(UBS_NATIVE_RETRY_PENDING_READS, true);
             return;
         }
-        /* Other error or partial submit: finalize as failed. */
+        /* Partial submit: some WRs were accepted by the SQ but not all.
+         * Advance next_post past the submitted WRs and re-enqueue for
+         * later retry. Do NOT finalize or drain — the submitted WRs are
+         * in-flight and will produce CQEs; the remaining WRs will be
+         * posted once SQ slots free up. */
+        if ((ret == -UMQ_ERR_EAGAIN || ret == -UMQ_ERR_ENOBUFS || ret == -UMQ_ERR_ENOMEM ||
+             ret == -UMQ_ERR_EMLINK) &&
+            !nothing_submitted) {
+            /* Find how many WRs were submitted in this round. */
+            size_t submitted = 0;
+            for (size_t i = start; i < ctx->wr_slots.size(); ++i) {
+                if (ctx->wr_slots[i].pending == bad) {
+                    submitted = i - start;
+                    break;
+                }
+            }
+            /* Account for the submitted WRs. */
+            if (submitted > 0 && umq_sock != nullptr) {
+                auto *tx_ops = umq_sock->GetTxOps();
+                if (tx_ops != nullptr) {
+                    tx_ops->tx_queue_avail_num_.fetch_sub(static_cast<uint16_t>(submitted),
+                                                          std::memory_order_acq_rel);
+                }
+                TxCqePoller::Instance().MarkActive(umq_sock);
+            }
+            /* Advance next_post past the submitted WRs. */
+            ctx->next_post = start + submitted;
+            UBS_DATAPATH_LOG("[datapath] pending READ partial submit (big), fd: %d, seq: %llu, "
+                             "submitted: %zu, remaining: %zu, next_post: %zu\n",
+                             ctx->fd, static_cast<unsigned long long>(ctx->seq),
+                             submitted, ctx->wr_slots.size() - ctx->next_post,
+                             ctx->next_post);
+            /* Re-enqueue for later retry. */
+            Locker lk(state->mutex);
+            if (state->pending_reads->size() < UBS_BIG_PENDING_READ_MAX) {
+                state->pending_reads->push_front(ctx);
+            } else {
+                /* Queue full: finalize this ctx as failed. */
+                ctx->next_post = ctx->wr_slots.size();
+                FinishPosting(ctx, true);
+            }
+            if (GlobalSetting::UBS_TX_UNIFIED_POLL_ENABLED) {
+                TxCqePoller::Instance().NotifyInflight();
+            }
+            PROF_END(UBS_NATIVE_RETRY_PENDING_READS, true);
+            return;
+        }
+        /* Other (fatal) error: finalize as failed. */
         if (umq_sock != nullptr && umq_sock->IsRetiring()) {
             UBS_VLOG_DEBUG("RetryPendingReads umq_post failed during retire, fd: %d, seq: %llu, ret: %d\n", ctx->fd,
                          static_cast<unsigned long long>(ctx->seq), ret);
@@ -1859,23 +2010,8 @@ void RetryPendingReads(UbsBigdataSocketState *state, uint64_t umqh, UmqSocket *u
         }
         ctx->next_post = ctx->wr_slots.size();
         FinishPosting(ctx, true);
-        /* Drain all remaining pending_reads to prevent retry on a potentially
-         * unbound handle. Each remaining ctx is finalized as failed without
-         * attempting umq_post. UBS_BIG_PENDING_READ_MAX (64) bounds the
-         * iteration count so the poller thread is not starved. */
-        for (size_t drain_cnt = 0; drain_cnt < UBS_BIG_PENDING_READ_MAX; ++drain_cnt) {
-            UbsBigIoCtx *next_ctx = nullptr;
-            {
-                Locker lk(state->mutex);
-                if (state->PendingReadsEmpty()) {
-                    break;
-                }
-                next_ctx = state->pending_reads->front();
-                state->pending_reads->pop_front();
-            }
-            next_ctx->next_post = next_ctx->wr_slots.size();
-            FinishPosting(next_ctx, true);
-        }
+        /* Do NOT drain remaining pending reads — they may succeed once
+         * SQ slots free up. Only the current transaction hit a fatal error. */
         PROF_END(UBS_NATIVE_RETRY_PENDING_READS, true);
         return;
     }
@@ -2212,12 +2348,17 @@ bool UbsBigdata::TrySenderPost(int fd, const ubs_data_list_t *data_list, ssize_t
     const uint64_t umqh = umq_sock->UmqHandle();
 
     /* design §4.2: compute effective RPC timeout = local!=0 ? local : peer.
-     * Used to derive the pinned deadline for two-stage release (§4.3). */
+     * Used to derive the pinned deadline for two-stage release (§4.3).
+     * When gen check is on but neither side propagated rpc_timeout (e.g. server),
+     * use a 30s fallback so pinned blocks are swept instead of leaking. */
     uint32_t effective_timeout_ms = 0;
     if (GlobalSetting::UBS_READ_GEN_CHECK_ENABLED) {
         uint32_t local = umq_sock->GetLocalRpcTimeoutMs();
         uint32_t peer = umq_sock->GetPeerRpcTimeoutMs();
         effective_timeout_ms = (local != 0) ? local : peer;
+        if (effective_timeout_ms == 0) {
+            effective_timeout_ms = 30000;
+        }
     }
 
     /* design §4.1: take one gen per batch. Skip-0 protection. */
@@ -2374,20 +2515,30 @@ bool UbsBigdata::TrySenderPost(int fd, const ubs_data_list_t *data_list, ssize_t
      * re-enter TrySenderPost for the next chunk, in order. umq_post may still
      * accept only a contiguous prefix within the chunk (FC backpressure); that
      * prefix is resolved by the same bad_qbuf logic. */
-    const size_t post_count = std::min(ctx.batch.size(), static_cast<size_t>(UMQ_BATCH_SIZE));
+    /* 控制帧槽位预留 + TX_DEPTH：再把本批裁剪到 SQ 额度内。被裁掉的
+     * 尾部与 UMQ_BATCH_SIZE 截断走同一条回滚路径（free + SN 回退 +
+     * ReleasePinned + errno=EAGAIN），由 KeepWrite 重入续发。额度为 0 时整批
+     * 不 post（等 TX CQE 回补槽位），语义同整批被拒 EAGAIN。 */
+    const size_t post_count =
+        std::min(std::min(ctx.batch.size(), static_cast<size_t>(UMQ_BATCH_SIZE)), SenderPostBudget(umq_sock));
     umq_buf_t *head = ctx.batch[0].buf;
-    umq_buf_t *tail = head;
-    for (size_t i = 1; i < post_count; ++i) {
-        tail->qbuf_next = ctx.batch[i].buf;
-        tail = ctx.batch[i].buf;
-    }
-    tail->qbuf_next = nullptr;
-
     umq_buf_t *bad = nullptr;
-    umq_io_option_t opt = TxOption();
-    PROF_START(UBS_NATIVE_UMQ_POST_SEND);
-    int ret = UmqApi::umq_post(umqh, head, &opt, &bad);
-    PROF_END(UBS_NATIVE_UMQ_POST_SEND, ret == 0);
+    int ret;
+    if (post_count == 0) {
+        ret = -UMQ_ERR_EAGAIN; /* budget exhausted: nothing posted this round (bad=nullptr → accepted 0) */
+    } else {
+        umq_buf_t *tail = head;
+        for (size_t i = 1; i < post_count; ++i) {
+            tail->qbuf_next = ctx.batch[i].buf;
+            tail = ctx.batch[i].buf;
+        }
+        tail->qbuf_next = nullptr;
+
+        umq_io_option_t opt = TxOption();
+        PROF_START(UBS_NATIVE_UMQ_POST_SEND);
+        ret = UmqApi::umq_post(umqh, head, &opt, &bad);
+        PROF_END(UBS_NATIVE_UMQ_POST_SEND, ret == 0);
+    }
 
     /* On EAGAIN/ENOBUFS/ENOMEM, return directly to the caller without
      * retrying. Re-posting from `head` after PollTx is unsafe: TX CQE

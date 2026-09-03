@@ -24,6 +24,7 @@
 #include "core/ubsocket_bigdata.h"
 #include "core/ubsocket_socket.h"
 #include "core/umq/umq_socket.h"
+#include "iobuf/ubsocket_iobuf.h"
 #include "include/ubsocket_data.h"
 #include "profiling/trace/ubsocket_trace.h"
 #include "profiling/ubsocket_prof.h"
@@ -43,6 +44,22 @@ ALWAYS_INLINE UmqSocket *GetUmqSocket(int fd, SocketPtr &holder)
         return nullptr;
     }
     return RefConvert<Socket, UmqSocket>(holder).Get();
+}
+
+/* RX zero-copy contract (mirrors brpc AdoptUbsPollSegment): placement-construct
+ * an IOBuf::Block in the qbuf headroom at buf_data - sizeof(Block) so
+ * Block::DecRef → ubsocket_iobuf_deallocate → umq_data_to_head(block->data)
+ * can recover and umq_buf_free the owning qbuf. */
+ALWAYS_INLINE Block *AdoptQbufAsPollBlock(umq_buf_t *qbuf)
+{
+    if (qbuf == nullptr || qbuf->buf_data == nullptr || qbuf->data_size == 0) {
+        return nullptr;
+    }
+    if (qbuf->headroom_size < sizeof(Block)) {
+        return nullptr;
+    }
+    char *data = qbuf->buf_data;
+    return new (data - sizeof(Block)) Block(data, qbuf->data_size);
 }
 
 } // namespace
@@ -239,10 +256,18 @@ int ubs_poll(int fd, ubs_data_list_t *out)
             }
         }
         ubs_segment_t &seg = out->segments[filled];
-        seg.block = qbuf; /* IOBuf::Block* on the C++ side */
-        seg.offset = 0;   /* data starts at block->data (design §12.4) */
+        Block *block = AdoptQbufAsPollBlock(qbuf);
+        if (block == nullptr) {
+            UBS_VLOG_ERR("ubs_poll insufficient headroom for Block adoption, fd: %d, headroom: %u\n", fd,
+                         static_cast<unsigned>(qbuf->headroom_size));
+            qbuf->qbuf_next = nullptr;
+            UmqApi::umq_buf_free(qbuf);
+            continue;
+        }
+        seg.block = block;
+        seg.offset = 0;
         seg.len = qbuf->data_size;
-        seg.start_pos = qbuf->buf_data; /* == block->data */
+        seg.start_pos = qbuf->buf_data;
         seg.user_ctx = reinterpret_cast<uint64_t>(qbuf);
         if (filled == 0 && qbuf->qbuf_ext != nullptr) {
             first_seq_no = reinterpret_cast<umq_buf_pro_t *>(qbuf->qbuf_ext)->imm.user_data;

@@ -199,7 +199,13 @@ int UmqTxHelper::ProcessTxCqe(umq_buf_t *start_qbuf, umq_buf_t *end_qbuf, Socket
                 cur_qbuf = QBUF_LIST_NEXT(cur_qbuf);
                 continue;
             }
-            Block *block = DataToBlock(cur_qbuf->buf_data);
+            Block *block = nullptr;
+            if (cur_qbuf->rsvd4 != 0) {
+                block = reinterpret_cast<Block *>(cur_qbuf->rsvd4);
+                cur_qbuf->rsvd4 = 0;
+            } else {
+                block = DataToBlock(cur_qbuf->buf_data);
+            }
             if (block != nullptr) {
                 block->DecRef();
             } else {
@@ -433,7 +439,13 @@ void UmqTxHelper::ProcessErrorTxCqe(umq_buf_t *first_qbuf)
             cur_qbuf = QBUF_LIST_NEXT(cur_qbuf);
             continue;
         }
-        Block *block = DataToBlock(cur_qbuf->buf_data);
+        Block *block = nullptr;
+        if (cur_qbuf->rsvd4 != 0) {
+            block = reinterpret_cast<Block *>(cur_qbuf->rsvd4);
+            cur_qbuf->rsvd4 = 0;
+        } else {
+            block = DataToBlock(cur_qbuf->buf_data);
+        }
         if (block != nullptr) {
             block->DecRef();
         } else {
