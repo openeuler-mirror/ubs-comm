@@ -54,7 +54,7 @@ CLI 命令  ubstat delay -t enable/disable (运行时动态)
 | 环境变量 | 类型 | 默认值 | 取值范围 | 说明 |
 |----------|------|--------|---------|------|
 | `UBSOCKET_PROF_ENABLE` | bool | `false` | `true\|false` | 是否在 init 时初始化 PROF |
-| `UBSOCKET_PROF_MODE` | string | `"fast"` | `fast\|ext` | 统计模式：基础统计 / 百分位统计 |
+| `UBSOCKET_PROF_MODE` | string | `"fast"` | `fast\|ext` | 统计模式：基础统计 / 百分位统计；可通过 CLI `delay -t mode -v` 动态修改 |
 | `UBSOCKET_PROF_DUMP_INTERVAL_MIN` | int | `1` | `1~5` | dump 周期（分钟），UT 模式下为 10ms；可通过 CLI `set_interval` 动态修改 |
 | `UBSOCKET_PROF_DUMP_FILE_PATH` | string | `/tmp/ubsocket/profiling` | 路径字符串 | dump 文件目录；可通过 CLI `set_path` 动态修改 |
 
@@ -78,6 +78,28 @@ CLI 命令  ubstat delay -t enable/disable (运行时动态)
 | `ubstat delay -t reset` | `Profiling::Reset()` → `ubsocket_prof_reset()` | 清零所有 tracepoint 统计数据 |
 | `ubstat delay -t interval -v <N>` | `GlobalSetting::UBS_PROF_DUMP_INTERVAL_MIN = N` | 动态修改 dump 周期为 N 分钟（1~5），DumpThread 下次循环从 GlobalSetting 读取，立即生效 |
 | `ubstat delay -t path -e <path>` | `GlobalSetting::UBS_PROF_DUMP_PATH = path` | 动态修改 dump 目录，DumpThread 下次 dump 检测到路径变化后关闭当前文件、写入新路径，立即生效 |
+| `ubstat delay -t mode -v <fast\|ext>` | `GlobalSetting::UBS_PROF_MODE = mode`（若已启用则 Uninit + 按新模式重新 Init） | 动态切换统计模式，详见下文模式切换语义 |
+
+#### 2.1.5 模式切换语义
+
+`PROF_OP_MODE` 的切换规则：
+
+| 状态 | 切换动作 | 说明 |
+|------|---------|------|
+| PROF 未启用 | 仅更新 `GlobalSetting::UBS_PROF_MODE`，不触发 Init | 下次 `-t enable` 时按新模式初始化 |
+| PROF 已启用 | `Profiling::Uninit()` + 按新模式 `Profiling::Init()` | 热切换：切换窗口内统计归零 |
+| 目标模式 == 当前模式 | 直接返回（幂等） | 不做任何操作 |
+| 模式值非法（非 fast/ext） | 返回错误码 retCode=-1 | 服务端校验 |
+| 重新 Init 失败 | 置 `UBS_PROF_ENABLE=false`，返回错误码 | 兜底防止"标志位已改但 tracer 未运行"的状态不一致 |
+
+**热切换安全性**：
+
+- `Uninit()` 先置 `ubsocket_prof_enabled=0` → 切换窗口内 `PROF_START/PROF_END` 宏自然静默，业务线程不会访问已析构的 tracer
+- `ubsocket_prof_mode_ext` 为 `std::atomic<int>`：CLI 线程写（切换时）、业务线程读（每次 `ubsocket_prof_record` 分发），release/acquire 序保证可见性
+- 切换瞬间正在执行的少量打点会丢失，对聚合统计（AVG/P99）无影响
+- dump 文件格式随模式变化：fast 输出 6 列、ext 输出 8 列（多 P99/P9999），分析工具按列数自动适配
+
+**协议兼容性**：`PROF_OP_MODE` 枚举值追加在 `CLITypeParam` 末尾，已有枚举值不变，新旧版本 CLI/服务端可混用（旧版本收到未知类型走 default 分支返回错误）。
 
 ### 2.2 信息输出途径及信息格式
 
@@ -227,6 +249,23 @@ ubsocket_uninit()
       → ubsocket_prof_enabled = 0
       → DumpThread::DumpStop()        // 停止后台线程 + 最终 dump
       → Tracer/TracerExt 清理
+```
+
+**流程6: CLI 模式热切换**
+
+```
+CLI client → ubstat delay -t mode -v ext
+  → Statistics::ProcessDelayRequest()        // 接收 mode payload 字符串
+  → DealDelayOperation() [PROF_OP_MODE]
+    → 校验 mode ∈ {fast, ext}，非法则 retCode=-1
+    → 若 mode == 当前模式: 幂等返回
+    → GlobalSetting::UBS_PROF_MODE = mode
+    → if (UBS_PROF_ENABLE)                   // 已在运行 → 热切换
+        Profiling::Uninit()                  // ubsocket_prof_enabled=0，打点静默
+        Profiling::Init(...)                 // ubsocket_prof_init 重读 UBS_PROF_MODE，
+                                             // 初始化新模式 tracer，enabled=1
+        if Init 失败: UBS_PROF_ENABLE=false（兜底）
+    // 未启用时仅更新 GlobalSetting，下次 enable 按新模式生效
 ```
 
 #### 2.3.2 关键性能点定义
@@ -581,19 +620,22 @@ void DumpLoop() {
 ### 3.6 模式选择机制 (`ubsocket_prof.cpp`)
 
 ```cpp
-int ubsocket_prof_init(option) {
-    ubsocket_prof_mode_ext = (GlobalSetting::UBS_PROF_MODE == "ext") ? 1 : 0;
+/* atomic：CLI 热切换（写）与业务线程打点（读）并发访问 */
+static std::atomic<int> ubsocket_prof_mode_ext{0};
 
-    if (ubsocket_prof_mode_ext == 1) {
-        TracerExt::Instance().InitExt(options);
+int ubsocket_prof_init(option) {
+    ubsocket_prof_mode_ext.store((GlobalSetting::UBS_PROF_MODE == "ext") ? 1 : 0, release);
+
+    if (ubsocket_prof_mode_ext.load(acquire) == 1) {
+        TracerExt::Instance().InitExt(options);    // 扩展模式
     } else {
-        Tracer::Instance().Init(options);
+        Tracer::Instance().Init(options);          // 高性能模式
     }
     ubsocket_prof_enabled = 1;
 }
 
 int ubsocket_prof_record(tp_id, tp_name, timestamp, good) {
-    if (ubsocket_prof_mode_ext == 1) {
+    if (ubsocket_prof_mode_ext.load(acquire) == 1) {
         return TracerExt::Instance().RecordExt(...);
     } else {
         return Tracer::Instance().Record(...);
@@ -601,8 +643,8 @@ int ubsocket_prof_record(tp_id, tp_name, timestamp, good) {
 }
 ```
 
-- 模式在 `init` 时固定，运行中不可切换
-- 每次调用 `ubsocket_prof_record` 需检查 `ubsocket_prof_mode_ext`（一个 int 比较）
+- 模式在 `init` 时从 `GlobalSetting::UBS_PROF_MODE` 读取；运行中可通过 CLI `ubstat delay -t mode -v <fast|ext>` 动态切换（内部执行 Uninit + 重新 Init，见 2.1.5）
+- 每次调用 `ubsocket_prof_record` 需检查 `ubsocket_prof_mode_ext`（一次 relaxed 的 atomic load，x86 上为普通 MOV，无 LOCK 前缀开销）
 
 ---
 

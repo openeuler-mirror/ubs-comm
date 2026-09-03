@@ -2709,6 +2709,92 @@ TEST_F(StatisticsListenerTest, DealDelayOperation_Path_EmptyKeepsPath)
     GlobalSetting::UBS_PROF_DUMP_PATH = "/tmp/ubsocket/profiling";
 }
 
+// ==================== DealDelayOperation: PROF_OP_MODE 全分支 ====================
+
+TEST_F(StatisticsListenerTest, DealDelayOperation_Mode_InvalidMode_SetsRetCode)
+{
+    Statistics::Listener listener;
+    GlobalSetting::UBS_PROF_MODE = "fast";
+    CLIDelayHeader delayHeader;
+    std::string outStr;
+    CLIControlHeader header;
+    header.mType = CLITypeParam::PROF_OP_MODE;
+    listener.DealDelayOperation(delayHeader, outStr, header, "invalid");
+    EXPECT_EQ(delayHeader.retCode, -1);
+    EXPECT_EQ(GlobalSetting::UBS_PROF_MODE, "fast");
+    GlobalSetting::UBS_PROF_MODE = "fast";
+}
+
+TEST_F(StatisticsListenerTest, DealDelayOperation_Mode_SameMode_Idempotent)
+{
+    Statistics::Listener listener;
+    GlobalSetting::UBS_PROF_MODE = "fast";
+    CLIDelayHeader delayHeader;
+    std::string outStr;
+    CLIControlHeader header;
+    header.mType = CLITypeParam::PROF_OP_MODE;
+    listener.DealDelayOperation(delayHeader, outStr, header, "fast");
+    EXPECT_EQ(delayHeader.retCode, 0);
+    EXPECT_EQ(GlobalSetting::UBS_PROF_MODE, "fast");
+    GlobalSetting::UBS_PROF_MODE = "fast";
+}
+
+TEST_F(StatisticsListenerTest, DealDelayOperation_Mode_ProfDisabled_UpdatesModeOnly)
+{
+    Statistics::Listener listener;
+    GlobalSetting::UBS_PROF_MODE = "fast";
+    GlobalSetting::UBS_PROF_ENABLE = false;
+    CLIDelayHeader delayHeader;
+    std::string outStr;
+    CLIControlHeader header;
+    header.mType = CLITypeParam::PROF_OP_MODE;
+    listener.DealDelayOperation(delayHeader, outStr, header, "ext");
+    EXPECT_EQ(delayHeader.retCode, 0);
+    EXPECT_EQ(GlobalSetting::UBS_PROF_MODE, "ext");
+    EXPECT_FALSE(GlobalSetting::UBS_PROF_ENABLE);
+    GlobalSetting::UBS_PROF_MODE = "fast";
+}
+
+TEST_F(StatisticsListenerTest, DealDelayOperation_Mode_ProfEnabledInitOk_SwitchesMode)
+{
+    Statistics::Listener listener;
+    GlobalSetting::UBS_PROF_MODE = "fast";
+    GlobalSetting::UBS_PROF_ENABLE = true;
+    MOCKER(&Profiling::Uninit).stubs().will(returnValue(0));
+    MOCKER(&Profiling::Init).stubs().will(invoke(&MockProfInit));
+    g_mockProfInitRet = 0;
+    CLIDelayHeader delayHeader;
+    std::string outStr;
+    CLIControlHeader header;
+    header.mType = CLITypeParam::PROF_OP_MODE;
+    listener.DealDelayOperation(delayHeader, outStr, header, "ext");
+    EXPECT_EQ(delayHeader.retCode, 0);
+    EXPECT_EQ(GlobalSetting::UBS_PROF_MODE, "ext");
+    EXPECT_TRUE(GlobalSetting::UBS_PROF_ENABLE);
+    GlobalSetting::UBS_PROF_MODE = "fast";
+    GlobalSetting::UBS_PROF_ENABLE = false;
+}
+
+TEST_F(StatisticsListenerTest, DealDelayOperation_Mode_ProfEnabledInitFail_DisablesProf)
+{
+    Statistics::Listener listener;
+    GlobalSetting::UBS_PROF_MODE = "fast";
+    GlobalSetting::UBS_PROF_ENABLE = true;
+    MOCKER(&Profiling::Uninit).stubs().will(returnValue(0));
+    MOCKER(&Profiling::Init).stubs().will(invoke(&MockProfInit));
+    g_mockProfInitRet = static_cast<int>(UBS_ERROR);
+    CLIDelayHeader delayHeader;
+    std::string outStr;
+    CLIControlHeader header;
+    header.mType = CLITypeParam::PROF_OP_MODE;
+    listener.DealDelayOperation(delayHeader, outStr, header, "ext");
+    EXPECT_EQ(delayHeader.retCode, -1);
+    EXPECT_EQ(GlobalSetting::UBS_PROF_MODE, "ext");
+    EXPECT_FALSE(GlobalSetting::UBS_PROF_ENABLE);
+    GlobalSetting::UBS_PROF_MODE = "fast";
+    g_mockProfInitRet = 0;
+}
+
 // ==================== statistics.h 覆盖率补充: ProcessDelayRequest 路径载荷 ====================
 
 TEST_F(StatisticsListenerTest, ProcessDelayRequest_PathPayloadRecvOk_SetsDumpPath)
@@ -2776,6 +2862,45 @@ TEST_F(StatisticsListenerTest, ProcessDelayRequest_PathTooLarge_SkipsRecv)
     EXPECT_NO_FATAL_FAILURE(listener.ProcessDelayRequest(TEST_FD_43, msg, header));
     EXPECT_EQ(GlobalSetting::UBS_PROF_DUMP_PATH, "/tmp/ubsocket/keep");
     GlobalSetting::UBS_PROF_DUMP_PATH = "/tmp/ubsocket/profiling";
+}
+
+// ==================== ProcessDelayRequest: PROF_OP_MODE 载荷 ====================
+
+TEST_F(StatisticsListenerTest, ProcessDelayRequest_ModePayloadRecvOk_SwitchesMode)
+{
+    Statistics::Listener listener;
+    MOCKER(&SocketConnHelper::RecvSocketData).stubs().will(invoke(&MockRecvSocketData));
+    MOCKER(&SocketConnHelper::SendSocketData).stubs().will(invoke(&MockSendSocketData));
+    GlobalSetting::UBS_PROF_MODE = "fast";
+    GlobalSetting::UBS_PROF_ENABLE = false;
+    g_mockRecvPathEnable = true;
+    g_mockRecvPathPayload = "ext";
+    CLIMessage msg;
+    CLIControlHeader header;
+    header.mType = CLITypeParam::PROF_OP_MODE;
+    header.mDataSize = static_cast<uint32_t>(g_mockRecvPathPayload.size());
+    EXPECT_NO_FATAL_FAILURE(listener.ProcessDelayRequest(TEST_FD_43, msg, header));
+    EXPECT_EQ(GlobalSetting::UBS_PROF_MODE, "ext");
+    EXPECT_GT(g_mockSendSocketDataCall, 0);
+    GlobalSetting::UBS_PROF_MODE = "fast";
+}
+
+TEST_F(StatisticsListenerTest, ProcessDelayRequest_ModePayloadRecvFail_KeepsMode)
+{
+    Statistics::Listener listener;
+    MOCKER(&SocketConnHelper::RecvSocketData).stubs().will(invoke(&MockRecvSocketData));
+    MOCKER(&SocketConnHelper::SendSocketData).stubs().will(invoke(&MockSendSocketData));
+    GlobalSetting::UBS_PROF_MODE = "fast";
+    g_mockRecvPathEnable = true;
+    g_mockRecvPathPayload = "ext";
+    g_mockRecvSocketDataFailCall = 1;
+    CLIMessage msg;
+    CLIControlHeader header;
+    header.mType = CLITypeParam::PROF_OP_MODE;
+    header.mDataSize = static_cast<uint32_t>(g_mockRecvPathPayload.size());
+    EXPECT_NO_FATAL_FAILURE(listener.ProcessDelayRequest(TEST_FD_43, msg, header));
+    EXPECT_EQ(GlobalSetting::UBS_PROF_MODE, "fast");
+    GlobalSetting::UBS_PROF_MODE = "fast";
 }
 
 // ==================== statistics.h 覆盖率补充: AllocateIfNeed 失败 ====================

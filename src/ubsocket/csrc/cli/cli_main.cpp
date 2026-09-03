@@ -50,6 +50,12 @@ int main(int argc, char *argv[])
             } else {
                 printf("Failed to %s profiling\n", args.type.c_str());
             }
+        } else if (args.type == "mode") {
+            if (client.Query(args, response) == 0) {
+                printf("Profiling mode switched to %s successfully\n", args.valueStr.c_str());
+            } else {
+                printf("Failed to switch profiling mode to %s\n", args.valueStr.c_str());
+            }
         } else {
             if (client.Query(args, response) != 0) {
                 return 0;

@@ -54,6 +54,7 @@ enum class CLITypeParam : uint8_t
     PROF_OP_DISABLE,
     PROF_OP_INTERVAL,
     PROF_OP_PATH,
+    PROF_OP_MODE,
     PROBE_OP_QUERY,
     PROBE_OP_ENABLE,
     PROBE_OP_DISABLE,
