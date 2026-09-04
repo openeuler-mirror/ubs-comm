@@ -5,10 +5,10 @@
 > - `UBSOCKET-BRPC-UB-NATIVE-FLOW.ch.md` — bRPC use_ub_native 调用栈分析（本设计的调用栈依据）
 > - `performance/UBSOCKET-PERF-TRACEPOINT-ANALYSIS.ch.md` — 单段 PROF 基线数据（本文引用的实测数字来源）
 > 状态：设计定稿（形态 A：双端记录 + 离线 join；口径：brpc IO 边界四点）
-> 实现状态：阶段 1（四点打点）+ 阶段 2（join 脚本）+ 阶段 3（字节偏移桥梁逐包归因）已实现
+> 实现状态：阶段 1（四点打点）+ 阶段 2（join 脚本）+ 阶段 3（字节偏移桥梁逐包归因）+ 阶段 4（软件栈阶段事件）已实现
 > - brpc：`src/brpc/rpc_link_trace.{h,cpp}`（ring+flush+落盘）、`socket.cpp`（T1/T4）、`policy/baidu_rpc_protocol.cpp`（T3/T2）、`input_messenger.cpp` + `socket.h`（`_ub_rx_cursor` 连接级 RX 字节游标）；CMake/Bazel 均 glob 自动收编，零构建改动
-> - ubsocket：`src/ubsocket/csrc/profiling/trace/ubs_pkt_trace.{h,cpp}`（per-thread ring + flush 线程）、`ubsocket_data.cpp`（ubs_poll 交付点打 SN+游标）、`core/umq/umq_socket.h`（`delivered_bytes_` 游标）
-> - 工具：`ubscomm/tools/trace/join_rpc_trace.py`（四点 join + 按 fd+byte_cursor 对齐 cid↔SN 的逐包分段归因）
+> - ubsocket：`src/ubsocket/csrc/profiling/trace/ubs_pkt_trace.{h,cpp}`（per-thread ring + flush 线程；阶段 4 增 `UbsStageId` 枚举 + `UbsStageTrace` + S 行落盘）、`ubsocket_data.cpp`（ubs_poll 交付点打 SN+游标）、`core/umq/umq_socket.h`（`delivered_bytes_` 游标）、`core/ubsocket_bigdata.cpp`（阶段 4 十处阶段事件插点）
+> - 工具：`ubscomm/tools/trace/join_rpc_trace.py`（四点 join + 按 fd+byte_cursor 对齐 cid↔SN 的逐包分段归因 + 阶段事件聚合表/瀑布图）
 > - 开关：`-rpc_link_trace_enable`（默认关），输出 `rpc_trace_<pid>.log`（TSV：`point cid port fd ts_ns byte_cursor`）；`UBS_PKT_TRACE_ENABLE=1`（默认关），输出 `ubs_pkt_trace_<pid>.log`（TSV：`fd sn byte_cursor ts_ns`）
 
 ---
@@ -259,6 +259,91 @@ R1/R2 单方向拆分需时钟同步（滑窗估 θ，仅对称流量下近似�
 第 3 层  长尾逐包归因    阶段 3 flight recorder，按 cid 提取本地各段记录
                           → 回答"这个慢 RPC 具体慢在哪"
 ```
+
+### 阶段 4：软件栈阶段事件（ubs_pkt_trace 扩展，ubsocket ~80 行 + join ~120 行）
+
+> **状态（2026-09-04）**：已实现。
+> 在 `ubs_pkt_trace` 日志中追加**阶段事件**（stage events），复用同一 ring、
+> 同一 flush 线程、同一开关（`UBS_PKT_TRACE_ENABLE`），把 SVG 流程图
+> （`rpc_latency_flowchart.svg`）展示的 ubsocket/UMQ 各阶段变成**逐包**可观测，
+> join 脚本输出阶段瀑布图。不新增任何独立机制，`UBSOCKET_PROF_ENABLE` 保留
+> 但本链路不再依赖它。实现落点：`ubs_pkt_trace.{h,cpp}`（UbsStageId 枚举 +
+> UbsStageTrace + S 行落盘）、`ubsocket_bigdata.cpp`（10 处插点）、
+> `join_rpc_trace.py`（S 行解析 + 聚合表 + 瀑布图）。
+
+**记录格式**（与 packet 记录同文件，首列区分，向后兼容）：
+
+```
+<fd>\t<sn>\t<byte_cursor>\t<ts_ns>          # 现有 packet delivery 记录（不变）
+S\t<stage_id>\t<fd>\t<first_sn>\t<ts_ns>    # 新增 stage 事件记录
+```
+
+`UbsPktTraceRecord` 增加 `uint8_t stage_id`（0 = packet，非 0 = stage event，
+stage 记录 `byte_cursor` 置 0）。新增 API：
+
+```cpp
+void UbsStageTrace(int32_t fd, uint32_t first_sn, uint8_t stage_id, uint64_t ts_ns);
+```
+
+**UbsStageId 枚举**（定稿 10 项；`STAGE_READ_CQE` 是 HandleTxCompletion **READ
+完成分支**入口，勿与 PROF 的 `TX_CQE_READ` 混淆）：
+
+| id | 名称 | 插入点（ubs_bigdata） | key 来源 |
+|---|---|---|---|
+| 1 | STAGE_TRY_SENDER_POST | TrySenderPost 入口 | `LoadSeqNum()` 预读（= 首个将分配 offer 的 first_sn） |
+| 2 | STAGE_FLUSH_PENDING_OFFER | FlushPendingOffer | 被刷 offer 的 `first_sn` |
+| 3 | STAGE_UMQ_POST_SEND | umq_post(SEND) 成功后 | 同上 |
+| 4 | STAGE_READ_CQE | HandleTxCompletion READ 分支入口 | `ctx->first_sn` |
+| 5 | STAGE_HANDLE_RX_CTRL | HandleRxControl 入口 | offer imm 的 `first_sn` |
+| 6 | STAGE_DO_READ_OFFER | DoReadOffer 入口 | 同上 |
+| 7 | STAGE_UMQ_POST_READ | umq_post(READ) 成功后 | `ctx->first_sn` |
+| 8 | STAGE_FINALIZE_IO | FinalizeIo 入口 | `ctx->first_sn` |
+| 9 | STAGE_DELIVER_TO_RX_QUEUE | DeliverToRxQueue 入口 | `ctx->first_sn` |
+| 10 | STAGE_SEND_SIMPLE_CTRL | SendSimpleCtrl 入口 | `ctx->first_sn` |
+
+**关键语义（评审修正）**：
+
+1. **`first_sn` 是 per-offer，不是 per-RPC**：一个 RPC 可拆多个 offer，每个
+   offer 一个 `first_sn`；同 offer 所有 fragment 的 `imm.user_data` 盖同一个
+   `first_sn`（`ubsocket_bigdata.cpp:1431`）。join 匹配规则为
+   **`first_sn ∈ rpc.sn_set`（成员判定）**，非"首段 SN 相等"；逐 RPC 瀑布图对
+   同 stage 多 offer 时长求和。
+2. **TX 侧事件的跨日志匹配**：client TX 阶段事件在 client 日志（fd_c），而
+   req 的 sn_set 由 server 日志导出；fd_c↔fd_s 桥为 brpc 记录的 fd（T1 带
+   fd_c、T3 带 fd_s，cid 配对）。匹配链：
+   `cid → (fd_s, sn_set) + fd_c → client 日志中 (fd_c, sn∈sn_set) 的 S 行`。
+3. **SN 空间按方向独立**（双端各自 TX 计数、数值重叠）：req/rsp 的 stage
+   事件绝不跨方向匹配。
+4. **时长相配**：阶段事件仅入口单时间戳；`duration(k) = ts(k+1) − ts(k)`，
+   同 `(fd, first_sn)` 组内按 ts 排序；组内末事件无后继则其时长不进统计
+   （或用同 key P 行交付时刻收尾，顺带产出"末阶段→ubs_poll 交付"唤醒段）。
+5. **同端同钟的 READ fabric 段**：`ts(STAGE_READ_CQE) − ts(STAGE_UMQ_POST_READ)`
+   = 单次 RDMA READ fabric 时延，无跨端时钟问题，是逐包级新产出。
+   **多 WR offer 口径**：per-WR CQE 模式下 nsegs 个 READ WR 产生 nsegs 条
+   `STAGE_READ_CQE`（同 `(fd, first_sn)` 组内按 ts 排序），聚合表的
+   `UmqPostRead->ReadCqe [READ wire]` 只反映**首个 CQE** 的 fabric 时延，
+   后续 CQE 间隔自成 `ReadCqe->ReadCqe` 行（CQE 到达散布，具诊断价值）；
+   单 WR offer 不受影响，ordered completion 模式（终端 CQE 一个）则天然
+   给出全链 fabric 时延。
+6. **部分接受降级**：FC backpressure 下 `umq_post(SEND)` 部分接受
+   （`ret != 0` 且 `accepted_bufs > 0`）时 `STAGE_UMQ_POST_SEND` 不打点
+   （与 `PROF_END(UBS_NATIVE_UMQ_POST_SEND, ret == 0)` 口径一致），批首
+   offer 缺 2→3 段样本；属降级不属错误，被截尾部由 KeepWrite 重入后正常
+   打点。
+
+**join 输出**：聚合表（Stage × Count/AVG/P50/P99/Max，逐事件时长，可出分位
+——优于 PROF 聚合）；`--top N` 逐 RPC 瀑布图（Client Send / Server Recv /
+Server Send / Client Recv 分组，含 `[READ wire]` 实测段与 `[wire]` 残差段）。
+
+**开销**：关闭时 1 次原子 load + branch（~2ns）；开启时 1 次
+`clock_gettime(CLOCK_MONOTONIC)` + 1 次 ring Push（~50-100ns），每 RPC 约 10
+次。不依赖 `UBSOCKET_PROF_ENABLE`。
+
+**已知限制**：小消息（≤64KB）走 SMALL_DATA 内联路径，无 offer，阶段 2/3/6-10
+无事件（属正常）；合包小消息（coalesced）的 TX 事件归属首个 RPC，其余 RPC 该
+段缺失；阶段事件为入口时刻，"时长"含到下一阶段的间隙（语义 = 阶段+排队）；
+多 WR offer 的 READ wire 行仅覆盖首个 CQE（见关键语义 5）；umq_post 部分接受
+时 `UmqPostSend` 事件缺失（见关键语义 6）。
 
 ---
 

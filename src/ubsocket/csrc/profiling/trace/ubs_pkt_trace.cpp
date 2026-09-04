@@ -119,10 +119,16 @@ void FlushAll(FILE *fp)
         const uint64_t t0 = r->tail.load(std::memory_order_relaxed);
         for (uint64_t t = t0; t < h; ++t) {
             const UbsPktTraceRecord &rec = r->buf[t & r->cap_mask];
-            /* TSV: fd  sn  byte_cursor  ts_ns */
-            fprintf(fp, "%d\t%u\t%llu\t%llu\n", rec.fd, rec.sn,
-                    (unsigned long long)rec.byte_cursor,
-                    (unsigned long long)rec.ts_ns);
+            if (rec.stage_id == STAGE_PKT_DELIVERY) {
+                /* P row: fd  sn  byte_cursor  ts_ns */
+                fprintf(fp, "%d\t%u\t%llu\t%llu\n", rec.fd, rec.sn,
+                        (unsigned long long)rec.byte_cursor,
+                        (unsigned long long)rec.ts_ns);
+            } else {
+                /* S row: S  stage_id  fd  first_sn  ts_ns */
+                fprintf(fp, "S\t%u\t%d\t%u\t%llu\n", (unsigned)rec.stage_id, rec.fd, rec.sn,
+                        (unsigned long long)rec.ts_ns);
+            }
         }
         r->tail.store(h, std::memory_order_release);
     }
@@ -168,6 +174,21 @@ void UbsPktTrace(int32_t fd, uint32_t sn, uint64_t byte_cursor, uint64_t ts_ns)
     rec.sn = sn;
     rec.byte_cursor = byte_cursor;
     rec.ts_ns = ts_ns;
+    rec.stage_id = STAGE_PKT_DELIVERY;
+    Push(rec);
+}
+
+void UbsStageTrace(int32_t fd, uint32_t first_sn, uint8_t stage_id, uint64_t ts_ns)
+{
+    if (!UbsPktTraceEnabled()) {
+        return;
+    }
+    UbsPktTraceRecord rec;
+    rec.fd = fd;
+    rec.sn = first_sn;
+    rec.byte_cursor = 0;
+    rec.ts_ns = ts_ns;
+    rec.stage_id = stage_id;
     Push(rec);
 }
 

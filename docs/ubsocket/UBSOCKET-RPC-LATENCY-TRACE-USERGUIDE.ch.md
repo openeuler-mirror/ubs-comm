@@ -16,6 +16,9 @@
 | 逐包分段 | 段交付散布多大（wire/排队）？ | `req_span` / `rsp_span` |
 | 逐包分段 | ubs_poll 交付 → brpc 切包之间耗多少？ | `req_tail` / `rsp_tail` |
 | 逐包分段 | 扣除尾部后纯链路残差？ | `wire_resid` |
+| 阶段事件 | ubsocket/UMQ 各阶段逐事件耗时分布？ | Stage 聚合表（TrySenderPost→…→delivered） |
+| 阶段事件 | 单次 RDMA READ fabric 时延多少？ | `UmqPostRead->ReadCqe`（同端同钟，精确） |
+| 阶段事件 | 慢 RPC 具体慢在哪个阶段？ | `--top N` 逐 RPC 四方向瀑布图 |
 
 **四点差值法原理**：记录 client 侧 T1（req 发送入口）/ T2（rsp 到达切包）、server 侧 T3（req 到达切包）/ T4（rsp 发送入口），则
 
@@ -129,18 +132,31 @@ point  cid  port  fd  ts_ns  byte_cursor
 | ts_ns | 时间戳，`CLOCK_MONOTONIC` 纳秒 |
 | byte_cursor | 连接级 RX 累计字节（仅 T2/T3 有效，T1/T4 为 0） |
 
-### ubs_pkt_trace_<pid>.log（TSV，4 列）
+### ubs_pkt_trace_<pid>.log（TSV，P 行 4 列 + S 行 5 列，同文件混排）
 
 ```
-fd  sn  byte_cursor  ts_ns
+fd  sn  byte_cursor  ts_ns        # P 行：ubs_poll 逐段交付记录
+S   stage_id  fd  first_sn  ts_ns  # S 行：阶段事件（bigdata 管线各阶段入口）
 ```
+
+P 行列说明：
 
 | 列 | 说明 |
 |----|------|
 | fd | 与 rpc_trace 同进程 join 键 |
-| sn | 连接级 UMQ SN（imm.user_data） |
+| sn | 连接级 UMQ SN（imm.user_data；bigdata 同 offer 所有 fragment 共享 first_sn） |
 | byte_cursor | 连接级累计交付字节（含本段） |
 | ts_ns | 交付时间戳，`CLOCK_MONOTONIC` 纳秒 |
+
+S 行列说明（阶段 4，bigdata 路径 10 个阶段入口）：
+
+| 列 | 说明 |
+|----|------|
+| stage_id | 1=TrySenderPost 2=FlushPendingOffer 3=UmqPostSend 4=ReadCqe 5=HandleRxCtrl 6=DoReadOffer 7=UmqPostRead 8=FinalizeIo 9=DeliverToRxQ 10=SendSimpleCtrl |
+| fd / first_sn | 组键 `(fd, first_sn)`；first_sn 为 per-offer 首 SN（TX 侧为 `LoadSeqNum()` 预读） |
+| ts_ns | 阶段入口时间戳，`CLOCK_MONOTONIC` 纳秒 |
+
+join 匹配规则：`first_sn ∈ rpc.sn_set`（成员判定；一个 RPC 可跨多个 offer）。req 方向阶段事件经 fd 桥双日志配对：TX 侧（1/2/3）在 client 日志、RX 侧（4-10）在 server 日志，rsp 方向对称；SN 空间按方向独立，绝不跨方向匹配。段时长 = 同 `(fd, first_sn)` 组内按 ts 排序后相邻事件差；RX 组末尾由同 key P 行交付时刻收尾（`->delivered` 唤醒段）。
 
 join 工具向下兼容 4 列（无 byte_cursor）与 5 列（无 fd）的旧 rpc_trace 日志：4/5 列时逐包归因自动跳过并计数提示。
 
@@ -167,9 +183,20 @@ wire_resid : link_time - req_tail - rsp_tail （纯 wire+排队残差，时钟�
 
 按 `link_time` 降序列出 Top N，并附该 RPC 的请求/响应 SN 列表（超过 8 个折叠显示），可直接拿去对照 UMQ/SplitTrace 侧记录。
 
+有阶段事件时每个慢 RPC 追加**四方向瀑布图**（Client Send / Server Recv / Server Send / Client Recv），按 offer 分组逐事件列出相对偏移与段时长，`[READ wire]` 标注实测 RDMA READ fabric 段。
+
+### 阶段聚合表（Stage segments，有 S 行时输出）
+
+逐事件对（per event-pair）统计：每行 = 组内相邻两阶段（或末阶段→delivered）的时长分布（n/avg/p50/p90/p99/p999/max）。特殊行：
+
+- `UmqPostRead->ReadCqe  [READ wire]`：单次 RDMA READ fabric 时延，同端同钟，无跨端时钟问题——**逐包级新产出**。多 WR offer（per-WR CQE）口径：该值仅覆盖**首个 CQE**，后续 CQE 间隔另见 `ReadCqe->ReadCqe` 行（CQE 到达散布）；单 WR offer 不受影响。
+- `SendSimpleCtrl->delivered`：末阶段 → ubs_poll 交付的唤醒段。
+- `stage_total`：per-RPC 全部阶段段之和（多 offer 求和）。
+- `unattr`：`link_time − stage_total` = 跨节点 OFFER SEND 腿 + brpc 内部间隙（T1→TX 入口等）残差。
+
 ### --csv
 
-逐 RPC 一行：`cid,e2e_us,server_prc_us,link_us,req_nseg,req_span_us,req_tail_us,rsp_nseg,rsp_span_us,rsp_tail_us,wire_resid_us`。
+逐 RPC 一行：`cid,e2e_us,server_prc_us,link_us,req_nseg,req_span_us,req_tail_us,rsp_nseg,rsp_span_us,rsp_tail_us,wire_resid_us,stage_total_us,unattr_us`（无阶段事件时末两列为空）。
 
 ---
 
@@ -190,6 +217,7 @@ wire_resid : link_time - req_tail - rsp_tail （纯 wire+排队残差，时钟�
 | brpc T1/T4 | 1 次 `CLOCK_MONOTONIC` vDSO 读 + 40B ring 写 / RPC |
 | brpc T2/T3 | 复用 `msg->received_us()`，仅 40B ring 写 / RPC |
 | ubs 交付点 | 1 次 vDSO 读 + 32B ring 写 / 段 |
+| ubs 阶段事件 | 1 次 vDSO 读 + ring 写 / 阶段，每 offer 约 10 次（与逐包打点同 ring、同开关） |
 
 均为 per-thread 无锁 ring + 独立 flush 线程，热路径无磁盘 IO；开关默认关闭，关闭时零开销（一次布尔判断）。
 
@@ -203,6 +231,9 @@ wire_resid : link_time - req_tail - rsp_tail （纯 wire+排队残差，时钟�
 4. **fd 复用**：同一日志文件覆盖 fd 关闭又复用的场景时，桥接可能错配；短采集窗口内概率极低。
 5. **降级路径**：连接降级（非 UB-active）后 brpc 侧不再打点，ubs 侧游标与 brpc 游标停止对齐，该连接后续记录不参与归因属预期行为。
 6. **bigdata 路径**：READ_OFFER 大数据最终同样经 `ubs_poll` 统一交付，天然覆盖，无需额外打点。
+7. **阶段事件覆盖范围**：仅 bigdata（>64KB）路径有完整 10 阶段；小消息（≤64KB）走 SMALL_DATA 内联路径，无 offer，阶段 2/3/6-10 无事件（属正常）。合包小消息（coalesced）的 TX 事件归属首个 RPC。
+8. **TX 侧多 offer 批次**：`TrySenderPost`/`UmqPostSend` 以批首 offer 的 first_sn 记录，同批后续 offer 仅有 `FlushPendingOffer` 事件——聚合统计不受影响，逐 offer 瀑布图上前两段只见于批首 offer。FC backpressure 导致 `umq_post` 部分接受时，该批 `UmqPostSend` 事件整体缺失（与 PROF 口径一致，属降级不属错误）。
+9. **阶段时长语义**：阶段事件仅入口单时间戳，段时长 = 到下一阶段的间隔，语义为"阶段处理 + 排队"合量。多 WR offer 的 `[READ wire]` 仅覆盖首个 CQE，CQE 散布看 `ReadCqe->ReadCqe` 行。
 
 ---
 
@@ -221,7 +252,7 @@ wire_resid : link_time - req_tail - rsp_tail （纯 wire+排队残差，时钟�
 
 ## 十二、自测
 
-无真实环境时可用合成数据验证 join 逻辑（16 项断言，含旧格式兼容）：
+无真实环境时可用合成数据验证 join 逻辑（34 项断言，含阶段事件瀑布图与旧格式兼容）：
 
 ```bash
 python3 ubscomm/tools/trace/test_join_rpc_trace.py

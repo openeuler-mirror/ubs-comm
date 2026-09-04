@@ -32,13 +32,34 @@
 namespace ock {
 namespace ubs {
 
-/* One flushed record: a single delivered segment's delivery stamp. */
+/* Stage events (阶段 4): entry timestamps along the bigdata TX/RX pipeline.
+ * Key is (fd, first_sn); first_sn is per-offer (one RPC may span multiple
+ * offers, and all fragments of one offer share its first_sn in imm.user_data).
+ * Offline join matches by first_sn ∈ rpc.sn_set (membership, not min). */
+enum UbsStageId : uint8_t {
+    STAGE_PKT_DELIVERY = 0,     /* reserved: packet delivery record */
+    STAGE_TRY_SENDER_POST = 1,  /* TrySenderPost entry (TX; key = LoadSeqNum pre-read) */
+    STAGE_FLUSH_PENDING_OFFER = 2, /* FlushPendingOffer (TX; key = flushed offer first_sn) */
+    STAGE_UMQ_POST_SEND = 3,    /* umq_post(SEND) succeeded (TX) */
+    STAGE_READ_CQE = 4,         /* HandleTxCompletion READ-completion branch entry (RX) */
+    STAGE_HANDLE_RX_CTRL = 5,   /* HandleRxControl entry (RX; key = offer imm first_sn) */
+    STAGE_DO_READ_OFFER = 6,    /* DoReadOffer entry (RX) */
+    STAGE_UMQ_POST_READ = 7,    /* umq_post(READ) succeeded (RX) */
+    STAGE_FINALIZE_IO = 8,      /* FinalizeIo entry (RX) */
+    STAGE_DELIVER_TO_RX_QUEUE = 9,  /* DeliverToRxQueue entry (RX) */
+    STAGE_SEND_SIMPLE_CTRL = 10,    /* SendSimpleCtrl entry (RX) */
+};
+
+/* One flushed record. stage_id == 0: a delivered segment's delivery stamp
+ * (P row). stage_id != 0: a stage event (S row; sn carries the per-offer
+ * first_sn, byte_cursor is 0). */
 struct UbsPktTraceRecord {
     int32_t fd;
-    uint32_t sn;          /* connection-level SN (imm.user_data) */
-    uint64_t byte_cursor; /* connection-level cumulative delivered bytes,
-                             inclusive of this segment */
-    uint64_t ts_ns;       /* delivery timestamp (CLOCK_MONOTONIC ns) */
+    uint32_t sn;          /* packet: segment SN (imm.user_data); stage: per-offer first_sn */
+    uint64_t byte_cursor; /* packet: connection-level cumulative delivered bytes,
+                             inclusive of this segment; stage: 0 */
+    uint64_t ts_ns;       /* timestamp (CLOCK_MONOTONIC ns) */
+    uint8_t stage_id;     /* UbsStageId */
 };
 
 /* Timestamp for trace records. Always CLOCK_MONOTONIC -- the same domain as
@@ -59,6 +80,9 @@ bool UbsPktTraceEnabled();
 
 /* Record one delivered segment. Lock-free (per-thread ring); no-op when off. */
 void UbsPktTrace(int32_t fd, uint32_t sn, uint64_t byte_cursor, uint64_t ts_ns);
+
+/* Record one stage event (阶段 4). Same ring/flush/switch as UbsPktTrace. */
+void UbsStageTrace(int32_t fd, uint32_t first_sn, uint8_t stage_id, uint64_t ts_ns);
 
 /* Lifecycle, wired into ubsocket_init/ubsocket_uninit. */
 void UbsPktTraceStart();

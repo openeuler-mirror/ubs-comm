@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-"""Synthetic end-to-end test for join_rpc_trace.py phase-3 bridge."""
+"""Synthetic end-to-end test for join_rpc_trace.py phase-3 bridge and
+phase-4 stage events (S rows)."""
 import os
 import subprocess
 import sys
@@ -16,7 +17,8 @@ client_rpc = "\n".join([
     "1\t101\t5000\t9\t2000000\t0",      # T1 cid101
     "2\t101\t5000\t9\t2400000\t600",    # T2 cid101, rsp ends at bc=600
     "bad line",
-    "2\t999\t5000\t9\t100\t100",        # cid999 only on client -> only_client
+    "1\t999\t5000\t9\t50\t0",           # cid999 T1/T2 on client only
+    "2\t999\t5000\t9\t100\t100",        #   -> only_client
 ])
 server_rpc = "\n".join([
     "3\t100\t8000\t7\t9000000\t1000",   # T3 cid100, req ends at bc=1000
@@ -35,6 +37,51 @@ server_pkt = "\n".join([
 client_pkt = "\n".join([
     "9\t5\t300\t1450000",               # rsp seg -> cid100
     "9\t6\t600\t2380000",               # rsp seg -> cid101
+])
+
+# ---------------------------------------------------------------------------
+# Phase-4 fixture: one bigdata RPC (cid200), one offer per direction.
+# req offer first_sn=100 (2 fragments, P rows share sn=100), fd_c=9 / fd_s=7
+# rsp offer first_sn=50  (1 fragment),                          fd_c=9 / fd_s=7
+# link = e2e(1000us) - sprc(200us) = 800us
+client_rpc4 = "\n".join([
+    "1\t200\t5000\t9\t1000000\t0",      # T1
+    "2\t200\t5000\t9\t2000000\t300",    # T2 (rsp bc=300)
+])
+server_rpc4 = "\n".join([
+    "3\t200\t8000\t7\t9000000\t1000",   # T3 (req bc=1000)
+    "4\t200\t8000\t7\t9200000\t0",      # T4
+])
+# client log: req TX stage events (fd=9, sn=100) + rsp RX events (fd=9, sn=50)
+#             + rsp P row
+client_pkt4 = "\n".join([
+    "S\t1\t9\t100\t1010000",            # TrySenderPost
+    "S\t2\t9\t100\t1015000",            # FlushPendingOffer   (+5us)
+    "S\t3\t9\t100\t1017000",            # UmqPostSend         (+2us)
+    "S\t5\t9\t50\t1950000",             # rsp RX chain (client clock)
+    "S\t6\t9\t50\t1954000",             #   (+4us)
+    "S\t7\t9\t50\t1957000",             #   (+3us)
+    "S\t4\t9\t50\t1969000",             #   (+12us READ wire)
+    "S\t8\t9\t50\t1976000",             #   (+7us)
+    "S\t9\t9\t50\t1977000",             #   (+1us)
+    "S\t10\t9\t50\t1978000",            #   (+1us)
+    "9\t50\t300\t1980000",              # rsp P row: delivered (+2us wake)
+])
+# server log: req RX stage events (fd=7, sn=100) + rsp TX events (fd=7, sn=50)
+#             + req P rows (both fragments carry sn=100)
+server_pkt4 = "\n".join([
+    "S\t5\t7\t100\t8900000",            # HandleRxCtrl
+    "S\t6\t7\t100\t8904700",            # DoReadOffer         (+4.7us)
+    "S\t7\t7\t100\t8908500",            # UmqPostRead         (+3.8us)
+    "S\t4\t7\t100\t8923500",            # ReadCqe             (+15us READ wire)
+    "S\t8\t7\t100\t8931800",            # FinalizeIo          (+8.3us)
+    "S\t9\t7\t100\t8932900",            # DeliverToRxQ        (+1.1us)
+    "S\t10\t7\t100\t8933800",           # SendSimpleCtrl      (+0.9us)
+    "S\t1\t7\t50\t9210000",             # rsp TX chain (server clock)
+    "S\t2\t7\t50\t9214000",             #   (+4us)
+    "S\t3\t7\t50\t9216000",             #   (+2us)
+    "7\t100\t600\t8934000",             # req P row frag1 (delivered)
+    "7\t100\t1000\t8936300",            # req P row frag2 (delivered, +2.5us wake)
 ])
 
 
@@ -76,14 +123,14 @@ def main():
     check("tail segs inflight=1", "tail_segs_inflight=1" in o)
     # cid100: e2e=500us sprc=200us link=300us req_span=50us req_tail=50us
     # cid101: e2e=400us sprc=50us link=350us rsp_tail=20us
-    check("top1 is cid101 (link 350us)", "101" in o.split("Top 2 slowest")[1].splitlines()[1])
+    check("top1 is cid101 (link 350us)", "101" in o.split("Top 2 slowest")[1].splitlines()[2])
     with open(csv) as f:
         lines = f.read().strip().splitlines()
     hdr = lines[0].split(",")
     check("csv header", hdr == ["cid", "e2e_us", "server_prc_us", "link_us",
                                 "req_nseg", "req_span_us", "req_tail_us",
                                 "rsp_nseg", "rsp_span_us", "rsp_tail_us",
-                                "wire_resid_us"])
+                                "wire_resid_us", "stage_total_us", "unattr_us"])
     r100 = {k: v for k, v in zip(hdr, lines[1].split(","))}
     r101 = {k: v for k, v in zip(hdr, lines[2].split(","))}
     check("cid100 link=300", r100["link_us"] == "300.00")
@@ -92,11 +139,53 @@ def main():
     check("cid100 req_tail=50us", r100["req_tail_us"] == "50.00")
     check("cid100 rsp_tail=50us", r100["rsp_tail_us"] == "50.00")
     check("cid100 wire_resid=200us", r100["wire_resid_us"] == "200.00")
+    check("cid100 no stage events -> empty cols",
+          r100["stage_total_us"] == "" and r100["unattr_us"] == "")
     check("cid101 link=350", r101["link_us"] == "350.00")
     check("cid101 req_nseg=1", r101["req_nseg"] == "1")
     check("cid101 req_span=0", r101["req_span_us"] == "0.00")
     check("cid101 req_tail=100us", r101["req_tail_us"] == "100.00")
     check("cid101 rsp_tail=20us", r101["rsp_tail_us"] == "20.00")
+
+    # ------------------------------------------------------------------
+    # Phase-4 stage events: one bigdata RPC, one offer per direction.
+    # stage_total = TX(5+2) + RX(4.7+3.8+15+8.3+1.1+0.9+2.5)
+    #             + TX(4+2) + RX(4+3+12+7+1+1+2) = 79.3us
+    # unattr = link(800) - 79.3 = 720.7us
+    c4f = write(d, "rpc4_c.log", client_rpc4)
+    s4f = write(d, "rpc4_s.log", server_rpc4)
+    cp4 = write(d, "pkt4_c.log", client_pkt4)
+    sp4 = write(d, "pkt4_s.log", server_pkt4)
+    csv4 = os.path.join(d, "out4.csv")
+    out4 = subprocess.run(
+        [sys.executable, JOIN, "--client", c4f, "--server", s4f,
+         "--client-pkt", cp4, "--server-pkt", sp4, "--top", "1", "--csv", csv4],
+        capture_output=True, text=True)
+    if out4.returncode != 0:
+        print(out4.stderr)
+        fails.append("phase4 run")
+    else:
+        o4 = out4.stdout
+        print(o4)
+        check("phase4 joined 1 RPC", "joined RPCs: 1" in o4)
+        check("stage table present", "Stage segments (per event-pair" in o4)
+        check("4 offer groups matched", "4 offer groups matched" in o4)
+        check("READ wire row present", "UmqPostRead->ReadCqe  [READ wire]" in o4)
+        check("READ wire avg=13.50", "avg=    13.50" in o4)
+        check("delivered wake row", "SendSimpleCtrl->delivered" in o4)
+        check("waterfall req TX group", "Client Send (req TX) fd=9 offers=1" in o4)
+        check("waterfall req RX group", "Server Recv (req RX) fd=7 offers=1" in o4)
+        check("waterfall rsp TX group", "Server Send (rsp TX) fd=7 offers=1" in o4)
+        check("waterfall rsp RX group", "Client Recv (rsp RX) fd=9 offers=1" in o4)
+        check("waterfall offer first_sn=100", "offer first_sn=100" in o4)
+        with open(csv4) as f:
+            l4 = f.read().strip().splitlines()
+        h4 = l4[0].split(",")
+        r200 = {k: v for k, v in zip(h4, l4[1].split(","))}
+        check("cid200 req_nseg=2 (frags share first_sn)",
+              r200["req_nseg"] == "2")
+        check("cid200 stage_total=79.30", r200["stage_total_us"] == "79.30")
+        check("cid200 unattr=720.70", r200["unattr_us"] == "720.70")
 
     # backward-compat: 4/5-col logs, no pkt logs
     c4 = write(d, "rpc_trace_c4.log", "\n".join([

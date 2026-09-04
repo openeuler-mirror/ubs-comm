@@ -14,8 +14,11 @@ brpc rpc_trace_<pid>.log -- one TSV row per timestamped point:
     point=3 (T3) server req wire-arrival (received_us)  [server clock]
     point=4 (T4) server Socket::Write(rsp) entry        [server clock]
 
-ubsocket ubs_pkt_trace_<pid>.log -- one TSV row per delivered segment:
-    fd<TAB>sn<TAB>byte_cursor<TAB>ts_ns                 [endpoint-local clock]
+ubsocket ubs_pkt_trace_<pid>.log -- two row kinds share one file:
+    P row: fd<TAB>sn<TAB>byte_cursor<TAB>ts_ns         [endpoint-local clock]
+           one row per delivered segment (ubs_poll delivery stamp)
+    S row: S<TAB>stage_id<TAB>fd<TAB>first_sn<TAB>ts_ns   (phase 4 stage event)
+           entry timestamp of one pipeline stage along the bigdata TX/RX path
 
 Byte-offset bridge: on a UB-native connection, brpc's byte_cursor (RX bytes
 consumed at message cut-out) and ubsocket's byte_cursor (cumulative bytes
@@ -26,6 +29,18 @@ change. Approximations (fine for a diagnostic): a segment spanning two
 messages is attributed to the later one; fd reuse across sequential
 connections in one log can confuse the bridge.
 
+Stage events (phase 4): keyed by (fd, first_sn), first_sn is PER-OFFER (all
+fragments of one offer share its first_sn in imm.user_data, so P rows of one
+offer carry the same sn = first_sn). An RPC may span multiple offers; join
+matches by membership: first_sn ∈ rpc.sn_set. Segment duration =
+ts(next) - ts(cur) within one (fd, first_sn) group sorted by ts; the group's
+last RX event is optionally closed by the P-row delivery stamp (the
+"delivered" endpoint). Cross-log matching rides on the fd bridge brpc
+already records: T1/T2 carry the client fd, T3/T4 the server fd. req and rsp
+SN spaces are independent (each endpoint TX-counts its own) and never
+cross-matched. Same-node same-clock bonus: ts(ReadCqe) - ts(UmqPostRead) is
+a per-offer RDMA READ fabric measurement with no clock-skew concern.
+
 Per-RPC numbers (us; server clock = S, client clock = C):
     e2e        = T2 - T1                        full RPC latency         (C)
     server_prc = T4 - T3                        parse+biz+serialize      (S)
@@ -33,6 +48,8 @@ Per-RPC numbers (us; server clock = S, client clock = C):
     req_tail   = T3 - ts(last req segment)      delivery -> msg cut-out  (S)
     rsp_tail   = T2 - ts(last rsp segment)      delivery -> msg cut-out  (C)
     wire_resid = link_time - req_tail - rsp_tail   wire+queue residual
+    unattr     = link_time - Σ(stage segments)     phase-4 residual:
+                 cross-node OFFER SEND legs + brpc-internal gaps
 
 Usage:
     join_rpc_trace.py --client rpc_trace_c.log --server rpc_trace_s.log \
@@ -44,6 +61,22 @@ import sys
 from collections import defaultdict
 
 POINT_T1, POINT_T2, POINT_T3, POINT_T4 = 1, 2, 3, 4
+
+# Phase-4 stage ids (mirror of UbsStageId in ubs_pkt_trace.h). 0 is the
+# synthetic "delivered" endpoint we append to RX groups from P-row stamps.
+STAGE_DELIVERED = 0
+STAGE_NAMES = {
+    STAGE_DELIVERED: "delivered",
+    1: "TrySenderPost", 2: "FlushPendingOffer", 3: "UmqPostSend",
+    4: "ReadCqe", 5: "HandleRxCtrl", 6: "DoReadOffer",
+    7: "UmqPostRead", 8: "FinalizeIo", 9: "DeliverToRxQ",
+    10: "SendSimpleCtrl",
+}
+STAGE_UMQ_POST_READ, STAGE_READ_CQE = 7, 4
+# Canonical display order for the aggregate table: event-pair segments are
+# keyed (from_stage, to_stage); sort by this rank then by name.
+_STAGE_ORDER = {sid: i for i, sid in enumerate(
+    [1, 2, 3, 5, 6, 7, 4, 8, 9, 10, STAGE_DELIVERED])}
 
 
 def load_brpc(path, want_points):
@@ -79,12 +112,35 @@ def load_brpc(path, want_points):
 
 
 def load_pkt(path):
-    """Return ({fd: [(byte_cursor, sn, ts_ns)] sorted by byte_cursor}, n_bad)."""
+    """Parse one ubs_pkt_trace log (P rows + phase-4 S rows).
+
+    Returns (per_fd, stage_events, deliver_ts, n_bad):
+      per_fd:       {fd: [(byte_cursor, sn, ts_ns)]} sorted by byte_cursor
+      stage_events: {(fd, first_sn): [(ts_ns, stage_id)]} from S rows
+      deliver_ts:   {(fd, sn): [ts_ns]} P-row delivery stamps by segment SN
+                    (bigdata fragments of one offer all carry sn = first_sn)
+    """
     per_fd = defaultdict(list)
+    stage_events = defaultdict(list)
+    deliver_ts = defaultdict(list)
     n_bad = 0
     with open(path, "r") as f:
         for line in f:
             parts = line.rstrip("\n").split("\t")
+            if parts[0] == "S":
+                if len(parts) != 5:
+                    n_bad += 1
+                    continue
+                try:
+                    stage_id = int(parts[1])
+                    fd = int(parts[2])
+                    first_sn = int(parts[3])
+                    ts = int(parts[4])
+                except ValueError:
+                    n_bad += 1
+                    continue
+                stage_events[(fd, first_sn)].append((ts, stage_id))
+                continue
             if len(parts) != 4:
                 n_bad += 1
                 continue
@@ -97,9 +153,10 @@ def load_pkt(path):
                 n_bad += 1
                 continue
             per_fd[fd].append((bc, sn, ts))
+            deliver_ts[(fd, sn)].append(ts)
     for fd in per_fd:
         per_fd[fd].sort()
-    return per_fd, n_bad
+    return per_fd, stage_events, deliver_ts, n_bad
 
 
 def assign_segments(brpc_table, point, pkt_per_fd):
@@ -136,6 +193,71 @@ def assign_segments(brpc_table, point, pkt_per_fd):
             cur = []
         tail_segs += len(segs) - i  # delivered bytes of an in-flight message
     return cid_segs, no_fd, tail_segs
+
+
+def collect_stage_groups(stage_events, deliver_ts, fd, sn_set, close_rx):
+    """Pick the (fd, first_sn) stage groups whose first_sn ∈ sn_set.
+
+    Returns [(first_sn, [(ts_ns, stage_id)])] with each group's events sorted
+    by ts. For RX groups (close_rx=True) a synthetic STAGE_DELIVERED endpoint
+    is merged in from the P-row delivery stamps of the same (fd, sn) -- the
+    last-fragment delivery closes the "last stage -> ubs_poll delivery" wake
+    segment. TX groups pass close_rx=False (their P rows belong to the
+    opposite direction) and their last event simply has no successor.
+    """
+    groups = []
+    for sn in sn_set:
+        evs = list(stage_events.get((fd, sn), ()))
+        if not evs:
+            continue
+        if close_rx:
+            dts = deliver_ts.get((fd, sn))
+            if dts:
+                evs.append((max(dts), STAGE_DELIVERED))
+        evs.sort()
+        groups.append((sn, evs))
+    return groups
+
+
+def iter_seg_durations(evs):
+    """Yield (from_stage, to_stage, dur_us) for adjacent events (ts-sorted)."""
+    for i in range(len(evs) - 1):
+        yield evs[i][1], evs[i + 1][1], (evs[i + 1][0] - evs[i][0]) / 1000.0
+
+
+def seg_label(frm, to):
+    tag = "  [READ wire]" if (frm, to) == (STAGE_UMQ_POST_READ, STAGE_READ_CQE) else ""
+    return "%s->%s%s" % (STAGE_NAMES.get(frm, "?%d" % frm),
+                         STAGE_NAMES.get(to, "?%d" % to), tag)
+
+
+def print_stage_waterfall(row):
+    """Per-RPC stage waterfall for --top: four direction groups, each offer
+    group printed with per-event relative offsets and segment durations."""
+    fd_c, fd_s = row.get("fd_c", -1), row.get("fd_s", -1)
+    for label, gkey, fd in (("Client Send (req TX)", "req_tx_g", fd_c),
+                            ("Server Recv (req RX)", "req_rx_g", fd_s),
+                            ("Server Send (rsp TX)", "rsp_tx_g", fd_s),
+                            ("Client Recv (rsp RX)", "rsp_rx_g", fd_c)):
+        groups = row.get(gkey)
+        if not groups:
+            continue
+        print("    %s fd=%d offers=%d:" % (label, fd, len(groups)))
+        for sn, evs in groups:
+            t0 = evs[0][0]
+            print("      offer first_sn=%d:" % sn)
+            for i, (ts, sid) in enumerate(evs):
+                rel = (ts - t0) / 1000.0
+                if i + 1 < len(evs):
+                    dur = (evs[i + 1][0] - ts) / 1000.0
+                    tail = "  +%-9.2f-> %s%s" % (
+                        dur, STAGE_NAMES.get(evs[i + 1][1], "?"),
+                        "  [READ wire]" if (sid, evs[i + 1][1]) ==
+                        (STAGE_UMQ_POST_READ, STAGE_READ_CQE) else "")
+                else:
+                    tail = ""
+                print("        +%10.2fus  %-16s%s" %
+                      (rel, STAGE_NAMES.get(sid, "?%d" % sid), tail))
 
 
 def pct(sorted_vals, q):
@@ -188,22 +310,27 @@ def main():
     server, bad_s = load_brpc(args.server, {POINT_T3, POINT_T4})
 
     # Phase-3 byte-offset bridge: cid -> per-SN delivery segments.
+    # Phase-4 stage events ride on the same logs (S rows).
     req_map, rsp_map = {}, {}
+    stage_c, stage_s, deliver_c, deliver_s = {}, {}, {}, {}
     bridge_notes = []
     if args.server_pkt:
-        pkt_s, bad_ps = load_pkt(args.server_pkt)
+        pkt_s, stage_s, deliver_s, bad_ps = load_pkt(args.server_pkt)
         req_map, nofd_s, tail_s = assign_segments(server, POINT_T3, pkt_s)
         bridge_notes.append(
-            "server-pkt: %s (%d fds, %d bad lines); req segs aligned to %d cids"
-            " (msgs_without_fd=%d, tail_segs_inflight=%d)" % (
-                args.server_pkt, len(pkt_s), bad_ps, len(req_map), nofd_s, tail_s))
+            "server-pkt: %s (%d fds, %d stage keys, %d bad lines); req segs "
+            "aligned to %d cids (msgs_without_fd=%d, tail_segs_inflight=%d)" % (
+                args.server_pkt, len(pkt_s), len(stage_s), bad_ps,
+                len(req_map), nofd_s, tail_s))
     if args.client_pkt:
-        pkt_c, bad_pc = load_pkt(args.client_pkt)
+        pkt_c, stage_c, deliver_c, bad_pc = load_pkt(args.client_pkt)
         rsp_map, nofd_c, tail_c = assign_segments(client, POINT_T2, pkt_c)
         bridge_notes.append(
-            "client-pkt: %s (%d fds, %d bad lines); rsp segs aligned to %d cids"
-            " (msgs_without_fd=%d, tail_segs_inflight=%d)" % (
-                args.client_pkt, len(pkt_c), bad_pc, len(rsp_map), nofd_c, tail_c))
+            "client-pkt: %s (%d fds, %d stage keys, %d bad lines); rsp segs "
+            "aligned to %d cids (msgs_without_fd=%d, tail_segs_inflight=%d)" % (
+                args.client_pkt, len(pkt_c), len(stage_c), bad_pc,
+                len(rsp_map), nofd_c, tail_c))
+    have_stage = bool(stage_c or stage_s)
 
     rows = []          # dict per joined RPC
     only_client = 0    # cids with T1/T2 but no matching server T3/T4
@@ -228,6 +355,8 @@ def main():
             "e2e": (t2 - t1) / 1000.0,
             "sprc": (t4 - t3) / 1000.0,
             "link": ((t2 - t1) - (t4 - t3)) / 1000.0,
+            "fd_c": cp[POINT_T1][1],
+            "fd_s": sp[POINT_T3][1],
         }
         req_segs = req_map.get(cid)
         if req_segs:
@@ -243,6 +372,33 @@ def main():
             row["rsp_segs"] = rsp_segs
         if "req_tail" in row and "rsp_tail" in row:
             row["wire_resid"] = row["link"] - row["req_tail"] - row["rsp_tail"]
+
+        # Phase-4: match stage-event groups by (fd, first_sn ∈ sn_set).
+        # req TX events live in the client log (fd_c) but share the sender's
+        # SN space with the server-log P rows that built req sn_set; rsp is
+        # symmetric. RX groups get a P-row "delivered" endpoint appended.
+        if have_stage and row["fd_c"] >= 0 and row["fd_s"] >= 0:
+            if req_segs:
+                req_sns = {sn for sn, _ts in req_segs}
+                row["req_tx_g"] = collect_stage_groups(
+                    stage_c, None, row["fd_c"], req_sns, close_rx=False)
+                row["req_rx_g"] = collect_stage_groups(
+                    stage_s, deliver_s, row["fd_s"], req_sns, close_rx=True)
+            if rsp_segs:
+                rsp_sns = {sn for sn, _ts in rsp_segs}
+                row["rsp_tx_g"] = collect_stage_groups(
+                    stage_s, None, row["fd_s"], rsp_sns, close_rx=False)
+                row["rsp_rx_g"] = collect_stage_groups(
+                    stage_c, deliver_c, row["fd_c"], rsp_sns, close_rx=True)
+            segsum = defaultdict(float)
+            for gkey in ("req_tx_g", "req_rx_g", "rsp_tx_g", "rsp_rx_g"):
+                for _sn, evs in row.get(gkey, ()):
+                    for frm, to, dur in iter_seg_durations(evs):
+                        segsum[(frm, to)] += dur  # multi-offer RPC: sum
+            if segsum:
+                row["segsum"] = dict(segsum)
+                row["stage_total"] = sum(segsum.values())
+                row["unattr"] = row["link"] - row["stage_total"]
         rows.append(row)
 
     for cid, sp in server.items():
@@ -280,6 +436,31 @@ def main():
         describe("rsp_tail", [r["rsp_tail"] for r in rows if "rsp_tail" in r])
         describe("wire_resid", [r["wire_resid"] for r in rows if "wire_resid" in r])
 
+    # Phase-4 aggregate: per-event-pair segment durations (one sample per
+    # adjacent pair inside one offer group; NOT per-RPC sums, so counts track
+    # offer count). READ wire = UmqPostRead→ReadCqe, same-node same-clock.
+    if have_stage:
+        agg = defaultdict(list)
+        n_groups = 0
+        for r in rows:
+            for gkey in ("req_tx_g", "req_rx_g", "rsp_tx_g", "rsp_rx_g"):
+                for _sn, evs in r.get(gkey, ()):
+                    n_groups += 1
+                    for frm, to, dur in iter_seg_durations(evs):
+                        agg[(frm, to)].append(dur)
+        if agg:
+            print("-" * 72)
+            print("Stage segments (per event-pair, us; %d offer groups matched):"
+                  % n_groups)
+            for frm, to in sorted(agg, key=lambda k: (
+                    _STAGE_ORDER.get(k[0], 99), _STAGE_ORDER.get(k[1], 99))):
+                describe(seg_label(frm, to), agg[(frm, to)])
+            describe("stage_total", [r["stage_total"] for r in rows
+                                     if "stage_total" in r])
+            describe("unattr", [r["unattr"] for r in rows if "unattr" in r])
+            print("  note: unattr = link_time - Σ stage segments = cross-node "
+                  "OFFER SEND legs + brpc-internal gaps (T1→TX entry, etc.)")
+
     # Residual checks: link_time must be physically positive (d_req + d_rsp);
     # tails must be >= 0 (cut-out happens at/after last byte delivered).
     link = [r["link"] for r in rows]
@@ -301,6 +482,8 @@ def main():
         if bridge_notes:
             hdr += "  %6s %10s %10s  %6s %10s %10s %12s" % (
                 "reqseg", "reqspan", "reqtail", "rspseg", "rspspan", "rsptail", "wireresid")
+        if have_stage:
+            hdr += " %10s %10s" % ("stage_tot", "unattr")
         print(hdr)
         for r in sorted(rows, key=lambda x: x["link"], reverse=True)[:args.top]:
             line = "  %-22d %10.2f %10.2f %10.2f" % (r["cid"], r["e2e"], r["sprc"], r["link"])
@@ -313,19 +496,27 @@ def main():
                     "%.2f" % r["rsp_span"] if "rsp_span" in r else "-",
                     "%.2f" % r["rsp_tail"] if "rsp_tail" in r else "-",
                     "%.2f" % r["wire_resid"] if "wire_resid" in r else "-")
+            if have_stage:
+                line += " %10s %10s" % (
+                    "%.2f" % r["stage_total"] if "stage_total" in r else "-",
+                    "%.2f" % r["unattr"] if "unattr" in r else "-")
             print(line)
             if "req_segs" in r:
                 print("    req SNs (server): %s" % fmt_sns(r["req_segs"]))
             if "rsp_segs" in r:
                 print("    rsp SNs (client): %s" % fmt_sns(r["rsp_segs"]))
+            if have_stage and "segsum" in r:
+                print_stage_waterfall(r)
 
     if args.csv:
         cols = ["cid", "e2e", "sprc", "link", "req_nseg", "req_span", "req_tail",
-                "rsp_nseg", "rsp_span", "rsp_tail", "wire_resid"]
+                "rsp_nseg", "rsp_span", "rsp_tail", "wire_resid",
+                "stage_total", "unattr"]
         names = {"e2e": "e2e_us", "sprc": "server_prc_us", "link": "link_us",
                  "req_span": "req_span_us", "req_tail": "req_tail_us",
                  "rsp_span": "rsp_span_us", "rsp_tail": "rsp_tail_us",
-                 "wire_resid": "wire_resid_us"}
+                 "wire_resid": "wire_resid_us", "stage_total": "stage_total_us",
+                 "unattr": "unattr_us"}
         with open(args.csv, "w") as f:
             f.write(",".join(names.get(c, c) for c in cols) + "\n")
             for r in rows:
