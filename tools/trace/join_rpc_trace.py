@@ -58,6 +58,7 @@ Usage:
 """
 import argparse
 import sys
+import bisect
 from collections import defaultdict
 
 POINT_T1, POINT_T2, POINT_T3, POINT_T4 = 1, 2, 3, 4
@@ -70,13 +71,16 @@ STAGE_NAMES = {
     1: "TrySenderPost", 2: "FlushPendingOffer", 3: "UmqPostSend",
     4: "ReadCqe", 5: "HandleRxCtrl", 6: "DoReadOffer",
     7: "UmqPostRead", 8: "FinalizeIo", 9: "DeliverToRxQ",
-    10: "SendSimpleCtrl",
+    10: "SendSimpleCtrl", 11: "RxCqeData",
 }
 STAGE_UMQ_POST_READ, STAGE_READ_CQE = 7, 4
 # Canonical display order for the aggregate table: event-pair segments are
 # keyed (from_stage, to_stage); sort by this rank then by name.
+# 11 (RxCqeData, inline-data CQE dispatch) ranks before 5 (HandleRxCtrl):
+# both are "first RX-side sight" events, mutually exclusive per message kind
+# (SMALL_DATA vs READ_OFFER).
 _STAGE_ORDER = {sid: i for i, sid in enumerate(
-    [1, 2, 3, 5, 6, 7, 4, 8, 9, 10, STAGE_DELIVERED])}
+    [1, 2, 3, 11, 5, 6, 7, 4, 8, 9, 10, STAGE_DELIVERED])}
 
 
 def load_brpc(path, want_points):
@@ -114,21 +118,28 @@ def load_brpc(path, want_points):
 def load_pkt(path):
     """Parse one ubs_pkt_trace log (P rows + phase-4 S rows).
 
-    Returns (per_fd, stage_events, deliver_ts, n_bad):
+    Returns (per_fd, stage_events, range_events, deliver_ts, n_bad):
       per_fd:       {fd: [(byte_cursor, sn, ts_ns)]} sorted by byte_cursor
-      stage_events: {(fd, first_sn): [(ts_ns, stage_id)]} from S rows
+      stage_events: {(fd, first_sn): [(ts_ns, stage_id)]} from S rows with
+                    sn_count == 0 (exact single-SN events)
+      range_events: {fd: [(first_sn, end_sn, stage_id, ts_ns)]} from S rows
+                    with sn_count > 0 (batch-covering UmqPostSend; end_sn =
+                    first_sn + sn_count - 1), sorted by first_sn. Same-fd
+                    batch SNs are allocated monotonically, so end_sn is
+                    monotonic too -- both bisectable.
       deliver_ts:   {(fd, sn): [ts_ns]} P-row delivery stamps by segment SN
                     (bigdata fragments of one offer all carry sn = first_sn)
     """
     per_fd = defaultdict(list)
     stage_events = defaultdict(list)
+    range_events = defaultdict(list)
     deliver_ts = defaultdict(list)
     n_bad = 0
     with open(path, "r") as f:
         for line in f:
             parts = line.rstrip("\n").split("\t")
             if parts[0] == "S":
-                if len(parts) != 5:
+                if len(parts) not in (5, 6):
                     n_bad += 1
                     continue
                 try:
@@ -136,10 +147,15 @@ def load_pkt(path):
                     fd = int(parts[2])
                     first_sn = int(parts[3])
                     ts = int(parts[4])
+                    sn_count = int(parts[5]) if len(parts) == 6 else 0
                 except ValueError:
                     n_bad += 1
                     continue
-                stage_events[(fd, first_sn)].append((ts, stage_id))
+                if sn_count > 0:
+                    range_events[fd].append((first_sn, first_sn + sn_count - 1,
+                                             stage_id, ts))
+                else:
+                    stage_events[(fd, first_sn)].append((ts, stage_id))
                 continue
             if len(parts) != 4:
                 n_bad += 1
@@ -156,7 +172,9 @@ def load_pkt(path):
             deliver_ts[(fd, sn)].append(ts)
     for fd in per_fd:
         per_fd[fd].sort()
-    return per_fd, stage_events, deliver_ts, n_bad
+    for fd in range_events:
+        range_events[fd].sort()
+    return per_fd, stage_events, range_events, deliver_ts, n_bad
 
 
 def assign_segments(brpc_table, point, pkt_per_fd):
@@ -195,25 +213,61 @@ def assign_segments(brpc_table, point, pkt_per_fd):
     return cid_segs, no_fd, tail_segs
 
 
-def collect_stage_groups(stage_events, deliver_ts, fd, sn_set, close_rx):
+def prep_ranges(range_events):
+    """Pre-index range events per fd for O(log n) membership queries.
+
+    Returns {fd: (firsts, ends, ranges)} where firsts/ends are the sorted
+    first_sn/end_sn columns (monotonic: same-fd batch SNs are allocated
+    contiguously), built ONCE per log instead of per RPC."""
+    return {fd: ([r[0] for r in rs], [r[1] for r in rs], rs)
+            for fd, rs in range_events.items()}
+
+
+def _match_ranges(prepped, sn):
+    """Return range events covering sn. The covering set is ranges[j:i]
+    with i = upper_bound(first_sn <= sn) and j = lower_bound(end_sn >= sn);
+    both bisects are O(log n) on the pre-indexed columns."""
+    if prepped is None:
+        return ()
+    firsts, ends, ranges = prepped
+    i = bisect.bisect_right(firsts, sn)
+    j = bisect.bisect_left(ends, sn)
+    if j >= i:
+        return ()
+    return ranges[j:i]
+
+
+def collect_stage_groups(stage_events, ranges_prep, deliver_ts, fd, sn_set,
+                         close_rx):
     """Pick the (fd, first_sn) stage groups whose first_sn ∈ sn_set.
 
     Returns [(first_sn, [(ts_ns, stage_id)])] with each group's events sorted
-    by ts. For RX groups (close_rx=True) a synthetic STAGE_DELIVERED endpoint
-    is merged in from the P-row delivery stamps of the same (fd, sn) -- the
-    last-fragment delivery closes the "last stage -> ubs_poll delivery" wake
-    segment. TX groups pass close_rx=False (their P rows belong to the
-    opposite direction) and their last event simply has no successor.
-    """
+    by ts. Three event sources per group:
+      - exact S rows keyed (fd, sn);
+      - batch RANGE events (UmqPostSend, one record per posted batch): matched
+        by interval membership sn ∈ [first_sn, end_sn], TX groups only
+        (close_rx=False). RX groups must NOT see them -- same-fd SN values of
+        the opposite direction overlap numerically and would cross-match;
+      - for RX groups (close_rx=True) a synthetic STAGE_DELIVERED endpoint
+        merged from the P-row delivery stamps of the same (fd, sn) -- the
+        last-fragment delivery closes the "last stage -> ubs_poll delivery"
+        wake segment.
+    A group is created whenever any source contributes (SMALL_DATA segments
+    have no exact TX event but are covered by the batch range; their RX
+    group carries RxCqeData + delivered). ranges_prep is the output of
+    prep_ranges (or None)."""
     groups = []
+    prepped = ranges_prep.get(fd) if (ranges_prep and not close_rx) else None
     for sn in sn_set:
         evs = list(stage_events.get((fd, sn), ()))
-        if not evs:
-            continue
+        for _first, _end, sid, ts in _match_ranges(prepped, sn):
+            evs.append((ts, sid))
         if close_rx:
             dts = deliver_ts.get((fd, sn))
             if dts:
                 evs.append((max(dts), STAGE_DELIVERED))
+        if not evs:
+            continue
         evs.sort()
         groups.append((sn, evs))
     return groups
@@ -310,27 +364,33 @@ def main():
     server, bad_s = load_brpc(args.server, {POINT_T3, POINT_T4})
 
     # Phase-3 byte-offset bridge: cid -> per-SN delivery segments.
-    # Phase-4 stage events ride on the same logs (S rows).
+    # Phase-4 stage events ride on the same logs (S rows; batch-covering
+    # UmqPostSend rows carry sn_count and become range events).
     req_map, rsp_map = {}, {}
     stage_c, stage_s, deliver_c, deliver_s = {}, {}, {}, {}
+    ranges_c, ranges_s = None, None
     bridge_notes = []
     if args.server_pkt:
-        pkt_s, stage_s, deliver_s, bad_ps = load_pkt(args.server_pkt)
+        pkt_s, stage_s, range_s, deliver_s, bad_ps = load_pkt(args.server_pkt)
+        ranges_s = prep_ranges(range_s)
         req_map, nofd_s, tail_s = assign_segments(server, POINT_T3, pkt_s)
         bridge_notes.append(
-            "server-pkt: %s (%d fds, %d stage keys, %d bad lines); req segs "
-            "aligned to %d cids (msgs_without_fd=%d, tail_segs_inflight=%d)" % (
-                args.server_pkt, len(pkt_s), len(stage_s), bad_ps,
-                len(req_map), nofd_s, tail_s))
+            "server-pkt: %s (%d fds, %d stage keys, %d range evts, %d bad "
+            "lines); req segs aligned to %d cids (msgs_without_fd=%d, "
+            "tail_segs_inflight=%d)" % (
+                args.server_pkt, len(pkt_s), len(stage_s), len(range_s),
+                bad_ps, len(req_map), nofd_s, tail_s))
     if args.client_pkt:
-        pkt_c, stage_c, deliver_c, bad_pc = load_pkt(args.client_pkt)
+        pkt_c, stage_c, range_c, deliver_c, bad_pc = load_pkt(args.client_pkt)
+        ranges_c = prep_ranges(range_c)
         rsp_map, nofd_c, tail_c = assign_segments(client, POINT_T2, pkt_c)
         bridge_notes.append(
-            "client-pkt: %s (%d fds, %d stage keys, %d bad lines); rsp segs "
-            "aligned to %d cids (msgs_without_fd=%d, tail_segs_inflight=%d)" % (
-                args.client_pkt, len(pkt_c), len(stage_c), bad_pc,
-                len(rsp_map), nofd_c, tail_c))
-    have_stage = bool(stage_c or stage_s)
+            "client-pkt: %s (%d fds, %d stage keys, %d range evts, %d bad "
+            "lines); rsp segs aligned to %d cids (msgs_without_fd=%d, "
+            "tail_segs_inflight=%d)" % (
+                args.client_pkt, len(pkt_c), len(stage_c), len(range_c),
+                bad_pc, len(rsp_map), nofd_c, tail_c))
+    have_stage = bool(stage_c or stage_s or ranges_c or ranges_s)
 
     rows = []          # dict per joined RPC
     only_client = 0    # cids with T1/T2 but no matching server T3/T4
@@ -381,15 +441,15 @@ def main():
             if req_segs:
                 req_sns = {sn for sn, _ts in req_segs}
                 row["req_tx_g"] = collect_stage_groups(
-                    stage_c, None, row["fd_c"], req_sns, close_rx=False)
+                    stage_c, ranges_c, None, row["fd_c"], req_sns, close_rx=False)
                 row["req_rx_g"] = collect_stage_groups(
-                    stage_s, deliver_s, row["fd_s"], req_sns, close_rx=True)
+                    stage_s, None, deliver_s, row["fd_s"], req_sns, close_rx=True)
             if rsp_segs:
                 rsp_sns = {sn for sn, _ts in rsp_segs}
                 row["rsp_tx_g"] = collect_stage_groups(
-                    stage_s, None, row["fd_s"], rsp_sns, close_rx=False)
+                    stage_s, ranges_s, None, row["fd_s"], rsp_sns, close_rx=False)
                 row["rsp_rx_g"] = collect_stage_groups(
-                    stage_c, deliver_c, row["fd_c"], rsp_sns, close_rx=True)
+                    stage_c, None, deliver_c, row["fd_c"], rsp_sns, close_rx=True)
             segsum = defaultdict(float)
             for gkey in ("req_tx_g", "req_rx_g", "rsp_tx_g", "rsp_rx_g"):
                 for _sn, evs in row.get(gkey, ()):

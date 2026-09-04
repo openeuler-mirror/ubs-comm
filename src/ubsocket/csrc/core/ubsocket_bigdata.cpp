@@ -2570,7 +2570,19 @@ bool UbsBigdata::TrySenderPost(int fd, const ubs_data_list_t *data_list, ssize_t
         ret = UmqApi::umq_post(umqh, head, &opt, &bad);
         PROF_END(UBS_NATIVE_UMQ_POST_SEND, ret == 0);
         if (ret == 0) {
-            UbsStageTrace(fd, entry_sn, STAGE_UMQ_POST_SEND, UbsPktTraceNowNs());
+            /* Whole posted chain accepted: attribute it to every RPC it
+             * carries with ONE range record. Only the first post_count bufs
+             * were chained and posted (the trimmed tail is rolled back below
+             * and its SNs will be reused by the next batch), so sum sn_count
+             * over exactly those bufs: each reserves exactly one SN (offer
+             * fragments share first_sn), allocated contiguously from
+             * entry_sn -- the posted chain's wire SNs occupy
+             * [entry_sn, entry_sn + total_sns). */
+            uint32_t total_sns = 0;
+            for (size_t i = 0; i < post_count; ++i) {
+                total_sns += ctx.batch[i].sn_count;
+            }
+            UbsStageTrace(fd, entry_sn, STAGE_UMQ_POST_SEND, UbsPktTraceNowNs(), total_sns);
         }
     }
 

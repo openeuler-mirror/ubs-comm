@@ -125,9 +125,12 @@ void FlushAll(FILE *fp)
                         (unsigned long long)rec.byte_cursor,
                         (unsigned long long)rec.ts_ns);
             } else {
-                /* S row: S  stage_id  fd  first_sn  ts_ns */
-                fprintf(fp, "S\t%u\t%d\t%u\t%llu\n", (unsigned)rec.stage_id, rec.fd, rec.sn,
-                        (unsigned long long)rec.ts_ns);
+                /* S row: S  stage_id  fd  first_sn  ts_ns  sn_count
+                 * (sn_count appended as an optional 6th column; 0 = single-SN
+                 * event, >0 = range event covering [sn, sn+sn_count). 5-column
+                 * readers stay compatible.) */
+                fprintf(fp, "S\t%u\t%d\t%u\t%llu\t%u\n", (unsigned)rec.stage_id, rec.fd, rec.sn,
+                        (unsigned long long)rec.ts_ns, (unsigned)rec.sn_count);
             }
         }
         r->tail.store(h, std::memory_order_release);
@@ -175,10 +178,11 @@ void UbsPktTrace(int32_t fd, uint32_t sn, uint64_t byte_cursor, uint64_t ts_ns)
     rec.byte_cursor = byte_cursor;
     rec.ts_ns = ts_ns;
     rec.stage_id = STAGE_PKT_DELIVERY;
+    rec.sn_count = 0;
     Push(rec);
 }
 
-void UbsStageTrace(int32_t fd, uint32_t first_sn, uint8_t stage_id, uint64_t ts_ns)
+void UbsStageTrace(int32_t fd, uint32_t first_sn, uint8_t stage_id, uint64_t ts_ns, uint32_t sn_count)
 {
     if (!UbsPktTraceEnabled()) {
         return;
@@ -189,6 +193,7 @@ void UbsStageTrace(int32_t fd, uint32_t first_sn, uint8_t stage_id, uint64_t ts_
     rec.byte_cursor = 0;
     rec.ts_ns = ts_ns;
     rec.stage_id = stage_id;
+    rec.sn_count = sn_count;
     Push(rec);
 }
 

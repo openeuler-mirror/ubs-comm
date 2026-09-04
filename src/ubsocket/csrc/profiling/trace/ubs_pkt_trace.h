@@ -48,18 +48,31 @@ enum UbsStageId : uint8_t {
     STAGE_FINALIZE_IO = 8,      /* FinalizeIo entry (RX) */
     STAGE_DELIVER_TO_RX_QUEUE = 9,  /* DeliverToRxQueue entry (RX) */
     STAGE_SEND_SIMPLE_CTRL = 10,    /* SendSimpleCtrl entry (RX) */
+    STAGE_RX_CQE_DATA = 11,     /* RX dispatch of an inline-data CQE (SMALL_DATA;
+                                 * key = segment SN in imm.user_data) */
 };
 
 /* One flushed record. stage_id == 0: a delivered segment's delivery stamp
  * (P row). stage_id != 0: a stage event (S row; sn carries the per-offer
- * first_sn, byte_cursor is 0). */
+ * first_sn or per-segment SN, byte_cursor is 0).
+ *
+ * sn_count != 0 marks a RANGE event (currently only STAGE_UMQ_POST_SEND):
+ * the event covers the whole posted batch, whose wire SNs occupy the
+ * contiguous range [sn, sn + sn_count) -- every batch buf reserves exactly
+ * one SN (small/coalesced/offer alike, offer fragments share first_sn), so
+ * one record lists all SN ids of the batch implicitly. The offline join
+ * matches range events by interval intersection with an RPC's SN span. */
 struct UbsPktTraceRecord {
     int32_t fd;
-    uint32_t sn;          /* packet: segment SN (imm.user_data); stage: per-offer first_sn */
+    uint32_t sn;          /* packet: segment SN (imm.user_data); stage: per-offer
+                             first_sn / segment SN; range event: range start */
     uint64_t byte_cursor; /* packet: connection-level cumulative delivered bytes,
                              inclusive of this segment; stage: 0 */
     uint64_t ts_ns;       /* timestamp (CLOCK_MONOTONIC ns) */
     uint8_t stage_id;     /* UbsStageId */
+    uint32_t sn_count;    /* 0 = single-SN event; >0 = range event covering
+                             [sn, sn + sn_count). Fits in tail padding: the
+                             record stays 32 bytes. */
 };
 
 /* Timestamp for trace records. Always CLOCK_MONOTONIC -- the same domain as
@@ -81,8 +94,11 @@ bool UbsPktTraceEnabled();
 /* Record one delivered segment. Lock-free (per-thread ring); no-op when off. */
 void UbsPktTrace(int32_t fd, uint32_t sn, uint64_t byte_cursor, uint64_t ts_ns);
 
-/* Record one stage event (阶段 4). Same ring/flush/switch as UbsPktTrace. */
-void UbsStageTrace(int32_t fd, uint32_t first_sn, uint8_t stage_id, uint64_t ts_ns);
+/* Record one stage event (阶段 4). Same ring/flush/switch as UbsPktTrace.
+ * sn_count != 0 turns it into a range event covering [first_sn, first_sn +
+ * sn_count) -- used by STAGE_UMQ_POST_SEND to attribute one posted batch to
+ * every RPC whose segments it carries, with a single record. */
+void UbsStageTrace(int32_t fd, uint32_t first_sn, uint8_t stage_id, uint64_t ts_ns, uint32_t sn_count = 0);
 
 /* Lifecycle, wired into ubsocket_init/ubsocket_uninit. */
 void UbsPktTraceStart();

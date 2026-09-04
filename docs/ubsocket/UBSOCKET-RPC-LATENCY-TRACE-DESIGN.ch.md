@@ -5,9 +5,9 @@
 > - `UBSOCKET-BRPC-UB-NATIVE-FLOW.ch.md` — bRPC use_ub_native 调用栈分析（本设计的调用栈依据）
 > - `performance/UBSOCKET-PERF-TRACEPOINT-ANALYSIS.ch.md` — 单段 PROF 基线数据（本文引用的实测数字来源）
 > 状态：设计定稿（形态 A：双端记录 + 离线 join；口径：brpc IO 边界四点）
-> 实现状态：阶段 1（四点打点）+ 阶段 2（join 脚本）+ 阶段 3（字节偏移桥梁逐包归因）+ 阶段 4（软件栈阶段事件）已实现
+> 实现状态：阶段 1（四点打点）+ 阶段 2（join 脚本）+ 阶段 3（字节偏移桥梁逐包归因）+ 阶段 4（软件栈阶段事件）+ 阶段 5（小包路径补齐：RxCqeData + UmqPostSend range 事件）已实现
 > - brpc：`src/brpc/rpc_link_trace.{h,cpp}`（ring+flush+落盘）、`socket.cpp`（T1/T4）、`policy/baidu_rpc_protocol.cpp`（T3/T2）、`input_messenger.cpp` + `socket.h`（`_ub_rx_cursor` 连接级 RX 字节游标）；CMake/Bazel 均 glob 自动收编，零构建改动
-> - ubsocket：`src/ubsocket/csrc/profiling/trace/ubs_pkt_trace.{h,cpp}`（per-thread ring + flush 线程；阶段 4 增 `UbsStageId` 枚举 + `UbsStageTrace` + S 行落盘）、`ubsocket_data.cpp`（ubs_poll 交付点打 SN+游标）、`core/umq/umq_socket.h`（`delivered_bytes_` 游标）、`core/ubsocket_bigdata.cpp`（阶段 4 十处阶段事件插点）
+> - ubsocket：`src/ubsocket/csrc/profiling/trace/ubs_pkt_trace.{h,cpp}`（per-thread ring + flush 线程；阶段 4 增 `UbsStageId` 枚举 + `UbsStageTrace` + S 行落盘；阶段 5 增 `sn_count` 列支持 range 事件）、`ubsocket_data.cpp`（ubs_poll 交付点打 SN+游标）、`core/umq/umq_socket.h`（`delivered_bytes_` 游标）、`core/ubsocket_bigdata.cpp`（阶段 4 十处阶段事件插点；阶段 5 `UmqPostSend` 改打整批 range）、`core/umq/umq_share_jfr_epoll_runner_ops.cpp`（阶段 5 `SiftSocketEventsWithUmqBuffers` 插 `STAGE_RX_CQE_DATA`）
 > - 工具：`ubscomm/tools/trace/join_rpc_trace.py`（四点 join + 按 fd+byte_cursor 对齐 cid↔SN 的逐包分段归因 + 阶段事件聚合表/瀑布图）
 > - 开关：`-rpc_link_trace_enable`（默认关），输出 `rpc_trace_<pid>.log`（TSV：`point cid port fd ts_ns byte_cursor`）；`UBS_PKT_TRACE_ENABLE=1`（默认关），输出 `ubs_pkt_trace_<pid>.log`（TSV：`fd sn byte_cursor ts_ns`）
 
@@ -340,10 +340,69 @@ Server Send / Client Recv 分组，含 `[READ wire]` 实测段与 `[wire]` 残�
 次。不依赖 `UBSOCKET_PROF_ENABLE`。
 
 **已知限制**：小消息（≤64KB）走 SMALL_DATA 内联路径，无 offer，阶段 2/3/6-10
-无事件（属正常）；合包小消息（coalesced）的 TX 事件归属首个 RPC，其余 RPC 该
-段缺失；阶段事件为入口时刻，"时长"含到下一阶段的间隙（语义 = 阶段+排队）；
-多 WR offer 的 READ wire 行仅覆盖首个 CQE（见关键语义 5）；umq_post 部分接受
-时 `UmqPostSend` 事件缺失（见关键语义 6）。
+无事件（属正常；阶段 5 起 TX 由 range 事件覆盖、RX 由 `STAGE_RX_CQE_DATA`
+覆盖）；合包小消息（coalesced）的 TX 事件归属首个 RPC，其余 RPC 该段缺失
+（阶段 5 起由 range 事件解决）；阶段事件为入口时刻，"时长"含到下一阶段的
+间隙（语义 = 阶段+排队）；多 WR offer 的 READ wire 行仅覆盖首个 CQE（见关键
+语义 5）；umq_post 部分接受时 `UmqPostSend` 事件缺失（见关键语义 6）。
+
+### 阶段 5：小包路径补齐（RxCqeData + UmqPostSend range 事件）
+
+> **状态（2026-09-04）**：已实现。
+> 阶段 4 的两个覆盖缺口都在小包（≤64KB）路径：**TX 侧** KeepWrite 合批后一批
+> 只打批首 offer 一条 `UmqPostSend`，批内其余 RPC 无 TX 事件（事件稀释）；
+> **RX 侧** SMALL_DATA 内联数据无 offer、不走阶段 5-10 链路，CQE 收割到
+> ubs_poll 交付一段完全黑盒。阶段 5 用两个最小改动补齐，不新增机制：
+
+**方案 A：`STAGE_RX_CQE_DATA`（id=11）——RX 侧 CQE 数据收割点**。插点在
+`umq_share_jfr_epoll_runner_ops.cpp` 的 `SiftSocketEventsWithUmqBuffers`：
+对 `UMQ_OPC_SEND_IMM` 包在 `AddQbuf` 前打点，key = 段 SN（`imm.user_data`，
+与 P 行同空间）。语义 = "内核 CQE 被用户态收割、即将入交付队列"的时刻，与
+同 key P 行交付时刻相配产出 `RxCqeData->delivered` 段（= rxQueue 等待 +
+唤醒 + brpc 读调度）。READ_OFFER ctrl 包不打点（走阶段 5-10 链路），bigdata
+路径不受影响。
+
+**方案 B：`UmqPostSend` range 事件——一条记录覆盖整批 SN**。S 行扩为 6 列：
+
+```
+S\t<stage_id>\t<fd>\t<first_sn>\t<ts_ns>\t<sn_count>
+```
+
+`sn_count = 0`（或第 6 列缺省，向后兼容）= 单 SN 事件，语义同阶段 4；
+`sn_count > 0` = **range 事件**，覆盖闭区间 `[first_sn, first_sn + sn_count − 1]`。
+`ubsocket_bigdata.cpp` 在 `umq_post(SEND)` 成功后累加**实际上链的前
+`post_count` 个 buf** 的 `BatchBufMeta.sn_count`（批内每个 buf——SMALL_DATA /
+coalesced / offer——严格分配 1 个 SN，自 `entry_sn` 连续递增），以 `total_sns`
+调 `UbsStageTrace(fd, entry_sn, STAGE_UMQ_POST_SEND, ts, total_sns)`。
+**注意不能按 `ctx.batch` 全量求和**：批可能被 `UMQ_BATCH_SIZE`(256) /
+SQ 额度（`SenderPostBudget`）裁剪，被裁尾部回滚（`FetchSubSeqNum`）后 SN
+会被下一批复用，全量求和会让同一 SN 被两条 range 覆盖，join 侧产生虚假的
+`UmqPostSend->UmqPostSend` 段。批内所有**已 post** SN 由这一条记录全部归属：
+枚举靠区间算术，不落盘 SN 列表，每批仍只 1 次 ring Push + 1 行日志。
+
+**join 侧（`join_rpc_trace.py`）**：
+
+- `load_pkt` 把 S 行拆为 exact 事件（`sn_count=0`）与 range 事件两张表；
+  range 按 `(first_sn, end_sn)` 预排序索引（`prep_ranges`，同 fd 批 SN 单调
+  分配，两端均可 bisect），成员查询双 bisect O(log n)。
+- `collect_stage_groups` 对 `sn_set` 中每个 SN 做区间成员匹配，命中的 range
+  事件并入该 SN 的组——**仅 TX 组**（`close_rx=False`）参与；RX 组绝不吸收
+  range 事件：同 fd 上反向 SN 空间数值重叠，不隔离会跨方向误匹配（测试
+  fixture 故意让 rsp SN 数值落入 req range 内验证隔离）。
+- 批内非批首 SN 的 TX 组通常只有 range 单事件，无相邻对则不产时长——
+  `stage_total` 只计真实段，不为非批首 RPC 虚构 `TrySenderPost->UmqPostSend`
+  （该段时长归批首 offer，其值 = 整个批的 post 窗口，语义正确且不重复计数）。
+- 聚合表新增 `RxCqeData->delivered` 行（SMALL_DATA RX 唤醒段）；显示序把
+  RxCqeData 排在 HandleRxCtrl 前——两者同为"RX 侧首次可见"事件，按消息
+  类型互斥（SMALL_DATA vs READ_OFFER）。
+
+**已知限制更新**：阶段 4"已知限制"中小包 TX 事件缺失、SMALL_DATA RX 黑盒两
+条由本阶段解决；保留：批内非批首 SN 的 TX 组仅 `UmqPostSend` 单点无段时长
+（见上）；`TrySenderPost`/`FlushPendingOffer` 仍只打批首 offer（其覆盖的
+批范围未记录，非批首 SN 的 1→2、2→3 段不可见——如需可后续同样 range 化）；
+`STAGE_RX_CQE_DATA` 仅插在 shared-JFR 主 umq 路径
+（`SiftSocketEventsWithUmqBuffers`），sub-umq RX 路径
+（`HandleSubUmqPollBuffers`）无此打点，该部署形态下小包 RX 黑盒仍在。
 
 ---
 

@@ -85,6 +85,48 @@ server_pkt4 = "\n".join([
 ])
 
 
+# ---------------------------------------------------------------------------
+# Phase-5 fixture: SMALL_DATA RPCs with batch range events + RxCqeData.
+# Two RPCs share ONE posted batch per direction (KeepWrite coalescing):
+#   req batch (client): SNs 200,201 (cid300, 2 segs) + 202 (cid301, 1 seg)
+#     -> ONE UmqPostSend row with sn_count=3 (range [200,202])
+#   rsp batch (server): SNs 201 (cid300) + 202 (cid301)
+#     -> ONE UmqPostSend row with sn_count=2 (range [201,202])
+# rsp SN values deliberately overlap the req range numerically to prove
+# direction isolation (RX groups must NOT absorb TX range events).
+# link: cid300 = 1000-200 = 800us; cid301 = 1000-50 = 950us
+client_rpc5 = "\n".join([
+    "1\t300\t5000\t9\t1000000\t0",      # T1 cid300
+    "2\t300\t5000\t9\t2000000\t150",    # T2 (rsp bc=150)
+    "1\t301\t5000\t9\t1100000\t0",      # T1 cid301
+    "2\t301\t5000\t9\t2100000\t300",    # T2 (rsp bc=300)
+])
+server_rpc5 = "\n".join([
+    "3\t300\t8000\t7\t9000000\t1000",   # T3 cid300 (req bc=1000)
+    "4\t300\t8000\t7\t9200000\t0",      # T4
+    "3\t301\t8000\t7\t9100000\t1500",   # T3 cid301 (req bc=1500)
+    "4\t301\t8000\t7\t9150000\t0",      # T4
+])
+client_pkt5 = "\n".join([
+    "S\t1\t9\t200\t1010000",            # req batch TrySenderPost (entry_sn=200)
+    "S\t3\t9\t200\t1017000\t3",         # req batch UmqPostSend range [200,202]
+    "S\t11\t9\t201\t1950000",           # cid300 rsp RX CQE dispatch
+    "9\t201\t150\t1955000",             # cid300 rsp P row (delivered, +5us)
+    "S\t11\t9\t202\t1960000",           # cid301 rsp RX CQE dispatch
+    "9\t202\t300\t1965000",             # cid301 rsp P row (delivered, +5us)
+])
+server_pkt5 = "\n".join([
+    "S\t11\t7\t200\t8900000",           # cid300 req seg1 RX CQE
+    "7\t200\t500\t8905000",             #   delivered (+5us)
+    "S\t11\t7\t201\t8910000",           # cid300 req seg2 RX CQE
+    "7\t201\t1000\t8915000",            #   delivered (+5us)
+    "S\t11\t7\t202\t8920000",           # cid301 req RX CQE
+    "7\t202\t1500\t8925000",            #   delivered (+5us)
+    "S\t1\t7\t201\t9300000",            # rsp batch TrySenderPost (entry_sn=201)
+    "S\t3\t7\t201\t9305000\t2",         # rsp batch UmqPostSend range [201,202]
+])
+
+
 def write(d, name, content):
     p = os.path.join(d, name)
     with open(p, "w") as f:
@@ -200,6 +242,52 @@ def main():
                           capture_output=True, text=True)
     check("legacy 4/5-col join works", "joined RPCs: 1" in out2.stdout
           and "300.00" in out2.stdout)
+
+    # ------------------------------------------------------------------
+    # Phase-5: batch range events + RxCqeData (SMALL_DATA path).
+    # cid300 stage_total = reqTX(7) + reqRX(5+5) + rspTX(5) + rspRX(5) = 27
+    # cid301 stage_total = reqRX(5) + rspRX(5) = 10 (batch non-head SNs:
+    # range event only, no adjacent pair)
+    c5f = write(d, "rpc5_c.log", client_rpc5)
+    s5f = write(d, "rpc5_s.log", server_rpc5)
+    cp5 = write(d, "pkt5_c.log", client_pkt5)
+    sp5 = write(d, "pkt5_s.log", server_pkt5)
+    csv5 = os.path.join(d, "out5.csv")
+    out5 = subprocess.run(
+        [sys.executable, JOIN, "--client", c5f, "--server", s5f,
+         "--client-pkt", cp5, "--server-pkt", sp5, "--top", "2", "--csv", csv5],
+        capture_output=True, text=True)
+    if out5.returncode != 0:
+        print(out5.stderr)
+        fails.append("phase5 run")
+    else:
+        o5 = out5.stdout
+        print(o5)
+        check("phase5 joined 2 RPCs", "joined RPCs: 2" in o5)
+        check("range events counted (client)", "1 range evts" in o5)
+        check("RxCqeData->delivered row", "RxCqeData->delivered" in o5)
+        check("batch-head TrySenderPost->UmqPostSend row",
+              "TrySenderPost->UmqPostSend" in o5)
+        check("10 groups matched (6 cid300 + 4 cid301)",
+              "10 offer groups matched" in o5)
+        # Direction isolation: rsp SN 201/202 overlap the client req range
+        # [200,202] numerically; RX groups must NOT absorb UmqPostSend.
+        check("no cross-direction UmqPostSend->RxCqeData",
+              "UmqPostSend->RxCqeData" not in o5)
+        check("no cross-direction RxCqeData->UmqPostSend",
+              "RxCqeData->UmqPostSend" not in o5)
+        check("waterfall batch range offer first_sn=201",
+              "offer first_sn=201" in o5)
+        with open(csv5) as f:
+            l5 = f.read().strip().splitlines()
+        h5 = l5[0].split(",")
+        rows5 = {r[0]: r for r in (ln.split(",") for ln in l5[1:])}
+        r300 = dict(zip(h5, rows5["300"]))
+        r301 = dict(zip(h5, rows5["301"]))
+        check("cid300 stage_total=27.00", r300["stage_total_us"] == "27.00")
+        check("cid300 unattr=773.00", r300["unattr_us"] == "773.00")
+        check("cid301 stage_total=10.00", r301["stage_total_us"] == "10.00")
+        check("cid301 unattr=940.00", r301["unattr_us"] == "940.00")
 
     print("\n%s" % ("ALL PASS" if not fails else "FAILURES: %s" % fails))
     return 0 if not fails else 1
