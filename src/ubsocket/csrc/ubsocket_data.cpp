@@ -27,6 +27,7 @@
 #include "iobuf/ubsocket_iobuf.h"
 #include "include/ubsocket_data.h"
 #include "profiling/trace/ubsocket_trace.h"
+#include "profiling/trace/ubs_pkt_trace.h"
 #include "profiling/ubsocket_prof.h"
 #include "under_api/dl_umq_api.h"
 
@@ -280,10 +281,25 @@ int ubs_poll(int fd, ubs_data_list_t *out)
         seg.len = qbuf->data_size;
         seg.start_pos = qbuf->buf_data;
         seg.user_ctx = reinterpret_cast<uint64_t>(qbuf);
+        uint32_t seg_sn = 0;
+        if (qbuf->qbuf_ext != nullptr) {
+            seg_sn = reinterpret_cast<umq_buf_pro_t *>(qbuf->qbuf_ext)->imm.user_data;
+        }
         if (filled == 0 && qbuf->qbuf_ext != nullptr) {
-            first_seq_no = reinterpret_cast<umq_buf_pro_t *>(qbuf->qbuf_ext)->imm.user_data;
+            first_seq_no = seg_sn;
         }
         ++filled;
+        /* Four-point-trace byte-offset bridge: advance the connection-level
+         * delivered-bytes cursor by this segment and stamp (fd,sn,cursor,ts)
+         * so the offline tool can align ubsocket SNs with brpc cids that share
+         * the same byte stream. Cheap no-op unless UBS_PKT_TRACE_ENABLE. */
+        if (UbsPktTraceEnabled()) {
+            umq_sock->delivered_bytes_ += seg.len;
+            /* UbsPktTraceNowNs (CLOCK_MONOTONIC), not the cntvct fast path:
+             * must share brpc's clock domain for the offline T3-delta. */
+            UbsPktTrace(fd, seg_sn, umq_sock->delivered_bytes_,
+                        UbsPktTraceNowNs());
+        }
         /* SN extraction lives inside the log args so it is only evaluated when
          * UBS_DATAPATH_DEBUG is on (the macro is a no-op otherwise). */
         UBS_DATAPATH_LOG(

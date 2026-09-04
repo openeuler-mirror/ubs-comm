@@ -16,6 +16,7 @@
 #include "core/ubsocket_bigdata.h"
 #include "core/ubsocket_tx_cqe_poller.h"
 #include "profiling/probe/probe_manager.h"
+#include "profiling/trace/ubs_pkt_trace.h"
 #include "umq_backend.h"
 #include "umq_data_rx_ops.h"
 #include "umq_data_tx_ops.h"
@@ -651,6 +652,17 @@ void UmqShareJfrEpollRunnerOps::SiftSocketEventsWithUmqBuffers(umq_buf_t **buf, 
             }
         }
 
+        /* Inline-data CQE dispatch (SMALL_DATA): big_ctrl / FC / probe bufs
+         * were all filtered out above, so anything reaching AddQbuf is
+         * ordinary received data. SEND_IMM carries the connection-level
+         * segment SN in imm.user_data -- stamp it so the offline join can
+         * close the RX black box for sub-4KB-segment messages (方案 A):
+         * RxCqeData -> delivered(P row) = rxQueue wait + wake + brpc read
+         * scheduling. Same clock domain as brpc (CLOCK_MONOTONIC). */
+        if (buf_pro->opcode == UMQ_OPC_SEND_IMM) {
+            UbsStageTrace(socket_fd, buf_pro->imm.user_data, STAGE_RX_CQE_DATA,
+                          UbsPktTraceNowNs());
+        }
         if (UNLIKELY((((UmqSocket *)socket_ptr.Get())->AddQbuf(buf[i]) != 0))) {
             UBS_VLOG_DEBUG("async_epoll add qbuf for socket fd: %d failed.\n", socket_fd);
             continue;
