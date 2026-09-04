@@ -64,6 +64,8 @@ std::string GlobalSetting::UBS_MONITOR_FILE_PATH = "/tmp/ubsocket/log";
 uint64_t GlobalSetting::UBS_MONITOR_FILE_SIZE_MB = UBSOCKET_TRACE_FILE_SIZE_DEFAULT;
 uint32_t GlobalSetting::UBS_PROBE_MS = 1000;
 uint32_t GlobalSetting::UBS_PROBE_BATCH = 10;
+std::string GlobalSetting::UBS_PROBE_DUMP_PATH = "/tmp/ubsocket/probe";
+std::mutex GlobalSetting::ProbeDumpMutex;
 bool GlobalSetting::UBS_TX_STAT_ENABLE = UBSOCKET_TX_STAT_ENABLE_DEFAULT;
 uint32_t GlobalSetting::UBS_TX_STAT_INTERVAL_MS = UBSOCKET_TX_STAT_INTERVAL_MS_DEFAULT;
 std::string GlobalSetting::UBS_TX_STAT_FILE = UBSOCKET_TX_STAT_FILE_DEFAULT;
@@ -103,6 +105,7 @@ uint32_t GlobalSetting::UBS_PORT_COOLDOWN_SEC = 60;
 #define ENV_VAR_PROBE "UBSOCKET_PROBE_ENABLE"
 #define ENV_VAR_PROBE_TIME "UBSOCKET_PROBE_INTERVAL_MS"
 #define ENV_VAR_PROBE_BATCH "UBSOCKET_PROBE_BATCH_SIZE"
+#define ENV_VAR_PROBE_DUMP_PATH "UBSOCKET_PROBE_DUMP_FILE_PATH"
 #define ENV_BACKUP_LINK_ENABLED "UBSOCKET_BACKUP_LINK_ENABLE"
 #define ENV_PORT_COOLDOWN_SEC "UBSOCKET_PORT_COOLDOWN_SEC"
 #define ENV_READV_UNLIMITED "UBSOCKET_READV_UNLIMITED"
@@ -182,7 +185,8 @@ void GlobalSetting::AddRules() noexcept
     /* str not empty rules: name, required, maxLen */
     StrNotEmptyRule rules_str_not_empty[] = {{ENV_PROF_DUMP_PATH, false, UBSOCKET_TRACE_FILE_PATH_LEN_MAX},
                                              {ENV_MONITOR_FILE_PATH, false, UBSOCKET_TRACE_FILE_PATH_LEN_MAX},
-                                             {ENV_TX_STAT_FILE, false, UBSOCKET_TX_STAT_FILE_LEN_MAX}};
+                                             {ENV_TX_STAT_FILE, false, UBSOCKET_TX_STAT_FILE_LEN_MAX},
+                                             {ENV_VAR_PROBE_DUMP_PATH, false, UBSOCKET_TRACE_FILE_PATH_LEN_MAX}};
 
     for (auto &item : rules_int64) {
         Validator::Instance().AddNumRule(item);
@@ -367,6 +371,10 @@ Result GlobalSetting::LoadEnv() noexcept
 
     if (GetEnvAndValidate(ENV_VAR_PROBE_BATCH, envValue)) {
         UBS_PROBE_BATCH = static_cast<uint32_t>(envValue);
+    }
+
+    if (GetEnvAndValidateNotEmpty(ENV_VAR_PROBE_DUMP_PATH, strEnvValue)) {
+        UBS_PROBE_DUMP_PATH = strEnvValue;
     }
 
     if (GetEnvAndValidate(ENV_BACKUP_LINK_ENABLED, strEnvValue)) {
