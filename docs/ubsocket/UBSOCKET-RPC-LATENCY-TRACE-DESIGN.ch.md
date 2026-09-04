@@ -5,10 +5,11 @@
 > - `UBSOCKET-BRPC-UB-NATIVE-FLOW.ch.md` — bRPC use_ub_native 调用栈分析（本设计的调用栈依据）
 > - `performance/UBSOCKET-PERF-TRACEPOINT-ANALYSIS.ch.md` — 单段 PROF 基线数据（本文引用的实测数字来源）
 > 状态：设计定稿（形态 A：双端记录 + 离线 join；口径：brpc IO 边界四点）
-> 实现状态：阶段 1（四点打点）+ 阶段 2（join 脚本）已实现
-> - brpc：`src/brpc/rpc_link_trace.{h,cpp}`（ring+flush+落盘）、`socket.cpp`（T1/T4）、`policy/baidu_rpc_protocol.cpp`（T3/T2）；CMake/Bazel 均 glob 自动收编，零构建改动
-> - 工具：`ubscomm/tools/trace/join_rpc_trace.py`
-> - 开关：`-rpc_link_trace_enable`（默认关），输出 `rpc_trace_<pid>.log`（TSV：`point cid port ts_ns`）
+> 实现状态：阶段 1（四点打点）+ 阶段 2（join 脚本）+ 阶段 3（字节偏移桥梁逐包归因）已实现
+> - brpc：`src/brpc/rpc_link_trace.{h,cpp}`（ring+flush+落盘）、`socket.cpp`（T1/T4）、`policy/baidu_rpc_protocol.cpp`（T3/T2）、`input_messenger.cpp` + `socket.h`（`_ub_rx_cursor` 连接级 RX 字节游标）；CMake/Bazel 均 glob 自动收编，零构建改动
+> - ubsocket：`src/ubsocket/csrc/profiling/trace/ubs_pkt_trace.{h,cpp}`（per-thread ring + flush 线程）、`ubsocket_data.cpp`（ubs_poll 交付点打 SN+游标）、`core/umq/umq_socket.h`（`delivered_bytes_` 游标）
+> - 工具：`ubscomm/tools/trace/join_rpc_trace.py`（四点 join + 按 fd+byte_cursor 对齐 cid↔SN 的逐包分段归因）
+> - 开关：`-rpc_link_trace_enable`（默认关），输出 `rpc_trace_<pid>.log`（TSV：`point cid port fd ts_ns byte_cursor`）；`UBS_PKT_TRACE_ENABLE=1`（默认关），输出 `ubs_pkt_trace_<pid>.log`（TSV：`fd sn byte_cursor ts_ns`）
 
 ---
 

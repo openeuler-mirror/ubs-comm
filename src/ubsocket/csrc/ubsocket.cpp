@@ -24,6 +24,7 @@
 #include "profiling/statistics/statistics.h"
 #include "profiling/statistics/ubsocket_print_stats_mgr.h"
 #include "profiling/trace/ubsocket_trace.h"
+#include "profiling/trace/ubs_pkt_trace.h"
 #include "ubsocket_struct_helper.h"
 #include "under_api/dl_api.h"
 #include "under_api/dl_libc_api.h"
@@ -219,6 +220,10 @@ UBS_API int ubsocket_init(u_init_options_t *options)
         }
     }
 
+    /* Per-packet RX delivery trace (byte-offset bridge); no-op unless
+     * UBS_PKT_TRACE_ENABLE is set. Starts its own flush thread. */
+    UbsPktTraceStart();
+
     return UBS_OK;
 }
 
@@ -245,6 +250,8 @@ void ubsocket_uninit()
     /* SplitTrace: stop drain thread, then release pool memory */
     SplitTraceDrainThread::Instance().Stop();
     GlobalTracePool::Instance().DestroyPool();
+    /* Per-packet RX delivery trace: stop flush thread (drains remaining). */
+    UbsPktTraceStop();
 #ifdef UBS_SPLIT_TRACE_ENABLED_COMPILE
     /* do trace log destroy */
     if (GlobalSetting::UBS_SPLIT_TRACE_ENABLED) {
