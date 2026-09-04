@@ -126,6 +126,7 @@ static std::unordered_map<std::string, CLITypeParam> probeTypeNameToType = {
     {"query", CLITypeParam::PROBE_OP_QUERY},
     {"enable", CLITypeParam::PROBE_OP_ENABLE},
     {"disable", CLITypeParam::PROBE_OP_DISABLE},
+    {"dumppath", CLITypeParam::PROBE_OP_SET_DUMP_PATH},
 };
 
 static std::unordered_map<std::string, CLITypeParam> delayTypeNameToType = {
@@ -158,8 +159,18 @@ int CLIClient::ProcessProbe(int sockfd, CLIMessage &response, CLIArgsParser::Par
     if (args.type.empty()) {
         header.mType = CLITypeParam::PROBE_OP_QUERY;
     } else if (tranCliTypeParam(args.type, &header.mType, probeTypeNameToType) == CLITypeParam::INVALID) {
-        CLI_LOG("Invalid type param for probe (expected: query, enable, disable)\n");
+        CLI_LOG("Invalid type param for probe (expected: query, enable, disable, dumppath)\n");
         return -1;
+    }
+
+    std::string payloadStr;
+    if (header.mType == CLITypeParam::PROBE_OP_SET_DUMP_PATH) {
+        if (args.valueStr.empty()) {
+            CLI_LOG("dumppath requires -v <path> argument\n");
+            return -1;
+        }
+        payloadStr = args.valueStr;
+        header.mDataSize = static_cast<uint32_t>(payloadStr.size());
     }
 
     if (SocketConnHelper::SendSocketData(sockfd, &header, sizeof(CLIControlHeader), cliclientIoTimeoutMs) !=
@@ -167,13 +178,23 @@ int CLIClient::ProcessProbe(int sockfd, CLIMessage &response, CLIArgsParser::Par
         CLI_LOG("Failed to send CLIControlHeader\n");
         return -1;
     }
+
+    if (!payloadStr.empty() && header.mDataSize > 0) {
+        if (SocketConnHelper::SendSocketData(sockfd, payloadStr.c_str(), header.mDataSize,
+                                              cliclientIoTimeoutMs) != static_cast<ssize_t>(header.mDataSize)) {
+            CLI_LOG("Failed to send payload\n");
+            return -1;
+        }
+    }
+
     if (SocketConnHelper::RecvSocketData(sockfd, &header, sizeof(CLIControlHeader), cliclientIoTimeoutMs) !=
         sizeof(CLIControlHeader)) {
         CLI_LOG("Failed to recv CLIControlHeader\n");
         return -1;
     }
 
-    if (header.mType == CLITypeParam::PROBE_OP_ENABLE || header.mType == CLITypeParam::PROBE_OP_DISABLE) {
+    if (header.mType == CLITypeParam::PROBE_OP_ENABLE || header.mType == CLITypeParam::PROBE_OP_DISABLE ||
+        header.mType == CLITypeParam::PROBE_OP_SET_DUMP_PATH) {
         response.SetDataLen(0);
         return (header.mErrorCode == CLIErrorCode::OK) ? 0 : -1;
     }

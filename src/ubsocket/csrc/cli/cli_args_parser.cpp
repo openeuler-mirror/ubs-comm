@@ -146,6 +146,7 @@ void CLIArgsParser::PrintUsage(const char *progName)
     printf("  umq       Query UMQ performance statistics in the specified process\n");
     printf("  probe     Query probe packet trace data and communication latency in the specified process\n");
     printf("            Use '-t enable' to dynamically start probing, '-t disable' to stop\n");
+    printf("            Use '-t dumppath -v <path>' to set probe dump file directory path\n");
     printf("  txstat    Query per-socket TX error bucket statistics in the specified process\n");
     printf("  rxstat    Query per-socket RX error bucket statistics in the specified process\n");
     printf("\n");

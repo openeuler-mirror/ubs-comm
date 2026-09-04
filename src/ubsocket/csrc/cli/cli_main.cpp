@@ -101,6 +101,12 @@ int main(int argc, char *argv[])
             } else {
                 printf("Failed to %s probe\n", args.type.c_str());
             }
+        } else if (args.type == "dumppath") {
+            if (client.Query(args, response) == 0) {
+                printf("Probe dump path set to %s successfully\n", args.valueStr.c_str());
+            } else {
+                printf("Failed to set probe dump path\n");
+            }
         } else {
             client.Query(args, response);
             player.DisplayProbeInfo(reinterpret_cast<uint8_t *>(response.Data()), response.DataLen());

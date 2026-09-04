@@ -68,8 +68,9 @@ probe 代码**始终编译进二进制**，无 `#ifdef` 条件编译开关。支
 | 环境变量 | 默认值 | 合法值 / 范围 | 作用 |
 |----------|--------|--------------|------|
 | `UBSOCKET_PROBE_ENABLE` | `false` | `true\|false` | 总开关。`true` 时 `ubsocket_init` 调用 `ProbeManager::Start()`，`ubsocket_uninit` 调用 `Stop()`；`false` 时不启动探测线程，热路径 `opcode` + `user_data` 检查自然不命中，无额外开销 |
-| `UBSOCKET_PROBE_INTERVAL_MS` | `30000` | `1 ~ 360000` (ms) | 探测间隔。控制工作线程 `PeriodicProbe` 的 `sem_timedwait` 超时周期 |
+| `UBSOCKET_PROBE_INTERVAL_MS` | `30000` | `1 ~ 360000` (ms) | 探测间隔。控制工作线程 `PeriodicProbe` 的 `sem_timedwait` 超时周期，同时作为 dump 线程的周期 |
 | `UBSOCKET_PROBE_BATCH_SIZE` | `50` | `1 ~ 500` | 每轮探测的最大 socket 数。`ProcessClientProbing` 每轮最多向 `mProbeBatch` 个 client socket 发送探针包 |
+| `UBSOCKET_PROBE_DUMP_FILE_PATH` | `/tmp/ubsocket/probe` | 非空字符串，最大 512 字符 | dump 文件目录路径。dump 线程将探测数据写入此目录下的 `ubsocket_probe_<pid>.log` 文件 |
 
 参数校验规则（`ubsocket_global_setting.cpp` `SettingValidator`）：
 - 字符串类型 (`UBSOCKET_PROBE_ENABLE`)：值必须匹配 `true|false`，否则保留默认值
@@ -87,6 +88,7 @@ probe 代码**始终编译进二进制**，无 `#ifdef` 条件编译开关。支
 ubstat -p <pid> probe -t enable     # 动态开启 probe（使用环境变量配置的 interval/batch）
 ubstat -p <pid> probe -t disable    # 动态关闭 probe
 ubstat -p <pid> probe [-t query]    # 查询探测数据（默认行为，-t query 可省略）
+ubstat -p <pid> probe -t dumppath -v <path>  # 设置 dump 文件目录路径
 ubstat -p <pid> probe -w            # 实时监控模式（每秒刷新）
 ```
 
@@ -133,7 +135,7 @@ ubstat -p <pid> probe -t disable
         └── "Probe disable successfully"
 ```
 
-**关闭后的收发包行为**：
+**动态关闭后的收发包行为**：
 
 `Stop()` 执行后，probe 相关的收发包活动全部停止：
 
@@ -143,11 +145,96 @@ ubstat -p <pid> probe -t disable
 | **UMQ 传输层时间戳** | 继续（无探针包触发） | UMQ 回调仍注册，但 `UmqPerfCallback` 中 `imm.user_data` 检查不命中（无探针包发出） |
 | **接收探针包** (Server RX) | 丢弃 | `HandleReceivedPacket` 检查 `mRunning.load()`，返回 `false` 时打印告警并返回，不写入 `mRecvQueue`；探针 buf 由调用方正常 `umq_buf_free` 释放 |
 | **接收探针响应** (Client RX) | 丢弃 | 同上，`HandleReceivedPacket` 提前返回，不更新 `mRecords` |
+| **后台自动 dump** | 停止 | `DumpStop()` 在 `Stop()` 中首先执行，dump 线程退出并关闭文件 |
+
+**动态设置 dump 路径流程**：
+
+```
+ubstat -p <pid> probe -t dumppath -v /tmp/custom/probe
+  │
+  ├── CLIClient::ProcessProbe(sockfd, response, args)
+  │     └── header.mCmdId = PROBE, header.mType = PROBE_OP_SET_DUMP_PATH
+  │         header.mDataSize = pathLen
+  │         → UDS → Server (header + path payload)
+  │
+  ├── [Server 端] Listener::Process()
+  │     └── header.mCmdId == PROBE && header.mType == PROBE_OP_SET_DUMP_PATH
+  │         └── ProcessProbeDumpPath(fd, header)
+  │             ├── 接收 path payload (header.mDataSize 字节)
+  │             ├── lock(ProbeDumpMutex); UBS_PROBE_DUMP_PATH = pathPayload
+  │             └── 发送 CLIControlHeader{mErrorCode=OK, mDataSize=0} → CLI
+  │
+  └── [CLI 端]
+        └── "Probe dump path set to /tmp/custom/probe successfully"
+```
+
+dump 线程在下一个 dump 周期自动检测到路径变化（`currentPath != mDumpLastFilePath`），关闭当前文件、在新路径下创建目录并打开新文件，无需重启线程。
 
 **设计要点**：
 - `Start()`/`Stop()` 均为**幂等操作**：`mRunning.exchange()` 保证重复调用安全
 - 动态开启时使用 `GlobalSetting::UBS_PROBE_MS` / `UBS_PROBE_BATCH` 的当前值作为参数（环境变量在 `ubsocket_init` 时已加载，即使 probe 未启动也有默认值）
 - `ubsocket_uninit()` 仍受 `UBS_PROBE_ENABLED` 控制：若动态关闭后 `UBS_PROBE_ENABLED=false`，则 `ubsocket_uninit` 不会重复调用 `Stop()`
+
+### 1.3.3 后台自动 dump
+
+probe 代码**始终编译进二进制**，当 probe 启用时会自动启动后台 dump 线程，将探测数据周期性地写入文件，无需手动查询。
+
+**仅在 Client 端 dump**：与 probe 只在 Client 端发起的规格一致，`DumpData()` 在 `GetCLIProbeData()` 返回空列表时提前返回，不写文件。Server 端 `mRecords` 始终为空（Server 只接收探针包并回响应，不记录探测数据），因此不会产生 dump 文件。
+
+**启动与停止**：
+
+- **启动**: `ProbeManager::Start()` 中调用 `DumpStart()`，启动 dump 工作线程
+- **停止**: `ProbeManager::Stop()` 中首先调用 `DumpStop()`（在工作线程 join 之前），确保 dump 线程不会在 `mRecords` 被清空后仍尝试访问
+
+**dump 周期**：
+
+复用 `UBSOCKET_PROBE_INTERVAL_MS`（即 `mIntervalMs`）。dump 线程以 10ms 粒度分片睡眠，便于快速响应停止信号。线程退出前执行一次 final drain，保证最后一批数据落盘。
+
+**dump 内容**：
+
+与 `ubstat probe` 查询结果完全相同，包含：
+- 时间戳头部 (`timeStamp: YYYY-MM-DD HH:MM:SS`)
+- `=== Probe Statistics ===` 标题 + socket 总数
+- 列头: `FD | UBS RTT(ns) | CliΔ(ns) | SrvΔ(ns) | UMQ RTT(ns) | UMQ CliΔ(ns) | UMQ SrvΔ(ns)`
+- 每个 socket 的概览行 + 8 个时间戳明细
+
+**日志绕接规则**（参考 PROF 统计聚合层 dump）：
+
+| 属性 | 值 |
+|------|------|
+| 单文件上限 | 10 MB (`PROBE_DUMP_FILE_MAX_SIZE`) |
+| 最大归档数 | 3 个 `.gz` 文件 (`PROBE_DUMP_MAX_ARCHIVES`) |
+| 归档格式 | gzip 压缩 (`.gz`) |
+| 活跃文件名 | `<dump_path>/ubsocket_probe_<pid>.log` |
+| 归档文件名 | `<dump_path>/ubsocket_probe_<pid>.log.gz` |
+| 归档裁剪策略 | 按 mtime 升序排序，删除最旧的 |
+| 打开模式 | 追加 (`std::ios::app`) |
+| 目录权限 | `0750` |
+| 路径变更处理 | 关闭当前文件、重置目录创建标志、清空文件名——下次写入时在新路径下重新创建目录并打开文件 |
+
+**文件格式示例**：
+
+```
+timeStamp: 2026-09-04 12:34:56
+=== Probe Statistics ===
+Total Probes (SocketNum): 1
+
+FD       | UBS RTT(ns) | CliΔ(ns)   | SrvΔ(ns)   | UMQ RTT(ns)  | UMQ CliΔ(ns) | UMQ SrvΔ(ns)
+---------------------------------------------------------------------------------------------------
+549      | 90430.000   | 92370.000  | 1940.000   | 66800.000    | 78750.000    | 11950.000
+  +-- [Client] ubsocket_client_send(ns): 721659634534780 | ubsocket_client_recv(ns): 721659634627150
+  |            umq_post(ns): 721659634540400 | umq_recv(ns): 721659634619150
+  +-- [Server] ubsocket_server_recv(ns): 721660422425858 | ubsocket_server_rsp(ns): 721660422427798
+  |            umq_recv(ns): 721660422418348 | umq_rsp(ns): 721660422430298
+```
+
+**CLI 动态设置 dump 路径**：
+
+```
+ubstat -p <pid> probe -t dumppath -v /tmp/custom/probe
+```
+
+dump 线程在下一个周期自动检测路径变更并切换，无需重启线程。路径变更通过 `ProbeDumpMutex` 保护，与 dump 线程的读取无竞争。
 
 ### 1.4 CLI 查询与展示
 
@@ -334,6 +421,15 @@ class ProbeManager {
     ProbeRecord mRecvQueue[RPC_ADPT_FD_MAX];              // Server 回包队列（环形）
     uint32_t mQueueSt;
     uint32_t mQueueEd;
+
+    // --- dump 相关 ---
+    std::thread mDumpThread;                              // dump 工作线程
+    std::atomic<bool> mDumpRunning;                       // dump 线程运行标志
+    std::mutex mDumpStartMutex;                           // 保护 DumpStart/DumpStop
+    std::string mDumpLastFilePath;                        // 上次写入路径（检测变更）
+    bool mDumpDirCreated;                                 // 目录已创建标志
+    std::string mDumpFileName;                            // 当前 dump 文件名
+    std::ofstream mDumpFile;                              // dump 文件句柄
 };
 ```
 
@@ -341,6 +437,7 @@ class ProbeManager {
 - 全局 `mRecords` map + `mMutex` 保护所有记录的读写
 - Server 回包通过 `mRecvQueue` 环形队列 + `sem_t` 信号量唤醒工作线程处理
 - `PeriodicProbe` 用 `sem_timedwait` 同时等待信号量（Server 回包）和超时（Client 探测）
+- 独立 dump 线程随 `Start/Stop` 启停，周期复用 `mIntervalMs`，日志绕接规则与 PROF 一致（10MB + gzip + 保留 3 个归档）
 
 ---
 
@@ -377,6 +474,35 @@ class ProbeManager {
 │            ├─ umq_buf_alloc + 拷贝 ProbeTimeInfo                  │
 │            ├─ UpdateBuffer(MASK_SERVER_RSP)                      │
 │            └─ umq_post()                                         │
+└─────────────────────────────────────────────────────────────────┘
+
+┌─────────────────────────────────────────────────────────────────┐
+│  ProbeManager::DumpLoop() (dump 线程, 随 Start/Stop 启停)        │
+│                                                                  │
+│  while (mDumpRunning) {                                          │
+│      sleep(mIntervalMs, 10ms chunks);                            │
+│      if (!mDumpRunning) break;                                   │
+│      DumpData();                                                 │
+│  }                                                               │
+│  DumpData();  // final drain                                     │
+│                                                                  │
+│  DumpData():                                                     │
+│    ├─ GetCLIProbeData(probeDataList)  // 加锁拷贝 mRecords 快照   │
+│    ├─ WriteDumpTitle(oss, sockNum)    // 时间戳 + 列头            │
+│    ├─ for each probeData:                                        │
+│    │     WriteProbeRow(oss, &probeData)     // 概览行             │
+│    │     WriteProbeDetails(oss, &probeData) // 8 个时间戳明细     │
+│    └─ WriteDumpData(oss)               // 写文件 + 轮转           │
+│        ├─ 读取 GlobalSetting::UBS_PROBE_DUMP_PATH (ProbeDumpMutex)│
+│        ├─ 路径变更检测 → 关闭旧文件 + 重置状态                    │
+│        ├─ CreateDirectory(path)                                  │
+│        ├─ 打开 <path>/ubsocket_probe_<pid>.log (append)          │
+│        ├─ 写入 oss.str() + flush                                 │
+│        └─ RotateDumpFile()                                       │
+│            ├─ stat 检查文件大小 < 10MB → 跳过                     │
+│            ├─ 关闭文件 → gzip 压缩 → .gz 归档                     │
+│            ├─ 按 mtime 排序, 删除最旧归档 (保留 3 个)             │
+│            └─ 清空 mDumpFileName → 下次写新文件                   │
 └─────────────────────────────────────────────────────────────────┘
 
 UMQ 回调路径 (umq_io_perf_callback_register):
@@ -678,6 +804,12 @@ ProbeManager (单例)
 | `mSem` | ~32B | `sem_t` |
 | `mRecvQueue` | ~768KB | 固定大小环形队列 |
 | `mRecords` | 动态 | unordered_map |
+| `mDumpThread` | ~16B | `std::thread` (dump 线程) |
+| `mDumpRunning` | 1B | `std::atomic<bool>` |
+| `mDumpStartMutex` | ~40B | `std::mutex` |
+| `mDumpLastFilePath` | 动态 | `std::string` |
+| `mDumpFileName` | 动态 | `std::string` |
+| `mDumpFile` | ~256B | `std::ofstream` |
 
 ---
 
@@ -697,24 +829,28 @@ ProbeManager (单例)
 
 7. **时间源**: 当前使用 `std::chrono::system_clock`。后续可替换为 `CLOCK_MONOTONIC` / `cntvct_el0` 避免 NTP 回跳
 
+8. **后台自动 dump**: dump 线程随 `ProbeManager::Start()` 启动、随 `Stop()` 停止，dump 周期复用 `mIntervalMs`。仅在 Client 端产生 dump 文件（`DumpData()` 在无探测记录时提前返回，Server 端 `mRecords` 为空）。日志绕接规则与 PROF 统计聚合层一致（10MB 轮转 + gzip 压缩 + 保留 3 个归档）。dump 路径可通过环境变量 `UBSOCKET_PROBE_DUMP_FILE_PATH` 静态配置或 CLI `-t dumppath -v <path>` 动态修改，dump 线程在下一个周期自动切换
+
+9. **dump 停止顺序**: `Stop()` 中先 `DumpStop()` 再 join 工作线程，确保 dump 线程不会在 `mRecords.clear()` 之后仍尝试加锁访问
+
 ---
 
 ## 七、涉及文件
 
 | 文件 | 角色 |
 |------|------|
-| `profiling/probe/probe_manager.h` | `ProbeManager` 单例: 数据结构定义 + `Start/Stop/SendProbePacket/SendResponsePacket/HandleReceivedPacket/GetCLIProbeData/UmqPerfCallback/PeriodicProbe/ProcessServerQueue/ProcessClientProbing` |
+| `profiling/probe/probe_manager.h` | `ProbeManager` 单例: 数据结构定义 + `Start/Stop/SendProbePacket/SendResponsePacket/HandleReceivedPacket/GetCLIProbeData/UmqPerfCallback/PeriodicProbe/ProcessServerQueue/ProcessClientProbing` + dump 线程 (`DumpStart/DumpStop/DumpLoop/DumpData/WriteDumpData/RotateDumpFile`) |
 | `core/umq/umq_setting.h` | `UMQ_PROBE_USER_DATA_ID = 0xFFFFFF` 常量定义 |
 | `core/umq/umq_share_jfr_epoll_runner_ops.cpp` | Share-JFR RX 路径: 探针包内联处理 (bigdata 检查之前) |
 | `core/umq/umq_data_rx_ops.cpp` | 非 Share-JFR RX 路径: `PollRx` 中探针包检查 |
-| `profiling/statistics/cli_message.h` | `CLIProbeHeader`, `CLIProbeData` (含 `rtt` 字段), `CLITypeParam` (含 `PROBE_OP_QUERY/ENABLE/DISABLE`) |
-| `profiling/statistics/statistics.h` | `ProcessProbeRequest`: 填充 `CLIProbeHeader` + 发送 CLI 响应; `ProcessProbeControl`: 动态开启/关闭 probe |
-| `cli/cli_client.h` / `cli/cli_client.cpp` | `ProcessProbe`: 发送 probe query/enable/disable 请求并接收响应 |
-| `cli/cli_main.cpp` | probe 命令分发: query → `DisplayProbeInfo`, enable/disable → 打印结果 |
-| `cli/cli_args_parser.cpp` | probe 命令帮助文本与 `-t` 参数说明 |
+| `profiling/statistics/cli_message.h` | `CLIProbeHeader`, `CLIProbeData` (含 `rtt` 字段), `CLITypeParam` (含 `PROBE_OP_QUERY/ENABLE/DISABLE/SET_DUMP_PATH`) |
+| `profiling/statistics/statistics.h` | `ProcessProbeRequest`: 填充 `CLIProbeHeader` + 发送 CLI 响应; `ProcessProbeControl`: 动态开启/关闭 probe; `ProcessProbeDumpPath`: 动态设置 dump 路径 |
+| `cli/cli_client.h` / `cli/cli_client.cpp` | `ProcessProbe`: 发送 probe query/enable/disable/dumppath 请求并接收响应 |
+| `cli/cli_main.cpp` | probe 命令分发: query → `DisplayProbeInfo`, enable/disable → 打印结果, dumppath → 打印结果 |
+| `cli/cli_args_parser.cpp` | probe 命令帮助文本与 `-t` / `-v` 参数说明 |
 | `cli/cli_terminal_display.cpp` | `PrintProbeRow/PrintProbeDetails`: 计算 UBS RTT / UMQ RTT 并展示 |
-| `ubsocket.cpp` | `ubsocket_init`: `ProbeManager::Start()`; `ubsocket_uninit`: `ProbeManager::Stop()` |
-| `common/ubsocket_global_setting.cpp` | 环境变量读取: `UBSOCKET_PROBE_ENABLE/INTERVAL_MS/BATCH_SIZE` |
+| `ubsocket.cpp` | `ubsocket_init`: `ProbeManager::Start()` (内含 `DumpStart()`); `ubsocket_uninit`: `ProbeManager::Stop()` (内含 `DumpStop()`) |
+| `common/ubsocket_global_setting.cpp` | 环境变量读取: `UBSOCKET_PROBE_ENABLE/INTERVAL_MS/BATCH_SIZE/DUMP_FILE_PATH` |
 
 ---
 
@@ -732,4 +868,8 @@ ProbeManager (单例)
 
 6. **CLI PID 检测**: 当目标进程通过 `numactl` 启动时，`numactl` fork 出的子进程 PID 与父进程 PID 相差 1。CLI 工具需通过 `/proc/net/unix` 查找 `ubscli-<pid>` UDS socket 来获取正确的子进程 PID
 
-7. **时间源一致性**: `UpdateBuffer` 使用 `std::chrono::system_clock`，受 NTP 调整影响。跨节点时间戳比较（Client 端 vs Server 端）依赖两节点时钟同步。单节点内的延迟段（如 Client 应用→UMQ）不受影响。后续可替换为 `CLOCK_MONOTONIC` / `ubsocket_get_timeNs()` 消除 NTP 影响
+8. **后台 dump 线程停止顺序**: `Stop()` 中 `DumpStop()` 必须在工作线程 `join` 之前执行。dump 线程在 `DumpData()` 中调用 `GetCLIProbeData()` 获取数据快照（持有 `mMutex`），若工作线程先 join 完毕再停 dump，dump 线程可能在 `mRecords` 被清空后仍尝试访问（虽然 `GetCLIProbeData` 对空 map 是安全的，但 `Stop()` 中的 `mRecords.clear()` 持有 `mMutex`，与 dump 线程的 `GetCLIProbeData` 竞争锁，可能导致 `Stop()` 中的 `lock_guard` 阻塞等待 dump 线程释放锁）。先停 dump 线程避免此竞争
+
+9. **dump 路径热替换**: dump 线程在每次 `WriteDumpData()` 中通过 `ProbeDumpMutex` 读取 `UBS_PROBE_DUMP_PATH`，与 CLI 的 `ProcessProbeDumpPath` 写入端互斥。路径变更后，dump 线程关闭当前文件、重置目录创建标志，在新路径下重新创建目录并打开文件，无需重启线程
+
+10. **dump 线程与 `mIntervalMs`**: dump 线程的睡眠周期直接使用 `mIntervalMs`（`Start()` 时从 `GlobalSetting::UBS_PROBE_MS` 传入），不会在运行时动态读取 `GlobalSetting::UBS_PROBE_MS`。若需修改 dump 周期，需要重新 `Stop()` + `Start()` probe

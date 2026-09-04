@@ -173,6 +173,8 @@ public:
     static std::mutex ProfDumpMutex; /* protects concurrent read/write of UBS_PROF_DUMP_PATH */
     static uint32_t UBS_PROBE_MS;
     static uint32_t UBS_PROBE_BATCH;
+    static std::string UBS_PROBE_DUMP_PATH;
+    static std::mutex ProbeDumpMutex;
 
     /* TX-STAT: 发送侧流控统计探测（默认开启） */
     static bool UBS_TX_STAT_ENABLE;

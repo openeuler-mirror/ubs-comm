@@ -733,6 +733,31 @@ public:
         }
     }
 
+    void ProcessProbeDumpPath(int fd, CLIControlHeader &header)
+    {
+        std::string pathPayload;
+        if (header.mDataSize > 0 && header.mDataSize <= PATH_MAX) {
+            std::vector<char> pathBuf(header.mDataSize + 1, '\0');
+            if (SocketConnHelper::RecvSocketData(fd, pathBuf.data(), header.mDataSize,
+                                                  LISTENER_SEND_RECV_TIMEOUT_MS) == static_cast<ssize_t>(header.mDataSize)) {
+                pathPayload = std::string(pathBuf.data());
+            }
+        }
+
+        if (!pathPayload.empty()) {
+            std::lock_guard<std::mutex> lock(GlobalSetting::ProbeDumpMutex);
+            GlobalSetting::UBS_PROBE_DUMP_PATH = pathPayload;
+            UBS_VLOG_DEBUG("Probe dump path set to %s\n", pathPayload.c_str());
+        }
+
+        header.mErrorCode = CLIErrorCode::OK;
+        header.mDataSize = 0;
+        if (SocketConnHelper::SendSocketData(fd, &header, sizeof(CLIControlHeader),
+                                             LISTENER_SEND_RECV_TIMEOUT_MS) != sizeof(CLIControlHeader)) {
+            UBS_VLOG_ERR("Failed to send CLIControlHeader\n");
+        }
+    }
+
     void ProcessTopoRequest(int fd, CLIControlHeader &header)
     {
         umq_route_key_t route{};
@@ -1107,6 +1132,8 @@ public:
                 ProcessProbeControl(fd, header, true);
             } else if (header.mType == CLITypeParam::PROBE_OP_DISABLE) {
                 ProcessProbeControl(fd, header, false);
+            } else if (header.mType == CLITypeParam::PROBE_OP_SET_DUMP_PATH) {
+                ProcessProbeDumpPath(fd, header);
             } else {
                 ProcessProbeRequest(fd, msg, header);
             }
