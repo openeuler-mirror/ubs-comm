@@ -525,6 +525,7 @@ private:
 
     std::unique_ptr<UmqBufferReceiveQueue> rxQueue;
 
+public:
     /* Four-point-trace byte-offset bridge: connection-level cumulative bytes
      * delivered to the caller via ubs_poll. Advanced only on the ubs_poll
      * consumer thread (single-consumer of the SPSC rxQueue), so a plain
@@ -532,6 +533,7 @@ private:
      * byte stream so the offline tool can align cid <-> SN. */
     uint64_t delivered_bytes_ = 0;
 
+private:
     std::atomic<JettyAllocState> jetty_alloc_state_{JettyAllocState::IDLE};
 
     // RNR 反压标志：置位期间抑制 EPOLLOUT 并使 writev/ubs_post 返回 EAGAIN
