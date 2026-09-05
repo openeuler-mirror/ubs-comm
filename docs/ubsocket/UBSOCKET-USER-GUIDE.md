@@ -107,9 +107,8 @@ int epoll_wait(int epfd, struct epoll_event *events, int maxevents, int timeout)
 | UBSOCKET_UMQ_TINY_POOL_BLOCK_SIZE     | UMQ tiny pool块大小                              | 512, 1024, 2048, 4096, 8192                                                                                                                                           | 1024                              | 否                                  |
 | UBSOCKET_UMQ_TINY_POOL_BLOCK_COUNT    | UMQ tiny pool块数量                              | [256, 正整数]                                                                                                                                                                 | 8192                              | 否                                  |
 | UBSOCKET_SPLIT_TRACE_ENABLE | 是否开启链路级打点工具 | false, true | false             |否|
-| UBSOCKET_SPLIT_TRACE_BUF_CAPACITY | 链路级打点工具日志打印数组的大小 | [16384, 10240000] | 65535                   |否|
 | UBSOCKET_SPLIT_TRACE_DRAIN_INTERVAL_MS | 链路级打点工具日志打印的间隔 | [1, 10000] | 10                      |否|
-| UBSOCKET_SPLIT_TRACE_LEVEL | 链路级打点工具级别,默认会打印所有的点位，可以设置只打印ubsocket或者umq的点位信息 | "all", "ubsocket", "umq" | all                     |否|
+| UBSOCKET_SPLIT_TRACE_SAMPLE_RATE | 链路级打点工具采样率分母N（seq_no % N == 0 时采样打点，两端使用相同N可跨节点关联） | [1, 1000] | 100                      |否|
 |UBSOCKET_BACKUP_LINK_ENABLE | 是否打开切换主备链路功能|false, true | true |否|
 | UBSOCKET_RNR_BACKPRESSURE_ENABLED | 是否开启RNR反压流控；开启后RNR不再直接断链，而是作为软反压信号阻塞发送并等待重传恢复；`false` 恢复旧行为（RNR → 断链） | false, true | true | 否 |
 | UBSOCKET_RNR_FATAL_TIMEOUT_MS | RNR反压惰性超时断链阈值（单位ms）；连续反压超过该时长后触发`TryRnrBlockFatal`断链；`0` 表示禁用超时断链 | [0, 600000] | 60000 | 否 |
@@ -1070,4 +1069,3 @@ total ubctl count: 2
 同节点和跨节点，UB通信都要经过UB硬件，同节点和跨节点UB通信性能差异不大。跨节点TCP通信需要经过网卡，同节点TCP通信不需要经过网卡，同节点TCP通信时延很低。**因二者的实现不同，同节点UBSocket仅在部分场景（传输大包）有较明显的加速效果。**
 
 在超节点集群中，主要流量集中在跨节点，同节点内部的环回流量占比少，同节点环回的时延，不影响整体的P99通信时延。
-
