@@ -9,6 +9,8 @@
 
 #include "cli_args_parser.h"
 
+#include <cerrno>
+
 namespace Statistics {
 
 const struct option CLIArgsParser::options[] = {
@@ -93,18 +95,29 @@ bool CLIArgsParser::Parse(int argc, char *argv[], ParsedArgs &args)
                 args.enable = "false";
                 break;
             case 'r': {
-                unsigned long rate = strtoul(optarg, nullptr, 10);
-                if (rate < 1 || rate > 1000) {
-                    CLI_LOG("Invalid sample-rate %lu, must be 1~1000\n", rate);
+                char *end = nullptr;
+                errno = 0;
+                /* 用 strtol 而非 strtoul：strtoul 接受负号并按无符号回绕，
+                 * 部分负数（如 -18446744073709551615）会回绕进 1~1000 而漏过校验；
+                 * strtol 保持负值，由 rate < 1 拒绝 */
+                long rate = strtol(optarg, &end, 10);
+                if (optarg[0] == '\0' || end == nullptr || *end != '\0' || errno == ERANGE ||
+                    rate < 1 || rate > 1000) {
+                    CLI_LOG("Invalid sample-rate %s, must be an integer in 1~1000\n", optarg);
                     return false;
                 }
                 args.sampleRate = static_cast<uint32_t>(rate);
                 break;
             }
             case 'i': {
-                unsigned long interval = strtoul(optarg, nullptr, 10);
-                if (interval < 1 || interval > 10000) {
-                    CLI_LOG("Invalid drain-interval %lu, must be 1~10000\n", interval);
+                char *end = nullptr;
+                errno = 0;
+                /* strtol + endptr：拒绝非整型输入（如 10abc/5.5）；
+                 * strtoul 会按无符号回绕负数，部分负数会漏过范围校验，strtol 保持负值被拒绝 */
+                long interval = strtol(optarg, &end, 10);
+                if (optarg[0] == '\0' || end == nullptr || *end != '\0' || errno == ERANGE ||
+                    interval < 1 || interval > 10000) {
+                    CLI_LOG("Invalid drain-interval %s, must be an integer in 1~10000\n", optarg);
                     return false;
                 }
                 args.drainInterval = static_cast<uint32_t>(interval);
