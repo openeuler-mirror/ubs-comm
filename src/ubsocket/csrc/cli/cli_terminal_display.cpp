@@ -29,6 +29,7 @@ constexpr int PROF_VALUE_SUM = 7;   // fast mode: name + 6 stats
 constexpr int PROF_VALUE_SUM_EXT = 9; // ext mode: name + 6 stats + p99 + p9999
 constexpr int STAT_STR_BUF_SIZE = 8192;
 constexpr int PERF_STAT_STR_BUF_SIZE = 16384;
+constexpr int QBUF_POOL_STAT_STR_BUF_SIZE = 32768; // per-SC breakdown output is large, same as server-side dump
 constexpr int TIME_STR_BUF_SIZE = 80;
 
 char *In6AddrToFullStr(const struct in6_addr *in6Addr, char *dstBuf, size_t bufSize)
@@ -721,5 +722,34 @@ void TerminalDisplay::DisplayRxStatInfo(uint8_t *data, const uint32_t dataLen)
     }
     NewLine();
     printf("%sPress Ctrl+C to exit%s\n", colorBold, colorReset);
+}
+
+void TerminalDisplay::DisplayQbufPoolStatsInfo(uint8_t *data, uint32_t dataLen)
+{
+    if (data == nullptr) {
+        CLI_LOG("Invalid data, data is null\n");
+        return;
+    }
+    if (dataLen != sizeof(CLIQbufPoolStatsData)) {
+        CLI_LOG("Invalid data size\n");
+        return;
+    }
+    CLIQbufPoolStatsData *statsData = reinterpret_cast<CLIQbufPoolStatsData *>(data);
+
+    PrintTitle("CLI GLOBAL QBUF POOL (NORMAL + TINY) STATISTICS");
+    NewLine();
+    if (statsData->retCode != 0) {
+        printf("%sFailed to get qbuf pool info, retCode: %d%s\n", colorRed, statsData->retCode, colorReset);
+        return;
+    }
+
+    /* 与 30s 周期落盘 ubsocket_qbuf.txt 相同的格式化输出 */
+    char poolStatStr[QBUF_POOL_STAT_STR_BUF_SIZE] = {};
+    if (umq_qbuf_pool_stats_to_str(&(statsData->umqQbufPoolStat), poolStatStr, sizeof(poolStatStr)) <= 0) {
+        CLI_LOG("Failed to generate qbuf pool stats string\n");
+        return;
+    }
+    printf("%s", poolStatStr);
+    NewLine();
 }
 } // namespace Statistics

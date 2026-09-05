@@ -159,6 +159,20 @@ void ArchiveStatsTxt(const std::string &path, uint32_t pid, const char *filename
     chmod(archiveFilename, 0440);
 }
 
+void ArchiveQbufTxt(const std::string &path, uint32_t pid, const char *filename, uint64_t thresholdBytes)
+{
+    struct stat st;
+    if (stat(filename, &st) != 0 || st.st_size <= static_cast<off_t>(thresholdBytes)) {
+        return;
+    }
+    char archiveFilename[512] = {0};
+    snprintf(archiveFilename, sizeof(archiveFilename), "%s/ubsocket_qbuf_%u.1.txt", path.c_str(), pid);
+    if (rename(filename, archiveFilename) != 0) {
+        return;
+    }
+    chmod(archiveFilename, 0440);
+}
+
 void FormatField(std::ostringstream &oss, const char *val, int width)
 {
     oss << std::left << std::setw(width) << val;
@@ -386,6 +400,41 @@ void ExportStatsSnapshot(const std::string &path, uint32_t pid, uint64_t perFile
     fclose(fp);
 
     ArchiveStatsTxt(path, pid, filename, perFileThresholdMB * 1024ULL * 1024ULL);
+}
+
+void ExportQbufPoolStats(const std::string &path, uint32_t pid, uint64_t perFileThresholdMB)
+{
+    if (path.empty()) {
+        return;
+    }
+
+    umq_qbuf_pool_stats_t poolStats{};
+    /* 直接调用 umq 池级接口取数（统计在 umq 侧完成，此处只负责记录）：
+     * normal 池 + tiny 池。normal 池未初始化（进程尚无 umq 活动）时报错，跳过本轮 */
+    if (umq_qbuf_pool_info_get(&poolStats) != 0) {
+        UBS_VLOG_DEBUG("ExportQbufPoolStats: umq_qbuf_pool_info_get failed\n");
+        return;
+    }
+    (void)umq_tiny_qbuf_pool_info_get(&poolStats);
+
+    char poolBuf[32768] = {0}; /* 32KB: stats_to_str output grew with per-SC breakdown */
+    if (umq_qbuf_pool_stats_to_str(&poolStats, poolBuf, sizeof(poolBuf)) <= 0) {
+        return;
+    }
+
+    char filename[512] = {0};
+    snprintf(filename, sizeof(filename), "%s/ubsocket_qbuf.txt", path.c_str());
+
+    FILE *fp = fopen(filename, "a");
+    if (fp == nullptr) {
+        UBS_VLOG_ERR("ExportQbufPoolStats: failed to open %s\n", filename);
+        return;
+    }
+
+    fprintf(fp, "==================== %s ====================\n%s\n", FormatTimestamp().c_str(), poolBuf);
+    fclose(fp);
+
+    ArchiveQbufTxt(path, pid, filename, perFileThresholdMB * 1024ULL * 1024ULL);
 }
 
 } // namespace Statistics

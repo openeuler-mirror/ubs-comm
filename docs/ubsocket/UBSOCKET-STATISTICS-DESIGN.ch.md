@@ -6,7 +6,8 @@
 Node A (进程)                              Node B (进程)
 +------------------------------------+     +------------------------------------+
 | CLI 诊断工具 (外部进程)              |     | CLI 诊断工具 (外部进程)              |
-| ubstat <pid> stat|txstat|rxstat    |     | ubstat <pid> stat|txstat|rxstat    |
+| ubstat <pid> stat|txstat|rxstat|   |     | ubstat <pid> stat|txstat|rxstat|   |
+|             qbufstats              |     |             qbufstats              |
 +--+---------------------------------+     +--+---------------------------------+
    | UDS (ubstat-<pid>)                      | UDS (ubstat-<pid>)
    v                                         v
@@ -17,17 +18,18 @@ Node A (进程)                              Node B (进程)
 | Layer 1: StatsMgr       — 流量计数 |     | Layer 1: StatsMgr       — 流量计数 |
 | Layer 2: TxStatReporter — TX 定界  |     | Layer 2: TxStatReporter — TX 定界  |
 | Layer 3: RxStatReporter — RX 定界  |     | Layer 3: RxStatReporter — RX 定界  |
+| Layer 4: QbufPoolStats  — 池水位   |     | Layer 4: QbufPoolStats  — 池水位   |
 +------------------------------------+     +------------------------------------+
         ^                                         ^
         | 跨节点 UB / RDMA 链路                    |
         +-----------------------------------------+
 ```
 
-跨节点问题定位的核心思路: 两端各看 `send` vs `recv`、对比 Probe RTT 分解、检查 TX/RX 错误桶在每条链路上的分布，定位问题在哪一端、哪条链路。
+跨节点问题定位的核心思路: 两端各看 `send` vs `recv`、对比 Probe RTT 分解、检查 TX/RX 错误桶在每条链路上的分布、观察两端 qbuf 池水位随时间的变化，定位问题在哪一端、哪条链路。
 
 ### 统计开关
 
-三种统计功能默认**开启**, 在 socket 创建时分配 per-socket 计数器。通过环境变量 `UBSOCKET_MONITOR_ENABLE=false` 可关闭, 关闭后 per-socket 计数器为 `nullptr`, 热路径宏通过 `nullptr` 判断短路返回 (no-op)。CLI 命令在关闭时返回空结果。
+四种统计功能默认**开启**。前三种 (StatsMgr / TxStatReporter / RxStatReporter) 为 per-socket 统计, 在 socket 创建时分配 per-socket 计数器; 第四种 (QbufPoolStats) 为全局池级统计, 无 per-socket 计数器, 由后台线程周期取数。通过环境变量 `UBSOCKET_MONITOR_ENABLE=false` 可关闭, 关闭后 per-socket 计数器为 `nullptr`, 热路径宏通过 `nullptr` 判断短路返回 (no-op), 后台线程不启动。CLI 命令在关闭时返回空结果。
 
 | 配置项 | 说明 | 默认值 |
 |--------|------|--------|
@@ -228,13 +230,56 @@ SocketFd | get_event_fail | poll_fail | refill_alloc_fail | refill_post_fail | q
 
 > 值为 0 的列显示为灰色; 错误桶非 0 时显示红色。
 
-### 1.4 后台自动导出功能
+### 1.4 QbufPoolStats — UMQ qbuf 池统计
 
-后台自动导出功能由 `PrintStatsMgr` 单线程驱动, 在 `ubsocket_init()` 时启动, 每个周期同时输出两类文件: KPI JSON (进程级流量指标) 和统计快照 (三种统计的完整 per-socket 明细)。
+QbufPoolStats 定位共享内存池的水位与泄漏类问题, 观察池水位随时间的变化、定位池耗尽 (`enobufs`) 与内存泄漏。与前三种 per-socket 统计不同, qbuf 池的**统计工作全部在 UMQ 侧完成** (`umq_qbuf_pool.c` / `umq_tiny_qbuf_pool.c`), ubsocket 统计侧只负责**取数、记录**: 周期性落盘 (30s) + 响应 CLI 单次查询, 不做任何统计计算。
 
-#### 1.4.1 自动导出功能的开关控制
+#### 1.4.1 统计项定义 (数据来源)
 
-后台导出功能与 per-socket 统计共用同一个开关 `UBSOCKET_MONITOR_ENABLE`。开关关闭时, 后台线程不启动, KPI JSON 和统计快照均不落盘。
+直接调用 UMQ 池级 DFX 接口 (公共声明在 `umq_dfx_api.h`, 实现在 UMQ 库内):
+
+| 接口 | 采集内容 | 池未初始化时行为 |
+|------|---------|----------------|
+| `umq_qbuf_pool_info_get` | normal 池 (`UMQ_QBUF_POOL_TYPE_SMALL`): 容量/水位/分配计数 + per-SC (size-class) 明细 + 池配置 | 返回错误 (本轮跳过) |
+| `umq_tiny_qbuf_pool_info_get` | tiny 池 (`UMQ_QBUF_POOL_TYPE_TINY`): 同上 | 返回成功, 不填数据 |
+| `umq_qbuf_pool_stats_to_str` | 将上述结构格式化为多级文本 (池配置 + per-SC + per-thread TLS 分解) | - |
+
+> 只采集 **normal + tiny** 两池, 不含 huge 池; 也不走 `umq_stats_qbuf_pool_get(UMQ_INVALID_HANDLE)` 全局聚合封装 (该封装额外包含 huge 池)。两池条目追加填充在 `poolStats.qbuf_pool_info[]` 数组中 (`num` 计数)。
+
+#### 1.4.2 命令行展示
+
+```bash
+ubstat qbufstats -p <pid>        # 单次查询
+```
+
+> 仅支持单次查询, **不支持 `-w` 持续刷新** — 单次输出的数据量较大 (含 per-SC / per-thread TLS 全量分解), 每秒刷新代价大; 时间序列观察走 30s 周期落盘 `ubsocket_qbuf.txt` (见 §1.5.4)。
+
+终端输出 (与 30s 落盘 `ubsocket_qbuf.txt` 同一格式化输出, 仅正常 CLI 输出含 ANSI 颜色码):
+
+```
+CLI GLOBAL QBUF POOL (NORMAL + TINY) STATISTICS
+
+<umq_qbuf_pool_stats_to_str 全量输出: 池配置 + Per-SizeClass 状态 + Per-Thread TLS 缓存分解>
+```
+
+> `retCode != 0` 时 (normal 池未初始化, 进程尚无 UMQ 活动) 红色提示 `Failed to get qbuf pool info, retCode: <code>`。
+
+与既有 `QBUF_POOL` 命令的区别:
+
+| 命令 | 枚举值 | 语义 | 数据来源 |
+|------|--------|------|---------|
+| `QBUF_POOL` | 5 | per-socket, 按各 socket 的 umq handle 查 transport 层池 | `umq_stats_qbuf_pool_get(umqh)` → transport ops |
+| `QBUF_POOL_STATS` | 13 | 全局, normal + tiny 共享池 | `umq_qbuf_pool_info_get` + `umq_tiny_qbuf_pool_info_get` (直接调用) |
+
+> 详细实现 (取数方式 / CLI 响应结构 / 周期落盘 / 诊断场景) 见 §2.4。
+
+### 1.5 后台自动导出功能
+
+后台自动导出功能由 `PrintStatsMgr` 单线程驱动, 在 `ubsocket_init()` 时启动, 每个周期同时输出两类文件: KPI JSON (进程级流量指标) 和统计快照 (前三种统计的完整 per-socket 明细)。此外, 同一线程还以**固定 30 秒**的独立节拍输出第四种统计 — qbuf 池统计快照 (详见 §1.5.4)。
+
+#### 1.5.1 自动导出功能的开关控制
+
+后台导出功能与统计开关共用同一个开关 `UBSOCKET_MONITOR_ENABLE`。开关关闭时, 后台线程不启动, KPI JSON、统计快照和 qbuf 池统计均不落盘。
 
 | 配置项 | 环境变量 | C++ 成员 | 默认值 | 说明 |
 |--------|---------|---------|--------|------|
@@ -243,9 +288,9 @@ SocketFd | get_event_fail | poll_fail | refill_alloc_fail | refill_post_fail | q
 | 导出路径 | `UBSOCKET_MONITOR_FILE_PATH` | `UBS_MONITOR_FILE_PATH` | `/tmp/ubsocket/log` | 导出文件目录 |
 | 磁盘总上限 | `UBSOCKET_MONITOR_FILE_SIZE` | `UBS_MONITOR_FILE_SIZE_MB` | 40 (MB) | 每类文件的总磁盘占用上限 |
 
-> 每类文件 (KPI JSON / 统计快照) 独立轮转, 各自最多 2 个文件 (1 活动 + 1 归档), 单文件阈值 = `UBSOCKET_MONITOR_FILE_SIZE / 2` (默认 20MB)。两类文件合计磁盘占用上限 = 2 × `UBSOCKET_MONITOR_FILE_SIZE` (默认 80MB)。
+> 每类文件 (KPI JSON / 统计快照 / qbuf 池统计) 独立轮转, 各自最多 2 个文件 (1 活动 + 1 归档), 单文件阈值 = `UBSOCKET_MONITOR_FILE_SIZE / 2` (默认 20MB)。三类文件合计磁盘占用上限 = 3 × `UBSOCKET_MONITOR_FILE_SIZE` (默认 120MB)。
 
-#### 1.4.2 KPI JSON 落盘
+#### 1.5.2 KPI JSON 落盘
 
 > **对外接口约束**: KPI JSON 的文件格式、字段名、字段顺序、JSON 结构以及默认导出路径 (`/tmp/ubsocket/log/ubsocket_kpi.json`) 是对外约定的稳定接口, 下游工具 (如监控采集、日志分析) 依赖此格式解析。**不得随意变动** — 如需新增字段, 只能追加到 `trafficRecords` 对象末尾, 不得修改或删除已有字段名、不得改变字段顺序、不得改变文件命名和默认路径。
 
@@ -282,9 +327,9 @@ SocketFd | get_event_fail | poll_fail | refill_alloc_fail | refill_post_fail | q
 
 > 详细轮转逻辑见 §2.1.3。
 
-#### 1.4.3 三种统计落盘
+#### 1.5.3 统计快照落盘 (前三种统计)
 
-每个导出周期, 将三种统计 (StatsMgr / TxStatReporter / RxStatReporter) 的完整快照输出到**同一个文件**中。文件格式与 CLI 命令行输出一致 (纯文本表格, 无 ANSI 颜色码), 但每个周期的输出以时间戳分隔行开头 (格式 `==================== <timeStamp> ====================`, 便于在连续追加的文件中区分不同周期)。
+每个导出周期, 将前三种统计 (StatsMgr / TxStatReporter / RxStatReporter) 的完整快照输出到**同一个文件**中。文件格式与 CLI 命令行输出一致 (纯文本表格, 无 ANSI 颜色码), 但每个周期的输出以时间戳分隔行开头 (格式 `==================== <timeStamp> ====================`, 便于在连续追加的文件中区分不同周期)。第四种统计 (QbufPoolStats) 为全局池级数据, 单独落盘, 见 §1.5.4。
 
 **文件命名与轮转** — 与 KPI JSON 相同的覆盖式轮转策略:
 
@@ -330,6 +375,30 @@ CLI RX STATISTICS MONITOR
 | RxStatReporter | `CLI RX STATISTICS MONITOR` | per-socket `UmqRxOps::GetRxStatCounters()` | per-socket 错误桶表格行 (5 poll + 6 cqe + 4 dataset) |
 
 > **与 CLI 的区别**: CLI 输出带 ANSI 颜色码、每秒可刷新; 落盘输出为纯文本、每个周期 (默认 10s) 追加一次, 以 `==================== <timeStamp> ====================` 分隔行开头便于离线时序分析。数据采集调用与 CLI 相同的函数, 保证一致性。详细实现见 §2.1.3。
+
+#### 1.5.4 qbuf 池统计落盘 (30 秒周期)
+
+挂在 `PrintStatsMgr` 后台线程 (与 KPI JSON / 统计快照同一线程), 由 `ExportQbufPoolStatsTick()` 以 `steady_clock` 节流, **固定 30 秒**周期, 独立于 `UBSOCKET_MONITOR_INTERVAL`:
+
+| 项 | 值 |
+|----|-----|
+| 活动文件 | `ubsocket_qbuf.txt` (固定名, 追加写) |
+| 归档文件 | `ubsocket_qbuf_<pid>.1.txt` (轮转时 rename 生成, 只读 0440) |
+| 路径 | 与 KPI JSON / 统计快照同目录 (`UBSOCKET_MONITOR_FILE_PATH`, 默认 `/tmp/ubsocket/log`) |
+| 开关 | `UBSOCKET_MONITOR_ENABLE` (与统计总开关共用, 关闭时后台线程不启动) |
+| 轮转阈值 | 单文件 = `UBSOCKET_MONITOR_FILE_SIZE / 2` (默认 20MB), 覆盖式轮转, 最多 2 个文件 |
+| 周期 | 固定 30s; 实际落盘点 = 每满 30s 后的第一个监控 tick (默认监控周期 10s 时精确 30s; 若 `UBSOCKET_MONITOR_INTERVAL > 30s`, 落盘间隔随之变大) |
+
+文件内容示例 (每 30s 追加一段):
+
+```
+==================== 2026-08-19 10:30:30 ====================
+<umq_qbuf_pool_stats_to_str 全量输出: 池配置 + Per-SizeClass 状态 + Per-Thread TLS 缓存分解>
+```
+
+- normal 池未初始化时 (进程启动初期 / 尚无 UMQ 活动) 跳过该轮, 仅打 debug 日志, 不产生空段
+- 每轮独立取数, 文件中各时间段即池状态的 30s 间隔时间序列, 便于离线水位分析
+- 与 CLI `qbufstats` 命令**数据同源** (同一对池级接口直接调用, 见 §1.4.1), 终端输出与落盘内容格式一致 (仅 CLI 含 ANSI 颜色码)
 
 ---
 
@@ -496,7 +565,7 @@ KPI JSON 中 9 个字段的数据来源:
 
 ##### 统计快照数据来源
 
-`ExportStatsSnapshot` (`statistics.cpp`) 遍历 `ArraySet<Socket>`, 采集三种统计的完整 per-socket 数据:
+`ExportStatsSnapshot` (`statistics.cpp`) 遍历 `ArraySet<Socket>`, 采集前三种统计 (per-socket) 的完整数据 (第四种 QbufPoolStats 为全局池级数据, 由 `ExportQbufPoolStats` 单独落盘, 见 §2.4.4):
 
 | 分区 | 采集函数 | 数据结构 | 说明 |
 |------|---------|---------|------|
@@ -504,7 +573,7 @@ KPI JSON 中 9 个字段的数据来源:
 | TxStatReporter | `UmqTxOps::GetTxStatCounters()` | `TxStatCounters` | per-socket 15 个错误桶 (9 post + 6 cqe) |
 | RxStatReporter | `UmqRxOps::GetRxStatCounters()` | `RxStatCounters` | per-socket 15 个错误桶 (5 poll + 6 cqe + 4 dataset) |
 
-> 每个周期的输出以时间戳分隔行 (`==================== %Y-%m-%d %H:%M:%S ====================`) 开头, 后接三个分区 (格式同 CLI 输出, 纯文本无 ANSI 码)。三个分区写入同一文件 `ubsocket_stats.txt`。两类文件各自独立轮转, 策略见 §1.4.2 / §1.4.3。
+> 每个周期的输出以时间戳分隔行 (`==================== %Y-%m-%d %H:%M:%S ====================`) 开头, 后接三个分区 (格式同 CLI 输出, 纯文本无 ANSI 码)。三个分区写入同一文件 `ubsocket_stats.txt`。三类文件 (KPI JSON / 统计快照 / qbuf 池统计) 各自独立轮转, 策略见 §1.5.2 / §1.5.3 / §1.5.4。
 
 #### 2.1.4 跨节点诊断场景
 
@@ -874,6 +943,86 @@ struct CLIRxStatData {
 
 ---
 
+### 2.4 QbufPoolStats — UMQ qbuf 池统计 (全局池级)
+
+**核心文件**:
+- `profiling/statistics/statistics.cpp` — `ExportQbufPoolStats` (取数 + 格式化 + 写盘 + 轮转)
+- `profiling/statistics/statistics.h` — `ProcessQbufPoolStatsRequest` (CLI 查询响应) + 命令枚举分发
+- `profiling/statistics/ubsocket_print_stats_mgr.h` — `ExportQbufPoolStatsTick` (30s 节流)
+- `hcom/umq/include/umq/umq_dfx_api.h` — UMQ 池级 DFX 接口公共声明
+- `cli/cli_message.h` — `CLICommand::QBUF_POOL_STATS` 枚举 + `CLIQbufPoolStatsData` 结构体
+- `cli/cli_args_parser.cpp` / `cli/cli_client.cpp` / `cli/cli_terminal_display.cpp` — CLI 命令链路
+
+#### 2.4.1 设计目标
+
+定位**共享内存池的水位与泄漏类问题**, 回答两个问题:
+
+- **A) 池耗尽定位**: `umq_post` 返回 ENOBUFS 时 (对应 TX-STAT 的 `enobufs_all` / `enobufs_part` 桶, 见 §2.2), 池水位是否真的到顶? 哪个 size-class 先耗尽?
+- **B) 泄漏观察**: 进程长期运行后池在用数是否只增不减? 哪个 per-thread TLS 缓存持有量异常?
+
+与前三种统计的**架构差异**: 统计工作全部在 UMQ 侧完成 (UMQ 库内的池级 DFX 接口), ubsocket 统计侧**不做任何计数**, 只负责取数 (周期 30s 落盘 + CLI 按需查询)、记录。因此无 per-socket 计数器、无热路径埋点、无 `UBSOCKET_MONITOR_ENABLE` 短路逻辑 (开关只控制后台线程是否启动)。
+
+#### 2.4.2 统计项定义 (数据来源)
+
+数据来源为 UMQ 池级 DFX 接口 (见 §1.4.1), 只采集 **normal + tiny** 两池, 不含 huge 池。取数方式:
+
+```cpp
+umq_qbuf_pool_stats_t poolStats{};
+umq_qbuf_pool_info_get(&poolStats);        /* normal 池 (UMQ_QBUF_POOL_TYPE_SMALL) */
+umq_tiny_qbuf_pool_info_get(&poolStats); /* tiny 池 (UMQ_QBUF_POOL_TYPE_TINY), 条目追加 */
+
+char poolBuf[32768]; /* 32KB: stats_to_str 输出含 per-SC / per-thread 分解 */
+umq_qbuf_pool_stats_to_str(&poolStats, poolBuf, sizeof(poolBuf));
+```
+
+> 不走 `umq_stats_qbuf_pool_get(UMQ_INVALID_HANDLE)` 全局聚合封装 — 该封装额外包含 huge 池。两池条目追加填充在 `poolStats.qbuf_pool_info[]` 数组中 (`num` 计数)。normal 池未初始化时 (进程启动初期 / 尚无 UMQ 活动) `umq_qbuf_pool_info_get` 返回错误, 该轮跳过。
+
+#### 2.4.3 CLI 查询响应
+
+**CLI 命令**: `ubstat qbufstats -p <pid>` (枚举 `CLICommand::QBUF_POOL_STATS = 13`)
+
+**响应流程**: `GlobalStatsMgr::ProcessQbufPoolStatsRequest()` 直接调用同一对池级接口 (与周期落盘数据同源), 填充 `CLIQbufPoolStatsData` 结构 — 服务端返回**原始结构不做格式化**:
+
+```cpp
+struct CLIQbufPoolStatsData {
+    int32_t retCode;                         /* 池级 info_get 返回值, 0 成功 */
+    umq_qbuf_pool_stats_t umqQbufPoolStat;  /* 原始统计结构 (normal + tiny 两池条目) */
+};
+```
+
+**终端输出**: `TerminalDisplay::DisplayQbufPoolStatsInfo()` 客户端调用 `umq_qbuf_pool_stats_to_str` 渲染 (32KB 缓冲, 与服务端落盘一致); `retCode != 0` 时红色提示, 不打印无效数据。与既有 `QBUF_POOL` 命令的区别见 §1.4.2 的对照表。
+
+> CLI 链路复用现有 UDS 通道 (`ubscli-<pid>`) 与消息机制, 无额外监听资源: `cli_args_parser.cpp` (`qbufstats` 命令注册, 不支持 `-w` 持续刷新) → `cli_client.cpp` `ProcessQbufPoolStats` (复用 `SendSimpleCmd`) → 服务端 `ProcessQbufPoolStatsRequest` → `cli_terminal_display.cpp` `DisplayQbufPoolStatsInfo`。
+
+#### 2.4.4 周期落盘实现
+
+`PrintStatsMgr` 后台线程每轮监控 tick 调用 `ExportQbufPoolStatsTick()`, 以 `steady_clock` 节流 (独立于 `UBSOCKET_MONITOR_INTERVAL`), 每满 30 秒执行一次 `ExportQbufPoolStats()`:
+
+```
+PrintStatsMgr::ProcessStats()           — 每个监控 tick (默认 10s)
+    +-- ExportQbufPoolStatsTick()       — steady_clock 节流, 距上次 ≥30s 才执行
+         +-- ExportQbufPoolStats()      — statistics.cpp
+              |-- umq_qbuf_pool_info_get() + umq_tiny_qbuf_pool_info_get()  — 取数
+              |-- umq_qbuf_pool_stats_to_str()                             — 32KB 文本格式化
+              +-- 写 ubsocket_qbuf.txt + ArchiveQbufTxt 检查轮转            — 落盘
+```
+
+> 实际落盘点 = 每满 30s 后的第一个监控 tick (默认监控周期 10s 时精确 30s; 若 `UBSOCKET_MONITOR_INTERVAL > 30s`, 落盘间隔随之变大)。文件命名 / 轮转 / 路径等配置见 §1.5.4。
+
+#### 2.4.5 跨节点诊断场景
+
+| 症状 | 检查 | 结论 |
+|------|------|------|
+| A 端发送失败, TX-STAT `enobufs_all > 0` | A 端 qbuf 池水位到顶的时段 (30s 快照) | 池容量不足, 本端问题; 对比 per-SC 找出先耗尽的 size-class |
+| A 端 `enobufs` 与 B 端 `rxe_fc` 同时出现 | 两端 qbuf 池水位 + 流控桶交叉 | 接收端 B 池耗尽 → 回复 credit 慢 → 发送端 A 池积压, 根因在 B 端 |
+| 进程内存持续增长 | 池在用数 (in use) 只增不减 | qbuf 泄漏; 按 per-thread TLS 缓存分解定位泄漏线程 |
+| 延迟毛刺周期性出现 | tiny 池水位波动 (30s 时间序列) | 小包风暴耗尽 tiny 池, 分配走慢路径 |
+| 正常稳态 | 池水位平稳, available 充裕 | 池配置合理, 排除池维度嫌疑 |
+
+**两端配合**: qbuf 池为**节点内共享** (非 per-链路), 单端查询即覆盖该进程全部链路。A 端池耗尽会表现为 A 端 TX-STAT `enobufs` 桶增长, B 端池耗尽会表现为 A 端 TX-STAT `eagain` / `timeout` 桶增长 (B 端回复 credit 慢) — 池水位快照与两端 TX/RX 错误桶交叉可定位池耗尽发生在哪一端。
+
+---
+
 ## 3. 影响性分析
 
 ### 3.1 内存影响
@@ -904,12 +1053,21 @@ struct CLIRxStatData {
 | per-socket 内存 | 0 (`rx_stat_counters_` 为 nullptr) | 60B (堆分配) | 全新功能, 未开启时 0 |
 | N=40000 总量 | 0 | ≈ 2.3MB | 未开启时 0; 开启时 +2.3MB |
 
-#### 三者合计
+#### QbufPoolStats
+
+| 对比项 | 统计未开启 | 统计开启 | 本次调整变化 |
+|--------|-----------|---------|-------------|
+| 全局内存 | 0 | 0 | 0 (无计数器, 统计在 UMQ 侧) |
+| per-socket 内存 | 0 | 0 | 全局池级统计, 无 per-socket 结构 |
+| 临时内存 | 无 (后台线程关闭) | 32KB (后台线程栈上格式化缓冲, 用完即弃) | CLI 响应结构 `CLIQbufPoolStatsData` 仅请求期间存在 |
+| N=40000 总量 | 0 | ≈ 0 | 与 socket 数量无关 |
+
+#### 四者合计
 
 | 对比项 | 统计未开启 | 统计开启 | 说明 |
 |--------|-----------|---------|------|
 | 全局内存 | 12B | 12B | 连接计数始终存在 |
-| per-socket 内存 | **0** | 192B (72 + 60 + 60) | 未开启时全部 nullptr; StatsMgr 9 槽 + TxStat 60B + RxStat 60B |
+| per-socket 内存 | **0** | 192B (72 + 60 + 60) | 未开启时全部 nullptr; StatsMgr 9 槽 + TxStat 60B + RxStat 60B (QbufPoolStats 无 per-socket 结构) |
 | N=40000 总量 | **≈ 12B** | ≈ 7.5MB | 未开启时仅 12B, 开启时 7.5MB, 其中 bigdata 新增 960KB |
 
 ### 3.2 热路径性能影响
@@ -928,7 +1086,8 @@ struct CLIRxStatData {
 | 连接建立/断开 | ~5ns (全局 atomic, 始终生效) | ~5ns (同左, 连接计数不受开关影响) |
 | CLI 查询 | 返回空 | 遍历 `ArraySet<Socket>` 读 `Recorder::GetCnt()`, 仅 CLI 请求时触发 |
 | KPI JSON 聚合 | 无 (后台线程关闭) | 遍历 `ArraySet<Socket>` 聚合 per-socket Recorder, 仅后台线程周期触发 |
-| 统计快照导出 | 无 (后台线程关闭) | 遍历 `ArraySet<Socket>` 采集三种统计, 仅后台线程周期触发 |
+| 统计快照导出 | 无 (后台线程关闭) | 遍历 `ArraySet<Socket>` 采集前三种统计, 仅后台线程周期触发 |
+| qbuf 池统计导出 | 无 (后台线程关闭) | 每 30s 取数一次 (QbufPoolStats, 见 §2.4.4), 仅后台线程周期触发 |
 | 跨核竞争 | 无 | 无 (收发计数 per-socket, 连接计数低频) |
 
 #### TxStatReporter
@@ -954,7 +1113,16 @@ struct CLIRxStatData {
 | 数据提取失败路径 | 0 (同上短路) | ~1ns |
 | 跨核竞争 | 无 | 无 (per-socket 计数) |
 
-#### 三者合计
+#### QbufPoolStats
+
+| 对比项 | 统计未开启 | 统计开启 |
+|--------|-----------|---------|
+| 热路径 (收发/提交/完成) | 0 (无埋点) | 0 (无埋点, 统计在 UMQ 侧) |
+| 后台线程开销 | 无 (后台线程关闭) | 每 30s 一次: 2 次池级 `info_get` (UMQ 侧原子读 + 快照) + 1 次 32KB 文本格式化 + 1 次追加写盘, 微秒~毫秒级 |
+| CLI 查询 | 无 | CLI epoll 线程执行, 不触及数据面 |
+| 跨核竞争 | 无 | 无 (后台线程单线程取数) |
+
+#### 四者合计
 
 | 对比项 | 统计未开启 | 统计开启 | 增量 |
 |--------|-----------|---------|------|
@@ -962,6 +1130,7 @@ struct CLIRxStatData {
 | 失败路径开销 | **0** (nullptr 短路) | ~1ns (per-socket volatile ++) | ~1ns |
 | 跨核 cache line bounce | 无 | 无 (全部 per-socket) | 消除 |
 | CLI 查询对数据面影响 | 无 | 无 (仅 CLI 请求时触发) | 0 |
+| 后台线程对数据面影响 | 无 | 无 (QbufPoolStats 取数在后台线程执行, 不触及热路径) | 0 |
 
 ### 3.3 性能基准测试
 
