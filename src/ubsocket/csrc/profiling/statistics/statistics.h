@@ -828,6 +828,32 @@ public:
         }
     }
 
+    /* 单次查询全局 qbuf 池统计：直接调用 umq 池级接口（normal + tiny，统计在 umq 侧完成），
+     * 与周期落盘 ubsocket_qbuf.txt 的数据同源 */
+    void ProcessQbufPoolStatsRequest(int fd, CLIControlHeader &header)
+    {
+        CLIQbufPoolStatsData data{};
+        data.retCode = umq_qbuf_pool_info_get(&data.umqQbufPoolStat);
+        if (data.retCode == 0) {
+            data.retCode = umq_tiny_qbuf_pool_info_get(&data.umqQbufPoolStat);
+        }
+        if (data.retCode != 0) {
+            UBS_VLOG_WARN("qbuf pool info get failed, ret: %d\n", data.retCode);
+        }
+
+        header.Reset();
+        header.mDataSize = sizeof(data);
+        if (SocketConnHelper::SendSocketData(fd, &header, sizeof(CLIControlHeader), LISTENER_SEND_RECV_TIMEOUT_MS) !=
+            sizeof(CLIControlHeader)) {
+            UBS_VLOG_ERR("Failed to send CLIControlHeader\n");
+            return;
+        }
+
+        if (SocketConnHelper::SendSocketData(fd, &data, sizeof(data), LISTENER_SEND_RECV_TIMEOUT_MS) != sizeof(data)) {
+            UBS_VLOG_ERR("Failed to send CLIQbufPoolStatsData\n");
+        }
+    }
+
     void ProcessUmqInfoRequest(int fd, CLIMessage &msg, CLIControlHeader &header)
     {
         // collect socket count
@@ -1143,6 +1169,8 @@ public:
             ProcessRxStatRequest(fd, msg, header);
         } else if (header.mCmdId == CLICommand::SPLIT_TRACE) {
             ProcessSplitTraceRequest(fd, msg, header);
+        } else if (header.mCmdId == CLICommand::QBUF_POOL_STATS) {
+            ProcessQbufPoolStatsRequest(fd, header);
         }
         return;
     }
@@ -1303,6 +1331,12 @@ private:
  * statistics sections (same as CLI output, plain text, no ANSI codes).
  * File rotation: same strategy as KPI JSON (overwrite-style, 2 files max). */
 void ExportStatsSnapshot(const std::string &path, uint32_t pid, uint64_t perFileThresholdMB);
+
+/* Export QbufPoolStats (UMQ normal + tiny pool, global pool-level) snapshot to
+ * ubsocket_qbuf.txt. Called by PrintStatsMgr::ExportQbufPoolStatsTick every 30s.
+ * Skips the round (debug log only) when the UMQ normal pool is not initialized yet.
+ * File rotation: same strategy as KPI JSON (overwrite-style, 2 files max). */
+void ExportQbufPoolStats(const std::string &path, uint32_t pid, uint64_t perFileThresholdMB);
 
 }; // namespace Statistics
 

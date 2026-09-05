@@ -53,6 +53,7 @@ public:
     int ProcessTxStat(int sockfd, CLIMessage &response);
     int ProcessRxStat(int sockfd, CLIMessage &response);
     int ProcessSplitTrace(int sockfd, CLIMessage &response, CLIArgsParser::ParsedArgs &args);
+    int ProcessQbufPoolStats(int sockfd, CLIMessage &response);
 
 private:
     std::string mServerPath;

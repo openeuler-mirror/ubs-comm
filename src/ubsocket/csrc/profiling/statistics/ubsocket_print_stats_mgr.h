@@ -42,6 +42,7 @@ namespace Statistics {
 
 /* Forward declaration: implemented in statistics.cpp, declared in statistics.h */
 void ExportStatsSnapshot(const std::string &path, uint32_t pid, uint64_t perFileThresholdMB);
+void ExportQbufPoolStats(const std::string &path, uint32_t pid, uint64_t perFileThresholdMB);
 
 class PrintStatsMgr {
 public:
@@ -61,6 +62,21 @@ public:
         StatsMgr::OutputAllStats(oss, mgr->pidVal, agg);
         mgr->OutputJSON(oss);
         ExportStatsSnapshot(mgr->ubsocketTraceFilePath, mgr->pidVal, mgr->ubsocketPerFileThreshold);
+        mgr->ExportQbufPoolStatsTick();
+    }
+
+    /* qbuf 池统计周期落盘：固定 30s 一次（独立于 UBSOCKET_MONITOR_INTERVAL 周期），
+     * 与 KPI/统计快照共用同一后台线程和落盘路径（ubsocket_qbuf.txt）。
+     * 仅由事件循环线程调用，无需加锁。 */
+    void ExportQbufPoolStatsTick()
+    {
+        constexpr std::chrono::seconds kInterval(30);
+        auto now = std::chrono::steady_clock::now();
+        if (now - m_last_qbuf_export_ < kInterval) {
+            return;
+        }
+        m_last_qbuf_export_ = now;
+        ExportQbufPoolStats(ubsocketTraceFilePath, pidVal, ubsocketPerFileThreshold);
     }
 
     static void PrintStatsMgrEventLoop()
@@ -369,6 +385,7 @@ private:
     uint32_t pidVal;
     std::string ubsocketTraceFilePath;
     umq_trans_mode_t m_trans_mode;
+    std::chrono::steady_clock::time_point m_last_qbuf_export_{};  // 上次 qbuf 池统计落盘时刻（事件循环线程私有）
     std::mutex m_mutex;
     std::condition_variable m_cv;
 
