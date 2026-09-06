@@ -92,6 +92,69 @@ python3 join_rpc_trace.py \
 
 只做四点 join（不带逐包归因）时省略两个 `-pkt` 参数即可。
 
+### 5. 生成时延流图 SVG
+
+`gen_flowchart.py` 自动调用 `join_rpc_trace.py` 解析四点 trace + 逐包 trace 日志，生成全链路时延分解 SVG 流图。脚本位于 `tools/trace/gen_flowchart.py`，与 `join_rpc_trace.py` 配套使用。
+
+#### 基本用法
+
+```bash
+python3 tools/trace/gen_flowchart.py \
+    --client-rpc  rpc_trace_<pid_c>.log \
+    --server-rpc  rpc_trace_<pid_s>.log \
+    --client-pkt  ubs_pkt_trace_<pid_c>.log \
+    --server-pkt  ubs_pkt_trace_<pid_s>.log \
+    --output      rpc_latency_flowchart.svg \
+    --title-suffix "1MB"
+```
+
+#### 带 PROF dump（可选）
+
+传入 `--prof-server` / `--prof-client` 可填充 brpc 序列化/反序列化等阶段的实测值。需在测试时设 `UBSOCKET_PROF_ENABLE=true`，prof dump 间隔 1 分钟，测试需延长到 65s+。
+
+```bash
+python3 tools/trace/gen_flowchart.py \
+    --client-rpc  rpc_trace_<pid_c>.log \
+    --server-rpc  rpc_trace_<pid_s>.log \
+    --client-pkt  ubs_pkt_trace_<pid_c>.log \
+    --server-pkt  ubs_pkt_trace_<pid_s>.log \
+    --prof-server ubsocket_profiling_<pid_s>.log \
+    --prof-client ubsocket_profiling_<pid_c>.log \
+    --output      rpc_latency_flowchart.svg
+```
+
+#### 自动布局选择
+
+脚本根据 stage 事件种类自动选择布局，无需手动指定：
+
+| 布局 | 触发条件 | 阶段数 | 说明 |
+|------|---------|--------|------|
+| bigdata | 存在 DoReadOffer/FinalizeIo 等 READ_OFFER 专有 stage | 18 | 四列完整流图，含 READ_OFFER rendezvous 路径 |
+| 小包 | 无 READ_OFFER 专有 stage | 12 | 简化流图，无 DoReadOffer/post read/FinalizeIo |
+
+#### SVG 结构
+
+- **4 列阶段流图**：Client 发送 → Server 接收 → Server 发送 → Client 接收，每阶段标注实测时延
+- **实测时延分解**：server 处理 (T4-T3) + 通信栈 (link_time)，恒等分解不做比例分摊
+- **RPC 四点时延分解**：e2e / server_prc / link_time / wire_resid 的 avg/P50/P99/P999
+- **虚线列边框**（bigdata 布局）：4 列各有虚线框，视觉分组
+
+#### 显示语义
+
+| 标注 | 含义 |
+|------|------|
+| `X.Xus` | 该阶段有实测数据（来自 stage 事件或 PROF dump） |
+| `未采集` | 该路径无打点，不做比例分摊伪造数据 |
+| `含在上框` | group-last 阶段（如 post send）无独立 outgoing pair，其耗时已包含在上一阶段的实测值中 |
+
+#### 数据来源
+
+| 数据 | 文件 | 用途 |
+|------|------|------|
+| brpc 四点 trace | `rpc_trace_<pid>.log` | T1/T2/T3/T4 四点时延 |
+| ubsocket 逐包 trace | `ubs_pkt_trace_<pid>.log` | packet delivery + S 行 stage 事件，per-endpoint 阶段实测 |
+| ubsocket PROF | `ubsocket_profiling_<pid>.log` | 可选，brpc 序列化/反序列化子阶段精度分解 |
+
 ---
 
 ## 五、开关参数参考
@@ -158,7 +221,7 @@ S 行列说明（bigdata 路径 10 个阶段入口 + 小包路径补齐）：
 | ts_ns | 阶段入口时间戳，`CLOCK_MONOTONIC` 纳秒 |
 | sn_count | 仅 6 列行：range 事件覆盖 `[first_sn, first_sn+sn_count)` 全部 SN（当前仅 UmqPostSend：KeepWrite 合批一批一条记录，批内每个 buf 严格 1 个 SN 连续分配）；缺省/0 = 单 SN 事件 |
 
-join 匹配规则：`first_sn ∈ rpc.sn_set`（成员判定；一个 RPC 可跨多个 offer）；range 事件按区间成员匹配（`sn ∈ [first_sn, end_sn]`，双 bisect O(log n)），**仅 TX 组参与**——RX 组不吸收 range 事件（同 fd 反向 SN 数值重叠，防止跨方向误匹配）。req 方向阶段事件经 fd 桥双日志配对：TX 侧（1/2/3）在 client 日志、RX 侧（4-11）在 server 日志，rsp 方向对称；SN 空间按方向独立，绝不跨方向匹配。段时长 = 同 `(fd, first_sn)` 组内按 ts 排序后相邻事件差；RX 组末尾由同 key P 行交付时刻收尾（`->delivered` 唤醒段）。批内非批首 SN 的 TX 组只有 range 单事件、无相邻对，不产段时长（`TrySenderPost->UmqPostSend` 段归批首 offer，不重复计数）。
+join 匹配规则：`first_sn ∈ rpc.sn_set`（成员判定；一个 RPC 可跨多个 offer）；**exact 事件按 stage id 方向过滤**（TX 组仅收 1-3，RX 组仅收 4-11——同 fd 双向 SN 空间数值必然重叠，不过滤会伪造跨方向段），range 事件按区间成员匹配（`sn ∈ [first_sn, end_sn]`，双 bisect O(log n)），**仅 TX 组参与**——RX 组不吸收 range 事件。req 方向阶段事件经 fd 桥双日志配对：TX 侧（1/2/3）在 client 日志、RX 侧（4-11）在 server 日志，rsp 方向对称；SN 空间按方向独立，绝不跨方向匹配。段时长 = 同 `(fd, first_sn)` 组内按 ts 排序后相邻事件差；RX 组末尾由同 key P 行交付时刻收尾（`->delivered` 唤醒段）。批内非批首 SN 的 TX 组只有 range 单事件、无相邻对，不产段时长（`TrySenderPost->UmqPostSend` 段归批首 offer，不重复计数）。
 
 join 工具向下兼容 4 列（无 byte_cursor）与 5 列（无 fd）的旧 rpc_trace 日志：4/5 列时逐包归因自动跳过并计数提示。
 
