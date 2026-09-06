@@ -130,7 +130,7 @@ typedef struct umq_qbuf_pool_config {
     uint8_t disable_scale_cap;           // expansion/shrink switch (1 = disabled)
     uint8_t disable_malloc_escape;       // escape mechanism switch (1 = disabled)
     uint64_t expansion_size;             // per-expansion memory size
-    uint32_t expansion_threshold;        // water level % triggering expansion (1-100)
+    uint32_t expansion_threshold;        // water level % triggering expansion (1-50)
     uint64_t expansion_mem_size_max;     // cap on expansion memory
     uint64_t exp_total_mem_pool_size;    // current total expansion pool memory
     uint64_t tls_expand_qbuf_pool_depth; // per-thread TLS depth cap (default 1/2 of tls_qbuf_pool_depth)
@@ -211,6 +211,10 @@ typedef struct umq_qbuf_pool_alloc_stats {
     uint64_t rx_pool_alloc_count;                  // RX recv pool cumulative alloc count
     uint64_t rx_pool_free_count;                   // RX recv pool cumulative free count
     uint64_t rx_pool_outstanding_max;              // RX recv pool historical max outstanding
+    /* tiny pool: independent small-block pool */
+    uint64_t tiny_alloc_count;                     // tiny pool cumulative alloc count
+    uint64_t tiny_free_count;                      // tiny pool cumulative free count
+    uint64_t tiny_outstanding_max;                 // tiny pool historical max outstanding
 } umq_qbuf_pool_alloc_stats_t;
 
 typedef struct umq_qbuf_pool_info {
