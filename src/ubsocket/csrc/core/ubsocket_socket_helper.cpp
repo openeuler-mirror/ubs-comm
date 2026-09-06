@@ -634,10 +634,19 @@ Result SocketConnHelper::RecvLengthPrefixed(int fd, void *body, uint32_t obj_siz
         return UBS_ERROR;
     }
     /* 越界必须在读 body 之前判：控制面存在裸 4 字节 ack 与前缀帧同流的场景，错位时
-     * ack 值会被当成前缀读到——若先读 body 再判，会在死流上阻塞满 timeout_ms 才失败 */
+     * ack 值会被当成前缀读到——若先读 body 再判，会在死流上阻塞满 timeout_ms 才失败。
+     * 硬上限独立于 obj_size：协议 desync 时 body_len 可能被垃圾数据填充（如对端 ack
+     * 被误读为长度前缀），值远超任何合法控制面消息。即便 excess 刚好不超 64KB，
+     * 一个 3.7GB 的 body_len 也绝不可能是合法值——立即拒绝，避免无谓 read/discard。 */
     constexpr uint32_t kMaxDiscardBytes = 64 * 1024;
+    constexpr uint32_t kMaxBodyLen = 1U * 1024 * 1024; // 1MB, far above any control-plane struct
+    if (body_len > kMaxBodyLen) {
+        UBS_VLOG_WARN("RecvLengthPrefixed body_len exceeds hard limit, fd=%d, body_len=%u, kMaxBodyLen=%u", fd,
+                     body_len, kMaxBodyLen);
+        return UBS_ERROR;
+    }
     if (body_len > obj_size && body_len - obj_size > kMaxDiscardBytes) {
-        UBS_VLOG_ERR("RecvLengthPrefixed body_len overflow, fd=%d, body_len=%u, obj_size=%u, excess=%u", fd,
+        UBS_VLOG_WARN("RecvLengthPrefixed body_len overflow, fd=%d, body_len=%u, obj_size=%u, excess=%u", fd,
                      body_len, obj_size, body_len - obj_size);
         return UBS_ERROR;
     }
