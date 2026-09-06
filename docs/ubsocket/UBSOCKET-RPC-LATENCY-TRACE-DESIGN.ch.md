@@ -385,10 +385,14 @@ SQ 额度（`SenderPostBudget`）裁剪，被裁尾部回滚（`FetchSubSeqNum`�
 - `load_pkt` 把 S 行拆为 exact 事件（`sn_count=0`）与 range 事件两张表；
   range 按 `(first_sn, end_sn)` 预排序索引（`prep_ranges`，同 fd 批 SN 单调
   分配，两端均可 bisect），成员查询双 bisect O(log n)。
-- `collect_stage_groups` 对 `sn_set` 中每个 SN 做区间成员匹配，命中的 range
-  事件并入该 SN 的组——**仅 TX 组**（`close_rx=False`）参与；RX 组绝不吸收
-  range 事件：同 fd 上反向 SN 空间数值重叠，不隔离会跨方向误匹配（测试
-  fixture 故意让 rsp SN 数值落入 req range 内验证隔离）。
+- **所有事件源均按方向隔离**：同 fd 上双向 SN 空间均从 1 递增、数值必然
+  重叠，`(fd, first_sn)` 键会跨方向碰撞（client 的 req-TX SN 可能等于
+  server 的 rsp-TX SN）。`collect_stage_groups` 对 exact S 行先按 stage id
+  过滤（TX 组仅收 1-3，RX 组仅收 4-11），再对 `sn_set` 中每个 SN 做 range
+  区间成员匹配且**仅 TX 组**参与——否则会把反向事件吸入同组，伪造
+  `UmqPostSend->RxCqeData`（横跨一次往返）、`RxCqeData->TrySenderPost`、
+  `delivered->TrySenderPost` 等虚假段（测试 fixture 故意让 rsp SN 数值
+  落入 req range 内验证隔离）。
 - 批内非批首 SN 的 TX 组通常只有 range 单事件，无相邻对则不产时长——
   `stage_total` 只计真实段，不为非批首 RPC 虚构 `TrySenderPost->UmqPostSend`
   （该段时长归批首 offer，其值 = 整个批的 post 窗口，语义正确且不重复计数）。

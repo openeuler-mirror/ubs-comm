@@ -82,6 +82,19 @@ STAGE_UMQ_POST_READ, STAGE_READ_CQE = 7, 4
 _STAGE_ORDER = {sid: i for i, sid in enumerate(
     [1, 2, 3, 11, 5, 6, 7, 4, 8, 9, 10, STAGE_DELIVERED])}
 
+# Direction split of stage ids: 1-3 are the TX pipeline (stamped in the
+# sender's log), 4-11 the RX pipeline (receiver's log). Exact S rows are
+# keyed (fd, first_sn), and on one connection both directions' SN spaces
+# count up from 1, so the same key collides across directions in one log
+# (e.g. a client req-TX SN equals a server rsp-TX SN carried in
+# imm.user_data). Every group must accept only its own direction's exact
+# events -- otherwise it absorbs an opposite-direction event and fabricates
+# a bogus cross-direction segment (UmqPostSend->RxCqeData spanning a whole
+# round trip, RxCqeData->TrySenderPost, delivered->TrySenderPost, ...).
+# Range events are direction-gated separately (TX only, see below).
+_TX_STAGES = frozenset((1, 2, 3))
+_RX_STAGES = frozenset((4, 5, 6, 7, 8, 9, 10, 11))
+
 
 def load_brpc(path, want_points):
     """Return ({cid: {point: (ts_ns, fd, byte_cursor)}}, n_bad).
@@ -243,7 +256,11 @@ def collect_stage_groups(stage_events, ranges_prep, deliver_ts, fd, sn_set,
 
     Returns [(first_sn, [(ts_ns, stage_id)])] with each group's events sorted
     by ts. Three event sources per group:
-      - exact S rows keyed (fd, sn);
+      - exact S rows keyed (fd, sn), filtered to the group's direction
+        (_TX_STAGES for TX groups, _RX_STAGES for RX groups): both
+        directions' SN spaces overlap numerically on one fd, so an
+        unfiltered lookup would absorb opposite-direction events sharing the
+        same (fd, sn) key and fabricate cross-direction segments;
       - batch RANGE events (UmqPostSend, one record per posted batch): matched
         by interval membership sn ∈ [first_sn, end_sn], TX groups only
         (close_rx=False). RX groups must NOT see them -- same-fd SN values of
@@ -257,9 +274,10 @@ def collect_stage_groups(stage_events, ranges_prep, deliver_ts, fd, sn_set,
     group carries RxCqeData + delivered). ranges_prep is the output of
     prep_ranges (or None)."""
     groups = []
+    allow = _RX_STAGES if close_rx else _TX_STAGES
     prepped = ranges_prep.get(fd) if (ranges_prep and not close_rx) else None
     for sn in sn_set:
-        evs = list(stage_events.get((fd, sn), ()))
+        evs = [e for e in stage_events.get((fd, sn), ()) if e[1] in allow]
         for _first, _end, sid, ts in _match_ranges(prepped, sn):
             evs.append((ts, sid))
         if close_rx:
