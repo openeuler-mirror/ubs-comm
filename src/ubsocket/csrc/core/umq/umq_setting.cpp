@@ -28,7 +28,6 @@ namespace umq {
 #define ENV_UMQ_TINY_POOL_BLOCK_SIZE "UBSOCKET_UMQ_TINY_POOL_BLOCK_SIZE"
 #define ENV_UMQ_TINY_POOL_BLOCK_COUNT "UBSOCKET_UMQ_TINY_POOL_BLOCK_COUNT"
 #define ENV_UMQ_TLS_TINY_POOL_DEPTH "UBSOCKET_UMQ_TLS_TINY_POOL_DEPTH"
-#define ENV_UMQ_TLS_EXPAND_TINY_POOL_DEPTH "UBSOCKET_UMQ_TLS_EXPAND_TINY_POOL_DEPTH"
 #define ENV_UMQ_SCHEDULE_POLICY "UBSOCKET_SCHEDULE_POLICY"
 #define ENV_UMQ_UB_TRANS_MODE "UBSOCKET_UB_TRANS_MODE"
 #define ENV_UMQ_FLOW_CONTROL_ENABLED "UBSOCKET_FLOW_CONTROL_ENABLE"
@@ -107,7 +106,6 @@ void UmqSetting::AddRules() noexcept
                                {ENV_UMQ_TP_POOL_SIZE, false, 1, 1000},
                                 {ENV_UMQ_TINY_POOL_BLOCK_COUNT, false, 1, std::numeric_limits<int64_t>::max()},
                                 {ENV_UMQ_TLS_TINY_POOL_DEPTH, false, 0, 131072},
-                                {ENV_UMQ_TLS_EXPAND_TINY_POOL_DEPTH, false, 0, std::numeric_limits<int64_t>::max()},
                                 {ENV_UMQ_O3_TIMEOUT_MS, false, 2, std::numeric_limits<int64_t>::max()},
                                 {ENV_UMQ_SMALL_BUF_POOL_DEPTH, false, 1, 15360},
                                 {ENV_UMQ_SMALL_GLOBAL_POOL_DEPTH, false, 0, 15360},
