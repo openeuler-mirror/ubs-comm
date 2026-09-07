@@ -127,6 +127,7 @@ public:
     static uint32_t UBS_TX_POLLER_SPIN_ROUNDS;    /* spin rounds before backoff */
     static uint32_t UBS_TX_POLLER_BACKOFF_MAX_US; /* max backoff sleep in us */
     static uint32_t UBS_TX_POLLER_FALLBACK_MS;    /* fallback timer period in ms */
+    static uint32_t UBS_TX_POLLER_FAST_PERIOD_US; /* FAST timer period in us, default 100 */
 
     /* RNR backpressure flow control (default on): treat the RNR soft signal as
      * a backpressure notification instead of a fatal error. When on, the socket

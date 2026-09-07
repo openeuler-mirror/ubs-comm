@@ -1119,6 +1119,30 @@ TEST_F(UmqShareJfrEpollRunnerOpsTest, RunUnifiedActiveLoop_TxOnlyInflightBackoff
     GlobalMockObject::verify();
 }
 
+// Tx-only BACKOFF must NOT call PollMainUmqRxAll during backoff iterations.
+// PollMainUmqRxAll IS called once at DEEP_IDLE entry (straggler catch).
+// With one umq registered and umq_poll returning 0:
+//   Before fix: 2 umq_poll calls (1 BACKOFF + 1 DEEP_IDLE)
+//   After fix:  1 umq_poll call (DEEP_IDLE only)
+TEST_F(UmqShareJfrEpollRunnerOpsTest, RunUnifiedActiveLoop_TxOnlyBackoff_NoPollMainUmqRxAllDuringBackoff)
+{
+    UmqShareJfrEpollRunnerOps ops;
+    auto &poller = TxCqePoller::Instance();
+    GlobalSetting::UBS_SHARE_JFR_LOOP_POLL_ENABLED = true;
+    GlobalSetting::UBS_TX_POLLER_BACKOFF_MAX_US = 20;
+    ops.jfr_main_umq_list_ = {TEST_UMQ_HANDLE};
+    poller.stopped_.store(true, std::memory_order_release);
+    poller.any_inflight_.store(true, std::memory_order_release);
+
+    MOCKER_CPP(::umq_poll).expects(exactly(1)).will(returnValue(0));
+
+    ops.RunUnifiedActiveLoop();
+
+    poller.stopped_.store(false, std::memory_order_release);
+    poller.any_inflight_.store(false, std::memory_order_release);
+    GlobalMockObject::verify();
+}
+
 TEST_F(UmqShareJfrEpollRunnerOpsTest, PollMainUmqRxAll_RegisteredHandleWithBuffer_ReturnsTrue)
 {
     UmqShareJfrEpollRunnerOps ops;

@@ -226,6 +226,13 @@ private:
     /// @return true if any CQE was reclaimed (progress), false otherwise.
     bool SweepOrphanPools() noexcept;
 
+    /// @brief Switch timerfd to SLOW (Fallback_MS) when active set is empty.
+    /// Both flag=ON and flag=OFF: MarkActive switches back to FAST immediately.
+    void MaybeSwitchToSlow() noexcept;
+    /// @brief Switch timerfd to FAST (100us) when a new socket is enqueued.
+    /// Both flag=ON and flag=OFF: prevents SQ-full under burst.
+    void MaybeSwitchToFast() noexcept;
+
     u_mutex_t *mutex_ = nullptr;
     /* sockets_: registry of every socket registered via AddSocket (used by
      * Stop and as the ground truth of membership). Guarded by mutex_. Each
@@ -318,6 +325,23 @@ private:
      * sweep. Lost-wakeup correctness does NOT depend on its precision
      * (triple fallback: sleeping_ + eventfd + 100ms timer). */
     std::atomic<bool> any_inflight_{false};
+    /* timer_fast_: adaptive timer for both flag=ON and flag=OFF. true =
+     * 100us FAST period; false = UBS_TX_POLLER_FALLBACK_MS SLOW period.
+     * Switched by PollAllSockets/TxSweepOnce (FAST→SLOW on empty active
+     * set) and MarkActive (SLOW→FAST on new enqueue). Atomic: written by
+     * the runner thread (sweeps) and by posting threads (MarkActive). */
+    std::atomic<bool> timer_fast_{true};
+    /* active_dirty_: set by MarkActive under active_mutex_ after push_back,
+     * cleared by TxSweepOnce/PollAllSockets under active_mutex_ after copy.
+     * When false, the runner thread reuses active_cache_ without locking.
+     * The lock-protected clear closes the race with MarkActive's set. */
+    std::atomic<bool> active_dirty_{true};
+    /* active_cache_: snapshot reused across sweeps while active_dirty_ is
+     * false; written only by the sweep thread (snapshot block, and
+     * RebuildActive's re-sync under active_mutex_ when sockets are dropped).
+     * The re-sync keeps it from accumulating stale SocketPtr refs that would
+     * delay RetireSocket's SoleRef() close up to the retire deadline. */
+    std::vector<SocketPtr> active_cache_;
 };
 
 } // namespace ubs

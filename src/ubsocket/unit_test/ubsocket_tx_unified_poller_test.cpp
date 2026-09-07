@@ -11,12 +11,12 @@
 
 #include "umq_data_tx_ops.h"
 
-#include <gtest/gtest.h>
-#include <sys/timerfd.h>
 #include <fcntl.h>
-#include <unistd.h>
+#include <gtest/gtest.h>
 #include <sys/epoll.h>
 #include <sys/eventfd.h>
+#include <sys/timerfd.h>
+#include <unistd.h>
 #include <mockcpp/mockcpp.hpp>
 
 #include "ubsocket_event_epoll.h"
@@ -47,6 +47,8 @@ protected:
         ArraySet<Socket>::GetInstance().Init();
         GlobalSetting::UBS_MONITOR_ENABLE = false;
         GlobalSetting::UBS_ENABLE_SHARE_JFR = false;
+        GlobalSetting::UBS_TX_UNIFIED_POLL_ENABLED = true;
+        GlobalSetting::UBS_TX_POLLER_FAST_PERIOD_US = 100;
         SetupPoller();
     }
 
@@ -69,8 +71,10 @@ protected:
     {
         auto &poller = TxCqePoller::Instance();
         if (poller.mutex_ != nullptr) {
-            Locker lock(poller.mutex_);
-            poller.sockets_.clear();
+            {
+                Locker lock(poller.mutex_);
+                poller.sockets_.clear();
+            }
             LockRegistry::LOCK_OPS.destroy(poller.mutex_);
             poller.mutex_ = nullptr;
         }
@@ -80,10 +84,14 @@ protected:
         }
         // Reset transient state for next test
         poller.stopped_.store(true, std::memory_order_relaxed);
-        poller.shutdown_.store(false, std::memory_order_relaxed); /* issue#30 lifecycle latch — leaky singleton needs manual reset */
+        poller.shutdown_.store(
+            false, std::memory_order_relaxed); /* issue#30 lifecycle latch — leaky singleton needs manual reset */
         poller.wake_fd_ = -1;
         poller.sleeping_.store(false, std::memory_order_relaxed);
         poller.any_inflight_.store(false, std::memory_order_relaxed);
+        poller.active_dirty_.store(true, std::memory_order_relaxed);
+        poller.active_cache_.clear();
+        poller.timer_fast_ = true;
     }
 
     /* Register the socket the way production does (AddSocket keeps the O(1)
@@ -365,11 +373,11 @@ TEST_F(TxUnifiedPollerTest, AnyTxInflight_DefaultFalse_AfterNotifyInflightTrue)
 
 // ==================== GlobalSetting defaults ====================
 
-// UBS_TX_UNIFIED_POLL_ENABLED defaults to false (gradual rollout; flag=OFF
-// reverts to current 1ms timer + PollAllSockets behavior).
-TEST_F(TxUnifiedPollerTest, GlobalSetting_TxUnifiedPollEnabled_DefaultsFalse)
+// UBS_TX_UNIFIED_POLL_ENABLED defaults to true (unified poller is the
+// default mode; flag=OFF reverts to legacy 1ms timer + PollAllSockets).
+TEST_F(TxUnifiedPollerTest, GlobalSetting_TxUnifiedPollEnabled_DefaultsTrue)
 {
-    EXPECT_FALSE(GlobalSetting::UBS_TX_UNIFIED_POLL_ENABLED);
+    EXPECT_TRUE(GlobalSetting::UBS_TX_UNIFIED_POLL_ENABLED);
 }
 
 // ==================== S1: NotifyPosted state machine ====================
@@ -935,6 +943,314 @@ TEST_F(TxUnifiedPollerTest, RunUnifiedActiveLoop_TxOnly_SpinRounds1_BackoffMax1_
     GlobalSetting::UBS_TX_POLLER_ACTIVE_YIELD = true;
 }
 
+// ==================== Timer adaptive period (OPT-1) ====================
+
+// --- Start() with flag=ON: timer starts at 100us (FAST) ---
+// Note: cannot verify timerfd_gettime here because Start() registers the
+// timer onto the SHARE_JFR_RX_RUNNER which may fire PollAllSockets
+// (empty active set) and switch to SLOW before we read. Verify timer_fast_
+// instead — Start() explicitly sets it to true.
+TEST_F(TxUnifiedPollerTest, Start_UnifiedEnabled_TimerFastInitTrue)
+{
+    auto &poller = TxCqePoller::Instance();
+    poller.started_.store(false, std::memory_order_relaxed);
+    poller.stopped_.store(false, std::memory_order_relaxed);
+    poller.timer_fd_ = -1;
+    poller.wake_fd_ = -1;
+    GlobalSetting::UBS_TX_UNIFIED_POLL_ENABLED = true;
+    /* FALLBACK_MS=0 disables adaptive SLOW switching (MaybeSwitchToSlow
+     * early-returns), so the background runner thread cannot flip
+     * timer_fast_ to false before we read it. Without this, the 100us
+     * timer fires PollAllSockets→MaybeSwitchToSlow on an empty active
+     * set and races the EXPECT_TRUE below. */
+    GlobalSetting::UBS_TX_POLLER_FALLBACK_MS = 0;
+    LibcApi::close_ptr = ::close;
+    LibcApi::read_ptr = ::read;
+
+    ASSERT_EQ(poller.Start(), 0);
+    EXPECT_TRUE(poller.timer_fast_); /* starts in FAST; SLOW switch disabled */
+
+    poller.Stop();
+    LibcApi::close_ptr = nullptr;
+    LibcApi::read_ptr = nullptr;
+    GlobalSetting::UBS_TX_UNIFIED_POLL_ENABLED = false;
+    GlobalSetting::UBS_TX_POLLER_FALLBACK_MS = 100;
+    poller.stopped_.store(false, std::memory_order_relaxed);
+    poller.mutex_ = LockRegistry::LOCK_OPS.create(LT_EXCLUSIVE);
+}
+
+// --- Start() with flag=OFF: timer starts at 100us (FAST) ---
+TEST_F(TxUnifiedPollerTest, Start_UnifiedDisabled_TimerFastInitTrue)
+{
+    auto &poller = TxCqePoller::Instance();
+    poller.started_.store(false, std::memory_order_relaxed);
+    poller.stopped_.store(false, std::memory_order_relaxed);
+    poller.timer_fd_ = -1;
+    poller.wake_fd_ = -1;
+    GlobalSetting::UBS_TX_UNIFIED_POLL_ENABLED = false;
+    /* FALLBACK_MS=0 disables adaptive SLOW switching so the background
+     * runner thread cannot flip timer_fast_ before we read it. */
+    GlobalSetting::UBS_TX_POLLER_FALLBACK_MS = 0;
+    LibcApi::close_ptr = ::close;
+    LibcApi::read_ptr = ::read;
+
+    ASSERT_EQ(poller.Start(), 0);
+    EXPECT_TRUE(poller.timer_fast_); /* starts in FAST; SLOW switch disabled */
+
+    poller.Stop();
+    LibcApi::close_ptr = nullptr;
+    LibcApi::read_ptr = nullptr;
+    GlobalSetting::UBS_TX_POLLER_FALLBACK_MS = 100;
+    poller.stopped_.store(false, std::memory_order_relaxed);
+    poller.mutex_ = LockRegistry::LOCK_OPS.create(LT_EXCLUSIVE);
+}
+
+// --- flag=ON: PollAllSockets with empty active set also switches to SLOW ---
+TEST_F(TxUnifiedPollerTest, PollAllSockets_EmptyActiveSet_FlagOn_SwitchesToSlow)
+{
+    auto &poller = TxCqePoller::Instance();
+    poller.stopped_.store(false, std::memory_order_relaxed);
+    GlobalSetting::UBS_TX_UNIFIED_POLL_ENABLED = true;
+    GlobalSetting::UBS_TX_POLLER_FALLBACK_MS = 100;
+    LibcApi::read_ptr = ::read;
+
+    int tfd = timerfd_create(CLOCK_MONOTONIC, TFD_NONBLOCK | TFD_CLOEXEC);
+    ASSERT_GE(tfd, 0);
+    struct itimerspec fast{};
+    fast.it_value.tv_nsec = static_cast<long>(GlobalSetting::UBS_TX_POLLER_FAST_PERIOD_US) * 1000L;
+    fast.it_interval.tv_nsec = static_cast<long>(GlobalSetting::UBS_TX_POLLER_FAST_PERIOD_US) * 1000L;
+    timerfd_settime(tfd, 0, &fast, nullptr);
+    poller.timer_fd_ = tfd;
+    poller.timer_fast_ = true;
+
+    MOCKER_CPP(::umq_poll).expects(exactly(0)).will(returnValue(0));
+    poller.PollAllSockets();
+
+    struct itimerspec curr{};
+    ASSERT_EQ(timerfd_gettime(tfd, &curr), 0);
+    EXPECT_EQ(curr.it_interval.tv_sec, 0);
+    EXPECT_EQ(curr.it_interval.tv_nsec, static_cast<long>(GlobalSetting::UBS_TX_POLLER_FALLBACK_MS) * 1000 * 1000);
+    EXPECT_FALSE(poller.timer_fast_);
+
+    LibcApi::read_ptr = nullptr;
+    close(tfd);
+    poller.timer_fd_ = -1;
+    poller.timer_fast_ = true;
+    GlobalSetting::UBS_TX_UNIFIED_POLL_ENABLED = false;
+    GlobalMockObject::verify();
+}
+
+// --- flag=OFF: PollAllSockets with empty active set switches timer to SLOW ---
+TEST_F(TxUnifiedPollerTest, PollAllSockets_EmptyActiveSet_SwitchesTimerToSlow)
+{
+    auto &poller = TxCqePoller::Instance();
+    poller.stopped_.store(false, std::memory_order_relaxed);
+    GlobalSetting::UBS_TX_UNIFIED_POLL_ENABLED = false;
+    GlobalSetting::UBS_TX_POLLER_FALLBACK_MS = 100;
+    LibcApi::read_ptr = ::read;
+
+    int tfd = timerfd_create(CLOCK_MONOTONIC, TFD_NONBLOCK | TFD_CLOEXEC);
+    ASSERT_GE(tfd, 0);
+    struct itimerspec fast{};
+    fast.it_value.tv_nsec = static_cast<long>(GlobalSetting::UBS_TX_POLLER_FAST_PERIOD_US) * 1000L;
+    fast.it_interval.tv_nsec = static_cast<long>(GlobalSetting::UBS_TX_POLLER_FAST_PERIOD_US) * 1000L;
+    timerfd_settime(tfd, 0, &fast, nullptr);
+    poller.timer_fd_ = tfd;
+    poller.timer_fast_ = true;
+
+    MOCKER_CPP(::umq_poll).expects(exactly(0)).will(returnValue(0));
+    poller.PollAllSockets();
+
+    struct itimerspec curr{};
+    ASSERT_EQ(timerfd_gettime(tfd, &curr), 0);
+    EXPECT_EQ(curr.it_interval.tv_sec, 0);
+    EXPECT_EQ(curr.it_interval.tv_nsec, static_cast<long>(GlobalSetting::UBS_TX_POLLER_FALLBACK_MS) * 1000 * 1000);
+    EXPECT_FALSE(poller.timer_fast_);
+
+    LibcApi::read_ptr = nullptr;
+    close(tfd);
+    poller.timer_fd_ = -1;
+    poller.timer_fast_ = true;
+    GlobalMockObject::verify();
+}
+
+// --- flag=OFF: MarkActive on SLOW timer switches back to FAST ---
+TEST_F(TxUnifiedPollerTest, MarkActive_SlowTimer_SwitchesToFast)
+{
+    auto &poller = TxCqePoller::Instance();
+    poller.stopped_.store(false, std::memory_order_relaxed);
+    GlobalSetting::UBS_TX_UNIFIED_POLL_ENABLED = false;
+    GlobalSetting::UBS_TX_POLLER_FALLBACK_MS = 100;
+
+    int tfd = timerfd_create(CLOCK_MONOTONIC, TFD_NONBLOCK | TFD_CLOEXEC);
+    ASSERT_GE(tfd, 0);
+    struct itimerspec slow{};
+    slow.it_value.tv_nsec = static_cast<long>(GlobalSetting::UBS_TX_POLLER_FALLBACK_MS) * 1000 * 1000;
+    slow.it_interval.tv_nsec = slow.it_value.tv_nsec;
+    timerfd_settime(tfd, 0, &slow, nullptr);
+    poller.timer_fd_ = tfd;
+    poller.timer_fast_ = false;
+
+    UmqSocketPtr umqSock = MakeRef<UmqSocket>(TEST_FD);
+    SocketPtr sock = RefConvert<UmqSocket, Socket>(umqSock);
+    poller.MarkActive(sock);
+
+    struct itimerspec curr{};
+    ASSERT_EQ(timerfd_gettime(tfd, &curr), 0);
+    EXPECT_EQ(curr.it_interval.tv_sec, 0);
+    EXPECT_EQ(curr.it_interval.tv_nsec, static_cast<long>(GlobalSetting::UBS_TX_POLLER_FAST_PERIOD_US) * 1000L); /* back to FAST */
+    EXPECT_TRUE(poller.timer_fast_);
+
+    close(tfd);
+    poller.timer_fd_ = -1;
+    poller.timer_fast_ = true;
+    {
+        std::lock_guard<std::mutex> lk(poller.active_mutex_);
+        poller.active_.clear();
+    }
+    GlobalMockObject::verify();
+}
+
+// --- FALLBACK_MS >= 1000 must be normalized to tv_sec/tv_nsec (a raw
+// nsec-only value >= 1e9 makes timerfd_settime fail with EINVAL, which must
+// not silently leave timer_fast_ inconsistent) ---
+TEST_F(TxUnifiedPollerTest, PollAllSockets_EmptyActiveSet_FallbackMsAbove1000_NormalizesSecNsec)
+{
+    auto &poller = TxCqePoller::Instance();
+    poller.stopped_.store(false, std::memory_order_relaxed);
+    GlobalSetting::UBS_TX_UNIFIED_POLL_ENABLED = false;
+    GlobalSetting::UBS_TX_POLLER_FALLBACK_MS = 1500;
+    LibcApi::read_ptr = ::read;
+
+    int tfd = timerfd_create(CLOCK_MONOTONIC, TFD_NONBLOCK | TFD_CLOEXEC);
+    ASSERT_GE(tfd, 0);
+    struct itimerspec fast{};
+    fast.it_value.tv_nsec = static_cast<long>(GlobalSetting::UBS_TX_POLLER_FAST_PERIOD_US) * 1000L;
+    fast.it_interval.tv_nsec = static_cast<long>(GlobalSetting::UBS_TX_POLLER_FAST_PERIOD_US) * 1000L;
+    timerfd_settime(tfd, 0, &fast, nullptr);
+    poller.timer_fd_ = tfd;
+    poller.timer_fast_ = true;
+
+    MOCKER_CPP(::umq_poll).expects(exactly(0)).will(returnValue(0));
+    poller.PollAllSockets();
+
+    struct itimerspec curr{};
+    ASSERT_EQ(timerfd_gettime(tfd, &curr), 0);
+    EXPECT_EQ(curr.it_interval.tv_sec, 1);
+    EXPECT_EQ(curr.it_interval.tv_nsec, 500'000'000L);
+    EXPECT_FALSE(poller.timer_fast_);
+
+    LibcApi::read_ptr = nullptr;
+    close(tfd);
+    poller.timer_fd_ = -1;
+    poller.timer_fast_ = true;
+    GlobalSetting::UBS_TX_POLLER_FALLBACK_MS = 100;
+    GlobalMockObject::verify();
+}
+
+// --- FALLBACK_MS == 0 would disarm the timerfd (it_value==0 kills the
+// fallback cadence entirely): adaptive switching must stay off (keep FAST) ---
+TEST_F(TxUnifiedPollerTest, PollAllSockets_EmptyActiveSet_FallbackMsZero_KeepsFast)
+{
+    auto &poller = TxCqePoller::Instance();
+    poller.stopped_.store(false, std::memory_order_relaxed);
+    GlobalSetting::UBS_TX_UNIFIED_POLL_ENABLED = false;
+    GlobalSetting::UBS_TX_POLLER_FALLBACK_MS = 0;
+    LibcApi::read_ptr = ::read;
+
+    int tfd = timerfd_create(CLOCK_MONOTONIC, TFD_NONBLOCK | TFD_CLOEXEC);
+    ASSERT_GE(tfd, 0);
+    struct itimerspec fast{};
+    fast.it_value.tv_nsec = static_cast<long>(GlobalSetting::UBS_TX_POLLER_FAST_PERIOD_US) * 1000L;
+    fast.it_interval.tv_nsec = static_cast<long>(GlobalSetting::UBS_TX_POLLER_FAST_PERIOD_US) * 1000L;
+    timerfd_settime(tfd, 0, &fast, nullptr);
+    poller.timer_fd_ = tfd;
+    poller.timer_fast_ = true;
+
+    MOCKER_CPP(::umq_poll).expects(exactly(0)).will(returnValue(0));
+    poller.PollAllSockets();
+
+    struct itimerspec curr{};
+    ASSERT_EQ(timerfd_gettime(tfd, &curr), 0);
+    EXPECT_EQ(curr.it_interval.tv_sec, 0);
+    EXPECT_EQ(curr.it_interval.tv_nsec, static_cast<long>(GlobalSetting::UBS_TX_POLLER_FAST_PERIOD_US) * 1000L); /* still FAST */
+    EXPECT_TRUE(poller.timer_fast_);
+
+    LibcApi::read_ptr = nullptr;
+    close(tfd);
+    poller.timer_fd_ = -1;
+    poller.timer_fast_ = true;
+    GlobalSetting::UBS_TX_POLLER_FALLBACK_MS = 100;
+    GlobalMockObject::verify();
+}
+
+// --- Busy socket in the active set: timer must stay FAST (no SLOW switch) ---
+TEST_F(TxUnifiedPollerTest, PollAllSockets_BusyActiveSocket_KeepsFast)
+{
+    UmqSocketPtr umqSock = MakeRef<UmqSocket>(TEST_FD);
+    UmqTxOps txOps(TEST_FD, TEST_UMQ_HANDLE);
+    txOps.tx_queue_avail_num_.store(GlobalSetting::UBS_TX_DEPTH - 1, std::memory_order_relaxed);
+    umqSock->ReinitTxOps();
+    ASSERT_NE(umqSock->GetTx(), nullptr);
+    umqSock->GetTx()->tx_ops_ = &txOps;
+    SocketPtr sock = RefConvert<UmqSocket, Socket>(umqSock);
+    AddSocketToPoller(sock);
+
+    auto &poller = TxCqePoller::Instance();
+    poller.stopped_.store(false, std::memory_order_relaxed);
+    GlobalSetting::UBS_TX_UNIFIED_POLL_ENABLED = false;
+    GlobalSetting::UBS_TX_POLLER_FALLBACK_MS = 100;
+    LibcApi::read_ptr = ::read;
+
+    int tfd = timerfd_create(CLOCK_MONOTONIC, TFD_NONBLOCK | TFD_CLOEXEC);
+    ASSERT_GE(tfd, 0);
+    struct itimerspec fast{};
+    fast.it_value.tv_nsec = static_cast<long>(GlobalSetting::UBS_TX_POLLER_FAST_PERIOD_US) * 1000L;
+    fast.it_interval.tv_nsec = static_cast<long>(GlobalSetting::UBS_TX_POLLER_FAST_PERIOD_US) * 1000L;
+    timerfd_settime(tfd, 0, &fast, nullptr);
+    poller.timer_fd_ = tfd;
+    poller.timer_fast_ = true;
+
+    MOCKER_CPP(::umq_poll).expects(exactly(1)).will(returnValue(0)); /* ForceDrainTx only */
+    poller.PollAllSockets();
+
+    struct itimerspec curr{};
+    ASSERT_EQ(timerfd_gettime(tfd, &curr), 0);
+    EXPECT_EQ(curr.it_interval.tv_nsec, static_cast<long>(GlobalSetting::UBS_TX_POLLER_FAST_PERIOD_US) * 1000L); /* still FAST */
+    EXPECT_TRUE(poller.timer_fast_);
+
+    LibcApi::read_ptr = nullptr;
+    close(tfd);
+    poller.timer_fd_ = -1;
+    poller.timer_fast_ = true;
+    GlobalMockObject::verify();
+}
+
+// --- Sweep that drops the last idle socket must re-sync active_cache_
+// (dropped sockets must not linger in the cache pinning SocketPtr refs) ---
+TEST_F(TxUnifiedPollerTest, TxSweepOnce_DropsIdleSocket_ActiveCacheResynced)
+{
+    auto &poller = TxCqePoller::Instance();
+    poller.stopped_.store(false, std::memory_order_relaxed);
+    poller.timer_fd_ = -1;
+
+    UmqSocketPtr umqSock = MakeRef<UmqSocket>(TEST_FD);
+    SocketPtr sock = RefConvert<UmqSocket, Socket>(umqSock);
+    poller.MarkActive(sock);
+    EXPECT_EQ(poller.ActiveCount(), 1u);
+
+    poller.TxSweepOnce(false, true); /* idle → dropped, cache re-synced */
+
+    EXPECT_EQ(poller.ActiveCount(), 0u);
+    EXPECT_TRUE(poller.active_cache_.empty());
+    EXPECT_FALSE(poller.active_dirty_.load(std::memory_order_relaxed));
+
+    {
+        std::lock_guard<std::mutex> lk(poller.active_mutex_);
+        poller.active_.clear();
+    }
+}
+
 // ==================== Additional coverage tests ====================
 
 // --- NotifyPosted: eventfd_write fails with non-EBADF → logs error ---
@@ -1080,6 +1396,58 @@ TEST_F(TxUnifiedPollerTest, SweepOrphanPools_Stopped_ReturnsFalse)
     EXPECT_FALSE(poller.SweepOrphanPools());
     GlobalMockObject::verify();
     poller.stopped_.store(false, std::memory_order_relaxed);
+}
+
+// ==================== SnapshotActive cache (OPT-2) ====================
+
+// Two consecutive TxSweepOnce without MarkActive: active_dirty_ goes
+// true→false after first sweep (lock-protected), stays false after second.
+TEST_F(TxUnifiedPollerTest, TxSweepOnce_NoMarkActiveBetween_DirtyStaysFalse)
+{
+    auto &poller = TxCqePoller::Instance();
+    poller.stopped_.store(false, std::memory_order_relaxed);
+    poller.timer_fd_ = -1;
+    {
+        std::lock_guard<std::mutex> lk(poller.active_mutex_);
+        poller.active_.clear();
+    }
+    poller.active_dirty_.store(true, std::memory_order_relaxed);
+
+    poller.TxSweepOnce(false, true);
+    EXPECT_FALSE(poller.active_dirty_.load(std::memory_order_relaxed));
+
+    poller.TxSweepOnce(false, true);
+    EXPECT_FALSE(poller.active_dirty_.load(std::memory_order_relaxed));
+}
+
+// MarkActive between two sweeps sets dirty=true inside active_mutex_,
+// so the second sweep re-snapshots (dirty goes true→false→true→false).
+TEST_F(TxUnifiedPollerTest, MarkActive_BetweenSweeps_TriggersResnapshot)
+{
+    auto &poller = TxCqePoller::Instance();
+    poller.stopped_.store(false, std::memory_order_relaxed);
+    poller.timer_fd_ = -1;
+    {
+        std::lock_guard<std::mutex> lk(poller.active_mutex_);
+        poller.active_.clear();
+    }
+    poller.active_dirty_.store(true, std::memory_order_relaxed);
+
+    poller.TxSweepOnce(false, true);
+    EXPECT_FALSE(poller.active_dirty_.load(std::memory_order_relaxed));
+
+    UmqSocketPtr umqSock = MakeRef<UmqSocket>(TEST_FD);
+    SocketPtr sock = RefConvert<UmqSocket, Socket>(umqSock);
+    poller.MarkActive(sock);
+    EXPECT_TRUE(poller.active_dirty_.load(std::memory_order_relaxed));
+
+    poller.TxSweepOnce(false, true);
+    EXPECT_FALSE(poller.active_dirty_.load(std::memory_order_relaxed));
+
+    {
+        std::lock_guard<std::mutex> lk(poller.active_mutex_);
+        poller.active_.clear();
+    }
 }
 
 // --- SweepOrphanPools empty: returns false, no umq_poll ---
@@ -1300,8 +1668,7 @@ TEST_F(TxUnifiedPollerTest, StopReaper_WithLeftovers_ReleasesInline)
     {
         std::lock_guard<std::mutex> lk(poller.retire_mutex_);
         UmqSocketPtr umqSock = MakeRef<UmqSocket>(TEST_FD);
-        poller.retired_.push_back(TxCqePoller::RetiredSocket{
-            RefConvert<UmqSocket, Socket>(umqSock), pfd[0], 0});
+        poller.retired_.push_back(TxCqePoller::RetiredSocket{RefConvert<UmqSocket, Socket>(umqSock), pfd[0], 0});
     }
 
     // StopReaper should release the leftover (fd closed)
@@ -1325,9 +1692,9 @@ TEST_F(TxUnifiedPollerTest, RetireSweep_RefPinned_DefersCloseUntilSole)
     UmqSocketPtr pinned = MakeRef<UmqSocket>(TEST_FD); /* 模拟 brpc 侧滞留引用 */
     {
         std::lock_guard<std::mutex> lk(poller.retire_mutex_);
-        poller.retired_.push_back(TxCqePoller::RetiredSocket{
-            RefConvert<UmqSocket, Socket>(pinned), pfd[0],
-            SocketConnHelper::GetTimeMs() + 60000}); /* deadline 远：不触发兜底 */
+        poller.retired_.push_back(
+            TxCqePoller::RetiredSocket{RefConvert<UmqSocket, Socket>(pinned), pfd[0],
+                                       SocketConnHelper::GetTimeMs() + 60000}); /* deadline 远：不触发兜底 */
     }
 
     /* 未独占：release 与 close 都必须押后 —— fd 不关，号码就不会被内核复用 */
@@ -1357,8 +1724,8 @@ TEST_F(TxUnifiedPollerTest, RetireSweep_RefPinnedPastDeadline_FreesSlotAndCloses
     UmqSocketPtr pinned = MakeRef<UmqSocket>(TEST_FD);
     {
         std::lock_guard<std::mutex> lk(poller.retire_mutex_);
-        poller.retired_.push_back(TxCqePoller::RetiredSocket{
-            RefConvert<UmqSocket, Socket>(pinned), pfd[0], 0}); /* deadline 已过 */
+        poller.retired_.push_back(
+            TxCqePoller::RetiredSocket{RefConvert<UmqSocket, Socket>(pinned), pfd[0], 0}); /* deadline 已过 */
     }
 
     EXPECT_TRUE(poller.RetireSweep());
@@ -1411,8 +1778,6 @@ TEST_F(TxUnifiedPollerTest, PollAllSockets_DeregisteredSocket_Dropped)
     GlobalMockObject::verify();
     EXPECT_EQ(poller.ActiveCount(), 0u);
 }
-
-
 
 // --- TxSweepOnce: sockBase==nullptr → RetainOrDrop with nullptr ---
 TEST_F(TxUnifiedPollerTest, TxSweepOnce_NullSockBase_RetainOrDropNull)
@@ -1762,8 +2127,7 @@ TEST_F(TxUnifiedPollerTest, RetireSweep_DeadlineExpired_Released)
         umqSock->state_.store(SOCK_STAT_INIT, std::memory_order_relaxed);
         // Set deadline to 0 (expired) - but RetireStep might return false
         // Actually deadline check: now_ms >= entry.deadline_ms → if deadline=0, always expired
-        poller.retired_.push_back(TxCqePoller::RetiredSocket{
-            RefConvert<UmqSocket, Socket>(umqSock), -1, 0});
+        poller.retired_.push_back(TxCqePoller::RetiredSocket{RefConvert<UmqSocket, Socket>(umqSock), -1, 0});
     }
 
     // RetireSweep: deadline expired → done=true → released
@@ -1789,8 +2153,7 @@ TEST_F(TxUnifiedPollerTest, RetireSweep_NotDoneOverBatchCap_Kept)
         keep.push_back(s);
         {
             std::lock_guard<std::mutex> lk(poller.retire_mutex_);
-            poller.retired_.push_back(TxCqePoller::RetiredSocket{
-                RefConvert<UmqSocket, Socket>(s), -1, UINT64_MAX});
+            poller.retired_.push_back(TxCqePoller::RetiredSocket{RefConvert<UmqSocket, Socket>(s), -1, UINT64_MAX});
         }
     }
 
@@ -1876,7 +2239,6 @@ TEST_F(TxUnifiedPollerTest, TxSweepOnce_QuickPoll_Progress)
     GlobalMockObject::verify();
     poller.any_inflight_.store(false, std::memory_order_relaxed);
 }
-
 
 // ==================== issue #30 fixes: lifecycle / guards / pool gate ====================
 

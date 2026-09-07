@@ -531,9 +531,18 @@ void UmqShareJfrEpollRunnerOps::RunUnifiedActiveLoop()
         }
         usleep(backoffUs);
         backoffUs <<= 1;
-        /* Poll RX during backoff to catch CQEs that missed the
-         * SHARE_JFR interrupt (ack-rearm race in POOL mode). */
-        PollMainUmqRxAll();
+        /* BACKOFF does NOT poll RX per iteration. Safety chain for CQEs
+         * that miss the SHARE_JFR interrupt (ack-rearm race in POOL mode):
+         * (1) the RX path's post-rearm poll (ProcessShareJfrEvent, [H3])
+         *     covers CQEs racing the ack→rearm window;
+         * (2) backoff exhaustion is bounded (~BACKOFF_MAX_US total), after
+         *     which the final PollMainUmqRxAll at DEEP_IDLE entry below
+         *     catches stragglers;
+         * (3) when fully idle, the TX timer re-fires this loop — its period
+         *     is 100us while any socket is active, UBS_TX_POLLER_FALLBACK_MS
+         *     once the TX active set drains (adaptive SLOW). A lost interrupt
+         *     on an otherwise idle link is therefore caught within one SLOW
+         *     period worst case. Per-BACKOFF: 5-6 RxPollQuantum → 0. */
     }
 
     /* DEEP_IDLE: set sleeping_ + recheck (design §4.3). */
