@@ -147,7 +147,7 @@ function run_ubsocket_ut_tests() {
         exit 1
     fi
 
-    if cmake --build build -j32; then
+    if cmake --build build -j$(nproc 2>/dev/null || echo 4); then
         echo "UT tests build successfully."
     else
         echo "[Error]: UT tests build failed."
