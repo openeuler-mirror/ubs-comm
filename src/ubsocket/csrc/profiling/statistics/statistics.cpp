@@ -239,6 +239,13 @@ void ExportStatsSnapshot(const std::string &path, uint32_t pid, uint64_t perFile
         }
         auto *umqSock = static_cast<UmqSocket *>(sock);
         uint64_t umqHandle = umqSock->UmqHandle();
+        if (umqHandle == UMQ_INVALID_HANDLE) {
+            // socket() 时即注册进 ArraySet，但 umq_handle_ 要到 connect() 的 CreateSubUmq()
+            // 才赋有效值；close() 拆除时 DestroyLocalUmq() 又会先置回 0。本监控线程周期性
+            // 遍历快照，撞上这两种"handle=0"的窗口属正常生命周期竞态，静默跳过即可，
+            // 否则 umq_stats_transport_pool_get 侧会打 "parameter invalid" ERROR 噪音日志。
+            return;
+        }
         umq_transport_pool_stats_t poolStats{};
         if (umq_stats_transport_pool_get(umqHandle, &poolStats) == 0) {
             header.poolTotalNum = poolStats.total_num;
