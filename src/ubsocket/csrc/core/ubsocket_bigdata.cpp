@@ -45,6 +45,7 @@
 #include "core/ubsocket_bigdata_order.h"
 #include "core/ubsocket_socket.h"
 #include "core/ubsocket_tx_cqe_poller.h"
+#include "core/umq/umq_errno_converter.h"
 #include "core/umq/umq_setting.h"
 #include "core/umq/umq_socket.h"
 #include "include/ubsocket_data.h"
@@ -963,6 +964,7 @@ void DrainDeferredControls(UbsBigdataSocketState *state)
         umq_buf_t *bad = nullptr;
         umq_io_option_t opt = TxOption();
         int ret = UmqApi::umq_post(item.umqh, item.qbuf, &opt, &bad);
+        const int savedErrno = errno; /* save immediately: success/retry branches may clobber errno (AGENTS.md) */
         if (ret == 0) {
             UBS_DATAPATH_LOG("[datapath] deferred ctrl reposted (big), fd: %d\n", item.fd);
             /* Account for the control SEND WR just posted to the SQ. The
@@ -999,7 +1001,9 @@ void DrainDeferredControls(UbsBigdataSocketState *state)
             PROF_END(UBS_NATIVE_DRAIN_DEFERRED_CTRL, true);
             return;
         }
-        UBS_VLOG_ERR("DrainDeferredControls retry failed, fd: %d, errno: %d\n", item.fd, errno);
+        UBS_VLOG_ERR("DrainDeferredControls retry failed, fd: %d, ret: %d, errno: %d, desc: %s\n", item.fd, ret,
+                     umq::UmqErrnoConverter::Convert(umq::UmqOperation::WRITEV, ret, savedErrno),
+                     umq::UmqErrnoConverter::GetErrorDescription(umq::UmqOperation::WRITEV, ret));
         FreeQbufChain(item.qbuf);
     }
 }
@@ -1045,6 +1049,7 @@ void SendSimpleCtrl(UbsBigdataSocketState *state, int fd, uint64_t umqh, uint8_t
      * Sibling block (NOT nested in UBS_NATIVE_SEND_SIMPLE_CTRL). */
     PROF_START(UBS_NATIVE_FINALIZE_DONE_POST);
     int ret = UmqApi::umq_post(umqh, ctrl, &opt, &bad);
+    const int savedErrno = errno; /* save immediately: PROF_END / lock scope may clobber errno (AGENTS.md) */
     PROF_END(UBS_NATIVE_FINALIZE_DONE_POST, ret == 0);
     if (ret == 0) {
         UBS_DATAPATH_LOG("[datapath] ctrl SEND posted (big), fd: %d, seq: %llu, type: %u\n", fd,
@@ -1104,8 +1109,12 @@ void SendSimpleCtrl(UbsBigdataSocketState *state, int fd, uint64_t umqh, uint8_t
         PROF_END(UBS_NATIVE_SEND_SIMPLE_CTRL, true);
         return;
     }
-    UBS_VLOG_ERR("SendSimpleCtrl post failed, fd: %d, seq: %llu, type: %u, ret: %d, errno: %d\n", fd,
-                 static_cast<unsigned long long>(seq), ctrl_type, ret, errno);
+    const int mappedErrno = umq::UmqErrnoConverter::Convert(umq::UmqOperation::WRITEV, ret, savedErrno);
+    UBS_VLOG_ERR("SendSimpleCtrl post failed, fd: %d, seq: %llu, type: %u, ret: %d, errno: %d, state: %p, "
+                 "desc: %s\n",
+                 fd, static_cast<unsigned long long>(seq), ctrl_type, ret, mappedErrno, state,
+                 umq::UmqErrnoConverter::GetErrorDescription(umq::UmqOperation::WRITEV, ret));
+    errno = mappedErrno;
     FreeQbufChain(ctrl);
     PROF_END(UBS_NATIVE_SEND_SIMPLE_CTRL, false);
 }
@@ -1694,6 +1703,7 @@ void DoReadOffer(const SocketPtr &sock, uint64_t umqh, umq_buf_t *qbuf)
     umq_buf_t *head = nullptr;
     umq_buf_t *bad = nullptr;
     int ret = 0;
+    int savedErrno = 0;
     const size_t read_wr_count = ctx->wr_slots.size();
     {
         Locker lk(state->mutex);
@@ -1728,6 +1738,7 @@ void DoReadOffer(const SocketPtr &sock, uint64_t umqh, umq_buf_t *qbuf)
                     umq_io_option_t opt = TxOption();
                     PROF_START(UBS_NATIVE_UMQ_POST_READ);
                     ret = UmqApi::umq_post(umqh, head, &opt, &bad);
+                    savedErrno = errno; /* save immediately: PROF_END / lock scope may clobber errno (AGENTS.md) */
                     PROF_END(UBS_NATIVE_UMQ_POST_READ, ret == 0);
                 }
             }
@@ -1861,8 +1872,10 @@ void DoReadOffer(const SocketPtr &sock, uint64_t umqh, umq_buf_t *qbuf)
             UBS_DATAPATH_LOG("[datapath] pending_reads full on partial submit, dropping transaction (big), "
                              "fd: %d, seq: %llu\n", recv_fd, static_cast<unsigned long long>(ctrl->seq));
         }
-        UBS_VLOG_ERR("DoReadOffer umq_post(READ) failed, fd: %d, seq: %llu, errno: %d\n", recv_fd,
-                     static_cast<unsigned long long>(ctrl->seq), errno);
+        const int mappedErrno = umq::UmqErrnoConverter::Convert(umq::UmqOperation::READV, ret, savedErrno);
+        UBS_VLOG_ERR("DoReadOffer umq_post(READ) failed, fd: %d, seq: %llu, ret: %d, errno: %d, desc: %s\n", recv_fd,
+                     static_cast<unsigned long long>(ctrl->seq), ret, mappedErrno,
+                     umq::UmqErrnoConverter::GetErrorDescription(umq::UmqOperation::READV, ret));
         /* Compute how many WRs were actually submitted to the SQ.  bad points
          * to the first unsubmitted buf; everything before it was submitted.
          * Set wr_total to the submitted count so FinalizeIo waits for all
@@ -1909,6 +1922,7 @@ void RetryPendingReads(UbsBigdataSocketState *state, uint64_t umqh, UmqSocket *u
         size_t start = 0;
         size_t remaining_wr_count = 0;
         int ret = 0;
+        int savedErrno = 0;
         {
             Locker lk(state->mutex);
             if (state->PendingReadsEmpty() ||
@@ -1938,6 +1952,7 @@ void RetryPendingReads(UbsBigdataSocketState *state, uint64_t umqh, UmqSocket *u
             } else {
                 umq_io_option_t opt = TxOption();
                 ret = UmqApi::umq_post(umqh, head, &opt, &bad);
+                savedErrno = errno; /* save immediately: lock scope exit may clobber errno (AGENTS.md) */
             }
         }
         if (ret == 0) {
@@ -2020,13 +2035,18 @@ void RetryPendingReads(UbsBigdataSocketState *state, uint64_t umqh, UmqSocket *u
             return;
         }
         /* Other (fatal) error: finalize as failed. */
+        const int mappedErrno = umq::UmqErrnoConverter::Convert(umq::UmqOperation::READV, ret, savedErrno);
+        const char *errDesc = umq::UmqErrnoConverter::GetErrorDescription(umq::UmqOperation::READV, ret);
         if (umq_sock != nullptr && umq_sock->IsRetiring()) {
-            UBS_VLOG_DEBUG("RetryPendingReads umq_post failed during retire, fd: %d, seq: %llu, ret: %d\n", ctx->fd,
-                         static_cast<unsigned long long>(ctx->seq), ret);
+            UBS_VLOG_DEBUG("RetryPendingReads umq_post failed during retire, fd: %d, seq: %llu, ret: %d, "
+                           "errno: %d, state: %p, desc: %s\n",
+                           ctx->fd, static_cast<unsigned long long>(ctx->seq), ret, mappedErrno, state, errDesc);
         } else {
-            UBS_VLOG_ERR("RetryPendingReads umq_post failed, fd: %d, seq: %llu, ret: %d\n", ctx->fd,
-                         static_cast<unsigned long long>(ctx->seq), ret);
+            UBS_VLOG_ERR("RetryPendingReads umq_post failed, fd: %d, seq: %llu, ret: %d, errno: %d, state: %p, "
+                         "desc: %s\n",
+                         ctx->fd, static_cast<unsigned long long>(ctx->seq), ret, mappedErrno, state, errDesc);
         }
+        errno = mappedErrno;
         ctx->next_post = ctx->wr_slots.size();
         FinishPosting(ctx, true);
         /* Do NOT drain remaining pending reads — they may succeed once
