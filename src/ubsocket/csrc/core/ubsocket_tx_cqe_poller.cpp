@@ -75,15 +75,13 @@ int TxCqePoller::Start()
         return -1;
     }
 
-    /* Timer period: 100us for both flag=ON and flag=OFF. flag=ON relies on
-     * the eventfd (NotifyPosted) for immediate wake, but when the poller
-     * is not in DEEP_IDLE (sleeping_=false), NotifyPosted skips the
-     * eventfd_write. The 100us timer ensures TX CQEs are drained promptly
-     * even without the eventfd wake, preventing SQ-full (status:12) under
-     * burst. The 100ms UBS_TX_POLLER_FALLBACK_MS is only used as the
-     * RunUnifiedActiveLoop exit fallback (not as the timer period). */
+    /* Timer period: both flag=ON and flag=OFF start at 100us (FAST) to
+     * prevent SQ-full under burst. Adaptive SLOW switching (to Fallback_MS)
+     * happens when active set becomes empty; MarkActive switches back to
+     * FAST immediately on new post. flag=ON also relies on the eventfd
+     * (NotifyPosted) for us-level wake from DEEP_IDLE. */
     const bool unifiedEnabled = GlobalSetting::UBS_TX_UNIFIED_POLL_ENABLED;
-    const auto timerPeriodNs = 100'000LL; /* 100us */
+    const auto timerPeriodNs = static_cast<int64_t>(GlobalSetting::UBS_TX_POLLER_FAST_PERIOD_US) * 1000LL;
 
     timer_fd_ = timerfd_create(CLOCK_MONOTONIC, TFD_NONBLOCK | TFD_CLOEXEC);
     if (timer_fd_ < 0) {
@@ -97,7 +95,7 @@ int TxCqePoller::Start()
 
     struct itimerspec interval;
     interval.it_value.tv_sec = 0;
-    interval.it_value.tv_nsec = 100'000;
+    interval.it_value.tv_nsec = timerPeriodNs;
     interval.it_interval.tv_sec = 0;
     interval.it_interval.tv_nsec = timerPeriodNs;
     if (timerfd_settime(timer_fd_, 0, &interval, nullptr) < 0) {
@@ -123,6 +121,12 @@ int TxCqePoller::Start()
     stopped_ = false;
     sleeping_.store(false, std::memory_order_relaxed);
     any_inflight_.store(false, std::memory_order_relaxed);
+    /* Both flag=ON and flag=OFF start in FAST. Resetting the snapshot cache
+     * here (instead of Stop) is race-free: the timer is not yet registered
+     * on the runner epoll, so no sweep can be iterating active_cache_. */
+    timer_fast_.store(true, std::memory_order_relaxed);
+    active_dirty_.store(true, std::memory_order_relaxed);
+    active_cache_.clear();
 
     /* Register the timer_fd onto the SHARE_JFR_RX_RUNNER epoll so that TX
      * CQE polling shares the same bthread as RX CQE processing.  This
@@ -201,6 +205,10 @@ void TxCqePoller::Stop()
         std::lock_guard<std::mutex> lk(active_mutex_);
         active_.clear();
     }
+    /* active_cache_ / active_dirty_ are intentionally NOT touched here: the
+     * runner thread may still be mid-sweep iterating active_cache_ (it is
+     * stopped only later in the uninit sequence), so clearing it would race.
+     * Start() resets both before re-registering the timer. */
     /* Join the reaper; it drains the retire list before exiting (see StopReaper). */
     StopReaper();
 
@@ -238,6 +246,8 @@ void TxCqePoller::MarkActive(Socket *sock) noexcept
     SocketPtr ref(sock);
     std::lock_guard<std::mutex> lk(active_mutex_);
     active_.push_back(std::move(ref));
+    active_dirty_.store(true, std::memory_order_release);
+    MaybeSwitchToFast();
 }
 
 size_t TxCqePoller::ActiveCount() const noexcept
@@ -257,11 +267,24 @@ void TxCqePoller::RebuildActive(std::vector<SocketPtr> &survivors, size_t snapsh
     std::lock_guard<std::mutex> lk(active_mutex_);
     /* Producers only append, so active_[0, snapshot_size) is exactly what we
      * snapshotted; everything after it arrived during the sweep and is kept. */
+    const bool droppedAny = survivors.size() < snapshot_size;
     if (active_.size() > snapshot_size) {
         survivors.insert(survivors.end(), std::make_move_iterator(active_.begin() + snapshot_size),
                          std::make_move_iterator(active_.end()));
     }
     active_.swap(survivors);
+    /* Re-sync the snapshot cache when the sweep shrank the active set, or
+     * when a producer appended mid-sweep (active_dirty_ set: the arrival was
+     * merged above but is not in the cache). Without this, dropped sockets
+     * would linger in active_cache_ until the next MarkActive: every tick
+     * would re-walk them, and their stale SocketPtr refs would delay
+     * RetireSocket's SoleRef() close up to the retire deadline. Running
+     * under active_mutex_ makes this a full snapshot, so clearing
+     * active_dirty_ here is race-free against MarkActive's set. */
+    if (droppedAny || active_dirty_.load(std::memory_order_relaxed)) {
+        active_cache_ = active_;
+        active_dirty_.store(false, std::memory_order_release);
+    }
 }
 
 static bool SocketNeedsSweep(const SocketPtr &sock, SocketBase *sockBase) noexcept
@@ -578,14 +601,20 @@ void TxCqePoller::PollAllSockets() noexcept
 
     /* Only the ACTIVE set is visited (see MarkActive): sockets with in-flight
      * TX WRs or bigdata work. Idle links — the vast majority at scale — are
-     * not touched at all, so a round costs O(active), not O(all sockets). */
-    std::vector<SocketPtr> activeSockets;
-    SnapshotActive(activeSockets);
-    const size_t snapshot_size = activeSockets.size();
+     * not touched at all, so a round costs O(active), not O(all sockets).
+     * active_dirty_ optimization: skip mutex+copy when no MarkActive happened
+     * since the last snapshot. Dirty clear is inside active_mutex_ to close
+     * the race with MarkActive's dirty set. */
+    if (active_dirty_.load(std::memory_order_acquire)) {
+        std::lock_guard<std::mutex> lk(active_mutex_);
+        active_cache_ = active_;
+        active_dirty_.store(false, std::memory_order_release);
+    }
+    const size_t snapshot_size = active_cache_.size();
     std::vector<SocketPtr> survivors;
     survivors.reserve(snapshot_size);
 
-    for (const auto &sock : activeSockets) {
+    for (const auto &sock : active_cache_) {
         if (stopped_.load(std::memory_order_relaxed)) {
             break;
         }
@@ -616,6 +645,7 @@ void TxCqePoller::PollAllSockets() noexcept
         RetainOrDrop(sock, sockBase.Get(), survivors);
     }
     RebuildActive(survivors, snapshot_size);
+    MaybeSwitchToSlow();
 }
 
 bool TxCqePoller::TxSweepOnce(bool sweep_orphan, bool quick_poll) noexcept
@@ -628,15 +658,21 @@ bool TxCqePoller::TxSweepOnce(bool sweep_orphan, bool quick_poll) noexcept
         return false; /* another sweeper or the reaper is on the pool; the 100us timer retries */
     }
 
-    /* Only the ACTIVE set is visited (see MarkActive / PollAllSockets). */
-    std::vector<SocketPtr> activeSockets;
-    SnapshotActive(activeSockets);
-    const size_t snapshot_size = activeSockets.size();
+    /* Only the ACTIVE set is visited (see MarkActive / PollAllSockets).
+     * active_dirty_ optimization: skip mutex+copy when no MarkActive happened
+     * since the last snapshot. Dirty clear is inside active_mutex_ to close
+     * the race with MarkActive's dirty set. */
+    if (active_dirty_.load(std::memory_order_acquire)) {
+        std::lock_guard<std::mutex> lk(active_mutex_);
+        active_cache_ = active_;
+        active_dirty_.store(false, std::memory_order_release);
+    }
+    const size_t snapshot_size = active_cache_.size();
     std::vector<SocketPtr> survivors;
     survivors.reserve(snapshot_size);
 
     bool anyProgress = false;
-    for (const auto &sock : activeSockets) {
+    for (const auto &sock : active_cache_) {
         if (stopped_.load(std::memory_order_relaxed)) {
             break;
         }
@@ -707,6 +743,7 @@ bool TxCqePoller::TxSweepOnce(bool sweep_orphan, bool quick_poll) noexcept
     if (!anyProgress) {
         any_inflight_.store(false, std::memory_order_release);
     }
+    MaybeSwitchToSlow();
     return anyProgress;
 }
 
@@ -747,7 +784,8 @@ bool TxCqePoller::SweepOrphanPools() noexcept
          * PollUmqTxInternal produces freed_jettys -> UmqTpWaitQueue::WakeUp,
          * releasing EMLINK-blocked sockets at us-level cadence. */
         umq_io_option_t poll_option = {
-            UMQ_IO_OPTION_FLAG_DIRECTION | UMQ_IO_OPTION_FLAG_TP_HANDLE_IDX, UMQ_IO_TX,
+            UMQ_IO_OPTION_FLAG_DIRECTION | UMQ_IO_OPTION_FLAG_TP_HANDLE_IDX,
+            UMQ_IO_TX,
             0, /* tp_idx=0: round-robin all nodes */
         };
         ops_error_code err = ops_error_code::OK;
@@ -801,6 +839,56 @@ bool TxCqePoller::SweepOrphanPools() noexcept
         } while (poll_cnt > 0 && err == ops_error_code::OK);
     }
     return anyProgress;
+}
+
+void TxCqePoller::MaybeSwitchToSlow() noexcept
+{
+    if (!timer_fast_.load(std::memory_order_acquire) || timer_fd_ < 0) {
+        return;
+    }
+    /* Lock-free pre-filters: only the sweep thread writes active_cache_, so
+     * reading it here without active_mutex_ is safe, and the ACTIVE spin
+     * (up to 64 TxSweepOnce rounds per wake) stays free of lock traffic. */
+    if (active_dirty_.load(std::memory_order_acquire) || !active_cache_.empty()) {
+        return;
+    }
+    const uint32_t fallbackMs = GlobalSetting::UBS_TX_POLLER_FALLBACK_MS;
+    /* fallbackMs==0 would disarm the timerfd (it_value==0) and kill the
+     * fallback cadence entirely — treat it as "adaptive switching off". */
+    if (fallbackMs == 0 || ActiveCount() != 0) {
+        return;
+    }
+    struct itimerspec slow{};
+    slow.it_value.tv_sec = static_cast<long>(fallbackMs / 1000);
+    slow.it_value.tv_nsec = static_cast<long>(fallbackMs % 1000) * 1000L * 1000L;
+    slow.it_interval = slow.it_value;
+    if (timerfd_settime(timer_fd_, 0, &slow, nullptr) != 0) {
+        return; /* keep FAST (and timer_fast_ consistent); the next sweep retries */
+    }
+    timer_fast_.store(false, std::memory_order_release);
+    /* Close the check-then-act race with MarkActive: a post that completed
+     * between the ActiveCount() check and the flag store above observed
+     * timer_fast_==true in MaybeSwitchToFast and skipped the re-arm. Without
+     * this re-check the timer would stay SLOW for that socket's whole active
+     * lifetime (MarkActive early-returns while tx_poller_active_ is set),
+     * degrading CQE reaping to the SLOW cadence. */
+    if (ActiveCount() != 0) {
+        MaybeSwitchToFast();
+    }
+}
+
+void TxCqePoller::MaybeSwitchToFast() noexcept
+{
+    if (timer_fast_.load(std::memory_order_acquire) || timer_fd_ < 0) {
+        return;
+    }
+    struct itimerspec fast{};
+    fast.it_value.tv_nsec = static_cast<long>(GlobalSetting::UBS_TX_POLLER_FAST_PERIOD_US) * 1000L;
+    fast.it_interval.tv_nsec = static_cast<long>(GlobalSetting::UBS_TX_POLLER_FAST_PERIOD_US) * 1000L;
+    if (timerfd_settime(timer_fd_, 0, &fast, nullptr) != 0) {
+        return; /* stay SLOW (timer_fast_ consistent); the next MarkActive retries */
+    }
+    timer_fast_.store(true, std::memory_order_release);
 }
 
 } // namespace ubs
