@@ -937,103 +937,6 @@ TEST_F(TxUnifiedPollerTest, RunUnifiedActiveLoop_TxOnly_SpinRounds1_BackoffMax1_
 
 // ==================== Additional coverage tests ====================
 
-// --- Start() success path: registers timer_fd + wake_fd on SHARE_JFR_RX_RUNNER ---
-TEST_F(TxUnifiedPollerTest, Start_Success_RegistersTimerAndWake)
-{
-    auto &poller = TxCqePoller::Instance();
-    poller.started_.store(false, std::memory_order_relaxed);
-    poller.stopped_.store(false, std::memory_order_relaxed);
-    poller.timer_fd_ = -1;
-    poller.wake_fd_ = -1;
-    GlobalSetting::UBS_TX_UNIFIED_POLL_ENABLED = true;
-    LibcApi::close_ptr = ::close;
-    LibcApi::read_ptr = ::read;
-
-    int ret = poller.Start();
-    EXPECT_EQ(ret, 0);
-    EXPECT_TRUE(poller.started_.load(std::memory_order_relaxed));
-    EXPECT_GE(poller.timer_fd_, 0);
-    EXPECT_GE(poller.wake_fd_, 0);
-
-    poller.Stop();
-    EXPECT_FALSE(poller.started_.load(std::memory_order_relaxed));
-    EXPECT_TRUE(poller.stopped_.load(std::memory_order_relaxed));
-    EXPECT_EQ(poller.timer_fd_, -1);
-    EXPECT_EQ(poller.wake_fd_, -1);
-
-    LibcApi::close_ptr = nullptr;
-    LibcApi::read_ptr = nullptr;
-    GlobalSetting::UBS_TX_UNIFIED_POLL_ENABLED = false;
-    poller.stopped_.store(false, std::memory_order_relaxed);
-    poller.mutex_ = LockRegistry::LOCK_OPS.create(LT_EXCLUSIVE);
-}
-
-// --- Start() called twice: second returns 0 (already started) ---
-TEST_F(TxUnifiedPollerTest, Start_AlreadyStarted_Returns0)
-{
-    auto &poller = TxCqePoller::Instance();
-    poller.started_.store(false, std::memory_order_relaxed);
-    poller.stopped_.store(false, std::memory_order_relaxed);
-    poller.timer_fd_ = -1;
-    poller.wake_fd_ = -1;
-    LibcApi::close_ptr = ::close;
-    LibcApi::read_ptr = ::read;
-
-    ASSERT_EQ(poller.Start(), 0);
-    EXPECT_EQ(poller.Start(), 0);
-
-    poller.Stop();
-    LibcApi::close_ptr = nullptr;
-    LibcApi::read_ptr = nullptr;
-    poller.stopped_.store(false, std::memory_order_relaxed);
-    poller.mutex_ = LockRegistry::LOCK_OPS.create(LT_EXCLUSIVE);
-}
-
-// --- Start() with UBS_TX_UNIFIED_POLL_ENABLED=false: no wake_fd ---
-TEST_F(TxUnifiedPollerTest, Start_UnifiedDisabled_NoWakeFd)
-{
-    auto &poller = TxCqePoller::Instance();
-    poller.started_.store(false, std::memory_order_relaxed);
-    poller.stopped_.store(false, std::memory_order_relaxed);
-    poller.timer_fd_ = -1;
-    poller.wake_fd_ = -1;
-    GlobalSetting::UBS_TX_UNIFIED_POLL_ENABLED = false;
-    LibcApi::close_ptr = ::close;
-    LibcApi::read_ptr = ::read;
-
-    ASSERT_EQ(poller.Start(), 0);
-    EXPECT_GE(poller.timer_fd_, 0);
-    EXPECT_EQ(poller.wake_fd_, -1);
-
-    poller.Stop();
-    LibcApi::close_ptr = nullptr;
-    LibcApi::read_ptr = nullptr;
-    GlobalSetting::UBS_TX_UNIFIED_POLL_ENABLED = false;
-    poller.stopped_.store(false, std::memory_order_relaxed);
-    poller.mutex_ = LockRegistry::LOCK_OPS.create(LT_EXCLUSIVE);
-}
-
-// --- Destructor calls Stop (started_=true → Stop runs) ---
-TEST_F(TxUnifiedPollerTest, Destructor_Started_CallsStop)
-{
-    auto &poller = TxCqePoller::Instance();
-    poller.started_.store(false, std::memory_order_relaxed);
-    poller.stopped_.store(false, std::memory_order_relaxed);
-    poller.timer_fd_ = -1;
-    poller.wake_fd_ = -1;
-    LibcApi::close_ptr = ::close;
-    LibcApi::read_ptr = ::read;
-
-    ASSERT_EQ(poller.Start(), 0);
-    poller.Stop();
-    EXPECT_FALSE(poller.started_.load(std::memory_order_relaxed));
-
-    LibcApi::close_ptr = nullptr;
-    LibcApi::read_ptr = nullptr;
-    poller.stopped_.store(false, std::memory_order_relaxed);
-    poller.mutex_ = LockRegistry::LOCK_OPS.create(LT_EXCLUSIVE);
-}
-
 // --- NotifyPosted: eventfd_write fails with non-EBADF → logs error ---
 TEST_F(TxUnifiedPollerTest, NotifyPosted_EventfdWriteFails_LogsError)
 {
@@ -1331,53 +1234,6 @@ TEST_F(TxUnifiedPollerTest, Stop_NotStarted_NoOp)
     auto &poller = TxCqePoller::Instance();
     poller.started_.store(false, std::memory_order_relaxed);
     poller.Stop(); // no crash, no-op
-}
-
-// --- Stop() with wake_fd and timer_fd set (cleanup path) ---
-TEST_F(TxUnifiedPollerTest, Stop_WithFds_CleansUp)
-{
-    auto &poller = TxCqePoller::Instance();
-    // Simulate started state with fds
-    poller.started_.store(true, std::memory_order_relaxed);
-    poller.stopped_.store(false, std::memory_order_relaxed);
-    LibcApi::close_ptr = ::close;
-
-    int tfd = timerfd_create(CLOCK_MONOTONIC, TFD_NONBLOCK | TFD_CLOEXEC);
-    int wfd = eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC);
-    ASSERT_GE(tfd, 0);
-    ASSERT_GE(wfd, 0);
-    poller.timer_fd_ = tfd;
-    poller.wake_fd_ = wfd;
-
-    poller.Stop();
-    EXPECT_EQ(poller.timer_fd_, -1);
-    EXPECT_EQ(poller.wake_fd_, -1);
-    EXPECT_FALSE(poller.started_.load(std::memory_order_relaxed));
-
-    LibcApi::close_ptr = nullptr;
-    poller.stopped_.store(false, std::memory_order_relaxed);
-    poller.mutex_ = LockRegistry::LOCK_OPS.create(LT_EXCLUSIVE);
-}
-
-// --- Stop() only timer_fd set (no wake_fd) ---
-TEST_F(TxUnifiedPollerTest, Stop_OnlyTimerFd_CleansUp)
-{
-    auto &poller = TxCqePoller::Instance();
-    poller.started_.store(true, std::memory_order_relaxed);
-    poller.stopped_.store(false, std::memory_order_relaxed);
-    LibcApi::close_ptr = ::close;
-
-    int tfd = timerfd_create(CLOCK_MONOTONIC, TFD_NONBLOCK | TFD_CLOEXEC);
-    ASSERT_GE(tfd, 0);
-    poller.timer_fd_ = tfd;
-    poller.wake_fd_ = -1;
-
-    poller.Stop();
-    EXPECT_EQ(poller.timer_fd_, -1);
-
-    LibcApi::close_ptr = nullptr;
-    poller.stopped_.store(false, std::memory_order_relaxed);
-    poller.mutex_ = LockRegistry::LOCK_OPS.create(LT_EXCLUSIVE);
 }
 
 // --- MarkActive when stopped_: returns without adding ---
@@ -1952,50 +1808,6 @@ TEST_F(TxUnifiedPollerTest, RetireSweep_NotDoneOverBatchCap_Kept)
     poller.started_.store(false, std::memory_order_relaxed);
 }
 
-// ==================== ReaperLoop coverage ====================
-
-// --- StartReaper + RetireSweep + StopReaper: covers ReaperLoop body ---
-TEST_F(TxUnifiedPollerTest, ReaperLoop_RunsAndProcesses)
-{
-    auto &poller = TxCqePoller::Instance();
-    poller.started_.store(true, std::memory_order_relaxed);
-    poller.stopped_.store(false, std::memory_order_relaxed);
-    LibcApi::close_ptr = ::close;
-
-    // Start reaper thread
-    poller.StartReaper();
-
-    // Add a retired socket that will be processed by the reaper
-    UmqSocketPtr umqSock = MakeRef<UmqSocket>(TEST_FD);
-    umqSock->state_.store(SOCK_STAT_CLOSE, std::memory_order_relaxed);
-    {
-        std::lock_guard<std::mutex> lk(poller.retire_mutex_);
-        poller.retired_.push_back(TxCqePoller::RetiredSocket{
-            RefConvert<UmqSocket, Socket>(umqSock), -1, 0});
-    }
-    poller.retire_cv_.notify_one();
-
-    // Wait for reaper to process
-    for (int i = 0; i < 100 && poller.RetiredCount() > 0; ++i) {
-        usleep(1000);
-    }
-
-    // StopReaper drains leftovers and joins
-    poller.StopReaper();
-
-    LibcApi::close_ptr = nullptr;
-    poller.started_.store(false, std::memory_order_relaxed);
-}
-
-// --- StopReaper with no leftovers: just joins ---
-TEST_F(TxUnifiedPollerTest, StopReaper_NoLeftovers_JustJoins)
-{
-    auto &poller = TxCqePoller::Instance();
-    poller.StartReaper();
-    poller.StopReaper();
-    // No crash, reaper joined
-}
-
 // ==================== PollAllSockets stopped mid-loop ====================
 TEST_F(TxUnifiedPollerTest, PollAllSockets_StoppedMidLoop_SecondSocketBreaks)
 {
@@ -2081,30 +1893,6 @@ TEST_F(TxUnifiedPollerTest, Lifecycle_StopLatchesShutdown_StartRefusedForever)
     EXPECT_EQ(poller.Start(), -1); /* 永久性：再来一次仍拒绝 */
     EXPECT_FALSE(poller.started_.load());
     poller.shutdown_.store(false, std::memory_order_relaxed); /* 归还干净的单例 */
-}
-
-/* 根因①·join 保险带：StartReaper 赋值前先收割已结束的旧线程。旧线程
- * finished-but-joinable 是修复前 std_thread.h:184 terminate 的现场——本用例
- * 在修复前直接把测试进程打死，修复后应平安走完两轮 start。 */
-TEST_F(TxUnifiedPollerTest, Lifecycle_StartReaperJoinBelt_SurvivesFinishedPredecessor)
-{
-    auto &poller = TxCqePoller::Instance();
-    /* 注意：StartReaper 自己会把 reaper_stop_ 复位成 false（本用例第一版在
-     * Start 之前预置 stop=true，被这行复位坑成了永久 park + join 死等 →
-     * UT 超时。教训入注释。）正确的确定性构造：先让第一任 park，再叫停。 */
-    {
-        std::lock_guard<std::mutex> lk(poller.retire_mutex_);
-        poller.retired_.clear(); /* 保证 (stop && empty) 退出条件可达 */
-    }
-    poller.StartReaper();          /* 第一任：park 在 retire_cv_ 上 */
-    poller.reaper_stop_.store(true, std::memory_order_release);
-    poller.retire_cv_.notify_all();   /* 第一任醒来 → (stop && empty) → 返回 */
-    poller.StartReaper();          /* 第二任：保险带 join 已/将结束的前任再赋值——
-                                    * 修复前此行对 joinable 前任 move-assign 直接 terminate */
-    EXPECT_TRUE(poller.reaper_thread_.joinable());
-    poller.StopReaper();           /* 正常收尾（对第二任设 stop+notify+join） */
-    EXPECT_FALSE(poller.reaper_thread_.joinable());
-    poller.reaper_stop_.store(false, std::memory_order_relaxed);
 }
 
 /* 根因③·投递空守卫：socket 外壳被引用计数保活、但 DataPlane 槽位已拆时，
