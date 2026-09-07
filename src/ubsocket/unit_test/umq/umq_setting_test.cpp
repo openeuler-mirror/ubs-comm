@@ -29,7 +29,6 @@ constexpr const char *ENV_TINY_POOL_ENABLE = "UBSOCKET_UMQ_TINY_POOL_ENABLE";
 constexpr const char *ENV_TINY_POOL_BLOCK_SIZE = "UBSOCKET_UMQ_TINY_POOL_BLOCK_SIZE";
 constexpr const char *ENV_TINY_POOL_BLOCK_COUNT = "UBSOCKET_UMQ_TINY_POOL_BLOCK_COUNT";
 constexpr const char *ENV_TLS_TINY_POOL_DEPTH = "UBSOCKET_UMQ_TLS_TINY_POOL_DEPTH";
-constexpr const char *ENV_TLS_EXPAND_TINY_POOL_DEPTH = "UBSOCKET_UMQ_TLS_EXPAND_TINY_POOL_DEPTH";
 constexpr const char *ENV_SCHEDULE_POLICY = "UBSOCKET_SCHEDULE_POLICY";
 constexpr const char *ENV_UB_TRANS_MODE = "UBSOCKET_UB_TRANS_MODE";
 constexpr const char *ENV_FLOW_CONTROL_ENABLED = "UBSOCKET_FLOW_CONTROL_ENABLE";
@@ -53,7 +52,6 @@ constexpr const char *ALL_ENV_NAMES[] = {ENV_INITIAL_CREDIT,
                                          ENV_TINY_POOL_BLOCK_SIZE,
                                          ENV_TINY_POOL_BLOCK_COUNT,
                                          ENV_TLS_TINY_POOL_DEPTH,
-                                         ENV_TLS_EXPAND_TINY_POOL_DEPTH,
                                          ENV_SCHEDULE_POLICY,
                                          ENV_UB_TRANS_MODE,
                                          ENV_FLOW_CONTROL_ENABLED,
