@@ -79,6 +79,9 @@ Result UmqBackend::Init() noexcept
     umq_config.buf_pool_cfg.tiny_pool_block_count = UmqSetting::UMQ_TINY_POOL_BLOCK_COUNT;
     umq_config.buf_pool_cfg.tls_tiny_pool_depth = UmqSetting::UMQ_TLS_TINY_POOL_DEPTH;
     umq_config.buf_pool_cfg.shrink_decay_ms = UmqSetting::UMQ_SHRINK_DECAY_MS;
+    /* 逃逸 malloc 的内存未注册 UB 设备,发送会 EFAULT(READ_ABORT),故默认关闭:
+     * 池耗尽时直接返回 ENOMEM,在分配点尽早暴露问题 */
+    umq_config.buf_pool_cfg.disable_malloc_escape = true;
     /* io_lock_free MUST stay false: umq brackets every poll with
      * umq_inc_ref/umq_dec_ref on the queue and gates umq_destroy on
      * ref_cnt==1 (EBUSY otherwise, we retry). With lock_free=true those
