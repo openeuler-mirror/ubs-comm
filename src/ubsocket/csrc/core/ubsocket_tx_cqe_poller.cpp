@@ -899,6 +899,9 @@ bool TxCqePoller::SweepOrphanPools() noexcept
 
 void TxCqePoller::MaybeSwitchToSlow() noexcept
 {
+    if (!GlobalSetting::UBS_TX_POLLER_SLOW_SWITCH_ENABLED) {
+ 	    return;
+ 	}
     if (!timer_fast_.load(std::memory_order_acquire) || timer_fd_ < 0) {
         return;
     }

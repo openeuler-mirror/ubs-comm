@@ -1084,6 +1084,7 @@ TEST_F(TxUnifiedPollerTest, PollAllSockets_EmptyActiveSet_FlagOn_SwitchesToSlow)
     auto &poller = TxCqePoller::Instance();
     poller.stopped_.store(false, std::memory_order_relaxed);
     GlobalSetting::UBS_TX_UNIFIED_POLL_ENABLED = true;
+    GlobalSetting::UBS_TX_POLLER_SLOW_SWITCH_ENABLED = true;
     GlobalSetting::UBS_TX_POLLER_FALLBACK_MS = 100;
     LibcApi::read_ptr = ::read;
 
@@ -1110,6 +1111,7 @@ TEST_F(TxUnifiedPollerTest, PollAllSockets_EmptyActiveSet_FlagOn_SwitchesToSlow)
     poller.timer_fd_ = -1;
     poller.timer_fast_ = true;
     GlobalSetting::UBS_TX_UNIFIED_POLL_ENABLED = false;
+    GlobalSetting::UBS_TX_POLLER_SLOW_SWITCH_ENABLED = false;
     GlobalMockObject::verify();
 }
 
@@ -1119,6 +1121,7 @@ TEST_F(TxUnifiedPollerTest, PollAllSockets_EmptyActiveSet_SwitchesTimerToSlow)
     auto &poller = TxCqePoller::Instance();
     poller.stopped_.store(false, std::memory_order_relaxed);
     GlobalSetting::UBS_TX_UNIFIED_POLL_ENABLED = false;
+    GlobalSetting::UBS_TX_POLLER_SLOW_SWITCH_ENABLED = true;
     GlobalSetting::UBS_TX_POLLER_FALLBACK_MS = 100;
     LibcApi::read_ptr = ::read;
 
@@ -1144,6 +1147,7 @@ TEST_F(TxUnifiedPollerTest, PollAllSockets_EmptyActiveSet_SwitchesTimerToSlow)
     close(tfd);
     poller.timer_fd_ = -1;
     poller.timer_fast_ = true;
+    GlobalSetting::UBS_TX_POLLER_SLOW_SWITCH_ENABLED = false;
     GlobalMockObject::verify();
 }
 
@@ -1192,6 +1196,7 @@ TEST_F(TxUnifiedPollerTest, PollAllSockets_EmptyActiveSet_FallbackMsAbove1000_No
     auto &poller = TxCqePoller::Instance();
     poller.stopped_.store(false, std::memory_order_relaxed);
     GlobalSetting::UBS_TX_UNIFIED_POLL_ENABLED = false;
+    GlobalSetting::UBS_TX_POLLER_SLOW_SWITCH_ENABLED = true;
     GlobalSetting::UBS_TX_POLLER_FALLBACK_MS = 1500;
     LibcApi::read_ptr = ::read;
 
@@ -1218,6 +1223,7 @@ TEST_F(TxUnifiedPollerTest, PollAllSockets_EmptyActiveSet_FallbackMsAbove1000_No
     poller.timer_fd_ = -1;
     poller.timer_fast_ = true;
     GlobalSetting::UBS_TX_POLLER_FALLBACK_MS = 100;
+    GlobalSetting::UBS_TX_POLLER_SLOW_SWITCH_ENABLED = false;
     GlobalMockObject::verify();
 }
 
