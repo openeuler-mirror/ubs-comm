@@ -137,6 +137,28 @@ TEST_F(WakeupEventTest, Destructor_CallsCleanUp)
     // No crash
 }
 
+/* issue #50: CleanUp must drop this listener's entry from the poll's wakeup table */
+TEST_F(WakeupEventTest, CleanUp_RemovesWakeupFromPoll)
+{
+    ArraySet<EventPoll>::GetInstance().Init();
+    int efd = epoll_create1(EPOLL_CLOEXEC);
+    ASSERT_GE(efd, 0);
+    auto *aep = new AsyncEventPoll(efd);
+    EventPollPtr aepRef(aep);
+    ArraySet<EventPoll>::GetInstance().OverrideItem(efd, aep);
+    ev_ = std::make_unique<UbsocketWakeupEvent>();
+    ASSERT_EQ(ev_->Initialize(efd), 0);
+    aep->SetWakeupCallback(ev_->GetReadyEvent(),
+                           [](struct epoll_event *, int, std::unordered_map<int, EpollEvent *> &) { return 0; });
+    EXPECT_EQ(aep->WakeupCallbackCount(), static_cast<size_t>(1));
+    ev_->CleanUp();
+    EXPECT_EQ(aep->WakeupCallbackCount(), static_cast<size_t>(0));
+    ev_->CleanUp(); /* idempotent */
+    ev_.reset();
+    ArraySet<EventPoll>::GetInstance().ReleaseAll();
+    close(efd);
+}
+
 TEST_F(WakeupEventTest, WakeUpReadyEventFd_NotInitialized_Warns)
 {
     ev_ = std::make_unique<UbsocketWakeupEvent>();

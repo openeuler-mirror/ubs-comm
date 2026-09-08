@@ -20,6 +20,23 @@
 namespace ock {
 namespace ubs {
 
+Acceptor::AsyncAcceptInfo::~AsyncAcceptInfo()
+{
+    if (lock != nullptr) {
+        {
+            Locker sLock(lock);
+            while (!ready_queue.empty()) {
+                /* accepted (and handshaken) but never handed to brpc: close, or the fd leaks */
+                (void)LibcApi::close(std::get<0>(ready_queue.front()));
+                ready_queue.pop();
+            }
+            asyncTaskNum.store(0);
+        }
+        LockRegistry::LOCK_OPS.destroy(lock);
+        lock = nullptr;
+    }
+}
+
 int Acceptor::Accept(const SocketPtr &sock, struct sockaddr *address, socklen_t *address_len)
 {
     // 根据全局配置分发到 同步 / 异步 逻辑
@@ -112,7 +129,9 @@ int Acceptor::AcceptAsync(const SocketPtr &sock, struct sockaddr *address, sockl
         UBS_VLOG_DEBUG("async accept execute. fd:%d", fd);
         asyncCtx->asyncTaskNum.fetch_add(1U);
         bool exec_ret =
-            ExecutorService::GetExecutorService()->Execute([this, asyncCtx, fd, addr_tmp, len_tmp, peerIp, peerPort]() {
+            /* sock (a Ref) keeps the listening Socket — and with it this Acceptor and asyncCtx — alive
+             * until the task finishes; raw captures let the acceptor die under a running task (issue #50). */
+            ExecutorService::GetExecutorService()->Execute([this, asyncCtx, sock, fd, addr_tmp, len_tmp, peerIp, peerPort]() {
             UBS_VLOG_DEBUG("async accept start. fd:%d\n", fd);
             if (!ProcessUBConnection(fd, peerIp)) {
                 /* fd 已关闭：不入 ready 队列（否则上层会拿到一个已关闭/可能被复用的 fd 号）。
@@ -394,58 +413,46 @@ Result Acceptor::DoAccept(int new_fd, const std::string &peerIp)
 // ======================== 异步 Accept 唤醒初始化 ========================
 void Acceptor::InitWakeupEvent()
 {
-    /* 进程级一次，与原 static once_flag 语义一致（多监听端口仅首个完成初始化的
-     * 既有限制不在本补丁范围）。bthread 上禁用 std::call_once，原因见
-     * ubsocket_leaky_singleton.h::Instance 的注释。 */
-    static pthread_mutex_t initMtx = PTHREAD_MUTEX_INITIALIZER;
-    static std::atomic<bool> initDone{false};
-    if (initDone.load(std::memory_order_acquire)) {
+    /* Per listening socket. This used to be a process-wide once that initialised the caller's own
+     * wakeup_event, so only the first listener ever got an eventfd and every later port's completed
+     * handshakes waited in ready_queue for the next SYN (issue #50). Retried at the next Accept()
+     * on failure. bthread 上禁用 std::call_once，原因见 ubsocket_leaky_singleton.h::Instance 的注释。 */
+    AsyncAcceptInfo *asyncCtx = async_accept_.get();
+    if (asyncCtx == nullptr || asyncCtx->wakeup_ready.load(std::memory_order_acquire)) {
         return;
     }
-    (void)pthread_mutex_lock(&initMtx);
-    if (initDone.load(std::memory_order_relaxed)) {
-        (void)pthread_mutex_unlock(&initMtx);
+    Locker sLock(asyncCtx->lock);
+    if (asyncCtx->wakeup_ready.load(std::memory_order_relaxed)) {
         return;
     }
-    [this]() {
-        AsyncAcceptInfo *asyncCtx = EnsureAsyncAcceptCtx();
-        if (asyncCtx == nullptr) {
-            UBS_VLOG_ERR("async accept: failed to create async accept context, fd=%d\n", raw_fd_);
-            return;
-        }
-        // 1. 启动 ExecutorService 线程池
-        // 线程池已前移到ubsocket.cpp 初始化阶段
-
-        // 2. 初始化 wakeup_event_：获取 epoll_fd，注册 eventfd 进 epoll
-        EpollMapper *mapper = GetSocketEpollMapper(raw_fd_);
-        if (mapper == nullptr) {
-            UBS_VLOG_ERR("async accept: mapper==nullptr, fd=%d\n", raw_fd_);
-            return;
-        }
-        int epoll_fd = mapper->QueryFirst();
-        if (epoll_fd < 0) {
-            UBS_VLOG_ERR("async accept: epoll_fd<0, fd=%d\n", raw_fd_);
-            return;
-        }
-
-        asyncCtx->wakeup_event.Initialize(epoll_fd);
-        asyncCtx->wakeup_event.SetListenFd(raw_fd_);
-        UBS_VLOG_DEBUG("async accept: wakeup_event init, epoll_fd=%d, listen_fd=%d\n", epoll_fd, raw_fd_);
-
-        EventPollPtr aepRef = ArraySet<EventPoll>::GetInstance().GetItem(epoll_fd);
-        auto *aep = (AsyncEventPoll *)aepRef.Get();
-        if (aep != nullptr) {
-            aep->SetWakeupCallback(asyncCtx->wakeup_event.GetReadyEvent(),
-                                   [asyncCtx](struct epoll_event *ev, int me, std::unordered_map<int, EpollEvent *> &sd) {
-                                       return asyncCtx->wakeup_event.ProcessReadyEvents(ev, me, sd);
-                                   });
-            UBS_VLOG_DEBUG("async accept: SetWakeupCallback() called for epoll_fd: %d\n", epoll_fd);
-        } else {
-            UBS_VLOG_ERR("async accept: failed to get AsyncEventPoll for epoll_fd: %d\n", epoll_fd);
-        }
-    }();
-    initDone.store(true, std::memory_order_release);
-    (void)pthread_mutex_unlock(&initMtx);
+    // 线程池已前移到ubsocket.cpp 初始化阶段；这里只做 wakeup_event：获取 epoll_fd，注册 eventfd 进 epoll
+    EpollMapper *mapper = GetSocketEpollMapper(raw_fd_);
+    if (mapper == nullptr) {
+        UBS_VLOG_ERR("async accept: mapper==nullptr, fd=%d\n", raw_fd_);
+        return;
+    }
+    int epoll_fd = mapper->QueryFirst();
+    if (epoll_fd < 0) {
+        UBS_VLOG_ERR("async accept: epoll_fd<0, fd=%d\n", raw_fd_);
+        return;
+    }
+    if (asyncCtx->wakeup_event.Initialize(epoll_fd) != 0) {
+        UBS_VLOG_ERR("async accept: wakeup_event init failed, epoll_fd=%d, listen_fd=%d\n", epoll_fd, raw_fd_);
+        return;
+    }
+    asyncCtx->wakeup_event.SetListenFd(raw_fd_);
+    EventPollPtr aepRef = ArraySet<EventPoll>::GetInstance().GetItem(epoll_fd);
+    auto *aep = (AsyncEventPoll *)aepRef.Get();
+    if (aep == nullptr) {
+        UBS_VLOG_ERR("async accept: failed to get AsyncEventPoll for epoll_fd: %d\n", epoll_fd);
+        return; /* Initialize() is idempotent; registration is retried next time */
+    }
+    aep->SetWakeupCallback(asyncCtx->wakeup_event.GetReadyEvent(),
+                           [asyncCtx](struct epoll_event *ev, int me, std::unordered_map<int, EpollEvent *> &sd) {
+                               return asyncCtx->wakeup_event.ProcessReadyEvents(ev, me, sd);
+                           });
+    asyncCtx->wakeup_ready.store(true, std::memory_order_release);
+    UBS_VLOG_DEBUG("async accept: wakeup registered, epoll_fd=%d, listen_fd=%d\n", epoll_fd, raw_fd_);
 }
 
 int Acceptor::Listen(int backlog)

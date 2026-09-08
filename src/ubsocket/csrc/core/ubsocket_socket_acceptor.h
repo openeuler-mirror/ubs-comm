@@ -147,23 +147,14 @@ private:
         {
             lock = LockRegistry::LOCK_OPS.create(LT_EXCLUSIVE);
         }
-        ~AsyncAcceptInfo()
-        {
-            if (lock != nullptr) {
-                {
-                    Locker sLock(lock);
-                    while (!ready_queue.empty()) {
-                        ready_queue.pop();
-                    }
-                    asyncTaskNum.store(0);
-                }
-                LockRegistry::LOCK_OPS.destroy(lock);
-                lock = nullptr;
-            }
-        }
+        ~AsyncAcceptInfo(); /* closes fds still queued (never delivered to brpc); in .cpp for LibcApi */
         std::queue<std::tuple<int, struct sockaddr, socklen_t>> ready_queue;
         std::atomic<int32_t> asyncTaskNum{0U};
         u_mutex_t *lock = nullptr;
+        /* This listener's eventfd is registered with its epoll. Was a process-wide once in
+         * InitWakeupEvent: only the first listening socket ever got a wakeup, so on every other
+         * port completed handshakes sat in ready_queue until the next SYN (issue #50). */
+        std::atomic<bool> wakeup_ready{false};
         // 唤醒机制：异步Accept任务完成后，通过 WakeUpReadyEventFd() 写 eventfd 唤醒 epoll_wait
         UbsocketWakeupEvent wakeup_event;
     };
