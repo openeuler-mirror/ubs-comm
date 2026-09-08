@@ -92,6 +92,39 @@ protected:
         poller.active_dirty_.store(true, std::memory_order_relaxed);
         poller.active_cache_.clear();
         poller.timer_fast_ = true;
+        ClearRetired();
+        /* reaper 仍在跑（用例没走到自己的 StopReaper）也在此收割：retired_ 已清空，
+         * (stop && empty) 可达，join 有界。正常收尾过的用例 joinable()==false，零开销。 */
+        poller.reaper_stop_.store(true, std::memory_order_release);
+        poller.retire_cv_.notify_all();
+        if (poller.reaper_thread_.joinable()) {
+            poller.reaper_thread_.join();
+        }
+        poller.reaper_stop_.store(false, std::memory_order_relaxed);
+    }
+
+    /* 单独清理 retired_：把残留条目整体 swap 出来销毁（~UmqSocket + close fd），
+     * 队列瞬时清空。Stop()/StopReaper() 前调用：ReaperLoop 的退出条件是
+     * (reaper_stop_ && retired_.empty())，残留条目会让 reaper 500us/轮空转
+     * 清不空、后续 join 死等。清理后 usleep 1ms 宽限（≥ 2 × 500us reaper
+     * 轮次节拍）：让可能在飞的 RetireSweep（batch 已 swap 出、暂不在
+     * retired_ 里）跑完本轮、keep 回插落定，再进入随后的 Stop/StopReaper，
+     * 避免清空后立刻 join 撞上轮中途状态。 */
+    void ClearRetired()
+    {
+        auto &poller = TxCqePoller::Instance();
+        std::vector<TxCqePoller::RetiredSocket> leftovers;
+        {
+            std::lock_guard<std::mutex> lk(poller.retire_mutex_);
+            leftovers.swap(poller.retired_);
+        }
+        for (auto &entry : leftovers) {
+            entry.sock = nullptr; /* ~UmqSocket：UT 路径无 bind，直接析构 */
+            if (entry.fd >= 0) {
+                ::close(entry.fd); /* 用 ::close：此时 LibcApi::close_ptr 可能为 null */
+            }
+        }
+        usleep(1000);
     }
 
     /* Register the socket the way production does (AddSocket keeps the O(1)
@@ -602,6 +635,7 @@ TEST_F(TxUnifiedPollerTest, Stop_CalledMultipleTimes_NoCrash)
     poller.timer_fd_ = -1;
     poller.wake_fd_ = -1;
 
+    ClearRetired();
     poller.Stop(); // first call: flips started_ true->false, sets stopped_=true
     EXPECT_TRUE(poller.stopped_.load(std::memory_order_relaxed));
     EXPECT_FALSE(poller.started_.load(std::memory_order_relaxed));
@@ -969,7 +1003,7 @@ TEST_F(TxUnifiedPollerTest, Start_UnifiedEnabled_TimerFastInitTrue)
 
     ASSERT_EQ(poller.Start(), 0);
     EXPECT_TRUE(poller.timer_fast_); /* starts in FAST; SLOW switch disabled */
-
+    ClearRetired();
     poller.Stop();
     LibcApi::close_ptr = nullptr;
     LibcApi::read_ptr = nullptr;
@@ -997,6 +1031,7 @@ TEST_F(TxUnifiedPollerTest, Start_UnifiedDisabled_TimerFastInitTrue)
     ASSERT_EQ(poller.Start(), 0);
     EXPECT_TRUE(poller.timer_fast_); /* starts in FAST; SLOW switch disabled */
 
+    ClearRetired();
     poller.Stop();
     LibcApi::close_ptr = nullptr;
     LibcApi::read_ptr = nullptr;
@@ -1601,6 +1636,7 @@ TEST_F(TxUnifiedPollerTest, Stop_NotStarted_NoOp)
 {
     auto &poller = TxCqePoller::Instance();
     poller.started_.store(false, std::memory_order_relaxed);
+    ClearRetired();
     poller.Stop(); // no crash, no-op
 }
 
@@ -1670,7 +1706,7 @@ TEST_F(TxUnifiedPollerTest, StopReaper_WithLeftovers_ReleasesInline)
         UmqSocketPtr umqSock = MakeRef<UmqSocket>(TEST_FD);
         poller.retired_.push_back(TxCqePoller::RetiredSocket{RefConvert<UmqSocket, Socket>(umqSock), pfd[0], 0});
     }
-
+    ClearRetired();
     // StopReaper should release the leftover (fd closed)
     poller.StopReaper();
     EXPECT_EQ(fcntl(pfd[0], F_GETFD), -1);
@@ -2249,6 +2285,7 @@ TEST_F(TxUnifiedPollerTest, Lifecycle_StopLatchesShutdown_StartRefusedForever)
 {
     auto &poller = TxCqePoller::Instance();
     ASSERT_FALSE(poller.shutdown_.load());
+    ClearRetired();
     poller.Stop(); /* started_==false: CAS 失败早退——但闩必须已落下 */
     EXPECT_TRUE(poller.shutdown_.load());
     EXPECT_EQ(poller.Start(), -1);
