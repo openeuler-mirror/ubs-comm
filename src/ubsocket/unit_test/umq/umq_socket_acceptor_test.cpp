@@ -80,15 +80,22 @@ static size_t g_recv32SeqIdx = 0;
 static bool g_recv32FirstReadDone = false;
 
 static ssize_t g_sendRet = 0; // 0 => 自动成功（返回 size）；<0 => 失败
+/* 控制面 I/O 顺序记录：R = RecvSocketData, S = SendSocketData, L = SendLengthPrefixed, B = BindPeerAndFinalize。
+ * 并行 bind 用例靠它证明"应答先于 bind"与"先发后收"。 */
+static std::string g_ioOrder;
+static NegotiateRspExt g_sentRspExt;      /* 最近一次发出的扩展应答（按长度识别） */
+static bool g_sentRspExtValid = false;
 static ock::ubs::Result g_sendLenPrefRet = UBS_OK;
 static ock::ubs::Result g_recvLenPrefRet = UBS_OK;
 
 static NegotiateReq g_negoReq;
+static uint64_t g_negoReqExtBindSize = 0; /* >0 ⇒ 按新客户端喂包：NegotiateReqExt 尾部带 bind_info */
 static CpMsg g_remoteCpMsg;
 static OtherRouteMessage g_otherRouteMsg;
 
 static ssize_t FakeRecvSocketData(int, const void *buf, size_t size, uint32_t)
 {
+    g_ioOrder += 'R';
     if (g_recvRet != 0) {
         errno = ECONNRESET;
         return g_recvRet;
@@ -115,11 +122,18 @@ static ssize_t FakeRecvSocketData(int, const void *buf, size_t size, uint32_t)
 
 static ssize_t FakeSendSocketData(int, const void *, size_t size, uint32_t)
 {
+    g_ioOrder += 'S';
     return g_sendRet != 0 ? g_sendRet : static_cast<ssize_t>(size);
 }
 
-static ock::ubs::Result FakeSendLengthPrefixed(int, const void *, uint32_t, uint32_t)
+static ock::ubs::Result FakeSendLengthPrefixed(int, const void *body, uint32_t obj_size, uint32_t)
 {
+    g_ioOrder += 'L';
+    if (obj_size >= offsetof(NegotiateRspExt, bind_info) && obj_size <= sizeof(NegotiateRspExt)) {
+        memset(&g_sentRspExt, 0, sizeof(g_sentRspExt));
+        memcpy(&g_sentRspExt, body, obj_size);
+        g_sentRspExtValid = true;
+    }
     return g_sendLenPrefRet;
 }
 
@@ -137,6 +151,10 @@ static ock::ubs::Result FakeRecvLengthPrefixed(int, void *body, uint32_t obj_siz
         auto *ext = static_cast<NegotiateReqExt *>(body);
         memset(ext, 0, sizeof(*ext));
         ext->req = g_negoReq;
+        if (g_negoReqExtBindSize > 0) { /* 方案B/并行 bind 用例：新客户端，尾部带 bind_info */
+            ext->bind_info_size = g_negoReqExtBindSize;
+            memset(ext->bind_info, 0xAB, g_negoReqExtBindSize);
+        }
     } else if (obj_size == sizeof(CpMsg)) {
         *static_cast<CpMsg *>(body) = g_remoteCpMsg;
     } else if (obj_size == sizeof(OtherRouteMessage)) {
@@ -153,6 +171,9 @@ static void InstallSocketDataFakes()
     MOCKER(&SocketConnHelper::SendSocketData).stubs().will(invoke(&FakeSendSocketData));
     MOCKER(&SocketConnHelper::RecvLengthPrefixed).stubs().will(invoke(&FakeRecvLengthPrefixed));
     MOCKER(&SocketConnHelper::SendLengthPrefixed).stubs().will(invoke(&FakeSendLengthPrefixed));
+    g_ioOrder.clear();
+    g_sentRspExtValid = false;
+    g_negoReqExtBindSize = 0;
 }
 
 static void ResetFakeState()
@@ -985,6 +1006,154 @@ TEST_F(UmqAcceptorOpsTest, CreateSocketResources_EarlyAck_PeerRetDegradable_Retu
     g_recv32 = static_cast<uint32_t>(UBS_OK | UBS_DEGRADABLE_MASK); /* 对端可降级 => 合并掩码 */
     EXPECT_EQ(acceptor_.CreateSocketResources(socketPtr_), UBS_OK);
     EXPECT_EQ(acceptor_.retry_state_, UBHandshakeState::kOK);
+}
+
+/* ==================== 并行 bind（NEGO_CAP_DEFER_BIND_RET） ====================
+ * 应答先于 bind 送出，bind 结果在 kSTART 以交叉 ack 补发：必须先发本端结果、再收对端 ack
+ *（两端都先发后收，链路上交叉，不互等）。 */
+TEST_F(UmqAcceptorOpsTest, CreateSocketResources_DeferredBindRet_SendsThenRecvs_ReturnsOk)
+{
+    GlobalSetting::LINK_SELECTION_POLICY = LinkSelectionPolicy::BONDING_ROUTE;
+    InstallSocketDataFakes();
+    acceptor_.early_prepared_ = true;
+    acceptor_.early_bound_ = true;
+    acceptor_.early_ack_deferred_ = true;
+    acceptor_.early_ack_ret_ = UBS_OK;
+    g_recv32 = 0; /* peerRet = UBS_OK */
+    EXPECT_EQ(acceptor_.CreateSocketResources(socketPtr_), UBS_OK);
+    EXPECT_EQ(acceptor_.retry_state_, UBHandshakeState::kOK);
+    EXPECT_EQ(g_ioOrder, "SR");
+    EXPECT_FALSE(acceptor_.early_bound_); /* 一次性消费 */
+    EXPECT_FALSE(acceptor_.early_ack_deferred_);
+}
+
+TEST_F(UmqAcceptorOpsTest, CreateSocketResources_DeferredBindRet_SendFail_ReturnsTcpExchange)
+{
+    GlobalSetting::LINK_SELECTION_POLICY = LinkSelectionPolicy::BONDING_ROUTE;
+    InstallSocketDataFakes();
+    acceptor_.early_prepared_ = true;
+    acceptor_.early_bound_ = true;
+    acceptor_.early_ack_deferred_ = true;
+    g_sendRet = -1;
+    EXPECT_EQ(acceptor_.CreateSocketResources(socketPtr_), UBS_TCP_EXCHANGE);
+    EXPECT_EQ(g_ioOrder, "S");
+}
+
+TEST_F(UmqAcceptorOpsTest, CreateSocketResources_DeferredBindRet_RecvFail_ReturnsTcpExchange)
+{
+    GlobalSetting::LINK_SELECTION_POLICY = LinkSelectionPolicy::BONDING_ROUTE;
+    InstallSocketDataFakes();
+    acceptor_.early_prepared_ = true;
+    acceptor_.early_bound_ = true;
+    acceptor_.early_ack_deferred_ = true;
+    g_recvRet = -1;
+    EXPECT_EQ(acceptor_.CreateSocketResources(socketPtr_), UBS_TCP_EXCHANGE);
+    EXPECT_EQ(g_ioOrder, "SR");
+}
+
+/* 推迟的腿⑥ 先发、后收到对端可降级 ⇒ 与交叉 ack 同款并入本端掩码，状态机仍 kOK。 */
+TEST_F(UmqAcceptorOpsTest, CreateSocketResources_DeferredBindRet_PeerDegradable_ReturnsOk)
+{
+    GlobalSetting::LINK_SELECTION_POLICY = LinkSelectionPolicy::BONDING_ROUTE;
+    GlobalSetting::UBS_ENABLE_DEGRADE = true;
+    InstallSocketDataFakes();
+    acceptor_.early_prepared_ = true;
+    acceptor_.early_bound_ = true;
+    acceptor_.early_ack_deferred_ = true;
+    g_recv32 = static_cast<uint32_t>(UBS_OK | UBS_DEGRADABLE_MASK);
+    EXPECT_EQ(acceptor_.CreateSocketResources(socketPtr_), UBS_OK);
+    EXPECT_EQ(acceptor_.retry_state_, UBHandshakeState::kOK);
+    EXPECT_TRUE(acceptor_.degradable_);
+    EXPECT_EQ(g_ioOrder, "SR");
+}
+
+/* 方案B（未推迟）：腿⑥ 已随应答送出 ⇒ kSTART 只收、不发。 */
+TEST_F(UmqAcceptorOpsTest, CreateSocketResources_CarriedBindRet_RecvOnly_ReturnsOk)
+{
+    GlobalSetting::LINK_SELECTION_POLICY = LinkSelectionPolicy::BONDING_ROUTE;
+    InstallSocketDataFakes();
+    acceptor_.early_prepared_ = true;
+    acceptor_.early_bound_ = true;
+    acceptor_.early_ack_deferred_ = false;
+    g_recv32 = 0;
+    EXPECT_EQ(acceptor_.CreateSocketResources(socketPtr_), UBS_OK);
+    EXPECT_EQ(acceptor_.retry_state_, UBHandshakeState::kOK);
+    EXPECT_EQ(g_ioOrder, "R");
+}
+
+/* 协商层：并行 bind 的本质是服务端在 umq_bind 之前就把应答发出去（L 先于 B）；方案B 相反（B 先于 L）。 */
+static ock::ubs::Result FakePrepareLocalUmqEarlyOk(SocketPtr, NegotiateRspExt &ext)
+{
+    ext.bind_info_size = 16;
+    memset(ext.bind_info, 0xCD, 16);
+    return UBS_OK;
+}
+
+static ock::ubs::Result FakeBindPeerAndFinalizeRecord(SocketPtr, umq_used_ports_t &, uint8_t *, uint64_t)
+{
+    g_ioOrder += 'B';
+    return UBS_OK;
+}
+
+static void InstallParallelBindNegotiateFakes()
+{
+    GlobalSetting::LINK_SELECTION_POLICY = LinkSelectionPolicy::BONDING_ROUTE;
+    UmqSetting::UMQ_IS_BONDING = true;
+    UmqSetting::UMQ_ALL_SOCKET_IDS = {7, 8, 9};
+    GlobalSetting::UBS_NEGO_CARRY_BINDINFO = true;
+    GlobalSetting::UBS_NEGO_REQ_CARRY_BINDINFO = true;
+    InstallSocketDataFakes();
+    MOCKER_CPP(&UmqAcceptorOps::PrepareLocalUmqEarly).stubs().will(invoke(&FakePrepareLocalUmqEarlyOk));
+    MOCKER_CPP(&UmqAcceptorOps::BindPeerAndFinalize).stubs().will(invoke(&FakeBindPeerAndFinalizeRecord));
+    g_recv32 = TEST_VERSION_WHOLE;
+    g_negoReq.is_bonding = 1;
+    g_negoReq.trans_mode = UmqSetting::UMQ_UB_TRANS_MODE; /* 模式匹配 ⇒ 服务端可消费请求携带的 bind_info */
+    g_negoReq.cap_flags = NEGO_CAP_CARRY_BINDINFO | NEGO_CAP_REQ_CARRY_BINDINFO;
+    g_negoReqExtBindSize = 32;
+}
+
+TEST_F(UmqAcceptorOpsTest, Negotiate_ParallelBind_RepliesBeforeBind_DefersAck)
+{
+    InstallParallelBindNegotiateFakes();
+    GlobalSetting::UBS_NEGO_PARALLEL_BIND = true;
+    g_negoReq.cap_flags |= NEGO_CAP_DEFER_BIND_RET;
+    EXPECT_EQ(acceptor_.Negotiate(socketPtr_), UBS_OK);
+    ASSERT_NE(g_ioOrder.find('L'), std::string::npos);
+    ASSERT_NE(g_ioOrder.find('B'), std::string::npos);
+    EXPECT_LT(g_ioOrder.find('L'), g_ioOrder.find('B')); /* 应答先于 bind */
+    EXPECT_TRUE(acceptor_.early_bound_);
+    EXPECT_TRUE(acceptor_.early_ack_deferred_);
+    ASSERT_TRUE(g_sentRspExtValid);
+    EXPECT_NE(g_sentRspExt.rsp.reserved[0] & NEGO_CAP_REQ_CARRY_BINDINFO, 0);
+    EXPECT_NE(g_sentRspExt.rsp.reserved[0] & NEGO_CAP_DEFER_BIND_RET, 0); /* 客户端据此改收腿⑥ */
+    EXPECT_EQ(g_sentRspExt.bind_info_size, 16u);
+}
+
+TEST_F(UmqAcceptorOpsTest, Negotiate_ParallelBindSwitchOff_BindsBeforeReply)
+{
+    InstallParallelBindNegotiateFakes();
+    GlobalSetting::UBS_NEGO_PARALLEL_BIND = false;
+    g_negoReq.cap_flags |= NEGO_CAP_DEFER_BIND_RET; /* 客户端声明了，但本端开关关 ⇒ 方案B */
+    EXPECT_EQ(acceptor_.Negotiate(socketPtr_), UBS_OK);
+    ASSERT_NE(g_ioOrder.find('L'), std::string::npos);
+    ASSERT_NE(g_ioOrder.find('B'), std::string::npos);
+    EXPECT_LT(g_ioOrder.find('B'), g_ioOrder.find('L')); /* bind 先于应答 */
+    EXPECT_TRUE(acceptor_.early_bound_);
+    EXPECT_FALSE(acceptor_.early_ack_deferred_);
+    ASSERT_TRUE(g_sentRspExtValid);
+    EXPECT_EQ(g_sentRspExt.rsp.reserved[0] & NEGO_CAP_DEFER_BIND_RET, 0);
+    GlobalSetting::UBS_NEGO_PARALLEL_BIND = true;
+}
+
+TEST_F(UmqAcceptorOpsTest, Negotiate_ClientWithoutDeferCap_BindsBeforeReply)
+{
+    InstallParallelBindNegotiateFakes(); /* 老客户端：无 DEFER 位 ⇒ 方案B 不变 */
+    GlobalSetting::UBS_NEGO_PARALLEL_BIND = true;
+    EXPECT_EQ(acceptor_.Negotiate(socketPtr_), UBS_OK);
+    EXPECT_LT(g_ioOrder.find('B'), g_ioOrder.find('L'));
+    EXPECT_FALSE(acceptor_.early_ack_deferred_);
+    ASSERT_TRUE(g_sentRspExtValid);
+    EXPECT_EQ(g_sentRspExt.rsp.reserved[0] & NEGO_CAP_DEFER_BIND_RET, 0);
 }
 
 TEST_F(UmqAcceptorOpsTest, CreateSocketResources_PeerRetDegradable_ReturnsOk)

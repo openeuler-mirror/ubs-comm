@@ -255,15 +255,17 @@ Result UmqConnectorOps::CreateSocketResources(const SocketPtr &sock)
                     UBS_VLOG_ERR("Failed to finish ub bind in connect, Peer eid:" EID_FMT ", Peer IP:%s, fd: %d\n",
                                  EID_ARGS(umq_conn_info_.peer_eid), umq_conn_info_.peer_ip, raw_fd_);
                 }
-const bool ack_carried = peer_req_carry_consumed_;
+                const bool ack_carried = peer_req_carry_consumed_;
+                const bool ack_deferred = peer_ack_deferred_;
                 peer_req_carry_consumed_ = false; /* 一次性消费：重试轮回退经典 ack 轮 */
+                peer_ack_deferred_ = false;
                 if (SocketConnHelper::SendSocketData(raw_fd_, &ack_ret, sizeof(ack_ret), CONTROL_PLANE_TIMEOUT_MS) !=
                     sizeof(ack_ret)) {
                     UBS_VLOG_ERR("Failed to send ack ret, Peer eid:" EID_FMT ",Peer IP:%s, fd: %d\n",
                                  EID_ARGS(umq_conn_info_.peer_eid), umq_conn_info_.peer_ip, raw_fd_);
                     return UBS_TCP_EXCHANGE;
                 }
-                if (ack_carried) {
+                if (ack_carried && !ack_deferred) {
                     /* 方案B：腿⑥ 已随协商应答到达（server_bind_ret），免收 */
                     peer_ret = peer_carried_ack_;
                 } else if (SocketConnHelper::RecvSocketData(raw_fd_, &peer_ret, sizeof(peer_ret),
@@ -276,7 +278,8 @@ const bool ack_carried = peer_req_carry_consumed_;
                 // 如果服务端支持降级则客户端需要配合。
                 // 交叉 ack 下服务端应答不含回声(echo)，由本端合成等价共识
                 //（ClientDegradableVerdict，8 组合等价性见单元测试）。
-                /* 方案B 携带的腿⑥ 无回声，与交叉 ack 同款：按 early 语义合成共识 */
+                /* 方案B 携带的腿⑥ 无回声，与交叉 ack 同款：按 early 语义合成共识；
+                 * 并行 bind 推迟的腿⑥ 同样先于本端 ack 发出，亦无回声 */
                 degradable_ = ClientDegradableVerdict(peer_ret, ack_ret, peer_early_ack_ || ack_carried,
                                                       peer_degrade_consent_);
                 if (IsOk(ack_ret) && IsOk(peer_ret)) {
@@ -376,6 +379,11 @@ Result UmqConnectorOps::BuildNegotiateReq(NegotiateReq *req, const UmqSocketPtr 
      * 直接携带其 bind 结果，ack 轮免收） */
     if (local_bind_info_len_ > 0) {
         req->cap_flags |= NEGO_CAP_REQ_CARRY_BINDINFO;
+        /* 并行 bind：声明可在末尾 ack 轮接收服务端的 bind 结果——服务端据此先应答再
+         * bind，两端的 umq_bind 得以并行（服务端不置位则仍按 方案B 结果随应答） */
+        if (GlobalSetting::UBS_NEGO_PARALLEL_BIND) {
+            req->cap_flags |= NEGO_CAP_DEFER_BIND_RET;
+        }
     }
     return UBS_OK;
 }
@@ -522,6 +530,7 @@ Result UmqConnectorOps::ConnectNegotiate(const UmqSocketPtr &umq_socket)
      * 且请求确实携带时确认——违反即协议错误。 */
     peer_req_carry_consumed_ = false;
     peer_carried_ack_ = UBS_OK;
+    peer_ack_deferred_ = false;
     if ((rsp.reserved[0] & NEGO_CAP_REQ_CARRY_BINDINFO) != 0) {
         if (local_bind_info_len_ == 0 || umq_socket->GetTransMode() != UmqSetting::UMQ_UB_TRANS_MODE) {
             UBS_VLOG_ERR("peer confirmed req-carry without a valid carry (len %lu, mode %d), fd: %d\n",
@@ -530,7 +539,11 @@ Result UmqConnectorOps::ConnectNegotiate(const UmqSocketPtr &umq_socket)
             return UBS_ERROR;
         }
         peer_req_carry_consumed_ = true;
-        peer_carried_ack_ = static_cast<Result>(rsp_ext.server_bind_ret);
+        /* 并行 bind：服务端确认推迟 ⇒ 它在应答之后才 bind，结果以交叉 ack 送来，
+         * 末尾 ack 轮照收腿⑥；未推迟则结果已在应答里（方案B），免收。服务端只会
+         * 确认本端声明过的能力，故此处无条件跟随其确认。 */
+        peer_ack_deferred_ = (rsp.reserved[0] & NEGO_CAP_DEFER_BIND_RET) != 0;
+        peer_carried_ack_ = peer_ack_deferred_ ? UBS_OK : static_cast<Result>(rsp_ext.server_bind_ret);
     }
 
     const dev_schedule_policy schedule_policy = UmqSetting::UMQ_DEV_SCHEDULE_POLICY;

@@ -589,6 +589,11 @@ constexpr uint8_t NEGO_CAP_CARRY_BINDINFO = 0x4;
  * 服务端仅在（开关开 && 协商后的 trans_mode == 客户端提议值）时确认并消费；
  * 其余情况不置位，双方自动回退 方案A'/经典 路径。 */
 constexpr uint8_t NEGO_CAP_REQ_CARRY_BINDINFO = 0x8;
+/* 并行 bind（NEGO_CAP_DEFER_BIND_RET，叠加在 方案B 之上）：客户端声明可在末尾 ack 轮
+ * 接收服务端的 bind 结果；服务端确认后先发应答（只带自身 bind_info）、再做 umq_bind，
+ * 两端的 bind 重新并行，bind 结果改以交叉 ack 送出（与 NEGO_CAP_EARLY_ACK 同型，无回声）。
+ * 任一端未置位或开关关 ⇒ 退回 方案B（应答前 bind、结果随应答）。 */
+constexpr uint8_t NEGO_CAP_DEFER_BIND_RET = 0x10;
 
 struct NegotiateReq {
     ub_trans_mode trans_mode = RM_TP;

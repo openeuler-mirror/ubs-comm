@@ -117,6 +117,8 @@ public:
     static bool UBS_NEGO_CARRY_BINDINFO;             /* handshake 方案A': server bind_info piggybacks on NegotiateRsp */
     static bool UBS_NEGO_REQ_CARRY_BINDINFO;         /* handshake 方案B: client bind_info piggybacks on NegotiateReq,
                                                         server ack piggybacks on NegotiateRsp */
+    static bool UBS_NEGO_PARALLEL_BIND;              /* handshake: on top of 方案B the server replies BEFORE umq_bind so
+                                                        both sides bind in parallel; its bind result rides a crossed ack */
     static uint32_t UBS_TX_DEPTH;                    /* tx queue depth, from env */
     static uint32_t UBS_RX_DEPTH;                    /* rx queue depth, from env */
     /* TX/RX unified poller feature flag (default false: gradual rollout).
