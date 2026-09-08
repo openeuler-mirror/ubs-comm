@@ -461,12 +461,28 @@ int UmqAcceptorOps::ValidateProtocol(int fd, uint64_t &protocol_negotiation, ssi
     protocol_negotiation_recv_size =
         SocketConnHelper::RecvSocketData(fd, &protocol_negotiation, sizeof(protocol_negotiation), NEGOTIATE_TIMEOUT_MS);
     if (protocol_negotiation_recv_size <= 0) {
-        UBS_VLOG_ERR("Validate protocol failed, fd: %d, ret: %zd\n", fd, protocol_negotiation_recv_size);
+        char peer_ip_buf[INET6_ADDRSTRLEN] = {0};
+        struct sockaddr_storage peer_addr;
+        socklen_t peer_len = sizeof(peer_addr);
+        if (getpeername(fd, reinterpret_cast<struct sockaddr *>(&peer_addr), &peer_len) == 0) {
+            SocketConnHelper::ExtractIpFromSockAddr(reinterpret_cast<struct sockaddr *>(&peer_addr), peer_ip_buf,
+                                                     sizeof(peer_ip_buf));
+        }
+        UBS_VLOG_WARN("Validate protocol failed, Peer IP:%s, fd: %d, ret: %zd\n", peer_ip_buf, fd,
+                      protocol_negotiation_recv_size);
         return -1;
     }
     if (protocol_negotiation_recv_size != sizeof(protocol_negotiation) ||
         protocol_negotiation != CONTROL_PLANE_PROTOCOL_NEGOTIATION) {
-        UBS_VLOG_ERR("Validate protocol mismatch, fd: %d, ret: %zd\n", fd, protocol_negotiation_recv_size);
+        char peer_ip_buf[INET6_ADDRSTRLEN] = {0};
+        struct sockaddr_storage peer_addr;
+        socklen_t peer_len = sizeof(peer_addr);
+        if (getpeername(fd, reinterpret_cast<struct sockaddr *>(&peer_addr), &peer_len) == 0) {
+            SocketConnHelper::ExtractIpFromSockAddr(reinterpret_cast<struct sockaddr *>(&peer_addr), peer_ip_buf,
+                                                     sizeof(peer_ip_buf));
+        }
+        UBS_VLOG_WARN("Validate protocol mismatch, Peer IP:%s, fd: %d, ret: %zd\n", peer_ip_buf, fd,
+                      protocol_negotiation_recv_size);
         return protocol_negotiation_recv_size;
     }
     return 0;
