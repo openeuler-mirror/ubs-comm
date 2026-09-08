@@ -125,6 +125,63 @@ TEST_F(ArraySetTest, Capacity_FollowsRlimitAboveLegacy65536)
     set.DrainDeferredRelease();
 }
 
+// --- deferred release: notifier + counted drain (issue #49) ---
+
+static std::atomic<int> g_deferredNotifyCnt{0};
+static void *g_deferredNotifyCtx = nullptr;
+static void CountDeferredNotify(void *ctx)
+{
+    g_deferredNotifyCtx = ctx;
+    ++g_deferredNotifyCnt;
+}
+
+/* 摘表把最后一个引用停进延迟队列时必须叫醒监听者：这是失败链路（不经 close/Retire）
+ * 能被释放的唯一信号。无监听者时入队照旧。 */
+TEST_F(ArraySetTest, EnqueueDeferred_NotifiesRegisteredListener)
+{
+    auto &set = ArraySet<TestItem>::GetInstance();
+    ASSERT_EQ(set.Init(), 0);
+    g_deferredNotifyCnt = 0;
+    g_deferredNotifyCtx = nullptr;
+    int token = 0;
+    set.SetDeferredNotifier(&CountDeferredNotify, &token);
+
+    auto *item = new TestItem();
+    set.OverrideItem(3, item);
+    EXPECT_EQ(g_deferredNotifyCnt, 0); /* 登记不入队 */
+    set.OverrideItem(3, nullptr);      /* 摘除：旧引用入队 → 通知 */
+    EXPECT_EQ(g_deferredNotifyCnt, 1);
+    EXPECT_EQ(g_deferredNotifyCtx, &token);
+    EXPECT_EQ(set.DeferredCount(), 1u);
+
+    set.SetDeferredNotifier(nullptr, nullptr);
+    auto *item2 = new TestItem();
+    set.OverrideItem(4, item2);
+    set.OverrideItem(4, nullptr);
+    EXPECT_EQ(g_deferredNotifyCnt, 1); /* 已卸载：不再通知，但照常入队 */
+    EXPECT_EQ(set.DeferredCount(), 2u);
+    EXPECT_EQ(set.DrainDeferredRelease(), 2u);
+    EXPECT_EQ(set.DeferredCount(), 0u);
+}
+
+TEST_F(ArraySetTest, DrainDeferredRelease_ReturnsCountAndDestroys)
+{
+    auto &set = ArraySet<CountItem>::GetInstance();
+    ASSERT_EQ(set.Init(), 0);
+    CountItem::alive = 0;
+    for (int i = 10; i < 13; ++i) {
+        set.OverrideItem(i, new CountItem());
+    }
+    EXPECT_EQ(CountItem::alive, 3);
+    for (int i = 10; i < 13; ++i) {
+        set.OverrideItem(i, nullptr); /* 返回的引用随即丢弃：对象只剩队列里那份 */
+    }
+    EXPECT_EQ(CountItem::alive, 3); /* 排空前不死 */
+    EXPECT_EQ(set.DrainDeferredRelease(), 3u);
+    EXPECT_EQ(CountItem::alive, 0);
+    EXPECT_EQ(set.DrainDeferredRelease(), 0u);
+}
+
 // --- GetItem ---
 
 TEST_F(ArraySetTest, GetItem_NegativeIndexReturnsNullRef)

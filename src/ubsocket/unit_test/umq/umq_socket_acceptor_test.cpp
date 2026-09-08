@@ -404,13 +404,23 @@ TEST_F(UmqAcceptorOpsTest, DoUbAccept_CreateLocalUmqFail_ReturnsError)
 
 /* CreateLocalUmq 成功但 GenerateSocketCommOps 失败时，返回 GenerateSocketCommOps 的结果，
  * 不再静默吞掉数据面重建失败。 */
+static int g_acceptDestroyLocalUmqCnt = 0;
+static void MockAcceptDestroyLocalUmqCount()
+{
+    ++g_acceptDestroyLocalUmqCnt;
+}
+
+/* issue #49: umq 已建成而数据面装配失败（现场 = ReinitTxOps 的 fd 复用拒绝）⇒ 当场销毁 */
 TEST_F(UmqAcceptorOpsTest, DoUbAccept_GenerateSocketCommOpsFail_ReturnsOpsResult)
 {
     InstallSocketDataFakes();
+    g_acceptDestroyLocalUmqCnt = 0;
     MOCKER_CPP(&UmqSocket::CreateLocalUmq).stubs().will(returnValue(static_cast<ock::ubs::Result>(UBS_OK)));
     MOCKER(&SocketBase::GenerateSocketCommOps).stubs().will(returnValue(static_cast<ock::ubs::Result>(UBS_MALLOC_FAILED)));
+    MOCKER_CPP(&UmqSocket::DestroyLocalUmq).stubs().will(invoke(&MockAcceptDestroyLocalUmqCount));
     umq_used_ports_t usedPorts = {};
     EXPECT_EQ(acceptor_.DoUbAccept(socketPtr_, usedPorts), UBS_MALLOC_FAILED);
+    EXPECT_EQ(g_acceptDestroyLocalUmqCnt, 1);
 }
 
 TEST_F(UmqAcceptorOpsTest, DoUbAccept_BindInfoGetZero_ReturnsRetryableDegradable)

@@ -91,6 +91,9 @@ public:
     /* 失败路径上主动释放本 socket 占用的数据面条目。默认空实现（非 UMQ 类型无条目）。
      * 见 UmqSocket 的覆写：清槽必须发生在 fd 可能被复用之前。 */
     virtual void ReleaseDataPlane() noexcept {}
+    /* 建链失败出口：umq 若从未 bind（无在途 WR），当场销毁、立刻归还 id，不等 socket
+     * 对象析构。bind 过的 umq 仍走析构侧的 flush + destroy。 */
+    virtual void DiscardUnboundUmq() noexcept {}
 
     virtual Result Initialize() noexcept = 0;
     virtual void UnInitialize() noexcept = 0;

@@ -32,6 +32,8 @@ int Connector::Connect(const SocketPtr &sock, const struct sockaddr *address, so
         ret = connector_ops_->PrepareConnect(raw_fd_, address, address_len, sock);
         if (ret != 0) {
             PROF_END(CORE_CONNECT, false);
+            /* 方案B 在 connect 之前就预建了 umq：TCP 连不上也要当场还掉它的 id（issue #49） */
+            sockBase->DiscardUnboundUmq();
             ArraySet<Socket>::GetInstance().OverrideItem(raw_fd_, nullptr);
             SocketConnHelper::FlushSocketMsg(raw_fd_);
             if (ret != -1) {
@@ -54,8 +56,10 @@ int Connector::Connect(const SocketPtr &sock, const struct sockaddr *address, so
             UBS_VLOG_ERR("Failed to establish UB connection, fd: %d\n", raw_fd_);
             ret = -1;
         }
-        /* 与 accept 失败路径同理：延迟释放 + fd 复用的窗口，先清槽再摘除 */
+        /* 与 accept 失败路径同理：延迟释放 + fd 复用的窗口，先清槽再摘除；
+         * 从未 bind 的 umq 当场销毁，id 不随 socket 对象的寿命陪葬（issue #49） */
         sockBase->ReleaseDataPlane();
+        sockBase->DiscardUnboundUmq();
         ArraySet<Socket>::GetInstance().OverrideItem(raw_fd_, nullptr);
         SocketConnHelper::FlushSocketMsg(raw_fd_);
     }

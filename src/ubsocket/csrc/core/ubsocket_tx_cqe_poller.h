@@ -88,6 +88,9 @@ public:
     ///         false if the reaper is not running — the caller must close the
     ///         fd itself and let its ref drop (inline teardown as before).
     bool RetireSocket(int fd, SocketPtr &&sock);
+    /// A reference was parked in ArraySet's deferred-release queue: wake the
+    /// reaper so it is dropped promptly even if nothing is ever retired.
+    void NotifyDeferred() noexcept;
 
     /// @brief One reaper round: step EVERY retired socket
     ///        (UmqSocket::RetireStep — unbind on first call; in POOL mode
@@ -303,6 +306,17 @@ private:
     ///        RetireSweep rounds until the list is empty or stop is requested.
     void ReaperLoop() noexcept;
     void StartReaper();
+    /// Drop the references parked in ArraySet's deferred-release queue (under
+    /// tx_pool_touch_mutex_, same rule as the batch releases in RetireSweep).
+    void DrainDeferred() noexcept;
+    static void DeferredNotifierThunk(void *ctx) noexcept;
+    /* No periodic wake: the notify path cannot lose a wake-up (deferred_signal_ is
+     * set under retire_mutex_, the same mutex the wait predicate reads), and a
+     * self-waking reaper would run into static destruction in processes that never
+     * call ubsocket_uninit (unit-test binaries), where the lock registry behind
+     * ArraySet's mutex may already be gone. */
+    static constexpr size_t kDeferredDrainReportThreshold = 1024;
+    bool deferred_signal_ = false; /* guarded by retire_mutex_ */
     void StopReaper();
     /* orphan_main_umqs_: main umq handles registered by UmqTransportPool
      * for round-robin orphan CQE sweep (POOL mode, flag=ON). Replaces the
