@@ -275,7 +275,7 @@ bool Acceptor::ProcessUBConnection(int fd, const std::string &peerIp)
     ssize_t protocol_negotiation_recv_size = 0;
     int ret = acceptor_ops_->ValidateProtocol(fd, protocol_negotiation, protocol_negotiation_recv_size);
     if (ret > 0 || ret == -1) {
-        UBS_VLOG_ERR("Protocol dismatch,Peer IP:%s, fd: %d\n", GetPeerIp().c_str(), fd);
+        UBS_VLOG_WARN("Protocol dismatch,Peer IP:%s, fd: %d\n", peerIp.c_str(), fd);
         LibcApi::close(fd);
         return false;
     }
