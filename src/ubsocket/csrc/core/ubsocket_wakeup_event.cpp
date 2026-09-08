@@ -55,6 +55,13 @@ void UbsocketWakeupEvent::CleanUp()
 {
     if (readyEventFd_ >= 0) {
         if (epollFd_ >= 0) {
+            /* Drop this listener's entry from the poll's wakeup table before the eventfd goes:
+             * the registered callback captures our owner, which is being torn down. */
+            EventPollPtr aepRef = ArraySet<EventPoll>::GetInstance().GetItem(epollFd_);
+            auto *aep = (AsyncEventPoll *)aepRef.Get();
+            if (aep != nullptr) {
+                aep->RemoveWakeupCallback(&ready_event_);
+            }
             epoll_ctl(epollFd_, EPOLL_CTL_DEL, readyEventFd_, nullptr);
         }
         close(readyEventFd_);
@@ -65,13 +72,15 @@ void UbsocketWakeupEvent::CleanUp()
 void UbsocketWakeupEvent::WakeUpReadyEventFd(int fd)
 {
     if (UNLIKELY(readyEventFd_ < 0)) {
-        UBS_VLOG_WARN("UbsocketWakeupEvent: WakeUpReadyEventFd failed, not initialized.\n");
+        UBS_VLOG_WARN("UbsocketWakeupEvent: WakeUpReadyEventFd failed, not initialized. listen_fd=%d\n", fd);
         return;
     }
 
     uint64_t notification = 1;
     if (eventfd_write(readyEventFd_, notification) < 0) {
-        UBS_VLOG_ERR("UbsocketWakeupEvent: WakeUpReadyEventFd eventfd_write failed.\n");
+        UBS_VLOG_ERR("UbsocketWakeupEvent: WakeUpReadyEventFd eventfd_write failed. eventfd=%d listen_fd=%d "
+                     "errno=%d (%s)\n",
+                     readyEventFd_, fd, errno, strerror(errno));
     }
 }
 

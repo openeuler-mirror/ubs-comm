@@ -1851,6 +1851,73 @@ TEST_F(UbSocketEpollCtlTest, ArrangeWakeUpEvents_WakeupCallback_Processed)
     close(fd);
 }
 
+// ==================== wakeup table: two listeners on one epoll (issue #50), remove one ====================
+TEST_F(UbSocketEpollCtlTest, ArrangeWakeUpEvents_TwoListeners_EachDeliveredAndRemovable)
+{
+    poll_->AddSockReadableEvent();
+    EpollEvent readyA(EPOLL_EVENT_UB_SOCKET_IN, -1, epoll_event{});
+    EpollEvent readyB(EPOLL_EVENT_UB_SOCKET_IN, -1, epoll_event{});
+    static int calledA = 0;
+    static int calledB = 0;
+    auto cbA = [](struct epoll_event *events, int, std::unordered_map<int, EpollEvent *> &) {
+        calledA++;
+        events[0].events = EPOLLIN;
+        events[0].data.fd = 901;
+        return 1;
+    };
+    auto cbB = [](struct epoll_event *events, int, std::unordered_map<int, EpollEvent *> &) {
+        calledB++;
+        events[0].events = EPOLLIN;
+        events[0].data.fd = 902;
+        return 1;
+    };
+    poll_->SetWakeupCallback(&readyA, cbA);
+    poll_->SetWakeupCallback(&readyB, cbB);
+    EXPECT_EQ(poll_->WakeupCallbackCount(), static_cast<size_t>(2));
+    int fdA = eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC);
+    int fdB = eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC);
+    ASSERT_GE(fdA, 0);
+    ASSERT_GE(fdB, 0);
+    struct epoll_event evA = {};
+    evA.events = EPOLLIN;
+    evA.data.ptr = &readyA;
+    struct epoll_event evB = {};
+    evB.events = EPOLLIN;
+    evB.data.ptr = &readyB;
+    epoll_ctl(epoll_fd_, EPOLL_CTL_ADD, fdA, &evA);
+    epoll_ctl(epoll_fd_, EPOLL_CTL_ADD, fdB, &evB);
+    /* both listeners signal: both callbacks run (the old single slot only kept the last one) */
+    eventfd_write(fdA, 1);
+    eventfd_write(fdB, 1);
+    calledA = 0;
+    calledB = 0;
+    struct epoll_event out[8];
+    int ret = poll_->EpollWait(out, 8, 100);
+    EXPECT_GE(ret, 2);
+    EXPECT_EQ(calledA, 1);
+    EXPECT_EQ(calledB, 1);
+    /* re-registering replaces, never duplicates */
+    poll_->SetWakeupCallback(&readyA, cbA);
+    EXPECT_EQ(poll_->WakeupCallbackCount(), static_cast<size_t>(2));
+    /* listener A goes away (CleanUp order: unregister, then epoll DEL); B still delivered */
+    poll_->RemoveWakeupCallback(&readyA);
+    EXPECT_EQ(poll_->WakeupCallbackCount(), static_cast<size_t>(1));
+    epoll_ctl(epoll_fd_, EPOLL_CTL_DEL, fdA, nullptr);
+    eventfd_write(fdB, 1);
+    calledA = 0;
+    calledB = 0;
+    ret = poll_->EpollWait(out, 8, 100);
+    EXPECT_GE(ret, 1);
+    EXPECT_EQ(calledA, 0);
+    EXPECT_EQ(calledB, 1);
+    poll_->RemoveWakeupCallback(&readyB);
+    poll_->RemoveWakeupCallback(&readyB); /* idempotent */
+    EXPECT_EQ(poll_->WakeupCallbackCount(), static_cast<size_t>(0));
+    epoll_ctl(epoll_fd_, EPOLL_CTL_DEL, fdB, nullptr);
+    close(fdA);
+    close(fdB);
+}
+
 // ==================== ArrangeWakeUpEvents: socket_readable read error path ====================
 
 TEST_F(UbSocketEpollCtlTest, ArrangeWakeUpEvents_SocketReadable_ReadError)

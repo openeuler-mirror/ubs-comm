@@ -648,6 +648,8 @@ int AsyncEventPoll::ArrangeWakeUpEvents(struct epoll_event *events, int input_co
 {
     bool socket_readable = false;
     int real_count = 0;
+    /* One snapshot per batch; nullptr while no listener uses async accept. */
+    const std::shared_ptr<const WakeupTable> wakeups = LoadWakeupTable();
     for (auto i = 0; i < input_count; ++i) {
         auto event_data = (EpollEvent *)events[i].data.ptr;
         if (UNLIKELY(event_data == nullptr)) {
@@ -658,10 +660,11 @@ int AsyncEventPoll::ArrangeWakeUpEvents(struct epoll_event *events, int input_co
 
         // Check if this is the wakeup event for async accept
         // Handle ready_event wakeup
-        if (ready_event_ != nullptr && event_data == ready_event_ && wakeup_callback_ != nullptr) {
+        const WakeupCallback *wakeup_cb = (wakeups != nullptr) ? FindWakeup(*wakeups, event_data) : nullptr;
+        if (wakeup_cb != nullptr) {
             const int remain = max_events - real_count;
             if (remain > 0) {
-                int processed = wakeup_callback_(events + real_count, remain, socket_data_);
+                int processed = (*wakeup_cb)(events + real_count, remain, socket_data_);
                 if (processed > 0) {
                     real_count += processed;
                 }
@@ -670,9 +673,9 @@ int AsyncEventPoll::ArrangeWakeUpEvents(struct epoll_event *events, int input_co
             // socket event. ProcessReadyEvents already filled events[real_count]
             // with the listen_fd's epoll event (carrying brpc's SocketId in
             // data.u64). Skip the per-fd dispatch below for the eventfd itself
-            // — its event_data is ready_event_ (EPOLL_EVENT_UB_SOCKET_IN,
+            // — its event_data is the listener's ready_event (EPOLL_EVENT_UB_SOCKET_IN,
             // socket_fd=-1) which would hit the GetItem(-1) nullptr path and
-            // set socket_readable=true erroneously (both ready_event_ and
+            // set socket_readable=true erroneously (both the ready_event and
             // sock_readable_event_ share EPOLL_EVENT_UB_SOCKET_IN type),
             // causing the listen_fd event in events[0] to be mis-handled.
             continue;
@@ -990,6 +993,63 @@ int AsyncEventPoll::EpollCtlDel(int fd, struct epoll_event *event)
 template class EpollRunner<EpollRunnerType::SHARE_JFR_RX_RUNNER>;
 template class EpollRunner<EpollRunnerType::TRANSPORT_POOL_TX_RUNNER>;
 template class EpollRunner<EpollRunnerType::TRANSPORT_POOL_EVENT_RUNNER>;
+
+
+const AsyncEventPoll::WakeupCallback *AsyncEventPoll::FindWakeup(const WakeupTable &table, const EpollEvent *event_data)
+{
+    for (const auto &entry : table) {
+        if (entry.ready_event == event_data) {
+            return &entry.cb;
+        }
+    }
+    return nullptr;
+}
+
+void AsyncEventPoll::SetWakeupCallback(EpollEvent *ready_event, WakeupCallback cb)
+{
+    if (ready_event == nullptr) {
+        return;
+    }
+    std::lock_guard<std::mutex> lk(wakeup_mutex_);
+    auto next = std::make_shared<WakeupTable>();
+    const std::shared_ptr<const WakeupTable> cur = LoadWakeupTable();
+    if (cur != nullptr) {
+        for (const auto &entry : *cur) {
+            if (entry.ready_event != ready_event) {
+                next->push_back(entry);
+            }
+        }
+    }
+    next->push_back(WakeupEntry{ready_event, std::move(cb)});
+    std::atomic_store_explicit(&wakeup_table_, std::shared_ptr<const WakeupTable>(std::move(next)),
+                               std::memory_order_release);
+}
+
+void AsyncEventPoll::RemoveWakeupCallback(EpollEvent *ready_event)
+{
+    std::lock_guard<std::mutex> lk(wakeup_mutex_);
+    const std::shared_ptr<const WakeupTable> cur = LoadWakeupTable();
+    if (cur == nullptr) {
+        return;
+    }
+    auto next = std::make_shared<WakeupTable>();
+    for (const auto &entry : *cur) {
+        if (entry.ready_event != ready_event) {
+            next->push_back(entry);
+        }
+    }
+    std::shared_ptr<const WakeupTable> replacement;
+    if (!next->empty()) {
+        replacement = std::move(next);
+    }
+    std::atomic_store_explicit(&wakeup_table_, replacement, std::memory_order_release);
+}
+
+size_t AsyncEventPoll::WakeupCallbackCount() const
+{
+    const std::shared_ptr<const WakeupTable> cur = LoadWakeupTable();
+    return (cur == nullptr) ? 0 : cur->size();
+}
 
 } // namespace ubs
 } // namespace ock

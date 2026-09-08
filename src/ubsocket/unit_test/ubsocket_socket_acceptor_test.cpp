@@ -302,6 +302,9 @@ protected:
     void TearDown() override
     {
         GlobalMockObject::verify();
+        /* ~AsyncAcceptInfo closes fds still queued through LibcApi::close: run it while the
+         * mock close is still installed (the fixture member is destroyed after TearDown). */
+        acceptor_.async_accept_.reset();
         SetLibcApiPtrsToNull();
         ArraySet<EventPoll>::GetInstance().ReleaseAll();
         ArraySet<Socket>::GetInstance().ReleaseAll();
@@ -347,6 +350,32 @@ TEST_F(AcceptorTest, Accept_AsyncEnabled_RoutesToAsyncPath)
     int ret = acceptor_.Accept(MakeListenSocket(), nullptr, nullptr);
     EXPECT_EQ(ret, -1);
     EXPECT_EQ(errno, EAGAIN);
+    GlobalMockObject::verify();
+}
+
+/* issue #50: InitWakeupEvent was a process-wide once — only the first listening socket ever
+ * got its eventfd; a second port's completed handshakes sat in ready_queue until the next SYN. */
+TEST_F(AcceptorTest, InitWakeupEvent_PerListener_SecondAcceptorAlsoRegistered)
+{
+    GlobalSetting::UBS_ACCEPTOR_ASYNC_ENABLED = true;
+    EpollMapper mapper(TEST_FD);
+    mapper.Add(TEST_EPOLL_FD);
+    MOCKER_CPP(::GetSocketEpollMapper).stubs().will(returnValue(&mapper));
+    MOCKER_CPP(&UbsocketWakeupEvent::Initialize).stubs().will(returnValue(0));
+    auto *aep = new AsyncEventPoll(TEST_EPOLL_FD);
+    EventPollPtr aepRef(aep);
+    ArraySet<EventPoll>::GetInstance().OverrideItem(TEST_EPOLL_FD, aep);
+    Acceptor second;
+    second.Init(MakeListenSocket(), listen_ops_);
+    g_acceptResults.push_back({-1, EAGAIN});
+    EXPECT_EQ(acceptor_.Accept(MakeListenSocket(), nullptr, nullptr), -1);
+    g_acceptResults.push_back({-1, EAGAIN});
+    EXPECT_EQ(second.Accept(MakeListenSocket(), nullptr, nullptr), -1);
+    ASSERT_NE(acceptor_.async_accept_, nullptr);
+    ASSERT_NE(second.async_accept_, nullptr);
+    EXPECT_EQ(acceptor_.async_accept_->wakeup_ready.load(), true);
+    EXPECT_EQ(second.async_accept_->wakeup_ready.load(), true); /* stayed false before the fix */
+    EXPECT_EQ(aep->WakeupCallbackCount(), static_cast<size_t>(2));
     GlobalMockObject::verify();
 }
 

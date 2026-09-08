@@ -12,7 +12,11 @@
 #define UBS_COMM_UBSOCKET_EPOLL_FD_H
 
 #include <algorithm>
+#include <atomic>
+#include <functional>
 #include <memory>
+#include <mutex>
+#include <unordered_map>
 #include <sched.h>
 #include <vector>
 
@@ -477,17 +481,23 @@ public:
 
     void WakeUpEpollFd() override;
 
+    using WakeupCallback = std::function<int(struct epoll_event *, int, std::unordered_map<int, EpollEvent *> &)>;
+
     /**
-     * @brief Set wakeup callback for async accept
+     * @brief Register the async-accept wakeup of one listening socket (add, or replace by ready_event).
+     * One entry per listener: several listening ports may share this epoll (multi-port server),
+     * each with its own ready_queue + eventfd. The former single slot let the last registration
+     * overwrite the others, so only one port ever woke brpc (issue #50).
+     * Copy-on-write table: writers swap it under wakeup_mutex_; the poll loop takes one atomic
+     * snapshot per batch, so registration never blocks EpollWait.
      * @param ready_event Pointer to the ready_event EpollEvent (from UbsocketWakeupEvent)
      * @param cb Callback function to process ready events
      */
-    void SetWakeupCallback(EpollEvent *ready_event,
-                           std::function<int(struct epoll_event *, int, std::unordered_map<int, EpollEvent *> &)> cb)
-    {
-        ready_event_ = ready_event;
-        wakeup_callback_ = cb;
-    }
+    void SetWakeupCallback(EpollEvent *ready_event, WakeupCallback cb);
+    /** @brief Unregister one listener's wakeup (UbsocketWakeupEvent::CleanUp). Idempotent. */
+    void RemoveWakeupCallback(EpollEvent *ready_event);
+    /** @brief Number of registered listener wakeups (diagnostic / UT). */
+    size_t WakeupCallbackCount() const;
 
 private:
     /**
@@ -613,9 +623,19 @@ private:
     static constexpr uint32_t kMaxRingDrainStreak = 8;
     uint32_t ring_drain_streak_ = 0;
 
-    // For async accept wakeup
-    EpollEvent *ready_event_ = nullptr;
-    std::function<int(struct epoll_event *, int, std::unordered_map<int, EpollEvent *> &)> wakeup_callback_;
+    // For async accept wakeup: one entry per listening socket sharing this epoll
+    struct WakeupEntry {
+        EpollEvent *ready_event;
+        WakeupCallback cb;
+    };
+    using WakeupTable = std::vector<WakeupEntry>;
+    std::shared_ptr<const WakeupTable> LoadWakeupTable() const
+    {
+        return std::atomic_load_explicit(&wakeup_table_, std::memory_order_acquire);
+    }
+    static const WakeupCallback *FindWakeup(const WakeupTable &table, const EpollEvent *event_data);
+    mutable std::mutex wakeup_mutex_;                 /* serializes writers only */
+    std::shared_ptr<const WakeupTable> wakeup_table_; /* nullptr = no listener registered */
 };
 using AsyncEventPollPtr = Ref<AsyncEventPoll>;
 
