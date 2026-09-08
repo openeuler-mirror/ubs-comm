@@ -1130,17 +1130,29 @@ TEST_F(UmqConnectorOpsTest, DoUbConnect_CreateLocalUmqFail_ReturnsCreateError)
 }
 
 /* CreateLocalUmq 成功、但 GenerateSocketCommOps 失败时，DoUbConnect 返回 GenerateSocketCommOps 的结果。 */
+static int g_destroyLocalUmqCnt = 0;
+static void MockDestroyLocalUmqCount()
+{
+    ++g_destroyLocalUmqCnt;
+}
+
+/* issue #49: umq 已建成而数据面装配失败 ⇒ 当场销毁（id 立刻归还），不等 socket 析构 */
 TEST_F(UmqConnectorOpsTest, DoUbConnect_GenerateCommOpsFail_ReturnsOpsError)
 {
     UmqSocketPtr umqSocket = MakeRef<UmqSocket>(TEST_FD);
     g_createLocalUmqRet = UBS_OK;
     g_generateCommOpsRet = UBS_UMQ_ERROR;
+    g_destroyLocalUmqCnt = 0;
     MOCKER_CPP(&UmqSocket::CreateLocalUmq).stubs().will(invoke(&MockCreateLocalUmqForState));
     MOCKER_CPP(&SocketBase::GenerateSocketCommOps).stubs().will(invoke(&MockGenerateSocketCommOpsForState));
+    MOCKER_CPP(&UmqSocket::DestroyLocalUmq).stubs().will(invoke(&MockDestroyLocalUmqCount));
     std::vector<umq_port_id_t> usedPortsVec;
     umq_used_ports_t usedPorts = {.port = usedPortsVec.data(), .num = 0};
+    connector_.precreate_done_ = true;
     ock::ubs::Result ret = connector_.DoUbConnect(umqSocket, usedPorts, false);
     EXPECT_EQ(ret, UBS_UMQ_ERROR);
+    EXPECT_EQ(g_destroyLocalUmqCnt, 1);
+    EXPECT_FALSE(connector_.precreate_done_);
     GlobalMockObject::verify();
 }
 

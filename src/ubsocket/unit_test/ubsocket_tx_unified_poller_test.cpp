@@ -504,6 +504,44 @@ TEST_F(TxUnifiedPollerTest, RetireSocket_RunningPoller_DefersReleaseUntilRetireS
     poller.started_.store(false, std::memory_order_relaxed);
 }
 
+// issue #49: a socket removed from the ArraySet on a FAILED handshake is never
+// retired (the failure path removes it itself, so brpc's close finds nothing).
+// Its last reference sits in the deferred-release queue; the reaper must drop
+// it without any RetireSocket ever happening — via the enqueue notification
+// alone (there is deliberately no periodic tick).
+TEST_F(TxUnifiedPollerTest, ReaperLoop_DrainsDeferredWithoutAnyRetire)
+{
+    auto &poller = TxCqePoller::Instance();
+    auto &set = ArraySet<Socket>::GetInstance();
+    ASSERT_EQ(set.Init(), 0);
+    (void)set.DrainDeferredRelease();
+    poller.started_.store(true, std::memory_order_relaxed);
+    poller.stopped_.store(false, std::memory_order_relaxed);
+    poller.StartReaper();
+    set.SetDeferredNotifier(&TxCqePoller::DeferredNotifierThunk, &poller);
+
+    {
+        UmqSocketPtr umqSock = MakeRef<UmqSocket>(TEST_FD);
+        set.OverrideItem(TEST_FD, umqSock.Get());
+        SocketPtr last = set.OverrideItem(TEST_FD, nullptr); /* 失败路径的摘表：不 Retire */
+        last = nullptr;
+        umqSock = nullptr; /* 仅剩队列里那份引用 */
+    }
+    bool drained = false;
+    for (int i = 0; i < 300 && !drained; ++i) { /* 最多 ~3 s（CI 慢机器余量）；通知路径本身毫秒级 */
+        drained = (set.DeferredCount() == 0);
+        if (!drained) {
+            usleep(10000);
+        }
+    }
+    EXPECT_TRUE(drained);
+    EXPECT_EQ(poller.RetiredCount(), 0u); /* 全程没有任何 Retire */
+
+    set.SetDeferredNotifier(nullptr, nullptr);
+    poller.StopReaper();
+    poller.started_.store(false, std::memory_order_relaxed);
+}
+
 // The retired socket's fd must stay OPEN until the reaper releases the socket
 // (i.e. after ~UmqSocket / umq_destroy), and be closed at that point. Closing
 // it early let the kernel recycle the number for a new link while the old

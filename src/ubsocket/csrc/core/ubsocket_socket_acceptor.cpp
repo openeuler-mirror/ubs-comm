@@ -353,6 +353,8 @@ Result Acceptor::DoAccept(int new_fd, const std::string &peerIp)
     ArraySet<Socket>::GetInstance().OverrideItem(new_fd, new_socket_obj.Get());
     ret = newSocket->Hs()->acceptor.acceptor_ops_->Negotiate(new_socket_obj);
     if (ret != UBS_OK) {
+        /* 方案A'/B 在应答前就建了 umq：协商失败当场还掉它的 id（issue #49） */
+        newSocket->DiscardUnboundUmq();
         ArraySet<Socket>::GetInstance().OverrideItem(new_fd, nullptr);
         PROF_END(CORE_ACCEPT, false);
         return ret;
@@ -363,6 +365,7 @@ Result Acceptor::DoAccept(int new_fd, const std::string &peerIp)
          * 延迟释放队列，~UmqSocket 要等 reaper 才跑，而 fd 在那之前就会被关闭并
          * 可能被内核复用——不在这里清槽，新 socket 就会撞见"仍归旧 socket"的条目。 */
         newSocket->ReleaseDataPlane();
+        newSocket->DiscardUnboundUmq();
         ArraySet<Socket>::GetInstance().OverrideItem(new_fd, nullptr);
         PROF_END(CORE_ACCEPT, false);
         return ret;

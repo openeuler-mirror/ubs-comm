@@ -608,6 +608,9 @@ Result UmqConnectorOps::DoUbConnect(const UmqSocketPtr &umq_socket, umq_used_por
     if (ret != UBS_OK) {
         UBS_VLOG_ERR("Failed to generate socket comm ops,Peer eid:" EID_FMT ",Peer IP:%s, fd: %d\n",
                      EID_ARGS(umq_conn_info_.peer_eid), umq_conn_info_.peer_ip, raw_fd_);
+        /* umq 已建成（id 已占）而数据面装配失败：当场销毁，不等 socket 析构（issue #49） */
+        umq_socket->DestroyLocalUmq();
+        precreate_done_ = false;
         return ret;
     }
 

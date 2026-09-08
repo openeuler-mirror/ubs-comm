@@ -133,10 +133,11 @@ public:
         DrainDeferredRelease();
     }
 
-    void DrainDeferredRelease()
+    /* Releases every parked reference; returns how many. */
+    size_t DrainDeferredRelease()
     {
         if (deferred_mtx_ == nullptr) {
-            return;
+            return 0;
         }
         std::vector<T *> batch;
         {
@@ -147,6 +148,33 @@ public:
         for (auto *p : batch) {
             p->DecreaseRef();
         }
+        return batch.size();
+    }
+
+    size_t DeferredCount()
+    {
+        if (deferred_mtx_ == nullptr) {
+            return 0;
+        }
+        Locker lk(deferred_mtx_);
+        size_t n = deferred_pending_.size();
+        lk.Unlock();
+        return n;
+    }
+
+    /* 延迟释放入队通知。表是通用容器，不认识 reaper：由监听方（TxCqePoller）在
+     * Start() 装上、Stop() 摘掉。没有监听者时入队照旧，只是没人被叫醒。
+     * 安装顺序 ctx 先于 fn，卸载时先清 fn，生产者侧读到 fn 非空即可安全调用。 */
+    using DeferredNotifier = void (*)(void *);
+    void SetDeferredNotifier(DeferredNotifier fn, void *ctx)
+    {
+        if (fn == nullptr) {
+            notifier_fn_.store(nullptr, std::memory_order_release);
+            notifier_ctx_.store(nullptr, std::memory_order_release);
+            return;
+        }
+        notifier_ctx_.store(ctx, std::memory_order_release);
+        notifier_fn_.store(fn, std::memory_order_release);
     }
 
     void ForEach(const std::function<void(int fd, T *)> &callback)
@@ -212,10 +240,20 @@ private:
         Locker lk(deferred_mtx_);
         deferred_pending_.push_back(p);
         lk.Unlock();
+        /* 叫醒排空者。以前这个队列只在 RetireSweep 末尾排空，而 sweep 只由"成功链路
+         * 的 close"驱动：建链失败的 socket 自己摘表、不经 Retire，全进程没有一条成功
+         * 链路 close 时队列永不排空——每个失败 socket 连同它预建的 umq/id 一起滞留
+         * （issue #49，3772 全互联 umq id 耗尽的机制）。 */
+        DeferredNotifier fn = notifier_fn_.load(std::memory_order_acquire);
+        if (fn != nullptr) {
+            fn(notifier_ctx_.load(std::memory_order_acquire));
+        }
     }
 
     u_mutex_t *deferred_mtx_ = nullptr;
     std::vector<T *> deferred_pending_;
+    std::atomic<DeferredNotifier> notifier_fn_{nullptr};
+    std::atomic<void *> notifier_ctx_{nullptr};
 };
 
 } // namespace ubs

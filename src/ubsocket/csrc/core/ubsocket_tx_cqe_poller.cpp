@@ -166,7 +166,38 @@ int TxCqePoller::Start()
     /* Dedicated teardown thread: retired sockets are drained/destroyed here,
      * off both the brpc workers and the shared-JFR RX runner. */
     StartReaper();
+    /* Deferred releases (ArraySet::OverrideItem/RemoveItem) wake the reaper too;
+     * without this only a successful link's close ever drained them (issue #49). */
+    ArraySet<Socket>::GetInstance().SetDeferredNotifier(&TxCqePoller::DeferredNotifierThunk, this);
     return 0;
+}
+
+void TxCqePoller::DeferredNotifierThunk(void *ctx) noexcept
+{
+    auto *self = static_cast<TxCqePoller *>(ctx);
+    if (self != nullptr) {
+        self->NotifyDeferred();
+    }
+}
+
+void TxCqePoller::NotifyDeferred() noexcept
+{
+    {
+        std::lock_guard<std::mutex> lk(retire_mutex_);
+        deferred_signal_ = true;
+    }
+    retire_cv_.notify_one();
+}
+
+void TxCqePoller::DrainDeferred() noexcept
+{
+    /* Only reached after an explicit wake-up (a parked release or a sweep), never
+     * from a timer, so touching the table's mutex here is always safe. */
+    std::lock_guard<std::mutex> pool_lk(tx_pool_touch_mutex_);
+    const size_t released = ArraySet<Socket>::GetInstance().DrainDeferredRelease();
+    if (released >= kDeferredDrainReportThreshold) {
+        UBS_VLOG_DEBUG("deferred release drained %zu sockets in one round\n", released);
+    }
 }
 
 void TxCqePoller::Stop()
@@ -209,6 +240,8 @@ void TxCqePoller::Stop()
      * runner thread may still be mid-sweep iterating active_cache_ (it is
      * stopped only later in the uninit sequence), so clearing it would race.
      * Start() resets both before re-registering the timer. */
+    /* Stop being notified before the reaper goes away; ReleaseAll drains the rest at exit. */
+    ArraySet<Socket>::GetInstance().SetDeferredNotifier(nullptr, nullptr);
     /* Join the reaper; it drains the retire list before exiting (see StopReaper). */
     StopReaper();
 
@@ -492,17 +525,15 @@ bool TxCqePoller::RetireSweep() noexcept
         std::lock_guard<std::mutex> lk(retire_mutex_);
         retired_.insert(retired_.begin(), std::make_move_iterator(keep.begin()), std::make_move_iterator(keep.end()));
     }
-    {
-        /* Second door of the pool race (issue #30 core 8a, found by the
-         * fix-branch soak at exactly this line): deferred releases run
-         * ~UmqSocket -> UnInitialize -> umq_destroy on this thread, and
-         * were the one destroy path left outside tx_pool_touch_mutex_.
-         * Same rule as the batch releases above. The only other drain
-         * site is ArraySet::ReleaseAll — exit-path only, after Stop()
-         * has already refused further sweeps, race-free by ordering. */
-        std::lock_guard<std::mutex> pool_lk(tx_pool_touch_mutex_);
-        ArraySet<Socket>::GetInstance().DrainDeferredRelease();
-    }
+    /* Second door of the pool race (issue #30 core 8a, found by the
+     * fix-branch soak at exactly this line): deferred releases run
+     * ~UmqSocket -> UnInitialize -> umq_destroy on this thread, and
+     * were the one destroy path left outside tx_pool_touch_mutex_.
+     * Same rule as the batch releases above. The other drain sites are
+     * DrainDeferred() from ReaperLoop (same thread, same mutex) and
+     * ArraySet::ReleaseAll — exit-path only, after Stop() has already
+     * refused further sweeps, race-free by ordering. */
+    DrainDeferred();
     return progress;
 }
 
@@ -516,14 +547,30 @@ void TxCqePoller::ReaperLoop() noexcept
 {
     pthread_setname_np(pthread_self(), "ubs_reaper");
     while (true) {
+        bool run_sweep = false;
         {
             std::unique_lock<std::mutex> lk(retire_mutex_);
-            retire_cv_.wait(lk, [this] { return reaper_stop_.load(std::memory_order_acquire) || !retired_.empty(); });
+            /* Wake on: stop, a retired socket, or a parked deferred release. Before
+             * issue #49 the wait had no deferred term: in a process where every
+             * handshake failed (each failure removes its own socket from the table,
+             * so brpc's close never retires anything) the reaper slept forever and
+             * no failed socket — nor the umq/id it had already created — was ever
+             * released. Explicit wake-ups only: see kDeferredDrainReportThreshold's
+             * neighbour in the header for why there is no periodic tick. */
+            retire_cv_.wait(lk, [this] {
+                return reaper_stop_.load(std::memory_order_acquire) || !retired_.empty() || deferred_signal_;
+            });
             if (reaper_stop_.load(std::memory_order_acquire) && retired_.empty()) {
                 return;
             }
+            deferred_signal_ = false;
+            run_sweep = !retired_.empty();
         }
-        (void)RetireSweep();
+        if (run_sweep) {
+            (void)RetireSweep(); /* drains the deferred queue at its end */
+        } else {
+            DrainDeferred();
+        }
         /* Pace: give the per-device verbs path (and everything else) room
          * between rounds while work remains. */
         if (RetiredCount() > 0) {
@@ -546,7 +593,16 @@ void TxCqePoller::StartReaper()
 
 void TxCqePoller::StopReaper()
 {
-    reaper_stop_.store(true, std::memory_order_release);
+    /* Set the flag UNDER retire_mutex_: ReaperLoop reads it inside its wait
+     * predicate with the mutex held, so a store made outside the mutex could
+     * land between that check and the atomic release-and-block — the notify
+     * then finds no waiter and the join below never returns (the lost wake-up
+     * behind the reaper UTs deleted in cb5cef8d). RetireSocket and
+     * NotifyDeferred already publish under the same mutex. */
+    {
+        std::lock_guard<std::mutex> lk(retire_mutex_);
+        reaper_stop_.store(true, std::memory_order_release);
+    }
     retire_cv_.notify_all();
     if (reaper_thread_.joinable()) {
         reaper_thread_.join(); /* ReaperLoop drains retired_ before returning */

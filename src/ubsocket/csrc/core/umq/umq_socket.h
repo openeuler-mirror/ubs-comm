@@ -473,6 +473,13 @@ public:
         }
     }
 
+    void DiscardUnboundUmq() noexcept override
+    {
+        if (!umq_is_bind_remote_) {
+            DestroyLocalUmq();
+        }
+    }
+
     UmqRxOps *ReinitRxOps()
     {
         DataPlaneEntry *e = DataPlaneTable::Instance().Peek(raw_socket_);

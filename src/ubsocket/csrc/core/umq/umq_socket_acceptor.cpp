@@ -249,6 +249,8 @@ Result UmqAcceptorOps::DoUbAccept(SocketPtr socketPtr, umq_used_ports_t &used_po
         ret = SocketBase::GenerateSocketCommOps(socketPtr);
         if (ret != UBS_OK) {
             UBS_VLOG_ERR("Failed to generate socket comm ops\n");
+            /* umq 已建成（id 已占）而数据面装配失败：当场销毁，不等 socket 析构（issue #49） */
+            umqSocket->DestroyLocalUmq();
             return ret;
         }
         PROF_START(UMQ_BIND_INFO_GET);
