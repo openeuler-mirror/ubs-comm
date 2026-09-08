@@ -592,6 +592,46 @@ TEST_F(UmqConnectorOpsTest, BuildNegotiateReq_EarlyAckDisabled_ClearsCapFlag)
     GlobalMockObject::verify();
 }
 
+/* 并行 bind：本端暂存了 bind_info（走方案B）且开关开 ⇒ 声明 DEFER_BIND_RET；开关关或未暂存 ⇒ 不声明。 */
+TEST_F(UmqConnectorOpsTest, BuildNegotiateReq_ParallelBindOn_SetsDeferFlag)
+{
+    GlobalSetting::UBS_NEGO_PARALLEL_BIND = true;
+    UmqSocketPtr umqSocket = MakeRef<UmqSocket>(TEST_FD);
+    connector_.local_bind_info_len_ = 32;
+    NegotiateReq req{};
+    EXPECT_EQ(connector_.BuildNegotiateReq(&req, umqSocket), static_cast<ock::ubs::Result>(UBS_OK));
+    EXPECT_NE(req.cap_flags & NEGO_CAP_REQ_CARRY_BINDINFO, 0);
+    EXPECT_NE(req.cap_flags & NEGO_CAP_DEFER_BIND_RET, 0);
+    connector_.local_bind_info_len_ = 0;
+    GlobalMockObject::verify();
+}
+
+TEST_F(UmqConnectorOpsTest, BuildNegotiateReq_ParallelBindOff_ClearsDeferFlag)
+{
+    GlobalSetting::UBS_NEGO_PARALLEL_BIND = false;
+    UmqSocketPtr umqSocket = MakeRef<UmqSocket>(TEST_FD);
+    connector_.local_bind_info_len_ = 32;
+    NegotiateReq req{};
+    EXPECT_EQ(connector_.BuildNegotiateReq(&req, umqSocket), static_cast<ock::ubs::Result>(UBS_OK));
+    EXPECT_NE(req.cap_flags & NEGO_CAP_REQ_CARRY_BINDINFO, 0);
+    EXPECT_EQ(req.cap_flags & NEGO_CAP_DEFER_BIND_RET, 0);
+    connector_.local_bind_info_len_ = 0;
+    GlobalSetting::UBS_NEGO_PARALLEL_BIND = true;
+    GlobalMockObject::verify();
+}
+
+TEST_F(UmqConnectorOpsTest, BuildNegotiateReq_NoStash_NoDeferFlag)
+{
+    GlobalSetting::UBS_NEGO_PARALLEL_BIND = true;
+    UmqSocketPtr umqSocket = MakeRef<UmqSocket>(TEST_FD);
+    connector_.local_bind_info_len_ = 0; /* 未走方案B ⇒ 也谈不上推迟 */
+    NegotiateReq req{};
+    EXPECT_EQ(connector_.BuildNegotiateReq(&req, umqSocket), static_cast<ock::ubs::Result>(UBS_OK));
+    EXPECT_EQ(req.cap_flags & NEGO_CAP_REQ_CARRY_BINDINFO, 0);
+    EXPECT_EQ(req.cap_flags & NEGO_CAP_DEFER_BIND_RET, 0);
+    GlobalMockObject::verify();
+}
+
 /* 交叉 ack 的降级共识合成必须与经典回声(echo)逐组合等价：
  * 经典：服务端发出前执行 if (IsDegradable(客户端ack) && 服务端允许降级) 应答 |= DEGRADABLE，
  *       客户端 degradable_ = IsDegradable(应答)；
@@ -1459,6 +1499,44 @@ TEST_F(UmqConnectorOpsTest, CreateSocketResources_RecvPeerAckFail_ReturnsTcpExch
     GlobalMockObject::verify();
 }
 
+/* 并行 bind：服务端确认推迟 ⇒ 腿⑥ 照收——RecvSocketData 失败必须传出 TCP_EXCHANGE（证明确实在收）。 */
+TEST_F(UmqConnectorOpsTest, CreateSocketResources_DeferredCarriedAck_RecvsLegSix)
+{
+    UmqSocketPtr umqSocket = MakeRef<UmqSocket>(TEST_FD);
+    SocketPtr sock = RefConvert<UmqSocket, Socket>(umqSocket);
+    InstallDoUbConnectSuccessMocks(umqSocket);
+    MOCKER_CPP(&SocketConnHelper::SendLengthPrefixed).stubs().will(invoke(&MockSendLengthPrefixedOk));
+    MOCKER_CPP(&SocketConnHelper::RecvLengthPrefixed).stubs().will(invoke(&MockRecvLengthPrefixedCpMsg));
+    MOCKER_CPP(&SocketConnHelper::SendSocketData).stubs().will(invoke(&MockSendSocketDataSize));
+    MOCKER_CPP(&SocketConnHelper::RecvSocketData).stubs().will(returnValue(static_cast<ssize_t>(-1)));
+    g_recvCpMsgBindSize = 64;
+    connector_.peer_req_carry_consumed_ = true;
+    connector_.peer_ack_deferred_ = true;
+    ock::ubs::Result ret = connector_.CreateSocketResources(sock);
+    EXPECT_EQ(ret, UBS_TCP_EXCHANGE);
+    EXPECT_FALSE(connector_.peer_ack_deferred_); /* 一次性消费 */
+    GlobalMockObject::verify();
+}
+
+/* 方案B（未推迟）：腿⑥ 已在应答里 ⇒ 不收——RecvSocketData 即使失败也不影响结果。 */
+TEST_F(UmqConnectorOpsTest, CreateSocketResources_CarriedAckNotDeferred_SkipsLegSix)
+{
+    UmqSocketPtr umqSocket = MakeRef<UmqSocket>(TEST_FD);
+    SocketPtr sock = RefConvert<UmqSocket, Socket>(umqSocket);
+    InstallDoUbConnectSuccessMocks(umqSocket);
+    MOCKER_CPP(&SocketConnHelper::SendLengthPrefixed).stubs().will(invoke(&MockSendLengthPrefixedOk));
+    MOCKER_CPP(&SocketConnHelper::RecvLengthPrefixed).stubs().will(invoke(&MockRecvLengthPrefixedCpMsg));
+    MOCKER_CPP(&SocketConnHelper::SendSocketData).stubs().will(invoke(&MockSendSocketDataSize));
+    MOCKER_CPP(&SocketConnHelper::RecvSocketData).stubs().will(returnValue(static_cast<ssize_t>(-1)));
+    g_recvCpMsgBindSize = 64;
+    connector_.peer_req_carry_consumed_ = true;
+    connector_.peer_ack_deferred_ = false;
+    connector_.peer_carried_ack_ = UBS_OK;
+    ock::ubs::Result ret = connector_.CreateSocketResources(sock);
+    EXPECT_EQ(ret, UBS_OK);
+    GlobalMockObject::verify();
+}
+
 TEST_F(UmqConnectorOpsTest, CreateSocketResources_RetryableAck_RetriesAndSucceeds)
 {
     UmqSocketPtr umqSocket = MakeRef<UmqSocket>(TEST_FD);
@@ -1676,6 +1754,43 @@ TEST_F(UmqConnectorOpsTest, ConnectNegotiate_RawDevice_ReturnsOk)
     ock::ubs::Result ret = connector_.ConnectNegotiate(umqSocket);
     EXPECT_EQ(ret, UBS_OK);
     EXPECT_EQ(connector_.umq_conn_info_.conn_eid.raw[0], UmqSetting::UMQ_LOCAL_EID.raw[0]);
+    GlobalMockObject::verify();
+}
+
+/* 客户端跟随服务端的确认：应答带 DEFER 位 ⇒ 改收腿⑥；只带 REQ_CARRY ⇒ 方案B，用应答里的结果。 */
+TEST_F(UmqConnectorOpsTest, ConnectNegotiate_ServerDefersBindRet_SetsDeferred)
+{
+    GlobalSetting::UBS_HAND_SHAKE_MODE = UBHandshakeMode::UB_SOCK_OPT;
+    GlobalSetting::LINK_SELECTION_POLICY = LinkSelectionPolicy::RAW_DEVICE;
+    UmqSocketPtr umqSocket = MakeRef<UmqSocket>(TEST_FD);
+    MOCKER_CPP(&SocketConnHelper::SendSocketData).stubs().will(invoke(&MockSendSocketDataSize));
+    MOCKER_CPP(&SocketConnHelper::RecvSocketData).stubs().will(invoke(&MockRecvSocketDataVersion));
+    MOCKER_CPP(&SocketConnHelper::RecvLengthPrefixed).stubs().will(invoke(&MockRecvLengthPrefixedRsp));
+    connector_.local_bind_info_len_ = 32; /* 本端确实携带了 bind_info（方案B 前提） */
+    g_recvRspPeerTransMode = UmqSetting::UMQ_UB_TRANS_MODE;
+    g_recvRspReserved0 = NEGO_CAP_REQ_CARRY_BINDINFO | NEGO_CAP_DEFER_BIND_RET;
+    EXPECT_EQ(connector_.ConnectNegotiate(umqSocket), UBS_OK);
+    EXPECT_TRUE(connector_.peer_req_carry_consumed_);
+    EXPECT_TRUE(connector_.peer_ack_deferred_);
+    connector_.local_bind_info_len_ = 0;
+    GlobalMockObject::verify();
+}
+
+TEST_F(UmqConnectorOpsTest, ConnectNegotiate_ServerCarriesBindRet_NotDeferred)
+{
+    GlobalSetting::UBS_HAND_SHAKE_MODE = UBHandshakeMode::UB_SOCK_OPT;
+    GlobalSetting::LINK_SELECTION_POLICY = LinkSelectionPolicy::RAW_DEVICE;
+    UmqSocketPtr umqSocket = MakeRef<UmqSocket>(TEST_FD);
+    MOCKER_CPP(&SocketConnHelper::SendSocketData).stubs().will(invoke(&MockSendSocketDataSize));
+    MOCKER_CPP(&SocketConnHelper::RecvSocketData).stubs().will(invoke(&MockRecvSocketDataVersion));
+    MOCKER_CPP(&SocketConnHelper::RecvLengthPrefixed).stubs().will(invoke(&MockRecvLengthPrefixedRsp));
+    connector_.local_bind_info_len_ = 32;
+    g_recvRspPeerTransMode = UmqSetting::UMQ_UB_TRANS_MODE;
+    g_recvRspReserved0 = NEGO_CAP_REQ_CARRY_BINDINFO; /* 老服务端/开关关：结果随应答 */
+    EXPECT_EQ(connector_.ConnectNegotiate(umqSocket), UBS_OK);
+    EXPECT_TRUE(connector_.peer_req_carry_consumed_);
+    EXPECT_FALSE(connector_.peer_ack_deferred_);
+    connector_.local_bind_info_len_ = 0;
     GlobalMockObject::verify();
 }
 

@@ -69,6 +69,9 @@ private:
      * 方案B 在协商应答前提前执行；info/info_len 为对端 bind_info。 */
     Result BindPeerAndFinalize(SocketPtr socketPtr, umq_used_ports_t &used_ports, uint8_t *info,
                                uint64_t info_len);
+    /* 方案B/并行 bind 的提前 bind：按当前 used_ports 调 BindPeerAndFinalize，结果经降级
+     * 开关掩码后存入 early_ack_ret_ 并置 early_bound_。 */
+    void BindPeerEarly(SocketPtr socketPtr, NegotiateReqExt &req_ext);
     Result DoUbAcceptRetry(SocketPtr socketPtr, Result &ackRet, Result &peerRet);
     Result AcceptExchangeSocketIDs(const SocketPtr &socketPtr, int fd);
     Result FillLocalSocketIdsForNegotiate(uint32_t *socket_ids, uint32_t &socket_id_count);
@@ -87,6 +90,8 @@ private:
     /* 方案B：create+bind+腿⑥ 已在协商应答前完成并随应答送出；kSTART 一次性消费。 */
     bool early_bound_ = false;
     Result early_ack_ret_ = UBS_OK;
+    /* 并行 bind：应答先于 bind 送出，bind 结果需在 kSTART 以交叉 ack 补发（一次性消费） */
+    bool early_ack_deferred_ = false;
 
     // degrade & retry
     bool degradable_ = false;

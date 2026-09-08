@@ -105,7 +105,9 @@ Result UmqAcceptorOps::CreateSocketResources(SocketPtr socketPtr)
                 umq_used_ports_t used_ports = {.port = used_port_vector.data(),
                                                .num = static_cast<uint8_t>(used_port_vector.size())};
                 const bool ack_carried = early_bound_;
+                const bool ack_deferred = early_ack_deferred_;
                 early_bound_ = false; /* 方案B 一次性消费：重试轮走全新经典路径 */
+                early_ack_deferred_ = false;
                 if (ack_carried) {
                     /* 方案B：create+bind 已在协商应答前完成，腿⑥ 已随应答送出 */
                     ackRet = early_ack_ret_;
@@ -122,7 +124,25 @@ Result UmqAcceptorOps::CreateSocketResources(SocketPtr socketPtr)
                                  EID_ARGS(umq_conn_info_.peer_eid), umq_conn_info_.peer_ip, fd);
                 }
 
-                if (ack_carried) {
+                if (ack_carried && ack_deferred) {
+                    /* 并行 bind：应答未带 bind 结果——先发本端结果（交叉 ack，无回声），
+                     * 再收对端 ack；两端都先发后收，链路上交叉，不会互等。 */
+                    if (SocketConnHelper::SendSocketData(fd, &ackRet, sizeof(ackRet), CONTROL_PLANE_TIMEOUT_MS) !=
+                        sizeof(ackRet)) {
+                        UBS_VLOG_ERR("Failed to send deferred bind ret, Peer eid:" EID_FMT ",Peer IP:%s, fd: %d\n",
+                                     EID_ARGS(umq_conn_info_.peer_eid), umq_conn_info_.peer_ip, fd);
+                        return UBS_TCP_EXCHANGE;
+                    }
+                    if (SocketConnHelper::RecvSocketData(fd, &peerRet, sizeof(peerRet), CONTROL_PLANE_TIMEOUT_MS) !=
+                        sizeof(peerRet)) {
+                        UBS_VLOG_ERR("Failed to receive peer ack ret, Peer eid:" EID_FMT ",Peer IP:%s, fd: %d\n",
+                                     EID_ARGS(umq_conn_info_.peer_eid), umq_conn_info_.peer_ip, fd);
+                        return UBS_TCP_EXCHANGE;
+                    }
+                    if (IsDegradable(peerRet) && GlobalSetting::UBS_ENABLE_DEGRADE) {
+                        ackRet |= UBS_DEGRADABLE_MASK; // 仅影响本端 degradable_/状态机，与交叉 ack 等价
+                    }
+                } else if (ack_carried) {
                     /* 方案B：腿⑥ 已随协商应答送出——只收对端 ack（腿⑤） */
                     if (SocketConnHelper::RecvSocketData(fd, &peerRet, sizeof(peerRet), CONTROL_PLANE_TIMEOUT_MS) !=
                         sizeof(peerRet)) {
@@ -299,6 +319,17 @@ Result UmqAcceptorOps::DoUbAccept(SocketPtr socketPtr, umq_used_ports_t &used_po
                                remote_cp_msg.queue_bind_info_size);
 }
 
+
+void UmqAcceptorOps::BindPeerEarly(SocketPtr socketPtr, NegotiateReqExt &req_ext)
+{
+    std::vector<umq_port_id_t> early_ports = UmqBackend::GetUsedPorts();
+    umq_used_ports_t early_used = {.port = early_ports.data(), .num = static_cast<uint8_t>(early_ports.size())};
+    early_ack_ret_ = BindPeerAndFinalize(socketPtr, early_used, req_ext.bind_info, req_ext.bind_info_size);
+    if (IsDegradable(early_ack_ret_) && !GlobalSetting::UBS_ENABLE_DEGRADE) {
+        early_ack_ret_ = early_ack_ret_ - UBS_DEGRADABLE_MASK;
+    }
+    early_bound_ = true;
+}
 
 /* DoUbAccept 的后半段：对端 bind_info 就绪后的 cooldown 校验 + umq_bind + prefill/
  * 注册收尾。方案B 在协商应答前提前调用（req 携带对端 bind_info）；经典/方案A'
@@ -657,26 +688,29 @@ Result UmqAcceptorOps::AcceptNegotiate(SocketPtr socketPtr)
                                  umqSocket->GetTransMode() == req.trans_mode;
         early_bound_ = false;
         early_ack_ret_ = UBS_OK;
+        early_ack_deferred_ = false;
         if (peer_nego_carry_) {
             NegotiateRspExt ext{};
             if (IsOk(PrepareLocalUmqEarly(socketPtr, ext))) {
                 ext.rsp = rsp;
                 ext.rsp.reserved[0] |= NEGO_CAP_CARRY_BINDINFO;
                 early_prepared_ = true;
+                /* 并行 bind：客户端声明可在末尾 ack 轮收 bind 结果且开关开 ⇒ 先发应答
+                 * （只带本端 bind_info），应答在路上时客户端即开始它的 bind，本端随后
+                 * 做自己的 bind——两端的 umq_bind 重新并行，结果在 kSTART 以交叉 ack
+                 * 送出。否则按 方案B：应答前 bind，结果随应答。 */
+                const bool defer_bind = req_carried && GlobalSetting::UBS_NEGO_PARALLEL_BIND &&
+                                        ((req.cap_flags & NEGO_CAP_DEFER_BIND_RET) != 0);
                 if (req_carried) {
-                    std::vector<umq_port_id_t> early_ports = UmqBackend::GetUsedPorts();
-                    umq_used_ports_t early_used = {.port = early_ports.data(),
-                                                   .num = static_cast<uint8_t>(early_ports.size())};
-                    early_ack_ret_ = BindPeerAndFinalize(socketPtr, early_used, req_ext.bind_info,
-                                                         req_ext.bind_info_size);
-                    if (IsDegradable(early_ack_ret_) && !GlobalSetting::UBS_ENABLE_DEGRADE) {
-                        early_ack_ret_ = early_ack_ret_ - UBS_DEGRADABLE_MASK;
-                    }
-                    early_bound_ = true;
-                    ext.server_bind_ret = static_cast<int32_t>(early_ack_ret_);
                     ext.rsp.reserved[0] |= NEGO_CAP_REQ_CARRY_BINDINFO;
                     if (GlobalSetting::UBS_ENABLE_DEGRADE) {
                         ext.rsp.reserved[0] |= NEGO_CAP_DEGRADE_CONSENT;
+                    }
+                    if (defer_bind) {
+                        ext.rsp.reserved[0] |= NEGO_CAP_DEFER_BIND_RET;
+                    } else {
+                        BindPeerEarly(socketPtr, req_ext);
+                        ext.server_bind_ret = static_cast<int32_t>(early_ack_ret_);
                     }
                 }
                 const uint32_t wire_len =
@@ -685,8 +719,16 @@ Result UmqAcceptorOps::AcceptNegotiate(SocketPtr socketPtr)
                     UBS_VLOG_ERR("Failed to send negotiate response(ext) in accept, fd: %d\n", fd);
                     return UBS_ERROR;
                 }
-                UBS_LINK_TRACE(fd, "S_CPMSG_SENT", "carried=1");
+                if (defer_bind) {
+                    UBS_LINK_TRACE(fd, "S_CPMSG_SENT", "carried=1 deferred=1");
+                } else {
+                    UBS_LINK_TRACE(fd, "S_CPMSG_SENT", "carried=1");
+                }
                 rsp_sent = true;
+                if (defer_bind) {
+                    BindPeerEarly(socketPtr, req_ext);
+                    early_ack_deferred_ = true;
+                }
             }
         }
         // 4. 发送NegotiateRsp body — length-prefixed

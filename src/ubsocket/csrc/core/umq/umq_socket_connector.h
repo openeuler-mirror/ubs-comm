@@ -89,6 +89,8 @@ private:
      * ack 轮免收；一次性消费，重试轮回退经典。 */
     bool peer_req_carry_consumed_ = false;
     Result peer_carried_ack_ = UBS_OK;
+    /* 并行 bind：服务端确认推迟 ⇒ 应答不含 bind 结果，末尾 ack 轮照收腿⑥（一次性消费） */
+    bool peer_ack_deferred_ = false;
     bool peer_degrade_consent_ = false;
     OtherRouteMessage other_route_message_;
     UBHandshakeState retry_state_ = UBHandshakeState::kSTART;
