@@ -19,6 +19,8 @@
 | 阶段事件 | ubsocket/UMQ 各阶段逐事件耗时分布？ | Stage 聚合表（TrySenderPost→…→delivered） |
 | 阶段事件 | 单次 RDMA READ fabric 时延多少？ | `UmqPostRead->ReadCqe`（同端同钟，精确） |
 | 阶段事件 | 慢 RPC 具体慢在哪个阶段？ | `--top N` 逐 RPC 四方向瀑布图 |
+| fabric/软件栈 | 通信栈耗时里多少在 wire（fabric）、多少在本端软件栈？ | `Fabric vs Software breakdown`（`SW_total` / `FABRIC_total`，逐 RPC 恒等分解） |
+| fabric/软件栈 | req/rsp 单方向 wire 腿各多少？ | `--split-fabric`（θ 估计，APPROX，对称流量假设） |
 
 **四点差值法原理**：记录 client 侧 T1（req 发送入口）/ T2（rsp 到达切包）、server 侧 T3（req 到达切包）/ T4（rsp 发送入口），则
 
@@ -91,6 +93,15 @@ python3 join_rpc_trace.py \
 ```
 
 只做四点 join（不带逐包归因）时省略两个 `-pkt` 参数即可。
+
+可选开关：
+
+| 参数 | 默认 | 说明 |
+|------|------|------|
+| `--sanity-window-ms` | 50 | T1/T2/T3/T4 前后的归因时间窗（ms）：bridge 段归属与 stage 事件配对都只在窗内接受，跨连接代/跨 RPC 的错配整体丢弃并计数（`sanity_rejected`） |
+| `--split-fabric` | 关 | 滑窗中位数估计双端时钟偏移 θ，把 FAB_send 拆成 req/rsp 单腿 `fab_req`/`fab_rsp`（APPROX，对称流量假设；两者之和恒等于 FAB_send） |
+| `--theta-window-s` | 10 | θ 聚类过滤保留窗（s）：`T3−T1` 偏离最密 θ 簇超过该值的 join 判为跨进程/跨运行假配对并剔除（cid 值在 brpc 进程间会确定性重复） |
+| `--no-theta-filter` | 关 | 关闭 θ 聚类过滤（确认双端日志来自同一次压测且需要保留全部 join 时） |
 
 ### 5. 生成时延流图 SVG
 
@@ -221,7 +232,15 @@ S 行列说明（bigdata 路径 10 个阶段入口 + 小包路径补齐）：
 | ts_ns | 阶段入口时间戳，`CLOCK_MONOTONIC` 纳秒 |
 | sn_count | 仅 6 列行：range 事件覆盖 `[first_sn, first_sn+sn_count)` 全部 SN（当前仅 UmqPostSend：KeepWrite 合批一批一条记录，批内每个 buf 严格 1 个 SN 连续分配）；缺省/0 = 单 SN 事件 |
 
-join 匹配规则：`first_sn ∈ rpc.sn_set`（成员判定；一个 RPC 可跨多个 offer）；**exact 事件按 stage id 方向过滤**（TX 组仅收 1-3，RX 组仅收 4-11——同 fd 双向 SN 空间数值必然重叠，不过滤会伪造跨方向段），range 事件按区间成员匹配（`sn ∈ [first_sn, end_sn]`，双 bisect O(log n)），**仅 TX 组参与**——RX 组不吸收 range 事件。req 方向阶段事件经 fd 桥双日志配对：TX 侧（1/2/3）在 client 日志、RX 侧（4-11）在 server 日志，rsp 方向对称；SN 空间按方向独立，绝不跨方向匹配。段时长 = 同 `(fd, first_sn)` 组内按 ts 排序后相邻事件差；RX 组末尾由同 key P 行交付时刻收尾（`->delivered` 唤醒段）。批内非批首 SN 的 TX 组只有 range 单事件、无相邻对，不产段时长（`TrySenderPost->UmqPostSend` 段归批首 offer，不重复计数）。
+join 匹配规则：`first_sn ∈ rpc.sn_set`（成员判定；一个 RPC 可跨多个 offer）；**exact 事件按 stage id 方向过滤**（TX 组仅收 1-3，RX 组仅收 4-11——同 fd 双向 SN 空间数值必然重叠，不过滤会伪造跨方向段），range 事件按区间成员匹配（`sn ∈ [first_sn, end_sn]`）且**仅 TX 组参与**——RX 组不吸收 range 事件。**所有事件源都先按该 RPC 的时间窗过滤**（T1/T2/T3/T4 ± `--sanity-window-ms`，用各自端点的时钟——双端 monotonic 相差一个启动偏移，窗绝不跨日志），因为 `(fd, sn)` 键会跨连接代重复。req 方向阶段事件经 fd 桥双日志配对：TX 侧（1/2/3）在 client 日志、RX 侧（4-11）在 server 日志，rsp 方向对称；SN 空间按方向独立，绝不跨方向匹配。段时长 = 同 `(fd, first_sn)` 组内按 ts 排序后相邻事件差（超过 sanity 窗的相邻对剔除）；RX 组末尾由 bridge 归属的段交付时刻收尾（`->delivered` 唤醒段）。批内非批首 SN 的 TX 组只有 range 单事件、无相邻对，不产段时长（`TrySenderPost->UmqPostSend` 段归批首 offer，不重复计数）。
+
+**游标重启分代（generation-aware bridge）**：UMQ 在 brpc socket 存活期间重连会把 ubs 侧游标（sn/bc）清零重计，而 brpc `_ub_rx_cursor` 继续累计（或双端一起重启 = 连接重建、fd 复用）——同一 fd 的日志里因此可能有多代游标空间，不分代会产生跨代错配（req_tail 出现 -78s 级垃圾值、stage 段出现百秒级虚假时长）。工具的处理：
+
+- pkt P 行与 brpc 消息各自按 `(ts, bc)` 排序后以"bc 跌幅超半数"切分连接代（burst 内多消息共享同一 `received_us`，必须 bc 破平序，否则平序随机造成假代切分）；每条消息按时间就近归入一个 pkt 代窗口。
+- **每窗口的游标偏移 δ = brpc_bc − ubs_bc**：首个 pkt 代用锚点中位数 `median(bc_msg − bc_cut-out前最后交付段)`（锚点 ±窗内，|δ|<64KB 归零——该量级是 brpc 读缓冲超前量，不是坐标偏移；≥64KB 才应用，对应 TCP socket 中途升级 UB 等出生错位场景）；后续代用**精确累积** `δ_k = δ_{k-1} + maxbc_{k-1}`（重连不丢字节，代 k 首字节流位置 = 前代累积交付量），代边界处用窗口级探测判断 brpc 游标是否同步重启（重启则 δ=0）；累积值与锚点中位数交叉校验，偏差 ≥64KB 时回退锚点值（`anchor-fallback`）并在 bridge note 标注。生效后打印 `cursor-offset windows ... delta=... (cumulative/anchor/...)`。
+- 归属后逐 cid sanity 校验：任一段落在 `msg_ts ± 窗` 之外则整个 cid 的归属丢弃（计入 `sanity_rejected`）。
+
+**θ 聚类过滤（跨进程假 join 防护）**：cid（bthread_id 值）在不同 brpc 进程间会确定性重复（slot 按相同序列复用），server 日志可能与**另一次运行/另一个进程**的 client 日志假 join。真 join 满足 `T3−T1 = θ + O(link)`（θ 为双端时钟偏移，单机常数）：工具取 T3−T1 最密的 1s 窗为 θ 簇，剔除偏离超过 `--theta-window-s`（默认 10s）的行并计数 `theta_rejected`。实测本数据集剔除 33,378 条假 join 后 `link_time<0` 从 557 归零。`--no-theta-filter` 可关闭。
 
 join 工具向下兼容 4 列（无 byte_cursor）与 5 列（无 fd）的旧 rpc_trace 日志：4/5 列时逐包归因自动跳过并计数提示。
 
@@ -260,6 +279,27 @@ wire_resid : link_time - req_tail - rsp_tail （纯 wire+排队残差，时钟�
 - `stage_total`：per-RPC 全部阶段段之和（多 offer 求和）。
 - `unattr`：`link_time − stage_total` = 跨节点 OFFER SEND 腿 + brpc 内部间隙（T1→TX 入口等）残差。
 
+### Fabric vs Software breakdown（fabric/软件栈分离，有 S 行时输出）
+
+逐 RPC 恒等分解（所有软件项都是**同节点同时钟差值**，fabric 残差因此与双端时钟偏移 θ 无关）：
+
+```
+link_time = tx_req + rx_req + tx_rsp + rx_rsp + FAB_send
+
+tx_req = 最后一个覆盖 req SN 的 UmqPostSend − T1   (client 钟; brpc TX 入口 + ubs TX 软件)
+rx_req = T3 − req SN 上首个 RX 事件(S11/S5...)      (server 钟; CQE 收割排队 + 唤醒 + 交付 + 切包)
+tx_rsp / rx_rsp : 对称（server 钟 / client 钟）
+FAB_send = link_time − 四项之和                     (两条跨节点 SEND 腿 + 未打点排队, θ 无关)
+FAB_read = UmqPostRead->ReadCqe(+ReadCqe->ReadCqe) 对之和 (bigdata 路径的 READ wire 实测,
+           它内嵌在 rx 项里, 单独列出并从 SW 移到 FABRIC)
+SW_total     = tx+rx 四项 − FAB_read
+FABRIC_total = FAB_send + FAB_read
+```
+
+子项行（诊断用，覆盖率不全）：`gap_t1_tx`/`gap_t4_tx`（T1/T4→TrySenderPost，仅批首 SN 有）、`wake_req`/`wake_rsp`（首 RX 事件→末段交付 = rx 项 − tail）。`coverage` 行给出恒等式完整成立的 RPC 数与占比；`--split-fabric` 时追加 `theta_hat` 与 `fab_req`/`fab_rsp`（APPROX：对称流量假设把 θ 估计误差均摊到两腿，两腿之和恒等于 FAB_send）。
+
+按此归因：**SW_total 大 → 本端软件栈瓶颈**（再看 tx/rx 哪侧、结合 Stage 聚合表定位到具体阶段，如 `RxCqeData->delivered` 唤醒段）；**FABRIC_total 大 → wire/硬件/流控瓶颈**（SEND 腿残差含对端收割积压）。
+
 ### --csv
 
 逐 RPC 一行：`cid,e2e_us,server_prc_us,link_us,req_nseg,req_span_us,req_tail_us,rsp_nseg,rsp_span_us,rsp_tail_us,wire_resid_us,stage_total_us,unattr_us`（无阶段事件时末两列为空）。
@@ -268,11 +308,14 @@ wire_resid : link_time - req_tail - rsp_tail （纯 wire+排队残差，时钟�
 
 ## 八、读数规则（sanity check）
 
-工具输出内建三条校验，异常计数应接近 0：
+工具输出内建校验，异常计数应接近 0：
 
 1. `link_time < 0` — theta 已抵消，链路时间物理上必为正；持续为负说明打点或 join 有 bug。
-2. `req_tail < 0` / `rsp_tail < 0` — 切包时刻必然不早于末段交付时刻；为负说明时钟域混用或日志错配（重点核对 rpc_trace 与 ubs_pkt_trace 是否同 pid）。
+2. `req_tail < 0` / `rsp_tail < 0` — 小幅为负（μs 级）属预期：brpc `received_us` 在触发交付的 read **之前**打戳，切包戳早于末段交付戳几 μs；出现 ms/s 级大负值说明时钟域混用、日志错配或跨代错配（重点核对 rpc_trace 与 ubs_pkt_trace 是否同 pid、bridge note 里 `sanity_rejected`/`cursor-offset windows`）。
 3. dropped 计数（incomplete/only_client/only_server）升高 — 多为 ring 溢出丢记录，调大 `-rpc_link_trace_ring_size` 或缩短采集窗口。
+4. `sanity_rejected` / `msgs_no_pkt_gen` 持续偏大 — 游标代切分或 δ 对齐没兜住（如重连过于频繁、brpc 读缓冲超前量超过 64KB floor），核对 bridge note 中打印的 δ 窗口（`cumulative`/`anchor`/`anchor-fallback`）。
+5. `negative decomposition terms`（tx_req/rx_req/... < 0）— 应为 ~0；偏大说明 stage 事件错配（sn_set 或时间窗污染），该批样本的 FAB_send 不可信。注：`rx_*` 小幅为负属真实语义（brpc 在触发交付的 read 之前打戳，内联收割模式下首个 RX 事件可晚于切包戳数十 μs）。
+6. `theta_rejected` 大 — 双端日志不是同一次压测/同一对进程（cid 跨进程重复导致的假 join 已被剔除，属工具正常工作）；若确认同一次压测仍大量剔除，检查是否混入了旧日志文件。
 
 ---
 
@@ -294,7 +337,7 @@ wire_resid : link_time - req_tail - rsp_tail （纯 wire+排队残差，时钟�
 1. **目录**：brpc 日志目录需预先 `mkdir -p`（默认 `/tmp/brpc`）；ubs 目录自动创建。
 2. **运行中不可切换**：两侧开关都在进程内缓存，需重启进程生效。
 3. **段跨界近似**：一个段横跨两条消息时整体归因于后一条（对逐包诊断影响可忽略）。
-4. **fd 复用**：同一日志文件覆盖 fd 关闭又复用的场景时，桥接可能错配；短采集窗口内概率极低。
+4. **fd 复用 / 游标重启**：同一 fd 上连接重建或 UMQ 重连（ubs 游标清零、brpc 游标续计）由分代 bridge 处理（见 §六）；代边界 ±sanity 窗内的少量消息归属不完整或被 `sanity_rejected` 丢弃，属预期。δ 对齐精度约 ±一个 burst（读缓冲余量），重连偏移窗内的段归属边界可能偏移 1-2 个段。
 5. **降级路径**：连接降级（非 UB-active）后 brpc 侧不再打点，ubs 侧游标与 brpc 游标停止对齐，该连接后续记录不参与归因属预期行为。
 6. **bigdata 路径**：READ_OFFER 大数据最终同样经 `ubs_poll` 统一交付，天然覆盖，无需额外打点。
 7. **阶段事件覆盖范围**：bigdata（>64KB）路径有完整 10 阶段；小消息（≤64KB）走 SMALL_DATA 内联路径，无 offer，阶段 2/6-10 无事件（属正常）——其 TX 由 `UmqPostSend` range 事件覆盖（见下条），RX 由 `RxCqeData->delivered` 段覆盖。
