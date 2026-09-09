@@ -728,7 +728,7 @@ int SubCommandUbNativeData::UbNativeDataClient::ReceiveResponses(uint64_t &total
                 memcpy(recvBuf_ + recvOffset_, seg.start_pos, seg.len);
                 recvOffset_ += static_cast<ssize_t>(seg.len);
                 totalBytesRecv += seg.len;
-                UmqApi::umq_buf_free(reinterpret_cast<umq_buf_t *>(seg.block));
+                ubsocket_iobuf_deallocate(seg.block);
             }
 
             int ret = ProcessRecvBuffer();
@@ -1398,7 +1398,7 @@ int SubCommandUbNativeData::UbNativeDataServer::ProcessRecvData(int fd, uint64_t
                 state.recvOffset += static_cast<ssize_t>(seg.len);
                 state.totalBytesRecv += seg.len;
                 totalBytesRecv += seg.len;
-                UmqApi::umq_buf_free(reinterpret_cast<umq_buf_t *>(seg.block));
+                ubsocket_iobuf_deallocate(seg.block);
             }
 
             int ret = TrySendEcho(fd, totalBytesSent);
