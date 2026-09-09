@@ -242,6 +242,7 @@ bool UmqShareJfrEpollRunnerOps::RxPollQuantum(uint64_t main_umq, int *total_poll
     }
 
     traced_socket_fds_.clear();
+    socket_first_sns_.clear();
     umq_buf_t *buf[MAX_EPOLL_WAIT_COUNT];
     traceTime_.umq_poll_start_timestamp_ = ubsocket_get_timeNs_compile();
     umq_io_option_t poll_option = {UMQ_IO_OPTION_FLAG_DIRECTION, UMQ_IO_RX,
@@ -302,6 +303,10 @@ bool UmqShareJfrEpollRunnerOps::RxPollQuantum(uint64_t main_umq, int *total_poll
             UBS_LINK_TRACE(socket_obj->raw_socket_, "RX_NOTIFY_SKIP", "");
         }
         if (LIKELY(epoll_fd_obj != nullptr)) {
+            auto sn_it = socket_first_sns_.find(socket_obj->Fd());
+            if (sn_it != socket_first_sns_.end()) {
+                UbsStageTrace(socket_obj->Fd(), sn_it->second, STAGE_RX_NOTIFY, UbsPktTraceNowNs());
+            }
             // 直接投递模式: 只入队不唤醒(NOSIGNAL), 整批投递完统一 flush,
             // 保证统一轮询循环(rearm/poll/post 数据面)不被逐 socket 抢占
             if (TryDirectDispatchEvent(EPOLLIN, event_data, false)) {
@@ -624,12 +629,11 @@ void UmqShareJfrEpollRunnerOps::SiftSocketEventsWithUmqBuffers(umq_buf_t **buf, 
         if (buf[i]->status == 0) {
             if (proto::is_big_ctrl(buf_pro->imm_data)) {
                 auto *umq_sock_ptr = static_cast<UmqSocket *>(socket_ptr.Get());
-                if (socket_ptr->State() == SOCK_STAT_CLOSE ||
-                    (umq_sock_ptr != nullptr && umq_sock_ptr->IsRetiring())) {
+                if (socket_ptr->State() == SOCK_STAT_CLOSE || (umq_sock_ptr != nullptr && umq_sock_ptr->IsRetiring())) {
                     QBUF_LIST_NEXT(buf[i]) = nullptr;
                     UmqApi::umq_buf_free(buf[i]);
                     continue;
-                    }
+                }
                 if (UbsBigdata::HandleRxControl(socket_ptr, buf[i])) {
                     auto *tx_ops = umq_sock_ptr->GetTxOps();
                     if (tx_ops != nullptr) {
@@ -653,8 +657,7 @@ void UmqShareJfrEpollRunnerOps::SiftSocketEventsWithUmqBuffers(umq_buf_t **buf, 
          * 产生 EPIPE/-105 错误日志。 */
         {
             auto *umq_sock_ptr = static_cast<UmqSocket *>(socket_ptr.Get());
-            if (socket_ptr->State() == SOCK_STAT_CLOSE ||
-                (umq_sock_ptr != nullptr && umq_sock_ptr->IsRetiring())) {
+            if (socket_ptr->State() == SOCK_STAT_CLOSE || (umq_sock_ptr != nullptr && umq_sock_ptr->IsRetiring())) {
                 QBUF_LIST_NEXT(buf[i]) = nullptr;
                 UmqApi::umq_buf_free(buf[i]);
                 continue;
@@ -669,8 +672,7 @@ void UmqShareJfrEpollRunnerOps::SiftSocketEventsWithUmqBuffers(umq_buf_t **buf, 
          * RxCqeData -> delivered(P row) = rxQueue wait + wake + brpc read
          * scheduling. Same clock domain as brpc (CLOCK_MONOTONIC). */
         if (buf_pro->opcode == UMQ_OPC_SEND_IMM) {
-            UbsStageTrace(socket_fd, buf_pro->imm.user_data, STAGE_RX_CQE_DATA,
-                          UbsPktTraceNowNs());
+            UbsStageTrace(socket_fd, buf_pro->imm.user_data, STAGE_RX_CQE_DATA, UbsPktTraceNowNs());
         }
         if (UNLIKELY((((UmqSocket *)socket_ptr.Get())->AddQbuf(buf[i]) != 0))) {
             UBS_VLOG_DEBUG("async_epoll add qbuf for socket fd: %d failed.\n", socket_fd);
@@ -679,6 +681,7 @@ void UmqShareJfrEpollRunnerOps::SiftSocketEventsWithUmqBuffers(umq_buf_t **buf, 
         if (!socket_fds.Test(socket_fd)) {
             socket_fds.Set(socket_fd);
             socket_ptrs.emplace_back(socket_ptr);
+            socket_first_sns_[socket_fd] = buf_pro->imm.user_data;
         }
     }
 }
