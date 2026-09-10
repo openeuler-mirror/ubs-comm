@@ -15,6 +15,7 @@
 #include "iobuf/ubsocket_iobuf.h"
 #include "profiling/statistics/tx_stat_block.h"
 #include "profiling/trace/ubsocket_trace.h"
+#include "profiling/trace/ubs_pkt_trace.h"
 #include "umq_errno_converter.h"
 #include "umq_qbuf_list.h"
 #include "umq_setting.h"
@@ -78,6 +79,10 @@ int UmqTxHelper::PollUmqTxInternal(PollArgs &poll_args, ICallback &error_cb)
         uint32_t bigdata_span = 0;
         int bigdata_progress_fd = -1;
         if (UbsBigdata::HandleTxCompletion(poll_args.sock, buf[i], &bigdata_span, &bigdata_progress_fd)) {
+            auto *cqe_pro = (umq_buf_pro_t *)buf[i]->qbuf_ext;
+            if (cqe_pro != nullptr) {
+                UbsStageTrace(raw_socket, cqe_pro->imm.user_data, STAGE_TX_CQE_BIGDATA, UbsPktTraceNowNs());
+            }
             wr_cnt += bigdata_span;
             if (bigdata_progress_fd >= 0) {
                 socket_wr_cnt_map[bigdata_progress_fd] += bigdata_span;
@@ -115,7 +120,13 @@ int UmqTxHelper::PollUmqTxInternal(PollArgs &poll_args, ICallback &error_cb)
         if (HandleProbePacket(buf[i])) {
             continue;
         }
-        // 正常业务包
+        // 正常业务包 (SMALL_DATA SEND completion)
+        {
+            auto *cqe_pro = (umq_buf_pro_t *)buf[i]->qbuf_ext;
+            if (cqe_pro != nullptr) {
+                UbsStageTrace(raw_socket, cqe_pro->imm.user_data, STAGE_TX_CQE_SMALL_DATA, UbsPktTraceNowNs());
+            }
+        }
         cur_wr_cnt = ProcessTxCqe(first_qbuf, buf[i], poll_args.sock, i == 0);
         if (cur_wr_cnt < 0) {
             // set err_code to true to force a quick exit from current function.

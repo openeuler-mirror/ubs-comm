@@ -55,6 +55,18 @@ enum UbsStageId : uint8_t {
                                  * [S11->notify] = sift batch wait + preceding dispatch,
                                  * [notify->delivered] = worker scheduling + ubs_poll.
                                  * key = first SN of this socket in the batch */
+    STAGE_TX_CQE_SMALL_DATA = 13, /* TX CQE polled for SMALL_DATA SEND completion
+                                 * (PollUmqTxInternal -> ProcessTxCqe path).
+                                 * key = segment SN in imm.user_data; joins with
+                                 * STAGE_UMQ_POST_SEND to measure wire+CQE-poll
+                                 * latency for SMALL_DATA traffic. */
+    STAGE_TX_CQE_BIGDATA = 14,    /* TX CQE polled for bigdata READ/BIG_CTRL completion
+                                 * (PollUmqTxInternal -> HandleTxCompletion path).
+                                 * key = imm.user_data (ctrl_sn for BIG_CTRL with SN,
+                                 * 0 for READ WR CQEs and sn-less DONE/ABORT). The
+                                 * per-transaction join for READ is handled by
+                                 * STAGE_READ_CQE inside HandleTxCompletion; this
+                                 * stage marks the CQE-poll arrival moment. */
 };
 
 /* One flushed record. stage_id == 0: a delivered segment's delivery stamp
