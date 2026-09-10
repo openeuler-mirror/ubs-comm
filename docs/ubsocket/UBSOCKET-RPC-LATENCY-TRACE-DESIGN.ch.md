@@ -5,9 +5,9 @@
 > - `UBSOCKET-BRPC-UB-NATIVE-FLOW.ch.md` — bRPC use_ub_native 调用栈分析（本设计的调用栈依据）
 > - `performance/UBSOCKET-PERF-TRACEPOINT-ANALYSIS.ch.md` — 单段 PROF 基线数据（本文引用的实测数字来源）
 > 状态：设计定稿（形态 A：双端记录 + 离线 join；口径：brpc IO 边界四点）
-> 实现状态：阶段 1（四点打点）+ 阶段 2（join 脚本）+ 阶段 3（字节偏移桥梁逐包归因）+ 阶段 4（软件栈阶段事件）+ 阶段 5（小包路径补齐：RxCqeData + UmqPostSend range 事件）+ 阶段 6（fabric/软件栈逐 RPC 分离 + 游标重启分代 bridge）已实现
+> 实现状态：阶段 1（四点打点）+ 阶段 2（join 脚本）+ 阶段 3（字节偏移桥梁逐包归因）+ 阶段 4（软件栈阶段事件）+ 阶段 5（小包路径补齐：RxCqeData + RxNotify + UmqPostSend range 事件）+ 阶段 6（fabric/软件栈逐 RPC 分离 + 游标重启分代 bridge）+ 阶段 7（TX CQE poll 打点：TxCqeSmallData + TxCqeBigdata 区分 SMALL_DATA/bigdata 路径）已实现
 > - brpc：`src/brpc/rpc_link_trace.{h,cpp}`（ring+flush+落盘）、`socket.cpp`（T1/T4）、`policy/baidu_rpc_protocol.cpp`（T3/T2）、`input_messenger.cpp` + `socket.h`（`_ub_rx_cursor` 连接级 RX 字节游标）；CMake/Bazel 均 glob 自动收编，零构建改动
-> - ubsocket：`src/ubsocket/csrc/profiling/trace/ubs_pkt_trace.{h,cpp}`（per-thread ring + flush 线程；阶段 4 增 `UbsStageId` 枚举 + `UbsStageTrace` + S 行落盘；阶段 5 增 `sn_count` 列支持 range 事件）、`ubsocket_data.cpp`（ubs_poll 交付点打 SN+游标）、`core/umq/umq_socket.h`（`delivered_bytes_` 游标）、`core/ubsocket_bigdata.cpp`（阶段 4 十处阶段事件插点；阶段 5 `UmqPostSend` 改打整批 range）、`core/umq/umq_share_jfr_epoll_runner_ops.cpp`（阶段 5 `SiftSocketEventsWithUmqBuffers` 插 `STAGE_RX_CQE_DATA`）
+> - ubsocket：`src/ubsocket/csrc/profiling/trace/ubs_pkt_trace.{h,cpp}`（per-thread ring + flush 线程；阶段 4 增 `UbsStageId` 枚举 + `UbsStageTrace` + S 行落盘；阶段 5 增 `sn_count` 列支持 range 事件、增 `STAGE_RX_CQE_DATA`/`STAGE_RX_NOTIFY`；阶段 7 增 `STAGE_TX_CQE_SMALL_DATA`/`STAGE_TX_CQE_BIGDATA`）、`ubsocket_data.cpp`（ubs_poll 交付点打 SN+游标）、`core/umq/umq_socket.h`（`delivered_bytes_` 游标）、`core/ubsocket_bigdata.cpp`（阶段 4 十处阶段事件插点；阶段 5 `UmqPostSend` 改打整批 range）、`core/umq/umq_share_jfr_epoll_runner_ops.cpp`（阶段 5 `SiftSocketEventsWithUmqBuffers` 插 `STAGE_RX_CQE_DATA` + `STAGE_RX_NOTIFY`）、`core/umq/umq_tx_helper.cpp`（阶段 7 `PollUmqTxInternal` 插 `STAGE_TX_CQE_SMALL_DATA` + `STAGE_TX_CQE_BIGDATA`）
 > - 工具：`ubscomm/tools/trace/join_rpc_trace.py`（四点 join + 按 fd+byte_cursor 对齐 cid↔SN 的逐包分段归因 + 阶段事件聚合表/瀑布图）
 > - 开关：`-rpc_link_trace_enable`（默认关），输出 `rpc_trace_<pid>.log`（TSV：`point cid port fd ts_ns byte_cursor`）；`UBS_PKT_TRACE_ENABLE=1`（默认关），输出 `ubs_pkt_trace_<pid>.log`（TSV：`fd sn byte_cursor ts_ns`）
 
@@ -285,10 +285,12 @@ stage 记录 `byte_cursor` 置 0）。新增 API：
 void UbsStageTrace(int32_t fd, uint32_t first_sn, uint8_t stage_id, uint64_t ts_ns);
 ```
 
-**UbsStageId 枚举**（定稿 10 项；`STAGE_READ_CQE` 是 HandleTxCompletion **READ
-完成分支**入口，勿与 PROF 的 `TX_CQE_READ` 混淆）：
+**UbsStageId 枚举**（定稿 12 项；`STAGE_READ_CQE` 是 HandleTxCompletion **READ
+完成分支**入口，勿与 PROF 的 `TX_CQE_READ` 混淆；`STAGE_TX_CQE_SMALL_DATA`/
+`STAGE_TX_CQE_BIGDATA` 是 `PollUmqTxInternal` 中 TX CQE 轮询到达时刻，区分
+SMALL_DATA SEND 完成与 bigdata READ/BIG_CTRL 完成两条路径）：
 
-| id | 名称 | 插入点（ubs_bigdata） | key 来源 |
+| id | 名称 | 插入点 | key 来源 |
 |---|---|---|---|
 | 1 | STAGE_TRY_SENDER_POST | TrySenderPost 入口 | `LoadSeqNum()` 预读（= 首个将分配 offer 的 first_sn） |
 | 2 | STAGE_FLUSH_PENDING_OFFER | FlushPendingOffer | 被刷 offer 的 `first_sn` |
@@ -300,6 +302,10 @@ void UbsStageTrace(int32_t fd, uint32_t first_sn, uint8_t stage_id, uint64_t ts_
 | 8 | STAGE_FINALIZE_IO | FinalizeIo 入口 | `ctx->first_sn` |
 | 9 | STAGE_DELIVER_TO_RX_QUEUE | DeliverToRxQueue 入口 | `ctx->first_sn` |
 | 10 | STAGE_SEND_SIMPLE_CTRL | SendSimpleCtrl 入口 | `ctx->first_sn` |
+| 11 | STAGE_RX_CQE_DATA | `SiftSocketEventsWithUmqBuffers` 中 SMALL_DATA CQE 收割点 | 段 SN（`imm.user_data`） |
+| 12 | STAGE_RX_NOTIFY | `SiftSocketEventsWithUmqBuffers` 中 per-socket 通知点 | 批首 SN |
+| 13 | STAGE_TX_CQE_SMALL_DATA | `PollUmqTxInternal` 中 `ProcessTxCqe` 调用前（SMALL_DATA SEND 完成路径） | `imm.user_data`（段 SN） |
+| 14 | STAGE_TX_CQE_BIGDATA | `PollUmqTxInternal` 中 `HandleTxCompletion` 返回 true 后（bigdata READ/BIG_CTRL 完成路径） | `imm.user_data`（BIG_CTRL 的 ctrl_sn；READ WR CQE 为 0） |
 
 **关键语义（评审修正）**：
 
@@ -388,7 +394,7 @@ SQ 额度（`SenderPostBudget`）裁剪，被裁尾部回滚（`FetchSubSeqNum`�
 - **所有事件源均按方向隔离**：同 fd 上双向 SN 空间均从 1 递增、数值必然
   重叠，`(fd, first_sn)` 键会跨方向碰撞（client 的 req-TX SN 可能等于
   server 的 rsp-TX SN）。`collect_stage_groups` 对 exact S 行先按 stage id
-  过滤（TX 组仅收 1-3，RX 组仅收 4-11），再对 `sn_set` 中每个 SN 做 range
+  过滤（TX 组仅收 1-3、13-14，RX 组仅收 4-12），再对 `sn_set` 中每个 SN 做 range
   区间成员匹配且**仅 TX 组**参与——否则会把反向事件吸入同组，伪造
   `UmqPostSend->RxCqeData`（横跨一次往返）、`RxCqeData->TrySenderPost`、
   `delivered->TrySenderPost` 等虚假段（测试 fixture 故意让 rsp SN 数值
@@ -462,6 +468,33 @@ maxbc_{k-1}`（重连不丢字节；锚点中位数被读缓冲超前量系统�
 `gap_t1_tx`/`gap_t4_tx` 子项单列，非批首不可分）；θ̂ 为全局单值，时钟漂移大
 或流量不对称时单腿拆分值仅供参考；`rx_*` 小幅为负属真实语义（brpc 在触发交
 付的 read 之前打 `received_us`，内联收割模式下首个 RX 事件晚于切包戳）。
+
+### 阶段 7：TX CQE poll 打点（TxCqeSmallData + TxCqeBigdata）
+
+> **状态（2026-09-10）**：已实现。
+> 阶段 4-6 覆盖了 TX 发送入口（stage 1-3）和 RX 全链（stage 4-12），但
+> **TX CQE 轮询到达时刻**未打点——`PollUmqTxInternal` 从 `umq_poll` 取回
+> TX CQE 后分两条路径处理：`HandleTxCompletion` 返回 true 的 bigdata
+> READ/BIG_CTRL 完成，和返回 false 后落入 `ProcessTxCqe` 的 SMALL_DATA
+> SEND 完成。阶段 7 在两条路径各插一个 stage 事件，区分两种场景：
+
+| id | 名称 | 插入点 | 语义 |
+|---|---|---|---|
+| 13 | STAGE_TX_CQE_SMALL_DATA | `PollUmqTxInternal` 中 `ProcessTxCqe` 调用前 | SMALL_DATA SEND 的 TX CQE 被用户态轮询收割的时刻；与 `STAGE_UMQ_POST_SEND` 配对产出 `UmqPostSend->TxCqeSmallData` 段（= post 提交 → CQE 回收，含硬件执行 + 收割积压） |
+| 14 | STAGE_TX_CQE_BIGDATA | `PollUmqTxInternal` 中 `HandleTxCompletion` 返回 true 后 | bigdata READ/BIG_CTRL 的 TX CQE 被用户态轮询收割的时刻；与 `STAGE_UMQ_POST_SEND` 配对产出 `UmqPostSend->TxCqeBigdata` 段（bigdata 路径含 READ WR 的 CQE 回收，avg ~127us vs SMALL_DATA ~14us） |
+
+**key 来源**：均为 `buf_pro->imm.user_data`。SMALL_DATA 的 key = 段 SN，
+与 `STAGE_UMQ_POST_SEND` 同空间可直接配对；BIG_CTRL 的 key = ctrl_sn
+（有 SN 的控制帧）或 0（READ WR CQE / 无 SN 的 DONE/ABORT），READ 完成
+的逐事务 join 由 `STAGE_READ_CQE`（id=4）在 `HandleTxCompletion` 内部
+处理，本阶段仅标记 CQE-poll 到达时刻。
+
+**方向归类**：13/14 归 TX 侧（与 1-3 同在发送方日志、同 SN 空间），join
+侧 `_TX_STAGES` 已含 13/14，`_STAGE_ORDER` 排在 3 之后、11 之前（TX
+完成 → RX 首见）。
+
+**开销**：与现有阶段事件相同（关闭时 ~2ns，开启时 ~50-100ns / 次），每
+TX CQE 1 次。
 
 ---
 

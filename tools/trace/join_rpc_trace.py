@@ -115,6 +115,7 @@ STAGE_NAMES = {
     4: "ReadCqe", 5: "HandleRxCtrl", 6: "DoReadOffer",
     7: "UmqPostRead", 8: "FinalizeIo", 9: "DeliverToRxQ",
     10: "SendSimpleCtrl", 11: "RxCqeData", 12: "RxNotify",
+    13: "TxCqeSmallData", 14: "TxCqeBigdata",
 }
 STAGE_UMQ_POST_SEND = 3
 STAGE_TRY_SENDER_POST = 1
@@ -125,7 +126,7 @@ STAGE_UMQ_POST_READ, STAGE_READ_CQE = 7, 4
 # both are "first RX-side sight" events, mutually exclusive per message kind
 # (SMALL_DATA vs READ_OFFER).
 _STAGE_ORDER = {sid: i for i, sid in enumerate(
-    [1, 2, 3, 11, 12, 5, 6, 7, 4, 8, 9, 10, STAGE_DELIVERED])}
+    [1, 2, 3, 13, 14, 11, 12, 5, 6, 7, 4, 8, 9, 10, STAGE_DELIVERED])}
 
 # Direction split of stage ids: 1-3 are the TX pipeline (stamped in the
 # sender's log), 4-11 the RX pipeline (receiver's log). Exact S rows are
@@ -137,7 +138,7 @@ _STAGE_ORDER = {sid: i for i, sid in enumerate(
 # a bogus cross-direction segment (UmqPostSend->RxCqeData spanning a whole
 # round trip, RxCqeData->TrySenderPost, delivered->TrySenderPost, ...).
 # Range events are direction-gated separately (TX only, see below).
-_TX_STAGES = frozenset((1, 2, 3))
+_TX_STAGES = frozenset((1, 2, 3, 13, 14))
 _RX_STAGES = frozenset((4, 5, 6, 7, 8, 9, 10, 11, 12))
 
 # READ-fabric event pairs (bigdata path): UmqPostRead->ReadCqe is the RDMA

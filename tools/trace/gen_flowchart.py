@@ -54,6 +54,8 @@ STAGE_NAMES = {
     9: "DELIVER_TO_RX_QUEUE",
     10: "SEND_SIMPLE_CTRL",
     11: "RX_CQE_DATA",
+    13: "TX_CQE_SMALL_DATA",
+    14: "TX_CQE_BIGDATA",
 }
 
 # Stage names that only exist on the bigdata (READ_OFFER) path. Used by the
@@ -117,7 +119,7 @@ STROKE = "#333333"
 # spaces overlap numerically on the same fd, so (fd, first_sn) groups
 # merge cross-direction events -- groups must be split by direction
 # before adjacent-pair occupancy segments are computed.
-_OCC_TX_STAGES = frozenset((1, 2, 3))
+_OCC_TX_STAGES = frozenset((1, 2, 3, 13, 14))
 _OCC_RX_STAGES = frozenset((4, 5, 6, 7, 8, 9, 10, 11))
 
 

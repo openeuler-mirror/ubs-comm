@@ -18,6 +18,8 @@
 | 逐包分段 | 扣除尾部后纯链路残差？ | `wire_resid` |
 | 阶段事件 | ubsocket/UMQ 各阶段逐事件耗时分布？ | Stage 聚合表（TrySenderPost→…→delivered） |
 | 阶段事件 | 单次 RDMA READ fabric 时延多少？ | `UmqPostRead->ReadCqe`（同端同钟，精确） |
+| 阶段事件 | SMALL_DATA SEND 的 TX CQE 回收时延多少？ | `UmqPostSend->TxCqeSmallData`（post → CQE poll，含硬件执行+收割积压） |
+| 阶段事件 | bigdata 的 TX CQE 回收时延多少？ | `UmqPostSend->TxCqeBigdata`（含 READ WR CQE，avg ~127us vs SMALL_DATA ~14us） |
 | 阶段事件 | 慢 RPC 具体慢在哪个阶段？ | `--top N` 逐 RPC 四方向瀑布图 |
 | fabric/软件栈 | 通信栈耗时里多少在 wire（fabric）、多少在本端软件栈？ | `Fabric vs Software breakdown`（`SW_total` / `FABRIC_total`，逐 RPC 恒等分解） |
 | fabric/软件栈 | req/rsp 单方向 wire 腿各多少？ | `--split-fabric`（θ 估计，APPROX，对称流量假设） |
@@ -227,12 +229,12 @@ S 行列说明（bigdata 路径 10 个阶段入口 + 小包路径补齐）：
 
 | 列 | 说明 |
 |----|------|
-| stage_id | 1=TrySenderPost 2=FlushPendingOffer 3=UmqPostSend 4=ReadCqe 5=HandleRxCtrl 6=DoReadOffer 7=UmqPostRead 8=FinalizeIo 9=DeliverToRxQ 10=SendSimpleCtrl 11=RxCqeData（SMALL_DATA 的 RX CQE 收割点） |
+| stage_id | 1=TrySenderPost 2=FlushPendingOffer 3=UmqPostSend 4=ReadCqe 5=HandleRxCtrl 6=DoReadOffer 7=UmqPostRead 8=FinalizeIo 9=DeliverToRxQ 10=SendSimpleCtrl 11=RxCqeData（SMALL_DATA 的 RX CQE 收割点） 12=RxNotify（per-socket 通知点） 13=TxCqeSmallData（SMALL_DATA 的 TX CQE 轮询到达） 14=TxCqeBigdata（bigdata 的 TX CQE 轮询到达） |
 | fd / first_sn | 组键 `(fd, first_sn)`；first_sn 为 per-offer 首 SN（TX 侧为 `LoadSeqNum()` 预读）；RxCqeData 的 key 为段 SN |
 | ts_ns | 阶段入口时间戳，`CLOCK_MONOTONIC` 纳秒 |
 | sn_count | 仅 6 列行：range 事件覆盖 `[first_sn, first_sn+sn_count)` 全部 SN（当前仅 UmqPostSend：KeepWrite 合批一批一条记录，批内每个 buf 严格 1 个 SN 连续分配）；缺省/0 = 单 SN 事件 |
 
-join 匹配规则：`first_sn ∈ rpc.sn_set`（成员判定；一个 RPC 可跨多个 offer）；**exact 事件按 stage id 方向过滤**（TX 组仅收 1-3，RX 组仅收 4-11——同 fd 双向 SN 空间数值必然重叠，不过滤会伪造跨方向段），range 事件按区间成员匹配（`sn ∈ [first_sn, end_sn]`）且**仅 TX 组参与**——RX 组不吸收 range 事件。**所有事件源都先按该 RPC 的时间窗过滤**（T1/T2/T3/T4 ± `--sanity-window-ms`，用各自端点的时钟——双端 monotonic 相差一个启动偏移，窗绝不跨日志），因为 `(fd, sn)` 键会跨连接代重复。req 方向阶段事件经 fd 桥双日志配对：TX 侧（1/2/3）在 client 日志、RX 侧（4-11）在 server 日志，rsp 方向对称；SN 空间按方向独立，绝不跨方向匹配。段时长 = 同 `(fd, first_sn)` 组内按 ts 排序后相邻事件差（超过 sanity 窗的相邻对剔除）；RX 组末尾由 bridge 归属的段交付时刻收尾（`->delivered` 唤醒段）。批内非批首 SN 的 TX 组只有 range 单事件、无相邻对，不产段时长（`TrySenderPost->UmqPostSend` 段归批首 offer，不重复计数）。
+join 匹配规则：`first_sn ∈ rpc.sn_set`（成员判定；一个 RPC 可跨多个 offer）；**exact 事件按 stage id 方向过滤**（TX 组仅收 1-3、13-14，RX 组仅收 4-12——同 fd 双向 SN 空间数值必然重叠，不过滤会伪造跨方向段），range 事件按区间成员匹配（`sn ∈ [first_sn, end_sn]`）且**仅 TX 组参与**——RX 组不吸收 range 事件。**所有事件源都先按该 RPC 的时间窗过滤**（T1/T2/T3/T4 ± `--sanity-window-ms`，用各自端点的时钟——双端 monotonic 相差一个启动偏移，窗绝不跨日志），因为 `(fd, sn)` 键会跨连接代重复。req 方向阶段事件经 fd 桥双日志配对：TX 侧（1/2/3/13/14）在 client 日志、RX 侧（4-12）在 server 日志，rsp 方向对称；SN 空间按方向独立，绝不跨方向匹配。段时长 = 同 `(fd, first_sn)` 组内按 ts 排序后相邻事件差（超过 sanity 窗的相邻对剔除）；RX 组末尾由 bridge 归属的段交付时刻收尾（`->delivered` 唤醒段）。批内非批首 SN 的 TX 组只有 range 单事件、无相邻对，不产段时长（`TrySenderPost->UmqPostSend` 段归批首 offer，不重复计数）。
 
 **游标重启分代（generation-aware bridge）**：UMQ 在 brpc socket 存活期间重连会把 ubs 侧游标（sn/bc）清零重计，而 brpc `_ub_rx_cursor` 继续累计（或双端一起重启 = 连接重建、fd 复用）——同一 fd 的日志里因此可能有多代游标空间，不分代会产生跨代错配（req_tail 出现 -78s 级垃圾值、stage 段出现百秒级虚假时长）。工具的处理：
 
@@ -274,6 +276,8 @@ wire_resid : link_time - req_tail - rsp_tail （纯 wire+排队残差，时钟�
 逐事件对（per event-pair）统计：每行 = 组内相邻两阶段（或末阶段→delivered）的时长分布（n/avg/p50/p90/p99/p999/max）。特殊行：
 
 - `UmqPostRead->ReadCqe  [READ wire]`：单次 RDMA READ fabric 时延，同端同钟，无跨端时钟问题——**逐包级新产出**。多 WR offer（per-WR CQE）口径：该值仅覆盖**首个 CQE**，后续 CQE 间隔另见 `ReadCqe->ReadCqe` 行（CQE 到达散布）；单 WR offer 不受影响。
+- `UmqPostSend->TxCqeSmallData`：SMALL_DATA SEND 的 TX CQE 轮询到达时延（post 提交 → CQE 回收，含硬件执行 + 收割积压），小包路径 TX 侧主要观测点。
+- `UmqPostSend->TxCqeBigdata`：bigdata READ/BIG_CTRL 的 TX CQE 轮询到达时延（含 READ WR CQE 回收，avg ~127us vs SMALL_DATA ~14us），bigdata 路径 TX 侧主要观测点。
 - `RxCqeData->delivered`：SMALL_DATA 的 RX CQE 收割 → ubs_poll 交付的唤醒段（rxQueue 等待 + 唤醒 + brpc 读调度），小包路径的 RX 侧主要观测点。
 - `SendSimpleCtrl->delivered`：末阶段 → ubs_poll 交付的唤醒段。
 - `stage_total`：per-RPC 全部阶段段之和（多 offer 求和）。
@@ -340,7 +344,7 @@ FABRIC_total = FAB_send + FAB_read
 4. **fd 复用 / 游标重启**：同一 fd 上连接重建或 UMQ 重连（ubs 游标清零、brpc 游标续计）由分代 bridge 处理（见 §六）；代边界 ±sanity 窗内的少量消息归属不完整或被 `sanity_rejected` 丢弃，属预期。δ 对齐精度约 ±一个 burst（读缓冲余量），重连偏移窗内的段归属边界可能偏移 1-2 个段。
 5. **降级路径**：连接降级（非 UB-active）后 brpc 侧不再打点，ubs 侧游标与 brpc 游标停止对齐，该连接后续记录不参与归因属预期行为。
 6. **bigdata 路径**：READ_OFFER 大数据最终同样经 `ubs_poll` 统一交付，天然覆盖，无需额外打点。
-7. **阶段事件覆盖范围**：bigdata（>64KB）路径有完整 10 阶段；小消息（≤64KB）走 SMALL_DATA 内联路径，无 offer，阶段 2/6-10 无事件（属正常）——其 TX 由 `UmqPostSend` range 事件覆盖（见下条），RX 由 `RxCqeData->delivered` 段覆盖。
+7. **阶段事件覆盖范围**：bigdata（>64KB）路径有完整 10 阶段 + TX CQE poll（stage 14）；小消息（≤64KB）走 SMALL_DATA 内联路径，无 offer，阶段 2/6-10 无事件（属正常）——其 TX 由 `UmqPostSend` range 事件 + `TxCqeSmallData`（stage 13）覆盖，RX 由 `RxCqeData->delivered` 段覆盖。
 8. **TX 侧多 offer 批次**：`TrySenderPost`/`FlushPendingOffer` 以批首 offer 的 first_sn 记录，同批后续 offer 仅有 `FlushPendingOffer` 事件；`UmqPostSend` 打 **range 事件**（`sn_count` = 本次实际 post 上链的 SN 数，不含被 `UMQ_BATCH_SIZE`/SQ 额度裁剪回滚的尾部），批内每个 RPC 的 TX 归属精确到 SN，但非批首 SN 只有 `UmqPostSend` 单点、无 1→2→3 段时长（该段归批首 offer，其值 = 整批 post 窗口）。FC backpressure 导致 `umq_post` 部分接受时，该批 `UmqPostSend` 事件整体缺失（与 PROF 口径一致，属降级不属错误）。`RxCqeData` 仅覆盖 shared-JFR 主 umq RX 路径，sub-umq RX 部署下小包 RX 段无此事件。
 9. **阶段时长语义**：阶段事件仅入口单时间戳，段时长 = 到下一阶段的间隔，语义为"阶段处理 + 排队"合量。多 WR offer 的 `[READ wire]` 仅覆盖首个 CQE，CQE 散布看 `ReadCqe->ReadCqe` 行。
 
