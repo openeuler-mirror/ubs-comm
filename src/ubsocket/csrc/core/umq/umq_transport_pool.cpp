@@ -28,16 +28,10 @@ namespace umq {
 
 Result UmqTransportPool::WarmUp(uint64_t main_umqh)
 {
-    /* flag=ON + flow-control OFF: keep TRANSPORT_POOL_TX_RUNNER running
-     * as a fallback. SweepOrphanPools (on SHARE_JFR_RX_RUNNER) provides
-     * us-level jetty recycling, but the 1ms TP_TX_TIMER remains as a
-     * safety net for edge cases (e.g., SHARE_JFR interrupt missing late
-     * CQEs at test teardown causing 25s timeouts).
-     * The WakeUp fix (NotifyWritable in WakeUp) ensures both paths
-     * correctly wake EMLINK-blocked sockets. */
+    // TX/TX CQE 收割归一时不再需要 1ms 定时器
     const bool unifiedEnabled = GlobalSetting::UBS_TX_UNIFIED_POLL_ENABLED;
     const bool fcEnabled = UmqSetting::UMQ_FLOW_CONTROL_ENABLE;
-    const bool skipRunner = false;
+    const bool skipRunner = unifiedEnabled;
     if (!skipRunner) {
         EpollRunnerBase &epoll_runner = EpollRunnerFactory::GetInstance(EpollRunnerType::TRANSPORT_POOL_TX_RUNNER);
         uint64_t result = epoll_runner.Start();
@@ -84,11 +78,13 @@ Result UmqTransportPool::WarmUp(uint64_t main_umqh)
         }
     }
 
-    // 注册transport pool事件
-    if (AddTransportEpollEvent(main_umqh) != UBS_OK) {
-        UBS_VLOG_ERR("Failed to add transport event for fd %llu\n", main_umqh);
-        Clean();
-        return UBS_ERROR;
+    // 当前 EMLINK 事件在归一后未处理，无需此事件
+    if (!skipRunner) {
+        if (AddTransportEpollEvent(main_umqh) != UBS_OK) {
+            UBS_VLOG_ERR("Failed to add transport event for fd %llu\n", main_umqh);
+            Clean();
+            return UBS_ERROR;
+        }
     }
 
     return UBS_OK;
