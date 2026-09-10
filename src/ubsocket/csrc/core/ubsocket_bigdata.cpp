@@ -561,12 +561,15 @@ umq_buf_t *BuildCoalescedSmallData(uint64_t umqh, const ubs_segment_t *segs, uin
     for (uint16_t k = 0; k < count; ++k) {
         total_len += segs[k].len;
     }
-    /* Caller guarantees total_len <= UBS_SMALL_DATA_MAX (4064). umq_buf_alloc's
-     * minimum with_data block is 4KB (the pool's smallest size_class), so any
-     * request_size < 4096 still allocates a full 4KB data region; pass the
-     * documented minimum to stay within the supported range, let umq hand back
-     * a 4KB region, then narrow data_size/total_data_size to total_len below. */
-    umq_buf_t *buf = UmqApi::umq_buf_alloc(UBS_UMQ_MIN_DATA_BLOCK_SIZE, 1, umqh, nullptr);
+    /* Caller guarantees total_len <= UBS_SMALL_DATA_MAX (4064). The pool's
+     * default headroom (sizeof(Block)=32) would push need = 4096+32 past the
+     * smallest size_class (4KB) and select the 64KB class; pass headroom=0
+     * explicitly since the coalesced buf is pure payload (no Block adoption),
+     * then narrow data_size/total_data_size to total_len below. */
+    umq_alloc_option_t coalesced_opt = {};
+    coalesced_opt.flag = UMQ_ALLOC_FLAG_HEAD_ROOM_SIZE;
+    coalesced_opt.headroom_size = 0;
+    umq_buf_t *buf = UmqApi::umq_buf_alloc(UBS_UMQ_MIN_DATA_BLOCK_SIZE, 1, umqh, &coalesced_opt);
     if (buf == nullptr || buf->buf_data == nullptr) {
         PROF_END(UBS_NATIVE_BUILD_COALESCED_SMALL_DATA, false);
         UBS_VLOG_ERR("BuildCoalescedSmallData umq_buf_alloc failed, umqh: %llu, total_len: %u, count: %u\n",
