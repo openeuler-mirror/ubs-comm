@@ -36,6 +36,9 @@ int UmqTxHelper::PollUmqTxInternal(PollArgs &poll_args, ICallback &error_cb)
     uint64_t umq_poll_end = ubsocket_get_timeNs_compile();
     if (poll_num > 0 && sock_raw != nullptr) {
         for (int i = 0; i < poll_num; i++) {
+            if (buf[i] == nullptr) {
+                continue;
+            }
             umq_buf_pro_t *buf_pro = (umq_buf_pro_t *)buf[i]->qbuf_ext;
             if (buf_pro == nullptr) {
                 continue;
@@ -121,12 +124,14 @@ int UmqTxHelper::PollUmqTxInternal(PollArgs &poll_args, ICallback &error_cb)
             continue;
         }
         // 正常业务包 (SMALL_DATA SEND completion)
-        {
-            auto *cqe_pro = (umq_buf_pro_t *)buf[i]->qbuf_ext;
-            if (cqe_pro != nullptr) {
-                UbsStageTrace(raw_socket, cqe_pro->imm.user_data, STAGE_TX_CQE_SMALL_DATA, UbsPktTraceNowNs());
-            }
+        auto *cqe_pro = (umq_buf_pro_t *)buf[i]->qbuf_ext;
+        if (cqe_pro != nullptr) {
+            UbsStageTrace(raw_socket, cqe_pro->imm.user_data, STAGE_TX_CQE_SMALL_DATA, UbsPktTraceNowNs());
         }
+        // Cache socket_fd before ProcessTxCqe frees buf[i]
+        int socket_fd = raw_socket >= 0 ? raw_socket :
+            (cqe_pro != nullptr ? static_cast<int>(cqe_pro->umq_ctx) : -1);
+
         cur_wr_cnt = ProcessTxCqe(first_qbuf, buf[i], poll_args.sock, i == 0);
         if (cur_wr_cnt < 0) {
             // set err_code to true to force a quick exit from current function.
@@ -136,8 +141,7 @@ int UmqTxHelper::PollUmqTxInternal(PollArgs &poll_args, ICallback &error_cb)
 
         wr_cnt += cur_wr_cnt;
 
-        auto buf_pro = (umq_buf_pro_t *)buf[i]->qbuf_ext;
-        int socket_fd = raw_socket >= 0 ? raw_socket : static_cast<int>(buf_pro->umq_ctx);
+        // buf[i] was freed inside ProcessTxCqe, use cached socket_fd
         if (socket_fd >= 0) {
             socket_wr_cnt_map[socket_fd] += cur_wr_cnt;
         }
@@ -229,13 +233,18 @@ int UmqTxHelper::ProcessTxCqe(umq_buf_t *start_qbuf, umq_buf_t *end_qbuf, Socket
     } while (cur_qbuf != nullptr && wr_first_buf != end_qbuf);
 
     uint64_t decref_end = ubsocket_get_timeNs_compile();
-    if (sock != nullptr && is_first_cqe) {
+    // Cache seq_no before umq_buf_free to avoid use-after-free
+    bool need_trace = (sock != nullptr && is_first_cqe);
+    uint32_t cached_seq_no = 0;
+    bool has_seq_no = false;
+    if (need_trace) {
         auto *buf_pro = (umq_buf_pro_t *)start_qbuf->qbuf_ext;
         if (buf_pro != nullptr) {
-            uint32_t seq_no = buf_pro->imm.user_data;
-            STRACE_SAMPLED(raw_socket, PATH_TX_WRITEV, TX_WV_ASYNC_PROCESS_CQE, seq_no,
+            cached_seq_no = buf_pro->imm.user_data;
+            has_seq_no = true;
+            STRACE_SAMPLED(raw_socket, PATH_TX_WRITEV, TX_WV_ASYNC_PROCESS_CQE, cached_seq_no,
                           decref_start, decref_end);
-            STRACE_SAMPLED(raw_socket, PATH_TX_POST, TX_POST_ASYNC_PROCESS_CQE, seq_no,
+            STRACE_SAMPLED(raw_socket, PATH_TX_POST, TX_POST_ASYNC_PROCESS_CQE, cached_seq_no,
                           decref_start, decref_end);
         }
     }
@@ -254,16 +263,12 @@ int UmqTxHelper::ProcessTxCqe(umq_buf_t *start_qbuf, umq_buf_t *end_qbuf, Socket
     UmqApi::umq_buf_free(start_qbuf);
     PROF_END(UMQ_BUF_FREE, true);
 
-    if (sock != nullptr && is_first_cqe) {
-        auto *buf_pro = (umq_buf_pro_t *)start_qbuf->qbuf_ext;
-        if (buf_pro != nullptr) {
-            uint32_t seq_no = buf_pro->imm.user_data;
-            uint64_t buf_free_end = ubsocket_get_timeNs_compile();
-            STRACE_SAMPLED(raw_socket, PATH_TX_WRITEV, TX_WV_ASYNC_BUF_FREE, seq_no,
-                          decref_end, buf_free_end);
-            STRACE_SAMPLED(raw_socket, PATH_TX_POST, TX_POST_ASYNC_BUF_FREE, seq_no,
-                          decref_end, buf_free_end);
-        }
+    if (has_seq_no) {
+        uint64_t buf_free_end = ubsocket_get_timeNs_compile();
+        STRACE_SAMPLED(raw_socket, PATH_TX_WRITEV, TX_WV_ASYNC_BUF_FREE, cached_seq_no,
+                      decref_end, buf_free_end);
+        STRACE_SAMPLED(raw_socket, PATH_TX_POST, TX_POST_ASYNC_BUF_FREE, cached_seq_no,
+                      decref_end, buf_free_end);
     }
 
     return wr_cnt;
