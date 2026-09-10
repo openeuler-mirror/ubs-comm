@@ -136,6 +136,7 @@ private:
     u_mutex_t *mutex_{nullptr};
     UmqPollTraceTime traceTime_{};
     std::unordered_set<int> traced_socket_fds_{};
+    std::unordered_map<int, uint32_t> socket_first_sns_{}; // per-batch per-socket first SN for STAGE_RX_NOTIFY
     SPSCRingQueue<FlashDynamicBitSet *> socket_fd_bit_set{SOCKED_BIT_SET_INIT_SIZE};
     // Members instead of thread_local: the processing context may migrate
     // between worker threads under direct dispatch. Lazily initialized from

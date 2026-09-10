@@ -37,19 +37,24 @@ namespace ubs {
  * offers, and all fragments of one offer share its first_sn in imm.user_data).
  * Offline join matches by first_sn ∈ rpc.sn_set (membership, not min). */
 enum UbsStageId : uint8_t {
-    STAGE_PKT_DELIVERY = 0,     /* reserved: packet delivery record */
-    STAGE_TRY_SENDER_POST = 1,  /* TrySenderPost entry (TX; key = LoadSeqNum pre-read) */
+    STAGE_PKT_DELIVERY = 0,        /* reserved: packet delivery record */
+    STAGE_TRY_SENDER_POST = 1,     /* TrySenderPost entry (TX; key = LoadSeqNum pre-read) */
     STAGE_FLUSH_PENDING_OFFER = 2, /* FlushPendingOffer (TX; key = flushed offer first_sn) */
-    STAGE_UMQ_POST_SEND = 3,    /* umq_post(SEND) succeeded (TX) */
-    STAGE_READ_CQE = 4,         /* HandleTxCompletion READ-completion branch entry (RX) */
-    STAGE_HANDLE_RX_CTRL = 5,   /* HandleRxControl entry (RX; key = offer imm first_sn) */
-    STAGE_DO_READ_OFFER = 6,    /* DoReadOffer entry (RX) */
-    STAGE_UMQ_POST_READ = 7,    /* umq_post(READ) succeeded (RX) */
-    STAGE_FINALIZE_IO = 8,      /* FinalizeIo entry (RX) */
-    STAGE_DELIVER_TO_RX_QUEUE = 9,  /* DeliverToRxQueue entry (RX) */
-    STAGE_SEND_SIMPLE_CTRL = 10,    /* SendSimpleCtrl entry (RX) */
-    STAGE_RX_CQE_DATA = 11,     /* RX dispatch of an inline-data CQE (SMALL_DATA;
+    STAGE_UMQ_POST_SEND = 3,       /* umq_post(SEND) succeeded (TX) */
+    STAGE_READ_CQE = 4,            /* HandleTxCompletion READ-completion branch entry (RX) */
+    STAGE_HANDLE_RX_CTRL = 5,      /* HandleRxControl entry (RX; key = offer imm first_sn) */
+    STAGE_DO_READ_OFFER = 6,       /* DoReadOffer entry (RX) */
+    STAGE_UMQ_POST_READ = 7,       /* umq_post(READ) succeeded (RX) */
+    STAGE_FINALIZE_IO = 8,         /* FinalizeIo entry (RX) */
+    STAGE_DELIVER_TO_RX_QUEUE = 9, /* DeliverToRxQueue entry (RX) */
+    STAGE_SEND_SIMPLE_CTRL = 10,   /* SendSimpleCtrl entry (RX) */
+    STAGE_RX_CQE_DATA = 11,        /* RX dispatch of an inline-data CQE (SMALL_DATA;
                                  * key = segment SN in imm.user_data) */
+    STAGE_RX_NOTIFY = 12,          /* Per-socket notify-to-brpc moment in the dispatch
+                                 * loop (RxPollQuantum). Splits wake_rsp into
+                                 * [S11->notify] = sift batch wait + preceding dispatch,
+                                 * [notify->delivered] = worker scheduling + ubs_poll.
+                                 * key = first SN of this socket in the batch */
 };
 
 /* One flushed record. stage_id == 0: a delivered segment's delivery stamp

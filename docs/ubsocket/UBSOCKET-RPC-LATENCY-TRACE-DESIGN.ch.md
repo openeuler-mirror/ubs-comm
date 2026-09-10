@@ -5,7 +5,7 @@
 > - `UBSOCKET-BRPC-UB-NATIVE-FLOW.ch.md` — bRPC use_ub_native 调用栈分析（本设计的调用栈依据）
 > - `performance/UBSOCKET-PERF-TRACEPOINT-ANALYSIS.ch.md` — 单段 PROF 基线数据（本文引用的实测数字来源）
 > 状态：设计定稿（形态 A：双端记录 + 离线 join；口径：brpc IO 边界四点）
-> 实现状态：阶段 1（四点打点）+ 阶段 2（join 脚本）+ 阶段 3（字节偏移桥梁逐包归因）+ 阶段 4（软件栈阶段事件）+ 阶段 5（小包路径补齐：RxCqeData + UmqPostSend range 事件）已实现
+> 实现状态：阶段 1（四点打点）+ 阶段 2（join 脚本）+ 阶段 3（字节偏移桥梁逐包归因）+ 阶段 4（软件栈阶段事件）+ 阶段 5（小包路径补齐：RxCqeData + UmqPostSend range 事件）+ 阶段 6（fabric/软件栈逐 RPC 分离 + 游标重启分代 bridge）已实现
 > - brpc：`src/brpc/rpc_link_trace.{h,cpp}`（ring+flush+落盘）、`socket.cpp`（T1/T4）、`policy/baidu_rpc_protocol.cpp`（T3/T2）、`input_messenger.cpp` + `socket.h`（`_ub_rx_cursor` 连接级 RX 字节游标）；CMake/Bazel 均 glob 自动收编，零构建改动
 > - ubsocket：`src/ubsocket/csrc/profiling/trace/ubs_pkt_trace.{h,cpp}`（per-thread ring + flush 线程；阶段 4 增 `UbsStageId` 枚举 + `UbsStageTrace` + S 行落盘；阶段 5 增 `sn_count` 列支持 range 事件）、`ubsocket_data.cpp`（ubs_poll 交付点打 SN+游标）、`core/umq/umq_socket.h`（`delivered_bytes_` 游标）、`core/ubsocket_bigdata.cpp`（阶段 4 十处阶段事件插点；阶段 5 `UmqPostSend` 改打整批 range）、`core/umq/umq_share_jfr_epoll_runner_ops.cpp`（阶段 5 `SiftSocketEventsWithUmqBuffers` 插 `STAGE_RX_CQE_DATA`）
 > - 工具：`ubscomm/tools/trace/join_rpc_trace.py`（四点 join + 按 fd+byte_cursor 对齐 cid↔SN 的逐包分段归因 + 阶段事件聚合表/瀑布图）
@@ -407,6 +407,61 @@ SQ 额度（`SenderPostBudget`）裁剪，被裁尾部回滚（`FetchSubSeqNum`�
 `STAGE_RX_CQE_DATA` 仅插在 shared-JFR 主 umq 路径
 （`SiftSocketEventsWithUmqBuffers`），sub-umq RX 路径
 （`HandleSubUmqPollBuffers`）无此打点，该部署形态下小包 RX 黑盒仍在。
+
+### 阶段 6：fabric/软件栈逐 RPC 分离 + 游标重启分代 bridge（纯 join 侧）
+
+> **状态（2026-09-09）**：已实现（`join_rpc_trace.py` + `test_join_rpc_trace.py`
+> + `gen_flowchart.py`，零打点改动）。动机：① 4.4 的残差法只给
+> `wire_resid`（fabric+排队合量），无法回答"link_time 里多少在 wire、多少在
+> 本端软件栈"；② 实测发现 UMQ 在 brpc socket 存活期间重连会把 ubs 侧游标
+> （sn/bc）清零而 brpc `_ub_rx_cursor` 续计（或双端一起重启、fd 复用），单代
+> bridge 假设被打破后产生跨代错配（req_tail −78s 级、stage 段百秒级虚假时长）。
+
+**恒等分解**（全部软件项为同节点同时钟差值 → fabric 残差 θ 无关，与 3.1
+四点法同构）：
+
+```
+link_time = tx_req + rx_req + tx_rsp + rx_rsp + FAB_send
+tx_*  = 覆盖该方向 SN 的最后一个 UmqPostSend − T1/T4  （发送端钟，含 brpc TX 入口 gap）
+rx_*  = T3/T2 − 该方向 SN 上首个 RX 事件（S11/S5...）  （接收端钟，收割排队+唤醒+交付+切包）
+FAB_send = 残差 = 两条跨节点 SEND 腿 + 未打点排队
+FAB_read = Σ UmqPostRead->ReadCqe(+ReadCqe->ReadCqe) 对（bigdata READ wire 实测，
+           内嵌在 rx 项中，单列并从 SW 移到 FABRIC）
+SW_total = Σtx+Σrx − FAB_read;  FABRIC_total = FAB_send + FAB_read
+```
+
+`--split-fabric`：`θ̂ = (med(rx_first_req − s3_req) − med(rx_first_rsp −
+s3_rsp))/2`（4.4 滑窗估 θ 的全局中位数简化，对称流量假设），
+`fab_req = d_req − θ̂`、`fab_rsp = d_rsp + θ̂`，标注 APPROX，两者之和恒等于
+FAB_send。
+
+**分代 bridge**：pkt P 行与 brpc 消息按 `(ts, bc)` 排序（burst 内多消息共享同
+一 `received_us`，必须 bc 破平序，否则平序随机造成假代切分）后以"bc 跌幅超半
+且累计已过 1KB"切代；消息按时间就近归入 pkt 代窗口。每窗口游标偏移 δ：首个
+pkt 代用锚点中位数 `median(bc_msg − bc_cut-out前最后交付段)`（|δ|<64KB 归零
+——该量级是 brpc 读缓冲超前量，两侧游标坐标同源；≥64KB 才应用，对应 TCP
+socket 中途升级 UB 的出生错位），后续代用**精确累积** `δ_k = δ_{k-1} +
+maxbc_{k-1}`（重连不丢字节；锚点中位数被读缓冲超前量系统性拉低 KB~十KB 级，
+在低速代上会把消息边界平移毫秒级，故仅作交叉校验，偏差 ≥64KB 时
+`anchor-fallback`），代边界用 ±(10s,1s) 窗口级 bc 水位探测 brpc 是否同步重启
+（重启则 δ=0）；匹配按 `seg.bc + δ ≤ msg.bc`，归属后逐 cid 做 ±sanity 窗校
+验，任一段出窗整 cid 丢弃（`sanity_rejected` 计数）。stage/range 事件配对同
+样只接受 RPC 时间窗（T1/T2/T3/T4 ± `--sanity-window-ms`，各用本端时钟，绝
+不跨日志）内的事件，杜绝跨代 `(fd, sn)` 键碰撞。
+
+**θ 聚类过滤**：cid（bthread_id 值）在不同 brpc 进程间确定性重复（slot 按相
+同序列复用），server 日志可与另一次运行的 client 日志大面积假 join（实测
+17%）。真 join 满足 `T3−T1 = θ + O(link)`（单常数簇），假 join 散布数十秒：
+取 T3−T1 最密 1s 窗中位数为 θ̂，剔除偏离超 `--theta-window-s`（默认 10s）
+的行（`theta_rejected` 计数）。副作用：θ̂ 即双端时钟偏移，`--split-fabric`
+的单腿拆分在其上叠加 stage 级中位数修正。
+
+**已知限制**：首代出生错位 <64KB 时 δ 归零，由 sanity 窗兜底丢弃；累积 δ 依
+赖前代 P 行完整（ring 溢出丢代尾段会低估 maxbc，anchor 交叉校验会以
+`anchor-fallback` 兜底）；`tx_*` 含 brpc TX 入口 gap（批首可经
+`gap_t1_tx`/`gap_t4_tx` 子项单列，非批首不可分）；θ̂ 为全局单值，时钟漂移大
+或流量不对称时单腿拆分值仅供参考；`rx_*` 小幅为负属真实语义（brpc 在触发交
+付的 read 之前打 `received_us`，内联收割模式下首个 RX 事件晚于切包戳）。
 
 ---
 

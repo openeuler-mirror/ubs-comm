@@ -186,7 +186,7 @@ def run_join(args):
     cmd = [sys.executable, JOIN_SCRIPT,
            "--client", args.client_rpc, "--server", args.server_rpc,
            "--client-pkt", args.client_pkt, "--server-pkt", args.server_pkt,
-           "--top", "0"]
+           "--top", "0", "--split-fabric"]
     result = subprocess.run(cmd, capture_output=True, text=True)
     if result.returncode != 0:
         print("join_rpc_trace.py failed:", result.stderr, file=sys.stderr)
@@ -289,9 +289,15 @@ def calc_component_totals(data, prof_server, prof_client):
       brpc_server : T4 - T3 (measured, server clock)
       brpc_client : PROF serialize+deserialize+process_rsp, else None
       stage_total : link_time (通信栈 = e2e - server_prc, measured residual
-                    of the four-point trace), None when unavailable
+                     of the four-point trace), None when unavailable
       read_wire   : UmqPostRead->ReadCqe per-offer RDMA READ fabric time
-                    (bigdata only, same-node same-clock), else None
+                     (bigdata only, same-node same-clock), else None
+      sw_total / fabric_total : phase-6 per-RPC decomposition of link_time
+                     (SW_total = same-node software terms; FABRIC_total =
+                     theta-free SEND-leg residual + measured READ wire)
+      fab_req / fab_rsp : per-direction SEND leg latency, APPROX (theta
+                     estimated from medians under symmetric traffic; join
+                     runs with --split-fabric), else None
     """
     e2e = data.get("e2e", {}).get("avg", 0)
     server_prc = data.get("server_prc", {}).get("avg", 0)
@@ -315,6 +321,10 @@ def calc_component_totals(data, prof_server, prof_client):
 
     return {"brpc_server": server_prc, "brpc_client": client_brpc,
             "stage_total": ubs_umq_total, "read_wire": read_wire,
+            "sw_total": data.get("SW_total", {}).get("avg"),
+            "fabric_total": data.get("FABRIC_total", {}).get("avg"),
+            "fab_req": data.get("fab_req", {}).get("avg"),
+            "fab_rsp": data.get("fab_rsp", {}).get("avg"),
             "e2e": e2e}
 
 
@@ -531,7 +541,14 @@ def generate_svg(data, prof_server, prof_client, totals, output_path,
             parts.append(f'<line x1="{ax}" y1="{ay1}" x2="{ax}" y2="{ay2}" stroke="{STROKE}" stroke-width="1.5"/>')
             parts.append(f'<polygon points="{ax-4},{ay2} {ax+4},{ay2} {ax},{ay2+4}" fill="{STROKE}"/>')
 
-    # Wire arrows
+    # Wire arrows. With --split-fabric the join reports per-direction SEND
+    # leg latency (APPROX: theta estimated from medians under symmetric
+    # traffic); render it on the arrow, else keep the honest 未采集 label.
+    def wire_label(idx_char, val):
+        if val is None:
+            return f"{idx_char} URMA 未采集", 78
+        return f"{idx_char} URMA {val:.1f}us", 92
+
     last_row_c0 = len(row_heights) - 1
     wire_y = row_y(0, last_row_c0) + 19
     wire_x1, wire_x2 = COL_X[0] + BOX_W, COL_X[1]
@@ -541,8 +558,9 @@ def generate_svg(data, prof_server, prof_client, totals, output_path,
     parts.append(f'<line x1="{wire_mid-18}" y1="{wire_y}" x2="{wire_mid-18}" y2="{target_y}" stroke="{COMP_COLORS["urma"]}" stroke-width="2"/>')
     parts.append(f'<line x1="{wire_mid-18}" y1="{target_y}" x2="{wire_x2-7}" y2="{target_y}" stroke="{COMP_COLORS["urma"]}" stroke-width="2"/>')
     parts.append(f'<polygon points="{wire_x2-7},{target_y-4} {wire_x2-7},{target_y+4} {wire_x2},{target_y}" fill="{COMP_COLORS["urma"]}"/>')
-    parts.append(f'<rect x="{wire_mid-17}" y="{wire_y-30}" width="78" height="16" rx="3" fill="{COMP_COLORS["urma"]}"/>')
-    parts.append(f'<text x="{wire_mid+22}" y="{wire_y-22}" text-anchor="middle" font-size="10" font-weight="bold" fill="white">④ URMA 未采集</text>')
+    lab, lab_w = wire_label("④", totals.get("fab_req"))
+    parts.append(f'<rect x="{wire_mid-17}" y="{wire_y-30}" width="{lab_w}" height="16" rx="3" fill="{COMP_COLORS["urma"]}"/>')
+    parts.append(f'<text x="{wire_mid-17+lab_w/2}" y="{wire_y-22}" text-anchor="middle" font-size="10" font-weight="bold" fill="white">{lab}</text>')
 
     last_row_c2 = len(row_heights) - 1
     wire_y2 = row_y(2, last_row_c2) + 19
@@ -553,8 +571,9 @@ def generate_svg(data, prof_server, prof_client, totals, output_path,
     parts.append(f'<line x1="{wire_midb-18}" y1="{wire_y2}" x2="{wire_midb-18}" y2="{target_y2}" stroke="{COMP_COLORS["urma"]}" stroke-width="2"/>')
     parts.append(f'<line x1="{wire_midb-18}" y1="{target_y2}" x2="{wire_x2b-7}" y2="{target_y2}" stroke="{COMP_COLORS["urma"]}" stroke-width="2"/>')
     parts.append(f'<polygon points="{wire_x2b-7},{target_y2-4} {wire_x2b-7},{target_y2+4} {wire_x2b},{target_y2}" fill="{COMP_COLORS["urma"]}"/>')
-    parts.append(f'<rect x="{wire_midb-17}" y="{wire_y2-30}" width="78" height="16" rx="3" fill="{COMP_COLORS["urma"]}"/>')
-    parts.append(f'<text x="{wire_midb+22}" y="{wire_y2-22}" text-anchor="middle" font-size="10" font-weight="bold" fill="white">⑭ URMA 未采集</text>')
+    lab2, lab_w2 = wire_label("⑭", totals.get("fab_rsp"))
+    parts.append(f'<rect x="{wire_midb-17}" y="{wire_y2-30}" width="{lab_w2}" height="16" rx="3" fill="{COMP_COLORS["urma"]}"/>')
+    parts.append(f'<text x="{wire_midb-17+lab_w2/2}" y="{wire_y2-22}" text-anchor="middle" font-size="10" font-weight="bold" fill="white">{lab2}</text>')
 
     # Server recv → Server send
     last_row_c1 = len(row_heights_4) - 1
@@ -585,20 +604,25 @@ def generate_svg(data, prof_server, prof_client, totals, output_path,
         ("server处理 (T4-T3)", COMP_COLORS["brpc"], totals["brpc_server"], True),
         ("brpc client (e2e之外)", COMP_COLORS["brpc"], totals["brpc_client"], False),
         ("通信栈 (link_time)", COMP_COLORS["ubsocket"], totals["stage_total"], True),
+        ("├ 软件栈 (SW_total)", COMP_COLORS["ubsocket"], totals.get("sw_total"), True),
+        ("├ FABRIC (wire合计)", COMP_COLORS["urma"], totals.get("fabric_total"), True),
     ]
-    bar_x = 233
+    bar_x = 165
     for label, color, val, in_e2e in measured_items:
         parts.append(f'<rect x="{bar_x}" y="{sum_y+30}" width="11" height="11" rx="2" fill="{color}"/>')
         parts.append(f'<text x="{bar_x+18}" y="{sum_y+39}" dominant-baseline="central" font-size="11" fill="#333">{label}</text>')
-        parts.append(f'<text x="{bar_x+32}" y="{sum_y+57}" text-anchor="middle" font-size="12" fill="#555">{fmt_us(val)}</text>')
+        parts.append(f'<text x="{bar_x+60}" y="{sum_y+57}" text-anchor="middle" font-size="12" fill="#555">{fmt_us(val)}</text>')
         if val is not None and in_e2e and e2e > 0:
-            parts.append(f'<text x="{bar_x+32}" y="{sum_y+76}" text-anchor="middle" font-size="13" font-weight="bold" fill="{color}">{val / e2e * 100:.1f}%</text>')
+            parts.append(f'<text x="{bar_x+60}" y="{sum_y+76}" text-anchor="middle" font-size="13" font-weight="bold" fill="{color}">{val / e2e * 100:.1f}%</text>')
         elif val is not None:
-            parts.append(f'<text x="{bar_x+32}" y="{sum_y+76}" text-anchor="middle" font-size="10" fill="#999">prof实测</text>')
-        bar_x += 250
+            parts.append(f'<text x="{bar_x+60}" y="{sum_y+76}" text-anchor="middle" font-size="10" fill="#999">prof实测</text>')
+        bar_x += 195
     note = (f'注: e2e={e2e:.0f}us P99={data.get("e2e",{}).get("p99",0):.0f}us'
-            f'; 未采集=该路径无打点, 不做比例分摊'
-            f'; 阶段值优先端点实测, 否则取 join 合并均值')
+             f'; 未采集=该路径无打点, 不做比例分摊'
+             f'; 阶段值优先端点实测, 否则取 join 合并均值'
+             f'; SW/FABRIC 为逐RPC分解 link=tx+rx+tx+rx+FAB_send')
+    if totals.get("fab_req") is not None:
+        note += '; wire箭头=SEND腿 (theta估计, APPROX)'
     if totals["read_wire"] is not None:
         note += f'; READ wire={totals["read_wire"]:.1f}us/offer (⊂通信栈, 同节点实测)'
     parts.append(f'<text x="{W//2}" y="{sum_y+sum_h-8}" text-anchor="middle" font-size="10" fill="#999">{note}</text>')

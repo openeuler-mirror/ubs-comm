@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-"""Synthetic end-to-end test for join_rpc_trace.py phase-3 bridge and
-phase-4 stage events (S rows)."""
+"""Synthetic end-to-end test for join_rpc_trace.py phase-3 bridge,
+phase-4 stage events (S rows), phase-6 cursor-restart generations and the
+fabric-vs-software decomposition."""
 import os
 import subprocess
 import sys
@@ -127,6 +128,116 @@ server_pkt5 = "\n".join([
 ])
 
 
+# ---------------------------------------------------------------------------
+# Phase-6 fixture A: cursor-restart generations + delta alignment.
+# A UMQ reconnect under a surviving brpc socket resets the ubs-side cursor
+# (sn/bc restart at 0) while brpc's bc keeps counting. Server fd 7:
+#   pkt gen1: sn0/bc50000, sn1/bc100000, sn2/bc150000  (ts ~8.89e6..9.05e6)
+#   pkt gen2: sn0/bc50000, sn1/bc100000                (ts ~70.0e6..70.1e6)
+#   brpc T3:  cid400 bc100000, cid401 bc150000 (gen1 window)
+#             cid402 bc250000 (gen2 window; delta = 250000-100000 = 150000,
+#             above OFFSET_FLOOR_BYTES so it is applied, not snapped to 0)
+# S11 keys (7,0)/(7,1) collide across generations -- the RPC time window
+# must keep gen1 events out of cid402's group and vice versa (no bogus
+# RxCqeData->RxCqeData pair spanning the ~61s restart gap).
+client_rpc6 = "\n".join([
+    "1\t400\t5000\t9\t1000000\t0",
+    "2\t400\t5000\t9\t2000000\t300",
+    "1\t401\t5000\t9\t1050000\t0",
+    "2\t401\t5000\t9\t2500000\t600",
+    "1\t402\t5000\t9\t60000000\t0",
+    "2\t402\t5000\t9\t60500000\t900",
+])
+server_rpc6 = "\n".join([
+    "3\t400\t8000\t7\t9000000\t100000",
+    "4\t400\t8000\t7\t9200000\t0",
+    "3\t401\t8000\t7\t9100000\t150000",
+    "4\t401\t8000\t7\t9300000\t0",
+    "3\t402\t8000\t7\t70200000\t250000",
+    "4\t402\t8000\t7\t70300000\t0",
+])
+client_pkt6 = "\n".join([
+    "S\t11\t9\t500\t1945000",
+    "9\t500\t300\t1950000",
+    "S\t11\t9\t501\t2445000",
+    "9\t501\t600\t2450000",
+    "S\t11\t9\t502\t60445000",
+    "9\t502\t900\t60450000",
+])
+server_pkt6 = "\n".join([
+    # pkt gen1 (bc 50000/100000/150000)
+    "S\t11\t7\t0\t8888000",
+    "7\t0\t50000\t8890000",
+    "S\t11\t7\t1\t8893000",
+    "7\t1\t100000\t8895000",
+    "S\t11\t7\t2\t9048000",
+    "7\t2\t150000\t9050000",
+    # pkt gen2 after cursor restart (bc counts from 0 again)
+    "S\t11\t7\t0\t69995000",
+    "7\t0\t50000\t70000000",
+    "S\t11\t7\t1\t70095000",
+    "7\t1\t100000\t70100000",
+])
+
+# ---------------------------------------------------------------------------
+# Phase-6 fixture B: fabric-vs-software decomposition identity.
+# One SMALL_DATA RPC (cid500), server clock = client clock + 8ms (theta).
+#   T1=1000000  S1_req=1002000  S3_req(range)=1007000     -> tx_req  = 7us
+#   fab leg req = 15us -> S11_req=9022000, delivered=9027000, T3=9030000
+#                                                          -> rx_req  = 8us
+#   T4=9040000 (sprc=10us)  S1_rsp=9042000 S3_rsp=9046000 -> tx_rsp  = 6us
+#   fab leg rsp = 10us -> S11_rsp=1056000, delivered=1061000, T2=1064000
+#                                                          -> rx_rsp  = 8us
+#   e2e=64us link=54us; identity: 7+8+6+8+FAB_send=54 -> FAB_send=25us
+#   SW_total=29us FABRIC_total=25us (no READ on the small path)
+#   --split-fabric: d_req=8015us d_rsp=-7990us theta_hat=8002.5us
+#                   fab_req=fab_rsp=12.5us (APPROX, symmetric split)
+client_rpc7 = "\n".join([
+    "1\t500\t5000\t9\t1000000\t0",
+    "2\t500\t5000\t9\t1064000\t300",
+])
+server_rpc7 = "\n".join([
+    "3\t500\t8000\t7\t9030000\t1000",
+    "4\t500\t8000\t7\t9040000\t0",
+])
+client_pkt7 = "\n".join([
+    "S\t1\t9\t300\t1002000",
+    "S\t3\t9\t300\t1007000\t1",     # UmqPostSend range [300,300]
+    "S\t11\t9\t400\t1056000",
+    "9\t400\t300\t1061000",
+])
+server_pkt7 = "\n".join([
+    "S\t11\t7\t300\t9022000",
+    "7\t300\t1000\t9027000",
+    "S\t1\t7\t400\t9042000",
+    "S\t3\t7\t400\t9046000\t1",     # UmqPostSend range [400,400]
+])
+
+
+# ---------------------------------------------------------------------------
+# Phase-6 fixture C: theta-cluster false-join filter. cid values repeat
+# across brpc processes (deterministic bthread_id slot reuse), so a server
+# log from run B can "join" a client log from run A. Genuine joins have
+# T3-T1 = theta + O(ms): cid600/602 cluster at ~8ms; cid601's T3 is 50s
+# off (different run) and must be rejected.
+client_rpc8 = "\n".join([
+    "1\t600\t5000\t9\t1000000\t0",
+    "2\t600\t5000\t9\t2000000\t300",
+    "1\t601\t5000\t9\t1100000\t0",
+    "2\t601\t5000\t9\t2100000\t450",
+    "1\t602\t5000\t9\t1200000\t0",
+    "2\t602\t5000\t9\t2200000\t600",
+])
+server_rpc8 = "\n".join([
+    "3\t600\t8000\t7\t9000000\t1000",
+    "4\t600\t8000\t7\t9200000\t0",
+    "3\t601\t8000\t7\t50000000000\t1200",   # 50s off the theta cluster
+    "4\t601\t8000\t7\t50000500000\t0",
+    "3\t602\t8000\t7\t9300000\t1500",
+    "4\t602\t8000\t7\t9400000\t0",
+])
+
+
 def write(d, name, content):
     p = os.path.join(d, name)
     with open(p, "w") as f:
@@ -172,7 +283,13 @@ def main():
     check("csv header", hdr == ["cid", "e2e_us", "server_prc_us", "link_us",
                                 "req_nseg", "req_span_us", "req_tail_us",
                                 "rsp_nseg", "rsp_span_us", "rsp_tail_us",
-                                "wire_resid_us", "stage_total_us", "unattr_us"])
+                                "wire_resid_us", "stage_total_us", "unattr_us",
+                                "tx_req_us", "rx_req_us", "tx_rsp_us",
+                                "rx_rsp_us", "sw_total_us", "fab_send_us",
+                                "fab_read_us", "fabric_total_us",
+                                "gap_t1_tx_us", "gap_t4_tx_us",
+                                "wake_req_us", "wake_rsp_us",
+                                "fab_req_us", "fab_rsp_us"])
     r100 = {k: v for k, v in zip(hdr, lines[1].split(","))}
     r101 = {k: v for k, v in zip(hdr, lines[2].split(","))}
     check("cid100 link=300", r100["link_us"] == "300.00")
@@ -182,7 +299,9 @@ def main():
     check("cid100 rsp_tail=50us", r100["rsp_tail_us"] == "50.00")
     check("cid100 wire_resid=200us", r100["wire_resid_us"] == "200.00")
     check("cid100 no stage events -> empty cols",
-          r100["stage_total_us"] == "" and r100["unattr_us"] == "")
+          r100["stage_total_us"] == "" and r100["unattr_us"] == ""
+          and r100["tx_req_us"] == "" and r100["fab_send_us"] == ""
+          and r100["fabric_total_us"] == "")
     check("cid101 link=350", r101["link_us"] == "350.00")
     check("cid101 req_nseg=1", r101["req_nseg"] == "1")
     check("cid101 req_span=0", r101["req_span_us"] == "0.00")
@@ -264,7 +383,7 @@ def main():
         o5 = out5.stdout
         print(o5)
         check("phase5 joined 2 RPCs", "joined RPCs: 2" in o5)
-        check("range events counted (client)", "1 range evts" in o5)
+        check("range events counted (client)", "1 range fds" in o5)
         check("RxCqeData->delivered row", "RxCqeData->delivered" in o5)
         check("batch-head TrySenderPost->UmqPostSend row",
               "TrySenderPost->UmqPostSend" in o5)
@@ -288,6 +407,115 @@ def main():
         check("cid300 unattr=773.00", r300["unattr_us"] == "773.00")
         check("cid301 stage_total=10.00", r301["stage_total_us"] == "10.00")
         check("cid301 unattr=940.00", r301["unattr_us"] == "940.00")
+
+    # ------------------------------------------------------------------
+    # Phase-6 A: cursor-restart generations + delta-aligned bridge.
+    # cid402 lives in pkt gen2 (ubs cursor restarted, brpc kept counting):
+    # its segs must be found via delta=2000, and cross-generation (fd,sn)
+    # key collisions must not fabricate RxCqeData->RxCqeData pairs.
+    c6f = write(d, "rpc6_c.log", client_rpc6)
+    s6f = write(d, "rpc6_s.log", server_rpc6)
+    cp6 = write(d, "pkt6_c.log", client_pkt6)
+    sp6 = write(d, "pkt6_s.log", server_pkt6)
+    csv6 = os.path.join(d, "out6.csv")
+    out6 = subprocess.run(
+        [sys.executable, JOIN, "--client", c6f, "--server", s6f,
+         "--client-pkt", cp6, "--server-pkt", sp6, "--csv", csv6],
+        capture_output=True, text=True)
+    if out6.returncode != 0:
+        print(out6.stderr)
+        fails.append("phase6 gen run")
+    else:
+        o6 = out6.stdout
+        print(o6)
+        check("phase6 joined 3 RPCs", "joined RPCs: 3" in o6)
+        check("phase6 2 pkt gens detected", "2 pkt gens" in o6)
+        check("phase6 delta=150000 window noted", "delta=150000" in o6)
+        check("phase6 no sanity rejects", "sanity_rejected=0" in o6)
+        check("phase6 no cross-gen RxCqeData->RxCqeData",
+              "RxCqeData->RxCqeData" not in o6)
+        with open(csv6) as f:
+            l6 = f.read().strip().splitlines()
+        h6 = l6[0].split(",")
+        rows6 = {r[0]: r for r in (ln.split(",") for ln in l6[1:])}
+        r400 = dict(zip(h6, rows6["400"]))
+        r402 = dict(zip(h6, rows6["402"]))
+        check("cid400 req_nseg=2 (gen1)", r400["req_nseg"] == "2")
+        check("cid400 req_tail=105us", r400["req_tail_us"] == "105.00")
+        check("cid402 req_nseg=2 (gen2 via delta)", r402["req_nseg"] == "2")
+        check("cid402 req_tail=100us", r402["req_tail_us"] == "100.00")
+
+    # ------------------------------------------------------------------
+    # Phase-6 B: fabric-vs-software decomposition identity + theta split.
+    c7f = write(d, "rpc7_c.log", client_rpc7)
+    s7f = write(d, "rpc7_s.log", server_rpc7)
+    cp7 = write(d, "pkt7_c.log", client_pkt7)
+    sp7 = write(d, "pkt7_s.log", server_pkt7)
+    csv7 = os.path.join(d, "out7.csv")
+    out7 = subprocess.run(
+        [sys.executable, JOIN, "--client", c7f, "--server", s7f,
+         "--client-pkt", cp7, "--server-pkt", sp7, "--top", "1",
+         "--split-fabric", "--csv", csv7],
+        capture_output=True, text=True)
+    if out7.returncode != 0:
+        print(out7.stderr)
+        fails.append("phase7 decomp run")
+    else:
+        o7 = out7.stdout
+        print(o7)
+        check("phase7 joined 1 RPC", "joined RPCs: 1" in o7)
+        check("phase7 breakdown section", "Fabric vs Software breakdown" in o7)
+        check("phase7 coverage full", "full-identity RPCs = 1 (100.0%" in o7)
+        check("phase7 theta_hat", "theta_hat=8002.50us" in o7)
+        check("phase7 waterfall fab line", "fab vs sw:" in o7)
+        with open(csv7) as f:
+            l7 = f.read().strip().splitlines()
+        h7 = l7[0].split(",")
+        r500 = dict(zip(h7, l7[1].split(",")))
+        for col, want in (("e2e_us", "64.00"), ("server_prc_us", "10.00"),
+                          ("link_us", "54.00"),
+                          ("tx_req_us", "7.00"), ("rx_req_us", "8.00"),
+                          ("tx_rsp_us", "6.00"), ("rx_rsp_us", "8.00"),
+                          ("sw_total_us", "29.00"), ("fab_send_us", "25.00"),
+                          ("fab_read_us", "0.00"),
+                          ("fabric_total_us", "25.00"),
+                          ("gap_t1_tx_us", "2.00"), ("gap_t4_tx_us", "2.00"),
+                          ("wake_req_us", "5.00"), ("wake_rsp_us", "5.00"),
+                          ("req_tail_us", "3.00"), ("rsp_tail_us", "3.00"),
+                          ("wire_resid_us", "48.00"),
+                          ("fab_req_us", "12.50"), ("fab_rsp_us", "12.50")):
+            check("cid500 %s=%s" % (col, want), r500[col] == want)
+        check("cid500 identity sw+fabric=link",
+              abs(float(r500["sw_total_us"]) + float(r500["fabric_total_us"])
+                  - float(r500["link_us"])) < 1e-9)
+
+    # ------------------------------------------------------------------
+    # Phase-6 C: theta-cluster filter rejects cross-run false joins.
+    c8f = write(d, "rpc8_c.log", client_rpc8)
+    s8f = write(d, "rpc8_s.log", server_rpc8)
+    csv8 = os.path.join(d, "out8.csv")
+    out8 = subprocess.run(
+        [sys.executable, JOIN, "--client", c8f, "--server", s8f,
+         "--csv", csv8],
+        capture_output=True, text=True)
+    if out8.returncode != 0:
+        print(out8.stderr)
+        fails.append("phase6 theta-filter run")
+    else:
+        o8 = out8.stdout
+        print(o8)
+        check("theta filter kept 2 RPCs", "joined RPCs: 2" in o8)
+        check("theta filter rejected 1", "theta_rejected=1" in o8)
+        with open(csv8) as f:
+            l8 = f.read().strip().splitlines()
+        cids8 = {ln.split(",")[0] for ln in l8[1:]}
+        check("cid601 dropped from csv", cids8 == {"600", "602"})
+        # explicit opt-out keeps all three
+        out8b = subprocess.run(
+            [sys.executable, JOIN, "--client", c8f, "--server", s8f,
+             "--no-theta-filter"],
+            capture_output=True, text=True)
+        check("--no-theta-filter keeps 3", "joined RPCs: 3" in out8b.stdout)
 
     print("\n%s" % ("ALL PASS" if not fails else "FAILURES: %s" % fails))
     return 0 if not fails else 1

@@ -1099,6 +1099,9 @@ protected:
         MOCKER_CPP(::umq_stats_tp_perf_start).stubs().will(returnValue(0));
         MOCKER_CPP(::umq_stats_tp_perf_info_get).stubs().will(invoke(&FakeTpPerfInfoGet));
         MOCKER_CPP(::umq_stats_tp_perf_stop).stubs().will(returnValue(0));
+        /* ExportQbufPoolStatsTick 调 umq_qbuf_pool_info_get；UT 环境 qbuf pool 未初始化，
+         * 真实函数走 UMQ_VLOG_ERR → syslog → SIGSEGV。mock 返回 -1 跳过该路径。 */
+        MOCKER_CPP(::umq_qbuf_pool_info_get).stubs().will(returnValue(-1));
     }
 
     PrintStatsMgr *mgr_ = nullptr;
