@@ -682,6 +682,41 @@ TEST_F(AcceptorTest, AcceptAsync_NonUbsFd_QueuedThenPoppedWithAddress)
     GlobalMockObject::verify();
 }
 
+/* issue #6：非 UBS fd 的入队必须持 asyncCtx->lock——与协商线程池的持锁入队/出队并发。
+ * 验证方式：外部持有该锁时，worker 线程的非 UBS 入队阻塞等待，队列不出现新条目。 */
+TEST_F(AcceptorTest, AcceptAsync_NonUbsFd_PushWaitsForQueueLock)
+{
+    GlobalSetting::UBS_ACCEPTOR_ASYNC_ENABLED = true;
+    EpollMapper mapper(TEST_FD);
+    mapper.Add(TEST_EPOLL_FD);
+    MOCKER_CPP(::GetSocketEpollMapper).stubs().will(returnValue(&mapper));
+    MOCKER_CPP(&UbsocketWakeupEvent::Initialize).stubs().will(returnValue(0));
+    auto *aep = new AsyncEventPoll(TEST_EPOLL_FD);
+    EventPollPtr aepRef(aep);
+    ArraySet<EventPoll>::GetInstance().OverrideItem(TEST_EPOLL_FD, aep);
+    MOCKER(&SocketConnHelper::IsUbsConnection).stubs().will(returnValue(false));
+
+    /* 首次调用完成 wakeup 初始化（wakeup_ready 置位），后续调用不再进入 InitWakeupEvent 锁区 */
+    g_acceptResults.push_back({-1, EAGAIN});
+    ASSERT_EQ(acceptor_.Accept(MakeListenSocket(), nullptr, nullptr), -1);
+    ASSERT_NE(acceptor_.async_accept_, nullptr);
+
+    Locker guard(acceptor_.async_accept_->lock);
+    g_acceptResults.push_back({TEST_NEW_FD, 0});
+    g_acceptResults.push_back({-1, EAGAIN});
+    std::atomic<int> ret{-12345};
+    std::thread worker([this, &ret]() { ret = acceptor_.Accept(MakeListenSocket(), nullptr, nullptr); });
+    for (int i = 0; i < 50 && acceptor_.async_accept_->ready_queue.empty(); ++i) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    /* 无锁 push（旧代码）会在锁被持有期间落队列；持锁入队则队列始终为空 */
+    EXPECT_EQ(acceptor_.async_accept_->ready_queue.empty(), true);
+    guard.Unlock();
+    worker.join();
+    EXPECT_EQ(ret.load(), TEST_NEW_FD);
+    GlobalMockObject::verify();
+}
+
 /* 抽干边界: 已抽取 ≥1 个 fd 后, 内核 accept 遇非 EAGAIN 错误(如 EMFILE)
  * ——不直接上抛错误(仅 accepted_count==0 时上抛), 而是退出循环,
  * 从 ready 队列弹出已入队连接交付上层, 防已提取连接滞留 */
