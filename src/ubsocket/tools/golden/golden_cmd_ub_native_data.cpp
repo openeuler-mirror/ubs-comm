@@ -1594,6 +1594,7 @@ int SubCommandUbNativeData::DoExecute() noexcept
         ::setenv("UBSOCKET_SIZE_CLASS_COUNT", "2", 1);
         ::setenv("UBSOCKET_TX_UNIFIED_POLL_ENABLED", "true", 0);
         ::setenv("UBS_READ_GEN_CHECK_ENABLED", "true", 0);
+        ::setenv("UBSOCKET_JETTY_POOL_SIZE", "100", 1);
 
         if (ubsocket_init(&options) != 0) {
             std::cout << "Inner error: initialize ubsocket failed" << std::endl;
