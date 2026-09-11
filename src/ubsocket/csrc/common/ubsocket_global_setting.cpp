@@ -41,7 +41,7 @@ uint32_t GlobalSetting::UBS_TX_DEPTH = 255;
 uint32_t GlobalSetting::UBS_RX_DEPTH = 2048;
 std::atomic<bool> GlobalSetting::UBS_EXITING{false};
 bool GlobalSetting::UBS_TX_UNIFIED_POLL_ENABLED = true; /* unified poller default on */
-bool GlobalSetting::UBS_TX_POLLER_ACTIVE_YIELD = true;
+bool GlobalSetting::UBS_TX_POLLER_ACTIVE_YIELD = false;
 uint32_t GlobalSetting::UBS_TX_POLLER_SPIN_ROUNDS = 64;
 uint32_t GlobalSetting::UBS_TX_POLLER_BACKOFF_MAX_US = 200;
 uint32_t GlobalSetting::UBS_TX_POLLER_FALLBACK_MS = 100;
