@@ -77,6 +77,8 @@ uint32_t GlobalSetting::UBS_TX_STAT_HEARTBEAT_SEC = UBSOCKET_TX_STAT_HEARTBEAT_S
 bool GlobalSetting::UBS_BACKUP_LINK_ENABLED = true;
 LinkSelectionPolicy GlobalSetting::LINK_SELECTION_POLICY = LinkSelectionPolicy::BONDING_BACKUP;
 uint32_t GlobalSetting::UBS_PORT_COOLDOWN_SEC = 60;
+uint32_t GlobalSetting::UBS_POLL_BATCH_MAX = POLL_BATCH_MAX;
+uint32_t GlobalSetting::UBS_MAX_EPOLL_WAIT_COUNT = 128;
 
 /* environment variable name */
 #define ENV_MONITOR_ENABLE "UBSOCKET_MONITOR_ENABLE"
@@ -132,6 +134,8 @@ uint32_t GlobalSetting::UBS_PORT_COOLDOWN_SEC = 60;
 #define ENV_BIG_PIN_TIMEOUT_MARGIN_MS "UBS_BIG_PIN_TIMEOUT_MARGIN_MS"
 #define ENV_GRACE_MS "UBS_GRACE_MS"
 #define ENV_BIG_CTRL_RESERVED_SLOTS "UBSOCKET_BIG_CTRL_RESERVED_SLOTS"
+#define ENV_POLL_BATCH_MAX "UBSOCKET_POLL_BATCH_MAX"
+#define ENV_MAX_EPOLL_WAIT_COUNT "UBSOCKET_MAX_EPOLL_WAIT_COUNT"
 
 void GlobalSetting::AddRules() noexcept
 {
@@ -151,7 +155,7 @@ void GlobalSetting::AddRules() noexcept
         {ENV_SPLIT_TRACE_DRAIN_INTERVAL_MS, false, 1, 10000},
         {ENV_UBS_THREAD_POOL_SIZE, false, 1, UINT32_MAX},
         {ENV_PORT_COOLDOWN_SEC, false, 1, 300},
-        {ENV_TX_POLLER_SPIN_ROUNDS, false, 1, 4096},
+        {ENV_TX_POLLER_SPIN_ROUNDS, false, 1, 640000},
         {ENV_TX_POLLER_BACKOFF_MAX_US, false, 1, 10000},
         {ENV_TX_POLLER_FALLBACK_MS, false, 1, 1000},
         {ENV_TX_POLLER_FAST_PERIOD_US, false, 1, 100000},
@@ -163,6 +167,8 @@ void GlobalSetting::AddRules() noexcept
         {ENV_BIG_CTRL_RESERVED_SLOTS, false, 0, 64},
         {ENV_RX_BATCH_PRINT_THRESHOLD, false, 0, UINT32_MAX},
         {ENV_RNR_FATAL_TIMEOUT_MS, false, 0, 600000},
+        {ENV_POLL_BATCH_MAX, false, 1, POLL_BATCH_MAX},
+        {ENV_MAX_EPOLL_WAIT_COUNT, false, 1, 128},
     };
 
     /* str enum rules: name, required, enum */
@@ -462,6 +468,14 @@ Result GlobalSetting::LoadEnv() noexcept
     if (GetEnvAndValidate(ENV_BIG_CTRL_RESERVED_SLOTS, envValue)) {
         UBS_BIG_CTRL_RESERVED_SLOTS = static_cast<uint32_t>(envValue);
     }
+    if (GetEnvAndValidate(ENV_POLL_BATCH_MAX, envValue)) {
+        UBS_POLL_BATCH_MAX = static_cast<uint32_t>(envValue);
+    }
+    if (GetEnvAndValidate(ENV_MAX_EPOLL_WAIT_COUNT, envValue)) {
+        UBS_MAX_EPOLL_WAIT_COUNT = static_cast<uint32_t>(envValue);
+    }
+    UBS_VLOG_INFO("[GlobalSetting] UBS_POLL_BATCH_MAX=%u, UBS_MAX_EPOLL_WAIT_COUNT=%u, UBS_TX_POLLER_SPIN_ROUNDS=%u\n",
+                  UBS_POLL_BATCH_MAX, UBS_MAX_EPOLL_WAIT_COUNT, UBS_TX_POLLER_SPIN_ROUNDS);
     /* 预留数必须显著小于 SQ 深度，否则数据路径额度不足（单条 READ 链最长
      * UBS_SEG_MAX=32 个 WR，额度长期低于链长会饿死 READ）。越界时告警并关闭。 */
     if (UBS_BIG_CTRL_RESERVED_SLOTS != 0 && UBS_BIG_CTRL_RESERVED_SLOTS >= UBS_TX_DEPTH / 2) {

@@ -52,7 +52,7 @@ int DataRxOps::PollRx(const SocketPtr &sock)
     umq_buf_t *buf[POLL_BATCH_MAX];
     int poll_num = 0;
     if (poll_) {
-        poll_num = GetQbuf(sock, buf, POLL_BATCH_MAX);
+        poll_num = GetQbuf(sock, buf, GlobalSetting::UBS_POLL_BATCH_MAX);
         if (poll_num < 0) {
             UBS_VLOG_ERR("ReadV GetQbuf() failed, fd: %d, ret: %d, errno: %d, errmsg: %s\n", OwnerFd(), -1, errno,
                          Func::Error2Str(errno));
@@ -440,7 +440,7 @@ void DataRxOps::FlushRx(Socket *sock, uint32_t timeout_ms)
         umq_io_option_t poll_option = {UMQ_IO_OPTION_FLAG_DIRECTION, UMQ_IO_RX,
                                        UmqSetting::UMQ_IO_OPTION_DEFAULT_TP_HANDLE_IDX};
         PROF_START(UMQ_POLL_READ);
-        poll_cnt = UmqApi::umq_poll(OwnerUmqh(), &poll_option, buf, POLL_BATCH_MAX);
+        poll_cnt = UmqApi::umq_poll(OwnerUmqh(), &poll_option, buf, GlobalSetting::UBS_POLL_BATCH_MAX);
         if (poll_cnt < 0) {
             PROF_END(UMQ_POLL_READ, false);
             UBS_VLOG_ERR("[UMQ_API] umq_poll() failed for RX flush, local umq: %llu, ret: %d\n",

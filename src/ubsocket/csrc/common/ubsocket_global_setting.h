@@ -204,6 +204,13 @@ public:
     // 故障 port 口冷却时间
     static uint32_t UBS_PORT_COOLDOWN_SEC;
 
+    /* 运行时可配的 poll/epoll 批量参数（环境变量覆盖，上限受编译时常量约束）：
+     * UBS_POLL_BATCH_MAX — umq_poll 单次批量，默认 256，上限 POLL_BATCH_MAX
+     * UBS_MAX_EPOLL_WAIT_COUNT — epoll_wait/umq_poll 单次批量，默认 128，上限 MAX_EPOLL_WAIT_COUNT
+     * MAX_ACTIVE_ROUNDS 复用 UBS_TX_POLLER_SPIN_ROUNDS（环境变量 UBSOCKET_TX_POLLER_SPIN_ROUNDS） */
+    static uint32_t UBS_POLL_BATCH_MAX;
+    static uint32_t UBS_MAX_EPOLL_WAIT_COUNT;
+
     // 进程退出标志（见 MarkExiting/IsExiting）
     static std::atomic<bool> UBS_EXITING;
 };
