@@ -133,7 +133,6 @@ ssize_t ubs_post(int fd, const ubs_data_list_t *data_list)
         if (GlobalSetting::UBS_MONITOR_ENABLE && big_ret > 0) {
             SocketBasePtr sockptr = RefConvert<Socket, SocketBase>(holder);
             if (auto *mgr = sockptr->GetStatsMgr()) {
-                mgr->UpdateTraceStats(Statistics::StatsMgr::TX_PACKET_COUNT, static_cast<uint32_t>(big_ret));
                 uint32_t tx_bytes = 0;
                 for (ssize_t i = 0; i < big_ret; ++i) {
                     tx_bytes += data_list->segments[i].len;
@@ -245,6 +244,12 @@ int ubs_poll(int fd, ubs_data_list_t *out)
             UmqApi::umq_buf_free(qbuf);
             continue;
         }
+        if (GlobalSetting::UBS_MONITOR_ENABLE) {
+            SocketBasePtr sockptr = RefConvert<Socket, SocketBase>(holder);
+            if (auto *mgr = sockptr->GetStatsMgr()) {
+                mgr->UpdateTraceStats(Statistics::StatsMgr::RX_PACKET_COUNT, 1);
+            }
+        }
         /* Big-data control messages (READ_OFFER/READ_DONE/READ_ABORT) carry
          * imm_data bit 20 set (UBS_IMM_BIG_CTRL_BIT). Only packets so marked
          * are dispatched to the bigdata engine; ordinary SMALL_DATA falls
@@ -331,7 +336,6 @@ int ubs_poll(int fd, ubs_data_list_t *out)
     if (GlobalSetting::UBS_MONITOR_ENABLE) {
         SocketBasePtr sockptr = RefConvert<Socket, SocketBase>(holder);
         if (auto *mgr = sockptr->GetStatsMgr()) {
-            mgr->UpdateTraceStats(Statistics::StatsMgr::RX_PACKET_COUNT, filled);
             uint32_t rx_bytes = 0;
             for (uint16_t i = 0; i < filled; ++i) {
                 rx_bytes += out->segments[i].len;

@@ -152,6 +152,10 @@ public:
     inline static std::atomic<uint32_t> mConnCount{0};
     inline static std::atomic<uint32_t> mActiveConnCount{0};
     inline static std::atomic<uint32_t> mReTxCount{0};
+    inline static std::atomic<uint64_t> mTxPacketCount{0};
+    inline static std::atomic<uint64_t> mRxPacketCount{0};
+    inline static std::atomic<uint64_t> mTxByteCount{0};
+    inline static std::atomic<uint64_t> mRxByteCount{0};
     inline static std::mutex gTpPerfSeqMutex;
 
     static uint32_t GetConnCount()
@@ -169,10 +173,6 @@ public:
         return mReTxCount.load(std::memory_order_relaxed);
     }
 
-    /* Aggregated per-socket totals (summed across all UmqSocket in ArraySet).
-     * Filled by AggregatePerSocketStats() before OutputAllStats() so the KPI
-     * JSON includes sendPackets/receivePackets/sendBytes/receiveBytes/errorPackets/
-     * lostPackets without relying on the deleted global atomics. */
     struct AggregatedStats {
         uint64_t sendPackets = 0;
         uint64_t receivePackets = 0;
@@ -212,16 +212,16 @@ public:
             << "\":" << mReTxCount.load() << ",";
         oss << "\""
             << "sendPackets"
-            << "\":" << agg.sendPackets << ",";
+            << "\":" << mTxPacketCount.load() << ",";
         oss << "\""
             << "receivePackets"
-            << "\":" << agg.receivePackets << ",";
+            << "\":" << mRxPacketCount.load() << ",";
         oss << "\""
             << "sendBytes"
-            << "\":" << agg.sendBytes << ",";
+            << "\":" << mTxByteCount.load() << ",";
         oss << "\""
             << "receiveBytes"
-            << "\":" << agg.receiveBytes << ",";
+            << "\":" << mRxByteCount.load() << ",";
         oss << "\""
             << "errorPackets"
             << "\":" << agg.errorPackets << ",";
@@ -235,8 +235,6 @@ public:
 
     static void UpdateReTxCount(umq_trans_mode_t umq_trans_mode);
 
-    /* Sum per-socket Recorder values across all UmqSocket in ArraySet<Socket>.
-     * Implemented in statistics.cpp (has access to ArraySet and UmqSocket). */
     static void AggregatePerSocketStats(AggregatedStats &out);
 
     // data plane interface, caller ensure input validation
@@ -252,9 +250,33 @@ public:
                 break;
 
             case RX_PACKET_COUNT:
+                mRxPacketCount.fetch_add(value, std::memory_order_relaxed);
+                if (m_recorder_vec != nullptr) {
+                    (*m_recorder_vec)[type].Update(value);
+                }
+                break;
+
             case TX_PACKET_COUNT:
+                mTxPacketCount.fetch_add(value, std::memory_order_relaxed);
+                if (m_recorder_vec != nullptr) {
+                    (*m_recorder_vec)[type].Update(value);
+                }
+                break;
+
             case RX_BYTE_COUNT:
+                mRxByteCount.fetch_add(value, std::memory_order_relaxed);
+                if (m_recorder_vec != nullptr) {
+                    (*m_recorder_vec)[type].Update(value);
+                }
+                break;
+
             case TX_BYTE_COUNT:
+                mTxByteCount.fetch_add(value, std::memory_order_relaxed);
+                if (m_recorder_vec != nullptr) {
+                    (*m_recorder_vec)[type].Update(value);
+                }
+                break;
+
             case BIGDATA_CTRL_RECV_COUNT:
             case BIGDATA_READ_COUNT:
             case BIGDATA_CTRL_SEND_COUNT:

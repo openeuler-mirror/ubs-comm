@@ -2708,6 +2708,11 @@ bool UbsBigdata::TrySenderPost(int fd, const ubs_data_list_t *data_list, ssize_t
             tx_ops->tx_queue_avail_num_.fetch_sub(static_cast<uint16_t>(accepted_bufs), std::memory_order_acq_rel);
         }
         TxCqePoller::Instance().MarkActive(umq_sock);
+        if (GlobalSetting::UBS_MONITOR_ENABLE) {
+            if (auto *mgr = umq_sock->GetStatsMgr()) {
+                mgr->UpdateTraceStats(Statistics::StatsMgr::TX_PACKET_COUNT, static_cast<uint32_t>(accepted_bufs));
+            }
+        }
     }
 
     /* Translate accepted buf count back to accepted input segment count (§5.1).
