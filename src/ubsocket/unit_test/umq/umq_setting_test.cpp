@@ -32,7 +32,6 @@ constexpr const char *ENV_TLS_TINY_POOL_DEPTH = "UBSOCKET_UMQ_TLS_TINY_POOL_DEPT
 constexpr const char *ENV_SCHEDULE_POLICY = "UBSOCKET_SCHEDULE_POLICY";
 constexpr const char *ENV_UB_TRANS_MODE = "UBSOCKET_UB_TRANS_MODE";
 constexpr const char *ENV_FLOW_CONTROL_ENABLED = "UBSOCKET_FLOW_CONTROL_ENABLE";
-constexpr const char *ENV_RANDOM_ROUTE = "UBSOCKET_RANDOM_ROUTE";
 constexpr const char *ENV_LINK_PRIORITY = "UBSOCKET_LINK_PRIORITY";
 constexpr const char *ENV_TP_TYPE = "UBSOCKET_JETTY_TYPE";
 constexpr const char *ENV_TP_POOL_SIZE = "UBSOCKET_JETTY_POOL_SIZE";
@@ -55,7 +54,6 @@ constexpr const char *ALL_ENV_NAMES[] = {ENV_INITIAL_CREDIT,
                                          ENV_SCHEDULE_POLICY,
                                          ENV_UB_TRANS_MODE,
                                          ENV_FLOW_CONTROL_ENABLED,
-                                         ENV_RANDOM_ROUTE,
                                          ENV_LINK_PRIORITY,
                                          ENV_TP_TYPE,
                                          ENV_TP_POOL_SIZE,
@@ -123,7 +121,6 @@ void ResetStatics()
     UmqSetting::UMQ_UB_TP_MODE = UMQ_TM_RM;
     UmqSetting::UMQ_UB_TP_TYPE = UMQ_TP_TYPE_RTP;
     UmqSetting::UMQ_FLOW_CONTROL_ENABLE = false;
-    UmqSetting::UMQ_RANDOM_ROUTE = true;
     UmqSetting::UMQ_LINK_PRIORITY = UBSOCKET_LINK_PRIORITY_DEFAULT;
     UmqSetting::UMQ_TP_TYPE = POOL;
     UmqSetting::UMQ_TP_POOL_SIZE = DEFAULT_TP_POOL_SIZE;
@@ -173,7 +170,6 @@ TEST_F(UmqSettingTest, LoadEnv_NoEnvSet_KeepsDefaults)
     EXPECT_EQ(UmqSetting::UMQ_TP_POOL_SIZE, DEFAULT_TP_POOL_SIZE);
     EXPECT_EQ(UmqSetting::UMQ_LINK_PRIORITY, UBSOCKET_LINK_PRIORITY_DEFAULT);
     EXPECT_FALSE(UmqSetting::UMQ_FLOW_CONTROL_ENABLE);
-    EXPECT_TRUE(UmqSetting::UMQ_RANDOM_ROUTE);
     EXPECT_EQ(UmqSetting::UMQ_DEV_SCHEDULE_POLICY_NAME, "affinity_priority");
     EXPECT_EQ(UmqSetting::UMQ_DEV_SCHEDULE_POLICY, CPU_AFFINITY_PRIORITY);
     EXPECT_EQ(UmqSetting::UMQ_UB_TRANS_MODE, RM_TP);
@@ -222,7 +218,6 @@ TEST_F(UmqSettingTest, LoadEnv_AllStrEnvSet_AppliesAll)
     SetEnv(ENV_TINY_POOL_BLOCK_SIZE, "4K");
     SetEnv(ENV_TP_TYPE, "single");
     SetEnv(ENV_FLOW_CONTROL_ENABLED, "true");
-    SetEnv(ENV_RANDOM_ROUTE, "false");
     SetEnv(ENV_SCHEDULE_POLICY, "rr");
     SetEnv(ENV_UB_TRANS_MODE, "RM_CTP");
     SetEnv(ENV_BLOCK_TYPE, "large");
@@ -232,7 +227,6 @@ TEST_F(UmqSettingTest, LoadEnv_AllStrEnvSet_AppliesAll)
     EXPECT_EQ(UmqSetting::UMQ_TINY_POOL_BLOCK_SIZE, TINY_BLOCK_SIZE_4K);
     EXPECT_EQ(UmqSetting::UMQ_TP_TYPE, SINGLE);
     EXPECT_TRUE(UmqSetting::UMQ_FLOW_CONTROL_ENABLE);
-    EXPECT_FALSE(UmqSetting::UMQ_RANDOM_ROUTE);
     EXPECT_EQ(UmqSetting::UMQ_DEV_SCHEDULE_POLICY_NAME, "rr");
     EXPECT_EQ(UmqSetting::UMQ_DEV_SCHEDULE_POLICY, ROUND_ROBIN);
     EXPECT_EQ(UmqSetting::UMQ_UB_TRANS_MODE, RM_CTP);

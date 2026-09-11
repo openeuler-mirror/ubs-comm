@@ -31,7 +31,6 @@ namespace umq {
 #define ENV_UMQ_SCHEDULE_POLICY "UBSOCKET_SCHEDULE_POLICY"
 #define ENV_UMQ_UB_TRANS_MODE "UBSOCKET_UB_TRANS_MODE"
 #define ENV_UMQ_FLOW_CONTROL_ENABLED "UBSOCKET_FLOW_CONTROL_ENABLE"
-#define ENV_UMQ_RANDOM_ROUTE "UBSOCKET_RANDOM_ROUTE"
 #define ENV_UMQ_LINK_PRIORITY "UBSOCKET_LINK_PRIORITY"
 #define ENV_UMQ_TP_TYPE "UBSOCKET_JETTY_TYPE"
 #define ENV_UMQ_TP_POOL_SIZE "UBSOCKET_JETTY_POOL_SIZE"
@@ -88,7 +87,6 @@ umq_tp_mode_t UmqSetting::UMQ_UB_TP_MODE = UMQ_TM_RM;
 umq_tp_type_t UmqSetting::UMQ_UB_TP_TYPE = UMQ_TP_TYPE_RTP;
 bool UmqSetting::UMQ_IS_BONDING = false;
 bool UmqSetting::UMQ_FLOW_CONTROL_ENABLE = false;
-bool UmqSetting::UMQ_RANDOM_ROUTE = true;
 int8_t UmqSetting::UMQ_LINK_PRIORITY = UBSOCKET_LINK_PRIORITY_DEFAULT;
 pool_type_t UmqSetting::UMQ_TP_TYPE = POOL;
 uint32_t UmqSetting::UMQ_TP_POOL_SIZE = 800;
@@ -122,7 +120,6 @@ void UmqSetting::AddRules() noexcept
                                     {ENV_UMQ_SCHEDULE_POLICY, false, "rr|affinity|affinity_priority"},
                                     {ENV_UMQ_UB_TRANS_MODE, false, "RC_TP|RM_TP|RM_CTP|RC_CTP"},
                                     {ENV_UMQ_FLOW_CONTROL_ENABLED, false, "true|false"},
-                                    {ENV_UMQ_RANDOM_ROUTE, false, "true|false"},
                                     {ENV_UMQ_TP_TYPE, false, "single|pool"}};
 
     for (auto &item : rules_int64) {
@@ -215,11 +212,6 @@ Result UmqSetting::LoadEnv() noexcept
 
     if (GS::GetEnvAndValidate(ENV_UMQ_FLOW_CONTROL_ENABLED, strEnvValue)) {
         UMQ_FLOW_CONTROL_ENABLE = Func::BoolFromStr(strEnvValue);
-    }
-
-    if (GS::GetEnvAndValidate(ENV_UMQ_RANDOM_ROUTE, strEnvValue)) {
-        UMQ_RANDOM_ROUTE = Func::BoolFromStr(strEnvValue);
-        UBS_VLOG_DEBUG("Current random route setting: %d\n", UMQ_RANDOM_ROUTE ? 1 : 0);
     }
 
     if (GS::GetEnvAndValidate(ENV_UMQ_SCHEDULE_POLICY, strEnvValue)) {
