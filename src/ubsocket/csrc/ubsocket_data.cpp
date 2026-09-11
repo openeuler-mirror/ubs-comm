@@ -59,7 +59,15 @@ ALWAYS_INLINE Block *AdoptQbufAsPollBlock(umq_buf_t *qbuf)
     if (qbuf->headroom_size < sizeof(Block)) {
         return nullptr;
     }
-    char *data = qbuf->buf_data;
+    /* 与 ubs_poll 的 seg.start_pos 保持同一偏移语义 —— gen_check 路径下
+     * FinalizeIo 不移动 buf_data, 而是用 headroom_size(+8)记录 gen 前缀;
+     * 这里必须同样跳过 gen, 否则 Block 会放在 buf_data-32(gen 起始处),
+     * 与 brpc AdoptUbsPollSegment 在 payload-32 放置的 Block 重叠, 且 Block->data
+     * 指向 gen(错位 8B)。gen_off = headroom_size - sizeof(Block) = 8(gen)/0(普通)。 */
+    const uint16_t gen_off = (qbuf->headroom_size > sizeof(Block))
+                                 ? static_cast<uint16_t>(qbuf->headroom_size - sizeof(Block))
+                                 : 0;
+    char *data = qbuf->buf_data + gen_off;
     return new (data - sizeof(Block)) Block(data, qbuf->data_size);
 }
 
@@ -284,7 +292,12 @@ int ubs_poll(int fd, ubs_data_list_t *out)
         seg.block = block;
         seg.offset = 0;
         seg.len = qbuf->data_size;
-        seg.start_pos = qbuf->buf_data;
+        /* headroom_size > sizeof(Block) 表示 FinalizeIo 剥离了 gen,
+         * buf_data 仍指向 gen 起始, seg.start_pos 需跳过 gen 到 payload 起始。
+         * gen_offset = headroom_size - sizeof(Block) = 8 (gen_check) 或 0 (正常)。 */
+        const uint16_t gen_offset = qbuf->headroom_size > sizeof(Block) ?
+            static_cast<uint16_t>(qbuf->headroom_size - sizeof(Block)) : 0;
+        seg.start_pos = qbuf->buf_data + gen_offset;
         seg.user_ctx = reinterpret_cast<uint64_t>(qbuf);
         uint32_t seg_sn = 0;
         if (qbuf->qbuf_ext != nullptr) {
