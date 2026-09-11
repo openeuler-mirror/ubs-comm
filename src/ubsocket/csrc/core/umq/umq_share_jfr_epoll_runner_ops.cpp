@@ -94,7 +94,6 @@ ALWAYS_INLINE int UmqShareJfrEpollRunnerOps::ProcessOneEvent(const struct epoll_
          *          which interleaves RX quantum + TX sweep. */
         if (!GlobalSetting::UBS_TX_UNIFIED_POLL_ENABLED) {
             auto ret = ProcessShareJfrEvent(event, main_umq, event_data.event_data.type == RUNNER_EVENT_TYPE_SHARE_JFR);
-            traceTime_.process_share_jfr_end_timestamp_ = ubsocket_get_timeNs_compile();
             return ret;
         }
         bool shouldRearm = (event_data.event_data.type == RUNNER_EVENT_TYPE_SHARE_JFR);
@@ -122,7 +121,6 @@ ALWAYS_INLINE int UmqShareJfrEpollRunnerOps::ProcessOneEvent(const struct epoll_
                            static_cast<unsigned long long>(main_umq), total_polled, rx_batch_threshold,
                            static_cast<unsigned long long>(elapsed_us));
         }
-        traceTime_.process_share_jfr_end_timestamp_ = ubsocket_get_timeNs_compile();
         return 0;
     }
 
@@ -196,11 +194,10 @@ ALWAYS_INLINE int UmqShareJfrEpollRunnerOps::ProcessShareJfrEvent(const struct e
 
     // Rearm the interrupt after poll processing
 do_rearm:
-    traceTime_.umq_rearm_start_timestamp_ = ubsocket_get_timeNs_compile();
     if (should_rearm_interrupt && UNLIKELY(ProcessMainUmqRearm(main_umq) < 0)) {
         ret = -1;
     }
-    traceTime_.umq_rearm_end_timestamp_ = ubsocket_get_timeNs_compile();
+
     /* Post-rearm poll: catch CQEs that raced the ack→rearm window. */
     if (should_rearm_interrupt && ret == 0) {
         if (!RxPollQuantum(main_umq, &total_polled)) {
@@ -245,13 +242,12 @@ bool UmqShareJfrEpollRunnerOps::RxPollQuantum(uint64_t main_umq, int *total_poll
     traced_socket_fds_.clear();
     socket_first_sns_.clear();
     umq_buf_t *buf[MAX_EPOLL_WAIT_COUNT];
-    traceTime_.umq_poll_start_timestamp_ = ubsocket_get_timeNs_compile();
     umq_io_option_t poll_option = {UMQ_IO_OPTION_FLAG_DIRECTION, UMQ_IO_RX,
                                    UmqSetting::UMQ_IO_OPTION_DEFAULT_TP_HANDLE_IDX,
-                                   traceTime_.umq_poll_start_timestamp_};
+                                   0};
     auto pollNum = UmqApi::umq_poll(main_umq, &poll_option, buf,
                                     GlobalSetting::UBS_MAX_EPOLL_WAIT_COUNT);
-    traceTime_.umq_poll_end_timestamp_ = ubsocket_get_timeNs_compile();
+
     if (UNLIKELY(pollNum < 0)) {
         int savedErrno = errno;
         errno = UmqErrnoConverter::Convert(UmqOperation::READV, pollNum, savedErrno);
@@ -363,10 +359,9 @@ bool UmqShareJfrEpollRunnerOps::RxPollQuantum(uint64_t main_umq, int *total_poll
         umq_buf_t *rx_buf_list = UmqSetting::MergeBufLists(sc_lists, sc_counts, UMQ_SIZE_CLASS_MAX);
         if (LIKELY(rx_buf_list != nullptr)) {
             umq_buf_t *bad_qbuf = nullptr;
-            traceTime_.umq_post_start_timestamp_ = ubsocket_get_timeNs_compile();
-            umq_io_option_t io_rx_option = {UMQ_IO_OPTION_FLAG_DIRECTION | UMQ_IO_OPTION_FLAG_TAG_TIMESTAMP, UMQ_IO_RX,
+            umq_io_option_t io_rx_option = {UMQ_IO_OPTION_FLAG_DIRECTION, UMQ_IO_RX,
                                             UmqSetting::UMQ_IO_OPTION_DEFAULT_TP_HANDLE_IDX,
-                                            traceTime_.umq_post_start_timestamp_};
+                                            0};
             if (UmqApi::umq_post(main_umq, rx_buf_list, &io_rx_option, &bad_qbuf) != UMQ_SUCCESS) {
                 int savedErrno = errno;
                 errno = UmqErrnoConverter::Convert(UmqOperation::READV, UMQ_FAIL, savedErrno);
@@ -376,11 +371,9 @@ bool UmqShareJfrEpollRunnerOps::RxPollQuantum(uint64_t main_umq, int *total_poll
                              UmqErrnoConverter::GetErrorDescription(UmqOperation::READV, UMQ_FAIL), savedErrno);
                 UmqApi::umq_buf_free(bad_qbuf);
             }
-            traceTime_.umq_post_end_timestamp_ = ubsocket_get_timeNs_compile();
         }
     }
 
-    traceTime_.umq_post_end_timestamp_ = ubsocket_get_timeNs_compile();
     return true;
 }
 
@@ -691,10 +684,10 @@ void UmqShareJfrEpollRunnerOps::SiftSocketEventsWithUmqBuffers(umq_buf_t **buf, 
 ALWAYS_INLINE int UmqShareJfrEpollRunnerOps::ProcessMainUmqRearm(uint64_t main_umq)
 {
     umq_interrupt_option_t option = {
-        .flag = UMQ_INTERRUPT_FLAG_IO_DIRECTION | UMQ_INTERRUPT_FLAG_TAG_TIMESTAMP,
+        .flag = UMQ_INTERRUPT_FLAG_IO_DIRECTION,
         .direction = UMQ_IO_RX,
         .fd_type = UMQ_FD_IO,
-        .tag_timestamp = traceTime_.umq_rearm_start_timestamp_,
+        .tag_timestamp = 0,
     };
     auto events_cnt = UmqApi::umq_get_cq_event(main_umq, &option);
     if (UNLIKELY(events_cnt < 0)) {

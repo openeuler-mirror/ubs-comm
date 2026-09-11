@@ -27,7 +27,6 @@ ssize_t DataRx::ReadV(const SocketPtr &sock, const struct iovec *iov, int iovcnt
 {
     PROF_START(CORE_READ);
     PROF_START(CORE_READ_EAGAIN);
-    auto ts_entry_start = ubsocket_get_timeNs_compile();
     if (sock->State() == SOCK_STAT_RAW_ESTABLISHED) {
         ssize_t size = LibcApi::readv(sock->raw_socket_, iov, iovcnt);
         PROF_END(CORE_READ, size >= 0);
@@ -57,12 +56,8 @@ ssize_t DataRx::ReadV(const SocketPtr &sock, const struct iovec *iov, int iovcnt
      * 上方 RAW_ESTABLISHED 分支短路——三个字段与函数均为死代码。 */
     ssize_t rx_total_len = 0;
 
-    auto ts_entry_end = ubsocket_get_timeNs_compile();
-
     PROF_START(CORE_READ_POLL_RX);
-    auto ts_pollrx_start = ubsocket_get_timeNs_compile();
     int ret = rx_ops_->PollRx(sock);
-    auto ts_pollrx_end = ubsocket_get_timeNs_compile();
     PROF_END(CORE_READ_POLL_RX, ret >= 0);
 
     if (ret < 0) {
@@ -80,10 +75,7 @@ ssize_t DataRx::ReadV(const SocketPtr &sock, const struct iovec *iov, int iovcnt
         }
     }
 
-    auto ts_dataset_start = ubsocket_get_timeNs_compile();
     ret = rx_ops_->RxDataSet(iov[0].iov_base, max_buf_size);
-    auto ts_dataset_end = ubsocket_get_timeNs_compile();
-
     if (ret < 0) {
         if (!((errno == EINTR) || (errno == EAGAIN))) {
             PROF_END(CORE_READ, false);
@@ -100,19 +92,7 @@ ssize_t DataRx::ReadV(const SocketPtr &sock, const struct iovec *iov, int iovcnt
             mgr->UpdateTraceStats(Statistics::StatsMgr::RX_BYTE_COUNT, rx_total_len);
         }
     }
-    auto ts_exit = ubsocket_get_timeNs_compile();
     PROF_END(CORE_READ, rx_total_len != 0);
-
-    /* SplitTrace: approach A (delayed write) — ReadV path uses seq_no from PollRx */
-    uint32_t seq_no = rx_ops_->last_rx_seq_no_;
-    bool do_trace = STRACE_TRY_SAMPLE(sock.Get(), sock->raw_socket_, seq_no, PATH_RX_READV);
-    if (do_trace) {
-        STRACE_ADD(sock.Get(), PATH_RX_READV, RX_RV_ENTRY, seq_no, ts_entry_start, ts_entry_end);
-        STRACE_ADD(sock.Get(), PATH_RX_READV, RX_RV_POLL_RX, seq_no, ts_pollrx_start, ts_pollrx_end);
-        STRACE_ADD(sock.Get(), PATH_RX_READV, RX_RV_DATA_SET, seq_no, ts_dataset_start, ts_dataset_end);
-        STRACE_ADD(sock.Get(), PATH_RX_READV, RX_RV_REARM, seq_no, ts_dataset_end, ts_exit);
-        STRACE_END(sock.Get(), PATH_RX_READV, seq_no, static_cast<uint32_t>(rx_total_len), 0);
-    }
 
     return rx_total_len;
 }

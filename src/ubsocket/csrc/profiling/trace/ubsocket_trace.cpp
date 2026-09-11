@@ -118,7 +118,7 @@ int16_t GlobalTracePool::AllocSlot(uint32_t seqNo, int fd, uint8_t path) noexcep
             slot.path = path;
             slot.seq_no = seqNo;
             slot.fd = fd;
-            slot.io_start_ts = ubsocket_get_timeNs_compile();
+            slot.io_start_ts = 0;
             slot.io_end_ts = 0;
             slot.data_size = 0;
             slot.offset = 0;
@@ -145,7 +145,7 @@ void GlobalTracePool::EndSlot(int16_t slotIdx, uint32_t dataSize, uint32_t offse
         return;
     }
     auto &slot = slots_[slotIdx];
-    slot.io_end_ts = ubsocket_get_timeNs_compile();
+    slot.io_end_ts = 0;
     slot.data_size = dataSize;
     slot.offset = offset;
     slot.state.store(TraceSlot::STATE_DONE, std::memory_order_release);
@@ -268,7 +268,7 @@ void SplitTraceEndSample(Socket *sock, uint8_t path, uint32_t seqNo,
     }
     TraceSlot *slot = GlobalTracePool::Instance().FindSlot(seqNo, path, sock->raw_socket_);
     if (slot != nullptr) {
-        slot->io_end_ts = ubsocket_get_timeNs_compile();
+        slot->io_end_ts = 0;
         slot->data_size = dataSize;
         slot->offset = offset;
         slot->state.store(TraceSlot::STATE_DONE, std::memory_order_release);
@@ -424,7 +424,7 @@ int SplitTraceDrainThread::FormatSlot(char *buf, int bufsize, const TraceSlot &s
 
 void SplitTraceDrainThread::DrainAll()
 {
-    uint64_t now = ubsocket_get_timeNs_compile();
+    uint64_t now = 0;
     drain_count_++;
     GlobalTracePool::Instance().DrainAll(now);
 }
