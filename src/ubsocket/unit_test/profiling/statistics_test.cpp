@@ -162,6 +162,7 @@ static ssize_t g_mockWriteRet = static_cast<ssize_t>(sizeof(uint64_t));
 static ssize_t g_mockReadRet = static_cast<ssize_t>(sizeof(uint64_t));
 static int g_mockTransportPoolGetRet = 0;
 static int g_mockGetRouteListRet = 0;
+static int g_mockGetRouteListCall = 0;
 static uint32_t g_mockRouteNum = 0;
 static int g_mockProfCombineRet = 0;
 static int g_mockProfInitRet = 0;
@@ -313,6 +314,7 @@ int MockGetRouteList(const umq_route_key_t *route, umq_trans_mode_t transMode, u
 {
     (void)route;
     (void)transMode;
+    ++g_mockGetRouteListCall;
     if (routeList != nullptr) {
         routeList->route_num = g_mockRouteNum;
     }
@@ -1285,6 +1287,7 @@ protected:
         g_mockReadRet = static_cast<ssize_t>(sizeof(uint64_t));
         g_mockTransportPoolGetRet = 0;
         g_mockGetRouteListRet = 0;
+        g_mockGetRouteListCall = 0;
         g_mockRouteNum = 0;
         g_mockProfCombineRet = 0;
         g_mockProfInitRet = 0;
@@ -1329,6 +1332,29 @@ protected:
     {
         UmqSocketPtr umqSock = MakeRef<UmqSocket>(fd);
         umqSock->create_type_ = createType;
+        ArraySet<Socket>::GetInstance().OverrideItem(fd, umqSock.Get());
+        sockets_.push_back(umqSock);
+        return umqSock;
+    }
+
+    /* 注册带 EID 快照的连接 socket：四个 EID 首字节由入参指定（其余字节为零），
+     * 供 ProcessTopoRequest 前置校验 GetSocketByEidPair 匹配。
+     * conn/peer 与 bonding 两组各传一对；仅测其中一组时另一组传 0。 */
+    UmqSocketPtr RegisterSocketWithEids(int fd, uint8_t connByte, uint8_t peerByte,
+                                        uint8_t bondingByte, uint8_t peerBondingByte)
+    {
+        UmqSocketPtr umqSock = MakeRef<UmqSocket>(fd);
+        umqSock->create_type_ = SOCK_CREATE_TYPE_CONNECT;
+        umqSock->type_ = SocketType::SOCK_TYPE_UMQ;
+        SocketExt *ext = umqSock->EnsureExt();
+        umq::PeerEidTable::Entry *entry = umq::PeerEidTable::Instance().Acquire({}, {}, {}, {});
+        if (ext != nullptr && entry != nullptr) {
+            entry->conn_eid.raw[0] = connByte;
+            entry->peer_eid.raw[0] = peerByte;
+            entry->bonding_eid.raw[0] = bondingByte;
+            entry->peer_bonding_eid.raw[0] = peerBondingByte;
+            ext->eids_entry.store(entry, std::memory_order_release);
+        }
         ArraySet<Socket>::GetInstance().OverrideItem(fd, umqSock.Get());
         sockets_.push_back(umqSock);
         return umqSock;
@@ -1879,7 +1905,7 @@ TEST_F(StatisticsListenerTest, ProcessProbeRequest_SendOk_NoThrow)
     Statistics::Listener listener;
     MOCKER(&SocketConnHelper::SendSocketData).stubs().will(invoke(&MockSendSocketData));
     CLIMessage msg;
-    CLIControlHeader header;
+    CLIControlHeader header = {};
     EXPECT_NO_FATAL_FAILURE(listener.ProcessProbeRequest(TEST_FD_43, msg, header));
 }
 
@@ -1889,7 +1915,7 @@ TEST_F(StatisticsListenerTest, ProcessDelayRequest_Query_CombineOk)
     MOCKER(&SocketConnHelper::SendSocketData).stubs().will(invoke(&MockSendSocketData));
     MOCKER(&Profiling::Combine).stubs().will(invoke(&MockProfCombine));
     CLIMessage msg;
-    CLIControlHeader header;
+    CLIControlHeader header = {};
     header.mType = CLITypeParam::PROF_OP_QUERY;
     EXPECT_NO_FATAL_FAILURE(listener.ProcessDelayRequest(TEST_FD_43, msg, header));
     EXPECT_GT(g_mockSendSocketDataCall, 0);
@@ -1902,7 +1928,7 @@ TEST_F(StatisticsListenerTest, ProcessDelayRequest_Query_CombineFail)
     MOCKER(&Profiling::Combine).stubs().will(invoke(&MockProfCombine));
     g_mockProfCombineRet = UBS_ERROR;
     CLIMessage msg;
-    CLIControlHeader header;
+    CLIControlHeader header = {};
     header.mType = CLITypeParam::PROF_OP_QUERY;
     EXPECT_NO_FATAL_FAILURE(listener.ProcessDelayRequest(TEST_FD_43, msg, header));
 }
@@ -1913,7 +1939,7 @@ TEST_F(StatisticsListenerTest, ProcessDelayRequest_Reset_NoThrow)
     MOCKER(&SocketConnHelper::SendSocketData).stubs().will(invoke(&MockSendSocketData));
     MOCKER(&Profiling::Reset).stubs().will(invoke(&MockProfReset));
     CLIMessage msg;
-    CLIControlHeader header;
+    CLIControlHeader header = {};
     header.mType = CLITypeParam::PROF_OP_RESET;
     EXPECT_NO_FATAL_FAILURE(listener.ProcessDelayRequest(TEST_FD_43, msg, header));
 }
@@ -1924,7 +1950,7 @@ TEST_F(StatisticsListenerTest, ProcessDelayRequest_EnableTrace_InitOk)
     MOCKER(&SocketConnHelper::SendSocketData).stubs().will(invoke(&MockSendSocketData));
     MOCKER(&Profiling::Init).stubs().will(invoke(&MockProfInit));
     CLIMessage msg;
-    CLIControlHeader header;
+    CLIControlHeader header = {};
     header.mType = CLITypeParam::PROF_OP_ENABLE;
     EXPECT_NO_FATAL_FAILURE(listener.ProcessDelayRequest(TEST_FD_43, msg, header));
     EXPECT_TRUE(GlobalSetting::UBS_PROF_ENABLE);
@@ -1938,7 +1964,7 @@ TEST_F(StatisticsListenerTest, ProcessDelayRequest_EnableTrace_InitFail)
     MOCKER(&Profiling::Init).stubs().will(invoke(&MockProfInit));
     g_mockProfInitRet = UBS_ERROR;
     CLIMessage msg;
-    CLIControlHeader header;
+    CLIControlHeader header = {};
     header.mType = CLITypeParam::PROF_OP_ENABLE;
     EXPECT_NO_FATAL_FAILURE(listener.ProcessDelayRequest(TEST_FD_43, msg, header));
     GlobalSetting::UBS_PROF_ENABLE = false;
@@ -1951,8 +1977,12 @@ TEST_F(StatisticsListenerTest, ProcessTopoRequest_GetRouteFail_Returns)
     Statistics::Listener listener;
     MOCKER_CPP(::umq_get_route_list).stubs().will(invoke(&MockGetRouteList));
     g_mockGetRouteListRet = -1;
-    CLIControlHeader header;
+    RegisterSocketWithEids(TEST_FD_42, 0xAA, 0xBB, 0, 0); /* 通过前置校验, 走到 tpsa 查询失败分支 */
+    CLIControlHeader header = {};
+    header.srcEid.raw[0] = 0xAA;
+    header.dstEid.raw[0] = 0xBB;
     EXPECT_NO_FATAL_FAILURE(listener.ProcessTopoRequest(TEST_FD_43, header));
+    EXPECT_EQ(g_mockGetRouteListCall, 1);
 }
 
 TEST_F(StatisticsListenerTest, ProcessTopoRequest_ZeroRoutes_Returns)
@@ -1961,8 +1991,12 @@ TEST_F(StatisticsListenerTest, ProcessTopoRequest_ZeroRoutes_Returns)
     MOCKER_CPP(::umq_get_route_list).stubs().will(invoke(&MockGetRouteList));
     g_mockGetRouteListRet = 0;
     g_mockRouteNum = 0;
-    CLIControlHeader header;
+    RegisterSocketWithEids(TEST_FD_42, 0xAA, 0xBB, 0, 0);
+    CLIControlHeader header = {};
+    header.srcEid.raw[0] = 0xAA;
+    header.dstEid.raw[0] = 0xBB;
     EXPECT_NO_FATAL_FAILURE(listener.ProcessTopoRequest(TEST_FD_43, header));
+    EXPECT_EQ(g_mockGetRouteListCall, 1);
 }
 
 TEST_F(StatisticsListenerTest, ProcessTopoRequest_Success_SendsRouteList)
@@ -1972,9 +2006,124 @@ TEST_F(StatisticsListenerTest, ProcessTopoRequest_Success_SendsRouteList)
     MOCKER(&SocketConnHelper::SendSocketData).stubs().will(invoke(&MockSendSocketData));
     g_mockGetRouteListRet = 0;
     g_mockRouteNum = 2;
-    CLIControlHeader header;
+    RegisterSocketWithEids(TEST_FD_42, 0xAA, 0xBB, 0, 0);
+    CLIControlHeader header = {};
+    header.srcEid.raw[0] = 0xAA;
+    header.dstEid.raw[0] = 0xBB;
     EXPECT_NO_FATAL_FAILURE(listener.ProcessTopoRequest(TEST_FD_43, header));
     EXPECT_GT(g_mockSendSocketDataCall, 0);
+    EXPECT_EQ(g_mockGetRouteListCall, 1);
+}
+
+TEST_F(StatisticsListenerTest, ProcessTopoRequest_ReversedEidPair_PassesCheck)
+{
+    Statistics::Listener listener;
+    MOCKER_CPP(::umq_get_route_list).stubs().will(invoke(&MockGetRouteList));
+    MOCKER(&SocketConnHelper::SendSocketData).stubs().will(invoke(&MockSendSocketData));
+    g_mockGetRouteListRet = 0;
+    g_mockRouteNum = 2;
+    RegisterSocketWithEids(TEST_FD_42, 0xAA, 0xBB, 0, 0);
+    CLIControlHeader header = {};
+    header.srcEid.raw[0] = 0xBB; /* src=peer_eid、dst=conn_eid 反向输入也应命中 */
+    header.dstEid.raw[0] = 0xAA;
+    EXPECT_NO_FATAL_FAILURE(listener.ProcessTopoRequest(TEST_FD_43, header));
+    EXPECT_EQ(g_mockGetRouteListCall, 1);
+}
+
+TEST_F(StatisticsListenerTest, ProcessTopoRequest_BondingEidPair_PassesCheck)
+{
+    Statistics::Listener listener;
+    MOCKER_CPP(::umq_get_route_list).stubs().will(invoke(&MockGetRouteList));
+    MOCKER(&SocketConnHelper::SendSocketData).stubs().will(invoke(&MockSendSocketData));
+    g_mockGetRouteListRet = 0;
+    g_mockRouteNum = 2;
+    RegisterSocketWithEids(TEST_FD_42, 0, 0, 0xCC, 0xDD); /* 仅设 bonding EID 对 */
+    CLIControlHeader header = {};
+    header.srcEid.raw[0] = 0xCC; /* src=bonding_eid、dst=peer_bonding_eid 命中 */
+    header.dstEid.raw[0] = 0xDD;
+    EXPECT_NO_FATAL_FAILURE(listener.ProcessTopoRequest(TEST_FD_43, header));
+    EXPECT_EQ(g_mockGetRouteListCall, 1);
+}
+
+TEST_F(StatisticsListenerTest, ProcessTopoRequest_ReversedBondingEidPair_PassesCheck)
+{
+    Statistics::Listener listener;
+    MOCKER_CPP(::umq_get_route_list).stubs().will(invoke(&MockGetRouteList));
+    MOCKER(&SocketConnHelper::SendSocketData).stubs().will(invoke(&MockSendSocketData));
+    g_mockGetRouteListRet = 0;
+    g_mockRouteNum = 2;
+    RegisterSocketWithEids(TEST_FD_42, 0, 0, 0xCC, 0xDD);
+    CLIControlHeader header = {};
+    header.srcEid.raw[0] = 0xDD; /* src=peer_bonding_eid、dst=bonding_eid 反向命中 */
+    header.dstEid.raw[0] = 0xCC;
+    EXPECT_NO_FATAL_FAILURE(listener.ProcessTopoRequest(TEST_FD_43, header));
+    EXPECT_EQ(g_mockGetRouteListCall, 1);
+}
+
+TEST_F(StatisticsListenerTest, ProcessTopoRequest_EidNotInLocal_ReplyEmptyNoQuery)
+{
+    Statistics::Listener listener;
+    MOCKER_CPP(::umq_get_route_list).stubs().will(invoke(&MockGetRouteList));
+    MOCKER(&SocketConnHelper::SendSocketData).stubs().will(invoke(&MockSendSocketData));
+    g_mockGetRouteListRet = 0;
+    g_mockRouteNum = 2;
+    RegisterSocketWithEids(TEST_FD_42, 0xAA, 0xBB, 0, 0);
+    CLIControlHeader header = {};
+    header.srcEid.raw[0] = 0xEE; /* EID 对不在本进程连接内 */
+    header.dstEid.raw[0] = 0xFF;
+    EXPECT_NO_FATAL_FAILURE(listener.ProcessTopoRequest(TEST_FD_43, header));
+    EXPECT_GT(g_mockSendSocketDataCall, 0); /* 仍回空列表 */
+    EXPECT_EQ(g_mockGetRouteListCall, 0);  /* 不发起 tpsa 查询 */
+}
+
+TEST_F(StatisticsListenerTest, ProcessTopoRequest_NullEidsEntry_SkippedNoMatch)
+{
+    Statistics::Listener listener;
+    MOCKER_CPP(::umq_get_route_list).stubs().will(invoke(&MockGetRouteList));
+    MOCKER(&SocketConnHelper::SendSocketData).stubs().will(invoke(&MockSendSocketData));
+    g_mockGetRouteListRet = 0;
+    g_mockRouteNum = 2;
+    UmqSocketPtr umqSock = RegisterSocket(TEST_FD_42, SOCK_CREATE_TYPE_CONNECT); /* eids_entry 为 nullptr */
+    umqSock->type_ = SocketType::SOCK_TYPE_UMQ;
+    CLIControlHeader header = {};
+    header.srcEid.raw[0] = 0xAA;
+    header.dstEid.raw[0] = 0xBB;
+    EXPECT_NO_FATAL_FAILURE(listener.ProcessTopoRequest(TEST_FD_43, header));
+    EXPECT_GT(g_mockSendSocketDataCall, 0); /* 回空列表 */
+    EXPECT_EQ(g_mockGetRouteListCall, 0);  /* 不发起 tpsa 查询 */
+}
+
+TEST_F(StatisticsListenerTest, ProcessTopoRequest_TcpSocketSkipped_NoMatch)
+{
+    Statistics::Listener listener;
+    MOCKER_CPP(::umq_get_route_list).stubs().will(invoke(&MockGetRouteList));
+    MOCKER(&SocketConnHelper::SendSocketData).stubs().will(invoke(&MockSendSocketData));
+    g_mockGetRouteListRet = 0;
+    g_mockRouteNum = 2;
+    /* 注册 TCP 类型 socket, EID 虽匹配但被前置校验跳过 */
+    UmqSocketPtr tcp = RegisterSocketWithEids(TEST_FD_42, 0xAA, 0xBB, 0, 0);
+    tcp->type_ = SocketType::SOCK_TYPE_TCP;
+    CLIControlHeader header = {};
+    header.srcEid.raw[0] = 0xAA;
+    header.dstEid.raw[0] = 0xBB;
+    EXPECT_NO_FATAL_FAILURE(listener.ProcessTopoRequest(TEST_FD_43, header));
+    EXPECT_GT(g_mockSendSocketDataCall, 0); /* 回空列表 */
+    EXPECT_EQ(g_mockGetRouteListCall, 0);  /* 不发起 tpsa 查询 */
+}
+
+TEST_F(StatisticsListenerTest, ProcessTopoRequest_EarlyReturnSendFail_LogsError)
+{
+    Statistics::Listener listener;
+    MOCKER_CPP(::umq_get_route_list).stubs().will(invoke(&MockGetRouteList));
+    MOCKER(&SocketConnHelper::SendSocketData).stubs().will(invoke(&MockSendSocketData));
+    g_mockGetRouteListRet = 0;
+    g_mockRouteNum = 2;
+    g_mockSendSocketDataMode = 1; /* 空列表发送失败 → ERR 日志分支 */
+    CLIControlHeader header = {};
+    header.srcEid.raw[0] = 0xEE; /* EID 对不在本进程连接内, 走 early return */
+    header.dstEid.raw[0] = 0xFF;
+    EXPECT_NO_FATAL_FAILURE(listener.ProcessTopoRequest(TEST_FD_43, header));
+    EXPECT_EQ(g_mockGetRouteListCall, 0); /* 不发起 tpsa 查询 */
 }
 
 TEST_F(StatisticsListenerTest, GetUmqPoolStats_InvalidHandle_Returns)
@@ -2899,8 +3048,12 @@ TEST_F(StatisticsListenerTest, ProcessTopoRequest_SendDataFail_LogsError)
     g_mockGetRouteListRet = 0;
     g_mockRouteNum = 2;
     g_mockSendSocketDataMode = 1;
-    CLIControlHeader header;
+    RegisterSocketWithEids(TEST_FD_42, 0xAA, 0xBB, 0, 0); /* 通过前置校验, 走到路由列表发送失败分支 */
+    CLIControlHeader header = {};
+    header.srcEid.raw[0] = 0xAA;
+    header.dstEid.raw[0] = 0xBB;
     EXPECT_NO_FATAL_FAILURE(listener.ProcessTopoRequest(TEST_FD_43, header));
+    EXPECT_EQ(g_mockGetRouteListCall, 1);
 }
 
 // ==================== statistics.h 覆盖率补充: Probe 动态启停 ====================

@@ -758,8 +758,50 @@ public:
         }
     }
 
+    static bool IsSameEid(const umq_eid_t &a, const umq_eid_t &b)
+    {
+        return memcmp(a.raw, b.raw, UMQ_EID_SIZE) == 0;
+    }
+
+    // 根据 EID 对在本进程连接中查找匹配的 socket。返回匹配的第一个 socket 的 Ref 引用，未找到返回空 Ref
+    SocketPtr GetSocketByEidPair(const umq_eid_t &src, const umq_eid_t &dst)
+    {
+        SocketPtr result;
+        ArraySet<Socket>::GetInstance().ForEach([&](int fd, Socket *sock) {
+            if (result != nullptr || sock == nullptr || sock->Type() == SocketType::SOCK_TYPE_TCP) {
+                return;
+            }
+            const SocketExt *ext = sock->ExtOrNull();
+            const umq::PeerEidTable::Entry *eids =
+                ext != nullptr
+                    ? static_cast<const umq::PeerEidTable::Entry *>(ext->eids_entry.load(std::memory_order_acquire))
+                    : nullptr;
+            if (eids == nullptr) {
+                /* 建链未完成/条目分配失败/TCP socket：无 EID 快照可比对 */
+                return;
+            }
+            if ((IsSameEid(src, eids->conn_eid) && IsSameEid(dst, eids->peer_eid)) ||
+                (IsSameEid(src, eids->peer_eid) && IsSameEid(dst, eids->conn_eid)) ||
+                (IsSameEid(src, eids->bonding_eid) && IsSameEid(dst, eids->peer_bonding_eid)) ||
+                (IsSameEid(src, eids->peer_bonding_eid) && IsSameEid(dst, eids->bonding_eid))) {
+                result = SocketPtr(sock);
+            }
+        });
+        return result;
+    }
+
     void ProcessTopoRequest(int fd, CLIControlHeader &header)
     {
+        // 前置校验：EID 对不在本进程连接内 → 直接回空列表（客户端显示无数据），不发起 tpsa 查询
+        if (GetSocketByEidPair(header.srcEid, header.dstEid) == nullptr) {
+            umq_route_list_t emptyList{};
+            if (SocketConnHelper::SendSocketData(fd, &emptyList, sizeof(umq_route_list_t),
+                                                 LISTENER_SEND_RECV_TIMEOUT_MS) != sizeof(umq_route_list_t)) {
+                UBS_VLOG_ERR("Failed to send umq route list\n");
+            }
+            return;
+        }
+
         umq_route_key_t route{};
         route.src_bonding_eid = header.srcEid;
         route.dst_bonding_eid = header.dstEid;
