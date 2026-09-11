@@ -386,7 +386,8 @@ template <EpollRunnerType T>
 bool EpollRunner<T>::DrainReadyEvents(int timeout, bool *hasEvents) noexcept
 {
     struct epoll_event events[MAX_EPOLL_WAIT_COUNT];
-    auto count = epoll_wait(epoll_fd_, events, MAX_EPOLL_WAIT_COUNT, timeout);
+    int waitCount = static_cast<int>(std::min(GlobalSetting::UBS_MAX_EPOLL_WAIT_COUNT, static_cast<uint32_t>(MAX_EPOLL_WAIT_COUNT)));
+    auto count = epoll_wait(epoll_fd_, events, waitCount, timeout);
     if (hasEvents != nullptr) {
         *hasEvents = count > 0;
     }

@@ -32,7 +32,7 @@ int UmqTxHelper::PollUmqTxInternal(PollArgs &poll_args, ICallback &error_cb)
     umq_buf_t *buf[POLL_BATCH_MAX];
     uint64_t umq_poll_start = ubsocket_get_timeNs_compile();
     PROF_START(UMQ_POLL_WRITE);
-    int poll_num = UmqApi::umq_poll(poll_args.umq_handle, &poll_args.poll_option, buf, POLL_BATCH_MAX);
+    int poll_num = UmqApi::umq_poll(poll_args.umq_handle, &poll_args.poll_option, buf, GlobalSetting::UBS_POLL_BATCH_MAX);
     uint64_t umq_poll_end = ubsocket_get_timeNs_compile();
     if (poll_num > 0 && sock_raw != nullptr) {
         for (int i = 0; i < poll_num; i++) {

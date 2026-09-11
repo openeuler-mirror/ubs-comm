@@ -134,7 +134,8 @@ ALWAYS_INLINE int UmqShareJfrEpollRunnerOps::ProcessOneEvent(const struct epoll_
     auto umqSock = dynamic_cast<UmqSocket *>(socket_object);
     umq_io_option_t poll_option = {UMQ_IO_OPTION_FLAG_DIRECTION, UMQ_IO_RX,
                                    UmqSetting::UMQ_IO_OPTION_DEFAULT_TP_HANDLE_IDX};
-    int pollNum = UmqApi::umq_poll(umqSock->UmqHandle(), &poll_option, buf, POLL_BATCH_MAX);
+    int pollNum = UmqApi::umq_poll(umqSock->UmqHandle(), &poll_option, buf,
+                                   GlobalSetting::UBS_POLL_BATCH_MAX);
     if (UNLIKELY(pollNum <= 0)) {
         if (UNLIKELY(pollNum < 0)) {
             int savedErrno = errno;
@@ -248,7 +249,8 @@ bool UmqShareJfrEpollRunnerOps::RxPollQuantum(uint64_t main_umq, int *total_poll
     umq_io_option_t poll_option = {UMQ_IO_OPTION_FLAG_DIRECTION, UMQ_IO_RX,
                                    UmqSetting::UMQ_IO_OPTION_DEFAULT_TP_HANDLE_IDX,
                                    traceTime_.umq_poll_start_timestamp_};
-    auto pollNum = UmqApi::umq_poll(main_umq, &poll_option, buf, MAX_EPOLL_WAIT_COUNT);
+    auto pollNum = UmqApi::umq_poll(main_umq, &poll_option, buf,
+                                    GlobalSetting::UBS_MAX_EPOLL_WAIT_COUNT);
     traceTime_.umq_poll_end_timestamp_ = ubsocket_get_timeNs_compile();
     if (UNLIKELY(pollNum < 0)) {
         int savedErrno = errno;
@@ -404,12 +406,12 @@ void UmqShareJfrEpollRunnerOps::RunUnifiedActiveLoop(uint64_t main_umq, int *tot
      * waiting for the 0~1ms timer. The sleeping_ protocol (design §4.3)
      * lets NotifyPosted's eventfd wake us from epoll_wait with us-level
      * latency when a post happens during DEEP_IDLE. */
-    constexpr uint32_t MAX_ACTIVE_ROUNDS = 64;
     constexpr uint32_t MAX_IDLE_ROUNDS = 2;
     constexpr uint32_t BACKOFF_MIN_US = 10;
     const uint32_t BACKOFF_MAX_US = GlobalSetting::UBS_TX_POLLER_BACKOFF_MAX_US;
     uint32_t backoffUs = BACKOFF_MIN_US;
     const bool activeYield = GlobalSetting::UBS_TX_POLLER_ACTIVE_YIELD;
+    const uint32_t MAX_ACTIVE_ROUNDS = GlobalSetting::UBS_TX_POLLER_SPIN_ROUNDS;
 
     for (;;) {
         /* ACTIVE: bounded spin — same structure as original. Exits on
@@ -499,12 +501,12 @@ void UmqShareJfrEpollRunnerOps::RunUnifiedActiveLoop()
      * ACTIVE→BACKOFF→DEEP_IDLE structure as RunUnifiedActiveLoop(main_umq)
      * but without RxPollQuantum. PollMainUmqRxAll is called during
      * BACKOFF to catch CQEs that missed the SHARE_JFR interrupt. */
-    constexpr uint32_t MAX_ACTIVE_ROUNDS = 64;
     constexpr uint32_t MAX_IDLE_ROUNDS = 2;
     constexpr uint32_t BACKOFF_MIN_US = 10;
     const uint32_t BACKOFF_MAX_US = GlobalSetting::UBS_TX_POLLER_BACKOFF_MAX_US;
     uint32_t backoffUs = BACKOFF_MIN_US;
     const bool activeYield = GlobalSetting::UBS_TX_POLLER_ACTIVE_YIELD;
+    const uint32_t MAX_ACTIVE_ROUNDS = GlobalSetting::UBS_TX_POLLER_SPIN_ROUNDS;
 
     for (;;) {
         uint32_t idleRounds = 0;
