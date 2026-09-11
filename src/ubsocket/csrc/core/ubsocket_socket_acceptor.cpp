@@ -119,6 +119,10 @@ int Acceptor::AcceptAsync(const SocketPtr &sock, struct sockaddr *address, sockl
 
         // 非 UBS 特殊连接，直接入队准备返回，无需异步协商
         if (!SocketConnHelper::IsUbsConnection(fd)) {
+            /* 入队必须持 asyncCtx->lock：与协商线程池的入队（下方 Execute lambda）、
+             * TryPopAsyncReadyFd 的出队及 ~AsyncAcceptInfo 的排空并发。无锁 push 与
+             * 持锁操作竞态会破坏 std::queue，向 brpc 重复/错乱交付 fd 号（issue #6）。 */
+            Locker sLock(asyncCtx->lock);
             asyncCtx->ready_queue.push(std::make_tuple(fd, addr_tmp, len_tmp));
             continue;
         }
