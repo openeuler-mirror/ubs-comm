@@ -323,6 +323,27 @@ private:
      * 1ms TP_TX_TIMER. Guarded by mutex_. Empty in SINGLE mode or when
      * UBS_TX_UNIFIED_POLL_ENABLED=OFF. */
     std::vector<uint64_t> orphan_main_umqs_;
+    /* orphan_event_ms_: monotonic-ms timestamp of the last orphan-producing
+     * event (socket retired with in-flight WRs, or such a socket destroyed
+     * by the reaper), 0 = no orphans pending. Gates SweepOrphanPools: with
+     * no event the shared pools hold no residual CQEs, so the whole
+     * round-robin poll is skipped (normal-load idle path; this loop was the
+     * top TX-sweep hot spot, ~45.9% of the runner thread). Atomic — read
+     * lock-free by the sweep, written by close/reaper threads. The value
+     * also doubles as a sequence number for the CAS clear below: a
+     * concurrent event during a sweep pass moves it, so the clear can never
+     * erase an arm a close just wrote. */
+    std::atomic<uint64_t> orphan_event_ms_{0};
+    /* Sweep keeps running for at least this long after the last orphan event
+     * before an empty pass may clear the gate: bounds the driver's
+     * CQE-visibility tail (an empty pass right after umq_destroy could be
+     * fooled by a completion that lands microseconds later). Same order as
+     * the 1ms TP_TX_TIMER cadence this sweep replaced; orphan events are
+     * rare (socket closes), so the extra sweep rounds are negligible. */
+    static constexpr uint64_t kOrphanSettleMs = 5;
+    /// @brief Arm the orphan sweep gate. Lock-free atomic store, safe from
+    ///        close (worker), reaper and deferred-release threads.
+    void MarkOrphanPending() noexcept;
     std::atomic<bool> stopped_{false};
     std::atomic<bool> started_{false};
 

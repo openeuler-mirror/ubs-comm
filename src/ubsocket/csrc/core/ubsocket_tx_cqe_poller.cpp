@@ -195,6 +195,12 @@ void TxCqePoller::DrainDeferred() noexcept
      * from a timer, so touching the table's mutex here is always safe. */
     std::lock_guard<std::mutex> pool_lk(tx_pool_touch_mutex_);
     const size_t released = ArraySet<Socket>::GetInstance().DrainDeferredRelease();
+    if (released > 0) {
+        /* Deferred releases also run ~UmqSocket (e.g. failed handshakes whose
+         * links had in-flight WRs): their nodes can return residual CQEs to
+         * the pool — re-arm the orphan gate. */
+        MarkOrphanPending();
+    }
     if (released >= kDeferredDrainReportThreshold) {
         UBS_VLOG_DEBUG("deferred release drained %zu sockets in one round\n", released);
     }
@@ -446,6 +452,20 @@ bool TxCqePoller::RetireSocket(int fd, SocketPtr &&sock)
     if (!started_.load(std::memory_order_acquire) || stopped_.load(std::memory_order_acquire)) {
         return false;
     }
+    /* A socket closed with in-flight TX WRs is the producer of orphan CQEs:
+     * POOL mode destroys its borrowed jetty node without draining
+     * (UmqSocket::RetireStep) and SINGLE mode can hit its drain deadline,
+     * leaving residual CQEs in the shared pool for SweepOrphanPools to
+     * reclaim. Arm the gate now as an early warning; the reaper's destroy
+     * re-arms it at the authoritative moment (see RetireSweep). */
+    auto sockBase = RefDynamicCast<SocketBase>(sock);
+    if (sockBase != nullptr) {
+        DataTxOps *txOps = sockBase->GetTxOps();
+        if (txOps != nullptr &&
+            txOps->tx_queue_avail_num_.load(std::memory_order_acquire) != GlobalSetting::UBS_TX_DEPTH) {
+            MarkOrphanPending();
+        }
+    }
     {
         std::lock_guard<std::mutex> lk(retire_mutex_);
         retired_.push_back(
@@ -509,6 +529,14 @@ bool TxCqePoller::RetireSweep() noexcept
             ++released;
             progress = true;
             const int fd = entry.fd;
+            if (umqSock != nullptr) {
+                /* ~UmqSocket -> umq_destroy force-returns the borrowed jetty
+                 * node; any residual CQEs are now in the shared pool and only
+                 * SweepOrphanPools can reap them — re-arm the gate at the
+                 * authoritative moment (the arm in RetireSocket was just an
+                 * early warning). */
+                MarkOrphanPending();
+            }
             entry.sock = nullptr; /* release: ~UmqSocket (umq_destroy) runs on this (reaper) thread */
             /* Only now may the kernel recycle the fd number: the UMQ whose
              * umq_ctx was this fd is gone, so no completion can be misrouted
@@ -817,9 +845,29 @@ void TxCqePoller::RegisterOrphanSweep(uint64_t main_umqh)
     orphan_main_umqs_.push_back(main_umqh);
 }
 
+void TxCqePoller::MarkOrphanPending() noexcept
+{
+    /* Pure arm: the caller has just retired a socket with in-flight WRs (or
+     * destroyed one whose residual CQEs entered the shared pool). GetTimeMs
+     * is monotonic, so any later event overwrites with a newer value — which
+     * is also what makes the sweep's CAS clear below safe: the clear can only
+     * succeed when no event raced the pass. No locks taken. */
+    orphan_event_ms_.store(SocketConnHelper::GetTimeMs(), std::memory_order_release);
+}
+
 bool TxCqePoller::SweepOrphanPools() noexcept
 {
     if (stopped_.load(std::memory_order_acquire)) {
+        return false;
+    }
+    /* Gate: with no orphan-producing event since the last reaped pass, the
+     * shared pools hold no residual CQEs — skip the whole round-robin poll
+     * (normal-load idle path; this loop was the top TX-sweep hot spot,
+     * ~45.9% of the runner thread). ev0 also anchors the clear below: any
+     * event during our pass moves orphan_event_ms_, failing the CAS so we
+     * never erase an arm a concurrent close just wrote. */
+    uint64_t ev0 = orphan_event_ms_.load(std::memory_order_acquire);
+    if (ev0 == 0) {
         return false;
     }
 
@@ -893,6 +941,17 @@ bool TxCqePoller::SweepOrphanPools() noexcept
                 anyProgress = true;
             }
         } while (poll_cnt > 0 && err == ops_error_code::OK);
+    }
+    /* Clear the gate only when this pass reaped nothing, no new event raced
+     * the pass (CAS on the entry-captured ev0), AND the settle window since
+     * the last event has elapsed — bounding the driver's CQE-visibility tail
+     * so an empty pass is now conclusive. A failed CAS (newer event) leaves
+     * the gate armed for the next round. */
+    if (!anyProgress) {
+        const uint64_t now_ms = SocketConnHelper::GetTimeMs();
+        if (now_ms >= ev0 + kOrphanSettleMs) {
+            orphan_event_ms_.compare_exchange_strong(ev0, 0, std::memory_order_acq_rel, std::memory_order_relaxed);
+        }
     }
     return anyProgress;
 }
