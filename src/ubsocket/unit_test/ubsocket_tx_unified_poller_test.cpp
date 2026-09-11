@@ -92,6 +92,7 @@ protected:
         poller.active_dirty_.store(true, std::memory_order_relaxed);
         poller.active_cache_.clear();
         poller.timer_fast_ = true;
+        poller.orphan_event_ms_.store(0, std::memory_order_relaxed);
         ClearRetired();
         /* reaper 仍在跑（用例没走到自己的 StopReaper）也在此收割：retired_ 已清空，
          * (stop && empty) 可达，join 有界。正常收尾过的用例 joinable()==false，零开销。 */
@@ -1569,6 +1570,7 @@ TEST_F(TxUnifiedPollerTest, TxSweepOnce_SweepOrphan_CallsSweepOrphanPools)
     auto &poller = TxCqePoller::Instance();
     poller.any_inflight_.store(true, std::memory_order_relaxed);
     poller.stopped_.store(false, std::memory_order_relaxed);
+    poller.orphan_event_ms_.store(1, std::memory_order_relaxed); /* arm the gate: old ts → passes the settle check */
 
     // Register an orphan main umq
     {
@@ -1932,6 +1934,7 @@ TEST_F(TxUnifiedPollerTest, SweepOrphanPools_WithUmqs_ReturnsProgress)
 {
     auto &poller = TxCqePoller::Instance();
     poller.stopped_.store(false, std::memory_order_relaxed);
+    poller.orphan_event_ms_.store(1, std::memory_order_relaxed); /* arm the gate */
     {
         Locker lock(poller.mutex_);
         poller.orphan_main_umqs_.push_back(TEST_UMQ_HANDLE);
@@ -1941,11 +1944,130 @@ TEST_F(TxUnifiedPollerTest, SweepOrphanPools_WithUmqs_ReturnsProgress)
     MOCKER_CPP(::umq_poll).stubs().will(returnValue(0));
     EXPECT_FALSE(poller.SweepOrphanPools());
     GlobalMockObject::verify();
+    /* empty pass + old event: the gate must have been cleared by the CAS */
+    EXPECT_EQ(poller.orphan_event_ms_.load(std::memory_order_relaxed), 0u);
 
     {
         Locker lock(poller.mutex_);
         poller.orphan_main_umqs_.clear();
     }
+}
+
+// ==================== SweepOrphanPools gate (orphan_event_ms_) ====================
+
+// Gate closed (no orphan event): the whole round-robin poll must be skipped —
+// this is the normal-load idle path that previously spent ~45.9% of the runner
+// thread polling empty shared pools every round.
+TEST_F(TxUnifiedPollerTest, SweepOrphanPools_NoPending_SkipsPoll)
+{
+    auto &poller = TxCqePoller::Instance();
+    poller.stopped_.store(false, std::memory_order_relaxed);
+    poller.orphan_event_ms_.store(0, std::memory_order_relaxed); /* gate closed */
+    {
+        Locker lock(poller.mutex_);
+        poller.orphan_main_umqs_.push_back(TEST_UMQ_HANDLE);
+    }
+
+    MOCKER_CPP(::umq_poll).expects(exactly(0)).will(returnValue(0));
+    EXPECT_FALSE(poller.SweepOrphanPools());
+    GlobalMockObject::verify();
+
+    {
+        Locker lock(poller.mutex_);
+        poller.orphan_main_umqs_.clear();
+    }
+}
+
+// Gate open with a recent event: an empty pass must NOT clear it while the
+// settle window (kOrphanSettleMs) is still running — the driver may not have
+// surfaced the residual CQEs yet.
+TEST_F(TxUnifiedPollerTest, SweepOrphanPools_RecentEvent_EmptyPass_KeepsGate)
+{
+    auto &poller = TxCqePoller::Instance();
+    poller.stopped_.store(false, std::memory_order_relaxed);
+    /* future ts: now_ms can never reach ev0 + kOrphanSettleMs → CAS never runs */
+    poller.orphan_event_ms_.store(UINT64_MAX - 1000, std::memory_order_relaxed);
+    {
+        Locker lock(poller.mutex_);
+        poller.orphan_main_umqs_.push_back(TEST_UMQ_HANDLE);
+    }
+
+    MOCKER_CPP(::umq_poll).expects(exactly(1)).will(returnValue(0));
+    EXPECT_FALSE(poller.SweepOrphanPools());
+    GlobalMockObject::verify();
+    EXPECT_NE(poller.orphan_event_ms_.load(std::memory_order_relaxed), 0u); /* still armed */
+
+    {
+        Locker lock(poller.mutex_);
+        poller.orphan_main_umqs_.clear();
+    }
+}
+
+// Gate armed by RetireSocket only when the closed socket has in-flight WRs.
+TEST_F(TxUnifiedPollerTest, RetireSocket_Inflight_ArmsGate)
+{
+    auto &poller = TxCqePoller::Instance();
+    poller.started_.store(true, std::memory_order_relaxed);
+    poller.stopped_.store(false, std::memory_order_relaxed);
+    poller.orphan_event_ms_.store(0, std::memory_order_relaxed);
+
+    UmqSocketPtr umqSock = MakeRef<UmqSocket>(TEST_FD);
+    UmqTxOps txOps(TEST_FD, TEST_UMQ_HANDLE);
+    txOps.tx_queue_avail_num_.store(GlobalSetting::UBS_TX_DEPTH - 1, std::memory_order_relaxed);
+    umqSock->ReinitTxOps();
+    ASSERT_NE(umqSock->GetTx(), nullptr);
+    umqSock->GetTx()->tx_ops_ = &txOps;
+
+    EXPECT_TRUE(poller.RetireSocket(-1, RefConvert<UmqSocket, Socket>(umqSock)));
+    EXPECT_NE(poller.orphan_event_ms_.load(std::memory_order_relaxed), 0u);
+
+    poller.started_.store(false, std::memory_order_relaxed);
+}
+
+// Socket closed with NO in-flight WRs (full SQ available): no orphans can be
+// produced, so the gate must stay closed.
+TEST_F(TxUnifiedPollerTest, RetireSocket_NoInflight_DoesNotArmGate)
+{
+    auto &poller = TxCqePoller::Instance();
+    poller.started_.store(true, std::memory_order_relaxed);
+    poller.stopped_.store(false, std::memory_order_relaxed);
+    poller.orphan_event_ms_.store(0, std::memory_order_relaxed);
+
+    UmqSocketPtr umqSock = MakeRef<UmqSocket>(TEST_FD);
+    UmqTxOps txOps(TEST_FD, TEST_UMQ_HANDLE); /* avail == UBS_TX_DEPTH by default */
+    umqSock->ReinitTxOps();
+    ASSERT_NE(umqSock->GetTx(), nullptr);
+    umqSock->GetTx()->tx_ops_ = &txOps;
+
+    EXPECT_TRUE(poller.RetireSocket(-1, RefConvert<UmqSocket, Socket>(umqSock)));
+    EXPECT_EQ(poller.orphan_event_ms_.load(std::memory_order_relaxed), 0u);
+
+    poller.started_.store(false, std::memory_order_relaxed);
+}
+
+// Reaper destroy (release branch of RetireSweep) is the authoritative arm:
+// the residual CQEs enter the shared pool only at umq_destroy.
+TEST_F(TxUnifiedPollerTest, RetireSweep_Release_ArmsGate)
+{
+    auto &poller = TxCqePoller::Instance();
+    poller.started_.store(true, std::memory_order_relaxed);
+    poller.stopped_.store(false, std::memory_order_relaxed);
+    poller.orphan_event_ms_.store(0, std::memory_order_relaxed);
+    LibcApi::close_ptr = ::close;
+
+    {
+        std::lock_guard<std::mutex> lk(poller.retire_mutex_);
+        UmqSocketPtr umqSock = MakeRef<UmqSocket>(TEST_FD);
+        umqSock->state_.store(SOCK_STAT_INIT, std::memory_order_relaxed);
+        poller.retired_.push_back(TxCqePoller::RetiredSocket{RefConvert<UmqSocket, Socket>(umqSock), -1, 0});
+    }
+
+    EXPECT_TRUE(poller.RetireSweep());
+    EXPECT_EQ(poller.RetiredCount(), 0u);
+    EXPECT_NE(poller.orphan_event_ms_.load(std::memory_order_relaxed), 0u);
+
+    LibcApi::close_ptr = nullptr;
+    poller.started_.store(false, std::memory_order_relaxed);
 }
 
 // --- RebuildActive with new producers (active_.size() > snapshot_size) ---

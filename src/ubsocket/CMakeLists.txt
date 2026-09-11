@@ -131,6 +131,8 @@ if (UBSOCKET_BUILD_TESTS)
     enable_testing()
     add_subdirectory(3rdparty/gtest)
     add_subdirectory(3rdparty/mockcpp)
+    # securec 安全库: 系统缺失时经 FetchContent 从源码构建, 供 UT 链接
+    add_subdirectory(3rdparty/boundscheck)
     add_subdirectory(unit_test)
 
     if (UBSOCKET_ENABLE_COVERAGE)
