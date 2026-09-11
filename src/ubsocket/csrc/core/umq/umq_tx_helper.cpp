@@ -30,10 +30,8 @@ int UmqTxHelper::PollUmqTxInternal(PollArgs &poll_args, ICallback &error_cb)
     Socket *sock_raw = poll_args.sock;
     int raw_socket = poll_args.sock ? poll_args.sock->raw_socket_ : -1;
     umq_buf_t *buf[POLL_BATCH_MAX];
-    uint64_t umq_poll_start = ubsocket_get_timeNs_compile();
     PROF_START(UMQ_POLL_WRITE);
     int poll_num = UmqApi::umq_poll(poll_args.umq_handle, &poll_args.poll_option, buf, GlobalSetting::UBS_POLL_BATCH_MAX);
-    uint64_t umq_poll_end = ubsocket_get_timeNs_compile();
     if (poll_num > 0 && sock_raw != nullptr) {
         for (int i = 0; i < poll_num; i++) {
             if (buf[i] == nullptr) {
@@ -43,11 +41,6 @@ int UmqTxHelper::PollUmqTxInternal(PollArgs &poll_args, ICallback &error_cb)
             if (buf_pro == nullptr) {
                 continue;
             }
-            uint32_t seq_no = buf_pro->imm.user_data;
-            STRACE_SAMPLED(raw_socket, PATH_TX_WRITEV, TX_WV_ASYNC_UMQ_POLL, seq_no,
-                          umq_poll_start, umq_poll_end);
-            STRACE_SAMPLED(raw_socket, PATH_TX_POST, TX_POST_ASYNC_UMQ_POLL, seq_no,
-                          umq_poll_start, umq_poll_end);
         }
     }
     if (poll_num <= 0) {
@@ -174,13 +167,7 @@ int UmqTxHelper::PollUmqTxInternal(PollArgs &poll_args, ICallback &error_cb)
 
         // socket 会因为 ENOBUFS 而 EAGAIN、阻塞，这种情况下会被唤醒；但也有可能 socket 只是发送了一些数据未遇
         // 到阻塞，这时的 NotifyWritable() 不会生效，后续 brpc 也不会主动调用 EpollCtlMod 来触发。
-        uint64_t notify_start = ubsocket_get_timeNs_compile();
         umq_sk->NotifyWritable();
-        uint64_t notify_end = ubsocket_get_timeNs_compile();
-        STRACE_SAMPLED(raw_socket, PATH_TX_WRITEV, TX_WV_ASYNC_NOTIFY, 0,
-                       notify_start, notify_end);
-        STRACE_SAMPLED(raw_socket, PATH_TX_POST, TX_POST_ASYNC_NOTIFY, 0,
-                       notify_start, notify_end);
     }
 
     // 唤醒因为 EMLINK 而被挂起的 socket. jetty node 被 poll 空不代表之前与它绑定的 socket 就不会占用它了，因
@@ -200,7 +187,7 @@ int UmqTxHelper::ProcessTxCqe(umq_buf_t *start_qbuf, umq_buf_t *end_qbuf, Socket
     umq_buf_t *cur_qbuf = start_qbuf;
     umq_buf_t *last_qbuf = nullptr;
     umq_buf_t *wr_first_buf;
-    uint64_t decref_start = ubsocket_get_timeNs_compile();
+
     do {
         wr_first_buf = cur_qbuf;
         int64_t left_size = (int64_t)wr_first_buf->total_data_size;
@@ -232,23 +219,6 @@ int UmqTxHelper::ProcessTxCqe(umq_buf_t *start_qbuf, umq_buf_t *end_qbuf, Socket
         wr_cnt++;
     } while (cur_qbuf != nullptr && wr_first_buf != end_qbuf);
 
-    uint64_t decref_end = ubsocket_get_timeNs_compile();
-    // Cache seq_no before umq_buf_free to avoid use-after-free
-    bool need_trace = (sock != nullptr && is_first_cqe);
-    uint32_t cached_seq_no = 0;
-    bool has_seq_no = false;
-    if (need_trace) {
-        auto *buf_pro = (umq_buf_pro_t *)start_qbuf->qbuf_ext;
-        if (buf_pro != nullptr) {
-            cached_seq_no = buf_pro->imm.user_data;
-            has_seq_no = true;
-            STRACE_SAMPLED(raw_socket, PATH_TX_WRITEV, TX_WV_ASYNC_PROCESS_CQE, cached_seq_no,
-                          decref_start, decref_end);
-            STRACE_SAMPLED(raw_socket, PATH_TX_POST, TX_POST_ASYNC_PROCESS_CQE, cached_seq_no,
-                          decref_start, decref_end);
-        }
-    }
-
     if (wr_first_buf == nullptr) {
         UBS_VLOG_ERR("TX umq buffer list is in error, TX user context does not contain the right list\n");
         return -1;
@@ -262,14 +232,6 @@ int UmqTxHelper::ProcessTxCqe(umq_buf_t *start_qbuf, umq_buf_t *end_qbuf, Socket
     PROF_START(UMQ_BUF_FREE);
     UmqApi::umq_buf_free(start_qbuf);
     PROF_END(UMQ_BUF_FREE, true);
-
-    if (has_seq_no) {
-        uint64_t buf_free_end = ubsocket_get_timeNs_compile();
-        STRACE_SAMPLED(raw_socket, PATH_TX_WRITEV, TX_WV_ASYNC_BUF_FREE, cached_seq_no,
-                      decref_end, buf_free_end);
-        STRACE_SAMPLED(raw_socket, PATH_TX_POST, TX_POST_ASYNC_BUF_FREE, cached_seq_no,
-                      decref_end, buf_free_end);
-    }
 
     return wr_cnt;
 }
