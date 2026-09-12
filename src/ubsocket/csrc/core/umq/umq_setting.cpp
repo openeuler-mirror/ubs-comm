@@ -43,7 +43,6 @@ namespace umq {
 #define ENV_UMQ_SHRINK_DECAY_MS "UBSOCKET_SHRINK_DECAY_MS"
 
 #define DEFAULT_DEV_SCHEDULE_POLICY "affinity_priority"
-#define ROUND_ROBIN_DEV_SCHEDULE_POLICY "rr"
 #define CPU_AFFINITY_DEV_SCHEDULE_POLICY "affinity"
 #define CPU_AFFINITY_PRIORITY_DEV_SCHEDULE_POLICY "affinity_priority"
 
@@ -117,7 +116,7 @@ void UmqSetting::AddRules() noexcept
     StrEnumRule rules_str_enum[] = {{ENV_UMQ_BLOCK_TYPE, false, "default|large"},
                                     {ENV_UMQ_TINY_POOL_ENABLE, false, "true|false"},
                                     {ENV_UMQ_TINY_POOL_BLOCK_SIZE, false, "512|1024|2048|4096|8192|1K|2K|4K|8K"},
-                                    {ENV_UMQ_SCHEDULE_POLICY, false, "rr|affinity|affinity_priority"},
+                                    {ENV_UMQ_SCHEDULE_POLICY, false, "affinity|affinity_priority"},
                                     {ENV_UMQ_UB_TRANS_MODE, false, "RC_TP|RM_TP|RM_CTP|RC_CTP"},
                                     {ENV_UMQ_FLOW_CONTROL_ENABLED, false, "true|false"},
                                     {ENV_UMQ_TP_TYPE, false, "single|pool"}};
@@ -458,9 +457,7 @@ umq_tiny_buf_block_size_t UmqSetting::TinyBlockSizeFromStr(const std::string &ty
 
 dev_schedule_policy UmqSetting::SchedulePolicyFromStr(const std::string &typeStr) noexcept
 {
-    if (typeStr == ROUND_ROBIN_DEV_SCHEDULE_POLICY) {
-        return ROUND_ROBIN;
-    } else if (typeStr == CPU_AFFINITY_DEV_SCHEDULE_POLICY) {
+    if (typeStr == CPU_AFFINITY_DEV_SCHEDULE_POLICY) {
         return CPU_AFFINITY;
     } else if (typeStr == CPU_AFFINITY_PRIORITY_DEV_SCHEDULE_POLICY) {
         return CPU_AFFINITY_PRIORITY;
