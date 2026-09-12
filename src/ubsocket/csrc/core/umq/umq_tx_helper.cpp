@@ -29,6 +29,7 @@ int UmqTxHelper::PollUmqTxInternal(PollArgs &poll_args, ICallback &error_cb)
 {
     Socket *sock_raw = poll_args.sock;
     int raw_socket = poll_args.sock ? poll_args.sock->raw_socket_ : -1;
+    const bool trace_enabled = UbsPktTraceEnabled();
     umq_buf_t *buf[POLL_BATCH_MAX];
     PROF_START(UMQ_POLL_WRITE);
     int poll_num = UmqApi::umq_poll(poll_args.umq_handle, &poll_args.poll_option, buf, GlobalSetting::UBS_POLL_BATCH_MAX);
@@ -77,7 +78,9 @@ int UmqTxHelper::PollUmqTxInternal(PollArgs &poll_args, ICallback &error_cb)
         if (UbsBigdata::HandleTxCompletion(poll_args.sock, buf[i], &bigdata_span, &bigdata_progress_fd)) {
             auto *cqe_pro = (umq_buf_pro_t *)buf[i]->qbuf_ext;
             if (cqe_pro != nullptr) {
-                UbsStageTrace(raw_socket, cqe_pro->imm.user_data, STAGE_TX_CQE_BIGDATA, UbsPktTraceNowNs());
+                if (trace_enabled) {
+                    UbsStageTrace(raw_socket, cqe_pro->imm.user_data, STAGE_TX_CQE_BIGDATA, UbsPktTraceNowNs());
+                }
             }
             wr_cnt += bigdata_span;
             if (bigdata_progress_fd >= 0) {
@@ -119,7 +122,9 @@ int UmqTxHelper::PollUmqTxInternal(PollArgs &poll_args, ICallback &error_cb)
         // 正常业务包 (SMALL_DATA SEND completion)
         auto *cqe_pro = (umq_buf_pro_t *)buf[i]->qbuf_ext;
         if (cqe_pro != nullptr) {
-            UbsStageTrace(raw_socket, cqe_pro->imm.user_data, STAGE_TX_CQE_SMALL_DATA, UbsPktTraceNowNs());
+            if (trace_enabled) {
+                UbsStageTrace(raw_socket, cqe_pro->imm.user_data, STAGE_TX_CQE_SMALL_DATA, UbsPktTraceNowNs());
+            }
         }
         // Cache socket_fd before ProcessTxCqe frees buf[i]
         int socket_fd = raw_socket >= 0 ? raw_socket :

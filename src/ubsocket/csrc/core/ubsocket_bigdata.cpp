@@ -1131,6 +1131,7 @@ void SendSimpleCtrl(UbsBigdataSocketState *state, int fd, uint64_t umqh, uint8_t
 bool DeliverToRxQueue(const SocketPtr &sock, umq_buf_t *head)
 {
     PROF_START(UBS_NATIVE_DELIVER_TO_RX_QUEUE);
+    const bool trace_enabled = UbsPktTraceEnabled();
     auto umq = RefConvert<Socket, UmqSocket>(sock);
     auto sockBase = RefConvert<Socket, SocketBase>(sock);
     if (umq == nullptr || sockBase == nullptr || head == nullptr) {
@@ -1141,8 +1142,10 @@ bool DeliverToRxQueue(const SocketPtr &sock, umq_buf_t *head)
     for (umq_buf_t *b = head; b != nullptr; b = b->qbuf_next) {
         b->io_direction = UMQ_IO_RX;
     }
-    UbsStageTrace(sock->raw_socket_, reinterpret_cast<umq_buf_pro_t *>(head->qbuf_ext)->imm.user_data,
-                  STAGE_DELIVER_TO_RX_QUEUE, UbsPktTraceNowNs());
+    if (trace_enabled) {
+        UbsStageTrace(sock->raw_socket_, reinterpret_cast<umq_buf_pro_t *>(head->qbuf_ext)->imm.user_data,
+                      STAGE_DELIVER_TO_RX_QUEUE, UbsPktTraceNowNs());
+    }
     /* Sub-stage split (FinalizeIo p99 long-tail breakdown): lock + rxQueue->Enqueue
      * (OOO path: SN normalize + meltdown check + PushChainToRing). Sibling block
      * (NOT nested in UBS_NATIVE_DELIVER_TO_RX_QUEUE) so the two histograms
@@ -1266,7 +1269,10 @@ void FinalizeIo(UbsBigIoCtx *ctx)
          * recording a fresh PROF entry (the first call already accounted). */
         return;
     }
-    UbsStageTrace(ctx->fd, ctx->first_sn, STAGE_FINALIZE_IO, UbsPktTraceNowNs());
+    const bool trace_enabled = UbsPktTraceEnabled();
+    if (trace_enabled) {
+        UbsStageTrace(ctx->fd, ctx->first_sn, STAGE_FINALIZE_IO, UbsPktTraceNowNs());
+    }
     PROF_START(UBS_NATIVE_FINALIZE_IO);
     umq_buf_t *read_head = nullptr;
     umq_buf_t *read_tail = nullptr;
@@ -1470,7 +1476,9 @@ void FinalizeIo(UbsBigIoCtx *ctx)
     UBS_DATAPATH_LOG("[datapath] READ finalize (big), fd: %d, seq: %llu, wr_total: %u, first_sn: %u, delivered: %d\n",
                      ctx->fd, static_cast<unsigned long long>(ctx->seq), ctx->wr_total, ctx->first_sn,
                      static_cast<int>(delivered));
-    UbsStageTrace(ctx->fd, ctx->first_sn, STAGE_SEND_SIMPLE_CTRL, UbsPktTraceNowNs());
+    if (trace_enabled) {
+        UbsStageTrace(ctx->fd, ctx->first_sn, STAGE_SEND_SIMPLE_CTRL, UbsPktTraceNowNs());
+    }
     SendSimpleCtrl(ctx->state, ctx->fd, ctx->umqh, delivered ? UBS_READ_DONE : UBS_READ_ABORT, ctx->seq, recv_sock);
     repost_offer_rx_buf();
     DeleteIoUctx(ctx);
@@ -1485,6 +1493,7 @@ void FinalizeIo(UbsBigIoCtx *ctx)
 void DoReadOffer(const SocketPtr &sock, uint64_t umqh, umq_buf_t *qbuf)
 {
     PROF_START(UBS_NATIVE_DO_READ_OFFER);
+    const bool trace_enabled = UbsPktTraceEnabled();
     const int recv_fd = sock->raw_socket_;
     UbsBigdataSocketState *state = GetBigdataState(sock, true);
     /* RAII: free the OFFER RX buffer on any early return before the transaction
@@ -1538,7 +1547,9 @@ void DoReadOffer(const SocketPtr &sock, uint64_t umqh, umq_buf_t *qbuf)
      * exactly one for the whole chain. Classification is by imm_data bit 20,
      * so there is no HAS_SN flag to test. */
     const uint32_t first_sn = reinterpret_cast<const umq_buf_pro_t *>(qbuf->qbuf_ext)->imm.user_data;
-    UbsStageTrace(recv_fd, first_sn, STAGE_DO_READ_OFFER, UbsPktTraceNowNs());
+    if (trace_enabled) {
+        UbsStageTrace(recv_fd, first_sn, STAGE_DO_READ_OFFER, UbsPktTraceNowNs());
+    }
     UBS_DATAPATH_LOG("[datapath] DoReadOffer parsed, fd: %d, seq: %llu, first_sn: %u, nsegs: %u\n", recv_fd,
                      static_cast<unsigned long long>(ctrl->seq), first_sn, nsegs);
 
@@ -1787,7 +1798,9 @@ void DoReadOffer(const SocketPtr &sock, uint64_t umqh, umq_buf_t *qbuf)
             }
         }
         TxCqePoller::Instance().MarkActive(sock);
-        UbsStageTrace(recv_fd, first_sn, STAGE_UMQ_POST_READ, UbsPktTraceNowNs());
+        if (trace_enabled) {
+            UbsStageTrace(recv_fd, first_sn, STAGE_UMQ_POST_READ, UbsPktTraceNowNs());
+        }
         /* Same-thread (RX thread): mark inflight only, no eventfd wake.
          * DoReadOffer's post is on the share-JFR RX thread which is the
          * same thread running RunUnifiedActiveLoop, so the poller is by
@@ -2127,6 +2140,7 @@ bool FlushPendingOffer(SenderPostCtx &ctx)
         return true;
     }
     PROF_START(UBS_NATIVE_FLUSH_PENDING_OFFER);
+    const bool trace_enabled = UbsPktTraceEnabled();
     umq_buf_t *sealed = ctx.offer_builder.SealOnly(ctx.state);
     if (sealed != nullptr && ctx.umq_sock != nullptr) {
         /* The pinned entry (possibly with a deadline) exists from here on,
@@ -2154,7 +2168,9 @@ bool FlushPendingOffer(SenderPostCtx &ctx)
     UBS_DATAPATH_LOG("[datapath] READ_OFFER sealed (big), fd: %d, umqh: %llu, nsegs: %u, seq: %llu, first_sn: %u\n",
                      ctx.fd, ctx.umqh, ctx.offer_builder.nsegs_at_seal,
                      static_cast<unsigned long long>(ctx.offer_builder.ctrl_hdr_seq), ctx.offer_builder.ctrl_sn);
-    UbsStageTrace(ctx.fd, ctx.offer_builder.ctrl_sn, STAGE_FLUSH_PENDING_OFFER, UbsPktTraceNowNs());
+    if (trace_enabled) {
+        UbsStageTrace(ctx.fd, ctx.offer_builder.ctrl_sn, STAGE_FLUSH_PENDING_OFFER, UbsPktTraceNowNs());
+    }
     PROF_END(UBS_NATIVE_FLUSH_PENDING_OFFER, true);
     return true;
 }
@@ -2354,6 +2370,7 @@ UbsBigdataSocketState *UmqSocket::ReleaseBigdataState() noexcept
 bool UbsBigdata::TrySenderPost(int fd, const ubs_data_list_t *data_list, ssize_t *out)
 {
     PROF_START(UBS_NATIVE_TRY_SENDER_POST);
+    const bool trace_enabled = UbsPktTraceEnabled();
     if (data_list == nullptr || out == nullptr) {
         if (out != nullptr) {
             *out = -1;
@@ -2402,7 +2419,9 @@ bool UbsBigdata::TrySenderPost(int fd, const ubs_data_list_t *data_list, ssize_t
      * this batch's first offer/send, used as the (fd, first_sn) key for the
      * TX-side stage events below. */
     const uint32_t entry_sn = umq_sock->LoadSeqNum();
-    UbsStageTrace(fd, entry_sn, STAGE_TRY_SENDER_POST, UbsPktTraceNowNs());
+    if (trace_enabled) {
+        UbsStageTrace(fd, entry_sn, STAGE_TRY_SENDER_POST, UbsPktTraceNowNs());
+    }
 
     /* design §4.2: compute effective RPC timeout = local!=0 ? local : peer.
      * Used to derive the pinned deadline for two-stage release (§4.3).
@@ -2608,7 +2627,9 @@ bool UbsBigdata::TrySenderPost(int fd, const ubs_data_list_t *data_list, ssize_t
             for (size_t i = 0; i < post_count; ++i) {
                 total_sns += ctx.batch[i].sn_count;
             }
-            UbsStageTrace(fd, entry_sn, STAGE_UMQ_POST_SEND, UbsPktTraceNowNs(), total_sns);
+            if (trace_enabled) {
+                UbsStageTrace(fd, entry_sn, STAGE_UMQ_POST_SEND, UbsPktTraceNowNs(), total_sns);
+            }
         }
     }
 
@@ -2822,6 +2843,7 @@ bool UbsBigdata::HandleRxControl(const SocketPtr &sock, umq_buf_t *qbuf)
         return false;
     }
     const uint64_t umqh = umq_sock->UmqHandle();
+    const bool trace_enabled = UbsPktTraceEnabled();
     UbsBigdataSocketState *state = GetBigdataState(sock, true);
 
     if (GlobalSetting::UBS_MONITOR_ENABLE) {
@@ -2838,9 +2860,11 @@ bool UbsBigdata::HandleRxControl(const SocketPtr &sock, umq_buf_t *qbuf)
         case UBS_READ_OFFER: {
             UBS_DATAPATH_LOG("[datapath] RX READ_OFFER (big), fd: %d, umqh: %llu, seq: %llu, nsegs: %u\n",
                              sock->raw_socket_, umqh, static_cast<unsigned long long>(ctrl->seq), ctrl->nsegs);
-            UbsStageTrace(sock->raw_socket_,
-                          reinterpret_cast<umq_buf_pro_t *>(qbuf->qbuf_ext)->imm.user_data,
-                          STAGE_HANDLE_RX_CTRL, UbsPktTraceNowNs());
+            if (trace_enabled) {
+                UbsStageTrace(sock->raw_socket_,
+                              reinterpret_cast<umq_buf_pro_t *>(qbuf->qbuf_ext)->imm.user_data,
+                              STAGE_HANDLE_RX_CTRL, UbsPktTraceNowNs());
+            }
             DoReadOffer(sock, umqh, qbuf);
             PROF_END(UBS_NATIVE_HANDLE_RX_CONTROL, true);
             return true;
@@ -2880,6 +2904,7 @@ bool UbsBigdata::HandleTxCompletion(Socket *sock, umq_buf_t *qbuf, uint32_t *com
     if (qbuf == nullptr) {
         return false;
     }
+    const bool trace_enabled = UbsPktTraceEnabled();
     auto *pro = reinterpret_cast<umq_buf_pro_t *>(qbuf->qbuf_ext);
     if (pro == nullptr) {
         return false;
@@ -2913,7 +2938,9 @@ bool UbsBigdata::HandleTxCompletion(Socket *sock, umq_buf_t *qbuf, uint32_t *com
             return true;
         }
         auto *ctx = static_cast<UbsBigIoCtx *>(slot->owner);
-        UbsStageTrace(ctx->fd, ctx->first_sn, STAGE_READ_CQE, UbsPktTraceNowNs());
+        if (trace_enabled) {
+            UbsStageTrace(ctx->fd, ctx->first_sn, STAGE_READ_CQE, UbsPktTraceNowNs());
+        }
         /* Hold a state ref across FinalizeIo and the retry pumps below: the
          * terminal CQE may delete the last ctx (and with it the state, once
          * teardown dropped the owner ref) while this thread still uses it. */
