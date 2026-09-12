@@ -218,7 +218,7 @@ TEST_F(UmqSettingTest, LoadEnv_AllStrEnvSet_AppliesAll)
     SetEnv(ENV_TINY_POOL_BLOCK_SIZE, "4K");
     SetEnv(ENV_TP_TYPE, "single");
     SetEnv(ENV_FLOW_CONTROL_ENABLED, "true");
-    SetEnv(ENV_SCHEDULE_POLICY, "rr");
+    SetEnv(ENV_SCHEDULE_POLICY, "affinity");
     SetEnv(ENV_UB_TRANS_MODE, "RM_CTP");
     SetEnv(ENV_BLOCK_TYPE, "large");
     ASSERT_EQ(UmqSetting::LoadEnv(), static_cast<ock::ubs::Result>(UBS_OK));
@@ -227,8 +227,8 @@ TEST_F(UmqSettingTest, LoadEnv_AllStrEnvSet_AppliesAll)
     EXPECT_EQ(UmqSetting::UMQ_TINY_POOL_BLOCK_SIZE, TINY_BLOCK_SIZE_4K);
     EXPECT_EQ(UmqSetting::UMQ_TP_TYPE, SINGLE);
     EXPECT_TRUE(UmqSetting::UMQ_FLOW_CONTROL_ENABLE);
-    EXPECT_EQ(UmqSetting::UMQ_DEV_SCHEDULE_POLICY_NAME, "rr");
-    EXPECT_EQ(UmqSetting::UMQ_DEV_SCHEDULE_POLICY, ROUND_ROBIN);
+    EXPECT_EQ(UmqSetting::UMQ_DEV_SCHEDULE_POLICY_NAME, "affinity");
+    EXPECT_EQ(UmqSetting::UMQ_DEV_SCHEDULE_POLICY, CPU_AFFINITY);
     EXPECT_EQ(UmqSetting::UMQ_UB_TRANS_MODE, RM_CTP);
     EXPECT_EQ(UmqSetting::UMQ_UB_TP_MODE, UMQ_TM_RM);
     EXPECT_EQ(UmqSetting::UMQ_UB_TP_TYPE, UMQ_TP_TYPE_CTP);
@@ -433,13 +433,12 @@ TEST_F(UmqSettingTest, LoadEnv_JettyType_PoolAndSingle_Applied)
     EXPECT_EQ(UmqSetting::UMQ_TP_TYPE, SINGLE);
 }
 
-TEST_F(UmqSettingTest, LoadEnv_SchedulePolicy_AllThree_Applied)
+TEST_F(UmqSettingTest, LoadEnv_SchedulePolicy_AllValid_Applied)
 {
     struct {
         const char *str;
         dev_schedule_policy expected;
     } kCases[] = {
-        {"rr", ROUND_ROBIN},
         {"affinity", CPU_AFFINITY},
         {"affinity_priority", CPU_AFFINITY_PRIORITY},
     };
@@ -622,7 +621,6 @@ TEST_F(UmqSettingTest, TinyBlockSizeFromStr_Invalid_FallsBackTo1K)
 
 TEST_F(UmqSettingTest, SchedulePolicyFromStr_AllValid_ReturnsCorrect)
 {
-    EXPECT_EQ(UmqSetting::SchedulePolicyFromStr("rr"), ROUND_ROBIN);
     EXPECT_EQ(UmqSetting::SchedulePolicyFromStr("affinity"), CPU_AFFINITY);
     EXPECT_EQ(UmqSetting::SchedulePolicyFromStr("affinity_priority"), CPU_AFFINITY_PRIORITY);
 }

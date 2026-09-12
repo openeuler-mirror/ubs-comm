@@ -5,13 +5,6 @@ UBSocket按照Client支持配合负载策略：
 
 ![ubsocket_sched_strategy](./figures/ubsocket_sched_strategy.png)
 
-**配置RR策略**
-
-UBSocket在两版本平面上轮询调度
-```c++
-UBSOCKET_SCEDULE_POLICY = rr
-```
-
 **配置亲和策略**：
 - 在容器绑定numa的情况下，会基于容器所在Numa进行Socket建链；
 - 在容器没有绑定numa的情况下，会基于业务线程所在Numa进行Socket建链；
@@ -26,4 +19,3 @@ UBSOCKET_SCEDULE_POLICY = affinity
 ```c++
 UBSOCKET_SCEDULE_POLICY = affinity_priority
 ```
-
