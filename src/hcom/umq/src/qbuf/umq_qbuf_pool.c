@@ -43,7 +43,7 @@
 #define QBUF_POOL_SHRINK_THRESHOLD (64) // self-driven shrink threshold: N/4 >= this value (N >= 256)
 #define QBUF_POOL_SELF_SHRINK_RATIO (4) // adaptive shrink ratio(1/4)
 
-#define QBUF_POOL_SHRINK_HYSTERESIS 2  // shrink threshold = expand threshold * this multiplier
+#define QBUF_POOL_SHRINK_FREE_RATIO_PCT (80) // with_data shrink admission: post-shrink free ratio floor, in pct
 #define QBUF_WALL_TIME_BUF_SIZE 24     // "HH:MM:SS.uuuuuu" + null terminator
 
 #define QBUF_POOL_DEFAULT_EXPANSION_MEM_SIZE (2ULL * 1024 * 1024 * 1024)
@@ -55,6 +55,7 @@
 #define QBUF_MEMALIGN_SIZE (2ULL * 1024 * 1024)
 
 #define QBUF_POOL_ASYNC_SHRINK_PTHREAD_NAME "umq_buf_shrink"
+#define QBUF_POOL_SHRINK_DECAY_SLICE_MS (100) // decay sleep slice: bounds pthread_join wait in uninit
 #define QBUF_POOL_ASYNC_EXPAND_PTHREAD_NAME "umq_buf_expand"
 
 typedef struct qbuf_expansion_pool_slot {
@@ -104,7 +105,6 @@ typedef struct expansion_qbuf_pool {
     pthread_t shrink_thread;
     bool shrink_thread_created;
     uint64_t trigger_expand_block_num;
-    uint64_t trigger_shrink_block_num;
     uint32_t expansion_block_count;
     uint32_t expansion_count;
     uint32_t partial_slot_count; // DFX: slots with 0 < free_block_cnt < total_block_cnt
@@ -944,9 +944,11 @@ static void update_with_data_expand_threshold(uint32_t sc, qbuf_expansion_pool_t
 
 /*
  * With-data shrink admission: releasing the slot's S blocks must keep the
- * free ratio above 2*threshold%, which also keeps post-shrink free above
- * the expand threshold, so a shrink can never immediately re-trigger
- * expansion (no flapping).
+ * free ratio above QBUF_POOL_SHRINK_FREE_RATIO_PCT (fixed 80%, decoupled
+ * from expansion_threshold to widen the expand/shrink dead zone), which
+ * also keeps post-shrink free above the expand threshold (threshold is
+ * capped at 50), so a shrink can never immediately re-trigger expansion
+ * (no flapping).
  * g_free is read without global_mutex (lock order: global_mutex ->
  * expansion_pool_lock); the read is advisory and re-checked before the
  * shrink runs. Caller must hold exp_pool->expansion_pool_lock.
@@ -956,13 +958,43 @@ static void update_with_data_expand_threshold(uint32_t sc, qbuf_expansion_pool_t
 static bool with_data_shrink_admitted(uint32_t sc, const qbuf_expansion_pool_t *exp_pool, uint64_t slot_blocks,
                                       uint64_t *shrink_line_out)
 {
-    uint64_t shrink_pct = (uint64_t)g_qbuf_pool.expansion_threshold * QBUF_POOL_SHRINK_HYSTERESIS;
+    uint64_t shrink_pct = QBUF_POOL_SHRINK_FREE_RATIO_PCT;
     uint64_t post_free = g_qbuf_pool.block_pool[sc].buf_cnt_with_data + exp_pool->exp_total_block_num - slot_blocks;
     uint64_t post_total = g_qbuf_pool.per_sc_block_counts[sc] + exp_pool->exp_total_capacity - slot_blocks;
     if (shrink_line_out != NULL) {
         *shrink_line_out = post_total * shrink_pct / 100;
     }
     return post_free * 100 > shrink_pct * post_total;
+}
+
+/*
+ * Without-data shrink admission, the static-threshold counterpart of
+ * with_data_shrink_admitted: releasing the slot's S blocks must keep the
+ * post-shrink total free (global + expansion) at or above the expand
+ * threshold, so a shrink can never immediately re-trigger expansion.
+ * The old current-value check (e_free >= 2 * trigger_expand) did not bound
+ * the post-shrink free, and the ND slot size (32768) exceeds the whole
+ * shrink line (19660) at the default threshold — a shrink could land below
+ * the expand line and bounce straight back into an expand (flapping).
+ * g_free is read without global_mutex (lock order: global_mutex ->
+ * expansion_pool_lock); the read is advisory and re-checked before the
+ * shrink runs. Caller must hold exp_pool->expansion_pool_lock.
+ * Written underflow-free as g_free + e_free >= trigger_expand + slot_blocks.
+ * shrink_line_out, when non-NULL, receives the admission line expressed on
+ * current e_free (trigger_expand + slot_blocks - g_free, clamped at 0) for
+ * the SHRINK/SHRINK_SKIP logs.
+ */
+static bool without_data_shrink_admitted(const qbuf_expansion_pool_t *exp_pool, uint64_t slot_blocks,
+                                         uint64_t *shrink_line_out)
+{
+    uint64_t g_free = g_qbuf_pool.block_pool[0].buf_cnt_without_data;
+    uint64_t e_free = exp_pool->exp_total_block_num;
+    uint64_t trigger_expand = exp_pool->trigger_expand_block_num;
+    if (shrink_line_out != NULL) {
+        uint64_t line = trigger_expand + slot_blocks;
+        *shrink_line_out = (line > g_free) ? (line - g_free) : 0;
+    }
+    return g_free + e_free >= trigger_expand + slot_blocks;
 }
 
 static int slot_with_data_init(uint32_t sc, qbuf_expansion_pool_slot_t *slot)
@@ -1166,20 +1198,25 @@ static void *async_shrink_global_pool_callback(void *arg)
             /* Decay delay: keep the slot's memory reserved for a
              * configurable window so a near-term re-alloc can reuse
              * it without going through free+mmap again.
-             * Skip the sleep if the pool is being torn down (inited==false
-             * or stop==true) so pthread_join in uninit is not blocked
-             * for up to shrink_decay_ms. */
+             * Skip the wait if the pool is being torn down (inited==false
+             * or stop==true). Sleep in fixed slices so the stop flag is
+             * noticed within one slice — a single usleep of the whole
+             * window would block pthread_join in uninit for up to
+             * shrink_decay_ms. */
             if (g_qbuf_pool.shrink_decay_ms > 0
                 && exp_pool->inited
                 && !exp_pool->shrink_task_list.stop) {
-                struct timespec decay_ts;
-                clock_gettime(CLOCK_MONOTONIC, &decay_ts);
-                uint64_t now_ns = (uint64_t)decay_ts.tv_sec * NS_PER_SEC + (uint64_t)decay_ts.tv_nsec;
-                uint64_t elapsed_ns = now_ns - shrink_param->push_time_ns;
-                uint64_t decay_ns = (uint64_t)g_qbuf_pool.shrink_decay_ms * NS_PER_MS;
-                if (elapsed_ns < decay_ns) {
-                    uint64_t remaining_us = (decay_ns - elapsed_ns) / 1000ULL;
-                    (void)usleep((useconds_t)remaining_us);
+                const uint64_t slice_ns = (uint64_t)QBUF_POOL_SHRINK_DECAY_SLICE_MS * NS_PER_MS;
+                struct timespec now_ts;
+                clock_gettime(CLOCK_MONOTONIC, &now_ts);
+                uint64_t now_ns = (uint64_t)now_ts.tv_sec * NS_PER_SEC + (uint64_t)now_ts.tv_nsec;
+                uint64_t deadline_ns = shrink_param->push_time_ns
+                                     + (uint64_t)g_qbuf_pool.shrink_decay_ms * NS_PER_MS;
+                while (now_ns < deadline_ns && !exp_pool->shrink_task_list.stop) {
+                    uint64_t remain_ns = deadline_ns - now_ns;
+                    (void)usleep((useconds_t)((remain_ns > slice_ns ? slice_ns : remain_ns) / NS_PER_US));
+                    clock_gettime(CLOCK_MONOTONIC, &now_ts);
+                    now_ns = (uint64_t)now_ts.tv_sec * NS_PER_SEC + (uint64_t)now_ts.tv_nsec;
                 }
             }
 
@@ -1227,16 +1264,17 @@ static void *async_shrink_global_pool_callback(void *arg)
                                                        (uint64_t)QBUF_POOL_INITIAL_NODATA_BUF_CNT;
             uint64_t trigger_expand_before = exp_pool->trigger_expand_block_num;
             uint64_t shrink_line;
-            if (shrink_param->with_data) {
-                /* Re-check the admission with exec-time values. */
-                if (!with_data_shrink_admitted(shrink_param->sc, exp_pool, blk_count, &shrink_line)) {
-                    slot->shrink_pending = false;
-                    (void)pthread_spin_unlock(&exp_pool->expansion_pool_lock);
-                    free(shrink_param);
-                    continue;
-                }
-            } else {
-                shrink_line = exp_pool->trigger_shrink_block_num;
+            /* Re-check the admission with exec-time values: push-time state
+             * may be stale after the decay window (with_data: post-shrink
+             * ratio; without_data: post-shrink reserve). */
+            bool shrink_admitted = shrink_param->with_data ?
+                                       with_data_shrink_admitted(shrink_param->sc, exp_pool, blk_count, &shrink_line) :
+                                       without_data_shrink_admitted(exp_pool, blk_count, &shrink_line);
+            if (!shrink_admitted) {
+                slot->shrink_pending = false;
+                (void)pthread_spin_unlock(&exp_pool->expansion_pool_lock);
+                free(shrink_param);
+                continue;
             }
             urpc_list_remove(&slot->node);
             g_exp_slot_table[shrink_param->slot_id] = NULL;
@@ -1276,7 +1314,7 @@ static void *async_shrink_global_pool_callback(void *arg)
             uint64_t shrink_sc_free = __atomic_load_n(&g_qbuf_pool.free_count[shrink_sc], __ATOMIC_RELAXED);
             uint64_t shrink_sc_outstanding = (shrink_sc_alloc > shrink_sc_free) ? (shrink_sc_alloc - shrink_sc_free) : 0;
             uint64_t shrink_sc_outstanding_max = __atomic_load_n(&g_qbuf_pool.outstanding_max[shrink_sc], __ATOMIC_RELAXED);
-            UMQ_LIMIT_VLOG_INFO(VLOG_UMQ, "%s_SHRINK sc=%u slot_id=%u blk_count=%llu "
+            UMQ_VLOG_INFO(VLOG_UMQ, "%s_SHRINK sc=%u slot_id=%u blk_count=%llu "
                            "shrink_line=%llu "
                            "expand_threshold=%llu->%llu "
                            "tls_pool_blk=%llu "
@@ -1443,8 +1481,7 @@ static ALWAYS_INLINE void return_batch_to_expansion_pool(uint16_t mempool_id, um
     if (with_data) {
         shrink_cond = with_data_shrink_admitted(sc, exp_pool, slot->total_block_cnt, &shrink_line);
     } else {
-        shrink_cond = exp_free_snapshot >= exp_pool->trigger_shrink_block_num;
-        shrink_line = exp_pool->trigger_shrink_block_num;
+        shrink_cond = without_data_shrink_admitted(exp_pool, slot->total_block_cnt, &shrink_line);
     }
     bool need_shrink = slot_full_free && !slot->shrink_pending && shrink_cond;
     if (need_shrink) {
@@ -1452,7 +1489,7 @@ static ALWAYS_INLINE void return_batch_to_expansion_pool(uint16_t mempool_id, um
     }
     (void)pthread_spin_unlock(&exp_pool->expansion_pool_lock);
     if (slot_full_free && !need_shrink && !slot->shrink_pending) {
-        UMQ_LIMIT_VLOG_DEBUG(VLOG_UMQ, "%s_SHRINK_SKIP sc=%u slot_id=%u exp_free=%llu shrink_line=%llu "
+        UMQ_VLOG_DEBUG(VLOG_UMQ, "%s_SHRINK_SKIP sc=%u slot_id=%u exp_free=%llu shrink_line=%llu "
                        "(slot full but shrink condition not met)\n",
                        with_data ? "WD" : "ND", sc, slot_id,
                        (unsigned long long)exp_free_snapshot,
@@ -1888,9 +1925,10 @@ static int umq_qbuf_exp_pool_inner_init(qbuf_expansion_pool_t *exp_pool, const q
     } else {
         exp_pool->expansion_block_count =
             (uint32_t)(QBUF_POOL_LOW_MEMORY_LIMIT_OF_WITHOUT_DATA / sizeof(umq_buf_t));
+        /* Static expand threshold (shrink admission is post-shrink based,
+         * see without_data_shrink_admitted — no separate shrink line). */
         exp_pool->trigger_expand_block_num =
             (uint64_t)QBUF_POOL_INITIAL_NODATA_BUF_CNT * g_qbuf_pool.expansion_threshold / 100;
-        exp_pool->trigger_shrink_block_num = exp_pool->trigger_expand_block_num * QBUF_POOL_SHRINK_HYSTERESIS;
     }
     urpc_list_init(&exp_pool->slot_list);
     urpc_list_init(&exp_pool->shrink_task_list.head);
@@ -2381,9 +2419,10 @@ int umq_qbuf_pool_init(qbuf_pool_cfg_t *cfg)
     UMQ_VLOG_INFO(VLOG_UMQ, "  total_size=%llu expansion_mem_max=%llu\n",
                   (unsigned long long)g_qbuf_pool.total_size,
                   (unsigned long long)g_qbuf_pool.expansion_mem_size_max);
-    UMQ_VLOG_INFO(VLOG_UMQ, "  exp_size=%llu exp_threshold=%u\n", (unsigned long long)g_qbuf_pool.expansion_size,
-                  g_qbuf_pool.expansion_threshold);
-    UMQ_VLOG_INFO(VLOG_UMQ, "  tls_qbuf_depth=%llu tls_expand_qbuf_depth=%llu\n",
+    UMQ_VLOG_INFO(VLOG_UMQ, "  exp_size=%llu exp_threshold=%u shrink_threshold=%u shrink_decay_ms=%u\n",
+                  (unsigned long long)g_qbuf_pool.expansion_size, g_qbuf_pool.expansion_threshold,
+                  (uint32_t)QBUF_POOL_SHRINK_FREE_RATIO_PCT, g_qbuf_pool.shrink_decay_ms);
+    UMQ_VLOG_INFO(VLOG_UMQ, "  nd_tls_qbuf_depth=%llu nd_tls_expand_qbuf_depth=%llu\n",
                   (unsigned long long)g_qbuf_pool.tls_qbuf_pool_depth,
                   (unsigned long long)g_qbuf_pool.tls_expand_qbuf_pool_depth);
     UMQ_VLOG_INFO(VLOG_UMQ, "=== END QBUF POOL INIT ===\n");
@@ -2725,7 +2764,7 @@ static int expand_global_pool_impl(bool with_data, uint32_t sc, bool already_loc
     uint64_t sc_free = __atomic_load_n(&g_qbuf_pool.free_count[sc], __ATOMIC_RELAXED);
     uint64_t sc_outstanding = (sc_alloc > sc_free) ? (sc_alloc - sc_free) : 0;
     uint64_t sc_outstanding_max = __atomic_load_n(&g_qbuf_pool.outstanding_max[sc], __ATOMIC_RELAXED);
-    UMQ_LIMIT_VLOG_INFO(VLOG_UMQ,
+    UMQ_VLOG_INFO(VLOG_UMQ,
                    "%s_EXPAND_%s sc=%u slot_id=%u mpool=%u blk_count=%llu total_size=%.1fMB "
                    "expand_threshold=%llu->%llu "
                    "tls_pool_blk=%llu "
@@ -2865,7 +2904,7 @@ void async_expand_global_pool(bool with_data, uint32_t sc, uint64_t g_buf_cnt)
         UMQ_LIMIT_VLOG_ERR(VLOG_UMQ, "async expand global pool failed, errno: %d\n", errno);
     } else {
         pthread_detach(tid);
-        UMQ_LIMIT_VLOG_DEBUG(VLOG_UMQ,
+        UMQ_VLOG_DEBUG(VLOG_UMQ,
                        "%s_EXPAND_ASYNC_LAUNCH sc=%u free=%llu(g_free=%llu+e_free=%llu) expand_threshold=%llu\n",
                        with_data ? "WD" : "ND", sc, (unsigned long long)(g_buf_cnt + exp_free),
                        (unsigned long long)g_buf_cnt, (unsigned long long)exp_free, (unsigned long long)trigger_expand);
