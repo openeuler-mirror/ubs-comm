@@ -240,7 +240,14 @@ bool UmqShareJfrEpollRunnerOps::RxPollQuantum(uint64_t main_umq, int *total_poll
     }
 
     traced_socket_fds_.clear();
-    socket_first_sns_.clear();
+    /* [B3] socket_first_sns_ only feeds STAGE_RX_NOTIFY trace; when the
+     * pkt trace is off (default) skip the map clear/find/insert entirely to
+     * keep the RX runner light. UbsPktTraceEnabled() is a cached atomic
+     * load, cheap enough to re-read per quantum. */
+    const bool trace_enabled = UbsPktTraceEnabled();
+    if (trace_enabled) {
+        socket_first_sns_.clear();
+    }
     umq_buf_t *buf[MAX_EPOLL_WAIT_COUNT];
     umq_io_option_t poll_option = {UMQ_IO_OPTION_FLAG_DIRECTION, UMQ_IO_RX,
                                    UmqSetting::UMQ_IO_OPTION_DEFAULT_TP_HANDLE_IDX,
@@ -285,7 +292,7 @@ bool UmqShareJfrEpollRunnerOps::RxPollQuantum(uint64_t main_umq, int *total_poll
     std::vector<SocketPtr> socket_ptrs;
     std::vector<AsyncEventPoll *> readable_epoll_fds;
     bool direct_dispatched = false;
-    SiftSocketEventsWithUmqBuffers(buf, pollNum, *event_reach_sockets_, socket_ptrs);
+    SiftSocketEventsWithUmqBuffers(buf, pollNum, *event_reach_sockets_, socket_ptrs, trace_enabled);
     /* All of this batch's RX enqueues are done; order them before the
      * added_epoll_fd_ loads below (pairs with the fence in
      * UmqSocket::SetAddedEpollFd — see the handoff comment there). */
@@ -301,9 +308,11 @@ bool UmqShareJfrEpollRunnerOps::RxPollQuantum(uint64_t main_umq, int *total_poll
             UBS_LINK_TRACE(socket_obj->raw_socket_, "RX_NOTIFY_SKIP", "");
         }
         if (LIKELY(epoll_fd_obj != nullptr)) {
-            auto sn_it = socket_first_sns_.find(socket_obj->Fd());
-            if (sn_it != socket_first_sns_.end()) {
-                UbsStageTrace(socket_obj->Fd(), sn_it->second, STAGE_RX_NOTIFY, UbsPktTraceNowNs());
+            if (trace_enabled) {
+                auto sn_it = socket_first_sns_.find(socket_obj->Fd());
+                if (sn_it != socket_first_sns_.end()) {
+                    UbsStageTrace(socket_obj->Fd(), sn_it->second, STAGE_RX_NOTIFY, UbsPktTraceNowNs());
+                }
             }
             // 直接投递模式: 只入队不唤醒(NOSIGNAL), 整批投递完统一 flush,
             // 保证统一轮询循环(rearm/poll/post 数据面)不被逐 socket 抢占
@@ -556,7 +565,8 @@ void UmqShareJfrEpollRunnerOps::RunUnifiedActiveLoop()
 
 void UmqShareJfrEpollRunnerOps::SiftSocketEventsWithUmqBuffers(umq_buf_t **buf, int count,
                                                                FlashDynamicBitSet &socket_fds,
-                                                               std::vector<SocketPtr> &socket_ptrs)
+                                                               std::vector<SocketPtr> &socket_ptrs,
+                                                               bool trace_enabled)
 {
     SocketPtr socket_ptr{nullptr};
     SocketBasePtr sk_base{nullptr};
@@ -666,7 +676,7 @@ void UmqShareJfrEpollRunnerOps::SiftSocketEventsWithUmqBuffers(umq_buf_t **buf, 
          * close the RX black box for sub-4KB-segment messages (方案 A):
          * RxCqeData -> delivered(P row) = rxQueue wait + wake + brpc read
          * scheduling. Same clock domain as brpc (CLOCK_MONOTONIC). */
-        if (buf_pro->opcode == UMQ_OPC_SEND_IMM) {
+        if (trace_enabled && buf_pro->opcode == UMQ_OPC_SEND_IMM) {
             UbsStageTrace(socket_fd, buf_pro->imm.user_data, STAGE_RX_CQE_DATA, UbsPktTraceNowNs());
         }
         if (UNLIKELY((((UmqSocket *)socket_ptr.Get())->AddQbuf(buf[i]) != 0))) {
@@ -676,7 +686,9 @@ void UmqShareJfrEpollRunnerOps::SiftSocketEventsWithUmqBuffers(umq_buf_t **buf, 
         if (!socket_fds.Test(socket_fd)) {
             socket_fds.Set(socket_fd);
             socket_ptrs.emplace_back(socket_ptr);
-            socket_first_sns_[socket_fd] = buf_pro->imm.user_data;
+            if (trace_enabled) {
+                socket_first_sns_[socket_fd] = buf_pro->imm.user_data;
+            }
         }
     }
 }

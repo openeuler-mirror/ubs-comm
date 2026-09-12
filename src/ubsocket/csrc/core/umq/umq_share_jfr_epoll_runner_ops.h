@@ -108,7 +108,7 @@ public:
     int ProcessMainUmqRearm(uint64_t main_umq);
 
     void SiftSocketEventsWithUmqBuffers(umq_buf_t **buf, int count, FlashDynamicBitSet &socket_fds,
-                                        std::vector<SocketPtr> &socket_ptrs);
+                                        std::vector<SocketPtr> &socket_ptrs, bool trace_enabled);
 
     int InsertJfrMainUmq(int share_jfr_fd, uint64_t main_umq, int epoll_fd, struct epoll_event *shared_jfr_event)
     {
