@@ -116,6 +116,7 @@ STAGE_NAMES = {
     7: "UmqPostRead", 8: "FinalizeIo", 9: "DeliverToRxQ",
     10: "SendSimpleCtrl", 11: "RxCqeData", 12: "RxNotify",
     13: "TxCqeSmallData", 14: "TxCqeBigdata",
+    15: "RxEpollWake",
 }
 STAGE_UMQ_POST_SEND = 3
 STAGE_TRY_SENDER_POST = 1
@@ -126,7 +127,7 @@ STAGE_UMQ_POST_READ, STAGE_READ_CQE = 7, 4
 # both are "first RX-side sight" events, mutually exclusive per message kind
 # (SMALL_DATA vs READ_OFFER).
 _STAGE_ORDER = {sid: i for i, sid in enumerate(
-    [1, 2, 3, 13, 14, 11, 12, 5, 6, 7, 4, 8, 9, 10, STAGE_DELIVERED])}
+    [1, 2, 3, 13, 14, 15, 11, 12, 5, 6, 7, 4, 8, 9, 10, STAGE_DELIVERED])}
 
 # Direction split of stage ids: 1-3 are the TX pipeline (stamped in the
 # sender's log), 4-11 the RX pipeline (receiver's log). Exact S rows are
@@ -139,7 +140,13 @@ _STAGE_ORDER = {sid: i for i, sid in enumerate(
 # round trip, RxCqeData->TrySenderPost, delivered->TrySenderPost, ...).
 # Range events are direction-gated separately (TX only, see below).
 _TX_STAGES = frozenset((1, 2, 3, 13, 14))
-_RX_STAGES = frozenset((4, 5, 6, 7, 8, 9, 10, 11, 12))
+_RX_STAGES = frozenset((4, 5, 6, 7, 8, 9, 10, 11, 12, 15))
+# Fabric decomposition anchor: excludes 15 (RxEpollWake) to preserve the
+# original rx_first semantics — "first RX-side sight of data" — which for
+# SMALL_DATA is stage 11 (RxCqeData) and for bigdata is stage 5 (HandleRxCtrl).
+# Stage 15 is an epoll-wake timestamp, not a data-arrival event, so including
+# it would pull rx_first earlier and inflate the FAB_send residual.
+_RX_FABRIC_ANCHOR_STAGES = frozenset((4, 5, 6, 7, 8, 9, 10, 11, 12))
 
 # READ-fabric event pairs (bigdata path): UmqPostRead->ReadCqe is the RDMA
 # READ wire round trip; ReadCqe->ReadCqe is per-WR CQE arrival scatter --
@@ -628,10 +635,10 @@ def decompose_row(row, t1, t2, t3, t4):
 
     s3_req = _extreme_ts(req_tx, (STAGE_UMQ_POST_SEND,), max)
     s1_req = _extreme_ts(req_tx, (STAGE_TRY_SENDER_POST,), min)
-    rx_first_req = _extreme_ts(req_rx, _RX_STAGES, min)
+    rx_first_req = _extreme_ts(req_rx, _RX_FABRIC_ANCHOR_STAGES, min)
     s3_rsp = _extreme_ts(rsp_tx, (STAGE_UMQ_POST_SEND,), max)
     s1_rsp = _extreme_ts(rsp_tx, (STAGE_TRY_SENDER_POST,), min)
-    rx_first_rsp = _extreme_ts(rsp_rx, _RX_STAGES, min)
+    rx_first_rsp = _extreme_ts(rsp_rx, _RX_FABRIC_ANCHOR_STAGES, min)
 
     if s3_req is not None:
         row["tx_req"] = (s3_req - t1) / 1000.0

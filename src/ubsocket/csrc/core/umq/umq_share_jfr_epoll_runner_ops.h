@@ -37,6 +37,7 @@ struct UmqPollTraceTime {
     uint64_t umq_post_start_timestamp_;
     uint64_t umq_post_end_timestamp_;
     uint64_t process_share_jfr_end_timestamp_;
+    uint64_t process_event_start_timestamp_;
 };
 
 class UmqShareJfrEpollRunnerOps : public EpollRunnerOps {
