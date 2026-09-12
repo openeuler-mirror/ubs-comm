@@ -79,6 +79,7 @@ LinkSelectionPolicy GlobalSetting::LINK_SELECTION_POLICY = LinkSelectionPolicy::
 uint32_t GlobalSetting::UBS_PORT_COOLDOWN_SEC = 60;
 uint32_t GlobalSetting::UBS_POLL_BATCH_MAX = POLL_BATCH_MAX;
 uint32_t GlobalSetting::UBS_MAX_EPOLL_WAIT_COUNT = 128;
+uint32_t GlobalSetting::UBS_TX_POLLER_MAX_IDLE_ROUNDS = 2;
 
 /* environment variable name */
 #define ENV_MONITOR_ENABLE "UBSOCKET_MONITOR_ENABLE"
@@ -136,6 +137,7 @@ uint32_t GlobalSetting::UBS_MAX_EPOLL_WAIT_COUNT = 128;
 #define ENV_BIG_CTRL_RESERVED_SLOTS "UBSOCKET_BIG_CTRL_RESERVED_SLOTS"
 #define ENV_POLL_BATCH_MAX "UBSOCKET_POLL_BATCH_MAX"
 #define ENV_MAX_EPOLL_WAIT_COUNT "UBSOCKET_MAX_EPOLL_WAIT_COUNT"
+#define ENV_TX_POLLER_MAX_IDLE_ROUNDS "UBSOCKET_TX_POLLER_MAX_IDLE_ROUNDS"
 
 void GlobalSetting::AddRules() noexcept
 {
@@ -169,6 +171,7 @@ void GlobalSetting::AddRules() noexcept
         {ENV_RNR_FATAL_TIMEOUT_MS, false, 0, 600000},
         {ENV_POLL_BATCH_MAX, false, 1, POLL_BATCH_MAX},
         {ENV_MAX_EPOLL_WAIT_COUNT, false, 1, 128},
+        {ENV_TX_POLLER_MAX_IDLE_ROUNDS, false, 1, 640000},
     };
 
     /* str enum rules: name, required, enum */
@@ -474,8 +477,13 @@ Result GlobalSetting::LoadEnv() noexcept
     if (GetEnvAndValidate(ENV_MAX_EPOLL_WAIT_COUNT, envValue)) {
         UBS_MAX_EPOLL_WAIT_COUNT = static_cast<uint32_t>(envValue);
     }
-    UBS_VLOG_INFO("[GlobalSetting] UBS_POLL_BATCH_MAX=%u, UBS_MAX_EPOLL_WAIT_COUNT=%u, UBS_TX_POLLER_SPIN_ROUNDS=%u\n",
-                  UBS_POLL_BATCH_MAX, UBS_MAX_EPOLL_WAIT_COUNT, UBS_TX_POLLER_SPIN_ROUNDS);
+    if (GetEnvAndValidate(ENV_TX_POLLER_MAX_IDLE_ROUNDS, envValue)) {
+        UBS_TX_POLLER_MAX_IDLE_ROUNDS = static_cast<uint32_t>(envValue);
+    }
+    UBS_VLOG_INFO("[GlobalSetting] UBS_POLL_BATCH_MAX=%u, UBS_MAX_EPOLL_WAIT_COUNT=%u, "
+                  "UBS_TX_POLLER_SPIN_ROUNDS=%u, UBS_TX_POLLER_MAX_IDLE_ROUNDS=%u\n",
+                  UBS_POLL_BATCH_MAX, UBS_MAX_EPOLL_WAIT_COUNT, UBS_TX_POLLER_SPIN_ROUNDS,
+                  UBS_TX_POLLER_MAX_IDLE_ROUNDS);
     /* 预留数必须显著小于 SQ 深度，否则数据路径额度不足（单条 READ 链最长
      * UBS_SEG_MAX=32 个 WR，额度长期低于链长会饿死 READ）。越界时告警并关闭。 */
     if (UBS_BIG_CTRL_RESERVED_SLOTS != 0 && UBS_BIG_CTRL_RESERVED_SLOTS >= UBS_TX_DEPTH / 2) {

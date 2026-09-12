@@ -399,12 +399,12 @@ void UmqShareJfrEpollRunnerOps::RunUnifiedActiveLoop(uint64_t main_umq, int *tot
      * waiting for the 0~1ms timer. The sleeping_ protocol (design §4.3)
      * lets NotifyPosted's eventfd wake us from epoll_wait with us-level
      * latency when a post happens during DEEP_IDLE. */
-    constexpr uint32_t MAX_IDLE_ROUNDS = 2;
     constexpr uint32_t BACKOFF_MIN_US = 10;
     const uint32_t BACKOFF_MAX_US = GlobalSetting::UBS_TX_POLLER_BACKOFF_MAX_US;
     uint32_t backoffUs = BACKOFF_MIN_US;
     const bool activeYield = GlobalSetting::UBS_TX_POLLER_ACTIVE_YIELD;
     const uint32_t MAX_ACTIVE_ROUNDS = GlobalSetting::UBS_TX_POLLER_SPIN_ROUNDS;
+    const uint32_t MAX_IDLE_ROUNDS = GlobalSetting::UBS_TX_POLLER_MAX_IDLE_ROUNDS;
 
     for (;;) {
         /* ACTIVE: bounded spin — same structure as original. Exits on
@@ -494,12 +494,12 @@ void UmqShareJfrEpollRunnerOps::RunUnifiedActiveLoop()
      * ACTIVE→BACKOFF→DEEP_IDLE structure as RunUnifiedActiveLoop(main_umq)
      * but without RxPollQuantum. PollMainUmqRxAll is called during
      * BACKOFF to catch CQEs that missed the SHARE_JFR interrupt. */
-    constexpr uint32_t MAX_IDLE_ROUNDS = 2;
     constexpr uint32_t BACKOFF_MIN_US = 10;
     const uint32_t BACKOFF_MAX_US = GlobalSetting::UBS_TX_POLLER_BACKOFF_MAX_US;
     uint32_t backoffUs = BACKOFF_MIN_US;
     const bool activeYield = GlobalSetting::UBS_TX_POLLER_ACTIVE_YIELD;
     const uint32_t MAX_ACTIVE_ROUNDS = GlobalSetting::UBS_TX_POLLER_SPIN_ROUNDS;
+    const uint32_t MAX_IDLE_ROUNDS = GlobalSetting::UBS_TX_POLLER_MAX_IDLE_ROUNDS;
 
     for (;;) {
         uint32_t idleRounds = 0;
