@@ -368,13 +368,20 @@ protected:
         errno = 0;
     }
 
-    /* MarkActive 会把 socket 加入 poller active 集合(stopped_ 默认 false),
-     * 每用例结束必须清空,否则持有悬挂 SocketPtr。 */
+    /* MarkActive 会把 socket 无锁压入 poller 的 pending 栈并持有一份引用
+     * (stopped_ 默认 false),每用例结束必须摘栈清空,否则持有悬挂 SocketPtr。 */
     void ClearPollerActive()
     {
         auto &poller = TxCqePoller::Instance();
-        std::lock_guard<std::mutex> lk(poller.active_mutex_);
-        poller.active_.clear();
+        Socket *head = poller.pending_head_.exchange(nullptr, std::memory_order_relaxed);
+        while (head != nullptr) {
+            Socket *next = head->tx_poller_next_.load(std::memory_order_relaxed);
+            head->tx_poller_next_.store(nullptr, std::memory_order_relaxed);
+            head->DecreaseRef(); /* 释放栈持有的引用 */
+            head = next;
+        }
+        poller.active_local_.clear();
+        poller.active_count_.store(0, std::memory_order_relaxed);
     }
 
     /* 发送路径 mock 全家桶 */
@@ -1587,11 +1594,13 @@ TEST_F(UbsBigdataTest, TrySenderPost_SendPath_TxDepthAccounting)
     DataTxOps *tx_ops = umqSock_->GetTxOps();
     ASSERT_NE(tx_ops, nullptr);
     EXPECT_EQ(tx_ops->tx_queue_avail_num_.load(), GlobalSetting::UBS_TX_DEPTH - 1);
-    /* MarkActive 已把 socket 挂入 poller active 集合(CQE 回补时 fetch_add) */
+    /* MarkActive 已把 socket 无锁压入 poller 的 pending 栈(CQE 回补时 fetch_add);
+     * 摘栈后即可在 sweep 线程的 active_local_ 中找到 */
     auto &poller = TxCqePoller::Instance();
-    std::lock_guard<std::mutex> lk(poller.active_mutex_);
+    EXPECT_GE(poller.ActiveCount(), 1u);
+    poller.DrainPending();
     bool found = false;
-    for (auto &s : poller.active_) {
+    for (auto &s : poller.active_local_) {
         if (s.Get() == umqSock_.Get()) {
             found = true;
             break;

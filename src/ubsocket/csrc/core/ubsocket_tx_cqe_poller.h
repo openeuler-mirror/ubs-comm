@@ -160,18 +160,20 @@ public:
     ///        this socket starts to need per-round attention: a TX WR was
     ///        posted (SEND / ctrl / READ), a READ was queued to
     ///        pending_reads, or a pinned entry / receiver ctx got a
-    ///        deadline. Idempotent and cheap (one atomic on the socket;
-    ///        the mutex is taken only on the false->true transition), safe
-    ///        from any thread. The sweeps (PollAllSockets / TxSweepOnce)
-    ///        visit ONLY the active set and drop a socket from it once it
-    ///        has no in-flight TX WRs and no bigdata work left — so 40k
-    ///        idle links cost the poller nothing per round (previously
-    ///        every round copied and walked the whole registry: O(N) on the
-    ///        RX runner thread, which is what made first-RPC latency grow
-    ///        with the number of open links).
+    ///        deadline. Idempotent and cheap (one atomic exchange on the
+    ///        socket in the common already-active case; the false->true
+    ///        winner takes one ref and CAS-pushes the socket onto the MPSC
+    ///        pending stack — no lock on any path), safe from any thread.
+    ///        The sweeps (PollAllSockets / TxSweepOnce) visit ONLY the
+    ///        active set and drop a socket from it once it has no in-flight
+    ///        TX WRs and no bigdata work left — so 40k idle links cost the
+    ///        poller nothing per round (previously every round copied and
+    ///        walked the whole registry: O(N) on the RX runner thread, which
+    ///        is what made first-RPC latency grow with the number of open
+    ///        links).
     /// @param sock the socket (raw pointer: the caller must hold a ref, as
-    ///        every post path does; a SocketPtr is taken internally when
-    ///        the socket is enqueued).
+    ///        every post path does; the pending stack takes its own ref
+    ///        internally when the socket is enqueued).
     void MarkActive(Socket *sock) noexcept;
     void MarkActive(const SocketPtr &sock) noexcept
     {
@@ -243,25 +245,49 @@ private:
      * AddSocket/DelSocket are O(1) — with 40k links the former linear
      * scans cost ~1 ms per call under mutex_, contending with the sweeps. */
     std::vector<SocketPtr> sockets_;
-    /* active_: the sockets a sweep has to look at (see MarkActive). Producers
-     * append under active_mutex_ (tiny critical section); the sweep — which
-     * only ever runs on the SHARE_JFR_RX_RUNNER thread — snapshots it, works
-     * off the snapshot, then rebuilds it from the survivors plus whatever was
-     * appended meanwhile. Membership is mirrored in Socket::tx_poller_active_
-     * so a socket has at most one entry. */
-    std::vector<SocketPtr> active_;
-    mutable std::mutex active_mutex_;
-    /// @brief Snapshot the active set (append-only from producers, so the
-    ///        first @p n entries of active_ stay stable until RebuildActive).
-    void SnapshotActive(std::vector<SocketPtr> &out) noexcept;
-    /// @brief Replace active_ by @p survivors plus the entries appended after
-    ///        the snapshot of size @p snapshot_size.
-    void RebuildActive(std::vector<SocketPtr> &survivors, size_t snapshot_size) noexcept;
+    /* The ACTIVE set (the sockets a sweep has to look at, see MarkActive) is
+     * lock-free end to end:
+     * pending_head_ — MPSC intrusive stack. Producers (MarkActive, any
+     *   thread) CAS-push a socket right after winning its tx_poller_active_
+     *   flag false->true; the stack owns one ref per stacked socket until
+     *   the consumer adopts it. Single consumer (the SHARE_JFR_RX_RUNNER
+     *   sweep thread) seizes the whole stack with one atomic exchange per
+     *   round, so the pop side has no ABA window and producers never block
+     *   each other. Kept on its own cache line together with active_count_:
+     *   producer CAS traffic must not ping-pong against the sweep thread's
+     *   hot read/write set.
+     * active_count_ — number of active-set members (pending stack entries
+     *   plus active_local_ entries). Incremented by the flag winner BEFORE
+     *   the push so MaybeSwitchToSlow's authoritative emptiness check can
+     *   never observe a just-marked socket as absent; decremented in bulk
+     *   when a sweep compacts dropped sockets out of active_local_.
+     * active_local_ — the sweep thread's private vector; no lock, no
+     *   sharing, no per-round snapshot copy. Each round DrainPending()
+     *   appends the seized stack entries, then the vector is compacted in
+     *   place as sockets are dropped. Membership is mirrored in
+     *   Socket::tx_poller_active_ so a socket has at most one entry across
+     *   the stack and the vector combined. */
+    alignas(64) std::atomic<Socket *> pending_head_{nullptr};
+    std::atomic<size_t> active_count_{0};
+    std::vector<SocketPtr> active_local_;
+    /// @brief Seize the whole pending stack (one atomic exchange) and adopt
+    ///        its entries into active_local_. Sweep thread only.
+    void DrainPending() noexcept;
+    /// @brief Drain the pending stack into active_local_, sweep every active
+    ///        socket once, then compact the set in place (drop idle sockets).
+    ///        Shared skeleton of PollAllSockets / TxSweepOnce; sweep thread
+    ///        only, with tx_pool_touch_mutex_ held by the caller.
+    /// @param quick_poll true: QuickPollTx per socket (single-shot CQE batch,
+    ///        bounds per-socket latency on the RX active loop); false:
+    ///        ForceDrainTx (drain all CQEs to empty).
+    /// @return true if any socket reclaimed CQEs this round (avail delta).
+    bool SweepActiveSet(bool quick_poll) noexcept;
     /// @brief Decide whether a swept socket stays in the active set. Drops
     ///        deregistered sockets; for the rest clears tx_poller_active_ and
     ///        re-checks (Dekker with MarkActive's fence) so a post that races
     ///        with the drop can never leave a needy socket outside the set.
-    void RetainOrDrop(const SocketPtr &sock, SocketBase *sockBase, std::vector<SocketPtr> &survivors) noexcept;
+    /// @return true if the socket must stay in the active set.
+    bool RetainOrDrop(const SocketPtr &sock, SocketBase *sockBase) noexcept;
     /* retired_: sockets handed over by DelSocket, awaiting incremental
      * teardown on the reaper thread (see RetireSweep / ReaperLoop). Guarded
      * by retire_mutex_ (a plain std::mutex + condvar: this list is touched by
@@ -366,17 +392,6 @@ private:
      * set) and MarkActive (SLOW→FAST on new enqueue). Atomic: written by
      * the runner thread (sweeps) and by posting threads (MarkActive). */
     std::atomic<bool> timer_fast_{true};
-    /* active_dirty_: set by MarkActive under active_mutex_ after push_back,
-     * cleared by TxSweepOnce/PollAllSockets under active_mutex_ after copy.
-     * When false, the runner thread reuses active_cache_ without locking.
-     * The lock-protected clear closes the race with MarkActive's set. */
-    std::atomic<bool> active_dirty_{true};
-    /* active_cache_: snapshot reused across sweeps while active_dirty_ is
-     * false; written only by the sweep thread (snapshot block, and
-     * RebuildActive's re-sync under active_mutex_ when sockets are dropped).
-     * The re-sync keeps it from accumulating stale SocketPtr refs that would
-     * delay RetireSocket's SoleRef() close up to the retire deadline. */
-    std::vector<SocketPtr> active_cache_;
 };
 
 } // namespace ubs
