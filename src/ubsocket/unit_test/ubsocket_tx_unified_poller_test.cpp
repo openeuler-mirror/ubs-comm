@@ -78,10 +78,7 @@ protected:
             LockRegistry::LOCK_OPS.destroy(poller.mutex_);
             poller.mutex_ = nullptr;
         }
-        {
-            std::lock_guard<std::mutex> lk(poller.active_mutex_);
-            poller.active_.clear();
-        }
+        ClearActiveSet(poller);
         // Reset transient state for next test
         poller.stopped_.store(true, std::memory_order_relaxed);
         poller.shutdown_.store(
@@ -89,8 +86,6 @@ protected:
         poller.wake_fd_ = -1;
         poller.sleeping_.store(false, std::memory_order_relaxed);
         poller.any_inflight_.store(false, std::memory_order_relaxed);
-        poller.active_dirty_.store(true, std::memory_order_relaxed);
-        poller.active_cache_.clear();
         poller.timer_fast_ = true;
         poller.orphan_event_ms_.store(0, std::memory_order_relaxed);
         ClearRetired();
@@ -126,6 +121,22 @@ protected:
             }
         }
         usleep(1000);
+    }
+
+    /* 清空 active 集合（pending 栈 + active_local_）：MarkActive 会把 socket
+     * 无锁压入 pending 栈并持有一份引用，每用例结束必须摘栈释放，否则悬挂
+     * SocketPtr。测试单线程，直接 exchange 摘栈即可。 */
+    static void ClearActiveSet(TxCqePoller &poller)
+    {
+        Socket *head = poller.pending_head_.exchange(nullptr, std::memory_order_relaxed);
+        while (head != nullptr) {
+            Socket *next = head->tx_poller_next_.load(std::memory_order_relaxed);
+            head->tx_poller_next_.store(nullptr, std::memory_order_relaxed);
+            head->DecreaseRef(); /* 释放栈持有的引用 */
+            head = next;
+        }
+        poller.active_local_.clear();
+        poller.active_count_.store(0, std::memory_order_relaxed);
     }
 
     /* Register the socket the way production does (AddSocket keeps the O(1)
@@ -1182,10 +1193,7 @@ TEST_F(TxUnifiedPollerTest, MarkActive_SlowTimer_SwitchesToFast)
     close(tfd);
     poller.timer_fd_ = -1;
     poller.timer_fast_ = true;
-    {
-        std::lock_guard<std::mutex> lk(poller.active_mutex_);
-        poller.active_.clear();
-    }
+    ClearActiveSet(poller);
     GlobalMockObject::verify();
 }
 
@@ -1306,9 +1314,9 @@ TEST_F(TxUnifiedPollerTest, PollAllSockets_BusyActiveSocket_KeepsFast)
     GlobalMockObject::verify();
 }
 
-// --- Sweep that drops the last idle socket must re-sync active_cache_
-// (dropped sockets must not linger in the cache pinning SocketPtr refs) ---
-TEST_F(TxUnifiedPollerTest, TxSweepOnce_DropsIdleSocket_ActiveCacheResynced)
+// --- Sweep that drops the last idle socket must compact active_local_
+// (dropped sockets must not linger in the vector pinning SocketPtr refs) ---
+TEST_F(TxUnifiedPollerTest, TxSweepOnce_DropsIdleSocket_ActiveLocalCompacted)
 {
     auto &poller = TxCqePoller::Instance();
     poller.stopped_.store(false, std::memory_order_relaxed);
@@ -1319,16 +1327,11 @@ TEST_F(TxUnifiedPollerTest, TxSweepOnce_DropsIdleSocket_ActiveCacheResynced)
     poller.MarkActive(sock);
     EXPECT_EQ(poller.ActiveCount(), 1u);
 
-    poller.TxSweepOnce(false, true); /* idle → dropped, cache re-synced */
+    poller.TxSweepOnce(false, true); /* idle → dropped, vector compacted */
 
     EXPECT_EQ(poller.ActiveCount(), 0u);
-    EXPECT_TRUE(poller.active_cache_.empty());
-    EXPECT_FALSE(poller.active_dirty_.load(std::memory_order_relaxed));
-
-    {
-        std::lock_guard<std::mutex> lk(poller.active_mutex_);
-        poller.active_.clear();
-    }
+    EXPECT_TRUE(poller.active_local_.empty());
+    EXPECT_EQ(poller.pending_head_.load(std::memory_order_relaxed), nullptr);
 }
 
 // ==================== Additional coverage tests ====================
@@ -1478,56 +1481,81 @@ TEST_F(TxUnifiedPollerTest, SweepOrphanPools_Stopped_ReturnsFalse)
     poller.stopped_.store(false, std::memory_order_relaxed);
 }
 
-// ==================== SnapshotActive cache (OPT-2) ====================
+// ==================== DrainPending (MPSC pending stack) ====================
 
-// Two consecutive TxSweepOnce without MarkActive: active_dirty_ goes
-// true→false after first sweep (lock-protected), stays false after second.
-TEST_F(TxUnifiedPollerTest, TxSweepOnce_NoMarkActiveBetween_DirtyStaysFalse)
+// MarkActive pushes onto the pending stack without touching active_local_;
+// the next sweep's DrainPending merges the stack into the private vector.
+TEST_F(TxUnifiedPollerTest, MarkActive_PushesToPendingStack_DrainMerges)
 {
     auto &poller = TxCqePoller::Instance();
     poller.stopped_.store(false, std::memory_order_relaxed);
     poller.timer_fd_ = -1;
-    {
-        std::lock_guard<std::mutex> lk(poller.active_mutex_);
-        poller.active_.clear();
-    }
-    poller.active_dirty_.store(true, std::memory_order_relaxed);
 
-    poller.TxSweepOnce(false, true);
-    EXPECT_FALSE(poller.active_dirty_.load(std::memory_order_relaxed));
+    UmqSocketPtr umqSock = MakeRef<UmqSocket>(TEST_FD);
+    UmqSocketPtr umqSock2 = MakeRef<UmqSocket>(TEST_FD + 1);
+    SocketPtr sock = RefConvert<UmqSocket, Socket>(umqSock);
+    SocketPtr sock2 = RefConvert<UmqSocket, Socket>(umqSock2);
+    poller.AddSocket(sock);
+    poller.AddSocket(sock2);
+    poller.MarkActive(sock);
+    poller.MarkActive(sock2);
 
-    poller.TxSweepOnce(false, true);
-    EXPECT_FALSE(poller.active_dirty_.load(std::memory_order_relaxed));
+    /* Before any sweep: both entries sit on the pending stack, active_local_
+     * is still empty, and the count already reflects both. */
+    EXPECT_EQ(poller.ActiveCount(), 2u);
+    EXPECT_TRUE(poller.active_local_.empty());
+    Socket *head = poller.pending_head_.load(std::memory_order_relaxed);
+    ASSERT_NE(head, nullptr);
+    EXPECT_NE(head->tx_poller_next_.load(std::memory_order_relaxed), nullptr); /* 2 entries linked */
+
+    poller.DrainPending();
+
+    EXPECT_EQ(poller.pending_head_.load(std::memory_order_relaxed), nullptr);
+    EXPECT_EQ(poller.active_local_.size(), 2u);
+    EXPECT_EQ(poller.ActiveCount(), 2u); /* drain moves entries, count unchanged */
 }
 
-// MarkActive between two sweeps sets dirty=true inside active_mutex_,
-// so the second sweep re-snapshots (dirty goes true→false→true→false).
-TEST_F(TxUnifiedPollerTest, MarkActive_BetweenSweeps_TriggersResnapshot)
+// Two consecutive sweeps with no MarkActive in between are idempotent:
+// empty pending stack, empty active set, zero umq_poll.
+TEST_F(TxUnifiedPollerTest, TxSweepOnce_NoMarkActiveBetween_Idempotent)
 {
     auto &poller = TxCqePoller::Instance();
     poller.stopped_.store(false, std::memory_order_relaxed);
     poller.timer_fd_ = -1;
-    {
-        std::lock_guard<std::mutex> lk(poller.active_mutex_);
-        poller.active_.clear();
-    }
-    poller.active_dirty_.store(true, std::memory_order_relaxed);
 
+    MOCKER_CPP(::umq_poll).expects(exactly(0)).will(returnValue(0));
     poller.TxSweepOnce(false, true);
-    EXPECT_FALSE(poller.active_dirty_.load(std::memory_order_relaxed));
+    poller.TxSweepOnce(false, true);
+    GlobalMockObject::verify();
+
+    EXPECT_EQ(poller.ActiveCount(), 0u);
+    EXPECT_TRUE(poller.active_local_.empty());
+}
+
+// A socket marked after one sweep is picked up by the very next sweep and
+// dropped there when idle — nothing is lost across rounds.
+TEST_F(TxUnifiedPollerTest, MarkActive_BetweenSweeps_PickedUpByNextSweep)
+{
+    auto &poller = TxCqePoller::Instance();
+    poller.stopped_.store(false, std::memory_order_relaxed);
+    poller.timer_fd_ = -1;
+
+    MOCKER_CPP(::umq_poll).expects(exactly(0)).will(returnValue(0));
+    poller.TxSweepOnce(false, true);
+    EXPECT_EQ(poller.ActiveCount(), 0u);
 
     UmqSocketPtr umqSock = MakeRef<UmqSocket>(TEST_FD);
     SocketPtr sock = RefConvert<UmqSocket, Socket>(umqSock);
+    poller.AddSocket(sock);
     poller.MarkActive(sock);
-    EXPECT_TRUE(poller.active_dirty_.load(std::memory_order_relaxed));
+    EXPECT_EQ(poller.ActiveCount(), 1u);
 
-    poller.TxSweepOnce(false, true);
-    EXPECT_FALSE(poller.active_dirty_.load(std::memory_order_relaxed));
+    poller.TxSweepOnce(false, true); /* drains the pending stack, drops the idle socket */
+    GlobalMockObject::verify();
 
-    {
-        std::lock_guard<std::mutex> lk(poller.active_mutex_);
-        poller.active_.clear();
-    }
+    EXPECT_EQ(poller.ActiveCount(), 0u);
+    EXPECT_FALSE(sock->tx_poller_active_.load(std::memory_order_relaxed));
+    EXPECT_TRUE(poller.active_local_.empty());
 }
 
 // --- SweepOrphanPools empty: returns false, no umq_poll ---
@@ -1623,20 +1651,12 @@ TEST_F(TxUnifiedPollerTest, RetireSweep_NotDrained_KeptInList)
     poller.started_.store(false, std::memory_order_relaxed);
 }
 
-// --- SnapshotActive / RebuildActive basic ---
-TEST_F(TxUnifiedPollerTest, SnapshotActive_Empty)
+// --- DrainPending on an empty pending stack: no-op ---
+TEST_F(TxUnifiedPollerTest, DrainPending_Empty_NoOp)
 {
     auto &poller = TxCqePoller::Instance();
-    std::vector<SocketPtr> out;
-    poller.SnapshotActive(out);
-    EXPECT_TRUE(out.empty());
-}
-
-TEST_F(TxUnifiedPollerTest, RebuildActive_NoNewProducers)
-{
-    auto &poller = TxCqePoller::Instance();
-    std::vector<SocketPtr> survivors;
-    poller.RebuildActive(survivors, 0);
+    poller.DrainPending();
+    EXPECT_TRUE(poller.active_local_.empty());
     EXPECT_EQ(poller.ActiveCount(), 0u);
 }
 
@@ -1828,15 +1848,13 @@ TEST_F(TxUnifiedPollerTest, PollAllSockets_NullSocketInActive_Continue)
     poller.stopped_.store(false, std::memory_order_relaxed);
     poller.timer_fd_ = -1;
 
-    // Add a null SocketPtr to active set
-    {
-        std::lock_guard<std::mutex> lk(poller.active_mutex_);
-        poller.active_.push_back(SocketPtr());
-    }
+    // Add a null SocketPtr to the sweep thread's private active vector
+    poller.active_local_.push_back(SocketPtr());
 
     MOCKER_CPP(::umq_poll).expects(exactly(0)).will(returnValue(0));
     poller.PollAllSockets();
     GlobalMockObject::verify();
+    EXPECT_TRUE(poller.active_local_.empty()); /* null entry compacted out */
 }
 
 // --- PollAllSockets: socket deregistered (slot<0) → drop ---
@@ -1872,10 +1890,7 @@ TEST_F(TxUnifiedPollerTest, TxSweepOnce_NullSockBase_RetainOrDropNull)
     // This is hard to achieve with UmqSocket (which IS a SocketBase).
     // Skip: this branch requires a non-SocketBase socket, which our mocks don't produce.
     // Instead, test the null sock path (sock==nullptr)
-    {
-        std::lock_guard<std::mutex> lk(poller.active_mutex_);
-        poller.active_.push_back(SocketPtr()); // null SocketPtr
-    }
+    poller.active_local_.push_back(SocketPtr()); // null SocketPtr
 
     MOCKER_CPP(::umq_poll).expects(exactly(0)).will(returnValue(0));
     EXPECT_FALSE(poller.TxSweepOnce());
@@ -2070,25 +2085,43 @@ TEST_F(TxUnifiedPollerTest, RetireSweep_Release_ArmsGate)
     poller.started_.store(false, std::memory_order_relaxed);
 }
 
-// --- RebuildActive with new producers (active_.size() > snapshot_size) ---
-TEST_F(TxUnifiedPollerTest, RebuildActive_WithNewProducers_KeepsNew)
+// --- A socket re-marked while a sweep was dropping it leaves a duplicate
+// entry (the sweep's stale copy plus the producer's fresh push): the next
+// sweep holds both in active_local_ and must drop each exactly once so
+// active_count_ and the flag stay consistent (no leak, no lost entry) ---
+TEST_F(TxUnifiedPollerTest, Sweep_DuplicateEntryFromRemarkRace_BothDropped)
 {
     auto &poller = TxCqePoller::Instance();
-    // Add 2 sockets to active
-    UmqSocketPtr a = MakeRef<UmqSocket>(TEST_FD);
-    UmqSocketPtr b = MakeRef<UmqSocket>(TEST_FD + 1);
-    {
-        std::lock_guard<std::mutex> lk(poller.active_mutex_);
-        poller.active_.push_back(RefConvert<UmqSocket, Socket>(a));
-        poller.active_.push_back(RefConvert<UmqSocket, Socket>(b));
-    }
+    poller.stopped_.store(false, std::memory_order_relaxed);
+    poller.timer_fd_ = -1;
 
-    // Simulate sweep: snapshot_size=1 (only first was in snapshot)
-    // survivors is empty (first was dropped), second was appended during sweep
-    std::vector<SocketPtr> survivors;
-    poller.RebuildActive(survivors, 1);
-    // survivors should have the second socket (appended after snapshot)
-    EXPECT_EQ(poller.ActiveCount(), 1u);
+    UmqSocketPtr umqSock = MakeRef<UmqSocket>(TEST_FD);
+    UmqTxOps txOps(TEST_FD, TEST_UMQ_HANDLE);
+    umqSock->ReinitTxOps();
+    ASSERT_NE(umqSock->GetTx(), nullptr);
+    umqSock->GetTx()->tx_ops_ = &txOps;
+    SocketPtr sock = RefConvert<UmqSocket, Socket>(umqSock);
+    AddSocketToPoller(sock); /* count=1, pending=[S] */
+    poller.DrainPending();   /* sweep began: active_local_=[S], count=1 */
+    ASSERT_EQ(poller.active_local_.size(), 1u);
+
+    /* Race window: the sweep cleared the flag for its idle drop and a
+     * producer re-marked before the sweep's re-check — the producer's fresh
+     * entry lands on the pending stack while our stale copy is still in
+     * active_local_. */
+    sock->tx_poller_active_.store(false, std::memory_order_relaxed);
+    poller.MarkActive(sock); /* count=2, pending=[S] */
+    EXPECT_EQ(poller.ActiveCount(), 2u);
+
+    /* Next round drains the producer's entry next to our stale copy: both
+     * visit RetainOrDrop, both are dropped (idle), count returns to zero. */
+    MOCKER_CPP(::umq_poll).expects(exactly(0)).will(returnValue(0));
+    poller.TxSweepOnce(false, true);
+    GlobalMockObject::verify();
+
+    EXPECT_EQ(poller.ActiveCount(), 0u);
+    EXPECT_TRUE(poller.active_local_.empty());
+    EXPECT_FALSE(sock->tx_poller_active_.load(std::memory_order_relaxed));
 }
 
 // --- RegisterOrphanSweep with UMQ_INVALID_HANDLE ---
@@ -2135,10 +2168,8 @@ TEST_F(TxUnifiedPollerTest, RetainOrDrop_Deregistered_Drops)
     // Deregister
     sock->tx_poller_slot_.store(-1, std::memory_order_relaxed);
 
-    std::vector<SocketPtr> survivors;
     auto sockBase = RefDynamicCast<SocketBase>(sock);
-    poller.RetainOrDrop(sock, sockBase.Get(), survivors);
-    EXPECT_TRUE(survivors.empty());
+    EXPECT_FALSE(poller.RetainOrDrop(sock, sockBase.Get()));
     EXPECT_FALSE(sock->tx_poller_active_.load(std::memory_order_relaxed));
 }
 
@@ -2156,10 +2187,8 @@ TEST_F(TxUnifiedPollerTest, RetainOrDrop_NeedsSweep_Retained)
     SocketPtr sock = RefConvert<UmqSocket, Socket>(umqSock);
     AddSocketToPoller(sock);
 
-    std::vector<SocketPtr> survivors;
     auto sockBase = RefDynamicCast<SocketBase>(sock);
-    poller.RetainOrDrop(sock, sockBase.Get(), survivors);
-    EXPECT_EQ(survivors.size(), 1u);
+    EXPECT_TRUE(poller.RetainOrDrop(sock, sockBase.Get()));
 }
 
 // --- RetainOrDrop: idle socket, re-check still idle → dropped ---
@@ -2175,10 +2204,8 @@ TEST_F(TxUnifiedPollerTest, RetainOrDrop_IdleRecheckIdle_Dropped)
     SocketPtr sock = RefConvert<UmqSocket, Socket>(umqSock);
     AddSocketToPoller(sock);
 
-    std::vector<SocketPtr> survivors;
     auto sockBase = RefDynamicCast<SocketBase>(sock);
-    poller.RetainOrDrop(sock, sockBase.Get(), survivors);
-    EXPECT_TRUE(survivors.empty());
+    EXPECT_FALSE(poller.RetainOrDrop(sock, sockBase.Get()));
     EXPECT_FALSE(sock->tx_poller_active_.load(std::memory_order_relaxed));
 }
 
@@ -2215,10 +2242,7 @@ TEST_F(TxUnifiedPollerTest, TxSweepOnce_SockBaseNull_RetainOrDropNull)
 
     // Create a non-SocketBase socket is impossible (SocketBase is abstract).
     // Instead, test the null sock path directly
-    {
-        std::lock_guard<std::mutex> lk(poller.active_mutex_);
-        poller.active_.push_back(SocketPtr()); // null
-    }
+    poller.active_local_.push_back(SocketPtr()); // null
     MOCKER_CPP(::umq_poll).expects(exactly(0)).will(returnValue(0));
     EXPECT_FALSE(poller.TxSweepOnce());
     EXPECT_FALSE(poller.AnyTxInflight());

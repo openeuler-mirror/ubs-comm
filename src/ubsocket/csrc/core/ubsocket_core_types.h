@@ -209,9 +209,16 @@ public:
      *   pins). Set by whoever creates such work, cleared by the poller once
      *   it finds nothing left to do. Idle sockets cost the poller nothing.
      * tx_poller_slot_ — index in the poller's registry (-1 = not registered);
-     *   makes AddSocket/DelSocket O(1). Guarded by the poller's mutex_. */
+     *   makes AddSocket/DelSocket O(1). Guarded by the poller's mutex_.
+     * tx_poller_next_ — intrusive link of the poller's MPSC pending stack:
+     *   the producer that flips tx_poller_active_ false->true CAS-pushes the
+     *   socket onto TxCqePoller::pending_head_ through this field; the single
+     *   sweep thread exchanges the whole stack out and clears each link as it
+     *   adopts the entry. Written by the flag winner before the push and by
+     *   the consumer after the seize — never concurrently. */
     std::atomic<bool> tx_poller_active_{false};
     std::atomic<int32_t> tx_poller_slot_{-1};
+    std::atomic<Socket *> tx_poller_next_{nullptr};
     /* 单 ext 侧车（见 SocketExt）：CAS 惰性创建；分配失败时读者按空侧车降级 */
     std::atomic<SocketExt *> ext_{nullptr};
 
