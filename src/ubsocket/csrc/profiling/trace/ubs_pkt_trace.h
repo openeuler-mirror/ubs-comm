@@ -67,6 +67,11 @@ enum UbsStageId : uint8_t {
                                  * per-transaction join for READ is handled by
                                  * STAGE_READ_CQE inside HandleTxCompletion; this
                                  * stage marks the CQE-poll arrival moment. */
+    STAGE_RX_EPOLL_WAKE = 15,     /* ProcessOneEvent entry for SHARE_JFR RX events.
+                                 * key = first SN of this socket in the batch;
+                                 * joins with STAGE_RX_CQE_DATA (11) to measure
+                                 * epoll-wake-to-CQE-dispatch latency including
+                                 * umq_poll(RX) + per-buf sift overhead. */
 };
 
 /* One flushed record. stage_id == 0: a delivered segment's delivery stamp

@@ -5,9 +5,9 @@
 > - `UBSOCKET-BRPC-UB-NATIVE-FLOW.ch.md` — bRPC use_ub_native 调用栈分析（本设计的调用栈依据）
 > - `performance/UBSOCKET-PERF-TRACEPOINT-ANALYSIS.ch.md` — 单段 PROF 基线数据（本文引用的实测数字来源）
 > 状态：设计定稿（形态 A：双端记录 + 离线 join；口径：brpc IO 边界四点）
-> 实现状态：阶段 1（四点打点）+ 阶段 2（join 脚本）+ 阶段 3（字节偏移桥梁逐包归因）+ 阶段 4（软件栈阶段事件）+ 阶段 5（小包路径补齐：RxCqeData + RxNotify + UmqPostSend range 事件）+ 阶段 6（fabric/软件栈逐 RPC 分离 + 游标重启分代 bridge）+ 阶段 7（TX CQE poll 打点：TxCqeSmallData + TxCqeBigdata 区分 SMALL_DATA/bigdata 路径）已实现
+> 实现状态：阶段 1（四点打点）+ 阶段 2（join 脚本）+ 阶段 3（字节偏移桥梁逐包归因）+ 阶段 4（软件栈阶段事件）+ 阶段 5（小包路径补齐：RxCqeData + RxNotify + UmqPostSend range 事件）+ 阶段 6（fabric/软件栈逐 RPC 分离 + 游标重启分代 bridge）+ 阶段 7（TX CQE poll 打点：TxCqeSmallData + TxCqeBigdata 区分 SMALL_DATA/bigdata 路径）+ 阶段 8（RX epoll 唤醒打点：RxEpollWake 测量 ProcessOneEvent→RxCqeData 延迟）已实现
 > - brpc：`src/brpc/rpc_link_trace.{h,cpp}`（ring+flush+落盘）、`socket.cpp`（T1/T4）、`policy/baidu_rpc_protocol.cpp`（T3/T2）、`input_messenger.cpp` + `socket.h`（`_ub_rx_cursor` 连接级 RX 字节游标）；CMake/Bazel 均 glob 自动收编，零构建改动
-> - ubsocket：`src/ubsocket/csrc/profiling/trace/ubs_pkt_trace.{h,cpp}`（per-thread ring + flush 线程；阶段 4 增 `UbsStageId` 枚举 + `UbsStageTrace` + S 行落盘；阶段 5 增 `sn_count` 列支持 range 事件、增 `STAGE_RX_CQE_DATA`/`STAGE_RX_NOTIFY`；阶段 7 增 `STAGE_TX_CQE_SMALL_DATA`/`STAGE_TX_CQE_BIGDATA`）、`ubsocket_data.cpp`（ubs_poll 交付点打 SN+游标）、`core/umq/umq_socket.h`（`delivered_bytes_` 游标）、`core/ubsocket_bigdata.cpp`（阶段 4 十处阶段事件插点；阶段 5 `UmqPostSend` 改打整批 range）、`core/umq/umq_share_jfr_epoll_runner_ops.cpp`（阶段 5 `SiftSocketEventsWithUmqBuffers` 插 `STAGE_RX_CQE_DATA` + `STAGE_RX_NOTIFY`）、`core/umq/umq_tx_helper.cpp`（阶段 7 `PollUmqTxInternal` 插 `STAGE_TX_CQE_SMALL_DATA` + `STAGE_TX_CQE_BIGDATA`）
+> - ubsocket：`src/ubsocket/csrc/profiling/trace/ubs_pkt_trace.{h,cpp}`（per-thread ring + flush 线程；阶段 4 增 `UbsStageId` 枚举 + `UbsStageTrace` + S 行落盘；阶段 5 增 `sn_count` 列支持 range 事件、增 `STAGE_RX_CQE_DATA`/`STAGE_RX_NOTIFY`；阶段 7 增 `STAGE_TX_CQE_SMALL_DATA`/`STAGE_TX_CQE_BIGDATA`；阶段 8 增 `STAGE_RX_EPOLL_WAKE`）、`ubsocket_data.cpp`（ubs_poll 交付点打 SN+游标）、`core/umq/umq_socket.h`（`delivered_bytes_` 游标）、`core/ubsocket_bigdata.cpp`（阶段 4 十处阶段事件插点；阶段 5 `UmqPostSend` 改打整批 range）、`core/umq/umq_share_jfr_epoll_runner_ops.cpp`（阶段 5 `SiftSocketEventsWithUmqBuffers` 插 `STAGE_RX_CQE_DATA` + `STAGE_RX_NOTIFY`；阶段 8 `ProcessOneEvent` 入口记录时间戳 + `SiftSocketEventsWithUmqBuffers` 插 `STAGE_RX_EPOLL_WAKE`）、`core/umq/umq_tx_helper.cpp`（阶段 7 `PollUmqTxInternal` 插 `STAGE_TX_CQE_SMALL_DATA` + `STAGE_TX_CQE_BIGDATA`）
 > - 工具：`ubscomm/tools/trace/join_rpc_trace.py`（四点 join + 按 fd+byte_cursor 对齐 cid↔SN 的逐包分段归因 + 阶段事件聚合表/瀑布图）
 > - 开关：`-rpc_link_trace_enable`（默认关），输出 `rpc_trace_<pid>.log`（TSV：`point cid port fd ts_ns byte_cursor`）；`UBS_PKT_TRACE_ENABLE=1`（默认关），输出 `ubs_pkt_trace_<pid>.log`（TSV：`fd sn byte_cursor ts_ns`）
 
@@ -285,10 +285,12 @@ stage 记录 `byte_cursor` 置 0）。新增 API：
 void UbsStageTrace(int32_t fd, uint32_t first_sn, uint8_t stage_id, uint64_t ts_ns);
 ```
 
-**UbsStageId 枚举**（定稿 12 项；`STAGE_READ_CQE` 是 HandleTxCompletion **READ
+**UbsStageId 枚举**（定稿 15 项；`STAGE_READ_CQE` 是 HandleTxCompletion **READ
 完成分支**入口，勿与 PROF 的 `TX_CQE_READ` 混淆；`STAGE_TX_CQE_SMALL_DATA`/
 `STAGE_TX_CQE_BIGDATA` 是 `PollUmqTxInternal` 中 TX CQE 轮询到达时刻，区分
-SMALL_DATA SEND 完成与 bigdata READ/BIG_CTRL 完成两条路径）：
+SMALL_DATA SEND 完成与 bigdata READ/BIG_CTRL 完成两条路径；
+`STAGE_RX_EPOLL_WAKE` 是 `ProcessOneEvent` 入口时刻，与 `STAGE_RX_CQE_DATA`
+配对测量 epoll 唤醒→CQE 收割的延迟）：
 
 | id | 名称 | 插入点 | key 来源 |
 |---|---|---|---|
@@ -306,6 +308,7 @@ SMALL_DATA SEND 完成与 bigdata READ/BIG_CTRL 完成两条路径）：
 | 12 | STAGE_RX_NOTIFY | `SiftSocketEventsWithUmqBuffers` 中 per-socket 通知点 | 批首 SN |
 | 13 | STAGE_TX_CQE_SMALL_DATA | `PollUmqTxInternal` 中 `ProcessTxCqe` 调用前（SMALL_DATA SEND 完成路径） | `imm.user_data`（段 SN） |
 | 14 | STAGE_TX_CQE_BIGDATA | `PollUmqTxInternal` 中 `HandleTxCompletion` 返回 true 后（bigdata READ/BIG_CTRL 完成路径） | `imm.user_data`（BIG_CTRL 的 ctrl_sn；READ WR CQE 为 0） |
+| 15 | STAGE_RX_EPOLL_WAKE | `ProcessOneEvent` 入口（时间戳记录）+ `SiftSocketEventsWithUmqBuffers` 中 per-socket 首个 buf 时打点 | 段 SN（`imm.user_data`，与 stage 11 同空间） |
 
 **关键语义（评审修正）**：
 
@@ -495,6 +498,37 @@ maxbc_{k-1}`（重连不丢字节；锚点中位数被读缓冲超前量系统�
 
 **开销**：与现有阶段事件相同（关闭时 ~2ns，开启时 ~50-100ns / 次），每
 TX CQE 1 次。
+
+### 阶段 8：RX epoll 唤醒打点（RxEpollWake）
+
+> **状态（2026-09-12）**：已实现。
+> 阶段 4-7 覆盖了 TX 发送入口（stage 1-3、13-14）和 RX CQE 收割之后的全链
+> （stage 11→12→delivered→T3/T2），但 **epoll_wait 唤醒 → CQE 数据收割** 之间
+> 的延迟未打点——`ProcessOneEvent` 入口到 `STAGE_RX_CQE_DATA`（stage 11）
+> 覆盖了 `umq_poll(RX)` 硬件轮询 + per-buf sift 开销，是 RX 侧首个可观测点。
+> 阶段 8 在 `ProcessOneEvent` 入口记录时间戳，在 `SiftSocketEventsWithUmqBuffers`
+> 中每个 socket 首个 buf 时打 stage 15，与 stage 11 配对产出
+> `EpollWake->RxCqeData` 段：
+
+| id | 名称 | 插入点 | 语义 |
+|---|---|---|---|
+| 15 | STAGE_RX_EPOLL_WAKE | `ProcessOneEvent` 入口（时间戳）+ `SiftSocketEventsWithUmqBuffers` 中 per-socket 首个 buf 时打点 | epoll_wait 唤醒后 `ProcessOneEvent` 进入的时刻；与 `STAGE_RX_CQE_DATA`（11）配对产出 `EpollWake->RxCqeData` 段（= umq_poll(RX) + per-buf sift 开销） |
+
+**key 来源**：`buf_pro->imm.user_data`（段 SN），与 stage 11/12 同空间。
+
+**方向归类**：15 归 RX 侧（与 11/12 同在接收方日志、同 SN 空间），join
+侧 `_RX_STAGES` 已含 15。
+
+**开销防护**：`ProcessOneEvent` 入口仅在 `UbsPktTraceEnabled()` 为 true 时
+读取 `UbsPktTraceNowNs()`（`CLOCK_MONOTONIC`，与 stage 11/12 同钟域）；
+关闭时零开销（一次原子 load + branch）。时间戳存于 `traceTime_.process_event_start_timestamp_`，
+在 `SiftSocketEventsWithUmqBuffers` 中被首个 socket 消费后清零，每轮
+`ProcessOneEvent` 只打一次 stage 15。
+
+**已知限制**：仅覆盖 shared-JFR 主 umq RX 路径（与 stage 11 一致）；
+sub-umq RX 路径（`HandleSubUmqPollBuffers`）无此打点。一个 `ProcessOneEvent`
+只对首个 socket 打点，同批后续 socket 的 `EpollWake->RxCqeData` 段缺失
+（其 epoll 唤醒时刻与首个 socket 相同，可参考首个 socket 的值）。
 
 ---
 

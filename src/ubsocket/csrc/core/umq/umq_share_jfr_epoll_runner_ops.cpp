@@ -35,6 +35,9 @@ namespace umq {
 
 ALWAYS_INLINE int UmqShareJfrEpollRunnerOps::ProcessOneEvent(const struct epoll_event &event)
 {
+    if (UbsPktTraceEnabled()) {
+        traceTime_.process_event_start_timestamp_ = UbsPktTraceNowNs();
+    }
     /* Woken from epoll_wait: we are no longer in DEEP_IDLE. Clear
      * sleeping_ so cross-thread NotifyPosted skips the eventfd_write
      * syscall (no point waking a thread that is already awake). */
@@ -688,6 +691,11 @@ void UmqShareJfrEpollRunnerOps::SiftSocketEventsWithUmqBuffers(umq_buf_t **buf, 
             socket_ptrs.emplace_back(socket_ptr);
             if (trace_enabled) {
                 socket_first_sns_[socket_fd] = buf_pro->imm.user_data;
+                if (traceTime_.process_event_start_timestamp_ != 0) {
+                    UbsStageTrace(socket_fd, buf_pro->imm.user_data, STAGE_RX_EPOLL_WAKE,
+                                  traceTime_.process_event_start_timestamp_);
+                    traceTime_.process_event_start_timestamp_ = 0;
+                }
             }
         }
     }
