@@ -141,6 +141,12 @@ _STAGE_ORDER = {sid: i for i, sid in enumerate(
 # Range events are direction-gated separately (TX only, see below).
 _TX_STAGES = frozenset((1, 2, 3, 13, 14))
 _RX_STAGES = frozenset((4, 5, 6, 7, 8, 9, 10, 11, 12, 15))
+# Fabric decomposition anchor: excludes 15 (RxEpollWake) to preserve the
+# original rx_first semantics — "first RX-side sight of data" — which for
+# SMALL_DATA is stage 11 (RxCqeData) and for bigdata is stage 5 (HandleRxCtrl).
+# Stage 15 is an epoll-wake timestamp, not a data-arrival event, so including
+# it would pull rx_first earlier and inflate the FAB_send residual.
+_RX_FABRIC_ANCHOR_STAGES = frozenset((4, 5, 6, 7, 8, 9, 10, 11, 12))
 
 # READ-fabric event pairs (bigdata path): UmqPostRead->ReadCqe is the RDMA
 # READ wire round trip; ReadCqe->ReadCqe is per-WR CQE arrival scatter --
@@ -629,10 +635,10 @@ def decompose_row(row, t1, t2, t3, t4):
 
     s3_req = _extreme_ts(req_tx, (STAGE_UMQ_POST_SEND,), max)
     s1_req = _extreme_ts(req_tx, (STAGE_TRY_SENDER_POST,), min)
-    rx_first_req = _extreme_ts(req_rx, _RX_STAGES, min)
+    rx_first_req = _extreme_ts(req_rx, _RX_FABRIC_ANCHOR_STAGES, min)
     s3_rsp = _extreme_ts(rsp_tx, (STAGE_UMQ_POST_SEND,), max)
     s1_rsp = _extreme_ts(rsp_tx, (STAGE_TRY_SENDER_POST,), min)
-    rx_first_rsp = _extreme_ts(rsp_rx, _RX_STAGES, min)
+    rx_first_rsp = _extreme_ts(rsp_rx, _RX_FABRIC_ANCHOR_STAGES, min)
 
     if s3_req is not None:
         row["tx_req"] = (s3_req - t1) / 1000.0
