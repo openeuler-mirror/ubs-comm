@@ -188,7 +188,7 @@ TEST_F(UmqMidRiskRegressionTest, SiftSocketEvents_AddQbufFailure_FreesPolledBuff
     UmqShareJfrEpollRunnerOps ops;
     MOCKER_CPP(&UmqApi::umq_buf_free).stubs().will(invoke(MockBufFree));
 
-    ops.SiftSocketEventsWithUmqBuffers(bufs, 1, socketFds, socketPtrs);
+    ops.SiftSocketEventsWithUmqBuffers(bufs, 1, socketFds, socketPtrs, false);
 
     EXPECT_EQ(g_freed_qbuf_calls, 1);
     EXPECT_EQ(g_freed_qbuf, &qbuf);

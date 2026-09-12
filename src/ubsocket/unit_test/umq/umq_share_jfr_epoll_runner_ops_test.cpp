@@ -599,7 +599,7 @@ TEST_F(UmqShareJfrEpollRunnerOpsTest, SiftSocketEvents_FcErrorBuffer_FreesWithou
     umq_buf_t *buffers[] = {&buffer};
     MOCKER_CPP(::umq_buf_free).expects(once());
 
-    ops.SiftSocketEventsWithUmqBuffers(buffers, 1, socketFds, sockets);
+    ops.SiftSocketEventsWithUmqBuffers(buffers, 1, socketFds, sockets, false);
 
     EXPECT_EQ(buffer.qbuf_next, nullptr);
     EXPECT_TRUE(sockets.empty());
@@ -632,7 +632,7 @@ TEST_F(UmqShareJfrEpollRunnerOpsTest, SiftSocketEvents_FcUpdateForMissingSocket_
     umq_buf_t *buffers[] = {&buffer};
     MOCKER_CPP(::umq_buf_free).expects(once());
 
-    ops.SiftSocketEventsWithUmqBuffers(buffers, 1, socketFds, sockets);
+    ops.SiftSocketEventsWithUmqBuffers(buffers, 1, socketFds, sockets, false);
 
     EXPECT_TRUE(sockets.empty());
     GlobalMockObject::verify();
@@ -652,7 +652,7 @@ TEST_F(UmqShareJfrEpollRunnerOpsTest, SiftSocketEvents_FcUpdateForRegisteredSock
     umq_buf_t *buffers[] = {&buffer};
     MOCKER_CPP(::umq_buf_free).expects(once());
 
-    ops.SiftSocketEventsWithUmqBuffers(buffers, 1, socketFds, sockets);
+    ops.SiftSocketEventsWithUmqBuffers(buffers, 1, socketFds, sockets, false);
 
     EXPECT_TRUE(socket->Ready());
     EXPECT_TRUE(sockets.empty());
@@ -670,7 +670,7 @@ TEST_F(UmqShareJfrEpollRunnerOpsTest, SiftSocketEvents_DataForMissingSocket_Skip
     umq_buf_t *buffers[] = {&buffer};
     MOCKER_CPP(::umq_buf_free).expects(exactly(0));
 
-    ops.SiftSocketEventsWithUmqBuffers(buffers, 1, socketFds, sockets);
+    ops.SiftSocketEventsWithUmqBuffers(buffers, 1, socketFds, sockets, false);
 
     EXPECT_TRUE(sockets.empty());
     GlobalMockObject::verify();
@@ -691,7 +691,7 @@ TEST_F(UmqShareJfrEpollRunnerOpsTest, SiftSocketEvents_DataForClosedSocket_Frees
     umq_buf_t *buffers[] = {&buffer};
     MOCKER_CPP(::umq_buf_free).expects(once());
 
-    ops.SiftSocketEventsWithUmqBuffers(buffers, 1, socketFds, sockets);
+    ops.SiftSocketEventsWithUmqBuffers(buffers, 1, socketFds, sockets, false);
 
     EXPECT_EQ(buffer.qbuf_next, nullptr);
     EXPECT_TRUE(sockets.empty());
@@ -714,7 +714,7 @@ TEST_F(UmqShareJfrEpollRunnerOpsTest, SiftSocketEvents_BigControlForClosedSocket
     umq_buf_t *buffers[] = {&buffer};
     MOCKER_CPP(::umq_buf_free).expects(once());
 
-    ops.SiftSocketEventsWithUmqBuffers(buffers, 1, socketFds, sockets);
+    ops.SiftSocketEventsWithUmqBuffers(buffers, 1, socketFds, sockets, false);
 
     EXPECT_EQ(buffer.qbuf_next, nullptr);
     EXPECT_TRUE(sockets.empty());
@@ -740,7 +740,7 @@ TEST_F(UmqShareJfrEpollRunnerOpsTest, SiftSocketEvents_ReadDoneControl_ConsumesW
     umq_buf_t *buffers[] = {&buffer};
     MOCKER_CPP(::umq_buf_free).expects(once());
 
-    ops.SiftSocketEventsWithUmqBuffers(buffers, 1, socketFds, sockets);
+    ops.SiftSocketEventsWithUmqBuffers(buffers, 1, socketFds, sockets, false);
 
     EXPECT_TRUE(sockets.empty());
     GlobalMockObject::verify();
@@ -767,7 +767,7 @@ TEST_F(UmqShareJfrEpollRunnerOpsTest, SiftSocketEvents_ReadDoneControlWithTxOps_
     MOCKER_CPP(::umq_buf_free).expects(once());
     MOCKER_CPP(&DataTxOps::QuickPollTx).expects(once());
 
-    ops.SiftSocketEventsWithUmqBuffers(buffers, 1, socketFds, sockets);
+    ops.SiftSocketEventsWithUmqBuffers(buffers, 1, socketFds, sockets, false);
 
     EXPECT_TRUE(sockets.empty());
     socket->umq_handle_ = UMQ_INVALID_HANDLE;
@@ -787,7 +787,7 @@ TEST_F(UmqShareJfrEpollRunnerOpsTest, SiftSocketEvents_OpenSocketWithoutRxQueue_
     umq_buf_t *buffers[] = {&buffer};
     MOCKER_CPP(::umq_buf_free).expects(once());
 
-    ops.SiftSocketEventsWithUmqBuffers(buffers, 1, socketFds, sockets);
+    ops.SiftSocketEventsWithUmqBuffers(buffers, 1, socketFds, sockets, false);
 
     EXPECT_TRUE(sockets.empty());
     GlobalMockObject::verify();
