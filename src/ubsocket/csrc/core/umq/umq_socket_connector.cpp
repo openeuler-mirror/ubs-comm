@@ -236,6 +236,7 @@ Result UmqConnectorOps::CreateSocketResources(const SocketPtr &sock)
                 break;
             }
             case UBHandshakeState::kSTART: {
+                local_cp_msg_delivered_ = peer_req_carry_consumed_;
                 // 作为客户端，它的 Degradable 属性对于是否降级不生效. Degradable 仅当角色为服务端时生效
                 ack_ret = CheckRouteDevAddForConnect(umq_conn_info_.conn_eid, umq_socket);
 
@@ -255,6 +256,17 @@ Result UmqConnectorOps::CreateSocketResources(const SocketPtr &sock)
                     UBS_VLOG_ERR("Failed to finish ub bind in connect, Peer eid:" EID_FMT ", Peer IP:%s, fd: %d\n",
                                  EID_ARGS(umq_conn_info_.peer_eid), umq_conn_info_.peer_ip, raw_fd_);
                 }
+                if (!IsOk(ack_ret) && !local_cp_msg_delivered_) {
+                    // 对端仍在 RecvLengthPrefixed(CpMsg)：此时裸发 ack 会被当成 body_len。
+                    // 暂不支持此情况下的 TCP 降级
+                    UBS_VLOG_ERR("Connect failed before local CpMsg was delivered, abort handshake, Peer eid:" EID_FMT
+                                 ", Peer IP:%s, fd: %d, err: %d\n",
+                                 EID_ARGS(umq_conn_info_.peer_eid), umq_conn_info_.peer_ip, raw_fd_, ack_ret);
+                    retry_state_ = UBHandshakeState::kFAILED;
+                    LibcApi::shutdown(raw_fd_, SHUT_RDWR);
+                    return UBS_TCP_EXCHANGE;
+                }
+
                 const bool ack_carried = peer_req_carry_consumed_;
                 const bool ack_deferred = peer_ack_deferred_;
                 peer_req_carry_consumed_ = false; /* 一次性消费：重试轮回退经典 ack 轮 */
@@ -595,6 +607,7 @@ Result UmqConnectorOps::DoUbConnect(const UmqSocketPtr &umq_socket, umq_used_por
     CpMsg remote_cp_msg;
     Result ret;
     auto socket = RefConvert<UmqSocket, Socket>(umq_socket);
+    local_cp_msg_delivered_ = peer_req_carry_consumed_;
 
     // - 人工选路，使用真正的 port eid.
     // - 裸设备、bonding 设备对外均可直接使用一开始由 devname 找到的 eid.
@@ -653,6 +666,7 @@ Result UmqConnectorOps::DoUbConnect(const UmqSocketPtr &umq_socket, umq_used_por
                          EID_ARGS(umq_conn_info_.peer_eid), umq_conn_info_.peer_ip, raw_fd_);
             return UBS_ERROR;
         }
+        local_cp_msg_delivered_ = true;
         UBS_VLOG_DEBUG("send local control message, fd: %d, cp msg size: %zu, bind info len: %lu", raw_fd_,
                        sizeof(local_cp_msg), local_cp_msg.queue_bind_info_size);
     }
@@ -790,6 +804,15 @@ Result UmqConnectorOps::DoUbConnectRetry(SocketPtr socket_ptr, Result &ack_ret, 
     if (!IsOk(ack_ret)) {
         UBS_VLOG_ERR("Failed to finish ub bind in retry connect, Peer eid:" EID_FMT ", Peer IP:%s, fd: %d\n",
                      EID_ARGS(umq_conn_info_.peer_eid), umq_conn_info_.peer_ip, raw_fd_);
+    }
+
+    if (!IsOk(ack_ret) && !local_cp_msg_delivered_) {
+        UBS_VLOG_ERR("Retry connect failed before local CpMsg was delivered, abort handshake, Peer eid:" EID_FMT
+                     ", Peer IP:%s, fd: %d, err: %d\n",
+                     EID_ARGS(umq_conn_info_.peer_eid), umq_conn_info_.peer_ip, raw_fd_, ack_ret);
+        retry_state_ = UBHandshakeState::kFAILED;
+        LibcApi::shutdown(raw_fd_, SHUT_RDWR);
+        return UBS_TCP_EXCHANGE;
     }
 
     // 通过返回错误码, 在函数调用处打印错误码

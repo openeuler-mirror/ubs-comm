@@ -88,6 +88,8 @@ private:
     /* 方案B：服务端确认消费了请求携带的 bind_info ⇒ 应答已含其 bind 结果（腿⑥），
      * ack 轮免收；一次性消费，重试轮回退经典。 */
     bool peer_req_carry_consumed_ = false;
+    // 本轮客户端 CpMsg 已经完整到达协议流；request-carry 被服务端确认消费时也视为已到达。
+    bool local_cp_msg_delivered_ = false;
     Result peer_carried_ack_ = UBS_OK;
     /* 并行 bind：服务端确认推迟 ⇒ 应答不含 bind 结果，末尾 ack 轮照收腿⑥（一次性消费） */
     bool peer_ack_deferred_ = false;
