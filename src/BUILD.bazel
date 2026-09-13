@@ -94,6 +94,7 @@ cc_library(
         "-D_GNU_SOURCE",
         # 指定和umq一起编译
         "-DUMQ_ADAPTER_BACKEND_ENABLED",
+        "-DENABLE_CPU_MONOTONIC",
         "-std=c++14",
         "-fPIC",
     ],

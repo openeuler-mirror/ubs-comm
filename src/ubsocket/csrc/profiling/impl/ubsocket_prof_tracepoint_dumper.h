@@ -122,11 +122,11 @@ private:
 #ifdef UBSOCKET_UNIT_TEST
         return std::chrono::milliseconds(UT_SLEEP_DURATION_MS);
 #else
-        uint16_t interval = GlobalSetting::UBS_PROF_DUMP_INTERVAL_MIN;
-        if (interval < INTERVAL_MIN_MIN || interval > INTERVAL_MAX_MIN) {
-            interval = INTERVAL_DEFAULT_MIN;
+        uint16_t ubsocket_tmp_time_interval = GlobalSetting::UBS_PROF_DUMP_INTERVAL_MIN;
+        if (ubsocket_tmp_time_interval < INTERVAL_MIN_MIN || ubsocket_tmp_time_interval > INTERVAL_MAX_MIN) {
+            ubsocket_tmp_time_interval = INTERVAL_DEFAULT_MIN;
         }
-        return std::chrono::minutes(interval);
+        return std::chrono::minutes(ubsocket_tmp_time_interval);
 #endif
     }
 

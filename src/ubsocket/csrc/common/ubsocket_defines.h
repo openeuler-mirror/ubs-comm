@@ -186,7 +186,7 @@ constexpr uint16_t NODE_STR_SIZE = 4;
 
 static const std::string EMPTY_STR;
 
-constexpr uint32_t UBSOCKET_TRACE_TIME_DEFAULT = 10;
+constexpr uint32_t UBSOCKET_TRACE_TIME_DEFAULT = 1;
 constexpr uint32_t UBSOCKET_TRACE_TIME_MIN = 1;
 constexpr uint32_t UBSOCKET_TRACE_TIME_MAX = 300;
 

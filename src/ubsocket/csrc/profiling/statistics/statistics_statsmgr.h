@@ -158,6 +158,40 @@ public:
     inline static std::atomic<uint64_t> mRxByteCount{0};
     inline static std::mutex gTpPerfSeqMutex;
 
+    /* ubs_sh_jfr_rx runner epoll event counters (process-level, global).
+     * Updated from the single runner thread (ProcessOneEvent), read by
+     * the periodic PrintStatsMgr JSON dump. */
+    inline static volatile uint64_t mRunnerEventTotal{0};
+    inline static volatile uint64_t mRunnerEventShareJfr{0};
+    inline static volatile uint64_t mRunnerEventShareJfrRetry{0};
+    inline static volatile uint64_t mRunnerEventSubUmqRx{0};
+    inline static volatile uint64_t mRunnerEventTxCqeTimer{0};
+    inline static volatile uint64_t mRunnerEventTxWake{0};
+
+    static ALWAYS_INLINE void UpdateRunnerEvent(uint32_t eventType)
+    {
+        mRunnerEventTotal++;
+        switch (eventType) {
+            case 1:  /* RUNNER_EVENT_TYPE_SHARE_JFR */
+                mRunnerEventShareJfr++;
+                break;
+            case 2:  /* RUNNER_EVENT_TYPE_SHARE_JFR_RETRY */
+                mRunnerEventShareJfrRetry++;
+                break;
+            case 3:  /* RUNNER_EVENT_TYPE_SUB_UMQ_RX */
+                mRunnerEventSubUmqRx++;
+                break;
+            case 8:  /* RUNNER_EVENT_TYPE_TX_CQE_TIMER */
+                mRunnerEventTxCqeTimer++;
+                break;
+            case 9:  /* RUNNER_EVENT_TYPE_TX_WAKE */
+                mRunnerEventTxWake++;
+                break;
+            default:
+                break;
+        }
+    }
+
     static uint32_t GetConnCount()
     {
         return mConnCount.load(std::memory_order_relaxed);
@@ -228,6 +262,15 @@ public:
         oss << "\""
             << "lostPackets"
             << "\":" << agg.lostPackets << "";
+
+        oss << "},"
+            << "\"runnerEvents\":{";
+        oss << "\"total\":" << mRunnerEventTotal << ",";
+        oss << "\"shareJfr\":" << mRunnerEventShareJfr << ",";
+        oss << "\"shareJfrRetry\":" << mRunnerEventShareJfrRetry << ",";
+        oss << "\"subUmqRx\":" << mRunnerEventSubUmqRx << ",";
+        oss << "\"txCqeTimer\":" << mRunnerEventTxCqeTimer << ",";
+        oss << "\"txWake\":" << mRunnerEventTxWake << "";
 
         oss << "}"
             << "}";
