@@ -11,7 +11,9 @@
 
 #include "umq_tx_helper.h"
 #include "common/ubsocket_port_cooldown.h"
+#include "common/ubsocket_profiling.h"
 #include "core/ubsocket_bigdata.h"
+#include "core/umq/umq_share_jfr_epoll_runner_ops.h"
 #include "iobuf/ubsocket_iobuf.h"
 #include "profiling/statistics/tx_stat_block.h"
 #include "profiling/trace/ubsocket_trace.h"
@@ -24,6 +26,13 @@
 namespace ock {
 namespace ubs {
 namespace umq {
+
+extern uint64_t ubsocket_epoll_event_start;
+extern uint64_t ubsocket_tx_and_timer_cnt;
+extern uint64_t ubsocket_cur_epoll_event_type;
+extern uint64_t ubsocket_share_jfr_loop_round;
+extern uint64_t ubsocket_tx_and_timer_loop_round;
+extern uint64_t ubsocket_tmp_time_interval;
 
 int UmqTxHelper::PollUmqTxInternal(PollArgs &poll_args, ICallback &error_cb)
 {
@@ -173,6 +182,15 @@ int UmqTxHelper::PollUmqTxInternal(PollArgs &poll_args, ICallback &error_cb)
         // socket 会因为 ENOBUFS 而 EAGAIN、阻塞，这种情况下会被唤醒；但也有可能 socket 只是发送了一些数据未遇
         // 到阻塞，这时的 NotifyWritable() 不会生效，后续 brpc 也不会主动调用 EpollCtlMod 来触发。
         umq_sk->NotifyWritable();
+    }
+
+    /* Path B: TX dispatch notification complete — record latency. */
+    if (GlobalSetting::UBS_TMP_LOG_ENABLED && ubsocket_tx_and_timer_cnt < 10000) {
+        ubsocket_tx_and_timer_cnt++;
+        ubsocket_tmp_time_interval = ubsocket_get_timeNs() - ubsocket_epoll_event_start;
+        UBS_VLOG_INFO("=====start time b=%lu, ubsocket_share_jfr_loop_round=%lu, ubsocket_tx_and_timer_loop_round=%lu, tx pool num=%lu, event=%lu, interval time=%lu", 
+                     ubsocket_epoll_event_start/1000, ubsocket_share_jfr_loop_round, ubsocket_tx_and_timer_loop_round, poll_num, ubsocket_cur_epoll_event_type, 
+                     ubsocket_tmp_time_interval/1000);
     }
 
     // 唤醒因为 EMLINK 而被挂起的 socket. jetty node 被 poll 空不代表之前与它绑定的 socket 就不会占用它了，因

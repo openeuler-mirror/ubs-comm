@@ -11,11 +11,14 @@
 
 #include "umq_share_jfr_epoll_runner_ops.h"
 #include <atomic>
+#include <cstdio>
+#include <ctime>
 #include "common/ubsocket_common_includes.h"
 #include "common/ubsocket_link_trace.h"
 #include "core/ubsocket_bigdata.h"
 #include "core/ubsocket_tx_cqe_poller.h"
 #include "profiling/probe/probe_manager.h"
+#include "profiling/statistics/statistics_statsmgr.h"
 #include "profiling/trace/ubs_pkt_trace.h"
 #include "umq_backend.h"
 #include "umq_data_rx_ops.h"
@@ -33,10 +36,21 @@ namespace ock {
 namespace ubs {
 namespace umq {
 
+uint64_t ubsocket_epoll_event_start = 0;
+uint64_t ubsocket_share_jfr_cnt = 0;
+uint64_t ubsocket_tx_and_timer_cnt = 0;
+uint64_t ubsocket_cur_epoll_event_type = 0;
+uint64_t ubsocket_share_jfr_loop_round = 0;
+uint64_t ubsocket_tx_and_timer_loop_round = 0;
+uint64_t ubsocket_tmp_time_interval = 0;
+
 ALWAYS_INLINE int UmqShareJfrEpollRunnerOps::ProcessOneEvent(const struct epoll_event &event)
 {
     if (UbsPktTraceEnabled()) {
         traceTime_.process_event_start_timestamp_ = UbsPktTraceNowNs();
+    }
+    if (GlobalSetting::UBS_TMP_LOG_ENABLED) {
+        ubsocket_epoll_event_start = ubsocket_get_timeNs();
     }
     /* Woken from epoll_wait: we are no longer in DEEP_IDLE. Clear
      * sleeping_ so cross-thread NotifyPosted skips the eventfd_write
@@ -50,6 +64,10 @@ ALWAYS_INLINE int UmqShareJfrEpollRunnerOps::ProcessOneEvent(const struct epoll_
     RunnerEventData event_data{};
 
     event_data.u64 = event.data.u64;
+    if (GlobalSetting::UBS_MONITOR_ENABLE) {
+        Statistics::StatsMgr::UpdateRunnerEvent(static_cast<uint32_t>(event_data.event_data.type));
+    }
+    ubsocket_cur_epoll_event_type = event_data.event_data.type;
     if (event_data.event_data.type == RUNNER_EVENT_TYPE_SHARE_JFR ||
         event_data.event_data.type == RUNNER_EVENT_TYPE_SHARE_JFR_RETRY) {
         Locker slock(mutex_);
@@ -349,6 +367,15 @@ bool UmqShareJfrEpollRunnerOps::RxPollQuantum(uint64_t main_umq, int *total_poll
         epoll_fd->SetReadableEventFd();
     }
 
+    /* Path A: RX dispatch notification complete — record latency. */
+    if (GlobalSetting::UBS_TMP_LOG_ENABLED && ubsocket_share_jfr_cnt < 10000) {
+        ubsocket_share_jfr_cnt++;
+        ubsocket_tmp_time_interval = ubsocket_get_timeNs() - ubsocket_epoll_event_start;
+        UBS_VLOG_INFO("=====start time a=%lu, ubsocket_share_jfr_loop_round=%lu, ubsocket_tx_and_timer_loop_round=%lu, rx pool num=%d, event=%lu, interval time=%lu", 
+                     ubsocket_epoll_event_start/1000, ubsocket_share_jfr_loop_round, ubsocket_tx_and_timer_loop_round, pollNum, ubsocket_cur_epoll_event_type, 
+                     ubsocket_tmp_time_interval/1000);
+    }
+
     if (ioPollNum != 0) {
         umq_alloc_option_t alloc_option = {UMQ_ALLOC_FLAG_HEAD_ROOM_SIZE | UMQ_ALLOC_FLAG_POOL_TYPE,
                                            sizeof(ock::ubs::Block), UMQ_ALLOC_POOL_RX};
@@ -424,6 +451,7 @@ void UmqShareJfrEpollRunnerOps::RunUnifiedActiveLoop(uint64_t main_umq, int *tot
         uint32_t idleRounds = 0;
         bool idleExit = false;
         for (uint32_t round = 0; round < MAX_ACTIVE_ROUNDS; ++round) {
+            ubsocket_tx_and_timer_loop_round++;
             bool progress = RxPollQuantum(main_umq, total_polled);
             progress = TxCqePoller::Instance().TxSweepOnce(true, true) || progress;
             if (progress) {
@@ -455,7 +483,7 @@ void UmqShareJfrEpollRunnerOps::RunUnifiedActiveLoop(uint64_t main_umq, int *tot
         if (backoffUs >= BACKOFF_MAX_US) {
             break; /* backoff exhausted → DEEP_IDLE */
         }
-        usleep(backoffUs);
+        // usleep(backoffUs);
         backoffUs <<= 1;
     }
 
@@ -517,8 +545,10 @@ void UmqShareJfrEpollRunnerOps::RunUnifiedActiveLoop()
         uint32_t idleRounds = 0;
         bool idleExit = false;
         for (uint32_t round = 0; round < MAX_ACTIVE_ROUNDS; ++round) {
-            bool progress = TxCqePoller::Instance().TxSweepOnce(true);
-            if (progress) {
+            ubsocket_share_jfr_loop_round++;
+            bool rx_progress = PollMainUmqRxAll();
+            bool tx_progress = TxCqePoller::Instance().TxSweepOnce(true, true);
+            if (rx_progress || tx_progress) {
                 idleRounds = 0;
                 backoffUs = BACKOFF_MIN_US;
             } else if (++idleRounds >= MAX_IDLE_ROUNDS) {
@@ -541,7 +571,7 @@ void UmqShareJfrEpollRunnerOps::RunUnifiedActiveLoop()
         if (backoffUs >= BACKOFF_MAX_US) {
             break;
         }
-        usleep(backoffUs);
+        // usleep(backoffUs);
         backoffUs <<= 1;
         /* BACKOFF does NOT poll RX per iteration. Safety chain for CQEs
          * that miss the SHARE_JFR interrupt (ack-rearm race in POOL mode):
@@ -563,7 +593,7 @@ void UmqShareJfrEpollRunnerOps::RunUnifiedActiveLoop()
         TxCqePoller::Instance().SetSleeping(false, std::memory_order_release);
     }
     /* Final RX poll before sleeping to catch stragglers. */
-    PollMainUmqRxAll();
+    // PollMainUmqRxAll();
 }
 
 void UmqShareJfrEpollRunnerOps::SiftSocketEventsWithUmqBuffers(umq_buf_t **buf, int count,

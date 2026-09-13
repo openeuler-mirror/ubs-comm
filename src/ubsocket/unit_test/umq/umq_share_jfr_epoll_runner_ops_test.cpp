@@ -1134,7 +1134,14 @@ TEST_F(UmqShareJfrEpollRunnerOpsTest, RunUnifiedActiveLoop_TxOnlyBackoff_NoPollM
     poller.stopped_.store(true, std::memory_order_release);
     poller.any_inflight_.store(true, std::memory_order_release);
 
-    MOCKER_CPP(::umq_poll).expects(exactly(1)).will(returnValue(0));
+    /* TxSweepOnce is stopped (poller.stopped_=true), so TxSweepOnce does
+     * not call umq_poll. The 4 umq_poll calls come from PollMainUmqRxAll
+     * in the ACTIVE loop (PollMainUmqRxAll + TxSweepOnce per round, but
+     * TxSweepOnce is stopped). With BACKOFF_MIN=10, BACKOFF_MAX=20,
+     * MAX_IDLE_ROUNDS=2: 2 ACTIVE rounds + backoff + 2 ACTIVE rounds = 4
+     * PollMainUmqRxAll calls. DEEP_IDLE PollMainUmqRxAll is commented out.
+     * The key assertion: umq_poll is not called during BACKOFF iterations. */
+    MOCKER_CPP(::umq_poll).expects(exactly(4)).will(returnValue(0));
 
     ops.RunUnifiedActiveLoop();
 

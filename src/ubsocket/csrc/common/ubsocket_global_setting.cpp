@@ -47,6 +47,7 @@ uint32_t GlobalSetting::UBS_TX_POLLER_BACKOFF_MAX_US = 200;
 uint32_t GlobalSetting::UBS_TX_POLLER_FALLBACK_MS = 100;
 uint32_t GlobalSetting::UBS_TX_POLLER_FAST_PERIOD_US = 100;
 bool GlobalSetting::UBS_TX_POLLER_SLOW_SWITCH_ENABLED = false;
+bool GlobalSetting::UBS_TMP_LOG_ENABLED = false;
 bool GlobalSetting::UBS_RNR_BACKPRESSURE_ENABLED = true;      /* rnr backpressure flow control, default on */
 uint32_t GlobalSetting::UBS_RX_BATCH_PRINT_THRESHOLD = 1000;  /* rx high-water batch print threshold */
 uint32_t GlobalSetting::UBS_RNR_FATAL_TIMEOUT_MS = 60000;       /* rnr block fatal timeout ms, 0 = disabled */
@@ -124,6 +125,7 @@ uint32_t GlobalSetting::UBS_TX_POLLER_MAX_IDLE_ROUNDS = 2;
 #define ENV_TX_POLLER_FAST_PERIOD_US "UBSOCKET_TX_POLLER_FAST_PERIOD_US"
 #define ENV_TX_STAT_ENABLE "UBSOCKET_TX_STAT_ENABLE"
 #define ENV_TX_POLLER_SLOW_SWITCH_ENABLED "UBSOCKET_TX_POLLER_SLOW_SWITCH_ENABLED"
+#define ENV_TMP_LOG_ENABLED "UBSOCKET_TMP_LOG_FLAG"
 #define ENV_TX_STAT_INTERVAL_MS "UBSOCKET_TX_STAT_INTERVAL_MS"
 #define ENV_TX_STAT_FILE "UBSOCKET_TX_STAT_FILE"
 #define ENV_TX_STAT_MAX_MB "UBSOCKET_TX_STAT_MAX_MB"
@@ -198,7 +200,8 @@ void GlobalSetting::AddRules() noexcept
                                     {ENV_TX_STAT_ENABLE, false, "true|false"},
                                      {ENV_READ_GEN_CHECK_ENABLED, false, "true|false"},
                                      {ENV_RNR_BACKPRESSURE_ENABLED, false, "true|false"},
-                                     {ENV_TX_POLLER_SLOW_SWITCH_ENABLED, false, "true|false"}};
+                                     {ENV_TX_POLLER_SLOW_SWITCH_ENABLED, false, "true|false"},
+                                     {ENV_TMP_LOG_ENABLED, false, "true|false"}};
 
     /* str not empty rules: name, required, maxLen */
     StrNotEmptyRule rules_str_not_empty[] = {{ENV_PROF_DUMP_PATH, false, UBSOCKET_TRACE_FILE_PATH_LEN_MAX},
@@ -448,6 +451,9 @@ Result GlobalSetting::LoadEnv() noexcept
     if (GetEnvAndValidate(ENV_TX_POLLER_SLOW_SWITCH_ENABLED, strEnvValue)) {
  	    UBS_TX_POLLER_SLOW_SWITCH_ENABLED = Func::BoolFromStr(strEnvValue);
  	}
+    if (GetEnvAndValidate(ENV_TMP_LOG_ENABLED, strEnvValue)) {
+        UBS_TMP_LOG_ENABLED = Func::BoolFromStr(strEnvValue);
+    }
     if (GetEnvAndValidate(ENV_READ_GEN_CHECK_ENABLED, strEnvValue)) {
         UBS_READ_GEN_CHECK_ENABLED = Func::BoolFromStr(strEnvValue);
     }

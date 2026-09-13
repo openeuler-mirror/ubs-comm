@@ -182,6 +182,7 @@ UBS_API int ubsocket_init(u_init_options_t *options)
     /* step6: register signal handler */
     std::signal(SIGUSR2, ubsocket_handle_signal);
 
+    Profiling::InitClockTimer();
     if (GlobalSetting::UBS_PROF_ENABLE) {
         result = Profiling::Init(ProfilingTPId::UBSOCKET_PROF_COUNT, GlobalSetting::UBS_PROF_DUMP_PATH.c_str(),
                                  GlobalSetting::UBS_PROF_DUMP_INTERVAL_MIN);

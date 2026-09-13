@@ -28,6 +28,24 @@ public:
         return ubsocket_prof_init(&option);
     }
 
+    static void InitClockTimer()
+    {
+#if defined(ENABLE_CPU_MONOTONIC) && defined(__aarch64__)
+        /* get frequ */
+        uint64_t tmpFreq = 0;
+        __asm__ volatile("mrs %0, cntfrq_el0" : "=r"(tmpFreq));
+
+        /* calculate */
+        tmpFreq = tmpFreq / 1000L / 1000L;
+        if (tmpFreq == 0) {
+            UBS_VLOG_ERR("Ubsocket prof get cpu freq failed for arm cpu");
+            ubsocket_arm_cpu_freq = 1;
+        } else {
+            ubsocket_arm_cpu_freq = tmpFreq;
+        }
+#endif
+    }
+
     static int Uninit()
     {
         return ubsocket_prof_uninit();
