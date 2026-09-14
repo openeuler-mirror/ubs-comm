@@ -179,6 +179,27 @@ static int MockTpPerfStart(umq_trans_mode_t trans_mode)
     (void)trans_mode;
     return g_statsGetRet;
 }
+
+/* ---- ::umq_buf_free mock: 仅计数（AddQbufBatch 失败语义断言） ---- */
+static uint32_t g_bufFreeCallCount = 0;
+
+static void MockBufFreeCount(umq_buf_t *buf)
+{
+    (void)buf;
+    ++g_bufFreeCallCount;
+}
+
+/* 栈上 qbuf 初始化: qbuf_ext 视为 umq_buf_pro_t, 设置 SN/status（与
+ * umq_buffer_receive_queue_test.cpp 的 InitBuf 同一约定） */
+static umq_buf_t *InitBatchBuf(umq_buf_t *buf, uint32_t sn)
+{
+    memset(buf, 0, sizeof(umq_buf_t));
+    auto *pro = reinterpret_cast<umq_buf_pro_t *>(buf->qbuf_ext);
+    memset(pro, 0, sizeof(umq_buf_pro_t));
+    pro->imm.user_data = sn;
+    buf->status = 0;
+    return buf;
+}
 } // namespace
 
 class UmqSocketTest : public ::testing::Test {
@@ -211,6 +232,7 @@ protected:
         g_stateGetRet = QUEUE_STATE_READY;
         g_devAddRet = 0;
         g_statsGetRet = 0;
+        g_bufFreeCallCount = 0;
     }
 
     void TearDown() override
@@ -1049,9 +1071,142 @@ TEST_F(UmqSocketTest, FlushRxQueue_WithRxQueue_Shutdown)
     sock_.rxQueue.reset(new UmqBufferReceiveQueue());
     ASSERT_NE(sock_.rxQueue, nullptr);
     sock_.FlushRxQueue();
-    /* Shutdown 后入队应被拒绝 */
+    /* Shutdown后入队应被拒绝 */
     umq_buf_t qbuf {};
     EXPECT_EQ(sock_.AddQbuf(&qbuf), UBS_ERROR);
+    GlobalMockObject::verify();
+}
+
+// ==================== AddQbufBatch（批量入队降锁开销） ====================
+
+TEST_F(UmqSocketTest, AddQbufBatch_NullBufs_ReturnsZero)
+{
+    umq_buf_t qbuf {};
+    umq_buf_t *bufs[] = {&qbuf};
+    MOCKER_CPP(::umq_buf_free).stubs().will(invoke(MockBufFreeCount));
+    EXPECT_EQ(sock_.AddQbufBatch(nullptr, 0), 0);
+    EXPECT_EQ(sock_.AddQbufBatch(nullptr, 3), 0);
+    EXPECT_EQ(sock_.AddQbufBatch(bufs, 0), 0);
+    EXPECT_EQ(g_bufFreeCallCount, 0U);
+    GlobalMockObject::verify();
+}
+
+TEST_F(UmqSocketTest, AddQbufBatch_NoRxQueue_FreesAllBufs)
+{
+    umq_buf_t bufs[3];
+    for (auto &buf : bufs) {
+        InitBatchBuf(&buf, 0);
+    }
+    umq_buf_t *ptrs[3] = {&bufs[0], &bufs[1], &bufs[2]};
+    MOCKER_CPP(::umq_buf_free).stubs().will(invoke(MockBufFreeCount));
+    EXPECT_EQ(sock_.AddQbufBatch(ptrs, 3), 0);
+    /* 与单条 AddQbuf 的 null 分支一致: 锁外逐个 free 全部 buffer */
+    EXPECT_EQ(g_bufFreeCallCount, 3U);
+    GlobalMockObject::verify();
+}
+
+TEST_F(UmqSocketTest, AddQbufBatch_EnqueuesAllInArrayOrder)
+{
+    /* 非 O3（fixture 默认 RM_TP）: 单生产者 Push 顺序即 Pop 顺序 */
+    sock_.rxQueue.reset(new UmqBufferReceiveQueue());
+    ASSERT_NE(sock_.rxQueue, nullptr);
+    umq_buf_t bufs[4];
+    umq_buf_t *ptrs[4] = {&bufs[0], &bufs[1], &bufs[2], &bufs[3]};
+    for (int i = 0; i < 4; ++i) {
+        InitBatchBuf(ptrs[i], static_cast<uint32_t>(i));
+    }
+    MOCKER_CPP(::umq_buf_free).stubs().will(invoke(MockBufFreeCount));
+    EXPECT_EQ(sock_.AddQbufBatch(ptrs, 4), 4);
+    umq_buf_t *out[4] = {nullptr};
+    EXPECT_EQ(sock_.GetAndPopQbuf(out, 4), 4);
+    /* 出队顺序必须等于数组顺序（批量入队不重排） */
+    for (int i = 0; i < 4; ++i) {
+        EXPECT_EQ(out[i], ptrs[i]);
+    }
+    EXPECT_EQ(g_bufFreeCallCount, 0U);
+    GlobalMockObject::verify();
+}
+
+TEST_F(UmqSocketTest, AddQbufBatch_MidwayQueueFull_PartialEnqueue)
+{
+    /* 环容量 2（UBS_RX_DEPTH=1）: 前两个入队, 后两个被 Enqueue 拒绝并内部 free */
+    const uint32_t savedRxDepth = GlobalSetting::UBS_RX_DEPTH;
+    GlobalSetting::UBS_RX_DEPTH = 1;
+    sock_.rxQueue.reset(new UmqBufferReceiveQueue());
+    ASSERT_NE(sock_.rxQueue, nullptr);
+    umq_buf_t bufs[4];
+    umq_buf_t *ptrs[4] = {&bufs[0], &bufs[1], &bufs[2], &bufs[3]};
+    for (int i = 0; i < 4; ++i) {
+        InitBatchBuf(ptrs[i], static_cast<uint32_t>(i));
+    }
+    MOCKER_CPP(::umq_buf_free).stubs().will(invoke(MockBufFreeCount));
+    /* 返回成功入队数（部分成功） */
+    EXPECT_EQ(sock_.AddQbufBatch(ptrs, 4), 2);
+    /* 被拒 buffer 由 Enqueue 内部 free, AddQbufBatch 不得重复 free */
+    EXPECT_EQ(g_bufFreeCallCount, 2U);
+    EXPECT_EQ(static_cast<UmqBufferReceiveQueue::OpResult>(sock_.rxQueue->pending_error_),
+              UmqBufferReceiveQueue::OpResult::QUEUE_FULL);
+    /* 排空成功入队的 buffer: pending_error_ 会拒绝 DequeueBatch, 先复位;
+     * 必须在 mock 仍生效时清空 ring, 否则 teardown 的 ClearAllocations
+     * 会对栈上 buffer 调真实 umq_buf_free 导致段错误 */
+    sock_.rxQueue->pending_error_ = UmqBufferReceiveQueue::OpResult::OK;
+    umq_buf_t *out[2] = {nullptr};
+    EXPECT_EQ(sock_.GetAndPopQbuf(out, 2), 2);
+    EXPECT_EQ(out[0], ptrs[0]);
+    EXPECT_EQ(out[1], ptrs[1]);
+    GlobalSetting::UBS_RX_DEPTH = savedRxDepth;
+    GlobalMockObject::verify();
+}
+
+TEST_F(UmqSocketTest, AddQbufBatch_O3OutOfOrderSn_ReorderedOnDequeue)
+{
+    /* O3（RM_CTP）: gap 内乱序输入, 乱序堆回灌后消费者按 SN 有序 */
+    const uint32_t savedRxDepth = GlobalSetting::UBS_RX_DEPTH;
+    const ub_trans_mode savedTransMode = UmqSetting::UMQ_UB_TRANS_MODE;
+    GlobalSetting::UBS_RX_DEPTH = 3; /* max_ooo_gap = 3, 环容量 4 */
+    UmqSetting::UMQ_UB_TRANS_MODE = RM_CTP;
+    sock_.rxQueue.reset(new UmqBufferReceiveQueue());
+    ASSERT_NE(sock_.rxQueue, nullptr);
+    /* SN 乱序输入: 2,1,0,3 → expect(0) 处停等, 堆回灌 1,2 后 3 在序 */
+    umq_buf_t bufs[4];
+    const uint32_t sns[4] = {2, 1, 0, 3};
+    umq_buf_t *ptrs[4] = {&bufs[0], &bufs[1], &bufs[2], &bufs[3]};
+    for (int i = 0; i < 4; ++i) {
+        InitBatchBuf(ptrs[i], sns[i]);
+    }
+    MOCKER_CPP(::umq_buf_free).stubs().will(invoke(MockBufFreeCount));
+    EXPECT_EQ(sock_.AddQbufBatch(ptrs, 4), 4);
+    umq_buf_t *out[4] = {nullptr};
+    EXPECT_EQ(sock_.GetAndPopQbuf(out, 4), 4);
+    /* 弹出顺序 = SN 升序（0,1,2,3 = ptrs[2], ptrs[1], ptrs[0], ptrs[3]） */
+    EXPECT_EQ(out[0], ptrs[2]);
+    EXPECT_EQ(out[1], ptrs[1]);
+    EXPECT_EQ(out[2], ptrs[0]);
+    EXPECT_EQ(out[3], ptrs[3]);
+    EXPECT_EQ(g_bufFreeCallCount, 0U);
+    GlobalSetting::UBS_RX_DEPTH = savedRxDepth;
+    UmqSetting::UMQ_UB_TRANS_MODE = savedTransMode;
+    GlobalMockObject::verify();
+}
+
+TEST_F(UmqSocketTest, AddQbufBatch_ShareJfrEnabled_LockPathEnqueues)
+{
+    GlobalSetting::UBS_ENABLE_SHARE_JFR = true;
+    sock_.rxQueue.reset(new UmqBufferReceiveQueue());
+    ASSERT_NE(sock_.rxQueue, nullptr);
+    umq_buf_t bufs[2];
+    umq_buf_t *ptrs[2] = {&bufs[0], &bufs[1]};
+    for (int i = 0; i < 2; ++i) {
+        InitBatchBuf(ptrs[i], static_cast<uint32_t>(i));
+    }
+    MOCKER_CPP(::umq_buf_free).stubs().will(invoke(MockBufFreeCount));
+    EXPECT_EQ(sock_.AddQbufBatch(ptrs, 2), 2);
+    umq_buf_t *out[2] = {nullptr};
+    EXPECT_EQ(sock_.GetAndPopQbuf(out, 2), 2);
+    EXPECT_EQ(out[0], ptrs[0]);
+    EXPECT_EQ(out[1], ptrs[1]);
+    EXPECT_EQ(g_bufFreeCallCount, 0U);
+    GlobalSetting::UBS_ENABLE_SHARE_JFR = false;
     GlobalMockObject::verify();
 }
 

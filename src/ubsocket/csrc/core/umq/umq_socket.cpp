@@ -781,6 +781,57 @@ int UmqSocket::AddQbuf(umq_buf_t *qbuf)
 
     return UBS_OK;
 }
+
+int UmqSocket::AddQbufBatch(umq_buf_t **bufs, int count)
+{
+    if (bufs == nullptr || count <= 0) {
+        return 0;
+    }
+    if (rxQueue == nullptr) {
+        UBS_VLOG_ERR("AddQbufBatch failed, fd: %d, reason: rxQueue is null\n", raw_socket_);
+        int savedErrno = errno;
+        for (int i = 0; i < count; ++i) {
+            if (bufs[i] != nullptr) {
+                UmqApi::umq_buf_free(bufs[i]);
+            }
+        }
+        errno = savedErrno;
+        return 0;
+    }
+
+    /* Same producer-side serialisation contract as AddQbuf (see the comment
+     * there), extended to a run of same-socket buffers: one lock acquisition
+     * covers the whole array. Buffers must be enqueued in array order — the
+     * O3 SN state machine (m_expect_sn) consumes them strictly in arrival
+     * order. Enqueue frees a buffer it rejects (queue full / meltdown /
+     * stale SN), so on failure this function must NOT free again. Returns
+     * the number of accepted buffers so the caller can gate socket
+     * notification on "at least one landed". Keep the log outside the lock
+     * to bound the hold time. */
+    int enqueued = 0;
+    UmqBufferReceiveQueue::OpResult first_error = UmqBufferReceiveQueue::OpResult::OK;
+    auto enqueue_all = [&]() {
+        for (int i = 0; i < count; ++i) {
+            auto ret = rxQueue->Enqueue(bufs[i]);
+            if (ret == UmqBufferReceiveQueue::OpResult::OK) {
+                ++enqueued;
+            } else if (first_error == UmqBufferReceiveQueue::OpResult::OK) {
+                first_error = ret;
+            }
+        }
+    };
+    if (GlobalSetting::UBS_ENABLE_SHARE_JFR) {
+        Locker lk(RxEnqueueLockFor(raw_socket_));
+        enqueue_all();
+    } else {
+        enqueue_all();
+    }
+    if (first_error != UmqBufferReceiveQueue::OpResult::OK) {
+        UBS_VLOG_ERR("AddQbufBatch failed, fd: %d, ret: %d\n", raw_socket_, static_cast<int>(first_error));
+    }
+
+    return enqueued;
+}
 int UmqSocket::GetAndPopQbuf(umq_buf_t **buf, uint32_t max_buf_size)
 {
     if (rxQueue == nullptr) {
