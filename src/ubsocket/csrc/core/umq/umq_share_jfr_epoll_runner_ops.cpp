@@ -126,7 +126,6 @@ ALWAYS_INLINE int UmqShareJfrEpollRunnerOps::ProcessOneEvent(const struct epoll_
         const uint32_t rx_batch_threshold = GlobalSetting::UBS_RX_BATCH_PRINT_THRESHOLD;
         const uint64_t rx_poll_start_ns = (rx_batch_threshold > 0) ? ubsocket_get_timeNs() : 0;
         int total_polled = 0;
-        traced_socket_fds_.clear();
         RunUnifiedActiveLoop(main_umq, &total_polled);
         if (shouldRearm) {
             ProcessMainUmqRearm(main_umq);
@@ -205,7 +204,6 @@ ALWAYS_INLINE int UmqShareJfrEpollRunnerOps::ProcessShareJfrEvent(const struct e
     const uint64_t rx_poll_start_ns = (rx_batch_threshold > 0) ? ubsocket_get_timeNs() : 0;
     int total_polled = 0;
 
-    traced_socket_fds_.clear();
     do {
         if (!RxPollQuantum(main_umq, &total_polled)) {
             ret = -1;
@@ -226,12 +224,6 @@ do_rearm:
             goto rx_poll_done;
         }
     }
-    for (int trace_socket_fd : traced_socket_fds_) {
-        auto socket_ptr = ArraySet<Socket>::GetInstance().GetItem(trace_socket_fd);
-        if (socket_ptr.Get() == nullptr) {
-            continue;
-        }
-    }
 
 rx_poll_done:
     if (rx_batch_threshold > 0 && total_polled >= static_cast<int>(rx_batch_threshold)) {
@@ -245,22 +237,8 @@ rx_poll_done:
 
 bool UmqShareJfrEpollRunnerOps::RxPollQuantum(uint64_t main_umq, int *total_polled)
 {
-    if (UNLIKELY(event_reach_sockets_.get() == nullptr)) {
-        event_reach_sockets_.reset(new (std::nothrow) FlashDynamicBitSet(ArraySet<Socket>::GetInstance().Capacity()));
-        if (UNLIKELY(event_reach_sockets_.get() == nullptr)) {
-            UBS_VLOG_ERR("allocate memory for FlashDynamicBitSet failed.\n");
-            return false;
-        }
-    }
-    if (UNLIKELY(event_reach_epoll_fds_.get() == nullptr)) {
-        event_reach_epoll_fds_.reset(new (std::nothrow) FlashDynamicBitSet(ArraySet<Socket>::GetInstance().Capacity()));
-        if (UNLIKELY(event_reach_epoll_fds_.get() == nullptr)) {
-            UBS_VLOG_ERR("allocate memory for FlashDynamicBitSet failed.\n");
-            return false;
-        }
-    }
-
-    traced_socket_fds_.clear();
+    /* OP3: event_reach_sockets_/event_reach_epoll_fds_ are eagerly
+     * initialized in the ctor; no per-call null check needed. */
     /* [B3] socket_first_sns_ only feeds STAGE_RX_NOTIFY trace; when the
      * pkt trace is off (default) skip the map clear/find/insert entirely to
      * keep the RX runner light. UbsPktTraceEnabled() is a cached atomic
