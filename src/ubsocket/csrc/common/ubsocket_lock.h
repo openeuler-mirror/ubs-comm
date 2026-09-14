@@ -11,6 +11,8 @@
 #ifndef UBS_COMM_UBSOCKET_LOCK_H
 #define UBS_COMM_UBSOCKET_LOCK_H
 
+#include <mutex>
+
 #include "include/ubsocket_def.h"
 #include "ubsocket_defines.h"
 #include "ubsocket_errno.h"
@@ -69,9 +71,19 @@ public:
         LockRegistry::LOCK_OPS.lock(lock_);
     }
 
+    /* 非阻塞获取（pthread/bthread try_lock：成功返回 0）。获取失败时不持锁，
+     * 析构不会误解锁；用 OwnsLock() 判定结果。获取成功后与阻塞版行为一致
+     * （可用 Unlock() 提前释放，析构幂等）。 */
+    Locker(u_mutex_t *lock, std::try_to_lock_t) : lock_(lock), unlocked_(LockRegistry::LOCK_OPS.try_lock(lock) != 0) {}
+
     ~Locker()
     {
         Unlock();
+    }
+
+    bool OwnsLock() const
+    {
+        return !unlocked_;
     }
 
     void Unlock()

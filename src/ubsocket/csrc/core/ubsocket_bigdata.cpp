@@ -243,7 +243,11 @@ std::atomic<uint64_t> g_seq{static_cast<uint64_t>(std::random_device{}()) << 32 
 
 UbsBigdataSocketState *GetBigdataState(const SocketPtr &sock, bool create)
 {
-    auto *umq_sock = RefConvert<Socket, UmqSocket>(sock).Get();
+    /* OP1: type-gated static_cast instead of RefConvert — same nullptr result
+     * for non-umq sockets (and thus the same early-return for every caller),
+     * minus the dynamic_cast RTTI walk and the temp-Ref refcount RMW pair.
+     * The caller's SocketPtr keeps the socket alive for the whole call. */
+    auto *umq_sock = sock->Type() == SocketType::SOCK_TYPE_UMQ ? static_cast<UmqSocket *>(sock.Get()) : nullptr;
     if (umq_sock == nullptr) {
         return nullptr;
     }
@@ -254,7 +258,12 @@ UbsBigdataSocketState *GetBigdataState(const SocketPtr &sock, bool create)
  * （SocketPtr 版会经 RefConvert 造临时引用，在 ref_count_==0 的对象上=复活再杀）。 */
 UbsBigdataSocketState *GetBigdataState(Socket *sock, bool create)
 {
-    auto *umq_sock = dynamic_cast<UmqSocket *>(sock);
+    /* OP1: type-gated static_cast instead of dynamic_cast（语义等价：
+     * 类型不符返回 nullptr）；static_cast 对多继承基做编译期 this 偏移，
+     * 无运行时 RTTI 遍历。 */
+    auto *umq_sock = sock != nullptr && sock->Type() == SocketType::SOCK_TYPE_UMQ
+                         ? static_cast<UmqSocket *>(sock)
+                         : nullptr;
     if (umq_sock == nullptr) {
         return nullptr;
     }
@@ -3084,21 +3093,37 @@ void UbsBigdata::RetryPendingReadsForSocket(const SocketPtr &sock)
         PROF_END(UBS_NATIVE_RETRY_READS_FOR_SOCK, false);
         return;
     }
-    auto *umq_sock = RefConvert<Socket, UmqSocket>(sock).Get();
+    /* OP1: type-gated static_cast instead of RefConvert (RTTI walk + temp-Ref
+     * refcount RMW pair). Borrowed raw pointer: the caller's SocketPtr (the
+     * poller's active_local_ entry or a brpc-side holder) owns the socket for
+     * the whole call. A non-UMQ type yields nullptr — identical to a failed
+     * dynamic_cast, the branches below already handle it. */
+    auto *umq_sock = sock->Type() == SocketType::SOCK_TYPE_UMQ ? static_cast<UmqSocket *>(sock.Get()) : nullptr;
     if (umq_sock != nullptr &&
         (umq_sock->State() == SOCK_STAT_CLOSE || umq_sock->IsRetiring())) {
         PROF_END(UBS_NATIVE_RETRY_READS_FOR_SOCK, true);
         return;
     }
-    UbsBigdataSocketState *state = GetBigdataState(sock, false);
+    /* OP1: with umq_sock in hand, fetch the state directly — skips the
+     * second dynamic_cast inside GetBigdataState(SocketPtr). */
+    UbsBigdataSocketState *state = umq_sock != nullptr ? umq_sock->GetBigdataState() : nullptr;
     if (state == nullptr) {
         PROF_END(UBS_NATIVE_RETRY_READS_FOR_SOCK, false);
         return;
     }
+    /* OP1: try_lock instead of blocking lock —无竞争时即时成功（~40ns），
+     * 有竞争时即时失败（~10ns）跳过本轮（生产者持锁正在入队，下轮
+     * MarkActive 会再拉回本 socket）。无 futex stall，不引入跨核 cacheline
+     * 乒乓（不同于原子计数 fast-path）。Dekker 安全：try_lock 失败 = 生产
+     * 者正在入队 = 有 pending work，保守跳过等下轮是正确的。 */
     bool need_retry = false;
     {
-        Locker lk(state->mutex);
-        need_retry = !state->PendingReadsEmpty();
+        Locker lk(state->mutex, std::try_to_lock);
+        if (lk.OwnsLock()) {
+            need_retry = !state->PendingReadsEmpty();
+        } else {
+            need_retry = true; /* 保守保留，下轮再查 */
+        }
     }
     if (!need_retry) {
         PROF_END(UBS_NATIVE_RETRY_READS_FOR_SOCK, true);
@@ -3177,7 +3202,12 @@ bool UbsBigdata::NeedsPollerAttention(const SocketPtr &sock)
     if (sock == nullptr) {
         return false;
     }
-    UbsBigdataSocketState *state = GetBigdataState(sock, false);
+    /* OP1: type-gated static_cast + direct state fetch — removes both
+     * dynamic_casts (RefConvert inside GetBigdataState(SocketPtr) plus its
+     * temp-Ref refcount RMW pair). Called twice per socket per RetainOrDrop
+     * (the Dekker re-check), i.e. the hottest RTTI site in the sweep. */
+    auto *umq_sock = sock->Type() == SocketType::SOCK_TYPE_UMQ ? static_cast<UmqSocket *>(sock.Get()) : nullptr;
+    UbsBigdataSocketState *state = umq_sock != nullptr ? umq_sock->GetBigdataState() : nullptr;
     if (state == nullptr) {
         return false;
     }
@@ -3185,7 +3215,16 @@ bool UbsBigdata::NeedsPollerAttention(const SocketPtr &sock)
         state->ctx_with_deadline.load(std::memory_order_acquire) != 0) {
         return true;
     }
-    Locker lk(state->mutex);
+    /* OP1: try_lock —无竞争时即时成功（~40ns），有竞争时即时失败（~10ns）
+     * 返回 true（生产者持锁正在入队 = 有 pending work，保守正确）。无 futex
+     * stall，不引入跨核 cacheline 乒乓。Dekker 安全（在 RetainOrDrop 的
+     * re-check 内调用）：try_lock 失败 → 返回 true → socket 保留；try_lock
+     * 成功 → 锁内权威检查。生产者入队后 MarkActive 的 seq_cst fence 保证
+     * 双方不会互不见。 */
+    Locker lk(state->mutex, std::try_to_lock);
+    if (!lk.OwnsLock()) {
+        return true;
+    }
     return !state->PendingReadsEmpty();
 }
 

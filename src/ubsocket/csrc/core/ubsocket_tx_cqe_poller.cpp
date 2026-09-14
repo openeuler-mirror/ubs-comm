@@ -742,7 +742,16 @@ bool TxCqePoller::SweepActiveSet(bool quick_poll) noexcept
              * tearing the UMQ down): do not touch it, just forget it. */
             sock->tx_poller_active_.store(false, std::memory_order_release);
         } else {
-            auto sockBase = RefDynamicCast<SocketBase>(sock);
+            /* OP1: type-gated downcast instead of RefDynamicCast. The active
+             * set only ever receives UmqSocket entries (all MarkActive call
+             * sites are umq/bigdata paths), and a wrong type falls into the
+             * same sockBase == nullptr branch a failed dynamic_cast would —
+             * behavior identical, RTTI walk + temp-Ref refcount RMW pair
+             * gone. Borrowed raw pointer: active_local_[r] holds the strong
+             * reference for the whole round. */
+            SocketBase *sockBase = sock->Type() == SocketType::SOCK_TYPE_UMQ
+                                       ? static_cast<SocketBase *>(sock.Get())
+                                       : nullptr;
             if (sockBase != nullptr) {
                 DataTxOps *txOps = sockBase->GetTxOps();
                 if (txOps != nullptr &&
@@ -770,7 +779,7 @@ bool TxCqePoller::SweepActiveSet(bool quick_poll) noexcept
                 UbsBigdata::RetryPendingReadsForSocket(sock);
                 UbsBigdata::SweepExpiredForSocket(sock);
             }
-            retain = RetainOrDrop(sock, sockBase.Get());
+            retain = RetainOrDrop(sock, sockBase);
         }
         if (retain) {
             if (w != r) {
