@@ -19,13 +19,11 @@
 
 #include <map>
 #include <memory>
-#include <unordered_set>
 
 namespace ock {
 namespace ubs {
 namespace umq {
 
-constexpr uint32_t TRACED_SOCKET_FDS_RESERVE_SIZE = 1024;
 constexpr uint32_t SOCKED_BIT_SET_INIT_SIZE = 4;
 struct UmqPollTraceTime {
     uint64_t umq_poll_start_timestamp_;
@@ -49,11 +47,13 @@ public:
     UmqShareJfrEpollRunnerOps()
     {
         mutex_ = LockRegistry::LOCK_OPS.create(LT_EXCLUSIVE);
-        // for avoid expand memory
-        traced_socket_fds_.reserve(TRACED_SOCKET_FDS_RESERVE_SIZE);
         for (int i = 0; i < SOCKED_BIT_SET_INIT_SIZE; ++i) {
             socket_fd_bit_set.Push(new (std::nothrow) FlashDynamicBitSet(ArraySet<Socket>::GetInstance().Capacity()));
         }
+        /* OP3: eagerly initialize the per-quantum bitsets to eliminate the
+         * per-call null checks in RxPollQuantum (steady-state always non-null). */
+        event_reach_sockets_.reset(new (std::nothrow) FlashDynamicBitSet(ArraySet<Socket>::GetInstance().Capacity()));
+        event_reach_epoll_fds_.reset(new (std::nothrow) FlashDynamicBitSet(ArraySet<Socket>::GetInstance().Capacity()));
     }
     ~UmqShareJfrEpollRunnerOps()
     {
@@ -78,10 +78,7 @@ public:
      * Returns true if pollNum > 0 (progress), false if pollNum <= 0 (idle
      * or error). The old `return -1` on pollNum<=0 was dead code because
      * DrainReadyEvents ignores ProcessOneEvent's return value.
-     * Per-round state: traced_socket_fd_trace_map_ cleared each call;
-     * event_reach_sockets/epoll_fds ClearAll before Sift. Cross-loop
-     * state: traced_socket_fds_ accumulates across the whole ACTIVE loop
-     * (caller clears it once before the loop).
+     * Per-round state: event_reach_sockets/epoll_fds ClearAll before Sift.
      * total_polled: optional accumulator for the number of data bufs
      * actually polled this round (ioPollNum, flow-control bufs excluded).
      * When non-null, *total_polled is incremented by ioPollNum. */
@@ -136,12 +133,11 @@ private:
     std::vector<uint64_t> jfr_main_umq_list_{};
     u_mutex_t *mutex_{nullptr};
     UmqPollTraceTime traceTime_{};
-    std::unordered_set<int> traced_socket_fds_{};
     std::unordered_map<int, uint32_t> socket_first_sns_{}; // per-batch per-socket first SN for STAGE_RX_NOTIFY
     SPSCRingQueue<FlashDynamicBitSet *> socket_fd_bit_set{SOCKED_BIT_SET_INIT_SIZE};
     // Members instead of thread_local: the processing context may migrate
-    // between worker threads under direct dispatch. Lazily initialized from
-    // the socket_fd_bit_set pool.
+    // between worker threads under direct dispatch. Eagerly initialized in
+    // the ctor (OP3: eliminates per-call null checks in RxPollQuantum).
     std::unique_ptr<FlashDynamicBitSet> event_reach_sockets_{};
     std::unique_ptr<FlashDynamicBitSet> event_reach_epoll_fds_{};
 };
