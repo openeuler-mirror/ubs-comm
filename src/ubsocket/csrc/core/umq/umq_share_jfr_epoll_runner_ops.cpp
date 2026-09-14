@@ -310,8 +310,13 @@ bool UmqShareJfrEpollRunnerOps::RxPollQuantum(uint64_t main_umq, int *total_poll
     event_reach_epoll_fds_->ClearAll();
 
     epoll_data_t event_data{};
+    /* Pre-size for the typical distinct-socket fan-out of one batch so the
+     * emplace_back loop below never reallocates (a reallocation would copy
+     * SocketPtrs — each copy is an atomic refcount pair). */
     std::vector<SocketPtr> socket_ptrs;
+    socket_ptrs.reserve(64);
     std::vector<AsyncEventPoll *> readable_epoll_fds;
+    readable_epoll_fds.reserve(64);
     bool direct_dispatched = false;
     SiftSocketEventsWithUmqBuffers(buf, pollNum, *event_reach_sockets_, socket_ptrs, trace_enabled);
     /* All of this batch's RX enqueues are done; order them before the
@@ -613,6 +618,49 @@ void UmqShareJfrEpollRunnerOps::SiftSocketEventsWithUmqBuffers(umq_buf_t **buf, 
     // to release credits for the entire burst — subsequent calls are no-ops
     // on an already-empty queue. Skipping them keeps the RX runner hot.
     int last_force_drained_fd = -1;
+    /* Batch RX enqueue: consecutive same-socket normal-data buffers are
+     * accumulated and pushed into the rxQueue under a single producer-side
+     * lock acquisition (AddQbufBatch), replacing one lock/unlock pair per
+     * buffer. The cap bounds the lock hold time (worst case ~cap Enqueue
+     * calls, O3 included) so the writev-tail TX drain on a worker thread
+     * that shares this rxQueue's producer lock never waits long. Program
+     * order is preserved exactly: pending belongs to last_socket_fd and is
+     * flushed before the fd switches, when the cap is reached, and once
+     * after the loop — so the O3 SN state machine sees the same arrival
+     * order as the per-buffer path did. */
+    constexpr int RX_ENQ_BATCH_CAP = 16;
+    umq_buf_t *pending[RX_ENQ_BATCH_CAP];
+    int pending_cnt = 0;
+    uint32_t pending_first_sn = 0;
+    auto flush_pending = [&]() {
+        if (pending_cnt == 0) {
+            return;
+        }
+        int enqueued = static_cast<UmqSocket *>(socket_ptr.Get())->AddQbufBatch(pending, pending_cnt);
+        if (enqueued < pending_cnt) {
+            UBS_VLOG_DEBUG("async_epoll add qbuf for socket fd: %d failed.\n", last_socket_fd);
+        }
+        /* Register the fd only when at least one buffer landed in its
+         * rxQueue — the per-buffer path first registered the socket at its
+         * successful AddQbuf, so a fully rejected run (e.g. rxQueue gone)
+         * must not wake brpc for data that never arrived. pending_first_sn
+         * keeps the run-head SN for the trace pairing; it only differs from
+         * the first accepted buffer when a mid-run ring-full recovery
+         * occurs, which affects diagnostics only. */
+        if (enqueued > 0 && !socket_fds.Test(last_socket_fd)) {
+            socket_fds.Set(last_socket_fd);
+            socket_ptrs.emplace_back(socket_ptr);
+            if (trace_enabled) {
+                socket_first_sns_[last_socket_fd] = pending_first_sn;
+                if (traceTime_.process_event_start_timestamp_ != 0) {
+                    UbsStageTrace(last_socket_fd, pending_first_sn, STAGE_RX_EPOLL_WAKE,
+                                  traceTime_.process_event_start_timestamp_);
+                    traceTime_.process_event_start_timestamp_ = 0;
+                }
+            }
+        }
+        pending_cnt = 0;
+    };
     for (int i = 0; i < count; ++i) {
         // FC fake bufs (UMQ_FAKE_BUF_FC_UPDATE / UMQ_FAKE_BUF_FC_ERR) carry no
         // real data and must not enter the rx queue or any FreeQbufChain path.
@@ -637,6 +685,9 @@ void UmqShareJfrEpollRunnerOps::SiftSocketEventsWithUmqBuffers(umq_buf_t **buf, 
         auto buf_pro = (umq_buf_pro_t *)buf[i]->qbuf_ext;
         auto socket_fd = static_cast<int>(buf_pro->umq_ctx);
         if (socket_fd != last_socket_fd) {
+            /* pending belongs to the previous socket's rxQueue — drain it
+             * (and thus its lock) before switching the cached socket. */
+            flush_pending();
             socket_ptr = ArraySet<Socket>::GetInstance().GetItem(socket_fd);
             sk_base = RefStaticCast<SocketBase>(socket_ptr);
             last_socket_fd = socket_fd;
@@ -700,23 +751,15 @@ void UmqShareJfrEpollRunnerOps::SiftSocketEventsWithUmqBuffers(umq_buf_t **buf, 
         if (trace_enabled && buf_pro->opcode == UMQ_OPC_SEND_IMM) {
             UbsStageTrace(socket_fd, buf_pro->imm.user_data, STAGE_RX_CQE_DATA, UbsPktTraceNowNs());
         }
-        if (UNLIKELY((((UmqSocket *)socket_ptr.Get())->AddQbuf(buf[i]) != 0))) {
-            UBS_VLOG_DEBUG("async_epoll add qbuf for socket fd: %d failed.\n", socket_fd);
-            continue;
+        if (pending_cnt == 0) {
+            pending_first_sn = buf_pro->imm.user_data;
         }
-        if (!socket_fds.Test(socket_fd)) {
-            socket_fds.Set(socket_fd);
-            socket_ptrs.emplace_back(socket_ptr);
-            if (trace_enabled) {
-                socket_first_sns_[socket_fd] = buf_pro->imm.user_data;
-                if (traceTime_.process_event_start_timestamp_ != 0) {
-                    UbsStageTrace(socket_fd, buf_pro->imm.user_data, STAGE_RX_EPOLL_WAKE,
-                                  traceTime_.process_event_start_timestamp_);
-                    traceTime_.process_event_start_timestamp_ = 0;
-                }
-            }
+        pending[pending_cnt++] = buf[i];
+        if (pending_cnt == RX_ENQ_BATCH_CAP) {
+            flush_pending();
         }
     }
+    flush_pending();
 }
 
 ALWAYS_INLINE int UmqShareJfrEpollRunnerOps::ProcessMainUmqRearm(uint64_t main_umq)

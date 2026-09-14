@@ -402,6 +402,14 @@ public:
         return retire_drained_;
     }
     int AddQbuf(umq_buf_t *qbuf);
+    /* Batched AddQbuf: one producer-side lock covers the whole array, so N
+     * buffers of the same socket cost a single lock/unlock pair. Buffers are
+     * enqueued in array order (required by the O3 SN state machine); Enqueue
+     * already frees a buffer it rejects, so on failure nothing is freed here.
+     * Returns the number of buffers Enqueue accepted (AddQbuf-OK semantics);
+     * 0 means nothing landed in the rxQueue and no socket notification is
+     * warranted for this run. */
+    int AddQbufBatch(umq_buf_t **bufs, int count);
     int GetAndPopQbuf(umq_buf_t **buf, uint32_t max_buf_size);
     void FlushRxQueue();
     bool RxQueueEmpty();

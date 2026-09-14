@@ -898,6 +898,72 @@ TEST_F(UmqShareJfrEpollRunnerOpsTest, RxPollQuantum_RegisteredSocketWithoutEpoll
     GlobalMockObject::verify();
 }
 
+TEST_F(UmqShareJfrEpollRunnerOpsTest, SiftSocketEvents_SameSocketBurst_EnqueuesAllInPollOrder)
+{
+    UmqShareJfrEpollRunnerOps ops;
+    FlashDynamicBitSet socketFds(ArraySet<Socket>::GetInstance().Capacity());
+    std::vector<SocketPtr> sockets;
+    UmqSocketPtr socket = MakeDataPlaneSocket();
+    socket->rxQueue.reset(new UmqBufferReceiveQueue());
+    ArraySet<Socket>::GetInstance().OverrideItem(TEST_EVENT_FD, socket.Get());
+    umq_buf_t burst[5] {};
+    umq_buf_t *buffers[5] = {nullptr};
+    for (int i = 0; i < 5; ++i) {
+        burst[i].data_size = 64;
+        auto *properties = reinterpret_cast<umq_buf_pro_t *>(burst[i].qbuf_ext);
+        properties->umq_ctx = TEST_EVENT_FD;
+        properties->imm.user_data = static_cast<uint32_t>(i);
+        buffers[i] = &burst[i];
+    }
+    MOCKER_CPP(::umq_buf_free).expects(exactly(0));
+
+    ops.SiftSocketEventsWithUmqBuffers(buffers, 5, socketFds, sockets, false);
+
+    /* 同 socket 连续 buffer 攒批一次入队: 通知集合只记一次 */
+    EXPECT_EQ(sockets.size(), 1U);
+    umq_buf_t *dequeued[5] = {nullptr};
+    EXPECT_EQ(socket->GetAndPopQbuf(dequeued, 5), 5);
+    /* 出队顺序必须等于 poll 返回顺序（攒批不重排） */
+    for (int i = 0; i < 5; ++i) {
+        EXPECT_EQ(dequeued[i], &burst[i]);
+    }
+    socket->umq_handle_ = UMQ_INVALID_HANDLE;
+    GlobalMockObject::verify();
+}
+
+TEST_F(UmqShareJfrEpollRunnerOpsTest, SiftSocketEvents_BurstOverBatchCap_SegmentedFlushKeepsOrder)
+{
+    /* 17 > RX_ENQ_BATCH_CAP(16): 满段 flush + 循环结束尾段 flush, 顺序仍不得乱 */
+    constexpr int BURST = 17;
+    UmqShareJfrEpollRunnerOps ops;
+    FlashDynamicBitSet socketFds(ArraySet<Socket>::GetInstance().Capacity());
+    std::vector<SocketPtr> sockets;
+    UmqSocketPtr socket = MakeDataPlaneSocket();
+    socket->rxQueue.reset(new UmqBufferReceiveQueue());
+    ArraySet<Socket>::GetInstance().OverrideItem(TEST_EVENT_FD, socket.Get());
+    umq_buf_t burst[BURST] {};
+    umq_buf_t *buffers[BURST] = {nullptr};
+    for (int i = 0; i < BURST; ++i) {
+        burst[i].data_size = 64;
+        auto *properties = reinterpret_cast<umq_buf_pro_t *>(burst[i].qbuf_ext);
+        properties->umq_ctx = TEST_EVENT_FD;
+        properties->imm.user_data = static_cast<uint32_t>(i);
+        buffers[i] = &burst[i];
+    }
+    MOCKER_CPP(::umq_buf_free).expects(exactly(0));
+
+    ops.SiftSocketEventsWithUmqBuffers(buffers, BURST, socketFds, sockets, false);
+
+    EXPECT_EQ(sockets.size(), 1U);
+    umq_buf_t *dequeued[BURST] = {nullptr};
+    EXPECT_EQ(socket->GetAndPopQbuf(dequeued, BURST), BURST);
+    for (int i = 0; i < BURST; ++i) {
+        EXPECT_EQ(dequeued[i], &burst[i]);
+    }
+    socket->umq_handle_ = UMQ_INVALID_HANDLE;
+    GlobalMockObject::verify();
+}
+
 TEST_F(UmqShareJfrEpollRunnerOpsTest, RxPollQuantum_RegisteredSocketWithEpoll_QueuesAndNotifiesOnce)
 {
     UmqShareJfrEpollRunnerOps ops;
