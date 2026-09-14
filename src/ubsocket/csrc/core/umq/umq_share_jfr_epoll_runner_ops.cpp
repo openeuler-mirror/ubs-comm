@@ -673,18 +673,6 @@ void UmqShareJfrEpollRunnerOps::SiftSocketEventsWithUmqBuffers(umq_buf_t **buf, 
                     continue;
                 }
                 if (UbsBigdata::HandleRxControl(socket_ptr, buf[i])) {
-                    auto *tx_ops = umq_sock_ptr->GetTxOps();
-                    if (tx_ops != nullptr) {
-                        // Dedup per (batch, socket): only the first big_ctrl on a
-                        // given socket in this umq_poll batch triggers a TX poll.
-                        // Use QuickPollTx (single-shot) instead of ForceDrainTx
-                        // (drain-to-empty) to bound latency in the RX dispatch
-                        // path. Background TxCqePoller handles full drain.
-                        if (socket_fd != last_force_drained_fd) {
-                            tx_ops->QuickPollTx(socket_ptr.Get());
-                            last_force_drained_fd = socket_fd;
-                        }
-                    }
                     continue;
                 }
             }

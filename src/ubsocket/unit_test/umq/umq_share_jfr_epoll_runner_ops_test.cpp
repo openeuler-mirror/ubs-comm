@@ -746,8 +746,12 @@ TEST_F(UmqShareJfrEpollRunnerOpsTest, SiftSocketEvents_ReadDoneControl_ConsumesW
     GlobalMockObject::verify();
 }
 
-TEST_F(UmqShareJfrEpollRunnerOpsTest, SiftSocketEvents_ReadDoneControlWithTxOps_QuickPollsOnce)
+TEST_F(UmqShareJfrEpollRunnerOpsTest, SiftSocketEvents_ReadDoneControlWithTxOps_DoesNotQuickPoll)
 {
+    // poll_tx after poll_rx has been removed from the RX big_ctrl dispatch
+    // path; TX polling is now handled solely by the background TxCqePoller.
+    // Verify that handling a READ_DONE big_ctrl on a socket with TxOps no
+    // longer triggers QuickPollTx.
     UmqShareJfrEpollRunnerOps ops;
     FlashDynamicBitSet socketFds(ArraySet<Socket>::GetInstance().Capacity());
     std::vector<SocketPtr> sockets;
@@ -765,7 +769,7 @@ TEST_F(UmqShareJfrEpollRunnerOpsTest, SiftSocketEvents_ReadDoneControlWithTxOps_
     properties->imm_data = proto::mark_big_ctrl(0);
     umq_buf_t *buffers[] = {&buffer};
     MOCKER_CPP(::umq_buf_free).expects(once());
-    MOCKER_CPP(&DataTxOps::QuickPollTx).expects(once());
+    MOCKER_CPP(&DataTxOps::QuickPollTx).expects(exactly(0));
 
     ops.SiftSocketEventsWithUmqBuffers(buffers, 1, socketFds, sockets, false);
 
