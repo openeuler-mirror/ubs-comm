@@ -31,7 +31,8 @@ Result UmqTransportPool::WarmUp(uint64_t main_umqh)
     // TX/TX CQE 收割归一时不再需要 1ms 定时器
     const bool unifiedEnabled = GlobalSetting::UBS_TX_UNIFIED_POLL_ENABLED;
     const bool fcEnabled = UmqSetting::UMQ_FLOW_CONTROL_ENABLE;
-    const bool skipRunner = unifiedEnabled;
+    const bool separated = GlobalSetting::UBS_TX_RX_SEPARATED;
+    const bool skipRunner = unifiedEnabled || separated; // B4: separated also skips TRANSPORT_POOL_TX_RUNNER
     if (!skipRunner) {
         EpollRunnerBase &epoll_runner = EpollRunnerFactory::GetInstance(EpollRunnerType::TRANSPORT_POOL_TX_RUNNER);
         uint64_t result = epoll_runner.Start();
@@ -63,11 +64,10 @@ Result UmqTransportPool::WarmUp(uint64_t main_umqh)
     }
     UBS_VLOG_INFO("Umq transport pool finished to warm up, size: %zu.\n", PoolSize(main_umqh));
 
-    if (unifiedEnabled) {
-        /* flag=ON: TP_TX_TIMER (1ms round-robin poll of main umq) is
-         * replaced by TxCqePoller::SweepOrphanPools, which runs at us-level
-         * cadence inside the unified ACTIVE loop. Register the main umq
-         * so the poller sweeps it for orphan CQEs + jetty release. */
+    if (unifiedEnabled || separated) {
+        /* K5: Both unified and separated modes need RegisterOrphanSweep —
+         * SweepOrphanPools reaps orphan CQEs from retired sockets. Without
+         * this, SQ-full (status:12) / jetty leak occurs. */
         TxCqePoller::Instance().RegisterOrphanSweep(main_umqh);
     } else {
         /* flag=OFF: keep the 1ms TP_TX_TIMER (legacy path). */
@@ -84,6 +84,19 @@ Result UmqTransportPool::WarmUp(uint64_t main_umqh)
             UBS_VLOG_ERR("Failed to add transport event for fd %llu\n", main_umqh);
             Clean();
             return UBS_ERROR;
+        }
+    }
+
+    if (separated) {
+        /* Issue 3: Register per-jetty TX interrupt fds to TxCqePoller's
+         * own epoll. Ensure TxCqePoller is started first (own_epoll_fd_
+         * ready). Start() is idempotent. */
+        TxCqePoller::Instance().Start();
+        if (RegisterAllTxInterrupts(main_umqh) != UBS_OK) {
+            /* H4: Registration failure degrades to 1ms timer-driven TX
+             * polling (not 100ms) to preserve bigdata READ E2E latency. */
+            TxCqePoller::Instance().SetTimerPeriod(1);
+            UBS_VLOG_ERR("TX interrupt registration failed, degraded to 1ms timer-driven TX polling\n");
         }
     }
 
@@ -115,6 +128,13 @@ Result UmqTransportPool::Clean()
     for (const auto &umq_pair : umq_tp_pool) {
         uint64_t umq_handle = umq_pair.first;
         const auto &tp_map = umq_pair.second;
+
+        if (GlobalSetting::UBS_TX_RX_SEPARATED) {
+            /* Issue 3: Unregister TX interrupt fds from TxCqePoller's epoll.
+             * Per-UMQ precise unregister — does not affect other UMQ devices. */
+            TxCqePoller::Instance().UnregisterTxInterrupts(umq_handle);
+        }
+
         for (const auto &tp_pair : tp_map) {
             uint32_t tp_idx = tp_pair.first;
             int ret = UmqApi::umq_transport_pool_resource_modify(umq_handle, tp_idx);
@@ -274,14 +294,30 @@ Result UmqTransportPool::RebuildTp(uint64_t main_umqh, uint32_t old_tp_idx)
         UBS_VLOG_ERR("Failed to modify transport node state to err.\n");
         return UBS_ERROR;
     }
+    const auto fd_vec = tp_pair->second;
+    /* Unregister from epoll BEFORE destroy: destroy closes fd internally (K8),
+     * and kernel may recycle the fd number while epoll still watches it. */
+    if (GlobalSetting::UBS_TX_RX_SEPARATED) {
+        TxCqePoller::Instance().UnregisterTxInterruptFd(fd_vec[0]);
+    } else {
+        EpollRunnerFactory::GetInstance(EpollRunnerType::TRANSPORT_POOL_TX_RUNNER).DelEpollEvent(fd_vec[0]);
+    }
     if (UmqApi::umq_transport_pool_resource_destroy(main_umqh, old_tp_idx) < 0) {
         UBS_VLOG_ERR("Failed to destroy tp (idx: %u) of umq %llu\n", old_tp_idx, main_umqh);
         return UBS_ERROR;
     }
-    const auto fd_vec = tp_pair->second;
-    EpollRunnerFactory::GetInstance(EpollRunnerType::TRANSPORT_POOL_TX_RUNNER).DelEpollEvent(fd_vec[0]);
+    /* K8: fd is owned by umq/urma — resource_destroy closes it internally.
+     * Do NOT close fd_vec fds here (would be double-close). */
     tp_map.erase(tp_pair);
     CreateOneTp(main_umqh);
+    if (GlobalSetting::UBS_TX_RX_SEPARATED) {
+        /* K2: Register only the newly created tp_idx (avoid EEXIST on already
+         * registered fds). RegisterNewTxInterrupt checks fd existence. */
+        if (RegisterNewTxInterrupt(main_umqh) != UBS_OK) {
+            UBS_VLOG_WARN("RegisterNewTxInterrupt failed after RebuildTp, degraded to timer\n");
+            TxCqePoller::Instance().SetTimerPeriod(1);
+        }
+    }
     return UBS_OK;
 }
 
@@ -377,6 +413,91 @@ Result UmqTransportPool::AddTransportEpollEvent(uint64_t umq_handle)
     if (UNLIKELY(epoll_runner.AddEpollEvent(event_fd, &event, &ctx))) {
         UBS_VLOG_ERR("async_epoll epoll_ctl(ADD) transport event fd failed: %d : %s\n", errno, strerror(errno));
         return UBS_ERROR;
+    }
+    return UBS_OK;
+}
+
+Result UmqTransportPool::RegisterAllTxInterrupts(uint64_t main_umqh)
+{
+    Locker lock(mutex_);
+    auto umq_it = umq_tp_pool.find(main_umqh);
+    if (umq_it == umq_tp_pool.end()) {
+        return UBS_ERROR;
+    }
+
+    for (auto &tp_pair : umq_it->second) {
+        uint32_t tp_idx = tp_pair.first;
+        auto &fd_vec = tp_pair.second;
+        if (fd_vec.empty() || fd_vec[0] < 0) {
+            UBS_VLOG_WARN("Skip tp_idx %u: no valid TX interrupt fd\n", tp_idx);
+            continue;
+        }
+
+        int fd = fd_vec[0];
+        auto *tx_ev = new (std::nothrow) UmqTpTxEpollRunnerOps::TxEpollEvent{
+            RUNNER_EVENT_TYPE_TP_TX, main_umqh, tp_idx, -1};
+        if (tx_ev == nullptr) {
+            return UBS_ERROR;
+        }
+
+        struct epoll_event ev{};
+        ev.events = EPOLLIN | EPOLLET;
+        ev.data.u64 = reinterpret_cast<uintptr_t>(tx_ev);
+
+        if (TxCqePoller::Instance().RegisterTxInterruptFd(fd, ev, tx_ev, main_umqh, tp_idx) != UBS_OK) {
+            delete tx_ev;
+            return UBS_ERROR;
+        }
+
+        /* Enable TX interrupt (solicited mode: only solicited WRs produce interrupts) */
+        umq_interrupt_option_t tx_option = {
+            UMQ_INTERRUPT_FLAG_IO_DIRECTION | UMQ_INTERRUPT_FLAG_TP_HANDLE_IDX,
+            UMQ_IO_TX, UMQ_FD_IO, tp_idx};
+        UmqApi::umq_rearm_interrupt(main_umqh, false, &tx_option);
+    }
+    return UBS_OK;
+}
+
+Result UmqTransportPool::RegisterNewTxInterrupt(uint64_t main_umqh)
+{
+    Locker lock(mutex_);
+    auto umq_it = umq_tp_pool.find(main_umqh);
+    if (umq_it == umq_tp_pool.end()) {
+        return UBS_ERROR;
+    }
+
+    for (auto &tp_pair : umq_it->second) {
+        uint32_t tp_idx = tp_pair.first;
+        auto &fd_vec = tp_pair.second;
+        if (fd_vec.empty() || fd_vec[0] < 0) {
+            continue;
+        }
+
+        int fd = fd_vec[0];
+        /* Check if this fd is already registered in TxCqePoller */
+        if (TxCqePoller::Instance().IsTxInterruptFdRegistered(fd)) {
+            continue; // already registered, skip (K2: avoid EEXIST)
+        }
+
+        auto *tx_ev = new (std::nothrow) UmqTpTxEpollRunnerOps::TxEpollEvent{
+            RUNNER_EVENT_TYPE_TP_TX, main_umqh, tp_idx, -1};
+        if (tx_ev == nullptr) {
+            return UBS_ERROR;
+        }
+
+        struct epoll_event ev{};
+        ev.events = EPOLLIN | EPOLLET;
+        ev.data.u64 = reinterpret_cast<uintptr_t>(tx_ev);
+
+        if (TxCqePoller::Instance().RegisterTxInterruptFd(fd, ev, tx_ev, main_umqh, tp_idx) != UBS_OK) {
+            delete tx_ev;
+            return UBS_ERROR;
+        }
+
+        umq_interrupt_option_t tx_option = {
+            UMQ_INTERRUPT_FLAG_IO_DIRECTION | UMQ_INTERRUPT_FLAG_TP_HANDLE_IDX,
+            UMQ_IO_TX, UMQ_FD_IO, tp_idx};
+        UmqApi::umq_rearm_interrupt(main_umqh, false, &tx_option);
     }
     return UBS_OK;
 }

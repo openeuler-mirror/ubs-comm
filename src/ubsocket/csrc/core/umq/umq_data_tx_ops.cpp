@@ -180,6 +180,8 @@ int DataTxOps::PostSend(const SocketPtr &sock, uintptr_t buf, uint32_t batch, co
         if (GlobalSetting::UBS_TX_UNIFIED_POLL_ENABLED) {
             TxCqePoller::Instance().NotifyInflight();
             TxCqePoller::Instance().NotifyPosted();
+        } else if (GlobalSetting::UBS_TX_RX_SEPARATED) {
+            TxCqePoller::Instance().NotifyPosted();
         }
     } else if (bad_qbuf != nullptr) {
         const bool all_failed = bad_qbuf == tx_buf_list;
@@ -305,6 +307,8 @@ int DataTxOps::PostSend(const SocketPtr &sock, uintptr_t buf, uint32_t batch, co
          * wake the poller. Same cross-thread path as full success. */
         if (GlobalSetting::UBS_TX_UNIFIED_POLL_ENABLED) {
             TxCqePoller::Instance().NotifyInflight();
+            TxCqePoller::Instance().NotifyPosted();
+        } else if (GlobalSetting::UBS_TX_RX_SEPARATED) {
             TxCqePoller::Instance().NotifyPosted();
         }
         if (flagEIO == 1) {

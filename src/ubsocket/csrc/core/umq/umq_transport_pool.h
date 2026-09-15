@@ -39,6 +39,10 @@ public:
 
     Result Clean();
 
+    /* Issue 3: TX per-jetty interrupt registration for separated mode */
+    Result RegisterAllTxInterrupts(uint64_t main_umqh);
+    Result RegisterNewTxInterrupt(uint64_t main_umqh);
+
     size_t PoolSize(uint64_t main_umqh) const;
 
     UmqTransportPool(const UmqTransportPool &) = delete;

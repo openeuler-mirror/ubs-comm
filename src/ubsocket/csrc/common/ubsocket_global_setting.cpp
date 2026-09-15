@@ -41,6 +41,7 @@ uint32_t GlobalSetting::UBS_TX_DEPTH = 255;
 uint32_t GlobalSetting::UBS_RX_DEPTH = 2048;
 std::atomic<bool> GlobalSetting::UBS_EXITING{false};
 bool GlobalSetting::UBS_TX_UNIFIED_POLL_ENABLED = true; /* unified poller default on */
+bool GlobalSetting::UBS_TX_RX_SEPARATED = false; /* RX/TX poller separation default off — enable via env */
 bool GlobalSetting::UBS_TX_POLLER_ACTIVE_YIELD = false;
 uint32_t GlobalSetting::UBS_TX_POLLER_SPIN_ROUNDS = 64;
 uint32_t GlobalSetting::UBS_TX_POLLER_BACKOFF_MAX_US = 200;
@@ -118,6 +119,7 @@ uint32_t GlobalSetting::UBS_TX_POLLER_MAX_IDLE_ROUNDS = 2;
 #define ENV_PORT_COOLDOWN_SEC "UBSOCKET_PORT_COOLDOWN_SEC"
 #define ENV_READV_UNLIMITED "UBSOCKET_READV_UNLIMITED"
 #define ENV_TX_UNIFIED_POLL_ENABLED "UBSOCKET_TX_UNIFIED_POLL_ENABLED"
+#define ENV_TX_RX_SEPARATED "UBSOCKET_TX_RX_SEPARATED"
 #define ENV_TX_POLLER_ACTIVE_YIELD "UBSOCKET_TX_POLLER_ACTIVE_YIELD"
 #define ENV_TX_POLLER_SPIN_ROUNDS "UBSOCKET_TX_POLLER_SPIN_ROUNDS"
 #define ENV_TX_POLLER_BACKOFF_MAX_US "UBSOCKET_TX_POLLER_BACKOFF_MAX_US"
@@ -196,12 +198,13 @@ void GlobalSetting::AddRules() noexcept
                                     {ENV_BACKUP_LINK_ENABLED, true, "true|false"},
                                     {ENV_READV_UNLIMITED, true, "true|false"},
                                     {ENV_TX_UNIFIED_POLL_ENABLED, false, "true|false"},
+                                    {ENV_TX_RX_SEPARATED, true, "true|false"},
                                     {ENV_TX_POLLER_ACTIVE_YIELD, false, "true|false"},
                                     {ENV_TX_STAT_ENABLE, false, "true|false"},
-                                     {ENV_READ_GEN_CHECK_ENABLED, false, "true|false"},
-                                     {ENV_RNR_BACKPRESSURE_ENABLED, false, "true|false"},
-                                     {ENV_TX_POLLER_SLOW_SWITCH_ENABLED, false, "true|false"},
-                                     {ENV_TMP_LOG_ENABLED, false, "true|false"}};
+                                    {ENV_READ_GEN_CHECK_ENABLED, false, "true|false"},
+                                    {ENV_RNR_BACKPRESSURE_ENABLED, false, "true|false"},
+                                    {ENV_TX_POLLER_SLOW_SWITCH_ENABLED, false, "true|false"},
+                                    {ENV_TMP_LOG_ENABLED, false, "true|false"}};
 
     /* str not empty rules: name, required, maxLen */
     StrNotEmptyRule rules_str_not_empty[] = {{ENV_PROF_DUMP_PATH, false, UBSOCKET_TRACE_FILE_PATH_LEN_MAX},
@@ -432,6 +435,9 @@ Result GlobalSetting::LoadEnv() noexcept
 
     if (GetEnvAndValidate(ENV_TX_UNIFIED_POLL_ENABLED, strEnvValue)) {
         UBS_TX_UNIFIED_POLL_ENABLED = Func::BoolFromStr(strEnvValue);
+    }
+    if (GetEnvAndValidate(ENV_TX_RX_SEPARATED, strEnvValue)) {
+        UBS_TX_RX_SEPARATED = Func::BoolFromStr(strEnvValue);
     }
     if (GetEnvAndValidate(ENV_TX_POLLER_ACTIVE_YIELD, strEnvValue)) {
         UBS_TX_POLLER_ACTIVE_YIELD = Func::BoolFromStr(strEnvValue);
