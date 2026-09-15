@@ -892,6 +892,7 @@ protected:
         ArraySet<Socket>::GetInstance().Init();
         GlobalSetting::UBS_MONITOR_ENABLE = false;
         GlobalSetting::UBS_TX_UNIFIED_POLL_ENABLED = false;
+        GlobalSetting::UBS_TX_RX_SEPARATED = false;
         LibcApi::close_ptr = ::close;
         LibcApi::read_ptr = ::read;
 
@@ -1557,6 +1558,7 @@ protected:
         GlobalSetting::UBS_MONITOR_ENABLE = false;
         GlobalSetting::UBS_ENABLE_SHARE_JFR = false;
         GlobalSetting::UBS_TX_UNIFIED_POLL_ENABLED = false;
+        GlobalSetting::UBS_TX_RX_SEPARATED = false;
         LibcApi::close_ptr = ::close;
         LibcApi::read_ptr = ::read;
         savedOps_ = GlobalSetting::UBS_POLLER_OPS;
@@ -1565,6 +1567,7 @@ protected:
     {
         GlobalSetting::UBS_POLLER_OPS = savedOps_;
         GlobalSetting::UBS_TX_UNIFIED_POLL_ENABLED = false;
+        GlobalSetting::UBS_TX_RX_SEPARATED = false;
         LibcApi::close_ptr = nullptr;
         LibcApi::read_ptr = nullptr;
         CleanAllSocketEpollMappers();
@@ -2106,6 +2109,7 @@ protected:
         GlobalSetting::UBS_MONITOR_ENABLE = false;
         GlobalSetting::UBS_ENABLE_SHARE_JFR = false;
         GlobalSetting::UBS_TX_UNIFIED_POLL_ENABLED = false;
+        GlobalSetting::UBS_TX_RX_SEPARATED = false;
         LibcApi::close_ptr = ::close;
         LibcApi::read_ptr = ::read;
         savedOps_ = GlobalSetting::UBS_POLLER_OPS;
@@ -2115,6 +2119,7 @@ protected:
     {
         GlobalSetting::UBS_POLLER_OPS = savedOps_;
         GlobalSetting::UBS_TX_UNIFIED_POLL_ENABLED = false;
+        GlobalSetting::UBS_TX_RX_SEPARATED = false;
         LibcApi::close_ptr = nullptr;
         LibcApi::read_ptr = nullptr;
         CleanAllSocketEpollMappers();

@@ -182,6 +182,7 @@ protected:
         LockRegistry::RegisterDefaultOps();
         GlobalSetting::UBS_ENABLE_SHARE_JFR = false;
         GlobalSetting::UBS_TX_UNIFIED_POLL_ENABLED = false;
+        GlobalSetting::UBS_TX_RX_SEPARATED = false;
         GlobalSetting::LINK_SELECTION_POLICY = LinkSelectionPolicy::BONDING_BACKUP;
         UmqSetting::UMQ_UB_TRANS_MODE = RM_TP;
         UmqSetting::UMQ_UB_TP_MODE = UMQ_TM_RM;
