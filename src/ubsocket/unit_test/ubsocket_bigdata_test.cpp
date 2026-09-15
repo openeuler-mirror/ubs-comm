@@ -1015,7 +1015,7 @@ TEST_F(UbsBigdataTest, TrySenderPost_CoalescedTwoSmalls_OneBufOneSn)
     EXPECT_EQ(fake_.post_buf_count, 1u);
     umq_buf_t *coalesced = fake_.posts[0];
     EXPECT_EQ(coalesced->data_size, 4000u);
-    EXPECT_EQ(coalesced->is_coalesced_small, 1);
+    EXPECT_EQ(coalesced->mempool_without_data, 0);
     EXPECT_EQ(memcmp(coalesced->buf_data, raw1, sizeof(raw1)), 0);
     EXPECT_EQ(memcmp(coalesced->buf_data + sizeof(raw1), raw2, sizeof(raw2)), 0);
     auto *pro = reinterpret_cast<umq_buf_pro_t *>(coalesced->qbuf_ext);

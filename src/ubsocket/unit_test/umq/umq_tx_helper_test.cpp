@@ -661,6 +661,7 @@ TEST_F(UmqTxHelperTest, ProcessTxCqe_SingleWrNormalBlock_DecrefsAndFrees)
     cqe->total_data_size = TEST_TOTAL_SIZE;
     cqe->data_size = TEST_DATA_SIZE;
     cqe->buf_data = reinterpret_cast<char *>(block); /* DataToBlock 从返回 qbuf 的 buf_data 提取 Block */
+    cqe->mempool_without_data = 1; /* without_data qbuf → ProcessTxCqe calls DataToBlock + DecRef */
     g_dataToHeadReturn = cqe;
 
     MOCKER_CPP(::umq_data_to_head).stubs().will(invoke(&MockUmqDataToHead));
@@ -682,7 +683,7 @@ TEST_F(UmqTxHelperTest, ProcessTxCqe_CoalescedSmall_SkipsDecRef)
     umq_buf_t *cqe = MakeBaseQbuf();
     cqe->total_data_size = TEST_TOTAL_SIZE;
     cqe->data_size = TEST_DATA_SIZE;
-    cqe->is_coalesced_small = 1;
+    cqe->mempool_without_data = 0;
     cqe->buf_data = reinterpret_cast<char *>(&m_qbuf);
     g_dataToHeadReturn = cqe;
 
@@ -715,8 +716,10 @@ TEST_F(UmqTxHelperTest, ProcessTxCqe_MultiQbufSingleWr_DecrefsAll)
     qbuf1.data_size = TEST_TOTAL_SIZE + TEST_DATA_SIZE_SMALL / 2 - 10;
     qbuf1.buf_data = reinterpret_cast<char *>(&qbuf1);
     qbuf1.qbuf_next = &qbuf2;
+    qbuf1.mempool_without_data = 1; /* without_data qbuf → DataToBlock + DecRef */
     qbuf2.data_size = TEST_DATA_SIZE - TEST_DATA_SIZE_SMALL / 2 + 10;
     qbuf2.buf_data = reinterpret_cast<char *>(&qbuf2);
+    qbuf2.mempool_without_data = 1; /* without_data qbuf → DataToBlock + DecRef */
     head1.buf_data = reinterpret_cast<char *>(block1); /* 每个 qbuf 映射到自己的 Block */
     head2.buf_data = reinterpret_cast<char *>(block2);
     g_dataToHeadByData[&qbuf1] = &head1;
@@ -754,9 +757,11 @@ TEST_F(UmqTxHelperTest, ProcessTxCqe_MultiWrChain_ReturnsWrCount)
     wr1.data_size = TEST_DATA_SIZE;
     wr1.buf_data = reinterpret_cast<char *>(&wr1);
     wr1.qbuf_next = &wr2;
+    wr1.mempool_without_data = 1; /* without_data qbuf → DataToBlock + DecRef */
     wr2.total_data_size = TEST_DATA_SIZE_SMALL;
     wr2.data_size = TEST_DATA_SIZE_SMALL;
     wr2.buf_data = reinterpret_cast<char *>(&wr2);
+    wr2.mempool_without_data = 1; /* without_data qbuf → DataToBlock + DecRef */
     head1.buf_data = reinterpret_cast<char *>(block1);
     head2.buf_data = reinterpret_cast<char *>(block2);
     g_dataToHeadByData[&wr1] = &head1;
@@ -782,6 +787,7 @@ TEST_F(UmqTxHelperTest, ProcessTxCqe_DataToBlockNull_LogsErrorAndFrees)
     cqe->total_data_size = TEST_TOTAL_SIZE;
     cqe->data_size = TEST_DATA_SIZE;
     cqe->buf_data = reinterpret_cast<char *>(&m_qbuf);
+    cqe->mempool_without_data = 1; /* without_data qbuf → ProcessTxCqe calls DataToBlock (returns null) */
     g_dataToHeadReturn = nullptr; /* ::umq_data_to_head 返回空 → 定位不到 Block */
 
     MOCKER_CPP(::umq_data_to_head).stubs().will(invoke(&MockUmqDataToHead));
@@ -838,6 +844,7 @@ TEST_F(UmqTxHelperTest, HandleTxCqeError_NormalError_IncrementsAndFrees)
     cqe->total_data_size = TEST_TOTAL_SIZE;
     cqe->data_size = TEST_DATA_SIZE;
     cqe->buf_data = nullptr; /* DataToBlock → 返回 qbuf 的 buf_data==nullptr → 定位失败日志路径 */
+    cqe->mempool_without_data = 1; /* without_data qbuf → ProcessErrorTxCqe calls DataToBlock */
     int wr_cnt = 5;
     g_dataToHeadReturn = cqe;
 
@@ -1176,6 +1183,7 @@ TEST_F(UmqTxHelperTest, ProcessErrorTxCqe_BelowFcUpdateStatus_WalksChainAndFrees
     cqe->total_data_size = TEST_TOTAL_SIZE;
     cqe->data_size = TEST_DATA_SIZE;
     cqe->buf_data = reinterpret_cast<char *>(block); /* DataToBlock 从返回 qbuf 的 buf_data 提取 Block */
+    cqe->mempool_without_data = 1; /* without_data qbuf → ProcessErrorTxCqe calls DataToBlock + DecRef */
     g_dataToHeadReturn = cqe;
 
     MOCKER_CPP(::umq_data_to_head).stubs().will(invoke(&MockUmqDataToHead));
@@ -1196,7 +1204,7 @@ TEST_F(UmqTxHelperTest, ProcessErrorTxCqe_CoalescedSmall_SkipsDecRef)
     cqe->status = UMQ_BUF_UNSUPPORTED_OPCODE_ERR;
     cqe->total_data_size = TEST_TOTAL_SIZE;
     cqe->data_size = TEST_DATA_SIZE;
-    cqe->is_coalesced_small = 1;
+    cqe->mempool_without_data = 0;
     cqe->buf_data = reinterpret_cast<char *>(&m_qbuf);
 
     MOCKER_CPP(::umq_data_to_head).stubs().will(invoke(&MockUmqDataToHead));
@@ -1216,6 +1224,7 @@ TEST_F(UmqTxHelperTest, ProcessErrorTxCqe_DataToBlockNull_LogsAndFrees)
     cqe->total_data_size = TEST_TOTAL_SIZE;
     cqe->data_size = TEST_DATA_SIZE;
     cqe->buf_data = reinterpret_cast<char *>(&m_qbuf);
+    cqe->mempool_without_data = 1; /* without_data qbuf → ProcessErrorTxCqe calls DataToBlock (returns null) */
     g_dataToHeadReturn = nullptr;
 
     MOCKER_CPP(::umq_data_to_head).stubs().will(invoke(&MockUmqDataToHead));
@@ -1500,6 +1509,7 @@ TEST_F(UmqTxHelperTest, PollUmqTx_TraceEnabled_AddsWriteTrace)
     cqe->total_data_size = TEST_TOTAL_SIZE;
     cqe->data_size = TEST_DATA_SIZE;
     cqe->buf_data = reinterpret_cast<char *>(block);
+    cqe->mempool_without_data = 1; /* without_data qbuf → ProcessTxCqe calls DataToBlock + DecRef */
     MakeBasePro()->user_ctx = reinterpret_cast<uint64_t>(cqe);
     args.sock = sock.Get();
     g_pollNum = 1;
