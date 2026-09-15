@@ -81,24 +81,24 @@ protected:
 
 // ==================== Timer adaptation cycle ====================
 
-TEST_F(TxRxSeparationIntegrationTest, TimerNoAdaptation_StaysAt100ms)
+TEST_F(TxRxSeparationIntegrationTest, TimerNoAdaptation_StaysAt100us)
 {
     auto &poller = TxCqePoller::Instance();
     ASSERT_EQ(poller.Start(), 0);
 
     struct itimerspec curr;
     timerfd_gettime(poller.timer_fd_, &curr);
-    EXPECT_EQ(curr.it_interval.tv_nsec, 100'000'000LL); // 100ms
+    EXPECT_EQ(curr.it_interval.tv_nsec, 100'000LL); // 100us
 
     poller.active_count_.fetch_add(1, std::memory_order_relaxed);
     usleep(10'000);
     timerfd_gettime(poller.timer_fd_, &curr);
-    EXPECT_EQ(curr.it_interval.tv_nsec, 100'000'000LL);
+    EXPECT_EQ(curr.it_interval.tv_nsec, 100'000LL);
 
     poller.active_count_.fetch_sub(1, std::memory_order_relaxed);
     usleep(10'000);
     timerfd_gettime(poller.timer_fd_, &curr);
-    EXPECT_EQ(curr.it_interval.tv_nsec, 100'000'000LL);
+    EXPECT_EQ(curr.it_interval.tv_nsec, 100'000LL);
 
     poller.Stop();
 }

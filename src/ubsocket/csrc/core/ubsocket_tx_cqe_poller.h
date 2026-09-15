@@ -237,11 +237,6 @@ public:
     /// @brief Check if a fd is already registered in tx_interrupt_fds_.
     bool IsTxInterruptFdRegistered(int fd) const noexcept;
 
-    /// @brief Separated mode: scan ALL registered sockets for in-flight TX WRs
-    ///        and ForceDrainTx each. Bypasses the active-set mechanism entirely.
-    ///        Used by the independent TX poller thread (timer + TX_WAKE + interrupt).
-    void SweepAllSockets() noexcept;
-
     /// @brief Process a per-jetty TX interrupt: ack, poll CQEs, rearm.
     ///        K3: invalid handle check at entry.
     ///        K4: try-lock failure acks + rearms before skip.

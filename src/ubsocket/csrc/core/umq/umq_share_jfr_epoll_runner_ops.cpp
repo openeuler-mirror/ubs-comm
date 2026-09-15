@@ -114,10 +114,12 @@ ALWAYS_INLINE int UmqShareJfrEpollRunnerOps::ProcessOneEvent(const struct epoll_
         }
         if (GlobalSetting::UBS_TX_RX_SEPARATED) {
             PollMainUmqRxAll();
-            /* Safety net: sweep TX CQEs in case the TX poller missed
-             * a wake (eventfd race between NotifyPosted write and
-             * epoll_wait return). Without this, READ CQEs on the TX CQ
-             * can sit unprocessed until the 100ms TX timer. */
+            /* Safety net: sweep TX CQEs in case the TX poller thread was
+             * preempted by CPU oversubscription. try_lock inside
+             * TxSweepOnce ensures no concurrent poll with TX poller —
+             * if TX poller holds the lock, this skips harmlessly.
+             * rx_safe_timer fires at 10K/s (100us), much lower than the
+             * RX runner spin loop (100K+/s), so contention is minimal. */
             TxCqePoller::Instance().TxSweepOnce(true, true);
             if (!jfr_main_umq_list_.empty()) {
                 for (const auto &umq : jfr_main_umq_list_) {
@@ -196,8 +198,9 @@ ALWAYS_INLINE int UmqShareJfrEpollRunnerOps::ProcessOneEvent(const struct epoll_
     HandleSubUmqPollBuffers(socket_object, buf, pollNum);
 
     /* flag=ON: interleave a TX sweep after sub-umq RX so TX CQEs posted
-     * by DoReadOffer/RetryPendingReads on this thread get reaped promptly. */
-    if (GlobalSetting::UBS_TX_UNIFIED_POLL_ENABLED || GlobalSetting::UBS_TX_RX_SEPARATED) {
+     * by DoReadOffer/RetryPendingReads on this thread get reaped promptly.
+     * Separated mode: skip — TX poller handles TX CQE reaping independently. */
+    if (GlobalSetting::UBS_TX_UNIFIED_POLL_ENABLED) {
         TxCqePoller::Instance().TxSweepOnce(true, true);
     }
     return 0;
@@ -417,7 +420,13 @@ void UmqShareJfrEpollRunnerOps::RunUnifiedActiveLoop(uint64_t main_umq, int *tot
          * the runner fall through to DrainReadyEvents and the 100ms
          * fallback timer handles idle. */
         RxPollQuantum(main_umq, total_polled);
-        TxCqePoller::Instance().TxSweepOnce(true, true);
+        /* Separated mode: TX CQE reaping is handled by the independent TX
+         * poller thread (eventfd + TX interrupts). RX runner must not call
+         * TxSweepOnce to avoid tx_pool_touch_mutex_ contention — try_lock
+         * failures cause CQE stalls under high concurrency. */
+        if (!GlobalSetting::UBS_TX_RX_SEPARATED) {
+            TxCqePoller::Instance().TxSweepOnce(true, true);
+        }
         return;
     }
 
@@ -447,7 +456,12 @@ void UmqShareJfrEpollRunnerOps::RunUnifiedActiveLoop(uint64_t main_umq, int *tot
         for (uint32_t round = 0; round < MAX_ACTIVE_ROUNDS; ++round) {
             ubsocket_tx_and_timer_loop_round++;
             bool progress = RxPollQuantum(main_umq, total_polled);
-            progress = TxCqePoller::Instance().TxSweepOnce(true, true) || progress;
+            /* Separated mode: skip TxSweepOnce — TX CQE reaping is handled
+             * by the independent TX poller thread. Avoids tx_pool_touch_mutex_
+             * contention between RX runner and TX poller. */
+            if (!GlobalSetting::UBS_TX_RX_SEPARATED) {
+                progress = TxCqePoller::Instance().TxSweepOnce(true, true) || progress;
+            }
             if (progress) {
                 idleRounds = 0;
                 backoffUs = BACKOFF_MIN_US;
