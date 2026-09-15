@@ -40,8 +40,8 @@ bool GlobalSetting::UBS_NEGO_PARALLEL_BIND = true;
 uint32_t GlobalSetting::UBS_TX_DEPTH = 255;
 uint32_t GlobalSetting::UBS_RX_DEPTH = 2048;
 std::atomic<bool> GlobalSetting::UBS_EXITING{false};
-bool GlobalSetting::UBS_TX_UNIFIED_POLL_ENABLED = true; /* unified poller default on */
-bool GlobalSetting::UBS_TX_RX_SEPARATED = false; /* RX/TX poller separation default off — enable via env */
+bool GlobalSetting::UBS_TX_UNIFIED_POLL_ENABLED = false; /* unified poller default off — use separated poller */
+bool GlobalSetting::UBS_TX_RX_SEPARATED = true; /* RX/TX poller separation default on */
 bool GlobalSetting::UBS_TX_POLLER_ACTIVE_YIELD = false;
 uint32_t GlobalSetting::UBS_TX_POLLER_SPIN_ROUNDS = 64;
 uint32_t GlobalSetting::UBS_TX_POLLER_BACKOFF_MAX_US = 200;
