@@ -524,7 +524,9 @@ umq_buf_t *BuildSmallData(uint64_t umqh, const ubs_segment_t &seg, uint32_t sn)
     }
     Block *block = reinterpret_cast<Block *>(seg.block);
     block->IncRef();
-    buf->rsvd4 = reinterpret_cast<uint64_t>(block);
+    /* mempool_without_data=1 (from umq_buf_alloc(0,..)) signals to ProcessTxCqe
+     * that this buf carries a brpc Block (IncRef'd) — DataToBlock + DecRef on
+     * TX CQE. No rsvd4 needed: the flag is set by the allocator. */
 
     char *data = (seg.start_pos != nullptr) ? static_cast<char *>(seg.start_pos) + seg.offset :
                                               (block->data + seg.offset);
@@ -560,7 +562,7 @@ umq_buf_t *BuildSmallData(uint64_t umqh, const ubs_segment_t &seg, uint32_t sn)
  * Unlike BuildSmallData (zero-copy without_data), this path does NOT IncRef
  * the source brpc Blocks: the data is memcpy'd into the umq region, so the
  * source Blocks are owned by the caller's IOBuf lifecycle. ProcessTxCqe
- * recognizes the coalesced buf via buf->is_coalesced_small and skips
+ * recognizes the coalesced buf via mempool_without_data==0 and skips
  * DataToBlock/DecRef, only calling umq_buf_free to reclaim the with_data region.
  */
 umq_buf_t *BuildCoalescedSmallData(uint64_t umqh, const ubs_segment_t *segs, uint16_t count, uint32_t sn)
@@ -608,7 +610,8 @@ umq_buf_t *BuildCoalescedSmallData(uint64_t umqh, const ubs_segment_t *segs, uin
     pro->flag.bs.complete_enable = 1;
     pro->user_ctx = reinterpret_cast<uint64_t>(buf); /* ProcessTxCqe anchors on user_ctx */
     pro->imm.user_data = sn;                         /* 1 SN for the whole coalesced batch */
-    buf->is_coalesced_small = 1;                     /* skip DataToBlock in CQE reclaim */
+    /* mempool_without_data=0 (from umq_buf_alloc(4096,..)) signals to
+     * ProcessTxCqe that this buf has no brpc Block to DecRef — just free. */
     PROF_END(UBS_NATIVE_BUILD_COALESCED_SMALL_DATA, true);
     return buf;
 }

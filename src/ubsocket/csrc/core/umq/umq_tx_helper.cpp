@@ -216,21 +216,17 @@ int UmqTxHelper::ProcessTxCqe(umq_buf_t *start_qbuf, umq_buf_t *end_qbuf, Socket
         int64_t left_size = (int64_t)wr_first_buf->total_data_size;
         while (cur_qbuf != nullptr && left_size > 0) {
             left_size -= cur_qbuf->data_size;
-            if (cur_qbuf->is_coalesced_small) {
-                /* Coalesced SMALL_DATA: data region is umq-allocated (with_data),
-                 * not a brpc Block — no Block to DecRef. umq_buf_free below
-                 * reclaims the with_data region. */
+            if (!cur_qbuf->mempool_without_data) {
+                /* with_data qbuf (e.g. coalesced SMALL_DATA with umq-allocated
+                 * data): no brpc Block to DecRef, just umq_buf_free below. */
                 last_qbuf = cur_qbuf;
                 cur_qbuf = QBUF_LIST_NEXT(cur_qbuf);
                 continue;
             }
-            Block *block = nullptr;
-            if (cur_qbuf->rsvd4 != 0) {
-                block = reinterpret_cast<Block *>(cur_qbuf->rsvd4);
-                cur_qbuf->rsvd4 = 0;
-            } else {
-                block = DataToBlock(cur_qbuf->buf_data);
-            }
+            /* without_data qbuf (BuildSmallData / writev): buf_data points at
+             * brpc Block's umq-registered data. DataToBlock finds the Block
+             * via umq_data_to_head and DecRefs it. */
+            Block *block = DataToBlock(cur_qbuf->buf_data);
             if (block != nullptr) {
                 block->DecRef();
             } else {
@@ -435,18 +431,13 @@ void UmqTxHelper::ProcessErrorTxCqe(umq_buf_t *first_qbuf)
     int64_t left_size = (int64_t)cur_qbuf->total_data_size;
     while (cur_qbuf != nullptr && left_size > 0) {
         left_size -= cur_qbuf->data_size;
-        if (cur_qbuf->is_coalesced_small) {
+        if (!cur_qbuf->mempool_without_data) {
+            /* with_data qbuf: no brpc Block to DecRef, just umq_buf_free. */
             last_qbuf = cur_qbuf;
             cur_qbuf = QBUF_LIST_NEXT(cur_qbuf);
             continue;
         }
-        Block *block = nullptr;
-        if (cur_qbuf->rsvd4 != 0) {
-            block = reinterpret_cast<Block *>(cur_qbuf->rsvd4);
-            cur_qbuf->rsvd4 = 0;
-        } else {
-            block = DataToBlock(cur_qbuf->buf_data);
-        }
+        Block *block = DataToBlock(cur_qbuf->buf_data);
         if (block != nullptr) {
             block->DecRef();
         } else {
