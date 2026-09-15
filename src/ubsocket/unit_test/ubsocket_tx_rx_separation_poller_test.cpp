@@ -200,7 +200,7 @@ static int MockEventfdFailOnSecond(unsigned int initval, int flags)
         g_saved_stop_fd = static_cast<int>(::syscall(SYS_eventfd2, initval, flags));
         return g_saved_stop_fd;
     }
-    // Second call: rx_notify_fd_ — fail
+    // Second call: wake_fd_ — fail
     errno = EMFILE;
     return -1;
 }

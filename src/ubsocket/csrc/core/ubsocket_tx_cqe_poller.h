@@ -259,9 +259,6 @@ public:
     /// @brief Check if a fd is already registered in tx_interrupt_fds_.
     bool IsTxInterruptFdRegistered(int fd) const noexcept;
 
-    /// @brief Unregister all TX interrupt fds (Stop fallback path).
-    void UnregisterAllTxInterrupts() noexcept;
-
     /// @brief Separated mode: scan ALL registered sockets for in-flight TX WRs
     ///        and ForceDrainTx each. Bypasses the active-set mechanism entirely.
     ///        Used by the independent TX poller thread (timer + TX_WAKE + interrupt).

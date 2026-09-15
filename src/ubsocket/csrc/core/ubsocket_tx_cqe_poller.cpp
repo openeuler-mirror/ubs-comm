@@ -544,24 +544,6 @@ bool TxCqePoller::IsTxInterruptFdRegistered(int fd) const noexcept
     return false;
 }
 
-void TxCqePoller::UnregisterAllTxInterrupts() noexcept
-{
-    if (own_epoll_fd_ < 0) {
-        return;
-    }
-    for (auto &entry : tx_interrupt_fds_) {
-        if (entry.fd >= 0) {
-            epoll_ctl(own_epoll_fd_, EPOLL_CTL_DEL, entry.fd, nullptr);
-        }
-        if (entry.ev != nullptr) {
-            entry.ev->umq_handle = UMQ_INVALID_HANDLE;
-            removed_tx_events_.push_back(entry.ev);
-            entry.ev = nullptr;
-        }
-        entry.fd = -1;
-    }
-}
-
 void TxCqePoller::SweepAllSockets() noexcept
 {
     if (stopped_.load(std::memory_order_acquire)) {
