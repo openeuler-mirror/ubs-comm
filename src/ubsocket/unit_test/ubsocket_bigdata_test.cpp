@@ -2153,11 +2153,18 @@ TEST_F(UbsBigdataTest, HandleTxCompletion_ReadCqe_GenMatch_StripsHeadroomAndDeli
     /* 发送方在 dest buf 头 8B 写入 gen(池 buf 默认全零, 预填匹配值) */
     *reinterpret_cast<uint64_t *>(dests[0]->buf_data) = TEST_GEN;
 
+    char *const readStart = dests[0]->buf_data;
+    const auto originalHeadroom = dests[0]->headroom_size;
+
     uint32_t span = 0;
     int deferred_fd = -1;
     EXPECT_TRUE(SimulateReadCqe(dests[0], 0, &span, &deferred_fd));
     EXPECT_EQ(span, 1u);
     /* 8B 头房已剥离, 交付内容为纯 payload */
+    EXPECT_EQ(dests[0]->buf_data, readStart + 8);
+    EXPECT_EQ(dests[0]->headroom_size, originalHeadroom + 8);
+    EXPECT_EQ(dests[0]->buf_data - dests[0]->headroom_size, readStart - originalHeadroom);
+    EXPECT_EQ(*reinterpret_cast<const uint64_t *>(readStart), TEST_GEN);
     EXPECT_EQ(dests[0]->data_size, 4065u);
     EXPECT_EQ(dests[0]->total_data_size, 4065u);
     ASSERT_EQ(fake_.posts.size(), 2u);

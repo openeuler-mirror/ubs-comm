@@ -1436,13 +1436,13 @@ void FinalizeIo(UbsBigIoCtx *ctx)
             PROF_END(UBS_NATIVE_FINALIZE_IO, true);
             return;
         }
-        /* All gens match: strip 8B gen from each buf before delivery.
-         * 不移动 buf_data(否则 buf_data - sizeof(Block) 越出 headroom),
-         * 改为在 headroom_size 中记录 gen 偏移(headroom_size += 8), ubs_poll
-         * 据此跳过 gen → seg.start_pos = buf_data + (headroom_size - sizeof(Block))。 */
+        /* All gens match: move gen into headroom before publishing. Advance
+         * buf_data and headroom together so their difference remains the Block
+         * address, outside the READ destination range. No payload copy. */
         for (uint32_t i = 0; i < ctx->wr_total; ++i) {
             umq_buf_t *b = ctx->wr_slots[i].pending;
             if (b != nullptr) {
+                b->buf_data += 8;
                 b->headroom_size += 8;
                 b->data_size -= 8;
                 b->total_data_size -= 8;

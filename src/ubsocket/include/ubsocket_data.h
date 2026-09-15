@@ -101,6 +101,11 @@ ssize_t ubs_post(int fd, const ubs_data_list_t *data_list);
  * The segments array is caller-owned throughout; no internal allocation
  * or ownership transfer occurs.
  *
+ * Each returned segment has offset=0 and start_pos pointing at payload.
+ * block points at the base of qbuf headroom, which may include generation
+ * between Block and payload. Consumers must use segment.block directly;
+ * subtracting sizeof(Block) from start_pos is invalid when gen is present.
+ *
  * Each call returns up to capacity segments. Bigdata READ completions chain
  * multiple fragments sharing one SN; if the chain exceeds capacity the surplus
  * is buffered internally and returned by subsequent poll calls.
