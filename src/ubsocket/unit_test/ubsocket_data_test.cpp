@@ -549,4 +549,52 @@ TEST(UbsocketDataTest, PollUnknownFdReturnsEpipe)
     EXPECT_EQ(list.nsegs, 0U);
 }
 
+TEST(UbsocketDataTest, Poll_HeadroomWithAndWithoutGen_PreservesBlockAndPayload)
+{
+    GlobalMockObject::verify();
+    LockRegistry::RegisterDefaultOps();
+    ASSERT_EQ(ArraySet<Socket>::GetInstance().Init(), 0);
+    UmqSocket *socket = new UmqSocket(58);
+    SocketPtr keep(socket);
+    socket->rxQueue.reset(new ock::ubs::umq::UmqBufferReceiveQueue());
+    ArraySet<Socket>::GetInstance().OverrideItem(58, socket);
+    auto oldRecv = ock::ubs::LibcApi::recv_ptr;
+    ock::ubs::LibcApi::recv_ptr = MockRecvEagain;
+    for (uint16_t genSize : {0, 8}) {
+        PollTestBuf tbuf;
+        tbuf.InitPayload("payload", 7, genSize / 8);
+        tbuf.qbuf.headroom_size += genSize;
+        tbuf.qbuf.buf_data += genSize;
+        memcpy(tbuf.qbuf.buf_data, "payload", 7);
+        const uint64_t gen = 0xf8;
+        if (genSize != 0) {
+            memcpy(tbuf.storage + sizeof(Block), &gen, sizeof(gen));
+        }
+        EXPECT_EQ(socket->rxQueue->Enqueue(&tbuf.qbuf), ock::ubs::umq::UmqBufferReceiveQueue::OpResult::OK);
+        ubs_segment_t segment{};
+        ubs_data_list_t list{&segment, 1};
+        EXPECT_EQ(ubs_poll(58, &list), 1);
+        EXPECT_EQ(segment.block, static_cast<void *>(tbuf.storage));
+        EXPECT_EQ(segment.start_pos, tbuf.qbuf.buf_data);
+        EXPECT_EQ(segment.offset, 0u);
+        EXPECT_EQ(segment.len, 7u);
+        auto *block = static_cast<Block *>(segment.block);
+        if (block != nullptr) {
+            EXPECT_EQ(block->data, tbuf.qbuf.buf_data);
+            EXPECT_EQ(memcmp(block->data, "payload", 7), 0);
+            if (genSize != 0) {
+                uint64_t savedGen = 0;
+                memcpy(&savedGen, tbuf.storage + sizeof(Block), sizeof(savedGen));
+                EXPECT_EQ(savedGen, gen);
+                memset(tbuf.storage + sizeof(Block), 0, sizeof(gen));
+                EXPECT_EQ(block->data, tbuf.qbuf.buf_data);
+            }
+            block->~Block();
+        }
+    }
+    ock::ubs::LibcApi::recv_ptr = oldRecv;
+    ArraySet<Socket>::GetInstance().ReleaseAll();
+    GlobalMockObject::verify();
+}
+
 } // namespace

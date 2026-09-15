@@ -99,8 +99,8 @@ public:
          *   Path 1 (TX allocate): Block is placement-new'd at buf_data, so
          *     Block.data = buf_data + sizeof(Block). Here ptr == buf_data.
          *   Path 2 (RX zero-copy AdoptUbsPollSegment): Block is placement-new'd
-         *     at buf_data - sizeof(Block), so Block.data = buf_data. Here
-         *     ptr == buf_data - sizeof(Block).
+         *     at buf_data - headroom_size, so Block.data = buf_data. The
+         *     headroom contains Block plus an optional 8-byte generation.
          * We must recover the umq_buf_t in both cases. Reading block->data and
          * querying umq_data_to_head(data_ptr) covers both paths:
          *   Path 1: data_ptr = buf_data + 32, falls in the same 4K block as

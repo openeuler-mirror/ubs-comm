@@ -307,6 +307,7 @@ if (ctx->expect_gen != 0) {
         umq_buf_t *b = ctx->wr_slots[i].pending;
         if (b != nullptr) {
             b->buf_data += 8;
+            b->headroom_size += 8;
             b->data_size -= 8;
             b->total_data_size -= 8;
         }
@@ -316,6 +317,44 @@ if (ctx->expect_gen != 0) {
 ```
 
 **校验时机选择 FinalizeIo 而非逐 CQE**: READ CQE 乱序到达, 逐 CQE 校验需处理"部分 seg 已判脏但其余 WR 仍在途"的中间态; FinalizeIo 是全部 WR 终态后的单一汇聚点, 复用既有 failed 处理骨架, 改动最小。
+
+### 4.4.1 接收交付的布局契约
+
+READ 提交阶段保留 32B headroom，`buf_data` 指向 READ 目的区：启用 gen 时请求长度为
+`payload_len + 8`，目的区为 `[gen][payload]`。UMQ 使用 `buf_data` 和 `data_size` 构造本地 SGE，
+不能仅将分配 headroom 改为 40B 而不调整 READ 地址。
+
+全部 READ 到达终态、gen 校验成功后，`FinalizeIo` 在发布到接收队列前恰好执行一次：
+`buf_data += 8`、`headroom_size += 8`、`data_size -= 8`、`total_data_size -= 8`。
+这只是元数据调整，不复制数据；校验失败和 READ 失败路径不做转换，沿原路径释放。
+
+交付布局（低地址到高地址）：
+
+```text
+with gen: [ Block 32B ][ generation 8B ][ payload ]
+          ^                             ^ buf_data
+          buf_data - headroom_size       headroom_size = 40
+
+no gen:   [ Block 32B ][ payload ]
+          ^             ^ buf_data
+          buf_data - headroom_size       headroom_size = 32
+```
+
+统一契约：
+
+- `buf_data` 始终指向交付的 payload，`data_size` 不含 gen。
+- `headroom_size` 包括 Block 和可选的 gen；`buf_data - headroom_size` 始终指向 Block。
+- `AdoptQbufAsPollBlock` 在该 Block 地址构造对象，`Block::data = buf_data`。
+- `ubs_poll` 返回 `segment.block = Block地址`、`segment.start_pos = buf_data`、
+  `segment.offset = 0`、`segment.len = data_size`，不再额外计算 gen 偏移。
+- bRPC `AdoptUbsPollSegment` 必须使用 `segment.block` 作为构造地址，保留其统计和采样初始化；
+  不应通过 `segment.start_pos - sizeof(Block)` 推算地址，也无需获知 qbuf 或 gen。
+- 最后一个 Block 引用释放时，通过 `Block::data` 反查所属 qbuf 并归还；接管不复制 payload。
+
+旧布局在 gen 路径把 Block 放到 payload 前 32B，使 `Block::data` 字段与 gen 的 8B 地址重合。
+新契约将 Block 完整保留在原始 32B headroom，gen 与 Block 字段互不重叠。
+UBSocket 与 bRPC 接管实现必须配套更新；该改动不改变 wire 格式。
+布局隔离不替代 READ 完成和所有权保证：发布后仍不得有未完成的 DMA 或提前回收。
 
 ### 4.5 接收端超时 (对称问题)
 
