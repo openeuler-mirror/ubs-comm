@@ -1278,14 +1278,6 @@ void FinalizeIo(UbsBigIoCtx *ctx)
          * recording a fresh PROF entry (the first call already accounted). */
         return;
     }
-    /* RAII: decrement bigdata inflight count on every exit path. IncBigdataInflight
-     * was called in DoReadOffer when READ WRs were posted. Only decrement when
-     * separated mode is active (inc was also gated by the same flag). */
-    auto bigdata_inflight_guard = MakeScopeExit([]() {
-        if (GlobalSetting::UBS_TX_RX_SEPARATED) {
-            TxCqePoller::Instance().DecBigdataInflight();
-        }
-    });
     const bool trace_enabled = UbsPktTraceEnabled();
     if (trace_enabled) {
         UbsStageTrace(ctx->fd, ctx->first_sn, STAGE_FINALIZE_IO, UbsPktTraceNowNs());
@@ -1820,9 +1812,6 @@ void DoReadOffer(const SocketPtr &sock, uint64_t umqh, umq_buf_t *qbuf)
             }
         }
         TxCqePoller::Instance().MarkActive(sock);
-        if (GlobalSetting::UBS_TX_RX_SEPARATED) {
-            TxCqePoller::Instance().IncBigdataInflight();
-        }
         if (trace_enabled) {
             UbsStageTrace(recv_fd, first_sn, STAGE_UMQ_POST_READ, UbsPktTraceNowNs());
         }
@@ -2734,8 +2723,9 @@ bool UbsBigdata::TrySenderPost(int fd, const ubs_data_list_t *data_list, ssize_t
 
     /* Cross-thread wake: TrySenderPost runs on the app thread (KeepWrite
      * path), so we must wake the poller via eventfd. Unified mode also
-     * marks inflight (for DEEP_IDLE protocol). Separated mode only wakes
-     * (NotifyInflight has no consumer — RunUnifiedActiveLoop not used).
+     * marks inflight (for DEEP_IDLE protocol). Separated mode always
+     * wakes — the poller's SweepAllSockets uses try_lock and returns
+     * quickly if the RX runner spin loop already holds the mutex.
      * Only wake when at least one buf was accepted (nothing_submitted →
      * no inflight, no wake). flag=OFF: no-ops (poller not started). */
      if (GlobalSetting::UBS_TX_UNIFIED_POLL_ENABLED) {

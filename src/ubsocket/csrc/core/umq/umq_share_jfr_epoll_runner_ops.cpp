@@ -105,7 +105,7 @@ ALWAYS_INLINE int UmqShareJfrEpollRunnerOps::ProcessOneEvent(const struct epoll_
         }
         return 0;
     } else if (event_data.event_data.type == RUNNER_EVENT_TYPE_RX_SAFE_TIMER) {
-        /* 100ms RX safe timer: polls RX CQE + rearms interrupt.
+        /* 100us RX safe timer: polls RX CQE + rearms interrupt.
          * In separated mode this is the primary RX driver (SHARE_JFR
          * interrupt may not re-trigger after initial fire). */
         if (event_data.event_data.data != 0) {
@@ -114,6 +114,11 @@ ALWAYS_INLINE int UmqShareJfrEpollRunnerOps::ProcessOneEvent(const struct epoll_
         }
         if (GlobalSetting::UBS_TX_RX_SEPARATED) {
             PollMainUmqRxAll();
+            /* Safety net: sweep TX CQEs in case the TX poller missed
+             * a wake (eventfd race between NotifyPosted write and
+             * epoll_wait return). Without this, READ CQEs on the TX CQ
+             * can sit unprocessed until the 100ms TX timer. */
+            TxCqePoller::Instance().TxSweepOnce(true, true);
             if (!jfr_main_umq_list_.empty()) {
                 for (const auto &umq : jfr_main_umq_list_) {
                     ProcessMainUmqRearm(umq);

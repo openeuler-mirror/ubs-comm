@@ -919,16 +919,13 @@ void TxCqePoller::NotifyPosted() noexcept
     if (stopped_.load(std::memory_order_acquire)) {
         return;
     }
-    /* Separated mode: skip eventfd write when no bigdata in-flight. Pure
-     * small-data (SEND_IMM) doesn't need TX poller wake — the RX runner's
-     * RunUnifiedActiveLoop handles SEND completions inline. This eliminates
-     * TX poller wakeup overhead for small-data workloads.
-     * Unified mode: always write eventfd — the independent TX poller thread
-     * is always blocked on epoll_wait (no ACTIVE spin phase). The sleeping_
-     * check is for unified mode's DEEP_IDLE protocol only. */
-    if (GlobalSetting::UBS_TX_RX_SEPARATED && !HasBigdataInflight()) {
-        return;
-    }
+    /* Unified mode: only write eventfd when poller is sleeping (DEEP_IDLE).
+     * Separated mode: always write — the poller is always blocked on
+     * epoll_wait, and the eventfd wake is needed for both small-data
+     * SEND completion recycling and bigdata READ CQE reaping.
+     * The per-wake cost is a single eventfd_write syscall; the poller's
+     * SweepAllSockets uses try_lock and returns quickly if the RX runner
+     * spin loop already holds tx_pool_touch_mutex_. */
     if (!GlobalSetting::UBS_TX_RX_SEPARATED && !sleeping_.load(std::memory_order_acquire)) {
         return;
     }

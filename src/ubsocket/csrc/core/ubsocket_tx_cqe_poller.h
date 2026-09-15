@@ -212,28 +212,6 @@ public:
 
     // ==================== RX/TX Separation (UBS_TX_RX_SEPARATED=true) ====================
 
-    /// @brief Increment bigdata READ in-flight count. Called from DoReadOffer
-    ///        when RDMA READ WRs are posted. Gates TX poller activity in
-    ///        separated mode — when count==0, TX poller skips sweep and
-    ///        NotifyPosted is a no-op, eliminating overhead for pure
-    ///        small-data workloads.
-    void IncBigdataInflight() noexcept
-    {
-        bigdata_inflight_count_.fetch_add(1, std::memory_order_release);
-    }
-
-    /// @brief Decrement bigdata READ in-flight count. Called from FinalizeIo.
-    void DecBigdataInflight() noexcept
-    {
-        bigdata_inflight_count_.fetch_sub(1, std::memory_order_release);
-    }
-
-    /// @brief Check if any bigdata READ is in-flight.
-    bool HasBigdataInflight() const noexcept
-    {
-        return bigdata_inflight_count_.load(std::memory_order_acquire) > 0;
-    }
-
     /// @brief Set timer period for the adaptive TX poller timer.
     ///        1ms when active set non-empty, 100ms when idle.
     void SetTimerPeriod(int ms) noexcept;
@@ -496,15 +474,6 @@ private:
     /// @brief Deferred-release queue for TxEpollEvent objects unregistered
     ///        during a round. RunInThread batch-frees at round end (H3).
     std::vector<umq::UmqTpTxEpollRunnerOps::TxEpollEvent *> removed_tx_events_;
-
-    /// @brief Global count of in-flight bigdata READ transactions (one
-    ///        increment per DoReadOffer, one decrement per FinalizeIo).
-    ///        In separated mode, gates TX poller activity: when zero,
-    ///        SweepAllSockets/ProcessTxInterrupt/TxSweepOnce skip sweep,
-    ///        and NotifyPosted is a no-op. Eliminates TX poller overhead
-    ///        for pure small-data workloads while keeping us-level READ
-    ///        CQE latency for bigdata.
-    std::atomic<uint32_t> bigdata_inflight_count_{0};
 
     /// @brief Separated mode Start: creates own_epoll_fd_, timer_fd_ (100ms
     ///        adaptive), stop_fd_, rx_notify_fd_ (registered to RX runner),
