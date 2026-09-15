@@ -185,6 +185,19 @@ public:
         return ext != nullptr ? static_cast<UmqSocketCold *>(ext->cold.load(std::memory_order_acquire)) : nullptr;
     }
 
+    /* Get peer EID from PeerEidTable entry for SendSimpleCtrl routing */
+    umq_eid_t GetPeerEid() const noexcept
+    {
+        SocketExt *ext = ExtOrNull();
+        if (ext != nullptr) {
+            auto *entry = static_cast<PeerEidTable::Entry *>(ext->eids_entry.load(std::memory_order_acquire));
+            if (entry != nullptr) {
+                return entry->peer_eid;
+            }
+        }
+        return umq_eid_t{};
+    }
+
     bool IsBindRemote() override
     {
         return umq_is_bind_remote_;

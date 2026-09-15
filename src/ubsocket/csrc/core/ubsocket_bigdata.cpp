@@ -1030,6 +1030,7 @@ void DrainDeferredControls(UbsBigdataSocketState *state)
  * for bounded retry (design §9). ENOMEM from the URMA driver (SQ full / WR alloc
  * failure) is transient and resolves the same way as EAGAIN/ENOBUFS by reaping
  * TX completions which free SQ slots. */
+
 void SendSimpleCtrl(UbsBigdataSocketState *state, int fd, uint64_t umqh, uint8_t ctrl_type, uint64_t seq,
                     const SocketPtr &tx_sock = SocketPtr())
 {
@@ -1158,10 +1159,12 @@ bool DeliverToRxQueue(const SocketPtr &sock, umq_buf_t *head)
         UbsStageTrace(sock->raw_socket_, reinterpret_cast<umq_buf_pro_t *>(head->qbuf_ext)->imm.user_data,
                       STAGE_DELIVER_TO_RX_QUEUE, UbsPktTraceNowNs());
     }
-    /* Sub-stage split (FinalizeIo p99 long-tail breakdown): lock + rxQueue->Enqueue
-     * (OOO path: SN normalize + meltdown check + PushChainToRing). Sibling block
-     * (NOT nested in UBS_NATIVE_DELIVER_TO_RX_QUEUE) so the two histograms
-     * sum to the superset total. */
+
+    /* Both unified and separated modes deliver inline. AddQbuf is thread-safe
+     * (RxEnqueueLockFor serializes producer side), and NotifyReadable handles
+     * cross-thread wakeup (direct dispatch or eventfd fallback). The pending
+     * list + eventfd cross-thread signal was pure overhead on the bigdata
+     * critical path (TX poller → pending → eventfd → RX runner wake → drain). */
     PROF_START(UBS_NATIVE_FINALIZE_DELIVER_ENQ);
     const bool enq_ok = (umq->AddQbuf(head) == UBS_OK);
     PROF_END(UBS_NATIVE_FINALIZE_DELIVER_ENQ, enq_ok);
@@ -1170,9 +1173,6 @@ bool DeliverToRxQueue(const SocketPtr &sock, umq_buf_t *head)
         PROF_END(UBS_NATIVE_DELIVER_TO_RX_QUEUE, false);
         return false;
     }
-    /* Sub-stage split: NotifyReadable (TryDirectDispatchEvent fast-path OR
-     * eventfd_write / epoll slow-path). Wake contention is a major source of
-     * the 13.6us p99 in FinalizeIo when the target worker is busy. */
     PROF_START(UBS_NATIVE_FINALIZE_DELIVER_WAKE);
     (void)sockBase->NotifyReadable();
     UBS_DATAPATH_LOG("[datapath] DeliverToRxQueue enqueued + notify readable (big), fd: %d, first_sn: %u\n",
@@ -1281,6 +1281,14 @@ void FinalizeIo(UbsBigIoCtx *ctx)
          * recording a fresh PROF entry (the first call already accounted). */
         return;
     }
+    /* RAII: decrement bigdata inflight count on every exit path. IncBigdataInflight
+     * was called in DoReadOffer when READ WRs were posted. Only decrement when
+     * separated mode is active (inc was also gated by the same flag). */
+    auto bigdata_inflight_guard = MakeScopeExit([]() {
+        if (GlobalSetting::UBS_TX_RX_SEPARATED) {
+            TxCqePoller::Instance().DecBigdataInflight();
+        }
+    });
     const bool trace_enabled = UbsPktTraceEnabled();
     if (trace_enabled) {
         UbsStageTrace(ctx->fd, ctx->first_sn, STAGE_FINALIZE_IO, UbsPktTraceNowNs());
@@ -1491,7 +1499,12 @@ void FinalizeIo(UbsBigIoCtx *ctx)
     if (trace_enabled) {
         UbsStageTrace(ctx->fd, ctx->first_sn, STAGE_SEND_SIMPLE_CTRL, UbsPktTraceNowNs());
     }
-    SendSimpleCtrl(ctx->state, ctx->fd, ctx->umqh, delivered ? UBS_READ_DONE : UBS_READ_ABORT, ctx->seq, recv_sock);
+    /* READ_DONE/ABORT is sent inline for both unified and separated modes.
+     * AddQbuf + NotifyReadable are thread-safe, so inline delivery from the
+     * TX poller thread is correct. The pending list drain path is no longer
+     * used for bigdata delivery. */
+    SendSimpleCtrl(ctx->state, ctx->fd, ctx->umqh, delivered ? UBS_READ_DONE : UBS_READ_ABORT,
+                   ctx->seq, recv_sock);
     repost_offer_rx_buf();
     DeleteIoUctx(ctx);
     PROF_END(UBS_NATIVE_FINALIZE_IO, true);
@@ -1810,6 +1823,9 @@ void DoReadOffer(const SocketPtr &sock, uint64_t umqh, umq_buf_t *qbuf)
             }
         }
         TxCqePoller::Instance().MarkActive(sock);
+        if (GlobalSetting::UBS_TX_RX_SEPARATED) {
+            TxCqePoller::Instance().IncBigdataInflight();
+        }
         if (trace_enabled) {
             UbsStageTrace(recv_fd, first_sn, STAGE_UMQ_POST_READ, UbsPktTraceNowNs());
         }
@@ -2720,11 +2736,15 @@ bool UbsBigdata::TrySenderPost(int fd, const ubs_data_list_t *data_list, ssize_t
     }
 
     /* Cross-thread wake: TrySenderPost runs on the app thread (KeepWrite
-     * path), so we must both mark inflight and wake the poller via eventfd.
+     * path), so we must wake the poller via eventfd. Unified mode also
+     * marks inflight (for DEEP_IDLE protocol). Separated mode only wakes
+     * (NotifyInflight has no consumer — RunUnifiedActiveLoop not used).
      * Only wake when at least one buf was accepted (nothing_submitted →
      * no inflight, no wake). flag=OFF: no-ops (poller not started). */
-    if (GlobalSetting::UBS_TX_UNIFIED_POLL_ENABLED) {
+     if (GlobalSetting::UBS_TX_UNIFIED_POLL_ENABLED) {
         TxCqePoller::Instance().NotifyInflight();
+        TxCqePoller::Instance().NotifyPosted();
+    } else if (GlobalSetting::UBS_TX_RX_SEPARATED) {
         TxCqePoller::Instance().NotifyPosted();
     }
 

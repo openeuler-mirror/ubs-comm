@@ -125,6 +125,13 @@ public:
      * flag=OFF reverts to 1ms timer + PollAllSockets; flag=ON creates wake
      * eventfd + 100ms fallback timer (TX wake wired in slice 04). */
     static bool UBS_TX_UNIFIED_POLL_ENABLED;
+    /* RX/TX poller separation flag (default false: disabled, must explicitly enable).
+     * When true, UBS_TX_UNIFIED_POLL_ENABLED is ignored — TX CQEs are reaped
+     * by a dedicated TxCqePoller thread with per-jetty TX interrupts, and
+     * bigdata READ data is delivered to RX runner via pending LIFO stack +
+     * eventfd. When false, current behavior is fully preserved (unified or
+     * pure-timer). Env: UBSOCKET_TX_RX_SEPARATED */
+    static bool UBS_TX_RX_SEPARATED;
     static bool UBS_TX_POLLER_ACTIVE_YIELD;       /* spin-then-yield in active loop */
     static uint32_t UBS_TX_POLLER_SPIN_ROUNDS;    /* spin rounds before backoff */
     static uint32_t UBS_TX_POLLER_BACKOFF_MAX_US; /* max backoff sleep in us */

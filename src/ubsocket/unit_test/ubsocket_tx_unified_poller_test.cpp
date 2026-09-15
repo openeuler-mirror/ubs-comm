@@ -48,6 +48,7 @@ protected:
         GlobalSetting::UBS_MONITOR_ENABLE = false;
         GlobalSetting::UBS_ENABLE_SHARE_JFR = false;
         GlobalSetting::UBS_TX_UNIFIED_POLL_ENABLED = true;
+        GlobalSetting::UBS_TX_RX_SEPARATED = false;
         GlobalSetting::UBS_TX_POLLER_FAST_PERIOD_US = 100;
         SetupPoller();
     }

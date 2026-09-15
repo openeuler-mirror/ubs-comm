@@ -20,6 +20,7 @@
 
 #include "common/ubsocket_leaky_singleton.h"
 #include "ubsocket_core_types.h"
+#include "core/umq/umq_tp_tx_epoll_runner_ops.h"
 
 namespace ock {
 namespace ubs {
@@ -209,8 +210,67 @@ public:
     /// or after Stop(). EBADF (close race) is downgraded to DEBUG.
     void NotifyPosted() noexcept;
 
+    // ==================== RX/TX Separation (UBS_TX_RX_SEPARATED=true) ====================
+
+    /// @brief Increment bigdata READ in-flight count. Called from DoReadOffer
+    ///        when RDMA READ WRs are posted. Gates TX poller activity in
+    ///        separated mode — when count==0, TX poller skips sweep and
+    ///        NotifyPosted is a no-op, eliminating overhead for pure
+    ///        small-data workloads.
+    void IncBigdataInflight() noexcept
+    {
+        bigdata_inflight_count_.fetch_add(1, std::memory_order_release);
+    }
+
+    /// @brief Decrement bigdata READ in-flight count. Called from FinalizeIo.
+    void DecBigdataInflight() noexcept
+    {
+        bigdata_inflight_count_.fetch_sub(1, std::memory_order_release);
+    }
+
+    /// @brief Check if any bigdata READ is in-flight.
+    bool HasBigdataInflight() const noexcept
+    {
+        return bigdata_inflight_count_.load(std::memory_order_acquire) > 0;
+    }
+
+    /// @brief Set timer period for the adaptive TX poller timer.
+    ///        1ms when active set non-empty, 100ms when idle.
+    void SetTimerPeriod(int ms) noexcept;
+
+    /// @brief Check if the active set is empty (for timer adaptation).
+    bool ActiveSetEmpty() const noexcept;
+
+    /// @brief Register a TX interrupt fd to own_epoll_fd_ with EPOLLET.
+    ///        Stores the fd + event in tx_interrupt_fds_ for cleanup.
+    Result RegisterTxInterruptFd(int fd, struct epoll_event &ev,
+                                 umq::UmqTpTxEpollRunnerOps::TxEpollEvent *ev_obj,
+                                 uint64_t main_umqh, uint32_t tp_idx);
+
+    /// @brief Unregister a TX interrupt fd from own_epoll_fd_.
+    ///        H3: marks event INVALID + moves to removed_tx_events_ for
+    ///        deferred release at round end.
+    void UnregisterTxInterruptFd(int fd);
+
+    /// @brief Unregister all TX interrupt fds for a specific UMQ handle.
+    ///        Per-UMQ precise — does not affect other UMQ devices.
+    void UnregisterTxInterrupts(uint64_t main_umqh);
+
+    /// @brief Check if a fd is already registered in tx_interrupt_fds_.
+    bool IsTxInterruptFdRegistered(int fd) const noexcept;
+
+    /// @brief Separated mode: scan ALL registered sockets for in-flight TX WRs
+    ///        and ForceDrainTx each. Bypasses the active-set mechanism entirely.
+    ///        Used by the independent TX poller thread (timer + TX_WAKE + interrupt).
+    void SweepAllSockets() noexcept;
+
+    /// @brief Process a per-jetty TX interrupt: ack, poll CQEs, rearm.
+    ///        K3: invalid handle check at entry.
+    ///        K4: try-lock failure acks + rearms before skip.
+    ///        K6: deferred RebuildTp (collect deduped pairs, unlock, then rebuild).
+    void ProcessTxInterrupt(uint64_t main_umq, uint32_t tp_idx) noexcept;
+
     /// @brief Register a main umq for orphan CQE sweep (POOL mode only,
-    /// flag=ON path). Replaces the 1ms TP_TX_TIMER round-robin poll of
     /// the main umq: when a socket closes with in-flight WRs, its logic
     /// umq is destroyed and nobody polls its borrowed jetty node; the
     /// main-umq round-robin poll (with UMQ_IO_OPTION_FLAG_TP_HANDLE_IDX,
@@ -392,6 +452,70 @@ private:
      * set) and MarkActive (SLOW→FAST on new enqueue). Atomic: written by
      * the runner thread (sweeps) and by posting threads (MarkActive). */
     std::atomic<bool> timer_fast_{true};
+
+    // ==================== Separated mode members ====================
+    // Only used when UBS_TX_RX_SEPARATED=true. Unified members above are
+    // preserved for fallback (UBS_TX_RX_SEPARATED=false).
+
+    /// @brief TX poller's own epoll fd (not SHARE_JFR_RX_RUNNER).
+    ///        timer_fd_, stop_fd_, and per-jetty TX interrupt fds are
+    ///        registered here. Created in StartSeparated().
+    int own_epoll_fd_ = -1;
+
+    /// @brief Stop eventfd: written by Stop() to wake epoll_wait so
+    ///        poll_thread_ can exit and be joined (K7 join-first).
+    int stop_fd_ = -1;
+
+    /// @brief RX safe timer fd: 100us fallback timer registered to
+    ///        SHARE_JFR_RX_RUNNER. Covers lost RX interrupts in POOL
+    ///        mode (ack→rearm gaps). B3 fix.
+    int rx_safe_timer_fd_ = -1;
+
+    /// @brief Independent poll thread for TX CQE reaping.
+    std::thread poll_thread_;
+
+    /// @brief Timer event object (lifecycle owned by TxCqePoller).
+    umq::UmqTpTxEpollRunnerOps::TxEpollEvent *timer_ev_{nullptr};
+
+    /// @brief Stop event object (lifecycle owned by TxCqePoller).
+    umq::UmqTpTxEpollRunnerOps::TxEpollEvent *stop_ev_{nullptr};
+
+    /// @brief Wake event object (NotifyPosted → wake TX poller thread).
+    umq::UmqTpTxEpollRunnerOps::TxEpollEvent *wake_ev_{nullptr};
+
+    /// @brief Per-jetty TX interrupt fd entry. Each tp_idx gets its own
+    ///        interrupt fd registered to own_epoll_fd_ with EPOLLET.
+    struct TxInterruptEntry {
+        int fd{-1};
+        uint64_t main_umq{0};
+        uint32_t tp_idx{0};
+        umq::UmqTpTxEpollRunnerOps::TxEpollEvent *ev{nullptr};
+    };
+    std::vector<TxInterruptEntry> tx_interrupt_fds_;
+
+    /// @brief Deferred-release queue for TxEpollEvent objects unregistered
+    ///        during a round. RunInThread batch-frees at round end (H3).
+    std::vector<umq::UmqTpTxEpollRunnerOps::TxEpollEvent *> removed_tx_events_;
+
+    /// @brief Global count of in-flight bigdata READ transactions (one
+    ///        increment per DoReadOffer, one decrement per FinalizeIo).
+    ///        In separated mode, gates TX poller activity: when zero,
+    ///        SweepAllSockets/ProcessTxInterrupt/TxSweepOnce skip sweep,
+    ///        and NotifyPosted is a no-op. Eliminates TX poller overhead
+    ///        for pure small-data workloads while keeping us-level READ
+    ///        CQE latency for bigdata.
+    std::atomic<uint32_t> bigdata_inflight_count_{0};
+
+    /// @brief Separated mode Start: creates own_epoll_fd_, timer_fd_ (100ms
+    ///        adaptive), stop_fd_, rx_notify_fd_ (registered to RX runner),
+    ///        rx_safe_timer_fd_ (100ms, registered to RX runner), starts
+    ///        poll_thread_.
+    int StartSeparated();
+
+    /// @brief Separated mode poll thread body: epoll_wait on own_epoll_fd_,
+    ///        handles TP_TX_TIMER (TxSweepOnce + adaptive period) and STOP
+    ///        (break loop). Batch-frees removed_tx_events_ at round end (H3).
+    void RunInThread() noexcept;
 };
 
 } // namespace ubs

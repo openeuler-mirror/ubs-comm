@@ -244,6 +244,7 @@ protected:
         GlobalSetting::UBS_MONITOR_ENABLE = true; /* 计数器可观测: post_err */
         GlobalSetting::UBS_TX_DEPTH = TEST_TX_DEPTH;
         GlobalSetting::UBS_TX_UNIFIED_POLL_ENABLED = false;
+        GlobalSetting::UBS_TX_RX_SEPARATED = false;
         GlobalSetting::UBS_RNR_FATAL_TIMEOUT_MS = 0;
         UmqSetting::UMQ_TP_TYPE = POOL;
         LibcApi::shutdown_ptr = MockShutdown;
@@ -262,6 +263,7 @@ protected:
         GlobalSetting::UBS_SPLIT_TRACE_ENABLED = false;
         GlobalSetting::UBS_TX_DEPTH = TEST_TX_DEPTH;
         GlobalSetting::UBS_TX_UNIFIED_POLL_ENABLED = false;
+        GlobalSetting::UBS_TX_RX_SEPARATED = false;
         GlobalSetting::UBS_RNR_FATAL_TIMEOUT_MS = 60000; /* 恢复默认 */
         errno = 0;
     }

@@ -104,16 +104,36 @@ ALWAYS_INLINE int UmqShareJfrEpollRunnerOps::ProcessOneEvent(const struct epoll_
             RunUnifiedActiveLoop();
         }
         return 0;
+    } else if (event_data.event_data.type == RUNNER_EVENT_TYPE_RX_SAFE_TIMER) {
+        /* 100ms RX safe timer: polls RX CQE + rearms interrupt.
+         * In separated mode this is the primary RX driver (SHARE_JFR
+         * interrupt may not re-trigger after initial fire). */
+        if (event_data.event_data.data != 0) {
+            uint64_t val = 0;
+            LibcApi::read(static_cast<int>(event_data.event_data.data), &val, sizeof(val));
+        }
+        if (GlobalSetting::UBS_TX_RX_SEPARATED) {
+            PollMainUmqRxAll();
+            if (!jfr_main_umq_list_.empty()) {
+                for (const auto &umq : jfr_main_umq_list_) {
+                    ProcessMainUmqRearm(umq);
+                }
+            }
+        } else {
+            PollMainUmqRxAll();
+        }
+        return 0;
     } else {
         UBS_VLOG_ERR("async_epoll unknown event:(events:%x, data.type:%lu)\n", event.events,
                      event_data.event_data.type);
     }
 
     if (main_umq != 0) {
-        /* flag=OFF: ProcessShareJfrEvent (legacy do-while, retained for
-         *          rollback). flag=ON: rearm + RunUnifiedActiveLoop(main_umq)
-         *          which interleaves RX quantum + TX sweep. */
-        if (!GlobalSetting::UBS_TX_UNIFIED_POLL_ENABLED) {
+        /* Separated mode: use RunUnifiedActiveLoop (same spin as unified mode)
+         * so bigdata READ CQEs on the TX CQ are caught inline by the RX runner's
+         * spin loop, eliminating the ~50us TX poller wakeup latency.
+         * Legacy mode (both flags off): ProcessShareJfrEvent. */
+        if (!GlobalSetting::UBS_TX_RX_SEPARATED && !GlobalSetting::UBS_TX_UNIFIED_POLL_ENABLED) {
             auto ret = ProcessShareJfrEvent(event, main_umq, event_data.event_data.type == RUNNER_EVENT_TYPE_SHARE_JFR);
             return ret;
         }
@@ -172,7 +192,7 @@ ALWAYS_INLINE int UmqShareJfrEpollRunnerOps::ProcessOneEvent(const struct epoll_
 
     /* flag=ON: interleave a TX sweep after sub-umq RX so TX CQEs posted
      * by DoReadOffer/RetryPendingReads on this thread get reaped promptly. */
-    if (GlobalSetting::UBS_TX_UNIFIED_POLL_ENABLED) {
+    if (GlobalSetting::UBS_TX_UNIFIED_POLL_ENABLED || GlobalSetting::UBS_TX_RX_SEPARATED) {
         TxCqePoller::Instance().TxSweepOnce(true, true);
     }
     return 0;
@@ -239,14 +259,7 @@ bool UmqShareJfrEpollRunnerOps::RxPollQuantum(uint64_t main_umq, int *total_poll
 {
     /* OP3: event_reach_sockets_/event_reach_epoll_fds_ are eagerly
      * initialized in the ctor; no per-call null check needed. */
-    /* [B3] socket_first_sns_ only feeds STAGE_RX_NOTIFY trace; when the
-     * pkt trace is off (default) skip the map clear/find/insert entirely to
-     * keep the RX runner light. UbsPktTraceEnabled() is a cached atomic
-     * load, cheap enough to re-read per quantum. */
     const bool trace_enabled = UbsPktTraceEnabled();
-    if (trace_enabled) {
-        socket_first_sns_.clear();
-    }
     umq_buf_t *buf[MAX_EPOLL_WAIT_COUNT];
     umq_io_option_t poll_option = {UMQ_IO_OPTION_FLAG_DIRECTION, UMQ_IO_RX,
                                    UmqSetting::UMQ_IO_OPTION_DEFAULT_TP_HANDLE_IDX,
@@ -309,15 +322,8 @@ bool UmqShareJfrEpollRunnerOps::RxPollQuantum(uint64_t main_umq, int *total_poll
         if (UNLIKELY(epoll_fd_obj == nullptr)) {
             /* data delivered before the host registered the fd: the ADD
              * path's rescue (SetAddedEpollFd) must pick it up */
-            UBS_LINK_TRACE(socket_obj->raw_socket_, "RX_NOTIFY_SKIP", "");
         }
         if (LIKELY(epoll_fd_obj != nullptr)) {
-            if (trace_enabled) {
-                auto sn_it = socket_first_sns_.find(socket_obj->Fd());
-                if (sn_it != socket_first_sns_.end()) {
-                    UbsStageTrace(socket_obj->Fd(), sn_it->second, STAGE_RX_NOTIFY, UbsPktTraceNowNs());
-                }
-            }
             // 直接投递模式: 只入队不唤醒(NOSIGNAL), 整批投递完统一 flush,
             // 保证统一轮询循环(rearm/poll/post 数据面)不被逐 socket 抢占
             if (TryDirectDispatchEvent(EPOLLIN, event_data, false)) {
@@ -475,9 +481,16 @@ void UmqShareJfrEpollRunnerOps::RunUnifiedActiveLoop(uint64_t main_umq, int *tot
      * window: if a post raced between our last sweep and sleeping_=true,
      * the recheck sees inflight and clears sleeping_ so NotifyPosted
      * doesn't need to write eventfd. */
-    TxCqePoller::Instance().SetSleeping(true, std::memory_order_release);
-    if (TxCqePoller::Instance().AnyTxInflight()) {
-        TxCqePoller::Instance().SetSleeping(false, std::memory_order_release);
+    if (!GlobalSetting::UBS_TX_UNIFIED_POLL_ENABLED && !GlobalSetting::UBS_TX_RX_SEPARATED) {
+        /* Legacy mode: no DEEP_IDLE protocol */
+    } else if (GlobalSetting::UBS_TX_RX_SEPARATED) {
+        /* Separated mode: RX runner doesn't do TX sweep, no DEEP_IDLE for TX.
+         * The independent TX poller thread has its own timer/interrupt drive. */
+    } else {
+        TxCqePoller::Instance().SetSleeping(true, std::memory_order_release);
+        if (TxCqePoller::Instance().AnyTxInflight()) {
+            TxCqePoller::Instance().SetSleeping(false, std::memory_order_release);
+        }
     }
 }
 
@@ -506,7 +519,7 @@ void UmqShareJfrEpollRunnerOps::RunUnifiedActiveLoop()
      * SQ-full (status:12) and packet loss. SweepOrphanPools is bounded
      * (poll-to-empty), so the added latency is minimal. */
     if (!GlobalSetting::UBS_SHARE_JFR_LOOP_POLL_ENABLED) {
-        TxCqePoller::Instance().TxSweepOnce(true);
+        TxCqePoller::Instance().TxSweepOnce(true, true);
         /* Poll main umq RX: the 1ms timer fires this path; without RX poll,
          * CQEs that miss the SHARE_JFR interrupt cause multi-second stalls. */
         PollMainUmqRxAll();
@@ -571,9 +584,11 @@ void UmqShareJfrEpollRunnerOps::RunUnifiedActiveLoop()
     }
 
     /* DEEP_IDLE: set sleeping_ + recheck (design §4.3). */
-    TxCqePoller::Instance().SetSleeping(true, std::memory_order_release);
-    if (TxCqePoller::Instance().AnyTxInflight()) {
-        TxCqePoller::Instance().SetSleeping(false, std::memory_order_release);
+    if (!GlobalSetting::UBS_TX_RX_SEPARATED) {
+        TxCqePoller::Instance().SetSleeping(true, std::memory_order_release);
+        if (TxCqePoller::Instance().AnyTxInflight()) {
+            TxCqePoller::Instance().SetSleeping(false, std::memory_order_release);
+        }
     }
     /* Final RX poll before sleeping to catch stragglers. */
     // PollMainUmqRxAll();
@@ -629,7 +644,6 @@ void UmqShareJfrEpollRunnerOps::SiftSocketEventsWithUmqBuffers(umq_buf_t **buf, 
             socket_fds.Set(last_socket_fd);
             socket_ptrs.emplace_back(socket_ptr);
             if (trace_enabled) {
-                socket_first_sns_[last_socket_fd] = pending_first_sn;
                 if (traceTime_.process_event_start_timestamp_ != 0) {
                     UbsStageTrace(last_socket_fd, pending_first_sn, STAGE_RX_EPOLL_WAKE,
                                   traceTime_.process_event_start_timestamp_);
@@ -748,6 +762,10 @@ ALWAYS_INLINE int UmqShareJfrEpollRunnerOps::ProcessMainUmqRearm(uint64_t main_u
         .fd_type = UMQ_FD_IO,
         .tag_timestamp = 0,
     };
+    /* umq_get_cq_event (non-blocking, time_out=0) consumes the JFCE pending
+     * event, clearing the fd's readable state. This is required for EPOLLET
+     * (edge-triggered) — without clearing, urma_rearm_jfc cannot produce a
+     * new edge (unreadable→readable) for the next CQE. */
     auto events_cnt = UmqApi::umq_get_cq_event(main_umq, &option);
     if (UNLIKELY(events_cnt < 0)) {
         int savedErrno = errno;
@@ -759,16 +777,18 @@ ALWAYS_INLINE int UmqShareJfrEpollRunnerOps::ProcessMainUmqRearm(uint64_t main_u
         return events_cnt;
     }
 
-    if (LIKELY(events_cnt > 0)) {
-        int rearmRet = UmqApi::umq_rearm_interrupt(main_umq, false, &option);
-        if (rearmRet < 0) {
-            int savedErrno = errno;
-            errno = UmqErrnoConverter::Convert(UmqOperation::READV, rearmRet, savedErrno);
-            UBS_VLOG_ERR("[UMQ_API] umq_rearm_interrupt() failed for share jfr RX rearm, "
-                         "main umq: %llu, ret: %d, mapped errno: %d(%s), original errno: %d\n",
-                         static_cast<unsigned long long>(main_umq), rearmRet, errno,
-                         UmqErrnoConverter::GetErrorDescription(UmqOperation::READV, rearmRet), savedErrno);
-        }
+    /* Always rearm: umq_get_cq_event consumed the JFCE event (disarmed the
+     * interrupt). Rearm produces a new edge for the next CQE arrival. */
+    int rearmRet = UmqApi::umq_rearm_interrupt(main_umq, false, &option);
+    if (rearmRet < 0) {
+        int savedErrno = errno;
+        errno = UmqErrnoConverter::Convert(UmqOperation::READV, rearmRet, savedErrno);
+        UBS_VLOG_ERR("[UMQ_API] umq_rearm_interrupt() failed for share jfr RX rearm, "
+                     "main umq: %llu, ret: %d, mapped errno: %d(%s), original errno: %d\n",
+                     static_cast<unsigned long long>(main_umq), rearmRet, errno,
+                     UmqErrnoConverter::GetErrorDescription(UmqOperation::READV, rearmRet), savedErrno);
+    }
+    if (events_cnt > 0) {
         event_num_ += events_cnt;
         if (event_num_ >= GET_PER_ACK) {
             UmqApi::umq_ack_interrupt(main_umq, event_num_, &option);
@@ -783,11 +803,13 @@ int UmqShareJfrEpollRunnerOps::AddEventToRunner(int epoll_fd, int fd, struct epo
 {
     RunnerEventData runner_data;
     runner_data.u64 = event->data.u64;
-    /* TX_CQE_TIMER and TX_WAKE are plain fds (timerfd / eventfd) that only
-     * need a direct epoll_ctl ADD — they carry no ShareJfrExtContext and
-     * must not fall through to the ShareJfr main-umq registration path. */
+    /* TX_CQE_TIMER, TX_WAKE, RX_NOTIFY, RX_SAFE_TIMER are plain fds
+     * (timerfd / eventfd) that only need a direct epoll_ctl ADD — they
+     * carry no ShareJfrExtContext and must not fall through to the
+     * ShareJfr main-umq registration path. */
     if (runner_data.event_data.type == RUNNER_EVENT_TYPE_TX_CQE_TIMER ||
-        runner_data.event_data.type == RUNNER_EVENT_TYPE_TX_WAKE) {
+        runner_data.event_data.type == RUNNER_EVENT_TYPE_TX_WAKE ||
+        runner_data.event_data.type == RUNNER_EVENT_TYPE_RX_SAFE_TIMER) {
         if (epoll_ctl(epoll_fd, EPOLL_CTL_ADD, fd, event) < 0) {
             UBS_VLOG_ERR("async_epoll epoll_ctl(ADD) tx event (type=%lu) failed: %d : %s\n",
                          static_cast<unsigned long>(runner_data.event_data.type), errno, strerror(errno));

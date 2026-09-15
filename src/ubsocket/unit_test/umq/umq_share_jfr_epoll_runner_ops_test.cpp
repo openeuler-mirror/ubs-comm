@@ -150,6 +150,7 @@ protected:
         ArraySet<Socket>::GetInstance().Init();
         UmqSetting::UMQ_TP_TYPE = POOL;
         GlobalSetting::UBS_TX_UNIFIED_POLL_ENABLED = false;
+        GlobalSetting::UBS_TX_RX_SEPARATED = false;
         GlobalSetting::UBS_SHARE_JFR_LOOP_POLL_ENABLED = false;
         GlobalSetting::UBS_RX_BATCH_PRINT_THRESHOLD = 0;
         GlobalSetting::UBS_TX_POLLER_ACTIVE_YIELD = false;
@@ -335,7 +336,7 @@ TEST_F(UmqShareJfrEpollRunnerOpsTest, ProcessOneEvent_ShareJfrGetCqEventFails_Ma
     GlobalMockObject::verify();
 }
 
-TEST_F(UmqShareJfrEpollRunnerOpsTest, ProcessOneEvent_ShareJfrNoCqEvents_SkipsRearm)
+TEST_F(UmqShareJfrEpollRunnerOpsTest, ProcessOneEvent_ShareJfrNoCqEvents_AlwaysRearms)
 {
     UmqShareJfrEpollRunnerOps ops;
     ops.jfr_main_umq_[TEST_EVENT_FD] = TEST_UMQ_HANDLE;
@@ -343,7 +344,7 @@ TEST_F(UmqShareJfrEpollRunnerOpsTest, ProcessOneEvent_ShareJfrNoCqEvents_SkipsRe
     epoll_event event = MakeRunnerEvent(RUNNER_EVENT_TYPE_SHARE_JFR);
     MOCKER_CPP(::umq_poll).expects(exactly(2)).will(returnValue(0));
     MOCKER_CPP(::umq_get_cq_event).expects(once()).will(returnValue(0));
-    MOCKER_CPP(::umq_rearm_interrupt).expects(exactly(0)).will(returnValue(0));
+    MOCKER_CPP(::umq_rearm_interrupt).expects(once()).will(returnValue(0));
 
     EXPECT_EQ(ops.ProcessOneEvent(event), 0);
     EXPECT_EQ(ops.event_num_, 0U);
@@ -1054,6 +1055,7 @@ TEST_F(UmqShareJfrEpollRunnerOpsTest, ProcessShareJfrEvent_RearmWithoutEvents_Re
     MOCKER_CPP(::umq_poll).expects(exactly(2)).will(invoke(PollOneBufferThenEmpty));
     MOCKER_CPP(::umq_buf_free).expects(once());
     MOCKER_CPP(::umq_get_cq_event).expects(once()).will(returnValue(0));
+    MOCKER_CPP(::umq_rearm_interrupt).expects(once()).will(returnValue(0));
 
     EXPECT_EQ(ops.ProcessOneEvent(event), -1);
     GlobalMockObject::verify();
@@ -1123,6 +1125,7 @@ TEST_F(UmqShareJfrEpollRunnerOpsTest, ProcessOneEvent_UnifiedPostRearmData_LogsB
     MOCKER_CPP(::umq_poll).expects(exactly(3)).will(invoke(PollOneBufferTwiceThenEmpty));
     MOCKER_CPP(::umq_buf_alloc).expects(exactly(2)).will(returnValue(static_cast<umq_buf_t *>(nullptr)));
     MOCKER_CPP(::umq_get_cq_event).expects(once()).will(returnValue(0));
+    MOCKER_CPP(::umq_rearm_interrupt).expects(once()).will(returnValue(0));
 
     EXPECT_EQ(ops.ProcessOneEvent(event), 0);
     GlobalMockObject::verify();

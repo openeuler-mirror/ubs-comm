@@ -336,6 +336,7 @@ protected:
         LockRegistry::RegisterDefaultOps();
         ArraySet<Socket>::GetInstance().Init();
         GlobalSetting::UBS_TX_UNIFIED_POLL_ENABLED = false;
+        GlobalSetting::UBS_TX_RX_SEPARATED = false;
         GlobalSetting::UBS_READ_GEN_CHECK_ENABLED = false;
         GlobalSetting::UBS_BIG_PIN_TIMEOUT_MARGIN_MS = 1000;
         GlobalSetting::UBS_GRACE_MS = 100;
