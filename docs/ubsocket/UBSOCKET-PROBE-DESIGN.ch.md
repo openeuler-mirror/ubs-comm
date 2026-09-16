@@ -68,7 +68,7 @@ probe 代码**始终编译进二进制**，无 `#ifdef` 条件编译开关。支
 | 环境变量 | 默认值 | 合法值 / 范围 | 作用 |
 |----------|--------|--------------|------|
 | `UBSOCKET_PROBE_ENABLE` | `false` | `true\|false` | 总开关。`true` 时 `ubsocket_init` 调用 `ProbeManager::Start()`，`ubsocket_uninit` 调用 `Stop()`；`false` 时不启动探测线程，热路径 `opcode` + `user_data` 检查自然不命中，无额外开销 |
-| `UBSOCKET_PROBE_INTERVAL_MS` | `30000` | `1 ~ 360000` (ms) | 探测间隔。控制工作线程 `PeriodicProbe` 的 `sem_timedwait` 超时周期，同时作为 dump 线程的周期 |
+| `UBSOCKET_PROBE_INTERVAL_MS` | `1000` | `1 ~ 360000` (ms) | 探测间隔。控制工作线程 `PeriodicProbe` 的 `sem_timedwait` 超时周期，同时作为 dump 线程的周期 |
 | `UBSOCKET_PROBE_BATCH_SIZE` | `50` | `1 ~ 500` | 每轮探测的最大 socket 数。`ProcessClientProbing` 每轮最多向 `mProbeBatch` 个 client socket 发送探针包 |
 | `UBSOCKET_PROBE_DUMP_FILE_PATH` | `/tmp/ubsocket/probe` | 非空字符串，最大 512 字符 | dump 文件目录路径。dump 线程将探测数据写入此目录下的 `ubsocket_probe_<pid>.log` 文件 |
 
