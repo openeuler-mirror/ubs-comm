@@ -698,7 +698,7 @@ UBSHcomServiceProtocol driverType = ock::hcom::UBSHcomServiceProtocol::UBC;
 std::string oobIp = "";
 uint16_t oobPort = 9981;
 
-std::string ipSeg = "192.168.100.0/24";
+std::string ipSeg = "xxx.xxx.xxx.xxx/xx";
 int32_t dataSize = 1024;
 uint32_t workerNum = 1;
 int16_t asyncWorkerCpuId = -1;
@@ -1093,7 +1093,7 @@ UBSHcomServiceProtocol driverType = ock::hcom::UBSHcomServiceProtocol::UBC;
 std::string oobIp = "";
 uint16_t oobPort = 9981;
 
-std::string ipSeg = "192.168.100.0/24";
+std::string ipSeg = "xxx.xxx.xxx.xxx/xx";
 int32_t pingCount = 1000000;
 uint64_t startTime = 0;
 uint64_t finishTime = 0;
@@ -1878,7 +1878,7 @@ using TestRegMrInfo = struct _reg_sgl_info_test_ {
 TestRegMrInfo localMrInfo[4]; 
 TestRegMrInfo remoteMrInfo[4]; 
  
-std::string ipSeg = "192.168.100.0/24"; 
+std::string ipSeg = "xxx.xxx.xxx.xxx/xx"; 
 std::string oobIp = ""; 
 uint16_t oobPort = 9980; 
 int16_t asyncWorkerCpuId = -1; 
@@ -2190,7 +2190,7 @@ UBSHcomNetDriver *driver = nullptr;
 UBSHcomNetEndpointPtr ep = nullptr; 
 std::string oobIp = ""; 
 uint16_t oobPort = 9980; 
-std::string ipSeg = "192.168.100.0/24"; 
+std::string ipSeg = "xxx.xxx.xxx.xxx/xx"; 
 std::string dumpStr = ""; 
 std::string udsName = "SHM_UDS"; 
 UBSHcomNetDriverProtocol driverType = RDMA; 

@@ -1137,8 +1137,8 @@ PrintStatsMgr::ProcessStats()           — 每个监控 tick (默认 10s)
 在双节点 UB 环境 (Kunpeng 920, URMA bonding) 下, 使用 brpc UB echo 性能测试工具进行 3 轮 monitor 开/关对比测试, 每轮 30 秒, 单连接 queue_depth=10, req_size=100KB。
 
 **测试环境**:
-- Server: 141.62.33.71, 16 threads, UB native data-plane
-- Client: 141.62.33.45, 1 thread, queue_depth=10
+- Server: xxx.xxx.xxx.xxx, 16 threads, UB native data-plane
+- Client: xxx.xxx.xxx.xxx, 1 thread, queue_depth=10
 - 两轮之间等待 10s 释放 UB jetty 资源
 - 通过 brpc gflag `--ubsocket_monitor_enable=true/false` 控制 server 和 client 的 monitor 开关
 

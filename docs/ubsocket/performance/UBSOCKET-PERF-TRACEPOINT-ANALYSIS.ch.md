@@ -24,8 +24,8 @@
 | 项 | 值 |
 |----|-----|
 | 测试场景 | brpc ub_test, 100KB req/rsp（强制走 READ_OFFER bigdata 路径）|
-| 客户端 | 141.62.33.125，单连接，queue_depth=10，单 bthread |
-| 服务端 | 141.62.33.123，16 bthread 并发 |
+| 客户端 | xxx.xxx.xxx.xxx，单连接，queue_depth=10，单 bthread |
+| 服务端 | xxx.xxx.xxx.xxx，16 bthread 并发 |
 | 测试时长 | 130s |
 | 总请求数 | 130,006 |
 | QPS | 999 |
@@ -37,7 +37,7 @@
 > 测试运行 ≥ 2 min 才会在 `/tmp/ubsocket/profiling/` 落盘全部数据。
 > 本次 dump 文件：
 > - 服务端 PID 259335 → `/tmp/ubsocket/profiling/ubsocket_profiling_259335.log`（47KB，2 次 dump 周期）
-> - 客户端 PID 176718 → `141.62.33.125:/tmp/ubsocket/profiling/ubsocket_profiling_176718.log`（47KB，2 次 dump 周期）
+> - 客户端 PID 176718 → `xxx.xxx.xxx.xxx:/tmp/ubsocket/profiling/ubsocket_profiling_176718.log`（47KB，2 次 dump 周期）
 
 ---
 
@@ -63,7 +63,7 @@
 
 **所有数据单位为纳秒（ns）**，表格列含义：`count`/`avg`/`p50`/`p90`/`p95`/`p99`/`p999`/`max`。
 
-> 客户端节点（141.62.33.125）第二次 dump 周期数据（count ≈ 120K，最稳定区间）。
+> 客户端节点（xxx.xxx.xxx.xxx）第二次 dump 周期数据（count ≈ 120K，最稳定区间）。
 
 ### 1. BRPC 端到端 tracepoint
 
