@@ -584,7 +584,7 @@ struct UBSHcomNetDriverOptions {
     std::stringWorkGroups() const; 
     std::stringWorkerGroupCpus() const; 
     /**
-     * @brief Set the ip mask for net devices, example: 192.168.0.1/24
+     * @brief Set the ip mask for net devices, example: xxx.xxx.xxx.xxx/xx
 */
     bool SetNetDeviceIpMask(const std::string &mask); 
     /**
