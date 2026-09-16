@@ -829,6 +829,128 @@ TEST_F(DumpThreadTest, RotateDumpFile_FileOpen_ClosesBeforePrune)
     EXPECT_TRUE(dumper.file_name_.empty());
 }
 
+static const char *TEST_ROTATE_SEQ_DIR = "/tmp/ubsocket/ut_rotate_seq_dir";
+
+static void CleanDirFiles(const std::string &dir)
+{
+    DIR *dirp = opendir(dir.c_str());
+    if (dirp == nullptr) {
+        return;
+    }
+    struct dirent *entry = nullptr;
+    while ((entry = readdir(dirp)) != nullptr) {
+        if (strcmp(entry->d_name, ".") == 0 || strcmp(entry->d_name, "..") == 0) {
+            continue;
+        }
+        std::string path = dir + "/" + entry->d_name;
+        unlink(path.c_str());
+    }
+    closedir(dirp);
+}
+
+static std::string GzRead(const std::string &gzPath)
+{
+    std::string cmd = "zcat '" + gzPath + "' 2>/dev/null";
+    FILE *pipe = popen(cmd.c_str(), "r");
+    if (pipe == nullptr) {
+        return "";
+    }
+    std::string out;
+    char buf[256];
+    size_t n = fread(buf, 1, sizeof(buf), pipe);
+    while (n > 0) {
+        out.append(buf, n);
+        n = fread(buf, 1, sizeof(buf), pipe);
+    }
+    pclose(pipe);
+    return out;
+}
+
+/* 同一秒内多次轮转：编号保证归档名唯一，gzip 不覆盖历史 .gz。
+ * stat 被 mock 为恒超限（免写 10MB 数据），rename/fork/gzip 走真实路径端到端验证 */
+TEST_F(DumpThreadTest, RotateDumpFile_SameSecondMultipleRotations_ArchivesNotOverwritten)
+{
+    ::syscall(SYS_mkdirat, AT_FDCWD, "/tmp/ubsocket", 0750);
+    ::syscall(SYS_mkdirat, AT_FDCWD, TEST_ROTATE_SEQ_DIR, 0750);
+    CleanDirFiles(TEST_ROTATE_SEQ_DIR);
+
+    std::string activePath = std::string(TEST_ROTATE_SEQ_DIR) + DUMP_FILE_PREFIX + std::to_string(getpid()) +
+                             DUMP_FILE_SUFFIX;
+    g_mockStatMtimes[activePath] = 100;
+    MOCKER_CPP(::stat).stubs().will(invoke(&MockStat));
+
+    DumpThread dumper;
+    dumper.last_file_path_ = TEST_ROTATE_SEQ_DIR;
+    for (int i = 0; i < 3; i++) {
+        dumper.file_name_ = activePath;
+        std::ofstream out(activePath, std::ios::out | std::ios::trunc);
+        ASSERT_TRUE(out.is_open());
+        out << "SEQ_ROTATE_DATA_" << i;
+        out.close();
+        dumper.RotateDumpFile(); /* 连续轮转不 sleep，模拟同一秒内多次轮转 */
+    }
+
+    /* 修复前固定名 + gzip -f 覆盖，最终只剩 1 个 .gz；修复后 3 个编号归档全部存活且内容各异 */
+    for (int i = 0; i < 3; i++) {
+        std::string gzPath = std::string(TEST_ROTATE_SEQ_DIR) + DUMP_FILE_PREFIX + std::to_string(getpid()) + "_" +
+                             std::to_string(i) + DUMP_FILE_SUFFIX + DUMP_ARCHIVE_SUFFIX;
+        EXPECT_EQ(access(gzPath.c_str(), F_OK), 0) << "archive missing: " << gzPath;
+        EXPECT_EQ(GzRead(gzPath), "SEQ_ROTATE_DATA_" + std::to_string(i)) << "content mismatch: " << gzPath;
+    }
+    /* 活跃 .log 与中间 .log 均已被 rename + gzip 消化 */
+    EXPECT_NE(access(activePath.c_str(), F_OK), 0);
+    for (int i = 0; i < 3; i++) {
+        std::string logPath = std::string(TEST_ROTATE_SEQ_DIR) + DUMP_FILE_PREFIX + std::to_string(getpid()) + "_" +
+                              std::to_string(i) + DUMP_FILE_SUFFIX;
+        EXPECT_NE(access(logPath.c_str(), F_OK), 0) << "intermediate log not consumed: " << logPath;
+    }
+}
+
+/* 5 次轮转超出 DUMP_MAX_ARCHIVES(3)：最旧归档被裁剪，最新 3 个存活且内容完整 */
+TEST_F(DumpThreadTest, RotateDumpFile_ExceedsMaxArchives_OldestPruned)
+{
+    ::syscall(SYS_mkdirat, AT_FDCWD, TEST_ROTATE_SEQ_DIR, 0750);
+    CleanDirFiles(TEST_ROTATE_SEQ_DIR);
+    g_mockStatMtimes.clear();
+
+    std::string activePath = std::string(TEST_ROTATE_SEQ_DIR) + DUMP_FILE_PREFIX + std::to_string(getpid()) +
+                             DUMP_FILE_SUFFIX;
+    g_mockStatMtimes[activePath] = 100;
+    /* 预置归档 mtime：seq 越小越旧，保证裁剪顺序确定 */
+    for (int i = 0; i < 5; i++) {
+        std::string gzPath = std::string(TEST_ROTATE_SEQ_DIR) + DUMP_FILE_PREFIX + std::to_string(getpid()) + "_" +
+                             std::to_string(i) + DUMP_FILE_SUFFIX + DUMP_ARCHIVE_SUFFIX;
+        g_mockStatMtimes[gzPath] = 200 + i;
+    }
+    MOCKER_CPP(::stat).stubs().will(invoke(&MockStat));
+
+    DumpThread dumper;
+    dumper.last_file_path_ = TEST_ROTATE_SEQ_DIR;
+    for (int i = 0; i < 5; i++) {
+        dumper.file_name_ = activePath;
+        std::ofstream out(activePath, std::ios::out | std::ios::trunc);
+        ASSERT_TRUE(out.is_open());
+        out << "PROF_ROTATE_DATA_" << i;
+        out.close();
+        dumper.RotateDumpFile();
+    }
+
+    /* 最旧 2 个 (seq 0/1) 被裁剪 */
+    for (int i = 0; i < 2; i++) {
+        std::string gzPath = std::string(TEST_ROTATE_SEQ_DIR) + DUMP_FILE_PREFIX + std::to_string(getpid()) + "_" +
+                             std::to_string(i) + DUMP_FILE_SUFFIX + DUMP_ARCHIVE_SUFFIX;
+        EXPECT_NE(access(gzPath.c_str(), F_OK), 0) << "archive should be pruned: " << gzPath;
+    }
+    /* 最新 3 个 (seq 2/3/4) 存活且内容完整 */
+    for (int i = 2; i < 5; i++) {
+        std::string gzPath = std::string(TEST_ROTATE_SEQ_DIR) + DUMP_FILE_PREFIX + std::to_string(getpid()) + "_" +
+                             std::to_string(i) + DUMP_FILE_SUFFIX + DUMP_ARCHIVE_SUFFIX;
+        EXPECT_EQ(access(gzPath.c_str(), F_OK), 0) << "archive missing: " << gzPath;
+        EXPECT_EQ(GzRead(gzPath), "PROF_ROTATE_DATA_" + std::to_string(i)) << "content mismatch: " << gzPath;
+    }
+    EXPECT_NE(access(activePath.c_str(), F_OK), 0);
+}
+
 TEST_F(DumpThreadTest, DumpLoop_RunsCycles_InvokesDumpDataAndFinalDrain)
 {
     g_mockMkdirMode = MKDIR_DEFAULT;

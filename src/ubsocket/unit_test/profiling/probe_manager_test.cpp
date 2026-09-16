@@ -11,7 +11,15 @@
 
 #include "profiling/probe/probe_manager.h"
 
+#include <cstdio>
 #include <cstring>
+#include <dirent.h>
+#include <fstream>
+#include <map>
+#include <sstream>
+#include <string>
+#include <sys/stat.h>
+#include <unistd.h>
 #include <vector>
 
 #include <gtest/gtest.h>
@@ -272,6 +280,143 @@ TEST_F(ProbeManagerTest, StartWithCoreAndImmediateTimeout)
     std::this_thread::sleep_for(std::chrono::milliseconds(10));
     manager->Stop();
     EXPECT_FALSE(manager->mRunning.load());
+}
+
+// ==================== dump file rotation tests ====================
+
+static const char *TEST_PROBE_ROTATE_DIR = "/tmp/ubsocket/ut_probe_rotate_dir";
+
+static std::map<std::string, time_t> g_probeStatMtimes;
+
+/* mocked stat: mapped paths report PROBE_DUMP_FILE_MAX_SIZE (force rotation) with seeded mtime */
+static int ProbeMockStat(const char *path, struct stat *buf)
+{
+    memset(buf, 0, sizeof(struct stat));
+    std::string pathStr(path != nullptr ? path : "");
+    if (g_probeStatMtimes.count(pathStr) > 0) {
+        buf->st_size = PROBE_DUMP_FILE_MAX_SIZE;
+        buf->st_mtime = g_probeStatMtimes[pathStr];
+    }
+    return 0;
+}
+
+static void CleanProbeRotateDir()
+{
+    DIR *dirp = opendir(TEST_PROBE_ROTATE_DIR);
+    if (dirp == nullptr) {
+        return;
+    }
+    struct dirent *entry = nullptr;
+    while ((entry = readdir(dirp)) != nullptr) {
+        if (strcmp(entry->d_name, ".") == 0 || strcmp(entry->d_name, "..") == 0) {
+            continue;
+        }
+        std::string path = std::string(TEST_PROBE_ROTATE_DIR) + "/" + entry->d_name;
+        unlink(path.c_str());
+    }
+    closedir(dirp);
+}
+
+static std::string ProbeGzRead(const std::string &gzPath)
+{
+    std::string cmd = "zcat '" + gzPath + "' 2>/dev/null";
+    FILE *pipe = popen(cmd.c_str(), "r");
+    if (pipe == nullptr) {
+        return "";
+    }
+    std::string out;
+    char buf[256];
+    size_t n = fread(buf, 1, sizeof(buf), pipe);
+    while (n > 0) {
+        out.append(buf, n);
+        n = fread(buf, 1, sizeof(buf), pipe);
+    }
+    pclose(pipe);
+    return out;
+}
+
+static std::string ProbeArchiveGzPath(int seq)
+{
+    std::ostringstream oss;
+    oss << TEST_PROBE_ROTATE_DIR << PROBE_DUMP_FILE_PREFIX << getpid() << "_" << seq << PROBE_DUMP_FILE_SUFFIX
+        << PROBE_DUMP_ARCHIVE_SUFFIX;
+    return oss.str();
+}
+
+/* 同一秒内多次轮转：编号保证归档名唯一，gzip 不覆盖历史 .gz。
+ * stat 被 mock 为恒超限（免写 10MB 数据），rename/fork/gzip 走真实路径端到端验证 */
+TEST_F(ProbeManagerTest, RotateDumpFile_SameSecondMultipleRotations_ArchivesNotOverwritten)
+{
+    mkdir("/tmp/ubsocket", 0750);
+    mkdir(TEST_PROBE_ROTATE_DIR, 0750);
+    CleanProbeRotateDir();
+    g_probeStatMtimes.clear();
+    manager->mDumpRotateSeq = 0;
+    manager->mDumpLastFilePath = TEST_PROBE_ROTATE_DIR;
+
+    std::ostringstream activeOss;
+    activeOss << TEST_PROBE_ROTATE_DIR << PROBE_DUMP_FILE_PREFIX << getpid() << PROBE_DUMP_FILE_SUFFIX;
+    std::string activePath = activeOss.str();
+    g_probeStatMtimes[activePath] = 100;
+    MOCKER_CPP(::stat).stubs().will(invoke(&ProbeMockStat));
+
+    for (int i = 0; i < 3; i++) {
+        manager->mDumpFileName = activePath;
+        std::ofstream out(activePath, std::ios::out | std::ios::trunc);
+        ASSERT_TRUE(out.is_open());
+        out << "PROBE_ROTATE_DATA_" << i;
+        out.close();
+        manager->RotateDumpFile(); /* 连续轮转不 sleep，模拟同一秒内多次轮转 */
+    }
+
+    /* 3 个编号归档全部存活且内容各异；活跃 .log 已被 rename + gzip 消化 */
+    for (int i = 0; i < 3; i++) {
+        std::string gzPath = ProbeArchiveGzPath(i);
+        EXPECT_EQ(access(gzPath.c_str(), F_OK), 0) << "archive missing: " << gzPath;
+        EXPECT_EQ(ProbeGzRead(gzPath), "PROBE_ROTATE_DATA_" + std::to_string(i)) << "content mismatch: " << gzPath;
+    }
+    EXPECT_NE(access(activePath.c_str(), F_OK), 0);
+}
+
+/* 5 次轮转超出 PROBE_DUMP_MAX_ARCHIVES(3)：最旧归档被裁剪，最新 3 个存活且内容完整 */
+TEST_F(ProbeManagerTest, RotateDumpFile_ExceedsMaxArchives_OldestPruned)
+{
+    CleanProbeRotateDir();
+    g_probeStatMtimes.clear();
+    manager->mDumpRotateSeq = 0;
+    manager->mDumpLastFilePath = TEST_PROBE_ROTATE_DIR;
+
+    std::ostringstream activeOss;
+    activeOss << TEST_PROBE_ROTATE_DIR << PROBE_DUMP_FILE_PREFIX << getpid() << PROBE_DUMP_FILE_SUFFIX;
+    std::string activePath = activeOss.str();
+    g_probeStatMtimes[activePath] = 100;
+    /* 预置归档 mtime：seq 越小越旧，保证裁剪顺序确定 */
+    for (int i = 0; i < 5; i++) {
+        g_probeStatMtimes[ProbeArchiveGzPath(i)] = 200 + i;
+    }
+    MOCKER_CPP(::stat).stubs().will(invoke(&ProbeMockStat));
+
+    for (int i = 0; i < 5; i++) {
+        manager->mDumpFileName = activePath;
+        std::ofstream out(activePath, std::ios::out | std::ios::trunc);
+        ASSERT_TRUE(out.is_open());
+        out << "PROBE_ROTATE_DATA_" << i;
+        out.close();
+        manager->RotateDumpFile();
+    }
+
+    /* 最旧 2 个 (seq 0/1) 被裁剪 */
+    for (int i = 0; i < 2; i++) {
+        std::string gzPath = ProbeArchiveGzPath(i);
+        EXPECT_NE(access(gzPath.c_str(), F_OK), 0) << "archive should be pruned: " << gzPath;
+    }
+    /* 最新 3 个 (seq 2/3/4) 存活且内容完整 */
+    for (int i = 2; i < 5; i++) {
+        std::string gzPath = ProbeArchiveGzPath(i);
+        EXPECT_EQ(access(gzPath.c_str(), F_OK), 0) << "archive missing: " << gzPath;
+        EXPECT_EQ(ProbeGzRead(gzPath), "PROBE_ROTATE_DATA_" + std::to_string(i)) << "content mismatch: " << gzPath;
+    }
+    EXPECT_NE(access(activePath.c_str(), F_OK), 0);
 }
 
 } // namespace
