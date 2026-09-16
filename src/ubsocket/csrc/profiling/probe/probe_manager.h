@@ -842,20 +842,31 @@ private:
             mDumpFile.close();
         }
 
-        if (!CompressDumpFile(mDumpFileName)) {
-            unlink(mDumpFileName.c_str());
+        /* rename to include sequence number so gzip won't overwrite previous archives */
+        std::ostringstream seqName;
+        seqName << mDumpLastFilePath << PROBE_DUMP_FILE_PREFIX << getpid() << "_" << (mDumpRotateSeq++)
+                << PROBE_DUMP_FILE_SUFFIX;
+        std::string rotatedName = seqName.str();
+        if (rename(mDumpFileName.c_str(), rotatedName.c_str()) != 0) {
+            rotatedName = mDumpFileName;
         }
 
-        std::string archivePattern = PROBE_DUMP_FILE_PREFIX + std::to_string(getpid()) + PROBE_DUMP_FILE_SUFFIX;
+        if (!CompressDumpFile(rotatedName)) {
+            unlink(rotatedName.c_str());
+        }
+
+        /* prune oldest .gz archives: strip leading '/' from prefix for readdir matching */
+        std::string baseName = std::string(PROBE_DUMP_FILE_PREFIX + 1) + std::to_string(getpid());
+        std::string archiveSuffix = std::string(PROBE_DUMP_FILE_SUFFIX) + PROBE_DUMP_ARCHIVE_SUFFIX;
         std::vector<std::string> archives;
         DIR *dir = opendir(mDumpLastFilePath.c_str());
         if (dir != nullptr) {
             struct dirent *entry = nullptr;
             while ((entry = readdir(dir)) != nullptr) {
                 std::string name(entry->d_name);
-                if (name.find(archivePattern) != std::string::npos &&
-                    name.size() > archivePattern.size() &&
-                    name.substr(archivePattern.size()) == PROBE_DUMP_ARCHIVE_SUFFIX) {
+                if (name.size() > baseName.size() + archiveSuffix.size() &&
+                    name.compare(0, baseName.size(), baseName) == 0 &&
+                    name.compare(name.size() - archiveSuffix.size(), archiveSuffix.size(), archiveSuffix) == 0) {
                     archives.push_back(mDumpLastFilePath + "/" + name);
                 }
             }
@@ -906,6 +917,7 @@ private:
     bool mDumpDirCreated = false;
     std::string mDumpFileName;
     std::ofstream mDumpFile;
+    uint32_t mDumpRotateSeq = 0;
 };
 } // namespace Statistics
 #endif // PROBE_MANAGER_H

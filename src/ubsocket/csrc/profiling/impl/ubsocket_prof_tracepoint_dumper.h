@@ -288,23 +288,32 @@ private:
             dump_file_.close();
         }
 
-        /* compress the rotated file; on failure remove it manually so
-         * subsequent dumps can start fresh */
-        if (!CompressFile(file_name_)) {
-            unlink(file_name_.c_str());
+        /* rename to include sequence number so gzip won't overwrite previous archives */
+        std::ostringstream seqName;
+        seqName << last_file_path_ << DUMP_FILE_PREFIX << getpid() << "_" << (rotate_seq_++) << DUMP_FILE_SUFFIX;
+        std::string rotatedName = seqName.str();
+        if (rename(file_name_.c_str(), rotatedName.c_str()) != 0) {
+            rotatedName = file_name_;
         }
 
-        /* prune oldest .gz archives: keep at most DUMP_MAX_ARCHIVES */
-        std::string archivePattern = DUMP_FILE_PREFIX + std::to_string(getpid()) + DUMP_FILE_SUFFIX;
+        /* compress the rotated file; on failure remove it manually so
+         * subsequent dumps can start fresh */
+        if (!CompressFile(rotatedName)) {
+            unlink(rotatedName.c_str());
+        }
+
+        /* prune oldest .gz archives: strip leading '/' from prefix for readdir matching */
+        std::string baseName = std::string(DUMP_FILE_PREFIX + 1) + std::to_string(getpid());
+        std::string archiveSuffix = std::string(DUMP_FILE_SUFFIX) + DUMP_ARCHIVE_SUFFIX;
         std::vector<std::string> archives;
         DIR *dir = opendir(last_file_path_.c_str());
         if (dir != nullptr) {
             struct dirent *entry = nullptr;
             while ((entry = readdir(dir)) != nullptr) {
                 std::string name(entry->d_name);
-                if (name.find(archivePattern) != std::string::npos &&
-                    name.size() > archivePattern.size() &&
-                    name.substr(archivePattern.size()) == DUMP_ARCHIVE_SUFFIX) {
+                if (name.size() > baseName.size() + archiveSuffix.size() &&
+                    name.compare(0, baseName.size(), baseName) == 0 &&
+                    name.compare(name.size() - archiveSuffix.size(), archiveSuffix.size(), archiveSuffix) == 0) {
                     archives.push_back(last_file_path_ + "/" + name);
                 }
             }
@@ -338,6 +347,7 @@ private:
     bool dir_created_ = false;
     std::string file_name_;
     std::ofstream dump_file_;
+    uint32_t rotate_seq_ = 0;
     std::atomic<bool> running_{false};
     std::thread dump_thread_;
     std::mutex start_mutex_;

@@ -146,10 +146,11 @@ timeStamp: 2026-08-27 14:30:00
 
 ```
 当前写入文件:  {dump_path}/ubsocket_profiling_{pid}.log
-绕接归档文件:  {dump_path}/ubsocket_profiling_{pid}.log.gz
+绕接归档文件:  {dump_path}/ubsocket_profiling_{pid}_{seq}.log.gz
 ```
 
 - 默认路径: `/tmp/ubsocket/profiling/ubsocket_profiling_<pid>.log`
+- 归档名中 `seq` 为进程内自增编号（`rotate_seq_`，从 0 起），保证归档名唯一
 - 目录递归创建，权限 `0750`
 
 **绕接规则**：
@@ -158,8 +159,9 @@ timeStamp: 2026-08-27 14:30:00
 |--------|------|------|
 | 单文件大小上限 | 10 MB (`DUMP_FILE_MAX_SIZE`) | 每次 `WriteDumpData` 写入后检查文件大小，超限触发绕接 |
 | 归档文件保留数 | 3 个 (`DUMP_MAX_ARCHIVES`) | 超过 3 个 `.gz` 归档时，按 mtime 从最旧开始删除 |
-| 压缩方式 | `gzip -f`（`fork`+`exec`） | 绕接后对 `.log` 文件原地压缩为 `.log.gz` |
+| 压缩方式 | `gzip -f`（`fork`+`exec`） | 先 `rename` 为带编号的归档名（`ubsocket_profiling_<pid>_<seq>.log`）再压缩，避免固定名 + `gzip -f` 覆盖历史归档（含同一秒内多次轮转场景） |
 | 压缩失败处理 | 删除原始 `.log`，不阻塞后续 dump | `CompressFile` 返回 false 时 `unlink` 原文件，`file_name_` 清空，下次 `WriteDumpData` 自动创建新文件 |
+| 归档扫描匹配 | 前缀 + 后缀精确匹配 | 前缀 `ubsocket_profiling_<pid>`、后缀 `.log.gz`，只匹配本进程归档，不误删其他进程/其他组件（如 ext、probe）的文件 |
 
 **绕接流程**：
 
@@ -171,9 +173,10 @@ WriteDumpData()
     → stat(file_name_) 检查大小
     → if size < 10MB: return (无需绕接)
     → close(dump_file_)
-    → CompressFile(file_name_)     // gzip -f ubsocket_profiling_<pid>.log
-    → if 压缩失败: unlink(file_name_)  // 清理原文件，不阻塞
-    → 扫描目录中 ubsocket_profiling_<pid>.log.gz 文件列表
+    → rename(file_name_, ..._{pid}_{seq}.log)   // seq 自增，归档名唯一
+    → CompressFile(rotatedName)   // gzip -f ubsocket_profiling_<pid>_<seq>.log
+    → if 压缩失败: unlink(rotatedName)  // 清理原文件，不阻塞
+    → 扫描目录: 前缀 ubsocket_profiling_<pid> + 后缀 .log.gz 精确匹配
     → 按 mtime 升序排序
     → while (archives.size() > 3): unlink(最旧的 .gz)
     → file_name_.clear()           // 下次 WriteDumpData 开新文件
@@ -595,6 +598,7 @@ class DumpThread : public Referable {
     std::string file_path_;       // dump 目录
     std::string file_name_;       // {path}/ubsocket_profiling_{pid}.log
     std::ofstream dump_file_;     // append 模式
+    uint32_t rotate_seq_ = 0;     // 轮转自增编号（归档名唯一性）
     uint16_t interval_min_;       // 1~5 分钟
     std::atomic<bool> running_;
     std::thread dump_thread_;

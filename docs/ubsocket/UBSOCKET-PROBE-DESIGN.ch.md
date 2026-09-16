@@ -206,8 +206,9 @@ probe 代码**始终编译进二进制**，当 probe 启用时会自动启动后
 | 最大归档数 | 3 个 `.gz` 文件 (`PROBE_DUMP_MAX_ARCHIVES`) |
 | 归档格式 | gzip 压缩 (`.gz`) |
 | 活跃文件名 | `<dump_path>/ubsocket_probe_<pid>.log` |
-| 归档文件名 | `<dump_path>/ubsocket_probe_<pid>.log.gz` |
-| 归档裁剪策略 | 按 mtime 升序排序，删除最旧的 |
+| 归档文件名 | `<dump_path>/ubsocket_probe_<pid>_<seq>.log.gz`（`seq` 为进程内自增编号 `mDumpRotateSeq`，从 0 起） |
+| 轮转方式 | 先 `rename` 为带编号的归档名再 gzip——避免固定名 + `gzip -f` 覆盖历史归档（含同一秒内多次轮转场景） |
+| 归档裁剪策略 | 按 mtime 升序排序，删除最旧的；归档扫描用前缀 + 后缀精确匹配（`ubsocket_probe_<pid>` + `.log.gz`），不匹配其他进程/其他组件的文件 |
 | 打开模式 | 追加 (`std::ios::app`) |
 | 目录权限 | `0750` |
 | 路径变更处理 | 关闭当前文件、重置目录创建标志、清空文件名——下次写入时在新路径下重新创建目录并打开文件 |
@@ -430,6 +431,7 @@ class ProbeManager {
     bool mDumpDirCreated;                                 // 目录已创建标志
     std::string mDumpFileName;                            // 当前 dump 文件名
     std::ofstream mDumpFile;                              // dump 文件句柄
+    uint32_t mDumpRotateSeq = 0;                          // 轮转自增编号（归档名唯一性）
 };
 ```
 
@@ -500,8 +502,11 @@ class ProbeManager {
 │        ├─ 写入 oss.str() + flush                                 │
 │        └─ RotateDumpFile()                                       │
 │            ├─ stat 检查文件大小 < 10MB → 跳过                     │
-│            ├─ 关闭文件 → gzip 压缩 → .gz 归档                     │
-│            ├─ 按 mtime 排序, 删除最旧归档 (保留 3 个)             │
+│            ├─ 关闭文件                                            │
+│            ├─ rename 为 ubsocket_probe_<pid>_<seq>.log (seq 自增) │
+│            ├─ gzip 压缩 → .gz 归档（失败则 unlink 清理）          │
+│            ├─ 前后缀匹配扫描归档 → 按 mtime 排序                  │
+│            ├─ 删除最旧归档 (保留 3 个)                            │
 │            └─ 清空 mDumpFileName → 下次写新文件                   │
 └─────────────────────────────────────────────────────────────────┘
 
