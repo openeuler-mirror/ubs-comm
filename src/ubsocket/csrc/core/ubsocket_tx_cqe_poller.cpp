@@ -885,12 +885,37 @@ static bool SocketNeedsSweep(const SocketPtr &sock, SocketBase *sockBase) noexce
     return UbsBigdata::NeedsPollerAttention(sock); /* pending/posted READs, deadline pins/ctxs */
 }
 
+bool TxCqePoller::DropUnregistered(const SocketPtr &sock, SocketBase *sockBase) noexcept
+{
+    /* The slot load that brought us here may predate a concurrent AddSocket: a
+     * WR or READ posted before brpc registered the fd puts the socket into the
+     * set while its slot is still -1. AddSocket stores the slot, then MarkActive
+     * fences and loads tx_poller_active_; if that load saw the flag still set,
+     * it skipped the push and relied on this entry. Clearing the flag and
+     * dropping without a re-check then leaves the socket registered with work in
+     * flight but outside the active set, and nothing re-marks it until it posts
+     * again - which a server waiting for its READ completion never does (first
+     * RPC stuck until another close opens the orphan sweep gate). Same
+     * clear -> fence -> re-check as the idle branch of RetainOrDrop. */
+    sock->tx_poller_active_.store(false, std::memory_order_relaxed);
+    std::atomic_thread_fence(std::memory_order_seq_cst);
+    if (sock->tx_poller_slot_.load(std::memory_order_acquire) >= 0 && SocketNeedsSweep(sock, sockBase)) {
+        if (!sock->tx_poller_active_.exchange(true, std::memory_order_acq_rel)) {
+            return true; /* registered meanwhile: we re-own the entry */
+        }
+        /* AddSocket's MarkActive won the flag and pushed a fresh entry onto the
+         * pending stack - the next DrainPending picks that one up; drop ours. */
+    }
+    /* Still unregistered (DelSocket ran, or AddSocket has not run yet - it will
+     * re-mark the socket itself): forget it without touching its ops. */
+    return false;
+}
+
 bool TxCqePoller::RetainOrDrop(const SocketPtr &sock, SocketBase *sockBase) noexcept
 {
     if (sock->tx_poller_slot_.load(std::memory_order_acquire) < 0) {
-        /* Deregistered (DelSocket ran): nobody polls it any more, drop. */
-        sock->tx_poller_active_.store(false, std::memory_order_release);
-        return false;
+        /* Deregistered (DelSocket ran) or registering right now: see DropUnregistered. */
+        return DropUnregistered(sock, sockBase);
     }
     if (SocketNeedsSweep(sock, sockBase)) {
         return true;
@@ -1273,9 +1298,14 @@ bool TxCqePoller::SweepActiveSet(bool quick_poll) noexcept
         }
         bool retain = false;
         if (sock->tx_poller_slot_.load(std::memory_order_acquire) < 0) {
-            /* DelSocket ran (brpc RemoveConsumer; the reaper may already be
-             * tearing the UMQ down): do not touch it, just forget it. */
-            sock->tx_poller_active_.store(false, std::memory_order_release);
+            /* Not registered: DelSocket ran (brpc RemoveConsumer; the reaper may
+             * already be tearing the UMQ down), or AddSocket has not run yet or
+             * is running right now. DropUnregistered forgets it without touching
+             * its ops unless the re-check finds it registered with work pending. */
+            SocketBase *sockBase = sock->Type() == SocketType::SOCK_TYPE_UMQ
+                                       ? static_cast<SocketBase *>(sock.Get())
+                                       : nullptr;
+            retain = DropUnregistered(sock, sockBase);
         } else {
             /* OP1: type-gated downcast instead of RefDynamicCast. The active
              * set only ever receives UmqSocket entries (all MarkActive call

@@ -348,6 +348,14 @@ private:
     ///        with the drop can never leave a needy socket outside the set.
     /// @return true if the socket must stay in the active set.
     bool RetainOrDrop(const SocketPtr &sock, SocketBase *sockBase) noexcept;
+    /// @brief Unregistered branch of the sweep (tx_poller_slot_ < 0): forget the
+    ///        socket unless AddSocket registered it concurrently. Clears
+    ///        tx_poller_active_, fences, then re-checks the slot (Dekker with
+    ///        AddSocket: slot store -> MarkActive fence -> flag load), so a
+    ///        registration racing with the drop can never leave a socket with
+    ///        work in flight registered but outside the active set.
+    /// @return true if the socket was re-owned and must stay in the active set.
+    bool DropUnregistered(const SocketPtr &sock, SocketBase *sockBase) noexcept;
     /* retired_: sockets handed over by DelSocket, awaiting incremental
      * teardown on the reaper thread (see RetireSweep / ReaperLoop). Guarded
      * by retire_mutex_ (a plain std::mutex + condvar: this list is touched by
