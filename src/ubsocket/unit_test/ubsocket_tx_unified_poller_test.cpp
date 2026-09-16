@@ -364,6 +364,72 @@ TEST_F(TxUnifiedPollerTest, ActiveSet_DeregisteredSocket_Dropped)
     EXPECT_FALSE(sock->tx_poller_active_.load(std::memory_order_relaxed));
 }
 
+// A server READ posted before brpc registered the fd puts the socket into the
+// active set with slot -1; brpc's AddSocket then races the sweep that drops it
+// as unregistered. The interleaving that used to lose the socket, replayed step
+// by step:
+//   (1) sweep loads tx_poller_slot_ == -1
+//   (2) AddSocket stores the slot
+//   (3) AddSocket -> MarkActive loads tx_poller_active_ == true -> no push
+//   (4) sweep clears the flag and drops the entry
+// After (4) the socket was registered, READ in flight, outside the active set,
+// and nothing re-marked it. The unregistered branch now re-checks after the
+// clear, so the socket stays in the set and keeps being polled.
+TEST_F(TxUnifiedPollerTest, DropUnregistered_AddSocketRacesDrop_SocketStaysActive)
+{
+    auto &poller = TxCqePoller::Instance();
+    poller.stopped_.store(false, std::memory_order_relaxed);
+    poller.timer_fd_ = -1;
+
+    UmqSocketPtr umqSock = MakeRef<UmqSocket>(TEST_FD);
+    UmqTxOps txOps(TEST_FD, TEST_UMQ_HANDLE);
+    txOps.tx_queue_avail_num_.store(GlobalSetting::UBS_TX_DEPTH - 2, std::memory_order_relaxed); /* 2 READ WRs */
+    umqSock->ReinitTxOps(); /* 数据面条目按需物化（生产路径由 GenerateSocketCommOps 完成） */
+    ASSERT_NE(umqSock->GetTx(), nullptr);
+    umqSock->GetTx()->tx_ops_ = &txOps;
+    SocketPtr sock = RefConvert<UmqSocket, Socket>(umqSock);
+
+    /* READ posted before registration */
+    poller.MarkActive(sock);
+    poller.DrainPending();
+    ASSERT_EQ(poller.active_local_.size(), 1u);
+    ASSERT_LT(sock->tx_poller_slot_.load(std::memory_order_relaxed), 0); /* (1) what the sweep read */
+
+    /* (2)(3) registration while the flag is still set: MarkActive skips the push */
+    poller.AddSocket(sock);
+    ASSERT_GE(sock->tx_poller_slot_.load(std::memory_order_relaxed), 0);
+    ASSERT_TRUE(sock->tx_poller_active_.load(std::memory_order_relaxed));
+    ASSERT_EQ(poller.pending_head_.load(std::memory_order_relaxed), nullptr); /* no fresh entry */
+
+    /* (4) the sweep's unregistered branch completes on its stale read */
+    EXPECT_TRUE(poller.DropUnregistered(sock, static_cast<SocketBase *>(sock.Get())));
+    EXPECT_TRUE(sock->tx_poller_active_.load(std::memory_order_relaxed));
+
+    /* the next round polls it and keeps it while the READ is in flight */
+    MOCKER_CPP(::umq_poll).expects(atLeast(1)).will(returnValue(0));
+    poller.TxSweepOnce(false, true);
+    GlobalMockObject::verify();
+    EXPECT_EQ(poller.active_local_.size(), 1u);
+    EXPECT_EQ(poller.ActiveCount(), 1u);
+}
+
+// Still unregistered after the clear (DelSocket ran, or AddSocket has not run
+// yet and will re-mark the socket itself): forget it and never touch its ops,
+// even with work in flight - the reaper may already own the UMQ.
+TEST_F(TxUnifiedPollerTest, DropUnregistered_StillUnregistered_Forgotten)
+{
+    auto &poller = TxCqePoller::Instance();
+    poller.stopped_.store(false, std::memory_order_relaxed);
+    UmqSocketPtr umqSock = MakeRef<UmqSocket>(TEST_FD);
+    SocketPtr sock = RefConvert<UmqSocket, Socket>(umqSock);
+    sock->tx_poller_active_.store(true, std::memory_order_relaxed);
+    ASSERT_LT(sock->tx_poller_slot_.load(std::memory_order_relaxed), 0);
+
+    /* nullptr sockBase: any access to the socket's ops would crash the test */
+    EXPECT_FALSE(poller.DropUnregistered(sock, nullptr));
+    EXPECT_FALSE(sock->tx_poller_active_.load(std::memory_order_relaxed));
+}
+
 // AddSocket/DelSocket are O(1) via tx_poller_slot_: adding twice keeps one
 // entry, deleting the middle of three keeps the other two with correct slots.
 TEST_F(TxUnifiedPollerTest, Registry_SlotBookkeeping_AddTwiceDelMiddle)
