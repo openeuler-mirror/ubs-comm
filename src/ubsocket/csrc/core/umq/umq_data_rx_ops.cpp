@@ -198,9 +198,16 @@ int DataRxOps::UmqPollAndRefillRx(umq_buf_t **buf, uint32_t max_buf_size)
                 rx_queue_avail_num_ += TX_REFILL_THRESHOLD;
             } else if ((rx_queue_avail_num_ += HandleBadQBuf(rx_buf_list, bad_qbuf)) == 0) {
                 int savedErrno = errno;
-                RX_POLL_ERR_ADD(rxstat::RX_REFILL_POST_FAIL);
                 errno = UmqErrnoConverter::Convert(UmqOperation::READV, umq_ret, savedErrno);
-                UBS_VLOG_ERR("[UMQ_API] umq_post() prefill failed, ret: %d, mapped errno: %d(%s), original errno: %d\n",
+                if (umq_ret == -UMQ_ERR_EAGAIN) {
+                    UBS_VLOG_WARN("[UMQ_API] umq_post() prefill temporarily unavailable, ret: %d, "
+                                  "mapped: %d(%s), original: %d\n",
+                                  umq_ret, errno, UmqErrnoConverter::GetErrorDescription(UmqOperation::READV, umq_ret),
+                                  savedErrno);
+                    return poll_num;
+                }
+                RX_POLL_ERR_ADD(rxstat::RX_REFILL_POST_FAIL);
+                UBS_VLOG_ERR("[UMQ_API] umq_post() prefill failed, ret: %d, mapped: %d(%s), original: %d\n",
                              umq_ret, errno, UmqErrnoConverter::GetErrorDescription(UmqOperation::READV, umq_ret),
                              savedErrno);
                 return -1;

@@ -398,13 +398,21 @@ bool UmqShareJfrEpollRunnerOps::RxPollQuantum(uint64_t main_umq, int *total_poll
             umq_io_option_t io_rx_option = {UMQ_IO_OPTION_FLAG_DIRECTION, UMQ_IO_RX,
                                             UmqSetting::UMQ_IO_OPTION_DEFAULT_TP_HANDLE_IDX,
                                             0};
-            if (UmqApi::umq_post(main_umq, rx_buf_list, &io_rx_option, &bad_qbuf) != UMQ_SUCCESS) {
+            int umq_ret = UmqApi::umq_post(main_umq, rx_buf_list, &io_rx_option, &bad_qbuf);
+            if (umq_ret != UMQ_SUCCESS) {
                 int savedErrno = errno;
-                errno = UmqErrnoConverter::Convert(UmqOperation::READV, UMQ_FAIL, savedErrno);
-                UBS_VLOG_ERR("[UMQ_API] umq_post() failed for share jfr RX refill, main umq: %llu, "
-                             "mapped errno: %d(%s), original errno: %d\n",
-                             static_cast<unsigned long long>(main_umq), errno,
-                             UmqErrnoConverter::GetErrorDescription(UmqOperation::READV, UMQ_FAIL), savedErrno);
+                errno = UmqErrnoConverter::Convert(UmqOperation::READV, umq_ret, savedErrno);
+                if (umq_ret == -UMQ_ERR_EAGAIN) {
+                    UBS_VLOG_WARN("[UMQ_API] share jfr RX refill temporarily unavailable, main umq: %llu, "
+                                  "mapped errno: %d(%s), original errno: %d\n",
+                                  static_cast<unsigned long long>(main_umq), errno,
+                                  UmqErrnoConverter::GetErrorDescription(UmqOperation::READV, umq_ret), savedErrno);
+                } else {
+                    UBS_VLOG_ERR("[UMQ_API] umq_post() failed for share jfr RX refill, main umq: %llu, "
+                                 "mapped errno: %d(%s), original errno: %d\n",
+                                 static_cast<unsigned long long>(main_umq), errno,
+                                 UmqErrnoConverter::GetErrorDescription(UmqOperation::READV, umq_ret), savedErrno);
+                }
                 UmqApi::umq_buf_free(bad_qbuf);
             }
         }
