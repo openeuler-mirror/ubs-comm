@@ -351,8 +351,8 @@ Pool Available Count: 800
 Pool In Use Count   : 224
 
  SocketFd  | Creation Time       | Remote Ip         | Local Eid                                        | Remote Eid                                       | Recv Packets | Send Packets | Recv Bytes | Send Bytes | Error Packets | Lost Packets | Bigdata CtrlRcv | Bigdata Read | Bigdata CtrlSnd
- 5         | 2026-08-19 10:00:00 | fe80::1234:5678   | 00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:01  | 00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:02  | 500000       | 500002       | 52.42M     | 52.42M     | 0             | 0            | 128             | 126          | 127
- 8         | 2026-08-19 10:01:30 | fe80::abcd:ef01   | 00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:03  | 00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:04  | 0            | 0            | 0.00B      | 0.00B      | 0             | 0            | 0               | 0            | 0
+ 5         | 2026-08-19 10:00:00 | fe80::1234:5678   | 0000:0000:0000:0000:0000:0000:0001  | 0000:0000:0000:0000:0000:0000:0002  | 500000       | 500002       | 52.42M     | 52.42M     | 0             | 0            | 128             | 126          | 127
+ 8         | 2026-08-19 10:01:30 | fe80::abcd:ef01   | 0000:0000:0000:0000:0000:0000:0003  | 0000:0000:0000:0000:0000:0000:0004  | 0            | 0            | 0.00B      | 0.00B      | 0             | 0            | 0               | 0            | 0
 
 CLI TX STATISTICS MONITOR
  SocketFd  | eagain_all   | eagain_part   | enobufs_all   | enobufs_part   | emlink  | timeout  | eflowctl  | no_badqbuf  | other  | cqe_rnr  | cqe_ack_timeout  | cqe_fc  | cqe_remote | cqe_local | cqe_other
