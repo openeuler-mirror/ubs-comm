@@ -2787,6 +2787,28 @@ TEST_F(StatisticsListenerTest, DealDelayOperation_Interval_OutOfRange_Rejected)
     GlobalSetting::UBS_PROF_DUMP_INTERVAL_MIN = 1;
 }
 
+TEST_F(StatisticsListenerTest, DealDelayOperation_Interval_NonInteger_Rejected)
+{
+    Statistics::Listener listener;
+    GlobalSetting::UBS_PROF_DUMP_INTERVAL_MIN = 2;
+    CLIDelayHeader delayHeader;
+    std::string outStr;
+    CLIControlHeader header;
+    header.mType = CLITypeParam::PROF_OP_INTERVAL;
+    /* 非整数：截断成 1 会静默"降级"成功，须显式拒绝且不修改配置 */
+    header.mValue = 1.1;
+    listener.DealDelayOperation(delayHeader, outStr, header);
+    EXPECT_EQ(delayHeader.retCode, -1);
+    EXPECT_EQ(GlobalSetting::UBS_PROF_DUMP_INTERVAL_MIN, 2u);
+    /* 上限内非整数（截断成 5）同样拒绝 */
+    delayHeader.retCode = 0;
+    header.mValue = 4.5;
+    listener.DealDelayOperation(delayHeader, outStr, header);
+    EXPECT_EQ(delayHeader.retCode, -1);
+    EXPECT_EQ(GlobalSetting::UBS_PROF_DUMP_INTERVAL_MIN, 2u);
+    GlobalSetting::UBS_PROF_DUMP_INTERVAL_MIN = 1;
+}
+
 TEST_F(StatisticsListenerTest, DealDelayOperation_Path_NonEmptyUpdatesPath)
 {
     Statistics::Listener listener;
