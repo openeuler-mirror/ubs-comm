@@ -267,7 +267,7 @@ void ExportStatsSnapshot(const std::string &path, uint32_t pid, uint64_t perFile
     static const int SW = 8;   /* SocketFd */
     static const int CW = 19;  /* Creation Time */
     static const int RW = 17;  /* Remote Ip */
-    static const int EW = 47;  /* Eid (16 bytes × 2 hex + 15 colons) */
+    static const int EW = 39;  /* Eid (8 groups × 4 hex + 7 colons, 同 CLI ConvertEidToString) */
     static const int PW = 12;  /* Packets */
     static const int BW = 10;  /* Bytes */
     static const int EPW = 13; /* Error Packets */
@@ -311,18 +311,30 @@ void ExportStatsSnapshot(const std::string &path, uint32_t pid, uint64_t perFile
         FormatField(oss, fd, SW);      oss << " | ";
         FormatField(oss, timeBuf, CW);  oss << " | ";
         FormatField(oss, data.remoteIp, RW); oss << " | ";
-        /* Local Eid */
+        /* Local Eid: 两字节一组共 8 组 4 位 hex, 与 CLI ConvertEidToString 一致 */
         {
             int pos = 0;
-            for (int i = 0; i < UMQ_EID_SIZE; ++i) { pos += snprintf(eidBuf + pos, sizeof(eidBuf) - pos, "%02x", data.localEid[i]); if (i < UMQ_EID_SIZE - 1) eidBuf[pos++] = ':'; }
+            for (int i = 0; i + 1 < UMQ_EID_SIZE; i += 2) {
+                pos += snprintf(eidBuf + pos, sizeof(eidBuf) - pos, "%04x",
+                                (data.localEid[i] << 8) | data.localEid[i + 1]);
+                if (i + 2 < UMQ_EID_SIZE) {
+                    eidBuf[pos++] = ':';
+                }
+            }
             eidBuf[pos] = '\0';
             FormatField(oss, eidBuf, EW);
         }
         oss << " | ";
-        /* Remote Eid */
+        /* Remote Eid: 两字节一组共 8 组 4 位 hex, 与 CLI ConvertEidToString 一致 */
         {
             int pos = 0;
-            for (int i = 0; i < UMQ_EID_SIZE; ++i) { pos += snprintf(eidBuf + pos, sizeof(eidBuf) - pos, "%02x", data.remoteEid[i]); if (i < UMQ_EID_SIZE - 1) eidBuf[pos++] = ':'; }
+            for (int i = 0; i + 1 < UMQ_EID_SIZE; i += 2) {
+                pos += snprintf(eidBuf + pos, sizeof(eidBuf) - pos, "%04x",
+                                (data.remoteEid[i] << 8) | data.remoteEid[i + 1]);
+                if (i + 2 < UMQ_EID_SIZE) {
+                    eidBuf[pos++] = ':';
+                }
+            }
             eidBuf[pos] = '\0';
             FormatField(oss, eidBuf, EW);
         }
