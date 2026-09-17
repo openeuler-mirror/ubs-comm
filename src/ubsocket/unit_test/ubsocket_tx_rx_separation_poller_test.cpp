@@ -145,20 +145,20 @@ TEST_F(TxRxSeparationPollerTest, ActiveSetEmpty_NoActiveSockets_ReturnsTrue)
 
 // ==================== Timer adaptation in RunInThread ====================
 
-TEST_F(TxRxSeparationPollerTest, TimerStaysAt100ms_NoAdaptation)
+TEST_F(TxRxSeparationPollerTest, TimerStaysAt100us_NoAdaptation)
 {
     auto &poller = TxCqePoller::Instance();
     ASSERT_EQ(poller.Start(), 0);
 
     struct itimerspec curr;
-    // Separated mode: TX timer 100ms pure fallback, no adaptation
+    // Separated mode: TX timer 100us fixed period, no SLOW adaptation
     timerfd_gettime(poller.timer_fd_, &curr);
-    EXPECT_EQ(curr.it_interval.tv_nsec, 100'000'000LL); // 100ms
+    EXPECT_EQ(curr.it_interval.tv_nsec, 100'000LL); // 100us
 
     poller.active_count_.fetch_add(1, std::memory_order_relaxed);
     usleep(10'000);
     timerfd_gettime(poller.timer_fd_, &curr);
-    EXPECT_EQ(curr.it_interval.tv_nsec, 100'000'000LL); // unchanged
+    EXPECT_EQ(curr.it_interval.tv_nsec, 100'000LL); // unchanged
 
     poller.active_count_.fetch_sub(1, std::memory_order_relaxed);
     poller.Stop();
@@ -177,8 +177,8 @@ TEST_F(TxRxSeparationPollerTest, RemovedTxEvents_ClearedAfterTimerFire)
     poller.removed_tx_events_.push_back(fake_ev);
     EXPECT_EQ(poller.removed_tx_events_.size(), 1u);
 
-    // Wait for timer to fire (100ms) → RunInThread batch-frees removed_tx_events_
-    usleep(150'000);
+    // Wait for timer to fire (100us) → RunInThread batch-frees removed_tx_events_
+    usleep(10'000);
 
     // After timer fire, removed_tx_events_ should be cleared
     EXPECT_EQ(poller.removed_tx_events_.size(), 0u);

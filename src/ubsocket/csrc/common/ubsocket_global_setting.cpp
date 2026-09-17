@@ -47,6 +47,8 @@ uint32_t GlobalSetting::UBS_TX_POLLER_SPIN_ROUNDS = 64;
 uint32_t GlobalSetting::UBS_TX_POLLER_BACKOFF_MAX_US = 200;
 uint32_t GlobalSetting::UBS_TX_POLLER_FALLBACK_MS = 100;
 uint32_t GlobalSetting::UBS_TX_POLLER_FAST_PERIOD_US = 100;
+uint32_t GlobalSetting::UBS_TX_TIMER_INTERVAL_US = 100;       /* separated mode TX timer, us */
+uint32_t GlobalSetting::UBS_RX_SAFE_TIMER_INTERVAL_US = 100;  /* separated mode RX safe timer, us */
 bool GlobalSetting::UBS_TX_POLLER_SLOW_SWITCH_ENABLED = false;
 bool GlobalSetting::UBS_TMP_LOG_ENABLED = false;
 bool GlobalSetting::UBS_RNR_BACKPRESSURE_ENABLED = true;      /* rnr backpressure flow control, default on */
@@ -125,6 +127,8 @@ uint32_t GlobalSetting::UBS_TX_POLLER_MAX_IDLE_ROUNDS = 2;
 #define ENV_TX_POLLER_BACKOFF_MAX_US "UBSOCKET_TX_POLLER_BACKOFF_MAX_US"
 #define ENV_TX_POLLER_FALLBACK_MS "UBSOCKET_TX_POLLER_FALLBACK_MS"
 #define ENV_TX_POLLER_FAST_PERIOD_US "UBSOCKET_TX_POLLER_FAST_PERIOD_US"
+#define ENV_TX_TIMER_INTERVAL_US "UBSOCKET_TX_TIMER_INTERVAL_US"
+#define ENV_RX_SAFE_TIMER_INTERVAL_US "UBSOCKET_RX_SAFE_TIMER_INTERVAL_US"
 #define ENV_TX_STAT_ENABLE "UBSOCKET_TX_STAT_ENABLE"
 #define ENV_TX_POLLER_SLOW_SWITCH_ENABLED "UBSOCKET_TX_POLLER_SLOW_SWITCH_ENABLED"
 #define ENV_TMP_LOG_ENABLED "UBSOCKET_TMP_LOG_ENABLED"
@@ -165,6 +169,8 @@ void GlobalSetting::AddRules() noexcept
         {ENV_TX_POLLER_BACKOFF_MAX_US, false, 1, 10000},
         {ENV_TX_POLLER_FALLBACK_MS, false, 1, 1000},
         {ENV_TX_POLLER_FAST_PERIOD_US, false, 1, 100000},
+        {ENV_TX_TIMER_INTERVAL_US, false, 1, 100000},
+        {ENV_RX_SAFE_TIMER_INTERVAL_US, false, 1, 100000},
         {ENV_TX_STAT_INTERVAL_MS, false, UBSOCKET_TX_STAT_INTERVAL_MS_MIN, UBSOCKET_TX_STAT_INTERVAL_MS_MAX},
         {ENV_TX_STAT_MAX_MB, false, UBSOCKET_TX_STAT_MAX_MB_MIN, UBSOCKET_TX_STAT_MAX_MB_MAX},
         {ENV_TX_STAT_HEARTBEAT_SEC, false, 0, UBSOCKET_TX_STAT_HEARTBEAT_SEC_MAX},
@@ -453,6 +459,12 @@ Result GlobalSetting::LoadEnv() noexcept
     }
     if (GetEnvAndValidate(ENV_TX_POLLER_FAST_PERIOD_US, envValue)) {
         UBS_TX_POLLER_FAST_PERIOD_US = static_cast<uint32_t>(envValue);
+    }
+    if (GetEnvAndValidate(ENV_TX_TIMER_INTERVAL_US, envValue)) {
+        UBS_TX_TIMER_INTERVAL_US = static_cast<uint32_t>(envValue);
+    }
+    if (GetEnvAndValidate(ENV_RX_SAFE_TIMER_INTERVAL_US, envValue)) {
+        UBS_RX_SAFE_TIMER_INTERVAL_US = static_cast<uint32_t>(envValue);
     }
     if (GetEnvAndValidate(ENV_TX_POLLER_SLOW_SWITCH_ENABLED, strEnvValue)) {
  	    UBS_TX_POLLER_SLOW_SWITCH_ENABLED = Func::BoolFromStr(strEnvValue);

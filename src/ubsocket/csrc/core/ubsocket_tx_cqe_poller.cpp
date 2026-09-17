@@ -255,7 +255,7 @@ int TxCqePoller::StartSeparated()
         own_epoll_fd_ = -1;
     });
 
-    // 2. Create timer_fd (initial 100ms SLOW; RunInThread adapts 1ms/100ms)
+    // 2. Create timer_fd (100us — separated mode fixed period, no SLOW switch)
     timer_fd_ = timerfd_create(CLOCK_MONOTONIC, TFD_NONBLOCK | TFD_CLOEXEC);
     if (timer_fd_ < 0) {
         UBS_VLOG_ERR("StartSeparated timerfd_create failed: %d.\n", errno);
@@ -265,12 +265,15 @@ int TxCqePoller::StartSeparated()
         LibcApi::close(timer_fd_);
         timer_fd_ = -1;
     });
-    // TX timer: 100ms pure fallback (TX_WAKE eventfd + interrupts are primary)
+    // TX timer: configurable interval (default 100us) — burst CQE兜底收割。
+    // TX poller 独占 tx_pool_touch_mutex_（RX runner 不调 TxSweepOnce），
+    // try_lock 永远成功。100us 频率 (10K/s) × ~1us/sweep = ~1% CPU 空闲开销。
+    const uint64_t tx_interval_ns = static_cast<uint64_t>(GlobalSetting::UBS_TX_TIMER_INTERVAL_US) * 1000ULL;
     struct itimerspec interval;
     interval.it_value.tv_sec = 0;
-    interval.it_value.tv_nsec = 100'000'000; // 100ms
+    interval.it_value.tv_nsec = static_cast<long>(tx_interval_ns);
     interval.it_interval.tv_sec = 0;
-    interval.it_interval.tv_nsec = 100'000'000;
+    interval.it_interval.tv_nsec = static_cast<long>(tx_interval_ns);
     if (timerfd_settime(timer_fd_, 0, &interval, nullptr) < 0) {
         UBS_VLOG_ERR("StartSeparated timerfd_settime failed: %d.\n", errno);
         return -1;
@@ -371,11 +374,14 @@ int TxCqePoller::StartSeparated()
         LibcApi::close(rx_safe_timer_fd_);
         rx_safe_timer_fd_ = -1;
     });
+    // RX safe timer: configurable interval (default 100us) — safety-net
+    // TxSweepOnce + RX CQE rearm in RX runner.
+    const uint64_t rx_interval_ns = static_cast<uint64_t>(GlobalSetting::UBS_RX_SAFE_TIMER_INTERVAL_US) * 1000ULL;
     struct itimerspec rx_interval;
     rx_interval.it_value.tv_sec = 0;
-    rx_interval.it_value.tv_nsec = 100'000; // 100us
+    rx_interval.it_value.tv_nsec = static_cast<long>(rx_interval_ns);
     rx_interval.it_interval.tv_sec = 0;
-    rx_interval.it_interval.tv_nsec = 100'000;
+    rx_interval.it_interval.tv_nsec = static_cast<long>(rx_interval_ns);
     if (timerfd_settime(rx_safe_timer_fd_, 0, &rx_interval, nullptr) < 0) {
         UBS_VLOG_ERR("StartSeparated timerfd_settime(rx_safe) failed: %d.\n", errno);
         return -1;
@@ -430,16 +436,15 @@ void TxCqePoller::RunInThread() noexcept
             if (tx_evt->type == RUNNER_EVENT_TYPE_TP_TX_TIMER) {
                 uint64_t expirations;
                 (void)read(tx_evt->timer_fd, &expirations, sizeof(expirations));
-                TxSweepOnce(true, false);
+                TxSweepOnce(true, true);
             } else if (tx_evt->type == RUNNER_EVENT_TYPE_TX_WAKE) {
-                // NotifyPosted from user thread: SweepAllSockets for us-level
-                // response (bypasses MarkActive push/pop timing window).
-                // tx_queue_avail_num_ IS decremented in TrySenderPost, so
-                // SocketNeedsSweep works — but DrainPending may not have
-                // popped the just-pushed socket yet. Full scan avoids this.
+                // NotifyPosted from user thread: TxSweepOnce for us-level
+                // response. Uses umq_poll(TX) (O(CQE count)) instead of
+                // SweepAllSockets (O(N=512 sockets)) to avoid READ CQE
+                // stalls under high concurrency.
                 uint64_t val = 0;
                 (void)read(tx_evt->timer_fd, &val, sizeof(val));
-                SweepAllSockets();
+                TxSweepOnce(true, true);
             } else if (tx_evt->type == RUNNER_EVENT_TYPE_TP_TX) {
                 // Per-jetty TX interrupt: ack + poll CQEs + rearm
                 ProcessTxInterrupt(tx_evt->umq_handle, tx_evt->tp_idx);
@@ -544,57 +549,6 @@ bool TxCqePoller::IsTxInterruptFdRegistered(int fd) const noexcept
     return false;
 }
 
-void TxCqePoller::SweepAllSockets() noexcept
-{
-    if (stopped_.load(std::memory_order_acquire)) {
-        return;
-    }
-    std::vector<SocketPtr> snapshot;
-    {
-        Locker sLock(mutex_);
-        snapshot = sockets_;
-    }
-    if (snapshot.empty()) {
-        return;
-    }
-
-    /* tx_pool_touch_mutex_ serializes with the reaper (umq_destroy).
-     * try_lock: if the reaper holds it, skip this sweep — the 1ms timer
-     * or the next TX_WAKE will retry. */
-    std::unique_lock<std::mutex> pool_lk(tx_pool_touch_mutex_, std::try_to_lock);
-    if (!pool_lk.owns_lock()) {
-        return;
-    }
-
-    for (auto &sock : snapshot) {
-        if (stopped_.load(std::memory_order_relaxed)) {
-            break;
-        }
-        if (sock == nullptr) {
-            continue;
-        }
-        if (sock->tx_poller_slot_.load(std::memory_order_acquire) < 0) {
-            continue; /* deregistered */
-        }
-        auto sockBase = RefDynamicCast<SocketBase>(sock);
-        if (sockBase == nullptr) {
-            continue;
-        }
-        DataTxOps *txOps = sockBase->GetTxOps();
-        if (txOps == nullptr) {
-            continue;
-        }
-        /* ForceDrainTx every registered socket. Bypasses the MarkActive
-         * push / DrainPending pop timing window — NotifyPosted may wake
-         * the TX poller before DrainPending has popped the just-pushed
-         * socket. umq_poll returns 0 immediately when no CQE is pending. */
-        txOps->ForceDrainTx(sock.Get());
-        /* bigdata pending reads / expired deadlines */
-        UbsBigdata::RetryPendingReadsForSocket(sock);
-        UbsBigdata::SweepExpiredForSocket(sock);
-    }
-}
-
 void TxCqePoller::ProcessTxInterrupt(uint64_t main_umq, uint32_t tp_idx) noexcept
 {
     // K3: invalid handle check — deferred-release marker from H3
@@ -626,9 +580,12 @@ void TxCqePoller::ProcessTxInterrupt(uint64_t main_umq, uint32_t tp_idx) noexcep
         }
     } // lock released
 
-    // Step 2: reap TX CQEs. SweepAllSockets bypasses the MarkActive push/pop
-    // timing window — DrainPending may not have popped the just-pushed socket.
-    SweepAllSockets();
+    // Step 2: reap TX CQEs via umq_poll (O(CQE count)), not SweepAllSockets
+    // (O(N=512 sockets)). SweepAllSockets copies all SocketPtrs and calls
+    // ForceDrainTx per socket — too slow under high concurrency, causing
+    // READ CQE stalls and OOO meltdown. TxSweepOnce does umq_poll(TX) +
+    // HandleTxCompletion, same path as RX runner spin.
+    TxSweepOnce(true, true);
 
     // Step 3: rearm (non-solicited: all TX CQEs trigger, not just SOLICITED-flagged)
     umq_interrupt_option_t tx_option = {
@@ -944,18 +901,15 @@ void TxCqePoller::NotifyPosted() noexcept
     if (stopped_.load(std::memory_order_acquire)) {
         return;
     }
-    /* Separated mode: skip eventfd write when no bigdata in-flight. Pure
-     * small-data (SEND_IMM) doesn't need TX poller wake — the RX runner's
-     * RunUnifiedActiveLoop handles SEND completions inline. This eliminates
-     * TX poller wakeup overhead for small-data workloads.
-     * Unified mode: always write eventfd — the independent TX poller thread
-     * is always blocked on epoll_wait (no ACTIVE spin phase). The sleeping_
-     * check is for unified mode's DEEP_IDLE protocol only. */
-    if (GlobalSetting::UBS_TX_RX_SEPARATED && !HasBigdataInflight()) {
-        return;
-    }
+    /* Unified mode: only write eventfd when poller is sleeping (DEEP_IDLE).
+     * Separated mode: no-op — TX CQE reaping is driven by per-jetty TX
+     * interrupts (us-level) + 100us timer (fallback). TX_WAKE eventfd is
+     * redundant and saves ~1M syscalls/s under 512-connection load. */
     if (!GlobalSetting::UBS_TX_RX_SEPARATED && !sleeping_.load(std::memory_order_acquire)) {
         return;
+    }
+    if (GlobalSetting::UBS_TX_RX_SEPARATED) {
+        return; /* no-op: TX interrupts + 100us timer cover all cases */
     }
     if (wake_fd_ < 0) {
         return;
