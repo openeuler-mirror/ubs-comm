@@ -492,6 +492,13 @@ int CLIClient::ProcessDelayQuery(int sockfd, CLIMessage &response, CLIArgsParser
             CLI_LOG("set_path requires -v <path> argument\n");
             return -1;
         }
+        /* 前置校验：与 probe dumppath 及环境变量 UBSOCKET_PROF_DUMP_FILE_PATH 规则对齐(最长512)，
+         * 非法输入在客户端拦截回显,不发请求、不产生服务端日志 */
+        if (args.valueStr.size() > UBSOCKET_TRACE_FILE_PATH_LEN_MAX) {
+            CLI_LOG("Invalid path length %zu, max is %u\n", args.valueStr.size(),
+                    UBSOCKET_TRACE_FILE_PATH_LEN_MAX);
+            return -1;
+        }
         payloadStr = args.valueStr;
     } else if (header.mType == CLITypeParam::PROF_OP_MODE) {
         if (args.valueStr.empty()) {
