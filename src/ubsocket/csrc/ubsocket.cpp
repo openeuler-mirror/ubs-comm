@@ -321,12 +321,65 @@ UBS_API const char *ubsocket_version()
 
 void UmqLogger(int level, char *log_msg)
 {
+    if (log_msg == nullptr) {
+     return;
+    }
+
+    // 日志级别转换
     auto new_level = umq_log_level::UMQ_LOG_LEVEL_DEBUG - level;
-    if (new_level <= LogLevel::LEVEL_ERR) {
-        UBS_LOG_STREAM_RAW(new_level, log_msg);
-    } else {
+    int target_level = (new_level <= LogLevel::LEVEL_ERR) ? new_level : LogLevel::LEVEL_ERR;
+
+    // {"EMERG", "ALERT", "CRIT"}级别需要拼接额外前缀 tag
+    const char *extra_prefix = nullptr;
+    if (new_level > LogLevel::LEVEL_ERR) {
         static const char *OTHER_LEVEL[] = {"EMERG", "ALERT", "CRIT"};
-        UBS_LOG_STREAM_RAW(LogLevel::LEVEL_ERR, OTHER_LEVEL[level % (sizeof(OTHER_LEVEL))] << ", " << log_msg);
+        extra_prefix = OTHER_LEVEL[level % (sizeof(OTHER_LEVEL) / sizeof(OTHER_LEVEL[0]))];
+    }
+
+    // 解析 [组件名][文件名:函数名:行号] 中的元数据
+    const char *first_close = strchr(log_msg, ']');
+    if (first_close && *(first_close + 1) == '[') {
+        const char *second_start = first_close + 2; // 指向 "文件名:函数名:行号..."
+        const char *second_close = strchr(second_start, ']');
+
+        if (second_close) {
+            const char *first_colon = strchr(second_start, ':');
+
+            // 从 second_close 往前找最后一个冒号（防止函数名中有 :: ）
+            const char *last_colon = nullptr;
+            for (const char *p = second_close - 1; p > second_start; --p) {
+                if (*p == ':') {
+                    last_colon = p;
+                    break;
+                }
+            }
+
+            if (first_colon && last_colon && first_colon < last_colon && first_colon < second_close) {
+                std::string file(second_start, first_colon - second_start);
+                std::string function(first_colon + 1, last_colon - (first_colon + 1));
+                int line = std::atoi(last_colon + 1); // 碰到 ']' 自动停止
+
+                // 重新拼接正文：[组件名] + [线程id...日志正文]
+                // first_close - log_msg + 1 正好是包含第一个 ']' 的前缀长度
+                std::string payload;
+                if (extra_prefix) {
+                    payload = std::string(extra_prefix) + ", ";
+                }
+                payload.append(log_msg, first_close - log_msg + 1); // 加上 "[组件名]"
+                payload.append(second_close + 1);                    // 加上跳过 "[文件名:函数名:行号]" 后的剩余内容
+
+                UBS_LOG_STREAM_EXT_RAW(target_level, file.c_str(), function.c_str(), line, payload);
+                return;
+            }
+        }
+    }
+
+    // 格式不匹配时的直接打印原有信息
+    if (extra_prefix) {
+        std::string payload = std::string(extra_prefix) + ", " + log_msg;
+        UBS_LOG_STREAM_RAW(target_level, payload.c_str());
+    } else {
+        UBS_LOG_STREAM_RAW(target_level, log_msg);
     }
 }
 
@@ -346,9 +399,9 @@ UBS_API int ubsocket_set_logger(void (*func)(int level, const char *msg, const c
 {
     Logger::Instance().SetExternalLogFunction(func);
     umq_log_config_t log_cfg = {
-        .log_flag = UMQ_LOG_FLAG_LEVEL | UMQ_LOG_FLAG_EXT_FUNC,
-        .func = nullptr,
-        .ext_func = UmqExtLogger,
+        .log_flag = UMQ_LOG_FLAG_LEVEL | UMQ_LOG_FLAG_FUNC,
+        .func = UmqLogger,
+        .ext_func = nullptr,
         .level = static_cast<umq_log_level_t>(umq_log_level::UMQ_LOG_LEVEL_DEBUG - Logger::Instance().GetLogLevel())};
     return umq_log_config_set(&log_cfg);
 }
