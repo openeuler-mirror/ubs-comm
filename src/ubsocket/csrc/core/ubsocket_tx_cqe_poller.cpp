@@ -265,14 +265,15 @@ int TxCqePoller::StartSeparated()
         LibcApi::close(timer_fd_);
         timer_fd_ = -1;
     });
-    // TX timer: 100us fallback — burst CQE兜底收割。TX poller 独占
-    // tx_pool_touch_mutex_（RX runner 不调 TxSweepOnce），try_lock 永远成功。
-    // 100us 频率 (10K/s) × ~1us/sweep = ~1% CPU 空闲开销。
+    // TX timer: configurable interval (default 100us) — burst CQE兜底收割。
+    // TX poller 独占 tx_pool_touch_mutex_（RX runner 不调 TxSweepOnce），
+    // try_lock 永远成功。100us 频率 (10K/s) × ~1us/sweep = ~1% CPU 空闲开销。
+    const uint64_t tx_interval_ns = static_cast<uint64_t>(GlobalSetting::UBS_TX_TIMER_INTERVAL_US) * 1000ULL;
     struct itimerspec interval;
     interval.it_value.tv_sec = 0;
-    interval.it_value.tv_nsec = 100'000; // 100us
+    interval.it_value.tv_nsec = static_cast<long>(tx_interval_ns);
     interval.it_interval.tv_sec = 0;
-    interval.it_interval.tv_nsec = 100'000;
+    interval.it_interval.tv_nsec = static_cast<long>(tx_interval_ns);
     if (timerfd_settime(timer_fd_, 0, &interval, nullptr) < 0) {
         UBS_VLOG_ERR("StartSeparated timerfd_settime failed: %d.\n", errno);
         return -1;
@@ -373,11 +374,14 @@ int TxCqePoller::StartSeparated()
         LibcApi::close(rx_safe_timer_fd_);
         rx_safe_timer_fd_ = -1;
     });
+    // RX safe timer: configurable interval (default 100us) — safety-net
+    // TxSweepOnce + RX CQE rearm in RX runner.
+    const uint64_t rx_interval_ns = static_cast<uint64_t>(GlobalSetting::UBS_RX_SAFE_TIMER_INTERVAL_US) * 1000ULL;
     struct itimerspec rx_interval;
     rx_interval.it_value.tv_sec = 0;
-    rx_interval.it_value.tv_nsec = 100'000; // 100us
+    rx_interval.it_value.tv_nsec = static_cast<long>(rx_interval_ns);
     rx_interval.it_interval.tv_sec = 0;
-    rx_interval.it_interval.tv_nsec = 100'000;
+    rx_interval.it_interval.tv_nsec = static_cast<long>(rx_interval_ns);
     if (timerfd_settime(rx_safe_timer_fd_, 0, &rx_interval, nullptr) < 0) {
         UBS_VLOG_ERR("StartSeparated timerfd_settime(rx_safe) failed: %d.\n", errno);
         return -1;
