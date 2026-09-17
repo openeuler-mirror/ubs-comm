@@ -8,6 +8,7 @@
 */
 
 #include "cli_client.h"
+#include <cstdlib>
 #include <cstring>
 #include <vector>
 
@@ -499,18 +500,20 @@ int CLIClient::ProcessDelayQuery(int sockfd, CLIMessage &response, CLIArgsParser
         }
         payloadStr = args.valueStr;
     } else if (header.mType == CLITypeParam::PROF_OP_INTERVAL) {
-        /* -v 现接受字符串参数，interval 需数字及范围校验（解析阶段不再提前失败） */
-        try {
-            double intervalVal = std::stod(args.valueStr);
-            if (intervalVal < 1 || intervalVal > 5) {
-                CLI_LOG("Invalid interval value: %s, must be 1~5 minutes\n", args.valueStr.c_str());
-                return -1;
-            }
-            header.mValue = intervalVal;
-        } catch (...) {
-            CLI_LOG("Invalid interval value: %s, must be a number (1~5)\n", args.valueStr.c_str());
+        /* interval 为整数分钟(1~5)：std::stod 会放过 "1.1"（范围校验通过，
+         * 服务端截断成 1 静默降级）与 "2min"（仅解析数字前缀），
+         * 改用 strtol+endptr 严格拒绝非整型输入，与 -i/-r 校验方式一致 */
+        errno = 0;
+        char *end = nullptr;
+        const char *valStr = args.valueStr.c_str();
+        long intervalVal = strtol(valStr, &end, 10);
+        if (valStr[0] == '\0' || end == nullptr || *end != '\0' || errno == ERANGE ||
+            intervalVal < 1 || intervalVal > 5) {
+            CLI_LOG("Invalid interval value: %s, must be an integer in 1~5 minutes\n",
+                    args.valueStr.c_str());
             return -1;
         }
+        header.mValue = static_cast<double>(intervalVal);
     }
     if (!payloadStr.empty()) {
         header.mDataSize = static_cast<uint32_t>(payloadStr.size());
