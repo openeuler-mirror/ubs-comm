@@ -52,8 +52,8 @@ Result UmqBackend::Init() noexcept
     /* step2: init umq init config */
     umq_init_cfg_t umq_config;
     bzero(&umq_config, sizeof(umq_config));
-    umq_config.feature = UMQ_FEATURE_API_PRO | UMQ_FEATURE_ENABLE_REMOTE_MEM_ACCESS |
-                         (UmqSetting::UMQ_FLOW_CONTROL_ENABLE ? UMQ_FEATURE_ENABLE_FLOW_CONTROL : 0);
+    umq_config.feature = UMQ_FEATURE_API_PRO | UMQ_FEATURE_ENABLE_REMOTE_MEM_ACCESS | UMQ_FEATURE_ENABLE_USER_TSEG |
+                        (UmqSetting::UMQ_FLOW_CONTROL_ENABLE ? UMQ_FEATURE_ENABLE_FLOW_CONTROL : 0);
     umq_config.buf_mode = UMQ_BUF_SPLIT;
     umq_config.trans_info_num = 1;
     umq_config.headroom_size = sizeof(Block); /* reserve headroom for brpc IOBuf::Block placement-new */
