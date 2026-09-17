@@ -448,12 +448,12 @@ void TerminalDisplay::DisplayQbufPoolInfo(uint8_t *data, uint32_t dataLen)
     Refresh();
     PrintHeader(header);
 
-    char qbufPoolStatStr[STAT_STR_BUF_SIZE] = {};
+    std::vector<char> qbufPoolStatStr(QBUF_POOL_STAT_STR_BUF_SIZE);
     CLIQbufPoolData *sockData = reinterpret_cast<CLIQbufPoolData *>(data + sizeof(CLIDataHeader));
-    if (umq_qbuf_pool_stats_to_str(&(sockData->umqQbufPoolStat), qbufPoolStatStr, sizeof(qbufPoolStatStr)) < 0) {
+    if (umq_qbuf_pool_stats_to_str(&(sockData->umqQbufPoolStat), qbufPoolStatStr.data(), qbufPoolStatStr.size()) < 0) {
         CLI_LOG("Failed to generate qbuf pool info string\n");
     }
-    printf("%s", qbufPoolStatStr);
+    printf("%s", qbufPoolStatStr.data());
     NewLine();
     printf("%sPress Ctrl+C to exit%s\n", colorBold, colorReset);
 }
@@ -744,12 +744,12 @@ void TerminalDisplay::DisplayQbufPoolStatsInfo(uint8_t *data, uint32_t dataLen)
     }
 
     /* 与 30s 周期落盘 ubsocket_qbuf.txt 相同的格式化输出 */
-    char poolStatStr[QBUF_POOL_STAT_STR_BUF_SIZE] = {};
-    if (umq_qbuf_pool_stats_to_str(&(statsData->umqQbufPoolStat), poolStatStr, sizeof(poolStatStr)) <= 0) {
+    std::vector<char> poolStatStr(QBUF_POOL_STAT_STR_BUF_SIZE);
+    if (umq_qbuf_pool_stats_to_str(&(statsData->umqQbufPoolStat), poolStatStr.data(), poolStatStr.size()) <= 0) {
         CLI_LOG("Failed to generate qbuf pool stats string\n");
         return;
     }
-    printf("%s", poolStatStr);
+    printf("%s", poolStatStr.data());
     NewLine();
 }
 } // namespace Statistics
