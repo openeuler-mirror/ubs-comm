@@ -2288,8 +2288,8 @@ void HandleLargeSegment(SenderPostCtx &ctx, const ubs_segment_t &s, uint16_t idx
         if (!AllocNewOffer(ctx)) {
             ctx.had_error = true;
             PROF_END(UBS_NATIVE_HANDLE_LARGE_SEGMENT, false);
-            UBS_VLOG_ERR("HandleLargeSegment AllocNewOffer failed, fd: %d, umqh: %llu, ubs_segment_t: %u, len: %llu\n",
-                         ctx.fd, ctx.umqh, s, s.len);
+            UBS_VLOG_WARN("HandleLargeSegment AllocNewOffer no qbuf, fd: %d, umqh: %llu, ubs_segment_t: %u, len: %llu\n",
+                          ctx.fd, ctx.umqh, s, s.len);
             return;
         }
     }
@@ -2307,8 +2307,8 @@ void HandleLargeSegment(SenderPostCtx &ctx, const ubs_segment_t &s, uint16_t idx
         if (!AllocNewOffer(ctx)) {
             ctx.had_error = true;
             PROF_END(UBS_NATIVE_HANDLE_LARGE_SEGMENT, false);
-            UBS_VLOG_ERR("HandleLargeSegment AllocNewOffer failed, fd: %d, umqh: %llu, ubs_segment_t: %u, len: %llu\n",
-                         ctx.fd, ctx.umqh, s, s.len);
+            UBS_VLOG_WARN("HandleLargeSegment AllocNewOffer no qbuf, fd: %d, umqh: %llu, ubs_segment_t: %u, len: %llu\n",
+                          ctx.fd, ctx.umqh, s, s.len);
             return;
         }
     }
