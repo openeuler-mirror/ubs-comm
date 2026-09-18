@@ -1375,13 +1375,13 @@ private:
  * Called by PrintStatsMgr::ProcessStats each cycle. Format: timestamp header + three
  * statistics sections (same as CLI output, plain text, no ANSI codes).
  * File rotation: same strategy as KPI JSON (overwrite-style, 2 files max). */
-void ExportStatsSnapshot(const std::string &path, uint32_t pid, uint64_t perFileThresholdMB);
+void ExportStatsSnapshot(const std::string &path, uint64_t perFileThresholdMB);
 
 /* Export QbufPoolStats (UMQ normal + tiny pool, global pool-level) snapshot to
  * ubsocket_qbuf.txt. Called by PrintStatsMgr::ExportQbufPoolStatsTick every 30s.
  * Skips the round (debug log only) when the UMQ normal pool is not initialized yet.
  * File rotation: same strategy as KPI JSON (overwrite-style, 2 files max). */
-void ExportQbufPoolStats(const std::string &path, uint32_t pid, uint64_t perFileThresholdMB);
+void ExportQbufPoolStats(const std::string &path, uint64_t perFileThresholdMB);
 
 }; // namespace Statistics
 

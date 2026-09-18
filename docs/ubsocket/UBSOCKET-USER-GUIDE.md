@@ -390,7 +390,7 @@ UBSocket提供了两种日志输出方式。
 </td>
 <td class="cellrowborder" valign="top" width="25.72742725727427%" headers="mcps1.2.6.1.4 "><p id="p2482210182011"><a name="p2482210182011"></a><a name="p2482210182011"></a>控制UB Socket输出流量指标文件的大小</p>
 </td>
-<td class="cellrowborder" valign="top" width="29.187081291870815%" headers="mcps1.2.6.1.5 "><p id="p24820106206"><a name="p24820106206"></a><a name="p24820106206"></a>默认上限40MB，由 UBSOCKET_MONITOR_FILE_SIZE 配置（范围 [10,600]MB）；落盘最多 2 个文件（1活动+1槽位），单文件轮转大小 = 上限/2，活动文件超过单文件大小后整文件轮转进唯一槽位、循环覆写最旧文件，转储文件格式为 ubsocket_kpi_<pid>.1.json，磁盘占用有上限</p>
+<td class="cellrowborder" valign="top" width="29.187081291870815%" headers="mcps1.2.6.1.5 "><p id="p24820106206"><a name="p24820106206"></a><a name="p24820106206"></a>默认上限40MB，由 UBSOCKET_MONITOR_FILE_SIZE 配置（范围 [10,600]MB）；落盘最多 2 个文件（1活动+1槽位），单文件轮转大小 = 上限/2，活动文件超过单文件大小后整文件轮转进唯一槽位、循环覆写最旧文件，转储文件格式为 ubsocket_kpi.1.json，磁盘占用有上限</p>
 </td>
 </tr>
 </tbody>

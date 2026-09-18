@@ -145,28 +145,28 @@ std::string FormatBytes(uint64_t bytes)
     return std::string(buf);
 }
 
-void ArchiveStatsTxt(const std::string &path, uint32_t pid, const char *filename, uint64_t thresholdBytes)
+void ArchiveStatsTxt(const std::string &path, const char *filename, uint64_t thresholdBytes)
 {
     struct stat st;
     if (stat(filename, &st) != 0 || st.st_size <= static_cast<off_t>(thresholdBytes)) {
         return;
     }
     char archiveFilename[512] = {0};
-    snprintf(archiveFilename, sizeof(archiveFilename), "%s/ubsocket_stats_%u.1.txt", path.c_str(), pid);
+    snprintf(archiveFilename, sizeof(archiveFilename), "%s/ubsocket_stats.1.txt", path.c_str());
     if (rename(filename, archiveFilename) != 0) {
         return;
     }
     chmod(archiveFilename, 0440);
 }
 
-void ArchiveQbufTxt(const std::string &path, uint32_t pid, const char *filename, uint64_t thresholdBytes)
+void ArchiveQbufTxt(const std::string &path, const char *filename, uint64_t thresholdBytes)
 {
     struct stat st;
     if (stat(filename, &st) != 0 || st.st_size <= static_cast<off_t>(thresholdBytes)) {
         return;
     }
     char archiveFilename[512] = {0};
-    snprintf(archiveFilename, sizeof(archiveFilename), "%s/ubsocket_qbuf_%u.1.txt", path.c_str(), pid);
+    snprintf(archiveFilename, sizeof(archiveFilename), "%s/ubsocket_qbuf.1.txt", path.c_str());
     if (rename(filename, archiveFilename) != 0) {
         return;
     }
@@ -197,7 +197,7 @@ void FormatField(std::ostringstream &oss, int val, int width)
 
 namespace Statistics {
 
-void ExportStatsSnapshot(const std::string &path, uint32_t pid, uint64_t perFileThresholdMB)
+void ExportStatsSnapshot(const std::string &path, uint64_t perFileThresholdMB)
 {
     if (path.empty()) {
         return;
@@ -418,10 +418,10 @@ void ExportStatsSnapshot(const std::string &path, uint32_t pid, uint64_t perFile
     fprintf(fp, "%s", oss.str().c_str());
     fclose(fp);
 
-    ArchiveStatsTxt(path, pid, filename, perFileThresholdMB * 1024ULL * 1024ULL);
+    ArchiveStatsTxt(path, filename, perFileThresholdMB * 1024ULL * 1024ULL);
 }
 
-void ExportQbufPoolStats(const std::string &path, uint32_t pid, uint64_t perFileThresholdMB)
+void ExportQbufPoolStats(const std::string &path, uint64_t perFileThresholdMB)
 {
     if (path.empty()) {
         return;
@@ -453,7 +453,7 @@ void ExportQbufPoolStats(const std::string &path, uint32_t pid, uint64_t perFile
     fprintf(fp, "==================== %s ====================\n%s\n", FormatTimestamp().c_str(), poolBuf);
     fclose(fp);
 
-    ArchiveQbufTxt(path, pid, filename, perFileThresholdMB * 1024ULL * 1024ULL);
+    ArchiveQbufTxt(path, filename, perFileThresholdMB * 1024ULL * 1024ULL);
 }
 
 } // namespace Statistics
