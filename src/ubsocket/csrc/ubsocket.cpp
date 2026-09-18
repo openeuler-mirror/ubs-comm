@@ -23,8 +23,8 @@
 #include "profiling/probe/probe_manager.h"
 #include "profiling/statistics/statistics.h"
 #include "profiling/statistics/ubsocket_print_stats_mgr.h"
-#include "profiling/trace/ubsocket_trace.h"
 #include "profiling/trace/ubs_pkt_trace.h"
+#include "profiling/trace/ubsocket_trace.h"
 #include "ubsocket_struct_helper.h"
 #include "under_api/dl_api.h"
 #include "under_api/dl_libc_api.h"
@@ -322,7 +322,7 @@ UBS_API const char *ubsocket_version()
 void UmqLogger(int level, char *log_msg)
 {
     if (log_msg == nullptr) {
-     return;
+        return;
     }
 
     // 日志级别转换
@@ -338,44 +338,50 @@ void UmqLogger(int level, char *log_msg)
 
     // 解析 [组件名][文件名:函数名:行号] 中的元数据
     const char *first_close = strchr(log_msg, ']');
-    if (first_close && *(first_close + 1) == '[') {
-        const char *second_start = first_close + 2; // 指向 "文件名:函数名:行号..."
-        const char *second_close = strchr(second_start, ']');
+    const char *second_start = (first_close != nullptr && *(first_close + 1) == '[') ? first_close + 2 : nullptr;
+    const char *second_close = second_start != nullptr ? strchr(second_start, ']') : nullptr;
+    const char *first_colon = second_close != nullptr ? strchr(second_start, ':') : nullptr;
 
-        if (second_close) {
-            const char *first_colon = strchr(second_start, ':');
-
-            // 从 second_close 往前找最后一个冒号（防止函数名中有 :: ）
-            const char *last_colon = nullptr;
-            for (const char *p = second_close - 1; p > second_start; --p) {
-                if (*p == ':') {
-                    last_colon = p;
-                    break;
-                }
-            }
-
-            if (first_colon && last_colon && first_colon < last_colon && first_colon < second_close) {
-                std::string file(second_start, first_colon - second_start);
-                std::string function(first_colon + 1, last_colon - (first_colon + 1));
-                int line = std::atoi(last_colon + 1); // 碰到 ']' 自动停止
-
-                // 重新拼接正文：[组件名] + [线程id...日志正文]
-                // first_close - log_msg + 1 正好是包含第一个 ']' 的前缀长度
-                std::string payload;
-                if (extra_prefix) {
-                    payload = std::string(extra_prefix) + ", ";
-                }
-                payload.append(log_msg, first_close - log_msg + 1); // 加上 "[组件名]"
-                payload.append(second_close + 1);                    // 加上跳过 "[文件名:函数名:行号]" 后的剩余内容
-
-                UBS_LOG_STREAM_EXT_RAW(target_level, file.c_str(), function.c_str(), line, payload);
-                return;
+    // 从 second_close 往前找最后一个冒号（防止函数名中有 :: ）
+    const char *last_colon = nullptr;
+    if (second_close != nullptr) {
+        for (const char *p = second_close - 1; p > second_start; --p) {
+            if (*p == ':') {
+                last_colon = p;
+                break;
             }
         }
     }
 
+    if (first_colon != nullptr && second_close != nullptr && last_colon != nullptr && first_colon <= last_colon &&
+        first_colon < second_close) {
+        // 元数据完整，剥离 [文件名:函数名:行号]（降级格式 [函数名:行号] 时文件名缺失），
+        // 还原结构化 file/function/line
+        std::string file;
+        std::string function;
+        if (first_colon < last_colon) {
+            file.assign(second_start, first_colon - second_start);
+            function.assign(first_colon + 1, last_colon - (first_colon + 1));
+        } else {
+            // 降级格式：[函数名:行号]，填充默认文件名标识
+            file = "unknown";
+            function.assign(second_start, first_colon - second_start);
+        }
+        int line = std::atoi(last_colon + 1); // 碰到 ']' 自动停止
+
+        // 重新拼接正文：[组件名] + [线程id...日志正文]
+        std::string payload;
+        if (extra_prefix != nullptr) {
+            payload = std::string(extra_prefix) + ", ";
+        }
+        payload.append(log_msg, first_close - log_msg + 1); // 加上 "[组件名]"
+        payload.append(second_close + 1);                   // 加上跳过 "[文件名:函数名:行号]" 后的剩余内容
+        UBS_LOG_STREAM_EXT_RAW(target_level, file.c_str(), function.c_str(), line, payload);
+        return;
+    }
+
     // 格式不匹配时的直接打印原有信息
-    if (extra_prefix) {
+    if (extra_prefix != nullptr) {
         std::string payload = std::string(extra_prefix) + ", " + log_msg;
         UBS_LOG_STREAM_RAW(target_level, payload.c_str());
     } else {

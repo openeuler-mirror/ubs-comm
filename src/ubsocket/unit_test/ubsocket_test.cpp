@@ -16,14 +16,14 @@
 #include "common/ubsocket_profiling.h"
 #include "common/ubsocket_thread_pool.h"
 #include "common/ubsocket_version.h"
-#include "iobuf/ubsocket_zcopy_adapter.h"
-#include "under_api/dl_api.h"
-#include "profiling/trace/ubsocket_trace.h"
 #include "core/umq/umq_backend.h"
 #include "include/ubsocket.h"
 #include "include/ubsocket_def.h"
-#include "umq/umq_types.h"
+#include "iobuf/ubsocket_zcopy_adapter.h"
+#include "profiling/trace/ubsocket_trace.h"
 #include "umq/umq_api.h"
+#include "umq/umq_types.h"
+#include "under_api/dl_api.h"
 
 void UmqLogger(int level, char *logMsg);
 void UmqExtLogger(int level, const char *file, const char *function, int line, char *logMsg);
@@ -45,6 +45,39 @@ public:
 };
 
 using namespace ock::ubs;
+
+namespace {
+struct LogCapture {
+    bool called = false;
+    int level = -1;
+    std::string msg;
+    std::string filename;
+    int line = -1;
+};
+LogCapture g_logCapture;
+
+void CaptureExternalLog(int level, const char *msg, const char *filename, int line)
+{
+    g_logCapture.called = true;
+    g_logCapture.level = level;
+    g_logCapture.msg = msg != nullptr ? msg : "";
+    g_logCapture.filename = filename != nullptr ? filename : "";
+    g_logCapture.line = line;
+}
+
+void InstallCaptureLogger()
+{
+    Logger::Instance().SetLogLevel(LEVEL_DEBUG);
+    Logger::Instance().SetExternalLogFunction(CaptureExternalLog);
+    g_logCapture = LogCapture{};
+}
+
+void UninstallCaptureLogger()
+{
+    Logger::Instance().SetExternalLogFunction(nullptr);
+    Logger::Instance().SetLogLevel(LEVEL_INFO);
+}
+} // namespace
 
 TEST(UbsocketTest, InitOptionsRejectsNull)
 {
@@ -107,6 +140,116 @@ TEST(UbsocketTest, UmqLoggersHandleErrorAndOtherLevels)
     UmqLogger(static_cast<int>(umq_log_level::UMQ_LOG_LEVEL_DEBUG) + 1, message);
     UmqExtLogger(static_cast<int>(umq_log_level::UMQ_LOG_LEVEL_DEBUG), "file", "func", 1, message);
     UmqExtLogger(static_cast<int>(umq_log_level::UMQ_LOG_LEVEL_DEBUG) + 1, "file", "func", 1, message);
+}
+
+TEST(UbsocketTest, UmqLoggerParsesMetadataFromNewFormat)
+{
+    InstallCaptureLogger();
+
+    char message[] = "[UMQ][ubsocket_data_io.c:UmqDataIO::PostSend:42][-][-]hello";
+    UmqLogger(static_cast<int>(umq_log_level::UMQ_LOG_LEVEL_DEBUG), message);
+
+    EXPECT_TRUE(g_logCapture.called);
+    EXPECT_EQ(LEVEL_DEBUG, g_logCapture.level);
+    EXPECT_EQ("ubsocket_data_io.c", g_logCapture.filename);
+    EXPECT_EQ(42, g_logCapture.line);
+    EXPECT_EQ("[UmqDataIO::PostSend] [UMQ][-][-]hello", g_logCapture.msg);
+    UninstallCaptureLogger();
+}
+
+TEST(UbsocketTest, UmqLoggerPrefixesEmergAlertCritWithParsedMetadata)
+{
+    InstallCaptureLogger();
+
+    static const char *TAG_LEVELS[] = {"EMERG", "ALERT", "CRIT"};
+    for (int i = 0; i < 3; ++i) {
+        char message[] = "[URMA][urma_api.c:urma_init:7]fatal";
+        UmqLogger(i, message);
+
+        EXPECT_TRUE(g_logCapture.called);
+        EXPECT_EQ(LEVEL_ERR, g_logCapture.level);
+        EXPECT_EQ("urma_api.c", g_logCapture.filename);
+        EXPECT_EQ(7, g_logCapture.line);
+        EXPECT_EQ(std::string("[urma_init] ") + TAG_LEVELS[i] + ", [URMA]fatal", g_logCapture.msg);
+    }
+    UninstallCaptureLogger();
+}
+
+TEST(UbsocketTest, UmqLoggerParsesTwoFieldMetadata)
+{
+    InstallCaptureLogger();
+
+    char message[] = "[UMMU][ummu_allocate_tid:1262] allocate tid = 3718, mapt_mode = 0";
+    UmqLogger(static_cast<int>(umq_log_level::UMQ_LOG_LEVEL_DEBUG), message);
+
+    EXPECT_TRUE(g_logCapture.called);
+    EXPECT_EQ(LEVEL_DEBUG, g_logCapture.level);
+    EXPECT_EQ("unknown", g_logCapture.filename);
+    EXPECT_EQ(1262, g_logCapture.line);
+    EXPECT_EQ("[ummu_allocate_tid] [UMMU] allocate tid = 3718, mapt_mode = 0", g_logCapture.msg);
+    UninstallCaptureLogger();
+}
+
+TEST(UbsocketTest, UmqLoggerFallsBackWhenSecondBracketHasNoMetadata)
+{
+    InstallCaptureLogger();
+
+    char message[] = "[UMQ][no-metadata-here]info";
+    UmqLogger(static_cast<int>(umq_log_level::UMQ_LOG_LEVEL_INFO), message);
+
+    EXPECT_TRUE(g_logCapture.called);
+    EXPECT_EQ(LEVEL_INFO, g_logCapture.level);
+    EXPECT_EQ("[UMQ][no-metadata-here]info", g_logCapture.msg);
+    UninstallCaptureLogger();
+}
+
+TEST(UbsocketTest, UmqLoggerFallsBackForPlainMessages)
+{
+    InstallCaptureLogger();
+
+    char message[] = "plain message";
+    UmqLogger(static_cast<int>(umq_log_level::UMQ_LOG_LEVEL_WARN), message);
+
+    EXPECT_TRUE(g_logCapture.called);
+    EXPECT_EQ(LEVEL_WARN, g_logCapture.level);
+    EXPECT_EQ("plain message", g_logCapture.msg);
+    UninstallCaptureLogger();
+}
+
+TEST(UbsocketTest, UmqLoggerPrefixesTagOnFallbackPath)
+{
+    InstallCaptureLogger();
+
+    char message[] = "fatal plain";
+    UmqLogger(static_cast<int>(umq_log_level::UMQ_LOG_LEVEL_EMERG), message);
+
+    EXPECT_TRUE(g_logCapture.called);
+    EXPECT_EQ(LEVEL_ERR, g_logCapture.level);
+    EXPECT_EQ("EMERG, fatal plain", g_logCapture.msg);
+    UninstallCaptureLogger();
+}
+
+TEST(UbsocketTest, UmqLoggerIgnoresNullMessage)
+{
+    InstallCaptureLogger();
+
+    UmqLogger(static_cast<int>(umq_log_level::UMQ_LOG_LEVEL_ERR), nullptr);
+
+    EXPECT_FALSE(g_logCapture.called);
+    UninstallCaptureLogger();
+}
+
+TEST(UbsocketTest, UmqLoggerFallsBackForTrailingComponentOnly)
+{
+    InstallCaptureLogger();
+
+    char message[] = "[UMQ]";
+    UmqLogger(static_cast<int>(umq_log_level::UMQ_LOG_LEVEL_DEBUG), message);
+
+    EXPECT_TRUE(g_logCapture.called);
+    EXPECT_EQ(LEVEL_DEBUG, g_logCapture.level);
+    EXPECT_EQ("[UMQ]", g_logCapture.msg);
+    UninstallCaptureLogger();
 }
 
 TEST(UbsocketTest, IobufApisAreSafeBeforeAllocatorInitialization)
