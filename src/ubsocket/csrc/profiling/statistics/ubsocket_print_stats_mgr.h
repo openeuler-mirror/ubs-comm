@@ -41,8 +41,8 @@
 namespace Statistics {
 
 /* Forward declaration: implemented in statistics.cpp, declared in statistics.h */
-void ExportStatsSnapshot(const std::string &path, uint32_t pid, uint64_t perFileThresholdMB);
-void ExportQbufPoolStats(const std::string &path, uint32_t pid, uint64_t perFileThresholdMB);
+void ExportStatsSnapshot(const std::string &path, uint64_t perFileThresholdMB);
+void ExportQbufPoolStats(const std::string &path, uint64_t perFileThresholdMB);
 
 class PrintStatsMgr {
 public:
@@ -61,7 +61,7 @@ public:
         StatsMgr::AggregatePerSocketStats(agg);
         StatsMgr::OutputAllStats(oss, mgr->pidVal, agg);
         mgr->OutputJSON(oss);
-        ExportStatsSnapshot(mgr->ubsocketTraceFilePath, mgr->pidVal, mgr->ubsocketPerFileThreshold);
+        ExportStatsSnapshot(mgr->ubsocketTraceFilePath, mgr->ubsocketPerFileThreshold);
         mgr->ExportQbufPoolStatsTick();
     }
 
@@ -76,7 +76,7 @@ public:
             return;
         }
         m_last_qbuf_export_ = now;
-        ExportQbufPoolStats(ubsocketTraceFilePath, pidVal, ubsocketPerFileThreshold);
+        ExportQbufPoolStats(ubsocketTraceFilePath, ubsocketPerFileThreshold);
     }
 
     static void PrintStatsMgrEventLoop()
@@ -282,10 +282,10 @@ private:
     }
 
     /* 覆盖式轮转（最多 2 个文件）：当前 kpi 活动文件超过单文件上限时，整文件 rename 进唯一槽位
-       ubsocket_kpi_<pid>.1.json，覆盖“最旧”槽位；下一轮再转回同一槽位循环覆写。单文件大小由
+       ubsocket_kpi.1.json，覆盖“最旧”槽位；下一轮再转回同一槽位循环覆写。单文件大小由
        StartStatsCollection 按 UBSOCKET_MONITOR_FILE_SIZE 磁盘总上限推导（= 上限 / 2）。
        磁盘占用恒 <= 2 * 单文件上限（<= 磁盘总上限），杜绝无限增长撑爆磁盘。 */
-    void ArchiveJSON(const std::string &cleanPath, const uint32_t pid, const char *filename)
+    void ArchiveJSON(const std::string &cleanPath, const char *filename)
     {
         struct stat st;
         if (stat(filename, &st) != 0) {
@@ -302,8 +302,8 @@ private:
         ++m_archive_idx_;
 
         char archiveFilename[ock::ubs::UBSOCKET_TRACE_FILE_PATH_LEN_MAX] = {0};
-        int ret = snprintf(archiveFilename, sizeof(archiveFilename), "%s/ubsocket_kpi_%u.%u.json",
-                           cleanPath.c_str(), pid, slot);
+        int ret = snprintf(archiveFilename, sizeof(archiveFilename), "%s/ubsocket_kpi.%u.json",
+                           cleanPath.c_str(), slot);
         if (ret < 0) {
             UBS_VLOG_ERR("Failed to create archive filename for kpi json\n");
             return;
@@ -325,8 +325,6 @@ private:
 
     void OutputJSON(std::ostringstream &oss)
     {
-        const uint32_t pid = pidVal;
-
         char filename[ock::ubs::UBSOCKET_TRACE_FILE_PATH_LEN_MAX] = {0};
         std::string cleanPath(ubsocketTraceFilePath);
 
@@ -345,7 +343,7 @@ private:
             return;
         }
 
-        ArchiveJSON(cleanPath, pid, filename);
+        ArchiveJSON(cleanPath, filename);
     }
 
     /* 后台线程调用：把外部队列里待写的行落盘（含 Rotate）。在 m_mutex 外调用，内部自行加锁。 */

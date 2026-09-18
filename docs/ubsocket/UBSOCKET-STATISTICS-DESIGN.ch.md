@@ -321,7 +321,7 @@ CLI GLOBAL QBUF POOL (NORMAL + TINY) STATISTICS
 **文件命名与轮转** — 覆盖式轮转, 最多 2 个文件:
 
 - 活动文件: `ubsocket_kpi.json` (固定名, 追加写)
-- 归档文件: `ubsocket_kpi_<pid>.1.json` (轮转时 rename 生成, 只读 0440)
+- 归档文件: `ubsocket_kpi.1.json` (轮转时 rename 生成, 只读 0440)
 - 单文件阈值: `UBSOCKET_MONITOR_FILE_SIZE / 2` (默认 20MB), 超过即 rename 归档
 - 磁盘总占用恒 ≤ `UBSOCKET_MONITOR_FILE_SIZE` (峰值 ≤ 2 × 单文件阈值)
 
@@ -334,7 +334,7 @@ CLI GLOBAL QBUF POOL (NORMAL + TINY) STATISTICS
 **文件命名与轮转** — 与 KPI JSON 相同的覆盖式轮转策略:
 
 - 活动文件: `ubsocket_stats.txt` (固定名, 追加写)
-- 归档文件: `ubsocket_stats_<pid>.1.txt` (轮转时 rename 生成, 只读 0440)
+- 归档文件: `ubsocket_stats.1.txt` (轮转时 rename 生成, 只读 0440)
 - 单文件阈值: `UBSOCKET_MONITOR_FILE_SIZE / 2` (默认 20MB), 超过即 rename 归档
 
 **文件内容示例** (每个周期输出如下结构, 追加到活动文件):
@@ -383,7 +383,7 @@ CLI RX STATISTICS MONITOR
 | 项 | 值 |
 |----|-----|
 | 活动文件 | `ubsocket_qbuf.txt` (固定名, 追加写) |
-| 归档文件 | `ubsocket_qbuf_<pid>.1.txt` (轮转时 rename 生成, 只读 0440) |
+| 归档文件 | `ubsocket_qbuf.1.txt` (轮转时 rename 生成, 只读 0440) |
 | 路径 | 与 KPI JSON / 统计快照同目录 (`UBSOCKET_MONITOR_FILE_PATH`, 默认 `/tmp/ubsocket/log`) |
 | 开关 | `UBSOCKET_MONITOR_ENABLE` (与统计总开关共用, 关闭时后台线程不启动) |
 | 轮转阈值 | 单文件 = `UBSOCKET_MONITOR_FILE_SIZE / 2` (默认 20MB), 覆盖式轮转, 最多 2 个文件 |

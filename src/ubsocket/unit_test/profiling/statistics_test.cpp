@@ -1239,8 +1239,7 @@ TEST_F(PrintStatsMgrTest, OutputJson_AboveThreshold_ArchivesFile)
     mgr->m_archive_count_ = 1;
     mgr->m_archive_idx_ = 0;
     mgr->ProcessStats();
-    const std::string archiveName =
-        TEST_PRINT_STATS_DIR + "/ubsocket_kpi_" + std::to_string(TEST_PID) + TEST_LISTENER_ARCHIVE_SUFFIX;
+    const std::string archiveName = TEST_PRINT_STATS_DIR + "/ubsocket_kpi" + TEST_LISTENER_ARCHIVE_SUFFIX;
     EXPECT_TRUE(std::filesystem::exists(archiveName));
 }
 
@@ -1248,7 +1247,7 @@ TEST_F(PrintStatsMgrTest, ArchiveJson_FileNotExist_Noop)
 {
     PrintStatsMgr *mgr = mgr_;
     mgr->m_archive_count_ = 1;
-    EXPECT_NO_FATAL_FAILURE(mgr->ArchiveJSON(TEST_PRINT_STATS_DIR, TEST_PID, "nonexistent.json"));
+    EXPECT_NO_FATAL_FAILURE(mgr->ArchiveJSON(TEST_PRINT_STATS_DIR, "nonexistent.json"));
 }
 
 TEST_F(PrintStatsMgrTest, EnsureExternalDrain_AndStop_ThreadLifecycle)
@@ -2541,8 +2540,7 @@ TEST_F(PrintStatsMgrTest, ArchiveJSON_ArchiveCountZero_Returns)
     mgr->m_archive_idx_ = 0;
     EXPECT_NO_FATAL_FAILURE(mgr->ProcessStats());
     EXPECT_TRUE(std::filesystem::exists(TEST_PRINT_STATS_DIR + "/ubsocket_kpi.json"));
-    const std::string archive =
-        TEST_PRINT_STATS_DIR + "/ubsocket_kpi_" + std::to_string(TEST_PID) + ".1.json";
+    const std::string archive = TEST_PRINT_STATS_DIR + "/ubsocket_kpi.1.json";
     EXPECT_FALSE(std::filesystem::exists(archive));
 }
 
@@ -2555,8 +2553,7 @@ TEST_F(PrintStatsMgrTest, ArchiveJSON_RenameFail_LogsError)
     mgr->ubsocketPerFileThreshold = 0;
     mgr->m_archive_count_ = 1;
     mgr->m_archive_idx_ = 0;
-    const std::string archive =
-        TEST_PRINT_STATS_DIR + "/ubsocket_kpi_" + std::to_string(TEST_PID) + ".1.json";
+    const std::string archive = TEST_PRINT_STATS_DIR + "/ubsocket_kpi.1.json";
     std::error_code ec;
     std::filesystem::create_directory(archive, ec);
     EXPECT_NO_FATAL_FAILURE(mgr->ProcessStats());
@@ -2601,8 +2598,7 @@ TEST_F(PrintStatsMgrTest, ArchiveJSON_DebugLogEnabled_LogsRotation)
     ock::ubs::Logger::Instance().logLevel = ock::ubs::LEVEL_DEBUG;
     EXPECT_NO_FATAL_FAILURE(mgr->ProcessStats());
     ock::ubs::Logger::Instance().logLevel = savedLevel;
-    const std::string archive =
-        TEST_PRINT_STATS_DIR + "/ubsocket_kpi_" + std::to_string(TEST_PID) + ".1.json";
+    const std::string archive = TEST_PRINT_STATS_DIR + "/ubsocket_kpi.1.json";
     EXPECT_TRUE(std::filesystem::exists(archive));
 }
 
@@ -2617,8 +2613,7 @@ TEST_F(PrintStatsMgrTest, ArchiveJSON_RenameFail_ErrLogDisabled_NoThrow)
     mgr->ubsocketPerFileThreshold = 0;
     mgr->m_archive_count_ = 1;
     mgr->m_archive_idx_ = 0;
-    const std::string archive =
-        TEST_PRINT_STATS_DIR + "/ubsocket_kpi_" + std::to_string(TEST_PID) + ".1.json";
+    const std::string archive = TEST_PRINT_STATS_DIR + "/ubsocket_kpi.1.json";
     std::error_code ec;
     std::filesystem::create_directory(archive, ec);
     const ock::ubs::LogLevel savedLevel = ock::ubs::Logger::Instance().logLevel;
