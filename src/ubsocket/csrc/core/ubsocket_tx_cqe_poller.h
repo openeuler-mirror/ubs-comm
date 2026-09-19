@@ -141,8 +141,7 @@ public:
     /// @brief Single bounded TX sweep: iterate sockets_, call ForceDrainTx
     ///        (first-empty-exit) + RetryPendingReadsForSocket on each.
     ///        Returns true if any CQE was reclaimed (progress), false if
-    ///        all sockets were empty. When all sockets are empty, clears
-    ///        any_inflight_ (release) so the active loop can enter idle.
+    ///        all sockets were empty.
     ///        Guarded by stopped_ — returns false immediately after Stop().
     ///        Used by RunUnifiedActiveLoop to interleave TX draining with
     ///        RX polling on the same thread.
@@ -153,10 +152,13 @@ public:
     ///        TX_CQE_TIMER/TX_WAKE).
     bool TxSweepOnce(bool sweep_orphan = true, bool quick_poll = false) noexcept;
 
-    /// @brief Mark that at least one socket has in-flight TX WRs. Called
-    ///        from umq_post(TX) paths so the poller knows there is work
-    ///        to drain. The flag is cleared by an all-empty sweep.
-    void NotifyInflight() noexcept;
+    /// @brief Record in-flight TX WRs and upgrade timer to FAST. Called from
+    ///        umq_post(TX) paths with the number of WRs posted. The counter
+    ///        is decremented by NotifyReaped when CQEs are processed.
+    void NotifyInflight(uint32_t count = 1) noexcept;
+    /// @brief Decrement in-flight WR count by the number of CQEs reaped.
+    ///        Called from PollUmqTxInternal after umq_poll(TX) returns.
+    void NotifyReaped(uint32_t count) noexcept;
     /// @brief Put a socket into the poller's ACTIVE set. Call it whenever
     ///        this socket starts to need per-round attention: a TX WR was
     ///        posted (SEND / ctrl / READ), a READ was queued to
@@ -264,11 +266,9 @@ private:
     /// @return true if any CQE was reclaimed (progress), false otherwise.
     bool SweepOrphanPools() noexcept;
 
-    /// @brief Switch timerfd to SLOW (Fallback_MS) when active set is empty.
-    /// Both flag=ON and flag=OFF: MarkActive switches back to FAST immediately.
+    /// @brief Downgrade timer: FAST→MEDIUM (active, no in-flight WRs) or →SLOW (idle).
     void MaybeSwitchToSlow() noexcept;
-    /// @brief Switch timerfd to FAST (100us) when a new socket is enqueued.
-    /// Both flag=ON and flag=OFF: prevents SQ-full under burst.
+    /// @brief Upgrade timer to FAST (us). No-op if already FAST.
     void MaybeSwitchToFast() noexcept;
 
     u_mutex_t *mutex_ = nullptr;
@@ -422,17 +422,19 @@ private:
      * inflight WRs and no CQEs for several rounds). NotifyPosted reads
      * this to decide whether to pay the eventfd_write syscall. */
     std::atomic<bool> sleeping_{false};
-    /* any_inflight_: global "any socket has in-flight TX WRs" flag.
-     * Set by NotifyInflight on umq_post(TX); cleared by an all-empty
-     * sweep. Lost-wakeup correctness does NOT depend on its precision
-     * (triple fallback: sleeping_ + eventfd + 100ms timer). */
-    std::atomic<bool> any_inflight_{false};
-    /* timer_fast_: adaptive timer for both flag=ON and flag=OFF. true =
-     * 100us FAST period; false = UBS_TX_POLLER_FALLBACK_MS SLOW period.
-     * Switched by PollAllSockets/TxSweepOnce (FAST→SLOW on empty active
-     * set) and MarkActive (SLOW→FAST on new enqueue). Atomic: written by
-     * the runner thread (sweeps) and by posting threads (MarkActive). */
-    std::atomic<bool> timer_fast_{true};
+    /* inflight_wr_count_: global count of in-flight TX WRs across all sockets.
+     * Incremented by NotifyInflight on umq_post(TX); decremented by
+     * NotifyReaped when CQEs are processed. AnyTxInflight() returns true
+     * when > 0, keeping the RX runner spin loop alive while WRs are on the
+     * wire (hardware completion latency ~15-20us). Unlike the old bool flag
+     * this is NOT cleared by an empty sweep — it stays accurate until the
+     * actual CQE arrives. */
+    std::atomic<uint32_t> inflight_wr_count_{0};
+    /* Adaptive timer tri-state. FAST = us polling, MEDIUM = ms (active but
+     * no CQEs), SLOW = 100ms (idle). Unified: FAST/SLOW only.
+     * Separated: all three. Downgraded by sweeps, upgraded by MarkActive. */
+    enum TimerState : uint8_t { TIMER_FAST = 0, TIMER_MEDIUM = 1, TIMER_SLOW = 2 };
+    std::atomic<uint8_t> timer_state_{TIMER_FAST};
 
     // ==================== Separated mode members ====================
     // Only used when UBS_TX_RX_SEPARATED=true. Unified members above are

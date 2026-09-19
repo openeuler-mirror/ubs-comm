@@ -13,6 +13,7 @@
 #include "common/ubsocket_port_cooldown.h"
 #include "common/ubsocket_profiling.h"
 #include "core/ubsocket_bigdata.h"
+#include "core/ubsocket_tx_cqe_poller.h"
 #include "core/umq/umq_share_jfr_epoll_runner_ops.h"
 #include "iobuf/ubsocket_iobuf.h"
 #include "profiling/statistics/tx_stat_block.h"
@@ -200,6 +201,9 @@ int UmqTxHelper::PollUmqTxInternal(PollArgs &poll_args, ICallback &error_cb)
         UmqTpWaitQueue::Instance().WakeUp(freed_jettys);
     }
 
+    if (wr_cnt > 0) {
+        TxCqePoller::Instance().NotifyReaped(static_cast<uint32_t>(wr_cnt));
+    }
     return wr_cnt;
 }
 

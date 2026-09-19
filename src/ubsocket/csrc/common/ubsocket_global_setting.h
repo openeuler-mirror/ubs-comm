@@ -137,13 +137,16 @@ public:
     static uint32_t UBS_TX_POLLER_BACKOFF_MAX_US; /* max backoff sleep in us */
     static uint32_t UBS_TX_POLLER_FALLBACK_MS;    /* fallback timer period in ms */
     static uint32_t UBS_TX_POLLER_FAST_PERIOD_US; /* FAST timer period in us, default 100 */
-    /* Separated mode timer intervals (us, default 100 = 100us).
-     * TX timer: TxCqePoller fallback CQE reaping in separated mode.
-     * RX safe timer: safety-net TxSweepOnce in RX runner + RX CQE rearm.
+    /* Separated mode timer intervals.
+     * TX timer: FAST period for adaptive CQE reaping (default 20us).
+     * RX safe timer: safety-net TxSweepOnce in RX runner (default 100us).
      * Env: UBSOCKET_TX_TIMER_INTERVAL_US / UBSOCKET_RX_SAFE_TIMER_INTERVAL_US */
     static uint32_t UBS_TX_TIMER_INTERVAL_US;
     static uint32_t UBS_RX_SAFE_TIMER_INTERVAL_US;
-    static bool UBS_TX_POLLER_SLOW_SWITCH_ENABLED; /* FAST→SLOW timer adaptive switching, from env */
+    /* Separated mode MEDIUM timer period in ms (active set non-empty but no
+     * CQEs reaped last round). Env: UBSOCKET_TX_POLLER_MEDIUM_MS, default 1 */
+    static uint32_t UBS_TX_POLLER_MEDIUM_MS;
+    static bool UBS_TX_POLLER_SLOW_SWITCH_ENABLED; /* FAST→MEDIUM→SLOW adaptive, default true */
     static bool UBS_TMP_LOG_ENABLED;              /* tmp debug log flag, from env, default off */
 
     /* RNR backpressure flow control (default on): treat the RNR soft signal as
