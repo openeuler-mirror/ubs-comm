@@ -71,6 +71,14 @@ public:
 
     static int PollUmqTxForFcReturn(uint64_t umq_handle);
 
+    /* Poll TX CQEs for a specific transport-pool handle (per-jetty TX interrupt).
+     * Constructs a tp_idx-scoped umq_poll option and reuses PollUmqTxInternal
+     * for full CQE processing (ProcessTxCqe, HandleTxCompletion, NotifyReaped,
+     * tx_queue_avail_num_ update, NotifyWritable). sock=nullptr is safe:
+     * PollUmqTxInternal resolves sockets via ArraySet::GetItem(fd) from CQE
+     * metadata, not from poll_args.sock. */
+    static int PollUmqTxByTpIdx(uint64_t umq_handle, uint32_t tp_idx);
+
 private:
     static int PollUmqTxInternal(PollArgs &poll_args, ICallback &error_cb);
     static int ProcessTxCqe(umq_buf_t *start_qbuf, umq_buf_t *end_qbuf, Socket *sock, bool is_first_cqe);

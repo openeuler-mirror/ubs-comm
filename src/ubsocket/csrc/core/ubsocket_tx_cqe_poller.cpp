@@ -583,12 +583,14 @@ void TxCqePoller::ProcessTxInterrupt(uint64_t main_umq, uint32_t tp_idx) noexcep
         }
     } // lock released
 
-    // Step 2: reap TX CQEs via umq_poll (O(CQE count)), not SweepAllSockets
-    // (O(N=512 sockets)). SweepAllSockets copies all SocketPtrs and calls
-    // ForceDrainTx per socket — too slow under high concurrency, causing
-    // READ CQE stalls and OOO meltdown. TxSweepOnce does umq_poll(TX) +
-    // HandleTxCompletion, same path as RX runner spin.
-    TxSweepOnce(true, true);
+    // Step 2: reap TX CQEs for this specific tp_idx (per-jetty interrupt).
+    // PollUmqTxByTpIdx does a single umq_poll with FLAG_TP_HANDLE_IDX —
+    // O(CQE count) instead of TxSweepOnce's O(active set size). Full CQE
+    // processing (ProcessTxCqe, HandleTxCompletion, NotifyReaped,
+    // tx_queue_avail_num_ update, NotifyWritable) is reused via
+    // PollUmqTxInternal. RetryPendingReads / SweepExpired / orphan sweep
+    // are covered by the adaptive timer (20us/1ms/100ms).
+    (void)umq::UmqTxHelper::PollUmqTxByTpIdx(main_umq, tp_idx);
 
     // Step 3: rearm (non-solicited: all TX CQEs trigger, not just SOLICITED-flagged)
     umq_interrupt_option_t tx_option = {

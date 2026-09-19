@@ -563,6 +563,50 @@ int UmqTxHelper::PollUmqTxForFcReturn(uint64_t umq_handle)
     return UBS_OK;
 }
 
+int UmqTxHelper::PollUmqTxByTpIdx(uint64_t umq_handle, uint32_t tp_idx)
+{
+    umq_io_option_t poll_option = {UMQ_IO_OPTION_FLAG_DIRECTION | UMQ_IO_OPTION_FLAG_TP_HANDLE_IDX,
+                                   UMQ_IO_TX, tp_idx, 0, 0};
+    ops_error_code err_code = ops_error_code::OK;
+    PollArgs poll_args(umq_handle, poll_option, err_code, nullptr);
+    poll_args.silent_poll_err = true;
+
+    return PollUmqTx(poll_args, [](umq_buf_t *qbuf) {
+        auto buf_pro = (umq_buf_pro_t *)qbuf->qbuf_ext;
+        if (buf_pro == nullptr) {
+            UBS_VLOG_ERR("PollUmqTxByTpIdx: TX CQE error, buf_pro is NULL, status: %lu\n",
+                         static_cast<unsigned long>(qbuf->status));
+            return;
+        }
+        auto socket_fd = static_cast<int>(buf_pro->umq_ctx);
+        auto sock_ref = ArraySet<Socket>::GetInstance().GetItem(socket_fd);
+        auto *socket_ptr = sock_ref.Get();
+        if (socket_ptr == nullptr) {
+            UBS_VLOG_DEBUG("PollUmqTxByTpIdx: socket fd=%d not found, status: %lu\n",
+                           socket_fd, static_cast<unsigned long>(qbuf->status));
+            return;
+        }
+        LibcApi::shutdown(socket_fd, SHUT_RD);
+        UBS_VLOG_WARN("PollUmqTxByTpIdx: closing socket fd=%d on TX CQE error, status: %lu\n",
+                      socket_fd, static_cast<unsigned long>(qbuf->status));
+        socket_ptr->State(SOCK_STAT_CLOSE);
+
+        auto *umq_sock = static_cast<UmqSocket *>(socket_ptr);
+        if (umq_sock->GetTopoType() == UMQ_TOPO_TYPE_CLOS) {
+            if (qbuf->status == UMQ_BUF_LOC_LEN_ERR || qbuf->status == UMQ_BUF_LOC_ACCESS_ERR ||
+                qbuf->status == UMQ_BUF_ACK_TIMEOUT_ERR || qbuf->status == UMQ_FAKE_BUF_FC_ERR ||
+                qbuf->status == UMQ_FAKE_BUF_FC_ERR_FATAL) {
+                auto [ports, ports_num] = umq_sock->GetUsedPorts();
+                for (std::size_t i = 0; i < ports_num; ++i) {
+                    UBS_VLOG_WARN("port is down, new UB connection will not use port(chip=%u,die=%u,port=%u)\n",
+                                  ports[i].bs.chip_id, ports[i].bs.die_id, ports[i].bs.port_idx);
+                    PortCooldownManager::MarkPortInCooldown(ports[i]);
+                }
+            }
+        }
+    });
+}
+
 } // namespace umq
 } // namespace ubs
 } // namespace ock
