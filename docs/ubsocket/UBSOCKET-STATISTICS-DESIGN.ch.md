@@ -284,7 +284,7 @@ CLI GLOBAL QBUF POOL (NORMAL + TINY) STATISTICS
 | 配置项 | 环境变量 | C++ 成员 | 默认值 | 说明 |
 |--------|---------|---------|--------|------|
 | 统计开关 | `UBSOCKET_MONITOR_ENABLE` | `UBS_MONITOR_ENABLE` | true | 是否启用后台导出及 per-socket 统计 |
-| 导出周期 | `UBSOCKET_MONITOR_INTERVAL` | `UBS_MONITOR_INTERVAL` | 10 (秒) | 后台线程每轮间隔 |
+| 导出周期 | `UBSOCKET_MONITOR_INTERVAL` | `UBS_MONITOR_INTERVAL` | 1 (秒) | 后台线程每轮间隔 |
 | 导出路径 | `UBSOCKET_MONITOR_FILE_PATH` | `UBS_MONITOR_FILE_PATH` | `/tmp/ubsocket/log` | 导出文件目录 |
 | 磁盘总上限 | `UBSOCKET_MONITOR_FILE_SIZE` | `UBS_MONITOR_FILE_SIZE_MB` | 40 (MB) | 每类文件的总磁盘占用上限 |
 
@@ -294,7 +294,7 @@ CLI GLOBAL QBUF POOL (NORMAL + TINY) STATISTICS
 
 > **对外接口约束**: KPI JSON 的文件格式、字段名、字段顺序、JSON 结构以及默认导出路径 (`/tmp/ubsocket/log/ubsocket_kpi.json`) 是对外约定的稳定接口, 下游工具 (如监控采集、日志分析) 依赖此格式解析。**不得随意变动** — 如需新增字段, 只能追加到 `trafficRecords` 对象末尾, 不得修改或删除已有字段名、不得改变字段顺序、不得改变文件命名和默认路径。
 
-`UBSOCKET_MONITOR_ENABLE=true` (默认) 时, `PrintStatsMgr` 后台线程以 `UBSOCKET_MONITOR_INTERVAL` (默认 10 秒) 为周期, 将进程级流量指标以 JSON 格式自动落盘。
+`UBSOCKET_MONITOR_ENABLE=true` (默认) 时, `PrintStatsMgr` 后台线程以 `UBSOCKET_MONITOR_INTERVAL` (默认 1 秒) 为周期, 将进程级流量指标以 JSON 格式自动落盘。
 
 每行一个完整 JSON 对象, 追加写入活动文件:
 
@@ -374,7 +374,7 @@ CLI RX STATISTICS MONITOR
 | TxStatReporter | `CLI TX STATISTICS MONITOR` | per-socket `UmqTxOps::GetTxStatCounters()` | per-socket 错误桶表格行 (9 post + 6 cqe) |
 | RxStatReporter | `CLI RX STATISTICS MONITOR` | per-socket `UmqRxOps::GetRxStatCounters()` | per-socket 错误桶表格行 (5 poll + 6 cqe + 4 dataset) |
 
-> **与 CLI 的区别**: CLI 输出带 ANSI 颜色码、每秒可刷新; 落盘输出为纯文本、每个周期 (默认 10s) 追加一次, 以 `==================== <timeStamp> ====================` 分隔行开头便于离线时序分析。数据采集调用与 CLI 相同的函数, 保证一致性。详细实现见 §2.1.3。
+> **与 CLI 的区别**: CLI 输出带 ANSI 颜色码、每秒可刷新; 落盘输出为纯文本、每个周期 (默认 1s) 追加一次, 以 `==================== <timeStamp> ====================` 分隔行开头便于离线时序分析。数据采集调用与 CLI 相同的函数, 保证一致性。详细实现见 §2.1.3。
 
 #### 1.5.4 qbuf 池统计落盘 (30 秒周期)
 
@@ -508,7 +508,7 @@ ALWAYS_INLINE void UpdateTraceStats(enum trace_stats_type type, uint32_t value)
 | 采集位置 | 文件:行 | 统计项 | 触发时机 |
 |---------|---------|--------|---------|
 | `GlobalStatsMgr::ProcessEpollEvents` | `statistics.h:970` | `UpdateReTxCount` | 每个 epoll 周期 |
-| `PrintStatsMgr::ProcessStats` | `ubsocket_print_stats_mgr.h:54` | `UpdateReTxCount` | 每个统计周期 (默认 10s) |
+| `PrintStatsMgr::ProcessStats` | `ubsocket_print_stats_mgr.h:54` | `UpdateReTxCount` | 每个统计周期 (默认 1s) |
 
 `UpdateReTxCount` (`statistics.cpp:56-91`) 通过 `umq_stats_tp_perf_info_get` 从 UMQ 传输层查询 `retry_count` 字符串并解析为数值, 写入 `mReTxCount`。这是**唯一从 UMQ 底层反向获取的统计**，反映跨节点链路质量。
 
