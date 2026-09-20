@@ -624,12 +624,9 @@ umq_buf_t *BuildCoalescedSmallData(uint64_t umqh, const ubs_segment_t *segs, uin
 struct OfferBuilder {
     umq_buf_t *ctrl{nullptr};
     UbsCtrlHdr *ctrl_hdr{nullptr};
-    UbsSeg *segs{nullptr};
-    uint8_t *infos{nullptr};
+    uint32_t write_off{0}; /* 从 qbuf 起点计的下一个 [UbsSeg][mempool_info] 写入偏移，初始 UBS_CTRL_HDR_SIZE */
     uint16_t nsegs{0};
     uint16_t nsegs_at_seal{0}; /* snapshot of nsegs when SealOnly produced the buf */
-    uint32_t infos_bytes{0};
-    uint8_t *info_cursor{nullptr};
     uint32_t ctrl_sn{0};
     uint64_t ctrl_hdr_seq{0};
     std::vector<Block *> pinned;
@@ -639,40 +636,30 @@ struct OfferBuilder {
     bool has_sn{false};
     bool has_sliced_seg{false};    /* design §4.6: any seg without headroom → offer read_gen=0 */
 
-    /* Whether adding one more UbsSeg + mempool_info fits the 4064B budget and
-     * the 32-entry protocol cap (design §4.1). */
+    /* 交错布局：内存占用 == 线路长度。追加一对 [UbsSeg][mempool_info] 前，预留
+     * 下一项的 worst-case(MAX) 空间，且不超过单帧上限 UBS_CTRL_BODY_MAX 与 32 段
+     * 协议上限（write_off 从 qbuf 起点计，初始 UBS_CTRL_HDR_SIZE）。 */
     bool CanAppend() const
     {
-        if (ctrl == nullptr) {
-            return false;
-        }
-        if (nsegs >= UBS_SEG_MAX) {
-            return false;
-        }
-        const uint32_t next_infos = infos_bytes + UMQ_MEMPOOL_INFO_MAX_SIZE;
-        return proto::ctrl_offer_layout_valid(static_cast<uint16_t>(nsegs + 1),
-                                              static_cast<uint16_t>(nsegs + 1),
-                                              next_infos, 0);
+        return ctrl != nullptr && nsegs < UBS_SEG_MAX &&
+               write_off + UBS_SEG_SIZE + UMQ_MEMPOOL_INFO_MAX_SIZE <= UBS_CTRL_BODY_MAX;
     }
 
     bool Alloc(uint64_t umqh)
     {
-        /* Allocate for the maximum possible fill (32 entries) up front; the
-         * 4064B budget is always <= 2072B at inline_data_len=0 (24 + 32*64) so
-         * this is bounded and cheap. */
-        const uint32_t per_entry = UBS_SEG_SIZE + UMQ_MEMPOOL_INFO_MAX_SIZE;
-        const uint32_t cap = UBS_CTRL_HDR_SIZE + UBS_SEG_MAX * per_entry;
-        ctrl = UmqApi::umq_buf_alloc(cap, 1, umqh, nullptr);
+        /* 按最小 size class(4KB，无 headroom)分配，与 64KB 数据块隔离。原按
+         * 32 个 worst-case entry 预留 35608B 落入 64KB 池，大块场景下池耗尽会
+         * 导致 READ_OFFER 分配失败、连接断开。 */
+        umq_alloc_option_t option = {};
+        option.flag = UMQ_ALLOC_FLAG_HEAD_ROOM_SIZE;
+        option.headroom_size = 0;
+        ctrl = UmqApi::umq_buf_alloc(UBS_UMQ_MIN_DATA_BLOCK_SIZE, 1, umqh, &option);
         if (ctrl == nullptr) {
             errno = EAGAIN;
             return false;
         }
         ctrl_hdr = reinterpret_cast<UbsCtrlHdr *>(ctrl->buf_data);
-        segs = reinterpret_cast<UbsSeg *>(ctrl_hdr + 1);
-        /* mempool_info entries are appended sequentially at info_cursor; the
-         * wire format packs them right after segs[nsegs] at seal time. */
-        infos = reinterpret_cast<uint8_t *>(segs + UBS_SEG_MAX);
-        info_cursor = infos;
+        write_off = UBS_CTRL_HDR_SIZE;
         return true;
     }
 
@@ -684,16 +671,19 @@ struct OfferBuilder {
             return false;
         }
 
-        FillWireSeg(seg);
+        /* 交错写入 [UbsSeg][mempool_info]：先用局部指针完成本次写入，全部成功后再
+         * 提交 write_off / 引用计数 / nsegs；失败由调用方 Rollback 整体回收。 */
+        uint8_t *base = reinterpret_cast<uint8_t *>(ctrl_hdr);
+        UbsSeg *sge = reinterpret_cast<UbsSeg *>(base + write_off);
+        uint8_t *info_dst = base + write_off + UBS_SEG_SIZE;
+        FillWireSeg(seg, sge);
         uint32_t info_len = 0;
-        if (!FillWireMempoolInfo(umqh, seg, info_len)) {
+        if (!FillWireMempoolInfo(umqh, seg, info_dst, info_len)) {
             UBS_VLOG_ERR("FillWireMempoolInfo block->qbuf failed, seg: %u, seg_idx: %u\n", seg, seg_idx);
             return false;
         }
-        segs[nsegs].mempool_info_len = static_cast<uint16_t>(info_len);
-        infos_bytes += info_len;
-        info_cursor = reinterpret_cast<uint8_t *>(
-            reinterpret_cast<char *>(info_cursor) + info_len);
+        sge->mempool_info_len = static_cast<uint16_t>(info_len);
+        write_off += UBS_SEG_SIZE + info_len; /* commit：此后 nsegs 指向下一项 */
 
         Block *block = reinterpret_cast<Block *>(seg.block);
         char *data = (seg.start_pos != nullptr) ? static_cast<char *>(seg.start_pos) + seg.offset :
@@ -719,26 +709,27 @@ struct OfferBuilder {
         UBS_DATAPATH_LOG("[datapath] offer UbsSeg filled (big), fd: %d, offer_sn: %u, seq: %llu, slot: %u, addr: 0x%llx, "
                          "len: %u, mempool_info_idx: %u, mempool_info_len: %u\n",
                          fd, ctrl_sn, static_cast<unsigned long long>(ctrl_hdr_seq), nsegs - 1,
-                         static_cast<unsigned long long>(segs[nsegs - 1].addr), segs[nsegs - 1].length,
-                         segs[nsegs - 1].mempool_info_idx, segs[nsegs - 1].mempool_info_len);
+                         static_cast<unsigned long long>(sge->addr), sge->length, sge->mempool_info_idx,
+                         sge->mempool_info_len);
         return true;
     }
 
-    void FillWireSeg(const ubs_segment_t &seg)
+    void FillWireSeg(const ubs_segment_t &seg, UbsSeg *sge)
     {
         Block *block = reinterpret_cast<Block *>(seg.block);
         char *data = (seg.start_pos != nullptr) ? static_cast<char *>(seg.start_pos) + seg.offset :
                                                   (block->data + seg.offset);
 
-        UbsSeg &sge = segs[nsegs];
-        (void)memset(&sge, 0, sizeof(sge));
-        sge.addr = reinterpret_cast<uint64_t>(data);
-        sge.length = seg.len;
-        sge.mempool_info_idx = static_cast<uint8_t>(nsegs); /* strict 1:1 by index */
+        /* 逐字段赋值覆盖全部 16B（packed，无 padding）；mempool_info_len 由 Append
+         * 在 FillWireMempoolInfo 之后补上，resv 协议要求发送方置零。 */
+        sge->addr = reinterpret_cast<uint64_t>(data);
+        sge->length = seg.len;
+        sge->mempool_info_idx = static_cast<uint8_t>(nsegs); /* strict 1:1 by index */
+        sge->resv = 0;
         return;
     }
 
-    bool FillWireMempoolInfo(uint64_t umqh, const ubs_segment_t &seg, uint32_t &out_len)
+    bool FillWireMempoolInfo(uint64_t umqh, const ubs_segment_t &seg, uint8_t *out, uint32_t &out_len)
     {
         Block *block = reinterpret_cast<Block *>(seg.block);
         char *data = (seg.start_pos != nullptr) ? static_cast<char *>(seg.start_pos) + seg.offset :
@@ -751,10 +742,9 @@ struct OfferBuilder {
         }
 
         /* umq serializes the mempool descriptor directly into the wire entry at
-         * info_cursor (umq's private layout, opaque to ubsocket). ubsocket treats
-         * the blob as opaque (ptr, len) — it neither defines nor inspects fields;
+         * @out (umq's private layout, opaque to ubsocket). ubsocket treats the
+         * blob as opaque (ptr, len) — it neither defines nor inspects fields;
          * umq's returned blob_len is the exact entry byte length to carry. */
-        uint8_t *out = info_cursor;
         uint32_t blob_len = 0;
         if (UmqApi::umq_mempool_info_get(umqh, qbuf->mempool_id, out,
                                          UMQ_MEMPOOL_INFO_MAX_SIZE, &blob_len) != 0) {
@@ -791,7 +781,7 @@ struct OfferBuilder {
         ctrl_hdr->nsegs = nsegs;
         ctrl_hdr->nmempool_infos = nsegs; /* strict 1:1 */
         ctrl_hdr->inline_data_len = 0;
-        ctrl_hdr->total_len = static_cast<uint16_t>(proto::ctrl_total_len(nsegs, infos_bytes, 0));
+        ctrl_hdr->total_len = static_cast<uint16_t>(write_off);
         ctrl_hdr->seq = ctrl_hdr_seq;
         /* design §4.1/§4.6: set read_gen to gen, or 0 if any seg is sliced
          * (no headroom) — the receiver must not extend READ for segs without
@@ -802,18 +792,7 @@ struct OfferBuilder {
         }
         g_offer_total_count.fetch_add(1, std::memory_order_relaxed);
 
-        /* Compact infos[] to the wire position: Alloc placed infos at
-         * segs + UBS_SEG_MAX (offset 528), but the wire format (ParseReadOffer)
-         * expects infos immediately after segs[nsegs] (offset 16 + nsegs*16). */
-        {
-            char *base = reinterpret_cast<char *>(ctrl_hdr);
-            uint32_t dst_off = UBS_CTRL_HDR_SIZE + static_cast<uint32_t>(nsegs) * UBS_SEG_SIZE;
-            char *dst = base + dst_off;
-            char *src = reinterpret_cast<char *>(infos);
-            if (dst != src && infos_bytes > 0) {
-                (void)memmove(dst, src, static_cast<size_t>(infos_bytes));
-            }
-        }
+        /* 交错布局本身就是线路格式（[hdr][seg][info]...），无需 compact memmove。 */
 
         const uint32_t wire = ctrl_hdr->total_len; /* BIG_CTRL region starts at UbsCtrlHdr */
         ctrl->data_size = wire;
@@ -845,9 +824,7 @@ struct OfferBuilder {
         ctrl = nullptr;        /* caller now owns it until posted + its SEND TX CQE */
         nsegs_at_seal = nsegs; /* remember count for batch accounting */
         nsegs = 0;
-        infos_bytes = 0;       /* reset for next offer — must match nsegs reset,
-                                * otherwise total_len uses stale accumulated bytes */
-        info_cursor = nullptr;
+        write_off = 0;
         return out;
     }
 
@@ -874,18 +851,68 @@ struct OfferBuilder {
  * ========================================================================= */
 
 /*
- * READ_OFFER data-region layout (design §4):
- *   UbsCtrlHdr | UbsSeg[nsegs] | ub_mempool_info_t[variable] | inline
- * The mempool_info region is variable-length: entry i is UbsSeg[i].mempool_info_len
- * bytes (it carries the urma_get_seg_ctx seg blob, which includes a has_user_info
- * extension tail on bonding devices). The receiver steps by mempool_info_len,
- * not a fixed stride. Here inline_data_len == 0, so the layout ends after the
- * last mempool_info entry.
+ * READ_OFFER data-region layout (design §4, interleaved):
+ *   UbsCtrlHdr | (UbsSeg | ub_mempool_info_t[variable])[nsegs] | inline
+ * 每段紧跟其 mempool_info（交错），因此发送侧顺序追加、接收侧单游标前进，无需搬移
+ * 或预留 gap。mempool_info 为变长（urma_get_seg_ctx 的 seg blob，bonding 设备含
+ * has_user_info 扩展尾）；inline_data_len == 0。
  */
+/* READ_OFFER 交错布局的公共遍历/边界校验：先确认完整 header，再逐项检查
+ * [UbsSeg][mempool_info] 的剩余长度，累计 mempool_info 总长。check_idx 为真时
+ * 额外校验 mempool_info_idx == i。返回 false 表示越界/不合法。
+ * HandleRxControl 与 ParseReadOffer 共用本逻辑。 */
+bool WalkOfferPairs(const UbsCtrlHdr *ctrl, uint32_t data_size, bool check_idx, uint32_t *out_infos_bytes)
+{
+    if (ctrl == nullptr || data_size < UBS_CTRL_HDR_SIZE) {
+        return false;
+    }
+    uint32_t off = UBS_CTRL_HDR_SIZE;
+    uint32_t infos_bytes = 0;
+    for (uint16_t i = 0; i < ctrl->nsegs; ++i) {
+        if (off > data_size - UBS_SEG_SIZE) {
+            return false;
+        }
+        const UbsSeg *seg = reinterpret_cast<const UbsSeg *>(reinterpret_cast<const uint8_t *>(ctrl) + off);
+        if (check_idx && seg->mempool_info_idx != static_cast<uint8_t>(i)) {
+            return false;
+        }
+        const uint16_t info_len = seg->mempool_info_len;
+        if (info_len < UBS_MEMPOOL_INFO_HDR_SIZE + UBS_URMA_SEG_T_SIZE) {
+            return false;
+        }
+        off += UBS_SEG_SIZE;
+        if (info_len > data_size - off) {
+            return false;
+        }
+        off += info_len;
+        infos_bytes += info_len;
+    }
+    if (out_infos_bytes != nullptr) {
+        *out_infos_bytes = infos_bytes;
+    }
+    return true;
+}
+
 struct UbsReadOfferView {
-    const UbsSeg *segs;
-    const uint8_t *infos; /* region base; entry i at infos + Σ_{j<i} segs[j].mempool_info_len */
-    uint32_t infos_bytes;          /* total byte length of the mempool_info region */
+    const uint8_t *base; /* qbuf->buf_data；pair 从 base + UBS_CTRL_HDR_SIZE 起 */
+    uint16_t nsegs;
+    uint32_t infos_bytes; /* mempool_info 总长 */
+};
+
+/* 交错布局游标：每次前进 [UbsSeg][mempool_info] 一对。 */
+struct UbsReadOfferCursor {
+    const uint8_t *p{nullptr};
+
+    explicit UbsReadOfferCursor(const UbsReadOfferView &view) : p(view.base + UBS_CTRL_HDR_SIZE) {}
+
+    const UbsSeg *Next(const uint8_t **info)
+    {
+        const UbsSeg *seg = reinterpret_cast<const UbsSeg *>(p);
+        p += UBS_SEG_SIZE;
+        *info = p;
+        p += seg->mempool_info_len;
+        return seg;
+    }
 };
 
 bool ParseReadOffer(const UbsCtrlHdr *ctrl, const umq_buf_t *qbuf, UbsReadOfferView *view)
@@ -905,52 +932,23 @@ bool ParseReadOffer(const UbsCtrlHdr *ctrl, const umq_buf_t *qbuf, UbsReadOfferV
         UBS_VLOG_ERR("ParseReadOffer non-zero inline_data_len.\n");
         return false;
     }
-    /* The data region starts with UbsCtrlHdr; UbsSeg[] follows immediately. */
-    const uint32_t segs_off = UBS_CTRL_HDR_SIZE;
-    const uint32_t infos_off = segs_off + static_cast<uint32_t>(nsegs) * UBS_SEG_SIZE;
-    if (qbuf->data_size < infos_off) {
-        UBS_VLOG_ERR("ParseReadOffer data_size too small for segs, data_size: %u, infos_off: %u\n",
-                     qbuf->data_size, infos_off);
+    /* 交错布局：紧接 header 的是 nsegs 个 [UbsSeg][mempool_info] 对；与
+     * HandleRxControl 共用 WalkOfferPairs（含 1:1 索引校验）遍历并累计 info 总长。 */
+    uint32_t infos_bytes = 0;
+    if (!WalkOfferPairs(ctrl, qbuf->data_size, /*check_idx=*/true, &infos_bytes)) {
+        UBS_VLOG_ERR("ParseReadOffer invalid pair layout, nsegs: %u, data_size: %u\n", nsegs, qbuf->data_size);
         return false;
     }
-    view->segs = reinterpret_cast<const UbsSeg *>(qbuf->buf_data + segs_off);
 
-    /* Strict 1:1 index invariant (design §3.4 / §4), and accumulate the
-     * variable-length mempool_info region byte length from UbsSeg[i].mempool_info_len. */
-    uint32_t infos_bytes = 0;
-    for (uint16_t i = 0; i < nsegs; ++i) {
-        if (view->segs[i].mempool_info_idx != static_cast<uint8_t>(i)) {
-            UBS_VLOG_ERR("ParseReadOffer mempool_info_idx mismatch, i: %u, mempool_info_idx: %u\n", i,
-                         view->segs[i].mempool_info_idx);
-            return false;
-        }
-        const uint16_t info_len = view->segs[i].mempool_info_len;
-        if (info_len < UBS_MEMPOOL_INFO_HDR_SIZE + UBS_URMA_SEG_T_SIZE) {
-            UBS_VLOG_ERR("ParseReadOffer mempool_info_len too small, i: %u, len: %u\n", i, info_len);
-            return false;
-        }
-        /* Bound against the buffer end to avoid overflow while summing. */
-        if (infos_bytes > qbuf->data_size - infos_off - info_len) {
-            UBS_VLOG_ERR("ParseReadOffer mempool_info region overruns buffer, i: %u, infos_bytes: %u, len: %u\n",
-                         i, infos_bytes, info_len);
-            return false;
-        }
-        infos_bytes += info_len;
-    }
-
-    /* total_len must exactly cover UbsCtrlHdr + UbsSeg[] + mempool_info[] with
-     * no inline data (design §4: inline_data_len == 0 on the offer). */
+    /* total_len must exactly cover UbsCtrlHdr + interleaved (UbsSeg, mempool_info)
+     * pairs with no inline data (inline_data_len == 0 on the offer). */
     const uint32_t expected = proto::ctrl_total_len(nsegs, infos_bytes, 0);
     if (ctrl->total_len != static_cast<uint16_t>(expected)) {
         UBS_VLOG_ERR("ParseReadOffer total_len mismatch, total_len: %u, expected: %u\n", ctrl->total_len, expected);
         return false;
     }
-    const uint32_t end = infos_off + infos_bytes;
-    if (qbuf->data_size < end) {
-        UBS_VLOG_ERR("ParseReadOffer data_size too small, data_size: %u, end: %u\n", qbuf->data_size, end);
-        return false;
-    }
-    view->infos = reinterpret_cast<const uint8_t *>(qbuf->buf_data + infos_off);
+    view->base = reinterpret_cast<const uint8_t *>(qbuf->buf_data);
+    view->nsegs = nsegs;
     view->infos_bytes = infos_bytes;
     return true;
 }
@@ -1577,20 +1575,20 @@ void DoReadOffer(const SocketPtr &sock, uint64_t umqh, umq_buf_t *qbuf)
      * through umq_mempool_info_set, which records the carried version on the
      * imported entry for the next decision. */
     PROF_START(UBS_NATIVE_MEMPOOL_IMPORT);
-    const uint8_t *info_ptr = reinterpret_cast<const uint8_t *>(offer.infos);
+    UbsReadOfferCursor import_cur(offer);
     for (uint16_t i = 0; i < nsegs; ++i) {
         if (state->destroying.load(std::memory_order_acquire)) {
             free_offer_on_return();
             PROF_END(UBS_NATIVE_DO_READ_OFFER, false);
             return;
         }
-        const uint8_t *info = info_ptr;
-        const uint16_t info_len = offer.segs[i].mempool_info_len;
+        const uint8_t *info = nullptr;
+        const UbsSeg *sge = import_cur.Next(&info);
+        const uint16_t info_len = sge->mempool_info_len;
         int st = UmqApi::umq_remote_mempool_state_check(umqh, info, info_len);
         UBS_DATAPATH_LOG("[datapath] mempool state, fd: %d, seq: %llu, slot: %u, info_len: %u, state: %d\n",
                          recv_fd, static_cast<unsigned long long>(ctrl->seq), i, info_len, st);
         if (st == UMQ_REMOTE_MEMPOOL_STATE_REUSE) {
-            info_ptr += info_len;
             continue;
         }
         if (st == UMQ_REMOTE_MEMPOOL_STATE_ERR) {
@@ -1609,7 +1607,6 @@ void DoReadOffer(const SocketPtr &sock, uint64_t umqh, umq_buf_t *qbuf)
             free_offer_on_return();
             return;
         }
-        info_ptr += info_len;
     }
     PROF_END(UBS_NATIVE_MEMPOOL_IMPORT, true);
 
@@ -1656,15 +1653,16 @@ void DoReadOffer(const SocketPtr &sock, uint64_t umqh, umq_buf_t *qbuf)
     dest_option.headroom_size = sizeof(Block);
     const bool gen_check = (ctx->expect_gen != 0);
     PROF_START(UBS_NATIVE_READ_WR_ALLOC);
-    const uint8_t *info_ptr2 = reinterpret_cast<const uint8_t *>(offer.infos);
+    UbsReadOfferCursor read_cur(offer);
     for (uint16_t i = 0; i < nsegs; ++i) {
-        const UbsSeg &sge = offer.segs[i];
-        const uint16_t info_len = sge.mempool_info_len;
+        const uint8_t *info = nullptr;
+        const UbsSeg *sge = read_cur.Next(&info);
+        const uint16_t info_len = sge->mempool_info_len;
         /* design §4.4: when gen_check is on, extend READ range by 8B to pull
          * the headroom (gen) back along with the payload. The dest buf must
          * be large enough to hold gen + payload. */
-        const uint64_t read_addr = gen_check ? sge.addr - 8 : sge.addr;
-        const uint32_t read_len = gen_check ? sge.length + 8 : sge.length;
+        const uint64_t read_addr = gen_check ? sge->addr - 8 : sge->addr;
+        const uint32_t read_len = gen_check ? sge->length + 8 : sge->length;
         umq_buf_t *dest = UmqApi::umq_buf_alloc(read_len, 1, umqh, &dest_option);
         if (dest == nullptr || !detail::ValidateStandaloneReadQbufChain(dest, read_len, nullptr)) {
             FreeQbufChain(dest);
@@ -1687,8 +1685,7 @@ void DoReadOffer(const SocketPtr &sock, uint64_t umqh, umq_buf_t *qbuf)
         /* umq parses the opaque blob and extracts mempool_id/token_id/token_value;
          * ubsocket never inspects blob fields. */
         uint32_t mp_id = 0, tok_id = 0, tok_val = 0;
-        if (UmqApi::umq_mempool_info_get_remote_fields(umqh, info_ptr2, info_len, &mp_id, &tok_id,
-                                                        &tok_val) != 0) {
+        if (UmqApi::umq_mempool_info_get_remote_fields(umqh, info, info_len, &mp_id, &tok_id, &tok_val) != 0) {
             UBS_VLOG_ERR("DoReadOffer get_remote_fields failed, fd: %d, seq: %llu, info_len: %u\n", recv_fd,
                          static_cast<unsigned long long>(ctrl->seq), info_len);
             FreeQbufChain(dest);
@@ -1711,11 +1708,10 @@ void DoReadOffer(const SocketPtr &sock, uint64_t umqh, umq_buf_t *qbuf)
         slot.owner = ctx;
         slot.pending = dest;
         pro->user_ctx = reinterpret_cast<uint64_t>(&slot);
-        info_ptr2 += sge.mempool_info_len;
         UBS_DATAPATH_LOG("[datapath] READ WR built (big), fd: %d, seq: %llu, slot: %u, remote_addr: 0x%llx, len: %u, "
                          "mempool_id: %u, token_id: %u\n",
                          recv_fd, static_cast<unsigned long long>(ctrl->seq), i,
-                         static_cast<unsigned long long>(sge.addr), sge.length, mp_id, tok_id);
+                         static_cast<unsigned long long>(sge->addr), sge->length, mp_id, tok_id);
     }
     PROF_END(UBS_NATIVE_READ_WR_ALLOC, true);
 
@@ -2830,21 +2826,13 @@ bool UbsBigdata::HandleRxControl(const SocketPtr &sock, umq_buf_t *qbuf)
             return false;
         }
     }
-    const uint32_t segs_region = static_cast<uint32_t>(ctrl->nsegs) * UBS_SEG_SIZE;
-    if (segs_region > qbuf->data_size - UBS_CTRL_HDR_SIZE) {
-        return false;
-    }
-    const UbsSeg *segs = reinterpret_cast<const UbsSeg *>(qbuf->buf_data + UBS_CTRL_HDR_SIZE);
+    /* 与 ParseReadOffer 共用 WalkOfferPairs 遍历/边界校验（此处不校验 idx）。 */
     uint32_t infos_bytes = 0;
-    for (uint16_t i = 0; i < ctrl->nsegs; ++i) {
-        const uint16_t info_len = segs[i].mempool_info_len;
-        if (info_len < UBS_MEMPOOL_INFO_HDR_SIZE + UBS_URMA_SEG_T_SIZE) {
-            return false;
-        }
-        if (infos_bytes > (qbuf->data_size - UBS_CTRL_HDR_SIZE - segs_region) - info_len) {
-            return false;
-        }
-        infos_bytes += info_len;
+    if (!WalkOfferPairs(ctrl, qbuf->data_size, /*check_idx=*/false, &infos_bytes)) {
+        UBS_DATAPATH_LOG("[datapath] HandleRxControl reject: invalid pair layout, fd: %d, type: %u, nsegs: %u, "
+                         "data_size: %u\n",
+                         sock->raw_socket_, ctrl->type, ctrl->nsegs, qbuf->data_size);
+        return false;
     }
     const uint32_t expected_len = proto::ctrl_total_len(ctrl->nsegs, infos_bytes, ctrl->inline_data_len);
     if (ctrl->total_len != expected_len) {

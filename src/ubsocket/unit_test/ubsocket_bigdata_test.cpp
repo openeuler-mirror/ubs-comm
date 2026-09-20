@@ -430,9 +430,10 @@ protected:
     /* deferred_ctrl 容量边界(生产常量 UBS_BIG_DEFERRED_CTRL_MAX 镜像) */
     static constexpr size_t TEST_DEFERRED_CTRL_MAX = 2048;
 
-    /* 构造合法 READ_OFFER 载荷: UbsCtrlHdr + nsegs×UbsSeg + nsegs×info_len 字节
-     * 不透明 mempool blob(全零,ub socket 不透传字段)。经 HandleRxControl 门禁
-     * 校验 + ParseReadOffer 通过(1:1 idx、info_len 下限、total_len 自洽)。 */
+    /* 构造合法 READ_OFFER 载荷(交错布局):
+     * UbsCtrlHdr + nsegs×[UbsSeg + info_len 字节不透明 mempool blob]。
+     * 经 HandleRxControl 门禁校验 + ParseReadOffer 通过(1:1 idx、info_len 下限、
+     * total_len 自洽)。 */
     static void BuildReadOffer(TestBuf &tbuf, uint16_t nsegs, uint64_t seq, uint64_t read_gen, uint32_t info_len,
                                uint32_t seg_len)
     {
@@ -446,16 +447,17 @@ protected:
         ctrl->inline_data_len = 0;
         ctrl->seq = seq;
         ctrl->read_gen = read_gen;
-        auto *segs = reinterpret_cast<UbsSeg *>(tbuf.data + UBS_CTRL_HDR_SIZE);
-        uint8_t *infos = tbuf.data + UBS_CTRL_HDR_SIZE + static_cast<uint32_t>(nsegs) * UBS_SEG_SIZE;
+        uint8_t *cursor = tbuf.data + UBS_CTRL_HDR_SIZE;
         for (uint16_t i = 0; i < nsegs; ++i) {
-            memset(&segs[i], 0, sizeof(segs[i]));
-            segs[i].addr = TEST_REMOTE_ADDR_BASE + i;
-            segs[i].length = seg_len;
-            segs[i].mempool_info_idx = static_cast<uint8_t>(i);
-            segs[i].mempool_info_len = static_cast<uint16_t>(info_len);
-            memset(infos, 0, info_len);
-            infos += info_len;
+            auto *seg = reinterpret_cast<UbsSeg *>(cursor);
+            memset(seg, 0, sizeof(*seg));
+            seg->addr = TEST_REMOTE_ADDR_BASE + i;
+            seg->length = seg_len;
+            seg->mempool_info_idx = static_cast<uint8_t>(i);
+            seg->mempool_info_len = static_cast<uint16_t>(info_len);
+            cursor += UBS_SEG_SIZE;
+            memset(cursor, 0, info_len);
+            cursor += info_len;
         }
         ctrl->total_len = static_cast<uint16_t>(p::ctrl_total_len(nsegs, static_cast<uint32_t>(nsegs) * info_len, 0));
         tbuf.qbuf.data_size = ctrl->total_len;
@@ -728,18 +730,23 @@ TEST_F(UbsBigdataTest, HandleRxControl_InfoLenBelowMin_Rejected)
 
 TEST_F(UbsBigdataTest, HandleRxControl_InfosBytesOverflow_Rejected)
 {
-    /* 两个 info 的累计长度超出剩余空间 */
+    /* 交错布局：第二个 pair 的 info 声明长度超出 data_size 剩余空间 */
     TestBuf tbuf;
     auto *ctrl = reinterpret_cast<UbsCtrlHdr *>(tbuf.data);
     ctrl->type = UBS_READ_OFFER;
     ctrl->nsegs = 2;
     ctrl->nmempool_infos = 2;
     ctrl->inline_data_len = 0;
-    auto *segs = reinterpret_cast<UbsSeg *>(tbuf.data + UBS_CTRL_HDR_SIZE);
-    segs[0].mempool_info_len = UBS_MEMPOOL_INFO_HDR_SIZE + TEST_URMA_SEG_T_SIZE; /* 72 */
-    segs[1].mempool_info_len = UBS_MEMPOOL_INFO_HDR_SIZE + TEST_URMA_SEG_T_SIZE;
-    ctrl->total_len = UBS_CTRL_HDR_SIZE + 2 * UBS_SEG_SIZE + 72;     /* 与 data_size 一致,过 total_len 门禁 */
-    tbuf.qbuf.data_size = UBS_CTRL_HDR_SIZE + 2 * UBS_SEG_SIZE + 72; /* 第二个 info 越界 */
+    uint8_t *cursor = tbuf.data + UBS_CTRL_HDR_SIZE;
+    auto *seg0 = reinterpret_cast<UbsSeg *>(cursor);
+    seg0->mempool_info_len = UBS_MEMPOOL_INFO_HDR_SIZE + TEST_URMA_SEG_T_SIZE; /* 72 */
+    cursor += UBS_SEG_SIZE + 72;                                              /* seg0 + info0 */
+    auto *seg1 = reinterpret_cast<UbsSeg *>(cursor);
+    seg1->mempool_info_len = UBS_MEMPOOL_INFO_HDR_SIZE + TEST_URMA_SEG_T_SIZE; /* 声明 72 */
+    cursor += UBS_SEG_SIZE;                                                    /* seg1 已写 */
+    /* data_size 只给 info1 留 10B(声明 72B)→ 越界 */
+    ctrl->total_len = static_cast<uint16_t>(UBS_CTRL_HDR_SIZE + 2 * UBS_SEG_SIZE + 72 + 10);
+    tbuf.qbuf.data_size = ctrl->total_len;
     EXPECT_FALSE(UbsBigdata::HandleRxControl(RefConvert<UmqSocket, Socket>(umqSock_), &tbuf.qbuf));
 }
 

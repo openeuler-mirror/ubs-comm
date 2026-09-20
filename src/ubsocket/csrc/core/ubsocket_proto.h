@@ -91,11 +91,11 @@ struct UbsCtrlHdr {
  * info at the same array index: UbsSeg[i].mempool_info_idx == i.
  *
  * mempool_info_len: byte length of the paired ub_mempool_info_t entry that
- * follows in the mempool-info region. Required because ub_mempool_info_t is
- * now variable-length (it carries the urma_get_seg_ctx blob, which includes a
- * has_user_info extension tail on bonding devices). The receiver steps through
- * the mempool-info region by UbsSeg[i].mempool_info_len rather than by a fixed
- * stride. Reuses 2 bytes of the former resv[3], so UBS_SEG_SIZE stays 16.
+ * immediately follows this UbsSeg (interleaved layout). Required because
+ * ub_mempool_info_t is now variable-length (it carries the urma_get_seg_ctx
+ * blob, which includes a has_user_info extension tail on bonding devices). The
+ * receiver steps to the next pair by UbsSeg[i].mempool_info_len rather than by
+ * a fixed stride. Reuses 2 bytes of the former resv[3], so UBS_SEG_SIZE stays 16.
  * ------------------------------------------------------------------------- */
 #pragma pack(push, 1)
 struct UbsSeg {
@@ -157,8 +157,12 @@ enum class UbsCtrlTypeCpp : uint8_t {
 /* ---------------------------------------------------------------------------
  * Unified wire-size helpers (design §4 / §4.1).
  *
- * A control packet's data-region layout (there is no UbsHdr) is:
- *   UbsCtrlHdr | UbsSeg[nsegs] | mempool_info[nmempool_infos] | inline
+ * A control packet's data-region layout (there is no UbsHdr) is interleaved:
+ *   UbsCtrlHdr | (UbsSeg | mempool_info)[nsegs] | inline
+ * Each UbsSeg is immediately followed by its paired mempool_info entry, so the
+ * sender appends sequentially and the receiver walks a single cursor — no gap
+ * and no compaction copy. The byte total is unchanged from the previous
+ * segs-then-infos order: UBS_CTRL_HDR_SIZE + nsegs*UBS_SEG_SIZE + infos_bytes.
  * The 4064B budget and the 32-entry protocol cap are checked together through
  * the same helpers; no handwritten capacity magic numbers elsewhere.
  *
