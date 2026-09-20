@@ -2732,10 +2732,10 @@ bool UbsBigdata::TrySenderPost(int fd, const ubs_data_list_t *data_list, ssize_t
      * Only wake when at least one buf was accepted (nothing_submitted →
      * no inflight, no wake). flag=OFF: no-ops (poller not started). */
      if (GlobalSetting::UBS_TX_UNIFIED_POLL_ENABLED) {
-        TxCqePoller::Instance().NotifyInflight();
+        TxCqePoller::Instance().NotifyInflight(static_cast<uint32_t>(accepted_bufs));
         TxCqePoller::Instance().NotifyPosted();
     } else if (GlobalSetting::UBS_TX_RX_SEPARATED) {
-        TxCqePoller::Instance().NotifyPosted();
+        TxCqePoller::Instance().NotifyInflight(static_cast<uint32_t>(accepted_bufs));
     }
 
     /* Account for ALL SEND WRs just submitted to the SQ (both SMALL_DATA

@@ -145,23 +145,29 @@ TEST_F(TxRxSeparationPollerTest, ActiveSetEmpty_NoActiveSockets_ReturnsTrue)
 
 // ==================== Timer adaptation in RunInThread ====================
 
-TEST_F(TxRxSeparationPollerTest, TimerStaysAt100us_NoAdaptation)
+TEST_F(TxRxSeparationPollerTest, TimerStartsAtFastPeriod_NoAdaptation)
 {
     auto &poller = TxCqePoller::Instance();
+    /* Disable adaptive switching so background RunInThread doesn't downgrade
+     * the timer to SLOW before we read it. */
+    GlobalSetting::UBS_TX_POLLER_SLOW_SWITCH_ENABLED = false;
     ASSERT_EQ(poller.Start(), 0);
 
     struct itimerspec curr;
-    // Separated mode: TX timer 100us fixed period, no SLOW adaptation
+    // Separated mode: TX timer starts at UBS_TX_TIMER_INTERVAL_US (default 20us)
     timerfd_gettime(poller.timer_fd_, &curr);
-    EXPECT_EQ(curr.it_interval.tv_nsec, 100'000LL); // 100us
+    EXPECT_EQ(curr.it_interval.tv_nsec,
+              static_cast<long>(GlobalSetting::UBS_TX_TIMER_INTERVAL_US) * 1000LL);
 
     poller.active_count_.fetch_add(1, std::memory_order_relaxed);
     usleep(10'000);
     timerfd_gettime(poller.timer_fd_, &curr);
-    EXPECT_EQ(curr.it_interval.tv_nsec, 100'000LL); // unchanged
+    EXPECT_EQ(curr.it_interval.tv_nsec,
+              static_cast<long>(GlobalSetting::UBS_TX_TIMER_INTERVAL_US) * 1000LL); // unchanged
 
     poller.active_count_.fetch_sub(1, std::memory_order_relaxed);
     poller.Stop();
+    GlobalSetting::UBS_TX_POLLER_SLOW_SWITCH_ENABLED = true;
 }
 
 // ==================== removed_tx_events_ batch-free (H3) ====================
@@ -169,6 +175,8 @@ TEST_F(TxRxSeparationPollerTest, TimerStaysAt100us_NoAdaptation)
 TEST_F(TxRxSeparationPollerTest, RemovedTxEvents_ClearedAfterTimerFire)
 {
     auto &poller = TxCqePoller::Instance();
+    /* Disable adaptive switching so timer stays at FAST and fires quickly. */
+    GlobalSetting::UBS_TX_POLLER_SLOW_SWITCH_ENABLED = false;
     ASSERT_EQ(poller.Start(), 0);
 
     // Manually add a fake TxEpollEvent to removed_tx_events_
@@ -184,9 +192,8 @@ TEST_F(TxRxSeparationPollerTest, RemovedTxEvents_ClearedAfterTimerFire)
     EXPECT_EQ(poller.removed_tx_events_.size(), 0u);
 
     poller.Stop();
+    GlobalSetting::UBS_TX_POLLER_SLOW_SWITCH_ENABLED = true;
 }
-
-// ==================== StartSeparated failure path ====================
 
 static int g_eventfd_call_count = 0;
 static int g_saved_stop_fd = -1;

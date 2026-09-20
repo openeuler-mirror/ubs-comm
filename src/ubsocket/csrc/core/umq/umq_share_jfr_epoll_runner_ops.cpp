@@ -105,30 +105,18 @@ ALWAYS_INLINE int UmqShareJfrEpollRunnerOps::ProcessOneEvent(const struct epoll_
         }
         return 0;
     } else if (event_data.event_data.type == RUNNER_EVENT_TYPE_RX_SAFE_TIMER) {
-        /* 100us RX safe timer: polls RX CQE + rearms interrupt.
-         * In separated mode this is the primary RX driver (SHARE_JFR
-         * interrupt may not re-trigger after initial fire). */
+        /* Configurable RX safe timer (default 100us): polls RX CQEs that
+         * missed the SHARE_JFR interrupt. In separated mode this is a
+         * pure RX poll — no TxSweepOnce (TX poller owns TX CQE reaping
+         * exclusively, avoiding tx_pool_touch_mutex_ contention) and no
+         * ProcessMainUmqRearm (rearm is handled in the SHARE_JFR event
+         * path; redundant rearm here would consume the JFCE event and
+         * interfere with the next edge-triggered interrupt). */
         if (event_data.event_data.data != 0) {
             uint64_t val = 0;
             LibcApi::read(static_cast<int>(event_data.event_data.data), &val, sizeof(val));
         }
-        if (GlobalSetting::UBS_TX_RX_SEPARATED) {
-            PollMainUmqRxAll();
-            /* Safety net: sweep TX CQEs in case the TX poller thread was
-             * preempted by CPU oversubscription. try_lock inside
-             * TxSweepOnce ensures no concurrent poll with TX poller —
-             * if TX poller holds the lock, this skips harmlessly.
-             * rx_safe_timer fires at 10K/s (100us), much lower than the
-             * RX runner spin loop (100K+/s), so contention is minimal. */
-            TxCqePoller::Instance().TxSweepOnce(true, true);
-            if (!jfr_main_umq_list_.empty()) {
-                for (const auto &umq : jfr_main_umq_list_) {
-                    ProcessMainUmqRearm(umq);
-                }
-            }
-        } else {
-            PollMainUmqRxAll();
-        }
+        PollMainUmqRxAll();
         return 0;
     } else {
         UBS_VLOG_ERR("async_epoll unknown event:(events:%x, data.type:%lu)\n", event.events,
@@ -466,9 +454,19 @@ void UmqShareJfrEpollRunnerOps::RunUnifiedActiveLoop(uint64_t main_umq, int *tot
             bool progress = RxPollQuantum(main_umq, total_polled);
             /* Separated mode: skip TxSweepOnce — TX CQE reaping is handled
              * by the independent TX poller thread. Avoids tx_pool_touch_mutex_
-             * contention between RX runner and TX poller. */
+             * contention between RX runner and TX poller.
+             * But keep the spin loop alive while TX is inflight: in unified
+             * mode TxSweepOnce finds TX CQEs and keeps progress=true, so the
+             * spin loop stays hot and harvests RX CQEs (responses) with ~0us
+             * delay. In separated mode we must not call TxSweepOnce, but we
+             * can check AnyTxInflight() (single atomic load, ~1ns, no mutex)
+             * to keep spinning. Without this, the spin loop exits after 2
+             * idle rounds, and responses arriving during BACKOFF/DEEP_IDLE
+             * suffer 10-200us wakeup latency. */
             if (!GlobalSetting::UBS_TX_RX_SEPARATED) {
                 progress = TxCqePoller::Instance().TxSweepOnce(true, true) || progress;
+            } else if (TxCqePoller::Instance().AnyTxInflight()) {
+                progress = true;
             }
             if (progress) {
                 idleRounds = 0;

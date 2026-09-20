@@ -86,8 +86,8 @@ protected:
             false, std::memory_order_relaxed); /* issue#30 lifecycle latch — leaky singleton needs manual reset */
         poller.wake_fd_ = -1;
         poller.sleeping_.store(false, std::memory_order_relaxed);
-        poller.any_inflight_.store(false, std::memory_order_relaxed);
-        poller.timer_fast_ = true;
+        poller.inflight_wr_count_.store(0, std::memory_order_relaxed);
+        poller.timer_state_.store(TxCqePoller::TIMER_FAST, std::memory_order_relaxed);
         poller.orphan_event_ms_.store(0, std::memory_order_relaxed);
         ClearRetired();
         /* reaper 仍在跑（用例没走到自己的 StopReaper）也在此收割：retired_ 已清空，
@@ -476,7 +476,7 @@ TEST_F(TxUnifiedPollerTest, Registry_SlotBookkeeping_AddTwiceDelMiddle)
 TEST_F(TxUnifiedPollerTest, AnyTxInflight_DefaultFalse_AfterNotifyInflightTrue)
 {
     auto &poller = TxCqePoller::Instance();
-    poller.any_inflight_.store(false, std::memory_order_relaxed);
+    poller.inflight_wr_count_.store(0, std::memory_order_relaxed);
     EXPECT_FALSE(poller.AnyTxInflight());
 
     poller.NotifyInflight();
@@ -805,12 +805,12 @@ TEST_F(TxUnifiedPollerTest, TxSweepOnce_Stopped_ReturnsFalseNoSweep)
 }
 
 // TxSweepOnce: all sockets idle (tx_queue_avail_num_ == UBS_TX_DEPTH) →
-// returns false and clears any_inflight_ (release) so the active loop
-// can enter backoff.
-TEST_F(TxUnifiedPollerTest, TxSweepOnce_AllSocketsIdle_ReturnsFalseClearsInflight)
+// returns false. inflight_wr_count_ is NOT cleared by sweep — it is only
+// decremented by NotifyReaped when CQEs are actually reaped.
+TEST_F(TxUnifiedPollerTest, TxSweepOnce_AllSocketsIdle_ReturnsFalseInflightUntouched)
 {
     auto &poller = TxCqePoller::Instance();
-    poller.any_inflight_.store(true, std::memory_order_relaxed);
+    poller.inflight_wr_count_.store(1, std::memory_order_relaxed);
 
     UmqSocketPtr umqSock = MakeRef<UmqSocket>(TEST_FD);
     /* tx_ops_ 已是非拥有指针（ops 内嵌于 UmqSocket）：测试以栈对象注入 */
@@ -824,18 +824,20 @@ TEST_F(TxUnifiedPollerTest, TxSweepOnce_AllSocketsIdle_ReturnsFalseClearsInfligh
     MOCKER_CPP(::umq_poll).expects(exactly(0)).will(returnValue(0));
 
     EXPECT_FALSE(poller.TxSweepOnce());
-    EXPECT_FALSE(poller.AnyTxInflight());
+    /* inflight_wr_count_ stays 1 — only NotifyReaped decrements it */
+    EXPECT_TRUE(poller.AnyTxInflight());
+    poller.inflight_wr_count_.store(0, std::memory_order_relaxed);
 
     GlobalMockObject::verify();
 }
 
 // TxSweepOnce: socket with in-flight WRs and umq_poll returns 0 (empty)
 // → ForceDrainTx called once (first-empty-exit), no progress (avail
-// unchanged), returns false, clears any_inflight_.
-TEST_F(TxUnifiedPollerTest, TxSweepOnce_InflightButEmptyPoll_ReturnsFalseClearsInflight)
+// unchanged), returns false. inflight_wr_count_ NOT cleared by sweep.
+TEST_F(TxUnifiedPollerTest, TxSweepOnce_InflightButEmptyPoll_ReturnsFalseInflightUntouched)
 {
     auto &poller = TxCqePoller::Instance();
-    poller.any_inflight_.store(true, std::memory_order_relaxed);
+    poller.inflight_wr_count_.store(1, std::memory_order_relaxed);
 
     UmqSocketPtr umqSock = MakeRef<UmqSocket>(TEST_FD);
     /* tx_ops_ 已是非拥有指针（ops 内嵌于 UmqSocket）：测试以栈对象注入 */
@@ -850,7 +852,9 @@ TEST_F(TxUnifiedPollerTest, TxSweepOnce_InflightButEmptyPoll_ReturnsFalseClearsI
     MOCKER_CPP(::umq_poll).expects(exactly(1)).will(returnValue(0));
 
     EXPECT_FALSE(poller.TxSweepOnce());
-    EXPECT_FALSE(poller.AnyTxInflight());
+    /* inflight_wr_count_ stays 1 — only NotifyReaped decrements it */
+    EXPECT_TRUE(poller.AnyTxInflight());
+    poller.inflight_wr_count_.store(0, std::memory_order_relaxed);
 
     GlobalMockObject::verify();
 }
@@ -918,32 +922,33 @@ TEST_F(TxUnifiedPollerTest, RunUnifiedActiveLoop_SpinRounds1_BackoffMax1_ExitsBo
 
 // ==================== S2: RunUnifiedActiveLoop progress path ====================
 
-// RunUnifiedActiveLoop: the AnyTxInflight() continuation path is a
-// race-condition optimization — if NotifyInflight() fires between
-// TxSweepOnce() and the condition check, the loop continues for one
-// more round. However, TxSweepOnce clears any_inflight_ when there's no
-// progress, so with no registered sockets the flag is cleared on the
-// first TxSweepOnce call. This test verifies that even with
-// any_inflight_=true initially, the loop still exits within bounded
-// iterations (no infinite loop). This documents the design: the
-// AnyTxInflight flag is a one-shot hint, not a persistent spin trigger.
-TEST_F(TxUnifiedPollerTest, RunUnifiedActiveLoop_AnyInflightClearedBySweep_ExitsBounded)
+// RunUnifiedActiveLoop: with inflight_wr_count_ set, the separated-mode
+// AnyTxInflight() path keeps progress=true so the spin loop runs to
+// MAX_ACTIVE_ROUNDS (64). In unified mode TxSweepOnce returns false (no
+// sockets, no progress) but inflight_wr_count_ is NOT cleared by sweep.
+// The loop exits via MAX_IDLE_ROUNDS=2, but because inflight_wr_count_
+// stays 1, the BACKOFF path keeps looping until backoff exhausts.
+// This test verifies bounded exit — the loop does not spin forever.
+TEST_F(TxUnifiedPollerTest, RunUnifiedActiveLoop_InflightStaysSet_ExitsBounded)
 {
     GlobalSetting::UBS_SHARE_JFR_LOOP_POLL_ENABLED = true;
     GlobalSetting::UBS_TX_POLLER_ACTIVE_YIELD = false;
+    GlobalSetting::UBS_TX_RX_SEPARATED = false;
     auto &poller = TxCqePoller::Instance();
-    poller.any_inflight_.store(true, std::memory_order_relaxed);
+    poller.inflight_wr_count_.store(1, std::memory_order_relaxed);
     UmqShareJfrEpollRunnerOps ops;
 
-    // TxSweepOnce clears any_inflight_ on first call (no progress, no
-    // sockets). RxPollQuantum returns false → MAX_IDLE_ROUNDS=2 → 2 calls.
-    MOCKER_CPP(::umq_poll).expects(exactly(2)).will(returnValue(0));
+    // inflight_wr_count_ stays 1 (not cleared by TxSweepOnce), so the
+    // BACKOFF path is entered (AnyTxInflight=true). BACKOFF_MAX_US=1
+    // means it exits quickly. umq_poll is called multiple times.
+    MOCKER_CPP(::umq_poll).stubs().will(returnValue(0));
 
     ops.RunUnifiedActiveLoop(TEST_UMQ_HANDLE);
 
     GlobalMockObject::verify();
-    // Flag was cleared by TxSweepOnce
-    EXPECT_FALSE(poller.AnyTxInflight());
+    // inflight_wr_count_ NOT cleared by sweep
+    EXPECT_TRUE(poller.AnyTxInflight());
+    poller.inflight_wr_count_.store(0, std::memory_order_relaxed);
     GlobalSetting::UBS_TX_POLLER_ACTIVE_YIELD = true;
 }
 
@@ -967,7 +972,7 @@ TEST_F(TxUnifiedPollerTest, SetSleeping_IsSleeping_RoundTrip)
 // sleeping_=true), it re-checks AnyTxInflight(). If true (a post raced
 // between the last sweep and the store), it re-enters ACTIVE instead of
 // sleeping. This test verifies the recheck prevents lost wakeup by
-// setting any_inflight_ AFTER the normal break would occur, simulating
+// setting inflight_wr_count_ AFTER the normal break would occur, simulating
 // a racing NotifyInflight call. Since TxSweepOnce clears the flag when
 // there's no progress, the recheck catches a flag set by a concurrent
 // thread between TxSweepOnce and the sleeping_ store.
@@ -982,7 +987,7 @@ TEST_F(TxUnifiedPollerTest, RunUnifiedActiveLoop_LostWakeupRecheck_SleepingStays
     GlobalSetting::UBS_SHARE_JFR_LOOP_POLL_ENABLED = true;
     GlobalSetting::UBS_TX_POLLER_ACTIVE_YIELD = false;
     auto &poller = TxCqePoller::Instance();
-    poller.any_inflight_.store(false, std::memory_order_relaxed);
+    poller.inflight_wr_count_.store(0, std::memory_order_relaxed);
     poller.SetSleeping(false, std::memory_order_relaxed);
     UmqShareJfrEpollRunnerOps ops;
 
@@ -1056,7 +1061,7 @@ TEST_F(TxUnifiedPollerTest, RunUnifiedActiveLoop_DeepIdle_SleepingStaysTrue)
     GlobalSetting::UBS_SHARE_JFR_LOOP_POLL_ENABLED = true;
     GlobalSetting::UBS_TX_POLLER_ACTIVE_YIELD = false;
     auto &poller = TxCqePoller::Instance();
-    poller.any_inflight_.store(false, std::memory_order_relaxed);
+    poller.inflight_wr_count_.store(0, std::memory_order_relaxed);
     poller.SetSleeping(false, std::memory_order_relaxed);
     UmqShareJfrEpollRunnerOps ops;
 
@@ -1099,7 +1104,7 @@ TEST_F(TxUnifiedPollerTest, RunUnifiedActiveLoop_TxOnly_SpinRounds1_BackoffMax1_
 // --- Start() with flag=ON: timer starts at 100us (FAST) ---
 // Note: cannot verify timerfd_gettime here because Start() registers the
 // timer onto the SHARE_JFR_RX_RUNNER which may fire PollAllSockets
-// (empty active set) and switch to SLOW before we read. Verify timer_fast_
+// (empty active set) and switch to SLOW before we read. Verify timer_state_
 // instead — Start() explicitly sets it to true.
 TEST_F(TxUnifiedPollerTest, Start_UnifiedEnabled_TimerFastInitTrue)
 {
@@ -1111,7 +1116,7 @@ TEST_F(TxUnifiedPollerTest, Start_UnifiedEnabled_TimerFastInitTrue)
     GlobalSetting::UBS_TX_UNIFIED_POLL_ENABLED = true;
     /* FALLBACK_MS=0 disables adaptive SLOW switching (MaybeSwitchToSlow
      * early-returns), so the background runner thread cannot flip
-     * timer_fast_ to false before we read it. Without this, the 100us
+     * timer_state_ to false before we read it. Without this, the 100us
      * timer fires PollAllSockets→MaybeSwitchToSlow on an empty active
      * set and races the EXPECT_TRUE below. */
     GlobalSetting::UBS_TX_POLLER_FALLBACK_MS = 0;
@@ -1119,7 +1124,7 @@ TEST_F(TxUnifiedPollerTest, Start_UnifiedEnabled_TimerFastInitTrue)
     LibcApi::read_ptr = ::read;
 
     ASSERT_EQ(poller.Start(), 0);
-    EXPECT_TRUE(poller.timer_fast_); /* starts in FAST; SLOW switch disabled */
+    EXPECT_EQ(poller.timer_state_.load(), TxCqePoller::TIMER_FAST); /* starts in FAST; SLOW switch disabled */
     ClearRetired();
     poller.Stop();
     LibcApi::close_ptr = nullptr;
@@ -1140,13 +1145,13 @@ TEST_F(TxUnifiedPollerTest, Start_UnifiedDisabled_TimerFastInitTrue)
     poller.wake_fd_ = -1;
     GlobalSetting::UBS_TX_UNIFIED_POLL_ENABLED = false;
     /* FALLBACK_MS=0 disables adaptive SLOW switching so the background
-     * runner thread cannot flip timer_fast_ before we read it. */
+     * runner thread cannot flip timer_state_ before we read it. */
     GlobalSetting::UBS_TX_POLLER_FALLBACK_MS = 0;
     LibcApi::close_ptr = ::close;
     LibcApi::read_ptr = ::read;
 
     ASSERT_EQ(poller.Start(), 0);
-    EXPECT_TRUE(poller.timer_fast_); /* starts in FAST; SLOW switch disabled */
+    EXPECT_EQ(poller.timer_state_.load(), TxCqePoller::TIMER_FAST); /* starts in FAST; SLOW switch disabled */
 
     ClearRetired();
     poller.Stop();
@@ -1174,7 +1179,7 @@ TEST_F(TxUnifiedPollerTest, PollAllSockets_EmptyActiveSet_FlagOn_SwitchesToSlow)
     fast.it_interval.tv_nsec = static_cast<long>(GlobalSetting::UBS_TX_POLLER_FAST_PERIOD_US) * 1000L;
     timerfd_settime(tfd, 0, &fast, nullptr);
     poller.timer_fd_ = tfd;
-    poller.timer_fast_ = true;
+    poller.timer_state_.store(TxCqePoller::TIMER_FAST, std::memory_order_relaxed);
 
     MOCKER_CPP(::umq_poll).expects(exactly(0)).will(returnValue(0));
     poller.PollAllSockets();
@@ -1183,12 +1188,12 @@ TEST_F(TxUnifiedPollerTest, PollAllSockets_EmptyActiveSet_FlagOn_SwitchesToSlow)
     ASSERT_EQ(timerfd_gettime(tfd, &curr), 0);
     EXPECT_EQ(curr.it_interval.tv_sec, 0);
     EXPECT_EQ(curr.it_interval.tv_nsec, static_cast<long>(GlobalSetting::UBS_TX_POLLER_FALLBACK_MS) * 1000 * 1000);
-    EXPECT_FALSE(poller.timer_fast_);
+    EXPECT_EQ(poller.timer_state_.load(), TxCqePoller::TIMER_SLOW);
 
     LibcApi::read_ptr = nullptr;
     close(tfd);
     poller.timer_fd_ = -1;
-    poller.timer_fast_ = true;
+    poller.timer_state_.store(TxCqePoller::TIMER_FAST, std::memory_order_relaxed);
     GlobalSetting::UBS_TX_UNIFIED_POLL_ENABLED = false;
     GlobalSetting::UBS_TX_POLLER_SLOW_SWITCH_ENABLED = false;
     GlobalMockObject::verify();
@@ -1211,7 +1216,7 @@ TEST_F(TxUnifiedPollerTest, PollAllSockets_EmptyActiveSet_SwitchesTimerToSlow)
     fast.it_interval.tv_nsec = static_cast<long>(GlobalSetting::UBS_TX_POLLER_FAST_PERIOD_US) * 1000L;
     timerfd_settime(tfd, 0, &fast, nullptr);
     poller.timer_fd_ = tfd;
-    poller.timer_fast_ = true;
+    poller.timer_state_.store(TxCqePoller::TIMER_FAST, std::memory_order_relaxed);
 
     MOCKER_CPP(::umq_poll).expects(exactly(0)).will(returnValue(0));
     poller.PollAllSockets();
@@ -1220,12 +1225,12 @@ TEST_F(TxUnifiedPollerTest, PollAllSockets_EmptyActiveSet_SwitchesTimerToSlow)
     ASSERT_EQ(timerfd_gettime(tfd, &curr), 0);
     EXPECT_EQ(curr.it_interval.tv_sec, 0);
     EXPECT_EQ(curr.it_interval.tv_nsec, static_cast<long>(GlobalSetting::UBS_TX_POLLER_FALLBACK_MS) * 1000 * 1000);
-    EXPECT_FALSE(poller.timer_fast_);
+    EXPECT_EQ(poller.timer_state_.load(), TxCqePoller::TIMER_SLOW);
 
     LibcApi::read_ptr = nullptr;
     close(tfd);
     poller.timer_fd_ = -1;
-    poller.timer_fast_ = true;
+    poller.timer_state_.store(TxCqePoller::TIMER_FAST, std::memory_order_relaxed);
     GlobalSetting::UBS_TX_POLLER_SLOW_SWITCH_ENABLED = false;
     GlobalMockObject::verify();
 }
@@ -1245,7 +1250,7 @@ TEST_F(TxUnifiedPollerTest, MarkActive_SlowTimer_SwitchesToFast)
     slow.it_interval.tv_nsec = slow.it_value.tv_nsec;
     timerfd_settime(tfd, 0, &slow, nullptr);
     poller.timer_fd_ = tfd;
-    poller.timer_fast_ = false;
+    poller.timer_state_.store(TxCqePoller::TIMER_SLOW, std::memory_order_relaxed);
 
     UmqSocketPtr umqSock = MakeRef<UmqSocket>(TEST_FD);
     SocketPtr sock = RefConvert<UmqSocket, Socket>(umqSock);
@@ -1255,18 +1260,18 @@ TEST_F(TxUnifiedPollerTest, MarkActive_SlowTimer_SwitchesToFast)
     ASSERT_EQ(timerfd_gettime(tfd, &curr), 0);
     EXPECT_EQ(curr.it_interval.tv_sec, 0);
     EXPECT_EQ(curr.it_interval.tv_nsec, static_cast<long>(GlobalSetting::UBS_TX_POLLER_FAST_PERIOD_US) * 1000L); /* back to FAST */
-    EXPECT_TRUE(poller.timer_fast_);
+    EXPECT_EQ(poller.timer_state_.load(), TxCqePoller::TIMER_FAST);
 
     close(tfd);
     poller.timer_fd_ = -1;
-    poller.timer_fast_ = true;
+    poller.timer_state_.store(TxCqePoller::TIMER_FAST, std::memory_order_relaxed);
     ClearActiveSet(poller);
     GlobalMockObject::verify();
 }
 
 // --- FALLBACK_MS >= 1000 must be normalized to tv_sec/tv_nsec (a raw
 // nsec-only value >= 1e9 makes timerfd_settime fail with EINVAL, which must
-// not silently leave timer_fast_ inconsistent) ---
+// not silently leave timer_state_ inconsistent) ---
 TEST_F(TxUnifiedPollerTest, PollAllSockets_EmptyActiveSet_FallbackMsAbove1000_NormalizesSecNsec)
 {
     auto &poller = TxCqePoller::Instance();
@@ -1283,7 +1288,7 @@ TEST_F(TxUnifiedPollerTest, PollAllSockets_EmptyActiveSet_FallbackMsAbove1000_No
     fast.it_interval.tv_nsec = static_cast<long>(GlobalSetting::UBS_TX_POLLER_FAST_PERIOD_US) * 1000L;
     timerfd_settime(tfd, 0, &fast, nullptr);
     poller.timer_fd_ = tfd;
-    poller.timer_fast_ = true;
+    poller.timer_state_.store(TxCqePoller::TIMER_FAST, std::memory_order_relaxed);
 
     MOCKER_CPP(::umq_poll).expects(exactly(0)).will(returnValue(0));
     poller.PollAllSockets();
@@ -1292,12 +1297,12 @@ TEST_F(TxUnifiedPollerTest, PollAllSockets_EmptyActiveSet_FallbackMsAbove1000_No
     ASSERT_EQ(timerfd_gettime(tfd, &curr), 0);
     EXPECT_EQ(curr.it_interval.tv_sec, 1);
     EXPECT_EQ(curr.it_interval.tv_nsec, 500'000'000L);
-    EXPECT_FALSE(poller.timer_fast_);
+    EXPECT_EQ(poller.timer_state_.load(), TxCqePoller::TIMER_SLOW);
 
     LibcApi::read_ptr = nullptr;
     close(tfd);
     poller.timer_fd_ = -1;
-    poller.timer_fast_ = true;
+    poller.timer_state_.store(TxCqePoller::TIMER_FAST, std::memory_order_relaxed);
     GlobalSetting::UBS_TX_POLLER_FALLBACK_MS = 100;
     GlobalSetting::UBS_TX_POLLER_SLOW_SWITCH_ENABLED = false;
     GlobalMockObject::verify();
@@ -1320,7 +1325,7 @@ TEST_F(TxUnifiedPollerTest, PollAllSockets_EmptyActiveSet_FallbackMsZero_KeepsFa
     fast.it_interval.tv_nsec = static_cast<long>(GlobalSetting::UBS_TX_POLLER_FAST_PERIOD_US) * 1000L;
     timerfd_settime(tfd, 0, &fast, nullptr);
     poller.timer_fd_ = tfd;
-    poller.timer_fast_ = true;
+    poller.timer_state_.store(TxCqePoller::TIMER_FAST, std::memory_order_relaxed);
 
     MOCKER_CPP(::umq_poll).expects(exactly(0)).will(returnValue(0));
     poller.PollAllSockets();
@@ -1329,12 +1334,12 @@ TEST_F(TxUnifiedPollerTest, PollAllSockets_EmptyActiveSet_FallbackMsZero_KeepsFa
     ASSERT_EQ(timerfd_gettime(tfd, &curr), 0);
     EXPECT_EQ(curr.it_interval.tv_sec, 0);
     EXPECT_EQ(curr.it_interval.tv_nsec, static_cast<long>(GlobalSetting::UBS_TX_POLLER_FAST_PERIOD_US) * 1000L); /* still FAST */
-    EXPECT_TRUE(poller.timer_fast_);
+    EXPECT_EQ(poller.timer_state_.load(), TxCqePoller::TIMER_FAST);
 
     LibcApi::read_ptr = nullptr;
     close(tfd);
     poller.timer_fd_ = -1;
-    poller.timer_fast_ = true;
+    poller.timer_state_.store(TxCqePoller::TIMER_FAST, std::memory_order_relaxed);
     GlobalSetting::UBS_TX_POLLER_FALLBACK_MS = 100;
     GlobalMockObject::verify();
 }
@@ -1364,7 +1369,7 @@ TEST_F(TxUnifiedPollerTest, PollAllSockets_BusyActiveSocket_KeepsFast)
     fast.it_interval.tv_nsec = static_cast<long>(GlobalSetting::UBS_TX_POLLER_FAST_PERIOD_US) * 1000L;
     timerfd_settime(tfd, 0, &fast, nullptr);
     poller.timer_fd_ = tfd;
-    poller.timer_fast_ = true;
+    poller.timer_state_.store(TxCqePoller::TIMER_FAST, std::memory_order_relaxed);
 
     MOCKER_CPP(::umq_poll).expects(exactly(1)).will(returnValue(0)); /* ForceDrainTx only */
     poller.PollAllSockets();
@@ -1372,12 +1377,12 @@ TEST_F(TxUnifiedPollerTest, PollAllSockets_BusyActiveSocket_KeepsFast)
     struct itimerspec curr{};
     ASSERT_EQ(timerfd_gettime(tfd, &curr), 0);
     EXPECT_EQ(curr.it_interval.tv_nsec, static_cast<long>(GlobalSetting::UBS_TX_POLLER_FAST_PERIOD_US) * 1000L); /* still FAST */
-    EXPECT_TRUE(poller.timer_fast_);
+    EXPECT_EQ(poller.timer_state_.load(), TxCqePoller::TIMER_FAST);
 
     LibcApi::read_ptr = nullptr;
     close(tfd);
     poller.timer_fd_ = -1;
-    poller.timer_fast_ = true;
+    poller.timer_state_.store(TxCqePoller::TIMER_FAST, std::memory_order_relaxed);
     GlobalMockObject::verify();
 }
 
@@ -1643,7 +1648,7 @@ TEST_F(TxUnifiedPollerTest, SweepOrphanPools_Empty_ReturnsFalse)
 TEST_F(TxUnifiedPollerTest, TxSweepOnce_QuickPoll_CallsQuickPollTx)
 {
     auto &poller = TxCqePoller::Instance();
-    poller.any_inflight_.store(true, std::memory_order_relaxed);
+    poller.inflight_wr_count_.store(1, std::memory_order_relaxed);
 
     UmqSocketPtr umqSock = MakeRef<UmqSocket>(TEST_FD);
     UmqTxOps txOps(TEST_FD, TEST_UMQ_HANDLE);
@@ -1655,7 +1660,9 @@ TEST_F(TxUnifiedPollerTest, TxSweepOnce_QuickPoll_CallsQuickPollTx)
 
     MOCKER_CPP(::umq_poll).expects(exactly(1)).will(returnValue(0));
     EXPECT_FALSE(poller.TxSweepOnce(true, true)); // quick_poll=true
-    EXPECT_FALSE(poller.AnyTxInflight());
+    /* inflight_wr_count_ NOT cleared by sweep */
+    EXPECT_TRUE(poller.AnyTxInflight());
+    poller.inflight_wr_count_.store(0, std::memory_order_relaxed);
     GlobalMockObject::verify();
 }
 
@@ -1663,7 +1670,7 @@ TEST_F(TxUnifiedPollerTest, TxSweepOnce_QuickPoll_CallsQuickPollTx)
 TEST_F(TxUnifiedPollerTest, TxSweepOnce_SweepOrphan_CallsSweepOrphanPools)
 {
     auto &poller = TxCqePoller::Instance();
-    poller.any_inflight_.store(true, std::memory_order_relaxed);
+    poller.inflight_wr_count_.store(1, std::memory_order_relaxed);
     poller.stopped_.store(false, std::memory_order_relaxed);
     poller.orphan_event_ms_.store(1, std::memory_order_relaxed); /* arm the gate: old ts → passes the settle check */
 
@@ -1683,7 +1690,7 @@ TEST_F(TxUnifiedPollerTest, TxSweepOnce_SweepOrphan_CallsSweepOrphanPools)
         Locker lock(poller.mutex_);
         poller.orphan_main_umqs_.clear();
     }
-    poller.any_inflight_.store(false, std::memory_order_relaxed);
+    poller.inflight_wr_count_.store(0, std::memory_order_relaxed);
 }
 
 // --- RetireSweep: socket not drained (umqSock != nullptr, RetireStep returns false) ---
@@ -1731,11 +1738,11 @@ TEST_F(TxUnifiedPollerTest, DrainPending_Empty_NoOp)
 TEST_F(TxUnifiedPollerTest, NotifyInflight_SetAndQuery)
 {
     auto &poller = TxCqePoller::Instance();
-    poller.any_inflight_.store(false, std::memory_order_relaxed);
+    poller.inflight_wr_count_.store(0, std::memory_order_relaxed);
     EXPECT_FALSE(poller.AnyTxInflight());
     poller.NotifyInflight();
     EXPECT_TRUE(poller.AnyTxInflight());
-    poller.any_inflight_.store(false, std::memory_order_relaxed);
+    poller.inflight_wr_count_.store(0, std::memory_order_relaxed);
 }
 
 // ==================== Error path coverage ====================
@@ -1951,7 +1958,7 @@ TEST_F(TxUnifiedPollerTest, TxSweepOnce_NullSockBase_RetainOrDropNull)
 {
     auto &poller = TxCqePoller::Instance();
     poller.stopped_.store(false, std::memory_order_relaxed);
-    poller.any_inflight_.store(true, std::memory_order_relaxed);
+    poller.inflight_wr_count_.store(1, std::memory_order_relaxed);
 
     // Add a socket to active that RefDynamicCast<SocketBase> returns nullptr
     // This is hard to achieve with UmqSocket (which IS a SocketBase).
@@ -1961,7 +1968,9 @@ TEST_F(TxUnifiedPollerTest, TxSweepOnce_NullSockBase_RetainOrDropNull)
 
     MOCKER_CPP(::umq_poll).expects(exactly(0)).will(returnValue(0));
     EXPECT_FALSE(poller.TxSweepOnce());
-    EXPECT_FALSE(poller.AnyTxInflight());
+    /* inflight_wr_count_ NOT cleared by sweep */
+    EXPECT_TRUE(poller.AnyTxInflight());
+    poller.inflight_wr_count_.store(0, std::memory_order_relaxed);
     GlobalMockObject::verify();
 }
 
@@ -1970,7 +1979,7 @@ TEST_F(TxUnifiedPollerTest, TxSweepOnce_DeregisteredSocket_Dropped)
 {
     auto &poller = TxCqePoller::Instance();
     poller.stopped_.store(false, std::memory_order_relaxed);
-    poller.any_inflight_.store(true, std::memory_order_relaxed);
+    poller.inflight_wr_count_.store(1, std::memory_order_relaxed);
 
     UmqSocketPtr umqSock = MakeRef<UmqSocket>(TEST_FD);
     UmqTxOps txOps(TEST_FD, TEST_UMQ_HANDLE);
@@ -1984,7 +1993,9 @@ TEST_F(TxUnifiedPollerTest, TxSweepOnce_DeregisteredSocket_Dropped)
     poller.TxSweepOnce();
     GlobalMockObject::verify();
     EXPECT_EQ(poller.ActiveCount(), 0u);
-    EXPECT_FALSE(poller.AnyTxInflight());
+    /* inflight_wr_count_ NOT cleared by sweep */
+    EXPECT_TRUE(poller.AnyTxInflight());
+    poller.inflight_wr_count_.store(0, std::memory_order_relaxed);
 }
 
 // --- TxSweepOnce: inflight socket with progress (avail increases) ---
@@ -1992,7 +2003,7 @@ TEST_F(TxUnifiedPollerTest, TxSweepOnce_InflightWithProgress_ReturnsTrue)
 {
     auto &poller = TxCqePoller::Instance();
     poller.stopped_.store(false, std::memory_order_relaxed);
-    poller.any_inflight_.store(true, std::memory_order_relaxed);
+    poller.inflight_wr_count_.store(1, std::memory_order_relaxed);
 
     UmqSocketPtr umqSock = MakeRef<UmqSocket>(TEST_FD);
     UmqTxOps txOps(TEST_FD, TEST_UMQ_HANDLE);
@@ -2005,10 +2016,10 @@ TEST_F(TxUnifiedPollerTest, TxSweepOnce_InflightWithProgress_ReturnsTrue)
     // umq_poll returns 1 (CQE reclaimed) → avail increases → progress
     MOCKER_CPP(::umq_poll).stubs().will(returnValue(0));
     EXPECT_FALSE(poller.TxSweepOnce(false, false));
-    poller.any_inflight_.store(true, std::memory_order_relaxed);
+    poller.inflight_wr_count_.store(1, std::memory_order_relaxed);
     EXPECT_TRUE(poller.AnyTxInflight());
     GlobalMockObject::verify();
-    poller.any_inflight_.store(false, std::memory_order_relaxed);
+    poller.inflight_wr_count_.store(0, std::memory_order_relaxed);
 }
 
 // --- SweepOrphanPools with registered umq and umq_poll returning CQEs ---
@@ -2305,14 +2316,16 @@ TEST_F(TxUnifiedPollerTest, TxSweepOnce_SockBaseNull_RetainOrDropNull)
 {
     auto &poller = TxCqePoller::Instance();
     poller.stopped_.store(false, std::memory_order_relaxed);
-    poller.any_inflight_.store(true, std::memory_order_relaxed);
+    poller.inflight_wr_count_.store(1, std::memory_order_relaxed);
 
     // Create a non-SocketBase socket is impossible (SocketBase is abstract).
     // Instead, test the null sock path directly
     poller.active_local_.push_back(SocketPtr()); // null
     MOCKER_CPP(::umq_poll).expects(exactly(0)).will(returnValue(0));
     EXPECT_FALSE(poller.TxSweepOnce());
-    EXPECT_FALSE(poller.AnyTxInflight());
+    /* inflight_wr_count_ NOT cleared by sweep */
+    EXPECT_TRUE(poller.AnyTxInflight());
+    poller.inflight_wr_count_.store(0, std::memory_order_relaxed);
     GlobalMockObject::verify();
 }
 
@@ -2321,7 +2334,7 @@ TEST_F(TxUnifiedPollerTest, TxSweepOnce_QuickPollTrue_Inflight)
 {
     auto &poller = TxCqePoller::Instance();
     poller.stopped_.store(false, std::memory_order_relaxed);
-    poller.any_inflight_.store(true, std::memory_order_relaxed);
+    poller.inflight_wr_count_.store(1, std::memory_order_relaxed);
 
     UmqSocketPtr umqSock = MakeRef<UmqSocket>(TEST_FD);
     UmqTxOps txOps(TEST_FD, TEST_UMQ_HANDLE);
@@ -2333,7 +2346,9 @@ TEST_F(TxUnifiedPollerTest, TxSweepOnce_QuickPollTrue_Inflight)
 
     MOCKER_CPP(::umq_poll).expects(exactly(1)).will(returnValue(0));
     EXPECT_FALSE(poller.TxSweepOnce(false, true)); // quick_poll=true
-    EXPECT_FALSE(poller.AnyTxInflight());
+    /* inflight_wr_count_ NOT cleared by sweep */
+    EXPECT_TRUE(poller.AnyTxInflight());
+    poller.inflight_wr_count_.store(0, std::memory_order_relaxed);
     GlobalMockObject::verify();
 }
 
@@ -2495,7 +2510,7 @@ TEST_F(TxUnifiedPollerTest, TxSweepOnce_AvailIncreases_Progress)
 {
     auto &poller = TxCqePoller::Instance();
     poller.stopped_.store(false, std::memory_order_relaxed);
-    poller.any_inflight_.store(true, std::memory_order_relaxed);
+    poller.inflight_wr_count_.store(1, std::memory_order_relaxed);
 
     UmqSocketPtr umqSock = MakeRef<UmqSocket>(TEST_FD);
     UmqTxOps txOps(TEST_FD, TEST_UMQ_HANDLE);
@@ -2508,7 +2523,7 @@ TEST_F(TxUnifiedPollerTest, TxSweepOnce_AvailIncreases_Progress)
     MOCKER_CPP(::umq_poll).stubs().will(returnValue(0));
     poller.TxSweepOnce(false, false);
     GlobalMockObject::verify();
-    poller.any_inflight_.store(false, std::memory_order_relaxed);
+    poller.inflight_wr_count_.store(0, std::memory_order_relaxed);
 }
 
 // =================--- TxSweepOnce: quick_poll with progress ---=================
@@ -2517,7 +2532,7 @@ TEST_F(TxUnifiedPollerTest, TxSweepOnce_QuickPoll_Progress)
 {
     auto &poller = TxCqePoller::Instance();
     poller.stopped_.store(false, std::memory_order_relaxed);
-    poller.any_inflight_.store(true, std::memory_order_relaxed);
+    poller.inflight_wr_count_.store(1, std::memory_order_relaxed);
 
     UmqSocketPtr umqSock = MakeRef<UmqSocket>(TEST_FD);
     UmqTxOps txOps(TEST_FD, TEST_UMQ_HANDLE);
@@ -2530,7 +2545,7 @@ TEST_F(TxUnifiedPollerTest, TxSweepOnce_QuickPoll_Progress)
     MOCKER_CPP(::umq_poll).stubs().will(returnValue(0));
     poller.TxSweepOnce(true, true); // sweep_orphan=true, quick_poll=true
     GlobalMockObject::verify();
-    poller.any_inflight_.store(false, std::memory_order_relaxed);
+    poller.inflight_wr_count_.store(0, std::memory_order_relaxed);
 }
 
 // ==================== issue #30 fixes: lifecycle / guards / pool gate ====================

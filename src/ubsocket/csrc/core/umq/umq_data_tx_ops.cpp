@@ -178,10 +178,10 @@ int DataTxOps::PostSend(const SocketPtr &sock, uintptr_t buf, uint32_t batch, co
          * both mark inflight and wake the poller via eventfd. flag=OFF:
          * NotifyInflight/NotifyPosted are no-ops (poller not started). */
         if (GlobalSetting::UBS_TX_UNIFIED_POLL_ENABLED) {
-            TxCqePoller::Instance().NotifyInflight();
+            TxCqePoller::Instance().NotifyInflight(batch);
             TxCqePoller::Instance().NotifyPosted();
         } else if (GlobalSetting::UBS_TX_RX_SEPARATED) {
-            TxCqePoller::Instance().NotifyPosted();
+            TxCqePoller::Instance().NotifyInflight(batch);
         }
     } else if (bad_qbuf != nullptr) {
         const bool all_failed = bad_qbuf == tx_buf_list;
@@ -278,6 +278,7 @@ int DataTxOps::PostSend(const SocketPtr &sock, uintptr_t buf, uint32_t batch, co
                 UBS_VLOG_ERR("failed to locate brpc block for bad TX data %p, fd: %d\n", cur->buf_data, OwnerFd());
             }
         }
+        uint32_t posted_wr_cnt = 0;
         if (bad_qbuf == tx_buf_list) {
             // 全部 post 失败, 恢复状态
             unsolicited_wr_num_ = _unsolicited_wr_num;
@@ -294,6 +295,7 @@ int DataTxOps::PostSend(const SocketPtr &sock, uintptr_t buf, uint32_t batch, co
             uint32_t buf_num = 0;
             tx_total_len -= HandleBadQBuf(sock, tx_buf_list, bad_qbuf, head_qbuf, batch, _unsolicited_wr_num,
                                           _unsolicited_bytes, _unsignaled_wr_num, &buf_num);
+            posted_wr_cnt = buf_num;
             if (GlobalSetting::UBS_MONITOR_ENABLE && buf_num > 0) {
                 SocketBasePtr sockptr = RefConvert<Socket, SocketBase>(sock);
                 if (auto *mgr = sockptr->GetStatsMgr()) {
@@ -306,10 +308,10 @@ int DataTxOps::PostSend(const SocketPtr &sock, uintptr_t buf, uint32_t batch, co
         /* Partial success: some WRs were posted, so mark inflight and
          * wake the poller. Same cross-thread path as full success. */
         if (GlobalSetting::UBS_TX_UNIFIED_POLL_ENABLED) {
-            TxCqePoller::Instance().NotifyInflight();
+            TxCqePoller::Instance().NotifyInflight(posted_wr_cnt);
             TxCqePoller::Instance().NotifyPosted();
         } else if (GlobalSetting::UBS_TX_RX_SEPARATED) {
-            TxCqePoller::Instance().NotifyPosted();
+            TxCqePoller::Instance().NotifyInflight(posted_wr_cnt);
         }
         if (flagEIO == 1) {
             UBS_VLOG_ERR("write failed, destroy UB\n");

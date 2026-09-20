@@ -130,13 +130,13 @@ int TxCqePoller::Start()
 
     stopped_ = false;
     sleeping_.store(false, std::memory_order_relaxed);
-    any_inflight_.store(false, std::memory_order_relaxed);
+    inflight_wr_count_.store(0, std::memory_order_relaxed);
     /* Both flag=ON and flag=OFF start in FAST. Resetting active_local_ here
      * (instead of Stop) is race-free: the timer is not yet registered on the
      * runner epoll, so no sweep can be iterating it. Stale entries may exist
      * from before Stop() (Stop cannot touch the sweep thread's private
      * vector while the runner might be mid-sweep). */
-    timer_fast_.store(true, std::memory_order_relaxed);
+    timer_state_.store(TimerState::TIMER_FAST, std::memory_order_relaxed);
     if (!active_local_.empty()) {
         active_count_.fetch_sub(active_local_.size(), std::memory_order_relaxed);
         active_local_.clear();
@@ -237,8 +237,8 @@ int TxCqePoller::StartSeparated()
 
     stopped_ = false;
     sleeping_.store(false, std::memory_order_relaxed);
-    any_inflight_.store(false, std::memory_order_relaxed);
-    timer_fast_.store(true, std::memory_order_relaxed);
+    inflight_wr_count_.store(0, std::memory_order_relaxed);
+    timer_state_.store(TimerState::TIMER_FAST, std::memory_order_relaxed);
     if (!active_local_.empty()) {
         active_count_.fetch_sub(active_local_.size(), std::memory_order_relaxed);
         active_local_.clear();
@@ -255,7 +255,7 @@ int TxCqePoller::StartSeparated()
         own_epoll_fd_ = -1;
     });
 
-    // 2. Create timer_fd (100us — separated mode fixed period, no SLOW switch)
+    // 2. Create timer_fd (adaptive: FAST/MEDIUM/SLOW tri-state)
     timer_fd_ = timerfd_create(CLOCK_MONOTONIC, TFD_NONBLOCK | TFD_CLOEXEC);
     if (timer_fd_ < 0) {
         UBS_VLOG_ERR("StartSeparated timerfd_create failed: %d.\n", errno);
@@ -265,9 +265,11 @@ int TxCqePoller::StartSeparated()
         LibcApi::close(timer_fd_);
         timer_fd_ = -1;
     });
-    // TX timer: configurable interval (default 100us) — burst CQE兜底收割。
-    // TX poller 独占 tx_pool_touch_mutex_（RX runner 不调 TxSweepOnce），
-    // try_lock 永远成功。100us 频率 (10K/s) × ~1us/sweep = ~1% CPU 空闲开销。
+    // TX timer: tri-state adaptive — FAST (UBS_TX_TIMER_INTERVAL_US, default
+    // 100us) when active + CQEs reaped; MEDIUM (UBS_TX_POLLER_MEDIUM_MS,
+    // default 1ms) when active but no CQEs; SLOW (UBS_TX_POLLER_FALLBACK_MS,
+    // default 100ms) when active set empty. MarkActive upgrades to FAST on
+    // every post. TX interrupt is the primary CQE reaper; timer is fallback.
     const uint64_t tx_interval_ns = static_cast<uint64_t>(GlobalSetting::UBS_TX_TIMER_INTERVAL_US) * 1000ULL;
     struct itimerspec interval;
     interval.it_value.tv_sec = 0;
@@ -480,6 +482,7 @@ void TxCqePoller::SetTimerPeriod(int ms) noexcept
     interval.it_interval.tv_sec = 0;
     interval.it_interval.tv_nsec = static_cast<int64_t>(ms) * 1'000'000LL;
     (void)timerfd_settime(timer_fd_, 0, &interval, nullptr);
+    timer_state_.store(TimerState::TIMER_SLOW, std::memory_order_relaxed);
 }
 
 bool TxCqePoller::ActiveSetEmpty() const noexcept
@@ -580,12 +583,14 @@ void TxCqePoller::ProcessTxInterrupt(uint64_t main_umq, uint32_t tp_idx) noexcep
         }
     } // lock released
 
-    // Step 2: reap TX CQEs via umq_poll (O(CQE count)), not SweepAllSockets
-    // (O(N=512 sockets)). SweepAllSockets copies all SocketPtrs and calls
-    // ForceDrainTx per socket — too slow under high concurrency, causing
-    // READ CQE stalls and OOO meltdown. TxSweepOnce does umq_poll(TX) +
-    // HandleTxCompletion, same path as RX runner spin.
-    TxSweepOnce(true, true);
+    // Step 2: reap TX CQEs for this specific tp_idx (per-jetty interrupt).
+    // PollUmqTxByTpIdx does a single umq_poll with FLAG_TP_HANDLE_IDX —
+    // O(CQE count) instead of TxSweepOnce's O(active set size). Full CQE
+    // processing (ProcessTxCqe, HandleTxCompletion, NotifyReaped,
+    // tx_queue_avail_num_ update, NotifyWritable) is reused via
+    // PollUmqTxInternal. RetryPendingReads / SweepExpired / orphan sweep
+    // are covered by the adaptive timer (20us/1ms/100ms).
+    (void)umq::UmqTxHelper::PollUmqTxByTpIdx(main_umq, tp_idx);
 
     // Step 3: rearm (non-solicited: all TX CQEs trigger, not just SOLICITED-flagged)
     umq_interrupt_option_t tx_option = {
@@ -759,9 +764,27 @@ void TxCqePoller::Stop()
     }
 }
 
-void TxCqePoller::NotifyInflight() noexcept
+void TxCqePoller::NotifyInflight(uint32_t count) noexcept
 {
-    any_inflight_.store(true, std::memory_order_release);
+    if (count == 0) {
+        return;
+    }
+    inflight_wr_count_.fetch_add(count, std::memory_order_acq_rel);
+    MaybeSwitchToFast();
+}
+
+void TxCqePoller::NotifyReaped(uint32_t count) noexcept
+{
+    if (count == 0) {
+        return;
+    }
+    /* fetch_sub with clamping: underflow should never happen (more CQEs than
+     * posts implies a counting bug), but clamp at 0 to avoid a huge false
+     * positive on wrap-around. */
+    uint32_t prev = inflight_wr_count_.fetch_sub(count, std::memory_order_acq_rel);
+    if (prev < count) {
+        inflight_wr_count_.store(0, std::memory_order_release);
+    }
 }
 
 void TxCqePoller::MarkActive(Socket *sock) noexcept
@@ -798,13 +821,9 @@ void TxCqePoller::MarkActive(Socket *sock) noexcept
     do {
         sock->tx_poller_next_.store(head, std::memory_order_relaxed);
     } while (!pending_head_.compare_exchange_weak(head, sock, std::memory_order_release, std::memory_order_relaxed));
-    /* Dekker with MaybeSwitchToSlow's FAST->SLOW switch: pairs with the
-     * seq_cst fence after its timer_fast_.store(false) — either its
-     * ActiveCount() recheck observes the count++ above (and it re-arms) or
-     * the timer_fast_ load inside MaybeSwitchToFast observes its
-     * store(false) (and we re-arm). Without this fence the relaxed count
-     * RMW plus the release/acquire timer_fast_ allow BOTH loads to read
-     * stale (store buffering), leaving the timer stuck at SLOW while a
+    /* Dekker with MaybeSwitchToSlow's downgrade: pairs with the seq_cst fence
+     * after its timer_state_.store(SLOW). Without this fence both sides can
+     * read stale (store buffering), leaving the timer stuck at SLOW while a
      * socket is active. */
     std::atomic_thread_fence(std::memory_order_seq_cst);
     MaybeSwitchToFast();
@@ -893,7 +912,7 @@ bool TxCqePoller::RetainOrDrop(const SocketPtr &sock, SocketBase *sockBase) noex
 
 bool TxCqePoller::AnyTxInflight() const noexcept
 {
-    return any_inflight_.load(std::memory_order_acquire);
+    return inflight_wr_count_.load(std::memory_order_acquire) > 0;
 }
 
 void TxCqePoller::NotifyPosted() noexcept
@@ -1352,13 +1371,6 @@ bool TxCqePoller::TxSweepOnce(bool sweep_orphan, bool quick_poll) noexcept
         }
     }
 
-    /* When no socket had CQEs to reclaim this round, clear the global
-     * in-flight flag so the active loop can enter backoff. Precision is
-     * not required for correctness (triple fallback: sleeping_ + eventfd
-     * + 100ms timer), only an optimization hint. */
-    if (!anyProgress) {
-        any_inflight_.store(false, std::memory_order_release);
-    }
     MaybeSwitchToSlow();
     return anyProgress;
 }
@@ -1493,64 +1505,75 @@ void TxCqePoller::MaybeSwitchToSlow() noexcept
     if (!GlobalSetting::UBS_TX_POLLER_SLOW_SWITCH_ENABLED) {
         return;
     }
-    /* Separated mode: never switch to SLOW. The TX interrupt is the primary
-     * CQE reaping driver; switching to 100ms when idle creates a latency trap. */
-    if (GlobalSetting::UBS_TX_RX_SEPARATED) {
+    if (timer_fd_ < 0) {
         return;
     }
-    if (!timer_fast_.load(std::memory_order_acquire) || timer_fd_ < 0) {
+    auto curState = timer_state_.load(std::memory_order_acquire);
+    if (curState == TimerState::TIMER_SLOW) {
         return;
     }
-    /* Lock-free pre-filters: active_local_ is written only by this (sweep)
-     * thread and pending_head_ is atomic, so reading them here needs no
-     * synchronization, and the ACTIVE spin (up to 64 TxSweepOnce rounds per
-     * wake) stays free of lock traffic. */
-    if (!active_local_.empty() || pending_head_.load(std::memory_order_acquire) != nullptr) {
+    const bool activeEmpty =
+        active_local_.empty() && pending_head_.load(std::memory_order_acquire) == nullptr;
+
+    if (activeEmpty) {
+        const uint32_t fallbackMs = GlobalSetting::UBS_TX_POLLER_FALLBACK_MS;
+        if (fallbackMs == 0 || ActiveCount() != 0) {
+            return;
+        }
+        struct itimerspec slow{};
+        slow.it_value.tv_sec = static_cast<long>(fallbackMs / 1000);
+        slow.it_value.tv_nsec = static_cast<long>(fallbackMs % 1000) * 1000L * 1000L;
+        slow.it_interval = slow.it_value;
+        if (timerfd_settime(timer_fd_, 0, &slow, nullptr) != 0) {
+            return;
+        }
+        timer_state_.store(TimerState::TIMER_SLOW, std::memory_order_release);
+        std::atomic_thread_fence(std::memory_order_seq_cst);
+        if (ActiveCount() != 0) {
+            MaybeSwitchToFast();
+        }
         return;
     }
-    const uint32_t fallbackMs = GlobalSetting::UBS_TX_POLLER_FALLBACK_MS;
-    /* fallbackMs==0 would disarm the timerfd (it_value==0) and kill the
-     * fallback cadence entirely — treat it as "adaptive switching off". */
-    if (fallbackMs == 0 || ActiveCount() != 0) {
-        return;
-    }
-    struct itimerspec slow{};
-    slow.it_value.tv_sec = static_cast<long>(fallbackMs / 1000);
-    slow.it_value.tv_nsec = static_cast<long>(fallbackMs % 1000) * 1000L * 1000L;
-    slow.it_interval = slow.it_value;
-    if (timerfd_settime(timer_fd_, 0, &slow, nullptr) != 0) {
-        return; /* keep FAST (and timer_fast_ consistent); the next sweep retries */
-    }
-    timer_fast_.store(false, std::memory_order_release);
-    /* Close the check-then-act race with MarkActive: a post that completed
-     * between the ActiveCount() check and the flag store above observed
-     * timer_fast_==true in MaybeSwitchToFast and skipped the re-arm. Without
-     * this re-check the timer would stay SLOW for that socket's whole active
-     * lifetime (MarkActive early-returns while tx_poller_active_ is set),
-     * degrading CQE reaping to the SLOW cadence. The seq_cst fence pairs
-     * with the one in MarkActive before MaybeSwitchToFast (standard Dekker):
-     * without it, the relaxed count RMW and this release store allow BOTH
-     * sides to read stale (store buffering) — this re-check could miss the
-     * count++ while MarkActive's timer_fast_ load misses the store(false),
-     * leaving the timer SLOW with an active socket. */
-    std::atomic_thread_fence(std::memory_order_seq_cst);
-    if (ActiveCount() != 0) {
-        MaybeSwitchToFast();
+
+    /* Separated mode tri-state: inflight_wr_count_==0 means all posted WRs
+     * have been reaped — no CQE pending. Downgrade to MEDIUM so the TX poller
+     * thread yields the core. Any new post calls NotifyInflight which both
+     * increments the counter and upgrades back to FAST. */
+    if (GlobalSetting::UBS_TX_RX_SEPARATED && inflight_wr_count_.load(std::memory_order_acquire) == 0 &&
+        curState == TimerState::TIMER_FAST) {
+        const uint32_t mediumMs = GlobalSetting::UBS_TX_POLLER_MEDIUM_MS;
+        if (mediumMs == 0) {
+            return;
+        }
+        struct itimerspec medium{};
+        medium.it_value.tv_sec = static_cast<long>(mediumMs / 1000);
+        medium.it_value.tv_nsec = static_cast<long>(mediumMs % 1000) * 1000L * 1000L;
+        medium.it_interval = medium.it_value;
+        if (timerfd_settime(timer_fd_, 0, &medium, nullptr) != 0) {
+            return;
+        }
+        timer_state_.store(TimerState::TIMER_MEDIUM, std::memory_order_release);
     }
 }
 
 void TxCqePoller::MaybeSwitchToFast() noexcept
 {
-    if (timer_fast_.load(std::memory_order_acquire) || timer_fd_ < 0) {
+    if (timer_fd_ < 0) {
         return;
     }
-    struct itimerspec fast{};
-    fast.it_value.tv_nsec = static_cast<long>(GlobalSetting::UBS_TX_POLLER_FAST_PERIOD_US) * 1000L;
-    fast.it_interval.tv_nsec = static_cast<long>(GlobalSetting::UBS_TX_POLLER_FAST_PERIOD_US) * 1000L;
-    if (timerfd_settime(timer_fd_, 0, &fast, nullptr) != 0) {
-        return; /* stay SLOW (timer_fast_ consistent); the next MarkActive retries */
+    if (timer_state_.load(std::memory_order_acquire) == TimerState::TIMER_FAST) {
+        return;
     }
-    timer_fast_.store(true, std::memory_order_release);
+    const uint32_t fastUs = GlobalSetting::UBS_TX_RX_SEPARATED
+                                ? GlobalSetting::UBS_TX_TIMER_INTERVAL_US
+                                : GlobalSetting::UBS_TX_POLLER_FAST_PERIOD_US;
+    struct itimerspec fast{};
+    fast.it_value.tv_nsec = static_cast<long>(fastUs) * 1000L;
+    fast.it_interval.tv_nsec = static_cast<long>(fastUs) * 1000L;
+    if (timerfd_settime(timer_fd_, 0, &fast, nullptr) != 0) {
+        return;
+    }
+    timer_state_.store(TimerState::TIMER_FAST, std::memory_order_release);
 }
 
 } // namespace ubs

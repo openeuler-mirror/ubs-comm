@@ -81,24 +81,29 @@ protected:
 
 // ==================== Timer adaptation cycle ====================
 
-TEST_F(TxRxSeparationIntegrationTest, TimerNoAdaptation_StaysAt100us)
+TEST_F(TxRxSeparationIntegrationTest, TimerNoAdaptation_StaysAtFastPeriod)
 {
     auto &poller = TxCqePoller::Instance();
+    /* Disable adaptive switching so background RunInThread doesn't downgrade
+     * the timer to SLOW before we read it. */
+    GlobalSetting::UBS_TX_POLLER_SLOW_SWITCH_ENABLED = false;
     ASSERT_EQ(poller.Start(), 0);
 
+    const long fastNs = static_cast<long>(GlobalSetting::UBS_TX_TIMER_INTERVAL_US) * 1000LL;
     struct itimerspec curr;
     timerfd_gettime(poller.timer_fd_, &curr);
-    EXPECT_EQ(curr.it_interval.tv_nsec, 100'000LL); // 100us
+    EXPECT_EQ(curr.it_interval.tv_nsec, fastNs);
 
     poller.active_count_.fetch_add(1, std::memory_order_relaxed);
     usleep(10'000);
     timerfd_gettime(poller.timer_fd_, &curr);
-    EXPECT_EQ(curr.it_interval.tv_nsec, 100'000LL);
+    EXPECT_EQ(curr.it_interval.tv_nsec, fastNs);
 
     poller.active_count_.fetch_sub(1, std::memory_order_relaxed);
     usleep(10'000);
     timerfd_gettime(poller.timer_fd_, &curr);
-    EXPECT_EQ(curr.it_interval.tv_nsec, 100'000LL);
+    EXPECT_EQ(curr.it_interval.tv_nsec, fastNs);
 
     poller.Stop();
+    GlobalSetting::UBS_TX_POLLER_SLOW_SWITCH_ENABLED = true;
 }

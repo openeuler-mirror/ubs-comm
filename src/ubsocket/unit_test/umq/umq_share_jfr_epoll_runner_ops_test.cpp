@@ -159,7 +159,7 @@ protected:
         GlobalSetting::UBS_POLLER_OPS = nullptr;
         auto &poller = TxCqePoller::Instance();
         poller.stopped_.store(false, std::memory_order_release);
-        poller.any_inflight_.store(false, std::memory_order_release);
+        poller.inflight_wr_count_.store(0, std::memory_order_release);
         poller.SetSleeping(false, std::memory_order_release);
     }
 
@@ -167,7 +167,7 @@ protected:
     {
         auto &poller = TxCqePoller::Instance();
         poller.stopped_.store(false, std::memory_order_release);
-        poller.any_inflight_.store(false, std::memory_order_release);
+        poller.inflight_wr_count_.store(0, std::memory_order_release);
         poller.SetSleeping(false, std::memory_order_release);
         LibcApi::shutdown_ptr = nullptr;
         GlobalSetting::UBS_POLLER_OPS = nullptr;
@@ -1164,14 +1164,14 @@ TEST_F(UmqShareJfrEpollRunnerOpsTest, RunUnifiedActiveLoop_InflightBackoff_Reche
     GlobalSetting::UBS_SHARE_JFR_LOOP_POLL_ENABLED = true;
     GlobalSetting::UBS_TX_POLLER_BACKOFF_MAX_US = 20;
     poller.stopped_.store(true, std::memory_order_release);
-    poller.any_inflight_.store(true, std::memory_order_release);
+    poller.inflight_wr_count_.store(1, std::memory_order_release);
     MOCKER_CPP(::umq_poll).expects(exactly(4)).will(returnValue(0));
 
     ops.RunUnifiedActiveLoop(TEST_UMQ_HANDLE);
 
     EXPECT_FALSE(poller.IsSleeping());
     poller.stopped_.store(false, std::memory_order_release);
-    poller.any_inflight_.store(false, std::memory_order_release);
+    poller.inflight_wr_count_.store(0, std::memory_order_release);
     GlobalMockObject::verify();
 }
 
@@ -1182,13 +1182,13 @@ TEST_F(UmqShareJfrEpollRunnerOpsTest, RunUnifiedActiveLoop_TxOnlyInflightBackoff
     GlobalSetting::UBS_SHARE_JFR_LOOP_POLL_ENABLED = true;
     GlobalSetting::UBS_TX_POLLER_BACKOFF_MAX_US = 20;
     poller.stopped_.store(true, std::memory_order_release);
-    poller.any_inflight_.store(true, std::memory_order_release);
+    poller.inflight_wr_count_.store(1, std::memory_order_release);
 
     ops.RunUnifiedActiveLoop();
 
     EXPECT_FALSE(poller.IsSleeping());
     poller.stopped_.store(false, std::memory_order_release);
-    poller.any_inflight_.store(false, std::memory_order_release);
+    poller.inflight_wr_count_.store(0, std::memory_order_release);
     GlobalMockObject::verify();
 }
 
@@ -1205,7 +1205,7 @@ TEST_F(UmqShareJfrEpollRunnerOpsTest, RunUnifiedActiveLoop_TxOnlyBackoff_NoPollM
     GlobalSetting::UBS_TX_POLLER_BACKOFF_MAX_US = 20;
     ops.jfr_main_umq_list_ = {TEST_UMQ_HANDLE};
     poller.stopped_.store(true, std::memory_order_release);
-    poller.any_inflight_.store(true, std::memory_order_release);
+    poller.inflight_wr_count_.store(1, std::memory_order_release);
 
     /* TxSweepOnce is stopped (poller.stopped_=true), so TxSweepOnce does
      * not call umq_poll. The 4 umq_poll calls come from PollMainUmqRxAll
@@ -1219,7 +1219,7 @@ TEST_F(UmqShareJfrEpollRunnerOpsTest, RunUnifiedActiveLoop_TxOnlyBackoff_NoPollM
     ops.RunUnifiedActiveLoop();
 
     poller.stopped_.store(false, std::memory_order_release);
-    poller.any_inflight_.store(false, std::memory_order_release);
+    poller.inflight_wr_count_.store(0, std::memory_order_release);
     GlobalMockObject::verify();
 }
 
