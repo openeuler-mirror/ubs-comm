@@ -134,7 +134,7 @@ public:
     static bool UBS_TX_RX_SEPARATED;
     static bool UBS_TX_POLLER_ACTIVE_YIELD;       /* spin-then-yield in active loop */
     static uint32_t UBS_TX_POLLER_SPIN_ROUNDS;    /* spin rounds before backoff */
-    static uint32_t UBS_TX_POLLER_BACKOFF_MAX_US; /* max backoff sleep in us */
+    static uint32_t UBS_TX_POLLER_BACKOFF_MAX_US; /* pending-TX idle retry budget in us */
     static uint32_t UBS_TX_POLLER_FALLBACK_MS;    /* fallback timer period in ms */
     static uint32_t UBS_TX_POLLER_FAST_PERIOD_US; /* FAST timer period in us, default 100 */
     /* Separated mode timer intervals.
