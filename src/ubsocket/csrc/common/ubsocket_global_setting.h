@@ -147,6 +147,13 @@ public:
      * CQEs reaped last round). Env: UBSOCKET_TX_POLLER_MEDIUM_MS, default 1 */
     static uint32_t UBS_TX_POLLER_MEDIUM_MS;
     static bool UBS_TX_POLLER_SLOW_SWITCH_ENABLED; /* FAST→MEDIUM→SLOW adaptive, default true */
+    /* Separated mode TX poller spin phase: after processing epoll events, if
+     * TX WRs are inflight, spin-poll per-jetty TX CQEs to catch bigdata READ
+     * completions (~20-30us after post) without waiting for the next
+     * interrupt/timer. Closes the latency gap vs unified mode.
+     * Env: UBSOCKET_TX_POLLER_SEP_SPIN_ROUNDS / UBSOCKET_TX_POLLER_SEP_SPIN_IDLE */
+    static uint32_t UBS_TX_POLLER_SEP_SPIN_ROUNDS; /* max spin rounds, default 32 */
+    static uint32_t UBS_TX_POLLER_SEP_SPIN_IDLE;   /* idle rounds before spin exit, default 4 */
     static bool UBS_TMP_LOG_ENABLED;              /* tmp debug log flag, from env, default off */
 
     /* RNR backpressure flow control (default on): treat the RNR soft signal as

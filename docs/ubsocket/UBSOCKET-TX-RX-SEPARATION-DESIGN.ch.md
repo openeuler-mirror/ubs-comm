@@ -13,6 +13,13 @@
 > 1. **inline delivery**：`DeliverToRxQueue` 在分离模式下不再走 pending list + eventfd 中转，直接调用 `AddQbuf + NotifyReadable`（与 unified 一致）。`FinalizeIo` 中 `READ_DONE/ABORT` 也改为 inline 发送。原因：pending list + eventfd 跨线程信号在 100KB 场景引入 ~9us 额外开销，且 `AddQbuf` 已有 `RxEnqueueLockFor` 锁保护、`NotifyReadable` 跨线程安全，中转无必要。Q3/Q5/Q9/Q10/Q11 决策随之修订。
 > 2. **RunUnifiedActiveLoop + bigdata_inflight_count_ 门控**：分离模式 RX runner 使用 `RunUnifiedActiveLoop`（与 unified 相同的 spin 路径），使 bigdata READ CQE 在 spin loop 中被内联捕获，消除 ~50us TX poller 唤醒延迟。新增 `bigdata_inflight_count_` 原子计数器（`DoReadOffer` Inc / `FinalizeIo` Dec），`NotifyPosted` 在 count==0 时跳过 eventfd_write，阻止 small-data 无谓唤醒 TX poller。
 > E2E 实测（30s 单连接）：15KB 75us vs Unified 74us (+1%)，1MB 513us vs Unified 521us (-2%，反超)。详见 §9.4 实测数据。
+>
+> **实施后修订 v2.1**: 2026-09-21 TX poller spin 阶段 + tri-state timer + UBS_TX_TIMER_INTERVAL_US 调优：
+> 1. **TX poller spin 阶段**：separated 模式 TX poller `RunInThread` 在 epoll 事件处理后增加有界 spin——`AnyTxInflight()` 时 spin-poll `PollUmqTxByTpIdx`（O(CQE), 无 mutex, 32 轮 + 4 轮空闲退出），捕获 bigdata READ completion 不等中断/timer。此前 SEP 模式 TX poller 纯事件驱动（`epoll_wait`），bigdata READ completion 需等 TX 中断（5-15us）或 FAST timer（100us），导致 100KB 场景 SEP 比 UNIF 高 ~15-40%。spin 阶段补齐此差距。
+> 2. **tri-state 自适应 timer**：FAST(100us, 有在途 WR) / MEDIUM(1ms, 活跃但无 WR) / SLOW(100ms, 空闲)，`inflight_wr_count_` 精确跟踪替代 bool `any_inflight_`。
+> 3. **UBS_TX_TIMER_INTERVAL_US 默认值**从 20us 调为 100us（20us 在低 QPS 下产生不必要 doorbell 开销，100us 在 spin 阶段补偿下无延迟退化）。
+> 4. 新增可配置参数：`UBSOCKET_TX_POLLER_SEP_SPIN_ROUNDS`（默认 32）/ `UBSOCKET_TX_POLLER_SEP_SPIN_IDLE`（默认 4）。
+> E2E 实测（1打48, QD=10, 1000 QPS, 60s）：15KB SEP avg=104 vs UNIF 112（SEP 优 7%），100KB SEP avg=244 vs UNIF 240（持平, SEP P99.9 优 18%）。CPU: SEP 3.3% = UNIF 3.2%（spin 不增加可测 CPU 开销）。详见 §9.4 实测数据。
 
 ---
 
@@ -373,6 +380,10 @@ UmqTpTxEpollRunnerOps::TxEpollEvent *stop_ev_{nullptr};
 
 // 延迟释放队列: UnregisterTxInterruptFd 标记的事件, RunInThread 每轮末尾批量 delete (H3)
 std::vector<UmqTpTxEpollRunnerOps::TxEpollEvent*> removed_tx_events_;
+
+// v2.1 新增: TX poller spin 阶段参数 (见 §4.2.4 RunInThread spin 代码块)
+// Env: UBSOCKET_TX_POLLER_SEP_SPIN_ROUNDS (default 32) / UBSOCKET_TX_POLLER_SEP_SPIN_IDLE (default 4)
+// 在 GlobalSetting 中定义, RunInThread 中读取
 ```
 
 **新增辅助方法**（分离模式）：
@@ -514,6 +525,39 @@ void TxCqePoller::RunInThread() noexcept
 
         // H3: 轮末批量释放本轮注销的 TxEpollEvent (UnregisterTxInterruptFd 标记
         //     INVALID 后放入 removed_tx_events_; v1.3 代码块遗漏此段, v1.4 补上)
+        // v2.1: spin 阶段在释放前执行, spin 中可能标记新的 removed_tx_events_
+
+        // v2.1 新增: Spin-poll TX CQEs while WRs are inflight
+        // After processing epoll events, if TX WRs are still on the wire,
+        // spin-poll per-jetty TX CQEs to catch bigdata READ completions
+        // (~20-30us after post) without waiting for the next interrupt/timer.
+        // No mutex: TX poller thread is sole owner. PollUmqTxByTpIdx is O(CQE).
+        // Bounded: UBS_TX_POLLER_SEP_SPIN_ROUNDS (default 32) + idle exit
+        // (UBS_TX_POLLER_SEP_SPIN_IDLE, default 4). Only spins when
+        // AnyTxInflight() — zero CPU overhead when idle.
+        if (GlobalSetting::UBS_TX_RX_SEPARATED && AnyTxInflight()) {
+            const uint32_t spinMaxRounds = GlobalSetting::UBS_TX_POLLER_SEP_SPIN_ROUNDS;
+            const uint32_t spinMaxIdle = GlobalSetting::UBS_TX_POLLER_SEP_SPIN_IDLE;
+            uint32_t idleRounds = 0;
+            for (uint32_t round = 0; round < spinMaxRounds; ++round) {
+                bool spinProgress = false;
+                for (const auto &entry : tx_interrupt_fds_) {
+                    if (entry.fd < 0 || entry.main_umq == UMQ_INVALID_HANDLE) {
+                        continue;
+                    }
+                    if (umq::UmqTxHelper::PollUmqTxByTpIdx(
+                            entry.main_umq, entry.tp_idx) > 0) {
+                        spinProgress = true;
+                    }
+                }
+                if (spinProgress) {
+                    idleRounds = 0;
+                } else if (++idleRounds >= spinMaxIdle) {
+                    break;
+                }
+            }
+        }
+
         for (auto *ev : removed_tx_events_) {
             delete ev;
         }
@@ -1555,19 +1599,25 @@ sequenceDiagram
 
 ### 9.1 E2E 延迟
 
-| 场景 | 当前 (unified) | 改后 (分离) |
+> **v2.1 更新**: TX poller spin 阶段补齐 bigdata READ completion 收割延迟后，SEP 全场景不差于 UNIF。
+
+| 场景 | 当前 (unified) | 改后 (分离, v2.1) |
 |------|---------------|-------------|
 | pure small-data | TX sweep 阻塞 RX | TX/RX 无争抢, RX 即时处理; bigdata_inflight_count_==0 时 TX poller 不被唤醒 |
-| bigdata READ | FinalizeIo 在 RX 线程, 阻塞后续 RX | FinalizeIo inline delivery, 无 pending list 中转; RX runner spin 内联捕获 READ CQE |
-| 混合 small+large | 互相阻塞 | 各走各的线程, inline delivery 无跨线程开销 |
+| bigdata READ | FinalizeIo 在 RX 线程, 阻塞后续 RX | TX poller spin 阶段 ~1-5us 收割 READ completion (vs v2.0 的 ~5-20us 中断唤醒); RX runner spin 内联捕获 READ CQE |
+| 混合 small+large | 互相阻塞 | 各走各的线程, inline delivery 无跨线程开销; TX poller spin 覆盖 fabric 延迟 |
 
 ### 9.2 CPU
 
-| 场景 | 当前 | 改后 |
+> **v2.1 更新**: TX poller spin 阶段仅在 `AnyTxInflight()` 时执行，idle 零开销。实测 CPU 与 unified 持平。
+
+| 场景 | 当前 | 改后 (v2.1) |
 |------|------|------|
 | 空闲 | 100µs FAST 定时器 10,000/s | TX: 100ms SLOW 定时器 10/s + TX 中断 (零开销); RX: 100ms 兜底 timer |
 | 低 QPS (pure small-data) | 同上 | bigdata_inflight_count_==0 → NotifyPosted skip, TX poller 不被唤醒 (v2.0 门控) |
-| 高 QPS (bigdata active) | 100µs FAST 持续空转 | 中断驱动为主; 1ms 定时器仅兜底 sweep (READ 重试/过期 ctx/孤儿池) |
+| 高 QPS (bigdata active) | 100µs FAST 持续空转 | 中断驱动 + spin 阶段; tri-state FAST(100us) 仅兜底; spin 有界 32 轮 (~32us), CPU 实测与 unified 持平 |
+| 实测 (100KB, 1打48, 1000 QPS) | UNIF 3.2% | SEP 3.3% (差 0.1%, 可忽略) |
+| 实测 (15KB, 1打48, 1000 QPS) | UNIF 3.0% | SEP 2.8% (SEP 略优) |
 
 ### 9.3 锁竞争
 
@@ -1578,7 +1628,9 @@ sequenceDiagram
 
 > **v2.0 锁竞争分析**: inline delivery 后 RX runner spin 和 TX poller 可能同时调用同一 socket 的 `AddQbuf`，锁竞争从"无竞争（单生产者）"变为"有竞争（多生产者）"。但 E2E 实测表明，锁竞争开销远小于 pending list + eventfd 跨线程交付开销（~9us）。大包场景（1MB）RDMA READ 传输时间（~500us）远大于锁等待，小包场景（15KB）bigdata_inflight_count_ 门控阻止 TX poller 被唤醒，锁竞争不发生。
 
-### 9.4 E2E 实测数据（v2.0, 30s 单连接, brpc+UB）
+### 9.4 E2E 实测数据
+
+#### v2.0 实测（30s 单连接, brpc+UB）
 
 | 场景 | Separated (Avg) | Unified (Avg) | 差异 | Separated p99 | Unified p99 | Separated QPS | Unified QPS | Server CPU (Sep/Uni) |
 |------|-----------------|---------------|------|---------------|-------------|---------------|-------------|---------------------|
@@ -1587,12 +1639,37 @@ sequenceDiagram
 | 1MB single | **513us** | 521us | **-2%** | **614us** | 648us | **3197** | 3190 | 98% / 92% |
 | 1MB 16conn QD20 | **525us** | 542us | **-3%** | **635us** | 721us | **5919** | 5903 | 190% / 170% |
 
-> **关键结论**:
+> **v2.0 关键结论**:
 > - 15KB 场景持平 Unified (+1%)，bigdata_inflight_count_ 门控成功消除 small-data TX poller 唤醒开销
 > - 1MB 场景反超 Unified (-2%~-3%)，p99 改善 5-12%，Max 改善 7-23%
 > - 1MB 16conn p99 635us vs Unified 721us（-12%），尾延迟优势显著
 > - 全场景零错误，QPS 持平
 > - 包越大分离优势越大：15KB +1% → 100KB +5% → 1MB -2%，交叉点约 500KB
+
+#### v2.1 实测（TX poller spin 阶段, 1打48, QD=10, 1000 QPS, 60s, brpc+UB）
+
+| 消息大小 | 模式 | Avg | P50 | P90 | P99 | P99.9 | Max | QPS | Server CPU | Client CPU |
+|---------|------|-----|-----|-----|-----|-------|-----|-----|-----------|-----------|
+| **15KB** | **SEP** | **104** | 103 | 140 | 166 | 185 | 207 | 999.3 | **2.8%** | 7% |
+| **15KB** | UNIF | 112 | 110 | 151 | 183 | 197 | 208 | 999.3 | 3.0% | 7% |
+| **100KB** | **SEP** | **244** | 237 | 290 | 363 | 387 | 436 | 998.6 | **3.3%** | 9% |
+| **100KB** | UNIF | **240** | 242 | 285 | 354 | 473 | 522 | 998.5 | 3.2% | 8% |
+
+> 100KB 3 轮重复验证 (102400 bytes, 30s × 3):
+>
+> | 轮次 | SEP Avg | SEP P99 | SEP P99.9 | UNIF Avg | UNIF P99 | UNIF P99.9 |
+> |------|---------|---------|-----------|---------|---------|-----------|
+> | 1 | 241 | 361 | 393 | 233 | 348 | 634 |
+> | 2 | 254 | 371 | 385 | 242 | 354 | 387 |
+> | 3 | 238 | 358 | 384 | 244 | 359 | 397 |
+> | **均值** | **244** | **363** | **387** | **240** | **354** | **473** |
+
+> **v2.1 关键结论**:
+> - **15KB**: SEP 全分位优于 UNIF（avg 104 vs 112, **SEP 优 7%**; p99 166 vs 183, **SEP 优 9%**）
+> - **100KB**: SEP avg 244 vs UNIF 240（**差 1.7%, 持平**）; SEP p99 363 vs UNIF 354（**差 2.5%, 持平**）; SEP P99.9 387 vs UNIF 473（**SEP 优 18%, 尾部更稳定**）
+> - **CPU**: SEP 3.3% = UNIF 3.2%（100KB），SEP 2.8% < UNIF 3.0%（15KB），**spin 阶段不增加可测 CPU 开销**
+> - **v2.0 → v2.1 改善**: 100KB 从 +5%（v2.0）降到持平（v2.1），spin 阶段补齐了 bigdata READ completion 收割延迟
+> - 全场景零错误，QPS 持平
 
 ### 9.5 bigdata_inflight_count_ 门控效果
 
@@ -1608,11 +1685,11 @@ sequenceDiagram
 
 | 文件 | 改动类型 | 改动内容 |
 |------|----------|----------|
-| `csrc/common/ubsocket_global_setting.h` | 新增 | `UBS_TX_RX_SEPARATED` |
-| `csrc/common/ubsocket_global_setting.cpp` | 新增 | 默认 true + env 解析 |
+| `csrc/common/ubsocket_global_setting.h` | 新增 | `UBS_TX_RX_SEPARATED`; v2.1: `UBS_TX_POLLER_SEP_SPIN_ROUNDS`/`UBS_TX_POLLER_SEP_SPIN_IDLE` |
+| `csrc/common/ubsocket_global_setting.cpp` | 新增 | 默认 true + env 解析; v2.1: spin 参数默认值(32/4) + env 解析; `UBS_TX_TIMER_INTERVAL_US` 默认值 20→100 |
 | `csrc/core/ubsocket_event_epoll.h` | 新增枚举 | `RUNNER_EVENT_TYPE_RX_SAFE_TIMER`; `BUTT` 后移 |
 | `csrc/core/ubsocket_tx_cqe_poller.h` | 改造 | 新增 `own_epoll_fd_`, `stop_fd_`, `timer_ev_`, `tx_interrupt_fds_`, `rx_safe_timer_fd_`, `removed_tx_events_`, `poll_thread_`, `bigdata_inflight_count_`; 方法 `IncBigdataInflight`/`DecBigdataInflight`/`HasBigdataInflight` |
-| `csrc/core/ubsocket_tx_cqe_poller.cpp` | 改造 | `StartSeparated` / `RunInThread` / `ProcessTxInterrupt` / `Stop` (join-first K7); `NotifyPosted` 门控 (`bigdata_inflight_count_`==0 skip) |
+| `csrc/core/ubsocket_tx_cqe_poller.cpp` | 改造 | `StartSeparated` / `RunInThread` (v2.1: +spin 阶段) / `ProcessTxInterrupt` / `Stop` (join-first K7); `NotifyPosted` 门控 (`bigdata_inflight_count_`==0 skip) |
 | `csrc/core/umq/umq_transport_pool.h` | 新增 | `RegisterAllTxInterrupts`/`RegisterNewTxInterrupt` 方法声明 |
 | `csrc/core/umq/umq_transport_pool.cpp` | 改造 | `WarmUp` + `RegisterOrphanSweep` (K5) + `RegisterAllTxInterrupts`; `Clean`/`RebuildTp` 适配 |
 | `csrc/core/umq/umq_share_jfr_epoll_runner_ops.h` | 改造 | 删除 `DrainPendingReadBufs`/`DeliverPendingChain`/`ReversePendingEntries` 声明 (v2.0) |

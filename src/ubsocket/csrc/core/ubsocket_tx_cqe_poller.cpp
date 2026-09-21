@@ -463,6 +463,44 @@ void TxCqePoller::RunInThread() noexcept
             break;
         }
 
+        /* Spin-poll TX CQEs while WRs are inflight. After processing epoll
+         * events (interrupt/timer/wake), if TX WRs are still on the wire,
+         * spin-poll per-jetty TX CQEs to catch bigdata READ completions
+         * (~20-30us after post) without waiting for the next interrupt/timer
+         * wakeup. This closes the latency gap vs unified mode where the RX
+         * runner spin loop harvests TX CQEs with ~0us delay.
+         *
+         * No mutex: TX poller thread is the sole owner of tx_pool_touch_mutex_.
+         * PollUmqTxByTpIdx is O(CQE count) per jetty — same as ProcessTxInterrupt
+         * (commit fe5761f2). No ack/rearm: the interrupt was already acked+rearmed
+         * in the event processing loop above; new CQEs after rearm will trigger
+         * the next edge-triggered interrupt.
+         *
+         * Bounded: SPIN_ROUNDS caps total spin (~32us at ~1us/round); SPIN_IDLE
+         * exits early when no CQEs arrive for consecutive rounds. Only spins
+         * when AnyTxInflight() — zero CPU overhead when idle. */
+        if (GlobalSetting::UBS_TX_RX_SEPARATED && AnyTxInflight()) {
+            const uint32_t spinMaxRounds = GlobalSetting::UBS_TX_POLLER_SEP_SPIN_ROUNDS;
+            const uint32_t spinMaxIdle = GlobalSetting::UBS_TX_POLLER_SEP_SPIN_IDLE;
+            uint32_t idleRounds = 0;
+            for (uint32_t round = 0; round < spinMaxRounds; ++round) {
+                bool spinProgress = false;
+                for (const auto &entry : tx_interrupt_fds_) {
+                    if (entry.fd < 0 || entry.main_umq == UMQ_INVALID_HANDLE) {
+                        continue;
+                    }
+                    if (umq::UmqTxHelper::PollUmqTxByTpIdx(entry.main_umq, entry.tp_idx) > 0) {
+                        spinProgress = true;
+                    }
+                }
+                if (spinProgress) {
+                    idleRounds = 0;
+                } else if (++idleRounds >= spinMaxIdle) {
+                    break;
+                }
+            }
+        }
+
         // H3: batch-free TxEpollEvent objects unregistered this round
         for (auto *ev : removed_tx_events_) {
             delete ev;
