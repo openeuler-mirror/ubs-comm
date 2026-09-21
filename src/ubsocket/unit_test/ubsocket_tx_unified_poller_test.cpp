@@ -968,20 +968,7 @@ TEST_F(TxUnifiedPollerTest, SetSleeping_IsSleeping_RoundTrip)
     EXPECT_FALSE(poller.IsSleeping());
 }
 
-// Lost-wakeup guard: when RunUnifiedActiveLoop enters DEEP_IDLE (sets
-// sleeping_=true), it re-checks AnyTxInflight(). If true (a post raced
-// between the last sweep and the store), it re-enters ACTIVE instead of
-// sleeping. This test verifies the recheck prevents lost wakeup by
-// setting inflight_wr_count_ AFTER the normal break would occur, simulating
-// a racing NotifyInflight call. Since TxSweepOnce clears the flag when
-// there's no progress, the recheck catches a flag set by a concurrent
-// thread between TxSweepOnce and the sleeping_ store.
-// RunUnifiedActiveLoop(main_umq) bounded spin: when both RX and TX are
-// idle (umq_poll returns 0, no sockets), the loop exits after 1 idle
-// round without entering DEEP_IDLE (no sleeping_ state machine in the
-// SHARE_JFR path — bounded rounds prevent starvation). sleeping_ is
-// NOT set by the SHARE_JFR overload; it is only set by the Tx-only
-// overload's DEEP_IDLE path.
+// An idle unified RX loop must leave sleeping=true so later posts can wake it.
 TEST_F(TxUnifiedPollerTest, RunUnifiedActiveLoop_LostWakeupRecheck_SleepingStaysTrueWhenIdle)
 {
     GlobalSetting::UBS_SHARE_JFR_LOOP_POLL_ENABLED = true;
@@ -1003,21 +990,12 @@ TEST_F(TxUnifiedPollerTest, RunUnifiedActiveLoop_LostWakeupRecheck_SleepingStays
     GlobalSetting::UBS_TX_POLLER_ACTIVE_YIELD = true;
 }
 
-// Lost-wakeup recheck: if AnyTxInflight()=true at the break point (set
-// by a concurrent NotifyInflight between TxSweepOnce and SetSleeping),
-// the loop re-enters ACTIVE instead of sleeping. This race window is
-// inherently multi-threaded and cannot be deterministically tested in
-// a single-threaded unit test (the umq_poll mock runs before
-// TxSweepOnce, which clears the flag). The recheck logic is verified
-// by code inspection: the 2-line guard `if (AnyTxInflight()) { continue; }`
-// after `SetSleeping(true)` is a standard lost-wakeup pattern.
-
 // ==================== Issue 04: ProcessOneEvent clears sleeping_ ====================
 
 // ProcessOneEvent clears sleeping_ on entry (woken from epoll_wait).
 // This test verifies the flag transitions: set sleeping_=true, then
-// simulate a TX_WAKE event → ProcessOneEvent clears sleeping_.
-TEST_F(TxUnifiedPollerTest, ProcessOneEvent_TxWake_ClearsSleeping)
+// simulate a TX_WAKE event; the active loop restores sleeping_ when it exits.
+TEST_F(TxUnifiedPollerTest, ProcessOneEvent_TxWake_RestoresSleepingOnExit)
 {
     GlobalSetting::UBS_TX_UNIFIED_POLL_ENABLED = true;
     auto &poller = TxCqePoller::Instance();
@@ -1046,7 +1024,7 @@ TEST_F(TxUnifiedPollerTest, ProcessOneEvent_TxWake_ClearsSleeping)
     ops.ProcessOneEvent(ev);
 
     GlobalMockObject::verify();
-    EXPECT_FALSE(poller.IsSleeping());
+    EXPECT_TRUE(poller.IsSleeping()); // Active loop exit restores the wake-required state.
     close(fd);
     LibcApi::read_ptr = nullptr;
     GlobalSetting::UBS_TX_UNIFIED_POLL_ENABLED = false;
@@ -2609,4 +2587,197 @@ TEST_F(TxUnifiedPollerTest, TxSweepOnce_PoolLockContended_SkipsRoundUntouched)
     poller.TxSweepOnce(false); /* 无竞争：本轮应把 idle socket 清出 */
     EXPECT_FALSE(sock->tx_poller_active_.load());
     poller.DelSocket(sock);
+}
+
+// Issue #3: CQEs may arrive after several empty polls. Model device progress
+// and monotonic time independently, without sleeping or needing UB hardware.
+namespace {
+uint64_t g_issue3NowNs = 0;
+uint32_t g_issue3Polls = 0;
+uint32_t g_issue3CompleteAt = 0;
+
+int Issue3ClockGettime(clockid_t, struct timespec *ts)
+{
+    ts->tv_sec = 0;
+    ts->tv_nsec = static_cast<long>(g_issue3NowNs);
+    return 0;
+}
+
+void Issue3QuickPoll(Socket *sock)
+{
+    auto *ops = static_cast<UmqSocket *>(sock)->GetTxOps();
+    ++g_issue3Polls;
+    g_issue3NowNs += 1000; // one microsecond per device poll
+    if (g_issue3CompleteAt != 0 && g_issue3Polls == g_issue3CompleteAt) {
+        ops->tx_queue_avail_num_.store(GlobalSetting::UBS_TX_DEPTH, std::memory_order_release);
+        TxCqePoller::Instance().NotifyReaped(1);
+    }
+}
+} // namespace
+
+class Issue3PollerTest : public TxUnifiedPollerTest {
+protected:
+    void SetUp() override
+    {
+        TxUnifiedPollerTest::SetUp();
+        savedLoop_ = GlobalSetting::UBS_SHARE_JFR_LOOP_POLL_ENABLED;
+        savedYield_ = GlobalSetting::UBS_TX_POLLER_ACTIVE_YIELD;
+        savedBudget_ = GlobalSetting::UBS_TX_POLLER_BACKOFF_MAX_US;
+        savedRounds_ = GlobalSetting::UBS_TX_POLLER_SPIN_ROUNDS;
+        savedIdle_ = GlobalSetting::UBS_TX_POLLER_MAX_IDLE_ROUNDS;
+        GlobalSetting::UBS_SHARE_JFR_LOOP_POLL_ENABLED = true;
+        GlobalSetting::UBS_TX_POLLER_ACTIVE_YIELD = false;
+        GlobalSetting::UBS_TX_POLLER_BACKOFF_MAX_US = 20;
+        GlobalSetting::UBS_TX_POLLER_SPIN_ROUNDS = 64;
+        GlobalSetting::UBS_TX_POLLER_MAX_IDLE_ROUNDS = 2;
+        g_issue3NowNs = 0;
+        g_issue3Polls = 0;
+        g_issue3CompleteAt = 0;
+    }
+
+    void TearDown() override
+    {
+        GlobalSetting::UBS_SHARE_JFR_LOOP_POLL_ENABLED = savedLoop_;
+        GlobalSetting::UBS_TX_POLLER_ACTIVE_YIELD = savedYield_;
+        GlobalSetting::UBS_TX_POLLER_BACKOFF_MAX_US = savedBudget_;
+        GlobalSetting::UBS_TX_POLLER_SPIN_ROUNDS = savedRounds_;
+        GlobalSetting::UBS_TX_POLLER_MAX_IDLE_ROUNDS = savedIdle_;
+        TxUnifiedPollerTest::TearDown();
+    }
+
+    void RunCompletion(bool rxTriggered, uint32_t completeAt)
+    {
+        auto &poller = TxCqePoller::Instance();
+        UmqSocketPtr sock = MakeRef<UmqSocket>(TEST_FD);
+        auto *txOps = sock->ReinitTxOps();
+        ASSERT_NE(txOps, nullptr);
+        sock->GetTx()->tx_ops_ = txOps;
+        txOps->tx_queue_avail_num_.store(GlobalSetting::UBS_TX_DEPTH - 1);
+        AddSocketToPoller(RefConvert<UmqSocket, Socket>(sock));
+        poller.NotifyInflight();
+        g_issue3CompleteAt = completeAt;
+        MOCKER_CPP(::clock_gettime).stubs().will(invoke(Issue3ClockGettime));
+        MOCKER_CPP(&DataTxOps::QuickPollTx).stubs().will(invoke(Issue3QuickPoll));
+        MOCKER_CPP(::umq_poll).stubs().will(returnValue(0)); // RX has no new data
+        UmqShareJfrEpollRunnerOps ops;
+        if (rxTriggered) {
+            ops.RunUnifiedActiveLoop(TEST_UMQ_HANDLE);
+        } else {
+            ops.RunUnifiedActiveLoop();
+        }
+        if (completeAt != 0) {
+            EXPECT_EQ(g_issue3Polls, completeAt);
+            EXPECT_EQ(txOps->tx_queue_avail_num_.load(), GlobalSetting::UBS_TX_DEPTH);
+            EXPECT_FALSE(poller.AnyTxInflight());
+        } else {
+            EXPECT_GE(g_issue3NowNs, 20000U);
+            EXPECT_LE(g_issue3NowNs, 23000U); // budget + final sweep / idle-round granularity
+            EXPECT_TRUE(poller.AnyTxInflight());
+        }
+        EXPECT_TRUE(poller.IsSleeping());
+        // New posts must wake the runner even if the previous READ is pending.
+        poller.wake_fd_ = 123;
+        MOCKER_CPP(::eventfd_write).expects(once()).will(returnValue(0));
+        poller.NotifyPosted();
+        GlobalMockObject::verify();
+    }
+
+private:
+    bool savedLoop_;
+    bool savedYield_;
+    uint32_t savedBudget_;
+    uint32_t savedRounds_;
+    uint32_t savedIdle_;
+};
+
+TEST_F(Issue3PollerTest, RunUnifiedActiveLoop_RxLateReadCqe_CompletesWithoutTimer)
+{
+    RunCompletion(true, 8);
+}
+
+TEST_F(Issue3PollerTest, RunUnifiedActiveLoop_TxLateReadCqe_CompletesWithoutTimer)
+{
+    RunCompletion(false, 8);
+}
+
+TEST_F(Issue3PollerTest, RunUnifiedActiveLoop_RxNoCompletion_ExitsAtBudgetAndAllowsWake)
+{
+    RunCompletion(true, 0);
+}
+
+TEST_F(Issue3PollerTest, RunUnifiedActiveLoop_TxNoCompletion_ExitsAtBudgetAndAllowsWake)
+{
+    RunCompletion(false, 0);
+}
+
+TEST_F(Issue3PollerTest, RunUnifiedActiveLoop_RoundCap_StillAllowsWake)
+{
+    auto &poller = TxCqePoller::Instance();
+    GlobalSetting::UBS_TX_POLLER_SPIN_ROUNDS = 1;
+    MOCKER_CPP(&TxCqePoller::TxSweepOnce).expects(exactly(2)).will(returnValue(true));
+    UmqShareJfrEpollRunnerOps ops;
+    ops.RunUnifiedActiveLoop();
+    EXPECT_TRUE(poller.IsSleeping());
+    poller.wake_fd_ = 123;
+    MOCKER_CPP(::eventfd_write).expects(once()).will(returnValue(0));
+    poller.NotifyPosted();
+    GlobalMockObject::verify();
+}
+
+TEST_F(Issue3PollerTest, RunUnifiedActiveLoop_ReadAtBudgetBoundary_Completes)
+{
+    RunCompletion(true, 22);
+}
+
+TEST_F(Issue3PollerTest, RunUnifiedActiveLoop_ReadDuringFinalSweep_Completes)
+{
+    RunCompletion(false, 23);
+}
+
+TEST_F(Issue3PollerTest, RunUnifiedActiveLoop_SeparatedRx_KeepsBoundedRxSpinWithoutTxSweep)
+{
+    GlobalSetting::UBS_TX_RX_SEPARATED = true;
+    auto &poller = TxCqePoller::Instance();
+    poller.NotifyInflight();
+    MOCKER_CPP(::umq_poll).expects(exactly(64)).will(returnValue(0));
+    MOCKER_CPP(&TxCqePoller::TxSweepOnce).expects(never());
+    UmqShareJfrEpollRunnerOps ops;
+    ops.RunUnifiedActiveLoop(TEST_UMQ_HANDLE);
+    EXPECT_FALSE(poller.IsSleeping());
+    GlobalSetting::UBS_TX_RX_SEPARATED = false;
+    GlobalMockObject::verify();
+}
+
+TEST_F(Issue3PollerTest, RunUnifiedActiveLoop_ReadBeforeBudgetBoundary_Completes)
+{
+    RunCompletion(true, 21);
+}
+
+TEST_F(Issue3PollerTest, RunUnifiedActiveLoop_BusyBatch_DoesNotReadClock)
+{
+    GlobalSetting::UBS_TX_POLLER_SPIN_ROUNDS = 4;
+    MOCKER_CPP(&TxCqePoller::TxSweepOnce).expects(exactly(5)).will(returnValue(true));
+    MOCKER_CPP(::clock_gettime).expects(never());
+    UmqShareJfrEpollRunnerOps ops;
+    ops.RunUnifiedActiveLoop();
+    EXPECT_TRUE(TxCqePoller::Instance().IsSleeping());
+    GlobalMockObject::verify();
+}
+
+TEST_F(Issue3PollerTest, RunUnifiedActiveLoop_SingleRound_BothEntriesAllowWake)
+{
+    GlobalSetting::UBS_SHARE_JFR_LOOP_POLL_ENABLED = false;
+    auto &poller = TxCqePoller::Instance();
+    poller.wake_fd_ = 123;
+    MOCKER_CPP(::umq_poll).stubs().will(returnValue(0));
+    MOCKER_CPP(::eventfd_write).expects(exactly(2)).will(returnValue(0));
+    UmqShareJfrEpollRunnerOps ops;
+    ops.RunUnifiedActiveLoop();
+    EXPECT_TRUE(poller.IsSleeping());
+    poller.NotifyPosted();
+    poller.SetSleeping(false, std::memory_order_release);
+    ops.RunUnifiedActiveLoop(TEST_UMQ_HANDLE);
+    EXPECT_TRUE(poller.IsSleeping());
+    poller.NotifyPosted();
+    GlobalMockObject::verify();
 }

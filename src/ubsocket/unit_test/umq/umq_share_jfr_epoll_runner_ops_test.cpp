@@ -1150,71 +1150,66 @@ TEST_F(UmqShareJfrEpollRunnerOpsTest, RunUnifiedActiveLoop_TxAlwaysProgresses_St
 {
     UmqShareJfrEpollRunnerOps ops;
     GlobalSetting::UBS_SHARE_JFR_LOOP_POLL_ENABLED = true;
-    MOCKER_CPP(&TxCqePoller::TxSweepOnce).expects(exactly(64)).will(returnValue(true));
+    GlobalSetting::UBS_TX_UNIFIED_POLL_ENABLED = true;
+    MOCKER_CPP(&TxCqePoller::TxSweepOnce).expects(exactly(65)).will(returnValue(true));
 
     ops.RunUnifiedActiveLoop();
 
     GlobalMockObject::verify();
 }
 
-TEST_F(UmqShareJfrEpollRunnerOpsTest, RunUnifiedActiveLoop_InflightBackoff_RechecksBeforeDeepIdle)
+TEST_F(UmqShareJfrEpollRunnerOpsTest, RunUnifiedActiveLoop_InflightBackoff_AllowsWakeAfterBudget)
 {
     UmqShareJfrEpollRunnerOps ops;
     auto &poller = TxCqePoller::Instance();
     GlobalSetting::UBS_SHARE_JFR_LOOP_POLL_ENABLED = true;
+    GlobalSetting::UBS_TX_UNIFIED_POLL_ENABLED = true;
     GlobalSetting::UBS_TX_POLLER_BACKOFF_MAX_US = 20;
     poller.stopped_.store(true, std::memory_order_release);
     poller.inflight_wr_count_.store(1, std::memory_order_release);
-    MOCKER_CPP(::umq_poll).expects(exactly(4)).will(returnValue(0));
+    MOCKER_CPP(::umq_poll).expects(atLeast(2)).will(returnValue(0));
 
     ops.RunUnifiedActiveLoop(TEST_UMQ_HANDLE);
 
-    EXPECT_FALSE(poller.IsSleeping());
+    EXPECT_TRUE(poller.IsSleeping());
     poller.stopped_.store(false, std::memory_order_release);
     poller.inflight_wr_count_.store(0, std::memory_order_release);
     GlobalMockObject::verify();
 }
 
-TEST_F(UmqShareJfrEpollRunnerOpsTest, RunUnifiedActiveLoop_TxOnlyInflightBackoff_RechecksBeforeDeepIdle)
+TEST_F(UmqShareJfrEpollRunnerOpsTest, RunUnifiedActiveLoop_TxOnlyInflightBackoff_AllowsWakeAfterBudget)
 {
     UmqShareJfrEpollRunnerOps ops;
     auto &poller = TxCqePoller::Instance();
     GlobalSetting::UBS_SHARE_JFR_LOOP_POLL_ENABLED = true;
+    GlobalSetting::UBS_TX_UNIFIED_POLL_ENABLED = true;
     GlobalSetting::UBS_TX_POLLER_BACKOFF_MAX_US = 20;
     poller.stopped_.store(true, std::memory_order_release);
     poller.inflight_wr_count_.store(1, std::memory_order_release);
 
     ops.RunUnifiedActiveLoop();
 
-    EXPECT_FALSE(poller.IsSleeping());
+    EXPECT_TRUE(poller.IsSleeping());
     poller.stopped_.store(false, std::memory_order_release);
     poller.inflight_wr_count_.store(0, std::memory_order_release);
     GlobalMockObject::verify();
 }
 
-// Tx-only BACKOFF must NOT call PollMainUmqRxAll during backoff iterations.
-// PollMainUmqRxAll IS called once at DEEP_IDLE entry (straggler catch).
-// With one umq registered and umq_poll returning 0:
-//   Before fix: 2 umq_poll calls (1 BACKOFF + 1 DEEP_IDLE)
-//   After fix:  1 umq_poll call (DEEP_IDLE only)
-TEST_F(UmqShareJfrEpollRunnerOpsTest, RunUnifiedActiveLoop_TxOnlyBackoff_NoPollMainUmqRxAllDuringBackoff)
+// Pending TX must not prevent RX polling during the bounded idle retry.
+TEST_F(UmqShareJfrEpollRunnerOpsTest, RunUnifiedActiveLoop_TxOnlyBackoff_PollsRxWhileWaiting)
 {
     UmqShareJfrEpollRunnerOps ops;
     auto &poller = TxCqePoller::Instance();
     GlobalSetting::UBS_SHARE_JFR_LOOP_POLL_ENABLED = true;
+    GlobalSetting::UBS_TX_UNIFIED_POLL_ENABLED = true;
     GlobalSetting::UBS_TX_POLLER_BACKOFF_MAX_US = 20;
     ops.jfr_main_umq_list_ = {TEST_UMQ_HANDLE};
     poller.stopped_.store(true, std::memory_order_release);
     poller.inflight_wr_count_.store(1, std::memory_order_release);
 
-    /* TxSweepOnce is stopped (poller.stopped_=true), so TxSweepOnce does
-     * not call umq_poll. The 4 umq_poll calls come from PollMainUmqRxAll
-     * in the ACTIVE loop (PollMainUmqRxAll + TxSweepOnce per round, but
-     * TxSweepOnce is stopped). With BACKOFF_MIN=10, BACKOFF_MAX=20,
-     * MAX_IDLE_ROUNDS=2: 2 ACTIVE rounds + backoff + 2 ACTIVE rounds = 4
-     * PollMainUmqRxAll calls. DEEP_IDLE PollMainUmqRxAll is commented out.
-     * The key assertion: umq_poll is not called during BACKOFF iterations. */
-    MOCKER_CPP(::umq_poll).expects(exactly(4)).will(returnValue(0));
+    // Exact iteration count depends on elapsed time; deadline behavior is
+    // covered by Issue3PollerTest with a deterministic clock.
+    MOCKER_CPP(::umq_poll).expects(atLeast(2)).will(returnValue(0));
 
     ops.RunUnifiedActiveLoop();
 

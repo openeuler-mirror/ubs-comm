@@ -418,9 +418,9 @@ private:
     /* wake_fd_: eventfd written by NotifyPosted to wake the active loop
      * from deep sleep. Only created when UBS_TX_UNIFIED_POLL_ENABLED=ON. */
     int wake_fd_ = -1;
-    /* sleeping_: true when the active loop has entered DEEP_IDLE (no
-     * inflight WRs and no CQEs for several rounds). NotifyPosted reads
-     * this to decide whether to pay the eventfd_write syscall. */
+    /* sleeping_: the unified runner is leaving active polling or waiting
+     * for events. Pending WRs may remain after the polling budget expires.
+     * NotifyPosted reads this flag to decide whether to write wake_fd_. */
     std::atomic<bool> sleeping_{false};
     /* inflight_wr_count_: global count of in-flight TX WRs across all sockets.
      * Incremented by NotifyInflight on umq_post(TX); decremented by

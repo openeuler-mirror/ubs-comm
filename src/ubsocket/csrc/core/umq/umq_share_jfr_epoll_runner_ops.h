@@ -86,7 +86,7 @@ public:
     bool RxPollQuantum(uint64_t main_umq, int *total_polled = nullptr);
 
     /* Unified active loop: interleaves RxPollQuantum and TxSweepOnce with
-     * a two-state (ACTIVE + DEEP_IDLE) backoff gradient. Used by the
+     * a bounded pending-TX idle retry budget. Used by the
      * SHARE_JFR event branch when UBS_TX_UNIFIED_POLL_ENABLED=ON.
      * When UBS_SHARE_JFR_LOOP_POLL_ENABLED=false, degenerates to a single
      * round (no spin) and returns immediately.
@@ -94,9 +94,8 @@ public:
      * calls for the high-water print. */
     void RunUnifiedActiveLoop(uint64_t main_umq, int *total_polled = nullptr);
 
-    /* Tx-only overload: used by TX_WAKE and TX_CQE_TIMER branches. Runs
-     * only TxSweepOnce (no RX poll) to avoid the multi-main-umq parameter
-     * issue — those branches do not have a main_umq to pass. */
+    /* TX-triggered overload: TX_WAKE and TX_CQE_TIMER carry no main_umq.
+     * Poll all registered main UMQs alongside each TX sweep. */
     void RunUnifiedActiveLoop();
 
     /* Poll RX (RxPollQuantum) for all registered main umqs. Used by the
