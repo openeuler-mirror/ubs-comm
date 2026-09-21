@@ -3256,4 +3256,72 @@ TEST_F(UbsBigdataTest, GetGenCheckStats_Snapshot_AllSixFieldsConsistent)
     EXPECT_EQ(after.rx_ctx_timeout - before.rx_ctx_timeout, 0u);
     EXPECT_GE(after.pin_alive_max_ms, before.pin_alive_max_ms);
 }
+
+/* 缺陷一回归(超时路径): 部分提交(next_post>0)的 pending ctx 超时 → 不能直接释放,
+ * 只封口等已提交前缀的 CQE 由 FinalizeIo 回收; 否则晚到 CQE 触碰已释放 slot → UAF */
+TEST_F(UbsBigdataTest, SweepExpiredForSocket_PendingPartialSubmit_SealedNotFreed)
+{
+    PrepareReceiveSocket();
+    MountReceiveMocks();
+    GlobalSetting::UBS_READ_GEN_CHECK_ENABLED = true;
+    GlobalSetting::UBS_BIG_PIN_TIMEOUT_MARGIN_MS = 0;
+    fake_.post_ret = -UMQ_ERR_EAGAIN;
+    fake_.post_bad_index = 1; /* 2 段链: 第 1 段已提交(在途), 第 2 段 bad → 部分提交 */
+    umqSock_->SetPeerRpcTimeoutMs(1);
+    BuildReadOffer(offerTbuf_, 2, 174, 0, 72, 4065);
+    ASSERT_TRUE(UbsBigdata::HandleRxControl(RefConvert<UmqSocket, Socket>(umqSock_), &offerTbuf_.qbuf));
+    ASSERT_EQ(fake_.posts.size(), 1u);
+    ASSERT_EQ(fake_.free_count, 0u);
+    const std::vector<umq_buf_t *> dests = FindReadDestBufs(fake_);
+    ASSERT_EQ(dests.size(), 2u);
+
+    SleepPastDeadline();
+    const UbsBigdata::GenCheckStats before = GenStats();
+    UbsBigdata::SweepExpiredForSocket(RefConvert<UmqSocket, Socket>(umqSock_));
+
+    /* 关键: 有在途前缀 → 不释放 dest/offer, 只封口 */
+    EXPECT_EQ(fake_.free_count, 0u);
+    EXPECT_NE(umqSock_->State(), SOCK_STAT_CLOSE);
+    EXPECT_EQ(GenStats().rx_ctx_timeout - before.rx_ctx_timeout, 1u);
+
+    /* 已提交前缀的终端 CQE → FinalizeIo(failed): 释放 + ABORT + 断链 */
+    fake_.post_ret = 0;
+    uint32_t span = 0;
+    int deferred_fd = -1;
+    EXPECT_TRUE(SimulateReadCqe(dests[0], 0, &span, &deferred_fd));
+    EXPECT_EQ(span, 1u);
+    EXPECT_EQ(umqSock_->State(), SOCK_STAT_CLOSE);
+    ASSERT_EQ(fake_.posts.size(), 2u);
+    EXPECT_NE(FindBufWithType(fake_.posts[1], UBS_READ_ABORT), nullptr);
+    EXPECT_EQ(fake_.free_count, 3u); /* 2 dest + offer RX buf */
+}
+
+/* 缺陷一回归(清理路径): 部分提交的 pending ctx 在 CleanupSocketState 时不能直接释放 */
+TEST_F(UbsBigdataTest, CleanupSocketState_PendingPartialSubmit_SealedNotFreed)
+{
+    PrepareReceiveSocket();
+    MountReceiveMocks();
+    fake_.post_ret = -UMQ_ERR_EAGAIN;
+    fake_.post_bad_index = 1; /* 2 段链: 第 1 段已提交(在途), 第 2 段 bad → 部分提交 */
+    BuildReadOffer(offerTbuf_, 2, 223, 0, 72, 4065);
+    ASSERT_TRUE(UbsBigdata::HandleRxControl(RefConvert<UmqSocket, Socket>(umqSock_), &offerTbuf_.qbuf));
+    ASSERT_EQ(fake_.posts.size(), 1u);
+    ASSERT_EQ(fake_.free_count, 0u);
+    const std::vector<umq_buf_t *> dests = FindReadDestBufs(fake_);
+    ASSERT_EQ(dests.size(), 2u);
+
+    UbsBigdata::CleanupSocketState(umqSock_.Get());
+
+    /* 有在途前缀 → cleanup 不释放 pending dest/offer, 只封口 */
+    EXPECT_EQ(fake_.free_count, 0u);
+    EXPECT_EQ(umqSock_->GetBigdataState(), nullptr);
+
+    /* 已提交前缀的终端 CQE → FinalizeIo(destroying) 收尾: 释放 2 dest + offer */
+    uint32_t span = 0;
+    int deferred_fd = -1;
+    EXPECT_TRUE(UbsBigdata::HandleTxCompletion(nullptr, dests[0], &span, &deferred_fd));
+    EXPECT_EQ(span, 1u);
+    EXPECT_EQ(fake_.free_count, 3u);
+    EXPECT_EQ(fake_.posts.size(), 1u); /* destroying: 无新 post */
+}
 } // namespace

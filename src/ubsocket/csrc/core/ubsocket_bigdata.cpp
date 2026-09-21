@@ -3136,9 +3136,9 @@ void UbsBigdata::RetryPendingReadsForSocket(const SocketPtr &sock)
     PROF_END(UBS_NATIVE_RETRY_READS_FOR_SOCK, true);
 }
 
-/* design §4.5: sweep expired receiver ctxs. pending_reads (WRs not posted)
- * can be freed directly; active_io (WRs in flight) are marked failed and left
- * for FinalizeIo to clean up when CQEs arrive. */
+/* design §4.5: sweep expired receiver ctxs. pending_reads 中 next_post==0(从未提交)
+ * 可直接释放; next_post>0(部分提交, 有在途前缀)与 active_io 只标 failed, 等 CQE 由
+ * FinalizeIo 回收。 */
 static void SweepExpiredCtxs(UbsBigdataSocketState *state)
 {
     if (state == nullptr) {
@@ -3146,12 +3146,14 @@ static void SweepExpiredCtxs(UbsBigdataSocketState *state)
     }
     const uint64_t now_ns = Func::CurrentTimeNs();
     std::vector<UbsBigIoCtx *> to_delete;
+    std::vector<UbsBigIoCtx *> to_seal; /* 部分提交(有在途前缀): 锁外封口等 CQE */
     {
         Locker lk(state->mutex);
         if (state->destroying.load(std::memory_order_acquire)) {
             return;
         }
-        /* pending_reads: WRs never posted → safe to free bufs and delete ctx */
+        /* pending_reads 分两类: next_post==0 = 从未提交(无 CQE → 可直接释放);
+         * next_post>0 = 部分提交(有在途前缀 → 不能释放, 锁外封口等 CQE)。 */
         if (state->pending_reads != nullptr) {
             for (auto it = state->pending_reads->begin(); it != state->pending_reads->end();) {
                 UbsBigIoCtx *ctx = *it;
@@ -3161,7 +3163,11 @@ static void SweepExpiredCtxs(UbsBigdataSocketState *state)
                      * 否则同一次 sweep 的 active_io 循环对存活 ctx 重复计数
                      * rx_ctx_timeout(delta=2),且下次 sweep 解引用已删除 ctx(UAF) */
                     state->active_io.erase(ctx);
-                    to_delete.push_back(ctx);
+                    if (ctx->next_post == 0) {
+                        to_delete.push_back(ctx);
+                    } else {
+                        to_seal.push_back(ctx);
+                    }
                     g_rx_ctx_timeout_count.fetch_add(1, std::memory_order_relaxed);
                 } else {
                     ++it;
@@ -3195,6 +3201,16 @@ static void SweepExpiredCtxs(UbsBigdataSocketState *state)
         FreeQbufChain(ctx->offer_rx_buf);
         ctx->offer_rx_buf = nullptr;
         DeleteIoUctx(ctx);
+    }
+    /* 部分提交的 pending ctx: 有在途前缀, 不能立即释放。锁外封口(wr_total = 已提交数),
+     * 等前缀的终态 CQE 到齐由 FinalizeIo 回收。必须在锁外: FinishPosting 可能同步进
+     * FinalizeIo, 而后者要取 state->mutex(非递归) → 锁内调用会自死锁。 */
+    for (UbsBigIoCtx *ctx : to_seal) {
+        /* [BIGD1] 一锤定音: 部分提交(next_post>0)的 pending ctx 命中"超时封口"路径(而非直接释放) */
+        UBS_VLOG_INFO("[BIGD1] seal partial pending ctx (timeout): ctx=%p fd=%d seq=%llu next_post=%u nsegs=%zu\n",
+                      static_cast<void *>(ctx), ctx->fd, static_cast<unsigned long long>(ctx->seq), ctx->next_post,
+                      ctx->wr_slots.size());
+        FinishPosting(ctx, true);
     }
 }
 
@@ -3309,13 +3325,17 @@ void UbsBigdata::CleanupSocketState(UmqSocket *sock)
     for (auto &item : deferred) {
         FreeQbufChain(item.qbuf);
     }
-    /* EAGAIN-paused READ transactions: their WRs were never posted, so no
-     * CQE will ever arrive — free their WRs and retained OFFER RX buffer
-     * here. A paused ctx is ALSO in active (it was inserted there before
-     * being enqueued as pending), so erase it from the active set first to
-     * avoid freeing the same ctx twice. */
+    /* EAGAIN-paused READ transactions: next_post==0(从未提交) → 无 CQE, 可直接释放;
+     * next_post>0(部分提交) → 有在途前缀且会回 CQE, 现在释放会让 CQE 触碰已释放 slot
+     * (UAF)。故只封口, 等最后一个 CQE 由 FinalizeIo 回收。paused ctx 也在 active
+     * (入 pending 前先插入), 故先从 active 集合 erase, 避免重复释放。 */
+    std::vector<UbsBigIoCtx *> to_seal;
     for (auto *ctx : pending) {
         active.erase(ctx);
+        if (ctx->next_post > 0) {
+            to_seal.push_back(ctx); /* 部分提交: 锁外封口, 不释放 */
+            continue;
+        }
         for (auto &slot : ctx->wr_slots) {
             if (slot.pending != nullptr) {
                 slot.pending->qbuf_next = nullptr; /* detach inter-slot chain */
@@ -3324,6 +3344,14 @@ void UbsBigdata::CleanupSocketState(UmqSocket *sock)
         }
         FreeQbufChain(ctx->offer_rx_buf);
         DeleteIoUctx(ctx);
+    }
+    /* 锁外封口: FinishPosting 可能同步进 FinalizeIo, 而它要取 state->mutex(非递归)。 */
+    for (auto *ctx : to_seal) {
+        /* [BIGD1] 一锤定音: 部分提交(next_post>0)的 pending ctx 命中"清理封口"路径(而非直接释放) */
+        UBS_VLOG_INFO("[BIGD1] seal partial pending ctx (cleanup): ctx=%p fd=%d seq=%llu next_post=%u nsegs=%zu\n",
+                      static_cast<void *>(ctx), ctx->fd, static_cast<unsigned long long>(ctx->seq), ctx->next_post,
+                      ctx->wr_slots.size());
+        FinishPosting(ctx, true);
     }
     /* In-flight READ transactions: their WRs are posted on the hardware.
      * After teardown the hardware flushes them and emits error CQEs; the
