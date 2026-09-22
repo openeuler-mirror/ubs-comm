@@ -493,8 +493,7 @@ void SweepExpiredPinned(UbsBigdataSocketState *state)
  */
 static_assert(UBS_MEMPOOL_INFO_HDR_SIZE == UMQ_MEMPOOL_INFO_HDR_SIZE,
               "ubsocket and umq mempool-info header sizes must match");
-constexpr uint32_t UBS_URMA_SEG_T_SIZE = 48; /* sizeof(urma_seg_t), for sanity bounds */
-
+constexpr uint32_t UBS_URMA_USER_TSEG_T_SIZE = UMQ_USER_TSEG_SIZE; /* sizeof(urma_user_tseg_t), for sanity bounds */
 /*
  * Build a SMALL_DATA packet for one small segment (design §5.2). The data region
  * is pure payload (no UbsHdr); the packet kind is carried by imm_data bit 20 = 0,
@@ -642,7 +641,7 @@ struct OfferBuilder {
     bool CanAppend() const
     {
         return ctrl != nullptr && nsegs < UBS_SEG_MAX &&
-               write_off + UBS_SEG_SIZE + UMQ_MEMPOOL_INFO_MAX_SIZE <= UBS_CTRL_BODY_MAX;
+               write_off + UBS_SEG_SIZE + UMQ_NOIMPORT_MEMPOOL_INFO_MAX_SIZE <= UBS_CTRL_BODY_MAX;
     }
 
     bool Alloc(uint64_t umqh)
@@ -747,15 +746,15 @@ struct OfferBuilder {
          * umq's returned blob_len is the exact entry byte length to carry. */
         uint32_t blob_len = 0;
         if (UmqApi::umq_mempool_info_get(umqh, qbuf->mempool_id, out,
-                                         UMQ_MEMPOOL_INFO_MAX_SIZE, &blob_len) != 0) {
+                                         UMQ_NOIMPORT_MEMPOOL_INFO_MAX_SIZE, &blob_len) != 0) {
             UBS_VLOG_ERR("PostRead umq_mempool_info_get failed, data: %u, seg: %u, mempool_id: %u\n", data, seg,
                          qbuf->mempool_id);
             return false;
         }
         /* Sanity bounds only: umq wrote blob_len bytes; trust it within the
          * [header+plain_seg, header+max_seg] range without inspecting fields. */
-        if (blob_len < UBS_MEMPOOL_INFO_HDR_SIZE + UBS_URMA_SEG_T_SIZE ||
-            blob_len > UMQ_MEMPOOL_INFO_MAX_SIZE) {
+        if (blob_len < UBS_MEMPOOL_INFO_HDR_SIZE + UBS_URMA_USER_TSEG_T_SIZE ||
+            blob_len > UMQ_NOIMPORT_MEMPOOL_INFO_MAX_SIZE) {
             UBS_VLOG_ERR("FillWireMempoolInfo bad blob_len=%u, mempool_id: %u\n", blob_len, qbuf->mempool_id);
             return false;
         }
@@ -877,7 +876,7 @@ bool WalkOfferPairs(const UbsCtrlHdr *ctrl, uint32_t data_size, bool check_idx, 
             return false;
         }
         const uint16_t info_len = seg->mempool_info_len;
-        if (info_len < UBS_MEMPOOL_INFO_HDR_SIZE + UBS_URMA_SEG_T_SIZE) {
+        if (info_len < UBS_MEMPOOL_INFO_HDR_SIZE + UBS_URMA_USER_TSEG_T_SIZE) {
             return false;
         }
         off += UBS_SEG_SIZE;
@@ -1664,10 +1663,9 @@ void DoReadOffer(const SocketPtr &sock, uint64_t umqh, umq_buf_t *qbuf)
         slot.owner = ctx;
         slot.pending = dest;
         pro->user_ctx = reinterpret_cast<uint64_t>(&slot);
-        UBS_DATAPATH_LOG("[datapath] READ WR built (big), fd: %d, seq: %llu, slot: %u, remote_addr: 0x%llx, len: %u, "
-                         "mempool_id: %u, token_id: %u\n",
+        UBS_DATAPATH_LOG("[datapath] READ WR built (big), fd: %d, seq: %llu, slot: %u, remote_addr: 0x%llx, len: %u\n",
                          recv_fd, static_cast<unsigned long long>(ctrl->seq), i,
-                         static_cast<unsigned long long>(sge->addr), sge->length, mp_id, tok_id);
+                         static_cast<unsigned long long>(sge->addr), sge->length);
     }
     PROF_END(UBS_NATIVE_READ_WR_ALLOC, true);
 
