@@ -479,7 +479,7 @@ void TxCqePoller::RunInThread() noexcept
          * Bounded: SPIN_ROUNDS caps total spin (~32us at ~1us/round); SPIN_IDLE
          * exits early when no CQEs arrive for consecutive rounds. Only spins
          * when AnyTxInflight() — zero CPU overhead when idle. */
-        if (GlobalSetting::UBS_TX_RX_SEPARATED && AnyTxInflight()) {
+        if (GlobalSetting::UBS_TX_RX_SEPARATED && AnyReadInflight()) {
             const uint32_t spinMaxRounds = GlobalSetting::UBS_TX_POLLER_SEP_SPIN_ROUNDS;
             const uint32_t spinMaxIdle = GlobalSetting::UBS_TX_POLLER_SEP_SPIN_IDLE;
             uint32_t idleRounds = 0;
@@ -823,6 +823,30 @@ void TxCqePoller::NotifyReaped(uint32_t count) noexcept
     if (prev < count) {
         inflight_wr_count_.store(0, std::memory_order_release);
     }
+}
+
+void TxCqePoller::NotifyReadInflight(uint32_t count) noexcept
+{
+    if (count == 0) {
+        return;
+    }
+    read_inflight_count_.fetch_add(count, std::memory_order_acq_rel);
+}
+
+void TxCqePoller::NotifyReadReaped(uint32_t count) noexcept
+{
+    if (count == 0) {
+        return;
+    }
+    uint32_t prev = read_inflight_count_.fetch_sub(count, std::memory_order_acq_rel);
+    if (prev < count) {
+        read_inflight_count_.store(0, std::memory_order_release);
+    }
+}
+
+bool TxCqePoller::AnyReadInflight() const noexcept
+{
+    return read_inflight_count_.load(std::memory_order_acquire) > 0;
 }
 
 void TxCqePoller::MarkActive(Socket *sock) noexcept
