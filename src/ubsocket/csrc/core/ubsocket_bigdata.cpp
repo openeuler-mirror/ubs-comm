@@ -1820,6 +1820,7 @@ void DoReadOffer(const SocketPtr &sock, uint64_t umqh, umq_buf_t *qbuf)
          * definition not sleeping. */
         if (GlobalSetting::UBS_TX_UNIFIED_POLL_ENABLED) {
             TxCqePoller::Instance().NotifyInflight();
+            TxCqePoller::Instance().NotifyReadInflight(static_cast<uint32_t>(read_wr_count));
         }
         UBS_DATAPATH_LOG("[datapath] RDMA READ posted (big), fd: %d, umqh: %llu, seq: %llu, first_sn: %u, read_wrs: %zu\n",
                          recv_fd, umqh, static_cast<unsigned long long>(ctrl->seq), first_sn, read_wr_count);
@@ -2004,6 +2005,7 @@ void RetryPendingReads(UbsBigdataSocketState *state, uint64_t umqh, UmqSocket *u
             /* Same-thread (poller thread): mark inflight only. */
             if (GlobalSetting::UBS_TX_UNIFIED_POLL_ENABLED) {
                 TxCqePoller::Instance().NotifyInflight();
+                TxCqePoller::Instance().NotifyReadInflight(static_cast<uint32_t>(remaining_wr_count));
             }
             continue;
         }
@@ -2062,6 +2064,7 @@ void RetryPendingReads(UbsBigdataSocketState *state, uint64_t umqh, UmqSocket *u
             }
             if (GlobalSetting::UBS_TX_UNIFIED_POLL_ENABLED) {
                 TxCqePoller::Instance().NotifyInflight();
+                TxCqePoller::Instance().NotifyReadInflight(static_cast<uint32_t>(submitted));
             }
             PROF_END(UBS_NATIVE_RETRY_PENDING_READS, true);
             return;
@@ -2960,6 +2963,7 @@ bool UbsBigdata::HandleTxCompletion(Socket *sock, umq_buf_t *qbuf, uint32_t *com
         }
         const uint32_t span = slot->completion_span != 0 ? slot->completion_span : 1;
         const BigDataCompletionProgress progress = MarkDataWrComplete(ctx, span);
+        TxCqePoller::Instance().NotifyReadReaped(span);
         if (completion_span != nullptr) {
             *completion_span = span;
         }

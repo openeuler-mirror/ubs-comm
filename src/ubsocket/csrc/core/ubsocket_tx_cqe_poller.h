@@ -159,6 +159,20 @@ public:
     /// @brief Decrement in-flight WR count by the number of CQEs reaped.
     ///        Called from PollUmqTxInternal after umq_poll(TX) returns.
     void NotifyReaped(uint32_t count) noexcept;
+    /// @brief Increment in-flight READ WR count. Called alongside
+    ///        NotifyInflight from post READ paths only (DoReadOffer /
+    ///        RetryPendingReads). Used by AnyReadInflight() to gate the
+    ///        TX poller spin phase — pure small-data (SEND only) does
+    ///        not trigger TX poller spin, saving CPU.
+    void NotifyReadInflight(uint32_t count = 1) noexcept;
+    /// @brief Decrement in-flight READ WR count. Called from
+    ///        HandleTxCompletion READ branch only.
+    void NotifyReadReaped(uint32_t count = 1) noexcept;
+    /// @brief Returns true when RDMA READ WRs are in-flight. Used by
+    ///        TX poller spin phase (RunInThread). Unlike AnyTxInflight
+    ///        (which includes SEND), this returns false for pure
+    ///        small-data traffic, allowing the TX poller to skip spin.
+    bool AnyReadInflight() const noexcept;
     /// @brief Put a socket into the poller's ACTIVE set. Call it whenever
     ///        this socket starts to need per-round attention: a TX WR was
     ///        posted (SEND / ctrl / READ), a READ was queued to
@@ -430,6 +444,13 @@ private:
      * this is NOT cleared by an empty sweep — it stays accurate until the
      * actual CQE arrives. */
     std::atomic<uint32_t> inflight_wr_count_{0};
+    /* read_inflight_count_: count of in-flight RDMA READ WRs only (not SEND).
+     * Incremented by NotifyReadInflight (post READ), decremented by
+     * NotifyReadReaped (READ CQE). AnyReadInflight() checks this to gate
+     * the TX poller spin phase — pure small-data does not spin the TX
+     * poller, saving CPU. AnyTxInflight() (checked by RX runner spin loop)
+     * still uses inflight_wr_count_ and is NOT affected. */
+    std::atomic<uint32_t> read_inflight_count_{0};
     /* Adaptive timer tri-state. FAST = us polling, MEDIUM = ms (active but
      * no CQEs), SLOW = 100ms (idle). Unified: FAST/SLOW only.
      * Separated: all three. Downgraded by sweeps, upgraded by MarkActive. */
