@@ -1575,39 +1575,6 @@ void DoReadOffer(const SocketPtr &sock, uint64_t umqh, umq_buf_t *qbuf)
      * through umq_mempool_info_set, which records the carried version on the
      * imported entry for the next decision. */
     PROF_START(UBS_NATIVE_MEMPOOL_IMPORT);
-    UbsReadOfferCursor import_cur(offer);
-    for (uint16_t i = 0; i < nsegs; ++i) {
-        if (state->destroying.load(std::memory_order_acquire)) {
-            free_offer_on_return();
-            PROF_END(UBS_NATIVE_DO_READ_OFFER, false);
-            return;
-        }
-        const uint8_t *info = nullptr;
-        const UbsSeg *sge = import_cur.Next(&info);
-        const uint16_t info_len = sge->mempool_info_len;
-        int st = UmqApi::umq_remote_mempool_state_check(umqh, info, info_len);
-        UBS_DATAPATH_LOG("[datapath] mempool state, fd: %d, seq: %llu, slot: %u, info_len: %u, state: %d\n",
-                         recv_fd, static_cast<unsigned long long>(ctrl->seq), i, info_len, st);
-        if (st == UMQ_REMOTE_MEMPOOL_STATE_REUSE) {
-            continue;
-        }
-        if (st == UMQ_REMOTE_MEMPOOL_STATE_ERR) {
-            UBS_VLOG_ERR("DoReadOffer mempool state query failed, fd: %d, seq: %llu, info_len: %u\n", recv_fd,
-                         static_cast<unsigned long long>(ctrl->seq), info_len);
-            SendSimpleCtrl(state, recv_fd, umqh, UBS_READ_ABORT, ctrl->seq, sock);
-            free_offer_on_return();
-            return;
-        }
-        /* Forward the wire blob verbatim to umq for import — ubsocket does not
-         * parse or reassemble fields (umq reads mempool_id/version/seg internally). */
-        if (UmqApi::umq_mempool_info_set(umqh, info, info_len) != 0) {
-            UBS_VLOG_ERR("DoReadOffer mempool import failed, fd: %d, seq: %llu, info_len: %u\n", recv_fd,
-                         static_cast<unsigned long long>(ctrl->seq), info_len);
-            SendSimpleCtrl(state, recv_fd, umqh, UBS_READ_ABORT, ctrl->seq, sock);
-            free_offer_on_return();
-            return;
-        }
-    }
     PROF_END(UBS_NATIVE_MEMPOOL_IMPORT, true);
 
     auto *ctx = new (std::nothrow) UbsBigIoCtx{};
@@ -1657,7 +1624,6 @@ void DoReadOffer(const SocketPtr &sock, uint64_t umqh, umq_buf_t *qbuf)
     for (uint16_t i = 0; i < nsegs; ++i) {
         const uint8_t *info = nullptr;
         const UbsSeg *sge = read_cur.Next(&info);
-        const uint16_t info_len = sge->mempool_info_len;
         /* design §4.4: when gen_check is on, extend READ range by 8B to pull
          * the headroom (gen) back along with the payload. The dest buf must
          * be large enough to hold gen + payload. */
@@ -1682,27 +1648,17 @@ void DoReadOffer(const SocketPtr &sock, uint64_t umqh, umq_buf_t *qbuf)
         pro->opcode = UMQ_OPC_READ;
         pro->remote_sge.addr = read_addr;   /* from the offer's UbsSeg, not the blob */
         pro->remote_sge.length = read_len;  /* from the offer's UbsSeg, not the blob */
-        /* umq parses the opaque blob and extracts mempool_id/token_id/token_value;
-         * ubsocket never inspects blob fields. */
-        uint32_t mp_id = 0, tok_id = 0, tok_val = 0;
-        if (UmqApi::umq_mempool_info_get_remote_fields(umqh, info, info_len, &mp_id, &tok_id, &tok_val) != 0) {
-            UBS_VLOG_ERR("DoReadOffer get_remote_fields failed, fd: %d, seq: %llu, info_len: %u\n", recv_fd,
-                         static_cast<unsigned long long>(ctrl->seq), info_len);
-            FreeQbufChain(dest);
-            for (auto &slot : ctx->wr_slots) {
-                FreeQbufChain(slot.pending);
-            }
-            FreeQbufChain(ctx->offer_rx_buf); /* nothing was posted: free the retained RX buffer */
-            ctx->offer_rx_buf = nullptr;
-            DeleteIoUctx(ctx);
-            SendSimpleCtrl(state, recv_fd, umqh, UBS_READ_ABORT, ctrl->seq, sock);
-            PROF_END(UBS_NATIVE_READ_WR_ALLOC, false);
-            PROF_END(UBS_NATIVE_DO_READ_OFFER, false);
-            return;
-        }
-        pro->remote_sge.mempool_id = mp_id;
-        pro->remote_sge.token_id = tok_id;
-        pro->remote_sge.token_value = tok_val;
+        /* user_tseg read: carry the offer blob verbatim. ubsocket does not
+         * parse it — URMA parses the user_tseg directly. No import/state
+         * lookup, no get_remote_fields.
+         *
+         * Note: info_ptr2 points at the entry start (includes the 24B
+         * ub_mempool_info_t header). umq_ub_post_tx and bondp treat
+         * sge.user_tseg as urma_user_tseg_t* (no header), so we must
+         * skip UBS_MEMPOOL_INFO_HDR_SIZE to point at the urma_user_tseg_t
+         * start (the seg field in the entry, offset 24). */
+        dest->user_tseg = reinterpret_cast<uint64_t>(info + UBS_MEMPOOL_INFO_HDR_SIZE);
+        dest->has_user_tseg = 1;
         ctx->wr_slots.emplace_back();
         detail::UbsBigQbufSlot &slot = ctx->wr_slots.back();
         slot.owner = ctx;

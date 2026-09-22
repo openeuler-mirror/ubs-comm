@@ -558,15 +558,18 @@ protected:
 
     /* §5 helper: mempool import 失败 + ABORT post EAGAIN → 1 个 deferred ctrl
      * (本函数自设 post 旋钮, import 旋钮)。 */
+    /* 免 import(1f247462)后 import 三件套不再被调用, 触发 ABORT 改用
+     * ParseReadOffer 拒绝(破坏 1:1 索引不变量): ABORT post 吃 EAGAIN 旋钮
+     * 入 deferred_ctrl, offer RX buf 释放 —— 记账与旧 import 失败路径一致。 */
     void OfferImportFailIntoDeferred(uint64_t seq)
     {
-        fake_.mempool_state_ret = UMQ_REMOTE_MEMPOOL_STATE_NEED_IMPORT;
-        fake_.info_set_ret = -1;
         fake_.post_ret = -UMQ_ERR_EAGAIN;
         fake_.post_bad_index = 0;
         /* offer 载体必须用 fixture 成员: DoReadOffer 保留 offer_rx_buf 直到
          * ctx 收尾, helper 局部 TestBuf 返回后悬垂(见 core.md 陷阱 #18) */
         BuildReadOffer(offerTbuf_, 1, seq, 0, 72, 4065);
+        auto *segs = reinterpret_cast<UbsSeg *>(offerTbuf_.data + UBS_CTRL_HDR_SIZE);
+        segs[0].mempool_info_idx = 5; /* ParseReadOffer 拒 → ABORT(EAGAIN)→ deferred */
         EXPECT_TRUE(UbsBigdata::HandleRxControl(RefConvert<UmqSocket, Socket>(umqSock_), &offerTbuf_.qbuf));
     }
 };
@@ -1639,17 +1642,18 @@ TEST_F(UbsBigdataTest, HandleRxControl_OfferValid_SingleSeg_Posted)
 
     EXPECT_TRUE(UbsBigdata::HandleRxControl(RefConvert<UmqSocket, Socket>(umqSock_), &tbuf.qbuf));
 
-    /* 1 段 READ WR 已构建并 post,remote_sge 取自 offer 的 UbsSeg 与
-     * get_remote_fields 提取的 mp/token 三元组 */
+    /* 1 段 READ WR 已构建并 post。免 import 路径(commit 1f247462): 不调
+     * state_check/info_set/get_remote_fields,addr/length 取自 offer 的 UbsSeg,
+     * remote_sge 不填 mp/token 三元组; blob 指针(跳过 24B entry header)塞进
+     * dest->user_tseg 供 umq_ub_post_tx 透传给 bondp。 */
     ASSERT_EQ(fake_.posts.size(), 1u);
     EXPECT_EQ(fake_.post_buf_count, 1u);
     auto *pro = reinterpret_cast<umq_buf_pro_t *>(fake_.posts[0]->qbuf_ext);
     EXPECT_EQ(pro->opcode, UMQ_OPC_READ);
     EXPECT_EQ(pro->remote_sge.addr, TEST_REMOTE_ADDR_BASE);
     EXPECT_EQ(pro->remote_sge.length, SEG_LEN);
-    EXPECT_EQ(pro->remote_sge.mempool_id, 7u);
-    EXPECT_EQ(pro->remote_sge.token_id, 8u);
-    EXPECT_EQ(pro->remote_sge.token_value, 9u);
+    EXPECT_EQ(fake_.info_set_count, 0u);
+    EXPECT_EQ(fake_.get_remote_fields_count, 0u);
     EXPECT_NE(pro->user_ctx, 0ULL); /* 指向稳定 UbsBigQbufSlot */
     EXPECT_EQ(fake_.free_count, 0u);
     EXPECT_NE(umqSock_->GetBigdataState(), nullptr);
@@ -1716,6 +1720,9 @@ TEST_F(UbsBigdataTest, HandleRxControl_OfferSegIdxMismatch_AbortSent)
     EXPECT_EQ(fake_.free_count, 1u);
 }
 
+/* 免 import(1f247462)后 umq_remote_mempool_state_check 不再被调用,
+ * 旧 state_check ERR → ABORT 路径不复存在; state_check 旋钮设 ERR 也不影响
+ * 构建,READ 正常 post,且不触发任何 import 调用。 */
 TEST_F(UbsBigdataTest, HandleRxControl_OfferMempoolStateErr_AbortSent)
 {
     PrepareReceiveSocket();
@@ -1728,10 +1735,12 @@ TEST_F(UbsBigdataTest, HandleRxControl_OfferMempoolStateErr_AbortSent)
     EXPECT_TRUE(UbsBigdata::HandleRxControl(RefConvert<UmqSocket, Socket>(umqSock_), &tbuf.qbuf));
 
     ASSERT_EQ(fake_.posts.size(), 1u);
-    EXPECT_NE(FindBufWithType(fake_.posts[0], UBS_READ_ABORT), nullptr);
-    EXPECT_EQ(fake_.free_count, 1u); /* offer RX buf */
+    EXPECT_EQ(reinterpret_cast<umq_buf_pro_t *>(fake_.posts[0]->qbuf_ext)->opcode, UMQ_OPC_READ);
+    EXPECT_EQ(fake_.free_count, 0u);
 }
 
+/* 免 import(1f247462)后 NEED_IMPORT 不再触发 umq_mempool_info_set,
+ * READ 直接构建 post。 */
 TEST_F(UbsBigdataTest, HandleRxControl_OfferNeedImport_ImportsThenPosts)
 {
     PrepareReceiveSocket();
@@ -1742,12 +1751,12 @@ TEST_F(UbsBigdataTest, HandleRxControl_OfferNeedImport_ImportsThenPosts)
 
     EXPECT_TRUE(UbsBigdata::HandleRxControl(RefConvert<UmqSocket, Socket>(umqSock_), &tbuf.qbuf));
 
-    /* NEED_IMPORT → umq_mempool_info_set 逐段导入后继续 post READ */
-    EXPECT_EQ(fake_.info_set_count, 1u);
+    EXPECT_EQ(fake_.info_set_count, 0u);
     ASSERT_EQ(fake_.posts.size(), 1u);
     EXPECT_EQ(reinterpret_cast<umq_buf_pro_t *>(fake_.posts[0]->qbuf_ext)->opcode, UMQ_OPC_READ);
 }
 
+/* 免 import(1f247462)后 NEED_REIMPORT 同样不触发 umq_mempool_info_set。 */
 TEST_F(UbsBigdataTest, HandleRxControl_OfferNeedReimport_ImportsThenPosts)
 {
     PrepareReceiveSocket();
@@ -1758,13 +1767,13 @@ TEST_F(UbsBigdataTest, HandleRxControl_OfferNeedReimport_ImportsThenPosts)
 
     EXPECT_TRUE(UbsBigdata::HandleRxControl(RefConvert<UmqSocket, Socket>(umqSock_), &tbuf.qbuf));
 
-    /* NEED_REIMPORT(version grew)→ 与 NEED_IMPORT 同路径: umq_mempool_info_set
-     * 逐段导入后继续 post READ(生产四态: REUSE 跳过/ERR ABORT/其余走 info_set) */
-    EXPECT_EQ(fake_.info_set_count, 1u);
+    EXPECT_EQ(fake_.info_set_count, 0u);
     ASSERT_EQ(fake_.posts.size(), 1u);
     EXPECT_EQ(reinterpret_cast<umq_buf_pro_t *>(fake_.posts[0]->qbuf_ext)->opcode, UMQ_OPC_READ);
 }
 
+/* 免 import(1f247462)后 umq_mempool_info_set 不被调用, import 失败旋钮
+ * 无效, READ 直接构建 post, 不发 ABORT。 */
 TEST_F(UbsBigdataTest, HandleRxControl_OfferImportFail_AbortSent)
 {
     PrepareReceiveSocket();
@@ -1776,10 +1785,10 @@ TEST_F(UbsBigdataTest, HandleRxControl_OfferImportFail_AbortSent)
 
     EXPECT_TRUE(UbsBigdata::HandleRxControl(RefConvert<UmqSocket, Socket>(umqSock_), &tbuf.qbuf));
 
-    EXPECT_EQ(fake_.info_set_count, 1u);
+    EXPECT_EQ(fake_.info_set_count, 0u);
     ASSERT_EQ(fake_.posts.size(), 1u);
-    EXPECT_NE(FindBufWithType(fake_.posts[0], UBS_READ_ABORT), nullptr);
-    EXPECT_EQ(fake_.free_count, 1u);
+    EXPECT_EQ(reinterpret_cast<umq_buf_pro_t *>(fake_.posts[0]->qbuf_ext)->opcode, UMQ_OPC_READ);
+    EXPECT_EQ(fake_.free_count, 0u);
 }
 
 TEST_F(UbsBigdataTest, HandleRxControl_OfferReadBufAllocFail_CleanupNoPost)
@@ -1798,6 +1807,8 @@ TEST_F(UbsBigdataTest, HandleRxControl_OfferReadBufAllocFail_CleanupNoPost)
     EXPECT_NE(umqSock_->State(), SOCK_STAT_CLOSE);
 }
 
+/* 免 import(1f247462)后 umq_mempool_info_get_remote_fields 不被调用,
+ * 失败旋钮无效, READ 直接构建 post。 */
 TEST_F(UbsBigdataTest, HandleRxControl_OfferGetRemoteFieldsFail_AbortSent)
 {
     PrepareReceiveSocket();
@@ -1809,27 +1820,29 @@ TEST_F(UbsBigdataTest, HandleRxControl_OfferGetRemoteFieldsFail_AbortSent)
     EXPECT_TRUE(UbsBigdata::HandleRxControl(RefConvert<UmqSocket, Socket>(umqSock_), &tbuf.qbuf));
 
     ASSERT_EQ(fake_.posts.size(), 1u);
-    EXPECT_NE(FindBufWithType(fake_.posts[0], UBS_READ_ABORT), nullptr);
-    /* 修复后(issue 01): 完整清理 dest + offer_rx_buf, ctx 经 DeleteIoUctx 释放 */
-    EXPECT_EQ(fake_.free_count, 2u);
+    EXPECT_EQ(reinterpret_cast<umq_buf_pro_t *>(fake_.posts[0]->qbuf_ext)->opcode, UMQ_OPC_READ);
+    EXPECT_EQ(fake_.get_remote_fields_count, 0u);
+    EXPECT_EQ(fake_.free_count, 0u);
 }
 
-/* 多段 offer 中途 get_remote_fields 失败(第 2 段): 已入队段全部释放(issue 01) */
+/* 多段 offer: 免 import 下每段都不调 get_remote_fields, 全部构建成功。 */
 TEST_F(UbsBigdataTest, HandleRxControl_OfferGetRemoteFieldsFailMidChain_QueuedSegsFreed)
 {
     PrepareReceiveSocket();
     MountReceiveMocks();
     fake_.get_remote_fields_ret = -1;
-    fake_.get_remote_fields_fail_after = 2; /* 第 1 段成功, 第 2 段起失败 */
+    fake_.get_remote_fields_fail_after = 2; /* 免 import 下不再生效 */
     TestBuf tbuf;
     BuildReadOffer(tbuf, 2, 12, 0, 72, 4065);
 
     EXPECT_TRUE(UbsBigdata::HandleRxControl(RefConvert<UmqSocket, Socket>(umqSock_), &tbuf.qbuf));
 
-    /* 第 1 段 READ WR 已构建入队, 第 2 段失败: 无 READ post, 全部清理 */
+    /* 免 import 下 2 段全部构建 post, 无失败清理 */
     ASSERT_EQ(fake_.posts.size(), 1u);
-    EXPECT_NE(FindBufWithType(fake_.posts[0], UBS_READ_ABORT), nullptr);
-    EXPECT_EQ(fake_.free_count, 3u); /* 已入队 dest + 当前 dest + offer */
+    EXPECT_EQ(fake_.post_buf_count, 2u); /* 单链 2 buf */
+    EXPECT_EQ(reinterpret_cast<umq_buf_pro_t *>(fake_.posts[0]->qbuf_ext)->opcode, UMQ_OPC_READ);
+    EXPECT_EQ(fake_.get_remote_fields_count, 0u);
+    EXPECT_EQ(fake_.free_count, 0u);
     EXPECT_NE(umqSock_->State(), SOCK_STAT_CLOSE);
 }
 
@@ -3158,8 +3171,6 @@ TEST_F(UbsBigdataTest, CleanupSocketState_FullState_ReleasesPinnedDeferredPendin
     /* 2) deferred_ctrl: import 失败 + ABORT EAGAIN(helper 自设旋钮) */
     OfferImportFailIntoDeferred(220);
     /* 3) pending_reads: READ post EAGAIN(bad==head, 未提交) */
-    fake_.mempool_state_ret = UMQ_REMOTE_MEMPOOL_STATE_REUSE;
-    fake_.info_set_ret = 0;
     TestBuf tbuf;
     BuildReadOffer(tbuf, 1, 221, 0, 72, 4065);
     EXPECT_TRUE(UbsBigdata::HandleRxControl(RefConvert<UmqSocket, Socket>(umqSock_), &tbuf.qbuf));
