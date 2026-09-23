@@ -237,6 +237,11 @@ public:
     static uint32_t UBS_MAX_EPOLL_WAIT_COUNT;
     static uint32_t UBS_TX_POLLER_MAX_IDLE_ROUNDS;
 
+    /* fd 表预扩容目标（见 ubsocket_fd_table.h）：ubsocket_init 一开始就把进程 fd 表撑到能容纳这个 fd 号，
+     * 避免建链途中多线程扩容等 RCU 宽限期。按"单进程最大链接数 × 每条链的 fd 数"取值；45000 对应 65536 档。
+     * 0 = 关闭。env UBSOCKET_PRE_ALLOC_SYSTEM_FD_NUM，范围 0..1048576。 */
+    static uint32_t UBS_PRE_ALLOC_SYSTEM_FD_NUM;
+
     // 进程退出标志（见 MarkExiting/IsExiting）
     static std::atomic<bool> UBS_EXITING;
 };
