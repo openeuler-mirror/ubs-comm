@@ -284,49 +284,64 @@ void TerminalDisplay::PrintTitle(std::string title)
 
 void TerminalDisplay::PrintItem(std::string name, uint32_t number)
 {
-    printf("%s%s%-15s: %s", colorBold, colorBlue, name.c_str(), colorReset);
+    printf("%s%s%-20s: %s", colorBold, colorBlue, name.c_str(), colorReset);
     printf("%s%s%u%s\n", colorBold, colorYellow, number, colorReset);
 }
 
 void TerminalDisplay::PrintItem64(std::string name, uint64_t number)
 {
-    printf("%s%s%-15s: %s", colorBold, colorBlue, name.c_str(), colorReset);
+    printf("%s%s%-20s: %s", colorBold, colorBlue, name.c_str(), colorReset);
     printf("%s%s%llu%s\n", colorBold, colorYellow, (unsigned long long)number, colorReset);
 }
 
 void TerminalDisplay::PrintSubTitle()
 {
-    PrintSubTitleItem("SocketFd");
-    PrintDelimiter();
-    PrintSubTitleItem("Creation Time");
-    printf("      ");
-    PrintDelimiter();
-    PrintSubTitleItem("Remote Ip");
-    printf("      ");
-    PrintDelimiter();
-    PrintSubTitleItem("Local Eid");
-    printf("                              ");
-    PrintDelimiter();
-    PrintSubTitleItem("Romote Eid");
-    printf("                             ");
-    PrintDelimiter();
-    PrintSubTitleItem("Recv Packets");
+    /* Column widths must match ExportStatsSnapshot in statistics.cpp */
+    static constexpr int SW = 8;    /* SocketFd */
+    static constexpr int CW = 19;   /* Creation Time */
+    static constexpr int RW = 17;   /* Remote Ip */
+    static constexpr int EW = 39;   /* Eid */
+    static constexpr int PW = 12;   /* Packets */
+    static constexpr int BW = 10;   /* Bytes */
+    static constexpr int EPW = 13;  /* Error Packets */
+    static constexpr int LPW = 12;  /* Lost Packets */
+    static constexpr int BCRW = 15; /* Bigdata CtrlRcv */
+    static constexpr int BRW = 12;   /* Bigdata Read */
+    static constexpr int BCSW = 15;   /* Bigdata CtrlSnd */
+
+    auto hdr = [](const char *name, int width) {
+        printf("%s\033[4m%-*s\033[0m", "\033[1m\033[34m", width, name);
+    };
+    auto delim = []() { printf(" \033[1m\033[34m|\033[0m "); };
+
     printf(" ");
-    PrintSubTitleItem("Send Packets");
-    PrintDelimiter();
-    PrintSubTitleItem("Recv Bytes");
-    printf(" ");
-    PrintSubTitleItem("Send Bytes");
-    PrintDelimiter();
-    PrintSubTitleItem("Error Packets");
-    PrintDelimiter();
-    PrintSubTitleItem("Lost Packets");
-    PrintDelimiter();
-    PrintSubTitleItem("Bigdata CtrlRcv");
-    PrintDelimiter();
-    PrintSubTitleItem("Bigdata Read");
-    PrintDelimiter();
-    PrintSubTitleItem("Bigdata CtrlSnd");
+    hdr("SocketFd", SW);
+    delim();
+    hdr("Creation Time", CW);
+    delim();
+    hdr("Remote Ip", RW);
+    delim();
+    hdr("Local Eid", EW);
+    delim();
+    hdr("Remote Eid", EW);
+    delim();
+    hdr("Recv Packets", PW);
+    delim();
+    hdr("Send Packets", PW);
+    delim();
+    hdr("Recv Bytes", BW);
+    delim();
+    hdr("Send Bytes", BW);
+    delim();
+    hdr("Error Packets", EPW);
+    delim();
+    hdr("Lost Packets", LPW);
+    delim();
+    hdr("Bigdata CtrlRcv", BCRW);
+    delim();
+    hdr("Bigdata Read", BRW);
+    delim();
+    hdr("Bigdata CtrlSnd", BCSW);
     NewLine();
 }
 
@@ -344,33 +359,53 @@ void TerminalDisplay::PrintDelimiter()
 
 void TerminalDisplay::PrintData(CLISocketData *sockData)
 {
-    PrintDataItem("SocketFd", std::to_string(sockData->socketId), colorRed, false);
-    PrintDelimiter();
-    PrintDataItem("Creation Time", ConvertTimeToString(sockData->createTime), colorGrey, false);
-    PrintDelimiter();
-    PrintDataItem("Remote Ip      ", sockData->remoteIp, colorGrey, false);
-    PrintDelimiter();
-    PrintDataItem("Local Eid", ConvertEidToString(sockData->localEid, UMQ_EID_SIZE), colorBlue, false);
-    PrintDelimiter();
-    PrintDataItem("Remote Eid", ConvertEidToString(sockData->remoteEid, UMQ_EID_SIZE), colorBlue, false);
-    PrintDelimiter();
-    PrintDataItem("Recv Packets", std::to_string(sockData->recvPackets), colorGreen, sockData->recvPackets == 0);
+    /* Column widths must match ExportStatsSnapshot in statistics.cpp */
+    static constexpr int SW = 8;    /* SocketFd */
+    static constexpr int CW = 19;   /* Creation Time */
+    static constexpr int RW = 17;   /* Remote Ip */
+    static constexpr int EW = 39;   /* Eid */
+    static constexpr int PW = 12;   /* Packets */
+    static constexpr int BW = 10;   /* Bytes */
+    static constexpr int EPW = 13;  /* Error Packets */
+    static constexpr int LPW = 12;  /* Lost Packets */
+    static constexpr int BCRW = 15; /* Bigdata CtrlRcv */
+    static constexpr int BRW = 12;  /* Bigdata Read */
+    static constexpr int BCSW = 15; /* Bigdata CtrlSnd */
+
+    auto item = [this](const char *data, int width, const char *color, bool useGrey) {
+        const char *c = useGrey ? colorGrey : color;
+        printf("%s%s%-*s%s", colorBold, c, width, data, colorReset);
+    };
+    auto delim = []() { printf(" | "); };
+
     printf(" ");
-    PrintDataItem("Send Packets", std::to_string(sockData->sendPackets), colorGreen, sockData->sendPackets == 0);
-    PrintDelimiter();
-    PrintDataItem("Recv Bytes", BytesToHumanReadable(sockData->recvBytes), colorYellow, sockData->recvBytes == 0);
-    printf(" ");
-    PrintDataItem("Send Bytes", BytesToHumanReadable(sockData->sendBytes), colorYellow, sockData->sendBytes == 0);
-    PrintDelimiter();
-    PrintDataItem("Error Packets", std::to_string(sockData->errorPackets), colorRed, sockData->errorPackets == 0);
-    PrintDelimiter();
-    PrintDataItem("Lost Packets", std::to_string(sockData->lostPackets), colorRed, sockData->lostPackets == 0);
-    PrintDelimiter();
-    PrintDataItem("Bigdata CtrlRcv", std::to_string(sockData->bigdataCtrlRecv), colorCyan, sockData->bigdataCtrlRecv == 0);
-    PrintDelimiter();
-    PrintDataItem("Bigdata Read", std::to_string(sockData->bigdataRead), colorCyan, sockData->bigdataRead == 0);
-    PrintDelimiter();
-    PrintDataItem("Bigdata CtrlSnd", std::to_string(sockData->bigdataCtrlSend), colorCyan, sockData->bigdataCtrlSend == 0);
+    item(std::to_string(sockData->socketId).c_str(), SW, colorRed, false);
+    delim();
+    item(ConvertTimeToString(sockData->createTime).c_str(), CW, colorGrey, false);
+    delim();
+    item(sockData->remoteIp, RW, colorGrey, false);
+    delim();
+    item(ConvertEidToString(sockData->localEid, UMQ_EID_SIZE).c_str(), EW, colorBlue, false);
+    delim();
+    item(ConvertEidToString(sockData->remoteEid, UMQ_EID_SIZE).c_str(), EW, colorBlue, false);
+    delim();
+    item(std::to_string(sockData->recvPackets).c_str(), PW, colorGreen, sockData->recvPackets == 0);
+    delim();
+    item(std::to_string(sockData->sendPackets).c_str(), PW, colorGreen, sockData->sendPackets == 0);
+    delim();
+    item(BytesToHumanReadable(sockData->recvBytes).c_str(), BW, colorYellow, sockData->recvBytes == 0);
+    delim();
+    item(BytesToHumanReadable(sockData->sendBytes).c_str(), BW, colorYellow, sockData->sendBytes == 0);
+    delim();
+    item(std::to_string(sockData->errorPackets).c_str(), EPW, colorRed, sockData->errorPackets == 0);
+    delim();
+    item(std::to_string(sockData->lostPackets).c_str(), LPW, colorRed, sockData->lostPackets == 0);
+    delim();
+    item(std::to_string(sockData->bigdataCtrlRecv).c_str(), BCRW, colorCyan, sockData->bigdataCtrlRecv == 0);
+    delim();
+    item(std::to_string(sockData->bigdataRead).c_str(), BRW, colorCyan, sockData->bigdataRead == 0);
+    delim();
+    item(std::to_string(sockData->bigdataCtrlSend).c_str(), BCSW, colorCyan, sockData->bigdataCtrlSend == 0);
     NewLine();
 }
 
@@ -624,8 +659,9 @@ void TerminalDisplay::PrintProfValue()
 static void PrintTxStatRow(const CLITxStatData *d)
 {
     using namespace ock::ubs::txstat;
-    printf("%-8llu | %-10u | %-11u | %-10u | %-13u | %-6u | %-7u | %-8u | %-10u | %-5u | "
-           "%-7u | %-15u | %-6u | %-10u | %-9u | %-9u\n",
+    /* Widths must match ExportStatsSnapshot in statistics.cpp */
+    printf(" %-8llu | %-12u | %-13u | %-12u | %-14u | %-7u | %-8u | %-9u | %-11u | %-6u | "
+           "%-8u | %-16u | %-7u | %-10u | %-9u | %-9u\n",
            static_cast<unsigned long long>(d->socketId),
            d->post_err[POST_ERR_EAGAIN_ALL], d->post_err[POST_ERR_EAGAIN_PART],
            d->post_err[POST_ERR_ENOBUFS_ALL], d->post_err[POST_ERR_ENOBUFS_PART],
@@ -658,8 +694,8 @@ void TerminalDisplay::DisplayTxStatInfo(uint8_t *data, const uint32_t dataLen)
     Refresh();
     PrintTitle("CLI TX STATISTICS MONITOR");
     NewLine();
-    printf("%-8s | %-10s | %-11s | %-10s | %-13s | %-6s | %-7s | %-8s | %-10s | %-5s | "
-           "%-7s | %-15s | %-6s | %-10s | %-9s | %-9s\n",
+    printf(" %-8s | %-12s | %-13s | %-12s | %-14s | %-7s | %-8s | %-9s | %-11s | %-6s | "
+           "%-8s | %-16s | %-7s | %-10s | %-9s | %-9s\n",
            "SocketFd", "eagain_all", "eagain_part", "enobufs_all", "enobufs_part",
            "emlink", "timeout", "eflowctl", "no_badqbuf", "other",
            "cqe_rnr", "cqe_ack_timeout", "cqe_fc", "cqe_remote", "cqe_local", "cqe_other");
@@ -675,8 +711,9 @@ void TerminalDisplay::DisplayTxStatInfo(uint8_t *data, const uint32_t dataLen)
 static void PrintRxStatRow(const CLIRxStatData *d)
 {
     using namespace ock::ubs::rxstat;
-    printf("%-8llu | %-14u | %-9u | %-17u | %-16u | %-13u | %-6u | %-10u | %-9u | %-13u | "
-           "%-8u | %-9u | %-16u | %-16u | %-10u | %-11u\n",
+    /* Widths must match ExportStatsSnapshot in statistics.cpp */
+    printf(" %-8llu | %-15u | %-11u | %-18u | %-18u | %-13u | %-7u | %-11u | %-10u | %-15u | "
+           "%-8u | %-10u | %-16u | %-17u | %-11u | %-12u\n",
            static_cast<unsigned long long>(d->socketId),
            d->poll_err[RX_POLL_GET_EVENT_FAIL], d->poll_err[RX_POLL_FAIL],
            d->poll_err[RX_REFILL_ALLOC_FAIL], d->poll_err[RX_REFILL_POST_FAIL],
@@ -709,8 +746,8 @@ void TerminalDisplay::DisplayRxStatInfo(uint8_t *data, const uint32_t dataLen)
     Refresh();
     PrintTitle("CLI RX STATISTICS MONITOR");
     NewLine();
-    printf("%-8s | %-14s | %-9s | %-17s | %-16s | %-13s | %-6s | %-10s | %-9s | %-13s | "
-           "%-8s | %-9s | %-16s | %-16s | %-10s | %-11s\n",
+    printf(" %-8s | %-15s | %-11s | %-18s | %-18s | %-13s | %-7s | %-11s | %-10s | %-15s | "
+           "%-8s | %-10s | %-16s | %-17s | %-11s | %-12s\n",
            "SocketFd", "get_event_fail", "poll_fail", "refill_alloc_fail",
            "refill_post_fail", "qbuf_pop_fail", "rxe_fc", "rxe_remote", "rxe_local",
            "rxe_ack_timeout", "rxe_rnr", "rxe_other", "dataset_no_block",
