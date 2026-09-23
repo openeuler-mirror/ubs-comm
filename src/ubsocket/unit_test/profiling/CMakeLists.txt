@@ -351,3 +351,40 @@ target_sources(ubsocket_cli_message_test
   PRIVATE
     cli_message_test.cpp
 )
+
+# CLI display header format vs file dump (ExportStatsSnapshot) header consistency test
+add_executable(ubsocket_cli_header_format_test "")
+add_test(NAME ubsocket_cli_header_format_test COMMAND ubsocket_cli_header_format_test)
+set_target_properties(ubsocket_cli_header_format_test PROPERTIES RUNTIME_OUTPUT_DIRECTORY ${PROJECT_BINARY_DIR})
+
+target_compile_features(ubsocket_cli_header_format_test
+  PRIVATE
+    cxx_std_17
+)
+
+target_compile_definitions(ubsocket_cli_header_format_test
+  PRIVATE
+    UBSOCKET_UNIT_TEST
+)
+
+target_include_directories(ubsocket_cli_header_format_test
+  PRIVATE
+    ${UBSOCKET_BASE_DIR}/csrc/cli
+    ${UBSOCKET_BASE_DIR}/csrc
+    ${UBSOCKET_BASE_DIR}/csrc/profiling/statistics
+    ${UBSOCKET_BASE_DIR}/../hcom/umq/include/umq
+)
+
+target_link_libraries(ubsocket_cli_header_format_test
+  PRIVATE
+    ubsocket_static
+    boundscheck
+    GTest::gtest_main
+    pthread
+)
+
+target_sources(ubsocket_cli_header_format_test
+  PRIVATE
+    cli_header_format_test.cpp
+    ${UBSOCKET_BASE_DIR}/csrc/cli/cli_terminal_display.cpp
+)
