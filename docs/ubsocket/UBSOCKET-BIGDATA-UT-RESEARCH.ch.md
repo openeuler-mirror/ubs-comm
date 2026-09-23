@@ -160,7 +160,7 @@
 - 小包合并预算: `total + len > small_max` 截止(`:2233`)。边界: 累计恰 4064(合并)/4065(拆出)。
 - `OfferBuilder::CanAppend`: `nsegs >= UBS_SEG_MAX=32` 截止(`:582`)+ 4064B wire 预算(`:586`)。边界: 第 31→32 段可塞/第 33 段触发封板开新 offer。
 - 批提交上限: `post_count = min(batch.size(), UMQ_BATCH_SIZE=256)`(umq_types.h:156)(`:2310`)。边界: 批 256(全发)/257(尾 1 个回滚)。
-- `mempool_info_len` 下界 `UBS_MEMPOOL_INFO_HDR_SIZE(24)+UBS_URMA_SEG_T_SIZE(48)=72`(`:699-700/:860/:2497`)与上界 `UMQ_MEMPOOL_INFO_MAX_SIZE`(`:700`)。边界: 72(过)/71(拒)。
+- `mempool_info_len` 下界 `UBS_MEMPOOL_INFO_HDR_SIZE(24)+UBS_URMA_USER_TSEG_T_SIZE(12)=36`(`:699-700/:860/:2497`)与上界 `UMQ_NOIMPORT_MEMPOOL_INFO_MAX_SIZE`(`:700`)。边界: 36(过)/35(拒)。
 - `ParseReadOffer` 溢出防护: `infos_bytes > qbuf->data_size - infos_off - info_len`(`:865`)。边界: 恰好填满/超 1 字节。
 - `HandleRxControl` segs 区域: `segs_region > data_size - UBS_CTRL_HDR_SIZE`(`:2490`)。
 - `validateSegs`: `total > SSIZE_MAX` → `EOVERFLOW`(`:1850`);`offset > offset+len` 32 位溢出(`:1843`)。

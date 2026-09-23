@@ -67,6 +67,7 @@ static const int TEST_FD = 42;
 static const uint64_t TEST_UMQ_HANDLE = 0x1000;
 /* sizeof(urma_seg_t); ubsocket_bigdata.cpp:436 内部 constexpr 对测试不可见,镜像常量 */
 static constexpr uint32_t TEST_URMA_SEG_T_SIZE = 48;
+static constexpr uint32_t TEST_URMA_USER_TSEG_T_SIZE = 12; /* sizeof(urma_user_tseg_t): mirror of UBS_URMA_USER_TSEG_T_SIZE (no-import) */
 
 /* ------------------------------------------------------------------ */
 /* TestBuf: 构造带指定 payload 的 umq_buf_t(吸收自原
@@ -725,7 +726,7 @@ TEST_F(UbsBigdataTest, HandleRxControl_InfoLenBelowMin_Rejected)
     ctrl->nmempool_infos = 1;
     ctrl->inline_data_len = 0;
     auto *seg = reinterpret_cast<UbsSeg *>(tbuf.data + UBS_CTRL_HDR_SIZE);
-    seg->mempool_info_len = UBS_MEMPOOL_INFO_HDR_SIZE + TEST_URMA_SEG_T_SIZE - 1; /* 71 < 72 */
+    seg->mempool_info_len = UBS_MEMPOOL_INFO_HDR_SIZE + TEST_URMA_USER_TSEG_T_SIZE - 1; /* 35 < 36 */
     ctrl->total_len = UBS_CTRL_HDR_SIZE + UBS_SEG_SIZE + seg->mempool_info_len;
     tbuf.qbuf.data_size = ctrl->total_len;
     EXPECT_FALSE(UbsBigdata::HandleRxControl(RefConvert<UmqSocket, Socket>(umqSock_), &tbuf.qbuf));
@@ -1231,7 +1232,7 @@ TEST_F(UbsBigdataTest, TrySenderPost_BlobLenBelowMin_OfferRollback)
 {
     PrepareSendSocket();
     MountSendMocks();
-    fake_.blob_len = UBS_MEMPOOL_INFO_HDR_SIZE + TEST_URMA_SEG_T_SIZE - 1; /* 71 */
+    fake_.blob_len = UBS_MEMPOOL_INFO_HDR_SIZE + TEST_URMA_USER_TSEG_T_SIZE - 1; /* 35 */
     uint8_t raw[5000];
     Block block(reinterpret_cast<char *>(raw), sizeof(raw));
     fake_.RegisterBacking(block.data, block.cap, 0x77);
@@ -1252,7 +1253,7 @@ TEST_F(UbsBigdataTest, TrySenderPost_BlobLenAboveMax_OfferRollback)
 {
     PrepareSendSocket();
     MountSendMocks();
-    fake_.blob_len = UMQ_MEMPOOL_INFO_MAX_SIZE + 1; /* 1097 > 1096 */
+    fake_.blob_len = UMQ_NOIMPORT_MEMPOOL_INFO_MAX_SIZE + 1; /* 101 > 100 */
     uint8_t raw[5000];
     Block block(reinterpret_cast<char *>(raw), sizeof(raw));
     fake_.RegisterBacking(block.data, block.cap, 0x77);
