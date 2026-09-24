@@ -60,7 +60,7 @@ uint32_t GlobalSetting::UBS_RNR_FATAL_TIMEOUT_MS = 60000;       /* rnr block fat
 bool GlobalSetting::UBS_READ_GEN_CHECK_ENABLED = false;       /* design §6: gradual rollout, default off */
 uint32_t GlobalSetting::UBS_BIG_PIN_TIMEOUT_MARGIN_MS = 1000; /* design §6: brpc times out first */
 uint32_t GlobalSetting::UBS_GRACE_MS = 100;                   /* design §4.3: two-stage release grace */
-uint32_t GlobalSetting::UBS_BIG_CTRL_RESERVED_SLOTS = 0;      /* SQ slots reserved for ctrl frames; 0 = off */
+uint32_t GlobalSetting::UBS_BIG_CTRL_RESERVED_SLOTS = 4;      /* SQ slots reserved for ctrl frames; 0 = off (default 4) */
 UBHandshakeMode GlobalSetting::UBS_HAND_SHAKE_MODE = UBHandshakeMode::UB_SOCK_OPT;
 uint32_t GlobalSetting::UBS_THREAD_POOL_SIZE = 1;
 u_external_poller_ops_t *GlobalSetting::UBS_POLLER_OPS = nullptr;

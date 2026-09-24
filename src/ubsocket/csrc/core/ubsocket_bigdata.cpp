@@ -286,7 +286,7 @@ ALWAYS_INLINE umq_io_option_t TxOption()
     return umq_io_option_t{UMQ_IO_OPTION_FLAG_DIRECTION, UMQ_IO_TX, UmqSetting::UMQ_IO_OPTION_DEFAULT_TP_HANDLE_IDX};
 }
 
-/* 控制帧 SQ 槽位预留（env UBSOCKET_BIG_CTRL_RESERVED_SLOTS，默认 0 = 关闭）。
+/* 控制帧 SQ 槽位预留（env UBSOCKET_BIG_CTRL_RESERVED_SLOTS，默认 4；0 = 关闭）。
  * 返回数据路径本次 post 可用的 WR 额度：tx_queue_avail_num_ - 预留数。数据
  * 路径（DoReadOffer / RetryPendingReads 的 READ 链、TrySenderPost 的批量
  * SEND）按额度让路，保证 READ_DONE/READ_ABORT 等控制帧总有 SQ 槽可用，不被
