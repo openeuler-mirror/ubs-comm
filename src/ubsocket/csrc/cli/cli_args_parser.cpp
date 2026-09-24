@@ -162,8 +162,6 @@ void CLIArgsParser::PrintUsage(const char *progName)
     printf("            Use '-t dumppath -v <path>' to set probe dump file directory path\n");
     printf("  txstat    Query per-socket TX error bucket statistics in the specified process\n");
     printf("  rxstat    Query per-socket RX error bucket statistics in the specified process\n");
-    printf("  qbufstats Query global qbuf pool (normal + tiny) statistics in the specified process\n");
-    printf("            Note: The qbufstats command does NOT support the -w parameter (large data volume)\n");
     printf("\n");
     printf("Global Options (applicable to all commands):\n");
     printf("  -p, --pid <pid>        Required, specify the process ID to query (Range: 0~%d)\n", INT32_MAX);
@@ -250,20 +248,17 @@ void CLIArgsParser::PrintUsage(const char *progName)
     printf("     %s strace -p 1234 --sample-rate 1000\n", progName);
     printf(" 24. Set SplitTrace drain interval to 50ms for process 1234:\n");
     printf("     %s strace -p 1234 --drain-interval 50\n", progName);
-    printf(" 25. Query global qbuf pool statistics of process 1234:\n");
-    printf("     %s qbufstats -p 1234\n", progName);
     printf("=============================================\n");
 }
 
 bool CLIArgsParser::IsCommandValid(std::string &cmd)
 {
-    static const std::vector<std::string> cmdSet = {"stat",    "topo",     "delay", "fc",     "qbuf", "umqinfo",
-                                                   "io",      "umq",      "probe", "txstat", "rxstat", "strace",
-                                                   "qbufstats"};
+    static const std::vector<std::string> cmdSet = {"stat", "topo",  "delay", "fc",     "qbuf", "umqinfo",
+                                                   "io",   "umq",   "probe", "txstat", "rxstat", "strace"};
     auto it = std::find(cmdSet.begin(), cmdSet.end(), cmd);
     if (it == cmdSet.end()) {
         CLI_LOG("Invalid command (e.g., 'stat', 'topo', 'delay', 'fc', 'qbuf', 'umqinfo', 'io', 'umq', 'probe', "
-                "'txstat', 'rxstat', 'strace', 'qbufstats')\n");
+                "'txstat', 'rxstat', 'strace')\n");
         return false;
     }
     return true;
@@ -295,8 +290,6 @@ CLICommand CLIArgsParser::GetCmd(std::string &cmd)
         return CLICommand::RX_STAT;
     } else if (cmd == "strace") {
         return CLICommand::SPLIT_TRACE;
-    } else if (cmd == "qbufstats") {
-        return CLICommand::QBUF_POOL_STATS;
     }
     return CLICommand::INVALID;
 }

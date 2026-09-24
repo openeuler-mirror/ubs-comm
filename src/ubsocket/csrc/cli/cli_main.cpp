@@ -134,10 +134,6 @@ int main(int argc, char *argv[])
         }
     } else if (args.command == Statistics::CLICommand::SPLIT_TRACE) {
         client.Query(args, response);
-    } else if (args.command == Statistics::CLICommand::QBUF_POOL_STATS) {
-        /* qbuf 池统计数据量大, 不支持 -w 持续刷新, 仅单次查询 */
-        client.Query(args, response);
-        player.DisplayQbufPoolStatsInfo(reinterpret_cast<uint8_t *>(response.Data()), response.DataLen());
     } else {
         CLI_LOG("Invalid command\n");
     }

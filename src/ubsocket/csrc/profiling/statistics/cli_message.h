@@ -43,7 +43,6 @@ enum class CLICommand : uint8_t
     TX_STAT = 10,
     RX_STAT = 11,
     SPLIT_TRACE = 12,
-    QBUF_POOL_STATS = 13,
 };
 
 enum class CLITypeParam : uint8_t
@@ -168,13 +167,6 @@ struct CLIFlowControlData {
 struct CLIQbufPoolData {
     uint64_t socketId;
     uint64_t createTime;
-    umq_qbuf_pool_stats_t umqQbufPoolStat;
-};
-
-/* 全局 qbuf 池统计（umq_qbuf_pool_info_get + umq_tiny_qbuf_pool_info_get，normal + tiny 两池），
- * 与 30s 周期落盘的 ubsocket_qbuf.txt 数据同源 */
-struct CLIQbufPoolStatsData {
-    int32_t retCode; /* 池级 info_get 返回值，0 成功；非 0 时 umqQbufPoolStat 内容无效 */
     umq_qbuf_pool_stats_t umqQbufPoolStat;
 };
 
