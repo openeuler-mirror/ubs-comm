@@ -221,6 +221,14 @@ TEST_F(GlobalSettingTest, Defaults_GraceMs)
     EXPECT_EQ(GlobalSetting::UBS_GRACE_MS, 100u);
 }
 
+/* 控制帧槽位预留默认值：4（>0 即默认启用）。默认 TX_DEPTH=255 时 4 < 255/2，
+ * 不触发 LoadEnv 的越界钳制。TearDown 未重置该静态成员，本用例须留在
+ * Defaults 区块（先于 LoadEnv 系列执行）才能读到进程初始值。 */
+TEST_F(GlobalSettingTest, Defaults_BigCtrlReservedSlots)
+{
+    EXPECT_EQ(GlobalSetting::UBS_BIG_CTRL_RESERVED_SLOTS, 4u);
+}
+
 // --- Async enabled checks ---
 
 TEST_F(GlobalSettingTest, AsyncAcceptorEnabled_WhenDisabled)
