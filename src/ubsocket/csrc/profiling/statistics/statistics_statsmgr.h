@@ -364,7 +364,9 @@ public:
             "totalConnections", "activeConnections", "sendPackets",  "receivePackets",
             "sendBytes",        "receiveBytes",      "bigdataCtrlRecv", "bigdataRead",
             "bigdataCtrlSend"};
-
+        if (type >= TRACE_STATE_TYPE_MAX) {
+            return "unknown";
+        }
         return state_type_str[type];
     }
 

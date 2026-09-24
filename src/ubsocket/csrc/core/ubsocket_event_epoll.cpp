@@ -694,6 +694,9 @@ int AsyncEventPoll::ArrangeWakeUpEvents(struct epoll_event *events, int input_co
 
         auto sock = ArraySet<Socket>::GetInstance().GetItem(event_data->socket_fd);
         if (event_data->event_type == EPOLL_EVENT_UB_SOCKET_OUT) {
+            if (UNLIKELY(sock == nullptr)) {
+                continue;
+            }
             sock->ProcessEpollEvent(events[i]);
             events[real_count].events = EPOLLOUT;
             events[real_count].data = event_data->event.data;

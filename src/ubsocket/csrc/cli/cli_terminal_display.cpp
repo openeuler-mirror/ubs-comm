@@ -456,10 +456,10 @@ std::string TerminalDisplay::ConvertTimeToString(uint64_t timestamp)
 std::string TerminalDisplay::ConvertEidToString(const uint8_t *eidArray, size_t length)
 {
     std::stringstream ss;
-    for (size_t i = 0; i < length; i += 2) {
+    for (size_t i = 0; i + 1 < length; i += 2) {
         uint16_t val = (eidArray[i] << 8) | eidArray[i + 1];
         ss << std::setw(4) << std::setfill('0') << std::hex << static_cast<int>(val);
-        if (i != length - 2) {
+        if (i + 2 < length) {
             ss << ":";
         }
     }
@@ -508,7 +508,7 @@ void TerminalDisplay::DisplayUmqInfo(uint8_t *data, uint32_t dataLen)
     memcpy(&header, data, headerSize);
 
     uint32_t SocketNum = header.socketNum;
-    uint32_t expectedSize = headerSize + SocketNum * sizeof(CLIUmqInfoData);
+    uint64_t expectedSize = headerSize + SocketNum * sizeof(CLIUmqInfoData);
     if (dataLen != expectedSize) {
         CLI_LOG("Invalid data size\n");
         return;

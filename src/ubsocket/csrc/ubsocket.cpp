@@ -338,7 +338,7 @@ void UmqLogger(int level, char *log_msg)
     const char *extra_prefix = nullptr;
     if (new_level > LogLevel::LEVEL_ERR) {
         static const char *OTHER_LEVEL[] = {"EMERG", "ALERT", "CRIT"};
-        extra_prefix = OTHER_LEVEL[level % (sizeof(OTHER_LEVEL) / sizeof(OTHER_LEVEL[0]))];
+        extra_prefix = OTHER_LEVEL[static_cast<size_t>(level) % (sizeof(OTHER_LEVEL) / sizeof(OTHER_LEVEL[0]))];
     }
 
     // 解析 [组件名][文件名:函数名:行号] 中的元数据
@@ -401,8 +401,9 @@ void UmqExtLogger(int level, const char *file, const char *function, int line, c
         UBS_LOG_STREAM_EXT_RAW(new_level, file, function, line, log_msg);
     } else {
         static const char *OTHER_LEVEL[] = {"EMERG", "ALERT", "CRIT"};
-        UBS_LOG_STREAM_EXT_RAW(LogLevel::LEVEL_ERR, file, function, line,
-                               OTHER_LEVEL[level % (sizeof(OTHER_LEVEL))] << ", " << log_msg);
+        size_t otherLevelCnt = sizeof(OTHER_LEVEL) / sizeof(OTHER_LEVEL[0]);
+        size_t otherIdx = static_cast<size_t>(level) % otherLevelCnt;
+        UBS_LOG_STREAM_EXT_RAW(LogLevel::LEVEL_ERR, file, function, line, OTHER_LEVEL[otherIdx] << ", " << log_msg);
     }
 }
 

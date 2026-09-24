@@ -1145,7 +1145,11 @@ public:
 
     uint64_t GetMainUmqHandleFromSocket(SocketPtr socket)
     {
-        return static_cast<umq::UmqSocket *>(socket.Get())->UmqHandle();
+        auto *sock = socket.Get();
+        if (sock == nullptr) {
+            return UMQ_INVALID_HANDLE;
+        }
+        return static_cast<umq::UmqSocket *>(sock)->UmqHandle();
     }
 
     void Process(uint32_t events)

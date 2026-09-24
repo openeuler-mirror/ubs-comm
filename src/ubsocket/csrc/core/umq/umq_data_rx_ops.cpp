@@ -226,6 +226,9 @@ uint32_t DataRxOps::HandleBadQBuf(umq_buf_t *head_qbuf, umq_buf_t *bad_qbuf)
     umq_buf_t *last_qbuf = nullptr;
     uint32_t wr_cnt = 0;
     while (cur_qbuf != bad_qbuf) {
+        if (cur_qbuf == nullptr) {
+            break;
+        }
         int64_t rest_size = cur_qbuf->total_data_size;
         /* WriteV ensure total_data_size equals to the sum of all data_size, thus, do not consider
              * the situation that rest_size would not reduced to zero */
