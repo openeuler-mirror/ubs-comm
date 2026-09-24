@@ -801,7 +801,6 @@ TEST_F(UmqSocketTest, DelTxEvent_EpollCtlFail_Uninit_ReturnsMinusOne)
     sock_.umq_handle_ = TEST_UMQ_HANDLE;
     MOCKER_CPP(::umq_interrupt_fd_get).stubs().will(returnValue(100));
     MOCKER_CPP(::epoll_ctl).stubs().will(returnValue(-1));
-    MOCKER_CPP(::umq_uninit).stubs();
     errno = EPERM;
     EXPECT_EQ(sock_.DelTxEvent(nullptr, 1), -1);
     GlobalMockObject::verify();
