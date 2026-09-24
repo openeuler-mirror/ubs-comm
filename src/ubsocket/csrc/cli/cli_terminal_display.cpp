@@ -760,33 +760,4 @@ void TerminalDisplay::DisplayRxStatInfo(uint8_t *data, const uint32_t dataLen)
     NewLine();
     printf("%sPress Ctrl+C to exit%s\n", colorBold, colorReset);
 }
-
-void TerminalDisplay::DisplayQbufPoolStatsInfo(uint8_t *data, uint32_t dataLen)
-{
-    if (data == nullptr) {
-        CLI_LOG("Invalid data, data is null\n");
-        return;
-    }
-    if (dataLen != sizeof(CLIQbufPoolStatsData)) {
-        CLI_LOG("Invalid data size\n");
-        return;
-    }
-    CLIQbufPoolStatsData *statsData = reinterpret_cast<CLIQbufPoolStatsData *>(data);
-
-    PrintTitle("CLI GLOBAL QBUF POOL (NORMAL + TINY) STATISTICS");
-    NewLine();
-    if (statsData->retCode != 0) {
-        printf("%sFailed to get qbuf pool info, retCode: %d%s\n", colorRed, statsData->retCode, colorReset);
-        return;
-    }
-
-    /* 与 30s 周期落盘 ubsocket_qbuf.txt 相同的格式化输出 */
-    std::vector<char> poolStatStr(QBUF_POOL_STAT_STR_BUF_SIZE);
-    if (umq_qbuf_pool_stats_to_str(&(statsData->umqQbufPoolStat), poolStatStr.data(), poolStatStr.size()) <= 0) {
-        CLI_LOG("Failed to generate qbuf pool stats string\n");
-        return;
-    }
-    printf("%s", poolStatStr.data());
-    NewLine();
-}
 } // namespace Statistics

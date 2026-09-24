@@ -268,11 +268,6 @@ int CLIClient::ProcessRxStat(int sockfd, CLIMessage &response)
     return SendSimpleCmd(sockfd, response, CLICommand::RX_STAT, maxResponseSize, cliclientIoTimeoutMs);
 }
 
-int CLIClient::ProcessQbufPoolStats(int sockfd, CLIMessage &response)
-{
-    return SendSimpleCmd(sockfd, response, CLICommand::QBUF_POOL_STATS, maxResponseSize, cliclientIoTimeoutMs);
-}
-
 int CLIClient::ProcessSplitTrace(int sockfd, CLIMessage &response, CLIArgsParser::ParsedArgs &args)
 {
     (void)response;
@@ -668,10 +663,6 @@ int CLIClient::Query(CLIArgsParser::ParsedArgs &args, CLIMessage &response)
         return ret;
     }
 
-    if (args.command == CLICommand::QBUF_POOL_STATS) {
-        ret = ProcessQbufPoolStats(sockfd, response);
-        return ret;
-    }
     return 0;
 }
 
