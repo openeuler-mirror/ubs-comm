@@ -257,7 +257,7 @@ TEST_F(UmqTpTxEpollRunnerOpsTest, ProcessOneEvent_TxTimerErrorCqeClosNonFatalSta
     UmqTpTxEpollRunnerOps ops;
     auto *sock = RegisterUmqSocket(TEST_FD, UMQ_TOPO_TYPE_CLOS, 20, 1);
 
-    SetErrorCqe(UMQ_BUF_RNR_RETRY_CNT_EXC_ERR, TEST_FD);
+    SetErrorCqe(UMQ_BUF_LOC_DATA_POISON, TEST_FD);
     MOCKER_CPP(&UmqTxHelper::PollUmqTxInternal).expects(exactly(1)).will(invoke(FakePollInternalErrorCqe));
 
     auto *tx_event = NewEvent(RUNNER_EVENT_TYPE_TP_TX_TIMER);
