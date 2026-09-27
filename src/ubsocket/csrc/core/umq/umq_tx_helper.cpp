@@ -534,7 +534,7 @@ int UmqTxHelper::PollUmqTxForFcReturn(uint64_t umq_handle)
         if (umq_sock->GetTopoType() == UMQ_TOPO_TYPE_CLOS) {
             if (qbuf->status == UMQ_BUF_LOC_LEN_ERR || qbuf->status == UMQ_BUF_LOC_ACCESS_ERR ||
                 qbuf->status == UMQ_BUF_ACK_TIMEOUT_ERR || qbuf->status == UMQ_FAKE_BUF_FC_ERR ||
-                qbuf->status == UMQ_FAKE_BUF_FC_ERR_FATAL) {
+                qbuf->status == UMQ_FAKE_BUF_FC_ERR_FATAL || qbuf->status == UMQ_BUF_RNR_RETRY_CNT_EXC_ERR) {
                 auto [ports, ports_num] = umq_sock->GetUsedPorts();
                 for (std::size_t i = 0; i < ports_num; ++i) {
                     UBS_VLOG_WARN("port is down, new UB connection will not use port(chip=%u,die=%u,port=%u)\n",
@@ -595,7 +595,7 @@ int UmqTxHelper::PollUmqTxByTpIdx(uint64_t umq_handle, uint32_t tp_idx)
         if (umq_sock->GetTopoType() == UMQ_TOPO_TYPE_CLOS) {
             if (qbuf->status == UMQ_BUF_LOC_LEN_ERR || qbuf->status == UMQ_BUF_LOC_ACCESS_ERR ||
                 qbuf->status == UMQ_BUF_ACK_TIMEOUT_ERR || qbuf->status == UMQ_FAKE_BUF_FC_ERR ||
-                qbuf->status == UMQ_FAKE_BUF_FC_ERR_FATAL) {
+                qbuf->status == UMQ_FAKE_BUF_FC_ERR_FATAL || qbuf->status == UMQ_BUF_RNR_RETRY_CNT_EXC_ERR) {
                 auto [ports, ports_num] = umq_sock->GetUsedPorts();
                 for (std::size_t i = 0; i < ports_num; ++i) {
                     UBS_VLOG_WARN("port is down, new UB connection will not use port(chip=%u,die=%u,port=%u)\n",
