@@ -110,6 +110,17 @@ typedef struct {
 } u_external_poller_ops_t;
 
 /*
+ * 可选：宿主接收握手完成的连接。与 poller_ops 分开注册——宿主不接管轮询
+ * （poller_ops 为 NULL）时同样生效。
+ * deliver_established 返回 0 = fd 所有权已被消费（含注册），ubsocket 不再入
+ * ready 队列；非 0 = 完全未动 fd，回退传统队列路径。兜底契约保证宿主未注册
+ * 投递目标时（如启动竞速期）行为与旧版一致。
+ */
+typedef struct {
+    int (*deliver_established)(int listen_fd, int fd, const struct sockaddr *addr, socklen_t addr_len);
+} u_external_acceptor_ops_t;
+
+/*
  * structures for ubsocket
  */
 #define UBS_PROTOCOL_TCP 1 << 0L
@@ -126,6 +137,7 @@ typedef struct {
     u_external_semaphore_ops_t *sem_ops;   /* external lock operations, for example brpc's sem */
     u_external_rpc_id_ops_t *rpc_id_ops;
     u_external_poller_ops_t *poller_ops; /* external poller operations, for example brpc's EventDispatcher */
+    u_external_acceptor_ops_t *acceptor_ops; /* external acceptor operations, independent of poller_ops */
 } u_init_options_t;
 
 enum class UbsocketLevel : int

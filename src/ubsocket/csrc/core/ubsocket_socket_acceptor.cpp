@@ -145,6 +145,18 @@ int Acceptor::AcceptAsync(const SocketPtr &sock, struct sockaddr *address, sockl
                 return;
             }
             TracePeerIp(fd, peerIp, peerPort);
+            /* 方案一：握手完成点直接交付给宿主（32 路并行注册），删除
+             * "多生产者 → 单 ready 队列 → 单消费" 的串行投递通道。宿主
+             * 返回 0 表示 fd 所有权已消费；非 0（未注册目标/开关关闭）
+             * 回退下方传统入队路径，行为与旧版一致。钩子走独立的
+             * acceptor_ops，与宿主是否接管轮询（poller_ops）无关。 */
+            if (GlobalSetting::UBS_ACCEPTOR_OPS != nullptr &&
+                GlobalSetting::UBS_ACCEPTOR_OPS->deliver_established != nullptr &&
+                GlobalSetting::UBS_ACCEPTOR_OPS->deliver_established(raw_fd_, fd, &addr_tmp, len_tmp) == 0) {
+                asyncCtx->asyncTaskNum.fetch_sub(1U);
+                UBS_VLOG_DEBUG("async accept direct-delivered. fd:%d\n", fd);
+                return;
+            }
             {
                 Locker sLock(asyncCtx->lock);
                 asyncCtx->ready_queue.push(std::make_tuple(fd, addr_tmp, len_tmp));

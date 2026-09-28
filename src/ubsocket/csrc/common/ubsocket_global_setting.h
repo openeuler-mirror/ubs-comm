@@ -214,6 +214,7 @@ public:
     static UBHandshakeMode UBS_HAND_SHAKE_MODE;
     static uint32_t UBS_THREAD_POOL_SIZE;
     static u_external_poller_ops_t *UBS_POLLER_OPS;
+    static u_external_acceptor_ops_t *UBS_ACCEPTOR_OPS;
 
     /* trace statistic related */
     static uint64_t UBS_MONITOR_INTERVAL;

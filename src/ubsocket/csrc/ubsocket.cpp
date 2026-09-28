@@ -50,6 +50,7 @@ UBS_API int ubsocket_init_options(u_init_options_t *options)
     options->sem_ops = nullptr;
     options->rpc_id_ops = nullptr;
     options->poller_ops = nullptr;
+    options->acceptor_ops = nullptr;
     return UBS_OK;
 }
 
@@ -95,6 +96,9 @@ UBS_API int ubsocket_init(u_init_options_t *options)
     }
     if (options->poller_ops != nullptr) {
         GlobalSetting::UBS_POLLER_OPS = options->poller_ops;
+    }
+    if (options->acceptor_ops != nullptr) {
+        GlobalSetting::UBS_ACCEPTOR_OPS = options->acceptor_ops;
     }
 
     auto result = GlobalSetting::VerifySetting();
