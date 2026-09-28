@@ -21,6 +21,7 @@ TEST(UbsocketStructHelperTest, FormatsAllInitializationOptions)
     u_external_semaphore_ops_t semOps{};
     u_external_rpc_id_ops_t rpcIdOps{};
     u_external_poller_ops_t pollerOps{};
+    u_external_acceptor_ops_t acceptorOps{};
     u_init_options_t options{};
     options.allowed_protocol = 0x12U;
     options.async_acceptor_thread_count = 2U;
@@ -31,6 +32,7 @@ TEST(UbsocketStructHelperTest, FormatsAllInitializationOptions)
     options.sem_ops = &semOps;
     options.rpc_id_ops = &rpcIdOps;
     options.poller_ops = &pollerOps;
+    options.acceptor_ops = &acceptorOps;
 
     std::ostringstream stream;
     std::ostream &result = stream << options;
@@ -46,6 +48,7 @@ TEST(UbsocketStructHelperTest, FormatsAllInitializationOptions)
     EXPECT_NE(text.find("sem_ops: "), std::string::npos);
     EXPECT_NE(text.find("rpc_id_ops: "), std::string::npos);
     EXPECT_NE(text.find("poller_ops: "), std::string::npos);
+    EXPECT_NE(text.find("acceptor_ops: "), std::string::npos);
 }
 
 TEST(UbsocketStructHelperTest, FormatsNullOptionalPointers)

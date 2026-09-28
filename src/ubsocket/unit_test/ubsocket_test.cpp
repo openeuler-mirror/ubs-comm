@@ -93,6 +93,7 @@ TEST(UbsocketTest, InitOptionsSetsDocumentedDefaults)
     u_external_semaphore_ops_t semOps{};
     u_external_rpc_id_ops_t rpcIdOps{};
     u_external_poller_ops_t pollerOps{};
+    u_external_acceptor_ops_t acceptorOps{};
     u_init_options_t options{};
     options.allowed_protocol = 0xFFFFFFFFU;
     options.async_acceptor_thread_count = 7U;
@@ -103,6 +104,7 @@ TEST(UbsocketTest, InitOptionsSetsDocumentedDefaults)
     options.sem_ops = &semOps;
     options.rpc_id_ops = &rpcIdOps;
     options.poller_ops = &pollerOps;
+    options.acceptor_ops = &acceptorOps;
 
     EXPECT_EQ(UBS_OK, ubsocket_init_options(&options));
     EXPECT_EQ(UBS_PROTOCOL_TCP, options.allowed_protocol);
@@ -114,6 +116,7 @@ TEST(UbsocketTest, InitOptionsSetsDocumentedDefaults)
     EXPECT_EQ(nullptr, options.sem_ops);
     EXPECT_EQ(nullptr, options.rpc_id_ops);
     EXPECT_EQ(nullptr, options.poller_ops);
+    EXPECT_EQ(nullptr, options.acceptor_ops);
 }
 
 TEST(UbsocketTest, VersionReturnsConfiguredShortVersion)
@@ -370,11 +373,13 @@ TEST(UbsocketTest, InitCompletesWithBackendIsolated)
 {
     u_init_options_t options{};
     u_external_poller_ops_t pollerOps{};
+    u_external_acceptor_ops_t acceptorOps{};
     options.allowed_protocol = UBS_PROTOCOL_UB_RM_RTP;
     options.async_acceptor_thread_count = 1U;
     options.async_connector_thread_count = 1U;
     options.async_epoll_thread_count = 1U;
     options.poller_ops = &pollerOps;
+    options.acceptor_ops = &acceptorOps;
     GlobalSetting::UBS_INITED = false;
     GlobalSetting::UBS_PROF_ENABLE = true;
     GlobalSetting::UBS_PROBE_ENABLED = false;
@@ -385,7 +390,9 @@ TEST(UbsocketTest, InitCompletesWithBackendIsolated)
     MOCKER(&umq::UmqBackend::Init).stubs().will(returnValue(static_cast<ock::ubs::Result>(UBS_OK)));
     EXPECT_EQ(UBS_OK, ubsocket_init(&options));
     EXPECT_TRUE(GlobalSetting::UBS_INITED);
+    EXPECT_EQ(&acceptorOps, GlobalSetting::UBS_ACCEPTOR_OPS);
     ubsocket_uninit();
+    GlobalSetting::UBS_ACCEPTOR_OPS = nullptr; /* acceptorOps 在栈上，不留悬空指针给后续用例 */
     GlobalMockObject::verify();
 }
 

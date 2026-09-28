@@ -64,6 +64,7 @@ uint32_t GlobalSetting::UBS_BIG_CTRL_RESERVED_SLOTS = 4;      /* SQ slots reserv
 UBHandshakeMode GlobalSetting::UBS_HAND_SHAKE_MODE = UBHandshakeMode::UB_SOCK_OPT;
 uint32_t GlobalSetting::UBS_THREAD_POOL_SIZE = 1;
 u_external_poller_ops_t *GlobalSetting::UBS_POLLER_OPS = nullptr;
+u_external_acceptor_ops_t *GlobalSetting::UBS_ACCEPTOR_OPS = nullptr;
 bool GlobalSetting::UBS_PROF_ENABLE = false;
 std::string GlobalSetting::UBS_PROF_MODE = "fast";
 uint16_t GlobalSetting::UBS_PROF_DUMP_INTERVAL_MIN = 1;

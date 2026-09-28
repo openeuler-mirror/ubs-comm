@@ -824,6 +824,139 @@ TEST_F(AcceptorTest, AcceptAsync_ExecutorRunsTask_HandshakeOk_DeliversOrEagain)
     GlobalMockObject::verify();
 }
 
+/* ---- deliver-at-handshake hook（u_external_poller_ops_t::deliver_established） ---- */
+static std::atomic<int> g_deliverCalls{0};
+static std::atomic<int> g_deliverFd{-1};
+static std::atomic<int> g_deliverListenFd{-1};
+
+static int FakeDeliverConsume(int listen_fd, int fd, const struct sockaddr *, socklen_t)
+{
+    g_deliverCalls.fetch_add(1);
+    g_deliverListenFd.store(listen_fd);
+    g_deliverFd.store(fd);
+    return 0; /* 宿主已消费 fd（含注册） */
+}
+
+static int FakeDeliverDecline(int, int fd, const struct sockaddr *, socklen_t)
+{
+    g_deliverCalls.fetch_add(1);
+    g_deliverFd.store(fd);
+    return -1; /* 宿主没动 fd：ubsocket 回退 ready 队列 */
+}
+
+/* 钩子返回 0：握手线程当场把 fd 交给宿主，不入 ready 队列、不唤醒 acceptor；Accept 本次返回 EAGAIN */
+TEST_F(AcceptorTest, AcceptAsync_DeliverHookConsumes_FdNotQueued)
+{
+    GlobalSetting::UBS_ACCEPTOR_ASYNC_ENABLED = true;
+    EnsureExecutorStarted();
+    ASSERT_EQ(g_executorStarted, true);
+    g_deliverCalls.store(0);
+    g_deliverFd.store(-1);
+    g_deliverListenFd.store(-1);
+    u_external_acceptor_ops_t ops{};
+    ops.deliver_established = &FakeDeliverConsume;
+    u_external_acceptor_ops_t *saved = GlobalSetting::UBS_ACCEPTOR_OPS;
+    GlobalSetting::UBS_ACCEPTOR_OPS = &ops;
+
+    g_acceptResults.push_back({TEST_NEW_FD, 0});
+    MOCKER(&SocketConnHelper::IsUbsConnection).stubs().will(returnValue(true));
+    MOCKER_CPP(&UbsocketWakeupEvent::WakeUpReadyEventFd).stubs();
+    g_activeOps = umq_ops_;
+    InstallHandshakeMocks(static_cast<ock::ubs::Result>(UBS_OK));
+    MOCKER(&SocketBase::Create).stubs().will(invoke(&MockCreateSocketSuccess));
+    errno = 0;
+    int ret = acceptor_.Accept(MakeListenSocket(), nullptr, nullptr);
+    ASSERT_NE(acceptor_.async_accept_, nullptr);
+    EXPECT_EQ(WaitAsyncTaskDrained(acceptor_), true);
+    GlobalSetting::UBS_ACCEPTOR_OPS = saved;
+
+    EXPECT_EQ(ret, -1);
+    EXPECT_EQ(g_deliverCalls.load(), 1);
+    EXPECT_EQ(g_deliverFd.load(), TEST_NEW_FD);
+    EXPECT_EQ(g_deliverListenFd.load(), acceptor_.raw_fd_);
+    {
+        Locker sLock(acceptor_.async_accept_->lock);
+        EXPECT_EQ(acceptor_.async_accept_->ready_queue.size(), static_cast<size_t>(0));
+    }
+    GlobalMockObject::verify();
+}
+
+/* 钩子返回非 0（宿主未注册投递目标/开关关）：行为与没有钩子时一致——fd 走 ready 队列交付 */
+TEST_F(AcceptorTest, AcceptAsync_DeliverHookDeclines_FallsBackToReadyQueue)
+{
+    GlobalSetting::UBS_ACCEPTOR_ASYNC_ENABLED = true;
+    EnsureExecutorStarted();
+    ASSERT_EQ(g_executorStarted, true);
+    g_deliverCalls.store(0);
+    g_deliverFd.store(-1);
+    u_external_acceptor_ops_t ops{};
+    ops.deliver_established = &FakeDeliverDecline;
+    u_external_acceptor_ops_t *saved = GlobalSetting::UBS_ACCEPTOR_OPS;
+    GlobalSetting::UBS_ACCEPTOR_OPS = &ops;
+
+    g_acceptResults.push_back({TEST_NEW_FD, 0});
+    MOCKER(&SocketConnHelper::IsUbsConnection).stubs().will(returnValue(true));
+    MOCKER_CPP(&UbsocketWakeupEvent::WakeUpReadyEventFd).stubs();
+    g_activeOps = umq_ops_;
+    InstallHandshakeMocks(static_cast<ock::ubs::Result>(UBS_OK));
+    MOCKER(&SocketBase::Create).stubs().will(invoke(&MockCreateSocketSuccess));
+    errno = 0;
+    int ret = acceptor_.Accept(MakeListenSocket(), nullptr, nullptr);
+    ASSERT_NE(acceptor_.async_accept_, nullptr);
+    EXPECT_EQ(WaitAsyncTaskDrained(acceptor_), true);
+    GlobalSetting::UBS_ACCEPTOR_OPS = saved;
+
+    EXPECT_EQ(g_deliverCalls.load(), 1);
+    EXPECT_EQ(g_deliverFd.load(), TEST_NEW_FD);
+    const bool deliveredNow = (ret == TEST_NEW_FD);
+    const bool pendingInQueue = (ret == -1 && errno == EAGAIN);
+    EXPECT_EQ(deliveredNow || pendingInQueue, true);
+    if (pendingInQueue) {
+        Locker sLock(acceptor_.async_accept_->lock);
+        EXPECT_EQ(acceptor_.async_accept_->ready_queue.size(), static_cast<size_t>(1));
+    }
+    GlobalMockObject::verify();
+}
+
+/* 宿主不接管轮询（brpc -ubsocket_reg_poller=false，poller_ops 为 NULL）时钩子照样生效：
+ * 钩子走独立的 acceptor_ops，不能跟着 poller_ops 一起消失 */
+TEST_F(AcceptorTest, AcceptAsync_DeliverHookWorksWithoutPollerOps)
+{
+    GlobalSetting::UBS_ACCEPTOR_ASYNC_ENABLED = true;
+    EnsureExecutorStarted();
+    ASSERT_EQ(g_executorStarted, true);
+    g_deliverCalls.store(0);
+    g_deliverFd.store(-1);
+    u_external_acceptor_ops_t ops{};
+    ops.deliver_established = &FakeDeliverConsume;
+    u_external_acceptor_ops_t *savedAcceptor = GlobalSetting::UBS_ACCEPTOR_OPS;
+    u_external_poller_ops_t *savedPoller = GlobalSetting::UBS_POLLER_OPS;
+    GlobalSetting::UBS_ACCEPTOR_OPS = &ops;
+    GlobalSetting::UBS_POLLER_OPS = nullptr;
+
+    g_acceptResults.push_back({TEST_NEW_FD, 0});
+    MOCKER(&SocketConnHelper::IsUbsConnection).stubs().will(returnValue(true));
+    MOCKER_CPP(&UbsocketWakeupEvent::WakeUpReadyEventFd).stubs();
+    g_activeOps = umq_ops_;
+    InstallHandshakeMocks(static_cast<ock::ubs::Result>(UBS_OK));
+    MOCKER(&SocketBase::Create).stubs().will(invoke(&MockCreateSocketSuccess));
+    errno = 0;
+    int ret = acceptor_.Accept(MakeListenSocket(), nullptr, nullptr);
+    ASSERT_NE(acceptor_.async_accept_, nullptr);
+    EXPECT_EQ(WaitAsyncTaskDrained(acceptor_), true);
+    GlobalSetting::UBS_ACCEPTOR_OPS = savedAcceptor;
+    GlobalSetting::UBS_POLLER_OPS = savedPoller;
+
+    EXPECT_EQ(ret, -1);
+    EXPECT_EQ(g_deliverCalls.load(), 1);
+    EXPECT_EQ(g_deliverFd.load(), TEST_NEW_FD);
+    {
+        Locker sLock(acceptor_.async_accept_->lock);
+        EXPECT_EQ(acceptor_.async_accept_->ready_queue.size(), static_cast<size_t>(0));
+    }
+    GlobalMockObject::verify();
+}
+
 TEST_F(AcceptorTest, AcceptAsync_ExecutorRunsTask_HandshakeFail_NotDelivered)
 {
     GlobalSetting::UBS_ACCEPTOR_ASYNC_ENABLED = true;
