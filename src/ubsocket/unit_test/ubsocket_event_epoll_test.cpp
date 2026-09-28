@@ -1040,6 +1040,21 @@ TEST_F(EpollRunnerMockOpsTest, DelEpollEvent_InvalidFd_ReturnsError)
     EXPECT_LT(runner.DelEpollEvent(-1), 0);
 }
 
+TEST_F(EpollRunnerMockOpsTest, AddDelEpollEvent_NullOps_ReturnsError)
+{
+    auto &runner = EpollRunnerFactory::GetInstance(EpollRunnerType::SHARE_JFR_RX_RUNNER);
+    auto *cr = reinterpret_cast<EpollRunner<EpollRunnerType::SHARE_JFR_RX_RUNNER> *>(&runner);
+    EpollRunnerOps *saved = cr->ops_;
+    cr->ops_ = nullptr; /* 模拟 runner 未 Start */
+    int fd = eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC);
+    ASSERT_GE(fd, 0);
+    struct epoll_event ev = {};
+    EXPECT_LT(runner.AddEpollEvent(fd, &ev, nullptr), 0);
+    EXPECT_LT(runner.DelEpollEvent(fd), 0);
+    cr->ops_ = saved;
+    close(fd);
+}
+
 TEST_F(EpollRunnerMockOpsTest, Stop_ExitEfd_ThreadExitsCleanly)
 {
     eventfd_write(my_exit_efd_, 1);
