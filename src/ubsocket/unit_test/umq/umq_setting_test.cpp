@@ -226,13 +226,20 @@ TEST_F(UmqSettingTest, LoadEnv_AllStrEnvSet_AppliesAll)
     EXPECT_FALSE(UmqSetting::UMQ_TINY_POOL_ENABLE);
     EXPECT_EQ(UmqSetting::UMQ_TINY_POOL_BLOCK_SIZE, TINY_BLOCK_SIZE_4K);
     EXPECT_EQ(UmqSetting::UMQ_TP_TYPE, SINGLE);
-    EXPECT_TRUE(UmqSetting::UMQ_FLOW_CONTROL_ENABLE);
+    EXPECT_FALSE(UmqSetting::UMQ_FLOW_CONTROL_ENABLE); /* FC 无效化：参数保留但不生效 */
     EXPECT_EQ(UmqSetting::UMQ_DEV_SCHEDULE_POLICY_NAME, "affinity");
     EXPECT_EQ(UmqSetting::UMQ_DEV_SCHEDULE_POLICY, CPU_AFFINITY);
     EXPECT_EQ(UmqSetting::UMQ_UB_TRANS_MODE, RM_CTP);
     EXPECT_EQ(UmqSetting::UMQ_UB_TP_MODE, UMQ_TM_RM);
     EXPECT_EQ(UmqSetting::UMQ_UB_TP_TYPE, UMQ_TP_TYPE_CTP);
     EXPECT_EQ(UmqSetting::IO_BLOCK_TYPE, BLOCK_SIZE_64K);
+}
+
+TEST_F(UmqSettingTest, LoadEnv_FlowControlEnabled_ForcedOff)
+{
+    SetEnv(ENV_FLOW_CONTROL_ENABLED, "true");
+    ASSERT_EQ(UmqSetting::LoadEnv(), static_cast<ock::ubs::Result>(UBS_OK));
+    EXPECT_FALSE(UmqSetting::UMQ_FLOW_CONTROL_ENABLE); /* FC 无效化：参数保留但不生效 */
 }
 
 // ==================== LoadEnv: AddRules 区间边界(边界值 + 相邻值) ====================

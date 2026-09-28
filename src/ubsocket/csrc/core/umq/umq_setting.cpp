@@ -212,6 +212,11 @@ Result UmqSetting::LoadEnv() noexcept
     if (GS::GetEnvAndValidate(ENV_UMQ_FLOW_CONTROL_ENABLED, strEnvValue)) {
         UMQ_FLOW_CONTROL_ENABLE = Func::BoolFromStr(strEnvValue);
     }
+    /* FC 无效化：参数保留，不注册 */
+    if (UMQ_FLOW_CONTROL_ENABLE) {
+        UBS_VLOG_WARN("UBSOCKET_FLOW_CONTROL_ENABLE is accepted but ignored: flow control is disabled\n");
+        UMQ_FLOW_CONTROL_ENABLE = false;
+    }
 
     if (GS::GetEnvAndValidate(ENV_UMQ_SCHEDULE_POLICY, strEnvValue)) {
         UMQ_DEV_SCHEDULE_POLICY_NAME = strEnvValue;

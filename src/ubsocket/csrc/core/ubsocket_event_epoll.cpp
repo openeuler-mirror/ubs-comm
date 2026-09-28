@@ -414,6 +414,11 @@ bool EpollRunner<T>::DrainReadyEvents(int timeout, bool *hasEvents) noexcept
 template <EpollRunnerType T>
 ALWAYS_INLINE int EpollRunner<T>::AddEpollEvent(int fd, struct epoll_event *event, EpollRunnerOps::ExtContext *ctx)
 {
+    /* runner 未启动，ops_ 为空 */
+    if (UNLIKELY(ops_ == nullptr)) {
+        UBS_VLOG_ERR("async_epoll AddEpollEvent on non-started runner, type: %d, fd: %d\n", static_cast<int>(T), fd);
+        return -1;
+    }
     int ret = ops_->AddEventToRunner(epoll_fd_, fd, event, ctx);
     if (UNLIKELY(ret != 0)) {
         UBS_VLOG_ERR("add rx event to runner failed, ret:%d\n", ret);
@@ -427,6 +432,11 @@ ALWAYS_INLINE int EpollRunner<T>::DelEpollEvent(int fd)
 {
     if (UNLIKELY(fd < 0)) {
         UBS_VLOG_ERR("async_epoll AddEvent invalid args efd:%d\n", epoll_fd_);
+        return -1;
+    }
+    /* 同上：ops_ 为空 */
+    if (UNLIKELY(ops_ == nullptr)) {
+        UBS_VLOG_ERR("async_epoll DelEpollEvent on non-started runner, type: %d, fd: %d\n", static_cast<int>(T), fd);
         return -1;
     }
     ops_->DelEpollEvent(epoll_fd_, fd);
