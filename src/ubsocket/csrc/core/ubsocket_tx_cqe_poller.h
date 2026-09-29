@@ -267,6 +267,39 @@ public:
     /// @param main_umqh The main umq handle to register.
     void RegisterOrphanSweep(uint64_t main_umqh);
 
+    /// @brief Expose the TX-pool serialization lock so teardown paths
+    ///        (UmqSocket::UnbindAndFlushRemoteUmq / DestroyLocalUmq) can
+    ///        serialize their CQ poll / umq_destroy with the TX poller sweep,
+    ///        closing the double-CQE-consume (-> double umq_buf_free) and
+    ///        poll-vs-destroy (SIGSEGV) races. Callers must hold
+    ///        this lock only briefly (never for the full flush timeout) so
+    ///        the single TX poller thread is not starved (it uses try_lock
+    ///        and skips a round on contention).
+    std::mutex& tx_pool_touch_mutex() noexcept { return tx_pool_touch_mutex_; }
+    /// @brief Whether the TX poller / reaper is running. Teardown paths use
+    ///        this to decide POOL-mode handling: if started, residual CQEs are
+    ///        reclaimed by SweepOrphanPools (arm the orphan gate); if not
+    ///        (rare init-failure path), they must be drained inline.
+    bool IsStarted() const noexcept { return started_.load(std::memory_order_acquire); }
+    /// @brief Test-only seam: force IsStarted() so unit tests can exercise the
+    ///        POOL×started (MarkOrphanPending) teardown arm without spinning up
+    ///        the real epoll/timer poller (which needs the shared-JFR runner).
+    ///        Never called from production code; reset via SetUp between cases.
+    void SetStartedForTest(bool v) noexcept { started_.store(v, std::memory_order_release); }
+    /// @brief Test-only seam: read the orphan-gate timestamp (`orphan_event_ms_`)
+    ///        so unit tests can assert that MarkOrphanPending() was actually
+    ///        armed (POOL×started teardown arm) without mocking the noexcept
+    ///        member. Never called from production code.
+    uint64_t OrphanEventMsForTest() const { return orphan_event_ms_.load(std::memory_order_acquire); }
+    /// @brief Test-only seam: clear the orphan-gate timestamp so a case can
+    ///        deterministically assert it advanced after MarkOrphanPending().
+    ///        Never called from production code.
+    void ResetOrphanEventForTest() noexcept { orphan_event_ms_.store(0, std::memory_order_release); }
+    /// @brief Arm the orphan sweep gate. Lock-free atomic store, safe from
+    ///        close (worker), reaper and deferred-release threads. Exposed
+    ///        so teardown paths can reuse it instead of open-coding the gate.
+    void MarkOrphanPending() noexcept;
+
 private:
     TxCqePoller();
 
@@ -422,9 +455,6 @@ private:
      * the 1ms TP_TX_TIMER cadence this sweep replaced; orphan events are
      * rare (socket closes), so the extra sweep rounds are negligible. */
     static constexpr uint64_t kOrphanSettleMs = 5;
-    /// @brief Arm the orphan sweep gate. Lock-free atomic store, safe from
-    ///        close (worker), reaper and deferred-release threads.
-    void MarkOrphanPending() noexcept;
     std::atomic<bool> stopped_{false};
     std::atomic<bool> started_{false};
 

@@ -39,6 +39,8 @@
 #include "under_api/dl_libc_api.h"
 #include "under_api/dl_umq_api.h"
 
+#include "core/ubsocket_tx_cqe_poller.h"
+
 using namespace ock::ubs;
 using namespace umq;
 
@@ -233,6 +235,10 @@ protected:
         g_devAddRet = 0;
         g_statsGetRet = 0;
         g_bufFreeCallCount = 0;
+        // 隔离：保证每个用例从 "poller 未启动" 起步（POOL×started 孤儿臂由
+        // UnbindAndFlushRemoteUmq_Pool_Started_ArmsOrphanOnly 显式 SetStartedForTest(true)）。
+        TxCqePoller::Instance().SetStartedForTest(false);
+        TxCqePoller::Instance().ResetOrphanEventForTest();
     }
 
     void TearDown() override
@@ -651,8 +657,11 @@ TEST_F(UmqSocketTest, UnbindAndFlushRemoteUmq_Bound_Success)
     InstallDataPlane();
     MOCKER_CPP(::umq_ack_interrupt).stubs();
     MOCKER_CPP(::umq_unbind).stubs().will(invoke(&MockUmqUnbind));
-    MOCKER_CPP(&DataTxOps::FlushTx).stubs();
     MOCKER_CPP(&DataRxOps::FlushRx).stubs();
+    // UnbindAndFlushRemoteUmq 在 POOL 且 TX poller 未启动（单测 fixture 默认）下
+    // 走 ForceDrainTx 收自身 CQE；此处 stub 掉以免真实 ::umq_poll(TEST_UMQ_HANDLE=12345)
+    // 无效句柄解引用崩溃（原 FlushTx mock 的精确替身）。
+    MOCKER_CPP(&DataTxOps::ForceDrainTx).stubs();
     sock_.UnbindAndFlushRemoteUmq(&sock_);
     EXPECT_FALSE(sock_.umq_is_bind_remote_);
     GlobalMockObject::verify();
@@ -671,8 +680,10 @@ TEST_F(UmqSocketTest, UnbindAndFlushRemoteUmq_Bound_AckEventNumPositive)
     rxOps->ack_event_num_ = 2;
     MOCKER_CPP(::umq_ack_interrupt).stubs();
     MOCKER_CPP(::umq_unbind).stubs().will(invoke(&MockUmqUnbind));
-    MOCKER_CPP(&DataTxOps::FlushTx).stubs();
     MOCKER_CPP(&DataRxOps::FlushRx).stubs();
+    // POOL 且 TX poller 未启动（单测 fixture 默认）下走 ForceDrainTx，stub 避免
+    // 真实 ::umq_poll(TEST_UMQ_HANDLE=12345) 无效句柄崩溃（原 FlushTx mock 的精确替身）。
+    MOCKER_CPP(&DataTxOps::ForceDrainTx).stubs();
     sock_.UnbindAndFlushRemoteUmq(&sock_);
     EXPECT_EQ(txOps->ack_event_num_, 0u);
     EXPECT_EQ(rxOps->ack_event_num_, 0u);
@@ -686,10 +697,83 @@ TEST_F(UmqSocketTest, UnbindAndFlushRemoteUmq_Bound_UnbindFails)
     InstallDataPlane();
     g_unbindRet = UMQ_FAIL;
     MOCKER_CPP(::umq_unbind).stubs().will(invoke(&MockUmqUnbind));
-    MOCKER_CPP(&DataTxOps::FlushTx).stubs();
     MOCKER_CPP(&DataRxOps::FlushRx).stubs();
+    // POOL 且 TX poller 未启动（单测 fixture 默认）下走 ForceDrainTx，stub 避免
+    // 真实 ::umq_poll(TEST_UMQ_HANDLE=12345) 无效句柄崩溃（原 FlushTx mock 的精确替身）。
+    MOCKER_CPP(&DataTxOps::ForceDrainTx).stubs();
     sock_.UnbindAndFlushRemoteUmq(&sock_);
     EXPECT_FALSE(sock_.umq_is_bind_remote_);
+    GlobalMockObject::verify();
+}
+
+TEST_F(UmqSocketTest, UnbindAndFlushRemoteUmq_Single_DrainsOwnCq)
+{
+    // 三模式覆盖：默认 fixture 为 POOL，此处切到 SINGLE 验证「独占 CQ → 直接
+    // ForceDrainTx 收自身 CQE」分支（与 POOL 未启动路径一致，无需 MarkOrphanPending /
+    // SweepOrphanPools 共享 CQ 回收）。SetUp 会在下一用例复位为 POOL。
+    UmqSetting::UMQ_TP_TYPE = SINGLE;
+    sock_.umq_handle_ = TEST_UMQ_HANDLE;
+    sock_.umq_is_bind_remote_ = true;
+    InstallDataPlane();
+    MOCKER_CPP(::umq_ack_interrupt).stubs();
+    MOCKER_CPP(::umq_unbind).stubs().will(invoke(&MockUmqUnbind));
+    MOCKER_CPP(&DataRxOps::FlushRx).stubs();
+    MOCKER_CPP(&DataTxOps::ForceDrainTx).stubs();
+    sock_.UnbindAndFlushRemoteUmq(&sock_);
+    EXPECT_FALSE(sock_.umq_is_bind_remote_);
+    GlobalMockObject::verify();
+}
+
+// SINGLE 直接 teardown 用完成门控 drain 替代首空即返的
+// ForceDrainTx。本用例验证「无在途 WR」时完成门控循环在首轮 ForceDrainTx 后即 break，不空转/
+// 不死等——证明补丁没有把"无在途"也变成 15s 阻塞。
+TEST_F(UmqSocketTest, UnbindAndFlushRemoteUmq_Single_NoInflight_SingleDrainThenBreak)
+{
+    UmqSetting::UMQ_TP_TYPE = SINGLE;
+    sock_.umq_handle_ = TEST_UMQ_HANDLE;
+    sock_.umq_is_bind_remote_ = true;
+    InstallDataPlane();
+    DataTxOps *txOps = sock_.GetUmqTxOps();
+    ASSERT_NE(txOps, nullptr);
+    // InstallDataPlane 不初始化该计数（与 RetireStep 用例一致须显式置位）：置"无在途 WR"
+    // = 全部 SQ 槽可用 = UBS_TX_DEPTH，保证完成门控首轮即满足 -> 仅一次 ForceDrainTx -> break。
+    txOps->tx_queue_avail_num_.store(GlobalSetting::UBS_TX_DEPTH, std::memory_order_relaxed);
+    MOCKER_CPP(::umq_ack_interrupt).stubs();
+    MOCKER_CPP(::umq_unbind).stubs().will(invoke(&MockUmqUnbind));
+    MOCKER_CPP(&DataRxOps::FlushRx).stubs();
+    // 关键：真实 ForceDrainTx 会调 ::umq_poll(TEST_UMQ_HANDLE=12345) 崩溃（UMQ .so 未在单测环境
+    // 加载，与 UnInitialize_NotRetiring_FullTeardown 同因），故用 expects 拦截并统计调用次数、
+    // 不执行真实体。无在途 WR -> 完成门控循环首轮 ForceDrainTx 后判 avail==DEPTH 为真 -> break，
+    // 仅 1 次 drain，证明补丁未把"无在途"也变长阻塞/空转。传小 flush_timeout_ms 仅用于 RX flush。
+    MOCKER_CPP(&DataTxOps::ForceDrainTx).expects(exactly(1));
+    sock_.UnbindAndFlushRemoteUmq(&sock_, 5 /* flush_timeout_ms */);
+    EXPECT_FALSE(sock_.umq_is_bind_remote_);
+    GlobalMockObject::verify();
+}
+
+// SINGLE 带在途 WR（tx_queue_avail_num_ < UBS_TX_DEPTH）时，完成门控循环必须
+// 重复调用 ForceDrainTx（而非首空即返单次 bail），直到 flush_timeout_ms 超时，从而暴露并消除
+// 「首空即返 -> 在途 WR 的 qbuf/URMA 资源泄漏」窗口。传小超时(5ms) 让用例快速结束；生产路径
+// UnInitialize/重试均传 UMQ_DESTROY_FLUSH_TIMEOUT_MS(15s)。
+TEST_F(UmqSocketTest, UnbindAndFlushRemoteUmq_Single_Inflight_CompletionGatedRepeats)
+{
+    UmqSetting::UMQ_TP_TYPE = SINGLE;
+    sock_.umq_handle_ = TEST_UMQ_HANDLE;
+    sock_.umq_is_bind_remote_ = true;
+    InstallDataPlane();
+    DataTxOps *txOps = sock_.GetUmqTxOps();
+    ASSERT_NE(txOps, nullptr);
+    txOps->tx_queue_avail_num_.store(GlobalSetting::UBS_TX_DEPTH - 1, std::memory_order_relaxed); // 1 个在途 WR
+    MOCKER_CPP(::umq_ack_interrupt).stubs();
+    MOCKER_CPP(::umq_unbind).stubs().will(invoke(&MockUmqUnbind));
+    MOCKER_CPP(&DataRxOps::FlushRx).stubs();
+    // 真实 ForceDrainTx 会调 ::umq_poll(12345) 崩溃，故用 expects 拦截并统计（不执行真实体）。
+    // 1 个在途 WR -> 每轮 ForceDrainTx 后 avail 仍 <DEPTH -> 完成门控循环重复调用 ForceDrainTx
+    // （atLeast(2)）直到 flush_timeout_ms(5ms) 超时，证明非首空即返单次 bail -> 消除在途 WR 的
+    // qbuf/URMA 资源泄漏窗口。传小超时让用例快速结束；生产路径均传 UMQ_DESTROY_FLUSH_TIMEOUT_MS(15s)。
+    MOCKER_CPP(&DataTxOps::ForceDrainTx).expects(atLeast(2));
+    sock_.UnbindAndFlushRemoteUmq(&sock_, 5 /* flush_timeout_ms */);
+    EXPECT_FALSE(sock_.umq_is_bind_remote_); // 超时后仍继续 unbind/destroy 流程
     GlobalMockObject::verify();
 }
 
@@ -699,6 +783,39 @@ TEST_F(UmqSocketTest, UnbindAndFlushRemoteUmq_Bound_NoOps_SkipsOpsCleanup)
     sock_.umq_is_bind_remote_ = true;
     MOCKER_CPP(::umq_unbind).stubs().will(invoke(&MockUmqUnbind));
     sock_.UnbindAndFlushRemoteUmq(&sock_);
+    EXPECT_FALSE(sock_.umq_is_bind_remote_);
+    GlobalMockObject::verify();
+}
+
+TEST_F(UmqSocketTest, UnbindAndFlushRemoteUmq_Pool_Started_ArmsOrphanOnly)
+{
+    // POOL×poller 已启动分支（孤儿臂）：poller 已在跑 -> 仅 MarkOrphanPending 臂门控，
+    // 残余 CQE 交 SweepOrphanPools 单线程回收；【不】走 ForceDrainTx（避免本线程 poll 共享 CQ）。
+    // 默认 fixture 即为 POOL，显式置位以文档化；SetUp 在下一用例复位。
+    InstallDataPlane();
+    UmqSetting::UMQ_TP_TYPE = POOL;
+    sock_.umq_is_bind_remote_ = true;
+    MOCKER_CPP(::umq_ack_interrupt).stubs();
+    MOCKER_CPP(::umq_unbind).stubs().will(invoke(&MockUmqUnbind));
+    MOCKER_CPP(&DataRxOps::FlushRx).stubs();
+    // 测试钩子：强制 poller 进入 started（IsStarted() 为头内 inline，release 构建下
+    // mockcpp 无法拦截调用点，故用 SetStartedForTest 真实置位），走 POOL×started
+    // 孤儿臂（MarkOrphanPending，与 reaper RetireSweep 完全一致）。
+    TxCqePoller::Instance().SetStartedForTest(true);
+    // 负向保护：POOL×started 分支【不】调 ForceDrainTx（避免本线程 poll 共享 CQ）。
+    // 真实 ForceDrainTx 非 noexcept、out-of-line，可安全 mockcpp；此处用 .stubs() 兜底
+    // 隔离（void 函数，与同文件 DataRxOps::FlushRx 的 .stubs() 用法一致，保证可编译），
+    // 即便分支走错被调用也不会真实 ::umq_poll 无效句柄崩溃。是否走对分支由下方
+    // OrphanEventMsForTest 正向断言兜底（走错分支孤儿臂不调用 -> 时间戳不前进 -> 失败）。
+    MOCKER_CPP(&DataTxOps::ForceDrainTx).stubs();
+    // 正向断言：调用后孤儿门控时间戳必须前进（GetTimeMs 单调），证明 MarkOrphanPending
+    // 已臂门控。用非 mock 访问器读取，避开 noexcept 成员 mock 的兼容风险。SetUp 已复位
+    // orphan_event_ms_=0，故调用后 >0 即确定性成立（避免同毫秒时间戳碰撞误判）。
+    TxCqePoller::Instance().ResetOrphanEventForTest();
+    const uint64_t orphan_before = TxCqePoller::Instance().OrphanEventMsForTest();
+    sock_.UnbindAndFlushRemoteUmq(&sock_);
+    TxCqePoller::Instance().SetStartedForTest(false); // 复位，避免影响后续用例
+    EXPECT_GT(TxCqePoller::Instance().OrphanEventMsForTest(), orphan_before);
     EXPECT_FALSE(sock_.umq_is_bind_remote_);
     GlobalMockObject::verify();
 }
@@ -1633,8 +1750,11 @@ TEST_F(UmqSocketTest, UnInitialize_NotRetiring_FullTeardown)
     InstallDataPlane();
     MOCKER_CPP(::umq_ack_interrupt).stubs();
     MOCKER_CPP(::umq_unbind).stubs().will(invoke(&MockUmqUnbind));
-    MOCKER_CPP(&DataTxOps::FlushTx).stubs();
     MOCKER_CPP(&DataRxOps::FlushRx).stubs();
+    // !retiring_ 路径 UnInitialize 会调用 UnbindAndFlushRemoteUmq，在 POOL 且 TX poller
+    // 未启动（单测 fixture 默认）下走 ForceDrainTx，stub 避免真实 ::umq_poll(12345) 崩溃
+    // （原 FlushTx mock 的精确替身）。
+    MOCKER_CPP(&DataTxOps::ForceDrainTx).stubs();
     MOCKER_CPP(::umq_destroy).stubs().will(invoke(&MockUmqDestroy));
     sock_.UnInitialize();
     EXPECT_EQ(sock_.umq_handle_, UMQ_INVALID_HANDLE);

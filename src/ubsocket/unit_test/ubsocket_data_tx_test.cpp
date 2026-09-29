@@ -100,7 +100,6 @@ static uint32_t FakeIOBufSize()
 {
     return g_tx_mock->iobufSize;
 }
-static void FakeFlushTx(Socket *, uint32_t) {}
 static void FakeWakeUpTx(Socket *) {}
 static bool FakeWritable(const SocketPtr &)
 {
@@ -147,7 +146,6 @@ protected:
         MOCKER(&DataTxOps::PostSend).stubs().will(invoke(FakePostSend));
         MOCKER(&DataTxOps::PollTx).stubs().will(invoke(FakePollTx));
         MOCKER(&DataTxOps::IOBufSize).stubs().will(invoke(FakeIOBufSize));
-        MOCKER(&DataTxOps::FlushTx).stubs().will(invoke(FakeFlushTx));
         MOCKER(&DataTxOps::WakeUpTx).stubs().will(invoke(FakeWakeUpTx));
         MOCKER(&DataTxOps::Writable).stubs().will(invoke(FakeWritable));
         ubsocket_prof_enabled = 1;

@@ -13,6 +13,8 @@
 
 #include "common/ubsocket_link_trace.h"
 #include "core/ubsocket_bigdata.h"
+#include "core/ubsocket_event_epoll.h"
+#include "core/ubsocket_socket_helper.h"
 #include "core/ubsocket_tx_cqe_poller.h"
 #include "profiling/statistics/statistics.h"
 #include "umq_conn_helper.h"
@@ -59,6 +61,20 @@ void UmqSocket::UnInitialize() noexcept
     DestroyLocalUmq();
 
     rxQueue.reset();
+}
+
+bool UmqSocket::TryDrainSingleTx(Socket *sock) noexcept
+{
+    /* SINGLE 模式 TX 完成门控单步：回收本 socket 私有 CQ 的全部在途 TX WR 的 CQE，
+     * 并以 tx_queue_avail_num_（全部 SQ 槽回收 = 在途 WR 全完成 reclaim）作为判据。
+     * 调用方须持 tx_pool_touch_mutex_（与 TX poller 串行，sole-owner 不变式）。
+     * 返回 true = 已 drain 完（无在途 WR）；false = 仍有在途 WR。 */
+    DataTxOps *tx_ops = GetTxOps();
+    if (tx_ops == nullptr) {
+        return true; /* 无数据面，无在途 WR */
+    }
+    tx_ops->ForceDrainTx(sock);
+    return tx_ops->tx_queue_avail_num_.load(std::memory_order_acquire) >= GlobalSetting::UBS_TX_DEPTH;
 }
 
 bool UmqSocket::RetireStep() noexcept
@@ -124,9 +140,10 @@ bool UmqSocket::RetireStep() noexcept
         return true;
     }
     // SINGLE 模式：队列独占自己的 jetty/CQ，无共享，reaper 单线程 drain 是安全且必要的
-    // （destroy 前收完自己的 CQE，避免 URMA 资源泄漏）。drain-to-empty，首空即返，单次有界。
-    tx_ops->ForceDrainTx(this);
-    if (tx_ops->tx_queue_avail_num_.load(std::memory_order_acquire) >= GlobalSetting::UBS_TX_DEPTH) {
+    // （destroy 前收完自己的 CQE，避免 URMA 资源泄漏）。完成门控（tx_queue_avail_num_
+    // == UBS_TX_DEPTH 即全部 SQ 槽回收 = 在途 WR 全完成）与直接 teardown 漏斗
+    // UnbindAndFlushRemoteUmq 共用 TryDrainSingleTx，保证两路径语义一致。
+    if (TryDrainSingleTx(this)) {
         // TX 已 drain；RX 队列/缓存最后清一次（share-JFR 下为清空本 socket 接收队列，非阻塞）
         GlobalSetting::UBS_ENABLE_SHARE_JFR ? FlushRxQueue() : rx_ops->FlushRx(this, 1);
         retire_drained_ = true;
@@ -483,8 +500,70 @@ void UmqSocket::UnbindAndFlushRemoteUmq(Socket *sock, uint32_t flush_timeout_ms)
                      static_cast<unsigned long long>(umq_handle_), ret);
     }
     umq_is_bind_remote_ = false;
+    /* 修复（TX 收割重构）：原实现在此处调用 tx_ops->FlushTx，而 FlushTx 无锁
+     * umq_poll(TX) 同一共享 main umq CQ，与持锁的 TX poller sweep
+     * (SweepOrphanPools / TxSweepOnce) 并发 -> 同一 CQE 双消费 -> 双
+     * umq_buf_free（UAF）。修复：拆链 drain 必须在 tx_pool_touch_mutex_ 保护下
+     * 进行，并按 TP 模式采用与 reaper（RetireStep）完全一致的策略，恢复
+     * "sole owner" 不变式：
+     *  - SINGLE：队列独占自身 CQ、无共享，在锁内 ForceDrainTx 收完自身 CQE
+     *           （umq_destroy 前回收，避免 URMA 资源泄漏）。
+     *  - POOL：不 drain 共享 CQ（避免拆共享 jetty node 状态），改由 umq_destroy
+     *           归还所借 node；残余 CQE 交 TX poller 的 SweepOrphanPools 单线程回收
+     *           （该清扫以 tp_idx=0 轮询 WarmUp 已注册的 *主* umq 句柄，CQ 覆盖所借
+     *           node）。poller 已启动则仅臂门控（MarkOrphanPending，与 reaper
+     *           RetireSweep 完全一致；严禁 RegisterOrphanSweep(OwnerUmqh)——逻辑队列
+     *           句柄随后被 umq_destroy 释放，注册会悬垂 UAF）；poller 未启动（罕见初始化
+     *           失败路径，无 SweepOrphanPools 回收）则在锁内 ForceDrainTx 内联回收
+     *           （此时无第二线程，安全）。
+     * 本函数被 UnInitialize（析构）与 DoUbAcceptRetry / DoUbConnectRetry（握手重试）
+     * 三处调用，统一在此持锁处理，覆盖全部可达路径。持锁时间仅为一次有界 drain
+     * （TX poller 用 try_lock 跳过该轮），不饿死单线程 poller，故不影响发送时延。 */
     if (tx_ops != nullptr) {
-        tx_ops->FlushTx(sock, flush_timeout_ms);
+        std::unique_lock<std::mutex> lk(TxCqePoller::Instance().tx_pool_touch_mutex());
+        if (UmqSetting::UMQ_TP_TYPE == POOL) {
+            if (TxCqePoller::Instance().IsStarted()) {
+                /* 仅臂门控、不注册本 socket 的逻辑队列句柄：残余 CQE 由带门控的
+                 * SweepOrphanPools 以 tp_idx=0 轮询 WarmUp 已注册的 *主* umq 句柄回收
+                 * （其 CQ 覆盖所借 node）。逻辑队列句柄(umq_handle_)随后被
+                 * DestroyLocalUmq 的 umq_destroy 释放；若注册进 orphan_main_umqs_
+                 * 会悬垂，SweepOrphanPools 再 umq_poll 即 UAF（同属一条 TX 完成事件被两处并发消费导致的释放）。
+                 * 故与 reaper RetireSweep(ubsocket_tx_cqe_poller.cpp:1132) 完全一致：只
+                 * MarkOrphanPending，严禁 RegisterOrphanSweep(OwnerUmqh)。 */
+                TxCqePoller::Instance().MarkOrphanPending();
+            } else {
+                // poller 未启动（罕见初始化失败）：无第二线程，直接收自身 CQE
+                tx_ops->ForceDrainTx(sock);
+            }
+        } else {
+            // SINGLE：队列独占自身私有 CQ，必须回收全部在途 TX WR 的 CQE（umq_destroy 前），
+            // 否则私有 CQ 随 umq_destroy 释放、无 orphan sweep 兜底 -> qbuf/URMA 资源泄漏。
+            // 用 tx_queue_avail_num_（全部 SQ 槽回收 = 在途 WR 全完成）作完成门控，与 reaper
+            // RetireStep 的 SINGLE 分支完全一致（复用 TryDrainSingleTx）。循环切片持锁：每轮
+            // 解锁 + PollerYield 让出 CPU，下一轮重持锁再 poll，避免持锁 15s 饿死单线程 TX
+            // poller；在途 WR 的 CQE 由 TX poller 在切片间隙回收，故切片安全。
+            // drain 截止 = 调用方 flush_timeout_ms；全部直接调用方（UnInitialize / DoUbAcceptRetry
+            // / DoUbConnectRetry）均传 UMQ_DESTROY_FLUSH_TIMEOUT_MS(15s)，确保即使握手重试带
+            // 在途 WR 也等到其 reclaim，彻底消除首空即返的漏收窗口（重试路径默认仅 200ms 已改为
+            // 显式传 15s）。
+            const uint64_t drain_start = SocketConnHelper::GetTimeMs();
+            const uint32_t drain_timeout_ms = flush_timeout_ms;
+            do {
+                if (TryDrainSingleTx(sock)) {
+                    break;
+                }
+                if (GlobalSetting::IsExiting() || SocketConnHelper::IsTimeout(drain_start, drain_timeout_ms)) {
+                    UBS_VLOG_ERR("SINGLE tx drain hit timeout, %u inflight WR(s) not reclaimed, "
+                                 "local umq: %llu; qbuf/URMA resources may leak\n",
+                                 GlobalSetting::UBS_TX_DEPTH - tx_ops->tx_queue_avail_num_.load(std::memory_order_acquire),
+                                 static_cast<unsigned long long>(umq_handle_));
+                    break;
+                }
+                lk.unlock();
+                PollerYield();
+                lk.lock();
+            } while (true);
+        }
     }
 
     if (GlobalSetting::UBS_ENABLE_SHARE_JFR) {
@@ -503,13 +582,20 @@ void UmqSocket::DestroyLocalUmq()
         if (UmqSetting::UMQ_FLOW_CONTROL_ENABLE) {
             UnregisterFcTxEvent();
         }
-        // umq_destroy 在 jetty 仍 BUSY (in-flight WR 未完成) 时会失败。
-        // 析构路径已通过 UnbindAndFlushRemoteUmq 用长超时 drain TX/RX，但
-        // 硬件 RNR 重试可能仍在进行。此处重试给额外时间窗口让 jetty 转为 IDLE，
-        // 避免 umq_destroy 失败导致 URMA 资源 (jetty/JFR/JFC/context) 泄漏 → 退出段错误。
+        /* teardown 与 TX 收割间的第二处竞争窗口：teardown 线程的 umq_destroy 必须与 TX poller 的 CQ poll
+         * 串行（tx_pool_touch_mutex_）。本函数【总是】对每次 umq_destroy 单独加锁并立即释放，
+         * usleep 重试前释放锁——不再用 retiring_ 决定是否需要加锁。
+         * 依据：RetireSweep（ubsocket_tx_cqe_poller.cpp）在调用 ~UmqSocket 前已释放
+         * tx_pool_touch_mutex_，故 reaper 路径此处可无死锁地自行加锁；析构 / 握手重试路径
+         * （!retiring_）同样自行加锁。统一为 per-destroy 锁后，重试 usleep 永不在任何持锁区间
+         * 内，彻底消除 teardown 风暴下对单线程 TX poller 的最坏 ~1.5s 阻塞（原实现在 reaper 路径未单独加锁，
+         * 原 retiring_==true 时 need_lock=false，usleep 落在 RetireSweep 的整轮持锁中）。 */
         int ret = UMQ_FAIL;
         for (int i = 0; i < UMQ_DESTROY_MAX_RETRIES; ++i) {
-            ret = UmqApi::umq_destroy(umq_handle_);
+            {
+                std::unique_lock<std::mutex> lk(TxCqePoller::Instance().tx_pool_touch_mutex());
+                ret = UmqApi::umq_destroy(umq_handle_);
+            }
             if (ret == UMQ_SUCCESS) {
                 break;
             }

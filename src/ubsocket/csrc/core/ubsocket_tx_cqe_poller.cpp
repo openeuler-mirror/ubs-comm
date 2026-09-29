@@ -1125,12 +1125,21 @@ bool TxCqePoller::RetireSweep() noexcept
     size_t released = 0;
     bool progress = false;
     for (auto &entry : batch) {
-        /* Pool-touch serialization vs TxSweepOnce (see tx_pool_touch_mutex_). */
-        std::lock_guard<std::mutex> pool_lk(tx_pool_touch_mutex_);
-        bool done = true;
         auto *umqSock = dynamic_cast<umq::UmqSocket *>(entry.sock.Get());
-        if (umqSock != nullptr) {
-            done = exiting || umqSock->RetireStep() || now_ms >= entry.deadline_ms;
+        /* Pool-touch serialization vs TxSweepOnce (see tx_pool_touch_mutex_):
+         * drain under a SMALL critical section. Release the lock before the
+         * actual release (~UmqSocket -> umq_destroy) so DestroyLocalUmq's
+         * per-destroy lock (always locks, with usleep outside the lock) cannot
+         * deadlock on this non-recursive mutex nor block the single-threaded TX
+         * poller for up to ~1.5s during teardown-storm retries. The sole-owner
+         * invariant holds because both RetireStep and umq_destroy serialize with
+         * the poller; only the release path runs lock-free. */
+        bool done = true;
+        {
+            std::lock_guard<std::mutex> pool_lk(tx_pool_touch_mutex_);
+            if (umqSock != nullptr) {
+                done = exiting || umqSock->RetireStep() || now_ms >= entry.deadline_ms;
+            }
         }
         /* fd 号与对象同生共死：外部（如 brpc 健康检查）仍持引用时，此处 close(fd)
          * 会让内核立即复用号码，而对象与其数据面槽位未亡——新 accept 在同一槽位上
@@ -1148,14 +1157,16 @@ bool TxCqePoller::RetireSweep() noexcept
             progress = true;
             const int fd = entry.fd;
             if (umqSock != nullptr) {
-                /* ~UmqSocket -> umq_destroy force-returns the borrowed jetty
-                 * node; any residual CQEs are now in the shared pool and only
-                 * SweepOrphanPools can reap them — re-arm the gate at the
-                 * authoritative moment (the arm in RetireSocket was just an
-                 * early warning). */
+                /* Re-arm the gate at the authoritative moment: ~UmqSocket ->
+                 * umq_destroy force-returns the borrowed jetty node; any residual
+                 * CQEs are now in the shared pool and only SweepOrphanPools can
+                 * reap them (the arm in RetireSocket was just an early warning).
+                 * Done under the pool-touch lock so the TX poller cannot reclaim
+                 * this socket's CQEs concurrently with the drain above. */
+                std::lock_guard<std::mutex> pool_lk(tx_pool_touch_mutex_);
                 MarkOrphanPending();
             }
-            entry.sock = nullptr; /* release: ~UmqSocket (umq_destroy) runs on this (reaper) thread */
+            entry.sock = nullptr; /* release: ~UmqSocket (umq_destroy) runs on this (reaper) thread, OUTSIDE tx_pool_touch_mutex_ */
             /* Only now may the kernel recycle the fd number: the UMQ whose
              * umq_ctx was this fd is gone, so no completion can be misrouted
              * to a new link that inherits the number. */

@@ -403,6 +403,14 @@ public:
      * @return true = drain 已完成（TX 队列已空或无在途 WR），可释放；false = 仍有在途 WR。 */
     bool RetireStep() noexcept;
 
+    /* SINGLE 模式 TX 完成门控 drain 的单步封装：回收本 socket 私有 CQ 的全部在途 TX WR 的 CQE，
+     * 并以 tx_queue_avail_num_（全部 SQ 槽回收 = 在途 WR 全完成 reclaim）作为「是否 drain 完」判据。
+     * 调用方须持 tx_pool_touch_mutex_。RetireStep（reaper 异步路径）与 UnbindAndFlushRemoteUmq
+     * （直接 teardown 漏斗）共用此函数，保证两路径的完成门控语义完全一致，杜绝 SINGLE 私有 CQ
+     * 随 umq_destroy 释放而漏收在途 WR 的 qbuf/URMA 资源（无 orphan sweep 兜底）。
+     * @return true = 已 drain 完（无在途 WR）；false = 仍有在途 WR。 */
+    bool TryDrainSingleTx(Socket *sock) noexcept;
+
     bool IsRetiring() const noexcept
     {
         return retiring_.load(std::memory_order_acquire);

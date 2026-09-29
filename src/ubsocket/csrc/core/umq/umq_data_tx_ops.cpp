@@ -128,7 +128,15 @@ int DataTxOps::PostSend(const SocketPtr &sock, uintptr_t buf, uint32_t batch, co
         buf_pro->imm.user_data = seq_no;
         ++sn_allocated;
 
-        if (tx_queue_avail_num_.load(std::memory_order_acquire) == 1 || i + 1 == batch) {
+        // 末尾 WR 或仅剩 1 个发送槽：强制产生 CQE（complete_enable），使其
+        // user_ctx 链由 CQE 回收路径（ProcessTxCqe / SweepOrphanPools）统一释放。
+        // 根因：早期实现在 teardown 路径（UnbindAndFlushRemoteUmq -> FlushTx）
+        // 无锁 umq_poll(TX) 同一共享 CQ，与持锁 TX poller sweep 并发导致在途 qbuf
+        // 被双 free（SIGSEGV @ qbuf_log_non_pool_pointer）。现已改为 teardown 在
+        // tx_pool_touch_mutex_ 保护下按模式拆链（见 UmqSocket::UnbindAndFlushRemoteUmq），
+        // 在途 qbuf 一律交由 CQE 回收路径释放，不再提前 free。
+        bool force_signal = (tx_queue_avail_num_.load(std::memory_order_acquire) == 1 || i + 1 == batch);
+        if (force_signal) {
             buf_pro->flag.bs.solicited_enable = 1;
         } else {
             if (unsolicited_wr_num_ > TX_REPORT_THRESHOLD || unsolicited_bytes_ > TX_UNSOLICITED_BYTES_MAX) {
@@ -145,7 +153,7 @@ int DataTxOps::PostSend(const SocketPtr &sock, uintptr_t buf, uint32_t batch, co
         }
 
         // bonding 下, complete_enable 必须置为 1, 原判断和阈值失效
-        if (++unsignaled_wr_num_ >= TX_REPORT_THRESHOLD) {
+        if (force_signal || ++unsignaled_wr_num_ >= TX_REPORT_THRESHOLD) {
             buf_pro->flag.bs.complete_enable = 1;
             buf_pro->user_ctx = (uint64_t)QBUF_LIST_FIRST(&head_buf_);
             QBUF_LIST_FIRST(&head_buf_) = QBUF_LIST_NEXT(cur_buf);
@@ -618,99 +626,6 @@ uint32_t DataTxOps::HandleBadQBuf(const SocketPtr &sock, umq_buf_t *head_qbuf, u
     UmqApi::umq_buf_free(bad_qbuf_ori);
     PROF_END(UMQ_BUF_FREE, true);
     return total_size;
-}
-
-void DataTxOps::FlushTx(Socket *sock, uint32_t timeout_ms)
-{
-    uint16_t threshold = GlobalSetting::UBS_TX_DEPTH - tx_queue_avail_num_.load(std::memory_order_acquire);
-    if (threshold <= 0) {
-        return;
-    }
-
-    uint32_t poll_total_cnt = 0;
-    int poll_cnt = 0;
-    ops_error_code err_code = ops_error_code::OK;
-    auto start_ms = SocketConnHelper::GetTimeMs();
-    uint64_t next_yield_ms = start_ms + 1;
-    do {
-        if (SocketConnHelper::IsTimeout(start_ms, timeout_ms)) {
-            /* If a timeout is triggered here, it would indicate a memory leak.
-                 * In this case, processing of unsignaled wr should not continue. */
-            UBS_VLOG_DEBUG("Flush TX operation exceeded timeout period(%u ms)\n", timeout_ms);
-            break;
-        }
-
-        poll_cnt = DoUmqTxPoll(sock, err_code);
-        if (poll_cnt < 0) {
-            break;
-        }
-
-        poll_total_cnt += static_cast<uint32_t>(poll_cnt);
-        /* Fallback synchronous teardown may wait for the full destroy timeout.
-         * Yield periodically while no CQE arrives so it cannot monopolize a
-         * host worker for that entire interval. */
-        const uint64_t now_ms = SocketConnHelper::GetTimeMs();
-        if (poll_cnt == 0 && now_ms >= next_yield_ms && sock->Type() != SocketType::SOCK_TYPE_COUNT &&
-            poll_total_cnt < threshold && err_code != ops_error_code::FATAL_ERROR) {
-            PollerYield();
-            next_yield_ms = SocketConnHelper::GetTimeMs() + 1;
-        } else if (poll_cnt > 0) {
-            next_yield_ms = now_ms + 1;
-        }
-    } while (sock->Type() != SocketType::SOCK_TYPE_COUNT && poll_total_cnt < threshold &&
-             err_code != ops_error_code::FATAL_ERROR);
-
-    if (err_code != ops_error_code::FATAL_ERROR &&
-        tx_queue_avail_num_.load(std::memory_order_relaxed) < GlobalSetting::UBS_TX_DEPTH && unsignaled_wr_num_ > 0) {
-        uint32_t left_wr_num = GlobalSetting::UBS_TX_DEPTH - tx_queue_avail_num_.load(std::memory_order_acquire);
-        umq_buf_t *cur_qbuf = QBUF_LIST_FIRST(&head_buf_);
-        umq_buf_t *last_qbuf = nullptr;
-        uint32_t cached_wr_cnt = 0;
-        while (cached_wr_cnt < left_wr_num && cur_qbuf != nullptr) {
-            /* unsignaled wr list:
-                 * +--+--+--+--+--+--+--+--+--+--+--+--+--+--+
-                 * |  0  |  1  |  2  |  3  |  4  |  5  |  6  | wr idx
-                 * +--+--+--+--+--+--+--+--+--+--+--+--+--+--+
-                 * |  S  |  S  |  S  |  F  |  F  |  F  |  F  | wr status: (1) S:successful; (2) F:Failed
-                 * +--+--+--+--+--+--+--+--+--+--+--+--+--+--+
-                 * Since the successful wr(0~2) did not set the signaled flag, it will not generate a cqe
-                 * Therefore, it is necessary to perform a release operation through the cache list.
-                 * The unsuccessful(3 ~ 6) wrs have already been released and retried via(by tcp) an
-                 * exceptional cqe within the DoUmqTxPoll() operation, so there is no need to handle these wrs
-                 * again here. Consequently, only 0 ~ 2 wrs need to be processed. */
-            int64_t rest_size = cur_qbuf->total_data_size;
-            /* WriteV ensure total_data_size equals to the sum of all data_size, thus, do not consider
-                * the situation that rest_size would not reduced to zero */
-            while (cur_qbuf && rest_size > 0) {
-                rest_size -= (int64_t)cur_qbuf->data_size;
-                last_qbuf = cur_qbuf;
-                Block *block = DataToBlock(cur_qbuf->buf_data);
-                if (block != nullptr) {
-                    block->DecRef();
-                } else {
-                    UBS_VLOG_ERR("failed to locate brpc block for cached TX data %p, fd: %d\n", cur_qbuf->buf_data,
-                                 OwnerFd());
-                }
-                cur_qbuf = QBUF_LIST_NEXT(cur_qbuf);
-            }
-
-            cached_wr_cnt++;
-        }
-
-        if (last_qbuf != nullptr) {
-            QBUF_LIST_NEXT(last_qbuf) = nullptr;
-        }
-
-        PROF_START(UMQ_BUF_FREE);
-        UmqApi::umq_buf_free(QBUF_LIST_FIRST(&head_buf_));
-        PROF_END(UMQ_BUF_FREE, true);
-        tx_queue_avail_num_.fetch_add(cached_wr_cnt, std::memory_order_acq_rel);
-    }
-
-    if (tx_queue_avail_num_.load(std::memory_order_acquire) < GlobalSetting::UBS_TX_DEPTH) {
-        UBS_VLOG_DEBUG("Failed to flush umq(TX), leak %u wr(s) of buffer\n",
-                       GlobalSetting::UBS_TX_DEPTH - tx_queue_avail_num_.load(std::memory_order_acquire));
-    }
 }
 
 

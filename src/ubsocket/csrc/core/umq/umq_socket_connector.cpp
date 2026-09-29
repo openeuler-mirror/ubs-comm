@@ -787,7 +787,7 @@ Result UmqConnectorOps::DoUbConnectRetry(SocketPtr socket_ptr, Result &ack_ret, 
         }
         return UBS_OK;
     }
-    umq_socket->UnbindAndFlushRemoteUmq(socket_ptr.Get());
+    umq_socket->UnbindAndFlushRemoteUmq(socket_ptr.Get(), UMQ_DESTROY_FLUSH_TIMEOUT_MS);
     umq_socket->DestroyLocalUmq();
 
     other_route_message_.ub_handshake_state = UBHandshakeState::kRETRY;
