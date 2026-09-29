@@ -11,12 +11,14 @@
 
 #include "umq_tp_tx_epoll_runner_ops.h"
 #include "common/ubsocket_port_cooldown.h"
+#include "core/ubsocket_tx_cqe_poller.h"
 #include "umq_backend.h"
 #include "umq_errno_converter.h"
 #include "umq_transport_pool.h"
 #include "umq_tx_helper.h"
 #include "under_api/dl_libc_api.h"
 #include "under_api/dl_umq_api.h"
+#include <mutex>
 
 namespace ock {
 namespace ubs {
@@ -74,6 +76,18 @@ int UmqTpTxEpollRunnerOps::ProcessOneEvent(const struct epoll_event &event)
         uint64_t expirations = 0;
         [[maybe_unused]] ssize_t s = LibcApi::read(tx_epoll_event->timer_fd, &expirations, sizeof(expirations));
 
+        /* 将共享主 CQ 的轮询与 teardown（UmqSocket::DestroyLocalUmq /
+         * UnbindAndFlushRemoteUmq）在 tx_pool_touch_mutex_ 下串行化：teardown
+         * 会持该锁释放子队列 / 回收在途 WR。若无此串行化，legacy 定时器与
+         * teardown 会并发轮询同一共享 CQ，导致同一条 TX 完成事件被两处重复释放
+         * qbuf（UAF）。try_lock（非阻塞）与 TxCqePoller::PollAllSockets 同形：
+         * 若 teardown/reaper 持锁则跳过本 1ms tick，下一周期重试——数据路径零
+         * 额外时延。上方已 drain timerfd，避免跳过 tick 后其保持电平触发而忙等。 */
+        std::unique_lock<std::mutex> pool_lk(TxCqePoller::Instance().tx_pool_touch_mutex(), std::try_to_lock);
+        if (!pool_lk.owns_lock()) {
+            return UBS_OK;
+        }
+
         umq_io_option_t poll_option = {
             UMQ_IO_OPTION_FLAG_DIRECTION | UMQ_IO_OPTION_FLAG_TP_HANDLE_IDX,
             UMQ_IO_TX,
@@ -123,6 +137,13 @@ int UmqTpTxEpollRunnerOps::ProcessOneEvent(const struct epoll_event &event)
         return UBS_OK;
     } else if (tx_epoll_event->type == RUNNER_EVENT_TYPE_TP_TX) {
         Locker slock(mutex_);
+        /* 与 TP_TX_TIMER 分支一致的共享 CQ 串行化。TX 中断轮询共享主 CQ；teardown
+         * 在 tx_pool_touch_mutex_ 下释放子队列 / 回收在途 WR。try_lock 使中断路径
+         * 非阻塞、与 unified poller 一致；竞争时本 tick 在下次 CQE 完成时重试。 */
+        std::unique_lock<std::mutex> pool_lk(TxCqePoller::Instance().tx_pool_touch_mutex(), std::try_to_lock);
+        if (!pool_lk.owns_lock()) {
+            return UBS_OK;
+        }
         umq_interrupt_option_t tx_option = {UMQ_INTERRUPT_FLAG_IO_DIRECTION | UMQ_INTERRUPT_FLAG_TP_HANDLE_IDX,
                                             UMQ_IO_TX, UMQ_FD_IO, tx_epoll_event->tp_idx};
         auto events_cnt = UmqApi::umq_get_cq_event(tx_epoll_event->umq_handle, &tx_option);
@@ -172,6 +193,14 @@ int UmqTpTxEpollRunnerOps::ProcessOneEvent(const struct epoll_event &event)
         return UBS_OK;
     } else if (tx_epoll_event->type == RUNNER_EVENT_TYPE_FC_TX) {
         Locker slock(mutex_);
+        /* FC_TX 流控归还的轮询同样落在共享 CQ（flag=OFF 的
+         * TRANSPORT_POOL_TX_RUNNER），与 teardown 的 umq_destroy / ForceDrainTx
+         * 并发会双消费 CQE -> 双 free。复用 tx_pool_touch_mutex_（try_lock）与
+         * TP_TX / TP_TX_TIMER 分支一致；下层 umq_handle==INVALID 守卫保留。 */
+        std::unique_lock<std::mutex> pool_lk(TxCqePoller::Instance().tx_pool_touch_mutex(), std::try_to_lock);
+        if (!pool_lk.owns_lock()) {
+            return UBS_OK;
+        }
         // 校验 umq_handle 有效，防止 in-flight poll 与 umq_destroy 并发
         // DelEpollEvent -> RemoveSocketEventData 会标记 umq_handle = UMQ_INVALID_HANDLE
         if (tx_epoll_event->umq_handle == UMQ_INVALID_HANDLE) {

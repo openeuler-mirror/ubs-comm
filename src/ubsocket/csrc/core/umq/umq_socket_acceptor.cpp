@@ -424,7 +424,7 @@ Result UmqAcceptorOps::DoUbAcceptRetry(SocketPtr socketPtr, Result &ack_ret, Res
         return UBS_OK;
     }
 
-    umqSocket->UnbindAndFlushRemoteUmq(socketPtr.Get());
+    umqSocket->UnbindAndFlushRemoteUmq(socketPtr.Get(), UMQ_DESTROY_FLUSH_TIMEOUT_MS);
     umqSocket->DestroyLocalUmq();
 
     if (SocketConnHelper::RecvLengthPrefixed(fd, &other_route_message_, sizeof(other_route_message_),

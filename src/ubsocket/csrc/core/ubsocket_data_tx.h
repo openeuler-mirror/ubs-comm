@@ -85,8 +85,6 @@ public:
     uint32_t IOBufSize();
 
     // Flush
-    void FlushTx(Socket *sock, uint32_t timeout_ms = FLUSH_TIMEOUT_MS);
-
     void WakeUpTx(Socket *sock);
 
     bool Writable(const SocketPtr &sock);
