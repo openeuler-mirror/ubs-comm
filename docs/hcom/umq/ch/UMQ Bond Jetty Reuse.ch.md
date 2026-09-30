@@ -100,7 +100,7 @@ bool bondp_jetty_is_available(const urma_jetty_t *jetty);
 ## 3. 总体思路
 
 ```
-                    TX poll 错误 CQE (ACK_TIMEOUT)
+                    TX poll 错误 CQE (ACK_TIMEOUT / LOC_LEN_ERR / LOC_ACCESS_ERR)
                                  │
               ┌──────────────────┴──────────────────┐
               │  is_umq_ub_bonding_dev == false     │  is_umq_ub_bonding_dev == true
@@ -254,26 +254,46 @@ struct umq_symbol_urma_t {
 
 bond 分支**先乐观查询 `bondp_jetty_is_available`，可用则保留在 active_q，不可用才打 recovering 标记**（非 bond 路径保持不变）：
 
+> **触发错误码（2026-09-30 刷新）**：原设计仅 `URMA_CR_ACK_TIMEOUT_ERR` 触发 bond 乐观查询。
+> 刷新为 bond 模式下三种 CQE 错误码均触发隔离 + 可用性查询：
+> `URMA_CR_ACK_TIMEOUT_ERR`（重传超限）、`URMA_CR_LOC_LEN_ERR`（本地数据过长）、
+> `URMA_CR_LOC_ACCESS_ERR`（本地内存访问错误）——三者均预示 pjetty 路径可能处于 urma 异步重建中。
+> 非 bond 路径**不变**：仍仅 `URMA_CR_ACK_TIMEOUT_ERR` 走 `mark_err`（终态隔离 relay_q），
+> 两种本地错误在非 bond 下为不可处置（bail out，既有行为）。
+
 ```c
 static void umq_ub_process_cr_err_for_jetty_pool(ub_queue_t *queue, urma_cr_t *cr,
-    jetty_pool_node_t *node, ub_queue_jetty_index_t jetty_idx)   // 调用点直接传 node + 失败 jetty 索引
+    jetty_pool_node_t *node, ub_queue_jetty_index_t jetty_idx)
 {
-    if (cr->status != URMA_CR_ACK_TIMEOUT_ERR || node == NULL) {
+    if (node == NULL) {
         return;
     }
     bool is_bond = is_umq_ub_bonding_dev(umq_ub_queue_cfg_get(queue)->dev_ctx->urma_ctx->dev->name);
     if (!is_bond) {
-        umq_ub_jetty_node_mark_err(node);              // 既有非 bond 行为
+        if (cr->status != URMA_CR_ACK_TIMEOUT_ERR) {
+            return;
+        }
+        umq_ub_jetty_node_mark_err(node);
         return;
     }
-    // 乐观查询：查触发 ACK_TIMEOUT 的那个 jetty（IO 或 FC）。urma 可能已完成异步重建，
-    // 可用则 node 留在 active_q 不动
-    if (umq_symbol_urma()->bondp_jetty_is_available(node->jetty[jetty_idx])) {
-        return;                                    // 立即可继续使用，零迁移
+    if (cr->status != URMA_CR_ACK_TIMEOUT_ERR &&
+        cr->status != URMA_CR_LOC_LEN_ERR &&
+        cr->status != URMA_CR_LOC_ACCESS_ERR) {
+        return;
     }
-    umq_ub_jetty_node_mark_recovering(node);       // NEW: 不可用才进故障链表
+    if (umq_symbol_urma()->bondp_jetty_is_available(node->jetty[jetty_idx])) {
+        return;
+    }
+    urma_jetty_t *jetty = node->jetty[jetty_idx];
+    urma_eid_t *eid = &jetty->jetty_id.eid;
+    uint32_t jid = jetty->jetty_id.id;
+    UMQ_LIMIT_VLOG_ERR(VLOG_UMQ_URMA_CQE, "UMQ(ID:%u), bond jetty[%d] get cqe err status[%d], eid: " EID_FMT
+        ", jetty_id: %u, mark recovering\n", queue->umq_id, jetty_idx, (int)cr->status, EID_ARGS(*eid), jid);
+    umq_ub_jetty_node_mark_recovering(node);
 }
 ```
+
+**实现结构说明**：非 bond 分支在前（`!is_bond` → ACK_TIMEOUT-only `mark_err`），bond 分支在后（三状态 guard → 乐观查询 → `mark_recovering`）。日志打印 `(int)cr->status` 覆盖三种错误码（不再硬编码 "URMA_CR_ACK_TIMEOUT_ERR"）。
 
 **调用点适配**（两处调用点均已持有 node，直接传入即可）：
 
@@ -299,7 +319,7 @@ static void umq_ub_process_cr_err_for_jetty_pool(ub_queue_t *queue, urma_cr_t *c
 > 索引 `node_list`）。`cr` 仍需保留（读 `cr->status`）。调用点 1/2 同步删除这两个实参。
 >
 > **per-jetty 查询（修正）**：node 作为一个整体被借用（IO + FC 两个 jetty），任一 jetty 坏则
-> 整个 node 不可用。错误路径查**触发 ACK_TIMEOUT 的那个 jetty**（`jetty_idx`）的
+> 整个 node 不可用。错误路径查**触发上述三种错误之一的那个 jetty**（`jetty_idx`）的
 > `bondp_jetty_is_available`——FC poll 的 cr 来自 FC jfc，须查 `node->jetty[FC]` 而非 IO。
 > 恢复路径要求 node 的**所有** jetty 都可用才复活（见 §5.3）。**流控未开启**（node 无 FC jetty，
 > `node->jetty[FC] == NULL`）时恢复路径自然跳过 FC 检查，错误路径的 FC 调用点由
@@ -1008,6 +1028,9 @@ umq_ub 子目录在 stub 模式下不参与构建，UT 需在具备真 URMA SDK 
 |---|---|
 | bond_ack_timeout_optistic_available | bond ACK_TIMEOUT 时 bondp mock 返回 true：node 留在 active_q，无池化标记、无链表迁移、无计数变动（recover_count==0, err_count==0） |
 | bond_ack_timeout_optistic_unavailable | bond ACK_TIMEOUT 时 bondp mock 返回 false：node 被 mark_recovering，按归属（active_q/IN_USE/TLS cache）路由到 recover_q |
+| bond_loc_err_available | bond `URMA_CR_LOC_LEN_ERR` / `URMA_CR_LOC_ACCESS_ERR` 时 bondp mock 返回 true：node 留在 active_q，无标记、无链表迁移（与 ACK_TIMEOUT available 路径同构） |
+| bond_loc_len_err_unavailable | bond `URMA_CR_LOC_LEN_ERR` 时 bondp mock 返回 false：node 被 mark_recovering，路由到 recover_q（验证刷新后本地错误也进 bond 复用路径） |
+| bond_loc_access_err_unavailable | bond `URMA_CR_LOC_ACCESS_ERR` 时 bondp mock 返回 false：node 被 mark_recovering，路由到 recover_q |
 | mark_recovering_IDLE_in_active_q | active_q 中 IDLE 节点 mark 后进入 recover_q，active_count--，recover_count == 1 |
 | mark_recovering_IN_USE_via_free | IN_USE 节点 mark 后 free 路由进 recover_q |
 | mark_recovering_in_tls_cache | TLS cache 中节点 mark 后，alloc 从 cache 取出时路由进 recover_q |
@@ -1020,7 +1043,7 @@ umq_ub 子目录在 stub 模式下不参与构建，UT 需在具备真 URMA SDK 
 | modify_relay_from_recover_q | RebuildTp 路径：recover_q 中节点被 modify_err_and_to_relay 正确转 relay_q，recover_count-- |
 | remove_node_in_recover_q | destroy 路径：recover_q 中节点被 node_remove 正确摘除回收 free_q 语义 |
 | stats_new_fields | recovering_num / acc_probe_num / acc_revive_num / acc_all_dead_num 正确累加 |
-| non_bond_unchanged | 非 bond ACK_TIMEOUT 仍走 mark_err → relay_q，recover_q 不受影响 |
+| non_bond_unchanged | 非 bond `URMA_CR_ACK_TIMEOUT_ERR` 仍走 mark_err → relay_q，recover_q 不受影响；非 bond 下 `URMA_CR_LOC_LEN_ERR` / `URMA_CR_LOC_ACCESS_ERR` 仍 bail out（不隔离、不进 recover_q，既有行为不变） |
 | free_deprioritize_ever_recovered **（延后项，随 5.6 实现）** | `ever_recovered == true` 的 node 归还时进入 active_q **链表尾**（而非 push_front）；正常节点仍 push_front |
 | free_deprioritize_batch_order **（延后项）** | TLS cache 溢出批量归还：`ever_recovered` 节点 push_back、正常节点批量 move_n_front；active_count 总增量与归还总数一致 |
 | alloc_skips_ever_recovered_first **（延后项）** | active_q 含正常 + ever_recovered 节点时，连续 alloc 先取尽正常节点（头部），再取 ever_recovered（尾部） |
