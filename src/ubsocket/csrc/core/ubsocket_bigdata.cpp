@@ -93,6 +93,8 @@ static std::atomic<uint64_t> g_read_gen_fallback_count{0}; /* offers with read_g
 static std::atomic<uint64_t> g_rx_ctx_timeout_count{0};    /* receiver ctx timeout reclaims */
 static std::atomic<uint64_t> g_offer_total_count{0};       /* total offers sealed (denominator for fallback ratio) */
 static std::atomic<uint64_t> g_pin_alive_max_ms{0};        /* max pinned entry alive duration (ms) */
+static std::atomic<uint64_t> g_buf_alloc_timeout_count{0};
+static std::atomic<uint64_t> g_buf_alloc_penalty_hit_count{0};
 
 /* design §4.1/§4.3: per-transaction pinned entry. Replaces the bare
  * vector<Block*> with metadata for two-stage release and gen validation. */
@@ -172,6 +174,8 @@ public:
      * (feature off, effective_timeout=0, or all offers fallback to gen=0). */
     std::atomic<uint32_t> pinned_with_deadline{0};
     std::atomic<uint32_t> ctx_with_deadline{0};
+
+    std::atomic<uint64_t> buf_alloc_penalty_until_ns{0};
 
     /* Reference count: 1 owner ref (the socket / CleanupSocketState) + one ref
      * per live UbsBigIoCtx (dropped by DeleteIoUctx). Keeps the state alive
@@ -397,7 +401,7 @@ void ReleasePinned(UbsBigdataSocketState *state, uint64_t seq)
     }
     /* design §9: track max alive duration on normal release too */
     if (entry.create_ns != 0) {
-        uint64_t now_ns = Func::CurrentTimeNs();
+        uint64_t now_ns = ubsocket_get_timeNs();
         uint64_t alive_ms = (now_ns - entry.create_ns) / 1000000ULL;
         uint64_t prev = g_pin_alive_max_ms.load(std::memory_order_relaxed);
         while (alive_ms > prev &&
@@ -422,7 +426,7 @@ void SweepExpiredPinned(UbsBigdataSocketState *state)
     if (state == nullptr) {
         return;
     }
-    const uint64_t now_ns = Func::CurrentTimeNs();
+    const uint64_t now_ns = ubsocket_get_timeNs();
     std::vector<std::pair<uint64_t, std::vector<Block *>>> to_release;
     {
         Locker lk(state->mutex);
@@ -810,7 +814,7 @@ struct OfferBuilder {
              * blocks even when read_gen=0 (sliced / no receiver validation). */
             entry.deadline_ns = deadline_ns;
             entry.stage1_done = false;
-            entry.create_ns = Func::CurrentTimeNs(); /* design §9: for alive_max_ms */
+            entry.create_ns = ubsocket_get_timeNs(); /* design §9: for alive_max_ms */
             /* design §9 perf: track entries with non-zero deadline for sweep fast-path */
             if (entry.deadline_ns != 0) {
                 state->pinned_with_deadline.fetch_add(1, std::memory_order_relaxed);
@@ -1636,7 +1640,7 @@ void DoReadOffer(const SocketPtr &sock, uint64_t umqh, umq_buf_t *qbuf)
         auto *umq_sock = RefConvert<Socket, UmqSocket>(sock).Get();
         uint32_t peer_timeout_ms = (umq_sock != nullptr) ? umq_sock->GetPeerRpcTimeoutMs() : 0;
         if (peer_timeout_ms > 0) {
-            uint64_t now_ns = Func::CurrentTimeNs();
+            uint64_t now_ns = ubsocket_get_timeNs();
             uint64_t timeout_ns = static_cast<uint64_t>(peer_timeout_ms) * 1000000ULL;
             uint64_t margin_ns = static_cast<uint64_t>(GlobalSetting::UBS_BIG_PIN_TIMEOUT_MARGIN_MS) * 1000000ULL;
             ctx->deadline_ns = now_ns + timeout_ns + margin_ns;
@@ -1649,9 +1653,29 @@ void DoReadOffer(const SocketPtr &sock, uint64_t umqh, umq_buf_t *qbuf)
     umq_alloc_option_t dest_option{};
     dest_option.flag = UMQ_ALLOC_FLAG_HEAD_ROOM_SIZE;
     dest_option.headroom_size = sizeof(Block);
+    if (GlobalSetting::UBS_BIG_BUF_ALLOC_TIMEOUT_MS > 0) {
+        dest_option.flag |= UMQ_ALLOC_FLAG_TIMEOUT;
+        dest_option.timeout_ms = static_cast<uint16_t>(GlobalSetting::UBS_BIG_BUF_ALLOC_TIMEOUT_MS);
+    }
     const bool gen_check = (ctx->expect_gen != 0);
     PROF_START(UBS_NATIVE_READ_WR_ALLOC);
     UbsReadOfferCursor read_cur(offer);
+    if (state->buf_alloc_penalty_until_ns.load(std::memory_order_relaxed) != 0) {
+        uint64_t now_ns = ubsocket_get_timeNs();
+        if (now_ns < state->buf_alloc_penalty_until_ns.load(std::memory_order_relaxed)) {
+            g_buf_alloc_penalty_hit_count.fetch_add(1, std::memory_order_relaxed);
+            UBS_VLOG_WARN("[BIGDATA] buf_alloc penalty active, ABORT READ_OFFER, fd=%d seq=%llu\n",
+                          recv_fd, static_cast<unsigned long long>(ctrl->seq));
+            FreeQbufChain(ctx->offer_rx_buf);
+            ctx->offer_rx_buf = nullptr;
+            DeleteIoUctx(ctx);
+            SendSimpleCtrl(state, recv_fd, umqh, UBS_READ_ABORT, ctrl->seq, sock);
+            PROF_END(UBS_NATIVE_READ_WR_ALLOC, false);
+            PROF_END(UBS_NATIVE_DO_READ_OFFER, false);
+            return;
+        }
+        state->buf_alloc_penalty_until_ns.store(0, std::memory_order_relaxed);
+    }
     for (uint16_t i = 0; i < nsegs; ++i) {
         const uint8_t *info = nullptr;
         const UbsSeg *sge = read_cur.Next(&info);
@@ -1661,6 +1685,20 @@ void DoReadOffer(const SocketPtr &sock, uint64_t umqh, umq_buf_t *qbuf)
         const uint64_t read_addr = gen_check ? sge->addr - 8 : sge->addr;
         const uint32_t read_len = gen_check ? sge->length + 8 : sge->length;
         umq_buf_t *dest = UmqApi::umq_buf_alloc(read_len, 1, umqh, &dest_option);
+        if (dest == nullptr) {
+            int saved_errno = errno;
+            if (saved_errno == ETIMEDOUT) {
+                g_buf_alloc_timeout_count.fetch_add(1, std::memory_order_relaxed);
+                uint32_t penalty_ms = GlobalSetting::UBS_BIG_BUF_ALLOC_PENALTY_MS;
+                if (penalty_ms > 0) {
+                    state->buf_alloc_penalty_until_ns.store(
+                        ubsocket_get_timeNs() + static_cast<uint64_t>(penalty_ms) * 1000000ULL,
+                        std::memory_order_relaxed);
+                }
+                UBS_VLOG_WARN("[BIGDATA] umq_buf_alloc ETIMEDOUT, penalty %ums set, fd=%d seg=%u/%u len=%u\n",
+                              penalty_ms, recv_fd, i, nsegs, read_len);
+            }
+        }
         if (dest == nullptr || !detail::ValidateStandaloneReadQbufChain(dest, read_len, nullptr)) {
             FreeQbufChain(dest);
             for (auto &slot : ctx->wr_slots) {
@@ -2461,7 +2499,7 @@ bool UbsBigdata::TrySenderPost(int fd, const ubs_data_list_t *data_list, ssize_t
      * to avoid racing with the brpc RPC timeout. 0 = no timeout (no validation). */
     uint64_t deadline_ns = 0;
     if (gen != 0) {
-        uint64_t now_ns = Func::CurrentTimeNs();
+        uint64_t now_ns = ubsocket_get_timeNs();
         uint64_t timeout_ns = static_cast<uint64_t>(effective_timeout_ms) * 1000000ULL;
         uint64_t margin_ns = static_cast<uint64_t>(GlobalSetting::UBS_BIG_PIN_TIMEOUT_MARGIN_MS) * 1000000ULL;
         deadline_ns = now_ns + timeout_ns + margin_ns;
@@ -3144,7 +3182,7 @@ static void SweepExpiredCtxs(UbsBigdataSocketState *state)
     if (state == nullptr) {
         return;
     }
-    const uint64_t now_ns = Func::CurrentTimeNs();
+    const uint64_t now_ns = ubsocket_get_timeNs();
     std::vector<UbsBigIoCtx *> to_delete;
     std::vector<UbsBigIoCtx *> to_seal; /* 部分提交(有在途前缀): 锁外封口等 CQE */
     {
@@ -3380,6 +3418,8 @@ UbsBigdata::GenCheckStats UbsBigdata::GetGenCheckStats()
     s.rx_ctx_timeout   = g_rx_ctx_timeout_count.load(std::memory_order_relaxed);
     s.offer_total      = g_offer_total_count.load(std::memory_order_relaxed);
     s.pin_alive_max_ms = g_pin_alive_max_ms.load(std::memory_order_relaxed);
+    s.buf_alloc_timeout = g_buf_alloc_timeout_count.load(std::memory_order_relaxed);
+    s.buf_alloc_penalty_hit = g_buf_alloc_penalty_hit_count.load(std::memory_order_relaxed);
     return s;
 }
 
@@ -3390,13 +3430,16 @@ static void DumpGenCheckStatsAtExit()
 {
     UbsBigdata::GenCheckStats s = UbsBigdata::GetGenCheckStats();
     UBS_VLOG_INFO("[GenCheckStats] pin_timeout=%llu, gen_mismatch=%llu, gen_fallback=%llu, "
-                  "rx_ctx_timeout=%llu, offer_total=%llu, pin_alive_max_ms=%llu\n",
+                  "rx_ctx_timeout=%llu, offer_total=%llu, pin_alive_max_ms=%llu, "
+                  "buf_alloc_timeout=%llu, buf_alloc_penalty_hit=%llu\n",
                   static_cast<unsigned long long>(s.pin_timeout),
                   static_cast<unsigned long long>(s.gen_mismatch),
                   static_cast<unsigned long long>(s.gen_fallback),
                   static_cast<unsigned long long>(s.rx_ctx_timeout),
                   static_cast<unsigned long long>(s.offer_total),
-                  static_cast<unsigned long long>(s.pin_alive_max_ms));
+                  static_cast<unsigned long long>(s.pin_alive_max_ms),
+                  static_cast<unsigned long long>(s.buf_alloc_timeout),
+                  static_cast<unsigned long long>(s.buf_alloc_penalty_hit));
 }
 
 /* design §9 (A8): periodic stats dump thread for integration tests.

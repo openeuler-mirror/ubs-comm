@@ -163,11 +163,11 @@ TEST_F(GenCheckTest, GenCheckStatsZeroInitialized)
     EXPECT_EQ(zero.pin_alive_max_ms, 0ULL);
 }
 
-TEST_F(GenCheckTest, GenCheckStatsHasAllSixFields)
+TEST_F(GenCheckTest, GenCheckStatsHasAllEightFields)
 {
-    /* Verify the struct has exactly 6 uint64_t fields by checking sizeof.
-     * 6 * 8 = 48 bytes (no padding needed since all are uint64_t). */
-    EXPECT_EQ(sizeof(UbsBigdata::GenCheckStats), 48u);
+    /* Verify the struct has exactly 8 uint64_t fields by checking sizeof.
+     * 8 * 8 = 64 bytes (no padding needed since all are uint64_t). */
+    EXPECT_EQ(sizeof(UbsBigdata::GenCheckStats), 64u);
 }
 
 TEST_F(GenCheckTest, GenCheckStatsGetReturnsConsistentSnapshot)
