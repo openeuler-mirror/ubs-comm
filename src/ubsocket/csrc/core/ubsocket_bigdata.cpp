@@ -41,6 +41,7 @@
 #include <vector>
 
 #include "common/ubsocket_common_includes.h"
+#include "common/ubsocket_port_cooldown.h"
 #include "common/ubsocket_logger.h"
 #include "core/ubsocket_bigdata_order.h"
 #include "core/ubsocket_socket.h"
@@ -952,6 +953,26 @@ bool ParseReadOffer(const UbsCtrlHdr *ctrl, const umq_buf_t *qbuf, UbsReadOfferV
     return true;
 }
 
+/* ENOSR (stream resource exhausted / Jetty-TP 不可用) 统一断链降级处理：
+ * shutdown 对端使 brpc 收到 EOF 后重连，并将该 socket 占用的所有端口标记
+ * cooldown，避免新连接继续使用故障端口。umq_sock 为 nullptr 时安全返回。
+ * 调用方保证仅在 ret == -UMQ_ERR_ENOSR 时调用。 */
+void HandleEnosrDisconnect(UmqSocket *umq_sock, int fd)
+{
+    if (umq_sock == nullptr) {
+        return;
+    }
+    UBS_VLOG_WARN("ENOSR: force disconnect, fd: %d\n", fd);
+    LibcApi::shutdown(umq_sock->raw_socket_, SHUT_RD);
+    umq_sock->State(SOCK_STAT_CLOSE);
+    auto [ports, ports_num] = umq_sock->GetUsedPorts();
+    for (std::size_t i = 0; i < ports_num; ++i) {
+        UBS_VLOG_WARN("port is down, new UB connection will not use port(chip=%u,die=%u,port=%u)\n",
+                      ports[i].bs.chip_id, ports[i].bs.die_id, ports[i].bs.port_idx);
+        PortCooldownManager::MarkPortInCooldown(ports[i]);
+    }
+}
+
 /* Drain EAGAIN-paused control packets (design §9). Called from
  * HandleFlowControlUpdate and after each bigdata TX completion. Each retry
  * re-posts; EAGAIN keeps the entry, other failures drop it. */
@@ -1012,6 +1033,10 @@ void DrainDeferredControls(UbsBigdataSocketState *state)
             UBS_DATAPATH_LOG("[datapath] deferred ctrl still paused (big), fd: %d, ret: %d\n", item.fd, ret);
             PROF_END(UBS_NATIVE_DRAIN_DEFERRED_CTRL, true);
             return;
+        }
+        if (ret == -UMQ_ERR_ENOSR) {
+            auto sock = ArraySet<Socket>::GetInstance().GetItem(item.fd);
+            HandleEnosrDisconnect(RefStaticCast<UmqSocket>(sock).Get(), item.fd);
         }
         UBS_VLOG_ERR("DrainDeferredControls retry failed, fd: %d, ret: %d, errno: %d, desc: %s\n", item.fd, ret,
                      umq::UmqErrnoConverter::Convert(umq::UmqOperation::WRITEV, ret, savedErrno),
@@ -1121,6 +1146,13 @@ void SendSimpleCtrl(UbsBigdataSocketState *state, int fd, uint64_t umqh, uint8_t
                          static_cast<unsigned long long>(seq), ctrl_type, ret);
         PROF_END(UBS_NATIVE_SEND_SIMPLE_CTRL, true);
         return;
+    }
+    if (ret == -UMQ_ERR_ENOSR) {
+        SocketPtr enosr_sock = tx_sock;
+        if (enosr_sock.Get() == nullptr) {
+            enosr_sock = ArraySet<Socket>::GetInstance().GetItem(fd);
+        }
+        HandleEnosrDisconnect(RefStaticCast<UmqSocket>(enosr_sock).Get(), fd);
     }
     const int mappedErrno = umq::UmqErrnoConverter::Convert(umq::UmqOperation::WRITEV, ret, savedErrno);
     UBS_VLOG_ERR("SendSimpleCtrl post failed, fd: %d, seq: %llu, type: %u, ret: %d, errno: %d, state: %p, "
@@ -1722,7 +1754,11 @@ void DoReadOffer(const SocketPtr &sock, uint64_t umqh, umq_buf_t *qbuf)
                     umq_io_option_t opt = TxOption();
                     PROF_START(UBS_NATIVE_UMQ_POST_READ);
                     ret = UmqApi::umq_post(umqh, head, &opt, &bad);
-                    savedErrno = errno; /* save immediately: PROF_END / lock scope may clobber errno (AGENTS.md) */
+                    savedErrno = errno; /* save immediately: ENOSR branch / PROF_END may clobber errno (AGENTS.md) */
+                    if (ret == -UMQ_ERR_ENOSR) {
+                        /* guard_sock is non-null here (checked at line 1696). */
+                        HandleEnosrDisconnect(guard_sock, recv_fd);
+                    }
                     PROF_END(UBS_NATIVE_UMQ_POST_READ, ret == 0);
                 }
             }
@@ -2022,6 +2058,9 @@ void RetryPendingReads(UbsBigdataSocketState *state, uint64_t umqh, UmqSocket *u
             }
             PROF_END(UBS_NATIVE_RETRY_PENDING_READS, true);
             return;
+        }
+        if (ret == -UMQ_ERR_ENOSR) {
+            HandleEnosrDisconnect(umq_sock, ctx->fd);
         }
         /* Other (fatal) error: finalize as failed. */
         const int mappedErrno = umq::UmqErrnoConverter::Convert(umq::UmqOperation::READV, ret, savedErrno);
@@ -2600,6 +2639,9 @@ bool UbsBigdata::TrySenderPost(int fd, const ubs_data_list_t *data_list, ssize_t
             if (trace_enabled) {
                 UbsStageTrace(fd, entry_sn, STAGE_UMQ_POST_SEND, UbsPktTraceNowNs(), total_sns);
             }
+        }
+        if (ret == -UMQ_ERR_ENOSR) {
+            HandleEnosrDisconnect(umq_sock, fd);
         }
     }
 
