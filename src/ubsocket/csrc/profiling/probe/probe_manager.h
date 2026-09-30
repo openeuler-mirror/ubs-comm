@@ -543,8 +543,10 @@ private:
             if (currentPos >= maxScan)
                 currentPos = 0;
 
-            UmqSocket *sockObj =
-                static_cast<UmqSocket *>(ArraySet<Socket>::GetInstance().GetItem(static_cast<int>(currentPos)).Get());
+            /* GetItem 返回的临时 SocketPtr 立即析构会使 sockObj 悬空（UAF），
+             * 用具名 SocketPtr 把引用生命周期撑满整个循环体（对齐 ProcessServerQueue）。 */
+            SocketPtr sockRef = ArraySet<Socket>::GetInstance().GetItem(static_cast<int>(currentPos));
+            UmqSocket *sockObj = static_cast<UmqSocket *>(sockRef.Get());
             if (sockObj && sockObj->IsClient()) {
                 SendProbePacket(sockObj);
                 sentCount++;
