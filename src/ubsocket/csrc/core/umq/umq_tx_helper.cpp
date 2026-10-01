@@ -29,10 +29,12 @@ namespace ubs {
 namespace umq {
 
 extern uint64_t ubsocket_epoll_event_start;
+extern uint64_t ubsocket_epoll_one_event_start;
 extern uint64_t ubsocket_tx_and_timer_cnt;
 extern uint64_t ubsocket_cur_epoll_event_type;
 extern uint64_t ubsocket_share_jfr_loop_round;
 extern uint64_t ubsocket_tx_and_timer_loop_round;
+extern uint64_t ubsocket_native_umq_post_read_loop;
 extern uint64_t ubsocket_tmp_time_interval;
 
 int UmqTxHelper::PollUmqTxInternal(PollArgs &poll_args, ICallback &error_cb)
@@ -41,6 +43,7 @@ int UmqTxHelper::PollUmqTxInternal(PollArgs &poll_args, ICallback &error_cb)
     int raw_socket = poll_args.sock ? poll_args.sock->raw_socket_ : -1;
     const bool trace_enabled = UbsPktTraceEnabled();
     umq_buf_t *buf[POLL_BATCH_MAX];
+    STRACE_POINT(PATH_UB_TX_ASYNC, TX_ASYNC_UMQ_POLL_BEGIN);
     PROF_START(UMQ_POLL_WRITE);
     int poll_num = UmqApi::umq_poll(poll_args.umq_handle, &poll_args.poll_option, buf, GlobalSetting::UBS_POLL_BATCH_MAX);
     if (poll_num > 0 && sock_raw != nullptr) {
@@ -54,6 +57,7 @@ int UmqTxHelper::PollUmqTxInternal(PollArgs &poll_args, ICallback &error_cb)
             }
         }
     }
+    STRACE_POINT(PATH_UB_TX_ASYNC, TX_ASYNC_UMQ_POLL);
     if (poll_num <= 0) {
         PROF_END(UMQ_POLL_WRITE, false);
         if (poll_args.silent_poll_err && poll_num < 0) {
@@ -142,6 +146,7 @@ int UmqTxHelper::PollUmqTxInternal(PollArgs &poll_args, ICallback &error_cb)
 
         cur_wr_cnt = ProcessTxCqe(first_qbuf, buf[i], poll_args.sock, i == 0);
         if (cur_wr_cnt < 0) {
+            STRACE_RESET(PATH_UB_TX_ASYNC);
             // set err_code to true to force a quick exit from current function.
             poll_args.err_code = ops_error_code::FATAL_ERROR;
             return wr_cnt;
@@ -154,6 +159,7 @@ int UmqTxHelper::PollUmqTxInternal(PollArgs &poll_args, ICallback &error_cb)
             socket_wr_cnt_map[socket_fd] += cur_wr_cnt;
         }
     }
+    STRACE_RESET(PATH_UB_TX_ASYNC);
 
     for (const auto &[fd, count] : socket_wr_cnt_map) {
         auto sock = ArraySet<Socket>::GetInstance().GetItem(fd);
@@ -188,10 +194,11 @@ int UmqTxHelper::PollUmqTxInternal(PollArgs &poll_args, ICallback &error_cb)
     /* Path B: TX dispatch notification complete — record latency. */
     if (GlobalSetting::UBS_TMP_LOG_ENABLED && ubsocket_tx_and_timer_cnt < 10000) {
         ubsocket_tx_and_timer_cnt++;
-        ubsocket_tmp_time_interval = ubsocket_get_timeNs() - ubsocket_epoll_event_start;
-        UBS_VLOG_INFO("=====start time b=%lu, ubsocket_share_jfr_loop_round=%lu, ubsocket_tx_and_timer_loop_round=%lu, tx pool num=%lu, event=%lu, interval time=%lu", 
-                     ubsocket_epoll_event_start/1000, ubsocket_share_jfr_loop_round, ubsocket_tx_and_timer_loop_round, poll_num, ubsocket_cur_epoll_event_type, 
-                     ubsocket_tmp_time_interval/1000);
+        ubsocket_tmp_time_interval = ubsocket_get_timeNs() - ubsocket_epoll_one_event_start;
+        UBS_VLOG_INFO("=====path PollUmqTxInternal, ubsocket_epoll_event_start=%lu, ubsocket_epoll_one_event_start=%lu, umq_post_read_loop=%lu, "
+                     "ubsocket_share_jfr_loop_round=%lu, ubsocket_tx_and_timer_loop_round=%lu, rx pool num=%d, event=%lu, interval time=%lu", 
+                     ubsocket_epoll_event_start/1000, ubsocket_epoll_one_event_start/1000, ubsocket_native_umq_post_read_loop,
+                     ubsocket_share_jfr_loop_round, ubsocket_tx_and_timer_loop_round, poll_num, ubsocket_cur_epoll_event_type, ubsocket_tmp_time_interval/1000);
     }
 
     // 唤醒因为 EMLINK 而被挂起的 socket. jetty node 被 poll 空不代表之前与它绑定的 socket 就不会占用它了，因
@@ -242,6 +249,15 @@ int UmqTxHelper::ProcessTxCqe(umq_buf_t *start_qbuf, umq_buf_t *end_qbuf, Socket
         wr_cnt++;
     } while (cur_qbuf != nullptr && wr_first_buf != end_qbuf);
 
+    STRACE_POINT(PATH_UB_TX_ASYNC, TX_ASYNC_PROCESS_CQE);
+    uint32_t seq_no = 0;
+    if (sock != nullptr && is_first_cqe) {
+        auto *buf_pro = (umq_buf_pro_t *)start_qbuf->qbuf_ext;
+        if (buf_pro != nullptr) {
+            seq_no = buf_pro->imm.user_data;
+        }
+    }
+
     if (wr_first_buf == nullptr) {
         UBS_VLOG_ERR("TX umq buffer list is in error, TX user context does not contain the right list\n");
         return -1;
@@ -255,6 +271,16 @@ int UmqTxHelper::ProcessTxCqe(umq_buf_t *start_qbuf, umq_buf_t *end_qbuf, Socket
     PROF_START(UMQ_BUF_FREE);
     UmqApi::umq_buf_free(start_qbuf);
     PROF_END(UMQ_BUF_FREE, true);
+
+    if (seq_no != 0) {
+        /* TX_POST_ASYNC runs on the SHARE_JFR_RX_RUNNER epoll thread, not a
+         * bthread, so ubs_get_thread_rpc_id() is always 0 here. Use seq_no
+         * as trace_id — the visualizer keys by (source, local, remote, seq_no)
+         * so per-direction seq_no reuse won't cause false cross-direction
+         * pairing. */
+        STRACE_POINT(PATH_UB_TX_ASYNC, TX_ASYNC_BUF_FREE);
+        STRACE_END(raw_socket, static_cast<uint64_t>(seq_no), PATH_UB_TX_ASYNC);
+    }
 
     return wr_cnt;
 }

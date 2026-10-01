@@ -49,6 +49,7 @@ UBS_API int ubsocket_init_options(u_init_options_t *options)
     options->rw_lock_ops = nullptr;
     options->sem_ops = nullptr;
     options->rpc_id_ops = nullptr;
+    options->tls_ops = nullptr;
     options->poller_ops = nullptr;
     options->acceptor_ops = nullptr;
     return UBS_OK;
@@ -148,8 +149,8 @@ UBS_API int ubsocket_init(u_init_options_t *options)
         }
     }
 
-    if (options->rpc_id_ops != nullptr) {
-        result = TraceRegistry::RegisterRpcIdOps(options->rpc_id_ops);
+    if (options->tls_ops != nullptr) {
+        result = TraceRegistry::RegisterTlsOps(options->tls_ops);
         if (result != UBS_OK) {
             errno = EBADF;
             return UBS_ERROR;

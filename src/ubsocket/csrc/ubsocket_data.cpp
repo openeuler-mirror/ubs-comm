@@ -103,10 +103,11 @@ ssize_t ubs_post(int fd, const ubs_data_list_t *data_list)
         return 0;
     }
 
-    /* Adaptive bigdata path: per-segment routing by length. Small segments go
-     * inline as SMALL_DATA SEND; large segments are pulled via READ_OFFER. */
+    STRACE_POINT(PATH_UB_TX, TX_POST_ENTRY);
+
     ssize_t big_ret = 0;
     bool sent = UbsBigdata::TrySenderPost(fd, data_list, &big_ret);
+    STRACE_POINT(PATH_UB_TX, TX_POST_EXIT);
 
     if (sent) {
         if (GlobalSetting::UBS_MONITOR_ENABLE && big_ret > 0) {
@@ -156,6 +157,8 @@ int ubs_poll(int fd, ubs_data_list_t *out)
         return 0;
     }
 
+    STRACE_POINT(PATH_UB_RX, RX_POLL_ENTRY);
+
     /* Peer-close probe at ENTRY, not only on the empty-queue path. The raw
      * TCP fd's FIN is a single edge-triggered EPOLLIN; if that one wakeup
      * happens to find the UMQ queue non-empty, the old filled==0-only probe
@@ -178,6 +181,7 @@ int ubs_poll(int fd, ubs_data_list_t *out)
     while (filled < capacity) {
         umq_buf_t *qbuf = nullptr;
         int ret = umq_sock->GetAndPopQbuf(&qbuf, 1);
+        STRACE_POINT(PATH_UB_RX, RX_POLL_GET_AND_POP);
         if (ret < 0) {
             /* Queue-full or transient error: return what we have, or EAGAIN. */
             if (filled > 0) {
@@ -282,6 +286,7 @@ int ubs_poll(int fd, ubs_data_list_t *out)
             UbsPktTrace(fd, seg_sn, umq_sock->delivered_bytes_,
                         UbsPktTraceNowNs());
         }
+        STRACE_POINT(PATH_UB_RX, RX_POLL_DELIVER_SEG);
         /* SN extraction lives inside the log args so it is only evaluated when
          * UBS_DATAPATH_DEBUG is on (the macro is a no-op otherwise). */
         UBS_DATAPATH_LOG(

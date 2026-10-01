@@ -139,6 +139,10 @@ private:
     // the ctor (OP3: eliminates per-call null checks in RxPollQuantum).
     std::unique_ptr<FlashDynamicBitSet> event_reach_sockets_{};
     std::unique_ptr<FlashDynamicBitSet> event_reach_epoll_fds_{};
+
+    // SplitTrace: timestamp captured at ProcessOneEvent entry, stamped onto
+    // each UmqSocket in RxPollQuantum.
+    uint64_t cur_process_event_ts_{0};
 };
 
 } // namespace umq

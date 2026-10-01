@@ -569,6 +569,14 @@ public:
      * byte stream so the offline tool can align cid <-> SN. */
     uint64_t delivered_bytes_ = 0;
 
+    /* SplitTrace timestamps: written by ubscomm epoll runner, read by brpc
+     * OnInputEvent to measure RX dispatch latency.
+     * rx_process_event_ts: set at ProcessOneEvent() entry (epoll_wait returns)
+     * rx_notify_fd_ts: set before direct dispatch or AddReadableEvent
+     * Both use CLOCK_MONOTONIC via SplitTraceNowNs(), same domain as brpc. */
+    std::atomic<uint64_t> rx_process_event_ts{0};
+    std::atomic<uint64_t> rx_notify_fd_ts{0};
+
 private:
     std::atomic<JettyAllocState> jetty_alloc_state_{JettyAllocState::IDLE};
 
