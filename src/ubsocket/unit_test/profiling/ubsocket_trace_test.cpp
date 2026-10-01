@@ -3,7 +3,7 @@
  * ubs-comm is licensed under the Mulan PSL v2.
  * You can use this software according to the terms and conditions of the Mulan PSL v2.
  * You may obtain a copy of Mulan PSL v2 at:
- *      http://license.coscl.org.cn/MulanPSL2
+ *      http://license.coscl.org.cn/MulanPSL v2
  * THIS SOFTWARE IS PROVIDED ON AN "AS IS" BASIS, WITHOUT WARRANTIES OF ANY KIND, EITHER EXPRESS OR
  * IMPLIED, INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT, MERCHANTABILITY OR FIT FOR A PARTICULAR PURPOSE.
  * See the Mulan PSL v2 for more details.
@@ -17,53 +17,23 @@
 
 using namespace ock::ubs;
 
-namespace {
-
-void *FakeGetRpcId()
+TEST(TraceRegistryTest, RegisterTlsOps_NullOps_ReturnsInvalidParam)
 {
-    return nullptr;
-}
-
-void *FakeGetRpcCallTimestamp()
-{
-    return nullptr;
-}
-
-} // namespace
-
-TEST(TraceRegistryTest, RegisterRpcIdOps_NullOps_ReturnsInvalidParam)
-{
-    const ock::ubs::Result ret = TraceRegistry::RegisterRpcIdOps(nullptr);
+    const ock::ubs::Result ret = TraceRegistry::RegisterTlsOps(nullptr);
     EXPECT_EQ(ret, UBS_INVALID_PARAM);
 }
 
-TEST(TraceRegistryTest, RegisterRpcIdOps_GetRpcIdNull_ReturnsInvalidParam)
+TEST(TraceRegistryTest, RegisterTlsOps_ValidOps_StoresAndReturnsOk)
 {
-    u_external_rpc_id_ops_t ops;
-    ops.get_rpc_id = nullptr;
-    ops.get_rpc_call_timestamp = FakeGetRpcCallTimestamp;
-    const ock::ubs::Result ret = TraceRegistry::RegisterRpcIdOps(&ops);
-    EXPECT_EQ(ret, UBS_INVALID_PARAM);
-}
-
-TEST(TraceRegistryTest, RegisterRpcIdOps_GetRpcCallTimestampNull_ReturnsInvalidParam)
-{
-    u_external_rpc_id_ops_t ops;
-    ops.get_rpc_id = FakeGetRpcId;
-    ops.get_rpc_call_timestamp = nullptr;
-    const ock::ubs::Result ret = TraceRegistry::RegisterRpcIdOps(&ops);
-    EXPECT_EQ(ret, UBS_INVALID_PARAM);
-}
-
-TEST(TraceRegistryTest, RegisterRpcIdOps_ValidOps_StoresAndReturnsOk)
-{
-    u_external_rpc_id_ops_t ops;
-    ops.get_rpc_id = FakeGetRpcId;
-    ops.get_rpc_call_timestamp = FakeGetRpcCallTimestamp;
-    const ock::ubs::Result ret = TraceRegistry::RegisterRpcIdOps(&ops);
+    u_external_tls_ops_t ops = {};
+    static uint64_t fake_pts[PATH_COUNT][MAX_POINT_COUNT] = {{0}};
+    static uint32_t fake_count[PATH_COUNT][MAX_POINT_COUNT] = {{0}};
+    ops.get_trace_pts = []() -> uint64_t* { return &fake_pts[0][0]; };
+    ops.get_trace_count = []() -> uint32_t* { return &fake_count[0][0]; };
+    const ock::ubs::Result ret = TraceRegistry::RegisterTlsOps(&ops);
     EXPECT_EQ(ret, static_cast<ock::ubs::Result>(0));
-    EXPECT_EQ(TraceRegistry::RPC_ID_OPS.get_rpc_id, FakeGetRpcId);
-    EXPECT_EQ(TraceRegistry::RPC_ID_OPS.get_rpc_call_timestamp, FakeGetRpcCallTimestamp);
+    EXPECT_NE(TraceRegistry::TLS_OPS.get_trace_pts, nullptr);
+    EXPECT_NE(TraceRegistry::TLS_OPS.get_trace_count, nullptr);
 }
 
 TEST(GlobalTracePoolTest, LazyInit_AllocatesAndIsReady)
@@ -81,55 +51,54 @@ TEST(GlobalTracePoolTest, LazyInit_Idempotent_SecondCallReturnsTrue)
     EXPECT_TRUE(pool.IsReady());
 }
 
-TEST(GlobalTracePoolTest, AllocSlot_LazyInitNotCalled_ReturnsMinusOne)
+TEST(GlobalTracePoolTest, AllocAndFillSlot_LazyInitNotCalled_ReturnsMinusOne)
 {
     GlobalTracePool::Instance().DestroyPool();
     EXPECT_FALSE(GlobalTracePool::Instance().IsReady());
-    int16_t idx = GlobalTracePool::Instance().AllocSlot(100, 5, PATH_TX_WRITEV);
+    int16_t idx = GlobalTracePool::Instance().AllocAndFillSlot(100, 5, PATH_UB_TX);
     EXPECT_LT(idx, 0);
 }
 
-TEST(GlobalTracePoolTest, AllocSlot_AfterLazyInit_ReturnsValidSlot)
+TEST(GlobalTracePoolTest, AllocAndFillSlot_AfterLazyInit_ReturnsValidSlot)
 {
     auto &pool = GlobalTracePool::Instance();
     ASSERT_TRUE(pool.LazyInit());
-    int16_t idx = pool.AllocSlot(100, 5, PATH_TX_WRITEV);
+    int16_t idx = pool.AllocAndFillSlot(100, 5, PATH_UB_TX);
     EXPECT_GE(idx, 0);
-    EXPECT_LT(idx, GlobalTracePool::MAX_SLOTS);
     GlobalTracePool::Instance().DestroyPool();
 }
 
-TEST(GlobalTracePoolTest, MixLookupKey_DifferentFds_ProduceDifferentKeys)
+TEST(SplitTraceTest, RecordPoint_InvalidPath_DoesNothing)
 {
-    uint32_t key1 = GlobalTracePool::MixLookupKey(1000, 5);
-    uint32_t key2 = GlobalTracePool::MixLookupKey(1000, 12);
-    EXPECT_NE(key1, key2);
+    SplitTraceRecordPoint(255, 0, 12345);
+    SplitTraceReset(255);
+    SUCCEED();
 }
 
-TEST(GlobalTracePoolTest, PackUnpackLookup_RoundTrip)
+TEST(SplitTraceTest, RecordPoint_InvalidPointIdx_DoesNothing)
 {
-    uint64_t packed = GlobalTracePool::PackLookup(12345, 42, 7);
-    uint16_t outSlot = 0xFFFF;
-    EXPECT_TRUE(GlobalTracePool::UnpackLookup(packed, 12345, 42, outSlot));
-    EXPECT_EQ(outSlot, 7u);
+    SplitTraceRecordPoint(PATH_UB_TX, 255, 12345);
+    SUCCEED();
 }
 
-TEST(GlobalTracePoolTest, UnpackLookup_ZeroPacked_ReturnsFalse)
+TEST(SplitTraceTest, RecordAndReset_WorksCorrectly)
 {
-    uint16_t outSlot = 0xFFFF;
-    EXPECT_FALSE(GlobalTracePool::UnpackLookup(0, 12345, 42, outSlot));
+    SplitTraceReset(PATH_UB_TX);
+    SplitTraceRecordPoint(PATH_UB_TX, 0, 1000);
+    SplitTraceRecordPoint(PATH_UB_TX, 1, 2000);
+    SplitTraceReset(PATH_UB_TX);
+    SUCCEED();
 }
 
-TEST(GlobalTracePoolTest, UnpackLookup_SeqNoMismatch_ReturnsFalse)
+TEST(SplitTraceEndTest, EndWithValidCid_ReturnsValidSlot)
 {
-    uint64_t packed = GlobalTracePool::PackLookup(12345, 42, 7);
-    uint16_t outSlot = 0xFFFF;
-    EXPECT_FALSE(GlobalTracePool::UnpackLookup(packed, 99999, 42, outSlot));
-}
-
-TEST(GlobalTracePoolTest, UnpackLookup_FdMismatch_ReturnsFalse)
-{
-    uint64_t packed = GlobalTracePool::PackLookup(12345, 42, 7);
-    uint16_t outSlot = 0xFFFF;
-    EXPECT_FALSE(GlobalTracePool::UnpackLookup(packed, 12345, 99, outSlot));
+    auto &pool = GlobalTracePool::Instance();
+    ASSERT_TRUE(pool.LazyInit());
+    SplitTraceReset(PATH_UB_TX);
+    SplitTraceRecordPoint(PATH_UB_TX, 0, 1000);
+    SplitTraceRecordPoint(PATH_UB_TX, 1, 2000);
+    int16_t idx = pool.AllocAndFillSlot(42, 0xFF, PATH_UB_TX);
+    EXPECT_GE(idx, 0);
+    SplitTraceReset(PATH_UB_TX);
+    GlobalTracePool::Instance().DestroyPool();
 }

@@ -11,6 +11,11 @@
 #include <pthread.h>
 #include <sys/stat.h>
 #include <sys/types.h>
+#include <sys/socket.h>
+#include <arpa/inet.h>
+#include <netinet/in.h>
+#include <ctime>
+#include <cstdio>
 
 #include <algorithm>
 #include <chrono>
@@ -18,47 +23,98 @@
 
 #include "common/ubsocket_global_setting.h"
 #include "core/ubsocket_core_types.h"
+#include "core/umq/umq_data_plane.h"
+#include "core/umq/umq_socket.h"
 #include "profiling/ubsocket_prof.h"
 #include "ubsocket_trace.h"
 
 namespace ock {
 namespace ubs {
 
-u_external_rpc_id_ops_t TraceRegistry::RPC_ID_OPS;
+u_external_tls_ops_t TraceRegistry::TLS_OPS;
 
-Result TraceRegistry::RegisterRpcIdOps(u_external_rpc_id_ops_t *ops)
+Result TraceRegistry::RegisterTlsOps(u_external_tls_ops_t *ops)
 {
-    if (!ops || !ops->get_rpc_id || !ops->get_rpc_call_timestamp) {
+    if (!ops) {
         return UBS_INVALID_PARAM;
     }
-    RPC_ID_OPS = *ops;
+    TLS_OPS = *ops;
     return 0;
 }
+
+static thread_local uint64_t t_pts[PATH_COUNT][MAX_POINT_COUNT] = {{0}};
+static thread_local uint32_t t_count[PATH_COUNT][MAX_POINT_COUNT] = {{0}};
+
+/* Indirect accessors: use external (bthread-local) ops when registered,
+ * otherwise fall back to thread_local. This survives bthread M:N migration
+ * across pthreads when brpc registers bthread-aware TLS ops. */
+static inline uint64_t* get_trace_pts()
+{
+    if (TraceRegistry::TLS_OPS.get_trace_pts != nullptr) {
+        return TraceRegistry::TLS_OPS.get_trace_pts();
+    }
+    return &t_pts[0][0];
+}
+
+static inline uint32_t* get_trace_count()
+{
+    if (TraceRegistry::TLS_OPS.get_trace_count != nullptr) {
+        return TraceRegistry::TLS_OPS.get_trace_count();
+    }
+    return &t_count[0][0];
+}
+
+} // namespace ubs
+} // namespace ock
+
+extern "C" {
+
+int ubs_pop_rx_timestamps(int fd, uint64_t *process_ts, uint64_t *notify_ts)
+{
+    if (!ock::ubs::GlobalSetting::UBS_SPLIT_TRACE_ENABLED) {
+        return -1;
+    }
+
+    auto *entry = ock::ubs::umq::DataPlaneTable::Live(fd);
+    if (entry == nullptr || entry->owner == nullptr) {
+        return -1;
+    }
+
+    if (process_ts != nullptr) {
+        *process_ts = entry->owner->rx_process_event_ts.load(std::memory_order_relaxed);
+    }
+    if (notify_ts != nullptr) {
+        *notify_ts = entry->owner->rx_notify_fd_ts.load(std::memory_order_relaxed);
+    }
+    return 0;
+}
+
+} // extern "C"
+
+namespace ock {
+namespace ubs {
 
 void TraceSlot::Reset() noexcept
 {
     state.store(0, std::memory_order_relaxed);
     path = 0;
-    seq_no = 0;
     fd = -1;
-    io_start_ts = 0;
-    io_end_ts = 0;
-    data_size = 0;
-    offset = 0;
-    phases.tx_writev.ResetBitmap();
+    trace_id = 0;
+    points.brpc_tx.ResetBitmap();
 }
 
-void TraceSlot::RecordPhase(uint8_t p, uint16_t idx, uint64_t s, uint64_t e) noexcept
+void TraceSlot::FillPoint(uint8_t p, uint16_t idx, uint64_t t, uint32_t cnt) noexcept
 {
     switch (p) {
-        case PATH_TX_WRITEV: phases.tx_writev.RecordPhase(idx, s, e); break;
-        case PATH_TX_POST:   phases.tx_post.RecordPhase(idx, s, e);   break;
-        case PATH_RX_READV:  phases.rx_readv.RecordPhase(idx, s, e);  break;
-        case PATH_RX_POLL:   phases.rx_poll.RecordPhase(idx, s, e);   break;
+        case PATH_UB_TX_ASYNC: points.tx_post_async.RecordPoint(idx, t, cnt); break;
+        case PATH_UB_TX:       points.brpc_tx.RecordPoint(idx, t, cnt);       break;
+        case PATH_UB_RX:       points.brpc_rx.RecordPoint(idx, t, cnt);       break;
+        case PATH_BRPC_PROC:  points.brpc_proc.RecordPoint(idx, t, cnt);  break;
         default: break;
     }
 }
 
+// ===== GlobalTracePool =====
 GlobalTracePool &GlobalTracePool::Instance()
 {
     static GlobalTracePool instance;
@@ -70,24 +126,28 @@ bool GlobalTracePool::LazyInit() noexcept
     if (slots_ != nullptr) {
         return true;
     }
-    slots_ = new (std::nothrow) TraceSlot[MAX_SLOTS];
+    /* Dynamic slot count: 1024*1000 / sample_rate.
+     * sample_rate=1 → 1024000 slots (~140MB)
+     * sample_rate=100 → 10240 slots (~1.4MB)
+     * sample_rate=1000 → 1024 slots (~140KB) */
+    uint32_t rate = GlobalSetting::UBS_SPLIT_TRACE_SAMPLE_RATE;
+    if (rate == 0) {
+        rate = 1;
+    }
+    num_slots_ = 1024 * 1000 / rate;
+    if (num_slots_ < 1024) {
+        num_slots_ = 1024;  /* minimum */
+    }
+    slots_ = new (std::nothrow) TraceSlot[num_slots_];
     if (slots_ == nullptr) {
+        num_slots_ = 0;
         return false;
     }
-    lookup_table_ = new (std::nothrow) std::atomic<uint64_t>[LOOKUP_SIZE];
-    if (lookup_table_ == nullptr) {
-        delete[] slots_;
-        slots_ = nullptr;
-        return false;
-    }
-    for (uint16_t i = 0; i < MAX_SLOTS; i++) {
+    for (uint32_t i = 0; i < num_slots_; i++) {
         slots_[i].Reset();
     }
-    for (uint32_t i = 0; i < LOOKUP_SIZE; i++) {
-        lookup_table_[i].store(0, std::memory_order_relaxed);
-    }
-    next_hint_.store(0, std::memory_order_relaxed);
-    done_count_.store(0, std::memory_order_relaxed);
+    write_index_.store(0, std::memory_order_relaxed);
+    drain_index_.store(0, std::memory_order_relaxed);
     return true;
 }
 
@@ -95,237 +155,181 @@ void GlobalTracePool::DestroyPool() noexcept
 {
     delete[] slots_;
     slots_ = nullptr;
-    delete[] lookup_table_;
-    lookup_table_ = nullptr;
+    num_slots_ = 0;
 }
 
-int16_t GlobalTracePool::AllocSlot(uint32_t seqNo, int fd, uint8_t path) noexcept
+int16_t GlobalTracePool::AllocAndFillSlot(uint64_t traceId, int fd, uint8_t path) noexcept
 {
-    if (slots_ == nullptr || lookup_table_ == nullptr) {
+    if (slots_ == nullptr) {
         return -1;
     }
-    uint16_t start = next_hint_.load(std::memory_order_relaxed);
-
-    for (uint16_t k = 0; k < MAX_SLOTS; k++) {
-        uint16_t i = (start + k) % MAX_SLOTS;
-
-        uint8_t expected = TraceSlot::STATE_IDLE;
-        if (slots_[i].state.compare_exchange_strong(
-                expected, TraceSlot::STATE_TRACING, std::memory_order_acq_rel)) {
-            next_hint_.store(static_cast<uint16_t>(i + 1), std::memory_order_relaxed);
-
-            auto &slot = slots_[i];
-            slot.path = path;
-            slot.seq_no = seqNo;
-            slot.fd = fd;
-            slot.io_start_ts = 0;
-            slot.io_end_ts = 0;
-            slot.data_size = 0;
-            slot.offset = 0;
-            switch (path) {
-                case PATH_TX_WRITEV: slot.phases.tx_writev.ResetBitmap(); break;
-                case PATH_TX_POST:   slot.phases.tx_post.ResetBitmap();   break;
-                case PATH_RX_READV:  slot.phases.rx_readv.ResetBitmap();  break;
-                case PATH_RX_POLL:   slot.phases.rx_poll.ResetBitmap();   break;
-                default: break;
-            }
-
-            lookup_table_[MixLookupKey(seqNo, fd) & LOOKUP_MASK].store(
-                PackLookup(seqNo, fd, static_cast<uint16_t>(i)), std::memory_order_release);
-
-            return static_cast<int16_t>(i);
+    uint32_t wi = write_index_.load(std::memory_order_relaxed);
+    uint32_t idx;
+    while (true) {
+        idx = wi % num_slots_;
+        if (write_index_.compare_exchange_weak(wi, wi + 1, std::memory_order_acq_rel)) {
+            break;
         }
     }
-    return -1;
-}
-
-void GlobalTracePool::EndSlot(int16_t slotIdx, uint32_t dataSize, uint32_t offset) noexcept
-{
-    if (slots_ == nullptr || slotIdx < 0 || static_cast<uint16_t>(slotIdx) >= MAX_SLOTS) {
-        return;
+    auto &slot = slots_[idx];
+    uint8_t expected = TraceSlot::STATE_IDLE;
+    if (!slot.state.compare_exchange_strong(expected, TraceSlot::STATE_DONE,
+                                             std::memory_order_acq_rel)) {
+        static std::atomic<uint64_t> drop_count{0};
+        uint64_t dc = drop_count.fetch_add(1, std::memory_order_relaxed);
+        if (dc < 10) {
+            UBS_VLOG_WARN("SplitTrace: ring full, dropping trace_id=0x%lx path=%u fd=%d (drop_count=%lu)",
+                          traceId, path, fd, dc + 1);
+        }
+        return -1;  // ring full
     }
-    auto &slot = slots_[slotIdx];
-    slot.io_end_ts = 0;
-    slot.data_size = dataSize;
-    slot.offset = offset;
-    slot.state.store(TraceSlot::STATE_DONE, std::memory_order_release);
-    done_count_.fetch_add(1, std::memory_order_relaxed);
-}
+    slot.path = path;
+    slot.fd = fd;
+    slot.trace_id = traceId;
 
-TraceSlot *GlobalTracePool::FindSlot(uint32_t seqNo, uint8_t path, int fd) noexcept
-{
-    if (slots_ == nullptr || lookup_table_ == nullptr) {
-        return nullptr;
+    // Fill all points from thread_local in one batch.
+    if (path >= PATH_COUNT) {
+        return static_cast<int16_t>(idx);
     }
-    /* Fast path: O(1) direct-mapped lookup */
-    uint64_t packed = lookup_table_[MixLookupKey(seqNo, fd) & LOOKUP_MASK].load(std::memory_order_acquire);
-    uint16_t slotIdx;
-    if (UnpackLookup(packed, seqNo, fd, slotIdx)) {
-        uint8_t s = slots_[slotIdx].state.load(std::memory_order_acquire);
-        if (s == TraceSlot::STATE_TRACING || s == TraceSlot::STATE_DONE) {
-            return &slots_[slotIdx];
+
+    switch (path) {
+        case PATH_UB_TX_ASYNC: slot.points.tx_post_async.ResetBitmap(); break;
+        case PATH_UB_TX:       slot.points.brpc_tx.ResetBitmap();       break;
+        case PATH_UB_RX:       slot.points.brpc_rx.ResetBitmap();       break;
+        case PATH_BRPC_PROC:  slot.points.brpc_proc.ResetBitmap();  break;
+        default: break;
+    }
+
+    uint64_t *pts = get_trace_pts() + path * MAX_POINT_COUNT;
+    uint32_t *cnt = get_trace_count() + path * MAX_POINT_COUNT;
+    for (uint16_t i = 0; i < MAX_POINT_COUNT; i++) {
+        if (pts[i] != 0) {
+            slot.FillPoint(path, i, pts[i], cnt[i]);
         }
     }
-
-    /* Slow path: collision or miss — linear scan */
-    bool isTx = IsTxPath(path);
-    for (uint16_t i = 0; i < MAX_SLOTS; i++) {
-        uint8_t s = slots_[i].state.load(std::memory_order_acquire);
-        if ((s == TraceSlot::STATE_TRACING || s == TraceSlot::STATE_DONE) &&
-            slots_[i].seq_no == seqNo && slots_[i].fd == fd &&
-            IsTxPath(slots_[i].path) == isTx) {
-            return &slots_[i];
-        }
-    }
-    return nullptr;
-}
-
-void GlobalTracePool::ClearLookup(uint32_t seqNo, int fd) noexcept
-{
-    if (lookup_table_ == nullptr) {
-        return;
-    }
-    uint32_t idx = MixLookupKey(seqNo, fd) & LOOKUP_MASK;
-    uint64_t packed = lookup_table_[idx].load(std::memory_order_relaxed);
-    if (packed != 0 && static_cast<uint32_t>(packed) == seqNo &&
-        static_cast<int32_t>((packed >> 32) & 0xFFFFFF) == fd) {
-        lookup_table_[idx].store(0, std::memory_order_relaxed);
-    }
+    return static_cast<int16_t>(idx);
 }
 
 void GlobalTracePool::DrainAll(uint64_t now) noexcept
 {
-    if (slots_ == nullptr || lookup_table_ == nullptr) {
+    if (slots_ == nullptr) {
         return;
     }
-    static constexpr uint64_t GRACE_PERIOD_NS = 2000000;
     static thread_local char batch_buf[256 * 1024];
     int batch_pos = 0;
     int batch_count = 0;
 
-    for (uint16_t i = 0; i < MAX_SLOTS; i++) {
-        if (slots_[i].state.load(std::memory_order_acquire) != TraceSlot::STATE_DONE) {
+    uint32_t drain = drain_index_.load(std::memory_order_relaxed);
+    uint32_t write = write_index_.load(std::memory_order_acquire);
+
+    while (drain != write) {
+        uint32_t idx = drain % num_slots_;
+        uint8_t s = slots_[idx].state.load(std::memory_order_acquire);
+
+        if (s == TraceSlot::STATE_IDLE) {
+            drain++;
             continue;
         }
-        if (now < slots_[i].io_end_ts || now - slots_[i].io_end_ts < GRACE_PERIOD_NS) {
-            continue;
-        }
+
+        // STATE_DONE: output and reset.
         if (batch_pos < static_cast<int>(sizeof(batch_buf)) - 2048) {
             int n = SplitTraceDrainThread::FormatSlot(batch_buf + batch_pos,
                                                        sizeof(batch_buf) - batch_pos,
-                                                       slots_[i]);
+                                                       slots_[idx]);
             batch_pos += n;
             batch_count++;
         }
-        ClearLookup(slots_[i].seq_no, slots_[i].fd);
-        slots_[i].Reset();
-        done_count_.fetch_sub(1, std::memory_order_relaxed);
+        slots_[idx].Reset();
+        drain++;
     }
+
+    drain_index_.store(drain, std::memory_order_release);
 
     if (batch_count > 0) {
         UBS_SLOG_INFO(std::string(batch_buf, static_cast<size_t>(batch_pos)));
     }
 }
 
-bool SplitTraceTrySample(Socket *sock, int fd, uint32_t seqNo, uint8_t path)
-{
-    if (sock == nullptr || !GlobalSetting::UBS_SPLIT_TRACE_ENABLED) {
-        return false;
-    }
+// ===== Trace API: POINT × N → END =====
 
-    if (seqNo == 0) {
+static inline bool should_sample(uint64_t trace_id)
+{
+    if (!GlobalSetting::UBS_SPLIT_TRACE_ENABLED || trace_id == 0) {
         return false;
     }
     uint32_t rate = GlobalSetting::UBS_SPLIT_TRACE_SAMPLE_RATE;
     if (rate == 0) {
         rate = 100;
     }
-    if (seqNo % rate != 0) {
-        return false;
-    }
-
-    int16_t slot_idx = GlobalTracePool::Instance().AllocSlot(seqNo, fd, path);
-    return slot_idx >= 0;
+    return (trace_id % rate == 0);
 }
 
-void SplitTraceAdd(Socket *sock, uint8_t path, uint16_t idx,
-                   uint32_t seqNo, uint64_t startTs, uint64_t endTs)
+void SplitTraceRecordPoint(uint8_t path, uint16_t pointIdx, uint64_t ts)
 {
-    if (sock == nullptr || !GlobalSetting::UBS_SPLIT_TRACE_ENABLED) {
+    if (path < PATH_COUNT && pointIdx < MAX_POINT_COUNT) {
+        get_trace_pts()[path * MAX_POINT_COUNT + pointIdx] = ts;
+        get_trace_count()[path * MAX_POINT_COUNT + pointIdx]++;
+    }
+}
+
+void SplitTraceEnd(int fd, uint64_t trace_id, uint8_t path)
+{
+    if (!should_sample(trace_id)) {
         return;
     }
-    TraceSlot *slot = GlobalTracePool::Instance().FindSlot(seqNo, path, sock->raw_socket_);
-    if (slot != nullptr) {
-        slot->RecordPhase(path, idx, startTs, endTs);
-    }
+    GlobalTracePool::Instance().AllocAndFillSlot(trace_id, fd, path);
 }
 
-void SplitTraceEndSample(Socket *sock, uint8_t path, uint32_t seqNo,
-                         uint32_t dataSize, uint32_t offset)
+void SplitTraceReset(uint8_t path)
 {
-    if (sock == nullptr || !GlobalSetting::UBS_SPLIT_TRACE_ENABLED) {
-        return;
-    }
-    TraceSlot *slot = GlobalTracePool::Instance().FindSlot(seqNo, path, sock->raw_socket_);
-    if (slot != nullptr) {
-        slot->io_end_ts = 0;
-        slot->data_size = dataSize;
-        slot->offset = offset;
-        slot->state.store(TraceSlot::STATE_DONE, std::memory_order_release);
-        GlobalTracePool::Instance().done_count_.fetch_add(1, std::memory_order_relaxed);
+    if (path < PATH_COUNT) {
+        uint64_t *pts = get_trace_pts() + path * MAX_POINT_COUNT;
+        uint32_t *cnt = get_trace_count() + path * MAX_POINT_COUNT;
+        for (uint16_t i = 0; i < MAX_POINT_COUNT; i++) {
+            pts[i] = 0;
+            cnt[i] = 0;
+        }
     }
 }
 
-void SplitTraceAddSampled(int fd, uint8_t path, uint16_t idx,
-                          uint32_t seqNo, uint64_t startTs, uint64_t endTs)
-{
-    if (!GlobalSetting::UBS_SPLIT_TRACE_ENABLED) {
-        return;
-    }
-    TraceSlot *slot = GlobalTracePool::Instance().FindSlot(seqNo, path, fd);
-    if (slot != nullptr) {
-        slot->RecordPhase(path, idx, startTs, endTs);
-    }
-}
+// ===== Point names =====
 
-static const char *TX_WV_PHASE_NAMES[TX_WV_PHASE_COUNT] = {
-    "TX_WV_ENTRY", "TX_WV_BUILD_IOV", "TX_WV_ALLOC_BUF", "TX_WV_MEM_COPY",
-    "TX_WV_UMQ_POST", "TX_WV_EXIT", "TX_WV_ASYNC_UMQ_POLL", "TX_WV_ASYNC_PROCESS_CQE",
-    "TX_WV_ASYNC_BUF_FREE", "TX_WV_ASYNC_NOTIFY"
+static const char *TX_ASYNC_POINT_NAMES[TX_ASYNC_POINT_COUNT] = {
+    "TX_ASYNC_UMQ_POLL_BEGIN", "TX_ASYNC_UMQ_POLL",
+    "TX_ASYNC_PROCESS_CQE", "TX_ASYNC_BUF_FREE"
 };
 
-static const char *TX_POST_PHASE_NAMES[TX_POST_PHASE_COUNT] = {
-    "TX_POST_ENTRY", "TX_POST_SENDER_POST", "TX_POST_HANDLE_SMALL", "TX_POST_HANDLE_LARGE",
-    "TX_POST_UMQ_POST", "TX_POST_EXIT", "TX_POST_ASYNC_UMQ_POLL", "TX_POST_ASYNC_PROCESS_CQE",
-    "TX_POST_ASYNC_BUF_FREE", "TX_POST_ASYNC_NOTIFY"
+static const char *BRPC_TX_POINT_NAMES[BRPC_TX_POINT_COUNT] = {
+    "BRPC_TX_SERIALIZE", "BRPC_TX_SOCKET_WRITE",
+    "TX_POST_ENTRY", "TX_POST_ROUTE", "TX_POST_UMQ_POST", "TX_POST_EXIT",
 };
 
-static const char *RX_RV_PHASE_NAMES[RX_RV_PHASE_COUNT] = {
-    "RX_RV_ENTRY", "RX_RV_POLL_RX", "RX_RV_HANDLE_BUF", "RX_RV_DATA_SET",
-    "RX_RV_REARM", "RX_RV_EXIT", "RX_RV_ASYNC_UMQ_POLL", "RX_RV_ASYNC_SIFT",
-    "RX_RV_ASYNC_ENQUEUE", "RX_RV_ASYNC_NOTIFY", "RX_RV_ASYNC_ALLOC_BUF",
-    "RX_RV_ASYNC_POST_RX", "RX_RV_ASYNC_REARM"
+static const char *BRPC_RX_POINT_NAMES[BRPC_RX_POINT_COUNT] = {
+    "RX_EPOLL_RUN_PROCESS_EVENT", "RX_EPOLL_RUN_QUANTUM", "BRPC_RX_EPOLL", "BRPC_RX_MSG_ENTRY",
+    "RX_POLL_ENTRY", "RX_POLL_GET_AND_POP", "RX_POLL_DELIVER_SEG",
+    "BRPC_RX_ADOPT", "BRPC_RX_DISPATCH",
 };
 
-static const char *RX_POLL_PHASE_NAMES[RX_POLL_PHASE_COUNT] = {
-    "RX_POLL_ENTRY", "RX_POLL_GET_AND_POP", "RX_POLL_BIG_CTRL", "RX_POLL_DELIVER_SEG",
-    "RX_POLL_EXIT", "RX_POLL_ASYNC_UMQ_POLL", "RX_POLL_ASYNC_SIFT", "RX_POLL_ASYNC_ENQUEUE",
-    "RX_POLL_ASYNC_NOTIFY", "RX_POLL_ASYNC_ALLOC_BUF", "RX_POLL_ASYNC_POST_RX",
-    "RX_POLL_ASYNC_REARM"
+static const char *BRPC_PROC_POINT_NAMES[BRPC_PROC_POINT_COUNT] = {
+    "BRPC_PROC_SND_REQ", "BRPC_PROC_RCV_REQ", "BRPC_PROC_SND_RESP", "BRPC_PROC_RCV_RESP"
 };
 
-const char *SplitTraceDrainThread::PhaseName(uint8_t path, uint16_t idx) noexcept
+static const char *PATH_NAMES[PATH_COUNT] = {
+    "PATH_UB_TX_ASYNC", "PATH_UB_TX", "PATH_UB_RX", "PATH_BRPC_PROC"
+};
+
+const char *SplitTraceDrainThread::PointName(uint8_t path, uint16_t idx) noexcept
 {
     switch (path) {
-        case PATH_TX_WRITEV: return (idx < TX_WV_PHASE_COUNT) ? TX_WV_PHASE_NAMES[idx] : "UNKNOWN";
-        case PATH_TX_POST:   return (idx < TX_POST_PHASE_COUNT) ? TX_POST_PHASE_NAMES[idx] : "UNKNOWN";
-        case PATH_RX_READV:  return (idx < RX_RV_PHASE_COUNT) ? RX_RV_PHASE_NAMES[idx] : "UNKNOWN";
-        case PATH_RX_POLL:   return (idx < RX_POLL_PHASE_COUNT) ? RX_POLL_PHASE_NAMES[idx] : "UNKNOWN";
+        case PATH_UB_TX_ASYNC: return (idx < TX_ASYNC_POINT_COUNT) ? TX_ASYNC_POINT_NAMES[idx] : "UNKNOWN";
+        case PATH_UB_TX:       return (idx < BRPC_TX_POINT_COUNT) ? BRPC_TX_POINT_NAMES[idx] : "UNKNOWN";
+        case PATH_UB_RX:       return (idx < BRPC_RX_POINT_COUNT) ? BRPC_RX_POINT_NAMES[idx] : "UNKNOWN";
+        case PATH_BRPC_PROC:  return (idx < BRPC_PROC_POINT_COUNT) ? BRPC_PROC_POINT_NAMES[idx] : "UNKNOWN";
         default: return "UNKNOWN";
     }
 }
 
-static const char *PATH_NAMES[4] = {"TX_WRITEV", "TX_POST", "RX_READV", "RX_POLL"};
+// ===== Drain thread =====
 
 SplitTraceDrainThread &SplitTraceDrainThread::Instance()
 {
@@ -375,49 +379,112 @@ void SplitTraceDrainThread::EnsureSplitTraceDir() noexcept
     mkdir("/tmp/ubsocket/split_trace", 0755);
 }
 
+/* Convert CLOCK_MONOTONIC nanosecond timestamp to "HH:MM:SS.uuuuuu" string.
+ * Computes the offset between CLOCK_REALTIME and CLOCK_MONOTONIC once
+ * and caches it, since the offset is constant for the lifetime of the process. */
+static void monotonic_ns_to_timestr(uint64_t ns, char *out, size_t outlen)
+{
+    static std::atomic<uint64_t> s_offset_ns{0};
+    static std::atomic<bool> s_offset_ready{false};
+
+    if (!s_offset_ready.load(std::memory_order_acquire)) {
+        struct timespec mono, real;
+        clock_gettime(CLOCK_MONOTONIC, &mono);
+        clock_gettime(CLOCK_REALTIME, &real);
+        uint64_t mono_ns = (uint64_t)mono.tv_sec * 1000000000ULL + mono.tv_nsec;
+        uint64_t real_ns = (uint64_t)real.tv_sec * 1000000000ULL + real.tv_nsec;
+        s_offset_ns.store(real_ns - mono_ns, std::memory_order_relaxed);
+        s_offset_ready.store(true, std::memory_order_release);
+    }
+
+    uint64_t real_ns = ns + s_offset_ns.load(std::memory_order_acquire);
+    time_t sec = real_ns / 1000000000ULL;
+    uint32_t us = (real_ns % 1000000000ULL) / 1000;
+
+    struct tm tm_val;
+    localtime_r(&sec, &tm_val);
+    snprintf(out, outlen, "%02d:%02d:%02d.%06u",
+             tm_val.tm_hour, tm_val.tm_min, tm_val.tm_sec, us);
+}
+
 int SplitTraceDrainThread::FormatSlot(char *buf, int bufsize, const TraceSlot &slot) noexcept
 {
-    const char *path_name = (slot.path < 4) ? PATH_NAMES[slot.path] : "UNKNOWN";
-    uint64_t dur = slot.io_end_ts > slot.io_start_ts ? slot.io_end_ts - slot.io_start_ts : 0;
-    int pos = snprintf(buf, bufsize, "===%s fd=%d seq=%u s=%lu e=%lu d=%lu\n",
-                       path_name, slot.fd, slot.seq_no,
-                       static_cast<unsigned long>(slot.io_start_ts),
-                       static_cast<unsigned long>(slot.io_end_ts),
-                       static_cast<unsigned long>(dur));
-    uint16_t max_phases = 0;
+    const char *path_name = (slot.path < PATH_COUNT) ? PATH_NAMES[slot.path] : "UNKNOWN";
+
+    // Get local and remote addresses from Socket
+    char local_ip[INET6_ADDRSTRLEN] = {};
+    char remote_ip[INET6_ADDRSTRLEN] = {};
+    int local_port = 0;
+    int remote_port = 0;
+
+    if (slot.fd >= 0) {
+        // Local address via getsockname
+        struct sockaddr_storage local_addr;
+        socklen_t local_len = sizeof(local_addr);
+        if (getsockname(slot.fd, (struct sockaddr *)&local_addr, &local_len) == 0) {
+            if (local_addr.ss_family == AF_INET) {
+                inet_ntop(AF_INET, &((struct sockaddr_in *)&local_addr)->sin_addr, local_ip, sizeof(local_ip));
+                local_port = ntohs(((struct sockaddr_in *)&local_addr)->sin_port);
+            } else if (local_addr.ss_family == AF_INET6) {
+                inet_ntop(AF_INET6, &((struct sockaddr_in6 *)&local_addr)->sin6_addr, local_ip, sizeof(local_ip));
+                local_port = ntohs(((struct sockaddr_in6 *)&local_addr)->sin6_port);
+            }
+        }
+        // Remote address via getpeername
+        struct sockaddr_storage remote_addr;
+        socklen_t remote_len = sizeof(remote_addr);
+        if (getpeername(slot.fd, (struct sockaddr *)&remote_addr, &remote_len) == 0) {
+            if (remote_addr.ss_family == AF_INET) {
+                inet_ntop(AF_INET, &((struct sockaddr_in *)&remote_addr)->sin_addr, remote_ip, sizeof(remote_ip));
+                remote_port = ntohs(((struct sockaddr_in *)&remote_addr)->sin_port);
+            } else if (remote_addr.ss_family == AF_INET6) {
+                inet_ntop(AF_INET6, &((struct sockaddr_in6 *)&remote_addr)->sin6_addr, remote_ip, sizeof(remote_ip));
+                remote_port = ntohs(((struct sockaddr_in6 *)&remote_addr)->sin6_port);
+            }
+        }
+    }
+
+    int pos = snprintf(buf, bufsize, "===%s fd=%d trace_id=0x%lx local=%s:%d remote=%s:%d\n",
+                       path_name, slot.fd,
+                       static_cast<unsigned long>(slot.trace_id),
+                       local_ip, local_port,
+                       remote_ip, remote_port);
+    uint16_t max_points = 0;
     switch (slot.path) {
-        case PATH_TX_WRITEV: max_phases = TX_WV_PHASE_COUNT; break;
-        case PATH_TX_POST:   max_phases = TX_POST_PHASE_COUNT; break;
-        case PATH_RX_READV:  max_phases = RX_RV_PHASE_COUNT; break;
-        case PATH_RX_POLL:   max_phases = RX_POLL_PHASE_COUNT; break;
+        case PATH_UB_TX_ASYNC: max_points = TX_ASYNC_POINT_COUNT; break;
+        case PATH_UB_TX:       max_points = BRPC_TX_POINT_COUNT;       break;
+        case PATH_UB_RX:       max_points = BRPC_RX_POINT_COUNT;       break;
+        case PATH_BRPC_PROC:  max_points = BRPC_PROC_POINT_COUNT;  break;
         default: break;
     }
-    for (uint16_t i = 0; i < max_phases && pos < bufsize - 128; i++) {
+    for (uint16_t i = 0; i < max_points && pos < bufsize - 128; i++) {
         bool has = false;
         switch (slot.path) {
-            case PATH_TX_WRITEV: has = slot.phases.tx_writev.HasPhase(i); break;
-            case PATH_TX_POST:   has = slot.phases.tx_post.HasPhase(i); break;
-            case PATH_RX_READV:  has = slot.phases.rx_readv.HasPhase(i); break;
-            case PATH_RX_POLL:   has = slot.phases.rx_poll.HasPhase(i); break;
+            case PATH_UB_TX_ASYNC: has = slot.points.tx_post_async.HasPoint(i); break;
+            case PATH_UB_TX:       has = slot.points.brpc_tx.HasPoint(i);       break;
+            case PATH_UB_RX:       has = slot.points.brpc_rx.HasPoint(i);       break;
+            case PATH_BRPC_PROC:  has = slot.points.brpc_proc.HasPoint(i);  break;
             default: break;
         }
         if (!has) {
             continue;
         }
-        uint64_t s = 0, e = 0;
+        uint64_t t = 0;
+        uint32_t cnt = 0;
         switch (slot.path) {
-            case PATH_TX_WRITEV: s = slot.phases.tx_writev.phase_start[i]; e = slot.phases.tx_writev.phase_end[i]; break;
-            case PATH_TX_POST:   s = slot.phases.tx_post.phase_start[i];   e = slot.phases.tx_post.phase_end[i]; break;
-            case PATH_RX_READV:  s = slot.phases.rx_readv.phase_start[i];  e = slot.phases.rx_readv.phase_end[i]; break;
-            case PATH_RX_POLL:   s = slot.phases.rx_poll.phase_start[i];   e = slot.phases.rx_poll.phase_end[i]; break;
+            case PATH_UB_TX_ASYNC: t = slot.points.tx_post_async.ts[i]; cnt = slot.points.tx_post_async.count[i]; break;
+            case PATH_UB_TX:       t = slot.points.brpc_tx.ts[i];       cnt = slot.points.brpc_tx.count[i];       break;
+            case PATH_UB_RX:       t = slot.points.brpc_rx.ts[i];       cnt = slot.points.brpc_rx.count[i];       break;
+            case PATH_BRPC_PROC:  t = slot.points.brpc_proc.ts[i];  cnt = slot.points.brpc_proc.count[i];  break;
             default: break;
         }
-        uint64_t d = e > s ? e - s : 0;
-        pos += snprintf(buf + pos, bufsize - pos, "%s,s=%lu,e=%lu,d=%lu\n",
-                        PhaseName(slot.path, i),
-                        static_cast<unsigned long>(s),
-                        static_cast<unsigned long>(e),
-                        static_cast<unsigned long>(d));
+        char timestr[24];
+        monotonic_ns_to_timestr(t, timestr, sizeof(timestr));
+        pos += snprintf(buf + pos, bufsize - pos, "%s,ts=%lu,count=%u,time=%s\n",
+                        PointName(slot.path, i),
+                        static_cast<unsigned long>(t),
+                        cnt,
+                        timestr);
     }
     return pos;
 }

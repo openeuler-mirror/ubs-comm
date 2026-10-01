@@ -382,6 +382,7 @@ void EpollRunner<T>::RunInThread() noexcept
     UBS_VLOG_DEBUG("async_epoll epoll_wait_async_daemon thread exit.\n");
 }
 
+namespace umq { extern uint64_t ubsocket_epoll_event_start; }
 template <EpollRunnerType T>
 bool EpollRunner<T>::DrainReadyEvents(int timeout, bool *hasEvents) noexcept
 {
@@ -397,6 +398,10 @@ bool EpollRunner<T>::DrainReadyEvents(int timeout, bool *hasEvents) noexcept
         }
         UBS_VLOG_ERR("async_epoll epoll_wait() failed: %d : %s\n", errno, strerror(errno));
         return true;
+    }
+
+    if (GlobalSetting::UBS_TMP_LOG_ENABLED) {
+        ock::ubs::umq::ubsocket_epoll_event_start = ubsocket_get_timeNs();
     }
 
     for (auto i = 0; i < count; i++) {

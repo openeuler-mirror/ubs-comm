@@ -52,6 +52,7 @@
 #include "include/ubsocket_data.h"
 #include "iobuf/ubsocket_iobuf.h"
 #include "profiling/ubsocket_prof.h"
+#include "profiling/trace/ubsocket_trace.h"
 #include "profiling/statistics/statistics_statsmgr.h"
 #include "profiling/trace/ubs_pkt_trace.h"
 #include "umq_errno.h"
@@ -62,6 +63,8 @@ namespace ubs {
 
 using ock::ubs::umq::UmqSetting;
 using ock::ubs::umq::UmqSocket;
+
+namespace umq { extern uint64_t ubsocket_native_umq_post_read_loop; }
 
 /* Forward: the state references the READ transaction context and vice-versa. */
 struct UbsBigIoCtx;
@@ -1791,6 +1794,9 @@ void DoReadOffer(const SocketPtr &sock, uint64_t umqh, umq_buf_t *qbuf)
                 } else {
                     umq_io_option_t opt = TxOption();
                     PROF_START(UBS_NATIVE_UMQ_POST_READ);
+                    if (GlobalSetting::UBS_TMP_LOG_ENABLED) {
+                        ock::ubs::umq::ubsocket_native_umq_post_read_loop++;
+                    }
                     ret = UmqApi::umq_post(umqh, head, &opt, &bad);
                     savedErrno = errno; /* save immediately: ENOSR branch / PROF_END may clobber errno (AGENTS.md) */
                     if (ret == -UMQ_ERR_ENOSR) {
@@ -2585,6 +2591,8 @@ bool UbsBigdata::TrySenderPost(int fd, const ubs_data_list_t *data_list, ssize_t
                      ctx.offer_builder.nsegs);
     }
 
+    STRACE_POINT(PATH_UB_TX, TX_POST_ROUTE);
+
     if (ctx.had_error || ctx.batch.empty()) {
         if (!ctx.had_error && ctx.batch.empty()) {
             UBS_VLOG_ERR("TrySenderPost batch empty (no error), fd: %d, nsegs: %u, small_max: %u\n", fd,
@@ -2682,6 +2690,7 @@ bool UbsBigdata::TrySenderPost(int fd, const ubs_data_list_t *data_list, ssize_t
             HandleEnosrDisconnect(umq_sock, fd);
         }
     }
+    STRACE_POINT(PATH_UB_TX, TX_POST_UMQ_POST);
 
     /* On EAGAIN/ENOBUFS/ENOMEM, return directly to the caller without
      * retrying. Re-posting from `head` after PollTx is unsafe: TX CQE

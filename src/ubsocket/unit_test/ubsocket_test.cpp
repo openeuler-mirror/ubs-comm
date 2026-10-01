@@ -355,19 +355,6 @@ TEST(UbsocketTest, InitRejectsExternalSemaphoreRegistrationFailure)
     GlobalMockObject::verify();
 }
 
-TEST(UbsocketTest, InitRejectsExternalRpcIdRegistrationFailure)
-{
-    u_init_options_t options{};
-    u_external_rpc_id_ops_t rpcIdOps{};
-    options.rpc_id_ops = &rpcIdOps;
-    MOCKER(&GlobalSetting::VerifySetting).stubs().will(returnValue(static_cast<ock::ubs::Result>(UBS_OK)));
-    MOCKER(&DlApi::Load).stubs().will(returnValue(static_cast<ock::ubs::Result>(UBS_OK)));
-    MOCKER(&TraceRegistry::RegisterRpcIdOps).stubs().will(returnValue(static_cast<ock::ubs::Result>(UBS_ERROR)));
-    errno = 0;
-    EXPECT_EQ(UBS_ERROR, ubsocket_init(&options));
-    EXPECT_EQ(EBADF, errno);
-    GlobalMockObject::verify();
-}
 
 TEST(UbsocketTest, InitCompletesWithBackendIsolated)
 {

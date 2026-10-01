@@ -51,6 +51,16 @@ int ubsocket_init(u_init_options_t *options);
  */
 void ubsocket_uninit();
 
+
+/**
+ * @brief Get SplitTrace RX timestamps from the UmqSocket associated with fd.
+ * @param fd [in] raw socket fd
+ * @param process_ts [out] timestamp at ProcessOneEvent entry (epoll_wait return)
+ * @param notify_ts [out] timestamp before eventfd_write or direct dispatch
+ * @return 0 on success, -1 if fd not found or timestamps not set
+ */
+int ubs_pop_rx_timestamps(int fd, uint64_t *process_ts, uint64_t *notify_ts);
+
 /**
  * @brief Get version of ubsocet library
  * @return version string, formated x.x.x

@@ -65,6 +65,15 @@ typedef struct {
     void *(*get_rpc_call_timestamp)();
 } u_external_rpc_id_ops_t;
 
+/* External TLS operations for SplitTrace. When registered (e.g. by brpc),
+ * trace point storage and rpc_id use bthread-local instead of thread_local,
+ * surviving bthread M:N migration across pthreads. NULL ops = thread_local
+ * fallback. */
+typedef struct {
+    uint64_t *(*get_trace_pts)();       /* return PATH_COUNT*MAX_POINT_COUNT array */
+    uint32_t *(*get_trace_count)();     /* return PATH_COUNT*MAX_POINT_COUNT array */
+} u_external_tls_ops_t;
+
 typedef void (*u_poller_event_cb_t)(void *arg);
 
 /*
@@ -136,6 +145,7 @@ typedef struct {
     u_external_rw_lock_ops_t *rw_lock_ops; /* external lock operations, for example brpc's butex */
     u_external_semaphore_ops_t *sem_ops;   /* external lock operations, for example brpc's sem */
     u_external_rpc_id_ops_t *rpc_id_ops;
+    u_external_tls_ops_t *tls_ops;          /* external TLS ops for SplitTrace (bthread-local) */
     u_external_poller_ops_t *poller_ops; /* external poller operations, for example brpc's EventDispatcher */
     u_external_acceptor_ops_t *acceptor_ops; /* external acceptor operations, independent of poller_ops */
 } u_init_options_t;
