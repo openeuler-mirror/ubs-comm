@@ -50,7 +50,7 @@ int Connector::Connect(const SocketPtr &sock, const struct sockaddr *address, so
     }
     if (ret != UBS_OK) {
         if (IsDegradable(ret) && GlobalSetting::UBS_ENABLE_DEGRADE) {
-            UBS_VLOG_INFO("Version mismatch, fallback to TCP, fd: %d\n", raw_fd_);
+            UBS_VLOG_DEBUG("Version mismatch, fallback to TCP, fd: %d\n", raw_fd_);
             ret = UBS_OK;
         } else {
             UBS_VLOG_ERR("Failed to establish UB connection, fd: %d\n", raw_fd_);

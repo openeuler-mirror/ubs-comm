@@ -48,7 +48,7 @@ ssize_t DataTx::WriteV(const SocketPtr &sock, const struct iovec *iov, int iovcn
 
     if (!tx_ops_->Writable(sock)) {
         if (RefConvert<Socket, SocketBase>(sock)->FatalIfWriteBlocked()) {
-            UBS_VLOG_WARN("RNR backpressure fatal timeout, fd: %d, disconnecting\n", sock->raw_socket_);
+            UBS_VLOG_DEBUG("RNR backpressure fatal timeout, fd: %d, disconnecting\n", sock->raw_socket_);
             LibcApi::shutdown(sock->raw_socket_, SHUT_RD);
             sock->State(SOCK_STAT_CLOSE);
             errno = EPIPE;

@@ -3254,7 +3254,7 @@ static void SweepExpiredCtxs(UbsBigdataSocketState *state)
      * FinalizeIo, 而后者要取 state->mutex(非递归) → 锁内调用会自死锁。 */
     for (UbsBigIoCtx *ctx : to_seal) {
         /* [BIGD1] 一锤定音: 部分提交(next_post>0)的 pending ctx 命中"超时封口"路径(而非直接释放) */
-        UBS_VLOG_INFO("[BIGD1] seal partial pending ctx (timeout): ctx=%p fd=%d seq=%llu next_post=%u nsegs=%zu\n",
+        UBS_VLOG_DEBUG("[BIGD1] seal partial pending ctx (timeout): ctx=%p fd=%d seq=%llu next_post=%u nsegs=%zu\n",
                       static_cast<void *>(ctx), ctx->fd, static_cast<unsigned long long>(ctx->seq), ctx->next_post,
                       ctx->wr_slots.size());
         FinishPosting(ctx, true);
@@ -3395,7 +3395,7 @@ void UbsBigdata::CleanupSocketState(UmqSocket *sock)
     /* 锁外封口: FinishPosting 可能同步进 FinalizeIo, 而它要取 state->mutex(非递归)。 */
     for (auto *ctx : to_seal) {
         /* [BIGD1] 一锤定音: 部分提交(next_post>0)的 pending ctx 命中"清理封口"路径(而非直接释放) */
-        UBS_VLOG_INFO("[BIGD1] seal partial pending ctx (cleanup): ctx=%p fd=%d seq=%llu next_post=%u nsegs=%zu\n",
+        UBS_VLOG_DEBUG("[BIGD1] seal partial pending ctx (cleanup): ctx=%p fd=%d seq=%llu next_post=%u nsegs=%zu\n",
                       static_cast<void *>(ctx), ctx->fd, static_cast<unsigned long long>(ctx->seq), ctx->next_post,
                       ctx->wr_slots.size());
         FinishPosting(ctx, true);
@@ -3438,7 +3438,7 @@ UbsBigdata::GenCheckStats UbsBigdata::GetGenCheckStats()
 static void DumpGenCheckStatsAtExit()
 {
     UbsBigdata::GenCheckStats s = UbsBigdata::GetGenCheckStats();
-    UBS_VLOG_INFO("[GenCheckStats] pin_timeout=%llu, gen_mismatch=%llu, gen_fallback=%llu, "
+    UBS_VLOG_DEBUG("[GenCheckStats] pin_timeout=%llu, gen_mismatch=%llu, gen_fallback=%llu, "
                   "rx_ctx_timeout=%llu, offer_total=%llu, pin_alive_max_ms=%llu, "
                   "buf_alloc_timeout=%llu, buf_alloc_penalty_hit=%llu\n",
                   static_cast<unsigned long long>(s.pin_timeout),

@@ -231,7 +231,7 @@ Result UmqAcceptorOps::CreateSocketResources(SocketPtr socketPtr)
             }
             case UBHandshakeState::kDEGRADE: {
                 // 不调用 OverrideFdObj，当此连接上有请求时直接使用裸 socket API.
-                UBS_VLOG_INFO("ubsocket is degraded to TCP.\n");
+                UBS_VLOG_DEBUG("ubsocket is degraded to TCP.\n");
                 return UBS_UB_ACCEPT | UBS_DEGRADABLE_MASK;
             }
             case UBHandshakeState::kFAILED: {
@@ -403,7 +403,7 @@ Result UmqAcceptorOps::BindPeerAndFinalize(SocketPtr socketPtr, umq_used_ports_t
     if (GlobalSetting::UBS_SPLIT_TRACE_ENABLED) {
         umq_info_t umq_info{};
         auto ret = umq_info_get(umqSocket->UmqHandle(), &umq_info);
-        UBS_VLOG_INFO("UB connection has been successfully established new fd: %d, umq id: %u \n", fd,
+        UBS_VLOG_DEBUG("UB connection has been successfully established new fd: %d, umq id: %u \n", fd,
                        umq_info.ub.umq_id);
     }
     return UBS_OK;

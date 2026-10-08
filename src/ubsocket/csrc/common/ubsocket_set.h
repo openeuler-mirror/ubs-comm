@@ -80,7 +80,7 @@ public:
             capacity_ = 0;
             return -1;
         }
-        UBS_VLOG_INFO("ArraySet Init capacity: %u (rlim_cur: %llu, hard_limit: %u)\n", capacity_,
+        UBS_VLOG_DEBUG("ArraySet Init capacity: %u (rlim_cur: %llu, hard_limit: %u)\n", capacity_,
                        static_cast<unsigned long long>(rl.rlim_cur), static_cast<uint32_t>(FD_CAPACITY_HARD_LIMIT));
         return 0;
     }

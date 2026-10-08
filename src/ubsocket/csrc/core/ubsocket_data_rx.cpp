@@ -146,7 +146,7 @@ ssize_t DataRxOps::RxDataSet(void *buf, uint32_t size)
         int n = LibcApi::recv(OwnerFd(), b, sizeof(b), MSG_PEEK | MSG_DONTWAIT);
         if (n == 0) {
             RX_DATASET_ERR_ADD(this, rxstat::RX_PEER_CLOSED);
-            UBS_VLOG_INFO("The TCP connection has been closed by peer.\n");
+            UBS_VLOG_DEBUG("The TCP connection has been closed by peer.\n");
             return 0;
         }
 

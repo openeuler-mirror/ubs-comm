@@ -401,7 +401,7 @@ bool UmqShareJfrEpollRunnerOps::RxPollQuantum(uint64_t main_umq, int *total_poll
                 int savedErrno = errno;
                 errno = UmqErrnoConverter::Convert(UmqOperation::READV, umq_ret, savedErrno);
                 if (umq_ret == -UMQ_ERR_EAGAIN) {
-                    UBS_VLOG_WARN("[UMQ_API] share jfr RX refill temporarily unavailable, main umq: %llu, "
+                    UBS_VLOG_DEBUG("[UMQ_API] share jfr RX refill temporarily unavailable, main umq: %llu, "
                                   "mapped errno: %d(%s), original errno: %d\n",
                                   static_cast<unsigned long long>(main_umq), errno,
                                   UmqErrnoConverter::GetErrorDescription(UmqOperation::READV, umq_ret), savedErrno);

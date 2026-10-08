@@ -472,7 +472,7 @@ void UmqSocket::UnbindAndFlushRemoteUmq(Socket *sock, uint32_t flush_timeout_ms)
     DataTxOps *tx_ops = GetTxOps();
     DataRxOps *rx_ops = GetRxOps();
     if (UNLIKELY(tx_ops == nullptr || rx_ops == nullptr)) {
-        UBS_VLOG_WARN("data-plane entry not owned by socket during teardown, fd: %d, tx: %p, rx: %p; "
+        UBS_VLOG_ERR("data-plane entry not owned by socket during teardown, fd: %d, tx: %p, rx: %p; "
                      "unbinding without ops cleanup\n",
                      raw_socket_, static_cast<void *>(tx_ops), static_cast<void *>(rx_ops));
     }
@@ -746,7 +746,7 @@ void UmqSocket::OnRnrRecover() noexcept
     const uint64_t sample_cnt = cold->rnr_latency_cnt.fetch_add(1, std::memory_order_relaxed) + 1;
     if (sample_cnt >= UMQ_RNR_LATENCY_PRINT_CNT) {
         const uint64_t sum_us = cold->rnr_latency_sum_us.load(std::memory_order_relaxed);
-        UBS_VLOG_WARN("RNR latency stats, socket fd: %d, enter: %llu, recover: %llu, timeout: %llu, "
+        UBS_VLOG_DEBUG("RNR latency stats, socket fd: %d, enter: %llu, recover: %llu, timeout: %llu, "
                       "samples: %llu, avg_us: %llu, min_us: %llu, max_us: %llu\n",
                       raw_socket_, static_cast<unsigned long long>(cold->rnr_enter_cnt.load(std::memory_order_relaxed)),
                       static_cast<unsigned long long>(cold->rnr_recover_cnt.load(std::memory_order_relaxed)),

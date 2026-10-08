@@ -62,7 +62,7 @@ Result UmqTransportPool::WarmUp(uint64_t main_umqh)
         Clean();
         return ret;
     }
-    UBS_VLOG_INFO("Umq transport pool finished to warm up, size: %zu.\n", PoolSize(main_umqh));
+    UBS_VLOG_DEBUG("Umq transport pool finished to warm up, size: %zu.\n", PoolSize(main_umqh));
 
     if (unifiedEnabled || separated) {
         /* K5: Both unified and separated modes need RegisterOrphanSweep —

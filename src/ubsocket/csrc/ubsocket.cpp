@@ -225,7 +225,7 @@ UBS_API int ubsocket_init(u_init_options_t *options)
     if (GlobalSetting::UBS_SPLIT_TRACE_ENABLED) {
         if (GlobalTracePool::Instance().LazyInit()) {
             SplitTraceDrainThread::Instance().Start();
-            UBS_VLOG_INFO("SplitTrace initialized at ubsocket_init (LazyInit ok, drain thread started)\n");
+            UBS_VLOG_DEBUG("SplitTrace initialized at ubsocket_init (LazyInit ok, drain thread started)\n");
         } else {
             UBS_VLOG_ERR("SplitTrace LazyInit failed at ubsocket_init (memory allocation error)\n");
         }

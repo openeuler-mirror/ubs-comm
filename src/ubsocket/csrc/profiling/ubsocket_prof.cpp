@@ -58,7 +58,7 @@ int ubsocket_prof_init(ubsocket_prof_option_t *option)
         auto res = TracerExt::Instance().InitExt(optionsExt);
         if (res == UBS_OK) {
             ubsocket_prof_enabled = 1;
-            UBS_VLOG_INFO("Ubsocket profiling init success (ext mode).");
+            UBS_VLOG_DEBUG("Ubsocket profiling init success (ext mode).");
         }
         return res;
     } else {
@@ -71,7 +71,7 @@ int ubsocket_prof_init(ubsocket_prof_option_t *option)
         auto res = Tracer::Instance().Init(options);
         if (res == UBS_OK) {
             ubsocket_prof_enabled = 1;
-            UBS_VLOG_INFO("Ubsocket profiling init success (fast mode).");
+            UBS_VLOG_DEBUG("Ubsocket profiling init success (fast mode).");
         }
         return res;
     }

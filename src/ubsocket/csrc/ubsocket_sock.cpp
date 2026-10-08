@@ -152,7 +152,7 @@ UBS_API int UB_API_WRAP(accept4)(int fd, struct sockaddr *address, socklen_t *ad
 
 UBS_API int UB_API_WRAP(bind)(int fd, const struct sockaddr *addr, socklen_t addrlen)
 {
-    UBS_VLOG_INFO("Binding to IP: %s, Port: %d\n", SocketConnHelper::ExtractIpFromSockAddr(addr).c_str(),
+    UBS_VLOG_DEBUG("Binding to IP: %s, Port: %d\n", SocketConnHelper::ExtractIpFromSockAddr(addr).c_str(),
                   SocketConnHelper::ExtractPortFromSockAddr(addr));
     if (GlobalSetting::UBS_NATIVE_TCP_MODE) {
         return LibcApi::bind(fd, addr, addrlen);
@@ -174,7 +174,7 @@ UBS_API int UB_API_WRAP(listen)(int fd, int backlog)
     sock->create_type_ = SOCK_CREATE_TYPE_LISTEN;
     UBHandshakeMode ubHandshakeMode = GlobalSetting::UBS_HAND_SHAKE_MODE;
     if (ubHandshakeMode == UBHandshakeMode::UB_SOCK_OPT) {
-        UBS_VLOG_INFO("Enable ub handshake option\n");
+        UBS_VLOG_DEBUG("Enable ub handshake option\n");
         int opt = 1;
         if (LibcApi::setsockopt(fd, IPPROTO_TCP, TCP_UB_SOCKET_HANDSHAKE, &opt, sizeof(opt)) == 0) {
             return LibcApi::listen(fd, backlog);
@@ -184,7 +184,7 @@ UBS_API int UB_API_WRAP(listen)(int fd, int backlog)
         ubHandshakeMode = UBHandshakeMode::TFO;
     }
     if (ubHandshakeMode == UBHandshakeMode::TFO) {
-        UBS_VLOG_INFO("Enable Server TFO, with QLen %d\n", backlog);
+        UBS_VLOG_DEBUG("Enable Server TFO, with QLen %d\n", backlog);
         // enable tfo
         if (LibcApi::setsockopt(fd, SOL_TCP, TCP_FASTOPEN, &backlog, sizeof(backlog)) < 0) {
             UBS_VLOG_WARN("Unable to enable server TFO.\n");
