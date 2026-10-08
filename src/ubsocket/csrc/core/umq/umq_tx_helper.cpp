@@ -183,7 +183,7 @@ int UmqTxHelper::PollUmqTxInternal(PollArgs &poll_args, ICallback &error_cb)
         if (rnr_notify_fds.count(fd) == 0 && umq_sk->IsRnrBlocked()) {
             umq_sk->SetRnrBlocked(false);
             umq_sk->OnRnrRecover();
-            UBS_VLOG_WARN("RNR backpressure released, socket fd: %d\n", fd);
+            UBS_VLOG_DEBUG("RNR backpressure released, socket fd: %d\n", fd);
         }
 
         // socket 会因为 ENOBUFS 而 EAGAIN、阻塞，这种情况下会被唤醒；但也有可能 socket 只是发送了一些数据未遇

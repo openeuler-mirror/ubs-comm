@@ -343,7 +343,7 @@ ALWAYS_INLINE int SocketBase::NotifyReadable(bool epollout)
 {
     auto *ep = static_cast<AsyncEventPoll *>(added_epoll_fd_.load(std::memory_order_acquire));
     if (ep == nullptr) {
-        UBS_VLOG_WARN("NotifyReadable: socket not registered to any epoll, notification dropped\n");
+        UBS_VLOG_ERR("NotifyReadable: socket not registered to any epoll, notification dropped\n");
         return -1;
     }
 
@@ -395,7 +395,7 @@ ALWAYS_INLINE int SocketBase::DoNotifyWritable()
 {
     auto *ep = static_cast<AsyncEventPoll *>(added_epoll_fd_.load(std::memory_order_acquire));
     if (ep == nullptr) {
-        UBS_VLOG_WARN("DoNotifyWritable: socket not registered to any epoll, notification dropped\n");
+        UBS_VLOG_ERR("DoNotifyWritable: socket not registered to any epoll, notification dropped\n");
         return -1;
     }
 

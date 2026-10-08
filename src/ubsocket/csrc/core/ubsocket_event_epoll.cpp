@@ -484,7 +484,7 @@ AsyncEventPoll::AsyncEventPoll(int epoll_fd) noexcept
 
 AsyncEventPoll::~AsyncEventPoll() noexcept
 {
-    UBS_VLOG_INFO("async_epoll destructure invoked for fd: %d\n", epoll_fd_);
+    UBS_VLOG_DEBUG("async_epoll destructure invoked for fd: %d\n", epoll_fd_);
     ReleaseRemovedEventsData();
     {
         Locker sLock(mutex_);

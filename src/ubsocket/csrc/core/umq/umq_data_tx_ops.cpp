@@ -113,7 +113,7 @@ int DataTxOps::PostSend(const SocketPtr &sock, uintptr_t buf, uint32_t batch, co
         }
 
         if (moved_total_len == 0) {
-            UBS_VLOG_ERR("PostSend: moved_total_len=0, skip empty WR, fd: %d, batch: %u, i: %u\n", OwnerFd(), batch, i);
+            UBS_VLOG_DEBUG("PostSend: moved_total_len=0, skip empty WR, fd: %d, batch: %u, i: %u\n", OwnerFd(), batch, i);
             next_buf = cur_wr_first->qbuf_next;
             continue;
         }

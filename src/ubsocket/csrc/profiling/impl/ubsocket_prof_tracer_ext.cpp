@@ -46,7 +46,7 @@ Result TracerExt::InitExt(const TracerOptionsExt &options) noexcept
 
     options_ = options;
     inited_ = true;
-    UBS_VLOG_INFO("Ubsocket tracer ext init success.");
+    UBS_VLOG_DEBUG("Ubsocket tracer ext init success.");
     return UBS_OK;
 }
 
@@ -79,7 +79,7 @@ void TracerExt::UnInitExt() noexcept
         trace_combiner_ = nullptr;
         options_ = TracerOptionsExt{};
     }
-    UBS_VLOG_INFO("Ubsocket tracer ext uninit success.");
+    UBS_VLOG_DEBUG("Ubsocket tracer ext uninit success.");
 }
 
 Result TracerExt::CreateAgentExt(int cpuId) noexcept

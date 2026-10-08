@@ -51,7 +51,7 @@ Result Tracer::Init(const TracerOptions &options) noexcept
 
     options_ = options;
     inited_ = true;
-    UBS_VLOG_INFO("Ubsocket tracer init success.");
+    UBS_VLOG_DEBUG("Ubsocket tracer init success.");
     return UBS_OK;
 }
 
@@ -78,7 +78,7 @@ void Tracer::UnInit() noexcept
         std::lock_guard<std::mutex> guard(mutex_);
         inited_ = false;
     }
-    UBS_VLOG_INFO("Ubsocket tracer uninit success.");
+    UBS_VLOG_DEBUG("Ubsocket tracer uninit success.");
 }
 
 Result Tracer::CreateTraceGroup() noexcept

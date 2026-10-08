@@ -87,7 +87,7 @@ ssize_t ubs_post(int fd, const ubs_data_list_t *data_list)
     }
     if (umq_sock->IsRnrBlocked()) {
         if (umq_sock->TryRnrBlockFatal()) {
-            UBS_VLOG_WARN("RNR backpressure fatal timeout, fd: %d, disconnecting\n", fd);
+            UBS_VLOG_DEBUG("RNR backpressure fatal timeout, fd: %d, disconnecting\n", fd);
             LibcApi::shutdown(fd, SHUT_RD);
             holder->State(SOCK_STAT_CLOSE);
             errno = EPIPE;
@@ -99,7 +99,7 @@ ssize_t ubs_post(int fd, const ubs_data_list_t *data_list)
     }
     if (data_list->nsegs == 0) {
         /* Empty batch: no SN, no UMQ call (design §2.3). */
-        UBS_VLOG_WARN("ubs_post data_list empty, fd: %d, nsegs: %u\n", fd, data_list->nsegs);
+        UBS_VLOG_DEBUG("ubs_post data_list empty, fd: %d, nsegs: %u\n", fd, data_list->nsegs);
         return 0;
     }
 
@@ -152,7 +152,7 @@ int ubs_poll(int fd, ubs_data_list_t *out)
          * gracefully closed the connection (EOF). Abnormal resets surface
          * through error CQE / GetAndPopQbuf paths below, not here.
          * Return 0 with errno=0 to signal normal close to the caller. */
-        UBS_VLOG_INFO("ubs_poll socket peer closed (EOF), fd: %d\n", fd);
+        UBS_VLOG_DEBUG("ubs_poll socket peer closed (EOF), fd: %d\n", fd);
         errno = 0;
         return 0;
     }
@@ -187,7 +187,7 @@ int ubs_poll(int fd, ubs_data_list_t *out)
             if (filled > 0) {
                 break;
             }
-            UBS_VLOG_ERR("ubs_poll GetAndPopQbuf failed, fd: %d, ret: %d, errno: %d\n", fd, ret, errno);
+            UBS_VLOG_DEBUG("ubs_poll GetAndPopQbuf failed, fd: %d, ret: %d, errno: %d\n", fd, ret, errno);
             /* 无队列且对端已关：按 EOF 收尾而非 EAGAIN——否则边沿事件被消费后
              * 再无唤醒，连接以"永远暂不可读"泄漏（issue#33 分析的伴生洞） */
             if (peer_closed) {

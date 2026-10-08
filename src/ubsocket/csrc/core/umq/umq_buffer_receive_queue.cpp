@@ -315,7 +315,7 @@ UmqBufferReceiveQueue::OpResult UmqBufferReceiveQueue::CheckAndTriggerMeltdown(u
         return OpResult::OK;
     }
 
-    UBS_VLOG_WARN("Intervention triggered: Flushing OOO queue to receive queue. Old expect_sn: %u\n", m_expect_sn);
+    UBS_VLOG_DEBUG("Intervention triggered: Flushing OOO queue to receive queue. Old expect_sn: %u\n", m_expect_sn);
     if (out_of_order_queue == nullptr) {
         /* 懒创建：堆从未分配（首包即超 gap 上限触发熔断），无乱序包可回灌 */
         pending_error_ = OpResult::MELTDOWN_TRIGGERED;

@@ -161,7 +161,7 @@ Result UmqConnectorOps::PrepareConnect(int new_fd, const struct sockaddr *addres
             std::string local_ip = SocketConnHelper::ExtractIpFromSockAddr((struct sockaddr *)&local_addr);
             int local_port = SocketConnHelper::ExtractPortFromSockAddr((struct sockaddr *)&local_addr);
 
-            UBS_VLOG_INFO("tcp connect, local ip %s port %d, peer ip %s port %d, fd %d\n", local_ip.c_str(), local_port,
+            UBS_VLOG_DEBUG("tcp connect, local ip %s port %d, peer ip %s port %d, fd %d\n", local_ip.c_str(), local_port,
                           umq_conn_info_.peer_ip, SocketConnHelper::ExtractPortFromSockAddr(address), new_fd);
         }
     }
@@ -340,7 +340,7 @@ Result UmqConnectorOps::CreateSocketResources(const SocketPtr &sock)
 
             case UBHandshakeState::kDEGRADE: {
                 ArraySet<Socket>::GetInstance().OverrideItem(raw_fd_, nullptr);
-                UBS_VLOG_INFO("ubsocket is degraded to TCP.\n");
+                UBS_VLOG_DEBUG("ubsocket is degraded to TCP.\n");
                 return UBS_OK;
             }
 
@@ -356,7 +356,7 @@ Result UmqConnectorOps::CreateSocketResources(const SocketPtr &sock)
     if (GlobalSetting::UBS_SPLIT_TRACE_ENABLED) {
         umq_info_t umq_info{};
         auto ret = umq_info_get(umq_socket->UmqHandle(), &umq_info);
-        UBS_VLOG_INFO("UB connection has been successfully established new fd: %d, umq id: %u \n", raw_fd_,
+        UBS_VLOG_DEBUG("UB connection has been successfully established new fd: %d, umq id: %u \n", raw_fd_,
                        umq_info.ub.umq_id);
         return UBS_OK;
     }

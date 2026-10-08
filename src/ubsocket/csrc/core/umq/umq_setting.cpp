@@ -221,7 +221,7 @@ Result UmqSetting::LoadEnv() noexcept
     if (GS::GetEnvAndValidate(ENV_UMQ_SCHEDULE_POLICY, strEnvValue)) {
         UMQ_DEV_SCHEDULE_POLICY_NAME = strEnvValue;
         UMQ_DEV_SCHEDULE_POLICY = SchedulePolicyFromStr(strEnvValue);
-        UBS_VLOG_INFO("Current policy type: %s", UMQ_DEV_SCHEDULE_POLICY_NAME.c_str());
+        UBS_VLOG_DEBUG("Current policy type: %s", UMQ_DEV_SCHEDULE_POLICY_NAME.c_str());
     }
 
     if (GS::GetEnvAndValidate(ENV_UMQ_UB_TRANS_MODE, strEnvValue)) {
@@ -247,7 +247,7 @@ Result UmqSetting::LoadEnv() noexcept
             UMQ_UB_TP_MODE = UMQ_TM_RC;
             UMQ_UB_TP_TYPE = UMQ_TP_TYPE_RTP;
         }
-        UBS_VLOG_INFO("Current ub trans mode");
+        UBS_VLOG_DEBUG("Current ub trans mode");
     }
 
     if (GS::GetEnvAndValidate(ENV_UMQ_BLOCK_TYPE, strEnvValue)) {
@@ -295,8 +295,8 @@ Result UmqSetting::VerifySetting() noexcept
     UMQ_MIDDLE_BUF_POOL_DEPTH = UMQ_MIDDLE_BUF_POOL_DEPTH;
     UMQ_MIDDLE_GLOBAL_POOL_DEPTH = UMQ_MIDDLE_GLOBAL_POOL_DEPTH;
 
-    UBS_VLOG_INFO("UBSOCKET_POOL_MAX_SIZE is to set: %ld MB", UMQ_MEM_POOL_MAX_SIZE_MB);
-    UBS_VLOG_INFO("Pool config: small(tls=%llu,global=%llu) middle(tls=%llu,global=%llu,blk_size=%u)\n",
+    UBS_VLOG_DEBUG("UBSOCKET_POOL_MAX_SIZE is to set: %ld MB", UMQ_MEM_POOL_MAX_SIZE_MB);
+    UBS_VLOG_DEBUG("Pool config: small(tls=%llu,global=%llu) middle(tls=%llu,global=%llu,blk_size=%u)\n",
                   (unsigned long long)UMQ_SMALL_BUF_POOL_DEPTH, (unsigned long long)UMQ_SMALL_GLOBAL_POOL_DEPTH,
                   (unsigned long long)UMQ_MIDDLE_BUF_POOL_DEPTH, (unsigned long long)UMQ_MIDDLE_GLOBAL_POOL_DEPTH,
                   UMQ_MIDDLE_POOL_BLOCK_SIZE);
@@ -321,7 +321,7 @@ Result UmqSetting::Init() noexcept
         return result;
     }
 
-    UBS_VLOG_INFO("IO_BLOCK_TYPE=%u, POOL_BASE=%u, SIZE_CLASS_COUNT=%u",
+    UBS_VLOG_DEBUG("IO_BLOCK_TYPE=%u, POOL_BASE=%u, SIZE_CLASS_COUNT=%u",
                   static_cast<uint32_t>(IO_BLOCK_TYPE), static_cast<uint32_t>(UMQ_POOL_BASE_BLOCK_SIZE),
                   GetSizeClassCount());
 

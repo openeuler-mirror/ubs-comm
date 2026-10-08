@@ -226,7 +226,7 @@ void Acceptor::TracePeerIp(int fd, const std::string &peerIp, int peerPort)
                 std::string local_ip = SocketConnHelper::ExtractIpFromSockAddr((struct sockaddr *)&local_addr);
                 int local_port = SocketConnHelper::ExtractPortFromSockAddr((struct sockaddr *)&local_addr);
 
-                UBS_VLOG_INFO("tcp accept local ip %s port %d, peer ip %s port %d, fd: %d\n", local_ip.c_str(),
+                UBS_VLOG_DEBUG("tcp accept local ip %s port %d, peer ip %s port %d, fd: %d\n", local_ip.c_str(),
                               local_port, peerIp.c_str(), peerPort, fd);
             }
         }
@@ -320,7 +320,7 @@ bool Acceptor::ProcessUBConnection(int fd, const std::string &peerIp)
             // kRETRYABLE 等错误码需要特殊处理：Degradable(err)
             if (IsDegradable(err)) {
                 // 降级至 TCP，客户端可正确工作，不应清理数据.
-                UBS_VLOG_INFO("ubsocket is degraded to TCP, fd: %d\n", fd);
+                UBS_VLOG_DEBUG("ubsocket is degraded to TCP, fd: %d\n", fd);
             } else {
                 /* 致命失败（典型：客户端在握手中途超时离开 —— 服务端在最终 ack 交换处读到 EOF，
                  * 返回 UBS_TCP_EXCHANGE）。原实现在此“回退到 TCP/IP”后把 fd 原样交给上层，
@@ -329,7 +329,7 @@ bool Acceptor::ProcessUBConnection(int fd, const std::string &peerIp)
                  * 服务端出现“对端已消失却永远处于 established”的连接。
                  * 无对端可回退，唯一正确的处理是关闭 fd 并告知调用方不要上交。
                  * DoAccept 内建的 Socket/UMQ 资源已随其局部 SocketPtr 析构释放，此处只需收 fd。 */
-                UBS_VLOG_WARN("Fatal handshake error, peer IP:%s, fd: %d, err: %d — closing (peer gone or "
+                UBS_VLOG_DEBUG("Fatal handshake error, peer IP:%s, fd: %d, err: %d — closing (peer gone or "
                               "negotiation aborted; nothing to fall back to)\n", peerIp.data(), fd, err);
                 if (is_blocking) {
                     SocketConnHelper::SetBlocking(fd);

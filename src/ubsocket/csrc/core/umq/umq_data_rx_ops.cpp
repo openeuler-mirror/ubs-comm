@@ -200,7 +200,7 @@ int DataRxOps::UmqPollAndRefillRx(umq_buf_t **buf, uint32_t max_buf_size)
                 int savedErrno = errno;
                 errno = UmqErrnoConverter::Convert(UmqOperation::READV, umq_ret, savedErrno);
                 if (umq_ret == -UMQ_ERR_EAGAIN) {
-                    UBS_VLOG_WARN("[UMQ_API] umq_post() prefill temporarily unavailable, ret: %d, "
+                    UBS_VLOG_DEBUG("[UMQ_API] umq_post() prefill temporarily unavailable, ret: %d, "
                                   "mapped: %d(%s), original: %d\n",
                                   umq_ret, errno, UmqErrnoConverter::GetErrorDescription(UmqOperation::READV, umq_ret),
                                   savedErrno);

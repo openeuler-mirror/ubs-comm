@@ -357,7 +357,7 @@ Result GlobalSetting::LoadEnv() noexcept
     if (GetEnvAndValidate(ENV_UBS_THREAD_POOL_SIZE, envValue)) {
         UBS_THREAD_POOL_SIZE = static_cast<uint32_t>(envValue);
     }
-    UBS_VLOG_INFO("Current thread pool size, UBSOCKET_ASYNC_ACCEPT_THREAD_NUM: %u\n", UBS_THREAD_POOL_SIZE);
+    UBS_VLOG_DEBUG("Current thread pool size, UBSOCKET_ASYNC_ACCEPT_THREAD_NUM: %u\n", UBS_THREAD_POOL_SIZE);
 
     if (GetEnvAndValidate(ENV_PROF_ENABLE, strEnvValue)) {
         UBS_PROF_ENABLE = Func::BoolFromStr(strEnvValue);
@@ -512,7 +512,7 @@ Result GlobalSetting::LoadEnv() noexcept
     if (GetEnvAndValidate(ENV_RNR_FATAL_TIMEOUT_MS, envValue)) {
         UBS_RNR_FATAL_TIMEOUT_MS = static_cast<uint32_t>(envValue);
     }
-    UBS_VLOG_INFO("[GlobalSetting] UBS_READ_GEN_CHECK_ENABLED=%d, UBS_BIG_PIN_TIMEOUT_MARGIN_MS=%u, UBS_GRACE_MS=%u\n",
+    UBS_VLOG_DEBUG("[GlobalSetting] UBS_READ_GEN_CHECK_ENABLED=%d, UBS_BIG_PIN_TIMEOUT_MARGIN_MS=%u, UBS_GRACE_MS=%u\n",
                   static_cast<int>(UBS_READ_GEN_CHECK_ENABLED), UBS_BIG_PIN_TIMEOUT_MARGIN_MS, UBS_GRACE_MS);
     if (GetEnvAndValidate(ENV_BIG_PIN_TIMEOUT_MARGIN_MS, envValue)) {
         UBS_BIG_PIN_TIMEOUT_MARGIN_MS = static_cast<uint32_t>(envValue);
@@ -541,7 +541,7 @@ Result GlobalSetting::LoadEnv() noexcept
     if (GetEnvAndValidate(ENV_PRE_ALLOC_SYSTEM_FD_NUM, envValue)) {
         UBS_PRE_ALLOC_SYSTEM_FD_NUM = static_cast<uint32_t>(envValue); /* 0 = off; range 0..1048576 by validator */
     }
-    UBS_VLOG_INFO("[GlobalSetting] UBS_POLL_BATCH_MAX=%u, UBS_MAX_EPOLL_WAIT_COUNT=%u, "
+    UBS_VLOG_DEBUG("[GlobalSetting] UBS_POLL_BATCH_MAX=%u, UBS_MAX_EPOLL_WAIT_COUNT=%u, "
                   "UBS_TX_POLLER_SPIN_ROUNDS=%u, UBS_TX_POLLER_MAX_IDLE_ROUNDS=%u\n",
                   UBS_POLL_BATCH_MAX, UBS_MAX_EPOLL_WAIT_COUNT, UBS_TX_POLLER_SPIN_ROUNDS,
                   UBS_TX_POLLER_MAX_IDLE_ROUNDS);
@@ -553,7 +553,7 @@ Result GlobalSetting::LoadEnv() noexcept
         UBS_BIG_CTRL_RESERVED_SLOTS = 0;
     }
     if (UBS_BIG_CTRL_RESERVED_SLOTS != 0) {
-        UBS_VLOG_INFO("[GlobalSetting] UBS_BIG_CTRL_RESERVED_SLOTS=%u (tx_depth=%u)\n", UBS_BIG_CTRL_RESERVED_SLOTS,
+        UBS_VLOG_DEBUG("[GlobalSetting] UBS_BIG_CTRL_RESERVED_SLOTS=%u (tx_depth=%u)\n", UBS_BIG_CTRL_RESERVED_SLOTS,
                       UBS_TX_DEPTH);
     }
     UBS_VLOG_INFO("[GlobalSetting] UBS_BIG_BUF_ALLOC_TIMEOUT_MS=%u, UBS_BIG_BUF_ALLOC_PENALTY_MS=%u\n",

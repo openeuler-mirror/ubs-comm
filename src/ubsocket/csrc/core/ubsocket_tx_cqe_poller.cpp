@@ -1547,7 +1547,7 @@ bool TxCqePoller::SweepOrphanPools() noexcept
                         qbuf->status == UMQ_FAKE_BUF_FC_ERR_FATAL || qbuf->status == UMQ_BUF_RNR_RETRY_CNT_EXC_ERR) {
                         auto [ports, ports_num] = umq_sock->GetUsedPorts();
                         for (std::size_t i = 0; i < ports_num; ++i) {
-                            UBS_VLOG_WARN("orphan sweep: port down (chip=%u,die=%u,port=%u)\n", ports[i].bs.chip_id,
+                            UBS_VLOG_DEBUG("orphan sweep: port down (chip=%u,die=%u,port=%u)\n", ports[i].bs.chip_id,
                                           ports[i].bs.die_id, ports[i].bs.port_idx);
                             PortCooldownManager::MarkPortInCooldown(ports[i]);
                         }
