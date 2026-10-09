@@ -613,7 +613,12 @@ Result UmqAcceptorOps::AcceptNegotiate(SocketPtr socketPtr)
         uint32_t mismatch_version = UBS_PROTOCOL_VERSION.GetWhole();
         SocketConnHelper::SendSocketData(fd, &mismatch_version, sizeof(mismatch_version), CONTROL_PLANE_TIMEOUT_MS);
         uint32_t body_len = 0;
-        SocketConnHelper::RecvSocketData(fd, &body_len, sizeof(body_len), CONTROL_PLANE_TIMEOUT_MS);
+        if (SocketConnHelper::RecvSocketData(fd, &body_len, sizeof(body_len), CONTROL_PLANE_TIMEOUT_MS) !=
+                sizeof(body_len) ||
+            body_len > sizeof(NegotiateReqExt)) {
+            UBS_VLOG_ERR("Invalid residual body_len %u in major mismatch, fd: %d\n", body_len, fd);
+            return UBS_ERROR;
+        }
         std::vector<uint8_t> discard(body_len);
         SocketConnHelper::RecvSocketData(fd, discard.data(), body_len, CONTROL_PLANE_TIMEOUT_MS);
         return UBS_TCP_EXCHANGE | UBS_DEGRADABLE_MASK;
