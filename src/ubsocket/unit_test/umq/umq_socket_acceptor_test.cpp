@@ -849,6 +849,24 @@ TEST_F(UmqAcceptorOpsTest, Negotiate_MajorMismatch_ReturnsTcpExchangeDegradable)
     EXPECT_EQ(acceptor_.Negotiate(socketPtr_), UBS_TCP_EXCHANGE | UBS_DEGRADABLE_MASK);
 }
 
+TEST_F(UmqAcceptorOpsTest, Negotiate_MajorMismatch_NonZeroBodyLen_ReturnsTcpExchangeDegradable)
+{
+    GlobalSetting::LINK_SELECTION_POLICY = LinkSelectionPolicy::BONDING_ROUTE;
+    InstallSocketDataFakes();
+    g_recv32 = UBSVersion(1, 0, 0).GetWhole();
+    g_recv32Seq = {16}; /* body_len = 16, 非零合法长度 */
+    EXPECT_EQ(acceptor_.Negotiate(socketPtr_), UBS_TCP_EXCHANGE | UBS_DEGRADABLE_MASK);
+}
+
+TEST_F(UmqAcceptorOpsTest, AcceptNegotiate_MajorMismatchOversizedBody_ReturnsError)
+{
+    GlobalSetting::LINK_SELECTION_POLICY = LinkSelectionPolicy::BONDING_ROUTE;
+    InstallSocketDataFakes();
+    g_recv32 = UBSVersion(1, 0, 0).GetWhole();
+    g_recv32Seq = {static_cast<uint32_t>(sizeof(NegotiateReqExt)) + 1};
+    EXPECT_EQ(acceptor_.AcceptNegotiate(socketPtr_), UBS_ERROR);
+}
+
 TEST_F(UmqAcceptorOpsTest, Negotiate_RecvVersionFail_ReturnsTcpExchange)
 {
     InstallSocketDataFakes();
