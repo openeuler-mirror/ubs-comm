@@ -878,6 +878,16 @@ static void free_expansion_pool_slot(qbuf_expansion_pool_slot_t *slot)
         exp_addr_remove(slot->slot_id);
     }
     urpc_id_generator_free(&g_global_exp_id_gen, slot->slot_id);
+    /* The global id table is shared by all expansion pools. Returning an id
+     * releases the "id exhausted" backoff of every pool: a with_data pool may
+     * have failed only because a without_data pool held all ids, and its
+     * stale last_expand_failed would strand it (async_expand_global_pool
+     * short-circuits on the stale flag). Non-id failures (e.g. memory cap)
+     * re-fail fast and re-set the flag on the next attempt, so no spin. */
+    for (uint32_t i = 0; i < UMQ_QBUF_SIZE_CLASS_MAX; i++) {
+        __atomic_store_n(&g_qbuf_pool.exp_pool_with_data[i].last_expand_failed, 0, __ATOMIC_RELEASE);
+    }
+    __atomic_store_n(&g_qbuf_pool.exp_pool_without_data.last_expand_failed, 0, __ATOMIC_RELEASE);
     if (slot->buffer != NULL) {
         free(slot->buffer);
         slot->buffer = NULL;
@@ -1403,6 +1413,12 @@ static void *async_shrink_global_pool_callback(void *arg)
             uint64_t shrink_sc_outstanding = (shrink_sc_alloc > shrink_sc_free) ? (shrink_sc_alloc - shrink_sc_free) : 0;
             uint64_t shrink_sc_outstanding_max = shrink_wd ? __atomic_load_n(&g_qbuf_pool.outstanding_max[shrink_sc], __ATOMIC_RELAXED)
                                                           : __atomic_load_n(&g_qbuf_pool.nodata_outstanding_max, __ATOMIC_RELAXED);
+            /* ND pool block = sizeof(umq_buf_t) (128B, no data area); WD pool
+             * block = block_sizes[sc] + header. outstanding is in blocks, so
+             * the MB conversion must use the correct per-block bytes. */
+            uint64_t shrink_per_block_bytes = shrink_wd ?
+                (uint64_t)g_qbuf_pool.block_sizes[shrink_sc] + (uint32_t)sizeof(umq_buf_t) :
+                (uint64_t)sizeof(umq_buf_t);
             UMQ_VLOG_INFO(VLOG_UMQ, "%s_SHRINK sc=%u slot_id=%u blk_count=%llu "
                            "shrink_line=%llu "
                            "expand_threshold=%llu->%llu "
@@ -1431,9 +1447,9 @@ static void *async_shrink_global_pool_callback(void *arg)
                            (unsigned long long)e_cap_after,
                             slots_after,
                             (unsigned long long)shrink_sc_outstanding,
-                            (double)(shrink_sc_outstanding * (g_qbuf_pool.block_sizes[shrink_sc] + (uint32_t)sizeof(umq_buf_t))) / (1024.0 * 1024.0),
+                            (double)(shrink_sc_outstanding * shrink_per_block_bytes) / (double)QBUF_POOL_MB_BYTES,
                             (unsigned long long)shrink_sc_outstanding_max,
-                            (double)(shrink_sc_outstanding_max * (g_qbuf_pool.block_sizes[shrink_sc] + (uint32_t)sizeof(umq_buf_t))) / (1024.0 * 1024.0),
+                            (double)(shrink_sc_outstanding_max * shrink_per_block_bytes) / (double)QBUF_POOL_MB_BYTES,
                            shrink_start_time, shrink_end_time,
                            (unsigned long long)shrink_elapsed_us,
                            (unsigned long long)unreg_us,
@@ -2875,6 +2891,12 @@ static int expand_global_pool_impl(bool with_data, uint32_t sc, bool already_loc
     uint64_t sc_outstanding = (sc_alloc > sc_free) ? (sc_alloc - sc_free) : 0;
     uint64_t sc_outstanding_max = with_data ? __atomic_load_n(&g_qbuf_pool.outstanding_max[sc], __ATOMIC_RELAXED)
                                            : __atomic_load_n(&g_qbuf_pool.nodata_outstanding_max, __ATOMIC_RELAXED);
+    /* ND pool block = sizeof(umq_buf_t) (128B, no data area); WD pool
+     * block = block_sizes[sc] + header. outstanding is in blocks, so
+     * the MB conversion must use the correct per-block bytes. */
+    uint64_t expand_per_block_bytes = with_data ?
+        (uint64_t)g_qbuf_pool.block_sizes[sc] + (uint32_t)sizeof(umq_buf_t) :
+        (uint64_t)sizeof(umq_buf_t);
     UMQ_VLOG_INFO(VLOG_UMQ,
                    "%s_EXPAND_%s sc=%u slot_id=%u mpool=%u blk_count=%llu total_size=%.1fMB "
                    "expand_threshold=%llu->%llu "
@@ -2888,7 +2910,7 @@ static int expand_global_pool_impl(bool with_data, uint32_t sc, bool already_loc
                    with_data ? "WD" : "ND", g_dfx_in_async_expand ? "ASYNC" : "SYNC", sc, slot->slot_id,
                     (uint16_t)(slot->slot_id + QBUF_POOL_EXP_SLOT_ID_MIN),
                     (unsigned long long)slot->total_block_cnt,
-                    (double)slot->total_buf_size / (1024.0 * 1024.0),
+                    (double)slot->total_buf_size / (double)QBUF_POOL_MB_BYTES,
                      (unsigned long long)trigger_expand_before,
                      (unsigned long long)trigger_expand_after,
                      (unsigned long long)(with_data
@@ -2906,11 +2928,11 @@ static int expand_global_pool_impl(bool with_data, uint32_t sc, bool already_loc
                      (unsigned long long)exp_pool_total_after,
                      slots_after,
                       (unsigned long long)sc_outstanding,
-                      (double)(sc_outstanding * (g_qbuf_pool.block_sizes[sc] + (uint32_t)sizeof(umq_buf_t))) / (1024.0 * 1024.0),
+                      (double)(sc_outstanding * expand_per_block_bytes) / (double)QBUF_POOL_MB_BYTES,
                       (unsigned long long)sc_outstanding_max,
-                      (double)(sc_outstanding_max * (g_qbuf_pool.block_sizes[sc] + (uint32_t)sizeof(umq_buf_t))) / (1024.0 * 1024.0),
-                    (double)__atomic_load_n(&g_qbuf_pool.exp_total_mem_pool_size, __ATOMIC_RELAXED) / (1024.0 * 1024.0),
-                    (double)g_qbuf_pool.expansion_mem_size_max / (1024.0 * 1024.0),
+                      (double)(sc_outstanding_max * expand_per_block_bytes) / (double)QBUF_POOL_MB_BYTES,
+                      (double)__atomic_load_n(&g_qbuf_pool.exp_total_mem_pool_size, __ATOMIC_RELAXED) / (double)QBUF_POOL_MB_BYTES,
+                      (double)g_qbuf_pool.expansion_mem_size_max / (double)QBUF_POOL_MB_BYTES,
                     expand_start_time, expand_end_time,
                     (unsigned long long)expand_elapsed_us,
                     (unsigned long long)slot->timing_memalign_us,
