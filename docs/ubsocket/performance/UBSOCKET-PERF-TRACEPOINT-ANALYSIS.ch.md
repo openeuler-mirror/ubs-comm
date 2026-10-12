@@ -30,7 +30,7 @@
 | 总请求数 | 130,006 |
 | QPS | 999 |
 | 错误数 | 0 |
-| 编译模式 | release（UBS_SPLIT_TRACE_ENABLED_COMPILE 开启）|
+| 编译模式 | release |
 | Prof 模式 | ext（histogram + 完整分位 p50/p90/p95/p99/p999/max）|
 
 > **Prof dump 周期**：UBSOCKET_PROF_DUMP_INTERVAL_MIN = 1 min（最小值）。

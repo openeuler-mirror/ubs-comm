@@ -79,10 +79,6 @@ int Connector::Connect(const SocketPtr &sock, const struct sockaddr *address, so
         sockBase->OnEstablished();
     }
 
-#ifdef UBS_SPLIT_TRACE_ENABLED_COMPILE
-    sock->TryCreateSplitTrace();
-#endif
-
     if (GlobalSetting::UBS_MONITOR_ENABLE) {
         SocketBasePtr sockptr = RefConvert<Socket, SocketBase>(sock);
         if (sockptr != nullptr) {
