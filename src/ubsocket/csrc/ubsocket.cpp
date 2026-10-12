@@ -263,19 +263,6 @@ void ubsocket_uninit()
     GlobalTracePool::Instance().DestroyPool();
     /* Per-packet RX delivery trace: stop flush thread (drains remaining). */
     UbsPktTraceStop();
-#ifdef UBS_SPLIT_TRACE_ENABLED_COMPILE
-    /* do trace log destroy */
-    if (GlobalSetting::UBS_SPLIT_TRACE_ENABLED) {
-        if ((GlobalSetting::UBS_SPLIT_TRACE_LEVEL & SplitTraceLevel::LEVEL_UBSOCKET) != SplitTraceLevel::LEVEL_NONE) {
-            TracePrintThread::Instance().Stop();
-            ArraySet<Socket>::GetInstance().ForEach([](int, Socket *sock) { TRACE_FLUSH(sock->GetSplitTrace()); });
-        }
-
-        if ((GlobalSetting::UBS_SPLIT_TRACE_LEVEL & SplitTraceLevel::LEVEL_UMQ) != SplitTraceLevel::LEVEL_NONE) {
-            UmqApi::umq_stats_trace_stop();
-        }
-    }
-#endif
     if (GlobalSetting::UBS_MONITOR_ENABLE) {
         Statistics::PrintStatsMgr::StopStatsCollection();
     }
