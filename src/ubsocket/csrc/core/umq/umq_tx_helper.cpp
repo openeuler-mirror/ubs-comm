@@ -58,7 +58,13 @@ int UmqTxHelper::PollUmqTxInternal(PollArgs &poll_args, ICallback &error_cb)
         }
     }
     STRACE_POINT(PATH_UB_TX_ASYNC, TX_ASYNC_UMQ_POLL);
-    if (poll_num <= 0) {
+
+    if (poll_num == 0) {
+        PROF_END(UMQ_POLL_WRITE, true);
+        return poll_num;
+    }
+
+    if (poll_num < 0) {
         PROF_END(UMQ_POLL_WRITE, false);
         if (poll_args.silent_poll_err && poll_num < 0) {
             int savedErrno = errno;
