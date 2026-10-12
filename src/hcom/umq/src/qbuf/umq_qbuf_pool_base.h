@@ -97,6 +97,7 @@ extern "C" {
 #define QBUF_POOL_DEFAULT_EXPANSION_MEM_SIZE (2ULL * 1024 * 1024 * 1024)
 #define QBUF_POOL_MEM_SIZE_MAX (6ULL * 1024 * 1024 * 1024)
 #define QBUF_MEMALIGN_SIZE (2ULL * 1024 * 1024)
+#define QBUF_POOL_MB_BYTES (1024ULL * 1024ULL)
 
 /*
  * Touch one byte per 2MB-aligned huge page to trigger page fault and force
