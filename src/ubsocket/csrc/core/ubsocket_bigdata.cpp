@@ -3156,7 +3156,7 @@ void UbsBigdata::RetryPendingReadsForSocket(const SocketPtr &sock)
      * second dynamic_cast inside GetBigdataState(SocketPtr). */
     UbsBigdataSocketState *state = umq_sock != nullptr ? umq_sock->GetBigdataState() : nullptr;
     if (state == nullptr) {
-        PROF_END(UBS_NATIVE_RETRY_READS_FOR_SOCK, false);
+        PROF_END(UBS_NATIVE_RETRY_READS_FOR_SOCK, true);
         return;
     }
     /* OP1: try_lock instead of blocking lock —无竞争时即时成功（~40ns），
@@ -3315,7 +3315,7 @@ void UbsBigdata::SweepExpiredForSocket(const SocketPtr &sock)
     PROF_START(UBS_NATIVE_SWEEP_FASTPATH);
     UbsBigdataSocketState *state = GetBigdataState(sock, false);
     if (state == nullptr) {
-        PROF_END(UBS_NATIVE_SWEEP_FASTPATH, false);
+        PROF_END(UBS_NATIVE_SWEEP_FASTPATH, true);
         PROF_END(UBS_NATIVE_SWEEP_FOR_SOCK, true);
         return;
     }
