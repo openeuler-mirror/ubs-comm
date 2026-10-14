@@ -41,6 +41,9 @@ private:
     DECLARE_REF_COUNT_VARIABLE;
 };
 using TraceCombinerExtPtr = Ref<TraceCombinerExt>;
+
+/* Shared column title for ext-mode tracepoint stats output (dump file & CLI query). */
+void WriteTracePointTitleExt(std::ostringstream &oss);
 } // namespace profiling
 } // namespace ubs
 } // namespace ock

@@ -33,6 +33,8 @@
 #include "core/umq/umq_socket.h"
 #include "profiling/probe/probe_manager.h"
 #include "profiling/trace/ubsocket_trace.h"
+#include "profiling/impl/ubsocket_prof_tracepoint_combiner.h"
+#include "profiling/impl/ubsocket_prof_tracepoint_combiner_ext.h"
 #include "statistics_statsmgr.h"
 #include "umq_api.h"
 #include "umq_dfx_api.h"
@@ -438,13 +440,25 @@ public:
     {
         int ret = UBS_OK;
         switch (header.mType) {
-            case CLITypeParam::PROF_OP_QUERY:
+            case CLITypeParam::PROF_OP_QUERY: {
+                /* Title follows the data: prepend the column title matching this
+                 * process's prof mode (7 cols fast / 9 cols ext), so CLI output is
+                 * always identical to the dump file's column layout. */
+                std::ostringstream titleOss;
+                if (GlobalSetting::UBS_PROF_MODE == "ext") {
+                    profiling::WriteTracePointTitleExt(titleOss);
+                } else {
+                    profiling::WriteTracePointTitle(titleOss);
+                }
+                outTracePointStr = titleOss.str();
+
                 ret = Profiling::Combine(outTracePointStr);
                 delayHeader.tracePointDataSize = outTracePointStr.size();
                 if (ret != UBS_OK) {
                     UBS_VLOG_WARN("Cli request profiling combine is not completed.");
                 }
                 break;
+            }
             case CLITypeParam::PROF_OP_RESET:
                 Profiling::Reset();
                 break;

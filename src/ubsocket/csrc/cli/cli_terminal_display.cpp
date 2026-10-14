@@ -644,6 +644,8 @@ void TerminalDisplay::DisplayDelayTraceInfo(uint8_t *data, uint32_t dataLen)
         return;
     }
 
+    /* Data already carries the column title prepended by the server (matches
+     * its prof mode: 7 cols fast / 9 cols ext), print as-is. */
     std::string recvDataStr(reinterpret_cast<char *>(data + headerSize), header.tracePointDataSize);
     printf("%s", recvDataStr.c_str());
     printf("Success to deal delay operation. \n");

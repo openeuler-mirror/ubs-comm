@@ -27,6 +27,7 @@
 
 #include "common/ubsocket_common_includes.h"
 #include "common/ubsocket_global_setting.h"
+#include "ubsocket_prof_tracepoint_combiner.h"
 
 namespace ock {
 namespace ubs {
@@ -39,8 +40,6 @@ constexpr const char *DUMP_ARCHIVE_SUFFIX = ".gz";
 constexpr uint16_t INTERVAL_DEFAULT_MIN = 1;
 constexpr uint16_t INTERVAL_MIN_MIN = 1;
 constexpr uint16_t INTERVAL_MAX_MIN = 5;
-constexpr int COL_WIDTH_MIN = 20;
-constexpr int COL_WIDTH_MAX = 45;
 constexpr int SLEEP_CHUNK_MS = 10;
 constexpr int UT_SLEEP_DURATION_MS = 10;
 constexpr int64_t DUMP_FILE_MAX_SIZE = 10 * 1024 * 1024; /* 10 MB */
@@ -146,11 +145,7 @@ private:
             UBS_VLOG_WARN("Failed to create timeStamp.\n");
         }
         oss << "timeStamp: " << timeBuf << "\n";
-        oss << std::left << std::setw(COL_WIDTH_MAX) << "[TRACE_NAME]" << std::setw(COL_WIDTH_MIN) << "SUCCESS"
-            << std::setw(COL_WIDTH_MIN) << "FAILURE" << std::setw(COL_WIDTH_MIN) << "TOTAL(ns)"
-            << std::setw(COL_WIDTH_MIN) << "AVG(ns)" << std::setw(COL_WIDTH_MIN) << "MAX(ns)"
-            << std::setw(COL_WIDTH_MIN) << "MIN(ns)"
-            << "\n";
+        WriteTracePointTitle(oss);
     }
 
     int CreateDirectory(std::string &path)
