@@ -16,6 +16,15 @@ namespace profiling {
 constexpr int COL_WIDTH_MIN_EXT = 20;
 constexpr int COL_WIDTH_MAX_EXT = 45;
 
+void WriteTracePointTitleExt(std::ostringstream &oss)
+{
+    oss << std::left << std::setw(COL_WIDTH_MAX_EXT) << "[TRACE_NAME]" << std::setw(COL_WIDTH_MIN_EXT) << "SUCCESS"
+        << std::setw(COL_WIDTH_MIN_EXT) << "FAILURE" << std::setw(COL_WIDTH_MIN_EXT) << "TOTAL(ns)"
+        << std::setw(COL_WIDTH_MIN_EXT) << "AVG(ns)" << std::setw(COL_WIDTH_MIN_EXT) << "MAX(ns)"
+        << std::setw(COL_WIDTH_MIN_EXT) << "MIN(ns)" << std::setw(COL_WIDTH_MIN_EXT) << "P99(ns)"
+        << std::setw(COL_WIDTH_MIN_EXT) << "P9999(ns)" << "\n";
+}
+
 void TraceCombinerExt::OutputTraceGroupExt(std::ostringstream &oss, const TraceGroupExtPtr &allTraceGroup)
 {
     for (size_t i = 0; i < allTraceGroup->points_.size(); i++) {

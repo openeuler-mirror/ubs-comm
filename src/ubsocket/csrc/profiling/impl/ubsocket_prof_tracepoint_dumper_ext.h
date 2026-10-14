@@ -27,6 +27,7 @@
 
 #include "common/ubsocket_common_includes.h"
 #include "common/ubsocket_global_setting.h"
+#include "ubsocket_prof_tracepoint_combiner_ext.h"
 
 namespace ock {
 namespace ubs {
@@ -39,8 +40,6 @@ constexpr const char *DUMP_ARCHIVE_SUFFIX_EXT = ".gz";
 constexpr uint16_t INTERVAL_DEFAULT_MIN_EXT = 1;
 constexpr uint16_t INTERVAL_MIN_MIN_EXT = 1;
 constexpr uint16_t INTERVAL_MAX_MIN_EXT = 5;
-constexpr int COL_WIDTH_MIN_EXT = 20;
-constexpr int COL_WIDTH_MAX_EXT = 45;
 constexpr int SLEEP_CHUNK_MS_EXT = 10;
 constexpr int UT_SLEEP_DURATION_MS_EXT = 10;
 constexpr int64_t DUMP_FILE_MAX_SIZE_EXT = 10 * 1024 * 1024; /* 10 MB */
@@ -147,11 +146,7 @@ private:
             UBS_VLOG_WARN("Failed to create timeStamp.\n");
         }
         oss << "timeStamp: " << timeBuf << "\n";
-        oss << std::left << std::setw(COL_WIDTH_MAX_EXT) << "[TRACE_NAME]" << std::setw(COL_WIDTH_MIN_EXT) << "SUCCESS"
-            << std::setw(COL_WIDTH_MIN_EXT) << "FAILURE" << std::setw(COL_WIDTH_MIN_EXT) << "TOTAL(ns)"
-            << std::setw(COL_WIDTH_MIN_EXT) << "AVG(ns)" << std::setw(COL_WIDTH_MIN_EXT) << "MAX(ns)"
-            << std::setw(COL_WIDTH_MIN_EXT) << "MIN(ns)" << std::setw(COL_WIDTH_MIN_EXT) << "P99(ns)"
-            << std::setw(COL_WIDTH_MIN_EXT) << "P9999(ns)" << "\n";
+        WriteTracePointTitleExt(oss);
     }
 
     int CreateDirectoryExt(std::string &path)
