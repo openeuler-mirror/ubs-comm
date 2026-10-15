@@ -332,7 +332,12 @@ public:
                                   UmqSetting::UMQ_IO_OPTION_DEFAULT_TP_HANDLE_IDX};
         int ret = umq_post(umqh, buf, &option, &bad_qbuf);
         if (ret != 0) {
-            umq_buf_free(buf);
+            /* 直连 ::umq_buf_free，绕过 UmqApi wrapper 守卫，需自行校验 */
+            if (buf->alloc_state == 0) {
+                UBS_VLOG_WARN("skip probe qbuf release: already returned to pool (qbuf: %p)\n", (void *)buf);
+            } else {
+                umq_buf_free(buf);
+            }
             return -1;
         }
         // 如果成功调用后，poll tx在brpc业务writev的时候执行，poll到buf直接释放
@@ -375,7 +380,12 @@ public:
         int ret = umq_post(sockObj->UmqHandle(), buf, &option, &bad_qbuf);
         if (ret != 0) {
             UBS_VLOG_ERR("Failed to Send Probe Packet\n");
-            umq_buf_free(buf);
+            /* 直连 ::umq_buf_free，绕过 UmqApi wrapper 守卫，需自行校验 */
+            if (buf->alloc_state == 0) {
+                UBS_VLOG_WARN("skip probe qbuf release: already returned to pool (qbuf: %p)\n", (void *)buf);
+            } else {
+                umq_buf_free(buf);
+            }
             return -1;
         }
         return 0;

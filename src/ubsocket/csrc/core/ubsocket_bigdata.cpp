@@ -358,9 +358,45 @@ ALWAYS_INLINE void ConfigureControlSend(umq_buf_t *ctrl, uint32_t sn, bool has_s
     }
 }
 
+/* 双释放守卫（TX CQE 守卫的同源扩展，覆盖 bigdata 侧两阶段释放路径）：
+ * bigdata 的 ctrl/DONE/ABORT/rollback 之间存在竞态窗口——同一 qbuf 可能被
+ * 一条路径（如 DoReadOffer abort rollback）归还后，又被另一条路径（如迟到
+ * 的 READ_DONE ctrl、BIG_CTRL send CQE）再次归还。pool 侧 release_batch
+ * 只能打 detached 日志，无法定位来源；这里在来源侧释放前校验 alloc_state
+ * （0=FREE 已归还 / 1=ALLOCATED 持有中），已归还则跳过并带 site 信息告警。
+ *
+ * single_node：调用方原本"先清 qbuf_next 再 free"的单节点释放语义由此参数
+ * 接管——清链必须放在 alloc_state 校验之后：skip 分支里该 qbuf 已归 pool
+ * 所有（qbuf_next 是 pool free-list 元数据，甚至可能已被重新分配成别人的
+ * 链节点），提前写 nullptr 会腰斩 pool free list / 破坏新主的链。 */
+void FreeQbufGuarded(umq_buf_t *qbuf, const char *site, bool single_node = false)
+{
+    if (qbuf == nullptr) {
+        return;
+    }
+    if (qbuf->alloc_state == 0) {
+        UBS_VLOG_WARN("skip qbuf release: already returned to pool (site: %s, qbuf: %p, data_size: %u)\n", site, qbuf,
+                      qbuf->data_size);
+        return;
+    }
+    if (single_node) {
+        qbuf->qbuf_next = nullptr;
+    }
+    UmqApi::umq_buf_free(qbuf);
+}
+
 void FreeQbufChain(umq_buf_t *head)
 {
     while (head != nullptr) {
+        /* 链上节点已被其它路径归还（alloc_state==FREE）时：其 qbuf_next 已被
+         * pool 改写为 free-list 元数据，再次 umq_buf_free 会触发 release_batch
+         * double-free detached，沿 qbuf_next 继续遍历则可能走飞。记录后停止
+         * 整条链的释放（该场景下链的其余节点归属本就已不可信）。 */
+        if (head->alloc_state == 0) {
+            UBS_VLOG_WARN("skip qbuf chain release: node already returned to pool (head: %p, data_size: %u)\n", head,
+                          head->data_size);
+            return;
+        }
         umq_buf_t *next = head->qbuf_next;
         head->qbuf_next = nullptr;
         UmqApi::umq_buf_free(head);
@@ -2987,8 +3023,7 @@ bool UbsBigdata::HandleTxCompletion(Socket *sock, umq_buf_t *qbuf, uint32_t *com
         }
         auto *slot = reinterpret_cast<detail::UbsBigQbufSlot *>(pro->user_ctx);
         if (slot == nullptr) {
-            qbuf->qbuf_next = nullptr;
-            UmqApi::umq_buf_free(qbuf);
+            FreeQbufGuarded(qbuf, "tx READ CQE no-slot", true);
             PROF_END(UBS_NATIVE_TX_CQE_READ, true);
             PROF_END(UBS_NATIVE_HANDLE_TX_COMPLETION, true);
             return true;
@@ -3066,7 +3101,10 @@ bool UbsBigdata::HandleTxCompletion(Socket *sock, umq_buf_t *qbuf, uint32_t *com
         }
         UBS_DATAPATH_LOG("[datapath] control SEND TX CQE (big), status: %d\n", qbuf->status);
         qbuf->qbuf_next = nullptr;
-        UmqApi::umq_buf_free(qbuf);
+        /* ctrl buf 在发送侧存在两条释放路径：本地 rollback（如 Seal 失败/
+         * EAGAIN 丢弃）与 send CQE。若 rollback 已归还而 CQE 仍迟到到达
+         * （或 bonding/RNR 重发产生第二个 CQE），守卫在此拦截二次归还。 */
+        FreeQbufGuarded(qbuf, "tx BIG_CTRL CQE");
         if (completion_span != nullptr) {
             *completion_span = 1;
         }

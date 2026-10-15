@@ -84,6 +84,10 @@ struct TestBuf {
         qbuf.buf_data = reinterpret_cast<char *>(data);
         qbuf.data_size = 0;
         qbuf.qbuf_ext[0] = 0;
+        /* 生产语义:进入处理链路的 qbuf 均为已分配(alloc_state=1,见
+         * fetch_from_local/global 的 hs_field 合并写)。双释放守卫按该位
+         * 判存活,测试构造必须置 1,否则合法释放被守卫跳过。 */
+        qbuf.alloc_state = 1;
     }
 
     /* Fill buf_data with a valid UbsCtrlHdr (total_len/data_size 与布局公式自洽;
@@ -439,6 +443,7 @@ protected:
                                uint32_t seg_len)
     {
         memset(&tbuf.qbuf, 0, sizeof(tbuf.qbuf));
+        tbuf.qbuf.alloc_state = 1; /* 生产语义:在途 qbuf 均为已分配,守卫按此判存活 */
         memset(tbuf.data, 0, sizeof(tbuf.data));
         tbuf.qbuf.buf_data = reinterpret_cast<char *>(tbuf.data);
         auto *ctrl = reinterpret_cast<UbsCtrlHdr *>(tbuf.data);

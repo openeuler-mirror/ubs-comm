@@ -229,10 +229,13 @@ protected:
         std::memset(&m_pro, 0, sizeof(m_pro));
         std::memcpy(m_qbuf.qbuf_ext, &m_pro, sizeof(m_pro));
         m_qbuf.qbuf_next = nullptr;
+        /* 生产语义:在途 qbuf 均为已分配(alloc_state=1),双释放守卫按此判存活 */
+        m_qbuf.alloc_state = 1;
         std::memset(&m_qbuf2, 0, sizeof(m_qbuf2));
         std::memset(&m_pro2, 0, sizeof(m_pro2));
         std::memcpy(m_qbuf2.qbuf_ext, &m_pro2, sizeof(m_pro2));
         m_qbuf2.qbuf_next = nullptr;
+        m_qbuf2.alloc_state = 1;
     }
 
     /* 基础 qbuf/pro 对: status=0、无链、无 data, 用例按需覆盖字段 */
@@ -508,6 +511,7 @@ TEST_F(UmqDataRxOpsTest, HandleBadQBuf_BadQbufMidChain_ReturnsOne)
     mid.data_size = TEST_DATA_SIZE_MID;
     bad.qbuf_next = nullptr;
     bad.data_size = TEST_DATA_SIZE_TAIL;
+    bad.alloc_state = 1; /* 生产语义:在途 qbuf 均为已分配,双释放守卫按此判存活 */
     MOCKER_CPP(::umq_buf_free).stubs().will(invoke(&MockUmqBufFree));
 
     uint32_t cnt = ops.HandleBadQBuf(&head, &bad);

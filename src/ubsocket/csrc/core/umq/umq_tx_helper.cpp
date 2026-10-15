@@ -222,6 +222,14 @@ int UmqTxHelper::PollUmqTxInternal(PollArgs &poll_args, ICallback &error_cb)
 
 int UmqTxHelper::ProcessTxCqe(umq_buf_t *start_qbuf, umq_buf_t *end_qbuf, Socket *sock, bool is_first_cqe)
 {
+    /* 链首已被前一轮 CQE/rollback 归还（重复 CQE / 重发轮次）：立即整体跳过。
+     * 已归还链的 qbuf_next/data_size 均为 pool 元数据或新主数据，继续遍历
+     * 得到的 wr_cnt 是垃圾值（污染 avail 记账），尾部 QBUF_LIST_NEXT 置空
+     * 还会写坏 pool free-list / 新主的链。第一轮已完整回收，本轮零副作用。 */
+    if (start_qbuf != nullptr && start_qbuf->alloc_state == 0) {
+        UBS_VLOG_WARN("skip TX CQE processing: chain already returned to pool (head %p)\n", start_qbuf);
+        return 0;
+    }
     int wr_cnt = 0;
     int raw_socket = sock ? sock->raw_socket_ : -1;
     umq_buf_t *cur_qbuf = start_qbuf;
@@ -240,12 +248,16 @@ int UmqTxHelper::ProcessTxCqe(umq_buf_t *start_qbuf, umq_buf_t *end_qbuf, Socket
                 cur_qbuf = QBUF_LIST_NEXT(cur_qbuf);
                 continue;
             }
-            /* without_data qbuf (BuildSmallData / writev): buf_data points at
-             * brpc Block's umq-registered data. DataToBlock finds the Block
-             * via umq_data_to_head and DecRefs it. */
             Block *block = DataToBlock(cur_qbuf->buf_data);
             if (block != nullptr) {
-                block->DecRef();
+                /* 双释放修复：同一发送链在 bonding/RNR 重发后可能被 CQE 重复回收。
+                 * 若当前 qbuf 节点已被前一轮归还（alloc_state==FREE），
+                 * 继续 DecRef 会把 brpc Block 引用计数多减到 0，触发
+                 * UmqZeroCopyAllocator::deallocate → umq_buf_free 二次归还。
+                 * 修复：DecRef 前校验当前 qbuf 节点存活，已归还则跳过。 */
+                if (cur_qbuf->alloc_state != 0) {
+                    block->DecRef();
+                }
             } else {
                 UBS_VLOG_ERR("failed to locate brpc block for TX CQE data %p\n", cur_qbuf->buf_data);
             }
@@ -274,9 +286,18 @@ int UmqTxHelper::ProcessTxCqe(umq_buf_t *start_qbuf, umq_buf_t *end_qbuf, Socket
         QBUF_LIST_NEXT(last_qbuf) = nullptr;
     }
 
-    PROF_START(UMQ_BUF_FREE);
-    UmqApi::umq_buf_free(start_qbuf);
-    PROF_END(UMQ_BUF_FREE, true);
+    /* 同一发送链被 bonding/RNR 重发复用 user_ctx 后，可能有两个 CQE 先后指向
+     * 同一 start_qbuf。第一个 CQE 已整链 umq_buf_free，第二个 CQE 若再次
+     * umq_buf_free 会把已归还的 without_data 头块再释放一次
+     * （日志形态：qbuf %lu detect in without pool double free）。
+     * 通过 alloc_state 判别：链首已被归还则整体跳过本次释放。 */
+    if (start_qbuf != nullptr && start_qbuf->alloc_state != 0) {
+        PROF_START(UMQ_BUF_FREE);
+        UmqApi::umq_buf_free(start_qbuf);
+        PROF_END(UMQ_BUF_FREE, true);
+    } else if (start_qbuf != nullptr) {
+        UBS_VLOG_WARN("skip chain release: TX CQE chain already returned to pool (head %p)\n", start_qbuf);
+    }
 
     if (seq_no != 0) {
         /* TX_POST_ASYNC runs on the SHARE_JFR_RX_RUNNER epoll thread, not a
@@ -459,11 +480,20 @@ void UmqTxHelper::LogTxCqeErrorMsg(umq_buf_t *buf, Socket *sock)
 void UmqTxHelper::ProcessErrorTxCqe(umq_buf_t *first_qbuf)
 {
     if (first_qbuf->status >= UMQ_FAKE_BUF_FC_UPDATE) {
-        UmqApi::umq_buf_free(first_qbuf);
+        if (first_qbuf->alloc_state != 0) {
+            UmqApi::umq_buf_free(first_qbuf);
+        } else {
+            UBS_VLOG_WARN("skip FC UPDATE release: qbuf already returned to pool (head %p)\n", first_qbuf);
+        }
         return;
     }
     umq_buf_t *cur_qbuf = first_qbuf;
     umq_buf_t *last_qbuf = nullptr;
+    /* 与 ProcessTxCqe 同源：链首已归还则整体跳过，不再走已污染的链 */
+    if (first_qbuf->alloc_state == 0) {
+        UBS_VLOG_WARN("skip error TX CQE processing: chain already returned to pool (head %p)\n", first_qbuf);
+        return;
+    }
     int64_t left_size = (int64_t)cur_qbuf->total_data_size;
     while (cur_qbuf != nullptr && left_size > 0) {
         left_size -= cur_qbuf->data_size;
@@ -475,7 +505,10 @@ void UmqTxHelper::ProcessErrorTxCqe(umq_buf_t *first_qbuf)
         }
         Block *block = DataToBlock(cur_qbuf->buf_data);
         if (block != nullptr) {
-            block->DecRef();
+            /* 与 ProcessTxCqe 同源的双释放修复：当前 qbuf 节点已被前一轮归还则跳过 DecRef */
+            if (cur_qbuf->alloc_state != 0) {
+                block->DecRef();
+            }
         } else {
             UBS_VLOG_ERR("failed to locate brpc block for error TX CQE data %p\n", cur_qbuf->buf_data);
         }
@@ -486,9 +519,14 @@ void UmqTxHelper::ProcessErrorTxCqe(umq_buf_t *first_qbuf)
     if (last_qbuf != nullptr) {
         QBUF_LIST_NEXT(last_qbuf) = nullptr;
     }
-    PROF_START(UMQ_BUF_FREE);
-    UmqApi::umq_buf_free(first_qbuf);
-    PROF_END(UMQ_BUF_FREE, true);
+    /* 同一发送链被重发复用 user_ctx 后可能二次回收：链首已在 pool 中则整体跳过 */
+    if (first_qbuf->alloc_state != 0) {
+        PROF_START(UMQ_BUF_FREE);
+        UmqApi::umq_buf_free(first_qbuf);
+        PROF_END(UMQ_BUF_FREE, true);
+    } else {
+        UBS_VLOG_WARN("skip chain release: error TX CQE chain already returned to pool (head %p)\n", first_qbuf);
+    }
 }
 
 void UmqTxHelper::HandleRnrNotify(Socket *sock, umq_buf_t *buf, std::unordered_set<int> &rnr_notify_fds)

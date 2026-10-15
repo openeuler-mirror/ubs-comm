@@ -70,6 +70,8 @@ static int MockCfgGetFail(uint64_t umqh, umq_cfg_get_t *cfg)
 static umq_buf_t *MockBufAlloc(uint32_t request_size, uint32_t request_qbuf_num, uint64_t umqh,
                                umq_alloc_option_t *option)
 {
+    /* 生产语义:pool 返回的 qbuf 均为已分配(alloc_state=1),双释放守卫按此判存活 */
+    g_fakeRxBuf.alloc_state = 1;
     return &g_fakeRxBuf;
 }
 

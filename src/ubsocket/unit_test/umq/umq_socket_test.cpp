@@ -196,6 +196,8 @@ static void MockBufFreeCount(umq_buf_t *buf)
 static umq_buf_t *InitBatchBuf(umq_buf_t *buf, uint32_t sn)
 {
     memset(buf, 0, sizeof(umq_buf_t));
+    /* 生产语义:在途 qbuf 均为已分配(alloc_state=1),双释放守卫按此判存活 */
+    buf->alloc_state = 1;
     auto *pro = reinterpret_cast<umq_buf_pro_t *>(buf->qbuf_ext);
     memset(pro, 0, sizeof(umq_buf_pro_t));
     pro->imm.user_data = sn;

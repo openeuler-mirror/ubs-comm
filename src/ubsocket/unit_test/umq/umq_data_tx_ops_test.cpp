@@ -358,6 +358,8 @@ protected:
     void InitQbuf(umq_buf_t *qbuf, umq_buf_pro_t *pro, char *data, umq_buf_t *headQbuf)
     {
         std::memset(qbuf, 0, sizeof(*qbuf));
+        /* 生产语义:在途 qbuf 均为已分配(alloc_state=1),双释放守卫按此判存活 */
+        qbuf->alloc_state = 1;
         std::memset(pro, 0, sizeof(*pro));
         std::memcpy(qbuf->qbuf_ext, pro, sizeof(*pro));
         qbuf->qbuf_next = nullptr;
