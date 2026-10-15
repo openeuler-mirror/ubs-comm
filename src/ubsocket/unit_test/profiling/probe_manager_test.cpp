@@ -37,6 +37,8 @@ struct ProbeBuf {
 
     ProbeBuf(uint32_t type, uint64_t userData = PROBE_USER_DATA_ID)
     {
+        /* 生产语义:pool 返回的 qbuf 均为已分配(alloc_state=1),双释放守卫按此判存活 */
+        buf.alloc_state = 1;
         std::memcpy(buf.qbuf_ext, &pro, sizeof(pro));
         buf.buf_data = reinterpret_cast<char *>(&info);
         reinterpret_cast<umq_buf_pro_t *>(buf.qbuf_ext)->imm.user_data = userData;

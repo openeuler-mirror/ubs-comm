@@ -541,6 +541,7 @@ TEST_F(UmqShareJfrEpollRunnerOpsTest, ProcessOneEvent_SubUmqSuccessBuffer_Return
     UmqSocketPtr socket = MakeDataPlaneSocket();
     ASSERT_NE(socket->GetRxOps(), nullptr);
     umq_buf_t buffer{};
+    buffer.alloc_state = 1; /* 生产语义:在途 qbuf 均为已分配,双释放守卫按此判存活 */
     g_pollBuf = &buffer;
     epoll_event event = MakeSubUmqEvent(socket.Get());
     MOCKER_CPP(::umq_poll).expects(once()).will(invoke(PollOneBuffer));
@@ -557,6 +558,7 @@ TEST_F(UmqShareJfrEpollRunnerOpsTest, HandleSubUmqPollBuffers_FcUpdate_WakesTxAn
     UmqSocketPtr socket = MakeDataPlaneSocket();
     ASSERT_NE(socket->GetTxOps(), nullptr);
     umq_buf_t buffer{};
+    buffer.alloc_state = 1; /* 生产语义:在途 qbuf 均为已分配,双释放守卫按此判存活 */
     buffer.status = UMQ_FAKE_BUF_FC_UPDATE;
     buffer.qbuf_next = &buffer;
     umq_buf_t *buffers[] = {&buffer};
@@ -575,6 +577,7 @@ TEST_F(UmqShareJfrEpollRunnerOpsTest, HandleSubUmqPollBuffers_ErrorStatus_Handle
     UmqSocketPtr socket = MakeDataPlaneSocket();
     ASSERT_NE(socket->GetRxOps(), nullptr);
     umq_buf_t buffer{};
+    buffer.alloc_state = 1; /* 生产语义:在途 qbuf 均为已分配,双释放守卫按此判存活 */
     buffer.status = UMQ_BUF_UNSUPPORTED_OPCODE_ERR;
     buffer.qbuf_next = &buffer;
     umq_buf_t *buffers[] = {&buffer};
@@ -595,6 +598,7 @@ TEST_F(UmqShareJfrEpollRunnerOpsTest, SiftSocketEvents_FcErrorBuffer_FreesWithou
     FlashDynamicBitSet socketFds(ArraySet<Socket>::GetInstance().Capacity());
     std::vector<SocketPtr> sockets;
     umq_buf_t buffer{};
+    buffer.alloc_state = 1; /* 生产语义:在途 qbuf 均为已分配,双释放守卫按此判存活 */
     buffer.status = UMQ_FAKE_BUF_FC_ERR;
     buffer.qbuf_next = &buffer;
     umq_buf_t *buffers[] = {&buffer};
@@ -612,6 +616,7 @@ TEST_F(UmqShareJfrEpollRunnerOpsTest, HandleSubUmqPollBuffers_SuccessBuffer_Does
     UmqShareJfrEpollRunnerOps ops;
     UmqSocket socket(TEST_EVENT_FD);
     umq_buf_t buffer{};
+    buffer.alloc_state = 1; /* 生产语义:在途 qbuf 均为已分配,双释放守卫按此判存活 */
     umq_buf_t *buffers[] = {&buffer};
     MOCKER_CPP(::umq_buf_free).expects(exactly(0));
 
@@ -627,6 +632,7 @@ TEST_F(UmqShareJfrEpollRunnerOpsTest, SiftSocketEvents_FcUpdateForMissingSocket_
     FlashDynamicBitSet socketFds(ArraySet<Socket>::GetInstance().Capacity());
     std::vector<SocketPtr> sockets;
     umq_buf_t buffer{};
+    buffer.alloc_state = 1; /* 生产语义:在途 qbuf 均为已分配,双释放守卫按此判存活 */
     buffer.status = UMQ_FAKE_BUF_FC_UPDATE;
     auto *properties = reinterpret_cast<umq_buf_pro_t *>(buffer.qbuf_ext);
     properties->umq_ctx = TEST_EVENT_FD;
@@ -647,6 +653,7 @@ TEST_F(UmqShareJfrEpollRunnerOpsTest, SiftSocketEvents_FcUpdateForRegisteredSock
     UmqSocketPtr socket = MakeRef<UmqSocket>(TEST_EVENT_FD);
     ArraySet<Socket>::GetInstance().OverrideItem(TEST_EVENT_FD, socket.Get());
     umq_buf_t buffer{};
+    buffer.alloc_state = 1; /* 生产语义:在途 qbuf 均为已分配,双释放守卫按此判存活 */
     buffer.status = UMQ_FAKE_BUF_FC_UPDATE;
     auto *properties = reinterpret_cast<umq_buf_pro_t *>(buffer.qbuf_ext);
     properties->umq_ctx = TEST_EVENT_FD;
@@ -666,6 +673,7 @@ TEST_F(UmqShareJfrEpollRunnerOpsTest, SiftSocketEvents_DataForMissingSocket_Skip
     FlashDynamicBitSet socketFds(ArraySet<Socket>::GetInstance().Capacity());
     std::vector<SocketPtr> sockets;
     umq_buf_t buffer{};
+    buffer.alloc_state = 1; /* 生产语义:在途 qbuf 均为已分配,双释放守卫按此判存活 */
     auto *properties = reinterpret_cast<umq_buf_pro_t *>(buffer.qbuf_ext);
     properties->umq_ctx = TEST_EVENT_FD;
     umq_buf_t *buffers[] = {&buffer};
@@ -686,6 +694,7 @@ TEST_F(UmqShareJfrEpollRunnerOpsTest, SiftSocketEvents_DataForClosedSocket_Frees
     socket->State(SOCK_STAT_CLOSE);
     ArraySet<Socket>::GetInstance().OverrideItem(TEST_EVENT_FD, socket.Get());
     umq_buf_t buffer{};
+    buffer.alloc_state = 1; /* 生产语义:在途 qbuf 均为已分配,双释放守卫按此判存活 */
     auto *properties = reinterpret_cast<umq_buf_pro_t *>(buffer.qbuf_ext);
     properties->umq_ctx = TEST_EVENT_FD;
     buffer.qbuf_next = &buffer;
@@ -708,6 +717,7 @@ TEST_F(UmqShareJfrEpollRunnerOpsTest, SiftSocketEvents_BigControlForClosedSocket
     socket->State(SOCK_STAT_CLOSE);
     ArraySet<Socket>::GetInstance().OverrideItem(TEST_EVENT_FD, socket.Get());
     umq_buf_t buffer{};
+    buffer.alloc_state = 1; /* 生产语义:在途 qbuf 均为已分配,双释放守卫按此判存活 */
     auto *properties = reinterpret_cast<umq_buf_pro_t *>(buffer.qbuf_ext);
     properties->umq_ctx = TEST_EVENT_FD;
     properties->imm_data = proto::mark_big_ctrl(0);
@@ -733,6 +743,7 @@ TEST_F(UmqShareJfrEpollRunnerOpsTest, SiftSocketEvents_ReadDoneControl_ConsumesW
     control.type = UBS_READ_DONE;
     control.total_len = sizeof(control);
     umq_buf_t buffer{};
+    buffer.alloc_state = 1; /* 生产语义:在途 qbuf 均为已分配,双释放守卫按此判存活 */
     buffer.buf_data = reinterpret_cast<char *>(&control);
     buffer.data_size = sizeof(control);
     auto *properties = reinterpret_cast<umq_buf_pro_t *>(buffer.qbuf_ext);
@@ -763,6 +774,7 @@ TEST_F(UmqShareJfrEpollRunnerOpsTest, SiftSocketEvents_ReadDoneControlWithTxOps_
     control.type = UBS_READ_DONE;
     control.total_len = sizeof(control);
     umq_buf_t buffer{};
+    buffer.alloc_state = 1; /* 生产语义:在途 qbuf 均为已分配,双释放守卫按此判存活 */
     buffer.buf_data = reinterpret_cast<char *>(&control);
     buffer.data_size = sizeof(control);
     auto *properties = reinterpret_cast<umq_buf_pro_t *>(buffer.qbuf_ext);
@@ -787,6 +799,7 @@ TEST_F(UmqShareJfrEpollRunnerOpsTest, SiftSocketEvents_OpenSocketWithoutRxQueue_
     UmqSocketPtr socket = MakeRef<UmqSocket>(TEST_EVENT_FD);
     ArraySet<Socket>::GetInstance().OverrideItem(TEST_EVENT_FD, socket.Get());
     umq_buf_t buffer{};
+    buffer.alloc_state = 1; /* 生产语义:在途 qbuf 均为已分配,双释放守卫按此判存活 */
     auto *properties = reinterpret_cast<umq_buf_pro_t *>(buffer.qbuf_ext);
     properties->umq_ctx = TEST_EVENT_FD;
     umq_buf_t *buffers[] = {&buffer};
@@ -802,6 +815,7 @@ TEST_F(UmqShareJfrEpollRunnerOpsTest, RxPollQuantum_FcOnlyBatch_DoesNotCountOrRe
 {
     UmqShareJfrEpollRunnerOps ops;
     umq_buf_t buffer{};
+    buffer.alloc_state = 1; /* 生产语义:在途 qbuf 均为已分配,双释放守卫按此判存活 */
     buffer.status = UMQ_FAKE_BUF_FC_ERR_FATAL;
     g_pollBuf = &buffer;
     int totalPolled = 3;
@@ -819,6 +833,7 @@ TEST_F(UmqShareJfrEpollRunnerOpsTest, RxPollQuantum_DataForMissingSocket_CountsB
 {
     UmqShareJfrEpollRunnerOps ops;
     umq_buf_t buffer{};
+    buffer.alloc_state = 1; /* 生产语义:在途 qbuf 均为已分配,双释放守卫按此判存活 */
     buffer.data_size = 64;
     auto *properties = reinterpret_cast<umq_buf_pro_t *>(buffer.qbuf_ext);
     properties->umq_ctx = TEST_EVENT_FD;
@@ -861,6 +876,7 @@ TEST_F(UmqShareJfrEpollRunnerOpsTest, RxPollQuantum_RefillPostFails_MapsErrnoAnd
     auto *properties = reinterpret_cast<umq_buf_pro_t *>(input.qbuf_ext);
     properties->umq_ctx = TEST_EVENT_FD;
     umq_buf_t refill{};
+    refill.alloc_state = 1; /* 生产语义:在途 qbuf 均为已分配,双释放守卫按此判存活 */
     g_pollBuf = &input;
     g_badBuf = &refill;
     int totalPolled = 0;
@@ -1034,6 +1050,7 @@ TEST_F(UmqShareJfrEpollRunnerOpsTest, ProcessShareJfrEvent_FcOnlyWithoutRearm_Re
     UmqShareJfrEpollRunnerOps ops;
     ops.jfr_main_umq_[TEST_EVENT_FD] = TEST_UMQ_HANDLE;
     umq_buf_t buffer{};
+    buffer.alloc_state = 1; /* 生产语义:在途 qbuf 均为已分配,双释放守卫按此判存活 */
     buffer.status = UMQ_FAKE_BUF_FC_ERR;
     g_pollBuf = &buffer;
     epoll_event event = MakeRunnerEvent(RUNNER_EVENT_TYPE_SHARE_JFR_RETRY);
@@ -1049,6 +1066,7 @@ TEST_F(UmqShareJfrEpollRunnerOpsTest, ProcessShareJfrEvent_RearmWithoutEvents_Re
     UmqShareJfrEpollRunnerOps ops;
     ops.jfr_main_umq_[TEST_EVENT_FD] = TEST_UMQ_HANDLE;
     umq_buf_t buffer{};
+    buffer.alloc_state = 1; /* 生产语义:在途 qbuf 均为已分配,双释放守卫按此判存活 */
     buffer.status = UMQ_FAKE_BUF_FC_ERR_FATAL;
     g_pollBuf = &buffer;
     epoll_event event = MakeRunnerEvent(RUNNER_EVENT_TYPE_SHARE_JFR);
@@ -1071,6 +1089,7 @@ TEST_F(UmqShareJfrEpollRunnerOpsTest, ProcessShareJfrEvent_TraceAndBatchThreshol
     socket->State(SOCK_STAT_CLOSE);
     ArraySet<Socket>::GetInstance().OverrideItem(TEST_EVENT_FD, socket.Get());
     umq_buf_t buffer{};
+    buffer.alloc_state = 1; /* 生产语义:在途 qbuf 均为已分配,双释放守卫按此判存活 */
     buffer.data_size = 64;
     auto *properties = reinterpret_cast<umq_buf_pro_t *>(buffer.qbuf_ext);
     properties->umq_ctx = TEST_EVENT_FD;
@@ -1094,6 +1113,7 @@ TEST_F(UmqShareJfrEpollRunnerOpsTest, ProcessShareJfrEvent_RearmFailsAfterSocket
     socket->State(SOCK_STAT_CLOSE);
     ArraySet<Socket>::GetInstance().OverrideItem(TEST_EVENT_FD, socket.Get());
     umq_buf_t buffer{};
+    buffer.alloc_state = 1; /* 生产语义:在途 qbuf 均为已分配,双释放守卫按此判存活 */
     buffer.data_size = 64;
     auto *properties = reinterpret_cast<umq_buf_pro_t *>(buffer.qbuf_ext);
     properties->umq_ctx = TEST_EVENT_FD;
@@ -1117,6 +1137,7 @@ TEST_F(UmqShareJfrEpollRunnerOpsTest, ProcessOneEvent_UnifiedPostRearmData_LogsB
     GlobalSetting::UBS_TX_UNIFIED_POLL_ENABLED = true;
     GlobalSetting::UBS_RX_BATCH_PRINT_THRESHOLD = 1;
     umq_buf_t buffer{};
+    buffer.alloc_state = 1; /* 生产语义:在途 qbuf 均为已分配,双释放守卫按此判存活 */
     buffer.data_size = 64;
     auto *properties = reinterpret_cast<umq_buf_pro_t *>(buffer.qbuf_ext);
     properties->umq_ctx = TEST_EVENT_FD;
@@ -1136,6 +1157,7 @@ TEST_F(UmqShareJfrEpollRunnerOpsTest, RunUnifiedActiveLoop_RxAlwaysProgresses_St
     UmqShareJfrEpollRunnerOps ops;
     GlobalSetting::UBS_SHARE_JFR_LOOP_POLL_ENABLED = true;
     umq_buf_t buffer{};
+    buffer.alloc_state = 1; /* 生产语义:在途 qbuf 均为已分配,双释放守卫按此判存活 */
     buffer.status = UMQ_FAKE_BUF_FC_ERR;
     g_pollBuf = &buffer;
     MOCKER_CPP(::umq_poll).expects(exactly(64)).will(invoke(PollOneBuffer));
@@ -1223,6 +1245,7 @@ TEST_F(UmqShareJfrEpollRunnerOpsTest, PollMainUmqRxAll_RegisteredHandleWithBuffe
     UmqShareJfrEpollRunnerOps ops;
     ops.jfr_main_umq_list_ = {TEST_UMQ_HANDLE};
     umq_buf_t buffer{};
+    buffer.alloc_state = 1; /* 生产语义:在途 qbuf 均为已分配,双释放守卫按此判存活 */
     buffer.status = UMQ_FAKE_BUF_FC_ERR;
     g_pollBuf = &buffer;
     MOCKER_CPP(::umq_poll).expects(once()).will(invoke(PollOneBuffer));

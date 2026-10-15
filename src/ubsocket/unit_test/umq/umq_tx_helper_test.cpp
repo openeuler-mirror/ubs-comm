@@ -156,6 +156,11 @@ protected:
         std::memset(&m_pro, 0, sizeof(m_pro));
         std::memcpy(m_qbuf.qbuf_ext, &m_pro, sizeof(m_pro));
         m_qbuf.qbuf_next = nullptr;
+        /* 生产语义:在途 CQE 的 qbuf 均为已分配(alloc_state=1)。
+         * ProcessTxCqe/ProcessErrorTxCqe 入口按链首 alloc_state 整体跳过
+         * 重复回收,默认 FREE 会让正常用例被守卫拦截。skip 场景用例显式
+         * 覆写为 0。 */
+        m_qbuf.alloc_state = 1;
     }
 
     /* 基础 qbuf/pro 对（status=0、无链、无 data）——测试按需覆盖字段。 */
@@ -324,6 +329,7 @@ TEST_F(UmqTxHelperTest, PollUmqTx_CqeErrorStatus_InvokesCallbackAndIncrementsWrC
     UmqTxHelper::PollArgs args(TEST_HANDLE, poll_option, err_code);
     umq_buf_t *cqe = MakeBaseQbuf();
     cqe->status = UMQ_BUF_UNSUPPORTED_OPCODE_ERR;
+    cqe->alloc_state = 1; /* QBUF_ALLOC_STATE_ALLOCATED — 默认 memset 清零为 0(FREE),需显式设为 ALLOCATED */
     g_pollNum = 1;
     g_cqeBufs[0] = cqe;
     int callbackCount = 0;
@@ -404,6 +410,7 @@ TEST_F(UmqTxHelperTest, PollUmqTx_CqeRnrBackpressureDisabled_GoesErrorPath)
     GlobalSetting::UBS_RNR_BACKPRESSURE_ENABLED = false;
     umq_buf_t *cqe = MakeBaseQbuf();
     cqe->status = UMQ_BUF_RNR_RETRY_CNT_EXC_ERR;
+    cqe->alloc_state = 1; /* QBUF_ALLOC_STATE_ALLOCATED — 默认 memset 清零为 0(FREE),需显式设为 ALLOCATED */
     MakeBasePro()->umq_ctx = TEST_FD;
     g_pollNum = 1;
     g_cqeBufs[0] = cqe;
@@ -433,6 +440,7 @@ TEST_F(UmqTxHelperTest, PollUmqTx_CqeRnrAdjacentAckTimeout_GoesErrorPath)
     UmqTxHelper::PollArgs args(TEST_HANDLE, poll_option, err_code);
     umq_buf_t *cqe = MakeBaseQbuf();
     cqe->status = UMQ_BUF_ACK_TIMEOUT_ERR; /* RNR(10) 相邻值 9 + flag on → 非 RNR 路径 */
+    cqe->alloc_state = 1; /* QBUF_ALLOC_STATE_ALLOCATED — 默认 memset 清零为 0(FREE),需显式设为 ALLOCATED */
     g_pollNum = 1;
     g_cqeBufs[0] = cqe;
 
@@ -455,6 +463,7 @@ TEST_F(UmqTxHelperTest, PollUmqTx_CqeRnrAdjacentWrFlush_GoesErrorPath)
     UmqTxHelper::PollArgs args(TEST_HANDLE, poll_option, err_code);
     umq_buf_t *cqe = MakeBaseQbuf();
     cqe->status = UMQ_BUF_WR_FLUSH_ERR; /* RNR(10) 相邻值 11 + flag on → 非 RNR 路径 */
+    cqe->alloc_state = 1; /* QBUF_ALLOC_STATE_ALLOCATED — 默认 memset 清零为 0(FREE),需显式设为 ALLOCATED */
     g_pollNum = 1;
     g_cqeBufs[0] = cqe;
 
@@ -523,6 +532,7 @@ TEST_F(UmqTxHelperTest, PollUmqTx_NormalCqe_UpdatesTxQueueAvailAndNotifies)
     RegisterSocket(sock);
     WireTxOps(sock);
     umq_buf_t *cqe = MakeBaseQbuf();
+    cqe->alloc_state = 1; /* QBUF_ALLOC_STATE_ALLOCATED — 默认 memset 清零为 0(FREE),需显式设为 ALLOCATED */
     MakeBasePro()->user_ctx = reinterpret_cast<uint64_t>(cqe); /* 单 WR 单 qbuf 链 */
     MakeBasePro()->umq_ctx = TEST_FD;                          /* 未传 args.sock → fd 取自 umq_ctx */
     g_pollNum = 1;
@@ -662,6 +672,7 @@ TEST_F(UmqTxHelperTest, ProcessTxCqe_SingleWrNormalBlock_DecrefsAndFrees)
     cqe->data_size = TEST_DATA_SIZE;
     cqe->buf_data = reinterpret_cast<char *>(block); /* DataToBlock 从返回 qbuf 的 buf_data 提取 Block */
     cqe->mempool_without_data = 1; /* without_data qbuf → ProcessTxCqe calls DataToBlock + DecRef */
+    cqe->alloc_state = 1; /* QBUF_ALLOC_STATE_ALLOCATED — 默认 memset 清零为 0(FREE),需显式设为 ALLOCATED */
     g_dataToHeadReturn = cqe;
 
     MOCKER_CPP(::umq_data_to_head).stubs().will(invoke(&MockUmqDataToHead));
@@ -685,6 +696,7 @@ TEST_F(UmqTxHelperTest, ProcessTxCqe_CoalescedSmall_SkipsDecRef)
     cqe->data_size = TEST_DATA_SIZE;
     cqe->mempool_without_data = 0;
     cqe->buf_data = reinterpret_cast<char *>(&m_qbuf);
+    cqe->alloc_state = 1; /* QBUF_ALLOC_STATE_ALLOCATED — 默认 memset 清零为 0(FREE),需显式设为 ALLOCATED */
     g_dataToHeadReturn = cqe;
 
     MOCKER_CPP(::umq_data_to_head).stubs().will(invoke(&MockUmqDataToHead));
@@ -717,11 +729,15 @@ TEST_F(UmqTxHelperTest, ProcessTxCqe_MultiQbufSingleWr_DecrefsAll)
     qbuf1.buf_data = reinterpret_cast<char *>(&qbuf1);
     qbuf1.qbuf_next = &qbuf2;
     qbuf1.mempool_without_data = 1; /* without_data qbuf → DataToBlock + DecRef */
+    qbuf1.alloc_state = 1; /* QBUF_ALLOC_STATE_ALLOCATED — 默认 memset 清零为 0(FREE),需显式设为 ALLOCATED */
     qbuf2.data_size = TEST_DATA_SIZE - TEST_DATA_SIZE_SMALL / 2 + 10;
     qbuf2.buf_data = reinterpret_cast<char *>(&qbuf2);
     qbuf2.mempool_without_data = 1; /* without_data qbuf → DataToBlock + DecRef */
+    qbuf2.alloc_state = 1; /* QBUF_ALLOC_STATE_ALLOCATED — 默认 memset 清零为 0(FREE),需显式设为 ALLOCATED */
     head1.buf_data = reinterpret_cast<char *>(block1); /* 每个 qbuf 映射到自己的 Block */
+    head1.alloc_state = 1;
     head2.buf_data = reinterpret_cast<char *>(block2);
+    head2.alloc_state = 1;
     g_dataToHeadByData[&qbuf1] = &head1;
     g_dataToHeadByData[&qbuf2] = &head2;
 
@@ -758,12 +774,16 @@ TEST_F(UmqTxHelperTest, ProcessTxCqe_MultiWrChain_ReturnsWrCount)
     wr1.buf_data = reinterpret_cast<char *>(&wr1);
     wr1.qbuf_next = &wr2;
     wr1.mempool_without_data = 1; /* without_data qbuf → DataToBlock + DecRef */
+    wr1.alloc_state = 1; /* QBUF_ALLOC_STATE_ALLOCATED — 默认 memset 清零为 0(FREE),需显式设为 ALLOCATED */
     wr2.total_data_size = TEST_DATA_SIZE_SMALL;
     wr2.data_size = TEST_DATA_SIZE_SMALL;
     wr2.buf_data = reinterpret_cast<char *>(&wr2);
     wr2.mempool_without_data = 1; /* without_data qbuf → DataToBlock + DecRef */
+    wr2.alloc_state = 1; /* QBUF_ALLOC_STATE_ALLOCATED — 默认 memset 清零为 0(FREE),需显式设为 ALLOCATED */
     head1.buf_data = reinterpret_cast<char *>(block1);
+    head1.alloc_state = 1;
     head2.buf_data = reinterpret_cast<char *>(block2);
+    head2.alloc_state = 1;
     g_dataToHeadByData[&wr1] = &head1;
     g_dataToHeadByData[&wr2] = &head2;
 
@@ -788,6 +808,7 @@ TEST_F(UmqTxHelperTest, ProcessTxCqe_DataToBlockNull_LogsErrorAndFrees)
     cqe->data_size = TEST_DATA_SIZE;
     cqe->buf_data = reinterpret_cast<char *>(&m_qbuf);
     cqe->mempool_without_data = 1; /* without_data qbuf → ProcessTxCqe calls DataToBlock (returns null) */
+    cqe->alloc_state = 1; /* QBUF_ALLOC_STATE_ALLOCATED — 默认 memset 清零为 0(FREE),需显式设为 ALLOCATED */
     g_dataToHeadReturn = nullptr; /* ::umq_data_to_head 返回空 → 定位不到 Block */
 
     MOCKER_CPP(::umq_data_to_head).stubs().will(invoke(&MockUmqDataToHead));
@@ -807,6 +828,7 @@ TEST_F(UmqTxHelperTest, ProcessTxCqe_ReadOpLeftSizeZero_NoDecRefAndFrees)
     cqe->total_data_size = 0; /* read OP: left_size 初始为 0,while 循环不执行 */
     cqe->data_size = 0;
     cqe->buf_data = reinterpret_cast<char *>(block);
+    cqe->alloc_state = 1; /* QBUF_ALLOC_STATE_ALLOCATED — 默认 memset 清零为 0(FREE),需显式设为 ALLOCATED */
 
     MOCKER_CPP(::umq_buf_free).stubs().will(invoke(&MockUmqBufFree));
 
@@ -816,6 +838,77 @@ TEST_F(UmqTxHelperTest, ProcessTxCqe_ReadOpLeftSizeZero_NoDecRefAndFrees)
     EXPECT_EQ(block->nshared.load(std::memory_order_relaxed), 2); /* 无 DecRef */
     EXPECT_EQ(g_freedBuf, cqe);
     block->~Block();
+    GlobalMockObject::verify();
+}
+
+/* ==================== ProcessTxCqe: 双释放场景 ==================== */
+
+TEST_F(UmqTxHelperTest, ProcessTxCqe_DataQbufAlreadyFree_SkipsDecRefButFreesChain)
+{
+    alignas(alignof(Block)) char storage[sizeof(Block)] = {};
+    Block *block = new (storage) Block(reinterpret_cast<char *>(&m_qbuf), SIZE_4K, 2);
+    umq_buf_t *cqe = MakeBaseQbuf();
+    cqe->total_data_size = TEST_TOTAL_SIZE;
+    cqe->data_size = TEST_DATA_SIZE;
+    cqe->buf_data = reinterpret_cast<char *>(block);
+    cqe->mempool_without_data = 1;
+    cqe->alloc_state = 0; /* QBUF_ALLOC_STATE_FREE — 数据承载池块已被前一轮归还 */
+    g_dataToHeadReturn = cqe;
+
+    MOCKER_CPP(::umq_data_to_head).stubs().will(invoke(&MockUmqDataToHead));
+    MOCKER_CPP(::umq_buf_free).stubs().will(invoke(&MockUmqBufFree));
+
+    int ret = UmqTxHelper::ProcessTxCqe(cqe, cqe, nullptr, true);
+    EXPECT_EQ(ret, 0); /* 链首 FREE → 入口整体跳过,零副作用(含 wr_cnt) */
+    EXPECT_EQ(block->nshared.load(std::memory_order_relaxed), 2); /* 跳过 DecRef */
+    EXPECT_EQ(g_bufFreeCount, 0); /* 链首也已 FREE,跳过整链 free */
+    block->~Block();
+    GlobalMockObject::verify();
+}
+
+TEST_F(UmqTxHelperTest, ProcessTxCqe_HeadQbufAlreadyFree_SkipsChainFreeButDecRefs)
+{
+    alignas(alignof(Block)) char storage[sizeof(Block)] = {};
+    Block *block = new (storage) Block(reinterpret_cast<char *>(&m_qbuf), SIZE_4K, 2);
+    umq_buf_t *cqe = MakeBaseQbuf();
+    cqe->total_data_size = TEST_TOTAL_SIZE;
+    cqe->data_size = TEST_DATA_SIZE;
+    cqe->buf_data = reinterpret_cast<char *>(block);
+    cqe->mempool_without_data = 1;
+    cqe->alloc_state = 1; /* QBUF_ALLOC_STATE_ALLOCATED — 链首正常,但数据池块已被归还 */
+    g_dataToHeadReturn = cqe;
+    umq_buf_t data_head = {};
+    data_head.alloc_state = 0; /* QBUF_ALLOC_STATE_FREE — 数据池块已被前一轮归还,跳过 DecRef */
+    g_dataToHeadByData[reinterpret_cast<char *>(block)] = &data_head;
+
+    MOCKER_CPP(::umq_data_to_head).stubs().will(invoke(&MockUmqDataToHead));
+    MOCKER_CPP(::umq_buf_free).stubs().will(invoke(&MockUmqBufFree));
+
+    int ret = UmqTxHelper::ProcessTxCqe(cqe, cqe, nullptr, true);
+    EXPECT_EQ(ret, 1);
+    EXPECT_EQ(block->nshared.load(std::memory_order_relaxed), 2); /* 数据池块 FREE,跳过 DecRef */
+    EXPECT_EQ(g_bufFreeCount, 1); /* 链首 ALLOCATED,正常整链 free */
+    EXPECT_EQ(g_freedBuf, cqe);
+    block->~Block();
+    GlobalMockObject::verify();
+}
+
+TEST_F(UmqTxHelperTest, ProcessTxCqe_DataQbufNull_SkipsDecRefAndFreesChain)
+{
+    umq_buf_t *cqe = MakeBaseQbuf();
+    cqe->total_data_size = TEST_TOTAL_SIZE;
+    cqe->data_size = TEST_DATA_SIZE;
+    cqe->buf_data = reinterpret_cast<char *>(&m_qbuf);
+    cqe->mempool_without_data = 1;
+    cqe->alloc_state = 0; /* QBUF_ALLOC_STATE_FREE — 链首已 FREE */
+    g_dataToHeadReturn = nullptr;            /* 反查数据池块失败 → null 分支 */
+
+    MOCKER_CPP(::umq_data_to_head).stubs().will(invoke(&MockUmqDataToHead));
+    MOCKER_CPP(::umq_buf_free).stubs().will(invoke(&MockUmqBufFree));
+
+    int ret = UmqTxHelper::ProcessTxCqe(cqe, cqe, nullptr, true);
+    EXPECT_EQ(ret, 0); /* 链首 FREE → 入口整体跳过,零副作用(含 wr_cnt) */
+    EXPECT_EQ(g_bufFreeCount, 0); /* 链首已 FREE,跳过整链 free */
     GlobalMockObject::verify();
 }
 
@@ -845,6 +938,7 @@ TEST_F(UmqTxHelperTest, HandleTxCqeError_NormalError_IncrementsAndFrees)
     cqe->data_size = TEST_DATA_SIZE;
     cqe->buf_data = nullptr; /* DataToBlock → 返回 qbuf 的 buf_data==nullptr → 定位失败日志路径 */
     cqe->mempool_without_data = 1; /* without_data qbuf → ProcessErrorTxCqe calls DataToBlock */
+    cqe->alloc_state = 1; /* QBUF_ALLOC_STATE_ALLOCATED — 默认 memset 清零为 0(FREE),需显式设为 ALLOCATED */
     int wr_cnt = 5;
     g_dataToHeadReturn = cqe;
 
@@ -1151,6 +1245,7 @@ TEST_F(UmqTxHelperTest, ProcessErrorTxCqe_FcUpdateStatus_DirectFreeNoChain)
     cqe->total_data_size = TEST_TOTAL_SIZE;
     cqe->data_size = TEST_DATA_SIZE;
     cqe->buf_data = reinterpret_cast<char *>(&m_qbuf);
+    cqe->alloc_state = 1; /* QBUF_ALLOC_STATE_ALLOCATED — 默认 memset 清零为 0(FREE),需显式设为 ALLOCATED */
 
     MOCKER_CPP(::umq_buf_free).stubs().will(invoke(&MockUmqBufFree));
     MOCKER_CPP(::umq_data_to_head).expects(never()); /* 不走链,不定位 Block */
@@ -1166,6 +1261,7 @@ TEST_F(UmqTxHelperTest, ProcessErrorTxCqe_FcErrStatus_DirectFree)
 {
     umq_buf_t *cqe = MakeBaseQbuf();
     cqe->status = UMQ_FAKE_BUF_FC_ERR; /* 193: 相邻值(>= 192)同样直接 free */
+    cqe->alloc_state = 1; /* QBUF_ALLOC_STATE_ALLOCATED — 默认 memset 清零为 0(FREE),需显式设为 ALLOCATED */
 
     MOCKER_CPP(::umq_buf_free).stubs().will(invoke(&MockUmqBufFree));
 
@@ -1184,6 +1280,7 @@ TEST_F(UmqTxHelperTest, ProcessErrorTxCqe_BelowFcUpdateStatus_WalksChainAndFrees
     cqe->data_size = TEST_DATA_SIZE;
     cqe->buf_data = reinterpret_cast<char *>(block); /* DataToBlock 从返回 qbuf 的 buf_data 提取 Block */
     cqe->mempool_without_data = 1; /* without_data qbuf → ProcessErrorTxCqe calls DataToBlock + DecRef */
+    cqe->alloc_state = 1; /* QBUF_ALLOC_STATE_ALLOCATED — 默认 memset 清零为 0(FREE),需显式设为 ALLOCATED */
     g_dataToHeadReturn = cqe;
 
     MOCKER_CPP(::umq_data_to_head).stubs().will(invoke(&MockUmqDataToHead));
@@ -1206,6 +1303,7 @@ TEST_F(UmqTxHelperTest, ProcessErrorTxCqe_CoalescedSmall_SkipsDecRef)
     cqe->data_size = TEST_DATA_SIZE;
     cqe->mempool_without_data = 0;
     cqe->buf_data = reinterpret_cast<char *>(&m_qbuf);
+    cqe->alloc_state = 1; /* QBUF_ALLOC_STATE_ALLOCATED — 默认 memset 清零为 0(FREE),需显式设为 ALLOCATED */
 
     MOCKER_CPP(::umq_data_to_head).stubs().will(invoke(&MockUmqDataToHead));
     MOCKER_CPP(::umq_buf_free).stubs().will(invoke(&MockUmqBufFree));
@@ -1225,6 +1323,7 @@ TEST_F(UmqTxHelperTest, ProcessErrorTxCqe_DataToBlockNull_LogsAndFrees)
     cqe->data_size = TEST_DATA_SIZE;
     cqe->buf_data = reinterpret_cast<char *>(&m_qbuf);
     cqe->mempool_without_data = 1; /* without_data qbuf → ProcessErrorTxCqe calls DataToBlock (returns null) */
+    cqe->alloc_state = 1; /* QBUF_ALLOC_STATE_ALLOCATED — 默认 memset 清零为 0(FREE),需显式设为 ALLOCATED */
     g_dataToHeadReturn = nullptr;
 
     MOCKER_CPP(::umq_data_to_head).stubs().will(invoke(&MockUmqDataToHead));
@@ -1232,6 +1331,57 @@ TEST_F(UmqTxHelperTest, ProcessErrorTxCqe_DataToBlockNull_LogsAndFrees)
 
     UmqTxHelper::ProcessErrorTxCqe(cqe);
     EXPECT_EQ(g_bufFreeCount, 1);
+    GlobalMockObject::verify();
+}
+
+/* ==================== ProcessErrorTxCqe: 双释放场景 ==================== */
+
+TEST_F(UmqTxHelperTest, ProcessErrorTxCqe_DataQbufAlreadyFree_SkipsDecRefButFreesChain)
+{
+    alignas(alignof(Block)) char storage[sizeof(Block)] = {};
+    Block *block = new (storage) Block(reinterpret_cast<char *>(&m_qbuf), SIZE_4K, 2);
+    umq_buf_t *cqe = MakeBaseQbuf();
+    cqe->status = UMQ_BUF_UNSUPPORTED_OPCODE_ERR;
+    cqe->total_data_size = TEST_TOTAL_SIZE;
+    cqe->data_size = TEST_DATA_SIZE;
+    cqe->buf_data = reinterpret_cast<char *>(block);
+    cqe->mempool_without_data = 1;
+    cqe->alloc_state = 0; /* QBUF_ALLOC_STATE_FREE — 数据承载池块已被前一轮归还 */
+    g_dataToHeadReturn = cqe;
+
+    MOCKER_CPP(::umq_data_to_head).stubs().will(invoke(&MockUmqDataToHead));
+    MOCKER_CPP(::umq_buf_free).stubs().will(invoke(&MockUmqBufFree));
+
+    UmqTxHelper::ProcessErrorTxCqe(cqe);
+    EXPECT_EQ(block->nshared.load(std::memory_order_relaxed), 2); /* 跳过 DecRef */
+    EXPECT_EQ(g_bufFreeCount, 0); /* 链首也已 FREE,跳过整链 free */
+    block->~Block();
+    GlobalMockObject::verify();
+}
+
+TEST_F(UmqTxHelperTest, ProcessErrorTxCqe_HeadQbufAlreadyFree_SkipsChainFreeButDecRefs)
+{
+    alignas(alignof(Block)) char storage[sizeof(Block)] = {};
+    Block *block = new (storage) Block(reinterpret_cast<char *>(&m_qbuf), SIZE_4K, 2);
+    umq_buf_t *cqe = MakeBaseQbuf();
+    cqe->status = UMQ_BUF_UNSUPPORTED_OPCODE_ERR;
+    cqe->total_data_size = TEST_TOTAL_SIZE;
+    cqe->data_size = TEST_DATA_SIZE;
+    cqe->buf_data = reinterpret_cast<char *>(block);
+    cqe->mempool_without_data = 1;
+    cqe->alloc_state = 1; /* QBUF_ALLOC_STATE_ALLOCATED — 链首正常,但数据池块已被归还 */
+    g_dataToHeadReturn = cqe;
+    umq_buf_t data_head = {};
+    data_head.alloc_state = 0; /* QBUF_ALLOC_STATE_FREE — 数据池块已被前一轮归还,跳过 DecRef */
+    g_dataToHeadByData[reinterpret_cast<char *>(block)] = &data_head;
+
+    MOCKER_CPP(::umq_data_to_head).stubs().will(invoke(&MockUmqDataToHead));
+    MOCKER_CPP(::umq_buf_free).stubs().will(invoke(&MockUmqBufFree));
+
+    UmqTxHelper::ProcessErrorTxCqe(cqe);
+    EXPECT_EQ(block->nshared.load(std::memory_order_relaxed), 2); /* 数据池块 FREE,跳过 DecRef */
+    EXPECT_EQ(g_bufFreeCount, 1); /* 链首 ALLOCATED,正常整链 free */
+    block->~Block();
     GlobalMockObject::verify();
 }
 
@@ -1369,6 +1519,7 @@ TEST_F(UmqTxHelperTest, PollUmqTxForFcReturn_CqeErrorSocketMissing_LogsDebugRetu
 {
     umq_buf_t *cqe = MakeBaseQbuf();
     cqe->status = UMQ_FAKE_BUF_FC_ERR;
+    cqe->alloc_state = 1; /* QBUF_ALLOC_STATE_ALLOCATED — 默认 memset 清零为 0(FREE),需显式设为 ALLOCATED */
     MakeBasePro()->umq_ctx = TEST_FD; /* 未注册到 ArraySet → lambda 内 GetItem 空 */
     g_pollNum = 1;
     g_cqeBufs[0] = cqe;
@@ -1404,6 +1555,7 @@ TEST_F(UmqTxHelperTest, PollUmqTxForFcReturn_CqeErrorClosPorts_ShutsDownAndMarks
 
     umq_buf_t *cqe = MakeBaseQbuf();
     cqe->status = UMQ_FAKE_BUF_FC_ERR;
+    cqe->alloc_state = 1; /* QBUF_ALLOC_STATE_ALLOCATED — 默认 memset 清零为 0(FREE),需显式设为 ALLOCATED */
     MakeBasePro()->umq_ctx = TEST_FD;
     g_pollNum = 1;
     g_cqeBufs[0] = cqe;
@@ -1440,6 +1592,7 @@ TEST_F(UmqTxHelperTest, PollUmqTxForFcReturn_CqeErrorNonClos_ShutsDownOnly)
 
     umq_buf_t *cqe = MakeBaseQbuf();
     cqe->status = UMQ_FAKE_BUF_FC_ERR;
+    cqe->alloc_state = 1; /* QBUF_ALLOC_STATE_ALLOCATED — 默认 memset 清零为 0(FREE),需显式设为 ALLOCATED */
     MakeBasePro()->umq_ctx = TEST_FD;
     g_pollNum = 1;
     g_cqeBufs[0] = cqe;
@@ -1475,6 +1628,7 @@ TEST_F(UmqTxHelperTest, PollUmqTxForFcReturn_CqeErrorClosNonCooldownStatus_NoCoo
 
     umq_buf_t *cqe = MakeBaseQbuf();
     cqe->status = UMQ_BUF_UNSUPPORTED_OPCODE_ERR; /* 不在冷却集合 {2,4,9,193,194} */
+    cqe->alloc_state = 1; /* QBUF_ALLOC_STATE_ALLOCATED — 默认 memset 清零为 0(FREE),需显式设为 ALLOCATED */
     MakeBasePro()->umq_ctx = TEST_FD;
     g_pollNum = 1;
     g_cqeBufs[0] = cqe;
@@ -1510,6 +1664,7 @@ TEST_F(UmqTxHelperTest, PollUmqTx_TraceEnabled_AddsWriteTrace)
     cqe->data_size = TEST_DATA_SIZE;
     cqe->buf_data = reinterpret_cast<char *>(block);
     cqe->mempool_without_data = 1; /* without_data qbuf → ProcessTxCqe calls DataToBlock + DecRef */
+    cqe->alloc_state = 1; /* QBUF_ALLOC_STATE_ALLOCATED — 默认 memset 清零为 0(FREE),需显式设为 ALLOCATED */
     MakeBasePro()->user_ctx = reinterpret_cast<uint64_t>(cqe);
     args.sock = sock.Get();
     g_pollNum = 1;

@@ -11,6 +11,8 @@
 #ifndef UBS_COMM_DL_UMQ_API_H
 #define UBS_COMM_DL_UMQ_API_H
 
+#include "common/ubsocket_logger.h"
+
 #ifdef UMQ_DLOPEN_BACKEND_ENABLED
 
 #include "dl_api.h"
@@ -143,6 +145,15 @@ public:
 
     static void umq_buf_free(umq_buf_t *qbuf)
     {
+        /* 双释放统一防线（center guard）：alloc_state==FREE(0) 说明该 qbuf 已被
+         * 其它路径归还。此时 qbuf_next 已是 pool free-list 元数据，继续 free 会
+         * 触发 release_batch double-free 并可能沿被改写的 qbuf_next 走飞。
+         * caller 打印返回地址，可用 addr2line 定位二次释放调用点。 */
+        if (qbuf != nullptr && qbuf->alloc_state == 0) {
+            UBS_VLOG_WARN("skip qbuf release: already returned to pool (qbuf: %p, data_size: %u, caller: %p)\n", qbuf,
+                          qbuf->data_size, __builtin_return_address(0));
+            return;
+        }
         umq_buf_free_ptr(qbuf);
     }
 
@@ -553,6 +564,12 @@ public:
 
     static void umq_buf_free(umq_buf_t *qbuf)
     {
+        /* 与 dl 模式同源的双释放统一防线，见上方注释 */
+        if (qbuf != nullptr && qbuf->alloc_state == 0) {
+            UBS_VLOG_WARN("skip qbuf release: already returned to pool (qbuf: %p, data_size: %u, caller: %p)\n", qbuf,
+                          qbuf->data_size, __builtin_return_address(0));
+            return;
+        }
         ::umq_buf_free(qbuf);
     }
 

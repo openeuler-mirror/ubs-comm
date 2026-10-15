@@ -77,6 +77,9 @@ protected:
         g_returnBuf2 = nullptr;
         memset(&m_qbuf, 0, sizeof(m_qbuf));
         memset(&m_qbuf2, 0, sizeof(m_qbuf2));
+        /* 生产语义:pool 返回的 qbuf 均为已分配(alloc_state=1),双释放守卫按此判存活 */
+        m_qbuf.alloc_state = 1;
+        m_qbuf2.alloc_state = 1;
         memset(m_blockStorage, 0, sizeof(m_blockStorage));
         memset(m_bufDataStorage, 0, sizeof(m_bufDataStorage));
         memset(m_hugeDataStorage, 0, sizeof(m_hugeDataStorage));
