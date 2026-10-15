@@ -58,7 +58,7 @@ public:
         if (len < 0 || out_buf == nullptr) {
             return UBS_ERROR;
         }
-        out_str = std::string(out_buf, len);
+        out_str.append(out_buf, len);
         free(out_buf);
         return UBS_OK;
     }
