@@ -52,6 +52,9 @@
 #include "include/ubsocket_data.h"
 #include "iobuf/ubsocket_iobuf.h"
 #include "profiling/ubsocket_prof.h"
+#include "profiling/stage/ubsocket_pkg_post.h"
+#include "profiling/stage/ubsocket_process_event.h"
+#include "profiling/stage/ubsocket_stage.h"
 #include "profiling/trace/ubsocket_trace.h"
 #include "profiling/statistics/statistics_statsmgr.h"
 #include "profiling/trace/ubs_pkt_trace.h"
@@ -63,8 +66,6 @@ namespace ubs {
 
 using ock::ubs::umq::UmqSetting;
 using ock::ubs::umq::UmqSocket;
-
-namespace umq { extern uint64_t ubsocket_native_umq_post_read_loop; }
 
 /* Forward: the state references the READ transaction context and vice-versa. */
 struct UbsBigIoCtx;
@@ -1830,9 +1831,7 @@ void DoReadOffer(const SocketPtr &sock, uint64_t umqh, umq_buf_t *qbuf)
                 } else {
                     umq_io_option_t opt = TxOption();
                     PROF_START(UBS_NATIVE_UMQ_POST_READ);
-                    if (GlobalSetting::UBS_TMP_LOG_ENABLED) {
-                        ock::ubs::umq::ubsocket_native_umq_post_read_loop++;
-                    }
+                    PROC_EVENT_INC_POST_READ_LOOP();
                     ret = UmqApi::umq_post(umqh, head, &opt, &bad);
                     savedErrno = errno; /* save immediately: ENOSR branch / PROF_END may clobber errno (AGENTS.md) */
                     if (ret == -UMQ_ERR_ENOSR) {
@@ -2578,6 +2577,7 @@ bool UbsBigdata::TrySenderPost(int fd, const ubs_data_list_t *data_list, ssize_t
     ctx.batch_gen = gen;
     ctx.batch_deadline_ns = deadline_ns;
 
+    PKG_POST_SET_SEG_INFO(data_list->nsegs, small_max);
     uint16_t i = 0;
     while (i < data_list->nsegs) {
         const ubs_segment_t &s = data_list->segments[i];
@@ -2592,6 +2592,8 @@ bool UbsBigdata::TrySenderPost(int fd, const ubs_data_list_t *data_list, ssize_t
             }
             HandleLargeSegment(ctx, s, i);
             ++i;
+            PKG_POST_INC_LARGE_LOOP();
+            PKG_POST_RECORD(STAGE_POINT_POST_HANDLE_LARGE_LOOP);
         } else {
             /* s is small: scan forward for a run of consecutive small segments
              * whose cumulative payload fits the 4064B SMALL_DATA budget. A run
@@ -2613,6 +2615,8 @@ bool UbsBigdata::TrySenderPost(int fd, const ubs_data_list_t *data_list, ssize_t
                 HandleSmallSegment(ctx, s);
             }
             i = j;
+            PKG_POST_SET_SMALL_INFO(count);
+            PKG_POST_RECORD(STAGE_POINT_POST_HANDLE_SMALL_LOOP);
         }
         if (ctx.had_error) {
             UBS_VLOG_ERR("TrySenderPost prepare segment break, fd: %d, nsegs: %u, i: %u\n", fd, data_list->nsegs, i);
@@ -2691,6 +2695,8 @@ bool UbsBigdata::TrySenderPost(int fd, const ubs_data_list_t *data_list, ssize_t
     umq_buf_t *head = ctx.batch[0].buf;
     umq_buf_t *bad = nullptr;
     int ret;
+    PKG_POST_SET_POST_COUNT(post_count);
+    PKG_POST_RECORD(STAGE_POINT_POST_PRE_UMQ_POST);
     if (post_count == 0) {
         ret = -UMQ_ERR_EAGAIN; /* budget exhausted: nothing posted this round (bad=nullptr → accepted 0) */
     } else {
@@ -2761,6 +2767,8 @@ bool UbsBigdata::TrySenderPost(int fd, const ubs_data_list_t *data_list, ssize_t
             }
         }
     }
+    PKG_POST_SET_ACCEPTED_COUNT(accepted_bufs);
+    PKG_POST_RECORD(STAGE_POINT_POST_AFTER_UMQ_POST);
 
     /* Roll back the unsubmitted tail: free its bufs, undo SN reservations, and
        ReleasePinned any offer seqs in the tail. The accepted prefix is owned by

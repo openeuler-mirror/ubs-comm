@@ -28,6 +28,7 @@
 #include "include/ubsocket_data.h"
 #include "profiling/trace/ubsocket_trace.h"
 #include "profiling/trace/ubs_pkt_trace.h"
+#include "profiling/stage/ubsocket_pkg_post.h"
 #include "profiling/ubsocket_prof.h"
 #include "under_api/dl_umq_api.h"
 
@@ -67,6 +68,7 @@ extern "C" {
 
 ssize_t ubs_post(int fd, const ubs_data_list_t *data_list)
 {
+    PKG_POST_START();
     if (data_list == nullptr || (data_list->nsegs > 0 && data_list->segments == nullptr)) {
         UBS_VLOG_ERR("ubs_post data_list is invalid, fd: %d, nsegs: %u, segments: %p\n", fd, data_list->nsegs,
                      data_list->segments);

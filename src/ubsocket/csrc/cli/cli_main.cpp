@@ -134,6 +134,8 @@ int main(int argc, char *argv[])
         }
     } else if (args.command == Statistics::CLICommand::SPLIT_TRACE) {
         client.Query(args, response);
+    } else if (args.command == Statistics::CLICommand::STAGE) {
+        client.Query(args, response);
     } else {
         CLI_LOG("Invalid command\n");
     }

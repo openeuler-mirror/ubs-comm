@@ -22,6 +22,7 @@
 #include "core/umq/umq_setting.h"
 #include "include/ubsocket.h"
 #include "profiling/probe/probe_manager.h"
+#include "profiling/stage/ubsocket_stage.h"
 #include "profiling/statistics/statistics.h"
 #include "profiling/statistics/ubsocket_print_stats_mgr.h"
 #include "profiling/trace/ubs_pkt_trace.h"
@@ -234,6 +235,11 @@ UBS_API int ubsocket_init(u_init_options_t *options)
     /* Per-packet RX delivery trace (byte-offset bridge); no-op unless
      * UBS_PKT_TRACE_ENABLE is set. Starts its own flush thread. */
     UbsPktTraceStart();
+
+    if (GlobalSetting::UBS_TMP_LOG_ENABLED) {
+        StageStart();
+        UBS_VLOG_INFO("Stage dump thread started\n");
+    }
 
     return UBS_OK;
 }

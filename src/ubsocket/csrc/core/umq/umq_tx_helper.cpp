@@ -16,6 +16,7 @@
 #include "core/ubsocket_tx_cqe_poller.h"
 #include "core/umq/umq_share_jfr_epoll_runner_ops.h"
 #include "iobuf/ubsocket_iobuf.h"
+#include "profiling/stage/ubsocket_stage.h"
 #include "profiling/statistics/tx_stat_block.h"
 #include "profiling/trace/ubsocket_trace.h"
 #include "profiling/trace/ubs_pkt_trace.h"
@@ -27,15 +28,6 @@
 namespace ock {
 namespace ubs {
 namespace umq {
-
-extern uint64_t ubsocket_epoll_event_start;
-extern uint64_t ubsocket_epoll_one_event_start;
-extern uint64_t ubsocket_tx_and_timer_cnt;
-extern uint64_t ubsocket_cur_epoll_event_type;
-extern uint64_t ubsocket_share_jfr_loop_round;
-extern uint64_t ubsocket_tx_and_timer_loop_round;
-extern uint64_t ubsocket_native_umq_post_read_loop;
-extern uint64_t ubsocket_tmp_time_interval;
 
 int UmqTxHelper::PollUmqTxInternal(PollArgs &poll_args, ICallback &error_cb)
 {
@@ -197,15 +189,7 @@ int UmqTxHelper::PollUmqTxInternal(PollArgs &poll_args, ICallback &error_cb)
         umq_sk->NotifyWritable();
     }
 
-    /* Path B: TX dispatch notification complete — record latency. */
-    if (GlobalSetting::UBS_TMP_LOG_ENABLED && ubsocket_tx_and_timer_cnt < 10000) {
-        ubsocket_tx_and_timer_cnt++;
-        ubsocket_tmp_time_interval = ubsocket_get_timeNs() - ubsocket_epoll_one_event_start;
-        UBS_VLOG_INFO("=====path PollUmqTxInternal, ubsocket_epoll_event_start=%lu, ubsocket_epoll_one_event_start=%lu, umq_post_read_loop=%lu, "
-                     "ubsocket_share_jfr_loop_round=%lu, ubsocket_tx_and_timer_loop_round=%lu, rx pool num=%d, event=%lu, interval time=%lu", 
-                     ubsocket_epoll_event_start/1000, ubsocket_epoll_one_event_start/1000, ubsocket_native_umq_post_read_loop,
-                     ubsocket_share_jfr_loop_round, ubsocket_tx_and_timer_loop_round, poll_num, ubsocket_cur_epoll_event_type, ubsocket_tmp_time_interval/1000);
-    }
+    PROC_EVENT_RECORD(STAGE_POINT_PROC_EVENT_TX_AND_TIMER, poll_num);
 
     // 唤醒因为 EMLINK 而被挂起的 socket. jetty node 被 poll 空不代表之前与它绑定的 socket 就不会占用它了，因
     // 此可能会存在多唤醒 socket 的情况。

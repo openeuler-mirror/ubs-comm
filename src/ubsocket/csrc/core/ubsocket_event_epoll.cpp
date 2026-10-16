@@ -13,6 +13,7 @@
 
 #include "common/ubsocket_common_includes.h"
 #include "common/ubsocket_global_setting.h"
+#include "profiling/stage/ubsocket_process_event.h"
 #include "ubsocket_event_epoll.h"
 #include "ubsocket_socket.h"
 #include "ubsocket_tx_cqe_poller.h"
@@ -382,7 +383,6 @@ void EpollRunner<T>::RunInThread() noexcept
     UBS_VLOG_DEBUG("async_epoll epoll_wait_async_daemon thread exit.\n");
 }
 
-namespace umq { extern uint64_t ubsocket_epoll_event_start; }
 template <EpollRunnerType T>
 bool EpollRunner<T>::DrainReadyEvents(int timeout, bool *hasEvents) noexcept
 {
@@ -400,9 +400,7 @@ bool EpollRunner<T>::DrainReadyEvents(int timeout, bool *hasEvents) noexcept
         return true;
     }
 
-    if (GlobalSetting::UBS_TMP_LOG_ENABLED) {
-        ock::ubs::umq::ubsocket_epoll_event_start = ubsocket_get_timeNs();
-    }
+    PROC_EVENT_EPOLL_WAIT_START();
 
     for (auto i = 0; i < count; i++) {
         auto event_data = (RunnerEventData *)&events[i].data;

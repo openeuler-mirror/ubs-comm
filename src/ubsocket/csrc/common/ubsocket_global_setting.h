@@ -154,7 +154,7 @@ public:
      * Env: UBSOCKET_TX_POLLER_SEP_SPIN_ROUNDS / UBSOCKET_TX_POLLER_SEP_SPIN_IDLE */
     static uint32_t UBS_TX_POLLER_SEP_SPIN_ROUNDS; /* max spin rounds, default 32 */
     static uint32_t UBS_TX_POLLER_SEP_SPIN_IDLE;   /* idle rounds before spin exit, default 4 */
-    static bool UBS_TMP_LOG_ENABLED;              /* tmp debug log flag, from env, default off */
+    static bool UBS_TMP_LOG_ENABLED;              /* tmp debug log flag, from env or CLI 'stage' cmd, default off */
 
     /* RNR backpressure flow control (default on): treat the RNR soft signal as
      * a backpressure notification instead of a fatal error. When on, the socket

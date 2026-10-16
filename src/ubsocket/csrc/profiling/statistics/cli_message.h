@@ -43,6 +43,7 @@ enum class CLICommand : uint8_t
     TX_STAT = 10,
     RX_STAT = 11,
     SPLIT_TRACE = 12,
+    STAGE = 13,
 };
 
 enum class CLITypeParam : uint8_t
@@ -61,6 +62,8 @@ enum class CLITypeParam : uint8_t
     PROBE_OP_SET_DUMP_PATH,
     SPLIT_TRACE_OP_SET_SAMPLE_RATE,
     SPLIT_TRACE_OP_SET_DRAIN_INTERVAL,
+    STAGE_OP_ENABLE,
+    STAGE_OP_DISABLE,
 };
 
 enum class CLISwitchPosition : uint8_t

@@ -32,6 +32,7 @@
 #include "core/umq/umq_setting.h"
 #include "core/umq/umq_socket.h"
 #include "profiling/probe/probe_manager.h"
+#include "profiling/stage/ubsocket_stage.h"
 #include "profiling/trace/ubsocket_trace.h"
 #include "profiling/impl/ubsocket_prof_tracepoint_combiner.h"
 #include "profiling/impl/ubsocket_prof_tracepoint_combiner_ext.h"
@@ -1007,6 +1008,40 @@ public:
         }
     }
 
+    void ProcessStageRequest(int fd, CLIMessage &msg, CLIControlHeader &header)
+    {
+        (void)msg;
+        if (header.mType == CLITypeParam::STAGE_OP_ENABLE) {
+            if (!GlobalSetting::UBS_TMP_LOG_ENABLED) {
+                GlobalSetting::UBS_TMP_LOG_ENABLED = true;
+                StageStart();
+                UBS_VLOG_INFO("Stage profiling enabled via CLI\n");
+            }
+        } else if (header.mType == CLITypeParam::STAGE_OP_DISABLE) {
+            if (GlobalSetting::UBS_TMP_LOG_ENABLED) {
+                GlobalSetting::UBS_TMP_LOG_ENABLED = false;
+                UBS_VLOG_INFO("Stage profiling disabled via CLI\n");
+            }
+        } else {
+            UBS_VLOG_ERR("Invalid stage op type %u\n", static_cast<uint32_t>(header.mType));
+            header.Reset();
+            header.mErrorCode = CLIErrorCode::INTERNAL_ERROR;
+            if (SocketConnHelper::SendSocketData(fd, &header, sizeof(CLIControlHeader),
+                                                 LISTENER_SEND_RECV_TIMEOUT_MS) != sizeof(CLIControlHeader)) {
+                UBS_VLOG_ERR("Failed to send Stage CLI response\n");
+            }
+            return;
+        }
+        /* 通过 mValue 回带操作后的开关状态 */
+        header.Reset();
+        header.mDataSize = 0;
+        header.mValue = GlobalSetting::UBS_TMP_LOG_ENABLED ? 1.0 : 0.0;
+        if (SocketConnHelper::SendSocketData(fd, &header, sizeof(CLIControlHeader),
+                                             LISTENER_SEND_RECV_TIMEOUT_MS) != sizeof(CLIControlHeader)) {
+            UBS_VLOG_ERR("Failed to send Stage CLI response\n");
+        }
+    }
+
     void ProcessUmqRequest(int fd, CLIMessage &msg, CLIControlHeader &header)
     {
         // collect socket count
@@ -1206,6 +1241,8 @@ public:
             ProcessRxStatRequest(fd, msg, header);
         } else if (header.mCmdId == CLICommand::SPLIT_TRACE) {
             ProcessSplitTraceRequest(fd, msg, header);
+        } else if (header.mCmdId == CLICommand::STAGE) {
+            ProcessStageRequest(fd, msg, header);
         }
         return;
     }
