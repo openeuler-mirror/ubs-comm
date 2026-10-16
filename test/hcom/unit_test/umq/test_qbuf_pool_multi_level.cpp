@@ -580,6 +580,53 @@ TEST_F(TestQbufPoolMultiLevel, CountOneBackwardCompat)
     EXPECT_EQ(g_qbuf_pool.total_block_num, expectedN);
 }
 
+/* Regression: umq_qbuf_alloc with num == 0 must be rejected instead of handing
+ * out the whole TLS cache. The alloc loops bound on ++cnt == expected, which
+ * never fires for expected == 0 (1 != 0), so without the entry guards every
+ * cached buf was returned to the caller. */
+TEST_F(TestQbufPoolMultiLevel, ZeroNumAllocRejectedCacheIntact)
+{
+    InitPool(2, 16); /* [4K, 64K] */
+
+    /* Fill the TLS cache for sc=0 with a real alloc so its list is non-empty. */
+    umq_buf_list_t filler;
+    QBUF_LIST_INIT(&filler);
+    ASSERT_EQ(umq_qbuf_alloc(2 * 1024, 1, NULL, &filler), 0);
+    uint64_t tls_cnt_before = get_thread_cache()->buf_cnt_with_data[0];
+    ASSERT_GT(tls_cnt_before, 0u);
+
+    /* Fill the without_data TLS cache too (nodata path has the same bug). */
+    umq_buf_list_t fillerNd;
+    QBUF_LIST_INIT(&fillerNd);
+    ASSERT_EQ(umq_qbuf_alloc(0, 1, NULL, &fillerNd), 0);
+    uint64_t nd_cnt_before = get_thread_cache()->buf_cnt_without_data;
+    ASSERT_GT(nd_cnt_before, 0u);
+
+    /* When: num == 0 on both the data path and the nodata path. */
+    umq_buf_list_t listData;
+    QBUF_LIST_INIT(&listData);
+    EXPECT_EQ(umq_qbuf_alloc(2 * 1024, 0, NULL, &listData), -UMQ_ERR_EINVAL);
+    EXPECT_EQ(QBUF_LIST_FIRST(&listData), nullptr);
+
+    umq_buf_list_t listNodata;
+    QBUF_LIST_INIT(&listNodata);
+    EXPECT_EQ(umq_qbuf_alloc(0, 0, NULL, &listNodata), -UMQ_ERR_EINVAL);
+    EXPECT_EQ(QBUF_LIST_FIRST(&listNodata), nullptr);
+
+    /* Then: rejected allocs must not drain either TLS cache. */
+    EXPECT_EQ(get_thread_cache()->buf_cnt_with_data[0], tls_cnt_before);
+    EXPECT_EQ(get_thread_cache()->buf_cnt_without_data, nd_cnt_before);
+
+    /* And a subsequent real alloc still succeeds from the intact cache. */
+    umq_buf_list_t list2;
+    QBUF_LIST_INIT(&list2);
+    ASSERT_EQ(umq_qbuf_alloc(2 * 1024, 1, NULL, &list2), 0);
+    EXPECT_EQ(QBUF_LIST_FIRST(&list2)->buf_size, (uint32_t)(4 * 1024 + sizeof(umq_buf_t)));
+    umq_qbuf_free(&list2);
+    umq_qbuf_free(&fillerNd);
+    umq_qbuf_free(&filler);
+}
+
 /* 9.9 Configuration validation comprehensive (merged 9.9+9.27+9.28) */
 TEST_F(TestQbufPoolMultiLevel, ConfigurationValidationComprehensive)
 {
