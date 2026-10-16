@@ -1696,6 +1696,7 @@ TEST_F(StatisticsListenerTest, Process_AllCmdIds_Dispatches)
         CLICommand::STAT,       CLICommand::TOPO,         CLICommand::DELAY,   CLICommand::FLOW_CONTROL,
         CLICommand::QBUF_POOL,  CLICommand::UMQ_INFO,     CLICommand::IO,      CLICommand::UMQ,
         CLICommand::PROBE,      CLICommand::TX_STAT,      CLICommand::RX_STAT, CLICommand::INVALID,
+        CLICommand::STAGE,
     };
     for (CLICommand cmd : cmds) {
         g_mockRecvCmdId = cmd;
@@ -3181,6 +3182,79 @@ TEST_F(StatisticsListenerTest, ProcessSplitTraceRequest_SendFail_NoThrow)
     EXPECT_EQ(GlobalSetting::UBS_SPLIT_TRACE_SAMPLE_RATE, 200u);
     GlobalSetting::UBS_SPLIT_TRACE_SAMPLE_RATE = 100;
     g_mockSendSocketDataMode = 0;
+}
+
+// ==================== Stage CLI 热加载 ====================
+
+static CLIControlHeader g_stageRespCapture{};
+static bool g_stageRespValid = false;
+
+static ssize_t StageMockSendCapture(int fd, const void *buf, size_t size, uint32_t timeoutMs)
+{
+    (void)fd;
+    (void)timeoutMs;
+    ++g_mockSendSocketDataCall;
+    if (size == sizeof(CLIControlHeader) && buf != nullptr) {
+        g_stageRespCapture = *static_cast<const CLIControlHeader *>(buf);
+        g_stageRespValid = true;
+    }
+    return static_cast<ssize_t>(size);
+}
+
+static void MockStageStartNoop()
+{
+}
+
+TEST_F(StatisticsListenerTest, ProcessStageRequest_Enable_SetsFlagAndReportsOn)
+{
+    Statistics::Listener listener;
+    /* stub 掉 StageStart，避免 UT 拉起真实 dump 线程 */
+    MOCKER(&StageStart).stubs().will(invoke(&MockStageStartNoop));
+    MOCKER(&SocketConnHelper::SendSocketData).stubs().will(invoke(&StageMockSendCapture));
+    GlobalSetting::UBS_TMP_LOG_ENABLED = false;
+    g_stageRespValid = false;
+    CLIMessage msg;
+    CLIControlHeader header;
+    header.mCmdId = CLICommand::STAGE;
+    header.mType = CLITypeParam::STAGE_OP_ENABLE;
+    EXPECT_NO_FATAL_FAILURE(listener.ProcessStageRequest(TEST_FD_43, msg, header));
+    EXPECT_TRUE(GlobalSetting::UBS_TMP_LOG_ENABLED);
+    ASSERT_TRUE(g_stageRespValid);
+    EXPECT_EQ(g_stageRespCapture.mErrorCode, CLIErrorCode::OK);
+    EXPECT_GT(g_stageRespCapture.mValue, 0.5);
+    GlobalSetting::UBS_TMP_LOG_ENABLED = false;
+}
+
+TEST_F(StatisticsListenerTest, ProcessStageRequest_Disable_ClearsFlagAndReportsOff)
+{
+    Statistics::Listener listener;
+    MOCKER(&SocketConnHelper::SendSocketData).stubs().will(invoke(&StageMockSendCapture));
+    GlobalSetting::UBS_TMP_LOG_ENABLED = true;
+    g_stageRespValid = false;
+    CLIMessage msg;
+    CLIControlHeader header;
+    header.mCmdId = CLICommand::STAGE;
+    header.mType = CLITypeParam::STAGE_OP_DISABLE;
+    EXPECT_NO_FATAL_FAILURE(listener.ProcessStageRequest(TEST_FD_43, msg, header));
+    EXPECT_FALSE(GlobalSetting::UBS_TMP_LOG_ENABLED);
+    ASSERT_TRUE(g_stageRespValid);
+    EXPECT_EQ(g_stageRespCapture.mErrorCode, CLIErrorCode::OK);
+    EXPECT_LT(g_stageRespCapture.mValue, 0.5);
+}
+
+TEST_F(StatisticsListenerTest, ProcessStageRequest_EnableTwice_FlagStaysTrue)
+{
+    Statistics::Listener listener;
+    MOCKER(&StageStart).stubs().will(invoke(&MockStageStartNoop));
+    MOCKER(&SocketConnHelper::SendSocketData).stubs().will(invoke(&MockSendSocketData));
+    GlobalSetting::UBS_TMP_LOG_ENABLED = true;
+    CLIMessage msg;
+    CLIControlHeader header;
+    header.mCmdId = CLICommand::STAGE;
+    header.mType = CLITypeParam::STAGE_OP_ENABLE;
+    EXPECT_NO_FATAL_FAILURE(listener.ProcessStageRequest(TEST_FD_43, msg, header));
+    EXPECT_TRUE(GlobalSetting::UBS_TMP_LOG_ENABLED);
+    GlobalSetting::UBS_TMP_LOG_ENABLED = false;
 }
 
 TEST_F(StatisticsListenerTest, Process_SplitTraceSetSampleRate_FullDispatch_UpdatesSetting)

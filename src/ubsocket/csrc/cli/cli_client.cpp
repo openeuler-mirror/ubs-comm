@@ -310,6 +310,50 @@ int CLIClient::ProcessSplitTrace(int sockfd, CLIMessage &response, CLIArgsParser
     return 0;
 }
 
+static std::unordered_map<std::string, CLITypeParam> stageTypeNameToType = {
+    {"enable", CLITypeParam::STAGE_OP_ENABLE},
+    {"disable", CLITypeParam::STAGE_OP_DISABLE},
+};
+
+int CLIClient::ProcessStage(int sockfd, CLIMessage &response, CLIArgsParser::ParsedArgs &args)
+{
+    (void)response;
+    CLIControlHeader header{};
+    header.Reset();
+    header.mCmdId = CLICommand::STAGE;
+
+    if (args.type.empty()) {
+        CLI_LOG("stage requires -t enable or -t disable\n");
+        return -1;
+    }
+    if (tranCliTypeParam(args.type, &header.mType, stageTypeNameToType) == CLITypeParam::INVALID) {
+        CLI_LOG("Invalid type param for stage (expected: enable, disable)\n");
+        return -1;
+    }
+
+    if (SocketConnHelper::SendSocketData(sockfd, &header, sizeof(CLIControlHeader), cliclientIoTimeoutMs) !=
+        sizeof(CLIControlHeader)) {
+        CLI_LOG("Failed to send CLIControlHeader\n");
+        return -1;
+    }
+
+    CLIControlHeader respHeader{};
+    if (SocketConnHelper::RecvSocketData(sockfd, &respHeader, sizeof(CLIControlHeader), cliclientIoTimeoutMs) !=
+        sizeof(CLIControlHeader)) {
+        CLI_LOG("Failed to recv stage response\n");
+        return -1;
+    }
+
+    if (respHeader.mErrorCode != CLIErrorCode::OK) {
+        CLI_LOG("Stage request failed\n");
+        return -1;
+    }
+
+    printf("Stage profiling %s successfully\n",
+           header.mType == CLITypeParam::STAGE_OP_ENABLE ? "enabled" : "disabled");
+    return 0;
+}
+
 int CLIClient::ProcessQbufPool(int sockfd, CLIMessage &response)
 {
     CLIControlHeader header{};
@@ -660,6 +704,11 @@ int CLIClient::Query(CLIArgsParser::ParsedArgs &args, CLIMessage &response)
 
     if (args.command == CLICommand::SPLIT_TRACE) {
         ret = ProcessSplitTrace(sockfd, response, args);
+        return ret;
+    }
+
+    if (args.command == CLICommand::STAGE) {
+        ret = ProcessStage(sockfd, response, args);
         return ret;
     }
 

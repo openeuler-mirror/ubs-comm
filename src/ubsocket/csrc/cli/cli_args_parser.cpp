@@ -162,6 +162,8 @@ void CLIArgsParser::PrintUsage(const char *progName)
     printf("            Use '-t dumppath -v <path>' to set probe dump file directory path\n");
     printf("  txstat    Query per-socket TX error bucket statistics in the specified process\n");
     printf("  rxstat    Query per-socket RX error bucket statistics in the specified process\n");
+    printf("  stage     Hot enable/disable stage profiling in the specified process\n");
+    printf("            Use '-t enable' to enable stage profiling, '-t disable' to stop\n");
     printf("\n");
     printf("Global Options (applicable to all commands):\n");
     printf("  -p, --pid <pid>        Required, specify the process ID to query (Range: 0~%d)\n", INT32_MAX);
@@ -248,17 +250,22 @@ void CLIArgsParser::PrintUsage(const char *progName)
     printf("     %s strace -p 1234 --sample-rate 1000\n", progName);
     printf(" 24. Set SplitTrace drain interval to 50ms for process 1234:\n");
     printf("     %s strace -p 1234 --drain-interval 50\n", progName);
+    printf(" 25. Enable stage profiling in process 1234:\n");
+    printf("     %s stage -p 1234 -t enable\n", progName);
+    printf(" 26. Disable stage profiling in process 1234:\n");
+    printf("     %s stage -p 1234 -t disable\n", progName);
     printf("=============================================\n");
 }
 
 bool CLIArgsParser::IsCommandValid(std::string &cmd)
 {
-    static const std::vector<std::string> cmdSet = {"stat", "topo",  "delay", "fc",     "qbuf", "umqinfo",
-                                                   "io",   "umq",   "probe", "txstat", "rxstat", "strace"};
+    static const std::vector<std::string> cmdSet = {"stat",    "topo",     "delay", "fc",     "qbuf", "umqinfo",
+                                                   "io",      "umq",      "probe", "txstat", "rxstat", "strace",
+                                                   "stage"};
     auto it = std::find(cmdSet.begin(), cmdSet.end(), cmd);
     if (it == cmdSet.end()) {
         CLI_LOG("Invalid command (e.g., 'stat', 'topo', 'delay', 'fc', 'qbuf', 'umqinfo', 'io', 'umq', 'probe', "
-                "'txstat', 'rxstat', 'strace')\n");
+                "'txstat', 'rxstat', 'strace', 'stage')\n");
         return false;
     }
     return true;
@@ -290,6 +297,8 @@ CLICommand CLIArgsParser::GetCmd(std::string &cmd)
         return CLICommand::RX_STAT;
     } else if (cmd == "strace") {
         return CLICommand::SPLIT_TRACE;
+    } else if (cmd == "stage") {
+        return CLICommand::STAGE;
     }
     return CLICommand::INVALID;
 }
