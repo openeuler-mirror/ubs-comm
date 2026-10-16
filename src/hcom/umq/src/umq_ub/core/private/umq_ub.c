@@ -2187,6 +2187,12 @@ int umq_ub_register_seg(umq_ub_ctx_t *ctx, uint16_t mempool_id, void *addr, uint
         UMQ_VLOG_ERR(VLOG_UMQ_URMA_API, "urma_register_seg failed, errno: %d\n", errno);
         return -UMQ_ERR_ENODEV;
     }
+    UMQ_VLOG_INFO(VLOG_UMQ_URMA_API,
+                  "urma_register_seg va 0x%llx len %llu flag %u, return new_tseg(va 0x%llx, uasid %u, "
+                  "len %llu, tid %u) mempool_id %u\n",
+                  (unsigned long long)(uintptr_t)addr, (unsigned long long)size, flag.value,
+                  (unsigned long long)new_tseg->seg.ubva.va, new_tseg->seg.ubva.uasid,
+                  (unsigned long long)new_tseg->seg.len, new_tseg->seg.token_id, mempool_id);
 
     /* Publish the new tseg and bump the per-mempool version under
      * tseg_list_lock. umq_ub_mempool_info_get_impl reads both fields under the
@@ -2212,6 +2218,12 @@ void umq_ub_unregister_seg(umq_ub_ctx_t *ctx_list, uint32_t ctx_cnt, uint16_t me
         ctx_list[i].tseg_list[mempool_id] = NULL;
         pthread_spin_unlock(&ctx_list[i].tseg_list_lock);
 
+        /* log tseg fields before urma_unregister_seg: it may free or recycle the tseg */
+        UMQ_VLOG_INFO(VLOG_UMQ_URMA_API,
+                      "urma_unregister_seg ub ctx[%u], tseg: ubva(va 0x%llx uasid %u) len %llu "
+                      "tid %u mempool_id %u\n",
+                      i, (unsigned long long)tseg->seg.ubva.va, tseg->seg.ubva.uasid,
+                      (unsigned long long)tseg->seg.len, tseg->seg.token_id, mempool_id);
         urma_status_t status = umq_symbol_urma()->urma_unregister_seg(tseg);
         if (status != URMA_SUCCESS) {
             UMQ_VLOG_ERR(VLOG_UMQ_URMA_API, "urma_unregister_seg for ub ctx[%u] failed, status: %d\n", i, status);
