@@ -10,6 +10,8 @@
  */
 #include "ubsocket_prof_tracepoint_combiner_ext.h"
 
+#include <cstring>
+
 namespace ock {
 namespace ubs {
 namespace profiling {
@@ -37,18 +39,18 @@ int TraceCombinerExt::OutputTraceGroupCliExt(char **out_buf, const TraceGroupExt
     std::ostringstream oss;
     OutputTraceGroupExt(oss, allTraceGroup);
     std::string outStr = oss.str();
-    size_t dataLen = outStr.size();
-    if (dataLen == 0 || dataLen > SIZE_MAX) {
+    if (outStr.empty()) {
         return -1;
     }
-    char *buf = (char *)malloc(dataLen + 1);
-    if (!buf) {
+    /* 连同结尾 NUL 一次性拷贝：避免单独写 buf[dataLen]，且 dataLen 上界受
+     * outStr.size() 约束，GCC 不再误判 malloc(size+1) 后写越界。 */
+    char *buf = static_cast<char *>(malloc(outStr.size() + 1));
+    if (buf == nullptr) {
         return -1;
     }
-    std::copy(outStr.begin(), outStr.end(), buf);
-    buf[dataLen] = '\0';
+    memcpy(buf, outStr.c_str(), outStr.size() + 1);
     *out_buf = buf;
-    return static_cast<int>(dataLen);
+    return static_cast<int>(outStr.size());
 }
 
 void TraceCombinerExt::OutputTracePointCliExt(std::ostringstream &oss, const TracepointExt &totalTracePoint)

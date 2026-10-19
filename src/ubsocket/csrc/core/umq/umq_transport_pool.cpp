@@ -30,7 +30,6 @@ Result UmqTransportPool::WarmUp(uint64_t main_umqh)
 {
     // TX/TX CQE 收割归一时不再需要 1ms 定时器
     const bool unifiedEnabled = GlobalSetting::UBS_TX_UNIFIED_POLL_ENABLED;
-    const bool fcEnabled = UmqSetting::UMQ_FLOW_CONTROL_ENABLE;
     const bool separated = GlobalSetting::UBS_TX_RX_SEPARATED;
     const bool skipRunner = unifiedEnabled || separated; // B4: separated also skips TRANSPORT_POOL_TX_RUNNER
     if (!skipRunner) {

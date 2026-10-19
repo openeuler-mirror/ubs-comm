@@ -221,7 +221,6 @@ ALWAYS_INLINE int UmqShareJfrEpollRunnerOps::ProcessShareJfrEvent(const struct e
     } while (GlobalSetting::UBS_SHARE_JFR_LOOP_POLL_ENABLED);
 
     // Rearm the interrupt after poll processing
-do_rearm:
     if (should_rearm_interrupt && UNLIKELY(ProcessMainUmqRearm(main_umq) < 0)) {
         ret = -1;
     }
@@ -590,15 +589,8 @@ void UmqShareJfrEpollRunnerOps::SiftSocketEventsWithUmqBuffers(umq_buf_t **buf, 
     SocketPtr socket_ptr{nullptr};
     SocketBasePtr sk_base{nullptr};
     int last_socket_fd = -1;
-    // Stage15: per-batch per-socket ForceDrainTx dedup. When a 10ms-style
-    // token-bucket burst lands N READ_OFFERs (one per in-flight RPC), all N
-    // hit the same socket. The original loop drained TX-to-empty per buf,
-    // serializing the RX runner behind synchronous umq_poll cycles. The
-    // background TxCqePoller (RunUnifiedActiveLoop) already drains TX
-    // asynchronously, so the first drain per (batch, socket) is sufficient
-    // to release credits for the entire burst — subsequent calls are no-ops
-    // on an already-empty queue. Skipping them keeps the RX runner hot.
-    int last_force_drained_fd = -1;
+    /* TX 排空由后台 TxCqePoller（RunUnifiedActiveLoop）异步负责，
+     * 本循环不再做 per-batch per-socket 的 ForceDrainTx 去重。 */
     /* Batch RX enqueue: consecutive same-socket normal-data buffers are
      * accumulated and pushed into the rxQueue under a single producer-side
      * lock acquisition (AddQbufBatch), replacing one lock/unlock pair per
@@ -648,7 +640,7 @@ void UmqShareJfrEpollRunnerOps::SiftSocketEventsWithUmqBuffers(umq_buf_t **buf, 
         // before the fake buf was created. Free them immediately to prevent
         // double-free. For FC_UPDATE, notify the socket to resume writing.
         if (buf[i]->status >= UMQ_FAKE_BUF_FC_UPDATE) {
-            if (buf[i]->status == UMQ_FAKE_BUF_FC_UPDATE && buf[i]->qbuf_ext != nullptr) {
+            if (buf[i]->status == UMQ_FAKE_BUF_FC_UPDATE) {
                 auto fc_pro = (umq_buf_pro_t *)buf[i]->qbuf_ext;
                 auto fc_fd = static_cast<int>(fc_pro->umq_ctx);
                 auto fc_sock = ArraySet<Socket>::GetInstance().GetItem(fc_fd);

@@ -362,7 +362,8 @@ private:
             return;
         }
         for (auto &s : batch) {
-            (void)::write(mgr->m_ext_fd_, s.data(), s.size());
+            /* best-effort 导出：部分写/失败不重试，保持原有语义 */
+            [[maybe_unused]] ssize_t written = ::write(mgr->m_ext_fd_, s.data(), s.size());
             mgr->m_ext_written_ += s.size();
         }
         if (mgr->m_ext_written_ > mgr->m_ext_max_bytes_) {

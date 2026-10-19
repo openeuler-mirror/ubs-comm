@@ -81,7 +81,7 @@ ALWAYS_INLINE int TracerExt::RecordExt(uint32_t tp_id, const char *tp_name, uint
     int cpuId = GetCurrentCpuIdExt();
 
     // 检查 CPU ID 是否有效
-    if (UNLIKELY(cpuId < 0 || cpuId >= MAX_CPU_AGENTS_EXT)) {
+    if (UNLIKELY(cpuId < 0 || static_cast<size_t>(cpuId) >= MAX_CPU_AGENTS_EXT)) {
         return UBS_ERROR;
     }
 

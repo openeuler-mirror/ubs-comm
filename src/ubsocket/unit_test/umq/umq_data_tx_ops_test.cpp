@@ -536,7 +536,7 @@ TEST_F(UmqDataTxOpsTest, PostSend_Success_SingleWrPostedAndCounted)
 
     ASSERT_EQ(static_cast<int>(TEST_DATA_SIZE), ret);
     ASSERT_EQ(1, g_postCallCount);
-    ASSERT_EQ(static_cast<uint16_t>(TEST_TX_DEPTH - 1), ops.tx_queue_avail_num_.load());
+    ASSERT_EQ(static_cast<uint32_t>(TEST_TX_DEPTH - 1), ops.tx_queue_avail_num_.load());
     ASSERT_EQ(1u, LoadSeqNumOf(sock));
     auto *pro = reinterpret_cast<umq_buf_pro_t *>(m_qbuf1.qbuf_ext);
     ASSERT_EQ(UMQ_OPC_SEND_IMM, pro->opcode);
@@ -637,7 +637,7 @@ TEST_F(UmqDataTxOpsTest, PostSend_EmptyWr_Skipped)
 
     ASSERT_EQ(0, ret); /* 空 WR 被跳过, tx_total_len 仍为 0 */
     ASSERT_EQ(1, g_postCallCount);
-    ASSERT_EQ(static_cast<uint16_t>(TEST_TX_DEPTH - 1), ops.tx_queue_avail_num_.load());
+    ASSERT_EQ(static_cast<uint32_t>(TEST_TX_DEPTH - 1), ops.tx_queue_avail_num_.load());
 }
 
 TEST_F(UmqDataTxOpsTest, PostSend_SolicitedLastWr_EnableOnFinalWr)
@@ -751,7 +751,7 @@ TEST_F(UmqDataTxOpsTest, PostSend_EagainAllFailed_RestoresAndReturnsMinusOne)
     ASSERT_EQ(1u, ops.GetTxStatCounters()->post_err[txstat::POST_ERR_EAGAIN_ALL]);
     /* 全败恢复: seq 回退, avail 不变, head/tail 回退, qbuf 释放 */
     ASSERT_EQ(0u, LoadSeqNumOf(sock));
-    ASSERT_EQ(static_cast<uint16_t>(TEST_TX_DEPTH), ops.tx_queue_avail_num_.load());
+    ASSERT_EQ(static_cast<uint32_t>(TEST_TX_DEPTH), ops.tx_queue_avail_num_.load());
     ASSERT_EQ(nullptr, ops.head_buf_.first);
     ASSERT_EQ(nullptr, ops.tail_buf_.first);
     ASSERT_EQ(1, g_bufFreeCount);
@@ -777,7 +777,7 @@ TEST_F(UmqDataTxOpsTest, PostSend_EagainPartial_CountsPostedWrs)
     ASSERT_FALSE(ops.need_fc_awake_.load());
     ASSERT_EQ(1u, ops.GetTxStatCounters()->post_err[txstat::POST_ERR_EAGAIN_PART]);
     ASSERT_EQ(1u, LoadSeqNumOf(sock)); /* sn_allocated(2) - buf_num(1) */
-    ASSERT_EQ(static_cast<uint16_t>(TEST_TX_DEPTH - 1), ops.tx_queue_avail_num_.load());
+    ASSERT_EQ(static_cast<uint32_t>(TEST_TX_DEPTH - 1), ops.tx_queue_avail_num_.load());
     ASSERT_EQ(1, g_bufFreeCount);
     ASSERT_EQ(&m_qbuf2, g_freedBuf);
     ASSERT_EQ(nullptr, ops.head_buf_.first);
@@ -800,7 +800,7 @@ TEST_F(UmqDataTxOpsTest, PostSend_ETimedout_ReturnsMinusOneWithoutRestore)
     ASSERT_EQ(EIO, errno);
     ASSERT_EQ(1u, ops.GetTxStatCounters()->post_err[txstat::POST_ERR_ETIMEDOUT]);
     ASSERT_EQ(2u, LoadSeqNumOf(sock)); /* 未回退 */
-    ASSERT_EQ(static_cast<uint16_t>(TEST_TX_DEPTH), ops.tx_queue_avail_num_.load());
+    ASSERT_EQ(static_cast<uint32_t>(TEST_TX_DEPTH), ops.tx_queue_avail_num_.load());
     ASSERT_EQ(0, g_bufFreeCount);
 }
 
@@ -912,7 +912,7 @@ TEST_F(UmqDataTxOpsTest, PostSend_ENobufsPartial_CountsPostedWrs)
     ASSERT_EQ(static_cast<int>(TEST_DATA_SIZE), ret);
     ASSERT_EQ(ENOBUFS, errno); /* 部分失败不改 errno */
     ASSERT_EQ(1u, ops.GetTxStatCounters()->post_err[txstat::POST_ERR_ENOBUFS_PART]);
-    ASSERT_EQ(static_cast<uint16_t>(TEST_TX_DEPTH - 1), ops.tx_queue_avail_num_.load());
+    ASSERT_EQ(static_cast<uint32_t>(TEST_TX_DEPTH - 1), ops.tx_queue_avail_num_.load());
     ASSERT_EQ(1u, LoadSeqNumOf(sock));
     ASSERT_EQ(&m_qbuf2, g_freedBuf);
 }
@@ -951,7 +951,7 @@ TEST_F(UmqDataTxOpsTest, PostSend_NoBadQbuf_ReturnsTotalBytes)
     ASSERT_EQ(EAGAIN, errno);
     ASSERT_EQ(1u, ops.GetTxStatCounters()->post_err[txstat::POST_ERR_NO_BADQBUF]);
     ASSERT_EQ(2u, LoadSeqNumOf(sock));                                               /* 不回退 */
-    ASSERT_EQ(static_cast<uint16_t>(TEST_TX_DEPTH), ops.tx_queue_avail_num_.load()); /* 不扣减 */
+    ASSERT_EQ(static_cast<uint32_t>(TEST_TX_DEPTH), ops.tx_queue_avail_num_.load()); /* 不扣减 */
     ASSERT_EQ(0, g_bufFreeCount);
 }
 

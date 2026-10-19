@@ -66,7 +66,7 @@ cc_binary(
     ]),
     copts = [
         "-D_GNU_SOURCE",
-        "-std=c++14",
+        "-std=c++17",
         "-fPIC",
     ],
     includes = [".", "ubsocket", "ubsocket/brpc"],
@@ -95,7 +95,7 @@ cc_library(
         # 指定和umq一起编译
         "-DUMQ_ADAPTER_BACKEND_ENABLED",
         "-DENABLE_CPU_MONOTONIC",
-        "-std=c++14",
+        "-std=c++17",
         "-fPIC",
     ],
     includes = [
@@ -133,7 +133,7 @@ cc_binary(
     ],
     copts = [
         "-D_GNU_SOURCE",
-        "-std=c++14",
+        "-std=c++17",
         "-fPIC",
         "-Wno-unused-function"
     ],
@@ -152,7 +152,7 @@ cc_binary(
     ]),
     copts = [
         "-D_GNU_SOURCE",
-        "-std=c++14",
+        "-std=c++17",
         "-fPIC"
     ],
     includes = [".", "ubsocket", "ubsocket/csrc/cli"],

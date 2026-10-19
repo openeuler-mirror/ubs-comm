@@ -48,7 +48,7 @@ public:
     UmqShareJfrEpollRunnerOps()
     {
         mutex_ = LockRegistry::LOCK_OPS.create(LT_EXCLUSIVE);
-        for (int i = 0; i < SOCKED_BIT_SET_INIT_SIZE; ++i) {
+        for (uint32_t i = 0; i < SOCKED_BIT_SET_INIT_SIZE; ++i) {
             socket_fd_bit_set.Push(new (std::nothrow) FlashDynamicBitSet(ArraySet<Socket>::GetInstance().Capacity()));
         }
         /* OP3: eagerly initialize the per-quantum bitsets to eliminate the

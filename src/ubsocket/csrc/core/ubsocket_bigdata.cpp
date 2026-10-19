@@ -314,7 +314,7 @@ size_t DataPostBudget(UmqSocket *umq_sock)
     if (tx_ops == nullptr) {
         return SIZE_MAX;
     }
-    const uint16_t avail = tx_ops->tx_queue_avail_num_.load(std::memory_order_acquire);
+    const uint32_t avail = tx_ops->tx_queue_avail_num_.load(std::memory_order_acquire);
     return avail > reserved ? static_cast<size_t>(avail - reserved) : 0;
 }
 
@@ -1870,7 +1870,7 @@ void DoReadOffer(const SocketPtr &sock, uint64_t umqh, umq_buf_t *qbuf)
         if (umq_sock != nullptr) {
             auto *tx_ops = umq_sock->GetTxOps();
             if (tx_ops != nullptr) {
-                tx_ops->tx_queue_avail_num_.fetch_sub(static_cast<uint16_t>(read_wr_count), std::memory_order_acq_rel);
+                tx_ops->tx_queue_avail_num_.fetch_sub(static_cast<uint32_t>(read_wr_count), std::memory_order_acq_rel);
             }
             if (GlobalSetting::UBS_MONITOR_ENABLE) {
                 if (auto *mgr = umq_sock->GetStatsMgr()) {
@@ -1946,7 +1946,7 @@ void DoReadOffer(const SocketPtr &sock, uint64_t umqh, umq_buf_t *qbuf)
                 if (umq_sock_p != nullptr) {
                     auto *tx_ops = umq_sock_p->GetTxOps();
                     if (tx_ops != nullptr) {
-                        tx_ops->tx_queue_avail_num_.fetch_sub(static_cast<uint16_t>(submitted_wrs),
+                        tx_ops->tx_queue_avail_num_.fetch_sub(static_cast<uint32_t>(submitted_wrs),
                                                               std::memory_order_acq_rel);
                     }
                 }
@@ -2062,7 +2062,7 @@ void RetryPendingReads(UbsBigdataSocketState *state, uint64_t umqh, UmqSocket *u
             if (umq_sock != nullptr) {
                 auto *tx_ops = umq_sock->GetTxOps();
                 if (tx_ops != nullptr) {
-                    tx_ops->tx_queue_avail_num_.fetch_sub(static_cast<uint16_t>(remaining_wr_count),
+                    tx_ops->tx_queue_avail_num_.fetch_sub(static_cast<uint32_t>(remaining_wr_count),
                                                           std::memory_order_acq_rel);
                 }
                 TxCqePoller::Instance().MarkActive(umq_sock);
@@ -2110,7 +2110,7 @@ void RetryPendingReads(UbsBigdataSocketState *state, uint64_t umqh, UmqSocket *u
             if (submitted > 0 && umq_sock != nullptr) {
                 auto *tx_ops = umq_sock->GetTxOps();
                 if (tx_ops != nullptr) {
-                    tx_ops->tx_queue_avail_num_.fetch_sub(static_cast<uint16_t>(submitted),
+                    tx_ops->tx_queue_avail_num_.fetch_sub(static_cast<uint32_t>(submitted),
                                                           std::memory_order_acq_rel);
                 }
                 TxCqePoller::Instance().MarkActive(umq_sock);
@@ -2837,7 +2837,7 @@ bool UbsBigdata::TrySenderPost(int fd, const ubs_data_list_t *data_list, ssize_t
     if (accepted_bufs > 0) {
         auto *tx_ops = umq_sock->GetTxOps();
         if (tx_ops != nullptr) {
-            tx_ops->tx_queue_avail_num_.fetch_sub(static_cast<uint16_t>(accepted_bufs), std::memory_order_acq_rel);
+            tx_ops->tx_queue_avail_num_.fetch_sub(static_cast<uint32_t>(accepted_bufs), std::memory_order_acq_rel);
         }
         TxCqePoller::Instance().MarkActive(umq_sock);
         if (GlobalSetting::UBS_MONITOR_ENABLE) {

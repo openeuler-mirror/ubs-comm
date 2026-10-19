@@ -94,7 +94,7 @@ public:
     int PollUmqTxOnce(Socket *sock);
 
 public:
-    std::atomic<uint16_t> tx_queue_avail_num_{GlobalSetting::UBS_TX_DEPTH}; // current window size for TX
+    std::atomic<uint32_t> tx_queue_avail_num_{GlobalSetting::UBS_TX_DEPTH}; // current window size for TX
     uint16_t ack_event_num_ = 0;
     bool get_and_ack_event_ = false;
     std::atomic<int> epoll_event_num_{0};
