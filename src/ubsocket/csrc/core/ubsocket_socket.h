@@ -112,7 +112,10 @@ public:
     EventPoll *GetAddedEpollFd(epoll_data_t &data) const;
     virtual void SetAddedEpollFd(EventPoll *fd, const epoll_data_t &data = {});
 
-    void SetEvents(uint32_t events)
+    /* noinline：理由同 Socket::ExtOrNull —— 阻止 GCC14 把 std::atomic::store
+     * 内联进“this 可能为空”的调用路径后误报 -Wstringop-overflow=
+     * （系统头 atomic_base.h:477，destination object likely at address zero）。 */
+    __attribute__((noinline)) void SetEvents(uint32_t events)
     {
         events_.store(events, std::memory_order_release);
     }

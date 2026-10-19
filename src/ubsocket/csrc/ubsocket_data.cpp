@@ -179,7 +179,6 @@ int ubs_poll(int fd, ubs_data_list_t *out)
      * segments reach the head, so every dequeue is the next in-order segment
      * (design §6.4). */
     uint16_t filled = 0;
-    uint32_t first_seq_no = 0;
     while (filled < capacity) {
         umq_buf_t *qbuf = nullptr;
         int ret = umq_sock->GetAndPopQbuf(&qbuf, 1);
@@ -237,22 +236,20 @@ int ubs_poll(int fd, ubs_data_list_t *out)
          * imm_data bit 20 set (UBS_IMM_BIG_CTRL_BIT). Only packets so marked
          * are dispatched to the bigdata engine; ordinary SMALL_DATA falls
          * through to the caller. */
-        if (qbuf->qbuf_ext != nullptr) {
-            auto *rx_pro = reinterpret_cast<umq_buf_pro_t *>(qbuf->qbuf_ext);
-            const bool big_ctrl = proto::is_big_ctrl(rx_pro->imm_data);
-            UBS_DATAPATH_LOG("[datapath] RX classify, fd: %d, imm_data: 0x%llx, big_ctrl: %d, sn: %u, len: %u\n", fd,
-                             static_cast<unsigned long long>(rx_pro->imm_data), static_cast<int>(big_ctrl),
-                             rx_pro->imm.user_data, qbuf->data_size);
-            if (big_ctrl) {
-                const bool consumed = UbsBigdata::HandleRxControl(holder, qbuf);
-                UBS_DATAPATH_LOG("[datapath] RX big_ctrl dispatch, fd: %d, imm_data: 0x%llx, consumed: %d\n", fd,
-                                 static_cast<unsigned long long>(rx_pro->imm_data), static_cast<int>(consumed));
-                if (consumed) {
-                    /* HandleRxControl consumed the buffer (DoReadOffer retained it
-                     * for the transaction; other controls freed it). Don't return
-                     * it to the caller and don't free it here. */
-                    continue;
-                }
+        auto *rx_pro = reinterpret_cast<umq_buf_pro_t *>(qbuf->qbuf_ext);
+        const bool big_ctrl = proto::is_big_ctrl(rx_pro->imm_data);
+        UBS_DATAPATH_LOG("[datapath] RX classify, fd: %d, imm_data: 0x%llx, big_ctrl: %d, sn: %u, len: %u\n", fd,
+                         static_cast<unsigned long long>(rx_pro->imm_data), static_cast<int>(big_ctrl),
+                         rx_pro->imm.user_data, qbuf->data_size);
+        if (big_ctrl) {
+            const bool consumed = UbsBigdata::HandleRxControl(holder, qbuf);
+            UBS_DATAPATH_LOG("[datapath] RX big_ctrl dispatch, fd: %d, imm_data: 0x%llx, consumed: %d\n", fd,
+                             static_cast<unsigned long long>(rx_pro->imm_data), static_cast<int>(consumed));
+            if (consumed) {
+                /* HandleRxControl consumed the buffer (DoReadOffer retained it
+                 * for the transaction; other controls freed it). Don't return
+                 * it to the caller and don't free it here. */
+                continue;
             }
         }
         ubs_segment_t &seg = out->segments[filled];
@@ -269,13 +266,7 @@ int ubs_poll(int fd, ubs_data_list_t *out)
         seg.len = qbuf->data_size;
         seg.start_pos = qbuf->buf_data;
         seg.user_ctx = reinterpret_cast<uint64_t>(qbuf);
-        uint32_t seg_sn = 0;
-        if (qbuf->qbuf_ext != nullptr) {
-            seg_sn = reinterpret_cast<umq_buf_pro_t *>(qbuf->qbuf_ext)->imm.user_data;
-        }
-        if (filled == 0 && qbuf->qbuf_ext != nullptr) {
-            first_seq_no = seg_sn;
-        }
+        uint32_t seg_sn = reinterpret_cast<umq_buf_pro_t *>(qbuf->qbuf_ext)->imm.user_data;
         ++filled;
         /* Four-point-trace byte-offset bridge: advance the connection-level
          * delivered-bytes cursor by this segment and stamp (fd,sn,cursor,ts)
@@ -289,12 +280,9 @@ int ubs_poll(int fd, ubs_data_list_t *out)
                         UbsPktTraceNowNs());
         }
         STRACE_POINT(PATH_UB_RX, RX_POLL_DELIVER_SEG);
-        /* SN extraction lives inside the log args so it is only evaluated when
-         * UBS_DATAPATH_DEBUG is on (the macro is a no-op otherwise). */
-        UBS_DATAPATH_LOG(
-            "[datapath] ubs_poll deliver segment, fd: %d, idx: %u, sn: %u, len: %u\n", fd, filled - 1,
-            (qbuf->qbuf_ext != nullptr) ? reinterpret_cast<umq_buf_pro_t *>(qbuf->qbuf_ext)->imm.user_data : 0u,
-            seg.len);
+        /* reuse seg_sn extracted above instead of re-reading qbuf_ext in log args */
+        UBS_DATAPATH_LOG("[datapath] ubs_poll deliver segment, fd: %d, idx: %u, sn: %u, len: %u\n", fd, filled - 1,
+                         seg_sn, seg.len);
     }
 
     if (filled == 0) {

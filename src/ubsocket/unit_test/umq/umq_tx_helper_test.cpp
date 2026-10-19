@@ -547,7 +547,7 @@ TEST_F(UmqTxHelperTest, PollUmqTx_NormalCqe_UpdatesTxQueueAvailAndNotifies)
     auto *tx_ops = sock->GetTxOps();
     ASSERT_NE(tx_ops, nullptr);
     EXPECT_EQ(tx_ops->tx_queue_avail_num_.load(std::memory_order_relaxed),
-              static_cast<uint16_t>(GlobalSetting::UBS_TX_DEPTH + 1));
+              static_cast<uint32_t>(GlobalSetting::UBS_TX_DEPTH + 1));
     EXPECT_EQ(g_bufFreeCount, 1);
     EXPECT_EQ(err_code, ops_error_code::OK);
     GlobalMockObject::verify();

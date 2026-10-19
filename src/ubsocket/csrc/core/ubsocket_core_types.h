@@ -222,7 +222,11 @@ public:
     /* 单 ext 侧车（见 SocketExt）：CAS 惰性创建；分配失败时读者按空侧车降级 */
     std::atomic<SocketExt *> ext_{nullptr};
 
-    SocketExt *ExtOrNull() const noexcept
+    /* noinline：阻止 GCC14 -O2 把本访问器连同 std::atomic::load 内联进“this 可能为空”
+     * 的路径（经 Ref::operator->/RefConvert 调用的调用方），否则误报
+     * -Wstringop-overflow=“writing 8 bytes into a region of size 0”
+     * （系统头 atomic_base.h:833，destination object likely at address zero）。 */
+    __attribute__((noinline)) SocketExt *ExtOrNull() const noexcept
     {
         return ext_.load(std::memory_order_acquire);
     }

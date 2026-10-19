@@ -107,7 +107,7 @@ int UmqTxHelper::PollUmqTxInternal(PollArgs &poll_args, ICallback &error_cb)
             HandleRnrNotify(poll_args.sock, buf[i], rnr_notify_fds);
             continue;
         }
-        if (buf[i] == nullptr || buf[i]->status != 0 || (((umq_buf_pro_t *)buf[i]->qbuf_ext) == nullptr) ||
+        if (buf[i] == nullptr || buf[i]->status != 0 ||
             (first_qbuf = (umq_buf_t *)((umq_buf_pro_t *)(buf[i]->qbuf_ext))->user_ctx) == nullptr) {
             // set err_code to true to force a quick exit from current function.
             poll_args.err_code = ops_error_code::NORMAL_ERROR;
@@ -416,7 +416,7 @@ void UmqTxHelper::LogTxCqeErrorMsg(umq_buf_t *buf, Socket *sock)
         case UMQ_BUF_RNR_RETRY_CNT_EXC_ERR:
             UBS_VLOG_ERR("[UMQ_CQE] cqe error: RNR retry exhausted (fatal), status=%lu\n",
                          static_cast<unsigned long>(buf->status));
-            if (buf->qbuf_ext != nullptr) {
+            {
                 auto *buf_pro = reinterpret_cast<umq_buf_pro_t *>(buf->qbuf_ext);
                 int rnr_fd = static_cast<int>(buf_pro->umq_ctx);
                 auto rnr_sock = ArraySet<Socket>::GetInstance().GetItem(rnr_fd);
@@ -517,7 +517,7 @@ void UmqTxHelper::HandleRnrNotify(Socket *sock, umq_buf_t *buf, std::unordered_s
 {
     Socket *target = sock;
     SocketPtr sock_holder;
-    if (target == nullptr && buf != nullptr && buf->qbuf_ext != nullptr) {
+    if (target == nullptr && buf != nullptr) {
         auto *buf_pro = reinterpret_cast<umq_buf_pro_t *>(buf->qbuf_ext);
         int fd = static_cast<int>(buf_pro->umq_ctx);
         sock_holder = ArraySet<Socket>::GetInstance().GetItem(fd);

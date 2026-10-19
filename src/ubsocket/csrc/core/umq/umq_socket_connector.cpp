@@ -355,7 +355,7 @@ Result UmqConnectorOps::CreateSocketResources(const SocketPtr &sock)
     umq_conn_info_.create_time = std::chrono::system_clock::now();
     if (GlobalSetting::UBS_SPLIT_TRACE_ENABLED) {
         umq_info_t umq_info{};
-        auto ret = umq_info_get(umq_socket->UmqHandle(), &umq_info);
+        (void)umq_info_get(umq_socket->UmqHandle(), &umq_info);
         UBS_VLOG_DEBUG("UB connection has been successfully established new fd: %d, umq id: %u \n", raw_fd_,
                        umq_info.ub.umq_id);
         return UBS_OK;

@@ -437,7 +437,8 @@ void TxCqePoller::RunInThread() noexcept
 
             if (tx_evt->type == RUNNER_EVENT_TYPE_TP_TX_TIMER) {
                 uint64_t expirations;
-                (void)read(tx_evt->timer_fd, &expirations, sizeof(expirations));
+                /* drain timerfd; return value ignored by design */
+                [[maybe_unused]] ssize_t rc = read(tx_evt->timer_fd, &expirations, sizeof(expirations));
                 TxSweepOnce(true, true);
             } else if (tx_evt->type == RUNNER_EVENT_TYPE_TX_WAKE) {
                 // NotifyPosted from user thread: TxSweepOnce for us-level
@@ -445,7 +446,8 @@ void TxCqePoller::RunInThread() noexcept
                 // SweepAllSockets (O(N=512 sockets)) to avoid READ CQE
                 // stalls under high concurrency.
                 uint64_t val = 0;
-                (void)read(tx_evt->timer_fd, &val, sizeof(val));
+                /* drain eventfd; return value ignored by design */
+                [[maybe_unused]] ssize_t rc = read(tx_evt->timer_fd, &val, sizeof(val));
                 TxSweepOnce(true, true);
             } else if (tx_evt->type == RUNNER_EVENT_TYPE_TP_TX) {
                 // Per-jetty TX interrupt: ack + poll CQEs + rearm
@@ -453,7 +455,8 @@ void TxCqePoller::RunInThread() noexcept
             } else if (tx_evt->type == RUNNER_EVENT_TYPE_STOP) {
                 // Stop() wakeup: exit loop
                 uint64_t val = 0;
-                (void)read(tx_evt->timer_fd, &val, sizeof(val));
+                /* drain eventfd; return value ignored by design */
+                [[maybe_unused]] ssize_t rc = read(tx_evt->timer_fd, &val, sizeof(val));
                 break;
             }
             // TP_TX interrupt events handled by ProcessTxInterrupt (Issue 4)
@@ -1376,13 +1379,13 @@ bool TxCqePoller::SweepActiveSet(bool quick_poll) noexcept
                      * tick): ForceDrainTx — drain ALL pending CQEs to completion,
                      * preventing SQ-full (status:12).
                      * Infer progress from tx_queue_avail_num_ delta. */
-                    uint16_t availBefore = txOps->tx_queue_avail_num_.load(std::memory_order_relaxed);
+                    uint32_t availBefore = txOps->tx_queue_avail_num_.load(std::memory_order_relaxed);
                     if (quick_poll) {
                         txOps->QuickPollTx(sock.Get());
                     } else {
                         txOps->ForceDrainTx(sock.Get());
                     }
-                    uint16_t availAfter = txOps->tx_queue_avail_num_.load(std::memory_order_relaxed);
+                    uint32_t availAfter = txOps->tx_queue_avail_num_.load(std::memory_order_relaxed);
                     if (availAfter > availBefore) {
                         anyProgress = true;
                     }

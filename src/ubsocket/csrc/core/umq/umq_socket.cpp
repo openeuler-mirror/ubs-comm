@@ -1196,10 +1196,13 @@ DataPlaneEntry *DataPlaneTable::Peek(int fd) const
 
 void DataPlaneTable::DestroyEntry(DataPlaneEntry *e)
 {
+    /* DataPlaneEntry 含构造函数属非标准布局，offsetof 仅条件支持，故在析构前
+     * 记录 owner 槽地址（析构后对象生命周期已结束，不能再访问其成员），之后
+     * 按原始存储清零写回：owner == nullptr 即 "未构造"，供下一次 SlotFor/Peek
+     * 的 owner 判定使用。 */
+    unsigned char *owner_slot = reinterpret_cast<unsigned char *>(&e->owner);
     e->~DataPlaneEntry();
-    /* 原始存储约定：owner 槽清零 = "未构造"。析构后按字节写回，供下一次
-     * SlotFor/Peek 的 owner 判定使用。 */
-    memset(reinterpret_cast<unsigned char *>(e) + offsetof(DataPlaneEntry, owner), 0, sizeof(UmqSocket *));
+    memset(owner_slot, 0, sizeof(UmqSocket *));
 }
 
 PeerEidTable &PeerEidTable::Instance()

@@ -103,7 +103,6 @@ ssize_t DataTx::WriteV(const SocketPtr &sock, const struct iovec *iov, int iovcn
     PROF_END(CORE_WRITE_BUILD_IOV, true);
 
     uint32_t tx_total_len;
-    auto *umq_socket = RefConvert<Socket, umq::UmqSocket>(sock).Get();
     int64_t ret = tx_ops_->PostSend(sock, txBuf, batch, converterPtr);
     if (ret < 0) {
         PROF_END(CORE_WRITE_POST_SEND, false);
