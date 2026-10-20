@@ -35,30 +35,22 @@ namespace umq {
  *
  * 算法：生产者以 CAS 将节点压入 inbox 单向链（新→旧）；消费者一次 exchange 摘走整条
  * inbox 链，就地反转为 FIFO 后放入消费者私有 pending 链逐个出队。pending 非空时不再
- * 合并 inbox（inbox 中元素必然更新），保证严格 FIFO。容量上限通过 enq/deq 提交计数
- * 检查（与 SPSCRingQueue 的 commit_write_/commit_read_ 语义一致），仅用于保留
- * QUEUE_FULL 背压语义，不再决定内存占用。
+ * 合并 inbox（inbox 中元素必然更新），保证严格 FIFO。无界：入队不受任何容量上限约束
+ * （QUEUE_FULL 背压已移除）——单链路大压力/消费冻结场景由队列在内存中吸收突刺，
+ * 排队上界由 qbuf 池与 umq_buf_pool_max_size 兜底；enq/deq 提交计数仅用于 Size()。
  */
 class UmqIntrusiveBufQueue {
 public:
-    explicit UmqIntrusiveBufQueue(uint64_t capacity) : capacity_(capacity) {}
+    UmqIntrusiveBufQueue() = default;
 
     ~UmqIntrusiveBufQueue() = default;
 
     UmqIntrusiveBufQueue(const UmqIntrusiveBufQueue &) = delete;
     UmqIntrusiveBufQueue &operator=(const UmqIntrusiveBufQueue &) = delete;
 
-    /* 仅限单一生产者线程调用；队列达到容量上限时返回 false（不释放 buf，由调用者决策） */
-    bool Push(umq_buf_t *buf) noexcept
+    /* 仅限单一生产者线程调用；无界入队，永不失败（buf 非空为调用方前置条件） */
+    void Push(umq_buf_t *buf) noexcept
     {
-        if (buf == nullptr) {
-            return false;
-        }
-        auto deq = __atomic_load_n(&commit_deq_, __ATOMIC_ACQUIRE);
-        if (enq_local_ - deq >= capacity_) {
-            return false;
-        }
-
         /*
          * 先提交 enq 计数、后发布节点：消费者只能弹出已发布的节点，而发布动作
          * happens-after 计数提交，因此任何线程观察到 commit_deq_ == k 时必然
@@ -72,7 +64,6 @@ public:
             LinkSlot(buf) = reinterpret_cast<uint64_t>(old);
             /* CAS 失败仅可能因消费者将 inbox 置空摘链，重试一次即成功 */
         } while (!__atomic_compare_exchange_n(&inbox_, &old, buf, true, __ATOMIC_RELEASE, __ATOMIC_RELAXED));
-        return true;
     }
 
     /* 仅限单一消费者线程调用；按 FIFO 顺序最多出队 maxCount 个 qbuf，返回实际个数 */
@@ -122,11 +113,6 @@ public:
         return Size() == 0;
     }
 
-    [[nodiscard]] uint64_t Capacity() const noexcept
-    {
-        return capacity_;
-    }
-
 private:
     static uint64_t &LinkSlot(umq_buf_t *buf) noexcept
     {
@@ -144,8 +130,8 @@ private:
      *   生产者行：inbox_ + commit_enq_ + enq_local_ —— 生产者每次 Push 都要写这三者，
      *             合并到一行反而少碰一行；消费者只在 pending 耗尽时 exchange 一次 inbox_
      *             （每批一次而非每个元素一次），代价是生产者随后的一次写 miss；
-     *   消费者行：commit_deq_ + deq_local_ + pending_head_ + capacity_ —— 生产者本就
-     *             每次 Push 读 commit_deq_ 与 capacity_（容量检查），共处一行不新增抖动。
+     *   消费者行：commit_deq_ + deq_local_ + pending_head_ —— 容量检查已删，生产者
+     *             Push 不再读 commit_deq_，跨行读进一步减少。
      * 每链路省 64 B（对象 256 → 128 B），几万条链路下是可观的常驻内存；
      * 生产者与消费者各自独占写入的字段仍分居两行，不引入新的伪共享。
      */
@@ -157,7 +143,6 @@ private:
     alignas(64) uint64_t commit_deq_{0};
     uint64_t deq_local_{0};
     umq_buf_t *pending_head_{nullptr};
-    const uint64_t capacity_;
 };
 
 } // namespace umq

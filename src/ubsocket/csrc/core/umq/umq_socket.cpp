@@ -888,7 +888,7 @@ int UmqSocket::AddQbufBatch(umq_buf_t **bufs, int count)
      * there), extended to a run of same-socket buffers: one lock acquisition
      * covers the whole array. Buffers must be enqueued in array order — the
      * O3 SN state machine (m_expect_sn) consumes them strictly in arrival
-     * order. Enqueue frees a buffer it rejects (queue full / meltdown /
+     * order. Enqueue frees a buffer it rejects (O3 heap full / meltdown /
      * stale SN), so on failure this function must NOT free again. Returns
      * the number of accepted buffers so the caller can gate socket
      * notification on "at least one landed". Keep the log outside the lock

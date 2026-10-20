@@ -11,6 +11,7 @@
 #include "core/umq/umq_buffer_receive_queue.h"
 
 #include <cstring>
+#include <vector>
 
 #include <gtest/gtest.h>
 #include <mockcpp/mockcpp.hpp>
@@ -125,28 +126,6 @@ private:
     uint64_t m_savedO3TimeoutMs{0};
 };
 
-// ==================== ComputeQueueDepth ====================
-
-TEST_F(UmqBufferReceiveQueueTest, ComputeQueueDepth_RxDepthZero_ReturnsOne)
-{
-    GlobalSetting::UBS_RX_DEPTH = 0;
-    EXPECT_EQ(UmqBufferReceiveQueue::ComputeQueueDepth(), 1ULL);
-}
-
-TEST_F(UmqBufferReceiveQueueTest, ComputeQueueDepth_RxDepthOne_ReturnsTwo)
-{
-    GlobalSetting::UBS_RX_DEPTH = 1;
-    /* ceil(1.2 * 1) = 2, next_pow2(2 - 1) = 2 */
-    EXPECT_EQ(UmqBufferReceiveQueue::ComputeQueueDepth(), 2ULL);
-}
-
-TEST_F(UmqBufferReceiveQueueTest, ComputeQueueDepth_RxDepthFive_ReturnsEight)
-{
-    GlobalSetting::UBS_RX_DEPTH = 5;
-    /* ceil(1.2 * 5) = 6, next_pow2(6 - 1) = 8: 非 2 的幂深度向上取整 */
-    EXPECT_EQ(UmqBufferReceiveQueue::ComputeQueueDepth(), 8ULL);
-}
-
 // ==================== 构造 / O3 深度 ====================
 
 TEST_F(UmqBufferReceiveQueueTest, Constructor_NonO3Mode_UseO3Disabled)
@@ -155,7 +134,6 @@ TEST_F(UmqBufferReceiveQueueTest, Constructor_NonO3Mode_UseO3Disabled)
     UmqBufferReceiveQueue queue;
     EXPECT_FALSE(queue.use_o3_);
     EXPECT_EQ(queue.o3_max_depth_, 0U);
-    EXPECT_EQ(queue.receive_queue_.Capacity(), 4ULL);
 }
 
 TEST_F(UmqBufferReceiveQueueTest, Constructor_O3Mode_O3DepthEqualsRxDepth)
@@ -163,9 +141,8 @@ TEST_F(UmqBufferReceiveQueueTest, Constructor_O3Mode_O3DepthEqualsRxDepth)
     SetO3Mode(TEST_RX_DEPTH_SMALL);
     UmqBufferReceiveQueue queue;
     EXPECT_TRUE(queue.use_o3_);
-    /* o3_max_depth_ = rx_depth, 不超过队列容量 */
+    /* o3_max_depth_ = rx_depth（无环容量封顶） */
     EXPECT_EQ(queue.o3_max_depth_, TEST_RX_DEPTH_SMALL);
-    EXPECT_LE(queue.o3_max_depth_, queue.receive_queue_.Capacity());
 }
 
 TEST_F(UmqBufferReceiveQueueTest, Constructor_O3ModeLargeRx_O3DepthEqualsRxDepth)
@@ -174,7 +151,6 @@ TEST_F(UmqBufferReceiveQueueTest, Constructor_O3ModeLargeRx_O3DepthEqualsRxDepth
     UmqBufferReceiveQueue queue;
     EXPECT_TRUE(queue.use_o3_);
     EXPECT_EQ(queue.o3_max_depth_, TEST_RX_DEPTH_EIGHT);
-    EXPECT_LE(queue.o3_max_depth_, queue.receive_queue_.Capacity());
 }
 
 // ==================== 参数校验 / shutdown ====================
@@ -303,21 +279,34 @@ TEST_F(UmqBufferReceiveQueueTest, Enqueue_MultiBuffer_DequeueKeepsFifoOrder)
     }
 }
 
-// ==================== 环满 / 链 ====================
+// ==================== 无界入队 / 链 ====================
 
-TEST_F(UmqBufferReceiveQueueTest, Enqueue_RingFull_ReturnsQueueFullAndFreesBuffer)
+TEST_F(UmqBufferReceiveQueueTest, Enqueue_BeyondOldCapacity_AllSucceed)
 {
-    SetNonO3Mode(TEST_RX_DEPTH_MIN); /* 环容量 2 */
+    /* 旧实现环容量 = next_pow2(1.2 * rx_depth)：rx_depth=1 时容量 2，第 3 个入队即
+     * QUEUE_FULL。无界化后容量上限移除，任意数量入队全部成功且不释放 buffer。 */
+    SetNonO3Mode(TEST_RX_DEPTH_MIN);
     UmqBufferReceiveQueue queue;
     umq_buf_t *buf1 = InitBuf(&m_bufs[0], TEST_SN_IN_ORDER_FIRST);
     umq_buf_t *buf2 = InitBuf(&m_bufs[1], TEST_SN_GAP_ONE);
     umq_buf_t *buf3 = InitBuf(&m_bufs[2], TEST_SN_GAP_TWO);
+    umq_buf_t *buf4 = InitBuf(&m_bufs[3], TEST_SN_GAP_THREE);
     EXPECT_EQ(queue.Enqueue(buf1), UmqBufferReceiveQueue::OpResult::OK);
     EXPECT_EQ(queue.Enqueue(buf2), UmqBufferReceiveQueue::OpResult::OK);
-    EXPECT_EQ(queue.Enqueue(buf3), UmqBufferReceiveQueue::OpResult::QUEUE_FULL);
-    EXPECT_EQ(static_cast<UmqBufferReceiveQueue::OpResult>(queue.pending_error_),
-              UmqBufferReceiveQueue::OpResult::QUEUE_FULL);
-    EXPECT_EQ(g_bufFreeCallCount, 1);
+    EXPECT_EQ(queue.Enqueue(buf3), UmqBufferReceiveQueue::OpResult::OK);
+    EXPECT_EQ(queue.Enqueue(buf4), UmqBufferReceiveQueue::OpResult::OK);
+    EXPECT_EQ(queue.receive_queue_.Size(), 4U);
+    EXPECT_EQ(g_bufFreeCallCount, 0);
+
+    /* FIFO 出队全部成功 */
+    umq_buf_t *out[TEST_DEQUEUE_BATCH] = {nullptr};
+    uint32_t dequeuedCount = 0;
+    EXPECT_EQ(queue.DequeueBatch(out, TEST_DEQUEUE_BATCH, &dequeuedCount), UmqBufferReceiveQueue::OpResult::OK);
+    EXPECT_EQ(dequeuedCount, 4U);
+    for (uint32_t i = 0; i < 4; ++i) {
+        EXPECT_EQ(out[i], &m_bufs[i]);
+    }
+    EXPECT_TRUE(queue.Empty());
 }
 
 TEST_F(UmqBufferReceiveQueueTest, Enqueue_ChainHead_PushesAllFragments)
@@ -338,34 +327,51 @@ TEST_F(UmqBufferReceiveQueueTest, Enqueue_ChainHead_PushesAllFragments)
     EXPECT_EQ(g_bufFreeCallCount, 0);
 }
 
-TEST_F(UmqBufferReceiveQueueTest, Enqueue_ChainHeadRingAlreadyFull_FreesWholeChain)
+TEST_F(UmqBufferReceiveQueueTest, Enqueue_ChainHeadAfterRingPushed_AllFragmentsInQueue)
 {
-    SetNonO3Mode(TEST_RX_DEPTH_MIN); /* 环容量 2 */
+    /* 旧实现: 环已满时链头首推失败并释放整条链; 无界化后链全部入队, 零释放 */
+    SetNonO3Mode(TEST_RX_DEPTH_MIN);
     UmqBufferReceiveQueue queue;
     EXPECT_EQ(queue.Enqueue(InitBuf(&m_bufs[0], TEST_SN_IN_ORDER_FIRST)), UmqBufferReceiveQueue::OpResult::OK);
     EXPECT_EQ(queue.Enqueue(InitBuf(&m_bufs[1], TEST_SN_GAP_ONE)), UmqBufferReceiveQueue::OpResult::OK);
 
-    /* 环已满: 链头首推失败, 释放整条链 */
     umq_buf_t *head = MakeChain(&m_bufs[2], TEST_CHAIN_LEN, TEST_SN_GAP_TWO);
-    EXPECT_EQ(queue.Enqueue(head), UmqBufferReceiveQueue::OpResult::QUEUE_FULL);
-    EXPECT_EQ(g_bufFreeCallCount, 3);
-    EXPECT_EQ(static_cast<UmqBufferReceiveQueue::OpResult>(queue.pending_error_),
-              UmqBufferReceiveQueue::OpResult::QUEUE_FULL);
+    EXPECT_EQ(queue.Enqueue(head), UmqBufferReceiveQueue::OpResult::OK);
+    EXPECT_EQ(queue.receive_queue_.Size(), 5U);
+    EXPECT_EQ(g_bufFreeCallCount, 0);
+
+    umq_buf_t *out[TEST_BUF_SLOTS] = {nullptr};
+    uint32_t dequeuedCount = 0;
+    EXPECT_EQ(queue.DequeueBatch(out, TEST_BUF_SLOTS, &dequeuedCount), UmqBufferReceiveQueue::OpResult::OK);
+    EXPECT_EQ(dequeuedCount, 5U);
+    for (uint32_t i = 0; i < 5; ++i) {
+        EXPECT_EQ(out[i], &m_bufs[i]);
+    }
 }
 
-TEST_F(UmqBufferReceiveQueueTest, Enqueue_ChainHeadRingFull_FreesRemainderAndQueueFull)
+TEST_F(UmqBufferReceiveQueueTest, Enqueue_LongChainBeyondOld4096_AllAccepted)
 {
-    SetNonO3Mode(TEST_RX_DEPTH_MIN); /* 环容量 2 */
+    /* 旧实现环容量上限 = next_pow2(1.2 * rx_depth)：rx_depth=2048（默认）→ 4096。
+     * 单链路大压力场景一条链即可超过该上限触发 QUEUE_FULL；无界化后 4097 分片
+     * 链全量入队（内存由调用方持有的 vector 承载，排空后再析构）。 */
+    SetNonO3Mode(2048);
     UmqBufferReceiveQueue queue;
-    umq_buf_t *head = MakeChain(m_bufs, TEST_CHAIN_LEN, TEST_SN_IN_ORDER_FIRST);
-    EXPECT_EQ(queue.Enqueue(head), UmqBufferReceiveQueue::OpResult::QUEUE_FULL);
-    EXPECT_EQ(static_cast<UmqBufferReceiveQueue::OpResult>(queue.pending_error_),
-              UmqBufferReceiveQueue::OpResult::QUEUE_FULL);
-    EXPECT_EQ(g_bufFreeCallCount, 1); /* 链尾第 3 个被释放 */
+    const size_t chainLen = 4097;
+    std::vector<umq_buf_t> bufs(chainLen);
+    umq_buf_t *head = MakeChain(bufs.data(), chainLen, TEST_SN_IN_ORDER_FIRST);
+    EXPECT_EQ(queue.Enqueue(head), UmqBufferReceiveQueue::OpResult::OK);
+    EXPECT_EQ(queue.receive_queue_.Size(), static_cast<uint64_t>(chainLen));
+    EXPECT_EQ(g_bufFreeCallCount, 0);
 
-    umq_buf_t *out[TEST_DEQUEUE_BATCH] = {nullptr};
+    /* 全量 FIFO 排空，避免析构时对 vector 缓冲走真实释放路径 */
+    std::vector<umq_buf_t *> out(chainLen, nullptr);
     uint32_t dequeuedCount = 0;
-    EXPECT_EQ(queue.DequeueBatch(out, TEST_DEQUEUE_BATCH, &dequeuedCount), UmqBufferReceiveQueue::OpResult::QUEUE_FULL);
+    EXPECT_EQ(queue.DequeueBatch(out.data(), static_cast<uint32_t>(chainLen), &dequeuedCount),
+              UmqBufferReceiveQueue::OpResult::OK);
+    EXPECT_EQ(dequeuedCount, static_cast<uint32_t>(chainLen));
+    EXPECT_EQ(out.front(), &bufs[0]);
+    EXPECT_EQ(out.back(), &bufs[chainLen - 1]);
+    EXPECT_TRUE(queue.Empty());
 }
 
 // ==================== 快路径(FC 更新 / 探测包) ====================
@@ -385,20 +391,19 @@ TEST_F(UmqBufferReceiveQueueTest, Enqueue_StatusFcUpdate_FastPathSkipsSeqCheck)
     EXPECT_EQ(out[0], buf);
 }
 
-TEST_F(UmqBufferReceiveQueueTest, Enqueue_FastPathRingFull_ReturnsQueueFullAndFrees)
+TEST_F(UmqBufferReceiveQueueTest, Enqueue_FastPathUnbounded_AllSucceed)
 {
-    SetO3Mode(TEST_RX_DEPTH_MIN); /* 环容量 2 */
+    /* 旧实现: 快路径(FC/探测包)同样受环容量约束; 无界化后任意数量入队全部成功 */
+    SetO3Mode(TEST_RX_DEPTH_MIN);
     UmqBufferReceiveQueue queue;
     EXPECT_EQ(queue.Enqueue(InitBuf(&m_bufs[0], TEST_SN_RAW_HUGE, TEST_STATUS_FC_UPDATE)),
               UmqBufferReceiveQueue::OpResult::OK);
     EXPECT_EQ(queue.Enqueue(InitBuf(&m_bufs[1], TEST_SN_RAW_HUGE, TEST_STATUS_FC_UPDATE)),
               UmqBufferReceiveQueue::OpResult::OK);
-    /* 快路径同样受环容量约束: 满时释放 + QUEUE_FULL */
-    umq_buf_t *buf3 = InitBuf(&m_bufs[2], TEST_SN_RAW_HUGE, TEST_STATUS_FC_UPDATE);
-    EXPECT_EQ(queue.Enqueue(buf3), UmqBufferReceiveQueue::OpResult::QUEUE_FULL);
-    EXPECT_EQ(g_bufFreeCallCount, 1);
-    EXPECT_EQ(static_cast<UmqBufferReceiveQueue::OpResult>(queue.pending_error_),
-              UmqBufferReceiveQueue::OpResult::QUEUE_FULL);
+    EXPECT_EQ(queue.Enqueue(InitBuf(&m_bufs[2], TEST_SN_RAW_HUGE, TEST_STATUS_FC_UPDATE)),
+              UmqBufferReceiveQueue::OpResult::OK);
+    EXPECT_EQ(queue.receive_queue_.Size(), 3U);
+    EXPECT_EQ(g_bufFreeCallCount, 0);
 }
 
 TEST_F(UmqBufferReceiveQueueTest, Enqueue_StatusFcUpdateBelow_NormalSeqPath)
@@ -540,23 +545,29 @@ TEST_F(UmqBufferReceiveQueueTest, Enqueue_OooHeapFull_FreeAndQueueFull)
     EXPECT_EQ(queue.out_of_order_queue->Size(), 4U);
 }
 
-TEST_F(UmqBufferReceiveQueueTest, Enqueue_MeltdownFlushRingOverflow_DropRemainingQueueFull)
+TEST_F(UmqBufferReceiveQueueTest, Enqueue_MeltdownFlushUnbounded_AllFlushedToRing)
 {
-    SetO3Mode(TEST_RX_DEPTH_MIN); /* max_ooo_gap = 1, 环容量 2, 堆可容纳 4 */
+    /* 旧实现: 熔断回灌时环满溢出丢弃剩余包并置 QUEUE_FULL; 无界化后回灌永不失败,
+     * 堆中全部乱序包入环, 仅触发包被释放, 熔断错误锁存不变。 */
+    SetO3Mode(TEST_RX_DEPTH_MIN); /* max_ooo_gap = 1 */
     UmqBufferReceiveQueue queue;
     for (uint32_t i = 0; i < 3; ++i) {
         EXPECT_EQ(queue.Enqueue(InitBuf(&m_bufs[i], TEST_SN_GAP_ONE)), UmqBufferReceiveQueue::OpResult::OK);
     }
-    /* gap = 2 熔断: 1a/1b 回灌填满环, 1c 溢出丢弃 + QUEUE_FULL */
+    /* gap = 2 熔断: 堆 [1,1,1] 全部回灌入环, 不再有溢出丢弃 */
     umq_buf_t *trigger = InitBuf(&m_bufs[3], TEST_SN_GAP_TWO);
-    EXPECT_EQ(queue.Enqueue(trigger), UmqBufferReceiveQueue::OpResult::QUEUE_FULL);
+    EXPECT_EQ(queue.Enqueue(trigger), UmqBufferReceiveQueue::OpResult::MELTDOWN_TRIGGERED);
     EXPECT_EQ(static_cast<UmqBufferReceiveQueue::OpResult>(queue.pending_error_),
-              UmqBufferReceiveQueue::OpResult::QUEUE_FULL);
-    EXPECT_EQ(g_bufFreeCallCount, 2); /* 溢出丢弃的 1c + 触发包 */
+              UmqBufferReceiveQueue::OpResult::MELTDOWN_TRIGGERED);
+    EXPECT_EQ(g_bufFreeCallCount, 1); /* 仅触发包被释放 */
+    EXPECT_EQ(queue.receive_queue_.Size(), 3U);
+    EXPECT_EQ(queue.m_expect_sn, 2U);
+    EXPECT_TRUE(queue.out_of_order_queue->IsEmpty());
 
     umq_buf_t *out[TEST_DEQUEUE_BATCH] = {nullptr};
     uint32_t dequeuedCount = 0;
-    EXPECT_EQ(queue.DequeueBatch(out, TEST_DEQUEUE_BATCH, &dequeuedCount), UmqBufferReceiveQueue::OpResult::QUEUE_FULL);
+    EXPECT_EQ(queue.DequeueBatch(out, TEST_DEQUEUE_BATCH, &dequeuedCount),
+              UmqBufferReceiveQueue::OpResult::MELTDOWN_TRIGGERED);
 }
 
 TEST_F(UmqBufferReceiveQueueTest, Enqueue_MeltdownFlushTopNull_SkipsNullEntry)
@@ -731,19 +742,6 @@ TEST_F(UmqBufferReceiveQueueTest, Enqueue_AfterPendingError_EarlyReturnsPendingE
     EXPECT_EQ(queue.out_of_order_queue->Size(), 4U); /* 堆内容不再变化 */
 }
 
-TEST_F(UmqBufferReceiveQueueTest, Enqueue_AfterPendingError_DequeueReturnsPendingError)
-{
-    SetNonO3Mode(TEST_RX_DEPTH_MIN);
-    UmqBufferReceiveQueue queue;
-    EXPECT_EQ(queue.Enqueue(InitBuf(&m_bufs[0], TEST_SN_IN_ORDER_FIRST)), UmqBufferReceiveQueue::OpResult::OK);
-    EXPECT_EQ(queue.Enqueue(InitBuf(&m_bufs[1], TEST_SN_GAP_ONE)), UmqBufferReceiveQueue::OpResult::OK);
-    EXPECT_EQ(queue.Enqueue(InitBuf(&m_bufs[2], TEST_SN_GAP_TWO)), UmqBufferReceiveQueue::OpResult::QUEUE_FULL);
-
-    umq_buf_t *out[TEST_DEQUEUE_BATCH] = {nullptr};
-    uint32_t dequeuedCount = 0;
-    EXPECT_EQ(queue.DequeueBatch(out, TEST_DEQUEUE_BATCH, &dequeuedCount), UmqBufferReceiveQueue::OpResult::QUEUE_FULL);
-}
-
 // ==================== 析构 / 资源清理 ====================
 
 TEST_F(UmqBufferReceiveQueueTest, Destructor_RingAndOooBuffers_FreesAll)
@@ -784,17 +782,18 @@ TEST_F(UmqBufferReceiveQueueTest, Destructor_OooHeapNullEntry_SkipsNull)
 
 // ==================== umq_intrusive_buf_queue.h 纯头文件直接用例 ====================
 
-TEST_F(UmqBufferReceiveQueueTest, IntrusiveQueue_PushNull_ReturnsFalse)
+TEST_F(UmqBufferReceiveQueueTest, IntrusiveQueue_UnboundedPush_PopTracksSize)
 {
-    UmqIntrusiveBufQueue queue(2);
-    EXPECT_FALSE(queue.Push(nullptr));
-    EXPECT_EQ(queue.Size(), 0);
-    EXPECT_TRUE(queue.Empty());
-}
+    /* 无界 SPSC: 无容量参数/上限, Push 返回 void 永不失败, Size() 依计数精确跟踪 */
+    UmqIntrusiveBufQueue queue;
+    for (uint32_t i = 0; i < TEST_BUF_SLOTS; ++i) {
+        queue.Push(InitBuf(&m_bufs[i], i));
+    }
+    EXPECT_EQ(queue.Size(), TEST_BUF_SLOTS);
+    EXPECT_FALSE(queue.Empty());
 
-TEST_F(UmqBufferReceiveQueueTest, IntrusiveQueue_Capacity_ReturnsConfiguredValue)
-{
-    UmqIntrusiveBufQueue queue(7);
-    EXPECT_EQ(queue.Capacity(), 7);
+    umq_buf_t *out[TEST_BUF_SLOTS] = {nullptr};
+    EXPECT_EQ(queue.PopBatch(out, TEST_BUF_SLOTS), TEST_BUF_SLOTS);
+    EXPECT_EQ(queue.Size(), 0U);
     EXPECT_TRUE(queue.Empty());
 }
