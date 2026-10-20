@@ -1245,9 +1245,10 @@ TEST_F(UmqSocketTest, AddQbufBatch_EnqueuesAllInArrayOrder)
     GlobalMockObject::verify();
 }
 
-TEST_F(UmqSocketTest, AddQbufBatch_MidwayQueueFull_PartialEnqueue)
+TEST_F(UmqSocketTest, AddQbufBatch_UnboundedRing_EnqueuesAll)
 {
-    /* 环容量 2（UBS_RX_DEPTH=1）: 前两个入队, 后两个被 Enqueue 拒绝并内部 free */
+    /* 无界化前: rx_depth=1 时环容量 2, 4 个入队仅前 2 个成功, 后 2 个被拒并内部 free;
+     * 无界化后容量上限移除, 整批全量入队、零释放、无锁存。 */
     const uint32_t savedRxDepth = GlobalSetting::UBS_RX_DEPTH;
     GlobalSetting::UBS_RX_DEPTH = 1;
     sock_.rxQueue.reset(new UmqBufferReceiveQueue());
@@ -1258,20 +1259,15 @@ TEST_F(UmqSocketTest, AddQbufBatch_MidwayQueueFull_PartialEnqueue)
         InitBatchBuf(ptrs[i], static_cast<uint32_t>(i));
     }
     MOCKER_CPP(::umq_buf_free).stubs().will(invoke(MockBufFreeCount));
-    /* 返回成功入队数（部分成功） */
-    EXPECT_EQ(sock_.AddQbufBatch(ptrs, 4), 2);
-    /* 被拒 buffer 由 Enqueue 内部 free, AddQbufBatch 不得重复 free */
-    EXPECT_EQ(g_bufFreeCallCount, 2U);
-    EXPECT_EQ(static_cast<UmqBufferReceiveQueue::OpResult>(sock_.rxQueue->pending_error_),
-              UmqBufferReceiveQueue::OpResult::QUEUE_FULL);
-    /* 排空成功入队的 buffer: pending_error_ 会拒绝 DequeueBatch, 先复位;
-     * 必须在 mock 仍生效时清空 ring, 否则 teardown 的 ClearAllocations
-     * 会对栈上 buffer 调真实 umq_buf_free 导致段错误 */
-    sock_.rxQueue->pending_error_ = UmqBufferReceiveQueue::OpResult::OK;
-    umq_buf_t *out[2] = {nullptr};
-    EXPECT_EQ(sock_.GetAndPopQbuf(out, 2), 2);
-    EXPECT_EQ(out[0], ptrs[0]);
-    EXPECT_EQ(out[1], ptrs[1]);
+    EXPECT_EQ(sock_.AddQbufBatch(ptrs, 4), 4);
+    EXPECT_EQ(g_bufFreeCallCount, 0U);
+
+    /* 全量排空成功入队的 buffer */
+    umq_buf_t *out[4] = {nullptr};
+    EXPECT_EQ(sock_.GetAndPopQbuf(out, 4), 4);
+    for (int i = 0; i < 4; ++i) {
+        EXPECT_EQ(out[i], ptrs[i]);
+    }
     GlobalSetting::UBS_RX_DEPTH = savedRxDepth;
     GlobalMockObject::verify();
 }

@@ -97,12 +97,9 @@ private:
     // 首次发生断链（主槽位出现空洞）的时间戳
     uint64_t m_ooo_start_time_ns = 0;
 
-    static constexpr double QUEUE_DEPTH_FACTOR = 1.2;
     /* 乱序堆初始容量：按需增长至 rx_depth 上限，清空后回缩，内存随实际乱序缓冲区数量走。
      * 取 FastHeap 最小容量（4）：常态无乱序，堆常驻内存从 (16+1)*8B 降至 (4+1)*8B */
     static constexpr uint32_t O3_QUEUE_INIT_DEPTH = 4;
-
-    static uint64_t ComputeQueueDepth();
 };
 
 } // namespace umq
