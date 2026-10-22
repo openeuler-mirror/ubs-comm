@@ -366,8 +366,11 @@ void SplitTraceDrainThread::Stop()
 void SplitTraceDrainThread::Run()
 {
     pthread_setname_np(pthread_self(), "ubs_strace");
+    /* drain 周期固定 10ms：trace 可见延迟上限，ring 容量契约由此钉死
+     *（槽位 1024000/rate，10ms 内采样量恒远小于容量，无溢出风险） */
+    constexpr auto DRAIN_INTERVAL = std::chrono::milliseconds(10);
     while (running_.load(std::memory_order_acquire)) {
-        std::this_thread::sleep_for(std::chrono::milliseconds(GlobalSetting::UBS_SPLIT_TRACE_DRAIN_INTERVAL_MS));
+        std::this_thread::sleep_for(DRAIN_INTERVAL);
         DrainAll();
     }
     DrainAll();

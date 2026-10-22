@@ -3113,41 +3113,6 @@ TEST_F(StatisticsListenerTest, ProcessSplitTraceRequest_SetSampleRate_OutOfRange
     EXPECT_EQ(GlobalSetting::UBS_SPLIT_TRACE_SAMPLE_RATE, 100u);
 }
 
-TEST_F(StatisticsListenerTest, ProcessSplitTraceRequest_SetDrainInterval_Valid_UpdatesSetting)
-{
-    Statistics::Listener listener;
-    MOCKER(&SocketConnHelper::SendSocketData).stubs().will(invoke(&MockSendSocketData));
-    GlobalSetting::UBS_SPLIT_TRACE_DRAIN_INTERVAL_MS = 10;
-    CLIMessage msg;
-    CLIControlHeader header;
-    header.mCmdId = CLICommand::SPLIT_TRACE;
-    header.mType = CLITypeParam::SPLIT_TRACE_OP_SET_DRAIN_INTERVAL;
-    header.mValue = 50.0;
-    EXPECT_NO_FATAL_FAILURE(listener.ProcessSplitTraceRequest(TEST_FD_43, msg, header));
-    EXPECT_EQ(GlobalSetting::UBS_SPLIT_TRACE_DRAIN_INTERVAL_MS, 50u);
-    EXPECT_EQ(g_mockSendSocketDataCall, 1);
-    GlobalSetting::UBS_SPLIT_TRACE_DRAIN_INTERVAL_MS = 10;
-}
-
-TEST_F(StatisticsListenerTest, ProcessSplitTraceRequest_SetDrainInterval_OutOfRange_NoChange)
-{
-    Statistics::Listener listener;
-    MOCKER(&SocketConnHelper::SendSocketData).stubs().will(invoke(&MockSendSocketData));
-    GlobalSetting::UBS_SPLIT_TRACE_DRAIN_INTERVAL_MS = 10;
-    CLIMessage msg;
-    CLIControlHeader header;
-    header.mCmdId = CLICommand::SPLIT_TRACE;
-    header.mType = CLITypeParam::SPLIT_TRACE_OP_SET_DRAIN_INTERVAL;
-    header.mValue = 0.0;
-    EXPECT_NO_FATAL_FAILURE(listener.ProcessSplitTraceRequest(TEST_FD_43, msg, header));
-    EXPECT_EQ(GlobalSetting::UBS_SPLIT_TRACE_DRAIN_INTERVAL_MS, 10u);
-    header.Reset();
-    header.mType = CLITypeParam::SPLIT_TRACE_OP_SET_DRAIN_INTERVAL;
-    header.mValue = 10001.0;
-    EXPECT_NO_FATAL_FAILURE(listener.ProcessSplitTraceRequest(TEST_FD_43, msg, header));
-    EXPECT_EQ(GlobalSetting::UBS_SPLIT_TRACE_DRAIN_INTERVAL_MS, 10u);
-}
-
 TEST_F(StatisticsListenerTest, ProcessSplitTraceRequest_Enable_ThenDisable_TogglesFlag)
 {
     Statistics::Listener listener;
@@ -3268,20 +3233,6 @@ TEST_F(StatisticsListenerTest, Process_SplitTraceSetSampleRate_FullDispatch_Upda
     EXPECT_NO_FATAL_FAILURE(listener.Process(EPOLLIN));
     EXPECT_EQ(GlobalSetting::UBS_SPLIT_TRACE_SAMPLE_RATE, 1000u);
     GlobalSetting::UBS_SPLIT_TRACE_SAMPLE_RATE = 100;
-    g_mockRecvMValue = 0.0;
-}
-
-TEST_F(StatisticsListenerTest, Process_SplitTraceSetDrainInterval_FullDispatch_UpdatesSetting)
-{
-    Statistics::Listener listener;
-    MockListenerIo();
-    GlobalSetting::UBS_SPLIT_TRACE_DRAIN_INTERVAL_MS = 10;
-    g_mockRecvCmdId = CLICommand::SPLIT_TRACE;
-    g_mockRecvType = CLITypeParam::SPLIT_TRACE_OP_SET_DRAIN_INTERVAL;
-    g_mockRecvMValue = 100.0;
-    EXPECT_NO_FATAL_FAILURE(listener.Process(EPOLLIN));
-    EXPECT_EQ(GlobalSetting::UBS_SPLIT_TRACE_DRAIN_INTERVAL_MS, 100u);
-    GlobalSetting::UBS_SPLIT_TRACE_DRAIN_INTERVAL_MS = 10;
     g_mockRecvMValue = 0.0;
 }
 

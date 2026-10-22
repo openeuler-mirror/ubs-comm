@@ -278,9 +278,6 @@ int CLIClient::ProcessSplitTrace(int sockfd, CLIMessage &response, CLIArgsParser
     if (args.sampleRate > 0) {
         header.mType = CLITypeParam::SPLIT_TRACE_OP_SET_SAMPLE_RATE;
         header.mValue = static_cast<double>(args.sampleRate);
-    } else if (args.drainInterval > 0) {
-        header.mType = CLITypeParam::SPLIT_TRACE_OP_SET_DRAIN_INTERVAL;
-        header.mValue = static_cast<double>(args.drainInterval);
     } else {
         bool enable = (args.enable == "true" || args.enable == "1" || args.enable == "on");
         header.SetSwitch(CLISwitchPosition::IS_TRACE_ENABLE, enable);
@@ -301,8 +298,6 @@ int CLIClient::ProcessSplitTrace(int sockfd, CLIMessage &response, CLIArgsParser
 
     if (header.mType == CLITypeParam::SPLIT_TRACE_OP_SET_SAMPLE_RATE) {
         CLI_LOG("SplitTrace sample-rate set to %u\n", args.sampleRate);
-    } else if (header.mType == CLITypeParam::SPLIT_TRACE_OP_SET_DRAIN_INTERVAL) {
-        CLI_LOG("SplitTrace drain-interval set to %u ms\n", args.drainInterval);
     } else {
         bool enable = (args.enable == "true" || args.enable == "1" || args.enable == "on");
         CLI_LOG("SplitTrace %s\n", enable ? "enabled" : "disabled");

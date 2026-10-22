@@ -973,14 +973,6 @@ public:
             } else {
                 UBS_VLOG_ERR("SplitTrace sample-rate %u out of range (1~1000)\n", rate);
             }
-        } else if (header.mType == CLITypeParam::SPLIT_TRACE_OP_SET_DRAIN_INTERVAL) {
-            uint32_t interval = static_cast<uint32_t>(header.mValue);
-            if (interval >= 1 && interval <= 10000) {
-                GlobalSetting::UBS_SPLIT_TRACE_DRAIN_INTERVAL_MS = interval;
-                UBS_VLOG_INFO("SplitTrace drain-interval set to %u ms via CLI\n", interval);
-            } else {
-                UBS_VLOG_ERR("SplitTrace drain-interval %u out of range (1~10000)\n", interval);
-            }
         } else {
             bool enable = header.GetSwitch(CLISwitchPosition::IS_TRACE_ENABLE);
             bool wasEnabled = GlobalSetting::UBS_SPLIT_TRACE_ENABLED;
