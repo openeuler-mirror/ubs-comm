@@ -33,6 +33,7 @@ bool CreateSocketEpollMapper(int socket_fd, EpollMapper *&mapper);
 void CleanSocketEpollMapper(int socket_fd);
 void ReserveSocketEpollMappers(size_t capacity);
 void CleanAllSocketEpollMappers();
+extern std::unordered_map<int, EpollMapper *> g_socket_epoll_mappers;
 }}
 
 // ==================== Mock SocketBase for UB-socket paths ====================
@@ -1314,13 +1315,48 @@ TEST_F(EventEpollTest, CreateSocketEpollMapper_AllocFail_ReturnsFalse)
     g_epollNewNoThrowFail = 0;
 }
 
-// ==================== ReserveSocketEpollMappers cap test ====================
+// ==================== ReserveSocketEpollMappers cap tests ====================
+/* g_socket_epoll_mappers 桶数单调不缩，下列用例按文件顺序构成阶梯；
+ * 静态档位在用例内手动保存/恢复，避免影响其他用例。 */
 
-TEST_F(EventEpollTest, ReserveSocketEpollMappers_CapsAt16384)
+TEST_F(EventEpollTest, ReserveSocketEpollMappers_ZeroCap_SkipsReserve)
 {
-    // Reserve a very large capacity — should be capped internally
+    uint32_t savedCap = GlobalSetting::UBS_EPOLL_RESERVE_CAP_MAX;
+    GlobalSetting::UBS_EPOLL_RESERVE_CAP_MAX = 0; /* 关闭预分配 */
+    size_t before = g_socket_epoll_mappers.bucket_count();
     ReserveSocketEpollMappers(1000000);
-    // No crash, no assertion failure
+    /* 0 档跳过 reserve，桶数不因超大 capacity 变化 */
+    EXPECT_EQ(g_socket_epoll_mappers.bucket_count(), before);
+    GlobalSetting::UBS_EPOLL_RESERVE_CAP_MAX = savedCap;
+}
+
+TEST_F(EventEpollTest, ReserveSocketEpollMappers_CapacityBelowCap_ReservesCapacity)
+{
+    uint32_t savedCap = GlobalSetting::UBS_EPOLL_RESERVE_CAP_MAX;
+    GlobalSetting::UBS_EPOLL_RESERVE_CAP_MAX = 1048576; /* cap 远大于传入 capacity */
+    ReserveSocketEpollMappers(100); /* min(100, 1048576) = 100，取 capacity 而非 cap */
+    EXPECT_GE(g_socket_epoll_mappers.bucket_count(), 100u);
+    EXPECT_LT(g_socket_epoll_mappers.bucket_count(), 45000u); /* 未跳到 45000 档 */
+    GlobalSetting::UBS_EPOLL_RESERVE_CAP_MAX = savedCap;
+}
+
+TEST_F(EventEpollTest, ReserveSocketEpollMappers_ClampsToSettingCap)
+{
+    // Default cap 45000 (GlobalSetting::UBS_EPOLL_RESERVE_CAP_MAX): a huge capacity
+    // must be clamped to the setting tier — bucket count lands on the prime >= 45000,
+    // far below the uncapped million-element tier.
+    ReserveSocketEpollMappers(1000000);
+    EXPECT_GE(g_socket_epoll_mappers.bucket_count(), 45000);
+    EXPECT_LT(g_socket_epoll_mappers.bucket_count(), 1000000);
+}
+
+TEST_F(EventEpollTest, ReserveSocketEpollMappers_NonDefaultCap_GrowsToCapTier)
+{
+    uint32_t savedCap = GlobalSetting::UBS_EPOLL_RESERVE_CAP_MAX;
+    GlobalSetting::UBS_EPOLL_RESERVE_CAP_MAX = 65536; /* 非默认档：若代码写死 45000 本用例失败 */
+    ReserveSocketEpollMappers(1000000);
+    EXPECT_GE(g_socket_epoll_mappers.bucket_count(), 65536u);
+    GlobalSetting::UBS_EPOLL_RESERVE_CAP_MAX = savedCap;
 }
 
 // ==================== EpollRunner::Start epoll_ctl fail ====================
@@ -1501,6 +1537,28 @@ TEST_F(AsyncEventPollPrivateTest, Constructor_BadAlloc_NoCrash)
     // The reserve in constructor catches bad_alloc — just verify no crash
     poll_ = std::make_unique<AsyncEventPoll>(epoll_fd_);
     EXPECT_NE(poll_, nullptr);
+}
+
+TEST_F(AsyncEventPollPrivateTest, Constructor_NonDefaultCap_ReservesSocketData)
+{
+    uint32_t savedCap = GlobalSetting::UBS_EPOLL_RESERVE_CAP_MAX;
+    GlobalSetting::UBS_EPOLL_RESERVE_CAP_MAX = 65536; /* 非默认档 */
+    poll_ = std::make_unique<AsyncEventPoll>(epoll_fd_);
+    /* 每个实例独立预留：socket_data_ 桶数应达 min(Capacity(), 65536) 档 */
+    size_t expect = std::min(static_cast<size_t>(ArraySet<Socket>::GetInstance().Capacity()),
+                             static_cast<size_t>(65536));
+    EXPECT_GE(poll_->socket_data_.bucket_count(), expect);
+    GlobalSetting::UBS_EPOLL_RESERVE_CAP_MAX = savedCap;
+}
+
+TEST_F(AsyncEventPollPrivateTest, Constructor_ZeroCap_SkipsSocketDataReserve)
+{
+    uint32_t savedCap = GlobalSetting::UBS_EPOLL_RESERVE_CAP_MAX;
+    GlobalSetting::UBS_EPOLL_RESERVE_CAP_MAX = 0; /* 关闭预分配 */
+    poll_ = std::make_unique<AsyncEventPoll>(epoll_fd_);
+    /* 跳过 reserve：新表保持初始桶数，不做 45000 档预留 */
+    EXPECT_LT(poll_->socket_data_.bucket_count(), 100u);
+    GlobalSetting::UBS_EPOLL_RESERVE_CAP_MAX = savedCap;
 }
 
 TEST_F(AsyncEventPollPrivateTest, InsertSocketEventData_Duplicate_ReturnsFalse)

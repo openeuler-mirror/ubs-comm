@@ -65,7 +65,6 @@ private:
                              int processSocketId);
     Result ConnectViaHandshakeOpt(const SocketPtr &sock, const struct sockaddr *address, socklen_t address_len);
     Result ConnectViaTfo(const SocketPtr &sock, const struct sockaddr *address, socklen_t address_len);
-    void PrintSocketsInfo();
 
     // ======================== 成员变量 ===========================
     bool use_round_robin_ = true;

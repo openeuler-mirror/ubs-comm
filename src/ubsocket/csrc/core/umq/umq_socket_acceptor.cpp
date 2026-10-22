@@ -555,16 +555,6 @@ void UmqAcceptorOps::BuildNegotiateRsp(NegotiateRsp &rsp)
     rsp.peer_trans_mode = UmqSetting::UMQ_UB_TRANS_MODE;
     rsp.aff_sock_id = UmqSetting::UMQ_PROCESS_SOCKET_ID;
     FillLocalSocketIdsForNegotiate(rsp.socket_ids, rsp.socket_id_count);
-    // 打印
-    std::ostringstream msg;
-    msg << "send local all socket ids in accept: ";
-    for (size_t i = 0; i < rsp.socket_id_count; ++i) {
-        if (i > 0) {
-            msg << ", ";
-        }
-        msg << rsp.socket_ids[i];
-    }
-    UBS_VLOG_DEBUG("%s\n", msg.str().c_str());
 }
 
 Result UmqAcceptorOps::PrepareLocalUmqEarly(SocketPtr socketPtr, NegotiateRspExt &ext)
@@ -789,16 +779,6 @@ Result UmqAcceptorOps::AcceptExchangeSocketIDs(const SocketPtr &socketPtr, int f
         return UBS_ERROR;
     }
 
-    // 打印
-    std::ostringstream msg;
-    msg << "send local all socket ids in accept: ";
-    for (size_t i = 0; i < sendAllSocketIds.size(); ++i) {
-        if (i > 0) {
-            msg << ", ";
-        }
-        msg << sendAllSocketIds[i];
-    }
-    UBS_VLOG_DEBUG("%s\n", msg.str().c_str());
     return UBS_OK;
 }
 } // namespace umq

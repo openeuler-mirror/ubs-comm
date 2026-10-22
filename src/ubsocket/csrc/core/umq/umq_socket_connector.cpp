@@ -437,19 +437,6 @@ Result UmqConnectorOps::BuildNegotiateReqBuffer(uint8_t *buf, const UmqSocketPtr
     return UBS_OK;
 }
 
-void UmqConnectorOps::PrintSocketsInfo()
-{
-    std::ostringstream oss;
-    oss << "receive remote all socket ids in connect: ";
-    for (size_t i = 0; i < peer_all_socket_ids_.size(); ++i) {
-        if (i > 0) {
-            oss << ", ";
-        }
-        oss << peer_all_socket_ids_[i];
-    }
-    UBS_VLOG_DEBUG("%s\n", oss.str().c_str());
-}
-
 Result UmqConnectorOps::ConnectNegotiate(const UmqSocketPtr &umq_socket)
 {
     if (GlobalSetting::UBS_HAND_SHAKE_MODE == UBHandshakeMode::UB_SOCK_OPT) {
@@ -588,7 +575,6 @@ Result UmqConnectorOps::ConnectNegotiate(const UmqSocketPtr &umq_socket)
     for (size_t i = 0; i < rsp.socket_id_count; i++) {
         peer_all_socket_ids_.push_back(rsp.socket_ids[i]);
     }
-    PrintSocketsInfo();
 
     // 使用umq_backend缓存的used_ports，取消DoRoute与Send Negotiate环节
     // 复用bonding eid

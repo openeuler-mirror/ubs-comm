@@ -90,6 +90,7 @@ uint32_t GlobalSetting::UBS_POLL_BATCH_MAX = POLL_BATCH_MAX;
 uint32_t GlobalSetting::UBS_MAX_EPOLL_WAIT_COUNT = 128;
 uint32_t GlobalSetting::UBS_TX_POLLER_MAX_IDLE_ROUNDS = 2;
 uint32_t GlobalSetting::UBS_PRE_ALLOC_SYSTEM_FD_NUM = 45000; /* fd table pre-expansion target, 0 = off */
+uint32_t GlobalSetting::UBS_EPOLL_RESERVE_CAP_MAX = 45000;  /* epoll mapper reserve bucket cap, 0 = off */
 
 /* environment variable name */
 #define ENV_MONITOR_ENABLE "UBSOCKET_MONITOR_ENABLE"
@@ -157,6 +158,7 @@ uint32_t GlobalSetting::UBS_PRE_ALLOC_SYSTEM_FD_NUM = 45000; /* fd table pre-exp
 #define ENV_MAX_EPOLL_WAIT_COUNT "UBSOCKET_MAX_EPOLL_WAIT_COUNT"
 #define ENV_TX_POLLER_MAX_IDLE_ROUNDS "UBSOCKET_TX_POLLER_MAX_IDLE_ROUNDS"
 #define ENV_PRE_ALLOC_SYSTEM_FD_NUM "UBSOCKET_PRE_ALLOC_SYSTEM_FD_NUM"
+#define ENV_EPOLL_RESERVE_CAP_MAX "UBSOCKET_EPOLL_RESERVE_CAP_MAX"
 
 void GlobalSetting::AddRules() noexcept
 {
@@ -196,6 +198,7 @@ void GlobalSetting::AddRules() noexcept
         {ENV_MAX_EPOLL_WAIT_COUNT, false, 1, 128},
         {ENV_TX_POLLER_MAX_IDLE_ROUNDS, false, 1, 640000},
         {ENV_PRE_ALLOC_SYSTEM_FD_NUM, false, 0, 1048576},
+        {ENV_EPOLL_RESERVE_CAP_MAX, false, 0, 1048576},
         {ENV_TX_POLLER_SEP_SPIN_ROUNDS, false, 1, 1024},
         {ENV_TX_POLLER_SEP_SPIN_IDLE, false, 1, 256},
     };
@@ -535,6 +538,10 @@ Result GlobalSetting::LoadEnv() noexcept
     if (GetEnvAndValidate(ENV_PRE_ALLOC_SYSTEM_FD_NUM, envValue)) {
         UBS_PRE_ALLOC_SYSTEM_FD_NUM = static_cast<uint32_t>(envValue); /* 0 = off; range 0..1048576 by validator */
     }
+    if (GetEnvAndValidate(ENV_EPOLL_RESERVE_CAP_MAX, envValue)) {
+        UBS_EPOLL_RESERVE_CAP_MAX = static_cast<uint32_t>(envValue); /* 0 = off; range 0..1048576 by validator */
+    }
+    UBS_VLOG_DEBUG("[GlobalSetting] UBS_EPOLL_RESERVE_CAP_MAX=%u\n", UBS_EPOLL_RESERVE_CAP_MAX);
     UBS_VLOG_DEBUG("[GlobalSetting] UBS_POLL_BATCH_MAX=%u, UBS_MAX_EPOLL_WAIT_COUNT=%u, "
                   "UBS_TX_POLLER_SPIN_ROUNDS=%u, UBS_TX_POLLER_MAX_IDLE_ROUNDS=%u\n",
                   UBS_POLL_BATCH_MAX, UBS_MAX_EPOLL_WAIT_COUNT, UBS_TX_POLLER_SPIN_ROUNDS,
