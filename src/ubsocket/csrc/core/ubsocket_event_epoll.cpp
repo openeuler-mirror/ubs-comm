@@ -73,12 +73,16 @@ void CleanSocketEpollMapper(int socket_fd)
 void ReserveSocketEpollMappers(size_t capacity)
 {
     /*
-     * 预留桶数组，规模建链时免除全表反复 rehash。上限 16384：40000 链路场景仅剩
-     * 一次尾部扩容（一次性搬移），而小规模部署不为空表付出数百 KB 桶数组。
+     * 预留桶数组，规模建链时免除全表反复 rehash。上限档取 GlobalSetting::UBS_EPOLL_RESERVE_CAP_MAX
+     * （env UBSOCKET_EPOLL_RESERVE_CAP_MAX，默认 45000）。本表按外部注册 fd 建项，约 1 项/链，
+     * 45000 档可覆盖 40000 链全程无搬移；reserve(n) 的 n 为可容纳元素数，实际桶数由 STL 决定。
+     * 0 档表示关闭预分配，直接跳过。
      */
-    constexpr size_t RESERVE_CAP_MAX = 16384;
     WriteLocker s_lock(g_socket_epoll_lock);
-    g_socket_epoll_mappers.reserve(std::min(capacity, RESERVE_CAP_MAX));
+    size_t reserveTarget = std::min(capacity, static_cast<size_t>(GlobalSetting::UBS_EPOLL_RESERVE_CAP_MAX));
+    if (reserveTarget > 0) {
+        g_socket_epoll_mappers.reserve(reserveTarget);
+    }
 }
 
 void CleanAllSocketEpollMappers()
@@ -470,11 +474,16 @@ AsyncEventPoll::AsyncEventPoll(int epoll_fd) noexcept
     : EventPoll{epoll_fd},
       readable_sockets_event_queue_(ReadableRingCapacityFor(ArraySet<Socket>::GetInstance().Capacity()))
 {
-    /* 预留 fd->EpollEvent 表桶数组，规模建链时免除反复 rehash（上限同全局 mapper 表） */
-    constexpr size_t RESERVE_CAP_MAX = 16384;
+    /* 预留 fd->EpollEvent 表桶数组，规模建链时免除反复 rehash（上限档同全局 mapper 表，
+     * GlobalSetting::UBS_EPOLL_RESERVE_CAP_MAX）。每个 AsyncEventPoll 实例独立预留；
+     * 每链 1 项，SINGLE 模式因 TX fd 注册（ShouldRegisterTxEvent）再加 1 项/链，POOL 模式无此项。
+     * 0 档表示关闭预分配，直接跳过。 */
     try {
-        socket_data_.reserve(
-            std::min(static_cast<size_t>(ArraySet<Socket>::GetInstance().Capacity()), RESERVE_CAP_MAX));
+        size_t reserveTarget = std::min(static_cast<size_t>(ArraySet<Socket>::GetInstance().Capacity()),
+                                        static_cast<size_t>(GlobalSetting::UBS_EPOLL_RESERVE_CAP_MAX));
+        if (reserveTarget > 0) {
+            socket_data_.reserve(reserveTarget);
+        }
     } catch (const std::bad_alloc &) {
         /* 预分配仅优化 rehash，失败可忽略，emplace 时会自动扩容 */
     }

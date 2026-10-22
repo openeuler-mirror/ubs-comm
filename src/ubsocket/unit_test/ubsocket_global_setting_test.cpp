@@ -102,6 +102,7 @@ static const EnvInt64 G_INT64_ENVS[] = {
     {"UBSOCKET_PORT_COOLDOWN_SEC", 30, 0},
     {"UBSOCKET_TX_POLLER_SPIN_ROUNDS", 32, 0},
     {"UBSOCKET_PRE_ALLOC_SYSTEM_FD_NUM", 45000, 1048577},
+    {"UBSOCKET_EPOLL_RESERVE_CAP_MAX", 65536, 1048577},
     {"UBSOCKET_TX_POLLER_BACKOFF_MAX_US", 100, 0},
     {"UBSOCKET_TX_POLLER_FALLBACK_MS", 50, 0},
     {"UBSOCKET_TX_STAT_INTERVAL_MS", 2000, 100},
@@ -520,6 +521,46 @@ TEST_F(GlobalSettingTest, GetEnvAndValidateNotEmpty_TooLongReturnsFalse)
     unsetenv("UBSOCKET_PROF_DUMP_FILE_PATH");
 }
 
+// --- LoadEnv: UBSOCKET_EPOLL_RESERVE_CAP_MAX 默认值/边界值/非法值 ---
+/* 置于 LoadEnv_AllEnvsValid 之前：静态字段尚未被其他用例改写，可断言编译期默认 45000 档 */
+
+TEST_F(GlobalSettingTest, LoadEnv_EpollReserveCap_Default_Boundary_Invalid)
+{
+    setenv("UBSOCKET_MONITOR_ENABLE", "true", 1);
+    setenv("UBSOCKET_BACKUP_LINK_ENABLE", "true", 1);
+    setenv("UBSOCKET_READV_UNLIMITED", "true", 1);
+    unsetenv("UBSOCKET_EPOLL_RESERVE_CAP_MAX");
+
+    /* 未设置 env：保持静态默认 45000 档 */
+    EXPECT_EQ(CallLoadEnv(), UBS_OK);
+    EXPECT_EQ(GlobalSetting::UBS_EPOLL_RESERVE_CAP_MAX, 45000u);
+
+    /* 合法值 65536 生效（证明配置确实驱动该字段） */
+    setenv("UBSOCKET_EPOLL_RESERVE_CAP_MAX", "65536", 1);
+    EXPECT_EQ(CallLoadEnv(), UBS_OK);
+    EXPECT_EQ(GlobalSetting::UBS_EPOLL_RESERVE_CAP_MAX, 65536u);
+
+    /* 合法边界 0（关闭预分配）与 1048576（上限） */
+    setenv("UBSOCKET_EPOLL_RESERVE_CAP_MAX", "0", 1);
+    EXPECT_EQ(CallLoadEnv(), UBS_OK);
+    EXPECT_EQ(GlobalSetting::UBS_EPOLL_RESERVE_CAP_MAX, 0u);
+    setenv("UBSOCKET_EPOLL_RESERVE_CAP_MAX", "1048576", 1);
+    EXPECT_EQ(CallLoadEnv(), UBS_OK);
+    EXPECT_EQ(GlobalSetting::UBS_EPOLL_RESERVE_CAP_MAX, 1048576u);
+
+    /* 非法值（负数/超上限）被逐字段拒绝，LoadEnv 整体仍成功且不覆盖原值 */
+    setenv("UBSOCKET_EPOLL_RESERVE_CAP_MAX", "-1", 1);
+    EXPECT_EQ(CallLoadEnv(), UBS_OK);
+    EXPECT_EQ(GlobalSetting::UBS_EPOLL_RESERVE_CAP_MAX, 1048576u);
+    setenv("UBSOCKET_EPOLL_RESERVE_CAP_MAX", "1048577", 1);
+    EXPECT_EQ(CallLoadEnv(), UBS_OK);
+    EXPECT_EQ(GlobalSetting::UBS_EPOLL_RESERVE_CAP_MAX, 1048576u);
+
+    /* 恢复静态默认并清理 env，避免影响后续用例 */
+    GlobalSetting::UBS_EPOLL_RESERVE_CAP_MAX = 45000u;
+    unsetenv("UBSOCKET_EPOLL_RESERVE_CAP_MAX");
+}
+
 // --- LoadEnv: all envs set with valid values ---
 
 TEST_F(GlobalSettingTest, LoadEnv_AllEnvsValid)
@@ -565,6 +606,7 @@ TEST_F(GlobalSettingTest, LoadEnv_AllEnvsValid)
     EXPECT_EQ(GlobalSetting::UBS_MONITOR_FILE_PATH, "/tmp/mon");
     EXPECT_EQ(GlobalSetting::UBS_TX_STAT_FILE, "/tmp/tx_stat");
     EXPECT_EQ(GlobalSetting::UBS_BIG_CTRL_RESERVED_SLOTS, 1u); /* 1 < TX_DEPTH(4)/2, 不被钳制 */
+    EXPECT_EQ(GlobalSetting::UBS_EPOLL_RESERVE_CAP_MAX, 65536u); /* G_INT64_ENVS 表内合法值 */
 }
 
 /* 控制帧槽位预留: 预留数 >= TX_DEPTH/2 时钳制为 0(关闭特性)并告警 */

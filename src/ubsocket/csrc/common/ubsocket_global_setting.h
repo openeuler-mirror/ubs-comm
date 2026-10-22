@@ -244,6 +244,14 @@ public:
      * 0 = 关闭。env UBSOCKET_PRE_ALLOC_SYSTEM_FD_NUM，范围 0..1048576。 */
     static uint32_t UBS_PRE_ALLOC_SYSTEM_FD_NUM;
 
+    /* epoll mapper 表预留桶数组上限（ReserveSocketEpollMappers，AsyncEventPoll::socket_data_ 同档）：
+     * 规模建链时免除全表反复 rehash，实际预留 min(Capacity(), 本值)。默认 45000 档（与 UBS_PRE_ALLOC_SYSTEM_FD_NUM 对齐）。
+     * 全局 mapper 表按注册 fd 建项（约 1 项/链），可覆盖 40000 链全程；各 AsyncEventPoll 的
+     * socket_data_ 按实例独立预留，SINGLE 模式因 TX fd 注册（ShouldRegisterTxEvent）为 2 项/链。
+     * reserve(n) 的 n 为可容纳元素数，实际桶数由 STL 决定。env UBSOCKET_EPOLL_RESERVE_CAP_MAX，
+     * 范围 0..1048576，0 = 关闭预分配（跳过 reserve）。 */
+    static uint32_t UBS_EPOLL_RESERVE_CAP_MAX;
+
     // 进程退出标志（见 MarkExiting/IsExiting）
     static std::atomic<bool> UBS_EXITING;
 };
