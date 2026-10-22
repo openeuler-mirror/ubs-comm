@@ -19,7 +19,6 @@ bool GlobalSetting::UBS_NATIVE_TCP_MODE = false;  /* use ubsocket by default */
 bool GlobalSetting::UBS_MONITOR_ENABLE = true;
 bool GlobalSetting::UBS_SPLIT_TRACE_ENABLED = false;
 uint32_t GlobalSetting::UBS_SPLIT_TRACE_SAMPLE_RATE = 100;
-uint32_t GlobalSetting::UBS_SPLIT_TRACE_DRAIN_INTERVAL_MS = 10;
 bool GlobalSetting::UBS_CLI_ENABLED = false;
 bool GlobalSetting::UBS_PROBE_ENABLED = false;
 bool GlobalSetting::UBS_INITED = false;                      /* not inited by default */
@@ -96,7 +95,6 @@ uint32_t GlobalSetting::UBS_PRE_ALLOC_SYSTEM_FD_NUM = 45000; /* fd table pre-exp
 #define ENV_MONITOR_ENABLE "UBSOCKET_MONITOR_ENABLE"
 #define ENV_SPLIT_TRACE_ENABLED "UBSOCKET_SPLIT_TRACE_ENABLE"
 #define ENV_SPLIT_TRACE_SAMPLE_RATE "UBSOCKET_SPLIT_TRACE_SAMPLE_RATE"
-#define ENV_SPLIT_TRACE_DRAIN_INTERVAL_MS "UBSOCKET_SPLIT_TRACE_DRAIN_INTERVAL_MS"
 #define ENV_ASYNC_ACCEPTOR "UBSOCKET_ASYNC_ACCEPT_ENABLE" /* match brpc_test FLAGS_ubsocket_async_accept */
 #define ENV_ASYNC_CONNECTOR "UBSOCKET_ASYNC_CONNECTOR_THREAD_COUNT"
 #define ENV_ASYNC_EPOLL "UBSOCKET_ASYNC_EPOLL_WAIT_THREAD_COUNT"
@@ -175,7 +173,6 @@ void GlobalSetting::AddRules() noexcept
         {ENV_VAR_PROBE_TIME, false, UBSOCKET_PROBE_TIME_MS_MIN, UBSOCKET_PROBE_TIME_MS_MAX},
         {ENV_VAR_PROBE_BATCH, false, UBSOCKET_PROBE_BATCH_MIN, UBSOCKET_PROBE_BATCH_MAX},
         {ENV_SPLIT_TRACE_SAMPLE_RATE, false, 1, 1000},
-        {ENV_SPLIT_TRACE_DRAIN_INTERVAL_MS, false, 1, 10000},
         {ENV_UBS_THREAD_POOL_SIZE, false, 1, UINT32_MAX},
         {ENV_PORT_COOLDOWN_SEC, false, 1, 300},
         {ENV_TX_POLLER_SPIN_ROUNDS, false, 1, 640000},
@@ -312,9 +309,6 @@ Result GlobalSetting::LoadEnv() noexcept
     }
     if (GetEnvAndValidate(ENV_SPLIT_TRACE_SAMPLE_RATE, envValue)) {
         UBS_SPLIT_TRACE_SAMPLE_RATE = static_cast<uint32_t>(envValue);
-    }
-    if (GetEnvAndValidate(ENV_SPLIT_TRACE_DRAIN_INTERVAL_MS, envValue)) {
-        UBS_SPLIT_TRACE_DRAIN_INTERVAL_MS = static_cast<uint32_t>(envValue);
     }
     // 正确处理 ENV_ASYNC_ACCEPTOR (字符串类型 "true"|"false")
     std::string strAsyncAccept;

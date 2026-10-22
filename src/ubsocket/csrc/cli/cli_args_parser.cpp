@@ -24,7 +24,6 @@ const struct option CLIArgsParser::options[] = {
     {"disable", no_argument, nullptr, 'x'},
     {"value", required_argument, nullptr, 'v'},
     {"sample-rate", required_argument, nullptr, 'r'},
-    {"drain-interval", required_argument, nullptr, 'i'},
     {nullptr, 0, nullptr, 0},
 };
 
@@ -51,7 +50,7 @@ bool CLIArgsParser::Parse(int argc, char *argv[], ParsedArgs &args)
 {
     optind = 0;
     int opt;
-    while ((opt = getopt_long(argc, argv, "hwp:s:d:t:v:r:i:", options, nullptr)) != -1) {
+    while ((opt = getopt_long(argc, argv, "hwp:s:d:t:v:r:", options, nullptr)) != -1) {
         switch (opt) {
             case 'p': {
                 int pid = static_cast<int>(strtol(optarg, nullptr, 10));
@@ -107,20 +106,6 @@ bool CLIArgsParser::Parse(int argc, char *argv[], ParsedArgs &args)
                     return false;
                 }
                 args.sampleRate = static_cast<uint32_t>(rate);
-                break;
-            }
-            case 'i': {
-                char *end = nullptr;
-                errno = 0;
-                /* strtol + endptr：拒绝非整型输入（如 10abc/5.5）；
-                 * strtoul 会按无符号回绕负数，部分负数会漏过范围校验，strtol 保持负值被拒绝 */
-                long interval = strtol(optarg, &end, 10);
-                if (optarg[0] == '\0' || end == nullptr || *end != '\0' || errno == ERANGE ||
-                    interval < 1 || interval > 10000) {
-                    CLI_LOG("Invalid drain-interval %s, must be an integer in 1~10000\n", optarg);
-                    return false;
-                }
-                args.drainInterval = static_cast<uint32_t>(interval);
                 break;
             }
             case 'h':
@@ -189,7 +174,6 @@ void CLIArgsParser::PrintUsage(const char *progName)
     printf("    --enable             Enable SplitTrace in the specified process\n");
     printf("    --disable            Disable SplitTrace in the specified process\n");
     printf("    --sample-rate <N>    Set sample rate to 1/N (range: 1~1000)\n");
-    printf("    --drain-interval <ms>  Set drain thread interval in ms (range: 1~10000)\n");
     printf("\n");
     printf("Examples:\n");
     printf("  1. Query socket info of process 1234:\n");
@@ -248,11 +232,9 @@ void CLIArgsParser::PrintUsage(const char *progName)
     printf("     %s strace -p 1234 --disable\n", progName);
     printf(" 23. Set SplitTrace sample rate to 1/1000 for process 1234:\n");
     printf("     %s strace -p 1234 --sample-rate 1000\n", progName);
-    printf(" 24. Set SplitTrace drain interval to 50ms for process 1234:\n");
-    printf("     %s strace -p 1234 --drain-interval 50\n", progName);
-    printf(" 25. Enable stage profiling in process 1234:\n");
+    printf(" 24. Enable stage profiling in process 1234:\n");
     printf("     %s stage -p 1234 -t enable\n", progName);
-    printf(" 26. Disable stage profiling in process 1234:\n");
+    printf(" 25. Disable stage profiling in process 1234:\n");
     printf("     %s stage -p 1234 -t disable\n", progName);
     printf("=============================================\n");
 }

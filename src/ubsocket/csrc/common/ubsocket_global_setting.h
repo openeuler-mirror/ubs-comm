@@ -98,7 +98,6 @@ public:
     static bool UBS_MONITOR_ENABLE;                    /* if enable statistics/monitor, from env */
     static bool UBS_SPLIT_TRACE_ENABLED;               /* if enable split trace, from env */
     static uint32_t UBS_SPLIT_TRACE_SAMPLE_RATE;       /* split trace sample rate (1/N), from env */
-    static uint32_t UBS_SPLIT_TRACE_DRAIN_INTERVAL_MS; /* split trace drain interval in ms, from env */
     static bool UBS_CLI_ENABLED;
     static bool UBS_PROBE_ENABLED;
     static bool UBS_BACKUP_LINK_ENABLED;
