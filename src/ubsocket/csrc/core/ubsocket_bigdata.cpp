@@ -188,6 +188,10 @@ public:
      * closing the race between ctx->state->mutex lock and delete state. */
     std::atomic<uint32_t> refcnt{1};
 
+    /* owner ref 延迟释放链（CleanupSocketState → ~UmqSocket）：每个 state 最多
+     * 入链一次，单向 next 足够。 */
+    UbsBigdataSocketState *owner_deferred_next{nullptr};
+
     void IncreaseRef() noexcept
     {
         refcnt.fetch_add(1, std::memory_order_relaxed);
@@ -2451,6 +2455,34 @@ UbsBigdataSocketState *UmqSocket::ReleaseBigdataState() noexcept
                : nullptr;
 }
 
+/* 将 state 的 owner ref 暂存到 socket 的 deferred 链，而不是在 CleanupSocketState
+ * 中立即 DecreaseRef。CleanupSocketState 可能在 reaper 线程执行，此时 poller 仍
+ * 持有 SocketPtr 且可能刚取到 state 指针、尚未 IncreaseRef；提前释放会让 state
+ * 在其脚下被删除。延迟到 ~UmqSocket（已无 SocketPtr）释放即可关闭该窗口。
+ * 握手重试等路径可能延迟多个 state，故用无锁单链。 */
+void UmqSocket::DeferBigdataStateOwnerRelease(UbsBigdataSocketState *state) noexcept
+{
+    if (state == nullptr) {
+        return;
+    }
+    UbsBigdataSocketState *head = deferred_bigdata_states_.load(std::memory_order_acquire);
+    do {
+        state->owner_deferred_next = head;
+    } while (!deferred_bigdata_states_.compare_exchange_weak(head, state, std::memory_order_release,
+                                                            std::memory_order_acquire));
+}
+
+void UmqSocket::ReleaseDeferredBigdataStates() noexcept
+{
+    UbsBigdataSocketState *state = deferred_bigdata_states_.exchange(nullptr, std::memory_order_acq_rel);
+    while (state != nullptr) {
+        UbsBigdataSocketState *next = state->owner_deferred_next;
+        state->owner_deferred_next = nullptr;
+        state->DecreaseRef();
+        state = next;
+    }
+}
+
 } // namespace umq
 
 /* ---- Adaptive send path (design §5.1) ---- */
@@ -2944,7 +2976,10 @@ bool UbsBigdata::HandleRxControl(const SocketPtr &sock, umq_buf_t *qbuf)
     }
     const uint64_t umqh = umq_sock->UmqHandle();
     const bool trace_enabled = UbsPktTraceEnabled();
-    UbsBigdataSocketState *state = GetBigdataState(sock, true);
+    /* 持 state 引用覆盖整个 DONE/ABORT 处理：reaper 可能并发执行
+     * CleanupSocketState 摘除并释放 state，而 ReleasePinned 需锁 state->mutex。 */
+    BigdataStateRef state_ref(GetBigdataState(sock, true));
+    UbsBigdataSocketState *state = state_ref.Get();
 
     if (GlobalSetting::UBS_MONITOR_ENABLE) {
         auto *sockBase = RefConvert<Socket, SocketBase>(sock).Get();
@@ -3205,6 +3240,8 @@ void UbsBigdata::RetryPendingReadsForSocket(const SocketPtr &sock)
         PROF_END(UBS_NATIVE_RETRY_READS_FOR_SOCK, true);
         return;
     }
+    /* 与其它跨线程入口一致：持引用覆盖下面的 try_lock / retry。 */
+    BigdataStateRef state_ref(state);
     /* OP1: try_lock instead of blocking lock —无竞争时即时成功（~40ns），
      * 有竞争时即时失败（~10ns）跳过本轮（生产者持锁正在入队，下轮
      * MarkActive 会再拉回本 socket）。无 futex stall，不引入跨核 cacheline
@@ -3321,6 +3358,8 @@ bool UbsBigdata::NeedsPollerAttention(const SocketPtr &sock)
     if (state == nullptr) {
         return false;
     }
+    /* counter 读取与 try_lock 期间需 state 存活；引用开销仅两次 relaxed RMW。 */
+    BigdataStateRef state_ref(state);
     if (state->pinned_with_deadline.load(std::memory_order_acquire) != 0 ||
         state->ctx_with_deadline.load(std::memory_order_acquire) != 0) {
         return true;
@@ -3365,6 +3404,8 @@ void UbsBigdata::SweepExpiredForSocket(const SocketPtr &sock)
         PROF_END(UBS_NATIVE_SWEEP_FOR_SOCK, true);
         return;
     }
+    /* sweep 会锁 state->mutex 并 DecRef pinned Block，持引用防止并发清理删除 state。 */
+    BigdataStateRef state_ref(state);
     if (state->pinned_with_deadline.load(std::memory_order_relaxed) == 0 &&
         state->ctx_with_deadline.load(std::memory_order_relaxed) == 0) {
         PROF_END(UBS_NATIVE_SWEEP_FASTPATH, true);
@@ -3457,10 +3498,9 @@ void UbsBigdata::CleanupSocketState(UmqSocket *sock)
     for (auto *ctx : active) {
         ctx->failed.store(true, std::memory_order_release);
     }
-    /* Drop the owner ref. The state is deleted by the last DecreaseRef: here
-     * when no ctx (and no transient user such as DoReadOffer /
-     * HandleTxCompletion) is still holding it, otherwise on that thread. */
-    state->DecreaseRef();
+    /* owner ref 交给 ~UmqSocket 释放：本函数可能在 reaper 上执行，而其它线程仍
+     * 持有 SocketPtr 并可能正在获取 state 引用，提前释放会造成 UAF。 */
+    sock->DeferBigdataStateOwnerRelease(state);
 }
 
 /* design §9 (A8): snapshot monitoring counters for external observability. */
