@@ -3233,6 +3233,27 @@ TEST_F(UbsBigdataTest, CleanupSocketState_AfterCleanup_Idempotent)
     EXPECT_EQ(block.nshared.load(), 1);
 }
 
+/* CleanupSocketState 只摘除 state 并延迟 owner ref，由 ~UmqSocket 释放；
+ * 避免持有 SocketPtr 的线程在"取指针→IncreaseRef"之间被删除 state。 */
+TEST_F(UbsBigdataTest, CleanupSocketState_DefersOwnerRefToSocketDestruction)
+{
+    PrepareSendSocket();
+    MountSendMocks();
+    UbsBigdataSocketState *state = umqSock_->GetOrCreateBigdataState();
+    ASSERT_NE(state, nullptr);
+
+    UbsBigdata::CleanupSocketState(umqSock_.Get());
+    EXPECT_EQ(umqSock_->GetBigdataState(), nullptr);
+    /* 已摘除但未释放: owner ref 仍在 deferred 链上 */
+    EXPECT_EQ(umqSock_->deferred_bigdata_states_.load(std::memory_order_acquire), state);
+
+    /* 幂等: 二次清理不会重复入链/重复 DecRef */
+    UbsBigdata::CleanupSocketState(umqSock_.Get());
+    EXPECT_EQ(umqSock_->deferred_bigdata_states_.load(std::memory_order_acquire), state);
+
+    /* TearDown 的 ~UmqSocket → ReleaseDeferredBigdataStates 释放该引用 */
+}
+
 /* ---------------- §5.7 GetGenCheckStats ---------------- */
 
 /* 六字段计数增减一致性: offer_total/gen_fallback 随 offer 形态, pin_timeout

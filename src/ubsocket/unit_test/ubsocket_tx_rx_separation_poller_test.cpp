@@ -124,6 +124,10 @@ TEST_F(TxRxSeparationPollerTest, Stop_CleansUpFds)
 TEST_F(TxRxSeparationPollerTest, SetTimerPeriod_ChangesTimerInterval)
 {
     auto &poller = TxCqePoller::Instance();
+    /* Disable adaptive switching: the background RunInThread sees an empty
+     * active set right after Start() and would downgrade the interval to
+     * UBS_TX_POLLER_FALLBACK_MS before we read it back. */
+    GlobalSetting::UBS_TX_POLLER_SLOW_SWITCH_ENABLED = false;
     ASSERT_EQ(poller.Start(), 0);
     poller.SetTimerPeriod(1);
     struct itimerspec curr;
@@ -133,6 +137,7 @@ TEST_F(TxRxSeparationPollerTest, SetTimerPeriod_ChangesTimerInterval)
     timerfd_gettime(poller.timer_fd_, &curr);
     EXPECT_EQ(curr.it_interval.tv_nsec, 100'000'000LL);
     poller.Stop();
+    GlobalSetting::UBS_TX_POLLER_SLOW_SWITCH_ENABLED = true;
 }
 
 TEST_F(TxRxSeparationPollerTest, ActiveSetEmpty_NoActiveSockets_ReturnsTrue)

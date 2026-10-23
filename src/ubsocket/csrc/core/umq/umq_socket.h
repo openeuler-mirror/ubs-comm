@@ -137,6 +137,9 @@ public:
     ~UmqSocket() override
     {
         UnInitialize();
+        /* 释放 CleanupSocketState 延迟的 bigdata state owner ref。此刻已无
+         * SocketPtr，可安全释放；须在 ~Socket 销毁 SocketExt 之前完成。 */
+        ReleaseDeferredBigdataStates();
         /* 数据面条目：仅当仍归本 socket 所有（fd 复用后新 socket 可能已重建）才销毁 */
         DataPlaneEntry *e = DataPlaneTable::Instance().Peek(raw_socket_);
         if (e != nullptr && e->owner == this) {
@@ -176,6 +179,9 @@ public:
     UbsBigdataSocketState *GetOrCreateBigdataState();
     UbsBigdataSocketState *GetBigdataState() const noexcept;
     UbsBigdataSocketState *ReleaseBigdataState() noexcept;
+    /* CleanupSocketState 将 state owner ref 暂存于此，由 ~UmqSocket 统一释放。 */
+    void DeferBigdataStateOwnerRelease(UbsBigdataSocketState *state) noexcept;
+    void ReleaseDeferredBigdataStates() noexcept;
 
     /* 冷侧构（见 UmqSocketCold）：CAS 惰性创建，失败返回 nullptr（调用方降级）。 */
     UmqSocketCold *GetOrCreateCold() noexcept;
@@ -554,6 +560,8 @@ private:
      * 跨线程访问：reaper 写，数据面线程（share-JFR runner / TxCqePoller）读 */
     std::atomic<bool> retiring_{false};
     bool retire_drained_ = false;
+    /* CleanupSocketState 延迟释放的 bigdata state（无锁单链，~UmqSocket 回收）。 */
+    std::atomic<UbsBigdataSocketState *> deferred_bigdata_states_{nullptr};
     // UMQ 句柄
     uint64_t umq_handle_ = UMQ_INVALID_HANDLE;
 
