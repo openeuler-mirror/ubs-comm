@@ -33,6 +33,16 @@ ssize_t DataRx::ReadV(const SocketPtr &sock, const struct iovec *iov, int iovcnt
         return size;
     }
 
+    /* 可读通知去重：开始读数据之前，先把该连接的"在途通知"标志清回 false。
+     * 先清后读才能不漏唤醒：
+     *   - 清标志之前到达的数据，由本次读循环取走（生产端都是先 AddQbuf 再发通知）；
+     *   - 清标志之后到达的数据，生产端会看到 false 而重新产生一张通知。
+     * 若反过来先读后清，读的过程中新到的数据就可能既没被本次读走、又因标志仍为
+     * true 而被跳过入环，形成"数据在队列里但没人被叫醒"。
+     * sock 在本调用链上恒为 SocketBase（入口 UB_API_WRAP(readv) 已做 RefConvert 判空），
+     * 故 static_cast 安全，与 share-JFR runner 的 (SocketBase*)socket_obj 写法一致。 */
+    static_cast<SocketBase *>(sock.Get())->ClearReadableNotifyPending();
+
     if (iov == nullptr || iovcnt == 0) {
         errno = EINVAL;
         UBS_VLOG_WARN("ReadV invalid argument, fd: %d, ret: %d, errno: %d, errmsg: %s\n", sock->raw_socket_, -1, errno,

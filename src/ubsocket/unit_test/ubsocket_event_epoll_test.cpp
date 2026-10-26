@@ -2686,6 +2686,65 @@ TEST_F(UbSocketEpollCtlTest, EpollCtlDel_UbSocket_DelTxEventFail)
     close(fd);
 }
 
+// ==================== 可读通知去重 ====================
+
+/* UT-1 去重：同 socket 已有在途通知时，NotifyReadable 不再重复入环。
+ * 通知只负责“叫醒”，被叫醒的一侧会把 rxQueue 里的数据全部读走，因此重复入环
+ * 只会多占共享环槽位。断言：首次通知入环成功且置位；第二次返回成功但环占用
+ * 不变、标志保持置位。 */
+TEST_F(AsyncEventPollTest, NotifyReadable_PendingNotify_SkipsDuplicate)
+{
+    poll_ = std::make_unique<AsyncEventPoll>(epoll_fd_);
+    ASSERT_EQ(poll_->AddSockReadableEvent(), 0);
+
+    /* SocketPtr 即 Ref<Socket>（基类），去重接口在派生类 SocketBase 上，
+     * 经裸派生指针调用；Ref 仅持所有权防泄漏。 */
+    auto *raw = new UbMockSocketBase(777);
+    SocketPtr sock(raw);
+    epoll_data_t data{};
+    data.u64 = 777;
+    raw->SetAddedEpollFd(poll_.get(), data);
+
+    const uint64_t size0 = poll_->ReadableQueueSize();
+    EXPECT_EQ(raw->NotifyReadable(), 0);
+    EXPECT_EQ(poll_->ReadableQueueSize(), size0 + 1);
+    EXPECT_TRUE(raw->ReadableNotifyPending());
+
+    EXPECT_EQ(raw->NotifyReadable(), 0); /* 跳过重复通知：返回成功但不入环 */
+    EXPECT_EQ(poll_->ReadableQueueSize(), size0 + 1);
+    EXPECT_TRUE(raw->ReadableNotifyPending());
+}
+
+/* UT-2 回滚：环满导致 Push 失败时必须回滚 pending 标志——否则标志悬挂，
+ * 该 socket 永久失声（后续通知全被跳过且环中无对应通知）。断言：Push 失败
+ * 返回 -1 且标志回 false；腾出一格后重试通知恢复成功并重新置位。 */
+TEST_F(AsyncEventPollTest, NotifyReadable_RingFull_RollbackPendingFlag)
+{
+    poll_ = std::make_unique<AsyncEventPoll>(epoll_fd_);
+    ASSERT_EQ(poll_->AddSockReadableEvent(), 0);
+
+    auto *raw = new UbMockSocketBase(778);
+    SocketPtr sock(raw);
+    epoll_data_t data{};
+    data.u64 = 778;
+    raw->SetAddedEpollFd(poll_.get(), data);
+
+    epoll_data_t fill{};
+    fill.u64 = 0xF1F1F1;
+    while (poll_->AddReadableEvent(EPOLLIN, fill) == 0) {
+    }
+    EXPECT_EQ(poll_->ReadableQueueSize(), poll_->ReadableQueueCapacity());
+
+    EXPECT_EQ(raw->NotifyReadable(), -1);         /* 环满 Push 失败 */
+    EXPECT_FALSE(raw->ReadableNotifyPending()); /* 标志已回滚，下次可重试 */
+
+    struct epoll_event out[1];
+    EXPECT_EQ(poll_->EpollWait(out, 1, 0), 1); /* 弹出一张，腾出一格 */
+    EXPECT_EQ(raw->NotifyReadable(), 0);       /* 重试恢复成功 */
+    EXPECT_TRUE(raw->ReadableNotifyPending());
+    EXPECT_EQ(poll_->ReadableQueueSize(), poll_->ReadableQueueCapacity());
+}
+
 // ==================== AddRawSocketEvent: alloc fail ====================
 
 TEST_F(AsyncEventPollErrorTest, AddRawSocketEvent_AllocFail_ReturnsError)

@@ -161,6 +161,14 @@ int ubs_poll(int fd, ubs_data_list_t *out)
 
     STRACE_POINT(PATH_UB_RX, RX_POLL_ENTRY);
 
+    /* 可读通知去重：开始读数据之前，先把该连接的"在途通知"标志清回 false。
+     * UB 原生数据面的消费入口是 ubs_poll（EpollWait 取出通知 → DoUbsNativeRead
+     * → ubs_poll → GetAndPopQbuf），只有 wrapper 模式才走 DataRx::ReadV，因此两处
+     * 入口都必须清，缺一处就会在该模式下丢唤醒。
+     * 先清后读的原因同 ReadV：清标志之前到达的数据由本次读循环取走，清标志之后
+     * 到达的数据会让生产端重新产生一张通知。 */
+    umq_sock->ClearReadableNotifyPending();
+
     /* Peer-close probe at ENTRY, not only on the empty-queue path. The raw
      * TCP fd's FIN is a single edge-triggered EPOLLIN; if that one wakeup
      * happens to find the UMQ queue non-empty, the old filled==0-only probe

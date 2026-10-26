@@ -322,16 +322,29 @@ bool UmqShareJfrEpollRunnerOps::RxPollQuantum(uint64_t main_umq, int *total_poll
                 direct_dispatched = true;
                 continue;
             }
-            if (UNLIKELY(epoll_fd_obj->AddReadableEvent(EPOLLIN, event_data) != 0)) {
+            /* 可读通知去重（规则与 SocketBase::NotifyReadable 相同）：本 socket 已有
+             * 在途通知时，只跳过入环、不再压第二张。数据在更早的
+             * SiftSocketEventsWithUmqBuffers→AddQbuf 已经写入 rxQueue，在途通知
+             * 对应的读循环会把它一并取走，因此不丢数据。
+             * 但 eventfd 仍要在批末照常写：在途通知可能还排在环里没被取出
+             * （消费端一次只弹有限个），而上一轮 eventfd 计数已被消费；漏写会让
+             * 等待方带着环里的通知入睡，直到其他连接产生事件才醒。 */
+            const bool prevPending = umq_obj->ExchangeReadableNotifyPending(true);
+            if (!prevPending && UNLIKELY(epoll_fd_obj->AddReadableEvent(EPOLLIN, event_data) != 0)) {
+                /* 入环失败（环已满）：把刚设置的 pending 标志回滚。否则该连接会
+                 * 一直以为自己有在途通知，后续通知全部被跳过，永久收不到唤醒。 */
+                umq_obj->ClearReadableNotifyPending();
                 /* 注入环满：这条可读通知丢了，该 socket 要等下一次事件才被拉起。环容量已随 fd 表取，
-                 * 走到这里说明同时可读的 socket 超过了环容量——首次与每 4096 次记一条 ERROR（issue #44）。 */
+                 * 走到这里说明同时可读的 socket 超过了环容量——首次与每 4096 次记一条 ERROR（issue #44）。
+                 * 日志给出触发事件与环占用/总容量，用于判断环是否真的被填满。 */
                 static std::atomic<uint64_t> ring_full_count{0};
                 const uint64_t n = ring_full_count.fetch_add(1, std::memory_order_relaxed);
                 if ((n & 0xFFFU) == 0) {
-                    UBS_VLOG_ERR("readable event ring full on epoll fd %d, dropped readable notify (data: %lu, "
-                                 "total drops: %lu)\n",
-                                 epoll_fd_obj->GetEpollFd(), static_cast<unsigned long>(event_data.u64),
-                                 static_cast<unsigned long>(n + 1));
+                    UBS_VLOG_ERR("readable event ring full, dropped readable notify "
+                                 "(event: %lu, queue size: %lu/%lu)\n",
+                                 static_cast<unsigned long>(event_data.u64),
+                                 static_cast<unsigned long>(epoll_fd_obj->ReadableQueueSize()),
+                                 static_cast<unsigned long>(epoll_fd_obj->ReadableQueueCapacity()));
                 }
             }
             if (!event_reach_epoll_fds_->Test(epoll_fd_obj->GetEpollFd())) {

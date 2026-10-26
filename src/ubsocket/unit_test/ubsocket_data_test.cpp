@@ -280,6 +280,37 @@ TEST(UbsocketDataTest, PollInitializedEmptyQueueReturnsEagain)
     ArraySet<Socket>::GetInstance().ReleaseAll();
 }
 
+/* 可读通知去重：
+ * UT-4 native 消费入口清标志：UB native 数据面的接收链是
+ * EpollWait 取通知 → DoUbsNativeRead → ubs_poll，不经过 readv。
+ * ubs_poll 入口清 pending 标志后，读数据期间/之后到达的数据才能重新产通知，
+ * 否则首个通知之后标志悬挂、后续通知全被跳过（丢唤醒）。断言：置位后进入
+ * ubs_poll（空队列 EAGAIN 路径同样过入口），出口标志已清。 */
+TEST(UbsocketDataTest, Poll_EntryClearsReadableNotifyPending)
+{
+    LockRegistry::RegisterDefaultOps();
+    ASSERT_EQ(ArraySet<Socket>::GetInstance().Init(), 0);
+    UmqSocket *socket = new UmqSocket(63);
+    SocketPtr keep(socket);
+    socket->rxQueue.reset(new ock::ubs::umq::UmqBufferReceiveQueue());
+    ArraySet<Socket>::GetInstance().OverrideItem(63, socket);
+    auto oldRecv = ock::ubs::LibcApi::recv_ptr;
+    ock::ubs::LibcApi::recv_ptr = MockRecvEagain;
+
+    EXPECT_FALSE(socket->ExchangeReadableNotifyPending(true)); /* 置位（返回旧值 false） */
+    EXPECT_TRUE(socket->ReadableNotifyPending());
+
+    ubs_segment_t segment{};
+    ubs_data_list_t list{&segment, 1};
+    errno = 0;
+    EXPECT_EQ(ubs_poll(63, &list), -1); /* 空队列 EAGAIN，路径经过入口清标志 */
+    EXPECT_EQ(errno, EAGAIN);
+    EXPECT_FALSE(socket->ReadableNotifyPending()); /* 关键断言：入口已清标志 */
+
+    ock::ubs::LibcApi::recv_ptr = oldRecv;
+    ArraySet<Socket>::GetInstance().ReleaseAll();
+}
+
 TEST(UbsocketDataTest, PollDeliversQueuedPayload)
 {
     LockRegistry::RegisterDefaultOps();

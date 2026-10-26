@@ -33,8 +33,9 @@ constexpr auto MAX_READABLE_FD_COUNT = 0x10000U;
 constexpr uint64_t MAX_READABLE_RING_CAPACITY = 1ULL << 18;
 
 /*
- * 可读事件注入环的容量：随 ArraySet<Socket> 容量取整到 2 的幂，下限保持旧值 64K，上限 256K（≈3MB，
- * 覆盖 8W 链规格的 3 倍深度；再往上是底噪成本——nofile=1M 时 1M 槽要 12MB/dispatcher，见 issue #26）。
+ * 可读事件注入环的容量：随 ArraySet<Socket> 容量取整到 2 的幂，下限保持旧值 64K，上限 256K（条目
+ * 即 epoll_event，16B，256K 槽 ≈4MB，覆盖 8W 链规格的 3 倍深度；再往上是底噪成本——
+ * nofile=1M 时 1M 槽要 16MB/dispatcher，见 issue #26）。
  * 环是 MPSC，满时 Push 返回 false；若环比 fd 表小，同时可读的 socket 一多，可读通知就会被丢（issue #44）。
  */
 inline uint64_t ReadableRingCapacityFor(uint64_t fd_capacity) noexcept
@@ -473,10 +474,29 @@ public:
 
     /**
      * @brief add event_data to readable socket event queue
+     * @param events event mask carried by the ticket (EPOLLIN / EPOLLOUT / ...)
      * @param data event_data added to event queue
      * @return 0: success; -1: failed
      */
     int AddReadableEvent(uint32_t events, epoll_data_t data);
+
+    /**
+     * @brief 可读通知环当前排队的通知条数（诊断用，环满日志中输出）。
+     *        该值由环形队列的生产游标与消费游标的差值直接算出，不单独维护计数器；
+     *        全流程只有入环 Push 与出环 MultiPop 两处会改变它。
+     */
+    [[nodiscard]] uint64_t ReadableQueueSize() const noexcept
+    {
+        return readable_sockets_event_queue_.Size();
+    }
+
+    /**
+     * @brief 可读通知环容量（诊断用，环满日志中输出）
+     */
+    [[nodiscard]] uint64_t ReadableQueueCapacity() const noexcept
+    {
+        return readable_sockets_event_queue_.Capacity();
+    }
 
     int SetReadableEventFd();
 
