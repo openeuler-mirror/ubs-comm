@@ -256,6 +256,32 @@ TEST_F(DataRxTest, ReadV_RxDataSetFails_ReturnsError)
     free(iov.iov_base);
 }
 
+/* 可读通知去重：
+ * UT-3 读数据入口清标志：通知被弹出后 worker 的 readv 一旦开始，pending
+ * 标志即被清除——此后到达的数据必能重新产通知，无丢唤醒窗口；清除之前
+ * 到达的数据由本次读循环领走。断言 ReadV 进入后标志为 false。 */
+TEST_F(DataRxTest, ReadV_EntryClearsReadableNotifyPending)
+{
+    /* SocketPtr 即 Ref<Socket>（基类），去重接口在派生类 SocketBase 上，
+     * 经裸派生指针调用；Ref 仅持所有权防泄漏。 */
+    auto *raw = new MockSocketBase(43);
+    raw->state_.store(SOCK_STAT_INIT, std::memory_order_release);
+    SocketPtr sock(raw);
+    EXPECT_FALSE(raw->ExchangeReadableNotifyPending(true)); /* 置位（返回旧值 false） */
+    EXPECT_TRUE(raw->ReadableNotifyPending());
+
+    MockDataRxOps rxOps;
+    DataRx rx(sock, &rxOps);
+    struct iovec iov;
+    iov.iov_base = reinterpret_cast<char *>(malloc(1024));
+    iov.iov_len = 1024;
+    /* RxDataSet 走 DataToBlock==nullptr 失败路径，返回值与本断言无关 */
+    auto ret = rx.ReadV(sock, &iov, 1);
+    EXPECT_EQ(ret, UBS_ERROR);
+    EXPECT_FALSE(raw->ReadableNotifyPending()); /* 关键断言：入口已清标志 */
+    free(iov.iov_base);
+}
+
 TEST_F(DataRxTest, ReadV_ReadvUnlimitedTrue_UsesMaxSize)
 {
     auto sock = MakeSocket(42, SOCK_STAT_RAW_ESTABLISHED);

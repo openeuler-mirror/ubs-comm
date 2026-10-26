@@ -135,6 +135,29 @@ public:
         return added_epoll_data_;
     }
 
+    /* ===== 可读通知去重：每个连接最多保留一张"待处理"的可读通知 =====
+     * readable_notify_pending_ 表示"这个连接已经有一张可读通知还没被处理完"：
+     *   - true 可能是通知还排在通知环里等待取出；
+     *   - 也可能是通知刚被取出、对应的读数据循环正在执行。
+     * 生产通知的一方（NotifyReadable、share-JFR runner）在入环前把它置为 true，
+     * 如果发现它本来就是 true，就跳过本次入环；读数据的一方（ubs_poll、
+     * DataRx::ReadV）在开始读之前把它清回 false。
+     * 效果：一个连接在共享通知环里最多占一个槽位，环占用只随活跃连接数增长，
+     * 不随发包速率或包长增长，高频连接不会把环挤满并拖慢其他连接的唤醒。
+     * 注意：这张通知只负责"叫醒"，数据始终留在 rxQueue 里，丢掉重复通知不会丢数据。 */
+    bool ExchangeReadableNotifyPending(bool value)
+    {
+        return readable_notify_pending_.exchange(value, std::memory_order_acq_rel);
+    }
+    void ClearReadableNotifyPending()
+    {
+        readable_notify_pending_.store(false, std::memory_order_release);
+    }
+    [[nodiscard]] bool ReadableNotifyPending() const
+    {
+        return readable_notify_pending_.load(std::memory_order_acquire);
+    }
+
     // 可写时设置 bit0 为 1，且增加版本号，必定成功
     bool SetWritableReady()
     {
@@ -264,6 +287,15 @@ protected:
      * lock-free by the share-JFR RX runner while another thread is doing the
      * epoll_ctl(ADD): see the handoff protocol at UmqSocket::SetAddedEpollFd. */
     std::atomic<EventPoll *> added_epoll_fd_{nullptr};
+    /* 该连接是否已有一张可读通知在途（还在环里排队，或已被取走、正在读数据）。
+     * 为 true 时生产侧不再重复入环，避免同一个连接把环槽位占满。
+     * 全流程只有这五处会改它：
+     *   1) SocketBase::NotifyReadable 入环前置 true（已有则跳过入环）；
+     *   2) share-JFR runner 入环前置 true（同上）；
+     *   3) DataRx::ReadV 开始读数据前清回 false；
+     *   4) ubs_poll 开始读数据前清回 false；
+     *   5) SetAddedEpollFd 注册换代时清回 false。 */
+    std::atomic<bool> readable_notify_pending_{false};
     std::atomic<uint32_t> events_{0};                     // 上层关注的 epoll events 事件
     epoll_data_t added_epoll_data_ = {};                  // 上层关注的 epoll data (written before
                                                           // added_epoll_fd_ is published, read after it is seen)
@@ -338,6 +370,12 @@ ALWAYS_INLINE EventPoll *SocketBase::GetAddedEpollFd(epoll_data_t &data) const
 
 ALWAYS_INLINE void SocketBase::SetAddedEpollFd(EventPoll *fd, const epoll_data_t &data)
 {
+    /* 注册到新的 epoll（换代）时先把 pending 清成 false。不清理的话，上一代残留的
+     * true 会一直挡着新通知入环，包括 UmqSocket::SetAddedEpollFd 在本函数返回后
+     * 针对"rxQueue 里仍有数据"补发的那张通知，结果是这个连接再也收不到唤醒。
+     * 这里清多了也不会出错：最坏只是让下一次多入环一张重复通知，而重复通知本身
+     * 安全（数据仍在 rxQueue 里，多一张只是多一次空转）。 */
+    readable_notify_pending_.store(false, std::memory_order_release);
     added_epoll_data_ = data;
     added_epoll_fd_.store(fd, std::memory_order_release);
 }
@@ -359,7 +397,31 @@ ALWAYS_INLINE int SocketBase::NotifyReadable(bool epollout)
         return 0;
     }
 
+    /* 可读通知去重：一张通知只负责"叫醒"，不携带数据——被叫醒的一侧会把
+     * rxQueue 里积压的数据全部读走（见 ubs_poll / DataRx::ReadV 的读循环）。
+     * 因此同一个连接在环里堆多张通知没有额外收益，只会多占共享环槽位。
+     * 入环前用 exchange(true) 取旧值来判断：
+     *   - 旧值 false：本连接还没有在途通知，正常入环；
+     *   - 旧值 true 且本次只是可读通知：本连接已有在途通知，跳过入环。数据在
+     *     发通知之前就已由生产者写入 rxQueue（AddQbuf 先于本检查），在途通知
+     *     对应的读循环会把新数据一起读走，因此不丢数据。
+     * 读数据的一侧在开始读之前把标志清回 false（先清后读），保证读取期间新到
+     * 的数据能重新产生一张通知，不会出现"队列里有数据但没人被叫醒"。
+     * 可写通知（epollout=true）不参与去重：在途的可读通知未必携带 EPOLLOUT。
+     * 入环失败（环已满）时必须把本方刚置的 true 回滚，否则该连接会一直以为
+     * 自己有在途通知，后续通知全部被跳过，永久收不到唤醒。 */
+    const bool prev = ExchangeReadableNotifyPending(true);
+    if (!epollout && prev) {
+        /* 跳过入环，但必须照样写 eventfd 唤醒。原因：那张在途通知可能还排在环里
+         * 没被取出（消费端一次只弹有限个事件），而上一轮 eventfd 的计数已经被
+         * 等待方消费掉了。如果这里也不写 eventfd，等待方会认为"没有事件"而睡眠，
+         * 而本连接后续通知又全被去重跳过，唤醒就要一直等到别的连接产生事件为止。 */
+        return ep->SetReadableEventFd();
+    }
     if (ep->AddReadableEvent(events, added_epoll_data_) != 0) {
+        if (!prev) {
+            ClearReadableNotifyPending();
+        }
         return -1;
     }
 

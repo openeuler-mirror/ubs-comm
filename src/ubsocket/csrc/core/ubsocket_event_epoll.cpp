@@ -271,7 +271,8 @@ int EpollRunner<T>::Start()
         (void)pthread_mutex_unlock(&once_mtx_);
         return result;
     }
-    [this, &result]() {
+    [this,
+     &result]() {
         mutex_ = LockRegistry::LOCK_OPS.create(LT_EXCLUSIVE);
         if (mutex_ == nullptr) {
             UBS_VLOG_ERR("async_epoll g_external_lock_ops.create(LT_EXCLUSIVE) failed.");
@@ -619,7 +620,7 @@ int AsyncEventPoll::EpollWait(struct epoll_event *events, int maxevents, int tim
      * 内核 epoll，使监听/裸 fd 获得确定的服务机会。 */
     const bool ring_pending = (readable_sockets_event_queue_.Size() > 0);
     if (ring_pending && ring_drain_streak_ < kMaxRingDrainStreak) {
-        auto count = readable_sockets_event_queue_.MultiPop(events, maxevents);
+        auto count = readable_sockets_event_queue_.MultiPop(events, static_cast<uint64_t>(maxevents));
         if (count > 0) {
             ++ring_drain_streak_;
             return (int)count;
@@ -633,7 +634,7 @@ int AsyncEventPoll::EpollWait(struct epoll_event *events, int maxevents, int tim
     if (UNLIKELY(maxevents == 0 || (ret = epoll_wait(epoll_fd_, events, maxevents, wait_timeout)) <= 0)) {
         /* 让位轮询无内核事件：回到注入队列，避免本次调用空转 */
         if (ring_pending) {
-            auto count = readable_sockets_event_queue_.MultiPop(events, maxevents);
+            auto count = readable_sockets_event_queue_.MultiPop(events, static_cast<uint64_t>(maxevents));
             if (count > 0) {
                 return (int)count;
             }
@@ -648,7 +649,7 @@ int AsyncEventPoll::EpollWait(struct epoll_event *events, int maxevents, int tim
 
 int AsyncEventPoll::AddReadableEvent(uint32_t events, epoll_data_t data)
 {
-    if (!readable_sockets_event_queue_.Push(epoll_event{.events = events, .data = data})) {
+    if (UNLIKELY(!readable_sockets_event_queue_.Push(epoll_event{.events = events, .data = data}))) {
         return -1;
     }
     return 0;
@@ -1018,7 +1019,6 @@ int AsyncEventPoll::EpollCtlDel(int fd, struct epoll_event *event)
 template class EpollRunner<EpollRunnerType::SHARE_JFR_RX_RUNNER>;
 template class EpollRunner<EpollRunnerType::TRANSPORT_POOL_TX_RUNNER>;
 template class EpollRunner<EpollRunnerType::TRANSPORT_POOL_EVENT_RUNNER>;
-
 
 const AsyncEventPoll::WakeupCallback *AsyncEventPoll::FindWakeup(const WakeupTable &table, const EpollEvent *event_data)
 {
