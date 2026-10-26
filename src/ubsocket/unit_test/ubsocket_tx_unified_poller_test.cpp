@@ -549,6 +549,97 @@ TEST_F(TxUnifiedPollerTest, NotifyPosted_Sleeping_WritesEventfdOnce)
 
 // ==================== S3b: deferred teardown (retire list) ====================
 
+namespace {
+bool CanAcquirePoolLockFromOtherThread()
+{
+    bool acquired = false;
+    std::thread probe([&] {
+        std::unique_lock<std::mutex> lock(TxCqePoller::Instance().tx_pool_touch_mutex(), std::try_to_lock);
+        acquired = lock.owns_lock();
+    });
+    probe.join();
+    return acquired;
+}
+
+void MockDestroyChecksPoolUnlocked()
+{
+    // Probe from another thread: trying a mutex already owned by this thread
+    // is undefined. Mock this boundary so a regression fails instead of hanging.
+    EXPECT_TRUE(CanAcquirePoolLockFromOtherThread()) << "socket destruction must start outside the TX pool lock";
+}
+
+int MockUmqDestroyChecksPoolLocked(uint64_t umqh)
+{
+    EXPECT_EQ(umqh, TEST_UMQ_HANDLE);
+    EXPECT_FALSE(CanAcquirePoolLockFromOtherThread()) << "umq_destroy must still serialize with TX polling";
+    return UMQ_SUCCESS;
+}
+
+void QueueDeferredSocketWithValidUmq()
+{
+    auto &set = ArraySet<Socket>::GetInstance();
+    UmqSocketPtr sock = MakeRef<UmqSocket>(TEST_FD);
+    sock->umq_handle_ = TEST_UMQ_HANDLE;
+    set.OverrideItem(TEST_FD, sock.Get());
+    set.OverrideItem(TEST_FD, nullptr);
+    // The deferred queue owns the last reference after this scope ends.
+}
+} // namespace
+
+TEST_F(TxUnifiedPollerTest, DrainDeferred_ValidUmq_ReleasesOutsidePoolLock)
+{
+    auto &poller = TxCqePoller::Instance();
+    auto &set = ArraySet<Socket>::GetInstance();
+    MOCKER_CPP(&UmqSocket::DestroyLocalUmq).expects(once()).will(invoke(&MockDestroyChecksPoolUnlocked));
+
+    QueueDeferredSocketWithValidUmq();
+    ASSERT_EQ(set.DeferredCount(), 1u);
+    poller.orphan_event_ms_.store(0, std::memory_order_relaxed);
+
+    poller.DrainDeferred();
+
+    EXPECT_EQ(set.DeferredCount(), 0u);
+    const uint64_t orphanEvent = poller.orphan_event_ms_.load(std::memory_order_relaxed);
+    EXPECT_NE(orphanEvent, 0u);
+    EXPECT_TRUE(CanAcquirePoolLockFromOtherThread());
+    poller.DrainDeferred();
+    EXPECT_EQ(poller.orphan_event_ms_.load(std::memory_order_relaxed), orphanEvent);
+    GlobalMockObject::verify();
+}
+
+TEST_F(TxUnifiedPollerTest, RetireSweep_DeferredValidUmq_ReleasesOutsidePoolLock)
+{
+    auto &poller = TxCqePoller::Instance();
+    MOCKER_CPP(&UmqSocket::DestroyLocalUmq).expects(once()).will(invoke(&MockDestroyChecksPoolUnlocked));
+
+    QueueDeferredSocketWithValidUmq();
+    // A retired socket makes RetireSweep reach its deferred-release tail,
+    // matching the reaper stack from the failed-handshake incident.
+    SocketPtr retired = RefConvert<UmqSocket, Socket>(MakeRef<UmqSocket>(TEST_FD + 1));
+    poller.retired_.push_back(TxCqePoller::RetiredSocket{std::move(retired), -1, 0});
+
+    EXPECT_TRUE(poller.RetireSweep());
+
+    EXPECT_EQ(poller.RetiredCount(), 0u);
+    EXPECT_EQ(ArraySet<Socket>::GetInstance().DeferredCount(), 0u);
+    EXPECT_TRUE(CanAcquirePoolLockFromOtherThread());
+    GlobalMockObject::verify();
+}
+
+TEST_F(TxUnifiedPollerTest, DestroyLocalUmq_ValidHandle_SerializesWithTxPoll)
+{
+    MOCKER_CPP(::umq_destroy).expects(once()).will(invoke(&MockUmqDestroyChecksPoolLocked));
+    UmqSocketPtr sock = MakeRef<UmqSocket>(TEST_FD);
+    sock->umq_handle_ = TEST_UMQ_HANDLE;
+
+    sock->DestroyLocalUmq();
+
+    EXPECT_EQ(sock->UmqHandle(), UMQ_INVALID_HANDLE);
+    EXPECT_TRUE(CanAcquirePoolLockFromOtherThread());
+    sock = nullptr;
+    GlobalMockObject::verify();
+}
+
 // RetireSocket on a running poller must NOT release the socket inline: it
 // parks it on the retire list, keeping it alive, for the reaper thread to
 // drive. A socket that never bound a remote (no in-flight WRs) is released on
@@ -1813,6 +1904,7 @@ TEST_F(TxUnifiedPollerTest, RetireSocket_StartedButStopped_ReturnsFalse)
 TEST_F(TxUnifiedPollerTest, StopReaper_WithLeftovers_ReleasesInline)
 {
     auto &poller = TxCqePoller::Instance();
+    MOCKER_CPP(&UmqSocket::DestroyLocalUmq).expects(once()).will(invoke(&MockDestroyChecksPoolUnlocked));
     LibcApi::close_ptr = ::close;
 
     int pfd[2] = {-1, -1};
@@ -1822,16 +1914,19 @@ TEST_F(TxUnifiedPollerTest, StopReaper_WithLeftovers_ReleasesInline)
     {
         std::lock_guard<std::mutex> lk(poller.retire_mutex_);
         UmqSocketPtr umqSock = MakeRef<UmqSocket>(TEST_FD);
+        umqSock->umq_handle_ = TEST_UMQ_HANDLE;
         poller.retired_.push_back(TxCqePoller::RetiredSocket{RefConvert<UmqSocket, Socket>(umqSock), pfd[0], 0});
     }
-    ClearRetired();
     // StopReaper should release the leftover (fd closed)
     poller.StopReaper();
+    EXPECT_EQ(poller.RetiredCount(), 0u);
     EXPECT_EQ(fcntl(pfd[0], F_GETFD), -1);
     EXPECT_EQ(errno, EBADF);
+    EXPECT_TRUE(CanAcquirePoolLockFromOtherThread());
 
     close(pfd[1]);
     LibcApi::close_ptr = nullptr;
+    GlobalMockObject::verify();
 }
 
 // --- RetireSweep: 外部引用滞留时押后 close，独占后才释放（issue#32 fd 复用连环拒） ---

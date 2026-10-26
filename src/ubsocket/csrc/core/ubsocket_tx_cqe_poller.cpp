@@ -205,9 +205,11 @@ void TxCqePoller::NotifyDeferred() noexcept
 
 void TxCqePoller::DrainDeferred() noexcept
 {
-    /* Only reached after an explicit wake-up (a parked release or a sweep), never
-     * from a timer, so touching the table's mutex here is always safe. */
-    std::lock_guard<std::mutex> pool_lk(tx_pool_touch_mutex_);
+    /* Dropping the last reference runs ~UmqSocket inline. Do not hold the
+     * non-recursive pool-touch mutex here: UnbindAndFlushRemoteUmq and
+     * DestroyLocalUmq acquire it around their own drain/destroy operations.
+     * ArraySet protects its deferred queue separately and drops references
+     * after releasing that queue's lock. */
     const size_t released = ArraySet<Socket>::GetInstance().DrainDeferredRelease();
     if (released > 0) {
         /* Deferred releases also run ~UmqSocket (e.g. failed handshakes whose
@@ -1185,14 +1187,9 @@ bool TxCqePoller::RetireSweep() noexcept
         std::lock_guard<std::mutex> lk(retire_mutex_);
         retired_.insert(retired_.begin(), std::make_move_iterator(keep.begin()), std::make_move_iterator(keep.end()));
     }
-    /* Second door of the pool race (issue #30 core 8a, found by the
-     * fix-branch soak at exactly this line): deferred releases run
-     * ~UmqSocket -> UnInitialize -> umq_destroy on this thread, and
-     * were the one destroy path left outside tx_pool_touch_mutex_.
-     * Same rule as the batch releases above. The other drain sites are
-     * DrainDeferred() from ReaperLoop (same thread, same mutex) and
-     * ArraySet::ReleaseAll — exit-path only, after Stop() has already
-     * refused further sweeps, race-free by ordering. */
+    /* Like entry.sock above, deferred references must be released outside
+     * tx_pool_touch_mutex_. Socket teardown serializes the actual UMQ
+     * drain/destroy internally; an outer lock would deadlock on re-entry. */
     DrainDeferred();
     return progress;
 }
@@ -1275,9 +1272,10 @@ void TxCqePoller::StopReaper()
         leftovers.swap(retired_);
     }
     for (auto &entry : leftovers) {
-        std::lock_guard<std::mutex> pool_lk(tx_pool_touch_mutex_); /* vs an in-flight sweep */
         const int fd = entry.fd;
-        entry.sock = nullptr; /* inline teardown on the caller's thread */
+        /* Teardown takes the pool-touch lock internally, just as in RetireSweep.
+         * Keep final reference release outside it, including this fallback. */
+        entry.sock = nullptr;
         if (fd >= 0) {
             LibcApi::close(fd);
         }
