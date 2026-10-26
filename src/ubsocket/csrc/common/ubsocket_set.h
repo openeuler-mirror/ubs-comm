@@ -151,6 +151,19 @@ public:
         return batch.size();
     }
 
+    /* 将一个现有的强引用（由 ref 持有）暂存起来，以便实现延迟释放：
+     * 获取一个额外的引用以确保对象在本次调用结束后依然存活，将原始指针推入延迟队列（deferred queue）并在后续唤醒处理排空。*/
+    bool EnqueueDeferredRelease(const Ref<T> &ref)
+    {
+        T *p = ref.Get();
+        if (p == nullptr) {
+            return false;
+        }
+        p->IncreaseRef();
+        EnqueueDeferred(p);
+        return true;
+    }
+
     size_t DeferredCount()
     {
         if (deferred_mtx_ == nullptr) {

@@ -22,6 +22,7 @@
 #include "ubsocket_event_epoll.h"
 #include "ubsocket_global_setting.h"
 #include "ubsocket_lock.h"
+#include "ubsocket_scope_exit.h"
 #include "ubsocket_set.h"
 #include "ubsocket_tx_cqe_poller.h"
 #include "umq_socket.h"

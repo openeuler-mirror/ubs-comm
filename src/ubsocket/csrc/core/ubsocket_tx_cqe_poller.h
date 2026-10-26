@@ -276,10 +276,22 @@ public:
     ///        the single TX poller thread is not starved (it uses try_lock
     ///        and skips a round on contention).
     std::mutex& tx_pool_touch_mutex() noexcept { return tx_pool_touch_mutex_; }
+    /// @brief Whether the CURRENT thread is inside the TX CQE reaping critical
+    ///        section.
+    bool TxReapingInProgress() const noexcept
+    {
+        return TxReapingSlot();
+    }
+    /// @brief Set the current thread's TX reaping flag (see
+    ///        TxReapingInProgress).
+    void SetTxReapingInProgress(bool reaping) noexcept
+    {
+        TxReapingSlot() = reaping;
+    }
     /// @brief Whether the TX poller / reaper is running. Teardown paths use
     ///        this to decide POOL-mode handling: if started, residual CQEs are
     ///        reclaimed by SweepOrphanPools (arm the orphan gate); if not
-    ///        (rare init-failure path), they must be drained inline.
+    ///        (rare init-failure path), they must be drained inline.P
     bool IsStarted() const noexcept { return started_.load(std::memory_order_acquire); }
     /// @brief Test-only seam: force IsStarted() so unit tests can exercise the
     ///        POOL×started (MarkOrphanPending) teardown arm without spinning up
@@ -416,12 +428,23 @@ private:
      * active-TX drains are not starved during mass teardown. */
     std::mutex tx_pool_touch_mutex_;
 
+    /* Single thread-local slot shared by the TxReapingInProgress /
+     * SetTxReapingInProgress accessors. A function-local thread_local avoids
+     * the out-of-class definition a thread_local static data member would
+     * need, and is the same variable for every caller. Plain (non-atomic):
+     * only the owning thread touches it. */
+    static bool &TxReapingSlot()
+    {
+        thread_local bool reaping = false;
+        return reaping;
+    }
+
     /// @brief Reaper thread body: wait for retired sockets, then run paced
     ///        RetireSweep rounds until the list is empty or stop is requested.
     void ReaperLoop() noexcept;
     void StartReaper();
-    /// Drop the references parked in ArraySet's deferred-release queue (under
-    /// tx_pool_touch_mutex_, same rule as the batch releases in RetireSweep).
+    /// Drop deferred references outside tx_pool_touch_mutex_: their final
+    /// release may invoke socket teardown, which acquires that lock internally.
     void DrainDeferred() noexcept;
     static void DeferredNotifierThunk(void *ctx) noexcept;
     /* No periodic wake: the notify path cannot lose a wake-up (deferred_signal_ is

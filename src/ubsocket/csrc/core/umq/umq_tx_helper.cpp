@@ -31,6 +31,22 @@ namespace umq {
 
 int UmqTxHelper::PollUmqTxInternal(PollArgs &poll_args, ICallback &error_cb)
 {
+    /* TX CQE 收割的全部调用方都持有 tx_pool_touch_mutex_（TxSweepOnce /
+     * PollAllSockets / RetireSweep 的 RetireStep drain / UnbindAndFlushRemoteUmq
+     * / TX 中断路径），收割过程中 DeleteIoUctx 可能 drop socket 的最后一个引用
+     * （ctx->recv_sock）——内联 drop 会在本线程触发 ~UmqSocket -> DestroyLocalUmq
+     * -> 再锁同一把非递归池锁 = 永久自死锁。此处用 RAII 标记本线程处于收割临界区，DeleteIoUctx 据此把
+     * 最后引用延迟到锁外释放。
+     * 此处用RAII做状态标记*/
+    const bool reaping_prev = TxCqePoller::Instance().TxReapingInProgress();
+    TxCqePoller::Instance().SetTxReapingInProgress(true);
+    struct ReapingScope {
+        bool prev;
+        ~ReapingScope() noexcept
+        {
+            TxCqePoller::Instance().SetTxReapingInProgress(prev);
+        }
+    } reaping_scope{reaping_prev};
     Socket *sock_raw = poll_args.sock;
     int raw_socket = poll_args.sock ? poll_args.sock->raw_socket_ : -1;
     const bool trace_enabled = UbsPktTraceEnabled();

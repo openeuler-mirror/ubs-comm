@@ -235,6 +235,8 @@ struct UbsBigIoCtx {
     std::atomic<uint32_t> wr_state{0};
     std::atomic<bool> failed{false};
     std::atomic<bool> finalized{false};
+    /* 上下文允许存活，以能处理断链后的延迟CQE时，置位orphaned */
+    std::atomic<bool> orphaned{false};
     std::vector<detail::UbsBigQbufSlot> wr_slots;
     /* Retained READ_OFFER RX buffer (design §6.1): kept in the transaction
      * context while the READ WRs are in flight, then reposted back to the RX
@@ -1316,6 +1318,17 @@ static void DeleteIoUctx(UbsBigIoCtx *ctx)
      * (FinalizeIo path) — single chokepoint for all ctx deletions. */
     if (state != nullptr && ctx->deadline_ns != 0) {
         state->ctx_with_deadline.fetch_sub(1, std::memory_order_relaxed);
+    }
+    /* ctx->recv_sock 可能是该 Socket 的最后一个引用：一个孤儿上下文是指其对应的 Socket 已经处于断链状态，但断链前已经发出对应的WR导致出现孤儿上下文。
+     * 因此，这个正在进行中的事务的上下文成了唯一让该 Socket 及其 UMQ 保持存活以等待延迟 CQE的对象。
+     * 如果在当前线程持有 tx_pool_touch_mutex_ 锁的情况下直接丢弃该引用（即当前正处于由 PollUmqTxInternal 标记的 TX CQE 回收临界区内），
+     * 将会在同一线程上触发 ~UmqSocket -> UnInitialize -> DestroyLocalUmq，并尝试再次对非递归的池互斥锁进行加锁——这会导致严重的自我死锁.
+     * 此处修改是：将其放入 ArraySet 的延迟队列（deferred queue）中，由 reaper 线程在池锁外部丢弃最后一个引用，
+     * 对于非孤儿上下文（Socket 仍然在 ArraySet 中，引用计数 >= 2），则保留原本的直接丢弃逻辑——对活跃 Socket 路径保持零额外开销。
+     * 本方法是所有 ctx 删除操作（包括 FinalizeIo、pending_reads 清理等）的统一调用点，因此只需一次检查即可覆盖所有的调用点。 */
+    if (ctx->orphaned.load(std::memory_order_relaxed) && TxCqePoller::Instance().TxReapingInProgress()) {
+        ArraySet<Socket>::GetInstance().EnqueueDeferredRelease(ctx->recv_sock);
+        ctx->recv_sock = SocketPtr(); /* parked ref keeps the socket alive */
     }
     ctx->state = nullptr;
     delete ctx;
@@ -3481,6 +3494,7 @@ void UbsBigdata::CleanupSocketState(UmqSocket *sock)
     }
     /* 锁外封口: FinishPosting 可能同步进 FinalizeIo, 而它要取 state->mutex(非递归)。 */
     for (auto *ctx : to_seal) {
+        ctx->orphaned.store(true, std::memory_order_relaxed);
         /* [BIGD1] 一锤定音: 部分提交(next_post>0)的 pending ctx 命中"清理封口"路径(而非直接释放) */
         UBS_VLOG_DEBUG("[BIGD1] seal partial pending ctx (cleanup): ctx=%p fd=%d seq=%llu next_post=%u nsegs=%zu\n",
                       static_cast<void *>(ctx), ctx->fd, static_cast<unsigned long long>(ctx->seq), ctx->next_post,
@@ -3497,6 +3511,7 @@ void UbsBigdata::CleanupSocketState(UmqSocket *sock)
      * thread run the final DecreaseRef (this thread's owner ref is dropped below). */
     for (auto *ctx : active) {
         ctx->failed.store(true, std::memory_order_release);
+        ctx->orphaned.store(true, std::memory_order_relaxed);
     }
     /* owner ref 交给 ~UmqSocket 释放：本函数可能在 reaper 上执行，而其它线程仍
      * 持有 SocketPtr 并可能正在获取 state 引用，提前释放会造成 UAF。 */
