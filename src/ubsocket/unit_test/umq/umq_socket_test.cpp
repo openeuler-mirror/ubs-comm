@@ -14,8 +14,10 @@
 #include <netinet/in.h>
 #include <sys/epoll.h>
 
+#include <atomic>
 #include <cstdint>
 #include <cstring>
+#include <thread>
 
 #include <gtest/gtest.h>
 #include <mockcpp/mockcpp.hpp>
@@ -1926,5 +1928,113 @@ TEST_F(UmqSocketTest, SetAddedEpollFd_PendingQueue_NotifiesDropped)
     /* 弹出清空队列 */
     umq_buf_t *out = nullptr;
     EXPECT_EQ(sock_.GetAndPopQbuf(&out, 1), 1);
+    GlobalMockObject::verify();
+}
+
+// ==================== Snapshot*：数据面条目生命周期安全快照 ====================
+
+/* 未装配条目：快照必须返回 false，调用方按全零处理。握手期 socket 已注册进
+ * ArraySet，统计/CLI 线程会遍历到它，这条路径原实现是 GetUmqRxOps() 空指针解引用。 */
+TEST_F(UmqSocketTest, SnapshotStats_NotAssembled_ReturnsFalse)
+{
+    rxstat::RxStatCounters rxc{};
+    txstat::TxStatCounters txc{};
+    uint64_t processTs = 1;
+    uint64_t notifyTs = 1;
+    EXPECT_FALSE(sock_.SnapshotRxStats(rxc));
+    EXPECT_FALSE(sock_.SnapshotTxStats(txc));
+    EXPECT_FALSE(sock_.SnapshotRxTimestamps(processTs, notifyTs));
+    GlobalMockObject::verify();
+}
+
+/* 装配后：快照在 dp_mtx_ 内拷贝计数器值（含 volatile 字段）。 */
+TEST_F(UmqSocketTest, SnapshotStats_Assembled_CopiesCounters)
+{
+    GlobalSetting::UBS_MONITOR_ENABLE = true; /* 计数器仅在 ops 构造时按此开关分配 */
+    InstallDataPlane();
+    DataPlaneEntry *entry = DataPlaneTable::Live(TEST_FD);
+    ASSERT_NE(entry, nullptr);
+    rxstat::RxStatCounters *rxc = entry->rx.GetRxStatCounters();
+    txstat::TxStatCounters *txc = entry->tx.GetTxStatCounters();
+    ASSERT_NE(rxc, nullptr);
+    ASSERT_NE(txc, nullptr);
+    rxc->cqe_err[rxstat::RXCQE_REMOTE] = 7;
+    rxc->dataset_err[rxstat::RX_DATASET_NO_BLOCK] = 9;
+    txc->post_err[txstat::POST_ERR_EAGAIN_ALL] = 11;
+    txc->cqe_err[txstat::CQE_ERR_RNR] = 13;
+
+    rxstat::RxStatCounters rxOut{};
+    txstat::TxStatCounters txOut{};
+    EXPECT_TRUE(sock_.SnapshotRxStats(rxOut));
+    EXPECT_TRUE(sock_.SnapshotTxStats(txOut));
+    EXPECT_EQ(rxOut.cqe_err[rxstat::RXCQE_REMOTE], 7U);
+    EXPECT_EQ(rxOut.dataset_err[rxstat::RX_DATASET_NO_BLOCK], 9U);
+    EXPECT_EQ(txOut.post_err[txstat::POST_ERR_EAGAIN_ALL], 11U);
+    EXPECT_EQ(txOut.cqe_err[txstat::CQE_ERR_RNR], 13U);
+
+    sock_.ReleaseDataPlane();
+    GlobalMockObject::verify();
+}
+
+/* 拆除后：条目已析构，快照必须返回 false 而不是读取悬空 counters。 */
+TEST_F(UmqSocketTest, SnapshotStats_AfterRelease_ReturnsFalse)
+{
+    GlobalSetting::UBS_MONITOR_ENABLE = true;
+    InstallDataPlane();
+    sock_.ReleaseDataPlane();
+
+    rxstat::RxStatCounters rxc{};
+    txstat::TxStatCounters txc{};
+    EXPECT_FALSE(sock_.SnapshotRxStats(rxc));
+    EXPECT_FALSE(sock_.SnapshotTxStats(txc));
+    GlobalMockObject::verify();
+}
+
+TEST_F(UmqSocketTest, SnapshotRxTimestamps_Assembled_ReturnsSocketTimestamps)
+{
+    InstallDataPlane();
+    sock_.rx_process_event_ts.store(111);
+    sock_.rx_notify_fd_ts.store(222);
+
+    uint64_t processTs = 0;
+    uint64_t notifyTs = 0;
+    EXPECT_TRUE(sock_.SnapshotRxTimestamps(processTs, notifyTs));
+    EXPECT_EQ(processTs, 111U);
+    EXPECT_EQ(notifyTs, 222U);
+
+    sock_.ReleaseDataPlane();
+    GlobalMockObject::verify();
+}
+
+/* 并发冒烟：读者循环快照，写者反复 ReleaseDataPlane/ReinitTxOps。普通 Debug 下验证
+ * 无崩溃/无挂起；ASAN/TSAN 构建下即为本次 heap-use-after-free 的回归用例。 */
+TEST_F(UmqSocketTest, SnapshotStats_ConcurrentReleaseAndInstall_NoCrash)
+{
+    GlobalSetting::UBS_MONITOR_ENABLE = true;
+    InstallDataPlane();
+
+    std::atomic<bool> stop{false};
+    std::thread reader([&] {
+        while (!stop.load(std::memory_order_relaxed)) {
+            rxstat::RxStatCounters rxc{};
+            txstat::TxStatCounters txc{};
+            (void)sock_.SnapshotRxStats(rxc);
+            (void)sock_.SnapshotTxStats(txc);
+        }
+    });
+
+    for (int i = 0; i < 200; ++i) {
+        sock_.ReleaseDataPlane();
+        /* 用 EXPECT+break 而非 ASSERT：断言失败也必须走到 join，避免 std::thread 析构 terminate */
+        UmqTxOps *ops = sock_.ReinitTxOps();
+        if (ops == nullptr) {
+            EXPECT_NE(ops, nullptr);
+            break;
+        }
+    }
+    stop.store(true, std::memory_order_relaxed);
+    reader.join();
+
+    sock_.ReleaseDataPlane();
     GlobalMockObject::verify();
 }

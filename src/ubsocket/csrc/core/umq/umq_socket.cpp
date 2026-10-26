@@ -1063,6 +1063,61 @@ void UmqSocket::GetSocketUmqPerfData(Statistics::CLIUmqPerfData *data)
     }
 }
 
+bool UmqSocket::SnapshotRxStats(rxstat::RxStatCounters &out)
+{
+    std::lock_guard<std::mutex> lk(dp_mtx_);
+    DataPlaneEntry *e = DataPlaneTable::Instance().Peek(raw_socket_);
+    if (e == nullptr || e->owner != this) {
+        return false;
+    }
+    rxstat::RxStatCounters *c = e->rx.GetRxStatCounters();
+    if (c == nullptr) {
+        return false;
+    }
+    for (int i = 0; i < rxstat::RX_POLL_ERR_MAX; ++i) {
+        out.poll_err[i] = c->poll_err[i];
+    }
+    for (int i = 0; i < rxstat::RXCQE_ERR_MAX; ++i) {
+        out.cqe_err[i] = c->cqe_err[i];
+    }
+    for (int i = 0; i < rxstat::RX_DATASET_ERR_MAX; ++i) {
+        out.dataset_err[i] = c->dataset_err[i];
+    }
+    return true;
+}
+
+bool UmqSocket::SnapshotTxStats(txstat::TxStatCounters &out)
+{
+    std::lock_guard<std::mutex> lk(dp_mtx_);
+    DataPlaneEntry *e = DataPlaneTable::Instance().Peek(raw_socket_);
+    if (e == nullptr || e->owner != this) {
+        return false;
+    }
+    txstat::TxStatCounters *c = e->tx.GetTxStatCounters();
+    if (c == nullptr) {
+        return false;
+    }
+    for (int i = 0; i < txstat::POST_ERR_MAX; ++i) {
+        out.post_err[i] = c->post_err[i];
+    }
+    for (int i = 0; i < txstat::CQE_ERR_MAX; ++i) {
+        out.cqe_err[i] = c->cqe_err[i];
+    }
+    return true;
+}
+
+bool UmqSocket::SnapshotRxTimestamps(uint64_t &processTs, uint64_t &notifyTs)
+{
+    std::lock_guard<std::mutex> lk(dp_mtx_);
+    DataPlaneEntry *e = DataPlaneTable::Instance().Peek(raw_socket_);
+    if (e == nullptr || e->owner != this) {
+        return false;
+    }
+    processTs = rx_process_event_ts.load(std::memory_order_relaxed);
+    notifyTs = rx_notify_fd_ts.load(std::memory_order_relaxed);
+    return true;
+}
+
 void UmqSocket::GetSocketCLIData(Statistics::CLISocketData *data)
 {
     if (GetStatsMgr() != nullptr) {

@@ -75,16 +75,26 @@ int ubs_pop_rx_timestamps(int fd, uint64_t *process_ts, uint64_t *notify_ts)
         return -1;
     }
 
-    auto *entry = ock::ubs::umq::DataPlaneTable::Live(fd);
-    if (entry == nullptr || entry->owner == nullptr) {
+    /* 先按 fd 取 ArraySet 的 Ref，保证 UmqSocket 在快照期间不被析构；再用持锁
+     * 快照替代裸 Live()->owner 解引用。原实现既没有 socket 生命周期保护，也与
+     * ReleaseDataPlane/ReinitTxOps 的条目析构无同步（与 statistics.cpp 同族 UAF）。 */
+    auto sock = ock::ubs::ArraySet<ock::ubs::Socket>::GetInstance().GetItem(fd);
+    auto *umqSock = dynamic_cast<ock::ubs::umq::UmqSocket *>(sock.Get());
+    if (umqSock == nullptr) {
+        return -1;
+    }
+
+    uint64_t processTs = 0;
+    uint64_t notifyTs = 0;
+    if (!umqSock->SnapshotRxTimestamps(processTs, notifyTs)) {
         return -1;
     }
 
     if (process_ts != nullptr) {
-        *process_ts = entry->owner->rx_process_event_ts.load(std::memory_order_relaxed);
+        *process_ts = processTs;
     }
     if (notify_ts != nullptr) {
-        *notify_ts = entry->owner->rx_notify_fd_ts.load(std::memory_order_relaxed);
+        *notify_ts = notifyTs;
     }
     return 0;
 }

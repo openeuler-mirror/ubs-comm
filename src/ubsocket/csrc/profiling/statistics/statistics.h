@@ -358,10 +358,11 @@ public:
             }
             data->socketId = fd;
             auto *umqSock = static_cast<UmqSocket *>(sock);
-            auto *txc = umqSock->GetUmqTxOps()->GetTxStatCounters();
-            if (txc != nullptr) {
-                memcpy(data->post_err, const_cast<const uint32_t *>(txc->post_err), sizeof(data->post_err));
-                memcpy(data->cqe_err, const_cast<const uint32_t *>(txc->cqe_err), sizeof(data->cqe_err));
+            /* 持锁快照，且顺带修掉原实现 GetUmqTxOps() 的无判空解引用 */
+            txstat::TxStatCounters txc{};
+            if (umqSock->SnapshotTxStats(txc)) {
+                memcpy(data->post_err, const_cast<const uint32_t *>(txc.post_err), sizeof(data->post_err));
+                memcpy(data->cqe_err, const_cast<const uint32_t *>(txc.cqe_err), sizeof(data->cqe_err));
             } else {
                 memset(data->post_err, 0, sizeof(data->post_err));
                 memset(data->cqe_err, 0, sizeof(data->cqe_err));
@@ -387,11 +388,12 @@ public:
             }
             data->socketId = fd;
             auto *umqSock = static_cast<UmqSocket *>(sock);
-            auto *rxc = umqSock->GetUmqRxOps()->GetRxStatCounters();
-            if (rxc != nullptr) {
-                memcpy(data->poll_err, const_cast<const uint32_t *>(rxc->poll_err), sizeof(data->poll_err));
-                memcpy(data->cqe_err, const_cast<const uint32_t *>(rxc->cqe_err), sizeof(data->cqe_err));
-                memcpy(data->dataset_err, const_cast<const uint32_t *>(rxc->dataset_err),
+            /* 持锁快照，且顺带修掉原实现 GetUmqRxOps() 的无判空解引用 */
+            rxstat::RxStatCounters rxc{};
+            if (umqSock->SnapshotRxStats(rxc)) {
+                memcpy(data->poll_err, const_cast<const uint32_t *>(rxc.poll_err), sizeof(data->poll_err));
+                memcpy(data->cqe_err, const_cast<const uint32_t *>(rxc.cqe_err), sizeof(data->cqe_err));
+                memcpy(data->dataset_err, const_cast<const uint32_t *>(rxc.dataset_err),
                        sizeof(data->dataset_err));
             } else {
                 memset(data->poll_err, 0, sizeof(data->poll_err));

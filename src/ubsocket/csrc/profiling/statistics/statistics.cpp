@@ -369,13 +369,15 @@ void ExportStatsSnapshot(const std::string &path, uint64_t perFileThresholdMB)
             return;
         }
         auto *umqSock = static_cast<UmqSocket *>(sock);
-        auto *txOps = umqSock->GetUmqTxOps();
-        auto *txc = txOps != nullptr ? txOps->GetTxStatCounters() : nullptr;
+        /* 锁内拷贝计数器，格式化在锁外；避免 ReleaseDataPlane/ReinitTxOps 并发
+         * 析构 DataPlaneEntry 时读到已释放的 TxStatCounters。 */
+        txstat::TxStatCounters txc{};
+        const bool hasTx = umqSock->SnapshotTxStats(txc);
         oss << " ";
         FormatField(oss, fd, txW[0]);
-        if (txc != nullptr) {
-            for (int i = 0; i < txstat::POST_ERR_MAX; ++i) { oss << " | "; FormatField(oss, txc->post_err[i], txW[i + 1]); }
-            for (int i = 0; i < txstat::CQE_ERR_MAX; ++i) { oss << " | "; FormatField(oss, txc->cqe_err[i], txW[txstat::POST_ERR_MAX + i + 1]); }
+        if (hasTx) {
+            for (int i = 0; i < txstat::POST_ERR_MAX; ++i) { oss << " | "; FormatField(oss, txc.post_err[i], txW[i + 1]); }
+            for (int i = 0; i < txstat::CQE_ERR_MAX; ++i) { oss << " | "; FormatField(oss, txc.cqe_err[i], txW[txstat::POST_ERR_MAX + i + 1]); }
         } else {
             for (int i = 1; i < TXNCOL; ++i) { oss << " | "; FormatField(oss, static_cast<uint64_t>(0), txW[i]); }
         }
@@ -400,14 +402,16 @@ void ExportStatsSnapshot(const std::string &path, uint64_t perFileThresholdMB)
             return;
         }
         auto *umqSock = static_cast<UmqSocket *>(sock);
-        auto *rxOps = umqSock->GetUmqRxOps();
-        auto *rxc = rxOps != nullptr ? rxOps->GetRxStatCounters() : nullptr;
+        /* 锁内拷贝计数器，格式化在锁外；避免并发 ReleaseDataPlane 读到已析构的
+         * RxStatCounters（ASAN: heap-use-after-free at statistics.cpp:409）。 */
+        rxstat::RxStatCounters rxc{};
+        const bool hasRx = umqSock->SnapshotRxStats(rxc);
         oss << " ";
         FormatField(oss, fd, rxW[0]);
-        if (rxc != nullptr) {
-            for (int i = 0; i < rxstat::RX_POLL_ERR_MAX; ++i) { oss << " | "; FormatField(oss, rxc->poll_err[i], rxW[i + 1]); }
-            for (int i = 0; i < rxstat::RXCQE_ERR_MAX; ++i) { oss << " | "; FormatField(oss, rxc->cqe_err[i], rxW[rxstat::RX_POLL_ERR_MAX + i + 1]); }
-            for (int i = 0; i < rxstat::RX_DATASET_ERR_MAX; ++i) { oss << " | "; FormatField(oss, rxc->dataset_err[i], rxW[rxstat::RX_POLL_ERR_MAX + rxstat::RXCQE_ERR_MAX + i + 1]); }
+        if (hasRx) {
+            for (int i = 0; i < rxstat::RX_POLL_ERR_MAX; ++i) { oss << " | "; FormatField(oss, rxc.poll_err[i], rxW[i + 1]); }
+            for (int i = 0; i < rxstat::RXCQE_ERR_MAX; ++i) { oss << " | "; FormatField(oss, rxc.cqe_err[i], rxW[rxstat::RX_POLL_ERR_MAX + i + 1]); }
+            for (int i = 0; i < rxstat::RX_DATASET_ERR_MAX; ++i) { oss << " | "; FormatField(oss, rxc.dataset_err[i], rxW[rxstat::RX_POLL_ERR_MAX + rxstat::RXCQE_ERR_MAX + i + 1]); }
         } else {
             for (int i = 1; i < RXNCOL; ++i) { oss << " | "; FormatField(oss, static_cast<uint64_t>(0), rxW[i]); }
         }

@@ -140,10 +140,15 @@ public:
         /* 释放 CleanupSocketState 延迟的 bigdata state owner ref。此刻已无
          * SocketPtr，可安全释放；须在 ~Socket 销毁 SocketExt 之前完成。 */
         ReleaseDeferredBigdataStates();
-        /* 数据面条目：仅当仍归本 socket 所有（fd 复用后新 socket 可能已重建）才销毁 */
-        DataPlaneEntry *e = DataPlaneTable::Instance().Peek(raw_socket_);
-        if (e != nullptr && e->owner == this) {
-            DataPlaneTable::DestroyEntry(e);
+        /* 数据面条目：仅当仍归本 socket 所有（fd 复用后新 socket 可能已重建）才销毁。
+         * 与快照读者共用 dp_mtx_：此刻引用计数已为 0，理论无并发读者，加锁保持
+         * "条目析构必在锁内"的不变式，见 SnapshotRxStats 注释。 */
+        {
+            std::lock_guard<std::mutex> lk(dp_mtx_);
+            DataPlaneEntry *e = DataPlaneTable::Instance().Peek(raw_socket_);
+            if (e != nullptr && e->owner == this) {
+                DataPlaneTable::DestroyEntry(e);
+            }
         }
         SocketExt *ext = ExtOrNull();
         if (ext != nullptr) {
@@ -466,6 +471,10 @@ public:
      * 页/条目分配失败返回 nullptr，Generate 侧按 UBS_MALLOC_FAILED 处理。 */
     UmqTxOps *ReinitTxOps()
     {
+        /* 重协商会析构+重建整条目（与 ReleaseDataPlane 同款破坏性写），必须与慢路径
+         * 快照读者共用 dp_mtx_：否则读者在 GetUmqRxOps 校验通过后仍可能读到已释放的
+         * RxStatCounters/TxStatCounters。 */
+        std::lock_guard<std::mutex> lk(dp_mtx_);
         DataPlaneEntry *e = DataPlaneTable::Instance().SlotFor(raw_socket_);
         if (e == nullptr) {
             return nullptr;
@@ -502,6 +511,9 @@ public:
      * umq_handle_ 与 SocketExt，不依赖本条目；空 ops 已有判空保护。 */
     void ReleaseDataPlane() noexcept override
     {
+        /* 与 SnapshotRxStats/SnapshotTxStats 互斥：保证"条目析构"与"读者拿指针后
+         * 读计数器"不会重叠。只保护慢路径读者，数据面热路径不受影响。 */
+        std::lock_guard<std::mutex> lk(dp_mtx_);
         DataPlaneEntry *e = DataPlaneTable::Instance().Peek(raw_socket_);
         if (e != nullptr && e->owner == this) {
             DataPlaneTable::DestroyEntry(e);
@@ -534,6 +546,17 @@ public:
         DataPlaneEntry *e = DataPlaneTable::Instance().Peek(raw_socket_);
         return (e != nullptr && e->owner == this) ? &e->rx : nullptr;
     }
+
+    /* 慢路径统计快照：在 dp_mtx_ 内取条目并拷贝计数器，绝不把 DataPlaneEntry/
+     * DataRxOps 指针带出锁外。GetUmqRxOps/GetUmqTxOps 的 "owner == this" 校验
+     * 只是 check-then-use 的 TOCTOU：校验通过后条目仍可能被 ReleaseDataPlane
+     * （accept/connect 建链失败）或 ReinitTxOps（重协商）析构，读者再读
+     * RxStatCounters/TxStatCounters 即 heap-use-after-free（ASAN: statistics.cpp:409）。
+     * 返回 false 表示数据面未装配（握手期/已拆除），调用方按全零处理。
+     * 调用方必须持有 SocketPtr/Ref<Socket>（保证 socket 本体不被析构）。 */
+    bool SnapshotRxStats(rxstat::RxStatCounters &out);
+    bool SnapshotTxStats(txstat::TxStatCounters &out);
+    bool SnapshotRxTimestamps(uint64_t &processTs, uint64_t &notifyTs);
 
 private:
     uint64_t CreateSubUmq(umq_create_option_t *cfg, umq_eid_t *local_eid);
@@ -568,6 +591,12 @@ private:
     uint64_t share_umq_handle_ = UMQ_INVALID_HANDLE;
 
     std::unique_ptr<UmqBufferReceiveQueue> rxQueue;
+
+    /* 数据面条目生命周期锁：写者 = ReinitTxOps（重协商重建）/ ReleaseDataPlane
+     * （建链失败清槽）/ ~UmqSocket；读者 = SnapshotRxStats/SnapshotTxStats/
+     * SnapshotRxTimestamps（监控快照、CLI、SplitTrace）。仅慢路径加锁。
+     * mutable：快照方法在逻辑上是 const 读。 */
+    mutable std::mutex dp_mtx_;
 
 public:
     /* Four-point-trace byte-offset bridge: connection-level cumulative bytes
