@@ -95,6 +95,19 @@ public:
 
 public:
     std::atomic<uint32_t> tx_queue_avail_num_{GlobalSetting::UBS_TX_DEPTH}; // current window size for TX
+
+    // tx_queue_avail_num_ 饱和增减：合法区间 [0, UBS_TX_DEPTH]。普通 fetch_sub/fetch_add 会在 SQ
+    // stall(post 远多于 CQE 回收)或 fd 已移除漏账时穿 0 回绕(~65535)或越界，使 DataPostBudget 误判
+    // SQ 空闲、控制帧预留失效、READ_DONE 饿死。饱和钳位彻底消除回绕，且对越界/回绕值自愈(钳回
+    // 合法区间)，并防 fd 复用导致的跨 socket 错误回补越界。
+    void DecTxAvail(uint32_t n);  // 扣减，钳 0（不穿 0 回绕）
+    void IncTxAvail(uint32_t n);  // 回补，钳 UBS_TX_DEPTH（不越界）
+    /* reserve-then-post 原子占坑：预留 n 个 SQ 槽且保证预留后仍留 reserved 个
+     * 空槽给控制帧（READ_DONE/ABORT）。返回 false 表示会击穿保留区，调用方不得
+     * post（等 TX CQE 回补槽位后重试）。成功即已扣账（等价 DecTxAvail(n)），
+     * post 失败/部分受理时用 IncTxAvail 回滚未受理差额。 */
+    bool TryReserveTxAvail(uint32_t n, uint32_t reserved);
+    /* 数据路径 SQ 压力锁存(per-socket) */
     uint16_t ack_event_num_ = 0;
     bool get_and_ack_event_ = false;
     std::atomic<int> epoll_event_num_{0};

@@ -39,6 +39,48 @@ uint64_t DataTxOps::OwnerUmqh() const
     return owner_ != nullptr ? owner_->UmqHandle() : fallback_umqh_;
 }
 
+void DataTxOps::DecTxAvail(uint32_t n)
+{
+    /* 饱和扣减：tx_queue_avail_num_ 表示空闲 SQ 槽，合法区间 [0, UBS_TX_DEPTH]。直接 fetch_sub
+     * 在 SQ stall(post 远多于 CQE 回收)时会穿 0 回绕到 ~65535，使 DataPostBudget 误判 SQ 空闲、
+     * 控制帧预留失效。钳 0 彻底消除回绕。 */
+    uint32_t old = tx_queue_avail_num_.load(std::memory_order_relaxed);
+    uint32_t desired;
+    do {
+        const uint32_t v = static_cast<uint32_t>(old);
+        desired = static_cast<uint32_t>(v >= n ? v - n : 0u);
+    } while (!tx_queue_avail_num_.compare_exchange_weak(
+        old, desired, std::memory_order_acq_rel, std::memory_order_relaxed));
+}
+
+void DataTxOps::IncTxAvail(uint32_t n)
+{
+    /* 饱和回补：钳 UBS_TX_DEPTH，防越界/跨 socket(fd 复用)错误回补把计数顶到 >深度，
+     * 并对已回绕的垃圾值自愈(钳回合法区间)。 */
+    const uint32_t cap = GlobalSetting::UBS_TX_DEPTH;
+    uint32_t old = tx_queue_avail_num_.load(std::memory_order_relaxed);
+    uint32_t desired;
+    do {
+        const uint32_t v = static_cast<uint32_t>(old) + static_cast<uint32_t>(n);
+        desired = static_cast<uint32_t>(v <= cap ? v : cap);
+    } while (!tx_queue_avail_num_.compare_exchange_weak(
+        old, desired, std::memory_order_acq_rel, std::memory_order_relaxed));
+}
+
+bool DataTxOps::TryReserveTxAvail(uint32_t n, uint32_t reserved)
+{
+    uint32_t old = tx_queue_avail_num_.load(std::memory_order_acquire);
+    for (;;) {
+        const uint32_t need = n + reserved;
+        if (old < need) {
+            return false; /* 击穿控制帧保留区：拒绝 post */
+        }
+        if (tx_queue_avail_num_.compare_exchange_weak(old, static_cast<uint16_t>(old - n),
+                                                      std::memory_order_acq_rel, std::memory_order_relaxed)) {
+            return true; /* 坑已占住，等价 DecTxAvail(n) */
+        }
+    }
+}
 
 using namespace txstat; // TX-STAT: PostErr/POST_ERR_* 位于 txstat 命名空间
 
@@ -170,10 +212,18 @@ int DataTxOps::PostSend(const SocketPtr &sock, uintptr_t buf, uint32_t batch, co
     PROF_START(CORE_WRITE_UMQ_POST);
     umq_buf_t *bad_qbuf = nullptr;
     umq_io_option_t option = {UMQ_IO_OPTION_FLAG_DIRECTION, UMQ_IO_TX, UmqSetting::UMQ_IO_OPTION_DEFAULT_TP_HANDLE_IDX};
-    int ret = UmqApi::umq_post(OwnerUmqh(), tx_buf_list, &option, &bad_qbuf);
+    /* reserve-then-post：先原子占坑再 post。占坑失败 = SQ 余量不足以容纳本批且守住保留线，不触碰 umq_post。 */
+    uint16_t rsv_hold = 0;
+    int ret;
+    if (!TryReserveTxAvail(batch, GlobalSetting::UBS_BIG_CTRL_RESERVED_SLOTS)) {
+        ret = -UMQ_ERR_EAGAIN;
+        bad_qbuf = tx_buf_list;
+    } else {
+        rsv_hold = static_cast<uint16_t>(batch);
+        ret = UmqApi::umq_post(OwnerUmqh(), tx_buf_list, &option, &bad_qbuf);
+    }
 
     if (ret == UMQ_SUCCESS) {
-        tx_queue_avail_num_.fetch_sub(batch, std::memory_order_acq_rel);
         TxCqePoller::Instance().MarkActive(sock);
         PROF_END(CORE_WRITE_UMQ_POST, true);
         if (GlobalSetting::UBS_MONITOR_ENABLE) {
@@ -233,10 +283,12 @@ int DataTxOps::PostSend(const SocketPtr &sock, uintptr_t buf, uint32_t batch, co
             UMQ_POST_ERR_ADD(POST_ERR_ETIMEDOUT); // TX-STAT: 接收对端流控 credit 回复超时 (默认1s)
             // 接收对端流控 credit 回复超时 (默认1s)
             errno = EIO;
+            IncTxAvail(rsv_hold); /* reserve-then-post 回滚：提前返回前整额归还 */
             return -1;
         } else if (ret == -UMQ_ERR_EFLOWCTL || ret == -UMQ_ERR_EFLOWCTL_FATAL || ret == -UMQ_ERR_EFLOWCTL_EAGAIN) {
             UMQ_POST_ERR_ADD(POST_ERR_EFLOWCTL); // TX-STAT: 流控失败（含 FATAL/EAGAIN）
             errno = EIO;
+            IncTxAvail(rsv_hold); /* reserve-then-post 回滚：提前返回前整额归还 */
             return -1;
         } else if (errno == EMLINK) {
             UMQ_POST_ERR_ADD(POST_ERR_EMLINK); // TX-STAT: jetty pool 繁忙，无法分配 jetty node
@@ -289,6 +341,7 @@ int DataTxOps::PostSend(const SocketPtr &sock, uintptr_t buf, uint32_t batch, co
         uint32_t posted_wr_cnt = 0;
         if (bad_qbuf == tx_buf_list) {
             // 全部 post 失败, 恢复状态
+            IncTxAvail(rsv_hold); /* reserve-then-post 回滚：无 WR 受理，整额归还 */
             unsolicited_wr_num_ = _unsolicited_wr_num;
             unsolicited_bytes_ = _unsolicited_bytes;
             unsignaled_wr_num_ = _unsignaled_wr_num;
@@ -608,7 +661,10 @@ uint32_t DataTxOps::HandleBadQBuf(const SocketPtr &sock, umq_buf_t *head_qbuf, u
     unsolicited_wr_num_ = _unsolicited_wr_num;
     unsolicited_bytes_ = _unsolicited_bytes;
     unsignaled_wr_num_ = _unsignaled_wr_num;
-    tx_queue_avail_num_.fetch_sub(wr_cnt, std::memory_order_acq_rel);
+    if (batch > wr_cnt) {
+        /* reserve-then-post：占坑已扣全额，这里归还未受理差额 */
+        IncTxAvail(batch - wr_cnt);
+    }
     if (wr_cnt > 0) {
         TxCqePoller::Instance().MarkActive(sock);
     }

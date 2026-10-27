@@ -191,7 +191,7 @@ int UmqTxHelper::PollUmqTxInternal(PollArgs &poll_args, ICallback &error_cb)
         }
 
         // jetty node 被 poll 空，它"可能"会被其他 socket 绑定
-        tx_ops->tx_queue_avail_num_.fetch_add(count, std::memory_order_acq_rel);
+        tx_ops->IncTxAvail(count);
 
         // 本批有成功 CQE 且无新的 RNR 反压通知，说明接收端已恢复，解除反压。
         if (rnr_notify_fds.count(fd) == 0 && umq_sk->IsRnrBlocked()) {

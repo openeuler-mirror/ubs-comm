@@ -245,7 +245,8 @@ int ubs_poll(int fd, ubs_data_list_t *out)
          * are dispatched to the bigdata engine; ordinary SMALL_DATA falls
          * through to the caller. */
         auto *rx_pro = reinterpret_cast<umq_buf_pro_t *>(qbuf->qbuf_ext);
-        const bool big_ctrl = proto::is_big_ctrl(rx_pro->imm_data);
+        const bool big_ctrl =
+            proto::is_big_ctrl_comprehensive(rx_pro->imm_data, qbuf->data_size, rx_pro->imm.user_data, qbuf->buf_data);
         UBS_DATAPATH_LOG("[datapath] RX classify, fd: %d, imm_data: 0x%llx, big_ctrl: %d, sn: %u, len: %u\n", fd,
                          static_cast<unsigned long long>(rx_pro->imm_data), static_cast<int>(big_ctrl),
                          rx_pro->imm.user_data, qbuf->data_size);

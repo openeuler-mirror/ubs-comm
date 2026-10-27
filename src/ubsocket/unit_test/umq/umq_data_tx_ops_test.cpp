@@ -696,18 +696,32 @@ TEST_F(UmqDataTxOpsTest, PostSend_SolicitedBytesThreshold_TriggerOverMax)
     ASSERT_EQ(0u, ops.unsolicited_bytes_);
 }
 
-TEST_F(UmqDataTxOpsTest, PostSend_QueueAvailOne_SolicitedEarly)
+/* reserve-then-post 语义: avail=1 < batch=2+reserved, reserve 阶段即拒绝,
+ * 不触碰 umq_post (区别于 PostSend_EagainAllFailed: 那是 umq_post 返回 EAGAIN) */
+TEST_F(UmqDataTxOpsTest, PostSend_QueueAvailInsufficient_RejectBeforePost)
 {
     DataTxOps ops = MakeOps();
     SocketPtr sock;
     ConverterPtr cvt;
     umq_buf_t *head = PreparePostSend(ops, sock, cvt, 2);
-    ops.tx_queue_avail_num_.store(1); /* 队列只剩 1 个 slot: 非最后 WR 也 solicited */
+    ops.tx_queue_avail_num_.store(1); /* 队列只剩 1 个 slot, 容不下本批 2 个 WR */
 
     int ret = ops.PostSend(sock, reinterpret_cast<uintptr_t>(head), 2, cvt);
 
-    ASSERT_EQ(static_cast<int>(TEST_DATA_SIZE * 2), ret);
-    ASSERT_EQ(1u, reinterpret_cast<umq_buf_pro_t *>(m_qbuf1.qbuf_ext)->flag.bs.solicited_enable);
+    ASSERT_EQ(-1, ret);
+    ASSERT_EQ(EAGAIN, errno);
+    ASSERT_EQ(0, g_postCallCount); /* reserve 失败: 未触碰 umq_post */
+    ASSERT_TRUE(ops.need_fc_awake_.load());
+    ASSERT_EQ(1u, ops.GetTxStatCounters()->post_err[txstat::POST_ERR_EAGAIN_ALL]);
+    /* 全败恢复: seq 回退, avail 整额归还, head/tail 回退, qbuf 释放 */
+    ASSERT_EQ(0u, LoadSeqNumOf(sock));
+    ASSERT_EQ(1u, ops.tx_queue_avail_num_.load());
+    ASSERT_EQ(nullptr, ops.head_buf_.first);
+    ASSERT_EQ(nullptr, ops.tail_buf_.first);
+    ASSERT_EQ(1, g_bufFreeCount);
+    ASSERT_EQ(&m_qbuf1, g_freedBuf);
+    ASSERT_EQ(0u, ops.unsolicited_wr_num_);
+    ASSERT_EQ(0u, ops.unsignaled_wr_num_);
 }
 
 TEST_F(UmqDataTxOpsTest, PostSend_CompleteEnable_UserCtxTracksHead)
@@ -951,7 +965,9 @@ TEST_F(UmqDataTxOpsTest, PostSend_NoBadQbuf_ReturnsTotalBytes)
     ASSERT_EQ(EAGAIN, errno);
     ASSERT_EQ(1u, ops.GetTxStatCounters()->post_err[txstat::POST_ERR_NO_BADQBUF]);
     ASSERT_EQ(2u, LoadSeqNumOf(sock));                                               /* 不回退 */
-    ASSERT_EQ(static_cast<uint32_t>(TEST_TX_DEPTH), ops.tx_queue_avail_num_.load()); /* 不扣减 */
+    /* reserve-then-post(d2431b0d): 占坑在 umq_post 前已扣 batch; 本异常分支按乐观成功处理
+     * (返回全长/不回退 seq/不 free qbuf), 故保留预留不归还, 槽位由后续 CQE 回收 */
+    ASSERT_EQ(static_cast<uint32_t>(TEST_TX_DEPTH - 2), ops.tx_queue_avail_num_.load()); /* 保留预留(乐观成功) */
     ASSERT_EQ(0, g_bufFreeCount);
 }
 

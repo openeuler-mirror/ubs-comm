@@ -178,6 +178,39 @@ constexpr inline bool is_big_ctrl(uint64_t imm_data) noexcept
 {
     return (imm_data & UBS_IMM_BIG_CTRL_BIT) != 0;
 }
+
+/* 完整的BIG_CTRL判断。最简单的标记是 imm_data 的第 20 位，但
+ * - 可能出现URMA bond 层会将其剥离（参见 HandleRxControl），因此控制帧可能会
+ *   绕过位测试并进入数据路径。有两种泄漏形态可通过头部特征捕获：
+ * - READ_DONE/ABORT：imm.user_data == 0（无 SN）；带着 SN 0 进入
+ *     O3（乱序）SN 队列会触发 "Out-of-order gap exceeded" 崩溃。
+ * - READ_OFFER：携带其真实的连接 SN（user_data != 0），无法
+ *   通过 SN 与数据区分开；如果作为按序数据交付，它会将
+ *   24 + nsegs * 40B 的控制头传给 brpc，导致 READ 永远不会发生，进而
+ *   导致请求被静默丢弃（表现为一次性的上层 RPC 超时）。 */
+constexpr inline bool is_big_ctrl_comprehensive(uint64_t imm_data, uint32_t data_size, uint64_t user_data,
+                                     const void *buf_data) noexcept
+{
+    if (is_big_ctrl(imm_data)) {
+        return true;
+    }
+    if (buf_data == nullptr || data_size < UBS_CTRL_HDR_SIZE) {
+        return false;
+    }
+    const auto *hdr = static_cast<const UbsCtrlHdr *>(buf_data);
+    if (hdr->total_len != data_size) {
+        return false;
+    }
+    if (hdr->type == UBS_READ_OFFER) {
+        /* OFFER carries its real SN in user_data; no SN condition here. */
+        return hdr->nsegs != 0 && hdr->nsegs <= 32 && hdr->nsegs == hdr->nmempool_infos;
+    }
+    if (user_data != 0) {
+        return false; /* DONE/ABORT carry no SN; a nonzero slot is business data */
+    }
+    return hdr->type == UBS_READ_DONE || hdr->type == UBS_READ_ABORT;
+}
+
 constexpr inline uint64_t mark_big_ctrl(uint64_t imm_data) noexcept
 {
     return imm_data | UBS_IMM_BIG_CTRL_BIT;

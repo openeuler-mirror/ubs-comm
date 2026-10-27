@@ -312,16 +312,19 @@ ALWAYS_INLINE umq_io_option_t TxOption()
  * 的排水顺序足以避免控制帧长期饿死。 */
 size_t DataPostBudget(UmqSocket *umq_sock)
 {
-    const uint32_t reserved = GlobalSetting::UBS_BIG_CTRL_RESERVED_SLOTS;
-    if (reserved == 0 || umq_sock == nullptr) {
-        return SIZE_MAX;
+    const uint32_t base = GlobalSetting::UBS_BIG_CTRL_RESERVED_SLOTS;
+    if (base == 0 || umq_sock == nullptr) {
+        return SIZE_MAX;  /* 预留关闭 */
     }
     auto *tx_ops = umq_sock->GetTxOps();
     if (tx_ops == nullptr) {
         return SIZE_MAX;
     }
-    const uint32_t avail = tx_ops->tx_queue_avail_num_.load(std::memory_order_acquire);
-    return avail > reserved ? static_cast<size_t>(avail - reserved) : 0;
+    const uint32_t raw_avail = tx_ops->tx_queue_avail_num_.load(std::memory_order_acquire);
+    const uint32_t tx_depth = GlobalSetting::UBS_TX_DEPTH;
+
+    const uint32_t avail = raw_avail > tx_depth ? tx_depth : raw_avail;
+    return avail > base ? static_cast<size_t>(avail - base) : 0;
 }
 
 /* 发送端单次 post 上限：再与硬件 SQ 深度取 min，避免 UMQ_BATCH_SIZE(256)
@@ -1059,7 +1062,7 @@ void DrainDeferredControls(UbsBigdataSocketState *state)
                 auto umq_sk = RefStaticCast<UmqSocket>(sock);
                 auto *tx_ops = umq_sk->GetTxOps();
                 if (tx_ops != nullptr) {
-                    tx_ops->tx_queue_avail_num_.fetch_sub(1, std::memory_order_acq_rel);
+                    tx_ops->DecTxAvail(1);
                 }
                 TxCqePoller::Instance().MarkActive(sock);
             }
@@ -1154,7 +1157,7 @@ void SendSimpleCtrl(UbsBigdataSocketState *state, int fd, uint64_t umqh, uint8_t
             auto umq_sk = RefStaticCast<UmqSocket>(sock);
             auto *tx_ops = umq_sk->GetTxOps();
             if (tx_ops != nullptr) {
-                tx_ops->tx_queue_avail_num_.fetch_sub(1, std::memory_order_acq_rel);
+                tx_ops->DecTxAvail(1);
             }
             TxCqePoller::Instance().MarkActive(sock);
             if (GlobalSetting::UBS_MONITOR_ENABLE) {
@@ -1842,7 +1845,12 @@ void DoReadOffer(const SocketPtr &sock, uint64_t umqh, umq_buf_t *qbuf)
                  * UBS_SEG_MAX=32 WR，远小于预留后的额度上限，不会永久饿死），
                  * 按"整链被拒 EAGAIN"走下方 pending_reads 入队路径，链保持
                  * 完整，由 RetryPendingReads 在额度恢复后续投。 */
-                if (read_wr_count > DataPostBudget(guard_sock)) {
+                const size_t data_budget = DataPostBudget(guard_sock);
+                auto *rsv_tx_ops = guard_sock != nullptr ? guard_sock->GetTxOps() : nullptr;
+                const uint32_t rsv_eff = GlobalSetting::UBS_BIG_CTRL_RESERVED_SLOTS;
+                if (read_wr_count > data_budget ||
+                    (state != nullptr && !state->DeferredCtrlEmpty()) ||
+                    (rsv_tx_ops != nullptr && !rsv_tx_ops->TryReserveTxAvail(read_wr_count, rsv_eff))) {
                     ret = -UMQ_ERR_EAGAIN;
                     bad = head; /* nothing submitted */
                 } else {
@@ -1856,6 +1864,24 @@ void DoReadOffer(const SocketPtr &sock, uint64_t umqh, umq_buf_t *qbuf)
                         HandleEnosrDisconnect(guard_sock, recv_fd);
                     }
                     PROF_END(UBS_NATIVE_UMQ_POST_READ, ret == 0);
+                    if (ret != 0) {
+                        /* reserve-then-post 回滚：post 失败时归还未被 SQ 受理的预留槽
+                         * （已受理前缀仍在途，由其 CQE 回补，账目保持闭合）。 */
+                        size_t accepted_wrs = 0;
+                        if (bad != nullptr && bad != head) {
+                            for (size_t i = 0; i < ctx->wr_slots.size(); ++i) {
+                                if (ctx->wr_slots[i].pending == bad) {
+                                    accepted_wrs = i;
+                                    break;
+                                }
+                            }
+                        }
+                        /* rsv_tx_ops 可为空（预留逻辑被短路跳过, 未扣账即无需回滚;
+                         * 且 TryReserveTxAvail 仅在 rsv_tx_ops 非空时执行） */
+                        if (rsv_tx_ops != nullptr && accepted_wrs < read_wr_count) {
+                            rsv_tx_ops->IncTxAvail(read_wr_count - accepted_wrs);
+                        }
+                    }
                 }
             }
         }
@@ -1885,10 +1911,6 @@ void DoReadOffer(const SocketPtr &sock, uint64_t umqh, umq_buf_t *qbuf)
          * status:12 (SQ full) stalls. */
         auto *umq_sock = RefConvert<Socket, UmqSocket>(sock).Get();
         if (umq_sock != nullptr) {
-            auto *tx_ops = umq_sock->GetTxOps();
-            if (tx_ops != nullptr) {
-                tx_ops->tx_queue_avail_num_.fetch_sub(static_cast<uint32_t>(read_wr_count), std::memory_order_acq_rel);
-            }
             if (GlobalSetting::UBS_MONITOR_ENABLE) {
                 if (auto *mgr = umq_sock->GetStatsMgr()) {
                     mgr->UpdateTraceStats(Statistics::StatsMgr::BIGDATA_READ_COUNT,
@@ -1955,17 +1977,6 @@ void DoReadOffer(const SocketPtr &sock, uint64_t umqh, umq_buf_t *qbuf)
                 if (ctx->wr_slots[i].pending == bad) {
                     submitted_wrs = i;
                     break;
-                }
-            }
-            /* Account for the submitted WRs. */
-            if (submitted_wrs > 0) {
-                auto *umq_sock_p = RefConvert<Socket, UmqSocket>(sock).Get();
-                if (umq_sock_p != nullptr) {
-                    auto *tx_ops = umq_sock_p->GetTxOps();
-                    if (tx_ops != nullptr) {
-                        tx_ops->tx_queue_avail_num_.fetch_sub(static_cast<uint32_t>(submitted_wrs),
-                                                              std::memory_order_acq_rel);
-                    }
                 }
             }
             ctx->next_post = submitted_wrs;
@@ -2065,23 +2076,39 @@ void RetryPendingReads(UbsBigdataSocketState *state, uint64_t umqh, UmqSocket *u
             /* 控制帧槽位预留：剩余链长超过额度时不 post，按"仍被暂停"放回
              * 队头结束本轮；DrainDeferredControls 在本函数之前排水，控制帧
              * 优先拿到刚回补的槽位。 */
-            if (remaining_wr_count > DataPostBudget(umq_sock)) {
+            const size_t data_budget = DataPostBudget(umq_sock);
+            auto *rsv_tx_ops = umq_sock != nullptr ? umq_sock->GetTxOps() : nullptr;
+            const uint32_t rsv_eff = GlobalSetting::UBS_BIG_CTRL_RESERVED_SLOTS;
+            if (remaining_wr_count > data_budget ||
+                (state != nullptr && !state->DeferredCtrlEmpty()) ||
+                (rsv_tx_ops != nullptr && !rsv_tx_ops->TryReserveTxAvail(remaining_wr_count, rsv_eff))) {
                 ret = -UMQ_ERR_EAGAIN;
                 bad = head; /* nothing submitted */
             } else {
                 umq_io_option_t opt = TxOption();
                 ret = UmqApi::umq_post(umqh, head, &opt, &bad);
                 savedErrno = errno; /* save immediately: lock scope exit may clobber errno (AGENTS.md) */
+                if (ret != 0) {
+                    /* reserve-then-post 回滚：归并未被 SQ 受理的预留槽，已受理前缀仍在途，由其 CQE 回补，账目保持闭合。 */
+                    size_t accepted_wrs = 0;
+                    if (bad != nullptr && bad != head) {
+                        for (size_t i = start; i < ctx->wr_slots.size(); ++i) {
+                            if (ctx->wr_slots[i].pending == bad) {
+                                accepted_wrs = i - start;
+                                break;
+                            }
+                        }
+                    }
+                    /* rsv_tx_ops 可为空（同 DoReadOffer: 预留被短路跳过, 未扣账即无需回滚） */
+                    if (rsv_tx_ops != nullptr && accepted_wrs < remaining_wr_count) {
+                        rsv_tx_ops->IncTxAvail(remaining_wr_count - accepted_wrs);
+                    }
+                }
             }
         }
         if (ret == 0) {
-            /* All remaining WRs submitted. Account for them. */
+            /* All remaining WRs submitted. */
             if (umq_sock != nullptr) {
-                auto *tx_ops = umq_sock->GetTxOps();
-                if (tx_ops != nullptr) {
-                    tx_ops->tx_queue_avail_num_.fetch_sub(static_cast<uint32_t>(remaining_wr_count),
-                                                          std::memory_order_acq_rel);
-                }
                 TxCqePoller::Instance().MarkActive(umq_sock);
             }
             ctx->next_post = ctx->wr_slots.size();
@@ -2122,15 +2149,6 @@ void RetryPendingReads(UbsBigdataSocketState *state, uint64_t umqh, UmqSocket *u
                     submitted = i - start;
                     break;
                 }
-            }
-            /* Account for the submitted WRs. */
-            if (submitted > 0 && umq_sock != nullptr) {
-                auto *tx_ops = umq_sock->GetTxOps();
-                if (tx_ops != nullptr) {
-                    tx_ops->tx_queue_avail_num_.fetch_sub(static_cast<uint32_t>(submitted),
-                                                          std::memory_order_acq_rel);
-                }
-                TxCqePoller::Instance().MarkActive(umq_sock);
             }
             /* Advance next_post past the submitted WRs. */
             ctx->next_post = start + submitted;
@@ -2742,9 +2760,19 @@ bool UbsBigdata::TrySenderPost(int fd, const ubs_data_list_t *data_list, ssize_t
     int ret;
     PKG_POST_SET_POST_COUNT(post_count);
     PKG_POST_RECORD(STAGE_POINT_POST_PRE_UMQ_POST);
+    /* reserve-then-post：先原子占坑再 post（预留线之下数据路径 post 不进去，
+     * READ_DONE 槽位法定保留）。预留成功即已扣账；post 失败/部分受理按 accepted */
+    auto *rsv_tx_ops = umq_sock->GetTxOps();
+    const uint32_t rsv_eff = GlobalSetting::UBS_BIG_CTRL_RESERVED_SLOTS;
+    bool rsv_held = false; /* 占坑成功标志：仅最终 else 分支置位，回滚只在此前提下进行 */
     if (post_count == 0) {
         ret = -UMQ_ERR_EAGAIN; /* budget exhausted: nothing posted this round (bad=nullptr → accepted 0) */
+    } else if (state != nullptr && !state->DeferredCtrlEmpty()) {
+        ret = -UMQ_ERR_EAGAIN;
+    } else if (rsv_tx_ops != nullptr && !rsv_tx_ops->TryReserveTxAvail(post_count, rsv_eff)) {
+        ret = -UMQ_ERR_EAGAIN; /* 击穿控制帧保留区：本批不 post，等 CQE 回补 */
     } else {
+        rsv_held = true;
         umq_buf_t *tail = head;
         for (size_t i = 1; i < post_count; ++i) {
             tail->qbuf_next = ctx.batch[i].buf;
@@ -2814,6 +2842,10 @@ bool UbsBigdata::TrySenderPost(int fd, const ubs_data_list_t *data_list, ssize_t
     }
     PKG_POST_SET_ACCEPTED_COUNT(accepted_bufs);
     PKG_POST_RECORD(STAGE_POINT_POST_AFTER_UMQ_POST);
+    if (rsv_held && rsv_tx_ops != nullptr && accepted_bufs < post_count) {
+        /* reserve-then-post 回滚：归还未被 SQ 受理的预留槽（已受理前缀仍在途，由其 CQE 回补，账目保持闭合）。 */
+        rsv_tx_ops->IncTxAvail(static_cast<uint32_t>(post_count - accepted_bufs));
+    }
 
     /* Roll back the unsubmitted tail: free its bufs, undo SN reservations, and
        ReleasePinned any offer seqs in the tail. The accepted prefix is owned by
@@ -2880,10 +2912,6 @@ bool UbsBigdata::TrySenderPost(int fd, const ubs_data_list_t *data_list, ssize_t
      * UBS_TX_DEPTH, causing TxSweepOnce to skip ForceDrainTx (avail ==
      * UBS_TX_DEPTH) and READ completion CQEs to never be drained. */
     if (accepted_bufs > 0) {
-        auto *tx_ops = umq_sock->GetTxOps();
-        if (tx_ops != nullptr) {
-            tx_ops->tx_queue_avail_num_.fetch_sub(static_cast<uint32_t>(accepted_bufs), std::memory_order_acq_rel);
-        }
         TxCqePoller::Instance().MarkActive(umq_sock);
         if (GlobalSetting::UBS_MONITOR_ENABLE) {
             if (auto *mgr = umq_sock->GetStatsMgr()) {
@@ -3168,7 +3196,14 @@ bool UbsBigdata::HandleTxCompletion(Socket *sock, umq_buf_t *qbuf, uint32_t *com
          * When bit 20 is preserved (is_big_ctrl true), the CQE lands here
          * instead of ProcessTxCqe; without setting deferred_progress_fd,
          * PollUmqTxInternal would skip fetch_add, leaving fetch_sub
-         * unmatched and avail leaking downward. */
+         * unmatched and avail leaking downward. Orphan-pool sweeps deliver
+         * CQEs with sock == nullptr (socket already gone): still release the
+         * buf and report the span, but there is no socket state to touch. */
+        if (sock == nullptr) {
+            PROF_END(UBS_NATIVE_TX_CQE_CTRL, true);
+            PROF_END(UBS_NATIVE_HANDLE_TX_COMPLETION, true);
+            return true;
+        }
         if (deferred_progress_fd != nullptr) {
             *deferred_progress_fd = sock->raw_socket_;
         }
