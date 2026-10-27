@@ -1066,10 +1066,11 @@ void DrainDeferredControls(UbsBigdataSocketState *state)
                 }
                 TxCqePoller::Instance().MarkActive(sock);
             }
-            /* Same-thread (RX thread): mark inflight only, no eventfd wake. */
-            if (GlobalSetting::UBS_TX_UNIFIED_POLL_ENABLED) {
-                TxCqePoller::Instance().NotifyInflight();
-            }
+            /* 登记这 1 个控制 SEND WR。提交就发生在 RX 线程自己身上，
+             * 不需要额外唤醒 poller。
+             * 无条件登记：回收 CQE 的 PollUmqTxInternal 不区分 poller 模式，
+             * 只在 UNIFIED 模式下登记的话，其他模式就只减不加，计数会偏负。 */
+            TxCqePoller::Instance().NotifyInflight();
             continue; /* posted: UMQ owns it now until its SEND TX CQE */
         }
         if (ret == -UMQ_ERR_EAGAIN || ret == -UMQ_ERR_ENOBUFS || ret == -UMQ_ERR_ENOMEM ||
@@ -1166,10 +1167,9 @@ void SendSimpleCtrl(UbsBigdataSocketState *state, int fd, uint64_t umqh, uint8_t
                 }
             }
         }
-        /* Same-thread (RX thread): mark inflight only, no eventfd wake. */
-        if (GlobalSetting::UBS_TX_UNIFIED_POLL_ENABLED) {
-            TxCqePoller::Instance().NotifyInflight();
-        }
+        /* 登记这 1 个控制 SEND WR（RX 线程自己提交，不用唤醒 poller）。
+         * 和其他 bigdata 提交路径一样无条件登记：回收侧不看 poller 模式。 */
+        TxCqePoller::Instance().NotifyInflight();
         PROF_END(UBS_NATIVE_SEND_SIMPLE_CTRL, true);
         return;
     }
@@ -1922,14 +1922,12 @@ void DoReadOffer(const SocketPtr &sock, uint64_t umqh, umq_buf_t *qbuf)
         if (trace_enabled) {
             UbsStageTrace(recv_fd, first_sn, STAGE_UMQ_POST_READ, UbsPktTraceNowNs());
         }
-        /* Same-thread (RX thread): mark inflight only, no eventfd wake.
-         * DoReadOffer's post is on the share-JFR RX thread which is the
-         * same thread running RunUnifiedActiveLoop, so the poller is by
-         * definition not sleeping. */
-        if (GlobalSetting::UBS_TX_UNIFIED_POLL_ENABLED) {
-            TxCqePoller::Instance().NotifyInflight();
-            TxCqePoller::Instance().NotifyReadInflight(static_cast<uint32_t>(read_wr_count));
-        }
+        /* 登记这批 READ WR。提交就发生在 RX 线程自己身上，不用唤醒 poller。
+         * 数量必须传 read_wr_count：HandleTxCompletion 每个 READ WR 只扣一个
+         * span，传默认的 1 会让计数偏斜。
+         * 两个计数都无条件登记，因为回收侧不看 poller 模式。 */
+        TxCqePoller::Instance().NotifyInflight(static_cast<uint32_t>(read_wr_count));
+        TxCqePoller::Instance().NotifyReadInflight(static_cast<uint32_t>(read_wr_count));
         UBS_DATAPATH_LOG("[datapath] RDMA READ posted (big), fd: %d, umqh: %llu, seq: %llu, first_sn: %u, read_wrs: %zu\n",
                          recv_fd, umqh, static_cast<unsigned long long>(ctrl->seq), first_sn, read_wr_count);
     }
@@ -1941,6 +1939,7 @@ void DoReadOffer(const SocketPtr &sock, uint64_t umqh, umq_buf_t *qbuf)
          * post once SQ slots free up. This keeps the RX (share-JFR) thread
          * focused on RX CQE processing. */
         const bool nothing_submitted = (bad == nullptr || bad == head);
+        bool submitted_accounted = false;
         if ((ret == -UMQ_ERR_EAGAIN || ret == -UMQ_ERR_ENOBUFS || ret == -UMQ_ERR_ENOMEM ||
              ret == -UMQ_ERR_EMLINK) &&
             nothing_submitted) {
@@ -1980,6 +1979,14 @@ void DoReadOffer(const SocketPtr &sock, uint64_t umqh, umq_buf_t *qbuf)
                 }
             }
             ctx->next_post = submitted_wrs;
+            /* 登记已经进 SQ 的这部分 READ WR：它们各会产生一个 READ CQE，
+             * 回收时两个计数都会扣。只在这里登记一次，避免下面队满分支
+             * 对同一段前缀重复计数。 */
+            if (submitted_wrs > 0) {
+                TxCqePoller::Instance().NotifyInflight(static_cast<uint32_t>(submitted_wrs));
+                TxCqePoller::Instance().NotifyReadInflight(static_cast<uint32_t>(submitted_wrs));
+                submitted_accounted = true;
+            }
             bool enqueued = false;
             {
                 Locker lk(state->mutex);
@@ -2006,13 +2013,13 @@ void DoReadOffer(const SocketPtr &sock, uint64_t umqh, umq_buf_t *qbuf)
         UBS_VLOG_ERR("DoReadOffer umq_post(READ) failed, fd: %d, seq: %llu, ret: %d, errno: %d, desc: %s\n", recv_fd,
                      static_cast<unsigned long long>(ctrl->seq), ret, mappedErrno,
                      umq::UmqErrnoConverter::GetErrorDescription(umq::UmqOperation::READV, ret));
-        /* Compute how many WRs were actually submitted to the SQ.  bad points
-         * to the first unsubmitted buf; everything before it was submitted.
-         * Set wr_total to the submitted count so FinalizeIo waits for all
-         * submitted WRs to reach a terminal CQE before freeing their bufs
-         * (preventing use-after-free).  If nothing was submitted (bad == head
-         * or bad == nullptr), wr_total=0 and FinalizeIo runs immediately,
-         * sending READ_ABORT and closing the socket. */
+        /* 统计这次到底有多少 WR 进了 SQ：bad 指向第一个没提交成功的 buf，
+         * 它之前的部分都已被接受。把 wr_total 设成这个数，FinalizeIo 就会等
+         * 这些 WR 的终态 CQE 回来再释放 buffer，避免 use-after-free。
+         * bad == head 表示一个都没进去：wr_total=0，FinalizeIo 立刻执行，
+         * 发 READ_ABORT 并关闭连接。
+         * bad == nullptr 仍沿用历史语义，wr_total 按全部 WR 算，只是计数不登记
+         * （原因见下面那段说明）。 */
         size_t submitted_wrs = 0;
         if (bad == nullptr) {
             submitted_wrs = ctx->wr_slots.size();
@@ -2025,6 +2032,21 @@ void DoReadOffer(const SocketPtr &sock, uint64_t umqh, umq_buf_t *qbuf)
             }
         }
         ctx->next_post = submitted_wrs;
+        /* 出错（或队满）但已有前缀进了 SQ：这些 WR 仍会产生 CQE（FinalizeIo
+         * 等的 wr_total 由 FinishPosting 设成这个已提交数），所以要和成功路径
+         * 一样登记。
+         *
+         * bad == nullptr 表示 UMQ 在真正下发 WR 之前就返回了：入参校验失败
+         * （-EINVAL）、队列未绑定（-ENODEV）或 tx_depth 已满（-EAGAIN）。
+         * 一个 WR 都没进 SQ，永远不会有 CQE，这里登记会留下一个降不下来的正值。
+         * 注意 fill_wr 失败或 urma_post_jetty_send_wr 失败都会把 bad 设成具体的
+         * buf（head 或 bad_wr 对应的 qbuf），不会走 nullptr 这个分支。
+         * next_post 保持历史值以保住 buffer 生命周期，只是计数不登记。
+         * 如果上面的部分提交分支已经登记过同一段前缀，这里也不能重复登记。 */
+        if (!submitted_accounted && !nothing_submitted && submitted_wrs > 0) {
+            TxCqePoller::Instance().NotifyInflight(static_cast<uint32_t>(submitted_wrs));
+            TxCqePoller::Instance().NotifyReadInflight(static_cast<uint32_t>(submitted_wrs));
+        }
         FinishPosting(ctx, true);
         PROF_END(UBS_NATIVE_DO_READ_OFFER, false);
         return;
@@ -2115,11 +2137,11 @@ void RetryPendingReads(UbsBigdataSocketState *state, uint64_t umqh, UmqSocket *u
             FinishPosting(ctx, false);
             UBS_DATAPATH_LOG("[datapath] pending READ reposted (big), fd: %d, seq: %llu, read_wrs: %zu\n", ctx->fd,
                              static_cast<unsigned long long>(ctx->seq), remaining_wr_count);
-            /* Same-thread (poller thread): mark inflight only. */
-            if (GlobalSetting::UBS_TX_UNIFIED_POLL_ENABLED) {
-                TxCqePoller::Instance().NotifyInflight();
-                TxCqePoller::Instance().NotifyReadInflight(static_cast<uint32_t>(remaining_wr_count));
-            }
+            /* 登记重投的这批 READ WR：提交就发生在 poller 线程自己身上，
+             * 数量和回收的 span 一致，且无条件登记，与 DoReadOffer 的提交
+             * 路径口径相同。 */
+            TxCqePoller::Instance().NotifyInflight(static_cast<uint32_t>(remaining_wr_count));
+            TxCqePoller::Instance().NotifyReadInflight(static_cast<uint32_t>(remaining_wr_count));
             continue;
         }
         const bool nothing_submitted = (bad == nullptr || bad == head);
@@ -2166,10 +2188,10 @@ void RetryPendingReads(UbsBigdataSocketState *state, uint64_t umqh, UmqSocket *u
                 ctx->next_post = ctx->wr_slots.size();
                 FinishPosting(ctx, true);
             }
-            if (GlobalSetting::UBS_TX_UNIFIED_POLL_ENABLED) {
-                TxCqePoller::Instance().NotifyInflight();
-                TxCqePoller::Instance().NotifyReadInflight(static_cast<uint32_t>(submitted));
-            }
+            /* 登记已经进 SQ 的这部分 READ WR。无条件登记：回收侧不看 poller
+             * 模式，READ 计数必须正好等于会产生 CQE 的 WR 数。 */
+            TxCqePoller::Instance().NotifyInflight(static_cast<uint32_t>(submitted));
+            TxCqePoller::Instance().NotifyReadInflight(static_cast<uint32_t>(submitted));
             PROF_END(UBS_NATIVE_RETRY_PENDING_READS, true);
             return;
         }
@@ -2189,6 +2211,23 @@ void RetryPendingReads(UbsBigdataSocketState *state, uint64_t umqh, UmqSocket *u
                          ctx->fd, static_cast<unsigned long long>(ctx->seq), ret, mappedErrno, state, errDesc);
         }
         errno = mappedErrno;
+        /* 致命错误也可能有一部分 WR 已经进了 SQ（比如 URMA 在链中间报
+         * bad_wr）。这些 WR 仍会各回一个 READ CQE 并扣两个计数，所以要和
+         * 成功 / 部分提交路径一样登记。如果 UMQ 在入队前就拒了链
+         * （bad == head / nullptr），不会有 CQE，就不登记。 */
+        if (!nothing_submitted) {
+            size_t submitted = 0;
+            for (size_t i = start; i < ctx->wr_slots.size(); ++i) {
+                if (ctx->wr_slots[i].pending == bad) {
+                    submitted = i - start;
+                    break;
+                }
+            }
+            if (submitted > 0) {
+                TxCqePoller::Instance().NotifyInflight(static_cast<uint32_t>(submitted));
+                TxCqePoller::Instance().NotifyReadInflight(static_cast<uint32_t>(submitted));
+            }
+        }
         ctx->next_post = ctx->wr_slots.size();
         FinishPosting(ctx, true);
         /* Do NOT drain remaining pending reads — they may succeed once
@@ -2887,18 +2926,15 @@ bool UbsBigdata::TrySenderPost(int fd, const ubs_data_list_t *data_list, ssize_t
         return true;
     }
 
-    /* Cross-thread wake: TrySenderPost runs on the app thread (KeepWrite
-     * path), so we must wake the poller via eventfd. Unified mode also
-     * marks inflight (for DEEP_IDLE protocol). Separated mode always
-     * wakes — the poller's SweepAllSockets uses try_lock and returns
-     * quickly if the RX runner spin loop already holds the mutex.
-     * Only wake when at least one buf was accepted (nothing_submitted →
-     * no inflight, no wake). flag=OFF: no-ops (poller not started). */
-     if (GlobalSetting::UBS_TX_UNIFIED_POLL_ENABLED) {
-        TxCqePoller::Instance().NotifyInflight(static_cast<uint32_t>(accepted_bufs));
+    /* Register the accepted SEND WRs, then wake the poller. TrySenderPost runs
+     * on the app thread (KeepWrite path), so unified mode needs the eventfd
+     * wake. The registration itself is unconditional: the reap side
+     * (PollUmqTxInternal) does not check the poller mode. accepted_bufs == 0
+     * has already returned above (nothing submitted → no inflight, no wake).
+     * flag=OFF: NotifyPosted is a no-op (poller not started). */
+    TxCqePoller::Instance().NotifyInflight(static_cast<uint32_t>(accepted_bufs));
+    if (GlobalSetting::UBS_TX_UNIFIED_POLL_ENABLED) {
         TxCqePoller::Instance().NotifyPosted();
-    } else if (GlobalSetting::UBS_TX_RX_SEPARATED) {
-        TxCqePoller::Instance().NotifyInflight(static_cast<uint32_t>(accepted_bufs));
     }
 
     /* Account for ALL SEND WRs just submitted to the SQ (both SMALL_DATA

@@ -232,14 +232,14 @@ int DataTxOps::PostSend(const SocketPtr &sock, uintptr_t buf, uint32_t batch, co
                 mgr->UpdateTraceStats(Statistics::StatsMgr::TX_PACKET_COUNT, batch);
             }
         }
-        /* Cross-thread wake: PostSend runs on the app thread, so we must
-         * both mark inflight and wake the poller via eventfd. flag=OFF:
-         * NotifyInflight/NotifyPosted are no-ops (poller not started). */
+        /* 登记这次被接受的 WR，然后唤醒 poller。PostSend 跑在业务线程上，
+         * 所以 UNIFIED 模式需要 eventfd 唤醒。
+         * 登记本身无条件执行：PollUmqTxInternal 在每种 poller 模式下都会收割
+         * TX CQE，只在某个模式下加计数会让计数永久偏斜。
+         * flag=OFF 时 NotifyPosted 是空操作（poller 没启动）。 */
+        TxCqePoller::Instance().NotifyInflight(batch);
         if (GlobalSetting::UBS_TX_UNIFIED_POLL_ENABLED) {
-            TxCqePoller::Instance().NotifyInflight(batch);
             TxCqePoller::Instance().NotifyPosted();
-        } else if (GlobalSetting::UBS_TX_RX_SEPARATED) {
-            TxCqePoller::Instance().NotifyInflight(batch);
         }
     } else if (bad_qbuf != nullptr) {
         const bool all_failed = bad_qbuf == tx_buf_list;
@@ -366,13 +366,11 @@ int DataTxOps::PostSend(const SocketPtr &sock, uintptr_t buf, uint32_t batch, co
 
             umq_socket->FetchSubSeqNum(sn_allocated - buf_num);
         }
-        /* Partial success: some WRs were posted, so mark inflight and
-         * wake the poller. Same cross-thread path as full success. */
+        /* Partial success: register the WRs that were accepted, then wake the
+         * poller. Unconditional for the same reason as the full-success path. */
+        TxCqePoller::Instance().NotifyInflight(posted_wr_cnt);
         if (GlobalSetting::UBS_TX_UNIFIED_POLL_ENABLED) {
-            TxCqePoller::Instance().NotifyInflight(posted_wr_cnt);
             TxCqePoller::Instance().NotifyPosted();
-        } else if (GlobalSetting::UBS_TX_RX_SEPARATED) {
-            TxCqePoller::Instance().NotifyInflight(posted_wr_cnt);
         }
         if (flagEIO == 1) {
             UBS_VLOG_ERR("write failed, destroy UB\n");

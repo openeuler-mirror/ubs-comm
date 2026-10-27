@@ -152,26 +152,26 @@ public:
     ///        TX_CQE_TIMER/TX_WAKE).
     bool TxSweepOnce(bool sweep_orphan = true, bool quick_poll = false) noexcept;
 
-    /// @brief Record in-flight TX WRs and upgrade timer to FAST. Called from
-    ///        umq_post(TX) paths with the number of WRs posted. The counter
-    ///        is decremented by NotifyReaped when CQEs are processed.
+    /// @brief 登记在途 TX WR：提交侧每把 count 个 WR 送进 SQ 就调用一次，
+    ///        同时把 TX 定时器升回 FAST。
+    ///        不要按 poller 模式决定是否调用：回收侧（PollUmqTxInternal）
+    ///        在任何模式下都会扣减，只在某个模式下加会让计数永久偏斜。
     void NotifyInflight(uint32_t count = 1) noexcept;
-    /// @brief Decrement in-flight WR count by the number of CQEs reaped.
-    ///        Called from PollUmqTxInternal after umq_poll(TX) returns.
+    /// @brief 归还在途 TX WR：PollUmqTxInternal 收完 CQE 后按 CQE 条数扣减。
+    ///        如果 CQE 比提交线程的 NotifyInflight 先到，这里会短暂减成负数，
+    ///        紧接着那次 fetch_add 会补平，属于正常现象，不要在这里清零。
     void NotifyReaped(uint32_t count) noexcept;
-    /// @brief Increment in-flight READ WR count. Called alongside
-    ///        NotifyInflight from post READ paths only (DoReadOffer /
-    ///        RetryPendingReads). Used by AnyReadInflight() to gate the
-    ///        TX poller spin phase — pure small-data (SEND only) does
-    ///        not trigger TX poller spin, saving CPU.
+    /// @brief 登记在途 READ WR（只统计 RDMA READ，不含 SEND）。
+    ///        只在 DoReadOffer / RetryPendingReads 提交 READ 后调用，count 与
+    ///        NotifyInflight 一致，同样不按 poller 模式加开关。
+    ///        AnyReadInflight() 靠它决定 TX poller 要不要自旋——纯小包
+    ///        （只有 SEND）时不自旋，省 CPU。
     void NotifyReadInflight(uint32_t count = 1) noexcept;
-    /// @brief Decrement in-flight READ WR count. Called from
-    ///        HandleTxCompletion READ branch only.
+    /// @brief 归还 READ WR：只在 HandleTxCompletion 的 READ 分支调用。
     void NotifyReadReaped(uint32_t count = 1) noexcept;
-    /// @brief Returns true when RDMA READ WRs are in-flight. Used by
-    ///        TX poller spin phase (RunInThread). Unlike AnyTxInflight
-    ///        (which includes SEND), this returns false for pure
-    ///        small-data traffic, allowing the TX poller to skip spin.
+    /// @brief 是否还有 RDMA READ WR 在途，供 TX poller 自旋阶段使用。
+    ///        与 AnyTxInflight（含 SEND）不同，纯小包流量下返回 false，
+    ///        让 TX poller 直接跳过自旋。
     bool AnyReadInflight() const noexcept;
     /// @brief Put a socket into the poller's ACTIVE set. Call it whenever
     ///        this socket starts to need per-round attention: a TX WR was
@@ -329,6 +329,18 @@ private:
     void MaybeSwitchToSlow() noexcept;
     /// @brief Upgrade timer to FAST (us). No-op if already FAST.
     void MaybeSwitchToFast() noexcept;
+
+    /// @brief 诊断用：每秒看一次两个在途计数，发现计数不降时打 WARN。
+    ///        TxSweepOnce 每次都会调到这里，但只多一次时钟比较和一个 relaxed
+    ///        读；真正采样的只有每秒抢到 CAS 的那个线程。
+    void MaybeSampleInflightCounters() noexcept;
+    /// @brief 做一次采样，并按限流规则输出告警。
+    void SampleInflightCounters() noexcept;
+    /// @brief Start 时复位两个在途计数和采样器状态：上一轮 Stop 之后残留的正值
+    ///        会让 AnyReadInflight() 恒真、poller 一直自旋。
+    ///        清零前若发现旧值非 0（Init→Uninit→Init 的二次启动），打一条 INFO
+    ///        记录旧值，便于区分“重启残留”和“真泄漏”。
+    void ResetInflightStateOnStart() noexcept;
 
     u_mutex_t *mutex_ = nullptr;
     /* sockets_: registry of every socket registered via AddSocket (used by
@@ -489,21 +501,45 @@ private:
      * for events. Pending WRs may remain after the polling budget expires.
      * NotifyPosted reads this flag to decide whether to write wake_fd_. */
     std::atomic<bool> sleeping_{false};
-    /* inflight_wr_count_: global count of in-flight TX WRs across all sockets.
-     * Incremented by NotifyInflight on umq_post(TX); decremented by
-     * NotifyReaped when CQEs are processed. AnyTxInflight() returns true
-     * when > 0, keeping the RX runner spin loop alive while WRs are on the
-     * wire (hardware completion latency ~15-20us). Unlike the old bool flag
-     * this is NOT cleared by an empty sweep — it stays accurate until the
-     * actual CQE arrives. */
-    std::atomic<uint32_t> inflight_wr_count_{0};
-    /* read_inflight_count_: count of in-flight RDMA READ WRs only (not SEND).
-     * Incremented by NotifyReadInflight (post READ), decremented by
-     * NotifyReadReaped (READ CQE). AnyReadInflight() checks this to gate
-     * the TX poller spin phase — pure small-data does not spin the TX
-     * poller, saving CPU. AnyTxInflight() (checked by RX runner spin loop)
-     * still uses inflight_wr_count_ and is NOT affected. */
-    std::atomic<uint32_t> read_inflight_count_{0};
+    /* inflight_wr_count_：所有 socket 加起来还有多少 TX WR 没被回收。
+     * NotifyInflight 在 umq_post(TX) 之后加，NotifyReaped 在收割 CQE 时减。
+     * AnyTxInflight() 用它决定 RX runner 要不要继续自旋（硬件完成约 15-20us），
+     * 和以前那个 bool 标志不同，清空一轮扫描不会把它归零——它一直准到 CQE
+     * 真正回来为止。
+     * 有符号是故意的：收 CQE 的线程可能先于提交线程的 fetch_add 执行，
+     * 计数会短暂为负几微秒，随后那次 fetch_add 正好补平。
+     * 任何时候都不要把它清零：store(0) 不是原子的读-改-写，会把别的线程
+     * 刚登记的额度一起抹掉——这正是 poller 空转、CPU 100% 的成因。 */
+    std::atomic<int64_t> inflight_wr_count_{0};
+    /* read_inflight_count_：只统计在途的 RDMA READ WR（不含 SEND）。
+     * 提交侧 NotifyReadInflight、回收侧 NotifyReadReaped 在每种 poller 模式下
+     * 都无条件执行；如果只给一侧加模式开关，计数会永久偏到负值。
+     * AnyReadInflight() 用它决定 TX poller 要不要自旋：纯小包流量不自旋，省 CPU。
+     * RX runner 自旋看的 AnyTxInflight() 仍用 inflight_wr_count_，不受影响。
+     * 有符号的原因同上。 */
+    std::atomic<int64_t> read_inflight_count_{0};
+    /* ---- 在途计数异常采样（纯诊断，不影响业务）----
+     * 在 TxSweepOnce 里触发，每秒由抢到 CAS 的线程采一次样，判断两类异常：
+     *  1) 整秒没有任何提交，计数却一直不降——有 WR 只加不减；
+     *  2) 连续几次采样都是负数——某条提交路径漏登记，或回收路径没跑。
+     * 之所以用 WARN：默认日志级别会过滤 DEBUG，这两类问题以前在现场看不到。
+     * 两个 *_warned_ 是防刷屏锁存：一次异常只报一次，计数恢复正常后自动复位。
+     * 注意第一条判据依赖全局的 posted_since_sample_，只在“整秒无人提交”的空闲
+     * 区间成立；持续发包时计数天然 >0，泄漏与合法在途无法区分，这条告警会静默。 */
+    static constexpr uint64_t kInflightSampleIntervalMs = 1000;
+    /* 正常的一瞬负值（CQE 早于 fetch_add 被回收）只存在几微秒，
+     * 跨不过 3 次 1 秒采样，所以连续为负即可判定异常。 */
+    static constexpr int32_t kInflightNegativeWarnSamples = 3;
+    std::atomic<uint64_t> inflight_sample_ms_{0};
+    /* posted_since_sample_：NotifyInflight 置位，采样时读取并清掉。
+     * 整个区间都没人提交时，真实 WR 的 CQE（15-20us）肯定已经回来，
+     * 所以这时计数不降就说明卡住了。 */
+    std::atomic<bool> posted_since_sample_{false};
+    std::atomic<int64_t> last_sample_wr_{0};
+    std::atomic<int64_t> last_sample_read_{0};
+    std::atomic<int32_t> negative_sample_streak_{0};
+    std::atomic<bool> stall_warned_{false};
+    std::atomic<bool> negative_warned_{false};
     /* Adaptive timer tri-state. FAST = us polling, MEDIUM = ms (active but
      * no CQEs), SLOW = 100ms (idle). Unified: FAST/SLOW only.
      * Separated: all three. Downgraded by sweeps, upgraded by MarkActive. */

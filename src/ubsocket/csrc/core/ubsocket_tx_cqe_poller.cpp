@@ -130,7 +130,7 @@ int TxCqePoller::Start()
 
     stopped_ = false;
     sleeping_.store(false, std::memory_order_relaxed);
-    inflight_wr_count_.store(0, std::memory_order_relaxed);
+    ResetInflightStateOnStart();
     /* Both flag=ON and flag=OFF start in FAST. Resetting active_local_ here
      * (instead of Stop) is race-free: the timer is not yet registered on the
      * runner epoll, so no sweep can be iterating it. Stale entries may exist
@@ -239,7 +239,7 @@ int TxCqePoller::StartSeparated()
 
     stopped_ = false;
     sleeping_.store(false, std::memory_order_relaxed);
-    inflight_wr_count_.store(0, std::memory_order_relaxed);
+    ResetInflightStateOnStart();
     timer_state_.store(TimerState::TIMER_FAST, std::memory_order_relaxed);
     if (!active_local_.empty()) {
         active_count_.fetch_sub(active_local_.size(), std::memory_order_relaxed);
@@ -483,7 +483,8 @@ void TxCqePoller::RunInThread() noexcept
          *
          * Bounded: SPIN_ROUNDS caps total spin (~32us at ~1us/round); SPIN_IDLE
          * exits early when no CQEs arrive for consecutive rounds. Only spins
-         * when AnyTxInflight() — zero CPU overhead when idle. */
+         * when AnyReadInflight() (RDMA READ WRs in flight) — pure SEND traffic
+         * never spins, so there is zero CPU overhead when idle. */
         if (GlobalSetting::UBS_TX_RX_SEPARATED && AnyReadInflight()) {
             const uint32_t spinMaxRounds = GlobalSetting::UBS_TX_POLLER_SEP_SPIN_ROUNDS;
             const uint32_t spinMaxIdle = GlobalSetting::UBS_TX_POLLER_SEP_SPIN_IDLE;
@@ -813,6 +814,7 @@ void TxCqePoller::NotifyInflight(uint32_t count) noexcept
         return;
     }
     inflight_wr_count_.fetch_add(count, std::memory_order_acq_rel);
+    posted_since_sample_.store(true, std::memory_order_relaxed);
     MaybeSwitchToFast();
 }
 
@@ -821,12 +823,16 @@ void TxCqePoller::NotifyReaped(uint32_t count) noexcept
     if (count == 0) {
         return;
     }
-    /* fetch_sub with clamping: underflow should never happen (more CQEs than
-     * posts implies a counting bug), but clamp at 0 to avoid a huge false
-     * positive on wrap-around. */
-    uint32_t prev = inflight_wr_count_.fetch_sub(count, std::memory_order_acq_rel);
-    if (prev < count) {
-        inflight_wr_count_.store(0, std::memory_order_release);
+    /* 直接减，不做“减成负数就清零”的保护。RX/TX 分线程时，收 CQE 的线程可能
+     * 先于提交线程的 NotifyInflight 执行，计数会短暂为负几微秒，随后那次
+     * fetch_add 正好补平。用 store(0) 清零是非原子的读-改-写，还会把别的线程
+     * 刚登记的额度一起抹掉，反而留下永久偏差：偏正会让 poller 一直空转
+     * （CPU 100%），偏负会丢掉唤醒。 */
+    const int64_t prev = inflight_wr_count_.fetch_sub(static_cast<int64_t>(count), std::memory_order_acq_rel);
+    if (prev < static_cast<int64_t>(count)) {
+        /* 属于正常竞态，随后那次 NotifyInflight 会补平。
+         * 如果计数长期回不到 >= 0，说明有提交路径漏登记，这条日志就是线索。 */
+        UBS_VLOG_DEBUG("tx inflight went negative: prev=%lld, reaped=%u\n", static_cast<long long>(prev), count);
     }
 }
 
@@ -843,15 +849,96 @@ void TxCqePoller::NotifyReadReaped(uint32_t count) noexcept
     if (count == 0) {
         return;
     }
-    uint32_t prev = read_inflight_count_.fetch_sub(count, std::memory_order_acq_rel);
-    if (prev < count) {
-        read_inflight_count_.store(0, std::memory_order_release);
+    /* 与 NotifyReaped 同一套规则：允许瞬时负值，不做清零。 */
+    const int64_t prev = read_inflight_count_.fetch_sub(static_cast<int64_t>(count), std::memory_order_acq_rel);
+    if (prev < static_cast<int64_t>(count)) {
+        UBS_VLOG_DEBUG("tx READ inflight went negative: prev=%lld, reaped=%u\n", static_cast<long long>(prev), count);
     }
 }
 
 bool TxCqePoller::AnyReadInflight() const noexcept
 {
     return read_inflight_count_.load(std::memory_order_acquire) > 0;
+}
+
+void TxCqePoller::ResetInflightStateOnStart() noexcept
+{
+    /* 两个计数一起清零：现在每种模式下 READ 都会登记，Stop/Start 之后若残留
+     * 一个正值，AnyReadInflight() 会一直为真，poller 会永远自旋下去。
+     * 正常生命周期里 Start 只跑一次，此刻还没建 socket，计数必为 0；
+     * 只有 Init→Uninit→Init 的二次启动才会清到非 0 值——那时上一轮可能仍有
+     * READ 在途，其终态 CQE 会把清零后的计数打成负值（功能上无害，<=0 视为
+     * 空闲，但可能让 stuck negative 告警误报），所以把旧值打出来便于定位。 */
+    const int64_t prevWr = inflight_wr_count_.load(std::memory_order_relaxed);
+    const int64_t prevRead = read_inflight_count_.load(std::memory_order_relaxed);
+    if (prevWr != 0 || prevRead != 0) {
+        UBS_VLOG_INFO("tx inflight reset on start, leftovers: wr=%lld, read=%lld\n",
+                      static_cast<long long>(prevWr), static_cast<long long>(prevRead));
+    }
+    inflight_wr_count_.store(0, std::memory_order_relaxed);
+    read_inflight_count_.store(0, std::memory_order_relaxed);
+    /* 采样器状态也一起复位：重启后从新的统计窗口开始算。 */
+    posted_since_sample_.store(false, std::memory_order_relaxed);
+    last_sample_wr_.store(0, std::memory_order_relaxed);
+    last_sample_read_.store(0, std::memory_order_relaxed);
+    negative_sample_streak_.store(0, std::memory_order_relaxed);
+    stall_warned_.store(false, std::memory_order_relaxed);
+    negative_warned_.store(false, std::memory_order_relaxed);
+    inflight_sample_ms_.store(0, std::memory_order_relaxed);
+}
+
+void TxCqePoller::MaybeSampleInflightCounters() noexcept
+{
+    const uint64_t nowMs = SocketConnHelper::GetTimeMs();
+    uint64_t lastMs = inflight_sample_ms_.load(std::memory_order_relaxed);
+    if (nowMs - lastMs < kInflightSampleIntervalMs) {
+        return;
+    }
+    /* TX poller 和 RX runner 都会调到这里，用 CAS 保证每个区间只有一个线程
+     * 真正采样，否则同一秒会被记两次，连续采样次数就不准了。 */
+    if (!inflight_sample_ms_.compare_exchange_strong(lastMs, nowMs, std::memory_order_relaxed)) {
+        return;
+    }
+    SampleInflightCounters();
+}
+
+void TxCqePoller::SampleInflightCounters() noexcept
+{
+    const int64_t wr = inflight_wr_count_.load(std::memory_order_acquire);
+    const int64_t rd = read_inflight_count_.load(std::memory_order_acquire);
+    const bool posted = posted_since_sample_.exchange(false, std::memory_order_acq_rel);
+    const int64_t prevWr = last_sample_wr_.exchange(wr, std::memory_order_relaxed);
+    const int64_t prevRd = last_sample_read_.exchange(rd, std::memory_order_relaxed);
+
+    /* 卡住的情况：整个区间没有任何提交，计数却一点没降。
+     * 真实 WR 的 CQE 15-20us 内就回来，一秒都不降只能是“只加不减”
+     * （登记了却没回收，或者回收路径根本没跑）。
+     * 告警只打一次，等计数重新流动后自动复位，避免刷屏。 */
+    if (!posted && ((wr > 0 && wr >= prevWr) || (rd > 0 && rd >= prevRd))) {
+        if (!stall_warned_.exchange(true, std::memory_order_relaxed)) {
+            UBS_VLOG_WARN("tx inflight not draining: wr=%lld, read=%lld, active=%zu, separated=%d\n",
+                          static_cast<long long>(wr), static_cast<long long>(rd), ActiveCount(),
+                          static_cast<int>(GlobalSetting::UBS_TX_RX_SEPARATED));
+        }
+    } else if (wr < prevWr || rd < prevRd) {
+        /* 只有计数确实在下降才复位锁存。稀疏流量下每次提交都会把 posted 置真，
+         * 若无条件复位，就会变成“有提交就复位、下一个空闲区间再报一次”，
+         * 最坏约每秒一条 WARN。 */
+        stall_warned_.store(false, std::memory_order_relaxed);
+    }
+
+    /* 连续多次采样都是负值：正常的一瞬负值只有微秒级，跨不过 3 次采样，
+     * 只能是某条提交路径漏登记（或者回收路径没跑）。 */
+    if (wr < 0 || rd < 0) {
+        const int32_t streak = negative_sample_streak_.fetch_add(1, std::memory_order_relaxed) + 1;
+        if (streak >= kInflightNegativeWarnSamples && !negative_warned_.exchange(true, std::memory_order_relaxed)) {
+            UBS_VLOG_WARN("tx inflight stuck negative: wr=%lld, read=%lld, active=%zu, samples=%d\n",
+                          static_cast<long long>(wr), static_cast<long long>(rd), ActiveCount(), streak);
+        }
+    } else {
+        negative_sample_streak_.store(0, std::memory_order_relaxed);
+        negative_warned_.store(false, std::memory_order_relaxed);
+    }
 }
 
 void TxCqePoller::MarkActive(Socket *sock) noexcept
@@ -1422,6 +1509,10 @@ bool TxCqePoller::TxSweepOnce(bool sweep_orphan, bool quick_poll) noexcept
     if (stopped_.load(std::memory_order_acquire)) {
         return false;
     }
+    /* 纯诊断：这里只多一次时钟比较；真正采样每秒最多一次，由抢到 CAS 的
+     * 线程执行。放在 try_lock 之前，这样即使池锁被别的线程抢走，计数异常
+     * 也不会被漏掉。 */
+    MaybeSampleInflightCounters();
     std::unique_lock<std::mutex> pool_lk(tx_pool_touch_mutex_, std::try_to_lock);
     if (!pool_lk.owns_lock()) {
         return false;
@@ -1609,11 +1700,12 @@ void TxCqePoller::MaybeSwitchToSlow() noexcept
         return;
     }
 
-    /* Separated mode tri-state: inflight_wr_count_==0 means all posted WRs
-     * have been reaped — no CQE pending. Downgrade to MEDIUM so the TX poller
-     * thread yields the core. Any new post calls NotifyInflight which both
-     * increments the counter and upgrades back to FAST. */
-    if (GlobalSetting::UBS_TX_RX_SEPARATED && inflight_wr_count_.load(std::memory_order_acquire) == 0 &&
+    /* 分线程模式的定时器三档：inflight_wr_count_ <= 0 表示提交出去的 WR 都收完
+     * 了，没有待收的 CQE，降到 MEDIUM 让 TX poller 线程把 CPU 让出来；下次有
+     * 提交时 NotifyInflight 会加计数并把定时器重新升到 FAST。
+     * 判据用 <= 0 而不是 == 0：计数是有符号的，CQE 抢在登记之前被回收时会
+     * 短暂为负。 */
+    if (GlobalSetting::UBS_TX_RX_SEPARATED && inflight_wr_count_.load(std::memory_order_acquire) <= 0 &&
         curState == TimerState::TIMER_FAST) {
         const uint32_t mediumMs = GlobalSetting::UBS_TX_POLLER_MEDIUM_MS;
         if (mediumMs == 0) {

@@ -123,6 +123,18 @@ int UmqTxHelper::PollUmqTxInternal(PollArgs &poll_args, ICallback &error_cb)
             HandleRnrNotify(poll_args.sock, buf[i], rnr_notify_fds);
             continue;
         }
+        // 关闭背压开关时，SEND 继续走下面的错误分支做 legacy 断链；但 bigdata READ
+        // 的通知 CQE 必须无条件跳过：READ 的 user_ctx 是 UbsBigQbufSlot*，不是
+        // umq_buf_t*，落到 HandleTxCqeError 会按 qbuf 解引用/释放（越界），且会让
+        // 同一个 READ WR 在通知 CQE 与终态 CQE 上各扣一次 inflight_wr_count_。
+        // 通知 CQE 不代表 WR 完成，两个计数都不动，由终态 CQE 统一扣减
+        // （HandleTxCompletion 已按 completion_span 处理 READ 计数）。
+        if (buf[i] != nullptr && buf[i]->status == UMQ_BUF_RNR_RETRY_CNT_EXC) {
+            auto *read_pro = reinterpret_cast<umq_buf_pro_t *>(buf[i]->qbuf_ext);
+            if (read_pro != nullptr && read_pro->opcode == UMQ_OPC_READ) {
+                continue;
+            }
+        }
         if (buf[i] == nullptr || buf[i]->status != 0 ||
             (first_qbuf = (umq_buf_t *)((umq_buf_pro_t *)(buf[i]->qbuf_ext))->user_ctx) == nullptr) {
             // set err_code to true to force a quick exit from current function.
