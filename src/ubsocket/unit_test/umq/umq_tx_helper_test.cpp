@@ -546,8 +546,10 @@ TEST_F(UmqTxHelperTest, PollUmqTx_NormalCqe_UpdatesTxQueueAvailAndNotifies)
     EXPECT_EQ(ret, 1);
     auto *tx_ops = sock->GetTxOps();
     ASSERT_NE(tx_ops, nullptr);
+    // IncTxAvail 饱和钳位：起点 UBS_TX_DEPTH 时回收 1 个 WR 不越界，保持 UBS_TX_DEPTH
+    // （旧 fetch_add 会 255+1 回绕成 0；饱和后恒定停在 UBS_TX_DEPTH，杜绝回绕）。
     EXPECT_EQ(tx_ops->tx_queue_avail_num_.load(std::memory_order_relaxed),
-              static_cast<uint32_t>(GlobalSetting::UBS_TX_DEPTH + 1));
+              static_cast<uint32_t>(GlobalSetting::UBS_TX_DEPTH));
     EXPECT_EQ(g_bufFreeCount, 1);
     EXPECT_EQ(err_code, ops_error_code::OK);
     GlobalMockObject::verify();

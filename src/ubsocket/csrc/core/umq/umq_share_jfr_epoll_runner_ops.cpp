@@ -701,7 +701,8 @@ void UmqShareJfrEpollRunnerOps::SiftSocketEventsWithUmqBuffers(umq_buf_t **buf, 
         // imm_data bit 20 set (UBS_IMM_BIG_CTRL_BIT). Only packets so marked are
         // dispatched to the bigdata engine; ordinary SMALL_DATA falls through.
         if (buf[i]->status == 0) {
-            if (proto::is_big_ctrl(buf_pro->imm_data)) {
+            if (proto::is_big_ctrl_comprehensive(buf_pro->imm_data, buf[i]->data_size, buf_pro->imm.user_data,
+                                                 buf[i]->buf_data)) {
                 auto *umq_sock_ptr = static_cast<UmqSocket *>(socket_ptr.Get());
                 if (socket_ptr->State() == SOCK_STAT_CLOSE || (umq_sock_ptr != nullptr && umq_sock_ptr->IsRetiring())) {
                     QBUF_LIST_NEXT(buf[i]) = nullptr;
