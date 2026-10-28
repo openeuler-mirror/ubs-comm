@@ -230,7 +230,15 @@ Result UmqAcceptorOps::CreateSocketResources(SocketPtr socketPtr)
                 break;
             }
             case UBHandshakeState::kDEGRADE: {
-                // 不调用 OverrideFdObj，当此连接上有请求时直接使用裸 socket API.
+                /* 降级决策已完成：方案A'/B 可能在应答前就建好本端 umq，已 bind 的必须在这里
+                 * 同步拆掉（unbind 依赖数据面条目里的 ops），清槽与摘表仍由 DoAccept 的
+                 * IsDegradable(ret) 失败块统一完成。kDEGRADE 要求至少一侧可降级失败，
+                 * 双端 bind 成功必进 kOK，故此刻不存在对端可用的数据面。
+                 * 不调用 OverrideFdObj，当此连接上有请求时直接使用裸 socket API. */
+                if (umq_sk->IsBindRemote() && umq_sk->UmqHandle() != UMQ_INVALID_HANDLE) {
+                    umq_sk->UnbindAndFlushRemoteUmq(socketPtr.Get(), UMQ_DESTROY_FLUSH_TIMEOUT_MS);
+                }
+                umq_sk->DestroyLocalUmq();
                 UBS_VLOG_DEBUG("ubsocket is degraded to TCP.\n");
                 return UBS_UB_ACCEPT | UBS_DEGRADABLE_MASK;
             }
