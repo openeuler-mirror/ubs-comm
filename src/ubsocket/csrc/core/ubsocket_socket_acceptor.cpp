@@ -388,7 +388,7 @@ Result Acceptor::DoAccept(int new_fd, const std::string &peerIp)
     ArraySet<Socket>::GetInstance().OverrideItem(new_fd, new_socket_obj.Get());
     ret = newSocket->Hs()->acceptor.acceptor_ops_->Negotiate(new_socket_obj);
     if (ret != UBS_OK) {
-        /* 方案A'/B 在应答前就建了 umq：协商失败当场还掉它的 id（issue #49） */
+        /* 方案A'/B 在应答前就建了 umq：协商失败当场还掉它的 id（issue #49）。*/
         newSocket->DiscardUnboundUmq();
         ArraySet<Socket>::GetInstance().OverrideItem(new_fd, nullptr);
         PROF_END(CORE_ACCEPT, false);

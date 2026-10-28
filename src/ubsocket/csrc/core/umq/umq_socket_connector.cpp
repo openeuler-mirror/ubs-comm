@@ -339,6 +339,17 @@ Result UmqConnectorOps::CreateSocketResources(const SocketPtr &sock)
             }
 
             case UBHandshakeState::kDEGRADE: {
+                /* 降级决策已完成，原 fd 的数据面槽仍归本 socket：先同步拆 umq（unbind 依赖
+                 * 条目里的 ops，ack 中断 / TX drain / RX flush 都要执行），再清槽，最后摘表。
+                 * kDEGRADE 要求 ackRet/peerRet 至少一侧可降级失败，而双端 bind 成功必进 kOK，
+                 * 故此刻至少一侧未 bind、不存在可用数据面，可以安全地同步拆链。
+                 * 降级返回 UBS_OK 会让上层整段清理被跳过，不在此清槽，fd 复用后新 socket
+                 * 会在 ReinitTxOps 撞见仍归旧 socket 的条目（fd reuse window）。 */
+                if (umq_socket->IsBindRemote() && umq_socket->UmqHandle() != UMQ_INVALID_HANDLE) {
+                    umq_socket->UnbindAndFlushRemoteUmq(sock.Get(), UMQ_DESTROY_FLUSH_TIMEOUT_MS);
+                }
+                umq_socket->DestroyLocalUmq();
+                umq_socket->ReleaseDataPlane();
                 ArraySet<Socket>::GetInstance().OverrideItem(raw_fd_, nullptr);
                 UBS_VLOG_DEBUG("ubsocket is degraded to TCP.\n");
                 return UBS_OK;
