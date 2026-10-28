@@ -626,14 +626,18 @@ void UmqShareJfrEpollRunnerOps::SiftSocketEventsWithUmqBuffers(umq_buf_t **buf, 
         if (enqueued < pending_cnt) {
             UBS_VLOG_DEBUG("async_epoll add qbuf for socket fd: %d failed.\n", last_socket_fd);
         }
-        /* Register the fd only when at least one buffer landed in its
-         * rxQueue — the per-buffer path first registered the socket at its
-         * successful AddQbuf, so a fully rejected run (e.g. rxQueue gone)
-         * must not wake brpc for data that never arrived. pending_first_sn
-         * keeps the run-head SN for the trace pairing; it only differs from
-         * the first accepted buffer when a mid-run ring-full recovery
-         * occurs, which affects diagnostics only. */
-        if (enqueued > 0 && !socket_fds.Test(last_socket_fd)) {
+        /* Register the fd when at least one buffer landed in its rxQueue — the
+         * per-buffer path first registered the socket at its successful AddQbuf,
+         * so a fully rejected run (e.g. rxQueue gone) must not wake brpc for
+         * data that never arrived. The latched case (meltdown / ring full) is
+         * the exception: every buffer was rejected, but the link is dead and
+         * brpc must be woken to observe the -EPIPE — gating on enqueued alone
+         * leaves the fd forever unreadable and the link a silent zombie.
+         * pending_first_sn keeps the run-head SN for the trace pairing; it only
+         * differs from the first accepted buffer when a mid-run ring-full
+         * recovery occurs, which affects diagnostics only. */
+        if ((enqueued > 0 || static_cast<UmqSocket *>(socket_ptr.Get())->HasRxQueueError()) &&
+            !socket_fds.Test(last_socket_fd)) {
             socket_fds.Set(last_socket_fd);
             socket_ptrs.emplace_back(socket_ptr);
             if (trace_enabled) {
@@ -680,6 +684,8 @@ void UmqShareJfrEpollRunnerOps::SiftSocketEventsWithUmqBuffers(umq_buf_t **buf, 
         if (UNLIKELY(socket_ptr.Get() == nullptr)) {
             UBS_VLOG_DEBUG("[Debug] async_epoll: socket fd: %d object is null, skipping event processing. \n",
                            socket_fd);
+            QBUF_LIST_NEXT(buf[i]) = nullptr;
+            UmqApi::umq_buf_free(buf[i]);
             continue;
         }
         // Probe packets are intercepted before trace/bigdata/AddQbuf — they carry

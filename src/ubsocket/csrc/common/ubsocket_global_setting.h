@@ -194,7 +194,6 @@ public:
      * 否则解析时告警并关闭该特性。 */
     static uint32_t UBS_BIG_CTRL_RESERVED_SLOTS;
     static uint32_t UBS_BIG_BUF_ALLOC_TIMEOUT_MS;
-    static uint32_t UBS_BIG_BUF_ALLOC_PENALTY_MS;
     static bool UBS_PROF_ENABLE;
     static std::string UBS_PROF_MODE; /* profiling mode: "fast" or "ext" */
     static uint16_t UBS_PROF_DUMP_INTERVAL_MIN;

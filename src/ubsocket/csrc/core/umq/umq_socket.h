@@ -445,6 +445,7 @@ public:
     int GetAndPopQbuf(umq_buf_t **buf, uint32_t max_buf_size);
     void FlushRxQueue();
     bool RxQueueEmpty();
+    bool HasRxQueueError();
     Result CheckDevAdd(const umq_eid_t &conn_eid);
 
     std::tuple<const umq_port_id_t *, std::size_t> GetUsedPorts() const;

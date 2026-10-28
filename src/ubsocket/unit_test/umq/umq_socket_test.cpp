@@ -1247,10 +1247,11 @@ TEST_F(UmqSocketTest, AddQbufBatch_EnqueuesAllInArrayOrder)
     GlobalMockObject::verify();
 }
 
-TEST_F(UmqSocketTest, AddQbufBatch_UnboundedRing_EnqueuesAll)
+TEST_F(UmqSocketTest, AddQbufBatch_RingFull_ReturnsEnqueuedCount)
 {
-    /* 无界化前: rx_depth=1 时环容量 2, 4 个入队仅前 2 个成功, 后 2 个被拒并内部 free;
-     * 无界化后容量上限移除, 整批全量入队、零释放、无锁存。 */
+    /* rx_depth=1 时环容量 2: 批量 4 个仅前 2 个成功, 返回实际入队数; 被拒的由
+     * Enqueue 内部释放(调用方不重复 free)。pending_error_ 粘滞 → GetAndPopQbuf
+     * 返回 UBS_ERROR(ENOBUFS)。 */
     const uint32_t savedRxDepth = GlobalSetting::UBS_RX_DEPTH;
     GlobalSetting::UBS_RX_DEPTH = 1;
     sock_.rxQueue.reset(new UmqBufferReceiveQueue());
@@ -1261,13 +1262,19 @@ TEST_F(UmqSocketTest, AddQbufBatch_UnboundedRing_EnqueuesAll)
         InitBatchBuf(ptrs[i], static_cast<uint32_t>(i));
     }
     MOCKER_CPP(::umq_buf_free).stubs().will(invoke(MockBufFreeCount));
-    EXPECT_EQ(sock_.AddQbufBatch(ptrs, 4), 4);
-    EXPECT_EQ(g_bufFreeCallCount, 0U);
+    EXPECT_EQ(sock_.AddQbufBatch(ptrs, 4), 2);
+    EXPECT_EQ(g_bufFreeCallCount, 2U);
 
-    /* 全量排空成功入队的 buffer */
+    /* pending_error_ 已置位: 出队早退返回 UBS_ERROR */
     umq_buf_t *out[4] = {nullptr};
-    EXPECT_EQ(sock_.GetAndPopQbuf(out, 4), 4);
-    for (int i = 0; i < 4; ++i) {
+    EXPECT_EQ(sock_.GetAndPopQbuf(out, 4), UBS_ERROR);
+
+    /* 白盒清错后排空环内残留 (FIFO): 必须在用例体内完成——bufs 数组先于 fixture
+     * 成员 sock_.rxQueue 析构, umq_buf_free 守卫会解引用 qbuf, 残留悬空指针即
+     * segfault。 */
+    sock_.rxQueue->pending_error_ = UmqBufferReceiveQueue::OpResult::OK;
+    EXPECT_EQ(sock_.GetAndPopQbuf(out, 4), 2);
+    for (int i = 0; i < 2; ++i) {
         EXPECT_EQ(out[i], ptrs[i]);
     }
     GlobalSetting::UBS_RX_DEPTH = savedRxDepth;

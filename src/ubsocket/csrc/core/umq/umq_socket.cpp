@@ -888,7 +888,7 @@ int UmqSocket::AddQbufBatch(umq_buf_t **bufs, int count)
      * there), extended to a run of same-socket buffers: one lock acquisition
      * covers the whole array. Buffers must be enqueued in array order — the
      * O3 SN state machine (m_expect_sn) consumes them strictly in arrival
-     * order. Enqueue frees a buffer it rejects (O3 heap full / meltdown /
+     * order. Enqueue frees a buffer it rejects (queue full / meltdown /
      * stale SN), so on failure this function must NOT free again. Returns
      * the number of accepted buffers so the caller can gate socket
      * notification on "at least one landed". Keep the log outside the lock
@@ -1409,7 +1409,10 @@ void UmqSocket::SetAddedEpollFd(EventPoll *fd, const epoll_data_t &data)
      * read and the peer times out, although both handshakes were perfect. */
     std::atomic_thread_fence(std::memory_order_seq_cst);
 
-    const bool pending = rxQueue && !rxQueue->Empty();
+    /* Latched queue (meltdown / ring full) must wake brpc too: otherwise the
+     * fd never becomes readable, brpc never polls, never sees the -EPIPE, and
+     * the link becomes a silent zombie (no data in, no error out). */
+    const bool pending = rxQueue && (!rxQueue->Empty() || rxQueue->HasError());
     if (fd != nullptr) {
         UBS_LINK_TRACE(raw_socket_, "EPOLL_ADD", "rx_pending=%d", pending ? 1 : 0);
     }
@@ -1422,6 +1425,11 @@ void UmqSocket::SetAddedEpollFd(EventPoll *fd, const epoll_data_t &data)
 bool UmqSocket::RxQueueEmpty()
 {
     return !rxQueue || rxQueue->Empty();
+}
+
+bool UmqSocket::HasRxQueueError()
+{
+    return rxQueue != nullptr && rxQueue->HasError();
 }
 
 } // namespace umq
