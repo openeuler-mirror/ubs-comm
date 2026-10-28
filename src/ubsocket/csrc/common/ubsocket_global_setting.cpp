@@ -60,8 +60,7 @@ bool GlobalSetting::UBS_READ_GEN_CHECK_ENABLED = false;       /* design §6: gra
 uint32_t GlobalSetting::UBS_BIG_PIN_TIMEOUT_MARGIN_MS = 1000; /* design §6: brpc times out first */
 uint32_t GlobalSetting::UBS_GRACE_MS = 100;                   /* design §4.3: two-stage release grace */
 uint32_t GlobalSetting::UBS_BIG_CTRL_RESERVED_SLOTS = 4;      /* SQ slots reserved for ctrl frames; 0 = off (default 4) */
-uint32_t GlobalSetting::UBS_BIG_BUF_ALLOC_TIMEOUT_MS = 30;
-uint32_t GlobalSetting::UBS_BIG_BUF_ALLOC_PENALTY_MS = 1000;
+uint32_t GlobalSetting::UBS_BIG_BUF_ALLOC_TIMEOUT_MS = 1;    /* dest alloc 超时(ms); 0 = 无限阻塞等池 */
 UBHandshakeMode GlobalSetting::UBS_HAND_SHAKE_MODE = UBHandshakeMode::UB_SOCK_OPT;
 uint32_t GlobalSetting::UBS_THREAD_POOL_SIZE = 1;
 u_external_poller_ops_t *GlobalSetting::UBS_POLLER_OPS = nullptr;
@@ -153,7 +152,6 @@ uint32_t GlobalSetting::UBS_EPOLL_RESERVE_CAP_MAX = 45000;  /* epoll mapper rese
 #define ENV_GRACE_MS "UBS_GRACE_MS"
 #define ENV_BIG_CTRL_RESERVED_SLOTS "UBSOCKET_BIG_CTRL_RESERVED_SLOTS"
 #define ENV_BIG_BUF_ALLOC_TIMEOUT_MS "UBSOCKET_BIG_BUF_ALLOC_TIMEOUT_MS"
-#define ENV_BIG_BUF_ALLOC_PENALTY_MS "UBSOCKET_BIG_BUF_ALLOC_PENALTY_MS"
 #define ENV_POLL_BATCH_MAX "UBSOCKET_POLL_BATCH_MAX"
 #define ENV_MAX_EPOLL_WAIT_COUNT "UBSOCKET_MAX_EPOLL_WAIT_COUNT"
 #define ENV_TX_POLLER_MAX_IDLE_ROUNDS "UBSOCKET_TX_POLLER_MAX_IDLE_ROUNDS"
@@ -191,7 +189,6 @@ void GlobalSetting::AddRules() noexcept
         {ENV_GRACE_MS, false, 1, 10000},
         {ENV_BIG_CTRL_RESERVED_SLOTS, false, 0, 64},
         {ENV_BIG_BUF_ALLOC_TIMEOUT_MS, false, 0, 1000},
-        {ENV_BIG_BUF_ALLOC_PENALTY_MS, false, 0, 60000},
         {ENV_RX_BATCH_PRINT_THRESHOLD, false, 0, UINT32_MAX},
         {ENV_RNR_FATAL_TIMEOUT_MS, false, 0, 600000},
         {ENV_POLL_BATCH_MAX, false, 1, POLL_BATCH_MAX},
@@ -523,9 +520,6 @@ Result GlobalSetting::LoadEnv() noexcept
     if (GetEnvAndValidate(ENV_BIG_BUF_ALLOC_TIMEOUT_MS, envValue)) {
         UBS_BIG_BUF_ALLOC_TIMEOUT_MS = static_cast<uint32_t>(envValue);
     }
-    if (GetEnvAndValidate(ENV_BIG_BUF_ALLOC_PENALTY_MS, envValue)) {
-        UBS_BIG_BUF_ALLOC_PENALTY_MS = static_cast<uint32_t>(envValue);
-    }
     if (GetEnvAndValidate(ENV_POLL_BATCH_MAX, envValue)) {
         UBS_POLL_BATCH_MAX = static_cast<uint32_t>(envValue);
     }
@@ -557,8 +551,7 @@ Result GlobalSetting::LoadEnv() noexcept
         UBS_VLOG_DEBUG("[GlobalSetting] UBS_BIG_CTRL_RESERVED_SLOTS=%u (tx_depth=%u)\n", UBS_BIG_CTRL_RESERVED_SLOTS,
                       UBS_TX_DEPTH);
     }
-    UBS_VLOG_INFO("[GlobalSetting] UBS_BIG_BUF_ALLOC_TIMEOUT_MS=%u, UBS_BIG_BUF_ALLOC_PENALTY_MS=%u\n",
-                  UBS_BIG_BUF_ALLOC_TIMEOUT_MS, UBS_BIG_BUF_ALLOC_PENALTY_MS);
+    UBS_VLOG_INFO("[GlobalSetting] UBS_BIG_BUF_ALLOC_TIMEOUT_MS=%u\n", UBS_BIG_BUF_ALLOC_TIMEOUT_MS);
     return UBS_OK;
 }
 } // namespace ubs

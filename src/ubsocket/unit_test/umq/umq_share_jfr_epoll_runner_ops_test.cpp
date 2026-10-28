@@ -667,7 +667,7 @@ TEST_F(UmqShareJfrEpollRunnerOpsTest, SiftSocketEvents_FcUpdateForRegisteredSock
     GlobalMockObject::verify();
 }
 
-TEST_F(UmqShareJfrEpollRunnerOpsTest, SiftSocketEvents_DataForMissingSocket_SkipsBuffer)
+TEST_F(UmqShareJfrEpollRunnerOpsTest, SiftSocketEvents_DataForMissingSocket_FreesBuffer)
 {
     UmqShareJfrEpollRunnerOps ops;
     FlashDynamicBitSet socketFds(ArraySet<Socket>::GetInstance().Capacity());
@@ -676,11 +676,13 @@ TEST_F(UmqShareJfrEpollRunnerOpsTest, SiftSocketEvents_DataForMissingSocket_Skip
     buffer.alloc_state = 1; /* 生产语义:在途 qbuf 均为已分配,双释放守卫按此判存活 */
     auto *properties = reinterpret_cast<umq_buf_pro_t *>(buffer.qbuf_ext);
     properties->umq_ctx = TEST_EVENT_FD;
+    buffer.qbuf_next = &buffer;
     umq_buf_t *buffers[] = {&buffer};
-    MOCKER_CPP(::umq_buf_free).expects(exactly(0));
+    MOCKER_CPP(::umq_buf_free).expects(once());
 
     ops.SiftSocketEventsWithUmqBuffers(buffers, 1, socketFds, sockets, false);
 
+    EXPECT_EQ(buffer.qbuf_next, nullptr);
     EXPECT_TRUE(sockets.empty());
     GlobalMockObject::verify();
 }
@@ -853,6 +855,7 @@ TEST_F(UmqShareJfrEpollRunnerOpsTest, RxPollQuantum_RefillPostSucceeds_ReturnsTr
     UmqShareJfrEpollRunnerOps ops;
     umq_buf_t input{};
     input.data_size = 64;
+    input.alloc_state = 1; /* 生产语义:在途 qbuf 均为已分配,双释放守卫按此判存活 */
     auto *properties = reinterpret_cast<umq_buf_pro_t *>(input.qbuf_ext);
     properties->umq_ctx = TEST_EVENT_FD;
     umq_buf_t refill{};
@@ -861,7 +864,8 @@ TEST_F(UmqShareJfrEpollRunnerOpsTest, RxPollQuantum_RefillPostSucceeds_ReturnsTr
     MOCKER_CPP(::umq_poll).expects(once()).will(invoke(PollOneBuffer));
     MOCKER_CPP(::umq_buf_alloc).expects(once()).will(returnValue(&refill));
     MOCKER_CPP(::umq_post).expects(once()).will(returnValue(UMQ_SUCCESS));
-    MOCKER_CPP(::umq_buf_free).expects(exactly(0));
+    /* 数据包 socket 不存在: Sift 直接释放该 buffer; refill 成功 post 后不释放 */
+    MOCKER_CPP(::umq_buf_free).expects(once());
 
     EXPECT_TRUE(ops.RxPollQuantum(TEST_UMQ_HANDLE, &totalPolled));
     EXPECT_EQ(totalPolled, 1);
@@ -873,6 +877,7 @@ TEST_F(UmqShareJfrEpollRunnerOpsTest, RxPollQuantum_RefillPostFails_MapsErrnoAnd
     UmqShareJfrEpollRunnerOps ops;
     umq_buf_t input{};
     input.data_size = 64;
+    input.alloc_state = 1; /* 生产语义:在途 qbuf 均为已分配,双释放守卫按此判存活 */
     auto *properties = reinterpret_cast<umq_buf_pro_t *>(input.qbuf_ext);
     properties->umq_ctx = TEST_EVENT_FD;
     umq_buf_t refill{};
@@ -883,7 +888,8 @@ TEST_F(UmqShareJfrEpollRunnerOpsTest, RxPollQuantum_RefillPostFails_MapsErrnoAnd
     MOCKER_CPP(::umq_poll).expects(once()).will(invoke(PollOneBuffer));
     MOCKER_CPP(::umq_buf_alloc).expects(once()).will(returnValue(&refill));
     MOCKER_CPP(::umq_post).expects(once()).will(invoke(PostFailureWithBadBuffer));
-    MOCKER_CPP(::umq_buf_free).expects(once());
+    /* 数据包(socket 缺失) 1 次 + refill buffer(post 失败) 1 次 */
+    MOCKER_CPP(::umq_buf_free).expects(exactly(2));
     errno = EIO;
 
     EXPECT_TRUE(ops.RxPollQuantum(TEST_UMQ_HANDLE, &totalPolled));

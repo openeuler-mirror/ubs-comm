@@ -125,7 +125,6 @@ public:
         uint64_t offer_total{0};       /* total offers sealed (fallback denominator) */
         uint64_t pin_alive_max_ms{0};  /* big_pin_alive_max_ms */
         uint64_t buf_alloc_timeout{0};   /* umq_buf_alloc ETIMEDOUT count */
-        uint64_t buf_alloc_penalty_hit{0}; /* penalty skip count */
     };
     static GenCheckStats GetGenCheckStats();
 

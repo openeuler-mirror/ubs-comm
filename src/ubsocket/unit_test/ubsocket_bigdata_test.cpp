@@ -415,6 +415,15 @@ protected:
     {
         ArraySet<Socket>::GetInstance().OverrideItem(TEST_FD, umqSock_.Get());
         umqSock_->umq_handle_ = TEST_UMQ_HANDLE;
+        /* 装配数据面(tx_ops)。reserve-then-post 重构(a85aa05a)后, DoReadOffer/
+         * TrySenderPost/RetryPendingReads 在 GetTxOps()==nullptr 时直接拒绝 post,
+         * 不再走"无 tx_ops 也照常 post"的旧路径——未装配数据面的用例会因
+         * fake_.posts 为空在 fake_.posts[0] 处越界 SEGFAULT。预留关闭(
+         * UBS_BIG_CTRL_RESERVED_SLOTS=0, SetUp 默认)时 TryReserveTxAvail(n,0)
+         * 恒成功, post 行为与旧代码一致。 */
+        if (umqSock_->GetTxOps() == nullptr) {
+            ASSERT_EQ(SocketBase::GenerateSocketCommOps(RefConvert<UmqSocket, Socket>(umqSock_)), UBS_OK);
+        }
     }
 
     /* 接收侧: 在 PrepareSendSocket 之上装配 rxQueue——FinalizeIo 的
@@ -431,7 +440,7 @@ protected:
     static constexpr uint64_t TEST_REMOTE_ADDR_BASE = 0x100000; /* offer UbsSeg.addr 基址 */
     /* pending_reads 容量边界(生产常量 UBS_BIG_PENDING_READ_MAX 是 .cpp 内部
      * constexpr,测试不可见,此处按值镜像并注明来源) */
-    static constexpr size_t TEST_PENDING_READ_MAX = 2048;
+    static constexpr size_t TEST_PENDING_READ_MAX = 8192;
     /* deferred_ctrl 容量边界(生产常量 UBS_BIG_DEFERRED_CTRL_MAX 镜像) */
     static constexpr size_t TEST_DEFERRED_CTRL_MAX = 2048;
 
@@ -1529,13 +1538,25 @@ TEST_F(UbsBigdataTest, TrySenderPost_UnifiedPollOn_NotifyPaths)
  * 由 KeepWrite 续发。预留槽位不被数据 SEND 占用。 */
 TEST_F(UbsBigdataTest, TrySenderPost_CtrlReserve_BatchClampedToBudget)
 {
-    PrepareSendSocket();
-    MountSendMocks();
+    PrepareReceiveSocket();
+    MountReceiveMocks();
     ASSERT_EQ(SocketBase::GenerateSocketCommOps(RefConvert<UmqSocket, Socket>(umqSock_)), UBS_OK);
     GlobalSetting::UBS_BIG_CTRL_RESERVED_SLOTS = 2;
+    /* 小 tx_depth(=8): headroom=min(2*base=4, depth/2-1)=3 < avail(5) → 不接入,
+     * EffectiveReserved 回落 base(2), 构造"部分提交"(额度=5-2=3)。avail==预留(额度0)
+     * 的整批 EAGAIN 场景由 BudgetZero_WholeBatchEagainNoPost 覆盖。 */
+    GlobalSetting::UBS_TX_DEPTH = 8;
     DataTxOps *tx_ops = umqSock_->GetTxOps();
     ASSERT_NE(tx_ops, nullptr);
-    tx_ops->tx_queue_avail_num_.store(5, std::memory_order_relaxed); /* 额度 = 5 - 2 = 3 */
+    /* 预留由 HasReadInflight 门控: 先在额度 0 下种一个在途 READ(DoReadOffer 整链
+     * 被 TryReserveTxAvail 拒 → 入 pending_reads, 不调 umq_post), 使预留生效;
+     * 因不 post, 不扰动下方 posts/post_buf_count/LoadSeqNum/avail 断言。 */
+    tx_ops->tx_queue_avail_num_.store(2, std::memory_order_relaxed);
+    OfferIntoPending(9001, 0);
+    ASSERT_NE(umqSock_->GetBigdataState(), nullptr);
+    /* 恢复额度 = 5 - 预留 2 = 3 */
+    tx_ops->tx_queue_avail_num_.store(5, std::memory_order_relaxed);
+    fake_.post_ret = 0;
 
     uint8_t raw[2500];
     Block block(reinterpret_cast<char *>(raw), sizeof(raw));
@@ -1561,13 +1582,21 @@ TEST_F(UbsBigdataTest, TrySenderPost_CtrlReserve_BatchClampedToBudget)
  * 语义同整批被拒 EAGAIN,等 TX CQE 回补后由 KeepWrite 重试。 */
 TEST_F(UbsBigdataTest, TrySenderPost_CtrlReserve_BudgetZero_WholeBatchEagainNoPost)
 {
-    PrepareSendSocket();
-    MountSendMocks();
+    PrepareReceiveSocket();
+    MountReceiveMocks();
     ASSERT_EQ(SocketBase::GenerateSocketCommOps(RefConvert<UmqSocket, Socket>(umqSock_)), UBS_OK);
     GlobalSetting::UBS_BIG_CTRL_RESERVED_SLOTS = 2;
     DataTxOps *tx_ops = umqSock_->GetTxOps();
     ASSERT_NE(tx_ops, nullptr);
-    tx_ops->tx_queue_avail_num_.store(2, std::memory_order_relaxed); /* avail == 预留 → 额度 0 */
+    /* 预留由 HasReadInflight 门控: 先在额度 0 下种一个在途 READ(DoReadOffer 整链
+     * 被 TryReserveTxAvail 拒 → 入 pending_reads, 不调 umq_post), 使预留生效;
+     * 因不 post, 不扰动下方 posts/LoadSeqNum/avail 断言。 */
+    tx_ops->tx_queue_avail_num_.store(2, std::memory_order_relaxed);
+    OfferIntoPending(9002, 0);
+    ASSERT_NE(umqSock_->GetBigdataState(), nullptr);
+    /* avail == 预留 2 → 数据额度 0, 整批不 post */
+    tx_ops->tx_queue_avail_num_.store(2, std::memory_order_relaxed);
+    fake_.post_ret = 0;
 
     uint8_t raw[100];
     Block block(reinterpret_cast<char *>(raw), sizeof(raw));
@@ -1797,20 +1826,23 @@ TEST_F(UbsBigdataTest, HandleRxControl_OfferImportFail_AbortSent)
     EXPECT_EQ(fake_.free_count, 0u);
 }
 
-TEST_F(UbsBigdataTest, HandleRxControl_OfferReadBufAllocFail_CleanupNoPost)
+TEST_F(UbsBigdataTest, HandleRxControl_OfferReadBufAllocFail_DeferredToPending)
 {
     PrepareReceiveSocket();
     MountReceiveMocks();
-    fake_.alloc_fail_after = 0; /* READ dest 第一个 alloc 即失败; ABORT 的 ctrl alloc 也失败 */
+    fake_.alloc_fail_after = 0; /* READ dest 第一个 alloc 即失败 */
     TestBuf tbuf;
     BuildReadOffer(tbuf, 1, 9, 0, 72, 4065);
 
     EXPECT_TRUE(UbsBigdata::HandleRxControl(RefConvert<UmqSocket, Socket>(umqSock_), &tbuf.qbuf));
 
-    /* alloc 失败 → 清理已分配槽位 + 释放 offer, ABORT 因 alloc 失败发不出 */
+    /* alloc 失败 → 不再发 ABORT(避免 SN 空洞), ctx 以 PENDING_ALLOC 形态入
+     * pending_reads(offer 保留供 RetryPendingReads 补分配重试): 不 post、不释放、
+     * 不断连 */
     EXPECT_EQ(fake_.posts.size(), 0u);
-    EXPECT_EQ(fake_.free_count, 1u); /* offer RX buf */
+    EXPECT_EQ(fake_.free_count, 0u); /* offer RX buf 保留在 ctx, 未释放 */
     EXPECT_NE(umqSock_->State(), SOCK_STAT_CLOSE);
+    EXPECT_TRUE(UbsBigdata::NeedsPollerAttention(RefConvert<UmqSocket, Socket>(umqSock_))); /* 已入 pending_reads */
 }
 
 /* 免 import(1f247462)后 umq_mempool_info_get_remote_fields 不被调用,
@@ -1947,9 +1979,10 @@ TEST_F(UbsBigdataTest, HandleRxControl_OfferPostEagain_PendingFull_DroppedAndClo
     EXPECT_TRUE(UbsBigdata::HandleRxControl(RefConvert<UmqSocket, Socket>(umqSock_), &offerTbuf_.qbuf));
 
     EXPECT_EQ(umqSock_->State(), SOCK_STAT_CLOSE);
-    ASSERT_EQ(fake_.posts.size(), TEST_PENDING_READ_MAX + 2u); /* 2048 次 READ 尝试 + 1 次 ABORT */
-    EXPECT_NE(FindBufWithType(fake_.posts[TEST_PENDING_READ_MAX + 1], UBS_READ_ABORT), nullptr);
-    EXPECT_EQ(fake_.free_count, 2u); /* 第 2049 个 dest + 第 2049 个 offer */
+    /* 压力入队不 post: 仅第 1 个 offer 与丢弃 offer 真正 post → 1 READ + 丢弃 READ + ABORT */
+    ASSERT_EQ(fake_.posts.size(), 3u);
+    EXPECT_NE(FindBufWithType(fake_.posts[2], UBS_READ_ABORT), nullptr);
+    EXPECT_EQ(fake_.free_count, 2u); /* 丢弃 offer 的 dest + offer RX buf */
 }
 
 /* 控制帧槽位预留(UBSOCKET_BIG_CTRL_RESERVED_SLOTS): 额度不足整链时 READ
@@ -2407,13 +2440,14 @@ TEST_F(UbsBigdataTest, HandleTxCompletion_SendCqe_PendingReads_OtherError_OnlyCu
     MountReceiveMocks();
     fake_.post_ret = -UMQ_ERR_EAGAIN;
     fake_.post_bad_index = 0;
-    TestBuf tbuf;
-    /* 2 个事务因 EAGAIN 挂起 */
+    /* 2 个事务: 第 1 个因 EAGAIN 挂起(post 被拒入队, 有 dest); 第 2 个队列非空 →
+     * 压力快速入队 PENDING_ALLOC(无 dest, 不 post)。offer 载体用 fixture 成员
+     * (ctx 持有 offer_rx_buf 直到 TearDown, 局部 TestBuf 会悬垂)。 */
     for (uint64_t seq = 160; seq <= 161; ++seq) {
-        BuildReadOffer(tbuf, 1, seq, 0, 72, 4065);
-        EXPECT_TRUE(UbsBigdata::HandleRxControl(RefConvert<UmqSocket, Socket>(umqSock_), &tbuf.qbuf));
+        BuildReadOffer(offerTbuf_, 1, seq, 0, 72, 4065);
+        EXPECT_TRUE(UbsBigdata::HandleRxControl(RefConvert<UmqSocket, Socket>(umqSock_), &offerTbuf_.qbuf));
     }
-    ASSERT_EQ(fake_.posts.size(), 2u);
+    ASSERT_EQ(fake_.posts.size(), 1u); /* 仅第 1 个真正 post; 第 2 个压力入队不 post */
 
     /* SEND CQE → 重投遇非可重试错误(-EPIPE, bad==head) → 仅当前 ctx 标 failed;
      * 其余 pending 保留, 待 SQ 恢复后重投 */
@@ -2428,27 +2462,27 @@ TEST_F(UbsBigdataTest, HandleTxCompletion_SendCqe_PendingReads_OtherError_OnlyCu
     send.qbuf.data_size = 100;
     EXPECT_FALSE(
         UbsBigdata::HandleTxCompletion(umqSock_.Get(), &send.qbuf, &span, &deferred_fd));
-    ASSERT_EQ(fake_.posts.size(), 3u); /* 初投2 + 重投尝试1 */
+    ASSERT_EQ(fake_.posts.size(), 2u); /* 初投1 + 重投尝试1(第 1 个 ctx, EPIPE) */
     EXPECT_EQ(fake_.free_count, 0u);
-    EXPECT_NE(umqSock_->State(), SOCK_STAT_CLOSE); /* 第一个仍在等终端 CQE */
-    EXPECT_TRUE(UbsBigdata::NeedsPollerAttention(RefConvert<UmqSocket, Socket>(umqSock_))); /* 第二个仍在队列 */
+    EXPECT_NE(umqSock_->State(), SOCK_STAT_CLOSE); /* 第 1 个仍在等终端 CQE */
+    EXPECT_TRUE(UbsBigdata::NeedsPollerAttention(RefConvert<UmqSocket, Socket>(umqSock_))); /* 第 2 个仍在队列 */
 
-    /* 第二个 ctx 在 socket 关闭前仍可重投成功 */
+    /* 第 2 个 ctx(PENDING_ALLOC)在 socket 关闭前仍可重投成功: 补分配 dest + post */
     fake_.post_ret = 0;
     UbsBigdata::RetryPendingReadsForSocket(RefConvert<UmqSocket, Socket>(umqSock_));
-    ASSERT_EQ(fake_.posts.size(), 4u);
+    ASSERT_EQ(fake_.posts.size(), 3u);
     EXPECT_FALSE(UbsBigdata::NeedsPollerAttention(RefConvert<UmqSocket, Socket>(umqSock_)));
 
     std::vector<umq_buf_t *> dests = FindReadDestBufs(fake_);
     ASSERT_EQ(dests.size(), 2u);
     EXPECT_TRUE(SimulateReadCqe(dests[0], 0, &span, &deferred_fd));
     EXPECT_EQ(umqSock_->State(), SOCK_STAT_CLOSE);
-    ASSERT_EQ(fake_.posts.size(), 5u);
-    EXPECT_NE(FindBufWithType(fake_.posts[4], UBS_READ_ABORT), nullptr);
+    ASSERT_EQ(fake_.posts.size(), 4u);
+    EXPECT_NE(FindBufWithType(fake_.posts[3], UBS_READ_ABORT), nullptr);
     EXPECT_EQ(fake_.free_count, 2u);
     EXPECT_TRUE(SimulateReadCqe(dests[1], 0, &span, &deferred_fd));
-    ASSERT_EQ(fake_.posts.size(), 6u);
-    EXPECT_NE(FindBufWithType(fake_.posts[5], UBS_READ_DONE), nullptr);
+    ASSERT_EQ(fake_.posts.size(), 5u);
+    EXPECT_NE(FindBufWithType(fake_.posts[4], UBS_READ_DONE), nullptr);
     EXPECT_EQ(fake_.free_count, 3u); /* dest(160) + offer(160) + offer(161) */
 }
 
@@ -2897,19 +2931,20 @@ TEST_F(UbsBigdataTest, RetryPendingReadsForSocket_PendingNonEmpty_OtherError_Onl
     MountReceiveMocks();
     fake_.post_ret = -UMQ_ERR_EAGAIN;
     fake_.post_bad_index = 0;
-    OfferIntoPending(185, 0);
-    OfferIntoPending(186, 0);
-    ASSERT_EQ(fake_.posts.size(), 2u);
+    OfferIntoPending(185, 0); /* 空队列 → post 被拒入队(有 dest) */
+    OfferIntoPending(186, 0); /* 队列非空 → 压力快速入队 PENDING_ALLOC(无 dest, 不 post) */
+    ASSERT_EQ(fake_.posts.size(), 1u); /* 仅 185 真正 post; 186 压力入队不 post */
 
     fake_.post_ret = -EPIPE;
     UbsBigdata::RetryPendingReadsForSocket(RefConvert<UmqSocket, Socket>(umqSock_));
-    ASSERT_EQ(fake_.posts.size(), 3u); /* 2 初投 + 1 重投尝试 */
-    EXPECT_EQ(fake_.free_count, 0u);   /* 第一个仍在等终端 CQE */
-    EXPECT_TRUE(UbsBigdata::NeedsPollerAttention(RefConvert<UmqSocket, Socket>(umqSock_))); /* 第二个仍在队列 */
+    ASSERT_EQ(fake_.posts.size(), 2u); /* 初投1 + 重投尝试1(185, EPIPE) */
+    EXPECT_EQ(fake_.free_count, 0u);   /* 185 仍在等终端 CQE */
+    EXPECT_TRUE(UbsBigdata::NeedsPollerAttention(RefConvert<UmqSocket, Socket>(umqSock_))); /* 186 仍在队列 */
 
+    /* 186(PENDING_ALLOC)重投: 补分配 dest + post 成功 */
     fake_.post_ret = 0;
     UbsBigdata::RetryPendingReadsForSocket(RefConvert<UmqSocket, Socket>(umqSock_));
-    ASSERT_EQ(fake_.posts.size(), 4u);
+    ASSERT_EQ(fake_.posts.size(), 3u);
     EXPECT_FALSE(UbsBigdata::NeedsPollerAttention(RefConvert<UmqSocket, Socket>(umqSock_)));
 
     std::vector<umq_buf_t *> dests = FindReadDestBufs(fake_);
@@ -2918,12 +2953,12 @@ TEST_F(UbsBigdataTest, RetryPendingReadsForSocket_PendingNonEmpty_OtherError_Onl
     int deferred_fd = -1;
     EXPECT_TRUE(SimulateReadCqe(dests[0], 0, &span, &deferred_fd));
     EXPECT_EQ(umqSock_->State(), SOCK_STAT_CLOSE);
-    ASSERT_EQ(fake_.posts.size(), 5u);
-    EXPECT_NE(FindBufWithType(fake_.posts[4], UBS_READ_ABORT), nullptr);
+    ASSERT_EQ(fake_.posts.size(), 4u);
+    EXPECT_NE(FindBufWithType(fake_.posts[3], UBS_READ_ABORT), nullptr);
     EXPECT_EQ(fake_.free_count, 2u);
     EXPECT_TRUE(SimulateReadCqe(dests[1], 0, &span, &deferred_fd));
-    ASSERT_EQ(fake_.posts.size(), 6u);
-    EXPECT_NE(FindBufWithType(fake_.posts[5], UBS_READ_DONE), nullptr);
+    ASSERT_EQ(fake_.posts.size(), 5u);
+    EXPECT_NE(FindBufWithType(fake_.posts[4], UBS_READ_DONE), nullptr);
     EXPECT_EQ(fake_.free_count, 3u); /* dest(185) + offer(185) + offer(186) */
 }
 
@@ -3044,16 +3079,19 @@ TEST_F(UbsBigdataTest, HandleFlowControlUpdate_DeferredQueueFull_DropsOldest)
     for (uint64_t i = 0; i < nfill; ++i) {
         OfferImportFailIntoDeferred(seq0 + i);
     }
-    ASSERT_EQ(fake_.posts.size(), nfill);
+    /* drain-at-entry(e16fb3b9): 首笔 drain 空(仅本笔 ABORT 1 post)，其后每笔 drain
+     * 重投 1(吃 EAGAIN 放回) + 本笔 ABORT 1 → 1 + 2*(nfill-1) = 2*nfill-1(旧行为 nfill) */
+    ASSERT_EQ(fake_.posts.size(), 2 * nfill - 1);
     EXPECT_EQ(fake_.free_count, nfill + 1u); /* nfill offer + 1 个被丢的最旧 ctrl */
 
     fake_.post_ret = 0;
     UbsBigdata::HandleFlowControlUpdate(RefConvert<UmqSocket, Socket>(umqSock_));
-    EXPECT_EQ(fake_.posts.size(), nfill + TEST_DEFERRED_CTRL_MAX); /* nfill 尝试 + 2048 重投 */
+    /* HandleFlowControlUpdate 再全量重投 deferred 的 2048 → (2*nfill-1) + 2048 */
+    EXPECT_EQ(fake_.posts.size(), 2 * nfill - 1 + TEST_DEFERRED_CTRL_MAX);
     EXPECT_EQ(fake_.free_count, nfill + 1u);
 
     UbsBigdata::HandleFlowControlUpdate(RefConvert<UmqSocket, Socket>(umqSock_));
-    EXPECT_EQ(fake_.posts.size(), nfill + TEST_DEFERRED_CTRL_MAX); /* 队空 */
+    EXPECT_EQ(fake_.posts.size(), 2 * nfill - 1 + TEST_DEFERRED_CTRL_MAX); /* 队空，无新 post */
 }
 
 /* ---------------- §5.5 NeedsPollerAttention ---------------- */
@@ -3180,19 +3218,19 @@ TEST_F(UbsBigdataTest, CleanupSocketState_FullState_ReleasesPinnedDeferredPendin
     PostPinOffer(block, 5000, 1);
     EXPECT_EQ(block.nshared.load(), 2);
     EXPECT_EQ(fake_.posts.size(), 1u);
-    /* 2) pending_reads: READ post EAGAIN(bad==head, 未提交)。
-     * 注意: 725a535b 起 deferred_ctrl 非空时 DoReadOffer 直接 EAGAIN 而不触碰
-     * umq_post(控制帧优先), 故本用例先构造 pending/active, 最后才入队 deferred。
+    /* 2) active_io: READ post 成功(ctx 在用例内经 SimulateReadCqe 收尾, 局部载体安全)。
+     * 必须先于 pending 构造: 压力短路(队列非空即跳过 alloc/post 直接入队尾)下,
+     * pending_reads 非空时再收 offer 不会产生 dest/post, active 态将无法构造。 */
+    fake_.post_ret = 0;
+    TestBuf tbuf;
+    BuildReadOffer(tbuf, 1, 222, 0, 72, 4065);
+    EXPECT_TRUE(UbsBigdata::HandleRxControl(RefConvert<UmqSocket, Socket>(umqSock_), &tbuf.qbuf));
+    /* 3) pending_reads: READ post EAGAIN(bad==head, 未提交)。
      * ctx 存活到 TearDown, 载体必须用 fixture 成员(局部 TestBuf 悬垂段错误) */
     fake_.post_ret = -UMQ_ERR_EAGAIN;
     fake_.post_bad_index = 0;
     BuildReadOffer(offerTbuf_, 1, 221, 0, 72, 4065);
     EXPECT_TRUE(UbsBigdata::HandleRxControl(RefConvert<UmqSocket, Socket>(umqSock_), &offerTbuf_.qbuf));
-    /* 3) active_io: READ post 成功(ctx 在用例内经 SimulateReadCqe 收尾, 局部载体安全) */
-    fake_.post_ret = 0;
-    TestBuf tbuf;
-    BuildReadOffer(tbuf, 1, 222, 0, 72, 4065);
-    EXPECT_TRUE(UbsBigdata::HandleRxControl(RefConvert<UmqSocket, Socket>(umqSock_), &tbuf.qbuf));
     /* 4) deferred_ctrl: import 失败 + ABORT EAGAIN(helper 自设旋钮) */
     OfferImportFailIntoDeferred(220);
     std::vector<umq_buf_t *> dests = FindReadDestBufs(fake_);
@@ -3203,14 +3241,14 @@ TEST_F(UbsBigdataTest, CleanupSocketState_FullState_ReleasesPinnedDeferredPendin
     UbsBigdata::CleanupSocketState(umqSock_.Get());
 
     EXPECT_EQ(block.nshared.load(), 1); /* pinned DecRef */
-    EXPECT_EQ(fake_.free_count, 4u);    /* 1 import-fail offer + 1 deferred ctrl + pending dest + pending offer */
+    EXPECT_EQ(fake_.free_count, 4u);    /* import-fail offer + pending dest + pending offer + deferred 的 ABORT buf */
     EXPECT_EQ(umqSock_->GetBigdataState(), nullptr);
 
     uint32_t span = 0;
     int deferred_fd = -1;
-    EXPECT_TRUE(SimulateReadCqe(dests[1], 0, &span, &deferred_fd)); /* active ctx destroying 静默收尾 */
+    EXPECT_TRUE(SimulateReadCqe(dests[0], 0, &span, &deferred_fd)); /* active ctx destroying 静默收尾 */
     EXPECT_EQ(span, 1u);
-    ASSERT_EQ(fake_.posts.size(), 4u); /* 无新 post */
+    ASSERT_EQ(fake_.posts.size(), 4u); /* 无新 post: destroying 路径不发 READ_DONE */
     EXPECT_EQ(fake_.free_count, 6u);   /* + active dest + active offer */
     EXPECT_NE(umqSock_->State(), SOCK_STAT_CLOSE);
 }
