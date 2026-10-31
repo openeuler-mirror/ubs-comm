@@ -519,7 +519,16 @@ void UmqSocket::UnbindAndFlushRemoteUmq(Socket *sock, uint32_t flush_timeout_ms)
      * 三处调用，统一在此持锁处理，覆盖全部可达路径。持锁时间仅为一次有界 drain
      * （TX poller 用 try_lock 跳过该轮），不饿死单线程 poller，故不影响发送时延。 */
     if (tx_ops != nullptr) {
-        std::unique_lock<std::mutex> lk(TxCqePoller::Instance().tx_pool_touch_mutex());
+        /* ~UmqSocket 可能在本线程已持有 tx_pool_touch_mutex_ 时内联执行
+         * （UnInitialize -> 本函数，例如 TX 收割 runner 的 TxSweepOnce/
+         * SweepOrphanPools、或 RetireStep 触发的内联析构）。此时若再次 lock
+         * 同一把非递归锁会在到达 DestroyLocalUmq 之前就自死锁。
+         * 已持锁则跳过加锁；未持锁则保持原行为（阻塞加锁）。 */
+        const bool pool_held = TxCqePoller::Instance().TxPoolLockHeldByThisThread();
+        std::unique_lock<std::mutex> lk(TxCqePoller::Instance().tx_pool_touch_mutex(), std::defer_lock);
+        if (!pool_held) {
+            lk.lock();
+        }
         if (UmqSetting::UMQ_TP_TYPE == POOL) {
             if (TxCqePoller::Instance().IsStarted()) {
                 /* 仅臂门控、不注册本 socket 的逻辑队列句柄：残余 CQE 由带门控的
@@ -558,6 +567,11 @@ void UmqSocket::UnbindAndFlushRemoteUmq(Socket *sock, uint32_t flush_timeout_ms)
                                  static_cast<unsigned long long>(umq_handle_));
                     break;
                 }
+                /* 已持锁(内联析构): 不能 unlock 切片，否则会提前释放外层
+                 * TxSweepOnce/RetireStep 的池锁；做一次有界 drain 后退出。 */
+                if (pool_held) {
+                    break;
+                }
                 lk.unlock();
                 PollerYield();
                 lk.lock();
@@ -582,27 +596,39 @@ void UmqSocket::DestroyLocalUmq()
             UnregisterFcTxEvent();
         }
         /* teardown 与 TX 收割间的第二处竞争窗口：teardown 线程的 umq_destroy 必须与 TX poller 的 CQ poll
-         * 串行（tx_pool_touch_mutex_）。本函数【总是】对每次 umq_destroy 单独加锁并立即释放，
-         * usleep 重试前释放锁——不再用 retiring_ 决定是否需要加锁。
-         * 依据：RetireSweep（ubsocket_tx_cqe_poller.cpp）在调用 ~UmqSocket 前已释放
-         * tx_pool_touch_mutex_，故 reaper 路径此处可无死锁地自行加锁；析构 / 握手重试路径
-         * （!retiring_）同样自行加锁。统一为 per-destroy 锁后，重试 usleep 永不在任何持锁区间
-         * 内，彻底消除 teardown 风暴下对单线程 TX poller 的最坏 ~1.5s 阻塞（原实现在 reaper 路径未单独加锁，
-         * 原 retiring_==true 时 need_lock=false，usleep 落在 RetireSweep 的整轮持锁中）。 */
+         * 串行（tx_pool_touch_mutex_）。一般由调用方自行加锁。
+         * 注意：~UmqSocket 也可能在本线程【已持有】tx_pool_touch_mutex_ 时内联执行
+         * （TX 收割 runner 的 TxSweepOnce/SweepOrphanPools、或 RetireSweep 的 RetireStep
+         * 内联析构）。此时若再次 lock 同一把非递归锁会自死锁，故用
+         * TxPoolLockHeldByThisThread() 判断：已持锁则直接 destroy，不再加锁。
+         * 该标志只在真正持锁的区间置位（TxSweepOnce / PollAllSockets / RetireStep），
+         * 与 TxReapingInProgress 区分开，避免 writev 收割路径（不持锁）被误判。 */
+        const bool pool_held = TxCqePoller::Instance().TxPoolLockHeldByThisThread();
         int ret = UMQ_FAIL;
         for (int i = 0; i < UMQ_DESTROY_MAX_RETRIES; ++i) {
-            {
+            if (pool_held) {
+                ret = UmqApi::umq_destroy(umq_handle_);
+            } else {
                 std::unique_lock<std::mutex> lk(TxCqePoller::Instance().tx_pool_touch_mutex());
                 ret = UmqApi::umq_destroy(umq_handle_);
             }
             if (ret == UMQ_SUCCESS) {
                 break;
             }
+            UBS_VLOG_ERR("umq_destroy() retry %d/%d failed, local umq: %llu, ret: %d\n", i + 1, UMQ_DESTROY_MAX_RETRIES,
+                         static_cast<unsigned long long>(umq_handle_), ret);
+            /* 已持锁路径（内联析构）不重试/不 usleep：否则外层任务持有的池锁会被占用
+             * 最长 ~1s，饿死 reaper 与其它 teardown 线程。失败则把独立 handle 交给
+             * reaper，在锁外用原「3 次 + 500ms」策略重试销毁。 */
+            if (pool_held) {
+                TxCqePoller::Instance().DeferUmqDestroy(umq_handle_);
+                break;
+            }
             if (i < UMQ_DESTROY_MAX_RETRIES - 1) {
                 usleep(UMQ_DESTROY_RETRY_INTERVAL_US);
             }
         }
-        if (ret != UMQ_SUCCESS) {
+        if (!pool_held && ret != UMQ_SUCCESS) {
             UBS_VLOG_ERR("umq_destroy() failed after %d attempts, fd: %d, local umq: %llu, ret: %d, "
                          "URMA resources will leak\n",
                          UMQ_DESTROY_MAX_RETRIES, raw_socket_, static_cast<unsigned long long>(umq_handle_), ret);
