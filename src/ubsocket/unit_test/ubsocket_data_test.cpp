@@ -16,6 +16,7 @@
 #include "common/ubsocket_lock.h"
 #include "core/ubsocket_bigdata.h"
 #include "core/ubsocket_core_types.h"
+#include "core/ubsocket_proto.h"
 #include "core/umq/umq_buffer_receive_queue.h"
 #include "core/umq/umq_socket.h"
 #include "iobuf/ubsocket_iobuf.h"
@@ -628,6 +629,139 @@ TEST(UbsocketDataTest, Poll_HeadroomWithAndWithoutGen_PreservesBlockAndPayload)
     ock::ubs::LibcApi::recv_ptr = oldRecv;
     ArraySet<Socket>::GetInstance().ReleaseAll();
     GlobalMockObject::verify();
+}
+
+class RxHandoffTest : public ::testing::Test {
+protected:
+    void SetUp() override
+    {
+        GlobalMockObject::verify();
+        LockRegistry::RegisterDefaultOps();
+        ASSERT_EQ(ArraySet<Socket>::GetInstance().Init(), 0);
+        oldRecv_ = ock::ubs::LibcApi::recv_ptr;
+        ock::ubs::LibcApi::recv_ptr = MockRecvEagain;
+        MOCKER_CPP(::umq_buf_free).stubs().will(invoke(MockBufFree));
+        socket_ = new UmqSocket(59);
+        holder_ = SocketPtr(socket_);
+        ArraySet<Socket>::GetInstance().OverrideItem(59, socket_);
+        budget_ = ock::ubs::MemoryBudget::Create(0, 0);
+        socket_->rxQueue.reset(new ock::ubs::umq::UmqBufferReceiveQueue(59, budget_));
+    }
+    void TearDown() override
+    {
+        // Queue storage is owned by the fixture and remains valid until after teardown.
+        socket_->rxQueue.reset();
+        ArraySet<Socket>::GetInstance().ReleaseAll();
+        holder_ = nullptr;
+        ock::ubs::LibcApi::recv_ptr = oldRecv_;
+        GlobalMockObject::verify();
+    }
+    void Add(unsigned index, bool charged)
+    {
+        auto &buf = bufs_[index];
+        buf.InitPayload("payload", 7, index);
+        buf.qbuf.buf_size = index == 0 ? 4224 : 65664;
+        if (charged) {
+            const auto guard = budget_->CheckRxAdmission(7);
+            ASSERT_EQ(guard, ock::ubs::MemoryAdmission::ACCEPTED);
+            ASSERT_TRUE(budget_->ChargeRx(buf.qbuf.buf_size));
+            ock::ubs::MarkRxCharged(&buf.qbuf);
+        }
+        ASSERT_EQ(socket_->AddQbuf(&buf.qbuf), 0);
+    }
+    decltype(ock::ubs::LibcApi::recv_ptr) oldRecv_{};
+    UmqSocket *socket_{};
+    SocketPtr holder_;
+    std::shared_ptr<ock::ubs::MemoryBudget> budget_;
+    PollTestBuf bufs_[2];
+};
+
+TEST_F(RxHandoffTest, PollReturnsQuotaBeforePhysicalFreeAndKeepsUnconsumedQuota)
+{
+    Add(0, true); // Small physical blocks can also be READ targets.
+    Add(1, true);
+    ubs_segment_t segment{};
+    ubs_data_list_t list{&segment, 1};
+    EXPECT_EQ(ubs_poll(59, &list), 1);
+    EXPECT_EQ(budget_->RxLiveBytes(), 65664u);
+    EXPECT_FALSE(ock::ubs::HasRxCharge(&bufs_[0].qbuf));
+    EXPECT_EQ(bufs_[0].qbuf.alloc_state, 1u);
+    list.nsegs = 1;
+    EXPECT_EQ(ubs_poll(59, &list), 1);
+    EXPECT_EQ(budget_->RxLiveBytes(), 0u);
+    ock::ubs::UmqApi::umq_buf_free(&bufs_[0].qbuf);
+    ock::ubs::UmqApi::umq_buf_free(&bufs_[1].qbuf);
+    EXPECT_EQ(budget_->RxLiveBytes(), 0u);
+}
+
+TEST_F(RxHandoffTest, PollBatchReturnsAllChargedQuotaWithoutFreeingPayload)
+{
+    Add(0, true);
+    Add(1, true);
+    ubs_segment_t segments[2]{};
+    ubs_data_list_t list{segments, 2};
+    ASSERT_EQ(ubs_poll(59, &list), 2);
+    EXPECT_EQ(list.nsegs, 2u);
+    EXPECT_EQ(budget_->RxLiveBytes(), 0u);
+    for (unsigned i = 0; i < 2; ++i) {
+        EXPECT_FALSE(ock::ubs::HasRxCharge(&bufs_[i].qbuf));
+        EXPECT_EQ(bufs_[i].qbuf.alloc_state, 1u);
+        EXPECT_EQ(segments[i].user_ctx, reinterpret_cast<uint64_t>(&bufs_[i].qbuf));
+        EXPECT_EQ(memcmp(segments[i].start_pos, "payload", 7), 0);
+        static_cast<Block *>(segments[i].block)->~Block();
+    }
+}
+
+TEST_F(RxHandoffTest, PollErrorDiscardsChargedBufferAndPreservesDeliveredPrefix)
+{
+    Add(0, true);
+    Add(1, true);
+    bufs_[1].qbuf.status = 1;
+    ubs_segment_t segments[2]{};
+    ubs_data_list_t list{segments, 2};
+    EXPECT_EQ(ubs_poll(59, &list), 1);
+    EXPECT_EQ(list.nsegs, 1u);
+    EXPECT_EQ(budget_->RxLiveBytes(), 0u);
+    EXPECT_FALSE(ock::ubs::HasRxCharge(&bufs_[1].qbuf));
+}
+
+TEST_F(RxHandoffTest, PollRejectsInvalidHeadroomWithoutLosingQuota)
+{
+    Add(0, true);
+    bufs_[0].qbuf.headroom_size = 0;
+    ubs_segment_t segment{};
+    ubs_data_list_t list{&segment, 1};
+    EXPECT_EQ(ubs_poll(59, &list), -1);
+    EXPECT_EQ(errno, EAGAIN);
+    EXPECT_EQ(budget_->RxLiveBytes(), 0u);
+}
+
+TEST_F(RxHandoffTest, OrdinaryLargeBufferDoesNotReleaseOtherReadCharge)
+{
+    Add(0, true);
+    Add(1, false);
+    bufs_[0].qbuf.data_size = 0; // Charged but empty: internal discard.
+    ubs_segment_t segment{};
+    ubs_data_list_t list{&segment, 1};
+    EXPECT_EQ(ubs_poll(59, &list), 1);
+    EXPECT_EQ(budget_->RxLiveBytes(), 0u);
+    EXPECT_EQ(segment.user_ctx, reinterpret_cast<uint64_t>(&bufs_[1].qbuf));
+}
+
+TEST_F(RxHandoffTest, ChargedPayloadResemblingReadDoneIsStillDelivered)
+{
+    Add(0, true);
+    UbsCtrlHdr control{};
+    control.type = UBS_READ_DONE;
+    control.total_len = sizeof(control);
+    memcpy(bufs_[0].qbuf.buf_data, &control, sizeof(control));
+    bufs_[0].qbuf.data_size = sizeof(control);
+    MOCKER_CPP(&UbsBigdata::HandleRxControl).expects(never());
+    ubs_segment_t segment{};
+    ubs_data_list_t list{&segment, 1};
+    EXPECT_EQ(ubs_poll(59, &list), 1);
+    EXPECT_EQ(segment.len, sizeof(control));
+    EXPECT_EQ(budget_->RxLiveBytes(), 0u);
 }
 
 } // namespace

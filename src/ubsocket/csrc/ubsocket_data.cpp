@@ -182,6 +182,16 @@ int ubs_poll(int fd, ubs_data_list_t *out)
     char probe;
     const bool peer_closed = (LibcApi::recv(fd, &probe, 1, MSG_PEEK | MSG_DONTWAIT) == 0);
 
+    // The queue's budget is immutable once bound. Retain it once per poll batch, lazily:
+    // an initially unbound queue may receive its first charged READ while this poll runs.
+    std::shared_ptr<MemoryBudget> receive_budget;
+    auto get_receive_budget = [&]() -> const std::shared_ptr<MemoryBudget> & {
+        if (receive_budget == nullptr) {
+            receive_budget = umq_sock->GetReceiveBudget();
+        }
+        return receive_budget;
+    };
+
     /* Drain up to `capacity` SN-ordered buffers into the caller-provided array.
      * The receive queue's EnqueueInOrder guarantees only continuously-ready
      * segments reach the head, so every dequeue is the next in-order segment
@@ -221,7 +231,7 @@ int ubs_poll(int fd, ubs_data_list_t *out)
         if (qbuf->status != 0) {
             UBS_VLOG_ERR("ubs_poll error buffer, fd: %d, status: %d\n", fd, qbuf->status);
             qbuf->qbuf_next = nullptr;
-            UmqApi::umq_buf_free(qbuf);
+            DiscardRxChain(get_receive_budget(), qbuf);
             if (filled > 0) {
                 break; /* return already-collected data first */
             }
@@ -231,7 +241,7 @@ int ubs_poll(int fd, ubs_data_list_t *out)
 
         if (qbuf->data_size == 0 || qbuf->buf_data == nullptr) {
             qbuf->qbuf_next = nullptr;
-            UmqApi::umq_buf_free(qbuf);
+            DiscardRxChain(get_receive_budget(), qbuf);
             continue;
         }
         if (GlobalSetting::UBS_MONITOR_ENABLE) {
@@ -245,7 +255,8 @@ int ubs_poll(int fd, ubs_data_list_t *out)
          * are dispatched to the bigdata engine; ordinary SMALL_DATA falls
          * through to the caller. */
         auto *rx_pro = reinterpret_cast<umq_buf_pro_t *>(qbuf->qbuf_ext);
-        const bool big_ctrl =
+        // A charged READ target is payload, even if its contents resemble a control header.
+        const bool big_ctrl = !HasRxCharge(qbuf) &&
             proto::is_big_ctrl_comprehensive(rx_pro->imm_data, qbuf->data_size, rx_pro->imm.user_data, qbuf->buf_data);
         UBS_DATAPATH_LOG("[datapath] RX classify, fd: %d, imm_data: 0x%llx, big_ctrl: %d, sn: %u, len: %u\n", fd,
                          static_cast<unsigned long long>(rx_pro->imm_data), static_cast<int>(big_ctrl),
@@ -267,8 +278,11 @@ int ubs_poll(int fd, ubs_data_list_t *out)
             UBS_VLOG_ERR("ubs_poll insufficient headroom for Block adoption, fd: %d, headroom: %u\n", fd,
                          static_cast<unsigned>(qbuf->headroom_size));
             qbuf->qbuf_next = nullptr;
-            UmqApi::umq_buf_free(qbuf);
+            DiscardRxChain(get_receive_budget(), qbuf);
             continue;
+        }
+        if (HasRxCharge(qbuf)) {
+            ReleaseRxCharge(get_receive_budget(), qbuf);
         }
         seg.block = block;
         seg.offset = 0;

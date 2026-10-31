@@ -65,6 +65,8 @@ int DataRxOps::PollRx(const SocketPtr &sock)
         }
     }
 
+    auto *umq_sock = static_cast<UmqSocket *>(sock.Get());
+    const auto budget = umq_sock->GetReceiveBudget();
     PROF_START(CORE_READ_HANDLE_BUF);
     uint32_t polled_size = 0;
     for (int i = 0; i < poll_num; ++i) {
@@ -76,7 +78,7 @@ int DataRxOps::PollRx(const SocketPtr &sock)
                 UBS_VLOG_WARN("probe buf next not null\n");
             }
             PROF_START(UMQ_BUF_FREE);
-            UmqApi::umq_buf_free(buf[i]);
+            DiscardRxChain(budget, buf[i]);
             PROF_END(UMQ_BUF_FREE, true);
             continue;
         }
@@ -107,7 +109,7 @@ int DataRxOps::PollRx(const SocketPtr &sock)
 
             QBUF_LIST_NEXT(buf[i]) = nullptr;
             PROF_START(UMQ_BUF_FREE);
-            UmqApi::umq_buf_free(buf[i]);
+            DiscardRxChain(budget, buf[i]);
             PROF_END(UMQ_BUF_FREE, true);
             continue;
         }
@@ -116,7 +118,11 @@ int DataRxOps::PollRx(const SocketPtr &sock)
                 mgr->UpdateTraceStats(Statistics::StatsMgr::RX_PACKET_COUNT, 1);
             }
         }
-        block_cache_.Insert((char *)(buf[i]->buf_data), buf[i]->data_size);
+        if (buf[i]->buf_data == nullptr || buf[i]->data_size == 0 || buf[i]->headroom_size < sizeof(Block)) {
+            DiscardRxChain(budget, buf[i]);
+            continue;
+        }
+        block_cache_.Insert(buf[i]->buf_data, buf[i]->data_size);
         polled_size += buf[i]->data_size;
         if (buf_pro != nullptr) {
             last_rx_seq_no_ = buf_pro->imm.user_data;

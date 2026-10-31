@@ -180,7 +180,7 @@ protected:
         UnsetAllEnvs();
         // Reset static members that LoadEnv/VerifySetting may change
         GlobalSetting::UBS_READ_GEN_CHECK_ENABLED = false;
-        GlobalSetting::UBS_BIG_PIN_TIMEOUT_MARGIN_MS = 1000;
+        GlobalSetting::UBS_BIG_PIN_TIMEOUT_MARGIN_MS = 60000;
         GlobalSetting::UBS_GRACE_MS = 100;
         GlobalSetting::UBS_NATIVE_TCP_MODE = false;
         GlobalSetting::UBS_ALLOWED_PROTOCOL = 0;
@@ -213,7 +213,7 @@ TEST_F(GlobalSettingTest, Defaults_ReadGenCheckEnabled)
 
 TEST_F(GlobalSettingTest, Defaults_BigPinTimeoutMarginMs)
 {
-    EXPECT_EQ(GlobalSetting::UBS_BIG_PIN_TIMEOUT_MARGIN_MS, 1000u);
+    EXPECT_EQ(GlobalSetting::UBS_BIG_PIN_TIMEOUT_MARGIN_MS, 60000u);
 }
 
 TEST_F(GlobalSettingTest, Defaults_GraceMs)
@@ -831,7 +831,7 @@ TEST_F(GlobalSettingTest, Env_BigPinTimeoutMarginMs)
     setenv("UBS_BIG_PIN_TIMEOUT_MARGIN_MS", "2500", 1);
     CallLoadEnv();
     EXPECT_EQ(GlobalSetting::UBS_BIG_PIN_TIMEOUT_MARGIN_MS, 2500u);
-    GlobalSetting::UBS_BIG_PIN_TIMEOUT_MARGIN_MS = 1000;
+    GlobalSetting::UBS_BIG_PIN_TIMEOUT_MARGIN_MS = 60000;
     unsetenv("UBS_BIG_PIN_TIMEOUT_MARGIN_MS");
 }
 
@@ -842,4 +842,72 @@ TEST_F(GlobalSettingTest, Env_GraceMs)
     EXPECT_EQ(GlobalSetting::UBS_GRACE_MS, 200u);
     GlobalSetting::UBS_GRACE_MS = 100;
     unsetenv("UBS_GRACE_MS");
+}
+
+// Memory limits use bytes; zero disables a direction, invalid input keeps the previous value.
+class MemoryLimitConfigTest : public ::testing::Test {
+protected:
+    uint64_t tx, rx;
+    std::string txEnv, rxEnv;
+    bool hadTx, hadRx;
+    void SetUp() override
+    {
+        tx = GlobalSetting::UBS_MAX_SEND_BUF_SIZE;
+        rx = GlobalSetting::UBS_MAX_RECV_BUF_SIZE;
+        const char *value = getenv("UBSOCKET_MAX_SEND_BUF_SIZE");
+        hadTx = value != nullptr;
+        txEnv = value != nullptr ? value : "";
+        value = getenv("UBSOCKET_MAX_RECV_BUF_SIZE");
+        hadRx = value != nullptr;
+        rxEnv = value != nullptr ? value : "";
+        unsetenv("UBSOCKET_MAX_SEND_BUF_SIZE");
+        unsetenv("UBSOCKET_MAX_RECV_BUF_SIZE");
+        GlobalSetting::AddRules();
+    }
+    void TearDown() override
+    {
+        if (hadTx) {
+            setenv("UBSOCKET_MAX_SEND_BUF_SIZE", txEnv.c_str(), 1);
+        } else {
+            unsetenv("UBSOCKET_MAX_SEND_BUF_SIZE");
+        }
+        if (hadRx) {
+            setenv("UBSOCKET_MAX_RECV_BUF_SIZE", rxEnv.c_str(), 1);
+        } else {
+            unsetenv("UBSOCKET_MAX_RECV_BUF_SIZE");
+        }
+        GlobalSetting::UBS_MAX_SEND_BUF_SIZE = tx;
+        GlobalSetting::UBS_MAX_RECV_BUF_SIZE = rx;
+    }
+};
+TEST_F(MemoryLimitConfigTest, LoadEnv_MemoryLimitsUnset_PreservesDefaults)
+{
+    ASSERT_EQ(GlobalSetting::LoadEnv(), UBS_OK);
+    EXPECT_EQ(GlobalSetting::UBS_MAX_SEND_BUF_SIZE, 16777216u);
+    EXPECT_EQ(GlobalSetting::UBS_MAX_RECV_BUF_SIZE, 16777216u);
+}
+TEST_F(MemoryLimitConfigTest, LoadEnv_ValidMemoryLimits_AcceptsZeroAndInt64Boundaries)
+{
+    for (uint64_t value : {uint64_t{0}, uint64_t{1}, uint64_t{16777216},
+                           uint64_t{INT64_MAX - 1}, uint64_t{INT64_MAX}}) {
+        const auto text = std::to_string(value);
+        setenv("UBSOCKET_MAX_SEND_BUF_SIZE", text.c_str(), 1);
+        setenv("UBSOCKET_MAX_RECV_BUF_SIZE", text.c_str(), 1);
+        ASSERT_EQ(GlobalSetting::LoadEnv(), UBS_OK);
+        EXPECT_EQ(GlobalSetting::UBS_MAX_SEND_BUF_SIZE, value);
+        EXPECT_EQ(GlobalSetting::UBS_MAX_RECV_BUF_SIZE, value);
+    }
+}
+TEST_F(MemoryLimitConfigTest, LoadEnv_InvalidMemoryLimits_PreservesPreviousValues)
+{
+    for (const char *name : {"UBSOCKET_MAX_SEND_BUF_SIZE", "UBSOCKET_MAX_RECV_BUF_SIZE"}) {
+        for (const char *value : {"", "-1", "+16", "16M", " 16", "1.5", "9223372036854775808",
+                                  "18446744073709551615", "18446744073709551616"}) {
+            setenv(name, value, 1);
+            EXPECT_EQ(GlobalSetting::LoadEnv(), UBS_OK) << name << "=" << value;
+            EXPECT_EQ(GlobalSetting::UBS_MAX_SEND_BUF_SIZE, tx);
+            EXPECT_EQ(GlobalSetting::UBS_MAX_RECV_BUF_SIZE, rx);
+        }
+        unsetenv(name);
+    }
 }

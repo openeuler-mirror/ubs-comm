@@ -103,6 +103,7 @@ static std::atomic<uint64_t> g_buf_alloc_timeout_count{0};
  * vector<Block*> with metadata for two-stage release and gen validation. */
 struct PinnedEntry {
     std::vector<Block *> blocks;
+    uint64_t quota_bytes{0};                /* sum of cap captured at each segment admission, no deduplication */
     uint64_t gen{0};                        /* gen written to headroom and ctrl_hdr; 0 = no validation */
     std::vector<void *> headrooms;          /* addresses to clear on timeout stage-1 (data - 8) */
     uint64_t deadline_ns{0};                /* stage-1 trigger: now >= deadline_ns → clear headroom */
@@ -117,7 +118,10 @@ struct PinnedEntry {
  */
 class UbsBigdataSocketState {
 public:
-    UbsBigdataSocketState()
+    explicit UbsBigdataSocketState(int socket_fd)
+        : fd(socket_fd),
+          budget(MemoryBudget::Create(GlobalSetting::UBS_MAX_SEND_BUF_SIZE,
+                                      GlobalSetting::UBS_MAX_RECV_BUF_SIZE))
     {
         mutex = LockRegistry::LOCK_OPS.create(LT_EXCLUSIVE);
     }
@@ -128,6 +132,8 @@ public:
             mutex = nullptr;
         }
     }
+    const int fd;
+    std::shared_ptr<MemoryBudget> budget;
     u_mutex_t *mutex{nullptr};
     std::atomic<bool> destroying{false}; /* set during cleanup so completion handlers skip state access */
     std::unordered_map<uint64_t, PinnedEntry> pinned; /* seq -> pinned source Blocks + gen metadata */
@@ -244,6 +250,8 @@ struct UbsBigIoCtx {
     /* design §4.4/§4.5: gen validation + receiver ctx deadline */
     uint64_t expect_gen{0};      /* gen from READ_OFFER ctrl; 0 = no validation */
     uint64_t deadline_ns{0};     /* receiver ctx deadline; 0 = no timeout */
+    std::shared_ptr<MemoryBudget> budget;
+    bool permanent_alloc_failure{false};
 };
 
 namespace {
@@ -412,6 +420,44 @@ void FreeQbufChain(umq_buf_t *head)
     }
 }
 
+// A COMBINE allocation may contain multiple qbufs. Cut only the inter-WR link,
+// preserving every block belonging to this WR for both free and quota return.
+void FreeReadSlot(detail::UbsBigQbufSlot &slot, const std::shared_ptr<MemoryBudget> &budget)
+{
+    if (slot.pending == nullptr) {
+        return;
+    }
+    if (slot.allocation_tail != nullptr) {
+        slot.allocation_tail->qbuf_next = nullptr;
+    }
+    DiscardRxChain(budget, slot.pending);
+    slot.pending = nullptr;
+    slot.allocation_tail = nullptr;
+}
+
+/* Notify only after quota accounting, outside state locks. Re-resolve with
+ * identity validation: an old generation must never wake a reused fd. */
+void ReleaseTxQuota(UbsBigdataSocketState *state, uint64_t bytes)
+{
+    if (state == nullptr || state->budget == nullptr || bytes == 0) {
+        return;
+    }
+    bool notify_writable = false;
+    if (!state->budget->UnchargeTx(bytes, notify_writable)) {
+        UBS_VLOG_ERR("TX quota release failed, fd: %d, bytes: %llu\n", state->fd,
+                     static_cast<unsigned long long>(bytes));
+        return;
+    }
+    if (!notify_writable) {
+        return;
+    }
+    SocketPtr sock = ArraySet<Socket>::GetInstance().GetItem(state->fd);
+    if (sock != nullptr && GetBigdataState(sock, false) == state &&
+        !state->destroying.load(std::memory_order_acquire)) {
+        static_cast<UmqSocket *>(sock.Get())->NotifyWritable();
+    }
+}
+
 /* Release pinned Blocks for one transaction seq (design §5.3, §6.3). Called on
  * READ_DONE/READ_ABORT receive and on send-failure rollback. Idempotent. */
 void ReleasePinned(UbsBigdataSocketState *state, uint64_t seq)
@@ -436,7 +482,8 @@ void ReleasePinned(UbsBigdataSocketState *state, uint64_t seq)
                              static_cast<unsigned long long>(seq));
             /* design §9 perf: stage-1 done implies deadline_ns != 0, already
              * counted; sweeper stage-2 will decrement via to_release path */
-            state->pinned.erase(it);
+            // Keep the entry for stage 2. Erasing it here loses both the
+            // retained source references and their quota permanently.
             return;
         }
         entry = std::move(it->second);
@@ -457,6 +504,7 @@ void ReleasePinned(UbsBigdataSocketState *state, uint64_t seq)
     }
     UBS_DATAPATH_LOG("[datapath] ReleasePinned unpin source Blocks, seq: %llu, blocks: %zu\n",
                      static_cast<unsigned long long>(seq), entry.blocks.size());
+    ReleaseTxQuota(state, entry.quota_bytes);
     for (Block *b : entry.blocks) {
         if (b != nullptr) {
             b->DecRef();
@@ -474,7 +522,7 @@ void SweepExpiredPinned(UbsBigdataSocketState *state)
         return;
     }
     const uint64_t now_ns = ubsocket_get_timeNs();
-    std::vector<std::pair<uint64_t, std::vector<Block *>>> to_release;
+    std::vector<std::pair<uint64_t, PinnedEntry>> to_release;
     {
         Locker lk(state->mutex);
         if (state->destroying.load(std::memory_order_acquire)) {
@@ -493,7 +541,7 @@ void SweepExpiredPinned(UbsBigdataSocketState *state)
                                !g_pin_alive_max_ms.compare_exchange_weak(prev, alive_ms,
                                    std::memory_order_relaxed, std::memory_order_relaxed)) {}
                     }
-                    to_release.emplace_back(it->first, std::move(entry.blocks));
+                    to_release.emplace_back(it->first, std::move(entry));
                     /* design §9 perf: entry had deadline (stage-1 done → deadline!=0) */
                     state->pinned_with_deadline.fetch_sub(1, std::memory_order_relaxed);
                     it = state->pinned.erase(it);
@@ -520,8 +568,9 @@ void SweepExpiredPinned(UbsBigdataSocketState *state)
     /* DecRef outside the lock to minimize critical section */
     for (auto &kv : to_release) {
         UBS_DATAPATH_LOG("[datapath] SweepExpiredPinned stage-2 release, seq: %llu, blocks: %zu\n",
-                         static_cast<unsigned long long>(kv.first), kv.second.size());
-        for (Block *b : kv.second) {
+                         static_cast<unsigned long long>(kv.first), kv.second.blocks.size());
+        ReleaseTxQuota(state, kv.second.quota_bytes);
+        for (Block *b : kv.second.blocks) {
             if (b != nullptr) {
                 b->DecRef();
             }
@@ -681,6 +730,7 @@ struct OfferBuilder {
     uint32_t ctrl_sn{0};
     uint64_t ctrl_hdr_seq{0};
     std::vector<Block *> pinned;
+    uint64_t quota_bytes{0};       /* captured cap sum for the currently built OFFER */
     std::vector<void *> headrooms; /* design §4.1: headroom addresses for gen cleanup */
     uint64_t gen{0};               /* design §4.1: batch gen; 0 = no validation */
     uint64_t deadline_ns{0};       /* design §4.1: pinned deadline; 0 = no timeout */
@@ -855,6 +905,7 @@ struct OfferBuilder {
             Locker lk(state->mutex);
             PinnedEntry &entry = state->pinned[ctrl_hdr_seq];
             entry.blocks = std::move(pinned);
+            entry.quota_bytes = quota_bytes;
             entry.gen = ctrl_hdr->read_gen; /* 0 if has_sliced_seg */
             entry.headrooms = std::move(headrooms);
             /* Pin reclaim: always set deadline so SweepExpiredPinned can release
@@ -869,6 +920,7 @@ struct OfferBuilder {
             PROF_END(UBS_NATIVE_PINNED_SEAL_ONLY, true);
         }
         pinned.clear();
+        quota_bytes = 0;
         headrooms.clear();
 
         umq_buf_t *out = ctrl;
@@ -879,8 +931,10 @@ struct OfferBuilder {
         return out;
     }
 
-    void Rollback()
+    void Rollback(UbsBigdataSocketState *state)
     {
+        ReleaseTxQuota(state, quota_bytes);
+        quota_bytes = 0;
         for (Block *b : pinned) {
             if (b != nullptr) {
                 b->DecRef();
@@ -908,17 +962,30 @@ struct OfferBuilder {
  * 或预留 gap。mempool_info 为变长（urma_get_seg_ctx 的 seg blob，bonding 设备含
  * has_user_info 扩展尾）；inline_data_len == 0。
  */
+struct UbsReadOfferView {
+    const uint8_t *base; /* qbuf->buf_data；pair 从 base + UBS_CTRL_HDR_SIZE 起 */
+    uint16_t nsegs;
+    uint32_t infos_bytes; /* mempool_info 总长 */
+    uint64_t payload_bytes;
+    bool valid_read_ranges; // Invalid ranges keep the allocation-failure ABORT/close path.
+};
+
 /* READ_OFFER 交错布局的公共遍历/边界校验：先确认完整 header，再逐项检查
  * [UbsSeg][mempool_info] 的剩余长度，累计 mempool_info 总长。check_idx 为真时
  * 额外校验 mempool_info_idx == i。返回 false 表示越界/不合法。
  * HandleRxControl 与 ParseReadOffer 共用本逻辑。 */
-bool WalkOfferPairs(const UbsCtrlHdr *ctrl, uint32_t data_size, bool check_idx, uint32_t *out_infos_bytes)
+bool WalkOfferPairs(const UbsCtrlHdr *ctrl, uint32_t data_size, bool check_idx, uint32_t *out_infos_bytes,
+                    UbsReadOfferView *view = nullptr)
 {
     if (ctrl == nullptr || data_size < UBS_CTRL_HDR_SIZE) {
         return false;
     }
     uint32_t off = UBS_CTRL_HDR_SIZE;
     uint32_t infos_bytes = 0;
+    if (view != nullptr) {
+        view->payload_bytes = 0;
+        view->valid_read_ranges = true;
+    }
     for (uint16_t i = 0; i < ctrl->nsegs; ++i) {
         if (off > data_size - UBS_SEG_SIZE) {
             return false;
@@ -937,18 +1004,22 @@ bool WalkOfferPairs(const UbsCtrlHdr *ctrl, uint32_t data_size, bool check_idx, 
         }
         off += info_len;
         infos_bytes += info_len;
+        if (view != nullptr) {
+            // Reuse the validated parse walk; allocation must not rescan the offer.
+            // uint16_t nsegs * uint32_t length cannot overflow uint64_t.
+            view->payload_bytes += seg->length;
+            const bool gen_check = ctrl->read_gen != 0;
+            if (seg->length == 0 || seg->length > UINT32_MAX - (gen_check ? 8U : 0U) ||
+                (gen_check && seg->addr < 8)) {
+                view->valid_read_ranges = false;
+            }
+        }
     }
     if (out_infos_bytes != nullptr) {
         *out_infos_bytes = infos_bytes;
     }
     return true;
 }
-
-struct UbsReadOfferView {
-    const uint8_t *base; /* qbuf->buf_data；pair 从 base + UBS_CTRL_HDR_SIZE 起 */
-    uint16_t nsegs;
-    uint32_t infos_bytes; /* mempool_info 总长 */
-};
 
 /* 交错布局游标：每次前进 [UbsSeg][mempool_info] 一对。 */
 struct UbsReadOfferCursor {
@@ -986,7 +1057,7 @@ bool ParseReadOffer(const UbsCtrlHdr *ctrl, const umq_buf_t *qbuf, UbsReadOfferV
     /* 交错布局：紧接 header 的是 nsegs 个 [UbsSeg][mempool_info] 对；与
      * HandleRxControl 共用 WalkOfferPairs（含 1:1 索引校验）遍历并累计 info 总长。 */
     uint32_t infos_bytes = 0;
-    if (!WalkOfferPairs(ctrl, qbuf->data_size, /*check_idx=*/true, &infos_bytes)) {
+    if (!WalkOfferPairs(ctrl, qbuf->data_size, /*check_idx=*/true, &infos_bytes, view)) {
         UBS_VLOG_ERR("ParseReadOffer invalid pair layout, nsegs: %u, data_size: %u\n", nsegs, qbuf->data_size);
         return false;
     }
@@ -1221,14 +1292,14 @@ void SendSimpleCtrl(UbsBigdataSocketState *state, int fd, uint64_t umqh, uint8_t
  * and processes it correctly. ubs_poll later expands the chain into multiple
  * segments for the caller; a too-long chain is partially consumed and the
  * remainder stashed on the socket for the next poll. */
-bool DeliverToRxQueue(const SocketPtr &sock, umq_buf_t *head)
+bool DeliverToRxQueue(const SocketPtr &sock, umq_buf_t *head, const std::shared_ptr<MemoryBudget> &budget)
 {
     PROF_START(UBS_NATIVE_DELIVER_TO_RX_QUEUE);
     const bool trace_enabled = UbsPktTraceEnabled();
     auto umq = RefConvert<Socket, UmqSocket>(sock);
     auto sockBase = RefConvert<Socket, SocketBase>(sock);
     if (umq == nullptr || sockBase == nullptr || head == nullptr) {
-        FreeQbufChain(head);
+        DiscardRxChain(budget, head);
         PROF_END(UBS_NATIVE_DELIVER_TO_RX_QUEUE, false);
         return false;
     }
@@ -1256,7 +1327,9 @@ bool DeliverToRxQueue(const SocketPtr &sock, umq_buf_t *head)
         PROF_END(UBS_NATIVE_FINALIZE_DELIVER_WAKE, true);
     }
     if (!enq_ok) {
-        UBS_VLOG_ERR("DeliverToRxQueue enqueue failed, fd: %d, errno: %d\n", sock->raw_socket_, errno);
+        if (!umq->HasRxQueueMeltdown()) {
+            UBS_VLOG_ERR("DeliverToRxQueue enqueue failed, fd: %d\n", sock->raw_socket_);
+        }
         PROF_END(UBS_NATIVE_DELIVER_TO_RX_QUEUE, false);
         return false;
     }
@@ -1405,35 +1478,29 @@ void FinalizeIo(UbsBigIoCtx *ctx)
             PROF_START(UBS_NATIVE_FINALIZE_STATE_LOCK);
             PROF_END(UBS_NATIVE_FINALIZE_STATE_LOCK, true);
             for (auto &slot : ctx->wr_slots) {
-                if (slot.pending != nullptr) {
-                    slot.pending->qbuf_next = nullptr; /* detach inter-slot chain */
-                }
-                FreeQbufChain(slot.pending);
-                slot.pending = nullptr;
+                FreeReadSlot(slot, ctx->budget);
             }
             FreeQbufChain(ctx->offer_rx_buf);
             DeleteIoUctx(ctx);
             PROF_END(UBS_NATIVE_FINALIZE_IO, true);
             return;
         }
+        bool closing = false;
         PROF_START(UBS_NATIVE_FINALIZE_STATE_LOCK);
         {
             Locker lk(ctx->state->mutex);
             ctx->state->active_io.erase(ctx);
-            if (ctx->state->destroying.load(std::memory_order_relaxed)) {
+            closing = ctx->state->destroying.load(std::memory_order_acquire);
+            if (closing) {
                 /* State is being torn down: free resources without state access. */
                 for (auto &slot : ctx->wr_slots) {
-                    if (slot.pending != nullptr) {
-                        slot.pending->qbuf_next = nullptr; /* detach inter-slot chain */
-                    }
-                    FreeQbufChain(slot.pending);
-                    slot.pending = nullptr;
+                    FreeReadSlot(slot, ctx->budget);
                 }
                 FreeQbufChain(ctx->offer_rx_buf);
             }
         }
         PROF_END(UBS_NATIVE_FINALIZE_STATE_LOCK, true);
-        if (ctx->state->destroying.load(std::memory_order_relaxed)) {
+        if (closing) {
             /* DeleteIoUctx must run OUTSIDE the lock: it calls
              * state->DecreaseRef() which may delete state (and its
              * mutex) when this is the last ref. Deleting state while
@@ -1469,11 +1536,7 @@ void FinalizeIo(UbsBigIoCtx *ctx)
         UBS_DATAPATH_LOG("[datapath] READ finalize FAILED (big), fd: %d, seq: %llu, wr_total: %u\n", ctx->fd,
                          static_cast<unsigned long long>(ctx->seq), ctx->wr_total);
         for (auto &slot : ctx->wr_slots) {
-            if (slot.pending != nullptr) {
-                slot.pending->qbuf_next = nullptr; /* detach inter-slot chain */
-            }
-            FreeQbufChain(slot.pending);
-            slot.pending = nullptr;
+            FreeReadSlot(slot, ctx->budget);
         }
         SendSimpleCtrl(ctx->state, ctx->fd, ctx->umqh, UBS_READ_ABORT, ctx->seq, ctx->recv_sock);
         repost_offer_rx_buf();
@@ -1484,6 +1547,7 @@ void FinalizeIo(UbsBigIoCtx *ctx)
             failed_sock = ArraySet<Socket>::GetInstance().GetItem(ctx->fd);
         }
         if (failed_sock != nullptr) {
+            LibcApi::shutdown(failed_sock->raw_socket_, SHUT_RD);
             failed_sock->State(SOCK_STAT_CLOSE);
         }
         DeleteIoUctx(ctx);
@@ -1517,11 +1581,7 @@ void FinalizeIo(UbsBigIoCtx *ctx)
             /* Discard: free all read bufs, free offer_rx_buf, no ABORT (sender
              * already timed out), no disconnect (not a hardware error). */
             for (auto &slot : ctx->wr_slots) {
-                if (slot.pending != nullptr) {
-                    slot.pending->qbuf_next = nullptr;
-                    FreeQbufChain(slot.pending);
-                    slot.pending = nullptr;
-                }
+                FreeReadSlot(slot, ctx->budget);
             }
             read_head = nullptr;
             repost_offer_rx_buf();
@@ -1574,9 +1634,9 @@ void FinalizeIo(UbsBigIoCtx *ctx)
     }
     PROF_END(UBS_NATIVE_FINALIZE_ARRAYSET_GET, recv_sock != nullptr);
     if (recv_sock != nullptr) {
-        delivered = DeliverToRxQueue(recv_sock, read_head);
+        delivered = DeliverToRxQueue(recv_sock, read_head, ctx->budget);
     } else {
-        FreeQbufChain(read_head);
+        DiscardRxChain(ctx->budget, read_head);
     }
     UBS_DATAPATH_LOG("[datapath] READ finalize (big), fd: %d, seq: %llu, wr_total: %u, first_sn: %u, delivered: %d\n",
                      ctx->fd, static_cast<unsigned long long>(ctx->seq), ctx->wr_total, ctx->first_sn,
@@ -1600,12 +1660,28 @@ void FinalizeIo(UbsBigIoCtx *ctx)
  * The offer's first_sn plus per-seg index maps each READ to its SN.
  */
 
-/* 逐 seg 分配 dest 并构建 READ WR slot（DoReadOffer 首投与 BuildPendingReadSlots）。n。
+/* 逐 seg 分配 dest 并构建 READ WR slot（DoReadOffer 首投与 BuildPendingReadSlots）。
  * 任一 seg 分配/校验失败时释放全部已建 slot 并返回 false；
  * 成功返回 true。 */
 bool AllocReadWrSlots(UbsBigIoCtx *ctx, uint64_t umqh, const UbsReadOfferView &offer, uint16_t nsegs, int fd,
                       uint64_t seq)
 {
+    if (!offer.valid_read_ranges) {
+        ctx->permanent_alloc_failure = true;
+        return false;
+    }
+    if (ctx->budget == nullptr) {
+        ctx->permanent_alloc_failure = true;
+        return false;
+    }
+    const auto admission = ctx->budget->CheckRxAdmission(offer.payload_bytes);
+    if (admission != MemoryAdmission::ACCEPTED) {
+        ctx->permanent_alloc_failure = admission != MemoryAdmission::WAIT;
+        return false;
+    }
+    // ctx retains recv_sock throughout allocation, including concurrent close/rollback.
+    // Precheck uses payload; charge actual allocation cost once ALL targets exist.
+    uint64_t actual = 0;
     umq_alloc_option_t dest_option{};
     dest_option.flag = UMQ_ALLOC_FLAG_HEAD_ROOM_SIZE;
     dest_option.headroom_size = sizeof(Block);
@@ -1614,8 +1690,8 @@ bool AllocReadWrSlots(UbsBigIoCtx *ctx, uint64_t umqh, const UbsReadOfferView &o
         dest_option.timeout_ms = static_cast<uint16_t>(GlobalSetting::UBS_BIG_BUF_ALLOC_TIMEOUT_MS);
     }
     const bool gen_check = (ctx->expect_gen != 0);
-    PROF_START(UBS_NATIVE_READ_WR_ALLOC);
     UbsReadOfferCursor read_cur(offer);
+
     for (uint16_t i = 0; i < nsegs; ++i) {
         const uint8_t *info = nullptr;
         const UbsSeg *sge = read_cur.Next(&info);
@@ -1627,23 +1703,33 @@ bool AllocReadWrSlots(UbsBigIoCtx *ctx, uint64_t umqh, const UbsReadOfferView &o
         umq_buf_t *dest = UmqApi::umq_buf_alloc(read_len, 1, umqh, &dest_option);
         if (dest == nullptr && errno == ETIMEDOUT) {
             g_buf_alloc_timeout_count.fetch_add(1, std::memory_order_relaxed);
-            UBS_VLOG_WARN("[BIGDATA] umq_buf_alloc ETIMEDOUT, fd=%d seg=%u/%u len=%u\n", fd, i, nsegs, read_len);
+            UBS_VLOG_WARN_EVERY_SECOND("[BIGDATA] umq_buf_alloc ETIMEDOUT, fd=%d seg=%u/%u len=%u\n", fd, i, nsegs, read_len);
         }
-        if (dest == nullptr || !detail::ValidateStandaloneReadQbufChain(dest, read_len, nullptr)) {
+
+        umq_buf_t *allocation_tail = nullptr;
+        uint64_t allocation_bytes = 0;
+        bool valid = detail::ValidateStandaloneReadQbufChain(dest, read_len, &allocation_tail, &allocation_bytes);
+        if (valid) {
+            if (allocation_bytes > UINT64_MAX - actual) {
+                ctx->permanent_alloc_failure = true;
+                valid = false;
+            } else {
+                actual += allocation_bytes;
+            }
+        }
+        if (!valid) {
             FreeQbufChain(dest);
             for (auto &slot : ctx->wr_slots) {
-                FreeQbufChain(slot.pending);
-                slot.pending = nullptr;
+                FreeReadSlot(slot, ctx->budget);
             }
             ctx->wr_slots.clear();
-            PROF_END(UBS_NATIVE_READ_WR_ALLOC, false);
             return false;
         }
         auto *pro = reinterpret_cast<umq_buf_pro_t *>(dest->qbuf_ext);
         (void)memset(pro, 0, sizeof(*pro));
         pro->opcode = UMQ_OPC_READ;
         pro->remote_sge.addr = read_addr;   /* from the offer's UbsSeg, not the blob */
-        pro->remote_sge.length = read_len;  /* from the offer's UbsSeg, not the blob */
+        pro->remote_sge.length = read_len;   /* from the offer's UbsSeg, not the blob */
         /* user_tseg read: carry the offer blob verbatim. ubsocket does not
          * parse it — URMA parses the user_tseg directly. No import/state
          * lookup, no get_remote_fields.
@@ -1659,12 +1745,27 @@ bool AllocReadWrSlots(UbsBigIoCtx *ctx, uint64_t umqh, const UbsReadOfferView &o
         detail::UbsBigQbufSlot &slot = ctx->wr_slots.back();
         slot.owner = ctx;
         slot.pending = dest;
+        slot.allocation_tail = allocation_tail;
         pro->user_ctx = reinterpret_cast<uint64_t>(&slot);
         UBS_DATAPATH_LOG("[datapath] READ WR built (big), fd: %d, seq: %llu, slot: %u, remote_addr: 0x%llx, len: %u\n",
                          fd, static_cast<unsigned long long>(seq), i,
                          static_cast<unsigned long long>(sge->addr), sge->length);
     }
-    PROF_END(UBS_NATIVE_READ_WR_ALLOC, true);
+    if (!ctx->budget->ChargeRx(actual)) {
+        ctx->permanent_alloc_failure = true;
+        for (auto &slot : ctx->wr_slots) {
+            FreeReadSlot(slot, ctx->budget); // Uncharged targets; no quota to roll back.
+        }
+        ctx->wr_slots.clear();
+        return false;
+    }
+    // Private construction: no CQE, queue consumer or close cleanup can see these targets yet.
+    // No failure points between the atomic charge and marking the entire allocation.
+    for (auto &slot : ctx->wr_slots) {
+        for (auto *buf = slot.pending; buf != nullptr; buf = buf->qbuf_next) {
+            MarkRxCharged(buf);
+        }
+    }
     return true;
 }
 
@@ -1682,16 +1783,40 @@ bool ConfigureAndLinkReadSlots(UbsBigIoCtx *ctx)
     PROF_END(UBS_NATIVE_CONFIGURE_ORDERED_READ, configure_ok);
     if (!configure_ok) {
         for (auto &slot : ctx->wr_slots) {
-            FreeQbufChain(slot.pending);
-            slot.pending = nullptr;
+            FreeReadSlot(slot, ctx->budget);
         }
         ctx->wr_slots.clear();
         return false;
     }
     for (size_t i = 0; i + 1 < ctx->wr_slots.size(); ++i) {
-        detail::FindReadWrTail(ctx->wr_slots[i].pending)->qbuf_next = ctx->wr_slots[i + 1].pending;
+        ctx->wr_slots[i].allocation_tail->qbuf_next = ctx->wr_slots[i + 1].pending;
     }
     return true;
+}
+
+enum class ReadOfferRejectReason {
+    NONE,
+    DESTROYING,
+    PENDING_QUEUE_UNAVAILABLE,
+    PENDING_QUEUE_FULL,
+    PERMANENT_ALLOC_FAILURE
+};
+
+const char *ReadOfferRejectReasonToString(ReadOfferRejectReason reason)
+{
+    switch (reason) {
+        case ReadOfferRejectReason::NONE:
+            return "none";
+        case ReadOfferRejectReason::DESTROYING:
+            return "destroying";
+        case ReadOfferRejectReason::PENDING_QUEUE_UNAVAILABLE:
+            return "pending_queue_unavailable";
+        case ReadOfferRejectReason::PENDING_QUEUE_FULL:
+            return "pending_queue_full";
+        case ReadOfferRejectReason::PERMANENT_ALLOC_FAILURE:
+            return "permanent_alloc_failure";
+    }
+    return "unknown";
 }
 
 void DoReadOffer(const SocketPtr &sock, uint64_t umqh, umq_buf_t *qbuf)
@@ -1781,11 +1906,13 @@ void DoReadOffer(const SocketPtr &sock, uint64_t umqh, umq_buf_t *qbuf)
         return;
     }
     ctx->state = state;
+    ctx->budget = state->budget;
     state->IncreaseRef(); /* ctx holds a state ref until DeleteIoUctx (FinalizeIo / cleanup) */
     ctx->recv_sock = sock;
     ctx->fd = recv_fd;
     ctx->umqh = umqh;
-    ctx->seq = ctrl->seq;
+    const uint64_t offer_seq = ctrl->seq;
+    ctx->seq = offer_seq;
     ctx->first_sn = first_sn;
     ctx->offer_rx_buf = qbuf; /* retained until FinalizeIo reposts it (§6.1) */
     offer_owned = false;      /* ctx now owns the OFFER RX buffer */
@@ -1811,17 +1938,24 @@ void DoReadOffer(const SocketPtr &sock, uint64_t umqh, umq_buf_t *qbuf)
         }
     }
 
-    // /* 队列非空即压力: pending_reads 混合承载 post 被拒事务(EAGAIN/ENOBUFS/
-    //  * ENOMEM/EMLINK)与 alloc 失败。队列非空说明资源尚未回补,
-    //  * 此时为 OFFER 分配 64KB dest 大概率同样失败且徒增驻留——跳过申请, 直接
-    //  * 入队尾(只持有 offer_rx_buf), 等队列清空(资源回补)后
-    //  * 新请求才恢复 alloc + post 路径。队列满则继续走正常尝试, 由下方 alloc
-    //  * 失败收口兜底。 */
+    /* 队列非空即压力: pending_reads 混合承载 post 被拒事务(EAGAIN/ENOBUFS/
+     * ENOMEM/EMLINK)与 alloc 失败的 PENDING_ALLOC。队列非空说明资源尚未回补,
+     * 此时为 OFFER 分配 64KB dest 大概率同样失败且徒增驻留——跳过申请, 直接
+     * 以 PENDING_ALLOC 入队尾(只持有 offer_rx_buf), 等队列清空(资源回补)后
+     * 新请求才恢复 alloc + post 路径。队列满时拒绝并关闭，不能越过前序事务分配目标块。 */
     bool pressure_enqueued = false;
+    ReadOfferRejectReason reject_reason = ReadOfferRejectReason::NONE;
     {
         Locker lk(state->mutex);
         std::deque<UbsBigIoCtx *> *pr = state->EnsurePendingReads();
-        if (pr != nullptr && !pr->empty() && pr->size() < UBS_BIG_PENDING_READ_MAX) {
+        if (state->destroying.load(std::memory_order_acquire)) {
+            reject_reason = ReadOfferRejectReason::DESTROYING;
+
+        } else if (pr == nullptr) {
+            reject_reason = ReadOfferRejectReason::PENDING_QUEUE_UNAVAILABLE;
+        } else if (pr->size() >= UBS_BIG_PENDING_READ_MAX) {
+            reject_reason = ReadOfferRejectReason::PENDING_QUEUE_FULL;
+        } else if (!pr->empty()) {
             pr->push_back(ctx);
             pressure_enqueued = true;
         }
@@ -1832,31 +1966,48 @@ void DoReadOffer(const SocketPtr &sock, uint64_t umqh, umq_buf_t *qbuf)
         return;
     }
 
-    if (!AllocReadWrSlots(ctx, umqh, offer, nsegs, recv_fd, ctrl->seq)) {
-        /* dest 分配失败以空 wr_slots 形态入 pending_reads——只保留 offer_rx_buf(发送端
-         * pin 着源块), 由 RetryPendingReads 在资源回补后重新解析 offer、
-         * 补分配 dest 再 post。队列满才走原 ABORT 收口(有界兜底)。 */
+    PROF_START(UBS_NATIVE_READ_WR_ALLOC);
+    const bool allocated = reject_reason == ReadOfferRejectReason::NONE &&
+                           AllocReadWrSlots(ctx, umqh, offer, nsegs, recv_fd, ctrl->seq);
+    PROF_END(UBS_NATIVE_READ_WR_ALLOC, allocated);
+    if (!allocated) {
         bool enqueued = false;
-        {
+        if (reject_reason == ReadOfferRejectReason::NONE && ctx->permanent_alloc_failure) {
+            reject_reason = ReadOfferRejectReason::PERMANENT_ALLOC_FAILURE;
+        }
+        if (reject_reason == ReadOfferRejectReason::NONE) {
             Locker lk(state->mutex);
-            std::deque<UbsBigIoCtx *> *pr = state->EnsurePendingReads();
-            if (pr != nullptr && pr->size() < UBS_BIG_PENDING_READ_MAX) {
-                pr->push_back(ctx);
+            auto *pending = state->EnsurePendingReads();
+            if (state->destroying.load(std::memory_order_acquire)) {
+                reject_reason = ReadOfferRejectReason::DESTROYING;
+
+            } else if (pending == nullptr) {
+                reject_reason = ReadOfferRejectReason::PENDING_QUEUE_UNAVAILABLE;
+            } else if (pending->size() >= UBS_BIG_PENDING_READ_MAX) {
+                reject_reason = ReadOfferRejectReason::PENDING_QUEUE_FULL;
+            } else {
+                pending->push_back(ctx);
                 enqueued = true;
             }
         }
         if (enqueued) {
-            TxCqePoller::Instance().MarkActive(sock); /* outside state lock (issue#38 lock order) */
-            UBS_DATAPATH_LOG("[datapath] READ dest alloc failed, deferred to pending_reads (big), fd: %d, "
-                             "seq: %llu\n",
-                             recv_fd, static_cast<unsigned long long>(ctrl->seq));
+            TxCqePoller::Instance().MarkActive(sock);
             PROF_END(UBS_NATIVE_DO_READ_OFFER, true);
             return;
         }
-        FreeQbufChain(ctx->offer_rx_buf); /* nothing was posted: free the retained RX buffer */
+        // Log once outside the state lock; normal teardown does not need a warning.
+        if (reject_reason != ReadOfferRejectReason::DESTROYING) {
+            UBS_VLOG_WARN("DoReadOffer rejected, fd: %d, seq: %llu, reason: %s, payload_bytes: %llu, nsegs: %u\n",
+                          recv_fd, static_cast<unsigned long long>(offer_seq),
+                          ReadOfferRejectReasonToString(reject_reason),
+                          static_cast<unsigned long long>(offer.payload_bytes), static_cast<unsigned>(nsegs));
+        }
+        SendSimpleCtrl(state, recv_fd, umqh, UBS_READ_ABORT, offer_seq, sock);
+        FreeQbufChain(ctx->offer_rx_buf);
         ctx->offer_rx_buf = nullptr;
+        LibcApi::shutdown(sock->raw_socket_, SHUT_RD);
+        sock->State(SOCK_STAT_CLOSE);
         DeleteIoUctx(ctx);
-        SendSimpleCtrl(state, recv_fd, umqh, UBS_READ_ABORT, ctrl->seq, sock);
         PROF_END(UBS_NATIVE_DO_READ_OFFER, false);
         return;
     }
@@ -1940,7 +2091,7 @@ void DoReadOffer(const SocketPtr &sock, uint64_t umqh, umq_buf_t *qbuf)
     }
     if (teardown_bail || configure_failed) {
         for (auto &slot : ctx->wr_slots) {
-            FreeQbufChain(slot.pending);
+            FreeReadSlot(slot, ctx->budget);
         }
         FreeQbufChain(ctx->offer_rx_buf); /* nothing was posted: free the retained RX buffer */
         ctx->offer_rx_buf = nullptr;
@@ -1948,7 +2099,7 @@ void DoReadOffer(const SocketPtr &sock, uint64_t umqh, umq_buf_t *qbuf)
         if (configure_failed) {
             /* teardown_bail sends nothing: the ABORT would be one more post
              * racing the same unbind; the peer learns via disconnect. */
-            SendSimpleCtrl(state, recv_fd, umqh, UBS_READ_ABORT, ctrl->seq, sock);
+            SendSimpleCtrl(state, recv_fd, umqh, UBS_READ_ABORT, offer_seq, sock);
         }
         PROF_END(UBS_NATIVE_DO_READ_OFFER, false);
         return;
@@ -1981,7 +2132,7 @@ void DoReadOffer(const SocketPtr &sock, uint64_t umqh, umq_buf_t *qbuf)
         TxCqePoller::Instance().NotifyInflight(static_cast<uint32_t>(read_wr_count));
         TxCqePoller::Instance().NotifyReadInflight(static_cast<uint32_t>(read_wr_count));
         UBS_DATAPATH_LOG("[datapath] RDMA READ posted (big), fd: %d, umqh: %llu, seq: %llu, first_sn: %u, read_wrs: %zu\n",
-                         recv_fd, umqh, static_cast<unsigned long long>(ctrl->seq), first_sn, read_wr_count);
+                         recv_fd, umqh, static_cast<unsigned long long>(offer_seq), first_sn, read_wr_count);
     }
     if (ret != 0) {
         /* On EAGAIN/ENOBUFS/ENOMEM the SQ is full. Do NOT drain TX CQEs here
@@ -2008,14 +2159,14 @@ void DoReadOffer(const SocketPtr &sock, uint64_t umqh, umq_buf_t *qbuf)
                 TxCqePoller::Instance().MarkActive(sock); /* RetryPendingReads must visit this socket */
                 UBS_DATAPATH_LOG("[datapath] READ deferred to pending_reads (big), fd: %d, seq: %llu, read_wrs: %zu, "
                                  "ret: %d\n",
-                                 recv_fd, static_cast<unsigned long long>(ctrl->seq), read_wr_count, ret);
+                                 recv_fd, static_cast<unsigned long long>(offer_seq), read_wr_count, ret);
                 PROF_END(UBS_NATIVE_DO_READ_OFFER, true);
                 return; /* retried later by RetryPendingReadsForSocket */
             }
             /* Queue full + no READ submitted: drop the transaction, rely on RPC
              * timeout (design §9). Fall through to finalize-as-failed. */
             UBS_DATAPATH_LOG("[datapath] pending_reads full, dropping transaction (big), fd: %d, seq: %llu\n", recv_fd,
-                             static_cast<unsigned long long>(ctrl->seq));
+                             static_cast<unsigned long long>(offer_seq));
         }
         /* Partial submit: some WRs were accepted by the SQ but not all.
          * Advance next_post past the submitted WRs and enqueue for retry
@@ -2052,18 +2203,19 @@ void DoReadOffer(const SocketPtr &sock, uint64_t umqh, umq_buf_t *qbuf)
                 TxCqePoller::Instance().MarkActive(sock);
                 UBS_DATAPATH_LOG("[datapath] READ partial submit deferred (big), fd: %d, seq: %llu, "
                                  "submitted: %zu, remaining: %zu\n",
-                                 recv_fd, static_cast<unsigned long long>(ctrl->seq),
-                                 submitted_wrs, ctx->wr_slots.size() - submitted_wrs);
+                                 recv_fd, static_cast<unsigned long long>(offer_seq), submitted_wrs,
+                                 ctx->wr_slots.size() - submitted_wrs);
                 PROF_END(UBS_NATIVE_DO_READ_OFFER, true);
                 return;
             }
             /* Queue full: fall through to finalize-as-failed. */
             UBS_DATAPATH_LOG("[datapath] pending_reads full on partial submit, dropping transaction (big), "
-                             "fd: %d, seq: %llu\n", recv_fd, static_cast<unsigned long long>(ctrl->seq));
+                             "fd: %d, seq: %llu\n",
+                             recv_fd, static_cast<unsigned long long>(offer_seq));
         }
         const int mappedErrno = umq::UmqErrnoConverter::Convert(umq::UmqOperation::READV, ret, savedErrno);
         UBS_VLOG_ERR("DoReadOffer umq_post(READ) failed, fd: %d, seq: %llu, ret: %d, errno: %d, desc: %s\n", recv_fd,
-                     static_cast<unsigned long long>(ctrl->seq), ret, mappedErrno,
+                     static_cast<unsigned long long>(offer_seq), ret, mappedErrno,
                      umq::UmqErrnoConverter::GetErrorDescription(umq::UmqOperation::READV, ret));
         /* 统计这次到底有多少 WR 进了 SQ：bad 指向第一个没提交成功的 buf，
          * 它之前的部分都已被接受。把 wr_total 设成这个数，FinalizeIo 就会等
@@ -2108,28 +2260,22 @@ void DoReadOffer(const SocketPtr &sock, uint64_t umqh, umq_buf_t *qbuf)
     PROF_END(UBS_NATIVE_DO_READ_OFFER, true);
 }
 
-/* Pending read重试（重新申请内存怒）: 从 pin 住的 offer_rx_buf 重新解析 READ_OFFER, 逐 seg 补
- * 分配 dest 并构建 READ WR(与 DoReadOffer 首投共用 AllocReadWrSlots /
- * ConfigureAndLinkReadSlots)。全部成功返回 true(调用方落到正常
- * post 逻辑); 任一失败已建 slot 在 helper 内释放并返回 false(调用方放回队头,
- * poller 下轮再来)。dest 为空不代表数据丢失——offer_rx_buf 仍被 ctx 持有,
- * 远端源块由发送端 pin 到事务结束。 */
 bool BuildPendingReadSlots(UbsBigIoCtx *ctx, uint64_t umqh)
 {
-    umq_buf_t *qbuf = ctx->offer_rx_buf;
-    if (qbuf == nullptr) {
-        return false;
-    }
-    auto *ctrl = reinterpret_cast<const UbsCtrlHdr *>(qbuf->buf_data);
+    PROF_START(UBS_NATIVE_READ_WR_ALLOC);
+    // First admission reuses DoReadOffer's view; retries parse the retained control buffer.
+    const auto *qbuf = ctx->offer_rx_buf;
+    const auto *ctrl = qbuf != nullptr ? reinterpret_cast<const UbsCtrlHdr *>(qbuf->buf_data) : nullptr;
     UbsReadOfferView offer{};
     if (!ParseReadOffer(ctrl, qbuf, &offer)) {
-        return false; /* 重解析失败视为缓冲被破坏, 停轮等 deadline 收口 */
-    }
-    const uint16_t nsegs = ctrl->nsegs;
-    if (!AllocReadWrSlots(ctx, umqh, offer, nsegs, ctx->fd, ctrl->seq)) {
+        ctx->permanent_alloc_failure = true;
+        PROF_END(UBS_NATIVE_READ_WR_ALLOC, false);
         return false;
     }
-    return ConfigureAndLinkReadSlots(ctx);
+    const uint16_t nsegs = ctrl->nsegs;
+    const bool allocated = AllocReadWrSlots(ctx, umqh, offer, nsegs, ctx->fd, ctrl->seq);
+    PROF_END(UBS_NATIVE_READ_WR_ALLOC, allocated);
+    return allocated && ConfigureAndLinkReadSlots(ctx);
 }
 
 /* RetryPendingReads 专用: 在 state->mutex 持有下续投 [next_post, 末尾) 的剩余
@@ -2184,6 +2330,26 @@ void TryPostPendingRead(UbsBigdataSocketState *state, UmqSocket *umq_sock, uint6
     }
 }
 
+/* 不可恢复的分配错误：释放 slot 和 OFFER，通知发送端解 pin 并关闭连接。
+ * 暂时的内存不足继续在 pending 队列重试，不按 offer deadline 放弃。 */
+void GiveUpPendingRead(UbsBigdataSocketState *state, UbsBigIoCtx *ctx, uint64_t umqh)
+{
+    UBS_VLOG_WARN("[BIGDATA] pending READ give up, fd=%d seq=%llu slots=%zu permanent=%d\n", ctx->fd,
+                  static_cast<unsigned long long>(ctx->seq), ctx->wr_slots.size(),
+                  static_cast<int>(ctx->permanent_alloc_failure));
+    for (auto &slot : ctx->wr_slots) {
+        FreeReadSlot(slot, ctx->budget);
+    }
+    FreeQbufChain(ctx->offer_rx_buf);
+    ctx->offer_rx_buf = nullptr;
+    SendSimpleCtrl(state, ctx->fd, umqh, UBS_READ_ABORT, ctx->seq, ctx->recv_sock);
+    if (ctx->recv_sock != nullptr) {
+        LibcApi::shutdown(ctx->recv_sock->raw_socket_, SHUT_RD);
+        ctx->recv_sock->State(SOCK_STAT_CLOSE);
+    }
+    DeleteIoUctx(ctx);
+}
+
 /* Retry EAGAIN-paused READ transactions (design §9). Called from flow-control /
  * TX-completion cycles. Each ctx still owns its READ WRs and offer_rx_buf; on
  * success it proceeds to FinishPosting, on persistent EAGAIN it stays queued,
@@ -2203,6 +2369,7 @@ void RetryPendingReads(UbsBigdataSocketState *state, uint64_t umqh, UmqSocket *u
         size_t remaining_wr_count = 0;
         int ret = 0;
         int savedErrno = 0;
+        bool give_up = false;
         {
             Locker lk(state->mutex);
             if (state->PendingReadsEmpty() ||
@@ -2212,30 +2379,55 @@ void RetryPendingReads(UbsBigdataSocketState *state, uint64_t umqh, UmqSocket *u
             }
             ctx = state->pending_reads->front();
             state->pending_reads->pop_front();
-            /* PENDING_ALLOC: dest 尚未分配(wr_slots 为空)。先补分配(1ms 短超时, 不睡眠等池)
-             * 再落到下方正常 post 逻辑; 补分配失败 → 放回队头停轮, poller 下轮
-             * 资源回补后再来。 */
-            if (ctx->wr_slots.empty()) {
-                if (!BuildPendingReadSlots(ctx, umqh)) {
-                    state->pending_reads->push_front(ctx);
-                    UBS_DATAPATH_LOG("[datapath] pending READ re-alloc failed, requeued (big), fd: %d, seq: %llu\n",
-                                     ctx->fd, static_cast<unsigned long long>(ctx->seq));
-                    PROF_END(UBS_NATIVE_RETRY_PENDING_READS, true);
-                    return;
+        }
+        // A popped allocation-wait ctx has never been published to active_io or hardware.
+        // Keep exclusive ownership while allocating WITHOUT state->mutex. The ctx keeps
+        // both the Socket and original budget alive; cleanup cannot see/free it here.
+        const bool needs_allocation = ctx->wr_slots.empty();
+        bool allocated = !needs_allocation;
+        if (needs_allocation) {
+            allocated = BuildPendingReadSlots(ctx, umqh);
+            give_up = !allocated && ctx->permanent_alloc_failure;
+        }
+        {
+            Locker lk(state->mutex);
+            if (state->destroying.load(std::memory_order_acquire) || umq_sock == nullptr || umq_sock->IsRetiring()) {
+                // No new post after unbind. A previously posted prefix still owns its
+                // buffers until the terminal CQEs arrive; seal it outside the lock.
+                lk.Unlock();
+                if (needs_allocation) {
+                    for (auto &slot : ctx->wr_slots) {
+                        FreeReadSlot(slot, ctx->budget);
+                    }
+                    FreeQbufChain(ctx->offer_rx_buf);
+                    DeleteIoUctx(ctx);
+                } else {
+                    FinishPosting(ctx, true);
                 }
-                /* 补分配成功即按在途处理(对齐 DoReadOffer: active_io.insert 先于
-                     * post): 完全 post 后该 ctx 已不在 pending_reads, 若不插入
-                     * active_io, 它将同时缺席两个集合——SweepExpiredCtxs 无法按
-                     * deadline 标记 failed(CQE 卡住即泄漏), CleanupSocketState 也
-                     * 不计入 orphan。插入后与 EAGAIN 暂停事务生命周期完全一致。 */
-                state->active_io.insert(ctx);
+                PROF_END(UBS_NATIVE_RETRY_PENDING_READS, false);
+                return;
+            }
+            if (!allocated && !give_up) {
+                state->pending_reads->push_front(ctx);
+                PROF_END(UBS_NATIVE_RETRY_PENDING_READS, true);
+                return;
+            }
+            if (needs_allocation && allocated) {
+                state->active_io.insert(ctx); // Publish only after construction and close recheck.
             }
             /* issue#38 (unbind race): post while still holding the mutex the
              * destroying check above was made under — same reasoning as
              * DoReadOffer. Popping under the lock and posting outside it
              * reopens the window against umq_unbind. */
-            TryPostPendingRead(state, umq_sock, umqh, ctx, &start, &head, &bad, &ret, &savedErrno);
-            remaining_wr_count = ctx->wr_slots.size() - ctx->next_post;
+            if (!give_up) {
+                TryPostPendingRead(state, umq_sock, umqh, ctx, &start, &head, &bad, &ret, &savedErrno);
+                remaining_wr_count = ctx->wr_slots.size() - ctx->next_post;
+            }
+        }
+        if (give_up) {
+            GiveUpPendingRead(state, ctx, umqh);
+            PROF_END(UBS_NATIVE_RETRY_PENDING_READS, true);
+            return;
         }
         if (ret == 0) {
             /* All remaining WRs submitted. */
@@ -2243,7 +2435,6 @@ void RetryPendingReads(UbsBigdataSocketState *state, uint64_t umqh, UmqSocket *u
                 TxCqePoller::Instance().MarkActive(umq_sock);
             }
             ctx->next_post = ctx->wr_slots.size();
-            FinishPosting(ctx, false);
             UBS_DATAPATH_LOG("[datapath] pending READ reposted (big), fd: %d, seq: %llu, read_wrs: %zu\n", ctx->fd,
                              static_cast<unsigned long long>(ctx->seq), remaining_wr_count);
             /* 登记重投的这批 READ WR：提交就发生在 poller 线程自己身上，
@@ -2251,6 +2442,7 @@ void RetryPendingReads(UbsBigdataSocketState *state, uint64_t umqh, UmqSocket *u
              * 路径口径相同。 */
             TxCqePoller::Instance().NotifyInflight(static_cast<uint32_t>(remaining_wr_count));
             TxCqePoller::Instance().NotifyReadInflight(static_cast<uint32_t>(remaining_wr_count));
+            FinishPosting(ctx, false); // may synchronously finalize/delete ctx
             continue;
         }
         const bool nothing_submitted = (bad == nullptr || bad == head);
@@ -2259,6 +2451,12 @@ void RetryPendingReads(UbsBigdataSocketState *state, uint64_t umqh, UmqSocket *u
             nothing_submitted) {
             /* Still paused: put it back at the head and stop this retry round. */
             Locker lk(state->mutex);
+            if (state->destroying.load(std::memory_order_acquire)) {
+                lk.Unlock();
+                FinishPosting(ctx, true);
+                PROF_END(UBS_NATIVE_RETRY_PENDING_READS, false);
+                return;
+            }
             state->pending_reads->push_front(ctx);
             UBS_DATAPATH_LOG("[datapath] pending READ still paused (big), fd: %d, seq: %llu, ret: %d\n", ctx->fd,
                              static_cast<unsigned long long>(ctx->seq), ret);
@@ -2290,11 +2488,12 @@ void RetryPendingReads(UbsBigdataSocketState *state, uint64_t umqh, UmqSocket *u
                              ctx->next_post);
             /* Re-enqueue for later retry. */
             Locker lk(state->mutex);
-            if (state->pending_reads->size() < UBS_BIG_PENDING_READ_MAX) {
+            if (!state->destroying.load(std::memory_order_acquire) &&
+                state->pending_reads->size() < UBS_BIG_PENDING_READ_MAX) {
                 state->pending_reads->push_front(ctx);
             } else {
-                /* Queue full: finalize this ctx as failed. */
-                ctx->next_post = ctx->wr_slots.size();
+                // Only the accepted prefix is in flight. Finalization can lock state->mutex.
+                lk.Unlock();
                 FinishPosting(ctx, true);
             }
             /* 登记已经进 SQ 的这部分 READ WR。无条件登记：回收侧不看 poller
@@ -2400,6 +2599,8 @@ struct SenderPostCtx {
     std::vector<BatchBufMeta> batch; /* sealed bufs awaiting one umq_post */
     bool built_any_big{false};
     bool had_error{false};
+    bool quota_stopped{false};
+    int quota_errno{EAGAIN};
     uint64_t batch_gen{0};            /* design §4.1: one gen per batch */
     uint64_t batch_deadline_ns{0};    /* design §4.1: pinned deadline for this batch */
 };
@@ -2538,6 +2739,26 @@ void HandleLargeSegment(SenderPostCtx &ctx, const ubs_segment_t &s, uint16_t idx
 {
     PROF_START(UBS_NATIVE_HANDLE_LARGE_SEGMENT);
     ctx.built_any_big = true;
+    Block *block = reinterpret_cast<Block *>(s.block);
+    const uint64_t charge = block->cap;
+    const auto admission = ctx.state->budget->TryChargeTx(charge);
+    if (admission != MemoryAdmission::ACCEPTED) {
+        ctx.quota_stopped = true;
+        ctx.quota_errno = admission == MemoryAdmission::WAIT ? EAGAIN : EMSGSIZE;
+        PROF_END(UBS_NATIVE_HANDLE_LARGE_SEGMENT, false);
+        return;
+    }
+    struct Reservation {
+        UbsBigdataSocketState *state;
+        uint64_t bytes;
+        bool committed{false};
+        ~Reservation()
+        {
+            if (!committed) {
+                ReleaseTxQuota(state, bytes);
+            }
+        }
+    } reservation{ctx.state, charge};
     if (ctx.offer_builder.ctrl == nullptr) {
         if (!AllocNewOffer(ctx)) {
             ctx.had_error = true;
@@ -2567,7 +2788,7 @@ void HandleLargeSegment(SenderPostCtx &ctx, const ubs_segment_t &s, uint16_t idx
         }
     }
     if (!ctx.offer_builder.Append(ctx.umqh, s, ctx.fd, idx)) {
-        ctx.offer_builder.Rollback();
+        ctx.offer_builder.Rollback(ctx.state);
         ctx.umq_sock->FetchSubSeqNum(1);
         ctx.had_error = true;
         PROF_END(UBS_NATIVE_HANDLE_LARGE_SEGMENT, false);
@@ -2575,6 +2796,8 @@ void HandleLargeSegment(SenderPostCtx &ctx, const ubs_segment_t &s, uint16_t idx
                      ctx.fd, ctx.umqh, ctx.offer_builder.nsegs, s, s.len);
         return;
     }
+    ctx.offer_builder.quota_bytes += charge;
+    reservation.committed = true; // OfferBuilder now owns this quota and Block reference.
     UBS_DATAPATH_LOG("[datapath] READ_OFFER append (big), fd: %d, umqh: %llu, input_idx: %u, len: %u, offset: %u, "
                      "offer_sn: %u, offer_nsegs: %u\n",
                      ctx.fd, ctx.umqh, idx, s.len, s.offset, ctx.offer_builder.ctrl_sn, ctx.offer_builder.nsegs);
@@ -2586,6 +2809,25 @@ void HandleLargeSegment(SenderPostCtx &ctx, const ubs_segment_t &s, uint16_t idx
 /* ---- UmqSocket state accessors (state type is complete here) ---- */
 
 namespace umq {
+
+bool UmqSocket::CreateReceiveQueue()
+{
+    auto *state = GetOrCreateBigdataState();
+    if (state == nullptr) {
+        return false;
+    }
+    rxQueue.reset(new (std::nothrow) UmqBufferReceiveQueue(raw_socket_, state->budget));
+    return rxQueue != nullptr;
+}
+
+std::shared_ptr<MemoryBudget> UmqSocket::GetReceiveBudget() const
+{
+    if (rxQueue != nullptr) {
+        return rxQueue->ReceiveBudget();
+    }
+    auto *state = GetBigdataState();
+    return state != nullptr ? state->budget : nullptr;
+}
 
 UbsBigdataSocketState *UmqSocket::GetOrCreateBigdataState()
 {
@@ -2607,8 +2849,9 @@ UbsBigdataSocketState *UmqSocket::GetOrCreateBigdataState()
     if (retiring_.load(std::memory_order_acquire)) {
         return nullptr;
     }
-    auto *candidate = new (std::nothrow) UbsBigdataSocketState;
-    if (candidate == nullptr) {
+    auto *candidate = new (std::nothrow) UbsBigdataSocketState(Fd());
+    if (candidate == nullptr || candidate->budget == nullptr) {
+        delete candidate;
         return nullptr;
     }
     if (!ext->bigdata.compare_exchange_strong(state, candidate, std::memory_order_release,
@@ -2848,6 +3091,9 @@ bool UbsBigdata::TrySenderPost(int fd, const ubs_data_list_t *data_list, ssize_t
             PKG_POST_SET_SMALL_INFO(count);
             PKG_POST_RECORD(STAGE_POINT_POST_HANDLE_SMALL_LOOP);
         }
+        if (ctx.quota_stopped) {
+            break; // Never skip a blocked segment: only the contiguous prefix can be submitted.
+        }
         if (ctx.had_error) {
             UBS_VLOG_ERR("TrySenderPost prepare segment break, fd: %d, nsegs: %u, i: %u\n", fd, data_list->nsegs, i);
             break;
@@ -2862,6 +3108,12 @@ bool UbsBigdata::TrySenderPost(int fd, const ubs_data_list_t *data_list, ssize_t
     }
 
     STRACE_POINT(PATH_UB_TX, TX_POST_ROUTE);
+    if (ctx.quota_stopped && ctx.batch.empty() && !ctx.had_error) {
+        errno = ctx.quota_errno;
+        *out = -1;
+        PROF_END(UBS_NATIVE_TRY_SENDER_POST, true);
+        return true;
+    }
 
     if (ctx.had_error || ctx.batch.empty()) {
         if (!ctx.had_error && ctx.batch.empty()) {
@@ -2873,7 +3125,7 @@ bool UbsBigdata::TrySenderPost(int fd, const ubs_data_list_t *data_list, ssize_t
                              data_list->segments[i].start_pos);
             }
         }
-        ctx.offer_builder.Rollback();
+        ctx.offer_builder.Rollback(ctx.state);
         /* Free any bufs already staged in the batch (none were posted yet).
          * Sealed READ_OFFER bufs (seq != 0) already transferred their pinned
          * Blocks into state->pinned[seq] in SealOnly; ReleasePinned undoes
@@ -3091,6 +3343,9 @@ bool UbsBigdata::TrySenderPost(int fd, const ubs_data_list_t *data_list, ssize_t
         accepted_segs += ctx.batch[i].segs;
     }
     *out = accepted_segs;
+    if (ctx.quota_stopped) {
+        errno = EAGAIN;
+    }
     (void)ctx.built_any_big;
     UBS_DATAPATH_LOG("[datapath] umq_post done, fd: %d, umqh: %llu, in_nsegs: %u, batch_bufs: %zu, accepted_bufs: %zu, "
                      "accepted_segs: %zd, ret: %d\n",
@@ -3533,13 +3788,15 @@ static void SweepExpiredCtxs(UbsBigdataSocketState *state)
     }
     /* Free bufs for pending_reads ctxs outside the lock */
     for (UbsBigIoCtx *ctx : to_delete) {
+        SendSimpleCtrl(state, ctx->fd, ctx->umqh, UBS_READ_ABORT, ctx->seq, ctx->recv_sock);
+        if (ctx->recv_sock != nullptr) {
+            LibcApi::shutdown(ctx->recv_sock->raw_socket_, SHUT_RD);
+            ctx->recv_sock->State(SOCK_STAT_CLOSE);
+        }
         UBS_DATAPATH_LOG("[datapath] SweepExpiredCtxs pending_read ctx timed out, seq: %llu, fd: %d\n",
                          static_cast<unsigned long long>(ctx->seq), ctx->fd);
         for (auto &slot : ctx->wr_slots) {
-            if (slot.pending != nullptr) {
-                FreeQbufChain(slot.pending);
-                slot.pending = nullptr;
-            }
+            FreeReadSlot(slot, ctx->budget);
         }
         FreeQbufChain(ctx->offer_rx_buf);
         ctx->offer_rx_buf = nullptr;
@@ -3663,6 +3920,7 @@ void UbsBigdata::CleanupSocketState(UmqSocket *sock)
         active.swap(state->active_io);
     }
     for (auto &kv : pinned) {
+        ReleaseTxQuota(state, kv.second.quota_bytes);
         for (Block *b : kv.second.blocks) {
             if (b != nullptr) {
                 b->DecRef();
@@ -3684,10 +3942,7 @@ void UbsBigdata::CleanupSocketState(UmqSocket *sock)
             continue;
         }
         for (auto &slot : ctx->wr_slots) {
-            if (slot.pending != nullptr) {
-                slot.pending->qbuf_next = nullptr; /* detach inter-slot chain */
-            }
-            FreeQbufChain(slot.pending);
+            FreeReadSlot(slot, ctx->budget);
         }
         FreeQbufChain(ctx->offer_rx_buf);
         DeleteIoUctx(ctx);
@@ -3718,7 +3973,6 @@ void UbsBigdata::CleanupSocketState(UmqSocket *sock)
     sock->DeferBigdataStateOwnerRelease(state);
 }
 
-/* design §9 (A8): snapshot monitoring counters for external observability. */
 UbsBigdata::GenCheckStats UbsBigdata::GetGenCheckStats()
 {
     GenCheckStats s;

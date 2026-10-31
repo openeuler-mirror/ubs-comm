@@ -260,8 +260,7 @@ Result UmqSocket::CreateLocalUmq(const umq_eid_t *conn_eid, umq_used_ports_t &us
     }
     // 防御 rxQueue 指针覆盖泄露(泄漏点 D):DoUbConnectRetry 二次 CreateLocalUmq 时,
     // 旧 rxQueue 仍在(UnbindAndFlushRemoteUmq/DestroyLocalUmq 不删 rxQueue),此处先释放再 new
-    rxQueue.reset(new (std::nothrow) UmqBufferReceiveQueue());
-    if (rxQueue == nullptr) {
+    if (!CreateReceiveQueue()) {
         UBS_VLOG_ERR("Failed to init share jfr rx queue for fd: %d \n", raw_socket_);
         // umq_handle_ 已创建，销毁避免硬件 handle 泄露
         DestroyLocalUmq();
@@ -472,7 +471,7 @@ void UmqSocket::UnbindAndFlushRemoteUmq(Socket *sock, uint32_t flush_timeout_ms)
     DataTxOps *tx_ops = GetTxOps();
     DataRxOps *rx_ops = GetRxOps();
     if (UNLIKELY(tx_ops == nullptr || rx_ops == nullptr)) {
-        UBS_VLOG_ERR("data-plane entry not owned by socket during teardown, fd: %d, tx: %p, rx: %p; "
+        UBS_VLOG_WARN("data-plane entry not owned by socket during teardown, fd: %d, tx: %p, rx: %p; "
                      "unbinding without ops cleanup\n",
                      raw_socket_, static_cast<void *>(tx_ops), static_cast<void *>(rx_ops));
     }
@@ -599,16 +598,14 @@ void UmqSocket::DestroyLocalUmq()
             if (ret == UMQ_SUCCESS) {
                 break;
             }
-            UBS_VLOG_ERR("umq_destroy() retry %d/%d failed, local umq: %llu, ret: %d\n", i + 1, UMQ_DESTROY_MAX_RETRIES,
-                         static_cast<unsigned long long>(umq_handle_), ret);
             if (i < UMQ_DESTROY_MAX_RETRIES - 1) {
                 usleep(UMQ_DESTROY_RETRY_INTERVAL_US);
             }
         }
         if (ret != UMQ_SUCCESS) {
-            UBS_VLOG_ERR("umq_destroy() failed after %d retries, local umq: %llu, ret: %d, "
+            UBS_VLOG_ERR("umq_destroy() failed after %d attempts, fd: %d, local umq: %llu, ret: %d, "
                          "URMA resources will leak\n",
-                         UMQ_DESTROY_MAX_RETRIES, static_cast<unsigned long long>(umq_handle_), ret);
+                         UMQ_DESTROY_MAX_RETRIES, raw_socket_, static_cast<unsigned long long>(umq_handle_), ret);
         }
         /**
          * (1) 暂时无需 DeleteSubUmq(): umq_handle_ 会在此处释放, share_umq_handle_ 无需在此处删除,
@@ -840,7 +837,7 @@ int UmqSocket::AddQbuf(umq_buf_t *qbuf)
         UBS_VLOG_ERR("AddQbuf failed, fd: %d, reason: rxQueue is null\n", raw_socket_);
         if (qbuf != nullptr) {
             int savedErrno = errno;
-            UmqApi::umq_buf_free(qbuf);
+            DiscardRxChain(GetReceiveBudget(), qbuf);
             errno = savedErrno;
         }
         return UBS_ERROR;
@@ -860,7 +857,10 @@ int UmqSocket::AddQbuf(umq_buf_t *qbuf)
         enqueue_ret = rxQueue->Enqueue(qbuf);
     }
     if (enqueue_ret != UmqBufferReceiveQueue::OpResult::OK) {
-        UBS_VLOG_ERR("AddQbuf failed, fd: %d, ret: %d\n", raw_socket_, static_cast<int>(enqueue_ret));
+        // CheckAndTriggerMeltdown already logged the connection and root cause.
+        if (!rxQueue->HasMeltdown()) {
+            UBS_VLOG_ERR("AddQbuf failed, fd: %d, ret: %d\n", raw_socket_, static_cast<int>(enqueue_ret));
+        }
         return UBS_ERROR;
     }
 
@@ -911,7 +911,7 @@ int UmqSocket::AddQbufBatch(umq_buf_t **bufs, int count)
     } else {
         enqueue_all();
     }
-    if (first_error != UmqBufferReceiveQueue::OpResult::OK) {
+    if (first_error != UmqBufferReceiveQueue::OpResult::OK && !rxQueue->HasMeltdown()) {
         UBS_VLOG_ERR("AddQbufBatch failed, fd: %d, ret: %d\n", raw_socket_, static_cast<int>(first_error));
     }
 
@@ -936,7 +936,9 @@ int UmqSocket::GetAndPopQbuf(umq_buf_t **buf, uint32_t max_buf_size)
     if (ret == UmqBufferReceiveQueue::OpResult::OK) {
         return dequeued_count;
     }
-    UBS_VLOG_ERR("GetAndPopQbuf failed, fd: %d, ret: %d\n", raw_socket_, static_cast<int>(ret));
+    if (!rxQueue->HasMeltdown()) {
+        UBS_VLOG_ERR("GetAndPopQbuf failed, fd: %d, ret: %d\n", raw_socket_, static_cast<int>(ret));
+    }
     errno = std::abs(static_cast<int>(ret));
     if (errno == 0) { /* 同上契约：任何 <0 返回都必须带非零 errno */
         errno = EIO;
@@ -1430,6 +1432,11 @@ bool UmqSocket::RxQueueEmpty()
 bool UmqSocket::HasRxQueueError()
 {
     return rxQueue != nullptr && rxQueue->HasError();
+}
+
+bool UmqSocket::HasRxQueueMeltdown()
+{
+    return rxQueue != nullptr && rxQueue->HasMeltdown();
 }
 
 } // namespace umq

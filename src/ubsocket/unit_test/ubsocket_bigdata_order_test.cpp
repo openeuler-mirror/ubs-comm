@@ -177,6 +177,50 @@ TEST(BigdataOrderTest, ValidateStandaloneReadQbufChain_ValidSingle_ReturnsTrue)
     EXPECT_EQ(tail, &qbuf);
 }
 
+TEST(BigdataOrderTest, ValidateStandaloneReadQbufChain_ReportsCapacityIncludingShortTail)
+{
+    constexpr uint32_t PAYLOAD = 100;
+    constexpr uint32_t HEAD_CAPACITY = 65664;
+    constexpr uint32_t TAIL_CAPACITY = 4224;
+    umq_buf_t head{}, tail{};
+    head.total_data_size = PAYLOAD;
+    head.data_size = PAYLOAD - 1;
+    head.buf_size = HEAD_CAPACITY;
+    head.qbuf_next = &tail;
+    tail.data_size = 1;
+    tail.buf_size = TAIL_CAPACITY;
+    umq_buf_t *actualTail = nullptr;
+    uint64_t bytes = 0;
+    ASSERT_TRUE(detail::ValidateStandaloneReadQbufChain(&head, PAYLOAD, &actualTail, &bytes));
+    EXPECT_EQ(actualTail, &tail);
+    EXPECT_EQ(bytes, HEAD_CAPACITY + TAIL_CAPACITY);
+}
+
+TEST(BigdataOrderTest, ValidateStandaloneReadQbufChain_InvalidLengthDoesNotReportPartialCapacity)
+{
+    constexpr uint32_t PAYLOAD = 100;
+    constexpr uint32_t BLOCK_CAPACITY = 4224;
+    umq_buf_t head{}, tail{}, extra{};
+    head.total_data_size = PAYLOAD;
+    head.data_size = PAYLOAD - 1;
+    head.buf_size = BLOCK_CAPACITY;
+    head.qbuf_next = &tail;
+    tail.buf_size = BLOCK_CAPACITY;
+    for (uint32_t tailLength : {0u, 2u}) {
+        tail.data_size = tailLength; // Underfilled or overfilled relative to the one remaining byte.
+        umq_buf_t *actualTail = &extra;
+        uint64_t bytes = BLOCK_CAPACITY;
+        EXPECT_FALSE(detail::ValidateStandaloneReadQbufChain(&head, PAYLOAD, &actualTail, &bytes));
+        EXPECT_EQ(actualTail, nullptr);
+        EXPECT_EQ(bytes, 0u);
+    }
+    tail.data_size = 1;
+    tail.qbuf_next = &extra; // Correct byte count must still reject an extra chained allocation.
+    uint64_t bytes = BLOCK_CAPACITY;
+    EXPECT_FALSE(detail::ValidateStandaloneReadQbufChain(&head, PAYLOAD, nullptr, &bytes));
+    EXPECT_EQ(bytes, 0u);
+}
+
 TEST(BigdataOrderTest, ValidateStandaloneReadQbufChain_TailHasNext_ReturnsFalse)
 {
     umq_buf_t qbuf = {}, extra = {};

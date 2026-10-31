@@ -1051,6 +1051,37 @@ TEST_F(UmqShareJfrEpollRunnerOpsTest, RxPollQuantum_DirectDispatch_QueuesAndFlus
     GlobalMockObject::verify();
 }
 
+TEST_F(UmqShareJfrEpollRunnerOpsTest, RxPollQuantum_MeltdownRejectedBuffer_StillNotifiesError)
+{
+    UmqShareJfrEpollRunnerOps ops;
+    UmqSocketPtr socket = MakeDataPlaneSocket();
+    socket->rxQueue.reset(new UmqBufferReceiveQueue(TEST_EVENT_FD));
+    socket->rxQueue->pending_error_ = UmqBufferReceiveQueue::OpResult::MELTDOWN_TRIGGERED;
+    ArraySet<Socket>::GetInstance().OverrideItem(TEST_EVENT_FD, socket.Get());
+    AsyncEventPoll eventPoll(TEST_EPOLL_FD);
+    epoll_data_t eventData{};
+    eventData.fd = TEST_EVENT_FD;
+    socket->SetAddedEpollFd(&eventPoll, eventData);
+    umq_buf_t input{};
+    input.alloc_state = 1;
+    auto *properties = reinterpret_cast<umq_buf_pro_t *>(input.qbuf_ext);
+    properties->umq_ctx = TEST_EVENT_FD;
+    g_pollBuf = &input;
+    MOCKER_CPP(::umq_poll).expects(once()).will(invoke(PollOneBuffer));
+    MOCKER_CPP(::umq_buf_alloc).expects(once()).will(returnValue(static_cast<umq_buf_t *>(nullptr)));
+    MOCKER_CPP(::umq_buf_free).expects(once());
+    MOCKER_CPP(::eventfd_write).expects(once()).will(returnValue(0));
+
+    EXPECT_TRUE(ops.RxPollQuantum(TEST_UMQ_HANDLE));
+    EXPECT_TRUE(socket->RxQueueEmpty());
+    umq_buf_t *out = nullptr;
+    EXPECT_EQ(socket->GetAndPopQbuf(&out, 1), UBS_ERROR);
+    EXPECT_EQ(errno, EPIPE);
+    socket->SetAddedEpollFd(nullptr, {});
+    socket->umq_handle_ = UMQ_INVALID_HANDLE;
+    GlobalMockObject::verify();
+}
+
 TEST_F(UmqShareJfrEpollRunnerOpsTest, ProcessShareJfrEvent_FcOnlyWithoutRearm_ReturnsOk)
 {
     UmqShareJfrEpollRunnerOps ops;

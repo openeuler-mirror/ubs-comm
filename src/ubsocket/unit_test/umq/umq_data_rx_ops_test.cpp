@@ -241,6 +241,7 @@ protected:
     /* 基础 qbuf/pro 对: status=0、无链、无 data, 用例按需覆盖字段 */
     umq_buf_t *MakeBaseQbuf()
     {
+        m_qbuf.headroom_size = sizeof(Block);
         return &m_qbuf;
     }
 
@@ -298,6 +299,7 @@ TEST_F(UmqDataRxOpsTest, DataToBlock_ValidQbuf_ReturnsBlock)
     Block *block = ops.DataToBlock(reinterpret_cast<void *>(TEST_FD));
     ASSERT_NE(block, nullptr);
     EXPECT_EQ(reinterpret_cast<char *>(block), buf_data);
+    ops.block_cache_.Flush();
     FreeBufData(buf_data);
 }
 
@@ -873,6 +875,7 @@ TEST_F(UmqDataRxOpsTest, PollRx_ShareJfrPath_PopsFromSocket)
     EXPECT_EQ(ret, 0);
     EXPECT_EQ(ops.block_cache_.GetCacheLen(), TEST_DATA_SIZE);
     GlobalSetting::UBS_ENABLE_SHARE_JFR = false;
+    ops.block_cache_.Flush();
     FreeBufData(buf_data);
 }
 
@@ -894,6 +897,7 @@ TEST_F(UmqDataRxOpsTest, PollRx_HappyPathNormalBuf_CachesData)
     EXPECT_EQ(ret, 0);
     EXPECT_EQ(ops.block_cache_.GetCacheLen(), TEST_DATA_SIZE);
     EXPECT_EQ(ops.poll_, true);
+    ops.block_cache_.Flush();
     FreeBufData(buf_data);
 }
 
@@ -915,6 +919,7 @@ TEST_F(UmqDataRxOpsTest, PollRx_TraceEnabledWithoutStatsMgr_NoTraceUpdate)
     EXPECT_EQ(ret, 0);
     EXPECT_EQ(ops.block_cache_.GetCacheLen(), TEST_DATA_SIZE);
     GlobalSetting::UBS_MONITOR_ENABLE = false;
+    ops.block_cache_.Flush();
     FreeBufData(buf_data);
 }
 
@@ -954,6 +959,7 @@ TEST_F(UmqDataRxOpsTest, PollRx_GetAndAckEventOk_ResetsFlag)
     EXPECT_EQ(ret, 0);
     EXPECT_EQ(ops.get_and_ack_event_, false);
     EXPECT_EQ(ops.ack_event_num_, 1);
+    ops.block_cache_.Flush();
     FreeBufData(buf_data);
 }
 
@@ -1021,7 +1027,7 @@ TEST_F(UmqDataRxOpsTest, PollRx_ProbePacketWithChainNext_WarnsAndFrees)
 
     int ret = ops.PollRx(sock);
     EXPECT_EQ(ret, 0);
-    EXPECT_EQ(g_bufFreeCount, 1);
+    EXPECT_EQ(g_bufFreeCount, 2);
     EXPECT_EQ(ops.block_cache_.GetCacheLen(), 0);
 }
 
@@ -1172,6 +1178,29 @@ TEST_F(UmqDataRxOpsTest, PollRx_MultipleBufsMixed_HandlesBoth)
     EXPECT_EQ(g_bufFreeCount, 1);
     EXPECT_EQ(g_shutdownCallCount, 1);
     EXPECT_EQ(umqSock->State(), SOCK_STAT_CLOSE);
+    ops.block_cache_.Flush();
     FreeBufData(buf_data);
 }
 } // namespace
+
+TEST_F(UmqDataRxOpsTest, FlushRx_CachedDataWithoutLiveSocket_FreesOnce)
+{
+    char *data = AllocBufData(TEST_DATA_SIZE);
+    MOCKER_CPP(::ubsocket_iobuf_deallocate).expects(once());
+    MOCKER_CPP(::umq_poll).expects(never());
+    {
+        DataRxOps ops = MakeOps();
+        ops.block_cache_.Insert(data, TEST_DATA_SIZE);
+        EXPECT_EQ(ops.block_cache_.GetCacheLen(), TEST_DATA_SIZE);
+
+        // With no posted RX buffers, FlushRx releases the cache before touching the socket.
+        ops.FlushRx(nullptr, 0);
+        EXPECT_EQ(ops.block_cache_.GetCacheLen(), 0);
+
+        // Explicit cleanup is idempotent; the default destructor does not flush the cache.
+        ops.FlushRx(nullptr, 0);
+        EXPECT_EQ(ops.block_cache_.GetCacheLen(), 0);
+    }
+    FreeBufData(data);
+    GlobalMockObject::verify();
+}
