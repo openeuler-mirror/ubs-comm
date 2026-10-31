@@ -19,6 +19,7 @@
 #include <algorithm>
 #include <iterator>
 
+#include "common/ubsocket_defines.h"
 #include "common/ubsocket_lock.h"
 #include "common/ubsocket_logger.h"
 #include "common/ubsocket_port_cooldown.h"
@@ -219,6 +220,56 @@ void TxCqePoller::DrainDeferred() noexcept
     }
     if (released >= kDeferredDrainReportThreshold) {
         UBS_VLOG_DEBUG("deferred release drained %zu sockets in one round\n", released);
+    }
+    /* 锁外重试销毁内联路径失败的 umq handle（原 3 次 + 500ms 策略）。 */
+    DrainDeferredUmqDestroy();
+}
+
+void TxCqePoller::DeferUmqDestroy(uint64_t umq_handle) noexcept
+{
+    if (umq_handle == UMQ_INVALID_HANDLE) {
+        return;
+    }
+    {
+        std::lock_guard<std::mutex> lk(deferred_umq_mutex_);
+        deferred_umq_.push_back(umq_handle);
+    }
+    UBS_VLOG_WARN("umq_destroy deferred to reaper (lock-free retry), local umq: %llu\n",
+                  static_cast<unsigned long long>(umq_handle));
+    NotifyDeferred();
+}
+
+void TxCqePoller::DrainDeferredUmqDestroy() noexcept
+{
+    std::vector<uint64_t> batch;
+    {
+        std::lock_guard<std::mutex> lk(deferred_umq_mutex_);
+        if (deferred_umq_.empty()) {
+            return;
+        }
+        batch.swap(deferred_umq_);
+    }
+    for (uint64_t umq_handle : batch) {
+        int ret = UMQ_FAIL;
+        for (int i = 0; i < UMQ_DESTROY_MAX_RETRIES; ++i) {
+            {
+                std::unique_lock<std::mutex> lk(tx_pool_touch_mutex_);
+                ret = UmqApi::umq_destroy(umq_handle);
+            }
+            if (ret == UMQ_SUCCESS) {
+                break;
+            }
+            UBS_VLOG_ERR("deferred umq_destroy retry %d/%d failed, local umq: %llu, ret: %d\n", i + 1,
+                         UMQ_DESTROY_MAX_RETRIES, static_cast<unsigned long long>(umq_handle), ret);
+            if (i < UMQ_DESTROY_MAX_RETRIES - 1) {
+                usleep(UMQ_DESTROY_RETRY_INTERVAL_US);
+            }
+        }
+        if (ret != UMQ_SUCCESS) {
+            UBS_VLOG_ERR("deferred umq_destroy failed after %d retries, local umq: %llu, ret: %d, "
+                         "URMA resources will leak\n",
+                         UMQ_DESTROY_MAX_RETRIES, static_cast<unsigned long long>(umq_handle), ret);
+        }
     }
 }
 
@@ -1229,6 +1280,13 @@ bool TxCqePoller::RetireSweep() noexcept
         bool done = true;
         {
             std::lock_guard<std::mutex> pool_lk(tx_pool_touch_mutex_);
+            /* RetireStep 可能收割 CQE 并内联析构（FinalizeIo -> ~UmqSocket），
+             * 此刻本线程已持池锁，需让销毁路径据此跳过再次加锁。 */
+            const bool prev_pool_held = TxPoolLockHeldByThisThread();
+            SetTxPoolLockHeldByThisThread(true);
+            auto pool_held_guard = MakeScopeExit([this, prev_pool_held]() {
+                SetTxPoolLockHeldByThisThread(prev_pool_held);
+            });
             if (umqSock != nullptr) {
                 done = exiting || umqSock->RetireStep() || now_ms >= entry.deadline_ms;
             }
@@ -1368,6 +1426,10 @@ void TxCqePoller::StopReaper()
         }
     }
     leftovers.clear();
+    /* 停机兜底：排空内联析构失败而暂存的 umq handle（锁外按原重试策略销毁，
+     * 避免随进程退出永久泄漏）。Stop() 先于 UmqBackend::UnInit()，此处 umq
+     * API 仍有效。 */
+    DrainDeferredUmqDestroy();
 }
 
 void TxCqePoller::DrainTimerFd() noexcept
@@ -1399,6 +1461,9 @@ void TxCqePoller::PollAllSockets() noexcept
     if (!pool_lk.owns_lock()) {
         return;
     }
+    const bool prev_pool_held = TxPoolLockHeldByThisThread();
+    SetTxPoolLockHeldByThisThread(true);
+    auto pool_held_guard = MakeScopeExit([this, prev_pool_held]() { SetTxPoolLockHeldByThisThread(prev_pool_held); });
 
     /* Legacy 1ms tick: always drain to empty (quick_poll=false). The
      * returned progress only feeds the unified active loop's backoff,
@@ -1517,6 +1582,9 @@ bool TxCqePoller::TxSweepOnce(bool sweep_orphan, bool quick_poll) noexcept
     if (!pool_lk.owns_lock()) {
         return false;
     }
+    const bool prev_pool_held = TxPoolLockHeldByThisThread();
+    SetTxPoolLockHeldByThisThread(true);
+    auto pool_held_guard = MakeScopeExit([this, prev_pool_held]() { SetTxPoolLockHeldByThisThread(prev_pool_held); });
 
     /* The shared sweep skeleton (drain -> sweep -> compact in place) lives
      * in SweepActiveSet; quick_poll selects QuickPollTx vs ForceDrainTx. */

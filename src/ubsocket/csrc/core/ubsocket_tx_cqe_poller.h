@@ -288,6 +288,21 @@ public:
     {
         TxReapingSlot() = reaping;
     }
+    /// @brief 当前线程是否真正持有 tx_pool_touch_mutex_（区别于
+    ///        TxReapingInProgress：后者在 writev 的 CQE 收割路径也为 true，
+    ///        但那条路径并不持池锁）。销毁路径据此判断是否需要跳过加锁，
+    ///        避免在已持锁线程上再次 lock 非递归锁导致自死锁。
+    bool TxPoolLockHeldByThisThread() const noexcept
+    {
+        return TxPoolLockHeldSlot();
+    }
+    void SetTxPoolLockHeldByThisThread(bool held) noexcept
+    {
+        TxPoolLockHeldSlot() = held;
+    }
+    /// @brief 内联析构路径上 umq_destroy 失败时，把独立 handle 交给 reaper 在
+    ///        锁外用原「3 次 + 500ms」重试销毁，避免持池锁重试/资源泄漏。
+    void DeferUmqDestroy(uint64_t umq_handle) noexcept;
     /// @brief Whether the TX poller / reaper is running. Teardown paths use
     ///        this to decide POOL-mode handling: if started, residual CQEs are
     ///        reclaimed by SweepOrphanPools (arm the orphan gate); if not
@@ -451,6 +466,14 @@ private:
         return reaping;
     }
 
+    /* 独立的 thread-local 槽位：仅表示"本线程持有 tx_pool_touch_mutex_"。
+     * 与 TxReapingSlot 分开，避免 writev 收割路径（不持锁）被误判为持锁。 */
+    static bool &TxPoolLockHeldSlot()
+    {
+        thread_local bool held = false;
+        return held;
+    }
+
     /// @brief Reaper thread body: wait for retired sockets, then run paced
     ///        RetireSweep rounds until the list is empty or stop is requested.
     void ReaperLoop() noexcept;
@@ -458,6 +481,8 @@ private:
     /// Drop deferred references outside tx_pool_touch_mutex_: their final
     /// release may invoke socket teardown, which acquires that lock internally.
     void DrainDeferred() noexcept;
+    /// 锁外重试销毁 DeferUmqDestroy() 暂存的 umq handle。
+    void DrainDeferredUmqDestroy() noexcept;
     static void DeferredNotifierThunk(void *ctx) noexcept;
     /* No periodic wake: the notify path cannot lose a wake-up (deferred_signal_ is
      * set under retire_mutex_, the same mutex the wait predicate reads), and a
@@ -466,6 +491,10 @@ private:
      * ArraySet's mutex may already be gone. */
     static constexpr size_t kDeferredDrainReportThreshold = 1024;
     bool deferred_signal_ = false; /* guarded by retire_mutex_ */
+    /* 内联析构路径 umq_destroy 失败的独立 handle（umq queue 指针，不依赖
+     * UmqSocket 对象），由 reaper 在锁外按原重试策略销毁。 */
+    std::mutex deferred_umq_mutex_;
+    std::vector<uint64_t> deferred_umq_;
     void StopReaper();
     /* orphan_main_umqs_: main umq handles registered by UmqTransportPool
      * for round-robin orphan CQE sweep (POOL mode, flag=ON). Replaces the
