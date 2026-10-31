@@ -14,6 +14,8 @@
 namespace ock {
 namespace ubs {
 std::mutex GlobalSetting::MUTEX;
+uint64_t GlobalSetting::UBS_MAX_SEND_BUF_SIZE = 16ULL * 1024 * 1024;
+uint64_t GlobalSetting::UBS_MAX_RECV_BUF_SIZE = 16ULL * 1024 * 1024;
 uint32_t GlobalSetting::UBS_ALLOWED_PROTOCOL = 0; /* no protocol by default */
 bool GlobalSetting::UBS_NATIVE_TCP_MODE = false;  /* use ubsocket by default */
 bool GlobalSetting::UBS_MONITOR_ENABLE = true;
@@ -57,7 +59,7 @@ bool GlobalSetting::UBS_RNR_BACKPRESSURE_ENABLED = true;      /* rnr backpressur
 uint32_t GlobalSetting::UBS_RX_BATCH_PRINT_THRESHOLD = 1000;  /* rx high-water batch print threshold */
 uint32_t GlobalSetting::UBS_RNR_FATAL_TIMEOUT_MS = 60000;       /* rnr block fatal timeout ms, 0 = disabled */
 bool GlobalSetting::UBS_READ_GEN_CHECK_ENABLED = false;       /* design §6: gradual rollout, default off */
-uint32_t GlobalSetting::UBS_BIG_PIN_TIMEOUT_MARGIN_MS = 1000; /* design §6: brpc times out first */
+uint32_t GlobalSetting::UBS_BIG_PIN_TIMEOUT_MARGIN_MS = 60000; /* design §6: brpc times out first */
 uint32_t GlobalSetting::UBS_GRACE_MS = 100;                   /* design §4.3: two-stage release grace */
 uint32_t GlobalSetting::UBS_BIG_CTRL_RESERVED_SLOTS = 4;      /* SQ slots reserved for ctrl frames; 0 = off (default 4) */
 uint32_t GlobalSetting::UBS_BIG_BUF_ALLOC_TIMEOUT_MS = 1;    /* dest alloc 超时(ms); 0 = 无限阻塞等池 */
@@ -102,6 +104,8 @@ uint32_t GlobalSetting::UBS_EPOLL_RESERVE_CAP_MAX = 45000;  /* epoll mapper rese
 #define ENV_ENABLE_SHARE_JFR "UBSOCKET_SHARE_JFR_ENABLE"
 #define ENV_UBS_RX_DEPTH "UBSOCKET_RX_DEPTH"
 #define ENV_UBS_TX_DEPTH "UBSOCKET_TX_DEPTH"
+#define ENV_MAX_SEND_BUF_SIZE "UBSOCKET_MAX_SEND_BUF_SIZE"
+#define ENV_MAX_RECV_BUF_SIZE "UBSOCKET_MAX_RECV_BUF_SIZE"
 #define ENV_UBS_HAND_SHAKE_MODE "UBSOCKET_UB_HANDSHAKE_MODE"
 #define ENV_UBS_THREAD_POOL_SIZE "UBSOCKET_ASYNC_ACCEPT_THREAD_NUM"
 #define ENV_PROF_ENABLE "UBSOCKET_PROF_ENABLE"
@@ -167,6 +171,8 @@ void GlobalSetting::AddRules() noexcept
         {ENV_ASYNC_EPOLL, false, 1, 1L},
         {ENV_UBS_RX_DEPTH, false, 2, UINT32_MAX},
         {ENV_UBS_TX_DEPTH, false, 2, UINT32_MAX},
+        {ENV_MAX_SEND_BUF_SIZE, false, 0, INT64_MAX},
+        {ENV_MAX_RECV_BUF_SIZE, false, 0, INT64_MAX},
         {ENV_PROF_DUMP_INTERVAL_MIN, false, 1, 5},
         {ENV_MONITOR_INTERVAL, false, UBSOCKET_TRACE_TIME_MIN, UBSOCKET_TRACE_TIME_MAX},
         {ENV_MONITOR_FILE_SIZE, false, UBSOCKET_TRACE_FILE_SIZE_MIN, UBSOCKET_TRACE_FILE_SIZE_MAX},
@@ -301,6 +307,12 @@ Result GlobalSetting::LoadEnv() noexcept
     std::string strEnvValue;
 
     /* load from env */
+    if (GetEnvAndValidate(ENV_MAX_SEND_BUF_SIZE, envValue)) {
+        UBS_MAX_SEND_BUF_SIZE = static_cast<uint64_t>(envValue);
+    }
+    if (GetEnvAndValidate(ENV_MAX_RECV_BUF_SIZE, envValue)) {
+        UBS_MAX_RECV_BUF_SIZE = static_cast<uint64_t>(envValue);
+    }
     if (GetEnvAndValidate(ENV_MONITOR_ENABLE, strEnvValue)) {
         UBS_MONITOR_ENABLE = Func::BoolFromStr(strEnvValue);
     }

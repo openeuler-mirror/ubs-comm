@@ -272,6 +272,7 @@ static ALWAYS_INLINE void umq_huge_qbuf_alloc_data_with_split(huge_pool_t *pool,
         cur_node->headroom_size = headroom_size_temp;
         cur_node->total_data_size = total_data_size;
         cur_node->first_fragment = first_fragment;
+        cur_node->rsvd1 = 0;
         cur_node->data_size = remaining_size >= max_data_capacity ? max_data_capacity : remaining_size;
         remaining_size -= cur_node->data_size;
         if (remaining_size == 0) {
@@ -320,6 +321,7 @@ static ALWAYS_INLINE void umq_huge_qbuf_alloc_data_with_combine(huge_pool_t *poo
         cur_node->headroom_size = headroom_size_temp;
         cur_node->total_data_size = total_data_size;
         cur_node->first_fragment = first_fragment;
+        cur_node->rsvd1 = 0;
         cur_node->data_size = remaining_size >= max_data_capacity ? max_data_capacity : remaining_size;
         remaining_size -= cur_node->data_size;
         if (remaining_size == 0) {

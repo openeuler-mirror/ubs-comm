@@ -11,12 +11,15 @@
 #include "core/umq/umq_buffer_receive_queue.h"
 
 #include <cstring>
+#include <string>
+#include <thread>
 #include <vector>
 
 #include <gtest/gtest.h>
 #include <mockcpp/mockcpp.hpp>
 
 #include "common/ubsocket_global_setting.h"
+#include "common/ubsocket_logger.h"
 #include "core/umq/umq_setting.h"
 #include "under_api/dl_umq_api.h"
 
@@ -25,6 +28,14 @@ using namespace umq;
 
 namespace {
 static int g_bufFreeCallCount = 0;
+static std::vector<std::string> g_queueLogs;
+
+static void CaptureQueueLog(int level, const char *msg, const char *, int)
+{
+    if (level >= LEVEL_WARN) {
+        g_queueLogs.emplace_back(msg);
+    }
+}
 
 static void MockBufFreeCount(umq_buf_t *qbuf)
 {
@@ -60,6 +71,8 @@ static const uint32_t TEST_CHAIN_LEN = 3;      /* MakeChain 链片段数 */
 static const uint32_t TEST_DEQUEUE_COUNT_SENTINEL = 99;
 /* 断链起始时间哨兵: 拨到过去的非零值, 使 now - start 必然超过超时阈值 */
 static const uint64_t TEST_OOO_START_TIME_PAST = 1;
+static const int TEST_QUEUE_FD = 42;
+static const int TEST_OTHER_QUEUE_FD = 43;
 } // namespace
 
 class UmqBufferReceiveQueueTest : public ::testing::Test {
@@ -71,6 +84,11 @@ protected:
         m_savedRxDepth = GlobalSetting::UBS_RX_DEPTH;
         m_savedTransMode = UmqSetting::UMQ_UB_TRANS_MODE;
         m_savedO3TimeoutMs = UmqSetting::UMQ_O3_TIMEOUT_MS;
+        m_savedLogLevel = Logger::Instance().GetLogLevel();
+        m_savedLogFunction = Logger::Instance().mLogFunc;
+        g_queueLogs.clear();
+        Logger::Instance().SetLogLevel(LEVEL_WARN);
+        Logger::Instance().SetExternalLogFunction(CaptureQueueLog);
         MOCKER_CPP(::umq_buf_free).stubs().will(invoke(MockBufFreeCount));
     }
 
@@ -79,6 +97,8 @@ protected:
         GlobalSetting::UBS_RX_DEPTH = m_savedRxDepth;
         UmqSetting::UMQ_UB_TRANS_MODE = m_savedTransMode;
         UmqSetting::UMQ_O3_TIMEOUT_MS = m_savedO3TimeoutMs;
+        Logger::Instance().SetExternalLogFunction(m_savedLogFunction);
+        Logger::Instance().SetLogLevel(m_savedLogLevel);
         errno = 0;
         GlobalMockObject::verify();
     }
@@ -125,6 +145,8 @@ private:
     uint32_t m_savedRxDepth{0};
     ub_trans_mode m_savedTransMode{RC_TP};
     uint64_t m_savedO3TimeoutMs{0};
+    int m_savedLogLevel{LEVEL_INFO};
+    ExternalLog m_savedLogFunction{nullptr};
 };
 
 // ==================== 构造 / O3 深度 ====================
@@ -160,9 +182,11 @@ TEST_F(UmqBufferReceiveQueueTest, Constructor_O3ModeLargeRx_O3DepthNextPow2OfRxD
 TEST_F(UmqBufferReceiveQueueTest, Enqueue_NullBuffer_ReturnsError)
 {
     SetNonO3Mode(TEST_RX_DEPTH_SMALL);
-    UmqBufferReceiveQueue queue;
+    UmqBufferReceiveQueue queue(TEST_QUEUE_FD);
     EXPECT_EQ(queue.Enqueue(nullptr), UmqBufferReceiveQueue::OpResult::ERROR);
     EXPECT_EQ(g_bufFreeCallCount, 0);
+    ASSERT_EQ(g_queueLogs.size(), 1U);
+    EXPECT_NE(g_queueLogs[0].find("fd: " + std::to_string(TEST_QUEUE_FD)), std::string::npos);
 }
 
 TEST_F(UmqBufferReceiveQueueTest, Enqueue_AfterShutdown_FreeAndReturnsError)
@@ -503,7 +527,7 @@ TEST_F(UmqBufferReceiveQueueTest, Enqueue_GapEqualsMaxOooGap_OooQueued)
 TEST_F(UmqBufferReceiveQueueTest, Enqueue_GapExceedsMaxOooGapNoHeap_MeltdownTriggered)
 {
     SetO3Mode(TEST_RX_DEPTH_SMALL); /* max_ooo_gap = 2 */
-    UmqBufferReceiveQueue queue;
+    UmqBufferReceiveQueue queue(TEST_QUEUE_FD);
     /* 首包即超 gap: 堆未创建(懒创建) → 直接熔断, 不产生堆 */
     umq_buf_t *buf = InitBuf(&m_bufs[0], TEST_SN_GAP_THREE);
     EXPECT_EQ(queue.Enqueue(buf), UmqBufferReceiveQueue::OpResult::MELTDOWN_TRIGGERED);
@@ -511,6 +535,11 @@ TEST_F(UmqBufferReceiveQueueTest, Enqueue_GapExceedsMaxOooGapNoHeap_MeltdownTrig
     EXPECT_EQ(queue.out_of_order_queue, nullptr);
     EXPECT_EQ(queue.m_ooo_start_time_ns, 0ULL);
     EXPECT_EQ(queue.m_expect_sn, 0U);
+    ASSERT_EQ(g_queueLogs.size(), 2U); // One cause log and one packet dump for the triggering buffer.
+    EXPECT_NE(g_queueLogs[0].find("fd: " + std::to_string(TEST_QUEUE_FD)), std::string::npos);
+    EXPECT_NE(g_queueLogs[0].find("reason: gap_exceeded"), std::string::npos);
+    EXPECT_NE(g_queueLogs[0].find("expect_sn: 0, recv_sn: 3, gap: 3, max_gap: 2"), std::string::npos);
+    EXPECT_NE(g_queueLogs[1].find("Meltdown buffer dump: fd: " + std::to_string(TEST_QUEUE_FD)), std::string::npos);
 }
 
 TEST_F(UmqBufferReceiveQueueTest, Enqueue_MeltdownGapExceeded_DropsOooHeapKeepsExpect)
@@ -601,7 +630,7 @@ TEST_F(UmqBufferReceiveQueueTest, Enqueue_OooTimeoutExceeded_MeltdownTriggered)
 {
     SetO3Mode(TEST_RX_DEPTH_MIN);
     UmqSetting::UMQ_O3_TIMEOUT_MS = 50; /* m_ooo_timeout_ns = 50ms, 构造时固化 */
-    UmqBufferReceiveQueue queue;
+    UmqBufferReceiveQueue queue(TEST_OTHER_QUEUE_FD);
     EXPECT_EQ(queue.Enqueue(InitBuf(&m_bufs[0], TEST_SN_GAP_ONE)), UmqBufferReceiveQueue::OpResult::OK);
     /* 白盒: 把断链起始时间拨到过去, 模拟超过 50ms 超时 */
     queue.m_ooo_start_time_ns = TEST_OOO_START_TIME_PAST;
@@ -612,6 +641,14 @@ TEST_F(UmqBufferReceiveQueueTest, Enqueue_OooTimeoutExceeded_MeltdownTriggered)
     EXPECT_EQ(static_cast<UmqBufferReceiveQueue::OpResult>(queue.pending_error_),
               UmqBufferReceiveQueue::OpResult::MELTDOWN_TRIGGERED);
     EXPECT_EQ(queue.m_ooo_start_time_ns, 0ULL);
+
+    ASSERT_EQ(g_queueLogs.size(), 2U); // One cause log and one packet dump for the triggering buffer.
+    EXPECT_NE(g_queueLogs[0].find("fd: " + std::to_string(TEST_OTHER_QUEUE_FD)), std::string::npos);
+    EXPECT_NE(g_queueLogs[0].find("reason: ooo_timeout"), std::string::npos);
+    EXPECT_NE(g_queueLogs[0].find("expect_sn: 0, recv_sn: 1"), std::string::npos);
+    EXPECT_NE(g_queueLogs[0].find("timeout_ns: 50000000"), std::string::npos);
+    EXPECT_NE(g_queueLogs[1].find("Meltdown buffer dump: fd: " + std::to_string(TEST_OTHER_QUEUE_FD)),
+              std::string::npos);
 
     /* pending_error_ 已置位: 乱序堆的 sn=1 已随熔断丢弃, 后续出队返回熔断错误 */
     umq_buf_t *out[TEST_DEQUEUE_BATCH] = {nullptr};
@@ -823,4 +860,146 @@ TEST_F(UmqBufferReceiveQueueTest, IntrusiveQueue_UnboundedPush_PopTracksSize)
     EXPECT_EQ(queue.PopBatch(out, TEST_BUF_SLOTS), TEST_BUF_SLOTS);
     EXPECT_EQ(queue.Size(), 0U);
     EXPECT_TRUE(queue.Empty());
+}
+
+TEST_F(UmqBufferReceiveQueueTest, ReceiveBudget_ReadyAndOooCleanupRefundOriginalConnection)
+{
+    SetO3Mode(TEST_RX_DEPTH_LARGE);
+    auto budget = MemoryBudget::Create(0, 0);
+    auto reused = MemoryBudget::Create(0, 0);
+    {
+        UmqBufferReceiveQueue queue(TEST_QUEUE_FD, budget);
+        auto *ready = InitBuf(&m_bufs[0], 0);
+        auto *ooo = MakeChain(&m_bufs[1], 2, 2);
+        {
+            const auto guard = budget->CheckRxAdmission(10);
+            ASSERT_EQ(guard, MemoryAdmission::ACCEPTED);
+            ASSERT_TRUE(budget->ChargeRx(4224 + 2 * 65664));
+            for (int i = 0; i < 3; ++i) {
+                m_bufs[i].buf_size = i == 0 ? 4224 : 65664;
+                MarkRxCharged(&m_bufs[i]);
+            }
+        }
+        EXPECT_EQ(queue.Enqueue(ready), UmqBufferReceiveQueue::OpResult::OK);
+        EXPECT_EQ(queue.Enqueue(ooo), UmqBufferReceiveQueue::OpResult::OK);
+        EXPECT_EQ(budget->RxLiveBytes(), 135552u);
+    }
+    EXPECT_EQ(budget->RxLiveBytes(), 0u);
+    EXPECT_EQ(reused->RxLiveBytes(), 0u);
+    EXPECT_EQ(g_bufFreeCallCount, 3);
+}
+
+TEST_F(UmqBufferReceiveQueueTest, ReceiveBudget_StaleAndShutdownRejectRefundEntireChain)
+{
+    SetO3Mode(TEST_RX_DEPTH_LARGE);
+    auto budget = MemoryBudget::Create(0, 0);
+    UmqBufferReceiveQueue queue(TEST_QUEUE_FD, budget);
+    queue.m_expect_sn = 2;
+    for (int attempt = 0; attempt < 2; ++attempt) {
+        auto *chain = MakeChain(m_bufs, 2, 0);
+        {
+            const auto guard = budget->CheckRxAdmission(10);
+            ASSERT_EQ(guard, MemoryAdmission::ACCEPTED);
+            ASSERT_TRUE(budget->ChargeRx(2 * 4224));
+            for (int i = 0; i < 2; ++i) {
+                m_bufs[i].buf_size = 4224;
+                MarkRxCharged(&m_bufs[i]);
+            }
+        }
+        if (attempt != 0) {
+            queue.is_shutdown_ = true;
+        }
+        queue.Enqueue(chain);
+        EXPECT_EQ(budget->RxLiveBytes(), 0u);
+        EXPECT_FALSE(HasRxCharge(&m_bufs[0]));
+        EXPECT_FALSE(HasRxCharge(&m_bufs[1]));
+    }
+    EXPECT_EQ(g_bufFreeCallCount, 4);
+}
+
+TEST_F(UmqBufferReceiveQueueTest, ReceiveBudget_MeltdownRefundsRejectedBlocksAndDestructionDrainsReady)
+{
+    SetO3Mode(TEST_RX_DEPTH_SMALL);
+    auto budget = MemoryBudget::Create(0, 0);
+    {
+        UmqBufferReceiveQueue queue(TEST_QUEUE_FD, budget);
+        for (int i = 0; i < 3; ++i) {
+            InitBuf(&m_bufs[i], i == 0 ? 0 : 10 + i);
+            m_bufs[i].buf_size = 65664;
+            const auto guard = budget->CheckRxAdmission(10);
+            ASSERT_EQ(guard, MemoryAdmission::ACCEPTED);
+            ASSERT_TRUE(budget->ChargeRx(m_bufs[i].buf_size));
+            MarkRxCharged(&m_bufs[i]);
+        }
+        EXPECT_EQ(queue.Enqueue(&m_bufs[0]), UmqBufferReceiveQueue::OpResult::OK);
+        EXPECT_EQ(queue.Enqueue(&m_bufs[1]), UmqBufferReceiveQueue::OpResult::MELTDOWN_TRIGGERED);
+        EXPECT_EQ(budget->RxLiveBytes(), 2 * 65664u);
+        EXPECT_EQ(queue.Enqueue(&m_bufs[2]), UmqBufferReceiveQueue::OpResult::MELTDOWN_TRIGGERED);
+        EXPECT_EQ(budget->RxLiveBytes(), 65664u);
+        queue.Shutdown();
+        EXPECT_EQ(budget->RxLiveBytes(), 65664u); // Shutdown stops access; destruction owns cleanup.
+    }
+    EXPECT_EQ(budget->RxLiveBytes(), 0u);
+    EXPECT_EQ(g_bufFreeCallCount, 3);
+}
+
+TEST_F(UmqBufferReceiveQueueTest, ReceiveBudget_ReadyFull_RefundsRejectedSuffixAndDrainsAcceptedPrefix)
+{
+    constexpr uint64_t blockBytes = 65664;
+    for (bool ordered : {false, true}) {
+        ordered ? SetO3Mode(TEST_RX_DEPTH_SMALL) : SetNonO3Mode(TEST_RX_DEPTH_SMALL);
+        auto budget = MemoryBudget::Create(0, 0);
+        const int freedBefore = g_bufFreeCallCount;
+        {
+            UmqBufferReceiveQueue queue(TEST_QUEUE_FD, budget); // capacity 4
+            ASSERT_EQ(queue.Enqueue(InitBuf(&m_bufs[0], 0)), UmqBufferReceiveQueue::OpResult::OK);
+            ASSERT_EQ(queue.Enqueue(InitBuf(&m_bufs[1], 1)), UmqBufferReceiveQueue::OpResult::OK);
+            auto *chain = MakeChain(&m_bufs[2], 4, 2);
+            {
+                const auto guard = budget->CheckRxAdmission(4 * blockBytes);
+                ASSERT_EQ(guard, MemoryAdmission::ACCEPTED);
+                ASSERT_TRUE(budget->ChargeRx(4 * blockBytes));
+                for (int i = 2; i < 6; ++i) {
+                    m_bufs[i].buf_size = blockBytes;
+                    MarkRxCharged(&m_bufs[i]);
+                }
+            }
+            EXPECT_EQ(queue.Enqueue(chain), UmqBufferReceiveQueue::OpResult::QUEUE_FULL);
+            EXPECT_EQ(budget->RxLiveBytes(), 2 * blockBytes);
+            EXPECT_EQ(g_bufFreeCallCount - freedBefore, 2);
+            EXPECT_FALSE(HasRxCharge(&m_bufs[4]));
+            EXPECT_FALSE(HasRxCharge(&m_bufs[5]));
+        }
+        EXPECT_EQ(budget->RxLiveBytes(), 0u);
+        EXPECT_EQ(g_bufFreeCallCount - freedBefore, 6);
+    }
+}
+
+TEST_F(UmqBufferReceiveQueueTest, ReceiveBudget_OooDrainIntoFullReady_RefundsRejectedChain)
+{
+    SetO3Mode(TEST_RX_DEPTH_SMALL);
+    constexpr uint64_t blockBytes = 65664;
+    auto budget = MemoryBudget::Create(0, 0);
+    {
+        UmqBufferReceiveQueue queue(TEST_QUEUE_FD, budget); // capacity 4
+        for (uint32_t i = 0; i < 3; ++i) {
+            ASSERT_EQ(queue.Enqueue(InitBuf(&m_bufs[i], i)), UmqBufferReceiveQueue::OpResult::OK);
+        }
+        auto *chain = MakeChain(&m_bufs[4], 2, 4);
+        {
+            const auto guard = budget->CheckRxAdmission(2 * blockBytes);
+            ASSERT_EQ(guard, MemoryAdmission::ACCEPTED);
+            ASSERT_TRUE(budget->ChargeRx(2 * blockBytes));
+            for (int i = 4; i < 6; ++i) {
+                m_bufs[i].buf_size = blockBytes;
+                MarkRxCharged(&m_bufs[i]);
+            }
+        }
+        ASSERT_EQ(queue.Enqueue(chain), UmqBufferReceiveQueue::OpResult::OK);
+        EXPECT_EQ(budget->RxLiveBytes(), 2 * blockBytes);
+        EXPECT_EQ(queue.Enqueue(InitBuf(&m_bufs[3], 3)), UmqBufferReceiveQueue::OpResult::QUEUE_FULL);
+        EXPECT_EQ(budget->RxLiveBytes(), 0u);
+        EXPECT_EQ(g_bufFreeCallCount, 2);
+    }
+    EXPECT_EQ(g_bufFreeCallCount, 6);
 }

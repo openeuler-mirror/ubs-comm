@@ -443,9 +443,12 @@ public:
      * warranted for this run. */
     int AddQbufBatch(umq_buf_t **bufs, int count);
     int GetAndPopQbuf(umq_buf_t **buf, uint32_t max_buf_size);
+    bool CreateReceiveQueue();
+    std::shared_ptr<MemoryBudget> GetReceiveBudget() const;
     void FlushRxQueue();
     bool RxQueueEmpty();
     bool HasRxQueueError();
+    bool HasRxQueueMeltdown();
     Result CheckDevAdd(const umq_eid_t &conn_eid);
 
     std::tuple<const umq_port_id_t *, std::size_t> GetUsedPorts() const;

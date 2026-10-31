@@ -95,23 +95,47 @@ inline umq_buf_t *FindReadWrTail(umq_buf_t *head)
     return nullptr;
 }
 
-inline bool ValidateStandaloneReadQbufChain(umq_buf_t *head, uint64_t expected_total, umq_buf_t **tail_out)
+inline bool ValidateStandaloneReadQbufChain(umq_buf_t *head, uint64_t expected_total, umq_buf_t **tail_out,
+                                          uint64_t *allocation_bytes_out = nullptr)
 {
     if (tail_out != nullptr) {
         *tail_out = nullptr;
+    }
+    if (allocation_bytes_out != nullptr) {
+        *allocation_bytes_out = 0;
     }
     if (head == nullptr || head->total_data_size != expected_total) {
         return false;
     }
 
-    umq_buf_t *tail = FindReadWrTail(head);
-    if (tail == nullptr || tail->qbuf_next != nullptr) {
-        return false;
+    // Validate the standalone chain and collect its capacity in the same traversal.
+    uint64_t remaining = expected_total;
+    uint64_t allocation_bytes = 0;
+    for (auto *buf = head; buf != nullptr; buf = buf->qbuf_next) {
+        if (buf->data_size == 0 || buf->data_size > remaining) {
+            return false;
+        }
+        remaining -= buf->data_size;
+        if (allocation_bytes_out != nullptr) {
+            if (buf->buf_size > UINT64_MAX - allocation_bytes) {
+                return false;
+            }
+            allocation_bytes += buf->buf_size;
+        }
+        if (remaining == 0) {
+            if (buf->qbuf_next != nullptr) {
+                return false;
+            }
+            if (tail_out != nullptr) {
+                *tail_out = buf;
+            }
+            if (allocation_bytes_out != nullptr) {
+                *allocation_bytes_out = allocation_bytes;
+            }
+            return true;
+        }
     }
-    if (tail_out != nullptr) {
-        *tail_out = tail;
-    }
-    return true;
+    return false;
 }
 
 // One stable slot per data WR. READ keeps both the original qbuf and its
@@ -119,6 +143,7 @@ inline bool ValidateStandaloneReadQbufChain(umq_buf_t *head, uint64_t expected_t
 struct UbsBigQbufSlot {
     void *owner{nullptr};
     umq_buf_t *pending{nullptr};
+    umq_buf_t *allocation_tail{nullptr}; // stable end of this WR, independent of inter-WR links
     uint32_t completion_span{0};
 };
 

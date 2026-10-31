@@ -31,6 +31,7 @@
 #define UBS_COMM_UBSOCKET_BIGDATA_H
 
 #include <cstdint>
+#include "common/ubsocket_memory_budget.h"
 
 #include "core/ubsocket_core_types.h"
 #include "core/ubsocket_proto.h"

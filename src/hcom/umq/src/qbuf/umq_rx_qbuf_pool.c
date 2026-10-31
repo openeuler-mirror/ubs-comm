@@ -203,6 +203,7 @@ int umq_rx_qbuf_alloc(uint32_t request_size, uint32_t num, umq_alloc_option_t *o
         cur_node->data_size = max_data_capacity;
         cur_node->first_fragment = 1;
         cur_node->alloc_state = QBUF_ALLOC_STATE_ALLOCATED;
+        cur_node->rsvd1 = 0;
     }
 
     __atomic_add_fetch(&g_rx_alloc_count, cnt, __ATOMIC_RELAXED);

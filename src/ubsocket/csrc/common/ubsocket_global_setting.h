@@ -192,6 +192,8 @@ public:
      * 控制路径（SendSimpleCtrl / DrainDeferredControls）不受限。
      * env: UBSOCKET_BIG_CTRL_RESERVED_SLOTS，建议 2~8；须 < UBS_TX_DEPTH/2，
      * 否则解析时告警并关闭该特性。 */
+    static uint64_t UBS_MAX_SEND_BUF_SIZE; // per-connection bigdata bytes; 0 disables the limit
+    static uint64_t UBS_MAX_RECV_BUF_SIZE;
     static uint32_t UBS_BIG_CTRL_RESERVED_SLOTS;
     static uint32_t UBS_BIG_BUF_ALLOC_TIMEOUT_MS;
     static bool UBS_PROF_ENABLE;

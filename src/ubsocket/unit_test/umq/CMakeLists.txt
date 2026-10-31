@@ -16,6 +16,17 @@ function(add_umq_test TARGET_NAME)
     target_include_directories(${TARGET_NAME} PRIVATE ${UMQ_INCLUDE_DIRS})
 endfunction()
 
+add_umq_test(umq_qbuf_header_test)
+target_include_directories(umq_qbuf_header_test PRIVATE
+    ${UBSOCKET_BASE_DIR}/../hcom/umq/include/umq/transport_layer
+    ${UBSOCKET_BASE_DIR}/../hcom/umq/src/qbuf
+    ${UBSOCKET_BASE_DIR}/../hcom/umq/src
+    ${UBSOCKET_BASE_DIR}/../hcom/umq/util
+    ${UBSOCKET_BASE_DIR}/../hcom/umq/include/framework
+)
+target_link_libraries(umq_qbuf_header_test PRIVATE ubsocket_static mockcpp GTest::gtest_main pthread)
+target_sources(umq_qbuf_header_test PRIVATE umq_qbuf_header_test.cpp)
+
 add_umq_test(umq_errno_converter_test)
 target_link_libraries(umq_errno_converter_test PRIVATE GTest::gtest_main)
 target_sources(umq_errno_converter_test PRIVATE

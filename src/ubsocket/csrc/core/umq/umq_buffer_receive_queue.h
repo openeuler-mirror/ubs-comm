@@ -11,6 +11,7 @@
 #ifndef UBS_COMM_UMQ_BUFFER_RECEIVE_QUEUE_H
 #define UBS_COMM_UMQ_BUFFER_RECEIVE_QUEUE_H
 
+#include "common/ubsocket_memory_budget.h"
 #include "core/umq/umq_bounded_seq.h"
 #include "core/umq/umq_intrusive_buf_queue.h"
 #include "core/umq/umq_setting.h"
@@ -32,7 +33,7 @@ public:
         MELTDOWN_TRIGGERED = -EPIPE ,
     };
 
-    explicit UmqBufferReceiveQueue();
+    explicit UmqBufferReceiveQueue(int fd = -1, std::shared_ptr<MemoryBudget> budget = nullptr);
     ~UmqBufferReceiveQueue();
 
     // 禁止拷贝和赋值
@@ -42,9 +43,14 @@ public:
     bool IsInitialized() const;
     bool Empty() const;
     bool HasError() const;
+    bool HasMeltdown() const;
     OpResult Enqueue(umq_buf_t *buffer);
     OpResult DequeueBatch(umq_buf_t **buffers, uint32_t max_count, uint32_t *dequeued_count);
     void Shutdown();
+    std::shared_ptr<MemoryBudget> ReceiveBudget() const
+    {
+        return rx_budget_;
+    }
 
 private:
     static ALWAYS_INLINE uint32_t GetSn(umq_buf_t *buffer)
@@ -61,6 +67,7 @@ private:
     };
 
     void ClearAllocations();
+    void PushChainToRing(umq_buf_t *head, OpResult *error);
     OpResult EnqueueInOrder(umq_buf_t *buffer);
     bool EnsureOooQueue();
     void FlushOooQueueInternal() const;
@@ -69,6 +76,8 @@ private:
     OpResult CheckAndTriggerMeltdown(uint64_t now, uint32_t gap, uint32_t sn);
 
 private:
+    const int fd_;
+    const std::shared_ptr<MemoryBudget> rx_budget_;
     /*
      * 接收队列采用侵入式 SPSC 队列：每链路仅 O(1) 固定开销，排队元素存储在 qbuf 自身，
      * 总内存受缓冲区数量约束，与链路数量无关（原 SPSCRingQueue 每链路预留

@@ -3626,6 +3626,7 @@ static ALWAYS_INLINE int umq_qbuf_alloc_escape(umq_buf_list_t *list, uint32_t sc
      * 误跳过。escape buf 创建即视为持有、free 即终局（不复用），恒为
      * ALLOCATED 语义正确。 */
     qbuf->alloc_state = QBUF_ALLOC_STATE_ALLOCATED;
+    qbuf->rsvd1 = 0;
 
     QBUF_LIST_FIRST(list) = qbuf;
     (void)__atomic_add_fetch(&g_escape_buf_cnt[sc], 1, __ATOMIC_RELAXED);

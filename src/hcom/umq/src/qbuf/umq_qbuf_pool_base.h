@@ -927,6 +927,7 @@ static ALWAYS_INLINE void umq_qbuf_alloc_nodata(local_block_pool_t *local_pool, 
             UMQ_LIMIT_VLOG_ERR(VLOG_UMQ, "qbuf %lu in without_data pool already allocated\n", buf_id);
         }
         cur_node->alloc_state = QBUF_ALLOC_STATE_ALLOCATED;
+        cur_node->rsvd1 = 0; // New header lifetime, including software-generated RX controls.
 
         if (++cnt == num) {
             break;

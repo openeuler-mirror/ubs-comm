@@ -205,6 +205,10 @@ Result UmqSetting::LoadEnv() noexcept
         UMQ_TP_POOL_SIZE = static_cast<uint32_t>(int64EnvValue);
     }
 
+    if (GS::GetEnvAndValidate(ENV_UMQ_O3_TIMEOUT_MS, int64EnvValue)) {
+        UMQ_O3_TIMEOUT_MS = static_cast<uint64_t>(int64EnvValue);
+    }
+
     if (GS::GetEnvAndValidate(ENV_UMQ_LINK_PRIORITY, int64EnvValue)) {
         UMQ_LINK_PRIORITY = static_cast<int8_t>(int64EnvValue);
     }

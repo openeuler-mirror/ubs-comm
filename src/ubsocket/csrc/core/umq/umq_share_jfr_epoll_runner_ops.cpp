@@ -622,8 +622,9 @@ void UmqShareJfrEpollRunnerOps::SiftSocketEventsWithUmqBuffers(umq_buf_t **buf, 
         if (pending_cnt == 0) {
             return;
         }
-        int enqueued = static_cast<UmqSocket *>(socket_ptr.Get())->AddQbufBatch(pending, pending_cnt);
-        if (enqueued < pending_cnt) {
+        auto *umqSock = static_cast<UmqSocket *>(socket_ptr.Get());
+        int enqueued = umqSock->AddQbufBatch(pending, pending_cnt);
+        if (enqueued < pending_cnt && !umqSock->HasRxQueueMeltdown()) {
             UBS_VLOG_DEBUG("async_epoll add qbuf for socket fd: %d failed.\n", last_socket_fd);
         }
         /* Register the fd when at least one buffer landed in its rxQueue — the
@@ -636,8 +637,7 @@ void UmqShareJfrEpollRunnerOps::SiftSocketEventsWithUmqBuffers(umq_buf_t **buf, 
          * pending_first_sn keeps the run-head SN for the trace pairing; it only
          * differs from the first accepted buffer when a mid-run ring-full
          * recovery occurs, which affects diagnostics only. */
-        if ((enqueued > 0 || static_cast<UmqSocket *>(socket_ptr.Get())->HasRxQueueError()) &&
-            !socket_fds.Test(last_socket_fd)) {
+        if ((enqueued > 0 || umqSock->HasRxQueueError()) && !socket_fds.Test(last_socket_fd)) {
             socket_fds.Set(last_socket_fd);
             socket_ptrs.emplace_back(socket_ptr);
             if (trace_enabled) {

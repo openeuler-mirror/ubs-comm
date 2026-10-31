@@ -895,7 +895,7 @@ TEST_F(SocketBaseTest, ConstructorTraceEnabled_DestructorReleasesActiveConnCount
     GlobalSetting::UBS_MONITOR_ENABLE = false;
 }
 
-/* NotifyReadable：尚未注册 epoll → 返回错误 */
+/* NotifyReadable：尚未注册 epoll → 丢弃通知，返回错误 */
 TEST_F(SocketBaseTest, NotifyReadable_NoEpollRegistered_ReturnsError)
 {
     umq::UmqSocketPtr sock = NewUmqSocket();

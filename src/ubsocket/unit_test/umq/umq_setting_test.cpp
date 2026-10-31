@@ -168,6 +168,7 @@ TEST_F(UmqSettingTest, LoadEnv_NoEnvSet_KeepsDefaults)
     EXPECT_EQ(UmqSetting::UMQ_TLS_TINY_POOL_DEPTH, DEFAULT_TLS_TINY_POOL_DEPTH);
     EXPECT_EQ(UmqSetting::UMQ_TP_TYPE, POOL);
     EXPECT_EQ(UmqSetting::UMQ_TP_POOL_SIZE, DEFAULT_TP_POOL_SIZE);
+    EXPECT_EQ(UmqSetting::UMQ_O3_TIMEOUT_MS, DEFAULT_O3_TIMEOUT_MS);
     EXPECT_EQ(UmqSetting::UMQ_LINK_PRIORITY, UBSOCKET_LINK_PRIORITY_DEFAULT);
     EXPECT_FALSE(UmqSetting::UMQ_FLOW_CONTROL_ENABLE);
     EXPECT_EQ(UmqSetting::UMQ_DEV_SCHEDULE_POLICY_NAME, "affinity_priority");
@@ -347,12 +348,29 @@ TEST_F(UmqSettingTest, LoadEnv_TpPoolSize_OutOfRange_KeepsDefault)
     EXPECT_EQ(UmqSetting::UMQ_TP_POOL_SIZE, DEFAULT_TP_POOL_SIZE);
 }
 
-TEST_F(UmqSettingTest, LoadEnv_O3Timeout_RuleRegistered_KeepsDefault)
+TEST_F(UmqSettingTest, LoadEnv_O3Timeout_ValidValues_Applied)
 {
-    /* O3 超时仅注册规则(min=2),LoadEnv 不读取 → 静态成员保持默认 */
-    SetEnv(ENV_O3_TIMEOUT_MS, "2");
+    const uint64_t values[] = {2, 3, 512, 2048};
+    for (uint64_t value : values) {
+        SetEnv(ENV_O3_TIMEOUT_MS, std::to_string(value).c_str());
+        ASSERT_EQ(UmqSetting::LoadEnv(), static_cast<ock::ubs::Result>(UBS_OK));
+        EXPECT_EQ(UmqSetting::UMQ_O3_TIMEOUT_MS, value);
+    }
+}
+
+TEST_F(UmqSettingTest, LoadEnv_O3Timeout_InvalidValues_KeepCurrentValue)
+{
+    constexpr uint64_t timeoutMs = 2048;
+    SetEnv(ENV_O3_TIMEOUT_MS, std::to_string(timeoutMs).c_str());
     ASSERT_EQ(UmqSetting::LoadEnv(), static_cast<ock::ubs::Result>(UBS_OK));
-    EXPECT_EQ(UmqSetting::UMQ_O3_TIMEOUT_MS, DEFAULT_O3_TIMEOUT_MS);
+    ASSERT_EQ(UmqSetting::UMQ_O3_TIMEOUT_MS, timeoutMs);
+
+    const char *invalidValues[] = {"-1", "0", "1", "", "abc", "2ms", "9223372036854775808"};
+    for (const char *value : invalidValues) {
+        SetEnv(ENV_O3_TIMEOUT_MS, value);
+        ASSERT_EQ(UmqSetting::LoadEnv(), static_cast<ock::ubs::Result>(UBS_OK));
+        EXPECT_EQ(UmqSetting::UMQ_O3_TIMEOUT_MS, timeoutMs) << "value=" << value;
+    }
 }
 
 TEST_F(UmqSettingTest, LoadEnv_SmallBufPoolDepth_Boundary_Applied)

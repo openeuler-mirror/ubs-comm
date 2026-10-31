@@ -17,7 +17,9 @@
 #include <atomic>
 #include <cstdint>
 #include <cstring>
+#include <string>
 #include <thread>
+#include <vector>
 
 #include <gtest/gtest.h>
 #include <mockcpp/mockcpp.hpp>
@@ -26,6 +28,7 @@
 #include "common/ubsocket_defines.h"
 #include "common/ubsocket_global_setting.h"
 #include "common/ubsocket_lock.h"
+#include "common/ubsocket_logger.h"
 #include "core/ubsocket_bigdata.h"
 #include "core/ubsocket_core_types.h"
 #include "core/ubsocket_event_epoll.h"
@@ -186,6 +189,14 @@ static int MockTpPerfStart(umq_trans_mode_t trans_mode)
 
 /* ---- ::umq_buf_free mock: 仅计数（AddQbufBatch 失败语义断言） ---- */
 static uint32_t g_bufFreeCallCount = 0;
+static std::vector<std::string> g_rxLogs;
+
+static void CaptureRxLog(int level, const char *msg, const char *, int)
+{
+    if (level >= LEVEL_WARN) {
+        g_rxLogs.emplace_back(msg);
+    }
+}
 
 static void MockBufFreeCount(umq_buf_t *buf)
 {
@@ -243,10 +254,17 @@ protected:
         // UnbindAndFlushRemoteUmq_Pool_Started_ArmsOrphanOnly 显式 SetStartedForTest(true)）。
         TxCqePoller::Instance().SetStartedForTest(false);
         TxCqePoller::Instance().ResetOrphanEventForTest();
+        savedLogLevel_ = Logger::Instance().GetLogLevel();
+        savedLogFunction_ = Logger::Instance().mLogFunc;
+        g_rxLogs.clear();
+        Logger::Instance().SetLogLevel(LEVEL_WARN);
+        Logger::Instance().SetExternalLogFunction(CaptureRxLog);
     }
 
     void TearDown() override
     {
+        Logger::Instance().SetExternalLogFunction(savedLogFunction_);
+        Logger::Instance().SetLogLevel(savedLogLevel_);
         sock_.umq_handle_ = UMQ_INVALID_HANDLE;
         sock_.umq_is_bind_remote_ = false;
         sock_.retiring_.store(false);
@@ -273,6 +291,8 @@ protected:
     }
 
     UmqSocket sock_{TEST_FD};
+    int savedLogLevel_{LEVEL_INFO};
+    ExternalLog savedLogFunction_{nullptr};
 };
 
 // ==================== GetAndPopQbuf errno 契约 ====================
@@ -417,6 +437,8 @@ TEST_F(UmqSocketTest, CreateLocalUmq_DevNameSet_NonBonding_Success)
     umq_topo_type_t topoType = UMQ_TOPO_TYPE_FULLMESH_1D;
     EXPECT_EQ(sock_.CreateLocalUmq(&connEid, usedPorts, topoType), UBS_OK);
     EXPECT_EQ(sock_.umq_handle_, TEST_UMQ_HANDLE);
+    ASSERT_NE(sock_.rxQueue, nullptr);
+    EXPECT_EQ(sock_.rxQueue->fd_, TEST_FD);
     GlobalMockObject::verify();
 }
 
@@ -1198,6 +1220,96 @@ TEST_F(UmqSocketTest, FlushRxQueue_WithRxQueue_Shutdown)
 }
 
 // ==================== AddQbufBatch（批量入队降锁开销） ====================
+
+TEST_F(UmqSocketTest, AddQbuf_Meltdown_LogsOnceAndPreservesErrorsAndFree)
+{
+    constexpr uint32_t TRIGGER_SN = 2;
+    constexpr uint32_t BUFFER_COUNT = 4;
+    UmqSetting::UMQ_UB_TRANS_MODE = RM_CTP;
+    sock_.rxQueue.reset(new UmqBufferReceiveQueue(TEST_FD));
+    sock_.rxQueue->m_max_ooo_gap = 1;
+    MOCKER_CPP(::umq_buf_free).stubs().will(invoke(&MockBufFreeCount));
+    umq_buf_t bufs[BUFFER_COUNT]{};
+    for (auto &buf : bufs) {
+        InitBatchBuf(&buf, TRIGGER_SN);
+    }
+
+    EXPECT_EQ(sock_.AddQbuf(&bufs[0]), UBS_ERROR);
+    EXPECT_TRUE(sock_.HasRxQueueError());
+    EXPECT_TRUE(sock_.HasRxQueueMeltdown());
+    EXPECT_EQ(sock_.AddQbuf(&bufs[1]), UBS_ERROR);
+    umq_buf_t *batch[] = {&bufs[2]};
+    EXPECT_EQ(sock_.AddQbufBatch(batch, 1), 0);
+    umq_buf_t *out = nullptr;
+    errno = 0;
+    EXPECT_EQ(sock_.GetAndPopQbuf(&out, 1), UBS_ERROR);
+    EXPECT_EQ(errno, EPIPE);
+
+    // Shutdown changes the return code, but must not restart logging on this queue.
+    sock_.FlushRxQueue();
+    EXPECT_EQ(sock_.AddQbuf(&bufs[3]), UBS_ERROR);
+    EXPECT_EQ(sock_.GetAndPopQbuf(&out, 1), UBS_ERROR);
+    EXPECT_EQ(errno, EPERM);
+    EXPECT_EQ(g_bufFreeCallCount, BUFFER_COUNT);
+    ASSERT_EQ(g_rxLogs.size(), 2U); // Only the initial meltdown cause and packet dump, even after further operations.
+    EXPECT_NE(g_rxLogs[0].find("fd: " + std::to_string(TEST_FD)), std::string::npos);
+    EXPECT_NE(g_rxLogs[0].find("reason: gap_exceeded"), std::string::npos);
+    EXPECT_NE(g_rxLogs[1].find("Meltdown buffer dump: fd: " + std::to_string(TEST_FD)), std::string::npos);
+    GlobalMockObject::verify();
+}
+
+TEST_F(UmqSocketTest, AddQbufBatch_Meltdown_LogsOnceAndPreservesAcceptedCount)
+{
+    constexpr uint32_t BUFFER_COUNT = 3;
+    constexpr uint32_t SNS[BUFFER_COUNT] = {1, 3, 0};
+    UmqSetting::UMQ_UB_TRANS_MODE = RM_CTP;
+    sock_.rxQueue.reset(new UmqBufferReceiveQueue(TEST_FD));
+    sock_.rxQueue->m_max_ooo_gap = 1;
+    MOCKER_CPP(::umq_buf_free).stubs().will(invoke(&MockBufFreeCount));
+    umq_buf_t bufs[BUFFER_COUNT]{};
+    umq_buf_t *batch[BUFFER_COUNT]{};
+    for (uint32_t i = 0; i < BUFFER_COUNT; ++i) {
+        batch[i] = InitBatchBuf(&bufs[i], SNS[i]);
+    }
+
+    // The first buffer enters OOO; the second triggers meltdown and frees all three.
+    EXPECT_EQ(sock_.AddQbufBatch(batch, BUFFER_COUNT), 1);
+    EXPECT_EQ(g_bufFreeCallCount, BUFFER_COUNT);
+    EXPECT_TRUE(sock_.HasRxQueueMeltdown());
+    EXPECT_TRUE(sock_.RxQueueEmpty());
+    umq_buf_t *out = nullptr;
+    EXPECT_EQ(sock_.GetAndPopQbuf(&out, 1), UBS_ERROR);
+    EXPECT_EQ(errno, EPIPE);
+    ASSERT_EQ(g_rxLogs.size(), 2U); // The rest of the batch must not repeat the meltdown diagnostics.
+    EXPECT_NE(g_rxLogs[0].find("reason: gap_exceeded"), std::string::npos);
+    EXPECT_NE(g_rxLogs[1].find("Meltdown buffer dump: fd: " + std::to_string(TEST_FD)), std::string::npos);
+    GlobalMockObject::verify();
+}
+
+TEST_F(UmqSocketTest, RxQueue_NonMeltdownError_KeepsFailureLogs)
+{
+    sock_.rxQueue.reset(new UmqBufferReceiveQueue(TEST_FD));
+    sock_.rxQueue->pending_error_ = UmqBufferReceiveQueue::OpResult::QUEUE_FULL;
+    MOCKER_CPP(::umq_buf_free).stubs().will(invoke(&MockBufFreeCount));
+    umq_buf_t first{};
+    umq_buf_t second{};
+    InitBatchBuf(&first, 0);
+    InitBatchBuf(&second, 1);
+    EXPECT_EQ(sock_.AddQbuf(&first), UBS_ERROR);
+    umq_buf_t *batch[] = {&second};
+    EXPECT_EQ(sock_.AddQbufBatch(batch, 1), 0);
+    umq_buf_t *out = nullptr;
+    EXPECT_EQ(sock_.GetAndPopQbuf(&out, 1), UBS_ERROR);
+    EXPECT_EQ(errno, ENOBUFS);
+    EXPECT_FALSE(sock_.HasRxQueueMeltdown());
+    EXPECT_TRUE(sock_.HasRxQueueError());
+    EXPECT_EQ(g_bufFreeCallCount, 2U);
+    ASSERT_EQ(g_rxLogs.size(), 3U);
+    EXPECT_NE(g_rxLogs[0].find("AddQbuf failed, fd: " + std::to_string(TEST_FD)), std::string::npos);
+    EXPECT_NE(g_rxLogs[1].find("AddQbufBatch failed, fd: " + std::to_string(TEST_FD)), std::string::npos);
+    EXPECT_NE(g_rxLogs[2].find("GetAndPopQbuf failed, fd: " + std::to_string(TEST_FD)), std::string::npos);
+    GlobalMockObject::verify();
+}
 
 TEST_F(UmqSocketTest, AddQbufBatch_NullBufs_ReturnsZero)
 {
