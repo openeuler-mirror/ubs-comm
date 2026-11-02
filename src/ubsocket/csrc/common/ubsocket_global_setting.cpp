@@ -14,6 +14,7 @@
 namespace ock {
 namespace ubs {
 std::mutex GlobalSetting::MUTEX;
+uint32_t GlobalSetting::UBS_MAX_INFLIGHT_READ_WRS = 64;
 uint64_t GlobalSetting::UBS_MAX_SEND_BUF_SIZE = 16ULL * 1024 * 1024;
 uint64_t GlobalSetting::UBS_MAX_RECV_BUF_SIZE = 16ULL * 1024 * 1024;
 uint32_t GlobalSetting::UBS_ALLOWED_PROTOCOL = 0; /* no protocol by default */
@@ -104,6 +105,7 @@ uint32_t GlobalSetting::UBS_EPOLL_RESERVE_CAP_MAX = 45000;  /* epoll mapper rese
 #define ENV_ENABLE_SHARE_JFR "UBSOCKET_SHARE_JFR_ENABLE"
 #define ENV_UBS_RX_DEPTH "UBSOCKET_RX_DEPTH"
 #define ENV_UBS_TX_DEPTH "UBSOCKET_TX_DEPTH"
+#define ENV_MAX_INFLIGHT_READ_WRS "UBSOCKET_MAX_INFLIGHT_READ_WRS"
 #define ENV_MAX_SEND_BUF_SIZE "UBSOCKET_MAX_SEND_BUF_SIZE"
 #define ENV_MAX_RECV_BUF_SIZE "UBSOCKET_MAX_RECV_BUF_SIZE"
 #define ENV_UBS_HAND_SHAKE_MODE "UBSOCKET_UB_HANDSHAKE_MODE"
@@ -171,6 +173,7 @@ void GlobalSetting::AddRules() noexcept
         {ENV_ASYNC_EPOLL, false, 1, 1L},
         {ENV_UBS_RX_DEPTH, false, 2, UINT32_MAX},
         {ENV_UBS_TX_DEPTH, false, 2, UINT32_MAX},
+        {ENV_MAX_INFLIGHT_READ_WRS, false, 64, UINT32_MAX},
         {ENV_MAX_SEND_BUF_SIZE, false, 0, INT64_MAX},
         {ENV_MAX_RECV_BUF_SIZE, false, 0, INT64_MAX},
         {ENV_PROF_DUMP_INTERVAL_MIN, false, 1, 5},
@@ -307,6 +310,9 @@ Result GlobalSetting::LoadEnv() noexcept
     std::string strEnvValue;
 
     /* load from env */
+    if (GetEnvAndValidate(ENV_MAX_INFLIGHT_READ_WRS, envValue)) {
+        UBS_MAX_INFLIGHT_READ_WRS = static_cast<uint32_t>(envValue);
+    }
     if (GetEnvAndValidate(ENV_MAX_SEND_BUF_SIZE, envValue)) {
         UBS_MAX_SEND_BUF_SIZE = static_cast<uint64_t>(envValue);
     }

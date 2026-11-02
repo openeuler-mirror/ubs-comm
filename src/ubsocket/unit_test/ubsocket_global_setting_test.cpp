@@ -911,3 +911,28 @@ TEST_F(MemoryLimitConfigTest, LoadEnv_InvalidMemoryLimits_PreservesPreviousValue
         unsetenv(name);
     }
 }
+
+TEST_F(MemoryLimitConfigTest, LoadEnv_ReadWrLimitAcceptsUint32RangeFrom64)
+{
+    const char *name = "UBSOCKET_MAX_INFLIGHT_READ_WRS";
+    const uint32_t oldLimit = GlobalSetting::UBS_MAX_INFLIGHT_READ_WRS;
+    const char *env = getenv(name);
+    const bool hadEnv = env != nullptr;
+    const std::string oldEnv = hadEnv ? env : "";
+    for (const char *value : {"64", "65", "256", "4294967295"}) {
+        setenv(name, value, 1);
+        EXPECT_EQ(GlobalSetting::LoadEnv(), UBS_OK);
+        EXPECT_EQ(GlobalSetting::UBS_MAX_INFLIGHT_READ_WRS, std::stoull(value));
+    }
+    for (const char *value : {"0", "1", "32", "63", "-1", "abc", "4294967296", "9223372036854775808"}) {
+        setenv(name, value, 1);
+        EXPECT_EQ(GlobalSetting::LoadEnv(), UBS_OK);
+        EXPECT_EQ(GlobalSetting::UBS_MAX_INFLIGHT_READ_WRS, UINT32_MAX);
+    }
+    GlobalSetting::UBS_MAX_INFLIGHT_READ_WRS = oldLimit;
+    if (hadEnv) {
+        setenv(name, oldEnv.c_str(), 1);
+    } else {
+        unsetenv(name);
+    }
+}
