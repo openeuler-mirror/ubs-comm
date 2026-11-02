@@ -1187,7 +1187,7 @@ TEST_F(UrmaDataRxTest, IssueReadRequestAllocatesBlocksBuildsWrsAndPosts)
 
     UrmaRxOps rx(TEST_FD);
     UrmaRxOps::DataSlot slot;
-    WriteImmData imm{PRE_WRITE, CTRL_OFF1 / URMA_SND_BUFF_ALLOC_UNIT};
+    WriteImmData imm{PRE_WRITE, CTRL_OFF1 / UrmaSetting::UBS_SND_BUFF_ALLOC_UNIT};
     EXPECT_EQ(UBS_OK, rx.IssueReadRequest(sock_, 9, imm.data, slot));
     EXPECT_EQ(URMA_RX_STS_READING, slot.rx_state.load(std::memory_order_acquire));
     ASSERT_NE(nullptr, slot.data_block);

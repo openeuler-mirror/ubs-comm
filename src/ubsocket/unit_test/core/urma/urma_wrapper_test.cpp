@@ -701,7 +701,10 @@ TEST_F(UrmaWrapperTest, RxResponseCtrlMessageBuildsWriteImmediateRequest)
     auto jetty = MakeRef<UrmaJetty>(URMA_UTP, 1, &g_jetty, context_, jfs, jfr);
     jetty->raw_target_jetty_ = &g_targetJetty;
 
-    alignas(64) uint8_t recvBuf[2 * URMA_SND_BUFF_ALLOC_UNIT]{};
+    /* UT never loads env, so the alloc unit stays at its default 1024
+     * (matches UrmaSetting::UBS_SND_BUFF_ALLOC_UNIT); pinned as constexpr for the array bound. */
+    constexpr uint32_t kUnit = 1024;
+    alignas(64) uint8_t recvBuf[2 * kUnit]{};
     auto urmaSocket = MakeRef<UrmaSocket>(91);
     urmaSocket->recv_buf_addr_ = reinterpret_cast<uintptr_t>(recvBuf);
     urmaSocket->rmt_send_buf_addr_ = 0x8000;
@@ -709,7 +712,7 @@ TEST_F(UrmaWrapperTest, RxResponseCtrlMessageBuildsWriteImmediateRequest)
     urmaSocket->remote_ctrl_target_seg_ = &g_targetSeg;
     urmaSocket->jetty_ = jetty;
     SocketPtr socket = RefConvert<UrmaSocket, Socket>(urmaSocket);
-    auto *response = reinterpret_cast<UrmaCtrlMessage *>(recvBuf + URMA_SND_BUFF_ALLOC_UNIT);
+    auto *response = reinterpret_cast<UrmaCtrlMessage *>(recvBuf + kUnit);
     response->head.request_id = 7;
     response->head.sequence_no = 9;
 

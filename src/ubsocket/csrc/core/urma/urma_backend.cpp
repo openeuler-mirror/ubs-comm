@@ -416,7 +416,7 @@ Result UrmaBackend::InitIoBufPool() noexcept
     options.init_block_count = UrmaSetting::UBS_BUF_INIT_SIZE_MB / options.block_size_mb;
     /* page type unified with legacy umq block_type: "large"=64K, "tiny"=4K (pure CTP).
      * Both levels divide the 16MB block evenly (FixedAllocator hard constraint). */
-    options.mini_block_size_kb = (UrmaSetting::UBS_BUF_PAGE_SIZE_KB == "tiny") ? 4 : 64;
+    options.mini_block_size_kb = (UrmaSetting::UBS_BUF_PAGE_TYPE == "tiny") ? 4 : 64;
     options.async_expand = UrmaSetting::UBS_BUF_ASYNC_EXPAND;
     options.init_direct_block_count = UrmaSetting::UBS_BUF_DIRECT_INIT_BLOCK_COUNT;
 

@@ -389,9 +389,11 @@ ssize_t UrmaTxOps::WriteZeroCopy(const SocketPtr &sock, const iovec *iov, int io
     PROF_START(URMA_ALLOC_SEND_BUF);
     if (!urma_sock->send_buf_->Allocate(need_size, buf_offset)) {
         PROF_END(URMA_ALLOC_SEND_BUF, false);
-        UBS_VLOG_ERR("socket(%d) allocate send buf with size(%lu) failed, cap(%lu) used(%lu) ava(%lu).", sock->Fd(),
-                     need_size, urma_sock->send_buf_->Capacity(), urma_sock->send_buf_->Used(),
-                     urma_sock->send_buf_->Available());
+        /* Transient backpressure: the ring refills as acks return, so this is not fatal.
+         * Permanent forms always have a root cause logged at ERR (beyond window / HandleErrorCqe). */
+        UBS_VLOG_WARN("socket(%d) allocate send buf with size(%lu) failed, cap(%lu) used(%lu) ava(%lu).", sock->Fd(),
+                      need_size, urma_sock->send_buf_->Capacity(), urma_sock->send_buf_->Used(),
+                      urma_sock->send_buf_->Available());
         ClearWritableIfBlocked(sock);
         errno = EAGAIN;
         return -1;
