@@ -47,6 +47,7 @@ public:
     static uint32_t UBS_JFS_DEPTH;           /* default JFS queue depth */
     static uint32_t UBS_JFR_DEPTH;           /* default JFR queue depth */
     static uint32_t UBS_SND_BUFF_ALLOC_UNIT; /* wire offset granularity in bytes; both ends MUST be configured identically */
+    static uint32_t UBS_WRITE_LARGE_THRESHOLD; /* large-iov batching threshold: a large batch is flushed once it holds more iovs than this */
     /* setting for epoll handle mode */
     static EpollHandleMode UBS_EPOLL_MODE;
     static uint64_t UBS_BAD_UBPORT_TTL;
