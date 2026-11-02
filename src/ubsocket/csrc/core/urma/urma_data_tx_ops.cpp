@@ -174,10 +174,11 @@ ssize_t UrmaTxOps::WriteVOnce(const SocketPtr &sock, const struct iovec *iov, in
     ssize_t ret;
     if (total_size <= UrmaInlineDataThreshold(UrmaSetting::UBS_SND_BUFF_ALLOC_UNIT)) {
         ret = WriteInline(sock, iov, iovcnt, total_size, flags);
-    } else if ((flags & UBS_IO_FLAG_USE_BRPC_BLOCK) == UBS_IO_FLAG_USE_BRPC_BLOCK) {
-        ret = WriteZeroCopy(sock, iov, iovcnt, total_size, flags);
     } else {
-        ret = WriteLargeIO(sock, iov, iovcnt, total_size, flags);
+        /* 总量超阈值: 不再把整个 iov 列表拼成一条大包 ctrl 消息, 而是按序切分成
+         * inline 小包批 + 大包批逐批发送, 接收端随每批交付数据、send_buf 槽位随
+         * 每批 ack 释放, 避免首消息时延被整包拉取拖住和发送环被长期占用 */
+        ret = WriteBatched(sock, iov, iovcnt, flags);
     }
 
     if (ret > 0 && GlobalSetting::UBS_TRACE_ENABLED) {
@@ -530,6 +531,123 @@ ssize_t UrmaTxOps::WriteLargeIO(const SocketPtr &sock, const iovec *iov, int iov
         head_block = next_block;
     }
     return ret;
+}
+
+ssize_t UrmaTxOps::WriteBatched(const SocketPtr &sock, const struct iovec *iov, int iovcnt, uint32_t flags) noexcept
+{
+    const uint32_t threshold = UrmaInlineDataThreshold(UrmaSetting::UBS_SND_BUFF_ALLOC_UNIT);
+    const size_t largeLimit = static_cast<size_t>(UrmaSetting::UBS_WRITE_LARGE_THRESHOLD);
+
+    /* 零分配: 当前批始终是原始 iov 数组上的一段连续区间, 单游标 batchStart + 类型位即可表达
+     * (规则6的类型切换即冲刷保证 inline 批与 large 批互斥, 无需堆容器)。
+     * batchStart == -1 表示无未冲刷批; 批只在有效 iov 入批时开启, 开启的批必有有效内容,
+     * 因此冲刷区间永不为空。 */
+    int batchStart = -1;
+    bool batchIsLarge = false;
+    size_t inlineBytes = 0; /* 当前 inline 批的有效字节运行和, 仅用于溢出判定(规则3) */
+    size_t largeCount = 0;  /* 当前 large 批的有效大包 iov 计数, 用于阈值判定(规则2);
+                             * 不能用区间长度代替: 区间内夹杂的 null/空 iov 不应计入 */
+    size_t committed = 0;
+
+    for (int i = 0; i < iovcnt; ++i) {
+        if (iov[i].iov_base == nullptr || iov[i].iov_len == 0) {
+            continue; /* 与 SumValidIov 一致: 稀疏 iov 不计入 */
+        }
+
+        if (iov[i].iov_len > threshold) {
+            /* 大包 iov: 小→大类型切换, pending 小包批即使只有 1 个 iov 且未溢出也先发(规则6),
+             * 使接收端尽早感知已累积消息; 顺序(规则5)随切换点冲刷天然保持 */
+            if (batchStart >= 0 && !batchIsLarge) {
+                if (!FlushInlineBatch(sock, iov + batchStart, i - batchStart, flags, committed)) {
+                    return Committed(committed);
+                }
+                batchStart = -1;
+            }
+            if (batchStart < 0) { /* 开新 large 批(涵盖"无批"与"刚冲刷"两种来源) */
+                batchStart = i;
+                batchIsLarge = true;
+                largeCount = 0;
+            }
+            largeCount++;
+            if (largeCount > largeLimit) {
+                if (!FlushLargeBatch(sock, iov + batchStart, i + 1 - batchStart, flags, committed)) {
+                    return Committed(committed);
+                }
+                batchStart = -1; /* 批已闭合, 待下一个有效 iov 开新批(尾部冲刷据此跳过空区间) */
+                largeCount = 0;
+            }
+            continue;
+        }
+
+        /* 小包 iov: 大→小类型切换, pending 大包批即使只有 1 个 iov 且未过累积阈值也先发(规则6) */
+        if (batchStart >= 0 && batchIsLarge) {
+            if (!FlushLargeBatch(sock, iov + batchStart, i - batchStart, flags, committed)) {
+                return Committed(committed);
+            }
+            batchStart = -1;
+        }
+        if (batchStart < 0) { /* 开新 inline 批 */
+            batchStart = i;
+            batchIsLarge = false;
+            inlineBytes = 0;
+        }
+
+        inlineBytes += iov[i].iov_len;
+        if (inlineBytes > threshold) {
+            /* 小包累积溢出: 冲刷 [batchStart, i)(不含当前 iov), 当前 iov 开启新一轮累积(规则3/4) */
+            if (!FlushInlineBatch(sock, iov + batchStart, i - batchStart, flags, committed)) {
+                return Committed(committed);
+            }
+            batchStart = i;
+            inlineBytes = iov[i].iov_len;
+        }
+    }
+
+    /* 尾部冲刷: batchStart >= 0 时批内必有有效 iov(开启即入批), 无空区间风险 */
+    if (batchStart >= 0) {
+        const bool ok = batchIsLarge ? FlushLargeBatch(sock, iov + batchStart, iovcnt - batchStart, flags, committed)
+                                     : FlushInlineBatch(sock, iov + batchStart, iovcnt - batchStart, flags, committed);
+        if (!ok) {
+            return Committed(committed);
+        }
+    }
+    return static_cast<ssize_t>(committed);
+}
+
+ssize_t UrmaTxOps::WriteLargePath(const SocketPtr &sock, const struct iovec *iov, int iovcnt, size_t total,
+                                  uint32_t flags) noexcept
+{
+    if ((flags & UBS_IO_FLAG_USE_BRPC_BLOCK) == UBS_IO_FLAG_USE_BRPC_BLOCK) {
+        return WriteZeroCopy(sock, iov, iovcnt, total, flags);
+    }
+    return WriteLargeIO(sock, iov, iovcnt, total, flags);
+}
+
+bool UrmaTxOps::FlushInlineBatch(const SocketPtr &sock, const struct iovec *batch, int count, uint32_t flags,
+                                 size_t &committed) noexcept
+{
+    /* 区间求和复用 SumValidIov: 与 WriteV/WriteVOnce 的 total 口径收敛到同一函数,
+     * 区间内夹杂的 null/空 iov 自动跳过, 不虚增 committed */
+    const size_t batchTotal = SumValidIov(batch, count);
+    const ssize_t ret = WriteInline(sock, batch, count, batchTotal, flags);
+    if (ret < 0) {
+        return false; /* errno 已置位; 已提交字节优先于错误上报(POSIX) */
+    }
+    committed += static_cast<size_t>(ret);
+    /* WriteInline 为 best-effort 分配: 短写时剩余部分交由上层按序重试, 此处停止后续冲刷 */
+    return static_cast<size_t>(ret) >= batchTotal;
+}
+
+bool UrmaTxOps::FlushLargeBatch(const SocketPtr &sock, const struct iovec *batch, int count, uint32_t flags,
+                                size_t &committed) noexcept
+{
+    const size_t batchTotal = SumValidIov(batch, count);
+    const ssize_t ret = WriteLargePath(sock, batch, count, batchTotal, flags);
+    if (ret < 0) {
+        return false;
+    }
+    committed += static_cast<size_t>(ret);
+    return static_cast<size_t>(ret) >= batchTotal; /* 大包路径 all-or-nothing, 成功时必然相等 */
 }
 
 } // namespace urma
