@@ -75,7 +75,7 @@ void UrmaSetting::AddRules()
     /* int64 rule: name, required, min, max
      * ranges below MUST stay aligned with consumer-layer hard constraints:
      * POLLER_COUNT <=16 (UrmaAggPollerSet::VerifyOptions), CQ_DEPTH >=4096 (UrmaPoller silent
-     * PAGE_SIZE_KB levels "large"(64K) / "tiny"(4K, pure CTP) must divide the 16MB block (FixedAllocator init),
+     * PAGE_TYPE levels "large"(64K) / "tiny"(4K, pure CTP) must divide the 16MB block (FixedAllocator init),
      * CONNECTS_BUF <=65536 KB (wire buffer_offset: 16bit x 1KB = 64MB addressing limit),
      * JFS/JFR_DEPTH upper bound is device max_xxx_depth (checked at create time). */
     Int64Rule rules_int64[] = {{ENV_URMA_EID_IDX, false, 0, 256},
@@ -93,7 +93,7 @@ void UrmaSetting::AddRules()
                                {ENV_URMA_JFR_PREPOST_COUNT, false, 1, 8192}};
 
     /* str enum rules: name, required, enum */
-    StrEnumRule rules_str_enum[] = {{ENV_URMA_BUF_PAGE_SIZE_KB, false, "large|tiny"}};
+    StrEnumRule rules_str_enum[] = {{ENV_URMA_BUF_PAGE_TYPE, false, "large|tiny"}};
 
     /* str not empty rules: name, required */
     StrNotEmptyRule rules_str_not_empty[] = {{ENV_URMA_DEV_NAME, true}};

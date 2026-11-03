@@ -1125,7 +1125,6 @@ TEST_F(UrmaDataRxTest, BuildReadWrsSplitsRemotePagesAcrossLocalBlocks)
     auto *urmaSocket = static_cast<UrmaSocket *>(sock_.Get());
     urmaSocket->remote_target_segs_ = MakeRef<RemoteSegments>();
     UrmaRxOps::BuildReadWrCtx ctx{&g_dummy_alloc, urmaSocket, 123};
-    UrmaSetting::UB_USING_BOUNDING_DEV = true;
     UrmaRxOps rx(TEST_FD);
     rx.BuildReadWrs(2, CTRL_OFF1, &block1, ctx);
 
