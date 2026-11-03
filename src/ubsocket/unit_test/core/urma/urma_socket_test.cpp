@@ -148,10 +148,10 @@ TEST_F(UrmaSocketTest, ReceiveHandlersDispatchAndNotifyForSuccessfulInlineData)
     auto *message = reinterpret_cast<UrmaCtrlMessage *>(g_mock_buf);
     message->head.sequence_no = 123;
 
-    const auto savedMode = UrmaSetting::UB_EPOLL_HANDLE_MODE;
-    UrmaSetting::UB_EPOLL_HANDLE_MODE = THREAD_PER_CONNECTION;
+    const auto savedMode = UrmaSetting::UBS_EPOLL_MODE;
+    UrmaSetting::UBS_EPOLL_MODE = THREAD_PER_CONNECTION;
     UrmaRxOps rxOps(TEST_FD);
-    UrmaSetting::UB_EPOLL_HANDLE_MODE = savedMode;
+    UrmaSetting::UBS_EPOLL_MODE = savedMode;
     sock->rx_.rx_ops_ = &rxOps;
     MOCKER_CPP(&UrmaRxOps::ProcessDataReached)
         .expects(exactly(2))
@@ -180,10 +180,10 @@ TEST_F(UrmaSocketTest, ReceiveHandlersAcceptDeferredAndErrorResults)
     auto *message = reinterpret_cast<UrmaCtrlMessage *>(g_mock_buf);
     message->head.sequence_no = 321;
 
-    const auto savedMode = UrmaSetting::UB_EPOLL_HANDLE_MODE;
-    UrmaSetting::UB_EPOLL_HANDLE_MODE = THREAD_PER_CONNECTION;
+    const auto savedMode = UrmaSetting::UBS_EPOLL_MODE;
+    UrmaSetting::UBS_EPOLL_MODE = THREAD_PER_CONNECTION;
     UrmaRxOps rxOps(TEST_FD);
-    UrmaSetting::UB_EPOLL_HANDLE_MODE = savedMode;
+    UrmaSetting::UBS_EPOLL_MODE = savedMode;
     sock->rx_.rx_ops_ = &rxOps;
     const ock::ubs::Result results[] = {UBS_LATER_SEQ, UBS_DEFERRED, UBS_ERROR};
     for (auto result : results) {

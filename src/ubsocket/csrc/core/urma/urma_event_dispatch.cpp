@@ -77,7 +77,7 @@ public:
  * single executor per connection (see UrmaRxDispatcher).
  *
  * Invariant: the queue depth (QUEUE_CAPACITY = 1024) must exceed the max in-flight messages per
- * connection (~ send_buf capacity / URMA_SND_BUFF_ALLOC_UNIT; default 128KB -> <=128; the sender
+ * connection (~ send_buf capacity / UrmaSetting::UBS_SND_BUFF_ALLOC_UNIT; default 128KB -> <=128; the sender
  * does not keep allocating send_buf before it receives an ACK), so a Push failure is unreachable
  * under the default configuration. If it ever happens it is treated as a connection-level
  * internal error: log and drop, returning UBS_ERROR — never fall back to inline processing on
@@ -152,7 +152,7 @@ private:
     ALWAYS_INLINE void LogQueueFull(const SocketPtr &sock, EpollDispatchCommandType type) const noexcept
     {
         UBS_VLOG_ERR("fd(%d) dispatch queue full(type=%d), drop. queue depth(%llu) must exceed max in-flight "
-                     "(~ send_buf / URMA_SND_BUFF_ALLOC_UNIT), treat as internal error",
+                     "(~ send_buf / UrmaSetting::UBS_SND_BUFF_ALLOC_UNIT), treat as internal error",
                      sock->Fd(), static_cast<int>(type), static_cast<unsigned long long>(QUEUE_CAPACITY));
     }
 
