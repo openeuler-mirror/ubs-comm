@@ -226,9 +226,10 @@ Result UrmaRxOps::ProcessDataReached(const SocketPtr &sock, uint64_t seq_no, uin
         /* Already consumed: stale/duplicate delivery, ignore (mirrors the old slot-reuse path). */
         return UBS_LATER_SEQ;
     }
-    if (UNLIKELY(seq_no >= consumed + MAX_IN_FLIGHT)) {
+    const uint64_t maxInFlight = static_cast<uint64_t>(UrmaSetting::UBS_RX_MAX_IN_FLIGHT);
+    if (UNLIKELY(seq_no >= consumed + maxInFlight)) {
         UBS_VLOG_ERR("socket(%d) data reached seq(%lu) beyond window consumed(%lu) max(%lu)", sock->Fd(), seq_no,
-                     consumed, MAX_IN_FLIGHT);
+                     consumed, maxInFlight);
         return UBS_PREFILL_RX;
     }
 

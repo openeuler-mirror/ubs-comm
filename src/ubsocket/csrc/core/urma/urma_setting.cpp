@@ -26,6 +26,8 @@ namespace urma {
 #define ENV_URMA_LINK_PRIORITY "UBS_LINK_PRIORITY"
 #define ENV_URMA_SND_BUFF_ALLOC_UNIT "UBS_SND_BUFF_ALLOC_UNIT"
 #define ENV_URMA_WRITE_LARGE_THRESHOLD "UBS_WRITE_LARGE_THRESHOLD"
+#define ENV_URMA_RX_MAX_IN_FLIGHT "UBS_RX_MAX_IN_FLIGHT"
+#define ENV_URMA_JFR_PREPOST_COUNT "UBS_JFR_PREPOST_COUNT"
 
 std::string UrmaSetting::UBS_DEV_NAME = "";
 std::string UrmaSetting::UBS_DEV_EID;
@@ -54,6 +56,8 @@ uint32_t UrmaSetting::UBS_JFS_DEPTH = 8192;
 uint32_t UrmaSetting::UBS_JFR_DEPTH = 8192;
 uint32_t UrmaSetting::UBS_SND_BUFF_ALLOC_UNIT = 1024; /* wire offset granularity in bytes; protocol default, keep both ends identical */
 uint32_t UrmaSetting::UBS_WRITE_LARGE_THRESHOLD = 64; /* large-iov batching threshold in UrmaTxOps::WriteBatched; 0 = flush each large iov individually */
+uint32_t UrmaSetting::UBS_RX_MAX_IN_FLIGHT = 256;     /* rx reorder window bound; must exceed max ctrl msgs per send_buf (cap/alloc_unit) or the overflow path drops events */
+uint32_t UrmaSetting::UBS_JFR_PREPOST_COUNT = 128;    /* JFR pre-posted empty recv WR depth; large-batch bursts can drain it before the per-CQE refill catches up (RNR -> link reset) */
 EpollHandleMode UrmaSetting::UBS_EPOLL_MODE = THREAD_PER_CONNECTION;
 
 void UrmaSetting::Init() noexcept
@@ -84,7 +88,9 @@ void UrmaSetting::AddRules()
                                {ENV_URMA_JFR_DEPTH, false, 2, UINT32_MAX},
                                {ENV_URMA_LINK_PRIORITY, false, UBSOCKET_LINK_PRIORITY_NOT_SET, URMA_MAX_PRIORITY},
                                {ENV_URMA_SND_BUFF_ALLOC_UNIT, false, 128, 2048},
-                               {ENV_URMA_WRITE_LARGE_THRESHOLD, false, 0, 1024}};
+                               {ENV_URMA_WRITE_LARGE_THRESHOLD, false, 0, 1024},
+                               {ENV_URMA_RX_MAX_IN_FLIGHT, false, 1, 65536},
+                               {ENV_URMA_JFR_PREPOST_COUNT, false, 1, 8192}};
 
     /* str enum rules: name, required, enum */
     StrEnumRule rules_str_enum[] = {{ENV_URMA_BUF_PAGE_SIZE_KB, false, "large|tiny"}};
@@ -150,6 +156,12 @@ Result UrmaSetting::LoadEnv()
     }
     if (GS::GetEnvAndValidate(ENV_URMA_WRITE_LARGE_THRESHOLD, int64EnvValue)) {
         UBS_WRITE_LARGE_THRESHOLD = static_cast<uint32_t>(int64EnvValue);
+    }
+    if (GS::GetEnvAndValidate(ENV_URMA_RX_MAX_IN_FLIGHT, int64EnvValue)) {
+        UBS_RX_MAX_IN_FLIGHT = static_cast<uint32_t>(int64EnvValue);
+    }
+    if (GS::GetEnvAndValidate(ENV_URMA_JFR_PREPOST_COUNT, int64EnvValue)) {
+        UBS_JFR_PREPOST_COUNT = static_cast<uint32_t>(int64EnvValue);
     }
     if (GS::GetEnvAndValidate(ENV_URMA_BUF_DIRECT_INIT_COUNT, int64EnvValue)) {
         UBS_BUF_DIRECT_INIT_BLOCK_COUNT = static_cast<uint16_t>(int64EnvValue);
