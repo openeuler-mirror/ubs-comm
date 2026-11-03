@@ -28,6 +28,7 @@
 #include "urma_backend.h"
 #include "urma_data_rx_ops.h"
 #include "urma_data_tx_ops.h"
+#include "urma_setting.h"
 #include "urma_socket.h"
 #include "urma_socket_seg_ex.h"
 
@@ -797,7 +798,10 @@ Result UrmaSocket::DoExchangeSocketResources(bool send_first)
      * 原先在 exchange 收尾（收到对端 ack）才挂，高并发建链风暴下本端收尾被拖慢超过 RNR 重试窗口时，
      * 对端首包无 recv WR 可用 → status=10(RNR耗尽) → context 熔断 300s → 全量降级 TCP */
     empty_recv_sge_.tseg = local_seg;
-    PostEmptyRecvWorkerRecords(128U); // TODO : post recv count
+    /* 深度可配(UBS_JFR_PREPOST_COUNT): 大包突发下 poller 内联重负载(IssueReadRequest 的块分配
+     * + READ WR 投递)使 per-CQE 补投追不上 NIC 消耗时, 预投池被抽干 → 对端 WR 收 RNR →
+     * status=10 判死链路。调大本值可提高突发容忍度, 上限为 JFR 队列深度(UBS_JFR_DEPTH)。 */
+    PostEmptyRecvWorkerRecords(UrmaSetting::UBS_JFR_PREPOST_COUNT);
 
     if (send_first) {
         if (SocketConnHelper::SendSocketData(raw_socket_, &local, sizeof(local), CONTROL_PLANE_TIMEOUT_MS) != sizeof(local)) {
@@ -937,7 +941,8 @@ Result UrmaSocket::ImportPeerSegments(const UrmaSockSegExInfo &peer) noexcept
     remote_target_segs_ = remote_segments;
     if (local_ctrl_target_seg_ != nullptr) {
         empty_recv_sge_.tseg = local_ctrl_target_seg_;
-        PostEmptyRecvWorkerRecords(128U); /* TODO: post recv count */
+        /* 同步路径: 预投深度可配, 见 DoExchangeSocketResources 处注释 */
+        PostEmptyRecvWorkerRecords(UrmaSetting::UBS_JFR_PREPOST_COUNT);
     }
     return UBS_OK;
 }

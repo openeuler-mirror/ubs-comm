@@ -281,8 +281,13 @@ private:
     friend class InlineRxDispatcher;
     friend class QueueRxDispatcher;
 
-    /* Reorder window bound: reject a seq more than this far ahead of the consumer. */
-    static constexpr uint64_t MAX_IN_FLIGHT = 256;
+    /*
+     * Reorder window bound (now runtime-configurable via UrmaSetting::UBS_RX_MAX_IN_FLIGHT, env
+     * UBS_RX_MAX_IN_FLIGHT): a seq at or beyond consumed + bound is rejected. Keep the configured
+     * value above the max ctrl messages per send_buf (cap / UBS_SND_BUFF_ALLOC_UNIT, default
+     * 131072/1024 = 128), otherwise the rejection path drops WRITE_IMM events that no retry
+     * path re-delivers and the send ring deadlocks.
+     */
     static constexpr uint64_t INVALID_SEQ = UINT64_MAX;
 
 private:
