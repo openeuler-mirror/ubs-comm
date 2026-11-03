@@ -18,12 +18,17 @@
 | `UBS_BUF_POOL_SPACE_SIZE` | uint32_t | 32 (GB) | — | 内存池总大小 | 否 | — | — | — |
 | `UBS_BUF_EXPAND_SIZE_MB` | uint16_t | 16 (MB) | — | GC 申请内存块粒度 | 否 | — | — | — |
 | `UBS_BUF_INIT_SIZE_MB` | uint16_t | 256 (MB) | — | tc 初始化内存大小 | 否 | — | — | — |
-| `UBS_BUF_PAGE_SIZE_KB` | std::string | "large" | "large"(64K) / "tiny"(4K, 纯CTP) | 内存池页/块类型（urma 页粒度与 umq 块粒度共用，档位换算在各池消费点执行，两档均整除 16MB block） | 是 | `UBS_BUF_PAGE_SIZE_KB` | `ubsocket_ub_buf_page_type` | — |
+| `UBS_BUF_PAGE_TYPE` | std::string | "large" | "large"(64K) / "tiny"(4K, 纯CTP) | 内存池页/块类型（urma 页粒度与 umq 块粒度共用，档位换算在各池消费点执行，两档均整除 16MB block） | 是 | `UBS_BUF_PAGE_TYPE` | `ubsocket_ub_buf_page_type` | — |
 | `UBS_BUF_ASYNC_EXPAND` | bool | true | — | 内存池异步扩容 | 否 | — | — | — |
 | `UBS_BAD_UBPORT_TTL` | uint64_t | 300 | — | 故障端口冷却时间 | 否 | — | — | — |
 | `UBS_KEEPALIVE_TIME` | uint32_t | 180 | — | keepalive 空闲触发时间，0=禁用（env 入口已去除，恒默认值） | 否 | — | — | — |
 | `UBS_KEEPALIVE_INTVL` | uint32_t | 0 | — | 触发后探测周期，当前不使用（env 入口已去除，恒默认值） | 否 | — | — | — |
 | `UBS_KEEPALIVE_PROBES` | uint32_t | 1 | — | 探测次数上限，超过断链，目前固定为 1（env 入口已去除，恒默认值） | 否 | — | — | — |
+| `UBS_CONNECTS_BUF_DEFAULT_KB` | uint32_t | 128 | 4-65536（上限=wire 16bit 偏移寻址上限 65536×alloc_unit） | 收发缓冲环默认大小 KB（原 SEND/RECV 两常数归一，经握手报文上报） | 是 | `UBS_CONNECTS_BUF_DEFAULT_KB` | `ubsocket_connects_buf_default_kb` | — |
+| `UBS_SND_BUFF_ALLOC_UNIT` | uint32_t | 1024 | 128-2048（建议 2 的幂） | wire 偏移编码/分配取整单位（字节），协议量：两端必须一致，环上限=65536×unit | 是 | `UBS_SND_BUFF_ALLOC_UNIT` | `ubsocket_snd_buff_alloc_unit` | — |
+| `UBS_JFS_DEPTH` | uint32_t | 8192 | ≥2（上限设备 max_jfs_depth，创建时校验） | 发送队列深度 | 是 | `UBS_JFS_DEPTH` | — | — |
+| `UBS_JFR_DEPTH` | uint32_t | 8192 | ≥2（上限设备 max_jfr_depth） | 接收队列深度 | 是 | `UBS_JFR_DEPTH` | — | — |
+| `UBS_BUF_DIRECT_INIT_BLOCK_COUNT` | uint16_t | 4 | 1-2048 | 直初始化块数 | 是 | `UBS_BUF_DIRECT_INIT_BLOCK_COUNT` | — | — |
 
 ### 1.2 GlobalSetting — 全局配置类
 

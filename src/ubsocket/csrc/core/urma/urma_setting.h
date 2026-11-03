@@ -40,7 +40,7 @@ public:
     static uint16_t UBS_BUF_EXPAND_SIZE_MB;
     static uint16_t UBS_BUF_INIT_SIZE_MB;
     static uint16_t UBS_BUF_DIRECT_INIT_BLOCK_COUNT;
-    static std::string UBS_BUF_PAGE_SIZE_KB; /* page type: "large"(64K) | "tiny"(4K, pure CTP), unified with legacy umq block_type */
+    static std::string UBS_BUF_PAGE_TYPE; /* page type: "large"(64K) | "tiny"(4K, pure CTP), unified with legacy umq block_type */
     static bool UBS_BUF_ASYNC_EXPAND;
     /* externalized from constants */
     static uint32_t UBS_CONNECTS_BUF_DEFAULT_KB; /* unified send/recv buffer default KB, negotiated via handshake */

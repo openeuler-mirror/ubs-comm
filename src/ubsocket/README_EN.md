@@ -88,7 +88,7 @@ When starting `UBSocket`, you can configure environment variables. The following
 | :------------------------- | :--------------------- | :----------------------------------------------------------- | :------ |----------------------------------|
 | UBS_TX_DEPTH          | Send queue depth          | The minimum value is 64. The upper limit is determined by the actual machine environment (the smaller value between `max_jfc_depth` and `max_jfs_depth` in the `urma_admin show --whole` command).| 1024     | No                               |
 | UBS_RX_DEPTH          | Receive queue depth          | The minimum value is 64. The upper limit is determined by the actual machine environment (the smaller value between `max_jfc_depth` and `max_jfr_depth` in the `urma_admin show --whole` command).| 2048     | No                               |
-| UBS_BUF_PAGE_SIZE_KB | Buffer pool page type (unified memory pool granularity for URMA/UMQ)| default (64K), tiny (4K, pure CTP)                               | default | No                               |
+| UBS_BUF_PAGE_TYPE    | Buffer pool page type (unified memory pool granularity for URMA/UMQ)| large (64K), tiny (4K, pure CTP)                                 | large    | No                               |
 | UBSOCKET_POOL_INITIAL_SIZE | Total size of the I/O memory, in MB.| Set based on application requirements                                                | 1024    | No                               |
 | UBSOCKET_SCHEDULE_POLICY | Multi-plane load balancing policy| affinity_priority, affinity, rr                                               | affinity_priority   | No                               |
 | UBS_MONITOR_INTERVAL        | Interval for outputting maintenance and test data (unit: s)  | [1, 300]                                                    | 10       | No                              |
@@ -111,7 +111,7 @@ When starting `UBSocket`, you can configure environment variables. The following
 The `bRPC` implements memory pool management. The default size of a single memory block is 8 KB. You can increase the size of a memory block to improve the performance of sending large packets. You can use large memory blocks for transmission by adjusting the `bRPC source code` and `UBSocket` configuration items. The specific adjustments are as follows:
 
 - Change the value of `DEFAULT_BLOCK_SIZE` in the BRPC source code `iobuf.h` from 8 KB (8192) to 16 KB, 32 KB, or 64 KB.
-- Adjust the memory block size in `UBSocket` by setting the `UBSocket` configuration item `UBS_BUF_PAGE_SIZE_KB` ('default' or 'large').
+- Adjust the memory block size in `UBSocket` by setting the `UBSocket` configuration item `UBS_BUF_PAGE_TYPE` ('large' or 'tiny').
 
 > Note:
 >

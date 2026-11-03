@@ -19,7 +19,7 @@ namespace urma {
 #define ENV_URMA_BUF_DIRECT_INIT_COUNT "UBS_BUF_DIRECT_INIT_BLOCK_COUNT"
 #define ENV_URMA_POLLER_COUNT "UBS_POLLER_COUNT"
 #define ENV_URMA_POLLER_CQ_DEPTH "UBS_POLLER_CQ_DEPTH"
-#define ENV_URMA_BUF_PAGE_SIZE_KB "UBS_BUF_PAGE_SIZE_KB"
+#define ENV_URMA_BUF_PAGE_TYPE "UBS_BUF_PAGE_TYPE"
 #define ENV_URMA_CONNECTS_BUF_DEFAULT_KB "UBS_CONNECTS_BUF_DEFAULT_KB"
 #define ENV_URMA_JFS_DEPTH "UBS_JFS_DEPTH"
 #define ENV_URMA_JFR_DEPTH "UBS_JFR_DEPTH"
@@ -44,7 +44,7 @@ uint32_t UrmaSetting::UBS_BUF_POOL_SPACE_SIZE = 32;
 uint16_t UrmaSetting::UBS_BUF_EXPAND_SIZE_MB = 16;
 uint16_t UrmaSetting::UBS_BUF_INIT_SIZE_MB = 256;
 uint16_t UrmaSetting::UBS_BUF_DIRECT_INIT_BLOCK_COUNT = 4;
-std::string UrmaSetting::UBS_BUF_PAGE_SIZE_KB = "large"; /* page type: "large"(64K) | "tiny"(4K, pure CTP), unified with legacy umq block_type */
+std::string UrmaSetting::UBS_BUF_PAGE_TYPE = "large"; /* page type: "large"(64K) | "tiny"(4K, pure CTP), unified with legacy umq block_type */
 uint64_t UrmaSetting::UBS_BAD_UBPORT_TTL = 300;
 uint32_t UrmaSetting::UBS_KEEPALIVE_TIME = 180;
 uint32_t UrmaSetting::UBS_KEEPALIVE_INTVL = 0;
@@ -136,8 +136,8 @@ Result UrmaSetting::LoadEnv()
     if (GS::GetEnvAndValidate(ENV_URMA_POLLER_CQ_DEPTH, int64EnvValue)) {
         UBS_POLLER_CQ_DEPTH = static_cast<uint32_t>(int64EnvValue);
     }
-    if (GS::GetEnvAndValidate(ENV_URMA_BUF_PAGE_SIZE_KB, strEnvValue)) {
-        UBS_BUF_PAGE_SIZE_KB = strEnvValue;
+    if (GS::GetEnvAndValidate(ENV_URMA_BUF_PAGE_TYPE, strEnvValue)) {
+        UBS_BUF_PAGE_TYPE = strEnvValue;
     }
     if (GS::GetEnvAndValidate(ENV_URMA_CONNECTS_BUF_DEFAULT_KB, int64EnvValue)) {
         UBS_CONNECTS_BUF_DEFAULT_KB = static_cast<uint32_t>(int64EnvValue);
