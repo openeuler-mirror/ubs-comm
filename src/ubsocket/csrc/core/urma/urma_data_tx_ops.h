@@ -112,7 +112,7 @@ private:
     };
 
     /*
-     * Small IO path (≤URMA_INLINE_DATA_THRESHOLD). Copies control message header +
+     * Small IO path (≤ UBS_INLINE_DATA_THRESHOLD - header). Copies control message header +
      * user data into a send_buf allocation, then posts RDMA WRITE_IMM with
      * WRITE_IN_BAND opcode. Data arrives inline at the receiver's recv_buf.
      *

@@ -214,7 +214,7 @@ bool UrmaTxOps::Writable(const SocketPtr &sock) noexcept
     /* here we already hold the reference by input param, use raw pointer directly,
      * to avoid increase and def ref */
     auto urma_sock = dynamic_cast<UrmaSocket *>(sock.Get());
-    return urma_sock->send_buf_->Available() >= UrmaSetting::UBS_SND_BUFF_ALLOC_UNIT;
+    return urma_sock->send_buf_->Available() >= URMA_SND_BUFF_ALLOC_UNIT;
 }
 
 void UrmaTxOps::CopyFromIovToSendBuf(const std::vector<iovec> &iov, const std::vector<urma_sge_t> &dest) noexcept
@@ -268,7 +268,7 @@ ssize_t UrmaTxOps::WriteInline(const SocketPtr &sock, const iovec *iov, int iovc
         return -1;
     }
 
-    const uint32_t unit = UrmaSetting::UBS_SND_BUFF_ALLOC_UNIT;
+    const uint32_t unit = URMA_SND_BUFF_ALLOC_UNIT;
     auto min_bytes = ((URMA_INLINE_MESSAGE_CTRL_COST + 1UL + unit - 1) / unit) * unit;
     auto max_bytes = ((URMA_INLINE_MESSAGE_CTRL_COST + total + unit - 1) / unit) * unit;
     uint64_t buf_offset = 0;
@@ -388,7 +388,7 @@ ssize_t UrmaTxOps::WriteZeroCopy(const SocketPtr &sock, const iovec *iov, int io
     BuildBlockRefs(iov, iovcnt, block_refs);
     auto valid_count = static_cast<uint32_t>(block_refs.size());
 
-    const uint32_t unit = UrmaSetting::UBS_SND_BUFF_ALLOC_UNIT;
+    const uint32_t unit = URMA_SND_BUFF_ALLOC_UNIT;
     auto need_size = sizeof(UrmaCtrlMessage) + valid_count * sizeof(PageBufferInMessage);
     need_size = ((need_size + unit - 1) / unit) * unit;
 

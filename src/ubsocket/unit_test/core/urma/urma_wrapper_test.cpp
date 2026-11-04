@@ -702,7 +702,7 @@ TEST_F(UrmaWrapperTest, RxResponseCtrlMessageBuildsWriteImmediateRequest)
     jetty->raw_target_jetty_ = &g_targetJetty;
 
     /* UT never loads env, so the alloc unit stays at its default 1024
-     * (matches UrmaSetting::UBS_SND_BUFF_ALLOC_UNIT); pinned as constexpr for the array bound. */
+     * (matches urma::URMA_SND_BUFF_ALLOC_UNIT); pinned as constexpr for the array bound. */
     constexpr uint32_t kUnit = 1024;
     alignas(64) uint8_t recvBuf[2 * kUnit]{};
     auto urmaSocket = MakeRef<UrmaSocket>(91);

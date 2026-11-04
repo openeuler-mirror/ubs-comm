@@ -203,7 +203,7 @@ TEST_F(UrmaSocketTest, ReceiveHandlersAcceptDeferredAndErrorResults)
 TEST_F(UrmaSocketTest, HandlePreWriteRejectsOffsetOutsideReceiveBuffer)
 {
     UrmaSocket sock(TEST_FD);
-    sock.recv_buf_size_ = UrmaSetting::UBS_SND_BUFF_ALLOC_UNIT;
+    sock.recv_buf_size_ = urma::URMA_SND_BUFF_ALLOC_UNIT;
     sock.HandlePreWrite(WriteImmData{PRE_WRITE, 1});
 }
 
@@ -221,13 +221,13 @@ TEST_F(UrmaSocketTest, SendAcknowledgementsReleaseAllocatedBuffer)
     auto *message = reinterpret_cast<UrmaCtrlMessage *>(sock.send_buf_addr_ + offset);
     message->head.message_size = TEST_CHUNK;
     message->head.user_ctx = 0;
-    sock.HandleRecvCqe(WriteImmData{POST_WRITE, static_cast<uint32_t>(offset / UrmaSetting::UBS_SND_BUFF_ALLOC_UNIT)});
+    sock.HandleRecvCqe(WriteImmData{POST_WRITE, static_cast<uint32_t>(offset / urma::URMA_SND_BUFF_ALLOC_UNIT)});
     EXPECT_EQ(TEST_CAPACITY, sock.send_buf_->Available());
 
     ASSERT_TRUE(sock.send_buf_->Allocate(TEST_CHUNK, offset));
     message = reinterpret_cast<UrmaCtrlMessage *>(sock.send_buf_addr_ + offset);
     message->head.message_size = TEST_CHUNK;
-    sock.HandleRecvCqe(WriteImmData{WRITE_IN_BAND_ACK, static_cast<uint32_t>(offset / UrmaSetting::UBS_SND_BUFF_ALLOC_UNIT)});
+    sock.HandleRecvCqe(WriteImmData{WRITE_IN_BAND_ACK, static_cast<uint32_t>(offset / urma::URMA_SND_BUFF_ALLOC_UNIT)});
     EXPECT_EQ(TEST_CAPACITY, sock.send_buf_->Available());
 }
 
@@ -1503,7 +1503,7 @@ TEST_F(UrmaSocketTest, Shutdown_Wr_SendCqe_ReleasesCtrlBuf)
 
     WriteImmData imm{g_lastNotifyData};
     const auto buf_offset_units = static_cast<uint64_t>(imm.ubsocket.buffer_offset);
-    EXPECT_EQ(static_cast<uint64_t>(UrmaCtrlOnlyBufSize(UrmaSetting::UBS_SND_BUFF_ALLOC_UNIT)), env.sock->send_buf_->Used()); /* ctrl 占用 */
+    EXPECT_EQ(static_cast<uint64_t>(UrmaCtrlOnlyBufSize(urma::URMA_SND_BUFF_ALLOC_UNIT)), env.sock->send_buf_->Used()); /* ctrl 占用 */
 
     /* WR 上屏: 发送 CQE 到达 → 释放 ctrl 占用 */
     auto cr = MakeShutdownSendCqe(buf_offset_units, TEST_FD);

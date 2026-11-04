@@ -42,8 +42,8 @@ namespace {
 static const int TEST_FD = 100;
 static const size_t BUF_SIZE = 4 * 1024 * 1024;
 static const size_t ZC_BLOCK_SIZE = 8192;
-const size_t CTRL_OFF1 = UrmaSetting::UBS_SND_BUFF_ALLOC_UNIT;
-const size_t CTRL_OFF2 = 2 * UrmaSetting::UBS_SND_BUFF_ALLOC_UNIT;
+const size_t CTRL_OFF1 = urma::URMA_SND_BUFF_ALLOC_UNIT;
+const size_t CTRL_OFF2 = 2 * urma::URMA_SND_BUFF_ALLOC_UNIT;
 static uint8_t g_recv_buf[BUF_SIZE];
 alignas(8192) static uint8_t g_zc_mem[2 * ZC_BLOCK_SIZE];
 static UrmaIoBufferPool g_dummy_alloc;
@@ -261,7 +261,7 @@ TEST_F(UrmaDataRxTest, ReadV_ClosedWithData_DrainsThenEof)
 
     WriteImmData imm;
     imm.ubsocket.opcode = WRITE_IN_BAND;
-    imm.ubsocket.buffer_offset = CTRL_OFF1 / UrmaSetting::UBS_SND_BUFF_ALLOC_UNIT;
+    imm.ubsocket.buffer_offset = CTRL_OFF1 / urma::URMA_SND_BUFF_ALLOC_UNIT;
     ASSERT_EQ(UBS_OK, rx.DataReached(sock_, 0, imm.data));
 
     auto urma_sock = RefConvert<Socket, UrmaSocket>(sock_);
@@ -282,8 +282,8 @@ TEST_F(UrmaDataRxTest, ReadV_SingleMsgSingleIov_ReturnsFullData)
     UrmaRxOps rx(TEST_FD);
 
     const uint32_t body_size = 10;
-    const uint32_t buf_unit = 1; /* ctrl 消息按 UrmaSetting::UBS_SND_BUFF_ALLOC_UNIT 对齐放置 */
-    auto *ctrl = reinterpret_cast<UrmaCtrlMessage *>(g_recv_buf + buf_unit * UrmaSetting::UBS_SND_BUFF_ALLOC_UNIT);
+    const uint32_t buf_unit = 1; /* ctrl 消息按 urma::URMA_SND_BUFF_ALLOC_UNIT 对齐放置 */
+    auto *ctrl = reinterpret_cast<UrmaCtrlMessage *>(g_recv_buf + buf_unit * urma::URMA_SND_BUFF_ALLOC_UNIT);
     ctrl->head.data_count = body_size;
     const char test_data[] = "0123456789";
     memcpy(ctrl->small_io.data, test_data, body_size);
@@ -311,14 +311,14 @@ TEST_F(UrmaDataRxTest, ReadV_MultiMsgMultiIov_ReturnsTotalData)
     const uint32_t body2 = 5;
     const uint32_t buf_unit1 = 1;
     const uint32_t buf_unit2 = 2;
-    auto *ctrl1 = reinterpret_cast<UrmaCtrlMessage *>(g_recv_buf + buf_unit1 * UrmaSetting::UBS_SND_BUFF_ALLOC_UNIT);
+    auto *ctrl1 = reinterpret_cast<UrmaCtrlMessage *>(g_recv_buf + buf_unit1 * urma::URMA_SND_BUFF_ALLOC_UNIT);
     ctrl1->head.data_count = body1;
     memcpy(ctrl1->small_io.data, "hello", body1);
     WriteImmData imm1;
     imm1.ubsocket.opcode = WRITE_IN_BAND;
     imm1.ubsocket.buffer_offset = buf_unit1;
 
-    auto *ctrl2 = reinterpret_cast<UrmaCtrlMessage *>(g_recv_buf + buf_unit2 * UrmaSetting::UBS_SND_BUFF_ALLOC_UNIT);
+    auto *ctrl2 = reinterpret_cast<UrmaCtrlMessage *>(g_recv_buf + buf_unit2 * urma::URMA_SND_BUFF_ALLOC_UNIT);
     ctrl2->head.data_count = body2;
     memcpy(ctrl2->small_io.data, "world", body2);
     WriteImmData imm2;
@@ -348,7 +348,7 @@ TEST_F(UrmaDataRxTest, ReadV_PartialRead_ReturnsPartialData)
 
     const uint32_t body_size = 20;
     const uint32_t buf_unit = 1;
-    auto *ctrl = reinterpret_cast<UrmaCtrlMessage *>(g_recv_buf + buf_unit * UrmaSetting::UBS_SND_BUFF_ALLOC_UNIT);
+    auto *ctrl = reinterpret_cast<UrmaCtrlMessage *>(g_recv_buf + buf_unit * urma::URMA_SND_BUFF_ALLOC_UNIT);
     ctrl->head.data_count = body_size;
     const char test_data[] = "0123456789ABCDEFGHIJ";
     memcpy(ctrl->small_io.data, test_data, body_size);
@@ -378,7 +378,7 @@ TEST_F(UrmaDataRxTest, ReadV_LaterSeqArrivedFirst_ReturnsEAGAIN)
     memcpy(ctrl->small_io.data, "ABCDEFGHIJ", body_size);
     WriteImmData imm;
     imm.ubsocket.opcode = WRITE_IN_BAND;
-    imm.ubsocket.buffer_offset = CTRL_OFF2 / UrmaSetting::UBS_SND_BUFF_ALLOC_UNIT;
+    imm.ubsocket.buffer_offset = CTRL_OFF2 / urma::URMA_SND_BUFF_ALLOC_UNIT;
 
     ASSERT_EQ(UBS_LATER_SEQ, rx.DataReached(sock_, 1, imm.data));
 
@@ -579,7 +579,7 @@ TEST_F(UrmaDataRxDispatcherTest, ReadV_DrainsDeferredInlineMessage_ReturnsData)
 
     const uint32_t body_size = 10;
     const uint32_t buf_unit = 1;
-    auto *ctrl = reinterpret_cast<UrmaCtrlMessage *>(g_recv_buf + buf_unit * UrmaSetting::UBS_SND_BUFF_ALLOC_UNIT);
+    auto *ctrl = reinterpret_cast<UrmaCtrlMessage *>(g_recv_buf + buf_unit * urma::URMA_SND_BUFF_ALLOC_UNIT);
     ctrl->head.data_count = body_size;
     ctrl->head.sequence_no = 0; /* seq re-read by the drain from recv_buf */
     const char test_data[] = "0123456789";
@@ -607,7 +607,7 @@ TEST_F(UrmaDataRxDispatcherTest, ReadV_DrainsMultipleDeferredMessages_InOrder)
 
     const uint32_t buf_unit1 = 1;
     const uint32_t buf_unit2 = 2;
-    auto *ctrl1 = reinterpret_cast<UrmaCtrlMessage *>(g_recv_buf + buf_unit1 * UrmaSetting::UBS_SND_BUFF_ALLOC_UNIT);
+    auto *ctrl1 = reinterpret_cast<UrmaCtrlMessage *>(g_recv_buf + buf_unit1 * urma::URMA_SND_BUFF_ALLOC_UNIT);
     ctrl1->head.data_count = 5;
     ctrl1->head.sequence_no = 0;
     memcpy(ctrl1->small_io.data, "hello", 5);
@@ -615,7 +615,7 @@ TEST_F(UrmaDataRxDispatcherTest, ReadV_DrainsMultipleDeferredMessages_InOrder)
     imm1.ubsocket.opcode = WRITE_IN_BAND;
     imm1.ubsocket.buffer_offset = buf_unit1;
 
-    auto *ctrl2 = reinterpret_cast<UrmaCtrlMessage *>(g_recv_buf + buf_unit2 * UrmaSetting::UBS_SND_BUFF_ALLOC_UNIT);
+    auto *ctrl2 = reinterpret_cast<UrmaCtrlMessage *>(g_recv_buf + buf_unit2 * urma::URMA_SND_BUFF_ALLOC_UNIT);
     ctrl2->head.data_count = 5;
     ctrl2->head.sequence_no = 1;
     memcpy(ctrl2->small_io.data, "world", 5);
@@ -664,7 +664,7 @@ TEST_F(UrmaDataRxDispatcherTest, ReadV_Blocking_WakesAfterDeferredDataReached)
 
     const uint32_t buf_unit = 1;
     const char test_data[] = "0123456789";
-    auto *ctrl = reinterpret_cast<UrmaCtrlMessage *>(g_recv_buf + buf_unit * UrmaSetting::UBS_SND_BUFF_ALLOC_UNIT);
+    auto *ctrl = reinterpret_cast<UrmaCtrlMessage *>(g_recv_buf + buf_unit * urma::URMA_SND_BUFF_ALLOC_UNIT);
     ctrl->head.data_count = sizeof(test_data) - 1;
     ctrl->head.sequence_no = 0; /* re-read by the drain from recv_buf */
     memcpy(ctrl->small_io.data, test_data, sizeof(test_data) - 1);
@@ -714,7 +714,7 @@ TEST_F(UrmaDataRxTest, ReadV_Blocking_WaitsForDataThenReturns)
 
     const uint32_t buf_unit = 1;
     const char test_data[] = "0123456789";
-    auto *ctrl = reinterpret_cast<UrmaCtrlMessage *>(g_recv_buf + buf_unit * UrmaSetting::UBS_SND_BUFF_ALLOC_UNIT);
+    auto *ctrl = reinterpret_cast<UrmaCtrlMessage *>(g_recv_buf + buf_unit * urma::URMA_SND_BUFF_ALLOC_UNIT);
     ctrl->head.data_count = sizeof(test_data) - 1;
     memcpy(ctrl->small_io.data, test_data, sizeof(test_data) - 1);
     WriteImmData imm;
@@ -830,7 +830,7 @@ TEST_F(UrmaDataRxTest, ReadV_ConsumeAll_ClearsReachEpollIn)
     memcpy(ctrl->small_io.data, "0123456789", body_size);
     WriteImmData imm;
     imm.ubsocket.opcode = WRITE_IN_BAND;
-    imm.ubsocket.buffer_offset = CTRL_OFF1 / UrmaSetting::UBS_SND_BUFF_ALLOC_UNIT;
+    imm.ubsocket.buffer_offset = CTRL_OFF1 / urma::URMA_SND_BUFF_ALLOC_UNIT;
     ASSERT_EQ(UBS_OK, rx.DataReached(sock_, 0, imm.data));
 
     auto urma_sock = RefConvert<Socket, UrmaSocket>(sock_);
@@ -855,7 +855,7 @@ TEST_F(UrmaDataRxTest, ReadV_PartialRead_KeepsReachEpollIn)
     memcpy(ctrl->small_io.data, "0123456789ABCDEFGHIJ", body_size);
     WriteImmData imm;
     imm.ubsocket.opcode = WRITE_IN_BAND;
-    imm.ubsocket.buffer_offset = CTRL_OFF1 / UrmaSetting::UBS_SND_BUFF_ALLOC_UNIT;
+    imm.ubsocket.buffer_offset = CTRL_OFF1 / urma::URMA_SND_BUFF_ALLOC_UNIT;
     ASSERT_EQ(UBS_OK, rx.DataReached(sock_, 0, imm.data));
 
     auto urma_sock = RefConvert<Socket, UrmaSocket>(sock_);
@@ -927,7 +927,7 @@ TEST_F(UrmaDataRxTest, ReadV_PeerClosedWithData_DrainsInOrderThenEof)
     memcpy(ctrl->small_io.data, "0123456789", body_size);
     WriteImmData data_imm;
     data_imm.ubsocket.opcode = WRITE_IN_BAND;
-    data_imm.ubsocket.buffer_offset = CTRL_OFF1 / UrmaSetting::UBS_SND_BUFF_ALLOC_UNIT;
+    data_imm.ubsocket.buffer_offset = CTRL_OFF1 / urma::URMA_SND_BUFF_ALLOC_UNIT;
     ASSERT_EQ(UBS_OK, rx.DataReached(sock_, 0, data_imm.data));
 
     /* CLOSE 后到 (RDMA 队列有序, 必然排在数据之后) */
@@ -1186,7 +1186,7 @@ TEST_F(UrmaDataRxTest, IssueReadRequestAllocatesBlocksBuildsWrsAndPosts)
 
     UrmaRxOps rx(TEST_FD);
     UrmaRxOps::DataSlot slot;
-    WriteImmData imm{PRE_WRITE, CTRL_OFF1 / UrmaSetting::UBS_SND_BUFF_ALLOC_UNIT};
+    WriteImmData imm{PRE_WRITE, CTRL_OFF1 / urma::URMA_SND_BUFF_ALLOC_UNIT};
     EXPECT_EQ(UBS_OK, rx.IssueReadRequest(sock_, 9, imm.data, slot));
     EXPECT_EQ(URMA_RX_STS_READING, slot.rx_state.load(std::memory_order_acquire));
     ASSERT_NE(nullptr, slot.data_block);
