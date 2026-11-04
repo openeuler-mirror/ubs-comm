@@ -33,6 +33,9 @@ std::string UrmaSetting::UBS_DEV_NAME = "";
 std::string UrmaSetting::UBS_DEV_EID;
 uint32_t UrmaSetting::UBS_DEV_EID_INDEX = 0;
 
+/* C++11: out-of-line definition of the constexpr member (required when ODR-used) */
+constexpr uint32_t UrmaSetting::URMA_SND_BUFF_ALLOC_UNIT;
+
 ub_trans_mode UrmaSetting::UBS_TRANS_MODE = ub_trans_mode::RM_CTP;
 int8_t UrmaSetting::UBS_LINK_PRIORITY = UBSOCKET_LINK_PRIORITY_NOT_SET;
 

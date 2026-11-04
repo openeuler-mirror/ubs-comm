@@ -583,13 +583,13 @@ Result UrmaRxOps::ResponseCtrlMessage(const SocketPtr &sock, IOOpcode opcode, ui
     (void)flags;
     WriteImmData imm_data{opcode, offset};
     UrmaSocket *urma_sock = RefStaticCastToRaw<UrmaSocket>(sock);
-    auto recv_offset = imm_data.ubsocket.buffer_offset * URMA_SND_BUFF_ALLOC_UNIT;
+    auto recv_offset = imm_data.ubsocket.buffer_offset * UrmaSetting::URMA_SND_BUFF_ALLOC_UNIT;
     auto resp = reinterpret_cast<UrmaCtrlMessage *>(urma_sock->recv_buf_addr_ + recv_offset);
 
     urma_sge_t src_sge;
     urma_sge_t dst_sge;
     uint32_t len = static_cast<uint32_t>(sizeof(UrmaMessageHead));
-    len = ((len + URMA_SND_BUFF_ALLOC_UNIT - 1) / URMA_SND_BUFF_ALLOC_UNIT) * URMA_SND_BUFF_ALLOC_UNIT;
+    len = URMA_ROUND_UP_TO_UNIT(len, UrmaSetting::URMA_SND_BUFF_ALLOC_UNIT);
     src_sge.addr = urma_sock->recv_buf_addr_ + recv_offset;
     src_sge.len = len;
     src_sge.tseg = urma_sock->local_ctrl_target_seg_;
@@ -620,12 +620,12 @@ Result UrmaRxOps::IssueReadRequest(const SocketPtr &sock, uint64_t seq_no, uint6
 {
     WriteImmData imm_data{write_imm};
     auto urma_sock = static_cast<UrmaSocket *>(sock.Get());
-    auto offset = imm_data.ubsocket.buffer_offset * URMA_SND_BUFF_ALLOC_UNIT;
+    auto offset = imm_data.ubsocket.buffer_offset * UrmaSetting::URMA_SND_BUFF_ALLOC_UNIT;
     auto req = reinterpret_cast<UrmaCtrlMessage *>(urma_sock->recv_buf_addr_ + offset);
     auto data_count = req->head.data_count;
 
     auto need_size = sizeof(UrmaMessageHead) + data_count * sizeof(PageBufferInMessage);
-    need_size = ((need_size + URMA_SND_BUFF_ALLOC_UNIT - 1) / URMA_SND_BUFF_ALLOC_UNIT) * URMA_SND_BUFF_ALLOC_UNIT;
+    need_size = URMA_ROUND_UP_TO_UNIT(need_size, UrmaSetting::URMA_SND_BUFF_ALLOC_UNIT);
 
     uint32_t total_bytes = 0;
     for (auto i = 0U; i < data_count; i++) {
@@ -844,7 +844,7 @@ bool UrmaRxOps::ConsumeInlineData(const SocketPtr &sock, DataSlot &slot, IovWrit
     auto seq = slot.seq_no;
     auto urma_sock = static_cast<UrmaSocket *>(sock.Get());
 
-    auto recv_offset = imm_data.ubsocket.buffer_offset * URMA_SND_BUFF_ALLOC_UNIT;
+    auto recv_offset = imm_data.ubsocket.buffer_offset * UrmaSetting::URMA_SND_BUFF_ALLOC_UNIT;
     auto req = reinterpret_cast<UrmaCtrlMessage *>(urma_sock->recv_buf_addr_ + recv_offset);
     auto body_start = recv_offset + URMA_INLINE_MESSAGE_CTRL_COST;
     auto available = static_cast<size_t>(req->head.data_count) - consume_offset_;

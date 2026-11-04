@@ -284,7 +284,7 @@ private:
     /*
      * Reorder window bound (now runtime-configurable via UrmaSetting::UBS_RX_MAX_IN_FLIGHT, env
      * UBS_RX_MAX_IN_FLIGHT): a seq at or beyond consumed + bound is rejected. Keep the configured
-     * value above the max ctrl messages per send_buf (cap / URMA_SND_BUFF_ALLOC_UNIT, default
+     * value above the max ctrl messages per send_buf (cap / UrmaSetting::URMA_SND_BUFF_ALLOC_UNIT, default
      * 131072/1024 = 128), otherwise the rejection path drops WRITE_IMM events that no retry
      * path re-delivers and the send ring deadlocks.
      */
