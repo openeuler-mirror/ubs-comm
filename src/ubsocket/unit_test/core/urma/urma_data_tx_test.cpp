@@ -375,7 +375,7 @@ TEST_F(UrmaTxOpsTest, WriteV_LargeIo_Success)
     UrmaTxOps tx(TEST_FD);
     auto sock = MakeTestSocket();
 
-    /* 数据量需超过内联阈值(URMA_INLINE_DATA_THRESHOLD≈2000B)才走 PRE_WRITE 大 IO 路径 */
+    /* 数据量需超过内联阈值(UBS_INLINE_DATA_THRESHOLD 默认 2048，有效 2048-48=2000B)才走 PRE_WRITE 大 IO 路径 */
     const size_t data_len = 4096;
     char *data = AllocIoBlock();
     memset(data, 'X', data_len);
@@ -708,7 +708,7 @@ TEST_F(UrmaTxOpsTest, WriteV_Inline_Success)
 
     auto *ctrl = reinterpret_cast<UrmaCtrlMessage *>(g_send_buf);
     EXPECT_EQ(static_cast<uint32_t>(sizeof(data)), ctrl->head.data_count);
-    EXPECT_EQ(UrmaSetting::UBS_SND_BUFF_ALLOC_UNIT, ctrl->head.message_size);
+    EXPECT_EQ(UrmaSetting::URMA_SND_BUFF_ALLOC_UNIT, ctrl->head.message_size);
     EXPECT_EQ(0, memcmp(ctrl->small_io.data, data, sizeof(data)));
 }
 

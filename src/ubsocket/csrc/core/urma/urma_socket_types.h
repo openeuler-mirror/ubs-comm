@@ -20,9 +20,8 @@ namespace ubs {
 namespace urma {
 
 constexpr uint32_t URMA_CONTROL_PLANE_MAGIC = 0x55424C49;                /* "UBLI" */
-/* wire offset granularity is configured via UrmaSetting::UBS_SND_BUFF_ALLOC_UNIT
- * (default 1024; both ends MUST be identical) — it is the interpretation scale
- * of the 16-bit wire field buffer_offset below */
+/* wire offset granularity: the interpretation scale of the 16-bit wire field
+ * buffer_offset below — defined as UrmaSetting::URMA_SND_BUFF_ALLOC_UNIT (urma_setting.h) */
 /* URMA_SEND_BUF_DEFAULT_KB / URMA_RECV_BUF_DEFAULT_KB externalized to UrmaSetting::UBS_CONNECTS_BUF_DEFAULT_KB;
  * kDefaultQueueDepth externalized to UrmaSetting::UBS_JFS_DEPTH / UBS_JFR_DEPTH */
 constexpr uint32_t URMA_SEND_BUF_OFFSET_GRANULARITY = 8192;     /* 8K */
@@ -105,7 +104,7 @@ union WriteImmData {
     } urma;
     struct {
         uint64_t opcode : 4;         /* bits 0~5 UBSocket ring buffer io op code (0~15) */
-        uint64_t buffer_offset : 16; /* offset in ring buffer, UrmaSetting::UBS_SND_BUFF_ALLOC_UNIT granularity (default 1KB, 0~64M at 1KB) */
+        uint64_t buffer_offset : 16; /* offset in ring buffer, UrmaSetting::URMA_SND_BUFF_ALLOC_UNIT granularity (default 1KB, 0~64M at 1KB) */
         uint64_t urma_reserved : 44; /* bits 20~63 URMA reserved */
     } ubsocket;
 
@@ -198,16 +197,17 @@ struct UrmaCtrlMessage {
 };
 constexpr uint32_t URMA_INLINE_MESSAGE_CTRL_COST = sizeof(UrmaMessageHead);
 
-/* runtime helpers: unit comes from UrmaSetting::UBS_SND_BUFF_ALLOC_UNIT, replacing the former
- * compile-time URMA_INLINE_DATA_THRESHOLD / URMA_CTRL_ONLY_BUF_SIZE */
-inline uint32_t UrmaInlineDataThreshold(uint32_t unit)
-{
-    return 2 * unit - sizeof(UrmaMessageHead);
-}
+/* Round a byte count up to a whole multiple of `unit`: the single arithmetic form behind
+ * every ring allocation size and transfer-length computation. Both arguments are fully
+ * parenthesized so arbitrary expressions are safe to pass; `unit` must be > 0. */
+#define URMA_ROUND_UP_TO_UNIT(bytes, unit) ((((bytes) + (unit) - 1) / (unit)) * (unit))
 
+/* runtime helper: unit comes from UrmaSetting::URMA_SND_BUFF_ALLOC_UNIT, replacing the former
+ * compile-time URMA_CTRL_ONLY_BUF_SIZE. (The former URMA_INLINE_DATA_THRESHOLD
+ * compile-time constant lives on as UrmaSetting::UBS_INLINE_DATA_THRESHOLD.) */
 inline uint64_t UrmaCtrlOnlyBufSize(uint32_t unit)
 {
-    return ((sizeof(UrmaMessageHead) + unit - 1) / unit) * unit;
+    return URMA_ROUND_UP_TO_UNIT(sizeof(UrmaMessageHead), unit);
 }
 /* ctrl-only notification size (CLOSE/SHUTDOWN carry no payload) */
 

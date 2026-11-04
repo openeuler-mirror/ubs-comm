@@ -401,7 +401,7 @@ sequenceDiagram
 
     TX->>TXOPS: WriteV(sock, iov, iovcnt, flags)
     activate TXOPS
-    alt total ≤ URMA_INLINE_DATA_THRESHOLD
+    alt total ≤ UBS_INLINE_DATA_THRESHOLD - header
         TXOPS->>TXOPS: WriteInline → 控制头+用户数据拷入send_buf
         TXOPS->>URMA: 下发RDMA WRITE_IMM（WRITE_IN_BAND）
     else 携带UBS_IO_FLAG_USE_BRPC_BLOCK（零拷贝）

@@ -25,7 +25,7 @@
 | `UBS_KEEPALIVE_INTVL` | uint32_t | 0 | — | 触发后探测周期，当前不使用（env 入口已去除，恒默认值） | 否 | — | — | — |
 | `UBS_KEEPALIVE_PROBES` | uint32_t | 1 | — | 探测次数上限，超过断链，目前固定为 1（env 入口已去除，恒默认值） | 否 | — | — | — |
 | `UBS_CONNECTS_BUF_DEFAULT_KB` | uint32_t | 128 | 4-65536（上限=wire 16bit 偏移寻址上限 65536×alloc_unit） | 收发缓冲环默认大小 KB（原 SEND/RECV 两常数归一，经握手报文上报） | 是 | `UBS_CONNECTS_BUF_DEFAULT_KB` | `ubsocket_connects_buf_default_kb` | — |
-| `UBS_SND_BUFF_ALLOC_UNIT` | uint32_t | 1024 | 128-2048（建议 2 的幂） | wire 偏移编码/分配取整单位（字节），协议量：两端必须一致，环上限=65536×unit | 是 | `UBS_SND_BUFF_ALLOC_UNIT` | `ubsocket_snd_buff_alloc_unit` | — |
+| `UBS_INLINE_DATA_THRESHOLD` | uint32_t | 2048 | 256-4096 | 大小包派发预算（字节，含 48B 消息头）：单笔 writev 总量 ≤ (值−48) 走 inline（WRITE_IN_BAND），否则走大包路径；默认 2048−48=2000 与历史行为一致；仅本端策略，无需两端一致 | 是 | `UBS_INLINE_DATA_THRESHOLD` | `ubsocket_inline_data_threshold` | — |
 | `UBS_JFS_DEPTH` | uint32_t | 8192 | ≥2（上限设备 max_jfs_depth，创建时校验） | 发送队列深度 | 是 | `UBS_JFS_DEPTH` | — | — |
 | `UBS_JFR_DEPTH` | uint32_t | 8192 | ≥2（上限设备 max_jfr_depth） | 接收队列深度 | 是 | `UBS_JFR_DEPTH` | — | — |
 | `UBS_BUF_DIRECT_INIT_BLOCK_COUNT` | uint16_t | 4 | 1-2048 | 直初始化块数 | 是 | `UBS_BUF_DIRECT_INIT_BLOCK_COUNT` | — | — |

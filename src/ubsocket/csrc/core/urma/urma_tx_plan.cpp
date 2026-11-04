@@ -28,7 +28,7 @@ bool ThresholdTxPlanBuilder::Build(const struct iovec *iov, int iovcnt, TxPlan &
         return false; /* Over capacity: the caller translates it to EINVAL (writev(2) IOV_MAX semantics) */
     }
 
-    const uint32_t threshold = UrmaInlineDataThreshold(UrmaSetting::UBS_SND_BUFF_ALLOC_UNIT);
+    const uint32_t threshold = UrmaSetting::UBS_INLINE_DATA_THRESHOLD - URMA_INLINE_MESSAGE_CTRL_COST;
     const size_t largeLimit = static_cast<size_t>(UrmaSetting::UBS_WRITE_LARGE_THRESHOLD);
 
     /* State machine equivalent entry-by-entry to the original WriteVOnce batching logic. At most
