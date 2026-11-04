@@ -290,10 +290,10 @@ UBS_API int ubsocket_set_log_level(int level)
     return UBS_OK;
 }
 
-UBS_API void *ubsocket_iobuf_allocate(size_t size, const ubs_iobuf_alloc_option_t *option)
+UBS_API void *ubsocket_iobuf_allocate(size_t size)
 {
     if (g_zcopy_allocator != nullptr) {
-        return g_zcopy_allocator->allocate(size, option);
+        return g_zcopy_allocator->allocate(size);
     }
 
     uint32_t type = GlobalSetting::UBS_ALLOWED_PROTOCOL;
@@ -308,7 +308,7 @@ UBS_API void *ubsocket_iobuf_allocate(size_t size, const ubs_iobuf_alloc_option_
     if (g_zcopy_allocator == nullptr) {
         return nullptr;
     }
-    return g_zcopy_allocator->allocate(size, option);
+    return g_zcopy_allocator->allocate(size);
 }
 
 UBS_API void ubsocket_iobuf_deallocate(void *addr)
