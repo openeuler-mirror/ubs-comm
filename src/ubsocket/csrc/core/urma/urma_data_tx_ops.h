@@ -28,8 +28,9 @@ namespace urma {
 class UrmaTxOps : public DataTxOps {
 public:
     /*
-     * 发送策略生成器经 builder 参数注入, 非拥有指针; 缺省为 ThresholdTxPlanBuilder
-     * (阈值切分), 后续场景可在 UrmaBackend 装配点替换为其他 TxPlanBuilder 实现。
+     * The send plan generator is injected via the builder parameter as a non-owning pointer; it
+     * defaults to ThresholdTxPlanBuilder (threshold splitting). Future scenarios can swap in
+     * other TxPlanBuilder implementations at the UrmaBackend assembly point.
      */
     explicit UrmaTxOps(int fd, TxPlanBuilder &builder = ThresholdTxPlanBuilder::Instance())
         : fd_(fd),
@@ -140,7 +141,7 @@ private:
     ssize_t WriteLargeIO(const SocketPtr &sock, const iovec *iov, int iovcnt, size_t total, uint32_t flags) noexcept;
 
     /*
-     * Batch executor: walks the send plan in order and dispatches each batch by path —
+     * Batch executor: walks the send plan in order and dispatches each batch by type —
      * INLINE via WriteInline, LARGE via WriteLargePath. Batch k spans [prev endPos, endPos),
      * the first batch starts at 0; batch intervals may carry null/empty iovs which every
      * write path skips internally. Stops at the first error or short write and reports the
@@ -193,7 +194,7 @@ private:
 
     int fd_ = -1;          /* socket file descriptor */
     uint64_t seq_gen_ = 0; /* atomic sequence number generator for request IDs */
-    /* 发送策略生成器(构造注入, 非拥有指针) */
+    /* Send plan generator (constructor-injected, non-owning pointer) */
     TxPlanBuilder *plan_builder_;
 };
 

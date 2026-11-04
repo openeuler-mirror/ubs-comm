@@ -148,13 +148,14 @@ ssize_t UrmaTxOps::WriteV(const SocketPtr &sock, const struct iovec *iov, int io
 
 ssize_t UrmaTxOps::WriteVOnce(const SocketPtr &sock, const struct iovec *iov, int iovcnt, uint32_t flags) noexcept
 {
-    /* 单趟遍历: 全量有效字节与分批策略一次产出(合并原独立求和遍历与分批决策遍历),
-     * 策略容器为 ThreadLocal 栈变量, 热路径零堆分配 */
+    /* Single pass: the whole-list valid-byte total and the batching plan are produced in one
+     * traversal (merging the former separate summation pass and the batching-decision pass); the
+     * plan container is a ThreadLocal stack object, zero heap allocation on the hot path */
     TxPlan &plan = TxPlan::Local();
     if (UNLIKELY(!plan_builder_->Build(iov, iovcnt, plan))) {
         UBS_VLOG_ERR("writev on urma socket(%d) iovcnt(%d) exceeds plan capacity(%d)", sock->Fd(), iovcnt,
                      TxPlan::CAPACITY);
-        errno = EINVAL; /* 对齐 writev(2): iovcnt 超过 IOV_MAX */
+        errno = EINVAL; /* Align with writev(2): iovcnt exceeds IOV_MAX */
         return -1;
     }
 
@@ -180,9 +181,10 @@ ssize_t UrmaTxOps::WriteVOnce(const SocketPtr &sock, const struct iovec *iov, in
         return -1;
     }
 
-    /* 按策略分批执行: 小包整发场景策略自然退化为唯一一批 inline, 与切批场景共用同一执行器;
-     * 接收端随每批交付数据、send_buf 槽位随每批 ack 释放, 避免首消息时延被整包拉取拖住和
-     * 发送环被长期占用 */
+    /* Execute batch by batch per the plan: an all-small-packet send naturally degenerates into a
+     * single INLINE batch, sharing the same executor with split cases; the receiver gets data
+     * per batch and send_buf slots are freed by per-batch acks, avoiding first-message latency
+     * dragged by a whole-list pull and long occupation of the send ring */
     const ssize_t ret = ExecuteTxPlan(sock, iov, plan, flags);
 
     if (ret > 0 && GlobalSetting::UBS_TRACE_ENABLED) {
@@ -543,20 +545,24 @@ ssize_t UrmaTxOps::ExecuteTxPlan(const SocketPtr &sock, const struct iovec *iov,
                                  uint32_t flags) noexcept
 {
     size_t committed = 0;
-    int startPos = 0; /* 首批起点 0, 后续批起点 = 前批 endPos; 区间可夹带 null/空 iov, 写路径内部自动跳过 */
+    /* First batch starts at 0, each later batch starts at the previous endPos; an interval may
+     * carry null/empty iovs, which every write path skips internally */
+    int startPos = 0;
 
     for (int b = 0; b < plan.count; ++b) {
         const TxBatch &batch = plan.batches[b];
         const int count = batch.endPos - startPos;
-        const ssize_t ret = (batch.path == TxBatchPath::INLINE)
+        const ssize_t ret = (batch.type == TxBatchType::INLINE)
             ? WriteInline(sock, iov + startPos, count, batch.bytes, flags)
             : WriteLargePath(sock, iov + startPos, count, batch.bytes, flags);
         if (ret < 0) {
-            return Committed(committed); /* errno 已置位; 已提交字节优先于错误上报(POSIX) */
+            return Committed(committed); /* errno already set; committed bytes beat error reporting (POSIX) */
         }
         committed += static_cast<size_t>(ret);
         if (static_cast<size_t>(ret) < batch.bytes) {
-            break; /* WriteInline 为 best-effort 分配: 短写时剩余部分交由上层按序重试, 此处停止后续批 */
+            /* WriteInline allocates best-effort: on a short write the remainder is left to the
+             * upper layer for in-order retry; stop the remaining batches here */
+            break;
         }
         startPos = batch.endPos;
     }
