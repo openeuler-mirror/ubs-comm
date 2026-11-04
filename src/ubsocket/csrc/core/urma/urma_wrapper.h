@@ -583,7 +583,7 @@ public:
     /**
      * @brief Post a WRITE_IMM send work request with the given rw descriptor and user context
      */
-    urma_status_t PostWriteImm(const urma_rw_wr_t &rw, uint64_t user_ctx) noexcept;
+    urma_status_t PostWriteImm(const urma_rw_wr_t &rw, uint64_t user_ctx, uint32_t complete_enable = 0) noexcept;
 
     friend std::ostream &operator<<(std::ostream &os, const UrmaJetty &o);
 
@@ -645,7 +645,7 @@ ALWAYS_INLINE urma_status_t UrmaJetty::PostRecvWr(urma_jfr_wr_t *wr, urma_jfr_wr
     return UrmaApi::urma_post_jetty_recv_wr(raw_jetty_, wr, bad_wr);
 }
 
-ALWAYS_INLINE urma_status_t UrmaJetty::PostWriteImm(const urma_rw_wr_t &rw, uint64_t user_ctx) noexcept
+ALWAYS_INLINE urma_status_t UrmaJetty::PostWriteImm(const urma_rw_wr_t &rw, uint64_t user_ctx, uint32_t complete_enable) noexcept
 {
     urma_jfs_wr_t wr = {};
     wr.opcode = URMA_OPC_WRITE_IMM;
@@ -654,7 +654,7 @@ ALWAYS_INLINE urma_status_t UrmaJetty::PostWriteImm(const urma_rw_wr_t &rw, uint
     wr.rw = rw;
     wr.next = nullptr;
     wr.flag.bs.comp_order = 1;
-    wr.flag.bs.complete_enable = 1;
+    wr.flag.bs.complete_enable = complete_enable;
     wr.flag.bs.inline_flag = 0;
 
     urma_jfs_wr_t *bad_wr = nullptr;

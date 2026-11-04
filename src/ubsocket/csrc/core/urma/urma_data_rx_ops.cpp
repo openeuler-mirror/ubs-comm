@@ -223,6 +223,8 @@ Result UrmaRxOps::ProcessDataReached(const SocketPtr &sock, uint64_t seq_no, uin
 {
     uint64_t consumed = consume_seq_no_.load(std::memory_order_acquire);
     if (seq_no < consumed) {
+        UBS_VLOG_WARN("socket(%d) data reached seq(%lu) below consumed consumed(%lu) max(%lu)", sock->Fd(), seq_no,
+                     consumed);
         /* Already consumed: stale/duplicate delivery, ignore (mirrors the old slot-reuse path). */
         return UBS_LATER_SEQ;
     }

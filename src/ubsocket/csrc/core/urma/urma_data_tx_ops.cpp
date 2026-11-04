@@ -320,14 +320,14 @@ ssize_t UrmaTxOps::WriteInline(const SocketPtr &sock, const iovec *iov, int iovc
     auto user_ctx = SenderCRContext{CTRL_DATA_REQUEST, seq_no, fd_}.value;
     auto req = (UrmaCtrlMessage *)(ctx.src_sges[0].addr);
     req->head.trace_time = ubsocket_get_timeNs();
-    auto urma_ret = urma_sock->jetty_->PostWriteImm(rw, user_ctx);
+    auto urma_ret = urma_sock->jetty_->PostWriteImm(rw, user_ctx, seq_no % (UrmaSetting::UBS_JFS_DEPTH / 2) == 0 ? 1 : 0);
     UBS_VLOG_TRACE("urma_socket_message: socket(%d) send req write_imm(%u:%u) req_id(%lu) seq(%lu) return(%d)",
                    sock->Fd(), static_cast<unsigned>(imm_data.ubsocket.opcode),
                    static_cast<unsigned>(imm_data.ubsocket.buffer_offset), req->head.request_id, req->head.sequence_no,
                    urma_ret);
     if (urma_ret != URMA_SUCCESS) {
         urma_sock->send_buf_->Release(buf_offset, real_size);
-        UBS_SLOG_ERR("Urma post write_imm for request: " << ctrl_message.head.request_id << " return " << urma_ret);
+        UBS_SLOG_ERR("Urma post write_imm for seq_no: " << seq_no << " request: " << ctrl_message.head.request_id << " return " << urma_ret);
         ClearWritableIfBlocked(sock);
         errno = EAGAIN;
         return -1;
@@ -441,7 +441,7 @@ ssize_t UrmaTxOps::WriteZeroCopy(const SocketPtr &sock, const iovec *iov, int io
         block_refs[i].block->IncRef();
     }
 
-    auto urma_ret = urma_sock->jetty_->PostWriteImm(rw, user_ctx);
+    auto urma_ret = urma_sock->jetty_->PostWriteImm(rw, user_ctx, seq_no % (UrmaSetting::UBS_JFS_DEPTH / 2) == 0 ? 1 : 0);
     UBS_VLOG_TRACE("urma_socket_message: socket(%d) send req write_imm(%u:%u) req_id(%lu) seq(%lu) return(%d)",
                    sock->Fd(), static_cast<unsigned>(imm_data.ubsocket.opcode),
                    static_cast<unsigned>(imm_data.ubsocket.buffer_offset), head->request_id, head->sequence_no,

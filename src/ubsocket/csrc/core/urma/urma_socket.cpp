@@ -292,7 +292,7 @@ Result UrmaSocket::PostCtrlOnlyNotification(IOOpcode opcode, OneSideSenderType n
     UBS_VLOG_TRACE("urma_socket_message: socket(%d) send ctrl notification (opcode %u, imm off %u)", raw_socket_,
                    static_cast<unsigned>(opcode), static_cast<unsigned>(buf_offset / unit));
 
-    auto urma_ret = jetty_->PostWriteImm(rw, user_ctx);
+    auto urma_ret = jetty_->PostWriteImm(rw, user_ctx, 1);
     if (urma_ret != URMA_SUCCESS) {
         send_buf_->Release(buf_offset, real_size);
         UBS_SLOG_ERR("UrmaSocket(" << raw_socket_ << "): post ctrl notification write_imm failed, ret=" << urma_ret);

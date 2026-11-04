@@ -28,7 +28,7 @@ public:
     /* ---- protocol constants (NOT runtime-configurable; both ends identical by code) ---- */
     /* wire offset granularity in bytes: the interpretation scale of the 16-bit buffer_offset
      * wire field (see urma_socket_types.h WriteImmData) and the ring slot allocation unit */
-    static constexpr uint32_t URMA_SND_BUFF_ALLOC_UNIT = 1024;
+    static constexpr uint32_t URMA_SND_BUFF_ALLOC_UNIT = 128;
 
 public:
     static std::string UBS_DEV_NAME;
