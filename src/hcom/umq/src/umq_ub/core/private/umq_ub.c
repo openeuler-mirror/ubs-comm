@@ -19,7 +19,7 @@
 #include "umq_symbol_private.h"
 
 #define DEFAULT_RNR_RETRY 6      // Retry 6 times
-#define DEFAULT_ERR_TIMEOUT 2
+#define DEFAULT_ERR_TIMEOUT 17   // local ACK timeout: 4.096us * 2^17 ~= 537ms (URMA typical)
 
 static void umq_tseg_node_destroy(imported_tseg_node_t *tseg_node);
 #define DEFAULT_MIN_RNR_TIMER 19 // RNR single retransmission time: 2us*2^19 = 1.049s
