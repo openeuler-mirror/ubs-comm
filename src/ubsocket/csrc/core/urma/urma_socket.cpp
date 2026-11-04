@@ -533,7 +533,7 @@ Result UrmaSocket::CreateUrmaResources()
         return ret;
     }
 
-    UBS_SLOG_INFO("UrmaSocket: resources created");
+    UBS_SLOG_DEBUG("UrmaSocket: resources created, fd=" << raw_socket_);
     return UBS_OK;
 }
 

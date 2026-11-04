@@ -97,7 +97,7 @@ Result ConnectorOps::DoConnectViaHandshakeOpt(const SocketPtr &sock, const struc
         ret = DoConnectViaTfo(sock, address, address_len);
     } else {
         ret = LibcApi::connect(raw_fd_, address, address_len);
-        UBS_VLOG_INFO("Connect with UB handshake socket option.\n");
+        UBS_VLOG_DEBUG("Connect with UB handshake socket option. fd %d\n", raw_fd_);
     }
     return ret;
 }
