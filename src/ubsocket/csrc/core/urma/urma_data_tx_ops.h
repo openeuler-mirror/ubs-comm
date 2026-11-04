@@ -19,6 +19,7 @@
 #include "iobuf/ubsocket_iobuf.h"
 #include "urma_blocking_waiter.h"
 #include "urma_socket.h"
+#include "urma_tx_plan.h"
 
 namespace ock {
 namespace ubs {
@@ -26,17 +27,22 @@ namespace urma {
 
 class UrmaTxOps : public DataTxOps {
 public:
-    explicit UrmaTxOps(int fd)
+    /*
+     * 发送策略生成器经 builder 参数注入, 非拥有指针; 缺省为 ThresholdTxPlanBuilder
+     * (阈值切分), 后续场景可在 UrmaBackend 装配点替换为其他 TxPlanBuilder 实现。
+     */
+    explicit UrmaTxOps(int fd, TxPlanBuilder &builder = ThresholdTxPlanBuilder::Instance())
+        : fd_(fd),
+          plan_builder_(&builder)
     {
-        fd_ = fd;
     }
 
     ~UrmaTxOps() override = default;
 
     /*
-     * Main send entry point (override of DataTxOps::WriteV). Dispatches by size:
-     *   total ≤ UrmaInlineDataThreshold  → WriteInline  (RDMA WRITE_IMM with inline data)
-     *   otherwise                        → WriteBatched (split-send in ordered batches, see below)
+     * Main send entry point (override of DataTxOps::WriteV). One pass builds the whole-list send
+     * plan (TxPlanBuilder, see urma_tx_plan.h) which ExecuteTxPlan then sends in order: inline
+     * batches via WriteInline (RDMA WRITE_IMM with inline data), large batches via WriteLargePath.
      *
      * Large IO batches are all-or-nothing; the inline path may report a short write, which a blocking
      * fd finishes here and a non-blocking fd (or MSG_DONTWAIT) hands back to the caller.
@@ -134,31 +140,15 @@ private:
     ssize_t WriteLargeIO(const SocketPtr &sock, const iovec *iov, int iovcnt, size_t total, uint32_t flags) noexcept;
 
     /*
-     * Split-send dispatcher for requests whose valid total exceeds the inline threshold.
-     * Sending the whole list as one large-IO ctrl message forces the receiver to pull every
-     * byte before the upper layer sees the first message, and holds the send_buf slot until
-     * that single ack — under load this pins the send ring and inflates first-message latency.
-     * Instead the list is walked in order and cut into batches:
-     *   - a small iov accumulates into the inline batch while the running total stays within
-     *     UrmaInlineDataThreshold; the batch is flushed through WriteInline when the next
-     *     small iov would overflow it (or at the end of the list);
-     *   - an iov that alone exceeds the threshold goes to the large batch, flushed through
-     *     the large path once it holds more than UrmaSetting::UBS_WRITE_LARGE_THRESHOLD iovs
-     *     (or at the end of the list);
-     *   - a type switch flushes the pending opposite batch immediately, even when it holds a
-     *     single iov below its own flush threshold (ordering beats batching): a small iov
-     *     flushes a pending large batch, and a large iov flushes a pending inline batch that
-     *     has not overflowed yet. Each batch therefore reaches the wire as early as possible.
-     * Ordering (highest priority): the two batches are never simultaneously non-empty, so
-     * wire order always equals iov order with no reshuffling.
-     * Zero-allocation: a batch is an index interval into the caller's iov array (single cursor
-     * + type flag, no per-call heap containers). Interval totals come from SumValidIov so
-     * interleaved null/empty entries contribute nothing, and the large threshold counts valid
-     * large iovs rather than the interval length for the same reason.
-     * Stops at the first error or short write and reports the committed prefix (POSIX).
+     * Batch executor: walks the send plan in order and dispatches each batch by path —
+     * INLINE via WriteInline, LARGE via WriteLargePath. Batch k spans [prev endPos, endPos),
+     * the first batch starts at 0; batch intervals may carry null/empty iovs which every
+     * write path skips internally. Stops at the first error or short write and reports the
+     * committed prefix (POSIX); EAGAIN means nothing was committed.
      * Returns: bytes sent (may be less than the requested total), or -1 with errno set.
      */
-    ssize_t WriteBatched(const SocketPtr &sock, const struct iovec *iov, int iovcnt, uint32_t flags) noexcept;
+    ssize_t ExecuteTxPlan(const SocketPtr &sock, const struct iovec *iov, const TxPlan &plan,
+                          uint32_t flags) noexcept;
 
     /*
      * One accumulated large batch: WriteZeroCopy for BRPC-block backed iovs (zero copy),
@@ -166,19 +156,6 @@ private:
      */
     ssize_t WriteLargePath(const SocketPtr &sock, const struct iovec *iov, int iovcnt, size_t total,
                            uint32_t flags) noexcept;
-
-    /*
-     * Flush helpers used by WriteBatched. `batch` points into the caller's iov array (an index
-     * interval) and may contain null/zero-length entries; the batch total is derived via
-     * SumValidIov so those entries contribute nothing — totals stay sourced from a single
-     * function. Both add the bytes committed by this flush to `committed` and return true when
-     * the walk may continue; false means stop and report — either an error (errno set) or a
-     * short write whose remainder the caller retries in order.
-     */
-    bool FlushInlineBatch(const SocketPtr &sock, const struct iovec *batch, int count, uint32_t flags,
-                          size_t &committed) noexcept;
-    bool FlushLargeBatch(const SocketPtr &sock, const struct iovec *batch, int count, uint32_t flags,
-                         size_t &committed) noexcept;
 
     /*
      * Scatter-gather copy from source iov entries into destination SGEs. Handles
@@ -216,6 +193,8 @@ private:
 
     int fd_ = -1;          /* socket file descriptor */
     uint64_t seq_gen_ = 0; /* atomic sequence number generator for request IDs */
+    /* 发送策略生成器(构造注入, 非拥有指针) */
+    TxPlanBuilder *plan_builder_;
 };
 
 } // namespace urma

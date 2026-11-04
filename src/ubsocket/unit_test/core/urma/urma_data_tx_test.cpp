@@ -154,7 +154,7 @@ static void FillTestPayload(std::vector<char> &buf, unsigned seed)
 }
 
 /* Records (opcode, data_count, PRE_WRITE descriptors) of every posted control message, in wire
- * order. Used by the WriteBatched split-send tests to assert batch boundaries and ordering. */
+ * order. Used by the send-plan split-send tests to assert batch boundaries and ordering. */
 struct PostedMsg {
     uint64_t opcode;
     uint32_t dataCount;
