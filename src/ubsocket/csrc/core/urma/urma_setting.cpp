@@ -55,7 +55,7 @@ uint32_t UrmaSetting::UBS_CONNECTS_BUF_DEFAULT_KB = 128;
 uint32_t UrmaSetting::UBS_JFS_DEPTH = 8192;
 uint32_t UrmaSetting::UBS_JFR_DEPTH = 8192;
 uint32_t UrmaSetting::UBS_SND_BUFF_ALLOC_UNIT = 1024; /* wire offset granularity in bytes; protocol default, keep both ends identical */
-uint32_t UrmaSetting::UBS_WRITE_LARGE_THRESHOLD = 64; /* large-iov batching threshold in UrmaTxOps::WriteBatched; 0 = flush each large iov individually */
+uint32_t UrmaSetting::UBS_WRITE_LARGE_THRESHOLD = 64; /* large-iov batching threshold in ThresholdTxPlanBuilder; 0 = flush each large iov individually */
 uint32_t UrmaSetting::UBS_RX_MAX_IN_FLIGHT = 256;     /* rx reorder window bound; must exceed max ctrl msgs per send_buf (cap/alloc_unit) or the overflow path drops events */
 uint32_t UrmaSetting::UBS_JFR_PREPOST_COUNT = 128;    /* JFR pre-posted empty recv WR depth; large-batch bursts can drain it before the per-CQE refill catches up (RNR -> link reset) */
 EpollHandleMode UrmaSetting::UBS_EPOLL_MODE = THREAD_PER_CONNECTION;
