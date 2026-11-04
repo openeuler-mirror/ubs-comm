@@ -394,10 +394,10 @@ void Acceptor::InitWakeupEvent()
 
         EventPollPtr aepRef = ArraySet<EventPoll>::GetInstance().GetItem(epoll_fd);
         if (aepRef != nullptr) {
-            aepRef->SetWakeupCallback(wakeup_event_.GetReadyEvent(), [this](struct epoll_event *ev, int me,
-                                                                            std::unordered_map<int, EpollEvent *> &sd) {
-                return wakeup_event_.ProcessReadyEvents(ev, me, sd);
-            });
+            aepRef->SetWakeupCallback(wakeup_event_.GetReadyEvent(),
+                                      [this](EventPoll *ep, struct epoll_event *ev, int me) {
+                                          return wakeup_event_.ProcessReadyEvents(ep, ev, me);
+                                      });
             UBS_VLOG_DEBUG("async accept: SetWakeupCallback() called for epoll_fd: %d\n", epoll_fd);
         } else {
             UBS_VLOG_ERR("async accept: failed to get EventPoll for epoll_fd: %d\n", epoll_fd);

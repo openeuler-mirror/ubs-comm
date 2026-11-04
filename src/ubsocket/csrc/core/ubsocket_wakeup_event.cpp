@@ -87,8 +87,7 @@ void UbsocketWakeupEvent::WakeUpReadyEventFd(int fd)
     }
 }
 
-int UbsocketWakeupEvent::ProcessReadyEvents(struct epoll_event *events, int maxevents,
-                                            std::unordered_map<int, EpollEvent *> &socket_data)
+int UbsocketWakeupEvent::ProcessReadyEvents(EventPoll *ep, struct epoll_event *events, int maxevents)
 {
     // Step 1: consume the eventfd counter (wakeup notification)
     uint64_t u;
@@ -96,17 +95,17 @@ int UbsocketWakeupEvent::ProcessReadyEvents(struct epoll_event *events, int maxe
     if (s != sizeof(uint64_t)) {
         UBS_VLOG_ERR("UbsocketWakeupEvent: ProcessReadyEvents read failed\n");
     }
-    // Step2: 通过 listen_fd_ 从 socket_data 取出对应的 EpollEvent*
-    //         填到 events[0].data.ptr，使 ArrangeWakeUpEvents 能索引到原始 socketid
-    auto it = socket_data.find(listen_fd_);
-    if (UNLIKELY(it == socket_data.end())) {
+    // Step2: 通过 listen_fd_ 取该 epoll 上注册的 epoll_event 并填到 events[0]
+    //        必须走 EventPoll 的读锁接口: socket_data_ 会被其它线程(异步 connect 收尾/应用 epoll_ctl/close)
+    //        并发插入/删除/重哈希, 无锁读会偶发查不到, 甚至读到被回收复用的 EpollEvent
+    if (UNLIKELY(ep == nullptr || events == nullptr || maxevents <= 0 ||
+                 !ep->GetRegisteredEvent(listen_fd_, events[0]))) {
         UBS_VLOG_ERR("UbsocketWakeupEvent: listen_fd_=%d not found in socket_data\n", listen_fd_);
         return 0;
     }
-    events[0] = it->second->event;
 
     UBS_VLOG_DEBUG("UbsocketWakeupEvent: ProcessReadyEvents done, pending:%llu, listen_fd:%d, epollEvent:%p\n",
-                   (unsigned long long)u, listen_fd_, it->second);
+                   (unsigned long long)u, listen_fd_, ep);
     return 1;
 }
 

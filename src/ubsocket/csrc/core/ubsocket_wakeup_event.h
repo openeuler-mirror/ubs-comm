@@ -43,13 +43,12 @@ public:
 
     /**
      * @brief Process ready epoll events (call when ready_event_ is triggered in epoll_wait)
+     * @param ep The EventPoll whose epoll_wait delivered the wakeup (提供读锁内取注册信息的接口)
      * @param events Output epoll events array
      * @param maxevents Maximum number of events
-     * @param socket_data Reference to socket_data_ map from AsyncEventPoll
      * @return Number of events processed
      */
-    int ProcessReadyEvents(struct epoll_event *events, int maxevents,
-                           std::unordered_map<int, EpollEvent *> &socket_data);
+    int ProcessReadyEvents(EventPoll *ep, struct epoll_event *events, int maxevents);
 
     /**
      * @brief Set the listen fd for injecting EPOLLIN event after wakeup
