@@ -96,10 +96,10 @@ int UbsocketWakeupEvent::ProcessReadyEvents(EventPoll *ep, struct epoll_event *e
         UBS_VLOG_ERR("UbsocketWakeupEvent: ProcessReadyEvents read failed\n");
     }
     // Step2: 通过 listen_fd_ 取该 epoll 上注册的 epoll_event 并填到 events[0]
-    //        必须走 EventPoll 的读锁接口: socket_data_ 会被其它线程(异步 connect 收尾/应用 epoll_ctl/close)
-    //        并发插入/删除/重哈希, 无锁读会偶发查不到, 甚至读到被回收复用的 EpollEvent
-    if (UNLIKELY(ep == nullptr || events == nullptr || maxevents <= 0 ||
-                 !ep->GetRegisteredEvent(listen_fd_, events[0]))) {
+    UBS_ASSERT_MSG_RETURN(ep != nullptr && events != nullptr && maxevents > 0, 0,
+                        "UbsocketWakeupEvent: ProcessReadyEvents invalid args");
+    //        socket_data_ 会被其它线程并发插入/删除/重哈希, 无锁读会偶发查不到 listen_fd_ 的情况
+    if (UNLIKELY(!ep->GetRegisteredEvent(listen_fd_, events[0]))) {
         UBS_VLOG_ERR("UbsocketWakeupEvent: listen_fd_=%d not found in socket_data\n", listen_fd_);
         return 0;
     }
