@@ -668,6 +668,9 @@ void UrmaBackend::HandleErrorCqe(urma_cr_t *cr)
                       cr->user_ctx, cr->opcode, cr->flag.value);
         return;
     }
+    if (cr->flag.bs.s_r != 0 && cr->opcode == URMA_CR_OPC_WRITE_WITH_IMM) {
+        urma_sock->PostEmptyRecvWorkerRecords();
+    }
     switch (cr->status) {
         case URMA_CR_SUCCESS:
             break;
@@ -757,16 +760,6 @@ Result UrmaBackend::HandleCqe(uint32_t flags, int cr_count, urma_cr_t *cr)
                     RefStaticCastToRaw<UrmaSocket>(sock)->OnPostCtrlOnlyNotificationFinished(cr_context.seq_no);
                     continue;
                 }
-                if (cr_context.type == CTRL_DATA_REQUEST && alive_manager_->KeepAliveEnable()) {
-                    // send and update active time
-                    auto sock = ArraySet<Socket>::GetInstance().GetItem(cr_context.fd);
-                    if (UNLIKELY(sock == nullptr || sock->Type() != SocketType::SOCK_TYPE_URMA)) {
-                        UBS_VLOG_ERR("socket is invalid for fd: %d", cr_context.fd);
-                        continue;
-                    }
-                    RefStaticCastToRaw<UrmaSocket>(sock)->GetAliveInfo()->UpdateActiveTime();
-                    continue;
-                }
                 if (cr_context.type != READ_DATA_REQUEST) {
                     continue;
                 }
@@ -788,23 +781,24 @@ Result UrmaBackend::HandleCqe(uint32_t flags, int cr_count, urma_cr_t *cr)
         // receiver side
         if (cr[i].opcode == URMA_CR_OPC_WRITE_WITH_IMM) {
             if (cr[i].user_ctx == 0) { // TODO: why write imm receiver user ctx = 0
+                UBS_VLOG_WARN("Unreachable path user_ctx == 0");
                 continue;
             }
             SenderCRContext cr_context{cr[i].user_ctx};
             auto fd = static_cast<int>(cr_context.fd);
             auto sock = ArraySet<Socket>::GetInstance().GetItem(fd);
             if (UNLIKELY(sock == nullptr || sock->Type() != SocketType::SOCK_TYPE_URMA)) {
-                UBS_VLOG_ERR("socket is invalid for fd: %d", fd);
+                UBS_VLOG_WARN("socket is invalid for fd: %d", fd);
                 continue;
             }
 
             auto urma_sock = RefStaticCastToRaw<UrmaSocket>(sock);
+            urma_sock->PostEmptyRecvWorkerRecords();
             urma_sock->HandleRecvCqe(cr[i].imm_data);
             if (alive_manager_->KeepAliveEnable()) {
                 // receive and update active time
                 urma_sock->GetAliveInfo()->UpdateActiveTime();
             }
-            urma_sock->PostEmptyRecvWorkerRecords();
         } else {
             // TODO: other opcode
         }

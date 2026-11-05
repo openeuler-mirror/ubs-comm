@@ -55,7 +55,6 @@ public:
     static uint32_t UBS_INLINE_DATA_THRESHOLD; /* inline budget in bytes incl. header: total <= (value - header cost) goes inline (WRITE_IN_BAND), else large path; range 256-4096 */
     static uint32_t UBS_WRITE_LARGE_THRESHOLD; /* large-iov batching threshold: a large batch is flushed once it holds more iovs than this */
     static uint32_t UBS_RX_MAX_IN_FLIGHT;      /* rx reorder window bound: seq at or beyond consumed + this is rejected (keep > max ctrl msgs per send_buf) */
-    static uint32_t UBS_JFR_PREPOST_COUNT;     /* empty recv WRs pre-posted onto the JFR at setup; drained JFR triggers RNR (status=10) which kills the link */
     /* setting for epoll handle mode */
     static EpollHandleMode UBS_EPOLL_MODE;
     static uint64_t UBS_BAD_UBPORT_TTL;

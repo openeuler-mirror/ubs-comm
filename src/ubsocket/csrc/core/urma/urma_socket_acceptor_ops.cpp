@@ -133,11 +133,29 @@ Result UrmaAcceptorOps::Negotiate(SocketPtr socketPtr)
         urma_sock->context_ = nego_ctx;
         UBS_VLOG_TRACE("negotiate fd=%d, selected context index=%d", fd, selected_index);
     }
+
+    uint32_t local_send_kb = UrmaSetting::UBS_CONNECTS_BUF_DEFAULT_KB;
+    uint32_t local_recv_kb = UrmaSetting::UBS_CONNECTS_BUF_DEFAULT_KB;
+    if (req.send_buf_kb != local_send_kb || req.recv_buf_kb != local_recv_kb) {
+        UBS_VLOG_WARN("negotiate fd=%d, buf_size mismatch: peer send=%uKB recv=%uKB vs local send=%uKB recv=%uKB, "
+                      "fail\n", fd, req.send_buf_kb, req.recv_buf_kb, local_send_kb, local_recv_kb);
+        rsp.ret_code = -1;
+        rsp.negotiated_version = negotiated_version;
+        rsp.selected_context_index = -1;
+        rsp.conn_flag = 0;
+        ret = SocketConnHelper::SendLengthPrefixed(fd, &rsp, sizeof(rsp), NEGOTIATE_ACCEPT_TIMEOUT_MS);
+        if (ret != UBS_OK) {
+            UBS_VLOG_ERR("negotiate fd=%d, send buf_size mismatch rsp failed: %d", fd, ret);
+            return ret;
+        }
+        return UBS_UB_ACCEPT;
+    }
+
     rsp.ret_code = 0;
     rsp.negotiated_version = negotiated_version;
     rsp.trans_mode = urma_sock->trans_mode;
-    rsp.send_buf_kb = UrmaSetting::UBS_CONNECTS_BUF_DEFAULT_KB;
-    rsp.recv_buf_kb = UrmaSetting::UBS_CONNECTS_BUF_DEFAULT_KB;
+    rsp.send_buf_kb = local_send_kb;
+    rsp.recv_buf_kb = local_recv_kb;
     rsp.conn_flag = urma_sock->socket_flags;
     rsp.selected_context_index = selected_index;
     rsp.conn_id = urma_sock->GetConnId();
@@ -154,7 +172,6 @@ Result UrmaAcceptorOps::Negotiate(SocketPtr socketPtr)
     }
     UBS_VLOG_TRACE("negotiate fd=%d, buf_size(%u, %u) eid(%lx, %lx) sel_ctx=%d", fd, rsp.send_buf_kb, rsp.recv_buf_kb,
                    urma_sock->context_->EidInfo().eid.in6.subnet_prefix, urma_sock->context_->EidInfo().eid.in6.interface_id, selected_index);
-
     return UBS_OK;
 }
 
@@ -163,6 +180,13 @@ Result UrmaAcceptorOps::CreateSocketResources(SocketPtr socketPtr)
     UrmaSocket *urma_sock = RefStaticCastToRaw<UrmaSocket>(socketPtr);
     if (urma_sock == nullptr) {
         return UBS_INVALID_PARAM;
+    }
+
+    /* 根据协商后的 buf_size 初始化 send/recv ring buffer（两端已校验一致，等于 UBS_CONNECTS_BUF_DEFAULT_KB） */
+    Result buf_ret = urma_sock->InitBufs(UrmaSetting::UBS_CONNECTS_BUF_DEFAULT_KB, UrmaSetting::UBS_CONNECTS_BUF_DEFAULT_KB);
+    if (UNLIKELY(buf_ret != UBS_OK)) {
+        UBS_VLOG_ERR("CreateSocketResources InitBufs failed, fd=%d, ret=%d", urma_sock->Fd(), buf_ret);
+        return buf_ret;
     }
 
     auto res = urma_sock->GenerateSocketCommOps(socketPtr);
