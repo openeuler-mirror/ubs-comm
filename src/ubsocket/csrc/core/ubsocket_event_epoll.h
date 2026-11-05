@@ -119,12 +119,18 @@ public:
     {
         mutex_ = LockRegistry::LOCK_OPS.create(LT_EXCLUSIVE);
         ctl_mutex_ = LockRegistry::LOCK_OPS.create(LT_EXCLUSIVE);
+        /* fd 注册表读多写少: 读者(epoll_wait 线程, 含异步 accept 唤醒回调)取读锁, 写者(ctl/close)取写锁 */
+        data_lock_ = LockRegistry::RW_LOCK_OPS.create();
     }
 
     virtual ~EventPoll()
     {
         LockRegistry::LOCK_OPS.destroy(mutex_);
         LockRegistry::LOCK_OPS.destroy(ctl_mutex_);
+        if (data_lock_ != nullptr) {
+            LockRegistry::RW_LOCK_OPS.destroy(data_lock_);
+            data_lock_ = nullptr;
+        }
     }
 
     /**
@@ -164,12 +170,23 @@ public:
     }
 
     /**
+     * @brief 取 fd 在本 epoll 上注册的 epoll_event(实现类需在读锁内拷贝)
+     * @note  返回的是"值"而不是 EpollEvent*: 对象在 close 时会被回收复用, 裸指针会 use-after-free
+     * @return true: 已注册并成功拷贝; false: 该 fd 未注册在本 epoll 上
+     */
+    virtual bool GetRegisteredEvent(int fd, struct epoll_event &out)
+    {
+        (void)fd;
+        (void)out;
+        return false;
+    }
+
+    /**
      * @brief Set wakeup callback for async accept (works for both AsyncEventPoll and UrmaEventPoll)
      * @param ready_event Pointer to the ready_event EpollEvent (from UbsocketWakeupEvent)
-     * @param cb Callback function to process ready events
+     * @param cb Callback function to process ready events; 传入的 EventPoll* 让回调可以在读锁内取注册信息
      */
-    void SetWakeupCallback(EpollEvent *ready_event,
-                           std::function<int(struct epoll_event *, int, std::unordered_map<int, EpollEvent *> &)> cb)
+    void SetWakeupCallback(EpollEvent *ready_event, std::function<int(EventPoll *, struct epoll_event *, int)> cb)
     {
         ready_event_ = ready_event;
         wakeup_callback_ = cb;
@@ -183,10 +200,11 @@ protected:
     const int epoll_fd_;
     u_mutex_t *ctl_mutex_;
     u_mutex_t *mutex_;
+    u_rw_lock_t *data_lock_ = nullptr; /* 保护实现类的 fd 注册表(读多写少) */
 
     // For async accept wakeup
     EpollEvent *ready_event_ = nullptr;
-    std::function<int(struct epoll_event *, int, std::unordered_map<int, EpollEvent *> &)> wakeup_callback_;
+    std::function<int(EventPoll *, struct epoll_event *, int)> wakeup_callback_;
 };
 using EventPollPtr = Ref<EventPoll>;
 

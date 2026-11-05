@@ -144,7 +144,7 @@ void UrmaEventPoll::UnbindReadableNotifiers() noexcept
      * The poll is going away: sockets still registered here keep a readable_notifier_ hook that
      * points at this object, so detach it to avoid a dangling call on a later NotifySocketReadable.
      */
-    Locker lock(mutex_);
+    ReadLocker lock(data_lock_);
     for (auto &it : socket_data_) {
         auto *event_data = it.second;
         if (UNLIKELY(event_data == nullptr || event_data->event_type != EPOLL_EVENT_UB_SOCKET_IN)) {
@@ -165,6 +165,17 @@ void UrmaEventPoll::OnSocketClosed(int fd)
 {
     /* 内核侧随 fd/event_fd_ 关闭自动注销, 此处仅清用户态 socket_data_; */
     (void)RemoveSocketEventData(fd);
+}
+
+bool UrmaEventPoll::GetRegisteredEvent(int fd, struct epoll_event &out)
+{
+    ReadLocker lock(data_lock_);
+    auto pos = socket_data_.find(fd);
+    if (UNLIKELY(pos == socket_data_.end())) {
+        return false;
+    }
+    out = pos->second->event; /* 锁内拷贝: EpollEvent 在 close 时会被回收复用 */
+    return true;
 }
 
 int UrmaEventPoll::EpollCtl(int op, int fd, struct epoll_event *event)
@@ -254,7 +265,7 @@ int UrmaEventPoll::EpollWait(struct epoll_event *events, int maxevents, int time
         /* 异步 accept 唤醒事件: 需放回出参数组, 供上层处理 (处理到事件槽位) */
         if (ready_event_ != nullptr && event_data == ready_event_ && wakeup_callback_ != nullptr) {
             if (out < static_cast<uint32_t>(maxevents)) {
-                auto processed = wakeup_callback_(events + out, maxevents - static_cast<int>(out), socket_data_);
+                auto processed = wakeup_callback_(this, events + out, maxevents - static_cast<int>(out));
                 out += static_cast<uint32_t>(processed > 0 ? processed : 0);
             }
             continue;
@@ -361,20 +372,20 @@ bool UrmaEventPoll::RecordReadableSocket(UrmaSocket *urma_sock)
 {
     auto fd = urma_sock->Fd();
 
-    EpollEvent *event_data = nullptr;
+    struct epoll_event registered {};
     {
-        Locker lock(mutex_);
+        ReadLocker lock(data_lock_);
         auto pos = socket_data_.find(fd);
         if (UNLIKELY(pos == socket_data_.end())) {
             /* socket is not registered on this epoll yet; fall back to the eventfd path */
             return false;
         }
-        event_data = pos->second;
+        registered = pos->second->event; /* 读锁内拷贝, 避免锁外读 event_data */
     }
 
     struct epoll_event ev {};
-    ev.events = urma_sock->GetReachEpollEvents() & event_data->event.events;
-    ev.data = event_data->event.data;
+    ev.events = urma_sock->GetReachEpollEvents() & registered.events;
+    ev.data = registered.data;
     if (UNLIKELY((ev.events & EPOLLIN) == 0)) {
         /* the app registered without EPOLLIN: do not produce a readable event */
         return false;
@@ -391,7 +402,7 @@ bool UrmaEventPoll::RecordReadableSocket(UrmaSocket *urma_sock)
 uint32_t UrmaEventPoll::DrainPendingReadable(struct epoll_event *events, uint32_t maxevents)
 {
     return readable_events_.Drain(events, maxevents, [this](int fd) {
-        Locker lock(mutex_);
+        ReadLocker lock(data_lock_);
         return socket_data_.find(fd) != socket_data_.end();
     });
 }
