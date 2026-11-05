@@ -67,9 +67,10 @@ int ubsocket_set_log_level(int level);
 /**
  * @brief Allocate a buffer from the registered memory pool (for zero-copy IO).
  * @param size [in] bytes to allocate
+ * @param flags [in] allocation flags
  * @return buffer address, nullptr on failure
  */
-void *ubsocket_iobuf_allocate(size_t size);
+void *ubsocket_iobuf_allocate(size_t size, uint32_t flags);
 
 void ubsocket_iobuf_deallocate(void *addr);
 
