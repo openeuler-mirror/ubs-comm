@@ -299,33 +299,39 @@ int UrmaEventPoll::EpollWait(struct epoll_event *events, int maxevents, int time
         }
 
         auto urma_sock = RefStaticCastToRaw<UrmaSocket>(sock);
-        uint32_t reach = urma_sock->GetReachEpollEvents();
+        /* Drain the token before taking events, so later notifications remain for the next wait. */
+        readable_events_.ClearPending(event_data->socket_fd);
+        eventfd_read(urma_sock->event_fd_, &event_read_val);
+
+        const uint32_t interestEvents = event_data->event.events;
+        const bool oneshotDisabled = event_data->oneshot_disabled.load(std::memory_order_acquire);
+        const uint32_t closedMask = EPOLLHUP | EPOLLRDHUP;
+        uint32_t reach;
+        if (!oneshotDisabled && (interestEvents & (EPOLLET | EPOLLONESHOT)) != 0) {
+            /* Take and clear in one RMW; a concurrent notification is either returned or left pending. */
+            reach = urma_sock->FetchAndReachEpollEvents(interestEvents & ~closedMask);
+        } else {
+            /* LT and disabled ONESHOT retain their reachability bits. */
+            reach = urma_sock->GetReachEpollEvents();
+        }
         /* Closed state (HUP|RDHUP) reported unconditionally regardless of user interest, aligning with kernel semantics */
-        uint32_t closed_bits = reach & (EPOLLHUP | EPOLLRDHUP);
-        uint32_t reported = (reach & event_data->event.events) | closed_bits;
-        if (event_data->oneshot_disabled.load(std::memory_order_acquire)) {
+        uint32_t closed_bits = reach & closedMask;
+        uint32_t reported = (reach & interestEvents) | closed_bits;
+        if (oneshotDisabled) {
             /* ONESHOT disabled period: reachability bits preserved, token consumed (prevent busy polling), but no events reported */
             reported = 0;
         }
         events[out].events = reported;
         events[out].data = event_data->event.data;
-        UBS_VLOG_TRACE("urma epoll(%d) urma socket event(evt=0x%x, data=%lx)", epoll_fd_, events[out].events,
-                       events[out].data.u64);
-        /* The kernel eventfd path already delivers this fd: clear pending to avoid a duplicate. */
-        readable_events_.ClearPending(event_data->socket_fd);
-        eventfd_read(urma_sock->event_fd_, &event_read_val);
-        if (event_data->oneshot_disabled.load(std::memory_order_relaxed)) {
-            /* Disabled period: do not touch reachability bits (including HUP persistent bit), wait for MOD re-arm to refill and report */
-        } else if (reported != 0 && (event_data->event.events & EPOLLONESHOT) != 0) {
-            /* ONESHOT triggered: report once then disable, do not rewrite eventfd (align with kernel: no more wakeups before re-arm);
-             * clear normal bits but preserve closed_bits terminal state for immediate re-check after re-arm */
-            event_data->oneshot_disabled.store(true, std::memory_order_release);
-            urma_sock->FetchAndReachEpollEvents(reported & ~closed_bits);
-        } else if (reported != 0) {
-            if ((event_data->event.events & EPOLLET) != 0) {
-                /* ET: event reported and consumed, clear bits to avoid duplicate notification */
-                urma_sock->FetchAndReachEpollEvents(reported);
-            } else {
+        UBS_VLOG_TRACE("urma_epoll_wakeup epfd=%d fd=%d eventfd=%d conn_id=%lu reach_events=0x%x "
+                      "interest_events=0x%x reported_events=0x%x data=%lx",
+                      epoll_fd_, event_data->socket_fd, urma_sock->event_fd_, urma_sock->GetConnId(),
+                      reach, interestEvents, reported, events[out].data.u64);
+        if (reported != 0) {
+            if ((interestEvents & EPOLLONESHOT) != 0) {
+                /* Normal bits were already consumed atomically; preserve closed bits for MOD re-arm. */
+                event_data->oneshot_disabled.store(true, std::memory_order_release);
+            } else if ((interestEvents & EPOLLET) == 0) {
                 /* LT: preserve reachability and rewrite eventfd for continuous wakeup until
                  * data plane clears bits and "reported == 0" terminates naturally */
                 eventfd_write(urma_sock->event_fd_, 1);

@@ -269,8 +269,9 @@ Result UrmaRxOps::ProcessDataReached(const SocketPtr &sock, uint64_t seq_no, uin
         }
         slot->rx_state.store(URMA_RX_STS_DATA_READY, std::memory_order_release);
     }
-    auto res = seq_no == consumed ? UBS_OK : UBS_LATER_SEQ;
-    UBS_VLOG_TRACE("socket(%d) data reached seq_no(%lu) consumed(%lu) res(%d)", sock->Fd(), seq_no, consumed, res);
+    auto res = seq_no == consume_seq_no_.load(std::memory_order_acquire) ? UBS_OK : UBS_LATER_SEQ;
+    UBS_VLOG_TRACE("socket(%d) data reached seq_no(%lu) consumed(%lu) res(%d)", sock->Fd(), seq_no,
+                   consume_seq_no_.load(std::memory_order_acquire), res);
     return res;
 }
 
@@ -314,8 +315,9 @@ Result UrmaRxOps::ProcessDataReadFinished(const SocketPtr &sock, uint64_t seq_no
         head_ready = head_ != nullptr && head_->seq_no == consumed &&
                      head_->rx_state.load(std::memory_order_acquire) == URMA_RX_STS_DATA_READY;
     }
-    auto res = (seq_no == consumed || head_ready) ? UBS_OK : UBS_LATER_SEQ;
-    UBS_VLOG_TRACE("socket(%d) data reached seq_no(%lu) consumed(%lu) res(%d)", sock->Fd(), seq_no, consumed, res);
+    auto res = (seq_no == consume_seq_no_.load(std::memory_order_acquire) || head_ready) ? UBS_OK : UBS_LATER_SEQ;
+    UBS_VLOG_TRACE("socket(%d) data reached seq_no(%lu) consumed(%lu) res(%d)", sock->Fd(), seq_no,
+                    consume_seq_no_.load(std::memory_order_acquire), res);
     return res;
 }
 
