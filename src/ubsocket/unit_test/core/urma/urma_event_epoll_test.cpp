@@ -22,6 +22,7 @@
 #include "common/ubsocket_lock.h"
 #include "core/ubsocket_event_epoll.h"
 #include "core/ubsocket_socket.h"
+#include "core/ubsocket_wakeup_event.h"
 #include "core/urma/urma_backend.h"
 #include "core/urma/urma_event_epoll.h"
 #include "core/urma/urma_poller.h"
@@ -1900,5 +1901,244 @@ TEST_F(UrmaEventPollTest, OnSocketClosed_ConcurrentCalls_NoUafNoDoubleFree)
         EXPECT_EQ(nullptr, GetSocketEpollMapper(TEST_SOCK_FD));
         (void)ubsocket_close(TEST_SOCK_FD);
     }
+    GlobalMockObject::verify();
+}
+
+/* ===================== GetRegisteredEvent / accept 唤醒加锁回归 ===================== */
+namespace {
+static const uint64_t TEST_REG_EVENT_DATA = 0x0123456789ABCDEFULL;
+
+/* 真实 fd 版本的注册数据, 供并发用例使用 */
+static const uint64_t TEST_CONCURRENT_DATA = 0x5A5A5A5A5A5A5A5AULL;
+static constexpr int TEST_CHURN_ROUNDS = 500;
+static constexpr int TEST_READ_ROUNDS = 20000;
+} // namespace
+
+TEST_F(UrmaEventPollTest, GetRegisteredEvent_RawFdRegistered_ReturnsEventValueCopy)
+{
+    SetUpMocks();
+    UrmaEventPoll poll(TEST_EPOLL_FD);
+
+    struct epoll_event reg {};
+    reg.events = EPOLLIN | EPOLLRDHUP;
+    reg.data.u64 = TEST_REG_EVENT_DATA;
+    ASSERT_EQ(0, poll.EpollCtl(EPOLL_CTL_ADD, TEST_SOCK_FD, &reg));
+
+    struct epoll_event out {};
+    EXPECT_TRUE(poll.GetRegisteredEvent(TEST_SOCK_FD, out));
+    EXPECT_EQ(reg.events, out.events);
+    EXPECT_EQ(reg.data.u64, out.data.u64);
+
+    EXPECT_EQ(0, poll.EpollCtl(EPOLL_CTL_DEL, TEST_SOCK_FD, nullptr));
+    GlobalMockObject::verify();
+}
+
+TEST_F(UrmaEventPollTest, GetRegisteredEvent_UnregisteredFd_ReturnsFalseAndKeepsOutUntouched)
+{
+    SetUpMocks();
+    UrmaEventPoll poll(TEST_EPOLL_FD);
+
+    struct epoll_event out {};
+    out.events = EPOLLOUT;
+    out.data.u64 = TEST_REG_EVENT_DATA;
+    EXPECT_FALSE(poll.GetRegisteredEvent(TEST_SOCK_FD, out));
+    EXPECT_EQ(static_cast<uint32_t>(EPOLLOUT), out.events);
+    EXPECT_EQ(TEST_REG_EVENT_DATA, out.data.u64);
+    GlobalMockObject::verify();
+}
+
+TEST_F(UrmaEventPollTest, GetRegisteredEvent_AfterEpollCtlDel_ReturnsFalse)
+{
+    SetUpMocks();
+    UrmaEventPoll poll(TEST_EPOLL_FD);
+
+    struct epoll_event reg {};
+    reg.events = EPOLLIN;
+    reg.data.u64 = TEST_REG_EVENT_DATA;
+    ASSERT_EQ(0, poll.EpollCtl(EPOLL_CTL_ADD, TEST_SOCK_FD, &reg));
+
+    struct epoll_event out {};
+    ASSERT_TRUE(poll.GetRegisteredEvent(TEST_SOCK_FD, out));
+
+    ASSERT_EQ(0, poll.EpollCtl(EPOLL_CTL_DEL, TEST_SOCK_FD, nullptr));
+    EXPECT_FALSE(poll.GetRegisteredEvent(TEST_SOCK_FD, out));
+    GlobalMockObject::verify();
+}
+
+/* socket close 路径: 注册表项被摘掉后, 唤醒回调不能再取到旧事件 */
+TEST_F(UrmaEventPollTest, GetRegisteredEvent_AfterOnSocketClosed_ReturnsFalse)
+{
+    SetUpMocks();
+    CreateAndRegisterUrmaSocket();
+    UrmaEventPoll poll(TEST_EPOLL_FD);
+
+    struct epoll_event reg {};
+    reg.events = EPOLLIN;
+    reg.data.u64 = TEST_REG_EVENT_DATA;
+    ASSERT_EQ(0, poll.EpollCtl(EPOLL_CTL_ADD, TEST_SOCK_FD, &reg));
+
+    struct epoll_event out {};
+    ASSERT_TRUE(poll.GetRegisteredEvent(TEST_SOCK_FD, out));
+    EXPECT_EQ(TEST_REG_EVENT_DATA, out.data.u64);
+
+    poll.OnSocketClosed(TEST_SOCK_FD);
+    EXPECT_FALSE(poll.GetRegisteredEvent(TEST_SOCK_FD, out));
+    GlobalMockObject::verify();
+}
+
+/*
+ * 接口返回的是值拷贝而不是 EpollEvent*: 节点被 DEL 回收后会被下一次 ADD 复用,
+ * 之前取到的 out 不应随节点复用而改变(旧实现返回裸指针时这里会读到新 fd 的 event)。
+ */
+TEST_F(UrmaEventPollTest, GetRegisteredEvent_RecycledEpollEvent_KeepsCopiedValue)
+{
+    SetUpMocks();
+    UrmaEventPoll poll(TEST_EPOLL_FD);
+
+    struct epoll_event regOld {};
+    regOld.events = EPOLLIN;
+    regOld.data.u64 = TEST_REG_EVENT_DATA;
+    ASSERT_EQ(0, poll.EpollCtl(EPOLL_CTL_ADD, TEST_SOCK_FD, &regOld));
+    EpollEvent *const nodeOld = poll.socket_data_[TEST_SOCK_FD];
+    ASSERT_NE(nullptr, nodeOld);
+
+    struct epoll_event outOld {};
+    ASSERT_TRUE(poll.GetRegisteredEvent(TEST_SOCK_FD, outOld));
+
+    ASSERT_EQ(0, poll.EpollCtl(EPOLL_CTL_DEL, TEST_SOCK_FD, nullptr));
+
+    struct epoll_event regNew {};
+    regNew.events = EPOLLOUT;
+    regNew.data.u64 = 0xBBBBBBBBBBBBBBBBULL;
+    ASSERT_EQ(0, poll.EpollCtl(EPOLL_CTL_ADD, TEST_SOCK_FD_2, &regNew));
+    ASSERT_EQ(nodeOld, poll.socket_data_[TEST_SOCK_FD_2]); /* 回收节点确实被复用 */
+
+    EXPECT_EQ(static_cast<uint32_t>(EPOLLIN), outOld.events);
+    EXPECT_EQ(TEST_REG_EVENT_DATA, outOld.data.u64);
+
+    EXPECT_EQ(0, poll.EpollCtl(EPOLL_CTL_DEL, TEST_SOCK_FD_2, nullptr));
+    GlobalMockObject::verify();
+}
+
+/*
+ * 回归: 唤醒回调查表与并发 epoll_ctl 竞争时, listen fd 必须始终可见。
+ * 旧实现无锁读 socket_data_, 重哈希窗口内会偶发查不到 -> 消费了 eventfd 却不返回事件(丢唤醒)。
+ * 这里用真实 epoll/eventfd, 让容器真的反复扩容/erase。
+ */
+TEST_F(UrmaEventPollTest, GetRegisteredEvent_ConcurrentCtl_ListenFdAlwaysVisible)
+{
+    const int epfd = epoll_create1(EPOLL_CLOEXEC);
+    ASSERT_GE(epfd, 0);
+    const int listenFd = eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC);
+    ASSERT_GE(listenFd, 0);
+    const int churnFd = eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC);
+    ASSERT_GE(churnFd, 0);
+
+    UrmaEventPoll poll(epfd);
+    struct epoll_event reg {};
+    reg.events = EPOLLIN;
+    reg.data.u64 = TEST_CONCURRENT_DATA;
+    ASSERT_EQ(0, poll.EpollCtl(EPOLL_CTL_ADD, listenFd, &reg));
+
+    std::thread churn([&poll, churnFd]() {
+        struct epoll_event evt {};
+        evt.events = EPOLLIN;
+        for (int i = 0; i < TEST_CHURN_ROUNDS; ++i) {
+            evt.data.u64 = static_cast<uint64_t>(i);
+            if (poll.EpollCtl(EPOLL_CTL_ADD, churnFd, &evt) == 0) {
+                (void)poll.EpollCtl(EPOLL_CTL_DEL, churnFd, nullptr);
+            }
+        }
+    });
+
+    int hits = 0;
+    int misses = 0;
+    for (int i = 0; i < TEST_READ_ROUNDS; ++i) {
+        struct epoll_event out {};
+        if (poll.GetRegisteredEvent(listenFd, out) && out.data.u64 == TEST_CONCURRENT_DATA) {
+            ++hits;
+        } else {
+            ++misses;
+        }
+    }
+    churn.join();
+
+    EXPECT_EQ(0, misses);
+    EXPECT_EQ(TEST_READ_ROUNDS, hits);
+
+    EXPECT_EQ(0, poll.EpollCtl(EPOLL_CTL_DEL, listenFd, nullptr));
+    (void)close(listenFd);
+    (void)close(churnFd);
+    (void)close(epfd);
+}
+
+/* 唤醒事件必须被翻译成 listen fd 的可读事件, 且消费掉 eventfd 计数 */
+TEST_F(UrmaEventPollTest, EpollWait_AcceptWakeup_InjectsListenFdEvent)
+{
+    SetUpMocks();
+    const int wakeFd = eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC);
+    ASSERT_GE(wakeFd, 0);
+
+    UbsocketWakeupEvent wakeup;
+    wakeup.readyEventFd_ = wakeFd;
+    wakeup.SetListenFd(TEST_SOCK_FD);
+
+    struct epoll_event reg {};
+    reg.events = EPOLLIN;
+    reg.data.u64 = TEST_REG_EVENT_DATA;
+    UrmaEventPoll poll(TEST_EPOLL_FD);
+    ASSERT_EQ(0, poll.EpollCtl(EPOLL_CTL_ADD, TEST_SOCK_FD, &reg));
+    poll.SetWakeupCallback(wakeup.GetReadyEvent(),
+                           [&wakeup](EventPoll *ep, struct epoll_event *ev, int me) {
+                               return wakeup.ProcessReadyEvents(ep, ev, me);
+                           });
+
+    uint64_t notification = 1;
+    ASSERT_EQ(static_cast<ssize_t>(sizeof(notification)), write(wakeFd, &notification, sizeof(notification)));
+
+    g_epollWaitReturn = 1;
+    g_epollWaitAutoFill = false;
+    struct epoll_event events[4] {};
+    events[0].data.ptr = wakeup.GetReadyEvent(); /* 模拟内核回传唤醒 eventfd 的内部条目 */
+
+    EXPECT_EQ(1, poll.EpollWait(events, 4, 0));
+    EXPECT_EQ(reg.events, events[0].events);
+    EXPECT_EQ(reg.data.u64, events[0].data.u64);
+
+    uint64_t drained = 0;
+    errno = 0;
+    EXPECT_EQ(-1, static_cast<int>(read(wakeFd, &drained, sizeof(drained))));
+    EXPECT_EQ(EAGAIN, errno);
+
+    EXPECT_EQ(0, poll.EpollCtl(EPOLL_CTL_DEL, TEST_SOCK_FD, nullptr));
+    GlobalMockObject::verify();
+}
+
+/* listen fd 未注册时的确定性语义: 消费 eventfd 但不产出事件, 返回 0 而非崩溃 */
+TEST_F(UrmaEventPollTest, EpollWait_AcceptWakeup_ListenFdNotRegistered_NoEventReturned)
+{
+    SetUpMocks();
+    const int wakeFd = eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC);
+    ASSERT_GE(wakeFd, 0);
+
+    UbsocketWakeupEvent wakeup;
+    wakeup.readyEventFd_ = wakeFd;
+    wakeup.SetListenFd(TEST_SOCK_FD); /* 故意不注册到 poll 的 socket_data_ */
+
+    UrmaEventPoll poll(TEST_EPOLL_FD);
+    poll.SetWakeupCallback(wakeup.GetReadyEvent(),
+                           [&wakeup](EventPoll *ep, struct epoll_event *ev, int me) {
+                               return wakeup.ProcessReadyEvents(ep, ev, me);
+                           });
+
+    uint64_t notification = 1;
+    ASSERT_EQ(static_cast<ssize_t>(sizeof(notification)), write(wakeFd, &notification, sizeof(notification)));
+
+    g_epollWaitReturn = 1;
+    g_epollWaitAutoFill = false;
+    struct epoll_event events[4] {};
+    events[0].data.ptr = wakeup.GetReadyEvent();
+
+    EXPECT_EQ(0, poll.EpollWait(events, 4, 0));
     GlobalMockObject::verify();
 }
