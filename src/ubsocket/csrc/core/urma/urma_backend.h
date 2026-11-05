@@ -71,6 +71,17 @@ public:
     void ClearPendingClose() noexcept; /* sweep all holds (UnInit safety net) */
 
     /*
+     * Retired-fd marker: set when a URMA socket is about to leave ArraySet
+     * (normal close / uninit). CQE handling uses it to tell an expected late
+     * completion of an already-closed connection from a real anomaly
+     * (fd reused by non-URMA socket, or fd removed without going through close).
+     * Cleared when the fd number is reused by a new URMA socket.
+     */
+    void MarkFdRetired(int fd) noexcept;
+    void ClearFdRetired(int fd) noexcept;
+    bool IsFdRetired(int fd) noexcept;
+
+    /*
      * fd placeholder: atomically swap the socket fd for a shared /dev/null via
      * dup3 so the fd number stays occupied.
      * @return true: fd taken over (original TCP socket closed by dup3, caller must
@@ -117,6 +128,7 @@ private:
 
     Result HandleCqe(uint32_t flags, int cr_count, urma_cr_t *cr);
     void HandleErrorCqe(urma_cr_t *cr);
+    void LogInvalidFd(int fd, Socket *sock, const char *site) noexcept;
 
 private:
     /* put the hottest used variables on the head */
@@ -142,6 +154,7 @@ private:
     struct PendingCloseSlot {
         std::atomic<Socket *> sock{nullptr};
         std::atomic<bool> placeholder_taken{false};
+        std::atomic<bool> retired{false}; /* fd 已进入关闭流程，允许晚到 CQE 降级 */
     };
 
     /* 首次使用时懒分配(一次): 槽位数组 + 容量; 分配失败保持 nullptr, 各操作安全降级为 no-op */
