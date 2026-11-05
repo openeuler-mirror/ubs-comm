@@ -24,6 +24,7 @@
 #include "urma_socket.h"
 #include "urma_socket_seg_ex.h"
 #include "urma_socket_types.h"
+#include "urma_setting.h"
 
 namespace ock {
 namespace ubs {
@@ -142,6 +143,9 @@ private:
     UrmaContextPtr selected_context_{nullptr}; /* 协商选出的 context（server: SelectContext；client: index 解析） */
     int32_t selected_context_index_{-1};
     uint64_t conn_id_{0}; /* 本连接号：server 分配 / client 来自 rsp */
+    /* 协商后的 buf size（KB）：两端不一致时降级 TCP，一致时取该值初始化 send/recv buf */
+    uint32_t send_buf_kb_ = 0;
+    uint32_t recv_buf_kb_ = 0;
 
     UrmaSockSegExInfo local_seg_ex_{};
     UrmaSockSegExInfo peer_seg_ex_{};

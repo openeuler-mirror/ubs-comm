@@ -109,8 +109,8 @@ Result UrmaConnectorOps::Negotiate(int new_fd, const SocketPtr &sock)
     }
 
     if (rsp.ret_code != 0) {
-        UBS_VLOG_ERR("negotiate fd=%d, recv rsp ret code=%d", raw_fd_, rsp.ret_code);
-        return UBS_TCP_EXCHANGE;
+        UBS_VLOG_WARN("negotiate fd=%d, recv rsp ret_code=%d, buf_size mismatch, fail", raw_fd_, rsp.ret_code);
+        return UBS_UB_ACCEPT;
     }
 
     uint32_t negotiated_version = rsp.negotiated_version;
@@ -136,7 +136,6 @@ Result UrmaConnectorOps::Negotiate(int new_fd, const SocketPtr &sock)
     urma_sock->context_ = sorted_contexts[rsp.selected_context_index];
     UBS_VLOG_TRACE("negotiate fd=%d, buf_size(%u, %u) eid(%lx, %lx) sel_ctx=%d", raw_fd_, rsp.send_buf_kb, rsp.recv_buf_kb,
                    urma_sock->context_->EidInfo().eid.in6.subnet_prefix, urma_sock->context_->EidInfo().eid.in6.interface_id, rsp.selected_context_index);
-
     return UBS_OK;
 }
 
@@ -146,6 +145,13 @@ Result UrmaConnectorOps::CreateSocketResources(SocketPtr &sock)
     if (urma_sock == nullptr) {
         UBS_VLOG_ERR("CreateSocketResources fd=%d, socket not urma-socket.");
         return UBS_INVALID_PARAM;
+    }
+
+    /* 根据协商后的 buf_size 初始化 send/recv ring buffer（两端已校验一致，等于 UBS_CONNECTS_BUF_DEFAULT_KB） */
+    Result buf_ret = urma_sock->InitBufs(UrmaSetting::UBS_CONNECTS_BUF_DEFAULT_KB, UrmaSetting::UBS_CONNECTS_BUF_DEFAULT_KB);
+    if (UNLIKELY(buf_ret != UBS_OK)) {
+        UBS_VLOG_ERR("CreateSocketResources InitBufs failed, fd=%d, ret=%d", urma_sock->Fd(), buf_ret);
+        return buf_ret;
     }
 
     auto res = urma_sock->GenerateSocketCommOps(sock);
