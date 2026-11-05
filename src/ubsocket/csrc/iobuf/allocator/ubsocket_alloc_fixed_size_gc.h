@@ -165,8 +165,20 @@ ALWAYS_INLINE Result FixedGlobalCache::VerifyOptions(FixedAllocatorOptions &opti
     if (options.pool_space_start_tb >= 128L) {
         UBS_VLOG_INFO("Option 'pool_space_start_tb':%ud is invalid, set to default value 2",
                       options.pool_space_start_tb);
-        options.pool_space_start_tb = 2;
+        options.pool_space_start_tb = DEFAULT_POOL_SPACE_START_TB;
     }
+
+    /* GCC defines __SANITIZE_ADDRESS__, clang uses __has_feature(address_sanitizer) */
+#if defined(__SANITIZE_ADDRESS__) || \
+    (defined(__clang__) && defined(__has_feature) && __has_feature(address_sanitizer))
+    /* ASAN reserves 2TB-96TB as shadow region and inaccessible shadow gap; a pool hint
+     * there is relocated and NIC pin fails with -EFAULT, so move it to HighMem at 96TB */
+    if (options.pool_space_start_tb < ASAN_SAFE_POOL_SPACE_START_TB) {
+        UBS_VLOG_DEBUG("Build with ASAN, relocate pool_space_start_tb from %u to %u to avoid shadow region",
+                      options.pool_space_start_tb, ASAN_SAFE_POOL_SPACE_START_TB);
+        options.pool_space_start_tb = ASAN_SAFE_POOL_SPACE_START_TB;
+    }
+#endif
 
     if (options.pool_space_size_gb > 128L || options.pool_space_size_gb < 2L) {
         UBS_VLOG_INFO("Option 'pool_space_size_gb':%ud is invalid, set to default value 32",
@@ -326,6 +338,15 @@ ALWAYS_INLINE Result FixedGlobalCache::ReserveSpace() noexcept
         /* reserve space */
         auto result = mmap(reinterpret_cast<void *>(spase_start_bytes), space_size_bytes, PROT_READ | PROT_WRITE,
                            MAP_ANONYMOUS | MAP_PRIVATE, -1, 0);
+
+        /* without MAP_FIXED the kernel may map elsewhere (e.g. hint occupied by ASAN
+         * shadow); release it and try the next candidate to avoid pinning an invalid VA */
+        if (result != MAP_FAILED && reinterpret_cast<uintptr_t>(result) != spase_start_bytes) {
+            UBS_VLOG_WARN("Reserve space hint at 0x%lx is unavailable, kernel mapped at 0x%lx, try next",
+                          spase_start_bytes, reinterpret_cast<uintptr_t>(result));
+            munmap(result, space_size_bytes);
+            result = MAP_FAILED;
+        }
 
         /* break if successfully reserved */
         if (result != MAP_FAILED) {
