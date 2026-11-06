@@ -16,6 +16,7 @@
 
 #include "core/ubsocket_socket.h"
 #include "urma_backend.h"
+#include "urma_setting.h"
 #include "urma_socket_buf.h"
 #include "urma_socket_types.h"
 #include "urma_wrapper.h"
@@ -221,6 +222,12 @@ public:
     void HandleWriteInBand(const WriteImmData &imm);
     void DataReadFinished(uint32_t seq_no);
     void PostEmptyRecvWorkerRecords(uint32_t count = 1);
+    ALWAYS_INLINE uint32_t CalcRxTxQueueDepth() const
+    {
+        /* recv_buf_size / URMA_SND_BUFF_ALLOC_UNIT * 110% 向上取整 */
+        uint32_t slots = recv_buf_size_ / UrmaSetting::URMA_SND_BUFF_ALLOC_UNIT;
+        return (slots * 11U + 9U) / 10U;
+    }
 
     bool ExchangeSocketReadableReady(bool b)
     {
@@ -315,8 +322,6 @@ private:
     Result DoExchangeSocketResources(bool send_first);
     Result PostShutdownWriteToPeer() noexcept;
     Result PostCtrlOnlyNotification(IOOpcode opcode, OneSideSenderType notify) noexcept;
-    /* 计算 JFR 预投深度：recv_buf_size / URMA_SND_BUFF_ALLOC_UNIT * 110% 向上取整 */
-    uint32_t CalcJfrPrepostCount() const;
     bool CanKeepAlive() noexcept;
     /* 对端状态推进: 终态 (CLOSED/RESET) 吸收后续事件, 其余按序前进  */
     void AdvancePeerCloseState(PeerCloseState next) noexcept;

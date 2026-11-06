@@ -50,8 +50,6 @@ public:
     static bool UBS_BUF_ASYNC_EXPAND;
     /* externalized from constants */
     static uint32_t UBS_CONNECTS_BUF_DEFAULT_KB; /* unified send/recv buffer default KB, negotiated via handshake */
-    static uint32_t UBS_JFS_DEPTH;           /* default JFS queue depth */
-    static uint32_t UBS_JFR_DEPTH;           /* default JFR queue depth */
     static uint32_t UBS_INLINE_DATA_THRESHOLD; /* inline budget in bytes incl. header: total <= (value - header cost) goes inline (WRITE_IN_BAND), else large path; range 256-4096 */
     static uint32_t UBS_WRITE_LARGE_THRESHOLD; /* large-iov batching threshold: a large batch is flushed once it holds more iovs than this */
     static uint32_t UBS_RX_MAX_IN_FLIGHT;      /* rx reorder window bound: seq at or beyond consumed + this is rejected (keep > max ctrl msgs per send_buf) */

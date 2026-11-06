@@ -543,7 +543,8 @@ Result UrmaSocket::CreateUrmaResources()
                            UINT8_MAX :
                            static_cast<uint8_t>(UrmaSetting::UBS_LINK_PRIORITY);
 
-    ret = context_->CreateJfsJfrJetty(jfc_, UrmaSetting::UBS_JFS_DEPTH, UrmaSetting::UBS_JFR_DEPTH, GetUrmaTransMode(),
+    uint32_t queueDepth = CalcRxTxQueueDepth();
+    ret = context_->CreateJfsJfrJetty(jfc_, queueDepth, queueDepth, GetUrmaTransMode(),
                                       GetUrmaTpType(), jfs_, jfr_, jetty_, priority);
     if (ret != UBS_OK) {
         UBS_SLOG_ERR("UrmaSocket: create jfs/jfr/jetty failed, fd=" << raw_socket_);
@@ -826,7 +827,7 @@ Result UrmaSocket::DoExchangeSocketResources(bool send_first)
      * 原先在 exchange 收尾（收到对端 ack）才挂，高并发建链风暴下本端收尾被拖慢超过 RNR 重试窗口时，
      * 对端首包无 recv WR 可用 → status=10(RNR耗尽) → context 熔断 300s → 全量降级 TCP */
     empty_recv_sge_.tseg = local_seg;
-    PostEmptyRecvWorkerRecords(CalcJfrPrepostCount());
+    PostEmptyRecvWorkerRecords(CalcRxTxQueueDepth());
 
     if (send_first) {
         if (SocketConnHelper::SendSocketData(raw_socket_, &local, sizeof(local), CONTROL_PLANE_TIMEOUT_MS) !=
@@ -912,13 +913,6 @@ void UrmaSocket::PostEmptyRecvWorkerRecords(uint32_t count)
     }
 }
 
-uint32_t UrmaSocket::CalcJfrPrepostCount() const
-{
-    /* recv_buf_size / URMA_SND_BUFF_ALLOC_UNIT * 110% 向上取整*/
-    uint32_t slots = recv_buf_size_ / UrmaSetting::URMA_SND_BUFF_ALLOC_UNIT;
-    return (slots * 11U + 9U) / 10U;
-}
-
 /* ==================== 全异步 server 建链专用注入方法（无 friend 通道） ==================== */
 
 Result UrmaSocket::BuildLocalSegExInfo(UrmaSockSegExInfo &local) noexcept
@@ -982,7 +976,7 @@ Result UrmaSocket::ImportPeerSegments(const UrmaSockSegExInfo &peer) noexcept
     if (local_ctrl_target_seg_ != nullptr) {
         empty_recv_sge_.tseg = local_ctrl_target_seg_;
         /* 异步路径: 预投深度见 DoExchangeSocketResources 处注释 */
-        PostEmptyRecvWorkerRecords(CalcJfrPrepostCount());
+        PostEmptyRecvWorkerRecords(CalcRxTxQueueDepth());
     }
     return UBS_OK;
 }
