@@ -433,9 +433,9 @@ ssize_t UrmaTxOps::WriteZeroCopy(const SocketPtr &sock, const iovec *iov, int io
         if (UNLIKELY(local_seg == nullptr)) {
             UBS_SLOG_ERR("WriteZeroCopy: local target seg is null, block_size_mb="
                          << std::dec << (allocator->get_block_size() >> 20U));
+            head->user_ctx = 0;
             urma_sock->send_buf_->Release(buf_offset, need_size);
             errno = EINVAL;
-            head->user_ctx = 0;
             delete block_refs_ptr;
             ClearWritableIfBlocked(sock);
             return -1;
@@ -460,10 +460,10 @@ ssize_t UrmaTxOps::WriteZeroCopy(const SocketPtr &sock, const iovec *iov, int io
                    static_cast<unsigned>(imm_data.ubsocket.buffer_offset), head->request_id, head->sequence_no,
                    urma_ret);
     if (urma_ret != URMA_SUCCESS) {
+        head->user_ctx = 0;
         urma_sock->send_buf_->Release(buf_offset, need_size);
         UBS_SLOG_ERR("Urma post write_imm for request: " << request_id << " return " << urma_ret);
         errno = EAGAIN;
-        head->user_ctx = 0;
         for (uint32_t i = 0; i < valid_count; i++) {
             block_refs[i].block->DecRef();
         }
