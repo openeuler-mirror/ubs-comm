@@ -190,7 +190,9 @@ Result UrmaIoBufferPool::store_remote_target_seg(UrmaContextPtr ctx, RemoteSegme
     uintptr_t ptr = seg.ubva.va;
     uint32_t block_index = static_cast<uint32_t>(((ptr - remote->remote_start_addr_) >> 20) / options_.block_size_mb);
     if (UNLIKELY(block_index >= remote->remote_target_segs_.size())) {
-        UBS_SLOG_WARN("store_remote_target_seg: block_index = " << block_index);
+        UBS_SLOG_WARN("store_remote_target_seg(seg): block_index = " << block_index << " block_size_mb=" << std::dec
+                                                                     << options_.block_size_mb << " segs_size="
+                                                                     << remote->remote_target_segs_.size());
         return UBS_ERROR;
     }
     if (LIKELY((tgt = remote->remote_target_segs_[block_index]) != nullptr)) {
@@ -233,9 +235,16 @@ Result UrmaIoBufferPool::store_remote_target_seg(UrmaContextPtr ctx, RemoteSegme
         return UBS_ERROR;
     }
 
+    if (UNLIKELY(remote->remote_start_addr_ == 0)) {
+        UBS_SLOG_ERR("store_remote_target_seg: remote_start_addr_ is 0, token=" << std::dec << token);
+        return UBS_ERROR;
+    }
+
     uint32_t block_index = static_cast<uint32_t>(((addr - remote->remote_start_addr_) >> 20) / options_.block_size_mb);
     if (UNLIKELY(block_index >= remote->remote_target_segs_.size())) {
-        UBS_SLOG_WARN("store_remote_target_seg: block_index = " << block_index);
+        UBS_SLOG_WARN("store_remote_target_seg: block_index = " << block_index << " block_size_mb=" << std::dec
+                                                                << options_.block_size_mb
+                                                                << " segs_size=" << remote->remote_target_segs_.size());
         return UBS_ERROR;
     }
 

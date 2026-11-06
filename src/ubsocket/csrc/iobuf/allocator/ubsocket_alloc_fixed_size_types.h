@@ -25,8 +25,12 @@ enum BlockExpandFlag : uint32_t {
 
 using BlockExpandCallback = std::function<Result(uintptr_t address, uint64_t size, uint32_t flags)>;
 
+/* under ASAN, start the pool at 96TB to avoid its 2TB-16TB shadow region */
+constexpr uint32_t DEFAULT_POOL_SPACE_START_TB = 2;
+constexpr uint32_t ASAN_SAFE_POOL_SPACE_START_TB = 96;
+
 struct FixedAllocatorOptions {
-    uint32_t pool_space_start_tb = 2;                /* desired start virtual address of pool from os */
+    uint32_t pool_space_start_tb = DEFAULT_POOL_SPACE_START_TB; /* desired start virtual address of pool from os */
     uint32_t pool_space_size_gb = 4;                 /* capacity of pool */
     uint16_t block_size_mb = 8;                      /* size of one block, expand one from os one time */
     uint16_t init_block_count = 32;                  /* how many blocks expand (mini-block pool) */

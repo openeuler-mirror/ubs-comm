@@ -269,8 +269,9 @@ Result UrmaRxOps::ProcessDataReached(const SocketPtr &sock, uint64_t seq_no, uin
         }
         slot->rx_state.store(URMA_RX_STS_DATA_READY, std::memory_order_release);
     }
-    auto res = seq_no == consumed ? UBS_OK : UBS_LATER_SEQ;
-    UBS_VLOG_TRACE("socket(%d) data reached seq_no(%lu) consumed(%lu) res(%d)", sock->Fd(), seq_no, consumed, res);
+    auto res = seq_no == consume_seq_no_.load(std::memory_order_acquire) ? UBS_OK : UBS_LATER_SEQ;
+    UBS_VLOG_TRACE("socket(%d) data reached seq_no(%lu) consumed(%lu) res(%d)", sock->Fd(), seq_no,
+                   consume_seq_no_.load(std::memory_order_acquire), res);
     return res;
 }
 
@@ -314,8 +315,9 @@ Result UrmaRxOps::ProcessDataReadFinished(const SocketPtr &sock, uint64_t seq_no
         head_ready = head_ != nullptr && head_->seq_no == consumed &&
                      head_->rx_state.load(std::memory_order_acquire) == URMA_RX_STS_DATA_READY;
     }
-    auto res = (seq_no == consumed || head_ready) ? UBS_OK : UBS_LATER_SEQ;
-    UBS_VLOG_TRACE("socket(%d) data reached seq_no(%lu) consumed(%lu) res(%d)", sock->Fd(), seq_no, consumed, res);
+    auto res = (seq_no == consume_seq_no_.load(std::memory_order_acquire) || head_ready) ? UBS_OK : UBS_LATER_SEQ;
+    UBS_VLOG_TRACE("socket(%d) data reached seq_no(%lu) consumed(%lu) res(%d)", sock->Fd(), seq_no,
+                    consume_seq_no_.load(std::memory_order_acquire), res);
     return res;
 }
 
@@ -729,6 +731,14 @@ void UrmaRxOps::BuildReadWrs(uint32_t data_count, uint64_t msg_offset, Block *he
         src_sge.addr = buf->addr + remote_offset;
         src_sge.len = seg_size;
         src_sge.tseg = ctx.allocator->get_remote_target_seg(ctx.urma_sock->remote_target_segs_, buf->addr);
+        if (UNLIKELY(src_sge.tseg == nullptr)) {
+            auto *remote_segs = ctx.urma_sock->remote_target_segs_.Get();
+            UBS_SLOG_ERR("BuildReadWrs: remote target seg is null, remote_offset="
+                         << remote_offset << " segs_size=" << std::dec
+                         << (remote_segs != nullptr ? remote_segs->remote_target_segs_.size() : 0U));
+            ctx.wrs.clear();
+            return;
+        }
 
         dst_sge.addr = reinterpret_cast<uintptr_t>(local_block->data) + local_offset;
         dst_sge.len = seg_size;
@@ -774,8 +784,12 @@ void UrmaRxOps::ImportRemoteSegments(const SocketPtr &sock, uint32_t data_count,
     for (auto i = 0U; i < data_count; i++) {
         uint64_t entry_offset = offset + sizeof(UrmaMessageHead) + i * sizeof(PageBufferInMessage);
         const auto *buf = reinterpret_cast<const PageBufferInMessage *>(urma_socket->recv_buf_addr_ + entry_offset);
-        allocator->store_remote_target_seg(urma_socket->context_, remote_segs, urma_socket->peer_node_.eid, urma_socket->remote_uasid_, buf->addr,
-                                           buf->flags);
+        auto ret = allocator->store_remote_target_seg(urma_socket->context_, remote_segs, urma_socket->peer_node_.eid,
+                                                      urma_socket->remote_uasid_, buf->addr, buf->flags);
+        if (UNLIKELY(ret != UBS_OK)) {
+            UBS_SLOG_ERR("ImportRemoteSegments: store remote target seg failed, flags=" << std::dec << buf->flags);
+            return;
+        }
     }
 }
 

@@ -62,8 +62,26 @@ UrmaSocket::UrmaSocket(int fd) noexcept : SocketBase(fd, SocketType::SOCK_TYPE_U
 
 Result UrmaSocket::Initialize() noexcept
 {
-    send_buf_size_ = UrmaSetting::UBS_CONNECTS_BUF_DEFAULT_KB * 1024;
-    recv_buf_size_ = UrmaSetting::UBS_CONNECTS_BUF_DEFAULT_KB * 1024;
+    /* keepalive info allocated early (independent of buf size negotiation) */
+    auto aliveMgr = UrmaBackend::Instance().GetAliveManager();
+    if (aliveMgr != nullptr && aliveMgr->KeepAliveEnable()) {
+        alive_Info_ = new (std::nothrow) UrmaAliveInfo();
+        if (UNLIKELY(alive_Info_ == nullptr)) {
+            UBS_SLOG_ERR("UrmaSocket: alive_Info_ alloc failed, fd=" << raw_socket_);
+            return UBS_MALLOC_FAILED;
+        }
+    }
+    /* send/recv buffers are allocated in InitBufs() after Negotiate determines the agreed size */
+    return UBS_OK;
+}
+
+Result UrmaSocket::InitBufs(uint32_t send_kb, uint32_t recv_kb) noexcept
+{
+    if (send_buf_ != nullptr) {
+        return UBS_OK; /* already allocated */
+    }
+    send_buf_size_ = send_kb * 1024;
+    recv_buf_size_ = recv_kb * 1024;
     /* wire buffer_offset is a 16-bit field in alloc-unit slots: cap each ring to the addressable range */
     const uint64_t max_ring_bytes = (1ULL << 16) * UrmaSetting::URMA_SND_BUFF_ALLOC_UNIT;
     if (send_buf_size_ > max_ring_bytes || recv_buf_size_ > max_ring_bytes) {
@@ -82,15 +100,6 @@ Result UrmaSocket::Initialize() noexcept
     }
     recv_buf_addr_ = reinterpret_cast<uintptr_t>(buffer);
     send_buf_addr_ = recv_buf_addr_ + recv_buf_size_;
-
-    auto aliveMgr = UrmaBackend::Instance().GetAliveManager();
-    if (aliveMgr != nullptr && aliveMgr->KeepAliveEnable()) {
-        alive_Info_ = new (std::nothrow) UrmaAliveInfo();
-        if (UNLIKELY(alive_Info_ == nullptr)) {
-            UBS_SLOG_ERR("UrmaSocket: alive_Info_ alloc failed, fd=" << raw_socket_);
-            return UBS_MALLOC_FAILED;
-        }
-    }
 
     UrmaSockBuf *base_ring_buf = new (std::nothrow) UrmaSockRingBuf(send_buf_size_);
     if (UNLIKELY(base_ring_buf == nullptr)) {
@@ -816,10 +825,7 @@ Result UrmaSocket::DoExchangeSocketResources(bool send_first)
      * 原先在 exchange 收尾（收到对端 ack）才挂，高并发建链风暴下本端收尾被拖慢超过 RNR 重试窗口时，
      * 对端首包无 recv WR 可用 → status=10(RNR耗尽) → context 熔断 300s → 全量降级 TCP */
     empty_recv_sge_.tseg = local_seg;
-    /* 深度可配(UBS_JFR_PREPOST_COUNT): 大包突发下 poller 内联重负载(IssueReadRequest 的块分配
-     * + READ WR 投递)使 per-CQE 补投追不上 NIC 消耗时, 预投池被抽干 → 对端 WR 收 RNR →
-     * status=10 判死链路。调大本值可提高突发容忍度, 上限为 JFR 队列深度(UBS_JFR_DEPTH)。 */
-    PostEmptyRecvWorkerRecords(UrmaSetting::UBS_JFR_PREPOST_COUNT);
+    PostEmptyRecvWorkerRecords(CalcJfrPrepostCount());
 
     if (send_first) {
         if (SocketConnHelper::SendSocketData(raw_socket_, &local, sizeof(local), CONTROL_PLANE_TIMEOUT_MS) !=
@@ -905,6 +911,13 @@ void UrmaSocket::PostEmptyRecvWorkerRecords(uint32_t count)
     }
 }
 
+uint32_t UrmaSocket::CalcJfrPrepostCount() const
+{
+    /* recv_buf_size / URMA_SND_BUFF_ALLOC_UNIT * 110% 向上取整*/
+    uint32_t slots = recv_buf_size_ / UrmaSetting::URMA_SND_BUFF_ALLOC_UNIT;
+    return (slots * 11U + 9U) / 10U;
+}
+
 /* ==================== 全异步 server 建链专用注入方法（无 friend 通道） ==================== */
 
 Result UrmaSocket::BuildLocalSegExInfo(UrmaSockSegExInfo &local) noexcept
@@ -967,8 +980,8 @@ Result UrmaSocket::ImportPeerSegments(const UrmaSockSegExInfo &peer) noexcept
     remote_target_segs_ = remote_segments;
     if (local_ctrl_target_seg_ != nullptr) {
         empty_recv_sge_.tseg = local_ctrl_target_seg_;
-        /* 同步路径: 预投深度可配, 见 DoExchangeSocketResources 处注释 */
-        PostEmptyRecvWorkerRecords(UrmaSetting::UBS_JFR_PREPOST_COUNT);
+        /* 异步路径: 预投深度见 DoExchangeSocketResources 处注释 */
+        PostEmptyRecvWorkerRecords(CalcJfrPrepostCount());
     }
     return UBS_OK;
 }
