@@ -12,6 +12,7 @@
 #ifndef UBS_COMM_URMA_CONTEXT_POOL_H
 #define UBS_COMM_URMA_CONTEXT_POOL_H
 
+#include <sys/stat.h>
 #include "urma_socket_types.h"
 #include "urma_wrapper.h"
 
@@ -99,15 +100,17 @@ public:
 private:
     void InitSortedContexts() noexcept;
 
-    static int16_t GetMyChipId() noexcept;
+    void InitCpuInfo() noexcept;
 
 private:
     std::mutex mutex_;                                                        /* mutex for protect all members */
     bool inited_ = false;                                                     /* init flag */
-    int16_t my_chip_id_ = 0;                                                  /* which chip this process running on */
+    int16_t logic_cpu_id_ = 0;                                                /* which logic cpu this process running on */
+    int16_t physical_cpu_id_ = 0;                                             /* which physical cpu this process running on */
+    int16_t numa_node_id_ = 0;                                                /* which numa node this process running on */
     std::map<std::pair<std::string, uint32_t>, UrmaContextPtr> contexts_;     /* eidIndex to context map */
     std::vector<UrmaContextPtr> sorted_contexts_;                             /* sorted contexts */
-    std::atomic<uint64_t> seq_{0};
+    uint64_t select_point_{0};
     const bool SKIP_PRIMARY_EID = true;                                       /* skip primary eid */
 };
 using UrmaContextPoolPtr = Ref<UrmaContextPool>;
@@ -219,8 +222,8 @@ ALWAYS_INLINE Result UrmaContextPool::Init() noexcept
         UBS_VLOG_TRACE("created context for device name(%s) eid index(%d) context id(%d)", iter.first.first.c_str(),
                        iter.first.second, iter.second->Id());
     }
+    InitCpuInfo();
     InitSortedContexts();
-    my_chip_id_ = GetMyChipId();
     inited_ = true;
     UBS_VLOG_TRACE("initialized, context size(%d)", contexts_.size());
     return UBS_OK;
@@ -240,9 +243,9 @@ ALWAYS_INLINE void UrmaContextPool::UnInit() noexcept
 
 ALWAYS_INLINE void UrmaContextPool::InitSortedContexts() noexcept
 {
-    const std::string my_preferred_udma_device_name = "udmac" + std::to_string(my_chip_id_);
-    UBS_VLOG_TRACE("preferred device prefix(%s), context pool size(%d),  chip id(%d)",
-                   my_preferred_udma_device_name.c_str(), contexts_.size(), my_chip_id_);
+    const std::string my_preferred_udma_device_name = "udmac" + std::to_string(physical_cpu_id_);
+    UBS_VLOG_TRACE("preferred device prefix(%s), context pool size(%d),  physical_cpu id(%d), logic_cpu id(%d), numa_node id(%d)",
+                   my_preferred_udma_device_name.c_str(), contexts_.size(), physical_cpu_id_, logic_cpu_id_, numa_node_id_);
     std::vector<UrmaContextPtr> candidateOnSameChip;
     std::vector<UrmaContextPtr> candidateOnDifferentChip;
     candidateOnSameChip.reserve(contexts_.size());
@@ -282,6 +285,7 @@ ALWAYS_INLINE void UrmaContextPool::InitSortedContexts() noexcept
             UBS_VLOG_TRACE("Added dev(%s) eid_idx(%d) into same chip candidate list", dev_name.c_str(), eid_index);
         }
     }
+    select_point_ = numa_node_id_ % candidateOnSameChip.size();
     sorted_contexts_.swap(candidateOnSameChip);
     sorted_contexts_.insert(sorted_contexts_.end(),
                            candidateOnDifferentChip.begin(), candidateOnDifferentChip.end());
@@ -317,15 +321,14 @@ ALWAYS_INLINE std::vector<UrmaContextPtr> UrmaContextPool::SortedContexts() noex
     return sorted_contexts_;
 }
 
-ALWAYS_INLINE int16_t UrmaContextPool::GetMyChipId() noexcept
+ALWAYS_INLINE void UrmaContextPool::InitCpuInfo() noexcept
 {
-    int logic_cpu_id = 0;
     /* step1: get logic cpu id that this thread running with */
     std::string path = "/proc/self/stat";
     std::ifstream fs_logic_pid(path);
     if (!fs_logic_pid.is_open()) {
         UBS_VLOG_INFO("Failed to get my chip id as open file (%s) failed", path.c_str());
-        return -1;
+        return;
     }
 
     /* read the content into line string */
@@ -340,25 +343,32 @@ ALWAYS_INLINE int16_t UrmaContextPool::GetMyChipId() noexcept
     for (int i = 0; i <= 38; ++i) {
         iss >> tmp;
     }
-    logic_cpu_id = std::atoi(tmp.c_str());
+    logic_cpu_id_ = std::atoi(tmp.c_str());
 
-    UBS_VLOG_TRACE("this thread running on logic cpu id(%d)", logic_cpu_id);
+    UBS_VLOG_TRACE("this thread running on logic cpu id(%d)", logic_cpu_id_);
 
     /* step2: get physical socket id by logic cpu id */
-    path = "/sys/devices/system/cpu/cpu" + std::to_string(logic_cpu_id) + "/topology/physical_package_id";
+    path = "/sys/devices/system/cpu/cpu" + std::to_string(logic_cpu_id_) + "/topology/physical_package_id";
     std::ifstream fs_chip(path);
     if (!fs_chip.is_open()) {
         UBS_VLOG_INFO("Failed to get my chip id as open file (%s) failed", path.c_str());
-        return -1;
+        return;
     }
-
-    int physical_cpu_id = -1;
-    fs_chip >> physical_cpu_id;
+    fs_chip >> physical_cpu_id_;
     fs_chip.close();
+    UBS_VLOG_TRACE("this thread running on physical cpu id(%d)", physical_cpu_id_);
 
-    UBS_VLOG_TRACE("this thread running on physical cpu id(%d)", physical_cpu_id);
-
-    return physical_cpu_id;
+    /* step3: get numa node id by logic cpu id (sysfs: /sys/devices/system/node/nodeK/cpuN) */
+    for (int16_t node = 0; node < 64; ++node) { /* 64 is enough for most servers */
+        std::string nodeCpuPath = "/sys/devices/system/node/node" + std::to_string(node) +
+                                  "/cpu" + std::to_string(logic_cpu_id_);
+        struct stat st;
+        if (stat(nodeCpuPath.c_str(), &st) == 0) {
+            numa_node_id_ = node;
+            break;
+        }
+    }
+    UBS_VLOG_TRACE("this thread running on numa node id(%d)", numa_node_id_);
 }
 
 inline UrmaContextPtr UrmaContextPool::SelectContext(UrmaPortSelectionPolicy policy, int32_t *selected_index,
@@ -402,7 +412,7 @@ inline UrmaContextPtr UrmaContextPool::SelectContext(UrmaPortSelectionPolicy pol
     if (optionalContexts.size() == 1) {
         pos = 0;
     } else if (policy == PSP_ROUND_ROBIN) {
-        pos = seq_.fetch_add(1) % optionalContexts.size();
+        pos = select_point_++;
     } else if (policy == PSP_RANDOM) {
         pos = Func::SecureRandUInt32() % optionalContexts.size();
     } else {
