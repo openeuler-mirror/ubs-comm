@@ -169,7 +169,13 @@ ssize_t UrmaTxOps::WriteVOnce(const SocketPtr &sock, const struct iovec *iov, in
      * 不单独依赖 IsClosed()(HUP 位) 间接判断, 避免 HUP 注入源变化时此处静默失效; IsClosed() 作为兜底保留。 */
     auto *urma_sock = RefStaticCastToRaw<UrmaSocket>(sock);
     if (UNLIKELY(urma_sock->IsPeerClosed() || urma_sock->IsPeerReset() || urma_sock->IsClosed())) {
-        UBS_VLOG_ERR("writev on closed urma socket(%d), return EPIPE", sock->Fd());
+        if (UNLIKELY(urma_sock->IsPeerReset())) {
+            /* 连接级错误 CQE：异常断开，保留 ERR */
+            UBS_VLOG_ERR("writev on reset urma socket(%d), return EPIPE", sock->Fd());
+        } else {
+            /* 对端 CLOSE / HUP：正常收尾，降级避免刷屏 */
+            UBS_VLOG_TRACE("writev on closed urma socket(%d), return EPIPE", sock->Fd());
+        }
         errno = EPIPE;
         return -1;
     }

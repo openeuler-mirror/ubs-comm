@@ -533,6 +533,36 @@ bool UrmaBackend::HasPendingClose(int fd) noexcept
     return slots[fd].sock.load(std::memory_order_acquire) != nullptr;
 }
 
+void UrmaBackend::MarkFdRetired(int fd) noexcept
+{
+    auto *slots = pending_close_slots_.load(std::memory_order_acquire);
+    if (UNLIKELY(slots == nullptr || fd < 0 ||
+                 static_cast<uint32_t>(fd) >= pending_close_capacity_.load(std::memory_order_acquire))) {
+        return;
+    }
+    slots[fd].retired.store(true, std::memory_order_release);
+}
+
+void UrmaBackend::ClearFdRetired(int fd) noexcept
+{
+    auto *slots = pending_close_slots_.load(std::memory_order_acquire);
+    if (UNLIKELY(slots == nullptr || fd < 0 ||
+                 static_cast<uint32_t>(fd) >= pending_close_capacity_.load(std::memory_order_acquire))) {
+        return;
+    }
+    slots[fd].retired.store(false, std::memory_order_release);
+}
+
+bool UrmaBackend::IsFdRetired(int fd) noexcept
+{
+    auto *slots = pending_close_slots_.load(std::memory_order_acquire);
+    if (UNLIKELY(slots == nullptr || fd < 0 ||
+                 static_cast<uint32_t>(fd) >= pending_close_capacity_.load(std::memory_order_acquire))) {
+        return false;
+    }
+    return slots[fd].retired.load(std::memory_order_acquire);
+}
+
 void UrmaBackend::ClearPendingClose() noexcept
 {
     auto *slots = pending_close_slots_.load(std::memory_order_acquire);
@@ -636,6 +666,18 @@ static std::atomic<uint64_t> g_conn_id{0};
 uint64_t UrmaBackend::AllocConnId() noexcept
 {
     return g_conn_id.fetch_add(1, std::memory_order_relaxed) + 1;
+}
+
+void UrmaBackend::LogInvalidFd(int fd, Socket *sock, const char *site) noexcept
+{
+    /* fd 仍映射到非 URMA socket：fd 被复用/降级覆盖，属于真实异常，保持 ERR。
+     * fd 已移除且标记过 retired：正常关闭收尾的残留 CQE，降级为 DEBUG。
+     * fd 已移除但未标记 retired：非正常移除（建链失败清理等），保持 ERR。 */
+    if (sock == nullptr && IsFdRetired(fd)) {
+        UBS_VLOG_DEBUG("socket is invalid for closed fd: %d (site=%s)", fd, site);
+        return;
+    }
+    UBS_VLOG_ERR("socket is invalid for fd: %d (site=%s)", fd, site);
 }
 
 void UrmaBackend::HandleErrorCqe(urma_cr_t *cr)
@@ -754,7 +796,7 @@ Result UrmaBackend::HandleCqe(uint32_t flags, int cr_count, urma_cr_t *cr)
                     // release the ctrl slot
                     auto sock = ArraySet<Socket>::GetInstance().GetItem(cr_context.fd);
                     if (UNLIKELY(sock == nullptr || sock->Type() != SocketType::SOCK_TYPE_URMA)) {
-                        UBS_VLOG_ERR("socket is invalid for fd: %d", cr_context.fd);
+                        LogInvalidFd(static_cast<int>(cr_context.fd), sock.Get(), "ctrl_send");
                         continue;
                     }
                     RefStaticCastToRaw<UrmaSocket>(sock)->OnPostCtrlOnlyNotificationFinished(cr_context.seq_no);
@@ -768,7 +810,7 @@ Result UrmaBackend::HandleCqe(uint32_t flags, int cr_count, urma_cr_t *cr)
                 UBS_VLOG_TRACE("send side cqe user ctx(0x%lx) socket(%d) seq_no(%u)", cr[i].user_ctx, sock_fd, seq_no);
                 auto sock = ArraySet<Socket>::GetInstance().GetItem(sock_fd);
                 if (UNLIKELY(sock == nullptr || sock->Type() != SocketType::SOCK_TYPE_URMA)) {
-                    UBS_VLOG_ERR("socket is invalid for fd: %d", sock_fd);
+                    LogInvalidFd(sock_fd, sock.Get(), "read_done");
                     continue;
                 }
                 auto urma_sock = RefStaticCastToRaw<UrmaSocket>(sock);
@@ -788,7 +830,7 @@ Result UrmaBackend::HandleCqe(uint32_t flags, int cr_count, urma_cr_t *cr)
             auto fd = static_cast<int>(cr_context.fd);
             auto sock = ArraySet<Socket>::GetInstance().GetItem(fd);
             if (UNLIKELY(sock == nullptr || sock->Type() != SocketType::SOCK_TYPE_URMA)) {
-                UBS_VLOG_WARN("socket is invalid for fd: %d", fd);
+                LogInvalidFd(fd, sock.Get(), "recv_imm");
                 continue;
             }
 

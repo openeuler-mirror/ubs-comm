@@ -49,6 +49,9 @@ UrmaSocket::UrmaSocket(int fd) noexcept : SocketBase(fd, SocketType::SOCK_TYPE_U
     empty_recv_wr_.next = nullptr;
     socket_flags = 0;
 
+    /* 新 URMA socket 复用该 fd 号：清除上一轮关闭留下的 retired 标记 */
+    UrmaBackend::Instance().ClearFdRetired(fd);
+
     pthread_mutex_init(&block_mutex_, nullptr);
     pthread_condattr_t cond_attr;
     pthread_condattr_init(&cond_attr);
@@ -184,6 +187,8 @@ void UrmaSocket::NotifyBlockingPeerClosed() noexcept
 
 void UrmaSocket::OnLocalClose() noexcept
 {
+    /* 在 fd 从 ArraySet 摘除前标记 retired：关闭收尾阶段晚到的 CQE 可安全降级 */
+    UrmaBackend::Instance().MarkFdRetired(raw_socket_);
     pthread_mutex_lock(&block_mutex_);
     block_flags_.fetch_or(BLOCKING_FLAG_CLOSED, std::memory_order_relaxed);
     pthread_cond_broadcast(&block_cond_);
@@ -312,6 +317,9 @@ Result UrmaSocket::PostCtrlOnlyNotification(IOOpcode opcode, OneSideSenderType n
 
 bool UrmaSocket::PostCloseToPeer(int timeout_ms) noexcept
 {
+    /* uninit 路径不经过 OnLocalClose；此处幂等标记，覆盖 ReleaseAll 前后残留的 CQE */
+    UrmaBackend::Instance().MarkFdRetired(raw_socket_);
+
     /* 跳过条件: 未建链 / jetty 无效 / 对端已关 (幂等) / 连接已 reset (对端不可达,
      * drain 空等无意义, post 必失败) / 无发送缓冲 */
     if (!IsBindRemote() || jetty_ == nullptr || IsPeerClosed() || IsPeerReset() || send_buf_ == nullptr) {
