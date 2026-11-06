@@ -1,5 +1,19 @@
 load("@rules_cc//cc:defs.bzl", "cc_binary", "cc_import", "cc_library")
 
+config_setting(
+    name = "ubsocket_with_asan",
+    values = {"define": "ubsocket_with_asan=true"},
+)
+
+UBSOCKET_ASAN_COPTS = [
+    "-fsanitize=address",
+    "-fno-omit-frame-pointer",
+    "-DUBS_BUILD_WITH_ASAN",
+]
+
+UBSOCKET_ASAN_LINKOPTS = [
+    "-fsanitize=address",
+]
 
 cc_library(
     name = "boundscheck_lib",
@@ -50,7 +64,14 @@ cc_binary(
         "-D_GNU_SOURCE",
         "-std=c++17",
         "-fPIC",
-    ],
+    ] + select({
+        ":ubsocket_with_asan": UBSOCKET_ASAN_COPTS,
+        "//conditions:default": [],
+    }),
+    linkopts = select({
+        ":ubsocket_with_asan": UBSOCKET_ASAN_LINKOPTS,
+        "//conditions:default": [],
+    }),
     includes = [".", "ubsocket", "ubsocket/brpc"],
     deps = [
         ":boundscheck_lib",  # 依赖 boundscheck 库
@@ -75,7 +96,14 @@ cc_library(
         "-DURMA_BACKEND_ENABLED",
         "-std=c++17",
         "-fPIC",
-    ],
+    ] + select({
+        ":ubsocket_with_asan": UBSOCKET_ASAN_COPTS,
+        "//conditions:default": [],
+    }),
+    linkopts = select({
+        ":ubsocket_with_asan": UBSOCKET_ASAN_LINKOPTS,
+        "//conditions:default": [],
+    }),
     includes = [
         "ubsocket/include",
         "ubsocket",
@@ -112,7 +140,14 @@ cc_binary(
         "-std=c++17",
         "-fPIC",
         "-Wno-unused-function"
-    ],
+    ] + select({
+        ":ubsocket_with_asan": UBSOCKET_ASAN_COPTS,
+        "//conditions:default": [],
+    }),
+    linkopts = select({
+        ":ubsocket_with_asan": UBSOCKET_ASAN_LINKOPTS,
+        "//conditions:default": [],
+    }),
     deps = [
         "//src:ubsocket"
     ],
@@ -130,7 +165,14 @@ cc_binary(
         "-D_GNU_SOURCE",
         "-std=c++17",
         "-fPIC"
-    ],
+    ] + select({
+        ":ubsocket_with_asan": UBSOCKET_ASAN_COPTS,
+        "//conditions:default": [],
+    }),
+    linkopts = select({
+        ":ubsocket_with_asan": UBSOCKET_ASAN_LINKOPTS,
+        "//conditions:default": [],
+    }),
     includes = [".", "ubsocket", "ubsocket/csrc/cli"],
     deps = [
         ":boundscheck_lib",  # 依赖 boundscheck 库

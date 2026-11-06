@@ -168,9 +168,7 @@ ALWAYS_INLINE Result FixedGlobalCache::VerifyOptions(FixedAllocatorOptions &opti
         options.pool_space_start_tb = DEFAULT_POOL_SPACE_START_TB;
     }
 
-    /* GCC defines __SANITIZE_ADDRESS__, clang uses __has_feature(address_sanitizer) */
-#if defined(__SANITIZE_ADDRESS__) || \
-    (defined(__clang__) && defined(__has_feature) && __has_feature(address_sanitizer))
+#ifdef UBS_BUILD_WITH_ASAN
     /* ASAN reserves 2TB-96TB as shadow region and inaccessible shadow gap; a pool hint
      * there is relocated and NIC pin fails with -EFAULT, so move it to HighMem at 96TB */
     if (options.pool_space_start_tb < ASAN_SAFE_POOL_SPACE_START_TB) {
