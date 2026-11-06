@@ -25,7 +25,7 @@ struct UrmaAggPollerOptions {
     bool run_in_thread = false;
     UrmaJfcPollingType polling_type = EVENT_POLLING;
     uint16_t poller_count_per_context = 1;
-    uint16_t jfc_depth = 16000;
+    uint32_t jfc_depth = 16000;
     UrmaCqeHandler cqe_handler = nullptr;
     UrmaContextPoolPtr context_pool = nullptr;
 
