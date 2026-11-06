@@ -77,11 +77,6 @@ void *UrmaIoBufferPool::allocate(size_t size)
     return nullptr;
 }
 
-void *UrmaIoBufferPool::allocate(size_t size, const ubs_iobuf_alloc_option_t * /*option*/)
-{
-    return allocate(size);
-}
-
 void UrmaIoBufferPool::deallocate(void *ptr)
 {
     fixed_allocator_.Free(reinterpret_cast<uintptr_t>(ptr));

@@ -109,7 +109,6 @@ public:
     Result init(const allocator::FixedAllocatorOptions &options, const UrmaContextPoolPtr &ctx_pool) noexcept;
     void un_init() noexcept;
     void *allocate(size_t size) override;
-    void *allocate(size_t size, const ubs_iobuf_alloc_option_t *option) override;
     void deallocate(void *ptr) override;
     bool multi_allocate(uint16_t count, allocator::FixedLinkedBlock *&blocks) noexcept;
     void *direct_allocate(size_t size) noexcept;
