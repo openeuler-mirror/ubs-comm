@@ -689,13 +689,14 @@ void UrmaSocket::HandlePostWrite(const WriteImmData &imm)
         PROF_RECORD(URMA_FULL_IO_LARGE, used, true);
     }
     auto block_refs_ptr = reinterpret_cast<std::vector<BlockRef> *>(req->head.user_ctx);
+    // Finish accessing the control slot before Release allows the sender to reuse it.
+    req->head.user_ctx = 0;
     if (send_buf_ != nullptr && req->head.message_size > 0) {
         send_buf_->Release(send_offset, req->head.message_size);
         NotifyBlockingWritable(); /* wake blocking writev waiters */
     }
 
     if (block_refs_ptr != nullptr) {
-        req->head.user_ctx = 0;
         for (auto &block_ref : *block_refs_ptr) {
             block_ref.block->DecRef();
         }

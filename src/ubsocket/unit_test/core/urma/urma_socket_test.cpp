@@ -18,11 +18,14 @@
 #include <sys/stat.h>
 #include <unistd.h>
 #include <cerrno>
+#include <cstddef>
 #include <cstring>
 #include <ctime>
+#include <functional>
 #include <mockcpp/mockcpp.hpp>
 #include <string>
 #include <thread>
+#include <vector>
 
 #include "common/ubsocket_global_setting.h"
 #include "common/ubsocket_lock.h"
@@ -38,6 +41,7 @@
 #include "core/urma/urma_socket_seg_ex.h"
 #include "core/urma/urma_socket_types.h"
 #include "core/urma/urma_wrapper.h"
+#include "iobuf/ubsocket_iobuf.h"
 #include "iobuf/ubsocket_zcopy_adapter.h"
 #include "under_api/dl_libc_api.h"
 #include "under_api/urma/dl_urma_api.h"
@@ -67,6 +71,12 @@ static void *MockDirectAllocate(size_t)
     return g_mock_buf;
 }
 static void MockDirectRelease(void *) {}
+
+static std::function<void()> g_reuseControlSlot;
+static void ReuseControlSlotOnWakeup()
+{
+    g_reuseControlSlot();
+}
 
 } // namespace
 
@@ -229,6 +239,75 @@ TEST_F(UrmaSocketTest, SendAcknowledgementsReleaseAllocatedBuffer)
     message->head.message_size = TEST_CHUNK;
     sock.HandleRecvCqe(WriteImmData{WRITE_IN_BAND_ACK, static_cast<uint32_t>(offset / UrmaSetting::URMA_SND_BUFF_ALLOC_UNIT)});
     EXPECT_EQ(TEST_CAPACITY, sock.send_buf_->Available());
+}
+
+TEST_F(UrmaSocketTest, HandlePostWritePreservesDescriptorsWhenReleasedSlotIsReused)
+{
+    constexpr uint64_t capacity = 131072;
+    constexpr uint64_t messageSize = 384;
+    const uint64_t newOffsets[] = {37632, 103936};
+    const uint32_t affectedPages[] = {7, 15};
+    for (size_t index = 0; index < 2; ++index) {
+        const uint64_t newOffset = newOffsets[index];
+        const uint32_t page = affectedPages[index];
+        SCOPED_TRACE(page);
+        const uint64_t oldOffset = newOffset + sizeof(UrmaMessageHead) + page * sizeof(PageBufferInMessage) -
+                                   offsetof(UrmaMessageHead, user_ctx);
+        std::vector<uint64_t> storage(capacity / sizeof(uint64_t));
+        Block block(nullptr, 0, 2);
+        auto sock = MakeRef<UrmaSocket>(TEST_FD);
+        sock->send_buf_addr_ = reinterpret_cast<uintptr_t>(storage.data());
+        sock->send_buf_size_ = capacity;
+        auto *ring = new UrmaSockRingBuf(capacity);
+        sock->send_buf_ = new UrmaSockContinuousBuf(ring, sock->send_buf_addr_);
+
+        uint64_t offset = 0;
+        ASSERT_TRUE(ring->Allocate(oldOffset, offset));
+        ASSERT_TRUE(ring->Allocate(messageSize, offset));
+        ASSERT_EQ(oldOffset, offset);
+        ring->Release(0, oldOffset);
+        const uint64_t remaining = capacity - oldOffset - messageSize;
+        ASSERT_TRUE(ring->Allocate(remaining, offset));
+        ring->Release(offset, remaining);
+        ASSERT_TRUE(ring->Allocate(newOffset, offset));
+        ASSERT_EQ(0U, offset);
+        ring->Release(offset, newOffset);
+        ASSERT_EQ(oldOffset - newOffset, ring->Available());
+
+        auto *oldHead = reinterpret_cast<UrmaMessageHead *>(sock->send_buf_addr_ + oldOffset);
+        auto *refs = new std::vector<BlockRef>(1);
+        refs->front().block = &block;
+        oldHead->message_size = messageSize;
+        oldHead->user_ctx = reinterpret_cast<uintptr_t>(refs);
+        PageBufferInMessage *pages = nullptr;
+        g_reuseControlSlot = [&] {
+            uint64_t reusedOffset = 0;
+            ASSERT_TRUE(sock->send_buf_->Allocate(messageSize, reusedOffset));
+            ASSERT_EQ(newOffset, reusedOffset);
+            auto *newHead = reinterpret_cast<UrmaMessageHead *>(sock->send_buf_addr_ + reusedOffset);
+            newHead->message_size = messageSize;
+            newHead->data_count = 16;
+            newHead->user_ctx = 0;
+            pages = reinterpret_cast<PageBufferInMessage *>(newHead + 1);
+            for (uint32_t i = 0; i < 16; ++i) {
+                pages[i] = {0x21000000020UL + i * 65536UL, 65504, 0xa7600};
+            }
+            EXPECT_EQ(reinterpret_cast<void *>(&oldHead->user_ctx), reinterpret_cast<void *>(&pages[page].addr));
+        };
+        MOCKER_CPP(&UrmaSocket::NotifyBlockingWritable).expects(once()).will(invoke(ReuseControlSlotOnWakeup));
+        sock->HandlePostWrite(WriteImmData{POST_WRITE, oldOffset / UrmaSetting::URMA_SND_BUFF_ALLOC_UNIT});
+        g_reuseControlSlot = nullptr;
+        GlobalMockObject::verify();
+
+        ASSERT_NE(nullptr, pages);
+        for (uint32_t i = 0; i < 16; ++i) {
+            EXPECT_EQ(0x21000000020UL + i * 65536UL, pages[i].addr);
+            EXPECT_EQ(65504U, pages[i].size);
+            EXPECT_EQ(0xa7600U, pages[i].flags);
+        }
+        EXPECT_EQ(1, block.nshared.load());
+        EXPECT_EQ(capacity - messageSize, sock->send_buf_->Available());
+    }
 }
 
 TEST_F(UrmaSocketTest, SegmentExchangeHelpersRejectMissingResourcesAndCommitPeer)
