@@ -12,6 +12,7 @@
 #include "urma_io_buf_pool.h"
 
 #include <gtest/gtest.h>
+#include <mockcpp/mockcpp.hpp>
 
 using namespace ock::ubs;
 using namespace ock::ubs::urma;
@@ -25,6 +26,14 @@ static uint32_t g_importCalls = 0;
 static uint32_t g_registerCalls = 0;
 static uint32_t g_unregisterCalls = 0;
 static uint32_t g_unimportCalls = 0;
+static RemoteSegments *g_concurrentRemote = nullptr;
+
+static int MockLockAfterConcurrentImport(pthread_spinlock_t *)
+{
+    // Another connection publishes the segment after the caller's first cache lookup.
+    __atomic_store_n(&g_concurrentRemote->remote_target_segs_[0], &g_targetSeg, __ATOMIC_RELEASE);
+    return 0;
+}
 
 static urma_target_seg_t *MockImportSeg(urma_context_t *, urma_seg_t *, urma_token_t *, uint64_t,
                                         urma_import_seg_flag_t)
@@ -78,6 +87,7 @@ protected:
         g_registerCalls = 0;
         g_unregisterCalls = 0;
         g_unimportCalls = 0;
+        g_concurrentRemote = nullptr;
 
         UrmaApi::urma_import_seg_ptr = MockImportSeg;
         UrmaApi::urma_register_seg_ptr = MockRegisterSeg;
@@ -101,6 +111,7 @@ protected:
 
     void TearDown() override
     {
+        GlobalMockObject::verify();
         pool_.un_init();
         pool_.target_segments_.remote_target_segs_.clear();
         otherCtx_ = nullptr;
@@ -250,6 +261,30 @@ TEST_F(UrmaIoBufPoolTest, StoreDescriptorReturnsExistingOrImportsSegment)
     EXPECT_EQ(UBS_OK, pool_.store_remote_target_seg(ctx_, remote, seg, target));
     EXPECT_EQ(&g_targetSeg, target);
     EXPECT_EQ(&g_targetSeg, remote->remote_target_segs_[0]);
+}
+
+TEST_F(UrmaIoBufPoolTest, StoreDescriptorConcurrentCacheFillReturnsExistingSegment)
+{
+    auto remote = MakeRef<RemoteSegments>();
+    remote->ctx_id = ctx_->Id();
+    remote->remote_start_addr_ = 0x20000000;
+    remote->remote_target_segs_.resize(1);
+    urma_seg_t seg{};
+    seg.ubva.va = remote->remote_start_addr_;
+    urma_target_seg_t *target = nullptr;
+    g_concurrentRemote = remote.Get();
+
+    MOCKER_CPP(::pthread_spin_lock)
+        .expects(once())
+        .with(eq(&remote->target_lock_))
+        .will(invoke(MockLockAfterConcurrentImport));
+    MOCKER_CPP(::pthread_spin_unlock).expects(once()).with(eq(&remote->target_lock_)).will(returnValue(0));
+
+    EXPECT_EQ(UBS_OK, pool_.store_remote_target_seg(ctx_, remote, seg, target));
+    EXPECT_EQ(&g_targetSeg, target);
+    EXPECT_EQ(&g_targetSeg, remote->remote_target_segs_[0]);
+    EXPECT_EQ(0U, g_importCalls);
+    GlobalMockObject::verify();
 }
 
 TEST_F(UrmaIoBufPoolTest, StoreAddressValidatesAndImportsSegment)

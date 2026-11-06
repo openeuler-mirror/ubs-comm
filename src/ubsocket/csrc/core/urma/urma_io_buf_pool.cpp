@@ -166,8 +166,7 @@ urma_target_seg_t *UrmaIoBufferPool::get_remote_target_seg(RemoteSegmentsPtr &re
         return nullptr;
     }
 
-    auto res = remote->remote_target_segs_[block_index];
-    return res;
+    return __atomic_load_n(&remote->remote_target_segs_[block_index], __ATOMIC_ACQUIRE);
 }
 
 Result UrmaIoBufferPool::store_remote_target_seg(UrmaContextPtr ctx, RemoteSegmentsPtr &remote, urma_seg_t &seg,
@@ -190,7 +189,9 @@ Result UrmaIoBufferPool::store_remote_target_seg(UrmaContextPtr ctx, RemoteSegme
                                                                      << remote->remote_target_segs_.size());
         return UBS_ERROR;
     }
-    if (LIKELY((tgt = remote->remote_target_segs_[block_index]) != nullptr)) {
+    auto *cache_entry = &remote->remote_target_segs_[block_index];
+    tgt = __atomic_load_n(cache_entry, __ATOMIC_ACQUIRE);
+    if (LIKELY(tgt != nullptr)) {
         return UBS_OK;
     }
 
@@ -202,16 +203,17 @@ Result UrmaIoBufferPool::store_remote_target_seg(UrmaContextPtr ctx, RemoteSegme
     flag.bs.mapping = URMA_SEG_NOMAP;
 
     pthread_spin_lock(&remote->target_lock_);
-    if (LIKELY(remote->remote_target_segs_[block_index] == nullptr)) {
-        auto target =
-            UrmaApi::urma_import_seg(ctx->Handle(), &seg, &token, 0, flag);
-        if (UNLIKELY(target == nullptr)) {
+    // The lock already synchronizes with a previous importer.
+    tgt = __atomic_load_n(cache_entry, __ATOMIC_RELAXED);
+    if (LIKELY(tgt == nullptr)) {
+        tgt = UrmaApi::urma_import_seg(ctx->Handle(), &seg, &token, 0, flag);
+        if (UNLIKELY(tgt == nullptr)) {
             pthread_spin_unlock(&remote->target_lock_);
             UBS_SLOG_ERR("Urma urma_register_seg failed!");
             return UBS_ERROR;
         }
 
-        tgt = remote->remote_target_segs_[block_index] = target;
+        __atomic_store_n(cache_entry, tgt, __ATOMIC_RELEASE);
     }
     pthread_spin_unlock(&remote->target_lock_);
     UBS_VLOG_TRACE("remote seg(0x%lx : 0x%lx) index(%u) import success.", seg.ubva.va, seg.len, block_index);
@@ -243,7 +245,8 @@ Result UrmaIoBufferPool::store_remote_target_seg(UrmaContextPtr ctx, RemoteSegme
         return UBS_ERROR;
     }
 
-    if (LIKELY(remote->remote_target_segs_[block_index] != nullptr)) {
+    auto *cache_entry = &remote->remote_target_segs_[block_index];
+    if (LIKELY(__atomic_load_n(cache_entry, __ATOMIC_ACQUIRE) != nullptr)) {
         return UBS_OK;
     }
 
@@ -267,7 +270,7 @@ Result UrmaIoBufferPool::store_remote_target_seg(UrmaContextPtr ctx, RemoteSegme
 
     UBS_SLOG_TRACE("import segment @0x" << std::hex << urma_seg.ubva.va << ", seg=" << urma_seg);
     pthread_spin_lock(&remote->target_lock_);
-    if (LIKELY(remote->remote_target_segs_[block_index] == nullptr)) {
+    if (LIKELY(__atomic_load_n(cache_entry, __ATOMIC_RELAXED) == nullptr)) {
         auto target = UrmaApi::urma_import_seg(ctx->Handle(), &urma_seg,
                                                &urma_token, 0, flag);
         if (UNLIKELY(target == nullptr)) {
@@ -275,7 +278,7 @@ Result UrmaIoBufferPool::store_remote_target_seg(UrmaContextPtr ctx, RemoteSegme
             UBS_SLOG_ERR("Urma urma_register_seg failed!");
             return UBS_ERROR;
         }
-        remote->remote_target_segs_[block_index] = target;
+        __atomic_store_n(cache_entry, target, __ATOMIC_RELEASE);
     }
     pthread_spin_unlock(&remote->target_lock_);
     UBS_VLOG_TRACE("remote seg(0x%lx : 0x%lx) index(%u) import success.", addr, urma_seg.len, block_index);
