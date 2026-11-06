@@ -21,8 +21,6 @@ namespace urma {
 #define ENV_URMA_POLLER_CQ_DEPTH "UBS_POLLER_CQ_DEPTH"
 #define ENV_URMA_BUF_PAGE_TYPE "UBS_BUF_PAGE_TYPE"
 #define ENV_URMA_CONNECTS_BUF_DEFAULT_KB "UBS_CONNECTS_BUF_DEFAULT_KB"
-#define ENV_URMA_JFS_DEPTH "UBS_JFS_DEPTH"
-#define ENV_URMA_JFR_DEPTH "UBS_JFR_DEPTH"
 #define ENV_URMA_LINK_PRIORITY "UBS_LINK_PRIORITY"
 #define ENV_UBS_INLINE_DATA_THRESHOLD "UBS_INLINE_DATA_THRESHOLD"
 #define ENV_URMA_WRITE_LARGE_THRESHOLD "UBS_WRITE_LARGE_THRESHOLD"
@@ -54,8 +52,6 @@ uint32_t UrmaSetting::UBS_KEEPALIVE_PROBES = 1;
 
 bool UrmaSetting::UBS_BUF_ASYNC_EXPAND = true;
 uint32_t UrmaSetting::UBS_CONNECTS_BUF_DEFAULT_KB = 128;
-uint32_t UrmaSetting::UBS_JFS_DEPTH = 8192;
-uint32_t UrmaSetting::UBS_JFR_DEPTH = 8192;
 uint32_t UrmaSetting::UBS_INLINE_DATA_THRESHOLD = 2048; /* inline budget in bytes (incl. header); effective dispatch threshold = value - URMA_INLINE_MESSAGE_CTRL_COST (default 2048-48=2000, the historical behavior) */
 uint32_t UrmaSetting::UBS_WRITE_LARGE_THRESHOLD = 64; /* large-iov batching threshold in ThresholdTxPlanBuilder; 0 = flush each large iov individually */
 uint32_t UrmaSetting::UBS_RX_MAX_IN_FLIGHT = 256;     /* rx reorder window bound; must exceed max ctrl msgs per send_buf (cap/alloc_unit) or the overflow path drops events */
@@ -85,8 +81,6 @@ void UrmaSetting::AddRules()
                                {ENV_URMA_POLLER_COUNT, false, 1, 16},
                                {ENV_URMA_POLLER_CQ_DEPTH, false, 4096, UINT32_MAX},
                                {ENV_URMA_CONNECTS_BUF_DEFAULT_KB, false, 4, 65536},
-                               {ENV_URMA_JFS_DEPTH, false, 2, UINT32_MAX},
-                               {ENV_URMA_JFR_DEPTH, false, 2, UINT32_MAX},
                                {ENV_URMA_LINK_PRIORITY, false, UBSOCKET_LINK_PRIORITY_NOT_SET, URMA_MAX_PRIORITY},
                                {ENV_UBS_INLINE_DATA_THRESHOLD, false, 256, 4096},
                                {ENV_URMA_WRITE_LARGE_THRESHOLD, false, 0, 1024},
@@ -141,12 +135,6 @@ Result UrmaSetting::LoadEnv()
     }
     if (GS::GetEnvAndValidate(ENV_URMA_CONNECTS_BUF_DEFAULT_KB, int64EnvValue)) {
         UBS_CONNECTS_BUF_DEFAULT_KB = static_cast<uint32_t>(int64EnvValue);
-    }
-    if (GS::GetEnvAndValidate(ENV_URMA_JFS_DEPTH, int64EnvValue)) {
-        UBS_JFS_DEPTH = static_cast<uint32_t>(int64EnvValue);
-    }
-    if (GS::GetEnvAndValidate(ENV_URMA_JFR_DEPTH, int64EnvValue)) {
-        UBS_JFR_DEPTH = static_cast<uint32_t>(int64EnvValue);
     }
     if (GS::GetEnvAndValidate(ENV_URMA_LINK_PRIORITY, int64EnvValue)) {
         UBS_LINK_PRIORITY = static_cast<int8_t>(int64EnvValue);

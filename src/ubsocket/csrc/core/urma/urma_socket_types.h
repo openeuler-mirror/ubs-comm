@@ -23,7 +23,6 @@ constexpr uint32_t URMA_CONTROL_PLANE_MAGIC = 0x55424C49;                /* "UBL
 /* wire offset granularity: the interpretation scale of the 16-bit wire field
  * buffer_offset below — defined as UrmaSetting::URMA_SND_BUFF_ALLOC_UNIT (urma_setting.h) */
 /* URMA_SEND_BUF_DEFAULT_KB / URMA_RECV_BUF_DEFAULT_KB externalized to UrmaSetting::UBS_CONNECTS_BUF_DEFAULT_KB;
- * kDefaultQueueDepth externalized to UrmaSetting::UBS_JFS_DEPTH / UBS_JFR_DEPTH */
 constexpr uint32_t URMA_SEND_BUF_OFFSET_GRANULARITY = 8192;     /* 8K */
 constexpr uint32_t URMA_SEND_LEN_GRANULARITY = 1024;            /* 1K */
 constexpr size_t URMA_SHARED_BUF_DEFAULT_PAGE_SIZE = 16 * 1024; /* 16KB */
