@@ -217,6 +217,7 @@ protected:
         g_largeIoLens.clear();
         g_postedMsgs.clear();
         UrmaSetting::UBS_WRITE_LARGE_THRESHOLD = 64;
+        UrmaSetting::UBS_WRITE_SMALL_THRESHOLD = 16;
         MOCKER_CPP(&UrmaBackend::GetAllocator).stubs().will(returnValue(&g_dummy_alloc));
         MOCKER_CPP(&UrmaIoBufferPool::get_mini_block_head).stubs().will(invoke(MockMiniBlockHead));
         MOCKER_CPP(&UrmaIoBufferPool::get_local_target_seg).stubs().will(invoke(MockGetLocalTargetSeg));
@@ -501,6 +502,42 @@ TEST_F(UrmaTxOpsTest, WriteV_LargeBatch_FlushedWhenIovCountExceedsThreshold)
     EXPECT_EQ(reinterpret_cast<uint64_t>(data[2]), g_postedMsgs[0].addrs[2]);
     ASSERT_EQ(1U, g_postedMsgs[1].addrs.size());
     EXPECT_EQ(reinterpret_cast<uint64_t>(data[3]), g_postedMsgs[1].addrs[0]);
+}
+
+/* 小包合并阈值=2: 每批最多 2 个小 iov, 4 个各 100B 的 iov 拆成两条 WRITE_IN_BAND */
+TEST_F(UrmaTxOpsTest, WriteV_SmallBatch_FlushedWhenIovCountExceedsThreshold)
+{
+    UrmaSetting::UBS_WRITE_SMALL_THRESHOLD = 2;
+    UrmaTxOps tx(TEST_FD);
+    auto sock = MakeTestSocket();
+    UrmaApi::urma_post_jetty_send_wr_ptr = MockPostSendWrRecordMsgs;
+
+    char *data[4];
+    struct iovec iov[4];
+    for (int i = 0; i < 4; i++) {
+        data[i] = AllocIoBlock();
+        memset(data[i], 'A' + i, 100);
+        iov[i].iov_base = data[i];
+        iov[i].iov_len = 100;
+    }
+
+    uint32_t flags = UBS_IO_FLAG_USE_BRPC_BLOCK;
+    auto ret = tx.WriteV(sock, iov, 4, flags);
+    EXPECT_EQ(static_cast<ssize_t>(4 * 100), ret);
+
+    /* [iov0, iov1] 一批, [iov2, iov3] 一批, 每批 200B */
+    ASSERT_EQ(2U, g_postedMsgs.size());
+    EXPECT_EQ(static_cast<uint64_t>(WRITE_IN_BAND), g_postedMsgs[0].opcode);
+    EXPECT_EQ(200U, g_postedMsgs[0].dataCount);
+    EXPECT_EQ(static_cast<uint64_t>(WRITE_IN_BAND), g_postedMsgs[1].opcode);
+    EXPECT_EQ(200U, g_postedMsgs[1].dataCount);
+
+    auto *ctrl1 = reinterpret_cast<UrmaCtrlMessage *>(g_send_buf);
+    EXPECT_EQ(0, memcmp(ctrl1->small_io.data, data[0], 100));
+    EXPECT_EQ(0, memcmp(ctrl1->small_io.data + 100, data[1], 100));
+    auto *ctrl2 = reinterpret_cast<UrmaCtrlMessage *>(g_send_buf + ctrl1->head.message_size);
+    EXPECT_EQ(0, memcmp(ctrl2->small_io.data, data[2], 100));
+    EXPECT_EQ(0, memcmp(ctrl2->small_io.data + 100, data[3], 100));
 }
 
 /* [大, 小, 大] 混合: 类型切换点即时冲刷 — 大包批仅1个iov(未过阈值)也先发,

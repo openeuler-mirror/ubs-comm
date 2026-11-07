@@ -24,6 +24,11 @@ namespace urma {
 #define ENV_URMA_LINK_PRIORITY "UBS_LINK_PRIORITY"
 #define ENV_UBS_INLINE_DATA_THRESHOLD "UBS_INLINE_DATA_THRESHOLD"
 #define ENV_URMA_WRITE_LARGE_THRESHOLD "UBS_WRITE_LARGE_THRESHOLD"
+#define ENV_URMA_WRITE_SMALL_THRESHOLD "UBS_WRITE_SMALL_THRESHOLD"
+#define ENV_URMA_WRITE_SMALL_IO_MIN_SIZE "UBS_WRITE_SMALL_IO_MIN_SIZE"
+#define ENV_URMA_WRITE_SMALL_IO_MAX_SIZE "UBS_WRITE_SMALL_IO_MAX_SIZE"
+#define ENV_UBS_TX_PLAN_MODE "UBS_TX_PLAN_MODE"
+#define ENV_UBS_TX_MERGE_MAX_IOVCNT "UBS_TX_MERGE_MAX_IOVCNT"
 #define ENV_URMA_RX_MAX_IN_FLIGHT "UBS_RX_MAX_IN_FLIGHT"
 
 std::string UrmaSetting::UBS_DEV_NAME = "";
@@ -54,6 +59,11 @@ bool UrmaSetting::UBS_BUF_ASYNC_EXPAND = true;
 uint32_t UrmaSetting::UBS_CONNECTS_BUF_DEFAULT_KB = 128;
 uint32_t UrmaSetting::UBS_INLINE_DATA_THRESHOLD = 2048; /* inline budget in bytes (incl. header); effective dispatch threshold = value - URMA_INLINE_MESSAGE_CTRL_COST (default 2048-48=2000, the historical behavior) */
 uint32_t UrmaSetting::UBS_WRITE_LARGE_THRESHOLD = 64; /* large-iov batching threshold in ThresholdTxPlanBuilder; 0 = flush each large iov individually */
+uint32_t UrmaSetting::UBS_WRITE_SMALL_THRESHOLD = 16; /* small-iov merge cap in ThresholdTxPlanBuilder: an INLINE batch holds at most this many iovs */
+uint32_t UrmaSetting::UBS_WRITE_SMALL_IO_MIN_SIZE = 4096; /* union mode: iovs smaller than this (bytes) are not aggregated */
+uint32_t UrmaSetting::UBS_WRITE_SMALL_IO_MAX_SIZE = 16384; /* union mode: iovs larger than this (bytes) are not aggregated; capped by one mini block payload */
+TxPlanMode UrmaSetting::UBS_TX_PLAN_MODE = TxPlanMode::THRESHOLD; /* send plan builder selection, parsed from UBS_TX_PLAN_MODE ("threshold" | "merge" | "union") */
+uint32_t UrmaSetting::UBS_TX_MERGE_MAX_IOVCNT = 32; /* merge 模式: writev iov 个数下限, 小于则跳过 merge 回退 threshold 原始流程 */
 uint32_t UrmaSetting::UBS_RX_MAX_IN_FLIGHT = 256;     /* rx reorder window bound; must exceed max ctrl msgs per send_buf (cap/alloc_unit) or the overflow path drops events */
 EpollHandleMode UrmaSetting::UBS_EPOLL_MODE = THREAD_PER_CONNECTION;
 
@@ -84,10 +94,15 @@ void UrmaSetting::AddRules()
                                {ENV_URMA_LINK_PRIORITY, false, UBSOCKET_LINK_PRIORITY_NOT_SET, URMA_MAX_PRIORITY},
                                {ENV_UBS_INLINE_DATA_THRESHOLD, false, 256, 4096},
                                {ENV_URMA_WRITE_LARGE_THRESHOLD, false, 0, 1024},
-                               {ENV_URMA_RX_MAX_IN_FLIGHT, false, 1, 65536}};
+                               {ENV_URMA_WRITE_SMALL_THRESHOLD, false, 1, 32},
+                               {ENV_URMA_WRITE_SMALL_IO_MIN_SIZE, false, 0, 16384},
+                               {ENV_URMA_WRITE_SMALL_IO_MAX_SIZE, false, 0, 65536},
+                               {ENV_URMA_RX_MAX_IN_FLIGHT, false, 1, 65536},
+                               {ENV_UBS_TX_MERGE_MAX_IOVCNT, false, 1, 65536}};
 
     /* str enum rules: name, required, enum */
-    StrEnumRule rules_str_enum[] = {{ENV_URMA_BUF_PAGE_TYPE, false, "large|tiny"}};
+    StrEnumRule rules_str_enum[] = {{ENV_URMA_BUF_PAGE_TYPE, false, "large|tiny"},
+                                    {ENV_UBS_TX_PLAN_MODE, false, "threshold|merge|union"}};
 
     /* str not empty rules: name, required */
     StrNotEmptyRule rules_str_not_empty[] = {{ENV_URMA_DEV_NAME, true}};
@@ -142,8 +157,30 @@ Result UrmaSetting::LoadEnv()
     if (GS::GetEnvAndValidate(ENV_UBS_INLINE_DATA_THRESHOLD, int64EnvValue)) {
         UBS_INLINE_DATA_THRESHOLD = static_cast<uint32_t>(int64EnvValue);
     }
+    if (GS::GetEnvAndValidate(ENV_UBS_TX_PLAN_MODE, strEnvValue)) {
+        /* StrEnumRule already restricts values to "threshold|merge|union"; the else branch is defensive */
+        if (strEnvValue == "merge") {
+            UBS_TX_PLAN_MODE = TxPlanMode::MERGE;
+        } else if (strEnvValue == "union") {
+            UBS_TX_PLAN_MODE = TxPlanMode::UNION;
+        } else {
+            UBS_TX_PLAN_MODE = TxPlanMode::THRESHOLD;
+        }
+    }
     if (GS::GetEnvAndValidate(ENV_URMA_WRITE_LARGE_THRESHOLD, int64EnvValue)) {
         UBS_WRITE_LARGE_THRESHOLD = static_cast<uint32_t>(int64EnvValue);
+    }
+    if (GS::GetEnvAndValidate(ENV_URMA_WRITE_SMALL_THRESHOLD, int64EnvValue)) {
+        UBS_WRITE_SMALL_THRESHOLD = static_cast<uint32_t>(int64EnvValue);
+    }
+    if (GS::GetEnvAndValidate(ENV_URMA_WRITE_SMALL_IO_MIN_SIZE, int64EnvValue)) {
+        UBS_WRITE_SMALL_IO_MIN_SIZE = static_cast<uint32_t>(int64EnvValue);
+    }
+    if (GS::GetEnvAndValidate(ENV_URMA_WRITE_SMALL_IO_MAX_SIZE, int64EnvValue)) {
+        UBS_WRITE_SMALL_IO_MAX_SIZE = static_cast<uint32_t>(int64EnvValue);
+    }
+    if (GS::GetEnvAndValidate(ENV_UBS_TX_MERGE_MAX_IOVCNT, int64EnvValue)) {
+        UBS_TX_MERGE_MAX_IOVCNT = static_cast<uint32_t>(int64EnvValue);
     }
     if (GS::GetEnvAndValidate(ENV_URMA_RX_MAX_IN_FLIGHT, int64EnvValue)) {
         UBS_RX_MAX_IN_FLIGHT = static_cast<uint32_t>(int64EnvValue);

@@ -20,6 +20,14 @@
 namespace ock {
 namespace ubs {
 namespace urma {
+
+/* send plan builder selection (UBS_TX_PLAN_MODE env, string form): "threshold" | "merge" | "union" */
+enum class TxPlanMode : uint8_t {
+    THRESHOLD = 0, /* threshold splitting (default) */
+    MERGE,         /* mini-block merge: coalesce iovs at 64KB granularity before planning */
+    UNION,         /* union: aggregate consecutive small iovs into fresh pool blocks, batch large iovs */
+};
+
 class UrmaSetting {
 public:
     static void Init() noexcept;
@@ -52,6 +60,11 @@ public:
     static uint32_t UBS_CONNECTS_BUF_DEFAULT_KB; /* unified send/recv buffer default KB, negotiated via handshake */
     static uint32_t UBS_INLINE_DATA_THRESHOLD; /* inline budget in bytes incl. header: total <= (value - header cost) goes inline (WRITE_IN_BAND), else large path; range 256-4096 */
     static uint32_t UBS_WRITE_LARGE_THRESHOLD; /* large-iov batching threshold: a large batch is flushed once it holds more iovs than this */
+    static uint32_t UBS_WRITE_SMALL_THRESHOLD; /* small-iov merge cap: an INLINE batch is flushed once it holds more iovs than this; range 1-32 */
+    static uint32_t UBS_WRITE_SMALL_IO_MIN_SIZE; /* union mode small-IO aggregation lower bound in bytes: iovs smaller than this are not merged; range 0-16384 */
+    static uint32_t UBS_WRITE_SMALL_IO_MAX_SIZE; /* union mode small-IO aggregation upper bound in bytes (capped by one mini block payload; 0 disables aggregation); range 0-65536 */
+    static TxPlanMode UBS_TX_PLAN_MODE;        /* send plan builder selection parsed from UBS_TX_PLAN_MODE ("threshold" | "merge" | "union"): THRESHOLD = threshold splitting (default), MERGE = mini-block merge, UNION = small-IO aggregation into fresh blocks */
+    static uint32_t UBS_TX_MERGE_MAX_IOVCNT;   /* merge 模式: writev 的 iov 个数超过此值则跳过 merge 回退 threshold 原始流程; range 1-65536, 默认 128 */
     static uint32_t UBS_RX_MAX_IN_FLIGHT;      /* rx reorder window bound: seq at or beyond consumed + this is rejected (keep > max ctrl msgs per send_buf) */
     /* setting for epoll handle mode */
     static EpollHandleMode UBS_EPOLL_MODE;
