@@ -71,23 +71,26 @@ enum OneSideSenderType : uint8_t {
  *   type    [ 0: 3]  4 bits  — OneSideSenderType
  *   seq_no  [ 4:33] 30 bits  — message sequence number
  *   fd      [34:53] 20 bits  — socket file descriptor
- *   reserved[54:63] 10 bits  — reserved
+ *   gen     [54:63] 10 bits  — socket fd generation (低 10 位): fd 复用后新旧 socket 世代不同,
+ *                              CQE 分发时据此识别并丢弃上一连接的晚到 CQE
  */
 union SenderCRContext {
     struct {
-        uint64_t type : 4;      /* operation type (OneSideSenderType) */
-        uint64_t seq_no : 30;   /* message sequence number */
-        uint64_t fd : 20;       /* socket file descriptor */
-        uint64_t reserved : 10; /* reserved */
+        uint64_t type : 4;    /* operation type (OneSideSenderType) */
+        uint64_t seq_no : 30; /* message sequence number */
+        uint64_t fd : 20;     /* socket file descriptor */
+        uint64_t gen : 10;    /* socket fd generation, stamped from UrmaSocket::cqe_generation_ */
     };
     uint64_t value;
 
     SenderCRContext(uint64_t val = 0) noexcept : value{val} {}
-    SenderCRContext(OneSideSenderType t, uint64_t seq, int fd_in) noexcept
+    /* gen 不提供默认值: 漏盖默认 0 会导致该 WR 的 CQE 被世代校验永久丢弃(连接挂死),
+     * 必须显式传参 —— 无世代校验路径(如 CLOSE_NOTIFY 的 pending-close 分发)传 0 即可 */
+    SenderCRContext(OneSideSenderType t, uint64_t seq, int fd_in, uint16_t gen_in) noexcept
         : type(t),
           seq_no{seq},
           fd{static_cast<uint64_t>(fd_in)},
-          reserved{0}
+          gen{static_cast<uint64_t>(gen_in) & 0x3FF}
     {
     }
 };

@@ -36,7 +36,20 @@ namespace ock {
 namespace ubs {
 namespace urma {
 
-UrmaSocket::UrmaSocket(int fd) noexcept : SocketBase(fd, SocketType::SOCK_TYPE_URMA)
+/* fd 世代号表(per-fd epoch): 按 fd 索引, 仅同一 fd 被复用(重新构造 UrmaSocket)时自增,
+ * 低 10 位随 user_ctx 盖章 (SenderCRContext.gen), fd 复用后新旧 socket 世代不同,
+ * CQE 分发时比对即可识别并丢弃上一连接的晚到 CQE。
+ * 误放行需要同一 fd 在晚到 CQE 存活窗口内被复用 1024 次, 实际不可达; 表容量与
+ * ArraySet<Socket>::FD_CAPACITY_HARD_LIMIT 对齐, 支持 fd 范围内索引一一对应,
+ * 不存在不同 fd 互相污染世代的问题(全局计数方案在连接风暴下 1024 次构造即回绕)。
+ * 注意: fd >= kFdEpochTableSize 时 & 掩码会别名到另一 fd 的表项, 当前 ArraySet
+ * 硬上限(65536)保证这类 fd 无法注册, 若未来放宽上限须同步扩表 */
+static constexpr uint32_t kFdEpochTableSize = 65536;
+static std::atomic<uint16_t> g_fd_cqe_epochs[kFdEpochTableSize];
+
+UrmaSocket::UrmaSocket(int fd) noexcept
+    : SocketBase(fd, SocketType::SOCK_TYPE_URMA),
+      cqe_generation_((fd >= 0) ? g_fd_cqe_epochs[static_cast<uint32_t>(fd) & (kFdEpochTableSize - 1)].fetch_add(1, std::memory_order_relaxed) : 0)
 {
     empty_recv_sge_.addr = 0;
     empty_recv_sge_.len = 0;
@@ -45,7 +58,7 @@ UrmaSocket::UrmaSocket(int fd) noexcept : SocketBase(fd, SocketType::SOCK_TYPE_U
 
     empty_recv_wr_.src.sge = &empty_recv_sge_;
     empty_recv_wr_.src.num_sge = 1;
-    empty_recv_wr_.user_ctx = SenderCRContext{CTRL_DATA_RECEiVE, 0, fd}.value;
+    empty_recv_wr_.user_ctx = SenderCRContext{CTRL_DATA_RECEiVE, 0, fd, cqe_generation_}.value;
     empty_recv_wr_.next = nullptr;
     socket_flags = 0;
 
@@ -302,7 +315,7 @@ Result UrmaSocket::PostCtrlOnlyNotification(IOOpcode opcode, OneSideSenderType n
      * 其他→buf_offset_units (CQE 侧据此 Release ctrl 槽, 不释放会在后续
      * linger close 的 drain 检查中空等到超时) */
     const uint64_t ctx_arg = (notify == CLOSE_NOTIFY) ? seq_no : (buf_offset / unit);
-    const auto user_ctx = SenderCRContext{notify, ctx_arg, raw_socket_}.value;
+    const auto user_ctx = SenderCRContext{notify, ctx_arg, raw_socket_, cqe_generation_}.value;
     UBS_VLOG_TRACE("urma_socket_message: socket(%d) send ctrl notification (opcode %u, imm off %u)", raw_socket_,
                    static_cast<unsigned>(opcode), static_cast<unsigned>(buf_offset / unit));
 

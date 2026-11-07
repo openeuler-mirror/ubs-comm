@@ -703,7 +703,15 @@ void UrmaBackend::HandleErrorCqe(urma_cr_t *cr)
     }
 
     auto urma_sock = RefStaticCastToRaw<UrmaSocket>(sock);
-    SenderCRContext cr_context{cr->user_ctx}; /* 错误 CQE 的 sender 上下文（type/fd/seq_no） */
+    SenderCRContext cr_context{cr->user_ctx}; /* 错误 CQE 的 sender 上下文（type/fd/seq_no/gen） */
+    if (UNLIKELY(cr_context.gen != urma_sock->CqeGeneration())) {
+        /* 上一连接的晚到错误 CQE 属预期内 (fd 复用/teardown flush): 不污染新 socket 状态,
+         * TRACE 级避免风暴刷屏 */
+        UBS_VLOG_TRACE("drop stale error cqe for fd(%d) gen mismatch: ctx_gen=%u cur_gen=%u status=%u", sock_fd,
+                       static_cast<unsigned>(cr_context.gen), static_cast<unsigned>(urma_sock->CqeGeneration()),
+                       static_cast<unsigned>(cr->status));
+        return;
+    }
     if (cr_context.type == KEEP_ALIVE_PROBE) {
         // no need switch route for keep_alive probe
         UBS_VLOG_WARN("handle error cr for keepalive probe: status=%u, user_ctx=0x%lx, op_code=%u, flag=0x%hhx", cr->status,
@@ -711,7 +719,10 @@ void UrmaBackend::HandleErrorCqe(urma_cr_t *cr)
         return;
     }
     if (cr->flag.bs.s_r != 0 && cr->opcode == URMA_CR_OPC_WRITE_WITH_IMM) {
-        urma_sock->PostEmptyRecvWorkerRecords();
+        /* 无 jetty (fd 复用尚未建链 / 资源已并发销毁) 时跳过 recv WR 回填, 后续错误状态处理照常 */
+        if (LIKELY(urma_sock->JettyReady())) {
+            urma_sock->PostEmptyRecvWorkerRecords();
+        }
     }
     switch (cr->status) {
         case URMA_CR_SUCCESS:
@@ -733,7 +744,16 @@ void UrmaBackend::HandleErrorCqe(urma_cr_t *cr)
                                cr->user_ctx, cr->opcode, cr->flag.value, sock_fd, static_cast<int>(cr_context.type));
                 break;
             }
-            urma_sock->GetContext()->RecordPortError(cr->status);
+            /* 局部持有 Ref 快照: 判空与 RecordPortError 针对同一对象, Ref 拷贝自带保活 */
+            auto ctx = urma_sock->GetContext();
+            if (ctx == nullptr) {
+                /* 资源已并发销毁 (DestroyUrmaResources 置空 context_ 但对象仍在 ArraySet):
+                 * 只留日志不做状态推进, 避免 RecordPortError 空指针 */
+                UBS_VLOG_TRACE("handle error cr for fd(%d) without context, skip port error: status=%u", sock_fd,
+                               cr->status);
+                break;
+            }
+            ctx->RecordPortError(cr->status);
             if (urma_sock->create_type_ == SOCK_CREATE_TYPE_CONNECT) {
                 UrmaBackend::Instance().RecordBrokenConn(urma_sock->GetPeerAddrId(), urma_sock->GetConnId());
             }
@@ -799,7 +819,16 @@ Result UrmaBackend::HandleCqe(uint32_t flags, int cr_count, urma_cr_t *cr)
                         LogInvalidFd(static_cast<int>(cr_context.fd), sock.Get(), "ctrl_send");
                         continue;
                     }
-                    RefStaticCastToRaw<UrmaSocket>(sock)->OnPostCtrlOnlyNotificationFinished(cr_context.seq_no);
+                    auto urma_sock = RefStaticCastToRaw<UrmaSocket>(sock);
+                    if (UNLIKELY(cr_context.gen != urma_sock->CqeGeneration())) {
+                        /* fd 复用后世代不同: 旧连接的 ctrl 完成 CQE 不得在新 socket 上
+                         * 按其 seq_no 释放 ctrl 槽, 否则会污染新连接的 send_buf_ 记账 */
+                        UBS_VLOG_TRACE("drop ctrl-send-done cqe for fd(%d) gen mismatch: ctx_gen=%u cur_gen=%u seq_no=%u",
+                                       static_cast<int>(cr_context.fd), static_cast<unsigned>(cr_context.gen),
+                                       static_cast<unsigned>(urma_sock->CqeGeneration()), cr_context.seq_no);
+                        continue;
+                    }
+                    urma_sock->OnPostCtrlOnlyNotificationFinished(cr_context.seq_no);
                     continue;
                 }
                 if (cr_context.type != READ_DATA_REQUEST) {
@@ -814,6 +843,18 @@ Result UrmaBackend::HandleCqe(uint32_t flags, int cr_count, urma_cr_t *cr)
                     continue;
                 }
                 auto urma_sock = RefStaticCastToRaw<UrmaSocket>(sock);
+                if (UNLIKELY(!urma_sock->JettyReady())) {
+                    /* fd 复用后新 socket 尚在协商 / 资源已并发销毁: 丢弃上一连接的晚到 READ 完成 CQE */
+                    UBS_VLOG_TRACE("drop stale read-done cqe for fd(%d) without jetty: seq_no=%u", sock_fd, seq_no);
+                    continue;
+                }
+                if (UNLIKELY(cr_context.gen != urma_sock->CqeGeneration())) {
+                    /* fd 复用后世代不同: 丢弃上一连接的晚到 READ 完成 CQE */
+                    UBS_VLOG_TRACE("drop read-done cqe for fd(%d) gen mismatch: ctx_gen=%u cur_gen=%u seq_no=%u", sock_fd,
+                                   static_cast<unsigned>(cr_context.gen), static_cast<unsigned>(urma_sock->CqeGeneration()),
+                                   seq_no);
+                    continue;
+                }
                 urma_sock->DataReadFinished(seq_no);
                 continue;
             }
@@ -835,6 +876,18 @@ Result UrmaBackend::HandleCqe(uint32_t flags, int cr_count, urma_cr_t *cr)
             }
 
             auto urma_sock = RefStaticCastToRaw<UrmaSocket>(sock);
+            if (UNLIKELY(!urma_sock->JettyReady())) {
+                /* fd 复用后新 socket 尚在协商 / 资源已并发销毁: 丢弃晚到 WRITE_WITH_IMM CQE,
+                 * 避免空 jetty 回填 recv WR (coredump: PostEmptyRecvWorkerRecords) 与误注入可读事件 */
+                UBS_VLOG_TRACE("drop stale recv-imm cqe for fd(%d) without jetty", fd);
+                continue;
+            }
+            if (UNLIKELY(cr_context.gen != urma_sock->CqeGeneration())) {
+                /* fd 复用后世代不同: 丢弃上一连接的晚到 WRITE_WITH_IMM CQE */
+                UBS_VLOG_TRACE("drop recv-imm cqe for fd(%d) gen mismatch: ctx_gen=%u cur_gen=%u", fd,
+                               static_cast<unsigned>(cr_context.gen), static_cast<unsigned>(urma_sock->CqeGeneration()));
+                continue;
+            }
             urma_sock->PostEmptyRecvWorkerRecords();
             urma_sock->HandleRecvCqe(cr[i].imm_data);
             if (alive_manager_->KeepAliveEnable()) {

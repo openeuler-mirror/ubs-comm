@@ -98,6 +98,31 @@ public:
         return jetty_;
     }
 
+    /* CQE 分发入口判活: 仅拦截 jetty_ 为空的场景 (fd 复用后尚未建链的新 socket,
+     * 以及 DestroyUrmaResources 已执行完置空的 socket), 其上的晚到 CQE 不可分发处理。
+     * 注意: 本校验是普通非原子读, 与 DestroyUrmaResources (ctrl_mutex_ 下 Destroy 后置空)
+     * 之间无同步语义 —— 判活通过到后续使用之间仍存在并发销毁的 TOCTOU 窗口;
+     * 本校验只消除空指针面, 不覆盖并发销毁竞态 (UAF 由 Ref 对象存活语义兜底) */
+    bool JettyReady() const
+    {
+        return jetty_ != nullptr;
+    }
+
+    /* fd 世代号(per-fd epoch): 进程级按 fd 索引的世代表, 仅同一 fd 被复用(重新构造
+     * UrmaSocket)时自增, 构造时盖章到本 socket 发出的所有 user_ctx; fd 复用后新旧
+     * socket 世代不同, CQE 分发时比对即可识别并丢弃上一连接的晚到 CQE。
+     * 位宽不变量: 返回值必须与 SenderCRContext.gen 同宽(低 10 位) —— 成员存的是
+     * fd epoch 全量值(uint32_t), 盖章侧被 SenderCRContext 构造掩到 10 位, 比对侧
+     * 必须同样掩码, 否则同一 fd 复用 1024 次后 epoch >= 1024 时盖章值回绕而比对值
+     * 不回绕, 恒不相等, 该 fd 上所有 CQE 被误判陈旧丢弃, 连接静默挂死。
+     * 注意: 若未来支持同一对象 DestroyUrmaResources 后再 CreateUrmaResources 复用,
+     * 须在销毁点提升 gen 并重新给 empty_recv_wr_ 等在途 WR 盖章, 否则旧 jetty 的晚到
+     * CQE 会因 gen 相同被放行 */
+    uint16_t CqeGeneration() const
+    {
+        return static_cast<uint16_t>(cqe_generation_ & 0x3FF);
+    }
+
     bool IsBindRemote() override;
 
     uint32_t GetPeerVersion() const
@@ -352,6 +377,9 @@ private:
     IdentifyNode peer_node_{};
     uint32_t remote_uasid_{0};
     uint32_t peer_version_{0};
+    /* fd 世代号 (CqeGeneration), 构造时从 per-fd 世代表取值; 置于 uint32 组避免
+     * 夹在指针与 8 字节成员间产生对齐填充 */
+    uint32_t cqe_generation_{0};
     uint64_t conn_id_{0}; /* acceptor-assigned connection id, 0 means not negotiated yet */
     std::atomic<uint32_t> reach_epoll_events_{0};
     std::atomic<bool> socket_readable_ready_{false};                  // socket初始状态为不可读

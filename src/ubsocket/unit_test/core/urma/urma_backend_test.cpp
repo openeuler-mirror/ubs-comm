@@ -11,6 +11,9 @@
 #include <gtest/gtest.h>
 #include <mockcpp/mockcpp.hpp>
 
+#include <cstdlib>
+#include <cstring>
+
 #include "under_api/dl_api.h"
 #include "urma_backend.h"
 #include "urma_context_pool.h"
@@ -220,18 +223,18 @@ TEST_F(UrmaBackendTest, HandleCqeIgnoresUnsupportedOrMissingSockets)
     crs[0].flag.bs.s_r = 0;
     crs[1].status = URMA_CR_SUCCESS;
     crs[1].flag.bs.s_r = 0;
-    crs[1].user_ctx = SenderCRContext{READ_DATA_REQUEST, 1, 777}.value;
+    crs[1].user_ctx = SenderCRContext{READ_DATA_REQUEST, 1, 777, 0}.value; /* fd 未注册, gen 任意 */
     crs[2].status = URMA_CR_SUCCESS;
     crs[2].opcode = URMA_CR_OPC_WRITE_WITH_IMM;
     crs[3].status = URMA_CR_SUCCESS;
     crs[3].opcode = URMA_CR_OPC_WRITE_WITH_IMM;
-    crs[3].user_ctx = SenderCRContext{CTRL_DATA_RECEiVE, 0, 778}.value;
+    crs[3].user_ctx = SenderCRContext{CTRL_DATA_RECEiVE, 0, 778, 0}.value; /* fd 未注册, gen 任意 */
     EXPECT_EQ(UBS_OK, backend_->HandleCqe(0, 4, crs));
 
     urma_cr_t error{};
     error.status = URMA_CR_LOC_OPERATION_ERR;
     backend_->HandleErrorCqe(&error);
-    error.user_ctx = SenderCRContext{READ_DATA_REQUEST, 1, 779}.value;
+    error.user_ctx = SenderCRContext{READ_DATA_REQUEST, 1, 779, 0}.value; /* fd 未注册, gen 任意 */
     backend_->HandleErrorCqe(&error);
 }
 
@@ -240,6 +243,11 @@ TEST_F(UrmaBackendTest, HandleCqeDispatchesValidSocketAndErrorPaths)
     constexpr int fd = 777;
     auto urmaSocket = MakeRef<UrmaSocket>(fd);
     urmaSocket->event_fd_ = -1;
+    /* 挂空 jetty 通过 CQE 入口 JettyReady() 资源就绪校验: post 由 MOCKER 承接, 不触达真实硬件 */
+    auto *dummyJetty = static_cast<UrmaJetty *>(malloc(sizeof(UrmaJetty)));
+    memset(dummyJetty, 0, sizeof(UrmaJetty));
+    dummyJetty->ref_count_ = 1;
+    urmaSocket->jetty_ = dummyJetty;
     SocketPtr socket = RefConvert<UrmaSocket, Socket>(urmaSocket);
     ArraySet<Socket>::GetInstance().OverrideItem(fd, socket.Get());
 
@@ -249,20 +257,20 @@ TEST_F(UrmaBackendTest, HandleCqeDispatchesValidSocketAndErrorPaths)
     urma_cr_t crs[3]{};
     crs[0].status = URMA_CR_SUCCESS;
     crs[0].flag.bs.s_r = 0;
-    crs[0].user_ctx = SenderCRContext{SHUTDOWN_NOTIFY, 2, fd}.value;
+    crs[0].user_ctx = SenderCRContext{SHUTDOWN_NOTIFY, 2, fd, urmaSocket->CqeGeneration()}.value;
     crs[1].status = URMA_CR_SUCCESS;
     crs[1].flag.bs.s_r = 0;
-    crs[1].user_ctx = SenderCRContext{READ_DATA_REQUEST, 3, fd}.value;
+    crs[1].user_ctx = SenderCRContext{READ_DATA_REQUEST, 1, fd, urmaSocket->CqeGeneration()}.value;
     crs[2].status = URMA_CR_SUCCESS;
     crs[2].flag.bs.s_r = 1;
     crs[2].opcode = URMA_CR_OPC_WRITE_WITH_IMM;
-    crs[2].user_ctx = SenderCRContext{CTRL_DATA_RECEiVE, 4, fd}.value;
+    crs[2].user_ctx = SenderCRContext{CTRL_DATA_RECEiVE, 2, fd, urmaSocket->CqeGeneration()}.value;
     WriteImmData imm{CLOSE, 0};
     crs[2].imm_data = imm.data;
     EXPECT_EQ(UBS_OK, backend_->HandleCqe(0, 3, crs));
 
     urma_cr_t error{};
-    error.user_ctx = SenderCRContext{CTRL_DATA_REQUEST, 5, fd}.value;
+    error.user_ctx = SenderCRContext{CTRL_DATA_REQUEST, 5, fd, urmaSocket->CqeGeneration()}.value;
     error.status = URMA_CR_LOC_LEN_ERR;
     backend_->HandleErrorCqe(&error);
     EXPECT_FALSE(urmaSocket->IsPeerReset());
@@ -270,6 +278,92 @@ TEST_F(UrmaBackendTest, HandleCqeDispatchesValidSocketAndErrorPaths)
     error.status = URMA_CR_LOC_OPERATION_ERR;
     backend_->HandleErrorCqe(&error);
     EXPECT_TRUE(urmaSocket->IsClosed());
+    urmaSocket->jetty_ = nullptr;
+    free(dummyJetty);
+}
+
+/* 世代号校验负向用例: gen 不匹配(CqeGeneration()+1)的晚到 CQE 必须在三处分发点
+ * (read-done / recv-imm / ctrl-send-done)被丢弃, 防止后续重构误删校验或调换顺序 */
+TEST_F(UrmaBackendTest, HandleCqeDropsStaleGenerationCqes)
+{
+    constexpr int fd = 778;
+    auto urmaSocket = MakeRef<UrmaSocket>(fd);
+    urmaSocket->event_fd_ = -1;
+    /* 挂空 jetty: recv-imm/read-done 分支先过 JettyReady 再做世代比对 */
+    auto *dummyJetty = static_cast<UrmaJetty *>(malloc(sizeof(UrmaJetty)));
+    memset(dummyJetty, 0, sizeof(UrmaJetty));
+    dummyJetty->ref_count_ = 1;
+    urmaSocket->jetty_ = dummyJetty;
+    SocketPtr socket = RefConvert<UrmaSocket, Socket>(urmaSocket);
+    ArraySet<Socket>::GetInstance().OverrideItem(fd, socket.Get());
+
+    const uint16_t staleGen = static_cast<uint16_t>((urmaSocket->CqeGeneration() + 1) & 0x3FF);
+
+    /* 三个 never 期望: 任一分支漏做世代校验, TearDown 的 verify 即失败 */
+    MOCKER_CPP(&UrmaSocket::DataReadFinished).expects(never());
+    MOCKER_CPP(&UrmaSocket::PostEmptyRecvWorkerRecords).expects(never());
+    MOCKER_CPP(&UrmaSocket::OnPostCtrlOnlyNotificationFinished).expects(never());
+
+    urma_cr_t crs[3]{};
+    /* read-done 分支: gen 不匹配丢弃 */
+    crs[0].status = URMA_CR_SUCCESS;
+    crs[0].flag.bs.s_r = 0;
+    crs[0].user_ctx = SenderCRContext{READ_DATA_REQUEST, 1, fd, staleGen}.value;
+    /* recv-imm 分支: gen 不匹配丢弃 (先通过 JettyReady 才轮到世代比对) */
+    crs[1].status = URMA_CR_SUCCESS;
+    crs[1].flag.bs.s_r = 1;
+    crs[1].opcode = URMA_CR_OPC_WRITE_WITH_IMM;
+    crs[1].user_ctx = SenderCRContext{CTRL_DATA_RECEiVE, 0, fd, staleGen}.value;
+    WriteImmData imm{CLOSE, 0};
+    crs[1].imm_data = imm.data;
+    /* ctrl-send-done 分支(SHUTDOWN): gen 不匹配丢弃, 不按 seq_no 释放 ctrl 槽 */
+    crs[2].status = URMA_CR_SUCCESS;
+    crs[2].flag.bs.s_r = 0;
+    crs[2].user_ctx = SenderCRContext{SHUTDOWN_NOTIFY, 2, fd, staleGen}.value;
+    EXPECT_EQ(UBS_OK, backend_->HandleCqe(0, 3, crs));
+
+    /* 错误 CQE 分支: gen 不匹配丢弃, 不推进 socket 状态 */
+    urma_cr_t staleErr{};
+    staleErr.status = URMA_CR_LOC_LEN_ERR;
+    staleErr.user_ctx = SenderCRContext{CTRL_DATA_REQUEST, 5, fd, staleGen}.value;
+    backend_->HandleErrorCqe(&staleErr);
+    EXPECT_FALSE(urmaSocket->IsPeerReset());
+    EXPECT_FALSE(urmaSocket->IsClosed());
+
+    urmaSocket->jetty_ = nullptr;
+    free(dummyJetty);
+}
+
+/* per-fd epoch 位宽回归用例: 同一 fd 连续复用 1024 次跨过 gen 位宽后,
+ * CqeGeneration() 必须仍落在 [0,1024) 且与 SenderCRContext 盖章值一致 ——
+ * 否则盖章值回绕而比对值不回绕, 该 fd 上所有 CQE 被误判陈旧, 连接静默挂死 */
+TEST_F(UrmaBackendTest, CqeGenerationStaysWithinTenBitsAcrossFdReuse)
+{
+    constexpr int fd = 779;
+    Ref<UrmaSocket> sock;
+    for (int i = 0; i < 1024; ++i) {
+        sock = MakeRef<UrmaSocket>(fd);
+        ASSERT_LT(sock->CqeGeneration(), 1024) << "reuse round " << i;
+    }
+    /* 跨过 1024 后: 盖章(构造内掩码)与比对(getter)两侧位宽一致 */
+    auto stamped = SenderCRContext{CTRL_DATA_RECEiVE, 0, fd, sock->CqeGeneration()};
+    EXPECT_EQ(stamped.gen, sock->CqeGeneration());
+    /* 分发比对通过: 用当前世代构造的 CQE 可正常分发(read-done 分支) */
+    SocketPtr socket = RefConvert<UrmaSocket, Socket>(sock);
+    ArraySet<Socket>::GetInstance().OverrideItem(fd, socket.Get());
+    sock->event_fd_ = -1;
+    auto *dummyJetty = static_cast<UrmaJetty *>(malloc(sizeof(UrmaJetty)));
+    memset(dummyJetty, 0, sizeof(UrmaJetty));
+    dummyJetty->ref_count_ = 1;
+    sock->jetty_ = dummyJetty;
+    MOCKER_CPP(&UrmaSocket::DataReadFinished).expects(once());
+    urma_cr_t cr{};
+    cr.status = URMA_CR_SUCCESS;
+    cr.flag.bs.s_r = 0;
+    cr.user_ctx = SenderCRContext{READ_DATA_REQUEST, 1, fd, sock->CqeGeneration()}.value;
+    EXPECT_EQ(UBS_OK, backend_->HandleCqe(0, 1, &cr));
+    sock->jetty_ = nullptr;
+    free(dummyJetty);
 }
 
 TEST_F(UrmaBackendTest, FactoryCreatesAllOperationObjects)
