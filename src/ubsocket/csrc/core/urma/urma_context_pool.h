@@ -412,7 +412,7 @@ inline UrmaContextPtr UrmaContextPool::SelectContext(UrmaPortSelectionPolicy pol
     if (optionalContexts.size() == 1) {
         pos = 0;
     } else if (policy == PSP_ROUND_ROBIN) {
-        pos = select_point_++;
+        pos = static_cast<uint32_t>(select_point_++ % optionalContexts.size());
     } else if (policy == PSP_RANDOM) {
         pos = Func::SecureRandUInt32() % optionalContexts.size();
     } else {
