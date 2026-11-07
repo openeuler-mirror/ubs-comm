@@ -648,7 +648,7 @@ Result UrmaRxOps::IssueReadRequest(const SocketPtr &sock, uint64_t seq_no, uint6
     }
     slot.data_block = head_block;
 
-    const auto user_ctx = SenderCRContext{READ_DATA_REQUEST, seq_no, urma_sock->Fd()}.value;
+    const auto user_ctx = SenderCRContext{READ_DATA_REQUEST, seq_no, urma_sock->Fd(), urma_sock->CqeGeneration()}.value;
     auto allocator = UrmaBackend::Instance().GetAllocator();
     BuildReadWrCtx build_ctx{allocator, urma_sock, user_ctx};
     BuildReadWrs(data_count, offset, head_block, build_ctx);

@@ -323,7 +323,7 @@ ssize_t UrmaTxOps::WriteInline(const SocketPtr &sock, const iovec *iov, int iovc
     WriteImmData imm_data{WRITE_IN_BAND, buf_offset / unit};
     urma_rw_wr_t rw = {.src = ctx.src_sg, .dst = ctx.dst_sg, .target_hint = 0, .notify_data = imm_data.data};
 
-    auto user_ctx = SenderCRContext{CTRL_DATA_REQUEST, seq_no, fd_}.value;
+    auto user_ctx = SenderCRContext{CTRL_DATA_REQUEST, seq_no, fd_, urma_sock->CqeGeneration()}.value;
     auto req = (UrmaCtrlMessage *)(ctx.src_sges[0].addr);
     req->head.trace_time = ubsocket_get_timeNs();
     auto urma_ret = urma_sock->jetty_->PostWriteImm(rw, user_ctx, seq_no % (urma_sock->CalcRxTxQueueDepth() / 4) == 0 ? 1 : 0);
@@ -454,7 +454,7 @@ ssize_t UrmaTxOps::WriteZeroCopy(const SocketPtr &sock, const iovec *iov, int io
     WriteImmData imm_data{PRE_WRITE, buf_offset / unit};
     urma_rw_wr_t rw = {.src = ctx.src_sg, .dst = ctx.dst_sg, .target_hint = 0, .notify_data = imm_data.data};
 
-    auto user_ctx = SenderCRContext{CTRL_DATA_REQUEST, seq_no, fd_}.value;
+    auto user_ctx = SenderCRContext{CTRL_DATA_REQUEST, seq_no, fd_, urma_sock->CqeGeneration()}.value;
     head->trace_time = ubsocket_get_timeNs();
     for (uint32_t i = 0; i < valid_count; i++) {
         block_refs[i].block->IncRef();

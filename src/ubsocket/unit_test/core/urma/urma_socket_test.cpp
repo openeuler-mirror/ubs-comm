@@ -488,6 +488,23 @@ static urma_cr_t MakeErrorCr(urma_cr_status_t status, uint64_t user_ctx, uint8_t
     return cr;
 }
 
+/* 给测试 socket 挂空 jetty: 通过 CQE 入口 JettyReady() 资源就绪校验,
+ * recv WR 回填动作由 SetUp 的 MockUrmaPostRecvWrSuccess 承接, 不触达真实硬件.
+ * 定义见本文件后方 CLOSE opcode 用例块, 复用文件级 dummy_jetty_ */
+static void AttachDummyJetty(const UrmaSocketPtr &sock);
+
+static void DetachDummyJetty(const UrmaSocketPtr &sock)
+{
+    auto *dummy = sock->jetty_.Get();
+    sock->jetty_ = nullptr;
+    free(dummy);
+    /* 释放的正是文件级 dummy_jetty_: 必须同步置空, 否则 --gtest_shuffle 或
+     * 新增用例跳过 AttachDummyJetty 重新 malloc 时, DestroyCloseEnv 会 double free */
+    if (dummy == dummy_jetty_) {
+        dummy_jetty_ = nullptr;
+    }
+}
+
 /* 捕获 ERROR 级日志通道, 断言"硬件假 CQE"不污染该通道, 而真实错误仍会落盘 */
 static int g_errLogCount = 0;
 static std::string g_lastErrLog;
@@ -529,12 +546,14 @@ TEST_F(UrmaSocketTest, HandleCqe_ConnectionError_ReceiverSide_LogsWithoutClosing
     urma_sock->State(SOCK_STAT_ESTABLISHED);
     auto sock = RefConvert<UrmaSocket, Socket>(urma_sock);
     ArraySet<Socket>::GetInstance().OverrideItem(TEST_FD, sock.Get());
+    AttachDummyJetty(urma_sock);
 
     g_eventfd_write_count = 0;
     MOCKER(::eventfd_write).stubs().will(invoke(MockEventfdWriteCounting));
     ScopedErrLogCapture capture;
 
-    auto cr = MakeErrorCr(URMA_CR_REM_ACCESS_ABORT_ERR, SenderCRContext{CTRL_DATA_RECEiVE, 0, TEST_FD}.value, 1);
+    auto cr = MakeErrorCr(URMA_CR_REM_ACCESS_ABORT_ERR,
+                          SenderCRContext{CTRL_DATA_RECEiVE, 0, TEST_FD, urma_sock->CqeGeneration()}.value, 1);
     UrmaBackend::Instance().HandleCqe(0, 1, &cr);
 
     EXPECT_GE(g_errLogCount, 1);
@@ -546,6 +565,7 @@ TEST_F(UrmaSocketTest, HandleCqe_ConnectionError_ReceiverSide_LogsWithoutClosing
     EXPECT_EQ(0, g_eventfd_write_count);
     EXPECT_EQ(0u, urma_sock->block_flags_ & BLOCKING_FLAG_PEER_CLOSED);
 
+    DetachDummyJetty(urma_sock);
     GlobalMockObject::verify();
 }
 
@@ -561,7 +581,7 @@ TEST_F(UrmaSocketTest, HandleCqe_ConnectionError_SenderSide_LogsWithoutClosing)
     MOCKER(::eventfd_write).stubs().will(invoke(MockEventfdWriteCounting));
     ScopedErrLogCapture capture;
 
-    SenderCRContext ctx{READ_DATA_REQUEST, 7, TEST_FD};
+    SenderCRContext ctx{READ_DATA_REQUEST, 7, TEST_FD, urma_sock->CqeGeneration()};
     auto cr = MakeErrorCr(URMA_CR_WR_FLUSH_ERR, ctx.value, 0);
     UrmaBackend::Instance().HandleCqe(0, 1, &cr);
 
@@ -583,17 +603,20 @@ TEST_F(UrmaSocketTest, HandleCqe_RetriableError_DoesNotNotifyClosed)
     auto urma_sock = MakeRef<UrmaSocket>(TEST_FD);
     auto sock = RefConvert<UrmaSocket, Socket>(urma_sock);
     ArraySet<Socket>::GetInstance().OverrideItem(TEST_FD, sock.Get());
+    AttachDummyJetty(urma_sock);
 
     g_eventfd_write_count = 0;
     MOCKER(::eventfd_write).stubs().will(invoke(MockEventfdWriteCounting));
 
-    auto cr = MakeErrorCr(URMA_CR_RNR_RETRY_CNT_EXC_ERR, SenderCRContext{CTRL_DATA_RECEiVE, 0, TEST_FD}.value, 1);
+    auto cr = MakeErrorCr(URMA_CR_RNR_RETRY_CNT_EXC_ERR,
+                          SenderCRContext{CTRL_DATA_RECEiVE, 0, TEST_FD, urma_sock->CqeGeneration()}.value, 1);
     UrmaBackend::Instance().HandleCqe(0, 1, &cr);
 
     EXPECT_FALSE(urma_sock->IsClosed());
     EXPECT_EQ(0u, urma_sock->GetReachEpollEvents());
     EXPECT_EQ(0, g_eventfd_write_count);
 
+    DetachDummyJetty(urma_sock);
     GlobalMockObject::verify();
 }
 
@@ -608,7 +631,7 @@ TEST_F(UrmaSocketTest, HandleCqe_ConnectionError_UnknownFd_NoCrashNoNotify)
     g_eventfd_write_count = 0;
     MOCKER(::eventfd_write).stubs().will(invoke(MockEventfdWriteCounting));
 
-    auto cr = MakeErrorCr(URMA_CR_ACK_TIMEOUT_ERR, SenderCRContext{CTRL_DATA_RECEiVE, 0, UNKNOWN_FD}.value, 1);
+    auto cr = MakeErrorCr(URMA_CR_ACK_TIMEOUT_ERR, SenderCRContext{CTRL_DATA_RECEiVE, 0, UNKNOWN_FD, 0}.value, 1);
     UrmaBackend::Instance().HandleCqe(0, 1, &cr);
 
     EXPECT_FALSE(urma_sock->IsClosed());
@@ -624,14 +647,17 @@ TEST_F(UrmaSocketTest, HandleCqe_MixedErrors_LogWithoutClosing)
     urma_sock->State(SOCK_STAT_ESTABLISHED);
     auto sock = RefConvert<UrmaSocket, Socket>(urma_sock);
     ArraySet<Socket>::GetInstance().OverrideItem(TEST_FD, sock.Get());
+    AttachDummyJetty(urma_sock);
 
     g_eventfd_write_count = 0;
     MOCKER(::eventfd_write).stubs().will(invoke(MockEventfdWriteCounting));
     ScopedErrLogCapture capture;
 
     urma_cr_t crs[2];
-    crs[0] = MakeErrorCr(URMA_CR_REM_ACCESS_ABORT_ERR, SenderCRContext{CTRL_DATA_RECEiVE, 0, TEST_FD}.value, 1);
-    crs[1] = MakeErrorCr(URMA_CR_RNR_RETRY_CNT_EXC_ERR, SenderCRContext{CTRL_DATA_RECEiVE, 0, TEST_FD}.value, 1);
+    crs[0] = MakeErrorCr(URMA_CR_REM_ACCESS_ABORT_ERR,
+                         SenderCRContext{CTRL_DATA_RECEiVE, 0, TEST_FD, urma_sock->CqeGeneration()}.value, 1);
+    crs[1] = MakeErrorCr(URMA_CR_RNR_RETRY_CNT_EXC_ERR,
+                         SenderCRContext{CTRL_DATA_RECEiVE, 0, TEST_FD, urma_sock->CqeGeneration()}.value, 1);
     UrmaBackend::Instance().HandleCqe(0, 2, crs);
 
     EXPECT_GE(g_errLogCount, 1);
@@ -642,6 +668,7 @@ TEST_F(UrmaSocketTest, HandleCqe_MixedErrors_LogWithoutClosing)
     EXPECT_EQ(0, g_eventfd_write_count);
     EXPECT_EQ(0u, urma_sock->block_flags_ & BLOCKING_FLAG_PEER_CLOSED);
 
+    DetachDummyJetty(urma_sock);
     GlobalMockObject::verify();
 }
 
@@ -650,7 +677,7 @@ TEST_F(UrmaSocketTest, HandleErrorCqe_RealError_InvalidFdNotLoggedAsError)
 {
     static const int UNKNOWN_FD = 9001;
     ScopedErrLogCapture capture;
-    auto cr = MakeErrorCr(URMA_CR_ACK_TIMEOUT_ERR, SenderCRContext{CTRL_DATA_RECEiVE, 0, UNKNOWN_FD}.value, 1);
+    auto cr = MakeErrorCr(URMA_CR_ACK_TIMEOUT_ERR, SenderCRContext{CTRL_DATA_RECEiVE, 0, UNKNOWN_FD, 0}.value, 1);
     UrmaBackend::Instance().HandleCqe(0, 1, &cr);
     EXPECT_EQ(0, g_errLogCount) << "fd invalid path must stay on TRACE level";
 }
@@ -668,7 +695,7 @@ TEST_F(UrmaSocketTest, HandleErrorCqe_FakeSuspendFlushDoneCqe_TraceOnlyAndRecycl
     const urma_cr_status_t fake_statuses[] = {URMA_CR_WR_SUSPEND_DONE, URMA_CR_WR_FLUSH_ERR_DONE};
     for (auto status : fake_statuses) {
         /* 复刻实测形态: flag=0x2(仅 jetty 位), user_ctx={CTRL_DATA_RECEiVE,0,fd} */
-        auto cr = MakeErrorCr(status, SenderCRContext{CTRL_DATA_RECEiVE, 0, HELD_FD}.value, 0);
+        auto cr = MakeErrorCr(status, SenderCRContext{CTRL_DATA_RECEiVE, 0, HELD_FD, 0}.value, 0);
         cr.flag.bs.jetty = 1;
         UrmaBackend::Instance().HandleCqe(0, 1, &cr);
     }
@@ -701,24 +728,25 @@ static urma_status_t MockPostSendWrFail(urma_jetty_t *, urma_jfs_wr_t *, urma_jf
 }
 
 /* 构造 CLOSE 发送完成 CQE (pending-close hold 释放载体) */
+/* CLOSE_NOTIFY 走 pending-close 注册表按 fd 键分发, 不做世代校验, gen 传 0 即可 */
 static urma_cr_t MakeCloseSendCqe(uint64_t seq_no, int fd)
 {
     urma_cr_t cr = {};
     cr.status = URMA_CR_SUCCESS;
     cr.flag.bs.s_r = 0; /* sender side */
     cr.opcode = URMA_CR_OPC_WRITE_WITH_IMM;
-    cr.user_ctx = SenderCRContext{CLOSE_NOTIFY, seq_no, fd}.value;
+    cr.user_ctx = SenderCRContext{CLOSE_NOTIFY, seq_no, fd, 0}.value;
     return cr;
 }
 
 /* 构造 SHUTDOWN 发送完成 CQE: seq_no 字段携带 1KB 单元的 buffer offset (ctrl 占用释放载体) */
-static urma_cr_t MakeShutdownSendCqe(uint64_t buf_offset_units, int fd)
+static urma_cr_t MakeShutdownSendCqe(uint64_t buf_offset_units, int fd, uint16_t gen)
 {
     urma_cr_t cr = {};
     cr.status = URMA_CR_SUCCESS;
     cr.flag.bs.s_r = 0; /* sender side */
     cr.opcode = URMA_CR_OPC_WRITE_WITH_IMM;
-    cr.user_ctx = SenderCRContext{SHUTDOWN_NOTIFY, buf_offset_units, fd}.value;
+    cr.user_ctx = SenderCRContext{SHUTDOWN_NOTIFY, buf_offset_units, fd, gen}.value;
     return cr;
 }
 
@@ -872,12 +900,14 @@ TEST_F(UrmaSocketTest, HandleCqe_PeerCloseSemantics)
         auto urma_sock = MakeRef<UrmaSocket>(TEST_FD);
         auto sock = RefConvert<UrmaSocket, Socket>(urma_sock);
         ArraySet<Socket>::GetInstance().OverrideItem(TEST_FD, sock.Get());
+        AttachDummyJetty(urma_sock);
 
         g_eventfd_write_count = 0;
         MOCKER(::eventfd_write).stubs().will(invoke(MockEventfdWriteCounting));
         ScopedErrLogCapture capture;
 
-        auto cr = MakeErrorCr(URMA_CR_REM_ACCESS_ABORT_ERR, SenderCRContext{CTRL_DATA_RECEiVE, 0, TEST_FD}.value, 1);
+        auto cr = MakeErrorCr(URMA_CR_REM_ACCESS_ABORT_ERR,
+                              SenderCRContext{CTRL_DATA_RECEiVE, 0, TEST_FD, urma_sock->CqeGeneration()}.value, 1);
         UrmaBackend::Instance().HandleCqe(0, 1, &cr);
 
         EXPECT_GE(g_errLogCount, 1);
@@ -888,6 +918,7 @@ TEST_F(UrmaSocketTest, HandleCqe_PeerCloseSemantics)
         EXPECT_EQ(0, g_eventfd_write_count);
         EXPECT_EQ(0u, urma_sock->block_flags_ & BLOCKING_FLAG_PEER_CLOSED);
 
+        DetachDummyJetty(urma_sock);
         GlobalMockObject::verify();
     }
 }
@@ -1203,7 +1234,8 @@ TEST_F(UrmaSocketTest, PendingCloseHold_ReleasePaths)
 
         if (c.error_cqe) {
             /* CLOSE WR 错误 CQE (flush): 连接已断, 直接释放 */
-            auto cr = MakeErrorCr(URMA_CR_WR_FLUSH_ERR, SenderCRContext{CLOSE_NOTIFY, 0, TEST_FD}.value, 0);
+            auto cr = MakeErrorCr(URMA_CR_WR_FLUSH_ERR,
+                                  SenderCRContext{CLOSE_NOTIFY, 0, TEST_FD, env.sock->CqeGeneration()}.value, 0);
             UrmaBackend::Instance().HandleCqe(0, 1, &cr);
         } else {
             auto cr = MakeCloseSendCqe(0, TEST_FD);
@@ -1585,7 +1617,7 @@ TEST_F(UrmaSocketTest, Shutdown_Wr_SendCqe_ReleasesCtrlBuf)
     EXPECT_EQ(static_cast<uint64_t>(UrmaCtrlOnlyBufSize(UrmaSetting::URMA_SND_BUFF_ALLOC_UNIT)), env.sock->send_buf_->Used()); /* ctrl 占用 */
 
     /* WR 上屏: 发送 CQE 到达 → 释放 ctrl 占用 */
-    auto cr = MakeShutdownSendCqe(buf_offset_units, TEST_FD);
+    auto cr = MakeShutdownSendCqe(buf_offset_units, TEST_FD, env.sock->CqeGeneration());
     UrmaBackend::Instance().HandleCqe(0, 1, &cr);
     EXPECT_EQ(0U, env.sock->send_buf_->Used());
 
