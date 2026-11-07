@@ -117,6 +117,7 @@ public:
     uintptr_t get_mini_block_head(uintptr_t addr) const noexcept;
     uint32_t get_mini_block_size() const noexcept;
     uint32_t get_block_size() const noexcept;
+    bool InRange(uintptr_t address, uint64_t size) noexcept;
     urma_target_seg_t *get_local_target_seg(UrmaContextPtr ctx, uintptr_t ptr) const noexcept;
     RemoteSegmentsPtr get_remote_segments(UrmaContextPtr ctx, const IdentifyNode &remote) noexcept;
     void rm_remote_segments(UrmaContextPtr ctx, const IdentifyNode &remote) noexcept;
@@ -164,6 +165,13 @@ ALWAYS_INLINE uint32_t UrmaIoBufferPool::get_block_size() const noexcept
 {
     return static_cast<uint32_t>(options_.block_size_mb) << 20;
     ;
+}
+
+/* Whether [address, address + size) falls inside the registered buffer pool; callers use it
+ * to decide whether an arbitrary iov base carries a mini-block identity. */
+ALWAYS_INLINE bool UrmaIoBufferPool::InRange(uintptr_t address, uint64_t size) noexcept
+{
+    return fixed_allocator_.InRange(address, size);
 }
 
 class UrmaDataMetaPool {

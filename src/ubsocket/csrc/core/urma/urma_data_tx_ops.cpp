@@ -159,9 +159,15 @@ ssize_t UrmaTxOps::WriteVOnce(const SocketPtr &sock, const struct iovec *iov, in
         return -1;
     }
 
-    UBS_VLOG_TRACE("writev on urma socket(%d) iovcnt=%d, bytes=%zu, batches=%d, flag=%x", sock->Fd(), iovcnt,
-                   plan.totalBytes, plan.count, flags);
+    /* Builders that rewrite the caller's list (Merge/Union) put the coalesced entries into
+     * plan.mergedIovs (mergedCount > 0) and their batches index that view; the threshold builder
+     * plans the caller's array as-is (mergedCount == 0). */
+    const struct iovec *planIov = (plan.mergedCount > 0) ? plan.mergedIovs : iov;
+
+    UBS_VLOG_TRACE("writev on urma socket(%d) iovcnt=%d, merged=%d, bytes=%zu, batches=%d, flag=%x", sock->Fd(),
+                   iovcnt, plan.mergedCount, plan.totalBytes, plan.count, flags);
     if (UNLIKELY(plan.totalBytes == 0)) {
+        plan.ReleaseAllocatedBlocks();
         return 0;
     }
 
@@ -176,6 +182,7 @@ ssize_t UrmaTxOps::WriteVOnce(const SocketPtr &sock, const struct iovec *iov, in
             /* 对端 CLOSE / HUP：正常收尾，降级避免刷屏 */
             UBS_VLOG_TRACE("writev on closed urma socket(%d), return EPIPE", sock->Fd());
         }
+        plan.ReleaseAllocatedBlocks();
         errno = EPIPE;
         return -1;
     }
@@ -183,6 +190,7 @@ ssize_t UrmaTxOps::WriteVOnce(const SocketPtr &sock, const struct iovec *iov, in
     /* 本端 SHUT_WR — 后续 writev 返回 -1/EPIPE */
     if (UNLIKELY(urma_sock->IsWriteShutdown())) {
         UBS_VLOG_ERR("writev on write-shutdown urma socket(%d), return EPIPE", sock->Fd());
+        plan.ReleaseAllocatedBlocks();
         errno = EPIPE;
         return -1;
     }
@@ -191,7 +199,11 @@ ssize_t UrmaTxOps::WriteVOnce(const SocketPtr &sock, const struct iovec *iov, in
      * single INLINE batch, sharing the same executor with split cases; the receiver gets data
      * per batch and send_buf slots are freed by per-batch acks, avoiding first-message latency
      * dragged by a whole-list pull and long occupation of the send ring */
-    const ssize_t ret = ExecuteTxPlan(sock, iov, plan, flags);
+    const ssize_t ret = ExecuteTxPlan(sock, planIov, plan, flags);
+
+    /* Union 小IO聚合分配的 block: WriteZeroCopy 发送时已各自 IncRef, ack 路径负责最终释放,
+     * 这里只释放 Build 持有的初始引用 */
+    plan.ReleaseAllocatedBlocks();
 
     if (ret > 0 && GlobalSetting::UBS_TRACE_ENABLED) {
         SocketBasePtr sockptr = RefConvert<Socket, SocketBase>(sock);
@@ -571,9 +583,15 @@ ssize_t UrmaTxOps::ExecuteTxPlan(const SocketPtr &sock, const struct iovec *iov,
     for (int b = 0; b < plan.count; ++b) {
         const TxBatch &batch = plan.batches[b];
         const int count = batch.endPos - startPos;
-        const ssize_t ret = (batch.type == TxBatchType::INLINE)
-            ? WriteInline(sock, iov + startPos, count, batch.bytes, flags)
-            : WriteLargePath(sock, iov + startPos, count, batch.bytes, flags);
+        ssize_t ret = -1;
+        if (batch.type == TxBatchType::INLINE) {
+            ret = WriteInline(sock, iov + startPos, count, batch.bytes, flags);
+        } else if (batch.type == TxBatchType::UNION) {
+            /* Union 小IO聚合批: 数据已在新建的 pool block 中, 直接零拷贝发送 */
+            ret = WriteZeroCopy(sock, iov + startPos, count, batch.bytes, flags);
+        } else {
+            ret = WriteLargePath(sock, iov + startPos, count, batch.bytes, flags);
+        }
         if (ret < 0) {
             return Committed(committed); /* errno already set; committed bytes beat error reporting (POSIX) */
         }
@@ -591,10 +609,21 @@ ssize_t UrmaTxOps::ExecuteTxPlan(const SocketPtr &sock, const struct iovec *iov,
 ssize_t UrmaTxOps::WriteLargePath(const SocketPtr &sock, const struct iovec *iov, int iovcnt, size_t total,
                                   uint32_t flags) noexcept
 {
-    if ((flags & UBS_IO_FLAG_USE_BRPC_BLOCK) == UBS_IO_FLAG_USE_BRPC_BLOCK) {
-        return WriteZeroCopy(sock, iov, iovcnt, total, flags);
+    if ((flags & UBS_IO_FLAG_USE_BRPC_BLOCK) != UBS_IO_FLAG_USE_BRPC_BLOCK) {
+        return WriteLargeIO(sock, iov, iovcnt, total, flags);
     }
-    return WriteLargeIO(sock, iov, iovcnt, total, flags);
+    /* Merge mode: repack brpc-block backed batches into fresh pool mini blocks (WriteLargeIO
+     * allocates 64KB blocks, copies the batch contiguously and sends one iov per block).
+     * Each 64KB block becomes a single PageBufferInMessage descriptor, so the peer issues
+     * one full-block RDMA READ instead of one per original iov — fewer, larger reads.
+     * Trade-off: gives up brpc zero-copy for large batches (one local memcpy per block);
+     * the brpc in-block layout ([body][header] per message, header iov first) admits no
+     * safe in-place coalescing, so repacking is the only correct way to reach
+     * block-granularity merging. */
+    if (UrmaSetting::UBS_TX_PLAN_MODE == TxPlanMode::MERGE) {
+        return WriteLargeIO(sock, iov, iovcnt, total, flags);
+    }
+    return WriteZeroCopy(sock, iov, iovcnt, total, flags);
 }
 
 } // namespace urma

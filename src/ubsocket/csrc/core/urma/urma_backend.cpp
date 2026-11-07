@@ -910,7 +910,17 @@ Result UrmaBackend::CreateSocket(int fd, SocketType t, SocketPtr &outSocket) noe
 
 Result UrmaBackend::CreateTxOps(SocketType value, const SocketPtr &sock, DataTxOps *&ops) noexcept
 {
-    auto tx_ops = new (std::nothrow) UrmaTxOps(sock->raw_socket_);
+    /* Plan strategy assembly point: THRESHOLD = threshold splitting (default), MERGE = mini-block
+     * merge (coalesces iovs at 64KB granularity before planning). New strategies plug in here. */
+    TxPlanBuilder *builder = nullptr;
+    if (UrmaSetting::UBS_TX_PLAN_MODE == TxPlanMode::MERGE) {
+        builder = &MergeTxPlanBuilder::Instance();
+    } else if (UrmaSetting::UBS_TX_PLAN_MODE == TxPlanMode::UNION) {
+        builder = &UnionTxPlanBuilder::Instance();
+    } else {
+        builder = &ThresholdTxPlanBuilder::Instance();
+    }
+    auto tx_ops = new (std::nothrow) UrmaTxOps(sock->raw_socket_, *builder);
     if (UNLIKELY(tx_ops == nullptr)) {
         UBS_VLOG_ERR("Failed to create urma tx ops, probably out of memory");
         return UBS_MALLOC_FAILED;
