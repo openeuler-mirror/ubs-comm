@@ -396,8 +396,10 @@ ALWAYS_INLINE Result FixedGlobalCache::ExpandBlock(bool forDirectAllocation) noe
     /* add to blocks vector */
     if (forDirectAllocation) {
         direct_alloc_blocks_.emplace_back(next_expand_start_address_, expand_stride_bytes / SIZE_1K);
+        UBS_VLOG_INFO("Expand block success for direct pool.");
     } else {
         tc_alloc_blocks_.emplace_back(next_expand_start_address_, expand_stride_bytes / SIZE_1K);
+        UBS_VLOG_INFO("Expand block success for tc pool.");
     }
     next_expand_start_address_ += expand_stride_bytes;
     return UBS_OK;

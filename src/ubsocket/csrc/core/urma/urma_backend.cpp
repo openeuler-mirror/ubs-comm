@@ -707,7 +707,7 @@ void UrmaBackend::HandleErrorCqe(urma_cr_t *cr)
     if (UNLIKELY(cr_context.gen != urma_sock->CqeGeneration())) {
         /* 上一连接的晚到错误 CQE 属预期内 (fd 复用/teardown flush): 不污染新 socket 状态,
          * TRACE 级避免风暴刷屏 */
-        UBS_VLOG_TRACE("drop stale error cqe for fd(%d) gen mismatch: ctx_gen=%u cur_gen=%u status=%u", sock_fd,
+        UBS_VLOG_WARN("drop stale error cqe for fd(%d) gen mismatch: ctx_gen=%u cur_gen=%u status=%u", sock_fd,
                        static_cast<unsigned>(cr_context.gen), static_cast<unsigned>(urma_sock->CqeGeneration()),
                        static_cast<unsigned>(cr->status));
         return;
@@ -722,6 +722,8 @@ void UrmaBackend::HandleErrorCqe(urma_cr_t *cr)
         /* 无 jetty (fd 复用尚未建链 / 资源已并发销毁) 时跳过 recv WR 回填, 后续错误状态处理照常 */
         if (LIKELY(urma_sock->JettyReady())) {
             urma_sock->PostEmptyRecvWorkerRecords();
+        } else {
+            UBS_VLOG_WARN("drop stale read-done cqe for fd(%d) without jetty", sock_fd);
         }
     }
     switch (cr->status) {
@@ -823,7 +825,7 @@ Result UrmaBackend::HandleCqe(uint32_t flags, int cr_count, urma_cr_t *cr)
                     if (UNLIKELY(cr_context.gen != urma_sock->CqeGeneration())) {
                         /* fd 复用后世代不同: 旧连接的 ctrl 完成 CQE 不得在新 socket 上
                          * 按其 seq_no 释放 ctrl 槽, 否则会污染新连接的 send_buf_ 记账 */
-                        UBS_VLOG_TRACE("drop ctrl-send-done cqe for fd(%d) gen mismatch: ctx_gen=%u cur_gen=%u seq_no=%u",
+                        UBS_VLOG_WARN("drop ctrl-send-done cqe for fd(%d) gen mismatch: ctx_gen=%u cur_gen=%u seq_no=%u",
                                        static_cast<int>(cr_context.fd), static_cast<unsigned>(cr_context.gen),
                                        static_cast<unsigned>(urma_sock->CqeGeneration()), cr_context.seq_no);
                         continue;
@@ -845,12 +847,12 @@ Result UrmaBackend::HandleCqe(uint32_t flags, int cr_count, urma_cr_t *cr)
                 auto urma_sock = RefStaticCastToRaw<UrmaSocket>(sock);
                 if (UNLIKELY(!urma_sock->JettyReady())) {
                     /* fd 复用后新 socket 尚在协商 / 资源已并发销毁: 丢弃上一连接的晚到 READ 完成 CQE */
-                    UBS_VLOG_TRACE("drop stale read-done cqe for fd(%d) without jetty: seq_no=%u", sock_fd, seq_no);
+                    UBS_VLOG_WARN("drop stale read-done cqe for fd(%d) without jetty: seq_no=%u", sock_fd, seq_no);
                     continue;
                 }
                 if (UNLIKELY(cr_context.gen != urma_sock->CqeGeneration())) {
                     /* fd 复用后世代不同: 丢弃上一连接的晚到 READ 完成 CQE */
-                    UBS_VLOG_TRACE("drop read-done cqe for fd(%d) gen mismatch: ctx_gen=%u cur_gen=%u seq_no=%u", sock_fd,
+                    UBS_VLOG_WARN("drop read-done cqe for fd(%d) gen mismatch: ctx_gen=%u cur_gen=%u seq_no=%u", sock_fd,
                                    static_cast<unsigned>(cr_context.gen), static_cast<unsigned>(urma_sock->CqeGeneration()),
                                    seq_no);
                     continue;
@@ -879,12 +881,12 @@ Result UrmaBackend::HandleCqe(uint32_t flags, int cr_count, urma_cr_t *cr)
             if (UNLIKELY(!urma_sock->JettyReady())) {
                 /* fd 复用后新 socket 尚在协商 / 资源已并发销毁: 丢弃晚到 WRITE_WITH_IMM CQE,
                  * 避免空 jetty 回填 recv WR (coredump: PostEmptyRecvWorkerRecords) 与误注入可读事件 */
-                UBS_VLOG_TRACE("drop stale recv-imm cqe for fd(%d) without jetty", fd);
+                UBS_VLOG_WARN("drop stale recv-imm cqe for fd(%d) without jetty", fd);
                 continue;
             }
             if (UNLIKELY(cr_context.gen != urma_sock->CqeGeneration())) {
                 /* fd 复用后世代不同: 丢弃上一连接的晚到 WRITE_WITH_IMM CQE */
-                UBS_VLOG_TRACE("drop recv-imm cqe for fd(%d) gen mismatch: ctx_gen=%u cur_gen=%u", fd,
+                UBS_VLOG_WARN("drop recv-imm cqe for fd(%d) gen mismatch: ctx_gen=%u cur_gen=%u", fd,
                                static_cast<unsigned>(cr_context.gen), static_cast<unsigned>(urma_sock->CqeGeneration()));
                 continue;
             }
