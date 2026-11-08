@@ -46,11 +46,14 @@ void TxPlan::ReleaseAllocatedBlocks() noexcept
 
 bool ThresholdTxPlanBuilder::Build(const struct iovec *iov, int iovcnt, TxPlan &plan) noexcept
 {
+    PROF_START(_URMA_TX_PLAN_THRESHOLD);
     plan.Reset();
     if (UNLIKELY(iov == nullptr || iovcnt <= 0)) {
+        PROF_END(_URMA_TX_PLAN_THRESHOLD, false); /* empty input, 统计为false，不记录耗时*/
         return true; /* Empty input: produce an empty plan, totalBytes == 0 */
     }
     if (UNLIKELY(iovcnt > TxPlan::CAPACITY)) {
+        PROF_END(_URMA_TX_PLAN_THRESHOLD, false);
         return false; /* Over capacity: the caller translates it to EINVAL (writev(2) IOV_MAX semantics) */
     }
 
@@ -129,20 +132,25 @@ bool ThresholdTxPlanBuilder::Build(const struct iovec *iov, int iovcnt, TxPlan &
     if (hasUnsplitBatch) {
         splitBatch(static_cast<int16_t>(iovcnt));
     }
+    PROF_END(_URMA_TX_PLAN_THRESHOLD, true);
     return true;
 }
 
 bool MergeTxPlanBuilder::Build(const struct iovec *iov, int iovcnt, TxPlan &plan) noexcept
 {
+    PROF_START(_URMA_TX_PLAN_MERGE);
     plan.Reset();
     if (UNLIKELY(iov == nullptr || iovcnt <= 0)) {
+        PROF_END(_URMA_TX_PLAN_MERGE, false);    /* empty input, 统计为false，不记录耗时，只统计实际merge的时间*/
         return true; /* Empty input: produce an empty plan, totalBytes == 0 */
     }
     if (UNLIKELY(iovcnt > TxPlan::CAPACITY)) {
+        PROF_END(_URMA_TX_PLAN_MERGE, false);
         return false; /* Over capacity: the caller translates it to EINVAL (writev(2) IOV_MAX) */
     }
 
     if (UNLIKELY(static_cast<size_t>(iovcnt) < UrmaSetting::UBS_TX_MERGE_MAX_IOVCNT)) {
+        PROF_END(_URMA_TX_PLAN_MERGE, false);
         return ThresholdTxPlanBuilder::Instance().Build(iov, iovcnt, plan);
     }
 
@@ -150,6 +158,7 @@ bool MergeTxPlanBuilder::Build(const struct iovec *iov, int iovcnt, TxPlan &plan
      * without it (partial init) fall back to threshold planning over the caller's list. */
     auto *pool = UrmaBackend::Instance().GetAllocator();
     if (UNLIKELY(pool == nullptr)) {
+        PROF_END(_URMA_TX_PLAN_MERGE, false);
         return ThresholdTxPlanBuilder::Instance().Build(iov, iovcnt, plan);
     }
 
@@ -311,6 +320,7 @@ bool MergeTxPlanBuilder::Build(const struct iovec *iov, int iovcnt, TxPlan &plan
         plan.Append(static_cast<int16_t>(mergedCnt), TxBatchType::LARGE, batchBytes);
     }
     plan.mergedCount = mergedCnt;
+    PROF_END(_URMA_TX_PLAN_MERGE, true);
     return true;
 }
 
@@ -436,15 +446,19 @@ bool UnionTxPlanBuilder::BuildLargeRun(const struct iovec *iov, int iovcnt, int 
 
 bool UnionTxPlanBuilder::Build(const struct iovec *iov, int iovcnt, TxPlan &plan) noexcept
 {
+    PROF_START(_URMA_TX_PLAN_UNION);
     BuildContext ctx;
     const PrepareStatus status = Prepare(iov, iovcnt, plan, ctx);
     if (status == PrepareStatus::DONE_TRUE) {
+        PROF_END(_URMA_TX_PLAN_UNION, false);
         return true;
     }
     if (status == PrepareStatus::DONE_FALSE) {
+        PROF_END(_URMA_TX_PLAN_UNION, false);
         return false;
     }
     if (status == PrepareStatus::FALLBACK) {
+        PROF_END(_URMA_TX_PLAN_UNION, false);
         return Fallback(iov, iovcnt, plan);
     }
 
@@ -459,11 +473,13 @@ bool UnionTxPlanBuilder::Build(const struct iovec *iov, int iovcnt, TxPlan &plan
             ? BuildSmallRun(iov, iovcnt, i, mergedCnt, plan, ctx)
             : BuildLargeRun(iov, iovcnt, i, mergedCnt, plan, ctx);
         if (UNLIKELY(!ok)) {
+            PROF_END(_URMA_TX_PLAN_UNION, false);
             return Fallback(iov, iovcnt, plan);
         }
     }
 
     plan.mergedCount = mergedCnt;
+    PROF_END(_URMA_TX_PLAN_UNION, true);
     return true;
 }
 
