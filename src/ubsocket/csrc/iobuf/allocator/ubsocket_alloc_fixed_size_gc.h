@@ -386,7 +386,9 @@ ALWAYS_INLINE Result FixedGlobalCache::ExpandBlock(bool forDirectAllocation) noe
     /* get the size of expand in bytes */
     const uint64_t expand_stride_bytes = SIZE_1M * options_.block_size_mb;
 
+    const uint64_t expand_begin_ns = ubsocket_get_timeNs();
     auto result = options_.expanded_callback(next_expand_start_address_, expand_stride_bytes, ADD);
+    const uint64_t expand_cost_us = (ubsocket_get_timeNs() - expand_begin_ns) / 1000;
     if (result != UBS_OK) {
         UBS_VLOG_INFO("Failed to invoke callback when expand block at %x with size %dMB,",
                       reinterpret_cast<void *>(next_expand_start_address_), options_.block_size_mb);
@@ -396,10 +398,12 @@ ALWAYS_INLINE Result FixedGlobalCache::ExpandBlock(bool forDirectAllocation) noe
     /* add to blocks vector */
     if (forDirectAllocation) {
         direct_alloc_blocks_.emplace_back(next_expand_start_address_, expand_stride_bytes / SIZE_1K);
-        UBS_VLOG_INFO("Expand block success for direct pool.");
+        UBS_VLOG_INFO("Expand block success for direct pool, expand cost %lu us.",
+                      static_cast<unsigned long>(expand_cost_us));
     } else {
         tc_alloc_blocks_.emplace_back(next_expand_start_address_, expand_stride_bytes / SIZE_1K);
-        UBS_VLOG_INFO("Expand block success for tc pool.");
+        UBS_VLOG_INFO("Expand block success for tc pool, expand cost %lu us.",
+                      static_cast<unsigned long>(expand_cost_us));
     }
     next_expand_start_address_ += expand_stride_bytes;
     return UBS_OK;
