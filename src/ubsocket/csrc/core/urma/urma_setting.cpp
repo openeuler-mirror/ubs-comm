@@ -62,8 +62,8 @@ uint32_t UrmaSetting::UBS_WRITE_LARGE_THRESHOLD = 64; /* large-iov batching thre
 uint32_t UrmaSetting::UBS_WRITE_SMALL_THRESHOLD = 16; /* small-iov merge cap in ThresholdTxPlanBuilder: an INLINE batch holds at most this many iovs */
 uint32_t UrmaSetting::UBS_WRITE_SMALL_IO_MIN_SIZE = 4096; /* union mode: iovs smaller than this (bytes) are not aggregated */
 uint32_t UrmaSetting::UBS_WRITE_SMALL_IO_MAX_SIZE = 16384; /* union mode: iovs larger than this (bytes) are not aggregated; capped by one mini block payload */
-TxPlanMode UrmaSetting::UBS_TX_PLAN_MODE = TxPlanMode::THRESHOLD; /* send plan builder selection, parsed from UBS_TX_PLAN_MODE ("threshold" | "merge" | "union") */
-uint32_t UrmaSetting::UBS_TX_MERGE_MAX_IOVCNT = 32; /* merge 模式: writev iov 个数下限, 小于则跳过 merge 回退 threshold 原始流程 */
+TxPlanMode UrmaSetting::UBS_TX_PLAN_MODE = TxPlanMode::MERGE; /* send plan builder selection, parsed from UBS_TX_PLAN_MODE ("threshold" | "merge" | "union") */
+uint32_t UrmaSetting::UBS_TX_MERGE_MAX_IOVCNT = 8; /* merge 模式: writev iov 个数下限, 小于则跳过 merge 回退 threshold 原始流程 */
 uint32_t UrmaSetting::UBS_RX_MAX_IN_FLIGHT = 256;     /* rx reorder window bound; must exceed max ctrl msgs per send_buf (cap/alloc_unit) or the overflow path drops events */
 EpollHandleMode UrmaSetting::UBS_EPOLL_MODE = THREAD_PER_CONNECTION;
 
