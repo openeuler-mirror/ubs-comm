@@ -162,6 +162,15 @@ Result UrmaApi::Load() noexcept
         return UBS_OK;
     }
 
+    /* step0: preload liburma-udma.so via standard ld.so search so that when
+       liburma.so's internal init dlopens it by absolute path, ld.so reuses
+       the already-loaded handle (SONAME dedup) instead of opening the file.
+       Intentionally never dlclosed: the held refcount pins it resident,
+       matching the RTLD_NODELETE lifetime of liburma.so below. */
+    if (dlopen("liburma-udma.so", RTLD_NOW | RTLD_GLOBAL) == nullptr) {
+        UBS_VLOG_WARN("Preload liburma-udma failed, error: %s", dlerror());
+    }
+
     /* step1: open library file */
     void *handle = dlopen("liburma.so", RTLD_NOW | RTLD_NODELETE | RTLD_GLOBAL);
     if (handle == nullptr) {
