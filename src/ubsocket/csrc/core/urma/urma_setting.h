@@ -21,6 +21,12 @@ namespace ock {
 namespace ubs {
 namespace urma {
 
+/* URMA hardware queue-depth ceilings: the send queue (JFS) is limited to 8K, the
+ * completion/receive side (JFC/JFR) to 32K. Single source of truth for jetty-pool validation and
+ * the per-connection depth calc. */
+constexpr uint32_t URMA_MAX_JFS_DEPTH = 8U * 1024U;  /* JFS (send queue) max depth: 8K */
+constexpr uint32_t URMA_MAX_JFC_DEPTH = 32U * 1024U; /* JFC/JFR (completion/receive side) max depth: 32K */
+
 /* send plan builder selection (UBS_TX_PLAN_MODE env, string form): "threshold" | "merge" | "union" */
 enum class TxPlanMode : uint8_t {
     THRESHOLD = 0, /* threshold splitting (default) */

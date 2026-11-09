@@ -16,13 +16,13 @@ namespace urma {
 Result UrmaJettyPool::VerifyOptions() noexcept
 {
     /* only verify JFS and JFR queue depth */
-    if (options_.jfr_depth == 0 || options_.jfr_depth > 32 * SIZE_1K) {
+    if (options_.jfr_depth == 0 || static_cast<uint32_t>(options_.jfr_depth) > URMA_MAX_JFC_DEPTH) {
         UBS_VLOG_ERR("Invalid jfr queue depth %d, which be between 1~32K");
         return UBS_INVALID_PARAM;
     }
 
-    if (options_.jfs_depth == 0 || options_.jfs_depth > 32 * SIZE_1K) {
-        UBS_VLOG_ERR("Invalid jfs queue depth %d, which be between 1~32K");
+    if (options_.jfs_depth == 0 || static_cast<uint32_t>(options_.jfs_depth) > URMA_MAX_JFS_DEPTH) {
+        UBS_VLOG_ERR("Invalid jfs queue depth %d, which be between 1~8K");
         return UBS_INVALID_PARAM;
     }
 
