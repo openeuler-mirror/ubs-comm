@@ -77,6 +77,8 @@ public:
     /* send plan builder selection from UBS_TX_PLAN_MODE: threshold | merge | union | compose */
     static TxPlanMode UBS_TX_PLAN_MODE;
     static uint32_t UBS_TX_MERGE_MAX_IOVCNT;   /* merge 模式: writev 的 iov 个数超过此值则跳过 merge 回退 threshold 原始流程; range 1-65536, 默认 128 */
+    /* compose 模式: writev 的 iov 个数小于此值则跳过 compose 回退 threshold 原始流程; range 1-65536, 默认 100 */
+    static uint32_t UBS_TX_COMPOSE_MAX_IOVCNT;
     static uint32_t UBS_RX_MAX_IN_FLIGHT;      /* rx reorder window bound: seq at or beyond consumed + this is rejected (keep > max ctrl msgs per send_buf) */
     /* setting for epoll handle mode */
     static EpollHandleMode UBS_EPOLL_MODE;

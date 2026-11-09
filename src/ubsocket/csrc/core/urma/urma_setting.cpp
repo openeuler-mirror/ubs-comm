@@ -31,6 +31,7 @@ namespace urma {
 #define ENV_UBS_COMPOSE_LARGE_64K_UNITS "UBS_COMPOSE_MAX_LARGE_64K_UNITS"
 #define ENV_UBS_TX_PLAN_MODE "UBS_TX_PLAN_MODE"
 #define ENV_UBS_TX_MERGE_MAX_IOVCNT "UBS_TX_MERGE_MAX_IOVCNT"
+#define ENV_UBS_TX_COMPOSE_MAX_IOVCNT "UBS_TX_COMPOSE_MAX_IOVCNT"
 #define ENV_URMA_RX_MAX_IN_FLIGHT "UBS_RX_MAX_IN_FLIGHT"
 
 std::string UrmaSetting::UBS_DEV_NAME = "";
@@ -71,6 +72,8 @@ uint32_t UrmaSetting::UBS_COMPOSE_MAX_LARGE_64K_UNITS = 64;
 /* send plan builder selection from UBS_TX_PLAN_MODE: threshold | merge | union | compose */
 TxPlanMode UrmaSetting::UBS_TX_PLAN_MODE = TxPlanMode::THRESHOLD;
 uint32_t UrmaSetting::UBS_TX_MERGE_MAX_IOVCNT = 8; /* merge 模式: writev iov 个数下限, 小于则跳过 merge 回退 threshold 原始流程 */
+/* compose 模式: writev iov 个数下限, 小于则跳过 compose 回退 threshold 原始流程 */
+uint32_t UrmaSetting::UBS_TX_COMPOSE_MAX_IOVCNT = 100;
 uint32_t UrmaSetting::UBS_RX_MAX_IN_FLIGHT = 256;     /* rx reorder window bound; must exceed max ctrl msgs per send_buf (cap/alloc_unit) or the overflow path drops events */
 EpollHandleMode UrmaSetting::UBS_EPOLL_MODE = POLLER;
 
@@ -106,7 +109,8 @@ void UrmaSetting::AddRules()
                                {ENV_UBS_COMPOSE_SEND_BUF_UNITS, false, 1, 511},
                                {ENV_UBS_COMPOSE_LARGE_64K_UNITS, false, 4, 64},
                                {ENV_URMA_RX_MAX_IN_FLIGHT, false, 1, 65536},
-                               {ENV_UBS_TX_MERGE_MAX_IOVCNT, false, 1, 65536}};
+                               {ENV_UBS_TX_MERGE_MAX_IOVCNT, false, 1, 65536},
+                               {ENV_UBS_TX_COMPOSE_MAX_IOVCNT, false, 1, 65536}};
 
     /* str enum rules: name, required, enum */
     StrEnumRule rules_str_enum[] = {{ENV_URMA_BUF_PAGE_TYPE, false, "large|tiny"},
@@ -198,6 +202,9 @@ Result UrmaSetting::LoadEnv()
     }
     if (GS::GetEnvAndValidate(ENV_UBS_TX_MERGE_MAX_IOVCNT, int64EnvValue)) {
         UBS_TX_MERGE_MAX_IOVCNT = static_cast<uint32_t>(int64EnvValue);
+    }
+    if (GS::GetEnvAndValidate(ENV_UBS_TX_COMPOSE_MAX_IOVCNT, int64EnvValue)) {
+        UBS_TX_COMPOSE_MAX_IOVCNT = static_cast<uint32_t>(int64EnvValue);
     }
     if (GS::GetEnvAndValidate(ENV_URMA_RX_MAX_IN_FLIGHT, int64EnvValue)) {
         UBS_RX_MAX_IN_FLIGHT = static_cast<uint32_t>(int64EnvValue);

@@ -493,6 +493,10 @@ bool ComposeTxPlanBuilder::Build(const struct iovec *iov, int iovcnt, TxPlan &pl
         return false; /* 超过容量: 调用方将其转换为 EINVAL (对齐 writev(2) IOV_MAX) */
     }
 
+    if (UNLIKELY(static_cast<size_t>(iovcnt) < UrmaSetting::UBS_TX_COMPOSE_MAX_IOVCNT)) {
+        return ThresholdTxPlanBuilder::Instance().Build(iov, iovcnt, plan);
+    }
+
     auto *pool = UrmaBackend::Instance().GetAllocator();
     if (UNLIKELY(pool == nullptr)) {
         return ThresholdTxPlanBuilder::Instance().Build(iov, iovcnt, plan);
