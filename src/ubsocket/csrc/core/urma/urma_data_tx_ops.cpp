@@ -666,17 +666,17 @@ ssize_t UrmaTxOps::WriteCompose(const SocketPtr &sock, const iovec *iov, int iov
         }
         char *const p = dst + prev.offset;
         if (prev.small) {
-            ComposeDataSlice seg{};
-            seg.size = static_cast<uint16_t>(prev.size);
-            seg.nextSliceType = nextType;
-            memcpy(p, &seg, sizeof(ComposeDataSlice));
+            ComposeDataSlice slice{};
+            slice.size = static_cast<uint16_t>(prev.size);
+            slice.nextSliceType = nextType;
+            memcpy(p, &slice, sizeof(ComposeDataSlice));
         } else {
-            ComposePtrSlice seg{};
-            seg.addr = prev.addr;
-            seg.size = prev.size;
-            seg.next = nextType;
-            seg.flags = prev.flags;
-            memcpy(p, &seg, sizeof(seg));
+            ComposePtrSlice slice{};
+            slice.addr = prev.addr;
+            slice.size = prev.size;
+            slice.next = nextType;
+            slice.flags = prev.flags;
+            memcpy(p, &slice, sizeof(slice));
         }
         prev.valid = false;
     };
@@ -689,20 +689,20 @@ ssize_t UrmaTxOps::WriteCompose(const SocketPtr &sock, const iovec *iov, int iov
             continue;
         }
         const size_t len = iov[i].iov_len;
-        const uint32_t segOffset = static_cast<uint32_t>(p - dst);
+        const uint32_t sliceOffset = static_cast<uint32_t>(p - dst);
         if (len <= URMA_COMPOSE_TINY_IO_MAX) {
             patchPrevNextSliceType(COMPOSE_SLICE_DATA);
             if (first) {
                 head->reserved = COMPOSE_SLICE_DATA;
                 first = false;
             }
-            ComposeDataSlice seg{};
-            seg.size = static_cast<uint16_t>(len);
-            seg.nextSliceType = COMPOSE_SLICE_END;
-            memcpy(p, &seg, sizeof(ComposeDataSlice));
+            ComposeDataSlice slice{};
+            slice.size = static_cast<uint16_t>(len);
+            slice.nextSliceType = COMPOSE_SLICE_END;
+            memcpy(p, &slice, sizeof(ComposeDataSlice));
             memcpy(p + sizeof(ComposeDataSlice), iov[i].iov_base, len);
             p += sizeof(ComposeDataSlice) + len;
-            prev = PrevSlice{true, true, segOffset, static_cast<uint32_t>(len), 0, 0};
+            prev = PrevSlice{true, true, sliceOffset, static_cast<uint32_t>(len), 0, 0};
             continue;
         }
 
@@ -722,19 +722,19 @@ ssize_t UrmaTxOps::WriteCompose(const SocketPtr &sock, const iovec *iov, int iov
             first = false;
         }
         const uint32_t token = local_seg->seg.token_id;
-        ComposePtrSlice seg{};
-        seg.addr = addr;
-        seg.size = static_cast<uint32_t>(len);
-        seg.next = COMPOSE_SLICE_END;
-        seg.flags = token;
-        memcpy(p, &seg, sizeof(seg));
-        p += sizeof(seg);
+        ComposePtrSlice slice{};
+        slice.addr = addr;
+        slice.size = static_cast<uint32_t>(len);
+        slice.next = COMPOSE_SLICE_END;
+        slice.flags = token;
+        memcpy(p, &slice, sizeof(slice));
+        p += sizeof(slice);
 
         block_refs[largeIdx].block = reinterpret_cast<Block *>(block_head);
         block_refs[largeIdx].offset = static_cast<uint32_t>(addr - (block_head + sizeof(Block)));
         block_refs[largeIdx].length = static_cast<uint32_t>(len);
         ++largeIdx;
-        prev = PrevSlice{true, false, segOffset, static_cast<uint32_t>(len), addr, token};
+        prev = PrevSlice{true, false, sliceOffset, static_cast<uint32_t>(len), addr, token};
     }
 
     if (largeIdx == 0) {

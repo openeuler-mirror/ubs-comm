@@ -233,16 +233,16 @@ private:
 
 /*
  * Compose implementation: pack one writev into one or more PRE_WRITE_COMPOSE messages. In each
- * message every valid iov becomes one segment, in original order:
+ * message every valid iov becomes one slice, in original order:
  *  - iov_len <= URMA_COMPOSE_TINY_IO_MAX (100B): ComposeDataSlice, payload copied inline
  *    into the control message;
  *  - otherwise: ComposePtrSlice, zero-copy pool block pulled by the peer via RDMA READ.
  * Per message limits (runtime configurable): large-IO bytes <= UBS_COMPOSE_MAX_LARGE_64K_UNITS
  * * 64KB (default 64 -> 4MB) and send_buf occupancy <= UBS_COMPOSE_MAX_SEND_BUF_UNITS * 128B
- * (default 16 -> 2KB, including every segment header
+ * (default 16 -> 2KB, including every slice header
  * and inline payload). Non-pool large iovs and iovs larger than one mini block payload are not
- * supported, so Build rejects them. The first segment type goes into UrmaMessageHead::reserved
- * (low 2 bits); every later type is carried by the previous segment's `next` field.
+ * supported, so Build rejects them. The first slice type goes into UrmaMessageHead::reserved
+ * (low 2 bits); every later type is carried by the previous slice's `next` field.
  */
 class ComposeTxPlanBuilder : public TxPlanBuilder {
 public:

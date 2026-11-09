@@ -175,9 +175,9 @@ private:
      */
     Result IssueReadRequest(const SocketPtr &sock, uint64_t seq_no, uint64_t write_imm, DataSlot &slot) noexcept;
 
-    /* A large-IO segment inside a PRE_WRITE_COMPOSE message (logicalOffset = its byte offset in the
+    /* A large-IO slice inside a PRE_WRITE_COMPOSE message (logicalOffset = its byte offset in the
      * composed payload stream, used to place the RDMA READ data inside the materialized chain). */
-    struct ComposeLargeSeg {
+    struct ComposeLargeSlice {
         uint64_t addr;
         uint32_t size;
         uint32_t flags;
@@ -185,21 +185,21 @@ private:
     };
 
     /*
-     * Processes a PRE_WRITE_COMPOSE notification: parses the mixed segment chain, materializes the
-     * whole logical payload into slot.data_block (inline small segments copied in place, large
-     * segments pulled by RDMA READ at their logical offsets). When no large segment exists the
+     * Processes a PRE_WRITE_COMPOSE notification: parses the mixed slice chain, materializes the
+     * whole logical payload into slot.data_block (inline small slices copied in place, large
+     * slices pulled by RDMA READ at their logical offsets). When no large slice exists the
      * message is ready immediately and POST_WRITE is returned right away; otherwise the slot moves
      * IDLE→READING and DataReadFinished replies POST_WRITE once every READ completes.
      */
     Result IssueComposeReadRequest(const SocketPtr &sock, uint64_t seq_no, uint64_t write_imm, DataSlot &slot) noexcept;
 
-    /* Builds RDMA READ WRs for the large segments of a compose message, targeting their logical
+    /* Builds RDMA READ WRs for the large slices of a compose message, targeting their logical
      * offsets inside the materialized local block chain. */
-    void BuildComposeReadWrs(const std::vector<ComposeLargeSeg> &largeSegs, Block *head_block,
+    void BuildComposeReadWrs(const std::vector<ComposeLargeSlice> &largeSlices, Block *head_block,
                              BuildReadWrCtx &ctx) noexcept;
 
     /* Imports the remote memory segments referenced by a compose message's large descriptors. */
-    void ImportComposeRemoteSegments(const SocketPtr &sock, const std::vector<ComposeLargeSeg> &largeSegs) noexcept;
+    void ImportComposeRemoteSegments(const SocketPtr &sock, const std::vector<ComposeLargeSlice> &largeSlices) noexcept;
 
     /*
      * Allocates a chain of Blocks from the IO buffer pool to hold total_bytes.

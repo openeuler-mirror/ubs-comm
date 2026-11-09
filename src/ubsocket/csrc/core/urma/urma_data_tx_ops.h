@@ -141,8 +141,8 @@ private:
     ssize_t WriteLargeIO(const SocketPtr &sock, const iovec *iov, int iovcnt, size_t total, uint32_t flags) noexcept;
 
     /*
-     * Compose path: encode one PRE_WRITE_COMPOSE control message mixing small inline segments and
-     * page-buffer descriptors (one segment per valid iov, original order), post it via
+     * Compose path: encode one PRE_WRITE_COMPOSE control message mixing small inline slices and
+     * page-buffer descriptors (one slice per valid iov, original order), post it via
      * WRITE_IN_BAND and keep the referenced blocks alive until POST_WRITE returns.
      * Returns: total logical bytes committed, or -1 with errno set.
      */
