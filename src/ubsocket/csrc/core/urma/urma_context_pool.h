@@ -268,10 +268,15 @@ ALWAYS_INLINE void UrmaContextPool::InitSortedContexts() noexcept
             continue;
         }
 
-        /* skip bad ports */
-        if (item.second == nullptr || item.second->IsBadPort()) {
-            UBS_VLOG_TRACE("Skip bad port, dev name (%s) eid (%d)", dev_name.c_str(), eid_index);
+        /* Keep bad ports: the list index is the pairing key shared with the peer, dropping an entry
+         * would shift it. SelectContext() skips them via IsBadPort(). */
+        if (item.second == nullptr) {
+            UBS_VLOG_TRACE("Skip null context, dev name (%s) eid (%d)", dev_name.c_str(), eid_index);
             continue;
+        }
+        if (item.second->IsBadPort()) {
+            UBS_VLOG_TRACE("Keep bad port to preserve pairing index, dev name (%s) eid (%d)", dev_name.c_str(),
+                           eid_index);
         }
 
         /* add to candidate */
@@ -384,6 +389,7 @@ inline UrmaContextPtr UrmaContextPool::SelectContext(UrmaPortSelectionPolicy pol
     std::vector<UrmaContextPtr> optionalContexts;
     std::vector<int32_t> contextsIndexes;
     optionalContexts.reserve(context_size);
+    bool hasAffinityCandidate = false;
     std::lock_guard<std::mutex> guard(mutex_);
     for (uint32_t i = 0; i < context_size; ++i) {
         auto ctx = sorted_contexts_[i];
@@ -395,14 +401,17 @@ inline UrmaContextPtr UrmaContextPool::SelectContext(UrmaPortSelectionPolicy pol
                 continue;
             }
         }
-        if (ctx->IsAffinity() && !isBad) {
+        /* Same-chip ports first. Once one is collected, stop at the first cross-chip port.
+         * Cross-chip ports are only used when every same-chip port is bad. */
+        if (!isBad) {
+            if (!ctx->IsAffinity() && hasAffinityCandidate) {
+                break;
+            }
             contextsIndexes.emplace_back(i);
             optionalContexts.emplace_back(ctx);
-        } else if (!ctx->IsAffinity() && !optionalContexts.empty()) {
-            break;
-        } else if (!isBad) {
-            contextsIndexes.emplace_back(i);
-            optionalContexts.emplace_back(ctx);
+            if (ctx->IsAffinity()) {
+                hasAffinityCandidate = true;
+            }
         }
     }
     if (UNLIKELY(optionalContexts.empty())) {
