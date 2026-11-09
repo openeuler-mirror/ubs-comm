@@ -483,6 +483,86 @@ bool UnionTxPlanBuilder::Build(const struct iovec *iov, int iovcnt, TxPlan &plan
     return true;
 }
 
+bool ComposeTxPlanBuilder::Build(const struct iovec *iov, int iovcnt, TxPlan &plan) noexcept
+{
+    plan.Reset();
+    if (UNLIKELY(iov == nullptr || iovcnt <= 0)) {
+        return true; /* 空输入: 生成空计划, totalBytes == 0 */
+    }
+    if (UNLIKELY(iovcnt > TxPlan::CAPACITY)) {
+        return false; /* 超过容量: 调用方将其转换为 EINVAL (对齐 writev(2) IOV_MAX) */
+    }
+
+    auto *pool = UrmaBackend::Instance().GetAllocator();
+    if (UNLIKELY(pool == nullptr)) {
+        return ThresholdTxPlanBuilder::Instance().Build(iov, iovcnt, plan);
+    }
+    const size_t blockSize = static_cast<size_t>(pool->get_mini_block_size());
+    if (UNLIKELY(blockSize <= sizeof(Block))) {
+        return false;
+    }
+    const size_t blockPayload = blockSize - sizeof(Block);
+    const size_t sendLimit = static_cast<size_t>(UrmaSetting::UBS_COMPOSE_MAX_SEND_BUF_UNITS) *
+                             static_cast<size_t>(UrmaSetting::URMA_SND_BUFF_ALLOC_UNIT);
+    const size_t largeLimit = static_cast<size_t>(UrmaSetting::UBS_COMPOSE_MAX_LARGE_64K_UNITS) * 64U * 1024U;
+
+    plan.totalBytes = 0;
+    int i = 0;
+    while (i < iovcnt) {
+        if (iov[i].iov_base == nullptr || iov[i].iov_len == 0) {
+            ++i;
+            continue;
+        }
+
+        /* 一条 PRE_WRITE_COMPOSE 的头部 + 所有段头/内联小段必须落在 sendLimit 内，
+         * 且大IO数据总量不超过 UBS_COMPOSE_MAX_LARGE_64K_UNITS * 64KB */
+        size_t raw = sizeof(UrmaMessageHead);
+        size_t largeBytes = 0;
+        size_t bytes = 0;
+        int start = i;
+        int j = i;
+        while (j < iovcnt) {
+            if (iov[j].iov_base == nullptr || iov[j].iov_len == 0) {
+                ++j;
+                continue;
+            }
+            const size_t len = iov[j].iov_len;
+            size_t sliceSize = 0;
+            if (UNLIKELY(len > blockPayload)) {
+                return false; /* 不支持超过一个 mini block 载荷的大IO */
+            }
+
+            if (len <= URMA_COMPOSE_TINY_IO_MAX) {
+                sliceSize = sizeof(ComposeDataSlice) + len;
+            }  else {
+                const uintptr_t addr = reinterpret_cast<uintptr_t>(iov[j].iov_base);
+                if (UNLIKELY(!pool->InRange(addr, len))) {
+                    return false; /* Compose 仅支持 pool 内的大IO */
+                }
+                if (largeBytes + len > largeLimit) {
+                    break;
+                }
+                largeBytes += len;
+                sliceSize = sizeof(ComposePtrSlice);
+            }
+            if (raw + sliceSize > sendLimit) {
+                break;
+            }
+            raw += sliceSize;
+            bytes += len;
+            ++j;
+        }
+
+        if (UNLIKELY(j == start)) {
+            return false; /* 单个合法 iov 都放不下: 不应发生 */
+        }
+        plan.Append(static_cast<int16_t>(j), TxBatchType::COMPOSE, bytes);
+        plan.totalBytes += bytes;
+        i = j;
+    }
+    return true;
+}
+
 } // namespace urma
 } // namespace ubs
 } // namespace ock

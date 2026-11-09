@@ -26,7 +26,8 @@ class UrmaIoBufferPool;
 enum class TxBatchType : uint8_t {
     INLINE = 0, /* Small path: ctrl header + payload copied inline into send_buf, WRITE_IN_BAND (WriteInline) */
     LARGE = 1,  /* Large path: page-buffer descriptors + PRE_WRITE, receiver pulls via RDMA READ (WriteLargePath) */
-    UNION = 2   /* Union small batch: payload already copied into a fresh pool mini block (WriteZeroCopy) */
+    UNION = 2,  /* Union small batch: payload already copied into a fresh pool mini block (WriteZeroCopy) */
+    COMPOSE = 3 /* Compose batch: one PRE_WRITE_COMPOSE message mixing inline tiny IO and page-buffer large IO */
 };
 
 /*
@@ -228,6 +229,33 @@ private:
     /* 处理一段连续大IO: 原样记录并批量切分; 失败返回 false */
     bool BuildLargeRun(const struct iovec *iov, int iovcnt, int &i, int &mergedCnt, TxPlan &plan,
                        const BuildContext &ctx) noexcept;
+};
+
+/*
+ * Compose implementation: pack one writev into one or more PRE_WRITE_COMPOSE messages. In each
+ * message every valid iov becomes one segment, in original order:
+ *  - iov_len <= URMA_COMPOSE_TINY_IO_MAX (100B): ComposeDataSlice, payload copied inline
+ *    into the control message;
+ *  - otherwise: ComposePtrSlice, zero-copy pool block pulled by the peer via RDMA READ.
+ * Per message limits (runtime configurable): large-IO bytes <= UBS_COMPOSE_MAX_LARGE_64K_UNITS
+ * * 64KB (default 64 -> 4MB) and send_buf occupancy <= UBS_COMPOSE_MAX_SEND_BUF_UNITS * 128B
+ * (default 16 -> 2KB, including every segment header
+ * and inline payload). Non-pool large iovs and iovs larger than one mini block payload are not
+ * supported, so Build rejects them. The first segment type goes into UrmaMessageHead::reserved
+ * (low 2 bits); every later type is carried by the previous segment's `next` field.
+ */
+class ComposeTxPlanBuilder : public TxPlanBuilder {
+public:
+    static ComposeTxPlanBuilder &Instance() noexcept
+    {
+        static ComposeTxPlanBuilder instance;
+        return instance;
+    }
+
+    bool Build(const struct iovec *iov, int iovcnt, TxPlan &plan) noexcept override;
+
+private:
+    ComposeTxPlanBuilder() = default;
 };
 
 } // namespace urma

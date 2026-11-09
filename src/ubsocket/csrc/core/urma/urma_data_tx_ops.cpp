@@ -575,6 +575,201 @@ ssize_t UrmaTxOps::WriteLargeIO(const SocketPtr &sock, const iovec *iov, int iov
     return ret;
 }
 
+ssize_t UrmaTxOps::WriteCompose(const SocketPtr &sock, const iovec *iov, int iovcnt, size_t total,
+                                uint32_t flags) noexcept
+{
+    (void)flags;
+    auto urma_sock = dynamic_cast<UrmaSocket *>(sock.Get());
+    if (UNLIKELY(urma_sock == nullptr || urma_sock->send_buf_ == nullptr)) {
+        errno = ENOTCONN;
+        return -1;
+    }
+    auto allocator = UrmaBackend::Instance().GetAllocator();
+    if (UNLIKELY(allocator == nullptr)) {
+        errno = ENOTCONN;
+        return -1;
+    }
+
+    /* 先统计段数、内联段字节与消息总长度，用于一次性分配 send_buf */
+    size_t raw = sizeof(UrmaMessageHead);
+    int sliceCount = 0;
+    int largeCount = 0;
+    for (int i = 0; i < iovcnt; ++i) {
+        if (iov[i].iov_base == nullptr || iov[i].iov_len == 0) {
+            continue;
+        }
+        const size_t len = iov[i].iov_len;
+        if (len <= URMA_COMPOSE_TINY_IO_MAX) {
+            raw += sizeof(ComposeDataSlice) + len;
+        } else {
+            raw += sizeof(ComposePtrSlice);
+            ++largeCount;
+        }
+        ++sliceCount;
+    }
+    if (UNLIKELY(sliceCount == 0)) {
+        return 0;
+    }
+
+    auto block_refs_ptr = new (std::nothrow) std::vector<BlockRef>(static_cast<size_t>(largeCount));
+    if (UNLIKELY(block_refs_ptr == nullptr)) {
+        errno = EAGAIN;
+        return -1;
+    }
+    auto &block_refs = *block_refs_ptr;
+
+    const uint32_t unit = UrmaSetting::URMA_SND_BUFF_ALLOC_UNIT;
+    const size_t alloc_size = URMA_ROUND_UP_TO_UNIT(raw, unit);
+    uint64_t buf_offset = 0;
+    if (UNLIKELY(!urma_sock->send_buf_->Allocate(alloc_size, buf_offset))) {
+        delete block_refs_ptr;
+        ClearWritableIfBlocked(sock);
+        errno = EAGAIN;
+        return -1;
+    }
+
+    auto releaseSendBuf = [&]() {
+        urma_sock->send_buf_->Release(buf_offset, alloc_size);
+    };
+
+    SgeContext ctx;
+    SetupSgeContext(urma_sock, buf_offset, alloc_size, ctx);
+
+    auto seq_no = __atomic_fetch_add(&seq_gen_, 1U, __ATOMIC_RELAXED);
+    const auto request_id = (static_cast<uint64_t>(fd_) << 32) | (seq_no & 0xFFFFFFFFUL);
+
+    char *dst = reinterpret_cast<char *>(ctx.src_sges[0].addr);
+    auto *head = reinterpret_cast<UrmaMessageHead *>(dst);
+    head->request_id = request_id;
+    head->sequence_no = seq_no;
+    head->flags = 0;
+    head->data_offset = 0;
+    head->message_size = static_cast<uint16_t>(alloc_size);
+    head->data_count = static_cast<uint32_t>(sliceCount);
+    head->reserved = 0; /* 低 2 位存第一段类型 */
+    head->user_ctx = 0;
+
+    /* 段类型只有在本段编码后才可知，先记下上一段位置，遇到下一段时回填 next */
+    struct PrevSlice {
+        bool valid;
+        bool small;
+        uint32_t offset;
+        uint32_t size;
+        uint64_t addr;
+        uint32_t flags;
+    };
+    PrevSlice prev = {false, false, 0, 0, 0, 0};
+    bool first = true;
+    auto patchPrevNextSliceType = [&](uint8_t nextType) {
+        if (!prev.valid) {
+            return;
+        }
+        char *const p = dst + prev.offset;
+        if (prev.small) {
+            ComposeDataSlice seg{};
+            seg.size = static_cast<uint16_t>(prev.size);
+            seg.nextSliceType = nextType;
+            memcpy(p, &seg, sizeof(ComposeDataSlice));
+        } else {
+            ComposePtrSlice seg{};
+            seg.addr = prev.addr;
+            seg.size = prev.size;
+            seg.next = nextType;
+            seg.flags = prev.flags;
+            memcpy(p, &seg, sizeof(seg));
+        }
+        prev.valid = false;
+    };
+
+    char *p = dst + sizeof(UrmaMessageHead);
+    uint32_t largeIdx = 0;
+    auto socket_ctx = urma_sock->GetContext();
+    for (int i = 0; i < iovcnt; ++i) {
+        if (iov[i].iov_base == nullptr || iov[i].iov_len == 0) {
+            continue;
+        }
+        const size_t len = iov[i].iov_len;
+        const uint32_t segOffset = static_cast<uint32_t>(p - dst);
+        if (len <= URMA_COMPOSE_TINY_IO_MAX) {
+            patchPrevNextSliceType(COMPOSE_SLICE_DATA);
+            if (first) {
+                head->reserved = COMPOSE_SLICE_DATA;
+                first = false;
+            }
+            ComposeDataSlice seg{};
+            seg.size = static_cast<uint16_t>(len);
+            seg.nextSliceType = COMPOSE_SLICE_END;
+            memcpy(p, &seg, sizeof(ComposeDataSlice));
+            memcpy(p + sizeof(ComposeDataSlice), iov[i].iov_base, len);
+            p += sizeof(ComposeDataSlice) + len;
+            prev = PrevSlice{true, true, segOffset, static_cast<uint32_t>(len), 0, 0};
+            continue;
+        }
+
+        const uintptr_t addr = reinterpret_cast<uintptr_t>(iov[i].iov_base);
+        const uintptr_t block_head = allocator->get_mini_block_head(addr);
+        auto *local_seg = allocator->get_local_target_seg(socket_ctx, addr);
+        if (UNLIKELY(block_head == 0 || local_seg == nullptr)) {
+            releaseSendBuf();
+            delete block_refs_ptr;
+            errno = EINVAL;
+            ClearWritableIfBlocked(sock);
+            return -1;
+        }
+        patchPrevNextSliceType(COMPOSE_SLICE_PTR);
+        if (first) {
+            head->reserved = COMPOSE_SLICE_PTR;
+            first = false;
+        }
+        const uint32_t token = local_seg->seg.token_id;
+        ComposePtrSlice seg{};
+        seg.addr = addr;
+        seg.size = static_cast<uint32_t>(len);
+        seg.next = COMPOSE_SLICE_END;
+        seg.flags = token;
+        memcpy(p, &seg, sizeof(seg));
+        p += sizeof(seg);
+
+        block_refs[largeIdx].block = reinterpret_cast<Block *>(block_head);
+        block_refs[largeIdx].offset = static_cast<uint32_t>(addr - (block_head + sizeof(Block)));
+        block_refs[largeIdx].length = static_cast<uint32_t>(len);
+        ++largeIdx;
+        prev = PrevSlice{true, false, segOffset, static_cast<uint32_t>(len), addr, token};
+    }
+
+    if (largeIdx == 0) {
+        delete block_refs_ptr;
+        block_refs_ptr = nullptr;
+    } else {
+        block_refs.resize(largeIdx);
+        head->user_ctx = reinterpret_cast<uintptr_t>(block_refs_ptr);
+        for (auto &ref : block_refs) {
+            ref.block->IncRef();
+        }
+    }
+
+    head->trace_time = ubsocket_get_timeNs();
+    WriteImmData imm_data{PRE_WRITE_COMPOSE, buf_offset / unit};
+    urma_rw_wr_t rw = {.src = ctx.src_sg, .dst = ctx.dst_sg, .target_hint = 0, .notify_data = imm_data.data};
+    auto user_ctx = SenderCRContext{CTRL_DATA_REQUEST, seq_no, fd_, urma_sock->CqeGeneration()}.value;
+    auto urma_ret =
+        urma_sock->jetty_->PostWriteImm(rw, user_ctx, seq_no % (urma_sock->CalcRxTxQueueDepth() / 4) == 0 ? 1 : 0);
+    if (UNLIKELY(urma_ret != URMA_SUCCESS)) {
+        head->user_ctx = 0;
+        releaseSendBuf();
+        if (block_refs_ptr != nullptr) {
+            for (auto &ref : block_refs) {
+                ref.block->DecRef();
+            }
+            delete block_refs_ptr;
+        }
+        ClearWritableIfBlocked(sock);
+        errno = EAGAIN;
+        return -1;
+    }
+    return static_cast<ssize_t>(total);
+}
+
 ssize_t UrmaTxOps::ExecuteTxPlan(const SocketPtr &sock, const struct iovec *iov, const TxPlan &plan,
                                  uint32_t flags) noexcept
 {
@@ -592,6 +787,8 @@ ssize_t UrmaTxOps::ExecuteTxPlan(const SocketPtr &sock, const struct iovec *iov,
         } else if (batch.type == TxBatchType::UNION) {
             /* Union 小IO聚合批: 数据已在新建的 pool block 中, 直接零拷贝发送 */
             ret = WriteZeroCopy(sock, iov + startPos, count, batch.bytes, flags);
+        } else if (batch.type == TxBatchType::COMPOSE) {
+            ret = WriteCompose(sock, iov + startPos, count, batch.bytes, flags);
         } else {
             ret = WriteLargePath(sock, iov + startPos, count, batch.bytes, flags);
         }

@@ -650,6 +650,7 @@ void UrmaSocket::HandleRecvCqe(const WriteImmData &imm)
             HandlePostWrite(imm);
             break;
         case WRITE_IN_BAND:
+        case PRE_WRITE_COMPOSE:
             HandleWriteInBand(imm);
             break;
         case WRITE_IN_BAND_ACK:

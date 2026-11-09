@@ -39,6 +39,99 @@ public:
 private:
     pthread_spinlock_t *lock_;
 };
+
+/* ---- PRE_WRITE_COMPOSE parsing / materialization helpers ---- */
+
+struct ComposeParsedSeg {
+    uint8_t type;
+    uint32_t size;
+    size_t logicalOffset;
+    const uint8_t *inlineData; /* small segments only */
+    uint64_t addr;             /* large segments only */
+    uint32_t flags;            /* large segments only */
+};
+
+/* Walks the segment chain (first type in head.reserved low 2 bits, then each segment's next). */
+bool ParseComposeChain(const uint8_t *base, uint32_t bufSize, uint64_t recvOffset, uint32_t segCount,
+                       std::vector<ComposeParsedSeg> &segs, size_t &totalLogical) noexcept
+{
+    const auto *end = base + bufSize;
+    if (UNLIKELY(segCount == 0 || segCount > 1024 || recvOffset + sizeof(UrmaMessageHead) > bufSize)) {
+        return false;
+    }
+    const auto *head = reinterpret_cast<const UrmaMessageHead *>(base + recvOffset);
+    const uint8_t *p = base + recvOffset + sizeof(UrmaMessageHead);
+    uint8_t type = static_cast<uint8_t>(head->reserved & 0x3U);
+
+    totalLogical = 0;
+    segs.clear();
+    segs.reserve(segCount);
+    for (uint32_t i = 0; i < segCount; ++i) {
+        ComposeParsedSeg seg{};
+        if (type == COMPOSE_SLICE_DATA) {
+            if (UNLIKELY(p + sizeof(ComposeDataSlice) > end)) {
+                return false;
+            }
+            ComposeDataSlice hdr{};
+            std::memcpy(&hdr, p, sizeof(ComposeDataSlice));
+            const uint32_t size = hdr.size;
+            if (UNLIKELY(p + sizeof(ComposeDataSlice) + size > end)) {
+                return false;
+            }
+            seg.type = type;
+            seg.size = size;
+            seg.logicalOffset = totalLogical;
+            seg.inlineData = p + sizeof(ComposeDataSlice);
+            p += sizeof(ComposeDataSlice) + size;
+            totalLogical += size;
+            type = static_cast<uint8_t>(hdr.nextSliceType);
+        } else if (type == COMPOSE_SLICE_PTR) {
+            if (UNLIKELY(p + sizeof(ComposePtrSlice) > end)) {
+                return false;
+            }
+            ComposePtrSlice desc{};
+            std::memcpy(&desc, p, sizeof(desc));
+            seg.type = type;
+            seg.size = desc.size;
+            seg.logicalOffset = totalLogical;
+            seg.addr = desc.addr;
+            seg.flags = desc.flags;
+            p += sizeof(desc);
+            totalLogical += desc.size;
+            type = static_cast<uint8_t>(desc.next);
+        } else {
+            return false;
+        }
+        segs.push_back(seg);
+    }
+    return true;
+}
+
+/* Copies src into the block chain at an absolute logical offset (used for inline small data). */
+bool CopyIntoBlockChain(Block *head, size_t offset, const void *src, size_t len) noexcept
+{
+    if (len == 0) {
+        return true;
+    }
+    auto *block = head;
+    size_t skip = offset;
+    while (block != nullptr && skip >= block->cap) {
+        skip -= block->cap;
+        block = block->GetNext();
+    }
+    const auto *s = static_cast<const uint8_t *>(src);
+    size_t copied = 0;
+    while (block != nullptr && copied < len) {
+        const size_t n = std::min(static_cast<size_t>(block->cap) - skip, len - copied);
+        std::memcpy(block->data + skip, s + copied, n);
+        copied += n;
+        skip = 0;
+        if (copied < len) {
+            block = block->GetNext();
+        }
+    }
+    return copied == len;
+}
 } // namespace
 
 UrmaRxOps::UrmaRxOps(int fd) : fd_(fd), rx_dispatcher_(CreateUrmaRxDispatcher())
@@ -256,6 +349,13 @@ Result UrmaRxOps::ProcessDataReached(const SocketPtr &sock, uint64_t seq_no, uin
         auto res = IssueReadRequest(sock, seq_no, write_imm, *slot);
         if (UNLIKELY(res != UBS_OK)) {
             /* Keep the slot reusable by a retransmit, matching the old IDLE-slot reuse behavior. */
+            RemoveSlot(slot);
+        }
+        return res;
+    }
+    if (imm_data.ubsocket.opcode == PRE_WRITE_COMPOSE) {
+        auto res = IssueComposeReadRequest(sock, seq_no, write_imm, *slot);
+        if (UNLIKELY(res != UBS_OK)) {
             RemoveSlot(slot);
         }
         return res;
@@ -516,6 +616,9 @@ ssize_t UrmaRxOps::ReadVOnce(const SocketPtr &sock, const struct iovec *iov, int
         has_data = true;
         bool fully_consumed;
         if (imm_data.ubsocket.opcode == PRE_WRITE) {
+            fully_consumed = ConsumeBlockData(sock, *slot, w, flags);
+        } else if (imm_data.ubsocket.opcode == PRE_WRITE_COMPOSE) {
+            /* 组合消息在 RECEIVED 时已物化为本地 block 链（小段拷贝 + 大段 READ），按块链顺序消费 */
             fully_consumed = ConsumeBlockData(sock, *slot, w, flags);
         } else {
             fully_consumed = ConsumeInlineData(sock, *slot, w, flags);
@@ -789,6 +892,164 @@ void UrmaRxOps::ImportRemoteSegments(const SocketPtr &sock, uint32_t data_count,
                                                       urma_socket->remote_uasid_, buf->addr, buf->flags);
         if (UNLIKELY(ret != UBS_OK)) {
             UBS_SLOG_ERR("ImportRemoteSegments: store remote target seg failed, flags=" << std::dec << buf->flags);
+            return;
+        }
+    }
+}
+
+Result UrmaRxOps::IssueComposeReadRequest(const SocketPtr &sock, uint64_t seq_no, uint64_t write_imm,
+                                          DataSlot &slot) noexcept
+{
+    WriteImmData imm_data{write_imm};
+    auto urma_sock = static_cast<UrmaSocket *>(sock.Get());
+    const auto offset = imm_data.ubsocket.buffer_offset * UrmaSetting::URMA_SND_BUFF_ALLOC_UNIT;
+    if (UNLIKELY(offset + sizeof(UrmaMessageHead) > urma_sock->recv_buf_size_)) {
+        UBS_VLOG_ERR("socket(%d) compose seq(%lu) invalid ctrl offset(%lu)", sock->Fd(), seq_no,
+                     static_cast<unsigned long>(offset));
+        return UBS_ERROR;
+    }
+    auto *head = reinterpret_cast<UrmaMessageHead *>(urma_sock->recv_buf_addr_ + offset);
+
+    std::vector<ComposeParsedSeg> parsed;
+    size_t totalLogical = 0;
+    const auto *recv_base = reinterpret_cast<const uint8_t *>(urma_sock->recv_buf_addr_);
+    if (UNLIKELY(
+            !ParseComposeChain(recv_base, urma_sock->recv_buf_size_, offset, head->data_count, parsed, totalLogical))) {
+        UBS_VLOG_ERR("socket(%d) compose seq(%lu) parse segment chain failed", sock->Fd(), seq_no);
+        return UBS_ERROR;
+    }
+    if (UNLIKELY(parsed.empty())) {
+        UBS_VLOG_ERR("socket(%d) compose seq(%lu) has no segment", sock->Fd(), seq_no);
+        return UBS_ERROR;
+    }
+
+    /* 把整条逻辑载荷物化到本地 block 链：小段立即从 recv_buf 拷入，大段稍后由 RDMA READ 写入
+     * 对应的逻辑偏移。这样 POST_WRITE 可以在 READ 完成时立即回，不必等应用消费掉内联小段。 */
+    auto *head_block = AllocBlocksForReq(static_cast<uint32_t>(totalLogical));
+    if (UNLIKELY(head_block == nullptr)) {
+        UBS_VLOG_ERR("socket(%d) compose seq(%lu) allocate(%zu) failed", sock->Fd(), seq_no, totalLogical);
+        return UBS_ERROR;
+    }
+    slot.data_block = head_block;
+
+    std::vector<ComposeLargeSeg> largeSegs;
+    for (const auto &seg : parsed) {
+        if (seg.type == COMPOSE_SLICE_DATA) {
+            if (UNLIKELY(!CopyIntoBlockChain(head_block, seg.logicalOffset, seg.inlineData, seg.size))) {
+                ReleaseBlockInSlot(slot);
+                UBS_VLOG_ERR("socket(%d) compose seq(%lu) copy inline segment failed", sock->Fd(), seq_no);
+                return UBS_ERROR;
+            }
+        } else {
+            largeSegs.push_back({seg.addr, seg.size, seg.flags, seg.logicalOffset});
+        }
+    }
+
+    if (largeSegs.empty()) {
+        /* 全部是内联小段：已物化到本地 block，直接回 POST_WRITE 并置为可读 */
+        ResponseCtrlMessage(sock, POST_WRITE, imm_data.ubsocket.buffer_offset, 0);
+        SpinGuard guard(&slot_lock_);
+        slot.rx_state.store(URMA_RX_STS_DATA_READY, std::memory_order_release);
+        return UBS_OK;
+    }
+
+    ImportComposeRemoteSegments(sock, largeSegs);
+    auto allocator = UrmaBackend::Instance().GetAllocator();
+    auto *remote_segs = urma_sock->remote_target_segs_.Get();
+    if (UNLIKELY(remote_segs == nullptr)) {
+        ReleaseBlockInSlot(slot);
+        return UBS_ERROR;
+    }
+    const auto user_ctx = SenderCRContext{READ_DATA_REQUEST, seq_no, urma_sock->Fd(), urma_sock->CqeGeneration()}.value;
+    BuildReadWrCtx build_ctx{allocator, urma_sock, user_ctx};
+    BuildComposeReadWrs(largeSegs, head_block, build_ctx);
+    if (UNLIKELY(build_ctx.wrs.empty())) {
+        ReleaseBlockInSlot(slot);
+        UBS_VLOG_ERR("socket(%d) compose seq(%lu) build read wrs failed", sock->Fd(), seq_no);
+        return UBS_ERROR;
+    }
+
+    urma_jfs_wr_t *bad_wr = nullptr;
+    slot.start_read_time = ubsocket_get_timeNs();
+    auto ret = urma_sock->jetty_->PostSendWr(&build_ctx.wrs[0], &bad_wr);
+    if (UNLIKELY(ret != URMA_SUCCESS)) {
+        ReleaseBlockInSlot(slot);
+        UBS_VLOG_ERR("socket(%d) compose seq(%lu) post read failed: %d", sock->Fd(), seq_no, ret);
+        return UBS_ERROR;
+    }
+    SpinGuard guard(&slot_lock_);
+    slot.rx_state.store(URMA_RX_STS_READING, std::memory_order_release);
+    return UBS_OK;
+}
+
+void UrmaRxOps::BuildComposeReadWrs(const std::vector<ComposeLargeSeg> &largeSegs, Block *head_block,
+                                    BuildReadWrCtx &ctx) noexcept
+{
+    Block *local_block = head_block;
+    size_t block_start = 0; /* logical offset of local_block's first byte */
+    for (const auto &seg : largeSegs) {
+        size_t dest = seg.logicalOffset;
+        while (local_block != nullptr && block_start + local_block->cap <= dest) {
+            block_start += local_block->cap;
+            local_block = local_block->GetNext();
+        }
+        size_t done = 0;
+        while (local_block != nullptr && done < seg.size) {
+            const size_t in_block = dest + done - block_start;
+            const size_t n =
+                std::min(static_cast<size_t>(seg.size) - done, static_cast<size_t>(local_block->cap) - in_block);
+            ctx.src_sges.emplace_back();
+            ctx.dst_sges.emplace_back();
+            auto &src = ctx.src_sges.back();
+            auto &dst = ctx.dst_sges.back();
+            src.addr = seg.addr + done;
+            src.len = static_cast<uint32_t>(n);
+            src.tseg = ctx.allocator->get_remote_target_seg(ctx.urma_sock->remote_target_segs_, seg.addr);
+            if (UNLIKELY(src.tseg == nullptr)) {
+                ctx.wrs.clear();
+                return;
+            }
+            dst.addr = reinterpret_cast<uintptr_t>(local_block->data) + in_block;
+            dst.len = static_cast<uint32_t>(n);
+            dst.tseg = ctx.allocator->get_local_target_seg(ctx.urma_sock->GetContext(),
+                                                           reinterpret_cast<uintptr_t>(local_block->data));
+            urma_jfs_wr_t wr = {};
+            wr.opcode = URMA_OPC_READ;
+            wr.user_ctx = 0;
+            wr.flag.bs.complete_enable = 0;
+            ctx.wrs.push_back(wr);
+            done += n;
+            if (in_block + n >= local_block->cap) {
+                block_start += local_block->cap;
+                local_block = local_block->GetNext();
+            }
+        }
+    }
+
+    for (size_t i = 0; i < ctx.wrs.size(); ++i) {
+        ctx.wrs[i].rw.src = {.sge = &ctx.src_sges[i], .num_sge = 1};
+        ctx.wrs[i].rw.dst = {.sge = &ctx.dst_sges[i], .num_sge = 1};
+        if (i + 1 < ctx.wrs.size()) {
+            ctx.wrs[i].next = &ctx.wrs[i + 1];
+        } else {
+            ctx.wrs[i].user_ctx = ctx.user_ctx;
+            ctx.wrs[i].flag.bs.complete_enable = 1;
+        }
+    }
+}
+
+void UrmaRxOps::ImportComposeRemoteSegments(const SocketPtr &sock,
+                                            const std::vector<ComposeLargeSeg> &largeSegs) noexcept
+{
+    auto urma_socket = static_cast<UrmaSocket *>(sock.Get());
+    auto allocator = UrmaBackend::Instance().GetAllocator();
+    auto remote_segs = urma_socket->remote_target_segs_;
+    for (const auto &seg : largeSegs) {
+        auto ret = allocator->store_remote_target_seg(urma_socket->context_, remote_segs, urma_socket->peer_node_.eid,
+                                                      urma_socket->remote_uasid_, seg.addr, seg.flags);
+        if (UNLIKELY(ret != UBS_OK)) {
+            UBS_SLOG_ERR("ImportComposeRemoteSegments: store remote target seg failed, flags=" << std::dec
+                                                                                               << seg.flags);
             return;
         }
     }

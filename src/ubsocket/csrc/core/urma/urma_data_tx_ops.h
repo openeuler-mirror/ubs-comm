@@ -141,6 +141,14 @@ private:
     ssize_t WriteLargeIO(const SocketPtr &sock, const iovec *iov, int iovcnt, size_t total, uint32_t flags) noexcept;
 
     /*
+     * Compose path: encode one PRE_WRITE_COMPOSE control message mixing small inline segments and
+     * page-buffer descriptors (one segment per valid iov, original order), post it via
+     * WRITE_IN_BAND and keep the referenced blocks alive until POST_WRITE returns.
+     * Returns: total logical bytes committed, or -1 with errno set.
+     */
+    ssize_t WriteCompose(const SocketPtr &sock, const iovec *iov, int iovcnt, size_t total, uint32_t flags) noexcept;
+
+    /*
      * Batch executor: walks the send plan in order and dispatches each batch by type —
      * INLINE via WriteInline, LARGE via WriteLargePath. Batch k spans [prev endPos, endPos),
      * the first batch starts at 0; batch intervals may carry null/empty iovs which every
