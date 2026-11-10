@@ -428,6 +428,8 @@ Result UrmaBackend::InitIoBufPool() noexcept
 
     io_buff_pool_ = tmp_io_buf_pool;
     g_zcopy_allocator = io_buff_pool_.Get();
+    UBS_VLOG_INFO("io buf pool mini_block_size_kb=%u page_type=%s", options.mini_block_size_kb,
+                  UrmaSetting::UBS_BUF_PAGE_TYPE.c_str());
 
     return UBS_OK;
 }
