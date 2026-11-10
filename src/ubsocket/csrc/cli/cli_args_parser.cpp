@@ -9,7 +9,9 @@
 
 #include "cli_args_parser.h"
 
+#include <cerrno>
 #include <cstdint>
+#include <cstdlib>
 
 namespace Statistics {
 
@@ -30,12 +32,14 @@ bool CLIArgsParser::Parse(int argc, char *argv[], ParsedArgs &args)
     while ((opt = getopt_long(argc, argv, "hwp:t:e:v:", options, nullptr)) != -1) {
         switch (opt) {
             case 'p': {
-                int pid = static_cast<int>(strtol(optarg, nullptr, 10));
-                if (pid < 0 || pid > INT32_MAX) {
-                    CLI_LOG("Invalid pid %d\n", pid);
+                char *endPtr = nullptr;
+                errno = 0;
+                long pid = strtol(optarg, &endPtr, 10);
+                if (errno != 0 || endPtr == optarg || *endPtr != '\0' || pid < 0 || pid > INT32_MAX) {
+                    CLI_LOG("Invalid pid %s\n", optarg);
                     return false;
                 }
-                args.pid = pid;
+                args.pid = static_cast<int>(pid);
                 break;
             }
             case 'w':

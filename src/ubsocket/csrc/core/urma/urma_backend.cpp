@@ -41,7 +41,10 @@ void UrmaLog(int level, char *message)
         UBS_LOG_STREAM_RAW(new_level, message);
     } else {
         static const char *OTHER_LEVEL[] = {"EMERG", "ALERT", "CRIT"};
-        UBS_LOG_STREAM_RAW(LogLevel::LEVEL_ERR, OTHER_LEVEL[level % (sizeof(OTHER_LEVEL))] << ", " << message);
+        constexpr uint32_t otherLevelSize = sizeof(OTHER_LEVEL) / sizeof(OTHER_LEVEL[0]);
+        /* 显式无符号转换: 负数 level 取模后索引仍落在 [0, otherLevelSize) 内 */
+        UBS_LOG_STREAM_RAW(LogLevel::LEVEL_ERR,
+                           OTHER_LEVEL[static_cast<uint32_t>(level) % otherLevelSize] << ", " << message);
     }
 }
 

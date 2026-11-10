@@ -256,3 +256,55 @@ TEST_F(UbsocketSendRecvTest, ManagedRecvWaitAllLoopAndDontWaitMapping)
     raw->GetRx()->rx_ops_ = nullptr;
     delete rxOps;
 }
+
+/* 回归: Recv 入口必须先拒绝 null buf + len>0, 不得在 RAW 路径透传或在 managed 路径做指针运算 */
+TEST_F(UbsocketSendRecvTest, Recv_NullBufWithLen_ReturnsEINVAL)
+{
+    auto raw = MakeRef<TestSocket>(TEST_FD, SocketType::SOCK_TYPE_URMA);
+    raw->State(SOCK_STAT_ESTABLISHED);
+    SocketPtr sock = RefStaticCast<Socket>(raw);
+
+    errno = 0;
+    EXPECT_EQ(-1, raw->Recv(sock, nullptr, 16, 0));
+    EXPECT_EQ(EINVAL, errno);
+
+    errno = 0;
+    EXPECT_EQ(-1, raw->Recv(sock, nullptr, 16, MSG_DONTWAIT | MSG_WAITALL));
+    EXPECT_EQ(EINVAL, errno);
+}
+
+/* 回归: DataRx::ReadV 在 trace 日志访问 iov[0] 之前必须先完成 iov 判空 */
+TEST_F(UbsocketSendRecvTest, ReadV_NullIov_ReturnsEINVAL)
+{
+    auto raw = MakeRef<TestSocket>(TEST_FD, SocketType::SOCK_TYPE_URMA);
+    raw->State(SOCK_STAT_ESTABLISHED);
+    SocketPtr sock = RefStaticCast<Socket>(raw);
+
+    errno = 0;
+    EXPECT_EQ(-1, raw->GetRx()->ReadV(sock, nullptr, 0, 0));
+    EXPECT_EQ(EINVAL, errno);
+}
+
+/* 回归: len == 0 时 buf 为 null 属于合法 POSIX 语义(返回0), 不得被新校验误伤 */
+TEST_F(UbsocketSendRecvTest, Recv_NullBufWithZeroLen_ReturnsZero)
+{
+    auto raw = MakeRef<TestSocket>(TEST_FD, SocketType::SOCK_TYPE_URMA);
+    raw->State(SOCK_STAT_ESTABLISHED);
+    SocketPtr sock = RefStaticCast<Socket>(raw);
+
+    errno = 0;
+    EXPECT_EQ(0, raw->Recv(sock, nullptr, 0, 0));
+}
+
+/* 回归: iov 非空且 iovcnt>0 但 iov[i].iov_base 为 null 时, 循环内校验须返回 EINVAL */
+TEST_F(UbsocketSendRecvTest, ReadV_NullIovBase_ReturnsEINVAL)
+{
+    auto raw = MakeRef<TestSocket>(TEST_FD, SocketType::SOCK_TYPE_URMA);
+    raw->State(SOCK_STAT_ESTABLISHED);
+    SocketPtr sock = RefStaticCast<Socket>(raw);
+
+    struct iovec iov = {nullptr, 16};
+    errno = 0;
+    EXPECT_EQ(-1, raw->GetRx()->ReadV(sock, &iov, 1, 0));
+    EXPECT_EQ(EINVAL, errno);
+}
