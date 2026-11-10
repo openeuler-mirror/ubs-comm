@@ -83,7 +83,7 @@ enum ProfilingTPId : uint32_t {
     ___URMA_EVENT_CLOSED,    // socket closed notify
     __URMA_DEAL_EPOLL_EVENT, // epoll事件处理用时
 
-    // tx plan builder 选择次数（success_count 即次数）；TPS = TX Plan Select
+    // UBS_TX_PLAN_MODE=auto 时的 plan_builder 选择次数（success_count）；TPS = TX Plan Select
     _URMA_TPS_THR, // threshold
     _URMA_TPS_MRG, // merge
     _URMA_TPS_CMP, // compose

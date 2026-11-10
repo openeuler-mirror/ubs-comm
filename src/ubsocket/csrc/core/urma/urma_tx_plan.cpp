@@ -370,19 +370,16 @@ void RecordBuilderSelection(TxPlanBuilder *builder) noexcept
 }
 } // namespace
 
-TxPlanBuilder *SelectTxPlanBuilder(size_t tinyCnt, size_t smallCnt, size_t mediumCnt, size_t largeCnt, size_t totalCnt,
-                                   TxPlanBuilder *fallback) noexcept
+TxPlanBuilder *SelectTxPlanBuilder(size_t tinyCnt, size_t smallCnt, size_t mediumCnt, size_t totalCnt) noexcept
 {
-    TxPlanBuilder *selected = fallback;
+    TxPlanBuilder *selected = &ThresholdTxPlanBuilder::Instance();
     if (totalCnt != 0) {
         if (Dominates(tinyCnt, totalCnt)) {
             selected = &ComposeTxPlanBuilder::Instance();
         } else if (Dominates(tinyCnt + smallCnt, totalCnt)) {
             selected = &ThresholdTxPlanBuilder::Instance();
-        } else if (Dominates(tinyCnt + mediumCnt, totalCnt)) {
+        } else if (Dominates(tinyCnt + smallCnt + mediumCnt, totalCnt)) {
             selected = &MergeTxPlanBuilder::Instance();
-        } else if (Dominates(tinyCnt + largeCnt, totalCnt)) {
-            selected = &ThresholdTxPlanBuilder::Instance();
         }
     }
     RecordBuilderSelection(selected);

@@ -309,12 +309,19 @@ ssize_t UrmaTxOps::WriteVOnce(const SocketPtr &sock, const struct iovec *iov, in
      * batch plan (one traversal). The plan container is ThreadLocal, zero heap allocation. */
     TxPlan &plan = TxPlan::Local();
     auto &pre = DataTxPreprocess::GetInstance();
-    TxPlanBuilder *builder = SelectTxPlanBuilder(pre.tinyIovCnt, pre.smallIovCnt, pre.mediumIovCnt, pre.largeIovCnt,
-                                                 static_cast<size_t>(pre.realIovCnt), plan_builder_);
+    TxPlanBuilder *builder = plan_builder_;
+    if (UNLIKELY(UrmaSetting::UBS_TX_PLAN_MODE == TxPlanMode::AUTO)) {
+        builder = SelectTxPlanBuilder(pre.tinyIovCnt, pre.smallIovCnt, pre.mediumIovCnt,
+                                      static_cast<size_t>(pre.realIovCnt));
+    }
     if (UNLIKELY(!builder->Build(iov, iovcnt, plan))) {
-        UBS_VLOG_ERR("writev on urma socket(%d) iovcnt(%d) failed to build tx plan", sock->Fd(), iovcnt);
-        errno = EINVAL; /* plan build rejected the input */
-        return -1;
+        /* A builder that cannot handle this input falls back to the threshold strategy. */
+        if (UNLIKELY(builder == &ThresholdTxPlanBuilder::Instance() ||
+                     !ThresholdTxPlanBuilder::Instance().Build(iov, iovcnt, plan))) {
+            UBS_VLOG_ERR("writev on urma socket(%d) iovcnt(%d) failed to build tx plan", sock->Fd(), iovcnt);
+            errno = EINVAL; /* plan build rejected the input */
+            return -1;
+        }
     }
 
     /* Builders that rewrite the caller's list (Merge) put the coalesced entries into

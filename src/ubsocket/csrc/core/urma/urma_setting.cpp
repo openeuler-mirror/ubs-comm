@@ -62,10 +62,10 @@ uint32_t UrmaSetting::UBS_CONNECTS_BUF_DEFAULT_KB = 128;
 uint32_t UrmaSetting::UBS_INLINE_DATA_THRESHOLD = 2048; /* inline budget in bytes (incl. header); effective dispatch threshold = value - URMA_INLINE_MESSAGE_CTRL_COST (default 2048-48=2000, the historical behavior) */
 uint32_t UrmaSetting::UBS_WRITE_LARGE_THRESHOLD = 64; /* large-iov batching threshold in ThresholdTxPlanBuilder; 0 = flush each large iov individually */
 uint32_t UrmaSetting::UBS_WRITE_SMALL_THRESHOLD = 16; /* small-iov merge cap in ThresholdTxPlanBuilder: an INLINE batch holds at most this many iovs */
-/* compose: send_buf units (128B each) per message, 16 -> 2KB */
-uint32_t UrmaSetting::UBS_COMPOSE_MAX_SEND_BUF_UNITS = 16;
-/* compose: large-IO payload cap per message in 64KB units, 64 -> 4MB */
-uint32_t UrmaSetting::UBS_COMPOSE_MAX_LARGE_64K_UNITS = 64;
+/* compose: send_buf units (128B each) per message, 8 -> 1KB */
+uint32_t UrmaSetting::UBS_COMPOSE_MAX_SEND_BUF_UNITS = 8;
+/* compose: large-IO payload cap per message in 64KB units, 16 -> 1MB */
+uint32_t UrmaSetting::UBS_COMPOSE_MAX_LARGE_64K_UNITS = 16;
 /* send plan builder selection from UBS_TX_PLAN_MODE: threshold | merge | compose */
 TxPlanMode UrmaSetting::UBS_TX_PLAN_MODE = TxPlanMode::THRESHOLD;
 uint32_t UrmaSetting::UBS_TX_MERGE_MAX_IOVCNT = 8; /* merge 模式: writev iov 个数下限, 小于则跳过 merge 回退 threshold 原始流程 */
@@ -107,7 +107,7 @@ void UrmaSetting::AddRules()
     /* str enum rules: name, required, enum */
     StrEnumRule rules_str_enum[] = {{ENV_URMA_BUF_PAGE_TYPE, false, "large|tiny"},
                                     {ENV_URMA_EPOLL_HANDLE_MODE, false, "poller|epoll"},
-                                    {ENV_UBS_TX_PLAN_MODE, false, "threshold|merge|compose"}};
+                                    {ENV_UBS_TX_PLAN_MODE, false, "threshold|merge|compose|auto"}};
 
     /* str not empty rules: name, required */
     StrNotEmptyRule rules_str_not_empty[] = {{ENV_URMA_DEV_NAME, true}};
@@ -163,11 +163,13 @@ Result UrmaSetting::LoadEnv()
         UBS_INLINE_DATA_THRESHOLD = static_cast<uint32_t>(int64EnvValue);
     }
     if (GS::GetEnvAndValidate(ENV_UBS_TX_PLAN_MODE, strEnvValue)) {
-        /* StrEnumRule already restricts values to "threshold|merge|compose"; the else branch is defensive */
+        /* StrEnumRule already restricts values to "threshold|merge|compose|auto"; the else branch is defensive */
         if (strEnvValue == "merge") {
             UBS_TX_PLAN_MODE = TxPlanMode::MERGE;
         } else if (strEnvValue == "compose") {
             UBS_TX_PLAN_MODE = TxPlanMode::COMPOSE;
+        } else if (strEnvValue == "auto") {
+            UBS_TX_PLAN_MODE = TxPlanMode::AUTO;
         } else {
             UBS_TX_PLAN_MODE = TxPlanMode::THRESHOLD;
         }

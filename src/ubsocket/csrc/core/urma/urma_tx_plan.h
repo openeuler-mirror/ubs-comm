@@ -116,15 +116,15 @@ public:
 };
 
 /*
- * Pick the plan builder for the current writev from the preprocessed iov size mix:
- *   tiny > 90%            -> compose
- *   tiny + small > 90%    -> threshold
- *   tiny + medium > 90%   -> merge
- *   tiny + large > 90%    -> threshold
- *   otherwise             -> `fallback` (the builder configured by UBS_TX_PLAN_MODE)
+ * UBS_TX_PLAN_MODE=auto only: pick the plan builder for the current writev from the preprocessed
+ * iov size mix:
+ *   tiny > 90%                       -> compose
+ *   tiny + small > 90%               -> threshold
+ *   tiny + small + medium > 90%      -> merge
+ *   otherwise                        -> threshold
+ * Only auto-mode selections are counted in the _URMA_TPS_* tracepoints.
  */
-TxPlanBuilder *SelectTxPlanBuilder(size_t tinyCnt, size_t smallCnt, size_t mediumCnt, size_t largeCnt, size_t totalCnt,
-                                   TxPlanBuilder *fallback) noexcept;
+TxPlanBuilder *SelectTxPlanBuilder(size_t tinyCnt, size_t smallCnt, size_t mediumCnt, size_t totalCnt) noexcept;
 
 /*
  * Default plan implementation: threshold-based splitting, entry-by-entry equivalent to the
@@ -184,8 +184,8 @@ private:
  *    into the control message;
  *  - otherwise: ComposePtrSlice, zero-copy pool block pulled by the peer via RDMA READ.
  * Per message limits (runtime configurable): large-IO bytes <= UBS_COMPOSE_MAX_LARGE_64K_UNITS
- * * 64KB (default 64 -> 4MB) and send_buf occupancy <= UBS_COMPOSE_MAX_SEND_BUF_UNITS * 128B
- * (default 16 -> 2KB, including every slice header and inline payload). If any iov is outside the
+ * * 64KB (default 16 -> 1MB) and send_buf occupancy <= UBS_COMPOSE_MAX_SEND_BUF_UNITS * 128B
+ * (default 8 -> 1KB, including every slice header and inline payload). If any iov is outside the
  * pool the whole plan falls back to ThresholdTxPlanBuilder; an iov larger than one mini block
  * payload is rejected (Build returns false). The first slice type goes into
  * UrmaMessageHead::reserved (low 2 bits); every later type is carried by the previous slice's

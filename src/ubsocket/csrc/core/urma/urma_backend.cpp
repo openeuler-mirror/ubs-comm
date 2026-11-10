@@ -917,7 +917,8 @@ Result UrmaBackend::CreateSocket(int fd, SocketType t, SocketPtr &outSocket) noe
 Result UrmaBackend::CreateTxOps(SocketType value, const SocketPtr &sock, DataTxOps *&ops) noexcept
 {
     /* Plan strategy assembly point: THRESHOLD = threshold splitting (default), MERGE = mini-block
-     * merge (coalesces iovs at 64KB granularity before planning). New strategies plug in here. */
+     * merge, COMPOSE = mixed inline/descriptor messages. AUTO is selected per writev in
+     * WriteVOnce via SelectTxPlanBuilder; the threshold builder here is only a placeholder. */
     TxPlanBuilder *builder = nullptr;
     if (UrmaSetting::UBS_TX_PLAN_MODE == TxPlanMode::MERGE) {
         builder = &MergeTxPlanBuilder::Instance();
