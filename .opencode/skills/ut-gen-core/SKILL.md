@@ -19,7 +19,6 @@ description: Module-specific skill for writing UT for files under src/ubsocket/c
 - `ubsocket_socket_helper.h/.cpp` — SocketHelper (工具函数)
 - `ubsocket_data_tx.h/.cpp` — DataTx (TCP TX数据通路)
 - `ubsocket_data_rx.h/.cpp` — DataRx (TCP RX数据通路)
-- `ubsocket_buf_converter.h/.cpp` — BufConverter (buffer转换)
 - `ubsocket_spsc_ring_queue.h/.cpp` — SPSCRingQueue (单生产者单消费者环形队列)
 - `ubsocket_ring_buffer.h/.cpp` — RingBuffer (环形buffer实现)
 - `ubsocket_qbuf_queue.h/.cpp` — QbufQueue (队列buffer队列)

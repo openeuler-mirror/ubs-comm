@@ -356,6 +356,12 @@ Result UrmaConnOps::BuildNegotiateReply()
         return UBS_OK; /* 已构建，等待 poll 线程续发 */
     }
 
+    if (req_.context_count == 0 || req_.context_count > URMA_MAX_CONTEXT_COUNT) {
+        UBS_VLOG_ERR("UrmaConnOps invalid peer context_count(%u), fd: %d\n", req_.context_count, fd_);
+        MarkFailure(EINVAL, false);
+        return UBS_ERROR;
+    }
+
     UBSVersion local_version = UBS_PROTOCOL_VERSION;
     UBSVersion peer_version(req_.peer_version);
     UBSVersion negotiated;

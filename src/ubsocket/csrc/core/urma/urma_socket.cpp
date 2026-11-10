@@ -700,7 +700,13 @@ void UrmaSocket::HandlePreWrite(const WriteImmData &imm)
 
 void UrmaSocket::HandlePostWrite(const WriteImmData &imm)
 {
-    auto send_offset = imm.ubsocket.buffer_offset * UrmaSetting::URMA_SND_BUFF_ALLOC_UNIT;
+    auto send_offset = static_cast<uint64_t>(imm.ubsocket.buffer_offset) * UrmaSetting::URMA_SND_BUFF_ALLOC_UNIT;
+    if (UNLIKELY(send_offset + sizeof(UrmaCtrlMessage) > send_buf_size_)) {
+        UBS_VLOG_ERR("socket fd(%d) receive invalid resp imm(opcode: %u, off:%u) off_by_bytes: %llu", raw_socket_,
+                     static_cast<unsigned>(imm.ubsocket.opcode), static_cast<unsigned>(imm.ubsocket.buffer_offset),
+                     static_cast<unsigned long long>(send_offset));
+        return;
+    }
     auto req = reinterpret_cast<UrmaCtrlMessage *>(send_buf_addr_ + send_offset);
     UBS_VLOG_TRACE("urma_socket_message: socket(%d) recv resp write_imm(%u:%u) req_id(%lu) seq(%lu)", raw_socket_,
                    static_cast<unsigned>(imm.ubsocket.opcode), static_cast<unsigned>(imm.ubsocket.buffer_offset),
@@ -710,10 +716,11 @@ void UrmaSocket::HandlePostWrite(const WriteImmData &imm)
         PROF_RECORD(URMA_FULL_IO_LARGE, used, true);
     }
     auto block_refs_ptr = reinterpret_cast<std::vector<BlockRef> *>(req->head.user_ctx);
+    auto message_size = req->head.message_size;
     // Finish accessing the control slot before Release allows the sender to reuse it.
     req->head.user_ctx = 0;
-    if (send_buf_ != nullptr && req->head.message_size > 0) {
-        send_buf_->Release(send_offset, req->head.message_size);
+    if (send_buf_ != nullptr && message_size > 0) {
+        send_buf_->Release(send_offset, message_size);
         NotifyBlockingWritable(); /* wake blocking writev waiters */
     }
 

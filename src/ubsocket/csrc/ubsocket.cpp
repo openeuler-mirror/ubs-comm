@@ -152,6 +152,9 @@ UBS_API int ubsocket_init(u_init_options_t *options)
     result = UBS_BACKEND_INIT();
     if (result != UBS_OK) {
         UBS_VLOG_ERR("backend init failed, ret: %d\n", result);
+        /* init failed means the caller will not run ubsocket_uninit, so reclaim the rw lock created above */
+        (void)LockRegistry::RW_LOCK_OPS.destroy(g_socket_epoll_lock);
+        g_socket_epoll_lock = nullptr;
         return UBS_ERROR;
     }
 

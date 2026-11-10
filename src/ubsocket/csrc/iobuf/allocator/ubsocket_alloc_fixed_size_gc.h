@@ -136,6 +136,7 @@ private:
     pthread_spinlock_t spinlock_unaligned_;           /* allocate first lock spin lock from unaligned */
     uint64_t total_mini_blocks_ = 0;                  /* total mini blocks created, protected by spinlock_aligned_ */
     bool async_expand_enable_ = false;                /* whether use async expand */
+    bool spin_inited_ = false;                        /* whether the two spin locks above are initialized */
     std::atomic<bool> init_{false};                   /* inited or not, also read by thread caches */
 
     /* not-hot used variables */
@@ -279,6 +280,7 @@ ALWAYS_INLINE Result FixedGlobalCache::Init(const FixedAllocatorOptions &options
     /* init spin lock */
     pthread_spin_init(&spinlock_aligned_, PTHREAD_PROCESS_PRIVATE);
     pthread_spin_init(&spinlock_unaligned_, PTHREAD_PROCESS_PRIVATE);
+    spin_inited_ = true;
 
     /* attach to aligned list */
     pthread_spin_lock(&spinlock_aligned_);
@@ -521,6 +523,12 @@ ALWAYS_INLINE void FixedGlobalCache::UnInitInner() noexcept
     }
 
     pool_space_end_address_ = 0;
+
+    if (spin_inited_) {
+        pthread_spin_destroy(&spinlock_aligned_);
+        pthread_spin_destroy(&spinlock_unaligned_);
+        spin_inited_ = false;
+    }
 }
 
 ALWAYS_INLINE uint32_t FixedGlobalCache::BatchAllocate(uint16_t requestSize, bool partialSatisfy,

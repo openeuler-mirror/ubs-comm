@@ -172,7 +172,7 @@ urma_target_seg_t *UrmaIoBufferPool::get_remote_target_seg(RemoteSegmentsPtr &re
 Result UrmaIoBufferPool::store_remote_target_seg(UrmaContextPtr ctx, RemoteSegmentsPtr &remote, urma_seg_t &seg,
                                                  urma_target_seg_t *&tgt) noexcept
 {
-    if (UNLIKELY(remote == nullptr)) {
+    if (UNLIKELY(ctx == nullptr || remote == nullptr)) {
         return UBS_ERROR;
     }
 
@@ -223,7 +223,7 @@ Result UrmaIoBufferPool::store_remote_target_seg(UrmaContextPtr ctx, RemoteSegme
 Result UrmaIoBufferPool::store_remote_target_seg(UrmaContextPtr ctx, RemoteSegmentsPtr &remote, urma_eid_t &eid, uint32_t uasid,
                                                  uintptr_t addr, uint32_t token) noexcept
 {
-    if (UNLIKELY(remote == nullptr)) {
+    if (UNLIKELY(ctx == nullptr || remote == nullptr)) {
         return UBS_ERROR;
     }
 

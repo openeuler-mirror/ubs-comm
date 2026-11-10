@@ -205,6 +205,17 @@ TEST(AllocatorNoInitTest, FreeWithoutInitNoCrash)
     SUCCEED();
 }
 
+/* 线程缓存未绑定 global cache（默认构造 pool=nullptr）时，取块路径不得解引用空的 gc_ */
+TEST(AllocatorNoInitTest, ThreadCacheAllocateWithoutGCReturnsFalse)
+{
+    FixedThreadCache2 tc;
+    uintptr_t addr = 0;
+    EXPECT_FALSE(tc.Allocate(addr));
+
+    FixedMiniBlock *block = nullptr;
+    EXPECT_FALSE(tc.BatchAllocate(static_cast<uint16_t>(FIX_GC_BATCH_FREE_SIZE), block));
+}
+
 /* ---- 2. 基础 Allocate/Free ---- */
 TEST_F(AllocatorFunctionalTest, AllocateFreeReallocate)
 {
