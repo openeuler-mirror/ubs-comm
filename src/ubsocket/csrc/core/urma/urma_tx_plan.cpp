@@ -377,11 +377,11 @@ TxPlanBuilder *SelectTxPlanBuilder(size_t tinyCnt, size_t smallCnt, size_t mediu
     TxPlanBuilder *selected = &ThresholdTxPlanBuilder::Instance();
     if (totalCnt != 0) {
         if (Dominates(tinyCnt, totalCnt)) {
-            selected = &ComposeTxPlanBuilder::Instance();
+            selected = &ThresholdTxPlanBuilder::Instance();
         } else if (Dominates(tinyCnt + smallCnt, totalCnt)) {
             selected = &ThresholdTxPlanBuilder::Instance();
         } else if (Dominates(tinyCnt + smallCnt + mediumCnt, totalCnt)) {
-            selected = &MergeTxPlanBuilder::Instance();
+            selected = &ComposeTxPlanBuilder::Instance();
         }
     }
     RecordBuilderSelection(selected);
