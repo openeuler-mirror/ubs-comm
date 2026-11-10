@@ -1018,7 +1018,7 @@ protected:
         ArraySet<Socket>::GetInstance().Init();
         UrmaSetting::Init();
         savedMode_ = UrmaSetting::UBS_EPOLL_MODE;
-        UrmaSetting::UBS_EPOLL_MODE = DISPATCHER_THREAD_POOL;
+        UrmaSetting::UBS_EPOLL_MODE = EPOLL;
         ResetMockCounters();
         g_epollCtlReturn = 0;
         g_epollWaitReturn = 0;

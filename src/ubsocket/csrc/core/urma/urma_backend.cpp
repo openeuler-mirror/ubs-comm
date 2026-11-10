@@ -374,7 +374,7 @@ Result UrmaBackend::InitPollerSet() noexcept
 
     UrmaAggPollerOptions options;
     options.context_pool = context_pool_;
-    options.run_in_thread = UrmaSetting::UBS_EPOLL_MODE == THREAD_PER_CONNECTION;
+    options.run_in_thread = UrmaSetting::UBS_EPOLL_MODE == POLLER;
     options.polling_type = UrmaSetting::UBS_POLLER_BUSY_POLLING ? BUSY_POLLING : EVENT_POLLING;
     options.poller_count_per_context = UrmaSetting::UBS_POLLER_COUNT;
     options.jfc_depth = UrmaSetting::UBS_POLLER_CQ_DEPTH;

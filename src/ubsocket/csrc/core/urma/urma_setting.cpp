@@ -65,7 +65,7 @@ uint32_t UrmaSetting::UBS_WRITE_SMALL_IO_MAX_SIZE = 16384; /* union mode: iovs l
 TxPlanMode UrmaSetting::UBS_TX_PLAN_MODE = TxPlanMode::THRESHOLD; /* send plan builder selection, parsed from UBS_TX_PLAN_MODE ("threshold" | "merge" | "union") */
 uint32_t UrmaSetting::UBS_TX_MERGE_MAX_IOVCNT = 8; /* merge 模式: writev iov 个数下限, 小于则跳过 merge 回退 threshold 原始流程 */
 uint32_t UrmaSetting::UBS_RX_MAX_IN_FLIGHT = 256;     /* rx reorder window bound; must exceed max ctrl msgs per send_buf (cap/alloc_unit) or the overflow path drops events */
-EpollHandleMode UrmaSetting::UBS_EPOLL_MODE = THREAD_PER_CONNECTION;
+EpollHandleMode UrmaSetting::UBS_EPOLL_MODE = POLLER;
 
 void UrmaSetting::Init() noexcept
 {
@@ -86,7 +86,6 @@ void UrmaSetting::AddRules()
      * CONNECTS_BUF <=65536 KB (wire buffer_offset: 16bit x 1KB = 64MB addressing limit),
      * JFS/JFR_DEPTH upper bound is device max_xxx_depth (checked at create time). */
     Int64Rule rules_int64[] = {{ENV_URMA_EID_IDX, false, 0, 256},
-                               {ENV_URMA_EPOLL_HANDLE_MODE, false, EPOLL_HANDLE_MODE_MIN, EPOLL_HANDLE_MODE_COUNT - 1},
                                {ENV_URMA_BUF_DIRECT_INIT_COUNT, false, 1, 2048},
                                {ENV_URMA_POLLER_COUNT, false, 1, 16},
                                {ENV_URMA_POLLER_CQ_DEPTH, false, 4096, UINT32_MAX},
@@ -102,6 +101,7 @@ void UrmaSetting::AddRules()
 
     /* str enum rules: name, required, enum */
     StrEnumRule rules_str_enum[] = {{ENV_URMA_BUF_PAGE_TYPE, false, "large|tiny"},
+                                    {ENV_URMA_EPOLL_HANDLE_MODE, false, "poller|epoll"},
                                     {ENV_UBS_TX_PLAN_MODE, false, "threshold|merge|union"}};
 
     /* str not empty rules: name, required */
@@ -136,8 +136,8 @@ Result UrmaSetting::LoadEnv()
         UBS_DEV_EID_INDEX = static_cast<uint32_t>(int64EnvValue);
     }
 
-    if (GS::GetEnvAndValidate(ENV_URMA_EPOLL_HANDLE_MODE, int64EnvValue)) {
-        UBS_EPOLL_MODE = static_cast<EpollHandleMode>(int64EnvValue);
+    if (GS::GetEnvAndValidate(ENV_URMA_EPOLL_HANDLE_MODE, strEnvValue)) {
+        UBS_EPOLL_MODE = (strEnvValue == "epoll") ? EPOLL : POLLER;
     }
     if (GS::GetEnvAndValidate(ENV_URMA_POLLER_COUNT, int64EnvValue)) {
         UBS_POLLER_COUNT = static_cast<uint16_t>(int64EnvValue);

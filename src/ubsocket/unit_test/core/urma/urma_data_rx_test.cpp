@@ -512,7 +512,7 @@ protected:
         sock_ = RefConvert<UrmaSocket, Socket>(urma_sock);
 
         saved_mode_ = UrmaSetting::UBS_EPOLL_MODE;
-        UrmaSetting::UBS_EPOLL_MODE = DISPATCHER_THREAD_POOL;
+        UrmaSetting::UBS_EPOLL_MODE = EPOLL;
 
         MOCKER(::eventfd_write).stubs().will(returnValue(0));
         MOCKER(::eventfd).stubs().will(returnValue(42));

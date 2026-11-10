@@ -123,11 +123,10 @@ enum EpollHandleMode : uint8_t {
      * Pros: lock-free, no cross-thread switching, low read/write latency.
      * Cons: thread overhead grows with the number of connections.
      */
-    THREAD_PER_CONNECTION = EPOLL_HANDLE_MODE_MIN,
+    POLLER = EPOLL_HANDLE_MODE_MIN,
 
     /**
-     * @brief Dispatcher + external IO thread pool mode ("DISPATCHER_THREAD_POOL" is a
-     *        historical name: ubsocket itself spawns NO worker pool).
+     * @brief Epoll-integrated mode (ubsocket itself spawns NO worker pool).
      *
      * A single dispatcher (epoll_wait) thread polls the JFC inline and turns ready urma sockets
      * into readable events; the actual read/write is executed on an EXTERNAL IO thread pool of
@@ -136,7 +135,7 @@ enum EpollHandleMode : uint8_t {
      * Pros: thread count is bounded by the external pool, scales to a large number of connections.
      * Cons: cross-thread dispatch overhead and lock contention.
      */
-    DISPATCHER_THREAD_POOL,
+    EPOLL,
 
     EPOLL_HANDLE_MODE_COUNT
 };
