@@ -15,34 +15,36 @@
 #include <cstddef>
 #include <cstdint>
 
+#include "urma_setting.h"
+
 namespace ock {
 namespace ubs {
-struct Block;
 namespace urma {
-
-class UrmaIoBufferPool;
 
 /* Batch send type: carried by each plan entry; the executor dispatches on it */
 enum class TxBatchType : uint8_t {
     INLINE = 0, /* Small path: ctrl header + payload copied inline into send_buf, WRITE_IN_BAND (WriteInline) */
     LARGE = 1,  /* Large path: page-buffer descriptors + PRE_WRITE, receiver pulls via RDMA READ (WriteLargePath) */
-    UNION = 2,  /* Union small batch: payload already copied into a fresh pool mini block (WriteZeroCopy) */
     COMPOSE = 3 /* Compose batch: one PRE_WRITE_COMPOSE message mixing inline tiny IO and page-buffer large IO */
 };
 
 /*
  * Send plan entry: logical format [endPos, type].
  * The plan splits the whole iov array in order: the first batch spans [0, endPos), each later
- * batch spans [previous endPos, this endPos); batches are back-to-back and never overlap; an
- * interval may carry null/empty iovs (each write path skips them internally, so the byte stream
- * is unaffected).
- * bytes is the valid-byte total of the batch accumulated during the same pass (same semantics
- * as SumValidIov), saving the executor a second scan.
+ * batch spans [previous endPos, this endPos); batches are back-to-back and never overlap.
+ * The input is the preprocessed valid-iov list (`DataTxPreprocess::realIov`), so intervals never
+ * carry null/empty entries.
+ * bytes is the valid-byte total of the batch accumulated during the same pass, saving the executor
+ * a second scan.
  */
 struct TxBatch {
     int16_t endPos;   /* End position of this batch (exclusive iov index); writev IOV_MAX=1024 fits int16 */
     TxBatchType type; /* Send type of this batch */
     size_t bytes;     /* Valid-byte total of this batch (derived data) */
+    /* COMPOSE only: control-message byte estimate (header + slice headers + inline data) and the
+     * number of page-buffer slices, precomputed by the builder so WriteCompose needs one pass. */
+    uint32_t rawBytes = 0;
+    uint16_t largeCount = 0;
 };
 
 /*
@@ -50,19 +52,18 @@ struct TxBatch {
  * allocation on the hot path.
  * Capacity safety: every plan batch interval contains at least one valid iov (a batch opens
  * only when a valid iov joins it) and batch intervals never overlap, so batch count <= valid
- * iov count <= iovcnt <= CAPACITY; Append needs no bounds guard.
+ * iov count <= planned iovcnt <= UrmaSetting::MAX_TX_IOV_CNT; Append needs no bounds guard.
+ * DataTxPreprocess already caps the list at MAX_TX_IOV_CNT; entries beyond the cap are dropped.
  * Non-reentrancy: WriteVOnce holds one instance for its whole duration; the write path has no
  * same-thread nested calls.
  *
- * Merged iov view: builders that rewrite the caller's list (MergeTxPlanBuilder,
- * UnionTxPlanBuilder) store the coalesced entries in mergedIovs and leave mergedCount > 0; the
- * plan batches then index into that view instead of the caller's array. Builders that plan the
- * caller's list as-is (ThresholdTxPlanBuilder) leave mergedCount == 0.
+ * Merged iov view: builders that rewrite the caller's list (MergeTxPlanBuilder) store the
+ * coalesced entries in mergedIovs and leave mergedCount > 0; the plan batches then index into that
+ * view instead of the caller's array. Builders that plan the caller's list as-is
+ * (ThresholdTxPlanBuilder) leave mergedCount == 0.
  */
 class TxPlan {
 public:
-    static constexpr int CAPACITY = 1024; /* == IOV_MAX: iov array capacity limit of a single writev */
-
     /* ThreadLocal instance: one per thread, lazily resident from first access */
     static TxPlan &Local() noexcept
     {
@@ -74,36 +75,28 @@ public:
 
     void Reset() noexcept;
 
-    /* Drop the initial reference taken by builders that allocate pool blocks (UnionTxPlanBuilder).
-     * WriteZeroCopy takes its own reference when posting, so the initial one must be released only
-     * after ExecuteTxPlan returns; Release here uses DecRef (never a raw deallocate) to stay safe
-     * even when an ack is still in flight. */
-    void ReleaseAllocatedBlocks() noexcept;
-
-    void Append(int16_t endPos, TxBatchType type, size_t bytes) noexcept
+    void Append(int16_t endPos, TxBatchType type, size_t bytes, uint32_t rawBytes = 0, uint16_t largeCount = 0) noexcept
     {
         /* Capacity safety: see the TxPlan class comment: batch count <= valid iov count <=
-         * CAPACITY, no bounds check needed */
+         * UrmaSetting::MAX_TX_IOV_CNT, no bounds check needed */
         TxBatch &batch = batches[count];
         batch.endPos = endPos;
         batch.type = type;
         batch.bytes = bytes;
+        batch.rawBytes = rawBytes;
+        batch.largeCount = largeCount;
         ++count;
     }
 
-    TxBatch batches[CAPACITY];
+    TxBatch batches[UrmaSetting::MAX_TX_IOV_CNT];
     int32_t count = 0;     /* Generated batch count */
     size_t totalBytes = 0; /* Valid-byte total of the whole list */
 
     /* Coalesced iov view; filled only by builders that rewrite the list (see class comment).
      * Capacity: every merged entry absorbs at least one valid iov, so mergedCount <= valid
-     * iov count <= CAPACITY. */
-    struct iovec mergedIovs[CAPACITY];
+     * iov count <= UrmaSetting::MAX_TX_IOV_CNT. */
+    struct iovec mergedIovs[UrmaSetting::MAX_TX_IOV_CNT];
     int32_t mergedCount = 0; /* 0: plan indexes the caller's array; > 0: plan indexes mergedIovs */
-    /* Blocks allocated by UnionTxPlanBuilder for small-IO aggregation. The plan owns the initial
-     * reference; every entry absorbs at least one valid iov, so the count <= valid iov count. */
-    int32_t allocatedBlocksCount = 0;
-    Block *allocatedBlocks[CAPACITY];
 };
 
 /*
@@ -111,8 +104,9 @@ public:
  * taken by the executor (UrmaTxOps::ExecuteTxPlan). Must finish in a single pass and accumulate
  * totalBytes along the way. Future scenarios (priority scheduling, adaptive fusion, etc.) provide
  * their own implementations.
- * Contract: Build resets the plan and generates from scratch; returns false when the input
- * exceeds capacity (iovcnt > TxPlan::CAPACITY).
+ * Contract: Build resets the plan and generates from scratch; returns false when the strategy
+ * cannot handle the input. iovcnt is defensively clamped to MAX_TX_IOV_CNT here; in the normal
+ * path DataTxPreprocess has already dropped entries beyond that bound.
  */
 class TxPlanBuilder {
 public:
@@ -120,6 +114,17 @@ public:
 
     virtual bool Build(const struct iovec *iov, int iovcnt, TxPlan &plan) noexcept = 0;
 };
+
+/*
+ * Pick the plan builder for the current writev from the preprocessed iov size mix:
+ *   tiny > 90%            -> compose
+ *   tiny + small > 90%    -> threshold
+ *   tiny + medium > 90%   -> merge
+ *   tiny + large > 90%    -> threshold
+ *   otherwise             -> `fallback` (the builder configured by UBS_TX_PLAN_MODE)
+ */
+TxPlanBuilder *SelectTxPlanBuilder(size_t tinyCnt, size_t smallCnt, size_t mediumCnt, size_t largeCnt, size_t totalCnt,
+                                   TxPlanBuilder *fallback) noexcept;
 
 /*
  * Default plan implementation: threshold-based splitting, entry-by-entry equivalent to the
@@ -155,7 +160,8 @@ private:
  *     per block, so the peer issues one full-block RDMA READ per batch instead of per-message
  *     inline pushes (fewer, larger reads). UBS_INLINE_DATA_THRESHOLD is not consulted: merge
  *     mode deliberately abandons the small-message inline push.
- * Stateless, process-wide singleton; selected via UrmaSetting::UBS_TX_PLAN_MODE.
+ * Stateless, process-wide singleton; selected via SelectTxPlanBuilder (iov size mix) or
+ * UrmaSetting::UBS_TX_PLAN_MODE.
  */
 class MergeTxPlanBuilder : public TxPlanBuilder {
 public:
@@ -172,66 +178,6 @@ private:
 };
 
 /*
- * Union implementation: walk the caller's iovs in order and group runs by size.
- *  - Consecutive small iovs (>= UBS_WRITE_SMALL_IO_MIN_SIZE (default 4KB) and
- *    <= UBS_WRITE_SMALL_IO_MAX_SIZE (default 16KB)) are copied into a fresh pool mini block and
- *    emitted as ONE merged entry; a small batch is closed when adding the next iov would exceed one
- *    mini block payload, or when the batch already holds UBS_WRITE_SMALL_THRESHOLD (default 16)
- *    original iovs, or when a non-small iov is met.
- *  - Consecutive large iovs are passed through as-is (zero copy) and batched up to
- *    UBS_WRITE_LARGE_THRESHOLD (default 64) original iovs per batch.
- * Small batches are sent via WriteZeroCopy (the data already lives in a pool block); large
- * batches go through the normal large path. Allocation failure (or a missing pool) falls back to
- * ThresholdTxPlanBuilder so writev never fails because of the strategy.
- * Stateless, process-wide singleton; selected via UrmaSetting::UBS_TX_PLAN_MODE ("union").
- */
-class UnionTxPlanBuilder : public TxPlanBuilder {
-public:
-    static UnionTxPlanBuilder &Instance() noexcept
-    {
-        static UnionTxPlanBuilder instance;
-        return instance;
-    }
-
-    bool Build(const struct iovec *iov, int iovcnt, TxPlan &plan) noexcept override;
-
-private:
-    UnionTxPlanBuilder() = default;
-
-    enum class PrepareStatus : uint8_t {
-        READY,     /* 参数/环境就绪, 继续遍历 iov */
-        DONE_TRUE, /* 空输入等已处理完毕, Build 返回 true */
-        DONE_FALSE, /* 超过容量等已处理完毕, Build 返回 false */
-        FALLBACK    /* pool 不可用, 需回退阈值策略 */
-    };
-
-    struct BuildContext {
-        UrmaIoBufferPool *pool = nullptr;
-        size_t blockPayload = 0; /* 一个 mini block 可用于载荷的字节数 */
-        size_t smallMin = 0;     /* 小IO判定下限: 小于该值的 iov 不参与聚合 */
-        size_t smallMax = 0;     /* 小IO判定上限 */
-        size_t smallLimit = 1;   /* 小IO聚合批最多包含的原始 iov 个数 */
-        size_t largeLimit = 1;   /* 大IO批最多包含的原始 iov 个数 */
-
-        bool IsSmall(size_t len) const noexcept
-        {
-            return len >= smallMin && len <= smallMax;
-        }
-    };
-
-    /* 函数前部异常处理: 重置计划、校验入参、探测 pool 并准备聚合参数 */
-    PrepareStatus Prepare(const struct iovec *iov, int iovcnt, TxPlan &plan, BuildContext &ctx) noexcept;
-    /* 回退阈值策略: 释放本次已分配的 block 后交给 ThresholdTxPlanBuilder */
-    bool Fallback(const struct iovec *iov, int iovcnt, TxPlan &plan) noexcept;
-    /* 处理一段连续小IO: 申请新 block 拷贝聚合; 失败返回 false */
-    bool BuildSmallRun(const struct iovec *iov, int iovcnt, int &i, int &mergedCnt, TxPlan &plan,
-                       const BuildContext &ctx) noexcept;
-    /* 处理一段连续大IO: 原样记录并批量切分; 失败返回 false */
-    bool BuildLargeRun(const struct iovec *iov, int iovcnt, int &i, int &mergedCnt, TxPlan &plan,
-                       const BuildContext &ctx) noexcept;
-};
-
-/*
  * Compose implementation: pack one writev into one or more PRE_WRITE_COMPOSE messages. In each
  * message every valid iov becomes one slice, in original order:
  *  - iov_len <= URMA_COMPOSE_TINY_IO_MAX (100B): ComposeDataSlice, payload copied inline
@@ -239,10 +185,11 @@ private:
  *  - otherwise: ComposePtrSlice, zero-copy pool block pulled by the peer via RDMA READ.
  * Per message limits (runtime configurable): large-IO bytes <= UBS_COMPOSE_MAX_LARGE_64K_UNITS
  * * 64KB (default 64 -> 4MB) and send_buf occupancy <= UBS_COMPOSE_MAX_SEND_BUF_UNITS * 128B
- * (default 16 -> 2KB, including every slice header
- * and inline payload). Non-pool large iovs and iovs larger than one mini block payload are not
- * supported, so Build rejects them. The first slice type goes into UrmaMessageHead::reserved
- * (low 2 bits); every later type is carried by the previous slice's `next` field.
+ * (default 16 -> 2KB, including every slice header and inline payload). If any iov is outside the
+ * pool the whole plan falls back to ThresholdTxPlanBuilder; an iov larger than one mini block
+ * payload is rejected (Build returns false). The first slice type goes into
+ * UrmaMessageHead::reserved (low 2 bits); every later type is carried by the previous slice's
+ * `next` field.
  */
 class ComposeTxPlanBuilder : public TxPlanBuilder {
 public:
@@ -255,7 +202,12 @@ public:
     bool Build(const struct iovec *iov, int iovcnt, TxPlan &plan) noexcept override;
 
 private:
-    ComposeTxPlanBuilder() = default;
+    ComposeTxPlanBuilder() noexcept;
+
+    /* Lifetime-constant limits (pool / UrmaSetting are fixed after init). */
+    size_t blockPayload_{0}; /* usable payload of one mini block */
+    size_t sendLimit_{0};    /* send_buf bytes per COMPOSE message */
+    size_t largeLimit_{0};   /* large-IO bytes per COMPOSE message */
 };
 
 } // namespace urma

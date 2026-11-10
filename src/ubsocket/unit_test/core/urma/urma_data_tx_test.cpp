@@ -609,7 +609,7 @@ TEST_F(UrmaTxOpsTest, WriteV_TypeSwitch_FlushesSingleIovBatches)
     EXPECT_EQ(static_cast<uint32_t>(sizeof(small)), g_postedMsgs[1].dataCount);
 }
 
-/* 零分配区间的求和锚点: 大包批区间 [大, null(len>0)] 夹杂 null 项时, 区间求和走 SumValidIov
+/* 零分配区间的求和锚点: 大包批区间 [大, null(len>0)] 夹杂 null 项时, 区间求和
  * 跳过 null — 返回值不得虚增 null 项的 len, 描述符亦只含有效 iov */
 TEST_F(UrmaTxOpsTest, WriteV_NullIovInsideBatch_DoesNotInflateReturn)
 {

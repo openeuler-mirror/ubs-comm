@@ -96,8 +96,6 @@ int epoll_wait(int epfd, struct epoll_event *events, int maxevents, int timeout)
 | UBSOCKET_MIN_RESERVED_CREDIT | 单个连接最小保留的的流控信用。如果连接所持有的流控信用小于此值，这些信用不会因连接无活动而归还给上层 | [1, 1024] | 2 | 否 |
 | UBS_WRITE_LARGE_THRESHOLD | 在一次writev发送时，不是将所有的大包iov一起发送，而是分批发送。该值控制每批的大包数量。 | [1, 1024] | 64 | 否 |
 | UBS_WRITE_SMALL_THRESHOLD | 在一次writev发送时，最多合并到同一批（INLINE 小包）的小 IO iov 个数；再加入一个就会超过该值，则当前 iov 起新的一批。 | [1, 32] | 16 | 否 |
-| UBS_WRITE_SMALL_IO_MIN_SIZE | Union 模式下小IO聚合的下限（字节）：小于该值的 iov 不参与合并，按大IO路径原样发送。 | [0, 16384] | 4096 | 否 |
-| UBS_WRITE_SMALL_IO_MAX_SIZE | Union 模式下小IO聚合的上限（字节）：大于该值的 iov 不参与合并（实际还会被一个 mini block 载荷截断，0 表示关闭聚合）。 | [0, 65536] | 16384 | 否 |
 | UBS_COMPOSE_MAX_SEND_BUF_UNITS | Compose 单条 PRE_WRITE_COMPOSE 消息占用 send_buf 的上限（1 unit = 128B），超出则拆成多条消息。 | [1, 511] | 16 | 否 |
 | UBS_COMPOSE_MAX_LARGE_64K_UNITS | Compose 单条消息携带的大IO数据量上限，单位 64KB（如 64 表示 4MB），超出则拆成多条消息。 | [4, 64] | 64 | 否 |
 | UBS_RX_MAX_IN_FLIGHT | 接收端在途(已到达接收端但未被接收端 readv处理)的数据包窗口大小，超过该窗口的在途数据包会被直接丢弃。在数据量和并发量比较大的场景，该值需要适当调大。 | [1, 65536] | 256 | 否 |

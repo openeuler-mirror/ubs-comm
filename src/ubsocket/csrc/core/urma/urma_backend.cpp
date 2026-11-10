@@ -921,8 +921,6 @@ Result UrmaBackend::CreateTxOps(SocketType value, const SocketPtr &sock, DataTxO
     TxPlanBuilder *builder = nullptr;
     if (UrmaSetting::UBS_TX_PLAN_MODE == TxPlanMode::MERGE) {
         builder = &MergeTxPlanBuilder::Instance();
-    } else if (UrmaSetting::UBS_TX_PLAN_MODE == TxPlanMode::UNION) {
-        builder = &UnionTxPlanBuilder::Instance();
     } else if (UrmaSetting::UBS_TX_PLAN_MODE == TxPlanMode::COMPOSE) {
         builder = &ComposeTxPlanBuilder::Instance();
     } else {

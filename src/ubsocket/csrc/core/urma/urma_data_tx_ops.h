@@ -65,8 +65,9 @@ public:
 
 private:
     /*
-     * One WriteV() request and its progress. `iov` stays intact so every attempt can re-derive the
-     * remainder from `done`, and `remainder` is reused instead of reallocated.
+     * One WriteV() request and its progress. `iov` stays intact; `(iovIdx, iovOffset)` is the
+     * cursor into it and is advanced by the bytes already committed, so a short-write retry never
+     * rescans the committed prefix. `remainder` is reused instead of reallocated.
      */
     struct WriteRequest {
         WriteRequest(const struct iovec *list, int cnt, size_t len, uint32_t f) noexcept
@@ -79,21 +80,27 @@ private:
 
         const struct iovec *iov;
         int iovcnt;
-        size_t total; /* valid bytes of the caller's list */
+        size_t total; /* valid bytes of the preprocessed list */
         uint32_t flags;
-        size_t done = 0; /* bytes already committed */
+        size_t done = 0;      /* bytes already committed */
+        int iovIdx = 0;       /* index of the first not-yet-committed entry in iov */
+        size_t iovOffset = 0; /* consumed bytes inside iov[iovIdx] */
         std::vector<struct iovec> remainder;
     };
 
-    /* Submit attempt over [req.done, req.total): the caller's list on the first attempt, the
+    /* Submit attempt over [req.done, req.total): the preprocessed list on the first attempt, the
      * narrowed remainder afterwards. Returns bytes committed (> 0) or -1 with errno set. */
     ssize_t SubmitOnce(const SocketPtr &sock, WriteRequest &req) noexcept;
 
+    /* Advance the request cursor by `bytes` committed from the current view. Amortized O(1) per
+     * consumed iov, so short-write retries never rescan the already-committed prefix. */
+    static void AdvanceCursor(WriteRequest &req, size_t bytes) noexcept;
+
+    /* Rebuild `remainder` as a view starting at the cursor when the cursor sits inside an iov. */
+    static void BuildRemainderView(WriteRequest &req) noexcept;
+
     /* One send attempt: may commit only part of the payload; EAGAIN means nothing was committed. */
     ssize_t WriteVOnce(const SocketPtr &sock, const struct iovec *iov, int iovcnt, uint32_t flags) noexcept;
-
-    /* Shared accounting for WriteV()/WriteVOnce(): null and zero-length iovecs contribute nothing. */
-    static size_t SumValidIov(const struct iovec *iov, int iovcnt) noexcept;
 
     /* Collect the segments of the valid iovec sequence covering [skip, skip + len) into `out`. */
     static void MakeIovRange(const struct iovec *iov, int iovcnt, size_t skip, size_t len,
@@ -146,13 +153,14 @@ private:
      * WRITE_IN_BAND and keep the referenced blocks alive until POST_WRITE returns.
      * Returns: total logical bytes committed, or -1 with errno set.
      */
-    ssize_t WriteCompose(const SocketPtr &sock, const iovec *iov, int iovcnt, size_t total, uint32_t flags) noexcept;
+    ssize_t WriteCompose(const SocketPtr &sock, const iovec *iov, int iovcnt, size_t total, uint32_t rawBytes,
+                         uint16_t largeCount, uint32_t flags) noexcept;
 
     /*
      * Batch executor: walks the send plan in order and dispatches each batch by type —
      * INLINE via WriteInline, LARGE via WriteLargePath. Batch k spans [prev endPos, endPos),
-     * the first batch starts at 0; batch intervals may carry null/empty iovs which every
-     * write path skips internally. Stops at the first error or short write and reports the
+     * the first batch starts at 0; intervals index the preprocessed valid-iov list. Stops at the
+     * first error or short write and reports the
      * committed prefix (POSIX); EAGAIN means nothing was committed.
      * Returns: bytes sent (may be less than the requested total), or -1 with errno set.
      */
