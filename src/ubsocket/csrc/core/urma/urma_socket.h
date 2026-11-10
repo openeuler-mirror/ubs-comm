@@ -247,11 +247,29 @@ public:
     void HandleWriteInBand(const WriteImmData &imm);
     void DataReadFinished(uint32_t seq_no);
     void PostEmptyRecvWorkerRecords(uint32_t count = 1);
-    ALWAYS_INLINE uint32_t CalcRxTxQueueDepth() const
+    /*
+     * JFS (SQ) depth: 220% of the ring slots, capped at the JFS hardware limit (8K). The SQ is
+     * shared by READ WRs, control ACKs (POST_WRITE / WRITE_IN_BAND_ACK) and outgoing data
+     * WRITE_WITH_IMM, so the same 2x headroom is kept here as for the JFR. Used as the JFS depth and
+     * for the notify cadence.
+     */
+    ALWAYS_INLINE uint32_t CalcJfsDepth() const
     {
-        /* recv_buf_size / URMA_SND_BUFF_ALLOC_UNIT * 110% 向上取整 */
-        uint32_t slots = recv_buf_size_ / UrmaSetting::URMA_SND_BUFF_ALLOC_UNIT;
-        return (slots * 11U + 9U) / 10U;
+        const uint32_t slots = recv_buf_size_ / UrmaSetting::URMA_SND_BUFF_ALLOC_UNIT;
+        const uint32_t depth = (slots * 22U + 9U) / 10U;
+        return depth < URMA_MAX_JFS_DEPTH ? depth : URMA_MAX_JFS_DEPTH;
+    }
+    /*
+     * JFR (RQ) depth: 220% of the ring slots. A single connection's JFR recv WRs are consumed by the
+     * peer's data WRITE_WITH_IMM AND by its ACKs (POST_WRITE / WRITE_IN_BAND_ACK); each stream is
+     * bounded by one send ring (~slots), so 2x covers the sum and 2.2x leaves headroom. Capped at the
+     * JFC/receive-side hardware limit (32K). The number of pre-posted recv WRs must equal this value.
+     */
+    ALWAYS_INLINE uint32_t CalcJfrDepth() const
+    {
+        const uint32_t slots = recv_buf_size_ / UrmaSetting::URMA_SND_BUFF_ALLOC_UNIT;
+        const uint32_t depth = (slots * 22U + 9U) / 10U;
+        return depth < URMA_MAX_JFC_DEPTH ? depth : URMA_MAX_JFC_DEPTH;
     }
 
     bool ExchangeSocketReadableReady(bool b)
