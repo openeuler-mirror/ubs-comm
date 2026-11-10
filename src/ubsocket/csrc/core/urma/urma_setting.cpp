@@ -9,6 +9,7 @@
  * See the Mulan PSL v2 for more details.
  */
 #include "urma_setting.h"
+#include <utility>
 
 namespace ock {
 namespace ubs {
@@ -79,6 +80,36 @@ void UrmaSetting::Init() noexcept
     if (result != UBS_OK) {
         UBS_VLOG_ERR("initialize failed as options are invalid");
         return;
+    }
+
+    /* Observation point: after all config validation and assignment complete, print the
+     * effective value of every brpc-input config item; keys are env name strings (same as
+     * the validation rule table); the setenv bridge writes unconditionally (with defaults),
+     * so these field values equal the effective brpc inputs */
+    const std::pair<const char *, std::string> config_items[] = {
+        {"UBS_CONNECTS_MODE", GlobalSetting::ConnModeToStr(GlobalSetting::UBS_CONNECTS_MODE)},
+        {"UBS_CONNECTS_POLL_THREAD_NUM", std::to_string(GlobalSetting::UBS_CONNECTS_POLL_THREAD_NUM)},
+        {"UBS_PROF_ENABLE", GlobalSetting::UBS_PROF_ENABLE ? "true" : "false"},
+        {"UBS_PROF_MODE", GlobalSetting::UBS_PROF_MODE},
+        {"UBS_PROF_DUMP_INTERVAL_MIN", std::to_string(GlobalSetting::UBS_PROF_DUMP_INTERVAL_MIN)},
+        {"UBS_PROF_DUMP_FILE_PATH", GlobalSetting::UBS_PROF_DUMP_PATH},
+        {"UBS_OPT_LINK_HANDSHAKE_ENABLE",
+         GlobalSetting::UBS_HAND_SHAKE_MODE == UBHandshakeMode::UB_SOCK_OPT ? "true" : "false"},
+        {"UBS_LINK_PRIORITY", std::to_string(UBS_LINK_PRIORITY)},
+        {"UBS_DEV_NAME", UBS_DEV_NAME},
+        {"UBS_DEV_EID_INDEX", std::to_string(UBS_DEV_EID_INDEX)},
+        {"UBS_EPOLL_MODE", UBS_EPOLL_MODE == POLLER ? "poller" : "epoll"},
+        {"UBS_POLLER_COUNT", std::to_string(UBS_POLLER_COUNT)},
+        {"UBS_POLLER_CQ_DEPTH", std::to_string(UBS_POLLER_CQ_DEPTH)},
+        {"UBS_BUF_PAGE_TYPE", UBS_BUF_PAGE_TYPE},
+        {"UBS_CONNECTS_BUF_DEFAULT_KB", std::to_string(UBS_CONNECTS_BUF_DEFAULT_KB)},
+        {"UBS_INLINE_DATA_THRESHOLD", std::to_string(UBS_INLINE_DATA_THRESHOLD)},
+        {"UBS_DIRECT_IO_ENABLE", GlobalSetting::UBS_DIRECT_IO_ENABLE ? "true" : "false"},
+        {"UBS_WRITE_LARGE_THRESHOLD", std::to_string(UBS_WRITE_LARGE_THRESHOLD)},
+        {"UBS_RX_MAX_IN_FLIGHT", std::to_string(UBS_RX_MAX_IN_FLIGHT)},
+    };
+    for (const auto &item : config_items) {
+        UBS_VLOG_DEBUG("urma config: %s=%s", item.first, item.second.c_str());
     }
 }
 

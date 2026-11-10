@@ -81,8 +81,6 @@ void GlobalSetting::AddRules() noexcept
     /* int64 rule: name, required, min, max */
     Int64Rule rules_int64[] = {
         {ENV_ASYNC_EPOLL, false, 1, 1L},
-        {ENV_UBS_RX_DEPTH, false, 2, UINT32_MAX},
-        {ENV_UBS_TX_DEPTH, false, 2, UINT32_MAX},
         {ENV_PROF_DUMP_INTERVAL_MIN, false, 1, 5},
         {ENV_TRACE_TIME, false, UBSOCKET_TRACE_TIME_MIN, UBSOCKET_TRACE_TIME_MAX},
         {ENV_TRACE_FILE_SIZE, false, UBSOCKET_TRACE_FILE_SIZE_MIN, UBSOCKET_TRACE_FILE_SIZE_MAX},
@@ -94,8 +92,6 @@ void GlobalSetting::AddRules() noexcept
 
     /* str enum rules: name, required, enum */
     StrEnumRule rules_str_enum[] = {{ENV_CONNECTS_MODE, false, "sync|half_async|full_async"},
-                                    {ENV_ENABLE_SHARE_JFR, false, "true|false"},
-                                    {ENV_SHARE_JFR_LOOP_POLL_ENABLED, false, "true|false"},
                                     {ENV_OPT_LINK_HANDSHAKE_ENABLE, false, "true|false"},
                                     {ENV_PROF_ENABLE, false, "true|false"},
                                     {ENV_PROF_MODE, false, "fast|ext"},
@@ -258,7 +254,6 @@ Result GlobalSetting::LoadEnv() noexcept
         UBS_CONNECTS_POLL_THREAD_NUM = static_cast<uint32_t>(envValue);
         UBS_VLOG_WARN("UBSOCKET_SERVER_ASYNC_HANDLER_NUM is deprecated, use UBS_CONNECTS_POLL_THREAD_NUM\n");
     }
-    UBS_VLOG_INFO("Current conn poll thread num, UBS_CONNECTS_POLL_THREAD_NUM: %u\n", UBS_CONNECTS_POLL_THREAD_NUM);
 
     if (GetEnvAndValidate(ENV_PROF_ENABLE, strEnvValue)) {
         UBS_PROF_ENABLE = Func::BoolFromStr(strEnvValue);
