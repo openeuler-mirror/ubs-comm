@@ -10,6 +10,7 @@
  */
 
 #include <gtest/gtest.h>
+#include <pthread.h>
 #include <thread>
 
 #include "iobuf/allocator/ubsocket_alloc_fixed_size.h"
@@ -1124,6 +1125,66 @@ TEST_F(AllocatorSyncFunctionalTest, BatchAllocateFreeMultiBatch)
     EXPECT_TRUE(ok);
     std::set<uintptr_t> unique(addrs.begin(), addrs.end());
     EXPECT_EQ(unique.size(), (size_t)BATCH);
+}
+
+/* =========================================================================
+ * 8. FixedGlobalCache “不 init 直接 uninit” 收尾路径
+ *
+ * 当前实现中 pthread_spin_init 位于 MakeMiniBlocks 之后，而 VerifyOptions /
+ * ReserveSpace / ExpandBlock / MakeMiniBlocks 任一失败都会调用 UnInitInner()，
+ * 其中无条件执行 pthread_spin_destroy(&spinlock_*)。即这些失败路径会对“从未
+ * pthread_spin_init 的锁”执行 destroy。
+ *
+ * 本组用例用于在目标 libc 上实测该场景是否会崩溃/报错：
+ * - glibc/musl 的 pthread_spin_destroy 为空实现，预期安全返回 0；
+ * - POSIX 上对未初始化锁 destroy 属 UB，本组用例只记录平台行为，不构成可移植性保证。
+ * ========================================================================= */
+class GlobalCacheUninitWithoutInitTest : public testing::Test {
+protected:
+    FixedAllocatorOptions opts_{MakeDefaultOptions()};
+
+    void SetUp() override
+    {
+        g_callback_counter.Reset();
+        opts_.async_expand = false;
+    }
+
+    void TearDown() override
+    {
+        g_callback_counter.Reset();
+    }
+};
+
+/* 直接对从未 Init 的对象执行内部收尾：
+ * 两把自旋锁从未 init，UnInitInner 会对它们执行 pthread_spin_destroy */
+TEST_F(GlobalCacheUninitWithoutInitTest, UnInitInnerWithoutInitDoesNotCrash)
+{
+    FixedGlobalCache gc;
+    ASSERT_FALSE(gc.IsInit());
+
+    gc.UnInitInner();
+
+    EXPECT_FALSE(gc.IsInit());
+}
+
+/* Init 在 pthread_spin_init 之前失败（ExpandBlock 回调失败），失败收尾 UnInitInner
+ * 同样会对未初始化的锁执行 destroy；验证该路径不崩溃且正常工作 */
+TEST_F(GlobalCacheUninitWithoutInitTest, InitFailBeforeSpinInitDoesNotCrash)
+{
+    g_callback_counter.fail_after.store(1);
+    FixedGlobalCache gc;
+
+    EXPECT_EQ(gc.Init(opts_), UBS_ERROR);
+    EXPECT_FALSE(gc.IsInit());
+    /* ShrinkAllBlocks 回调被调用，证明 UnInitInner 确实执行过 */
+    EXPECT_GT(g_callback_counter.remove_count.load(), 0U);
+}
+
+/* 平台行为探针：直接对零初始化的自旋锁调用 destroy，观测返回值 */
+TEST_F(GlobalCacheUninitWithoutInitTest, DestroyUninitializedSpinLockReturnsZero)
+{
+    pthread_spinlock_t lock = {};
+    EXPECT_EQ(pthread_spin_destroy(&lock), 0);
 }
 
 int main(int argc, char **argv)
