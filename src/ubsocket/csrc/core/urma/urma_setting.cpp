@@ -181,6 +181,7 @@ Result UrmaSetting::LoadEnv()
         } else {
             UBS_TX_PLAN_MODE = TxPlanMode::THRESHOLD;
         }
+        UBS_VLOG_INFO("UBS_TX_PLAN_MODE=%s(%d)", strEnvValue.c_str(), static_cast<int>(UBS_TX_PLAN_MODE));
     }
     if (GS::GetEnvAndValidate(ENV_URMA_WRITE_LARGE_THRESHOLD, int64EnvValue)) {
         UBS_WRITE_LARGE_THRESHOLD = static_cast<uint32_t>(int64EnvValue);
@@ -211,6 +212,11 @@ Result UrmaSetting::LoadEnv()
     }
     if (GS::GetEnvAndValidate(ENV_URMA_BUF_DIRECT_INIT_COUNT, int64EnvValue)) {
         UBS_BUF_DIRECT_INIT_BLOCK_COUNT = static_cast<uint16_t>(int64EnvValue);
+    }
+    if (UBS_TX_PLAN_MODE == TxPlanMode::COMPOSE) {
+        UBS_VLOG_INFO(
+            "UBS_COMPOSE_MAX_SEND_BUF_UNITS=%u, UBS_COMPOSE_MAX_LARGE_64K_UNITS=%u, UBS_TX_COMPOSE_MAX_IOVCNT=%u",
+            UBS_COMPOSE_MAX_SEND_BUF_UNITS, UBS_COMPOSE_MAX_LARGE_64K_UNITS, UBS_TX_COMPOSE_MAX_IOVCNT);
     }
     return UBS_OK;
 }
