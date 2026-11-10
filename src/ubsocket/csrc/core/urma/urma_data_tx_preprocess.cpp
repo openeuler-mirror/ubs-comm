@@ -41,7 +41,7 @@ DataTxPreprocess::DataTxPreprocess() noexcept
     }
 }
 
-bool DataTxPreprocess::Prepare(const struct iovec *iov, int iovcnt) noexcept
+bool DataTxPreprocess::Prepare(const struct iovec *iov, int iovcnt, bool needBlockRefs) noexcept
 {
     Reset();
     if (UNLIKELY(pool == nullptr)) {
@@ -64,6 +64,13 @@ bool DataTxPreprocess::Prepare(const struct iovec *iov, int iovcnt) noexcept
         totalBytes += iov[i].iov_len;
         realIov[realIovCnt].iov_base = iov[i].iov_base;
         realIov[realIovCnt].iov_len = iov[i].iov_len;
+        if (needBlockRefs && pool != nullptr) {
+            const uintptr_t addr = reinterpret_cast<uintptr_t>(iov[i].iov_base);
+            const uintptr_t blockHead = pool->get_mini_block_head(addr);
+            blockRefs[realIovCnt].block = reinterpret_cast<Block *>(blockHead);
+            blockRefs[realIovCnt].offset = static_cast<uint32_t>(addr - (blockHead + sizeof(Block)));
+            blockRefs[realIovCnt].length = static_cast<uint32_t>(iov[i].iov_len);
+        }
         realIovCnt++;
         if (iov[i].iov_len <= URMA_COMPOSE_TINY_IO_MAX) {
             tinyIovCnt++;
@@ -84,6 +91,7 @@ bool DataTxPreprocess::Prepare(const struct iovec *iov, int iovcnt) noexcept
             break;
         }
     }
+    blockRefsValid = needBlockRefs && pool != nullptr;
     return true;
 }
 
@@ -181,6 +189,7 @@ void DataTxPreprocess::Reset() noexcept
     mediumIovCnt = 0;
     largeIovCnt = 0;
     allInRange = true;
+    blockRefsValid = false;
 }
 
 } // namespace urma

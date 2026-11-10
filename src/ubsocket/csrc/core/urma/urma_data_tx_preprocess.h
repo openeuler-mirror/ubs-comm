@@ -13,6 +13,7 @@
 
 #include <sys/uio.h>
 #include <cstdint>
+#include "iobuf/ubsocket_iobuf.h"
 #include "urma_backend.h"
 #include "urma_setting.h"
 
@@ -37,7 +38,9 @@ public:
     DataTxPreprocess(const DataTxPreprocess &) = delete;
     DataTxPreprocess &operator=(const DataTxPreprocess &) = delete;
 
-    bool Prepare(const struct iovec *iov, int iovcnt) noexcept;
+    /* needBlockRefs: also cache BlockRef (block head/offset/length) for each valid iov, so the
+     * BRPC zero-copy path does not need a second iov traversal. */
+    bool Prepare(const struct iovec *iov, int iovcnt, bool needBlockRefs = false) noexcept;
     void Reset() noexcept;
 
     /*
@@ -64,6 +67,8 @@ public:
     uint16_t mediumIovCnt{0}; // small < len < URMA_MEDIUM_IO_MAX_SIZE (24K)
     uint16_t largeIovCnt{0};  // len >= URMA_MEDIUM_IO_MAX_SIZE (24K)
     bool allInRange{true};
+    BlockRef blockRefs[UrmaSetting::MAX_TX_IOV_CNT]{}; /* valid when blockRefsValid */
+    bool blockRefsValid{false};
 
     /* PrepareMergeView output, indexed like the view it was built from. */
     uintptr_t mergeBlockHead[UrmaSetting::MAX_TX_IOV_CNT]{};

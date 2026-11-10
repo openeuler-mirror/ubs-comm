@@ -102,9 +102,10 @@ private:
     /* One send attempt: may commit only part of the payload; EAGAIN means nothing was committed. */
     ssize_t WriteVOnce(const SocketPtr &sock, const struct iovec *iov, int iovcnt, uint32_t flags) noexcept;
 
-    /* Collect the segments of the valid iovec sequence covering [skip, skip + len) into `out`. */
-    static void MakeIovRange(const struct iovec *iov, int iovcnt, size_t skip, size_t len,
-                             std::vector<struct iovec> &out) noexcept;
+    /* Append the segments of the valid iovec sequence covering [skip, skip + len) to `out` (fixed
+     * capacity maxOut); returns the number of segments appended. */
+    static int MakeIovRange(const struct iovec *iov, int iovcnt, size_t skip, size_t len, struct iovec *out,
+                            int maxOut) noexcept;
 
     /*
      * Holds the source/destination SGE arrays for a single RDMA write operation.
@@ -136,7 +137,8 @@ private:
      *
      * Returns: total bytes committed, or -1 with errno set.
      */
-    ssize_t WriteZeroCopy(const SocketPtr &sock, const iovec *iov, int iovcnt, size_t total, uint32_t flags) noexcept;
+    ssize_t WriteZeroCopy(const SocketPtr &sock, const iovec *iov, int iovcnt, size_t total, uint32_t flags,
+                          std::vector<BlockRef> *ownedRefs = nullptr) noexcept;
 
     /*
      * Large IO path WITHOUT zero-copy. Allocates local Blocks, copies user data
@@ -186,7 +188,7 @@ private:
      * source iov fragmentation across multiple dest SGE segments. Used to pack
      * the control header + user data into the send_buf before posting RDMA write.
      */
-    void CopyFromIovToSendBuf(const std::vector<iovec> &iov, const std::vector<urma_sge_t> &dest) noexcept;
+    void CopyFromIovToSendBuf(const struct iovec *iov, int iovcnt, const std::vector<urma_sge_t> &dest) noexcept;
 
     /*
      * Sets up src/dst SGE arrays for an RDMA write from local send_buf to remote
@@ -196,11 +198,11 @@ private:
     void SetupSgeContext(const UrmaSocketPtr &sock, uint64_t buf_offset, uint64_t alloc_size, SgeContext &ctx) noexcept;
 
     /*
-     * Builds a vector of BlockRef descriptors from the iov entries. Each BRPC
-     * Block backing an iov entry is identified via get_mini_block_head(). Skipped
-     * entries (null base or zero length) are excluded.
+     * Fills BlockRef descriptors for `iov`. If the view is a contiguous slice of the preprocessed
+     * realIov and the cache is valid, this is a plain copy (no get_mini_block_head traversal);
+     * otherwise it falls back to deriving them from the iov addresses.
      */
-    void BuildBlockRefs(const struct iovec *iov, int iovcnt, std::vector<BlockRef> &block_refs) noexcept;
+    void FillBlockRefs(const struct iovec *iov, int iovcnt, std::vector<BlockRef> &block_refs) noexcept;
 
     /*
      * Checks if the send_buf has enough free space for at least one allocation
