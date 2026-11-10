@@ -110,6 +110,7 @@ void DataTxPreprocess::PrepareMergeBlockInfo(const struct iovec *iov, int n) noe
 
     for (int i = 0; i < n; ++i) {
         mergeBlockHead[i] = 0;
+        mergeRangeIdx[i] = -1;
         if (iov[i].iov_base == nullptr || iov[i].iov_len == 0) {
             continue;
         }
@@ -123,22 +124,21 @@ void DataTxPreprocess::PrepareMergeBlockInfo(const struct iovec *iov, int n) noe
             continue; /* not pool-resident, or spans more than one mini block */
         }
         mergeBlockHead[i] = head;
-        const int idx = FindBlockRange(rangeHeads, rangeCnt, head);
+        int idx = FindBlockRange(rangeHeads, rangeCnt, head);
         if (idx < 0) {
+            idx = rangeCnt;
             rangeHeads[rangeCnt] = head;
             rangeSpanEnds[rangeCnt] = end;
             ++rangeCnt;
         } else if (end > rangeSpanEnds[idx]) {
             rangeSpanEnds[idx] = end;
         }
+        mergeRangeIdx[i] = static_cast<int16_t>(idx);
     }
 
     for (int i = 0; i < n; ++i) {
-        mergeSpanEnd[i] = 0;
-        const int idx = FindBlockRange(rangeHeads, rangeCnt, mergeBlockHead[i]);
-        if (idx >= 0) {
-            mergeSpanEnd[i] = rangeSpanEnds[idx];
-        }
+        const int idx = mergeRangeIdx[i];
+        mergeSpanEnd[i] = idx >= 0 ? rangeSpanEnds[idx] : 0;
     }
 }
 

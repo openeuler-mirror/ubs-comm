@@ -68,6 +68,7 @@ public:
     /* PrepareMergeView output, indexed like the view it was built from. */
     uintptr_t mergeBlockHead[UrmaSetting::MAX_TX_IOV_CNT]{};
     uintptr_t mergeSpanEnd[UrmaSetting::MAX_TX_IOV_CNT]{};
+    int16_t mergeRangeIdx[UrmaSetting::MAX_TX_IOV_CNT]{}; /* index into the per-block range table */
 
     /* Merge copy-bound precompute: every valid iov start/end sorted by start, plus the running max
      * end. Lets the per-copy destination bound use binary search instead of rescanning all iovs. */

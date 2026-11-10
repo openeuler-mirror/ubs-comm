@@ -97,6 +97,7 @@ public:
      * iov count <= UrmaSetting::MAX_TX_IOV_CNT. */
     struct iovec mergedIovs[UrmaSetting::MAX_TX_IOV_CNT];
     int32_t mergedCount = 0; /* 0: plan indexes the caller's array; > 0: plan indexes mergedIovs */
+    bool mergeRepack = false; /* Merge builder: LARGE batches must repack via WriteLargeIO */
 };
 
 /*

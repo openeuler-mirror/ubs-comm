@@ -174,11 +174,12 @@ private:
                           uint32_t flags) noexcept;
 
     /*
-     * One accumulated large batch: WriteZeroCopy for BRPC-block backed iovs (zero copy),
-     * WriteLargeIO otherwise (copy into pool blocks first). All-or-nothing per call.
+     * One accumulated large batch. mergeRepack (set by the Merge builder) repacks into fresh pool
+     * blocks via WriteLargeIO; otherwise BRPC-block backed iovs go zero-copy via WriteZeroCopy and
+     * non-BRPC iovs via WriteLargeIO. All-or-nothing per call.
      */
-    ssize_t WriteLargePath(const SocketPtr &sock, const struct iovec *iov, int iovcnt, size_t total,
-                           uint32_t flags) noexcept;
+    ssize_t WriteLargePath(const SocketPtr &sock, const struct iovec *iov, int iovcnt, size_t total, uint32_t flags,
+                           bool mergeRepack) noexcept;
 
     /*
      * Scatter-gather copy from source iov entries into destination SGEs. Handles

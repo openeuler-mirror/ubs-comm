@@ -30,6 +30,7 @@ void TxPlan::Reset() noexcept
     count = 0;
     totalBytes = 0;
     mergedCount = 0;
+    mergeRepack = false;
 }
 
 bool ThresholdTxPlanBuilder::Build(const struct iovec *iov, int iovcnt, TxPlan &plan) noexcept
@@ -263,6 +264,7 @@ bool MergeTxPlanBuilder::Build(const struct iovec *iov, int iovcnt, TxPlan &plan
      * Splitting at block payload (not one giant batch) preserves the per-batch ack /
      * incremental delivery semantics of the executor. UBS_INLINE_DATA_THRESHOLD is not
      * consulted here: merge mode deliberately abandons the small-message inline push. */
+    plan.mergeRepack = true;
     const size_t blockPayload = pre.fullIoSize;
     size_t batchBytes = 0;
     for (int m = 0; m < mergedCnt; ++m) {

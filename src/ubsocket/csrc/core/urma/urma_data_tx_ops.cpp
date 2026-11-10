@@ -826,7 +826,7 @@ ssize_t UrmaTxOps::ExecuteTxPlan(const SocketPtr &sock, const struct iovec *iov,
         } else if (batch.type == TxBatchType::COMPOSE) {
             ret = WriteCompose(sock, iov + startPos, count, batch.bytes, batch.rawBytes, batch.largeCount, flags);
         } else {
-            ret = WriteLargePath(sock, iov + startPos, count, batch.bytes, flags);
+            ret = WriteLargePath(sock, iov + startPos, count, batch.bytes, flags, plan.mergeRepack);
         }
         if (ret < 0) {
             return Committed(committed); /* errno already set; committed bytes beat error reporting (POSIX) */
@@ -843,20 +843,21 @@ ssize_t UrmaTxOps::ExecuteTxPlan(const SocketPtr &sock, const struct iovec *iov,
 }
 
 ssize_t UrmaTxOps::WriteLargePath(const SocketPtr &sock, const struct iovec *iov, int iovcnt, size_t total,
-                                  uint32_t flags) noexcept
+                                  uint32_t flags, bool mergeRepack) noexcept
 {
     if ((flags & UBS_IO_FLAG_USE_BRPC_BLOCK) != UBS_IO_FLAG_USE_BRPC_BLOCK) {
         return WriteLargeIO(sock, iov, iovcnt, total, flags);
     }
-    /* Merge mode: repack brpc-block backed batches into fresh pool mini blocks (WriteLargeIO
+    /* Merge plan: repack brpc-block backed batches into fresh pool mini blocks (WriteLargeIO
      * allocates 64KB blocks, copies the batch contiguously and sends one iov per block).
      * Each 64KB block becomes a single PageBufferInMessage descriptor, so the peer issues
      * one full-block RDMA READ instead of one per original iov — fewer, larger reads.
      * Trade-off: gives up brpc zero-copy for large batches (one local memcpy per block);
      * the brpc in-block layout ([body][header] per message, header iov first) admits no
      * safe in-place coalescing, so repacking is the only correct way to reach
-     * block-granularity merging. */
-    if (UrmaSetting::UBS_TX_PLAN_MODE == TxPlanMode::MERGE) {
+     * block-granularity merging. The flag comes from the plan (not UBS_TX_PLAN_MODE) so that
+     * auto mode also repacks when the Merge builder was selected. */
+    if (mergeRepack) {
         return WriteLargeIO(sock, iov, iovcnt, total, flags);
     }
     return WriteZeroCopy(sock, iov, iovcnt, total, flags);
