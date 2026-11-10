@@ -522,9 +522,6 @@ ALWAYS_INLINE void FixedGlobalCache::UnInitInner() noexcept
     }
 
     pool_space_end_address_ = 0;
-
-    pthread_spin_destroy(&spinlock_aligned_);
-    pthread_spin_destroy(&spinlock_unaligned_);
 }
 
 ALWAYS_INLINE uint32_t FixedGlobalCache::BatchAllocate(uint16_t requestSize, bool partialSatisfy,
