@@ -155,7 +155,7 @@ TEST_F(UrmaContextPoolTest, SelectContextRoundRobinAndInvalidPolicy)
 TEST_F(UrmaContextPoolTest, SettingLoadEnvAppliesAllUrmaOptions)
 {
     const char *names[] = {"UBS_DEV_NAME", "UBS_DEV_EID_INDEX", "UBS_POLLER_BUSY_POLLING", "UBS_EPOLL_MODE"};
-    const char *values[] = {"ut_dev", "17", "1", "1"};
+    const char *values[] = {"ut_dev", "17", "1", "epoll"};
     std::string saved[4];
     bool existed[4]{};
     for (size_t i = 0; i < 4; ++i) {
@@ -170,7 +170,7 @@ TEST_F(UrmaContextPoolTest, SettingLoadEnvAppliesAllUrmaOptions)
     EXPECT_EQ("ut_dev", UrmaSetting::UBS_DEV_NAME);
     EXPECT_EQ(17u, UrmaSetting::UBS_DEV_EID_INDEX);
     EXPECT_TRUE(UrmaSetting::UBS_POLLER_BUSY_POLLING);
-    EXPECT_EQ(DISPATCHER_THREAD_POOL, UrmaSetting::UBS_EPOLL_MODE);
+    EXPECT_EQ(EPOLL, UrmaSetting::UBS_EPOLL_MODE);
 
     for (size_t i = 0; i < 4; ++i) {
         if (existed[i]) {

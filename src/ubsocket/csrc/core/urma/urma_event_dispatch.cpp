@@ -33,9 +33,9 @@ namespace {
 UrmaHandleModeCaps CapsOf(EpollHandleMode mode) noexcept
 {
     switch (mode) {
-        case DISPATCHER_THREAD_POOL:
+        case EPOLL:
             return {false, true};
-        case THREAD_PER_CONNECTION:
+        case POLLER:
         default:
             return {true, false};
     }
@@ -48,7 +48,7 @@ UrmaHandleModeCaps UrmaHandleModeCapsNow() noexcept
 }
 
 /*
- * THREAD_PER_CONNECTION: the poller thread (CQE side) processes each event immediately and the
+ * POLLER: the poller thread (CQE side) processes each event immediately and the
  * connection's own epoll thread wakes on the eventfd. No deferred queue exists.
  */
 class InlineRxDispatcher final : public UrmaRxDispatcher {
@@ -72,7 +72,7 @@ public:
 };
 
 /*
- * DISPATCHER_THREAD_POOL: the poller (epoll_wait thread) only pushes the event and wakes the
+ * EPOLL: the poller (epoll_wait thread) only pushes the event and wakes the
  * read side; the real slot/QP progression happens when ReadV drains the queue. This keeps a
  * single executor per connection (see UrmaRxDispatcher).
  *

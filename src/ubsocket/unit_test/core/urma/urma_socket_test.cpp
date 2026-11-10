@@ -159,7 +159,7 @@ TEST_F(UrmaSocketTest, ReceiveHandlersDispatchAndNotifyForSuccessfulInlineData)
     message->head.sequence_no = 123;
 
     const auto savedMode = UrmaSetting::UBS_EPOLL_MODE;
-    UrmaSetting::UBS_EPOLL_MODE = THREAD_PER_CONNECTION;
+    UrmaSetting::UBS_EPOLL_MODE = POLLER;
     UrmaRxOps rxOps(TEST_FD);
     UrmaSetting::UBS_EPOLL_MODE = savedMode;
     sock->rx_.rx_ops_ = &rxOps;
@@ -191,7 +191,7 @@ TEST_F(UrmaSocketTest, ReceiveHandlersAcceptDeferredAndErrorResults)
     message->head.sequence_no = 321;
 
     const auto savedMode = UrmaSetting::UBS_EPOLL_MODE;
-    UrmaSetting::UBS_EPOLL_MODE = THREAD_PER_CONNECTION;
+    UrmaSetting::UBS_EPOLL_MODE = POLLER;
     UrmaRxOps rxOps(TEST_FD);
     UrmaSetting::UBS_EPOLL_MODE = savedMode;
     sock->rx_.rx_ops_ = &rxOps;

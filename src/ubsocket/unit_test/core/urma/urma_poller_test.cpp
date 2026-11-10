@@ -73,7 +73,7 @@ protected:
     void SetUp() override
     {
         savedMode_ = UrmaSetting::UBS_EPOLL_MODE;
-        UrmaSetting::UBS_EPOLL_MODE = DISPATCHER_THREAD_POOL;
+        UrmaSetting::UBS_EPOLL_MODE = EPOLL;
         memset(g_rawJfcs, 0, sizeof(g_rawJfcs));
         memset(&rawContext_, 0, sizeof(rawContext_));
         g_createJfcCalls = 0;

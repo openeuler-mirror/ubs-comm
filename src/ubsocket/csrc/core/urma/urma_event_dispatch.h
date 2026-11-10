@@ -25,10 +25,10 @@ class UrmaRxOps;
 /*
  * Per-connection strategy that decides how poller-produced RX events reach the slot
  * state machine:
- *   - InlineRxDispatcher (THREAD_PER_CONNECTION): the poller thread processes every event
+ *   - InlineRxDispatcher (POLLER): the poller thread processes every event
  *     immediately (ProcessDataReached / ProcessDataReadFinished); readiness is signalled
  *     through the socket eventfd.
- *   - QueueRxDispatcher (DISPATCHER_THREAD_POOL): ubsocket spawns no worker pool itself — a
+ *   - QueueRxDispatcher (EPOLL): ubsocket spawns no worker pool itself — a
  *     single dispatcher (epoll_wait) thread enqueues the event onto an MPSC queue and wakes the
  *     read side (returns UBS_DEFERRED); an EXTERNAL IO thread pool of the application (e.g. brpc
  *     IO threads) drains it at the start of ReadV. The poller never advances slots nor posts on

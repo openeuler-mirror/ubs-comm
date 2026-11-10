@@ -55,7 +55,7 @@ public:
     }
 
     /*
-     * DISPATCHER_THREAD_POOL 模式(无独立 poller 线程)下, 由 UrmaEventPoll 在 epoll_wait
+     * EPOLL 模式(无独立 poller 线程)下, 由 UrmaEventPoll 在 epoll_wait
      * 的 JFCE 事件处理中调用: 批 poll + 经 cqe_handler_ 派发到各 socket
      */
     Result PollAndDispatch() noexcept;

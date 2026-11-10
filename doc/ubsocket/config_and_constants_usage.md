@@ -10,9 +10,9 @@
 | `UBS_DEV_EID` | std::string | 空 | — | 仅赋默认值，范围内无消费方 | 否 | — | — | — |
 | `UBS_DEV_EID_INDEX` | uint32_t | 0 | 0-256 | EID 序号选择 | 是 | `UBS_DEV_EID_INDEX` | `ubsocket_ub_eid_idx` | — |
 | `UBS_TRANS_MODE` | ub_trans_mode | RM_CTP | RC_TP/RM_TP/RM_CTP/RC_CTP | 传输模式，conn/acceptor/connector ops 创建选项 | 否 | — | — | — |
-| `UBS_LINK_PRIORITY` | int8_t | -1 (NOT_SET) | -1~15（-1=不设置，建链换算为 UINT8_MAX 交由底层默认） | link/jetty 优先级（SL），经 CreateJfsJfrJetty 传入 jetty 创建 | 是 | `UBS_LINK_PRIORITY` | `ubsocket_link_priority`(默认空=不覆盖env) | — |
-| `UBS_EPOLL_MODE` | EpollHandleMode | THREAD_PER_CONNECTION | 0-1 (0=独立poller线程, 1=集成到epoll) | poller 线程模型 | 是 | `UBS_EPOLL_MODE` | `ubsocket_epoll_handle_mode` | — |
-| `UBS_POLLER_COUNT` | uint16_t | 2 | 1-16 | 每 context 创建 poller 数，仅 MODE 0 生效（≤16 为消费层硬约束） | 是 | `UBS_POLLER_COUNT` | `ubsocket_ub_poller_count` | — |
+| `UBS_LINK_PRIORITY` | int8_t | 4 | -1~15（-1=不设置，建链换算为 UINT8_MAX 交由底层默认） | link/jetty 优先级（SL），经 CreateJfsJfrJetty 传入 jetty 创建 | 是 | `UBS_LINK_PRIORITY` | `ubsocket_link_priority`(默认空=不覆盖env) | — |
+| `UBS_EPOLL_MODE` | EpollHandleMode | POLLER | POLLER/EPOLL (poller=独立poller线程, epoll=集成到epoll) | poller 线程模型 | 是 | `UBS_EPOLL_MODE` | `ubsocket_epoll_handle_mode` | — |
+| `UBS_POLLER_COUNT` | uint16_t | 2 | 1-16 | 每 context 创建 poller 数，仅 POLLER 模式生效（≤16 为消费层硬约束） | 是 | `UBS_POLLER_COUNT` | `ubsocket_ub_poller_count` | — |
 | `UBS_POLLER_CQ_DEPTH` | uint32_t | 16384 | ≥4096 | CQ 队列深度（上限受设备 max_jfc_depth） | 是 | `UBS_POLLER_CQ_DEPTH` | `ubsocket_ub_poller_cq_depth` | — |
 | `UBS_POLLER_BUSY_POLLING` | bool | false | 0-1 | 独立线程 poller 下的忙轮询模式（env 入口已去除，恒默认值） | 否 | — | — | — |
 | `UBS_BUF_POOL_SPACE_SIZE` | uint32_t | 32 (GB) | — | 内存池总大小 | 否 | — | — | — |
@@ -26,9 +26,9 @@
 | `UBS_KEEPALIVE_PROBES` | uint32_t | 1 | — | 探测次数上限，超过断链，目前固定为 1（env 入口已去除，恒默认值） | 否 | — | — | — |
 | `UBS_CONNECTS_BUF_DEFAULT_KB` | uint32_t | 128 | 4-65536（上限=wire 16bit 偏移寻址上限 65536×alloc_unit） | 收发缓冲环默认大小 KB（原 SEND/RECV 两常数归一，经握手报文上报） | 是 | `UBS_CONNECTS_BUF_DEFAULT_KB` | `ubsocket_connects_buf_default_kb` | — |
 | `UBS_INLINE_DATA_THRESHOLD` | uint32_t | 2048 | 256-4096 | 大小包派发预算（字节，含 48B 消息头）：单笔 writev 总量 ≤ (值−48) 走 inline（WRITE_IN_BAND），否则走大包路径；默认 2048−48=2000 与历史行为一致；仅本端策略，无需两端一致 | 是 | `UBS_INLINE_DATA_THRESHOLD` | `ubsocket_inline_data_threshold` | — |
-| `UBS_JFS_DEPTH` | uint32_t | 8192 | ≥2（上限设备 max_jfs_depth，创建时校验） | 发送队列深度 | 是 | `UBS_JFS_DEPTH` | — | — |
-| `UBS_JFR_DEPTH` | uint32_t | 8192 | ≥2（上限设备 max_jfr_depth） | 接收队列深度 | 是 | `UBS_JFR_DEPTH` | — | — |
 | `UBS_BUF_DIRECT_INIT_BLOCK_COUNT` | uint16_t | 4 | 1-2048 | 直初始化块数 | 是 | `UBS_BUF_DIRECT_INIT_BLOCK_COUNT` | — | — |
+| `UBS_WRITE_LARGE_THRESHOLD` | uint32_t | 64 | 0-1024 | 单次writev发送中大iovec分批发送，该值限制每批大iovec数量；0表示逐个flush | 是 | `UBS_WRITE_LARGE_THRESHOLD` | `ubsocket_write_large_threshold` | — |
+| `UBS_RX_MAX_IN_FLIGHT` | uint32_t | 256 | 1-65536 | 接收侧在途窗口：已到达但尚未被readv消费的报文数，超出窗口的报文直接丢弃；数据量与并发高时建议增大 | 是 | `UBS_RX_MAX_IN_FLIGHT` | `ubsocket_rx_max_in_flight` | — |
 
 ### 1.2 GlobalSetting — 全局配置类
 
