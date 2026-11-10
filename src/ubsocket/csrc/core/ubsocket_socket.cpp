@@ -384,6 +384,11 @@ int SocketBase::GetSockOpt(int fd, int level, int optname, void *optval, socklen
     if (level == static_cast<int>(UbsocketLevel::SOL_UB)) {
         switch (static_cast<UbSocketOpt>(optname)) {
             case UbSocketOpt::UBS_OPT_PROTOCOL: {
+                if (*optlen < static_cast<socklen_t>(sizeof(int))) {
+                    errno = EINVAL;
+                    UBS_VLOG_ERR("getsockopt optlen too small\n");
+                    return -1;
+                }
                 int connectType = static_cast<int>(type_);
                 memcpy(optval, &connectType, sizeof(int));
                 *optlen = sizeof(int);

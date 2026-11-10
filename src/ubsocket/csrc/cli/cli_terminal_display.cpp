@@ -223,8 +223,7 @@ void TerminalDisplay::DisplayDelayTraceInfo(uint8_t *data, uint32_t dataLen)
         printf("Error occur while deal delay operation\n");
         return;
     }
-    uint32_t expectedSize = headerSize + header.tracePointDataSize;
-    if (dataLen != expectedSize) {
+    if (header.tracePointDataSize != dataLen - headerSize) {
         CLI_LOG("Invalid data size\n");
         return;
     }

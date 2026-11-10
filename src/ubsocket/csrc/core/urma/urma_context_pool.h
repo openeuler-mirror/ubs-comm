@@ -421,9 +421,11 @@ inline UrmaContextPtr UrmaContextPool::SelectContext(UrmaPortSelectionPolicy pol
     }
     if (selected_index != nullptr) {
         *selected_index = contextsIndexes[pos];
+        if (context_health != nullptr) {
+            UBS_VLOG_DEBUG("Selected context success, pos: %d, selected_index: %d, peer_eid: %d, local_eid: %d",
+                          pos, *selected_index, context_health[*selected_index].eid_index, optionalContexts[pos]->EidInfo().eid_index);
+        }
     }
-    UBS_VLOG_DEBUG("Selected context success, pos: %d, selected_index: %d, peer_eid: %d, local_eid: %d",
-                  pos, *selected_index, context_health[*selected_index].eid_index, optionalContexts[pos]->EidInfo().eid_index);
     return optionalContexts[pos];
 }
 } // namespace urma

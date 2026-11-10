@@ -232,8 +232,8 @@ public:
      */
     explicit UrmaSockShiftBuf(UrmaSockBuf *base, uint64_t shift) noexcept
         : base_{base},
-          shift_bytes{shift % base_->Capacity()},
-          capacity_{base->Capacity()}
+          shift_bytes{base != nullptr ? shift % base->Capacity() : 0},
+          capacity_{base != nullptr ? base->Capacity() : 0}
     {
     }
     ~UrmaSockShiftBuf() override
