@@ -122,5 +122,65 @@ void OnSocketClosed(int socket_fd)
     CleanSocketEpollMapper(socket_fd, mapper.get());
 }
 
+/* ======================== EventPoll wakeup 表 (多 listener 异步 accept) ======================== */
+
+const std::function<int(EventPoll *, struct epoll_event *, int)> *EventPoll::FindWakeup(const WakeupTable &table,
+                                                                                        const EpollEvent *event_data)
+{
+    for (const auto &entry : table) {
+        if (entry.ready_event == event_data) {
+            return &entry.cb;
+        }
+    }
+    return nullptr;
+}
+
+void EventPoll::SetWakeupCallback(EpollEvent *ready_event,
+                                  std::function<int(EventPoll *, struct epoll_event *, int)> cb)
+{
+    if (ready_event == nullptr) {
+        return;
+    }
+    /* 写入时串行; 复制旧表 → 替换/追加 → 发布新快照。读取时 poll 热路径每批无锁取一次 atomic_load 一次旧快照。 */
+    std::lock_guard<std::mutex> locker(wakeup_mutex_);
+    auto next = std::make_shared<WakeupTable>();
+    const auto current = LoadWakeupTable();
+    if (current != nullptr) {
+        for (const auto &entry : *current) {
+            if (entry.ready_event != ready_event) { /* 同键旧项被替换 */
+                next->push_back(entry);
+            }
+        }
+    }
+    next->push_back(WakeupEntry{ready_event, std::move(cb)});
+    std::atomic_store_explicit(&wakeup_table_, WakeupTablePtr(std::move(next)), std::memory_order_release);
+}
+
+void EventPoll::RemoveWakeupCallback(EpollEvent *ready_event)
+{
+    std::lock_guard<std::mutex> locker(wakeup_mutex_);
+    const auto current = LoadWakeupTable();
+    if (current == nullptr) {
+        return;
+    }
+    auto next = std::make_shared<WakeupTable>();
+    for (const auto &entry : *current) {
+        if (entry.ready_event != ready_event) {
+            next->push_back(entry);
+        }
+    }
+    WakeupTablePtr replacement;
+    if (!next->empty()) {
+        replacement = std::move(next); /* 全部移除后回落到 nullptr, 保持“无注册”语义 */
+    }
+    std::atomic_store_explicit(&wakeup_table_, replacement, std::memory_order_release);
+}
+
+size_t EventPoll::WakeupCallbackCount() const
+{
+    const auto current = LoadWakeupTable();
+    return current == nullptr ? 0 : current->size();
+}
+
 } // namespace ubs
 } // namespace ock

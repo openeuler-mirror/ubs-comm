@@ -60,6 +60,12 @@ void UbsocketWakeupEvent::CleanUp()
 {
     if (readyEventFd_ >= 0) {
         if (epollFd_ >= 0) {
+            /* 先从 EventPoll 的多 listener wakeup 表注销本实例的 callback, 再摘内核注册:
+             * 顺序不可调换, 否则 poll 线程可能对已 DEL/关闭的 eventfd 仍命中 callback */
+            EventPollPtr poll = ArraySet<EventPoll>::GetInstance().GetItem(epollFd_);
+            if (poll != nullptr) {
+                poll->RemoveWakeupCallback(&ready_event_);
+            }
             epoll_ctl(epollFd_, EPOLL_CTL_DEL, readyEventFd_, nullptr);
         }
         close(readyEventFd_);
@@ -77,13 +83,15 @@ void UbsocketWakeupEvent::CleanUp()
 void UbsocketWakeupEvent::WakeUpReadyEventFd(int fd)
 {
     if (UNLIKELY(readyEventFd_ < 0)) {
-        UBS_VLOG_WARN("UbsocketWakeupEvent: WakeUpReadyEventFd failed, not initialized.\n");
+        UBS_VLOG_WARN("UbsocketWakeupEvent: WakeUpReadyEventFd failed, not initialized, listen_fd=%d\n", fd);
         return;
     }
 
     uint64_t notification = 1;
     if (eventfd_write(readyEventFd_, notification) < 0) {
-        UBS_VLOG_ERR("UbsocketWakeupEvent: WakeUpReadyEventFd eventfd_write failed.\n");
+        UBS_VLOG_ERR("UbsocketWakeupEvent: WakeUpReadyEventFd eventfd_write failed, eventfd=%d listen_fd=%d errno=%d "
+                     "(%s)\n",
+                     readyEventFd_, fd, errno, strerror(errno));
     }
 }
 
@@ -97,7 +105,7 @@ int UbsocketWakeupEvent::ProcessReadyEvents(EventPoll *ep, struct epoll_event *e
     }
     // Step2: 通过 listen_fd_ 取该 epoll 上注册的 epoll_event 并填到 events[0]
     UBS_ASSERT_MSG_RETURN(ep != nullptr && events != nullptr && maxevents > 0, 0,
-                        "UbsocketWakeupEvent: ProcessReadyEvents invalid args");
+                          "UbsocketWakeupEvent: ProcessReadyEvents invalid args");
     //        socket_data_ 会被其它线程并发插入/删除/重哈希, 无锁读会偶发查不到 listen_fd_ 的情况
     if (UNLIKELY(!ep->GetRegisteredEvent(listen_fd_, events[0]))) {
         UBS_VLOG_ERR("UbsocketWakeupEvent: listen_fd_=%d not found in socket_data\n", listen_fd_);
