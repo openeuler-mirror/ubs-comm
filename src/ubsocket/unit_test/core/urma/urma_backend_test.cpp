@@ -169,6 +169,14 @@ TEST_F(UrmaBackendTest, UrmaLogAcceptsMappedAndDriverSpecificLevels)
     char message[] = "urma unit test";
     UrmaLog(URMA_VLOG_LEVEL_DEBUG, message);
     UrmaLog(URMA_VLOG_LEVEL_EMERG, message);
+    /* 遍历 0~MAX 全部 level, 确保 else 分支取模索引(0..2)与首分支均不越界/不崩溃 */
+    for (int level = URMA_VLOG_LEVEL_EMERG; level <= URMA_VLOG_LEVEL_MAX; level++) {
+        UrmaLog(level, message);
+    }
+    /* 负数 level: else 分支取模需无符号转换后仍落在 [0, 3) 内 */
+    UrmaLog(-1, message);
+    /* 超 MAX level: new_level < 0 走首分支, Logger 内部按无效级别过滤 */
+    UrmaLog(URMA_VLOG_LEVEL_MAX + 1, message);
     EXPECT_EQ(static_cast<urma_vlog_level_t>(URMA_VLOG_LEVEL_DEBUG - Logger::Instance().GetLogLevel()),
               UrmaGetLogLevel());
 }

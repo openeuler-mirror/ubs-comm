@@ -98,3 +98,33 @@ target_sources(ubsocket_fd_table_test
 		PRIVATE
 		ubsocket_fd_table_test.cpp
 		)
+
+add_executable(ubsocket_spsc_ring_queue_test "")
+add_test(NAME ubsocket_spsc_ring_queue_test COMMAND ubsocket_spsc_ring_queue_test)
+set_target_properties(ubsocket_spsc_ring_queue_test PROPERTIES RUNTIME_OUTPUT_DIRECTORY ${PROJECT_BINARY_DIR})
+
+target_compile_features(ubsocket_spsc_ring_queue_test
+		PRIVATE
+		cxx_std_17
+		)
+
+target_compile_definitions(ubsocket_spsc_ring_queue_test
+		PRIVATE
+		UBSOCKET_UNIT_TEST
+		)
+
+target_include_directories(ubsocket_spsc_ring_queue_test
+		PRIVATE
+		${UBSOCKET_BASE_DIR}/csrc
+		)
+
+target_link_libraries(ubsocket_spsc_ring_queue_test
+		PRIVATE
+		boundscheck
+		GTest::gtest_main
+		pthread
+		)
+target_sources(ubsocket_spsc_ring_queue_test
+		PRIVATE
+		ubsocket_spsc_ring_queue_test.cpp
+		)

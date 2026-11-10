@@ -74,3 +74,11 @@ target_link_libraries(ubsocket_sock_posix_test PRIVATE
 target_sources(ubsocket_sock_posix_test PRIVATE
         ubsocket_sock_posix_test.cpp
 )
+
+add_conn_test(ubsocket_core_types_test)
+target_link_libraries(ubsocket_core_types_test PRIVATE
+        ubsocket_static GTest::gtest_main pthread
+)
+target_sources(ubsocket_core_types_test PRIVATE
+        ubsocket_core_types_test.cpp
+)

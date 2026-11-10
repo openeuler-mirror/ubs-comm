@@ -57,6 +57,12 @@ ssize_t SocketBase::Send(const SocketPtr &sock, const void *buf, size_t len, int
 
 ssize_t SocketBase::Recv(const SocketPtr &sock, void *buf, size_t len, int flags)
 {
+    if (UNLIKELY(buf == nullptr && len > 0)) {
+        errno = EINVAL;
+        UBS_VLOG_WARN("recv invalid argument, fd: %d, buf is null with len: %zu\n", sock->Fd(), len);
+        return -1;
+    }
+
     if (UNLIKELY(sock->State() == SOCK_STAT_RAW_ESTABLISHED)) {
         return LibcApi::recv(sock->Fd(), buf, len, flags);
     }
@@ -138,7 +144,18 @@ Result SocketBase::Create(int fd, ock::ubs::SocketType t, SocketPtr &outSocket)
         }
 
         sockBase->acceptor_ = new (std::nothrow) Acceptor(sock, acceptorOps);
+        if (UNLIKELY(sockBase->acceptor_ == nullptr)) {
+            delete connectorOps;
+            delete acceptorOps;
+            return UBS_MALLOC_FAILED;
+        }
         sockBase->connector_ = new (std::nothrow) Connector(sock, connectorOps);
+        if (UNLIKELY(sockBase->connector_ == nullptr)) {
+            delete sockBase->acceptor_;
+            sockBase->acceptor_ = nullptr;
+            delete connectorOps;
+            return UBS_MALLOC_FAILED;
+        }
 
         outSocket = sock;
         return UBS_OK;
