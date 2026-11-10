@@ -156,6 +156,12 @@ private:
     ssize_t WriteCompose(const SocketPtr &sock, const iovec *iov, int iovcnt, size_t total, uint32_t rawBytes,
                          uint16_t largeCount, uint32_t flags) noexcept;
 
+    /* Post the encoded COMPOSE message and finish: on POST failure release the send_buf and the
+     * block references. Returns total committed bytes or -1 with errno set. */
+    ssize_t FinishComposeSend(const SocketPtr &sock, UrmaSocket *urmaSock, uint64_t seqNo, uint64_t bufOffset,
+                              size_t allocSize, const SgeContext &sge, size_t total,
+                              std::vector<BlockRef> *&blockRefsPtr, UrmaMessageHead *head) noexcept;
+
     /*
      * Batch executor: walks the send plan in order and dispatches each batch by type —
      * INLINE via WriteInline, LARGE via WriteLargePath. Batch k spans [prev endPos, endPos),

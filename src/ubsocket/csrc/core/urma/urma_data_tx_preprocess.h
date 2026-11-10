@@ -78,6 +78,10 @@ public:
 
 private:
     DataTxPreprocess() noexcept;
+
+    /* PrepareMergeView stages. */
+    void PrepareMergeBlockInfo(const struct iovec *iov, int n) noexcept;
+    void PrepareMergeSortedRanges(const struct iovec *iov, int n) noexcept;
 };
 
 } // namespace urma

@@ -20,6 +20,18 @@ namespace ock {
 namespace ubs {
 namespace urma {
 
+namespace {
+int FindBlockRange(const uintptr_t *heads, int count, uintptr_t head) noexcept
+{
+    for (int i = 0; i < count; ++i) {
+        if (heads[i] == head) {
+            return i;
+        }
+    }
+    return -1;
+}
+} // namespace
+
 DataTxPreprocess::DataTxPreprocess() noexcept
 {
     pool = UrmaBackend::Instance().GetAllocator();
@@ -86,12 +98,14 @@ void DataTxPreprocess::PrepareMergeView(const struct iovec *iov, int iovcnt) noe
         }
         return;
     }
+    PrepareMergeBlockInfo(iov, n);
+    PrepareMergeSortedRanges(iov, n);
+}
 
-    struct BlockRange {
-        uintptr_t head;
-        uintptr_t spanEnd;
-    };
-    BlockRange ranges[UrmaSetting::MAX_TX_IOV_CNT];
+void DataTxPreprocess::PrepareMergeBlockInfo(const struct iovec *iov, int n) noexcept
+{
+    uintptr_t rangeHeads[UrmaSetting::MAX_TX_IOV_CNT];
+    uintptr_t rangeSpanEnds[UrmaSetting::MAX_TX_IOV_CNT];
     int rangeCnt = 0;
 
     for (int i = 0; i < n; ++i) {
@@ -109,38 +123,27 @@ void DataTxPreprocess::PrepareMergeView(const struct iovec *iov, int iovcnt) noe
             continue; /* not pool-resident, or spans more than one mini block */
         }
         mergeBlockHead[i] = head;
-        int idx = -1;
-        for (int r = 0; r < rangeCnt; ++r) {
-            if (ranges[r].head == head) {
-                idx = r;
-                break;
-            }
-        }
+        const int idx = FindBlockRange(rangeHeads, rangeCnt, head);
         if (idx < 0) {
-            ranges[rangeCnt].head = head;
-            ranges[rangeCnt].spanEnd = end;
+            rangeHeads[rangeCnt] = head;
+            rangeSpanEnds[rangeCnt] = end;
             ++rangeCnt;
-        } else if (end > ranges[idx].spanEnd) {
-            ranges[idx].spanEnd = end;
+        } else if (end > rangeSpanEnds[idx]) {
+            rangeSpanEnds[idx] = end;
         }
     }
 
     for (int i = 0; i < n; ++i) {
         mergeSpanEnd[i] = 0;
-        const uintptr_t head = mergeBlockHead[i];
-        if (head == 0) {
-            continue;
-        }
-        for (int r = 0; r < rangeCnt; ++r) {
-            if (ranges[r].head == head) {
-                mergeSpanEnd[i] = ranges[r].spanEnd;
-                break;
-            }
+        const int idx = FindBlockRange(rangeHeads, rangeCnt, mergeBlockHead[i]);
+        if (idx >= 0) {
+            mergeSpanEnd[i] = rangeSpanEnds[idx];
         }
     }
+}
 
-    /* Sorted iov starts/ends (all valid entries, pool-resident or not) for the copy-bound binary
-     * search. n <= MAX_TX_IOV_CNT, so the fixed arrays are large enough. */
+void DataTxPreprocess::PrepareMergeSortedRanges(const struct iovec *iov, int n) noexcept
+{
     struct StartEnd {
         uintptr_t start;
         uintptr_t end;
