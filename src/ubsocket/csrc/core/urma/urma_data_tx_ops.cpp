@@ -346,7 +346,8 @@ ssize_t UrmaTxOps::WriteInline(const SocketPtr &sock, const iovec *iov, int iovc
                    urma_ret);
     if (urma_ret != URMA_SUCCESS) {
         urma_sock->send_buf_->Release(buf_offset, real_size);
-        UBS_SLOG_ERR("Urma post write_imm for seq_no: " << seq_no << " request: " << ctrl_message.head.request_id << " return " << urma_ret);
+        UBS_SLOG_ERR("[URMA_API] Urma post write_imm for seq_no: "
+                     << seq_no << " request: " << ctrl_message.head.request_id << " return " << urma_ret);
         ClearWritableIfBlocked(sock);
         errno = EAGAIN;
         return -1;
@@ -482,7 +483,7 @@ ssize_t UrmaTxOps::WriteZeroCopy(const SocketPtr &sock, const iovec *iov, int io
     if (urma_ret != URMA_SUCCESS) {
         head->user_ctx = 0;
         urma_sock->send_buf_->Release(buf_offset, need_size);
-        UBS_SLOG_ERR("Urma post write_imm for request: " << request_id << " return " << urma_ret);
+        UBS_SLOG_ERR("[URMA_API] Urma post write_imm for request: " << request_id << " return " << urma_ret);
         errno = EAGAIN;
         for (uint32_t i = 0; i < valid_count; i++) {
             block_refs[i].block->DecRef();

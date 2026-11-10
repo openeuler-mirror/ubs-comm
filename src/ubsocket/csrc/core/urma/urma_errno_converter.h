@@ -21,25 +21,115 @@ namespace ock {
 namespace ubs {
 namespace urma {
 
-enum UrmaOperation : uint8_t {
-    URMA_OP_CONNECT = 0,
-    URMA_OP_ACCEPT,
-    URMA_OP_WRITEV,
-    URMA_OP_READV,
-    URMA_OP_CREATE_CTX,
-    URMA_OP_CREATE_JETTY,
-    URMA_OP_IMPORT_JETTY,
-    URMA_OP_BIND,
-    URMA_OP_COUNT
+/**
+ * Urma API group, used only to pick the fallback errno when the underlying API
+ * returns no usable error info (`URMA_FAIL` / 0 / negative).
+ *
+ * Grouping follows the interface responsibility taxonomy in the INVENTORY doc
+ * (not a POSIX-legal value set); fallbacks converge to two values:
+ * lifecycle & device discovery -> `ENODEV` (device/driver unavailable),
+ * everything else -> `EIO` (driver-level operation failure).
+ *
+ * | Group           | Functions                                                       | Fallback errno |
+ * |-----------------|-----------------------------------------------------------------|----------------|
+ * | UAG_LIFECYCLE   | urma_init / urma_uninit / register_log_func                     | ENODEV         |
+ * | UAG_DEVICE      | urma_get_device_list / urma_get_device_by_name / urma_get_eid_list / urma_query_device | ENODEV |
+ * | UAG_CONTEXT     | urma_create_context                                             | EIO            |
+ * | UAG_RESOURCE    | urma_create_jfce / urma_create_jfc / urma_create_jfs / urma_create_jfr / urma_create_jetty / urma_import_jetty / urma_bind_jetty / urma_register_seg / urma_unregister_seg / urma_import_seg | EIO |
+ * | UAG_DATA_PATH   | urma_post_jetty_send_wr / urma_post_jetty_recv_wr               | EIO            |
+ * | UAG_COMPLETION  | urma_poll_jfc / urma_wait_jfc / urma_rearm_jfc                  | EIO            |
+ */
+enum class UrmaApiGroup : uint8_t
+{
+    UAG_LIFECYCLE = 0,
+    UAG_DEVICE,
+    UAG_CONTEXT,
+    UAG_RESOURCE,
+    UAG_DATA_PATH,
+    UAG_COMPLETION,
+    UAG_COUNT
 };
 
+/**
+ * urma return value -> POSIX errno converter (pure, stateless, header-only).
+ *
+ * Core fact: `urma_opcode.h` explicitly aliases each `URMA_E*` to the same-named
+ * Linux errno (`URMA_EAGAIN=EAGAIN`, `URMA_EINVAL=EINVAL`, ...), so a concrete
+ * error code can pass through unchanged without a per-interface lookup table.
+ * Fallback by `UrmaApiGroup` applies only when there is NO valid error info.
+ *
+ * The three entry points match the three input sources (`urma_status_t` is
+ * `typedef int`; status and errno share the same numeric domain but "0" means
+ * different things, hence distinct names instead of overloads):
+ * - `Convert(urma_status_t, group)`: status-returning interfaces, 0 == success
+ * - `ConvertErrno(int, group)`: errno captured after a pointer API returned NULL
+ *   (or an int API returned -1), 0 == driver left it unset
+ * - `ConvertCrStatus(urma_cr_status_t)`: CR completion status (separate enum
+ *   domain, faithful table lookup)
+ */
 class UrmaErrnoConverter {
 public:
-    static int Convert(urma_status_t status, UrmaOperation op);
-    static int ConvertCrStatus(urma_cr_status_t cr_status, UrmaOperation op);
+    /**
+     * @brief Convert the return value of a status-returning urma API. May be
+     *        called on both the success and failure paths.
+     *
+     * Each known `urma_status_t` is mapped explicitly (for review convenience):
+     * - `URMA_SUCCESS` -> 0
+     * - `URMA_EAGAIN` / `URMA_ENOMEM` / `URMA_ENOPERM` / `URMA_ETIMEOUT` /
+     *   `URMA_EINVAL` / `URMA_EEXIST` / `URMA_EINPROGRESS` -> same-named errno
+     *   (identical numeric value)
+     * - `URMA_FAIL` (0x1000, not an errno sentinel) / unknown / negative ->
+     *   fallback by `UrmaApiGroup`
+     *
+     * @param status return value of the urma API
+     * @param group  urma API group, statically decided at the call site, used
+     *               for fallback only when no explicit error code exists
+     * @return target POSIX errno (positive); 0 on success
+     */
+    static int Convert(urma_status_t status, UrmaApiGroup group);
+
+    /**
+     * @brief Convert the errno captured immediately after a pointer-returning
+     *        API returned NULL (or an int-returning API returned -1).
+     *        Call on the FAILURE path only; the input is errno, not
+     *        `urma_status_t`.
+     *
+     * On such failures the driver may or may not have set errno. Call-site
+     * contract: reset `errno = 0` before the call, then pass the captured errno.
+     * - `> 0` (legitimate errno set by the driver) -> pass through unchanged
+     * - `0` (driver left it unset) / negative -> fallback by `UrmaApiGroup`
+     *
+     * Note: `URMA_FAIL` (0x1000) is a status-domain sentinel and is only handled
+     * by `Convert(urma_status_t, ...)`; it never reaches this function in
+     * normal semantics (errno is never 0x1000).
+     *
+     * @param cur_errno errno captured right after the call
+     * @param group     urma API group, statically decided at the call site
+     * @return target POSIX errno (positive)
+     */
+    static int ConvertErrno(int cur_errno, UrmaApiGroup group);
+
+    /**
+     * @brief Convert a CR completion status (`urma_cr_status_t`) to a POSIX errno.
+     *
+     * CR status is a separate enum domain (0..16) whose numeric values collide
+     * with errno (e.g. `URMA_CR_LOC_LEN_ERR=2` is exactly `ENOENT`), so it must
+     * NOT pass through; a faithful table lookup is required. Currently NOT wired
+     * into production (zero call sites, UT coverage only); it will be plugged in
+     * when the poller thread `UrmaBackend::HandleErrorCqe` needs to report errno
+     * to the user.
+     *
+     * @param cr_status completion record status
+     * @return 0 or the target errno (unlisted statuses fall back to `EIO`)
+     */
+    static int ConvertCrStatus(urma_cr_status_t cr_status);
+
+private:
+    /* Unified fallback when no valid error info: lifecycle/device discovery -> ENODEV, others -> EIO */
+    static int Fallback(UrmaApiGroup group);
 };
 
-ALWAYS_INLINE int UrmaErrnoConverter::Convert(urma_status_t status, UrmaOperation op)
+ALWAYS_INLINE int UrmaErrnoConverter::Convert(urma_status_t status, UrmaApiGroup group)
 {
     switch (status) {
         case URMA_SUCCESS:
@@ -51,42 +141,49 @@ ALWAYS_INLINE int UrmaErrnoConverter::Convert(urma_status_t status, UrmaOperatio
         case URMA_ENOMEM:
             return ENOMEM;
 
+        case URMA_ENOPERM:
+            return EPERM;
+
+        case URMA_ETIMEOUT:
+            return ETIMEDOUT;
+
         case URMA_EINVAL:
             return EINVAL;
 
+        case URMA_EEXIST:
+            return EEXIST;
+
+        case URMA_EINPROGRESS:
+            return EINPROGRESS;
+
+        case URMA_FAIL:
         default:
-            break;
-    }
-
-    switch (op) {
-        case URMA_OP_CONNECT:
-        case URMA_OP_ACCEPT:
-            return ECONNREFUSED;
-
-        case URMA_OP_WRITEV:
-        case URMA_OP_READV:
-            return EIO;
-
-        case URMA_OP_CREATE_CTX:
-        case URMA_OP_CREATE_JETTY:
-            return ENODEV;
-
-        case URMA_OP_IMPORT_JETTY:
-        case URMA_OP_BIND:
-            return ECONNREFUSED;
-
-        default:
-            return EIO;
+            return Fallback(group); // URMA_FAIL (non-errno sentinel) / unknown / negative -> fallback by group
     }
 }
 
-ALWAYS_INLINE int UrmaErrnoConverter::ConvertCrStatus(urma_cr_status_t cr_status, UrmaOperation op)
+ALWAYS_INLINE int UrmaErrnoConverter::ConvertErrno(int cur_errno, UrmaApiGroup group)
 {
-    if (cr_status == URMA_CR_SUCCESS) {
-        return 0;
+    if (cur_errno > 0) {
+        return cur_errno; // driver set a valid errno, pass through
     }
+    return Fallback(group); // 0 (driver left it unset) or negative
+}
 
+ALWAYS_INLINE int UrmaErrnoConverter::Fallback(UrmaApiGroup group)
+{
+    if (group == UrmaApiGroup::UAG_LIFECYCLE || group == UrmaApiGroup::UAG_DEVICE) {
+        return ENODEV;
+    }
+    return EIO;
+}
+
+ALWAYS_INLINE int UrmaErrnoConverter::ConvertCrStatus(urma_cr_status_t cr_status)
+{
     switch (cr_status) {
+        case URMA_CR_SUCCESS:
+            return 0;
+
         case URMA_CR_RNR_RETRY_CNT_EXC_ERR:
             return EAGAIN;
 

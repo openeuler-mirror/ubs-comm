@@ -31,6 +31,7 @@ urma_jfc_t g_createdJfc[2]{};
 uint32_t g_createdJfcCount = 0;
 bool g_failCreateJfce = false;
 bool g_failCreateJfc = false;
+urma_status_t g_rearmReturn = URMA_SUCCESS;
 
 int MockPollJfc(urma_jfc_t *, int, urma_cr_t *)
 {
@@ -42,7 +43,7 @@ urma_status_t MockRearmJfc(urma_jfc_t *, bool)
 {
     g_pollCountAtRearm = g_pollCount;
     ++g_rearmCount;
-    return URMA_SUCCESS;
+    return g_rearmReturn;
 }
 
 int MockWaitJfc(urma_jfce_t *, uint32_t, int, urma_jfc_t *[])
@@ -103,6 +104,7 @@ protected:
         g_createdJfcCount = 0;
         g_failCreateJfce = false;
         g_failCreateJfc = false;
+        g_rearmReturn = URMA_SUCCESS;
         for (auto &value : g_pollReturns) {
             value = 0;
         }
@@ -330,10 +332,40 @@ TEST_F(UrmaPollerAggTest, Shared_WakeupRegistrationFailureReleasesBuffer)
         .will(returnValue(static_cast<urma_target_seg_t *>(nullptr)));
     MOCKER_CPP(&UrmaContext::CreateJfsJfrJetty).expects(never());
 
+    errno = 0;
     EXPECT_EQ(UBS_ERROR, poller.SetupWakeupJetty());
+    EXPECT_EQ(EIO, errno); /* register_seg 指针型失败且驱动未设 errno → RESOURCE 组兜底 EIO */
     EXPECT_EQ(nullptr, poller.wakeup_buf_);
     EXPECT_EQ(nullptr, poller.wakeup_seg_);
     EXPECT_EQ(nullptr, poller.wakeup_jetty_.Get());
+}
+
+TEST_F(UrmaPollerAggTest, Shared_DestroyWakeupJettyUnregisterFailureSetsErrno)
+{
+    urma_target_seg_t segment{};
+    UrmaSharedJfcAggPollerWithThread poller;
+    poller.wakeup_seg_ = &segment;
+    MOCKER_CPP(&UrmaApi::urma_unregister_seg).expects(once()).will(returnValue(URMA_FAIL));
+
+    errno = 0;
+    poller.DestroyWakeupJetty();
+    EXPECT_EQ(EIO, errno); /* unregister_seg URMA_FAIL → RESOURCE 组兜底 EIO */
+    EXPECT_EQ(nullptr, poller.wakeup_seg_);
+}
+
+TEST_F(UrmaPollerAggTest, Shared_DrainCqesRearmFailureSetsErrno)
+{
+    UrmaSharedJfcAggPollerWithThread poller;
+    poller.cqe_handler_ = HandleCqe;
+    urma_jfc_t *events[2] = {nullptr, &raw_jfc_[0]};
+    g_pollReturns[0] = 1;
+    g_pollReturns[1] = 0;
+    g_rearmReturn = URMA_FAIL;
+
+    errno = 0;
+    EXPECT_EQ(UBS_OK, poller.DrainCqes(events, 2));
+    EXPECT_EQ(1u, g_rearmCount);
+    EXPECT_EQ(EIO, errno); /* rearm_jfc URMA_FAIL → COMPLETION 组兜底 EIO */
 }
 
 TEST_F(UrmaPollerAggTest, Shared_WakeupResourceFailureUnregistersSegment)

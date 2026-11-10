@@ -92,7 +92,7 @@ Result UrmaDedicatedJfcAggPoller::poll() noexcept
 
     auto jfce_cnt = UrmaApi::urma_wait_jfc(jfce_->GetRawJfce(), wait_cnt, 0, ev_jfc);
     if (UNLIKELY(jfce_cnt < 0)) {
-        UBS_VLOG_ERR("wait jfc failed return: %d, errno: %d", jfce_cnt, errno);
+        UBS_VLOG_ERR("[URMA_API] wait jfc failed return: %d, errno: %d", jfce_cnt, errno);
         return UBS_ERROR;
     }
     if (jfce_cnt == 0) {
@@ -111,7 +111,7 @@ Result UrmaDedicatedJfcAggPoller::poll() noexcept
                 continue;
             }
             if (UNLIKELY(cnt < 0)) {
-                UBS_VLOG_ERR("poll jfc failed return: %d", cnt);
+                UBS_VLOG_ERR("[URMA_API] poll jfc failed return: %d", cnt);
                 return UBS_ERROR;
             }
             finish = false;
@@ -259,9 +259,11 @@ Result UrmaSharedJfcAggPollerWithThread::SetupWakeupJetty() noexcept
     seg_cfg.user_ctx = 0;
     seg_cfg.iova = 0;
 
+    errno = 0;
     wakeup_seg_ = UrmaApi::urma_register_seg(ctx->Handle(), &seg_cfg);
     if (UNLIKELY(wakeup_seg_ == nullptr)) {
-        UBS_VLOG_ERR("Failed to register wakeup segment for poller(%d), errno: %d", index_, errno);
+        errno = UrmaErrnoConverter::ConvertErrno(errno, UrmaApiGroup::UAG_RESOURCE);
+        UBS_VLOG_ERR("[URMA_API] Failed to register wakeup segment for poller(%d), errno: %d", index_, errno);
         DestroyWakeupJetty();
         return UBS_ERROR;
     }
@@ -300,7 +302,7 @@ Result UrmaSharedJfcAggPollerWithThread::SetupWakeupJetty() noexcept
 
     urma_jfr_wr_t *bad_recv_wr = nullptr;
     if (UNLIKELY(wakeup_jetty_->PostRecvWr(&wakeup_recv_wr_, &bad_recv_wr) != URMA_SUCCESS)) {
-        UBS_VLOG_ERR("Failed to pre-post wakeup recv WR for poller(%d), errno: %d", index_, errno);
+        UBS_VLOG_ERR("[URMA_API] Failed to pre-post wakeup recv WR for poller(%d), errno: %d", index_, errno);
         DestroyWakeupJetty();
         return UBS_ERROR;
     }
@@ -338,7 +340,7 @@ void UrmaSharedJfcAggPollerWithThread::Wakeup() noexcept
     urma_jfs_wr_t *bad_wr = nullptr;
     auto ret = wakeup_jetty_->PostSendWr(&wr, &bad_wr);
     if (UNLIKELY(ret != URMA_SUCCESS)) {
-        UBS_VLOG_ERR("Failed to post wakeup message for poller(%d), ret: %d, errno: %d", index_, ret, errno);
+        UBS_VLOG_ERR("[URMA_API] Failed to post wakeup message for poller(%d), ret: %d, errno: %d", index_, ret, errno);
     }
 }
 
@@ -351,7 +353,8 @@ void UrmaSharedJfcAggPollerWithThread::DestroyWakeupJetty() noexcept
         if (LIKELY(UrmaApi::IsLoaded())) {
             auto ret = UrmaApi::urma_unregister_seg(wakeup_seg_);
             if (UNLIKELY(ret != URMA_SUCCESS)) {
-                UBS_VLOG_WARN("Failed to unregister wakeup segment, errno: %d", errno);
+                errno = UrmaErrnoConverter::Convert(ret, UrmaApiGroup::UAG_RESOURCE);
+                UBS_VLOG_WARN("[URMA_API] Failed to unregister wakeup segment, errno: %d", errno);
             }
         }
         wakeup_seg_ = nullptr;
@@ -437,7 +440,7 @@ void UrmaSharedJfcAggPollerWithThread::EventPoll() noexcept
                 if (errno == EINTR) {
                     continue; /* interrupted by an unrelated signal, re-check stopping_ */
                 }
-                UBS_VLOG_ERR("Failed to wait jfc cnt: %d, errno: %d", cnt, errno);
+                UBS_VLOG_ERR("[URMA_API] Failed to wait jfc cnt: %d, errno: %d", cnt, errno);
                 continue;
             }
             if (UNLIKELY(cnt == 0)) {
@@ -461,7 +464,9 @@ Result UrmaSharedJfcAggPollerWithThread::DrainCqes(urma_jfc_t **ev_jfc, uint32_t
         }
         auto rearmRet = UrmaApi::urma_rearm_jfc(ev_jfc[i], false);
         if (UNLIKELY(rearmRet != URMA_SUCCESS)) {
-            UBS_VLOG_ERR("rearm jfc(%u) failed return: %d", ev_jfc[i]->jfc_id.id, rearmRet);
+            errno = UrmaErrnoConverter::Convert(rearmRet, UrmaApiGroup::UAG_COMPLETION);
+            UBS_VLOG_ERR("[URMA_API] rearm jfc(%u) failed return: %d, errno: %d", ev_jfc[i]->jfc_id.id, rearmRet,
+                         errno);
         }
     }
 
@@ -478,7 +483,7 @@ Result UrmaSharedJfcAggPollerWithThread::DrainCqes(urma_jfc_t **ev_jfc, uint32_t
 
             if (UNLIKELY(cnt < 0)) {
                 stopping_ = true;
-                UBS_VLOG_ERR("poll jfc failed return: %d", cnt);
+                UBS_VLOG_ERR("[URMA_API] poll jfc failed return: %d", cnt);
                 return UBS_ERROR;
             }
             finish = false;

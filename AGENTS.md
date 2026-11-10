@@ -215,6 +215,10 @@ clang-tidy当前有预存配置问题(no checks enabled)，hcom release build也
 - 79个文件已纳入; 24个未纳入(urma条件编译+纯声明头文件+无可执行行.cpp)
 - profiling 已达标84.2%; core/umq和core/socket是主力战场(共+2586行)
 
+## Errno 映射
+
+单层三入口（urma 状态→errno）设计定稿，见 `doc/adr/0003-errno-conversion.md`；术语与 Avoid 指引见 `CONTEXT.md`；urma 接口错误分支行为事实见 `doc/ubsocket/UBSOCKET-URMA-INTERFACE-INVENTORY.ch.md`。唯一转换层：`core/urma/urma_errno_converter.h`。
+
 ### 关键陷阱 (UT相关)
 - `mockcpp::Result` vs `ock::ubs::Result` 类型冲突 → 用 `using namespace ock::ubs;` + 显式限定 `ock::ubs::Result`
 - `IO_SIZE_MB` 是 `ubsocket_defines.h` 中的宏 → 测试中不可重定义为constexpr
@@ -245,7 +249,7 @@ clang-tidy当前有预存配置问题(no checks enabled)，hcom release build也
 - Bazel构建没有UT目标；`HCOM_BUILD_TESTS=on` with Bazel会回退到CMake跑测试
 - Release构建有 `-Werror`；debug/test构建没有
 - Pre-commit hooks跑全量构建 — commit会很慢
-- `umq_errno_converter.h` 是冻结/final — 永远不要提议修改它
+- `urma_errno_converter.h` 是冻结/final — 永远不要提议修改它（语义变更须先改 `doc/adr/0003-errno-conversion.md`）
 - **覆盖度构建残留文件**: `brpc/`目录已从源码树移除，但build目录可能残留旧的`.gcno`文件(如`ubs_mem/ring_buffer.cpp.gcno`)引用不存在的头文件(`ub_ring_buffer.h`)，导致`genhtml`报错。修复：`rm -rf src/ubsocket/build`清干净重跑，或genhtml已加`--ignore-errors source`容错。
 - **DpRearmTxInterrupt成功路径不走Convert**: `umq_rearm_interrupt` ret==0时直接设errno=EAGAIN返回-1，不调用Convert。仅ret≠0(失败)走Convert路径
 - **Share-JFR handle变量语义陷阱**: `PrefillRx`中本地变量`umq_handle`在`UBS_ENABLE_SHARE_JFR=true`时指向`share_umq_handle_`(主UMQ), `false`时指向`umq_handle_`(子UMQ)。等ready逻辑应查`umq_handle_`(子UMQ)——因为子UMQ是刚创建的、需从IDLE→READY; 主UMQ早已ready。提取`WaitUntilReady`时若错误传入本地`umq_handle`而非`umq_handle_`, share JFR模式下会导致查错handle。此陷阱适用于任何涉及主/子UMQ双handle的函数重构。

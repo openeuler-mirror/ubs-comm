@@ -327,7 +327,9 @@ TEST_F(UrmaIoBufPoolTest, RegisterMemSkipsNullContextAndStoresSegment)
     EXPECT_EQ(&g_targetSeg, pool_.target_segments_.local_target_segs_[ctx_->Id()][0]);
 
     g_registerResult = nullptr;
+    errno = 0;
     EXPECT_EQ(UBS_ERROR, pool_.register_mem(contextPool, 0x40100000, SIZE_1M));
+    EXPECT_EQ(EIO, errno); /* register_seg 指针型失败且驱动未设 errno → RESOURCE 组兜底 EIO */
 }
 
 TEST_F(UrmaIoBufPoolTest, DeregisterMemCoversBoundsNullFailureAndSuccess)
@@ -341,7 +343,9 @@ TEST_F(UrmaIoBufPoolTest, DeregisterMemCoversBoundsNullFailureAndSuccess)
 
     pool_.target_segments_.local_target_segs_[ctx_->Id()][0] = &g_targetSeg;
     g_unregisterResult = URMA_FAIL;
+    errno = 0;
     EXPECT_EQ(UBS_ERROR, pool_.deregister_mem(contextPool, pool_.local_start_addr_, SIZE_1M));
+    EXPECT_EQ(EIO, errno); /* unregister_seg URMA_FAIL → RESOURCE 组兜底 EIO */
 
     g_unregisterResult = URMA_SUCCESS;
     EXPECT_EQ(UBS_OK, pool_.deregister_mem(contextPool, pool_.local_start_addr_, SIZE_1M));

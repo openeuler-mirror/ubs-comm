@@ -115,7 +115,7 @@ void UrmaPoller::EventPoll() noexcept
                 break;
             }
             if (cnt < 0 || (cnt == 1 && jfc_->Handle() != ev_jfc)) {
-                UBS_VLOG_ERR("Failed to wait jfc cnt: %d", cnt);
+                UBS_VLOG_ERR("[URMA_API] Failed to wait jfc cnt: %d", cnt);
                 continue;
             }
 
@@ -149,7 +149,7 @@ Result UrmaPoller::DrainCqes() noexcept
 
         if (UNLIKELY(cnt < 0)) {
             stopping_ = true;
-            UBS_VLOG_ERR("poll jfc failed return: %d", cnt);
+            UBS_VLOG_ERR("[URMA_API] poll jfc failed return: %d", cnt);
             return UBS_ERROR;
         }
 

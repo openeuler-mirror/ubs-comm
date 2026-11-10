@@ -40,6 +40,8 @@ UBS_API int UB_API_WRAP(socket)(int domain, int type, int protocol)
     if (ret != UBS_OK) {
         UBS_VLOG_ERR("CreateSocketFd() failed, fd: %d, ret: %d\n", fd, ret);
         LibcApi::close(fd);
+        /* POSIX 出口：失败返回 -1 + errno（内部未设 errno 时按失败类型兜底） */
+        errno = (ret == UBS_MALLOC_FAILED) ? ENOMEM : EIO;
         return -1;
     }
     if (useUb) {
@@ -112,8 +114,12 @@ UBS_API int UB_API_WRAP(accept)(int fd, struct sockaddr *address, socklen_t *add
         return -1;
     }
     auto sockBase = RefStaticCastToRaw<SocketBase>(sock);
-    auto ret = sockBase->Accept(sock, address, address_len);
+    int ret = sockBase->Accept(sock, address, address_len);
     UBS_VLOG_TRACE("accept on fd(%d) is ubsocket, use ubsocket accept return %d.", fd, ret);
+    /* POSIX 出口：仅 UBS_ERROR（acceptor 未设置等内层异常）规范化为 -1，errno 已由内层设置 */
+    if (ret == static_cast<int>(UBS_ERROR)) {
+        return -1;
+    }
     return ret;
 }
 
@@ -207,7 +213,19 @@ UBS_API int UB_API_WRAP(connect)(int fd, const struct sockaddr *address, socklen
         }
         UBS_VLOG_WARN("async connect submit failed, fallback to sync connect, fd: %d\n", fd);
     }
-    return sockBase->Connect(sock, address, address_len);
+
+    /* POSIX 出口：内层 Result 失败统一规范化为 -1 + errno（errno 由 urma 转换层设置）。
+     * 调用前必须 errno = 0：内层存在只返回 Result 不设置 errno 的失败路径（如 connector 空指针/参数校验），
+     * 若不重置，陈旧 errno 会透传掩盖 EIO 兜底。 */
+    errno = 0;
+    Result connect_ret = sockBase->Connect(sock, address, address_len);
+    if (connect_ret != UBS_OK) {
+        if (errno == 0) {
+            errno = EIO; /* 内层未设置 errno（如纯参数校验失败）时的兜底 */
+        }
+        return -1;
+    }
+    return 0;
 }
 
 UBS_API ssize_t UB_API_WRAP(readv)(int fd, const struct iovec *iov, int iovcnt)

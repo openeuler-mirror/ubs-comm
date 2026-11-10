@@ -37,9 +37,13 @@ void UrmaDevice::Init() noexcept
 
     urma_device_t **device_list = nullptr;
     int num_devices = 0;
+    errno = 0;
     device_list = UrmaApi::urma_get_device_list(&num_devices);
     if (device_list == nullptr || num_devices == 0) {
-        UBS_VLOG_ERR("[URMA_API] No urma device found in the system, please use 'urma_admin show' to double check");
+        errno = UrmaErrnoConverter::ConvertErrno(errno, UrmaApiGroup::UAG_DEVICE);
+        UBS_VLOG_ERR("[URMA_API] No urma device found in the system, errno %d, please use 'urma_admin show' "
+                     "to double check",
+                     errno);
         return;
     }
 
@@ -67,12 +71,14 @@ void UrmaDevice::Init() noexcept
 
             /* get eids */
             uint32_t eid_count = 0;
+            errno = 0;
             auto eid_list = UrmaApi::urma_get_eid_list(dev, &eid_count);
 
             UBS_VLOG_TRACE("urma_get_eid_list(%s, %d) return %d", dev->name, eid_count, eid_list != nullptr);
 
             if (UNLIKELY(eid_list == nullptr)) {
-                UBS_VLOG_DEBUG("Get eid list failed");
+                errno = UrmaErrnoConverter::ConvertErrno(errno, UrmaApiGroup::UAG_DEVICE);
+                UBS_VLOG_DEBUG("[URMA_API] Get eid list failed, errno %d", errno);
                 continue;
             }
 
@@ -83,6 +89,7 @@ void UrmaDevice::Init() noexcept
 
             UrmaApi::urma_free_eid_list(eid_list);
         } else {
+            errno = UrmaErrnoConverter::Convert(result, UrmaApiGroup::UAG_DEVICE);
             UBS_VLOG_ERR("[URMA_API] urma_query_device() failed, errno %d", errno);
         }
     }
@@ -237,25 +244,31 @@ Result UrmaContext::CreateContext(const std::string &devName, uint32_t eidIndex,
     }
 
     /* not found, need to create a new one */
+    errno = 0;
     auto raw_dev = UrmaApi::urma_get_device_by_name(const_cast<char *>(target_dev_name.c_str()));
     if (raw_dev == nullptr) {
+        errno = UrmaErrnoConverter::ConvertErrno(errno, UrmaApiGroup::UAG_DEVICE);
         UBS_VLOG_ERR("[URMA_API] urma_get_device_by_name() failed for '%s', errno: %d", target_dev_name.c_str(), errno);
         return UBS_UB_DEV_ERROR;
     }
 
     /* step5: create raw context */
+    errno = 0;
     auto raw_context = UrmaApi::urma_create_context(raw_dev, eidIndex);
     if (raw_context == nullptr) {
+        errno = UrmaErrnoConverter::ConvertErrno(errno, UrmaApiGroup::UAG_CONTEXT);
         UBS_VLOG_ERR("[URMA_API] Create urma context with dev name '%s' and eid index '%d' failed, errno: %d",
                      target_dev_name.c_str(), eidIndex, errno);
         return UBS_UB_DEV_ERROR;
     }
 
     uint32_t eid_count = 0;
+    errno = 0;
     auto eid_list = UrmaApi::urma_get_eid_list(raw_dev, &eid_count);
     if (eid_list == nullptr || eid_count == 0) {
+        errno = UrmaErrnoConverter::ConvertErrno(errno, UrmaApiGroup::UAG_DEVICE);
         UrmaApi::urma_delete_context(raw_context);
-        UBS_VLOG_ERR("Eid list is null or eid count is %d", eid_count);
+        UBS_VLOG_ERR("[URMA_API] Eid list is null or eid count is %d, errno %d", eid_count, errno);
         return UBS_UB_DEV_ERROR;
     }
 
@@ -366,8 +379,11 @@ Result UrmaContext::CreateJfce(UrmaJfcePtr &out)
         return UBS_ERROR;
     }
 
-    urma_jfce_t *raw_jfce = UrmaApi::urma_create_jfce(raw_context_);
+    urma_jfce_t *raw_jfce = nullptr;
+    errno = 0;
+    raw_jfce = UrmaApi::urma_create_jfce(raw_context_);
     if (raw_jfce == nullptr) {
+        errno = UrmaErrnoConverter::ConvertErrno(errno, UrmaApiGroup::UAG_RESOURCE);
         UBS_VLOG_ERR("[URMA_API] Create jfce failed, errno %d", errno);
         return UBS_ERROR;
     }
@@ -395,8 +411,10 @@ Result UrmaContext::CreateJfc(urma_jfc_cfg_t &cfg, UrmaJfcPollingType pollingTyp
 
     if (pollingType == EVENT_POLLING) {
         if (cfg.jfce == nullptr) {
+            errno = 0;
             auto raw_jfce = UrmaApi::urma_create_jfce(this->raw_context_);
             if (raw_jfce == nullptr) {
+                errno = UrmaErrnoConverter::ConvertErrno(errno, UrmaApiGroup::UAG_RESOURCE);
                 UBS_VLOG_ERR("[URMA_API] Create jfce failed, errno %d", errno);
                 return UBS_ERROR;
             }
@@ -406,14 +424,18 @@ Result UrmaContext::CreateJfc(urma_jfc_cfg_t &cfg, UrmaJfcPollingType pollingTyp
         }
         auto raw_jfce = cfg.jfce;
 
+        errno = 0;
         auto raw_jfc = UrmaApi::urma_create_jfc(this->raw_context_, &cfg);
         if (raw_jfc == nullptr) {
+            errno = UrmaErrnoConverter::ConvertErrno(errno, UrmaApiGroup::UAG_RESOURCE);
             UrmaApi::urma_delete_jfce(raw_jfce);
             UBS_SLOG_ERR("[URMA_API] Create jfc failed, errno " << errno << ", " << cfg);
             return UBS_ERROR;
         }
 
-        if (UrmaApi::urma_rearm_jfc(raw_jfc, 0) != URMA_SUCCESS) {
+        auto rearm_ret = UrmaApi::urma_rearm_jfc(raw_jfc, 0);
+        if (rearm_ret != URMA_SUCCESS) {
+            errno = UrmaErrnoConverter::Convert(rearm_ret, UrmaApiGroup::UAG_COMPLETION);
             UrmaApi::urma_delete_jfce(raw_jfce);
             UrmaApi::urma_delete_jfc(raw_jfc);
             UBS_VLOG_ERR("[URMA_API] create jfc failed as rearm jfc failed, errno %d", errno);
@@ -442,8 +464,10 @@ Result UrmaContext::CreateJfc(urma_jfc_cfg_t &cfg, UrmaJfcPollingType pollingTyp
         cfg.jfce = nullptr;
         UBS_SLOG_DEBUG(cfg);
 
+        errno = 0;
         auto raw_jfc = UrmaApi::urma_create_jfc(this->raw_context_, &cfg);
         if (raw_jfc == nullptr) {
+            errno = UrmaErrnoConverter::ConvertErrno(errno, UrmaApiGroup::UAG_RESOURCE);
             UBS_SLOG_ERR("[URMA_API] Create jfc failed, errno " << errno << ", " << cfg);
             return UBS_ERROR;
         }
@@ -477,13 +501,17 @@ Result UrmaContext::CreateJfc(urma_jfc_cfg_t &cfg, UrmaJfcePtr &jfce, UrmaJfcPtr
     cfg.jfce = jfce->raw_jfce_;
     UBS_SLOG_TRACE(cfg);
 
+    errno = 0;
     auto raw_jfc = UrmaApi::urma_create_jfc(this->raw_context_, &cfg);
     if (raw_jfc == nullptr) {
+        errno = UrmaErrnoConverter::ConvertErrno(errno, UrmaApiGroup::UAG_RESOURCE);
         UBS_SLOG_ERR("[URMA_API] Create jfc failed, errno " << errno << ", " << cfg);
         return UBS_ERROR;
     }
 
-    if (UrmaApi::urma_rearm_jfc(raw_jfc, 0) != URMA_SUCCESS) {
+    auto rearm_ret = UrmaApi::urma_rearm_jfc(raw_jfc, 0);
+    if (rearm_ret != URMA_SUCCESS) {
+        errno = UrmaErrnoConverter::Convert(rearm_ret, UrmaApiGroup::UAG_COMPLETION);
         UrmaApi::urma_delete_jfc(raw_jfc);
         UBS_VLOG_ERR("[URMA_API] create jfc failed as rearm jfc failed, errno %d", errno);
         return UBS_ERROR;
@@ -518,8 +546,10 @@ Result UrmaContext::CreateJfs(urma_jfs_cfg_t &cfg, const UrmaJfcPtr &jfc, UrmaJf
     cfg.jfc = jfc->raw_jfc_;
     UBS_SLOG_DEBUG(cfg);
 
+    errno = 0;
     auto raw_jfs = UrmaApi::urma_create_jfs(this->raw_context_, &cfg);
     if (raw_jfs == nullptr) {
+        errno = UrmaErrnoConverter::ConvertErrno(errno, UrmaApiGroup::UAG_RESOURCE);
         UBS_SLOG_ERR("[URMA_API] Create jfs failed, errno " << errno << ", " << cfg);
         return UBS_ERROR;
     }
@@ -553,8 +583,10 @@ Result UrmaContext::CreateJfr(urma_jfr_cfg_t &cfg, const UrmaJfcPtr &jfc, UrmaJf
     cfg.jfc = jfc->raw_jfc_;
     UBS_SLOG_DEBUG(cfg);
 
+    errno = 0;
     auto raw_jfr = UrmaApi::urma_create_jfr(this->raw_context_, &cfg);
     if (raw_jfr == nullptr) {
+        errno = UrmaErrnoConverter::ConvertErrno(errno, UrmaApiGroup::UAG_RESOURCE);
         UBS_SLOG_ERR("[URMA_API] Create jfr failed, errno: " << errno << ", " << cfg);
         return UBS_ERROR;
     }
@@ -600,8 +632,10 @@ Result UrmaContext::CreateJetty(urma_jetty_cfg_t &cfg, urma_tp_type_t rtp_ctp_ut
     UBS_SLOG_DEBUG(cfg);
     UBS_SLOG_DEBUG(jfr->raw_jfr_->jfr_cfg);
 
+    errno = 0;
     auto raw_jetty = UrmaApi::urma_create_jetty(this->raw_context_, &cfg);
     if (raw_jetty == nullptr) {
+        errno = UrmaErrnoConverter::ConvertErrno(errno, UrmaApiGroup::UAG_RESOURCE);
         UBS_SLOG_ERR("[URMA_API] Create jetty failed, errno " << errno << ", " << cfg);
         return UBS_ERROR;
     }
@@ -914,9 +948,11 @@ Result UrmaJetty::ImportRemoteJetty(urma_jetty_id_t &jettyId, uint32_t &token) n
     remote_jetty.tp_type = rtp_ctp_utp_;
 
     /* step3: import jetty and get target jetty */
+    errno = 0;
     auto target_jetty = UrmaApi::urma_import_jetty(context_->raw_context_, &remote_jetty, &raw_token);
     if (target_jetty == nullptr) {
-        UBS_SLOG_ERR("Import remote jetty failed, errno " << errno << ", remote " << jettyId);
+        errno = UrmaErrnoConverter::ConvertErrno(errno, UrmaApiGroup::UAG_RESOURCE);
+        UBS_SLOG_ERR("[URMA_API] Import remote jetty failed, errno " << errno << ", remote " << jettyId);
         return UBS_ERROR;
     }
 
@@ -930,8 +966,9 @@ Result UrmaJetty::ImportRemoteJetty(urma_jetty_id_t &jettyId, uint32_t &token) n
     /* step5: bind jetty if rc */
     auto result = UrmaApi::urma_bind_jetty(raw_jetty_, target_jetty);
     if (result != URMA_SUCCESS) {
+        errno = UrmaErrnoConverter::Convert(result, UrmaApiGroup::UAG_RESOURCE);
         UrmaApi::urma_unimport_jetty(target_jetty);
-        UBS_SLOG_ERR("Bind local jetty and remote jetty failed, errno " << errno << ", remote " << jettyId);
+        UBS_SLOG_ERR("[URMA_API] Bind local jetty and remote jetty failed, errno " << errno << ", remote " << jettyId);
         return UBS_ERROR;
     }
 

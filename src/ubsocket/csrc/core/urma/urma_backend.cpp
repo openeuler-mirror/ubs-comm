@@ -241,14 +241,15 @@ Result UrmaBackend::InitUrma() noexcept
     bzero(&init_attr, sizeof(init_attr));
     auto result = UrmaApi::urma_init(&init_attr);
     if (result != 0) {
-        UBS_VLOG_ERR("Init urma failed, result: %d", result);
+        errno = UrmaErrnoConverter::Convert(result, UrmaApiGroup::UAG_LIFECYCLE);
+        UBS_VLOG_ERR("[URMA_API] Init urma failed, result: %d, errno: %d", result, errno);
         return result;
     }
 
     /* register log function */
     result = UrmaApi::urma_register_log_func(UrmaLog);
     if (result != URMA_SUCCESS) {
-        UBS_VLOG_WARN("Set urma log function failed, result %d", result);
+        UBS_VLOG_WARN("[URMA_API] Set urma log function failed, result %d", result);
     }
 
     /* set log level */
