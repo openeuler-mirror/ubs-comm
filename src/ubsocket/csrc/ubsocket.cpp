@@ -42,7 +42,7 @@ UBS_API int ubsocket_init_options(u_init_options_t *options)
 {
     if (options == nullptr) {
         errno = EINVAL;
-        return UBS_ERROR;
+        return -1;
     }
 
     UBS_SLOG_DEBUG(*options);
@@ -64,7 +64,7 @@ UBS_API int ubsocket_init(u_init_options_t *options)
 {
     if (options == nullptr) {
         errno = EINVAL;
-        return UBS_ERROR;
+        return -1;
     }
 
     /* do this under mutex */
@@ -87,7 +87,7 @@ UBS_API int ubsocket_init(u_init_options_t *options)
     if (result != UBS_OK) {
         UBS_VLOG_ERR("initialize failed as options are invalid");
         errno = EINVAL;
-        return UBS_ERROR;
+        return -1;
     }
 
     /* fd 表预扩容：必须排在下面所有会打开 fd、会起线程的步骤之前——进程此刻若还是单线程，扩容是微秒级；
@@ -99,7 +99,7 @@ UBS_API int ubsocket_init(u_init_options_t *options)
     result = DlApi::Load(UBS_LOAD_FLAGS);
     if (result != UBS_OK) {
         errno = EBADF;
-        return UBS_ERROR;
+        return -1;
     }
 
     /* step3: register lock */
@@ -110,7 +110,7 @@ UBS_API int ubsocket_init(u_init_options_t *options)
         result = LockRegistry::RegisterLockOps(options->lock_ops);
         if (result != UBS_OK) {
             errno = EBADF;
-            return UBS_ERROR;
+            return -1;
         }
     }
 
@@ -118,7 +118,7 @@ UBS_API int ubsocket_init(u_init_options_t *options)
         result = LockRegistry::RegisterRwLockOps(options->rw_lock_ops);
         if (result != UBS_OK) {
             errno = EBADF;
-            return UBS_ERROR;
+            return -1;
         }
     }
 
@@ -126,7 +126,7 @@ UBS_API int ubsocket_init(u_init_options_t *options)
         result = LockRegistry::RegisterSemOps(options->sem_ops);
         if (result != UBS_OK) {
             errno = EBADF;
-            return UBS_ERROR;
+            return -1;
         }
     }
 
@@ -134,7 +134,7 @@ UBS_API int ubsocket_init(u_init_options_t *options)
         result = TraceRegistry::RegisterRpcIdOps(options->rpc_id_ops);
         if (result != UBS_OK) {
             errno = EBADF;
-            return UBS_ERROR;
+            return -1;
         }
     }
 
@@ -144,7 +144,7 @@ UBS_API int ubsocket_init(u_init_options_t *options)
     if (g_socket_epoll_lock == nullptr) {
         UBS_VLOG_ERR("create socket epoll rw lock failed\n");
         errno = ENOMEM;
-        return UBS_ERROR;
+        return -1;
     }
     ArraySet<EventPoll>::GetInstance().Init();
 
@@ -152,7 +152,7 @@ UBS_API int ubsocket_init(u_init_options_t *options)
     result = UBS_BACKEND_INIT();
     if (result != UBS_OK) {
         UBS_VLOG_ERR("backend init failed, ret: %d\n", result);
-        return UBS_ERROR;
+        return -1;
     }
 
     /* step5.5: Server/Client shared conn-establishment poll thread pool start (each thread creates its own

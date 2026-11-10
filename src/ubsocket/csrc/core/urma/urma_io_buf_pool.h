@@ -52,7 +52,7 @@ public:
         pthread_spin_lock(&target_lock_);
         for (auto target_seg : remote_target_segs_) {
             if (target_seg != nullptr && UrmaApi::urma_unimport_seg(target_seg) != URMA_SUCCESS) {
-                UBS_SLOG_ERR("unimport urma_seg failed.");
+                UBS_SLOG_ERR("[URMA_API] unimport urma_seg failed.");
             }
         }
         pthread_spin_unlock(&target_lock_);

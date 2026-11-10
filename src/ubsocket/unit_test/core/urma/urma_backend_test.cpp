@@ -13,6 +13,7 @@
 
 #include <cstdlib>
 #include <cstring>
+#include <cerrno>
 
 #include "under_api/dl_api.h"
 #include "urma_backend.h"
@@ -110,8 +111,16 @@ protected:
 TEST_F(UrmaBackendTest, UrmaCore_InitFailureSuccessAndUninit)
 {
     g_initReturn = URMA_FAIL;
+    errno = 0;
     EXPECT_EQ(URMA_FAIL, backend_->InitUrma());
     EXPECT_FALSE(backend_->urma_inited_);
+    EXPECT_EQ(ENODEV, errno); /* urma_init URMA_FAIL → LIFECYCLE 组兜底 ENODEV */
+
+    g_initReturn = URMA_EEXIST;
+    errno = 0;
+    EXPECT_EQ(URMA_EEXIST, backend_->InitUrma());
+    EXPECT_FALSE(backend_->urma_inited_);
+    EXPECT_EQ(EEXIST, errno); /* 已知 status → 同名 errno 透传 */
 
     g_initReturn = URMA_SUCCESS;
     g_registerReturn = URMA_FAIL;

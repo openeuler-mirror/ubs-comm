@@ -613,7 +613,8 @@ Result UrmaRxOps::ResponseCtrlMessage(const SocketPtr &sock, IOOpcode opcode, ui
                    static_cast<unsigned>(imm_data.ubsocket.buffer_offset), resp->head.request_id,
                    resp->head.sequence_no, urma_ret);
     if (urma_ret != URMA_SUCCESS) {
-        UBS_SLOG_ERR("Urma post write_imm for response: " << resp->head.request_id << " return " << urma_ret);
+        UBS_SLOG_ERR("[URMA_API] Urma post write_imm for response: " << resp->head.request_id << " return "
+                                                                     << urma_ret);
         return UBS_ERROR;
     }
 

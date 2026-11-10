@@ -610,36 +610,36 @@ flowchart TD
 
 ---
 
-## 9. UrmaErrnoConverter
+## 9. errno 转换层（单层三入口）
 
-### 9.1 两种映射路径
+errno 转换采用单层三入口（详见 [ADR-0003](../adr/0003-errno-conversion.md)；映射输入见 [`UBSOCKET-URMA-INTERFACE-INVENTORY.ch.md`](UBSOCKET-URMA-INTERFACE-INVENTORY.ch.md)）：
+
+### 9.1 转换层：urma 失败指示 → errno（`core/urma/urma_errno_converter.h`）
 
 ```mermaid
 flowchart LR
     subgraph INPUT["输入"]
-        OP["UrmaOperation枚举<br/>CONNECT/ACCEPT/WRITEV/READV/<br/>CREATE_CTX/CREATE_JETTY/IMPORT_JETTY/BIND"]
-        STATUS["urma_status_t"]
+        STATUS["urma_status_t（status 型返回值）"]
+        ERRNO["捕获的 errno（指针型 NULL / int 型 -1）"]
         CR_STATUS["urma_cr_status_t"]
-        ERRNO["原始errno"]
     end
 
     subgraph MAP["映射路径"]
-        CONV["Convert(op, urmaStatus)<br/>urma_status_t映射表<br/>EAGAIN/ENOMEM/EINVAL<br/>按op兜底：CONNECT/ACCEPT→ECONNREFUSED"]
-        CR["ConvertCrStatus(op, crStatus)<br/>建链完成状态映射<br/>RNR重试超限→EAGAIN / ACK超时→ETIMEDOUT"]
+        CONV["Convert(status, group)<br/>0=成功→0；URMA_E* 透传<br/>URMA_FAIL/负值 按组兜底"]
+        CONVE["ConvertErrno(errno, group)<br/>errno>0 透传<br/>0/负值 按组兜底"]
+        CR["ConvertCrStatus(cr)<br/>忠实映射表（暂不接线）"]
     end
 
-    OP --> CONV
     STATUS --> CONV
-    ERRNO --> CONV
-    OP --> CR
+    ERRNO --> CONVE
     CR_STATUS --> CR
-    ERRNO --> CR
 
     CONV --> OUTPUT[mapped errno]
+    CONVE --> OUTPUT
     CR --> OUTPUT
 ```
 
-覆盖8种UrmaOperation，errno在生产代码调用URMA API后**立即保存**（errno必须在调用被测函数之前设置）。
+三个入口按输入来源区分：`Convert(urma_status_t, UrmaApiGroup)` 处理 status 型返回值（`URMA_SUCCESS`=0→0）；`ConvertErrno(int, UrmaApiGroup)` 处理指针型 NULL / int 型 -1 后捕获的 errno（失败路径上 0=驱动未设置）；`ConvertCrStatus` 处理 CR 状态。`urma_status_t` 是 `typedef int`，与 errno 同域，`urma_opcode.h` 将 `URMA_E*` 显式定义为同名 Linux errno 别名（`URMA_EAGAIN=EAGAIN`...），因此有具体错误码时原样透传。**仅当无有效错误信息**（`URMA_FAIL`(0x1000)、`errno==0`、负值）时按 `UrmaApiGroup` 兜底：生命周期与设备发现 → `ENODEV`，其余（Context/资源/数据通路/完成队列）→ `EIO`。指针型调用前 `errno=0` 使"驱动未设置"显式化为 0。CR 状态是独立枚举域（0..16，与 errno 冲突），`ConvertCrStatus` 保留忠实表，暂不接线（仅 poller 内部消费）。
 
 ---
 

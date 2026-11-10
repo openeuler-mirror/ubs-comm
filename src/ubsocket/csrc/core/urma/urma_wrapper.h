@@ -16,6 +16,7 @@
 #include "common/ubsocket_defines.h"
 #include "under_api/urma/dl_urma_api.h"
 #include "under_api/urma/urma_types.h"
+#include "urma_errno_converter.h"
 #include "urma_socket_types.h"
 
 namespace ock {
@@ -637,12 +638,20 @@ ALWAYS_INLINE urma_status_t UrmaJetty::PostSendWr(urma_jfs_wr_t *wr, urma_jfs_wr
         pos->tjetty = raw_target_jetty_;
         pos = pos->next;
     }
-    return UrmaApi::urma_post_jetty_send_wr(raw_jetty_, wr, bad_wr);
+    auto ret = UrmaApi::urma_post_jetty_send_wr(raw_jetty_, wr, bad_wr);
+    if (UNLIKELY(ret != URMA_SUCCESS)) {
+        errno = UrmaErrnoConverter::Convert(ret, UrmaApiGroup::UAG_DATA_PATH);
+    }
+    return ret;
 }
 
 ALWAYS_INLINE urma_status_t UrmaJetty::PostRecvWr(urma_jfr_wr_t *wr, urma_jfr_wr_t **bad_wr) noexcept
 {
-    return UrmaApi::urma_post_jetty_recv_wr(raw_jetty_, wr, bad_wr);
+    auto ret = UrmaApi::urma_post_jetty_recv_wr(raw_jetty_, wr, bad_wr);
+    if (UNLIKELY(ret != URMA_SUCCESS)) {
+        errno = UrmaErrnoConverter::Convert(ret, UrmaApiGroup::UAG_DATA_PATH);
+    }
+    return ret;
 }
 
 ALWAYS_INLINE urma_status_t UrmaJetty::PostWriteImm(const urma_rw_wr_t &rw, uint64_t user_ctx, uint32_t complete_enable) noexcept

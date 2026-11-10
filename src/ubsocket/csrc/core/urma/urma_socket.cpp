@@ -322,7 +322,8 @@ Result UrmaSocket::PostCtrlOnlyNotification(IOOpcode opcode, OneSideSenderType n
     auto urma_ret = jetty_->PostWriteImm(rw, user_ctx, 1);
     if (urma_ret != URMA_SUCCESS) {
         send_buf_->Release(buf_offset, real_size);
-        UBS_SLOG_ERR("UrmaSocket(" << raw_socket_ << "): post ctrl notification write_imm failed, ret=" << urma_ret);
+        UBS_SLOG_ERR("[URMA_API] UrmaSocket(" << raw_socket_
+                                              << "): post ctrl notification write_imm failed, ret=" << urma_ret);
         return UBS_ERROR;
     }
     return UBS_OK;
@@ -434,7 +435,8 @@ int UrmaSocket::Shutdown(int how) noexcept
         MergeLocalCloseState(LocalCloseState::SHUT_WR);
         if (PostShutdownWriteToPeer() != UBS_OK) {
             /* best-effort: 半关闭本端语义已生效, 通知失败仅记录 */
-            UBS_SLOG_ERR("UrmaSocket(" << raw_socket_ << "): post SHUTDOWN failed, half-close is local-only");
+            UBS_SLOG_ERR("[URMA_API] UrmaSocket(" << raw_socket_
+                                                  << "): post SHUTDOWN failed, half-close is local-only");
         }
     }
     if (doRd && !IsReadShutdown()) {
@@ -920,7 +922,7 @@ void UrmaSocket::PostEmptyRecvWorkerRecords(uint32_t count)
     urma_jfr_wr_t *bad_wr = nullptr;
     for (auto i = 0U; i < count; i++) {
         if (jetty_->PostRecvWr(&empty_recv_wr_, &bad_wr) != URMA_SUCCESS) {
-            UBS_SLOG_ERR("Failed to post recv wr for WRITE_IMM failed with index: " << i);
+            UBS_SLOG_ERR("[URMA_API] Failed to post recv wr for WRITE_IMM failed with index: " << i);
         }
     }
 }

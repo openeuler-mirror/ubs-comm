@@ -206,10 +206,12 @@ Result UrmaIoBufferPool::store_remote_target_seg(UrmaContextPtr ctx, RemoteSegme
     // The lock already synchronizes with a previous importer.
     tgt = __atomic_load_n(cache_entry, __ATOMIC_RELAXED);
     if (LIKELY(tgt == nullptr)) {
+        errno = 0;
         tgt = UrmaApi::urma_import_seg(ctx->Handle(), &seg, &token, 0, flag);
         if (UNLIKELY(tgt == nullptr)) {
             pthread_spin_unlock(&remote->target_lock_);
-            UBS_SLOG_ERR("Urma urma_register_seg failed!");
+            errno = UrmaErrnoConverter::ConvertErrno(errno, UrmaApiGroup::UAG_RESOURCE);
+            UBS_SLOG_ERR("[URMA_API] Urma urma_import_seg failed, errno " << errno);
             return UBS_ERROR;
         }
 
@@ -271,11 +273,13 @@ Result UrmaIoBufferPool::store_remote_target_seg(UrmaContextPtr ctx, RemoteSegme
     UBS_SLOG_TRACE("import segment @0x" << std::hex << urma_seg.ubva.va << ", seg=" << urma_seg);
     pthread_spin_lock(&remote->target_lock_);
     if (LIKELY(__atomic_load_n(cache_entry, __ATOMIC_RELAXED) == nullptr)) {
+        errno = 0;
         auto target = UrmaApi::urma_import_seg(ctx->Handle(), &urma_seg,
                                                &urma_token, 0, flag);
         if (UNLIKELY(target == nullptr)) {
             pthread_spin_unlock(&remote->target_lock_);
-            UBS_SLOG_ERR("Urma urma_register_seg failed!");
+            errno = UrmaErrnoConverter::ConvertErrno(errno, UrmaApiGroup::UAG_RESOURCE);
+            UBS_SLOG_ERR("[URMA_API] Urma urma_import_seg failed, errno " << errno);
             return UBS_ERROR;
         }
         __atomic_store_n(cache_entry, target, __ATOMIC_RELEASE);
@@ -309,9 +313,11 @@ Result UrmaIoBufferPool::register_mem(const UrmaContextPoolPtr &ctx_pool, uintpt
                           iter.first.first.c_str(), iter.first.second);
             continue;
         }
+        errno = 0;
         auto local_seg = UrmaApi::urma_register_seg(ctx->Handle(), &seg_cfg);
         if (local_seg == nullptr) {
-            UBS_VLOG_ERR("urma register_seg(ptr=0x%lx, size=0x%lx) failed!", ptr, size);
+            errno = UrmaErrnoConverter::ConvertErrno(errno, UrmaApiGroup::UAG_RESOURCE);
+            UBS_VLOG_ERR("[URMA_API] urma register_seg(ptr=0x%lx, size=0x%lx) failed, errno: %d!", ptr, size, errno);
             return UBS_ERROR;
         }
 
@@ -336,8 +342,11 @@ Result UrmaIoBufferPool::deregister_mem(const UrmaContextPoolPtr &ctx_pool, uint
             UBS_SLOG_ERR("urma deregister_seg(ptr=0x" << std::hex << ptr << ", size=0x" << size << ") failed for seg is null!");
             return UBS_ERROR;
         }
-        if (UrmaApi::urma_unregister_seg(local_seg) != URMA_SUCCESS) {
-            UBS_SLOG_ERR("urma deregister_seg(ptr=0x" << std::hex << ptr << ", size=0x" << size << ") failed!");
+        auto unregister_ret = UrmaApi::urma_unregister_seg(local_seg);
+        if (unregister_ret != URMA_SUCCESS) {
+            errno = UrmaErrnoConverter::Convert(unregister_ret, UrmaApiGroup::UAG_RESOURCE);
+            UBS_SLOG_ERR("[URMA_API] urma deregister_seg(ptr=0x" << std::hex << ptr << ", size=0x" << size
+                                                                 << ") failed, errno " << errno);
             return UBS_ERROR;
         }
         target_segs[block_index] = nullptr;
