@@ -224,11 +224,15 @@ ALWAYS_INLINE Result FixedTwinBornAllocator::HandleExpand(uintptr_t brotherAddre
         return UBS_ERROR;
     }
 
+    if (UNLIKELY(brotherSizeBytes == 0)) {
+        return UBS_OK;
+    }
+
     const uint64_t offset = (brotherAddress - brother_space_base_address_) / brother_single_size_bytes_;
     const uintptr_t my_address = my_space_base_address_ + offset * my_single_data_size_bytes_;
     const uintptr_t my_address_end = my_address + (brotherSizeBytes / brother_single_size_bytes_ - 1) * my_single_data_size_bytes_;
 
-    if (UNLIKELY(my_address_end > my_space_base_address_end_)) {
+    if (UNLIKELY(my_address_end > my_space_base_address_end_ || my_address_end < my_address)) {
         UBS_VLOG_ERR("Invalid brother address(%x) with size(%x)", brotherAddress, brotherSizeBytes);
         return UBS_ERROR;
     }
