@@ -355,27 +355,38 @@ bool Dominates(size_t part, size_t total) noexcept
 {
     return total > 0 && part * 100U > total * 90U;
 }
+
+/* 统计每种 plan_builder 被选择的次数（Tracepoint::success_count）。比较顺序避免在
+ * 未选中 compose 时提前构造 ComposeTxPlanBuilder 单例。 */
+void RecordBuilderSelection(TxPlanBuilder *builder) noexcept
+{
+    if (builder == &MergeTxPlanBuilder::Instance()) {
+        PROF_RECORD(_URMA_TPS_MRG, 0, true);
+    } else if (builder == &ThresholdTxPlanBuilder::Instance()) {
+        PROF_RECORD(_URMA_TPS_THR, 0, true);
+    } else {
+        PROF_RECORD(_URMA_TPS_CMP, 0, true);
+    }
+}
 } // namespace
 
 TxPlanBuilder *SelectTxPlanBuilder(size_t tinyCnt, size_t smallCnt, size_t mediumCnt, size_t largeCnt, size_t totalCnt,
                                    TxPlanBuilder *fallback) noexcept
 {
-    if (totalCnt == 0) {
-        return fallback;
+    TxPlanBuilder *selected = fallback;
+    if (totalCnt != 0) {
+        if (Dominates(tinyCnt, totalCnt)) {
+            selected = &ComposeTxPlanBuilder::Instance();
+        } else if (Dominates(tinyCnt + smallCnt, totalCnt)) {
+            selected = &ThresholdTxPlanBuilder::Instance();
+        } else if (Dominates(tinyCnt + mediumCnt, totalCnt)) {
+            selected = &MergeTxPlanBuilder::Instance();
+        } else if (Dominates(tinyCnt + largeCnt, totalCnt)) {
+            selected = &ThresholdTxPlanBuilder::Instance();
+        }
     }
-    if (Dominates(tinyCnt, totalCnt)) {
-        return &ComposeTxPlanBuilder::Instance();
-    }
-    if (Dominates(tinyCnt + smallCnt, totalCnt)) {
-        return &ThresholdTxPlanBuilder::Instance();
-    }
-    if (Dominates(tinyCnt + mediumCnt, totalCnt)) {
-        return &MergeTxPlanBuilder::Instance();
-    }
-    if (Dominates(tinyCnt + largeCnt, totalCnt)) {
-        return &ThresholdTxPlanBuilder::Instance();
-    }
-    return fallback;
+    RecordBuilderSelection(selected);
+    return selected;
 }
 
 } // namespace urma
