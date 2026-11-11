@@ -230,7 +230,6 @@ UBS_API int UB_API_WRAP(connect)(int fd, const struct sockaddr *address, socklen
 
 UBS_API ssize_t UB_API_WRAP(readv)(int fd, const struct iovec *iov, int iovcnt)
 {
-    UBS_VLOG_TRACE("enter readv fd=%d, iovcnt=%d, iov[0].buf=%p", fd, iovcnt, iov[0].iov_base);
     if (GlobalSetting::UBS_NATIVE_TCP_MODE) {
         return LibcApi::readv(fd, iov, iovcnt);
     }
@@ -248,7 +247,6 @@ UBS_API ssize_t UB_API_WRAP(readv)(int fd, const struct iovec *iov, int iovcnt)
 
 UBS_API ssize_t UB_API_WRAP(writev)(int fd, const struct iovec *iov, int iovcnt)
 {
-    UBS_VLOG_TRACE("enter writev fd=%d, iovcnt=%d, iov[0].buf=%p", fd, iovcnt, iov[0].iov_base);
     if (GlobalSetting::UBS_NATIVE_TCP_MODE) {
         return LibcApi::writev(fd, iov, iovcnt);
     }

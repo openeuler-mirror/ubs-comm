@@ -10,6 +10,7 @@
  */
 
 #include <gtest/gtest.h>
+#include <pthread.h>
 #include <thread>
 
 #include "iobuf/allocator/ubsocket_alloc_fixed_size.h"
@@ -203,6 +204,17 @@ TEST(AllocatorNoInitTest, FreeWithoutInitNoCrash)
     FixedAllocator a;
     RunInWorker([&]() { a.Free(0x1000); });
     SUCCEED();
+}
+
+/* 线程缓存未绑定 global cache（默认构造 pool=nullptr）时，取块路径不得解引用空的 gc_ */
+TEST(AllocatorNoInitTest, ThreadCacheAllocateWithoutGCReturnsFalse)
+{
+    FixedThreadCache2 tc;
+    uintptr_t addr = 0;
+    EXPECT_FALSE(tc.Allocate(addr));
+
+    FixedMiniBlock *block = nullptr;
+    EXPECT_FALSE(tc.BatchAllocate(static_cast<uint16_t>(FIX_GC_BATCH_FREE_SIZE), block));
 }
 
 /* ---- 2. 基础 Allocate/Free ---- */
@@ -1113,6 +1125,70 @@ TEST_F(AllocatorSyncFunctionalTest, BatchAllocateFreeMultiBatch)
     EXPECT_TRUE(ok);
     std::set<uintptr_t> unique(addrs.begin(), addrs.end());
     EXPECT_EQ(unique.size(), (size_t)BATCH);
+}
+
+/* =========================================================================
+ * 8. FixedGlobalCache “不 init 直接 uninit” 收尾路径（去除 destroy 版本）
+ *
+ * 当前实现已移除 UnInitInner() 中的 pthread_spin_destroy，仅保留 init/lock/unlock。
+ * VerifyOptions / ReserveSpace / ExpandBlock / MakeMiniBlocks 任一失败都会调用
+ * UnInitInner()，此时自旋锁尚未 pthread_spin_init，收尾也不会再触碰自旋锁。
+ *
+ * 本组用例验证：
+ * - 公开 UnInit() 在未 Init 时走 IsInit() 早退，不产生错误；
+ * - 直接调用内部 UnInitInner()（绕过 IsInit 保护）不崩溃；
+ * - Init 在 pthread_spin_init 之前失败的收尾路径不崩溃。
+ * ========================================================================= */
+class GlobalCacheUninitWithoutInitTest : public testing::Test {
+protected:
+    FixedAllocatorOptions opts_{MakeDefaultOptions()};
+
+    void SetUp() override
+    {
+        g_callback_counter.Reset();
+        opts_.async_expand = false;
+    }
+
+    void TearDown() override
+    {
+        g_callback_counter.Reset();
+    }
+};
+
+/* 公开接口：从未 Init 的对象直接 UnInit，应走 IsInit() 早退，不崩溃、不报错 */
+TEST_F(GlobalCacheUninitWithoutInitTest, PublicUnInitWithoutInitIsNoOp)
+{
+    FixedGlobalCache gc;
+    ASSERT_FALSE(gc.IsInit());
+
+    gc.UnInit();
+
+    EXPECT_FALSE(gc.IsInit());
+}
+
+/* 直接对从未 Init 的对象执行内部收尾（绕过 IsInit 保护）：
+ * 自旋锁从未 init，去除 destroy 后 UnInitInner 不再触碰自旋锁 */
+TEST_F(GlobalCacheUninitWithoutInitTest, UnInitInnerWithoutInitDoesNotCrash)
+{
+    FixedGlobalCache gc;
+    ASSERT_FALSE(gc.IsInit());
+
+    gc.UnInitInner();
+
+    EXPECT_FALSE(gc.IsInit());
+}
+
+/* Init 在 pthread_spin_init 之前失败（ExpandBlock 回调失败），失败收尾 UnInitInner
+ * 同样发生在锁未 init 时；验证该路径不崩溃且正常工作 */
+TEST_F(GlobalCacheUninitWithoutInitTest, InitFailBeforeSpinInitDoesNotCrash)
+{
+    g_callback_counter.fail_after.store(1);
+    FixedGlobalCache gc;
+
+    EXPECT_EQ(gc.Init(opts_), UBS_ERROR);
+    EXPECT_FALSE(gc.IsInit());
+    /* ShrinkAllBlocks 回调被调用，证明 UnInitInner 确实执行过 */
+    EXPECT_GT(g_callback_counter.remove_count.load(), 0U);
 }
 
 int main(int argc, char **argv)

@@ -225,6 +225,8 @@ TEST_F(UrmaIoBufPoolTest, StoreDescriptorValidatesRemoteContextAndBounds)
     seg.ubva.va = 0x20000000;
     urma_target_seg_t *target = nullptr;
     RemoteSegmentsPtr remote;
+    /* a null ctx must be rejected before ctx->Id() is dereferenced */
+    EXPECT_EQ(UBS_ERROR, pool_.store_remote_target_seg(nullptr, remote, seg, target));
     EXPECT_EQ(UBS_ERROR, pool_.store_remote_target_seg(ctx_, remote, seg, target));
 
     remote = MakeRef<RemoteSegments>();
@@ -291,12 +293,16 @@ TEST_F(UrmaIoBufPoolTest, StoreAddressValidatesAndImportsSegment)
 {
     urma_eid_t eid{};
     RemoteSegmentsPtr remote;
+    /* a null ctx must be rejected before ctx->Id() is dereferenced */
+    EXPECT_EQ(UBS_ERROR, pool_.store_remote_target_seg(nullptr, remote, eid, 1, 0x30000000, 2));
     EXPECT_EQ(UBS_ERROR, pool_.store_remote_target_seg(ctx_, remote, eid, 1, 0x30000000, 2));
 
     remote = MakeRef<RemoteSegments>();
-    remote->ctx_id = otherCtx_->Id();
     remote->remote_start_addr_ = 0x30000000;
     remote->remote_target_segs_.resize(1);
+    /* ... and before ctx->Handle() is used to import a segment */
+    EXPECT_EQ(UBS_ERROR, pool_.store_remote_target_seg(nullptr, remote, eid, 1, 0x30000000, 2));
+    remote->ctx_id = otherCtx_->Id();
     EXPECT_EQ(UBS_ERROR, pool_.store_remote_target_seg(ctx_, remote, eid, 1, 0x30000000, 2));
 
     remote->ctx_id = ctx_->Id();

@@ -186,7 +186,6 @@ cmake -S src/ubsocket -B build -DBUILD_URMA_DLOPEN_BACKEND=ON -DUBSOCKET_BUILD_T
 | 6 | core/socket | ubsocket_ring_buffer.h | 57 | 6 | 46 |
 | 7 | common | ubsocket_set.h | 38 | 6 | 34 |
 | 8 | common | ubsocket_functions.h | 32 | 0 | 142 |
-| 9 | core/socket | ubsocket_buf_converter.h | 32 | 8 | 24 |
 
 ### 4.3 有部分覆盖但缺口大的文件
 

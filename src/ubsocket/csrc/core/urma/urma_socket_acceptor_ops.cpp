@@ -127,6 +127,10 @@ Result UrmaAcceptorOps::Negotiate(SocketPtr socketPtr)
     /* match peer context health list against local contexts, select first healthy pair */
     UrmaNegotiateRsp rsp = {};
     int32_t selected_index = -1;
+    if (req.context_count == 0 || req.context_count > URMA_MAX_CONTEXT_COUNT) {
+        UBS_VLOG_ERR("negotiate fd=%d, invalid context_count=%u", fd, req.context_count);
+        return UBS_INVALID_PARAM;
+    }
     auto nego_ctx = UrmaBackend::Instance().GetContextPoll()->SelectContext(
         UrmaPortSelectionPolicy::PSP_ROUND_ROBIN, &selected_index, req.context_health, req.context_count);
     if (nego_ctx != nullptr) {

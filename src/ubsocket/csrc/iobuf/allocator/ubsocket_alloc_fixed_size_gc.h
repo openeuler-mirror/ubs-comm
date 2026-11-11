@@ -280,6 +280,7 @@ ALWAYS_INLINE Result FixedGlobalCache::Init(const FixedAllocatorOptions &options
     pthread_spin_init(&spinlock_aligned_, PTHREAD_PROCESS_PRIVATE);
     pthread_spin_init(&spinlock_unaligned_, PTHREAD_PROCESS_PRIVATE);
 
+
     /* attach to aligned list */
     pthread_spin_lock(&spinlock_aligned_);
     aligned_mini_blocks_ = mini_blocks_created;

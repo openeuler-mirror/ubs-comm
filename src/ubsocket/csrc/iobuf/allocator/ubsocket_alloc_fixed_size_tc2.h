@@ -153,6 +153,13 @@ ALWAYS_INLINE void FixedThreadCache2::DropAll() noexcept
 ALWAYS_INLINE FixedMiniBlock *FixedThreadCache2::AllocateFromGC(uint16_t requestSize, uint16_t &allocatedCount) noexcept
 {
     FixedMiniBlock *tmp = nullptr;
+    allocatedCount = 0;
+
+    if (UNLIKELY(gc_ == nullptr)) {
+        UBS_VLOG_ERR("Thread cache is not bound to a global cache");
+        return nullptr;
+    }
+
     allocatedCount = gc_->BatchAllocate(requestSize, false, tmp);
     return tmp;
 }

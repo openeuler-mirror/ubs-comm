@@ -223,6 +223,7 @@ TEST_F(UrmaSocketTest, SendAcknowledgementsReleaseAllocatedBuffer)
     UrmaSocket sock(TEST_FD);
     sock.event_fd_ = 8;
     sock.send_buf_addr_ = reinterpret_cast<uintptr_t>(g_mock_buf);
+    sock.send_buf_size_ = TEST_CAPACITY;
     auto rbTreeBuf = MakeRef<UrmaSockRbTreeBuf>(TEST_CAPACITY);
     sock.send_buf_ = RefConvert<UrmaSockRbTreeBuf, UrmaSockBuf>(rbTreeBuf);
 
@@ -238,6 +239,24 @@ TEST_F(UrmaSocketTest, SendAcknowledgementsReleaseAllocatedBuffer)
     message = reinterpret_cast<UrmaCtrlMessage *>(sock.send_buf_addr_ + offset);
     message->head.message_size = TEST_CHUNK;
     sock.HandleRecvCqe(WriteImmData{WRITE_IN_BAND_ACK, static_cast<uint32_t>(offset / UrmaSetting::URMA_SND_BUFF_ALLOC_UNIT)});
+    EXPECT_EQ(TEST_CAPACITY, sock.send_buf_->Available());
+}
+
+/* A peer-supplied ACK offset must never be turned into a pointer before it is proven to address a
+ * whole control slot inside the send ring; out-of-range offsets are dropped without touching send_buf_. */
+TEST_F(UrmaSocketTest, SendAcknowledgementsRejectOffsetOutsideSendBuffer)
+{
+    UrmaSocket sock(TEST_FD);
+    sock.send_buf_addr_ = reinterpret_cast<uintptr_t>(g_mock_buf);
+    sock.send_buf_size_ = TEST_CAPACITY;
+    auto rbTreeBuf = MakeRef<UrmaSockRbTreeBuf>(TEST_CAPACITY);
+    sock.send_buf_ = RefConvert<UrmaSockRbTreeBuf, UrmaSockBuf>(rbTreeBuf);
+
+    /* TEST_CAPACITY holds exactly 2 alloc units: slot 2 already starts at the end of the ring */
+    const auto outOfRange = static_cast<uint32_t>(TEST_CAPACITY / UrmaSetting::URMA_SND_BUFF_ALLOC_UNIT);
+    sock.HandleRecvCqe(WriteImmData{POST_WRITE, outOfRange});
+    /* 0xFFFF is the wire maximum (16-bit field): 0xFFFF * unit is far beyond the ring */
+    sock.HandleRecvCqe(WriteImmData{POST_WRITE, 0xFFFF});
     EXPECT_EQ(TEST_CAPACITY, sock.send_buf_->Available());
 }
 
