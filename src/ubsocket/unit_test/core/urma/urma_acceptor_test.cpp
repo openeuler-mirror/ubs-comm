@@ -50,6 +50,8 @@ static ock::ubs::Result MockRecvPrefixedMajorMismatch(int, void *body, uint32_t,
     req->trans_mode = RM_CTP;
     req->send_buf_kb = 16;
     req->recv_buf_kb = 16;
+    /* a real peer always advertises at least one context; the server validates the count */
+    req->context_count = 1;
     return UBS_OK;
 }
 
@@ -61,6 +63,8 @@ static ock::ubs::Result MockRecvPrefixedCompatible(int, void *body, uint32_t, ui
     /* negotiate now requires both ends to agree on the default ring size */
     req->send_buf_kb = UrmaSetting::UBS_CONNECTS_BUF_DEFAULT_KB;
     req->recv_buf_kb = UrmaSetting::UBS_CONNECTS_BUF_DEFAULT_KB;
+    /* a real peer always advertises at least one context; the server validates the count */
+    req->context_count = 1;
     return UBS_OK;
 }
 

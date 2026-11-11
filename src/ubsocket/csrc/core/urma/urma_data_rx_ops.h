@@ -207,8 +207,7 @@ private:
 
     /* Parses the compose slice chain from recv_buf (validates geometry, rejects empty chains). */
     Result ParseComposeSlices(const SocketPtr &sock, UrmaSocket *urmaSock, uint64_t seqNo, uint64_t offset,
-                              uint32_t dataCount, std::vector<ComposeParsedSlice> &parsed,
-                              size_t &totalLogical) noexcept;
+                              std::vector<ComposeParsedSlice> &parsed, size_t &totalLogical) noexcept;
 
     /* Allocates slot.data_block and materializes the payload: data slices copied in place, ptr
      * slices collected into `largeSlices`. Releases the slot block on failure. */

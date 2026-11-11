@@ -56,7 +56,7 @@ bool DataTxPreprocess::Prepare(const struct iovec *iov, int iovcnt, bool needBlo
     }
 
     realIovCnt = 0;
-    for (auto i = 0U; i < iovcnt; i++) {
+    for (int i = 0; i < iovcnt; ++i) {
         if (UNLIKELY(iov[i].iov_base == nullptr || iov[i].iov_len == 0)) {
             continue;
         }

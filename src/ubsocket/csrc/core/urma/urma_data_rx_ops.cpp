@@ -42,14 +42,17 @@ private:
 
 /* ---- PRE_WRITE_COMPOSE parsing / materialization helpers ---- */
 
-/* Walks the slice chain (first type in head.reserved low 2 bits, then each slice's next). */
-bool ParseComposeChain(const uint8_t *base, uint32_t bufSize, uint64_t recvOffset, uint32_t sliceCount,
-                       std::vector<ComposeParsedSlice> &slices, size_t &totalLogical) noexcept
+/* Walks the slice chain (first type in head.reserved low 2 bits, then each slice's next).
+ * msgSize is the control message size carried by the head; parsing is bounded by it (not by the
+ * whole recv ring) and the accumulated logical payload is capped by the protocol maximum. */
+bool ParseComposeChain(const uint8_t *base, uint32_t bufSize, uint64_t recvOffset, uint32_t msgSize,
+                       uint32_t sliceCount, std::vector<ComposeParsedSlice> &slices, size_t &totalLogical) noexcept
 {
-    const auto *end = base + bufSize;
-    if (UNLIKELY(sliceCount == 0 || sliceCount > 1024 || recvOffset + sizeof(UrmaMessageHead) > bufSize)) {
+    if (UNLIKELY(sliceCount == 0 || sliceCount > 1024 || msgSize < sizeof(UrmaMessageHead) ||
+                 recvOffset + msgSize > bufSize)) {
         return false;
     }
+    const auto *end = base + recvOffset + msgSize;
     const auto *head = reinterpret_cast<const UrmaMessageHead *>(base + recvOffset);
     const uint8_t *p = base + recvOffset + sizeof(UrmaMessageHead);
     uint8_t type = static_cast<uint8_t>(head->reserved & 0x3U);
@@ -69,6 +72,9 @@ bool ParseComposeChain(const uint8_t *base, uint32_t bufSize, uint64_t recvOffse
             if (UNLIKELY(p + sizeof(ComposeDataSlice) + size > end)) {
                 return false;
             }
+            if (UNLIKELY(static_cast<size_t>(size) > URMA_COMPOSE_MAX_LOGICAL_BYTES - totalLogical)) {
+                return false;
+            }
             slice.type = type;
             slice.size = size;
             slice.logicalOffset = totalLogical;
@@ -82,6 +88,9 @@ bool ParseComposeChain(const uint8_t *base, uint32_t bufSize, uint64_t recvOffse
             }
             ComposePtrSlice desc{};
             std::memcpy(&desc, p, sizeof(desc));
+            if (UNLIKELY(static_cast<size_t>(desc.size) > URMA_COMPOSE_MAX_LOGICAL_BYTES - totalLogical)) {
+                return false;
+            }
             slice.type = type;
             slice.size = desc.size;
             slice.logicalOffset = totalLogical;
@@ -308,7 +317,7 @@ Result UrmaRxOps::ProcessDataReached(const SocketPtr &sock, uint64_t seq_no, uin
     uint64_t consumed = consume_seq_no_.load(std::memory_order_acquire);
     if (seq_no < consumed) {
         UBS_VLOG_WARN("socket(%d) data reached seq(%lu) below consumed consumed(%lu) max(%lu)", sock->Fd(), seq_no,
-                     consumed);
+                      consumed);
         /* Already consumed: stale/duplicate delivery, ignore (mirrors the old slot-reuse path). */
         return UBS_LATER_SEQ;
     }
@@ -408,7 +417,7 @@ Result UrmaRxOps::ProcessDataReadFinished(const SocketPtr &sock, uint64_t seq_no
     }
     auto res = (seq_no == consume_seq_no_.load(std::memory_order_acquire) || head_ready) ? UBS_OK : UBS_LATER_SEQ;
     UBS_VLOG_TRACE("socket(%d) data reached seq_no(%lu) consumed(%lu) res(%d)", sock->Fd(), seq_no,
-                    consume_seq_no_.load(std::memory_order_acquire), res);
+                   consume_seq_no_.load(std::memory_order_acquire), res);
     return res;
 }
 
@@ -837,7 +846,8 @@ void UrmaRxOps::BuildReadWrs(uint32_t data_count, uint64_t msg_offset, Block *he
 
         dst_sge.addr = reinterpret_cast<uintptr_t>(local_block->data) + local_offset;
         dst_sge.len = seg_size;
-        dst_sge.tseg = ctx.allocator->get_local_target_seg(ctx.urma_sock->GetContext(), reinterpret_cast<uintptr_t>(local_block->data));
+        dst_sge.tseg = ctx.allocator->get_local_target_seg(ctx.urma_sock->GetContext(),
+                                                           reinterpret_cast<uintptr_t>(local_block->data));
 
         urma_jfs_wr_t wr = {};
         wr.opcode = URMA_OPC_READ;
@@ -899,11 +909,9 @@ Result UrmaRxOps::IssueComposeReadRequest(const SocketPtr &sock, uint64_t seq_no
                      static_cast<unsigned long>(offset));
         return UBS_ERROR;
     }
-    auto *head = reinterpret_cast<UrmaMessageHead *>(urma_sock->recv_buf_addr_ + offset);
-
     std::vector<ComposeParsedSlice> parsed;
     size_t totalLogical = 0;
-    auto res = ParseComposeSlices(sock, urma_sock, seq_no, offset, head->data_count, parsed, totalLogical);
+    auto res = ParseComposeSlices(sock, urma_sock, seq_no, offset, parsed, totalLogical);
     if (UNLIKELY(res != UBS_OK)) {
         return res;
     }
@@ -925,11 +933,19 @@ Result UrmaRxOps::IssueComposeReadRequest(const SocketPtr &sock, uint64_t seq_no
 }
 
 Result UrmaRxOps::ParseComposeSlices(const SocketPtr &sock, UrmaSocket *urmaSock, uint64_t seqNo, uint64_t offset,
-                                     uint32_t dataCount, std::vector<ComposeParsedSlice> &parsed,
-                                     size_t &totalLogical) noexcept
+                                     std::vector<ComposeParsedSlice> &parsed, size_t &totalLogical) noexcept
 {
     const auto *recvBase = reinterpret_cast<const uint8_t *>(urmaSock->recv_buf_addr_);
-    if (UNLIKELY(!ParseComposeChain(recvBase, urmaSock->recv_buf_size_, offset, dataCount, parsed, totalLogical))) {
+    const auto *head = reinterpret_cast<const UrmaMessageHead *>(recvBase + offset);
+    const uint32_t msgSize = head->message_size;
+    if (UNLIKELY(msgSize < sizeof(UrmaMessageHead) || offset + msgSize > urmaSock->recv_buf_size_)) {
+        UBS_VLOG_ERR("socket(%d) compose seq(%lu) invalid message size(%u) at offset(%lu), recv buf size(%lu)",
+                     sock->Fd(), seqNo, msgSize, static_cast<unsigned long>(offset),
+                     static_cast<unsigned long>(urmaSock->recv_buf_size_));
+        return UBS_ERROR;
+    }
+    if (UNLIKELY(!ParseComposeChain(recvBase, urmaSock->recv_buf_size_, offset, msgSize, head->data_count, parsed,
+                                    totalLogical))) {
         UBS_VLOG_ERR("socket(%d) compose seq(%lu) parse slice chain failed", sock->Fd(), seqNo);
         return UBS_ERROR;
     }
@@ -944,6 +960,10 @@ Result UrmaRxOps::MaterializeComposePayload(const SocketPtr &sock, uint64_t seqN
                                             const std::vector<ComposeParsedSlice> &parsed, size_t totalLogical,
                                             std::vector<ComposeLargeSlice> &largeSlices) noexcept
 {
+    if (UNLIKELY(totalLogical == 0 || totalLogical > URMA_COMPOSE_MAX_LOGICAL_BYTES)) {
+        UBS_VLOG_ERR("socket(%d) compose seq(%lu) invalid logical payload(%zu)", sock->Fd(), seqNo, totalLogical);
+        return UBS_ERROR;
+    }
     /* 把整条逻辑载荷物化到本地 block 链：小段立即从 recv_buf 拷入，大段稍后由 RDMA READ 写入
      * 对应的逻辑偏移。这样 POST_WRITE 可以在 READ 完成时立即回，不必等应用消费掉内联小段。 */
     auto *headBlock = AllocBlocksForReq(static_cast<uint32_t>(totalLogical));

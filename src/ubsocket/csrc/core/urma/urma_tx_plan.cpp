@@ -39,7 +39,7 @@ bool ThresholdTxPlanBuilder::Build(const struct iovec *iov, int iovcnt, TxPlan &
     plan.Reset();
     if (UNLIKELY(iov == nullptr || iovcnt <= 0)) {
         PROF_END(_URMA_TX_PLAN_THRESHOLD, false); /* empty input, 统计为false，不记录耗时*/
-        return true; /* Empty input: produce an empty plan, totalBytes == 0 */
+        return true;                              /* Empty input: produce an empty plan, totalBytes == 0 */
     }
     if (UNLIKELY(iovcnt > UrmaSetting::MAX_TX_IOV_CNT)) {
         iovcnt = UrmaSetting::MAX_TX_IOV_CNT;
@@ -125,8 +125,8 @@ bool MergeTxPlanBuilder::Build(const struct iovec *iov, int iovcnt, TxPlan &plan
     PROF_START(_URMA_TX_PLAN_MERGE);
     plan.Reset();
     if (UNLIKELY(iov == nullptr || iovcnt <= 0)) {
-        PROF_END(_URMA_TX_PLAN_MERGE, false);    /* empty input, 统计为false，不记录耗时，只统计实际merge的时间*/
-        return true; /* Empty input: produce an empty plan, totalBytes == 0 */
+        PROF_END(_URMA_TX_PLAN_MERGE, false); /* empty input, 统计为false，不记录耗时，只统计实际merge的时间*/
+        return true;                          /* Empty input: produce an empty plan, totalBytes == 0 */
     }
     if (UNLIKELY(iovcnt > UrmaSetting::MAX_TX_IOV_CNT)) {
         iovcnt = UrmaSetting::MAX_TX_IOV_CNT;
@@ -294,9 +294,11 @@ ComposeTxPlanBuilder::ComposeTxPlanBuilder() noexcept
 
 bool ComposeTxPlanBuilder::Build(const struct iovec *iov, int iovcnt, TxPlan &plan) noexcept
 {
+    PROF_START(_URMA_TX_PLAN_COMPOSE);
     plan.Reset();
     if (UNLIKELY(iov == nullptr || iovcnt <= 0)) {
-        return true; /* 空输入: 生成空计划, totalBytes == 0 */
+        PROF_END(_URMA_TX_PLAN_COMPOSE, false); /* 空输入, 统计为false, 不记录耗时 */
+        return true;                            /* 空输入: 生成空计划, totalBytes == 0 */
     }
     if (UNLIKELY(iovcnt > UrmaSetting::MAX_TX_IOV_CNT)) {
         iovcnt = UrmaSetting::MAX_TX_IOV_CNT;
@@ -304,6 +306,7 @@ bool ComposeTxPlanBuilder::Build(const struct iovec *iov, int iovcnt, TxPlan &pl
 
     auto &pre = DataTxPreprocess::GetInstance();
     if (UNLIKELY(pre.pool == nullptr || !pre.allInRange)) {
+        PROF_END(_URMA_TX_PLAN_COMPOSE, false);
         return ThresholdTxPlanBuilder::Instance().Build(iov, iovcnt, plan);
     }
     plan.totalBytes = 0;
@@ -321,6 +324,7 @@ bool ComposeTxPlanBuilder::Build(const struct iovec *iov, int iovcnt, TxPlan &pl
             const size_t len = iov[j].iov_len;
             size_t sliceSize = 0;
             if (UNLIKELY(len > blockPayload_)) {
+                PROF_END(_URMA_TX_PLAN_COMPOSE, false);
                 return false; /* 不支持超过一个 mini block 载荷的大IO */
             }
 
@@ -343,12 +347,14 @@ bool ComposeTxPlanBuilder::Build(const struct iovec *iov, int iovcnt, TxPlan &pl
         }
 
         if (UNLIKELY(j == start)) {
+            PROF_END(_URMA_TX_PLAN_COMPOSE, false);
             return false; /* 单个合法 iov 都放不下: 不应发生 */
         }
         plan.Append(static_cast<int16_t>(j), TxBatchType::COMPOSE, bytes, static_cast<uint32_t>(raw), largeCnt);
         plan.totalBytes += bytes;
         i = j;
     }
+    PROF_END(_URMA_TX_PLAN_COMPOSE, true);
     return true;
 }
 
@@ -376,9 +382,7 @@ TxPlanBuilder *SelectTxPlanBuilder(size_t tinyCnt, size_t smallCnt, size_t mediu
 {
     TxPlanBuilder *selected = &ThresholdTxPlanBuilder::Instance();
     if (totalCnt != 0) {
-        if (Dominates(tinyCnt, totalCnt)) {
-            selected = &ThresholdTxPlanBuilder::Instance();
-        } else if (Dominates(tinyCnt + smallCnt, totalCnt)) {
+        if (Dominates(tinyCnt, totalCnt) || Dominates(tinyCnt + smallCnt, totalCnt)) {
             selected = &ThresholdTxPlanBuilder::Instance();
         } else if (Dominates(tinyCnt + smallCnt + mediumCnt, totalCnt)) {
             selected = &ComposeTxPlanBuilder::Instance();

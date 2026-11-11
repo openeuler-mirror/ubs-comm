@@ -96,7 +96,7 @@ public:
      * Capacity: every merged entry absorbs at least one valid iov, so mergedCount <= valid
      * iov count <= UrmaSetting::MAX_TX_IOV_CNT. */
     struct iovec mergedIovs[UrmaSetting::MAX_TX_IOV_CNT];
-    int32_t mergedCount = 0; /* 0: plan indexes the caller's array; > 0: plan indexes mergedIovs */
+    int32_t mergedCount = 0;  /* 0: plan indexes the caller's array; > 0: plan indexes mergedIovs */
     bool mergeRepack = false; /* Merge builder: LARGE batches must repack via WriteLargeIO */
 };
 
@@ -118,11 +118,13 @@ public:
 
 /*
  * UBS_TX_PLAN_MODE=auto only: pick the plan builder for the current writev from the preprocessed
- * iov size mix:
- *   tiny > 90%                       -> compose
+ * iov size mix (counters come from DataTxPreprocess::Prepare):
+ *   tiny > 90%                       -> threshold (inline batching absorbs it)
  *   tiny + small > 90%               -> threshold
- *   tiny + small + medium > 90%      -> merge
- *   otherwise                        -> threshold
+ *   tiny + small + medium > 90%      -> compose
+ *   otherwise (large dominated)      -> threshold
+ * MERGE is deliberately not auto-selected: it repacks whole batches into pool blocks and only
+ * pays off for the brpc block layout, so it stays opt-in via UBS_TX_PLAN_MODE=merge.
  * Only auto-mode selections are counted in the _URMA_TPS_* tracepoints.
  */
 TxPlanBuilder *SelectTxPlanBuilder(size_t tinyCnt, size_t smallCnt, size_t mediumCnt, size_t totalCnt) noexcept;
