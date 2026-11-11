@@ -13,14 +13,13 @@
 #include "common/ubsocket_thread_pool.h"
 #include "common/ubsocket_version.h"
 #include "core/ubsocket_conn_reactor.h"
+#include "include/ubsocket_sock.h"
 #include "profiling/statistics/statistics_statsmgr.h"
 #include "ubsocket_core_types.h"
 #include "ubsocket_event_epoll.h"
 #include "ubsocket_raw_socket.h"
 #include "ubsocket_socket.h"
 #include "ubsocket_wakeup_event.h"
-
-#include "../../include/ubsocket_sock.h"
 
 namespace ock {
 namespace ubs {
@@ -171,10 +170,11 @@ int Acceptor::Accept(const SocketPtr &sock, struct sockaddr *address, socklen_t 
     // 完成后经注入的 done_cb push ready_queue + WakeUpReadyEventFd，此处返回 EAGAIN。
     if (GlobalSetting::GetConnMode() == ConnMode::FULL_ASYNC) {
         UBS_VLOG_TRACE("server async(reactor) acceptor enabled.");
-        // 懒初始化 wakeup_event_（与半异步共享 ready_queue 通知机制）；失败则回退同步建链，
-        // 避免 fd 进入无人唤醒的 ready_queue 形成交付黑洞
+        // Lazy-init wakeup_event_ (shares the ready_queue notify path with half_async); on failure fall back
+        // to sync accept so the fd never sits in an unwoken ready_queue (delivery black hole)
         if (!InitWakeupEvent()) {
-            UBS_VLOG_DEBUG("server async(reactor) wakeup init failed, fallback to sync accept. fd:%d\n", fd);
+            UBS_VLOG_INFO("server async(reactor) wakeup init failed, fallback to sync accept. listen_fd=%d conn_fd=%d\n",
+                          raw_fd_, fd);
             if (peerIp.length() == 0) {
                 peerIp = SocketConnHelper::ExtractIpFromSockAddr(&addr_tmp);
             }
@@ -184,13 +184,13 @@ int Acceptor::Accept(const SocketPtr &sock, struct sockaddr *address, socklen_t 
             }
             return fd;
         }
-        // sock 是有意的保活捕获: reactor 持有 done_cb 期间, listening Socket 及其 acceptor_/队列/eventfd 必须存活
+        // sock keeps the listening Socket (and its acceptor_/queue/eventfd) alive while the reactor holds done_cb
         auto done_cb = [this, sock](int done_fd, const struct sockaddr &done_addr, socklen_t done_addr_len) {
             {
                 Locker sLock(ubSocket_async_accept_info.lock);
                 ubSocket_async_accept_info.ready_queue.push(std::make_tuple(done_fd, done_addr, done_addr_len));
             }
-            // 直接调用 WakeUpReadyEventFd() 写 eventfd，触发 epoll_wait 返回
+            // Write the eventfd to wake up epoll_wait
             wakeup_event_.WakeUpReadyEventFd(raw_fd_);
             UBS_VLOG_DEBUG("server async(reactor) conn established. fd:%d\n", done_fd);
         };
@@ -220,9 +220,10 @@ int Acceptor::Accept(const SocketPtr &sock, struct sockaddr *address, socklen_t 
 
     if (GlobalSetting::GetConnMode() == ConnMode::HALF_ASYNC) {
         UBS_VLOG_TRACE("async acceptor enabled.");
-        // 懒初始化：初始化 wakeup_event_（ExecutorService 已在 ubsocket_init 全局启动）
+        // Lazy-init wakeup_event_ (ExecutorService already started globally in ubsocket_init)
         if (!InitWakeupEvent()) {
-            UBS_VLOG_DEBUG("async accept wakeup init failed, fallback to sync accept. fd:%d\n", fd);
+            UBS_VLOG_INFO("async accept wakeup init failed, fallback to sync accept. listen_fd=%d conn_fd=%d\n", raw_fd_,
+                          fd);
             if (peerIp.length() == 0) {
                 peerIp = SocketConnHelper::ExtractIpFromSockAddr(&addr_tmp);
             }
@@ -233,8 +234,8 @@ int Acceptor::Accept(const SocketPtr &sock, struct sockaddr *address, socklen_t 
             return fd;
         }
         UBS_VLOG_DEBUG("async accept execute. fd:%d", fd);
-        ubSocket_async_accept_info.asyncTaskNum.fetch_add(1U); /* 提交前递增, 避免瞬时负值 */
-        // sock 是有意的保活捕获: 线程池持有任务期间, listening Socket 及其 acceptor_/队列/eventfd 必须存活
+        ubSocket_async_accept_info.asyncTaskNum.fetch_add(1U); /* increment before submit to avoid negatives */
+        // sock keeps the listening Socket (and its acceptor_/queue/eventfd) alive while the pool holds this task
         auto exec_ret = ExecutorService::GetExecutorService()->Execute([this, sock, fd, addr_tmp, len_tmp]() {
             UBS_VLOG_DEBUG("async accept start. fd:%d\n", fd);
             std::string ip = SocketConnHelper::ExtractIpFromSockAddr(&addr_tmp);
@@ -243,7 +244,7 @@ int Acceptor::Accept(const SocketPtr &sock, struct sockaddr *address, socklen_t 
                     Locker sLock(ubSocket_async_accept_info.lock);
                     ubSocket_async_accept_info.ready_queue.push(std::make_tuple(fd, addr_tmp, len_tmp));
                 }
-                // 直接调用 WakeUpReadyEventFd() 写 eventfd，触发 epoll_wait 返回
+                // Write the eventfd to wake up epoll_wait
                 wakeup_event_.WakeUpReadyEventFd(raw_fd_);
             }
             ubSocket_async_accept_info.asyncTaskNum.fetch_sub(1U);
@@ -255,7 +256,7 @@ int Acceptor::Accept(const SocketPtr &sock, struct sockaddr *address, socklen_t 
             errno = EAGAIN;
             return -1;
         }
-        ubSocket_async_accept_info.asyncTaskNum.fetch_sub(1U); /* 提交失败回补 */
+        ubSocket_async_accept_info.asyncTaskNum.fetch_sub(1U); /* revert on submit failure */
         UBS_VLOG_DEBUG("submit async accept task failed, use sync accept. fd:%d\n", fd);
         if (peerIp.length() == 0) {
             peerIp = SocketConnHelper::ExtractIpFromSockAddr(&addr_tmp);
@@ -311,10 +312,10 @@ bool Acceptor::ProcessUBConnection(int fd, const std::string &peerIp)
     uint64_t protocol_negotiation = 0;
     ssize_t protocol_negotiation_recv_size = 0;
     int ret = acceptor_ops_->ValidateProtocol(fd, protocol_negotiation, protocol_negotiation_recv_size);
-    if (ret > 0) {
+    if (ret > 0 || ret == -1) {
         UBS_VLOG_ERR("Protocol dismatch,Peer IP:%s, fd: %d\n", GetPeerIp().c_str(), fd);
         LibcApi::close(fd);
-        return false; /* fd 已关闭: 调用方不得入队或把该 fd 返回上层 */
+        return false; /* fd closed: caller must not enqueue or return it */
     }
     if (ret == 0) {
         auto err = DoAccept(fd, peerIp);
@@ -400,45 +401,52 @@ Result Acceptor::DoAccept(int new_fd, const std::string &peerIp)
     return UBS_OK;
 }
 
-// ======================== 异步 Accept 唤醒初始化 ========================
+// ======================== Async accept wakeup init ========================
 bool Acceptor::InitWakeupEvent()
 {
-    /* per-listener: 每个 Acceptor 有独立的 wakeup_event_/ready_queue, 必须各自初始化。
-     * (多端口 Server 场景: 此前为进程级 static once_flag, 仅首个到达的 listener 能建链唤醒,
-     *  其余 listener 的异步建链 fd 滞留 ready_queue 无人唤醒 —— 见 issue #3) */
+    /* Per-listener: each Acceptor owns its wakeup_event_/ready_queue and must init separately.
+     * (Multi-port: the old process-level static once_flag let only the first listener wake its
+     *  completed connections; later listeners' fds were stuck in their ready_queue -- issue #3) */
     auto &ctx = ubSocket_async_accept_info;
     if (ctx.wakeup_ready.load(std::memory_order_acquire)) {
         return true;
     }
     Locker sLock(ctx.lock);
     if (ctx.wakeup_ready.load(std::memory_order_relaxed)) {
-        return true; /* 并发下另一线程已完成初始化 */
+        return true; /* another thread already initialized */
     }
 
-    /* 1. 定位 listen fd 所在的 epoll (brpc 默认 event_dispatcher_num=1, 多 listener 共享一个 EventPoll) */
+    /* 1. Locate the epoll of this listen fd (brpc default event_dispatcher_num=1: listeners share one EventPoll) */
     EpollMapperPtr mapper = GetSocketEpollMapper(raw_fd_);
     if (mapper == nullptr) {
-        UBS_VLOG_ERR("async accept: mapper==nullptr, fd=%d\n", raw_fd_);
+        UBS_VLOG_WARN("async accept: listen_fd=%d not registered on any epoll; accept falls back to sync, retried on "
+                      "next accept\n",
+                      raw_fd_);
         return false;
     }
     const int epoll_fd = mapper->QueryFirst();
     if (epoll_fd < 0) {
-        UBS_VLOG_ERR("async accept: epoll_fd<0, fd=%d\n", raw_fd_);
+        UBS_VLOG_WARN("async accept: no epoll mapping, listen_fd=%d; accept falls back to sync, retried on next "
+                      "accept\n",
+                      raw_fd_);
         return false;
     }
 
-    /* 2. 初始化 wakeup_event_: eventfd 创建 + epoll ADD; Initialize 幂等, 失败下次 Accept 重试 */
+    /* 2. Init wakeup_event_: create eventfd + epoll ADD; Initialize is idempotent, retry on next Accept */
     if (wakeup_event_.Initialize(epoll_fd) != 0) {
-        UBS_VLOG_ERR("async accept: wakeup_event_ init failed, listen_fd=%d epoll_fd=%d\n", raw_fd_, epoll_fd);
+        UBS_VLOG_WARN("async accept: wakeup_event_ init failed, listen_fd=%d epoll_fd=%d; accept falls back to sync, retried on next accept\n",
+                      raw_fd_, epoll_fd);
         return false;
     }
     wakeup_event_.SetListenFd(raw_fd_);
 
-    /* 3. 注册到 EventPoll 的多 listener wakeup 表 (以本实例 ready_event 地址为键) */
+    /* 3. Register into the EventPoll multi-listener wakeup table (keyed by this instance's ready_event address) */
     EventPollPtr aep_ref = ArraySet<EventPoll>::GetInstance().GetItem(epoll_fd);
     if (aep_ref == nullptr) {
-        /* EventPoll 尚未在 ArraySet 登记: 不置 ready, 下次 Accept 重试注册 */
-        UBS_VLOG_ERR("async accept: failed to get EventPoll for epoll_fd: %d\n", epoll_fd);
+        /* EventPoll not in ArraySet yet: stay not-ready, retry registration on next Accept */
+        UBS_VLOG_WARN("async accept: EventPoll not yet registered, epoll_fd=%d; accept falls back to sync, registration "
+                      "retried on next accept\n",
+                      epoll_fd);
         return false;
     }
     aep_ref->SetWakeupCallback(wakeup_event_.GetReadyEvent(), [this](EventPoll *ep, struct epoll_event *ev, int me) {
@@ -459,8 +467,8 @@ Acceptor::~Acceptor()
     if (GlobalSetting::UBS_TRACE_ENABLED) {
         Statistics::StatsMgr::SubMConnCount();
     }
-    /* wakeup_event_ (成员, 后于本结构体析构) 的 CleanUp 负责 RemoveWakeupCallback;
-     * ready_queue 残留 fd 与锁的销毁由 AsyncAcceptInfo::~AsyncAcceptInfo 完成 */
+    /* wakeup_event_ (a member destroyed after this struct) unregisters itself in CleanUp;
+     * leftover ready_queue fds and lock destruction are handled by AsyncAcceptInfo::~AsyncAcceptInfo */
 }
 
 Acceptor::AsyncAcceptInfo::~AsyncAcceptInfo()
@@ -469,15 +477,15 @@ Acceptor::AsyncAcceptInfo::~AsyncAcceptInfo()
     if (lock != nullptr) {
         {
             Locker sLock(lock);
-            pending.swap(ready_queue); /* 锁内仅搬运, 关闭动作放锁外 */
+            pending.swap(ready_queue); /* swap under the lock, close outside */
             asyncTaskNum.store(0);
         }
         LockRegistry::LOCK_OPS.destroy(lock);
         lock = nullptr;
     }
-    /* 未交付的连接 fd 走管理 Socket 关闭语义: URMA socket 已登记 ArraySet<Socket>,
-     * ubsocket_close 负责 OnLocalClose/ArraySet 摘除/对端 CLOSE 通知/pending-close hold,
-     * 直接 LibcApi::close 会遗留 Socket、eventfd 与 epoll 映射。 */
+    /* Undelivered fds go through managed-socket close semantics: URMA sockets are registered in
+     * ArraySet<Socket>, and ubsocket_close handles OnLocalClose/ArraySet removal/peer CLOSE
+     * notification/pending-close hold; a raw close would leak Socket/eventfd/epoll mappings. */
     while (!pending.empty()) {
         const int pending_fd = std::get<0>(pending.front());
         pending.pop();

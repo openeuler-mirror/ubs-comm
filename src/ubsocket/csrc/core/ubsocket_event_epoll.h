@@ -14,7 +14,6 @@
 #include <atomic>
 #include <functional>
 #include <memory>
-#include <mutex>
 #include <vector>
 
 #include "common/ubsocket_leaky_singleton.h"
@@ -123,6 +122,8 @@ public:
         ctl_mutex_ = LockRegistry::LOCK_OPS.create(LT_EXCLUSIVE);
         /* fd 注册表读多写少: 读者(epoll_wait 线程, 含异步 accept 唤醒回调)取读锁, 写者(ctl/close)取写锁 */
         data_lock_ = LockRegistry::RW_LOCK_OPS.create();
+        /* wakeup writer lock from LockRegistry: brpc injects bthread::Mutex so contention never blocks pollers */
+        wakeup_mutex_ = LockRegistry::LOCK_OPS.create(LT_EXCLUSIVE);
     }
 
     virtual ~EventPoll()
@@ -132,6 +133,10 @@ public:
         if (data_lock_ != nullptr) {
             LockRegistry::RW_LOCK_OPS.destroy(data_lock_);
             data_lock_ = nullptr;
+        }
+        if (wakeup_mutex_ != nullptr) {
+            LockRegistry::LOCK_OPS.destroy(wakeup_mutex_);
+            wakeup_mutex_ = nullptr;
         }
     }
 
@@ -186,15 +191,15 @@ public:
     /**
      * @brief Set wakeup callback for async accept (works for both AsyncEventPoll and UrmaEventPoll)
      * @param ready_event Pointer to the ready_event EpollEvent (from UbsocketWakeupEvent), used as key
-     * @param cb Callback function to process ready events; 传入的 EventPoll* 让回调可以在读锁内取注册信息
-     * @note 多 listener 场景下同一 EventPoll 可注册多个 wakeup: 以 ready_event 指针为键,
-     *       重复 Set 同键是替换语义, 不追加重复项
+     * @param cb Callback function to process ready events; the EventPoll* argument lets the callback read registrations under the read lock
+     * @note Multiple listeners may register wakeups on one EventPoll, keyed by the ready_event pointer;
+     *       re-Set on the same key replaces the entry instead of appending a duplicate
      */
     void SetWakeupCallback(EpollEvent *ready_event, std::function<int(EventPoll *, struct epoll_event *, int)> cb);
 
     /**
      * @brief Remove the wakeup callback registered for the given ready_event key (idempotent)
-     * @note  仅影响后续 LoadWakeupTable 快照; 已取走旧快照的 poll 批次仍可能命中该 callback
+     * @note  only affects later LoadWakeupTable snapshots; a poll batch already holding an older snapshot may still hit the callback
      */
     void RemoveWakeupCallback(EpollEvent *ready_event);
 
@@ -213,9 +218,9 @@ protected:
     u_mutex_t *mutex_;
     u_rw_lock_t *data_lock_ = nullptr; /* 保护实现类的 fd 注册表(读多写少) */
 
-    /* 异步 accept 唤醒表: 每个 listener 的 UbsocketWakeupEvent 注册一项, 键为其 ready_event 地址。
-     * COW 发布: 写者持 wakeup_mutex_ 复制-修改-发布新快照, poll 热路径每批 atomic_load 一次,
-     * 无锁遍历; Remove 只对后续快照生效, 与 V1 !465 语义一致。 */
+    /* Async accept wakeup table: one entry per listener's UbsocketWakeupEvent, keyed by its ready_event address.
+     * COW publishing: writers copy-modify-publish under wakeup_mutex_; the poll hot path loads one snapshot
+     * per batch and walks it lock-free. Remove only affects later snapshots (same as V1 !465). */
     struct WakeupEntry {
         EpollEvent *ready_event;
         std::function<int(EventPoll *, struct epoll_event *, int)> cb;
@@ -232,8 +237,8 @@ protected:
                                                                                         const EpollEvent *event_data);
 
 private:
-    mutable std::mutex wakeup_mutex_;       /* 只序列化 Set/Remove 写者 */
-    WakeupTablePtr wakeup_table_ = nullptr; /* nullptr 表示当前无注册 */
+    mutable u_mutex_t *wakeup_mutex_ = nullptr; /* serializes Set/Remove writers only */
+    WakeupTablePtr wakeup_table_ = nullptr;     /* nullptr means no registration */
 };
 using EventPollPtr = Ref<EventPoll>;
 

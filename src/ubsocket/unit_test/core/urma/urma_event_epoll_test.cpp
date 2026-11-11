@@ -2145,7 +2145,7 @@ TEST_F(UrmaEventPollTest, EpollWait_AcceptWakeup_ListenFdNotRegistered_NoEventRe
     GlobalMockObject::verify();
 }
 
-/* 多 listener: 同一 EventPoll 注册两个 wakeup, 事件按 data.ptr 各自命中, 互不覆盖 (issue #3) */
+/* Multi-listener: two wakeups on one EventPoll, each hit by data.ptr without clobbering (issue #3) */
 TEST_F(UrmaEventPollTest, EpollWait_AcceptWakeup_TwoListeners_EachDeliveredAndRemovable)
 {
     SetUpMocks();
@@ -2181,10 +2181,10 @@ TEST_F(UrmaEventPollTest, EpollWait_AcceptWakeup_TwoListeners_EachDeliveredAndRe
         callsB++;
         return wakeupB.ProcessReadyEvents(ep, ev, me);
     });
-    /* 后注册的 B 不覆盖先注册的 A: 表中恰有 2 项 */
+    /* B does not clobber earlier A: exactly 2 entries */
     EXPECT_EQ(2, poll.WakeupCallbackCount());
 
-    /* 重复 Set 同键是替换语义, 不追加重复项 */
+    /* Re-Set on the same key replaces, no duplicates */
     poll.SetWakeupCallback(wakeupA.GetReadyEvent(), [&](EventPoll *ep, struct epoll_event *ev, int me) {
         callsA++;
         return wakeupA.ProcessReadyEvents(ep, ev, me);
@@ -2198,10 +2198,10 @@ TEST_F(UrmaEventPollTest, EpollWait_AcceptWakeup_TwoListeners_EachDeliveredAndRe
     g_epollWaitReturn = 2;
     g_epollWaitAutoFill = false;
     struct epoll_event events[4]{};
-    events[0].data.ptr = wakeupA.GetReadyEvent(); /* 模拟内核回传 A 的唤醒 eventfd 条目 */
-    events[1].data.ptr = wakeupB.GetReadyEvent(); /* 模拟内核回传 B 的唤醒 eventfd 条目 */
+    events[0].data.ptr = wakeupA.GetReadyEvent(); /* simulate kernel returning A's wakeup eventfd entry */
+    events[1].data.ptr = wakeupB.GetReadyEvent(); /* simulate kernel returning B's wakeup eventfd entry */
 
-    /* 两个唤醒都翻译成各自 listen fd 的注册事件 */
+    /* Both wakeups translate into their own listen fd registered events */
     EXPECT_EQ(2, poll.EpollWait(events, 4, 0));
     EXPECT_EQ(regA.events, events[0].events);
     EXPECT_EQ(regA.data.u64, events[0].data.u64);
@@ -2209,7 +2209,7 @@ TEST_F(UrmaEventPollTest, EpollWait_AcceptWakeup_TwoListeners_EachDeliveredAndRe
     EXPECT_EQ(1, callsA);
     EXPECT_EQ(1, callsB);
 
-    /* Remove A 后 A 不再交付, B 不受影响 */
+    /* After Remove(A): A stops delivering, B unaffected */
     poll.RemoveWakeupCallback(wakeupA.GetReadyEvent());
     EXPECT_EQ(1, poll.WakeupCallbackCount());
     ASSERT_EQ(static_cast<ssize_t>(sizeof(notification)), write(wakeFdB, &notification, sizeof(notification)));
@@ -2218,14 +2218,14 @@ TEST_F(UrmaEventPollTest, EpollWait_AcceptWakeup_TwoListeners_EachDeliveredAndRe
     events[0].data.ptr = wakeupB.GetReadyEvent();
     EXPECT_EQ(1, poll.EpollWait(events, 4, 0));
     EXPECT_EQ(regB.data.u64, events[0].data.u64);
-    EXPECT_EQ(1, callsA); /* A 不再被调用 */
+    EXPECT_EQ(1, callsA); /* A no longer invoked */
     EXPECT_EQ(2, callsB);
 
-    /* Remove 幂等; 全部移除后回落到 0 */
+    /* Remove is idempotent; count falls back to 0 */
     poll.RemoveWakeupCallback(wakeupB.GetReadyEvent());
     poll.RemoveWakeupCallback(wakeupB.GetReadyEvent());
     EXPECT_EQ(0, poll.WakeupCallbackCount());
-    poll.RemoveWakeupCallback(nullptr); /* nullptr 键安全 */
+    poll.RemoveWakeupCallback(nullptr); /* nullptr key is safe */
 
     EXPECT_EQ(0, poll.EpollCtl(EPOLL_CTL_DEL, TEST_SOCK_FD, nullptr));
     EXPECT_EQ(0, poll.EpollCtl(EPOLL_CTL_DEL, TEST_SOCK_FD_2, nullptr));
@@ -2234,15 +2234,15 @@ TEST_F(UrmaEventPollTest, EpollWait_AcceptWakeup_TwoListeners_EachDeliveredAndRe
     GlobalMockObject::verify();
 }
 
-/* CleanUp 只注销自己的 wakeup 表项: A 清理后 B 仍能正常交付 (多端口拆 listener 场景) */
+/* CleanUp removes only its own wakeup entry: B still delivers after A cleans up (multi-listener teardown) */
 TEST_F(UrmaEventPollTest, CleanUp_RemovesOnlyOwnWakeupFromPoll)
 {
-    /* 不走 SetUpMocks: CleanUp/Initialize 使用真实 epoll_ctl + eventfd, 由真实 epfd 承接 ADD/DEL */
+    /* No SetUpMocks: CleanUp/Initialize use real epoll_ctl + eventfd on a real epfd */
     const int epfd = epoll_create1(EPOLL_CLOEXEC);
     ASSERT_GE(epfd, 0);
-    /* fixture SetUp 只 Init 了 ArraySet<Socket>; CleanUp 依赖 ArraySet<EventPoll> 反查 poll */
+    /* fixture SetUp only inits ArraySet<Socket>; CleanUp needs ArraySet<EventPoll> lookup */
     ArraySet<EventPoll>::GetInstance().Init();
-    /* ArraySet 持有 Ref, 必须用堆对象: 若注册栈对象, DecreaseRef 会对栈内存 delete */
+    /* ArraySet holds a Ref: must be heap-allocated, otherwise DecreaseRef deletes stack memory */
     EventPollPtr poll = RefStaticCast<EventPoll>(MakeRef<UrmaEventPoll>(epfd));
     ASSERT_TRUE(poll != nullptr);
     ArraySet<EventPoll>::GetInstance().OverrideItem(epfd, poll.Get());
@@ -2262,11 +2262,11 @@ TEST_F(UrmaEventPollTest, CleanUp_RemovesOnlyOwnWakeupFromPoll)
     });
     ASSERT_EQ(2, poll->WakeupCallbackCount());
 
-    /* A.CleanUp: 注销 A 的表项 + DEL/关闭 A 的 eventfd */
+    /* A.CleanUp: remove A's entry, DEL and close A's eventfd */
     wakeupA.CleanUp();
     EXPECT_EQ(1, poll->WakeupCallbackCount());
 
-    /* B 仍能唤醒交付: 写 B 的 eventfd 并走真实 epoll_wait (eventfd_write 成功返回 0) */
+    /* B still delivers: write B's eventfd and run real epoll_wait */
     const uint64_t notification = 1;
     ASSERT_EQ(0, eventfd_write(wakeupB.readyEventFd_, notification));
     struct epoll_event events[4]{};
@@ -2280,14 +2280,14 @@ TEST_F(UrmaEventPollTest, CleanUp_RemovesOnlyOwnWakeupFromPoll)
     }
     EXPECT_TRUE(hitB);
 
-    /* A 重复 CleanUp 幂等 (eventfd 已关, 直接返回) */
+    /* Repeated A.CleanUp is idempotent (eventfd already closed) */
     wakeupA.CleanUp();
     EXPECT_EQ(1, poll->WakeupCallbackCount());
 
-    /* B 正常 CleanUp 后表清空 */
+    /* Table is empty after B cleans up */
     wakeupB.CleanUp();
     EXPECT_EQ(0, poll->WakeupCallbackCount());
 
-    ArraySet<EventPoll>::GetInstance().OverrideItem(epfd, nullptr); /* 归还 ArraySet 持有的引用 */
+    ArraySet<EventPoll>::GetInstance().OverrideItem(epfd, nullptr); /* release the ArraySet-held reference */
     (void)close(epfd);
 }

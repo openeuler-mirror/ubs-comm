@@ -254,7 +254,7 @@ int UrmaEventPoll::EpollWait(struct epoll_event *events, int maxevents, int time
     if (UNLIKELY(ret < 0)) {
         return ret;
     }
-    /* 多 listener wakeup 表: 每批只取一次快照, 事件按 data.ptr 查表命中各自的回调 */
+    /* Multi-listener wakeup table: one snapshot per batch; events hit their own callback by data.ptr */
     const auto wakeups = LoadWakeupTable();
     PROF_START(__URMA_DEAL_EPOLL_EVENT);
     for (auto i = 0; i < ret && i < maxevents; ++i) {
@@ -271,7 +271,7 @@ int UrmaEventPoll::EpollWait(struct epoll_event *events, int maxevents, int time
                 auto processed = (*wakeup_cb)(this, events + out, maxevents - static_cast<int>(out));
                 out += static_cast<uint32_t>(processed > 0 ? processed : 0);
             }
-            continue; /* eventfd 自身不能落入后续 socket 分发 */
+            continue; /* eventfd must not fall through to socket dispatch */
         }
 
         /* JFCE 中断事件: 仅内部唤醒, 不外发; 内联 poll+派发, 直接产出可读 socket 事件 */

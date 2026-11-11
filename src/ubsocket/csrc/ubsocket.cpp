@@ -167,8 +167,8 @@ UBS_API int ubsocket_init(u_init_options_t *options)
         }
     }
 
-    /* half_async 的 ExecutorService 是进程级单例, 多 listener 各自在 per-Acceptor 锁内 Start/Stop
-     * 无法保护其内部 started_/workerThreads_, 统一移到全局 init/uninit 管理 (多端口修复, issue #3) */
+    /* ExecutorService is a process-wide singleton; per-Acceptor Start/Stop cannot protect its internal
+     * started_/workerThreads_ in multi-listener mode, so manage it globally in init/uninit (issue #3) */
     if (GlobalSetting::GetConnMode() == ConnMode::HALF_ASYNC) {
         if (!ExecutorService::GetExecutorService()->Start()) {
             UBS_VLOG_WARN("executor service start failed, half_async accept falls back to sync\n");
@@ -257,8 +257,8 @@ void ubsocket_uninit()
     // 析构（→ UrmaSocket::UnInitialize）都会访问 urma/mempool 资源，晚于 UrmaBackend::UnInit 停止会触发"释放后仍 poll"。
     // Stop() 幂等，开关关闭时是 no-op。
     ConnDispatcher::Instance().Stop();
-    // half_async 线程池同样必须先于 socket 资源回收 join: worker 持有 Acceptor 引用与未交付 fd,
-    // 晚停会访问已析构对象; 且多 listener 场景不再由单个 Acceptor 负责 Stop。
+    // Join the half_async pool before socket resources are reclaimed: workers hold Acceptor refs and
+    // undelivered fds; stopping late would touch freed objects, and no single Acceptor owns Stop anymore.
     ExecutorService::GetExecutorService()->Stop();
     TxCqePoller::Instance().Stop();
     /*

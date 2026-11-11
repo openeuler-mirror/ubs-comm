@@ -60,8 +60,8 @@ void UbsocketWakeupEvent::CleanUp()
 {
     if (readyEventFd_ >= 0) {
         if (epollFd_ >= 0) {
-            /* 先从 EventPoll 的多 listener wakeup 表注销本实例的 callback, 再摘内核注册:
-             * 顺序不可调换, 否则 poll 线程可能对已 DEL/关闭的 eventfd 仍命中 callback */
+            /* Unregister from the EventPoll wakeup table before removing the kernel entry; the order matters,
+             * otherwise the poll thread may still hit the callback for a DELed/closed eventfd */
             EventPollPtr poll = ArraySet<EventPoll>::GetInstance().GetItem(epollFd_);
             if (poll != nullptr) {
                 poll->RemoveWakeupCallback(&ready_event_);
