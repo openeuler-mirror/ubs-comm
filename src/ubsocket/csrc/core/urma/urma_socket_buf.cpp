@@ -35,14 +35,18 @@ namespace urma {
  * Steps:
  *   1. aligned = (size + kChunkSize - 1) & ~(kChunkSize - 1)               // round up to 64B
  *   2. reclaimed = reclaim_tail_.load(acquire)                             // read reclaimer progress
- *   3. if (alloc_tail_ - reclaimed + aligned > capacity_) -> return false  // insufficient space
- *   4. offset = alloc_tail_ & cap_mask_                                    // logical -> physical offset
- *   5. alloc_tail_ += aligned                                              // advance write pointer
- *   6. alloc_tail_atomic_.store(alloc_tail_, release)                      // notify reclaimer
- *   7. return true
+ *   3. CAS loop on alloc_tail_atomic_:                                     // MPSC-safe tail advance
+ *        old_tail = alloc_tail_atomic_.load(relaxed)
+ *        new_tail = old_tail + aligned
+ *      3a. if (new_tail - reclaimed > capacity_) -> return false            // insufficient space
+ *      3b. compare_exchange_weak(old_tail, new_tail, acq_rel, relaxed)     // retry on contention
+ *   4. offset = old_tail & cap_mask_ (CAS succeeded)                       // logical -> physical offset
+ *   5. return true
  *
  * Key: Allocator never touches bitmap — zero write conflict with reclaimer.
- * Complexity: O(1), 1x load(acquire) + 1x store(release) + 3 ALU ops.
+ * Multiple producers (app WriteV thread, AliveManager thread, poller thread) never
+ * obtain the same offset because alloc_tail_ advances atomically via CAS.
+ * Complexity: O(1), 1x load(relaxed) + 1x CAS(acq_rel) + 3 ALU ops per successful allocation.
  *
  *
  * --- Release(offset, size) — reclaimer path ---
@@ -84,11 +88,11 @@ namespace urma {
  *
  * --- Consistency model ---
  *
- *   Allocator                                      Reclaimer
- *   ─────────                                      ─────────
- *   alloc_tail_ += aligned    ──┐
- *   alloc_tail_atomic_.store    │                alloc_tail_atomic_.load(acquire)
- *   (release)                   └──────────────→ scan upper bound
+ *   Allocator(s)                                   Reclaimer
+ *   ───────────                                    ─────────
+ *   CAS(old_tail, old_tail+aligned) ──┐
+ *   on alloc_tail_atomic_ (acq_rel)   │                alloc_tail_atomic_.load(acquire)
+ *   (multiple producers compete)      └──────────────→ scan upper bound
  *                                                pos scan + advance
  *                               ┌──────────────→ reclaim_tail_.store(release)
  *   reclaim_tail_.load(acquire) │               (release semantics delivered to allocator)
@@ -99,10 +103,13 @@ namespace urma {
  *     -> Allocate will not overwrite not-yet-released data
  *   - Reclaimer load(acquire) alloc_tail_atomic_: never sees a value beyond what allocator actually wrote
  *     -> Release scan will not cross unallocated regions (won't misclassify unallocated chunks as "released")
+ *   - CAS serializes tail advancement among multiple producers: exactly one producer
+ *     wins per old_tail value, so overlapping offsets are impossible.
  *
- * Additional: Allocator data writes into the allocated region happen before
- * alloc_tail_atomic_.store(release), so when reclaimer sees alloc_tail_ via acquire, the
- * data is guaranteed to be fully written.
+ * Additional: The reclaimer never reads the contents of allocated-not-yet-released
+ * chunks (bitmap is the sole release record), so the ordering between a producer's
+ * data writes into its region and the CAS tail advance does not affect correctness;
+ * alloc_tail_ is only used as the scan upper bound.
  *
  *
  * --- Out-of-order release correctness ---
@@ -185,7 +192,7 @@ namespace urma {
  * │ Allocate latency         │ ~10ns    │ 1x load(acquire)+1x store(release)+3ALU│
  * │ Release no-advance       │ ~5ns     │ 1x bitmap OR + 1x load(acquire)        │
  * │ Release advance N chunks │ ~2ns x N │ per chunk: 1 AND + 1 compare           │
- * │ Atomic ops (Allocate)    │ 2        │ 1 load + 1 store                       │
+ * │ Atomic ops (Allocate)    │ 2        │ 1 load + 1 CAS (retry on contention)   │
  * │ Atomic ops (Release)     │ 2        │ 1 load + 1 store (independent of N)    │
  * │ Inline memory footprint  │ ~8.3KB   │ bitmap 8KB + members ~300B             │
  * │ Space overhead (vs cap)  │ 0.2%     │ 2KB bitmap / 1MB buffer                │
@@ -193,8 +200,8 @@ namespace urma {
  * │ NUMA remote access       │ 2cl/call │ one atomic var read per side           │
  * └──────────────────────────┴──────────┴────────────────────────────────────────┘
  *
- * alloc_tail_ and bitmap are each only accessed by their respective thread, so they
- * stay in local cache without MESI state transitions.
+ * alloc_tail_atomic_ and bitmap are each only accessed by their respective domain, so they
+ * stay in local cache without MESI state transitions in the uncontended case.
  *
  *
  * ============================================================================
@@ -208,7 +215,7 @@ namespace urma {
  * │ Allocate insufficient space    │ return false                                   │
  * │ Release invalid offset/size    │ undefined behavior (hot path, caller ensures)  │
  * │ capacity_ > kMaxCapacity       │ throw at construction time                     │
- * │ Available() called by reclaimer│ reads non-atomic alloc_tail_, may be stale     │
+ * │ Available() called by reclaimer│ reads atomic alloc_tail_atomic_, may be stale  │
  * └────────────────────────────────┴────────────────────────────────────────────────┘
  *
  * Rationale: Allocate and Release are hot paths — every additional check adds latency.
@@ -244,30 +251,44 @@ void UrmaSockRingBuf::ValidateArgs(uint64_t capacity) const
 bool UrmaSockRingBuf::Allocate(uint64_t size, uint64_t &offset) noexcept
 {
     uint64_t aligned = (size + UrmaSockBuf::kChunkSize - 1) & ~(UrmaSockBuf::kChunkSize - 1);
-    uint64_t reclaimed = reclaim_tail_.load(std::memory_order_acquire);
-    if (alloc_tail_ - reclaimed + aligned > capacity_) {
-        return false;
+    const uint64_t reclaimed = reclaim_tail_.load(std::memory_order_acquire);
+    uint64_t old_tail = alloc_tail_atomic_.load(std::memory_order_relaxed);
+    for (;;) {
+        const uint64_t new_tail = old_tail + aligned;
+        if (new_tail - reclaimed > capacity_) {
+            return false;
+        }
+        if (alloc_tail_atomic_.compare_exchange_weak(old_tail, new_tail,
+                std::memory_order_acq_rel, std::memory_order_relaxed)) {
+            offset = old_tail & cap_mask_;
+            return true;
+        }
+        // CAS failed: old_tail has been updated to the current value by compare_exchange_weak,
+        // retry the capacity check with the latest tail to avoid overlapping offsets.
     }
-    offset = alloc_tail_ & cap_mask_;
-    alloc_tail_ += aligned;
-    alloc_tail_atomic_.store(alloc_tail_, std::memory_order_release);
-    return true;
 }
 
 uint64_t UrmaSockRingBuf::Allocate(uint64_t minSize, uint64_t maxSize, uint64_t &offset) noexcept
 {
     uint64_t alignedMin = (minSize + UrmaSockBuf::kChunkSize - 1) & ~(UrmaSockBuf::kChunkSize - 1);
     uint64_t alignedMax = (maxSize + UrmaSockBuf::kChunkSize - 1) & ~(UrmaSockBuf::kChunkSize - 1);
-    uint64_t reclaimed = reclaim_tail_.load(std::memory_order_acquire);
-    uint64_t available = capacity_ - (alloc_tail_ - reclaimed);
-    if (available < alignedMin) {
-        return 0;
+    uint64_t old_tail = alloc_tail_atomic_.load(std::memory_order_relaxed);
+    for (;;) {
+        const uint64_t reclaimed = reclaim_tail_.load(std::memory_order_acquire);
+        const uint64_t available = capacity_ - (old_tail - reclaimed);
+        if (available < alignedMin) {
+            return 0;
+        }
+        const uint64_t allocated = (available < alignedMax) ? available : alignedMax;
+        const uint64_t new_tail = old_tail + allocated;
+        if (alloc_tail_atomic_.compare_exchange_weak(old_tail, new_tail,
+                std::memory_order_acq_rel, std::memory_order_relaxed)) {
+            offset = old_tail & cap_mask_;
+            return allocated;
+        }
+        // CAS failed: reload reclaim_tail_ inside the loop so the space check always
+        // reflects the latest reclaimer progress.
     }
-    uint64_t allocated = (available < alignedMax) ? available : alignedMax;
-    offset = alloc_tail_ & cap_mask_;
-    alloc_tail_ += allocated;
-    alloc_tail_atomic_.store(alloc_tail_, std::memory_order_release);
-    return allocated;
 }
 
 void UrmaSockRingBuf::Release(uint64_t offset, uint64_t size) noexcept
@@ -290,7 +311,7 @@ void UrmaSockRingBuf::Release(uint64_t offset, uint64_t size) noexcept
 uint64_t UrmaSockRingBuf::Available() const noexcept
 {
     uint64_t reclaimed = reclaim_tail_.load(std::memory_order_acquire);
-    return capacity_ - (alloc_tail_ - reclaimed);
+    return capacity_ - (alloc_tail_atomic_.load(std::memory_order_relaxed) - reclaimed);
 }
 
 uint64_t UrmaSockRingBuf::Used() const noexcept
