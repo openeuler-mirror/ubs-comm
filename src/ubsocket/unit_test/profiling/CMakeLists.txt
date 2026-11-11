@@ -24,11 +24,12 @@
 
  	 )
  	 
- 	 target_link_libraries(profiling_test
- 	   PRIVATE
- 	     GTest::gtest_main
- 	     mockcpp
- 	 )
+    target_link_libraries(profiling_test
+        PRIVATE
+            GTest::gtest_main
+            mockcpp
+            ${CMAKE_DL_LIBS}
+    )
  	 
  	 target_sources(profiling_test
    PRIVATE
@@ -41,4 +42,5 @@
          ${UBSOCKET_BASE_DIR}/csrc/profiling/impl/ubsocket_prof_tracepoint_combiner_ext.cpp
          ${UBSOCKET_BASE_DIR}/csrc/profiling/impl/ubsocket_prof_tracepoint_dumper_ext.cpp
          ${UBSOCKET_BASE_DIR}/csrc/common/ubsocket_global_setting.cpp
+         ${UBSOCKET_BASE_DIR}/csrc/under_api/urma/dl_urma_api.cpp
   )

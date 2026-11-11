@@ -104,7 +104,7 @@ TEST_F(UrmaContextPoolTest, AutoAddEidIndexFiltersDeviceKinds)
 TEST_F(UrmaContextPoolTest, InitSortedContextsPrioritizesAffinityAndSkipsBadPorts)
 {
     UrmaContextPool pool;
-    pool.my_chip_id_ = 0;
+    pool.numa_node_id_ = 0;
     pool.contexts_[{"other0", 1}] = context2_;
     pool.contexts_[{"udmac0", 2}] = context1_;
     pool.InitSortedContexts();
@@ -154,8 +154,8 @@ TEST_F(UrmaContextPoolTest, SelectContextRoundRobinAndInvalidPolicy)
 
 TEST_F(UrmaContextPoolTest, SettingLoadEnvAppliesAllUrmaOptions)
 {
-    const char *names[] = {"UBS_DEV_NAME", "UBS_DEV_EID_INDEX", "UBS_POLLER_BUSY_POLLING", "UBS_EPOLL_MODE"};
-    const char *values[] = {"ut_dev", "17", "1", "epoll"};
+    const char *names[] = {"UBS_DEV_NAME", "UBS_DEV_EID_INDEX", "UBS_POLLER_COUNT", "UBS_EPOLL_MODE"};
+    const char *values[] = {"ut_dev", "17", "3", "epoll"};
     std::string saved[4];
     bool existed[4]{};
     for (size_t i = 0; i < 4; ++i) {
@@ -169,7 +169,7 @@ TEST_F(UrmaContextPoolTest, SettingLoadEnvAppliesAllUrmaOptions)
     EXPECT_EQ(UBS_OK, UrmaSetting::LoadEnv());
     EXPECT_EQ("ut_dev", UrmaSetting::UBS_DEV_NAME);
     EXPECT_EQ(17u, UrmaSetting::UBS_DEV_EID_INDEX);
-    EXPECT_TRUE(UrmaSetting::UBS_POLLER_BUSY_POLLING);
+    EXPECT_EQ(3u, UrmaSetting::UBS_POLLER_COUNT);
     EXPECT_EQ(EPOLL, UrmaSetting::UBS_EPOLL_MODE);
 
     for (size_t i = 0; i < 4; ++i) {

@@ -58,8 +58,9 @@ static ock::ubs::Result MockRecvPrefixedCompatible(int, void *body, uint32_t, ui
     UrmaNegotiateReq *req = static_cast<UrmaNegotiateReq *>(body);
     req->peer_version = TEST_VERSION;
     req->trans_mode = RM_CTP;
-    req->send_buf_kb = 16;
-    req->recv_buf_kb = 16;
+    /* negotiate now requires both ends to agree on the default ring size */
+    req->send_buf_kb = UrmaSetting::UBS_CONNECTS_BUF_DEFAULT_KB;
+    req->recv_buf_kb = UrmaSetting::UBS_CONNECTS_BUF_DEFAULT_KB;
     return UBS_OK;
 }
 
@@ -89,6 +90,13 @@ static ock::ubs::Result MockSendPrefixedFail(int, const void *, uint32_t, uint32
 {
     return UBS_ERROR;
 }
+
+static char g_mock_buf[2 * 1024 * 1024];
+static void *MockDirectAllocate(size_t)
+{
+    return g_mock_buf;
+}
+static void MockDirectRelease(void *) {}
 } // namespace
 
 class UrmaAcceptorOpsTest : public ::testing::Test {
@@ -284,6 +292,8 @@ TEST_F(UrmaAcceptorOpsTest, CreateSocketResources_GenerateOpsFails_ReturnsError)
     UrmaAcceptorOps ops(TEST_FD);
     auto sock = MakeRef<UrmaSocket>(TEST_FD);
     SocketPtr sockPtr = RefConvert<UrmaSocket, Socket>(sock);
+    MOCKER_CPP(&UrmaIoBufferPool::direct_allocate).stubs().will(invoke(MockDirectAllocate));
+    MOCKER_CPP(&UrmaIoBufferPool::direct_release).stubs().will(invoke(MockDirectRelease));
     MOCKER_CPP(&SocketBase::GenerateSocketCommOps).stubs().will(returnValue(static_cast<ock::ubs::Result>(UBS_ERROR)));
 
     EXPECT_EQ(UBS_ERROR, ops.CreateSocketResources(sockPtr));
@@ -295,6 +305,8 @@ TEST_F(UrmaAcceptorOpsTest, CreateSocketResources_PropagatesExchangeResult)
     UrmaAcceptorOps ops(TEST_FD);
     auto sock = MakeRef<UrmaSocket>(TEST_FD);
     SocketPtr sockPtr = RefConvert<UrmaSocket, Socket>(sock);
+    MOCKER_CPP(&UrmaIoBufferPool::direct_allocate).stubs().will(invoke(MockDirectAllocate));
+    MOCKER_CPP(&UrmaIoBufferPool::direct_release).stubs().will(invoke(MockDirectRelease));
     MOCKER_CPP(&SocketBase::GenerateSocketCommOps).stubs().will(returnValue(static_cast<ock::ubs::Result>(UBS_OK)));
     MOCKER_CPP(&UrmaSocket::ExchangeSocketResources)
         .stubs()

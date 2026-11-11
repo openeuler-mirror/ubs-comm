@@ -251,6 +251,9 @@ protected:
         urma_sock->event_fd_ = 42;
         urma_sock->send_buf_addr_ = reinterpret_cast<uintptr_t>(g_send_buf);
         urma_sock->send_buf_size_ = SEND_BUF_SIZE;
+        /* CalcJfsDepth() derives the notify cadence from recv_buf_size_; keep it non-zero so
+         * seq_no % (depth / 4) does not divide by zero in the mocked TX path */
+        urma_sock->recv_buf_size_ = SEND_BUF_SIZE;
         urma_sock->send_buf_ = new (std::nothrow) UrmaSockRingBuf(SEND_BUF_SIZE);
         urma_sock->local_ctrl_target_seg_ = &g_local_tseg;
         urma_sock->remote_ctrl_target_seg_ = &g_remote_tseg;
@@ -921,7 +924,8 @@ TEST_F(UrmaTxOpsTest, WriteV_Inline_BlockEnough_SendsWholePayload)
     EXPECT_EQ(static_cast<ssize_t>(1522), ret);
     auto *ctrl = reinterpret_cast<UrmaCtrlMessage *>(g_send_buf + (SEND_BUF_SIZE - 2048UL));
     EXPECT_EQ(1522U, ctrl->head.data_count);
-    EXPECT_EQ(2048U, ctrl->head.message_size);
+    /* Allocate() now returns the exact rounded size (ctrl + payload), not the whole best-effort block */
+    EXPECT_EQ(1664U, ctrl->head.message_size);
     EXPECT_EQ(0, memcmp(ctrl->small_io.data, data.data(), data.size()));
 }
 

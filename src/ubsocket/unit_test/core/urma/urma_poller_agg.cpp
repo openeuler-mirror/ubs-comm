@@ -32,6 +32,7 @@ uint32_t g_createdJfcCount = 0;
 bool g_failCreateJfce = false;
 bool g_failCreateJfc = false;
 urma_status_t g_rearmReturn = URMA_SUCCESS;
+int g_waitReturn = 0;
 
 int MockPollJfc(urma_jfc_t *, int, urma_cr_t *)
 {
@@ -48,7 +49,7 @@ urma_status_t MockRearmJfc(urma_jfc_t *, bool)
 
 int MockWaitJfc(urma_jfce_t *, uint32_t, int, urma_jfc_t *[])
 {
-    return 0;
+    return g_waitReturn;
 }
 
 void MockAckJfc(urma_jfc_t *[], uint32_t[], uint32_t) {}
@@ -105,6 +106,7 @@ protected:
         g_failCreateJfce = false;
         g_failCreateJfc = false;
         g_rearmReturn = URMA_SUCCESS;
+        g_waitReturn = 0;
         for (auto &value : g_pollReturns) {
             value = 0;
         }
@@ -230,6 +232,7 @@ TEST_F(UrmaPollerAggTest, Dedicated_PollValidatesState)
 
 TEST_F(UrmaPollerAggTest, Dedicated_PollDispatchesAndRearms)
 {
+    g_waitReturn = 1; /* JFCE reports a ready JFC so poll() proceeds to drain */
     g_pollReturns[0] = 2;
     g_pollReturns[1] = 0;
     UrmaDedicatedJfcAggPoller poller;
@@ -244,6 +247,7 @@ TEST_F(UrmaPollerAggTest, Dedicated_PollDispatchesAndRearms)
 
 TEST_F(UrmaPollerAggTest, Dedicated_PollPropagatesDriverFailure)
 {
+    g_waitReturn = 1; /* reach the jfc poll where the driver failure is injected */
     g_pollReturns[0] = -1;
     UrmaDedicatedJfcAggPoller poller;
     ASSERT_EQ(UBS_OK, poller.Start(MakeStartOptions()));

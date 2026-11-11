@@ -687,8 +687,9 @@ TEST_F(UrmaAliveManagerTest, HandleCqe_ProbeSendDone_ReleasesCtrlSlot)
     DestroyProbeEnv(env);
 }
 
-/* sender 侧普通数据发送完成 CQE + 保活开启: 数据流也刷新活跃时间 */
-TEST_F(UrmaAliveManagerTest, HandleCqe_CtrlDataRequestDone_RefreshesActiveTime)
+/* sender 侧普通数据发送完成 CQE + 保活开启: 当前实现只在 receiver 侧刷新活跃时间,
+ * sender 侧的 CTRL_DATA_REQUEST 完成 CQE 不再更新 last_active_time */
+TEST_F(UrmaAliveManagerTest, HandleCqe_CtrlDataRequestDone_DoesNotRefreshActiveTime)
 {
     UrmaSetting::UBS_KEEPALIVE_TIME = 30;
     ASSERT_EQ(UBS_OK, UrmaBackend::Instance().InitKeepAliveManager());
@@ -702,7 +703,7 @@ TEST_F(UrmaAliveManagerTest, HandleCqe_CtrlDataRequestDone_RefreshesActiveTime)
 
     auto cr = MakeSenderCtrlDoneCqe(OneSideSenderType::CTRL_DATA_REQUEST, 7, TEST_FD, sock->CqeGeneration());
     UrmaBackend::Instance().HandleCqe(0, 1, &cr);
-    EXPECT_GT(sock->GetAliveInfo()->GetLastActiveTime(), stale);
+    EXPECT_EQ(stale, sock->GetAliveInfo()->GetLastActiveTime());
 
     UrmaBackend::Instance().UnInitKeepAliveManager();
 }

@@ -65,6 +65,14 @@ static ock::ubs::Result MockRecvRspFail(int, void *, uint32_t, uint32_t)
     return UBS_ERROR;
 }
 
+static char g_mock_buf[2 * 1024 * 1024];
+static void *MockDirectAllocate(size_t)
+{
+    return g_mock_buf;
+}
+static void MockDirectRelease(void *) {}
+
+
 static ock::ubs::Result MockRecvRspRejected(int, void *body, uint32_t, uint32_t)
 {
     auto *rsp = static_cast<UrmaNegotiateRsp *>(body);
@@ -208,7 +216,8 @@ TEST_F(UrmaConnectorOpsTest, Negotiate_PeerRejects_ReturnsTcpExchange)
     MOCKER_CPP(&SocketConnHelper::RecvLengthPrefixed).stubs().will(invoke(MockRecvRspRejected));
     MOCKER_CPP(&UrmaBackend::GetContextPoll).stubs().will(returnValue(contextPool));
 
-    EXPECT_EQ(UBS_TCP_EXCHANGE, ops.Negotiate(TEST_NEW_FD, sockPtr));
+    /* a non-zero ret_code now means the server rejected the URMA handshake (e.g. buf-size mismatch) */
+    EXPECT_EQ(UBS_UB_ACCEPT, ops.Negotiate(TEST_NEW_FD, sockPtr));
 }
 
 TEST_F(UrmaConnectorOpsTest, Negotiate_IncompatibleVersion_ReturnsDegradableTcpExchange)
@@ -281,6 +290,8 @@ TEST_F(UrmaConnectorOpsTest, CreateSocketResourcesPropagatesCommOpsAndExchangeFa
     MOCKER_CPP(&UrmaSocket::GenerateSocketCommOps)
         .expects(once())
         .will(returnValue(static_cast<ock::ubs::Result>(UBS_ERROR)));
+    MOCKER_CPP(&UrmaIoBufferPool::direct_allocate).stubs().will(invoke(MockDirectAllocate));
+    MOCKER_CPP(&UrmaIoBufferPool::direct_release).stubs().will(invoke(MockDirectRelease));
     EXPECT_EQ(UBS_ERROR, ops.CreateSocketResources(sockPtr));
     GlobalMockObject::verify();
 
@@ -290,6 +301,8 @@ TEST_F(UrmaConnectorOpsTest, CreateSocketResourcesPropagatesCommOpsAndExchangeFa
     MOCKER_CPP(&UrmaSocket::ExchangeSocketResources)
         .expects(once())
         .will(returnValue(static_cast<ock::ubs::Result>(UBS_TCP_EXCHANGE)));
+    MOCKER_CPP(&UrmaIoBufferPool::direct_allocate).stubs().will(invoke(MockDirectAllocate));
+    MOCKER_CPP(&UrmaIoBufferPool::direct_release).stubs().will(invoke(MockDirectRelease));
     EXPECT_EQ(UBS_TCP_EXCHANGE, ops.CreateSocketResources(sockPtr));
     GlobalMockObject::verify();
 
