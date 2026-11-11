@@ -107,7 +107,7 @@ union WriteImmData {
     struct {
         uint64_t opcode : 4; /* bits 0~5 UBSocket ring buffer io op code (0~15) */
         uint64_t
-            buffer_offset : 16; /* offset in ring buffer, UrmaSetting::URMA_SND_BUFF_ALLOC_UNIT granularity (default 1KB, 0~64M at 1KB) */
+            buffer_offset : 16; /* offset in ring buffer, UrmaSetting::URMA_SND_BUFF_ALLOC_UNIT granularity (128B: 0~64K slots = 0~8MB) */
         uint64_t urma_reserved : 44; /* bits 20~63 URMA reserved */
     } ubsocket;
 

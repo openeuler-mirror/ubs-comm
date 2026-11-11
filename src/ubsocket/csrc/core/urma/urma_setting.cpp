@@ -88,13 +88,16 @@ void UrmaSetting::AddRules()
      * ranges below MUST stay aligned with consumer-layer hard constraints:
      * POLLER_COUNT <=16 (UrmaAggPollerSet::VerifyOptions), CQ_DEPTH >=4096 (UrmaPoller silent
      * PAGE_TYPE levels "large"(64K) / "tiny"(4K, pure CTP) must divide the 16MB block (FixedAllocator init),
-     * CONNECTS_BUF <=65536 KB (wire buffer_offset: 16bit x 1KB = 64MB addressing limit),
+     * CONNECTS_BUF <=256 KB (per-connection send/recv ring upper bound: 256KB/128B = 2048 slots,
+     * x2.2 = 4506 JFS/JFR depth, staying below the 8K/32K hardware depth caps; the wire
+     * buffer_offset itself allows 16bit x 128B = 8MB), and it must be a power of two:
+     * non-power-of-two values are rounded down in LoadEnv instead of being rejected,
      * JFS/JFR_DEPTH upper bound is device max_xxx_depth (checked at create time). */
     Int64Rule rules_int64[] = {{ENV_URMA_EID_IDX, false, 0, 256},
                                {ENV_URMA_BUF_DIRECT_INIT_COUNT, false, 1, 2048},
                                {ENV_URMA_POLLER_COUNT, false, 1, 16},
                                {ENV_URMA_POLLER_CQ_DEPTH, false, 4096, UINT32_MAX},
-                               {ENV_URMA_CONNECTS_BUF_DEFAULT_KB, false, 4, 65536},
+                               {ENV_URMA_CONNECTS_BUF_DEFAULT_KB, false, 4, 256},
                                {ENV_URMA_LINK_PRIORITY, false, UBSOCKET_LINK_PRIORITY_NOT_SET, URMA_MAX_PRIORITY},
                                {ENV_UBS_INLINE_DATA_THRESHOLD, false, 256, 4096},
                                {ENV_URMA_WRITE_LARGE_THRESHOLD, false, 0, 1024},
@@ -154,7 +157,12 @@ Result UrmaSetting::LoadEnv()
         UBS_BUF_PAGE_TYPE = strEnvValue;
     }
     if (GS::GetEnvAndValidate(ENV_URMA_CONNECTS_BUF_DEFAULT_KB, int64EnvValue)) {
-        UBS_CONNECTS_BUF_DEFAULT_KB = static_cast<uint32_t>(int64EnvValue);
+        const uint32_t rawKb = static_cast<uint32_t>(int64EnvValue);
+        const uint32_t pow2Kb = Func::FloorPow2(rawKb);
+        if (pow2Kb != rawKb) {
+            UBS_VLOG_WARN("UBS_CONNECTS_BUF_DEFAULT_KB=%u is not a power of two, rounded down to %u", rawKb, pow2Kb);
+        }
+        UBS_CONNECTS_BUF_DEFAULT_KB = pow2Kb;
     }
     if (GS::GetEnvAndValidate(ENV_URMA_LINK_PRIORITY, int64EnvValue)) {
         UBS_LINK_PRIORITY = static_cast<int8_t>(int64EnvValue);
