@@ -74,6 +74,14 @@ public:
 
     static uint64_t CurrentTimeNs() noexcept;
 
+    /**
+     * @brief round down to the nearest power of two
+     *
+     * @param value        [in] value to round
+     * @return the largest power of two not greater than value, 0 if value is 0
+     */
+    static uint32_t FloorPow2(uint32_t value) noexcept;
+
 private:
     static uint64_t GetCpuFreq() noexcept;
 };
@@ -204,6 +212,18 @@ ALWAYS_INLINE uint64_t Func::CurrentTimeNs() noexcept
     clock_gettime(CLOCK_MONOTONIC, &tpDelay);
     return tpDelay.tv_sec * 1000000000ULL + tpDelay.tv_nsec;
 #endif
+}
+
+ALWAYS_INLINE uint32_t Func::FloorPow2(uint32_t value) noexcept
+{
+    if (value == 0) {
+        return 0;
+    }
+    uint32_t result = 1U;
+    while (result <= (value >> 1U)) {
+        result <<= 1U;
+    }
+    return result;
 }
 
 ALWAYS_INLINE uint64_t Func::GetCpuFreq() noexcept
