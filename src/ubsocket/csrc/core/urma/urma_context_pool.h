@@ -285,7 +285,7 @@ ALWAYS_INLINE void UrmaContextPool::InitSortedContexts() noexcept
             UBS_VLOG_TRACE("Added dev(%s) eid_idx(%d) into same chip candidate list", dev_name.c_str(), eid_index);
         }
     }
-    select_point_ = numa_node_id_ % candidateOnSameChip.size();
+    select_point_ = candidateOnSameChip.empty() ? 0 : numa_node_id_ % candidateOnSameChip.size();
     sorted_contexts_.swap(candidateOnSameChip);
     sorted_contexts_.insert(sorted_contexts_.end(),
                            candidateOnDifferentChip.begin(), candidateOnDifferentChip.end());

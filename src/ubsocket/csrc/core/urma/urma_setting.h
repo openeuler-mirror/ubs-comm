@@ -27,11 +27,12 @@ namespace urma {
 constexpr uint32_t URMA_MAX_JFS_DEPTH = 8U * 1024U;  /* JFS (send queue) max depth: 8K */
 constexpr uint32_t URMA_MAX_JFC_DEPTH = 32U * 1024U; /* JFC/JFR (completion/receive side) max depth: 32K */
 
-/* send plan builder selection (UBS_TX_PLAN_MODE env, string form): "threshold" | "merge" | "union" */
+/* send plan builder selection (UBS_TX_PLAN_MODE env, string form): "threshold" | "merge" | "compose" | "auto" */
 enum class TxPlanMode : uint8_t {
-    THRESHOLD = 0, /* threshold splitting (default) */
+    THRESHOLD = 0, /* threshold splitting */
     MERGE,         /* mini-block merge: coalesce iovs at 64KB granularity before planning */
-    UNION,         /* union: aggregate consecutive small iovs into fresh pool blocks, batch large iovs */
+    COMPOSE,       /* compose: one PRE_WRITE_COMPOSE message mixing inline small IO and page-buffer large IO */
+    AUTO,          /* pick per writev from the iov size mix (SelectTxPlanBuilder); default */
 };
 
 class UrmaSetting {
@@ -43,6 +44,12 @@ public:
     /* wire offset granularity in bytes: the interpretation scale of the 16-bit buffer_offset
      * wire field (see urma_socket_types.h WriteImmData) and the ring slot allocation unit */
     static constexpr uint32_t URMA_SND_BUFF_ALLOC_UNIT = 128;
+    /* Max iov entries handled by one data-plane TX preprocessing/planning pass for a writev;
+     * inputs with more iovs are trimmed to this bound (below POSIX IOV_MAX = 1024). */
+    static constexpr int MAX_TX_IOV_CNT = 256;
+    /* TX preprocessing medium/large boundary: iovs above the small threshold and below this are
+     * medium IO, at or above this are large IO. */
+    static constexpr uint32_t URMA_MEDIUM_IO_MAX_SIZE = 24 * 1024;
 
 public:
     static std::string UBS_DEV_NAME;
@@ -67,9 +74,12 @@ public:
     static uint32_t UBS_INLINE_DATA_THRESHOLD; /* inline budget in bytes incl. header: total <= (value - header cost) goes inline (WRITE_IN_BAND), else large path; range 256-4096 */
     static uint32_t UBS_WRITE_LARGE_THRESHOLD; /* large-iov batching threshold: a large batch is flushed once it holds more iovs than this */
     static uint32_t UBS_WRITE_SMALL_THRESHOLD; /* small-iov merge cap: an INLINE batch is flushed once it holds more iovs than this; range 1-32 */
-    static uint32_t UBS_WRITE_SMALL_IO_MIN_SIZE; /* union mode small-IO aggregation lower bound in bytes: iovs smaller than this are not merged; range 0-16384 */
-    static uint32_t UBS_WRITE_SMALL_IO_MAX_SIZE; /* union mode small-IO aggregation upper bound in bytes (capped by one mini block payload; 0 disables aggregation); range 0-65536 */
-    static TxPlanMode UBS_TX_PLAN_MODE;        /* send plan builder selection parsed from UBS_TX_PLAN_MODE ("threshold" | "merge" | "union"): THRESHOLD = threshold splitting (default), MERGE = mini-block merge, UNION = small-IO aggregation into fresh blocks */
+    /* compose: send_buf units (URMA_SND_BUFF_ALLOC_UNIT each) per message; range 1-511; default 8 (1KB) */
+    static uint32_t UBS_COMPOSE_MAX_SEND_BUF_UNITS;
+    /* compose: large-IO payload cap per message in 64KB units; range 4-64; default 16 (=1MB) */
+    static uint32_t UBS_COMPOSE_MAX_LARGE_64K_UNITS;
+    /* send plan builder selection from UBS_TX_PLAN_MODE: threshold | merge | compose | auto; default auto */
+    static TxPlanMode UBS_TX_PLAN_MODE;
     static uint32_t UBS_TX_MERGE_MAX_IOVCNT;   /* merge 模式: writev 的 iov 个数超过此值则跳过 merge 回退 threshold 原始流程; range 1-65536, 默认 128 */
     static uint32_t UBS_RX_MAX_IN_FLIGHT;      /* rx reorder window bound: seq at or beyond consumed + this is rejected (keep > max ctrl msgs per send_buf) */
     /* setting for epoll handle mode */

@@ -25,8 +25,8 @@ namespace urma {
 #define ENV_UBS_INLINE_DATA_THRESHOLD "UBS_INLINE_DATA_THRESHOLD"
 #define ENV_URMA_WRITE_LARGE_THRESHOLD "UBS_WRITE_LARGE_THRESHOLD"
 #define ENV_URMA_WRITE_SMALL_THRESHOLD "UBS_WRITE_SMALL_THRESHOLD"
-#define ENV_URMA_WRITE_SMALL_IO_MIN_SIZE "UBS_WRITE_SMALL_IO_MIN_SIZE"
-#define ENV_URMA_WRITE_SMALL_IO_MAX_SIZE "UBS_WRITE_SMALL_IO_MAX_SIZE"
+#define ENV_UBS_COMPOSE_SEND_BUF_UNITS "UBS_COMPOSE_MAX_SEND_BUF_UNITS"
+#define ENV_UBS_COMPOSE_LARGE_64K_UNITS "UBS_COMPOSE_MAX_LARGE_64K_UNITS"
 #define ENV_UBS_TX_PLAN_MODE "UBS_TX_PLAN_MODE"
 #define ENV_UBS_TX_MERGE_MAX_IOVCNT "UBS_TX_MERGE_MAX_IOVCNT"
 #define ENV_URMA_RX_MAX_IN_FLIGHT "UBS_RX_MAX_IN_FLIGHT"
@@ -37,6 +37,8 @@ uint32_t UrmaSetting::UBS_DEV_EID_INDEX = 0;
 
 /* C++11: out-of-line definition of the constexpr member (required when ODR-used) */
 constexpr uint32_t UrmaSetting::URMA_SND_BUFF_ALLOC_UNIT;
+constexpr int UrmaSetting::MAX_TX_IOV_CNT;
+constexpr uint32_t UrmaSetting::URMA_MEDIUM_IO_MAX_SIZE;
 
 ub_trans_mode UrmaSetting::UBS_TRANS_MODE = ub_trans_mode::RM_CTP;
 int8_t UrmaSetting::UBS_LINK_PRIORITY = UBSOCKET_LINK_PRIORITY_NOT_SET;
@@ -60,9 +62,12 @@ uint32_t UrmaSetting::UBS_CONNECTS_BUF_DEFAULT_KB = 128;
 uint32_t UrmaSetting::UBS_INLINE_DATA_THRESHOLD = 2048; /* inline budget in bytes (incl. header); effective dispatch threshold = value - URMA_INLINE_MESSAGE_CTRL_COST (default 2048-48=2000, the historical behavior) */
 uint32_t UrmaSetting::UBS_WRITE_LARGE_THRESHOLD = 64; /* large-iov batching threshold in ThresholdTxPlanBuilder; 0 = flush each large iov individually */
 uint32_t UrmaSetting::UBS_WRITE_SMALL_THRESHOLD = 16; /* small-iov merge cap in ThresholdTxPlanBuilder: an INLINE batch holds at most this many iovs */
-uint32_t UrmaSetting::UBS_WRITE_SMALL_IO_MIN_SIZE = 4096; /* union mode: iovs smaller than this (bytes) are not aggregated */
-uint32_t UrmaSetting::UBS_WRITE_SMALL_IO_MAX_SIZE = 16384; /* union mode: iovs larger than this (bytes) are not aggregated; capped by one mini block payload */
-TxPlanMode UrmaSetting::UBS_TX_PLAN_MODE = TxPlanMode::THRESHOLD; /* send plan builder selection, parsed from UBS_TX_PLAN_MODE ("threshold" | "merge" | "union") */
+/* compose: send_buf units (128B each) per message, 8 -> 1KB */
+uint32_t UrmaSetting::UBS_COMPOSE_MAX_SEND_BUF_UNITS = 8;
+/* compose: large-IO payload cap per message in 64KB units, 16 -> 1MB */
+uint32_t UrmaSetting::UBS_COMPOSE_MAX_LARGE_64K_UNITS = 16;
+/* send plan builder selection from UBS_TX_PLAN_MODE: threshold | merge | compose | auto */
+TxPlanMode UrmaSetting::UBS_TX_PLAN_MODE = TxPlanMode::AUTO;
 uint32_t UrmaSetting::UBS_TX_MERGE_MAX_IOVCNT = 8; /* merge 模式: writev iov 个数下限, 小于则跳过 merge 回退 threshold 原始流程 */
 uint32_t UrmaSetting::UBS_RX_MAX_IN_FLIGHT = 256;     /* rx reorder window bound; must exceed max ctrl msgs per send_buf (cap/alloc_unit) or the overflow path drops events */
 EpollHandleMode UrmaSetting::UBS_EPOLL_MODE = POLLER;
@@ -94,15 +99,15 @@ void UrmaSetting::AddRules()
                                {ENV_UBS_INLINE_DATA_THRESHOLD, false, 256, 4096},
                                {ENV_URMA_WRITE_LARGE_THRESHOLD, false, 0, 1024},
                                {ENV_URMA_WRITE_SMALL_THRESHOLD, false, 1, 32},
-                               {ENV_URMA_WRITE_SMALL_IO_MIN_SIZE, false, 0, 16384},
-                               {ENV_URMA_WRITE_SMALL_IO_MAX_SIZE, false, 0, 65536},
+                               {ENV_UBS_COMPOSE_SEND_BUF_UNITS, false, 1, 511},
+                               {ENV_UBS_COMPOSE_LARGE_64K_UNITS, false, 4, 64},
                                {ENV_URMA_RX_MAX_IN_FLIGHT, false, 1, 65536},
                                {ENV_UBS_TX_MERGE_MAX_IOVCNT, false, 1, 65536}};
 
     /* str enum rules: name, required, enum */
     StrEnumRule rules_str_enum[] = {{ENV_URMA_BUF_PAGE_TYPE, false, "large|tiny"},
                                     {ENV_URMA_EPOLL_HANDLE_MODE, false, "poller|epoll"},
-                                    {ENV_UBS_TX_PLAN_MODE, false, "threshold|merge|union"}};
+                                    {ENV_UBS_TX_PLAN_MODE, false, "threshold|merge|compose|auto"}};
 
     /* str not empty rules: name, required */
     StrNotEmptyRule rules_str_not_empty[] = {{ENV_URMA_DEV_NAME, true}};
@@ -158,14 +163,17 @@ Result UrmaSetting::LoadEnv()
         UBS_INLINE_DATA_THRESHOLD = static_cast<uint32_t>(int64EnvValue);
     }
     if (GS::GetEnvAndValidate(ENV_UBS_TX_PLAN_MODE, strEnvValue)) {
-        /* StrEnumRule already restricts values to "threshold|merge|union"; the else branch is defensive */
+        /* StrEnumRule already restricts values to "threshold|merge|compose|auto"; the else branch is defensive */
         if (strEnvValue == "merge") {
             UBS_TX_PLAN_MODE = TxPlanMode::MERGE;
-        } else if (strEnvValue == "union") {
-            UBS_TX_PLAN_MODE = TxPlanMode::UNION;
+        } else if (strEnvValue == "compose") {
+            UBS_TX_PLAN_MODE = TxPlanMode::COMPOSE;
+        } else if (strEnvValue == "auto") {
+            UBS_TX_PLAN_MODE = TxPlanMode::AUTO;
         } else {
             UBS_TX_PLAN_MODE = TxPlanMode::THRESHOLD;
         }
+        UBS_VLOG_INFO("UBS_TX_PLAN_MODE=%s(%d)", strEnvValue.c_str(), static_cast<int>(UBS_TX_PLAN_MODE));
     }
     if (GS::GetEnvAndValidate(ENV_URMA_WRITE_LARGE_THRESHOLD, int64EnvValue)) {
         UBS_WRITE_LARGE_THRESHOLD = static_cast<uint32_t>(int64EnvValue);
@@ -173,11 +181,11 @@ Result UrmaSetting::LoadEnv()
     if (GS::GetEnvAndValidate(ENV_URMA_WRITE_SMALL_THRESHOLD, int64EnvValue)) {
         UBS_WRITE_SMALL_THRESHOLD = static_cast<uint32_t>(int64EnvValue);
     }
-    if (GS::GetEnvAndValidate(ENV_URMA_WRITE_SMALL_IO_MIN_SIZE, int64EnvValue)) {
-        UBS_WRITE_SMALL_IO_MIN_SIZE = static_cast<uint32_t>(int64EnvValue);
+    if (GS::GetEnvAndValidate(ENV_UBS_COMPOSE_SEND_BUF_UNITS, int64EnvValue)) {
+        UBS_COMPOSE_MAX_SEND_BUF_UNITS = static_cast<uint32_t>(int64EnvValue);
     }
-    if (GS::GetEnvAndValidate(ENV_URMA_WRITE_SMALL_IO_MAX_SIZE, int64EnvValue)) {
-        UBS_WRITE_SMALL_IO_MAX_SIZE = static_cast<uint32_t>(int64EnvValue);
+    if (GS::GetEnvAndValidate(ENV_UBS_COMPOSE_LARGE_64K_UNITS, int64EnvValue)) {
+        UBS_COMPOSE_MAX_LARGE_64K_UNITS = static_cast<uint32_t>(int64EnvValue);
     }
     if (GS::GetEnvAndValidate(ENV_UBS_TX_MERGE_MAX_IOVCNT, int64EnvValue)) {
         UBS_TX_MERGE_MAX_IOVCNT = static_cast<uint32_t>(int64EnvValue);
@@ -187,6 +195,10 @@ Result UrmaSetting::LoadEnv()
     }
     if (GS::GetEnvAndValidate(ENV_URMA_BUF_DIRECT_INIT_COUNT, int64EnvValue)) {
         UBS_BUF_DIRECT_INIT_BLOCK_COUNT = static_cast<uint16_t>(int64EnvValue);
+    }
+    if (UBS_TX_PLAN_MODE == TxPlanMode::COMPOSE || UBS_TX_PLAN_MODE == TxPlanMode::AUTO) {
+        UBS_VLOG_INFO("UBS_COMPOSE_MAX_SEND_BUF_UNITS=%u, UBS_COMPOSE_MAX_LARGE_64K_UNITS=%u",
+                      UBS_COMPOSE_MAX_SEND_BUF_UNITS, UBS_COMPOSE_MAX_LARGE_64K_UNITS);
     }
     return UBS_OK;
 }

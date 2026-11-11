@@ -19,7 +19,7 @@ namespace ock {
 namespace ubs {
 namespace urma {
 
-constexpr uint32_t URMA_CONTROL_PLANE_MAGIC = 0x55424C49;                /* "UBLI" */
+constexpr uint32_t URMA_CONTROL_PLANE_MAGIC = 0x55424C49; /* "UBLI" */
 /* wire offset granularity: the interpretation scale of the 16-bit wire field
  * buffer_offset below — defined as UrmaSetting::URMA_SND_BUFF_ALLOC_UNIT (urma_setting.h) */
 /* URMA_SEND_BUF_DEFAULT_KB / URMA_RECV_BUF_DEFAULT_KB externalized to UrmaSetting::UBS_CONNECTS_BUF_DEFAULT_KB;
@@ -105,8 +105,9 @@ union WriteImmData {
         uint64_t msn : 24;       /* bits 40-63 Message sequence number (0-16M) */
     } urma;
     struct {
-        uint64_t opcode : 4;         /* bits 0~5 UBSocket ring buffer io op code (0~15) */
-        uint64_t buffer_offset : 16; /* offset in ring buffer, UrmaSetting::URMA_SND_BUFF_ALLOC_UNIT granularity (default 1KB, 0~64M at 1KB) */
+        uint64_t opcode : 4; /* bits 0~5 UBSocket ring buffer io op code (0~15) */
+        uint64_t
+            buffer_offset : 16; /* offset in ring buffer, UrmaSetting::URMA_SND_BUFF_ALLOC_UNIT granularity (default 1KB, 0~64M at 1KB) */
         uint64_t urma_reserved : 44; /* bits 20~63 URMA reserved */
     } ubsocket;
 
@@ -131,6 +132,7 @@ enum IOOpcode : uint8_t {
     SHUTDOWN = 5,          /* FIN-like half-close (SHUT_WR): no more data to send, but socket stays open */
     KEEP_ALIVE = 6,        /* keep alive probe msg */
     KEEP_ALIVE_ACK = 7,    /* ack for keep alive probe msg */
+    PRE_WRITE_COMPOSE = 8,
 };
 
 /*
@@ -173,9 +175,43 @@ struct PageBufferInMessage {
     uint32_t flags;
 };
 
+/* Compose 小IO内联段与描述符段的分界阈值（字节）：<= 该值的 iov 内联进 PRE_WRITE_COMPOSE */
+#define URMA_COMPOSE_TINY_IO_MAX 100U
+
+/* PRE_WRITE_COMPOSE 单条消息的 send_buf/大IO上限由运行时配置提供：
+ * UBS_COMPOSE_MAX_SEND_BUF_UNITS（默认 8 * 128B）与
+ * UBS_COMPOSE_MAX_LARGE_64K_UNITS（默认 16 * 64KB） */
+
+/* Protocol hard caps for one PRE_WRITE_COMPOSE message. They mirror the upper bounds of the
+ * UBS_COMPOSE_* setting ranges and let the receiver reject peer-supplied slice geometry before
+ * allocating local blocks (never trust the wire counters beyond the protocol maximum):
+ *   64 * 64KB = 4MB large-IO payload, 511 * 128B = ~64KB control message + inline data. */
+#define URMA_COMPOSE_MAX_LARGE_BYTES (64ULL * 64ULL * 1024ULL)
+#define URMA_COMPOSE_MAX_CTRL_BYTES (511ULL * 128ULL)
+#define URMA_COMPOSE_MAX_LOGICAL_BYTES (URMA_COMPOSE_MAX_LARGE_BYTES + URMA_COMPOSE_MAX_CTRL_BYTES)
+
+/* next 字段编码：下一段的类型（首段类型存放在 UrmaMessageHead::reserved 低 2 位） */
+enum ComposeSliceType : uint8_t {
+    COMPOSE_SLICE_END = 0,
+    COMPOSE_SLICE_DATA = 1,
+    COMPOSE_SLICE_PTR = 2,
+};
+
+struct ComposePtrSlice {
+    uint64_t addr;
+    uint32_t size : 30;
+    uint32_t next : 2; // 0: last, 1: small, 2: large
+    uint32_t flags;
+};
+
+struct ComposeDataSlice {
+    uint16_t size : 14;
+    uint16_t nextSliceType : 2; // 0: end, 1: data, 2: ptr
+    uint8_t data[0];
+};
+
 /* Blocking predicate bits, guarded by block_mutex_. */
-enum BlockingFlag : uint32_t
-{
+enum BlockingFlag : uint32_t {
     BLOCKING_FLAG_WRITABLE = 1U << 0,    /* producer doorbell: send buffer freed (writev) */
     BLOCKING_FLAG_CLOSED = 1U << 1,      /* local close */
     BLOCKING_FLAG_PEER_CLOSED = 1U << 2, /* peer close (future URMA error event hook) */
@@ -251,8 +287,8 @@ struct UrmaSockBufInfo {
  * Exchange info for connecting
  */
 struct UrmaSockExInfo {
-    UrmaSockBufInfo my_send_buf;   /* my address and size info for send */
-    UrmaSockBufInfo my_recv_buf;   /* my address and size info for receive */
+    UrmaSockBufInfo my_send_buf; /* my address and size info for send */
+    UrmaSockBufInfo my_recv_buf; /* my address and size info for receive */
     urma_jetty_id_t raw_jetty_id{};
     uint32_t token = 0;
 };

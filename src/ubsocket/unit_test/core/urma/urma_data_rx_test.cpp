@@ -22,6 +22,7 @@
 #include <cstring>
 #include <mockcpp/mockcpp.hpp>
 #include <thread>
+#include <vector>
 
 #include "common/ubsocket_global_setting.h"
 #include "common/ubsocket_lock.h"
@@ -1196,4 +1197,175 @@ TEST_F(UrmaDataRxTest, IssueReadRequestAllocatesBlocksBuildsWrsAndPosts)
     urmaSocket->jetty_ = nullptr;
     free(rawJetty);
     UrmaApi::urma_post_jetty_send_wr_ptr = nullptr;
+}
+
+/* ---------------- PRE_WRITE_COMPOSE slice-chain parsing ---------------- */
+
+namespace {
+
+constexpr uint64_t COMPOSE_TEST_OFFSET = 2 * UrmaSetting::URMA_SND_BUFF_ALLOC_UNIT;
+
+void WriteComposeDataSlice(uint8_t *&p, uint32_t size, uint8_t next)
+{
+    ComposeDataSlice slice{};
+    slice.size = static_cast<uint16_t>(size);
+    slice.nextSliceType = next;
+    std::memcpy(p, &slice, sizeof(slice));
+    p += sizeof(slice);
+    std::memset(p, 'd', size);
+    p += size;
+}
+
+void WriteComposePtrSlice(uint8_t *&p, uint32_t size, uint8_t next)
+{
+    ComposePtrSlice slice{};
+    slice.addr = 0x10000000UL + size;
+    slice.size = size;
+    slice.next = next;
+    slice.flags = 7;
+    std::memcpy(p, &slice, sizeof(slice));
+    p += sizeof(slice);
+}
+
+/* Lays out head + body at COMPOSE_TEST_OFFSET; returns the number of message bytes. */
+uint32_t BeginComposeMessage(UrmaMessageHead **headOut, uint8_t **bodyOut, uint32_t dataCount, uint8_t firstType)
+{
+    std::memset(g_recv_buf + COMPOSE_TEST_OFFSET, 0, 256);
+    auto *head = reinterpret_cast<UrmaMessageHead *>(g_recv_buf + COMPOSE_TEST_OFFSET);
+    std::memset(head, 0, sizeof(*head));
+    head->data_count = dataCount;
+    head->reserved = firstType;
+    *headOut = head;
+    *bodyOut = g_recv_buf + COMPOSE_TEST_OFFSET + sizeof(UrmaMessageHead);
+    return static_cast<uint32_t>(sizeof(UrmaMessageHead));
+}
+
+} // namespace
+
+TEST_F(UrmaDataRxTest, ComposeParse_MixedChainMaterializesOffsets)
+{
+    UrmaMessageHead *head = nullptr;
+    uint8_t *p = nullptr;
+    BeginComposeMessage(&head, &p, 3, COMPOSE_SLICE_DATA);
+    WriteComposeDataSlice(p, 40, COMPOSE_SLICE_PTR);
+    WriteComposePtrSlice(p, 5000, COMPOSE_SLICE_DATA);
+    WriteComposeDataSlice(p, 60, COMPOSE_SLICE_END);
+    head->message_size = static_cast<uint16_t>(p - reinterpret_cast<uint8_t *>(head));
+
+    UrmaRxOps rx(TEST_FD);
+    auto *urmaSock = static_cast<UrmaSocket *>(sock_.Get());
+    std::vector<ComposeParsedSlice> parsed;
+    size_t totalLogical = 0;
+    ASSERT_EQ(UBS_OK, rx.ParseComposeSlices(sock_, urmaSock, 5, COMPOSE_TEST_OFFSET, parsed, totalLogical));
+    ASSERT_EQ(3U, parsed.size());
+    EXPECT_EQ(5100U, totalLogical);
+    EXPECT_EQ(COMPOSE_SLICE_DATA, parsed[0].type);
+    EXPECT_EQ(0U, parsed[0].logicalOffset);
+    EXPECT_EQ(COMPOSE_SLICE_PTR, parsed[1].type);
+    EXPECT_EQ(40U, parsed[1].logicalOffset);
+    EXPECT_EQ(COMPOSE_SLICE_DATA, parsed[2].type);
+    EXPECT_EQ(5040U, parsed[2].logicalOffset);
+}
+
+TEST_F(UrmaDataRxTest, ComposeParse_RejectsTooSmallMessageSize)
+{
+    UrmaMessageHead *head = nullptr;
+    uint8_t *p = nullptr;
+    BeginComposeMessage(&head, &p, 1, COMPOSE_SLICE_DATA);
+    head->message_size = static_cast<uint16_t>(sizeof(UrmaMessageHead) - 1);
+
+    UrmaRxOps rx(TEST_FD);
+    auto *urmaSock = static_cast<UrmaSocket *>(sock_.Get());
+    std::vector<ComposeParsedSlice> parsed;
+    size_t totalLogical = 0;
+    EXPECT_EQ(UBS_ERROR, rx.ParseComposeSlices(sock_, urmaSock, 5, COMPOSE_TEST_OFFSET, parsed, totalLogical));
+}
+
+TEST_F(UrmaDataRxTest, ComposeParse_RejectsMessageCrossingRecvBufEnd)
+{
+    const uint64_t offset = BUF_SIZE - 8;
+    auto *head = reinterpret_cast<UrmaMessageHead *>(g_recv_buf + offset);
+    std::memset(head, 0, sizeof(*head));
+    head->data_count = 1;
+    head->reserved = COMPOSE_SLICE_DATA;
+    head->message_size = static_cast<uint16_t>(sizeof(UrmaMessageHead));
+
+    UrmaRxOps rx(TEST_FD);
+    auto *urmaSock = static_cast<UrmaSocket *>(sock_.Get());
+    std::vector<ComposeParsedSlice> parsed;
+    size_t totalLogical = 0;
+    EXPECT_EQ(UBS_ERROR, rx.ParseComposeSlices(sock_, urmaSock, 5, offset, parsed, totalLogical));
+}
+
+TEST_F(UrmaDataRxTest, ComposeParse_RejectsSliceBeyondMessageSize)
+{
+    UrmaMessageHead *head = nullptr;
+    uint8_t *p = nullptr;
+    BeginComposeMessage(&head, &p, 1, COMPOSE_SLICE_DATA);
+    /* only 3 payload bytes are covered by message_size, but the slice header claims 100 */
+    WriteComposeDataSlice(p, 100, COMPOSE_SLICE_END);
+    head->message_size = static_cast<uint16_t>(sizeof(UrmaMessageHead) + sizeof(ComposeDataSlice) + 3);
+
+    UrmaRxOps rx(TEST_FD);
+    auto *urmaSock = static_cast<UrmaSocket *>(sock_.Get());
+    std::vector<ComposeParsedSlice> parsed;
+    size_t totalLogical = 0;
+    EXPECT_EQ(UBS_ERROR, rx.ParseComposeSlices(sock_, urmaSock, 5, COMPOSE_TEST_OFFSET, parsed, totalLogical));
+}
+
+TEST_F(UrmaDataRxTest, ComposeParse_RejectsLogicalPayloadBeyondProtocolCap)
+{
+    UrmaMessageHead *head = nullptr;
+    uint8_t *p = nullptr;
+    BeginComposeMessage(&head, &p, 1, COMPOSE_SLICE_PTR);
+    /* one descriptor above the protocol maximum must be rejected before any allocation */
+    WriteComposePtrSlice(p, static_cast<uint32_t>(URMA_COMPOSE_MAX_LOGICAL_BYTES + 1), COMPOSE_SLICE_END);
+    head->message_size = static_cast<uint16_t>(p - reinterpret_cast<uint8_t *>(head));
+
+    UrmaRxOps rx(TEST_FD);
+    auto *urmaSock = static_cast<UrmaSocket *>(sock_.Get());
+    std::vector<ComposeParsedSlice> parsed;
+    size_t totalLogical = 0;
+    EXPECT_EQ(UBS_ERROR, rx.ParseComposeSlices(sock_, urmaSock, 5, COMPOSE_TEST_OFFSET, parsed, totalLogical));
+}
+
+TEST_F(UrmaDataRxTest, ComposeParse_RejectsUnknownFirstSliceType)
+{
+    UrmaMessageHead *head = nullptr;
+    uint8_t *p = nullptr;
+    BeginComposeMessage(&head, &p, 1, 3U); /* 3 is not a valid ComposeSliceType */
+    head->message_size = static_cast<uint16_t>(sizeof(UrmaMessageHead));
+
+    UrmaRxOps rx(TEST_FD);
+    auto *urmaSock = static_cast<UrmaSocket *>(sock_.Get());
+    std::vector<ComposeParsedSlice> parsed;
+    size_t totalLogical = 0;
+    EXPECT_EQ(UBS_ERROR, rx.ParseComposeSlices(sock_, urmaSock, 5, COMPOSE_TEST_OFFSET, parsed, totalLogical));
+}
+
+TEST_F(UrmaDataRxTest, ComposeParse_RejectsZeroSliceCount)
+{
+    UrmaMessageHead *head = nullptr;
+    uint8_t *p = nullptr;
+    BeginComposeMessage(&head, &p, 0, COMPOSE_SLICE_DATA);
+    head->message_size = static_cast<uint16_t>(sizeof(UrmaMessageHead));
+
+    UrmaRxOps rx(TEST_FD);
+    auto *urmaSock = static_cast<UrmaSocket *>(sock_.Get());
+    std::vector<ComposeParsedSlice> parsed;
+    size_t totalLogical = 0;
+    EXPECT_EQ(UBS_ERROR, rx.ParseComposeSlices(sock_, urmaSock, 5, COMPOSE_TEST_OFFSET, parsed, totalLogical));
+}
+
+TEST_F(UrmaDataRxTest, ComposeMaterialize_RejectsInvalidLogicalSizeBeforeAllocation)
+{
+    UrmaRxOps rx(TEST_FD);
+    UrmaRxOps::DataSlot slot;
+    std::vector<ComposeParsedSlice> parsed;
+    std::vector<UrmaRxOps::ComposeLargeSlice> largeSlices;
+
+    EXPECT_EQ(UBS_ERROR, rx.MaterializeComposePayload(sock_, 5, slot, parsed, 0, largeSlices));
+    EXPECT_EQ(UBS_ERROR,
+              rx.MaterializeComposePayload(sock_, 5, slot, parsed, URMA_COMPOSE_MAX_LOGICAL_BYTES + 1, largeSlices));
+    EXPECT_EQ(nullptr, slot.data_block);
 }

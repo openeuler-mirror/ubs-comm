@@ -113,13 +113,14 @@ TEST_F(UrmaSocketTest, Construct_Destruct_NoCrash)
     EXPECT_EQ(SocketType::SOCK_TYPE_URMA, sock.Type());
 }
 
-TEST_F(UrmaSocketTest, Initialize_EventfdFail_ReturnsErrno)
+TEST_F(UrmaSocketTest, InitBufs_AllocateFail_ReturnsMallocFailed)
 {
-    MOCKER(eventfd).stubs().will(returnValue(-1));
+    /* Initialize no longer allocates the eventfd/ring buffers; the allocation moved to InitBufs.
+     * Cover its failure path instead of the removed eventfd dependency. */
+    MOCKER_CPP(&UrmaIoBufferPool::direct_allocate).stubs().will(returnValue(static_cast<void *>(nullptr)));
     auto sock = MakeRef<UrmaSocket>(TEST_FD);
     ASSERT_NE(nullptr, sock.Get());
-    ock::ubs::Result ret = sock->Initialize();
-    EXPECT_NE(UBS_OK, ret);
+    EXPECT_EQ(UBS_MALLOC_FAILED, sock->InitBufs(16, 16));
     GlobalMockObject::verify();
 }
 

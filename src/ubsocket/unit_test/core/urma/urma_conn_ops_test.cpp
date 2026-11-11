@@ -278,6 +278,10 @@ static UrmaNegotiateReq MakeCompatReq()
     req.send_buf_kb = UrmaSetting::UBS_CONNECTS_BUF_DEFAULT_KB;
     req.recv_buf_kb = UrmaSetting::UBS_CONNECTS_BUF_DEFAULT_KB;
     req.conn_flag = URMA_SOCKET_MASK_DEGRADE;
+    /* a real peer always advertises at least one context; BuildNegotiateReply validates it */
+    req.context_count = 1;
+    req.context_health[0].eid_index = 0;
+    req.context_health[0].is_bad = 0;
     return req;
 }
 

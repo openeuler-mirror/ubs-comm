@@ -49,7 +49,9 @@ static std::atomic<uint16_t> g_fd_cqe_epochs[kFdEpochTableSize];
 
 UrmaSocket::UrmaSocket(int fd) noexcept
     : SocketBase(fd, SocketType::SOCK_TYPE_URMA),
-      cqe_generation_((fd >= 0) ? g_fd_cqe_epochs[static_cast<uint32_t>(fd) & (kFdEpochTableSize - 1)].fetch_add(1, std::memory_order_relaxed) : 0)
+      cqe_generation_((fd >= 0) ? g_fd_cqe_epochs[static_cast<uint32_t>(fd) & (kFdEpochTableSize - 1)].fetch_add(
+                                      1, std::memory_order_relaxed) :
+                                  0)
 {
     empty_recv_sge_.addr = 0;
     empty_recv_sge_.len = 0;
@@ -100,7 +102,8 @@ Result UrmaSocket::InitBufs(uint32_t send_kb, uint32_t recv_kb) noexcept
     if (send_buf_size_ > max_ring_bytes || recv_buf_size_ > max_ring_bytes) {
         UBS_SLOG_ERR("UrmaSocket: buffer size ("
                      << send_buf_size_ << "/" << recv_buf_size_ << ") exceeds wire offset addressing limit "
-                     << max_ring_bytes << " bytes (16bit x alloc_unit=" << UrmaSetting::URMA_SND_BUFF_ALLOC_UNIT << ")");
+                     << max_ring_bytes << " bytes (16bit x alloc_unit=" << UrmaSetting::URMA_SND_BUFF_ALLOC_UNIT
+                     << ")");
         return UBS_ERROR;
     }
 
@@ -650,6 +653,7 @@ void UrmaSocket::HandleRecvCqe(const WriteImmData &imm)
             HandlePostWrite(imm);
             break;
         case WRITE_IN_BAND:
+        case PRE_WRITE_COMPOSE:
             HandleWriteInBand(imm);
             break;
         case WRITE_IN_BAND_ACK:
@@ -702,7 +706,13 @@ void UrmaSocket::HandlePreWrite(const WriteImmData &imm)
 
 void UrmaSocket::HandlePostWrite(const WriteImmData &imm)
 {
-    auto send_offset = imm.ubsocket.buffer_offset * UrmaSetting::URMA_SND_BUFF_ALLOC_UNIT;
+    const auto send_offset = static_cast<uint64_t>(imm.ubsocket.buffer_offset) * UrmaSetting::URMA_SND_BUFF_ALLOC_UNIT;
+    if (UNLIKELY(send_offset + sizeof(UrmaCtrlMessage) > send_buf_size_)) {
+        UBS_VLOG_ERR("socket fd(%d) receive invalid resp imm(opcode: %u, off:%u) off_by_bytes: %llu", raw_socket_,
+                     static_cast<unsigned>(imm.ubsocket.opcode), static_cast<unsigned>(imm.ubsocket.buffer_offset),
+                     static_cast<unsigned long long>(send_offset));
+        return;
+    }
     auto req = reinterpret_cast<UrmaCtrlMessage *>(send_buf_addr_ + send_offset);
     UBS_VLOG_TRACE("urma_socket_message: socket(%d) recv resp write_imm(%u:%u) req_id(%lu) seq(%lu)", raw_socket_,
                    static_cast<unsigned>(imm.ubsocket.opcode), static_cast<unsigned>(imm.ubsocket.buffer_offset),
@@ -732,7 +742,14 @@ void UrmaSocket::HandleWriteInBand(const WriteImmData &imm)
 {
     PROF_START(_URMA_IMM_REACH_PROC);
     auto urma_rx_ops = reinterpret_cast<UrmaRxOps *>(rx_.GetRxOps());
-    auto recv_offset = imm.ubsocket.buffer_offset * UrmaSetting::URMA_SND_BUFF_ALLOC_UNIT;
+    const auto recv_offset = static_cast<uint64_t>(imm.ubsocket.buffer_offset) * UrmaSetting::URMA_SND_BUFF_ALLOC_UNIT;
+    if (UNLIKELY(recv_offset + sizeof(UrmaCtrlMessage) > recv_buf_size_)) {
+        UBS_VLOG_ERR("socket fd(%d) receive invalid imm(opcode: %u, off:%u) off_by_bytes: %llu", raw_socket_,
+                     static_cast<unsigned>(imm.ubsocket.opcode), static_cast<unsigned>(imm.ubsocket.buffer_offset),
+                     static_cast<unsigned long long>(recv_offset));
+        PROF_END(_URMA_IMM_REACH_PROC, false);
+        return;
+    }
     auto req = reinterpret_cast<UrmaCtrlMessage *>(recv_buf_addr_ + recv_offset);
     UBS_VLOG_TRACE("urma_socket_message: socket(%d) recv req write_imm(%u:%u) req_id(%lu) seq(%lu)", raw_socket_,
                    static_cast<unsigned>(imm.ubsocket.opcode), static_cast<unsigned>(imm.ubsocket.buffer_offset),
@@ -762,7 +779,13 @@ void UrmaSocket::DataReadFinished(uint32_t seq_no)
 
 void UrmaSocket::HandleWriteInBandAck(const WriteImmData &imm)
 {
-    auto send_offset = imm.ubsocket.buffer_offset * UrmaSetting::URMA_SND_BUFF_ALLOC_UNIT;
+    const auto send_offset = static_cast<uint64_t>(imm.ubsocket.buffer_offset) * UrmaSetting::URMA_SND_BUFF_ALLOC_UNIT;
+    if (UNLIKELY(send_offset + sizeof(UrmaCtrlMessage) > send_buf_size_)) {
+        UBS_VLOG_ERR("socket fd(%d) receive invalid resp imm(opcode: %u, off:%u) off_by_bytes: %llu", raw_socket_,
+                     static_cast<unsigned>(imm.ubsocket.opcode), static_cast<unsigned>(imm.ubsocket.buffer_offset),
+                     static_cast<unsigned long long>(send_offset));
+        return;
+    }
     auto req = reinterpret_cast<UrmaCtrlMessage *>(send_buf_addr_ + send_offset);
     UBS_VLOG_TRACE("urma_socket_message: socket(%d) recv resp write_imm(%u:%u) req_id(%lu) seq(%lu)", raw_socket_,
                    static_cast<unsigned>(imm.ubsocket.opcode), static_cast<unsigned>(imm.ubsocket.buffer_offset),
