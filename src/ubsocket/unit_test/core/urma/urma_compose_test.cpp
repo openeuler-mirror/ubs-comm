@@ -14,6 +14,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <cstdlib>
 #include <vector>
 
 #include "core/urma/urma_backend.h"
@@ -87,6 +88,14 @@ protected:
 };
 
 /* ---------------- AUTO plan builder selection ---------------- */
+
+TEST_F(UrmaComposePlanTest, DefaultPlanModeIsAuto)
+{
+    /* The compiled default is AUTO; UrmaSetting::Init() only overrides it when the env is set. */
+    if (getenv("UBS_TX_PLAN_MODE") == nullptr) {
+        EXPECT_EQ(TxPlanMode::AUTO, UrmaSetting::UBS_TX_PLAN_MODE);
+    }
+}
 
 TEST_F(UrmaComposePlanTest, Select_TinyDominant_UsesThreshold)
 {

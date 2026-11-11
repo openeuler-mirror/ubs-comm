@@ -29,10 +29,10 @@ constexpr uint32_t URMA_MAX_JFC_DEPTH = 32U * 1024U; /* JFC/JFR (completion/rece
 
 /* send plan builder selection (UBS_TX_PLAN_MODE env, string form): "threshold" | "merge" | "compose" | "auto" */
 enum class TxPlanMode : uint8_t {
-    THRESHOLD = 0, /* threshold splitting (default) */
+    THRESHOLD = 0, /* threshold splitting */
     MERGE,         /* mini-block merge: coalesce iovs at 64KB granularity before planning */
     COMPOSE,       /* compose: one PRE_WRITE_COMPOSE message mixing inline small IO and page-buffer large IO */
-    AUTO,          /* pick per writev from the iov size mix (SelectTxPlanBuilder) */
+    AUTO,          /* pick per writev from the iov size mix (SelectTxPlanBuilder); default */
 };
 
 class UrmaSetting {
@@ -78,7 +78,7 @@ public:
     static uint32_t UBS_COMPOSE_MAX_SEND_BUF_UNITS;
     /* compose: large-IO payload cap per message in 64KB units; range 4-64; default 16 (=1MB) */
     static uint32_t UBS_COMPOSE_MAX_LARGE_64K_UNITS;
-    /* send plan builder selection from UBS_TX_PLAN_MODE: threshold | merge | compose | auto */
+    /* send plan builder selection from UBS_TX_PLAN_MODE: threshold | merge | compose | auto; default auto */
     static TxPlanMode UBS_TX_PLAN_MODE;
     static uint32_t UBS_TX_MERGE_MAX_IOVCNT;   /* merge 模式: writev 的 iov 个数超过此值则跳过 merge 回退 threshold 原始流程; range 1-65536, 默认 128 */
     static uint32_t UBS_RX_MAX_IN_FLIGHT;      /* rx reorder window bound: seq at or beyond consumed + this is rejected (keep > max ctrl msgs per send_buf) */

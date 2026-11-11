@@ -94,7 +94,7 @@ int epoll_wait(int epfd, struct epoll_event *events, int maxevents, int timeout)
 | UBSOCKET_INITIAL_CREDIT | 首次流控请求所申请的信用个数, 单个 WR 消耗 1 个信用 | [1, 1024] | 16| 否 |
 | UBSOCKET_MAX_CREDIT_PER_REQUEST | 流控信用被耗尽后会在前一次的申请个数基础上翻倍申请<br>例如第1次如果申请 16, 被耗尽后会申请 256 信令。但是最多不会超过此值 | [1, 1024] | 256| 否 |
 | UBSOCKET_MIN_RESERVED_CREDIT | 单个连接最小保留的的流控信用。如果连接所持有的流控信用小于此值，这些信用不会因连接无活动而归还给上层 | [1, 1024] | 2 | 否 |
-| UBS_TX_PLAN_MODE | 发送计划（tx plan builder）选择策略：threshold=阈值分批（小包内联、大包走 PRE_WRITE）；merge=按 mini block 合并后走大IO；compose=单条消息混合内联小IO与 PageBuffer 大IO；auto=按 iov 尺寸分布自动选择。固定值模式下不再按分布调整。 | threshold\|merge\|compose\|auto | threshold | 否 |
+| UBS_TX_PLAN_MODE | 发送计划（tx plan builder）选择策略：threshold=阈值分批（小包内联、大包走 PRE_WRITE）；merge=按 mini block 合并后走大IO；compose=单条消息混合内联小IO与 PageBuffer 大IO；auto=按 iov 尺寸分布自动选择。固定值模式下不再按分布调整。 | threshold\|merge\|compose\|auto | auto | 否 |
 | UBS_WRITE_LARGE_THRESHOLD | 在一次writev发送时，不是将所有的大包iov一起发送，而是分批发送。该值控制每批的大包数量。 | [1, 1024] | 64 | 否 |
 | UBS_WRITE_SMALL_THRESHOLD | 在一次writev发送时，最多合并到同一批（INLINE 小包）的小 IO iov 个数；再加入一个就会超过该值，则当前 iov 起新的一批。 | [1, 32] | 16 | 否 |
 | UBS_COMPOSE_MAX_SEND_BUF_UNITS | Compose 单条 PRE_WRITE_COMPOSE 消息占用 send_buf 的上限（1 unit = 128B），超出则拆成多条消息。 | [1, 511] | 8 | 否 |

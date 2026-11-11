@@ -29,7 +29,8 @@ class UrmaTxOps : public DataTxOps {
 public:
     /*
      * The send plan generator is injected via the builder parameter as a non-owning pointer; it
-     * defaults to ThresholdTxPlanBuilder (threshold splitting). Future scenarios can swap in
+     * defaults to ThresholdTxPlanBuilder (threshold splitting). In UBS_TX_PLAN_MODE=auto (default)
+     * WriteVOnce overrides it per writev via SelectTxPlanBuilder. Future scenarios can swap in
      * other TxPlanBuilder implementations at the UrmaBackend assembly point.
      */
     explicit UrmaTxOps(int fd, TxPlanBuilder &builder = ThresholdTxPlanBuilder::Instance())
