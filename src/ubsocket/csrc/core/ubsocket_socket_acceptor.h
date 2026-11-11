@@ -79,11 +79,15 @@ public:
 
 private:
     bool TryPopAsyncReadyFd(int &fd, struct sockaddr *address, socklen_t *address_len);
-    void ProcessUBConnection(int fd, const std::string &peerIp);
+    /* @return true: fd valid and deliverable (enqueue/return); false: fd closed, caller must not enqueue or return */
+    bool ProcessUBConnection(int fd, const std::string &peerIp);
     Result DoAccept(int new_fd, const std::string &peerIp);
 
-    // 懒初始化：半异步时启动 ExecutorService，并初始化 wakeup_event_
-    void InitWakeupEvent();
+    /* Per-listener lazy init of wakeup_event_ (retriable on failure): sets wakeup_ready only after
+     * eventfd creation + epoll ADD + wakeup table registration all succeed.
+     * The half_async ExecutorService starts globally in ubsocket_init.
+     * @return true: wakeup chain ready, go async; false: fall back to sync accept */
+    bool InitWakeupEvent();
 
     // ======================== Accept 其他辅助函数 ========================
     // TODO: 将 connect 和 accept 完全共用但是与 accept 和 connect 无关的函数提取出来
@@ -107,8 +111,10 @@ private:
     int raw_fd_; // 传入 sock 的原生 socket fd
     Ref<AcceptorOps> acceptor_ops_ = nullptr;
     struct AsyncAcceptInfo {
+        ~AsyncAcceptInfo(); /* drain ready_queue (close undelivered fds outside the lock) + destroy lock */
         std::queue<std::tuple<int, struct sockaddr, socklen_t>> ready_queue;
         std::atomic<int32_t> asyncTaskNum{0U};
+        std::atomic<bool> wakeup_ready{false}; /* whether this listener's wakeup chain is ready */
         u_mutex_t *lock = nullptr;
     } ubSocket_async_accept_info;
     // 唤醒机制：异步Accept任务完成后，通过 WakeUpReadyEventFd() 写 eventfd 唤醒 epoll_wait

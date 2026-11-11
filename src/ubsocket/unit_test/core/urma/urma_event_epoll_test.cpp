@@ -2092,17 +2092,16 @@ TEST_F(UrmaEventPollTest, EpollWait_AcceptWakeup_InjectsListenFdEvent)
     reg.data.u64 = TEST_REG_EVENT_DATA;
     UrmaEventPoll poll(TEST_EPOLL_FD);
     ASSERT_EQ(0, poll.EpollCtl(EPOLL_CTL_ADD, TEST_SOCK_FD, &reg));
-    poll.SetWakeupCallback(wakeup.GetReadyEvent(),
-                           [&wakeup](EventPoll *ep, struct epoll_event *ev, int me) {
-                               return wakeup.ProcessReadyEvents(ep, ev, me);
-                           });
+    poll.SetWakeupCallback(wakeup.GetReadyEvent(), [&wakeup](EventPoll *ep, struct epoll_event *ev, int me) {
+        return wakeup.ProcessReadyEvents(ep, ev, me);
+    });
 
     uint64_t notification = 1;
     ASSERT_EQ(static_cast<ssize_t>(sizeof(notification)), write(wakeFd, &notification, sizeof(notification)));
 
     g_epollWaitReturn = 1;
     g_epollWaitAutoFill = false;
-    struct epoll_event events[4] {};
+    struct epoll_event events[4]{};
     events[0].data.ptr = wakeup.GetReadyEvent(); /* 模拟内核回传唤醒 eventfd 的内部条目 */
 
     EXPECT_EQ(1, poll.EpollWait(events, 4, 0));
@@ -2130,19 +2129,165 @@ TEST_F(UrmaEventPollTest, EpollWait_AcceptWakeup_ListenFdNotRegistered_NoEventRe
     wakeup.SetListenFd(TEST_SOCK_FD); /* 故意不注册到 poll 的 socket_data_ */
 
     UrmaEventPoll poll(TEST_EPOLL_FD);
-    poll.SetWakeupCallback(wakeup.GetReadyEvent(),
-                           [&wakeup](EventPoll *ep, struct epoll_event *ev, int me) {
-                               return wakeup.ProcessReadyEvents(ep, ev, me);
-                           });
+    poll.SetWakeupCallback(wakeup.GetReadyEvent(), [&wakeup](EventPoll *ep, struct epoll_event *ev, int me) {
+        return wakeup.ProcessReadyEvents(ep, ev, me);
+    });
 
     uint64_t notification = 1;
     ASSERT_EQ(static_cast<ssize_t>(sizeof(notification)), write(wakeFd, &notification, sizeof(notification)));
 
     g_epollWaitReturn = 1;
     g_epollWaitAutoFill = false;
-    struct epoll_event events[4] {};
+    struct epoll_event events[4]{};
     events[0].data.ptr = wakeup.GetReadyEvent();
 
     EXPECT_EQ(0, poll.EpollWait(events, 4, 0));
     GlobalMockObject::verify();
+}
+
+/* Multi-listener: two wakeups on one EventPoll, each hit by data.ptr without clobbering (issue #3) */
+TEST_F(UrmaEventPollTest, EpollWait_AcceptWakeup_TwoListeners_EachDeliveredAndRemovable)
+{
+    SetUpMocks();
+    const int wakeFdA = eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC);
+    const int wakeFdB = eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC);
+    ASSERT_GE(wakeFdA, 0);
+    ASSERT_GE(wakeFdB, 0);
+
+    UbsocketWakeupEvent wakeupA;
+    wakeupA.readyEventFd_ = wakeFdA;
+    wakeupA.SetListenFd(TEST_SOCK_FD);
+    UbsocketWakeupEvent wakeupB;
+    wakeupB.readyEventFd_ = wakeFdB;
+    wakeupB.SetListenFd(TEST_SOCK_FD_2);
+
+    UrmaEventPoll poll(TEST_EPOLL_FD);
+    struct epoll_event regA {};
+    regA.events = EPOLLIN;
+    regA.data.u64 = TEST_REG_EVENT_DATA;
+    struct epoll_event regB {};
+    regB.events = EPOLLIN;
+    regB.data.u64 = TEST_REG_EVENT_DATA + 1;
+    ASSERT_EQ(0, poll.EpollCtl(EPOLL_CTL_ADD, TEST_SOCK_FD, &regA));
+    ASSERT_EQ(0, poll.EpollCtl(EPOLL_CTL_ADD, TEST_SOCK_FD_2, &regB));
+
+    int callsA = 0;
+    int callsB = 0;
+    poll.SetWakeupCallback(wakeupA.GetReadyEvent(), [&](EventPoll *ep, struct epoll_event *ev, int me) {
+        callsA++;
+        return wakeupA.ProcessReadyEvents(ep, ev, me);
+    });
+    poll.SetWakeupCallback(wakeupB.GetReadyEvent(), [&](EventPoll *ep, struct epoll_event *ev, int me) {
+        callsB++;
+        return wakeupB.ProcessReadyEvents(ep, ev, me);
+    });
+    /* B does not clobber earlier A: exactly 2 entries */
+    EXPECT_EQ(2, poll.WakeupCallbackCount());
+
+    /* Re-Set on the same key replaces, no duplicates */
+    poll.SetWakeupCallback(wakeupA.GetReadyEvent(), [&](EventPoll *ep, struct epoll_event *ev, int me) {
+        callsA++;
+        return wakeupA.ProcessReadyEvents(ep, ev, me);
+    });
+    EXPECT_EQ(2, poll.WakeupCallbackCount());
+
+    const uint64_t notification = 1;
+    ASSERT_EQ(static_cast<ssize_t>(sizeof(notification)), write(wakeFdA, &notification, sizeof(notification)));
+    ASSERT_EQ(static_cast<ssize_t>(sizeof(notification)), write(wakeFdB, &notification, sizeof(notification)));
+
+    g_epollWaitReturn = 2;
+    g_epollWaitAutoFill = false;
+    struct epoll_event events[4]{};
+    events[0].data.ptr = wakeupA.GetReadyEvent(); /* simulate kernel returning A's wakeup eventfd entry */
+    events[1].data.ptr = wakeupB.GetReadyEvent(); /* simulate kernel returning B's wakeup eventfd entry */
+
+    /* Both wakeups translate into their own listen fd registered events */
+    EXPECT_EQ(2, poll.EpollWait(events, 4, 0));
+    EXPECT_EQ(regA.events, events[0].events);
+    EXPECT_EQ(regA.data.u64, events[0].data.u64);
+    EXPECT_EQ(regB.data.u64, events[1].data.u64);
+    EXPECT_EQ(1, callsA);
+    EXPECT_EQ(1, callsB);
+
+    /* After Remove(A): A stops delivering, B unaffected */
+    poll.RemoveWakeupCallback(wakeupA.GetReadyEvent());
+    EXPECT_EQ(1, poll.WakeupCallbackCount());
+    ASSERT_EQ(static_cast<ssize_t>(sizeof(notification)), write(wakeFdB, &notification, sizeof(notification)));
+    g_epollWaitReturn = 1;
+    events[0] = {};
+    events[0].data.ptr = wakeupB.GetReadyEvent();
+    EXPECT_EQ(1, poll.EpollWait(events, 4, 0));
+    EXPECT_EQ(regB.data.u64, events[0].data.u64);
+    EXPECT_EQ(1, callsA); /* A no longer invoked */
+    EXPECT_EQ(2, callsB);
+
+    /* Remove is idempotent; count falls back to 0 */
+    poll.RemoveWakeupCallback(wakeupB.GetReadyEvent());
+    poll.RemoveWakeupCallback(wakeupB.GetReadyEvent());
+    EXPECT_EQ(0, poll.WakeupCallbackCount());
+    poll.RemoveWakeupCallback(nullptr); /* nullptr key is safe */
+
+    EXPECT_EQ(0, poll.EpollCtl(EPOLL_CTL_DEL, TEST_SOCK_FD, nullptr));
+    EXPECT_EQ(0, poll.EpollCtl(EPOLL_CTL_DEL, TEST_SOCK_FD_2, nullptr));
+    (void)close(wakeFdA);
+    (void)close(wakeFdB);
+    GlobalMockObject::verify();
+}
+
+/* CleanUp removes only its own wakeup entry: B still delivers after A cleans up (multi-listener teardown) */
+TEST_F(UrmaEventPollTest, CleanUp_RemovesOnlyOwnWakeupFromPoll)
+{
+    /* No SetUpMocks: CleanUp/Initialize use real epoll_ctl + eventfd on a real epfd */
+    const int epfd = epoll_create1(EPOLL_CLOEXEC);
+    ASSERT_GE(epfd, 0);
+    /* fixture SetUp only inits ArraySet<Socket>; CleanUp needs ArraySet<EventPoll> lookup */
+    ArraySet<EventPoll>::GetInstance().Init();
+    /* ArraySet holds a Ref: must be heap-allocated, otherwise DecreaseRef deletes stack memory */
+    EventPollPtr poll = RefStaticCast<EventPoll>(MakeRef<UrmaEventPoll>(epfd));
+    ASSERT_TRUE(poll != nullptr);
+    ArraySet<EventPoll>::GetInstance().OverrideItem(epfd, poll.Get());
+
+    UbsocketWakeupEvent wakeupA;
+    ASSERT_EQ(0, wakeupA.Initialize(epfd));
+    wakeupA.SetListenFd(TEST_SOCK_FD);
+    UbsocketWakeupEvent wakeupB;
+    ASSERT_EQ(0, wakeupB.Initialize(epfd));
+    wakeupB.SetListenFd(TEST_SOCK_FD_2);
+
+    poll->SetWakeupCallback(wakeupA.GetReadyEvent(), [&](EventPoll *ep, struct epoll_event *ev, int me) {
+        return wakeupA.ProcessReadyEvents(ep, ev, me);
+    });
+    poll->SetWakeupCallback(wakeupB.GetReadyEvent(), [&](EventPoll *ep, struct epoll_event *ev, int me) {
+        return wakeupB.ProcessReadyEvents(ep, ev, me);
+    });
+    ASSERT_EQ(2, poll->WakeupCallbackCount());
+
+    /* A.CleanUp: remove A's entry, DEL and close A's eventfd */
+    wakeupA.CleanUp();
+    EXPECT_EQ(1, poll->WakeupCallbackCount());
+
+    /* B still delivers: write B's eventfd and run real epoll_wait */
+    const uint64_t notification = 1;
+    ASSERT_EQ(0, eventfd_write(wakeupB.readyEventFd_, notification));
+    struct epoll_event events[4]{};
+    const int nfds = ::epoll_wait(epfd, events, 4, 100);
+    ASSERT_GE(nfds, 1);
+    bool hitB = false;
+    for (int i = 0; i < nfds; ++i) {
+        if (events[i].data.ptr == wakeupB.GetReadyEvent()) {
+            hitB = true;
+        }
+    }
+    EXPECT_TRUE(hitB);
+
+    /* Repeated A.CleanUp is idempotent (eventfd already closed) */
+    wakeupA.CleanUp();
+    EXPECT_EQ(1, poll->WakeupCallbackCount());
+
+    /* Table is empty after B cleans up */
+    wakeupB.CleanUp();
+    EXPECT_EQ(0, poll->WakeupCallbackCount());
+
+    ArraySet<EventPoll>::GetInstance().OverrideItem(epfd, nullptr); /* release the ArraySet-held reference */
+    (void)close(epfd);
 }

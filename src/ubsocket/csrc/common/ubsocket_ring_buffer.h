@@ -127,6 +127,7 @@ public:
 
         // mRinBuf will not be null after init, this func is performance-sensitive, there is no need to check null
         item = mRingBuf[mHead_];
+        mRingBuf[mHead_] = T{}; /* release the std::function and its captures immediately */
         if (mHead_ != mCapacity_ - 1) {
             ++mHead_;
         } else {
@@ -162,6 +163,7 @@ public:
         // mRinBuf will not be null after init, this func is performance-sensitive, there is no need to check null
         for (uint32_t i = 0; i < n; ++i) {
             items[i] = mRingBuf[mHead_];
+            mRingBuf[mHead_] = T{};
             if (mHead_ != mCapacity_ - 1) {
                 ++mHead_;
             } else {

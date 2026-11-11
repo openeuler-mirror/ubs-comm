@@ -14,20 +14,21 @@
 #include "common/ubsocket_fd_table.h"
 #include "common/ubsocket_global_setting.h"
 #include "common/ubsocket_signal_handler.h"
+#include "common/ubsocket_thread_pool.h"
 #include "common/ubsocket_version.h"
 #include "core/ubsocket_conn_reactor.h"
 #include "core/ubsocket_event_epoll.h"
 #include "core/ubsocket_tx_cqe_poller.h"
 /* ubsocket backend selection: urma only (see CMakeLists.txt) */
 #ifdef URMA_DLOPEN_BACKEND_ENABLED
-    #include "core/urma/urma_backend.h"
-    #define UBS_BACKEND_INIT()            urma::UrmaBackend::Instance().Init()
-    #define UBS_BACKEND_UNINIT()          urma::UrmaBackend::Instance().UnInit()
-    #define UBS_BACKEND_SET_LOG_LEVEL(l)   urma::UrmaBackend::Instance().SetLogLevel(l)
-    #define UBS_BACKEND_GET_ALLOCATOR()   urma::UrmaBackend::Instance().GetAllocator()
-    #define UBS_LOAD_FLAGS                (LOAD_LIBC | LOAD_URMA)
+#include "core/urma/urma_backend.h"
+#define UBS_BACKEND_INIT()            urma::UrmaBackend::Instance().Init()
+#define UBS_BACKEND_UNINIT()          urma::UrmaBackend::Instance().UnInit()
+#define UBS_BACKEND_SET_LOG_LEVEL(l)  urma::UrmaBackend::Instance().SetLogLevel(l)
+#define UBS_BACKEND_GET_ALLOCATOR()   urma::UrmaBackend::Instance().GetAllocator()
+#define UBS_LOAD_FLAGS                (LOAD_LIBC | LOAD_URMA)
 #else
-    #error "No backend enabled. Enable BUILD_URMA_DLOPEN_BACKEND"
+#error "No backend enabled. Enable BUILD_URMA_DLOPEN_BACKEND"
 #endif
 #include "include/ubsocket.h"
 #include "profiling/statistics/statistics.h"
@@ -166,6 +167,14 @@ UBS_API int ubsocket_init(u_init_options_t *options)
         }
     }
 
+    /* ExecutorService is a process-wide singleton; per-Acceptor Start/Stop cannot protect its internal
+     * started_/workerThreads_ in multi-listener mode, so manage it globally in init/uninit (issue #3) */
+    if (GlobalSetting::GetConnMode() == ConnMode::HALF_ASYNC) {
+        if (!ExecutorService::GetExecutorService()->Start()) {
+            UBS_VLOG_WARN("executor service start failed, half_async accept falls back to sync\n");
+        }
+    }
+
     /* step6: register signal handler */
     std::signal(SIGUSR2, ubsocket_handle_signal);
 
@@ -248,6 +257,9 @@ void ubsocket_uninit()
     // 析构（→ UrmaSocket::UnInitialize）都会访问 urma/mempool 资源，晚于 UrmaBackend::UnInit 停止会触发"释放后仍 poll"。
     // Stop() 幂等，开关关闭时是 no-op。
     ConnDispatcher::Instance().Stop();
+    // Join the half_async pool before socket resources are reclaimed: workers hold Acceptor refs and
+    // undelivered fds; stopping late would touch freed objects, and no single Acceptor owns Stop anymore.
+    ExecutorService::GetExecutorService()->Stop();
     TxCqePoller::Instance().Stop();
     /*
      * Graceful URMA close before teardown: post a CLOSE WR on every still-open urma socket so the

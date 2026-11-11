@@ -254,6 +254,8 @@ int UrmaEventPoll::EpollWait(struct epoll_event *events, int maxevents, int time
     if (UNLIKELY(ret < 0)) {
         return ret;
     }
+    /* Multi-listener wakeup table: one snapshot per batch; events hit their own callback by data.ptr */
+    const auto wakeups = LoadWakeupTable();
     PROF_START(__URMA_DEAL_EPOLL_EVENT);
     for (auto i = 0; i < ret && i < maxevents; ++i) {
         auto event_data = static_cast<EpollEvent *>(events[i].data.ptr);
@@ -263,12 +265,13 @@ int UrmaEventPoll::EpollWait(struct epoll_event *events, int maxevents, int time
         }
 
         /* 异步 accept 唤醒事件: 需放回出参数组, 供上层处理 (处理到事件槽位) */
-        if (ready_event_ != nullptr && event_data == ready_event_ && wakeup_callback_ != nullptr) {
+        const auto wakeup_cb = (wakeups == nullptr) ? nullptr : FindWakeup(*wakeups, event_data);
+        if (wakeup_cb != nullptr) {
             if (out < static_cast<uint32_t>(maxevents)) {
-                auto processed = wakeup_callback_(this, events + out, maxevents - static_cast<int>(out));
+                auto processed = (*wakeup_cb)(this, events + out, maxevents - static_cast<int>(out));
                 out += static_cast<uint32_t>(processed > 0 ? processed : 0);
             }
-            continue;
+            continue; /* eventfd must not fall through to socket dispatch */
         }
 
         /* JFCE 中断事件: 仅内部唤醒, 不外发; 内联 poll+派发, 直接产出可读 socket 事件 */
@@ -324,9 +327,9 @@ int UrmaEventPoll::EpollWait(struct epoll_event *events, int maxevents, int time
         events[out].events = reported;
         events[out].data = event_data->event.data;
         UBS_VLOG_TRACE("urma_epoll_wakeup epfd=%d fd=%d eventfd=%d conn_id=%lu reach_events=0x%x "
-                      "interest_events=0x%x reported_events=0x%x data=%lx",
-                      epoll_fd_, event_data->socket_fd, urma_sock->event_fd_, urma_sock->GetConnId(),
-                      reach, interestEvents, reported, events[out].data.u64);
+                       "interest_events=0x%x reported_events=0x%x data=%lx",
+                       epoll_fd_, event_data->socket_fd, urma_sock->event_fd_, urma_sock->GetConnId(), reach,
+                       interestEvents, reported, events[out].data.u64);
         if (reported != 0) {
             if ((interestEvents & EPOLLONESHOT) != 0) {
                 /* Normal bits were already consumed atomically; preserve closed bits for MOD re-arm. */

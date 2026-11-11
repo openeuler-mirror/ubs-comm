@@ -122,5 +122,65 @@ void OnSocketClosed(int socket_fd)
     CleanSocketEpollMapper(socket_fd, mapper.get());
 }
 
+/* ================ EventPoll wakeup table (multi-listener async accept) ================ */
+
+const std::function<int(EventPoll *, struct epoll_event *, int)> *EventPoll::FindWakeup(const WakeupTable &table,
+                                                                                        const EpollEvent *event_data)
+{
+    for (const auto &entry : table) {
+        if (entry.ready_event == event_data) {
+            return &entry.cb;
+        }
+    }
+    return nullptr;
+}
+
+void EventPoll::SetWakeupCallback(EpollEvent *ready_event,
+                                  std::function<int(EventPoll *, struct epoll_event *, int)> cb)
+{
+    if (ready_event == nullptr) {
+        return;
+    }
+    /* Writers serialize: copy-modify-publish a new snapshot; the poll hot path loads it once per batch, lock-free. */
+    Locker locker(wakeup_mutex_);
+    auto next = std::make_shared<WakeupTable>();
+    const auto current = LoadWakeupTable();
+    if (current != nullptr) {
+        for (const auto &entry : *current) {
+            if (entry.ready_event != ready_event) { /* same key: replace old entry */
+                next->push_back(entry);
+            }
+        }
+    }
+    next->push_back(WakeupEntry{ready_event, std::move(cb)});
+    std::atomic_store_explicit(&wakeup_table_, WakeupTablePtr(std::move(next)), std::memory_order_release);
+}
+
+void EventPoll::RemoveWakeupCallback(EpollEvent *ready_event)
+{
+    Locker locker(wakeup_mutex_);
+    const auto current = LoadWakeupTable();
+    if (current == nullptr) {
+        return;
+    }
+    auto next = std::make_shared<WakeupTable>();
+    for (const auto &entry : *current) {
+        if (entry.ready_event != ready_event) {
+            next->push_back(entry);
+        }
+    }
+    WakeupTablePtr replacement;
+    if (!next->empty()) {
+        replacement = std::move(next); /* empty: fall back to nullptr ("no registration") */
+    }
+    std::atomic_store_explicit(&wakeup_table_, replacement, std::memory_order_release);
+}
+
+size_t EventPoll::WakeupCallbackCount() const
+{
+    const auto current = LoadWakeupTable();
+    return current == nullptr ? 0 : current->size();
+}
+
 } // namespace ubs
 } // namespace ock

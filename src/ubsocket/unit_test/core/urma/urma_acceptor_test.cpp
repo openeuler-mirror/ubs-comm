@@ -11,21 +11,27 @@
 #include <gtest/gtest.h>
 #include <sys/epoll.h>
 #include <sys/eventfd.h>
+#include <sys/socket.h>
+#include <unistd.h>
 #include <cerrno>
+#include <memory>
 #include <mockcpp/mockcpp.hpp>
 
 #include "common/ubsocket_global_setting.h"
 #include "common/ubsocket_lock.h"
 #include "common/ubsocket_version.h"
 #include "core/ubsocket_core_types.h"
+#include "core/ubsocket_event_epoll.h"
 #include "core/ubsocket_socket.h"
 #include "core/ubsocket_socket_acceptor.h"
 #include "core/ubsocket_socket_helper.h"
 #include "core/urma/urma_backend.h"
+#include "core/urma/urma_event_epoll.h"
 #include "core/urma/urma_setting.h"
 #include "core/urma/urma_socket.h"
 #include "core/urma/urma_socket_acceptor_ops.h"
 #include "core/urma/urma_socket_types.h"
+#include "under_api/dl_libc_api.h"
 #include "under_api/urma/dl_urma_api.h"
 
 using namespace ock::ubs;
@@ -349,4 +355,211 @@ TEST_F(UrmaAcceptorOpsTest, CleanStaleSockBreaksMatchingAcceptedSocket)
     EXPECT_EQ(UBS_OK, ops.Negotiate(currentSocket));
 
     EXPECT_EQ(SOCK_STAT_BROKEN, stale->State());
+}
+
+/* ======================== Acceptor wakeup init (multi-port fix, issue #3) ======================== */
+
+class UrmaAcceptorWakeupTest : public ::testing::Test {
+protected:
+    void SetUp() override
+    {
+        errno = 0;
+        GlobalSetting::UBS_TRACE_ENABLED = false;
+        GlobalSetting::UBS_SPLIT_TRACE_ENABLED = false;
+        LockRegistry::RegisterDefaultOps();
+        ArraySet<Socket>::GetInstance().Init();
+        ArraySet<EventPoll>::GetInstance().Init();
+        UrmaSetting::Init();
+        if (g_socket_epoll_lock == nullptr) {
+            g_socket_epoll_lock = LockRegistry::RW_LOCK_OPS.create();
+        }
+        epfd_ = epoll_create1(EPOLL_CLOEXEC);
+        ASSERT_GE(epfd_, 0);
+        /* poll_ is a heap MakeRef (released last) so it outlives the Acceptor teardown chain (CleanUp -> RemoveWakeupCallback) */
+        poll_ = RefStaticCast<EventPoll>(MakeRef<UrmaEventPoll>(epfd_));
+        ArraySet<EventPoll>::GetInstance().OverrideItem(epfd_, poll_.Get());
+        listenFdA_ = eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC); /* fake listen fd: just needs to be valid */
+        listenFdB_ = eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC);
+        ASSERT_GE(listenFdA_, 0);
+        ASSERT_GE(listenFdB_, 0);
+    }
+
+    void TearDown() override
+    {
+        errno = 0;
+        ArraySet<Socket>::GetInstance().ReleaseAll();
+        ArraySet<EventPoll>::GetInstance().ReleaseAll();
+        CleanAllSocketEpollMappers();
+        if (g_socket_epoll_lock != nullptr) {
+            LockRegistry::RW_LOCK_OPS.destroy(g_socket_epoll_lock);
+            g_socket_epoll_lock = nullptr;
+        }
+        (void)close(listenFdA_);
+        (void)close(listenFdB_);
+        (void)close(epfd_);
+    }
+
+    /* Map listen fd to epoll (mimics brpc-side EpollCtl ADD registration) */
+    void RegisterMapper(int listen_fd)
+    {
+        EpollMapperPtr mapper;
+        (void)CreateSocketEpollMapper(listen_fd, mapper);
+        ASSERT_TRUE(mapper != nullptr);
+        mapper->Add(epfd_);
+    }
+
+    int epfd_ = -1;
+    int listenFdA_ = -1;
+    int listenFdB_ = -1;
+    EventPollPtr poll_;
+};
+
+/* Per-listener init: both Acceptors register independently without clobbering (was a process-level static once_flag) */
+TEST_F(UrmaAcceptorWakeupTest, InitWakeupEvent_PerListener_BothAcceptorsRegistered)
+{
+    RegisterMapper(listenFdA_);
+    RegisterMapper(listenFdB_);
+
+    auto sockA = MakeRef<UrmaSocket>(listenFdA_);
+    SocketPtr sockBaseA = RefConvert<UrmaSocket, Socket>(sockA);
+    /* new/delete instead of stack objects: A must be destroyed explicitly first to verify B is unaffected */
+    std::unique_ptr<Acceptor> accA(new Acceptor(sockBaseA, new UrmaAcceptorOps(listenFdA_)));
+
+    EXPECT_TRUE(accA->InitWakeupEvent());
+    EXPECT_EQ(1, poll_->WakeupCallbackCount());
+    EXPECT_TRUE(accA->ubSocket_async_accept_info.wakeup_ready.load());
+
+    /* Construct from listenFdB_ directly, keeping the factory invariants (fd is baked into derived state in ctor) */
+    auto sockB = MakeRef<UrmaSocket>(listenFdB_);
+    SocketPtr sockBaseB = RefConvert<UrmaSocket, Socket>(sockB);
+    std::unique_ptr<Acceptor> accB(new Acceptor(sockBaseB, new UrmaAcceptorOps(listenFdB_)));
+
+    /* Second listener inits successfully: exactly 2 entries (before the fix B never got an eventfd) */
+    EXPECT_TRUE(accB->InitWakeupEvent());
+    EXPECT_EQ(2, poll_->WakeupCallbackCount());
+    EXPECT_TRUE(accB->ubSocket_async_accept_info.wakeup_ready.load());
+    EXPECT_EQ(listenFdB_, accB->wakeup_event_.listen_fd_);
+
+    /* Repeated calls are idempotent, no duplicate entries */
+    EXPECT_TRUE(accA->InitWakeupEvent());
+    EXPECT_TRUE(accB->InitWakeupEvent());
+    EXPECT_EQ(2, poll_->WakeupCallbackCount());
+
+    /* Teardown chain: ~Acceptor -> wakeup_event_.CleanUp -> RemoveWakeupCallback, each entry reclaimed */
+    accA.reset(); /* destroy A first to verify B is unaffected */
+    EXPECT_EQ(1, poll_->WakeupCallbackCount());
+    EXPECT_TRUE(accB->InitWakeupEvent()); /* B's wakeup chain still usable */
+    EXPECT_EQ(1, poll_->WakeupCallbackCount());
+}
+
+/* Init failure is retriable: returns false without setting ready while EventPoll is missing, succeeds on next attempt */
+TEST_F(UrmaAcceptorWakeupTest, InitWakeupEvent_EventPollMissing_FailsThenRetries)
+{
+    RegisterMapper(listenFdA_);
+    /* EventPoll not registered yet: Initialize succeeds but the registration finds no poll */
+    ArraySet<EventPoll>::GetInstance().OverrideItem(epfd_, nullptr);
+    {
+        auto sock = MakeRef<UrmaSocket>(listenFdA_);
+        sock->raw_socket_ = listenFdA_;
+        SocketPtr sockBase = RefConvert<UrmaSocket, Socket>(sock);
+        std::unique_ptr<Acceptor> acc(new Acceptor(sockBase, new UrmaAcceptorOps(listenFdA_)));
+        EXPECT_FALSE(acc->InitWakeupEvent());
+        EXPECT_FALSE(acc->ubSocket_async_accept_info.wakeup_ready.load());
+        EXPECT_EQ(0, poll_->WakeupCallbackCount());
+        /* acc destroyed here: CleanUp releases its internal eventfd */
+    }
+
+    /* Retry succeeds once EventPoll is in place, with exactly one entry */
+    ArraySet<EventPoll>::GetInstance().OverrideItem(epfd_, poll_.Get());
+    {
+        auto sock = MakeRef<UrmaSocket>(listenFdA_);
+        sock->raw_socket_ = listenFdA_;
+        SocketPtr sockBase = RefConvert<UrmaSocket, Socket>(sock);
+        std::unique_ptr<Acceptor> acc(new Acceptor(sockBase, new UrmaAcceptorOps(listenFdA_)));
+        EXPECT_TRUE(acc->InitWakeupEvent());
+        EXPECT_EQ(1, poll_->WakeupCallbackCount());
+    }
+}
+
+/* ProcessUBConnection returns false on protocol failure: a closed fd must not be enqueued or returned */
+TEST_F(UrmaAcceptorWakeupTest, ProcessUBConnection_ProtocolMismatch_ReturnsFalseAndClosesFd)
+{
+    /* UrmaAcceptorOps skips protocol checks in non-TFO mode; override ValidateProtocol to hit the mismatch branch deterministically */
+    class ProtocolMismatchOps : public UrmaAcceptorOps {
+    public:
+        explicit ProtocolMismatchOps(int listenFd) : UrmaAcceptorOps(listenFd) {}
+        int ValidateProtocol(int, uint64_t &, ssize_t &recvSize) override
+        {
+            recvSize = 1; /* positive return: protocol mismatch, caller closes and rejects */
+            return 1;
+        }
+    };
+
+    static int closed_fd = -1;
+    closed_fd = -1;
+    int fds[2] = {-1, -1};
+    ASSERT_EQ(0, socketpair(AF_UNIX, SOCK_STREAM, 0, fds));
+
+    if (LibcApi::close_ptr == nullptr) {
+        (void)LibcApi::Load();
+    }
+    auto orig_close = LibcApi::close_ptr;
+    LibcApi::close_ptr = [](int fd) {
+        closed_fd = fd;
+        return 0;
+    };
+
+    {
+        auto sock = MakeRef<UrmaSocket>(listenFdA_);
+        sock->raw_socket_ = listenFdA_;
+        SocketPtr sockBase = RefConvert<UrmaSocket, Socket>(sock);
+        std::unique_ptr<Acceptor> acc(new Acceptor(sockBase, new ProtocolMismatchOps(listenFdA_)));
+        EXPECT_FALSE(acc->ProcessUBConnection(fds[0], "127.0.0.1"));
+        EXPECT_EQ(fds[0], closed_fd); /* fd closed by ProcessUBConnection */
+    }
+
+    LibcApi::close_ptr = orig_close;
+    (void)orig_close(fds[1]); /* fds[0] already consumed and closed */
+}
+
+/* ValidateProtocol recv failure returns -1: fd must not be treated as deliverable after skipping DoAccept */
+TEST_F(UrmaAcceptorWakeupTest, ProcessUBConnection_ProtocolReadFailure_ReturnsFalseAndClosesFd)
+{
+    class ProtocolReadFailureOps : public UrmaAcceptorOps {
+    public:
+        explicit ProtocolReadFailureOps(int listenFd) : UrmaAcceptorOps(listenFd) {}
+        int ValidateProtocol(int, uint64_t &, ssize_t &recvSize) override
+        {
+            recvSize = -1;
+            return -1;
+        }
+    };
+
+    static int closed_fd = -1;
+    closed_fd = -1;
+    int fds[2] = {-1, -1};
+    ASSERT_EQ(0, socketpair(AF_UNIX, SOCK_STREAM, 0, fds));
+
+    if (LibcApi::close_ptr == nullptr) {
+        (void)LibcApi::Load();
+    }
+    auto orig_close = LibcApi::close_ptr;
+    static int (*real_close)(int) = nullptr;
+    real_close = orig_close;
+    LibcApi::close_ptr = [](int fd) {
+        closed_fd = fd;
+        return real_close(fd);
+    };
+
+    {
+        auto sock = MakeRef<UrmaSocket>(listenFdA_);
+        sock->raw_socket_ = listenFdA_;
+        SocketPtr sockBase = RefConvert<UrmaSocket, Socket>(sock);
+        std::unique_ptr<Acceptor> acc(new Acceptor(sockBase, new ProtocolReadFailureOps(listenFdA_)));
+        EXPECT_FALSE(acc->ProcessUBConnection(fds[0], "127.0.0.1"));
+        EXPECT_EQ(fds[0], closed_fd);
+    }
+
+    LibcApi::close_ptr = orig_close;
+    (void)orig_close(fds[1]);
 }
