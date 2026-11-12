@@ -11,6 +11,7 @@
 #ifndef UBS_COMM_URMA_WRAPPER_H
 #define UBS_COMM_URMA_WRAPPER_H
 
+#include <atomic>
 #include <climits>
 #include "common/ubsocket_common_includes.h"
 #include "common/ubsocket_defines.h"
@@ -185,8 +186,11 @@ struct IdentifyNode {
 };
 
 struct UrmaBadPortRecord {
-    int16_t last_error = 0;
-    uint64_t error_occurred_time = 0;
+    /* Cross-thread without a shared lock: written by the CQE poller thread (RecordPortError),
+     * read/cleared by connect/select threads (IsBadPort). Relaxed is enough: the timestamp is a
+     * self-contained selection hint; last_error is diagnostics-only (recovery log). */
+    std::atomic<int16_t> last_error{0};
+    std::atomic<uint64_t> error_occurred_time{0};
 };
 
 /**

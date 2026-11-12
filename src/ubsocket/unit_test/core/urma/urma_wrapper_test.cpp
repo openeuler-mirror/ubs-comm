@@ -431,6 +431,21 @@ TEST_F(UrmaWrapperTest, Context_TracksIdentityPortHealthAndIds)
     EXPECT_TRUE(context_->IsAffinity());
 }
 
+TEST_F(UrmaWrapperTest, Context_BadPortRecoversAfterTtlAndStaysHealthy)
+{
+    EXPECT_FALSE(context_->IsBadPort());
+    context_->RecordPortError(5);
+    EXPECT_TRUE(context_->IsBadPort());
+    context_->RecordPortError(7); /* 冷却期内续记错误：覆盖 extended 续期路径 */
+    EXPECT_TRUE(context_->IsBadPort());
+
+    auto savedTtl = UrmaSetting::UBS_BAD_UBPORT_TTL;
+    UrmaSetting::UBS_BAD_UBPORT_TTL = 0; /* 任意 elapsed 都 >= 0：强制立即过期 */
+    EXPECT_FALSE(context_->IsBadPort()); /* 恢复：清零一次并打恢复日志 */
+    EXPECT_FALSE(context_->IsBadPort()); /* 时间戳保持 0：不再重复判定与打日志 */
+    UrmaSetting::UBS_BAD_UBPORT_TTL = savedTtl; /* 恢复默认值，避免污染其他用例 */
+}
+
 TEST_F(UrmaWrapperTest, Context_CreateJfceCoversValidationFailureAndSuccess)
 {
     UrmaJfcePtr jfce;

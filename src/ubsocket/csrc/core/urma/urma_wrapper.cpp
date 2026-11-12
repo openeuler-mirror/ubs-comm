@@ -341,18 +341,20 @@ Result UrmaContext::InitLocalIdentifyNodeInfo() noexcept
 
 bool UrmaContext::IsBadPort() noexcept
 {
-    if (bad_record_.error_occurred_time == 0) {
+    uint64_t errorTime = bad_record_.error_occurred_time.load(std::memory_order_relaxed);
+    if (errorTime == 0) {
         return false;
     }
-    uint64_t elapsed = ubsocket_get_timeNs() - bad_record_.error_occurred_time;
+    uint64_t elapsed = ubsocket_get_timeNs() - errorTime;
     uint64_t ttlNs = UrmaSetting::UBS_BAD_UBPORT_TTL * 1000000000UL;
     if (elapsed >= ttlNs) {
         /* TTL expiry means recovery: clearing the timestamp makes this function report healthy again,
          * so the log below is printed only once per cooling cycle. */
         UBS_VLOG_INFO("Port recovered from cooling, dev: %s, eid_index: %u, last_error: %d, cooled_ms: %llu",
-                      device_->DeviceName().c_str(), eid_info_.eid_index, bad_record_.last_error,
+                      device_->DeviceName().c_str(), eid_info_.eid_index,
+                      bad_record_.last_error.load(std::memory_order_relaxed),
                       static_cast<unsigned long long>(elapsed / 1000000UL));
-        bad_record_.error_occurred_time = 0;
+        bad_record_.error_occurred_time.store(0, std::memory_order_relaxed);
         return false;
     }
     return true;
@@ -362,8 +364,8 @@ void UrmaContext::RecordPortError(int16_t errorCode) noexcept
 {
     /* An error during the cooling period refreshes the TTL; use extended to tell the first cooling from a renewal */
     bool extended = IsBadPort();
-    bad_record_.last_error = errorCode;
-    bad_record_.error_occurred_time = ubsocket_get_timeNs();
+    bad_record_.last_error.store(errorCode, std::memory_order_relaxed);
+    bad_record_.error_occurred_time.store(ubsocket_get_timeNs(), std::memory_order_relaxed);
     UBS_VLOG_WARN("Port cooled down, dev %s eid_index %u got error code %d, excluded from selection for %us "
                   "(extended %d), connections on it are broken and new ones fail over to other ports, "
                   "check the link status",
