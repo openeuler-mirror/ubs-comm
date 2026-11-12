@@ -254,8 +254,9 @@ Result UrmaSharedJfcAggPollerWithThread::SetupWakeupJetty() noexcept
     urma_seg_cfg_t seg_cfg{};
     seg_cfg.va = reinterpret_cast<uint64_t>(wakeup_buf_);
     seg_cfg.len = WAKEUP_BUF_SIZE;
-    seg_cfg.token_id = nullptr;
+    seg_cfg.token_id = ctx->TokenId();
     seg_cfg.flag = seg_flag;
+    seg_cfg.flag.bs.token_id_valid = (seg_cfg.token_id != nullptr) ? URMA_TOKEN_ID_VALID : URMA_TOKEN_ID_INVALID;
     seg_cfg.user_ctx = 0;
     seg_cfg.iova = 0;
 

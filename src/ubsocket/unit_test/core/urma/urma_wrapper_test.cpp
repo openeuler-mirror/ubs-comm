@@ -32,6 +32,7 @@ urma_device_t g_rawDevice{};
 urma_device_t *g_deviceList[2]{};
 urma_eid_info_t g_eidList[2]{};
 urma_context_t g_createdContext{};
+urma_token_id_t g_tokenId{};
 bool g_failCreate = false;
 bool g_failRearm = false;
 bool g_failImport = false;
@@ -47,6 +48,8 @@ bool g_failQueryDevice = false;
 bool g_nullEidList = false;
 bool g_nullNamedDevice = false;
 bool g_nullContext = false;
+bool g_nullTokenId = false;
+uint32_t g_freeTokenIdCount = 0;
 bool g_failDelete = false;
 
 urma_device_t **MockGetDeviceList(int *count)
@@ -79,6 +82,17 @@ urma_device_t *MockGetDeviceByName(char *)
 urma_context_t *MockCreateContext(urma_device_t *, uint32_t)
 {
     return g_nullContext ? nullptr : &g_createdContext;
+}
+
+urma_token_id_t *MockAllocTokenId(urma_context_t *)
+{
+    return g_nullTokenId ? nullptr : &g_tokenId;
+}
+
+urma_status_t MockFreeTokenId(urma_token_id_t *)
+{
+    ++g_freeTokenIdCount;
+    return URMA_SUCCESS;
 }
 
 urma_jfce_t *MockCreateJfce(urma_context_t *)
@@ -234,6 +248,8 @@ protected:
         g_nullEidList = false;
         g_nullNamedDevice = false;
         g_nullContext = false;
+        g_nullTokenId = false;
+        g_freeTokenIdCount = 0;
         g_failDelete = false;
         std::strncpy(g_rawDevice.name, "ut_dev0", sizeof(g_rawDevice.name) - 1);
         std::strncpy(g_rawDevice.path, "/sys/ut", sizeof(g_rawDevice.path) - 1);
@@ -277,6 +293,8 @@ protected:
         UrmaApi::urma_free_eid_list_ptr = MockFreeEidList;
         UrmaApi::urma_get_device_by_name_ptr = MockGetDeviceByName;
         UrmaApi::urma_create_context_ptr = MockCreateContext;
+        UrmaApi::urma_alloc_token_id_ptr = MockAllocTokenId;
+        UrmaApi::urma_free_token_id_ptr = MockFreeTokenId;
 
         urma_device_attr_t attr{};
         attr.dev_cap.max_jfs_sge = 4;
@@ -385,16 +403,26 @@ TEST_F(UrmaWrapperTest, Context_CreateContextCoversDriverFailuresAndCache)
     g_nullContext = true;
     EXPECT_EQ(UBS_UB_DEV_ERROR, UrmaContext::CreateContext("ut_dev", 3, out));
     g_nullContext = false;
+    g_nullTokenId = true;
+    EXPECT_EQ(UBS_UB_DEV_ERROR, UrmaContext::CreateContext("ut_dev", 3, out));
+    g_nullTokenId = false;
     g_nullEidList = true;
     EXPECT_EQ(UBS_UB_DEV_ERROR, UrmaContext::CreateContext("ut_dev", 3, out));
     g_nullEidList = false;
     EXPECT_EQ(UBS_OK, UrmaContext::CreateContext("ut_dev", 3, out));
     ASSERT_NE(nullptr, out.Get());
+    EXPECT_EQ(&g_tokenId, out->TokenId());
     EXPECT_EQ(3u, out->EidInfo().eid_index);
     UrmaContextPtr cached;
     EXPECT_EQ(UBS_OK, UrmaContext::CreateContext("ut_dev", 3, cached));
     EXPECT_EQ(out.Get(), cached.Get());
     EXPECT_EQ(UBS_ERROR, UrmaContext::LookupContext("ut_dev0", 99, cached));
+
+    /* token id allocated on context creation is freed when the context is destroyed */
+    out = nullptr;
+    cached = nullptr;
+    UrmaContext::ALL_CONTEXTS.clear();
+    EXPECT_EQ(2u, g_freeTokenIdCount);
 }
 
 TEST_F(UrmaWrapperTest, Context_CreatesConfigurationObjects)

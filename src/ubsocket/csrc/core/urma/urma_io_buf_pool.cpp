@@ -313,6 +313,8 @@ Result UrmaIoBufferPool::register_mem(const UrmaContextPoolPtr &ctx_pool, uintpt
                           iter.first.first.c_str(), iter.first.second);
             continue;
         }
+        seg_cfg.token_id = ctx->TokenId();
+        seg_cfg.flag.bs.token_id_valid = (seg_cfg.token_id != nullptr) ? URMA_TOKEN_ID_VALID : URMA_TOKEN_ID_INVALID;
         errno = 0;
         auto local_seg = UrmaApi::urma_register_seg(ctx->Handle(), &seg_cfg);
         if (local_seg == nullptr) {
