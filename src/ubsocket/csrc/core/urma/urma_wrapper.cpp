@@ -501,7 +501,6 @@ Result UrmaContext::CreateJfc(urma_jfc_cfg_t &cfg, UrmaJfcPollingType pollingTyp
         out = jfc;
     }
 
-    UBS_VLOG_DEBUG("jfc created");
     return UBS_OK;
 }
 
@@ -545,8 +544,6 @@ Result UrmaContext::CreateJfc(urma_jfc_cfg_t &cfg, UrmaJfcePtr &jfce, UrmaJfcPtr
     }
 
     out = jfc;
-
-    UBS_VLOG_TRACE("jfc created");
     return UBS_OK;
 }
 

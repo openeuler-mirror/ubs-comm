@@ -372,7 +372,7 @@ void UrmaSharedJfcAggPollerWithThread::DestroyWakeupJetty() noexcept
 void UrmaSharedJfcAggPollerWithThread::RunInThread() noexcept
 {
     started_.store(true);
-    UBS_VLOG_TRACE("thread for urma agg poller(%d) is started", index_);
+    UBS_VLOG_DEBUG("thread for urma agg poller(%d) is started", index_);
     std::string thread_name = "ubs_apoller_" + std::to_string(index_);
     pthread_setname_np(pthread_self(), thread_name.c_str());
 
@@ -382,7 +382,7 @@ void UrmaSharedJfcAggPollerWithThread::RunInThread() noexcept
         EventPoll();
     }
 
-    UBS_VLOG_INFO("thread for urma agg poller(%d) exiting", index_);
+    UBS_VLOG_DEBUG("thread for urma agg poller(%d) exiting", index_);
 }
 
 void UrmaSharedJfcAggPollerWithThread::BusyPoll() noexcept

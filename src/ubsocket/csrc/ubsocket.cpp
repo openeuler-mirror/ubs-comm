@@ -200,9 +200,6 @@ UBS_API int ubsocket_init(u_init_options_t *options)
     /* last step: set initialized */
     GlobalSetting::UBS_INITED = true;
 
-    UBS_VLOG_DEBUG("UBS_CONNECTS_MODE:%s, connects poll thread num:%u\n",
-                   GlobalSetting::ConnModeToStr(GlobalSetting::UBS_CONNECTS_MODE),
-                   GlobalSetting::UBS_CONNECTS_POLL_THREAD_NUM);
     /* do trace log initial */
     if (GlobalSetting::UBS_TRACE_ENABLED) {
         UbsTransMode transMode = UBS_TRANS_MODE_UB;
