@@ -597,6 +597,11 @@ ssize_t UrmaRxOps::ReadVOnce(const SocketPtr &sock, const struct iovec *iov, int
     if (ubsocket_prof_enabled != 0) {
         auto used = ubsocket_get_timeNs() - slot->start_read_time;
         PROF_RECORD(_URMA_DEAL_SLOT_DATA, used, true);
+        if (WriteImmData{slot->write_imm}.ubsocket.opcode == PRE_WRITE) {
+            PROF_RECORD(_URMA_DEAL_SLOT_DATA_LARGE, used, true);
+        } else {
+            PROF_RECORD(_URMA_DEAL_SLOT_DATA_INLINE, used, true);
+        }
     }
 
     WriteImmData imm_data{slot->write_imm};
@@ -744,8 +749,13 @@ Result UrmaRxOps::IssueReadRequest(const SocketPtr &sock, uint64_t seq_no, uint6
 
     UBS_VLOG_TRACE("read data to block for socket(%d) seq(%lu) imm(%hhu, %lu) total size=%u", sock->Fd(), seq_no,
                    imm_data.ubsocket.opcode, imm_data.ubsocket.buffer_offset, total_bytes);
+    PROF_START(__URMA_IMPORT_REMOTE_SEG);
     ImportRemoteSegments(sock, data_count, offset);
+    PROF_END(__URMA_IMPORT_REMOTE_SEG, true);
+
+    PROF_START(__URMA_ALLOC_READ_BLOCKS);
     auto *head_block = AllocBlocksForReq(total_bytes);
+    PROF_END(__URMA_ALLOC_READ_BLOCKS, head_block != nullptr);
     if (UNLIKELY(head_block == nullptr)) {
         UBS_VLOG_ERR("socket(fd) allocate for seq(%lu) bytes(%u) allocate failed.", sock->Fd(), seq_no, total_bytes);
         return UBS_ERROR;
