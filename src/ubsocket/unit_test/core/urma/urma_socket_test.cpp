@@ -239,7 +239,8 @@ TEST_F(UrmaSocketTest, SendAcknowledgementsReleaseAllocatedBuffer)
     ASSERT_TRUE(sock.send_buf_->Allocate(TEST_CHUNK, offset));
     message = reinterpret_cast<UrmaCtrlMessage *>(sock.send_buf_addr_ + offset);
     message->head.message_size = TEST_CHUNK;
-    sock.HandleRecvCqe(WriteImmData{WRITE_IN_BAND_ACK, static_cast<uint32_t>(offset / UrmaSetting::URMA_SND_BUFF_ALLOC_UNIT)});
+    sock.HandleRecvCqe(
+        WriteImmData{WRITE_IN_BAND_ACK, static_cast<uint32_t>(offset / UrmaSetting::URMA_SND_BUFF_ALLOC_UNIT)});
     EXPECT_EQ(TEST_CAPACITY, sock.send_buf_->Available());
 }
 
@@ -382,7 +383,7 @@ TEST_F(UrmaSocketTest, ResourceHelpersHandleMissingContextAndClearReferences)
 
 TEST_F(UrmaSocketTest, CreateUrmaResourcesPropagatesSelectionAndHelperResult)
 {
-    urma_jfc_t rawJfc{};
+    urma_jfc_t raw_jfc{};
     urma_jfce_t rawJfce{};
     UrmaSocket sock(TEST_FD);
     auto device = MakeRef<UrmaDevice>("ut_dev", "", urma_device_attr_t{});
@@ -395,7 +396,7 @@ TEST_F(UrmaSocketTest, CreateUrmaResourcesPropagatesSelectionAndHelperResult)
     EXPECT_EQ(UBS_ERROR, sock.CreateUrmaResources());
     GlobalMockObject::verify();
 
-    sock.jfc_ = MakeRef<UrmaJfc>(EVENT_POLLING, &rawJfc, &rawJfce, sock.context_);
+    sock.jfc_ = MakeRef<UrmaJfc>(EVENT_POLLING, &raw_jfc, &rawJfce, sock.context_);
     MOCKER_CPP(&UrmaAggPollerSet::SelectJfc).expects(once()).will(returnValue(static_cast<int32_t>(UBS_OK)));
     MOCKER_CPP(&UrmaContext::CreateJfsJfrJetty).expects(once()).will(returnValue(static_cast<int32_t>(UBS_ERROR)));
     EXPECT_EQ(UBS_ERROR, sock.CreateUrmaResources());
@@ -1634,7 +1635,8 @@ TEST_F(UrmaSocketTest, Shutdown_Wr_SendCqe_ReleasesCtrlBuf)
 
     WriteImmData imm{g_lastNotifyData};
     const auto buf_offset_units = static_cast<uint64_t>(imm.ubsocket.buffer_offset);
-    EXPECT_EQ(static_cast<uint64_t>(UrmaCtrlOnlyBufSize(UrmaSetting::URMA_SND_BUFF_ALLOC_UNIT)), env.sock->send_buf_->Used()); /* ctrl 占用 */
+    EXPECT_EQ(static_cast<uint64_t>(UrmaCtrlOnlyBufSize(UrmaSetting::URMA_SND_BUFF_ALLOC_UNIT)),
+              env.sock->send_buf_->Used()); /* ctrl 占用 */
 
     /* WR 上屏: 发送 CQE 到达 → 释放 ctrl 占用 */
     auto cr = MakeShutdownSendCqe(buf_offset_units, TEST_FD, env.sock->CqeGeneration());

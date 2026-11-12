@@ -72,7 +72,6 @@ static void *MockDirectAllocate(size_t)
 }
 static void MockDirectRelease(void *) {}
 
-
 static ock::ubs::Result MockRecvRspRejected(int, void *body, uint32_t, uint32_t)
 {
     auto *rsp = static_cast<UrmaNegotiateRsp *>(body);
@@ -172,14 +171,14 @@ TEST_F(UrmaConnectorOpsTest, Negotiate_SendPrefixedFails_ReturnsError)
 
     auto sock = MakeRef<UrmaSocket>(TEST_FD);
     sock->Initialize();
-    auto sockPtr = RefConvert<UrmaSocket, Socket>(sock);
+    auto sock_ptr = RefConvert<UrmaSocket, Socket>(sock);
 
     MOCKER_CPP(&SocketConnHelper::SendLengthPrefixed)
         .stubs()
         .will(returnValue(static_cast<ock::ubs::Result>(UBS_ERROR)));
     auto tmp_context_pool = MakeRef<UrmaContextPool>();
     MOCKER_CPP(&UrmaBackend::GetContextPoll).stubs().will(returnValue(tmp_context_pool));
-    ock::ubs::Result ret = ops.Negotiate(TEST_NEW_FD, sockPtr);
+    ock::ubs::Result ret = ops.Negotiate(TEST_NEW_FD, sock_ptr);
     EXPECT_NE(UBS_OK, ret);
 
     sock->UnInitialize();
@@ -192,14 +191,14 @@ TEST_F(UrmaConnectorOpsTest, Negotiate_RecvRspFails_ReturnsError)
 
     auto sock = MakeRef<UrmaSocket>(TEST_FD);
     sock->Initialize();
-    auto sockPtr = RefConvert<UrmaSocket, Socket>(sock);
+    auto sock_ptr = RefConvert<UrmaSocket, Socket>(sock);
 
     MOCKER_CPP(&SocketConnHelper::SendLengthPrefixed).stubs().will(invoke(MockSendPrefixedOk));
 
     MOCKER_CPP(&SocketConnHelper::RecvLengthPrefixed).stubs().will(invoke(MockRecvRspFail));
     auto tmp_context_pool = MakeRef<UrmaContextPool>();
     MOCKER_CPP(&UrmaBackend::GetContextPoll).stubs().will(returnValue(tmp_context_pool));
-    ock::ubs::Result ret = ops.Negotiate(TEST_NEW_FD, sockPtr);
+    ock::ubs::Result ret = ops.Negotiate(TEST_NEW_FD, sock_ptr);
     EXPECT_NE(UBS_OK, ret);
 
     sock->UnInitialize();
@@ -210,41 +209,41 @@ TEST_F(UrmaConnectorOpsTest, Negotiate_PeerRejects_ReturnsTcpExchange)
 {
     UrmaConnectorOps ops(TEST_FD);
     auto sock = MakeRef<UrmaSocket>(TEST_FD);
-    auto sockPtr = RefConvert<UrmaSocket, Socket>(sock);
+    auto sock_ptr = RefConvert<UrmaSocket, Socket>(sock);
     auto contextPool = MakeRef<UrmaContextPool>();
     MOCKER_CPP(&SocketConnHelper::SendLengthPrefixed).stubs().will(invoke(MockSendPrefixedOk));
     MOCKER_CPP(&SocketConnHelper::RecvLengthPrefixed).stubs().will(invoke(MockRecvRspRejected));
     MOCKER_CPP(&UrmaBackend::GetContextPoll).stubs().will(returnValue(contextPool));
 
     /* a non-zero ret_code now means the server rejected the URMA handshake (e.g. buf-size mismatch) */
-    EXPECT_EQ(UBS_UB_ACCEPT, ops.Negotiate(TEST_NEW_FD, sockPtr));
+    EXPECT_EQ(UBS_UB_ACCEPT, ops.Negotiate(TEST_NEW_FD, sock_ptr));
 }
 
 TEST_F(UrmaConnectorOpsTest, Negotiate_IncompatibleVersion_ReturnsDegradableTcpExchange)
 {
     UrmaConnectorOps ops(TEST_FD);
     auto sock = MakeRef<UrmaSocket>(TEST_FD);
-    auto sockPtr = RefConvert<UrmaSocket, Socket>(sock);
+    auto sock_ptr = RefConvert<UrmaSocket, Socket>(sock);
     auto contextPool = MakeRef<UrmaContextPool>();
     MOCKER_CPP(&SocketConnHelper::SendLengthPrefixed).stubs().will(invoke(MockSendPrefixedOk));
     MOCKER_CPP(&SocketConnHelper::RecvLengthPrefixed).stubs().will(invoke(MockRecvRspVersionMismatch));
     MOCKER_CPP(&UrmaBackend::GetContextPoll).stubs().will(returnValue(contextPool));
 
-    EXPECT_EQ(UBS_TCP_EXCHANGE | UBS_DEGRADABLE_MASK, ops.Negotiate(TEST_NEW_FD, sockPtr));
+    EXPECT_EQ(UBS_TCP_EXCHANGE | UBS_DEGRADABLE_MASK, ops.Negotiate(TEST_NEW_FD, sock_ptr));
 }
 
 TEST_F(UrmaConnectorOpsTest, Negotiate_InvalidContextReturnsTcpExchangeWithNegotiatedFlags)
 {
     UrmaConnectorOps ops(TEST_FD);
     auto sock = MakeRef<UrmaSocket>(TEST_FD);
-    auto sockPtr = RefConvert<UrmaSocket, Socket>(sock);
+    auto sock_ptr = RefConvert<UrmaSocket, Socket>(sock);
     auto contextPool = MakeRef<UrmaContextPool>();
     MOCKER_CPP(&SocketConnHelper::SendLengthPrefixed).stubs().will(invoke(MockSendPrefixedOk));
     MOCKER_CPP(&SocketConnHelper::RecvLengthPrefixed).stubs().will(invoke(MockRecvRspInvalidContext));
     MOCKER_CPP(&UrmaBackend::GetContextPoll).stubs().will(returnValue(contextPool));
 
     ock::ubs::Result expected = UBS_TCP_EXCHANGE | UBS_DEGRADABLE_MASK | UBS_RETRYABLE_MASK;
-    EXPECT_EQ(expected, ops.Negotiate(TEST_NEW_FD, sockPtr));
+    EXPECT_EQ(expected, ops.Negotiate(TEST_NEW_FD, sock_ptr));
 }
 
 TEST_F(UrmaConnectorOpsTest, Negotiate_Success)
@@ -253,7 +252,7 @@ TEST_F(UrmaConnectorOpsTest, Negotiate_Success)
 
     auto sock = MakeRef<UrmaSocket>(TEST_FD);
     sock->Initialize();
-    auto sockPtr = RefConvert<UrmaSocket, Socket>(sock);
+    auto sock_ptr = RefConvert<UrmaSocket, Socket>(sock);
 
     MOCKER_CPP(&SocketConnHelper::SendLengthPrefixed).stubs().will(invoke(MockSendPrefixedOk));
 
@@ -264,7 +263,7 @@ TEST_F(UrmaConnectorOpsTest, Negotiate_Success)
     urma_eid_info_t eid_info;
     auto tmp_context = MakeRef<UrmaContext>(nullptr, target_dev, eid_info);
     tmp_context_pool->sorted_contexts_.emplace_back(tmp_context);
-    ock::ubs::Result ret = ops.Negotiate(TEST_NEW_FD, sockPtr);
+    ock::ubs::Result ret = ops.Negotiate(TEST_NEW_FD, sock_ptr);
     EXPECT_EQ(UBS_OK, ret);
     EXPECT_EQ(TEST_CONN_ID, sock->GetConnId());
     EXPECT_EQ(RM_CTP, sock->trans_mode);
@@ -285,14 +284,14 @@ TEST_F(UrmaConnectorOpsTest, CreateSocketResourcesPropagatesCommOpsAndExchangeFa
 {
     UrmaConnectorOps ops(TEST_FD);
     auto sock = MakeRef<UrmaSocket>(TEST_FD);
-    SocketPtr sockPtr = RefConvert<UrmaSocket, Socket>(sock);
+    SocketPtr sock_ptr = RefConvert<UrmaSocket, Socket>(sock);
 
     MOCKER_CPP(&UrmaSocket::GenerateSocketCommOps)
         .expects(once())
         .will(returnValue(static_cast<ock::ubs::Result>(UBS_ERROR)));
     MOCKER_CPP(&UrmaIoBufferPool::direct_allocate).stubs().will(invoke(MockDirectAllocate));
     MOCKER_CPP(&UrmaIoBufferPool::direct_release).stubs().will(invoke(MockDirectRelease));
-    EXPECT_EQ(UBS_ERROR, ops.CreateSocketResources(sockPtr));
+    EXPECT_EQ(UBS_ERROR, ops.CreateSocketResources(sock_ptr));
     GlobalMockObject::verify();
 
     MOCKER_CPP(&UrmaSocket::GenerateSocketCommOps)
@@ -303,7 +302,7 @@ TEST_F(UrmaConnectorOpsTest, CreateSocketResourcesPropagatesCommOpsAndExchangeFa
         .will(returnValue(static_cast<ock::ubs::Result>(UBS_TCP_EXCHANGE)));
     MOCKER_CPP(&UrmaIoBufferPool::direct_allocate).stubs().will(invoke(MockDirectAllocate));
     MOCKER_CPP(&UrmaIoBufferPool::direct_release).stubs().will(invoke(MockDirectRelease));
-    EXPECT_EQ(UBS_TCP_EXCHANGE, ops.CreateSocketResources(sockPtr));
+    EXPECT_EQ(UBS_TCP_EXCHANGE, ops.CreateSocketResources(sock_ptr));
     GlobalMockObject::verify();
 
     MOCKER_CPP(&UrmaSocket::GenerateSocketCommOps)
@@ -312,7 +311,7 @@ TEST_F(UrmaConnectorOpsTest, CreateSocketResourcesPropagatesCommOpsAndExchangeFa
     MOCKER_CPP(&UrmaSocket::ExchangeSocketResources)
         .expects(once())
         .will(returnValue(static_cast<ock::ubs::Result>(UBS_OK)));
-    EXPECT_EQ(UBS_OK, ops.CreateSocketResources(sockPtr));
+    EXPECT_EQ(UBS_OK, ops.CreateSocketResources(sock_ptr));
 }
 
 TEST_F(UrmaConnectorOpsTest, DestroySocketResources_NoCrashWhenNotCreated)

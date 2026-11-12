@@ -16,10 +16,10 @@
 
 #include "core/ubsocket_socket_helper.h"
 #include "iobuf/ubsocket_iobuf.h"
-#include "urma_socket.h"
-#include "urma_setting.h"
-#include "urma_socket_types.h"
 #include "urma_data_tx_preprocess.h"
+#include "urma_setting.h"
+#include "urma_socket.h"
+#include "urma_socket_types.h"
 
 namespace ock {
 namespace ubs {
@@ -48,14 +48,14 @@ struct ComposeEncodeCtx {
     char *p;
     UrmaMessageHead *head;
     UrmaIoBufferPool *allocator;
-    UrmaContextPtr socketCtx;
-    std::vector<BlockRef> *blockRefs;
-    uint32_t largeIdx = 0;
+    UrmaContextPtr socket_ctx;
+    std::vector<BlockRef> *block_refs;
+    uint32_t large_idx = 0;
     bool first = true;
     ComposePrevSlice prev{false, false, 0, 0, 0, 0};
 };
 
-void PatchPrevComposeSlice(ComposeEncodeCtx &c, uint8_t nextType) noexcept
+void PatchPrevComposeSlice(ComposeEncodeCtx &c, uint8_t next_type) noexcept
 {
     if (!c.prev.valid) {
         return;
@@ -64,13 +64,13 @@ void PatchPrevComposeSlice(ComposeEncodeCtx &c, uint8_t nextType) noexcept
     if (c.prev.small) {
         ComposeDataSlice slice{};
         slice.size = static_cast<uint16_t>(c.prev.size);
-        slice.nextSliceType = nextType;
+        slice.next_slice_type = next_type;
         memcpy(at, &slice, sizeof(ComposeDataSlice));
     } else {
         ComposePtrSlice slice{};
         slice.addr = c.prev.addr;
         slice.size = c.prev.size;
-        slice.next = nextType;
+        slice.next = next_type;
         slice.flags = c.prev.flags;
         memcpy(at, &slice, sizeof(slice));
     }
@@ -88,7 +88,7 @@ void EncodeComposeDataSlice(ComposeEncodeCtx &c, const struct iovec &v) noexcept
     }
     ComposeDataSlice slice{};
     slice.size = static_cast<uint16_t>(len);
-    slice.nextSliceType = COMPOSE_SLICE_END;
+    slice.next_slice_type = COMPOSE_SLICE_END;
     memcpy(c.p, &slice, sizeof(ComposeDataSlice));
     memcpy(c.p + sizeof(ComposeDataSlice), v.iov_base, len);
     c.p += sizeof(ComposeDataSlice) + len;
@@ -100,9 +100,9 @@ bool EncodeComposePtrSlice(ComposeEncodeCtx &c, const struct iovec &v) noexcept
     const size_t len = v.iov_len;
     const uint32_t offset = static_cast<uint32_t>(c.p - c.dst);
     const uintptr_t addr = reinterpret_cast<uintptr_t>(v.iov_base);
-    const uintptr_t blockHead = c.allocator->get_mini_block_head(addr);
-    auto *localSeg = c.allocator->get_local_target_seg(c.socketCtx, addr);
-    if (UNLIKELY(blockHead == 0 || localSeg == nullptr)) {
+    const uintptr_t block_head = c.allocator->get_mini_block_head(addr);
+    auto *local_seg = c.allocator->get_local_target_seg(c.socket_ctx, addr);
+    if (UNLIKELY(block_head == 0 || local_seg == nullptr)) {
         return false;
     }
     PatchPrevComposeSlice(c, COMPOSE_SLICE_PTR);
@@ -110,7 +110,7 @@ bool EncodeComposePtrSlice(ComposeEncodeCtx &c, const struct iovec &v) noexcept
         c.head->reserved = COMPOSE_SLICE_PTR;
         c.first = false;
     }
-    const uint32_t token = localSeg->seg.token_id;
+    const uint32_t token = local_seg->seg.token_id;
     ComposePtrSlice slice{};
     slice.addr = addr;
     slice.size = static_cast<uint32_t>(len);
@@ -118,11 +118,11 @@ bool EncodeComposePtrSlice(ComposeEncodeCtx &c, const struct iovec &v) noexcept
     slice.flags = token;
     memcpy(c.p, &slice, sizeof(slice));
     c.p += sizeof(slice);
-    BlockRef &ref = (*c.blockRefs)[c.largeIdx];
-    ref.block = reinterpret_cast<Block *>(blockHead);
-    ref.offset = static_cast<uint32_t>(addr - (blockHead + sizeof(Block)));
+    BlockRef &ref = (*c.block_refs)[c.large_idx];
+    ref.block = reinterpret_cast<Block *>(block_head);
+    ref.offset = static_cast<uint32_t>(addr - (block_head + sizeof(Block)));
     ref.length = static_cast<uint32_t>(len);
-    ++c.largeIdx;
+    ++c.large_idx;
     c.prev = ComposePrevSlice{true, false, offset, static_cast<uint32_t>(len), addr, token};
     return true;
 }
@@ -139,29 +139,29 @@ bool EncodeComposeSlices(ComposeEncodeCtx &c, const struct iovec *iov, int iovcn
     return true;
 }
 
-void SetupComposeHead(UrmaMessageHead *head, uint64_t requestId, uint64_t seqNo, size_t allocSize,
-                      int sliceCount) noexcept
+void SetupComposeHead(UrmaMessageHead *head, uint64_t request_id, uint64_t seq_no, size_t alloc_size,
+                      int slice_count) noexcept
 {
-    head->request_id = requestId;
-    head->sequence_no = seqNo;
+    head->request_id = request_id;
+    head->sequence_no = seq_no;
     head->flags = 0;
     head->data_offset = 0;
-    head->message_size = static_cast<uint16_t>(allocSize);
-    head->data_count = static_cast<uint32_t>(sliceCount);
+    head->message_size = static_cast<uint16_t>(alloc_size);
+    head->data_count = static_cast<uint32_t>(slice_count);
     head->reserved = 0;
     head->user_ctx = 0;
 }
 
-void FinalizeComposeBlockRefs(std::vector<BlockRef> *&refsPtr, std::vector<BlockRef> &refs, uint32_t largeIdx,
+void FinalizeComposeBlockRefs(std::vector<BlockRef> *&refs_ptr, std::vector<BlockRef> &refs, uint32_t large_idx,
                               UrmaMessageHead *head) noexcept
 {
-    if (largeIdx == 0) {
-        delete refsPtr;
-        refsPtr = nullptr;
+    if (large_idx == 0) {
+        delete refs_ptr;
+        refs_ptr = nullptr;
         return;
     }
-    refs.resize(largeIdx);
-    head->user_ctx = reinterpret_cast<uintptr_t>(refsPtr);
+    refs.resize(large_idx);
+    head->user_ctx = reinterpret_cast<uintptr_t>(refs_ptr);
     for (auto &ref : refs) {
         ref.block->IncRef();
     }
@@ -170,70 +170,70 @@ void FinalizeComposeBlockRefs(std::vector<BlockRef> *&refsPtr, std::vector<Block
 } // namespace
 
 int UrmaTxOps::MakeIovRange(const struct iovec *iov, int iovcnt, size_t skip, size_t len, struct iovec *out,
-                            int maxOut) noexcept
+                            int max_out) noexcept
 {
-    if (UNLIKELY(iov == nullptr || iovcnt <= 0 || len == 0 || out == nullptr || maxOut <= 0)) {
+    if (UNLIKELY(iov == nullptr || iovcnt <= 0 || len == 0 || out == nullptr || max_out <= 0)) {
         return 0;
     }
 
-    const size_t rangeEnd = skip + len;
-    size_t validOffset = 0;
+    const size_t range_end = skip + len;
+    size_t valid_offset = 0;
     int count = 0;
-    for (int i = 0; i < iovcnt && validOffset < rangeEnd && count < maxOut; ++i) {
-        const size_t segEnd = validOffset + iov[i].iov_len;
-        const size_t begin = std::max(validOffset, skip);
-        const size_t end = std::min(segEnd, rangeEnd);
+    for (int i = 0; i < iovcnt && valid_offset < range_end && count < max_out; ++i) {
+        const size_t segEnd = valid_offset + iov[i].iov_len;
+        const size_t begin = std::max(valid_offset, skip);
+        const size_t end = std::min(segEnd, range_end);
         if (begin < end) {
-            out[count].iov_base = static_cast<char *>(iov[i].iov_base) + (begin - validOffset);
+            out[count].iov_base = static_cast<char *>(iov[i].iov_base) + (begin - valid_offset);
             out[count].iov_len = end - begin;
             ++count;
         }
-        validOffset = segEnd;
+        valid_offset = segEnd;
     }
     return count;
 }
 
 void UrmaTxOps::AdvanceCursor(WriteRequest &req, size_t bytes) noexcept
 {
-    while (bytes > 0 && req.iovIdx < req.iovcnt) {
-        const size_t remain = req.iov[req.iovIdx].iov_len - req.iovOffset;
+    while (bytes > 0 && req.iov_idx < req.iovcnt) {
+        const size_t remain = req.iov[req.iov_idx].iov_len - req.iov_offset;
         if (bytes < remain) {
-            req.iovOffset += bytes;
+            req.iov_offset += bytes;
             return;
         }
         bytes -= remain;
-        ++req.iovIdx;
-        req.iovOffset = 0;
+        ++req.iov_idx;
+        req.iov_offset = 0;
     }
 }
 
 void UrmaTxOps::BuildRemainderView(WriteRequest &req) noexcept
 {
     req.remainder.clear();
-    if (req.iovIdx >= req.iovcnt) {
+    if (req.iov_idx >= req.iovcnt) {
         return;
     }
-    req.remainder.reserve(static_cast<size_t>(req.iovcnt - req.iovIdx));
-    const struct iovec &head = req.iov[req.iovIdx];
+    req.remainder.reserve(static_cast<size_t>(req.iovcnt - req.iov_idx));
+    const struct iovec &head = req.iov[req.iov_idx];
     struct iovec sliced;
-    sliced.iov_base = static_cast<char *>(head.iov_base) + req.iovOffset;
-    sliced.iov_len = head.iov_len - req.iovOffset;
+    sliced.iov_base = static_cast<char *>(head.iov_base) + req.iov_offset;
+    sliced.iov_len = head.iov_len - req.iov_offset;
     req.remainder.push_back(sliced);
-    for (int i = req.iovIdx + 1; i < req.iovcnt; ++i) {
+    for (int i = req.iov_idx + 1; i < req.iovcnt; ++i) {
         req.remainder.push_back(req.iov[i]);
     }
 }
 
 ssize_t UrmaTxOps::SubmitOnce(const SocketPtr &sock, WriteRequest &req) noexcept
 {
-    const struct iovec *view = req.iov + req.iovIdx;
-    int viewCnt = req.iovcnt - req.iovIdx;
-    if (req.iovOffset > 0) { /* cursor sits inside an iov: expose a sliced head entry */
+    const struct iovec *view = req.iov + req.iov_idx;
+    int view_cnt = req.iovcnt - req.iov_idx;
+    if (req.iov_offset > 0) { /* cursor sits inside an iov: expose a sliced head entry */
         BuildRemainderView(req);
         view = req.remainder.data();
-        viewCnt = static_cast<int>(req.remainder.size());
+        view_cnt = static_cast<int>(req.remainder.size());
     }
-    return WriteVOnce(sock, view, viewCnt, req.flags);
+    return WriteVOnce(sock, view, view_cnt, req.flags);
 }
 
 ssize_t UrmaTxOps::WriteV(const SocketPtr &sock, const struct iovec *iov, int iovcnt, uint32_t flags) noexcept
@@ -248,14 +248,14 @@ ssize_t UrmaTxOps::WriteV(const SocketPtr &sock, const struct iovec *iov, int io
         return 0; /* POSIX: writev() without data returns 0 */
     }
 
-    auto &preProc = DataTxPreprocess::GetInstance();
-    const bool needBlockRefs = (flags & UBS_IO_FLAG_USE_BRPC_BLOCK) == UBS_IO_FLAG_USE_BRPC_BLOCK;
-    if (UNLIKELY(!preProc.Prepare(iov, iovcnt, needBlockRefs))) {
+    auto &pre_proc = DataTxPreprocess::GetInstance();
+    const bool need_block_refs = (flags & UBS_IO_FLAG_USE_BRPC_BLOCK) == UBS_IO_FLAG_USE_BRPC_BLOCK;
+    if (UNLIKELY(!pre_proc.Prepare(iov, iovcnt, need_block_refs))) {
         errno = EINVAL;
         return -1;
     }
 
-    WriteRequest req(preProc.realIov, preProc.realIovCnt, preProc.totalBytes, flags);
+    WriteRequest req(pre_proc.real_iov, pre_proc.real_iov_cnt, pre_proc.total_bytes, flags);
     if (UNLIKELY(req.total == 0)) {
         return 0; /* POSIX: writev() without data returns 0 */
     }
@@ -313,8 +313,8 @@ ssize_t UrmaTxOps::WriteVOnce(const SocketPtr &sock, const struct iovec *iov, in
     auto &pre = DataTxPreprocess::GetInstance();
     TxPlanBuilder *builder = plan_builder_;
     if (UNLIKELY(UrmaSetting::UBS_TX_PLAN_MODE == TxPlanMode::AUTO)) {
-        builder = SelectTxPlanBuilder(pre.tinyIovCnt, pre.smallIovCnt, pre.mediumIovCnt,
-                                      static_cast<size_t>(pre.realIovCnt));
+        builder = SelectTxPlanBuilder(pre.tiny_iov_cnt, pre.small_iov_cnt, pre.medium_iov_cnt,
+                                      static_cast<size_t>(pre.real_iov_cnt));
     }
     if (UNLIKELY(!builder->Build(iov, iovcnt, plan))) {
         /* A builder that cannot handle this input falls back to the threshold strategy. */
@@ -327,13 +327,18 @@ ssize_t UrmaTxOps::WriteVOnce(const SocketPtr &sock, const struct iovec *iov, in
     }
 
     /* Builders that rewrite the caller's list (Merge) put the coalesced entries into
-     * plan.mergedIovs (mergedCount > 0) and their batches index that view; the threshold builder
-     * plans the caller's array as-is (mergedCount == 0). */
-    const struct iovec *planIov = (plan.mergedCount > 0) ? plan.mergedIovs : iov;
-
-    UBS_VLOG_TRACE("writev on urma socket(%d) iovcnt=%d, merged=%d, bytes=%zu, batches=%d, flag=%x", sock->Fd(),
-                   iovcnt, plan.mergedCount, plan.totalBytes, plan.count, flags);
-    if (UNLIKELY(plan.totalBytes == 0)) {
+     * plan.merged_iovs (merged_count > 0) and their batches index that view; the threshold builder
+     * plans the caller's array as-is (merged_count == 0). */
+#if UBS_ENABLE_MERGE_TX_PLAN
+    const struct iovec *plan_iov = (plan.merged_count > 0) ? plan.merged_iovs : iov;
+    UBS_VLOG_TRACE("writev on urma socket(%d) iovcnt=%d, merged=%d, bytes=%zu, batches=%d, flag=%x", sock->Fd(), iovcnt,
+                   plan.merged_count, plan.total_bytes, plan.count, flags);
+#else
+    const struct iovec *plan_iov = iov;
+    UBS_VLOG_TRACE("writev on urma socket(%d) iovcnt=%d, bytes=%zu, batches=%d, flag=%x", sock->Fd(), iovcnt,
+                   plan.total_bytes, plan.count, flags);
+#endif
+    if (UNLIKELY(plan.total_bytes == 0)) {
         return 0;
     }
 
@@ -363,7 +368,7 @@ ssize_t UrmaTxOps::WriteVOnce(const SocketPtr &sock, const struct iovec *iov, in
      * single INLINE batch, sharing the same executor with split cases; the receiver gets data
      * per batch and send_buf slots are freed by per-batch acks, avoiding first-message latency
      * dragged by a whole-list pull and long occupation of the send ring */
-    const ssize_t ret = ExecuteTxPlan(sock, planIov, plan, flags);
+    const ssize_t ret = ExecuteTxPlan(sock, plan_iov, plan, flags);
 
     if (ret > 0 && GlobalSetting::UBS_TRACE_ENABLED) {
         SocketBasePtr sockptr = RefConvert<Socket, SocketBase>(sock);
@@ -542,16 +547,16 @@ void UrmaTxOps::ClearWritableIfBlocked(const SocketPtr &sock) noexcept
 void UrmaTxOps::FillBlockRefs(const struct iovec *iov, int iovcnt, std::vector<BlockRef> &block_refs) noexcept
 {
     auto &pre = DataTxPreprocess::GetInstance();
-    if (pre.blockRefsValid && iov != nullptr) {
-        /* Fast path: `iov` is a contiguous slice of the preprocessed realIov whose BlockRefs were
+    if (pre.block_refs_valid && iov != nullptr) {
+        /* Fast path: `iov` is a contiguous slice of the preprocessed real_iov whose BlockRefs were
          * cached by Prepare; no per-iov get_mini_block_head traversal is needed. */
-        const uintptr_t base = reinterpret_cast<uintptr_t>(pre.realIov);
-        const uintptr_t end = reinterpret_cast<uintptr_t>(pre.realIov + pre.realIovCnt);
+        const uintptr_t base = reinterpret_cast<uintptr_t>(pre.real_iov);
+        const uintptr_t end = reinterpret_cast<uintptr_t>(pre.real_iov + pre.real_iov_cnt);
         const uintptr_t p = reinterpret_cast<uintptr_t>(iov);
-        const uintptr_t pEnd = p + static_cast<uintptr_t>(iovcnt) * sizeof(struct iovec);
-        if (p >= base && p < end && pEnd <= end) {
+        const uintptr_t p_end = p + static_cast<uintptr_t>(iovcnt) * sizeof(struct iovec);
+        if (p >= base && p < end && p_end <= end) {
             const size_t idx = (p - base) / sizeof(struct iovec);
-            block_refs.assign(pre.blockRefs + idx, pre.blockRefs + idx + static_cast<size_t>(iovcnt));
+            block_refs.assign(pre.block_refs + idx, pre.block_refs + idx + static_cast<size_t>(iovcnt));
             return;
         }
     }
@@ -571,18 +576,18 @@ void UrmaTxOps::FillBlockRefs(const struct iovec *iov, int iovcnt, std::vector<B
 }
 
 ssize_t UrmaTxOps::WriteZeroCopy(const SocketPtr &sock, const iovec *iov, int iovcnt, size_t total, uint32_t flags,
-                                 std::vector<BlockRef> *ownedRefs) noexcept
+                                 std::vector<BlockRef> *owned_refs) noexcept
 {
     UrmaSocketPtr urma_sock = RefStaticCast<UrmaSocket>(sock);
     if (UNLIKELY(urma_sock->send_buf_ == nullptr)) {
-        delete ownedRefs;
+        delete owned_refs;
         errno = ENOTCONN;
         return -1;
     }
 
-    /* ownedRefs: the caller (WriteLargeIO) pre-built the refs and transferred ownership; on success
+    /* owned_refs: the caller (WriteLargeIO) pre-built the refs and transferred ownership; on success
      * this vector becomes head->user_ctx and is freed by the POST_WRITE path. */
-    std::vector<BlockRef> *block_refs_ptr = ownedRefs;
+    std::vector<BlockRef> *block_refs_ptr = owned_refs;
     if (block_refs_ptr == nullptr) {
         block_refs_ptr = new (std::nothrow) std::vector<BlockRef>(static_cast<size_t>(iovcnt));
         if (UNLIKELY(block_refs_ptr == nullptr)) {
@@ -763,8 +768,8 @@ ssize_t UrmaTxOps::WriteLargeIO(const SocketPtr &sock, const iovec *iov, int iov
     return ret;
 }
 
-ssize_t UrmaTxOps::WriteCompose(const SocketPtr &sock, const iovec *iov, int iovcnt, size_t total, uint32_t rawBytes,
-                                uint16_t largeCount, uint32_t flags) noexcept
+ssize_t UrmaTxOps::WriteCompose(const SocketPtr &sock, const iovec *iov, int iovcnt, size_t total,
+                                uint32_t bytes_to_be_copied, uint16_t large_count, uint32_t flags) noexcept
 {
     (void)flags;
     auto *urma_sock = dynamic_cast<UrmaSocket *>(sock.Get());
@@ -781,7 +786,7 @@ ssize_t UrmaTxOps::WriteCompose(const SocketPtr &sock, const iovec *iov, int iov
         return 0;
     }
 
-    auto block_refs_ptr = new (std::nothrow) std::vector<BlockRef>(static_cast<size_t>(largeCount));
+    auto block_refs_ptr = new (std::nothrow) std::vector<BlockRef>(static_cast<size_t>(large_count));
     if (UNLIKELY(block_refs_ptr == nullptr)) {
         errno = EAGAIN;
         return -1;
@@ -789,7 +794,7 @@ ssize_t UrmaTxOps::WriteCompose(const SocketPtr &sock, const iovec *iov, int iov
     auto &block_refs = *block_refs_ptr;
 
     const uint32_t unit = UrmaSetting::URMA_SND_BUFF_ALLOC_UNIT;
-    const size_t alloc_size = URMA_ROUND_UP_TO_UNIT(rawBytes, unit);
+    const size_t alloc_size = URMA_ROUND_UP_TO_UNIT(bytes_to_be_copied, unit);
     uint64_t buf_offset = 0;
     if (UNLIKELY(!urma_sock->send_buf_->Allocate(alloc_size, buf_offset))) {
         delete block_refs_ptr;
@@ -814,29 +819,28 @@ ssize_t UrmaTxOps::WriteCompose(const SocketPtr &sock, const iovec *iov, int iov
         errno = EINVAL;
         return -1;
     }
-    FinalizeComposeBlockRefs(block_refs_ptr, block_refs, enc.largeIdx, head);
+    FinalizeComposeBlockRefs(block_refs_ptr, block_refs, enc.large_idx, head);
     return FinishComposeSend(sock, urma_sock, seq_no, buf_offset, alloc_size, sge, total, block_refs_ptr, head);
 }
 
-ssize_t UrmaTxOps::FinishComposeSend(const SocketPtr &sock, UrmaSocket *urmaSock, uint64_t seqNo, uint64_t bufOffset,
-                                     size_t allocSize, const SgeContext &sge, size_t total,
-                                     std::vector<BlockRef> *&blockRefsPtr, UrmaMessageHead *head) noexcept
+ssize_t UrmaTxOps::FinishComposeSend(const SocketPtr &sock, UrmaSocket *urma_sock, uint64_t seq_no, uint64_t buf_offset,
+                                     size_t alloc_size, const SgeContext &sge, size_t total,
+                                     std::vector<BlockRef> *&block_refs_ptr, UrmaMessageHead *head) noexcept
 {
     head->trace_time = ubsocket_get_timeNs();
-    WriteImmData imm{PRE_WRITE_COMPOSE, bufOffset / UrmaSetting::URMA_SND_BUFF_ALLOC_UNIT};
+    WriteImmData imm{PRE_WRITE_COMPOSE, buf_offset / UrmaSetting::URMA_SND_BUFF_ALLOC_UNIT};
     urma_rw_wr_t rw = {.src = sge.src_sg, .dst = sge.dst_sg, .target_hint = 0, .notify_data = imm.data};
-    auto userCtx = SenderCRContext{CTRL_DATA_REQUEST, seqNo, fd_, urmaSock->CqeGeneration()}.value;
-    auto ret =
-        urmaSock->jetty_->PostWriteImm(rw, userCtx, seqNo % (urmaSock->CalcJfsDepth() / 4) == 0 ? 1 : 0);
+    auto user_ctx = SenderCRContext{CTRL_DATA_REQUEST, seq_no, fd_, urma_sock->CqeGeneration()}.value;
+    auto ret = urma_sock->jetty_->PostWriteImm(rw, user_ctx, seq_no % (urma_sock->CalcJfsDepth() / 4) == 0 ? 1 : 0);
     if (UNLIKELY(ret != URMA_SUCCESS)) {
         head->user_ctx = 0;
-        urmaSock->send_buf_->Release(bufOffset, allocSize);
-        if (blockRefsPtr != nullptr) {
-            for (auto &ref : *blockRefsPtr) {
+        urma_sock->send_buf_->Release(buf_offset, alloc_size);
+        if (block_refs_ptr != nullptr) {
+            for (auto &ref : *block_refs_ptr) {
                 ref.block->DecRef();
             }
-            delete blockRefsPtr;
-            blockRefsPtr = nullptr;
+            delete block_refs_ptr;
+            block_refs_ptr = nullptr;
         }
         ClearWritableIfBlocked(sock);
         errno = EAGAIN;
@@ -849,20 +853,25 @@ ssize_t UrmaTxOps::ExecuteTxPlan(const SocketPtr &sock, const struct iovec *iov,
                                  uint32_t flags) noexcept
 {
     size_t committed = 0;
-    /* First batch starts at 0, each later batch starts at the previous endPos; intervals index
+    /* First batch starts at 0, each later batch starts at the previous end_pos; intervals index
      * the preprocessed valid-iov list */
-    int startPos = 0;
+    int start_pos = 0;
 
     for (int b = 0; b < plan.count; ++b) {
         const TxBatch &batch = plan.batches[b];
-        const int count = batch.endPos - startPos;
+        const int count = batch.end_pos - start_pos;
         ssize_t ret = -1;
         if (batch.type == TxBatchType::INLINE) {
-            ret = WriteInline(sock, iov + startPos, count, batch.bytes, flags);
+            ret = WriteInline(sock, iov + start_pos, count, batch.bytes, flags);
         } else if (batch.type == TxBatchType::COMPOSE) {
-            ret = WriteCompose(sock, iov + startPos, count, batch.bytes, batch.rawBytes, batch.largeCount, flags);
+            ret = WriteCompose(sock, iov + start_pos, count, batch.bytes, batch.bytes_to_be_copied, batch.large_count,
+                               flags);
         } else {
-            ret = WriteLargePath(sock, iov + startPos, count, batch.bytes, flags, plan.mergeRepack);
+#if UBS_ENABLE_MERGE_TX_PLAN
+            ret = WriteLargePath(sock, iov + start_pos, count, batch.bytes, flags, plan.merge_repack);
+#else
+            ret = WriteLargePath(sock, iov + start_pos, count, batch.bytes, flags, false);
+#endif
         }
         if (ret < 0) {
             return Committed(committed); /* errno already set; committed bytes beat error reporting (POSIX) */
@@ -873,13 +882,13 @@ ssize_t UrmaTxOps::ExecuteTxPlan(const SocketPtr &sock, const struct iovec *iov,
              * upper layer for in-order retry; stop the remaining batches here */
             break;
         }
-        startPos = batch.endPos;
+        start_pos = batch.end_pos;
     }
     return static_cast<ssize_t>(committed);
 }
 
 ssize_t UrmaTxOps::WriteLargePath(const SocketPtr &sock, const struct iovec *iov, int iovcnt, size_t total,
-                                  uint32_t flags, bool mergeRepack) noexcept
+                                  uint32_t flags, bool merge_repack) noexcept
 {
     if ((flags & UBS_IO_FLAG_USE_BRPC_BLOCK) != UBS_IO_FLAG_USE_BRPC_BLOCK) {
         return WriteLargeIO(sock, iov, iovcnt, total, flags);
@@ -893,9 +902,13 @@ ssize_t UrmaTxOps::WriteLargePath(const SocketPtr &sock, const struct iovec *iov
      * safe in-place coalescing, so repacking is the only correct way to reach
      * block-granularity merging. The flag comes from the plan (not UBS_TX_PLAN_MODE) so that
      * auto mode also repacks when the Merge builder was selected. */
-    if (mergeRepack) {
+#if UBS_ENABLE_MERGE_TX_PLAN
+    if (merge_repack) {
         return WriteLargeIO(sock, iov, iovcnt, total, flags);
     }
+#else
+    (void)merge_repack;
+#endif
     return WriteZeroCopy(sock, iov, iovcnt, total, flags);
 }
 

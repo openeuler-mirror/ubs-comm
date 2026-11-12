@@ -17,6 +17,12 @@
 #include "under_api/urma/dl_urma_api.h"
 #include "under_api/urma/urma_types.h"
 
+/* Experimental mini-block merge plan builder (UBS_TX_PLAN_MODE=merge). Off by default; enable at
+ * build time with -DUBS_ENABLE_MERGE_TX_PLAN=1. */
+#ifndef UBS_ENABLE_MERGE_TX_PLAN
+#define UBS_ENABLE_MERGE_TX_PLAN 0
+#endif
+
 namespace ock {
 namespace ubs {
 namespace urma {
@@ -67,21 +73,27 @@ public:
     static uint16_t UBS_BUF_EXPAND_SIZE_MB;
     static uint16_t UBS_BUF_INIT_SIZE_MB;
     static uint16_t UBS_BUF_DIRECT_INIT_BLOCK_COUNT;
-    static std::string UBS_BUF_PAGE_TYPE; /* page type: "large"(64K) | "tiny"(4K, pure CTP), unified with legacy umq block_type */
+    static std::string
+        UBS_BUF_PAGE_TYPE; /* page type: "large"(64K) | "tiny"(4K, pure CTP), unified with legacy umq block_type */
     static bool UBS_BUF_ASYNC_EXPAND;
     /* externalized from constants */
     static uint32_t UBS_CONNECTS_BUF_DEFAULT_KB; /* unified send/recv buffer default KB, negotiated via handshake */
-    static uint32_t UBS_INLINE_DATA_THRESHOLD; /* inline budget in bytes incl. header: total <= (value - header cost) goes inline (WRITE_IN_BAND), else large path; range 256-4096 */
-    static uint32_t UBS_WRITE_LARGE_THRESHOLD; /* large-iov batching threshold: a large batch is flushed once it holds more iovs than this */
-    static uint32_t UBS_WRITE_SMALL_THRESHOLD; /* small-iov merge cap: an INLINE batch is flushed once it holds more iovs than this; range 1-32 */
+    static uint32_t
+        UBS_INLINE_DATA_THRESHOLD; /* inline budget in bytes incl. header: total <= (value - header cost) goes inline (WRITE_IN_BAND), else large path; range 256-4096 */
+    static uint32_t
+        UBS_WRITE_LARGE_THRESHOLD; /* large-iov batching threshold: a large batch is flushed once it holds more iovs than this */
+    static uint32_t
+        UBS_WRITE_SMALL_THRESHOLD; /* small-iov merge cap: an INLINE batch is flushed once it holds more iovs than this; range 1-32 */
     /* compose: send_buf units (URMA_SND_BUFF_ALLOC_UNIT each) per message; range 1-511; default 8 (1KB) */
     static uint32_t UBS_COMPOSE_MAX_SEND_BUF_UNITS;
     /* compose: large-IO payload cap per message in 64KB units; range 4-64; default 16 (=1MB) */
     static uint32_t UBS_COMPOSE_MAX_LARGE_64K_UNITS;
     /* send plan builder selection from UBS_TX_PLAN_MODE: threshold | merge | compose | auto; default auto */
     static TxPlanMode UBS_TX_PLAN_MODE;
-    static uint32_t UBS_TX_MERGE_MAX_IOVCNT;   /* merge 模式: writev 的 iov 个数超过此值则跳过 merge 回退 threshold 原始流程; range 1-65536, 默认 128 */
-    static uint32_t UBS_RX_MAX_IN_FLIGHT;      /* rx reorder window bound: seq at or beyond consumed + this is rejected (keep > max ctrl msgs per send_buf) */
+    static uint32_t
+        UBS_TX_MERGE_MAX_IOVCNT; /* merge 模式: writev 的 iov 个数超过此值则跳过 merge 回退 threshold 原始流程; range 1-65536, 默认 128 */
+    static uint32_t
+        UBS_RX_MAX_IN_FLIGHT; /* rx reorder window bound: seq at or beyond consumed + this is rejected (keep > max ctrl msgs per send_buf) */
     /* setting for epoll handle mode */
     static EpollHandleMode UBS_EPOLL_MODE;
     static uint64_t UBS_BAD_UBPORT_TTL;

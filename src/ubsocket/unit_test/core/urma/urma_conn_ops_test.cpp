@@ -962,10 +962,10 @@ TEST_F(UrmaConnOpsTest, CleanStaleSockMarksMatchingAcceptedSocketBroken)
 
 TEST_F(UrmaConnOpsTest, DegradeToTcpReplacesRegisteredSocket)
 {
-    SocketPtr sockPtr;
+    SocketPtr sock_ptr;
     ConnectorOpsPtr connectorOps;
-    auto ops = MakeClientOps(sockPtr, connectorOps);
-    ArraySet<Socket>::GetInstance().OverrideItem(TEST_FD, sockPtr.Get());
+    auto ops = MakeClientOps(sock_ptr, connectorOps);
+    ArraySet<Socket>::GetInstance().OverrideItem(TEST_FD, sock_ptr.Get());
 
     EXPECT_TRUE(ops->DegradeToTcp());
     auto replacement = ArraySet<Socket>::GetInstance().GetItem(TEST_FD);

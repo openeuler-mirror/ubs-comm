@@ -113,13 +113,13 @@ static urma_cr_t MakeRecvImmCqe(IOOpcode opcode, int fd, uint16_t gen)
 }
 
 /* 构造 sender 侧 ctrl 发送完成 CQE: seq_no 携带 buf_offset_units 或数据 seq */
-static urma_cr_t MakeSenderCtrlDoneCqe(OneSideSenderType type, uint64_t seqNo, int fd, uint16_t gen)
+static urma_cr_t MakeSenderCtrlDoneCqe(OneSideSenderType type, uint64_t seq_no, int fd, uint16_t gen)
 {
     urma_cr_t cr = {};
     cr.status = URMA_CR_SUCCESS;
     cr.flag.bs.s_r = 0; /* sender side */
     cr.opcode = URMA_CR_OPC_WRITE_WITH_IMM;
-    cr.user_ctx = SenderCRContext{type, seqNo, fd, gen}.value;
+    cr.user_ctx = SenderCRContext{type, seq_no, fd, gen}.value;
     return cr;
 }
 

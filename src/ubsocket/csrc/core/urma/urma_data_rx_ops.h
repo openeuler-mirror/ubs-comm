@@ -41,15 +41,15 @@ enum LargeIoRxState : uint8_t {
     URMA_RX_STS_COUNT
 };
 
-/* One parsed slice of a PRE_WRITE_COMPOSE message (data slice carries inlineData, ptr slice
+/* One parsed slice of a PRE_WRITE_COMPOSE message (data slice carries inline_data, ptr slice
  * carries addr/flags). Namespace scope so the file-local chain parser can share it. */
 struct ComposeParsedSlice {
     uint8_t type;
     uint32_t size;
-    size_t logicalOffset;
-    const uint8_t *inlineData; /* data slices only */
-    uint64_t addr;             /* ptr slices only */
-    uint32_t flags;            /* ptr slices only */
+    size_t logical_offset;
+    const uint8_t *inline_data; /* data slices only */
+    uint64_t addr;              /* ptr slices only */
+    uint32_t flags;             /* ptr slices only */
 };
 
 class UrmaRxOps : public DataRxOps {
@@ -187,45 +187,46 @@ private:
      */
     Result IssueReadRequest(const SocketPtr &sock, uint64_t seq_no, uint64_t write_imm, DataSlot &slot) noexcept;
 
-    /* A large-IO slice inside a PRE_WRITE_COMPOSE message (logicalOffset = its byte offset in the
+    /* A ptr slice inside a PRE_WRITE_COMPOSE message (logical_offset = its byte offset in the
      * composed payload stream, used to place the RDMA READ data inside the materialized chain). */
-    struct ComposeLargeSlice {
+    struct ComposePtrSliceInfo {
         uint64_t addr;
         uint32_t size;
         uint32_t flags;
-        size_t logicalOffset;
+        size_t logical_offset;
     };
 
     /*
      * Processes a PRE_WRITE_COMPOSE notification: parses the mixed slice chain, materializes the
-     * whole logical payload into slot.data_block (inline small slices copied in place, large
-     * slices pulled by RDMA READ at their logical offsets). When no large slice exists the
+     * whole logical payload into slot.data_block (inline data slices copied in place, ptr
+     * slices pulled by RDMA READ at their logical offsets). When no ptr slice exists the
      * message is ready immediately and POST_WRITE is returned right away; otherwise the slot moves
      * IDLE→READING and DataReadFinished replies POST_WRITE once every READ completes.
      */
     Result IssueComposeReadRequest(const SocketPtr &sock, uint64_t seq_no, uint64_t write_imm, DataSlot &slot) noexcept;
 
     /* Parses the compose slice chain from recv_buf (validates geometry, rejects empty chains). */
-    Result ParseComposeSlices(const SocketPtr &sock, UrmaSocket *urmaSock, uint64_t seqNo, uint64_t offset,
-                              std::vector<ComposeParsedSlice> &parsed, size_t &totalLogical) noexcept;
+    Result ParseComposeSlices(const SocketPtr &sock, UrmaSocket *urma_sock, uint64_t seq_no, uint64_t offset,
+                              std::vector<ComposeParsedSlice> &parsed, size_t &total_logical) noexcept;
 
     /* Allocates slot.data_block and materializes the payload: data slices copied in place, ptr
-     * slices collected into `largeSlices`. Releases the slot block on failure. */
-    Result MaterializeComposePayload(const SocketPtr &sock, uint64_t seqNo, DataSlot &slot,
-                                     const std::vector<ComposeParsedSlice> &parsed, size_t totalLogical,
-                                     std::vector<ComposeLargeSlice> &largeSlices) noexcept;
+     * slices collected into `ptr_slices`. Releases the slot block on failure. */
+    Result MaterializeComposePayload(const SocketPtr &sock, uint64_t seq_no, DataSlot &slot,
+                                     const std::vector<ComposeParsedSlice> &parsed, size_t total_logical,
+                                     std::vector<ComposePtrSliceInfo> &ptr_slices) noexcept;
 
     /* Imports the remote segments, builds/posts the RDMA READ chain and moves the slot to READING. */
-    Result PostComposeReads(const SocketPtr &sock, uint64_t seqNo, UrmaSocket *urmaSock, DataSlot &slot,
-                            const std::vector<ComposeLargeSlice> &largeSlices) noexcept;
+    Result PostComposeReads(const SocketPtr &sock, uint64_t seq_no, UrmaSocket *urma_sock, DataSlot &slot,
+                            const std::vector<ComposePtrSliceInfo> &ptr_slices) noexcept;
 
-    /* Builds RDMA READ WRs for the large slices of a compose message, targeting their logical
+    /* Builds RDMA READ WRs for the ptr slices of a compose message, targeting their logical
      * offsets inside the materialized local block chain. */
-    void BuildComposeReadWrs(const std::vector<ComposeLargeSlice> &largeSlices, Block *head_block,
+    void BuildComposeReadWrs(const std::vector<ComposePtrSliceInfo> &ptr_slices, Block *head_block,
                              BuildReadWrCtx &ctx) noexcept;
 
-    /* Imports the remote memory segments referenced by a compose message's large descriptors. */
-    void ImportComposeRemoteSegments(const SocketPtr &sock, const std::vector<ComposeLargeSlice> &largeSlices) noexcept;
+    /* Imports the remote memory segments referenced by a compose message's ptr descriptors. */
+    void ImportComposeRemoteSegments(const SocketPtr &sock,
+                                     const std::vector<ComposePtrSliceInfo> &ptr_slices) noexcept;
 
     /*
      * Allocates a chain of Blocks from the IO buffer pool to hold total_bytes.

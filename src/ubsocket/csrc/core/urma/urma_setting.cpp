@@ -51,7 +51,8 @@ uint32_t UrmaSetting::UBS_BUF_POOL_SPACE_SIZE = 32;
 uint16_t UrmaSetting::UBS_BUF_EXPAND_SIZE_MB = 16;
 uint16_t UrmaSetting::UBS_BUF_INIT_SIZE_MB = 256;
 uint16_t UrmaSetting::UBS_BUF_DIRECT_INIT_BLOCK_COUNT = 4;
-std::string UrmaSetting::UBS_BUF_PAGE_TYPE = "large"; /* page type: "large"(64K) | "tiny"(4K, pure CTP), unified with legacy umq block_type */
+std::string UrmaSetting::UBS_BUF_PAGE_TYPE =
+    "large"; /* page type: "large"(64K) | "tiny"(4K, pure CTP), unified with legacy umq block_type */
 uint64_t UrmaSetting::UBS_BAD_UBPORT_TTL = 300;
 uint32_t UrmaSetting::UBS_KEEPALIVE_TIME = 180;
 uint32_t UrmaSetting::UBS_KEEPALIVE_INTVL = 0;
@@ -59,17 +60,22 @@ uint32_t UrmaSetting::UBS_KEEPALIVE_PROBES = 1;
 
 bool UrmaSetting::UBS_BUF_ASYNC_EXPAND = true;
 uint32_t UrmaSetting::UBS_CONNECTS_BUF_DEFAULT_KB = 128;
-uint32_t UrmaSetting::UBS_INLINE_DATA_THRESHOLD = 2048; /* inline budget in bytes (incl. header); effective dispatch threshold = value - URMA_INLINE_MESSAGE_CTRL_COST (default 2048-48=2000, the historical behavior) */
-uint32_t UrmaSetting::UBS_WRITE_LARGE_THRESHOLD = 64; /* large-iov batching threshold in ThresholdTxPlanBuilder; 0 = flush each large iov individually */
-uint32_t UrmaSetting::UBS_WRITE_SMALL_THRESHOLD = 16; /* small-iov merge cap in ThresholdTxPlanBuilder: an INLINE batch holds at most this many iovs */
+uint32_t UrmaSetting::UBS_INLINE_DATA_THRESHOLD =
+    2048; /* inline budget in bytes (incl. header); effective dispatch threshold = value - URMA_INLINE_MESSAGE_CTRL_COST (default 2048-48=2000, the historical behavior) */
+uint32_t UrmaSetting::UBS_WRITE_LARGE_THRESHOLD =
+    64; /* large-iov batching threshold in ThresholdTxPlanBuilder; 0 = flush each large iov individually */
+uint32_t UrmaSetting::UBS_WRITE_SMALL_THRESHOLD =
+    16; /* small-iov merge cap in ThresholdTxPlanBuilder: an INLINE batch holds at most this many iovs */
 /* compose: send_buf units (128B each) per message, 8 -> 1KB */
 uint32_t UrmaSetting::UBS_COMPOSE_MAX_SEND_BUF_UNITS = 8;
 /* compose: large-IO payload cap per message in 64KB units, 16 -> 1MB */
 uint32_t UrmaSetting::UBS_COMPOSE_MAX_LARGE_64K_UNITS = 16;
 /* send plan builder selection from UBS_TX_PLAN_MODE: threshold | merge | compose | auto */
 TxPlanMode UrmaSetting::UBS_TX_PLAN_MODE = TxPlanMode::AUTO;
-uint32_t UrmaSetting::UBS_TX_MERGE_MAX_IOVCNT = 8; /* merge 模式: writev iov 个数下限, 小于则跳过 merge 回退 threshold 原始流程 */
-uint32_t UrmaSetting::UBS_RX_MAX_IN_FLIGHT = 256;     /* rx reorder window bound; must exceed max ctrl msgs per send_buf (cap/alloc_unit) or the overflow path drops events */
+uint32_t UrmaSetting::UBS_TX_MERGE_MAX_IOVCNT =
+    8; /* merge 模式: writev iov 个数下限, 小于则跳过 merge 回退 threshold 原始流程 */
+uint32_t UrmaSetting::UBS_RX_MAX_IN_FLIGHT =
+    256; /* rx reorder window bound; must exceed max ctrl msgs per send_buf (cap/alloc_unit) or the overflow path drops events */
 EpollHandleMode UrmaSetting::UBS_EPOLL_MODE = POLLER;
 
 void UrmaSetting::Init() noexcept
@@ -132,77 +138,77 @@ void UrmaSetting::AddRules()
 
 Result UrmaSetting::LoadEnv()
 {
-    int64_t int64EnvValue = 0;
-    std::string strEnvValue;
+    int64_t int64_env_value = 0;
+    std::string str_env_value;
     using GS = GlobalSetting;
 
-    if (GS::GetEnvAndValidateNotEmpty(ENV_URMA_DEV_NAME, strEnvValue)) {
-        UBS_DEV_NAME = strEnvValue;
+    if (GS::GetEnvAndValidateNotEmpty(ENV_URMA_DEV_NAME, str_env_value)) {
+        UBS_DEV_NAME = str_env_value;
     }
 
-    if (GS::GetEnvAndValidate(ENV_URMA_EID_IDX, int64EnvValue)) {
-        UBS_DEV_EID_INDEX = static_cast<uint32_t>(int64EnvValue);
+    if (GS::GetEnvAndValidate(ENV_URMA_EID_IDX, int64_env_value)) {
+        UBS_DEV_EID_INDEX = static_cast<uint32_t>(int64_env_value);
     }
 
-    if (GS::GetEnvAndValidate(ENV_URMA_EPOLL_HANDLE_MODE, strEnvValue)) {
-        UBS_EPOLL_MODE = (strEnvValue == "epoll") ? EPOLL : POLLER;
+    if (GS::GetEnvAndValidate(ENV_URMA_EPOLL_HANDLE_MODE, str_env_value)) {
+        UBS_EPOLL_MODE = (str_env_value == "epoll") ? EPOLL : POLLER;
     }
-    if (GS::GetEnvAndValidate(ENV_URMA_POLLER_COUNT, int64EnvValue)) {
-        UBS_POLLER_COUNT = static_cast<uint16_t>(int64EnvValue);
+    if (GS::GetEnvAndValidate(ENV_URMA_POLLER_COUNT, int64_env_value)) {
+        UBS_POLLER_COUNT = static_cast<uint16_t>(int64_env_value);
     }
-    if (GS::GetEnvAndValidate(ENV_URMA_POLLER_CQ_DEPTH, int64EnvValue)) {
-        UBS_POLLER_CQ_DEPTH = static_cast<uint32_t>(int64EnvValue);
+    if (GS::GetEnvAndValidate(ENV_URMA_POLLER_CQ_DEPTH, int64_env_value)) {
+        UBS_POLLER_CQ_DEPTH = static_cast<uint32_t>(int64_env_value);
     }
-    if (GS::GetEnvAndValidate(ENV_URMA_BUF_PAGE_TYPE, strEnvValue)) {
-        UBS_BUF_PAGE_TYPE = strEnvValue;
+    if (GS::GetEnvAndValidate(ENV_URMA_BUF_PAGE_TYPE, str_env_value)) {
+        UBS_BUF_PAGE_TYPE = str_env_value;
     }
-    if (GS::GetEnvAndValidate(ENV_URMA_CONNECTS_BUF_DEFAULT_KB, int64EnvValue)) {
-        const uint32_t rawKb = static_cast<uint32_t>(int64EnvValue);
-        const uint32_t pow2Kb = Func::FloorPow2(rawKb);
-        if (pow2Kb != rawKb) {
-            UBS_VLOG_WARN("UBS_CONNECTS_BUF_DEFAULT_KB=%u is not a power of two, rounded down to %u", rawKb, pow2Kb);
+    if (GS::GetEnvAndValidate(ENV_URMA_CONNECTS_BUF_DEFAULT_KB, int64_env_value)) {
+        const uint32_t raw_kb = static_cast<uint32_t>(int64_env_value);
+        const uint32_t pow2_kb = Func::FloorPow2(raw_kb);
+        if (pow2_kb != raw_kb) {
+            UBS_VLOG_WARN("UBS_CONNECTS_BUF_DEFAULT_KB=%u is not a power of two, rounded down to %u", raw_kb, pow2_kb);
         }
-        UBS_CONNECTS_BUF_DEFAULT_KB = pow2Kb;
+        UBS_CONNECTS_BUF_DEFAULT_KB = pow2_kb;
     }
-    if (GS::GetEnvAndValidate(ENV_URMA_LINK_PRIORITY, int64EnvValue)) {
-        UBS_LINK_PRIORITY = static_cast<int8_t>(int64EnvValue);
+    if (GS::GetEnvAndValidate(ENV_URMA_LINK_PRIORITY, int64_env_value)) {
+        UBS_LINK_PRIORITY = static_cast<int8_t>(int64_env_value);
     }
-    if (GS::GetEnvAndValidate(ENV_UBS_INLINE_DATA_THRESHOLD, int64EnvValue)) {
-        UBS_INLINE_DATA_THRESHOLD = static_cast<uint32_t>(int64EnvValue);
+    if (GS::GetEnvAndValidate(ENV_UBS_INLINE_DATA_THRESHOLD, int64_env_value)) {
+        UBS_INLINE_DATA_THRESHOLD = static_cast<uint32_t>(int64_env_value);
     }
-    if (GS::GetEnvAndValidate(ENV_UBS_TX_PLAN_MODE, strEnvValue)) {
+    if (GS::GetEnvAndValidate(ENV_UBS_TX_PLAN_MODE, str_env_value)) {
         /* StrEnumRule already restricts values to "threshold|merge|compose|auto"; the else branch is defensive */
-        if (strEnvValue == "merge") {
+        if (str_env_value == "merge") {
             UBS_TX_PLAN_MODE = TxPlanMode::MERGE;
-        } else if (strEnvValue == "compose") {
+        } else if (str_env_value == "compose") {
             UBS_TX_PLAN_MODE = TxPlanMode::COMPOSE;
-        } else if (strEnvValue == "auto") {
+        } else if (str_env_value == "auto") {
             UBS_TX_PLAN_MODE = TxPlanMode::AUTO;
         } else {
-            UBS_TX_PLAN_MODE = TxPlanMode::THRESHOLD;
+            UBS_TX_PLAN_MODE = TxPlanMode::AUTO;
         }
-        UBS_VLOG_INFO("UBS_TX_PLAN_MODE=%s(%d)", strEnvValue.c_str(), static_cast<int>(UBS_TX_PLAN_MODE));
+        UBS_VLOG_INFO("UBS_TX_PLAN_MODE=%s(%d)", str_env_value.c_str(), static_cast<int>(UBS_TX_PLAN_MODE));
     }
-    if (GS::GetEnvAndValidate(ENV_URMA_WRITE_LARGE_THRESHOLD, int64EnvValue)) {
-        UBS_WRITE_LARGE_THRESHOLD = static_cast<uint32_t>(int64EnvValue);
+    if (GS::GetEnvAndValidate(ENV_URMA_WRITE_LARGE_THRESHOLD, int64_env_value)) {
+        UBS_WRITE_LARGE_THRESHOLD = static_cast<uint32_t>(int64_env_value);
     }
-    if (GS::GetEnvAndValidate(ENV_URMA_WRITE_SMALL_THRESHOLD, int64EnvValue)) {
-        UBS_WRITE_SMALL_THRESHOLD = static_cast<uint32_t>(int64EnvValue);
+    if (GS::GetEnvAndValidate(ENV_URMA_WRITE_SMALL_THRESHOLD, int64_env_value)) {
+        UBS_WRITE_SMALL_THRESHOLD = static_cast<uint32_t>(int64_env_value);
     }
-    if (GS::GetEnvAndValidate(ENV_UBS_COMPOSE_SEND_BUF_UNITS, int64EnvValue)) {
-        UBS_COMPOSE_MAX_SEND_BUF_UNITS = static_cast<uint32_t>(int64EnvValue);
+    if (GS::GetEnvAndValidate(ENV_UBS_COMPOSE_SEND_BUF_UNITS, int64_env_value)) {
+        UBS_COMPOSE_MAX_SEND_BUF_UNITS = static_cast<uint32_t>(int64_env_value);
     }
-    if (GS::GetEnvAndValidate(ENV_UBS_COMPOSE_LARGE_64K_UNITS, int64EnvValue)) {
-        UBS_COMPOSE_MAX_LARGE_64K_UNITS = static_cast<uint32_t>(int64EnvValue);
+    if (GS::GetEnvAndValidate(ENV_UBS_COMPOSE_LARGE_64K_UNITS, int64_env_value)) {
+        UBS_COMPOSE_MAX_LARGE_64K_UNITS = static_cast<uint32_t>(int64_env_value);
     }
-    if (GS::GetEnvAndValidate(ENV_UBS_TX_MERGE_MAX_IOVCNT, int64EnvValue)) {
-        UBS_TX_MERGE_MAX_IOVCNT = static_cast<uint32_t>(int64EnvValue);
+    if (GS::GetEnvAndValidate(ENV_UBS_TX_MERGE_MAX_IOVCNT, int64_env_value)) {
+        UBS_TX_MERGE_MAX_IOVCNT = static_cast<uint32_t>(int64_env_value);
     }
-    if (GS::GetEnvAndValidate(ENV_URMA_RX_MAX_IN_FLIGHT, int64EnvValue)) {
-        UBS_RX_MAX_IN_FLIGHT = static_cast<uint32_t>(int64EnvValue);
+    if (GS::GetEnvAndValidate(ENV_URMA_RX_MAX_IN_FLIGHT, int64_env_value)) {
+        UBS_RX_MAX_IN_FLIGHT = static_cast<uint32_t>(int64_env_value);
     }
-    if (GS::GetEnvAndValidate(ENV_URMA_BUF_DIRECT_INIT_COUNT, int64EnvValue)) {
-        UBS_BUF_DIRECT_INIT_BLOCK_COUNT = static_cast<uint16_t>(int64EnvValue);
+    if (GS::GetEnvAndValidate(ENV_URMA_BUF_DIRECT_INIT_COUNT, int64_env_value)) {
+        UBS_BUF_DIRECT_INIT_BLOCK_COUNT = static_cast<uint16_t>(int64_env_value);
     }
     if (UBS_TX_PLAN_MODE == TxPlanMode::COMPOSE || UBS_TX_PLAN_MODE == TxPlanMode::AUTO) {
         UBS_VLOG_INFO("UBS_COMPOSE_MAX_SEND_BUF_UNITS=%u, UBS_COMPOSE_MAX_LARGE_64K_UNITS=%u",
