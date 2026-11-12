@@ -241,7 +241,9 @@ int UrmaEventPoll::EpollWait(struct epoll_event *events, int maxevents, int time
         }
     } else {
         /* 先吐出上次 JFCE 内联产出、未放下的可读 socket 事件(不阻塞) */
+        PROF_START(__URMA_EPOLL_DRAIN_PENDING);
         out = DrainPendingReadable(events, static_cast<uint32_t>(maxevents));
+        PROF_END(__URMA_EPOLL_DRAIN_PENDING, true);
         if (out > 0) {
             return static_cast<int>(out);
         }

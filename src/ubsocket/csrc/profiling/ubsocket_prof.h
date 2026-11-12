@@ -79,10 +79,15 @@ enum ProfilingTPId : uint32_t {
     _URMA_LARGE_DATA_PULL,   // 接收端拉起数据块用时
     _URMA_PULL_FINISH_PROC,  // 接收端收到ru 拉取
     _URMA_DEAL_SLOT_DATA,    // slot数据准备完成到读取时间
-    __URMA_SLOT_EPOLL_PROC,  // slot数据准备完到收到epoll事件时间
-    ___URMA_EVENT_WRITE,     // event_fd wr
-    ___URMA_EVENT_CLOSED,    // socket closed notify
-    __URMA_DEAL_EPOLL_EVENT, // epoll事件处理用时
+    _URMA_DEAL_SLOT_DATA_INLINE, // 小包(WRITE_IN_BAND): inline数据就绪 -> 应用readv 时间（start=ProcessDataReached）
+    __URMA_IMPORT_REMOTE_SEG,    // 接收端 ImportRemoteSegments 导入远端段耗时
+    __URMA_ALLOC_READ_BLOCKS,    // 接收端 AllocBlocksForReq 为 read 分配 block 耗时
+    _URMA_DEAL_SLOT_DATA_LARGE,  // 大包(PRE_WRITE): read完成(数据就绪) -> 应用readv 时间（start=ProcessDataReadFinished）
+    __URMA_SLOT_EPOLL_PROC,      // slot数据准备完到收到epoll事件时间
+    ___URMA_EVENT_WRITE,         // event_fd wr
+    ___URMA_EVENT_CLOSED,        // socket closed notify
+    __URMA_DEAL_EPOLL_EVENT,     // epoll事件处理用时
+    __URMA_EPOLL_DRAIN_PENDING,  // epoll_wait入口先吐出未放下可读事件 DrainPendingReadable 耗时
 
     // UBS_TX_PLAN_MODE=auto 时的 plan_builder 选择次数（success_count）；TPS = TX Plan Select
     _URMA_TPS_THR, // threshold
