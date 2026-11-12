@@ -18,8 +18,8 @@
 #include "iobuf/allocator/ubsocket_alloc_fixed_size.h"
 #include "iobuf/ubsocket_iobuf.h"
 #include "urma_blocking_waiter.h"
+#include "urma_data_tx_plan.h"
 #include "urma_socket.h"
-#include "urma_tx_plan.h"
 
 namespace ock {
 namespace ubs {
@@ -43,7 +43,7 @@ public:
 
     /*
      * Main send entry point (override of DataTxOps::WriteV). One pass builds the whole-list send
-     * plan (TxPlanBuilder, see urma_tx_plan.h) which ExecuteTxPlan then sends in order: inline
+     * plan (TxPlanBuilder, see urma_data_tx_plan.h) which ExecuteTxPlan then sends in order: inline
      * batches via WriteInline (RDMA WRITE_IMM with inline data), large batches via WriteLargePath.
      *
      * Large IO batches are all-or-nothing; the inline path may report a short write, which a blocking
@@ -66,7 +66,7 @@ public:
 
 private:
     /*
-     * One WriteV() request and its progress. `iov` stays intact; `(iovIdx, iovOffset)` is the
+     * One WriteV() request and its progress. `iov` stays intact; `(iov_idx, iov_offset)` is the
      * cursor into it and is advanced by the bytes already committed, so a short-write retry never
      * rescans the committed prefix. `remainder` is reused instead of reallocated.
      */
@@ -83,9 +83,9 @@ private:
         int iovcnt;
         size_t total; /* valid bytes of the preprocessed list */
         uint32_t flags;
-        size_t done = 0;      /* bytes already committed */
-        int iovIdx = 0;       /* index of the first not-yet-committed entry in iov */
-        size_t iovOffset = 0; /* consumed bytes inside iov[iovIdx] */
+        size_t done = 0;       /* bytes already committed */
+        int iov_idx = 0;       /* index of the first not-yet-committed entry in iov */
+        size_t iov_offset = 0; /* consumed bytes inside iov[iov_idx] */
         std::vector<struct iovec> remainder;
     };
 
@@ -104,9 +104,9 @@ private:
     ssize_t WriteVOnce(const SocketPtr &sock, const struct iovec *iov, int iovcnt, uint32_t flags) noexcept;
 
     /* Append the segments of the valid iovec sequence covering [skip, skip + len) to `out` (fixed
-     * capacity maxOut); returns the number of segments appended. */
+     * capacity max_out); returns the number of segments appended. */
     static int MakeIovRange(const struct iovec *iov, int iovcnt, size_t skip, size_t len, struct iovec *out,
-                            int maxOut) noexcept;
+                            int max_out) noexcept;
 
     /*
      * Holds the source/destination SGE arrays for a single RDMA write operation.
@@ -139,7 +139,7 @@ private:
      * Returns: total bytes committed, or -1 with errno set.
      */
     ssize_t WriteZeroCopy(const SocketPtr &sock, const iovec *iov, int iovcnt, size_t total, uint32_t flags,
-                          std::vector<BlockRef> *ownedRefs = nullptr) noexcept;
+                          std::vector<BlockRef> *owned_refs = nullptr) noexcept;
 
     /*
      * Large IO path WITHOUT zero-copy. Allocates local Blocks, copies user data
@@ -156,33 +156,32 @@ private:
      * WRITE_IN_BAND and keep the referenced blocks alive until POST_WRITE returns.
      * Returns: total logical bytes committed, or -1 with errno set.
      */
-    ssize_t WriteCompose(const SocketPtr &sock, const iovec *iov, int iovcnt, size_t total, uint32_t rawBytes,
-                         uint16_t largeCount, uint32_t flags) noexcept;
+    ssize_t WriteCompose(const SocketPtr &sock, const iovec *iov, int iovcnt, size_t total, uint32_t bytes_to_be_copied,
+                         uint16_t large_count, uint32_t flags) noexcept;
 
     /* Post the encoded COMPOSE message and finish: on POST failure release the send_buf and the
      * block references. Returns total committed bytes or -1 with errno set. */
-    ssize_t FinishComposeSend(const SocketPtr &sock, UrmaSocket *urmaSock, uint64_t seqNo, uint64_t bufOffset,
-                              size_t allocSize, const SgeContext &sge, size_t total,
-                              std::vector<BlockRef> *&blockRefsPtr, UrmaMessageHead *head) noexcept;
+    ssize_t FinishComposeSend(const SocketPtr &sock, UrmaSocket *urma_sock, uint64_t seq_no, uint64_t buf_offset,
+                              size_t alloc_size, const SgeContext &sge, size_t total,
+                              std::vector<BlockRef> *&block_refs_ptr, UrmaMessageHead *head) noexcept;
 
     /*
      * Batch executor: walks the send plan in order and dispatches each batch by type —
-     * INLINE via WriteInline, LARGE via WriteLargePath. Batch k spans [prev endPos, endPos),
+     * INLINE via WriteInline, LARGE via WriteLargePath. Batch k spans [prev end_pos, end_pos),
      * the first batch starts at 0; intervals index the preprocessed valid-iov list. Stops at the
      * first error or short write and reports the
      * committed prefix (POSIX); EAGAIN means nothing was committed.
      * Returns: bytes sent (may be less than the requested total), or -1 with errno set.
      */
-    ssize_t ExecuteTxPlan(const SocketPtr &sock, const struct iovec *iov, const TxPlan &plan,
-                          uint32_t flags) noexcept;
+    ssize_t ExecuteTxPlan(const SocketPtr &sock, const struct iovec *iov, const TxPlan &plan, uint32_t flags) noexcept;
 
     /*
-     * One accumulated large batch. mergeRepack (set by the Merge builder) repacks into fresh pool
+     * One accumulated large batch. merge_repack (set by the Merge builder, if enabled) repacks into fresh pool
      * blocks via WriteLargeIO; otherwise BRPC-block backed iovs go zero-copy via WriteZeroCopy and
      * non-BRPC iovs via WriteLargeIO. All-or-nothing per call.
      */
     ssize_t WriteLargePath(const SocketPtr &sock, const struct iovec *iov, int iovcnt, size_t total, uint32_t flags,
-                           bool mergeRepack) noexcept;
+                           bool merge_repack) noexcept;
 
     /*
      * Scatter-gather copy from source iov entries into destination SGEs. Handles
@@ -200,7 +199,7 @@ private:
 
     /*
      * Fills BlockRef descriptors for `iov`. If the view is a contiguous slice of the preprocessed
-     * realIov and the cache is valid, this is a plain copy (no get_mini_block_head traversal);
+     * real_iov and the cache is valid, this is a plain copy (no get_mini_block_head traversal);
      * otherwise it falls back to deriving them from the iov addresses.
      */
     void FillBlockRefs(const struct iovec *iov, int iovcnt, std::vector<BlockRef> &block_refs) noexcept;

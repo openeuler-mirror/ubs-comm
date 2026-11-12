@@ -206,7 +206,7 @@ struct ComposePtrSlice {
 
 struct ComposeDataSlice {
     uint16_t size : 14;
-    uint16_t nextSliceType : 2; // 0: end, 1: data, 2: ptr
+    uint16_t next_slice_type : 2; // 0: end, 1: data, 2: ptr
     uint8_t data[0];
 };
 

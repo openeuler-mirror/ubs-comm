@@ -157,7 +157,7 @@ static void FillTestPayload(std::vector<char> &buf, unsigned seed)
  * order. Used by the send-plan split-send tests to assert batch boundaries and ordering. */
 struct PostedMsg {
     uint64_t opcode;
-    uint32_t dataCount;
+    uint32_t data_count;
     std::vector<uint64_t> addrs; /* PRE_WRITE only: descriptor addrs, empty otherwise */
 };
 static std::vector<PostedMsg> g_postedMsgs;
@@ -168,7 +168,7 @@ static urma_status_t MockPostSendWrRecordMsgs(urma_jetty_t *, urma_jfs_wr_t *wr,
         const auto *ctrl = reinterpret_cast<const UrmaCtrlMessage *>(wr->rw.src.sge[0].addr);
         PostedMsg msg;
         msg.opcode = WriteImmData(wr->rw.notify_data).ubsocket.opcode;
-        msg.dataCount = ctrl->head.data_count;
+        msg.data_count = ctrl->head.data_count;
         if (msg.opcode == PRE_WRITE) {
             const auto *bufs = reinterpret_cast<const PageBufferInMessage *>(ctrl + 1);
             for (uint32_t i = 0; i < ctrl->head.data_count; ++i) {
@@ -182,13 +182,13 @@ static urma_status_t MockPostSendWrRecordMsgs(urma_jetty_t *, urma_jfs_wr_t *wr,
 
 /* Leave exactly `available` bytes free in the send area: the pre-allocation is intentionally never
  * released, so the allocator can only satisfy what fits in the remaining room. */
-static bool LeaveSendBufAvailable(const UrmaSocketPtr &urmaSock, uint64_t available)
+static bool LeaveSendBufAvailable(const UrmaSocketPtr &urma_sock, uint64_t available)
 {
     uint64_t preOffset = 0;
-    if (!urmaSock->send_buf_->Allocate(SEND_BUF_SIZE - available, preOffset)) {
+    if (!urma_sock->send_buf_->Allocate(SEND_BUF_SIZE - available, preOffset)) {
         return false;
     }
-    return urmaSock->send_buf_->Available() == available;
+    return urma_sock->send_buf_->Available() == available;
 }
 } // namespace
 
@@ -431,9 +431,9 @@ TEST_F(UrmaTxOpsTest, WriteV_MultiSmallIov_TotalOverThreshold_SplitIntoOrderedIn
     /* 两条 inline post, 各携带一个 iov 的 payload, 顺序与 iov 一致 */
     ASSERT_EQ(2U, g_postedMsgs.size());
     EXPECT_EQ(static_cast<uint64_t>(WRITE_IN_BAND), g_postedMsgs[0].opcode);
-    EXPECT_EQ(static_cast<uint32_t>(len1), g_postedMsgs[0].dataCount);
+    EXPECT_EQ(static_cast<uint32_t>(len1), g_postedMsgs[0].data_count);
     EXPECT_EQ(static_cast<uint64_t>(WRITE_IN_BAND), g_postedMsgs[1].opcode);
-    EXPECT_EQ(static_cast<uint32_t>(len2), g_postedMsgs[1].dataCount);
+    EXPECT_EQ(static_cast<uint32_t>(len2), g_postedMsgs[1].data_count);
 
     auto *ctrl1 = reinterpret_cast<UrmaCtrlMessage *>(g_send_buf);
     EXPECT_EQ(0, memcmp(ctrl1->small_io.data, data1, len1));
@@ -466,7 +466,7 @@ TEST_F(UrmaTxOpsTest, WriteV_MultiLargeIov_UnderBatchThreshold_SinglePreWrite)
 
     ASSERT_EQ(1U, g_postedMsgs.size());
     EXPECT_EQ(static_cast<uint64_t>(PRE_WRITE), g_postedMsgs[0].opcode);
-    EXPECT_EQ(2U, g_postedMsgs[0].dataCount);
+    EXPECT_EQ(2U, g_postedMsgs[0].data_count);
     ASSERT_EQ(2U, g_postedMsgs[0].addrs.size());
     EXPECT_EQ(reinterpret_cast<uint64_t>(data1), g_postedMsgs[0].addrs[0]);
     EXPECT_EQ(reinterpret_cast<uint64_t>(data2), g_postedMsgs[0].addrs[1]);
@@ -496,9 +496,9 @@ TEST_F(UrmaTxOpsTest, WriteV_LargeBatch_FlushedWhenIovCountExceedsThreshold)
     /* count > 阈值才冲刷: [iov0..iov2] 一批, [iov3] 尾批, 批内顺序保持 */
     ASSERT_EQ(2U, g_postedMsgs.size());
     EXPECT_EQ(static_cast<uint64_t>(PRE_WRITE), g_postedMsgs[0].opcode);
-    EXPECT_EQ(3U, g_postedMsgs[0].dataCount);
+    EXPECT_EQ(3U, g_postedMsgs[0].data_count);
     EXPECT_EQ(static_cast<uint64_t>(PRE_WRITE), g_postedMsgs[1].opcode);
-    EXPECT_EQ(1U, g_postedMsgs[1].dataCount);
+    EXPECT_EQ(1U, g_postedMsgs[1].data_count);
     ASSERT_EQ(3U, g_postedMsgs[0].addrs.size());
     EXPECT_EQ(reinterpret_cast<uint64_t>(data[0]), g_postedMsgs[0].addrs[0]);
     EXPECT_EQ(reinterpret_cast<uint64_t>(data[1]), g_postedMsgs[0].addrs[1]);
@@ -531,9 +531,9 @@ TEST_F(UrmaTxOpsTest, WriteV_SmallBatch_FlushedWhenIovCountExceedsThreshold)
     /* [iov0, iov1] 一批, [iov2, iov3] 一批, 每批 200B */
     ASSERT_EQ(2U, g_postedMsgs.size());
     EXPECT_EQ(static_cast<uint64_t>(WRITE_IN_BAND), g_postedMsgs[0].opcode);
-    EXPECT_EQ(200U, g_postedMsgs[0].dataCount);
+    EXPECT_EQ(200U, g_postedMsgs[0].data_count);
     EXPECT_EQ(static_cast<uint64_t>(WRITE_IN_BAND), g_postedMsgs[1].opcode);
-    EXPECT_EQ(200U, g_postedMsgs[1].dataCount);
+    EXPECT_EQ(200U, g_postedMsgs[1].data_count);
 
     auto *ctrl1 = reinterpret_cast<UrmaCtrlMessage *>(g_send_buf);
     EXPECT_EQ(0, memcmp(ctrl1->small_io.data, data[0], 100));
@@ -575,7 +575,7 @@ TEST_F(UrmaTxOpsTest, WriteV_MixedLargeSmallIov_PreservesWireOrder)
     ASSERT_EQ(1U, g_postedMsgs[0].addrs.size());
     EXPECT_EQ(reinterpret_cast<uint64_t>(large1), g_postedMsgs[0].addrs[0]);
     EXPECT_EQ(static_cast<uint64_t>(WRITE_IN_BAND), g_postedMsgs[1].opcode);
-    EXPECT_EQ(static_cast<uint32_t>(sizeof(small)), g_postedMsgs[1].dataCount);
+    EXPECT_EQ(static_cast<uint32_t>(sizeof(small)), g_postedMsgs[1].data_count);
     EXPECT_EQ(static_cast<uint64_t>(PRE_WRITE), g_postedMsgs[2].opcode);
     ASSERT_EQ(1U, g_postedMsgs[2].addrs.size());
     EXPECT_EQ(reinterpret_cast<uint64_t>(large2), g_postedMsgs[2].addrs[0]);
@@ -609,7 +609,7 @@ TEST_F(UrmaTxOpsTest, WriteV_TypeSwitch_FlushesSingleIovBatches)
     ASSERT_EQ(1U, g_postedMsgs[0].addrs.size());
     EXPECT_EQ(reinterpret_cast<uint64_t>(large), g_postedMsgs[0].addrs[0]);
     EXPECT_EQ(static_cast<uint64_t>(WRITE_IN_BAND), g_postedMsgs[1].opcode);
-    EXPECT_EQ(static_cast<uint32_t>(sizeof(small)), g_postedMsgs[1].dataCount);
+    EXPECT_EQ(static_cast<uint32_t>(sizeof(small)), g_postedMsgs[1].data_count);
 }
 
 /* 零分配区间的求和锚点: 大包批区间 [大, null(len>0)] 夹杂 null 项时, 区间求和
@@ -643,7 +643,7 @@ TEST_F(UrmaTxOpsTest, WriteV_NullIovInsideBatch_DoesNotInflateReturn)
     ASSERT_EQ(1U, g_postedMsgs[0].addrs.size());
     EXPECT_EQ(reinterpret_cast<uint64_t>(large), g_postedMsgs[0].addrs[0]);
     EXPECT_EQ(static_cast<uint64_t>(WRITE_IN_BAND), g_postedMsgs[1].opcode);
-    EXPECT_EQ(static_cast<uint32_t>(sizeof(small)), g_postedMsgs[1].dataCount);
+    EXPECT_EQ(static_cast<uint32_t>(sizeof(small)), g_postedMsgs[1].data_count);
 }
 
 TEST_F(UrmaTxOpsTest, WriteV_LargeIo_PostWriteImmFail_ReturnsEagain)

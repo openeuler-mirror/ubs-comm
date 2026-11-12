@@ -94,8 +94,8 @@ public:
      * @brief Select a context by policy
      */
     UrmaContextPtr SelectContext(UrmaPortSelectionPolicy policy, int32_t *selected_index = nullptr,
-                                  const UrmaContextHealthEntry *context_health = nullptr,
-                                  uint32_t context_count = 0) noexcept;
+                                 const UrmaContextHealthEntry *context_health = nullptr,
+                                 uint32_t context_count = 0) noexcept;
 
 private:
     void InitSortedContexts() noexcept;
@@ -103,15 +103,15 @@ private:
     void InitCpuInfo() noexcept;
 
 private:
-    std::mutex mutex_;                                                        /* mutex for protect all members */
-    bool inited_ = false;                                                     /* init flag */
-    int16_t logic_cpu_id_ = 0;                                                /* which logic cpu this process running on */
-    int16_t physical_cpu_id_ = 0;                                             /* which physical cpu this process running on */
-    int16_t numa_node_id_ = 0;                                                /* which numa node this process running on */
-    std::map<std::pair<std::string, uint32_t>, UrmaContextPtr> contexts_;     /* eidIndex to context map */
-    std::vector<UrmaContextPtr> sorted_contexts_;                             /* sorted contexts */
+    std::mutex mutex_;            /* mutex for protect all members */
+    bool inited_ = false;         /* init flag */
+    int16_t logic_cpu_id_ = 0;    /* which logic cpu this process running on */
+    int16_t physical_cpu_id_ = 0; /* which physical cpu this process running on */
+    int16_t numa_node_id_ = 0;    /* which numa node this process running on */
+    std::map<std::pair<std::string, uint32_t>, UrmaContextPtr> contexts_; /* eidIndex to context map */
+    std::vector<UrmaContextPtr> sorted_contexts_;                         /* sorted contexts */
     uint64_t select_point_{0};
-    const bool SKIP_PRIMARY_EID = true;                                       /* skip primary eid */
+    const bool SKIP_PRIMARY_EID = true; /* skip primary eid */
 };
 using UrmaContextPoolPtr = Ref<UrmaContextPool>;
 
@@ -244,11 +244,12 @@ ALWAYS_INLINE void UrmaContextPool::UnInit() noexcept
 ALWAYS_INLINE void UrmaContextPool::InitSortedContexts() noexcept
 {
     const std::string my_preferred_udma_device_name = "udmac" + std::to_string(physical_cpu_id_);
-    UBS_VLOG_TRACE("preferred device prefix(%s), context pool size(%d),  physical_cpu id(%d), logic_cpu id(%d), numa_node id(%d)",
-                   my_preferred_udma_device_name.c_str(), contexts_.size(), physical_cpu_id_, logic_cpu_id_, numa_node_id_);
-    std::vector<UrmaContextPtr> candidateOnSameChip;
+    UBS_VLOG_TRACE(
+        "preferred device prefix(%s), context pool size(%d),  physical_cpu id(%d), logic_cpu id(%d), numa_node id(%d)",
+        my_preferred_udma_device_name.c_str(), contexts_.size(), physical_cpu_id_, logic_cpu_id_, numa_node_id_);
+    std::vector<UrmaContextPtr> candidate_on_same_chip;
     std::vector<UrmaContextPtr> candidateOnDifferentChip;
-    candidateOnSameChip.reserve(contexts_.size());
+    candidate_on_same_chip.reserve(contexts_.size());
     candidateOnDifferentChip.reserve(contexts_.size());
 
     uint32_t first_eid_index = UINT32_MAX;
@@ -286,14 +287,13 @@ ALWAYS_INLINE void UrmaContextPool::InitSortedContexts() noexcept
             UBS_VLOG_TRACE("Added dev(%s) eid_idx(%d) into different chip candidate list", dev_name.c_str(), eid_index);
         } else {
             item.second->SetAffinity(true);
-            candidateOnSameChip.emplace_back(item.second);
+            candidate_on_same_chip.emplace_back(item.second);
             UBS_VLOG_TRACE("Added dev(%s) eid_idx(%d) into same chip candidate list", dev_name.c_str(), eid_index);
         }
     }
-    select_point_ = candidateOnSameChip.empty() ? 0 : numa_node_id_ % candidateOnSameChip.size();
-    sorted_contexts_.swap(candidateOnSameChip);
-    sorted_contexts_.insert(sorted_contexts_.end(),
-                           candidateOnDifferentChip.begin(), candidateOnDifferentChip.end());
+    select_point_ = candidate_on_same_chip.empty() ? 0 : numa_node_id_ % candidate_on_same_chip.size();
+    sorted_contexts_.swap(candidate_on_same_chip);
+    sorted_contexts_.insert(sorted_contexts_.end(), candidateOnDifferentChip.begin(), candidateOnDifferentChip.end());
 }
 
 ALWAYS_INLINE Result UrmaContextPool::GetContext(const std::string &devName, uint32_t eidIndex,
@@ -365,8 +365,8 @@ ALWAYS_INLINE void UrmaContextPool::InitCpuInfo() noexcept
 
     /* step3: get numa node id by logic cpu id (sysfs: /sys/devices/system/node/nodeK/cpuN) */
     for (int16_t node = 0; node < 64; ++node) { /* 64 is enough for most servers */
-        std::string nodeCpuPath = "/sys/devices/system/node/node" + std::to_string(node) +
-                                  "/cpu" + std::to_string(logic_cpu_id_);
+        std::string nodeCpuPath =
+            "/sys/devices/system/node/node" + std::to_string(node) + "/cpu" + std::to_string(logic_cpu_id_);
         struct stat st;
         if (stat(nodeCpuPath.c_str(), &st) == 0) {
             numa_node_id_ = node;
@@ -377,8 +377,8 @@ ALWAYS_INLINE void UrmaContextPool::InitCpuInfo() noexcept
 }
 
 inline UrmaContextPtr UrmaContextPool::SelectContext(UrmaPortSelectionPolicy policy, int32_t *selected_index,
-                                                      const UrmaContextHealthEntry *context_health,
-                                                      uint32_t context_count) noexcept
+                                                     const UrmaContextHealthEntry *context_health,
+                                                     uint32_t context_count) noexcept
 {
     uint32_t context_size = sorted_contexts_.size();
     if (context_health != nullptr && context_count > 0) {
@@ -395,7 +395,8 @@ inline UrmaContextPtr UrmaContextPool::SelectContext(UrmaPortSelectionPolicy pol
         auto ctx = sorted_contexts_[i];
         bool isBad = ctx->IsBadPort();
         if (context_health != nullptr && i < context_count) {
-            UBS_VLOG_TRACE("Context select info, peer_eid_index: %d, peer_context_bad: %d, local_eid_index: %d, local_context_bad: %d",
+            UBS_VLOG_TRACE("Context select info, peer_eid_index: %d, peer_context_bad: %d, local_eid_index: %d, "
+                           "local_context_bad: %d",
                            context_health[i].eid_index, context_health[i].is_bad, ctx->EidInfo().eid_index, isBad);
             if (context_health[i].is_bad) {
                 continue;
@@ -431,8 +432,9 @@ inline UrmaContextPtr UrmaContextPool::SelectContext(UrmaPortSelectionPolicy pol
     if (selected_index != nullptr) {
         *selected_index = contextsIndexes[pos];
         if (context_health != nullptr) {
-            UBS_VLOG_DEBUG("Selected context success, pos: %d, selected_index: %d, peer_eid: %d, local_eid: %d",
-                          pos, *selected_index, context_health[*selected_index].eid_index, optionalContexts[pos]->EidInfo().eid_index);
+            UBS_VLOG_DEBUG("Selected context success, pos: %d, selected_index: %d, peer_eid: %d, local_eid: %d", pos,
+                           *selected_index, context_health[*selected_index].eid_index,
+                           optionalContexts[pos]->EidInfo().eid_index);
         }
     }
     return optionalContexts[pos];

@@ -8,8 +8,8 @@
  * IMPLIED, INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT, MERCHANTABILITY OR FIT FOR A PARTICULAR PURPOSE.
  * See the Mulan PSL v2 for more details.
  */
-#ifndef UBS_COMM_URMA_TX_PLAN_H
-#define UBS_COMM_URMA_TX_PLAN_H
+#ifndef UBS_COMM_URMA_DATA_TX_PLAN_H
+#define UBS_COMM_URMA_DATA_TX_PLAN_H
 
 #include <sys/uio.h>
 #include <cstddef>
@@ -25,26 +25,26 @@ namespace urma {
 enum class TxBatchType : uint8_t {
     INLINE = 0, /* Small path: ctrl header + payload copied inline into send_buf, WRITE_IN_BAND (WriteInline) */
     LARGE = 1,  /* Large path: page-buffer descriptors + PRE_WRITE, receiver pulls via RDMA READ (WriteLargePath) */
-    COMPOSE = 3 /* Compose batch: one PRE_WRITE_COMPOSE message mixing inline tiny IO and page-buffer large IO */
+    COMPOSE = 2 /* Compose batch: one PRE_WRITE_COMPOSE message mixing inline tiny IO and page-buffer large IO */
 };
 
 /*
- * Send plan entry: logical format [endPos, type].
- * The plan splits the whole iov array in order: the first batch spans [0, endPos), each later
- * batch spans [previous endPos, this endPos); batches are back-to-back and never overlap.
- * The input is the preprocessed valid-iov list (`DataTxPreprocess::realIov`), so intervals never
+ * Send plan entry: logical format [end_pos, type].
+ * The plan splits the whole iov array in order: the first batch spans [0, end_pos), each later
+ * batch spans [previous end_pos, this end_pos); batches are back-to-back and never overlap.
+ * The input is the preprocessed valid-iov list (`DataTxPreprocess::real_iov`), so intervals never
  * carry null/empty entries.
  * bytes is the valid-byte total of the batch accumulated during the same pass, saving the executor
  * a second scan.
  */
 struct TxBatch {
-    int16_t endPos;   /* End position of this batch (exclusive iov index); writev IOV_MAX=1024 fits int16 */
+    int16_t end_pos;  /* End position of this batch (exclusive iov index); writev IOV_MAX=1024 fits int16 */
     TxBatchType type; /* Send type of this batch */
-    size_t bytes;     /* Valid-byte total of this batch (derived data) */
+    uint32_t bytes;   /* Valid-byte total of this batch (derived data) */
     /* COMPOSE only: control-message byte estimate (header + slice headers + inline data) and the
      * number of page-buffer slices, precomputed by the builder so WriteCompose needs one pass. */
-    uint32_t rawBytes = 0;
-    uint16_t largeCount = 0;
+    uint32_t bytes_to_be_copied = 0;
+    uint16_t large_count = 0;
 };
 
 /*
@@ -58,9 +58,9 @@ struct TxBatch {
  * same-thread nested calls.
  *
  * Merged iov view: builders that rewrite the caller's list (MergeTxPlanBuilder) store the
- * coalesced entries in mergedIovs and leave mergedCount > 0; the plan batches then index into that
+ * coalesced entries in merged_iovs and leave merged_count > 0; the plan batches then index into that
  * view instead of the caller's array. Builders that plan the caller's list as-is
- * (ThresholdTxPlanBuilder) leave mergedCount == 0.
+ * (ThresholdTxPlanBuilder) leave merged_count == 0.
  */
 class TxPlan {
 public:
@@ -75,35 +75,38 @@ public:
 
     void Reset() noexcept;
 
-    void Append(int16_t endPos, TxBatchType type, size_t bytes, uint32_t rawBytes = 0, uint16_t largeCount = 0) noexcept
+    void Append(int16_t end_pos, TxBatchType type, uint32_t bytes, uint32_t bytes_to_be_copied = 0,
+                uint16_t large_count = 0) noexcept
     {
         /* Capacity safety: see the TxPlan class comment: batch count <= valid iov count <=
          * UrmaSetting::MAX_TX_IOV_CNT, no bounds check needed */
         TxBatch &batch = batches[count];
-        batch.endPos = endPos;
+        batch.end_pos = end_pos;
         batch.type = type;
         batch.bytes = bytes;
-        batch.rawBytes = rawBytes;
-        batch.largeCount = largeCount;
+        batch.bytes_to_be_copied = bytes_to_be_copied;
+        batch.large_count = large_count;
         ++count;
     }
 
     TxBatch batches[UrmaSetting::MAX_TX_IOV_CNT];
-    int32_t count = 0;     /* Generated batch count */
-    size_t totalBytes = 0; /* Valid-byte total of the whole list */
+    int32_t count = 0;      /* Generated batch count */
+    size_t total_bytes = 0; /* Valid-byte total of the whole list */
 
+#if UBS_ENABLE_MERGE_TX_PLAN
     /* Coalesced iov view; filled only by builders that rewrite the list (see class comment).
-     * Capacity: every merged entry absorbs at least one valid iov, so mergedCount <= valid
+     * Capacity: every merged entry absorbs at least one valid iov, so merged_count <= valid
      * iov count <= UrmaSetting::MAX_TX_IOV_CNT. */
-    struct iovec mergedIovs[UrmaSetting::MAX_TX_IOV_CNT];
-    int32_t mergedCount = 0;  /* 0: plan indexes the caller's array; > 0: plan indexes mergedIovs */
-    bool mergeRepack = false; /* Merge builder: LARGE batches must repack via WriteLargeIO */
+    struct iovec merged_iovs[UrmaSetting::MAX_TX_IOV_CNT];
+    int32_t merged_count = 0;  /* 0: plan indexes the caller's array; > 0: plan indexes merged_iovs */
+    bool merge_repack = false; /* Merge builder: LARGE batches must repack via WriteLargeIO */
+#endif
 };
 
 /*
  * Send plan generation interface: splits the whole iov array and produces the ordered batch cuts
  * taken by the executor (UrmaTxOps::ExecuteTxPlan). Must finish in a single pass and accumulate
- * totalBytes along the way. Future scenarios (priority scheduling, adaptive fusion, etc.) provide
+ * total_bytes along the way. Future scenarios (priority scheduling, adaptive fusion, etc.) provide
  * their own implementations.
  * Contract: Build resets the plan and generates from scratch; returns false when the strategy
  * cannot handle the input. iovcnt is defensively clamped to MAX_TX_IOV_CNT here; in the normal
@@ -127,7 +130,7 @@ public:
  * pays off for the brpc block layout, so it stays opt-in via UBS_TX_PLAN_MODE=merge.
  * Only auto-mode selections are counted in the _URMA_TPS_* tracepoints.
  */
-TxPlanBuilder *SelectTxPlanBuilder(size_t tinyCnt, size_t smallCnt, size_t mediumCnt, size_t totalCnt) noexcept;
+TxPlanBuilder *SelectTxPlanBuilder(size_t tiny_cnt, size_t small_cnt, size_t medium_cnt, size_t total_cnt) noexcept;
 
 /*
  * Default plan implementation: threshold-based splitting, entry-by-entry equivalent to the
@@ -148,6 +151,7 @@ private:
     ThresholdTxPlanBuilder() = default;
 };
 
+#if UBS_ENABLE_MERGE_TX_PLAN
 /*
  * Mini-block merge implementation: accumulate the caller's iov list into mini-block (64KB by
  * default) sized batches, ALL sent via the large path. Two stages:
@@ -179,6 +183,7 @@ public:
 private:
     MergeTxPlanBuilder() = default;
 };
+#endif /* UBS_ENABLE_MERGE_TX_PLAN */
 
 /*
  * Compose implementation: pack one writev into one or more PRE_WRITE_COMPOSE messages. In each
@@ -189,8 +194,7 @@ private:
  * Per message limits (runtime configurable): large-IO bytes <= UBS_COMPOSE_MAX_LARGE_64K_UNITS
  * * 64KB (default 16 -> 1MB) and send_buf occupancy <= UBS_COMPOSE_MAX_SEND_BUF_UNITS * 128B
  * (default 8 -> 1KB, including every slice header and inline payload). If any iov is outside the
- * pool the whole plan falls back to ThresholdTxPlanBuilder; an iov larger than one mini block
- * payload is rejected (Build returns false). The first slice type goes into
+ * pool the whole plan falls back to ThresholdTxPlanBuilder. The first slice type goes into
  * UrmaMessageHead::reserved (low 2 bits); every later type is carried by the previous slice's
  * `next` field.
  */
@@ -207,14 +211,13 @@ public:
 private:
     ComposeTxPlanBuilder() noexcept;
 
-    /* Lifetime-constant limits (pool / UrmaSetting are fixed after init). */
-    size_t blockPayload_{0}; /* usable payload of one mini block */
-    size_t sendLimit_{0};    /* send_buf bytes per COMPOSE message */
-    size_t largeLimit_{0};   /* large-IO bytes per COMPOSE message */
+    /* Lifetime-constant limits (UrmaSetting is fixed after init). */
+    size_t sendLimit_{0};  /* send_buf bytes per COMPOSE message */
+    size_t largeLimit_{0}; /* large-IO bytes per COMPOSE message */
 };
 
 } // namespace urma
 } // namespace ubs
 } // namespace ock
 
-#endif // UBS_COMM_URMA_TX_PLAN_H
+#endif // UBS_COMM_URMA_DATA_TX_PLAN_H

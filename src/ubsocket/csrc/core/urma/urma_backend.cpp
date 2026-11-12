@@ -155,7 +155,6 @@ void UrmaBackend::UnInit() noexcept
         return;
     }
 
-
     ClearPendingClose();
 
     UnInitInner();
@@ -382,7 +381,8 @@ Result UrmaBackend::InitPollerSet() noexcept
     options.polling_type = UrmaSetting::UBS_POLLER_BUSY_POLLING ? BUSY_POLLING : EVENT_POLLING;
     options.poller_count_per_context = UrmaSetting::UBS_POLLER_COUNT;
     options.jfc_depth = UrmaSetting::UBS_POLLER_CQ_DEPTH;
-    options.cqe_handler = std::bind(&UrmaBackend::HandleCqe, this, std::placeholders::_1, std::placeholders::_2, std::placeholders::_3);
+    options.cqe_handler =
+        std::bind(&UrmaBackend::HandleCqe, this, std::placeholders::_1, std::placeholders::_2, std::placeholders::_3);
 
     auto result = tmp_poller_set->Init(options);
     if (result != UBS_OK) {
@@ -597,8 +597,8 @@ bool UrmaBackend::TakeFdPlaceholder(int fd) noexcept
     static const int devnull_fd = LibcApi::open("/dev/null", O_RDWR | O_CLOEXEC);
     if (devnull_fd < 0) {
         const int openErrno = errno;
-        UBS_VLOG_WARN("open /dev/null for fd(%d) placeholder failed (errno=%d), degrade to no placeholder",
-                      fd, openErrno);
+        UBS_VLOG_WARN("open /dev/null for fd(%d) placeholder failed (errno=%d), degrade to no placeholder", fd,
+                      openErrno);
         return false;
     }
 
@@ -703,8 +703,9 @@ void UrmaBackend::HandleErrorCqe(urma_cr_t *cr)
         if (sock == nullptr) {
             ReleasePendingClose(sock_fd);
         }
-        UBS_VLOG_TRACE("handle error cr failed for fd invalid: status=%u, user_ctx=0x%lx, op_code=%u, flag=0x%hhx, fd: %d",
-                cr->status, cr->user_ctx, cr->opcode, cr->flag.value, sock_fd);
+        UBS_VLOG_TRACE(
+            "handle error cr failed for fd invalid: status=%u, user_ctx=0x%lx, op_code=%u, flag=0x%hhx, fd: %d",
+            cr->status, cr->user_ctx, cr->opcode, cr->flag.value, sock_fd);
         return;
     }
 
@@ -714,14 +715,14 @@ void UrmaBackend::HandleErrorCqe(urma_cr_t *cr)
         /* 上一连接的晚到错误 CQE 属预期内 (fd 复用/teardown flush): 不污染新 socket 状态,
          * TRACE 级避免风暴刷屏 */
         UBS_VLOG_WARN("drop stale error cqe for fd(%d) gen mismatch: ctx_gen=%u cur_gen=%u status=%u", sock_fd,
-                       static_cast<unsigned>(cr_context.gen), static_cast<unsigned>(urma_sock->CqeGeneration()),
-                       static_cast<unsigned>(cr->status));
+                      static_cast<unsigned>(cr_context.gen), static_cast<unsigned>(urma_sock->CqeGeneration()),
+                      static_cast<unsigned>(cr->status));
         return;
     }
     if (cr_context.type == KEEP_ALIVE_PROBE) {
         // no need switch route for keep_alive probe
-        UBS_VLOG_WARN("handle error cr for keepalive probe: status=%u, user_ctx=0x%lx, op_code=%u, flag=0x%hhx", cr->status,
-                      cr->user_ctx, cr->opcode, cr->flag.value);
+        UBS_VLOG_WARN("handle error cr for keepalive probe: status=%u, user_ctx=0x%lx, op_code=%u, flag=0x%hhx",
+                      cr->status, cr->user_ctx, cr->opcode, cr->flag.value);
         return;
     }
     if (cr->flag.bs.s_r != 0 && cr->opcode == URMA_CR_OPC_WRITE_WITH_IMM) {
@@ -740,16 +741,17 @@ void UrmaBackend::HandleErrorCqe(urma_cr_t *cr)
         case URMA_CR_LOC_ACCESS_ERR:
         case URMA_CR_ACK_TIMEOUT_ERR:
         case URMA_CR_RNR_RETRY_CNT_EXC_ERR:
-        case URMA_CR_LOC_DATA_POISON:
-        {
+        case URMA_CR_LOC_DATA_POISON: {
             if (!urma_sock->LinkSwitchEnable()) {
                 UBS_VLOG_ERR("handle error cr: status=%u, user_ctx=0x%lx, op_code=%u, flag=0x%hhx, fd: %d", cr->status,
                              cr->user_ctx, cr->opcode, cr->flag.value, sock_fd);
                 break;
             }
             if (urma_sock->State() == SocketState::SOCK_STAT_BROKEN) {
-                UBS_VLOG_TRACE("handle error cr success: status=%u, user_ctx=0x%lx, op_code=%u, flag=0x%hhx, fd=%d, sender_type=%d", cr->status,
-                               cr->user_ctx, cr->opcode, cr->flag.value, sock_fd, static_cast<int>(cr_context.type));
+                UBS_VLOG_TRACE("handle error cr success: status=%u, user_ctx=0x%lx, op_code=%u, flag=0x%hhx, fd=%d, "
+                               "sender_type=%d",
+                               cr->status, cr->user_ctx, cr->opcode, cr->flag.value, sock_fd,
+                               static_cast<int>(cr_context.type));
                 break;
             }
             /* 局部持有 Ref 快照: 判空与 RecordPortError 针对同一对象, Ref 拷贝自带保活 */
@@ -768,9 +770,10 @@ void UrmaBackend::HandleErrorCqe(urma_cr_t *cr)
             urma_sock->State(SocketState::SOCK_STAT_BROKEN);
             LibcApi::shutdown(urma_sock->Fd(), SHUT_RD);
             urma_sock->NotifySocketReadable();
-            UBS_VLOG_WARN("handle error cr for channel broken: status=%u, user_ctx=0x%lx, op_code=%u, flag=0x%hhx, fd=%d, sender_type=%d, conn_id=%lu", cr->status,
-                           cr->user_ctx, cr->opcode, cr->flag.value, sock_fd, static_cast<int>(cr_context.type),
-                           (unsigned long)urma_sock->GetConnId());
+            UBS_VLOG_WARN("handle error cr for channel broken: status=%u, user_ctx=0x%lx, op_code=%u, flag=0x%hhx, "
+                          "fd=%d, sender_type=%d, conn_id=%lu",
+                          cr->status, cr->user_ctx, cr->opcode, cr->flag.value, sock_fd,
+                          static_cast<int>(cr_context.type), (unsigned long)urma_sock->GetConnId());
             break;
         }
 
@@ -831,9 +834,10 @@ Result UrmaBackend::HandleCqe(uint32_t flags, int cr_count, urma_cr_t *cr)
                     if (UNLIKELY(cr_context.gen != urma_sock->CqeGeneration())) {
                         /* fd 复用后世代不同: 旧连接的 ctrl 完成 CQE 不得在新 socket 上
                          * 按其 seq_no 释放 ctrl 槽, 否则会污染新连接的 send_buf_ 记账 */
-                        UBS_VLOG_WARN("drop ctrl-send-done cqe for fd(%d) gen mismatch: ctx_gen=%u cur_gen=%u seq_no=%u",
-                                       static_cast<int>(cr_context.fd), static_cast<unsigned>(cr_context.gen),
-                                       static_cast<unsigned>(urma_sock->CqeGeneration()), cr_context.seq_no);
+                        UBS_VLOG_WARN(
+                            "drop ctrl-send-done cqe for fd(%d) gen mismatch: ctx_gen=%u cur_gen=%u seq_no=%u",
+                            static_cast<int>(cr_context.fd), static_cast<unsigned>(cr_context.gen),
+                            static_cast<unsigned>(urma_sock->CqeGeneration()), cr_context.seq_no);
                         continue;
                     }
                     urma_sock->OnPostCtrlOnlyNotificationFinished(cr_context.seq_no);
@@ -858,9 +862,9 @@ Result UrmaBackend::HandleCqe(uint32_t flags, int cr_count, urma_cr_t *cr)
                 }
                 if (UNLIKELY(cr_context.gen != urma_sock->CqeGeneration())) {
                     /* fd 复用后世代不同: 丢弃上一连接的晚到 READ 完成 CQE */
-                    UBS_VLOG_WARN("drop read-done cqe for fd(%d) gen mismatch: ctx_gen=%u cur_gen=%u seq_no=%u", sock_fd,
-                                   static_cast<unsigned>(cr_context.gen), static_cast<unsigned>(urma_sock->CqeGeneration()),
-                                   seq_no);
+                    UBS_VLOG_WARN("drop read-done cqe for fd(%d) gen mismatch: ctx_gen=%u cur_gen=%u seq_no=%u",
+                                  sock_fd, static_cast<unsigned>(cr_context.gen),
+                                  static_cast<unsigned>(urma_sock->CqeGeneration()), seq_no);
                     continue;
                 }
                 urma_sock->DataReadFinished(seq_no);
@@ -893,7 +897,7 @@ Result UrmaBackend::HandleCqe(uint32_t flags, int cr_count, urma_cr_t *cr)
             if (UNLIKELY(cr_context.gen != urma_sock->CqeGeneration())) {
                 /* fd 复用后世代不同: 丢弃上一连接的晚到 WRITE_WITH_IMM CQE */
                 UBS_VLOG_WARN("drop recv-imm cqe for fd(%d) gen mismatch: ctx_gen=%u cur_gen=%u", fd,
-                               static_cast<unsigned>(cr_context.gen), static_cast<unsigned>(urma_sock->CqeGeneration()));
+                              static_cast<unsigned>(cr_context.gen), static_cast<unsigned>(urma_sock->CqeGeneration()));
                 continue;
             }
             urma_sock->PostEmptyRecvWorkerRecords();
@@ -920,9 +924,13 @@ Result UrmaBackend::CreateTxOps(SocketType value, const SocketPtr &sock, DataTxO
      * COMPOSE = mixed inline/descriptor messages. AUTO (the default) is selected per writev in
      * WriteVOnce via SelectTxPlanBuilder; the threshold builder here is only a placeholder. */
     TxPlanBuilder *builder = nullptr;
+#if UBS_ENABLE_MERGE_TX_PLAN
     if (UrmaSetting::UBS_TX_PLAN_MODE == TxPlanMode::MERGE) {
         builder = &MergeTxPlanBuilder::Instance();
     } else if (UrmaSetting::UBS_TX_PLAN_MODE == TxPlanMode::COMPOSE) {
+#else
+    if (UrmaSetting::UBS_TX_PLAN_MODE == TxPlanMode::COMPOSE) {
+#endif
         builder = &ComposeTxPlanBuilder::Instance();
     } else {
         builder = &ThresholdTxPlanBuilder::Instance();

@@ -18,11 +18,11 @@
 #include <vector>
 
 #include "core/urma/urma_backend.h"
+#include "core/urma/urma_data_tx_plan.h"
 #include "core/urma/urma_data_tx_preprocess.h"
 #include "core/urma/urma_io_buf_pool.h"
 #include "core/urma/urma_setting.h"
 #include "core/urma/urma_socket_types.h"
-#include "core/urma/urma_tx_plan.h"
 #include "iobuf/ubsocket_iobuf.h"
 
 using namespace ock::ubs;
@@ -35,7 +35,7 @@ std::vector<char> g_storage(1U << 20U, 'x'); /* backing storage for iov bases (c
 
 /* One-time allocator init so FixedAllocator::InRange() does not log "Not initialized".
  * The fake storage is outside the pool range, so Prepare() marks it out of range; compose
- * tests set DataTxPreprocess::allInRange explicitly. */
+ * tests set DataTxPreprocess::all_in_range explicitly. */
 void InitFakePoolOnce()
 {
     static bool inited = false;
@@ -70,14 +70,14 @@ protected:
 
         auto &pre = DataTxPreprocess::GetInstance();
         pre.pool = &g_pool;
-        pre.allInRange = true;
+        pre.all_in_range = true;
     }
 
     void TearDown() override
     {
         auto &pre = DataTxPreprocess::GetInstance();
         pre.pool = nullptr;
-        pre.allInRange = true;
+        pre.all_in_range = true;
         GlobalMockObject::verify();
     }
 
@@ -128,6 +128,7 @@ TEST_F(UrmaComposePlanTest, Select_EmptyInput_UsesThreshold)
 
 TEST_F(UrmaComposePlanTest, Select_NeverReturnsMerge)
 {
+#if UBS_ENABLE_MERGE_TX_PLAN
     /* MERGE is opt-in only (UBS_TX_PLAN_MODE=merge); AUTO must never pick it */
     for (size_t tiny = 0; tiny <= 100; tiny += 10) {
         for (size_t small = 0; tiny + small <= 100; small += 10) {
@@ -139,6 +140,7 @@ TEST_F(UrmaComposePlanTest, Select_NeverReturnsMerge)
             }
         }
     }
+#endif
 }
 
 TEST_F(UrmaComposePlanTest, Select_NinetyPercentBoundaryIsExclusive)
@@ -155,7 +157,7 @@ TEST_F(UrmaComposePlanTest, ComposeBuild_EmptyInput_ProducesEmptyPlan)
     TxPlan &plan = TxPlan::Local();
     EXPECT_TRUE(ComposeTxPlanBuilder::Instance().Build(nullptr, 0, plan));
     EXPECT_EQ(0, plan.count);
-    EXPECT_EQ(0U, plan.totalBytes);
+    EXPECT_EQ(0U, plan.total_bytes);
 }
 
 TEST_F(UrmaComposePlanTest, ComposeBuild_TinySlicesAreInlinedInOneMessage)
@@ -170,10 +172,10 @@ TEST_F(UrmaComposePlanTest, ComposeBuild_TinySlicesAreInlinedInOneMessage)
     ASSERT_TRUE(ComposeTxPlanBuilder::Instance().Build(iov, 5, plan));
     ASSERT_EQ(1, plan.count);
     EXPECT_EQ(TxBatchType::COMPOSE, plan.batches[0].type);
-    EXPECT_EQ(5, plan.batches[0].endPos);
-    EXPECT_EQ(500U, plan.totalBytes);
-    EXPECT_EQ(0U, plan.batches[0].largeCount);
-    EXPECT_EQ(sizeof(UrmaMessageHead) + 5U * (sizeof(ComposeDataSlice) + 100U), plan.batches[0].rawBytes);
+    EXPECT_EQ(5, plan.batches[0].end_pos);
+    EXPECT_EQ(500U, plan.total_bytes);
+    EXPECT_EQ(0U, plan.batches[0].large_count);
+    EXPECT_EQ(sizeof(UrmaMessageHead) + 5U * (sizeof(ComposeDataSlice) + 100U), plan.batches[0].bytes_to_be_copied);
 }
 
 TEST_F(UrmaComposePlanTest, ComposeBuild_MixedTinyAndLargeSlices)
@@ -187,10 +189,10 @@ TEST_F(UrmaComposePlanTest, ComposeBuild_MixedTinyAndLargeSlices)
     TxPlan &plan = TxPlan::Local();
     ASSERT_TRUE(ComposeTxPlanBuilder::Instance().Build(iov, 2, plan));
     ASSERT_EQ(1, plan.count);
-    EXPECT_EQ(5060U, plan.totalBytes);
-    EXPECT_EQ(1U, plan.batches[0].largeCount);
+    EXPECT_EQ(5060U, plan.total_bytes);
+    EXPECT_EQ(1U, plan.batches[0].large_count);
     EXPECT_EQ(sizeof(UrmaMessageHead) + (sizeof(ComposeDataSlice) + 60U) + sizeof(ComposePtrSlice),
-              plan.batches[0].rawBytes);
+              plan.batches[0].bytes_to_be_copied);
 }
 
 TEST_F(UrmaComposePlanTest, ComposeBuild_SplitsWhenSendBufLimitReached)
@@ -205,13 +207,13 @@ TEST_F(UrmaComposePlanTest, ComposeBuild_SplitsWhenSendBufLimitReached)
     TxPlan &plan = TxPlan::Local();
     ASSERT_TRUE(ComposeTxPlanBuilder::Instance().Build(iov, 20, plan));
     ASSERT_EQ(3, plan.count);
-    EXPECT_EQ(9, plan.batches[0].endPos);
-    EXPECT_EQ(18, plan.batches[1].endPos);
-    EXPECT_EQ(20, plan.batches[2].endPos);
-    EXPECT_EQ(2000U, plan.totalBytes);
+    EXPECT_EQ(9, plan.batches[0].end_pos);
+    EXPECT_EQ(18, plan.batches[1].end_pos);
+    EXPECT_EQ(20, plan.batches[2].end_pos);
+    EXPECT_EQ(2000U, plan.total_bytes);
     for (int i = 0; i < plan.count; ++i) {
         EXPECT_EQ(TxBatchType::COMPOSE, plan.batches[i].type);
-        EXPECT_LE(plan.batches[i].rawBytes, 8U * 128U);
+        EXPECT_LE(plan.batches[i].bytes_to_be_copied, 8U * 128U);
     }
 }
 
@@ -228,20 +230,24 @@ TEST_F(UrmaComposePlanTest, ComposeBuild_SplitsWhenLargePayloadLimitReached)
     TxPlan &plan = TxPlan::Local();
     ASSERT_TRUE(ComposeTxPlanBuilder::Instance().Build(iov.data(), static_cast<int>(iov.size()), plan));
     ASSERT_EQ(2, plan.count);
-    EXPECT_EQ(16, plan.batches[0].endPos);
-    EXPECT_EQ(16U, plan.batches[0].largeCount);
-    EXPECT_EQ(1U, plan.batches[1].largeCount);
-    EXPECT_EQ(iov.size() * payload, plan.totalBytes);
+    EXPECT_EQ(16, plan.batches[0].end_pos);
+    EXPECT_EQ(16U, plan.batches[0].large_count);
+    EXPECT_EQ(1U, plan.batches[1].large_count);
+    EXPECT_EQ(iov.size() * payload, plan.total_bytes);
 }
 
-TEST_F(UrmaComposePlanTest, ComposeBuild_RejectsIovLargerThanMiniBlockPayload)
+TEST_F(UrmaComposePlanTest, ComposeBuild_AcceptsIovLargerThanMiniBlockPayload)
 {
     struct iovec iov = {};
     iov.iov_base = g_storage.data();
     iov.iov_len = MiniBlockPayload() + 1;
 
     TxPlan &plan = TxPlan::Local();
-    EXPECT_FALSE(ComposeTxPlanBuilder::Instance().Build(&iov, 1, plan));
+    ASSERT_TRUE(ComposeTxPlanBuilder::Instance().Build(&iov, 1, plan));
+    ASSERT_EQ(1, plan.count);
+    EXPECT_EQ(TxBatchType::COMPOSE, plan.batches[0].type);
+    EXPECT_EQ(iov.iov_len, plan.total_bytes);
+    EXPECT_EQ(1U, plan.batches[0].large_count);
 }
 
 TEST_F(UrmaComposePlanTest, ComposeBuild_FallsBackToThresholdWithoutPool)
@@ -259,7 +265,7 @@ TEST_F(UrmaComposePlanTest, ComposeBuild_FallsBackToThresholdWithoutPool)
     ASSERT_EQ(2, plan.count);
     EXPECT_EQ(TxBatchType::INLINE, plan.batches[0].type);
     EXPECT_EQ(TxBatchType::LARGE, plan.batches[1].type);
-    EXPECT_EQ(8100U, plan.totalBytes);
+    EXPECT_EQ(8100U, plan.total_bytes);
 }
 
 /* ---------------- DataTxPreprocess ---------------- */
@@ -278,12 +284,12 @@ TEST_F(UrmaComposePlanTest, Preprocess_ClassifiesIovBySizeBucket)
 
     auto &pre = DataTxPreprocess::GetInstance();
     ASSERT_TRUE(pre.Prepare(iov, 4));
-    EXPECT_EQ(4, pre.realIovCnt);
-    EXPECT_EQ(1U, pre.tinyIovCnt);
-    EXPECT_EQ(1U, pre.smallIovCnt);
-    EXPECT_EQ(1U, pre.mediumIovCnt);
-    EXPECT_EQ(1U, pre.largeIovCnt);
-    EXPECT_EQ(40550U, pre.totalBytes);
+    EXPECT_EQ(4, pre.real_iov_cnt);
+    EXPECT_EQ(1U, pre.tiny_iov_cnt);
+    EXPECT_EQ(1U, pre.small_iov_cnt);
+    EXPECT_EQ(1U, pre.medium_iov_cnt);
+    EXPECT_EQ(1U, pre.large_iov_cnt);
+    EXPECT_EQ(40550U, pre.total_bytes);
 }
 
 TEST_F(UrmaComposePlanTest, Preprocess_SkipsNullAndEmptyIov)
@@ -300,8 +306,8 @@ TEST_F(UrmaComposePlanTest, Preprocess_SkipsNullAndEmptyIov)
 
     auto &pre = DataTxPreprocess::GetInstance();
     ASSERT_TRUE(pre.Prepare(iov, 4));
-    EXPECT_EQ(2, pre.realIovCnt);
-    EXPECT_EQ(16U, pre.totalBytes);
+    EXPECT_EQ(2, pre.real_iov_cnt);
+    EXPECT_EQ(16U, pre.total_bytes);
 }
 
 TEST_F(UrmaComposePlanTest, Preprocess_CapsRealIovAtMaxTxIovCnt)
@@ -314,6 +320,6 @@ TEST_F(UrmaComposePlanTest, Preprocess_CapsRealIovAtMaxTxIovCnt)
 
     auto &pre = DataTxPreprocess::GetInstance();
     ASSERT_TRUE(pre.Prepare(iov.data(), static_cast<int>(iov.size())));
-    EXPECT_EQ(UrmaSetting::MAX_TX_IOV_CNT, pre.realIovCnt);
-    EXPECT_EQ(static_cast<size_t>(UrmaSetting::MAX_TX_IOV_CNT), pre.totalBytes);
+    EXPECT_EQ(UrmaSetting::MAX_TX_IOV_CNT, pre.real_iov_cnt);
+    EXPECT_EQ(static_cast<size_t>(UrmaSetting::MAX_TX_IOV_CNT), pre.total_bytes);
 }

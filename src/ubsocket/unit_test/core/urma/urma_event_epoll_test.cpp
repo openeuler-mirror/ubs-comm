@@ -970,7 +970,7 @@ namespace {
 struct DispatcherPollerEnv {
     std::unique_ptr<urma_context_t> rawContext;
     std::unique_ptr<urma_jfce_t> rawJfce;
-    std::unique_ptr<urma_jfc_t> rawJfc;
+    std::unique_ptr<urma_jfc_t> raw_jfc;
     UrmaDevicePtr device{nullptr};
     UrmaContextPtr context{nullptr};
     UrmaJfcePtr jfce{nullptr};
@@ -984,12 +984,12 @@ DispatcherPollerEnv MakeDispatcherPollerEnv()
     DispatcherPollerEnv env;
     env.rawContext = std::make_unique<urma_context_t>();
     env.rawJfce = std::make_unique<urma_jfce_t>();
-    env.rawJfc = std::make_unique<urma_jfc_t>();
+    env.raw_jfc = std::make_unique<urma_jfc_t>();
     env.rawJfce->fd = TEST_JFCE_FD;
     env.device = MakeRef<UrmaDevice>("ut_dev", "", urma_device_attr_t{});
     env.context = MakeRef<UrmaContext>(env.rawContext.get(), env.device, urma_eid_info_t{});
     env.jfce = MakeRef<UrmaJfce>(env.rawJfce.get(), env.context);
-    env.jfc = MakeRef<UrmaJfc>(EVENT_POLLING, env.rawJfc.get(), env.rawJfce.get(), env.context);
+    env.jfc = MakeRef<UrmaJfc>(EVENT_POLLING, env.raw_jfc.get(), env.rawJfce.get(), env.context);
     env.poller = MakeRef<UrmaPoller>(0, MockCqeHandler, env.jfc);
     auto agg = MakeRef<UrmaDedicatedJfcAggPoller>();
     agg->jfce_ = env.jfce;
@@ -1403,7 +1403,7 @@ TEST_F(UrmaEventPollDispatcherTest, EpollWait_JfceEvent_NotReturned_InlinePollIn
     /* poll() waits on the JFCE first; report one ready JFC so the inline dispatch runs */
     g_waitJfcSeq[0] = 1;
     g_waitJfcSeqLen = 1;
-    g_waitJfcOut = env.rawJfc.get();
+    g_waitJfcOut = env.raw_jfc.get();
     g_pollJfcSeq[0] = 1;
     g_pollJfcSeq[1] = 0;
     g_pollJfcSeqLen = 2;
@@ -1490,7 +1490,7 @@ TEST_F(UrmaEventPollDispatcherTest, Poller_PollAndDispatch_DrainUntilZero)
 TEST_F(UrmaEventPollDispatcherTest, Poller_EventPoll_AcksAfterEachWait)
 {
     auto env = MakeDispatcherPollerEnv();
-    g_waitJfcOut = env.rawJfc.get(); /* wait 返回本 poller 的 jfc 句柄 */
+    g_waitJfcOut = env.raw_jfc.get(); /* wait 返回本 poller 的 jfc 句柄 */
     g_pollerToStop = env.poller.Get();
     g_waitJfcSeq[0] = 1; /* 首次 wait 返回事件；第二次由 mock 置 stopping_ 并返回 -1 退出循环 */
     g_waitJfcSeqLen = 1;
@@ -1521,7 +1521,7 @@ TEST_F(UrmaEventPollDispatcherTest, Poller_EventPoll_WaitError_NoAck)
 TEST_F(UrmaEventPollDispatcherTest, Jfc_Destroy_DrainsCqesWithoutConsumingJfceEvents)
 {
     auto env = MakeDispatcherPollerEnv();
-    g_waitJfcOut = env.rawJfc.get();
+    g_waitJfcOut = env.raw_jfc.get();
     g_waitJfcSeq[0] = 1; /* An unread notification remains available to the event-channel owner. */
     g_waitJfcSeqLen = 1;
     g_pollJfcSeq[0] = 3; /* 残留 CQE 一批 3 条，随后 0 表示排空 */
