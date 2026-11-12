@@ -73,8 +73,10 @@ static void *MockDirectAllocate(size_t)
 static void MockDirectRelease(void *) {}
 
 static std::function<void()> g_reuseControlSlot;
-static void ReuseControlSlotOnWakeup()
+static UrmaSockRingBuf *g_releaseRing = nullptr;
+static void ReleaseAndReuseControlSlot(uint64_t offset, uint64_t size)
 {
+    g_releaseRing->Release(offset, size);
     g_reuseControlSlot();
 }
 
@@ -315,9 +317,13 @@ TEST_F(UrmaSocketTest, HandlePostWritePreservesDescriptorsWhenReleasedSlotIsReus
             }
             EXPECT_EQ(reinterpret_cast<void *>(&oldHead->user_ctx), reinterpret_cast<void *>(&pages[page].addr));
         };
-        MOCKER_CPP(&UrmaSocket::NotifyBlockingWritable).expects(once()).will(invoke(ReuseControlSlotOnWakeup));
+        g_releaseRing = ring;
+        MOCKER_CPP_VIRTUAL(static_cast<UrmaSockContinuousBuf *>(sock->send_buf_.Get()), &UrmaSockContinuousBuf::Release)
+            .expects(once())
+            .will(invoke(ReleaseAndReuseControlSlot));
         sock->HandlePostWrite(WriteImmData{POST_WRITE, oldOffset / UrmaSetting::URMA_SND_BUFF_ALLOC_UNIT});
         g_reuseControlSlot = nullptr;
+        g_releaseRing = nullptr;
         GlobalMockObject::verify();
 
         ASSERT_NE(nullptr, pages);
@@ -584,7 +590,6 @@ TEST_F(UrmaSocketTest, HandleCqe_ConnectionError_ReceiverSide_LogsWithoutClosing
     EXPECT_FALSE(urma_sock->IsClosed());
     EXPECT_EQ(0u, urma_sock->GetReachEpollEvents());
     EXPECT_EQ(0, g_eventfd_write_count);
-    EXPECT_EQ(0u, urma_sock->block_flags_ & BLOCKING_FLAG_PEER_CLOSED);
 
     DetachDummyJetty(urma_sock);
     GlobalMockObject::verify();
@@ -613,7 +618,6 @@ TEST_F(UrmaSocketTest, HandleCqe_ConnectionError_SenderSide_LogsWithoutClosing)
     EXPECT_FALSE(urma_sock->IsClosed());
     EXPECT_EQ(0u, urma_sock->GetReachEpollEvents());
     EXPECT_EQ(0, g_eventfd_write_count);
-    EXPECT_EQ(0u, urma_sock->block_flags_ & BLOCKING_FLAG_PEER_CLOSED);
 
     GlobalMockObject::verify();
 }
@@ -687,7 +691,6 @@ TEST_F(UrmaSocketTest, HandleCqe_MixedErrors_LogWithoutClosing)
     EXPECT_FALSE(urma_sock->IsClosed());
     EXPECT_EQ(0u, urma_sock->GetReachEpollEvents());
     EXPECT_EQ(0, g_eventfd_write_count);
-    EXPECT_EQ(0u, urma_sock->block_flags_ & BLOCKING_FLAG_PEER_CLOSED);
 
     DetachDummyJetty(urma_sock);
     GlobalMockObject::verify();
@@ -911,7 +914,6 @@ TEST_F(UrmaSocketTest, HandleCqe_PeerCloseSemantics)
         EXPECT_TRUE(urma_sock->IsClosed()); /* HUP 位持久 (NotifyClosed 注入) */
         EXPECT_EQ(static_cast<uint32_t>(EPOLLHUP | EPOLLRDHUP), urma_sock->GetReachEpollEvents());
         EXPECT_EQ(1, g_eventfd_write_count);
-        EXPECT_NE(0u, urma_sock->block_flags_ & BLOCKING_FLAG_PEER_CLOSED);
 
         GlobalMockObject::verify();
     }
@@ -937,7 +939,6 @@ TEST_F(UrmaSocketTest, HandleCqe_PeerCloseSemantics)
         EXPECT_FALSE(urma_sock->IsClosed());
         EXPECT_EQ(0u, urma_sock->GetReachEpollEvents());
         EXPECT_EQ(0, g_eventfd_write_count);
-        EXPECT_EQ(0u, urma_sock->block_flags_ & BLOCKING_FLAG_PEER_CLOSED);
 
         DetachDummyJetty(urma_sock);
         GlobalMockObject::verify();
@@ -1686,7 +1687,7 @@ TEST_F(UrmaSocketTest, Shutdown_Wr_PeerClosedOrReset_SkipsPost)
  * 但不抑制本端 close 的 CLOSE post (只有 CLOSED 才抑制) */
 TEST_F(UrmaSocketTest, PeerShutdownWrite_Behavior)
 {
-    /* 入口语义: SHUTDOWN opcode ≠ CLOSE, 仅注入 RDHUP (不含 HUP) 并唤醒阻塞读 */
+    /* 入口语义: SHUTDOWN opcode ≠ CLOSE, 仅注入 RDHUP (不含 HUP) */
     {
         SCOPED_TRACE("case: shutdown_opcode_marks_peer_write_shutdown");
         auto urma_sock = MakeRef<UrmaSocket>(TEST_FD);
@@ -1704,9 +1705,6 @@ TEST_F(UrmaSocketTest, PeerShutdownWrite_Behavior)
         EXPECT_FALSE(urma_sock->IsPeerReset());
         EXPECT_EQ(static_cast<uint32_t>(EPOLLRDHUP), urma_sock->GetReachEpollEvents()); /* 仅 RDHUP */
         EXPECT_EQ(1, g_eventfd_write_count);
-        /* 唤醒目标必须是读侧: 对端 SHUT_WR 只关闭"对端→本端"方向, 本端 writev 无门控 */
-        EXPECT_EQ(0u, urma_sock->block_flags_ & BLOCKING_FLAG_PEER_CLOSED);
-        EXPECT_NE(0u, urma_sock->block_flags_ & BLOCKING_FLAG_READABLE); /* 唤醒阻塞读 */
 
         GlobalMockObject::verify();
     }

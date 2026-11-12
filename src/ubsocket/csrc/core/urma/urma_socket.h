@@ -11,7 +11,6 @@
 #ifndef UBS_COMM_URMA_SOCKET_H
 #define UBS_COMM_URMA_SOCKET_H
 
-#include <pthread.h>
 #include <mutex>
 
 #include "core/ubsocket_socket.h"
@@ -317,39 +316,6 @@ public:
         return readable_notifier_.load(std::memory_order_acquire);
     }
 
-    /*
-     * pthread_cond doorbell shared by blocking readv/writev: let blocked
-     * threads sleep on I/O events instead of busy-polling the transport.
-     */
-    void RegisterBlockingWaiter() noexcept;
-    void UnregisterBlockingWaiter() noexcept;
-
-    /*
-     * Sleep until an event of interest fires and return the bits that fired.
-     * A return of 0 means the explicit deadline expired. When deadline is
-     * nullptr, the wait rechecks every 2 minutes so an unset SO_*TIMEO cannot
-     * stall forever on a lost wakeup. Only interest bits are consumed;
-     * CLOSED/PEER_CLOSED stay sticky so a local close is never missed.
-     */
-    uint32_t WaitBlockingSignal(uint32_t interest_flags, const struct timespec *deadline) noexcept;
-
-    void NotifyBlockingWritable() noexcept;
-    void NotifyBlockingReadable() noexcept;
-
-    /*
-     * Peer death surfaces through error CQEs: UrmaBackend::HandleCqe routes
-     * connection-level errors here so blocked I/O stops waiting on a peer
-     * that is gone.
-     */
-    void NotifyBlockingPeerClosed() noexcept;
-
-    /*
-     * Read SO_SNDTIMEO/SO_RCVTIMEO (sec + usec) and convert it into an absolute
-     * CLOCK_MONOTONIC deadline. Returns false when the option is unset
-     * ({0, 0}) or getsockopt fails.
-     */
-    bool GetBlockTimeoutDeadline(int optname, struct timespec &deadline) noexcept;
-
     void OnLocalClose() noexcept override;
 
     UrmaContextPtr GetContext() noexcept
@@ -419,18 +385,13 @@ private:
     urma_sge_t empty_recv_sge_;
     urma_jfr_wr_t empty_recv_wr_;
 
-    /* predicate and condvar are guarded by block_mutex_. */
-    pthread_mutex_t block_mutex_;
-    pthread_cond_t block_cond_; /* initialized with CLOCK_MONOTONIC */
-    std::atomic<uint32_t> block_waiters_{0};
-    std::atomic<uint32_t> block_flags_{0}; /* predicate bits: BLOCKING_FLAG_* */
+    std::atomic<bool> locally_closed_{false};
 
     friend class UrmaAcceptorOps;
     friend class UrmaConnOps;
     friend class UrmaConnectorOps;
     friend class UrmaTxOps;
     friend class UrmaRxOps;
-    friend class BlockingWaiter;    /* shared blocking readv/writev wait bookkeeping (BLOCKING_FLAG_*) */
     friend class QueueRxDispatcher; /* drains deferred events: re-reads seq from recv_buf */
     friend class UrmaAliveManager;
 };

@@ -10,11 +10,9 @@
  */
 #include "urma_data_tx_ops.h"
 
-#include <sys/socket.h>
 #include <algorithm>
 #include <cstring>
 
-#include "core/ubsocket_socket_helper.h"
 #include "iobuf/ubsocket_iobuf.h"
 #include "urma_data_tx_preprocess.h"
 #include "urma_setting.h"
@@ -27,7 +25,7 @@ namespace urma {
 
 namespace {
 /* POSIX: once bytes are committed, report them instead of the failure. */
-ssize_t Committed(size_t done) noexcept
+ssize_t BytesWrittenOrError(size_t done) noexcept
 {
     return done > 0 ? static_cast<ssize_t>(done) : -1;
 }
@@ -193,49 +191,6 @@ int UrmaTxOps::MakeIovRange(const struct iovec *iov, int iovcnt, size_t skip, si
     return count;
 }
 
-void UrmaTxOps::AdvanceCursor(WriteRequest &req, size_t bytes) noexcept
-{
-    while (bytes > 0 && req.iov_idx < req.iovcnt) {
-        const size_t remain = req.iov[req.iov_idx].iov_len - req.iov_offset;
-        if (bytes < remain) {
-            req.iov_offset += bytes;
-            return;
-        }
-        bytes -= remain;
-        ++req.iov_idx;
-        req.iov_offset = 0;
-    }
-}
-
-void UrmaTxOps::BuildRemainderView(WriteRequest &req) noexcept
-{
-    req.remainder.clear();
-    if (req.iov_idx >= req.iovcnt) {
-        return;
-    }
-    req.remainder.reserve(static_cast<size_t>(req.iovcnt - req.iov_idx));
-    const struct iovec &head = req.iov[req.iov_idx];
-    struct iovec sliced;
-    sliced.iov_base = static_cast<char *>(head.iov_base) + req.iov_offset;
-    sliced.iov_len = head.iov_len - req.iov_offset;
-    req.remainder.push_back(sliced);
-    for (int i = req.iov_idx + 1; i < req.iovcnt; ++i) {
-        req.remainder.push_back(req.iov[i]);
-    }
-}
-
-ssize_t UrmaTxOps::SubmitOnce(const SocketPtr &sock, WriteRequest &req) noexcept
-{
-    const struct iovec *view = req.iov + req.iov_idx;
-    int view_cnt = req.iovcnt - req.iov_idx;
-    if (req.iov_offset > 0) { /* cursor sits inside an iov: expose a sliced head entry */
-        BuildRemainderView(req);
-        view = req.remainder.data();
-        view_cnt = static_cast<int>(req.remainder.size());
-    }
-    return WriteVOnce(sock, view, view_cnt, req.flags);
-}
-
 ssize_t UrmaTxOps::WriteV(const SocketPtr &sock, const struct iovec *iov, int iovcnt, uint32_t flags) noexcept
 {
     auto urma_sock = dynamic_cast<UrmaSocket *>(sock.Get());
@@ -255,54 +210,7 @@ ssize_t UrmaTxOps::WriteV(const SocketPtr &sock, const struct iovec *iov, int io
         return -1;
     }
 
-    WriteRequest req(pre_proc.real_iov, pre_proc.real_iov_cnt, pre_proc.total_bytes, flags);
-    if (UNLIKELY(req.total == 0)) {
-        return 0; /* POSIX: writev() without data returns 0 */
-    }
-
-    /* A blocking fd finishes a short write here; a non-blocking fd (or MSG_DONTWAIT) hands the
-     * partial count back to the caller (POSIX). */
-    const bool shortWriteAllowed = (flags & UBS_IO_FLAG_DONT_WAIT) != 0 || !SocketConnHelper::IsBlocking(fd_);
-
-    BlockingWaiter waiter(urma_sock, BLOCKING_FLAG_WRITABLE, SO_SNDTIMEO);
-
-    for (;;) {
-        const ssize_t ret = SubmitOnce(sock, req);
-        if (shortWriteAllowed) {
-            return ret;
-        }
-        if (ret > 0) {
-            req.done += static_cast<size_t>(ret);
-            AdvanceCursor(req, static_cast<size_t>(ret));
-            if (req.done < req.total) {
-                continue; /* blocking fd: submit the remainder */
-            }
-            return Committed(req.done);
-        }
-        if (errno != EAGAIN || ret == 0) { /* empty view: unreachable while total > 0, fail instead of spinning */
-            return Committed(req.done);
-        }
-
-        switch (waiter.Wait()) {
-            case WaitOutcome::RETRY:
-                continue;
-            case WaitOutcome::LOCAL_CLOSED:
-            case WaitOutcome::PEER_CLOSED:
-                errno = EPIPE;
-                return Committed(req.done);
-            case WaitOutcome::TIMEOUT:
-                break;
-        }
-
-        /* SO_SNDTIMEO expiry: submit once more to close the race, then report what was sent */
-        const ssize_t last = SubmitOnce(sock, req);
-        if (last > 0) {
-            req.done += static_cast<size_t>(last);
-        } else if (req.done == 0 && errno == EAGAIN) {
-            UBS_VLOG_INFO("UrmaTxOps::WriteV fd=%d: SO_SNDTIMEO expired, final retry still EAGAIN", sock->Fd());
-        }
-        return Committed(req.done);
-    }
+    return WriteVOnce(sock, pre_proc.real_iov, pre_proc.real_iov_cnt, flags);
 }
 
 ssize_t UrmaTxOps::WriteVOnce(const SocketPtr &sock, const struct iovec *iov, int iovcnt, uint32_t flags) noexcept
@@ -345,7 +253,8 @@ ssize_t UrmaTxOps::WriteVOnce(const SocketPtr &sock, const struct iovec *iov, in
     /* 对端已终结 (收到 CLOSE / 连接级错误) — 对端传输资源随后销毁, 写不可达, 立即 EPIPE。
      * 不单独依赖 IsClosed()(HUP 位) 间接判断, 避免 HUP 注入源变化时此处静默失效; IsClosed() 作为兜底保留。 */
     auto *urma_sock = RefStaticCastToRaw<UrmaSocket>(sock);
-    if (UNLIKELY(urma_sock->IsPeerClosed() || urma_sock->IsPeerReset() || urma_sock->IsClosed())) {
+    if (UNLIKELY(urma_sock->State() == SOCK_STAT_CLOSE || urma_sock->IsPeerClosed() || urma_sock->IsPeerReset() ||
+                 urma_sock->IsClosed())) {
         if (UNLIKELY(urma_sock->IsPeerReset())) {
             /* 连接级错误 CQE：异常断开，保留 ERR */
             UBS_VLOG_ERR("writev on reset urma socket(%d), return EPIPE", sock->Fd());
@@ -874,7 +783,7 @@ ssize_t UrmaTxOps::ExecuteTxPlan(const SocketPtr &sock, const struct iovec *iov,
 #endif
         }
         if (ret < 0) {
-            return Committed(committed); /* errno already set; committed bytes beat error reporting (POSIX) */
+            return BytesWrittenOrError(committed);
         }
         committed += static_cast<size_t>(ret);
         if (static_cast<size_t>(ret) < batch.bytes) {

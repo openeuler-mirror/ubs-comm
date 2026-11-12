@@ -10,9 +10,6 @@
  */
 #include "urma_data_rx_ops.h"
 
-#include <sys/socket.h>
-
-#include "core/ubsocket_socket_helper.h"
 #include "urma_backend.h"
 #include "urma_setting.h"
 #include "urma_socket.h"
@@ -479,59 +476,12 @@ ssize_t UrmaRxOps::ReadV(const SocketPtr &sock, const struct iovec *iov, int iov
         return -1;
     }
 
-    /* A non-blocking fd (or MSG_DONTWAIT) reports EAGAIN to the caller instead of waiting for data,
-     * so the blocking loop below only runs for a blocking fd without MSG_DONTWAIT. */
-    const bool shortReadAllowed = (flags & UBS_IO_FLAG_DONT_WAIT) != 0 || !SocketConnHelper::IsBlocking(fd_);
-
-    BlockingWaiter waiter(urma_sock, BLOCKING_FLAG_READABLE, SO_RCVTIMEO);
-
-    ssize_t result = -1;
-    for (;;) {
-        if (UNLIKELY(urma_sock->State() == SOCK_STAT_CLOSE)) {
-            errno = EBADF;
-            break;
-        }
-
-        const ssize_t ret = ReadVOnce(sock, iov, iovcnt, flags);
-        if (shortReadAllowed) {
-            result = ret;
-            break;
-        }
-        if (ret >= 0) {
-            result = ret;
-            break;
-        }
-        if (errno != EAGAIN) {
-            result = ret;
-            break;
-        }
-
-        switch (waiter.Wait()) {
-            case WaitOutcome::RETRY:
-                continue;
-            case WaitOutcome::LOCAL_CLOSED:
-                errno = EBADF;
-                break;
-            case WaitOutcome::PEER_CLOSED:
-                /* EOF/异常语义由 ReadVOnce 根据对端状态 (CLOSED/RESET) 判定 */
-                continue;
-            case WaitOutcome::TIMEOUT:
-                break;
-        }
-        break;
+    if (UNLIKELY(urma_sock->State() == SOCK_STAT_CLOSE)) {
+        errno = EBADF;
+        return -1;
     }
 
-    /* timeout retry path (outside the for-loop to avoid re-entering the wait switch) */
-    if (result < 0 && errno == EAGAIN && !shortReadAllowed) {
-        const ssize_t last = ReadVOnce(sock, iov, iovcnt, flags);
-        if (last >= 0 || errno != EAGAIN) {
-            result = last;
-        } else {
-            UBS_VLOG_INFO("UrmaRxOps::ReadV fd=%d: SO_RCVTIMEO expired, final retry still EAGAIN", sock->Fd());
-            errno = EAGAIN;
-        }
-    }
-
+    const ssize_t result = ReadVOnce(sock, iov, iovcnt, flags);
     if (result > 0 && GlobalSetting::UBS_TRACE_ENABLED) {
         SocketBasePtr sockptr = RefConvert<Socket, SocketBase>(sock);
         sockptr->GetStatsMgr()->UpdateTraceStats(Statistics::StatsMgr::RX_PACKET_COUNT, 1);
