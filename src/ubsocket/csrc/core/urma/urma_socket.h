@@ -371,13 +371,13 @@ private:
     /* 本端半关闭置位: 位或合并 (SHUT_WR + SHUT_RD → SHUT_RDWR) */
     void MergeLocalCloseState(LocalCloseState next) noexcept;
 
-    UrmaJettyPtr jetty_;      /* could be dedicated jetty or shared jetty */
-    uintptr_t send_buf_addr_; /* dedicate send buffer, i.e. not shared */
-    uintptr_t recv_buf_addr_; /* dedicate send buffer, i.e. not shared */
-    uintptr_t rmt_send_buf_addr_;
-    uintptr_t rmt_recv_buf_addr_;
-    uint32_t send_buf_size_;           /* size of dedicate send buffer, max size 4GB */
-    uint32_t recv_buf_size_;           /* size of dedicate recv buffer, max size 4GB */
+    UrmaJettyPtr jetty_;          /* could be dedicated jetty or shared jetty */
+    uintptr_t send_buf_addr_ = 0; /* dedicate send buffer, i.e. not shared */
+    uintptr_t recv_buf_addr_ = 0; /* dedicate send buffer, i.e. not shared */
+    uintptr_t rmt_send_buf_addr_ = 0;
+    uintptr_t rmt_recv_buf_addr_ = 0;
+    uint32_t send_buf_size_ = 0;       /* size of dedicate send buffer, max size 4GB */
+    uint32_t recv_buf_size_ = 0;       /* size of dedicate recv buffer, max size 4GB */
     UrmaSockBufPtr send_buf_{nullptr}; /* local/send buffer and remote buffer allocator */
     UrmaContextPtr context_{nullptr};
     UrmaJfcPtr jfc_{nullptr};

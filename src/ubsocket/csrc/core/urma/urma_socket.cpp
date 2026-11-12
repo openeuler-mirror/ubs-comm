@@ -143,11 +143,11 @@ void UrmaSocket::UnInitialize() noexcept
 {
     DestroyUrmaResources();
     alive_Info_ = nullptr;
-    send_buf_ = nullptr;
-    auto buffer = reinterpret_cast<void *>(recv_buf_addr_);
-    if (buffer != 0) {
-        UrmaBackend::Instance().GetAllocator()->direct_release(buffer);
+    /* send_buf_ marks a successful InitBufs(); never release a stale address otherwise */
+    if (send_buf_ != nullptr) {
+        UrmaBackend::Instance().GetAllocator()->direct_release(reinterpret_cast<void *>(recv_buf_addr_));
     }
+    send_buf_ = nullptr;
     send_buf_addr_ = 0;
     recv_buf_addr_ = 0;
 
