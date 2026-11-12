@@ -200,6 +200,14 @@ UBS_API int ubsocket_init(u_init_options_t *options)
     /* last step: set initialized */
     GlobalSetting::UBS_INITED = true;
 
+    /* log establishment mode */
+    UBS_VLOG_DEBUG("server-side connection establishment mode: %s",
+                   GlobalSetting::ConnModeToStr(GlobalSetting::GetConnMode()));
+
+    /* client: half_async tier falls back to sync on the connect path */
+    UBS_VLOG_DEBUG("client-side connection establishment mode: %s",
+                   GlobalSetting::ClientAsyncConnectEnabled() ? "full_async" : "sync");
+
     /* do trace log initial */
     if (GlobalSetting::UBS_TRACE_ENABLED) {
         UbsTransMode transMode = UBS_TRANS_MODE_UB;
