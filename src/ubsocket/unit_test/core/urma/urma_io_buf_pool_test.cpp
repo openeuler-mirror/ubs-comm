@@ -19,6 +19,8 @@ using namespace ock::ubs::urma;
 
 namespace {
 static urma_target_seg_t g_targetSeg;
+static urma_token_id_t g_tokenId{};
+static urma_seg_cfg_t g_lastSegCfg{};
 static urma_target_seg_t *g_importResult = nullptr;
 static urma_target_seg_t *g_registerResult = nullptr;
 static urma_status_t g_unregisterResult = URMA_SUCCESS;
@@ -42,9 +44,12 @@ static urma_target_seg_t *MockImportSeg(urma_context_t *, urma_seg_t *, urma_tok
     return g_importResult;
 }
 
-static urma_target_seg_t *MockRegisterSeg(urma_context_t *, urma_seg_cfg_t *)
+static urma_target_seg_t *MockRegisterSeg(urma_context_t *, urma_seg_cfg_t *cfg)
 {
     ++g_registerCalls;
+    if (cfg != nullptr) {
+        g_lastSegCfg = *cfg;
+    }
     return g_registerResult;
 }
 
@@ -88,6 +93,7 @@ protected:
         g_unregisterCalls = 0;
         g_unimportCalls = 0;
         g_concurrentRemote = nullptr;
+        g_lastSegCfg = urma_seg_cfg_t{};
 
         UrmaApi::urma_import_seg_ptr = MockImportSeg;
         UrmaApi::urma_register_seg_ptr = MockRegisterSeg;
@@ -331,11 +337,28 @@ TEST_F(UrmaIoBufPoolTest, RegisterMemSkipsNullContextAndStoresSegment)
     EXPECT_EQ(0x40000000U, pool_.local_start_addr_);
     EXPECT_EQ(1U, g_registerCalls);
     EXPECT_EQ(&g_targetSeg, pool_.target_segments_.local_target_segs_[ctx_->Id()][0]);
+    EXPECT_EQ(nullptr, g_lastSegCfg.token_id);
+    EXPECT_EQ(URMA_TOKEN_ID_INVALID, g_lastSegCfg.flag.bs.token_id_valid);
 
     g_registerResult = nullptr;
     errno = 0;
     EXPECT_EQ(UBS_ERROR, pool_.register_mem(contextPool, 0x40100000, SIZE_1M));
     EXPECT_EQ(EIO, errno); /* register_seg 指针型失败且驱动未设 errno → RESOURCE 组兜底 EIO */
+}
+
+TEST_F(UrmaIoBufPoolTest, RegisterMemReusesContextTokenId)
+{
+    ctx_ = MakeRef<UrmaContext>(&rawContexts_[0], device_, urma_eid_info_t{}, &g_tokenId);
+    ctx_->context_id_ = 7;
+    auto contextPool = MakeRef<UrmaContextPool>();
+    contextPool->contexts_[{"test", 1}] = ctx_;
+    pool_.target_segments_.local_target_segs_[ctx_->Id()].resize(2);
+    pool_.local_start_addr_ = 0;
+    g_registerResult = &g_targetSeg;
+
+    EXPECT_EQ(UBS_OK, pool_.register_mem(contextPool, 0x40000000, SIZE_1M));
+    EXPECT_EQ(&g_tokenId, g_lastSegCfg.token_id);
+    EXPECT_EQ(URMA_TOKEN_ID_VALID, g_lastSegCfg.flag.bs.token_id_valid);
 }
 
 TEST_F(UrmaIoBufPoolTest, DeregisterMemCoversBoundsNullFailureAndSuccess)

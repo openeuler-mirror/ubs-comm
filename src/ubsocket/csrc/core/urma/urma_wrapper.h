@@ -214,8 +214,10 @@ public:
     static uint32_t NewJettyId() noexcept;
 
 public:
-    UrmaContext(urma_context_t *urmaContext, const UrmaDevicePtr &dev, const urma_eid_info_t &eidInfo)
+    UrmaContext(urma_context_t *urmaContext, const UrmaDevicePtr &dev, const urma_eid_info_t &eidInfo,
+                urma_token_id_t *tokenId = nullptr)
         : raw_context_(urmaContext),
+          token_id_(tokenId),
           device_(dev),
           eid_info_(eidInfo)
     {
@@ -268,6 +270,8 @@ public:
 
     urma_context_t *Handle() const noexcept;
 
+    urma_token_id_t *TokenId() const noexcept;
+
     const UrmaDevicePtr &Device() const noexcept;
 
     const IdentifyNode &GetLocalIdentifyNode() noexcept;
@@ -291,6 +295,7 @@ private:
 
 private:
     urma_context_t *raw_context_{nullptr};
+    urma_token_id_t *token_id_{nullptr};
     UrmaDevicePtr device_{nullptr};
     urma_eid_info_t eid_info_{};
     uint32_t context_id_ = UINT16_MAX;
@@ -320,6 +325,11 @@ ALWAYS_INLINE uint32_t UrmaContext::Id() const noexcept
 ALWAYS_INLINE urma_context_t *UrmaContext::Handle() const noexcept
 {
     return raw_context_;
+}
+
+ALWAYS_INLINE urma_token_id_t *UrmaContext::TokenId() const noexcept
+{
+    return token_id_;
 }
 
 ALWAYS_INLINE const UrmaDevicePtr &UrmaContext::Device() const noexcept

@@ -262,11 +262,23 @@ Result UrmaContext::CreateContext(const std::string &devName, uint32_t eidIndex,
         return UBS_UB_DEV_ERROR;
     }
 
+    /* allocate a token id bound to this context, reused by every segment registered on it */
+    errno = 0;
+    auto token_id = UrmaApi::urma_alloc_token_id(raw_context);
+    if (token_id == nullptr) {
+        errno = UrmaErrnoConverter::ConvertErrno(errno, UrmaApiGroup::UAG_RESOURCE);
+        UrmaApi::urma_delete_context(raw_context);
+        UBS_VLOG_ERR("[URMA_API] urma_alloc_token_id failed for ctx '%s', eid index '%d', errno: %d",
+                     target_dev_name.c_str(), eidIndex, errno);
+        return UBS_UB_DEV_ERROR;
+    }
+
     uint32_t eid_count = 0;
     errno = 0;
     auto eid_list = UrmaApi::urma_get_eid_list(raw_dev, &eid_count);
     if (eid_list == nullptr || eid_count == 0) {
         errno = UrmaErrnoConverter::ConvertErrno(errno, UrmaApiGroup::UAG_DEVICE);
+        UrmaApi::urma_free_token_id(token_id);
         UrmaApi::urma_delete_context(raw_context);
         UBS_VLOG_ERR("[URMA_API] Eid list is null or eid count is %d, errno %d", eid_count, errno);
         return UBS_UB_DEV_ERROR;
@@ -282,6 +294,7 @@ Result UrmaContext::CreateContext(const std::string &devName, uint32_t eidIndex,
 
     if (matched_eid_info == nullptr) {
         UrmaApi::urma_free_eid_list(eid_list);
+        UrmaApi::urma_free_token_id(token_id);
         UrmaApi::urma_delete_context(raw_context);
         UBS_VLOG_ERR("Eid index %d not found in eid list (eid count is %d)", eidIndex, eid_count);
         return UBS_UB_DEV_ERROR;
@@ -290,10 +303,11 @@ Result UrmaContext::CreateContext(const std::string &devName, uint32_t eidIndex,
     auto eid_info = *matched_eid_info;
 
     /* step6: create our context */
-    auto tmp_context = MakeRef<UrmaContext>(raw_context, target_dev, eid_info);
+    auto tmp_context = MakeRef<UrmaContext>(raw_context, target_dev, eid_info, token_id);
     UrmaApi::urma_free_eid_list(eid_list);
 
     if (tmp_context == nullptr) {
+        UrmaApi::urma_free_token_id(token_id);
         UrmaApi::urma_delete_context(raw_context);
         UBS_VLOG_ERR("Create UrmaContext object failed, probaly out of memory");
         return UBS_MALLOC_FAILED;
@@ -303,7 +317,6 @@ Result UrmaContext::CreateContext(const std::string &devName, uint32_t eidIndex,
     /* step7: init local identify info */
     auto result = tmp_context->InitLocalIdentifyNodeInfo();
     if (UNLIKELY(result != UBS_OK)) {
-        UrmaApi::urma_delete_context(raw_context);
         UBS_VLOG_ERR("Failed to initialize backend as init local identify node failed");
         return UBS_ERROR;
     }
@@ -379,6 +392,13 @@ uint32_t UrmaContext::NewJettyId() noexcept
 
 UrmaContext::~UrmaContext()
 {
+    if (token_id_ != nullptr) {
+        if (LIKELY(UrmaApi::IsLoaded())) {
+            UrmaApi::urma_free_token_id(token_id_);
+        }
+        token_id_ = nullptr;
+    }
+
     if (raw_context_ != nullptr) {
         if (LIKELY(UrmaApi::IsLoaded())) {
             UrmaApi::urma_delete_context(raw_context_);
