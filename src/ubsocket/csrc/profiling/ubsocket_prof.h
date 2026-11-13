@@ -94,6 +94,8 @@ enum ProfilingTPId : uint32_t {
     _URMA_TPS_MRG, // merge
     _URMA_TPS_CMP, // compose
 
+    UB_DESTROY_RES, // UrmaSocket::DestroyUrmaResources 时长
+
     // count the number of ProfilingTPId
     UBSOCKET_PROF_COUNT,
 };

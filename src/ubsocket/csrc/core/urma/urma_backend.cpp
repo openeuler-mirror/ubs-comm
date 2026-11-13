@@ -14,6 +14,7 @@
 #include "under_api/dl_libc_api.h"
 #include "urma_data_rx_ops.h"
 #include "urma_data_tx_ops.h"
+#include "urma_resource_reaper.h"
 #include "urma_socket.h"
 #include "urma_socket_acceptor_ops.h"
 #include "urma_socket_connector_ops.h"
@@ -140,6 +141,10 @@ Result UrmaBackend::Init(bool initUrmaOnly) noexcept
         /* step7.5: 预热 pending-close 无锁注册表(65K 槽位零初始化耗时毫秒级), 移出 close 热路径 */
         EnsurePendingCloseRegistry();
 
+        /* step8: start the dedicated resource reaper. Socket teardown detaches jetty/jfr/jfs and
+         * submits them here instead of destroying inline on the upper layer's (brpc worker) thread. */
+        UrmaResourceReaper::Instance().Start();
+
         /* only a full init (context/poller/jetty/object pools) marks the backend usable */
         inited_ = true;
     }
@@ -165,6 +170,13 @@ void UrmaBackend::UnInit() noexcept
 
 void UrmaBackend::UnInitInner() noexcept
 {
+    /*
+     * Drain deferred socket resource destruction FIRST, while urma api/context/jetty/allocator
+     * are still alive. Socket destructors (e.g. from ArraySet::ReleaseAll / ClearPendingClose)
+     * only detach resources and enqueue them; the actual delete jetty/jfr/jfs happens here.
+     */
+    UrmaResourceReaper::Instance().Stop();
+
     /* do reverse step with init; upper layers exist only after a full (non urma-only) init */
     if (!init_urma_only_) {
         UnInitKeepAliveManager();

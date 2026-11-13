@@ -328,6 +328,28 @@ protected:
 
 private:
     int DeliverReadable();
+    /* Transport resources detached from the socket under ctrl_mutex_. Destroying the bundle must
+     * happen OUTSIDE ctrl_mutex_ (jetty/jfr/jfs delete can take hundreds of ms; holding the lock
+     * across it stalls control posts and, if the waiter is a shared poller/worker, other sockets). */
+    struct DetachedUrmaResources {
+        UrmaJettyPtr jetty;
+        UrmaJfrPtr jfr;
+        UrmaJfsPtr jfs;
+        UrmaSockBufPtr send_buf;
+        UrmaContextPtr context;
+        RemoteSegmentsPtr remote_segs;
+        void *buffer{nullptr};
+        UrmaIoBufferPool *allocator{nullptr};
+    };
+    /* Detach under ctrl_mutex_ (fast, O(1)). include_io_buffers=true also detaches send_buf_ and
+     * the recv/send buffer allocation (destructor path); false keeps them in place (error path). */
+    DetachedUrmaResources DetachUrmaResources(bool include_io_buffers) noexcept;
+    /* Destroy a detached bundle. MUST NOT be called while holding ctrl_mutex_. */
+    static void DestroyDetachedUrmaResources(DetachedUrmaResources &&res) noexcept;
+    /* Detach transport resources and hand them to the dedicated reaper thread (see
+     * UrmaResourceReaper). Used on the destructor path to avoid running heavyweight
+     * jetty/jfr/jfs destroy inline on the upper layer's thread. */
+    void DeferDestroyUrmaResources() noexcept;
     Result DoExchangeSocketResources(bool send_first);
     Result PostShutdownWriteToPeer() noexcept;
     Result PostCtrlOnlyNotification(IOOpcode opcode, OneSideSenderType notify) noexcept;
