@@ -13,19 +13,15 @@
 #include <sys/eventfd.h>
 #include <sys/socket.h>
 #include <sys/syscall.h>
-#include <sys/time.h>
 #include <unistd.h>
-#include <atomic>
 #include <cerrno>
-#include <chrono>
-#include <cstdarg>
 #include <cstring>
 #include <mockcpp/mockcpp.hpp>
-#include <thread>
 #include <vector>
 
 #include "common/ubsocket_global_setting.h"
 #include "common/ubsocket_lock.h"
+#include "common/ubsocket_scope_exit.h"
 #include "core/ubsocket_socket.h"
 #include "core/urma/urma_backend.h"
 #include "core/urma/urma_data_tx_ops.h"
@@ -34,7 +30,6 @@
 #include "core/urma/urma_socket.h"
 #include "core/urma/urma_socket_types.h"
 #include "iobuf/ubsocket_iobuf.h"
-#include "under_api/dl_libc_api.h"
 #include "under_api/urma/dl_urma_api.h"
 
 using namespace ock::ubs;
@@ -46,29 +41,6 @@ static const uint32_t SEND_BUF_SIZE = 8192;
 static uint8_t g_send_buf[SEND_BUF_SIZE];
 static urma_target_seg_t g_local_tseg = {};
 static urma_target_seg_t g_remote_tseg = {};
-
-/* bypass ubsocket/libc wrappers: set a real SO_*TIMEO on a test socketpair */
-static int RawSetSockTimeout(int fd, int optname, long usec)
-{
-    struct timeval tv = {0, usec};
-    return static_cast<int>(syscall(__NR_setsockopt, fd, SOL_SOCKET, optname, &tv, sizeof(tv)));
-}
-
-static int (*g_origFcntlPtr)(int, int, ...) = nullptr;
-
-/* fake TEST_FD has no real kernel fd: pretend it is non-blocking so EAGAIN tests
- * do not hit a failing fcntl; real fds delegate to libc. */
-static int MockFcntlForTestFd(int fd, int cmd, ...)
-{
-    if (fd == TEST_FD && cmd == F_GETFL) {
-        return O_NONBLOCK;
-    }
-    va_list args;
-    va_start(args, cmd);
-    long arg = va_arg(args, long);
-    va_end(args);
-    return g_origFcntlPtr(fd, cmd, arg);
-}
 
 static urma_status_t MockPostSendWrSuccess(urma_jetty_t *, urma_jfs_wr_t *, urma_jfs_wr_t **)
 {
@@ -123,26 +95,6 @@ static urma_status_t MockPostSendWrCaptureLargeIoAndFail(urma_jetty_t *, urma_jf
         }
     }
     return URMA_FAIL;
-}
-
-/* Records the head.data_count of every posted control message. Atomics keep it race-free: the
- * blocking short-write case drives the sender from a worker thread while the test thread polls. */
-static std::atomic<uint32_t> g_postedCount{0};
-static std::atomic<uint32_t> g_postedDataCount0{0};
-static std::atomic<uint32_t> g_postedDataCount1{0};
-
-static urma_status_t MockPostSendWrRecordPosts(urma_jetty_t *, urma_jfs_wr_t *wr, urma_jfs_wr_t **)
-{
-    if (wr != nullptr && wr->rw.src.sge != nullptr) {
-        const auto *ctrl = reinterpret_cast<const UrmaCtrlMessage *>(wr->rw.src.sge[0].addr);
-        const uint32_t idx = g_postedCount.fetch_add(1U, std::memory_order_acq_rel);
-        if (idx == 0U) {
-            g_postedDataCount0.store(ctrl->head.data_count, std::memory_order_release);
-        } else if (idx == 1U) {
-            g_postedDataCount1.store(ctrl->head.data_count, std::memory_order_release);
-        }
-    }
-    return URMA_SUCCESS;
 }
 
 /* deterministic payload pattern: byte i = (i * 31 + seed) & 0xFF */
@@ -202,6 +154,8 @@ protected:
         LockRegistry::RegisterDefaultOps();
         ArraySet<Socket>::GetInstance().Init();
         UrmaSetting::Init();
+        savedTxPlanMode_ = UrmaSetting::UBS_TX_PLAN_MODE;
+        UrmaSetting::UBS_TX_PLAN_MODE = TxPlanMode::THRESHOLD;
 
         dummy_jetty_ = static_cast<UrmaJetty *>(malloc(sizeof(UrmaJetty)));
         memset(dummy_jetty_, 0, sizeof(UrmaJetty));
@@ -223,10 +177,6 @@ protected:
         MOCKER_CPP(&UrmaIoBufferPool::get_local_target_seg).stubs().will(invoke(MockGetLocalTargetSeg));
 
         g_dummy_alloc.fixed_allocator_.mini_block_head_mask_ = ~(BLOCK_SIZE - 1UL);
-
-        (void)LibcApi::Load(); /* ensure fcntl_ptr is not reloaded over our mock */
-        g_origFcntlPtr = LibcApi::fcntl_ptr;
-        LibcApi::fcntl_ptr = MockFcntlForTestFd;
     }
 
     void TearDown() override
@@ -237,12 +187,11 @@ protected:
         ArraySet<Socket>::GetInstance().ReleaseAll();
         UrmaApi::urma_post_jetty_send_wr_ptr = nullptr;
         UrmaApi::urma_post_jetty_recv_wr_ptr = nullptr;
+        UrmaSetting::UBS_TX_PLAN_MODE = savedTxPlanMode_;
         if (dummy_jetty_ != nullptr) {
             free(dummy_jetty_);
             dummy_jetty_ = nullptr;
         }
-        LibcApi::fcntl_ptr = g_origFcntlPtr;
-        g_origFcntlPtr = nullptr;
     }
 
     SocketPtr MakeTestSocket()
@@ -263,6 +212,7 @@ protected:
     }
 
     UrmaJetty *dummy_jetty_ = nullptr;
+    TxPlanMode savedTxPlanMode_ = TxPlanMode::MERGE;
 };
 
 TEST_F(UrmaTxOpsTest, WriteV_InvalidIovcnt_ReturnsZero)
@@ -955,176 +905,79 @@ TEST_F(UrmaTxOpsTest, WriteV_Inline_BlockTooSmall_SplitsInsideSecondIov)
     EXPECT_EQ(0, memcmp(ctrl->small_io.data + first.size(), second.data(), 40U));
 }
 
-/* A blocking fd must not surface the short write: the remainder goes out once the send area is
- * recycled, and the call returns only after the whole request is committed. */
-TEST_F(UrmaTxOpsTest, WriteV_Blocking_ShortWrite_ContinuesUntilWholePayloadSent)
+TEST_F(UrmaTxOpsTest, WriteV_BlockingFd_ShortWriteReturnsPrefixAndCallerCanRetry)
 {
-    int fd_pair[2] = {-1, -1};
-    ASSERT_EQ(0, ::socketpair(AF_UNIX, SOCK_STREAM, 0, fd_pair));
+    int fdPair[2] = {-1, -1};
+    ASSERT_EQ(0, ::socketpair(AF_UNIX, SOCK_STREAM, 0, fdPair));
+    auto closeFds = MakeScopeExit([&]() {
+        ::syscall(SYS_close, fdPair[0]);
+        ::syscall(SYS_close, fdPair[1]);
+    });
+    ASSERT_EQ(0, ::fcntl(fdPair[0], F_GETFL, 0) & O_NONBLOCK);
 
-    UrmaTxOps tx(fd_pair[0]);
+    UrmaTxOps tx(fdPair[0]);
     auto sock = MakeTestSocket();
-    auto urma_sock = RefConvert<Socket, UrmaSocket>(sock);
-    urma_sock->raw_socket_ = fd_pair[0]; /* real blocking fd for fcntl()/getsockopt() */
-
+    auto urmaSock = RefConvert<Socket, UrmaSocket>(sock);
+    urmaSock->raw_socket_ = fdPair[0];
     const uint64_t preSize = SEND_BUF_SIZE - 1088UL;
     uint64_t preOffset = 0;
-    ASSERT_TRUE(urma_sock->send_buf_->Allocate(preSize, preOffset));
+    ASSERT_TRUE(urmaSock->send_buf_->Allocate(preSize, preOffset));
 
     std::vector<char> data(1522);
     FillTestPayload(data, 5);
-    struct iovec iov;
-    iov.iov_base = data.data();
-    iov.iov_len = data.size();
+    struct iovec iov = {data.data(), data.size()};
+    UrmaApi::urma_post_jetty_send_wr_ptr = MockPostSendWrRecordMsgs;
 
-    g_postedCount.store(0);
-    g_postedDataCount0.store(0);
-    g_postedDataCount1.store(0);
-    UrmaApi::urma_post_jetty_send_wr_ptr = MockPostSendWrRecordPosts;
-
-    ssize_t ret = 0;
-    std::atomic<bool> done{false};
-    std::thread worker([&]() {
-        ret = tx.WriteV(sock, &iov, 1, 0);
-        done.store(true, std::memory_order_release);
-    });
-
-    /* the first message carries the 1040 payload bytes the block can hold; the remaining 482 have
-     * to wait for the send area to be recycled (peer ACK equivalent) */
-    for (int i = 0; i < 500 && g_postedCount.load(std::memory_order_acquire) < 1U; i++) {
-        usleep(1000);
-    }
-    EXPECT_EQ(1U, g_postedCount.load(std::memory_order_acquire));
-    EXPECT_EQ(1040U, g_postedDataCount0.load(std::memory_order_acquire));
-    EXPECT_FALSE(done.load(std::memory_order_acquire));
-
-    urma_sock->send_buf_->Release(preOffset, preSize);
-    urma_sock->NotifyBlockingWritable(); /* ACK-equivalent wakeup */
-    worker.join();
-
-    EXPECT_TRUE(done.load(std::memory_order_acquire));
-    EXPECT_EQ(static_cast<ssize_t>(1522), ret); /* blocking fd: the whole request is committed */
-    EXPECT_EQ(2U, g_postedCount.load(std::memory_order_acquire));
-    EXPECT_EQ(482U, g_postedDataCount1.load(std::memory_order_acquire));
-
-    /* the second message carries exactly the remaining slice - no duplicated bytes */
-    auto *firstCtrl = reinterpret_cast<UrmaCtrlMessage *>(g_send_buf + (SEND_BUF_SIZE - 1088UL));
-    auto *secondCtrl = reinterpret_cast<UrmaCtrlMessage *>(g_send_buf);
+    EXPECT_EQ(1040, tx.WriteV(sock, &iov, 1, 0));
+    ASSERT_EQ(1U, g_postedMsgs.size());
+    EXPECT_EQ(1040U, g_postedMsgs[0].data_count);
+    auto *firstCtrl = reinterpret_cast<UrmaCtrlMessage *>(g_send_buf + preSize);
     EXPECT_EQ(0, memcmp(firstCtrl->small_io.data, data.data(), 1040U));
+
+    urmaSock->send_buf_->Release(preOffset, preSize);
+    struct iovec remainder = {data.data() + 1040U, data.size() - 1040U};
+    EXPECT_EQ(482, tx.WriteV(sock, &remainder, 1, 0));
+    ASSERT_EQ(2U, g_postedMsgs.size());
+    EXPECT_EQ(482U, g_postedMsgs[1].data_count);
+    auto *secondCtrl = reinterpret_cast<UrmaCtrlMessage *>(g_send_buf);
     EXPECT_EQ(0, memcmp(secondCtrl->small_io.data, data.data() + 1040U, 482U));
 }
 
-TEST_F(UrmaTxOpsTest, WriteV_Blocking_WaitsForWritableThenSucceeds)
+TEST_F(UrmaTxOpsTest, WriteV_BlockingFd_BufferFullReturnsEagain)
 {
-    int fd_pair[2] = {-1, -1};
-    ASSERT_EQ(0, ::socketpair(AF_UNIX, SOCK_STREAM, 0, fd_pair));
-
-    UrmaTxOps tx(fd_pair[0]);
-    auto sock = MakeTestSocket();
-    auto urma_sock = RefConvert<Socket, UrmaSocket>(sock);
-    urma_sock->raw_socket_ = fd_pair[0]; /* real blocking fd for fcntl/getsockopt */
-
-    uint64_t pre_offset = 0;
-    urma_sock->send_buf_->Allocate(SEND_BUF_SIZE - 64UL, pre_offset); /* fill send buf -> EAGAIN */
-
-    char data[] = "blocking writev";
-    struct iovec iov;
-    iov.iov_base = data;
-    iov.iov_len = sizeof(data);
-
-    ssize_t ret = 0;
-    std::atomic<bool> done{false};
-    std::thread worker([&]() {
-        ret = tx.WriteV(sock, &iov, 1, 0);
-        done.store(true, std::memory_order_release);
+    int fdPair[2] = {-1, -1};
+    ASSERT_EQ(0, ::socketpair(AF_UNIX, SOCK_STREAM, 0, fdPair));
+    auto closeFds = MakeScopeExit([&]() {
+        ::syscall(SYS_close, fdPair[0]);
+        ::syscall(SYS_close, fdPair[1]);
     });
+    ASSERT_EQ(0, ::fcntl(fdPair[0], F_GETFL, 0) & O_NONBLOCK);
 
-    for (int i = 0; i < 500 && urma_sock->block_waiters_.load() == 0; i++) {
-        usleep(1000);
-    }
-    EXPECT_GT(urma_sock->block_waiters_.load(), 0U);
-    EXPECT_FALSE(done.load(std::memory_order_acquire));
-
-    urma_sock->send_buf_->Release(pre_offset, SEND_BUF_SIZE - 64UL);
-    urma_sock->NotifyBlockingWritable(); /* ACK-equivalent wakeup */
-    worker.join();
-
-    EXPECT_TRUE(done.load(std::memory_order_acquire));
-    EXPECT_GT(ret, 0);
-    EXPECT_EQ(0U, urma_sock->block_waiters_.load());
-}
-
-TEST_F(UrmaTxOpsTest, WriteV_Blocking_LocalClose_ReturnsEpipe)
-{
-    int fd_pair[2] = {-1, -1};
-    ASSERT_EQ(0, ::socketpair(AF_UNIX, SOCK_STREAM, 0, fd_pair));
-
-    UrmaTxOps tx(fd_pair[0]);
+    UrmaTxOps tx(fdPair[0]);
     auto sock = MakeTestSocket();
-    auto urma_sock = RefConvert<Socket, UrmaSocket>(sock);
-    urma_sock->raw_socket_ = fd_pair[0];
+    auto urmaSock = RefConvert<Socket, UrmaSocket>(sock);
+    urmaSock->raw_socket_ = fdPair[0];
+    ASSERT_TRUE(LeaveSendBufAvailable(urmaSock, 64UL));
+    char data[] = "full buffer";
+    struct iovec iov = {data, sizeof(data)};
 
-    uint64_t pre_offset = 0;
-    urma_sock->send_buf_->Allocate(SEND_BUF_SIZE - 64UL, pre_offset);
-
-    char data[] = "x";
-    struct iovec iov;
-    iov.iov_base = data;
-    iov.iov_len = sizeof(data);
-
-    ssize_t ret = 0;
-    int worker_errno = 0;
-    std::atomic<bool> done{false};
-    std::thread worker([&]() {
-        errno = 0;
-        ret = tx.WriteV(sock, &iov, 1, 0);
-        worker_errno = errno;
-        done.store(true, std::memory_order_release);
-    });
-
-    for (int i = 0; i < 500 && urma_sock->block_waiters_.load() == 0; i++) {
-        usleep(1000);
-    }
-    urma_sock->State(SOCK_STAT_CLOSE);
-    urma_sock->OnLocalClose();
-    worker.join();
-
-    EXPECT_TRUE(done.load(std::memory_order_acquire));
-    EXPECT_EQ(-1, ret);
-    EXPECT_EQ(EPIPE, worker_errno);
-    EXPECT_EQ(0U, urma_sock->block_waiters_.load());
-}
-
-TEST_F(UrmaTxOpsTest, WriteV_Blocking_SndTimeout_ReturnsEagain)
-{
-    int fd_pair[2] = {-1, -1};
-    ASSERT_EQ(0, ::socketpair(AF_UNIX, SOCK_STREAM, 0, fd_pair));
-
-    ASSERT_EQ(0, RawSetSockTimeout(fd_pair[0], SO_SNDTIMEO, 60000));
-
-    UrmaTxOps tx(fd_pair[0]);
-    auto sock = MakeTestSocket();
-    auto urma_sock = RefConvert<Socket, UrmaSocket>(sock);
-    urma_sock->raw_socket_ = fd_pair[0];
-
-    uint64_t pre_offset = 0;
-    urma_sock->send_buf_->Allocate(SEND_BUF_SIZE - 64UL, pre_offset);
-
-    char data[] = "timeout";
-    struct iovec iov;
-    iov.iov_base = data;
-    iov.iov_len = sizeof(data);
-
-    auto start = std::chrono::steady_clock::now();
     errno = 0;
-    auto ret = tx.WriteV(sock, &iov, 1, 0);
-    auto elapsed_ms =
-        std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - start).count();
-
-    EXPECT_EQ(-1, ret);
+    EXPECT_EQ(-1, tx.WriteV(sock, &iov, 1, 0));
     EXPECT_EQ(EAGAIN, errno);
-    EXPECT_GE(elapsed_ms, 40);
-    EXPECT_EQ(0U, urma_sock->block_waiters_.load());
+}
+
+TEST_F(UrmaTxOpsTest, WriteV_LocalClose_ReturnsEpipe)
+{
+    UrmaTxOps tx(TEST_FD);
+    auto sock = MakeTestSocket();
+    sock->State(SOCK_STAT_CLOSE);
+    sock->OnLocalClose();
+    char data[] = "closed";
+    struct iovec iov = {data, sizeof(data)};
+
+    errno = 0;
+    EXPECT_EQ(-1, tx.WriteV(sock, &iov, 1, 0));
+    EXPECT_EQ(EPIPE, errno);
 }
 
 TEST_F(UrmaTxOpsTest, WriteV_Eagain_BufferFull_ClearsReachEpollOut)
@@ -1180,7 +1033,7 @@ TEST_F(UrmaTxOpsTest, WriteV_DontWait_ReturnsEagainWithoutWaiting)
     UrmaTxOps tx(fd_pair[0]);
     auto sock = MakeTestSocket();
     auto urma_sock = RefConvert<Socket, UrmaSocket>(sock);
-    urma_sock->raw_socket_ = fd_pair[0]; /* real blocking fd: only the flag can skip the wait */
+    urma_sock->raw_socket_ = fd_pair[0]; /* real blocking fd with MSG_DONTWAIT */
 
     uint64_t pre_offset = 0;
     urma_sock->send_buf_->Allocate(SEND_BUF_SIZE - 64UL, pre_offset); /* fill send buf -> EAGAIN */
@@ -1195,7 +1048,6 @@ TEST_F(UrmaTxOpsTest, WriteV_DontWait_ReturnsEagainWithoutWaiting)
 
     EXPECT_EQ(-1, ret);
     EXPECT_EQ(EAGAIN, errno);
-    EXPECT_EQ(0U, urma_sock->block_waiters_.load());
 
     ASSERT_EQ(0, ::close(fd_pair[0]));
     ASSERT_EQ(0, ::close(fd_pair[1]));

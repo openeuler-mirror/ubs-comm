@@ -17,7 +17,6 @@
 #include "core/ubsocket_data_tx.h"
 #include "iobuf/allocator/ubsocket_alloc_fixed_size.h"
 #include "iobuf/ubsocket_iobuf.h"
-#include "urma_blocking_waiter.h"
 #include "urma_data_tx_plan.h"
 #include "urma_socket.h"
 
@@ -46,8 +45,7 @@ public:
      * plan (TxPlanBuilder, see urma_data_tx_plan.h) which ExecuteTxPlan then sends in order: inline
      * batches via WriteInline (RDMA WRITE_IMM with inline data), large batches via WriteLargePath.
      *
-     * Large IO batches are all-or-nothing; the inline path may report a short write, which a blocking
-     * fd finishes here and a non-blocking fd (or MSG_DONTWAIT) hands back to the caller.
+     * Each call submits once without waiting for buffer space. The caller retries any remainder.
      * Returns: bytes sent (may be less than the requested total), or -1 with errno set.
      */
     ssize_t WriteV(const SocketPtr &sock, const struct iovec *iov, int iovcnt, uint32_t flags) noexcept override;
@@ -65,41 +63,6 @@ public:
     Result TriggerPollOut(const SocketPtr &sock, uint32_t flags) noexcept override;
 
 private:
-    /*
-     * One WriteV() request and its progress. `iov` stays intact; `(iov_idx, iov_offset)` is the
-     * cursor into it and is advanced by the bytes already committed, so a short-write retry never
-     * rescans the committed prefix. `remainder` is reused instead of reallocated.
-     */
-    struct WriteRequest {
-        WriteRequest(const struct iovec *list, int cnt, size_t len, uint32_t f) noexcept
-            : iov(list),
-              iovcnt(cnt),
-              total(len),
-              flags(f)
-        {
-        }
-
-        const struct iovec *iov;
-        int iovcnt;
-        size_t total; /* valid bytes of the preprocessed list */
-        uint32_t flags;
-        size_t done = 0;       /* bytes already committed */
-        int iov_idx = 0;       /* index of the first not-yet-committed entry in iov */
-        size_t iov_offset = 0; /* consumed bytes inside iov[iov_idx] */
-        std::vector<struct iovec> remainder;
-    };
-
-    /* Submit attempt over [req.done, req.total): the preprocessed list on the first attempt, the
-     * narrowed remainder afterwards. Returns bytes committed (> 0) or -1 with errno set. */
-    ssize_t SubmitOnce(const SocketPtr &sock, WriteRequest &req) noexcept;
-
-    /* Advance the request cursor by `bytes` committed from the current view. Amortized O(1) per
-     * consumed iov, so short-write retries never rescan the already-committed prefix. */
-    static void AdvanceCursor(WriteRequest &req, size_t bytes) noexcept;
-
-    /* Rebuild `remainder` as a view starting at the cursor when the cursor sits inside an iov. */
-    static void BuildRemainderView(WriteRequest &req) noexcept;
-
     /* One send attempt: may commit only part of the payload; EAGAIN means nothing was committed. */
     ssize_t WriteVOnce(const SocketPtr &sock, const struct iovec *iov, int iovcnt, uint32_t flags) noexcept;
 

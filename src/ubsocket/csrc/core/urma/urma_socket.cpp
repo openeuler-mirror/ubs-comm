@@ -10,11 +10,8 @@
  */
 
 #include <errno.h>
-#include <pthread.h>
 #include <sys/eventfd.h>
 #include <sys/socket.h>
-#include <sys/time.h>
-#include <time.h>
 #include <unistd.h>
 #include <atomic>
 #include <chrono>
@@ -66,13 +63,6 @@ UrmaSocket::UrmaSocket(int fd) noexcept
 
     /* 新 URMA socket 复用该 fd 号：清除上一轮关闭留下的 retired 标记 */
     UrmaBackend::Instance().ClearFdRetired(fd);
-
-    pthread_mutex_init(&block_mutex_, nullptr);
-    pthread_condattr_t cond_attr;
-    pthread_condattr_init(&cond_attr);
-    pthread_condattr_setclock(&cond_attr, CLOCK_MONOTONIC);
-    pthread_cond_init(&block_cond_, &cond_attr);
-    pthread_condattr_destroy(&cond_attr);
 }
 
 Result UrmaSocket::Initialize() noexcept
@@ -155,60 +145,13 @@ void UrmaSocket::UnInitialize() noexcept
         close(event_fd_);
         event_fd_ = -1;
     }
-
-    pthread_mutex_destroy(&block_mutex_);
-    pthread_cond_destroy(&block_cond_);
-}
-
-void UrmaSocket::RegisterBlockingWaiter() noexcept
-{
-    block_waiters_.fetch_add(1, std::memory_order_relaxed);
-}
-
-void UrmaSocket::UnregisterBlockingWaiter() noexcept
-{
-    uint32_t waiters = block_waiters_.load(std::memory_order_relaxed);
-    while (waiters > 0) {
-        if (block_waiters_.compare_exchange_weak(waiters, waiters - 1, std::memory_order_relaxed,
-                                                 std::memory_order_relaxed)) {
-            break;
-        }
-    }
-}
-
-void UrmaSocket::NotifyBlockingWritable() noexcept
-{
-    pthread_mutex_lock(&block_mutex_);
-    block_flags_.fetch_or(BLOCKING_FLAG_WRITABLE, std::memory_order_relaxed);
-    pthread_cond_broadcast(&block_cond_);
-    pthread_mutex_unlock(&block_mutex_);
-}
-
-void UrmaSocket::NotifyBlockingReadable() noexcept
-{
-    pthread_mutex_lock(&block_mutex_);
-    block_flags_.fetch_or(BLOCKING_FLAG_READABLE, std::memory_order_relaxed);
-    pthread_cond_broadcast(&block_cond_);
-    pthread_mutex_unlock(&block_mutex_);
-}
-
-void UrmaSocket::NotifyBlockingPeerClosed() noexcept
-{
-    /* wired from UrmaBackend::HandleCqe error-CQE branch (status != URMA_CR_SUCCESS). */
-    pthread_mutex_lock(&block_mutex_);
-    block_flags_.fetch_or(BLOCKING_FLAG_PEER_CLOSED, std::memory_order_relaxed);
-    pthread_cond_broadcast(&block_cond_);
-    pthread_mutex_unlock(&block_mutex_);
 }
 
 void UrmaSocket::OnLocalClose() noexcept
 {
     /* 在 fd 从 ArraySet 摘除前标记 retired：关闭收尾阶段晚到的 CQE 可安全降级 */
     UrmaBackend::Instance().MarkFdRetired(raw_socket_);
-    pthread_mutex_lock(&block_mutex_);
-    block_flags_.fetch_or(BLOCKING_FLAG_CLOSED, std::memory_order_relaxed);
-    pthread_cond_broadcast(&block_cond_);
-    pthread_mutex_unlock(&block_mutex_);
+    locally_closed_.store(true, std::memory_order_release);
 }
 
 /* 对端状态推进: 终态 (CLOSED/RESET) 吸收后续事件, 其余按偏序前进。
@@ -247,7 +190,6 @@ void UrmaSocket::OnPeerClose() noexcept
     /* 对端有序关闭 (CLOSE opcode) — 数据已排尽 */
     AdvancePeerCloseState(PeerCloseState::CLOSED);
     NotifyClosed();
-    NotifyBlockingPeerClosed();
 }
 
 void UrmaSocket::OnPeerReset() noexcept
@@ -255,7 +197,6 @@ void UrmaSocket::OnPeerReset() noexcept
     /* 连接级错误 CQE 路径 — 异常断开 */
     AdvancePeerCloseState(PeerCloseState::RESET);
     NotifyClosed();
-    NotifyBlockingPeerClosed();
 }
 
 /* CLOSE/SHUTDOWN 通知的序号发生器: 独立于数据通道 */
@@ -477,72 +418,6 @@ void UrmaSocket::OnPeerShutdownWrite() noexcept
     FetchOrReachEpollEvents(EPOLLRDHUP);
     (void)eventfd_write(event_fd_, 1);
     PROF_END(___URMA_EVENT_CLOSED, true);
-    NotifyBlockingReadable();
-}
-
-bool UrmaSocket::GetBlockTimeoutDeadline(int optname, struct timespec &deadline) noexcept
-{
-    struct timeval timeout = {};
-    socklen_t len = sizeof(timeout);
-    if (LibcApi::getsockopt(raw_socket_, SOL_SOCKET, optname, &timeout, &len) != 0) {
-        return false;
-    }
-    if (timeout.tv_sec == 0 && timeout.tv_usec == 0) {
-        return false;
-    }
-
-    clock_gettime(CLOCK_MONOTONIC, &deadline);
-    deadline.tv_sec += timeout.tv_sec;
-    deadline.tv_nsec += static_cast<long>(timeout.tv_usec) * 1000L;
-    if (deadline.tv_nsec >= 1000000000L) {
-        deadline.tv_sec += 1;
-        deadline.tv_nsec -= 1000000000L;
-    }
-    return true;
-}
-
-constexpr long kDefaultBlockRecheckSec = 120;
-
-uint32_t UrmaSocket::WaitBlockingSignal(uint32_t interest_flags, const struct timespec *deadline) noexcept
-{
-    const uint32_t relevant = interest_flags | BLOCKING_FLAG_CLOSED | BLOCKING_FLAG_PEER_CLOSED;
-
-    pthread_mutex_lock(&block_mutex_);
-    while ((block_flags_.load(std::memory_order_relaxed) & relevant) == 0) {
-        struct timespec default_deadline = {};
-        const struct timespec *wait_until = deadline;
-        if (wait_until == nullptr) {
-            /* default 2min recheck window when SO_*TIMEO unset */
-            clock_gettime(CLOCK_MONOTONIC, &default_deadline);
-            default_deadline.tv_sec += kDefaultBlockRecheckSec;
-            wait_until = &default_deadline;
-        }
-
-        int ret = pthread_cond_timedwait(&block_cond_, &block_mutex_, wait_until);
-        if (ret == ETIMEDOUT) {
-            if (deadline == nullptr) {
-                /* window expired: recheck predicate, keep waiting if still empty */
-                if ((block_flags_.load(std::memory_order_relaxed) & relevant) == 0) {
-                    continue;
-                }
-                break;
-            }
-            pthread_mutex_unlock(&block_mutex_);
-            return 0;
-        }
-        if (ret != 0) { /* non-Linux platforms may report EINTR */
-            pthread_mutex_unlock(&block_mutex_);
-            errno = ret;
-            return 0; /* treat as timeout; cannot happen on Linux */
-        }
-        /* ret == 0: spurious wakeup, re-check predicates in the while condition */
-    }
-
-    const uint32_t signalledFlags = block_flags_.load(std::memory_order_relaxed) & relevant;
-    /* consume only caller-interest doorbells; CLOSED/PEER sticky */
-    block_flags_.fetch_and(~interest_flags, std::memory_order_relaxed);
-    pthread_mutex_unlock(&block_mutex_);
-    return signalledFlags;
 }
 
 Result UrmaSocket::CreateUrmaResources()
@@ -601,13 +476,11 @@ bool UrmaSocket::IsBindRemote()
 
 bool UrmaSocket::CanKeepAlive() noexcept
 {
-    return IsBindRemote() && !IsPeerClosed() && !IsPeerReset() &&
-           (block_flags_.load(std::memory_order_acquire) & BLOCKING_FLAG_CLOSED) == 0;
+    return IsBindRemote() && !IsPeerClosed() && !IsPeerReset() && !locally_closed_.load(std::memory_order_acquire);
 }
 
 int UrmaSocket::NotifySocketReadable()
 {
-    NotifyBlockingReadable(); /* wake blocking readv waiters (data visible before this call) */
     PROF_START(___URMA_EVENT_WRITE);
     auto current_events = events_.load(std::memory_order_acquire);
     if ((current_events & EPOLLIN) == 0) { // 未关注 IN 事件，仅记录可读不通知eventfd
@@ -726,7 +599,6 @@ void UrmaSocket::HandlePostWrite(const WriteImmData &imm)
     req->head.user_ctx = 0;
     if (send_buf_ != nullptr && req->head.message_size > 0) {
         send_buf_->Release(send_offset, req->head.message_size);
-        NotifyBlockingWritable(); /* wake blocking writev waiters */
     }
 
     if (block_refs_ptr != nullptr) {
@@ -797,7 +669,6 @@ void UrmaSocket::HandleWriteInBandAck(const WriteImmData &imm)
     if (send_buf_ != nullptr && req->head.message_size > 0) {
         send_buf_->Release(send_offset, req->head.message_size);
         NotifyWritable();
-        NotifyBlockingWritable(); /* wake blocking writev waiters */
     }
 }
 

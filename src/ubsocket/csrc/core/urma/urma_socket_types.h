@@ -210,14 +210,6 @@ struct ComposeDataSlice {
     uint8_t data[0];
 };
 
-/* Blocking predicate bits, guarded by block_mutex_. */
-enum BlockingFlag : uint32_t {
-    BLOCKING_FLAG_WRITABLE = 1U << 0,    /* producer doorbell: send buffer freed (writev) */
-    BLOCKING_FLAG_CLOSED = 1U << 1,      /* local close */
-    BLOCKING_FLAG_PEER_CLOSED = 1U << 2, /* peer close (future URMA error event hook) */
-    BLOCKING_FLAG_READABLE = 1U << 3,    /* producer doorbell: data arrived (readv) */
-};
-
 struct UrmaMessageDataBody {
     PageBufferInMessage sender_buffers[0];
 };
