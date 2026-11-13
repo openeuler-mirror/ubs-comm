@@ -16,6 +16,7 @@
 #include <atomic>
 #include <chrono>
 #include <cstring>
+#include <utility>
 
 #include "common/ubsocket_common_includes.h"
 #include "common/ubsocket_defines.h"
@@ -25,6 +26,7 @@
 #include "urma_backend.h"
 #include "urma_data_rx_ops.h"
 #include "urma_data_tx_ops.h"
+#include "urma_resource_reaper.h"
 #include "urma_setting.h"
 #include "urma_socket.h"
 #include "urma_socket_seg_ex.h"
@@ -131,20 +133,90 @@ Result UrmaSocket::InitBufs(uint32_t send_kb, uint32_t recv_kb) noexcept
 
 void UrmaSocket::UnInitialize() noexcept
 {
-    DestroyUrmaResources();
+    /* 重量级传输资源销毁(detach + reaper)不在此线程同步执行：server 侧析构常发生在 brpc
+     * worker 线程上，同步 delete jetty/jfr/jfs 会长时间占住 worker，饿死 epoll/读线程。 */
+    DeferDestroyUrmaResources();
     alive_Info_ = nullptr;
-    /* send_buf_ marks a successful InitBufs(); never release a stale address otherwise */
-    if (send_buf_ != nullptr) {
-        UrmaBackend::Instance().GetAllocator()->direct_release(reinterpret_cast<void *>(recv_buf_addr_));
-    }
-    send_buf_ = nullptr;
-    send_buf_addr_ = 0;
-    recv_buf_addr_ = 0;
 
     if (event_fd_ >= 0) {
         close(event_fd_);
         event_fd_ = -1;
     }
+}
+
+UrmaSocket::DetachedUrmaResources UrmaSocket::DetachUrmaResources(bool include_io_buffers) noexcept
+{
+    DetachedUrmaResources res;
+    std::lock_guard<std::mutex> guard(ctrl_mutex_);
+    socket_flags.fetch_and(~URMA_SOCKET_MASK_BIND_REMOTE, std::memory_order_acq_rel);
+
+    /* Only detach (O(1)) under the lock; the actual delete happens outside ctrl_mutex_. */
+    res.jetty = std::move(jetty_);
+    jetty_ = nullptr;
+    res.jfr = std::move(jfr_);
+    jfr_ = nullptr;
+    res.jfs = std::move(jfs_);
+    jfs_ = nullptr;
+    res.context = std::move(context_);
+    context_ = nullptr;
+    res.remote_segs = std::move(remote_target_segs_);
+    remote_target_segs_ = nullptr;
+    jfc_ = nullptr;
+    local_ctrl_target_seg_ = nullptr;
+    remote_ctrl_target_seg_ = nullptr;
+
+    if (include_io_buffers) {
+        res.send_buf = std::move(send_buf_);
+        send_buf_ = nullptr;
+        res.buffer = reinterpret_cast<void *>(recv_buf_addr_);
+        recv_buf_addr_ = 0;
+        send_buf_addr_ = 0;
+        if (res.buffer != nullptr) {
+            res.allocator = UrmaBackend::Instance().GetAllocator();
+        }
+    }
+    return res;
+}
+
+void UrmaSocket::DestroyDetachedUrmaResources(DetachedUrmaResources &&res) noexcept
+{
+    PROF_START(UB_DESTROY_RES);
+    if (res.jetty != nullptr) {
+        res.jetty->Destroy();
+    }
+    if (res.jfr != nullptr) {
+        res.jfr->Destroy();
+    }
+    if (res.jfs != nullptr) {
+        res.jfs->Destroy();
+    }
+    /* Release the detached references only after the destroy calls complete. */
+    res.jetty = nullptr;
+    res.jfr = nullptr;
+    res.jfs = nullptr;
+    res.send_buf = nullptr;
+    /* Preserve the previous release order: remote segments before the context that owns them. */
+    res.remote_segs = nullptr;
+    res.context = nullptr;
+    if (res.buffer != nullptr && res.allocator != nullptr) {
+        res.allocator->direct_release(res.buffer);
+    }
+    res.buffer = nullptr;
+    res.allocator = nullptr;
+    PROF_END(UB_DESTROY_RES, true);
+}
+
+void UrmaSocket::DeferDestroyUrmaResources() noexcept
+{
+    DetachedUrmaResources res = DetachUrmaResources(true);
+    if (res.jetty == nullptr && res.jfr == nullptr && res.jfs == nullptr && res.send_buf == nullptr &&
+        res.context == nullptr && res.remote_segs == nullptr && res.buffer == nullptr) {
+        return;
+    }
+
+    UrmaResourceReaper::Instance().Submit([res = std::move(res)]() mutable {
+        DestroyDetachedUrmaResources(std::move(res));
+    });
 }
 
 void UrmaSocket::OnLocalClose() noexcept
@@ -449,24 +521,11 @@ Result UrmaSocket::CreateUrmaResources()
 
 void UrmaSocket::DestroyUrmaResources()
 {
-    std::lock_guard<std::mutex> guard(ctrl_mutex_);
-    socket_flags.fetch_and(~URMA_SOCKET_MASK_BIND_REMOTE, std::memory_order_acq_rel);
-    if (jetty_ != nullptr) {
-        jetty_->Destroy();
-        jetty_ = nullptr;
-    }
-    if (jfr_ != nullptr) {
-        jfr_->Destroy();
-        jfr_ = nullptr;
-    }
-    if (jfs_ != nullptr) {
-        jfs_->Destroy();
-        jfs_ = nullptr;
-    }
-
-    jfc_ = nullptr;
-    remote_target_segs_ = nullptr;
-    context_ = nullptr;
+    /* Synchronous cleanup for error paths (exchange failure / async connect Abort). Keep the
+     * "resources are gone when this returns" semantics, but do NOT hold ctrl_mutex_ across the
+     * heavyweight delete: detach under the lock, destroy outside it. */
+    DetachedUrmaResources res = DetachUrmaResources(false);
+    DestroyDetachedUrmaResources(std::move(res));
 }
 
 bool UrmaSocket::IsBindRemote()
