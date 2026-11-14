@@ -31,12 +31,17 @@ namespace urma {
  *   IDLE      --(WRITE_IN_BAND CQE arrives)--> DATA_READY  (inline data, ready to consume)
  *   IDLE      --(PRE_WRITE CQE arrives)------> READING     (RDMA READ issued)
  *   READING   --(RDMA READ CQE completes)----> DATA_READY  (data in blocks, ready to consume)
+ *   READING   --(READ chain exceeds credit)--> PARKED      (批次已提交, 无信用 post 后续批)
+ *   PARKED    --(credit released)-----------> READING      (DrainParkedReads 续批)
  *   DATA_READY--(consumer fully reads)-------> IDLE         (slot freed, seq_no advanced)
+ *
+ * PARKED 保留 slot/blocks/未提交的 WR 链, 因此不改变 seq 顺序; 对端只看到延迟的 POST_WRITE。
  */
 enum LargeIoRxState : uint8_t {
     URMA_RX_STS_IDLE = 0,
     URMA_RX_STS_READING,
     URMA_RX_STS_DATA_READY,
+    URMA_RX_STS_PARKED,
     URMA_RX_STS_COUNT
 };
 
@@ -116,12 +121,34 @@ public:
      */
     uint64_t CurrentTraceNsTime();
 
+    /* 进程内唯一连接令牌: fd 关闭后会被复用, 等待表以 (fd, identity) 为键区分新旧连接。 */
+    uint64_t Identity() const noexcept
+    {
+        return identity_;
+    }
+
+    /*
+     * 按 seq 顺序重试 PARKED 槽, 直到信用耗尽或没有 PARKED 槽为止。仅连接执行线程调用;
+     * 调用方通过持有的 SocketPtr 钉住整个槽链表。
+     */
+    void DrainParkedReads(const SocketPtr &sock) noexcept;
+
+    /*
+     * READ 批 CQE 返回非 SUCCESS 时不会再有 DataReadFinished: 必须显式拆掉该 seq 的链,
+     * 归还本批已占用的进程级信用并回收槽, 否则信用会永久滞留、逐步饿死其他连接。
+     * 仅当槽处于 READING/PARKED 时生效 (DATA_READY 的数据不因错误 CQE 丢弃)。
+     */
+    void AbortRead(uint64_t seq_no) noexcept;
+
 private:
     /*
      * Single read attempt: consumes whatever data is ready. EAGAIN means
      * nothing was consumed, so the blocking loop can retry after a wakeup.
      */
     ssize_t ReadVOnce(const SocketPtr &sock, const struct iovec *iov, int iovcnt, uint32_t flags);
+
+    /* 已构建的 READ WR 链, 后缀未 post 完期间由 DataSlot 持有 (定义见下)。 */
+    struct BuildReadWrCtx;
 
     /*
      * Per-message receive state machine node. Nodes are recycled through the shared
@@ -136,7 +163,12 @@ private:
         uint64_t write_imm{0};                                  /* WRITE_IMM immediate data (opcode + buffer offset) */
         Block *data_block{nullptr};                             /* chain of received data blocks (PRE_WRITE path) */
         uint64_t start_read_time{0};                            /* timestamp when RDMA READ was issued (for timeout) */
+        BuildReadWrCtx *wr_ctx{nullptr};                        /* 未 post 完的 READ 链 (后缀非空) */
+        uint16_t held{0};     /* 当前已提交到 SQ 的那一批 WR 的信用记账 (由该批 CQE 归还) */
+        uint16_t next_post{0}; /* 首个尚未提交的 WR 下标 */
+        std::atomic<bool> posting{false}; /* 续批互斥: 同一槽同一时刻只允许一个执行者 post */
     };
+    static_assert(sizeof(DataSlot) <= 64, "DataSlot must fit the 64B UrmaDataSlotPool stride");
 
     /* Cursor tracking scatter-gather read progress across iov entries. */
     struct IovWriter {
@@ -288,6 +320,23 @@ private:
     Result ProcessDataReadFinished(const SocketPtr &sock, uint64_t seq_no) noexcept;
 
     /*
+     * 提交当前批 READ WR (从 slot.next_post 起的前缀), 按进程信用授予量截断。
+     * 每批尾 WR 置 complete_enable + user_ctx, 该批 CQE 归还本批信用并驱动下一批。
+     * 返回: UBS_OK 末批已提交; UBS_LATER_SEQ 仍有后缀 (批已提交或信用耗尽进入 PARKED);
+     *       UBS_ERROR 提交失败 (已清理 wr_ctx/blocks)。
+     */
+    Result TryPostReadChain(const SocketPtr &sock, DataSlot &slot) noexcept;
+
+    /* 标记槽为 PARKED 并在进程级等待表登记本连接。 */
+    void ParkReadSlot(DataSlot &slot) noexcept;
+
+    /* 归还槽上未完成批的信用并释放未提交的 WR 链 (槽回收/拆链路径统一入口)。 */
+    void ReleaseSlotChargeAndCtx(DataSlot &slot) noexcept;
+
+    /* 链表中已无 PARKED 槽时注销等待条目, 避免错误路径移除槽后留下陈旧 waiter。 */
+    void UnparkIfNoParked() noexcept;
+
+    /*
      * LT support hook: called at ReadV exit. Clears EPOLLIN reachability and resets readable flag,
      * then re-checks the slot at consume cursor. If still ready, refills via NotifySocketReadable
      * (clear-then-check-then-refill prevents lost wakeup race with notifier).
@@ -336,6 +385,7 @@ private:
 
 private:
     int fd_ = -1;                             /* socket file descriptor */
+    uint64_t identity_{0};                    /* 进程内唯一连接令牌 (等待表键的一部分) */
     std::atomic<uint64_t> consume_seq_no_{0}; /* next sequence number expected by consumer (ReadV) */
     uint64_t consume_offset_{0};              /* bytes already consumed from current slot (partial read) */
 

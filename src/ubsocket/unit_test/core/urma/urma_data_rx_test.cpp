@@ -436,6 +436,7 @@ TEST_F(UrmaDataRxTest, DataReadFinished_SeqMatchesConsumed_ReturnsOk)
     auto *slot = rx.InsertSlot(5);
     ASSERT_NE(slot, nullptr);
     slot->rx_state.store(URMA_RX_STS_READING, std::memory_order_release);
+    slot->held = 1; /* 模拟已提交的 READ 批: CQE 归还该批信用 */
 
     auto result = rx.DataReadFinished(sock_, 5);
     EXPECT_EQ(UBS_OK, result);
@@ -450,6 +451,7 @@ TEST_F(UrmaDataRxTest, DataReadFinished_SeqNotConsumed_ReturnsLaterSeq)
     auto *slot = rx.InsertSlot(7);
     ASSERT_NE(slot, nullptr);
     slot->rx_state.store(URMA_RX_STS_READING, std::memory_order_release);
+    slot->held = 1; /* 模拟已提交的 READ 批: CQE 归还该批信用 */
 
     auto result = rx.DataReadFinished(sock_, 7);
     EXPECT_EQ(UBS_LATER_SEQ, result);

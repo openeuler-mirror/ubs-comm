@@ -101,6 +101,8 @@ int epoll_wait(int epfd, struct epoll_event *events, int maxevents, int timeout)
 | UBS_COMPOSE_MAX_LARGE_64K_UNITS | Compose 单条消息携带的大IO数据量上限，单位 64KB（如 16 表示 1MB），超出则拆成多条消息。 | [4, 64] | 16 | 否 |
 | UBS_RX_MAX_IN_FLIGHT | 接收端在途(已到达接收端但未被接收端 readv处理)的数据包窗口大小，超过该窗口的在途数据包会被直接丢弃。在数据量和并发量比较大的场景，该值需要适当调大。 | [1, 65536] | 256 | 否 |
 | UBS_JFR_PREPOST_COUNT | 建链时，提前下发的 recv wr 数量。在并发量比较大的场景，该值需要适当调大。 | [1, 8192] | 128 | 否 |
+| UBS_RX_READ_CREDIT_FC_ENABLE | 接收侧大消息流控开关。打开后，进程内所有连接在途的 RDMA READ WR 共享同一信用池，避免高并发大消息瞬间打爆发送端内存与完成队列。busy_poll 模式或存在多个 poller 线程（多 device/context）时自动关闭并打印告警。 | true\|false | true | 否 |
+| UBS_RX_CREDIT_READ_WRS | 接收侧大消息流控的进程级信用额度，即所有连接同时在途的 RDMA READ WR 总数上限。超过上限的 READ 链会暂存并按批提交，由 CQE 归还信用后继续。 | [64, 32768] | 128 | 否 |
 
 
 

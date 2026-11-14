@@ -28,6 +28,8 @@ namespace urma {
 
 class UrmaSocket;
 
+class UrmaRxOps; /* defined in urma_data_rx_ops.h (included only by .cpp; avoids the include cycle) */
+
 struct UrmaSockSegExInfo; /* defined in urma_socket_seg_ex.h */
 
 /*
@@ -188,6 +190,8 @@ public:
 
     int NotifySocketReadable();
     int NotifyClosed();
+    /* 最小 RX 流控: 暴露接收侧 ops, 供 fc 适配层按 (fd, identity) 排空 parked READ 链。 */
+    UrmaRxOps *GetUrmaRxOps() noexcept;
     /* Closed state check: after NotifyClosed injects, HUP bit is persistent */
     bool IsClosed() const
     {

@@ -229,6 +229,7 @@ add_urma_full_test(urma_backend_test urma_backend_test.cpp)
 add_urma_full_test(urma_io_buf_pool_test urma_io_buf_pool_test.cpp)
 add_urma_full_test(urma_poller_test urma_poller_test.cpp)
 add_urma_full_test(urma_wrapper_test urma_wrapper_test.cpp)
+add_urma_full_test(rx_credit_limiter_test rx_credit_limiter_test.cpp)
 
 
 add_urma_test(urma_socket_buf_test)

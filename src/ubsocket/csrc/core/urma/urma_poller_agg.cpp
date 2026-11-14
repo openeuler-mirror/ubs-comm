@@ -424,7 +424,9 @@ void UrmaSharedJfcAggPollerWithThread::EventPoll() noexcept
     }
     while (!stopping_) {
         try {
-            /* block indefinitely; the loopback wakeup message posted by StopInner() releases it */
+            /* block indefinitely; the loopback wakeup message posted by StopInner() releases it.
+             * 不做超时兜底: 当前单进程只有这一个 poller 线程, 信用归还发生在本线程处理 CQE 的
+             * 路径上 (HandleCqe 尾部会 DrainOwnThread), 因此 parked READ 链总能被同线程推进。 */
             auto cnt = UrmaApi::urma_wait_jfc(jfce_->GetRawJfce(), jfc_cnt, -1, ev_jfc);
             /*
              * Ack the returned jfc events before any early exit. The loopback wakeup message is a

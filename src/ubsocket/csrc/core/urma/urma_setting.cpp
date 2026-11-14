@@ -35,6 +35,8 @@ namespace urma {
 #define ENV_URMA_JETTY_POOL_MODE "UBS_JETTY_POOL_MODE"
 #define ENV_URMA_JETTY_POOL_SHARED_TX_COUNT "UBS_JETTY_POOL_SHARED_TX_COUNT"
 #define ENV_URMA_JETTY_POOL_SHARED_RX_COUNT "UBS_JETTY_POOL_SHARED_RX_COUNT"
+#define ENV_UBS_RX_READ_CREDIT_FC_ENABLE "UBS_RX_READ_CREDIT_FC_ENABLE"
+#define ENV_UBS_RX_CREDIT_READ_WRS "UBS_RX_CREDIT_READ_WRS"
 
 std::string UrmaSetting::UBS_DEV_NAME = "";
 std::string UrmaSetting::UBS_DEV_EID;
@@ -81,6 +83,9 @@ uint32_t UrmaSetting::UBS_TX_MERGE_MAX_IOVCNT =
     8; /* merge 模式: writev iov 个数下限, 小于则跳过 merge 回退 threshold 原始流程 */
 uint32_t UrmaSetting::UBS_RX_MAX_IN_FLIGHT =
     256; /* rx reorder window bound; must exceed max ctrl msgs per send_buf (cap/alloc_unit) or the overflow path drops events */
+/* 最小 RX 流控默认开启: 进程内所有连接的 RDMA READ WR 受同一信用池约束 (busy_poll/多 poller 下自动关闭)。 */
+bool UrmaSetting::UBS_RX_READ_CREDIT_FC_ENABLE = true;
+uint32_t UrmaSetting::UBS_RX_CREDIT_READ_WRS = 128;
 EpollHandleMode UrmaSetting::UBS_EPOLL_MODE = POLLER;
 UrmaJettyType UrmaSetting::UBS_JETTY_POOL_MODE = JETTY_TYPE_DEDICATED; /* env "dedicated" | "shared", RC forces dedicated */
 uint32_t UrmaSetting::UBS_JETTY_POOL_SHARED_TX_COUNT = 128;      /* shared pool send pJetty count */
@@ -123,6 +128,8 @@ void UrmaSetting::Init() noexcept
         {"UBS_JETTY_POOL_MODE", UBS_JETTY_POOL_MODE == JETTY_TYPE_DEDICATED ? "dedicated" : "shared"},
         {"UBS_JETTY_POOL_SHARED_TX_COUNT", std::to_string(UBS_JETTY_POOL_SHARED_TX_COUNT)},
         {"UBS_JETTY_POOL_SHARED_RX_COUNT", std::to_string(UBS_JETTY_POOL_SHARED_RX_COUNT)},
+        {"UBS_RX_READ_CREDIT_FC_ENABLE", UBS_RX_READ_CREDIT_FC_ENABLE ? "true" : "false"},
+        {"UBS_RX_CREDIT_READ_WRS", std::to_string(UBS_RX_CREDIT_READ_WRS)},
     };
     for (const auto &item : config_items) {
         UBS_VLOG_DEBUG("urma config: %s=%s", item.first, item.second.c_str());
@@ -152,6 +159,7 @@ void UrmaSetting::AddRules()
                                {ENV_UBS_COMPOSE_SEND_BUF_UNITS, false, 1, 511},
                                {ENV_UBS_COMPOSE_LARGE_64K_UNITS, false, 4, 64},
                                {ENV_URMA_RX_MAX_IN_FLIGHT, false, 1, 65536},
+                               {ENV_UBS_RX_CREDIT_READ_WRS, false, 64, 32 * 1024},
                                {ENV_UBS_TX_MERGE_MAX_IOVCNT, false, 1, 65536},
                                {ENV_URMA_JETTY_POOL_SHARED_TX_COUNT, false, 1, SHARED_TX_COUNT_MAX},
                                {ENV_URMA_JETTY_POOL_SHARED_RX_COUNT, false, 4, SHARED_RX_COUNT_MAX}};
@@ -160,7 +168,8 @@ void UrmaSetting::AddRules()
     StrEnumRule rules_str_enum[] = {{ENV_URMA_BUF_PAGE_TYPE, false, "large|tiny"},
                                     {ENV_URMA_EPOLL_HANDLE_MODE, false, "poller|epoll"},
                                     {ENV_UBS_TX_PLAN_MODE, false, "threshold|merge|compose|auto"},
-                                    {ENV_URMA_JETTY_POOL_MODE, false, "dedicated|shared"}};
+                                    {ENV_URMA_JETTY_POOL_MODE, false, "dedicated|shared"},
+                                    {ENV_UBS_RX_READ_CREDIT_FC_ENABLE, false, "true|false"}};
 
     /* str not empty rules: name, required */
     StrNotEmptyRule rules_str_not_empty[] = {{ENV_URMA_DEV_NAME, true}};
@@ -250,6 +259,12 @@ Result UrmaSetting::LoadEnv()
     }
     if (GS::GetEnvAndValidate(ENV_URMA_RX_MAX_IN_FLIGHT, int64_env_value)) {
         UBS_RX_MAX_IN_FLIGHT = static_cast<uint32_t>(int64_env_value);
+    }
+    if (GS::GetEnvAndValidate(ENV_UBS_RX_READ_CREDIT_FC_ENABLE, str_env_value)) {
+        UBS_RX_READ_CREDIT_FC_ENABLE = Func::BoolFromStr(str_env_value);
+    }
+    if (GS::GetEnvAndValidate(ENV_UBS_RX_CREDIT_READ_WRS, int64_env_value)) {
+        UBS_RX_CREDIT_READ_WRS = static_cast<uint32_t>(int64_env_value);
     }
     if (GS::GetEnvAndValidate(ENV_URMA_BUF_DIRECT_INIT_COUNT, int64_env_value)) {
         UBS_BUF_DIRECT_INIT_BLOCK_COUNT = static_cast<uint16_t>(int64_env_value);

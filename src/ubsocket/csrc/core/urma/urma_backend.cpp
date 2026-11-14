@@ -10,6 +10,8 @@
  */
 #include "urma_backend.h"
 
+#include "fc/fc_event_adapter.h"
+#include "fc/rx_credit_limiter.h"
 #include "jetty/urma_jetty_pool_abstract.h"
 #include "under_api/dl_api.h"
 #include "under_api/dl_libc_api.h"
@@ -146,6 +148,27 @@ Result UrmaBackend::Init(bool initUrmaOnly) noexcept
          * submits them here instead of destroying inline on the upper layer's (brpc worker) thread. */
         UrmaResourceReaper::Instance().Start();
 
+        /* step8.5: 最小 RX 流控 —— 配置进程级在途 READ WR 信用并安装 drain/notify 钩子。
+         * 第一阶段不支持 busy_poll: 该模式下 poller 不阻塞等待, 跨线程恢复路径不成立, 强制关闭。
+         * 也不支持多 poller 线程: parked 链只由属主线程 drain, 跨线程归还信用后无人唤醒。 */
+        bool fc_enabled = UrmaSetting::UBS_RX_READ_CREDIT_FC_ENABLE;
+        if (fc_enabled && UrmaSetting::UBS_POLLER_BUSY_POLLING) {
+            UBS_VLOG_WARN("rx read-credit flow control is disabled under busy polling");
+            fc_enabled = false;
+        }
+        const auto poller_threads =
+            poller_set_ != nullptr ? static_cast<uint32_t>(poller_set_->GetAllPollers().size()) : 0;
+        if (fc_enabled && poller_threads > 1U) {
+            UBS_VLOG_WARN("rx read-credit flow control is disabled: %u poller threads, cross-thread resume unsupported",
+                          poller_threads);
+            fc_enabled = false;
+        }
+        RxCreditLimiter::Instance().Configure(fc_enabled, UrmaSetting::UBS_RX_CREDIT_READ_WRS);
+        FcEventAdapter::Init();
+        if (fc_enabled) {
+            UBS_VLOG_DEBUG("rx read-credit flow control enabled, limit(%u)", UrmaSetting::UBS_RX_CREDIT_READ_WRS);
+        }
+
         /* only a full init (context/poller/jetty/object pools) marks the backend usable */
         inited_ = true;
     }
@@ -171,6 +194,9 @@ void UrmaBackend::UnInit() noexcept
 
 void UrmaBackend::UnInitInner() noexcept
 {
+    /* 先摘掉流控钩子, 避免拆链过程中的信用归还再回调到 socket 层。 */
+    FcEventAdapter::UnInit();
+
     /*
      * Drain deferred socket resource destruction FIRST, while urma api/context/jetty/allocator
      * are still alive. Socket destructors (e.g. from ArraySet::ReleaseAll / ClearPendingClose)
@@ -751,6 +777,16 @@ void UrmaBackend::HandleErrorCqe(urma_cr_t *cr)
                       cr->status, cr->user_ctx, cr->opcode, cr->flag.value);
         return;
     }
+    if (cr_context.type == READ_DATA_REQUEST && cr->flag.bs.s_r == 0) {
+        /*
+         * READ 批失败不会再产生 DataReadFinished: 必须在此拆链归还该批信用,
+         * 否则进程级 READ 信用永久滞留, 最终饿死所有大消息连接。
+         */
+        auto *rx_ops = urma_sock->GetUrmaRxOps();
+        if (rx_ops != nullptr) {
+            rx_ops->AbortRead(cr_context.seq_no);
+        }
+    }
     if (cr->flag.bs.s_r != 0 && cr->opcode == URMA_CR_OPC_WRITE_WITH_IMM) {
         /* 无 jetty (fd 复用尚未建链 / 资源已并发销毁) 时跳过 recv WR 回填, 后续错误状态处理照常 */
         if (LIKELY(urma_sock->JettyReady())) {
@@ -936,6 +972,8 @@ Result UrmaBackend::HandleCqe(uint32_t flags, int cr_count, urma_cr_t *cr)
             // TODO: other opcode
         }
     }
+    /* 本线程刚处理完 CQE: 顺带推进属主为本线程的 parked READ 链 (POLLER 模式的批尾驱动)。 */
+    RxCreditLimiter::Instance().DrainOwnThread();
     return UBS_OK;
 }
 
