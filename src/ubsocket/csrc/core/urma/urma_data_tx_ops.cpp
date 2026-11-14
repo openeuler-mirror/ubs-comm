@@ -209,6 +209,9 @@ ssize_t UrmaTxOps::WriteV(const SocketPtr &sock, const struct iovec *iov, int io
         errno = EINVAL;
         return -1;
     }
+    if (!pre_proc.all_in_range) {
+        flags &= ~UBS_IO_FLAG_USE_BRPC_BLOCK;
+    }
 
     return WriteVOnce(sock, pre_proc.real_iov, pre_proc.real_iov_cnt, flags);
 }
