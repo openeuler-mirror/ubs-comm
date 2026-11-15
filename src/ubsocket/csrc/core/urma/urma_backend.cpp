@@ -148,23 +148,17 @@ Result UrmaBackend::Init(bool initUrmaOnly) noexcept
          * submits them here instead of destroying inline on the upper layer's (brpc worker) thread. */
         UrmaResourceReaper::Instance().Start();
 
-        /* step8.5: 最小 RX 流控 —— 配置进程级在途 READ WR 信用并安装 drain/notify 钩子。
-         * 第一阶段不支持 busy_poll: 该模式下 poller 不阻塞等待, 跨线程恢复路径不成立, 强制关闭。
-         * 也不支持多 poller 线程: parked 链只由属主线程 drain, 跨线程归还信用后无人唤醒。 */
+        /* step8.5: RX 流控 —— 配置进程级在途 READ WR 信用并安装 drain/notify/wakeOwners
+         * 钩子。busy_poll 不支持 (poller 不阻塞等待, 跨线程恢复路径不成立), 强制关闭;
+         * 多 poller 线程 (多 device/context) 已支持: 信用跨线程归还时定向唤醒属主
+         * poller (见 FcEventAdapter::WakeOwnersHook), 空闲节拍兜底见 PollerWaitTimeoutMs。 */
         bool fc_enabled = UrmaSetting::UBS_RX_READ_CREDIT_FC_ENABLE;
         if (fc_enabled && UrmaSetting::UBS_POLLER_BUSY_POLLING) {
             UBS_VLOG_WARN("rx read-credit flow control is disabled under busy polling");
             fc_enabled = false;
         }
-        const auto poller_threads =
-            poller_set_ != nullptr ? static_cast<uint32_t>(poller_set_->GetAllPollers().size()) : 0;
-        if (fc_enabled && poller_threads > 1U) {
-            UBS_VLOG_WARN("rx read-credit flow control is disabled: %u poller threads, cross-thread resume unsupported",
-                          poller_threads);
-            fc_enabled = false;
-        }
         RxCreditLimiter::Instance().Configure(fc_enabled, UrmaSetting::UBS_RX_CREDIT_READ_WRS);
-        FcEventAdapter::Init();
+        FcEventAdapter::Init(poller_set_.Get());
         if (fc_enabled) {
             UBS_VLOG_DEBUG("rx read-credit flow control enabled, limit(%u)", UrmaSetting::UBS_RX_CREDIT_READ_WRS);
         }
@@ -437,6 +431,10 @@ Result UrmaBackend::InitPollerSet() noexcept
     options.jfc_depth = UrmaSetting::UBS_POLLER_CQ_DEPTH;
     options.cqe_handler =
         std::bind(&UrmaBackend::HandleCqe, this, std::placeholders::_1, std::placeholders::_2, std::placeholders::_3);
+    /* 流控空闲节拍回调 (注册先于 poller 线程创建, 无数据竞争); 回调体动态查询
+     * 流控实时状态, 与 Configure 的先后无耦合。 */
+    options.tick_hooks.wait_timeout_ms = &FcEventAdapter::PollerWaitTimeoutMs;
+    options.tick_hooks.on_wait_timeout = &FcEventAdapter::PollerWaitTimeoutTick;
 
     auto result = tmp_poller_set->Init(options);
     if (result != UBS_OK) {

@@ -34,6 +34,7 @@ Result UrmaDedicatedJfcAggPoller::Start(const UrmaAppPollerStartOptions &options
     jfce_ = options.jfce;
     handler_ = options.handler;
     index_ = options.index;
+    tick_hooks_ = options.tick_hooks;
     jfc_vector_.assign(options.jfcVector.begin(), options.jfcVector.end());
     UBS_VLOG_TRACE("agg poller %d started", index_);
     return UBS_OK;
@@ -163,6 +164,7 @@ Result UrmaSharedJfcAggPollerWithThread::Start(const UrmaAppPollerStartOptions &
     cqe_handler_ = options.handler;
     index_ = options.index;
     busy_poll_ = options.busyPoll;
+    tick_hooks_ = options.tick_hooks;
     jfc_vector_.assign(options.jfcVector.begin(), options.jfcVector.end());
 
     if (cqe_handler_ == nullptr) {
@@ -215,7 +217,9 @@ void UrmaSharedJfcAggPollerWithThread::StopInner() noexcept
      * harmless-but-noisy "wait jfc ioctl failed, errno=EINTR" logs from liburma.
      */
     stopping_.store(true);
-    Wakeup();
+    if (UNLIKELY(!Wakeup() && started_.load(std::memory_order_acquire) && !busy_poll_)) {
+        UBS_VLOG_ERR("Wakeup poller(%d) failed on stop, join may block", index_);
+    }
 
     if (thread_.joinable()) {
         thread_.join();
@@ -312,12 +316,17 @@ Result UrmaSharedJfcAggPollerWithThread::SetupWakeupJetty() noexcept
     return UBS_OK;
 }
 
-void UrmaSharedJfcAggPollerWithThread::Wakeup() noexcept
+bool UrmaSharedJfcAggPollerWithThread::Wakeup() noexcept
 {
     if (UNLIKELY(wakeup_jetty_ == nullptr || wakeup_seg_ == nullptr)) {
-        /* normal for busy-poll pollers, which never create a wakeup jetty */
-        UBS_VLOG_TRACE("Wakeup poller(%d) skipped as wakeup jetty is not ready", index_);
-        return;
+        if (busy_poll_ || !started_.load(std::memory_order_acquire)) {
+            /* busy poll 自旋线程靠 stopping_ 自行退出, 无需 (也无法) 唤醒;
+             * 尚未 start 的 poller 同理。 */
+            return true;
+        }
+        /* jetty 已拆除 (Stop 之后): 无法唤醒, 调用方回滚重试。 */
+        UBS_VLOG_ERR("Wakeup poller(%d) failed as wakeup jetty is not ready", index_);
+        return false;
     }
 
     urma_sge_t src_sge{};
@@ -341,8 +350,22 @@ void UrmaSharedJfcAggPollerWithThread::Wakeup() noexcept
     urma_jfs_wr_t *bad_wr = nullptr;
     auto ret = wakeup_jetty_->PostSendWr(&wr, &bad_wr);
     if (UNLIKELY(ret != URMA_SUCCESS)) {
-        UBS_VLOG_ERR("[URMA_API] Failed to post wakeup message for poller(%d), ret: %d, errno: %d", index_, ret, errno);
+        /* 未送达: 返回 false 让调用方回滚唤醒标记, 下次释放重试 (另有空闲节拍兜底)。 */
+        UBS_VLOG_ERR("[URMA_API] Failed to post wakeup message for poller(%d), ret: %d, errno: %d", index_, ret,
+                     errno);
+        return false;
     }
+    /* 已送达。环回 send 消耗了预投的 recv WR, 立即补投一个 (稳态深度 1):
+     * 否则下一次唤醒会因接收端无缓冲而失败。停止路径不补投——保持基线
+     * "空接收队列销毁 jetty" 的语义; 补投失败只记日志, 本次唤醒已送达,
+     * 后续唤醒由调用方重试路径与空闲节拍兜底。 */
+    if (!stopping_.load(std::memory_order_acquire)) {
+        urma_jfr_wr_t *bad_recv_wr = nullptr;
+        if (UNLIKELY(wakeup_jetty_->PostRecvWr(&wakeup_recv_wr_, &bad_recv_wr) != URMA_SUCCESS)) {
+            UBS_VLOG_ERR("[URMA_API] Failed to re-post wakeup recv WR for poller(%d), errno: %d", index_, errno);
+        }
+    }
+    return true;
 }
 
 void UrmaSharedJfcAggPollerWithThread::DestroyWakeupJetty() noexcept
@@ -422,12 +445,13 @@ void UrmaSharedJfcAggPollerWithThread::EventPoll() noexcept
     for (auto &ackCnt : ack) {
         ackCnt = 1;
     }
+    /* 空闲节拍钩子: 等待超时与超时动作均由注册方决定 (poller 不感知上层机制);
+     * 未注册则维持无限期阻塞、超时无动作。超时兜底语义见 FcEventPollWaitMs。 */
     while (!stopping_) {
         try {
-            /* block indefinitely; the loopback wakeup message posted by StopInner() releases it.
-             * 不做超时兜底: 当前单进程只有这一个 poller 线程, 信用归还发生在本线程处理 CQE 的
-             * 路径上 (HandleCqe 尾部会 DrainOwnThread), 因此 parked READ 链总能被同线程推进。 */
-            auto cnt = UrmaApi::urma_wait_jfc(jfce_->GetRawJfce(), jfc_cnt, -1, ev_jfc);
+            const int32_t waitMs =
+                tick_hooks_.wait_timeout_ms != nullptr ? tick_hooks_.wait_timeout_ms() : -1;
+            auto cnt = UrmaApi::urma_wait_jfc(jfce_->GetRawJfce(), jfc_cnt, waitMs, ev_jfc);
             /*
              * Ack the returned jfc events before any early exit. The loopback wakeup message is a
              * real jfc event; if it is left unacked, urma_delete_jfc later fails with
@@ -447,6 +471,10 @@ void UrmaSharedJfcAggPollerWithThread::EventPoll() noexcept
                 continue;
             }
             if (UNLIKELY(cnt == 0)) {
+                /* 超时（或驱动 spurious 返回）: 交注册方驱动本线程挂起的工作。 */
+                if (tick_hooks_.on_wait_timeout != nullptr) {
+                    tick_hooks_.on_wait_timeout();
+                }
                 continue;
             }
             DrainCqes(ev_jfc, static_cast<uint32_t>(cnt));
@@ -598,6 +626,7 @@ Result UrmaAggPollerSet::CreatePollers() noexcept
         start_options.index = index_creator_++;
         start_options.jfcVector.swap(jfc_vector);
         start_options.busyPoll = options_.polling_type == BUSY_POLLING;
+        start_options.tick_hooks = options_.tick_hooks;
         if (options_.run_in_thread) {
             /* case1: for async poller, which is running in thread */
             tmp_poller = new (std::nothrow) UrmaSharedJfcAggPollerWithThread();
@@ -636,19 +665,30 @@ Result UrmaAggPollerSet::CreatePollers() noexcept
 void UrmaAggPollerSet::UnInit() noexcept
 {
     UBS_VLOG_TRACE("Enter");
-    std::lock_guard<std::mutex> guard(mutex_);
-    if (!inited_) {
-        UBS_VLOG_DEBUG("Not initialized");
-        return;
+    /* 快照并在锁内清空, 线程 join 放锁外: join 期间 poller 线程可能经注册的
+     * 回调进入 WakeOwners (持同一把锁), 锁内 join 会死锁。 */
+    std::vector<UrmaAggPollerPtr> toStop;
+    {
+        std::lock_guard<std::mutex> guard(mutex_);
+        if (!inited_) {
+            UBS_VLOG_DEBUG("Not initialized");
+            return;
+        }
+        for (auto &item : pollers_) {
+            if (item.second != nullptr) {
+                toStop.push_back(item.second);
+            }
+        }
+        pollers_.clear();
+        inited_ = false;
     }
-
-    UnInitInner();
-
-    inited_ = false;
+    for (auto &poller : toStop) {
+        poller->Stop();
+    }
     UBS_VLOG_TRACE("Un-initialized");
-    return;
 }
 
+/* Init 失败回滚路径 (无并发方, 无需持锁)。 */
 void UrmaAggPollerSet::UnInitInner() noexcept
 {
     for (auto &item : pollers_) {
@@ -656,9 +696,7 @@ void UrmaAggPollerSet::UnInitInner() noexcept
             item.second->Stop();
         }
     }
-
     pollers_.clear();
-    UBS_VLOG_TRACE("un-inited, poller count(%d)", pollers_.size());
 }
 
 Result UrmaAggPollerSet::SelectJfc(const UrmaContextPtr &ctx, UrmaJfcPtr &out) noexcept

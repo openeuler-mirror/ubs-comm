@@ -10,6 +10,10 @@
  */
 #include "rx_credit_limiter.h"
 
+#include <algorithm>
+#include <new>
+#include <utility>
+
 namespace ock {
 namespace ubs {
 namespace urma {
@@ -21,10 +25,12 @@ constexpr uint32_t DEFAULT_CREDIT_LIMIT = 128;
 RxCreditLimiter &RxCreditLimiter::Instance() noexcept
 {
     /*
-     * 泄漏式单例: poller 线程不 join, 进程退出期仍可能进入本对象; 首调用构造一次、永不析构,
-     * 避免 static destruction 阶段对 mutex/vector 的 use-after-destroy。
+     * 对齐静态存储 + placement new 的泄漏式单例: C++11 全局 operator new 不兑现
+     * over-alignment (本类含 alignas(64) 成员), 静态存储的对齐由编译器保证;
+     * 首调用构造一次、永不析构, 避免 static destruction 阶段的 use-after-destroy。
      */
-    static RxCreditLimiter *instance = new RxCreditLimiter();
+    alignas(RxCreditLimiter) static unsigned char storage[sizeof(RxCreditLimiter)];
+    static RxCreditLimiter *instance = new (storage) RxCreditLimiter();
     return *instance;
 }
 
@@ -116,10 +122,11 @@ void RxCreditLimiter::ClearWakePending(int fd, uint64_t identity) noexcept
     }
 }
 
-void RxCreditLimiter::SetHooks(DrainFn drain, NotifyFn notify) noexcept
+void RxCreditLimiter::SetHooks(DrainFn drain, NotifyFn notify, WakeOwnersFn wakeOwners) noexcept
 {
     drain_.store(drain, std::memory_order_release);
     notify_.store(notify, std::memory_order_release);
+    wake_owners_.store(wakeOwners, std::memory_order_release);
 }
 
 void RxCreditLimiter::DrainOwnThread() noexcept
@@ -156,6 +163,39 @@ void RxCreditLimiter::DrainOwnThread() noexcept
 
 void RxCreditLimiter::Pump() noexcept
 {
+    const WakeOwnersFn wakeOwners = wake_owners_.load(std::memory_order_acquire);
+    if (wakeOwners != nullptr) {
+        /* 定向唤醒 (多 poller): 同一属主的多个等待连接只唤醒一次 (owner 聚合去重),
+         * waiter 级 wake_pending 去重保证每释放突发每等待者至多一唤; 整体失败回滚
+         * 全部标记 (批量钩子无法区分个别失败), 下次释放重试。回调在锁外执行。
+         * 跳过释放线程自身的属主: 其名下等待者由本线程批尾的 DrainOwnThread 结算,
+         * 自我环回唤醒纯属开销。 */
+        const auto self = std::this_thread::get_id();
+        std::vector<std::thread::id> owners;
+        std::vector<std::pair<int, uint64_t>> marked;
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            for (auto &waiter : waiters_) {
+                if (waiter.wake_pending) {
+                    continue;
+                }
+                waiter.wake_pending = true;
+                marked.emplace_back(waiter.fd, waiter.identity);
+                if (waiter.owner != self && std::find(owners.begin(), owners.end(), waiter.owner) == owners.end()) {
+                    owners.push_back(waiter.owner);
+                }
+            }
+        }
+        if (owners.empty()) {
+            return;
+        }
+        if (!wakeOwners(owners)) {
+            for (const auto &entry : marked) {
+                ClearWakePending(entry.first, entry.second);
+            }
+        }
+        return;
+    }
     const NotifyFn notify = notify_.load(std::memory_order_acquire);
     if (notify == nullptr) {
         return;

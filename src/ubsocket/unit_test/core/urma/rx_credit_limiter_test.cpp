@@ -66,7 +66,7 @@ protected:
         /* 泄漏式单例跨用例共享: 重置开关/记账/钩子, 并清掉本用例可能残留的等待条目。 */
         ResetHooks();
         RxCreditLimiter::Instance().Configure(false, 0);
-        RxCreditLimiter::Instance().SetHooks(nullptr, nullptr);
+        RxCreditLimiter::Instance().SetHooks(nullptr, nullptr, nullptr);
         RxCreditLimiter::Instance().Unpark(FD_A, ID_A);
         RxCreditLimiter::Instance().Unpark(FD_B, ID_B);
     }
@@ -75,7 +75,7 @@ protected:
     {
         RxCreditLimiter::Instance().Unpark(FD_A, ID_A);
         RxCreditLimiter::Instance().Unpark(FD_B, ID_B);
-        RxCreditLimiter::Instance().SetHooks(nullptr, nullptr);
+        RxCreditLimiter::Instance().SetHooks(nullptr, nullptr, nullptr);
         RxCreditLimiter::Instance().Configure(false, 0);
     }
 };
@@ -148,7 +148,7 @@ TEST_F(TestRxCreditLimiter, PumpNotifiesEachWaiterOnceUntilCleared)
 {
     auto &limiter = RxCreditLimiter::Instance();
     limiter.Configure(true, 1);
-    limiter.SetHooks(&DrainHookOk, &NotifyHookOk);
+    limiter.SetHooks(&DrainHookOk, &NotifyHookOk, nullptr);
     EXPECT_EQ(limiter.Acquire(1), 1U);
 
     limiter.Park(FD_A, ID_A);
@@ -170,7 +170,7 @@ TEST_F(TestRxCreditLimiter, PumpRetriesAfterNotifyFailure)
 {
     auto &limiter = RxCreditLimiter::Instance();
     limiter.Configure(true, 1);
-    limiter.SetHooks(nullptr, &NotifyHookOk);
+    limiter.SetHooks(nullptr, &NotifyHookOk, nullptr);
     limiter.Park(FD_A, ID_A);
     g_notify_fail_fd.store(FD_A);
 
@@ -187,7 +187,7 @@ TEST_F(TestRxCreditLimiter, PumpRetriesAfterNotifyFailure)
 TEST_F(TestRxCreditLimiter, DrainOwnThreadOnlyDrainsOwnerThread)
 {
     auto &limiter = RxCreditLimiter::Instance();
-    limiter.SetHooks(&DrainHookOk, nullptr);
+    limiter.SetHooks(&DrainHookOk, nullptr, nullptr);
     limiter.Park(FD_A, ID_A); /* owner = 本线程 */
 
     std::atomic<bool> parked{false};
@@ -215,7 +215,7 @@ TEST_F(TestRxCreditLimiter, DrainOwnThreadOnlyDrainsOwnerThread)
 TEST_F(TestRxCreditLimiter, DrainOwnThreadUnparksOnFailure)
 {
     auto &limiter = RxCreditLimiter::Instance();
-    limiter.SetHooks(&DrainHookOk, nullptr);
+    limiter.SetHooks(&DrainHookOk, nullptr, nullptr);
     limiter.Park(FD_A, ID_A);
     g_drain_fail_fd.store(FD_A);
 
@@ -230,4 +230,79 @@ TEST_F(TestRxCreditLimiter, DrainOwnThreadIsNoopWithoutHook)
     limiter.Park(FD_A, ID_A);
     limiter.DrainOwnThread(); /* 无钩子: 不崩溃、不清理 */
     EXPECT_TRUE(limiter.HasWaiters());
+}
+
+/* ===================== 定向唤醒 (多 poller) ===================== */
+
+namespace {
+std::atomic<int> g_wake_owners_calls{0};
+std::atomic<bool> g_wake_owners_fail{false};
+
+bool WakeOwnersHook(const std::vector<std::thread::id> &owners)
+{
+    g_wake_owners_calls.fetch_add(1);
+    return owners.size() == 1 && !g_wake_owners_fail.load(); /* 聚合去重后应恰一个属主 */
+}
+} // namespace
+
+TEST_F(TestRxCreditLimiter, PumpWakeOwnersAggregatesAndDedupsUntilServiced)
+{
+    g_wake_owners_calls.store(0);
+    g_wake_owners_fail.store(false);
+    auto &limiter = RxCreditLimiter::Instance();
+    limiter.Configure(true, 16);
+    limiter.SetHooks(nullptr, nullptr, &WakeOwnersHook);
+    limiter.Park(FD_A, ID_A);
+    limiter.Park(FD_B, ID_B); /* 同线程 (owner=测试主线程) 名下两个等待连接 */
+
+    /* 释放线程 != owner (如拆链路径的应用线程): 定向唤醒恰一次 (owner 聚合)。 */
+    std::thread releaser([&limiter]() { limiter.Release(4); });
+    releaser.join();
+    EXPECT_EQ(1, g_wake_owners_calls.load());
+
+    /* waiter 级 wake_pending 去重: 未结算前不再唤醒。 */
+    std::thread releaser2([&limiter]() { limiter.Release(4); });
+    releaser2.join();
+    EXPECT_EQ(1, g_wake_owners_calls.load());
+
+    /* 结算 (清除标记) 后: 释放线程 == owner 时跳过环回唤醒 (其名下等待者由
+     * 本线程批尾 DrainOwnThread 结算)——标记置位但钩子零调用。 */
+    limiter.ClearWakePending(FD_A, ID_A);
+    limiter.ClearWakePending(FD_B, ID_B);
+    limiter.Release(4);
+    EXPECT_EQ(1, g_wake_owners_calls.load());
+
+    /* 再结算后跨线程释放恢复定向唤醒。 */
+    limiter.ClearWakePending(FD_A, ID_A);
+    limiter.ClearWakePending(FD_B, ID_B);
+    std::thread releaser3([&limiter]() { limiter.Release(4); });
+    releaser3.join();
+    EXPECT_EQ(2, g_wake_owners_calls.load());
+
+    limiter.Unpark(FD_A, ID_A);
+    limiter.Unpark(FD_B, ID_B);
+}
+
+TEST_F(TestRxCreditLimiter, PumpWakeOwnersFailureRollsBackAllMarks)
+{
+    g_wake_owners_calls.store(0);
+    g_wake_owners_fail.store(false);
+    auto &limiter = RxCreditLimiter::Instance();
+    limiter.Configure(true, 16);
+    limiter.SetHooks(nullptr, nullptr, &WakeOwnersHook);
+    limiter.Park(FD_A, ID_A);
+    limiter.Park(FD_B, ID_B);
+    g_wake_owners_fail.store(true);
+
+    std::thread releaser([&limiter]() { limiter.Release(4); }); /* 失败: 标记整体回滚 */
+    releaser.join();
+    EXPECT_EQ(1, g_wake_owners_calls.load());
+
+    g_wake_owners_fail.store(false);
+    std::thread releaser2([&limiter]() { limiter.Release(4); }); /* 回滚后可再次唤醒 */
+    releaser2.join();
+    EXPECT_EQ(2, g_wake_owners_calls.load());
+
+    limiter.Unpark(FD_A, ID_A);
+    limiter.Unpark(FD_B, ID_B);
 }
