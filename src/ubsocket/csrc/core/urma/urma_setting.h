@@ -27,6 +27,12 @@ namespace ock {
 namespace ubs {
 namespace urma {
 
+/* forward declaration only: including jetty/urma_jetty_types.h here would close the cycle
+ * setting -> jetty_types -> context_pool -> setting and leave UrmaJettyType undefined at the
+ * UrmaSetting class body (see the include-chain failure in the bazel build). The complete enum
+ * (and the jetty structs) come via the jetty headers each user includes anyway. */
+enum UrmaJettyType : uint8_t;
+
 /* URMA hardware queue-depth ceilings: the send queue (JFS) is limited to 8K, the
  * completion/receive side (JFC/JFR) to 32K. Single source of truth for jetty-pool validation and
  * the per-connection depth calc. */
@@ -94,6 +100,10 @@ public:
         UBS_TX_MERGE_MAX_IOVCNT; /* merge 模式: writev 的 iov 个数超过此值则跳过 merge 回退 threshold 原始流程; range 1-65536, 默认 128 */
     static uint32_t
         UBS_RX_MAX_IN_FLIGHT; /* rx reorder window bound: seq at or beyond consumed + this is rejected (keep > max ctrl msgs per send_buf) */
+    /* setting for shared jetty pool */
+    static UrmaJettyType UBS_JETTY_POOL_MODE;
+    static uint32_t UBS_JETTY_POOL_SHARED_TX_COUNT;       /* send pJetty count of the shared pool */
+    static uint32_t UBS_JETTY_POOL_SHARED_RX_COUNT;
     /* setting for epoll handle mode */
     static EpollHandleMode UBS_EPOLL_MODE;
     static uint64_t UBS_BAD_UBPORT_TTL;
@@ -105,6 +115,25 @@ private:
     static void AddRules();
     static Result LoadEnv();
 };
+
+/* Queue-depth derivation shared by every jetty creator (socket data path and both jetty pools),
+ * so the dedicated and the shared pool build queues of the same depth for the same negotiated
+ * recv ring size. recv_bytes = negotiated recv buffer size in bytes.
+ * 220% of the ring slots: a connection's queues carry both data and control/ACK WRs, 2x covers
+ * the sum and 0.2x leaves headroom. JFS capped at 8K, JFR at 32K (hardware ceilings above). */
+inline uint32_t CalcJfsDepthOf(uint32_t recv_bytes) noexcept
+{
+    const uint32_t slots = recv_bytes / UrmaSetting::URMA_SND_BUFF_ALLOC_UNIT;
+    const uint32_t depth = (slots * 22U + 9U) / 10U;
+    return depth < URMA_MAX_JFS_DEPTH ? depth : URMA_MAX_JFS_DEPTH;
+}
+
+inline uint32_t CalcJfrDepthOf(uint32_t recv_bytes) noexcept
+{
+    const uint32_t slots = recv_bytes / UrmaSetting::URMA_SND_BUFF_ALLOC_UNIT;
+    const uint32_t depth = (slots * 22U + 9U) / 10U;
+    return depth < URMA_MAX_JFC_DEPTH ? depth : URMA_MAX_JFC_DEPTH;
+}
 } // namespace urma
 } // namespace ubs
 } // namespace ock

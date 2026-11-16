@@ -964,8 +964,6 @@ void UrmaJetty::Destroy() noexcept
 
 Result UrmaJetty::ImportRemoteJetty(urma_jetty_id_t &jettyId, uint32_t &token) noexcept
 {
-    UBS_VLOG_DEBUG("enter");
-
     /* step1: verify */
     UBS_ASSERT_RETURN(context_ != nullptr && context_->raw_context_ != nullptr, UBS_ERROR);
     UBS_ASSERT_RETURN(raw_jetty_ != nullptr, UBS_ERROR);
@@ -996,7 +994,6 @@ Result UrmaJetty::ImportRemoteJetty(urma_jetty_id_t &jettyId, uint32_t &token) n
     /* step4: skip bind if not rc mocde */
     if (raw_jetty_->jetty_cfg.jfs_cfg.trans_mode != URMA_TM_RC) {
         raw_target_jetty_ = target_jetty;
-        UBS_VLOG_DEBUG("imported");
         return UBS_OK;
     }
 

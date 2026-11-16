@@ -29,6 +29,7 @@
 #include "core/urma/urma_setting.h"
 #include "core/urma/urma_socket.h"
 #include "core/urma/urma_socket_types.h"
+#include "core/urma/jetty/urma_jetty_dedicated.h"
 #include "iobuf/ubsocket_iobuf.h"
 #include "under_api/urma/dl_urma_api.h"
 
@@ -160,6 +161,7 @@ protected:
         dummy_jetty_ = static_cast<UrmaJetty *>(malloc(sizeof(UrmaJetty)));
         memset(dummy_jetty_, 0, sizeof(UrmaJetty));
         dummy_jetty_->ref_count_ = 1;
+        dummy_dedicated_ = MakeRef<UrmaDedicatedJetty>(UrmaJettyPtr(dummy_jetty_));
 
         MOCKER(::eventfd).stubs().will(returnValue(TEST_FD));
         MOCKER(::close).stubs().will(returnValue(0));
@@ -189,6 +191,7 @@ protected:
         UrmaApi::urma_post_jetty_recv_wr_ptr = nullptr;
         UrmaSetting::UBS_TX_PLAN_MODE = savedTxPlanMode_;
         if (dummy_jetty_ != nullptr) {
+            dummy_dedicated_ = nullptr; /* 释放 wrapper, 物理 dummy 剩测试自持的一份引用 */
             free(dummy_jetty_);
             dummy_jetty_ = nullptr;
         }
@@ -206,12 +209,13 @@ protected:
         urma_sock->send_buf_ = new (std::nothrow) UrmaSockRingBuf(SEND_BUF_SIZE);
         urma_sock->local_ctrl_target_seg_ = &g_local_tseg;
         urma_sock->remote_ctrl_target_seg_ = &g_remote_tseg;
-        urma_sock->jetty_ = dummy_jetty_;
+        urma_sock->jetty_ = RefStaticCast<UrmaAbstractJetty, UrmaDedicatedJetty>(dummy_dedicated_);
         urma_sock->rmt_recv_buf_addr_ = reinterpret_cast<uintptr_t>(g_send_buf);
         return RefConvert<UrmaSocket, Socket>(urma_sock);
     }
 
     UrmaJetty *dummy_jetty_ = nullptr;
+    UrmaDedicatedJettyPtr dummy_dedicated_{nullptr};
     TxPlanMode savedTxPlanMode_ = TxPlanMode::MERGE;
 };
 
@@ -253,7 +257,7 @@ TEST_F(UrmaTxOpsTest, WriteV_NullSendBuf_ReturnsEnotconn)
     urma_sock->send_buf_addr_ = reinterpret_cast<uintptr_t>(g_send_buf);
     urma_sock->local_ctrl_target_seg_ = &g_local_tseg;
     urma_sock->remote_ctrl_target_seg_ = &g_remote_tseg;
-    urma_sock->jetty_ = dummy_jetty_;
+    urma_sock->jetty_ = RefStaticCast<UrmaAbstractJetty, UrmaDedicatedJetty>(dummy_dedicated_);
     urma_sock->rmt_recv_buf_addr_ = reinterpret_cast<uintptr_t>(g_send_buf);
     auto sock = RefConvert<UrmaSocket, Socket>(urma_sock);
 

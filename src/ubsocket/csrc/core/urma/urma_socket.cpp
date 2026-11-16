@@ -23,6 +23,7 @@
 #include "core/ubsocket_socket_helper.h"
 #include "under_api/dl_libc_api.h"
 #include "under_api/urma/dl_urma_api.h"
+#include "jetty/urma_jetty_abstract.h"
 #include "urma_backend.h"
 #include "urma_data_rx_ops.h"
 #include "urma_data_tx_ops.h"
@@ -153,10 +154,6 @@ UrmaSocket::DetachedUrmaResources UrmaSocket::DetachUrmaResources(bool include_i
     /* Only detach (O(1)) under the lock; the actual delete happens outside ctrl_mutex_. */
     res.jetty = std::move(jetty_);
     jetty_ = nullptr;
-    res.jfr = std::move(jfr_);
-    jfr_ = nullptr;
-    res.jfs = std::move(jfs_);
-    jfs_ = nullptr;
     res.context = std::move(context_);
     context_ = nullptr;
     res.remote_segs = std::move(remote_target_segs_);
@@ -184,16 +181,8 @@ void UrmaSocket::DestroyDetachedUrmaResources(DetachedUrmaResources &&res) noexc
     if (res.jetty != nullptr) {
         res.jetty->Destroy();
     }
-    if (res.jfr != nullptr) {
-        res.jfr->Destroy();
-    }
-    if (res.jfs != nullptr) {
-        res.jfs->Destroy();
-    }
     /* Release the detached references only after the destroy calls complete. */
     res.jetty = nullptr;
-    res.jfr = nullptr;
-    res.jfs = nullptr;
     res.send_buf = nullptr;
     /* Preserve the previous release order: remote segments before the context that owns them. */
     res.remote_segs = nullptr;
@@ -209,8 +198,8 @@ void UrmaSocket::DestroyDetachedUrmaResources(DetachedUrmaResources &&res) noexc
 void UrmaSocket::DeferDestroyUrmaResources() noexcept
 {
     DetachedUrmaResources res = DetachUrmaResources(true);
-    if (res.jetty == nullptr && res.jfr == nullptr && res.jfs == nullptr && res.send_buf == nullptr &&
-        res.context == nullptr && res.remote_segs == nullptr && res.buffer == nullptr) {
+    if (res.jetty == nullptr && res.send_buf == nullptr && res.context == nullptr && res.remote_segs == nullptr &&
+        res.buffer == nullptr) {
         return;
     }
 
@@ -504,14 +493,23 @@ Result UrmaSocket::CreateUrmaResources()
         UBS_SLOG_ERR("UrmaSocket: SelectPoller failed, fd=" << raw_socket_);
         return ret;
     }
-    uint8_t priority = (UrmaSetting::UBS_LINK_PRIORITY == UBSOCKET_LINK_PRIORITY_NOT_SET) ?
-                           UINT8_MAX :
-                           static_cast<uint8_t>(UrmaSetting::UBS_LINK_PRIORITY);
+    auto jetty_pool = UrmaBackend::Instance().GetJettyPool();
+    if (UNLIKELY(jetty_pool == nullptr)) {
+        UBS_SLOG_ERR("UrmaSocket: jetty pool not ready, fd=" << raw_socket_);
+        return UBS_ERROR;
+    }
 
-    ret = context_->CreateJfsJfrJetty(jfc_, CalcJfsDepth(), CalcJfrDepth(), GetUrmaTransMode(), GetUrmaTpType(), jfs_,
-                                      jfr_, jetty_, priority);
+    /* the trans mode and tp type are negotiated per connection, so pass them on every call */
+    UrmaJettyOptions jetty_options;
+    jetty_options.transport_mode = GetUrmaTransMode();
+    jetty_options.tp_type = GetUrmaTpType();
+    jetty_options.link_priority = (UrmaSetting::UBS_LINK_PRIORITY == UBSOCKET_LINK_PRIORITY_NOT_SET) ?
+                                   UINT8_MAX :
+                                   static_cast<uint8_t>(UrmaSetting::UBS_LINK_PRIORITY);
+
+    ret = jetty_pool->AcquireJetty(jfc_, jetty_options, jetty_);
     if (ret != UBS_OK) {
-        UBS_SLOG_ERR("UrmaSocket: create jfs/jfr/jetty failed, fd=" << raw_socket_);
+        UBS_SLOG_ERR("UrmaSocket: create jetty from pool failed, fd=" << raw_socket_);
         return ret;
     }
 
@@ -811,7 +809,8 @@ Result UrmaSocket::DoExchangeSocketResources(bool send_first)
         goto CLEAN_URMA_RESOURCE;
     }
 
-    if (jetty_->ImportRemoteJetty(peer.ex.raw_jetty_id, peer.ex.token) != UBS_OK) {
+    if (UNLIKELY(jetty_->ImportRemoteJetty(context_, peer.ex.raw_jetty_id, peer.ex.token, GetUrmaTransMode(),
+                                           GetUrmaTpType()) != UBS_OK)) {
         UBS_VLOG_ERR("UrmaSocket import remote jetty failed.", raw_socket_, sizeof(peer));
         ack_ret = UBS_TCP_EXCHANGE;
         goto CLEAN_URMA_RESOURCE;
@@ -919,11 +918,9 @@ Result UrmaSocket::ImportPeerSegments(const UrmaSockSegExInfo &peer) noexcept
     }
 
     auto allocator = UrmaBackend::Instance().GetAllocator();
-    urma_jetty_id_t peer_jetty_id = peer.ex.raw_jetty_id;
-    uint32_t peer_token = peer.ex.token;
-    Result jetty_ret = jetty_->ImportRemoteJetty(peer_jetty_id, peer_token);
-    if (jetty_ret != UBS_OK) {
-        UBS_SLOG_ERR("UrmaSocket: ImportRemoteJetty failed, fd=" << raw_socket_);
+    if (UNLIKELY(jetty_->ImportRemoteJetty(context_, peer.ex.raw_jetty_id, peer.ex.token, GetUrmaTransMode(),
+                                           GetUrmaTpType()) != UBS_OK)) {
+        UBS_SLOG_ERR("UrmaSocket: import remote jetty failed, fd=" << raw_socket_);
         return UBS_TCP_EXCHANGE;
     }
 

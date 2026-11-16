@@ -20,7 +20,7 @@
 #include "urma_alive_manager.h"
 #include "urma_context_pool.h"
 #include "urma_io_buf_pool.h"
-#include "urma_jetty_pool.h"
+#include "jetty/urma_jetty_pool_abstract.h"
 #include "urma_poller_agg.h"
 #include "urma_setting.h"
 #include "urma_wrapper.h"
@@ -54,6 +54,8 @@ public:
     UrmaContextPoolPtr GetContextPoll() noexcept;
 
     UrmaAggPollerSetPtr GetPollerSet() noexcept;
+
+    UrmaAbstractJettyPoolPtr GetJettyPool() noexcept;
 
     UrmaAliveManagerPtr GetAliveManager() noexcept;
 
@@ -135,7 +137,7 @@ private:
     UrmaIoBufferPoolPtr io_buff_pool_; /* io buffer pool */
     UrmaContextPoolPtr context_pool_;  /* urma context pool */
     UrmaAggPollerSetPtr poller_set_;   /* urma poller set */
-    UrmaJettyPoolPtr jetty_pool_;      /* jetty pool */
+    UrmaAbstractJettyPoolPtr jetty_pool_; /* jetty pool, dedicated for now */
     UrmaAliveManagerPtr alive_manager_;  /* alive manager */
 
     /* non-hot variables */

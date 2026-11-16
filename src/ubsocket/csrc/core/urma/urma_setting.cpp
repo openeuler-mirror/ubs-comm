@@ -8,6 +8,7 @@
  * IMPLIED, INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT, MERCHANTABILITY OR FIT FOR A PARTICULAR PURPOSE.
  * See the Mulan PSL v2 for more details.
  */
+#include "jetty/urma_jetty_types.h" /* UrmaJettyType complete definition (fwd-declared in urma_setting.h) */
 #include "urma_setting.h"
 #include <utility>
 
@@ -31,6 +32,9 @@ namespace urma {
 #define ENV_UBS_TX_PLAN_MODE "UBS_TX_PLAN_MODE"
 #define ENV_UBS_TX_MERGE_MAX_IOVCNT "UBS_TX_MERGE_MAX_IOVCNT"
 #define ENV_URMA_RX_MAX_IN_FLIGHT "UBS_RX_MAX_IN_FLIGHT"
+#define ENV_URMA_JETTY_POOL_MODE "UBS_JETTY_POOL_MODE"
+#define ENV_URMA_JETTY_POOL_SHARED_TX_COUNT "UBS_JETTY_POOL_SHARED_TX_COUNT"
+#define ENV_URMA_JETTY_POOL_SHARED_RX_COUNT "UBS_JETTY_POOL_SHARED_RX_COUNT"
 
 std::string UrmaSetting::UBS_DEV_NAME = "";
 std::string UrmaSetting::UBS_DEV_EID;
@@ -78,6 +82,9 @@ uint32_t UrmaSetting::UBS_TX_MERGE_MAX_IOVCNT =
 uint32_t UrmaSetting::UBS_RX_MAX_IN_FLIGHT =
     256; /* rx reorder window bound; must exceed max ctrl msgs per send_buf (cap/alloc_unit) or the overflow path drops events */
 EpollHandleMode UrmaSetting::UBS_EPOLL_MODE = POLLER;
+UrmaJettyType UrmaSetting::UBS_JETTY_POOL_MODE = JETTY_TYPE_DEDICATED; /* env "dedicated" | "shared", RC forces dedicated */
+uint32_t UrmaSetting::UBS_JETTY_POOL_SHARED_TX_COUNT = 128;      /* shared pool send pJetty count */
+uint32_t UrmaSetting::UBS_JETTY_POOL_SHARED_RX_COUNT = 4;             /* total shared jfr count, split across pool ctxs */
 
 void UrmaSetting::Init() noexcept
 {
@@ -113,6 +120,9 @@ void UrmaSetting::Init() noexcept
         {"UBS_DIRECT_IO_ENABLE", GlobalSetting::UBS_DIRECT_IO_ENABLE ? "true" : "false"},
         {"UBS_WRITE_LARGE_THRESHOLD", std::to_string(UBS_WRITE_LARGE_THRESHOLD)},
         {"UBS_RX_MAX_IN_FLIGHT", std::to_string(UBS_RX_MAX_IN_FLIGHT)},
+        {"UBS_JETTY_POOL_MODE", UBS_JETTY_POOL_MODE == JETTY_TYPE_DEDICATED ? "dedicated" : "shared"},
+        {"UBS_JETTY_POOL_SHARED_TX_COUNT", std::to_string(UBS_JETTY_POOL_SHARED_TX_COUNT)},
+        {"UBS_JETTY_POOL_SHARED_RX_COUNT", std::to_string(UBS_JETTY_POOL_SHARED_RX_COUNT)},
     };
     for (const auto &item : config_items) {
         UBS_VLOG_DEBUG("urma config: %s=%s", item.first, item.second.c_str());
@@ -142,12 +152,15 @@ void UrmaSetting::AddRules()
                                {ENV_UBS_COMPOSE_SEND_BUF_UNITS, false, 1, 511},
                                {ENV_UBS_COMPOSE_LARGE_64K_UNITS, false, 4, 64},
                                {ENV_URMA_RX_MAX_IN_FLIGHT, false, 1, 65536},
-                               {ENV_UBS_TX_MERGE_MAX_IOVCNT, false, 1, 65536}};
+                               {ENV_UBS_TX_MERGE_MAX_IOVCNT, false, 1, 65536},
+                               {ENV_URMA_JETTY_POOL_SHARED_TX_COUNT, false, 1, SHARED_TX_COUNT_MAX},
+                               {ENV_URMA_JETTY_POOL_SHARED_RX_COUNT, false, 4, SHARED_RX_COUNT_MAX}};
 
     /* str enum rules: name, required, enum */
     StrEnumRule rules_str_enum[] = {{ENV_URMA_BUF_PAGE_TYPE, false, "large|tiny"},
                                     {ENV_URMA_EPOLL_HANDLE_MODE, false, "poller|epoll"},
-                                    {ENV_UBS_TX_PLAN_MODE, false, "threshold|merge|compose|auto"}};
+                                    {ENV_UBS_TX_PLAN_MODE, false, "threshold|merge|compose|auto"},
+                                    {ENV_URMA_JETTY_POOL_MODE, false, "dedicated|shared"}};
 
     /* str not empty rules: name, required */
     StrNotEmptyRule rules_str_not_empty[] = {{ENV_URMA_DEV_NAME, true}};
@@ -244,6 +257,16 @@ Result UrmaSetting::LoadEnv()
     if (UBS_TX_PLAN_MODE == TxPlanMode::COMPOSE || UBS_TX_PLAN_MODE == TxPlanMode::AUTO) {
         UBS_VLOG_INFO("UBS_COMPOSE_MAX_SEND_BUF_UNITS=%u, UBS_COMPOSE_MAX_LARGE_64K_UNITS=%u",
                       UBS_COMPOSE_MAX_SEND_BUF_UNITS, UBS_COMPOSE_MAX_LARGE_64K_UNITS);
+    }
+    if (GS::GetEnvAndValidate(ENV_URMA_JETTY_POOL_SHARED_TX_COUNT, int64_env_value)) {
+        UBS_JETTY_POOL_SHARED_TX_COUNT = static_cast<uint32_t>(int64_env_value);
+    }
+    if (GS::GetEnvAndValidate(ENV_URMA_JETTY_POOL_MODE, str_env_value)) {
+        /* StrEnumRule has validated the value is "dedicated" or "shared" */
+        UBS_JETTY_POOL_MODE = (str_env_value == "shared") ? JETTY_TYPE_SHARED : JETTY_TYPE_DEDICATED;
+    }
+    if (GS::GetEnvAndValidate(ENV_URMA_JETTY_POOL_SHARED_RX_COUNT, int64_env_value)) {
+        UBS_JETTY_POOL_SHARED_RX_COUNT = static_cast<uint32_t>(int64_env_value);
     }
     return UBS_OK;
 }
