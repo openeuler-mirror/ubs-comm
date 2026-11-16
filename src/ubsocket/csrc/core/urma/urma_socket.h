@@ -19,6 +19,7 @@
 #include "urma_socket_buf.h"
 #include "urma_socket_types.h"
 #include "urma_wrapper.h"
+#include "jetty/urma_jetty_abstract.h"
 
 namespace ock {
 namespace ubs {
@@ -92,7 +93,7 @@ public:
     Result ImportPeerSegments(const UrmaSockSegExInfo &peer) noexcept;
     void CommitRemotePeer(const UrmaSockSegExInfo &peer) noexcept;
 
-    UrmaJettyPtr Jetty() const
+    UrmaAbstractJettyPtr Jetty() const
     {
         return jetty_;
     }
@@ -254,9 +255,7 @@ public:
      */
     ALWAYS_INLINE uint32_t CalcJfsDepth() const
     {
-        const uint32_t slots = recv_buf_size_ / UrmaSetting::URMA_SND_BUFF_ALLOC_UNIT;
-        const uint32_t depth = (slots * 22U + 9U) / 10U;
-        return depth < URMA_MAX_JFS_DEPTH ? depth : URMA_MAX_JFS_DEPTH;
+        return CalcJfsDepthOf(recv_buf_size_);
     }
     /*
      * JFR (RQ) depth: 220% of the ring slots. A single connection's JFR recv WRs are consumed by the
@@ -266,9 +265,7 @@ public:
      */
     ALWAYS_INLINE uint32_t CalcJfrDepth() const
     {
-        const uint32_t slots = recv_buf_size_ / UrmaSetting::URMA_SND_BUFF_ALLOC_UNIT;
-        const uint32_t depth = (slots * 22U + 9U) / 10U;
-        return depth < URMA_MAX_JFC_DEPTH ? depth : URMA_MAX_JFC_DEPTH;
+        return CalcJfrDepthOf(recv_buf_size_);
     }
 
     bool ExchangeSocketReadableReady(bool b)
@@ -332,9 +329,7 @@ private:
      * happen OUTSIDE ctrl_mutex_ (jetty/jfr/jfs delete can take hundreds of ms; holding the lock
      * across it stalls control posts and, if the waiter is a shared poller/worker, other sockets). */
     struct DetachedUrmaResources {
-        UrmaJettyPtr jetty;
-        UrmaJfrPtr jfr;
-        UrmaJfsPtr jfs;
+        UrmaAbstractJettyPtr jetty;
         UrmaSockBufPtr send_buf;
         UrmaContextPtr context;
         RemoteSegmentsPtr remote_segs;
@@ -354,12 +349,13 @@ private:
     Result PostShutdownWriteToPeer() noexcept;
     Result PostCtrlOnlyNotification(IOOpcode opcode, OneSideSenderType notify) noexcept;
     bool CanKeepAlive() noexcept;
+
     /* 对端状态推进: 终态 (CLOSED/RESET) 吸收后续事件, 其余按序前进  */
     void AdvancePeerCloseState(PeerCloseState next) noexcept;
     /* 本端半关闭置位: 位或合并 (SHUT_WR + SHUT_RD → SHUT_RDWR) */
     void MergeLocalCloseState(LocalCloseState next) noexcept;
 
-    UrmaJettyPtr jetty_;          /* could be dedicated jetty or shared jetty */
+    UrmaAbstractJettyPtr jetty_; /* could be dedicated jetty or shared (virtual) jetty */
     uintptr_t send_buf_addr_ = 0; /* dedicate send buffer, i.e. not shared */
     uintptr_t recv_buf_addr_ = 0; /* dedicate send buffer, i.e. not shared */
     uintptr_t rmt_send_buf_addr_ = 0;
@@ -369,8 +365,6 @@ private:
     UrmaSockBufPtr send_buf_{nullptr}; /* local/send buffer and remote buffer allocator */
     UrmaContextPtr context_{nullptr};
     UrmaJfcPtr jfc_{nullptr};
-    UrmaJfsPtr jfs_{nullptr};
-    UrmaJfrPtr jfr_{nullptr};
     urma_target_seg_t *local_ctrl_target_seg_{nullptr};
     urma_target_seg_t *remote_ctrl_target_seg_{nullptr};
     RemoteSegmentsPtr remote_target_segs_{nullptr};

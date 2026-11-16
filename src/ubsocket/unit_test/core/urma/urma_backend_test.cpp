@@ -19,7 +19,8 @@
 #include "urma_backend.h"
 #include "urma_context_pool.h"
 #include "urma_io_buf_pool.h"
-#include "urma_jetty_pool.h"
+#include "jetty/urma_jetty_pool_abstract.h"
+#include "jetty/urma_jetty_pool_dedicated.h"
 #include "urma_poller_agg.h"
 #include "urma_socket.h"
 
@@ -498,15 +499,16 @@ TEST_F(UrmaBackendTest, UnInitAndInnerDispatchCleanupInReverseOrder)
 TEST_F(UrmaBackendTest, JettyPoolInitializationHandlesFailureAndSuccess)
 {
     backend_->context_pool_ = MakeRef<UrmaContextPool>();
-    MOCKER_CPP(&UrmaJettyPool::Init).stubs().will(returnValue(static_cast<int32_t>(UBS_ERROR)));
+    MOCKER_CPP(&UrmaDedicatedJettyPool::Init).stubs().will(returnValue(static_cast<int32_t>(UBS_ERROR)));
     EXPECT_EQ(UBS_ERROR, backend_->InitJettyPool());
     EXPECT_EQ(nullptr, backend_->jetty_pool_.Get());
 
     GlobalMockObject::verify();
-    MOCKER_CPP(&UrmaJettyPool::Init).stubs().will(returnValue(static_cast<int32_t>(UBS_OK)));
+    MOCKER_CPP(&UrmaDedicatedJettyPool::Init).stubs().will(returnValue(static_cast<int32_t>(UBS_OK)));
     EXPECT_EQ(UBS_OK, backend_->InitJettyPool());
     ASSERT_NE(nullptr, backend_->jetty_pool_.Get());
-    MOCKER_CPP(&UrmaJettyPool::UnInit).stubs();
+    EXPECT_EQ(backend_->GetJettyPool().Get(), backend_->jetty_pool_.Get());
+    MOCKER_CPP(&UrmaDedicatedJettyPool::UnInit).stubs();
     backend_->UnInitJettyPool();
     EXPECT_EQ(nullptr, backend_->jetty_pool_.Get());
 }

@@ -41,6 +41,7 @@
 #include "core/urma/urma_socket_seg_ex.h"
 #include "core/urma/urma_socket_types.h"
 #include "core/urma/urma_wrapper.h"
+#include "core/urma/jetty/urma_jetty_dedicated.h"
 #include "iobuf/ubsocket_iobuf.h"
 #include "iobuf/ubsocket_zcopy_adapter.h"
 #include "under_api/dl_libc_api.h"
@@ -57,6 +58,7 @@ static constexpr uint64_t TEST_CAPACITY = 256;
 static constexpr uint64_t TEST_CHUNK = UrmaSockBuf::kChunkSize;
 static char g_mock_buf[256 * 1024];
 static UrmaJetty *dummy_jetty_ = nullptr; /* 文件级: 供匿名 namespace 助手函数共享 */
+static UrmaDedicatedJettyPtr dummy_dedicated_; /* dummy 物理 jetty 的 wrapper */
 
 static urma_status_t MockUrmaPostSendWrSuccess(urma_jetty_t *, urma_jfs_wr_t *, urma_jfs_wr_t **)
 {
@@ -774,13 +776,14 @@ static urma_cr_t MakeShutdownSendCqe(uint64_t buf_offset_units, int fd, uint16_t
     return cr;
 }
 
-/* 给 socket 挂 dummy jetty (建链完成态) */
+/* 给 socket 挂 dummy jetty (建链完成态): 物理 dummy 包一层 dedicated wrapper, socket 只持有抽象类型 */
 static void AttachDummyJetty(const UrmaSocketPtr &sock)
 {
     dummy_jetty_ = static_cast<UrmaJetty *>(malloc(sizeof(UrmaJetty)));
     memset(dummy_jetty_, 0, sizeof(UrmaJetty));
     dummy_jetty_->ref_count_ = 1;
-    sock->jetty_ = dummy_jetty_;
+    dummy_dedicated_ = MakeRef<UrmaDedicatedJetty>(UrmaJettyPtr(dummy_jetty_));
+    sock->jetty_ = RefStaticCast<UrmaAbstractJetty, UrmaDedicatedJetty>(dummy_dedicated_);
 }
 
 /* 构造完整建链 socket: send_buf/jetty (withJetty=true 时) 全部就位 */
@@ -808,7 +811,8 @@ static CloseTestEnv MakeBoundCloseEnv(bool withJetty = true, int fd = TEST_FD)
 static void DestroyCloseEnv(CloseTestEnv &env)
 {
     UrmaApi::urma_post_jetty_send_wr_ptr = MockUrmaPostSendWrSuccess;
-    env.sock->jetty_ = nullptr; /* 防 UnInitialize 走 dummy jetty Destroy */
+    env.sock->jetty_ = nullptr;  /* 防 UnInitialize 走 dummy jetty Destroy */
+    dummy_dedicated_ = nullptr;  /* 释放 wrapper, 物理 dummy 剩测试自持的一份引用 */
     free(dummy_jetty_);
     dummy_jetty_ = nullptr;
     UrmaBackend::Instance().ClearPendingClose();

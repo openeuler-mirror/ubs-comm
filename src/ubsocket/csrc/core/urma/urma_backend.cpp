@@ -10,6 +10,7 @@
  */
 #include "urma_backend.h"
 
+#include "jetty/urma_jetty_pool_abstract.h"
 #include "under_api/dl_api.h"
 #include "under_api/dl_libc_api.h"
 #include "urma_data_rx_ops.h"
@@ -348,14 +349,29 @@ Result UrmaBackend::InitJettyPool() noexcept
 
     UrmaJettyPoolOptions options;
     options.context_pool = context_pool_;
+    options.poller_set = poller_set_;
+    options.jfs_depth = CalcJfsDepthOf(UrmaSetting::UBS_CONNECTS_BUF_DEFAULT_KB * 1024U);
+    options.jfr_depth = CalcJfrDepthOf(UrmaSetting::UBS_CONNECTS_BUF_DEFAULT_KB * 1024U);
 
-    auto tmp_jetty_pool = MakeRef<UrmaJettyPool>(options);
+    UrmaJettyType pool_type = JETTY_TYPE_DEDICATED;
+    if (UrmaSetting::UBS_JETTY_POOL_MODE == JETTY_TYPE_SHARED) {
+        if (UrmaTransModeOf(UrmaSetting::UBS_TRANS_MODE) == URMA_TM_RC) {
+            UBS_VLOG_WARN("URMA_TM_RC forces the dedicated jetty pool, ignoring UBS_JETTY_POOL_MODE=shared");
+        } else {
+            options.init_jetty_count = static_cast<uint16_t>(UrmaSetting::UBS_JETTY_POOL_SHARED_TX_COUNT);
+            options.max_jetty_count = static_cast<uint16_t>(UrmaSetting::UBS_JETTY_POOL_SHARED_TX_COUNT);
+            options.shared_rx_count = UrmaSetting::UBS_JETTY_POOL_SHARED_RX_COUNT;
+            pool_type = JETTY_TYPE_SHARED;
+        }
+    }
+
+    auto tmp_jetty_pool = UrmaAbstractJettyPool::CreatePool(0, pool_type, 0);
     if (tmp_jetty_pool == nullptr) {
         UBS_VLOG_ERR("Failed to create Urma jetty pool, probably out of memory");
         return UBS_ERROR;
     }
 
-    auto result = tmp_jetty_pool->Init();
+    auto result = tmp_jetty_pool->Init(options);
     if (result != UBS_OK) {
         UBS_VLOG_ERR("Failed to init Urma jetty pool, result %d", result);
         return UBS_ERROR;
@@ -1023,6 +1039,11 @@ UrmaContextPoolPtr UrmaBackend::GetContextPoll() noexcept
 UrmaAggPollerSetPtr UrmaBackend::GetPollerSet() noexcept
 {
     return poller_set_;
+}
+
+UrmaAbstractJettyPoolPtr UrmaBackend::GetJettyPool() noexcept
+{
+    return jetty_pool_;
 }
 
 UrmaAliveManagerPtr UrmaBackend::GetAliveManager() noexcept

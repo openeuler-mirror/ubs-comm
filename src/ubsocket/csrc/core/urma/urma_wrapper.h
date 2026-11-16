@@ -18,6 +18,7 @@
 #include "under_api/urma/dl_urma_api.h"
 #include "under_api/urma/urma_types.h"
 #include "urma_errno_converter.h"
+#include "urma_setting.h"
 #include "urma_socket_types.h"
 
 namespace ock {
@@ -583,12 +584,58 @@ public:
 
     urma_jetty_t *Handle() const noexcept;
 
+    /**
+     * @brief Get the context this physical jetty was created on
+     */
+    const UrmaContextPtr &Context() const noexcept
+    {
+        return context_;
+    }
+
+    /**
+     * @brief Get the jfs the jetty was created over, kept alive by this wrapper
+     */
+    const UrmaJfsPtr &Jfs() const noexcept
+    {
+        return jfs_;
+    }
+
+    /**
+     * @brief Get the jfr the jetty was created over, kept alive by this wrapper
+     */
+    const UrmaJfrPtr &Jfr() const noexcept
+    {
+        return jfr_;
+    }
+
+    /**
+     * @brief Get the raw target jetty was created over
+     */
+    const urma_target_jetty_t *RawTargetJetty() const noexcept
+    {
+        return raw_target_jetty_;
+    }
+
+    /**
+     * @brief Get the transport mode the physical jetty was created with
+     *
+     * @return the transport mode, 0 (invalid) if the raw jetty is gone
+     */
+    urma_transport_mode_t TransMode() const noexcept
+    {
+        return raw_jetty_ != nullptr ? raw_jetty_->jetty_cfg.jfs_cfg.trans_mode
+                                     : static_cast<urma_transport_mode_t>(0);
+    }
+
     Result ImportRemoteJetty(urma_jetty_id_t &jettyId, uint32_t &token) noexcept;
 
     /**
      * @brief Post a send work request to the jetty
+     *
+     * @param tjetty  [in] target jetty the WRs are sent to, owned by the caller socket
      */
     urma_status_t PostSendWr(urma_jfs_wr_t *wr, urma_jfs_wr_t **bad_wr) noexcept;
+    urma_status_t PostSendWr(urma_jfs_wr_t *wr, urma_jfs_wr_t **bad_wr, urma_target_jetty_t *tjetty) noexcept;
 
     /**
      * @brief Post a receive work request to the jetty
@@ -599,6 +646,8 @@ public:
      * @brief Post a WRITE_IMM send work request with the given rw descriptor and user context
      */
     urma_status_t PostWriteImm(const urma_rw_wr_t &rw, uint64_t user_ctx, uint32_t complete_enable = 0) noexcept;
+    urma_status_t PostWriteImm(const urma_rw_wr_t &rw, uint64_t user_ctx, urma_target_jetty_t *tjetty,
+                               uint32_t complete_enable = 0) noexcept;
 
     friend std::ostream &operator<<(std::ostream &os, const UrmaJetty &o);
 
@@ -647,9 +696,15 @@ ALWAYS_INLINE urma_jetty_t *UrmaJetty::Handle() const noexcept
 
 ALWAYS_INLINE urma_status_t UrmaJetty::PostSendWr(urma_jfs_wr_t *wr, urma_jfs_wr_t **bad_wr) noexcept
 {
+    return PostSendWr(wr, bad_wr, raw_target_jetty_);
+}
+
+ALWAYS_INLINE urma_status_t UrmaJetty::PostSendWr(urma_jfs_wr_t *wr, urma_jfs_wr_t **bad_wr,
+                                                  urma_target_jetty_t *tjetty) noexcept
+{
     auto pos = wr;
     while (pos != nullptr) {
-        pos->tjetty = raw_target_jetty_;
+        pos->tjetty = tjetty;
         pos = pos->next;
     }
     auto ret = UrmaApi::urma_post_jetty_send_wr(raw_jetty_, wr, bad_wr);
@@ -668,11 +723,18 @@ ALWAYS_INLINE urma_status_t UrmaJetty::PostRecvWr(urma_jfr_wr_t *wr, urma_jfr_wr
     return ret;
 }
 
-ALWAYS_INLINE urma_status_t UrmaJetty::PostWriteImm(const urma_rw_wr_t &rw, uint64_t user_ctx, uint32_t complete_enable) noexcept
+ALWAYS_INLINE urma_status_t UrmaJetty::PostWriteImm(const urma_rw_wr_t &rw, uint64_t user_ctx,
+                                                    uint32_t complete_enable) noexcept
+{
+    return PostWriteImm(rw, user_ctx, raw_target_jetty_, complete_enable);
+}
+
+ALWAYS_INLINE urma_status_t UrmaJetty::PostWriteImm(const urma_rw_wr_t &rw, uint64_t user_ctx,
+                                                    urma_target_jetty_t *tjetty, uint32_t complete_enable) noexcept
 {
     urma_jfs_wr_t wr = {};
     wr.opcode = URMA_OPC_WRITE_IMM;
-    wr.tjetty = raw_target_jetty_;
+    wr.tjetty = tjetty == nullptr ? raw_target_jetty_ : tjetty;
     wr.user_ctx = user_ctx;
     wr.rw = rw;
     wr.next = nullptr;
@@ -681,7 +743,7 @@ ALWAYS_INLINE urma_status_t UrmaJetty::PostWriteImm(const urma_rw_wr_t &rw, uint
     wr.flag.bs.inline_flag = 0;
 
     urma_jfs_wr_t *bad_wr = nullptr;
-    return PostSendWr(&wr, &bad_wr);
+    return PostSendWr(&wr, &bad_wr, tjetty);
 }
 
 std::ostream &operator<<(std::ostream &os, const urma_eid_t &o);

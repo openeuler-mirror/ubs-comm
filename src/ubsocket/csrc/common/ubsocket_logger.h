@@ -204,6 +204,44 @@ ALWAYS_INLINE void Logger::Log(int level, const std::ostringstream &oss, const c
         }                                                              \
     } while (0)
 
+/* 限频日志：每个调用点（源码行）专属的静态原子 gate，interval_ns 内最多打一条，
+ * 防止高频触发路径刷屏。利用 __LINE__ 拼接出当前行专属的静态原子变量，互不干扰，
+ * 调用方无需自备 gate 变量（隐式限频）；使用处须可见 ubsocket_get_timeNs()
+ * （profiling/ubsocket_prof.h）。 */
+#define UBS_VLOG_CONCAT_IMPL(x, y) x##y
+#define UBS_VLOG_CONCAT(x, y) UBS_VLOG_CONCAT_IMPL(x, y)
+
+#define UBS_VLOG_LEVEL_EVERY_NSEC_IMPL(level, __interval_ns, __format, ...)                                     \
+    do {                                                                                                       \
+        if ((level) >= (ock::ubs::Logger::Instance().GetLogLevel())) {                                         \
+            /* 利用 __LINE__ 拼接出当前行专属的静态原子变量，互不干扰 */                                        \
+            static std::atomic<uint64_t> UBS_VLOG_CONCAT(_ubs_vlog_everyns_, UBS_LOG_LINE){0};                        \
+            const uint64_t _ubs_vlog_now_ns = ubsocket_get_timeNs();                                           \
+            uint64_t _ubs_vlog_last_ns =                                                                        \
+                UBS_VLOG_CONCAT(_ubs_vlog_everyns_, UBS_LOG_LINE).load(std::memory_order_relaxed);                    \
+            if (_ubs_vlog_now_ns - _ubs_vlog_last_ns >= (__interval_ns) &&                                     \
+                UBS_VLOG_CONCAT(_ubs_vlog_everyns_, UBS_LOG_LINE)                                                      \
+                    .compare_exchange_strong(_ubs_vlog_last_ns, _ubs_vlog_now_ns, std::memory_order_relaxed)) { \
+                ock::ubs::Logger::Instance().Logv(level, UBS_LOG_FILENAME, UBS_LOG_LINE, __FUNCTION__,         \
+                                                  __format, ##__VA_ARGS__);                                     \
+            }                                                                                                  \
+        }                                                                                                      \
+    } while (0)
+
+#define UBS_VLOG_ERR_EVERY_NSEC(__interval_ns, __format, ...)    \
+    UBS_VLOG_LEVEL_EVERY_NSEC_IMPL(ock::ubs::LEVEL_ERR, __interval_ns, __format, ##__VA_ARGS__)
+#define UBS_VLOG_WARN_EVERY_NSEC(__interval_ns, __format, ...)   \
+    UBS_VLOG_LEVEL_EVERY_NSEC_IMPL(ock::ubs::LEVEL_WARN, __interval_ns, __format, ##__VA_ARGS__)
+#define UBS_VLOG_INFO_EVERY_NSEC(__interval_ns, __format, ...)   \
+    UBS_VLOG_LEVEL_EVERY_NSEC_IMPL(ock::ubs::LEVEL_INFO, __interval_ns, __format, ##__VA_ARGS__)
+#define UBS_VLOG_DEBUG_EVERY_NSEC(__interval_ns, __format, ...)  \
+    UBS_VLOG_LEVEL_EVERY_NSEC_IMPL(ock::ubs::LEVEL_DEBUG, __interval_ns, __format, ##__VA_ARGS__)
+
+#define UBS_VLOG_ERR_EVERY_SECOND(__format, ...)   UBS_VLOG_ERR_EVERY_NSEC(1000000000ULL, __format, ##__VA_ARGS__)
+#define UBS_VLOG_WARN_EVERY_SECOND(__format, ...)  UBS_VLOG_WARN_EVERY_NSEC(1000000000ULL, __format, ##__VA_ARGS__)
+#define UBS_VLOG_INFO_EVERY_SECOND(__format, ...)  UBS_VLOG_INFO_EVERY_NSEC(1000000000ULL, __format, ##__VA_ARGS__)
+#define UBS_VLOG_DEBUG_EVERY_SECOND(__format, ...) UBS_VLOG_DEBUG_EVERY_NSEC(1000000000ULL, __format, ##__VA_ARGS__)
+
 #define UBS_VLOG_ERR(__format, ...) UBS_LOG(ock::ubs::LEVEL_ERR, __format, ##__VA_ARGS__)
 #define UBS_VLOG_WARN(__format, ...) UBS_LOG(ock::ubs::LEVEL_WARN, __format, ##__VA_ARGS__)
 #define UBS_VLOG_NOTICE(__format, ...) UBS_LOG(ock::ubs::LEVEL_NOTICE, __format, ##__VA_ARGS__)
