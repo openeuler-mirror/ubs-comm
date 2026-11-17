@@ -49,15 +49,11 @@ UBS_API int ubsocket_init_options(u_init_options_t *options)
     UBS_SLOG_DEBUG(*options);
 
     options->allowed_protocol = UBS_PROTOCOL_TCP; /* use raw tcp by default */
-    options->async_acceptor_thread_count = 0;     /* tune off by default */
-    options->async_connector_thread_count = 0;    /* tune off by default */
-    options->async_connector_enable = false;      /* client fully-async connect: off by default */
-    options->async_epoll_thread_count = 1;        /* tune on by default */
-    options->server_async_enable = 0;             /* server fully-async(reactor) conn: off by default */
     options->lock_ops = nullptr;
     options->rw_lock_ops = nullptr;
     options->sem_ops = nullptr;
     options->rpc_id_ops = nullptr;
+
     return UBS_OK;
 }
 
@@ -81,8 +77,8 @@ UBS_API int ubsocket_init(u_init_options_t *options)
     GlobalSetting::LoadEnv();
 
     GlobalSetting::UBS_ALLOWED_PROTOCOL = options->allowed_protocol;
-    // Conn modes unified into the single UBS_CONNECTS_MODE switch (sync/half_async/full_async).
-    // Legacy API overrides (async_acceptor/connector/epoll thread counts, server_async/connector_enable) removed accordingly.
+    // Conn mode is configured only through GlobalSetting::UBS_CONNECTS_MODE
+    // (env/gflag: sync / half_async / full_async); no per-option overrides.
 
     auto result = GlobalSetting::VerifySetting();
     if (result != UBS_OK) {
