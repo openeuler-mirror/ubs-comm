@@ -9,6 +9,8 @@
  * See the Mulan PSL v2 for more details.
  */
 #include <gtest/gtest.h>
+#include <netinet/in.h>
+#include <poll.h>
 #include <sys/epoll.h>
 #include <sys/eventfd.h>
 #include <sys/socket.h>
@@ -19,7 +21,9 @@
 
 #include "common/ubsocket_global_setting.h"
 #include "common/ubsocket_lock.h"
+#include "common/ubsocket_thread_pool.h"
 #include "common/ubsocket_version.h"
+#include "core/ubsocket_conn_reactor.h"
 #include "core/ubsocket_core_types.h"
 #include "core/ubsocket_event_epoll.h"
 #include "core/ubsocket_socket.h"
@@ -412,6 +416,100 @@ protected:
     int listenFdB_ = -1;
     EventPollPtr poll_;
 };
+
+class UrmaAsyncAcceptDrainTest
+    : public UrmaAcceptorWakeupTest
+    , public ::testing::WithParamInterface<ConnMode> {
+protected:
+    void TearDown() override
+    {
+        if (GetParam() == ConnMode::FULL_ASYNC) {
+            ConnDispatcher::Instance().Stop();
+        } else {
+            ExecutorService::GetExecutorService()->Stop();
+        }
+        acceptor_.reset();
+        GlobalMockObject::verify();
+        GlobalSetting::UBS_CONNECTS_MODE = savedMode_;
+        GlobalSetting::UBS_HAND_SHAKE_MODE = savedHandshake_;
+        UrmaAcceptorWakeupTest::TearDown();
+        if (tcpListener_ >= 0) {
+            (void)close(tcpListener_);
+        }
+    }
+
+    static bool QueuePeer(const sockaddr *peer, socklen_t addrLen)
+    {
+        const int fd = socket(AF_INET, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
+        if (fd < 0) {
+            return false;
+        }
+        bool connected = connect(fd, peer, addrLen) == 0;
+        if (!connected && errno == EINPROGRESS) {
+            pollfd writable{fd, POLLOUT, 0};
+            int socketError = 0;
+            socklen_t errorLen = sizeof(socketError);
+            connected = poll(&writable, 1, 100) == 1 &&
+                        getsockopt(fd, SOL_SOCKET, SO_ERROR, &socketError, &errorLen) == 0 && socketError == 0;
+        }
+        (void)close(fd);
+        return connected;
+    }
+
+    const ConnMode savedMode_ = GlobalSetting::UBS_CONNECTS_MODE;
+    const UBHandshakeMode savedHandshake_ = GlobalSetting::UBS_HAND_SHAKE_MODE;
+    int tcpListener_ = -1;
+    std::unique_ptr<Acceptor> acceptor_;
+};
+
+TEST_P(UrmaAsyncAcceptDrainTest, DrainsListenerWithoutHandshakeWakeups)
+{
+    constexpr int connectionCount = 3;
+    GlobalSetting::UBS_CONNECTS_MODE = GetParam();
+    GlobalSetting::UBS_HAND_SHAKE_MODE = UBHandshakeMode::TFO;
+    // Peers close without sending a TFO preamble, so handshakes cannot wake the listener.
+    MOCKER_CPP(&SocketConnHelper::IsUbsConnection).stubs().will(returnValue(true));
+    if (GetParam() == ConnMode::FULL_ASYNC) {
+        ASSERT_EQ(UBS_OK, ConnDispatcher::Instance().Start(1));
+    } else {
+        ASSERT_TRUE(ExecutorService::GetExecutorService()->Start());
+    }
+
+    tcpListener_ = socket(AF_INET, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
+    ASSERT_GE(tcpListener_, 0);
+    sockaddr_in addr{};
+    addr.sin_family = AF_INET;
+    addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    auto *peer = reinterpret_cast<sockaddr *>(&addr);
+    ASSERT_EQ(0, bind(tcpListener_, peer, sizeof(addr)));
+    ASSERT_EQ(0, listen(tcpListener_, connectionCount));
+    socklen_t addrLen = sizeof(addr);
+    ASSERT_EQ(0, getsockname(tcpListener_, peer, &addrLen));
+
+    auto sock = MakeRef<UrmaSocket>(tcpListener_);
+    sock->create_type_ = SOCK_CREATE_TYPE_LISTEN;
+    SocketPtr listener = RefConvert<UrmaSocket, Socket>(sock);
+    ArraySet<Socket>::GetInstance().OverrideItem(tcpListener_, listener.Get());
+    acceptor_.reset(new Acceptor(listener, new UrmaAcceptorOps(tcpListener_)));
+    epoll_event event{};
+    event.events = EPOLLIN | EPOLLET;
+    event.data.u64 = 42;
+    ASSERT_EQ(0, poll_->EpollCtl(EPOLL_CTL_ADD, tcpListener_, &event));
+
+    for (int i = 0; i < connectionCount; ++i) {
+        ASSERT_TRUE(QueuePeer(peer, addrLen));
+    }
+    ASSERT_EQ(1, poll_->EpollWait(&event, 1, 0));
+    ASSERT_EQ(42U, event.data.u64);
+    ASSERT_EQ(-1, acceptor_->Accept(listener, nullptr, nullptr));
+    EXPECT_EQ(EAGAIN, errno);
+    pollfd backlog{tcpListener_, POLLIN, 0};
+    EXPECT_EQ(0, poll(&backlog, 1, 0));
+    EXPECT_EQ(0, poll_->EpollWait(&event, 1, 0));
+}
+
+INSTANTIATE_TEST_SUITE_P(AsyncModes, UrmaAsyncAcceptDrainTest,
+                         ::testing::Values(ConnMode::HALF_ASYNC, ConnMode::FULL_ASYNC));
 
 /* Per-listener init: both Acceptors register independently without clobbering (was a process-level static once_flag) */
 TEST_F(UrmaAcceptorWakeupTest, InitWakeupEvent_PerListener_BothAcceptorsRegistered)
