@@ -32,7 +32,7 @@ namespace urma {
  *   IDLE      --(PRE_WRITE CQE arrives)------> READING     (RDMA READ issued)
  *   READING   --(RDMA READ CQE completes)----> DATA_READY  (data in blocks, ready to consume)
  *   READING   --(READ chain exceeds credit)--> PARKED      (批次已提交, 无信用 post 后续批)
- *   PARKED    --(credit released)-----------> READING      (DrainParkedReads 续批)
+ *   PARKED    --(credit released)-----------> READING      (FcDrainParkedReads 续批)
  *   DATA_READY--(consumer fully reads)-------> IDLE         (slot freed, seq_no advanced)
  *
  * PARKED 保留 slot/blocks/未提交的 WR 链, 因此不改变 seq 顺序; 对端只看到延迟的 POST_WRITE。
@@ -58,7 +58,7 @@ struct ComposeParsedSlice {
 
 class UrmaRxOps : public DataRxOps {
 public:
-    explicit UrmaRxOps(int fd);
+    explicit UrmaRxOps(int fd, uint64_t sockGeneration);
     ~UrmaRxOps() override;
 
     /*
@@ -121,24 +121,18 @@ public:
      */
     uint64_t CurrentTraceNsTime();
 
-    /* 进程内唯一连接令牌: fd 关闭后会被复用, 等待表以 (fd, identity) 为键区分新旧连接。 */
-    uint64_t Identity() const noexcept
-    {
-        return identity_;
-    }
-
     /*
      * 按 seq 顺序重试 PARKED 槽, 直到信用耗尽或没有 PARKED 槽为止。仅连接执行线程调用;
      * 调用方通过持有的 SocketPtr 钉住整个槽链表。
      */
-    void DrainParkedReads(const SocketPtr &sock) noexcept;
+    void FcDrainParkedReads(const SocketPtr &sock) noexcept;
 
     /*
      * READ 批 CQE 返回非 SUCCESS 时不会再有 DataReadFinished: 必须显式拆掉该 seq 的链,
      * 归还本批已占用的进程级信用并回收槽, 否则信用会永久滞留、逐步饿死其他连接。
      * 仅当槽处于 READING/PARKED 时生效 (DATA_READY 的数据不因错误 CQE 丢弃)。
      */
-    void AbortRead(uint64_t seq_no) noexcept;
+    void FcAbortRead(uint64_t seq_no) noexcept;
 
 private:
     /*
@@ -325,16 +319,16 @@ private:
      * 返回: UBS_OK 末批已提交; UBS_LATER_SEQ 仍有后缀 (批已提交或信用耗尽进入 PARKED);
      *       UBS_ERROR 提交失败 (已清理 wr_ctx/blocks)。
      */
-    Result TryPostReadChain(const SocketPtr &sock, DataSlot &slot) noexcept;
+    Result FcTryPostReadChain(const SocketPtr &sock, DataSlot &slot) noexcept;
 
     /* 标记槽为 PARKED 并在进程级等待表登记本连接。 */
-    void ParkReadSlot(DataSlot &slot) noexcept;
+    void FcParkReadSlot(DataSlot &slot) noexcept;
 
     /* 归还槽上未完成批的信用并释放未提交的 WR 链 (槽回收/拆链路径统一入口)。 */
-    void ReleaseSlotChargeAndCtx(DataSlot &slot) noexcept;
+    void FcReleaseSlotChargeAndCtx(DataSlot &slot) noexcept;
 
     /* 链表中已无 PARKED 槽时注销等待条目, 避免错误路径移除槽后留下陈旧 waiter。 */
-    void UnparkIfNoParked() noexcept;
+    void FcUnparkIfNoParked() noexcept;
 
     /*
      * LT support hook: called at ReadV exit. Clears EPOLLIN reachability and resets readable flag,
@@ -385,7 +379,7 @@ private:
 
 private:
     int fd_ = -1;                             /* socket file descriptor */
-    uint64_t identity_{0};                    /* 进程内唯一连接令牌 (等待表键的一部分) */
+    uint64_t sockGeneration_{0};              /* fd 世代号 (取自 UrmaSocket 的 cqe_generation_, 等待表键的一部分) */
     std::atomic<uint64_t> consume_seq_no_{0}; /* next sequence number expected by consumer (ReadV) */
     uint64_t consume_offset_{0};              /* bytes already consumed from current slot (partial read) */
 

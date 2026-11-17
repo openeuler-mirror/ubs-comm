@@ -10,8 +10,8 @@
  */
 #include "urma_backend.h"
 
-#include "fc/fc_event_adapter.h"
-#include "fc/rx_credit_limiter.h"
+#include "fc/urma_fc_event_adapter.h"
+#include "fc/urma_fc_rx_credit_limiter.h"
 #include "jetty/urma_jetty_pool_abstract.h"
 #include "under_api/dl_api.h"
 #include "under_api/dl_libc_api.h"
@@ -94,20 +94,10 @@ Result UrmaBackend::Init(bool initUrmaOnly) noexcept
     }
 
     if (!initUrmaOnly) {
-        /* step2.5: RX 流控 —— 配置进程级在途 READ WR 信用。必须早于 step4 的 poller 线程
-         * 启动: poller 每轮 wait 都会读 Enabled(), 晚写即构成数据竞争。
-         * busy_poll 不支持 (poller 不阻塞等待, 跨线程恢复路径不成立), 强制关闭;
-         * 多 poller 线程 (多 device/context) 已支持: 信用跨线程归还时定向唤醒属主
-         * poller (见 FcEventAdapter::WakeOwnersHook), 空闲节拍兜底见 GetPollerWaitTimeoutMs。 */
-        bool fc_enabled = UrmaSetting::UBS_RX_READ_CREDIT_FC_ENABLE;
-        if (fc_enabled && UrmaSetting::UBS_POLLER_BUSY_POLLING) {
-            UBS_VLOG_WARN("rx read-credit flow control is disabled under busy polling");
-            fc_enabled = false;
-        }
-        RxCreditLimiter::Instance().Configure(fc_enabled, UrmaSetting::UBS_RX_CREDIT_READ_WRS);
-        if (fc_enabled) {
-            UBS_VLOG_DEBUG("rx read-credit flow control enabled, limit(%u)", UrmaSetting::UBS_RX_CREDIT_READ_WRS);
-        }
+        /* step2.5: RX 流控 —— 模式裁决与 limiter 一次性 Init (开关/上限/钩子/开门) 封装在
+         * 适配层 Init 内。必须早于 step4 的 poller 线程启动: poller 的空闲节拍快照与
+         * limiter 的普通成员写都依赖此次序, 之后这些值只读。 */
+        UrmaFcEventAdapter::Init();
 
         /* step3: init context pool */
         result = InitContextPool();
@@ -163,9 +153,9 @@ Result UrmaBackend::Init(bool initUrmaOnly) noexcept
          * submits them here instead of destroying inline on the upper layer's (brpc worker) thread. */
         UrmaResourceReaper::Instance().Start();
 
-        /* step8.5: 安装 RX 流控钩子 (drain/notify/wakeOwners)。此时 poller set 已就绪;
-         * 开关与信用上限已在 step2.5 配置。 */
-        FcEventAdapter::Init(poller_set_.Get());
+        /* step8.5: 适配层以强引用接管 poller set (InitPollerSet 之后, set 已就绪),
+         * 此后永不清零; teardown 由 active_ 门闸兜底。 */
+        UrmaFcEventAdapter::AttachPollerSet(poller_set_);
 
         /* only a full init (context/poller/jetty/object pools) marks the backend usable */
         inited_ = true;
@@ -193,7 +183,7 @@ void UrmaBackend::UnInit() noexcept
 void UrmaBackend::UnInitInner() noexcept
 {
     /* 先摘掉流控钩子, 避免拆链过程中的信用归还再回调到 socket 层。 */
-    FcEventAdapter::UnInit();
+    UrmaFcEventAdapter::UnInit();
 
     /*
      * Drain deferred socket resource destruction FIRST, while urma api/context/jetty/allocator
@@ -437,8 +427,8 @@ Result UrmaBackend::InitPollerSet() noexcept
         std::bind(&UrmaBackend::HandleCqe, this, std::placeholders::_1, std::placeholders::_2, std::placeholders::_3);
     /* 流控空闲节拍: Configure 已在 step2.5 完成, 启动时直接确定等待超时;
      * 超时动作回调的注册先于 poller 线程创建, 无数据竞争。 */
-    options.tick_hooks.wait_timeout_ms = FcEventAdapter::GetPollerWaitTimeoutMs();
-    options.tick_hooks.on_wait_timeout = &FcEventAdapter::PollerWaitTimeoutTick;
+    options.tick_hooks.wait_timeout_ms = UrmaFcEventAdapter::GetPollerWaitTimeoutMs();
+    options.tick_hooks.on_wait_timeout = &UrmaFcEventAdapter::PollerWaitTimeoutTick;
 
     auto result = tmp_poller_set->Init(options);
     if (result != UBS_OK) {
@@ -786,7 +776,7 @@ void UrmaBackend::HandleErrorCqe(urma_cr_t *cr)
          */
         auto *rx_ops = urma_sock->GetUrmaRxOps();
         if (rx_ops != nullptr) {
-            rx_ops->AbortRead(cr_context.seq_no);
+            rx_ops->FcAbortRead(cr_context.seq_no);
         }
     }
     if (cr->flag.bs.s_r != 0 && cr->opcode == URMA_CR_OPC_WRITE_WITH_IMM) {
@@ -975,7 +965,7 @@ Result UrmaBackend::HandleCqe(uint32_t flags, int cr_count, urma_cr_t *cr)
         }
     }
     /* 本线程刚处理完 CQE: 顺带推进属主为本线程的 parked READ 链 (POLLER 模式的批尾驱动)。 */
-    RxCreditLimiter::Instance().DrainOwnThread();
+    UrmaFcRxCreditLimiter::Instance().DrainOwnThread();
     return UBS_OK;
 }
 
@@ -1013,7 +1003,8 @@ Result UrmaBackend::CreateTxOps(SocketType value, const SocketPtr &sock, DataTxO
 
 Result UrmaBackend::CreateRxOps(SocketType value, const SocketPtr &sock, DataRxOps *&ops) noexcept
 {
-    auto rx_ops = new (std::nothrow) UrmaRxOps(sock->raw_socket_);
+    auto *urma_sock = RefStaticCastToRaw<UrmaSocket>(sock);
+    auto rx_ops = new (std::nothrow) UrmaRxOps(sock->raw_socket_, urma_sock->SockGeneration());
     if (UNLIKELY(rx_ops == nullptr)) {
         UBS_VLOG_ERR("Failed to create urma rx ops, probably out of memory");
         return UBS_MALLOC_FAILED;

@@ -165,7 +165,7 @@ TEST_F(UrmaSocketTest, ReceiveHandlersDispatchAndNotifyForSuccessfulInlineData)
 
     const auto savedMode = UrmaSetting::UBS_EPOLL_MODE;
     UrmaSetting::UBS_EPOLL_MODE = POLLER;
-    UrmaRxOps rxOps(TEST_FD);
+    UrmaRxOps rxOps(TEST_FD, 0);
     UrmaSetting::UBS_EPOLL_MODE = savedMode;
     sock->rx_.rx_ops_ = &rxOps;
     MOCKER_CPP(&UrmaRxOps::ProcessDataReached)
@@ -197,7 +197,7 @@ TEST_F(UrmaSocketTest, ReceiveHandlersAcceptDeferredAndErrorResults)
 
     const auto savedMode = UrmaSetting::UBS_EPOLL_MODE;
     UrmaSetting::UBS_EPOLL_MODE = POLLER;
-    UrmaRxOps rxOps(TEST_FD);
+    UrmaRxOps rxOps(TEST_FD, 0);
     UrmaSetting::UBS_EPOLL_MODE = savedMode;
     sock->rx_.rx_ops_ = &rxOps;
     const ock::ubs::Result results[] = {UBS_LATER_SEQ, UBS_DEFERRED, UBS_ERROR};
@@ -1693,7 +1693,7 @@ TEST_F(UrmaSocketTest, Shutdown_IOGating)
         EXPECT_FALSE(env.sock->IsWriteShutdown());
         EXPECT_EQ(0, g_postSendWrCalls);
 
-        UrmaRxOps rx_ops(TEST_FD);
+        UrmaRxOps rx_ops(TEST_FD, 0);
         auto sock = RefConvert<UrmaSocket, Socket>(env.sock);
         char buf[16];
         struct iovec iov;
@@ -1801,7 +1801,7 @@ TEST_F(UrmaSocketTest, PeerShutdownWrite_Behavior)
         urma_sock->HandleRecvCqe(imm);
         GlobalMockObject::verify();
 
-        UrmaRxOps rx_ops(TEST_FD);
+        UrmaRxOps rx_ops(TEST_FD, 0);
         auto sock = RefConvert<UrmaSocket, Socket>(urma_sock);
         char buf[16];
         struct iovec iov;

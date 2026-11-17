@@ -13,7 +13,7 @@
 
 #include <sstream>
 
-#include "fc/fc_event_adapter.h"
+#include "fc/urma_fc_event_adapter.h"
 #include "urma_poller_agg.h"
 
 using namespace ock::ubs;

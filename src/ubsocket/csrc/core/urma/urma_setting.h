@@ -47,6 +47,13 @@ enum class TxPlanMode : uint8_t {
     AUTO,          /* pick per writev from the iov size mix (SelectTxPlanBuilder); default */
 };
 
+/* flow control mode selection (UBS_FLOW_CONTROL env, string form): "none" | "rx_fc" | "tx_rx_fc" */
+enum class FlowControlMode : uint8_t {
+    NONE = 0,    /* flow control disabled */
+    RX_FC,       /* rx credit flow control: process-level in-flight READ WR credit pool */
+    TX_RX_FC,    /* reserved for combined tx/rx flow control; not implemented yet */
+};
+
 class UrmaSetting {
 public:
     static void Init() noexcept;
@@ -104,8 +111,8 @@ public:
     static UrmaJettyType UBS_JETTY_POOL_MODE;
     static uint32_t UBS_JETTY_POOL_SHARED_TX_COUNT;       /* send pJetty count of the shared pool */
     static uint32_t UBS_JETTY_POOL_SHARED_RX_COUNT;
-    /* 最小 RX 流控: 进程级在途 RDMA READ WR 信用开关与上限 (超限的 READ 链进入 PARKED, 由 CQE 归还驱动)。 */
-    static bool UBS_RX_READ_CREDIT_FC_ENABLE;
+    /* 流控模式与进程级在途 RDMA READ WR 信用上限 (超限的 READ 链进入 PARKED, 由 CQE 归还驱动)。 */
+    static FlowControlMode UBS_FLOW_CONTROL;
     static uint32_t UBS_RX_CREDIT_READ_WRS;
     /* setting for epoll handle mode */
     static EpollHandleMode UBS_EPOLL_MODE;

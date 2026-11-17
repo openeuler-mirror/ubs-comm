@@ -10,7 +10,7 @@
  */
 #include "urma_data_rx_ops.h"
 
-#include "fc/rx_credit_limiter.h"
+#include "fc/urma_fc_rx_credit_limiter.h"
 #include "urma_backend.h"
 #include "urma_setting.h"
 #include "urma_socket.h"
@@ -132,8 +132,8 @@ bool CopyIntoBlockChain(Block *head, size_t offset, const void *src, size_t len)
 }
 } // namespace
 
-UrmaRxOps::UrmaRxOps(int fd)
-    : fd_(fd), identity_(RxCreditLimiter::NewIdentity()), rx_dispatcher_(CreateUrmaRxDispatcher())
+UrmaRxOps::UrmaRxOps(int fd, uint64_t sockGeneration)
+    : fd_(fd), sockGeneration_(sockGeneration), rx_dispatcher_(CreateUrmaRxDispatcher())
 {
     (void)pthread_spin_init(&slot_lock_, PTHREAD_PROCESS_PRIVATE);
 }
@@ -158,10 +158,10 @@ UrmaRxOps::DataSlot *UrmaRxOps::AcquireSlot(uint64_t seq_no) noexcept
     return slot;
 }
 
-void UrmaRxOps::ReleaseSlotChargeAndCtx(DataSlot &slot) noexcept
+void UrmaRxOps::FcReleaseSlotChargeAndCtx(DataSlot &slot) noexcept
 {
     if (slot.held > 0) {
-        RxCreditLimiter::Instance().Release(slot.held);
+        UrmaFcRxCreditLimiter::Instance().ReleaseCredit(slot.held);
         slot.held = 0;
     }
     delete slot.wr_ctx;
@@ -173,7 +173,7 @@ void UrmaRxOps::ReleaseSlot(DataSlot *slot) noexcept
     if (slot == nullptr) {
         return;
     }
-    ReleaseSlotChargeAndCtx(*slot);
+    FcReleaseSlotChargeAndCtx(*slot);
     slot->~DataSlot();
     UrmaDataSlotPool::Instance().Free(slot);
 }
@@ -307,16 +307,16 @@ void UrmaRxOps::RemoveSlot(DataSlot *slot) noexcept
 
     /* 错误路径拆除兜底: 该槽可能仍持有 SQ 批信用与未提交的 WR 链。 */
     if (unlinked) {
-        ReleaseSlotChargeAndCtx(*slot);
+        FcReleaseSlotChargeAndCtx(*slot);
         /* 被移除的槽可能正是唯一 PARKED 的槽: 顺手注销等待条目, 避免每次 Release 空通知。 */
-        UnparkIfNoParked();
+        FcUnparkIfNoParked();
     }
 }
 
 void UrmaRxOps::ReleaseAllSlots() noexcept
 {
     /* 拆链时仍处 park 的连接也等过: 先注销等待条目, 归还的信用可能解锁其他连接。 */
-    RxCreditLimiter::Instance().Unpark(fd_, identity_);
+    UrmaFcRxCreditLimiter::Instance().UnparkSocket(fd_, sockGeneration_);
 
     DataSlot *slot = nullptr;
     std::vector<DataSlot *> zombies;
@@ -341,13 +341,13 @@ void UrmaRxOps::ReleaseAllSlots() noexcept
     }
 }
 
-void UrmaRxOps::ParkReadSlot(DataSlot &slot) noexcept
+void UrmaRxOps::FcParkReadSlot(DataSlot &slot) noexcept
 {
     slot.rx_state.store(URMA_RX_STS_PARKED, std::memory_order_release);
-    RxCreditLimiter::Instance().Park(fd_, identity_);
+    UrmaFcRxCreditLimiter::Instance().ParkSocket(fd_, sockGeneration_);
 }
 
-Result UrmaRxOps::TryPostReadChain(const SocketPtr &sock, DataSlot &slot) noexcept
+Result UrmaRxOps::FcTryPostReadChain(const SocketPtr &sock, DataSlot &slot) noexcept
 {
     auto *urma_sock = static_cast<UrmaSocket *>(sock.Get());
     BuildReadWrCtx *ctx = slot.wr_ctx;
@@ -378,16 +378,16 @@ Result UrmaRxOps::TryPostReadChain(const SocketPtr &sock, DataSlot &slot) noexce
     }
 
     const uint32_t remaining = total - slot.next_post;
-    uint32_t granted = RxCreditLimiter::Instance().Acquire(remaining);
+    uint32_t granted = UrmaFcRxCreditLimiter::Instance().AcquireCredit(remaining);
     if (granted == 0) {
         /*
          * 先登记等待再重试: 释放可能发生在 Acquire 与 Park 之间, 先 park 保证不漏唤醒。
          * 重试仍为 0 则保持 PARKED, 由同线程下一次 HandleCqe 批尾的 DrainOwnThread 驱动。
          * 成功后也不在此注销等待条目: 等待表是连接级提示, 其他槽可能仍 PARKED;
-         * 统一由 DrainParkedReads 在扫描到"无 PARKED 槽"时注销。
+         * 统一由 FcDrainParkedReads 在扫描到"无 PARKED 槽"时注销。
          */
-        ParkReadSlot(slot);
-        granted = RxCreditLimiter::Instance().Acquire(remaining);
+        FcParkReadSlot(slot);
+        granted = UrmaFcRxCreditLimiter::Instance().AcquireCredit(remaining);
         if (granted == 0) {
             slot.posting.store(false, std::memory_order_release);
             return UBS_LATER_SEQ;
@@ -410,7 +410,7 @@ Result UrmaRxOps::TryPostReadChain(const SocketPtr &sock, DataSlot &slot) noexce
     batch_tail.next = cut;
     if (UNLIKELY(ret != URMA_SUCCESS)) {
         UBS_VLOG_ERR("socket(%d) seq(%lu) post read batch failed: %d", sock->Fd(), slot.seq_no, ret);
-        RxCreditLimiter::Instance().Release(granted);
+        UrmaFcRxCreditLimiter::Instance().ReleaseCredit(granted);
         slot.rx_state.store(URMA_RX_STS_IDLE, std::memory_order_release);
         ReleaseBlockInSlot(slot);
         delete slot.wr_ctx;
@@ -437,13 +437,13 @@ Result UrmaRxOps::TryPostReadChain(const SocketPtr &sock, DataSlot &slot) noexce
     return UBS_LATER_SEQ;
 }
 
-void UrmaRxOps::DrainParkedReads(const SocketPtr &sock) noexcept
+void UrmaRxOps::FcDrainParkedReads(const SocketPtr &sock) noexcept
 {
     /* 关闭态直接返回: 不会有 PARKED 槽, 也就不需要清理等待标记, 避免每次 readv 加锁。 */
-    if (!RxCreditLimiter::Instance().Enabled()) {
+    if (!UrmaFcRxCreditLimiter::Instance().Enabled()) {
         return;
     }
-    RxCreditLimiter::Instance().ClearWakePending(fd_, identity_);
+    UrmaFcRxCreditLimiter::Instance().ClearWakePending(fd_, sockGeneration_);
 
     for (;;) {
         DataSlot *slot = nullptr;
@@ -458,11 +458,11 @@ void UrmaRxOps::DrainParkedReads(const SocketPtr &sock) noexcept
         }
         if (slot == nullptr) {
             /* 没有 PARKED 槽: 注销等待条目, 避免无意义唤醒。 */
-            RxCreditLimiter::Instance().Unpark(fd_, identity_);
+            UrmaFcRxCreditLimiter::Instance().UnparkSocket(fd_, sockGeneration_);
             return;
         }
 
-        auto res = TryPostReadChain(sock, *slot);
+        auto res = FcTryPostReadChain(sock, *slot);
         if (UNLIKELY(res == UBS_ERROR)) {
             UBS_VLOG_ERR("socket(%d) drain parked seq(%lu) failed", sock->Fd(), slot->seq_no);
             RemoveSlot(slot);
@@ -475,9 +475,9 @@ void UrmaRxOps::DrainParkedReads(const SocketPtr &sock) noexcept
     }
 }
 
-void UrmaRxOps::UnparkIfNoParked() noexcept
+void UrmaRxOps::FcUnparkIfNoParked() noexcept
 {
-    if (!RxCreditLimiter::Instance().Enabled()) {
+    if (!UrmaFcRxCreditLimiter::Instance().Enabled()) {
         return;
     }
     {
@@ -488,10 +488,10 @@ void UrmaRxOps::UnparkIfNoParked() noexcept
             }
         }
     }
-    RxCreditLimiter::Instance().Unpark(fd_, identity_);
+    UrmaFcRxCreditLimiter::Instance().UnparkSocket(fd_, sockGeneration_);
 }
 
-void UrmaRxOps::AbortRead(uint64_t seq_no) noexcept
+void UrmaRxOps::FcAbortRead(uint64_t seq_no) noexcept
 {
     DataSlot *slot = nullptr;
     {
@@ -613,12 +613,12 @@ Result UrmaRxOps::ProcessDataReadFinished(const SocketPtr &sock, uint64_t seq_no
     }
 
     /* 归还本批信用 (锁外): 可能唤醒其他连接的 parked 链。 */
-    RxCreditLimiter::Instance().Release(held);
+    UrmaFcRxCreditLimiter::Instance().ReleaseCredit(held);
 
     if (suffix_pending) {
         /* 中间批完成: 在同一执行线程续提下一批, 槽保持 READING (数据未齐, 不回 POST_WRITE)。
          * READING 槽不会被 reader retire, 且调用方持 SocketPtr 阻止拆链, 可安全借用。 */
-        auto res = TryPostReadChain(sock, *slot);
+        auto res = FcTryPostReadChain(sock, *slot);
         if (UNLIKELY(res == UBS_ERROR)) {
             UBS_VLOG_ERR("socket(%d) continue read chain for seq(%lu) failed", sock->Fd(), seq_no);
             RemoveSlot(slot);
@@ -960,7 +960,7 @@ Result UrmaRxOps::IssueReadRequest(const SocketPtr &sock, uint64_t seq_no, uint6
         return UBS_ERROR;
     }
 
-    auto res = TryPostReadChain(sock, slot);
+    auto res = FcTryPostReadChain(sock, slot);
     UBS_VLOG_TRACE("urma_socket_message: socket(%d) one-side-re write_imm(%u:%u) req_id(%lu) seq(%lu) res(%d)",
                    sock->Fd(), static_cast<unsigned>(imm_data.ubsocket.opcode),
                    static_cast<unsigned>(imm_data.ubsocket.buffer_offset), req->head.request_id, req->head.sequence_no,
@@ -1178,7 +1178,7 @@ Result UrmaRxOps::PostComposeReads(const SocketPtr &sock, uint64_t seq_no, UrmaS
         return UBS_ERROR;
     }
 
-    return TryPostReadChain(sock, slot);
+    return FcTryPostReadChain(sock, slot);
 }
 
 void UrmaRxOps::BuildComposeReadWrs(const SocketPtr &sock, const std::vector<ComposePtrSliceInfo> &ptr_slices,

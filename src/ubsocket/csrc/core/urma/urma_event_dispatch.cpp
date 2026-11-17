@@ -140,7 +140,7 @@ public:
             }
         }
         /* 事件排空后推进本连接因信用耗尽而停驻的 READ 链 (EPOLL 模式由读线程执行)。 */
-        ops.DrainParkedReads(sock);
+        ops.FcDrainParkedReads(sock);
     }
 
 private:

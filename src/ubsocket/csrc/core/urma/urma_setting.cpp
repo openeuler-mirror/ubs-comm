@@ -15,6 +15,21 @@
 namespace ock {
 namespace ubs {
 namespace urma {
+
+namespace {
+const char *FlowControlModeToStr(FlowControlMode mode)
+{
+    switch (mode) {
+        case FlowControlMode::RX_FC:
+            return "rx_fc";
+        case FlowControlMode::TX_RX_FC:
+            return "tx_rx_fc";
+        case FlowControlMode::NONE:
+        default:
+            return "none";
+    }
+}
+} // namespace
 #define ENV_URMA_DEV_NAME "UBS_DEV_NAME"
 #define ENV_URMA_EID_IDX "UBS_DEV_EID_INDEX"
 #define ENV_URMA_EPOLL_HANDLE_MODE "UBS_EPOLL_MODE"
@@ -35,7 +50,7 @@ namespace urma {
 #define ENV_URMA_JETTY_POOL_MODE "UBS_JETTY_POOL_MODE"
 #define ENV_URMA_JETTY_POOL_SHARED_TX_COUNT "UBS_JETTY_POOL_SHARED_TX_COUNT"
 #define ENV_URMA_JETTY_POOL_SHARED_RX_COUNT "UBS_JETTY_POOL_SHARED_RX_COUNT"
-#define ENV_UBS_RX_READ_CREDIT_FC_ENABLE "UBS_RX_READ_CREDIT_FC_ENABLE"
+#define ENV_UBS_FLOW_CONTROL "UBS_FLOW_CONTROL"
 #define ENV_UBS_RX_CREDIT_READ_WRS "UBS_RX_CREDIT_READ_WRS"
 
 std::string UrmaSetting::UBS_DEV_NAME = "";
@@ -83,8 +98,8 @@ uint32_t UrmaSetting::UBS_TX_MERGE_MAX_IOVCNT =
     8; /* merge 模式: writev iov 个数下限, 小于则跳过 merge 回退 threshold 原始流程 */
 uint32_t UrmaSetting::UBS_RX_MAX_IN_FLIGHT =
     256; /* rx reorder window bound; must exceed max ctrl msgs per send_buf (cap/alloc_unit) or the overflow path drops events */
-/* 最小 RX 流控默认开启: 进程内所有连接的 RDMA READ WR 受同一信用池约束 (busy_poll/多 poller 下自动关闭)。 */
-bool UrmaSetting::UBS_RX_READ_CREDIT_FC_ENABLE = true;
+/* 流控默认 rx_fc: 进程内所有连接的 RDMA READ WR 受同一信用池约束 (busy_poll 下自动关闭)。 */
+FlowControlMode UrmaSetting::UBS_FLOW_CONTROL = FlowControlMode::RX_FC;
 uint32_t UrmaSetting::UBS_RX_CREDIT_READ_WRS = 128;
 EpollHandleMode UrmaSetting::UBS_EPOLL_MODE = POLLER;
 UrmaJettyType UrmaSetting::UBS_JETTY_POOL_MODE = JETTY_TYPE_DEDICATED; /* env "dedicated" | "shared", RC forces dedicated */
@@ -128,7 +143,7 @@ void UrmaSetting::Init() noexcept
         {"UBS_JETTY_POOL_MODE", UBS_JETTY_POOL_MODE == JETTY_TYPE_DEDICATED ? "dedicated" : "shared"},
         {"UBS_JETTY_POOL_SHARED_TX_COUNT", std::to_string(UBS_JETTY_POOL_SHARED_TX_COUNT)},
         {"UBS_JETTY_POOL_SHARED_RX_COUNT", std::to_string(UBS_JETTY_POOL_SHARED_RX_COUNT)},
-        {"UBS_RX_READ_CREDIT_FC_ENABLE", UBS_RX_READ_CREDIT_FC_ENABLE ? "true" : "false"},
+        {"UBS_FLOW_CONTROL", FlowControlModeToStr(UBS_FLOW_CONTROL)},
         {"UBS_RX_CREDIT_READ_WRS", std::to_string(UBS_RX_CREDIT_READ_WRS)},
     };
     for (const auto &item : config_items) {
@@ -169,7 +184,7 @@ void UrmaSetting::AddRules()
                                     {ENV_URMA_EPOLL_HANDLE_MODE, false, "poller|epoll"},
                                     {ENV_UBS_TX_PLAN_MODE, false, "threshold|merge|compose|auto"},
                                     {ENV_URMA_JETTY_POOL_MODE, false, "dedicated|shared"},
-                                    {ENV_UBS_RX_READ_CREDIT_FC_ENABLE, false, "true|false"}};
+                                    {ENV_UBS_FLOW_CONTROL, false, "none|rx_fc|tx_rx_fc"}};
 
     /* str not empty rules: name, required */
     StrNotEmptyRule rules_str_not_empty[] = {{ENV_URMA_DEV_NAME, true}};
@@ -260,8 +275,11 @@ Result UrmaSetting::LoadEnv()
     if (GS::GetEnvAndValidate(ENV_URMA_RX_MAX_IN_FLIGHT, int64_env_value)) {
         UBS_RX_MAX_IN_FLIGHT = static_cast<uint32_t>(int64_env_value);
     }
-    if (GS::GetEnvAndValidate(ENV_UBS_RX_READ_CREDIT_FC_ENABLE, str_env_value)) {
-        UBS_RX_READ_CREDIT_FC_ENABLE = Func::BoolFromStr(str_env_value);
+    if (GS::GetEnvAndValidate(ENV_UBS_FLOW_CONTROL, str_env_value)) {
+        /* StrEnumRule has validated the value is "none" | "rx_fc" | "tx_rx_fc" */
+        UBS_FLOW_CONTROL = (str_env_value == "rx_fc")   ? FlowControlMode::RX_FC
+                           : (str_env_value == "tx_rx_fc") ? FlowControlMode::TX_RX_FC
+                                                           : FlowControlMode::NONE;
     }
     if (GS::GetEnvAndValidate(ENV_UBS_RX_CREDIT_READ_WRS, int64_env_value)) {
         UBS_RX_CREDIT_READ_WRS = static_cast<uint32_t>(int64_env_value);

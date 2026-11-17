@@ -845,7 +845,7 @@ TEST_F(UrmaWrapperTest, RxResponseCtrlMessageBuildsWriteImmediateRequest)
     response->head.request_id = 7;
     response->head.sequence_no = 9;
 
-    UrmaRxOps rx(91);
+    UrmaRxOps rx(91, 0);
     EXPECT_EQ(UBS_OK, rx.ResponseCtrlMessage(socket, POST_WRITE, 1, 0));
     EXPECT_EQ(1u, g_postCount);
     g_failPost = true;

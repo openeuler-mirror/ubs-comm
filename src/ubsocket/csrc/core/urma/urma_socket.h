@@ -126,6 +126,13 @@ public:
         return static_cast<uint16_t>(cqe_generation_ & 0x3FF);
     }
 
+    /* fd 世代号全量值 (uint32, 不做 10 位掩码): 流控等待表用键, 区分 fd 复用前后的
+     * 连接。同一 socket 生命周期内恒定, 可在任意线程读取。 */
+    uint32_t SockGeneration() const noexcept
+    {
+        return cqe_generation_;
+    }
+
     bool IsBindRemote() override;
 
     uint32_t GetPeerVersion() const

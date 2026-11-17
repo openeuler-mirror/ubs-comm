@@ -8,31 +8,33 @@
  * IMPLIED, INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT, MERCHANTABILITY OR FIT FOR A PARTICULAR PURPOSE.
  * See the Mulan PSL v2 for more details.
  */
-#ifndef UBS_COMM_URMA_FC_EVENT_ADAPTER_H
-#define UBS_COMM_URMA_FC_EVENT_ADAPTER_H
+#ifndef UBS_COMM_URMA_FC_FLOW_CONTROL_ADAPTER_H
+#define UBS_COMM_URMA_FC_FLOW_CONTROL_ADAPTER_H
 
-#include <atomic>
 #include <cstdint>
 #include <thread>
 #include <vector>
+
+#include "core/urma/urma_poller_agg.h"
 
 namespace ock {
 namespace ubs {
 namespace urma {
 
-class UrmaAggPollerSet;
-
 /*
  * 流控事件适配器: fc/ 内唯一允许感知宿主 socket/事件层的组件。
  * 三类回调的落地:
- *  - drain: 按 (fd, identity) 定位 UrmaSocket 与 UrmaRxOps, 排空其 parked READ 链;
+ *  - drain: 按 (fd, sockGeneration) 定位 UrmaSocket 与 UrmaRxOps, 排空其 parked READ 链;
  *  - notify: 通知读侧 (EPOLL 模式);
  *  - wakeOwners: 定向唤醒属主 poller (POLLER 多 poller 模式, 经
  *    UrmaAggPollerSet::WakeOwners, 依托 poller 的环回唤醒通道)。
  * 另提供 poller 空闲节拍配置与回调: GetPollerWaitTimeoutMs 在启动时直接取值,
  * PollerWaitTimeoutTick 经启动选项注册——poller 自身不感知流控。Init 在
- * UrmaBackend::Init 中、poller set 就绪后调用一次; UnInit 在 UnInitInner 早期调用
- * (先于停 poller, 摘除全部钩子, 避免拆链期的信用归还再回调到 socket 层)。
+ * UrmaBackend::Init 的 step2.5 调用 (模式裁决 + limiter 开关/上限/钩子一次性设定,
+ * 必须早于 InitPollerSet——节拍快照与普通成员写都依赖此次序); AttachPollerSet 在
+ * InitPollerSet 之后调用 (强引用接管 poller set, 永不清零); UnInit 在 UnInitInner
+ * 早期调用 (先于停 poller)——只关 limiter 的 active_ 门闸, 钩子与 poller set 引用
+ * 保持安装/持有态不清零, 拆链期的信用归还经门闸早退, 不再回调到 socket 层。
  */
 
 /*
@@ -41,12 +43,14 @@ class UrmaAggPollerSet;
  * 其余场景 (EPOLL 模式有 notify 钩子 / 流控关闭无等待者) 无限期阻塞, 空闲零唤醒。
  */
 int32_t FcEventPollWaitMs(bool fcEnabled) noexcept;
-class FcEventAdapter {
+class UrmaFcEventAdapter {
 public:
-    static void Init(UrmaAggPollerSet *pollerSet) noexcept;
+    static void Init() noexcept;
+    /* 强引用接管 poller set (InitPollerSet 之后调用, 与宿主共享所有权, 永不清零)。 */
+    static void AttachPollerSet(const UrmaAggPollerSetPtr &pollerSet) noexcept;
     static void UnInit() noexcept;
 
-    static bool DrainHook(int fd, uint64_t identity) noexcept;
+    static bool DrainHook(int fd, uint64_t sockGeneration) noexcept;
     static int NotifyHook(int fd) noexcept;
     static bool WakeOwnersHook(const std::vector<std::thread::id> &owners) noexcept;
 
@@ -55,11 +59,14 @@ public:
     static void PollerWaitTimeoutTick() noexcept;
 
 private:
-    static std::atomic<UrmaAggPollerSet *> pollerSet_;
+    /* poller set 的强引用持有者 (全时段): Init 时设置, 此后永不清零——与宿主共享
+     * 所有权, teardown 由 limiter 的 active_ 门闸兜底 (WakeOwnersHook 首行查门闸),
+     * 不再依赖宿主成员的析构顺序。 */
+    static UrmaAggPollerSetPtr pollerSetKeeper_;
 };
 
 } // namespace urma
 } // namespace ubs
 } // namespace ock
 
-#endif // UBS_COMM_URMA_FC_EVENT_ADAPTER_H
+#endif // UBS_COMM_URMA_FC_FLOW_CONTROL_ADAPTER_H
