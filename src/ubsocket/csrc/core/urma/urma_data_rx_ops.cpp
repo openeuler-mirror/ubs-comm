@@ -133,7 +133,9 @@ bool CopyIntoBlockChain(Block *head, size_t offset, const void *src, size_t len)
 } // namespace
 
 UrmaRxOps::UrmaRxOps(int fd, uint64_t sockGeneration)
-    : fd_(fd), sockGeneration_(sockGeneration), rx_dispatcher_(CreateUrmaRxDispatcher())
+    : fd_(fd),
+      sockGeneration_(sockGeneration),
+      rx_dispatcher_(CreateUrmaRxDispatcher())
 {
     (void)pthread_spin_init(&slot_lock_, PTHREAD_PROCESS_PRIVATE);
 }
@@ -316,9 +318,15 @@ void UrmaRxOps::RemoveSlot(DataSlot *slot) noexcept
 
 void UrmaRxOps::ReleaseAllSlots() noexcept
 {
-    /* A connection parked at teardown has been waiting too: unregister the wait entry first -
-     * the returned credits may unlock other connections. */
-    UrmaFcRxCreditLimiter::Instance().UnparkSocket(fd_, sockGeneration_);
+    /*
+     * A connection parked at teardown has been waiting too: unregister the wait entry first -
+     * the returned credits may unlock other connections. Skipped when flow control is off:
+     * there is never a wait entry, and UnparkSocket would take the process-level limiter mutex
+     * on every teardown for nothing.
+     */
+    if (UrmaFcRxCreditLimiter::Instance().Enabled()) {
+        UrmaFcRxCreditLimiter::Instance().UnparkSocket(fd_, sockGeneration_);
+    }
 
     DataSlot *slot = nullptr;
     std::vector<DataSlot *> zombies;
@@ -343,10 +351,10 @@ void UrmaRxOps::ReleaseAllSlots() noexcept
     }
 }
 
-void UrmaRxOps::FcParkReadSlot(DataSlot &slot) noexcept
+void UrmaRxOps::FcParkReadSlot(DataSlot &slot, uint32_t need) noexcept
 {
     slot.rx_state.store(URMA_RX_STS_PARKED, std::memory_order_release);
-    UrmaFcRxCreditLimiter::Instance().ParkSocket(fd_, sockGeneration_);
+    UrmaFcRxCreditLimiter::Instance().ParkSocket(fd_, sockGeneration_, need);
 }
 
 Result UrmaRxOps::FcTryPostReadChain(const SocketPtr &sock, DataSlot &slot) noexcept
@@ -390,7 +398,7 @@ Result UrmaRxOps::FcTryPostReadChain(const SocketPtr &sock, DataSlot &slot) noex
          * table is a connection-level hint and other slots may still be PARKED; it is
          * unregistered uniformly by FcDrainParkedReads once its scan finds no PARKED slot.
          */
-        FcParkReadSlot(slot);
+        FcParkReadSlot(slot, remaining);
         granted = UrmaFcRxCreditLimiter::Instance().AcquireCredit(remaining);
         if (granted == 0) {
             slot.posting.store(false, std::memory_order_release);

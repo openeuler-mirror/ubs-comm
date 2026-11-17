@@ -162,7 +162,7 @@ private:
         Block *data_block{nullptr};                             /* chain of received data blocks (PRE_WRITE path) */
         uint64_t start_read_time{0};                            /* timestamp when RDMA READ was issued (for timeout) */
         BuildReadWrCtx *wr_ctx{nullptr};                        /* READ chain not fully posted yet */
-        uint16_t held{0};     /* credits booked for the batch currently on the SQ (returned by that batch's CQE) */
+        uint16_t held{0};      /* credits booked for the batch currently on the SQ (returned by that batch's CQE) */
         uint16_t next_post{0}; /* index of the first WR not yet posted */
         std::atomic<bool> posting{false}; /* batch-resume mutual exclusion: one poster per slot at a time */
     };
@@ -327,8 +327,8 @@ private:
      */
     Result FcTryPostReadChain(const SocketPtr &sock, DataSlot &slot) noexcept;
 
-    /* Marks the slot PARKED and registers the connection in the process-level wait table. */
-    void FcParkReadSlot(DataSlot &slot) noexcept;
+    /* Marks the slot PARKED and registers its remaining WR demand in the process-level wait table. */
+    void FcParkReadSlot(DataSlot &slot, uint32_t need) noexcept;
 
     /* Returns the uncompleted batch's credits and frees the unposted WR chain (the single
      * entry point shared by slot recycle and teardown paths). */

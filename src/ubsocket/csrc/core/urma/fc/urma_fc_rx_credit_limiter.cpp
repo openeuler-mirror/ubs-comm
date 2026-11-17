@@ -68,16 +68,21 @@ void UrmaFcRxCreditLimiter::ReleaseCredit(uint32_t creditCount) noexcept
         }
     }
     if (waiting_.load(std::memory_order_acquire) != 0) {
-        NotifyOtherThread();
+        const uint32_t usedAfter = used_.load(std::memory_order_acquire);
+        const uint32_t available = (usedAfter < limit_) ? (limit_ - usedAfter) : 0;
+        if (available != 0) {
+            NotifyOtherThread(available);
+        }
     }
 }
 
-void UrmaFcRxCreditLimiter::ParkSocket(int fd, uint64_t sockGeneration) noexcept
+void UrmaFcRxCreditLimiter::ParkSocket(int fd, uint64_t sockGeneration, uint32_t need) noexcept
 {
     std::lock_guard<std::mutex> lock(mutex_);
     auto &waiter = waiters_[fd];
     waiter.sockGeneration = sockGeneration;
     waiter.owner = std::this_thread::get_id();
+    waiter.need = need;
     waiter.wake_pending = false;
     waiting_.store(static_cast<uint32_t>(waiters_.size()), std::memory_order_release);
 }
@@ -101,8 +106,7 @@ void UrmaFcRxCreditLimiter::ClearWakePending(int fd, uint64_t sockGeneration) no
     }
 }
 
-void UrmaFcRxCreditLimiter::Init(bool enabled, uint32_t limit, DrainFn drain, NotifyFn notify,
-                                 WakeOwnersFn wakeOwners)
+void UrmaFcRxCreditLimiter::Init(bool enabled, uint32_t limit, DrainFn drain, NotifyFn notify, WakeOwnersFn wakeOwners)
 {
     limit_ = limit;
     used_.store(0, std::memory_order_relaxed);
@@ -146,36 +150,69 @@ void UrmaFcRxCreditLimiter::DrainOwnThread() noexcept
     }
 }
 
-void UrmaFcRxCreditLimiter::NotifyOtherThread() noexcept
+void UrmaFcRxCreditLimiter::NotifyOtherThread(uint32_t available) noexcept
 {
     if (!active_.load(std::memory_order_acquire)) {
         return;
     }
-    if (wake_owners_) {
-        /* Directed wake-up (multi-poller): connections sharing one owner are woken once
-         * (owner aggregation); waiter-level wake_pending de-dup keeps it to at most one
-         * wake per waiter per release burst; a wholesale failure rolls all marks back (the
-         * batch hook cannot tell individual failures) and the next release retries. The
-         * callbacks run outside the lock. Skip waiters owned by the releasing thread
-         * itself: their owner thread settles them via DrainOwnThread at its own batch
-         * tail - a self loopback wake would be pure overhead. */
-        const auto self = std::this_thread::get_id();
-        std::vector<std::thread::id> owners;
-        std::vector<std::pair<int, uint64_t>> marked;
-        {
-            std::lock_guard<std::mutex> lock(mutex_);
-            for (auto &entry : waiters_) {
-                if (entry.second.wake_pending) {
-                    continue;
-                }
-                entry.second.wake_pending = true;
+    if (available == 0 || (!wake_owners_ && !notify_)) {
+        return;
+    }
+
+    /* A wake-up is a hint, not a credit reservation: another thread may take the credits before
+     * the woken owner runs, and that owner then needs one extra scheduling round to re-park.
+     * Wake about 1.5x the affordable demand (plus one spare candidate) so a stolen credit does
+     * not stall the chain until the next release. Deduct min(need, budget) so a waiter with a
+     * larger demand still makes partial progress instead of waiting for its full chain. */
+    uint32_t budget = available + (available >> 1) + 1;
+    const auto self = std::this_thread::get_id();
+    std::vector<std::thread::id> owners;
+    std::vector<std::pair<int, uint64_t>> marked;
+    std::vector<int> to_wake;
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        const std::size_t count = waiters_.size();
+        if (count == 0) {
+            return;
+        }
+        auto it = (next_waiter_fd_ >= 0) ? waiters_.find(next_waiter_fd_) : waiters_.end();
+        if (it == waiters_.end()) {
+            it = waiters_.begin();
+        }
+        for (std::size_t scanned = 0; scanned < count; ++scanned) {
+            /* Store only the resume fd, never an iterator: insertions may rehash the map. */
+            if (it == waiters_.end()) {
+                it = waiters_.begin();
+            }
+            auto &entry = *it++;
+            if (entry.second.wake_pending) {
+                continue;
+            }
+            entry.second.wake_pending = true;
+            budget -= std::min(entry.second.need, budget);
+            if (wake_owners_) {
                 marked.emplace_back(entry.first, entry.second.sockGeneration);
                 if (entry.second.owner != self &&
                     std::find(owners.begin(), owners.end(), entry.second.owner) == owners.end()) {
                     owners.push_back(entry.second.owner);
                 }
+            } else {
+                to_wake.push_back(entry.first);
+            }
+            if (budget == 0) {
+                if (it == waiters_.end()) {
+                    it = waiters_.begin();
+                }
+                next_waiter_fd_ = it->first;
+                break;
             }
         }
+    }
+
+    if (wake_owners_) {
+        /* Connections sharing one owner are woken once. Skip this thread's owner because its
+         * batch-tail DrainOwnThread settles those waiters. Roll back all marks when the batch
+         * hook fails; callbacks always run outside the lock. */
         if (owners.empty()) {
             return;
         }
@@ -185,19 +222,6 @@ void UrmaFcRxCreditLimiter::NotifyOtherThread() noexcept
             }
         }
         return;
-    }
-    if (!notify_) {
-        return;
-    }
-    std::vector<int> to_wake;
-    {
-        std::lock_guard<std::mutex> lock(mutex_);
-        for (auto &entry : waiters_) {
-            if (!entry.second.wake_pending) {
-                entry.second.wake_pending = true;
-                to_wake.push_back(entry.first);
-            }
-        }
     }
     for (int fd : to_wake) {
         if (notify_(fd) != 0) {

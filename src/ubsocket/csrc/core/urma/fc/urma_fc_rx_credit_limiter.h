@@ -77,12 +77,13 @@ public:
     /* Return creditCount credits; wakes waiters when any exist. */
     void ReleaseCredit(uint32_t creditCount) noexcept;
 
-    /* Register/unregister a connection (idempotent; the same fd overwrites sockGeneration
-     * and re-anchors owner to the current thread).
+    /* Register/unregister a connection (idempotent; the same fd overwrites sockGeneration,
+     * re-anchors owner to the current thread and updates the credit demand). need is the
+     * remaining WR count of the current READ chain (>0); it limits wake-ups, not reservations.
      * Contract: ParkSocket must run on the thread that can drain the connection (the owner
      * poller thread in POLLER mode) - directed wake-up relies on owner matching a poller;
      * parking from any other thread leaves the idle-tick fallback as the only driver. */
-    void ParkSocket(int fd, uint64_t sockGeneration) noexcept;
+    void ParkSocket(int fd, uint64_t sockGeneration, uint32_t need) noexcept;
     void UnparkSocket(int fd, uint64_t sockGeneration) noexcept;
 
     /* Clear the wake de-dup mark (called when the execution thread starts draining, so that
@@ -108,15 +109,19 @@ public:
      * poller/read threads). */
     void DrainOwnThread() noexcept;
 
-    /* After credits are released, wake waiters: with wakeOwners registered, aggregate and
-     * wake owner threads directly (multi-poller POLLER); otherwise notify read sides one fd
-     * at a time (EPOLL); no-op when neither hook exists. */
-    void NotifyOtherThread() noexcept;
+    /* Select waiters round-robin within a budget derived from the available credits. The budget
+     * is deliberately over-committed (about 1.5x + 1) because a wake-up is a hint, not a
+     * reservation: a stolen credit must not leave the woken owner empty-handed until the next
+     * release. With wakeOwners registered, aggregate and wake owner threads directly
+     * (multi-poller POLLER); otherwise notify read sides one fd at a time (EPOLL); no-op when
+     * neither hook exists. */
+    void NotifyOtherThread(uint32_t available) noexcept;
 
 private:
     struct Waiter {
         uint64_t sockGeneration{0};
         std::thread::id owner{};
+        uint32_t need{0};
         bool wake_pending{false};
     };
 
@@ -148,6 +153,7 @@ private:
      * bouncing. */
     alignas(64) std::mutex mutex_;
     std::unordered_map<int, Waiter> waiters_;
+    int next_waiter_fd_{-1}; /* Resume round-robin selection after the previously selected fd. */
 };
 
 } // namespace urma

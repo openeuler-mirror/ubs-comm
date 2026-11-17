@@ -115,10 +115,10 @@ TEST_F(TestUrmaFcRxCreditLimiter, ReleaseCreditBelowZeroIsClamped)
 TEST_F(TestUrmaFcRxCreditLimiter, ParkIsIdempotentAndUnparkSocketMatchesGeneration)
 {
     auto &limiter = UrmaFcRxCreditLimiter::Instance();
-    limiter.ParkSocket(FD_A, GEN_A);
+    limiter.ParkSocket(FD_A, GEN_A, 1);
     EXPECT_TRUE(limiter.HasWaiters());
-    limiter.ParkSocket(FD_A, GEN_A); /* same fd overwrites, no duplicate entry */
-    limiter.ParkSocket(FD_B, GEN_B);
+    limiter.ParkSocket(FD_A, GEN_A, 1); /* same fd overwrites, no duplicate entry */
+    limiter.ParkSocket(FD_B, GEN_B, 1);
     EXPECT_TRUE(limiter.HasWaiters());
 
     limiter.UnparkSocket(FD_A, GEN_A + 1); /* sockGeneration mismatch: not removed */
@@ -132,29 +132,74 @@ TEST_F(TestUrmaFcRxCreditLimiter, ParkIsIdempotentAndUnparkSocketMatchesGenerati
 TEST_F(TestUrmaFcRxCreditLimiter, NotifyOtherThreadNotifiesEachWaiterOnceUntilCleared)
 {
     auto &limiter = UrmaFcRxCreditLimiter::Instance();
-    limiter.Init(true, 1, &DrainHookOk, &NotifyHookOk, nullptr);
-    EXPECT_EQ(limiter.AcquireCredit(1), 1U);
+    limiter.Init(true, 2, &DrainHookOk, &NotifyHookOk, nullptr);
+    EXPECT_EQ(limiter.AcquireCredit(2), 2U);
 
-    limiter.ParkSocket(FD_A, GEN_A);
-    limiter.ParkSocket(FD_B, GEN_B);
-    limiter.ReleaseCredit(1);
+    limiter.ParkSocket(FD_A, GEN_A, 1);
+    limiter.ParkSocket(FD_B, GEN_B, 1);
+    limiter.ReleaseCredit(2);
     EXPECT_EQ(g_notify_calls.load(), 2);
 
     /* wake_pending is set: a further release does not notify again */
-    limiter.ReleaseCredit(1);
+    limiter.ReleaseCredit(2);
     EXPECT_EQ(g_notify_calls.load(), 2);
 
     limiter.ClearWakePending(FD_A, GEN_A);
     limiter.ClearWakePending(FD_B, GEN_B);
-    limiter.ReleaseCredit(1);
+    limiter.ReleaseCredit(2);
     EXPECT_EQ(g_notify_calls.load(), 4);
+}
+
+TEST_F(TestUrmaFcRxCreditLimiter, NotifyOtherThreadOverCommitsBudgetToAbsorbStolenCredits)
+{
+    auto &limiter = UrmaFcRxCreditLimiter::Instance();
+    limiter.Init(true, 4, nullptr, &NotifyHookOk, nullptr);
+    EXPECT_EQ(limiter.AcquireCredit(4), 4U);
+
+    limiter.ParkSocket(FD_A, GEN_A, 3); /* demand exceeds the released amount */
+    limiter.ParkSocket(FD_B, GEN_B, 2);
+    limiter.ReleaseCredit(2);
+    /* Budget is over-committed (2 -> 4), so both waiters are woken: if one loses the race for
+     * the credits the other can still use the release instead of waiting for the next one. */
+    EXPECT_EQ(g_notify_calls.load(), 2);
+}
+
+TEST_F(TestUrmaFcRxCreditLimiter, NotifyOtherThreadWakesRoundRobinWithinBudget)
+{
+    constexpr int FD_C = 1003;
+    constexpr uint64_t GEN_C = 33;
+    auto &limiter = UrmaFcRxCreditLimiter::Instance();
+    limiter.Init(true, 8, nullptr, &NotifyHookOk, nullptr);
+    EXPECT_EQ(limiter.AcquireCredit(8), 8U);
+
+    limiter.ParkSocket(FD_A, GEN_A, 2);
+    limiter.ParkSocket(FD_B, GEN_B, 2);
+    limiter.ParkSocket(FD_C, GEN_C, 2);
+
+    /* One released credit grants a budget of 2, so each release wakes exactly one waiter; the
+     * round-robin cursor must visit a different waiter each time. */
+    int visited[3] = {-1, -1, -1};
+    for (int round = 0; round < 3; ++round) {
+        limiter.ReleaseCredit(1);
+        const int fd = g_notify_last_fd.load();
+        visited[round] = fd;
+        const uint64_t generation = (fd == FD_A) ? GEN_A : ((fd == FD_B) ? GEN_B : GEN_C);
+        limiter.ClearWakePending(fd, generation);
+        EXPECT_EQ(limiter.AcquireCredit(1), 1U);
+    }
+    EXPECT_EQ(g_notify_calls.load(), 3);
+    EXPECT_NE(visited[0], visited[1]);
+    EXPECT_NE(visited[1], visited[2]);
+    EXPECT_NE(visited[0], visited[2]);
+
+    limiter.UnparkSocket(FD_C, GEN_C);
 }
 
 TEST_F(TestUrmaFcRxCreditLimiter, NotifyOtherThreadRetriesAfterNotifyFailure)
 {
     auto &limiter = UrmaFcRxCreditLimiter::Instance();
     limiter.Init(true, 1, nullptr, &NotifyHookOk, nullptr);
-    limiter.ParkSocket(FD_A, GEN_A);
+    limiter.ParkSocket(FD_A, GEN_A, 1);
     g_notify_fail_fd.store(FD_A);
 
     limiter.ReleaseCredit(1);
@@ -171,12 +216,12 @@ TEST_F(TestUrmaFcRxCreditLimiter, DrainOwnThreadOnlyDrainsOwnerThread)
 {
     auto &limiter = UrmaFcRxCreditLimiter::Instance();
     limiter.Init(true, 0, &DrainHookOk, nullptr, nullptr);
-    limiter.ParkSocket(FD_A, GEN_A); /* owner = this thread */
+    limiter.ParkSocket(FD_A, GEN_A, 1); /* owner = this thread */
 
     std::atomic<bool> parked{false};
     std::atomic<bool> quit{false};
     std::thread other([&]() {
-        limiter.ParkSocket(FD_B, GEN_B); /* owner = the worker thread */
+        limiter.ParkSocket(FD_B, GEN_B, 1); /* owner = the worker thread */
         parked.store(true);
         while (!quit.load()) {
             std::this_thread::yield();
@@ -199,7 +244,7 @@ TEST_F(TestUrmaFcRxCreditLimiter, DrainOwnThreadUnparksOnFailure)
 {
     auto &limiter = UrmaFcRxCreditLimiter::Instance();
     limiter.Init(true, 0, &DrainHookOk, nullptr, nullptr);
-    limiter.ParkSocket(FD_A, GEN_A);
+    limiter.ParkSocket(FD_A, GEN_A, 1);
     g_drain_fail_fd.store(FD_A);
 
     limiter.DrainOwnThread();
@@ -212,10 +257,10 @@ TEST_F(TestUrmaFcRxCreditLimiter, DrainOwnThreadIsNoopWhenDeactivated)
     auto &limiter = UrmaFcRxCreditLimiter::Instance();
     limiter.Init(true, 8, &DrainHookOk, nullptr, nullptr);
     limiter.Deactivate(); /* teardown closes the gate: hooks stay installed, readers exit early */
-    limiter.ParkSocket(FD_A, GEN_A);
+    limiter.ParkSocket(FD_A, GEN_A, 1);
     limiter.DrainOwnThread();
     EXPECT_EQ(g_drain_calls.load(), 0); /* gate closed: nothing drained */
-    EXPECT_TRUE(limiter.HasWaiters()); /* no crash, no cleanup */
+    EXPECT_TRUE(limiter.HasWaiters());  /* no crash, no cleanup */
 }
 
 /* ===================== directed wake-up (multi-poller) ===================== */
@@ -237,8 +282,8 @@ TEST_F(TestUrmaFcRxCreditLimiter, NotifyOtherThreadWakeOwnersAggregatesAndDedups
     g_wake_owners_fail.store(false);
     auto &limiter = UrmaFcRxCreditLimiter::Instance();
     limiter.Init(true, 16, nullptr, nullptr, &WakeOwnersHook);
-    limiter.ParkSocket(FD_A, GEN_A);
-    limiter.ParkSocket(FD_B, GEN_B); /* two waiting connections under the same thread (owner = test main thread) */
+    limiter.ParkSocket(FD_A, GEN_A, 1);
+    limiter.ParkSocket(FD_B, GEN_B, 1); /* two waiting connections under the same thread (owner = test main thread) */
 
     /* Releasing thread != owner (e.g. the app thread on a teardown path): exactly one directed
      * wake (owner aggregation). */
@@ -276,8 +321,8 @@ TEST_F(TestUrmaFcRxCreditLimiter, NotifyOtherThreadWakeOwnersFailureRollsBackAll
     g_wake_owners_fail.store(false);
     auto &limiter = UrmaFcRxCreditLimiter::Instance();
     limiter.Init(true, 16, nullptr, nullptr, &WakeOwnersHook);
-    limiter.ParkSocket(FD_A, GEN_A);
-    limiter.ParkSocket(FD_B, GEN_B);
+    limiter.ParkSocket(FD_A, GEN_A, 1);
+    limiter.ParkSocket(FD_B, GEN_B, 1);
     g_wake_owners_fail.store(true);
 
     std::thread releaser([&limiter]() { limiter.ReleaseCredit(4); }); /* failure: all marks rolled back */
