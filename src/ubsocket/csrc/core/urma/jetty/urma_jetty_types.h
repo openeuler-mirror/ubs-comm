@@ -28,13 +28,18 @@ enum UrmaJettyType : uint8_t {
 
 class UrmaAbstractJetty;
 class UrmaDedicatedJetty;
+class UrmaSharedJetty;
 class UrmaAbstractJettyPool;
 class UrmaDedicatedJettyPool;
+class UrmaSharedJettyPool;
 class UrmaJettyPoolHouseKeeper;
 
 using UrmaAbstractJettyPtr = Ref<UrmaAbstractJetty>;
 using UrmaDedicatedJettyPtr = Ref<UrmaDedicatedJetty>;
+using UrmaSharedJettyPtr = Ref<UrmaSharedJetty>;
 using UrmaAbstractJettyPoolPtr = Ref<UrmaAbstractJettyPool>;
+using UrmaDedicatedJettyPoolPtr = Ref<UrmaDedicatedJettyPool>;
+using UrmaSharedJettyPoolPtr = Ref<UrmaSharedJettyPool>;
 using UrmaJettyPoolHouseKeeperPtr = Ref<UrmaJettyPoolHouseKeeper>;
 
 constexpr uint32_t SHARED_TX_COUNT_MAX = 1024;

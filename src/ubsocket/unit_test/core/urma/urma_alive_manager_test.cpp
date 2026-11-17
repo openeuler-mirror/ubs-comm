@@ -105,7 +105,7 @@ static void *MockDirectAllocate(size_t)
 static void MockDirectRelease(void *) {}
 
 /* 构造 receiver 侧 SEND_WITH_IMM CQE: imm 携带 opcode, sender ctx 携带 fd 路由与世代号 */
-static urma_cr_t MakeRecvImmCqe(IOOpcode opcode, int fd, uint16_t gen)
+static urma_cr_t MakeRecvImmCqe(IOOpcode opcode, int fd, uint8_t gen)
 {
     urma_cr_t cr = {};
     cr.status = URMA_CR_SUCCESS;
@@ -117,7 +117,7 @@ static urma_cr_t MakeRecvImmCqe(IOOpcode opcode, int fd, uint16_t gen)
 }
 
 /* 构造 sender 侧 ctrl 发送完成 CQE: seq_no 承载 ctrl 序号 (零 payload SEND_IMM 无 buf 偏移) */
-static urma_cr_t MakeSenderCtrlDoneCqe(OneSideSenderType type, uint64_t seq_no, int fd, uint16_t gen)
+static urma_cr_t MakeSenderCtrlDoneCqe(OneSideSenderType type, uint64_t seq_no, int fd, uint8_t gen)
 {
     urma_cr_t cr = {};
     cr.status = URMA_CR_SUCCESS;

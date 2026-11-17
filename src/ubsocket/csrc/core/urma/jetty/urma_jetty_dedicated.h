@@ -65,8 +65,7 @@ public:
     }
 
     ALWAYS_INLINE Result ImportRemoteJetty(const UrmaContextPtr &ctx, const urma_jetty_id_t &peer_jetty_id,
-                                           uint32_t peer_token, urma_transport_mode_t trans_mode,
-                                           urma_tp_type_t tp_type) noexcept override
+                                           uint32_t peer_token) noexcept override
     {
         urma_jetty_id_t jettyId = peer_jetty_id;
         return jetty_->ImportRemoteJetty(jettyId, peer_token);
