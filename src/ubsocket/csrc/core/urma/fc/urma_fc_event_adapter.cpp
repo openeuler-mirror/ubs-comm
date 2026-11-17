@@ -23,23 +23,28 @@ namespace ubs {
 namespace urma {
 
 namespace {
-/* fd 可能已被关闭并复用: 任何回调都只作用于"仍是当初注册的那条 URMA 连接"。 */
+/* An fd may have been closed and reused: every callback acts only on the connection that is
+ * still the originally registered URMA one. */
 ALWAYS_INLINE bool IsUrmaSocket(const SocketPtr &sock) noexcept
 {
     return sock != nullptr && sock->Type() == SocketType::SOCK_TYPE_URMA;
 }
 } // namespace
 
-/* poller set 强引用持有者: Init 设置后永不清零 (泄漏式, 静态析构阶段不触发释放,
-     * 进程退出顺序不可知也无碍); teardown 由 active_ 门闸兜底, 不再依赖此指针置空。 */
+/* Strong-reference holder of the poller set: set at Init and never cleared afterwards
+ * (leaky - static destruction never releases it, so an exit with unknowable ordering cannot
+ * destroy a poller set still referenced by an in-flight wake); teardown is covered by the
+ * active_ gate, no longer relying on nulling this pointer. */
 UrmaAggPollerSetPtr UrmaFcEventAdapter::pollerSetKeeper_{};
 
 void UrmaFcEventAdapter::Init() noexcept
 {
-    /* 模式裁决: 仅 rx_fc 生效; tx_rx_fc 预留未支持, 按关闭处理并告警; busy_poll 不支持
-     * (poller 不阻塞等待, 跨线程恢复路径不成立), 强制关闭并告警; 多 poller 线程 (多
-     * device/context) 已支持: 信用跨线程归还时定向唤醒属主 poller (见 WakeOwnersHook),
-     * 空闲节拍兜底见 GetPollerWaitTimeoutMs。 */
+    /* Mode arbitration: only rx_fc takes effect; tx_rx_fc is reserved and unsupported,
+     * treated as disabled with a warning; busy_poll is unsupported (the poller never blocks,
+     * so the cross-thread resume path cannot work) - force-disable with a warning;
+     * multi-poller threads (multiple devices/contexts) are supported: credits released on
+     * another thread wake the owner poller directly (see WakeOwnersHook), with the bounded
+     * idle tick as the fallback. */
     bool fc_enabled = UrmaSetting::UBS_FLOW_CONTROL == FlowControlMode::RX_FC;
     if (UrmaSetting::UBS_FLOW_CONTROL == FlowControlMode::TX_RX_FC) {
         UBS_VLOG_WARN("flow control mode tx_rx_fc is not supported yet, run without flow control");
@@ -49,10 +54,11 @@ void UrmaFcEventAdapter::Init() noexcept
         UBS_VLOG_WARN("rx read-credit flow control is disabled under busy polling");
         fc_enabled = false;
     }
-    /* 一次性设定开关/上限并安装钩子开门。EPOLL 模式: 读侧驱动, notify 唤醒连接读线程;
-     * POLLER 模式: poller 驱动, 多 poller 时定向唤醒属主 poller (其 parked 链只由属主
-     * 线程推进)。disabled 时门保持关闭: DrainOwnThread 与 Release->NotifyOtherThread
-     * 直接早退, 热路径零额外开销。 */
+    /* One-shot setup of switch/limit plus hook installation opening the gate. EPOLL mode:
+     * read-side driven, notify wakes the connection read thread; POLLER mode: poller driven,
+     * multi-poller wakes the owner poller directly (its parked chains only ever advance on
+     * the owner thread). When disabled the gate stays closed: DrainOwnThread and
+     * Release->NotifyOtherThread exit early, keeping the hot path zero-overhead. */
     if (UrmaSetting::UBS_EPOLL_MODE == EPOLL) {
         UrmaFcRxCreditLimiter::Instance().Init(fc_enabled, UrmaSetting::UBS_RX_CREDIT_READ_WRS, &DrainHook, &NotifyHook,
                                                nullptr);
@@ -67,15 +73,17 @@ void UrmaFcEventAdapter::Init() noexcept
 
 void UrmaFcEventAdapter::AttachPollerSet(const UrmaAggPollerSetPtr &pollerSet) noexcept
 {
-    /* 时序契约: 在 UrmaBackend::InitPollerSet 之后调用 (set 已就绪)。适配层以强引用
-     * 接管 poller set, 此后永不清零; teardown 由 active_ 门闸兜底。 */
+    /* Timing contract: called after UrmaBackend::InitPollerSet (the set is ready). The
+     * adapter takes the poller set by strong reference and never clears it afterwards;
+     * teardown is covered by the active_ gate. */
     pollerSetKeeper_ = pollerSet;
 }
 
 void UrmaFcEventAdapter::UnInit() noexcept
 {
-    /* teardown 退化为关一个门: 最先关门, 所有读者 (含任意线程的 WakeOwnersHook)
-     * 立即早退; 三个钩子指针与 poller set 强引用保持安装/持有态不清零。 */
+    /* teardown degrades to closing one gate: it runs first, so every reader (including the
+     * WakeOwnersHook on arbitrary threads) exits immediately; the three hook pointers and
+     * the poller set reference stay installed/held and are never cleared. */
     UrmaFcRxCreditLimiter::Instance().Deactivate();
 }
 
@@ -106,7 +114,7 @@ int UrmaFcEventAdapter::NotifyHook(int fd) noexcept
 bool UrmaFcEventAdapter::WakeOwnersHook(const std::vector<std::thread::id> &owners) noexcept
 {
     if (!UrmaFcRxCreditLimiter::Instance().Active()) {
-        return false; /* 门闸已关 (teardown): 不再触达 poller set */
+        return false; /* gate closed (teardown): never touch the poller set */
     }
     return pollerSetKeeper_->WakeOwners(owners);
 }
@@ -114,21 +122,23 @@ bool UrmaFcEventAdapter::WakeOwnersHook(const std::vector<std::thread::id> &owne
 int32_t FcEventPollWaitMs(bool fcEnabled) noexcept
 {
     if (fcEnabled && UrmaSetting::UBS_EPOLL_MODE == POLLER) {
-        return 200; /* POLLER + 流控: 有界兜底 (见头文件注释) */
+        return 200; /* POLLER + flow control: bounded fallback (see the header comment) */
     }
     return -1;
 }
 
 int32_t UrmaFcEventAdapter::GetPollerWaitTimeoutMs() noexcept
 {
-    /* 见 FcEventPollWaitMs: 流控开启的 POLLER 模式有界兜底, 其余无限期。 */
+    /* See FcEventPollWaitMs: POLLER mode with flow control uses a bounded fallback,
+     * everything else blocks indefinitely. */
     return FcEventPollWaitMs(UrmaFcRxCreditLimiter::Instance().Enabled());
 }
 
 void UrmaFcEventAdapter::PollerWaitTimeoutTick() noexcept
 {
-    /* 超时兜底: 推进属主为本线程的等待连接, 无等待者时近零开销早退。
-     * poller 经注册的钩子调用本函数, 自身不感知流控。 */
+    /* Timeout fallback: drain waiting connections owned by this thread, exiting near
+     * zero-cost when nobody waits. The poller invokes this through the registered hook and
+     * stays flow-control-agnostic. */
     UrmaFcRxCreditLimiter::Instance().DrainOwnThread();
 }
 

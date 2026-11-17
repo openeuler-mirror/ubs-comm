@@ -8,8 +8,8 @@
  * IMPLIED, INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT, MERCHANTABILITY OR FIT FOR A PARTICULAR PURPOSE.
  * See the Mulan PSL v2 for more details.
  */
-#ifndef UBS_COMM_URMA_FC_FLOW_CONTROL_LIMITER_H
-#define UBS_COMM_URMA_FC_FLOW_CONTROL_LIMITER_H
+#ifndef UBS_COMM_URMA_FC_RX_CREDIT_LIMITER_H
+#define UBS_COMM_URMA_FC_RX_CREDIT_LIMITER_H
 
 #include <atomic>
 #include <cstdint>
@@ -25,37 +25,44 @@ namespace ubs {
 namespace urma {
 
 /*
- * 进程级在途 READ WR 信用限流器（最小集）。
+ * Process-level limiter for in-flight RDMA READ WRs issued by the receive side (minimal set).
  *
- * 全进程共享一个信用池: 接收侧为大消息发起的 RDMA READ WR 总数不超过 limit。
- * 单条消息的 READ 链超过剩余信用时按批提交: 每批以带 completion 的尾 WR 收尾,
- * 其 CQE 归还该批信用并驱动下一批/唤醒其他等待连接。
+ * The whole process shares one credit pool: the total number of RDMA READ WRs that the
+ * receive side issues for large messages never exceeds limit. When a single message's READ
+ * chain exceeds the remaining credits it is submitted in batches: each batch ends with a
+ * tail WR that requests a completion, and that batch's CQE returns the batch credits and
+ * drives the next batch / wakes other waiting connections.
  *
- * 等待表以 fd 为键, 表项携带 sockGeneration —— 取自 UrmaSocket 的 cqe_generation_
- * 字段的 fd 世代号, 防止 fd 复用后误删/误唤醒新连接的条目。等待表只做机制,
- * 具体"排空某个连接"的动作经注册的回调落地 (flow_control_adapter 负责把回调接到
- * socket/事件层), 因此本组件不依赖任何 core 头文件。
+ * The wait table is keyed by fd; each entry also carries sockGeneration - the fd generation
+ * taken from UrmaSocket's cqe_generation_ field - so a closed connection's entry is never
+ * mistaken for (or used to wake) a new connection that reuses the same fd. The wait table
+ * only provides the mechanism: the concrete "drain a connection" action lands through the
+ * registered callbacks (urma_fc_event_adapter wires them to the socket/event layer), so this
+ * component does not depend on any core header.
  *
- * 回调契约:
- *  - drain(fd, sockGeneration): 校验 sockGeneration 后排空该连接 parked 的 READ 链;
- *    返回 false 表示 fd 已失效/易主, 调用方会注销该等待条目。必须在连接自身的执行
- *    线程上调用。
- *  - notify(fd): 通知读侧有新数据/信用可推进 (EPOLL 模式); 返回非 0 表示通知失败,
- *    后续释放可以重试。POLLER 模式不注册 (由 poller 的周期超时兜底, 见 FcEventPollWaitMs)。
+ * Callback contract:
+ *  - drain(fd, sockGeneration): drain the connection's parked READ chains after validating
+ *    sockGeneration; return false when fd is stale/reused, the caller then removes the wait
+ *    entry. Must be called on the connection's own execution thread.
+ *  - notify(fd): tell the read side that new data/credits are available (EPOLL mode); a
+ *    non-zero return means the notification failed and a later release retries. Not
+ *    registered in POLLER mode (the poller's bounded wait covers it, see FcEventPollWaitMs).
  */
 class UrmaFcRxCreditLimiter {
 public:
-    /* POLLER 模式定向唤醒: owners 已按去重聚合; 返回 false 表示至少一个未送达,
-     * 调用方回滚唤醒标记待下次释放重试。 */
+    /* POLLER-mode directed wake-up: owners is aggregated and de-duplicated; false means at
+     * least one wake failed to land, the caller rolls the wake marks back for a later retry. */
+    using WakeOwnersFn = std::function<bool(const std::vector<std::thread::id> &owners)>;
     using DrainFn = std::function<bool(int fd, uint64_t sockGeneration)>;
     using NotifyFn = std::function<int(int fd)>;
-    using WakeOwnersFn = std::function<bool(const std::vector<std::thread::id> &owners)>;
 
     static UrmaFcRxCreditLimiter &Instance() noexcept;
 
-    /* startup-only 一次性完成: 设定开关/上限 + 安装三个钩子并开门 (active_ 置 enabled,
-     * disabled 时门保持关闭)。必须在所有 poller/连接线程启动前调用 (见 UrmaBackend::Init
-     * step2.5), 此后 enabled_/limit_ 与三个钩子指针只读, 故用普通成员。 */
+    /* startup-only one-shot: set the switch/limit and install the three hooks with the gate
+     * open (active_ set to enabled; when disabled the gate stays closed). Must be called
+     * before any poller/connection thread starts (see UrmaBackend::Init step2.5); afterwards
+     * enabled_/limit_ and the three hook pointers are read-only, hence plain members.
+     * Not noexcept: copying the std::function hooks may allocate. */
     void Init(bool enabled, uint32_t limit, DrainFn drain, NotifyFn notify, WakeOwnersFn wakeOwners);
 
     bool Enabled() const noexcept
@@ -63,21 +70,23 @@ public:
         return enabled_;
     }
 
-    /* 申请 demandCreditCount 个信用, 返回实际授予量 [0, demandCreditCount]; 0 表示信用耗尽。
-     * 关闭时直接授予 demandCreditCount。 */
+    /* Acquire up to demandCreditCount credits, return the granted amount [0, demandCreditCount];
+     * 0 means credits exhausted. Grants everything when disabled. */
     uint32_t AcquireCredit(uint32_t demandCreditCount) noexcept;
 
-    /* 归还 creditCount 个信用; 有等待者时触发唤醒。 */
+    /* Return creditCount credits; wakes waiters when any exist. */
     void ReleaseCredit(uint32_t creditCount) noexcept;
 
-    /* 注册/注销一个连接 (幂等; 同 fd 覆盖为新 sockGeneration 与当前线程为 owner)。
-     * 契约: ParkSocket 必须在"能排空该连接的执行线程"上调用 (POLLER 模式为属主 poller
-     * 线程)——定向唤醒依赖 owner 命中 poller; 在其他线程 Park 将导致唤醒永不
-     * 命中, 只剩空闲节拍兜底。 */
+    /* Register/unregister a connection (idempotent; the same fd overwrites sockGeneration
+     * and re-anchors owner to the current thread).
+     * Contract: ParkSocket must run on the thread that can drain the connection (the owner
+     * poller thread in POLLER mode) - directed wake-up relies on owner matching a poller;
+     * parking from any other thread leaves the idle-tick fallback as the only driver. */
     void ParkSocket(int fd, uint64_t sockGeneration) noexcept;
     void UnparkSocket(int fd, uint64_t sockGeneration) noexcept;
 
-    /* 清除唤醒去重标记 (执行线程开始排空时调用, 使后续释放可以再次唤醒)。 */
+    /* Clear the wake de-dup mark (called when the execution thread starts draining, so that
+     * a later release can wake again). */
     void ClearWakePending(int fd, uint64_t sockGeneration) noexcept;
 
     bool HasWaiters() const noexcept
@@ -85,8 +94,9 @@ public:
         return waiting_.load(std::memory_order_acquire) != 0;
     }
 
-    /* teardown 关门: UnInit 最先调用, 使所有读者 (DrainOwnThread/NotifyOtherThread/
-     * 适配层的 WakeOwnersHook) 立即早退; 钩子指针保持安装态不清零。 */
+    /* teardown closes the gate: UnInit calls this first, so every reader (DrainOwnThread/
+     * NotifyOtherThread/the adapter's WakeOwnersHook) exits early; the hook pointers stay
+     * installed and are never cleared. */
     void Deactivate() noexcept;
 
     bool Active() const noexcept
@@ -94,11 +104,13 @@ public:
         return active_.load(std::memory_order_acquire);
     }
 
-    /* 在当前线程上排空"属主为本线程"的等待连接 (poller/read 线程的批尾调用)。 */
+    /* Drain the waiting connections owned by the current thread (batch-tail call of the
+     * poller/read threads). */
     void DrainOwnThread() noexcept;
 
-    /* 有信用释放时唤醒等待者: 注册了 wakeOwners 则按属主定向聚合唤醒
-     * (POLLER 多 poller), 否则按 fd 逐个通知读侧 (EPOLL); 两者皆空为 no-op。 */
+    /* After credits are released, wake waiters: with wakeOwners registered, aggregate and
+     * wake owner threads directly (multi-poller POLLER); otherwise notify read sides one fd
+     * at a time (EPOLL); no-op when neither hook exists. */
     void NotifyOtherThread() noexcept;
 
 private:
@@ -110,25 +122,30 @@ private:
 
     UrmaFcRxCreditLimiter() = default;
 
-    /* enabled_/limit_ 只由 Init 在启动期写入 (早于任何 poller/连接线程), 此后只读,
-     * 故用普通成员。与下面的 mutex_/waiters_ 分行避免伪共享 (分隔由 mutex_ 上的 alignas
-     * 实现); used_ 是唯一的跨线程记账点, waiting_ 供无锁路径判断是否需要唤醒, 两者必须
-     * atomic。 */
+    /* enabled_/limit_ are written once by Init() during startup, before any poller or
+     * connection thread exists, and stay read-only afterwards - hence plain members. They sit
+     * on a different cache line from mutex_/waiters_ below (the alignas on mutex_ does the
+     * separation) to avoid false sharing; used_ is the only cross-thread accounting point and
+     * waiting_ lets lock-free paths skip wake-ups when nobody waits, so both stay atomic. */
     bool enabled_{false};
     std::atomic<uint32_t> used_{0};
     uint32_t limit_{0};
     std::atomic<uint32_t> waiting_{0};
-    /* 三个钩子在 Init 一次性安装 (早于任何 poller/连接线程), 此后只读——普通成员
-     * 即可; 摘除不再置空指针, 由下方 active_ 门闸承担 (避免 teardown 写与活读者的竞争)。 */
+    /* The three hooks are installed in one go by Init() (before any poller/connection thread
+     * exists) and stay read-only afterwards - plain members suffice; uninstall no longer
+     * nulls them, the active_ gate below carries that (avoids a teardown write racing live
+     * readers). */
     DrainFn drain_{};
     NotifyFn notify_{};
     WakeOwnersFn wake_owners_{};
-    /* 运行期唯一门闸: Init 装钩子时开门, UnInit 最先关门 (Deactivate)。
-     * 读者 (DrainOwnThread/NotifyOtherThread/适配层的 WakeOwnersHook) 首行检查,
-     * 关闭即早退——替代旧方案的钩子指针置空。 */
+    /* The only runtime gate: opened when Init() installs the hooks, closed first thing by
+     * UnInit (Deactivate). Readers (DrainOwnThread/NotifyOtherThread/the adapter's
+     * WakeOwnersHook) check it first and exit early when closed - replacing the old
+     * hook-pointer-nulling scheme. */
     std::atomic<bool> active_{false};
-    /* ParkSocket/UnparkSocket/NotifyOtherThread/DrainOwnThread 的串行化点: 与上面热计数分行,
-     * 减少 CAS 打脏。 */
+    /* Serialization point for ParkSocket/UnparkSocket/NotifyOtherThread/DrainOwnThread:
+     * placed on its own cache line away from the hot counters above to reduce CAS cache-line
+     * bouncing. */
     alignas(64) std::mutex mutex_;
     std::unordered_map<int, Waiter> waiters_;
 };
@@ -137,4 +154,4 @@ private:
 } // namespace ubs
 } // namespace ock
 
-#endif // UBS_COMM_URMA_FC_FLOW_CONTROL_LIMITER_H
+#endif // UBS_COMM_URMA_FC_RX_CREDIT_LIMITER_H

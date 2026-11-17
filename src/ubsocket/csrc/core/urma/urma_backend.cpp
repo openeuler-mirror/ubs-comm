@@ -94,9 +94,11 @@ Result UrmaBackend::Init(bool initUrmaOnly) noexcept
     }
 
     if (!initUrmaOnly) {
-        /* step2.5: RX 流控 —— 模式裁决与 limiter 一次性 Init (开关/上限/钩子/开门) 封装在
-         * 适配层 Init 内。必须早于 step4 的 poller 线程启动: poller 的空闲节拍快照与
-         * limiter 的普通成员写都依赖此次序, 之后这些值只读。 */
+        /* step2.5: RX flow control - the mode arbitration and the one-shot limiter Init
+         * (switch/limit/hooks/gate) are encapsulated in the adapter's Init. Must precede
+         * step4 starting the poller threads: the poller's idle-tick snapshot and the
+         * limiter's plain-member writes both depend on this order; afterwards these values
+         * are read-only. */
         UrmaFcEventAdapter::Init();
 
         /* step3: init context pool */
@@ -153,8 +155,9 @@ Result UrmaBackend::Init(bool initUrmaOnly) noexcept
          * submits them here instead of destroying inline on the upper layer's (brpc worker) thread. */
         UrmaResourceReaper::Instance().Start();
 
-        /* step8.5: 适配层以强引用接管 poller set (InitPollerSet 之后, set 已就绪),
-         * 此后永不清零; teardown 由 active_ 门闸兜底。 */
+        /* step8.5: the adapter takes the poller set by strong reference (after
+         * InitPollerSet the set is ready) and never clears it afterwards; teardown is
+         * covered by the active_ gate. */
         UrmaFcEventAdapter::AttachPollerSet(poller_set_);
 
         /* only a full init (context/poller/jetty/object pools) marks the backend usable */
@@ -182,7 +185,8 @@ void UrmaBackend::UnInit() noexcept
 
 void UrmaBackend::UnInitInner() noexcept
 {
-    /* 先摘掉流控钩子, 避免拆链过程中的信用归还再回调到 socket 层。 */
+    /* Close the flow-control gate first, so credit returns during teardown early-exit
+ * before calling back into the socket layer. */
     UrmaFcEventAdapter::UnInit();
 
     /*
@@ -425,8 +429,9 @@ Result UrmaBackend::InitPollerSet() noexcept
     options.jfc_depth = UrmaSetting::UBS_POLLER_CQ_DEPTH;
     options.cqe_handler =
         std::bind(&UrmaBackend::HandleCqe, this, std::placeholders::_1, std::placeholders::_2, std::placeholders::_3);
-    /* 流控空闲节拍: Configure 已在 step2.5 完成, 启动时直接确定等待超时;
-     * 超时动作回调的注册先于 poller 线程创建, 无数据竞争。 */
+    /* Flow-control idle tick: Configure finished at step2.5, so the wait timeout is decided
+     * at startup; the timeout-action callback registers before the poller threads exist -
+     * no data race. */
     options.tick_hooks.wait_timeout_ms = UrmaFcEventAdapter::GetPollerWaitTimeoutMs();
     options.tick_hooks.on_wait_timeout = &UrmaFcEventAdapter::PollerWaitTimeoutTick;
 

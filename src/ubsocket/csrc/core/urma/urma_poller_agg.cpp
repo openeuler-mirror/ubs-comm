@@ -320,11 +320,11 @@ bool UrmaSharedJfcAggPollerWithThread::Wakeup() noexcept
 {
     if (UNLIKELY(wakeup_jetty_ == nullptr || wakeup_seg_ == nullptr)) {
         if (busy_poll_ || !started_.load(std::memory_order_acquire)) {
-            /* busy poll 自旋线程靠 stopping_ 自行退出, 无需 (也无法) 唤醒;
-             * 尚未 start 的 poller 同理。 */
+            /* A busy-poll spin thread exits on its own via stopping_; no wake is needed
+             * (or possible). A poller that has not started yet is the same. */
             return true;
         }
-        /* jetty 已拆除 (Stop 之后): 无法唤醒, 调用方回滚重试。 */
+        /* The jetty is already torn down (after Stop): the wake cannot land, the caller rolls back and retries. */
         UBS_VLOG_ERR("Wakeup poller(%d) failed as wakeup jetty is not ready", index_);
         return false;
     }
@@ -350,14 +350,17 @@ bool UrmaSharedJfcAggPollerWithThread::Wakeup() noexcept
     urma_jfs_wr_t *bad_wr = nullptr;
     auto ret = wakeup_jetty_->PostSendWr(&wr, &bad_wr);
     if (UNLIKELY(ret != URMA_SUCCESS)) {
-        /* 未送达: 返回 false 让调用方回滚唤醒标记, 下次释放重试 (另有空闲节拍兜底)。 */
+        /* Not delivered: return false so the caller rolls the wake marks back and retries on the
+         * next release (the idle tick is the further fallback). */
         UBS_VLOG_ERR("[URMA_API] Failed to post wakeup message for poller(%d), ret: %d, errno: %d", index_, ret, errno);
         return false;
     }
-    /* 已送达。环回 send 消耗了预投的 recv WR, 立即补投一个 (稳态深度 1):
-     * 否则下一次唤醒会因接收端无缓冲而失败。停止路径不补投——保持基线
-     * "空接收队列销毁 jetty" 的语义; 补投失败只记日志, 本次唤醒已送达,
-     * 后续唤醒由调用方重试路径与空闲节拍兜底。 */
+    /* Delivered. The loopback send consumed one pre-posted recv WR, so re-post one
+     * immediately (steady-state depth 1); otherwise the next wake would fail for lack of a
+     * receive buffer. The stop path skips the re-post, keeping the baseline "destroy the
+     * jetty with an empty receive queue" semantics. A failed re-post is logged only - the
+     * wake itself landed, and later wakes are carried by the caller's retry path plus the
+     * idle-tick fallback. */
     if (!stopping_.load(std::memory_order_acquire)) {
         urma_jfr_wr_t *bad_recv_wr = nullptr;
         if (UNLIKELY(wakeup_jetty_->PostRecvWr(&wakeup_recv_wr_, &bad_recv_wr) != URMA_SUCCESS)) {
@@ -444,8 +447,9 @@ void UrmaSharedJfcAggPollerWithThread::EventPoll() noexcept
     for (auto &ackCnt : ack) {
         ackCnt = 1;
     }
-    /* 空闲节拍: 等待超时在启动时确定, 超时动作由注册方决定 (poller 不感知上层机制);
-     * 未注册动作则超时无操作。超时兜底语义见 FcEventPollWaitMs。 */
+    /* Idle tick: the wait timeout is decided at startup; the timeout action belongs to the
+     * registrant (the poller stays unaware of upper layers). With no action registered, a
+     * timeout does nothing. See FcEventPollWaitMs for the fallback semantics. */
     while (!stopping_) {
         try {
             auto cnt = UrmaApi::urma_wait_jfc(jfce_->GetRawJfce(), jfc_cnt, tick_hooks_.wait_timeout_ms, ev_jfc);
@@ -468,7 +472,8 @@ void UrmaSharedJfcAggPollerWithThread::EventPoll() noexcept
                 continue;
             }
             if (UNLIKELY(cnt == 0)) {
-                /* 超时（或驱动 spurious 返回）: 交注册方驱动本线程挂起的工作。 */
+                /* Timed out (or the driver returned spuriously): let the registrant drive this
+                 * thread's pending work. */
                 if (tick_hooks_.on_wait_timeout != nullptr) {
                     tick_hooks_.on_wait_timeout();
                 }
@@ -662,8 +667,9 @@ Result UrmaAggPollerSet::CreatePollers() noexcept
 void UrmaAggPollerSet::UnInit() noexcept
 {
     UBS_VLOG_TRACE("Enter");
-    /* 快照并在锁内清空, 线程 join 放锁外: join 期间 poller 线程可能经注册的
-     * 回调进入 WakeOwners (持同一把锁), 锁内 join 会死锁。 */
+    /* Snapshot and clear under the lock, join the threads outside it: during a join a
+     * poller thread may enter WakeOwners through a registered callback (taking this same
+     * lock), and joining under the lock would deadlock. */
     std::vector<UrmaAggPollerPtr> toStop;
     {
         std::lock_guard<std::mutex> guard(mutex_);

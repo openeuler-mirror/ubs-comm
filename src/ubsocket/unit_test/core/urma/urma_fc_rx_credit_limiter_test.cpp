@@ -63,7 +63,8 @@ class TestUrmaFcRxCreditLimiter : public testing::Test {
 protected:
     void SetUp() override
     {
-        /* 泄漏式单例跨用例共享: 关门+重置开关/记账/钩子, 并清掉本用例可能残留的等待条目。 */
+        /* The leaky singleton is shared across cases: close the gate, reset the
+         * switch/accounting/hooks, and clear any wait entries left by this case. */
         ResetHooks();
         UrmaFcRxCreditLimiter::Instance().Init(false, 0, nullptr, nullptr, nullptr);
         UrmaFcRxCreditLimiter::Instance().Deactivate();
@@ -86,7 +87,7 @@ TEST_F(TestUrmaFcRxCreditLimiter, DisabledGrantsEverything)
     limiter.Init(false, 4, nullptr, nullptr, nullptr);
     EXPECT_FALSE(limiter.Enabled());
     EXPECT_EQ(limiter.AcquireCredit(1000), 1000U);
-    limiter.ReleaseCredit(1000); /* 关闭时 ReleaseCredit 是 no-op, 不得崩溃 */
+    limiter.ReleaseCredit(1000); /* ReleaseCredit is a no-op when disabled; it must not crash */
     EXPECT_EQ(limiter.AcquireCredit(1), 1U);
 }
 
@@ -96,9 +97,9 @@ TEST_F(TestUrmaFcRxCreditLimiter, AcquireCreditTruncatesToAvailable)
     limiter.Init(true, 10, nullptr, nullptr, nullptr);
     EXPECT_TRUE(limiter.Enabled());
     EXPECT_EQ(limiter.AcquireCredit(4), 4U);
-    EXPECT_EQ(limiter.AcquireCredit(8), 6U); /* 只剩 6 */
-    EXPECT_EQ(limiter.AcquireCredit(1), 0U); /* 已耗尽 */
-    limiter.ReleaseCredit(10);               /* 归还本次借出的全部 10 个(4+6) */
+    EXPECT_EQ(limiter.AcquireCredit(8), 6U); /* only 6 left */
+    EXPECT_EQ(limiter.AcquireCredit(1), 0U); /* exhausted */
+    limiter.ReleaseCredit(10);               /* return all 10 credits taken (4+6) */
     EXPECT_EQ(limiter.AcquireCredit(10), 10U);
 }
 
@@ -107,7 +108,7 @@ TEST_F(TestUrmaFcRxCreditLimiter, ReleaseCreditBelowZeroIsClamped)
     auto &limiter = UrmaFcRxCreditLimiter::Instance();
     limiter.Init(true, 8, nullptr, nullptr, nullptr);
     EXPECT_EQ(limiter.AcquireCredit(8), 8U);
-    limiter.ReleaseCredit(100); /* 下溢钳到 0 */
+    limiter.ReleaseCredit(100); /* underflow clamps to 0 */
     EXPECT_EQ(limiter.AcquireCredit(8), 8U);
 }
 
@@ -116,11 +117,11 @@ TEST_F(TestUrmaFcRxCreditLimiter, ParkIsIdempotentAndUnparkSocketMatchesGenerati
     auto &limiter = UrmaFcRxCreditLimiter::Instance();
     limiter.ParkSocket(FD_A, GEN_A);
     EXPECT_TRUE(limiter.HasWaiters());
-    limiter.ParkSocket(FD_A, GEN_A); /* 同 fd 覆盖, 不重复登记 */
+    limiter.ParkSocket(FD_A, GEN_A); /* same fd overwrites, no duplicate entry */
     limiter.ParkSocket(FD_B, GEN_B);
     EXPECT_TRUE(limiter.HasWaiters());
 
-    limiter.UnparkSocket(FD_A, GEN_A + 1); /* sockGeneration 不匹配: 不删 */
+    limiter.UnparkSocket(FD_A, GEN_A + 1); /* sockGeneration mismatch: not removed */
     EXPECT_TRUE(limiter.HasWaiters());
     limiter.UnparkSocket(FD_A, GEN_A);
     EXPECT_TRUE(limiter.HasWaiters());
@@ -139,7 +140,7 @@ TEST_F(TestUrmaFcRxCreditLimiter, NotifyOtherThreadNotifiesEachWaiterOnceUntilCl
     limiter.ReleaseCredit(1);
     EXPECT_EQ(g_notify_calls.load(), 2);
 
-    /* wake_pending 已置位: 再次释放不重复通知 */
+    /* wake_pending is set: a further release does not notify again */
     limiter.ReleaseCredit(1);
     EXPECT_EQ(g_notify_calls.load(), 2);
 
@@ -159,7 +160,7 @@ TEST_F(TestUrmaFcRxCreditLimiter, NotifyOtherThreadRetriesAfterNotifyFailure)
     limiter.ReleaseCredit(1);
     EXPECT_EQ(g_notify_calls.load(), 1);
 
-    /* 失败已清标记: 下次释放重试 */
+    /* the failure cleared the mark: the next release retries */
     g_notify_fail_fd.store(-1);
     limiter.ReleaseCredit(1);
     EXPECT_EQ(g_notify_calls.load(), 2);
@@ -170,12 +171,12 @@ TEST_F(TestUrmaFcRxCreditLimiter, DrainOwnThreadOnlyDrainsOwnerThread)
 {
     auto &limiter = UrmaFcRxCreditLimiter::Instance();
     limiter.Init(true, 0, &DrainHookOk, nullptr, nullptr);
-    limiter.ParkSocket(FD_A, GEN_A); /* owner = 本线程 */
+    limiter.ParkSocket(FD_A, GEN_A); /* owner = this thread */
 
     std::atomic<bool> parked{false};
     std::atomic<bool> quit{false};
     std::thread other([&]() {
-        limiter.ParkSocket(FD_B, GEN_B); /* owner = 工作线程 */
+        limiter.ParkSocket(FD_B, GEN_B); /* owner = the worker thread */
         parked.store(true);
         while (!quit.load()) {
             std::this_thread::yield();
@@ -203,21 +204,21 @@ TEST_F(TestUrmaFcRxCreditLimiter, DrainOwnThreadUnparksOnFailure)
 
     limiter.DrainOwnThread();
     EXPECT_EQ(g_drain_calls.load(), 1);
-    EXPECT_FALSE(limiter.HasWaiters()); /* 连接已失效: 注销等待条目 */
+    EXPECT_FALSE(limiter.HasWaiters()); /* the connection is stale: the wait entry is removed */
 }
 
 TEST_F(TestUrmaFcRxCreditLimiter, DrainOwnThreadIsNoopWhenDeactivated)
 {
     auto &limiter = UrmaFcRxCreditLimiter::Instance();
     limiter.Init(true, 8, &DrainHookOk, nullptr, nullptr);
-    limiter.Deactivate(); /* teardown 关门: 钩子保持安装但读者全部早退 */
+    limiter.Deactivate(); /* teardown closes the gate: hooks stay installed, readers exit early */
     limiter.ParkSocket(FD_A, GEN_A);
     limiter.DrainOwnThread();
-    EXPECT_EQ(g_drain_calls.load(), 0); /* 门闸已关: 未排空 */
-    EXPECT_TRUE(limiter.HasWaiters()); /* 不崩溃、不清理 */
+    EXPECT_EQ(g_drain_calls.load(), 0); /* gate closed: nothing drained */
+    EXPECT_TRUE(limiter.HasWaiters()); /* no crash, no cleanup */
 }
 
-/* ===================== 定向唤醒 (多 poller) ===================== */
+/* ===================== directed wake-up (multi-poller) ===================== */
 
 namespace {
 std::atomic<int> g_wake_owners_calls{0};
@@ -226,7 +227,7 @@ std::atomic<bool> g_wake_owners_fail{false};
 bool WakeOwnersHook(const std::vector<std::thread::id> &owners)
 {
     g_wake_owners_calls.fetch_add(1);
-    return owners.size() == 1 && !g_wake_owners_fail.load(); /* 聚合去重后应恰一个属主 */
+    return owners.size() == 1 && !g_wake_owners_fail.load(); /* exactly one owner expected after aggregation */
 }
 } // namespace
 
@@ -237,26 +238,28 @@ TEST_F(TestUrmaFcRxCreditLimiter, NotifyOtherThreadWakeOwnersAggregatesAndDedups
     auto &limiter = UrmaFcRxCreditLimiter::Instance();
     limiter.Init(true, 16, nullptr, nullptr, &WakeOwnersHook);
     limiter.ParkSocket(FD_A, GEN_A);
-    limiter.ParkSocket(FD_B, GEN_B); /* 同线程 (owner=测试主线程) 名下两个等待连接 */
+    limiter.ParkSocket(FD_B, GEN_B); /* two waiting connections under the same thread (owner = test main thread) */
 
-    /* 释放线程 != owner (如拆链路径的应用线程): 定向唤醒恰一次 (owner 聚合)。 */
+    /* Releasing thread != owner (e.g. the app thread on a teardown path): exactly one directed
+     * wake (owner aggregation). */
     std::thread releaser([&limiter]() { limiter.ReleaseCredit(4); });
     releaser.join();
     EXPECT_EQ(1, g_wake_owners_calls.load());
 
-    /* waiter 级 wake_pending 去重: 未结算前不再唤醒。 */
+    /* waiter-level wake_pending de-dup: no further wake until serviced. */
     std::thread releaser2([&limiter]() { limiter.ReleaseCredit(4); });
     releaser2.join();
     EXPECT_EQ(1, g_wake_owners_calls.load());
 
-    /* 结算 (清除标记) 后: 释放线程 == owner 时跳过环回唤醒 (其名下等待者由
-     * 本线程批尾 DrainOwnThread 结算)——标记置位但钩子零调用。 */
+    /* After servicing (marks cleared): when the releasing thread == owner, the loopback
+     * wake is skipped (its waiters are settled by this thread's batch-tail DrainOwnThread)
+     * - the marks are set but the hook is never invoked. */
     limiter.ClearWakePending(FD_A, GEN_A);
     limiter.ClearWakePending(FD_B, GEN_B);
     limiter.ReleaseCredit(4);
     EXPECT_EQ(1, g_wake_owners_calls.load());
 
-    /* 再结算后跨线程释放恢复定向唤醒。 */
+    /* After servicing again, a cross-thread release resumes the directed wake. */
     limiter.ClearWakePending(FD_A, GEN_A);
     limiter.ClearWakePending(FD_B, GEN_B);
     std::thread releaser3([&limiter]() { limiter.ReleaseCredit(4); });
@@ -277,12 +280,12 @@ TEST_F(TestUrmaFcRxCreditLimiter, NotifyOtherThreadWakeOwnersFailureRollsBackAll
     limiter.ParkSocket(FD_B, GEN_B);
     g_wake_owners_fail.store(true);
 
-    std::thread releaser([&limiter]() { limiter.ReleaseCredit(4); }); /* 失败: 标记整体回滚 */
+    std::thread releaser([&limiter]() { limiter.ReleaseCredit(4); }); /* failure: all marks rolled back */
     releaser.join();
     EXPECT_EQ(1, g_wake_owners_calls.load());
 
     g_wake_owners_fail.store(false);
-    std::thread releaser2([&limiter]() { limiter.ReleaseCredit(4); }); /* 回滚后可再次唤醒 */
+    std::thread releaser2([&limiter]() { limiter.ReleaseCredit(4); }); /* after the rollback the wake works again */
     releaser2.join();
     EXPECT_EQ(2, g_wake_owners_calls.load());
 

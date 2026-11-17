@@ -298,24 +298,26 @@ void UrmaRxOps::RemoveSlot(DataSlot *slot) noexcept
          * Quarantine rather than free: a reader thread may still hold the raw pointer it got
          * from HeadSlot()/FindSlot() just before this unlink. The node is only returned to the
          * pool in ReleaseAllSlots(), once the connection (and every reader) is done.
-         * 仅真正 unlink 过的节点入队, 避免同一节点被交还池两次。
+         * Only truly unlinked nodes join the zombie queue, so a node is never handed back to the pool twice.
          */
         if (unlinked) {
             zombie_slots_.push_back(slot);
         }
     }
 
-    /* 错误路径拆除兜底: 该槽可能仍持有 SQ 批信用与未提交的 WR 链。 */
+    /* Failure-path teardown fallback: the slot may still hold SQ batch credits and an unposted WR chain. */
     if (unlinked) {
         FcReleaseSlotChargeAndCtx(*slot);
-        /* 被移除的槽可能正是唯一 PARKED 的槽: 顺手注销等待条目, 避免每次 Release 空通知。 */
+        /* The removed slot may have been the only PARKED one: unregister the wait entry on the way,
+         * avoiding a pointless notify on every release. */
         FcUnparkIfNoParked();
     }
 }
 
 void UrmaRxOps::ReleaseAllSlots() noexcept
 {
-    /* 拆链时仍处 park 的连接也等过: 先注销等待条目, 归还的信用可能解锁其他连接。 */
+    /* A connection parked at teardown has been waiting too: unregister the wait entry first -
+     * the returned credits may unlock other connections. */
     UrmaFcRxCreditLimiter::Instance().UnparkSocket(fd_, sockGeneration_);
 
     DataSlot *slot = nullptr;
@@ -331,7 +333,7 @@ void UrmaRxOps::ReleaseAllSlots() noexcept
     while (slot != nullptr) {
         DataSlot *next = slot->next;
         ReleaseBlockInSlot(*slot);
-        /* 拆链兜底: 归还在飞批信用并释放未提交的 WR 链。 */
+        /* Teardown fallback: return the in-flight batch credits and free the unposted WR chain. */
         ReleaseSlot(slot);
         slot = next;
     }
@@ -367,11 +369,11 @@ Result UrmaRxOps::FcTryPostReadChain(const SocketPtr &sock, DataSlot &slot) noex
         return UBS_ERROR;
     }
     if (slot.next_post == total) {
-        /* 整链已全部提交, 只等末批 CQE。 */
+        /* The whole chain is committed, only waiting for the final batch CQE. */
         return UBS_LATER_SEQ;
     }
 
-    /* 同一槽同一时刻只允许一个执行者续批 (poller 批尾 vs 读线程 drain)。 */
+    /* Only one executor may resume the batch at a time per slot (poller batch tail vs read-thread drain). */
     bool expected = false;
     if (!slot.posting.compare_exchange_strong(expected, true, std::memory_order_acq_rel)) {
         return UBS_LATER_SEQ;
@@ -381,10 +383,12 @@ Result UrmaRxOps::FcTryPostReadChain(const SocketPtr &sock, DataSlot &slot) noex
     uint32_t granted = UrmaFcRxCreditLimiter::Instance().AcquireCredit(remaining);
     if (granted == 0) {
         /*
-         * 先登记等待再重试: 释放可能发生在 Acquire 与 Park 之间, 先 park 保证不漏唤醒。
-         * 重试仍为 0 则保持 PARKED, 由同线程下一次 HandleCqe 批尾的 DrainOwnThread 驱动。
-         * 成功后也不在此注销等待条目: 等待表是连接级提示, 其他槽可能仍 PARKED;
-         * 统一由 FcDrainParkedReads 在扫描到"无 PARKED 槽"时注销。
+         * Register the wait entry before retrying: a release may happen between AcquireCredit and
+         * ParkSocket, so parking first guarantees no missed wake-up. If the retry still yields 0
+         * the slot stays PARKED, driven by this thread's next HandleCqe batch-tail
+         * DrainOwnThread. On success the entry is not unregistered here either: the wait
+         * table is a connection-level hint and other slots may still be PARKED; it is
+         * unregistered uniformly by FcDrainParkedReads once its scan finds no PARKED slot.
          */
         FcParkReadSlot(slot);
         granted = UrmaFcRxCreditLimiter::Instance().AcquireCredit(remaining);
@@ -396,7 +400,7 @@ Result UrmaRxOps::FcTryPostReadChain(const SocketPtr &sock, DataSlot &slot) noex
 
     const uint32_t batch_end = static_cast<uint32_t>(slot.next_post) + granted;
     auto &batch_tail = ctx->wrs[batch_end - 1];
-    /* 该批尾 WR 自身完成: 其 CQE 归还本批信用并驱动后续批。 */
+    /* The batch tail WR completes itself: its CQE returns the batch credits and drives the following batches. */
     batch_tail.user_ctx = ctx->user_ctx;
     batch_tail.flag.bs.complete_enable = 1;
     urma_jfs_wr_t *cut = batch_tail.next;
@@ -420,7 +424,8 @@ Result UrmaRxOps::FcTryPostReadChain(const SocketPtr &sock, DataSlot &slot) noex
     }
 
     {
-        /* 提交成功后才公开 held/next_post: CQE 依据 (READING, held>0) 归还本批信用。 */
+        /* Publish held/next_post only after a successful post: the CQE returns the batch credits
+         * based on (READING, held>0). */
         SpinGuard guard(&slot_lock_);
         slot.held = static_cast<uint16_t>(granted);
         slot.next_post = static_cast<uint16_t>(batch_end);
@@ -429,7 +434,7 @@ Result UrmaRxOps::FcTryPostReadChain(const SocketPtr &sock, DataSlot &slot) noex
     slot.posting.store(false, std::memory_order_release);
 
     if (batch_end == total) {
-        /* 末批已提交, WR 上下文不再需要 (post 后驱动已消费 WR/SGE)。 */
+        /* Final batch committed, the WR context is no longer needed (the driver consumed the WR/SGE after the post). */
         delete slot.wr_ctx;
         slot.wr_ctx = nullptr;
         return UBS_OK;
@@ -439,7 +444,8 @@ Result UrmaRxOps::FcTryPostReadChain(const SocketPtr &sock, DataSlot &slot) noex
 
 void UrmaRxOps::FcDrainParkedReads(const SocketPtr &sock) noexcept
 {
-    /* 关闭态直接返回: 不会有 PARKED 槽, 也就不需要清理等待标记, 避免每次 readv 加锁。 */
+    /* Return immediately when disabled: there can be no PARKED slot and no wait mark to clear,
+     * avoiding a lock on every readv. */
     if (!UrmaFcRxCreditLimiter::Instance().Enabled()) {
         return;
     }
@@ -457,7 +463,7 @@ void UrmaRxOps::FcDrainParkedReads(const SocketPtr &sock) noexcept
             }
         }
         if (slot == nullptr) {
-            /* 没有 PARKED 槽: 注销等待条目, 避免无意义唤醒。 */
+            /* No PARKED slot: unregister the wait entry, avoiding pointless wake-ups. */
             UrmaFcRxCreditLimiter::Instance().UnparkSocket(fd_, sockGeneration_);
             return;
         }
@@ -469,7 +475,8 @@ void UrmaRxOps::FcDrainParkedReads(const SocketPtr &sock) noexcept
             continue;
         }
         if (res != UBS_OK) {
-            /* 仍无信用 (PARKED) 或已提交一批但有后缀 (READING): 保持/等待下一次唤醒。 */
+            /* Still no credits (PARKED) or one batch posted with a suffix left (READING): stay
+             * parked / wait for the next wake-up. */
             return;
         }
     }
@@ -550,7 +557,8 @@ Result UrmaRxOps::ProcessDataReached(const SocketPtr &sock, uint64_t seq_no, uin
     if (imm_data.ubsocket.opcode == PRE_WRITE) {
         auto res = IssueReadRequest(sock, seq_no, write_imm, *slot);
         if (UNLIKELY(res == UBS_ERROR)) {
-            /* 失败才回收槽位; UBS_LATER_SEQ 表示已分批提交或停在信用上, 槽必须保留。 */
+            /* Recycle the slot only on failure; UBS_LATER_SEQ means batches were committed or the
+             * slot parked on credits - it must be kept. */
             RemoveSlot(slot);
         }
         return res;
@@ -597,7 +605,8 @@ Result UrmaRxOps::ProcessDataReadFinished(const SocketPtr &sock, uint64_t seq_no
         /*
          * Keep every field access under slot_lock_: once the state flips to DATA_READY a reader
          * may RetireHead() and free this node, so nothing may be dereferenced after the unlock.
-         * 超信用长链按批提交, 本 CQE 只归还刚完成那批的信用 (绝非整链)。
+         * Over-credit long chains are committed in batches, so this CQE returns only the credits of
+         * the batch that just completed (never the whole chain).
          */
         prev_start_read_time = slot->start_read_time;
         write_imm = slot->write_imm;
@@ -612,12 +621,14 @@ Result UrmaRxOps::ProcessDataReadFinished(const SocketPtr &sock, uint64_t seq_no
         }
     }
 
-    /* 归还本批信用 (锁外): 可能唤醒其他连接的 parked 链。 */
+    /* Return this batch's credits (outside the lock): may wake other connections' parked chains. */
     UrmaFcRxCreditLimiter::Instance().ReleaseCredit(held);
 
     if (suffix_pending) {
-        /* 中间批完成: 在同一执行线程续提下一批, 槽保持 READING (数据未齐, 不回 POST_WRITE)。
-         * READING 槽不会被 reader retire, 且调用方持 SocketPtr 阻止拆链, 可安全借用。 */
+        /* An intermediate batch completed: post the next batch on the same execution
+         * thread and keep the slot READING (data incomplete, no POST_WRITE yet). A READING
+         * slot is never retired by a reader, and the caller's SocketPtr prevents teardown,
+         * so borrowing it here is safe. */
         auto res = FcTryPostReadChain(sock, *slot);
         if (UNLIKELY(res == UBS_ERROR)) {
             UBS_VLOG_ERR("socket(%d) continue read chain for seq(%lu) failed", sock->Fd(), seq_no);

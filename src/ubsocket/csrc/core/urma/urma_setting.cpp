@@ -98,7 +98,7 @@ uint32_t UrmaSetting::UBS_TX_MERGE_MAX_IOVCNT =
     8; /* merge 模式: writev iov 个数下限, 小于则跳过 merge 回退 threshold 原始流程 */
 uint32_t UrmaSetting::UBS_RX_MAX_IN_FLIGHT =
     256; /* rx reorder window bound; must exceed max ctrl msgs per send_buf (cap/alloc_unit) or the overflow path drops events */
-/* 流控默认 rx_fc: 进程内所有连接的 RDMA READ WR 受同一信用池约束 (busy_poll 下自动关闭)。 */
+/* rx_fc flow control on by default: all connections' in-flight READ WRs share one credit pool (auto-disabled under busy_poll). */
 FlowControlMode UrmaSetting::UBS_FLOW_CONTROL = FlowControlMode::RX_FC;
 uint32_t UrmaSetting::UBS_RX_CREDIT_READ_WRS = 128;
 EpollHandleMode UrmaSetting::UBS_EPOLL_MODE = POLLER;

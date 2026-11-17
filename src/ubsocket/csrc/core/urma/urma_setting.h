@@ -111,7 +111,7 @@ public:
     static UrmaJettyType UBS_JETTY_POOL_MODE;
     static uint32_t UBS_JETTY_POOL_SHARED_TX_COUNT;       /* send pJetty count of the shared pool */
     static uint32_t UBS_JETTY_POOL_SHARED_RX_COUNT;
-    /* 流控模式与进程级在途 RDMA READ WR 信用上限 (超限的 READ 链进入 PARKED, 由 CQE 归还驱动)。 */
+    /* flow control mode + process-level in-flight RDMA READ WR credit limit (over-limit READ chains park and resume as CQEs return credits). */
     static FlowControlMode UBS_FLOW_CONTROL;
     static uint32_t UBS_RX_CREDIT_READ_WRS;
     /* setting for epoll handle mode */

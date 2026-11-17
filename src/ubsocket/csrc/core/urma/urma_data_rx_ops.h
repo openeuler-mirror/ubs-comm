@@ -31,11 +31,12 @@ namespace urma {
  *   IDLE      --(WRITE_IN_BAND CQE arrives)--> DATA_READY  (inline data, ready to consume)
  *   IDLE      --(PRE_WRITE CQE arrives)------> READING     (RDMA READ issued)
  *   READING   --(RDMA READ CQE completes)----> DATA_READY  (data in blocks, ready to consume)
- *   READING   --(READ chain exceeds credit)--> PARKED      (批次已提交, 无信用 post 后续批)
- *   PARKED    --(credit released)-----------> READING      (FcDrainParkedReads 续批)
+ *   READING   --(READ chain exceeds credit)--> PARKED      (batch committed, no credit to post the rest)
+ *   PARKED    --(credit released)-----------> READING      (FcDrainParkedReads resumes the batches)
  *   DATA_READY--(consumer fully reads)-------> IDLE         (slot freed, seq_no advanced)
  *
- * PARKED 保留 slot/blocks/未提交的 WR 链, 因此不改变 seq 顺序; 对端只看到延迟的 POST_WRITE。
+ * PARKED keeps the slot/blocks/unposted WR chain, so seq order is untouched; the peer only
+ * sees a delayed POST_WRITE.
  */
 enum LargeIoRxState : uint8_t {
     URMA_RX_STS_IDLE = 0,
@@ -122,15 +123,18 @@ public:
     uint64_t CurrentTraceNsTime();
 
     /*
-     * 按 seq 顺序重试 PARKED 槽, 直到信用耗尽或没有 PARKED 槽为止。仅连接执行线程调用;
-     * 调用方通过持有的 SocketPtr 钉住整个槽链表。
+     * Retry PARKED slots in seq order until credits run out or no PARKED slot remains.
+     * Called on the connection's own execution thread only; the caller's SocketPtr pins
+     * the whole slot list.
      */
     void FcDrainParkedReads(const SocketPtr &sock) noexcept;
 
     /*
-     * READ 批 CQE 返回非 SUCCESS 时不会再有 DataReadFinished: 必须显式拆掉该 seq 的链,
-     * 归还本批已占用的进程级信用并回收槽, 否则信用会永久滞留、逐步饿死其他连接。
-     * 仅当槽处于 READING/PARKED 时生效 (DATA_READY 的数据不因错误 CQE 丢弃)。
+     * A failed READ batch CQE never produces DataReadFinished: the chain for this seq must
+     * be torn down explicitly to return its process-level batch credits and recycle the
+     * slot, otherwise the credits leak for good and starve the other connections step by
+     * step. Effective only when the slot is READING/PARKED (DATA_READY data is not dropped
+     * for an error CQE).
      */
     void FcAbortRead(uint64_t seq_no) noexcept;
 
@@ -141,7 +145,7 @@ private:
      */
     ssize_t ReadVOnce(const SocketPtr &sock, const struct iovec *iov, int iovcnt, uint32_t flags);
 
-    /* 已构建的 READ WR 链, 后缀未 post 完期间由 DataSlot 持有 (定义见下)。 */
+    /* A built READ WR chain, held by DataSlot while a suffix is not posted yet (defined below). */
     struct BuildReadWrCtx;
 
     /*
@@ -157,10 +161,10 @@ private:
         uint64_t write_imm{0};                                  /* WRITE_IMM immediate data (opcode + buffer offset) */
         Block *data_block{nullptr};                             /* chain of received data blocks (PRE_WRITE path) */
         uint64_t start_read_time{0};                            /* timestamp when RDMA READ was issued (for timeout) */
-        BuildReadWrCtx *wr_ctx{nullptr};                        /* 未 post 完的 READ 链 (后缀非空) */
-        uint16_t held{0};     /* 当前已提交到 SQ 的那一批 WR 的信用记账 (由该批 CQE 归还) */
-        uint16_t next_post{0}; /* 首个尚未提交的 WR 下标 */
-        std::atomic<bool> posting{false}; /* 续批互斥: 同一槽同一时刻只允许一个执行者 post */
+        BuildReadWrCtx *wr_ctx{nullptr};                        /* READ chain not fully posted yet */
+        uint16_t held{0};     /* credits booked for the batch currently on the SQ (returned by that batch's CQE) */
+        uint16_t next_post{0}; /* index of the first WR not yet posted */
+        std::atomic<bool> posting{false}; /* batch-resume mutual exclusion: one poster per slot at a time */
     };
     static_assert(sizeof(DataSlot) <= 64, "DataSlot must fit the 64B UrmaDataSlotPool stride");
 
@@ -314,20 +318,24 @@ private:
     Result ProcessDataReadFinished(const SocketPtr &sock, uint64_t seq_no) noexcept;
 
     /*
-     * 提交当前批 READ WR (从 slot.next_post 起的前缀), 按进程信用授予量截断。
-     * 每批尾 WR 置 complete_enable + user_ctx, 该批 CQE 归还本批信用并驱动下一批。
-     * 返回: UBS_OK 末批已提交; UBS_LATER_SEQ 仍有后缀 (批已提交或信用耗尽进入 PARKED);
-     *       UBS_ERROR 提交失败 (已清理 wr_ctx/blocks)。
+     * Post the current READ WR batch (the prefix starting at slot.next_post), truncated to
+     * the process-level granted credits. Each batch tail WR carries complete_enable +
+     * user_ctx; that batch's CQE returns the batch credits and drives the next batch.
+     * Returns: UBS_OK the final batch is committed; UBS_LATER_SEQ a suffix remains (batch
+     *          committed or parked on exhausted credits);
+     *          UBS_ERROR post failed (wr_ctx/blocks already cleaned up).
      */
     Result FcTryPostReadChain(const SocketPtr &sock, DataSlot &slot) noexcept;
 
-    /* 标记槽为 PARKED 并在进程级等待表登记本连接。 */
+    /* Marks the slot PARKED and registers the connection in the process-level wait table. */
     void FcParkReadSlot(DataSlot &slot) noexcept;
 
-    /* 归还槽上未完成批的信用并释放未提交的 WR 链 (槽回收/拆链路径统一入口)。 */
+    /* Returns the uncompleted batch's credits and frees the unposted WR chain (the single
+     * entry point shared by slot recycle and teardown paths). */
     void FcReleaseSlotChargeAndCtx(DataSlot &slot) noexcept;
 
-    /* 链表中已无 PARKED 槽时注销等待条目, 避免错误路径移除槽后留下陈旧 waiter。 */
+    /* Unregisters the wait entry once the slot list has no PARKED slot, so a failed-path
+     * slot removal does not leave a stale waiter behind. */
     void FcUnparkIfNoParked() noexcept;
 
     /*
@@ -379,7 +387,7 @@ private:
 
 private:
     int fd_ = -1;                             /* socket file descriptor */
-    uint64_t sockGeneration_{0};              /* fd 世代号 (取自 UrmaSocket 的 cqe_generation_, 等待表键的一部分) */
+    uint64_t sockGeneration_{0};              /* fd generation token from UrmaSocket (wait-table key) */
     std::atomic<uint64_t> consume_seq_no_{0}; /* next sequence number expected by consumer (ReadV) */
     uint64_t consume_offset_{0};              /* bytes already consumed from current slot (partial read) */
 

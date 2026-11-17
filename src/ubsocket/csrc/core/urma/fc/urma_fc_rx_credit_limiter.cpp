@@ -23,9 +23,10 @@ namespace urma {
 UrmaFcRxCreditLimiter &UrmaFcRxCreditLimiter::Instance() noexcept
 {
     /*
-     * 对齐静态存储 + placement new 的泄漏式单例: C++11 全局 operator new 不兑现
-     * over-alignment (本类含 alignas(64) 成员), 静态存储的对齐由编译器保证;
-     * 首调用构造一次、永不析构, 避免 static destruction 阶段的 use-after-destroy。
+     * Leaky singleton on aligned static storage + placement new: C++11 global operator new
+     * does not honor over-alignment (this class has an alignas(64) member); static storage
+     * keeps the alignment guaranteed by the compiler. Constructed on first use and never
+     * destroyed, avoiding use-after-destroy during the static destruction phase.
      */
     alignas(UrmaFcRxCreditLimiter) static unsigned char storage[sizeof(UrmaFcRxCreditLimiter)];
     static UrmaFcRxCreditLimiter *instance = new (storage) UrmaFcRxCreditLimiter();
@@ -57,7 +58,7 @@ void UrmaFcRxCreditLimiter::ReleaseCredit(uint32_t creditCount) noexcept
     }
     uint32_t used = used_.load(std::memory_order_relaxed);
     for (;;) {
-        /* 下溢属于记账 bug: 打错误日志并钳到 0, 不崩溃。 */
+        /* An underflow is an accounting bug: log an error and clamp to 0, do not crash. */
         if (UNLIKELY(used < creditCount)) {
             UBS_VLOG_ERR("rx credit accounting underflow: used(%u) < release(%u), clamp to 0", used, creditCount);
         }
@@ -109,13 +110,15 @@ void UrmaFcRxCreditLimiter::Init(bool enabled, uint32_t limit, DrainFn drain, No
     notify_ = notify;
     wake_owners_ = wakeOwners;
     enabled_ = enabled;
-    /* 装钩子即开门: 仅 enabled 时开门; disabled 时门保持关闭, 读者全部早退。 */
+    /* Installing the hooks opens the gate only when enabled; when disabled the gate stays
+     * closed and every reader exits early. */
     active_.store(enabled, std::memory_order_release);
 }
 
 void UrmaFcRxCreditLimiter::Deactivate() noexcept
 {
-    /* teardown 关门: 最先执行, 所有读者立即早退; 钩子指针保持安装态不清零。 */
+    /* teardown closes the gate: runs first, all readers exit early; the hook pointers stay
+     * installed and are never cleared. */
     active_.store(false, std::memory_order_release);
 }
 
@@ -149,11 +152,13 @@ void UrmaFcRxCreditLimiter::NotifyOtherThread() noexcept
         return;
     }
     if (wake_owners_) {
-        /* 定向唤醒 (多 poller): 同一属主的多个等待连接只唤醒一次 (owner 聚合去重),
-         * waiter 级 wake_pending 去重保证每释放突发每等待者至多一唤; 整体失败回滚
-         * 全部标记 (批量钩子无法区分个别失败), 下次释放重试。回调在锁外执行。
-         * 跳过释放线程自身的属主: 其名下等待者由本线程批尾的 DrainOwnThread 结算,
-         * 自我环回唤醒纯属开销。 */
+        /* Directed wake-up (multi-poller): connections sharing one owner are woken once
+         * (owner aggregation); waiter-level wake_pending de-dup keeps it to at most one
+         * wake per waiter per release burst; a wholesale failure rolls all marks back (the
+         * batch hook cannot tell individual failures) and the next release retries. The
+         * callbacks run outside the lock. Skip waiters owned by the releasing thread
+         * itself: their owner thread settles them via DrainOwnThread at its own batch
+         * tail - a self loopback wake would be pure overhead. */
         const auto self = std::this_thread::get_id();
         std::vector<std::thread::id> owners;
         std::vector<std::pair<int, uint64_t>> marked;
@@ -196,7 +201,7 @@ void UrmaFcRxCreditLimiter::NotifyOtherThread() noexcept
     }
     for (int fd : to_wake) {
         if (notify_(fd) != 0) {
-            /* 通知失败: 清标记, 下次释放再试。 */
+            /* Notification failed: clear the mark so the next release retries. */
             std::lock_guard<std::mutex> lock(mutex_);
             auto it = waiters_.find(fd);
             if (it != waiters_.end()) {

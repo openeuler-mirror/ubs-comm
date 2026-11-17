@@ -22,31 +22,38 @@ namespace ubs {
 namespace urma {
 
 /*
- * 流控事件适配器: fc/ 内唯一允许感知宿主 socket/事件层的组件。
- * 三类回调的落地:
- *  - drain: 按 (fd, sockGeneration) 定位 UrmaSocket 与 UrmaRxOps, 排空其 parked READ 链;
- *  - notify: 通知读侧 (EPOLL 模式);
- *  - wakeOwners: 定向唤醒属主 poller (POLLER 多 poller 模式, 经
- *    UrmaAggPollerSet::WakeOwners, 依托 poller 的环回唤醒通道)。
- * 另提供 poller 空闲节拍配置与回调: GetPollerWaitTimeoutMs 在启动时直接取值,
- * PollerWaitTimeoutTick 经启动选项注册——poller 自身不感知流控。Init 在
- * UrmaBackend::Init 的 step2.5 调用 (模式裁决 + limiter 开关/上限/钩子一次性设定,
- * 必须早于 InitPollerSet——节拍快照与普通成员写都依赖此次序); AttachPollerSet 在
- * InitPollerSet 之后调用 (强引用接管 poller set, 永不清零); UnInit 在 UnInitInner
- * 早期调用 (先于停 poller)——只关 limiter 的 active_ 门闸, 钩子与 poller set 引用
- * 保持安装/持有态不清零, 拆链期的信用归还经门闸早退, 不再回调到 socket 层。
+ * Flow-control event adapter: the only component under fc/ allowed to know the host
+ * socket/event layer. Where the three callbacks land:
+ *  - drain: locate UrmaSocket and UrmaRxOps by (fd, sockGeneration) and drain their parked
+ *    READ chains;
+ *  - notify: wake the read side (EPOLL mode);
+ *  - wakeOwners: wake the owner poller directly (multi-poller POLLER mode, through
+ *    UrmaAggPollerSet::WakeOwners on the poller's loopback wake-up channel).
+ * It also provides the poller idle-tick configuration and callback: GetPollerWaitTimeoutMs
+ * is read once at startup, PollerWaitTimeoutTick is registered through the start options -
+ * the poller itself stays flow-control-agnostic. Init runs inside UrmaBackend::Init at the
+ * step2.5 position (mode arbitration + one-shot limiter Init of switch/limit/hooks/gate;
+ * must precede InitPollerSet - the tick snapshot and the plain-member writes both depend on
+ * this order); AttachPollerSet runs after InitPollerSet (takes the poller set by strong
+ * reference, never cleared); UnInit runs early in UnInitInner (before the pollers stop)
+ * and only closes the limiter's active_ gate - the hooks and the poller set reference stay
+ * installed/held, so credit returns during teardown early-exit at the gate instead of
+ * calling back into the socket layer.
  */
 
 /*
- * Poller 等待超时策略 (毫秒): 流控开启的 POLLER 模式用有界兜底——跨线程归还的
- * 信用在唤醒通道送达失败时, 保证属主 poller 最迟一个超时周期醒来排空其等待者;
- * 其余场景 (EPOLL 模式有 notify 钩子 / 流控关闭无等待者) 无限期阻塞, 空闲零唤醒。
+ * Poller wait timeout policy (milliseconds): POLLER mode with flow control enabled uses a
+ * bounded fallback - when a cross-thread credit release fails to land its wake-up, this
+ * guarantees the owner poller wakes within one timeout period to drain its waiters; all
+ * other cases (EPOLL mode has the notify hook / flow control off has no waiters) block
+ * indefinitely with zero idle wake-ups.
  */
 int32_t FcEventPollWaitMs(bool fcEnabled) noexcept;
 class UrmaFcEventAdapter {
 public:
     static void Init() noexcept;
-    /* 强引用接管 poller set (InitPollerSet 之后调用, 与宿主共享所有权, 永不清零)。 */
+    /* Takes the poller set by strong reference (called after InitPollerSet, sharing
+     * ownership with the host, never cleared). */
     static void AttachPollerSet(const UrmaAggPollerSetPtr &pollerSet) noexcept;
     static void UnInit() noexcept;
 
@@ -54,14 +61,16 @@ public:
     static int NotifyHook(int fd) noexcept;
     static bool WakeOwnersHook(const std::vector<std::thread::id> &owners) noexcept;
 
-    /* poller 空闲节拍: 启动时获取等待超时, 并注册超时动作 (见 urma_poller_agg.h)。 */
+    /* poller idle tick: obtain the wait timeout at startup and register the timeout action
+     * (see urma_poller_agg.h). */
     static int32_t GetPollerWaitTimeoutMs() noexcept;
     static void PollerWaitTimeoutTick() noexcept;
 
 private:
-    /* poller set 的强引用持有者 (全时段): Init 时设置, 此后永不清零——与宿主共享
-     * 所有权, teardown 由 limiter 的 active_ 门闸兜底 (WakeOwnersHook 首行查门闸),
-     * 不再依赖宿主成员的析构顺序。 */
+    /* Strong all-times owner of the poller set: set at Init and never cleared afterwards -
+     * ownership is shared with the host, and teardown is covered by the limiter's active_
+     * gate (WakeOwnersHook checks the gate first), no longer depending on the host
+     * member's destruction order. */
     static UrmaAggPollerSetPtr pollerSetKeeper_;
 };
 
