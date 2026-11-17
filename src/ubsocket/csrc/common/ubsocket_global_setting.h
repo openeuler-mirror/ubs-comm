@@ -41,7 +41,6 @@ public:
     static ConnMode GetConnMode() noexcept;
     /* client-role policy: true only in full_async tier (no half-async impl on client connect path, half_async falls back to sync) */
     static bool ClientAsyncConnectEnabled() noexcept;
-    static bool AsyncEpollEnabled() noexcept;
 
     /* interface: conn mode string (from gflag/env) <-> enum conversion */
     static ConnMode ConnModeFromStr(const std::string &modeStr) noexcept;
@@ -105,7 +104,6 @@ public:
     static bool UBS_INITED;                          /* if ubsocket initialized, from API */
     static std::string UBS_TRANS_MODE;               /* transport mode, from env */
     static ConnMode UBS_CONNECTS_MODE;               /* conn mode enum (server/client share one tier): SYNC | HALF_ASYNC(client falls back to SYNC) | FULL_ASYNC */
-    static int16_t UBS_EPOLL_ASYNC_THREAD_COUNT;     /* if enable async epoll_wait, from API override by env */
     static bool UBS_AUTO_FALLBACK_TCP;               /* if auto fallback to tcp, from API override by from env */
     static bool UBS_READV_UNLIMITED;                 /* if enable readv limit report, from env */
     static bool UBS_ENABLE_SHARE_JFR;                /* if enable share jfr, from env */
@@ -264,11 +262,6 @@ ALWAYS_INLINE bool GlobalSetting::ClientAsyncConnectEnabled() noexcept
 {
     /* no half-async establishment on client (ExecutorService consumed by acceptor only), half_async tier falls back to sync, so check full_async only */
     return GetConnMode() == ConnMode::FULL_ASYNC;
-}
-
-ALWAYS_INLINE bool GlobalSetting::AsyncEpollEnabled() noexcept
-{
-    return UBS_EPOLL_ASYNC_THREAD_COUNT > 0;
 }
 
 ALWAYS_INLINE uint16_t GlobalSetting::GetTxDepth() noexcept

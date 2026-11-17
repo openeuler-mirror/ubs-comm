@@ -26,7 +26,6 @@ bool GlobalSetting::UBS_CLI_ENABLED = true;
 bool GlobalSetting::UBS_INITED = false;                      /* not inited by default */
 std::string GlobalSetting::UBS_TRANS_MODE = "ub";            /* transport mode, from env */
 ConnMode GlobalSetting::UBS_CONNECTS_MODE = ConnMode::FULL_ASYNC; /* conn mode: SYNC | HALF_ASYNC | FULL_ASYNC */
-int16_t GlobalSetting::UBS_EPOLL_ASYNC_THREAD_COUNT = 1;     /* enabled by default */
 bool GlobalSetting::UBS_AUTO_FALLBACK_TCP = true;
 bool GlobalSetting::UBS_READV_UNLIMITED = true;
 bool GlobalSetting::UBS_ENABLE_SHARE_JFR = true;
@@ -50,14 +49,12 @@ uint32_t GlobalSetting::UBS_PRE_ALLOC_SYSTEM_FD_NUM = 45000; /* fd table pre-exp
 
 /* environment variable name */
 #define ENV_CONNECTS_MODE "UBS_CONNECTS_MODE" /* conn mode: "sync" | "half_async" | "full_async" */
-#define ENV_ASYNC_EPOLL "UBS_ASYNC_EPOLL_WAIT_THREAD_COUNT"
 #define ENV_SHARE_JFR_LOOP_POLL_ENABLED "UBS_SHARE_JFR_LOOP_POLL_ENABLED"
 #define ENV_ENABLE_SHARE_JFR "UBS_SHARE_JFR_ENABLE"
 #define ENV_UBS_RX_DEPTH "UBS_RX_DEPTH"
 #define ENV_UBS_TX_DEPTH "UBS_TX_DEPTH"
 #define ENV_OPT_LINK_HANDSHAKE_ENABLE "UBS_OPT_LINK_HANDSHAKE_ENABLE" /* UB optimized-link handshake switch, TRUE/FALSE; FALSE = TFO handshake mode */
 #define ENV_CONN_POLL_THREAD_NUM "UBS_CONNECTS_POLL_THREAD_NUM"          /* unified conn-establishment thread count (half-async + full-async shared) */
-#define ENV_SERVER_HANDLER_NUM_DEPRECATED "UBSOCKET_SERVER_ASYNC_HANDLER_NUM" /* legacy name, kept for compatibility */
 #define ENV_PROF_ENABLE "UBS_PROF_ENABLE"
 #define ENV_PROF_MODE "UBS_PROF_MODE"
 #define ENV_PROF_DUMP_INTERVAL_MIN "UBS_PROF_DUMP_INTERVAL_MIN"
@@ -70,8 +67,7 @@ uint32_t GlobalSetting::UBS_PRE_ALLOC_SYSTEM_FD_NUM = 45000; /* fd table pre-exp
 #define ENV_PRE_ALLOC_SYSTEM_FD_NUM "UBS_PRE_ALLOC_SYSTEM_FD_NUM"
 /* Deprecated env names (entries made internal / external entry removed, fields and defaults kept):
  * UBSOCKET_MONITOR_ENABLE, UBSOCKET_SPLIT_TRACE_ENABLE/BUF_CAPACITY/DRAIN_INTERVAL_MS/LEVEL,
- * UBSOCKET_ASYNC_CONNECTOR_ENABLE, UBSOCKET_SERVER_ASYNC_ENABLE, UBSOCKET_DEGRADE_ENABLE,
- * UBSOCKET_CLI_ENABLE, UBSOCKET_PROBE_ENABLE, UBSOCKET_BACKUP_LINK_ENABLE,
+ * UBSOCKET_DEGRADE_ENABLE,UBSOCKET_CLI_ENABLE, UBSOCKET_PROBE_ENABLE, UBSOCKET_BACKUP_LINK_ENABLE,
  * UBSOCKET_READV_UNLIMITED, UBSOCKET_UB_HANDSHAKE_MODE,
  * UBS_ASYNC_ACCEPT_ENABLE, UBS_ASYNC_CONNECTOR_THREAD_COUNT, UBS_ASYNC_ACCEPT_THREAD_NUM
  * (unified into UBS_CONNECTS_MODE / UBS_CONNECTS_POLL_THREAD_NUM) */
@@ -80,12 +76,10 @@ void GlobalSetting::AddRules() noexcept
 {
     /* int64 rule: name, required, min, max */
     Int64Rule rules_int64[] = {
-        {ENV_ASYNC_EPOLL, false, 1, 1L},
         {ENV_PROF_DUMP_INTERVAL_MIN, false, 1, 5},
         {ENV_TRACE_TIME, false, UBSOCKET_TRACE_TIME_MIN, UBSOCKET_TRACE_TIME_MAX},
         {ENV_TRACE_FILE_SIZE, false, UBSOCKET_TRACE_FILE_SIZE_MIN, UBSOCKET_TRACE_FILE_SIZE_MAX},
         {ENV_CONN_POLL_THREAD_NUM, false, 1, UINT32_MAX},
-        {ENV_SERVER_HANDLER_NUM_DEPRECATED, false, 1, UINT32_MAX},
         {ENV_PORT_COOLDOWN_SEC, false, 1, 300},
         {ENV_PRE_ALLOC_SYSTEM_FD_NUM, false, 0, 1048576},
     };
@@ -122,12 +116,6 @@ Result GlobalSetting::VerifySetting() noexcept
     /* set native tcp mode */
     if (UBS_ALLOWED_PROTOCOL == UBS_PROTOCOL_TCP) {
         UBS_NATIVE_TCP_MODE = true;
-    }
-
-    auto &validator = Validator::Instance();
-    if (!validator.Validate(ENV_ASYNC_EPOLL, (int64_t)UBS_EPOLL_ASYNC_THREAD_COUNT, "async_epoll_thread_count")) {
-        UBS_SLOG_ERR(validator.LastErrMsg());
-        return UBS_INVALID_PARAM;
     }
 
     UBS_VLOG_DEBUG("end");
@@ -223,10 +211,6 @@ Result GlobalSetting::LoadEnv() noexcept
         UBS_CONNECTS_MODE = ConnModeFromStr(strEnvValue);
     }
 
-    if (GetEnvAndValidate(ENV_ASYNC_EPOLL, envValue)) {
-        UBS_EPOLL_ASYNC_THREAD_COUNT = static_cast<int16_t>(envValue);
-    }
-
     if (GetEnvAndValidate(ENV_ENABLE_SHARE_JFR, strEnvValue)) {
         UBS_ENABLE_SHARE_JFR = Func::BoolFromStr(strEnvValue);
     }
@@ -250,9 +234,6 @@ Result GlobalSetting::LoadEnv() noexcept
 
     if (GetEnvAndValidate(ENV_CONN_POLL_THREAD_NUM, envValue)) {
         UBS_CONNECTS_POLL_THREAD_NUM = static_cast<uint32_t>(envValue);
-    } else if (GetEnvAndValidate(ENV_SERVER_HANDLER_NUM_DEPRECATED, envValue)) {
-        UBS_CONNECTS_POLL_THREAD_NUM = static_cast<uint32_t>(envValue);
-        UBS_VLOG_WARN("UBSOCKET_SERVER_ASYNC_HANDLER_NUM is deprecated, use UBS_CONNECTS_POLL_THREAD_NUM\n");
     }
 
     if (GetEnvAndValidate(ENV_PROF_ENABLE, strEnvValue)) {
