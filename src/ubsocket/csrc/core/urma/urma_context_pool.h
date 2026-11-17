@@ -217,6 +217,10 @@ ALWAYS_INLINE Result UrmaContextPool::Init() noexcept
         if (result != UBS_OK) {
             UBS_VLOG_ERR("Create urma context failed with dev name: %s, eid index: %d", iter.first.first.c_str(),
                          iter.first.second);
+            /* fail the init when any CreateContext fails: AddEidIndex entry failure means an
+             * invalid dev/eid config; AutoAddEidIndex entries are enumerated from the device
+             * and a failure is unexpected. Contexts already created will be released in UnInitInner() */
+            return result;
         }
 
         UBS_VLOG_TRACE("created context for device name(%s) eid index(%d) context id(%d)", iter.first.first.c_str(),
