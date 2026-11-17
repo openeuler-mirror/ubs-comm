@@ -78,28 +78,5 @@ ssize_t DataRx::ReadV(const SocketPtr &sock, const struct iovec *iov, int iovcnt
 
     return rx_ops_->ReadV(sock, iov, iovcnt, flags);
 }
-
-ssize_t DataRx::OutputErrorMagicNumber(const SocketPtr &sock, const struct iovec *iov, int iovcnt)
-{
-    if (protocol_negotiation_recv_size_ == 0) {
-        return 0;
-    }
-
-    ssize_t rx_total_len = 0;
-    int iov_idx = 0;
-    do {
-        size_t copy_size = iov[iov_idx].iov_len < protocol_negotiation_recv_size_ ? iov[iov_idx].iov_len :
-                                                                                    protocol_negotiation_recv_size_;
-        (void)memcpy(iov[iov_idx++].iov_base, (char *)&protocol_negotiation_ + protocol_negotiation_offset_, copy_size);
-        protocol_negotiation_recv_size_ -= copy_size;
-        protocol_negotiation_offset_ += copy_size;
-        rx_total_len += copy_size;
-    } while (protocol_negotiation_recv_size_ > 0 && iov_idx < iovcnt);
-
-    if (protocol_negotiation_recv_size_ == 0) {
-        sock->State(SOCK_STAT_RAW_ESTABLISHED);
-    }
-    return rx_total_len;
-}
 } // namespace ubs
 } // namespace ock

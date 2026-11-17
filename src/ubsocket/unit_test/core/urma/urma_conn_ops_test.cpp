@@ -186,8 +186,7 @@ static UrmaSocketPtr MakeTestUrmaSocket(int fd = TEST_FD)
     auto sock = MakeRef<UrmaSocket>(fd);
     sock->recv_buf_addr_ = 0;
     sock->send_buf_addr_ = 0;
-    sock->recv_buf_size_ = 0;
-    sock->send_buf_size_ = 0;
+    sock->conn_buf_size_ = 0;
     return sock;
 }
 
@@ -679,7 +678,7 @@ TEST_F(UrmaConnOpsTest, ServerDoWaitNegotiate_Happy_CreatesSocketAndStagesLocalS
     EXPECT_EQ(SOCK_CREATE_TYPE_ACCEPT, ops->sock_->create_type_);
     EXPECT_FALSE(ops->pending_send_buf_.empty());
     /* server 侧协商结果来自 req/本端 */
-    EXPECT_EQ(req.peer_version, ops->urma_sock_->GetPeerVersion());
+    EXPECT_EQ(req.peer_version, ops->peer_version_);
     GlobalMockObject::verify();
 }
 
@@ -811,7 +810,7 @@ TEST_F(UrmaConnOpsTest, ClientDoWaitPeerAck_Happy_CommitsAndReturnsDone)
     ConnectorOpsPtr conn_ops;
     auto ops = MakeClientOps(sock_ptr, conn_ops);
     ops->state_.store(ConnState::kWaitPeerAck, std::memory_order_release);
-    ops->peer_seg_ex_.node.eid.in4.addr = 42;
+    ops->peer_seg_ex_.ex.my_recv_buf.buf = 42;
     uint32_t peer_ack = 0;
     PushSendOk();
     PushRecvData(&peer_ack, sizeof(peer_ack));
@@ -823,7 +822,7 @@ TEST_F(UrmaConnOpsTest, ClientDoWaitPeerAck_Happy_CommitsAndReturnsDone)
     EXPECT_EQ(ConnState::kConnEstablished, ops->State());
     UrmaSocket *urma_sock = RefStaticCastToRaw<UrmaSocket>(sock_ptr);
     EXPECT_TRUE(urma_sock->IsBindRemote()); /* CommitRemotePeer 内 SetBindRemote(true) */
-    EXPECT_EQ(42u, urma_sock->GetPeerNode().eid.in4.addr);
+    EXPECT_EQ(42u, urma_sock->rmt_recv_buf_addr_);
     EXPECT_TRUE(urma_sock->FdDuplicated()) << "async connect success must drop the retain TCP fd";
 
     UrmaBackend::Instance().dev_null_fd_ = -1;

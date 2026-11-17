@@ -123,7 +123,7 @@ TEST_F(UrmaSocketTest, InitBufs_AllocateFail_ReturnsMallocFailed)
     MOCKER_CPP(&UrmaIoBufferPool::direct_allocate).stubs().will(returnValue(static_cast<void *>(nullptr)));
     auto sock = MakeRef<UrmaSocket>(TEST_FD);
     ASSERT_NE(nullptr, sock.Get());
-    EXPECT_EQ(UBS_MALLOC_FAILED, sock->InitBufs(16, 16));
+    EXPECT_EQ(UBS_MALLOC_FAILED, sock->InitBufs(16));
     GlobalMockObject::verify();
 }
 
@@ -158,7 +158,7 @@ TEST_F(UrmaSocketTest, ReceiveHandlersDispatchAndNotifyForSuccessfulInlineData)
     auto sock = MakeRef<UrmaSocket>(TEST_FD);
     sock->event_fd_ = 7;
     sock->recv_buf_addr_ = reinterpret_cast<uintptr_t>(g_mock_buf);
-    sock->recv_buf_size_ = sizeof(g_mock_buf);
+    sock->conn_buf_size_ = sizeof(g_mock_buf);
     auto *message = reinterpret_cast<UrmaCtrlMessage *>(g_mock_buf);
     message->head.sequence_no = 123;
 
@@ -190,7 +190,7 @@ TEST_F(UrmaSocketTest, ReceiveHandlersAcceptDeferredAndErrorResults)
 {
     auto sock = MakeRef<UrmaSocket>(TEST_FD);
     sock->recv_buf_addr_ = reinterpret_cast<uintptr_t>(g_mock_buf);
-    sock->recv_buf_size_ = sizeof(g_mock_buf);
+    sock->conn_buf_size_ = sizeof(g_mock_buf);
     auto *message = reinterpret_cast<UrmaCtrlMessage *>(g_mock_buf);
     message->head.sequence_no = 321;
 
@@ -217,7 +217,7 @@ TEST_F(UrmaSocketTest, ReceiveHandlersAcceptDeferredAndErrorResults)
 TEST_F(UrmaSocketTest, HandlePreWriteRejectsOffsetOutsideReceiveBuffer)
 {
     UrmaSocket sock(TEST_FD);
-    sock.recv_buf_size_ = UrmaSetting::URMA_SND_BUFF_ALLOC_UNIT;
+    sock.conn_buf_size_ = UrmaSetting::URMA_SND_BUFF_ALLOC_UNIT;
     sock.HandlePreWrite(WriteImmData{PRE_WRITE, 1});
 }
 
@@ -227,7 +227,7 @@ TEST_F(UrmaSocketTest, SendAcknowledgementsReleaseAllocatedBuffer)
     UrmaSocket sock(TEST_FD);
     sock.event_fd_ = 8;
     sock.send_buf_addr_ = reinterpret_cast<uintptr_t>(g_mock_buf);
-    sock.send_buf_size_ = TEST_CAPACITY;
+    sock.conn_buf_size_ = TEST_CAPACITY;
     auto rbTreeBuf = MakeRef<UrmaSockRbTreeBuf>(TEST_CAPACITY);
     sock.send_buf_ = RefConvert<UrmaSockRbTreeBuf, UrmaSockBuf>(rbTreeBuf);
 
@@ -276,7 +276,7 @@ TEST_F(UrmaSocketTest, SendAcknowledgementsRejectMismatchedOffsetAndSeq)
     UrmaSocket sock(TEST_FD);
     sock.event_fd_ = 8;
     sock.send_buf_addr_ = reinterpret_cast<uintptr_t>(g_mock_buf);
-    sock.send_buf_size_ = TEST_CAPACITY;
+    sock.conn_buf_size_ = TEST_CAPACITY;
     auto rbTreeBuf = MakeRef<UrmaSockRbTreeBuf>(TEST_CAPACITY);
     sock.send_buf_ = RefConvert<UrmaSockRbTreeBuf, UrmaSockBuf>(rbTreeBuf);
 
@@ -339,7 +339,7 @@ TEST_F(UrmaSocketTest, HandlePostWritePreservesDescriptorsWhenReleasedSlotIsReus
         Block block(nullptr, 0, 2);
         auto sock = MakeRef<UrmaSocket>(TEST_FD);
         sock->send_buf_addr_ = reinterpret_cast<uintptr_t>(storage.data());
-        sock->send_buf_size_ = capacity;
+        sock->conn_buf_size_ = capacity;
         auto *ring = new UrmaSockRingBuf(capacity);
         sock->send_buf_ = new UrmaSockContinuousBuf(ring, sock->send_buf_addr_);
 
@@ -413,7 +413,6 @@ TEST_F(UrmaSocketTest, StaleDuplicateAcksAreDroppedWithoutDoubleRelease)
     UrmaSocket sock(TEST_FD);
     sock.event_fd_ = 8;
     sock.send_buf_addr_ = reinterpret_cast<uintptr_t>(g_mock_buf);
-    sock.send_buf_size_ = TEST_CAPACITY;
     auto rbTreeBuf = MakeRef<UrmaSockRbTreeBuf>(TEST_CAPACITY);
     sock.send_buf_ = RefConvert<UrmaSockRbTreeBuf, UrmaSockBuf>(rbTreeBuf);
 
@@ -456,7 +455,6 @@ TEST_F(UrmaSocketTest, ReleasePendingTxMsgsReclaimsPendingBlockRefsAndSkipsSenti
 {
     UrmaSocket sock(TEST_FD);
     sock.send_buf_addr_ = reinterpret_cast<uintptr_t>(g_mock_buf);
-    sock.send_buf_size_ = TEST_CAPACITY;
     /* The fallback walks the ring's accounting frontiers, so a ring allocator exposing
      * them is required */
     auto ringBuf = MakeRef<UrmaSockRingBuf>(TEST_CAPACITY);
@@ -502,13 +500,11 @@ TEST_F(UrmaSocketTest, SegmentExchangeHelpersRejectMissingResourcesAndCommitPeer
     EXPECT_EQ(UBS_ERROR, sock.BuildLocalSegExInfo(info));
     EXPECT_EQ(UBS_ERROR, sock.ImportPeerSegments(info));
 
-    info.ex.my_send_buf.buf = 101;
     info.ex.my_recv_buf.buf = 202;
-    info.uasid = 303;
+    info.ex.seg_token = 303;
     sock.CommitRemotePeer(info);
-    EXPECT_EQ(101U, sock.rmt_send_buf_addr_);
     EXPECT_EQ(202U, sock.rmt_recv_buf_addr_);
-    EXPECT_EQ(303U, sock.remote_uasid_);
+    EXPECT_EQ(303U, sock.remote_user_tseg.token_id);
     EXPECT_TRUE(sock.IsBindRemote());
 }
 
@@ -537,10 +533,8 @@ TEST_F(UrmaSocketTest, ResourceHelpersHandleMissingContextAndClearReferences)
 
     auto device = MakeRef<UrmaDevice>("ut_dev", "", urma_device_attr_t{});
     sock.context_ = MakeRef<UrmaContext>(nullptr, device, urma_eid_info_t{});
-    sock.jfc_ = MakeRef<UrmaJfc>(EVENT_POLLING, nullptr, nullptr, sock.context_);
     sock.DestroyUrmaResources();
     EXPECT_EQ(nullptr, sock.context_.Get());
-    EXPECT_EQ(nullptr, sock.jfc_.Get());
 }
 
 TEST_F(UrmaSocketTest, CreateUrmaResourcesFailsOnSelectJfcAndMissingJettyPool)
@@ -614,13 +608,6 @@ TEST_F(UrmaSocketTest, ReadV_NoRecvBuf_ReturnsEnotconn)
     int ret = sock->ReadV(RefConvert<UrmaSocket, Socket>(sock), &iov, 1);
     EXPECT_EQ(-1, ret);
     EXPECT_EQ(ENOTCONN, errno);
-}
-
-TEST_F(UrmaSocketTest, PeerVersion_SetAndGet)
-{
-    UrmaSocket sock(TEST_FD);
-    sock.SetPeerVersion(0x040506);
-    EXPECT_EQ(0x040506u, sock.GetPeerVersion());
 }
 
 TEST_F(UrmaSocketTest, FetchAndReachEpollEvents_ClearsOnlyGivenBits)
@@ -947,7 +934,7 @@ static CloseTestEnv MakeBoundCloseEnv(bool withJetty = true, int fd = TEST_FD)
     env.sock = MakeRef<UrmaSocket>(fd);
     env.sock->SetSocketFlags(URMA_SOCKET_MASK_BIND_REMOTE);
     env.sock->send_buf_addr_ = reinterpret_cast<uintptr_t>(g_mock_buf);
-    env.sock->send_buf_size_ = CloseTestEnv::SEND_BUF_SIZE;
+    env.sock->conn_buf_size_ = CloseTestEnv::SEND_BUF_SIZE;
     env.sock->send_buf_ = new UrmaSockRingBuf(CloseTestEnv::SEND_BUF_SIZE);
     env.sock->rmt_recv_buf_addr_ = reinterpret_cast<uintptr_t>(g_mock_buf);
     if (withJetty) {

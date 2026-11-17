@@ -99,9 +99,6 @@ public:
     virtual ssize_t Recv(const SocketPtr &sock, void *buf, size_t len, int flags);
     virtual int GetSockOpt(int fd, int level, int optname, void *optval, socklen_t *optlen);
 
-    EventPoll *GetAddedEpollFd(epoll_data_t &data) const;
-    virtual void SetAddedEpollFd(EventPoll *fd, const epoll_data_t &data = {});
-
     void SetEvents(uint32_t events)
     {
         events_.store(events, std::memory_order_release);
@@ -110,16 +107,6 @@ public:
     uint32_t GetEvents() const
     {
         return events_.load(std::memory_order_acquire);
-    }
-
-    void SetEpollData(epoll_data_t data)
-    {
-        added_epoll_data_ = data;
-    }
-
-    epoll_data_t GetEpollData() const
-    {
-        return added_epoll_data_;
     }
 
     bool ExchangeWritableReady(bool b)
@@ -175,21 +162,19 @@ protected:
     static Result CreateConnectorOps(SocketType value, const SocketPtr &sock, ConnectorOps *&connector);
 
 protected:
-    DataTx tx_;                      /* take charge of send */
-    DataRx rx_;                      /* take charge of receive */
-    Acceptor *acceptor_ = nullptr;   /* acceptor of ubsocket */
-    Connector *connector_ = nullptr; /* connector of ubsocket */
-    EventPoll *added_epoll_fd_ = nullptr;
-    std::atomic<uint32_t> events_{0};        // 上层关注的 epoll events 事件
-    epoll_data_t added_epoll_data_ = {};     // 上层关注的 epoll data
-    std::atomic<bool> writable_ready_{true}; // 为 true 表示已经接收到对端的流控回复报文，可写
+    DataTx tx_;                              /* take charge of send */
+    DataRx rx_;                              /* take charge of receive */
+    Acceptor *acceptor_ = nullptr;           /* acceptor of ubsocket */
+    Connector *connector_ = nullptr;         /* connector of ubsocket */
+    EventPoll *pending_epoll_ = nullptr;     /* 建链中应用 epoll_ctl(ADD) 的 epoll；收尾时按最终类型注册 */
+    std::mutex pending_epoll_mutex_;         /* 保护 pending_epoll_*，应用线程与 poll 线程收尾并发 */
+    epoll_data_t pending_epoll_data_ = {};   /* 应用关注的 data（收尾注册时使用） */
 
-    std::mutex pending_epoll_mutex_; /* 保护 pending_epoll_*（应用线程 EpollCtlAdd 与 poll 线程收尾并发） */
-    EventPoll *pending_epoll_ = nullptr; /* 建链中应用 epoll_ctl(ADD) 的 epoll；收尾时按最终类型注册 */
-    uint32_t pending_epoll_events_ = 0;  /* 应用关注的 events（收尾注册时使用） */
-    epoll_data_t pending_epoll_data_ = {}; /* 应用关注的 data（收尾注册时使用） */
+    uint32_t pending_epoll_events_ = 0;      /* 应用关注的 events（收尾注册时使用）*/
+    std::atomic<uint32_t> events_{0};        /* 上层关注的 epoll events 事件 */
 
-    Statistics::StatsMgr stats_mgr_ = {};
+    Statistics::StatsMgr stats_mgr_ = {};    /* socket统计信息 */
+    std::atomic<bool> writable_ready_{true}; /* 为 true 表示已经接收到对端的流控回复报文，可写 */
 
     friend class DataTx;
     friend class DataRx;
@@ -250,18 +235,6 @@ ALWAYS_INLINE ssize_t SocketBase::ReadV(const SocketPtr &sock, const struct iove
     UBS_VLOG_TRACE("enter SocketBase::ReadV fd=%d, iovcnt=%d, iov[0]=(buf=%p, size=%zu) return %zd", sock->Fd(), iovcnt,
                    iov[0].iov_base, iov[0].iov_len, ret);
     return ret;
-}
-
-ALWAYS_INLINE EventPoll *SocketBase::GetAddedEpollFd(epoll_data_t &data) const
-{
-    data = added_epoll_data_;
-    return added_epoll_fd_;
-}
-
-ALWAYS_INLINE void SocketBase::SetAddedEpollFd(EventPoll *fd, const epoll_data_t &data)
-{
-    added_epoll_fd_ = fd;
-    added_epoll_data_ = data;
 }
 
 ALWAYS_INLINE int SocketBase::NotifyWritable()

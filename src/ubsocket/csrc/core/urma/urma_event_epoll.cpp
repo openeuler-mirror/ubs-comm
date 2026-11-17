@@ -469,7 +469,6 @@ int UrmaEventPoll::EpollCtlAdd(int fd, struct epoll_event *event)
         return ret;
     }
 
-    urma_sock->SetAddedEpollFd(nullptr, event->data);
     urma_sock->SetEvents(event->events);
     uint32_t notify_events = 0;
     if ((event->events & EPOLLOUT) && urma_sock->ExchangeWritableReady(false)) {
@@ -515,7 +514,6 @@ int UrmaEventPoll::EpollCtlMod(int fd, struct epoll_event *event)
     }
 
     urma_sock->SetEvents(event->events);
-    urma_sock->SetEpollData(event->data);
     uint32_t notify_events = 0;
     if ((event->events & EPOLLOUT) && urma_sock->ExchangeWritableReady(false)) {
         notify_events |= EPOLLOUT;
@@ -572,7 +570,6 @@ int UrmaEventPoll::EpollCtlDel(int fd)
     }
 
     urma_sock->SetEvents(0);
-    urma_sock->SetEpollData({});
     return 0;
 }
 

@@ -44,23 +44,20 @@ namespace urma {
  * 注意: fd >= kFdEpochTableSize 时 & 掩码会别名到另一 fd 的表项, 当前 ArraySet
  * 硬上限(65536)保证这类 fd 无法注册, 若未来放宽上限须同步扩表 */
 static constexpr uint32_t kFdEpochTableSize = 65536;
-static std::atomic<uint16_t> g_fd_cqe_epochs[kFdEpochTableSize];
+static std::atomic<uint8_t> g_fd_cqe_epochs[kFdEpochTableSize];
+
+static uint8_t NextFdGeneration(int fd) noexcept
+{
+    if (fd < 0) {
+        return 0;
+    }
+    return g_fd_cqe_epochs[static_cast<uint32_t>(fd) & (kFdEpochTableSize - 1)].fetch_add(
+        1, std::memory_order_relaxed);
+}
 
 UrmaSocket::UrmaSocket(int fd) noexcept
-    : SocketBase(fd, SocketType::SOCK_TYPE_URMA),
-      cqe_generation_((fd >= 0) ? g_fd_cqe_epochs[static_cast<uint32_t>(fd) & (kFdEpochTableSize - 1)].fetch_add(
-                                      1, std::memory_order_relaxed) :
-                                  0)
+    : SocketBase(fd, SocketType::SOCK_TYPE_URMA), cqe_generation_(NextFdGeneration(fd))
 {
-    empty_recv_sge_.addr = 0;
-    empty_recv_sge_.len = 0;
-    empty_recv_sge_.tseg = nullptr;
-    empty_recv_sge_.user_tseg = nullptr;
-
-    empty_recv_wr_.src.sge = &empty_recv_sge_;
-    empty_recv_wr_.src.num_sge = 1;
-    empty_recv_wr_.user_ctx = SenderCRContext{CTRL_DATA_RECEiVE, 0, fd, CqeGeneration()}.value;
-    empty_recv_wr_.next = nullptr;
     socket_flags = 0;
 
     remote_user_tseg.attr.bs.access = URMA_ACCESS_READ | URMA_ACCESS_WRITE | URMA_ACCESS_ATOMIC;
@@ -85,24 +82,22 @@ Result UrmaSocket::Initialize() noexcept
     return UBS_OK;
 }
 
-Result UrmaSocket::InitBufs(uint32_t send_kb, uint32_t recv_kb) noexcept
+Result UrmaSocket::InitBufs(uint32_t buf_kb) noexcept
 {
     if (send_buf_ != nullptr) {
         return UBS_OK; /* already allocated */
     }
-    send_buf_size_ = send_kb * 1024;
-    recv_buf_size_ = recv_kb * 1024;
+    conn_buf_size_ = buf_kb * 1024;
     /* wire buffer_offset is a 16-bit field in alloc-unit slots: cap each ring to the addressable range */
     const uint64_t max_ring_bytes = (1ULL << 16) * UrmaSetting::URMA_SND_BUFF_ALLOC_UNIT;
-    if (send_buf_size_ > max_ring_bytes || recv_buf_size_ > max_ring_bytes) {
-        UBS_SLOG_ERR("UrmaSocket: buffer size ("
-                     << send_buf_size_ << "/" << recv_buf_size_ << ") exceeds wire offset addressing limit "
-                     << max_ring_bytes << " bytes (16bit x alloc_unit=" << UrmaSetting::URMA_SND_BUFF_ALLOC_UNIT
-                     << ")");
+    if (conn_buf_size_ > max_ring_bytes) {
+        UBS_SLOG_ERR("UrmaSocket: buffer size("
+                     << conn_buf_size_ << ") exceeds wire offset addressing limit " << max_ring_bytes
+                     << " bytes (16bit x alloc_unit=" << UrmaSetting::URMA_SND_BUFF_ALLOC_UNIT << ")");
         return UBS_ERROR;
     }
 
-    auto buffer = UrmaBackend::Instance().GetAllocator()->direct_allocate(recv_buf_size_ + send_buf_size_);
+    auto buffer = UrmaBackend::Instance().GetAllocator()->direct_allocate(conn_buf_size_ * 2U);
     if (UNLIKELY(buffer == nullptr)) {
         UBS_SLOG_ERR("UrmaSocket: malloc buf failed, fd=" << raw_socket_);
         send_buf_addr_ = 0;
@@ -110,9 +105,9 @@ Result UrmaSocket::InitBufs(uint32_t send_kb, uint32_t recv_kb) noexcept
         return UBS_MALLOC_FAILED;
     }
     recv_buf_addr_ = reinterpret_cast<uintptr_t>(buffer);
-    send_buf_addr_ = recv_buf_addr_ + recv_buf_size_;
+    send_buf_addr_ = recv_buf_addr_ + conn_buf_size_;
 
-    UrmaSockBuf *base_ring_buf = new (std::nothrow) UrmaSockRingBuf(send_buf_size_);
+    UrmaSockBuf *base_ring_buf = new (std::nothrow) UrmaSockRingBuf(conn_buf_size_);
     if (UNLIKELY(base_ring_buf == nullptr)) {
         UBS_SLOG_ERR("UrmaSocket: ringbuf alloc failed, fd=" << raw_socket_);
         UrmaBackend::Instance().GetAllocator()->direct_release(buffer);
@@ -164,7 +159,6 @@ UrmaSocket::DetachedUrmaResources UrmaSocket::DetachUrmaResources(bool include_i
     jetty_ = nullptr;
     res.context = std::move(context_);
     context_ = nullptr;
-    jfc_ = nullptr;
     local_ctrl_target_seg_ = nullptr;
 
     if (include_io_buffers) {
@@ -213,7 +207,7 @@ void UrmaSocket::OnLocalClose() noexcept
 {
     /* 在 fd 从 ArraySet 摘除前标记 retired：关闭收尾阶段晚到的 CQE 可安全降级 */
     UrmaBackend::Instance().MarkFdRetired(raw_socket_);
-    locally_closed_.store(true, std::memory_order_release);
+    MergeLocalCloseState(LocalCloseState::SHUT_RDWR);
 }
 
 /* 对端状态推进: 终态 (CLOSED/RESET) 吸收后续事件, 其余按偏序前进。
@@ -456,7 +450,8 @@ Result UrmaSocket::CreateUrmaResources()
         return UBS_ERROR;
     }
 
-    auto ret = UrmaBackend::Instance().GetPollerSet()->SelectJfc(context_, jfc_);
+    UrmaJfcPtr jfc;
+    auto ret = UrmaBackend::Instance().GetPollerSet()->SelectJfc(context_, jfc);
     if (ret != UBS_OK) {
         UBS_SLOG_ERR("UrmaSocket: SelectPoller failed, fd=" << raw_socket_);
         return ret;
@@ -475,7 +470,7 @@ Result UrmaSocket::CreateUrmaResources()
                                    UINT8_MAX :
                                    static_cast<uint8_t>(UrmaSetting::UBS_LINK_PRIORITY);
 
-    ret = jetty_pool->AcquireJetty(jfc_, jetty_options, jetty_);
+    ret = jetty_pool->AcquireJetty(jfc, jetty_options, jetty_);
     if (ret != UBS_OK) {
         UBS_SLOG_ERR("UrmaSocket: create jetty from pool failed, fd=" << raw_socket_);
         return ret;
@@ -502,11 +497,6 @@ void UrmaSocket::DestroyUrmaResources()
 bool UrmaSocket::IsBindRemote()
 {
     return (socket_flags.load(std::memory_order_acquire) & URMA_SOCKET_MASK_BIND_REMOTE) != 0;
-}
-
-bool UrmaSocket::CanKeepAlive() noexcept
-{
-    return IsBindRemote() && !IsPeerClosed() && !IsPeerReset() && !locally_closed_.load(std::memory_order_acquire);
 }
 
 int UrmaSocket::NotifySocketReadable()
@@ -585,7 +575,7 @@ void UrmaSocket::HandlePreWrite(const WriteImmData &imm)
     PROF_START(_URMA_IMM_REACH_PROC);
     auto rdma_rx_ops = reinterpret_cast<UrmaRxOps *>(rx_.GetRxOps());
     auto recv_ctl_off = static_cast<uint32_t>(imm.ubsocket.buffer_offset * UrmaSetting::URMA_SND_BUFF_ALLOC_UNIT);
-    if (UNLIKELY(recv_ctl_off >= recv_buf_size_)) {
+    if (UNLIKELY(recv_ctl_off >= conn_buf_size_)) {
         UBS_VLOG_ERR("socket fd(%d) receive invalid imm(opcode: %u, off:%u) off_by_bytes: %u", raw_socket_,
                      static_cast<unsigned>(imm.ubsocket.opcode), static_cast<unsigned>(imm.ubsocket.buffer_offset),
                      recv_ctl_off);
@@ -671,7 +661,7 @@ UrmaMessageHead *UrmaSocket::ValidateAckSlot(const WriteImmData &imm, bool expec
         static_cast<uint64_t>(imm.ubsocket.buffer_offset) * UrmaSetting::URMA_SND_BUFF_ALLOC_UNIT;
     /* Out-of-range slot: reachable only when the two ends' imm layout/version mismatch
      * (mixed-version deployment) or the peer data is corrupted */
-    if (UNLIKELY(send_offset + sizeof(UrmaCtrlMessage) > send_buf_size_)) {
+    if (UNLIKELY(send_offset + sizeof(UrmaCtrlMessage) > conn_buf_size_)) {
         UBS_VLOG_ERR("socket(%d) drop ack: offset(%llu) outside send buffer", raw_socket_,
                      static_cast<unsigned long long>(send_offset));
         return nullptr;
@@ -744,7 +734,7 @@ void UrmaSocket::HandleWriteInBand(const WriteImmData &imm)
     PROF_START(_URMA_IMM_REACH_PROC);
     auto urma_rx_ops = reinterpret_cast<UrmaRxOps *>(rx_.GetRxOps());
     const auto recv_offset = static_cast<uint64_t>(imm.ubsocket.buffer_offset) * UrmaSetting::URMA_SND_BUFF_ALLOC_UNIT;
-    if (UNLIKELY(recv_offset + sizeof(UrmaCtrlMessage) > recv_buf_size_)) {
+    if (UNLIKELY(recv_offset + sizeof(UrmaCtrlMessage) > conn_buf_size_)) {
         UBS_VLOG_ERR("socket fd(%d) receive invalid imm(opcode: %u, off:%u) off_by_bytes: %llu", raw_socket_,
                      static_cast<unsigned>(imm.ubsocket.opcode), static_cast<unsigned>(imm.ubsocket.buffer_offset),
                      static_cast<unsigned long long>(recv_offset));
@@ -843,9 +833,9 @@ Result UrmaSocket::DoExchangeSocketResources(bool send_first)
     }
 
     local.ex.my_send_buf.buf = send_buf_addr_;
-    local.ex.my_send_buf.size = send_buf_size_;
+    local.ex.my_send_buf.size = conn_buf_size_;
     local.ex.my_recv_buf.buf = recv_buf_addr_;
-    local.ex.my_recv_buf.size = recv_buf_size_;
+    local.ex.my_recv_buf.size = conn_buf_size_;
     local.ex.raw_jetty_id = jetty_->RawJettyId();
     // token交换需要安全通道，当前需约束在安全网络下
     local.ex.jetty_token = jetty_->Token();
@@ -866,7 +856,7 @@ Result UrmaSocket::DoExchangeSocketResources(bool send_first)
     UBS_VLOG_TRACE(
         "send buf(0x%lx, %u) recv buf(0x%lx, %u) jetty-id(eid=(%lx:%lx), uasid=%u, id=%u) "
         "seg(start_ptr=0x%lx, seg(va=0x%lx, len=%lu, attr=%x, token_id=%u), user_ctx=0x%lx, mva=0x%lx, token_id=%p",
-        send_buf_addr_, send_buf_size_, recv_buf_addr_, recv_buf_size_, local.ex.raw_jetty_id.eid.in6.subnet_prefix,
+        send_buf_addr_, conn_buf_size_, recv_buf_addr_, conn_buf_size_, local.ex.raw_jetty_id.eid.in6.subnet_prefix,
         local.ex.raw_jetty_id.eid.in6.interface_id, local.ex.raw_jetty_id.uasid, local.ex.raw_jetty_id.id,
         local.pool_start_addr, local_seg->seg.ubva.va, local_seg->seg.len, local_seg->seg.attr, local_seg->seg.token_id,
         local_seg->user_ctx, local_seg->mva, local_seg->token_id);
@@ -877,13 +867,7 @@ Result UrmaSocket::DoExchangeSocketResources(bool send_first)
      * 原先在 exchange 收尾（收到对端 ack）才挂，高并发建链风暴下本端收尾被拖慢超过 RNR 重试窗口时，
      * 对端首包无 recv WR 可用 → status=10(RNR耗尽) → context 熔断 300s → 全量降级 TCP */
     if (jetty_->IsDedicated()) {
-        empty_recv_sge_.tseg = local_seg;
-        PostEmptyRecvWorkerRecords(CalcJfrDepth());
-    } else {
-        /* Recv WRs are prefilled in shared jetty pool's initialization
-         * Here just setup empty_recv_seg_ and empty_recv_wr_ */
-        empty_recv_sge_.tseg = local_seg;
-        empty_recv_wr_.user_ctx = 0;
+        PostEmptyRecvWorkerRecords(local_seg, CalcJfrDepth());
     }
 
     if (send_first) {
@@ -933,12 +917,9 @@ Result UrmaSocket::DoExchangeSocketResources(bool send_first)
 
     {
         std::lock_guard<std::mutex> guard(ctrl_mutex_);
-        rmt_send_buf_addr_ = peer.ex.my_send_buf.buf;
         rmt_recv_buf_addr_ = peer.ex.my_recv_buf.buf;
-        remote_uasid_ = peer.uasid;
         remote_user_tseg.token_id = peer.ex.seg_token;
         remote_user_tseg.token_value.token = peer.ex.seg_token;
-        peer_node_ = peer.node;
         auto shared = SharedJetty();
         if (shared != nullptr) {
             shared->SetPeerFd(peer.ex.local_fd);
@@ -957,11 +938,28 @@ CLEAN_URMA_RESOURCE:
     return ack_ret;
 }
 
-void UrmaSocket::PostEmptyRecvWorkerRecords(uint32_t count)
+void UrmaSocket::PostEmptyRecvWorkerRecords(urma_target_seg_t *seg, uint32_t count) noexcept
 {
+    seg = (seg != nullptr) ? seg : local_ctrl_target_seg_;
+    if (UNLIKELY(seg == nullptr)) {
+        UBS_SLOG_ERR("Failed to post recv wr for seg is null");
+        return;
+    }
+    urma_sge_t sge = {};
+    sge.addr = 0;
+    sge.len = 0;
+    sge.tseg = seg;
+    sge.user_tseg = nullptr;
+
+    urma_jfr_wr_t wr = {};
+    wr.src.sge = &sge;
+    wr.src.num_sge = 1;
+    wr.user_ctx = jetty_->IsDedicated() ? SenderCRContext{CTRL_DATA_RECEiVE, 0, raw_socket_, cqe_generation_}.value : 0;
+    wr.next = nullptr;
+
     urma_jfr_wr_t *bad_wr = nullptr;
     for (auto i = 0U; i < count; i++) {
-        if (jetty_->PostRecvWr(&empty_recv_wr_, &bad_wr) != URMA_SUCCESS) {
+        if (jetty_->PostRecvWr(&wr, &bad_wr) != URMA_SUCCESS) {
             UBS_SLOG_ERR("[URMA_API] Failed to post recv wr for WRITE_IMM failed with index: " << i);
         }
     }
@@ -978,9 +976,9 @@ Result UrmaSocket::BuildLocalSegExInfo(UrmaSockSegExInfo &local) noexcept
 
     auto allocator = UrmaBackend::Instance().GetAllocator();
     local.ex.my_send_buf.buf = send_buf_addr_;
-    local.ex.my_send_buf.size = send_buf_size_;
+    local.ex.my_send_buf.size = conn_buf_size_;
     local.ex.my_recv_buf.buf = recv_buf_addr_;
-    local.ex.my_recv_buf.size = recv_buf_size_;
+    local.ex.my_recv_buf.size = conn_buf_size_;
     local.ex.raw_jetty_id = jetty_->RawJettyId();
     /* token 交换需要安全通道，当前需约束在安全网络下 */
     local.ex.jetty_token = jetty_->Token();
@@ -1024,14 +1022,8 @@ Result UrmaSocket::ImportPeerSegments(const UrmaSockSegExInfo &peer) noexcept
         shared->SetPeerGen(peer.ex.local_gen);
     }
     if (jetty_->IsDedicated() && local_ctrl_target_seg_ != nullptr) {
-        empty_recv_sge_.tseg = local_ctrl_target_seg_;
         /* 异步路径: 预投深度见 DoExchangeSocketResources 处注释 */
-        PostEmptyRecvWorkerRecords(CalcJfrDepth());
-    } else if (!jetty_->IsDedicated() && local_ctrl_target_seg_ != nullptr) {
-        /* Recv WRs are prefilled in shared jetty pool's initialization
-        * Here just setup empty_recv_seg_ and empty_recv_wr_ */
-        empty_recv_sge_.tseg = local_ctrl_target_seg_;
-        empty_recv_wr_.user_ctx = 0;
+        PostEmptyRecvWorkerRecords(local_ctrl_target_seg_, CalcJfrDepth());
     }
     return UBS_OK;
 }
@@ -1039,12 +1031,9 @@ Result UrmaSocket::ImportPeerSegments(const UrmaSockSegExInfo &peer) noexcept
 void UrmaSocket::CommitRemotePeer(const UrmaSockSegExInfo &peer) noexcept
 {
     std::lock_guard<std::mutex> guard(ctrl_mutex_);
-    rmt_send_buf_addr_ = peer.ex.my_send_buf.buf;
     rmt_recv_buf_addr_ = peer.ex.my_recv_buf.buf;
-    remote_uasid_ = peer.uasid;
     remote_user_tseg.token_id = peer.ex.seg_token;
     remote_user_tseg.token_value.token = peer.ex.seg_token;
-    peer_node_ = peer.node;
     if (jetty_ != nullptr) {
         auto shared = SharedJetty();
         if (shared != nullptr) {
