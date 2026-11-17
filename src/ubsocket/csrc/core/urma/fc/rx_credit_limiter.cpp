@@ -14,13 +14,11 @@
 #include <new>
 #include <utility>
 
+#include "common/ubsocket_logger.h"
+
 namespace ock {
 namespace ubs {
 namespace urma {
-
-namespace {
-constexpr uint32_t DEFAULT_CREDIT_LIMIT = 128;
-}
 
 RxCreditLimiter &RxCreditLimiter::Instance() noexcept
 {
@@ -42,19 +40,19 @@ uint64_t RxCreditLimiter::NewIdentity() noexcept
 
 void RxCreditLimiter::Configure(bool enabled, uint32_t limit) noexcept
 {
-    limit_.store(limit != 0 ? limit : DEFAULT_CREDIT_LIMIT, std::memory_order_relaxed);
+    limit_ = limit;
     used_.store(0, std::memory_order_relaxed);
-    enabled_.store(enabled, std::memory_order_release);
+    enabled_ = enabled;
 }
 
 uint32_t RxCreditLimiter::Acquire(uint32_t want) noexcept
 {
-    if (!enabled_.load(std::memory_order_relaxed)) {
+    if (!enabled_) {
         return want;
     }
     uint32_t used = used_.load(std::memory_order_relaxed);
     for (;;) {
-        const uint32_t limit = limit_.load(std::memory_order_relaxed);
+        const uint32_t limit = limit_;
         if (used >= limit) {
             return 0;
         }
@@ -68,12 +66,15 @@ uint32_t RxCreditLimiter::Acquire(uint32_t want) noexcept
 
 void RxCreditLimiter::Release(uint32_t count) noexcept
 {
-    if (count == 0 || !enabled_.load(std::memory_order_relaxed)) {
+    if (count == 0 || !enabled_) {
         return;
     }
     uint32_t used = used_.load(std::memory_order_relaxed);
     for (;;) {
-        /* 下溢属于记账 bug: 钳到 0, 不崩溃。 */
+        /* 下溢属于记账 bug: 打错误日志并钳到 0, 不崩溃。 */
+        if (used < count) {
+            UBS_VLOG_ERR("rx credit accounting underflow: used(%u) < release(%u), clamp to 0", used, count);
+        }
         const uint32_t next = (used >= count) ? (used - count) : 0;
         if (used_.compare_exchange_weak(used, next, std::memory_order_acq_rel, std::memory_order_relaxed)) {
             break;
@@ -135,12 +136,6 @@ void RxCreditLimiter::DrainOwnThread() noexcept
     if (drain == nullptr || waiting_.load(std::memory_order_acquire) == 0) {
         return;
     }
-    /* 防重入: drain 回调内部可能再次触发 Release/Pump。 */
-    static thread_local bool in_drain = false;
-    if (in_drain) {
-        return;
-    }
-    in_drain = true;
 
     std::vector<Waiter> mine;
     {
@@ -158,7 +153,6 @@ void RxCreditLimiter::DrainOwnThread() noexcept
             Unpark(waiter.fd, waiter.identity);
         }
     }
-    in_drain = false;
 }
 
 void RxCreditLimiter::Pump() noexcept

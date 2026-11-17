@@ -94,7 +94,7 @@ int32_t FcEventPollWaitMs(bool fcEnabled) noexcept
     return -1;
 }
 
-int32_t FcEventAdapter::PollerWaitTimeoutMs() noexcept
+int32_t FcEventAdapter::GetPollerWaitTimeoutMs() noexcept
 {
     /* 见 FcEventPollWaitMs: 流控开启的 POLLER 模式有界兜底, 其余无限期。 */
     return FcEventPollWaitMs(RxCreditLimiter::Instance().Enabled());

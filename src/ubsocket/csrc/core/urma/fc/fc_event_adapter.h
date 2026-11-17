@@ -29,10 +29,10 @@ class UrmaAggPollerSet;
  *  - notify: 通知读侧 (EPOLL 模式);
  *  - wakeOwners: 定向唤醒属主 poller (POLLER 多 poller 模式, 经
  *    UrmaAggPollerSet::WakeOwners, 依托 poller 的环回唤醒通道)。
- * 另提供 poller 空闲节拍回调 (PollerWaitTimeoutMs/PollerWaitTimeoutTick), 由宿主
- * 经启动选项注册进 poller——poller 自身不感知流控。Init 在 UrmaBackend::Init 中、
- * poller set 就绪后调用一次; UnInit 在 UnInitInner 早期调用 (先于停 poller, 摘除
- * 全部钩子, 避免拆链期的信用归还再回调到 socket 层)。
+ * 另提供 poller 空闲节拍配置与回调: GetPollerWaitTimeoutMs 在启动时直接取值,
+ * PollerWaitTimeoutTick 经启动选项注册——poller 自身不感知流控。Init 在
+ * UrmaBackend::Init 中、poller set 就绪后调用一次; UnInit 在 UnInitInner 早期调用
+ * (先于停 poller, 摘除全部钩子, 避免拆链期的信用归还再回调到 socket 层)。
  */
 
 /*
@@ -50,8 +50,8 @@ public:
     static int NotifyHook(int fd) noexcept;
     static bool WakeOwnersHook(const std::vector<std::thread::id> &owners) noexcept;
 
-    /* poller 空闲节拍回调 (经 UrmaPollerTickHooks 注册, 见 urma_poller_agg.h)。 */
-    static int32_t PollerWaitTimeoutMs() noexcept;
+    /* poller 空闲节拍: 启动时获取等待超时, 并注册超时动作 (见 urma_poller_agg.h)。 */
+    static int32_t GetPollerWaitTimeoutMs() noexcept;
     static void PollerWaitTimeoutTick() noexcept;
 
 private:

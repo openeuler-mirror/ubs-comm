@@ -27,14 +27,13 @@ namespace urma {
  * Aggregated poller, aggregate multiple jfc(s)
  */
 /*
- * Poller 空闲节拍钩子 (对齐 cqe_handler 的注册模式): poller 不感知上层机制,
- * 由宿主在启动选项中注入。两个回调均可空——空则无限期阻塞/超时无动作。
- * - wait_timeout_ms: 每轮阻塞等待前调用, 返回有界超时毫秒数, -1 为无限期;
- * - on_wait_timeout: 等待超时 (wait 返回 0) 时调用, 驱动挂起在本线程上的工作。
- * 注册发生在 poller 线程创建之前 (无数据竞争); 回调体自行查询上层实时状态。
+ * Poller 空闲节拍配置: poller 不感知上层机制, 由宿主在启动选项中注入。
+ * - wait_timeout_ms: 阻塞等待的超时毫秒数, -1 为无限期;
+ * - on_wait_timeout: 等待超时 (wait 返回 0) 时调用, 驱动挂起在本线程上的工作, 可空。
+ * 配置发生在 poller 线程创建之前, 无数据竞争。
  */
 struct UrmaPollerTickHooks {
-    int32_t (*wait_timeout_ms)() = nullptr;
+    int32_t wait_timeout_ms = -1;
     void (*on_wait_timeout)() = nullptr;
 };
 

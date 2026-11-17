@@ -52,12 +52,14 @@ public:
     /* 全进程单调递增的连接令牌。 */
     static uint64_t NewIdentity() noexcept;
 
-    /* startup-only: 设定开关与初始上限, 先于任何流量调用。 */
+    /* startup-only: 设定开关与初始上限 (limit 由 UrmaSetting 校验为 [64, 32K], 直接采用)。
+     * 必须在所有 poller/连接线程启动前调用 (见 UrmaBackend::Init step2.5), 之后这两个值
+     * 只读, 故用普通成员。 */
     void Configure(bool enabled, uint32_t limit) noexcept;
 
     bool Enabled() const noexcept
     {
-        return enabled_.load(std::memory_order_relaxed);
+        return enabled_;
     }
 
     /* 申请 want 个信用, 返回实际授予量 [0, want]; 0 表示信用耗尽。关闭时直接授予 want。 */
@@ -100,10 +102,12 @@ private:
 
     RxCreditLimiter() = default;
 
-    /* 高频 CAS 的启用标记与计数独占一行, 避免与下面的 mutex_/waiters_ 伪共享。 */
-    alignas(64) std::atomic<bool> enabled_{false};
+    /* enabled_/limit_ 只由 Configure 在启动期写入 (早于任何 poller/连接线程), 此后只读,
+     * 故用普通成员。本行与下面的 mutex_/waiters_ 分开, 避免伪共享; used_ 是唯一的跨线程
+     * 记账点, waiting_ 供无锁路径判断是否需要唤醒, 两者必须 atomic。 */
+    alignas(64) bool enabled_{false};
     std::atomic<uint32_t> used_{0};
-    std::atomic<uint32_t> limit_{0};
+    uint32_t limit_{0};
     std::atomic<uint32_t> waiting_{0};
     std::atomic<DrainFn> drain_{nullptr};
     std::atomic<NotifyFn> notify_{nullptr};

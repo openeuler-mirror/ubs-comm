@@ -351,8 +351,7 @@ bool UrmaSharedJfcAggPollerWithThread::Wakeup() noexcept
     auto ret = wakeup_jetty_->PostSendWr(&wr, &bad_wr);
     if (UNLIKELY(ret != URMA_SUCCESS)) {
         /* 未送达: 返回 false 让调用方回滚唤醒标记, 下次释放重试 (另有空闲节拍兜底)。 */
-        UBS_VLOG_ERR("[URMA_API] Failed to post wakeup message for poller(%d), ret: %d, errno: %d", index_, ret,
-                     errno);
+        UBS_VLOG_ERR("[URMA_API] Failed to post wakeup message for poller(%d), ret: %d, errno: %d", index_, ret, errno);
         return false;
     }
     /* 已送达。环回 send 消耗了预投的 recv WR, 立即补投一个 (稳态深度 1):
@@ -445,13 +444,11 @@ void UrmaSharedJfcAggPollerWithThread::EventPoll() noexcept
     for (auto &ackCnt : ack) {
         ackCnt = 1;
     }
-    /* 空闲节拍钩子: 等待超时与超时动作均由注册方决定 (poller 不感知上层机制);
-     * 未注册则维持无限期阻塞、超时无动作。超时兜底语义见 FcEventPollWaitMs。 */
+    /* 空闲节拍: 等待超时在启动时确定, 超时动作由注册方决定 (poller 不感知上层机制);
+     * 未注册动作则超时无操作。超时兜底语义见 FcEventPollWaitMs。 */
     while (!stopping_) {
         try {
-            const int32_t waitMs =
-                tick_hooks_.wait_timeout_ms != nullptr ? tick_hooks_.wait_timeout_ms() : -1;
-            auto cnt = UrmaApi::urma_wait_jfc(jfce_->GetRawJfce(), jfc_cnt, waitMs, ev_jfc);
+            auto cnt = UrmaApi::urma_wait_jfc(jfce_->GetRawJfce(), jfc_cnt, tick_hooks_.wait_timeout_ms, ev_jfc);
             /*
              * Ack the returned jfc events before any early exit. The loopback wakeup message is a
              * real jfc event; if it is left unacked, urma_delete_jfc later fails with

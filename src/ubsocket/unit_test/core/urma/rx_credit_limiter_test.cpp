@@ -98,7 +98,7 @@ TEST_F(TestRxCreditLimiter, AcquireTruncatesToAvailable)
     EXPECT_EQ(limiter.Acquire(4), 4U);
     EXPECT_EQ(limiter.Acquire(8), 6U); /* 只剩 6 */
     EXPECT_EQ(limiter.Acquire(1), 0U); /* 已耗尽 */
-    limiter.Release(10); /* 归还本次借出的全部 10 个(4+6) */
+    limiter.Release(10);               /* 归还本次借出的全部 10 个(4+6) */
     EXPECT_EQ(limiter.Acquire(10), 10U);
 }
 
@@ -109,14 +109,6 @@ TEST_F(TestRxCreditLimiter, ReleaseBelowZeroIsClamped)
     EXPECT_EQ(limiter.Acquire(8), 8U);
     limiter.Release(100); /* 下溢钳到 0 */
     EXPECT_EQ(limiter.Acquire(8), 8U);
-}
-
-TEST_F(TestRxCreditLimiter, ConfigureZeroLimitFallsBackToDefault)
-{
-    auto &limiter = RxCreditLimiter::Instance();
-    limiter.Configure(true, 0);
-    EXPECT_EQ(limiter.Acquire(128), 128U);
-    EXPECT_EQ(limiter.Acquire(1), 0U);
 }
 
 TEST_F(TestRxCreditLimiter, NewIdentityIsMonotonic)
