@@ -44,16 +44,13 @@ protected:
         }
 
         printf("\nSupported options:\n");
-        std::cout << "  " << std::left << std::setw(10) << "-v" << "print version" << std::endl;
-        std::cout << "  " << std::left << std::setw(10) << "-h" << "print help tips" << std::endl;
+        std::cout << "  " << std::left << std::setw(10) << "-v"
+                  << "print version" << std::endl;
+        std::cout << "  " << std::left << std::setw(10) << "-h"
+                  << "print help tips" << std::endl;
 
         return 0;
     }
 };
-
-static SubCommand *CreateHelp(const ParamMap &params)
-{
-    return new (std::nothrow) SubCommandHelp(SUB_CMD_MINUS_H, params);
-}
 } // namespace golden
 #endif // UBS_COMM_GOLDEN_CMD_HELP_H

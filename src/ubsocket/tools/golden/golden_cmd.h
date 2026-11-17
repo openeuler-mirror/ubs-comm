@@ -28,7 +28,8 @@ public:
         return name_;
     }
 
-    int Execute() noexcept;
+    /* Lifecycle entry implemented by the base class; subcommands may only override the Do* stages. */
+    virtual int Execute() noexcept final;
 
 protected:
     virtual void SetRules() noexcept {}
@@ -42,11 +43,32 @@ protected:
 
     virtual int DoExecute() noexcept = 0;
 
+    int InitUbsocket(const std::string &protocol) noexcept;
+
 protected:
     std::string name_;
     ParamMap params_;
     ParamRuleMap param_rules_;
     std::vector<std::string> example_;
+};
+
+/*
+ * ubsocket resource release guard: calls ubsocket_uninit() uniformly on scope exit.
+ * Symmetric with the initialization done by each subcommand's DoInitialize() via
+ * InitUbsocket(); ubsocket_uninit() is idempotent, so it is a safe no-op for uninitialized
+ * cases such as -h/-v, and also finalizes show/conn which initialize UrmaBackend directly.
+ */
+class UbsocketReleaseGuard {
+public:
+    UbsocketReleaseGuard() noexcept = default;
+
+    ~UbsocketReleaseGuard()
+    {
+        ubsocket_uninit();
+    }
+
+    UbsocketReleaseGuard(const UbsocketReleaseGuard &) = delete;
+    UbsocketReleaseGuard &operator=(const UbsocketReleaseGuard &) = delete;
 };
 
 inline int SubCommand::Execute() noexcept
@@ -71,6 +93,14 @@ inline int SubCommand::Execute() noexcept
 
     /* step3: do initialization */
     LOG_DEBUG("initialize cmd");
+    /*
+     * From here on we enter a lifecycle that must reclaim ubsocket resources: the guard calls
+     * ubsocket_uninit() uniformly on scope exit, covering DoInitialize() failure rollback and
+     * early returns from DoExecute(). Initialization itself is done by subcommands in
+     * DoInitialize() via InitUbsocket(), so both sides live in the subcommand lifecycle and no
+     * longer leak into main().
+     */
+    UbsocketReleaseGuard ubsocket_release_guard;
     auto inited = DoInitialize();
     if (inited != 0) {
         std::cout << "Initialize sub command '" << name_ << "' failed" << std::endl;
@@ -80,6 +110,26 @@ inline int SubCommand::Execute() noexcept
     /* step4: execute command */
     LOG_DEBUG("execute");
     return DoExecute();
+}
+
+inline int SubCommand::InitUbsocket(const std::string &protocol) noexcept
+{
+    u_init_options_t options;
+    if (ubsocket_init_options(&options) != 0) {
+        std::cout << "Inner error: set ubsocket options failed" << std::endl;
+        return -1;
+    }
+
+    /* set options */
+    options.allowed_protocol = Func::ProtocolFromString(protocol);
+
+    /* init ubsocket */
+    if (ubsocket_init(&options) != 0) {
+        std::cout << "Inner error: initialize ubsocket failed" << std::endl;
+        return -1;
+    }
+
+    return 0;
 }
 
 inline int SubCommand::DoPrintHelp() noexcept
@@ -151,7 +201,7 @@ inline int SubCommand::DoParamByRule() noexcept
 /******************************/
 /* sub command registry       */
 /******************************/
-using SubCommandCreateFunc = SubCommand *(*)(const ParamMap &params);
+using SubCommandCreateFunc = SubCommand *(*)(const std::string &name, const ParamMap &params);
 
 class SubCommandRegistry {
 public:
@@ -162,20 +212,26 @@ public:
     }
 
     /**
-     * @brief Get the create command function for execution
-     *
-     * @param name         [in] name of sub command
-     * @return func to create the sub command
-     */
-    SubCommandCreateFunc GetCommandCreateFunc(const std::string &name) noexcept;
-
-    /**
-     * @brief Register a create sub command func to this registry
+     * @brief Register a sub command type, the object is created on demand by this registry
      *
      * @param name         [in] name of the sub command
-     * @param func         [in] create func of the sub command
      */
-    void RegisterSubCommand(const std::string &name, SubCommandCreateFunc func) noexcept;
+    template <typename T>
+    void RegisterSubCommand(const std::string &name) noexcept
+    {
+        DoRegister(name, [](const std::string &cmdName, const ParamMap &params) -> SubCommand * {
+            return new (std::nothrow) T(cmdName, params);
+        });
+    }
+
+    /**
+     * @brief Create the sub command object of this name
+     *
+     * @param name         [in] name of sub command
+     * @param params       [in] params of sub command
+     * @return the sub command object, nullptr if not registered
+     */
+    SubCommand *Create(const std::string &name, const ParamMap &params) noexcept;
 
     /**
      * @brief Register all
@@ -183,20 +239,22 @@ public:
     void RegisterAll() noexcept;
 
 private:
+    void DoRegister(const std::string &name, SubCommandCreateFunc func) noexcept;
+
     std::map<std::string, SubCommandCreateFunc> sub_commands_;
 };
 
-inline SubCommandCreateFunc SubCommandRegistry::GetCommandCreateFunc(const std::string &name) noexcept
+inline SubCommand *SubCommandRegistry::Create(const std::string &name, const ParamMap &params) noexcept
 {
     auto iter = sub_commands_.find(name);
-    if (iter != sub_commands_.end()) {
-        return iter->second;
+    if (iter == sub_commands_.end()) {
+        return nullptr;
     }
 
-    return nullptr;
+    return iter->second(name, params);
 }
 
-inline void SubCommandRegistry::RegisterSubCommand(const std::string &name, golden::SubCommandCreateFunc func) noexcept
+inline void SubCommandRegistry::DoRegister(const std::string &name, golden::SubCommandCreateFunc func) noexcept
 {
     if (name.empty()) {
         LOG_INFO("Invalid param, name is empty");

@@ -23,6 +23,8 @@ public:
 protected:
     void SetRules() noexcept override;
 
+    int DoParamByRule() noexcept override;
+
     int DoInitialize() noexcept override;
 
     int DoExecute() noexcept override;
@@ -51,11 +53,6 @@ private:
     friend class UrmaServer;
     friend class UrmaClient;
 };
-
-static SubCommand *CreateConn(const ParamMap &params)
-{
-    return new (std::nothrow) SubCommandConnecting(SUB_CMD_CONN, params);
-}
 
 /*********************************urma sart*******************************************/
 struct UrmaExchange {
