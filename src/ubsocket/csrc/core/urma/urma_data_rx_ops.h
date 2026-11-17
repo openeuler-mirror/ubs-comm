@@ -175,8 +175,10 @@ private:
      *   POST_WRITE       — acknowledge large IO completion to sender
      *   WRITE_IN_BAND_ACK — acknowledge inline write data consumed
      * Writes sizeof(UrmaMessageHead) from local recv_buf to remote send_buf.
+     * @param ack_seq 发送侧消息 seq, 盖章到回执 imm 的 urma_reserved 域,
+     *                供发送方做回执身份校验 (在途登记表按 seq 查表)。
      */
-    Result ResponseCtrlMessage(const SocketPtr &sock, IOOpcode opcode, uint64_t offset, uint32_t flags) noexcept;
+    Result ResponseCtrlMessage(const SocketPtr &sock, IOOpcode opcode, uint64_t offset, uint64_t ack_seq) noexcept;
 
     /*
      * Processes a PRE_WRITE notification for large IO. Reads PageBufferInMessage

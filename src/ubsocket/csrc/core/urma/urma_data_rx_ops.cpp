@@ -403,7 +403,7 @@ Result UrmaRxOps::ProcessDataReadFinished(const SocketPtr &sock, uint64_t seq_no
     }
 
     WriteImmData imm_data{write_imm};
-    ResponseCtrlMessage(sock, POST_WRITE, imm_data.ubsocket.buffer_offset, 0);
+    ResponseCtrlMessage(sock, POST_WRITE, imm_data.ubsocket.buffer_offset, seq_no);
 
     uint64_t consumed = consume_seq_no_.load(std::memory_order_acquire);
     bool head_ready = false;
@@ -640,10 +640,13 @@ Result UrmaRxOps::TriggerPollIn(const SocketPtr &sock, uint32_t flags)
     return UBS_OK;
 }
 
-Result UrmaRxOps::ResponseCtrlMessage(const SocketPtr &sock, IOOpcode opcode, uint64_t offset, uint32_t flags) noexcept
+Result UrmaRxOps::ResponseCtrlMessage(const SocketPtr &sock, IOOpcode opcode, uint64_t offset,
+                                      uint64_t ack_seq) noexcept
 {
-    (void)flags;
     WriteImmData imm_data{opcode, offset};
+    /* 回执身份校验: 把发送侧消息 seq 盖章到 imm 的 urma_reserved 域,
+     * 发送方按 seq 查在途登记表, 查无/错配的迟到、重复回执将被丢弃 */
+    imm_data.ubsocket.urma_reserved = ack_seq & URMA_IMM_ACK_SEQ_MASK;
     UrmaSocket *urma_sock = RefStaticCastToRaw<UrmaSocket>(sock);
     auto recv_offset = imm_data.ubsocket.buffer_offset * UrmaSetting::URMA_SND_BUFF_ALLOC_UNIT;
     auto resp = reinterpret_cast<UrmaCtrlMessage *>(urma_sock->recv_buf_addr_ + recv_offset);
@@ -859,8 +862,10 @@ Result UrmaRxOps::IssueComposeReadRequest(const SocketPtr &sock, uint64_t seq_no
     }
 
     if (ptr_slices.empty()) {
-        /* 全部是内联小段：已物化到本地 block，直接回 POST_WRITE 并置为可读 */
-        ResponseCtrlMessage(sock, POST_WRITE, imm_data.ubsocket.buffer_offset, 0);
+        /* 全部是内联小段：已物化到本地 block，直接回 POST_WRITE 并置为可读。
+         * ack_seq 必须携带本 compose 消息的 seq: 发送端按 seq 查在途登记表, 传 0 会被
+         * 当作错位回执丢弃, 导致发送环槽位永不释放挂死。 */
+        ResponseCtrlMessage(sock, POST_WRITE, imm_data.ubsocket.buffer_offset, seq_no);
         SpinGuard guard(&slot_lock_);
         slot.rx_state.store(URMA_RX_STS_DATA_READY, std::memory_order_release);
         return UBS_OK;
@@ -1095,7 +1100,7 @@ bool UrmaRxOps::ConsumeInlineData(const SocketPtr &sock, DataSlot &slot, IovWrit
     }
 
     if (copied == available) {
-        ResponseCtrlMessage(sock, WRITE_IN_BAND_ACK, imm_data.ubsocket.buffer_offset, flags);
+        ResponseCtrlMessage(sock, WRITE_IN_BAND_ACK, imm_data.ubsocket.buffer_offset, seq);
         return true;
     }
 

@@ -9,9 +9,12 @@
  * See the Mulan PSL v2 for more details.
  */
 #include <gtest/gtest.h>
+#include <algorithm>
 #include <atomic>
 #include <cerrno>
 #include <list>
+#include <mutex>
+#include <thread>
 #include <vector>
 
 #include "core/urma/urma_socket_buf.h"
@@ -187,6 +190,66 @@ TEST_F(UrmaSockRbTreeBufTest, AllocateRangeReturnsZeroForEmptyOrSmallBlocks)
     buf.Release(whole, TEST_CHUNK);
     EXPECT_EQ(0U, buf.Allocate(TEST_CHUNK * 2, TEST_CHUNK * 3, offset));
     EXPECT_EQ(UINT64_MAX, offset);
+}
+
+class UrmaSockRingBufTest : public ::testing::Test {};
+
+/*
+ * 多生产者并发 Allocate (CAS 原子推进语义): 同一 socket 上应用写线程、AliveManager
+ * 线程、poller 线程并发分配。CAS 必须保证任意线程获得的 [offset, offset+size) 物理
+ * 区间互不重叠 (旧实现非原子读改写会返回同一 offset, 槽位重叠触发 free invalid pointer);
+ * 成功总数受容量约束, 其余请求环形耗尽失败; 全部 Release 后 Available 恢复满容量。
+ */
+TEST_F(UrmaSockRingBufTest, ConcurrentAllocateNeverReturnsOverlappingOffsets)
+{
+    UrmaSockRingBuf ring(TEST_CAPACITY); /* 256B = 4 个 64B chunk */
+    constexpr int THREADS = 4;
+    constexpr int ROUNDS = 64; /* 总请求 256 次 >> 4 个槽位, 竞争失败路径同样被覆盖 */
+
+    struct Grant {
+        uint64_t offset;
+        uint64_t size;
+    };
+    std::vector<Grant> grants;
+    std::mutex grants_mutex;
+    std::atomic<int> success{0};
+
+    std::vector<std::thread> threads;
+    for (int t = 0; t < THREADS; t++) {
+        threads.emplace_back([&]() {
+            for (int i = 0; i < ROUNDS; i++) {
+                uint64_t offset = 0;
+                if (ring.Allocate(TEST_CHUNK, offset)) {
+                    std::lock_guard<std::mutex> guard(grants_mutex);
+                    grants.push_back({offset, TEST_CHUNK});
+                    success.fetch_add(1);
+                }
+            }
+        });
+    }
+    for (auto &t : threads) {
+        t.join();
+    }
+
+    /* 容量恰 4 chunk: 无重叠约束下成功数必为 4 */
+    EXPECT_EQ(static_cast<int>(TEST_CAPACITY / TEST_CHUNK), success.load());
+    /* 两两区间不得重叠 (环形耗尽前 offset 均未回绕, 物理区间比较有效) */
+    for (size_t a = 0; a < grants.size(); a++) {
+        for (size_t b = a + 1; b < grants.size(); b++) {
+            const bool overlap = grants[a].offset < grants[b].offset + grants[b].size &&
+                                 grants[b].offset < grants[a].offset + grants[a].size;
+            EXPECT_FALSE(overlap) << "overlapping grants: offset(" << grants[a].offset << ") vs offset("
+                                  << grants[b].offset << ")";
+        }
+    }
+
+    /* 分配后环形耗尽; 按物理 offset 升序 Release, 记账恢复满容量 */
+    EXPECT_EQ(0U, ring.Available());
+    std::sort(grants.begin(), grants.end(), [](const Grant &l, const Grant &r) { return l.offset < r.offset; });
+    for (const auto &grant : grants) {
+        ring.Release(grant.offset, grant.size);
+    }
+    EXPECT_EQ(TEST_CAPACITY, ring.Available());
 }
 
 class UrmaSockShiftBufTest : public ::testing::Test {
