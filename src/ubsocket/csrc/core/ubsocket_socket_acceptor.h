@@ -78,6 +78,7 @@ public:
     }
 
 private:
+    int AcceptOne(const SocketPtr &sock, struct sockaddr *address, socklen_t *address_len, bool &continueAccept);
     bool TryPopAsyncReadyFd(int &fd, struct sockaddr *address, socklen_t *address_len);
     /* @return true: fd valid and deliverable (enqueue/return); false: fd closed, caller must not enqueue or return */
     bool ProcessUBConnection(int fd, const std::string &peerIp);

@@ -78,19 +78,39 @@ int AcceptorOps::ValidateProtocol(int fd, uint64_t &protocol_negotiation, ssize_
 // ======================== Acceptor 基础方法 ========================
 int Acceptor::Accept(const SocketPtr &sock, struct sockaddr *address, socklen_t *address_len)
 {
-    int fd = -1;
     UBS_VLOG_TRACE("accept on socket(%d)", sock->Fd());
-    // 1. 异步accept模式下，从ready_queue中取fd
-    // 二次 accept 门槛：半异步线程池（half_async）与全异步 reactor（full_async）共享同一套
-    // ready_queue + wakeup_event_ 完成通知，两者任一开启都允许从 ready_queue 取 fd。
-    if (GlobalSetting::GetConnMode() != ConnMode::SYNC && TryPopAsyncReadyFd(fd, address, address_len)) {
+    bool continueAccept = false;
+    if (GlobalSetting::GetConnMode() == ConnMode::SYNC) {
+        return AcceptOne(sock, address, address_len, continueAccept);
+    }
+
+    int fd = -1;
+    if (TryPopAsyncReadyFd(fd, address, address_len)) {
         UBS_VLOG_TRACE("accept on socket(%d) async got fd=%d", sock->Fd(), fd);
         return fd;
     }
-    // 2. 同步accept模式下，TCP 建链，返回fd
+
+    for (;;) {
+        struct sockaddr acceptedAddr {};
+        socklen_t acceptedLen = 0;
+        fd = AcceptOne(sock, address == nullptr ? nullptr : &acceptedAddr, &acceptedLen, continueAccept);
+        if (continueAccept) {
+            continue;
+        }
+        if (fd >= 0 && address != nullptr && acceptedLen != 0) {
+            *address = acceptedAddr;
+            *address_len = acceptedLen;
+        }
+        return fd;
+    }
+}
+
+int Acceptor::AcceptOne(const SocketPtr &sock, struct sockaddr *address, socklen_t *address_len, bool &continueAccept)
+{
+    continueAccept = false;
     struct sockaddr addr_tmp;
     socklen_t len_tmp = sizeof(addr_tmp); // 初始化 addrlen
-    fd = LibcApi::accept(raw_fd_, &addr_tmp, &len_tmp);
+    int fd = LibcApi::accept(raw_fd_, &addr_tmp, &len_tmp);
     if (fd >= 0) {
         UBS_VLOG_TRACE("accept on socket(%d) raw tcp connected fd=%d", sock->Fd(), fd);
         // 前置判断，如果不是TFO连接，作为普通TCP连接处理
@@ -167,7 +187,7 @@ int Acceptor::Accept(const SocketPtr &sock, struct sockaddr *address, socklen_t 
 #endif
     // 异步/同步
     // 全异步建链路径优先于半异步线程池：recv 状态机与重活均在 poll 线程内联驱动，
-    // 完成后经注入的 done_cb push ready_queue + WakeUpReadyEventFd，此处返回 EAGAIN。
+    // 完成后经注入的 done_cb push ready_queue + WakeUpReadyEventFd。
     if (GlobalSetting::GetConnMode() == ConnMode::FULL_ASYNC) {
         UBS_VLOG_TRACE("server async(reactor) acceptor enabled.");
         // Lazy-init wakeup_event_ (shares the ready_queue notify path with half_async); on failure fall back
@@ -201,9 +221,7 @@ int Acceptor::Accept(const SocketPtr &sock, struct sockaddr *address, socklen_t 
             submit_ret = ConnDispatcher::Instance().Submit(fd, addr_tmp, len_tmp, done_cb, conn_ops);
         }
         if (submit_ret == UBS_OK) {
-            UBS_VLOG_TRACE("accept on socket(%d) raw tcp connected fd=%d for server-async return EAGAIN.", sock->Fd(),
-                           fd);
-            errno = EAGAIN;
+            continueAccept = true;
             return -1;
         }
         // 创建/分发失败（类型不支持/ops 分配失败/reactor 未启动/队列满等）：回退同步建链，避免丢连接
@@ -251,9 +269,8 @@ int Acceptor::Accept(const SocketPtr &sock, struct sockaddr *address, socklen_t 
             UBS_VLOG_DEBUG("async accept success. fd:%d\n", fd);
         });
         UBS_VLOG_DEBUG("Execute end. exec_ret:%d\n", exec_ret);
-        if (exec_ret == true) {
-            UBS_VLOG_TRACE("accept on socket(%d) raw tcp connected fd=%d for async return EAGAIN.", sock->Fd(), fd);
-            errno = EAGAIN;
+        if (exec_ret) {
+            continueAccept = true;
             return -1;
         }
         ubSocket_async_accept_info.asyncTaskNum.fetch_sub(1U); /* revert on submit failure */
