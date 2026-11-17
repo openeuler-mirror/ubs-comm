@@ -186,7 +186,7 @@ TEST_F(UrmaPollerAggTest, Options_StreamContainsConfiguration)
     options.jfc_depth = 128;
     std::ostringstream os;
     os << options;
-    EXPECT_NE(std::string::npos, os.str().find("poller thread:2"));
+    EXPECT_NE(std::string::npos, os.str().find("jfc per poller: 2"));
     EXPECT_NE(std::string::npos, os.str().find("jfc_depth: 128"));
 }
 

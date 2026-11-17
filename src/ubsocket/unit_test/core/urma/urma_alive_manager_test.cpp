@@ -26,6 +26,7 @@
 #include "common/ubsocket_global_setting.h"
 #include "common/ubsocket_lock.h"
 #include "core/ubsocket_socket.h"
+#include "core/urma/jetty/urma_jetty_dedicated.h"
 #include "core/urma/urma_alive_manager.h"
 #include "core/urma/urma_backend.h"
 #include "core/urma/urma_socket.h"
@@ -37,6 +38,7 @@ namespace {
 static const int TEST_FD = 100;
 static char g_mock_buf[256 * 1024];
 static UrmaJetty *dummy_jetty_ = nullptr;
+static UrmaDedicatedJettyPtr dummy_dedicated_;
 
 /* 线程用例中 worker 与主线程并发读写计数, 必须用 atomic 避免 data race */
 static std::atomic<int> g_postSendWrCalls{0};
@@ -129,7 +131,8 @@ static void AttachDummyJetty(const UrmaSocketPtr &sock)
     dummy_jetty_ = static_cast<UrmaJetty *>(malloc(sizeof(UrmaJetty)));
     memset(dummy_jetty_, 0, sizeof(UrmaJetty));
     dummy_jetty_->ref_count_ = 1;
-    sock->jetty_ = dummy_jetty_;
+    dummy_dedicated_ = MakeRef<UrmaDedicatedJetty>(UrmaJettyPtr(dummy_jetty_));
+    sock->jetty_ = RefStaticCast<UrmaAbstractJetty, UrmaDedicatedJetty>(dummy_dedicated_);
 }
 
 /* 探测包收发环境: send_buf + dummy jetty 就位, PostCtrlOnlyNotification 可真实工作 */
@@ -156,6 +159,7 @@ static ProbeTestEnv MakeProbeReadySocket(int fd = TEST_FD)
 static void DestroyProbeEnv(ProbeTestEnv &env)
 {
     env.sock->jetty_ = nullptr; /* 防 UnInitialize 走 dummy jetty Destroy */
+    dummy_dedicated_ = nullptr; /* 释放 wrapper, 物理 dummy 剩测试自持的一份引用 */
     free(dummy_jetty_);
     dummy_jetty_ = nullptr;
     UrmaBackend::Instance().ClearPendingClose();

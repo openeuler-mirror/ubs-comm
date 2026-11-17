@@ -282,7 +282,8 @@ struct UrmaSockExInfo {
     UrmaSockBufInfo my_send_buf; /* my address and size info for send */
     UrmaSockBufInfo my_recv_buf; /* my address and size info for receive */
     urma_jetty_id_t raw_jetty_id{};
-    uint32_t token = 0;
+    uint32_t jetty_token = 0; /* jetty token for ImportRemoteJetty */
+    uint32_t seg_token = 0;   /* segment token id for import-free user tseg */
 };
 
 enum UrmaDataSizeType : uint8_t {

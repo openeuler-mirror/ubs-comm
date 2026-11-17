@@ -64,6 +64,9 @@ UrmaSocket::UrmaSocket(int fd) noexcept
     empty_recv_wr_.next = nullptr;
     socket_flags = 0;
 
+    remote_user_tseg.attr.bs.access = URMA_ACCESS_READ | URMA_ACCESS_WRITE | URMA_ACCESS_ATOMIC;
+    remote_user_tseg.attr.bs.user_token_id = 1U;
+
     /* 新 URMA socket 复用该 fd 号：清除上一轮关闭留下的 retired 标记 */
     UrmaBackend::Instance().ClearFdRetired(fd);
 }
@@ -156,11 +159,8 @@ UrmaSocket::DetachedUrmaResources UrmaSocket::DetachUrmaResources(bool include_i
     jetty_ = nullptr;
     res.context = std::move(context_);
     context_ = nullptr;
-    res.remote_segs = std::move(remote_target_segs_);
-    remote_target_segs_ = nullptr;
     jfc_ = nullptr;
     local_ctrl_target_seg_ = nullptr;
-    remote_ctrl_target_seg_ = nullptr;
 
     if (include_io_buffers) {
         res.send_buf = std::move(send_buf_);
@@ -184,8 +184,6 @@ void UrmaSocket::DestroyDetachedUrmaResources(DetachedUrmaResources &&res) noexc
     /* Release the detached references only after the destroy calls complete. */
     res.jetty = nullptr;
     res.send_buf = nullptr;
-    /* Preserve the previous release order: remote segments before the context that owns them. */
-    res.remote_segs = nullptr;
     res.context = nullptr;
     if (res.buffer != nullptr && res.allocator != nullptr) {
         res.allocator->direct_release(res.buffer);
@@ -198,14 +196,12 @@ void UrmaSocket::DestroyDetachedUrmaResources(DetachedUrmaResources &&res) noexc
 void UrmaSocket::DeferDestroyUrmaResources() noexcept
 {
     DetachedUrmaResources res = DetachUrmaResources(true);
-    if (res.jetty == nullptr && res.send_buf == nullptr && res.context == nullptr && res.remote_segs == nullptr &&
-        res.buffer == nullptr) {
+    if (res.jetty == nullptr && res.send_buf == nullptr && res.context == nullptr && res.buffer == nullptr) {
         return;
     }
 
-    UrmaResourceReaper::Instance().Submit([res = std::move(res)]() mutable {
-        DestroyDetachedUrmaResources(std::move(res));
-    });
+    UrmaResourceReaper::Instance().Submit(
+        [res = std::move(res)]() mutable { DestroyDetachedUrmaResources(std::move(res)); });
 }
 
 void UrmaSocket::OnLocalClose() noexcept
@@ -300,7 +296,8 @@ Result UrmaSocket::PostCtrlOnlyNotification(IOOpcode opcode, OneSideSenderType n
     urma_sge_t dst_sge = {};
     dst_sge.addr = rmt_recv_buf_addr_ + buf_offset;
     dst_sge.len = static_cast<uint32_t>(real_size);
-    dst_sge.tseg = remote_ctrl_target_seg_;
+    dst_sge.tseg = nullptr;
+    dst_sge.user_tseg = &remote_user_tseg;
 
     auto seq_no = g_ctrl_seq_gen.fetch_add(1, std::memory_order_relaxed);
     auto *head = reinterpret_cast<UrmaMessageHead *>(send_buf_addr_ + buf_offset);
@@ -746,7 +743,6 @@ Result UrmaSocket::DoExchangeSocketResources(bool send_first)
 {
     Result ack_ret = UBS_OK;
     Result peer_ret = UBS_OK;
-    RemoteSegmentsPtr remote_segments;
     urma_target_seg_t *local_seg;
     auto allocator = UrmaBackend::Instance().GetAllocator();
     struct UrmaSockSegExInfo {
@@ -768,7 +764,7 @@ Result UrmaSocket::DoExchangeSocketResources(bool send_first)
     local.ex.my_recv_buf.size = recv_buf_size_;
     local.ex.raw_jetty_id = jetty_->RawJettyId();
     // token交换需要安全通道，当前需约束在安全网络下
-    local.ex.token = jetty_->Token();
+    local.ex.jetty_token = jetty_->Token();
     local.node = context_->GetLocalIdentifyNode();
     local.uasid = context_->Handle()->uasid;
     local.pool_start_addr = allocator->get_local_start_addr();
@@ -787,6 +783,7 @@ Result UrmaSocket::DoExchangeSocketResources(bool send_first)
         local.pool_start_addr, local_seg->seg.ubva.va, local_seg->seg.len, local_seg->seg.attr, local_seg->seg.token_id,
         local_seg->user_ctx, local_seg->mva, local_seg->token_id);
     local.seg = local_seg->seg;
+    local.ex.seg_token = local_seg->seg.token_id;
 
     /* jetty 建好即预挂空 recv WR：对端 import 本端 jetty 后随时可能发首包。
      * 原先在 exchange 收尾（收到对端 ack）才挂，高并发建链风暴下本端收尾被拖慢超过 RNR 重试窗口时，
@@ -809,24 +806,14 @@ Result UrmaSocket::DoExchangeSocketResources(bool send_first)
         goto CLEAN_URMA_RESOURCE;
     }
 
-    if (UNLIKELY(jetty_->ImportRemoteJetty(context_, peer.ex.raw_jetty_id, peer.ex.token, GetUrmaTransMode(),
+    if (UNLIKELY(jetty_->ImportRemoteJetty(context_, peer.ex.raw_jetty_id, peer.ex.jetty_token, GetUrmaTransMode(),
                                            GetUrmaTpType()) != UBS_OK)) {
         UBS_VLOG_ERR("UrmaSocket import remote jetty failed.", raw_socket_, sizeof(peer));
         ack_ret = UBS_TCP_EXCHANGE;
         goto CLEAN_URMA_RESOURCE;
     }
 
-    remote_segments = allocator->get_remote_segments(context_, peer.node);
-    remote_segments->remote_start_addr_ = peer.pool_start_addr;
-    ack_ret = allocator->store_remote_target_seg(context_, remote_segments, peer.seg, remote_ctrl_target_seg_);
-    if (ack_ret != UBS_OK) {
-        UBS_SLOG_ERR("UrmaSocket: Failed to store remote segments(0x"
-                     << std::hex << peer.seg.ubva.va << ", 0x" << peer.seg.len << ") return: " << std::oct << ack_ret);
-        goto CLEAN_URMA_RESOURCE;
-    }
-
     local_ctrl_target_seg_ = local_seg;
-    remote_target_segs_ = remote_segments;
 
     if (!send_first) {
         if (SocketConnHelper::SendSocketData(raw_socket_, &local, sizeof(local), CONTROL_PLANE_TIMEOUT_MS) !=
@@ -855,6 +842,8 @@ Result UrmaSocket::DoExchangeSocketResources(bool send_first)
         rmt_send_buf_addr_ = peer.ex.my_send_buf.buf;
         rmt_recv_buf_addr_ = peer.ex.my_recv_buf.buf;
         remote_uasid_ = peer.uasid;
+        remote_user_tseg.token_id = peer.ex.seg_token;
+        remote_user_tseg.token_value.token = peer.ex.seg_token;
         peer_node_ = peer.node;
         SetSocketFlags(URMA_SOCKET_MASK_BIND_REMOTE);
     }
@@ -895,7 +884,7 @@ Result UrmaSocket::BuildLocalSegExInfo(UrmaSockSegExInfo &local) noexcept
     local.ex.my_recv_buf.size = recv_buf_size_;
     local.ex.raw_jetty_id = jetty_->RawJettyId();
     /* token 交换需要安全通道，当前需约束在安全网络下 */
-    local.ex.token = jetty_->Token();
+    local.ex.jetty_token = jetty_->Token();
     local.node = context_->GetLocalIdentifyNode();
     local.uasid = context_->Handle()->uasid;
     local.pool_start_addr = allocator->get_local_start_addr();
@@ -906,6 +895,7 @@ Result UrmaSocket::BuildLocalSegExInfo(UrmaSockSegExInfo &local) noexcept
         return UBS_TCP_EXCHANGE;
     }
     local.seg = local_seg->seg;
+    local.ex.seg_token = local_seg->seg.token_id;
     local_ctrl_target_seg_ = local_seg; /* 供 ImportPeerSegments 绑定收包 sge 使用 */
     return UBS_OK;
 }
@@ -918,25 +908,15 @@ Result UrmaSocket::ImportPeerSegments(const UrmaSockSegExInfo &peer) noexcept
     }
 
     auto allocator = UrmaBackend::Instance().GetAllocator();
-    if (UNLIKELY(jetty_->ImportRemoteJetty(context_, peer.ex.raw_jetty_id, peer.ex.token, GetUrmaTransMode(),
+    if (UNLIKELY(jetty_->ImportRemoteJetty(context_, peer.ex.raw_jetty_id, peer.ex.jetty_token, GetUrmaTransMode(),
                                            GetUrmaTpType()) != UBS_OK)) {
         UBS_SLOG_ERR("UrmaSocket: import remote jetty failed, fd=" << raw_socket_);
         return UBS_TCP_EXCHANGE;
     }
 
-    RemoteSegmentsPtr remote_segments = allocator->get_remote_segments(context_, peer.node);
-    remote_segments->remote_start_addr_ = peer.pool_start_addr;
-    urma_seg_t seg_copy = peer.seg;
-    Result ret = allocator->store_remote_target_seg(context_, remote_segments, seg_copy, remote_ctrl_target_seg_);
-    if (UNLIKELY(ret != UBS_OK)) {
-        UBS_SLOG_ERR("UrmaSocket: store remote segments failed, ret=" << ret << ", fd=" << raw_socket_);
-        return ret;
-    }
-
     local_ctrl_target_seg_ = (local_ctrl_target_seg_ != nullptr) ?
                                  local_ctrl_target_seg_ :
                                  allocator->get_local_target_seg(context_, recv_buf_addr_);
-    remote_target_segs_ = remote_segments;
     if (local_ctrl_target_seg_ != nullptr) {
         empty_recv_sge_.tseg = local_ctrl_target_seg_;
         /* 异步路径: 预投深度见 DoExchangeSocketResources 处注释 */
@@ -951,6 +931,8 @@ void UrmaSocket::CommitRemotePeer(const UrmaSockSegExInfo &peer) noexcept
     rmt_send_buf_addr_ = peer.ex.my_send_buf.buf;
     rmt_recv_buf_addr_ = peer.ex.my_recv_buf.buf;
     remote_uasid_ = peer.uasid;
+    remote_user_tseg.token_id = peer.ex.seg_token;
+    remote_user_tseg.token_value.token = peer.ex.seg_token;
     peer_node_ = peer.node;
     SetSocketFlags(URMA_SOCKET_MASK_BIND_REMOTE);
 }

@@ -21,28 +21,10 @@ namespace {
 static urma_target_seg_t g_targetSeg;
 static urma_token_id_t g_tokenId{};
 static urma_seg_cfg_t g_lastSegCfg{};
-static urma_target_seg_t *g_importResult = nullptr;
 static urma_target_seg_t *g_registerResult = nullptr;
 static urma_status_t g_unregisterResult = URMA_SUCCESS;
-static uint32_t g_importCalls = 0;
 static uint32_t g_registerCalls = 0;
 static uint32_t g_unregisterCalls = 0;
-static uint32_t g_unimportCalls = 0;
-static RemoteSegments *g_concurrentRemote = nullptr;
-
-static int MockLockAfterConcurrentImport(pthread_spinlock_t *)
-{
-    // Another connection publishes the segment after the caller's first cache lookup.
-    __atomic_store_n(&g_concurrentRemote->remote_target_segs_[0], &g_targetSeg, __ATOMIC_RELEASE);
-    return 0;
-}
-
-static urma_target_seg_t *MockImportSeg(urma_context_t *, urma_seg_t *, urma_token_t *, uint64_t,
-                                        urma_import_seg_flag_t)
-{
-    ++g_importCalls;
-    return g_importResult;
-}
 
 static urma_target_seg_t *MockRegisterSeg(urma_context_t *, urma_seg_cfg_t *cfg)
 {
@@ -57,12 +39,6 @@ static urma_status_t MockUnregisterSeg(urma_target_seg_t *)
 {
     ++g_unregisterCalls;
     return g_unregisterResult;
-}
-
-static urma_status_t MockUnimportSeg(urma_target_seg_t *)
-{
-    ++g_unimportCalls;
-    return URMA_SUCCESS;
 }
 
 static urma_status_t MockDeleteContext(urma_context_t *)
@@ -85,20 +61,14 @@ protected:
     {
         memset(&g_targetSeg, 0, sizeof(g_targetSeg));
         memset(rawContexts_, 0, sizeof(rawContexts_));
-        g_importResult = nullptr;
         g_registerResult = nullptr;
         g_unregisterResult = URMA_SUCCESS;
-        g_importCalls = 0;
         g_registerCalls = 0;
         g_unregisterCalls = 0;
-        g_unimportCalls = 0;
-        g_concurrentRemote = nullptr;
         g_lastSegCfg = urma_seg_cfg_t{};
 
-        UrmaApi::urma_import_seg_ptr = MockImportSeg;
         UrmaApi::urma_register_seg_ptr = MockRegisterSeg;
         UrmaApi::urma_unregister_seg_ptr = MockUnregisterSeg;
-        UrmaApi::urma_unimport_seg_ptr = MockUnimportSeg;
         UrmaApi::urma_delete_context_ptr = MockDeleteContext;
 
         urma_device_attr_t attr{};
@@ -119,7 +89,6 @@ protected:
     {
         GlobalMockObject::verify();
         pool_.un_init();
-        pool_.target_segments_.remote_target_segs_.clear();
         otherCtx_ = nullptr;
         ctx_ = nullptr;
         device_ = nullptr;
@@ -183,147 +152,6 @@ TEST_F(UrmaIoBufPoolTest, GetLocalTargetSegHandlesBoundsMissingContextAndHit)
     EXPECT_EQ(nullptr, pool_.get_local_target_seg(ctx_, pool_.local_start_addr_ + SIZE_1G));
 }
 
-TEST_F(UrmaIoBufPoolTest, GetRemoteSegmentsCreatesReusesAndReplacesByContext)
-{
-    auto node = MakeNode(11, 12, 13, "peer");
-    auto first = pool_.get_remote_segments(ctx_, node);
-    ASSERT_NE(nullptr, first.Get());
-    EXPECT_EQ(ctx_->Id(), first->ctx_id);
-    EXPECT_EQ(1024U, first->remote_target_segs_.size());
-    EXPECT_EQ(first.Get(), pool_.get_remote_segments(ctx_, node).Get());
-
-    auto replacement = pool_.get_remote_segments(otherCtx_, node);
-    ASSERT_NE(nullptr, replacement.Get());
-    EXPECT_NE(first.Get(), replacement.Get());
-    EXPECT_EQ(otherCtx_->Id(), replacement->ctx_id);
-}
-
-TEST_F(UrmaIoBufPoolTest, RemoveRemoteSegmentsHonorsContextIdentity)
-{
-    auto node = MakeNode(21, 22, 23, "peer");
-    auto remote = pool_.get_remote_segments(ctx_, node);
-    ASSERT_EQ(1U, pool_.target_segments_.remote_target_segs_.size());
-
-    pool_.rm_remote_segments(otherCtx_, node);
-    EXPECT_EQ(1U, pool_.target_segments_.remote_target_segs_.size());
-    pool_.rm_remote_segments(ctx_, node);
-    EXPECT_TRUE(pool_.target_segments_.remote_target_segs_.empty());
-}
-
-TEST_F(UrmaIoBufPoolTest, GetRemoteTargetSegHandlesNullUnsetBoundsAndHit)
-{
-    RemoteSegmentsPtr remote;
-    EXPECT_EQ(nullptr, pool_.get_remote_target_seg(remote, 0));
-
-    remote = MakeRef<RemoteSegments>();
-    remote->remote_target_segs_.resize(2);
-    EXPECT_EQ(nullptr, pool_.get_remote_target_seg(remote, 0x20000000));
-
-    remote->remote_start_addr_ = 0x20000000;
-    remote->remote_target_segs_[1] = &g_targetSeg;
-    EXPECT_EQ(&g_targetSeg, pool_.get_remote_target_seg(remote, 0x20100000));
-    EXPECT_EQ(nullptr, pool_.get_remote_target_seg(remote, 0x20200000));
-}
-
-TEST_F(UrmaIoBufPoolTest, StoreDescriptorValidatesRemoteContextAndBounds)
-{
-    urma_seg_t seg{};
-    seg.ubva.va = 0x20000000;
-    urma_target_seg_t *target = nullptr;
-    RemoteSegmentsPtr remote;
-    /* a null ctx must be rejected before ctx->Id() is dereferenced */
-    EXPECT_EQ(UBS_ERROR, pool_.store_remote_target_seg(nullptr, remote, seg, target));
-    EXPECT_EQ(UBS_ERROR, pool_.store_remote_target_seg(ctx_, remote, seg, target));
-
-    remote = MakeRef<RemoteSegments>();
-    remote->ctx_id = otherCtx_->Id();
-    remote->remote_start_addr_ = 0x20000000;
-    remote->remote_target_segs_.resize(1);
-    EXPECT_EQ(UBS_ERROR, pool_.store_remote_target_seg(ctx_, remote, seg, target));
-
-    remote->ctx_id = ctx_->Id();
-    seg.ubva.va += SIZE_1M;
-    EXPECT_EQ(UBS_ERROR, pool_.store_remote_target_seg(ctx_, remote, seg, target));
-}
-
-TEST_F(UrmaIoBufPoolTest, StoreDescriptorReturnsExistingOrImportsSegment)
-{
-    auto remote = MakeRef<RemoteSegments>();
-    remote->ctx_id = ctx_->Id();
-    remote->remote_start_addr_ = 0x20000000;
-    remote->remote_target_segs_.resize(1);
-    urma_seg_t seg{};
-    seg.ubva.va = remote->remote_start_addr_;
-    urma_target_seg_t *target = nullptr;
-
-    remote->remote_target_segs_[0] = &g_targetSeg;
-    EXPECT_EQ(UBS_OK, pool_.store_remote_target_seg(ctx_, remote, seg, target));
-    EXPECT_EQ(&g_targetSeg, target);
-    EXPECT_EQ(0U, g_importCalls);
-
-    remote->remote_target_segs_[0] = nullptr;
-    EXPECT_EQ(UBS_ERROR, pool_.store_remote_target_seg(ctx_, remote, seg, target));
-    EXPECT_EQ(1U, g_importCalls);
-
-    g_importResult = &g_targetSeg;
-    EXPECT_EQ(UBS_OK, pool_.store_remote_target_seg(ctx_, remote, seg, target));
-    EXPECT_EQ(&g_targetSeg, target);
-    EXPECT_EQ(&g_targetSeg, remote->remote_target_segs_[0]);
-}
-
-TEST_F(UrmaIoBufPoolTest, StoreDescriptorConcurrentCacheFillReturnsExistingSegment)
-{
-    auto remote = MakeRef<RemoteSegments>();
-    remote->ctx_id = ctx_->Id();
-    remote->remote_start_addr_ = 0x20000000;
-    remote->remote_target_segs_.resize(1);
-    urma_seg_t seg{};
-    seg.ubva.va = remote->remote_start_addr_;
-    urma_target_seg_t *target = nullptr;
-    g_concurrentRemote = remote.Get();
-
-    MOCKER_CPP(::pthread_spin_lock)
-        .expects(once())
-        .with(eq(&remote->target_lock_))
-        .will(invoke(MockLockAfterConcurrentImport));
-    MOCKER_CPP(::pthread_spin_unlock).expects(once()).with(eq(&remote->target_lock_)).will(returnValue(0));
-
-    EXPECT_EQ(UBS_OK, pool_.store_remote_target_seg(ctx_, remote, seg, target));
-    EXPECT_EQ(&g_targetSeg, target);
-    EXPECT_EQ(&g_targetSeg, remote->remote_target_segs_[0]);
-    EXPECT_EQ(0U, g_importCalls);
-    GlobalMockObject::verify();
-}
-
-TEST_F(UrmaIoBufPoolTest, StoreAddressValidatesAndImportsSegment)
-{
-    urma_eid_t eid{};
-    RemoteSegmentsPtr remote;
-    /* a null ctx must be rejected before ctx->Id() is dereferenced */
-    EXPECT_EQ(UBS_ERROR, pool_.store_remote_target_seg(nullptr, remote, eid, 1, 0x30000000, 2));
-    EXPECT_EQ(UBS_ERROR, pool_.store_remote_target_seg(ctx_, remote, eid, 1, 0x30000000, 2));
-
-    remote = MakeRef<RemoteSegments>();
-    remote->remote_start_addr_ = 0x30000000;
-    remote->remote_target_segs_.resize(1);
-    /* ... and before ctx->Handle() is used to import a segment */
-    EXPECT_EQ(UBS_ERROR, pool_.store_remote_target_seg(nullptr, remote, eid, 1, 0x30000000, 2));
-    remote->ctx_id = otherCtx_->Id();
-    EXPECT_EQ(UBS_ERROR, pool_.store_remote_target_seg(ctx_, remote, eid, 1, 0x30000000, 2));
-
-    remote->ctx_id = ctx_->Id();
-    EXPECT_EQ(UBS_ERROR, pool_.store_remote_target_seg(ctx_, remote, eid, 1, 0x30100000, 2));
-    EXPECT_EQ(UBS_ERROR, pool_.store_remote_target_seg(ctx_, remote, eid, 1, 0x30000000, 2));
-
-    g_importResult = &g_targetSeg;
-    EXPECT_EQ(UBS_OK, pool_.store_remote_target_seg(ctx_, remote, eid, 1, 0x30000000, 2));
-    EXPECT_EQ(&g_targetSeg, remote->remote_target_segs_[0]);
-    EXPECT_EQ(2U, g_importCalls);
-
-    EXPECT_EQ(UBS_OK, pool_.store_remote_target_seg(ctx_, remote, eid, 1, 0x30000000, 2));
-    EXPECT_EQ(2U, g_importCalls);
-}
-
 TEST_F(UrmaIoBufPoolTest, RegisterMemSkipsNullContextAndStoresSegment)
 {
     auto contextPool = MakeRef<UrmaContextPool>();
@@ -379,13 +207,4 @@ TEST_F(UrmaIoBufPoolTest, DeregisterMemCoversBoundsNullFailureAndSuccess)
     g_unregisterResult = URMA_SUCCESS;
     EXPECT_EQ(UBS_OK, pool_.deregister_mem(contextPool, pool_.local_start_addr_, SIZE_1M));
     EXPECT_EQ(2U, g_unregisterCalls);
-}
-
-TEST_F(UrmaIoBufPoolTest, RemoteSegmentsDestructorUnimportsEveryStoredSegment)
-{
-    {
-        auto remote = MakeRef<RemoteSegments>();
-        remote->remote_target_segs_ = {nullptr, &g_targetSeg, &g_targetSeg};
-    }
-    EXPECT_EQ(2U, g_unimportCalls);
 }

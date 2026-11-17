@@ -464,7 +464,7 @@ ssize_t UrmaRxOps::ZeroCopyRead(const SocketPtr &sock, DataSlot &slot, uint64_t 
 
 ssize_t UrmaRxOps::ReadV(const SocketPtr &sock, const struct iovec *iov, int iovcnt, uint32_t flags)
 {
-    auto urma_sock = dynamic_cast<UrmaSocket *>(sock.Get());
+    auto urma_sock = static_cast<UrmaSocket *>(sock.Get());
     if (UNLIKELY(urma_sock == nullptr)) {
         errno = EBADF;
         return -1;
@@ -613,7 +613,7 @@ ssize_t UrmaRxOps::ReadVOnce(const SocketPtr &sock, const struct iovec *iov, int
 
 void UrmaRxOps::ClearReadableIfDrained(const SocketPtr &sock) noexcept
 {
-    auto urma_sock = dynamic_cast<UrmaSocket *>(sock.Get());
+    auto urma_sock = static_cast<UrmaSocket *>(sock.Get());
     if (urma_sock == nullptr) {
         return;
     }
@@ -657,7 +657,8 @@ Result UrmaRxOps::ResponseCtrlMessage(const SocketPtr &sock, IOOpcode opcode, ui
     src_sge.tseg = urma_sock->local_ctrl_target_seg_;
     dst_sge.addr = urma_sock->rmt_send_buf_addr_ + recv_offset;
     dst_sge.len = len;
-    dst_sge.tseg = urma_sock->remote_ctrl_target_seg_;
+    dst_sge.tseg = nullptr;
+    dst_sge.user_tseg = &urma_sock->remote_user_tseg;
 
     urma_sg_t src_sg = {.sge = &src_sge, .num_sge = 1};
     urma_sg_t dst_sg = {.sge = &dst_sge, .num_sge = 1};
@@ -699,9 +700,6 @@ Result UrmaRxOps::IssueReadRequest(const SocketPtr &sock, uint64_t seq_no, uint6
 
     UBS_VLOG_TRACE("read data to block for socket(%d) seq(%lu) imm(%hhu, %lu) total size=%u", sock->Fd(), seq_no,
                    imm_data.ubsocket.opcode, imm_data.ubsocket.buffer_offset, total_bytes);
-    PROF_START(__URMA_IMPORT_REMOTE_SEG);
-    ImportRemoteSegments(sock, data_count, offset);
-    PROF_END(__URMA_IMPORT_REMOTE_SEG, true);
 
     PROF_START(__URMA_ALLOC_READ_BLOCKS);
     auto *head_block = AllocBlocksForReq(total_bytes);
@@ -715,7 +713,7 @@ Result UrmaRxOps::IssueReadRequest(const SocketPtr &sock, uint64_t seq_no, uint6
     const auto user_ctx = SenderCRContext{READ_DATA_REQUEST, seq_no, urma_sock->Fd(), urma_sock->CqeGeneration()}.value;
     auto allocator = UrmaBackend::Instance().GetAllocator();
     BuildReadWrCtx build_ctx{allocator, urma_sock, user_ctx};
-    BuildReadWrs(data_count, offset, head_block, build_ctx);
+    BuildReadWrs(sock, data_count, offset, head_block, build_ctx);
 
     if (UNLIKELY(build_ctx.wrs.empty())) {
         UBS_VLOG_ERR("send request READ for socket(%d) seq_no(%lu) wrs is empty", sock->Fd(), seq_no);
@@ -772,11 +770,13 @@ Block *UrmaRxOps::AllocBlocksForReq(uint32_t total_bytes) noexcept
     return head_block;
 }
 
-void UrmaRxOps::BuildReadWrs(uint32_t data_count, uint64_t msg_offset, Block *head_block, BuildReadWrCtx &ctx) noexcept
+void UrmaRxOps::BuildReadWrs(const SocketPtr &sock, uint32_t data_count, uint64_t msg_offset, Block *head_block,
+                             BuildReadWrCtx &ctx) noexcept
 {
     size_t remote_idx = 0;
     uint32_t remote_offset = 0;
     Block *local_block = head_block;
+    auto urma_sock = static_cast<UrmaSocket *>(sock.Get());
     uint32_t local_offset = 0;
 
     uint32_t common_complete_enable = 0;
@@ -794,15 +794,8 @@ void UrmaRxOps::BuildReadWrs(uint32_t data_count, uint64_t msg_offset, Block *he
 
         src_sge.addr = buf->addr + remote_offset;
         src_sge.len = seg_size;
-        src_sge.tseg = ctx.allocator->get_remote_target_seg(ctx.urma_sock->remote_target_segs_, buf->addr);
-        if (UNLIKELY(src_sge.tseg == nullptr)) {
-            auto *remote_segs = ctx.urma_sock->remote_target_segs_.Get();
-            UBS_SLOG_ERR("BuildReadWrs: remote target seg is null, remote_offset="
-                         << remote_offset << " segs_size=" << std::dec
-                         << (remote_segs != nullptr ? remote_segs->remote_target_segs_.size() : 0U));
-            ctx.wrs.clear();
-            return;
-        }
+        src_sge.tseg = nullptr;
+        src_sge.user_tseg = &urma_sock->remote_user_tseg;
 
         dst_sge.addr = reinterpret_cast<uintptr_t>(local_block->data) + local_offset;
         dst_sge.len = seg_size;
@@ -837,23 +830,6 @@ void UrmaRxOps::BuildReadWrs(uint32_t data_count, uint64_t msg_offset, Block *he
         } else {
             ctx.wrs[i].user_ctx = ctx.user_ctx;
             ctx.wrs[i].flag.bs.complete_enable = 1;
-        }
-    }
-}
-
-void UrmaRxOps::ImportRemoteSegments(const SocketPtr &sock, uint32_t data_count, uint64_t offset) noexcept
-{
-    auto urma_socket = static_cast<UrmaSocket *>(sock.Get());
-    auto allocator = UrmaBackend::Instance().GetAllocator();
-    auto remote_segs = urma_socket->remote_target_segs_;
-    for (auto i = 0U; i < data_count; i++) {
-        uint64_t entry_offset = offset + sizeof(UrmaMessageHead) + i * sizeof(PageBufferInMessage);
-        const auto *buf = reinterpret_cast<const PageBufferInMessage *>(urma_socket->recv_buf_addr_ + entry_offset);
-        auto ret = allocator->store_remote_target_seg(urma_socket->context_, remote_segs, urma_socket->peer_node_.eid,
-                                                      urma_socket->remote_uasid_, buf->addr, buf->flags);
-        if (UNLIKELY(ret != UBS_OK)) {
-            UBS_SLOG_ERR("ImportRemoteSegments: store remote target seg failed, flags=" << std::dec << buf->flags);
-            return;
         }
     }
 }
@@ -950,16 +926,10 @@ Result UrmaRxOps::MaterializeComposePayload(const SocketPtr &sock, uint64_t seq_
 Result UrmaRxOps::PostComposeReads(const SocketPtr &sock, uint64_t seq_no, UrmaSocket *urma_sock, DataSlot &slot,
                                    const std::vector<ComposePtrSliceInfo> &ptr_slices) noexcept
 {
-    ImportComposeRemoteSegments(sock, ptr_slices);
     auto allocator = UrmaBackend::Instance().GetAllocator();
-    auto *remote_segs = urma_sock->remote_target_segs_.Get();
-    if (UNLIKELY(remote_segs == nullptr)) {
-        ReleaseBlockInSlot(slot);
-        return UBS_ERROR;
-    }
     const auto user_ctx = SenderCRContext{READ_DATA_REQUEST, seq_no, urma_sock->Fd(), urma_sock->CqeGeneration()}.value;
     BuildReadWrCtx build_ctx{allocator, urma_sock, user_ctx};
-    BuildComposeReadWrs(ptr_slices, slot.data_block, build_ctx);
+    BuildComposeReadWrs(sock, ptr_slices, slot.data_block, build_ctx);
     if (UNLIKELY(build_ctx.wrs.empty())) {
         ReleaseBlockInSlot(slot);
         UBS_VLOG_ERR("socket(%d) compose seq(%lu) build read wrs failed", sock->Fd(), seq_no);
@@ -979,11 +949,12 @@ Result UrmaRxOps::PostComposeReads(const SocketPtr &sock, uint64_t seq_no, UrmaS
     return UBS_OK;
 }
 
-void UrmaRxOps::BuildComposeReadWrs(const std::vector<ComposePtrSliceInfo> &ptr_slices, Block *head_block,
-                                    BuildReadWrCtx &ctx) noexcept
+void UrmaRxOps::BuildComposeReadWrs(const SocketPtr &sock, const std::vector<ComposePtrSliceInfo> &ptr_slices,
+                                    Block *head_block, BuildReadWrCtx &ctx) noexcept
 {
     Block *local_block = head_block;
     size_t block_start = 0; /* logical offset of local_block's first byte */
+    auto urma_sock = static_cast<UrmaSocket *>(sock.Get());
     for (const auto &slice : ptr_slices) {
         size_t dest = slice.logical_offset;
         while (local_block != nullptr && block_start + local_block->cap <= dest) {
@@ -1001,11 +972,8 @@ void UrmaRxOps::BuildComposeReadWrs(const std::vector<ComposePtrSliceInfo> &ptr_
             auto &dst = ctx.dst_sges.back();
             src.addr = slice.addr + done;
             src.len = static_cast<uint32_t>(n);
-            src.tseg = ctx.allocator->get_remote_target_seg(ctx.urma_sock->remote_target_segs_, slice.addr);
-            if (UNLIKELY(src.tseg == nullptr)) {
-                ctx.wrs.clear();
-                return;
-            }
+            src.tseg = nullptr;
+            src.user_tseg = &urma_sock->remote_user_tseg;
             dst.addr = reinterpret_cast<uintptr_t>(local_block->data) + in_block;
             dst.len = static_cast<uint32_t>(n);
             dst.tseg = ctx.allocator->get_local_target_seg(ctx.urma_sock->GetContext(),
@@ -1031,23 +999,6 @@ void UrmaRxOps::BuildComposeReadWrs(const std::vector<ComposePtrSliceInfo> &ptr_
         } else {
             ctx.wrs[i].user_ctx = ctx.user_ctx;
             ctx.wrs[i].flag.bs.complete_enable = 1;
-        }
-    }
-}
-
-void UrmaRxOps::ImportComposeRemoteSegments(const SocketPtr &sock,
-                                            const std::vector<ComposePtrSliceInfo> &ptr_slices) noexcept
-{
-    auto urma_socket = static_cast<UrmaSocket *>(sock.Get());
-    auto allocator = UrmaBackend::Instance().GetAllocator();
-    auto remote_segs = urma_socket->remote_target_segs_;
-    for (const auto &slice : ptr_slices) {
-        auto ret = allocator->store_remote_target_seg(urma_socket->context_, remote_segs, urma_socket->peer_node_.eid,
-                                                      urma_socket->remote_uasid_, slice.addr, slice.flags);
-        if (UNLIKELY(ret != UBS_OK)) {
-            UBS_SLOG_ERR("ImportComposeRemoteSegments: store remote target seg failed, flags=" << std::dec
-                                                                                               << slice.flags);
-            return;
         }
     }
 }

@@ -340,6 +340,7 @@ void UrmaTxOps::CopyFromIovToSendBuf(const struct iovec *iov, int iovcnt, const 
 void UrmaTxOps::SetupSgeContext(const UrmaSocketPtr &sock, uint64_t buf_offset, uint64_t alloc_size,
                                 SgeContext &ctx) noexcept
 {
+    auto urma_sock = static_cast<UrmaSocket *>(sock.Get());
     ctx.src_sges.resize(1);
     ctx.dst_sges.resize(1);
     ctx.src_sges[0].addr = sock->send_buf_addr_ + buf_offset;
@@ -347,7 +348,8 @@ void UrmaTxOps::SetupSgeContext(const UrmaSocketPtr &sock, uint64_t buf_offset, 
     ctx.src_sges[0].tseg = sock->local_ctrl_target_seg_;
     ctx.dst_sges[0].addr = sock->rmt_recv_buf_addr_ + buf_offset;
     ctx.dst_sges[0].len = static_cast<uint32_t>(alloc_size);
-    ctx.dst_sges[0].tseg = sock->remote_ctrl_target_seg_;
+    ctx.dst_sges[0].tseg = nullptr;
+    ctx.dst_sges[0].user_tseg = &urma_sock->remote_user_tseg;
 
     ctx.src_sg = {.sge = ctx.src_sges.data(), .num_sge = 1};
     ctx.dst_sg = {.sge = ctx.dst_sges.data(), .num_sge = 1};
@@ -670,7 +672,6 @@ ssize_t UrmaTxOps::WriteLargeIO(const SocketPtr &sock, const iovec *iov, int iov
             }
         }
     }
-
 
     auto ret = WriteZeroCopy(sock, nullptr, 0, total, flags, refs);
     while (head_block != nullptr) {

@@ -13,6 +13,7 @@
 
 #include <sstream>
 
+#include "jetty/urma_jetty_dedicated.h"
 #include "urma_data_rx_ops.h"
 #include "urma_socket.h"
 #include "urma_wrapper.h"
@@ -468,9 +469,9 @@ TEST_F(UrmaWrapperTest, Context_BadPortRecoversAfterTtlAndStaysHealthy)
     EXPECT_TRUE(context_->IsBadPort());
 
     auto savedTtl = UrmaSetting::UBS_BAD_UBPORT_TTL;
-    UrmaSetting::UBS_BAD_UBPORT_TTL = 0; /* 任意 elapsed 都 >= 0：强制立即过期 */
-    EXPECT_FALSE(context_->IsBadPort()); /* 恢复：清零一次并打恢复日志 */
-    EXPECT_FALSE(context_->IsBadPort()); /* 时间戳保持 0：不再重复判定与打日志 */
+    UrmaSetting::UBS_BAD_UBPORT_TTL = 0;        /* 任意 elapsed 都 >= 0：强制立即过期 */
+    EXPECT_FALSE(context_->IsBadPort());        /* 恢复：清零一次并打恢复日志 */
+    EXPECT_FALSE(context_->IsBadPort());        /* 时间戳保持 0：不再重复判定与打日志 */
     UrmaSetting::UBS_BAD_UBPORT_TTL = savedTtl; /* 恢复默认值，避免污染其他用例 */
 }
 
@@ -685,6 +686,7 @@ TEST_F(UrmaWrapperTest, DestroyWrappersSkipDriverCallsWhenApiIsUnloaded)
     auto jfr = MakeRef<UrmaJfr>(&g_jfr, 11, context_, jfc);
     auto jetty = MakeRef<UrmaJetty>(URMA_UTP, 1, &g_jetty, context_, jfs, jfr);
     jetty->raw_target_jetty_ = &g_targetJetty;
+    auto dedicatedJetty = MakeRef<UrmaDedicatedJetty>(jetty);
     UrmaApi::LOADED = false;
 
     jetty->Destroy();
@@ -827,6 +829,7 @@ TEST_F(UrmaWrapperTest, RxResponseCtrlMessageBuildsWriteImmediateRequest)
     auto jfr = MakeRef<UrmaJfr>(&g_jfr, 11, context_, jfc);
     auto jetty = MakeRef<UrmaJetty>(URMA_UTP, 1, &g_jetty, context_, jfs, jfr);
     jetty->raw_target_jetty_ = &g_targetJetty;
+    auto dedicatedJetty = MakeRef<UrmaDedicatedJetty>(jetty);
 
     /* UT never loads env, so the alloc unit stays at its default 1024
      * (matches UrmaSetting::URMA_SND_BUFF_ALLOC_UNIT); pinned as constexpr for the array bound. */
@@ -836,8 +839,7 @@ TEST_F(UrmaWrapperTest, RxResponseCtrlMessageBuildsWriteImmediateRequest)
     urmaSocket->recv_buf_addr_ = reinterpret_cast<uintptr_t>(recvBuf);
     urmaSocket->rmt_send_buf_addr_ = 0x8000;
     urmaSocket->local_ctrl_target_seg_ = &g_targetSeg;
-    urmaSocket->remote_ctrl_target_seg_ = &g_targetSeg;
-    urmaSocket->jetty_ = jetty;
+    urmaSocket->jetty_ = RefStaticCast<UrmaAbstractJetty, UrmaDedicatedJetty>(dedicatedJetty);
     SocketPtr socket = RefConvert<UrmaSocket, Socket>(urmaSocket);
     auto *response = reinterpret_cast<UrmaCtrlMessage *>(recvBuf + kUnit);
     response->head.request_id = 7;

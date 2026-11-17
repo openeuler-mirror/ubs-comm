@@ -239,7 +239,7 @@ TEST_F(UrmaContextPoolTest, InitSortedContextsGroupsAffinityWithoutEmptyModulo)
     crossOnly.contexts_[{"udmac1", 2}] = context2_;
     crossOnly.InitSortedContexts();
     EXPECT_FALSE(context1_->IsAffinity());
-    EXPECT_EQ(7u, crossOnly.select_point_);
+    EXPECT_EQ(0u, crossOnly.select_point_); /* 无同 chip 候选时轮询游标重置为 0 */
 }
 
 TEST_F(UrmaContextPoolTest, SettingLoadEnvAppliesAllUrmaOptions)

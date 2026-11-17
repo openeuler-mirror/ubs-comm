@@ -346,7 +346,6 @@ TEST_F(UrmaAcceptorOpsTest, CleanStaleSockBreaksMatchingAcceptedSocket)
     stale->State(SOCK_STAT_ESTABLISHED);
     ArraySet<Socket>::GetInstance().OverrideItem(STALE_FD, stale.Get());
 
-    MOCKER_CPP(&UrmaIoBufferPool::rm_remote_segments).stubs();
     MOCKER(eventfd_write).stubs().will(returnValue(0));
 
     SocketPtr currentSocket = RefConvert<UrmaSocket, Socket>(current);

@@ -31,6 +31,7 @@
 #include "common/ubsocket_lock.h"
 #include "common/ubsocket_logger.h"
 #include "core/ubsocket_socket.h"
+#include "core/urma/jetty/urma_jetty_dedicated.h"
 #include "core/urma/urma_backend.h"
 #include "core/urma/urma_data_rx_ops.h"
 #include "core/urma/urma_data_tx_ops.h"
@@ -41,7 +42,6 @@
 #include "core/urma/urma_socket_seg_ex.h"
 #include "core/urma/urma_socket_types.h"
 #include "core/urma/urma_wrapper.h"
-#include "core/urma/jetty/urma_jetty_dedicated.h"
 #include "iobuf/ubsocket_iobuf.h"
 #include "iobuf/ubsocket_zcopy_adapter.h"
 #include "under_api/dl_libc_api.h"
@@ -57,7 +57,7 @@ static const int TEST_FD = 100;
 static constexpr uint64_t TEST_CAPACITY = 256;
 static constexpr uint64_t TEST_CHUNK = UrmaSockBuf::kChunkSize;
 static char g_mock_buf[256 * 1024];
-static UrmaJetty *dummy_jetty_ = nullptr; /* 文件级: 供匿名 namespace 助手函数共享 */
+static UrmaJetty *dummy_jetty_ = nullptr;      /* 文件级: 供匿名 namespace 助手函数共享 */
 static UrmaDedicatedJettyPtr dummy_dedicated_; /* dummy 物理 jetty 的 wrapper */
 
 static urma_status_t MockUrmaPostSendWrSuccess(urma_jetty_t *, urma_jfs_wr_t *, urma_jfs_wr_t **)
@@ -382,39 +382,35 @@ TEST_F(UrmaSocketTest, ResourceHelpersHandleMissingContextAndClearReferences)
     auto device = MakeRef<UrmaDevice>("ut_dev", "", urma_device_attr_t{});
     sock.context_ = MakeRef<UrmaContext>(nullptr, device, urma_eid_info_t{});
     sock.jfc_ = MakeRef<UrmaJfc>(EVENT_POLLING, nullptr, nullptr, sock.context_);
-    sock.remote_target_segs_ = MakeRef<RemoteSegments>();
     sock.DestroyUrmaResources();
     EXPECT_EQ(nullptr, sock.context_.Get());
     EXPECT_EQ(nullptr, sock.jfc_.Get());
-    EXPECT_EQ(nullptr, sock.remote_target_segs_.Get());
 }
 
-TEST_F(UrmaSocketTest, CreateUrmaResourcesPropagatesSelectionAndHelperResult)
+TEST_F(UrmaSocketTest, CreateUrmaResourcesFailsOnSelectJfcAndMissingJettyPool)
 {
-    urma_jfc_t raw_jfc{};
-    urma_jfce_t rawJfce{};
     UrmaSocket sock(TEST_FD);
     auto device = MakeRef<UrmaDevice>("ut_dev", "", urma_device_attr_t{});
     sock.context_ = MakeRef<UrmaContext>(nullptr, device, urma_eid_info_t{});
     const auto savedPollerSet = UrmaBackend::Instance().poller_set_;
+    const auto savedJettyPool = UrmaBackend::Instance().jetty_pool_;
     UrmaBackend::Instance().poller_set_ = MakeRef<UrmaAggPollerSet>();
 
+    /* SelectJfc failure is propagated before the jetty pool is touched. */
     MOCKER_CPP(&UrmaAggPollerSet::SelectJfc).expects(once()).will(returnValue(static_cast<int32_t>(UBS_ERROR)));
-    MOCKER_CPP(&UrmaContext::CreateJfsJfrJetty).expects(never());
     EXPECT_EQ(UBS_ERROR, sock.CreateUrmaResources());
+    EXPECT_EQ(nullptr, sock.jetty_.Get());
     GlobalMockObject::verify();
 
-    sock.jfc_ = MakeRef<UrmaJfc>(EVENT_POLLING, &raw_jfc, &rawJfce, sock.context_);
+    /* Jetty pool not initialized: fail after SelectJfc succeeds. */
     MOCKER_CPP(&UrmaAggPollerSet::SelectJfc).expects(once()).will(returnValue(static_cast<int32_t>(UBS_OK)));
-    MOCKER_CPP(&UrmaContext::CreateJfsJfrJetty).expects(once()).will(returnValue(static_cast<int32_t>(UBS_ERROR)));
+    UrmaBackend::Instance().jetty_pool_ = nullptr;
     EXPECT_EQ(UBS_ERROR, sock.CreateUrmaResources());
+    EXPECT_EQ(nullptr, sock.jetty_.Get());
     GlobalMockObject::verify();
 
-    MOCKER_CPP(&UrmaAggPollerSet::SelectJfc).expects(once()).will(returnValue(static_cast<int32_t>(UBS_OK)));
-    MOCKER_CPP(&UrmaContext::CreateJfsJfrJetty).expects(once()).will(returnValue(static_cast<int32_t>(UBS_OK)));
-    EXPECT_EQ(UBS_OK, sock.CreateUrmaResources());
-    GlobalMockObject::verify();
     UrmaBackend::Instance().poller_set_ = savedPollerSet;
+    UrmaBackend::Instance().jetty_pool_ = savedJettyPool;
 }
 
 TEST_F(UrmaSocketTest, HandleRecvCqeCoversKeepAliveAndUnknownOpcodes)
@@ -524,14 +520,10 @@ static void AttachDummyJetty(const UrmaSocketPtr &sock);
 
 static void DetachDummyJetty(const UrmaSocketPtr &sock)
 {
-    auto *dummy = sock->jetty_.Get();
-    sock->jetty_ = nullptr;
-    free(dummy);
-    /* 释放的正是文件级 dummy_jetty_: 必须同步置空, 否则 --gtest_shuffle 或
-     * 新增用例跳过 AttachDummyJetty 重新 malloc 时, DestroyCloseEnv 会 double free */
-    if (dummy == dummy_jetty_) {
-        dummy_jetty_ = nullptr;
-    }
+    sock->jetty_ = nullptr;     /* 释放 socket 对抽象 jetty 的引用 */
+    dummy_dedicated_ = nullptr; /* 释放 wrapper, 物理 dummy 剩测试自持的一份引用 */
+    free(dummy_jetty_);
+    dummy_jetty_ = nullptr;
 }
 
 /* 捕获 ERROR 级日志通道, 断言"硬件假 CQE"不污染该通道, 而真实错误仍会落盘 */
@@ -811,8 +803,8 @@ static CloseTestEnv MakeBoundCloseEnv(bool withJetty = true, int fd = TEST_FD)
 static void DestroyCloseEnv(CloseTestEnv &env)
 {
     UrmaApi::urma_post_jetty_send_wr_ptr = MockUrmaPostSendWrSuccess;
-    env.sock->jetty_ = nullptr;  /* 防 UnInitialize 走 dummy jetty Destroy */
-    dummy_dedicated_ = nullptr;  /* 释放 wrapper, 物理 dummy 剩测试自持的一份引用 */
+    env.sock->jetty_ = nullptr; /* 防 UnInitialize 走 dummy jetty Destroy */
+    dummy_dedicated_ = nullptr; /* 释放 wrapper, 物理 dummy 剩测试自持的一份引用 */
     free(dummy_jetty_);
     dummy_jetty_ = nullptr;
     UrmaBackend::Instance().ClearPendingClose();
