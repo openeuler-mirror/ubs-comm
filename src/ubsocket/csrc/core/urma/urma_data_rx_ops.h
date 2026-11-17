@@ -220,12 +220,8 @@ private:
 
     /* Builds RDMA READ WRs for the ptr slices of a compose message, targeting their logical
      * offsets inside the materialized local block chain. */
-    void BuildComposeReadWrs(const std::vector<ComposePtrSliceInfo> &ptr_slices, Block *head_block,
-                             BuildReadWrCtx &ctx) noexcept;
-
-    /* Imports the remote memory segments referenced by a compose message's ptr descriptors. */
-    void ImportComposeRemoteSegments(const SocketPtr &sock,
-                                     const std::vector<ComposePtrSliceInfo> &ptr_slices) noexcept;
+    void BuildComposeReadWrs(const SocketPtr &sock, const std::vector<ComposePtrSliceInfo> &ptr_slices,
+                             Block *head_block, BuildReadWrCtx &ctx) noexcept;
 
     /*
      * Allocates a chain of Blocks from the IO buffer pool to hold total_bytes.
@@ -238,14 +234,8 @@ private:
      * Pairs each remote buffer segment with the corresponding local Block.
      * Results accumulated into ctx.wrs as a linked list.
      */
-    void BuildReadWrs(uint32_t data_count, uint64_t msg_offset, Block *head_block, BuildReadWrCtx &ctx) noexcept;
-
-    /*
-     * Stores remote memory segment mappings (addr → target_seg) for each buffer
-     * in the sender's PageBufferInMessage array. Required before RDMA READ can
-     * target the remote memory regions.
-     */
-    void ImportRemoteSegments(const SocketPtr &sock, uint32_t data_count, uint64_t offset) noexcept;
+    void BuildReadWrs(const SocketPtr &sock, uint32_t data_count, uint64_t msg_offset, Block *head_block,
+                      BuildReadWrCtx &ctx) noexcept;
 
     /*
      * Zero-copy read for PRE_WRITE (large IO) with UBS_IO_FLAG_USE_BRPC_BLOCK.

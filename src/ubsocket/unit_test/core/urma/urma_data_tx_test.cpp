@@ -23,13 +23,13 @@
 #include "common/ubsocket_lock.h"
 #include "common/ubsocket_scope_exit.h"
 #include "core/ubsocket_socket.h"
+#include "core/urma/jetty/urma_jetty_dedicated.h"
 #include "core/urma/urma_backend.h"
 #include "core/urma/urma_data_tx_ops.h"
 #include "core/urma/urma_io_buf_pool.h"
 #include "core/urma/urma_setting.h"
 #include "core/urma/urma_socket.h"
 #include "core/urma/urma_socket_types.h"
-#include "core/urma/jetty/urma_jetty_dedicated.h"
 #include "iobuf/ubsocket_iobuf.h"
 #include "under_api/urma/dl_urma_api.h"
 
@@ -41,7 +41,6 @@ static const int TEST_FD = 100;
 static const uint32_t SEND_BUF_SIZE = 8192;
 static uint8_t g_send_buf[SEND_BUF_SIZE];
 static urma_target_seg_t g_local_tseg = {};
-static urma_target_seg_t g_remote_tseg = {};
 
 static urma_status_t MockPostSendWrSuccess(urma_jetty_t *, urma_jfs_wr_t *, urma_jfs_wr_t **)
 {
@@ -81,6 +80,14 @@ static uintptr_t MockMiniBlockHead(uintptr_t addr)
 static urma_target_seg_t *MockGetLocalTargetSeg(UrmaContextPtr ctx, uintptr_t)
 {
     return &g_local_tseg;
+}
+
+/* Treat the test-owned g_io_mem arena as inside the pool; other addresses (heap iovs) are out of
+ * range, matching the real allocator for this fixture. */
+static bool MockInRange(uintptr_t address, uint64_t size)
+{
+    const auto base = reinterpret_cast<uintptr_t>(g_io_mem);
+    return address >= base && address + size <= base + sizeof(g_io_mem);
 }
 
 static urma_status_t MockPostSendWrCaptureLargeIoAndFail(urma_jetty_t *, urma_jfs_wr_t *wr, urma_jfs_wr_t **)
@@ -177,6 +184,7 @@ protected:
         MOCKER_CPP(&UrmaBackend::GetAllocator).stubs().will(returnValue(&g_dummy_alloc));
         MOCKER_CPP(&UrmaIoBufferPool::get_mini_block_head).stubs().will(invoke(MockMiniBlockHead));
         MOCKER_CPP(&UrmaIoBufferPool::get_local_target_seg).stubs().will(invoke(MockGetLocalTargetSeg));
+        MOCKER_CPP(&allocator::FixedAllocator::InRange).stubs().will(invoke(MockInRange));
 
         g_dummy_alloc.fixed_allocator_.mini_block_head_mask_ = ~(BLOCK_SIZE - 1UL);
     }
@@ -208,10 +216,26 @@ protected:
         urma_sock->recv_buf_size_ = SEND_BUF_SIZE;
         urma_sock->send_buf_ = new (std::nothrow) UrmaSockRingBuf(SEND_BUF_SIZE);
         urma_sock->local_ctrl_target_seg_ = &g_local_tseg;
-        urma_sock->remote_ctrl_target_seg_ = &g_remote_tseg;
         urma_sock->jetty_ = RefStaticCast<UrmaAbstractJetty, UrmaDedicatedJetty>(dummy_dedicated_);
         urma_sock->rmt_recv_buf_addr_ = reinterpret_cast<uintptr_t>(g_send_buf);
         return RefConvert<UrmaSocket, Socket>(urma_sock);
+    }
+
+    /* WriteLargeIO allocates mini blocks from the pool; initialize it for cases that fall back to
+     * the copy path (e.g. a batch mixing in-pool and heap iovs). */
+    void InitDummyAllocator()
+    {
+        allocator::FixedAllocatorOptions options;
+        options.pool_space_start_tb = 96;
+        options.pool_space_size_gb = 2;
+        options.block_size_mb = 2;
+        options.init_block_count = 1;
+        options.mini_block_size_kb = 8;
+        options.expanded_callback = [](uintptr_t, uint64_t, uint32_t) {
+            return UBS_OK;
+        };
+        g_dummy_alloc.options_ = options;
+        ASSERT_EQ(UBS_OK, g_dummy_alloc.fixed_allocator_.Init(options));
     }
 
     UrmaJetty *dummy_jetty_ = nullptr;
@@ -256,7 +280,6 @@ TEST_F(UrmaTxOpsTest, WriteV_NullSendBuf_ReturnsEnotconn)
     urma_sock->send_buf_ = nullptr;
     urma_sock->send_buf_addr_ = reinterpret_cast<uintptr_t>(g_send_buf);
     urma_sock->local_ctrl_target_seg_ = &g_local_tseg;
-    urma_sock->remote_ctrl_target_seg_ = &g_remote_tseg;
     urma_sock->jetty_ = RefStaticCast<UrmaAbstractJetty, UrmaDedicatedJetty>(dummy_dedicated_);
     urma_sock->rmt_recv_buf_addr_ = reinterpret_cast<uintptr_t>(g_send_buf);
     auto sock = RefConvert<UrmaSocket, Socket>(urma_sock);
@@ -503,6 +526,7 @@ TEST_F(UrmaTxOpsTest, WriteV_MixedLargeSmallIov_PreservesWireOrder)
 {
     UrmaTxOps tx(TEST_FD);
     auto sock = MakeTestSocket();
+    InitDummyAllocator();
     UrmaApi::urma_post_jetty_send_wr_ptr = MockPostSendWrRecordMsgs;
 
     char *large1 = AllocIoBlock();
@@ -527,12 +551,10 @@ TEST_F(UrmaTxOpsTest, WriteV_MixedLargeSmallIov_PreservesWireOrder)
     ASSERT_EQ(3U, g_postedMsgs.size());
     EXPECT_EQ(static_cast<uint64_t>(PRE_WRITE), g_postedMsgs[0].opcode);
     ASSERT_EQ(1U, g_postedMsgs[0].addrs.size());
-    EXPECT_EQ(reinterpret_cast<uint64_t>(large1), g_postedMsgs[0].addrs[0]);
     EXPECT_EQ(static_cast<uint64_t>(WRITE_IN_BAND), g_postedMsgs[1].opcode);
     EXPECT_EQ(static_cast<uint32_t>(sizeof(small)), g_postedMsgs[1].data_count);
     EXPECT_EQ(static_cast<uint64_t>(PRE_WRITE), g_postedMsgs[2].opcode);
     ASSERT_EQ(1U, g_postedMsgs[2].addrs.size());
-    EXPECT_EQ(reinterpret_cast<uint64_t>(large2), g_postedMsgs[2].addrs[0]);
 }
 
 /* 规则6最简锚点: [大, 小] 两批均未达各自冲刷阈值, 大→小切换时单iov大包批立即发出,
@@ -541,6 +563,7 @@ TEST_F(UrmaTxOpsTest, WriteV_TypeSwitch_FlushesSingleIovBatches)
 {
     UrmaTxOps tx(TEST_FD);
     auto sock = MakeTestSocket();
+    InitDummyAllocator();
     UrmaApi::urma_post_jetty_send_wr_ptr = MockPostSendWrRecordMsgs;
 
     char *large = AllocIoBlock();
@@ -561,7 +584,6 @@ TEST_F(UrmaTxOpsTest, WriteV_TypeSwitch_FlushesSingleIovBatches)
     ASSERT_EQ(2U, g_postedMsgs.size());
     EXPECT_EQ(static_cast<uint64_t>(PRE_WRITE), g_postedMsgs[0].opcode);
     ASSERT_EQ(1U, g_postedMsgs[0].addrs.size());
-    EXPECT_EQ(reinterpret_cast<uint64_t>(large), g_postedMsgs[0].addrs[0]);
     EXPECT_EQ(static_cast<uint64_t>(WRITE_IN_BAND), g_postedMsgs[1].opcode);
     EXPECT_EQ(static_cast<uint32_t>(sizeof(small)), g_postedMsgs[1].data_count);
 }
@@ -572,6 +594,7 @@ TEST_F(UrmaTxOpsTest, WriteV_NullIovInsideBatch_DoesNotInflateReturn)
 {
     UrmaTxOps tx(TEST_FD);
     auto sock = MakeTestSocket();
+    InitDummyAllocator();
     UrmaApi::urma_post_jetty_send_wr_ptr = MockPostSendWrRecordMsgs;
 
     char *large = AllocIoBlock();
@@ -595,7 +618,6 @@ TEST_F(UrmaTxOpsTest, WriteV_NullIovInsideBatch_DoesNotInflateReturn)
     ASSERT_EQ(2U, g_postedMsgs.size());
     EXPECT_EQ(static_cast<uint64_t>(PRE_WRITE), g_postedMsgs[0].opcode);
     ASSERT_EQ(1U, g_postedMsgs[0].addrs.size());
-    EXPECT_EQ(reinterpret_cast<uint64_t>(large), g_postedMsgs[0].addrs[0]);
     EXPECT_EQ(static_cast<uint64_t>(WRITE_IN_BAND), g_postedMsgs[1].opcode);
     EXPECT_EQ(static_cast<uint32_t>(sizeof(small)), g_postedMsgs[1].data_count);
 }

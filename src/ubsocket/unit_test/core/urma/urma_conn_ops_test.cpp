@@ -128,7 +128,6 @@ static void PushSendWouldBlock()
 /* ---------- fcntl 状态化 mock ---------- */
 static int g_fcntl_flags = O_NONBLOCK;
 static int g_fcntl_setfl_calls = 0;
-static int g_rm_remote_calls = 0;
 static int MockFcntlStateful(int fd, int cmd, ...)
 {
     (void)fd;
@@ -163,12 +162,6 @@ static int MockSetSockoptOk(int, int, int, const void *, socklen_t)
 static int MockShutdownOk(int, int)
 {
     return 0;
-}
-
-/* 生产签名: rm_remote_segments(UrmaContextPtr ctx, const IdentifyNode &remote), handler 参数须一致 */
-static void MockRmRemoteSegments(UrmaContextPtr, const IdentifyNode &)
-{
-    ++g_rm_remote_calls;
 }
 
 /* ---------- 构造辅助 ---------- */
@@ -327,7 +320,6 @@ protected:
         g_fcntl_flags = O_NONBLOCK;
         g_fcntl_setfl_calls = 0;
         g_so_error = 0;
-        g_rm_remote_calls = 0;
 
         LibcApi::recv_ptr = MockRecvSeq;
         LibcApi::send_ptr = MockSendSeq;
@@ -923,20 +915,17 @@ TEST_F(UrmaConnOpsTest, ServerOnConnFailed_UnregistersWithoutEvictingSharedSegme
     ops->sock_ = RefConvert<UrmaSocket, Socket>(reg_sock);
     ops->urma_sock_ = reg_sock.Get();
     ArraySet<Socket>::GetInstance().OverrideItem(TEST_FD, reg_sock.Get());
-    MOCKER_CPP(&UrmaIoBufferPool::rm_remote_segments).stubs().will(invoke(MockRmRemoteSegments));
 
     ops->OnConnFailed();
     EXPECT_EQ(nullptr, ArraySet<Socket>::GetInstance().GetItem(TEST_FD).Get());
     EXPECT_FALSE(ops->registered_.load());
     /* This callback unregisters the socket without evicting the shared segment cache. */
     EXPECT_TRUE(ops->peer_imported_.load());
-    EXPECT_EQ(0, g_rm_remote_calls);
 
     ops->OnConnFailed();
     EXPECT_EQ(nullptr, ArraySet<Socket>::GetInstance().GetItem(TEST_FD).Get());
     EXPECT_FALSE(ops->registered_.load());
     EXPECT_TRUE(ops->peer_imported_.load());
-    EXPECT_EQ(0, g_rm_remote_calls);
     GlobalMockObject::verify();
 }
 
@@ -951,12 +940,10 @@ TEST_F(UrmaConnOpsTest, CleanStaleSockMarksMatchingAcceptedSocketBroken)
     stale->State(SOCK_STAT_ESTABLISHED);
     ArraySet<Socket>::GetInstance().OverrideItem(staleFd, stale.Get());
     LibcApi::shutdown_ptr = MockShutdownOk;
-    MOCKER_CPP(&UrmaIoBufferPool::rm_remote_segments).expects(never());
 
     ops->CleanStaleSock(staleConnId);
     EXPECT_EQ(SOCK_STAT_BROKEN, stale->State());
     EXPECT_TRUE(stale->socket_readable_ready_.load());
-    EXPECT_EQ(0, g_rm_remote_calls);
     GlobalMockObject::verify();
 }
 

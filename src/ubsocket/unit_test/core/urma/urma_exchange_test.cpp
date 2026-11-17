@@ -18,12 +18,12 @@
 #include "common/ubsocket_lock.h"
 #include "core/ubsocket_socket.h"
 #include "core/ubsocket_socket_helper.h"
+#include "core/urma/jetty/urma_jetty_dedicated.h"
 #include "core/urma/urma_backend.h"
 #include "core/urma/urma_setting.h"
 #include "core/urma/urma_socket.h"
 #include "core/urma/urma_socket_types.h"
 #include "core/urma/urma_wrapper.h"
-#include "core/urma/jetty/urma_jetty_dedicated.h"
 #include "under_api/urma/dl_urma_api.h"
 
 using namespace ock::ubs;
@@ -33,8 +33,6 @@ namespace {
 static const int TEST_FD = 100;
 
 static urma_target_seg_t g_fake_urg_seg;
-
-static RemoteSegmentsPtr g_fake_remote;
 static urma_context_t g_fake_urma_ctx;
 
 static urma_status_t MockUrmaDeleteJfc(urma_jfc_t *)
@@ -102,14 +100,6 @@ static ssize_t MockRecvFail(int, const void *buf, size_t, uint32_t)
     return -1;
 }
 
-static RemoteSegmentsPtr MockGetRemoteSegments(UrmaContextPtr ctx, const IdentifyNode &)
-{
-    return g_fake_remote;
-}
-
-using StoreRemoteSeg3Arg = ock::ubs::Result (UrmaIoBufferPool::*)(UrmaContextPtr ctx, RemoteSegmentsPtr &, urma_seg_t &,
-                                                                  urma_target_seg_t *&);
-
 static int g_sendCall = 0;
 static int g_recvCall = 0;
 
@@ -148,9 +138,6 @@ protected:
         UrmaSetting::Init();
 
         memset(&g_fake_urg_seg, 0, sizeof(g_fake_urg_seg));
-
-        g_fake_remote = MakeRef<RemoteSegments>();
-        g_fake_remote->remote_target_segs_.resize(1024);
 
         UrmaApi::urma_delete_jfc_ptr = MockUrmaDeleteJfc;
         UrmaApi::urma_delete_jfce_ptr = MockUrmaDeleteJfce;
@@ -197,7 +184,6 @@ protected:
         jfs_ = nullptr;
         jfc_ = nullptr;
         ctx_ = nullptr;
-        g_fake_remote = nullptr;
 
         UrmaApi::urma_delete_jfc_ptr = nullptr;
         UrmaApi::urma_delete_jfce_ptr = nullptr;
@@ -277,36 +263,15 @@ TEST_F(ExchangeSocketResourcesTest, SendFirst_RecvSocketDataFails_ReturnsTcpExch
     GlobalMockObject::verify();
 }
 
-TEST_F(ExchangeSocketResourcesTest, SendFirst_StoreRemoteTargetSegFails_ReturnsError)
-{
-    MOCKER_CPP(&UrmaSocket::CreateUrmaResources).stubs().will(returnValue(static_cast<int32_t>(UBS_OK)));
-    MOCKER_CPP(&UrmaIoBufferPool::get_local_target_seg).stubs().will(returnValue(&g_fake_urg_seg));
-    MOCKER_CPP(&UrmaIoBufferPool::get_remote_segments).stubs().will(invoke(MockGetRemoteSegments));
-    MOCKER_CPP((static_cast<StoreRemoteSeg3Arg>(&UrmaIoBufferPool::store_remote_target_seg)))
-        .stubs()
-        .will(returnValue(static_cast<int32_t>(UBS_ERROR)));
-    MOCKER_CPP(&SocketConnHelper::SendSocketData).stubs().will(invoke(MockSendSuccess));
-    MOCKER_CPP(&SocketConnHelper::RecvSocketData).stubs().will(invoke(MockRecvSuccess));
-    MOCKER_CPP(&UrmaAbstractJetty::ImportRemoteJetty).stubs().will(returnValue(static_cast<int32_t>(UBS_OK)));
-
-    ock::ubs::Result ret = sock_->ExchangeSocketResources(true);
-    EXPECT_EQ(UBS_ERROR, ret);
-    GlobalMockObject::verify();
-}
-
 TEST_F(ExchangeSocketResourcesTest, SendFirst_AckSendFails_ReturnsTcpExchange)
 {
     MOCKER_CPP(&UrmaSocket::CreateUrmaResources).stubs().will(returnValue(static_cast<int32_t>(UBS_OK)));
     MOCKER_CPP(&UrmaIoBufferPool::get_local_target_seg).stubs().will(returnValue(&g_fake_urg_seg));
-    MOCKER_CPP(&UrmaIoBufferPool::get_remote_segments).stubs().will(invoke(MockGetRemoteSegments));
-    MOCKER_CPP((static_cast<StoreRemoteSeg3Arg>(&UrmaIoBufferPool::store_remote_target_seg)))
-        .stubs()
-        .will(returnValue(static_cast<int32_t>(UBS_OK)));
 
     g_sendCall = 0;
     MOCKER_CPP(&SocketConnHelper::SendSocketData).stubs().will(invoke(MockSendAckFail));
     MOCKER_CPP(&SocketConnHelper::RecvSocketData).stubs().will(invoke(MockRecvSuccess));
-    MOCKER_CPP(&UrmaAbstractJetty::ImportRemoteJetty).stubs().will(returnValue(static_cast<int32_t>(UBS_OK)));
+    MOCKER_CPP(&UrmaJetty::ImportRemoteJetty).stubs().will(returnValue(static_cast<int32_t>(UBS_OK)));
 
     ock::ubs::Result ret = sock_->ExchangeSocketResources(true);
     EXPECT_EQ(UBS_TCP_EXCHANGE, ret);
@@ -317,15 +282,11 @@ TEST_F(ExchangeSocketResourcesTest, SendFirst_AckRecvFails_ReturnsTcpExchange)
 {
     MOCKER_CPP(&UrmaSocket::CreateUrmaResources).stubs().will(returnValue(static_cast<int32_t>(UBS_OK)));
     MOCKER_CPP(&UrmaIoBufferPool::get_local_target_seg).stubs().will(returnValue(&g_fake_urg_seg));
-    MOCKER_CPP(&UrmaIoBufferPool::get_remote_segments).stubs().will(invoke(MockGetRemoteSegments));
-    MOCKER_CPP((static_cast<StoreRemoteSeg3Arg>(&UrmaIoBufferPool::store_remote_target_seg)))
-        .stubs()
-        .will(returnValue(static_cast<int32_t>(UBS_OK)));
     MOCKER_CPP(&SocketConnHelper::SendSocketData).stubs().will(invoke(MockSendSuccess));
 
     g_recvCall = 0;
     MOCKER_CPP(&SocketConnHelper::RecvSocketData).stubs().will(invoke(MockRecvAckFail));
-    MOCKER_CPP(&UrmaAbstractJetty::ImportRemoteJetty).stubs().will(returnValue(static_cast<int32_t>(UBS_OK)));
+    MOCKER_CPP(&UrmaJetty::ImportRemoteJetty).stubs().will(returnValue(static_cast<int32_t>(UBS_OK)));
 
     ock::ubs::Result ret = sock_->ExchangeSocketResources(true);
     EXPECT_EQ(UBS_TCP_EXCHANGE, ret);
@@ -338,7 +299,7 @@ TEST_F(ExchangeSocketResourcesTest, SendFirst_ImportRemoteJettyFails_ReturnsTcpE
     MOCKER_CPP(&UrmaIoBufferPool::get_local_target_seg).stubs().will(returnValue(&g_fake_urg_seg));
     MOCKER_CPP(&SocketConnHelper::SendSocketData).stubs().will(invoke(MockSendSuccess));
     MOCKER_CPP(&SocketConnHelper::RecvSocketData).stubs().will(invoke(MockRecvSuccess));
-    MOCKER_CPP(&UrmaAbstractJetty::ImportRemoteJetty).stubs().will(returnValue(static_cast<int32_t>(UBS_ERROR)));
+    MOCKER_CPP(&UrmaJetty::ImportRemoteJetty).stubs().will(returnValue(static_cast<int32_t>(UBS_ERROR)));
 
     ock::ubs::Result ret = sock_->ExchangeSocketResources(true);
     EXPECT_EQ(UBS_TCP_EXCHANGE, ret);
@@ -349,13 +310,9 @@ TEST_F(ExchangeSocketResourcesTest, SendFirst_Success_ReturnsOk)
 {
     MOCKER_CPP(&UrmaSocket::CreateUrmaResources).stubs().will(returnValue(static_cast<int32_t>(UBS_OK)));
     MOCKER_CPP(&UrmaIoBufferPool::get_local_target_seg).stubs().will(returnValue(&g_fake_urg_seg));
-    MOCKER_CPP(&UrmaIoBufferPool::get_remote_segments).stubs().will(invoke(MockGetRemoteSegments));
-    MOCKER_CPP((static_cast<StoreRemoteSeg3Arg>(&UrmaIoBufferPool::store_remote_target_seg)))
-        .stubs()
-        .will(returnValue(static_cast<int32_t>(UBS_OK)));
     MOCKER_CPP(&SocketConnHelper::SendSocketData).stubs().will(invoke(MockSendSuccess));
     MOCKER_CPP(&SocketConnHelper::RecvSocketData).stubs().will(invoke(MockRecvSuccess));
-    MOCKER_CPP(&UrmaAbstractJetty::ImportRemoteJetty).stubs().will(returnValue(static_cast<int32_t>(UBS_OK)));
+    MOCKER_CPP(&UrmaJetty::ImportRemoteJetty).stubs().will(returnValue(static_cast<int32_t>(UBS_OK)));
 
     ock::ubs::Result ret = sock_->ExchangeSocketResources(true);
     EXPECT_EQ(UBS_OK, ret);
@@ -367,12 +324,8 @@ TEST_F(ExchangeSocketResourcesTest, NotSendFirst_SendSocketDataFails_ReturnsTcpE
 {
     MOCKER_CPP(&UrmaSocket::CreateUrmaResources).stubs().will(returnValue(static_cast<int32_t>(UBS_OK)));
     MOCKER_CPP(&UrmaIoBufferPool::get_local_target_seg).stubs().will(returnValue(&g_fake_urg_seg));
-    MOCKER_CPP(&UrmaIoBufferPool::get_remote_segments).stubs().will(invoke(MockGetRemoteSegments));
-    MOCKER_CPP((static_cast<StoreRemoteSeg3Arg>(&UrmaIoBufferPool::store_remote_target_seg)))
-        .stubs()
-        .will(returnValue(static_cast<int32_t>(UBS_OK)));
     MOCKER_CPP(&SocketConnHelper::RecvSocketData).stubs().will(invoke(MockRecvSuccess));
-    MOCKER_CPP(&UrmaAbstractJetty::ImportRemoteJetty).stubs().will(returnValue(static_cast<int32_t>(UBS_OK)));
+    MOCKER_CPP(&UrmaJetty::ImportRemoteJetty).stubs().will(returnValue(static_cast<int32_t>(UBS_OK)));
     MOCKER_CPP(&SocketConnHelper::SendSocketData).stubs().will(invoke(MockSendFail));
 
     ock::ubs::Result ret = sock_->ExchangeSocketResources(false);
@@ -384,12 +337,8 @@ TEST_F(ExchangeSocketResourcesTest, NotSendFirst_Success_ReturnsOk)
 {
     MOCKER_CPP(&UrmaSocket::CreateUrmaResources).stubs().will(returnValue(static_cast<int32_t>(UBS_OK)));
     MOCKER_CPP(&UrmaIoBufferPool::get_local_target_seg).stubs().will(returnValue(&g_fake_urg_seg));
-    MOCKER_CPP(&UrmaIoBufferPool::get_remote_segments).stubs().will(invoke(MockGetRemoteSegments));
-    MOCKER_CPP((static_cast<StoreRemoteSeg3Arg>(&UrmaIoBufferPool::store_remote_target_seg)))
-        .stubs()
-        .will(returnValue(static_cast<int32_t>(UBS_OK)));
     MOCKER_CPP(&SocketConnHelper::RecvSocketData).stubs().will(invoke(MockRecvSuccess));
-    MOCKER_CPP(&UrmaAbstractJetty::ImportRemoteJetty).stubs().will(returnValue(static_cast<int32_t>(UBS_OK)));
+    MOCKER_CPP(&UrmaJetty::ImportRemoteJetty).stubs().will(returnValue(static_cast<int32_t>(UBS_OK)));
     MOCKER_CPP(&SocketConnHelper::SendSocketData).stubs().will(invoke(MockSendSuccess));
 
     ock::ubs::Result ret = sock_->ExchangeSocketResources(false);

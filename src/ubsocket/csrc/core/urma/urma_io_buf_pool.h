@@ -29,75 +29,23 @@ namespace ubs {
 namespace urma {
 
 /**
- * @brief Per-remote-node segment tracking
+ * @brief Local segment registry for zero-copy allocator
  *
- * Holds the remote peer's buffer base address and a vector of URMA target
- * segments registered for that remote node. Shared across connections via
- * reference counting (inherits Referable).
- */
-class RemoteSegments : public Referable {
-public:
-    uintptr_t remote_start_addr_;                         /**< Base address of remote buffer pool */
-    std::vector<urma_target_seg_t *> remote_target_segs_; /**< URMA target segments indexed by block */
-    pthread_spinlock_t target_lock_;
-    uint32_t ctx_id;
-
-    RemoteSegments() noexcept : remote_start_addr_(0)
-    {
-        pthread_spin_init(&target_lock_, PTHREAD_PROCESS_PRIVATE);
-    }
-
-    ~RemoteSegments() override
-    {
-        pthread_spin_lock(&target_lock_);
-        for (auto target_seg : remote_target_segs_) {
-            if (target_seg != nullptr && UrmaApi::urma_unimport_seg(target_seg) != URMA_SUCCESS) {
-                UBS_SLOG_ERR("[URMA_API] unimport urma_seg failed.");
-            }
-        }
-        pthread_spin_unlock(&target_lock_);
-        pthread_spin_destroy(&target_lock_);
-    }
-};
-using RemoteSegmentsPtr = Ref<RemoteSegments>;
-
-/**
- * @brief Local and remote segment registry for zero-copy allocator
- *
- * Manages two-level segment lookup:
- * - local_target_segs_: per-context URMA segments for local buffer blocks
- *   (keyed by context id, indexed by block index)
- * - remote_target_segs_: per-remote-node segment vectors (keyed by IdentifyNode)
- *
- * Protected by a pthread spinlock for concurrent remote segment insertion/lookup.
+ * Holds per-context URMA segments for local buffer blocks
+ * (keyed by context id, indexed by block index).
  * Constructed and destroyed together with the owning UrmaIoBufferPool.
  */
 struct MemPoolTargetSegments {
     std::unordered_map<uint32_t, std::vector<urma_target_seg_t *>> local_target_segs_; /**< Local buffer segments */
-    std::unordered_map<IdentifyNode, RemoteSegmentsPtr, RemoteNodeHash>
-        remote_target_segs_;                  /**< Remote buffer segments */
-    pthread_spinlock_t remote_segments_lock_; /**< Protects remote_target_segs_ */
-
-    MemPoolTargetSegments() noexcept
-    {
-        pthread_spin_init(&remote_segments_lock_, PTHREAD_PROCESS_PRIVATE);
-    }
-
-    ~MemPoolTargetSegments()
-    {
-        pthread_spin_destroy(&remote_segments_lock_);
-    }
 };
 
 /**
  * @brief URMA zero-copy memory allocator
  *
  * Implements UbsZeroCopyAllocator using URMA registered memory backed by a
- * fixed-size block allocator. Maintains two-level segment tracking:
- * - Local segments: URMA target segments for own buffer blocks, registered
- *   on allocation and indexed by block index in MemPoolTargetSegments.
- * - Remote segments: per-remote-node segment vectors, lazily created on
- *   first access and keyed by IdentifyNode.
+ * fixed-size block allocator. Maintains local segment tracking: URMA target
+ * segments for own buffer blocks, registered on allocation and indexed by
+ * block index in MemPoolTargetSegments.
  *
  * Allocation and deallocation delegate to the underlying FixedAllocator,
  * with memory registration/deregistration callbacks triggered on pool
@@ -119,12 +67,6 @@ public:
     uint32_t get_block_size() const noexcept;
     bool InRange(uintptr_t address, uint64_t size) noexcept;
     urma_target_seg_t *get_local_target_seg(UrmaContextPtr ctx, uintptr_t ptr) const noexcept;
-    RemoteSegmentsPtr get_remote_segments(UrmaContextPtr ctx, const IdentifyNode &remote) noexcept;
-    void rm_remote_segments(UrmaContextPtr ctx, const IdentifyNode &remote) noexcept;
-    urma_target_seg_t *get_remote_target_seg(RemoteSegmentsPtr &remote, uintptr_t ptr) const noexcept;
-    Result store_remote_target_seg(UrmaContextPtr ctx, RemoteSegmentsPtr &remote, urma_seg_t &seg, urma_target_seg_t *&tgt) noexcept;
-    Result store_remote_target_seg(UrmaContextPtr ctx, RemoteSegmentsPtr &remote, urma_eid_t &eid, uint32_t uasid, uintptr_t addr,
-                                   uint32_t token) noexcept;
 
     DEFINE_REF_OPERATION_FUNC
 

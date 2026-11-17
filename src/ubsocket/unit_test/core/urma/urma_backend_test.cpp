@@ -11,16 +11,17 @@
 #include <gtest/gtest.h>
 #include <mockcpp/mockcpp.hpp>
 
+#include <cerrno>
 #include <cstdlib>
 #include <cstring>
-#include <cerrno>
 
+#include "jetty/urma_jetty_dedicated.h"
+#include "jetty/urma_jetty_pool_abstract.h"
+#include "jetty/urma_jetty_pool_dedicated.h"
 #include "under_api/dl_api.h"
 #include "urma_backend.h"
 #include "urma_context_pool.h"
 #include "urma_io_buf_pool.h"
-#include "jetty/urma_jetty_pool_abstract.h"
-#include "jetty/urma_jetty_pool_dedicated.h"
 #include "urma_poller_agg.h"
 #include "urma_socket.h"
 
@@ -265,7 +266,8 @@ TEST_F(UrmaBackendTest, HandleCqeDispatchesValidSocketAndErrorPaths)
     auto *dummyJetty = static_cast<UrmaJetty *>(malloc(sizeof(UrmaJetty)));
     memset(dummyJetty, 0, sizeof(UrmaJetty));
     dummyJetty->ref_count_ = 1;
-    urmaSocket->jetty_ = dummyJetty;
+    auto dedicatedJetty = MakeRef<UrmaDedicatedJetty>(UrmaJettyPtr(dummyJetty));
+    urmaSocket->jetty_ = RefStaticCast<UrmaAbstractJetty, UrmaDedicatedJetty>(dedicatedJetty);
     SocketPtr socket = RefConvert<UrmaSocket, Socket>(urmaSocket);
     ArraySet<Socket>::GetInstance().OverrideItem(fd, socket.Get());
 
@@ -297,6 +299,7 @@ TEST_F(UrmaBackendTest, HandleCqeDispatchesValidSocketAndErrorPaths)
     backend_->HandleErrorCqe(&error);
     EXPECT_TRUE(urmaSocket->IsClosed());
     urmaSocket->jetty_ = nullptr;
+    dedicatedJetty = nullptr; /* 释放 wrapper, 物理 dummy 剩测试自持的一份引用 */
     free(dummyJetty);
 }
 
@@ -311,7 +314,8 @@ TEST_F(UrmaBackendTest, HandleCqeDropsStaleGenerationCqes)
     auto *dummyJetty = static_cast<UrmaJetty *>(malloc(sizeof(UrmaJetty)));
     memset(dummyJetty, 0, sizeof(UrmaJetty));
     dummyJetty->ref_count_ = 1;
-    urmaSocket->jetty_ = dummyJetty;
+    auto dedicatedJetty = MakeRef<UrmaDedicatedJetty>(UrmaJettyPtr(dummyJetty));
+    urmaSocket->jetty_ = RefStaticCast<UrmaAbstractJetty, UrmaDedicatedJetty>(dedicatedJetty);
     SocketPtr socket = RefConvert<UrmaSocket, Socket>(urmaSocket);
     ArraySet<Socket>::GetInstance().OverrideItem(fd, socket.Get());
 
@@ -349,6 +353,7 @@ TEST_F(UrmaBackendTest, HandleCqeDropsStaleGenerationCqes)
     EXPECT_FALSE(urmaSocket->IsClosed());
 
     urmaSocket->jetty_ = nullptr;
+    dedicatedJetty = nullptr; /* 释放 wrapper, 物理 dummy 剩测试自持的一份引用 */
     free(dummyJetty);
 }
 
@@ -373,7 +378,8 @@ TEST_F(UrmaBackendTest, CqeGenerationStaysWithinTenBitsAcrossFdReuse)
     auto *dummyJetty = static_cast<UrmaJetty *>(malloc(sizeof(UrmaJetty)));
     memset(dummyJetty, 0, sizeof(UrmaJetty));
     dummyJetty->ref_count_ = 1;
-    sock->jetty_ = dummyJetty;
+    auto dedicatedJetty = MakeRef<UrmaDedicatedJetty>(UrmaJettyPtr(dummyJetty));
+    sock->jetty_ = RefStaticCast<UrmaAbstractJetty, UrmaDedicatedJetty>(dedicatedJetty);
     MOCKER_CPP(&UrmaSocket::DataReadFinished).expects(once());
     urma_cr_t cr{};
     cr.status = URMA_CR_SUCCESS;
@@ -381,6 +387,7 @@ TEST_F(UrmaBackendTest, CqeGenerationStaysWithinTenBitsAcrossFdReuse)
     cr.user_ctx = SenderCRContext{READ_DATA_REQUEST, 1, fd, sock->CqeGeneration()}.value;
     EXPECT_EQ(UBS_OK, backend_->HandleCqe(0, 1, &cr));
     sock->jetty_ = nullptr;
+    dedicatedJetty = nullptr; /* 释放 wrapper, 物理 dummy 剩测试自持的一份引用 */
     free(dummyJetty);
 }
 
@@ -496,20 +503,12 @@ TEST_F(UrmaBackendTest, UnInitAndInnerDispatchCleanupInReverseOrder)
     backend_->UnInitInner();
 }
 
-TEST_F(UrmaBackendTest, JettyPoolInitializationHandlesFailureAndSuccess)
+TEST_F(UrmaBackendTest, JettyPoolInitializationRejectsNullContextPool)
 {
-    backend_->context_pool_ = MakeRef<UrmaContextPool>();
-    MOCKER_CPP(&UrmaDedicatedJettyPool::Init).stubs().will(returnValue(static_cast<int32_t>(UBS_ERROR)));
+    /* UrmaDedicatedJettyPool::Init is a virtual override; mockcpp cannot patch a vtable slot
+     * (JmpOnlyApiHook reads/writes code), so only the null dependency branch is exercised here. */
+    backend_->context_pool_ = nullptr;
     EXPECT_EQ(UBS_ERROR, backend_->InitJettyPool());
-    EXPECT_EQ(nullptr, backend_->jetty_pool_.Get());
-
-    GlobalMockObject::verify();
-    MOCKER_CPP(&UrmaDedicatedJettyPool::Init).stubs().will(returnValue(static_cast<int32_t>(UBS_OK)));
-    EXPECT_EQ(UBS_OK, backend_->InitJettyPool());
-    ASSERT_NE(nullptr, backend_->jetty_pool_.Get());
-    EXPECT_EQ(backend_->GetJettyPool().Get(), backend_->jetty_pool_.Get());
-    MOCKER_CPP(&UrmaDedicatedJettyPool::UnInit).stubs();
-    backend_->UnInitJettyPool();
     EXPECT_EQ(nullptr, backend_->jetty_pool_.Get());
 }
 

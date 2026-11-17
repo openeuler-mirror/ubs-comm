@@ -24,6 +24,7 @@
 #include "common/ubsocket_lock.h"
 #include "common/ubsocket_scope_exit.h"
 #include "core/ubsocket_socket.h"
+#include "core/urma/jetty/urma_jetty_dedicated.h"
 #include "core/urma/urma_backend.h"
 #include "core/urma/urma_data_rx_ops.h"
 #include "core/urma/urma_io_buf_pool.h"
@@ -960,11 +961,7 @@ TEST_F(UrmaDataRxTest, AllocBlocksForRequestReturnsNullWhenAllocatorIsNotInitial
 TEST_F(UrmaDataRxTest, BuildReadWrsSplitsRemotePagesAcrossLocalBlocks)
 {
     using GetLocalSeg = urma_target_seg_t *(UrmaIoBufferPool::*)(UrmaContextPtr, uintptr_t) const noexcept;
-    using GetRemoteSeg = urma_target_seg_t *(UrmaIoBufferPool::*)(RemoteSegmentsPtr &, uintptr_t) const noexcept;
     MOCKER_CPP((static_cast<GetLocalSeg>(&UrmaIoBufferPool::get_local_target_seg)))
-        .stubs()
-        .will(returnValue(&g_target_seg));
-    MOCKER_CPP((static_cast<GetRemoteSeg>(&UrmaIoBufferPool::get_remote_target_seg)))
         .stubs()
         .will(returnValue(&g_target_seg));
 
@@ -985,10 +982,9 @@ TEST_F(UrmaDataRxTest, BuildReadWrsSplitsRemotePagesAcrossLocalBlocks)
     block2.nshared.store(100, std::memory_order_relaxed);
 
     auto *urmaSocket = static_cast<UrmaSocket *>(sock_.Get());
-    urmaSocket->remote_target_segs_ = MakeRef<RemoteSegments>();
     UrmaRxOps::BuildReadWrCtx ctx{&g_dummy_alloc, urmaSocket, 123};
     UrmaRxOps rx(TEST_FD);
-    rx.BuildReadWrs(2, CTRL_OFF1, &block1, ctx);
+    rx.BuildReadWrs(sock_, 2, CTRL_OFF1, &block1, ctx);
 
     ASSERT_EQ(3u, ctx.wrs.size());
     EXPECT_EQ(&ctx.wrs[1], ctx.wrs[0].next);
@@ -1002,18 +998,9 @@ TEST_F(UrmaDataRxTest, BuildReadWrsSplitsRemotePagesAcrossLocalBlocks)
 TEST_F(UrmaDataRxTest, IssueReadRequestAllocatesBlocksBuildsWrsAndPosts)
 {
     using GetLocalSeg = urma_target_seg_t *(UrmaIoBufferPool::*)(UrmaContextPtr, uintptr_t) const noexcept;
-    using GetRemoteSeg = urma_target_seg_t *(UrmaIoBufferPool::*)(RemoteSegmentsPtr &, uintptr_t) const noexcept;
-    using StoreRemoteSeg = ock::ubs::Result (UrmaIoBufferPool::*)(UrmaContextPtr, RemoteSegmentsPtr &, urma_eid_t &,
-                                                                  uint32_t, uintptr_t, uint32_t) noexcept;
     MOCKER_CPP((static_cast<GetLocalSeg>(&UrmaIoBufferPool::get_local_target_seg)))
         .stubs()
         .will(returnValue(&g_target_seg));
-    MOCKER_CPP((static_cast<GetRemoteSeg>(&UrmaIoBufferPool::get_remote_target_seg)))
-        .stubs()
-        .will(returnValue(&g_target_seg));
-    MOCKER_CPP((static_cast<StoreRemoteSeg>(&UrmaIoBufferPool::store_remote_target_seg)))
-        .stubs()
-        .will(returnValue(static_cast<int32_t>(UBS_OK)));
 
     allocator::FixedAllocatorOptions options;
     options.pool_space_start_tb = 104;
@@ -1032,8 +1019,8 @@ TEST_F(UrmaDataRxTest, IssueReadRequestAllocatesBlocksBuildsWrsAndPosts)
     ASSERT_NE(nullptr, rawJetty);
     memset(rawJetty, 0, sizeof(UrmaJetty));
     rawJetty->ref_count_ = 1;
-    urmaSocket->jetty_ = rawJetty;
-    urmaSocket->remote_target_segs_ = MakeRef<RemoteSegments>();
+    auto dedicated = MakeRef<UrmaDedicatedJetty>(UrmaJettyPtr(rawJetty));
+    urmaSocket->jetty_ = RefStaticCast<UrmaAbstractJetty, UrmaDedicatedJetty>(dedicated);
     UrmaApi::urma_post_jetty_send_wr_ptr = MockPostReadWrSuccess;
 
     auto *message = reinterpret_cast<UrmaCtrlMessage *>(g_recv_buf + CTRL_OFF1);
@@ -1056,6 +1043,7 @@ TEST_F(UrmaDataRxTest, IssueReadRequestAllocatesBlocksBuildsWrsAndPosts)
 
     rx.ReleaseBlockInSlot(slot);
     urmaSocket->jetty_ = nullptr;
+    dedicated = nullptr; /* 释放 wrapper, 物理 dummy 剩测试自持的一份引用 */
     free(rawJetty);
     UrmaApi::urma_post_jetty_send_wr_ptr = nullptr;
 }

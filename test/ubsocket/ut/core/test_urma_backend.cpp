@@ -17,7 +17,6 @@ using namespace ock::ubs;
 using namespace ock::ubs::urma;
 
 static constexpr uint32_t kTestPid = 12345;
-static constexpr uint64_t kTestAddr = 0x100000;
 
 static urma_eid_t MakeTestEid(uint64_t prefix, uint64_t iface)
 {
@@ -137,25 +136,6 @@ TEST(RemoteNodeHashTest, HashUsedInUnorderedMap)
 }
 
 // ==========================================================================
-// RemoteSegments Tests
-// ==========================================================================
-
-TEST(RemoteSegmentsTest, ConstructDefault)
-{
-    RemoteSegments rs;
-    EXPECT_EQ(rs.remote_start_addr_, 0);
-    EXPECT_TRUE(rs.remote_target_segs_.empty());
-}
-
-TEST(RemoteSegmentsTest, RefCounting)
-{
-    auto rs = MakeRef<RemoteSegments>();
-    EXPECT_NE(rs.Get(), nullptr);
-    rs->remote_start_addr_ = kTestAddr;
-    EXPECT_EQ(rs->remote_start_addr_, kTestAddr);
-}
-
-// ==========================================================================
 // MemPoolTargetSegments Tests
 // ==========================================================================
 
@@ -163,34 +143,16 @@ TEST(MemPoolTargetSegmentsTest, ConstructAndInit)
 {
     MemPoolTargetSegments mpts;
     EXPECT_TRUE(mpts.local_target_segs_.empty());
-    EXPECT_TRUE(mpts.remote_target_segs_.empty());
 }
 
-TEST(MemPoolTargetSegmentsTest, LocalSegsResizeAndAccess)
+TEST(MemPoolTargetSegmentsTest, LocalSegsAccess)
 {
     MemPoolTargetSegments mpts;
-    mpts.local_target_segs_.resize(10, nullptr);
-    EXPECT_EQ(mpts.local_target_segs_.size(), 10u);
-    EXPECT_EQ(mpts.local_target_segs_[0], nullptr);
-    EXPECT_EQ(mpts.local_target_segs_[9], nullptr);
-}
-
-TEST(MemPoolTargetSegmentsTest, RemoteSegsInsertAndFind)
-{
-    MemPoolTargetSegments mpts;
-    auto eid = MakeTestEid(1, 2);
-    IdentifyNode node(eid, kTestPid, "ns");
-
-    auto rs = MakeRef<RemoteSegments>();
-    rs->remote_start_addr_ = kTestAddr;
-    rs->remote_target_segs_.resize(5, nullptr);
-
-    mpts.remote_target_segs_.emplace(node, rs);
-
-    auto it = mpts.remote_target_segs_.find(node);
-    ASSERT_NE(it, mpts.remote_target_segs_.end());
-    EXPECT_EQ(it->second->remote_start_addr_, kTestAddr);
-    EXPECT_EQ(it->second->remote_target_segs_.size(), 5u);
+    mpts.local_target_segs_[0] = {nullptr, nullptr};
+    EXPECT_EQ(mpts.local_target_segs_.size(), 1u);
+    EXPECT_EQ(mpts.local_target_segs_[0].size(), 2u);
+    EXPECT_EQ(mpts.local_target_segs_[0][0], nullptr);
+    EXPECT_EQ(mpts.local_target_segs_[0][1], nullptr);
 }
 
 // ==========================================================================
@@ -212,24 +174,6 @@ TEST_F(UrmaIoBufferPoolTest, AllocateSizeExceedsLimit)
 TEST_F(UrmaIoBufferPoolTest, GetLocalTargetSegOutOfBounds)
 {
     UrmaIoBufferPool alloc;
-    urma_target_seg_t *seg = alloc.get_local_target_seg(0xFFFFFFFF);
-    EXPECT_EQ(seg, nullptr);
-}
-
-TEST_F(UrmaIoBufferPoolTest, GetRemoteTargetSegNullRemote)
-{
-    UrmaIoBufferPool alloc;
-    RemoteSegmentsPtr null_remote{nullptr};
-    urma_target_seg_t *seg = alloc.get_remote_target_seg(null_remote, kTestAddr);
-    EXPECT_EQ(seg, nullptr);
-}
-
-TEST_F(UrmaIoBufferPoolTest, GetRemoteTargetSegZeroStartAddr)
-{
-    UrmaIoBufferPool alloc;
-    auto rs = MakeRef<RemoteSegments>();
-    rs->remote_start_addr_ = 0;
-    rs->remote_target_segs_.resize(10, nullptr);
-    urma_target_seg_t *seg = alloc.get_remote_target_seg(rs, kTestAddr);
+    urma_target_seg_t *seg = alloc.get_local_target_seg(nullptr, 0xFFFFFFFF);
     EXPECT_EQ(seg, nullptr);
 }

@@ -332,7 +332,6 @@ private:
         UrmaAbstractJettyPtr jetty;
         UrmaSockBufPtr send_buf;
         UrmaContextPtr context;
-        RemoteSegmentsPtr remote_segs;
         void *buffer{nullptr};
         UrmaIoBufferPool *allocator{nullptr};
     };
@@ -366,10 +365,9 @@ private:
     UrmaContextPtr context_{nullptr};
     UrmaJfcPtr jfc_{nullptr};
     urma_target_seg_t *local_ctrl_target_seg_{nullptr};
-    urma_target_seg_t *remote_ctrl_target_seg_{nullptr};
-    RemoteSegmentsPtr remote_target_segs_{nullptr};
     UrmaAliveInfoPtr alive_Info_{nullptr};
 
+    urma_user_tseg_t remote_user_tseg{};
     ub_trans_mode trans_mode{RM_CTP};
     std::atomic<uint32_t> socket_flags{0};
     std::mutex ctrl_mutex_; /* serializes control posts with transport resource destruction */
