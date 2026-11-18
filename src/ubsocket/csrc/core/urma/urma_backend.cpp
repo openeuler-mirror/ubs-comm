@@ -10,6 +10,8 @@
  */
 #include "urma_backend.h"
 
+#include "fc/urma_fc_event_adapter.h"
+#include "fc/urma_fc_rx_credit_limiter.h"
 #include "jetty/urma_jetty_pool_abstract.h"
 #include "under_api/dl_api.h"
 #include "under_api/dl_libc_api.h"
@@ -92,6 +94,13 @@ Result UrmaBackend::Init(bool initUrmaOnly) noexcept
     }
 
     if (!initUrmaOnly) {
+        /* step2.5: RX flow control - the mode arbitration and the one-shot limiter Init
+         * (switch/limit/hooks/gate) are encapsulated in the adapter's Init. Must precede
+         * step4 starting the poller threads: the poller's idle-tick snapshot and the
+         * limiter's plain-member writes both depend on this order; afterwards these values
+         * are read-only. */
+        UrmaFcEventAdapter::Init();
+
         /* step3: init context pool */
         result = InitContextPool();
         if (UNLIKELY(result != UBS_OK)) {
@@ -146,6 +155,11 @@ Result UrmaBackend::Init(bool initUrmaOnly) noexcept
          * submits them here instead of destroying inline on the upper layer's (brpc worker) thread. */
         UrmaResourceReaper::Instance().Start();
 
+        /* step8.5: the adapter takes the poller set by strong reference (after
+         * InitPollerSet the set is ready) and never clears it afterwards; teardown is
+         * covered by the active_ gate. */
+        UrmaFcEventAdapter::AttachPollerSet(poller_set_);
+
         /* only a full init (context/poller/jetty/object pools) marks the backend usable */
         inited_ = true;
     }
@@ -171,6 +185,10 @@ void UrmaBackend::UnInit() noexcept
 
 void UrmaBackend::UnInitInner() noexcept
 {
+    /* Close the flow-control gate first, so credit returns during teardown early-exit
+     * before calling back into the socket layer. */
+    UrmaFcEventAdapter::UnInit();
+
     /*
      * Drain deferred socket resource destruction FIRST, while urma api/context/jetty/allocator
      * are still alive. Socket destructors (e.g. from ArraySet::ReleaseAll / ClearPendingClose)
@@ -411,6 +429,12 @@ Result UrmaBackend::InitPollerSet() noexcept
     options.jfc_depth = UrmaSetting::UBS_POLLER_CQ_DEPTH;
     options.cqe_handler =
         std::bind(&UrmaBackend::HandleCqe, this, std::placeholders::_1, std::placeholders::_2, std::placeholders::_3);
+    /* Flow-control idle tick: the limiter Init finished at step2.5, so the wait timeout is
+     * decided
+     * at startup; the timeout-action callback registers before the poller threads exist -
+     * no data race. */
+    options.tick_hooks.wait_timeout_ms = UrmaFcEventAdapter::GetPollerWaitTimeoutMs();
+    options.tick_hooks.on_wait_timeout = &UrmaFcEventAdapter::PollerWaitTimeoutTick;
 
     auto result = tmp_poller_set->Init(options);
     if (result != UBS_OK) {
@@ -751,6 +775,17 @@ void UrmaBackend::HandleErrorCqe(urma_cr_t *cr)
                       cr->status, cr->user_ctx, cr->opcode, cr->flag.value);
         return;
     }
+    if (cr_context.type == READ_DATA_REQUEST && cr->flag.bs.s_r == 0) {
+        /*
+         * A failed READ batch never produces DataReadFinished: tear the chain down here
+         * and return its batch credits, otherwise process-level READ credits leak forever
+         * and starve every large-message connection in the end.
+         */
+        auto *rx_ops = urma_sock->GetUrmaRxOps();
+        if (rx_ops != nullptr) {
+            rx_ops->FcAbortRead(cr_context.seq_no);
+        }
+    }
     if (cr->flag.bs.s_r != 0 && cr->opcode == URMA_CR_OPC_WRITE_WITH_IMM) {
         /* 无 jetty (fd 复用尚未建链 / 资源已并发销毁) 时跳过 recv WR 回填, 后续错误状态处理照常 */
         if (LIKELY(urma_sock->JettyReady())) {
@@ -936,6 +971,9 @@ Result UrmaBackend::HandleCqe(uint32_t flags, int cr_count, urma_cr_t *cr)
             // TODO: other opcode
         }
     }
+    /* This thread just processed CQEs: opportunistically drain the parked READ chains
+     * owned by this thread (the POLLER-mode batch-tail driver). */
+    UrmaFcRxCreditLimiter::Instance().DrainOwnThread();
     return UBS_OK;
 }
 
@@ -973,7 +1011,8 @@ Result UrmaBackend::CreateTxOps(SocketType value, const SocketPtr &sock, DataTxO
 
 Result UrmaBackend::CreateRxOps(SocketType value, const SocketPtr &sock, DataRxOps *&ops) noexcept
 {
-    auto rx_ops = new (std::nothrow) UrmaRxOps(sock->raw_socket_);
+    auto *urma_sock = RefStaticCastToRaw<UrmaSocket>(sock);
+    auto rx_ops = new (std::nothrow) UrmaRxOps(sock->raw_socket_, urma_sock->SockGeneration());
     if (UNLIKELY(rx_ops == nullptr)) {
         UBS_VLOG_ERR("Failed to create urma rx ops, probably out of memory");
         return UBS_MALLOC_FAILED;

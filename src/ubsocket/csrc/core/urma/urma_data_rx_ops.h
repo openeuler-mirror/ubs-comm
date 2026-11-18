@@ -31,12 +31,18 @@ namespace urma {
  *   IDLE      --(WRITE_IN_BAND CQE arrives)--> DATA_READY  (inline data, ready to consume)
  *   IDLE      --(PRE_WRITE CQE arrives)------> READING     (RDMA READ issued)
  *   READING   --(RDMA READ CQE completes)----> DATA_READY  (data in blocks, ready to consume)
+ *   READING   --(READ chain exceeds credit)--> PARKED      (batch committed, no credit to post the rest)
+ *   PARKED    --(credit released)-----------> READING      (FcDrainParkedReads resumes the batches)
  *   DATA_READY--(consumer fully reads)-------> IDLE         (slot freed, seq_no advanced)
+ *
+ * PARKED keeps the slot/blocks/unposted WR chain, so seq order is untouched; the peer only
+ * sees a delayed POST_WRITE.
  */
 enum LargeIoRxState : uint8_t {
     URMA_RX_STS_IDLE = 0,
     URMA_RX_STS_READING,
     URMA_RX_STS_DATA_READY,
+    URMA_RX_STS_PARKED,
     URMA_RX_STS_COUNT
 };
 
@@ -53,7 +59,7 @@ struct ComposeParsedSlice {
 
 class UrmaRxOps : public DataRxOps {
 public:
-    explicit UrmaRxOps(int fd);
+    explicit UrmaRxOps(int fd, uint64_t sockGeneration);
     ~UrmaRxOps() override;
 
     /*
@@ -116,12 +122,31 @@ public:
      */
     uint64_t CurrentTraceNsTime();
 
+    /*
+     * Retry PARKED slots in seq order until credits run out or no PARKED slot remains.
+     * Called on the connection's own execution thread only; the caller's SocketPtr pins
+     * the whole slot list.
+     */
+    void FcDrainParkedReads(const SocketPtr &sock) noexcept;
+
+    /*
+     * A failed READ batch CQE never produces DataReadFinished: the chain for this seq must
+     * be torn down explicitly to return its process-level batch credits and recycle the
+     * slot, otherwise the credits leak for good and starve the other connections step by
+     * step. Effective only when the slot is READING/PARKED (DATA_READY data is not dropped
+     * for an error CQE).
+     */
+    void FcAbortRead(uint64_t seq_no) noexcept;
+
 private:
     /*
      * Single read attempt: consumes whatever data is ready. EAGAIN means
      * nothing was consumed, so the blocking loop can retry after a wakeup.
      */
     ssize_t ReadVOnce(const SocketPtr &sock, const struct iovec *iov, int iovcnt, uint32_t flags);
+
+    /* A built READ WR chain, held by DataSlot while a suffix is not posted yet (defined below). */
+    struct BuildReadWrCtx;
 
     /*
      * Per-message receive state machine node. Nodes are recycled through the shared
@@ -136,7 +161,12 @@ private:
         uint64_t write_imm{0};                                  /* WRITE_IMM immediate data (opcode + buffer offset) */
         Block *data_block{nullptr};                             /* chain of received data blocks (PRE_WRITE path) */
         uint64_t start_read_time{0};                            /* timestamp when RDMA READ was issued (for timeout) */
+        BuildReadWrCtx *wr_ctx{nullptr};                        /* READ chain not fully posted yet */
+        uint16_t held{0};      /* credits booked for the batch currently on the SQ (returned by that batch's CQE) */
+        uint16_t next_post{0}; /* index of the first WR not yet posted */
+        std::atomic<bool> posting{false}; /* batch-resume mutual exclusion: one poster per slot at a time */
     };
+    static_assert(sizeof(DataSlot) <= 64, "DataSlot must fit the 64B UrmaDataSlotPool stride");
 
     /* Cursor tracking scatter-gather read progress across iov entries. */
     struct IovWriter {
@@ -288,6 +318,28 @@ private:
     Result ProcessDataReadFinished(const SocketPtr &sock, uint64_t seq_no) noexcept;
 
     /*
+     * Post the current READ WR batch (the prefix starting at slot.next_post), truncated to
+     * the process-level granted credits. Each batch tail WR carries complete_enable +
+     * user_ctx; that batch's CQE returns the batch credits and drives the next batch.
+     * Returns: UBS_OK the final batch is committed; UBS_LATER_SEQ a suffix remains (batch
+     *          committed or parked on exhausted credits);
+     *          UBS_ERROR post failed (wr_ctx/blocks already cleaned up).
+     */
+    Result FcTryPostReadChain(const SocketPtr &sock, DataSlot &slot) noexcept;
+
+    /* Marks the slot PARKED and registers its remaining credit demand (creditBudget) in the
+     * process-level wait table. */
+    void FcParkReadSlot(DataSlot &slot, uint32_t creditBudget) noexcept;
+
+    /* Returns the uncompleted batch's credits and frees the unposted WR chain (the single
+     * entry point shared by slot recycle and teardown paths). */
+    void FcReleaseSlotChargeAndCtx(DataSlot &slot) noexcept;
+
+    /* Unregisters the wait entry once the slot list has no PARKED slot, so a failed-path
+     * slot removal does not leave a stale waiter behind. */
+    void FcUnparkIfNoParked() noexcept;
+
+    /*
      * LT support hook: called at ReadV exit. Clears EPOLLIN reachability and resets readable flag,
      * then re-checks the slot at consume cursor. If still ready, refills via NotifySocketReadable
      * (clear-then-check-then-refill prevents lost wakeup race with notifier).
@@ -336,6 +388,7 @@ private:
 
 private:
     int fd_ = -1;                             /* socket file descriptor */
+    uint64_t sockGeneration_{0};              /* fd generation token from UrmaSocket (wait-table key) */
     std::atomic<uint64_t> consume_seq_no_{0}; /* next sequence number expected by consumer (ReadV) */
     uint64_t consume_offset_{0};              /* bytes already consumed from current slot (partial read) */
 

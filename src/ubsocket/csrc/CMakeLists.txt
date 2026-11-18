@@ -27,7 +27,8 @@ if (BUILD_URMA_DLOPEN_BACKEND)
     ### urma source
     file(GLOB URMA_CORE_SRCS ${UBSOCKET_CSRC_DIR}/core/urma/*.cpp)
     file(GLOB URMA_JETTY_SRCS ${UBSOCKET_CSRC_DIR}/core/urma/jetty/*.cpp)
-    list(APPEND CORE_SRCS ${URMA_CORE_SRCS} ${URMA_JETTY_SRCS})
+    file(GLOB URMA_FC_SRCS ${UBSOCKET_CSRC_DIR}/core/urma/fc/*.cpp)
+    list(APPEND CORE_SRCS ${URMA_CORE_SRCS} ${URMA_JETTY_SRCS} ${URMA_FC_SRCS})
 endif ()
 
 add_library(core_objects OBJECT ${CORE_SRCS})

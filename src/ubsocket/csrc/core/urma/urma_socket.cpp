@@ -517,6 +517,11 @@ Result UrmaSocket::CreateUrmaResources()
     return UBS_OK;
 }
 
+UrmaRxOps *UrmaSocket::GetUrmaRxOps() noexcept
+{
+    return reinterpret_cast<UrmaRxOps *>(rx_.GetRxOps());
+}
+
 void UrmaSocket::DestroyUrmaResources()
 {
     /* Synchronous cleanup for error paths (exchange failure / async connect Abort). Keep the

@@ -13,6 +13,7 @@
 
 #include <sstream>
 
+#include "fc/urma_fc_event_adapter.h"
 #include "urma_poller_agg.h"
 
 using namespace ock::ubs;
@@ -302,7 +303,9 @@ TEST_F(UrmaPollerAggTest, Shared_StartAndStopCoversEventThreadLifecycle)
     MOCKER_CPP(&UrmaSharedJfcAggPollerWithThread::SetupWakeupJetty)
         .expects(once())
         .will(returnValue(static_cast<ock::ubs::Result>(UBS_OK)));
-    MOCKER_CPP(&UrmaSharedJfcAggPollerWithThread::Wakeup).expects(once());
+    /* Wakeup 已虚化 (bool), mockcpp 无法打桩: Stop 走真实实现——jetty 被 mock 掉,
+     * 按"已 start 且无 jetty"返回 false 并打 ERR (预期内); 事件线程由 mock 的
+     * wait_jfc 立即返回驱动, join 不受影响。 */
     MOCKER_CPP(&UrmaSharedJfcAggPollerWithThread::DestroyWakeupJetty).expects(once());
 
     ASSERT_EQ(UBS_OK, poller.Start(options));
@@ -319,7 +322,6 @@ TEST_F(UrmaPollerAggTest, Shared_WakeupSetupFailureDoesNotStartThread)
     MOCKER_CPP(&UrmaSharedJfcAggPollerWithThread::SetupWakeupJetty)
         .expects(once())
         .will(returnValue(static_cast<ock::ubs::Result>(UBS_ERROR)));
-    MOCKER_CPP(&UrmaSharedJfcAggPollerWithThread::Wakeup).expects(never());
 
     EXPECT_EQ(UBS_ERROR, poller.Start(options));
     EXPECT_FALSE(poller.started_.load());
@@ -511,4 +513,165 @@ TEST_F(UrmaPollerAggTest, PollerSet_SelectJfcValidatesContextAndPoller)
     EXPECT_EQ(UBS_ERROR, pollers.SelectJfc(context_, selected));
     pollers.pollers_[context_->Id()] = nullptr;
     EXPECT_EQ(UBS_ERROR, pollers.SelectJfc(context_, selected));
+}
+
+TEST_F(UrmaPollerAggTest, FcEventPollWaitMs_BoundedOnlyForPollerModeWithFc)
+{
+    const auto savedMode = UrmaSetting::UBS_EPOLL_MODE;
+
+    UrmaSetting::UBS_EPOLL_MODE = POLLER;
+    EXPECT_EQ(200, FcEventPollWaitMs(true)); /* POLLER + 流控开: 有界兜底 */
+
+    UrmaSetting::UBS_EPOLL_MODE = EPOLL;
+    EXPECT_EQ(-1, FcEventPollWaitMs(true)); /* EPOLL: notify 钩子兜底, 无限期阻塞 */
+
+    UrmaSetting::UBS_EPOLL_MODE = POLLER;
+    EXPECT_EQ(-1, FcEventPollWaitMs(false)); /* 流控关: 无 parked 链, 无限期阻塞 */
+
+    UrmaSetting::UBS_EPOLL_MODE = savedMode;
+}
+
+/* ===================== 定向唤醒 (WakeOwners / Wakeup 协议) ===================== */
+
+namespace {
+/* Wakeup 已虚化, mockcpp 无法打桩虚函数: 计数子类断言 Set::WakeOwners 的匹配语义。 */
+class WakeCountingPoller : public UrmaSharedJfcAggPollerWithThread {
+public:
+    bool Wakeup() noexcept override
+    {
+        ++wake_count_;
+        return wake_result_;
+    }
+
+    int wake_count_ = 0;
+    bool wake_result_ = true;
+};
+} // namespace
+
+TEST_F(UrmaPollerAggTest, WakeOwners_MatchesOwnerThreadOnly)
+{
+    UrmaAggPollerSet pollers;
+    auto owned = MakeRef<WakeCountingPoller>();
+    pollers.pollers_[0] = RefStaticCast<UrmaAggPoller>(owned);
+
+    /* 未启动线程的 poller 其 OwnerThread 为默认 id: 命中属主定向唤醒。 */
+    std::vector<std::thread::id> owners{std::thread::id()};
+    EXPECT_TRUE(pollers.WakeOwners(owners));
+    EXPECT_EQ(1, owned->wake_count_);
+
+    /* 映射不到的属主: 不唤醒, 返回 false 交调用方回滚 (由空闲节拍兜底)。 */
+    std::vector<std::thread::id> unknown{std::this_thread::get_id()};
+    EXPECT_FALSE(pollers.WakeOwners(unknown));
+    EXPECT_EQ(1, owned->wake_count_);
+
+    /* 命中但唤醒失败: 整体 false。 */
+    owned->wake_result_ = false;
+    EXPECT_FALSE(pollers.WakeOwners(owners));
+    EXPECT_EQ(2, owned->wake_count_);
+}
+
+namespace {
+urma_jetty_t g_wakeupDummyJetty{};
+urma_target_seg_t g_wakeupDummySeg{};
+int g_wakeupSendCalls = 0;
+int g_wakeupRecvCalls = 0;
+bool g_failWakeupSend = false;
+bool g_failWakeupRecv = false;
+
+urma_status_t MockWakeupSend(urma_jetty_t *, urma_jfs_wr_t *, urma_jfs_wr_t **)
+{
+    ++g_wakeupSendCalls;
+    return g_failWakeupSend ? static_cast<urma_status_t>(1) : URMA_SUCCESS;
+}
+
+urma_status_t MockWakeupRecv(urma_jetty_t *, urma_jfr_wr_t *, urma_jfr_wr_t **)
+{
+    ++g_wakeupRecvCalls;
+    return g_failWakeupRecv ? static_cast<urma_status_t>(1) : URMA_SUCCESS;
+}
+
+/* 真实 poller + 假 jetty: PostSendWr/PostRecvWr 为 ALWAYS_INLINE, 在 UrmaApi
+ * 函数指针层拦截 (与本套件 poll/wait 的 mock 方式一致)。 */
+class WakeupApiMockGuard {
+public:
+    WakeupApiMockGuard()
+    {
+        g_wakeupSendCalls = 0;
+        g_wakeupRecvCalls = 0;
+        g_failWakeupSend = false;
+        g_failWakeupRecv = false;
+        UrmaApi::urma_post_jetty_send_wr_ptr = &MockWakeupSend;
+        UrmaApi::urma_post_jetty_recv_wr_ptr = &MockWakeupRecv;
+    }
+    ~WakeupApiMockGuard()
+    {
+        UrmaApi::urma_post_jetty_send_wr_ptr = nullptr;
+        UrmaApi::urma_post_jetty_recv_wr_ptr = nullptr;
+    }
+};
+} // namespace
+
+TEST_F(UrmaPollerAggTest, Wakeup_SendsAndRepostsRecvWr)
+{
+    WakeupApiMockGuard guard;
+    UrmaSharedJfcAggPollerWithThread poller;
+    poller.wakeup_jetty_ =
+        MakeRef<UrmaJetty>(URMA_UTP, 1, &g_wakeupDummyJetty, context_, UrmaJfsPtr(), UrmaJfrPtr());
+    poller.wakeup_seg_ = &g_wakeupDummySeg;
+    poller.wakeup_buf_ = &g_wakeupDummySeg;
+    /* 桩掉 Destroy: 析构会经 LOADED=true 的 API 指针删除假 jetty。 */
+    MOCKER_CPP(&UrmaJetty::Destroy).stubs();
+
+    EXPECT_TRUE(poller.Wakeup());
+    EXPECT_EQ(1, g_wakeupSendCalls); /* 环回投递一次 */
+    EXPECT_EQ(1, g_wakeupRecvCalls); /* 消耗即补投一个 recv WR (深度恒 1) */
+
+    EXPECT_TRUE(poller.Wakeup()); /* 在途未收割: 敲门合并, 返回 true 但不再投递 */
+    EXPECT_EQ(1, g_wakeupSendCalls);
+    EXPECT_EQ(1, g_wakeupRecvCalls);
+
+    poller.wake_in_flight_.store(false); /* 属主收割轮清闸后 */
+    EXPECT_TRUE(poller.Wakeup()); /* 可再次真实投递 */
+    EXPECT_EQ(2, g_wakeupSendCalls);
+    EXPECT_EQ(2, g_wakeupRecvCalls);
+}
+
+TEST_F(UrmaPollerAggTest, Wakeup_SendFailReturnsFalseRecvSkipped)
+{
+    WakeupApiMockGuard guard;
+    g_failWakeupSend = true;
+    UrmaSharedJfcAggPollerWithThread poller;
+    poller.wakeup_jetty_ =
+        MakeRef<UrmaJetty>(URMA_UTP, 1, &g_wakeupDummyJetty, context_, UrmaJfsPtr(), UrmaJfrPtr());
+    poller.wakeup_seg_ = &g_wakeupDummySeg;
+    poller.wakeup_buf_ = &g_wakeupDummySeg;
+    MOCKER_CPP(&UrmaJetty::Destroy).stubs();
+
+    EXPECT_FALSE(poller.Wakeup()); /* 未送达: 调用方回滚重试 */
+    EXPECT_EQ(1, g_wakeupSendCalls);
+    EXPECT_EQ(0, g_wakeupRecvCalls); /* send 未落地: 不补投 */
+
+    g_failWakeupSend = false;
+    EXPECT_TRUE(poller.Wakeup()); /* 在途标记已随失败回滚: 重试真实投递 */
+    EXPECT_EQ(2, g_wakeupSendCalls);
+    EXPECT_EQ(1, g_wakeupRecvCalls);
+}
+
+TEST_F(UrmaPollerAggTest, Wakeup_RepostFailureStillDelivered)
+{
+    WakeupApiMockGuard guard;
+    g_failWakeupRecv = true; /* send 成功但补投失败: 唤醒已送达, 只记日志 */
+    UrmaSharedJfcAggPollerWithThread poller;
+    poller.wakeup_jetty_ =
+        MakeRef<UrmaJetty>(URMA_UTP, 1, &g_wakeupDummyJetty, context_, UrmaJfsPtr(), UrmaJfrPtr());
+    poller.wakeup_seg_ = &g_wakeupDummySeg;
+    poller.wakeup_buf_ = &g_wakeupDummySeg;
+    MOCKER_CPP(&UrmaJetty::Destroy).stubs();
+
+    EXPECT_TRUE(poller.Wakeup()); /* send 已落地: 返回 true */
+    EXPECT_EQ(1, g_wakeupSendCalls);
+    EXPECT_EQ(1, g_wakeupRecvCalls); /* 补投尝试过但失败 */
+
+    EXPECT_TRUE(poller.Wakeup()); /* 在途 send 未收割: 敲门合并, 不再投递 */
+    EXPECT_EQ(1, g_wakeupSendCalls);
 }

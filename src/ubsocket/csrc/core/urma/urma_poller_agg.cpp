@@ -34,6 +34,7 @@ Result UrmaDedicatedJfcAggPoller::Start(const UrmaAppPollerStartOptions &options
     jfce_ = options.jfce;
     handler_ = options.handler;
     index_ = options.index;
+    tick_hooks_ = options.tick_hooks;
     jfc_vector_.assign(options.jfcVector.begin(), options.jfcVector.end());
     UBS_VLOG_TRACE("agg poller %d started", index_);
     return UBS_OK;
@@ -163,6 +164,7 @@ Result UrmaSharedJfcAggPollerWithThread::Start(const UrmaAppPollerStartOptions &
     cqe_handler_ = options.handler;
     index_ = options.index;
     busy_poll_ = options.busyPoll;
+    tick_hooks_ = options.tick_hooks;
     jfc_vector_.assign(options.jfcVector.begin(), options.jfcVector.end());
 
     if (cqe_handler_ == nullptr) {
@@ -215,7 +217,14 @@ void UrmaSharedJfcAggPollerWithThread::StopInner() noexcept
      * harmless-but-noisy "wait jfc ioctl failed, errno=EINTR" logs from liburma.
      */
     stopping_.store(true);
-    Wakeup();
+    /* Bypass the in-flight gate for the stop knock: teardown must always post for real (a
+     * pending unreaped wake rouses the thread too, but the join below blocks on it, so do
+     * not rely on that). The FC deactivate gate is already closed at this point, so no
+     * releaser wakes race this store. */
+    wake_in_flight_.store(false, std::memory_order_release);
+    if (UNLIKELY(!Wakeup() && started_.load(std::memory_order_acquire) && !busy_poll_)) {
+        UBS_VLOG_ERR("Wakeup poller(%d) failed on stop, join may block", index_);
+    }
 
     if (thread_.joinable()) {
         thread_.join();
@@ -312,12 +321,29 @@ Result UrmaSharedJfcAggPollerWithThread::SetupWakeupJetty() noexcept
     return UBS_OK;
 }
 
-void UrmaSharedJfcAggPollerWithThread::Wakeup() noexcept
+bool UrmaSharedJfcAggPollerWithThread::Wakeup() noexcept
 {
     if (UNLIKELY(wakeup_jetty_ == nullptr || wakeup_seg_ == nullptr)) {
-        /* normal for busy-poll pollers, which never create a wakeup jetty */
-        UBS_VLOG_TRACE("Wakeup poller(%d) skipped as wakeup jetty is not ready", index_);
-        return;
+        if (busy_poll_ || !started_.load(std::memory_order_acquire)) {
+            /* A busy-poll spin thread exits on its own via stopping_; no wake is needed
+             * (or possible). A poller that has not started yet is the same. */
+            return true;
+        }
+        /* The jetty is already torn down (after Stop): the wake cannot land, the caller rolls back and retries. */
+        UBS_VLOG_ERR("Wakeup poller(%d) failed as wakeup jetty is not ready", index_);
+        return false;
+    }
+
+    /* Door-knock coalescing: at most one unreaped wakeup send per poller. A wake carries no
+     * payload, so while one is still pending further posts add no information - they only
+     * pile onto the 16-slot wakeup JFS and, when this thread's reap cadence stretches
+     * (multi-poller fan-in under load), overflow with ENOMEM. Skipping is safe: the pending
+     * send's CQE rouses this thread, whose reap round ends in the batch-tail DrainOwnThread
+     * settling all waiters it owns. The plain load keeps the coalesced path a read: only the
+     * first caller pays the arming exchange. */
+    if (wake_in_flight_.load(std::memory_order_relaxed) ||
+        wake_in_flight_.exchange(true, std::memory_order_acq_rel)) {
+        return true;
     }
 
     urma_sge_t src_sge{};
@@ -341,8 +367,27 @@ void UrmaSharedJfcAggPollerWithThread::Wakeup() noexcept
     urma_jfs_wr_t *bad_wr = nullptr;
     auto ret = wakeup_jetty_->PostSendWr(&wr, &bad_wr);
     if (UNLIKELY(ret != URMA_SUCCESS)) {
+        /* Not delivered: roll the in-flight mark back so the next attempt posts for real, and
+         * return false so the caller rolls the wake marks back and retries on the next
+         * release (the idle tick is the further fallback). */
+        wake_in_flight_.store(false, std::memory_order_release);
         UBS_VLOG_ERR("[URMA_API] Failed to post wakeup message for poller(%d), ret: %d, errno: %d", index_, ret, errno);
+        return false;
     }
+    /* Delivered. The loopback send consumed one pre-posted recv WR, so re-post one
+     * immediately (steady-state depth 1); otherwise the next wake would fail for lack of a
+     * receive buffer. The stop path skips the re-post, keeping the baseline "destroy the
+     * jetty with an empty receive queue" semantics. A failed re-post is logged only - the
+     * wake itself landed (its send CQE rouses this thread), and the next wake cycle's
+     * re-post restores the depth; the caller's retry path plus the idle tick are the
+     * further fallback. */
+    if (!stopping_.load(std::memory_order_acquire)) {
+        urma_jfr_wr_t *bad_recv_wr = nullptr;
+        if (UNLIKELY(wakeup_jetty_->PostRecvWr(&wakeup_recv_wr_, &bad_recv_wr) != URMA_SUCCESS)) {
+            UBS_VLOG_ERR("[URMA_API] Failed to re-post wakeup recv WR for poller(%d), errno: %d", index_, errno);
+        }
+    }
+    return true;
 }
 
 void UrmaSharedJfcAggPollerWithThread::DestroyWakeupJetty() noexcept
@@ -368,6 +413,7 @@ void UrmaSharedJfcAggPollerWithThread::DestroyWakeupJetty() noexcept
 
     wakeup_recv_wr_ = {};
     wakeup_recv_sge_ = {};
+    wake_in_flight_.store(false, std::memory_order_release);
 }
 
 void UrmaSharedJfcAggPollerWithThread::RunInThread() noexcept
@@ -422,10 +468,12 @@ void UrmaSharedJfcAggPollerWithThread::EventPoll() noexcept
     for (auto &ackCnt : ack) {
         ackCnt = 1;
     }
+    /* Idle tick: the wait timeout is decided at startup; the timeout action belongs to the
+     * registrant (the poller stays unaware of upper layers). With no action registered, a
+     * timeout does nothing. See FcEventPollWaitMs for the fallback semantics. */
     while (!stopping_) {
         try {
-            /* block indefinitely; the loopback wakeup message posted by StopInner() releases it */
-            auto cnt = UrmaApi::urma_wait_jfc(jfce_->GetRawJfce(), jfc_cnt, -1, ev_jfc);
+            auto cnt = UrmaApi::urma_wait_jfc(jfce_->GetRawJfce(), jfc_cnt, tick_hooks_.wait_timeout_ms, ev_jfc);
             /*
              * Ack the returned jfc events before any early exit. The loopback wakeup message is a
              * real jfc event; if it is left unacked, urma_delete_jfc later fails with
@@ -445,6 +493,11 @@ void UrmaSharedJfcAggPollerWithThread::EventPoll() noexcept
                 continue;
             }
             if (UNLIKELY(cnt == 0)) {
+                /* Timed out (or the driver returned spuriously): let the registrant drive this
+                 * thread's pending work. */
+                if (tick_hooks_.on_wait_timeout != nullptr) {
+                    tick_hooks_.on_wait_timeout();
+                }
                 continue;
             }
             DrainCqes(ev_jfc, static_cast<uint32_t>(cnt));
@@ -458,6 +511,11 @@ Result UrmaSharedJfcAggPollerWithThread::DrainCqes(urma_jfc_t **ev_jfc, uint32_t
 {
     constexpr int32_t POLL_BATCH_SIZE = 32;
     urma_cr_t crs[POLL_BATCH_SIZE]{};
+
+    /* Wake-ring maintenance (owner thread). The drain loop below runs until every JFC
+     * reports empty, so any pending wakeup CQEs are reaped within this round and a fresh
+     * wake may be armed from this point on. */
+    wake_in_flight_.store(false, std::memory_order_release);
 
     for (uint32_t i = 0; i < jfc_cnt; ++i) {
         if (UNLIKELY(ev_jfc[i] == nullptr)) {
@@ -596,6 +654,7 @@ Result UrmaAggPollerSet::CreatePollers() noexcept
         start_options.index = index_creator_++;
         start_options.jfcVector.swap(jfc_vector);
         start_options.busyPoll = options_.polling_type == BUSY_POLLING;
+        start_options.tick_hooks = options_.tick_hooks;
         if (options_.run_in_thread) {
             /* case1: for async poller, which is running in thread */
             tmp_poller = new (std::nothrow) UrmaSharedJfcAggPollerWithThread();
@@ -634,19 +693,31 @@ Result UrmaAggPollerSet::CreatePollers() noexcept
 void UrmaAggPollerSet::UnInit() noexcept
 {
     UBS_VLOG_TRACE("Enter");
-    std::lock_guard<std::mutex> guard(mutex_);
-    if (!inited_) {
-        UBS_VLOG_DEBUG("Not initialized");
-        return;
+    /* Snapshot and clear under the lock, join the threads outside it: during a join a
+     * poller thread may enter WakeOwners through a registered callback (taking this same
+     * lock), and joining under the lock would deadlock. */
+    std::vector<UrmaAggPollerPtr> toStop;
+    {
+        std::lock_guard<std::mutex> guard(mutex_);
+        if (!inited_) {
+            UBS_VLOG_DEBUG("Not initialized");
+            return;
+        }
+        for (auto &item : pollers_) {
+            if (item.second != nullptr) {
+                toStop.push_back(item.second);
+            }
+        }
+        pollers_.clear();
+        inited_ = false;
     }
-
-    UnInitInner();
-
-    inited_ = false;
+    for (auto &poller : toStop) {
+        poller->Stop();
+    }
     UBS_VLOG_TRACE("Un-initialized");
-    return;
 }
 
+/* Init 失败回滚路径 (无并发方, 无需持锁)。 */
 void UrmaAggPollerSet::UnInitInner() noexcept
 {
     for (auto &item : pollers_) {
@@ -654,9 +725,7 @@ void UrmaAggPollerSet::UnInitInner() noexcept
             item.second->Stop();
         }
     }
-
     pollers_.clear();
-    UBS_VLOG_TRACE("un-inited, poller count(%d)", pollers_.size());
 }
 
 Result UrmaAggPollerSet::SelectJfc(const UrmaContextPtr &ctx, UrmaJfcPtr &out) noexcept

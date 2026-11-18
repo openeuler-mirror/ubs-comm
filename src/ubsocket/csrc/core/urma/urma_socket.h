@@ -28,6 +28,8 @@ namespace urma {
 
 class UrmaSocket;
 
+class UrmaRxOps; /* defined in urma_data_rx_ops.h (included only by .cpp; avoids the include cycle) */
+
 struct UrmaSockSegExInfo; /* defined in urma_socket_seg_ex.h */
 
 /*
@@ -124,6 +126,14 @@ public:
         return static_cast<uint16_t>(cqe_generation_ & 0x3FF);
     }
 
+    /* Raw fd generation (uint32 storage, 16-bit value domain: the per-fd epoch table
+     * fetch_add is uint16_t). Used as the flow-control wait-table key to tell connections
+     * apart across fd reuse; constant for the socket's lifetime, readable on any thread. */
+    uint32_t SockGeneration() const noexcept
+    {
+        return cqe_generation_;
+    }
+
     bool IsBindRemote() override;
 
     uint32_t GetPeerVersion() const
@@ -188,6 +198,9 @@ public:
 
     int NotifySocketReadable();
     int NotifyClosed();
+    /* Exposes the receive-side ops for the flow-control adapter, which drains the parked
+     * READ chains of the connection addressed by (fd, sockGeneration). */
+    UrmaRxOps *GetUrmaRxOps() noexcept;
     /* Closed state check: after NotifyClosed injects, HUP bit is persistent */
     bool IsClosed() const
     {

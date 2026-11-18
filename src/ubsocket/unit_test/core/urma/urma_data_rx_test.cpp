@@ -113,7 +113,7 @@ protected:
 
     void PrepareSlot(uint64_t seq_no, uint64_t write_imm)
     {
-        UrmaRxOps rx(TEST_FD);
+        UrmaRxOps rx(TEST_FD, 0);
         rx.DataReached(sock_, seq_no, write_imm);
     }
 
@@ -122,7 +122,7 @@ protected:
 
 TEST_F(UrmaDataRxTest, DataReached_SlotFree_ReturnsOk)
 {
-    UrmaRxOps rx(TEST_FD);
+    UrmaRxOps rx(TEST_FD, 0);
     WriteImmData imm;
     imm.ubsocket.opcode = WRITE_IN_BAND;
     auto result = rx.DataReached(sock_, 0, imm.data);
@@ -131,7 +131,7 @@ TEST_F(UrmaDataRxTest, DataReached_SlotFree_ReturnsOk)
 
 TEST_F(UrmaDataRxTest, DataReached_SlotOccupied_ReturnsPrefillRx)
 {
-    UrmaRxOps rx(TEST_FD);
+    UrmaRxOps rx(TEST_FD, 0);
     WriteImmData imm;
     imm.ubsocket.opcode = WRITE_IN_BAND;
     ASSERT_EQ(UBS_OK, rx.DataReached(sock_, 0, imm.data));
@@ -141,7 +141,7 @@ TEST_F(UrmaDataRxTest, DataReached_SlotOccupied_ReturnsPrefillRx)
 
 TEST_F(UrmaDataRxTest, DataReached_OutOfOrder_ReturnsDataOrder)
 {
-    UrmaRxOps rx(TEST_FD);
+    UrmaRxOps rx(TEST_FD, 0);
     WriteImmData imm;
     imm.ubsocket.opcode = WRITE_IN_BAND;
     auto result = rx.DataReached(sock_, 1, imm.data);
@@ -150,7 +150,7 @@ TEST_F(UrmaDataRxTest, DataReached_OutOfOrder_ReturnsDataOrder)
 
 TEST_F(UrmaDataRxTest, DataReached_StaleSlot_ReturnsOk)
 {
-    UrmaRxOps rx(TEST_FD);
+    UrmaRxOps rx(TEST_FD, 0);
     WriteImmData imm;
     imm.ubsocket.opcode = WRITE_IN_BAND;
     ASSERT_EQ(UBS_OK, rx.DataReached(sock_, 0, imm.data));
@@ -162,7 +162,7 @@ TEST_F(UrmaDataRxTest, DataReached_StaleSlot_ReturnsOk)
 
 TEST_F(UrmaDataRxTest, DataReached_SameSeqAsConsumed_ReturnsOk)
 {
-    UrmaRxOps rx(TEST_FD);
+    UrmaRxOps rx(TEST_FD, 0);
     WriteImmData imm;
     imm.ubsocket.opcode = WRITE_IN_BAND;
     auto result = rx.DataReached(sock_, 0, imm.data);
@@ -171,7 +171,7 @@ TEST_F(UrmaDataRxTest, DataReached_SameSeqAsConsumed_ReturnsOk)
 
 TEST_F(UrmaDataRxTest, ReadV_NullIov_ReturnsEINVAL)
 {
-    UrmaRxOps rx(TEST_FD);
+    UrmaRxOps rx(TEST_FD, 0);
     errno = 0;
     auto ret = rx.ReadV(sock_, nullptr, 1, 0);
     EXPECT_EQ(-1, ret);
@@ -180,7 +180,7 @@ TEST_F(UrmaDataRxTest, ReadV_NullIov_ReturnsEINVAL)
 
 TEST_F(UrmaDataRxTest, ReadV_ZeroIovcnt_ReturnsEINVAL)
 {
-    UrmaRxOps rx(TEST_FD);
+    UrmaRxOps rx(TEST_FD, 0);
     struct iovec iov;
     iov.iov_base = g_recv_buf + 128;
     iov.iov_len = 128;
@@ -192,7 +192,7 @@ TEST_F(UrmaDataRxTest, ReadV_ZeroIovcnt_ReturnsEINVAL)
 
 TEST_F(UrmaDataRxTest, ReadV_NoData_ReturnsEAGAIN)
 {
-    UrmaRxOps rx(TEST_FD);
+    UrmaRxOps rx(TEST_FD, 0);
     uint8_t buf[128];
     struct iovec iov;
     iov.iov_base = buf;
@@ -208,7 +208,7 @@ TEST_F(UrmaDataRxTest, ReadV_ClosedNoData_ReturnsZeroEof)
     auto urma_sock = RefConvert<Socket, UrmaSocket>(sock_);
     ASSERT_EQ(0, urma_sock->NotifyClosed());
 
-    UrmaRxOps rx(TEST_FD);
+    UrmaRxOps rx(TEST_FD, 0);
     uint8_t buf[128];
     struct iovec iov;
     iov.iov_base = buf;
@@ -220,7 +220,7 @@ TEST_F(UrmaDataRxTest, ReadV_ClosedNoData_ReturnsZeroEof)
 
 TEST_F(UrmaDataRxTest, ReadV_ClosedWithData_DrainsThenEof)
 {
-    UrmaRxOps rx(TEST_FD);
+    UrmaRxOps rx(TEST_FD, 0);
 
     const uint32_t body_size = 10;
     auto *ctrl = reinterpret_cast<UrmaCtrlMessage *>(g_recv_buf + CTRL_OFF1);
@@ -248,7 +248,7 @@ TEST_F(UrmaDataRxTest, ReadV_ClosedWithData_DrainsThenEof)
 
 TEST_F(UrmaDataRxTest, ReadV_SingleMsgSingleIov_ReturnsFullData)
 {
-    UrmaRxOps rx(TEST_FD);
+    UrmaRxOps rx(TEST_FD, 0);
 
     const uint32_t body_size = 10;
     const uint32_t buf_unit = 1; /* ctrl 消息按 UrmaSetting::URMA_SND_BUFF_ALLOC_UNIT 对齐放置 */
@@ -274,7 +274,7 @@ TEST_F(UrmaDataRxTest, ReadV_SingleMsgSingleIov_ReturnsFullData)
 
 TEST_F(UrmaDataRxTest, ReadV_MultiMsgMultiIov_ReturnsTotalData)
 {
-    UrmaRxOps rx(TEST_FD);
+    UrmaRxOps rx(TEST_FD, 0);
 
     const uint32_t body1 = 5;
     const uint32_t body2 = 5;
@@ -313,7 +313,7 @@ TEST_F(UrmaDataRxTest, ReadV_MultiMsgMultiIov_ReturnsTotalData)
 
 TEST_F(UrmaDataRxTest, ReadV_PartialRead_ReturnsPartialData)
 {
-    UrmaRxOps rx(TEST_FD);
+    UrmaRxOps rx(TEST_FD, 0);
 
     const uint32_t body_size = 20;
     const uint32_t buf_unit = 1;
@@ -339,7 +339,7 @@ TEST_F(UrmaDataRxTest, ReadV_PartialRead_ReturnsPartialData)
 
 TEST_F(UrmaDataRxTest, ReadV_LaterSeqArrivedFirst_ReturnsEAGAIN)
 {
-    UrmaRxOps rx(TEST_FD);
+    UrmaRxOps rx(TEST_FD, 0);
 
     const uint32_t body_size = 10;
     auto *ctrl = reinterpret_cast<UrmaCtrlMessage *>(g_recv_buf + CTRL_OFF2);
@@ -370,7 +370,7 @@ TEST_F(UrmaDataRxTest, ZeroCopyRead_Success_LinksBlocksAndSendsPostWrite)
     cache_block->size = sizeof(test_data);
     cache_block->cap = sizeof(test_data);
 
-    UrmaRxOps rx(TEST_FD);
+    UrmaRxOps rx(TEST_FD, 0);
 
     auto *slot = rx.InsertSlot(0);
     ASSERT_NE(slot, nullptr);
@@ -399,7 +399,7 @@ TEST_F(UrmaDataRxTest, ZeroCopyRead_NotDataReady_ReturnsEagain)
 {
     auto *iov_block = AllocZcBlock();
 
-    UrmaRxOps rx(TEST_FD);
+    UrmaRxOps rx(TEST_FD, 0);
     WriteImmData imm;
     imm.ubsocket.opcode = PRE_WRITE;
     auto *slot = rx.InsertSlot(0);
@@ -421,7 +421,7 @@ TEST_F(UrmaDataRxTest, ZeroCopyRead_NotDataReady_ReturnsEagain)
 
 TEST_F(UrmaDataRxTest, DataReadFinished_WrongState_ReturnsError)
 {
-    UrmaRxOps rx(TEST_FD);
+    UrmaRxOps rx(TEST_FD, 0);
     ASSERT_NE(rx.InsertSlot(0), nullptr); /* defaults to IDLE */
 
     auto result = rx.DataReadFinished(sock_, 0);
@@ -431,11 +431,12 @@ TEST_F(UrmaDataRxTest, DataReadFinished_WrongState_ReturnsError)
 
 TEST_F(UrmaDataRxTest, DataReadFinished_SeqMatchesConsumed_ReturnsOk)
 {
-    UrmaRxOps rx(TEST_FD);
+    UrmaRxOps rx(TEST_FD, 0);
     rx.consume_seq_no_.store(5, std::memory_order_relaxed);
     auto *slot = rx.InsertSlot(5);
     ASSERT_NE(slot, nullptr);
     slot->rx_state.store(URMA_RX_STS_READING, std::memory_order_release);
+    slot->held = 1; /* 模拟已提交的 READ 批: CQE 归还该批信用 */
 
     auto result = rx.DataReadFinished(sock_, 5);
     EXPECT_EQ(UBS_OK, result);
@@ -445,11 +446,12 @@ TEST_F(UrmaDataRxTest, DataReadFinished_SeqMatchesConsumed_ReturnsOk)
 
 TEST_F(UrmaDataRxTest, DataReadFinished_SeqNotConsumed_ReturnsLaterSeq)
 {
-    UrmaRxOps rx(TEST_FD);
+    UrmaRxOps rx(TEST_FD, 0);
     rx.consume_seq_no_.store(3, std::memory_order_relaxed);
     auto *slot = rx.InsertSlot(7);
     ASSERT_NE(slot, nullptr);
     slot->rx_state.store(URMA_RX_STS_READING, std::memory_order_release);
+    slot->held = 1; /* 模拟已提交的 READ 批: CQE 归还该批信用 */
 
     auto result = rx.DataReadFinished(sock_, 7);
     EXPECT_EQ(UBS_LATER_SEQ, result);
@@ -508,7 +510,7 @@ protected:
 
 TEST_F(UrmaDataRxDispatcherTest, DataReached_DefersAndLeavesSlotIdle)
 {
-    UrmaRxOps rx(TEST_FD);
+    UrmaRxOps rx(TEST_FD, 0);
     WriteImmData imm;
     imm.ubsocket.opcode = WRITE_IN_BAND;
 
@@ -520,7 +522,7 @@ TEST_F(UrmaDataRxDispatcherTest, DataReached_DefersAndLeavesSlotIdle)
 
 TEST_F(UrmaDataRxDispatcherTest, DataReadFinished_DefersReturnsDeferred)
 {
-    UrmaRxOps rx(TEST_FD);
+    UrmaRxOps rx(TEST_FD, 0);
 
     auto result = rx.DataReadFinished(sock_, 0);
     EXPECT_EQ(UBS_DEFERRED, result);
@@ -538,7 +540,7 @@ TEST_F(UrmaDataRxDispatcherTest, DataReadFinished_DefersReturnsDeferred)
 
 TEST_F(UrmaDataRxDispatcherTest, ReadV_DrainsDeferredInlineMessage_ReturnsData)
 {
-    UrmaRxOps rx(TEST_FD);
+    UrmaRxOps rx(TEST_FD, 0);
 
     const uint32_t body_size = 10;
     const uint32_t buf_unit = 1;
@@ -566,7 +568,7 @@ TEST_F(UrmaDataRxDispatcherTest, ReadV_DrainsDeferredInlineMessage_ReturnsData)
 
 TEST_F(UrmaDataRxDispatcherTest, ReadV_DrainsMultipleDeferredMessages_InOrder)
 {
-    UrmaRxOps rx(TEST_FD);
+    UrmaRxOps rx(TEST_FD, 0);
 
     const uint32_t buf_unit1 = 1;
     const uint32_t buf_unit2 = 2;
@@ -600,7 +602,7 @@ TEST_F(UrmaDataRxDispatcherTest, ReadV_DrainsMultipleDeferredMessages_InOrder)
 
 TEST_F(UrmaDataRxDispatcherTest, ReadV_NoDataThenDeferredData_ReturnsEagainThenPayload)
 {
-    UrmaRxOps rx(TEST_FD);
+    UrmaRxOps rx(TEST_FD, 0);
     uint8_t buf[64] = {};
     struct iovec iov = {buf, sizeof(buf)};
     errno = 0;
@@ -633,7 +635,7 @@ TEST_F(UrmaDataRxTest, ReadV_BlockingFd_NoDataReturnsEagainThenReceivesPayload)
     ASSERT_EQ(0, ::fcntl(fdPair[0], F_GETFL, 0) & O_NONBLOCK);
     auto urmaSock = RefConvert<Socket, UrmaSocket>(sock_);
     urmaSock->raw_socket_ = fdPair[0];
-    UrmaRxOps rx(fdPair[0]);
+    UrmaRxOps rx(fdPair[0], 0);
     uint8_t buf[64] = {};
     struct iovec iov = {buf, sizeof(buf)};
 
@@ -657,7 +659,7 @@ TEST_F(UrmaDataRxTest, ReadV_BlockingFd_NoDataReturnsEagainThenReceivesPayload)
 
 TEST_F(UrmaDataRxTest, ReadV_LocalClose_ReturnsEbadf)
 {
-    UrmaRxOps rx(TEST_FD);
+    UrmaRxOps rx(TEST_FD, 0);
     sock_->State(SOCK_STAT_CLOSE);
     sock_->OnLocalClose();
     uint8_t buf[64] = {};
@@ -673,7 +675,7 @@ TEST_F(UrmaDataRxTest, ReadV_NoData_ClearsReachEpollIn)
     auto urma_sock = RefConvert<Socket, UrmaSocket>(sock_);
     urma_sock->SetEvents(EPOLLIN); /* 模拟已注册 EPOLLIN */
     urma_sock->SetReachEpollEvents(EPOLLIN);
-    UrmaRxOps rx(TEST_FD);
+    UrmaRxOps rx(TEST_FD, 0);
     uint8_t buf[128];
     struct iovec iov {
         buf, sizeof(buf)
@@ -687,7 +689,7 @@ TEST_F(UrmaDataRxTest, ReadV_NoData_ClearsReachEpollIn)
 
 TEST_F(UrmaDataRxTest, ReadV_ConsumeAll_ClearsReachEpollIn)
 {
-    UrmaRxOps rx(TEST_FD);
+    UrmaRxOps rx(TEST_FD, 0);
     const uint32_t body_size = 10;
     auto *ctrl = reinterpret_cast<UrmaCtrlMessage *>(g_recv_buf + CTRL_OFF1);
     ctrl->head.data_count = body_size;
@@ -712,7 +714,7 @@ TEST_F(UrmaDataRxTest, ReadV_ConsumeAll_ClearsReachEpollIn)
 
 TEST_F(UrmaDataRxTest, ReadV_PartialRead_KeepsReachEpollIn)
 {
-    UrmaRxOps rx(TEST_FD);
+    UrmaRxOps rx(TEST_FD, 0);
     const uint32_t body_size = 20;
     auto *ctrl = reinterpret_cast<UrmaCtrlMessage *>(g_recv_buf + CTRL_OFF1);
     ctrl->head.data_count = body_size;
@@ -740,7 +742,7 @@ TEST_F(UrmaDataRxTest, ReadV_DontWait_ReturnsEagainWithoutWaiting)
     int fd_pair[2] = {-1, -1};
     ASSERT_EQ(0, ::socketpair(AF_UNIX, SOCK_STREAM, 0, fd_pair));
 
-    UrmaRxOps rx(fd_pair[0]);
+    UrmaRxOps rx(fd_pair[0], 0);
     auto urma_sock = RefConvert<Socket, UrmaSocket>(sock_);
     urma_sock->raw_socket_ = fd_pair[0]; /* real blocking fd with MSG_DONTWAIT */
 
@@ -769,7 +771,7 @@ TEST_F(UrmaDataRxTest, ReadV_PeerClosedNoData_ReturnsZeroEof)
     imm.ubsocket.opcode = CLOSE;
     urma_sock->HandleRecvCqe(imm);
 
-    UrmaRxOps rx(TEST_FD);
+    UrmaRxOps rx(TEST_FD, 0);
     uint8_t buf[64] = {};
     struct iovec iov {
         buf, sizeof(buf)
@@ -781,7 +783,7 @@ TEST_F(UrmaDataRxTest, ReadV_PeerClosedNoData_ReturnsZeroEof)
 /* 有序关闭: CLOSE 前有滞留数据 — 先读尽数据, 再收 EOF (对齐 TCP FIN 语义) */
 TEST_F(UrmaDataRxTest, ReadV_PeerClosedWithData_DrainsInOrderThenEof)
 {
-    UrmaRxOps rx(TEST_FD);
+    UrmaRxOps rx(TEST_FD, 0);
 
     /* 数据先到 (seq 0) */
     const uint32_t body_size = 10;
@@ -816,7 +818,7 @@ TEST_F(UrmaDataRxTest, ReadV_PeerReset_ReturnsEconnreset)
     auto urma_sock = RefConvert<Socket, UrmaSocket>(sock_);
     urma_sock->OnPeerReset();
 
-    UrmaRxOps rx(TEST_FD);
+    UrmaRxOps rx(TEST_FD, 0);
     uint8_t buf[64] = {};
     struct iovec iov {
         buf, sizeof(buf)
@@ -828,7 +830,7 @@ TEST_F(UrmaDataRxTest, ReadV_PeerReset_ReturnsEconnreset)
 
 TEST_F(UrmaDataRxTest, SlotList_InsertFindRemoveAndRetireInOrder)
 {
-    UrmaRxOps rx(TEST_FD);
+    UrmaRxOps rx(TEST_FD, 0);
     auto *slot2 = rx.InsertSlot(2);
     auto *slot0 = rx.InsertSlot(0);
     auto *slot1 = rx.InsertSlot(1);
@@ -853,7 +855,7 @@ TEST_F(UrmaDataRxTest, SlotList_InsertFindRemoveAndRetireInOrder)
 
 TEST_F(UrmaDataRxTest, SlotList_NullOperationsAreNoOps)
 {
-    UrmaRxOps rx(TEST_FD);
+    UrmaRxOps rx(TEST_FD, 0);
     rx.ReleaseSlot(nullptr);
     rx.RemoveSlot(nullptr);
     rx.RetireHead(nullptr);
@@ -863,7 +865,7 @@ TEST_F(UrmaDataRxTest, SlotList_NullOperationsAreNoOps)
 
 TEST_F(UrmaDataRxTest, ConsumeBlockDataSupportsPartialAndFullReads)
 {
-    UrmaRxOps rx(TEST_FD);
+    UrmaRxOps rx(TEST_FD, 0);
     uint8_t source[12] = {0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11};
     Block block(reinterpret_cast<char *>(source), sizeof(source));
     block.nshared.store(2, std::memory_order_relaxed);
@@ -896,7 +898,7 @@ TEST_F(UrmaDataRxTest, ConsumeBlockDataSupportsPartialAndFullReads)
 
 TEST_F(UrmaDataRxTest, ConsumeBlockDataRejectsMissingBlock)
 {
-    UrmaRxOps rx(TEST_FD);
+    UrmaRxOps rx(TEST_FD, 0);
     UrmaRxOps::DataSlot slot;
     uint8_t output[4]{};
     struct iovec iov = {output, sizeof(output)};
@@ -908,7 +910,7 @@ TEST_F(UrmaDataRxTest, ConsumeBlockDataRejectsMissingBlock)
 
 TEST_F(UrmaDataRxTest, ConsumeInlineDataSupportsPartialAndFullReads)
 {
-    UrmaRxOps rx(TEST_FD);
+    UrmaRxOps rx(TEST_FD, 0);
     WriteImmData imm{WRITE_IN_BAND, 1};
     auto *message = reinterpret_cast<UrmaCtrlMessage *>(g_recv_buf + CTRL_OFF1);
     message->head.data_count = 10;
@@ -938,7 +940,7 @@ TEST_F(UrmaDataRxTest, ConsumeInlineDataSupportsPartialAndFullReads)
 
 TEST_F(UrmaDataRxTest, TriggerPollInAndTraceTimeCoverStateTransitions)
 {
-    UrmaRxOps rx(TEST_FD);
+    UrmaRxOps rx(TEST_FD, 0);
     EXPECT_EQ(UBS_OK, rx.TriggerPollIn(sock_, 0));
     auto saved = ubsocket_prof_enabled;
     ubsocket_prof_enabled = 1;
@@ -954,7 +956,7 @@ TEST_F(UrmaDataRxTest, TriggerPollInAndTraceTimeCoverStateTransitions)
 
 TEST_F(UrmaDataRxTest, AllocBlocksForRequestReturnsNullWhenAllocatorIsNotInitialized)
 {
-    UrmaRxOps rx(TEST_FD);
+    UrmaRxOps rx(TEST_FD, 0);
     EXPECT_EQ(nullptr, rx.AllocBlocksForReq(300));
 }
 
@@ -983,7 +985,7 @@ TEST_F(UrmaDataRxTest, BuildReadWrsSplitsRemotePagesAcrossLocalBlocks)
 
     auto *urmaSocket = static_cast<UrmaSocket *>(sock_.Get());
     UrmaRxOps::BuildReadWrCtx ctx{&g_dummy_alloc, urmaSocket, 123};
-    UrmaRxOps rx(TEST_FD);
+    UrmaRxOps rx(TEST_FD, 0);
     rx.BuildReadWrs(sock_, 2, CTRL_OFF1, &block1, ctx);
 
     ASSERT_EQ(3u, ctx.wrs.size());
@@ -1033,7 +1035,7 @@ TEST_F(UrmaDataRxTest, IssueReadRequestAllocatesBlocksBuildsWrsAndPosts)
     pages[1].size = 5000;
     pages[1].flags = 8;
 
-    UrmaRxOps rx(TEST_FD);
+    UrmaRxOps rx(TEST_FD, 0);
     UrmaRxOps::DataSlot slot;
     WriteImmData imm{PRE_WRITE, CTRL_OFF1 / UrmaSetting::URMA_SND_BUFF_ALLOC_UNIT};
     EXPECT_EQ(UBS_OK, rx.IssueReadRequest(sock_, 9, imm.data, slot));
@@ -1101,7 +1103,7 @@ TEST_F(UrmaDataRxTest, ComposeParse_MixedChainMaterializesOffsets)
     WriteComposeDataSlice(p, 60, COMPOSE_SLICE_END);
     head->message_size = static_cast<uint16_t>(p - reinterpret_cast<uint8_t *>(head));
 
-    UrmaRxOps rx(TEST_FD);
+    UrmaRxOps rx(TEST_FD, 0);
     auto *urma_sock = static_cast<UrmaSocket *>(sock_.Get());
     std::vector<ComposeParsedSlice> parsed;
     size_t total_logical = 0;
@@ -1123,7 +1125,7 @@ TEST_F(UrmaDataRxTest, ComposeParse_RejectsTooSmallMessageSize)
     BeginComposeMessage(&head, &p, 1, COMPOSE_SLICE_DATA);
     head->message_size = static_cast<uint16_t>(sizeof(UrmaMessageHead) - 1);
 
-    UrmaRxOps rx(TEST_FD);
+    UrmaRxOps rx(TEST_FD, 0);
     auto *urma_sock = static_cast<UrmaSocket *>(sock_.Get());
     std::vector<ComposeParsedSlice> parsed;
     size_t total_logical = 0;
@@ -1139,7 +1141,7 @@ TEST_F(UrmaDataRxTest, ComposeParse_RejectsMessageCrossingRecvBufEnd)
     head->reserved = COMPOSE_SLICE_DATA;
     head->message_size = static_cast<uint16_t>(sizeof(UrmaMessageHead));
 
-    UrmaRxOps rx(TEST_FD);
+    UrmaRxOps rx(TEST_FD, 0);
     auto *urma_sock = static_cast<UrmaSocket *>(sock_.Get());
     std::vector<ComposeParsedSlice> parsed;
     size_t total_logical = 0;
@@ -1155,7 +1157,7 @@ TEST_F(UrmaDataRxTest, ComposeParse_RejectsSliceBeyondMessageSize)
     WriteComposeDataSlice(p, 100, COMPOSE_SLICE_END);
     head->message_size = static_cast<uint16_t>(sizeof(UrmaMessageHead) + sizeof(ComposeDataSlice) + 3);
 
-    UrmaRxOps rx(TEST_FD);
+    UrmaRxOps rx(TEST_FD, 0);
     auto *urma_sock = static_cast<UrmaSocket *>(sock_.Get());
     std::vector<ComposeParsedSlice> parsed;
     size_t total_logical = 0;
@@ -1171,7 +1173,7 @@ TEST_F(UrmaDataRxTest, ComposeParse_RejectsLogicalPayloadBeyondProtocolCap)
     WriteComposePtrSlice(p, static_cast<uint32_t>(URMA_COMPOSE_MAX_LOGICAL_BYTES + 1), COMPOSE_SLICE_END);
     head->message_size = static_cast<uint16_t>(p - reinterpret_cast<uint8_t *>(head));
 
-    UrmaRxOps rx(TEST_FD);
+    UrmaRxOps rx(TEST_FD, 0);
     auto *urma_sock = static_cast<UrmaSocket *>(sock_.Get());
     std::vector<ComposeParsedSlice> parsed;
     size_t total_logical = 0;
@@ -1185,7 +1187,7 @@ TEST_F(UrmaDataRxTest, ComposeParse_RejectsUnknownFirstSliceType)
     BeginComposeMessage(&head, &p, 1, 3U); /* 3 is not a valid ComposeSliceType */
     head->message_size = static_cast<uint16_t>(sizeof(UrmaMessageHead));
 
-    UrmaRxOps rx(TEST_FD);
+    UrmaRxOps rx(TEST_FD, 0);
     auto *urma_sock = static_cast<UrmaSocket *>(sock_.Get());
     std::vector<ComposeParsedSlice> parsed;
     size_t total_logical = 0;
@@ -1199,7 +1201,7 @@ TEST_F(UrmaDataRxTest, ComposeParse_RejectsZeroSliceCount)
     BeginComposeMessage(&head, &p, 0, COMPOSE_SLICE_DATA);
     head->message_size = static_cast<uint16_t>(sizeof(UrmaMessageHead));
 
-    UrmaRxOps rx(TEST_FD);
+    UrmaRxOps rx(TEST_FD, 0);
     auto *urma_sock = static_cast<UrmaSocket *>(sock_.Get());
     std::vector<ComposeParsedSlice> parsed;
     size_t total_logical = 0;
@@ -1208,7 +1210,7 @@ TEST_F(UrmaDataRxTest, ComposeParse_RejectsZeroSliceCount)
 
 TEST_F(UrmaDataRxTest, ComposeMaterialize_RejectsInvalidLogicalSizeBeforeAllocation)
 {
-    UrmaRxOps rx(TEST_FD);
+    UrmaRxOps rx(TEST_FD, 0);
     UrmaRxOps::DataSlot slot;
     std::vector<ComposeParsedSlice> parsed;
     std::vector<UrmaRxOps::ComposePtrSliceInfo> ptr_slices;
