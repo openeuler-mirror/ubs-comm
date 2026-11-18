@@ -140,12 +140,29 @@ static urma_status_t MockPostSendWrRecordMsgs(urma_jetty_t *, urma_jfs_wr_t *wr,
     return URMA_SUCCESS;
 }
 
+/* Reserve `size` bytes in the send ring and stamp a self-consistent empty head on the
+ * reserved region: the disconnect fallback walks the pending window chained by
+ * head.message_size, and a reserved-never-written slot (message_size==0) is a foreign
+ * state that truncates the walk. The stub keeps the chain aligned; user_ctx=0 makes it
+ * skippable. @return false if the allocation failed. */
+static bool ReserveSendBuf(const UrmaSocketPtr &urma_sock, uint64_t size)
+{
+    uint64_t preOffset = 0;
+    const uint64_t real = urma_sock->send_buf_->Allocate(size, size, preOffset);
+    if (real == 0) {
+        return false;
+    }
+    auto *head = reinterpret_cast<UrmaMessageHead *>(g_send_buf + (preOffset & (SEND_BUF_SIZE - 1)));
+    head->message_size = static_cast<uint16_t>(real);
+    head->user_ctx = 0;
+    return true;
+}
+
 /* Leave exactly `available` bytes free in the send area: the pre-allocation is intentionally never
  * released, so the allocator can only satisfy what fits in the remaining room. */
 static bool LeaveSendBufAvailable(const UrmaSocketPtr &urma_sock, uint64_t available)
 {
-    uint64_t preOffset = 0;
-    if (!urma_sock->send_buf_->Allocate(SEND_BUF_SIZE - available, preOffset)) {
+    if (!ReserveSendBuf(urma_sock, SEND_BUF_SIZE - available)) {
         return false;
     }
     return urma_sock->send_buf_->Available() == available;
@@ -207,6 +224,11 @@ protected:
 
     SocketPtr MakeTestSocket()
     {
+        /* The static ring memory is shared across test cases: stale head fields left by a
+         * previous case (payload bytes overlapping a user_ctx slot) would be misread as
+         * in-flight block_refs by the disconnect fallback when this case's socket is
+         * destroyed. Start every case from clean ring memory. */
+        memset(g_send_buf, 0, sizeof(g_send_buf));
         auto urma_sock = MakeRef<UrmaSocket>(TEST_FD);
         urma_sock->event_fd_ = 42;
         urma_sock->send_buf_addr_ = reinterpret_cast<uintptr_t>(g_send_buf);
@@ -641,14 +663,52 @@ TEST_F(UrmaTxOpsTest, WriteV_LargeIo_PostWriteImmFail_ReturnsEagain)
     EXPECT_EQ(EAGAIN, errno);
 }
 
+/*
+ * Ack rollback on post failure: the slot in-flight flag must be cleared and the slot
+ * released (.seq is 0 on the first send). If a stamp remains in the slot, a message
+ * reusing it later is misjudged by a late ack: double Release + delete of already
+ * freed block_refs (same root as the 282 full-mesh coredump), verified with dual
+ * assertions on the refcount and accounting invariants.
+ */
+TEST_F(UrmaTxOpsTest, WriteV_LargeIo_PostWriteImmFail_RollsBackSlotStamp)
+{
+    UrmaTxOps tx(TEST_FD);
+    auto sock = MakeTestSocket();
+    auto urma_sock = RefConvert<Socket, UrmaSocket>(sock);
+    UrmaApi::urma_post_jetty_send_wr_ptr = MockPostSendWrFail;
+
+    char *data = AllocIoBlock();
+    memset(data, 'X', 4096);
+    struct iovec iov;
+    iov.iov_base = data;
+    iov.iov_len = 4096;
+
+    errno = 0;
+    uint32_t flags = UBS_IO_FLAG_USE_BRPC_BLOCK;
+    EXPECT_EQ(-1, tx.WriteV(sock, &iov, 1, flags));
+    EXPECT_EQ(EAGAIN, errno);
+    /* 回滚完整: 槽位已 Release, 容量恢复满额 */
+    EXPECT_EQ(SEND_BUF_SIZE, urma_sock->send_buf_->Available());
+
+    /* No residual stamp: when the failed message's seq(0)/offset(0) ack arrives, the
+     * slot is no longer in flight (user_ctx=0) and the ack must be dropped. Had the
+     * flag not been cleared, this would double Release + delete the freed vector
+     * (crash) and DecRef the block repeatedly (nshared 100->99) */
+    WriteImmData ack{POST_WRITE, 0};
+    ack.ubsocket.seq = 0;
+    urma_sock->HandleRecvCqe(ack);
+    auto *sent_block = reinterpret_cast<Block *>(g_io_mem); /* AllocIoBlock 在 g_io_mem 起始构造 Block */
+    EXPECT_EQ(100, sent_block->nshared.load());
+    EXPECT_EQ(SEND_BUF_SIZE, urma_sock->send_buf_->Available());
+}
+
 TEST_F(UrmaTxOpsTest, WriteV_LargeIo_AllocFail_ReturnsEagain)
 {
     UrmaTxOps tx(TEST_FD);
     auto sock = MakeTestSocket();
     auto urma_sock = RefConvert<Socket, UrmaSocket>(sock);
 
-    uint64_t pre_offset = 0;
-    urma_sock->send_buf_->Allocate(SEND_BUF_SIZE - 64UL, pre_offset);
+    ASSERT_TRUE(ReserveSendBuf(urma_sock, SEND_BUF_SIZE - 64UL));
 
     char *data = AllocIoBlock();
     memset(data, 'X', 4096);
@@ -822,8 +882,7 @@ TEST_F(UrmaTxOpsTest, WriteV_InlineAllocFail_ReturnsEagain)
     auto sock = MakeTestSocket();
     auto urma_sock = RefConvert<Socket, UrmaSocket>(sock);
 
-    uint64_t pre_offset = 0;
-    urma_sock->send_buf_->Allocate(SEND_BUF_SIZE - 64UL, pre_offset);
+    ASSERT_TRUE(ReserveSendBuf(urma_sock, SEND_BUF_SIZE - 64UL));
 
     char data[] = "testdata";
     struct iovec iov;
@@ -946,8 +1005,7 @@ TEST_F(UrmaTxOpsTest, WriteV_BlockingFd_ShortWriteReturnsPrefixAndCallerCanRetry
     auto urmaSock = RefConvert<Socket, UrmaSocket>(sock);
     urmaSock->raw_socket_ = fdPair[0];
     const uint64_t preSize = SEND_BUF_SIZE - 1088UL;
-    uint64_t preOffset = 0;
-    ASSERT_TRUE(urmaSock->send_buf_->Allocate(preSize, preOffset));
+    ASSERT_TRUE(ReserveSendBuf(urmaSock, preSize));
 
     std::vector<char> data(1522);
     FillTestPayload(data, 5);
@@ -960,7 +1018,7 @@ TEST_F(UrmaTxOpsTest, WriteV_BlockingFd_ShortWriteReturnsPrefixAndCallerCanRetry
     auto *firstCtrl = reinterpret_cast<UrmaCtrlMessage *>(g_send_buf + preSize);
     EXPECT_EQ(0, memcmp(firstCtrl->small_io.data, data.data(), 1040U));
 
-    urmaSock->send_buf_->Release(preOffset, preSize);
+    urmaSock->send_buf_->Release(0, preSize);
     struct iovec remainder = {data.data() + 1040U, data.size() - 1040U};
     EXPECT_EQ(482, tx.WriteV(sock, &remainder, 1, 0));
     ASSERT_EQ(2U, g_postedMsgs.size());
@@ -1014,8 +1072,7 @@ TEST_F(UrmaTxOpsTest, WriteV_Eagain_BufferFull_ClearsReachEpollOut)
     urma_sock->SetEvents(EPOLLOUT); /* 模拟已注册 EPOLLOUT */
     urma_sock->SetReachEpollEvents(EPOLLOUT);
 
-    uint64_t pre_offset = 0;
-    urma_sock->send_buf_->Allocate(SEND_BUF_SIZE - 64UL, pre_offset);
+    ASSERT_TRUE(ReserveSendBuf(urma_sock, SEND_BUF_SIZE - 64UL));
 
     char data[] = "testdata";
     struct iovec iov;
@@ -1061,8 +1118,7 @@ TEST_F(UrmaTxOpsTest, WriteV_DontWait_ReturnsEagainWithoutWaiting)
     auto urma_sock = RefConvert<Socket, UrmaSocket>(sock);
     urma_sock->raw_socket_ = fd_pair[0]; /* real blocking fd with MSG_DONTWAIT */
 
-    uint64_t pre_offset = 0;
-    urma_sock->send_buf_->Allocate(SEND_BUF_SIZE - 64UL, pre_offset); /* fill send buf -> EAGAIN */
+    ASSERT_TRUE(ReserveSendBuf(urma_sock, SEND_BUF_SIZE - 64UL)); /* fill send buf -> EAGAIN */
 
     char data[] = "dontwait writev";
     struct iovec iov;

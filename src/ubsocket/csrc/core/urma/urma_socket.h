@@ -257,6 +257,17 @@ public:
     void HandlePreWrite(const WriteImmData &imm);
     void HandleWriteInBand(const WriteImmData &imm);
     void DataReadFinished(uint32_t seq_no);
+
+    /* Table-free ack dedup validation: range check -> null/sentinel direction -> seq
+     * comparison; on failure, log, drop, and return nullptr. expect_refs=true is the
+     * data-message path (requires a real pointer), false the inline/ctrl path
+     * (requires the sentinel) */
+    UrmaMessageHead *ValidateAckSlot(const WriteImmData &imm, bool expect_refs, uintptr_t &user_ctx_out) noexcept;
+
+    /* Disconnect fallback: when acks no longer arrive, walk the ring's in-flight window
+     * to reclaim data-message block_refs */
+    void ReleasePendingTxMsgs() noexcept;
+
     void PostEmptyRecvWorkerRecords(uint32_t count = 1);
     /*
      * JFS (SQ) depth: 220% of the ring slots, capped at the JFS hardware limit (8K). The SQ is
@@ -357,6 +368,7 @@ private:
     void DeferDestroyUrmaResources() noexcept;
     Result DoExchangeSocketResources(bool send_first);
     Result PostShutdownWriteToPeer() noexcept;
+
     Result PostCtrlOnlyNotification(IOOpcode opcode, OneSideSenderType notify) noexcept;
     bool CanKeepAlive() noexcept;
 

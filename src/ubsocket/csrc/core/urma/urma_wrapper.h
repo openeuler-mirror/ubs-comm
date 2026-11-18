@@ -760,7 +760,7 @@ ALWAYS_INLINE urma_status_t UrmaJetty::PostSendImm(const urma_send_wr_t &send_wr
 {
     urma_jfs_wr_t wr = {};
     wr.opcode = URMA_OPC_SEND_IMM;
-    wr.tjetty = tjetty == nullptr ? raw_target_jetty_ : tjetty;
+    wr.tjetty = tjetty;
     wr.user_ctx = user_ctx;
     wr.send = send_wr;
     wr.next = nullptr;

@@ -651,7 +651,7 @@ Result UrmaRxOps::ProcessDataReadFinished(const SocketPtr &sock, uint64_t seq_no
     }
 
     WriteImmData imm_data{write_imm};
-    ResponseCtrlMessage(sock, POST_WRITE, imm_data.ubsocket.buffer_offset, 0);
+    ResponseCtrlMessage(sock, POST_WRITE, imm_data.ubsocket.buffer_offset, seq_no);
 
     uint64_t consumed = consume_seq_no_.load(std::memory_order_acquire);
     bool head_ready = false;
@@ -888,7 +888,8 @@ Result UrmaRxOps::TriggerPollIn(const SocketPtr &sock, uint32_t flags)
     return UBS_OK;
 }
 
-Result UrmaRxOps::ResponseCtrlMessage(const SocketPtr &sock, IOOpcode opcode, uint64_t offset, uint64_t ack_seq) noexcept
+Result UrmaRxOps::ResponseCtrlMessage(const SocketPtr &sock, IOOpcode opcode, uint64_t offset,
+                                      uint64_t ack_seq) noexcept
 {
     UrmaSocket *urma_sock = RefStaticCastToRaw<UrmaSocket>(sock);
     WriteImmData imm_data{opcode, offset, ack_seq, static_cast<uint64_t>(sock->raw_socket_)};
@@ -1087,8 +1088,11 @@ Result UrmaRxOps::IssueComposeReadRequest(const SocketPtr &sock, uint64_t seq_no
     }
 
     if (ptr_slices.empty()) {
-        /* 全部是内联小段：已物化到本地 block，直接回 POST_WRITE 并置为可读 */
-        ResponseCtrlMessage(sock, POST_WRITE, imm_data.ubsocket.buffer_offset, 0);
+        /* 全部是内联小段：已物化到本地 block，直接回 POST_WRITE 并置为可读。
+         * ack_seq must carry the seq of this compose message: the sender dedups acks by
+         * comparing the slot in-flight flag with the seq; 0 would be treated as a
+         * misplaced ack and dropped, leaving send-ring slots never released (hang). */
+        ResponseCtrlMessage(sock, POST_WRITE, imm_data.ubsocket.buffer_offset, seq_no);
         SpinGuard guard(&slot_lock_);
         slot.rx_state.store(URMA_RX_STS_DATA_READY, std::memory_order_release);
         return UBS_OK;
@@ -1320,7 +1324,7 @@ bool UrmaRxOps::ConsumeInlineData(const SocketPtr &sock, DataSlot &slot, IovWrit
     }
 
     if (copied == available) {
-        ResponseCtrlMessage(sock, WRITE_IN_BAND_ACK, imm_data.ubsocket.buffer_offset, flags);
+        ResponseCtrlMessage(sock, WRITE_IN_BAND_ACK, imm_data.ubsocket.buffer_offset, seq);
         return true;
     }
 

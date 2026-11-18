@@ -119,6 +119,18 @@ union WriteImmData {
         : ubsocket{op, buf_off, _seq, _fd, 0} {}
 };
 
+/* Ack seq stamping and the sender-side comparison must use the same bit width;
+ * otherwise every seq beyond the mask width mismatches. The in-flight window is far
+ * smaller than the 15-bit space (32768), so no two in-flight slots can collide on
+ * the same masked seq even after wrap */
+constexpr uint64_t URMA_IMM_ACK_SEQ_MASK = (1ULL << 15) - 1;
+
+/* Slot head.user_ctx tri-state: 0 = not in flight; SENTINEL = in flight without
+ * block_refs (written by inline/ctrl); real pointer = in flight (data message,
+ * pointing to std::vector<BlockRef>). The sentinel is only null-checked, never
+ * dereferenced */
+constexpr uintptr_t URMA_INLINE_USER_CTX_SENTINEL = 1;
+
 enum IOOpcode : uint8_t {
     PRE_WRITE = 0,         /* pre-write: trigger receiver to RDMA_READ */
     POST_WRITE = 1,        /* post-write: trigger sender to release send_buf and un-reference blocks */

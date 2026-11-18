@@ -137,6 +137,12 @@ Result UrmaSocket::InitBufs(uint32_t send_kb, uint32_t recv_kb) noexcept
 
 void UrmaSocket::UnInitialize() noexcept
 {
+    /* Connection teardown: disconnect fallback releases pending block_refs (acks never
+     * arrive on an abnormal disconnect). Must run BEFORE DeferDestroyUrmaResources()
+     * detaches send_buf_, otherwise the fallback never executes; MarkFdRetired
+     * (PostCloseToPeer) has already quiesced the poller, so this walk races with
+     * nothing. */
+    ReleasePendingTxMsgs();
     /* 重量级传输资源销毁(detach + reaper)不在此线程同步执行：server 侧析构常发生在 brpc
      * worker 线程上，同步 delete jetty/jfr/jfs 会长时间占住 worker，饿死 epoll/读线程。 */
     DeferDestroyUrmaResources();
@@ -602,37 +608,136 @@ void UrmaSocket::HandlePreWrite(const WriteImmData &imm)
     PROF_END(_URMA_IMM_REACH_PROC, true);
 }
 
-void UrmaSocket::HandlePostWrite(const WriteImmData &imm)
+/* ========= Table-free ack dedup: slot in-flight flag + seq comparison ========= */
+
+void UrmaSocket::ReleasePendingTxMsgs() noexcept
 {
-    const auto send_offset = static_cast<uint64_t>(imm.ubsocket.buffer_offset) * UrmaSetting::URMA_SND_BUFF_ALLOC_UNIT;
-    if (UNLIKELY(send_offset + sizeof(UrmaCtrlMessage) > send_buf_size_)) {
-        UBS_VLOG_ERR("socket fd(%d) receive invalid resp imm(opcode: %u, off:%u) off_by_bytes: %llu", raw_socket_,
-                     static_cast<unsigned>(imm.ubsocket.opcode), static_cast<unsigned>(imm.ubsocket.buffer_offset),
-                     static_cast<unsigned long long>(send_offset));
+    /* Disconnect fallback: acks never arrive on an abnormal disconnect, leaving the
+     * block_refs of in-flight data messages unclaimed. Take the ring's in-flight
+     * accounting window [reclaim, alloc), walk the slots inside it chained by
+     * head.message_size, and DecRef+delete the block_refs of data messages holding
+     * real pointers; sentinel and cleared slots are skipped. Destruction is
+     * single-threaded and lock-free; must run before send_buf is handed to the reaper. */
+    if (send_buf_ == nullptr || send_buf_addr_ == 0) {
         return;
     }
-    auto req = reinterpret_cast<UrmaCtrlMessage *>(send_buf_addr_ + send_offset);
-    UBS_VLOG_TRACE("urma_socket_message: socket(%d) recv resp write_imm(%u:%u) req_id(%lu) seq(%lu)", raw_socket_,
-                   static_cast<unsigned>(imm.ubsocket.opcode), static_cast<unsigned>(imm.ubsocket.buffer_offset),
-                   req->head.request_id, req->head.sequence_no);
-    if (ubsocket_prof_enabled != 0) {
-        auto used = ubsocket_get_timeNs() - req->head.trace_time;
-        PROF_RECORD(URMA_FULL_IO_LARGE, used, true);
+    const uint64_t chunk = UrmaSockBuf::kChunkSize;
+    const uint64_t cap_mask = send_buf_->Capacity() - 1;
+    uint64_t pos = 0;
+    uint64_t alloc_tail = 0;
+    if (!send_buf_->PendingWindow(pos, alloc_tail)) {
+        return;
     }
-    auto block_refs_ptr = reinterpret_cast<std::vector<BlockRef> *>(req->head.user_ctx);
-    // Finish accessing the control slot before Release allows the sender to reuse it.
-    req->head.user_ctx = 0;
-    if (send_buf_ != nullptr && req->head.message_size > 0) {
-        send_buf_->Release(send_offset, req->head.message_size);
-    }
-
-    if (block_refs_ptr != nullptr) {
-        for (auto &block_ref : *block_refs_ptr) {
-            block_ref.block->DecRef();
+    while (pos < alloc_tail) {
+        auto *head = reinterpret_cast<UrmaMessageHead *>(send_buf_addr_ + (pos & cap_mask));
+        /* relaxed load: teardown runs after the poller has quiesced this socket
+         * (fd retired before UnInitialize), no concurrent reader/writer to pair with */
+        const auto user_ctx = __atomic_load_n(&head->user_ctx, __ATOMIC_RELAXED);
+        if (user_ctx != 0 && user_ctx != URMA_INLINE_USER_CTX_SENTINEL) {
+            auto *block_refs_ptr = reinterpret_cast<std::vector<BlockRef> *>(user_ctx);
+            for (auto &block_ref : *block_refs_ptr) {
+                block_ref.block->DecRef();
+            }
+            delete block_refs_ptr;
+            /* idempotency: clear the flag so a repeated walk of the same window (the
+             * fallback already ran once, or the destructor runs it again) cannot
+             * double-free the same block_refs */
+            __atomic_store_n(&head->user_ctx, 0, __ATOMIC_RELAXED);
         }
-
-        delete block_refs_ptr;
+        const auto msg_size = head->message_size;
+        if (msg_size == 0) {
+            /* Since ctrl-only notifications moved to zero-payload SEND_WITH_IMM (no
+             * send_buf slot), every pending slot carries a valid message_size. A zero
+             * here means accounting/content mismatch (e.g. a reserved-never-written
+             * region); stepping by a guessed size would misalign the walk and read
+             * payload bytes as head fields, dereferencing garbage pointers. Stop. */
+            UBS_VLOG_ERR("socket(%d) pending tx walk hit size-0 slot at offset %llu, stop reclaim", raw_socket_,
+                         static_cast<unsigned long long>(pos & cap_mask));
+            break;
+        }
+        pos += (msg_size + chunk - 1) / chunk * chunk;
     }
+}
+
+/* Table-free ack dedup validation: the slot head is written exclusively by the CPU
+ * (acks never write the slot), so identity is validated by comparing slot content
+ * directly: (1) null/sentinel direction check (released -> duplicate/late ack; wrong
+ * direction -> misrouted-ack defense), (2) seq comparison (blocks late acks that hit
+ * a reused slot). The write thread writes sequence_no first and then release-writes
+ * user_ctx, so once the poller acquire-reads a non-empty value it must see the
+ * matching seq. On failure, log, drop, and return nullptr. */
+UrmaMessageHead *UrmaSocket::ValidateAckSlot(const WriteImmData &imm, bool expect_refs, uintptr_t &user_ctx_out) noexcept
+{
+    const uint64_t send_offset =
+        static_cast<uint64_t>(imm.ubsocket.buffer_offset) * UrmaSetting::URMA_SND_BUFF_ALLOC_UNIT;
+    /* Out-of-range slot: reachable only when the two ends' imm layout/version mismatch
+     * (mixed-version deployment) or the peer data is corrupted */
+    if (UNLIKELY(send_offset + sizeof(UrmaCtrlMessage) > send_buf_size_)) {
+        UBS_VLOG_ERR("socket(%d) drop ack: offset(%llu) outside send buffer", raw_socket_,
+                     static_cast<unsigned long long>(send_offset));
+        return nullptr;
+    }
+    auto *head = reinterpret_cast<UrmaMessageHead *>(send_buf_addr_ + send_offset);
+    user_ctx_out = __atomic_load_n(&head->user_ctx, __ATOMIC_ACQUIRE);
+    /* Slot not in flight: this message's ack was already processed and the slot
+     * released, i.e. a duplicate/late ack; dropping it is correct */
+    if (user_ctx_out == 0) {
+        UBS_VLOG_ERR("socket(%d) drop ack: seq(%lu) offset(%llu) slot idle", raw_socket_,
+                     static_cast<unsigned long>(imm.ubsocket.seq), static_cast<unsigned long long>(send_offset));
+        return nullptr;
+    }
+    /* Misrouted ack: opcode routing is one-to-one, so an in-flight flag type that does
+     * not match this path means the peer stamped the wrong opcode */
+    if (UNLIKELY((user_ctx_out == URMA_INLINE_USER_CTX_SENTINEL) == expect_refs)) {
+        UBS_VLOG_ERR("socket(%d) drop ack: seq(%lu) offset(%llu) misplaced user_ctx", raw_socket_,
+                     static_cast<unsigned long>(imm.ubsocket.seq), static_cast<unsigned long long>(send_offset));
+        return nullptr;
+    }
+    /* seq is plain-read: the user_ctx acquire above pairs with its release write,
+     * so the matching sequence_no is already visible here */
+    const auto slot_seq = head->sequence_no;
+    /* Identity mismatch: a late ack hitting a reused slot; bursts of these usually
+     * indicate a seq width/version mismatch between the two ends (mixed-version
+     * deployment) */
+    if (UNLIKELY((slot_seq & URMA_IMM_ACK_SEQ_MASK) != imm.ubsocket.seq)) {
+        UBS_VLOG_ERR("socket(%d) drop ack: seq(%lu) offset(%llu) slot seq(%lu)", raw_socket_,
+                     static_cast<unsigned long>(imm.ubsocket.seq), static_cast<unsigned long long>(send_offset),
+                     static_cast<unsigned long>(slot_seq));
+        return nullptr;
+    }
+    return head;
+}
+
+void UrmaSocket::HandlePostWrite(const WriteImmData &imm)
+{
+    uintptr_t user_ctx = 0;
+    auto *head = ValidateAckSlot(imm, true, user_ctx);
+    if (head == nullptr) {
+        return;
+    }
+    UBS_VLOG_TRACE("urma_socket_message: socket(%d) recv resp write_imm(%u:%u) seq(%lu)", raw_socket_,
+                   static_cast<unsigned>(imm.ubsocket.opcode), static_cast<unsigned>(imm.ubsocket.buffer_offset),
+                   imm.ubsocket.seq);
+    if (ubsocket_prof_enabled != 0) {
+        /* plain-read: happens-after the user_ctx acquire in ValidateAckSlot */
+        const auto trace_time = head->trace_time;
+        PROF_RECORD(URMA_FULL_IO_LARGE, ubsocket_get_timeNs() - trace_time, true);
+    }
+    auto *block_refs_ptr = reinterpret_cast<std::vector<BlockRef> *>(user_ctx);
+    /* Relaxed is enough: this poller thread is the only reader of the in-flight flag;
+     * cross-thread ordering with slot reuse is enforced by the ring accounting Release.
+     * After Release the slot may be reused by the write thread, so head must not be
+     * accessed past this point (block_refs_ptr is a local copy of the pointer value) */
+    __atomic_store_n(&head->user_ctx, 0, __ATOMIC_RELAXED);
+    const uint64_t send_offset = reinterpret_cast<uintptr_t>(head) - send_buf_addr_;
+    if (send_buf_ != nullptr && head->message_size > 0) {
+        send_buf_->Release(send_offset, head->message_size);
+        NotifyWritable(); /* wake blocking writev waiters */
+    }
+    for (auto &block_ref : *block_refs_ptr) {
+        block_ref.block->DecRef();
+    }
+    delete block_refs_ptr;
 }
 
 void UrmaSocket::HandleWriteInBand(const WriteImmData &imm)
@@ -676,24 +781,30 @@ void UrmaSocket::DataReadFinished(uint32_t seq_no)
 
 void UrmaSocket::HandleWriteInBandAck(const WriteImmData &imm)
 {
-    const auto send_offset = static_cast<uint64_t>(imm.ubsocket.buffer_offset) * UrmaSetting::URMA_SND_BUFF_ALLOC_UNIT;
-    if (UNLIKELY(send_offset + sizeof(UrmaCtrlMessage) > send_buf_size_)) {
-        UBS_VLOG_ERR("socket fd(%d) receive invalid resp imm(opcode: %u, off:%u) off_by_bytes: %llu", raw_socket_,
-                     static_cast<unsigned>(imm.ubsocket.opcode), static_cast<unsigned>(imm.ubsocket.buffer_offset),
-                     static_cast<unsigned long long>(send_offset));
+    /* inline/ctrl messages carry no block_refs and their in-flight flag is the sentinel
+     * value; once validation passes, only the slot is released */
+    uintptr_t user_ctx = 0;
+    auto *head = ValidateAckSlot(imm, false, user_ctx);
+    if (head == nullptr) {
         return;
     }
-    auto req = reinterpret_cast<UrmaCtrlMessage *>(send_buf_addr_ + send_offset);
-    UBS_VLOG_TRACE("urma_socket_message: socket(%d) recv resp write_imm(%u:%u) req_id(%lu) seq(%lu)", raw_socket_,
+    UBS_VLOG_TRACE("urma_socket_message: socket(%d) recv resp write_imm(%u:%u) seq(%lu)", raw_socket_,
                    static_cast<unsigned>(imm.ubsocket.opcode), static_cast<unsigned>(imm.ubsocket.buffer_offset),
-                   req->head.request_id, req->head.sequence_no);
+                   imm.ubsocket.seq);
     if (ubsocket_prof_enabled != 0) {
-        auto used = ubsocket_get_timeNs() - req->head.trace_time;
-        PROF_RECORD(URMA_FULL_IO_INLINE, used, true);
+        /* plain-read: happens-after the user_ctx acquire in ValidateAckSlot */
+        const auto trace_time = head->trace_time;
+        PROF_RECORD(URMA_FULL_IO_INLINE, ubsocket_get_timeNs() - trace_time, true);
     }
-    if (send_buf_ != nullptr && req->head.message_size > 0) {
-        send_buf_->Release(send_offset, req->head.message_size);
-        NotifyWritable();
+    /* Relaxed is enough: this poller thread is the only reader of the in-flight flag;
+     * cross-thread ordering with slot reuse is enforced by the ring accounting Release.
+     * After Release the slot may be reused by the write thread, so head must not be
+     * accessed past this point */
+    __atomic_store_n(&head->user_ctx, 0, __ATOMIC_RELAXED);
+    const uint64_t send_offset = reinterpret_cast<uintptr_t>(head) - send_buf_addr_;
+    if (send_buf_ != nullptr && head->message_size > 0) {
+        send_buf_->Release(send_offset, head->message_size);
+        NotifyWritable(); /* wake blocking writev waiters */
     }
 }
 
