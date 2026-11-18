@@ -159,7 +159,9 @@ void FinalizeComposeBlockRefs(std::vector<BlockRef> *&refs_ptr, std::vector<Bloc
         return;
     }
     refs.resize(large_idx);
-    head->user_ctx = reinterpret_cast<uintptr_t>(refs_ptr);
+    /* compose data message: release-write user_ctx (real pointer); once the poller
+     * acquire-reads a non-empty value it must also see the matching seq */
+    __atomic_store_n(&head->user_ctx, reinterpret_cast<uintptr_t>(refs_ptr), __ATOMIC_RELEASE);
     for (auto &ref : refs) {
         ref.block->IncRef();
     }
@@ -395,6 +397,9 @@ ssize_t UrmaTxOps::WriteInline(const SocketPtr &sock, const iovec *iov, int iovc
     ctrl_message.head.flags = 0;
     ctrl_message.head.message_size = real_size;
     ctrl_message.head.data_count = static_cast<uint32_t>(payload_len);
+    /* inline/ctrl messages carry no block_refs: the in-flight flag is written as the
+     * sentinel value (only null-checked, never dereferenced) */
+    ctrl_message.head.user_ctx = URMA_INLINE_USER_CTX_SENTINEL;
     UBS_VLOG_TRACE("ctl_msg(req_id=%lx, seq_no=%lx, msg_size=%hu, body_size=%u", ctrl_message.head.request_id,
                    ctrl_message.head.sequence_no, ctrl_message.head.message_size, ctrl_message.head.data_count);
 
@@ -426,8 +431,6 @@ ssize_t UrmaTxOps::WriteInline(const SocketPtr &sock, const iovec *iov, int iovc
     auto user_ctx = SenderCRContext{CTRL_DATA_REQUEST, seq_no, fd_, urma_sock->CqeGeneration()}.value;
     auto req = (UrmaCtrlMessage *)(ctx.src_sges[0].addr);
     req->head.trace_time = ubsocket_get_timeNs();
-    /* 回执身份校验: post 前登记在途消息 (seq→offset/size), WRITE_IN_BAND_ACK 按 seq 查表校验后释放 */
-    urma_sock->TrackPendingTxMsg(seq_no, buf_offset, static_cast<uint32_t>(real_size), nullptr);
     auto urma_ret =
         urma_sock->jetty_->PostWriteImm(rw, user_ctx, seq_no % (urma_sock->CalcJfsDepth() / 4) == 0 ? 1 : 0);
     UBS_VLOG_TRACE("urma_socket_message: socket(%d) send req write_imm(%u:%u) req_id(%lu) seq(%lu) return(%d)",
@@ -435,7 +438,9 @@ ssize_t UrmaTxOps::WriteInline(const SocketPtr &sock, const iovec *iov, int iovc
                    static_cast<unsigned>(imm_data.ubsocket.buffer_offset), req->head.request_id, req->head.sequence_no,
                    urma_ret);
     if (urma_ret != URMA_SUCCESS) {
-        urma_sock->UntrackPendingTxMsg(seq_no);
+        /* Clear the in-flight flag before Release: a stale sentinel value left behind
+         * after slot reuse would fool the ack's null-check */
+        req->head.user_ctx = 0;
         urma_sock->send_buf_->Release(buf_offset, real_size);
         UBS_SLOG_ERR("[URMA_API] Urma post write_imm for seq_no: "
                      << seq_no << " request: " << ctrl_message.head.request_id << " return " << urma_ret);
@@ -585,9 +590,11 @@ ssize_t UrmaTxOps::WriteZeroCopy(const SocketPtr &sock, const iovec *iov, int io
         block_refs[i].block->IncRef();
     }
 
-    /* 回执身份校验: post 前登记在途消息 (seq→offset/size/block_refs), POST_WRITE 回执
-     * 按 seq 查表校验后才释放槽位与 block_refs, 槽位 head 中的 user_ctx 不再作为依据 */
-    urma_sock->TrackPendingTxMsg(seq_no, buf_offset, static_cast<uint32_t>(need_size), block_refs_ptr);
+    /* Stamp before post: release-write user_ctx last. sequence_no and the other head
+     * fields are plain-written in the head init block above; the release write of
+     * user_ctx publishes them all, so once the poller acquire-reads a non-empty value
+     * it must see the matching seq (same ordering as the compose/ctrl stamp paths) */
+    __atomic_store_n(&head->user_ctx, reinterpret_cast<uintptr_t>(block_refs_ptr), __ATOMIC_RELEASE);
     auto urma_ret =
         urma_sock->jetty_->PostWriteImm(rw, user_ctx, seq_no % (urma_sock->CalcJfsDepth() / 4) == 0 ? 1 : 0);
     UBS_VLOG_TRACE("urma_socket_message: socket(%d) send req write_imm(%u:%u) req_id(%lu) seq(%lu) return(%d)",
@@ -595,8 +602,8 @@ ssize_t UrmaTxOps::WriteZeroCopy(const SocketPtr &sock, const iovec *iov, int io
                    static_cast<unsigned>(imm_data.ubsocket.buffer_offset), head->request_id, head->sequence_no,
                    urma_ret);
     if (urma_ret != URMA_SUCCESS) {
-        /* 回执身份校验: post 失败不会有回执, 回滚在途登记 */
-        urma_sock->UntrackPendingTxMsg(seq_no);
+        /* Post failure never produces an ack: clear the in-flight flag before Release so
+         * a stale pointer left after slot reuse cannot be misjudged by a later ack */
         head->user_ctx = 0;
         urma_sock->send_buf_->Release(buf_offset, need_size);
         UBS_SLOG_ERR("[URMA_API] Urma post write_imm for request: " << request_id << " return " << urma_ret);
@@ -753,12 +760,11 @@ ssize_t UrmaTxOps::FinishComposeSend(const SocketPtr &sock, UrmaSocket *urma_soc
     WriteImmData imm{PRE_WRITE_COMPOSE, buf_offset / UrmaSetting::URMA_SND_BUFF_ALLOC_UNIT};
     urma_rw_wr_t rw = {.src = sge.src_sg, .dst = sge.dst_sg, .target_hint = 0, .notify_data = imm.data};
     auto user_ctx = SenderCRContext{CTRL_DATA_REQUEST, seq_no, fd_, urma_sock->CqeGeneration()}.value;
-    /* 回执身份校验: compose 消息回执同样携带 seq 走 POST_WRITE 路径, post 前登记在途消息 */
-    urma_sock->TrackPendingTxMsg(seq_no, buf_offset, static_cast<uint32_t>(alloc_size), block_refs_ptr);
     auto ret =
         urma_sock->jetty_->PostWriteImm(rw, user_ctx, seq_no % (urma_sock->CalcJfsDepth() / 4) == 0 ? 1 : 0);
     if (UNLIKELY(ret != URMA_SUCCESS)) {
-        urma_sock->UntrackPendingTxMsg(seq_no);
+        /* Post failure never produces an ack: clear the in-flight flag before Release so
+         * a stale pointer left after slot reuse cannot be misjudged by a later ack */
         head->user_ctx = 0;
         urma_sock->send_buf_->Release(buf_offset, alloc_size);
         if (block_refs_ptr != nullptr) {

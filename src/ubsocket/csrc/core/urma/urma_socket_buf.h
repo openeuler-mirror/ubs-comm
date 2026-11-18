@@ -84,6 +84,16 @@ public:
      * @return capacity value passed at construction
      */
     virtual uint64_t Capacity() const noexcept = 0;
+
+    /* Disconnect fallback: return the in-flight accounting window [reclaim, alloc)
+     * (reclaimer frontier ~ allocator frontier); slots inside it may still hold
+     * in-flight data. Non-ring implementations return false */
+    virtual bool PendingWindow(uint64_t &reclaim, uint64_t &alloc) const noexcept
+    {
+        (void)reclaim;
+        (void)alloc;
+        return false;
+    }
 };
 using UrmaSockBufPtr = Ref<UrmaSockBuf>;
 
@@ -123,6 +133,17 @@ public:
     uint64_t Capacity() const noexcept override
     {
         return capacity_;
+    }
+
+    /* Disconnect fallback: in-flight accounting window; read single-threaded during
+     * destruction, no race */
+    bool PendingWindow(uint64_t &reclaim, uint64_t &alloc) const noexcept override
+    {
+        /* relaxed loads: teardown-only access, the poller has quiesced this socket
+         * before UnInitialize, so no concurrent producer to pair with */
+        reclaim = reclaim_tail_.load(std::memory_order_relaxed);
+        alloc = alloc_tail_atomic_.load(std::memory_order_relaxed);
+        return true;
     }
 
 private:
@@ -311,6 +332,12 @@ public:
     uint64_t Capacity() const noexcept override
     {
         return capacity_;
+    }
+
+    /* Pass-through of the accounting frontiers (used by the disconnect-fallback scan) */
+    bool PendingWindow(uint64_t &reclaim, uint64_t &alloc) const noexcept override
+    {
+        return base_->PendingWindow(reclaim, alloc);
     }
 
 private:

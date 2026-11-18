@@ -105,28 +105,31 @@ union WriteImmData {
         uint64_t msn : 24;       /* bits 40-63 Message sequence number (0-16M) */
     } urma;
     struct {
-        uint64_t opcode : 4; /* bits 0~5 UBSocket ring buffer io op code (0~15) */
-        uint64_t
-            buffer_offset : 16; /* offset in ring buffer, UrmaSetting::URMA_SND_BUFF_ALLOC_UNIT granularity (128B: 0~64K slots = 0~8MB) */
-        uint64_t urma_reserved : 44; /* bits 20~63 URMA reserved */
+        uint64_t opcode : 6;         /* bits 0-5 UBSocket ring buffer io op code (IOOpcode, 0~63) */
+        uint64_t buffer_offset : 16; /* bits 6-21 ring buffer offset, 128B unit (0~65535 slots = 0~8MB) */
+        uint64_t seq : 15;           /* bits 22-36 seq of the request being acked (0~32767) */
+        uint64_t fd : 18;            /* bits 37-54 socket fd the request belongs to (0~262143) */
+        uint64_t reserved : 9;       /* bits 55-63 reserved, must be 0 */
     } ubsocket;
 
     WriteImmData() noexcept {}
-    WriteImmData(uint64_t data) noexcept
-    {
-        this->data = data;
-    }
-    WriteImmData(uint64_t op, uint64_t buf_off) noexcept
-    {
-        this->ubsocket.opcode = op;
-        this->ubsocket.buffer_offset = buf_off;
-    }
+    WriteImmData(uint64_t data) noexcept : data(data) {}
+    WriteImmData(uint64_t op, uint64_t buf_off) noexcept : ubsocket{op, buf_off, 0, 0, 0} {}
+    WriteImmData(uint64_t op, uint64_t buf_off, uint64_t _seq, uint64_t _fd) noexcept
+        : ubsocket{op, buf_off, _seq, _fd, 0} {}
 };
 
-/* 回执 imm 的 urma_reserved 域 (44 bit) 携带发送侧消息 seq: 接收方回执时从槽位
- * head 取 seq 盖章, 发送方据此查在途登记表做回执身份校验。登记 key 与盖章值必须
- * 使用同一掩码, 避免位宽不一致导致查表错配。 */
-constexpr uint64_t URMA_IMM_ACK_SEQ_MASK = (1ULL << 44) - 1;
+/* Ack seq stamping and the sender-side comparison must use the same bit width;
+ * otherwise every seq beyond the mask width mismatches. The in-flight window is far
+ * smaller than the 15-bit space (32768), so no two in-flight slots can collide on
+ * the same masked seq even after wrap */
+constexpr uint64_t URMA_IMM_ACK_SEQ_MASK = (1ULL << 15) - 1;
+
+/* Slot head.user_ctx tri-state: 0 = not in flight; SENTINEL = in flight without
+ * block_refs (written by inline/ctrl); real pointer = in flight (data message,
+ * pointing to std::vector<BlockRef>). The sentinel is only null-checked, never
+ * dereferenced */
+constexpr uintptr_t URMA_INLINE_USER_CTX_SENTINEL = 1;
 
 enum IOOpcode : uint8_t {
     PRE_WRITE = 0,         /* pre-write: trigger receiver to RDMA_READ */

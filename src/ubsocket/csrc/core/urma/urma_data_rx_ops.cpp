@@ -891,40 +891,17 @@ Result UrmaRxOps::TriggerPollIn(const SocketPtr &sock, uint32_t flags)
 Result UrmaRxOps::ResponseCtrlMessage(const SocketPtr &sock, IOOpcode opcode, uint64_t offset,
                                       uint64_t ack_seq) noexcept
 {
-    WriteImmData imm_data{opcode, offset};
-    /* 回执身份校验: 把发送侧消息 seq 盖章到 imm 的 urma_reserved 域,
-     * 发送方按 seq 查在途登记表, 查无/错配的迟到、重复回执将被丢弃 */
-    imm_data.ubsocket.urma_reserved = ack_seq & URMA_IMM_ACK_SEQ_MASK;
     UrmaSocket *urma_sock = RefStaticCastToRaw<UrmaSocket>(sock);
-    auto recv_offset = imm_data.ubsocket.buffer_offset * UrmaSetting::URMA_SND_BUFF_ALLOC_UNIT;
-    auto resp = reinterpret_cast<UrmaCtrlMessage *>(urma_sock->recv_buf_addr_ + recv_offset);
+    WriteImmData imm_data{opcode, offset, ack_seq, static_cast<uint64_t>(sock->raw_socket_)};
 
-    urma_sge_t src_sge;
-    urma_sge_t dst_sge;
-    uint32_t len = static_cast<uint32_t>(sizeof(UrmaMessageHead));
-    len = URMA_ROUND_UP_TO_UNIT(len, UrmaSetting::URMA_SND_BUFF_ALLOC_UNIT);
-    src_sge.addr = urma_sock->recv_buf_addr_ + recv_offset;
-    src_sge.len = len;
-    src_sge.tseg = urma_sock->local_ctrl_target_seg_;
-    dst_sge.addr = urma_sock->rmt_send_buf_addr_ + recv_offset;
-    dst_sge.len = len;
-    dst_sge.tseg = nullptr;
-    dst_sge.user_tseg = &urma_sock->remote_user_tseg;
-
-    urma_sg_t src_sg = {.sge = &src_sge, .num_sge = 1};
-    urma_sg_t dst_sg = {.sge = &dst_sge, .num_sge = 1};
-
-    urma_rw_wr_t rw = {.src = src_sg, .dst = dst_sg, .target_hint = 0, .notify_data = imm_data.data};
-    UBS_VLOG_TRACE("urma sock(%d) resp(opcode:%hhu, offset:%lu, src_addr=%p, dst_addr=%p, len=%u)", urma_sock->Fd(),
-                   opcode, recv_offset, src_sge.addr, dst_sge.addr, len);
-    auto urma_ret = urma_sock->jetty_->PostWriteImm(rw, 0);
-    UBS_VLOG_TRACE("urma_socket_message: socket(%d) send resp write_imm(%u:%u) req_id(%lu) seq(%lu) return(%d)",
-                   sock->Fd(), static_cast<unsigned>(imm_data.ubsocket.opcode),
-                   static_cast<unsigned>(imm_data.ubsocket.buffer_offset), resp->head.request_id,
-                   resp->head.sequence_no, urma_ret);
+    urma_sg_t src_sg;
+    src_sg.num_sge = 0;
+    urma_send_wr_t send_wr = {};
+    send_wr.src = src_sg;
+    send_wr.imm_data = imm_data.data;
+    auto urma_ret = urma_sock->jetty_->PostSendImm(send_wr, 0);
     if (urma_ret != URMA_SUCCESS) {
-        UBS_SLOG_ERR("[URMA_API] Urma post write_imm for response: " << resp->head.request_id << " return "
-                                                                     << urma_ret);
+        UBS_SLOG_ERR("[URMA_API] Urma post send_imm error, fd " << sock->raw_socket_ << ", seq " << ack_seq << " return " << urma_ret);
         return UBS_ERROR;
     }
 
@@ -1112,8 +1089,9 @@ Result UrmaRxOps::IssueComposeReadRequest(const SocketPtr &sock, uint64_t seq_no
 
     if (ptr_slices.empty()) {
         /* 全部是内联小段：已物化到本地 block，直接回 POST_WRITE 并置为可读。
-         * ack_seq 必须携带本 compose 消息的 seq: 发送端按 seq 查在途登记表, 传 0 会被
-         * 当作错位回执丢弃, 导致发送环槽位永不释放挂死。 */
+         * ack_seq must carry the seq of this compose message: the sender dedups acks by
+         * comparing the slot in-flight flag with the seq; 0 would be treated as a
+         * misplaced ack and dropped, leaving send-ring slots never released (hang). */
         ResponseCtrlMessage(sock, POST_WRITE, imm_data.ubsocket.buffer_offset, seq_no);
         SpinGuard guard(&slot_lock_);
         slot.rx_state.store(URMA_RX_STS_DATA_READY, std::memory_order_release);

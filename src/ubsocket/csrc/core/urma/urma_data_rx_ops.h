@@ -201,12 +201,12 @@ private:
     };
 
     /*
-     * Sends a control response via RDMA PostWriteImm. Used for:
+     * Sends a control response via URMA SEND_WITH_IMM (PostSendImm). Used for:
      *   POST_WRITE       — acknowledge large IO completion to sender
      *   WRITE_IN_BAND_ACK — acknowledge inline write data consumed
-     * Writes sizeof(UrmaMessageHead) from local recv_buf to remote send_buf.
-     * @param ack_seq 发送侧消息 seq, 盖章到回执 imm 的 urma_reserved 域,
-     *                供发送方做回执身份校验 (在途登记表按 seq 查表)。
+     * The ack is carried entirely by imm_data, no payload is written to the peer.
+     * @param ack_seq sender-side message seq, stamped into the ack imm seq field for the
+     *                sender to dedup against the slot in-flight flag + head.sequence_no.
      */
     Result ResponseCtrlMessage(const SocketPtr &sock, IOOpcode opcode, uint64_t offset, uint64_t ack_seq) noexcept;
 

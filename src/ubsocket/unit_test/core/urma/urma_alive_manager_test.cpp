@@ -65,7 +65,9 @@ static urma_status_t MockPostSendWrCapture(urma_jetty_t *, urma_jfs_wr_t *wr, ur
 {
     if (wr != nullptr) {
         g_postSendWrCalls.fetch_add(1);
-        g_lastNotifyData.store(wr->rw.notify_data);
+        /* SEND_IMM 的立即数在 send.imm_data, WRITE_IMM 在 rw.notify_data (union 不同偏移) */
+        const uint64_t imm = (wr->opcode == URMA_OPC_SEND_IMM) ? wr->send.imm_data : wr->rw.notify_data;
+        g_lastNotifyData.store(imm);
     }
     if (g_pausePost.load()) {
         std::unique_lock<std::mutex> lock(g_postMutex);
@@ -102,30 +104,30 @@ static void *MockDirectAllocate(size_t)
 
 static void MockDirectRelease(void *) {}
 
-/* 构造 receiver 侧 WRITE_WITH_IMM CQE: imm 携带 opcode, sender ctx 携带 fd 路由与世代号 */
+/* 构造 receiver 侧 SEND_WITH_IMM CQE: imm 携带 opcode, sender ctx 携带 fd 路由与世代号 */
 static urma_cr_t MakeRecvImmCqe(IOOpcode opcode, int fd, uint16_t gen)
 {
     urma_cr_t cr = {};
     cr.status = URMA_CR_SUCCESS;
     cr.flag.bs.s_r = 1; /* receiver side */
-    cr.opcode = URMA_CR_OPC_WRITE_WITH_IMM;
+    cr.opcode = URMA_CR_OPC_SEND_WITH_IMM;
     cr.user_ctx = SenderCRContext{OneSideSenderType::CTRL_DATA_RECEiVE, 0, fd, gen}.value;
     cr.imm_data = WriteImmData{opcode, 0}.data;
     return cr;
 }
 
-/* 构造 sender 侧 ctrl 发送完成 CQE: seq_no 携带 buf_offset_units 或数据 seq */
+/* 构造 sender 侧 ctrl 发送完成 CQE: seq_no 承载 ctrl 序号 (零 payload SEND_IMM 无 buf 偏移) */
 static urma_cr_t MakeSenderCtrlDoneCqe(OneSideSenderType type, uint64_t seq_no, int fd, uint16_t gen)
 {
     urma_cr_t cr = {};
     cr.status = URMA_CR_SUCCESS;
     cr.flag.bs.s_r = 0; /* sender side */
-    cr.opcode = URMA_CR_OPC_WRITE_WITH_IMM;
+    cr.opcode = URMA_CR_OPC_SEND_WITH_IMM;
     cr.user_ctx = SenderCRContext{type, seq_no, fd, gen}.value;
     return cr;
 }
 
-/* 给 socket 挂 dummy jetty (PostCtrlOnlyNotification 需要 jetty_->PostWriteImm) */
+/* 给 socket 挂 dummy jetty (PostCtrlOnlyNotification 需要 jetty_->PostSendImm) */
 static void AttachDummyJetty(const UrmaSocketPtr &sock)
 {
     dummy_jetty_ = static_cast<UrmaJetty *>(malloc(sizeof(UrmaJetty)));
@@ -407,7 +409,7 @@ TEST_F(UrmaAliveManagerTest, SendResponse_PostsKeepAliveAckImm)
     EXPECT_EQ(1, g_postSendWrCalls.load());
     const WriteImmData imm{g_lastNotifyData.load()};
     EXPECT_EQ(static_cast<uint64_t>(IOOpcode::KEEP_ALIVE_ACK), imm.ubsocket.opcode);
-    EXPECT_GT(env.sock->send_buf_->Used(), 0u); /* ctrl 槽占用, 由发送 CQE 释放 */
+    EXPECT_EQ(0u, env.sock->send_buf_->Used()); /* SEND_IMM 零 payload, 不占 send_buf */
     DestroyProbeEnv(env);
 }
 
@@ -441,7 +443,7 @@ TEST_F(UrmaAliveManagerTest, SendProbe_PostFail_ReturnsErrorStillCounts)
     UrmaApi::urma_post_jetty_send_wr_ptr = MockPostSendWrFail;
     EXPECT_EQ(UBS_ERROR, mgr->SendProbePacket(RefConvert<UrmaSocket, Socket>(env.sock).Get()));
     EXPECT_EQ(1u, env.sock->alive_Info_->GetProbesSent()); /* 计数先于 post, 失败不回退 */
-    EXPECT_EQ(0u, env.sock->send_buf_->Used());            /* 失败路径应 Release ctrl 槽 */
+    EXPECT_EQ(0u, env.sock->send_buf_->Used()); /* 零 payload 未分配槽, 失败也无槽需回滚 */
     UrmaApi::urma_post_jetty_send_wr_ptr = MockPostSendWrCapture;
     DestroyProbeEnv(env);
 }
@@ -670,8 +672,9 @@ TEST_F(UrmaAliveManagerTest, HandleCqe_KeepAliveAckImm_ResetsProbes)
     DestroyProbeEnv(env);
 }
 
-/* sender 侧 KEEP_ALIVE_PROBE 发送完成 CQE: 释放 ctrl 槽 */
-TEST_F(UrmaAliveManagerTest, HandleCqe_ProbeSendDone_ReleasesCtrlSlot)
+/* sender 侧 KEEP_ALIVE_PROBE 发送完成 CQE: SEND_IMM 零 payload 不占 send_buf,
+ * CQE 无本地副作用走兜底 continue, 全程无 ctrl 槽占用/释放 */
+TEST_F(UrmaAliveManagerTest, HandleCqe_ProbeSendDone_ZeroPayloadNoCtrlSlot)
 {
     auto mgr = MakeRef<UrmaAliveManager>();
     auto env = MakeProbeReadySocket();
@@ -679,15 +682,16 @@ TEST_F(UrmaAliveManagerTest, HandleCqe_ProbeSendDone_ReleasesCtrlSlot)
     env.sock->alive_Info_ = MakeRef<UrmaAliveInfo>();
     RegisterProbeSocket(env);
 
-    /* 先真实发一个探测包占用 ctrl 槽 (imm 中的 buffer_offset 即释放载体) */
+    /* 真实发一个探测包: 零 payload SEND_IMM, 不占 send_buf */
     ASSERT_EQ(UBS_OK, mgr->SendProbePacket(RefConvert<UrmaSocket, Socket>(env.sock).Get()));
-    ASSERT_GT(env.sock->send_buf_->Used(), 0u);
-    const WriteImmData imm{g_lastNotifyData.load()};
+    ASSERT_EQ(0u, env.sock->send_buf_->Used());
 
-    auto cr = MakeSenderCtrlDoneCqe(KEEP_ALIVE_PROBE, imm.ubsocket.buffer_offset, TEST_FD, env.sock->CqeGeneration());
+    /* 发送完成 CQE 到达: 无本地副作用走兜底 continue, send_buf 仍为 0 */
+    auto cr = MakeSenderCtrlDoneCqe(KEEP_ALIVE_PROBE, 0, TEST_FD, env.sock->CqeGeneration());
     UrmaBackend::Instance().HandleCqe(0, 1, &cr);
-    EXPECT_EQ(0u, env.sock->send_buf_->Used()); /* 发送完成应释放 ctrl 槽 */
+    EXPECT_EQ(0u, env.sock->send_buf_->Used());
 
+    ArraySet<Socket>::GetInstance().OverrideItem(TEST_FD, nullptr);
     DestroyProbeEnv(env);
 }
 

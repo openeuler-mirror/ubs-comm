@@ -88,6 +88,12 @@ public:
         return jetty_->PostWriteImm(rw, userCtx, completeEnable);
     }
 
+    ALWAYS_INLINE urma_status_t PostSendImm(const urma_send_wr_t &sendWr, uint64_t userCtx,
+                                            uint32_t completeEnable = 0) noexcept override
+    {
+        return jetty_->PostSendImm(sendWr, userCtx, completeEnable);
+    }
+
 private:
     const UrmaJettyPtr jetty_; /* physical jetty, owns the hardware resource incl. its jfs and jfr */
 };
