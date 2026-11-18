@@ -734,8 +734,9 @@ static urma_status_t MockPostSendWrCapture(urma_jetty_t *, urma_jfs_wr_t *wr, ur
 {
     if (wr != nullptr) {
         g_postSendWrCalls++;
-        g_lastNotifyData = wr->rw.notify_data;
         g_lastWrOpcode = static_cast<uint8_t>(wr->opcode);
+        /* SEND_IMM 的立即数在 send.imm_data, WRITE_IMM 在 rw.notify_data (union 不同偏移) */
+        g_lastNotifyData = (wr->opcode == URMA_OPC_SEND_IMM) ? wr->send.imm_data : wr->rw.notify_data;
     }
     return URMA_SUCCESS;
 }
@@ -752,19 +753,19 @@ static urma_cr_t MakeCloseSendCqe(uint64_t seq_no, int fd)
     urma_cr_t cr = {};
     cr.status = URMA_CR_SUCCESS;
     cr.flag.bs.s_r = 0; /* sender side */
-    cr.opcode = URMA_CR_OPC_WRITE_WITH_IMM;
+    cr.opcode = URMA_CR_OPC_SEND_WITH_IMM;
     cr.user_ctx = SenderCRContext{CLOSE_NOTIFY, seq_no, fd, 0}.value;
     return cr;
 }
 
-/* 构造 SHUTDOWN 发送完成 CQE: seq_no 字段携带 1KB 单元的 buffer offset (ctrl 占用释放载体) */
-static urma_cr_t MakeShutdownSendCqe(uint64_t buf_offset_units, int fd, uint16_t gen)
+/* 构造 SHUTDOWN 发送完成 CQE: 零 payload SEND_IMM 不占 send_buf, seq_no 字段仅承载 ctrl 序号 */
+static urma_cr_t MakeShutdownSendCqe(uint64_t seq_no, int fd, uint16_t gen)
 {
     urma_cr_t cr = {};
     cr.status = URMA_CR_SUCCESS;
     cr.flag.bs.s_r = 0; /* sender side */
-    cr.opcode = URMA_CR_OPC_WRITE_WITH_IMM;
-    cr.user_ctx = SenderCRContext{SHUTDOWN_NOTIFY, buf_offset_units, fd, gen}.value;
+    cr.opcode = URMA_CR_OPC_SEND_WITH_IMM;
+    cr.user_ctx = SenderCRContext{SHUTDOWN_NOTIFY, seq_no, fd, gen}.value;
     return cr;
 }
 
@@ -959,7 +960,7 @@ TEST_F(UrmaSocketTest, PostCloseToPeer_Behavior)
         int expect_hold;        /* -1: 不校验; 0/1: HasPendingClose 期望值 */
     };
     static const CloseBehaviorCase cases[] = {
-        /* 已建链+jetty 且无在途占用: 立即 post CLOSE write_imm */
+        /* 已建链+jetty 且无在途占用: 立即 post CLOSE send_imm */
         {"bound_posts_close_imm", true, 0, false, 0, 0, 0, false, 1, true, -1, -1},
         /* 有在途占用: 限时 drain, 对端 ACK 释放后 post */
         {"in_flight_posts_after_drain", true, 200, false, 0, 1024, 10 * 1000, false, 1, true, -1, -1},
@@ -1022,7 +1023,7 @@ TEST_F(UrmaSocketTest, PostCloseToPeer_Behavior)
         EXPECT_EQ(c.expect_post_count > 0, ret);
         EXPECT_EQ(c.expect_post_count, g_postSendWrCalls);
         if (c.expect_close_imm) {
-            EXPECT_EQ(URMA_OPC_WRITE_IMM, static_cast<int>(g_lastWrOpcode));
+            EXPECT_EQ(URMA_OPC_SEND_IMM, static_cast<int>(g_lastWrOpcode));
             WriteImmData imm{g_lastNotifyData};
             EXPECT_EQ(CLOSE, imm.ubsocket.opcode); /* imm 携带 CLOSE opcode */
         }
@@ -1514,7 +1515,7 @@ TEST_F(UrmaSocketTest, Shutdown_EntryAndFlags)
         int expect_rc;
         int expect_errno; /* -1: 不校验 errno */
         int expect_post_count;
-        bool expect_wr_opcode; /* 校验 WR opcode == URMA_OPC_WRITE_IMM */
+        bool expect_wr_opcode; /* 校验 WR opcode == URMA_OPC_SEND_IMM */
         bool expect_imm_shutdown;
         bool expect_write_flag;
         bool expect_read_flag;
@@ -1551,7 +1552,7 @@ TEST_F(UrmaSocketTest, Shutdown_EntryAndFlags)
         }
         EXPECT_EQ(c.expect_post_count, g_postSendWrCalls);
         if (c.expect_wr_opcode) {
-            EXPECT_EQ(URMA_OPC_WRITE_IMM, static_cast<int>(g_lastWrOpcode));
+            EXPECT_EQ(URMA_OPC_SEND_IMM, static_cast<int>(g_lastWrOpcode));
         }
         if (c.expect_imm_shutdown) {
             WriteImmData imm{g_lastNotifyData};
@@ -1619,8 +1620,9 @@ TEST_F(UrmaSocketTest, Shutdown_IOGating)
     }
 }
 
-/* SHUTDOWN 发送 CQE: 释放 1KB ctrl 占用 (socket 存活, 不释放会导致后续 linger close drain 空等) */
-TEST_F(UrmaSocketTest, Shutdown_Wr_SendCqe_ReleasesCtrlBuf)
+/* SHUTDOWN 走 SEND_WITH_IMM 零 payload: 不分配 send_buf 槽, 发送 CQE 到达前后
+ * send_buf 占用恒为 0 (无 ctrl 槽需释放), socket 仍存活 */
+TEST_F(UrmaSocketTest, Shutdown_Wr_SendImm_NoSendBufOccupation)
 {
     auto env = MakeBoundCloseEnv();
     auto sock = RefConvert<UrmaSocket, Socket>(env.sock);
@@ -1629,14 +1631,16 @@ TEST_F(UrmaSocketTest, Shutdown_Wr_SendCqe_ReleasesCtrlBuf)
     g_postSendWrCalls = 0;
     UrmaApi::urma_post_jetty_send_wr_ptr = MockPostSendWrCapture;
     ASSERT_EQ(0, env.sock->Shutdown(SHUT_WR));
+    ASSERT_EQ(1, g_postSendWrCalls);
 
+    /* SEND_IMM 零 payload: imm 仅携带 SHUTDOWN opcode, 全程不占 send_buf */
+    EXPECT_EQ(URMA_OPC_SEND_IMM, static_cast<int>(g_lastWrOpcode));
     WriteImmData imm{g_lastNotifyData};
-    const auto buf_offset_units = static_cast<uint64_t>(imm.ubsocket.buffer_offset);
-    EXPECT_EQ(static_cast<uint64_t>(UrmaCtrlOnlyBufSize(UrmaSetting::URMA_SND_BUFF_ALLOC_UNIT)),
-              env.sock->send_buf_->Used()); /* ctrl 占用 */
+    EXPECT_EQ(SHUTDOWN, imm.ubsocket.opcode);
+    EXPECT_EQ(0U, env.sock->send_buf_->Used());
 
-    /* WR 上屏: 发送 CQE 到达 → 释放 ctrl 占用 */
-    auto cr = MakeShutdownSendCqe(buf_offset_units, TEST_FD, env.sock->CqeGeneration());
+    /* WR 上屏: 发送 CQE 到达, 无本地副作用走兜底 continue, send_buf 保持 0 */
+    auto cr = MakeShutdownSendCqe(0, TEST_FD, env.sock->CqeGeneration());
     UrmaBackend::Instance().HandleCqe(0, 1, &cr);
     EXPECT_EQ(0U, env.sock->send_buf_->Used());
 

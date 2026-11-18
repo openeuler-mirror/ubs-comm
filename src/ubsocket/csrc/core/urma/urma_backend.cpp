@@ -884,26 +884,8 @@ Result UrmaBackend::HandleCqe(uint32_t flags, int cr_count, urma_cr_t *cr)
                     ReleasePendingClose(cr_context.fd);
                     continue;
                 }
-                if (cr_context.type == SHUTDOWN_NOTIFY || cr_context.type == KEEP_ALIVE_PROBE) {
-                    // release the ctrl slot
-                    auto sock = ArraySet<Socket>::GetInstance().GetItem(cr_context.fd);
-                    if (UNLIKELY(sock == nullptr || sock->Type() != SocketType::SOCK_TYPE_URMA)) {
-                        LogInvalidFd(static_cast<int>(cr_context.fd), sock.Get(), "ctrl_send");
-                        continue;
-                    }
-                    auto urma_sock = RefStaticCastToRaw<UrmaSocket>(sock);
-                    if (UNLIKELY(cr_context.gen != urma_sock->CqeGeneration())) {
-                        /* fd 复用后世代不同: 旧连接的 ctrl 完成 CQE 不得在新 socket 上
-                         * 按其 seq_no 释放 ctrl 槽, 否则会污染新连接的 send_buf_ 记账 */
-                        UBS_VLOG_WARN(
-                            "drop ctrl-send-done cqe for fd(%d) gen mismatch: ctx_gen=%u cur_gen=%u seq_no=%u",
-                            static_cast<int>(cr_context.fd), static_cast<unsigned>(cr_context.gen),
-                            static_cast<unsigned>(urma_sock->CqeGeneration()), cr_context.seq_no);
-                        continue;
-                    }
-                    urma_sock->OnPostCtrlOnlyNotificationFinished(cr_context.seq_no);
-                    continue;
-                }
+                /* SHUTDOWN_NOTIFY/KEEP_ALIVE_PROBE 走零 payload SEND_IMM, 发送 CQE 无资源
+                 * 释放、无状态推进, 与其他无需本地完成处理的 type 一并在此兜底丢弃。 */
                 if (cr_context.type != READ_DATA_REQUEST) {
                     continue;
                 }

@@ -244,8 +244,6 @@ public:
     /* shutdown(how) half-close — SHUT_WR posts a SHUTDOWN notification to the peer,
      * SHUT_RD gates local reads. return 0 on success, -1 with errno (EINVAL/ENOTCONN) */
     int Shutdown(int how) noexcept override;
-    /* SHUTDOWN WR flushed (send CQE) — release the ctrl slot; */
-    void OnPostCtrlOnlyNotificationFinished(uint64_t buf_offset_units) noexcept;
 
     bool PostCloseToPeer(int timeout_ms = -1) noexcept override;
 

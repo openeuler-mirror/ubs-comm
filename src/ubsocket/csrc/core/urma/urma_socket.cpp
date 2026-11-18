@@ -279,53 +279,28 @@ Result UrmaSocket::PostCtrlOnlyNotification(IOOpcode opcode, OneSideSenderType n
         return UBS_ERROR;
     }
 
-    const uint64_t unit = UrmaSetting::URMA_SND_BUFF_ALLOC_UNIT;
-    const uint64_t need_size = UrmaCtrlOnlyBufSize(unit);
-    uint64_t buf_offset = 0;
-    const uint64_t real_size = send_buf_->Allocate(need_size, need_size, buf_offset);
-    if (real_size < need_size) {
-        UBS_SLOG_ERR("UrmaSocket(" << raw_socket_ << "): allocate send buf for ctrl notification failed");
-        return UBS_ERROR;
-    }
-
-    /* 与 WRITE_IN_BAND 一致的 sge/post 范式, 仅 opcode 不同 */
-    urma_sge_t src_sge = {};
-    src_sge.addr = send_buf_addr_ + buf_offset;
-    src_sge.len = static_cast<uint32_t>(real_size);
-    src_sge.tseg = local_ctrl_target_seg_;
-    urma_sge_t dst_sge = {};
-    dst_sge.addr = rmt_recv_buf_addr_ + buf_offset;
-    dst_sge.len = static_cast<uint32_t>(real_size);
-    dst_sge.tseg = nullptr;
-    dst_sge.user_tseg = &remote_user_tseg;
-
+    /* 零 payload SEND_WITH_IMM: 不占 send_buf, 仅 imm 上线; 对端只消费
+     * imm.ubsocket.opcode, 其余位域无消费者, 构造时置 0。 */
     auto seq_no = g_ctrl_seq_gen.fetch_add(1, std::memory_order_relaxed);
-    auto *head = reinterpret_cast<UrmaMessageHead *>(send_buf_addr_ + buf_offset);
-    head->request_id = (static_cast<uint64_t>(raw_socket_) << 32) | (seq_no & 0xFFFFFFFFUL);
-    head->sequence_no = seq_no;
-    head->message_size = 0; /* 无 payload, 接收方仅消费 imm opcode */
+    WriteImmData imm_data{opcode, 0, 0, 0};
 
-    urma_rw_wr_t rw = {};
-    rw.src.sge = &src_sge;
-    rw.src.num_sge = 1;
-    rw.dst.sge = &dst_sge;
-    rw.dst.num_sge = 1;
-    rw.target_hint = 0;
-    rw.notify_data = WriteImmData{opcode, buf_offset / unit}.data;
+    urma_sg_t src_sg = {};
+    src_sg.num_sge = 0;
+    urma_send_wr_t send_wr = {};
+    send_wr.src = src_sg;
+    send_wr.target_hint = 0;
+    send_wr.imm_data = imm_data.data;
 
-    /* ctx 第二字段语义随 notify 类型: CLOSE→seq_no (CQE 侧仅按 fd 释放 hold),
-     * 其他→buf_offset_units (CQE 侧据此 Release ctrl 槽, 不释放会在后续
-     * linger close 的 drain 检查中空等到超时) */
-    const uint64_t ctx_arg = (notify == CLOSE_NOTIFY) ? seq_no : (buf_offset / unit);
-    const auto user_ctx = SenderCRContext{notify, ctx_arg, raw_socket_, cqe_generation_}.value;
-    UBS_VLOG_TRACE("urma_socket_message: socket(%d) send ctrl notification (opcode %u, imm off %u)", raw_socket_,
-                   static_cast<unsigned>(opcode), static_cast<unsigned>(buf_offset / unit));
+    /* user_ctx 供本地发送 CQE 路由: CLOSE 凭 fd 释放 pending-close hold,
+     * SHUTDOWN/KEEP_ALIVE 仅做世代校验、无资源释放。 */
+    const auto user_ctx = SenderCRContext{notify, seq_no, raw_socket_, cqe_generation_}.value;
+    UBS_VLOG_TRACE("urma_socket_message: socket(%d) send ctrl notification (opcode %u) via send_imm", raw_socket_,
+                   static_cast<unsigned>(opcode));
 
-    auto urma_ret = jetty_->PostWriteImm(rw, user_ctx, 1);
+    auto urma_ret = jetty_->PostSendImm(send_wr, user_ctx, 1);
     if (urma_ret != URMA_SUCCESS) {
-        send_buf_->Release(buf_offset, real_size);
         UBS_SLOG_ERR("[URMA_API] UrmaSocket(" << raw_socket_
-                                              << "): post ctrl notification write_imm failed, ret=" << urma_ret);
+                                              << "): post ctrl notification send_imm failed, ret=" << urma_ret);
         return UBS_ERROR;
     }
     return UBS_OK;
@@ -456,15 +431,6 @@ Result UrmaSocket::PostShutdownWriteToPeer() noexcept
     }
 
     return PostCtrlOnlyNotification(SHUTDOWN, SHUTDOWN_NOTIFY);
-}
-
-void UrmaSocket::OnPostCtrlOnlyNotificationFinished(uint64_t buf_offset_units) noexcept
-{
-    // 释放 ctrl 占用
-    if (send_buf_ != nullptr) {
-        send_buf_->Release(buf_offset_units * UrmaSetting::URMA_SND_BUFF_ALLOC_UNIT,
-                           UrmaCtrlOnlyBufSize(UrmaSetting::URMA_SND_BUFF_ALLOC_UNIT));
-    }
 }
 
 void UrmaSocket::OnPeerShutdownWrite() noexcept

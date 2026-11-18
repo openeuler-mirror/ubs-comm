@@ -303,8 +303,9 @@ TEST_F(UrmaBackendTest, HandleCqeDispatchesValidSocketAndErrorPaths)
     free(dummyJetty);
 }
 
-/* 世代号校验负向用例: gen 不匹配(CqeGeneration()+1)的晚到 CQE 必须在三处分发点
- * (read-done / recv-imm / ctrl-send-done)被丢弃, 防止后续重构误删校验或调换顺序 */
+/* 世代号校验负向用例: gen 不匹配(CqeGeneration()+1)的晚到 CQE 必须在有效分发点
+ * (read-done / recv-imm)被丢弃; ctrl 类发送 CQE 无本地副作用, 走兜底 continue。
+ * 防止后续重构误删校验或调换顺序。 */
 TEST_F(UrmaBackendTest, HandleCqeDropsStaleGenerationCqes)
 {
     constexpr int fd = 778;
@@ -321,10 +322,10 @@ TEST_F(UrmaBackendTest, HandleCqeDropsStaleGenerationCqes)
 
     const uint16_t staleGen = static_cast<uint16_t>((urmaSocket->CqeGeneration() + 1) & 0x3FF);
 
-    /* 三个 never 期望: 任一分支漏做世代校验, TearDown 的 verify 即失败 */
+    /* 两个 never 期望: read-done / recv-imm 任一分支漏做世代校验, TearDown 的 verify 即失败。
+     * crs[2] 的 SHUTDOWN 走兜底丢弃, 同时反向验证它不会被误路由到 read-done 触发 DataReadFinished。 */
     MOCKER_CPP(&UrmaSocket::DataReadFinished).expects(never());
     MOCKER_CPP(&UrmaSocket::PostEmptyRecvWorkerRecords).expects(never());
-    MOCKER_CPP(&UrmaSocket::OnPostCtrlOnlyNotificationFinished).expects(never());
 
     urma_cr_t crs[3]{};
     /* read-done 分支: gen 不匹配丢弃 */
@@ -338,9 +339,11 @@ TEST_F(UrmaBackendTest, HandleCqeDropsStaleGenerationCqes)
     crs[1].user_ctx = SenderCRContext{CTRL_DATA_RECEiVE, 0, fd, staleGen}.value;
     WriteImmData imm{CLOSE, 0};
     crs[1].imm_data = imm.data;
-    /* ctrl-send-done 分支(SHUTDOWN): gen 不匹配丢弃, 不按 seq_no 释放 ctrl 槽 */
+    /* SHUTDOWN 发送 CQE: 零 payload SEND_IMM 无本地副作用, 无论 gen 是否匹配都走兜底
+     * continue; 此处用 staleGen 反向验证它不会被误路由到 read-done 分支。 */
     crs[2].status = URMA_CR_SUCCESS;
     crs[2].flag.bs.s_r = 0;
+    crs[2].opcode = URMA_CR_OPC_SEND_WITH_IMM;
     crs[2].user_ctx = SenderCRContext{SHUTDOWN_NOTIFY, 2, fd, staleGen}.value;
     EXPECT_EQ(UBS_OK, backend_->HandleCqe(0, 3, crs));
 
