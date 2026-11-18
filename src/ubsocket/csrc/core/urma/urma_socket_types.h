@@ -123,11 +123,6 @@ union WriteImmData {
     }
 };
 
-/* 回执 imm 的 urma_reserved 域 (44 bit) 携带发送侧消息 seq: 接收方回执时从槽位
- * head 取 seq 盖章, 发送方据此查在途登记表做回执身份校验。登记 key 与盖章值必须
- * 使用同一掩码, 避免位宽不一致导致查表错配。 */
-constexpr uint64_t URMA_IMM_ACK_SEQ_MASK = (1ULL << 44) - 1;
-
 enum IOOpcode : uint8_t {
     PRE_WRITE = 0,         /* pre-write: trigger receiver to RDMA_READ */
     POST_WRITE = 1,        /* post-write: trigger sender to release send_buf and un-reference blocks */

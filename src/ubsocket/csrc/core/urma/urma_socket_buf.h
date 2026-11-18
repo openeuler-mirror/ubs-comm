@@ -90,18 +90,16 @@ using UrmaSockBufPtr = Ref<UrmaSockBuf>;
 /**
  * @brief Lock-free ring buffer allocator for URMA socket buffers
  *
- * Ring Buffer + Bitmap based multi-allocator single-reclaimer lock-free allocator.
+ * Ring Buffer + Bitmap based SPSC (single-allocator single-reclaimer) lock-free allocator.
  *
  * ## Design points
  * - **Coordinate system**: alloc_tail_ / reclaim_tail_ use logical offsets (monotonic uint64_t),
  *   physical offset = logical_pos & cap_mask_
- * - **Lock-free principle**: alloc_tail_ is advanced via CAS on alloc_tail_atomic_, so multiple
- *   producers (app WriteV thread, AliveManager thread, poller thread) can allocate concurrently
- *   without ever obtaining the same offset; Reclaimer owns bitmap + reclaim_tail_;
- *   reclaim_tail_ one-way sync to Allocator
+ * - **Lock-free principle**: Allocator owns alloc_tail_ + never touches bitmap; Reclaimer owns
+ *   bitmap + reclaim_tail_; alloc_tail_atomic_ one-way sync to Reclaimer, reclaim_tail_ one-way sync to Allocator
  * - **Allocation granularity**: 64B chunk, size rounded up to 64B boundary
  * - **Capacity constraint**: capacity must be power-of-2 and 64B-aligned, max 4MB
- * - **Memory layout**: alloc_tail_atomic_ / reclaim_tail_ on independent cache lines
+ * - **Memory layout**: alloc_tail_ / alloc_tail_atomic_ / reclaim_tail_ each on independent cache lines
  *   to eliminate false sharing
  */
 class UrmaSockRingBuf : public UrmaSockBuf {
@@ -139,10 +137,13 @@ private:
     /** Clear the release flag for the chunk at logical_pos */
     void ClearChunk(uint64_t logical_pos) noexcept;
 
-    // ---- Allocator domain (cache line 0, CAS-advanced by multiple producers) ----
+    // ---- Allocator domain (cache line 0) ----
+    alignas(64) uint64_t alloc_tail_{0};
+
+    // ---- Reclaimer-visible copy of alloc_tail_ (cache line 1) ----
     alignas(64) std::atomic<uint64_t> alloc_tail_atomic_{0};
 
-    // ---- Reclaimer domain (cache line 1) ----
+    // ---- Reclaimer domain (cache line 2) ----
     alignas(64) std::atomic<uint64_t> reclaim_tail_{0};
 
     // ---- Read-only (cache line 3) ----

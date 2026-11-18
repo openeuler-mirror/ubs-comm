@@ -140,9 +140,6 @@ void UrmaSocket::UnInitialize() noexcept
     /* 重量级传输资源销毁(detach + reaper)不在此线程同步执行：server 侧析构常发生在 brpc
      * worker 线程上，同步 delete jetty/jfr/jfs 会长时间占住 worker，饿死 epoll/读线程。 */
     DeferDestroyUrmaResources();
-    /* 连接销毁: 摘除全部在途登记并释放未决 block_refs (错误断链时回执不再到达)。
-     * 登记表是纯 CPU 侧轻量状态, 与异步化的 jetty/jfr/jfs 销毁无关, 可同步清理 */
-    ClearPendingTxMsgs();
     alive_Info_ = nullptr;
 
     if (event_fd_ >= 0) {
@@ -639,83 +636,28 @@ void UrmaSocket::HandlePreWrite(const WriteImmData &imm)
     PROF_END(_URMA_IMM_REACH_PROC, true);
 }
 
-/* ===================== 回执身份校验: 在途消息登记表 ===================== */
-
-void UrmaSocket::TrackPendingTxMsg(uint64_t seq, uint64_t offset, uint32_t size, void *user_ctx) noexcept
-{
-    std::lock_guard<std::mutex> guard(tx_pending_mutex_);
-    tx_pending_msgs_[seq & URMA_IMM_ACK_SEQ_MASK] =
-        UrmaTxPendingMsg{offset, size, user_ctx, (ubsocket_prof_enabled != 0) ? ubsocket_get_timeNs() : 0};
-}
-
-void UrmaSocket::UntrackPendingTxMsg(uint64_t seq) noexcept
-{
-    std::lock_guard<std::mutex> guard(tx_pending_mutex_);
-    (void)tx_pending_msgs_.erase(seq & URMA_IMM_ACK_SEQ_MASK);
-}
-
-bool UrmaSocket::TakePendingTxMsg(uint64_t seq, uint64_t offset, UrmaTxPendingMsg &out) noexcept
-{
-    std::lock_guard<std::mutex> guard(tx_pending_mutex_);
-    auto it = tx_pending_msgs_.find(seq & URMA_IMM_ACK_SEQ_MASK);
-    if (it == tx_pending_msgs_.end()) {
-        UBS_VLOG_ERR("socket(%d) drop ack: seq(%lu) offset(%lu) has no pending entry", raw_socket_, seq, offset);
-        return false;
-    }
-    if (it->second.offset != offset) {
-        /* 错配不摘除: 该 seq 的真实回执仍可能随后到达 */
-        UBS_VLOG_ERR("socket(%d) drop ack: seq(%lu) offset(%lu) mismatches pending offset(%lu)", raw_socket_, seq,
-                     offset, it->second.offset);
-        return false;
-    }
-    out = it->second;
-    (void)tx_pending_msgs_.erase(it);
-    return true;
-}
-
-void UrmaSocket::ClearPendingTxMsgs() noexcept
-{
-    std::lock_guard<std::mutex> guard(tx_pending_mutex_);
-    for (auto &entry : tx_pending_msgs_) {
-        auto *block_refs_ptr = static_cast<std::vector<BlockRef> *>(entry.second.user_ctx);
-        if (block_refs_ptr == nullptr) {
-            continue;
-        }
-        for (auto &block_ref : *block_refs_ptr) {
-            block_ref.block->DecRef();
-        }
-        delete block_refs_ptr;
-    }
-    tx_pending_msgs_.clear();
-}
-
 void UrmaSocket::HandlePostWrite(const WriteImmData &imm)
 {
-    /* 回执身份校验: 按 imm 携带的 seq 查在途登记表并比对 offset (槽位 head 已被回执
-     * DMA 覆盖, 不可信); 查无/错配的迟到、重复、错位回执直接丢弃, 不触碰 send_buf
-     * 槽位与 block_refs, 根治槽位复用后的二次释放 (free: invalid pointer)。 */
-    UrmaTxPendingMsg msg{};
-    const uint64_t send_offset =
-        static_cast<uint64_t>(imm.ubsocket.buffer_offset) * UrmaSetting::URMA_SND_BUFF_ALLOC_UNIT;
-    if (UNLIKELY(!TakePendingTxMsg(imm.ubsocket.urma_reserved, send_offset, msg))) {
-        return;
-    }
+    const auto send_offset = static_cast<uint64_t>(imm.ubsocket.buffer_offset) * UrmaSetting::URMA_SND_BUFF_ALLOC_UNIT;
     if (UNLIKELY(send_offset + sizeof(UrmaCtrlMessage) > send_buf_size_)) {
-        UBS_VLOG_ERR("socket(%d) drop ack: offset(%llu) outside send buffer", raw_socket_,
+        UBS_VLOG_ERR("socket fd(%d) receive invalid resp imm(opcode: %u, off:%u) off_by_bytes: %llu", raw_socket_,
+                     static_cast<unsigned>(imm.ubsocket.opcode), static_cast<unsigned>(imm.ubsocket.buffer_offset),
                      static_cast<unsigned long long>(send_offset));
         return;
     }
-    UBS_VLOG_TRACE("urma_socket_message: socket(%d) recv resp write_imm(%u:%u) seq(%lu)", raw_socket_,
+    auto req = reinterpret_cast<UrmaCtrlMessage *>(send_buf_addr_ + send_offset);
+    UBS_VLOG_TRACE("urma_socket_message: socket(%d) recv resp write_imm(%u:%u) req_id(%lu) seq(%lu)", raw_socket_,
                    static_cast<unsigned>(imm.ubsocket.opcode), static_cast<unsigned>(imm.ubsocket.buffer_offset),
-                   imm.ubsocket.urma_reserved);
+                   req->head.request_id, req->head.sequence_no);
     if (ubsocket_prof_enabled != 0) {
-        PROF_RECORD(URMA_FULL_IO_LARGE, ubsocket_get_timeNs() - msg.trace_time, true);
+        auto used = ubsocket_get_timeNs() - req->head.trace_time;
+        PROF_RECORD(URMA_FULL_IO_LARGE, used, true);
     }
-    /* 先从登记表取走 user_ctx 再 Release: Release 后发送方即可复用该槽位, 不得再访问槽位内容 */
-    auto block_refs_ptr = static_cast<std::vector<BlockRef> *>(msg.user_ctx);
-    if (send_buf_ != nullptr && msg.size > 0) {
-        send_buf_->Release(msg.offset, msg.size);
-        NotifyWritable(); /* wake blocking writev waiters */
+    auto block_refs_ptr = reinterpret_cast<std::vector<BlockRef> *>(req->head.user_ctx);
+    // Finish accessing the control slot before Release allows the sender to reuse it.
+    req->head.user_ctx = 0;
+    if (send_buf_ != nullptr && req->head.message_size > 0) {
+        send_buf_->Release(send_offset, req->head.message_size);
     }
 
     if (block_refs_ptr != nullptr) {
@@ -768,27 +710,23 @@ void UrmaSocket::DataReadFinished(uint32_t seq_no)
 
 void UrmaSocket::HandleWriteInBandAck(const WriteImmData &imm)
 {
-    /* 回执身份校验: 同 HandlePostWrite, 按 seq 查在途登记表并比对 offset (inline
-     * 消息的槽位 head 同样会被回执 DMA 覆盖, 不可信), 错位 ACK 直接丢弃。 */
-    UrmaTxPendingMsg msg{};
-    const uint64_t send_offset =
-        static_cast<uint64_t>(imm.ubsocket.buffer_offset) * UrmaSetting::URMA_SND_BUFF_ALLOC_UNIT;
-    if (UNLIKELY(!TakePendingTxMsg(imm.ubsocket.urma_reserved, send_offset, msg))) {
-        return;
-    }
+    const auto send_offset = static_cast<uint64_t>(imm.ubsocket.buffer_offset) * UrmaSetting::URMA_SND_BUFF_ALLOC_UNIT;
     if (UNLIKELY(send_offset + sizeof(UrmaCtrlMessage) > send_buf_size_)) {
-        UBS_VLOG_ERR("socket(%d) drop ack: offset(%llu) outside send buffer", raw_socket_,
+        UBS_VLOG_ERR("socket fd(%d) receive invalid resp imm(opcode: %u, off:%u) off_by_bytes: %llu", raw_socket_,
+                     static_cast<unsigned>(imm.ubsocket.opcode), static_cast<unsigned>(imm.ubsocket.buffer_offset),
                      static_cast<unsigned long long>(send_offset));
         return;
     }
-    UBS_VLOG_TRACE("urma_socket_message: socket(%d) recv resp write_imm(%u:%u) seq(%lu)", raw_socket_,
+    auto req = reinterpret_cast<UrmaCtrlMessage *>(send_buf_addr_ + send_offset);
+    UBS_VLOG_TRACE("urma_socket_message: socket(%d) recv resp write_imm(%u:%u) req_id(%lu) seq(%lu)", raw_socket_,
                    static_cast<unsigned>(imm.ubsocket.opcode), static_cast<unsigned>(imm.ubsocket.buffer_offset),
-                   imm.ubsocket.urma_reserved);
+                   req->head.request_id, req->head.sequence_no);
     if (ubsocket_prof_enabled != 0) {
-        PROF_RECORD(URMA_FULL_IO_INLINE, ubsocket_get_timeNs() - msg.trace_time, true);
+        auto used = ubsocket_get_timeNs() - req->head.trace_time;
+        PROF_RECORD(URMA_FULL_IO_INLINE, used, true);
     }
-    if (send_buf_ != nullptr && msg.size > 0) {
-        send_buf_->Release(msg.offset, msg.size);
+    if (send_buf_ != nullptr && req->head.message_size > 0) {
+        send_buf_->Release(send_offset, req->head.message_size);
         NotifyWritable();
     }
 }

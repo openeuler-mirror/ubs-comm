@@ -641,41 +641,6 @@ TEST_F(UrmaTxOpsTest, WriteV_LargeIo_PostWriteImmFail_ReturnsEagain)
     EXPECT_EQ(EAGAIN, errno);
 }
 
-/*
- * 回执身份校验回滚: post 失败必须 Untrack 在途登记并 Release 槽位 (.seq 首次发送为 0)。
- * 若登记残留, 该 seq 的回执会命中残留条目: 二次 Release + delete 已释放的 block_refs
- * (与 282 全 mesh coredump 同源的慢性泄漏), 用 block 引用计数与记账不变双断言验证。
- */
-TEST_F(UrmaTxOpsTest, WriteV_LargeIo_PostWriteImmFail_RollsBackPendingRegistration)
-{
-    UrmaTxOps tx(TEST_FD);
-    auto sock = MakeTestSocket();
-    auto urma_sock = RefConvert<Socket, UrmaSocket>(sock);
-    UrmaApi::urma_post_jetty_send_wr_ptr = MockPostSendWrFail;
-
-    char *data = AllocIoBlock();
-    memset(data, 'X', 4096);
-    struct iovec iov;
-    iov.iov_base = data;
-    iov.iov_len = 4096;
-
-    errno = 0;
-    uint32_t flags = UBS_IO_FLAG_USE_BRPC_BLOCK;
-    EXPECT_EQ(-1, tx.WriteV(sock, &iov, 1, flags));
-    EXPECT_EQ(EAGAIN, errno);
-    /* 回滚完整: 槽位已 Release, 容量恢复满额 */
-    EXPECT_EQ(SEND_BUF_SIZE, urma_sock->send_buf_->Available());
-
-    /* 无残留登记: 失败消息的 seq(0)/offset(0) 回执到达必须被丢弃。
-     * 若登记泄漏, 此处会命中条目: delete 已释放 vector (崩溃) + block 多次 DecRef (nshared 100→99) */
-    WriteImmData ack{POST_WRITE, 0};
-    ack.ubsocket.urma_reserved = 0;
-    urma_sock->HandleRecvCqe(ack);
-    auto *sent_block = reinterpret_cast<Block *>(g_io_mem); /* AllocIoBlock 在 g_io_mem 起始构造 Block */
-    EXPECT_EQ(100, sent_block->nshared.load());
-    EXPECT_EQ(SEND_BUF_SIZE, urma_sock->send_buf_->Available());
-}
-
 TEST_F(UrmaTxOpsTest, WriteV_LargeIo_AllocFail_ReturnsEagain)
 {
     UrmaTxOps tx(TEST_FD);

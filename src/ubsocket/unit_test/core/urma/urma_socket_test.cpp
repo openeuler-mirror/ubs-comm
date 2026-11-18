@@ -232,22 +232,19 @@ TEST_F(UrmaSocketTest, SendAcknowledgementsReleaseAllocatedBuffer)
     auto rbTreeBuf = MakeRef<UrmaSockRbTreeBuf>(TEST_CAPACITY);
     sock.send_buf_ = RefConvert<UrmaSockRbTreeBuf, UrmaSockBuf>(rbTreeBuf);
 
-    /* 回执需携带发送时登记的 seq (urma_reserved 域), 查表命中且 offset 匹配才释放 */
-    constexpr uint64_t kPostWriteSeq = 100;
     uint64_t offset = UINT64_MAX;
     ASSERT_TRUE(sock.send_buf_->Allocate(TEST_CHUNK, offset));
-    sock.TrackPendingTxMsg(kPostWriteSeq, offset, TEST_CHUNK, nullptr);
-    WriteImmData postAck{POST_WRITE, static_cast<uint32_t>(offset / UrmaSetting::URMA_SND_BUFF_ALLOC_UNIT)};
-    postAck.ubsocket.urma_reserved = kPostWriteSeq;
-    sock.HandleRecvCqe(postAck);
+    auto *message = reinterpret_cast<UrmaCtrlMessage *>(sock.send_buf_addr_ + offset);
+    message->head.message_size = TEST_CHUNK;
+    message->head.user_ctx = 0;
+    sock.HandleRecvCqe(WriteImmData{POST_WRITE, static_cast<uint32_t>(offset / UrmaSetting::URMA_SND_BUFF_ALLOC_UNIT)});
     EXPECT_EQ(TEST_CAPACITY, sock.send_buf_->Available());
 
-    constexpr uint64_t kInBandSeq = 101;
     ASSERT_TRUE(sock.send_buf_->Allocate(TEST_CHUNK, offset));
-    sock.TrackPendingTxMsg(kInBandSeq, offset, TEST_CHUNK, nullptr);
-    WriteImmData inBandAck{WRITE_IN_BAND_ACK, static_cast<uint32_t>(offset / UrmaSetting::URMA_SND_BUFF_ALLOC_UNIT)};
-    inBandAck.ubsocket.urma_reserved = kInBandSeq;
-    sock.HandleRecvCqe(inBandAck);
+    message = reinterpret_cast<UrmaCtrlMessage *>(sock.send_buf_addr_ + offset);
+    message->head.message_size = TEST_CHUNK;
+    sock.HandleRecvCqe(
+        WriteImmData{WRITE_IN_BAND_ACK, static_cast<uint32_t>(offset / UrmaSetting::URMA_SND_BUFF_ALLOC_UNIT)});
     EXPECT_EQ(TEST_CAPACITY, sock.send_buf_->Available());
 }
 
@@ -263,20 +260,9 @@ TEST_F(UrmaSocketTest, SendAcknowledgementsRejectOffsetOutsideSendBuffer)
 
     /* TEST_CAPACITY holds exactly 2 alloc units: slot 2 already starts at the end of the ring */
     const auto outOfRange = static_cast<uint32_t>(TEST_CAPACITY / UrmaSetting::URMA_SND_BUFF_ALLOC_UNIT);
-    /* 无登记: 查表失败直接丢弃, 绝不按 offset 访问 send_buf 槽位 */
     sock.HandleRecvCqe(WriteImmData{POST_WRITE, outOfRange});
     /* 0xFFFF is the wire maximum (16-bit field): 0xFFFF * unit is far beyond the ring */
     sock.HandleRecvCqe(WriteImmData{POST_WRITE, 0xFFFF});
-
-    /* 有登记但 offset 错配: 丢弃且保留登记 (该 seq 的真实回执仍可能随后到达) */
-    constexpr uint64_t kSeq = 7;
-    sock.TrackPendingTxMsg(kSeq, 0, UrmaSetting::URMA_SND_BUFF_ALLOC_UNIT, nullptr);
-    WriteImmData mismatched{POST_WRITE, outOfRange};
-    mismatched.ubsocket.urma_reserved = kSeq;
-    sock.HandleRecvCqe(mismatched);
-    WriteImmData farAway{WRITE_IN_BAND_ACK, 0xFFFF};
-    farAway.ubsocket.urma_reserved = kSeq;
-    sock.HandleRecvCqe(farAway);
     EXPECT_EQ(TEST_CAPACITY, sock.send_buf_->Available());
 }
 
@@ -318,10 +304,6 @@ TEST_F(UrmaSocketTest, HandlePostWritePreservesDescriptorsWhenReleasedSlotIsReus
         refs->front().block = &block;
         oldHead->message_size = messageSize;
         oldHead->user_ctx = reinterpret_cast<uintptr_t>(refs);
-        /* 回执身份校验: user_ctx 取自在途登记表而非槽位 head (head 会被回执 DMA 覆盖),
-         * 登记后即使槽位被回执改写/复用, 释放的仍是最初登记的 block_refs */
-        constexpr uint64_t kSeq = 500;
-        sock->TrackPendingTxMsg(kSeq, oldOffset, messageSize, refs);
         PageBufferInMessage *pages = nullptr;
         g_reuseControlSlot = [&] {
             uint64_t reusedOffset = 0;
@@ -337,11 +319,11 @@ TEST_F(UrmaSocketTest, HandlePostWritePreservesDescriptorsWhenReleasedSlotIsReus
             }
             EXPECT_EQ(reinterpret_cast<void *>(&oldHead->user_ctx), reinterpret_cast<void *>(&pages[page].addr));
         };
-        WriteImmData postAck{POST_WRITE, static_cast<uint32_t>(oldOffset / UrmaSetting::URMA_SND_BUFF_ALLOC_UNIT)};
-        postAck.ubsocket.urma_reserved = kSeq;
-        sock->HandlePostWrite(postAck);
-        /* 槽位已由 HandlePostWrite 释放, 模拟唤醒后的下一次发送复用该槽位 */
-        g_reuseControlSlot();
+        g_releaseRing = ring;
+        MOCKER_CPP_VIRTUAL(static_cast<UrmaSockContinuousBuf *>(sock->send_buf_.Get()), &UrmaSockContinuousBuf::Release)
+            .expects(once())
+            .will(invoke(ReleaseAndReuseControlSlot));
+        sock->HandlePostWrite(WriteImmData{POST_WRITE, oldOffset / UrmaSetting::URMA_SND_BUFF_ALLOC_UNIT});
         g_reuseControlSlot = nullptr;
         g_releaseRing = nullptr;
         GlobalMockObject::verify();
@@ -355,75 +337,6 @@ TEST_F(UrmaSocketTest, HandlePostWritePreservesDescriptorsWhenReleasedSlotIsReus
         EXPECT_EQ(1, block.nshared.load());
         EXPECT_EQ(capacity - messageSize, sock->send_buf_->Available());
     }
-}
-
-/* 复现 282 连接全 mesh 压测 coredump 场景: 槽位复用后到达的迟到/重复回执。
- * 旧实现按槽位 head 盲释放 —— 回执 DMA 会把旧消息 head 写回已复用槽位, 导致已释放的
- * block_refs 被二次 delete (free(): invalid pointer) 且 RingBuf 记账双释放。
- * 回执身份校验: 已摘除登记的 seq 再收到回执一律丢弃, 不重复释放、不二次 delete。 */
-TEST_F(UrmaSocketTest, StaleDuplicateAcksAreDroppedWithoutDoubleRelease)
-{
-    MOCKER(eventfd_write).stubs().will(returnValue(0));
-    UrmaSocket sock(TEST_FD);
-    sock.event_fd_ = 8;
-    sock.send_buf_addr_ = reinterpret_cast<uintptr_t>(g_mock_buf);
-    sock.send_buf_size_ = TEST_CAPACITY;
-    auto rbTreeBuf = MakeRef<UrmaSockRbTreeBuf>(TEST_CAPACITY);
-    sock.send_buf_ = RefConvert<UrmaSockRbTreeBuf, UrmaSockBuf>(rbTreeBuf);
-
-    Block block(nullptr, 0, 2);
-    auto *refs = new std::vector<BlockRef>(1);
-    refs->front().block = &block;
-
-    uint64_t offset = UINT64_MAX;
-    ASSERT_TRUE(sock.send_buf_->Allocate(TEST_CHUNK, offset));
-    constexpr uint64_t kSeq = 42;
-    sock.TrackPendingTxMsg(kSeq, offset, TEST_CHUNK, refs);
-
-    WriteImmData ack{POST_WRITE, static_cast<uint32_t>(offset / UrmaSetting::URMA_SND_BUFF_ALLOC_UNIT)};
-    ack.ubsocket.urma_reserved = kSeq;
-    sock.HandleRecvCqe(ack);
-    EXPECT_EQ(TEST_CAPACITY, sock.send_buf_->Available());
-    EXPECT_EQ(1, block.nshared.load());
-
-    /* 迟到/重复回执: 同一 seq 再次到达 → 查无登记, 不触碰内存 */
-    sock.HandleRecvCqe(ack);
-    EXPECT_EQ(TEST_CAPACITY, sock.send_buf_->Available());
-    EXPECT_EQ(1, block.nshared.load());
-}
-
-/*
- * 连接销毁清理: ClearPendingTxMsgs 摘除全部在途登记, 未决 block_refs DecRef 并 delete
- * (错误断链时回执不再到达, 无清理则泄漏); 清理后到达的回执查无登记一律丢弃。
- */
-TEST_F(UrmaSocketTest, ClearPendingTxMsgsDropsPendingBlockRefsAndLaterAcks)
-{
-    UrmaSocket sock(TEST_FD);
-    sock.event_fd_ = 8;
-    sock.send_buf_addr_ = reinterpret_cast<uintptr_t>(g_mock_buf);
-    sock.send_buf_size_ = TEST_CAPACITY;
-    auto rbTreeBuf = MakeRef<UrmaSockRbTreeBuf>(TEST_CAPACITY);
-    sock.send_buf_ = RefConvert<UrmaSockRbTreeBuf, UrmaSockBuf>(rbTreeBuf);
-
-    Block block(nullptr, 0, 2); /* 初始 2 引用: 发送方持有 1 + 在途登记 1 */
-    auto *refs = new std::vector<BlockRef>(1);
-    refs->front().block = &block;
-
-    uint64_t offset = UINT64_MAX;
-    ASSERT_TRUE(sock.send_buf_->Allocate(TEST_CHUNK, offset));
-    sock.TrackPendingTxMsg(1, offset, TEST_CHUNK, refs);
-    sock.TrackPendingTxMsg(2, 0, TEST_CHUNK, nullptr); /* inline 消息无 block_refs */
-
-    sock.ClearPendingTxMsgs();
-    EXPECT_EQ(1, block.nshared.load()); /* 登记持有的引用已归还, 仅剩发送方持有 */
-    EXPECT_EQ(TEST_CAPACITY - TEST_CHUNK, sock.send_buf_->Available());
-
-    /* 清理后的回执一律丢弃: 不触碰记账 (槽位随整个 send_buf 释放, 不逐个 Release) */
-    WriteImmData ack{POST_WRITE, static_cast<uint32_t>(offset / UrmaSetting::URMA_SND_BUFF_ALLOC_UNIT)};
-    ack.ubsocket.urma_reserved = 1;
-    sock.HandleRecvCqe(ack);
-    EXPECT_EQ(TEST_CAPACITY - TEST_CHUNK, sock.send_buf_->Available());
-    EXPECT_EQ(1, block.nshared.load());
 }
 
 TEST_F(UrmaSocketTest, SegmentExchangeHelpersRejectMissingResourcesAndCommitPeer)

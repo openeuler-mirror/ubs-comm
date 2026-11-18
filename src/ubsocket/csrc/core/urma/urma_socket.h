@@ -11,7 +11,6 @@
 #ifndef UBS_COMM_URMA_SOCKET_H
 #define UBS_COMM_URMA_SOCKET_H
 
-#include <map>
 #include <mutex>
 
 #include "core/ubsocket_socket.h"
@@ -260,17 +259,6 @@ public:
     void HandlePreWrite(const WriteImmData &imm);
     void HandleWriteInBand(const WriteImmData &imm);
     void DataReadFinished(uint32_t seq_no);
-
-    /*
-     * 回执身份校验: 发送路径 (WriteInline/WriteZeroCopy) 在 post 成功前登记在途消息,
-     * 回执 (POST_WRITE/WRITE_IN_BAND_ACK) 按 imm 携带的 seq 查表并比对 offset,
-     * 匹配才释放; 发送失败用 Untrack 回滚; 连接销毁时 Clear 摘除全部残留并释放
-     * 未决 block_refs。
-     */
-    void TrackPendingTxMsg(uint64_t seq, uint64_t offset, uint32_t size, void *user_ctx) noexcept;
-    void UntrackPendingTxMsg(uint64_t seq) noexcept;
-    void ClearPendingTxMsgs() noexcept;
-
     void PostEmptyRecvWorkerRecords(uint32_t count = 1);
     /*
      * JFS (SQ) depth: 220% of the ring slots, capped at the JFS hardware limit (8K). The SQ is
@@ -371,28 +359,6 @@ private:
     void DeferDestroyUrmaResources() noexcept;
     Result DoExchangeSocketResources(bool send_first);
     Result PostShutdownWriteToPeer() noexcept;
-
-    /*
-     * 在途消息登记表条目。回执仅携带 16-bit buffer_offset, 且回执本身的 DMA 会把
-     * 对端 recv_buf 槽位 head 原样写回本端 send_buf 同 offset —— 迟到/重复/错位
-     * 回执会覆盖槽位内容 (含旧消息的 user_ctx 指针), 因此槽位 head 不可作为释放
-     * 依据; 必须按回执 imm 携带的 seq 查本表并比对 offset, 匹配才 Release 并删除
-     * block_refs, 查无或错配一律丢弃, 不触碰内存。
-     */
-    struct UrmaTxPendingMsg {
-        uint64_t offset;      /* send_buf 字节偏移 */
-        uint32_t size;        /* 分配尺寸 (Release 参数) */
-        void *user_ctx;       /* PRE_WRITE: std::vector<BlockRef>*; inline 消息为 nullptr */
-        uintptr_t trace_time; /* 发送时刻 (profiling) */
-    };
-    /* 按 seq 查表并比对 offset, 命中则摘除条目返回 true; 查无/错配返回 false (错配不摘除,
-     * 该 seq 的真实回执仍可能随后到达) */
-    bool TakePendingTxMsg(uint64_t seq, uint64_t offset, UrmaTxPendingMsg &out) noexcept;
-
-    /* 在途消息登记表: seq → 发送参数。写路径登记/摘除, poller 线程回执时消费 */
-    std::mutex tx_pending_mutex_;
-    std::map<uint64_t, UrmaTxPendingMsg> tx_pending_msgs_;
-
     Result PostCtrlOnlyNotification(IOOpcode opcode, OneSideSenderType notify) noexcept;
     bool CanKeepAlive() noexcept;
 
