@@ -16,9 +16,11 @@
 #include <cerrno>
 #include <cstring>
 
+#include "common/ubsocket_defines.h"
 #include "common/ubsocket_global_setting.h"
 #include "common/ubsocket_lock.h"
 #include "core/ubsocket_socket.h"
+#include "core/ubsocket_socket_connector.h"
 #include "core/ubsocket_socket_helper.h"
 #include "ubsocket_sock.h"
 
@@ -79,6 +81,115 @@ public:
         return accept_ret;
     }
 };
+
+/* 记录 OPT/TFO 相关 syscall 的调用次数，用于判定 full_async 下是否发生了 OPT->TFO 降级 */
+static int g_handshakeOptSetsockoptCalls = 0;
+static int g_tfoSetsockoptCalls = 0;
+static int g_sendtoCalls = 0;
+static int g_connectCalls = 0;
+
+/* TCP_UB_SOCKET_HANDSHAKE 返回 ENOPROTOOPT（内核不支持），其余 sockopt 成功 */
+static int MockSetsockoptHandshakeUnsupported(int fd, int level, int optname, const void *optval, socklen_t optlen)
+{
+    (void)fd;
+    (void)optval;
+    (void)optlen;
+    if (level == IPPROTO_TCP && optname == TCP_UB_SOCKET_HANDSHAKE) {
+        ++g_handshakeOptSetsockoptCalls;
+        errno = ENOPROTOOPT;
+        return -1;
+    }
+    if (level == SOL_TCP && optname == TCP_FASTOPEN) {
+        ++g_tfoSetsockoptCalls;
+    }
+    return 0;
+}
+
+/* OPT 探测回 1；TCP_INFO 置 SYN_DATA 让 TFO 分支认为 cookie 命中，避免走 tmp_fd + dup3 重试 */
+static int MockGetsockoptHandshakeProbe(int fd, int level, int optname, void *optval, socklen_t *optlen)
+{
+    (void)fd;
+    if (optval == nullptr || optlen == nullptr) {
+        errno = EINVAL;
+        return -1;
+    }
+    if (level == IPPROTO_TCP && optname == TCP_UB_SOCKET_HANDSHAKE) {
+        *static_cast<int *>(optval) = 1;
+        *optlen = sizeof(int);
+        return 0;
+    }
+    if (level == SOL_TCP && optname == TCP_INFO) {
+        auto *info = static_cast<tcp_info *>(optval);
+        info->tcpi_options = TCPI_OPT_SYN_DATA;
+        *optlen = sizeof(tcp_info);
+        return 0;
+    }
+    errno = ENOPROTOOPT;
+    return -1;
+}
+
+static int MockConnectSuccess(int fd, const struct sockaddr *address, socklen_t address_len)
+{
+    (void)fd;
+    (void)address;
+    (void)address_len;
+    ++g_connectCalls;
+    return 0;
+}
+
+static int MockListenSuccess(int fd, int backlog)
+{
+    (void)fd;
+    (void)backlog;
+    return 0;
+}
+
+static ssize_t MockSendtoSuccess(int fd, const void *buf, size_t len, int flags, const struct sockaddr *to,
+                                 socklen_t tolen)
+{
+    (void)fd;
+    (void)buf;
+    (void)flags;
+    (void)to;
+    (void)tolen;
+    ++g_sendtoCalls;
+    return static_cast<ssize_t>(len);
+}
+
+/* ConnectorOps 派生实现：暴露受保护的 DoConnectViaHandshakeOpt 供 UT 直接驱动 */
+class TestConnectorOps : public ConnectorOps {
+public:
+    explicit TestConnectorOps(int fd)
+    {
+        raw_fd_ = fd;
+    }
+
+    ock::ubs::Result PrepareConnect(int, const struct sockaddr *, socklen_t, const SocketPtr &) override
+    {
+        return UBS_OK;
+    }
+    ock::ubs::Result Negotiate(int, const SocketPtr &) override
+    {
+        return UBS_OK;
+    }
+    ock::ubs::Result CreateSocketResources(SocketPtr &) override
+    {
+        return UBS_OK;
+    }
+    void DestroySocketResources() override {}
+
+    ock::ubs::Result CallDoConnectViaHandshakeOpt(const SocketPtr &sock, const struct sockaddr *address,
+                                                  socklen_t address_len)
+    {
+        return DoConnectViaHandshakeOpt(sock, address, address_len);
+    }
+
+protected:
+    ock::ubs::Result BuildTfoPayload(uint8_t *, int &, const SocketPtr &) override
+    {
+        return UBS_OK;
+    }
+};
 } // namespace
 
 class UbsocketSockPosixTest : public ::testing::Test {
@@ -93,11 +204,18 @@ protected:
         GlobalSetting::UBS_DIRECT_IO_ENABLE = false;
         /* 同步建链：绕过 async 分支（其内部依赖 LibcApi::fcntl，variadic 不可 mock） */
         GlobalSetting::UBS_CONNECTS_MODE = ConnMode::SYNC;
+        GlobalSetting::UBS_HAND_SHAKE_MODE = UBHandshakeMode::UB_SOCK_OPT;
         LockRegistry::RegisterDefaultOps();
         ArraySet<Socket>::GetInstance().Init();
         (void)LibcApi::Load(); /* 先置 LOADED=true，防止后续 ENSURE_LOADED 覆盖已装的 mock _ptr */
         LibcApi::close_ptr = MockCloseSuccess;
         LibcApi::fcntl_ptr = MockFcntlBlocking;
+        /* 保存真实入口：LibcApi::Load() 在 LOADED=true 时是空操作，TearDown 必须显式还原 */
+        saved_setsockopt_ptr_ = LibcApi::setsockopt_ptr;
+        saved_getsockopt_ptr_ = LibcApi::getsockopt_ptr;
+        saved_connect_ptr_ = LibcApi::connect_ptr;
+        saved_listen_ptr_ = LibcApi::listen_ptr;
+        saved_sendto_ptr_ = LibcApi::sendto_ptr;
     }
 
     void TearDown() override
@@ -107,7 +225,19 @@ protected:
         ArraySet<Socket>::GetInstance().ReleaseAll();
         LibcApi::close_ptr = nullptr;
         LibcApi::fcntl_ptr = nullptr;
+        LibcApi::setsockopt_ptr = saved_setsockopt_ptr_;
+        LibcApi::getsockopt_ptr = saved_getsockopt_ptr_;
+        LibcApi::connect_ptr = saved_connect_ptr_;
+        LibcApi::listen_ptr = saved_listen_ptr_;
+        LibcApi::sendto_ptr = saved_sendto_ptr_;
     }
+
+protected:
+    setsockopt_api saved_setsockopt_ptr_ = nullptr;
+    getsockopt_api saved_getsockopt_ptr_ = nullptr;
+    connect_api saved_connect_ptr_ = nullptr;
+    listen_api saved_listen_ptr_ = nullptr;
+    sendto_api saved_sendto_ptr_ = nullptr;
 };
 
 /* connect：内层返回 UBS_ERROR 且已设置 errno（如 urma 转换层 Convert 产物）→ 对外层返回 -1，errno 保留内层设置值 */
@@ -248,4 +378,96 @@ TEST_F(UbsocketSockPosixTest, Accept_NotRegisteredFd_ReturnsMinusOneEbadf)
     int ret = UB_API_WRAP(accept)(TEST_FD, nullptr, nullptr);
     EXPECT_EQ(-1, ret);
     EXPECT_EQ(EBADF, errno);
+}
+
+/* server listen：full_async 下 OPT 不可用不做 OPT->TFO 降级，握手模式与监听方式都保持不变 */
+TEST_F(UbsocketSockPosixTest, Listen_FullAsyncOptUnsupported_NoTfoFallback)
+{
+    GlobalSetting::UBS_CONNECTS_MODE = ConnMode::FULL_ASYNC;
+    GlobalSetting::UBS_HAND_SHAKE_MODE = UBHandshakeMode::UB_SOCK_OPT;
+    LibcApi::setsockopt_ptr = MockSetsockoptHandshakeUnsupported;
+    LibcApi::listen_ptr = MockListenSuccess;
+    g_handshakeOptSetsockoptCalls = 0;
+    g_tfoSetsockoptCalls = 0;
+
+    auto raw = MakeRef<TestSocket>(TEST_FD, SocketType::SOCK_TYPE_URMA);
+    raw->State(SOCK_STAT_INIT);
+    ArraySet<Socket>::GetInstance().OverrideItem(TEST_FD, raw.Get());
+
+    EXPECT_EQ(0, UB_API_WRAP(listen)(TEST_FD, 128));
+    EXPECT_EQ(1, g_handshakeOptSetsockoptCalls);
+    EXPECT_EQ(0, g_tfoSetsockoptCalls); /* 未开启 TFO 监听 */
+    EXPECT_EQ(UBHandshakeMode::UB_SOCK_OPT, GlobalSetting::UBS_HAND_SHAKE_MODE);
+}
+
+/* server listen：sync 档位保留原有 OPT->TFO 降级 */
+TEST_F(UbsocketSockPosixTest, Listen_SyncOptUnsupported_FallsBackTfo)
+{
+    GlobalSetting::UBS_CONNECTS_MODE = ConnMode::SYNC;
+    GlobalSetting::UBS_HAND_SHAKE_MODE = UBHandshakeMode::UB_SOCK_OPT;
+    LibcApi::setsockopt_ptr = MockSetsockoptHandshakeUnsupported;
+    LibcApi::listen_ptr = MockListenSuccess;
+    g_handshakeOptSetsockoptCalls = 0;
+    g_tfoSetsockoptCalls = 0;
+
+    auto raw = MakeRef<TestSocket>(TEST_FD, SocketType::SOCK_TYPE_URMA);
+    raw->State(SOCK_STAT_INIT);
+    ArraySet<Socket>::GetInstance().OverrideItem(TEST_FD, raw.Get());
+
+    EXPECT_EQ(0, UB_API_WRAP(listen)(TEST_FD, 128));
+    EXPECT_EQ(1, g_handshakeOptSetsockoptCalls);
+    EXPECT_EQ(1, g_tfoSetsockoptCalls); /* TFO 监听已开启 */
+    EXPECT_EQ(UBHandshakeMode::TFO, GlobalSetting::UBS_HAND_SHAKE_MODE);
+}
+
+/* client：full_async 下 OPT 不可用不做 OPT->TFO 降级，不进 DoConnectViaTfo（无 TFO sendto） */
+TEST_F(UbsocketSockPosixTest, HandshakeOpt_FullAsyncOptUnsupported_NoTfoFallback)
+{
+    GlobalSetting::UBS_CONNECTS_MODE = ConnMode::FULL_ASYNC;
+    GlobalSetting::UBS_HAND_SHAKE_MODE = UBHandshakeMode::UB_SOCK_OPT;
+    LibcApi::setsockopt_ptr = MockSetsockoptHandshakeUnsupported;
+    LibcApi::connect_ptr = MockConnectSuccess;
+    LibcApi::sendto_ptr = MockSendtoSuccess;
+    LibcApi::getsockopt_ptr = MockGetsockoptHandshakeProbe;
+    g_sendtoCalls = 0;
+    g_connectCalls = 0;
+
+    auto sock = MakeRef<TestSocket>(TEST_FD, SocketType::SOCK_TYPE_URMA);
+    TestConnectorOps ops(TEST_FD);
+    struct sockaddr_in address;
+    memset(&address, 0, sizeof(address));
+    address.sin_family = AF_INET;
+
+    EXPECT_EQ(static_cast<int>(UBS_OK),
+              static_cast<int>(ops.CallDoConnectViaHandshakeOpt(
+                  sock, reinterpret_cast<const struct sockaddr *>(&address), sizeof(address))));
+    EXPECT_EQ(1, g_connectCalls); /* 只 connect 一次，禁止 DOUBLE-CONNECT */
+    EXPECT_EQ(0, g_sendtoCalls);  /* 未走 TFO sendto */
+    EXPECT_EQ(UBHandshakeMode::UB_SOCK_OPT, GlobalSetting::UBS_HAND_SHAKE_MODE);
+}
+
+/* client：sync 档位 OPT 不可用时仍回退 TFO（保留老逻辑） */
+TEST_F(UbsocketSockPosixTest, HandshakeOpt_SyncOptUnsupported_FallsBackTfo)
+{
+    GlobalSetting::UBS_CONNECTS_MODE = ConnMode::SYNC;
+    GlobalSetting::UBS_HAND_SHAKE_MODE = UBHandshakeMode::UB_SOCK_OPT;
+    LibcApi::setsockopt_ptr = MockSetsockoptHandshakeUnsupported;
+    LibcApi::connect_ptr = MockConnectSuccess;
+    LibcApi::sendto_ptr = MockSendtoSuccess;
+    LibcApi::getsockopt_ptr = MockGetsockoptHandshakeProbe;
+    g_sendtoCalls = 0;
+    g_connectCalls = 0;
+
+    auto sock = MakeRef<TestSocket>(TEST_FD, SocketType::SOCK_TYPE_URMA);
+    TestConnectorOps ops(TEST_FD);
+    struct sockaddr_in address;
+    memset(&address, 0, sizeof(address));
+    address.sin_family = AF_INET;
+
+    EXPECT_EQ(static_cast<int>(UBS_OK),
+              static_cast<int>(ops.CallDoConnectViaHandshakeOpt(
+                  sock, reinterpret_cast<const struct sockaddr *>(&address), sizeof(address))));
+    EXPECT_EQ(1, g_sendtoCalls);  /* 走了 TFO sendto(MSG_FASTOPEN) */
+    EXPECT_EQ(0, g_connectCalls); /* TFO 路径不再调 connect */
+    EXPECT_EQ(UBHandshakeMode::TFO, GlobalSetting::UBS_HAND_SHAKE_MODE);
 }

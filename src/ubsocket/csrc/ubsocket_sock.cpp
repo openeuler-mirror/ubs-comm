@@ -168,6 +168,11 @@ UBS_API int UB_API_WRAP(listen)(int fd, int backlog)
         if (LibcApi::setsockopt(fd, IPPROTO_TCP, TCP_UB_SOCKET_HANDSHAKE, &opt, sizeof(opt)) == 0) {
             return LibcApi::listen(fd, backlog);
         }
+        if (GlobalSetting::GetConnMode() == ConnMode::FULL_ASYNC) {
+            UBS_VLOG_WARN("Unable to enable ub handshake option in full_async mode, OPT->TFO fallback is disabled, "
+                          "listener keeps plain TCP handshake\n");
+            return LibcApi::listen(fd, backlog);
+        }
         UBS_VLOG_WARN("Unable to enable ub handshake option. Handshake mode fallback to TFO.\n");
         GlobalSetting::UBS_HAND_SHAKE_MODE = UBHandshakeMode::TFO;
         ubHandshakeMode = UBHandshakeMode::TFO;

@@ -139,6 +139,7 @@ UrmaRxOps::UrmaRxOps(int fd) : fd_(fd), rx_dispatcher_(CreateUrmaRxDispatcher())
 UrmaRxOps::~UrmaRxOps()
 {
     ReleaseAllSlots();
+    block_cache_.Flush();
     (void)pthread_spin_destroy(&slot_lock_);
 }
 

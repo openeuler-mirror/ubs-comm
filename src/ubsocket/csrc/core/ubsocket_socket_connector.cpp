@@ -91,14 +91,18 @@ Result ConnectorOps::DoConnectViaHandshakeOpt(const SocketPtr &sock, const struc
 {
     int opt = 1;
     int ret = LibcApi::setsockopt(raw_fd_, IPPROTO_TCP, TCP_UB_SOCKET_HANDSHAKE, &opt, sizeof(opt));
-    if (ret < 0 && (errno == ENOPROTOOPT || errno == EOPNOTSUPP)) {
-        UBS_VLOG_WARN("UB handshake socket option not supported. Handshake mode fallback to TFO.\n");
-        GlobalSetting::UBS_HAND_SHAKE_MODE = UBHandshakeMode::TFO;
-        ret = DoConnectViaTfo(sock, address, address_len);
-    } else {
-        ret = LibcApi::connect(raw_fd_, address, address_len);
-        UBS_VLOG_DEBUG("Connect with UB handshake socket option. fd %d\n", raw_fd_);
+  if (ret < 0 && (errno == ENOPROTOOPT || errno == EOPNOTSUPP)) {
+        if (GlobalSetting::GetConnMode() == ConnMode::FULL_ASYNC) {
+            UBS_VLOG_WARN("UB handshake socket option not supported, OPT->TFO fallback is disabled in full_async "
+                          "mode, fd: %d\n", raw_fd_);
+        } else {
+            UBS_VLOG_WARN("UB handshake socket option not supported. Handshake mode fallback to TFO.\n");
+            GlobalSetting::UBS_HAND_SHAKE_MODE = UBHandshakeMode::TFO;
+            return DoConnectViaTfo(sock, address, address_len);
+        }
     }
+    ret = LibcApi::connect(raw_fd_, address, address_len);
+    UBS_VLOG_DEBUG("Connect with UB handshake socket option. fd %d\n", raw_fd_);
     return ret;
 }
 
