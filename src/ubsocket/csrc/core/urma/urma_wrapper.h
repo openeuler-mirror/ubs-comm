@@ -648,6 +648,9 @@ public:
     urma_status_t PostWriteImm(const urma_rw_wr_t &rw, uint64_t user_ctx, uint32_t complete_enable = 0) noexcept;
     urma_status_t PostWriteImm(const urma_rw_wr_t &rw, uint64_t user_ctx, urma_target_jetty_t *tjetty,
                                uint32_t complete_enable = 0) noexcept;
+    urma_status_t PostSendImm(const urma_send_wr_t &send_wr, uint64_t user_ctx, urma_target_jetty_t *tjetty,
+                              uint32_t complete_enable = 0) noexcept;
+    urma_status_t PostSendImm(const urma_send_wr_t &send_wr, uint64_t user_ctx, uint32_t complete_enable = 0) noexcept;
 
     friend std::ostream &operator<<(std::ostream &os, const UrmaJetty &o);
 
@@ -734,9 +737,32 @@ ALWAYS_INLINE urma_status_t UrmaJetty::PostWriteImm(const urma_rw_wr_t &rw, uint
 {
     urma_jfs_wr_t wr = {};
     wr.opcode = URMA_OPC_WRITE_IMM;
-    wr.tjetty = tjetty == nullptr ? raw_target_jetty_ : tjetty;
+    wr.tjetty = tjetty;
     wr.user_ctx = user_ctx;
     wr.rw = rw;
+    wr.next = nullptr;
+    wr.flag.bs.comp_order = 1;
+    wr.flag.bs.complete_enable = complete_enable;
+    wr.flag.bs.inline_flag = 0;
+
+    urma_jfs_wr_t *bad_wr = nullptr;
+    return PostSendWr(&wr, &bad_wr, tjetty);
+}
+
+ALWAYS_INLINE urma_status_t UrmaJetty::PostSendImm(const urma_send_wr_t &send_wr, uint64_t user_ctx,
+                                                   uint32_t complete_enable) noexcept
+{
+    return PostSendImm(send_wr, user_ctx, raw_target_jetty_, complete_enable);
+}
+
+ALWAYS_INLINE urma_status_t UrmaJetty::PostSendImm(const urma_send_wr_t &send_wr, uint64_t user_ctx,
+                                                   urma_target_jetty_t *tjetty, uint32_t complete_enable) noexcept
+{
+    urma_jfs_wr_t wr = {};
+    wr.opcode = URMA_OPC_SEND_IMM;
+    wr.tjetty = tjetty == nullptr ? raw_target_jetty_ : tjetty;
+    wr.user_ctx = user_ctx;
+    wr.send = send_wr;
     wr.next = nullptr;
     wr.flag.bs.comp_order = 1;
     wr.flag.bs.complete_enable = complete_enable;

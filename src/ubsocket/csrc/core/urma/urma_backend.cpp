@@ -786,7 +786,7 @@ void UrmaBackend::HandleErrorCqe(urma_cr_t *cr)
             rx_ops->FcAbortRead(cr_context.seq_no);
         }
     }
-    if (cr->flag.bs.s_r != 0 && cr->opcode == URMA_CR_OPC_WRITE_WITH_IMM) {
+    if (cr->flag.bs.s_r != 0 && (cr->opcode == URMA_CR_OPC_WRITE_WITH_IMM || cr->opcode == URMA_CR_OPC_SEND_WITH_IMM)) {
         /* 无 jetty (fd 复用尚未建链 / 资源已并发销毁) 时跳过 recv WR 回填, 后续错误状态处理照常 */
         if (LIKELY(urma_sock->JettyReady())) {
             urma_sock->PostEmptyRecvWorkerRecords();
@@ -935,7 +935,7 @@ Result UrmaBackend::HandleCqe(uint32_t flags, int cr_count, urma_cr_t *cr)
         }
 
         // receiver side
-        if (cr[i].opcode == URMA_CR_OPC_WRITE_WITH_IMM) {
+        if (cr[i].opcode == URMA_CR_OPC_WRITE_WITH_IMM || cr[i].opcode == URMA_CR_OPC_SEND_WITH_IMM) {
             if (cr[i].user_ctx == 0) { // TODO: why write imm receiver user ctx = 0
                 UBS_VLOG_WARN("Unreachable path user_ctx == 0");
                 continue;

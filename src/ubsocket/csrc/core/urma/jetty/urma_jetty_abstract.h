@@ -127,6 +127,22 @@ public:
      */
     virtual urma_status_t PostWriteImm(const urma_rw_wr_t &rw, uint64_t userCtx,
                                        uint32_t completeEnable = 0) noexcept = 0;
+
+    /**
+     * @brief Post a SEND_IMM work request to the remote jetty
+     *
+     * The payload is delivered into the peer's posted recv WR buffer, and the immediate data
+     * is reported to the peer through its recv completion record.
+     *
+     * @param sendWr          [in] send descriptor
+     * @param userCtx         [in] user context carried by the completion record
+     * @param completeEnable  [in] whether a local completion record is required
+     *
+     * @return URMA_SUCCESS if posted, URMA_EAGAIN if the pool has no send jetty yet, otherwise
+     * an urma status
+     */
+    virtual urma_status_t PostSendImm(const urma_send_wr_t &sendWr, uint64_t userCtx,
+                                      uint32_t completeEnable = 0) noexcept = 0;
 };
 } // namespace urma
 } // namespace ubs

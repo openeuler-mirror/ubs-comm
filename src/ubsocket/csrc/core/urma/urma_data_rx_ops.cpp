@@ -888,40 +888,19 @@ Result UrmaRxOps::TriggerPollIn(const SocketPtr &sock, uint32_t flags)
     return UBS_OK;
 }
 
-Result UrmaRxOps::ResponseCtrlMessage(const SocketPtr &sock, IOOpcode opcode, uint64_t offset, uint32_t flags) noexcept
+Result UrmaRxOps::ResponseCtrlMessage(const SocketPtr &sock, IOOpcode opcode, uint64_t offset, uint64_t ack_seq) noexcept
 {
-    (void)flags;
-    WriteImmData imm_data{opcode, offset};
     UrmaSocket *urma_sock = RefStaticCastToRaw<UrmaSocket>(sock);
-    auto recv_offset = imm_data.ubsocket.buffer_offset * UrmaSetting::URMA_SND_BUFF_ALLOC_UNIT;
-    auto resp = reinterpret_cast<UrmaCtrlMessage *>(urma_sock->recv_buf_addr_ + recv_offset);
+    WriteImmData imm_data{opcode, offset, ack_seq, static_cast<uint64_t>(sock->raw_socket_)};
 
-    urma_sge_t src_sge;
-    urma_sge_t dst_sge;
-    uint32_t len = static_cast<uint32_t>(sizeof(UrmaMessageHead));
-    len = URMA_ROUND_UP_TO_UNIT(len, UrmaSetting::URMA_SND_BUFF_ALLOC_UNIT);
-    src_sge.addr = urma_sock->recv_buf_addr_ + recv_offset;
-    src_sge.len = len;
-    src_sge.tseg = urma_sock->local_ctrl_target_seg_;
-    dst_sge.addr = urma_sock->rmt_send_buf_addr_ + recv_offset;
-    dst_sge.len = len;
-    dst_sge.tseg = nullptr;
-    dst_sge.user_tseg = &urma_sock->remote_user_tseg;
-
-    urma_sg_t src_sg = {.sge = &src_sge, .num_sge = 1};
-    urma_sg_t dst_sg = {.sge = &dst_sge, .num_sge = 1};
-
-    urma_rw_wr_t rw = {.src = src_sg, .dst = dst_sg, .target_hint = 0, .notify_data = imm_data.data};
-    UBS_VLOG_TRACE("urma sock(%d) resp(opcode:%hhu, offset:%lu, src_addr=%p, dst_addr=%p, len=%u)", urma_sock->Fd(),
-                   opcode, recv_offset, src_sge.addr, dst_sge.addr, len);
-    auto urma_ret = urma_sock->jetty_->PostWriteImm(rw, 0);
-    UBS_VLOG_TRACE("urma_socket_message: socket(%d) send resp write_imm(%u:%u) req_id(%lu) seq(%lu) return(%d)",
-                   sock->Fd(), static_cast<unsigned>(imm_data.ubsocket.opcode),
-                   static_cast<unsigned>(imm_data.ubsocket.buffer_offset), resp->head.request_id,
-                   resp->head.sequence_no, urma_ret);
+    urma_sg_t src_sg;
+    src_sg.num_sge = 0;
+    urma_send_wr_t send_wr = {};
+    send_wr.src = src_sg;
+    send_wr.imm_data = imm_data.data;
+    auto urma_ret = urma_sock->jetty_->PostSendImm(send_wr, 0);
     if (urma_ret != URMA_SUCCESS) {
-        UBS_SLOG_ERR("[URMA_API] Urma post write_imm for response: " << resp->head.request_id << " return "
-                                                                     << urma_ret);
+        UBS_SLOG_ERR("[URMA_API] Urma post send_imm error, fd " << sock->raw_socket_ << ", seq " << ack_seq << " return " << urma_ret);
         return UBS_ERROR;
     }
 

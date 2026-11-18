@@ -822,7 +822,7 @@ TEST_F(UrmaWrapperTest, StreamOperatorsIncludeKeyFields)
     EXPECT_NE(std::string::npos, os.str().find("depth: 16"));
 }
 
-TEST_F(UrmaWrapperTest, RxResponseCtrlMessageBuildsWriteImmediateRequest)
+TEST_F(UrmaWrapperTest, RxResponseCtrlMessageBuildsSendImmediateRequest)
 {
     auto jfc = MakeJfc();
     auto jfs = MakeRef<UrmaJfs>(&g_jfs, context_, jfc);
@@ -846,10 +846,17 @@ TEST_F(UrmaWrapperTest, RxResponseCtrlMessageBuildsWriteImmediateRequest)
     response->head.sequence_no = 9;
 
     UrmaRxOps rx(91, 0);
-    EXPECT_EQ(UBS_OK, rx.ResponseCtrlMessage(socket, POST_WRITE, 1, 0));
+    EXPECT_EQ(UBS_OK, rx.ResponseCtrlMessage(socket, POST_WRITE, 1, 9));
     EXPECT_EQ(1u, g_postCount);
+    ASSERT_TRUE(g_hasPostedWr);
+    EXPECT_EQ(URMA_OPC_SEND_IMM, g_postedWr.opcode);
+    WriteImmData posted{g_postedWr.send.imm_data};
+    EXPECT_EQ(static_cast<uint64_t>(POST_WRITE), posted.ubsocket.opcode);
+    EXPECT_EQ(1u, posted.ubsocket.buffer_offset);
+    EXPECT_EQ(9u, posted.ubsocket.seq);
+    EXPECT_EQ(91u, posted.ubsocket.fd);
     g_failPost = true;
-    EXPECT_EQ(UBS_ERROR, rx.ResponseCtrlMessage(socket, POST_WRITE, 1, 0));
+    EXPECT_EQ(UBS_ERROR, rx.ResponseCtrlMessage(socket, POST_WRITE, 1, 9));
     EXPECT_EQ(2u, g_postCount);
 
     urmaSocket->jetty_ = nullptr;
