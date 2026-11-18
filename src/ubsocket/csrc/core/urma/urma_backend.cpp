@@ -186,7 +186,7 @@ void UrmaBackend::UnInit() noexcept
 void UrmaBackend::UnInitInner() noexcept
 {
     /* Close the flow-control gate first, so credit returns during teardown early-exit
- * before calling back into the socket layer. */
+     * before calling back into the socket layer. */
     UrmaFcEventAdapter::UnInit();
 
     /*
@@ -429,7 +429,8 @@ Result UrmaBackend::InitPollerSet() noexcept
     options.jfc_depth = UrmaSetting::UBS_POLLER_CQ_DEPTH;
     options.cqe_handler =
         std::bind(&UrmaBackend::HandleCqe, this, std::placeholders::_1, std::placeholders::_2, std::placeholders::_3);
-    /* Flow-control idle tick: Configure finished at step2.5, so the wait timeout is decided
+    /* Flow-control idle tick: the limiter Init finished at step2.5, so the wait timeout is
+     * decided
      * at startup; the timeout-action callback registers before the poller threads exist -
      * no data race. */
     options.tick_hooks.wait_timeout_ms = UrmaFcEventAdapter::GetPollerWaitTimeoutMs();
@@ -776,8 +777,9 @@ void UrmaBackend::HandleErrorCqe(urma_cr_t *cr)
     }
     if (cr_context.type == READ_DATA_REQUEST && cr->flag.bs.s_r == 0) {
         /*
-         * READ 批失败不会再产生 DataReadFinished: 必须在此拆链归还该批信用,
-         * 否则进程级 READ 信用永久滞留, 最终饿死所有大消息连接。
+         * A failed READ batch never produces DataReadFinished: tear the chain down here
+         * and return its batch credits, otherwise process-level READ credits leak forever
+         * and starve every large-message connection in the end.
          */
         auto *rx_ops = urma_sock->GetUrmaRxOps();
         if (rx_ops != nullptr) {
@@ -969,7 +971,8 @@ Result UrmaBackend::HandleCqe(uint32_t flags, int cr_count, urma_cr_t *cr)
             // TODO: other opcode
         }
     }
-    /* 本线程刚处理完 CQE: 顺带推进属主为本线程的 parked READ 链 (POLLER 模式的批尾驱动)。 */
+    /* This thread just processed CQEs: opportunistically drain the parked READ chains
+     * owned by this thread (the POLLER-mode batch-tail driver). */
     UrmaFcRxCreditLimiter::Instance().DrainOwnThread();
     return UBS_OK;
 }

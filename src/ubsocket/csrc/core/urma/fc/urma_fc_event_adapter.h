@@ -8,8 +8,8 @@
  * IMPLIED, INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT, MERCHANTABILITY OR FIT FOR A PARTICULAR PURPOSE.
  * See the Mulan PSL v2 for more details.
  */
-#ifndef UBS_COMM_URMA_FC_FLOW_CONTROL_ADAPTER_H
-#define UBS_COMM_URMA_FC_FLOW_CONTROL_ADAPTER_H
+#ifndef UBS_COMM_URMA_FC_EVENT_ADAPTER_H
+#define UBS_COMM_URMA_FC_EVENT_ADAPTER_H
 
 #include <cstdint>
 #include <thread>
@@ -51,7 +51,7 @@ namespace urma {
 int32_t FcEventPollWaitMs(bool fcEnabled) noexcept;
 class UrmaFcEventAdapter {
 public:
-    static void Init() noexcept;
+    static void Init();
     /* Takes the poller set by strong reference (called after InitPollerSet, sharing
      * ownership with the host, never cleared). */
     static void AttachPollerSet(const UrmaAggPollerSetPtr &pollerSet) noexcept;
@@ -78,4 +78,4 @@ private:
 } // namespace ubs
 } // namespace ock
 
-#endif // UBS_COMM_URMA_FC_FLOW_CONTROL_ADAPTER_H
+#endif // UBS_COMM_URMA_FC_EVENT_ADAPTER_H

@@ -131,6 +131,9 @@ void UrmaFcRxCreditLimiter::DrainOwnThread() noexcept
     if (!active_.load(std::memory_order_acquire) || waiting_.load(std::memory_order_acquire) == 0) {
         return;
     }
+    if (UNLIKELY(!drain_)) {
+        return; /* gate open but no drain hook installed (misconfigured Init) */
+    }
 
     std::vector<std::pair<int, uint64_t>> mine;
     {

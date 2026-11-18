@@ -126,8 +126,9 @@ public:
         return static_cast<uint16_t>(cqe_generation_ & 0x3FF);
     }
 
-    /* fd 世代号全量值 (uint32, 不做 10 位掩码): 流控等待表用键, 区分 fd 复用前后的
-     * 连接。同一 socket 生命周期内恒定, 可在任意线程读取。 */
+    /* Raw fd generation (uint32 storage, 16-bit value domain: the per-fd epoch table
+     * fetch_add is uint16_t). Used as the flow-control wait-table key to tell connections
+     * apart across fd reuse; constant for the socket's lifetime, readable on any thread. */
     uint32_t SockGeneration() const noexcept
     {
         return cqe_generation_;
@@ -197,7 +198,8 @@ public:
 
     int NotifySocketReadable();
     int NotifyClosed();
-    /* 最小 RX 流控: 暴露接收侧 ops, 供 fc 适配层按 (fd, identity) 排空 parked READ 链。 */
+    /* Exposes the receive-side ops for the flow-control adapter, which drains the parked
+     * READ chains of the connection addressed by (fd, sockGeneration). */
     UrmaRxOps *GetUrmaRxOps() noexcept;
     /* Closed state check: after NotifyClosed injects, HUP bit is persistent */
     bool IsClosed() const

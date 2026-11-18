@@ -37,7 +37,7 @@ ALWAYS_INLINE bool IsUrmaSocket(const SocketPtr &sock) noexcept
  * active_ gate, no longer relying on nulling this pointer. */
 UrmaAggPollerSetPtr UrmaFcEventAdapter::pollerSetKeeper_{};
 
-void UrmaFcEventAdapter::Init() noexcept
+void UrmaFcEventAdapter::Init()
 {
     /* Mode arbitration: only rx_fc takes effect; tx_rx_fc is reserved and unsupported,
      * treated as disabled with a warning; busy_poll is unsupported (the poller never blocks,
@@ -58,7 +58,7 @@ void UrmaFcEventAdapter::Init() noexcept
      * read-side driven, notify wakes the connection read thread; POLLER mode: poller driven,
      * multi-poller wakes the owner poller directly (its parked chains only ever advance on
      * the owner thread). When disabled the gate stays closed: DrainOwnThread and
-     * Release->NotifyOtherThread exit early, keeping the hot path zero-overhead. */
+     * ReleaseCredit->NotifyOtherThread exit early, keeping the hot path zero-overhead. */
     if (UrmaSetting::UBS_EPOLL_MODE == EPOLL) {
         UrmaFcRxCreditLimiter::Instance().Init(fc_enabled, UrmaSetting::UBS_RX_CREDIT_READ_WRS, &DrainHook, &NotifyHook,
                                                nullptr);
@@ -113,8 +113,8 @@ int UrmaFcEventAdapter::NotifyHook(int fd) noexcept
 
 bool UrmaFcEventAdapter::WakeOwnersHook(const std::vector<std::thread::id> &owners) noexcept
 {
-    if (!UrmaFcRxCreditLimiter::Instance().Active()) {
-        return false; /* gate closed (teardown): never touch the poller set */
+    if (!UrmaFcRxCreditLimiter::Instance().Active() || pollerSetKeeper_ == nullptr) {
+        return false; /* gate closed (teardown) or poller set not attached: never touch it */
     }
     return pollerSetKeeper_->WakeOwners(owners);
 }
