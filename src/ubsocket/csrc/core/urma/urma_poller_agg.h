@@ -214,6 +214,7 @@ private:
     void *wakeup_buf_{nullptr};              /* registered buffer used as message payload */
     urma_jfr_wr_t wakeup_recv_wr_{};         /* pre-posted recv WR consumed by the wakeup send */
     urma_sge_t wakeup_recv_sge_{};           /* backing sge of the pre-posted recv WR */
+    std::atomic<bool> wake_in_flight_{false}; /* a wakeup send is posted and not yet reaped by this thread */
 };
 
 class UrmaAggPollerSet : public Referable {

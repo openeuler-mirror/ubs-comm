@@ -217,6 +217,11 @@ void UrmaSharedJfcAggPollerWithThread::StopInner() noexcept
      * harmless-but-noisy "wait jfc ioctl failed, errno=EINTR" logs from liburma.
      */
     stopping_.store(true);
+    /* Bypass the in-flight gate for the stop knock: teardown must always post for real (a
+     * pending unreaped wake rouses the thread too, but the join below blocks on it, so do
+     * not rely on that). The FC deactivate gate is already closed at this point, so no
+     * releaser wakes race this store. */
+    wake_in_flight_.store(false, std::memory_order_release);
     if (UNLIKELY(!Wakeup() && started_.load(std::memory_order_acquire) && !busy_poll_)) {
         UBS_VLOG_ERR("Wakeup poller(%d) failed on stop, join may block", index_);
     }
@@ -329,6 +334,18 @@ bool UrmaSharedJfcAggPollerWithThread::Wakeup() noexcept
         return false;
     }
 
+    /* Door-knock coalescing: at most one unreaped wakeup send per poller. A wake carries no
+     * payload, so while one is still pending further posts add no information - they only
+     * pile onto the 16-slot wakeup JFS and, when this thread's reap cadence stretches
+     * (multi-poller fan-in under load), overflow with ENOMEM. Skipping is safe: the pending
+     * send's CQE rouses this thread, whose reap round ends in the batch-tail DrainOwnThread
+     * settling all waiters it owns. The plain load keeps the coalesced path a read: only the
+     * first caller pays the arming exchange. */
+    if (wake_in_flight_.load(std::memory_order_relaxed) ||
+        wake_in_flight_.exchange(true, std::memory_order_acq_rel)) {
+        return true;
+    }
+
     urma_sge_t src_sge{};
     src_sge.addr = reinterpret_cast<uint64_t>(wakeup_buf_);
     src_sge.len = WAKEUP_MSG_LEN;
@@ -350,8 +367,10 @@ bool UrmaSharedJfcAggPollerWithThread::Wakeup() noexcept
     urma_jfs_wr_t *bad_wr = nullptr;
     auto ret = wakeup_jetty_->PostSendWr(&wr, &bad_wr);
     if (UNLIKELY(ret != URMA_SUCCESS)) {
-        /* Not delivered: return false so the caller rolls the wake marks back and retries on the
-         * next release (the idle tick is the further fallback). */
+        /* Not delivered: roll the in-flight mark back so the next attempt posts for real, and
+         * return false so the caller rolls the wake marks back and retries on the next
+         * release (the idle tick is the further fallback). */
+        wake_in_flight_.store(false, std::memory_order_release);
         UBS_VLOG_ERR("[URMA_API] Failed to post wakeup message for poller(%d), ret: %d, errno: %d", index_, ret, errno);
         return false;
     }
@@ -359,8 +378,9 @@ bool UrmaSharedJfcAggPollerWithThread::Wakeup() noexcept
      * immediately (steady-state depth 1); otherwise the next wake would fail for lack of a
      * receive buffer. The stop path skips the re-post, keeping the baseline "destroy the
      * jetty with an empty receive queue" semantics. A failed re-post is logged only - the
-     * wake itself landed, and later wakes are carried by the caller's retry path plus the
-     * idle-tick fallback. */
+     * wake itself landed (its send CQE rouses this thread), and the next wake cycle's
+     * re-post restores the depth; the caller's retry path plus the idle tick are the
+     * further fallback. */
     if (!stopping_.load(std::memory_order_acquire)) {
         urma_jfr_wr_t *bad_recv_wr = nullptr;
         if (UNLIKELY(wakeup_jetty_->PostRecvWr(&wakeup_recv_wr_, &bad_recv_wr) != URMA_SUCCESS)) {
@@ -393,6 +413,7 @@ void UrmaSharedJfcAggPollerWithThread::DestroyWakeupJetty() noexcept
 
     wakeup_recv_wr_ = {};
     wakeup_recv_sge_ = {};
+    wake_in_flight_.store(false, std::memory_order_release);
 }
 
 void UrmaSharedJfcAggPollerWithThread::RunInThread() noexcept
@@ -490,6 +511,11 @@ Result UrmaSharedJfcAggPollerWithThread::DrainCqes(urma_jfc_t **ev_jfc, uint32_t
 {
     constexpr int32_t POLL_BATCH_SIZE = 32;
     urma_cr_t crs[POLL_BATCH_SIZE]{};
+
+    /* Wake-ring maintenance (owner thread). The drain loop below runs until every JFC
+     * reports empty, so any pending wakeup CQEs are reaped within this round and a fresh
+     * wake may be armed from this point on. */
+    wake_in_flight_.store(false, std::memory_order_release);
 
     for (uint32_t i = 0; i < jfc_cnt; ++i) {
         if (UNLIKELY(ev_jfc[i] == nullptr)) {

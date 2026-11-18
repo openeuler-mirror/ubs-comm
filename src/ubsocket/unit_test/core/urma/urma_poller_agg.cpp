@@ -626,7 +626,12 @@ TEST_F(UrmaPollerAggTest, Wakeup_SendsAndRepostsRecvWr)
     EXPECT_EQ(1, g_wakeupSendCalls); /* 环回投递一次 */
     EXPECT_EQ(1, g_wakeupRecvCalls); /* 消耗即补投一个 recv WR (深度恒 1) */
 
-    EXPECT_TRUE(poller.Wakeup()); /* 补投后可再次唤醒 */
+    EXPECT_TRUE(poller.Wakeup()); /* 在途未收割: 敲门合并, 返回 true 但不再投递 */
+    EXPECT_EQ(1, g_wakeupSendCalls);
+    EXPECT_EQ(1, g_wakeupRecvCalls);
+
+    poller.wake_in_flight_.store(false); /* 属主收割轮清闸后 */
+    EXPECT_TRUE(poller.Wakeup()); /* 可再次真实投递 */
     EXPECT_EQ(2, g_wakeupSendCalls);
     EXPECT_EQ(2, g_wakeupRecvCalls);
 }
@@ -645,6 +650,11 @@ TEST_F(UrmaPollerAggTest, Wakeup_SendFailReturnsFalseRecvSkipped)
     EXPECT_FALSE(poller.Wakeup()); /* 未送达: 调用方回滚重试 */
     EXPECT_EQ(1, g_wakeupSendCalls);
     EXPECT_EQ(0, g_wakeupRecvCalls); /* send 未落地: 不补投 */
+
+    g_failWakeupSend = false;
+    EXPECT_TRUE(poller.Wakeup()); /* 在途标记已随失败回滚: 重试真实投递 */
+    EXPECT_EQ(2, g_wakeupSendCalls);
+    EXPECT_EQ(1, g_wakeupRecvCalls);
 }
 
 TEST_F(UrmaPollerAggTest, Wakeup_RepostFailureStillDelivered)
@@ -661,4 +671,7 @@ TEST_F(UrmaPollerAggTest, Wakeup_RepostFailureStillDelivered)
     EXPECT_TRUE(poller.Wakeup()); /* send 已落地: 返回 true */
     EXPECT_EQ(1, g_wakeupSendCalls);
     EXPECT_EQ(1, g_wakeupRecvCalls); /* 补投尝试过但失败 */
+
+    EXPECT_TRUE(poller.Wakeup()); /* 在途 send 未收割: 敲门合并, 不再投递 */
+    EXPECT_EQ(1, g_wakeupSendCalls);
 }
