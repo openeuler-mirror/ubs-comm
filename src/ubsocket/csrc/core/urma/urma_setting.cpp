@@ -98,9 +98,10 @@ uint32_t UrmaSetting::UBS_TX_MERGE_MAX_IOVCNT =
     8; /* merge 模式: writev iov 个数下限, 小于则跳过 merge 回退 threshold 原始流程 */
 uint32_t UrmaSetting::UBS_RX_MAX_IN_FLIGHT =
     256; /* rx reorder window bound; must exceed max ctrl msgs per send_buf (cap/alloc_unit) or the overflow path drops events */
-/* rx_fc flow control on by default: all connections' in-flight READ WRs share one credit pool (auto-disabled under busy_poll). */
-FlowControlMode UrmaSetting::UBS_FLOW_CONTROL = FlowControlMode::RX_FC;
-uint32_t UrmaSetting::UBS_RX_CREDIT_READ_WRS = 128;
+/* Flow control defaults to none: opt in with UBS_FLOW_CONTROL=rx_fc (all connections'
+ * in-flight READ WRs then share one credit pool; auto-disabled under busy_poll). */
+FlowControlMode UrmaSetting::UBS_FLOW_CONTROL = FlowControlMode::NONE;
+uint32_t UrmaSetting::UBS_RX_CREDIT_READ_WRS = 256;
 EpollHandleMode UrmaSetting::UBS_EPOLL_MODE = POLLER;
 UrmaJettyType UrmaSetting::UBS_JETTY_POOL_MODE = JETTY_TYPE_DEDICATED; /* env "dedicated" | "shared", RC forces dedicated */
 uint32_t UrmaSetting::UBS_JETTY_POOL_SHARED_TX_COUNT = 128;      /* shared pool send pJetty count */
