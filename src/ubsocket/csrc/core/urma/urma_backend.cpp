@@ -798,6 +798,7 @@ void UrmaBackend::HandleErrorCqe(urma_cr_t *cr)
         case URMA_CR_SUCCESS:
             break;
         // case need switch route
+        case URMA_CR_REM_ACCESS_ABORT_ERR:
         case URMA_CR_LOC_LEN_ERR:
         case URMA_CR_LOC_ACCESS_ERR:
         case URMA_CR_ACK_TIMEOUT_ERR:
@@ -850,7 +851,6 @@ void UrmaBackend::HandleErrorCqe(urma_cr_t *cr)
         case URMA_CR_REM_RESP_LEN_ERR:
         case URMA_CR_REM_UNSUPPORTED_REQ_ERR:
         case URMA_CR_REM_OPERATION_ERR:
-        case URMA_CR_REM_ACCESS_ABORT_ERR:
         case URMA_CR_REM_DATA_POISON:
             UBS_VLOG_ERR("handle error cr: status=%u, user_ctx=0x%lx, op_code=%u, flag=0x%hhx", cr->status,
                          cr->user_ctx, cr->opcode, cr->flag.value);
