@@ -351,10 +351,10 @@ void UrmaRxOps::ReleaseAllSlots() noexcept
     }
 }
 
-void UrmaRxOps::FcParkReadSlot(DataSlot &slot, uint32_t need) noexcept
+void UrmaRxOps::FcParkReadSlot(DataSlot &slot, uint32_t creditBudget) noexcept
 {
     slot.rx_state.store(URMA_RX_STS_PARKED, std::memory_order_release);
-    UrmaFcRxCreditLimiter::Instance().ParkSocket(fd_, sockGeneration_, need);
+    UrmaFcRxCreditLimiter::Instance().ParkSocket(fd_, sockGeneration_, creditBudget);
 }
 
 Result UrmaRxOps::FcTryPostReadChain(const SocketPtr &sock, DataSlot &slot) noexcept

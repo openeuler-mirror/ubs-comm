@@ -327,8 +327,9 @@ private:
      */
     Result FcTryPostReadChain(const SocketPtr &sock, DataSlot &slot) noexcept;
 
-    /* Marks the slot PARKED and registers its remaining WR demand in the process-level wait table. */
-    void FcParkReadSlot(DataSlot &slot, uint32_t need) noexcept;
+    /* Marks the slot PARKED and registers its remaining credit demand (creditBudget) in the
+     * process-level wait table. */
+    void FcParkReadSlot(DataSlot &slot, uint32_t creditBudget) noexcept;
 
     /* Returns the uncompleted batch's credits and frees the unposted WR chain (the single
      * entry point shared by slot recycle and teardown paths). */

@@ -43,8 +43,8 @@ uint32_t UrmaFcRxCreditLimiter::AcquireCredit(uint32_t demandCreditCount) noexce
         if (used >= limit_) {
             return 0;
         }
-        const uint32_t available = limit_ - used;
-        const uint32_t take = (demandCreditCount < available) ? demandCreditCount : available;
+        const uint32_t availableCredit = limit_ - used;
+        const uint32_t take = (demandCreditCount < availableCredit) ? demandCreditCount : availableCredit;
         if (used_.compare_exchange_weak(used, used + take, std::memory_order_acq_rel, std::memory_order_relaxed)) {
             return take;
         }
@@ -69,20 +69,20 @@ void UrmaFcRxCreditLimiter::ReleaseCredit(uint32_t creditCount) noexcept
     }
     if (waiting_.load(std::memory_order_acquire) != 0) {
         const uint32_t usedAfter = used_.load(std::memory_order_acquire);
-        const uint32_t available = (usedAfter < limit_) ? (limit_ - usedAfter) : 0;
-        if (available != 0) {
-            NotifyOtherThread(available);
+        const uint32_t availableCredit = (usedAfter < limit_) ? (limit_ - usedAfter) : 0;
+        if (availableCredit != 0) {
+            NotifyOtherThread(availableCredit);
         }
     }
 }
 
-void UrmaFcRxCreditLimiter::ParkSocket(int fd, uint64_t sockGeneration, uint32_t need) noexcept
+void UrmaFcRxCreditLimiter::ParkSocket(int fd, uint64_t sockGeneration, uint32_t creditBudget) noexcept
 {
     std::lock_guard<std::mutex> lock(mutex_);
     auto &waiter = waiters_[fd];
     waiter.sockGeneration = sockGeneration;
     waiter.owner = std::this_thread::get_id();
-    waiter.need = need;
+    waiter.creditBudget = creditBudget;
     waiter.wake_pending = false;
     waiting_.store(static_cast<uint32_t>(waiters_.size()), std::memory_order_release);
 }
@@ -153,21 +153,22 @@ void UrmaFcRxCreditLimiter::DrainOwnThread() noexcept
     }
 }
 
-void UrmaFcRxCreditLimiter::NotifyOtherThread(uint32_t available) noexcept
+void UrmaFcRxCreditLimiter::NotifyOtherThread(uint32_t availableCredit) noexcept
 {
     if (!active_.load(std::memory_order_acquire)) {
         return;
     }
-    if (available == 0 || (!wake_owners_ && !notify_)) {
+    if (availableCredit == 0 || (!wake_owners_ && !notify_)) {
         return;
     }
 
     /* A wake-up is a hint, not a credit reservation: another thread may take the credits before
      * the woken owner runs, and that owner then needs one extra scheduling round to re-park.
      * Wake about 1.5x the affordable demand (plus one spare candidate) so a stolen credit does
-     * not stall the chain until the next release. Deduct min(need, budget) so a waiter with a
-     * larger demand still makes partial progress instead of waiting for its full chain. */
-    uint32_t budget = available + (available >> 1) + 1;
+     * not stall the chain until the next release. Deduct min(creditBudget, wakeBudget) so a
+     * waiter with a larger demand still makes partial progress instead of waiting for its full
+     * chain. */
+    uint32_t wakeBudget = availableCredit + (availableCredit >> 1) + 1;
     const auto self = std::this_thread::get_id();
     std::vector<std::thread::id> owners;
     std::vector<std::pair<int, uint64_t>> marked;
@@ -192,7 +193,7 @@ void UrmaFcRxCreditLimiter::NotifyOtherThread(uint32_t available) noexcept
                 continue;
             }
             entry.second.wake_pending = true;
-            budget -= std::min(entry.second.need, budget);
+            wakeBudget -= std::min(entry.second.creditBudget, wakeBudget);
             if (wake_owners_) {
                 marked.emplace_back(entry.first, entry.second.sockGeneration);
                 if (entry.second.owner != self &&
@@ -202,7 +203,7 @@ void UrmaFcRxCreditLimiter::NotifyOtherThread(uint32_t available) noexcept
             } else {
                 to_wake.push_back(entry.first);
             }
-            if (budget == 0) {
+            if (wakeBudget == 0) {
                 if (it == waiters_.end()) {
                     it = waiters_.begin();
                 }
