@@ -93,8 +93,7 @@ Result ConnectorOps::DoConnectViaHandshakeOpt(const SocketPtr &sock, const struc
     int ret = LibcApi::setsockopt(raw_fd_, IPPROTO_TCP, TCP_UB_SOCKET_HANDSHAKE, &opt, sizeof(opt));
   if (ret < 0 && (errno == ENOPROTOOPT || errno == EOPNOTSUPP)) {
         if (GlobalSetting::GetConnMode() == ConnMode::FULL_ASYNC) {
-            UBS_VLOG_WARN("UB handshake socket option not supported, OPT->TFO fallback is disabled in full_async "
-                          "mode, fd: %d\n", raw_fd_);
+            UBS_VLOG_INFO("UB handshake socket option not supported, Handshake mode fallback to TCP.\n");
         } else {
             UBS_VLOG_WARN("UB handshake socket option not supported. Handshake mode fallback to TFO.\n");
             GlobalSetting::UBS_HAND_SHAKE_MODE = UBHandshakeMode::TFO;
