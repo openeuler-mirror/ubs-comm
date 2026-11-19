@@ -143,6 +143,7 @@ UrmaRxOps::UrmaRxOps(int fd, uint64_t sockGeneration)
 UrmaRxOps::~UrmaRxOps()
 {
     ReleaseAllSlots();
+    block_cache_.Flush();
     (void)pthread_spin_destroy(&slot_lock_);
 }
 

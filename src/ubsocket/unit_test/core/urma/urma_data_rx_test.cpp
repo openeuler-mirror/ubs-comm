@@ -43,7 +43,7 @@ static const size_t ZC_BLOCK_SIZE = 8192;
 const size_t CTRL_OFF1 = UrmaSetting::URMA_SND_BUFF_ALLOC_UNIT;
 const size_t CTRL_OFF2 = 2 * UrmaSetting::URMA_SND_BUFF_ALLOC_UNIT;
 static uint8_t g_recv_buf[BUF_SIZE];
-alignas(8192) static uint8_t g_zc_mem[2 * ZC_BLOCK_SIZE];
+alignas(8192) static uint8_t g_zc_mem[4 * ZC_BLOCK_SIZE];
 static UrmaIoBufferPool g_dummy_alloc;
 static int g_zc_block_idx = 0;
 static urma_target_seg_t g_target_seg;
@@ -392,6 +392,62 @@ TEST_F(UrmaDataRxTest, ZeroCopyRead_Success_LinksBlocksAndSendsPostWrite)
     /* fully drained: the head slot is retired and the sequence advances */
     EXPECT_EQ(rx.FindSlot(0), nullptr);
     EXPECT_EQ(rx.consume_seq_no_.load(), 1ULL);
+    GlobalMockObject::verify();
+}
+
+TEST_F(UrmaDataRxTest, DestructorFlushesPartiallyConsumedBlockCache)
+{
+    /* Two blocks are handed to the zero-copy cache, then only part of the first one is cut out:
+     * the first block ends up split (one ref in the brpc chain, one kept by BlockCache::partial_block_)
+     * and the second one stays entirely in the cache. Both cache-held refs must be released when the
+     * owner dies, otherwise the blocks never return to the iobuf pool. */
+    auto *cut_source = AllocZcBlock();
+    auto *cached_source = AllocZcBlock();
+    auto *iov_block = AllocZcBlock();
+    constexpr uint32_t source_cap = 4096;
+    constexpr size_t read_size = 1024;
+    /* Keep refcounts above zero after the flush: the test only observes the cache releasing its
+     * own references, so it must not depend on the process-wide iobuf allocator being initialized. */
+    constexpr int ref_floor = 100;
+    cut_source->cap = source_cap;
+    cached_source->cap = source_cap;
+    memcpy(cut_source->data, "0123456789abcdef", 16);
+    (void)cut_source->SetNext(cached_source);
+
+    /* Bound the read to the iov length so the cut stops inside the first block. */
+    const bool saved_readv_unlimited = GlobalSetting::UBS_READV_UNLIMITED;
+    GlobalSetting::UBS_READV_UNLIMITED = false;
+    auto restore_readv_unlimited =
+        MakeScopeExit([saved_readv_unlimited]() { GlobalSetting::UBS_READV_UNLIMITED = saved_readv_unlimited; });
+
+    {
+        UrmaRxOps rx(TEST_FD);
+        auto *slot = rx.InsertSlot(0);
+        ASSERT_NE(slot, nullptr);
+        WriteImmData imm;
+        imm.ubsocket.opcode = PRE_WRITE;
+        imm.ubsocket.buffer_offset = 0;
+        slot->write_imm = imm.data;
+        slot->data_block = cut_source;
+        slot->rx_state.store(URMA_RX_STS_DATA_READY, std::memory_order_release);
+        rx.consume_seq_no_.store(0, std::memory_order_relaxed);
+
+        struct iovec zc_iov;
+        zc_iov.iov_base = iov_block->data;
+        zc_iov.iov_len = read_size;
+        auto zc_ret = rx.ReadV(sock_, &zc_iov, 1, UBS_IO_FLAG_USE_BRPC_BLOCK);
+        EXPECT_EQ(static_cast<ssize_t>(read_size), zc_ret);
+        /* partial consumption leaves payload behind in the cache */
+        EXPECT_NE(0ULL, rx.block_cache_.GetCacheLen());
+        /* the split block is referenced twice: once by the brpc chain just filled, once by the cache */
+        EXPECT_EQ(2, cut_source->nshared.load());
+        cached_source->nshared.store(ref_floor);
+    }
+
+    /* refcount 2 -> 1: the cache released its own reference, brpc still owns the cut part */
+    EXPECT_EQ(1, cut_source->nshared.load());
+    /* refcount ref_floor -> ref_floor - 1: the block that stayed entirely in the cache was released */
+    EXPECT_EQ(ref_floor - 1, cached_source->nshared.load());
     GlobalMockObject::verify();
 }
 
