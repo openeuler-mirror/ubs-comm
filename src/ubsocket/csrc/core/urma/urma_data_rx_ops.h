@@ -329,19 +329,15 @@ private:
      */
     Result ProcessDataReadFinished(const SocketPtr &sock, uint64_t seq_no) noexcept;
 
-    /*
-     * Post the current READ WR batch (the prefix starting at slot.next_post), truncated to
-     * the granted credits (a sub-floor sliver is refused and the chain re-parks). Each batch tail
-     * WR completes itself; its CQE returns the charge and drives the next batch.
-     * Returns: UBS_OK final batch committed; UBS_LATER_SEQ a suffix remains (posted or parked);
-     *          UBS_ERROR post failed (wr_ctx/blocks already cleaned up).
-     * grantedOut (optional) reports the granted WR count, 0 when the chain was parked.
-     */
+    /* Post the next READ WR batch (prefix from slot.next_post), truncated to the granted credits;
+     * a sub-floor sliver is refused and the chain re-parks. Returns UBS_OK / UBS_LATER_SEQ /
+     * UBS_ERROR; grantedOut reports the granted WR count (0 when parked). */
     Result FcTryPostReadChain(const SocketPtr &sock, DataSlot &slot, uint32_t *grantedOut = nullptr) noexcept;
 
-    /* Marks the slot PARKED and registers its remaining credit demand (creditBudget) in the
-     * process-level wait table. */
-    void FcParkReadSlot(DataSlot &slot, uint32_t creditBudget) noexcept;
+    /* Marks the slot PARKED and registers its remaining credit demand (creditBudget WRs and
+     * creditByteBudget SGE bytes) in the process-level wait table, so a wake reservation never
+     * over-commits either dimension of the pool. */
+    void FcParkReadSlot(DataSlot &slot, uint32_t creditBudget, uint64_t creditByteBudget = 0) noexcept;
 
     /* Returns the uncompleted batch's credits and frees the unposted WR chain (the single
      * entry point shared by slot recycle and teardown paths). */

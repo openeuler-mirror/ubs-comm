@@ -123,11 +123,10 @@ uint32_t UrmaSetting::UBS_RX_MAX_IN_FLIGHT =
 /* Flow control defaults to none: opt in with UBS_FLOW_CONTROL=rx_fc (all connections'
  * in-flight READ WRs then share one credit pool; auto-disabled under busy_poll). */
 FlowControlMode UrmaSetting::UBS_FLOW_CONTROL = FlowControlMode::NONE;
-/* WR side of the same credit pool: guards SQ occupancy only (the byte window below bounds
- * memory). 128 keeps the number of in-flight READ chains small; the sliver floor derived from
- * it (limit/16 = 8 WRs, further capped by the byte window) still admits a whole window of
- * large SGEs, so the two dimensions stay usable together. */
-uint32_t UrmaSetting::UBS_RX_CREDIT_READ_WRS = 128;
+/* WR side of the same credit pool: bounds outstanding READ WRs, which the byte window cannot
+ * express for small packets (8MiB/128B would admit ~64K WRs). 1024 = the default 128KB ring
+ * slots, i.e. one peer's max in-flight READs; <8KB packets bind on this dimension first. */
+uint32_t UrmaSetting::UBS_RX_CREDIT_READ_WRS = 1024;
 /* In-flight READ byte window (memory-side bound of the same credit pool). 8MiB keeps the
  * receive-side block working set bounded regardless of message size; the WR limit above
  * remains the SQ-occupancy safety net. */
@@ -221,7 +220,7 @@ void UrmaSetting::AddRules()
                                {ENV_UBS_COMPOSE_SEND_BUF_UNITS, false, 1, 511},
                                {ENV_UBS_COMPOSE_LARGE_64K_UNITS, false, 4, 64},
                                {ENV_URMA_RX_MAX_IN_FLIGHT, false, 1, 65536},
-                               {ENV_UBS_RX_CREDIT_READ_WRS, false, 64, 32 * 1024},
+                               {ENV_UBS_RX_CREDIT_READ_WRS, false, 64, 8 * 1024},
                                {ENV_UBS_RX_CREDIT_BYTES, false, 1024 * 1024, 1024L * 1024 * 1024},
                                {ENV_UBS_TX_MERGE_MAX_IOVCNT, false, 1, 65536},
                                {ENV_URMA_JETTY_POOL_SHARED_TX_COUNT, false, 1, SHARED_TX_COUNT_MAX},

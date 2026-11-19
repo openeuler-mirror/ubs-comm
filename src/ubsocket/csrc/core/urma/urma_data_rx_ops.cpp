@@ -357,10 +357,10 @@ void UrmaRxOps::ReleaseAllSlots() noexcept
     }
 }
 
-void UrmaRxOps::FcParkReadSlot(DataSlot &slot, uint32_t creditBudget) noexcept
+void UrmaRxOps::FcParkReadSlot(DataSlot &slot, uint32_t creditBudget, uint64_t creditByteBudget) noexcept
 {
     slot.rx_state.store(URMA_RX_STS_PARKED, std::memory_order_release);
-    UrmaFcRxCreditLimiter::Instance().ParkSocket(fd_, sockGeneration_, creditBudget);
+    UrmaFcRxCreditLimiter::Instance().ParkSocket(fd_, sockGeneration_, creditBudget, creditByteBudget);
 }
 
 Result UrmaRxOps::FcTryPostReadChain(const SocketPtr &sock, DataSlot &slot, uint32_t *grantedOut) noexcept
@@ -405,7 +405,8 @@ Result UrmaRxOps::FcTryPostReadChain(const SocketPtr &sock, DataSlot &slot, uint
      * the byte window can admit, so a byte-bound large-SGE batch is never refused. */
     const uint32_t floor = UrmaFcRxCreditLimiter::Instance().BatchFloor(remaining, sliceBytes);
     const uint32_t wantMin = (remaining < floor) ? remaining : floor;
-    auto grant = UrmaFcRxCreditLimiter::Instance().AcquireCredit(slot.next_post, remaining, remaining, cumBytes);
+    auto grant = UrmaFcRxCreditLimiter::Instance().AcquireCreditFor(fd_, sockGeneration_, slot.next_post, remaining,
+                                                                   remaining, cumBytes);
     if (grant.wrs == 0 || grant.wrs < wantMin) {
         if (grant.wrs != 0) {
             UrmaFcRxCreditLimiter::Instance().ReleaseCredit(grant.wrs, grant.bytes);
@@ -418,8 +419,9 @@ Result UrmaRxOps::FcTryPostReadChain(const SocketPtr &sock, DataSlot &slot, uint
          * table is a connection-level hint and other slots may still be PARKED; it is
          * unregistered uniformly by FcDrainParkedReads once its scan finds no PARKED slot.
          */
-        FcParkReadSlot(slot, remaining);
-        grant = UrmaFcRxCreditLimiter::Instance().AcquireCredit(slot.next_post, remaining, remaining, cumBytes);
+        FcParkReadSlot(slot, remaining, sliceBytes);
+        grant = UrmaFcRxCreditLimiter::Instance().AcquireCreditFor(fd_, sockGeneration_, slot.next_post, remaining,
+                                                                 remaining, cumBytes);
         if (grant.wrs == 0 || grant.wrs < wantMin) {
             if (grant.wrs != 0) {
                 UrmaFcRxCreditLimiter::Instance().ReleaseCredit(grant.wrs, grant.bytes);
@@ -937,7 +939,8 @@ Result UrmaRxOps::ResponseCtrlMessage(const SocketPtr &sock, IOOpcode opcode, ui
     send_wr.imm_data = imm_data.data;
     auto urma_ret = urma_sock->jetty_->PostSendImm(send_wr, 0);
     if (urma_ret != URMA_SUCCESS) {
-        UBS_SLOG_ERR("[URMA_API] Urma post send_imm error, fd " << sock->raw_socket_ << ", seq " << ack_seq << " return " << urma_ret);
+        UBS_SLOG_ERR("[URMA_API] Urma post send_imm error, fd " << sock->raw_socket_ << ", seq " << ack_seq
+                                                                << " return " << urma_ret);
         return UBS_ERROR;
     }
 

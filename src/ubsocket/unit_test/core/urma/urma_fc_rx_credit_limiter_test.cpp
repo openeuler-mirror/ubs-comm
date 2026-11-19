@@ -150,7 +150,7 @@ TEST_F(TestUrmaFcRxCreditLimiter, NotifyOtherThreadNotifiesEachWaiterOnceUntilCl
     EXPECT_EQ(g_notify_calls.load(), 4);
 }
 
-TEST_F(TestUrmaFcRxCreditLimiter, NotifyOtherThreadOverCommitsBudgetToAbsorbStolenCredits)
+TEST_F(TestUrmaFcRxCreditLimiter, NotifyOtherThreadReservesWakeWithinBudget)
 {
     auto &limiter = UrmaFcRxCreditLimiter::Instance();
     limiter.Init(true, 4, nullptr, &NotifyHookOk, nullptr);
@@ -159,9 +159,15 @@ TEST_F(TestUrmaFcRxCreditLimiter, NotifyOtherThreadOverCommitsBudgetToAbsorbStol
     limiter.ParkSocket(FD_A, GEN_A, 3); /* demand exceeds the released amount */
     limiter.ParkSocket(FD_B, GEN_B, 2);
     limiter.ReleaseCredit(2);
-    /* Budget is over-committed (2 -> 4), so both waiters are woken: if one loses the race for
-     * the credits the other can still use the release instead of waiting for the next one. */
-    EXPECT_EQ(g_notify_calls.load(), 2);
+    /* The release only pays for one wake: the selected waiter is charged both credits up front
+     * (its reservation), so waking a second owner would over-commit the pool. */
+    EXPECT_EQ(g_notify_calls.load(), 1);
+
+    /* The pool looks empty to everybody else, but the woken owner finds its credits. */
+    EXPECT_EQ(limiter.AcquireCredit(2), 0U);
+    const int woken = g_notify_last_fd.load();
+    const uint32_t generation = (woken == FD_A) ? GEN_A : GEN_B;
+    EXPECT_EQ(limiter.AcquireCreditFor(woken, generation, 2), 2U);
 }
 
 TEST_F(TestUrmaFcRxCreditLimiter, NotifyOtherThreadWakesRoundRobinWithinBudget)
@@ -176,16 +182,16 @@ TEST_F(TestUrmaFcRxCreditLimiter, NotifyOtherThreadWakesRoundRobinWithinBudget)
     limiter.ParkSocket(FD_B, GEN_B, 2);
     limiter.ParkSocket(FD_C, GEN_C, 2);
 
-    /* One released credit grants a budget of 2, so each release wakes exactly one waiter; the
-     * round-robin cursor must visit a different waiter each time. */
+    /* One released credit reserves exactly one WR for the selected waiter, so each release wakes
+     * one waiter; the round-robin cursor must visit a different waiter each time. */
     int visited[3] = {-1, -1, -1};
     for (int round = 0; round < 3; ++round) {
         limiter.ReleaseCredit(1);
         const int fd = g_notify_last_fd.load();
         visited[round] = fd;
-        const uint64_t generation = (fd == FD_A) ? GEN_A : ((fd == FD_B) ? GEN_B : GEN_C);
+        const uint32_t generation = (fd == FD_A) ? GEN_A : ((fd == FD_B) ? GEN_B : GEN_C);
         limiter.ClearWakePending(fd, generation);
-        EXPECT_EQ(limiter.AcquireCredit(1), 1U);
+        EXPECT_EQ(limiter.AcquireCreditFor(fd, generation, 1), 1U);
     }
     EXPECT_EQ(g_notify_calls.load(), 3);
     EXPECT_NE(visited[0], visited[1]);
