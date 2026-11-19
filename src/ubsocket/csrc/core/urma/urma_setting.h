@@ -83,12 +83,21 @@ public:
     static bool UBS_POLLER_BUSY_POLLING;
     /* setting for ub buffer pool */
     static uint32_t UBS_BUF_POOL_SPACE_SIZE;
-    static uint16_t UBS_BUF_EXPAND_SIZE_MB;
+    static uint16_t UBS_BUF_BLOCK_SIZE_MB;
     static uint16_t UBS_BUF_INIT_SIZE_MB;
-    static uint16_t UBS_BUF_DIRECT_INIT_BLOCK_COUNT;
+    static uint32_t UBS_BUF_DIRECT_INIT_SIZE_MB;
     static std::string
         UBS_BUF_PAGE_TYPE; /* page type: "large"(64K) | "tiny"(4K, pure CTP), unified with legacy umq block_type */
+    static uint16_t UBS_BUF_BATCH_SIZE; /* Power-of-two batch size in mini blocks. */
     static bool UBS_BUF_ASYNC_EXPAND;
+    static bool UBS_BUF_SHRINK_ENABLE; /* Enabled only when UBS_BUF_SHRINK_ENABLE=1. */
+    static uint32_t UBS_BUF_SHRINK_FREE_RATIO;
+    static uint32_t UBS_BUF_SHRINK_MIN_FREE_BLOCKS;
+    static uint32_t UBS_BUF_SHRINK_MIN_RESIDENT_MINI_BLOCKS;
+    static uint32_t UBS_BUF_SHRINK_MIN_RESIDENT_DIRECT_BLOCKS;
+    static uint32_t UBS_BUF_SHRINK_DECAY_MS;
+    static uint32_t UBS_BUF_SHRINK_TICK_MS;
+    static uint32_t UBS_BUF_SHRINK_COOLDOWN_MS;
     /* externalized from constants */
     static uint32_t UBS_CONNECTS_BUF_DEFAULT_KB; /* unified send/recv buffer default KB, negotiated via handshake */
     static uint32_t
