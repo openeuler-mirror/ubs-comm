@@ -71,6 +71,11 @@ Result UrmaBackend::Init(bool initUrmaOnly) noexcept
     /* step0: init setting */
     UrmaSetting::Init();
 
+    if (InitDevNullFd() != UBS_OK) {
+        UBS_VLOG_ERR("Failed to initialize backend as init /dev/null fd failed");
+        return UBS_ERROR;
+    }
+
     Result result = UBS_OK;
     /*
      * Urma core may already be up when Init(true) ran first; skip the load/init steps so a
@@ -186,6 +191,10 @@ void UrmaBackend::UnInit() noexcept
 
 void UrmaBackend::UnInitInner() noexcept
 {
+    if (dev_null_fd_ >= 0) {
+        LibcApi::close(dev_null_fd_);
+        dev_null_fd_ = -1;
+    }
     /* Close the flow-control gate first, so credit returns during teardown early-exit
      * before calling back into the socket layer. */
     UrmaFcEventAdapter::UnInit();
@@ -245,6 +254,16 @@ void UrmaBackend::UnLoadUrmaApi() noexcept
     DlApi::UnLoad(LOAD_URMA);
 
     UBS_VLOG_DEBUG("urma api unloaded");
+}
+
+Result UrmaBackend::InitDevNullFd()
+{
+    dev_null_fd_ = LibcApi::open("/dev/null", O_RDWR | O_CLOEXEC);
+    if (dev_null_fd_ < 0) {
+        UBS_VLOG_ERR("Failed to open /dev/null, errno: %d : %s", errno, strerror(errno));
+        return UBS_ERROR;
+    }
+    return UBS_OK;
 }
 
 Result UrmaBackend::InitKeepAliveManager()
@@ -656,16 +675,6 @@ void UrmaBackend::ClearPendingClose() noexcept
 
 bool UrmaBackend::TakeFdPlaceholder(int fd) noexcept
 {
-    /* shared /dev/null placeholder source, opened lazily once per process.
-     * 函数局部 static 初始化本身线程安全, 与注册表无关, 循环调用零开销。 */
-    static const int devnull_fd = LibcApi::open("/dev/null", O_RDWR | O_CLOEXEC);
-    if (devnull_fd < 0) {
-        const int openErrno = errno;
-        UBS_VLOG_WARN("open /dev/null for fd(%d) placeholder failed (errno=%d), degrade to no placeholder", fd,
-                      openErrno);
-        return false;
-    }
-
     auto *slots = pending_close_slots_.load(std::memory_order_acquire);
     if (UNLIKELY(slots == nullptr || fd < 0 ||
                  static_cast<uint32_t>(fd) >= pending_close_capacity_.load(std::memory_order_acquire))) {
@@ -682,21 +691,14 @@ bool UrmaBackend::TakeFdPlaceholder(int fd) noexcept
     if (slot.placeholder_taken.load(std::memory_order_acquire)) {
         return true; /* 幂等: 仅 owner 线程写入该标志 */
     }
-    /* dup3 atomically replaces the TCP socket with /dev/null under the fd number:
-     * the original socket is closed by the kernel (FIN sent), while the number
-     * stays occupied until the hold release path closes it.
-     * NOTE: dup3 returns newfd (== fd) on success and -1 on error — never 0 */
-    const int dupRet = LibcApi::dup3(devnull_fd, fd, O_CLOEXEC);
-    if (dupRet != fd) {
-        const int dupErrno = errno; /* save errno before logging */
-        UBS_VLOG_WARN("dup3 /dev/null placeholder onto fd(%d) failed (devnull_fd=%d, ret=%d, errno=%d), "
-                      "degrade to no placeholder",
-                      fd, devnull_fd, dupRet, dupErrno);
-        return false;
+
+    if (!static_cast<UrmaSocket *>(sock)->FdDuplicated()) {
+        if (!DropTcpRetainFd(fd)) {
+            UBS_VLOG_WARN("dup placeholder onto fd(%d) failed (devnull_fd=%d), degrade to no placeholder",
+                          fd, dev_null_fd_);
+            return false;
+        }
     }
-    /* 竞态复查: dup3 期间 CLOSE CQE 抢先到达会 exchange 掉槽位指针。此时 fd 已换为 /dev/null
-     * 占位(原始 socket 已被 dup3 关闭), 返回 false 由调用方 close(fd) 归还 fd 号 —
-     * 不泄漏、不双关。 */
     Socket *expected = sock;
     if (!slot.sock.compare_exchange_strong(expected, sock, std::memory_order_acquire, std::memory_order_relaxed)) {
         return false;
@@ -736,6 +738,37 @@ static std::atomic<uint64_t> g_conn_id{0};
 uint64_t UrmaBackend::AllocConnId() noexcept
 {
     return g_conn_id.fetch_add(1, std::memory_order_relaxed) + 1;
+}
+
+bool UrmaBackend::DropTcpRetainFd(int fd) noexcept
+{
+    if (UNLIKELY(dev_null_fd_ < 0)) {
+        UBS_VLOG_WARN("DropTcpRetainFd skipped for fd(%d): no /dev/null placeholder", fd);
+        return false;
+    }
+    static constexpr int RETRY_INTERVAL_US = 100;
+    static constexpr int RETRY_MAX_TIMES = 3;
+    int retry_times = 0;
+    while (true) {
+        const int ret = LibcApi::dup3(dev_null_fd_, fd, O_CLOEXEC);
+        if (ret == fd) {
+            return true;
+        }
+        const int savedErrno = errno;
+        if (savedErrno != EINTR && savedErrno != EBUSY) {
+            UBS_VLOG_WARN("Failed to dup /dev/null to socket(%d) errno: %d : %s", fd, savedErrno,
+                          strerror(savedErrno));
+            return false;
+        }
+        if (++retry_times > RETRY_MAX_TIMES) {
+            UBS_VLOG_WARN("Failed to dup /dev/null to socket(%d) after retry (%d) times errno: %d : %s", fd,
+                          RETRY_MAX_TIMES, savedErrno, strerror(savedErrno));
+            return false;
+        }
+        std::this_thread::sleep_for(std::chrono::microseconds(RETRY_INTERVAL_US));
+    }
+    UBS_VLOG_WARN("Drop TCP retain fd failed, fd: %d\n", fd);
+    return false;
 }
 
 void UrmaBackend::LogInvalidFd(int fd, Socket *sock, const char *site) noexcept
@@ -844,7 +877,9 @@ void UrmaBackend::HandleErrorCqe(urma_cr_t *cr)
                 UrmaBackend::Instance().RecordBrokenConn(urma_sock->GetPeerAddrId(), urma_sock->GetConnId());
             }
             urma_sock->State(SocketState::SOCK_STAT_BROKEN);
-            LibcApi::shutdown(urma_sock->Fd(), SHUT_RD);
+            if (!urma_sock->FdDuplicated()) {
+                LibcApi::shutdown(urma_sock->Fd(), SHUT_RD);
+            }
             urma_sock->NotifySocketReadable();
             UBS_VLOG_WARN("handle error cr for channel broken: status=%u, user_ctx=0x%lx, op_code=%u, flag=0x%hhx, "
                           "fd=%d, sender_type=%d, conn_id=%lu",

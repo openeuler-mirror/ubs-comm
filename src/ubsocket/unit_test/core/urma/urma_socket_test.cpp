@@ -1047,6 +1047,61 @@ static int MockLibcShutdownPassthrough(int, int)
 }
 } // namespace
 
+/* channel-broken 错误 CQE 的 FdDuplicated 守卫: 建链后 fd 已被 dup3 成 /dev/null,
+ * 再对该 fd shutdown 必得 ENOTSOCK; 守卫需只拦 shutdown, 状态推进与 readable 通知不受影响 */
+TEST_F(UrmaSocketTest, HandleErrorCqe_ChannelBroken_FdDuplicatedGuardsShutdown)
+{
+    /* case 1: TCP 已 dup → shutdown 跳过, BROKEN 推进与 readable 通知照常 */
+    {
+        SCOPED_TRACE("case: fd_duplicated_skips_shutdown");
+        auto urma_sock = MakeRef<UrmaSocket>(TEST_FD);
+        urma_sock->SetSocketFlags(URMA_SOCKET_MASK_LINK_SWITCH | URMA_SOCKET_MASK_TCP_DUPED);
+        urma_sock->context_ =
+            MakeRef<UrmaContext>(nullptr, MakeRef<UrmaDevice>("ut_dev", "", urma_device_attr_t{}), urma_eid_info_t{});
+        auto sock = RefConvert<UrmaSocket, Socket>(urma_sock);
+        ArraySet<Socket>::GetInstance().OverrideItem(TEST_FD, sock.Get());
+
+        g_libcShutdownCalls = 0;
+        auto *origShutdown = LibcApi::shutdown_ptr;
+        LibcApi::shutdown_ptr = MockLibcShutdownPassthrough;
+
+        auto cr = MakeErrorCr(URMA_CR_REM_ACCESS_ABORT_ERR,
+                              SenderCRContext{CTRL_DATA_RECEiVE, 0, TEST_FD, urma_sock->CqeGeneration()}.value, 0);
+        UrmaBackend::Instance().HandleCqe(0, 1, &cr);
+
+        EXPECT_EQ(SOCK_STAT_BROKEN, urma_sock->State()) << "guard must not block state transition";
+        EXPECT_EQ(0, g_libcShutdownCalls) << "dropped fd must not be shutdown again";
+        EXPECT_TRUE(urma_sock->socket_readable_ready_.load()) << "readable notify must survive the guard";
+
+        LibcApi::shutdown_ptr = origShutdown;
+        GlobalMockObject::verify();
+    }
+    /* case 2: TCP 未 drop (半建立/降级态) → shutdown 照常调用 */
+    {
+        SCOPED_TRACE("case: tcp_alive_still_shutdowns");
+        auto urma_sock = MakeRef<UrmaSocket>(TEST_FD);
+        urma_sock->SetSocketFlags(URMA_SOCKET_MASK_LINK_SWITCH);
+        urma_sock->context_ =
+            MakeRef<UrmaContext>(nullptr, MakeRef<UrmaDevice>("ut_dev", "", urma_device_attr_t{}), urma_eid_info_t{});
+        auto sock = RefConvert<UrmaSocket, Socket>(urma_sock);
+        ArraySet<Socket>::GetInstance().OverrideItem(TEST_FD, sock.Get());
+
+        g_libcShutdownCalls = 0;
+        auto *origShutdown = LibcApi::shutdown_ptr;
+        LibcApi::shutdown_ptr = MockLibcShutdownPassthrough;
+
+        auto cr = MakeErrorCr(URMA_CR_REM_ACCESS_ABORT_ERR,
+                              SenderCRContext{CTRL_DATA_RECEiVE, 0, TEST_FD, urma_sock->CqeGeneration()}.value, 0);
+        UrmaBackend::Instance().HandleCqe(0, 1, &cr);
+
+        EXPECT_EQ(SOCK_STAT_BROKEN, urma_sock->State());
+        EXPECT_EQ(1, g_libcShutdownCalls) << "live TCP fd must still be shutdown for read-side EOF";
+
+        LibcApi::shutdown_ptr = origShutdown;
+        GlobalMockObject::verify();
+    }
+}
+
 /* CLOSE notifies peer closure; an error CQE alone does not mark the peer reset. */
 TEST_F(UrmaSocketTest, HandleCqe_PeerCloseSemantics)
 {
@@ -1373,6 +1428,68 @@ TEST_F(UrmaSocketTest, SetSockOpt_SO_LINGER)
     }
 
     LibcApi::setsockopt_ptr = orig_set;
+    LibcApi::getsockopt_ptr = orig_get;
+}
+
+/* getsockopt(SO_ERROR) 占位 fd 适配: URMA 建链后 fd 被 dup3 成 /dev/null, 透传 libc 必得
+ * ENOTSOCK (brpc CheckConnected 误判); 由 socket 状态适配返回连接状态 */
+TEST_F(UrmaSocketTest, GetSockOpt_SO_ERROR_FdDuplicated)
+{
+    struct SoErrorCase {
+        const char *name;
+        bool tcp_dropped;
+        SocketState state;
+        socklen_t optlen;
+        int expect_rc;
+        int expect_errno; /* -1: 不校验 */
+        int expect_value;
+        int expect_libc_calls;
+    };
+    static const SoErrorCase cases[] = {
+        /* dropped + ESTABLISHED: 适配返回 0 (连接无错误), 不透传 libc */
+        {"dropped_established_returns_zero", true, SOCK_STAT_ESTABLISHED, sizeof(int), 0, -1, 0, 0},
+        /* dropped + BROKEN: 已建立连接被异常断开 -> ECONNRESET */
+        {"dropped_broken_returns_econnreset", true, SOCK_STAT_BROKEN, sizeof(int), 0, -1, ECONNRESET, 0},
+        /* dropped + SHUTDOWN: 对端半关闭, 连接本身无错误 -> 0 */
+        {"dropped_shutdown_returns_zero", true, SOCK_STAT_SHUTDOWN, sizeof(int), 0, -1, 0, 0},
+        /* dropped + optlen 不足 sizeof(int): EINVAL, 不透传 libc */
+        {"dropped_short_optlen_einval", true, SOCK_STAT_ESTABLISHED, 2, -1, EINVAL, 0, 0},
+        /* 未 dropped (fd 仍是真 TCP): 透传 libc */
+        {"not_dropped_passthrough_libc", false, SOCK_STAT_ESTABLISHED, sizeof(int), 0, -1, 0, 1},
+    };
+
+    (void)LibcApi::Load(); /* 确保 ptr 非 null, 再替换为记录型 mock */
+    auto *orig_get = LibcApi::getsockopt_ptr;
+    LibcApi::getsockopt_ptr = MockLibcGetsockoptPassthrough;
+    GlobalSetting::UBS_NATIVE_TCP_MODE = false;
+
+    for (const auto &c : cases) {
+        SCOPED_TRACE(c.name);
+        auto urma_sock = MakeRef<UrmaSocket>(TEST_FD);
+        if (c.tcp_dropped) {
+            urma_sock->SetSocketFlags(URMA_SOCKET_MASK_TCP_DUPED);
+        }
+        urma_sock->State(c.state);
+        auto sock = RefConvert<UrmaSocket, Socket>(urma_sock);
+        ArraySet<Socket>::GetInstance().OverrideItem(TEST_FD, sock.Get());
+
+        int err = -1;
+        socklen_t errlen = c.optlen;
+        g_libcGetsockoptCalls = 0;
+        errno = 0;
+        EXPECT_EQ(c.expect_rc, ubsocket_getsockopt(TEST_FD, SOL_SOCKET, SO_ERROR, &err, &errlen));
+        if (c.expect_errno >= 0) {
+            EXPECT_EQ(c.expect_errno, errno);
+        }
+        EXPECT_EQ(c.expect_libc_calls, g_libcGetsockoptCalls);
+        if (c.expect_rc == 0 && c.expect_libc_calls == 0) {
+            EXPECT_EQ(c.expect_value, err);
+            EXPECT_EQ(sizeof(int), static_cast<size_t>(errlen));
+        }
+
+        ArraySet<Socket>::GetInstance().OverrideItem(TEST_FD, nullptr);
+    }
+
     LibcApi::getsockopt_ptr = orig_get;
 }
 

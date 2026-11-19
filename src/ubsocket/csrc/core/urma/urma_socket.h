@@ -53,6 +53,7 @@ public:
 constexpr uint32_t URMA_SOCKET_MASK_LINK_SWITCH = 0x1; /* bit 0: link switch enabled */
 constexpr uint32_t URMA_SOCKET_MASK_DEGRADE = 0x2;     /* bit 1: degrade to tcp enabled */
 constexpr uint32_t URMA_SOCKET_MASK_BIND_REMOTE = 0x4; /* bit 2: remote resources bound (local state, never on wire) */
+constexpr uint32_t URMA_SOCKET_MASK_TCP_DUPED = 0x8;   /* bit 3: TCP fd replaced by /dev/null (local state, never on wire) */
 
 ALWAYS_INLINE Result SocketMaskToErrnoFlag(uint32_t conn_flag)
 {
@@ -202,6 +203,11 @@ public:
     bool LinkSwitchEnable()
     {
         return (socket_flags.load(std::memory_order_relaxed) & URMA_SOCKET_MASK_LINK_SWITCH) != 0;
+    }
+
+    bool FdDuplicated() const noexcept override
+    {
+        return (socket_flags.load(std::memory_order_relaxed) & URMA_SOCKET_MASK_TCP_DUPED) != 0;
     }
 
     UrmaAliveInfoPtr GetAliveInfo()

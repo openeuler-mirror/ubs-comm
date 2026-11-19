@@ -449,6 +449,17 @@ UBS_API int UB_API_WRAP(getsockopt)(int fd, int level, int optname, void *optval
         }
     }
 
+    if (level == SOL_SOCKET && optname == SO_ERROR && sock->Type() == SocketType::SOCK_TYPE_URMA &&
+        sock->FdDuplicated()) {
+        if (optval == nullptr || optlen == nullptr || *optlen < sizeof(int)) {
+            errno = EINVAL;
+            return -1;
+        }
+        *static_cast<int *>(optval) = (sock->State() == SOCK_STAT_BROKEN) ? ECONNRESET : 0;
+        *optlen = sizeof(int);
+        return 0;
+    }
+
     if (level < static_cast<int>(UbsocketLevel::SOL_UB)) {
         return LibcApi::getsockopt(fd, level, optname, optval, optlen);
     }

@@ -296,6 +296,12 @@ static ock::ubs::Result MockCreateUrmaSocket(int fd, SocketType, SocketPtr &sock
     sock = RefConvert<UrmaSocket, Socket>(created);
     return UBS_OK;
 }
+
+/* 异步建链成功路径 DropTcpRetainFd 会真实调用 dup3: mock 成功, 不触碰真实 fd 表 */
+static int MockDup3Success(int, int newfd, int)
+{
+    return newfd;
+}
 } // namespace
 
 class UrmaConnOpsTest : public ::testing::Test {
@@ -809,12 +815,19 @@ TEST_F(UrmaConnOpsTest, ClientDoWaitPeerAck_Happy_CommitsAndReturnsDone)
     uint32_t peer_ack = 0;
     PushSendOk();
     PushRecvData(&peer_ack, sizeof(peer_ack));
+    /* 异步建链成功即断开 TCP: dup3 /dev/null 占位成功后应置 TCP_DUPED 标志 */
+    UrmaBackend::Instance().dev_null_fd_ = 5;
+    LibcApi::dup3_ptr = MockDup3Success;
 
     EXPECT_EQ(ConnStageResult::kDone, ops->Execute(1000));
     EXPECT_EQ(ConnState::kConnEstablished, ops->State());
     UrmaSocket *urma_sock = RefStaticCastToRaw<UrmaSocket>(sock_ptr);
     EXPECT_TRUE(urma_sock->IsBindRemote()); /* CommitRemotePeer 内 SetBindRemote(true) */
     EXPECT_EQ(42u, urma_sock->GetPeerNode().eid.in4.addr);
+    EXPECT_TRUE(urma_sock->FdDuplicated()) << "async connect success must drop the retain TCP fd";
+
+    UrmaBackend::Instance().dev_null_fd_ = -1;
+    LibcApi::dup3_ptr = nullptr;
 }
 
 TEST_F(UrmaConnOpsTest, ServerDoWaitPeerAck_Happy_SetsEstablishedAndRestoresBlocking)
@@ -829,11 +842,18 @@ TEST_F(UrmaConnOpsTest, ServerDoWaitPeerAck_Happy_SetsEstablishedAndRestoresBloc
     uint32_t peer_ack = 0;
     PushSendOk();
     PushRecvData(&peer_ack, sizeof(peer_ack));
+    /* 异步建链成功即断开 TCP: dup3 /dev/null 占位成功后应置 TCP_DUPED 标志 */
+    UrmaBackend::Instance().dev_null_fd_ = 5;
+    LibcApi::dup3_ptr = MockDup3Success;
 
     EXPECT_EQ(ConnStageResult::kDone, ops->Execute(1000));
     EXPECT_EQ(ConnState::kConnEstablished, ops->State());
     EXPECT_EQ(SOCK_STAT_ESTABLISHED, ops->sock_->State());
     EXPECT_EQ(1, g_fcntl_setfl_calls); /* OnConnEstablished 恢复 blocking 触发 SETFL */
+    EXPECT_TRUE(ops->urma_sock_->FdDuplicated()) << "async accept success must drop the retain TCP fd";
+
+    UrmaBackend::Instance().dev_null_fd_ = -1;
+    LibcApi::dup3_ptr = nullptr;
 }
 
 /* ==================== OnConnDone ==================== */

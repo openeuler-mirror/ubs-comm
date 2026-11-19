@@ -24,6 +24,7 @@
 #include "core/urma/urma_socket.h"
 #include "core/urma/urma_socket_types.h"
 #include "core/urma/urma_wrapper.h"
+#include "under_api/dl_libc_api.h"
 #include "under_api/urma/dl_urma_api.h"
 
 using namespace ock::ubs;
@@ -123,6 +124,12 @@ static ssize_t MockRecvAckFail(int, const void *, size_t size, uint32_t)
 static urma_status_t MockUrmaPostRecvWrSuccess(urma_jetty_t *, urma_jfr_wr_t *, urma_jfr_wr_t **)
 {
     return URMA_SUCCESS;
+}
+
+/* 建链成功路径 DropTcpRetainFd 会真实调用 dup3: mock 成功, 不触碰真实 fd 表 */
+static int MockDup3Success(int, int newfd, int)
+{
+    return newfd;
 }
 } // namespace
 
@@ -248,6 +255,7 @@ TEST_F(ExchangeSocketResourcesTest, SendFirst_SendSocketDataFails_ReturnsTcpExch
 
     ock::ubs::Result ret = sock_->ExchangeSocketResources(true);
     EXPECT_EQ(UBS_TCP_EXCHANGE, ret);
+    EXPECT_FALSE(sock_->FdDuplicated()) << "degraded socket must keep its TCP fd (no /dev/null takeover)";
     GlobalMockObject::verify();
 }
 
@@ -313,11 +321,18 @@ TEST_F(ExchangeSocketResourcesTest, SendFirst_Success_ReturnsOk)
     MOCKER_CPP(&SocketConnHelper::SendSocketData).stubs().will(invoke(MockSendSuccess));
     MOCKER_CPP(&SocketConnHelper::RecvSocketData).stubs().will(invoke(MockRecvSuccess));
     MOCKER_CPP(&UrmaJetty::ImportRemoteJetty).stubs().will(returnValue(static_cast<int32_t>(UBS_OK)));
+    /* 建链成功即断开 TCP: dup3 /dev/null 占位成功后应置 TCP_DUPED 标志 */
+    UrmaBackend::Instance().dev_null_fd_ = 5;
+    LibcApi::dup3_ptr = MockDup3Success;
 
     ock::ubs::Result ret = sock_->ExchangeSocketResources(true);
     EXPECT_EQ(UBS_OK, ret);
     EXPECT_TRUE(sock_->IsBindRemote());
+    EXPECT_TRUE(sock_->FdDuplicated()) << "successful exchange must drop the retain TCP fd";
     GlobalMockObject::verify();
+
+    UrmaBackend::Instance().dev_null_fd_ = -1;
+    LibcApi::dup3_ptr = nullptr;
 }
 
 TEST_F(ExchangeSocketResourcesTest, NotSendFirst_SendSocketDataFails_ReturnsTcpExchange)
@@ -340,9 +355,16 @@ TEST_F(ExchangeSocketResourcesTest, NotSendFirst_Success_ReturnsOk)
     MOCKER_CPP(&SocketConnHelper::RecvSocketData).stubs().will(invoke(MockRecvSuccess));
     MOCKER_CPP(&UrmaJetty::ImportRemoteJetty).stubs().will(returnValue(static_cast<int32_t>(UBS_OK)));
     MOCKER_CPP(&SocketConnHelper::SendSocketData).stubs().will(invoke(MockSendSuccess));
+    /* 建链成功即断开 TCP: dup3 /dev/null 占位成功后应置 TCP_DUPED 标志 */
+    UrmaBackend::Instance().dev_null_fd_ = 5;
+    LibcApi::dup3_ptr = MockDup3Success;
 
     ock::ubs::Result ret = sock_->ExchangeSocketResources(false);
     EXPECT_EQ(UBS_OK, ret);
     EXPECT_TRUE(sock_->IsBindRemote());
+    EXPECT_TRUE(sock_->FdDuplicated()) << "successful exchange must drop the retain TCP fd";
     GlobalMockObject::verify();
+
+    UrmaBackend::Instance().dev_null_fd_ = -1;
+    LibcApi::dup3_ptr = nullptr;
 }

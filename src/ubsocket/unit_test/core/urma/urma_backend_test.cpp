@@ -19,6 +19,7 @@
 #include "jetty/urma_jetty_pool_abstract.h"
 #include "jetty/urma_jetty_pool_dedicated.h"
 #include "under_api/dl_api.h"
+#include "under_api/dl_libc_api.h"
 #include "urma_backend.h"
 #include "urma_context_pool.h"
 #include "urma_io_buf_pool.h"
@@ -62,6 +63,33 @@ urma_status_t MockRegisterLog(urma_log_cb_t)
 void MockSetLogLevel(urma_vlog_level_t)
 {
     ++g_logSetCount;
+}
+
+/* dup3 结果控制: 供 /dev/null 占位 (DropTcpRetainFd / TakeFdPlaceholder) 测试 */
+static int g_dup3Calls = 0;
+static int MockDup3Success(int, int newfd, int)
+{
+    ++g_dup3Calls;
+    return newfd;
+}
+static int MockDup3FailHard(int, int, int)
+{
+    ++g_dup3Calls;
+    errno = EINVAL;
+    return -1;
+}
+static int MockDup3EintrOnceThenOk(int, int newfd, int)
+{
+    ++g_dup3Calls;
+    if (g_dup3Calls == 1) {
+        errno = EINTR;
+        return -1;
+    }
+    return newfd;
+}
+static int MockLibcCloseOk(int)
+{
+    return 0;
 }
 
 } // namespace
@@ -225,6 +253,155 @@ TEST_F(UrmaBackendTest, PendingCloseRejectsInvalidAndEmptySlots)
     EXPECT_TRUE(backend_->HasPendingClose(100));
     backend_->ReleasePendingClose(100);
     EXPECT_FALSE(backend_->HasPendingClose(100));
+}
+
+/* ===================== DropTcpRetainFd (/dev/null 占位原 TCP fd) ===================== */
+
+/* dev_null_fd_ 未初始化: 直接降级 false, 不触碰 dup3 */
+TEST_F(UrmaBackendTest, DropTcpRetainFd_NoDevNull_ReturnsFalseWithoutDup3)
+{
+    backend_->dev_null_fd_ = -1;
+    g_dup3Calls = 0;
+    LibcApi::dup3_ptr = MockDup3Success;
+
+    EXPECT_FALSE(backend_->DropTcpRetainFd(100));
+    EXPECT_EQ(0, g_dup3Calls);
+
+    LibcApi::dup3_ptr = nullptr;
+}
+
+TEST_F(UrmaBackendTest, DropTcpRetainFd_Dup3Succeeds_ReturnsTrue)
+{
+    backend_->dev_null_fd_ = 5; /* 仅判 >= 0, 真实 dup3 由 mock 接管 */
+    g_dup3Calls = 0;
+    LibcApi::dup3_ptr = MockDup3Success;
+
+    EXPECT_TRUE(backend_->DropTcpRetainFd(100));
+    EXPECT_EQ(1, g_dup3Calls);
+
+    backend_->dev_null_fd_ = -1;
+    LibcApi::dup3_ptr = nullptr;
+}
+
+/* 非重试类错误 (EINVAL): 单次失败即返回 false, 不重试 */
+TEST_F(UrmaBackendTest, DropTcpRetainFd_Dup3HardFails_StopsRetryingAndReturnsFalse)
+{
+    backend_->dev_null_fd_ = 5;
+    g_dup3Calls = 0;
+    LibcApi::dup3_ptr = MockDup3FailHard;
+
+    EXPECT_FALSE(backend_->DropTcpRetainFd(100));
+    EXPECT_EQ(1, g_dup3Calls);
+
+    backend_->dev_null_fd_ = -1;
+    LibcApi::dup3_ptr = nullptr;
+}
+
+/* EINTR: 按重试策略再来一次, 重试内成功即返回 true */
+TEST_F(UrmaBackendTest, DropTcpRetainFd_EintrRetriesThenSucceeds)
+{
+    backend_->dev_null_fd_ = 5;
+    g_dup3Calls = 0;
+    LibcApi::dup3_ptr = MockDup3EintrOnceThenOk;
+
+    EXPECT_TRUE(backend_->DropTcpRetainFd(100));
+    EXPECT_EQ(2, g_dup3Calls);
+
+    backend_->dev_null_fd_ = -1;
+    LibcApi::dup3_ptr = nullptr;
+}
+
+/* ===================== TakeFdPlaceholder x FdDuplicated ===================== */
+
+/* TCP 已在建链后 dup 成 /dev/null: 占位收尾不得再次 dup3 (fd 已是 /dev/null), 槽位仍要标记 taken */
+TEST_F(UrmaBackendTest, TakeFdPlaceholder_FdDuplicated_SkipsDup3AndTakesSlot)
+{
+    auto sock = MakeRef<UrmaSocket>(100);
+    sock->SetSocketFlags(URMA_SOCKET_MASK_TCP_DUPED);
+    backend_->EnsurePendingCloseRegistry();
+    backend_->HoldPendingClose(100, sock.Get());
+
+    backend_->dev_null_fd_ = 5; /* 若误走 dup3 分支, mock 计数会暴露 */
+    g_dup3Calls = 0;
+    LibcApi::dup3_ptr = MockDup3Success;
+
+    EXPECT_TRUE(backend_->TakeFdPlaceholder(100));
+    EXPECT_EQ(0, g_dup3Calls) << "dropped socket must not dup3 again";
+
+    /* taken=true 时 Release 会 close 占位 fd, mock 掉避免真实 close 假 fd */
+    LibcApi::close_ptr = MockLibcCloseOk;
+    backend_->ReleasePendingClose(100);
+    EXPECT_FALSE(backend_->HasPendingClose(100));
+
+    backend_->dev_null_fd_ = -1;
+    LibcApi::dup3_ptr = nullptr;
+    LibcApi::close_ptr = nullptr;
+}
+
+/* TCP 未 drop (建链失败/降级等半建立态): 占位路径必须 dup3; 失败则降级 false 且不标记 taken */
+TEST_F(UrmaBackendTest, TakeFdPlaceholder_NotDropped_Dup3FailsReturnsFalse)
+{
+    auto sock = MakeRef<UrmaSocket>(100);
+    backend_->EnsurePendingCloseRegistry();
+    backend_->HoldPendingClose(100, sock.Get());
+
+    backend_->dev_null_fd_ = 5;
+    g_dup3Calls = 0;
+    LibcApi::dup3_ptr = MockDup3FailHard;
+
+    EXPECT_FALSE(backend_->TakeFdPlaceholder(100));
+    EXPECT_EQ(1, g_dup3Calls);
+
+    /* 未 taken: Release 不走 close, 直接回收 hold */
+    backend_->ReleasePendingClose(100);
+    EXPECT_FALSE(backend_->HasPendingClose(100));
+
+    backend_->dev_null_fd_ = -1;
+    LibcApi::dup3_ptr = nullptr;
+}
+
+/* TCP 未 drop: 占位路径经 DropTcpRetainFd 成功 dup3 后标记 taken, Release 负责 close 占位 fd */
+TEST_F(UrmaBackendTest, TakeFdPlaceholder_NotDropped_Dup3Succeeds_TakesSlot)
+{
+    auto sock = MakeRef<UrmaSocket>(100);
+    backend_->EnsurePendingCloseRegistry();
+    backend_->HoldPendingClose(100, sock.Get());
+
+    backend_->dev_null_fd_ = 5;
+    g_dup3Calls = 0;
+    LibcApi::dup3_ptr = MockDup3Success;
+
+    EXPECT_TRUE(backend_->TakeFdPlaceholder(100));
+    EXPECT_EQ(1, g_dup3Calls);
+    EXPECT_FALSE(sock->FdDuplicated()) << "TakeFdPlaceholder must not mark the socket duplicated";
+
+    LibcApi::close_ptr = MockLibcCloseOk;
+    backend_->ReleasePendingClose(100);
+    EXPECT_FALSE(backend_->HasPendingClose(100));
+
+    backend_->dev_null_fd_ = -1;
+    LibcApi::dup3_ptr = nullptr;
+    LibcApi::close_ptr = nullptr;
+}
+
+/* /dev/null 占位 fd 未初始化: 经 DropTcpRetainFd 早退 false, 不触碰 dup3 且不标记 taken */
+TEST_F(UrmaBackendTest, TakeFdPlaceholder_NoDevNull_ReturnsFalseWithoutDup3)
+{
+    auto sock = MakeRef<UrmaSocket>(100);
+    backend_->EnsurePendingCloseRegistry();
+    backend_->HoldPendingClose(100, sock.Get());
+
+    backend_->dev_null_fd_ = -1;
+    g_dup3Calls = 0;
+    LibcApi::dup3_ptr = MockDup3Success;
+
+    EXPECT_FALSE(backend_->TakeFdPlaceholder(100));
+    EXPECT_EQ(0, g_dup3Calls);
+
+    backend_->ReleasePendingClose(100);
+    EXPECT_FALSE(backend_->HasPendingClose(100));
+
+    LibcApi::dup3_ptr = nullptr;
 }
 
 TEST_F(UrmaBackendTest, AllocConnIdIsMonotonicAndNeverZero)

@@ -812,6 +812,9 @@ Result UrmaSocket::ExchangeSocketResources(bool send_first)
 {
     Result ret = DoExchangeSocketResources(send_first);
     if (ret == UBS_OK) {
+        if (UrmaBackend::Instance().DropTcpRetainFd(raw_socket_)) {
+            SetSocketFlags(URMA_SOCKET_MASK_TCP_DUPED);
+        }
         return ret;
     }
 

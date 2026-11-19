@@ -135,6 +135,11 @@ public:
         return -1;
     }
 
+    virtual bool FdDuplicated() const noexcept
+    {
+        return false;
+    }
+
     /*
      * shutdown(how) transport hook (half-close, SHUT_WR/SHUT_RD/SHUT_RDWR).
      * return 0: consumed by the transport; -1: not supported, caller falls
