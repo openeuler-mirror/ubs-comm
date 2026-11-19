@@ -80,6 +80,27 @@ public:
         return enabled_;
     }
 
+    /* Smallest batch worth posting (limit/16, at least 1): a smaller grant is refused and the
+     * chain re-parks, so a nearly spent budget cannot fragment it into one-CQE-per-WR batches.
+     * Capped by how many WRs of this slice's average SGE size the byte window can hold. */
+    uint32_t BatchFloor(uint32_t sliceWrs, uint64_t sliceBytes) const noexcept
+    {
+        uint32_t batchFloor = limit_ / 16U;
+        if (batchFloor == 0) {
+            batchFloor = 1U;
+        }
+        if (limit_bytes_ != 0 && sliceWrs != 0) {
+            const uint64_t avgWrBytes = (sliceBytes + sliceWrs - 1U) / sliceWrs;
+            if (avgWrBytes != 0) {
+                const uint64_t byteWindowWrs = limit_bytes_ / avgWrBytes;
+                if (byteWindowWrs < batchFloor) {
+                    batchFloor = (byteWindowWrs == 0) ? 1U : static_cast<uint32_t>(byteWindowWrs);
+                }
+            }
+        }
+        return batchFloor;
+    }
+
     /* Acquire up to demandCreditCount credits, return the granted amount [0, demandCreditCount];
      * 0 means credits exhausted. Grants everything when disabled. WR count only. */
     uint32_t AcquireCredit(uint32_t demandCreditCount) noexcept;
@@ -94,6 +115,14 @@ public:
 
     /* Return creditCount WRs and byteCount bytes together (the batch CQE path). */
     void ReleaseCredit(uint32_t creditCount, uint64_t byteCount) noexcept;
+
+    /* As ReleaseCredit, but does not wake waiters: the chain continuation re-consumes the
+     * charge immediately. The caller must call NotifyIfAvailable() if capacity is left over. */
+    void ReleaseCreditNoNotify(uint32_t creditCount, uint64_t byteCount) noexcept;
+
+    /* Recompute the free WR budget and wake waiters when any remain (no-op when none wait or
+     * the pool is still fully used). */
+    void NotifyIfAvailable() noexcept;
 
     /* Register/unregister a connection (idempotent; the same fd overwrites sockGeneration,
      * re-anchors owner to the current thread and updates the credit demand). creditBudget is the

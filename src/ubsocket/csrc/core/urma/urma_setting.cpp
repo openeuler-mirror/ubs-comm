@@ -124,9 +124,10 @@ uint32_t UrmaSetting::UBS_RX_MAX_IN_FLIGHT =
  * in-flight READ WRs then share one credit pool; auto-disabled under busy_poll). */
 FlowControlMode UrmaSetting::UBS_FLOW_CONTROL = FlowControlMode::NONE;
 /* WR side of the same credit pool: guards SQ occupancy only (the byte window below bounds
- * memory). 2048 = 8MiB / 4KB, so the byte window can actually bind for small messages instead
- * of degenerating into a pure WR cap; still far below the per-connection JFS depth (<=8K). */
-uint32_t UrmaSetting::UBS_RX_CREDIT_READ_WRS = 2048;
+ * memory). 128 keeps the number of in-flight READ chains small; the sliver floor derived from
+ * it (limit/16 = 8 WRs, further capped by the byte window) still admits a whole window of
+ * large SGEs, so the two dimensions stay usable together. */
+uint32_t UrmaSetting::UBS_RX_CREDIT_READ_WRS = 128;
 /* In-flight READ byte window (memory-side bound of the same credit pool). 8MiB keeps the
  * receive-side block working set bounded regardless of message size; the WR limit above
  * remains the SQ-occupancy safety net. */

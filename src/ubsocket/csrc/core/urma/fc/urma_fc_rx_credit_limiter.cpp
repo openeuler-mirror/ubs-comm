@@ -119,6 +119,12 @@ void UrmaFcRxCreditLimiter::ReleaseCredit(uint32_t creditCount) noexcept
 
 void UrmaFcRxCreditLimiter::ReleaseCredit(uint32_t creditCount, uint64_t byteCount) noexcept
 {
+    ReleaseCreditNoNotify(creditCount, byteCount);
+    NotifyIfAvailable();
+}
+
+void UrmaFcRxCreditLimiter::ReleaseCreditNoNotify(uint32_t creditCount, uint64_t byteCount) noexcept
+{
     if ((creditCount == 0 && byteCount == 0) || !enabled_) {
         return;
     }
@@ -139,14 +145,20 @@ void UrmaFcRxCreditLimiter::ReleaseCredit(uint32_t creditCount, uint64_t byteCou
             break;
         }
     }
-    if (waiting_.load(std::memory_order_acquire) != 0) {
-        /* relaxed mirrors the CAS above: used_ is ticket accounting only, and losing a wake-up
-         * is impossible because ParkSocket registers before the post-park Acquire retry. */
-        const uint32_t usedWrsAfter = static_cast<uint32_t>(used_.load(std::memory_order_relaxed) >> FC_WR_SHIFT);
-        const uint32_t availableCredit = (usedWrsAfter < limit_) ? (limit_ - usedWrsAfter) : 0U;
-        if (availableCredit != 0) {
-            NotifyOtherThread(availableCredit);
-        }
+}
+
+void UrmaFcRxCreditLimiter::NotifyIfAvailable() noexcept
+{
+    if (!enabled_ || waiting_.load(std::memory_order_acquire) == 0) {
+        return;
+    }
+    /* relaxed mirrors the CAS in ReleaseCreditNoNotify: used_ is ticket accounting only, and
+     * losing a wake-up is impossible because ParkSocket registers before the post-park
+     * Acquire retry. */
+    const uint32_t usedWrsAfter = static_cast<uint32_t>(used_.load(std::memory_order_relaxed) >> FC_WR_SHIFT);
+    const uint32_t availableCredit = (usedWrsAfter < limit_) ? (limit_ - usedWrsAfter) : 0U;
+    if (availableCredit != 0) {
+        NotifyOtherThread(availableCredit);
     }
 }
 

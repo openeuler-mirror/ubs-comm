@@ -331,13 +331,13 @@ private:
 
     /*
      * Post the current READ WR batch (the prefix starting at slot.next_post), truncated to
-     * the process-level granted credits. Each batch tail WR carries complete_enable +
-     * user_ctx; that batch's CQE returns the batch credits and drives the next batch.
-     * Returns: UBS_OK the final batch is committed; UBS_LATER_SEQ a suffix remains (batch
-     *          committed or parked on exhausted credits);
+     * the granted credits (a sub-floor sliver is refused and the chain re-parks). Each batch tail
+     * WR completes itself; its CQE returns the charge and drives the next batch.
+     * Returns: UBS_OK final batch committed; UBS_LATER_SEQ a suffix remains (posted or parked);
      *          UBS_ERROR post failed (wr_ctx/blocks already cleaned up).
+     * grantedOut (optional) reports the granted WR count, 0 when the chain was parked.
      */
-    Result FcTryPostReadChain(const SocketPtr &sock, DataSlot &slot) noexcept;
+    Result FcTryPostReadChain(const SocketPtr &sock, DataSlot &slot, uint32_t *grantedOut = nullptr) noexcept;
 
     /* Marks the slot PARKED and registers its remaining credit demand (creditBudget) in the
      * process-level wait table. */
