@@ -449,6 +449,61 @@ TEST_F(AllocatorFunctionalTest, FreeBuildsNextNAndNextNMChain)
     EXPECT_EQ(actual, expected);
 }
 
+TEST(FixedRangeAllocatorBoundaryTest, AsyncExpansionContinuesAfterFourGiB)
+{
+    constexpr uintptr_t base = 16 * SIZE_1G;
+    constexpr uint32_t block_bytes = 16 * SIZE_1M;
+    constexpr uint32_t block_kb = block_bytes / SIZE_1K;
+    const auto make_block = [&](uint32_t index) {
+        return FixedBlock(base + static_cast<uintptr_t>(index) * block_bytes, block_kb);
+    };
+
+    // Synthetic addresses exercise the range metadata without reserving or touching 4 GiB of memory.
+    std::vector<FixedBlock> blocks;
+    for (uint32_t index = 0; index < 255; ++index) {
+        blocks.push_back(make_block(index));
+    }
+    uint32_t next_block = blocks.size();
+    FixedRangeAllocator allocator;
+    ASSERT_EQ(UBS_OK, allocator.Init(blocks.front(), [&](bool, FixedBlock &block) {
+        block = make_block(next_block++);
+        return UBS_OK;
+    }));
+    allocator.InitExtraBlocks(blocks);
+    for (uint32_t index = 0; index < 240; ++index) {
+        uintptr_t address = 0;
+        ASSERT_TRUE(allocator.DirectAllocate(block_bytes, address));
+    }
+
+    sem_t sem;
+    ASSERT_EQ(0, sem_init(&sem, 0, 0));
+    allocator.AsyncExpandEnable(sem, 0.8f);
+    EXPECT_TRUE(allocator.NeedAsyncExpand());
+    EXPECT_EQ(UBS_OK, allocator.DoAsyncExpand());
+    EXPECT_TRUE(allocator.NeedAsyncExpand());
+    EXPECT_EQ(UBS_OK, allocator.DoAsyncExpand());
+    EXPECT_EQ(257U, next_block);
+    allocator.AsyncExpandDisable();
+    EXPECT_EQ(0, sem_destroy(&sem));
+}
+
+TEST(FixedRangeAllocatorBoundaryTest, ReusesFreeRangeMergedBeyondFourGiB)
+{
+    constexpr uintptr_t base = 16 * SIZE_1G;
+    constexpr uint64_t initial_bytes = 4 * SIZE_1G - SIZE_1M;
+    constexpr uint64_t total_bytes = 4 * SIZE_1G + SIZE_1M;
+    sub::SingleAllocator allocator(base, initial_bytes);
+    allocator.ExpandRange(base + initial_bytes, 2 * SIZE_1M);
+    EXPECT_EQ(total_bytes, allocator.GetTotalSize());
+    EXPECT_EQ(total_bytes, allocator.GetFreeSize());
+
+    const uintptr_t tail = allocator.Allocate(SIZE_1M);
+    ASSERT_EQ(base + initial_bytes, tail);
+    ASSERT_TRUE(allocator.Free(tail));
+    EXPECT_EQ(total_bytes, allocator.GetFreeSize());
+    EXPECT_EQ(base, allocator.Allocate(SIZE_1G));
+}
+
 /* ---- 5. DirectAllocate / DirectFree ---- */
 TEST_F(AllocatorFunctionalTest, DirectAllocateAndFree)
 {
