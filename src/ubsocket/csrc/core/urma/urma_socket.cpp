@@ -21,9 +21,9 @@
 #include "common/ubsocket_common_includes.h"
 #include "common/ubsocket_defines.h"
 #include "core/ubsocket_socket_helper.h"
+#include "jetty/urma_jetty_abstract.h"
 #include "under_api/dl_libc_api.h"
 #include "under_api/urma/dl_urma_api.h"
-#include "jetty/urma_jetty_abstract.h"
 #include "urma_backend.h"
 #include "urma_data_rx_ops.h"
 #include "urma_data_tx_ops.h"
@@ -107,7 +107,13 @@ Result UrmaSocket::InitBufs(uint32_t buf_kb) noexcept
     recv_buf_addr_ = reinterpret_cast<uintptr_t>(buffer);
     send_buf_addr_ = recv_buf_addr_ + conn_buf_size_;
 
-    UrmaSockBuf *base_ring_buf = new (std::nothrow) UrmaSockRingBuf(conn_buf_size_);
+    UrmaSockBuf *base_ring_buf = nullptr;
+    try {
+        base_ring_buf = new (std::nothrow) UrmaSockRingBuf(conn_buf_size_);
+    } catch (...) {
+        /* nothrow new does not suppress constructor exceptions (bad_alloc / invalid_argument) */
+        base_ring_buf = nullptr;
+    }
     if (UNLIKELY(base_ring_buf == nullptr)) {
         UBS_SLOG_ERR("UrmaSocket: ringbuf alloc failed, fd=" << raw_socket_);
         UrmaBackend::Instance().GetAllocator()->direct_release(buffer);
@@ -467,8 +473,8 @@ Result UrmaSocket::CreateUrmaResources()
     jetty_options.transport_mode = GetUrmaTransMode();
     jetty_options.tp_type = GetUrmaTpType();
     jetty_options.link_priority = (UrmaSetting::UBS_LINK_PRIORITY == UBSOCKET_LINK_PRIORITY_NOT_SET) ?
-                                   UINT8_MAX :
-                                   static_cast<uint8_t>(UrmaSetting::UBS_LINK_PRIORITY);
+                                      UINT8_MAX :
+                                      static_cast<uint8_t>(UrmaSetting::UBS_LINK_PRIORITY);
 
     ret = jetty_pool->AcquireJetty(jfc, jetty_options, jetty_);
     if (ret != UBS_OK) {
@@ -655,7 +661,8 @@ void UrmaSocket::ReleasePendingTxMsgs() noexcept
  * a reused slot). The write thread writes sequence_no first and then release-writes
  * user_ctx, so once the poller acquire-reads a non-empty value it must see the
  * matching seq. On failure, log, drop, and return nullptr. */
-UrmaMessageHead *UrmaSocket::ValidateAckSlot(const WriteImmData &imm, bool expect_refs, uintptr_t &user_ctx_out) noexcept
+UrmaMessageHead *UrmaSocket::ValidateAckSlot(const WriteImmData &imm, bool expect_refs,
+                                             uintptr_t &user_ctx_out) noexcept
 {
     const uint64_t send_offset =
         static_cast<uint64_t>(imm.ubsocket.buffer_offset) * UrmaSetting::URMA_SND_BUFF_ALLOC_UNIT;

@@ -8,7 +8,9 @@
  * IMPLIED, INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT, MERCHANTABILITY OR FIT FOR A PARTICULAR PURPOSE.
  * See the Mulan PSL v2 for more details.
  */
+#include <cstdlib>
 #include <cstring>
+#include <new>
 #include <stdexcept>
 #include <string>
 
@@ -176,7 +178,10 @@ namespace urma {
  *
  * --- Bitmap initialization constraint ---
  *
- * bitmap_[0..kMaxChunks/64-1] is zero-initialized in the constructor (memset).
+ * bitmap_[0..words-1] is zero-initialized in the constructor (memset), where
+ * words = ceil(num_chunks_ / 64).
+ * Bitmap words are sized from the actual capacity (num_chunks_ / 64), not from the
+ * maximum possible capacity, so a per-connection allocator only pays for its own ring.
  * MarkReleased only sets bitmap bits for actually-allocated regions; ClearChunk only
  * clears bits that were previously set. Therefore bitmap bits are only 1 for regions
  * that were actually allocated — there are never "phantom releases" (unallocated regions
@@ -195,8 +200,8 @@ namespace urma {
  * │ Release advance N chunks │ ~2ns x N │ per chunk: 1 AND + 1 compare           │
  * │ Atomic ops (Allocate)    │ 2        │ 1 load + 1 CAS (retry on contention)   │
  * │ Atomic ops (Release)     │ 2        │ 1 load + 1 store (independent of N)    │
- * │ Inline memory footprint  │ ~8.3KB   │ bitmap 8KB + members ~300B             │
- * │ Space overhead (vs cap)  │ 0.2%     │ 2KB bitmap / 1MB buffer                │
+ * │ Inline memory footprint  │ ~300B    │ bitmap on heap: capacity/512 bytes     │
+ * │ Space overhead (vs cap)  │ 0.2%     │ 1 bit per 64B chunk                    │
  * │ Cache line conflicts     │ 2        │ alloc_tail_atomic_ + reclaim_tail_     │
  * │ NUMA remote access       │ 2cl/call │ one atomic var read per side           │
  * └──────────────────────────┴──────────┴────────────────────────────────────────┘
@@ -230,7 +235,18 @@ UrmaSockRingBuf::UrmaSockRingBuf(uint64_t capacity)
       num_chunks_(capacity / UrmaSockBuf::kChunkSize)
 {
     ValidateArgs(capacity);
-    std::memset(bitmap_, 0, sizeof(bitmap_));
+    const uint64_t words = (num_chunks_ + 63) / 64;
+    void *raw = nullptr;
+    if (UNLIKELY(posix_memalign(&raw, 64, words * sizeof(uint64_t)) != 0)) {
+        throw std::bad_alloc();
+    }
+    bitmap_ = static_cast<uint64_t *>(raw);
+    std::memset(raw, 0, words * sizeof(uint64_t));
+}
+
+UrmaSockRingBuf::~UrmaSockRingBuf()
+{
+    std::free(bitmap_);
 }
 
 void UrmaSockRingBuf::ValidateArgs(uint64_t capacity) const
@@ -259,8 +275,8 @@ bool UrmaSockRingBuf::Allocate(uint64_t size, uint64_t &offset) noexcept
         if (new_tail - reclaimed > capacity_) {
             return false;
         }
-        if (alloc_tail_atomic_.compare_exchange_weak(old_tail, new_tail,
-                std::memory_order_acq_rel, std::memory_order_relaxed)) {
+        if (alloc_tail_atomic_.compare_exchange_weak(old_tail, new_tail, std::memory_order_acq_rel,
+                                                     std::memory_order_relaxed)) {
             offset = old_tail & cap_mask_;
             return true;
         }
@@ -282,8 +298,8 @@ uint64_t UrmaSockRingBuf::Allocate(uint64_t minSize, uint64_t maxSize, uint64_t 
         }
         const uint64_t allocated = (available < alignedMax) ? available : alignedMax;
         const uint64_t new_tail = old_tail + allocated;
-        if (alloc_tail_atomic_.compare_exchange_weak(old_tail, new_tail,
-                std::memory_order_acq_rel, std::memory_order_relaxed)) {
+        if (alloc_tail_atomic_.compare_exchange_weak(old_tail, new_tail, std::memory_order_acq_rel,
+                                                     std::memory_order_relaxed)) {
             offset = old_tail & cap_mask_;
             return allocated;
         }

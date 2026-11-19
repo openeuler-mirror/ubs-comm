@@ -6,8 +6,6 @@
 #ifndef UBSOCKET_WAKEUP_EVENT_H
 #define UBSOCKET_WAKEUP_EVENT_H
 
-#include <queue>
-#include <unordered_map>
 #include "ubsocket_core_types.h"
 #include "ubsocket_event_epoll.h"
 
@@ -36,8 +34,8 @@ public:
     void CleanUp();
 
     /**
-     * @brief Wake up the ready event fd with a socket fd
-     * @param fd Socket file descriptor to be added to ready queue
+     * @brief Wake up the ready event fd
+     * @param fd Socket file descriptor that triggered the wakeup (for logging)
      */
     void WakeUpReadyEventFd(int fd);
 
@@ -68,32 +66,11 @@ public:
         return &ready_event_;
     }
 
-    /**
-     * @brief Set accept callback for async accept wakeup
-     * @param cb Callback function to trigger Accept() again
-     */
-    void SetAcceptCallback(std::function<void()> cb)
-    {
-        accept_callback_ = cb;
-    }
-
-    /**
-     * @brief Get accept callback (for calling Accept() from ProcessReadyEvents)
-     * @return accept_callback_
-     */
-    std::function<void()> GetAcceptCallback()
-    {
-        return accept_callback_;
-    }
-
 private:
     int epollFd_ = -1;
     int readyEventFd_ = -1;
-    std::queue<int> ready_event_queue_;
-    u_mutex_t *ready_event_mutex_ = nullptr;
     EpollEvent ready_event_ = {EPOLL_EVENT_UB_SOCKET_IN, -1, {}};
-    int listen_fd_ = -1;                      // listen fd for injecting EPOLLIN after wakeup
-    std::function<void()> accept_callback_{}; // callback to trigger Accept() again
+    int listen_fd_ = -1; // listen fd for injecting EPOLLIN after wakeup
 };
 
 } // namespace ubs
