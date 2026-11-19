@@ -541,7 +541,6 @@ Result UrmaSharedJfcAggPollerWithThread::DrainCqes(urma_jfc_t **ev_jfc, uint32_t
             }
 
             if (UNLIKELY(cnt < 0)) {
-                stopping_ = true;
                 UBS_VLOG_ERR("[URMA_API] poll jfc failed return: %d", cnt);
                 return UBS_ERROR;
             }
