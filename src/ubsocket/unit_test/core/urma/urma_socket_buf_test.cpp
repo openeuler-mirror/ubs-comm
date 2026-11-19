@@ -12,12 +12,14 @@
 #include <algorithm>
 #include <atomic>
 #include <cerrno>
+#include <cstring>
 #include <list>
 #include <mutex>
 #include <thread>
 #include <vector>
 
 #include "core/urma/urma_socket_buf.h"
+#include "core/urma/urma_socket_types.h"
 
 using namespace ock::ubs::urma;
 
@@ -644,4 +646,119 @@ TEST_F(UrmaSockContinuousBufTest, Keep_LongAllocate)
         buf.Release(chunks.front().second, chunks.front().first);
         chunks.pop_front();
     }
+}
+
+/*
+ * Repro of the ReleasePendingTxMsgs teardown coredump under pressure test.
+ *
+ * A ContinuousBuf wrap allocation puts the message at physical [0, size) and
+ * grants an orphan tail [base_off, capacity) inside the in-flight window that
+ * never carries a message head. The teardown walk (UrmaSocket::
+ * ReleasePendingTxMsgs) is chained by head.message_size and assumes every
+ * logical byte in [reclaim, alloc) belongs to a message: before the fix it read
+ * the orphan's stale previous-lap residue as a message head — wild user_ctx,
+ * derailed walk, wild delete / SIGSEGV.
+ *
+ * Fix (WriteIdleHead): the allocator leaves an idle head (user_ctx=0,
+ * message_size=end_size) over the orphan tail at allocation time, so the walk
+ * chain-steps across the segment and lands on the wrapped message head at
+ * physical 0.
+ *
+ * The invariant: starting from PendingWindow's [reclaim, alloc) and stepping by
+ * head.message_size, the walk must land exactly on alloc_tail without ever
+ * observing a user_ctx that is neither the idle stamp (0) nor an in-flight
+ * block_refs pointer.
+ */
+TEST_F(UrmaSockContinuousBufTest, WrapOrphanIdleHeadKeepsPendingWindowWalkAligned)
+{
+    constexpr uint64_t CAP = 4096;
+    constexpr uint64_t MSG = 384;
+    constexpr uintptr_t INFLIGHT_CTX = 0x1111;
+
+    /* previous-lap residue: every byte not written by a message head keeps the
+     * 0xAA pattern — before the fix the orphan kept this residue and the walk
+     * read it as a head */
+    memset(g_continuous_mem, 0xAA, CAP);
+
+    auto *ring = new UrmaSockRingBuf(CAP);
+    UrmaSockContinuousBuf buf(ring, reinterpret_cast<uintptr_t>(g_continuous_mem));
+    const uint64_t mask = CAP - 1;
+    auto write_head = [&](uint64_t phys_off, uint64_t size, uintptr_t ctx) {
+        auto *head = reinterpret_cast<UrmaMessageHead *>(g_continuous_mem + phys_off);
+        head->message_size = static_cast<uint16_t>(size);
+        head->user_ctx = ctx;
+    };
+
+    /* lap 1: fill one full ring lap with acked 512B messages; heads keep stale
+     * message_size and user_ctx=0 (stamped by ack), payload keeps residue */
+    std::vector<std::pair<uint64_t, uint64_t>> lap1;
+    for (uint64_t i = 0; i < CAP / 512; i++) {
+        uint64_t off = UINT64_MAX;
+        ASSERT_TRUE(buf.Allocate(512, off)) << "lap1 i=" << i;
+        lap1.emplace_back(off, 512);
+        write_head(off, 512, 0);
+    }
+    for (auto &msg : lap1) {
+        buf.Release(msg.first, msg.second);
+    }
+
+    /* lap 2: ten in-flight 384B messages exhaust the space check (cursor at
+     * physical 3840); ack the three oldest so the wrap allocation fits */
+    std::vector<std::pair<uint64_t, uint64_t>> inflight;
+    for (int i = 0; i < 10; i++) {
+        uint64_t off = UINT64_MAX;
+        ASSERT_TRUE(buf.Allocate(MSG, off)) << "i=" << i;
+        inflight.emplace_back(off, MSG);
+        write_head(off, MSG, INFLIGHT_CTX);
+    }
+    {
+        uint64_t r = 0, a = 0;
+        (void)buf.PendingWindow(r, a);
+    }
+    for (int i = 0; i < 3; i++) {
+        buf.Release(inflight.front().first, inflight.front().second);
+        inflight.erase(inflight.begin());
+    }
+    /* the 11th allocation wraps: message lands at [0, MSG), the allocator
+     * stamps an idle head over the orphan tail [3840, 4096) inside the
+     * in-flight window */
+    uint64_t off = UINT64_MAX;
+    ASSERT_TRUE(buf.Allocate(MSG, off));
+    ASSERT_EQ(0U, off);
+    inflight.emplace_back(off, MSG);
+    write_head(off, MSG, INFLIGHT_CTX);
+    /* one more normal in-flight message after the wrap */
+    off = UINT64_MAX;
+    ASSERT_TRUE(buf.Allocate(MSG, off));
+    ASSERT_EQ(MSG, off);
+    inflight.emplace_back(off, MSG);
+    write_head(off, MSG, INFLIGHT_CTX);
+
+    /* precondition: the allocator left an idle head over the orphan tail at
+     * physical 3840 (end_size = CAP - 3840 = 256): user_ctx=0 and a
+     * message_size that chains the walk onto the wrapped message head at 0 */
+    const auto *orphan = reinterpret_cast<const UrmaMessageHead *>(g_continuous_mem + 3840);
+    EXPECT_EQ(static_cast<uint16_t>(CAP - 3840), orphan->message_size);
+    EXPECT_EQ(static_cast<uintptr_t>(0), orphan->user_ctx);
+
+    /* production walk replica (probe-only, never dereferences user_ctx) */
+    uint64_t reclaim = 0;
+    uint64_t alloc_tail = 0;
+    ASSERT_TRUE(buf.PendingWindow(reclaim, alloc_tail));
+    const uint64_t chunk = UrmaSockBuf::kChunkSize;
+    uintptr_t wild_ctx = 0;
+    uint64_t pos = reclaim;
+    while (pos < alloc_tail) {
+        auto *head = reinterpret_cast<UrmaMessageHead *>(g_continuous_mem + (pos & mask));
+        const auto user_ctx = head->user_ctx;
+        if (user_ctx != 0 && user_ctx != INFLIGHT_CTX) {
+            wild_ctx = user_ctx;
+            break;
+        }
+        const auto msg_size = head->message_size;
+        ASSERT_NE(0U, msg_size) << "pos=" << pos;
+        pos += (msg_size + chunk - 1) / chunk * chunk;
+    }
+    EXPECT_EQ(static_cast<uintptr_t>(0), wild_ctx) << "walk stopped at pos=" << pos;
+    EXPECT_EQ(alloc_tail, pos) << "walk must land exactly on alloc_tail";
 }
