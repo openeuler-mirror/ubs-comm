@@ -60,14 +60,16 @@ void UrmaFcEventAdapter::Init()
      * the owner thread). When disabled the gate stays closed: DrainOwnThread and
      * ReleaseCredit->NotifyOtherThread exit early, keeping the hot path zero-overhead. */
     if (UrmaSetting::UBS_EPOLL_MODE == EPOLL) {
-        UrmaFcRxCreditLimiter::Instance().Init(fc_enabled, UrmaSetting::UBS_RX_CREDIT_READ_WRS, &DrainHook, &NotifyHook,
-                                               nullptr);
+        UrmaFcRxCreditLimiter::Instance().Init(fc_enabled, UrmaSetting::UBS_RX_CREDIT_READ_WRS,
+                                               UrmaSetting::UBS_RX_CREDIT_BYTES, &DrainHook, &NotifyHook, nullptr);
     } else {
-        UrmaFcRxCreditLimiter::Instance().Init(fc_enabled, UrmaSetting::UBS_RX_CREDIT_READ_WRS, &DrainHook, nullptr,
-                                               &WakeOwnersHook);
+        UrmaFcRxCreditLimiter::Instance().Init(fc_enabled, UrmaSetting::UBS_RX_CREDIT_READ_WRS,
+                                               UrmaSetting::UBS_RX_CREDIT_BYTES, &DrainHook, nullptr, &WakeOwnersHook);
     }
     if (fc_enabled) {
-        UBS_VLOG_DEBUG("rx read-credit flow control enabled, limit(%u)", UrmaSetting::UBS_RX_CREDIT_READ_WRS);
+        UBS_VLOG_INFO("rx read-credit flow control enabled, limit(%u wrs, %llu KB)",
+                      UrmaSetting::UBS_RX_CREDIT_READ_WRS,
+                      static_cast<unsigned long long>(UrmaSetting::UBS_RX_CREDIT_BYTES) / 1024ULL);
     }
 }
 

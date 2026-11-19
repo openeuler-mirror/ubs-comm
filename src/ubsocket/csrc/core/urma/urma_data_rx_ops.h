@@ -17,6 +17,7 @@
 #include <vector>
 
 #include "core/ubsocket_data_rx.h"
+#include "fc/urma_fc_rx_credit_limiter.h"
 #include "iobuf/ubsocket_iobuf.h"
 #include "urma_event_dispatch.h"
 #include "urma_socket.h"
@@ -156,15 +157,19 @@ private:
      */
     struct DataSlot {
         DataSlot *next{nullptr};                                /* next slot in ascending seq_no order */
-        std::atomic<LargeIoRxState> rx_state{URMA_RX_STS_IDLE}; /* current state in the state machine */
         uint64_t seq_no{INVALID_SEQ};                           /* message sequence number */
         uint64_t write_imm{0};                                  /* WRITE_IMM immediate data (opcode + buffer offset) */
         Block *data_block{nullptr};                             /* chain of received data blocks (PRE_WRITE path) */
         uint64_t start_read_time{0};                            /* timestamp when RDMA READ was issued (for timeout) */
         BuildReadWrCtx *wr_ctx{nullptr};                        /* READ chain not fully posted yet */
-        uint16_t held{0};      /* credits booked for the batch currently on the SQ (returned by that batch's CQE) */
-        uint16_t next_post{0}; /* index of the first WR not yet posted */
+        std::atomic<LargeIoRxState> rx_state{URMA_RX_STS_IDLE}; /* current state in the state machine */
         std::atomic<bool> posting{false}; /* batch-resume mutual exclusion: one poster per slot at a time */
+        /* Credits booked for the batch currently on the SQ (returned by that batch's CQE).
+         * Atomic and claimed with exchange(0): the batch-tail CQE and the teardown/split path
+         * may race, and only one of them may return a given batch's charge. */
+        std::atomic<uint16_t> held{0};
+        uint16_t next_post{0}; /* index of the first WR not yet posted */
+        std::atomic<uint32_t> held_bytes{0}; /* exact SGE bytes charged for the held batch */
     };
     static_assert(sizeof(DataSlot) <= 64, "DataSlot must fit the 64B UrmaDataSlotPool stride");
 
@@ -188,6 +193,9 @@ private:
         std::vector<urma_jfs_wr_t> wrs;
         std::vector<urma_sge_t> src_sges;
         std::vector<urma_sge_t> dst_sges;
+        /* Prefix sums of the per-WR SGE bytes (cum_bytes[k] = bytes of the first k WRs) so the
+         * credit limiter charges a batch exactly. Only built when flow control is enabled. */
+        std::vector<uint64_t> cum_bytes;
 
         BuildReadWrCtx(UrmaIoBufferPool *alloca, UrmaSocket *sock, uint64_t ctx) noexcept
             : allocator(alloca),
@@ -197,6 +205,10 @@ private:
             wrs.reserve(256U);
             src_sges.reserve(256U);
             dst_sges.reserve(256U);
+            if (UrmaFcRxCreditLimiter::Instance().Enabled()) {
+                cum_bytes.reserve(257U);
+                cum_bytes.push_back(0);
+            }
         }
     };
 

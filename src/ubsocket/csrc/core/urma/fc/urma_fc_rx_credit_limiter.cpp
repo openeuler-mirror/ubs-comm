@@ -20,6 +20,18 @@ namespace ock {
 namespace ubs {
 namespace urma {
 
+namespace {
+/* used_ packing:
+ *   bit 63        bit 48 bit 47                 bit 0
+ *  +---------------+---------------------------------+
+ *  |  WR 条数(16)  |        SGE 字节数(48)           |
+ *  +---------------+---------------------------------+
+ * High 16 bits carry the in-flight WR count, low 48 bits carry the in-flight SGE bytes (256TiB
+ * addressable); one CAS updates both, so the two dimensions never disagree. */
+constexpr uint32_t FC_WR_SHIFT = 48;
+constexpr uint64_t FC_BYTES_MASK = (1ULL << FC_WR_SHIFT) - 1ULL;
+} // namespace
+
 UrmaFcRxCreditLimiter &UrmaFcRxCreditLimiter::Instance() noexcept
 {
     /*
@@ -35,41 +47,103 @@ UrmaFcRxCreditLimiter &UrmaFcRxCreditLimiter::Instance() noexcept
 
 uint32_t UrmaFcRxCreditLimiter::AcquireCredit(uint32_t demandCreditCount) noexcept
 {
-    if (!enabled_) {
-        return demandCreditCount;
+    return AcquireCredit(0, demandCreditCount, demandCreditCount, nullptr).wrs;
+}
+
+UrmaFcRxCreditLimiter::Grant UrmaFcRxCreditLimiter::AcquireCredit(uint32_t startWrs, uint32_t wantWrs,
+                                                                  uint32_t chainWrs,
+                                                                  const uint64_t *cumBytes) noexcept
+{
+    const uint32_t want = std::min(wantWrs, chainWrs);
+    if (want == 0) {
+        return Grant{0, 0};
     }
-    uint32_t used = used_.load(std::memory_order_relaxed);
-    for (;;) {
-        if (used >= limit_) {
-            return 0;
+    if (!enabled_) {
+        /* Grant everything; still report the exact bytes so the caller's release accounting
+         * (and the CQE-returned charge) stays symmetric. */
+        Grant all{want, 0};
+        if (cumBytes != nullptr) {
+            all.bytes = cumBytes[startWrs + want] - cumBytes[startWrs];
         }
-        const uint32_t availableCredit = limit_ - used;
-        const uint32_t take = (demandCreditCount < availableCredit) ? demandCreditCount : availableCredit;
-        if (used_.compare_exchange_weak(used, used + take, std::memory_order_acq_rel, std::memory_order_relaxed)) {
-            return take;
+        return all;
+    }
+
+    uint64_t used = used_.load(std::memory_order_relaxed);
+    for (;;) {
+        const uint32_t usedWrs = static_cast<uint32_t>(used >> FC_WR_SHIFT);
+        const uint64_t usedBytes = used & FC_BYTES_MASK;
+
+        /* WR dimension: never grant more than the free WR slots (or than the chain wants). */
+        uint32_t take = (usedWrs < limit_) ? std::min(want, limit_ - usedWrs) : 0U;
+
+        /* Byte dimension: shrink the batch to the largest prefix that fits the free bytes.
+         * Exact, not a mean estimate, so the window boundary is hit precisely. */
+        if (take > 0 && cumBytes != nullptr && limit_bytes_ != 0) {
+            const uint64_t availBytes = (usedBytes < limit_bytes_) ? (limit_bytes_ - usedBytes) : 0ULL;
+            const uint64_t *begin = cumBytes + startWrs;
+            const uint64_t base = begin[0];
+            /* upper_bound over [0, take] finds the first WR whose prefix exceeds the budget;
+             * the entry before it is the largest admissible count. */
+            const uint64_t *it = std::upper_bound(begin, begin + take + 1, base + availBytes);
+            const uint32_t fits = static_cast<uint32_t>(it - begin) - 1U;
+            if (fits < take) {
+                take = fits;
+            }
+        }
+
+        /* Anti-starvation: an empty pool always admits one WR, so a chain whose single WR alone
+         * overflows the window can still start/resume (overshoot bounded by one WR). */
+        if (take == 0 && usedWrs == 0 && usedBytes == 0) {
+            take = 1;
+        }
+        if (take == 0) {
+            return Grant{0, 0};
+        }
+
+        const uint64_t takeBytes = (cumBytes != nullptr) ? (cumBytes[startWrs + take] - cumBytes[startWrs]) : 0ULL;
+        const uint64_t next = (static_cast<uint64_t>(usedWrs + take) << FC_WR_SHIFT) |
+                              ((usedBytes + takeBytes) & FC_BYTES_MASK);
+        /* relaxed is enough: used_ only carries ticket counts and publishes no data. The block
+         * payload's visibility is guaranteed by slot_lock_ (post/complete paths), and a woken
+         * waiter always re-Acquires after parking, so a stale read just re-parks. */
+        if (used_.compare_exchange_weak(used, next, std::memory_order_relaxed, std::memory_order_relaxed)) {
+            return Grant{take, takeBytes};
         }
     }
 }
 
 void UrmaFcRxCreditLimiter::ReleaseCredit(uint32_t creditCount) noexcept
 {
-    if (creditCount == 0 || !enabled_) {
+    ReleaseCredit(creditCount, 0);
+}
+
+void UrmaFcRxCreditLimiter::ReleaseCredit(uint32_t creditCount, uint64_t byteCount) noexcept
+{
+    if ((creditCount == 0 && byteCount == 0) || !enabled_) {
         return;
     }
-    uint32_t used = used_.load(std::memory_order_relaxed);
+    uint64_t used = used_.load(std::memory_order_relaxed);
     for (;;) {
+        const uint32_t usedWrs = static_cast<uint32_t>(used >> FC_WR_SHIFT);
+        const uint64_t usedBytes = used & FC_BYTES_MASK;
         /* An underflow is an accounting bug: log an error and clamp to 0, do not crash. */
-        if (UNLIKELY(used < creditCount)) {
-            UBS_VLOG_ERR("rx credit accounting underflow: used(%u) < release(%u), clamp to 0", used, creditCount);
+        if (UNLIKELY(usedWrs < creditCount || usedBytes < byteCount)) {
+            UBS_VLOG_ERR("rx credit accounting underflow: used(%u wrs, %llu bytes) < release(%u wrs, %llu bytes), clamp",
+                         usedWrs, static_cast<unsigned long long>(usedBytes), creditCount,
+                         static_cast<unsigned long long>(byteCount));
         }
-        const uint32_t next = (used >= creditCount) ? (used - creditCount) : 0;
-        if (used_.compare_exchange_weak(used, next, std::memory_order_acq_rel, std::memory_order_relaxed)) {
+        const uint32_t nextWrs = (usedWrs >= creditCount) ? (usedWrs - creditCount) : 0U;
+        const uint64_t nextBytes = (usedBytes >= byteCount) ? (usedBytes - byteCount) : 0ULL;
+        const uint64_t next = (static_cast<uint64_t>(nextWrs) << FC_WR_SHIFT) | (nextBytes & FC_BYTES_MASK);
+        if (used_.compare_exchange_weak(used, next, std::memory_order_relaxed, std::memory_order_relaxed)) {
             break;
         }
     }
     if (waiting_.load(std::memory_order_acquire) != 0) {
-        const uint32_t usedAfter = used_.load(std::memory_order_acquire);
-        const uint32_t availableCredit = (usedAfter < limit_) ? (limit_ - usedAfter) : 0;
+        /* relaxed mirrors the CAS above: used_ is ticket accounting only, and losing a wake-up
+         * is impossible because ParkSocket registers before the post-park Acquire retry. */
+        const uint32_t usedWrsAfter = static_cast<uint32_t>(used_.load(std::memory_order_relaxed) >> FC_WR_SHIFT);
+        const uint32_t availableCredit = (usedWrsAfter < limit_) ? (limit_ - usedWrsAfter) : 0U;
         if (availableCredit != 0) {
             NotifyOtherThread(availableCredit);
         }
@@ -106,13 +180,21 @@ void UrmaFcRxCreditLimiter::ClearWakePending(int fd, uint64_t sockGeneration) no
     }
 }
 
-void UrmaFcRxCreditLimiter::Init(bool enabled, uint32_t limit, DrainFn drain, NotifyFn notify, WakeOwnersFn wakeOwners)
+void UrmaFcRxCreditLimiter::Init(bool enabled, uint32_t limit, DrainFn drain, NotifyFn notify,
+                                 WakeOwnersFn wakeOwners)
 {
-    limit_ = limit;
+    Init(enabled, limit, 0, std::move(drain), std::move(notify), std::move(wakeOwners));
+}
+
+void UrmaFcRxCreditLimiter::Init(bool enabled, uint32_t limitWrs, uint64_t limitBytes, DrainFn drain, NotifyFn notify,
+                                 WakeOwnersFn wakeOwners)
+{
+    limit_ = limitWrs;
+    limit_bytes_ = limitBytes;
     used_.store(0, std::memory_order_relaxed);
-    drain_ = drain;
-    notify_ = notify;
-    wake_owners_ = wakeOwners;
+    drain_ = std::move(drain);
+    notify_ = std::move(notify);
+    wake_owners_ = std::move(wakeOwners);
     enabled_ = enabled;
     /* Installing the hooks opens the gate only when enabled; when disabled the gate stays
      * closed and every reader exits early. */

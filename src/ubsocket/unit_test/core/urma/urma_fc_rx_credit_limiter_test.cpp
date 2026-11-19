@@ -337,3 +337,96 @@ TEST_F(TestUrmaFcRxCreditLimiter, NotifyOtherThreadWakeOwnersFailureRollsBackAll
     limiter.UnparkSocket(FD_A, GEN_A);
     limiter.UnparkSocket(FD_B, GEN_B);
 }
+
+namespace {
+constexpr uint64_t MIB = 1024ULL * 1024ULL;
+
+/* Prefix sums of n WRs with uniform size. */
+std::vector<uint64_t> UniformCumBytes(uint32_t n, uint64_t perWr)
+{
+    std::vector<uint64_t> cum;
+    cum.reserve(n + 1U);
+    cum.push_back(0);
+    for (uint32_t i = 0; i < n; ++i) {
+        cum.push_back(cum.back() + perWr);
+    }
+    return cum;
+}
+} // namespace
+
+TEST_F(TestUrmaFcRxCreditLimiter, ExactCumBytesFitsWholeByteWindow)
+{
+    auto &limiter = UrmaFcRxCreditLimiter::Instance();
+    limiter.Init(true, 1024, 8 * MIB, nullptr, nullptr, nullptr);
+    auto cum = UniformCumBytes(10, MIB);
+
+    /* 8MiB window and eight exact 1MiB WRs: all eight fit (a mean estimate would allow only 7). */
+    auto grant = limiter.AcquireCredit(0, 10, 10, cum.data());
+    EXPECT_EQ(8U, grant.wrs);
+    EXPECT_EQ(8 * MIB, grant.bytes);
+
+    /* The window is full: the next batch is refused. */
+    EXPECT_EQ(0U, limiter.AcquireCredit(8, 2, 2, cum.data()).wrs);
+
+    /* Returning the exact bytes re-opens room for exactly two more. */
+    limiter.ReleaseCredit(8, 8 * MIB);
+    grant = limiter.AcquireCredit(8, 2, 2, cum.data());
+    EXPECT_EQ(2U, grant.wrs);
+    EXPECT_EQ(2 * MIB, grant.bytes);
+    limiter.ReleaseCredit(2, 2 * MIB);
+}
+
+TEST_F(TestUrmaFcRxCreditLimiter, CumBytesChargesOnlyTheGrantedPrefix)
+{
+    auto &limiter = UrmaFcRxCreditLimiter::Instance();
+    limiter.Init(true, 1024, 5 * MIB / 2, nullptr, nullptr, nullptr); /* 2.5MiB */
+    auto cum = UniformCumBytes(4, MIB);
+
+    auto grant = limiter.AcquireCredit(0, 4, 4, cum.data());
+    EXPECT_EQ(2U, grant.wrs);
+    EXPECT_EQ(2 * MIB, grant.bytes);
+    limiter.ReleaseCredit(grant.wrs, grant.bytes);
+}
+
+TEST_F(TestUrmaFcRxCreditLimiter, ByteWindowStillAdmitsOneWrToAvoidStarvation)
+{
+    auto &limiter = UrmaFcRxCreditLimiter::Instance();
+    limiter.Init(true, 1024, 64 * 1024, nullptr, nullptr, nullptr); /* 64KiB window */
+    auto cum = UniformCumBytes(2, MIB); /* each WR alone is larger than the whole window */
+
+    /* Empty pool: one WR is admitted anyway, otherwise the chain could never start. */
+    auto grant = limiter.AcquireCredit(0, 1, 2, cum.data());
+    EXPECT_EQ(1U, grant.wrs);
+    EXPECT_EQ(MIB, grant.bytes);
+
+    /* Pool not empty: the oversized WR is refused until the in-flight one returns. */
+    EXPECT_EQ(0U, limiter.AcquireCredit(1, 1, 1, cum.data()).wrs);
+
+    limiter.ReleaseCredit(grant.wrs, grant.bytes);
+    EXPECT_EQ(1U, limiter.AcquireCredit(1, 1, 1, cum.data()).wrs);
+}
+
+TEST_F(TestUrmaFcRxCreditLimiter, WrDimensionStillCapsWhenBytesAllow)
+{
+    auto &limiter = UrmaFcRxCreditLimiter::Instance();
+    limiter.Init(true, 2, 8 * MIB, nullptr, nullptr, nullptr);
+    auto cum = UniformCumBytes(4, MIB);
+
+    auto grant = limiter.AcquireCredit(0, 4, 4, cum.data());
+    EXPECT_EQ(2U, grant.wrs);
+    EXPECT_EQ(2 * MIB, grant.bytes);
+    EXPECT_EQ(0U, limiter.AcquireCredit(2, 2, 2, cum.data()).wrs);
+    limiter.ReleaseCredit(grant.wrs, grant.bytes);
+}
+
+TEST_F(TestUrmaFcRxCreditLimiter, DisabledGrantsEverythingWithExactBytes)
+{
+    auto &limiter = UrmaFcRxCreditLimiter::Instance();
+    limiter.Init(false, 4, 8 * MIB, nullptr, nullptr, nullptr);
+    auto cum = UniformCumBytes(4, MIB);
+
+    auto grant = limiter.AcquireCredit(0, 4, 4, cum.data());
+    EXPECT_EQ(4U, grant.wrs);
+    EXPECT_EQ(4 * MIB, grant.bytes);
+    limiter.ReleaseCredit(grant.wrs, grant.bytes); /* no-op when disabled, must not crash */
+}
