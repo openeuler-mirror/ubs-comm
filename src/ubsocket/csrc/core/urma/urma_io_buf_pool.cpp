@@ -10,6 +10,7 @@
  */
 #include "urma_io_buf_pool.h"
 
+#include "iobuf/shrink_allocator/ubsocket_alloc_fixed_size.h"
 #include "urma_backend.h"
 #include "urma_wrapper.h"
 
@@ -19,6 +20,14 @@ namespace urma {
 
 Result UrmaIoBufferPool::init(const UrmaContextPoolPtr &ctx_pool) noexcept
 {
+    if (initialized_) {
+        return UBS_OK;
+    }
+    if (UrmaSetting::UBS_BUF_SHRINK_ENABLE) {
+        const auto result = init_shrink(ctx_pool);
+        initialized_ = result == UBS_OK;
+        return result;
+    }
     options_.expanded_callback = [this, ctx_pool](uintptr_t address, uint64_t size, uint32_t flags) -> Result {
         if (flags == allocator::ADD) {
             return this->register_mem(ctx_pool, address, size);
@@ -47,20 +56,31 @@ Result UrmaIoBufferPool::init(const UrmaContextPoolPtr &ctx_pool) noexcept
         return res;
     }
 
+    initialized_ = true;
     return UBS_OK;
 }
 
 Result UrmaIoBufferPool::init(const allocator::FixedAllocatorOptions &options,
                               const UrmaContextPoolPtr &ctx_pool) noexcept
 {
-    options_ = options;
+    if (!initialized_) {
+        options_ = options;
+    }
 
     return init(ctx_pool);
 }
 
 void UrmaIoBufferPool::un_init() noexcept
 {
-    fixed_allocator_.UnInit();
+    if (shrink_enabled()) {
+        shrink_allocator_->UnInit();
+        shrink_allocator_.reset();
+        target_segments_.local_target_segs_.clear();
+        local_start_addr_ = 0;
+    } else {
+        fixed_allocator_.UnInit();
+    }
+    initialized_ = false;
 }
 
 void *UrmaIoBufferPool::allocate(size_t size)
@@ -71,7 +91,8 @@ void *UrmaIoBufferPool::allocate(size_t size)
     }
 
     uintptr_t address = 0;
-    if (LIKELY(fixed_allocator_.Allocate(address))) {
+    const bool allocated = shrink_enabled() ? shrink_allocator_->Allocate(address) : fixed_allocator_.Allocate(address);
+    if (LIKELY(allocated)) {
         return reinterpret_cast<void *>(address);
     }
     return nullptr;
@@ -79,13 +100,19 @@ void *UrmaIoBufferPool::allocate(size_t size)
 
 void UrmaIoBufferPool::deallocate(void *ptr)
 {
+    if (UNLIKELY(shrink_enabled())) {
+        shrink_allocator_->Free(reinterpret_cast<uintptr_t>(ptr));
+        return;
+    }
     fixed_allocator_.Free(reinterpret_cast<uintptr_t>(ptr));
 }
 
 void *UrmaIoBufferPool::direct_allocate(size_t size) noexcept
 {
     uintptr_t address = 0;
-    if (LIKELY(fixed_allocator_.DirectAllocate(size, address))) {
+    const bool allocated = shrink_enabled() ? shrink_allocator_->DirectAllocate(size, address) :
+                                              fixed_allocator_.DirectAllocate(size, address);
+    if (LIKELY(allocated)) {
         return reinterpret_cast<void *>(address);
     }
     return nullptr;
@@ -93,6 +120,10 @@ void *UrmaIoBufferPool::direct_allocate(size_t size) noexcept
 
 void UrmaIoBufferPool::direct_release(void *ptr) noexcept
 {
+    if (UNLIKELY(shrink_enabled())) {
+        shrink_allocator_->DirectFree(reinterpret_cast<uintptr_t>(ptr));
+        return;
+    }
     fixed_allocator_.DirectFree(reinterpret_cast<uintptr_t>(ptr));
 }
 
@@ -105,6 +136,9 @@ urma_target_seg_t *UrmaIoBufferPool::get_local_target_seg(UrmaContextPtr ctx, ui
     auto iter = target_segments_.local_target_segs_.find(ctx->Id());
     if (UNLIKELY(iter == target_segments_.local_target_segs_.end())) {
         return nullptr;
+    }
+    if (UNLIKELY(shrink_enabled())) {
+        return __atomic_load_n(&iter->second[block_index], __ATOMIC_ACQUIRE);
     }
     return iter->second[block_index];
 }

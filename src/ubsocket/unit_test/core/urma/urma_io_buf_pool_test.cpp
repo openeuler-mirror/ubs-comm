@@ -10,6 +10,7 @@
  */
 
 #include "urma_io_buf_pool.h"
+#include "urma_socket_types.h"
 
 #include <gtest/gtest.h>
 #include <mockcpp/mockcpp.hpp>
@@ -59,6 +60,8 @@ class UrmaIoBufPoolTest : public testing::Test {
 protected:
     void SetUp() override
     {
+        previousShrink_ = UrmaSetting::UBS_BUF_SHRINK_ENABLE;
+        UrmaSetting::UBS_BUF_SHRINK_ENABLE = false;
         memset(&g_targetSeg, 0, sizeof(g_targetSeg));
         memset(rawContexts_, 0, sizeof(rawContexts_));
         g_registerResult = nullptr;
@@ -92,8 +95,10 @@ protected:
         otherCtx_ = nullptr;
         ctx_ = nullptr;
         device_ = nullptr;
+        UrmaSetting::UBS_BUF_SHRINK_ENABLE = previousShrink_;
     }
 
+    bool previousShrink_ = false;
     UrmaIoBufferPool pool_;
     urma_context_t rawContexts_[2]{};
     UrmaDevicePtr device_;
@@ -132,6 +137,7 @@ TEST_F(UrmaIoBufPoolTest, InitAllocateAndReleaseUseRealFixedAllocator)
 
     ASSERT_EQ(UBS_OK, pool_.init(options, contextPool));
     EXPECT_NE(0U, pool_.get_local_start_addr());
+    EXPECT_FALSE(pool_.shrink_enabled());
 
     EXPECT_EQ(nullptr, pool_.allocate(9 * SIZE_1K));
     void *miniBlock = pool_.allocate(128);
@@ -141,6 +147,53 @@ TEST_F(UrmaIoBufPoolTest, InitAllocateAndReleaseUseRealFixedAllocator)
     void *directBlock = pool_.direct_allocate(SIZE_4K);
     ASSERT_NE(nullptr, directBlock);
     pool_.direct_release(directBlock);
+}
+
+TEST_F(UrmaIoBufPoolTest, ShrinkModeSelectsItsOwnAllocatorForThePoolLifetime)
+{
+    UrmaSetting::UBS_BUF_SHRINK_ENABLE = true;
+    allocator::FixedAllocatorOptions options;
+    options.pool_space_start_tb = 100;
+    options.pool_space_size_gb = 2;
+    options.block_size_mb = 2;
+    options.init_block_count = 1;
+    options.mini_block_size_kb = 8;
+    const auto contexts = MakeRef<UrmaContextPool>();
+    contexts->contexts_.emplace(std::make_pair("test_dev", 0), ctx_);
+    pool_.local_start_addr_ = 0;
+    g_registerResult = &g_targetSeg;
+
+    ASSERT_EQ(UBS_OK, pool_.init(options, contexts));
+    ASSERT_TRUE(pool_.shrink_enabled());
+    EXPECT_EQ(2U, g_registerCalls);
+
+    UrmaSetting::UBS_BUF_SHRINK_ENABLE = false;
+    EXPECT_EQ(UBS_OK, pool_.init(options, contexts));
+    EXPECT_TRUE(pool_.shrink_enabled());
+    EXPECT_EQ(2U, g_registerCalls);
+
+    auto *block = pool_.allocate(1024);
+    ASSERT_NE(nullptr, block);
+    const auto address = reinterpret_cast<uintptr_t>(block);
+    EXPECT_TRUE(pool_.InRange(address, 1024));
+    EXPECT_EQ(address, pool_.get_mini_block_head(address + 128));
+    EXPECT_EQ(&g_targetSeg, pool_.get_local_target_seg(ctx_, address));
+    pool_.deallocate(block);
+
+    allocator::FixedLinkedBlock *batch = nullptr;
+    ASSERT_TRUE(pool_.multi_allocate(2, batch));
+    ASSERT_NE(nullptr, batch);
+    ASSERT_NE(nullptr, batch->next);
+    auto *next = batch->next;
+    pool_.deallocate(batch);
+    pool_.deallocate(next);
+
+    auto *direct = pool_.direct_allocate(SIZE_4K);
+    ASSERT_NE(nullptr, direct);
+    pool_.direct_release(direct);
+    pool_.un_init();
+    EXPECT_EQ(2U, g_unregisterCalls);
+    EXPECT_FALSE(pool_.shrink_enabled());
 }
 
 TEST_F(UrmaIoBufPoolTest, GetLocalTargetSegHandlesBoundsMissingContextAndHit)

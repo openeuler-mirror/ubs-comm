@@ -14,6 +14,7 @@
 #include <limits.h>
 #include <pthread.h>
 #include <cstring>
+#include <memory>
 #include <unordered_map>
 #include <vector>
 #include "common/ubsocket_common_includes.h"
@@ -26,6 +27,9 @@
 
 namespace ock {
 namespace ubs {
+namespace shrink_allocator {
+class FixedAllocator;
+}
 namespace urma {
 
 /**
@@ -53,6 +57,12 @@ struct MemPoolTargetSegments {
  */
 class UrmaIoBufferPool : public UbsZeroCopyAllocator {
 public:
+    UrmaIoBufferPool() noexcept;
+    ~UrmaIoBufferPool() override;
+    bool shrink_enabled() const noexcept
+    {
+        return shrink_allocator_ != nullptr;
+    }
     Result init(const UrmaContextPoolPtr &ctx_pool) noexcept;
     Result init(const allocator::FixedAllocatorOptions &options, const UrmaContextPoolPtr &ctx_pool) noexcept;
     void un_init() noexcept;
@@ -71,19 +81,30 @@ public:
     DEFINE_REF_OPERATION_FUNC
 
 private:
+    Result init_shrink(const UrmaContextPoolPtr &ctxPool) noexcept;
+    Result register_shrink_mem(const UrmaContextPoolPtr &ctxPool, uintptr_t address, size_t size) noexcept;
+    Result deregister_shrink_mem(uintptr_t address) noexcept;
+    bool allocate_shrink_batch(uint16_t count, allocator::FixedLinkedBlock *&blocks) noexcept;
+    uintptr_t shrink_mini_block_head(uintptr_t address) const noexcept;
+    bool shrink_in_range(uintptr_t address, uint64_t size) noexcept;
     Result register_mem(const UrmaContextPoolPtr &ctx_pool, uintptr_t ptr, size_t size) noexcept;
     Result deregister_mem(const UrmaContextPoolPtr &ctx_pool, uintptr_t ptr, size_t size) noexcept;
 
     uintptr_t local_start_addr_{0};
+    bool initialized_ = false;
     MemPoolTargetSegments target_segments_;
     DECLARE_REF_COUNT_VARIABLE;
     allocator::FixedAllocator fixed_allocator_;
     allocator::FixedAllocatorOptions options_;
+    std::unique_ptr<shrink_allocator::FixedAllocator> shrink_allocator_;
 };
 using UrmaIoBufferPoolPtr = Ref<UrmaIoBufferPool>;
 
 ALWAYS_INLINE bool UrmaIoBufferPool::multi_allocate(uint16_t count, allocator::FixedLinkedBlock *&blocks) noexcept
 {
+    if (UNLIKELY(shrink_enabled())) {
+        return allocate_shrink_batch(count, blocks);
+    }
     return fixed_allocator_.BatchAllocateWithLinkList(count, blocks);
 }
 
@@ -94,6 +115,9 @@ ALWAYS_INLINE uintptr_t UrmaIoBufferPool::get_local_start_addr() const noexcept
 
 ALWAYS_INLINE uintptr_t UrmaIoBufferPool::get_mini_block_head(uintptr_t addr) const noexcept
 {
+    if (UNLIKELY(shrink_enabled())) {
+        return shrink_mini_block_head(addr);
+    }
     return fixed_allocator_.MiniBlockHead(addr);
 }
 
@@ -113,6 +137,9 @@ ALWAYS_INLINE uint32_t UrmaIoBufferPool::get_block_size() const noexcept
  * to decide whether an arbitrary iov base carries a mini-block identity. */
 ALWAYS_INLINE bool UrmaIoBufferPool::InRange(uintptr_t address, uint64_t size) noexcept
 {
+    if (UNLIKELY(shrink_enabled())) {
+        return shrink_in_range(address, size);
+    }
     return fixed_allocator_.InRange(address, size);
 }
 

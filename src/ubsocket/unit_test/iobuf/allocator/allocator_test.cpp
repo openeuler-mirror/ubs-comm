@@ -14,6 +14,7 @@
 #include <thread>
 
 #include "iobuf/allocator/ubsocket_alloc_fixed_size.h"
+#include "iobuf/shrink_allocator/ubsocket_alloc_fixed_size.h"
 
 using namespace ock::ubs;
 using namespace ock::ubs::allocator;
@@ -1250,4 +1251,67 @@ int main(int argc, char **argv)
 {
     testing::InitGoogleTest(&argc, argv);
     return RUN_ALL_TESTS();
+}
+
+namespace shrink = ock::ubs::shrink_allocator;
+
+TEST(ShrinkAllocatorTest, MaximumBatchRoundTrip)
+{
+    shrink::FixedAllocatorOptions options;
+    options.init_size_mb = 128;
+    options.init_direct_size_mb = 4;
+    options.mini_block_size_kb = 2;
+    options.expanded_callback = [](uintptr_t, uint64_t, uint32_t) {
+        return UBS_OK;
+    };
+
+    shrink::FixedAllocator pool;
+    ASSERT_EQ(UBS_OK, pool.Init(options));
+    std::vector<uintptr_t> addresses(UINT16_MAX);
+    auto *output = addresses.data();
+    ASSERT_TRUE(pool.BatchAllocate(UINT16_MAX, output));
+    auto ordered = addresses;
+    std::sort(ordered.begin(), ordered.end());
+    ASSERT_NE(0U, ordered.front());
+    EXPECT_EQ(ordered.end(), std::adjacent_find(ordered.begin(), ordered.end()));
+    pool.BatchFree(UINT16_MAX, output);
+}
+
+TEST(ShrinkAllocatorTest, InitialCapacityRoundsUpAndChecksCombinedFloors)
+{
+    shrink::FixedAllocatorOptions options;
+    options.pool_space_size_gb = 2;
+    options.block_size_mb = 4;
+    options.init_size_mb = 5;
+    options.init_direct_size_mb = 9;
+    options.expanded_callback = [](uintptr_t, uint64_t, uint32_t) {
+        return UBS_OK;
+    };
+    ASSERT_EQ(UBS_OK, shrink::ValidateOptions(options));
+    EXPECT_EQ(2U, options.init_block_count);
+    EXPECT_EQ(3U, options.init_direct_block_count);
+
+    options.shrink_min_resident_mini_blocks = 300;
+    options.shrink_min_resident_direct_blocks = 300;
+    EXPECT_NE(UBS_OK, shrink::ValidateOptions(options));
+}
+
+TEST(ShrinkAllocatorTest, LateGcReturnAfterPoolUnmaps)
+{
+    shrink::FixedAllocatorOptions options;
+    options.init_size_mb = 4;
+    options.init_direct_size_mb = 4;
+    options.expanded_callback = [](uintptr_t, uint64_t, uint32_t) {
+        return UBS_OK;
+    };
+
+    shrink::FixedAllocator pool;
+    ASSERT_EQ(UBS_OK, pool.Init(options));
+    Ref<shrink::FixedGlobalCache> gc = pool.gc_;
+    shrink::FixedMiniBlock *nodes = nullptr;
+    ASSERT_EQ(8U, gc->BatchAllocate(8, shrink::BatchFill::RequireFull, nodes));
+    pool.UnInit();
+    ASSERT_FALSE(gc->IsInit());
+    gc->BatchFree(nodes, 8);
+    EXPECT_EQ(0U, gc->mini_.freeMinis);
 }
