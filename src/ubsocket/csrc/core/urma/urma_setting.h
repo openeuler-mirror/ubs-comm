@@ -38,6 +38,7 @@ enum UrmaJettyType : uint8_t;
  * the per-connection depth calc. */
 constexpr uint32_t URMA_MAX_JFS_DEPTH = 8U * 1024U;  /* JFS (send queue) max depth: 8K */
 constexpr uint32_t URMA_MAX_JFC_DEPTH = 32U * 1024U; /* JFC/JFR (completion/receive side) max depth: 32K */
+constexpr uint32_t URMA_IDLE_JETTY_DEPTH = 1U;       /* Minimal depth for the idle jetty */
 
 /* send plan builder selection (UBS_TX_PLAN_MODE env, string form): "threshold" | "merge" | "compose" | "auto" */
 enum class TxPlanMode : uint8_t {
@@ -52,6 +53,12 @@ enum class FlowControlMode : uint8_t {
     NONE = 0,    /* flow control disabled */
     RX_FC,       /* rx credit flow control: process-level in-flight READ WR credit pool */
     TX_RX_FC,    /* reserved for combined tx/rx flow control; not implemented yet */
+};
+
+/* ctrl channel mode (UBS_CTRL_CHANNEL_MODE env, string form): "isolated" | "shared" */
+enum class CtrlChannelMode : uint8_t {
+    ISOLATED = 0, /* one ctrl-only send pJetty per ctx (reservation needs >= 2 per ctx) */
+    SHARED,       /* ctrl and data share the ctx send pJetties; default */
 };
 
 class UrmaSetting {
@@ -120,6 +127,13 @@ public:
     static UrmaJettyType UBS_JETTY_POOL_MODE;
     static uint32_t UBS_JETTY_POOL_SHARED_TX_COUNT;       /* send pJetty count of the shared pool */
     static uint32_t UBS_JETTY_POOL_SHARED_RX_COUNT;
+    /* ctrl channel mode from UBS_CTRL_CHANNEL_MODE: "isolated" | "shared" (see CtrlChannelMode).
+     * ISOLATED reserves one send pJetty per ctx for control-plane WRITE_IMMs only: the shared
+     * jetty's PostWriteImm decodes the imm opcode (IsCtrlOnlyOpcode) and routes ctrl notifications
+     * and ACK responses onto the reserved jetty; data posts never pick it. A ctx owning a single
+     * send jetty shares it between ctrl and data (reservation needs >= 2 per ctx). Dedicated-mode
+     * jetty pools are unaffected (one jetty per connection). */
+    static CtrlChannelMode UBS_CTRL_CHANNEL_MODE;
     /* flow control mode + process-level in-flight RDMA READ WR credit limit (over-limit READ chains park and resume as CQEs return credits). */
     static FlowControlMode UBS_FLOW_CONTROL;
     static uint32_t UBS_RX_CREDIT_READ_WRS;

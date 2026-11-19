@@ -71,26 +71,28 @@ enum OneSideSenderType : uint8_t {
  *   type    [ 0: 3]  4 bits  — OneSideSenderType
  *   seq_no  [ 4:33] 30 bits  — message sequence number
  *   fd      [34:53] 20 bits  — socket file descriptor
- *   gen     [54:63] 10 bits  — socket fd generation (低 10 位): fd 复用后新旧 socket 世代不同,
+ *   gen     [54:61]  8 bits  — socket fd generation (低 8 位): fd 复用后新旧 socket 世代不同,
  *                              CQE 分发时据此识别并丢弃上一连接的晚到 CQE
+ *   rsvd    [62:63]  2 bits  — padding, must be 0
  */
 union SenderCRContext {
     struct {
         uint64_t type : 4;    /* operation type (OneSideSenderType) */
         uint64_t seq_no : 30; /* message sequence number */
         uint64_t fd : 20;     /* socket file descriptor */
-        uint64_t gen : 10;    /* socket fd generation, stamped from UrmaSocket::cqe_generation_ */
+        uint64_t gen : 8;     /* socket fd generation, stamped from UrmaSocket::CqeGeneration() */
+        uint64_t rsvd : 2;    /* padding, must be 0 */
     };
     uint64_t value;
 
     SenderCRContext(uint64_t val = 0) noexcept : value{val} {}
     /* gen 不提供默认值: 漏盖默认 0 会导致该 WR 的 CQE 被世代校验永久丢弃(连接挂死),
      * 必须显式传参 —— 无世代校验路径(如 CLOSE_NOTIFY 的 pending-close 分发)传 0 即可 */
-    SenderCRContext(OneSideSenderType t, uint64_t seq, int fd_in, uint16_t gen_in) noexcept
+    SenderCRContext(OneSideSenderType t, uint64_t seq, int fd_in, uint8_t gen_in) noexcept
         : type(t),
           seq_no{seq},
           fd{static_cast<uint64_t>(fd_in)},
-          gen{static_cast<uint64_t>(gen_in) & 0x3FF}
+          gen{gen_in}
     {
     }
 };
@@ -109,14 +111,17 @@ union WriteImmData {
         uint64_t buffer_offset : 16; /* bits 6-21 ring buffer offset, 128B unit (0~65535 slots = 0~8MB) */
         uint64_t seq : 15;           /* bits 22-36 seq of the request being acked (0~32767) */
         uint64_t fd : 18;            /* bits 37-54 socket fd the request belongs to (0~262143) */
-        uint64_t reserved : 9;       /* bits 55-63 reserved, must be 0 */
+        uint64_t gen : 8;            /* bits 55-62 socket fd generation belongs to (0~256) */
+        uint64_t reserved : 1;       /* bit 63 reserved, must be 0 */
     } ubsocket;
 
     WriteImmData() noexcept {}
     WriteImmData(uint64_t data) noexcept : data(data) {}
-    WriteImmData(uint64_t op, uint64_t buf_off) noexcept : ubsocket{op, buf_off, 0, 0, 0} {}
+    WriteImmData(uint64_t op, uint64_t buf_off) noexcept : ubsocket{op, buf_off, 0, 0, 0, 0} {}
     WriteImmData(uint64_t op, uint64_t buf_off, uint64_t _seq, uint64_t _fd) noexcept
-        : ubsocket{op, buf_off, _seq, _fd, 0} {}
+        : ubsocket{op, buf_off, _seq, _fd, 0, 0} {}
+    WriteImmData(uint64_t op, uint64_t buf_off, uint64_t _seq, uint64_t _fd, uint64_t _gen) noexcept
+        : ubsocket{op, buf_off, _seq, _fd, _gen, 0} {}
 };
 
 /* Ack seq stamping and the sender-side comparison must use the same bit width;
@@ -142,6 +147,11 @@ enum IOOpcode : uint8_t {
     KEEP_ALIVE_ACK = 7,    /* ack for keep alive probe msg */
     PRE_WRITE_COMPOSE = 8,
 };
+
+inline bool IsCtrlOpcode(uint64_t opcode) noexcept
+{
+    return opcode == KEEP_ALIVE || opcode == KEEP_ALIVE_ACK;
+}
 
 /*
  * 对端侧关闭状态 — 单向偏序: NONE →(SHUTDOWN)→ SHUT_WR →(CLOSE)→ CLOSED
@@ -292,6 +302,8 @@ struct UrmaSockExInfo {
     urma_jetty_id_t raw_jetty_id{};
     uint32_t jetty_token = 0; /* jetty token for ImportRemoteJetty */
     uint32_t seg_token = 0;   /* segment token id for import-free user tseg */
+    uint32_t local_fd = 0;
+    uint32_t local_gen = 0;
 };
 
 enum UrmaDataSizeType : uint8_t {

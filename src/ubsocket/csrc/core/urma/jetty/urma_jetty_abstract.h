@@ -77,14 +77,11 @@ public:
      *                        happen on a local jetty living on this very context
      * @param peer_jetty_id  [in] raw jetty id of the peer jetty to reach
      * @param peerToken    [in] jfr token of the peer jetty
-     * @param transMode    [in] negotiated trans mode, part of the table key
-     * @param tpType       [in] negotiated tp type, part of the table key
      *
      * @return UBS_OK, or an error if the import/bind failed
      */
     virtual Result ImportRemoteJetty(const UrmaContextPtr &ctx, const urma_jetty_id_t &peer_jetty_id,
-                                     uint32_t peer_token, urma_transport_mode_t trans_mode,
-                                     urma_tp_type_t tp_type) noexcept = 0;
+                                     uint32_t peer_token) noexcept = 0;
 
     /**
      * @brief Post one or a chain of send work requests to the remote jetty
@@ -114,9 +111,6 @@ public:
 
     /**
      * @brief Post a WRITE_IMM work request to the remote jetty
-     *
-     * Same self-contained target model as @see PostSendWr(); shared additionally stamps the
-     * peer-advertised connection identity into the imm data (see SetPeerVjettyId()).
      *
      * @param rw              [in] remote write descriptor
      * @param userCtx         [in] user context carried by the completion record

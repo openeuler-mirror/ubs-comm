@@ -11,6 +11,7 @@
 #include "urma_jetty_pool_abstract.h"
 
 #include "urma_jetty_pool_dedicated.h"
+#include "urma_jetty_pool_shared.h"
 
 namespace ock {
 namespace ubs {
@@ -23,6 +24,9 @@ UrmaAbstractJettyPoolPtr UrmaAbstractJettyPool::CreatePool(uint16_t id, UrmaJett
     switch (type) {
         case JETTY_TYPE_DEDICATED:
             pool = RefStaticCast<UrmaAbstractJettyPool, UrmaDedicatedJettyPool>(MakeRef<UrmaDedicatedJettyPool>());
+            break;
+        case JETTY_TYPE_SHARED:
+            pool = RefStaticCast<UrmaAbstractJettyPool, UrmaSharedJettyPool>(MakeRef<UrmaSharedJettyPool>());
             break;
         default:
             UBS_VLOG_ERR("Invalid type(%d) while creating jetty pool(%u)", static_cast<int32_t>(type),

@@ -43,8 +43,9 @@ public:
     /**
      * @brief Initialize the pool with the given options
      *
-     * The shared implementation creates its physical jetties lazily on the first GetJetty() call,
-     * as Init() does not know which jfc the jfs and jfr should be bound to.
+     * The shared implementation creates its physical jetties eagerly in Init() (reusing the
+     * poller jfc) and prefills its shared jfr(s);  therefore requires the backend io buffer pool (allocator)
+     * to be initialized before Init() is called.
      *
      * @param options  [in] options of the pool, verified before being stored
      *

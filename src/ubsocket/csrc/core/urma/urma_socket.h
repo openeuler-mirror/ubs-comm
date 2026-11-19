@@ -20,6 +20,7 @@
 #include "urma_socket_types.h"
 #include "urma_wrapper.h"
 #include "jetty/urma_jetty_abstract.h"
+#include "jetty/urma_jetty_shared.h"
 
 namespace ock {
 namespace ubs {
@@ -100,6 +101,19 @@ public:
         return jetty_;
     }
 
+    /**
+     * @brief Typed view of the jetty when the pool runs in the shared mode
+     *
+     * @return the shared jetty, nullptr when the jetty is dedicated or not created yet
+     */
+    UrmaSharedJettyPtr SharedJetty() noexcept
+    {
+        if (UNLIKELY(jetty_ == nullptr)) {
+            return nullptr;
+        }
+        return !jetty_->IsDedicated() ? RefStaticCast<UrmaSharedJetty>(jetty_) : nullptr;
+    }
+
     /* CQE 分发入口判活: 仅拦截 jetty_ 为空的场景 (fd 复用后尚未建链的新 socket,
      * 以及 DestroyUrmaResources 已执行完置空的 socket), 其上的晚到 CQE 不可分发处理。
      * 注意: 本校验是普通非原子读, 与 DestroyUrmaResources (ctrl_mutex_ 下 Destroy 后置空)
@@ -113,16 +127,16 @@ public:
     /* fd 世代号(per-fd epoch): 进程级按 fd 索引的世代表, 仅同一 fd 被复用(重新构造
      * UrmaSocket)时自增, 构造时盖章到本 socket 发出的所有 user_ctx; fd 复用后新旧
      * socket 世代不同, CQE 分发时比对即可识别并丢弃上一连接的晚到 CQE。
-     * 位宽不变量: 返回值必须与 SenderCRContext.gen 同宽(低 10 位) —— 成员存的是
-     * fd epoch 全量值(uint32_t), 盖章侧被 SenderCRContext 构造掩到 10 位, 比对侧
-     * 必须同样掩码, 否则同一 fd 复用 1024 次后 epoch >= 1024 时盖章值回绕而比对值
+     * 位宽不变量: 返回值必须与 SenderCRContext.gen 同宽(低 8 位) —— 成员存的是
+     * fd epoch 全量值(uint32_t), 盖章侧被 SenderCRContext 构造掩到 8 位, 比对侧
+     * 必须同样掩码, 否则同一 fd 复用 256 次后 epoch >= 256 时盖章值回绕而比对值
      * 不回绕, 恒不相等, 该 fd 上所有 CQE 被误判陈旧丢弃, 连接静默挂死。
      * 注意: 若未来支持同一对象 DestroyUrmaResources 后再 CreateUrmaResources 复用,
      * 须在销毁点提升 gen 并重新给 empty_recv_wr_ 等在途 WR 盖章, 否则旧 jetty 的晚到
      * CQE 会因 gen 相同被放行 */
-    uint16_t CqeGeneration() const
+    uint8_t CqeGeneration() const
     {
-        return static_cast<uint16_t>(cqe_generation_ & 0x3FF);
+        return static_cast<uint8_t>(cqe_generation_);
     }
 
     /* Raw fd generation (uint32 storage, 16-bit value domain: the per-fd epoch table

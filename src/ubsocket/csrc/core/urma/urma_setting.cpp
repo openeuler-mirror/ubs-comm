@@ -63,6 +63,7 @@ const char *FlowControlModeToStr(FlowControlMode mode)
 #define ENV_URMA_JETTY_POOL_SHARED_RX_COUNT "UBS_JETTY_POOL_SHARED_RX_COUNT"
 #define ENV_UBS_FLOW_CONTROL "UBS_FLOW_CONTROL"
 #define ENV_UBS_RX_CREDIT_READ_WRS "UBS_RX_CREDIT_READ_WRS"
+#define ENV_URMA_CTRL_CHANNEL_MODE "UBS_CTRL_CHANNEL_MODE"
 
 std::string UrmaSetting::UBS_DEV_NAME = "";
 std::string UrmaSetting::UBS_DEV_EID;
@@ -126,6 +127,7 @@ EpollHandleMode UrmaSetting::UBS_EPOLL_MODE = POLLER;
 UrmaJettyType UrmaSetting::UBS_JETTY_POOL_MODE = JETTY_TYPE_DEDICATED; /* env "dedicated" | "shared", RC forces dedicated */
 uint32_t UrmaSetting::UBS_JETTY_POOL_SHARED_TX_COUNT = 128;      /* shared pool send pJetty count */
 uint32_t UrmaSetting::UBS_JETTY_POOL_SHARED_RX_COUNT = 4;             /* total shared jfr count, split across pool ctxs */
+CtrlChannelMode UrmaSetting::UBS_CTRL_CHANNEL_MODE = CtrlChannelMode::ISOLATED; /* env "isolated" | "shared"(default) */
 
 void UrmaSetting::Init() noexcept
 {
@@ -164,6 +166,7 @@ void UrmaSetting::Init() noexcept
         {"UBS_JETTY_POOL_MODE", UBS_JETTY_POOL_MODE == JETTY_TYPE_DEDICATED ? "dedicated" : "shared"},
         {"UBS_JETTY_POOL_SHARED_TX_COUNT", std::to_string(UBS_JETTY_POOL_SHARED_TX_COUNT)},
         {"UBS_JETTY_POOL_SHARED_RX_COUNT", std::to_string(UBS_JETTY_POOL_SHARED_RX_COUNT)},
+        {"UBS_CTRL_CHANNEL_MODE", UBS_CTRL_CHANNEL_MODE == CtrlChannelMode::ISOLATED ? "isolated" : "shared"},
         {"UBS_FLOW_CONTROL", FlowControlModeToStr(UBS_FLOW_CONTROL)},
         {"UBS_RX_CREDIT_READ_WRS", std::to_string(UBS_RX_CREDIT_READ_WRS)},
     };
@@ -218,6 +221,7 @@ void UrmaSetting::AddRules()
                                     {ENV_URMA_EPOLL_HANDLE_MODE, false, "poller|epoll"},
                                     {ENV_UBS_TX_PLAN_MODE, false, "threshold|merge|compose|auto"},
                                     {ENV_URMA_JETTY_POOL_MODE, false, "dedicated|shared"},
+                                    {ENV_URMA_CTRL_CHANNEL_MODE, false, "isolated|shared"},
                                     {ENV_UBS_FLOW_CONTROL, false, "none|rx_fc|tx_rx_fc"}};
 
     /* str not empty rules: name, required */
@@ -381,6 +385,10 @@ Result UrmaSetting::LoadEnv()
     }
     if (GS::GetEnvAndValidate(ENV_URMA_JETTY_POOL_SHARED_RX_COUNT, int64_env_value)) {
         UBS_JETTY_POOL_SHARED_RX_COUNT = static_cast<uint32_t>(int64_env_value);
+    }
+    if (GS::GetEnvAndValidate(ENV_URMA_CTRL_CHANNEL_MODE, str_env_value)) {
+        /* StrEnumRule has validated the value is "isolated" or "shared" */
+        UBS_CTRL_CHANNEL_MODE = (str_env_value == "isolated") ? CtrlChannelMode::ISOLATED : CtrlChannelMode::SHARED;
     }
     return UBS_OK;
 }

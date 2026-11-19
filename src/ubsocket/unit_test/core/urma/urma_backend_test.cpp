@@ -320,7 +320,7 @@ TEST_F(UrmaBackendTest, HandleCqeDropsStaleGenerationCqes)
     SocketPtr socket = RefConvert<UrmaSocket, Socket>(urmaSocket);
     ArraySet<Socket>::GetInstance().OverrideItem(fd, socket.Get());
 
-    const uint16_t staleGen = static_cast<uint16_t>((urmaSocket->CqeGeneration() + 1) & 0x3FF);
+    const auto staleGen = static_cast<uint8_t>(urmaSocket->CqeGeneration() + 1);
 
     /* 两个 never 期望: read-done / recv-imm 任一分支漏做世代校验, TearDown 的 verify 即失败。
      * crs[2] 的 SHUTDOWN 走兜底丢弃, 同时反向验证它不会被误路由到 read-done 触发 DataReadFinished。 */
@@ -360,18 +360,18 @@ TEST_F(UrmaBackendTest, HandleCqeDropsStaleGenerationCqes)
     free(dummyJetty);
 }
 
-/* per-fd epoch 位宽回归用例: 同一 fd 连续复用 1024 次跨过 gen 位宽后,
- * CqeGeneration() 必须仍落在 [0,1024) 且与 SenderCRContext 盖章值一致 ——
+/* per-fd epoch 位宽回归用例: 同一 fd 连续复用 256 次跨过 gen 位宽后,
+ * CqeGeneration() 必须仍落在 [0,256) 且与 SenderCRContext 盖章值一致 ——
  * 否则盖章值回绕而比对值不回绕, 该 fd 上所有 CQE 被误判陈旧, 连接静默挂死 */
-TEST_F(UrmaBackendTest, CqeGenerationStaysWithinTenBitsAcrossFdReuse)
+TEST_F(UrmaBackendTest, CqeGenerationStaysWithinEightBitsAcrossFdReuse)
 {
     constexpr int fd = 779;
     Ref<UrmaSocket> sock;
-    for (int i = 0; i < 1024; ++i) {
+    for (int i = 0; i < 256; ++i) {
         sock = MakeRef<UrmaSocket>(fd);
-        ASSERT_LT(sock->CqeGeneration(), 1024) << "reuse round " << i;
+        ASSERT_LT(sock->CqeGeneration(), 256) << "reuse round " << i;
     }
-    /* 跨过 1024 后: 盖章(构造内掩码)与比对(getter)两侧位宽一致 */
+    /* 跨过 256 后: 盖章(构造内掩码)与比对(getter)两侧位宽一致 */
     auto stamped = SenderCRContext{CTRL_DATA_RECEiVE, 0, fd, sock->CqeGeneration()};
     EXPECT_EQ(stamped.gen, sock->CqeGeneration());
     /* 分发比对通过: 用当前世代构造的 CQE 可正常分发(read-done 分支) */

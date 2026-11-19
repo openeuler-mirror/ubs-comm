@@ -13,6 +13,7 @@
 #include "fc/urma_fc_event_adapter.h"
 #include "fc/urma_fc_rx_credit_limiter.h"
 #include "jetty/urma_jetty_pool_abstract.h"
+#include "jetty/urma_target_jetty_table.h"
 #include "under_api/dl_api.h"
 #include "under_api/dl_libc_api.h"
 #include "urma_data_rx_ops.h"
@@ -117,16 +118,16 @@ Result UrmaBackend::Init(bool initUrmaOnly) noexcept
             return UBS_ERROR;
         }
 
-        /* step5: init jetty pool with shared mode or dedicated mode */
-        result = InitJettyPool();
+        /* step5: init io buffer pool and allocator */
+        result = InitIoBufPool();
         if (UNLIKELY(result != UBS_OK)) {
             UnInitInner();
-            UBS_VLOG_ERR("Failed to initialize backend as init jetty pool failed");
+            UBS_VLOG_ERR("Failed to initialize backend as init io buffer pool failed");
             return UBS_ERROR;
         }
 
-        /* step6: init io buffer pool and allocator */
-        result = InitIoBufPool();
+        /* step6: init jetty pool with shared mode or dedicated mode */
+        result = InitJettyPool();
         if (UNLIKELY(result != UBS_OK)) {
             UnInitInner();
             UBS_VLOG_ERR("Failed to initialize backend as init jetty pool failed");
@@ -211,6 +212,10 @@ void UrmaBackend::UnInitInner() noexcept
         g_zcopy_allocator = nullptr;
 
         UnInitJettyPool();
+
+        /* Must run before UnInitContextPool(): the table holds UrmaContext references taken
+         * from the context pool. */
+        UrmaTargetJettyTable::Instance().RemoveAndUnimportAll();
 
         UnInitContextPool();
     }
@@ -368,19 +373,23 @@ Result UrmaBackend::InitJettyPool() noexcept
     UrmaJettyPoolOptions options;
     options.context_pool = context_pool_;
     options.poller_set = poller_set_;
-    options.jfs_depth = CalcJfsDepthOf(UrmaSetting::UBS_CONNECTS_BUF_DEFAULT_KB * 1024U);
-    options.jfr_depth = CalcJfrDepthOf(UrmaSetting::UBS_CONNECTS_BUF_DEFAULT_KB * 1024U);
 
     UrmaJettyType pool_type = JETTY_TYPE_DEDICATED;
     if (UrmaSetting::UBS_JETTY_POOL_MODE == JETTY_TYPE_SHARED) {
         if (UrmaTransModeOf(UrmaSetting::UBS_TRANS_MODE) == URMA_TM_RC) {
             UBS_VLOG_WARN("URMA_TM_RC forces the dedicated jetty pool, ignoring UBS_JETTY_POOL_MODE=shared");
         } else {
+            pool_type = JETTY_TYPE_SHARED;
             options.init_jetty_count = static_cast<uint16_t>(UrmaSetting::UBS_JETTY_POOL_SHARED_TX_COUNT);
             options.max_jetty_count = static_cast<uint16_t>(UrmaSetting::UBS_JETTY_POOL_SHARED_TX_COUNT);
             options.shared_rx_count = UrmaSetting::UBS_JETTY_POOL_SHARED_RX_COUNT;
-            pool_type = JETTY_TYPE_SHARED;
+            options.jfs_depth = URMA_MAX_JFS_DEPTH;
+            options.jfr_depth = URMA_MAX_JFC_DEPTH;
+
         }
+    } else {
+        options.jfs_depth = CalcJfsDepthOf(UrmaSetting::UBS_CONNECTS_BUF_DEFAULT_KB * 1024U);
+        options.jfr_depth = CalcJfrDepthOf(UrmaSetting::UBS_CONNECTS_BUF_DEFAULT_KB * 1024U);
     }
 
     auto tmp_jetty_pool = UrmaAbstractJettyPool::CreatePool(0, pool_type, 0);
@@ -923,12 +932,18 @@ Result UrmaBackend::HandleCqe(uint32_t flags, int cr_count, urma_cr_t *cr)
 
         // receiver side
         if (cr[i].opcode == URMA_CR_OPC_WRITE_WITH_IMM || cr[i].opcode == URMA_CR_OPC_SEND_WITH_IMM) {
-            if (cr[i].user_ctx == 0) { // TODO: why write imm receiver user ctx = 0
-                UBS_VLOG_WARN("Unreachable path user_ctx == 0");
-                continue;
+            int fd = -1;
+            if (cr[i].user_ctx == 0) {
+                WriteImmData imm{cr[i].imm_data};
+                fd = static_cast<int>(imm.ubsocket.fd);
+                if (UNLIKELY(fd <= 0)) {
+                    UBS_VLOG_WARN("recv-imm cqe with pool wr but no fd for routing, imm=0x%lx", cr[i].imm_data);
+                    continue;
+                }
+            } else {
+                SenderCRContext cr_context{cr[i].user_ctx};
+                fd = static_cast<int>(cr_context.fd);
             }
-            SenderCRContext cr_context{cr[i].user_ctx};
-            auto fd = static_cast<int>(cr_context.fd);
             auto sock = ArraySet<Socket>::GetInstance().GetItem(fd);
             if (UNLIKELY(sock == nullptr || sock->Type() != SocketType::SOCK_TYPE_URMA)) {
                 LogInvalidFd(fd, sock.Get(), "recv_imm");
@@ -942,10 +957,19 @@ Result UrmaBackend::HandleCqe(uint32_t flags, int cr_count, urma_cr_t *cr)
                 UBS_VLOG_WARN("drop stale recv-imm cqe for fd(%d) without jetty", fd);
                 continue;
             }
-            if (UNLIKELY(cr_context.gen != urma_sock->CqeGeneration())) {
+            uint8_t gen;
+            if (cr[i].user_ctx != 0) {
+                SenderCRContext cr_context{cr[i].user_ctx};
+                gen = cr_context.gen;
+            } else {
+                const WriteImmData imm{cr[i].imm_data};
+                gen = static_cast<uint8_t>(imm.ubsocket.gen);
+            }
+            if (UNLIKELY(gen != urma_sock->CqeGeneration())) {
                 /* fd 复用后世代不同: 丢弃上一连接的晚到 WRITE_WITH_IMM CQE */
                 UBS_VLOG_WARN("drop recv-imm cqe for fd(%d) gen mismatch: ctx_gen=%u cur_gen=%u", fd,
-                              static_cast<unsigned>(cr_context.gen), static_cast<unsigned>(urma_sock->CqeGeneration()));
+                              static_cast<unsigned>(gen),
+                              static_cast<unsigned>(urma_sock->CqeGeneration()));
                 continue;
             }
             urma_sock->PostEmptyRecvWorkerRecords();

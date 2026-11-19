@@ -37,11 +37,11 @@ namespace ubs {
 namespace urma {
 
 /* fd 世代号表(per-fd epoch): 按 fd 索引, 仅同一 fd 被复用(重新构造 UrmaSocket)时自增,
- * 低 10 位随 user_ctx 盖章 (SenderCRContext.gen), fd 复用后新旧 socket 世代不同,
+ * 低 8 位随 user_ctx 盖章 (SenderCRContext.gen), fd 复用后新旧 socket 世代不同,
  * CQE 分发时比对即可识别并丢弃上一连接的晚到 CQE。
- * 误放行需要同一 fd 在晚到 CQE 存活窗口内被复用 1024 次, 实际不可达; 表容量与
+ * 误放行需要同一 fd 在晚到 CQE 存活窗口内被复用 256 次, 实际不可达; 表容量与
  * ArraySet<Socket>::FD_CAPACITY_HARD_LIMIT 对齐, 支持 fd 范围内索引一一对应,
- * 不存在不同 fd 互相污染世代的问题(全局计数方案在连接风暴下 1024 次构造即回绕)。
+ * 不存在不同 fd 互相污染世代的问题(全局计数方案在连接风暴下 256 次构造即回绕)。
  * 注意: fd >= kFdEpochTableSize 时 & 掩码会别名到另一 fd 的表项, 当前 ArraySet
  * 硬上限(65536)保证这类 fd 无法注册, 若未来放宽上限须同步扩表 */
 static constexpr uint32_t kFdEpochTableSize = 65536;
@@ -60,7 +60,7 @@ UrmaSocket::UrmaSocket(int fd) noexcept
 
     empty_recv_wr_.src.sge = &empty_recv_sge_;
     empty_recv_wr_.src.num_sge = 1;
-    empty_recv_wr_.user_ctx = SenderCRContext{CTRL_DATA_RECEiVE, 0, fd, cqe_generation_}.value;
+    empty_recv_wr_.user_ctx = SenderCRContext{CTRL_DATA_RECEiVE, 0, fd, CqeGeneration()}.value;
     empty_recv_wr_.next = nullptr;
     socket_flags = 0;
 
@@ -299,7 +299,7 @@ Result UrmaSocket::PostCtrlOnlyNotification(IOOpcode opcode, OneSideSenderType n
 
     /* user_ctx 供本地发送 CQE 路由: CLOSE 凭 fd 释放 pending-close hold,
      * SHUTDOWN/KEEP_ALIVE 仅做世代校验、无资源释放。 */
-    const auto user_ctx = SenderCRContext{notify, seq_no, raw_socket_, cqe_generation_}.value;
+    const auto user_ctx = SenderCRContext{notify, seq_no, raw_socket_, CqeGeneration()}.value;
     UBS_VLOG_TRACE("urma_socket_message: socket(%d) send ctrl notification (opcode %u) via send_imm", raw_socket_,
                    static_cast<unsigned>(opcode));
 
@@ -847,6 +847,10 @@ Result UrmaSocket::DoExchangeSocketResources(bool send_first)
     local.ex.raw_jetty_id = jetty_->RawJettyId();
     // token交换需要安全通道，当前需约束在安全网络下
     local.ex.jetty_token = jetty_->Token();
+    /* will be used to stamp into WRITE_IMM.ubsocket.fd for routing */
+    local.ex.local_fd = static_cast<uint32_t>(raw_socket_);
+    /* will be used to stamp into WRITE_IMM.ubsocket.gen for routing */
+    local.ex.local_gen = SockGeneration();
     local.node = context_->GetLocalIdentifyNode();
     local.uasid = context_->Handle()->uasid;
     local.pool_start_addr = allocator->get_local_start_addr();
@@ -870,8 +874,15 @@ Result UrmaSocket::DoExchangeSocketResources(bool send_first)
     /* jetty 建好即预挂空 recv WR：对端 import 本端 jetty 后随时可能发首包。
      * 原先在 exchange 收尾（收到对端 ack）才挂，高并发建链风暴下本端收尾被拖慢超过 RNR 重试窗口时，
      * 对端首包无 recv WR 可用 → status=10(RNR耗尽) → context 熔断 300s → 全量降级 TCP */
-    empty_recv_sge_.tseg = local_seg;
-    PostEmptyRecvWorkerRecords(CalcJfrDepth());
+    if (jetty_->IsDedicated()) {
+        empty_recv_sge_.tseg = local_seg;
+        PostEmptyRecvWorkerRecords(CalcJfrDepth());
+    } else {
+        /* Recv WRs are prefilled in shared jetty pool's initialization
+         * Here just setup empty_recv_seg_ and empty_recv_wr_ */
+        empty_recv_sge_.tseg = local_seg;
+        empty_recv_wr_.user_ctx = 0;
+    }
 
     if (send_first) {
         if (SocketConnHelper::SendSocketData(raw_socket_, &local, sizeof(local), CONTROL_PLANE_TIMEOUT_MS) !=
@@ -888,8 +899,7 @@ Result UrmaSocket::DoExchangeSocketResources(bool send_first)
         goto CLEAN_URMA_RESOURCE;
     }
 
-    if (UNLIKELY(jetty_->ImportRemoteJetty(context_, peer.ex.raw_jetty_id, peer.ex.jetty_token, GetUrmaTransMode(),
-                                           GetUrmaTpType()) != UBS_OK)) {
+    if (UNLIKELY(jetty_->ImportRemoteJetty(context_, peer.ex.raw_jetty_id, peer.ex.jetty_token) != UBS_OK)) {
         UBS_VLOG_ERR("UrmaSocket import remote jetty failed.", raw_socket_, sizeof(peer));
         ack_ret = UBS_TCP_EXCHANGE;
         goto CLEAN_URMA_RESOURCE;
@@ -927,6 +937,11 @@ Result UrmaSocket::DoExchangeSocketResources(bool send_first)
         remote_user_tseg.token_id = peer.ex.seg_token;
         remote_user_tseg.token_value.token = peer.ex.seg_token;
         peer_node_ = peer.node;
+        auto shared = SharedJetty();
+        if (shared != nullptr) {
+            shared->SetPeerFd(peer.ex.local_fd);
+            shared->SetPeerGen(peer.ex.local_gen);
+        }
         SetSocketFlags(URMA_SOCKET_MASK_BIND_REMOTE);
     }
     UBS_VLOG_TRACE("urma socket exchange socket result success, peer buf=(0x%lx:0x%lx), local buf=(0x%lx:0x%lx)",
@@ -967,6 +982,9 @@ Result UrmaSocket::BuildLocalSegExInfo(UrmaSockSegExInfo &local) noexcept
     local.ex.raw_jetty_id = jetty_->RawJettyId();
     /* token 交换需要安全通道，当前需约束在安全网络下 */
     local.ex.jetty_token = jetty_->Token();
+    local.ex.local_fd = static_cast<uint32_t>(raw_socket_);
+    /* fd 世代全量值通告对端: 对端盖进 WRITE_IMM.ubsocket.gen 供池化接收 CQE 世代校验 */
+    local.ex.local_gen = SockGeneration();
     local.node = context_->GetLocalIdentifyNode();
     local.uasid = context_->Handle()->uasid;
     local.pool_start_addr = allocator->get_local_start_addr();
@@ -990,8 +1008,7 @@ Result UrmaSocket::ImportPeerSegments(const UrmaSockSegExInfo &peer) noexcept
     }
 
     auto allocator = UrmaBackend::Instance().GetAllocator();
-    if (UNLIKELY(jetty_->ImportRemoteJetty(context_, peer.ex.raw_jetty_id, peer.ex.jetty_token, GetUrmaTransMode(),
-                                           GetUrmaTpType()) != UBS_OK)) {
+    if (UNLIKELY(jetty_->ImportRemoteJetty(context_, peer.ex.raw_jetty_id, peer.ex.jetty_token) != UBS_OK)) {
         UBS_SLOG_ERR("UrmaSocket: import remote jetty failed, fd=" << raw_socket_);
         return UBS_TCP_EXCHANGE;
     }
@@ -999,10 +1016,20 @@ Result UrmaSocket::ImportPeerSegments(const UrmaSockSegExInfo &peer) noexcept
     local_ctrl_target_seg_ = (local_ctrl_target_seg_ != nullptr) ?
                                  local_ctrl_target_seg_ :
                                  allocator->get_local_target_seg(context_, recv_buf_addr_);
-    if (local_ctrl_target_seg_ != nullptr) {
+    auto shared = SharedJetty();
+    if (shared != nullptr) {
+        shared->SetPeerFd(peer.ex.local_fd);
+        shared->SetPeerGen(peer.ex.local_gen);
+    }
+    if (jetty_->IsDedicated() && local_ctrl_target_seg_ != nullptr) {
         empty_recv_sge_.tseg = local_ctrl_target_seg_;
         /* 异步路径: 预投深度见 DoExchangeSocketResources 处注释 */
         PostEmptyRecvWorkerRecords(CalcJfrDepth());
+    } else if (!jetty_->IsDedicated() && local_ctrl_target_seg_ != nullptr) {
+        /* Recv WRs are prefilled in shared jetty pool's initialization
+        * Here just setup empty_recv_seg_ and empty_recv_wr_ */
+        empty_recv_sge_.tseg = local_ctrl_target_seg_;
+        empty_recv_wr_.user_ctx = 0;
     }
     return UBS_OK;
 }
@@ -1016,6 +1043,13 @@ void UrmaSocket::CommitRemotePeer(const UrmaSockSegExInfo &peer) noexcept
     remote_user_tseg.token_id = peer.ex.seg_token;
     remote_user_tseg.token_value.token = peer.ex.seg_token;
     peer_node_ = peer.node;
+    if (jetty_ != nullptr) {
+        auto shared = SharedJetty();
+        if (shared != nullptr) {
+            shared->SetPeerFd(peer.ex.local_fd);
+            shared->SetPeerGen(peer.ex.local_gen);
+        }
+    }
     SetSocketFlags(URMA_SOCKET_MASK_BIND_REMOTE);
 }
 

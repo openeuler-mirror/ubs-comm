@@ -916,7 +916,7 @@ static urma_cr_t MakeCloseSendCqe(uint64_t seq_no, int fd)
 }
 
 /* 构造 SHUTDOWN 发送完成 CQE: 零 payload SEND_IMM 不占 send_buf, seq_no 字段仅承载 ctrl 序号 */
-static urma_cr_t MakeShutdownSendCqe(uint64_t seq_no, int fd, uint16_t gen)
+static urma_cr_t MakeShutdownSendCqe(uint64_t seq_no, int fd, uint8_t gen)
 {
     urma_cr_t cr = {};
     cr.status = URMA_CR_SUCCESS;
