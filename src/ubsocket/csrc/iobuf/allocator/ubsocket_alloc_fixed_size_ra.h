@@ -26,9 +26,9 @@ namespace allocator {
 namespace sub {
 struct Range {
     const uintptr_t address;
-    const uint32_t size;
+    const uint64_t size;
 
-    Range(uintptr_t o, uint32_t s) noexcept : address{o}, size{s} {}
+    Range(uintptr_t o, uint64_t s) noexcept : address{o}, size{s} {}
 };
 
 struct RangeCompSizeFirst {
@@ -44,12 +44,12 @@ struct RangeCompSizeFirst {
 
 class SingleAllocator : public Referable {
 public:
-    SingleAllocator(uintptr_t address, uint32_t size_bytes) noexcept
+    SingleAllocator(uintptr_t address, uint64_t size_bytes) noexcept
         : base_address_(address),
           size_bytes_(size_bytes),
           free_size_bytes_(size_bytes)
     {
-        free_addresses_ = std::pmr::map<uintptr_t, uint32_t>(&address_pool_);
+        free_addresses_ = std::pmr::map<uintptr_t, uint64_t>(&address_pool_);
         free_ranges_ = std::pmr::set<Range, RangeCompSizeFirst>(&range_pool_);
         allocated_addresses_ = std::pmr::map<uintptr_t, uint32_t>(&allocated_address_pool_);
         free_addresses_.emplace(base_address_, free_size_bytes_);
@@ -80,23 +80,23 @@ public:
      * @param address      [in] address of FixedBlock new created
      * @param size_bytes   [in] size of the range
      */
-    void ExpandRange(uintptr_t address, uint32_t size_bytes) noexcept;
+    void ExpandRange(uintptr_t address, uint64_t size_bytes) noexcept;
 
     /* getters for async expand threshold check */
-    uint32_t GetTotalSize() const noexcept
+    uint64_t GetTotalSize() const noexcept
     {
         return size_bytes_;
     }
-    uint32_t GetFreeSize() const noexcept
+    uint64_t GetFreeSize() const noexcept
     {
         return free_size_bytes_;
     }
 
 private:
     const uintptr_t base_address_;                                  /* address of the whole range */
-    uint32_t size_bytes_;                                           /* size of the whole range */
-    uint32_t free_size_bytes_ = 0;                                  /* left free space of whole range */
-    std::pmr::map<uintptr_t, uint32_t> free_addresses_;             /* free ranges for merge */
+    uint64_t size_bytes_;                                           /* size of the whole range */
+    uint64_t free_size_bytes_ = 0;                                  /* left free space of whole range */
+    std::pmr::map<uintptr_t, uint64_t> free_addresses_;             /* free ranges for merge */
     std::pmr::map<uintptr_t, uint32_t> allocated_addresses_;        /* free ranges for merge */
     std::pmr::set<Range, RangeCompSizeFirst> free_ranges_;          /* free ranges for allocation fast lookup */
     std::pmr::unsynchronized_pool_resource address_pool_;           /* memory pool for free address */
@@ -165,7 +165,7 @@ ALWAYS_INLINE bool SingleAllocator::Free(uintptr_t address) noexcept
     /* assign to tmp variable*/
     uint32_t size_bytes = allocated_iter->second;
     uintptr_t merged_address = address;
-    uint32_t merged_size = size_bytes;
+    uint64_t merged_size = size_bytes;
 
     /* step3: remove from allocated map */
     allocated_addresses_.erase(allocated_iter);
@@ -201,7 +201,7 @@ ALWAYS_INLINE bool SingleAllocator::Free(uintptr_t address) noexcept
     return true;
 }
 
-ALWAYS_INLINE void SingleAllocator::ExpandRange(uintptr_t address, uint32_t size_bytes) noexcept
+ALWAYS_INLINE void SingleAllocator::ExpandRange(uintptr_t address, uint64_t size_bytes) noexcept
 {
     if (address == 0 && size_bytes == 0) {
         return;
@@ -326,8 +326,8 @@ ALWAYS_INLINE bool FixedRangeAllocator::NeedAsyncExpandLocked() noexcept
     if (UNLIKELY(!async_expand_enable_ || sub_allocator_ == nullptr)) {
         return false;
     }
-    uint32_t total = sub_allocator_->GetTotalSize();
-    uint32_t freeSize = sub_allocator_->GetFreeSize();
+    uint64_t total = sub_allocator_->GetTotalSize();
+    uint64_t freeSize = sub_allocator_->GetFreeSize();
     float usedRatio = 1.0f - static_cast<float>(freeSize) / static_cast<float>(total);
     return usedRatio >= async_expand_threshold_;
 }
