@@ -13,6 +13,7 @@
 #include <string>
 
 #include "urma_socket_buf.h"
+#include "urma_socket_types.h"
 
 #include "common/ubsocket_logger.h"
 
@@ -726,6 +727,24 @@ void UrmaSockShiftBuf::Release(uint64_t offset, uint64_t size) noexcept
     base_->Release(base_offset, size);
 }
 
+namespace {
+/* Wrap-split grants the tail segment [base_offset, capacity_) that never carries a
+ * message: the wrapped message is written contiguously at physical [0, size), so the
+ * tail segment keeps stale bytes that the disconnect-fallback walk would read as a
+ * message head. Leave an idle head (user_ctx=0) there instead, so the walk
+ * chain-steps across the segment by message_size and lands on the wrapped message
+ * head at physical 0. end_size is strictly smaller than the triggering allocation
+ * size, which the uint16 head message_size protocol limit caps at 64KB, so the cast
+ * cannot truncate. Teardown runs single-threaded after the poller quiesced this
+ * socket, same visibility premise as the message heads themselves. */
+inline void WriteIdleHead(uintptr_t start_addr, uint64_t offset, uint64_t size) noexcept
+{
+    auto *head = reinterpret_cast<UrmaMessageHead *>(start_addr + offset);
+    head->message_size = static_cast<uint16_t>(size);
+    head->user_ctx = 0;
+}
+} // namespace
+
 bool UrmaSockContinuousBuf::Allocate(uint64_t size, uint64_t &offset) noexcept
 {
     uint64_t base_offset = 0;
@@ -744,15 +763,29 @@ bool UrmaSockContinuousBuf::Allocate(uint64_t size, uint64_t &offset) noexcept
     uint64_t append_offset = 0;
     success = base_->Allocate(end_size, append_offset);
     if (UNLIKELY(!success)) {
+        /* caller writes nothing on failure: both granted segments would stay
+         * stale holes in the in-flight window — stamp idle heads over them so
+         * the teardown pending-tx walk chain-steps across (same rationale as
+         * the success path below) */
+        WriteIdleHead(start_addr_, base_offset, end_size);
+        WriteIdleHead(start_addr_, 0, wrap_size);
         AddLaterReleaseNode(base_offset, size);
         return false; // allocator crash
     }
 
     if (UNLIKELY(append_offset != wrap_size)) {
+        /* same as above: caller writes nothing, both segments stay holes */
+        WriteIdleHead(start_addr_, base_offset, end_size);
+        WriteIdleHead(start_addr_, 0, wrap_size);
         AddLaterReleaseNode(base_offset, size, append_offset, end_size);
         return false; // allocator crash
     }
 
+    /* the orphan tail never carries a message (the caller writes the wrapped
+     * message contiguously at [0, size)): stamp an idle head so the teardown
+     * pending-tx walk chain-steps across it by message_size instead of reading
+     * stale bytes as a head (teardown coredump, doc URMA-PENDINGTX-WALK-COREDUMP) */
+    WriteIdleHead(start_addr_, base_offset, end_size);
     offset = 0;
     wrap_end_offset_.store(base_offset, std::memory_order_relaxed);
     return true;
@@ -775,10 +808,19 @@ uint64_t UrmaSockContinuousBuf::Allocate(uint64_t min_size, uint64_t max_size, u
     auto wrap_size = success_size - end_size;
     if (success_size < max_size) {
         if (wrap_size < min_size) {
+            /* caller writes nothing on failure: both granted segments would stay
+             * stale holes in the in-flight window — stamp idle heads over them
+             * so the teardown pending-tx walk chain-steps across */
+            WriteIdleHead(start_addr_, base_offset, end_size);
+            WriteIdleHead(start_addr_, 0, wrap_size);
             AddLaterReleaseNode(base_offset, success_size);
             return 0; // allocator crash
         }
 
+        /* caller writes [0, wrap_size): only the orphan tail lacks a head —
+         * stamp an idle head so the teardown walk chain-steps across it
+         * instead of reading stale bytes as a head */
+        WriteIdleHead(start_addr_, base_offset, end_size);
         offset = 0;
         wrap_end_offset_.store(base_offset, std::memory_order_relaxed);
         return wrap_size;
@@ -786,17 +828,27 @@ uint64_t UrmaSockContinuousBuf::Allocate(uint64_t min_size, uint64_t max_size, u
 
     uint64_t append_offset = 0;
     if (UNLIKELY(!base_->Allocate(end_size, append_offset))) {
+        /* caller writes [0, wrap_size): stamp an idle head over the orphan tail
+         * so the teardown walk chain-steps across it */
+        WriteIdleHead(start_addr_, base_offset, end_size);
         offset = 0;
         wrap_end_offset_.store(base_offset, std::memory_order_relaxed);
         return wrap_size;
     }
 
     if (UNLIKELY(append_offset != wrap_size)) {
+        /* caller writes [0, wrap_size): stamp an idle head over the orphan tail
+         * so the teardown walk chain-steps across it */
+        WriteIdleHead(start_addr_, base_offset, end_size);
         offset = 0;
         wrap_end_offset_.store(base_offset, std::memory_order_relaxed);
         return wrap_size; // allocator crash
     }
 
+    /* caller writes [0, success_size): stamp an idle head over the orphan tail
+     * so the teardown walk chain-steps across it instead of reading stale
+     * bytes as a head */
+    WriteIdleHead(start_addr_, base_offset, end_size);
     offset = 0;
     wrap_end_offset_.store(base_offset, std::memory_order_relaxed);
     return success_size;
