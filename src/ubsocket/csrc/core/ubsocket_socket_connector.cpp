@@ -95,7 +95,7 @@ Result ConnectorOps::DoConnectViaHandshakeOpt(const SocketPtr &sock, const struc
         if (GlobalSetting::GetConnMode() == ConnMode::FULL_ASYNC) {
             UBS_VLOG_INFO("UB handshake socket option not supported, Handshake mode fallback to TCP.\n");
         } else {
-            UBS_VLOG_WARN("UB handshake socket option not supported. Handshake mode fallback to TFO.\n");
+            UBS_VLOG_INFO("UB handshake socket option not supported. Handshake mode fallback to TFO.\n");
             GlobalSetting::UBS_HAND_SHAKE_MODE = UBHandshakeMode::TFO;
             return DoConnectViaTfo(sock, address, address_len);
         }

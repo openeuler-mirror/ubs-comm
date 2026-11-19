@@ -172,7 +172,7 @@ UBS_API int UB_API_WRAP(listen)(int fd, int backlog)
             UBS_VLOG_INFO("Unable to enable ub handshake option in full_async mode, Handshake mode fallback to TCP.\n");
             return LibcApi::listen(fd, backlog);
         }
-        UBS_VLOG_WARN("Unable to enable ub handshake option. Handshake mode fallback to TFO.\n");
+        UBS_VLOG_INFO("Unable to enable ub handshake option. Handshake mode fallback to TFO.\n");
         GlobalSetting::UBS_HAND_SHAKE_MODE = UBHandshakeMode::TFO;
         ubHandshakeMode = UBHandshakeMode::TFO;
     }
