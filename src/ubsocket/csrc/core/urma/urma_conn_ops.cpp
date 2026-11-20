@@ -720,11 +720,16 @@ ConnStageResult UrmaConnOps::DoWaitNegotiate()
             state_.store(ConnState::kConnEstablished, std::memory_order_release);
             return ConnStageResult::kDone;
         }
-        /* 无健康 context pair：rsp 已携带 selected_context_index=-1 发回，对齐同步路径在此直接失败 */
+        /* No healthy context pair: the rsp carrying selected_context_index=-1 has been sent; degrade
+         * in-band and deliver (kDone), otherwise fail and close */
         if (selected_context_ == nullptr) {
             UBS_VLOG_WARN("UrmaConnOps negotiate has no context valid, fd: %d\n", fd_);
-            MarkFailure(ECONNREFUSED, false);
-            return ConnStageResult::kFailed;
+            if (!DegradeToTcp(SOCK_CREATE_TYPE_ACCEPT)) {
+                UBS_VLOG_ERR("UrmaConnOps negotiate has no context valid, degrade to TCP failed, fd: %d\n", fd_);
+                return ConnStageResult::kFailed;
+            }
+            state_.store(ConnState::kConnEstablished, std::memory_order_release);
+            return ConnStageResult::kDone;
         }
     }
 
