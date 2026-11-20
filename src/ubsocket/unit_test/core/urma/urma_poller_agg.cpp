@@ -431,7 +431,8 @@ TEST_F(UrmaPollerAggTest, Shared_DrainCqesHandlesEmptySuccessAndFailure)
     g_pollIndex = 0;
     g_pollReturns[0] = -1;
     EXPECT_EQ(UBS_ERROR, poller.DrainCqes(events + 1, 1));
-    EXPECT_TRUE(poller.stopping_);
+    /* poll 失败只向上返回错误，不再置 stopping_（见 57e333f4） */
+    EXPECT_FALSE(poller.stopping_);
     EXPECT_EQ(3u, g_pollCount);
     EXPECT_EQ(2u, g_rearmCount);
     EXPECT_EQ(2u, g_pollCountAtRearm);

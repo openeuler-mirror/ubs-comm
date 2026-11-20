@@ -18,6 +18,7 @@
 #include "jetty/urma_jetty_dedicated.h"
 #include "jetty/urma_jetty_pool_abstract.h"
 #include "jetty/urma_jetty_pool_dedicated.h"
+#include "common/ubsocket_lock.h"
 #include "under_api/dl_api.h"
 #include "urma_backend.h"
 #include "urma_context_pool.h"
@@ -85,6 +86,9 @@ protected:
         g_registerReturn = URMA_SUCCESS;
         g_uninitCount = 0;
         g_logSetCount = 0;
+        /* 生产路径由 ubsocket_init 注册锁 ops；UT 直接驱动 UnInitInner 时必须自行注册，
+         * 否则 UrmaTargetJettyTable 构造里的 RW_LOCK_OPS.create 是空函数指针（SIGSEGV） */
+        LockRegistry::RegisterDefaultOps();
         ArraySet<Socket>::GetInstance().Init();
         UrmaApi::urma_init_ptr = MockInit;
         UrmaApi::urma_uninit_ptr = MockUninit;
@@ -467,8 +471,9 @@ TEST_F(UrmaBackendTest, FullInitRunsAllUpperLayerStages)
 TEST_F(UrmaBackendTest, FullInitCleansUpForEveryFailedUpperLayerStage)
 {
     using InitStage = ock::ubs::Result (UrmaBackend::*)() noexcept;
-    const InitStage stages[] = {&UrmaBackend::InitContextPool, &UrmaBackend::InitPollerSet, &UrmaBackend::InitJettyPool,
-                                &UrmaBackend::InitIoBufPool, &UrmaBackend::InitObjectPool};
+    /* 必须与 UrmaBackend::Init 的实际调用顺序一致：ContextPool -> PollerSet -> IoBufPool -> JettyPool -> ObjectPool */
+    const InitStage stages[] = {&UrmaBackend::InitContextPool, &UrmaBackend::InitPollerSet, &UrmaBackend::InitIoBufPool,
+                                &UrmaBackend::InitJettyPool, &UrmaBackend::InitObjectPool};
     for (auto failedStage : stages) {
         backend_->urma_inited_ = true;
         for (auto stage : stages) {
