@@ -146,7 +146,6 @@ private:
     ArraySet(const ArraySet &) = delete;
     ArraySet &operator=(const ArraySet &) = delete;
 
-    static constexpr uint32_t FD_CAPACITY_HARD_LIMIT = 65536;
     uint32_t capacity_ = 0;
     std::unique_ptr<std::atomic<T *>[]> set_obj_;
 };
