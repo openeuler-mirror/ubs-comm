@@ -811,13 +811,10 @@ void UrmaBackend::HandleErrorCqe(urma_cr_t *cr)
     switch (cr->status) {
         case URMA_CR_SUCCESS:
             break;
-        // case need switch route
-        case URMA_CR_REM_ACCESS_ABORT_ERR:
+        // case need switch route with port cooling status 2/4/9
         case URMA_CR_LOC_LEN_ERR:
         case URMA_CR_LOC_ACCESS_ERR:
-        case URMA_CR_ACK_TIMEOUT_ERR:
-        case URMA_CR_RNR_RETRY_CNT_EXC_ERR:
-        case URMA_CR_LOC_DATA_POISON: {
+        case URMA_CR_ACK_TIMEOUT_ERR: {
             if (!urma_sock->LinkSwitchEnable()) {
                 UBS_VLOG_ERR("handle error cr: status=%u, user_ctx=0x%lx, op_code=%u, flag=0x%hhx, fd: %d", cr->status,
                              cr->user_ctx, cr->opcode, cr->flag.value, sock_fd);
@@ -840,6 +837,33 @@ void UrmaBackend::HandleErrorCqe(urma_cr_t *cr)
                 break;
             }
             ctx->RecordPortError(cr->status);
+            if (urma_sock->create_type_ == SOCK_CREATE_TYPE_CONNECT) {
+                UrmaBackend::Instance().RecordBrokenConn(urma_sock->GetPeerAddrId(), urma_sock->GetConnId());
+            }
+            urma_sock->State(SocketState::SOCK_STAT_BROKEN);
+            LibcApi::shutdown(urma_sock->Fd(), SHUT_RD);
+            urma_sock->NotifySocketReadable();
+            UBS_VLOG_WARN("handle error cr for channel broken: status=%u, user_ctx=0x%lx, op_code=%u, flag=0x%hhx, "
+                          "fd=%d, sender_type=%d, conn_id=%lu",
+                          cr->status, cr->user_ctx, cr->opcode, cr->flag.value, sock_fd,
+                          static_cast<int>(cr_context.type), (unsigned long)urma_sock->GetConnId());
+            break;
+        }
+
+        // case need broken channel without port cooling status 8/10/15
+        case URMA_CR_REM_ACCESS_ABORT_ERR:
+        case URMA_CR_RNR_RETRY_CNT_EXC_ERR:
+        case URMA_CR_LOC_DATA_POISON: {
+            if (!urma_sock->LinkSwitchEnable()) {
+                UBS_VLOG_ERR("handle error cr: status=%u, user_ctx=0x%lx, op_code=%u, flag=0x%hhx, fd: %d", cr->status,
+                             cr->user_ctx, cr->opcode, cr->flag.value, sock_fd);
+                break;
+            }
+            if (urma_sock->State() == SocketState::SOCK_STAT_BROKEN) {
+                UBS_VLOG_TRACE("handle error cr success: status=%u, user_ctx=0x%lx, op_code=%u, flag=0x%hhx, fd=%d, sender_type=%d", cr->status,
+                               cr->user_ctx, cr->opcode, cr->flag.value, sock_fd, static_cast<int>(cr_context.type));
+                break;
+            }
             if (urma_sock->create_type_ == SOCK_CREATE_TYPE_CONNECT) {
                 UrmaBackend::Instance().RecordBrokenConn(urma_sock->GetPeerAddrId(), urma_sock->GetConnId());
             }
