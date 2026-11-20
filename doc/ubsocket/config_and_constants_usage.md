@@ -29,6 +29,10 @@
 | `UBS_BUF_DIRECT_INIT_BLOCK_COUNT` | uint16_t | 4 | 1-2048 | 直初始化块数 | 是 | `UBS_BUF_DIRECT_INIT_BLOCK_COUNT` | — | — |
 | `UBS_WRITE_LARGE_THRESHOLD` | uint32_t | 64 | 0-1024 | 单次writev发送中大iovec分批发送，该值限制每批大iovec数量；0表示逐个flush | 是 | `UBS_WRITE_LARGE_THRESHOLD` | `ubsocket_write_large_threshold` | — |
 | `UBS_RX_MAX_IN_FLIGHT` | uint32_t | 256 | 1-65536 | 接收侧在途窗口：已到达但尚未被readv消费的报文数，超出窗口的报文直接丢弃；数据量与并发高时建议增大 | 是 | `UBS_RX_MAX_IN_FLIGHT` | `ubsocket_rx_max_in_flight` | — |
+| `UBS_JETTY_POOL_MODE` | std::string | "shared" | "shared" / "dedicated" | Jetty工作模式，分为共享Jetty或独占Jetty | 是 | `UBS_JETTY_POOL_MODE` | `ubsocket_jetty_pool_mode` | — |
+| `UBS_JETTY_POOL_SHARED_TX_COUNT` | uint32_t | 128 | 1-1024 | 仅共享Jetty时生效，Jetty池用于发送的Jetty数量 | 是 | `UBS_JETTY_POOL_SHARED_TX_COUNT` | `ubsocket_jetty_pool_shared_tx_count` | — |
+| `UBS_JETTY_POOL_SHARED_RX_COUNT` | uint32_t | 4 | 4-64 | 仅共享Jetty时生效，Jetty池用于接收的Jetty数量 | 是 | `UBS_JETTY_POOL_SHARED_RX_COUNT` | `ubsocket_jetty_pool_shared_rx_count` | — |
+| `UBS_CTRL_CHANNEL_MODE` | std::string | "isolated" | "isolated" / "shared" | 仅共享Jetty时生效，控制消息通道模式，与数据消息通道分离或共享 | 是 | `UBS_CTRL_CHANNEL_MODE` | `ubsocket_ctrl_channel_mode` | — |
 
 ### 1.2 GlobalSetting — 全局配置类
 
