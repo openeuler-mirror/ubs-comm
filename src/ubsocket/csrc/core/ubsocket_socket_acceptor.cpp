@@ -138,9 +138,12 @@ int Acceptor::AcceptOne(const SocketPtr &sock, struct sockaddr *address, socklen
         if (sock_obj != nullptr && sock_obj->Type() != SocketType::SOCK_TYPE_TCP) {
             UBS_VLOG_TRACE("accept on socket(%d) raw tcp connected fd=%d array set exist", sock->Fd(), fd);
             auto sockBase = RefStaticCastToRaw<SocketBase>(sock_obj);
-            sockBase->acceptor_->acceptor_ops_->conn_info.peer_ip = peerIp;
-            sockBase->acceptor_->acceptor_ops_->conn_info.peer_fd = fd;
-            sockBase->acceptor_->acceptor_ops_->conn_info.create_time = std::chrono::system_clock::now();
+            /* 建链收尾后 acceptor_ 已释放，陈旧 socket 对象可能残留于 ArraySet，需判空 */
+            if (sockBase != nullptr && sockBase->acceptor_ != nullptr) {
+                sockBase->acceptor_->acceptor_ops_->conn_info.peer_ip = peerIp;
+                sockBase->acceptor_->acceptor_ops_->conn_info.peer_fd = fd;
+                sockBase->acceptor_->acceptor_ops_->conn_info.create_time = std::chrono::system_clock::now();
+            }
         }
     }
     if (fd < 0) {
@@ -407,6 +410,8 @@ Result Acceptor::DoAccept(int new_fd, const std::string &peerIp)
 
     new_socket_obj->create_type_ = SOCK_CREATE_TYPE_ACCEPT;
     newSocket->acceptor_->acceptor_ops_->conn_info.create_time = std::chrono::system_clock::now();
+    /* 握手完成：仅建链期使用的延迟注册对象与 acceptor_/connector_ 立即释放 */
+    newSocket->ReleaseConnObjects();
 
     if (GlobalSetting::UBS_TRACE_ENABLED) {
         newSocket->GetStatsMgr()->UpdateTraceStats(Statistics::StatsMgr::CONN_COUNT, 1);
@@ -479,14 +484,7 @@ int Acceptor::Listen(int backlog)
     return 0;
 }
 
-Acceptor::~Acceptor()
-{
-    if (GlobalSetting::UBS_TRACE_ENABLED) {
-        Statistics::StatsMgr::SubMConnCount();
-    }
-    /* wakeup_event_ (a member destroyed after this struct) unregisters itself in CleanUp;
-     * leftover ready_queue fds and lock destruction are handled by AsyncAcceptInfo::~AsyncAcceptInfo */
-}
+Acceptor::~Acceptor() {}
 
 Acceptor::AsyncAcceptInfo::~AsyncAcceptInfo()
 {

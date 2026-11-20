@@ -155,6 +155,10 @@ void UrmaConnOps::OnConnEstablished()
     }
     if (sock_ != nullptr) {
         sock_->State(SOCK_STAT_ESTABLISHED);
+        auto *sockBase = RefStaticCastToRaw<SocketBase>(sock_);
+        if (sockBase != nullptr) {
+            sockBase->ReleaseConnObjects();
+        }
     }
     if (was_blocking_) {
         SocketConnHelper::SetBlocking(fd_);
@@ -230,6 +234,8 @@ void UrmaConnOps::OnConnDone()
     /* 连接已就绪可写：先置 writable_ready_，延迟注册时据此补投 EPOLLOUT（应用尚未 ADD 则维持该标志） */
     sockBase->SetWritableReady(true);
     sockBase->RegisterPendingEpollAdd();
+    /* 建链结束：仅建链期使用的延迟注册对象与 acceptor_/connector_ 立即释放 */
+    sockBase->ReleaseConnObjects();
 }
 
 void UrmaConnOps::OnConnFailed()

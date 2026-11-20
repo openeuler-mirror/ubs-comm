@@ -207,12 +207,6 @@ int Connector::Connect(SocketPtr &sock, const struct sockaddr *address, socklen_
     return ret;
 }
 
-Connector::~Connector()
-{
-    if (GlobalSetting::UBS_TRACE_ENABLED) {
-        Statistics::StatsMgr::SubMConnCount();
-        Statistics::StatsMgr::SubMActiveConnCount();
-    }
-}
+Connector::~Connector(){}
 } // namespace ubs
 } // namespace ock

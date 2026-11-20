@@ -68,8 +68,6 @@ public:
 
     ConnectorOpsPtr GetConnectorOps() const;
 
-    bool IsClient() const noexcept;
-
 private:
     int raw_fd_ = -1;   // 传入 sock 的原生 socket fd
     int event_fd_ = -1; // eventfd（通知上层可读）
@@ -79,10 +77,6 @@ private:
 ALWAYS_INLINE ConnectorOpsPtr Connector::GetConnectorOps() const
 {
     return connector_ops_;
-}
-ALWAYS_INLINE bool Connector::IsClient() const noexcept
-{
-    return connector_ops_->conn_info.type_fd == 1 ? true : false;
 }
 
 } // namespace ubs
