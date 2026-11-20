@@ -30,7 +30,6 @@
 #include "urma_resource_reaper.h"
 #include "urma_setting.h"
 #include "urma_socket.h"
-#include "urma_socket_seg_ex.h"
 
 namespace ock {
 namespace ubs {

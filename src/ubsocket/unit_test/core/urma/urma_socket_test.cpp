@@ -39,7 +39,6 @@
 #include "core/urma/urma_setting.h"
 #include "core/urma/urma_socket.h"
 #include "core/urma/urma_socket_buf.h"
-#include "core/urma/urma_socket_seg_ex.h"
 #include "core/urma/urma_socket_types.h"
 #include "core/urma/urma_wrapper.h"
 #include "iobuf/ubsocket_iobuf.h"

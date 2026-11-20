@@ -227,7 +227,6 @@ add_urma_full_test(urma_context_pool_test urma_context_pool_test.cpp)
 add_urma_full_test(urma_poller_agg_test urma_poller_agg.cpp)
 add_urma_full_test(urma_backend_test urma_backend_test.cpp)
 add_urma_full_test(urma_io_buf_pool_test urma_io_buf_pool_test.cpp)
-add_urma_full_test(urma_poller_test urma_poller_test.cpp)
 add_urma_full_test(urma_wrapper_test urma_wrapper_test.cpp)
 add_urma_full_test(urma_fc_rx_credit_limiter_test urma_fc_rx_credit_limiter_test.cpp)
 

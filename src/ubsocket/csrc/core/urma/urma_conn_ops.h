@@ -22,7 +22,6 @@
 #include "core/ubsocket_conn_ops_base.h"
 #include "core/ubsocket_socket_connector.h"
 #include "urma_socket.h"
-#include "urma_socket_seg_ex.h"
 #include "urma_socket_types.h"
 #include "urma_setting.h"
 

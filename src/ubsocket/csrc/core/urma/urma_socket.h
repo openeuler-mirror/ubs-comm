@@ -30,8 +30,6 @@ class UrmaSocket;
 
 class UrmaRxOps; /* defined in urma_data_rx_ops.h (included only by .cpp; avoids the include cycle) */
 
-struct UrmaSockSegExInfo; /* defined in urma_socket_seg_ex.h */
-
 /*
  * Installed onto an UrmaSocket by the event poll it is registered on. When the socket becomes
  * readable, NotifySocketReadable asks the notifier to surface the event without a kernel wakeup

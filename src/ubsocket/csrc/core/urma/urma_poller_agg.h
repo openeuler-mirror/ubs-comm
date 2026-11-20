@@ -50,7 +50,7 @@ struct UrmaAggPollerOptions {
 
     friend std::ostream &operator<<(std::ostream &os, const UrmaAggPollerOptions &o)
     {
-        os << "UrmaPollerOptions [run_in_thread: " << o.run_in_thread
+        os << "UrmaAggPollerOptions [run_in_thread: " << o.run_in_thread
            << ", jfc per poller: " << o.poller_count_per_context << ", jfc_depth: " << o.jfc_depth
            << ", cqe handler: " << (o.cqe_handler != nullptr) << "]";
         return os;
