@@ -163,9 +163,14 @@ UrmaRxOps::DataSlot *UrmaRxOps::AcquireSlot(uint64_t seq_no) noexcept
 
 void UrmaRxOps::FcReleaseSlotChargeAndCtx(DataSlot &slot) noexcept
 {
-    if (slot.held > 0) {
-        UrmaFcRxCreditLimiter::Instance().ReleaseCredit(slot.held);
-        slot.held = 0;
+    /* Fast path: no charge booked (small in-band message) skips both RMWs. Plain loads suffice
+     * because only retired slots get here and a racing batch-tail CQE claims with exchange(0). */
+    if (slot.held.load(std::memory_order_relaxed) != 0 || slot.held_bytes.load(std::memory_order_relaxed) != 0) {
+        const uint32_t held = slot.held.exchange(0, std::memory_order_acq_rel);
+        const uint32_t heldBytes = slot.held_bytes.exchange(0, std::memory_order_acq_rel);
+        if (held > 0 || heldBytes > 0) {
+            UrmaFcRxCreditLimiter::Instance().ReleaseCredit(held, heldBytes);
+        }
     }
     delete slot.wr_ctx;
     slot.wr_ctx = nullptr;
@@ -352,14 +357,17 @@ void UrmaRxOps::ReleaseAllSlots() noexcept
     }
 }
 
-void UrmaRxOps::FcParkReadSlot(DataSlot &slot, uint32_t creditBudget) noexcept
+void UrmaRxOps::FcParkReadSlot(DataSlot &slot, uint32_t creditBudget, uint64_t creditByteBudget) noexcept
 {
     slot.rx_state.store(URMA_RX_STS_PARKED, std::memory_order_release);
-    UrmaFcRxCreditLimiter::Instance().ParkSocket(fd_, sockGeneration_, creditBudget);
+    UrmaFcRxCreditLimiter::Instance().ParkSocket(fd_, sockGeneration_, creditBudget, creditByteBudget);
 }
 
-Result UrmaRxOps::FcTryPostReadChain(const SocketPtr &sock, DataSlot &slot) noexcept
+Result UrmaRxOps::FcTryPostReadChain(const SocketPtr &sock, DataSlot &slot, uint32_t *grantedOut) noexcept
 {
+    if (grantedOut != nullptr) {
+        *grantedOut = 0;
+    }
     auto *urma_sock = static_cast<UrmaSocket *>(sock.Get());
     BuildReadWrCtx *ctx = slot.wr_ctx;
     if (UNLIKELY(ctx == nullptr)) {
@@ -389,8 +397,20 @@ Result UrmaRxOps::FcTryPostReadChain(const SocketPtr &sock, DataSlot &slot) noex
     }
 
     const uint32_t remaining = total - slot.next_post;
-    uint32_t granted = UrmaFcRxCreditLimiter::Instance().AcquireCredit(remaining);
-    if (granted == 0) {
+    /* cum_bytes is only materialized when flow control is enabled. */
+    const uint64_t *cumBytes = ctx->cum_bytes.empty() ? nullptr : ctx->cum_bytes.data();
+    const uint64_t sliceBytes = (cumBytes != nullptr) ? (cumBytes[total] - cumBytes[slot.next_post]) : 0ULL;
+    /* Refuse to fragment the chain into one-CQE-per-WR batches: a sub-floor grant is given back
+     * and the chain waits, since in-flight batches free more budget. The floor is capped by what
+     * the byte window can admit, so a byte-bound large-SGE batch is never refused. */
+    const uint32_t floor = UrmaFcRxCreditLimiter::Instance().BatchFloor(remaining, sliceBytes);
+    const uint32_t wantMin = (remaining < floor) ? remaining : floor;
+    auto grant = UrmaFcRxCreditLimiter::Instance().AcquireCreditFor(fd_, sockGeneration_, slot.next_post, remaining,
+                                                                   remaining, cumBytes);
+    if (grant.wrs == 0 || grant.wrs < wantMin) {
+        if (grant.wrs != 0) {
+            UrmaFcRxCreditLimiter::Instance().ReleaseCredit(grant.wrs, grant.bytes);
+        }
         /*
          * Register the wait entry before retrying: a release may happen between AcquireCredit and
          * ParkSocket, so parking first guarantees no missed wake-up. If the retry still yields 0
@@ -399,15 +419,22 @@ Result UrmaRxOps::FcTryPostReadChain(const SocketPtr &sock, DataSlot &slot) noex
          * table is a connection-level hint and other slots may still be PARKED; it is
          * unregistered uniformly by FcDrainParkedReads once its scan finds no PARKED slot.
          */
-        FcParkReadSlot(slot, remaining);
-        granted = UrmaFcRxCreditLimiter::Instance().AcquireCredit(remaining);
-        if (granted == 0) {
+        FcParkReadSlot(slot, remaining, sliceBytes);
+        grant = UrmaFcRxCreditLimiter::Instance().AcquireCreditFor(fd_, sockGeneration_, slot.next_post, remaining,
+                                                                 remaining, cumBytes);
+        if (grant.wrs == 0 || grant.wrs < wantMin) {
+            if (grant.wrs != 0) {
+                UrmaFcRxCreditLimiter::Instance().ReleaseCredit(grant.wrs, grant.bytes);
+            }
             slot.posting.store(false, std::memory_order_release);
             return UBS_LATER_SEQ;
         }
     }
 
-    const uint32_t batch_end = static_cast<uint32_t>(slot.next_post) + granted;
+    if (grantedOut != nullptr) {
+        *grantedOut = grant.wrs;
+    }
+    const uint32_t batch_end = static_cast<uint32_t>(slot.next_post) + grant.wrs;
     auto &batch_tail = ctx->wrs[batch_end - 1];
     /* The batch tail WR completes itself: its CQE returns the batch credits and drives the following batches. */
     batch_tail.user_ctx = ctx->user_ctx;
@@ -423,7 +450,7 @@ Result UrmaRxOps::FcTryPostReadChain(const SocketPtr &sock, DataSlot &slot) noex
     batch_tail.next = cut;
     if (UNLIKELY(ret != URMA_SUCCESS)) {
         UBS_VLOG_ERR("socket(%d) seq(%lu) post read batch failed: %d", sock->Fd(), slot.seq_no, ret);
-        UrmaFcRxCreditLimiter::Instance().ReleaseCredit(granted);
+        UrmaFcRxCreditLimiter::Instance().ReleaseCredit(grant.wrs, grant.bytes);
         slot.rx_state.store(URMA_RX_STS_IDLE, std::memory_order_release);
         ReleaseBlockInSlot(slot);
         delete slot.wr_ctx;
@@ -433,10 +460,11 @@ Result UrmaRxOps::FcTryPostReadChain(const SocketPtr &sock, DataSlot &slot) noex
     }
 
     {
-        /* Publish held/next_post only after a successful post: the CQE returns the batch credits
-         * based on (READING, held>0). */
+        /* Publish held/held_bytes/next_post only after a successful post: the CQE returns the
+         * batch charge based on (READING, held>0). */
         SpinGuard guard(&slot_lock_);
-        slot.held = static_cast<uint16_t>(granted);
+        slot.held.store(static_cast<uint16_t>(grant.wrs), std::memory_order_relaxed);
+        slot.held_bytes.store(static_cast<uint32_t>(grant.bytes), std::memory_order_relaxed);
         slot.next_post = static_cast<uint16_t>(batch_end);
         slot.rx_state.store(URMA_RX_STS_READING, std::memory_order_release);
     }
@@ -599,13 +627,14 @@ Result UrmaRxOps::ProcessDataReadFinished(const SocketPtr &sock, uint64_t seq_no
     uint64_t write_imm = 0;
     uint64_t prev_start_read_time = 0;
     uint32_t held = 0;
+    uint32_t heldBytes = 0;
     bool suffix_pending = false;
     DataSlot *slot = nullptr;
     {
         SpinGuard guard(&slot_lock_);
         slot = FindSlotLocked(seq_no);
         if (UNLIKELY(slot == nullptr || slot->rx_state.load(std::memory_order_acquire) != URMA_RX_STS_READING ||
-                     slot->held == 0)) {
+                     slot->held.load(std::memory_order_acquire) == 0)) {
             UBS_VLOG_ERR("urma socket fd(%d) data state seq(%lu) should be(%hhu) with pending batch but mismatched",
                          sock->Fd(), seq_no, URMA_RX_STS_READING);
             return UBS_ERROR;
@@ -619,8 +648,8 @@ Result UrmaRxOps::ProcessDataReadFinished(const SocketPtr &sock, uint64_t seq_no
          */
         prev_start_read_time = slot->start_read_time;
         write_imm = slot->write_imm;
-        held = slot->held;
-        slot->held = 0;
+        held = slot->held.exchange(0, std::memory_order_acq_rel);
+        heldBytes = slot->held_bytes.exchange(0, std::memory_order_acq_rel);
         suffix_pending = slot->wr_ctx != nullptr;
         if (!suffix_pending) {
             if (ubsocket_prof_enabled != 0) {
@@ -630,21 +659,29 @@ Result UrmaRxOps::ProcessDataReadFinished(const SocketPtr &sock, uint64_t seq_no
         }
     }
 
-    /* Return this batch's credits (outside the lock): may wake other connections' parked chains. */
-    UrmaFcRxCreditLimiter::Instance().ReleaseCredit(held);
-
     if (suffix_pending) {
-        /* An intermediate batch completed: post the next batch on the same execution
-         * thread and keep the slot READING (data incomplete, no POST_WRITE yet). A READING
-         * slot is never retired by a reader, and the caller's SocketPtr prevents teardown,
-         * so borrowing it here is safe. */
-        auto res = FcTryPostReadChain(sock, *slot);
+        /* Intermediate batch: release without waking (the continuation re-consumes the charge
+         * immediately); wake only if capacity is left over. */
+        UrmaFcRxCreditLimiter::Instance().ReleaseCreditNoNotify(held, heldBytes);
+        uint32_t grantedCredit = 0;
+        auto res = FcTryPostReadChain(sock, *slot, &grantedCredit);
         if (UNLIKELY(res == UBS_ERROR)) {
             UBS_VLOG_ERR("socket(%d) continue read chain for seq(%lu) failed", sock->Fd(), seq_no);
             RemoveSlot(slot);
         }
+        if (grantedCredit < held) {
+            /* Capacity is left over after the continuation: wake foreign owners and drain this
+             * thread's own parked chains inline (the batch-tail drain runs only after the whole
+             * HandleCqe burst). */
+            UrmaFcRxCreditLimiter::Instance().NotifyIfAvailable();
+            UrmaFcRxCreditLimiter::Instance().DrainOwnThread();
+        }
         return UBS_LATER_SEQ;
     }
+
+    /* Final batch: return this batch's charge (outside the lock) and let parked chains on other
+     * connections use it. */
+    UrmaFcRxCreditLimiter::Instance().ReleaseCredit(held, heldBytes);
 
     if (ubsocket_prof_enabled != 0) {
         auto used = ubsocket_get_timeNs() - prev_start_read_time;
@@ -902,7 +939,8 @@ Result UrmaRxOps::ResponseCtrlMessage(const SocketPtr &sock, IOOpcode opcode, ui
     send_wr.imm_data = imm_data.data;
     auto urma_ret = urma_sock->jetty_->PostSendImm(send_wr, 0);
     if (urma_ret != URMA_SUCCESS) {
-        UBS_SLOG_ERR("[URMA_API] Urma post send_imm error, fd " << sock->raw_socket_ << ", seq " << ack_seq << " return " << urma_ret);
+        UBS_SLOG_ERR("[URMA_API] Urma post send_imm error, fd " << sock->raw_socket_ << ", seq " << ack_seq
+                                                                << " return " << urma_ret);
         return UBS_ERROR;
     }
 
@@ -1010,6 +1048,7 @@ void UrmaRxOps::BuildReadWrs(const SocketPtr &sock, uint32_t data_count, uint64_
     uint32_t local_offset = 0;
 
     uint32_t common_complete_enable = 0;
+    const bool fcOn = UrmaFcRxCreditLimiter::Instance().Enabled();
     while (remote_idx < data_count && local_block != nullptr) {
         uint64_t entry_offset = msg_offset + sizeof(UrmaMessageHead) + remote_idx * sizeof(PageBufferInMessage);
         const auto *buf = reinterpret_cast<const PageBufferInMessage *>(ctx.urma_sock->recv_buf_addr_ + entry_offset);
@@ -1037,6 +1076,9 @@ void UrmaRxOps::BuildReadWrs(const SocketPtr &sock, uint32_t data_count, uint64_
         wr.user_ctx = 0;
         wr.flag.bs.complete_enable = common_complete_enable;
         ctx.wrs.push_back(wr);
+        if (fcOn) {
+            ctx.cum_bytes.push_back(ctx.cum_bytes.back() + seg_size);
+        }
 
         remote_offset += seg_size;
         if (remote_offset >= buf->size) {
@@ -1185,6 +1227,7 @@ void UrmaRxOps::BuildComposeReadWrs(const SocketPtr &sock, const std::vector<Com
     Block *local_block = head_block;
     size_t block_start = 0; /* logical offset of local_block's first byte */
     auto urma_sock = static_cast<UrmaSocket *>(sock.Get());
+    const bool fcOn = UrmaFcRxCreditLimiter::Instance().Enabled();
     for (const auto &slice : ptr_slices) {
         size_t dest = slice.logical_offset;
         while (local_block != nullptr && block_start + local_block->cap <= dest) {
@@ -1213,6 +1256,9 @@ void UrmaRxOps::BuildComposeReadWrs(const SocketPtr &sock, const std::vector<Com
             wr.user_ctx = 0;
             wr.flag.bs.complete_enable = 0;
             ctx.wrs.push_back(wr);
+            if (fcOn) {
+                ctx.cum_bytes.push_back(ctx.cum_bytes.back() + n);
+            }
             done += n;
             if (in_block + n >= local_block->cap) {
                 block_start += local_block->cap;

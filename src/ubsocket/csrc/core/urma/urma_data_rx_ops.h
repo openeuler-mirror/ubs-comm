@@ -17,6 +17,7 @@
 #include <vector>
 
 #include "core/ubsocket_data_rx.h"
+#include "fc/urma_fc_rx_credit_limiter.h"
 #include "iobuf/ubsocket_iobuf.h"
 #include "urma_event_dispatch.h"
 #include "urma_socket.h"
@@ -156,15 +157,19 @@ private:
      */
     struct DataSlot {
         DataSlot *next{nullptr};                                /* next slot in ascending seq_no order */
-        std::atomic<LargeIoRxState> rx_state{URMA_RX_STS_IDLE}; /* current state in the state machine */
         uint64_t seq_no{INVALID_SEQ};                           /* message sequence number */
         uint64_t write_imm{0};                                  /* WRITE_IMM immediate data (opcode + buffer offset) */
         Block *data_block{nullptr};                             /* chain of received data blocks (PRE_WRITE path) */
         uint64_t start_read_time{0};                            /* timestamp when RDMA READ was issued (for timeout) */
         BuildReadWrCtx *wr_ctx{nullptr};                        /* READ chain not fully posted yet */
-        uint16_t held{0};      /* credits booked for the batch currently on the SQ (returned by that batch's CQE) */
-        uint16_t next_post{0}; /* index of the first WR not yet posted */
+        std::atomic<LargeIoRxState> rx_state{URMA_RX_STS_IDLE}; /* current state in the state machine */
         std::atomic<bool> posting{false}; /* batch-resume mutual exclusion: one poster per slot at a time */
+        /* Credits booked for the batch currently on the SQ (returned by that batch's CQE).
+         * Atomic and claimed with exchange(0): the batch-tail CQE and the teardown/split path
+         * may race, and only one of them may return a given batch's charge. */
+        std::atomic<uint16_t> held{0};
+        uint16_t next_post{0}; /* index of the first WR not yet posted */
+        std::atomic<uint32_t> held_bytes{0}; /* exact SGE bytes charged for the held batch */
     };
     static_assert(sizeof(DataSlot) <= 64, "DataSlot must fit the 64B UrmaDataSlotPool stride");
 
@@ -188,6 +193,9 @@ private:
         std::vector<urma_jfs_wr_t> wrs;
         std::vector<urma_sge_t> src_sges;
         std::vector<urma_sge_t> dst_sges;
+        /* Prefix sums of the per-WR SGE bytes (cum_bytes[k] = bytes of the first k WRs) so the
+         * credit limiter charges a batch exactly. Only built when flow control is enabled. */
+        std::vector<uint64_t> cum_bytes;
 
         BuildReadWrCtx(UrmaIoBufferPool *alloca, UrmaSocket *sock, uint64_t ctx) noexcept
             : allocator(alloca),
@@ -197,6 +205,10 @@ private:
             wrs.reserve(256U);
             src_sges.reserve(256U);
             dst_sges.reserve(256U);
+            if (UrmaFcRxCreditLimiter::Instance().Enabled()) {
+                cum_bytes.reserve(257U);
+                cum_bytes.push_back(0);
+            }
         }
     };
 
@@ -317,19 +329,15 @@ private:
      */
     Result ProcessDataReadFinished(const SocketPtr &sock, uint64_t seq_no) noexcept;
 
-    /*
-     * Post the current READ WR batch (the prefix starting at slot.next_post), truncated to
-     * the process-level granted credits. Each batch tail WR carries complete_enable +
-     * user_ctx; that batch's CQE returns the batch credits and drives the next batch.
-     * Returns: UBS_OK the final batch is committed; UBS_LATER_SEQ a suffix remains (batch
-     *          committed or parked on exhausted credits);
-     *          UBS_ERROR post failed (wr_ctx/blocks already cleaned up).
-     */
-    Result FcTryPostReadChain(const SocketPtr &sock, DataSlot &slot) noexcept;
+    /* Post the next READ WR batch (prefix from slot.next_post), truncated to the granted credits;
+     * a sub-floor sliver is refused and the chain re-parks. Returns UBS_OK / UBS_LATER_SEQ /
+     * UBS_ERROR; grantedOut reports the granted WR count (0 when parked). */
+    Result FcTryPostReadChain(const SocketPtr &sock, DataSlot &slot, uint32_t *grantedOut = nullptr) noexcept;
 
-    /* Marks the slot PARKED and registers its remaining credit demand (creditBudget) in the
-     * process-level wait table. */
-    void FcParkReadSlot(DataSlot &slot, uint32_t creditBudget) noexcept;
+    /* Marks the slot PARKED and registers its remaining credit demand (creditBudget WRs and
+     * creditByteBudget SGE bytes) in the process-level wait table, so a wake reservation never
+     * over-commits either dimension of the pool. */
+    void FcParkReadSlot(DataSlot &slot, uint32_t creditBudget, uint64_t creditByteBudget = 0) noexcept;
 
     /* Returns the uncompleted batch's credits and frees the unposted WR chain (the single
      * entry point shared by slot recycle and teardown paths). */

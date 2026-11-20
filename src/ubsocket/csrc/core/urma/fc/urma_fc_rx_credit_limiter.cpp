@@ -20,6 +20,18 @@ namespace ock {
 namespace ubs {
 namespace urma {
 
+namespace {
+/* used_ packing:
+ *   bit 63        bit 48 bit 47                 bit 0
+ *  +---------------+---------------------------------+
+ *  |  WR 条数(16)  |        SGE 字节数(48)           |
+ *  +---------------+---------------------------------+
+ * High 16 bits carry the in-flight WR count, low 48 bits carry the in-flight SGE bytes (256TiB
+ * addressable); one CAS updates both, so the two dimensions never disagree. */
+constexpr uint32_t FC_WR_SHIFT = 48;
+constexpr uint64_t FC_BYTES_MASK = (1ULL << FC_WR_SHIFT) - 1ULL;
+} // namespace
+
 UrmaFcRxCreditLimiter &UrmaFcRxCreditLimiter::Instance() noexcept
 {
     /*
@@ -35,55 +47,314 @@ UrmaFcRxCreditLimiter &UrmaFcRxCreditLimiter::Instance() noexcept
 
 uint32_t UrmaFcRxCreditLimiter::AcquireCredit(uint32_t demandCreditCount) noexcept
 {
+    return AcquireCredit(0, demandCreditCount, demandCreditCount, nullptr).wrs;
+}
+
+UrmaFcRxCreditLimiter::Grant UrmaFcRxCreditLimiter::AcquireCredit(uint32_t startWrs, uint32_t wantWrs,
+                                                                  uint32_t chainWrs,
+                                                                  const uint64_t *cumBytes) noexcept
+{
+    const uint32_t want = std::min(wantWrs, chainWrs);
+    if (want == 0) {
+        return Grant{0, 0};
+    }
     if (!enabled_) {
-        return demandCreditCount;
+        /* Grant everything; still report the exact bytes so the caller's release accounting
+         * (and the CQE-returned charge) stays symmetric. */
+        Grant all{want, 0};
+        if (cumBytes != nullptr) {
+            all.bytes = cumBytes[startWrs + want] - cumBytes[startWrs];
+        }
+        return all;
     }
-    uint32_t used = used_.load(std::memory_order_relaxed);
+
+    uint64_t used = used_.load(std::memory_order_relaxed);
     for (;;) {
-        if (used >= limit_) {
-            return 0;
+        const uint32_t usedWrs = static_cast<uint32_t>(used >> FC_WR_SHIFT);
+        const uint64_t usedBytes = used & FC_BYTES_MASK;
+
+        /* WR dimension: never grant more than the free WR slots (or than the chain wants). */
+        uint32_t take = (usedWrs < limit_) ? std::min(want, limit_ - usedWrs) : 0U;
+
+        /* Byte dimension: shrink the batch to the largest prefix that fits the free bytes.
+         * Exact, not a mean estimate, so the window boundary is hit precisely. */
+        if (take > 0 && cumBytes != nullptr && limit_bytes_ != 0) {
+            const uint64_t availBytes = (usedBytes < limit_bytes_) ? (limit_bytes_ - usedBytes) : 0ULL;
+            const uint64_t *begin = cumBytes + startWrs;
+            const uint64_t base = begin[0];
+            /* upper_bound over [0, take] finds the first WR whose prefix exceeds the budget;
+             * the entry before it is the largest admissible count. */
+            const uint64_t *it = std::upper_bound(begin, begin + take + 1, base + availBytes);
+            const uint32_t fits = static_cast<uint32_t>(it - begin) - 1U;
+            if (fits < take) {
+                take = fits;
+            }
         }
-        const uint32_t availableCredit = limit_ - used;
-        const uint32_t take = (demandCreditCount < availableCredit) ? demandCreditCount : availableCredit;
-        if (used_.compare_exchange_weak(used, used + take, std::memory_order_acq_rel, std::memory_order_relaxed)) {
-            return take;
+
+        /* Anti-starvation: an empty pool always admits one WR, so a chain whose single WR alone
+         * overflows the window can still start/resume (overshoot bounded by one WR). */
+        if (take == 0 && usedWrs == 0 && usedBytes == 0) {
+            take = 1;
+        }
+        if (take == 0) {
+            return Grant{0, 0};
+        }
+
+        const uint64_t takeBytes = (cumBytes != nullptr) ? (cumBytes[startWrs + take] - cumBytes[startWrs]) : 0ULL;
+        const uint64_t next = (static_cast<uint64_t>(usedWrs + take) << FC_WR_SHIFT) |
+                              ((usedBytes + takeBytes) & FC_BYTES_MASK);
+        /* relaxed is enough: used_ only carries ticket counts and publishes no data. The block
+         * payload's visibility is guaranteed by slot_lock_ (post/complete paths), and a woken
+         * waiter always re-Acquires after parking, so a stale read just re-parks. */
+        if (used_.compare_exchange_weak(used, next, std::memory_order_relaxed, std::memory_order_relaxed)) {
+            return Grant{take, takeBytes};
         }
     }
+}
+
+UrmaFcRxCreditLimiter::Grant UrmaFcRxCreditLimiter::AcquireGlobal(uint32_t wantWrs, uint64_t wantBytes) noexcept
+{
+    if (wantWrs == 0) {
+        return Grant{0, 0};
+    }
+    /* The waiter's WR size is unknown here: charge the equal-size byte estimate now and settle
+     * the exact bytes when the woken owner consumes them (one CAS charges both dimensions). */
+    const uint64_t avgBytes = (wantBytes != 0) ? (wantBytes / wantWrs) : 0ULL;
+    uint64_t used = used_.load(std::memory_order_relaxed);
+    for (;;) {
+        const uint32_t usedWrs = static_cast<uint32_t>(used >> FC_WR_SHIFT);
+        const uint64_t usedBytes = used & FC_BYTES_MASK;
+        uint32_t take = (usedWrs < limit_) ? std::min(wantWrs, limit_ - usedWrs) : 0U;
+        if (take != 0 && avgBytes != 0 && limit_bytes_ != 0) {
+            const uint64_t availBytes = (usedBytes < limit_bytes_) ? (limit_bytes_ - usedBytes) : 0ULL;
+            const uint64_t byBytes = availBytes / avgBytes;
+            if (byBytes < take) {
+                take = static_cast<uint32_t>(byBytes);
+            }
+        }
+        if (take == 0) {
+            return Grant{0, 0};
+        }
+        const uint64_t takeBytes = static_cast<uint64_t>(take) * avgBytes;
+        const uint64_t next = (static_cast<uint64_t>(usedWrs + take) << FC_WR_SHIFT) |
+                              ((usedBytes + takeBytes) & FC_BYTES_MASK);
+        if (used_.compare_exchange_weak(used, next, std::memory_order_relaxed, std::memory_order_relaxed)) {
+            return Grant{take, takeBytes};
+        }
+    }
+}
+
+void UrmaFcRxCreditLimiter::ChargeBytesOnly(uint64_t bytes) noexcept
+{
+    if (bytes == 0) {
+        return;
+    }
+    uint64_t used = used_.load(std::memory_order_relaxed);
+    for (;;) {
+        const uint64_t usedBytes = used & FC_BYTES_MASK;
+        const uint64_t next = (used & ~FC_BYTES_MASK) | ((usedBytes + bytes) & FC_BYTES_MASK);
+        if (used_.compare_exchange_weak(used, next, std::memory_order_relaxed, std::memory_order_relaxed)) {
+            return;
+        }
+    }
+}
+
+void UrmaFcRxCreditLimiter::ReturnBytesOnly(uint64_t bytes) noexcept
+{
+    if (bytes == 0) {
+        return;
+    }
+    uint64_t used = used_.load(std::memory_order_relaxed);
+    for (;;) {
+        const uint64_t usedBytes = used & FC_BYTES_MASK;
+        const uint64_t nextBytes = (usedBytes >= bytes) ? (usedBytes - bytes) : 0ULL;
+        const uint64_t next = (used & ~FC_BYTES_MASK) | nextBytes;
+        if (used_.compare_exchange_weak(used, next, std::memory_order_relaxed, std::memory_order_relaxed)) {
+            return;
+        }
+    }
+}
+
+uint32_t UrmaFcRxCreditLimiter::AcquireCreditFor(int fd, uint64_t sockGeneration,
+                                                uint32_t demandCreditCount) noexcept
+{
+    return AcquireCreditFor(fd, sockGeneration, 0, demandCreditCount, demandCreditCount, nullptr).wrs;
+}
+
+UrmaFcRxCreditLimiter::Grant UrmaFcRxCreditLimiter::AcquireCreditFor(int fd, uint64_t sockGeneration, uint32_t startWrs,
+                                                                    uint32_t wantWrs, uint32_t chainWrs,
+                                                                    const uint64_t *cumBytes) noexcept
+{
+    const uint32_t want = std::min(wantWrs, chainWrs);
+    if (want == 0) {
+        return Grant{0, 0};
+    }
+    /* Claim this connection's reservation first: it is already charged in used_, so no pool CAS
+     * is needed and nobody can steal it. The reservedTotal fast path skips the mutex normally. */
+    uint32_t fromReserved = 0;
+    uint64_t reservedBytes = 0;
+    if (enabled_ && fd >= 0 && (reservedTotalWrs_.load(std::memory_order_acquire) != 0 ||
+                                reservedTotalBytes_.load(std::memory_order_acquire) != 0)) {
+        std::lock_guard<std::mutex> lock(mutex_);
+        auto it = waiters_.find(fd);
+        if (it != waiters_.end() && it->second.sockGeneration == sockGeneration && it->second.reservedWrs != 0) {
+            Waiter &waiter = it->second;
+            fromReserved = std::min(waiter.reservedWrs, want);
+            reservedBytes = static_cast<uint64_t>(fromReserved) * waiter.avgWrBytes;
+            if (reservedBytes > waiter.reservedBytes) {
+                reservedBytes = waiter.reservedBytes;
+            }
+            waiter.reservedWrs -= fromReserved;
+            waiter.reservedBytes -= reservedBytes;
+            reservedTotalWrs_.fetch_sub(fromReserved, std::memory_order_acq_rel);
+            reservedTotalBytes_.fetch_sub(reservedBytes, std::memory_order_acq_rel);
+        }
+    }
+    if (fromReserved == 0) {
+        return AcquireCredit(startWrs, want, want, cumBytes);
+    }
+
+    /* The reservation pre-charged an equal-size byte estimate; settle it against the exact SGE
+     * bytes of the claimed prefix (bounded by one WR of estimation error). */
+    const uint64_t exactBytes =
+        (cumBytes != nullptr) ? (cumBytes[startWrs + fromReserved] - cumBytes[startWrs]) : 0ULL;
+    if (exactBytes > reservedBytes) {
+        ChargeBytesOnly(exactBytes - reservedBytes);
+    } else if (exactBytes < reservedBytes) {
+        ReturnBytesOnly(reservedBytes - exactBytes);
+    }
+    Grant head{fromReserved, exactBytes};
+    if (fromReserved == want) {
+        return head;
+    }
+    const uint32_t rest = want - fromReserved;
+    Grant tail = AcquireCredit(startWrs + fromReserved, rest, rest, cumBytes);
+    return Grant{head.wrs + tail.wrs, head.bytes + tail.bytes};
 }
 
 void UrmaFcRxCreditLimiter::ReleaseCredit(uint32_t creditCount) noexcept
 {
-    if (creditCount == 0 || !enabled_) {
+    ReleaseCredit(creditCount, 0);
+}
+
+void UrmaFcRxCreditLimiter::ReleaseCredit(uint32_t creditCount, uint64_t byteCount) noexcept
+{
+    ReleaseCreditNoNotify(creditCount, byteCount);
+    NotifyIfAvailable();
+}
+
+void UrmaFcRxCreditLimiter::ReleaseCreditNoNotify(uint32_t creditCount, uint64_t byteCount) noexcept
+{
+    if ((creditCount == 0 && byteCount == 0) || !enabled_) {
         return;
     }
-    uint32_t used = used_.load(std::memory_order_relaxed);
+    uint64_t used = used_.load(std::memory_order_relaxed);
     for (;;) {
+        const uint32_t usedWrs = static_cast<uint32_t>(used >> FC_WR_SHIFT);
+        const uint64_t usedBytes = used & FC_BYTES_MASK;
         /* An underflow is an accounting bug: log an error and clamp to 0, do not crash. */
-        if (UNLIKELY(used < creditCount)) {
-            UBS_VLOG_ERR("rx credit accounting underflow: used(%u) < release(%u), clamp to 0", used, creditCount);
+        if (UNLIKELY(usedWrs < creditCount || usedBytes < byteCount)) {
+            UBS_VLOG_ERR("rx credit accounting underflow: used(%u wrs, %llu bytes) < release(%u wrs, %llu bytes), clamp",
+                         usedWrs, static_cast<unsigned long long>(usedBytes), creditCount,
+                         static_cast<unsigned long long>(byteCount));
         }
-        const uint32_t next = (used >= creditCount) ? (used - creditCount) : 0;
-        if (used_.compare_exchange_weak(used, next, std::memory_order_acq_rel, std::memory_order_relaxed)) {
+        const uint32_t nextWrs = (usedWrs >= creditCount) ? (usedWrs - creditCount) : 0U;
+        const uint64_t nextBytes = (usedBytes >= byteCount) ? (usedBytes - byteCount) : 0ULL;
+        const uint64_t next = (static_cast<uint64_t>(nextWrs) << FC_WR_SHIFT) | (nextBytes & FC_BYTES_MASK);
+        if (used_.compare_exchange_weak(used, next, std::memory_order_relaxed, std::memory_order_relaxed)) {
             break;
-        }
-    }
-    if (waiting_.load(std::memory_order_acquire) != 0) {
-        const uint32_t usedAfter = used_.load(std::memory_order_acquire);
-        const uint32_t availableCredit = (usedAfter < limit_) ? (limit_ - usedAfter) : 0;
-        if (availableCredit != 0) {
-            NotifyOtherThread(availableCredit);
         }
     }
 }
 
-void UrmaFcRxCreditLimiter::ParkSocket(int fd, uint64_t sockGeneration, uint32_t creditBudget) noexcept
+void UrmaFcRxCreditLimiter::NotifyIfAvailable() noexcept
+{
+    if (!enabled_ || waiting_.load(std::memory_order_acquire) == 0) {
+        return;
+    }
+    /* relaxed mirrors the CAS in ReleaseCreditNoNotify: used_ is ticket accounting only, and
+     * losing a wake-up is impossible because ParkSocket registers before the post-park
+     * Acquire retry. */
+    const uint32_t usedWrsAfter = static_cast<uint32_t>(used_.load(std::memory_order_relaxed) >> FC_WR_SHIFT);
+    const uint32_t availableCredit = (usedWrsAfter < limit_) ? (limit_ - usedWrsAfter) : 0U;
+    if (availableCredit != 0) {
+        NotifyOtherThread(availableCredit);
+    }
+}
+
+void UrmaFcRxCreditLimiter::ReleaseReservationLocked(Waiter &waiter) noexcept
+{
+    if (waiter.reservedWrs != 0 || waiter.reservedBytes != 0) {
+        const uint32_t wrs = waiter.reservedWrs;
+        const uint64_t bytes = waiter.reservedBytes;
+        waiter.reservedWrs = 0;
+        waiter.reservedBytes = 0;
+        /* The reservation was pre-charged into used_; hand it back. */
+        ReleaseCreditNoNotify(wrs, bytes);
+        reservedTotalWrs_.fetch_sub(wrs, std::memory_order_acq_rel);
+        reservedTotalBytes_.fetch_sub(bytes, std::memory_order_acq_rel);
+    }
+}
+
+uint32_t UrmaFcRxCreditLimiter::BucketOf(const std::thread::id &owner) noexcept
+{
+    return static_cast<uint32_t>(std::hash<std::thread::id>{}(owner)) & (kOwnerBuckets - 1U);
+}
+
+void UrmaFcRxCreditLimiter::LinkWaiterLocked(Waiter &waiter) noexcept
+{
+    const auto owner = std::this_thread::get_id();
+    if (waiter.linked && waiter.owner == owner) {
+        return;
+    }
+    UnlinkWaiterLocked(waiter);
+    OwnerBucket &bucket = ownerBuckets_[BucketOf(owner)];
+    waiter.owner = owner;
+    waiter.ownPrev = nullptr;
+    waiter.ownNext = bucket.head;
+    if (bucket.head != nullptr) {
+        bucket.head->ownPrev = &waiter;
+    }
+    bucket.head = &waiter;
+    waiter.linked = true;
+    bucket.count.fetch_add(1U, std::memory_order_relaxed); /* hint only: mutex_ orders the list */
+}
+
+void UrmaFcRxCreditLimiter::UnlinkWaiterLocked(Waiter &waiter) noexcept
+{
+    if (!waiter.linked) {
+        return;
+    }
+    OwnerBucket &bucket = ownerBuckets_[BucketOf(waiter.owner)];
+    if (waiter.ownPrev != nullptr) {
+        waiter.ownPrev->ownNext = waiter.ownNext;
+    } else {
+        bucket.head = waiter.ownNext;
+    }
+    if (waiter.ownNext != nullptr) {
+        waiter.ownNext->ownPrev = waiter.ownPrev;
+    }
+    waiter.ownPrev = nullptr;
+    waiter.ownNext = nullptr;
+    waiter.linked = false;
+    bucket.count.fetch_sub(1U, std::memory_order_relaxed);
+}
+
+void UrmaFcRxCreditLimiter::ParkSocket(int fd, uint64_t sockGeneration, uint32_t creditBudget,
+                                       uint64_t creditByteBudget) noexcept
 {
     std::lock_guard<std::mutex> lock(mutex_);
     auto &waiter = waiters_[fd];
+    /* Re-parking this connection: any reservation it did not consume goes back before the new
+     * park, otherwise it would stay charged while also waiting for a new wake. */
+    ReleaseReservationLocked(waiter);
+    waiter.fd = fd;
     waiter.sockGeneration = sockGeneration;
-    waiter.owner = std::this_thread::get_id();
     waiter.creditBudget = creditBudget;
+    /* Equal-size WR estimate of this chain, used to bound the wake reservation in bytes. */
+    waiter.avgWrBytes = (creditBudget != 0) ? (creditByteBudget / creditBudget) : 0ULL;
     waiter.wake_pending = false;
+    LinkWaiterLocked(waiter);
     waiting_.store(static_cast<uint32_t>(waiters_.size()), std::memory_order_release);
 }
 
@@ -92,6 +363,8 @@ void UrmaFcRxCreditLimiter::UnparkSocket(int fd, uint64_t sockGeneration) noexce
     std::lock_guard<std::mutex> lock(mutex_);
     auto it = waiters_.find(fd);
     if (it != waiters_.end() && it->second.sockGeneration == sockGeneration) {
+        ReleaseReservationLocked(it->second);
+        UnlinkWaiterLocked(it->second);
         waiters_.erase(it);
         waiting_.store(static_cast<uint32_t>(waiters_.size()), std::memory_order_release);
     }
@@ -106,13 +379,31 @@ void UrmaFcRxCreditLimiter::ClearWakePending(int fd, uint64_t sockGeneration) no
     }
 }
 
-void UrmaFcRxCreditLimiter::Init(bool enabled, uint32_t limit, DrainFn drain, NotifyFn notify, WakeOwnersFn wakeOwners)
+void UrmaFcRxCreditLimiter::Init(bool enabled, uint32_t limit, DrainFn drain, NotifyFn notify,
+                                 WakeOwnersFn wakeOwners)
 {
-    limit_ = limit;
+    Init(enabled, limit, 0, std::move(drain), std::move(notify), std::move(wakeOwners));
+}
+
+void UrmaFcRxCreditLimiter::Init(bool enabled, uint32_t limitWrs, uint64_t limitBytes, DrainFn drain, NotifyFn notify,
+                                 WakeOwnersFn wakeOwners)
+{
+    std::lock_guard<std::mutex> lock(mutex_);
+    limit_ = limitWrs;
+    limit_bytes_ = limitBytes;
     used_.store(0, std::memory_order_relaxed);
-    drain_ = drain;
-    notify_ = notify;
-    wake_owners_ = wakeOwners;
+    reservedTotalWrs_.store(0, std::memory_order_relaxed);
+    reservedTotalBytes_.store(0, std::memory_order_relaxed);
+    /* Rebuild the wait table (startup-only, before worker threads exist). */
+    waiters_.clear();
+    for (auto &bucket : ownerBuckets_) {
+        bucket.head = nullptr;
+        bucket.count.store(0, std::memory_order_relaxed);
+    }
+    waiting_.store(0, std::memory_order_release);
+    drain_ = std::move(drain);
+    notify_ = std::move(notify);
+    wake_owners_ = std::move(wakeOwners);
     enabled_ = enabled;
     /* Installing the hooks opens the gate only when enabled; when disabled the gate stays
      * closed and every reader exits early. */
@@ -128,7 +419,7 @@ void UrmaFcRxCreditLimiter::Deactivate() noexcept
 
 void UrmaFcRxCreditLimiter::DrainOwnThread() noexcept
 {
-    if (!active_.load(std::memory_order_acquire) || waiting_.load(std::memory_order_acquire) == 0) {
+    if (!active_.load(std::memory_order_acquire)) {
         return;
     }
     if (UNLIKELY(!drain_)) {
@@ -136,19 +427,35 @@ void UrmaFcRxCreditLimiter::DrainOwnThread() noexcept
     }
 
     std::vector<std::pair<int, uint64_t>> mine;
+    const auto self = std::this_thread::get_id();
+    const uint32_t bucket = BucketOf(self);
+    /* Lock-free fast path: a thread that owns no parked connection (the common case at scale)
+     * exits without touching mutex_; only this thread adds to its bucket, so a nonzero count
+     * guarantees there is something to collect. */
+    if (ownerBuckets_[bucket].count.load(std::memory_order_acquire) == 0) {
+        return;
+    }
     {
         std::lock_guard<std::mutex> lock(mutex_);
-        const auto self = std::this_thread::get_id();
-        for (auto &entry : waiters_) {
-            if (entry.second.owner == self) {
-                entry.second.wake_pending = false;
-                mine.emplace_back(entry.first, entry.second.sockGeneration);
+        for (Waiter *waiter = ownerBuckets_[bucket].head; waiter != nullptr; waiter = waiter->ownNext) {
+            if (waiter->owner != self) {
+                continue; /* hash collision with another owner thread */
             }
+            waiter->wake_pending = false;
+            mine.emplace_back(waiter->fd, waiter->sockGeneration);
         }
     }
     for (const auto &waiter : mine) {
         if (!drain_(waiter.first, waiter.second)) {
             UnparkSocket(waiter.first, waiter.second);
+            continue;
+        }
+        /* The drain had its chance to consume the wake reservation; the rest goes back to the
+         * global pool. Only the owner may settle it - a re-park elsewhere owns the new one. */
+        std::lock_guard<std::mutex> lock(mutex_);
+        auto it = waiters_.find(waiter.first);
+        if (it != waiters_.end() && it->second.sockGeneration == waiter.second && it->second.owner == self) {
+            ReleaseReservationLocked(it->second);
         }
     }
 }
@@ -162,13 +469,10 @@ void UrmaFcRxCreditLimiter::NotifyOtherThread(uint32_t availableCredit) noexcept
         return;
     }
 
-    /* A wake-up is a hint, not a credit reservation: another thread may take the credits before
-     * the woken owner runs, and that owner then needs one extra scheduling round to re-park.
-     * Wake about 1.5x the affordable demand (plus one spare candidate) so a stolen credit does
-     * not stall the chain until the next release. Deduct min(creditBudget, wakeBudget) so a
-     * waiter with a larger demand still makes partial progress instead of waiting for its full
-     * chain. */
-    uint32_t wakeBudget = availableCredit + (availableCredit >> 1) + 1;
+    /* Wake only what is affordable and reserve it: the old 1.5x over-commit woke owners that
+     * then could not all get credits (thundering herd), and a hint-only wake could be stolen.
+     * Each wake is now pre-charged in both dimensions, at most availableCredit WRs per round. */
+    uint32_t wakeBudget = availableCredit;
     const auto self = std::this_thread::get_id();
     std::vector<std::thread::id> owners;
     std::vector<std::pair<int, uint64_t>> marked;
@@ -192,8 +496,23 @@ void UrmaFcRxCreditLimiter::NotifyOtherThread(uint32_t availableCredit) noexcept
             if (entry.second.wake_pending) {
                 continue;
             }
+            const uint32_t want = std::min(entry.second.creditBudget, wakeBudget);
+            if (want == 0) {
+                continue;
+            }
+            /* Charge the whole wake up front in both dimensions, bounded by this waiter's own
+             * pending demand, so neither the WR pool nor the byte window is over-committed. */
+            const Grant reserved =
+                AcquireGlobal(want, static_cast<uint64_t>(want) * entry.second.avgWrBytes);
+            if (reserved.wrs == 0) {
+                continue; /* no headroom in the pool right now; leave it for a later release */
+            }
+            entry.second.reservedWrs += reserved.wrs;
+            entry.second.reservedBytes += reserved.bytes;
+            reservedTotalWrs_.fetch_add(reserved.wrs, std::memory_order_acq_rel);
+            reservedTotalBytes_.fetch_add(reserved.bytes, std::memory_order_acq_rel);
             entry.second.wake_pending = true;
-            wakeBudget -= std::min(entry.second.creditBudget, wakeBudget);
+            wakeBudget -= reserved.wrs;
             if (wake_owners_) {
                 marked.emplace_back(entry.first, entry.second.sockGeneration);
                 if (entry.second.owner != self &&
@@ -215,24 +534,30 @@ void UrmaFcRxCreditLimiter::NotifyOtherThread(uint32_t availableCredit) noexcept
 
     if (wake_owners_) {
         /* Connections sharing one owner are woken once. Skip this thread's owner because its
-         * batch-tail DrainOwnThread settles those waiters. Roll back all marks when the batch
-         * hook fails; callbacks always run outside the lock. */
+         * batch-tail DrainOwnThread settles those waiters. Roll back the reservation and the mark
+         * when the batch wake hook fails; callbacks always run outside the lock. */
         if (owners.empty()) {
             return;
         }
         if (!wake_owners_(owners)) {
             for (const auto &entry : marked) {
-                ClearWakePending(entry.first, entry.second);
+                std::lock_guard<std::mutex> lock(mutex_);
+                auto it = waiters_.find(entry.first);
+                if (it != waiters_.end() && it->second.sockGeneration == entry.second) {
+                    ReleaseReservationLocked(it->second);
+                    it->second.wake_pending = false;
+                }
             }
         }
         return;
     }
     for (int fd : to_wake) {
         if (notify_(fd) != 0) {
-            /* Notification failed: clear the mark so the next release retries. */
+            /* Notification failed: return the reservation and clear the mark for a later retry. */
             std::lock_guard<std::mutex> lock(mutex_);
             auto it = waiters_.find(fd);
             if (it != waiters_.end()) {
+                ReleaseReservationLocked(it->second);
                 it->second.wake_pending = false;
             }
         }

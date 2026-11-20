@@ -27,11 +27,13 @@ namespace urma {
 /*
  * Process-level limiter for in-flight RDMA READ WRs issued by the receive side (minimal set).
  *
- * The whole process shares one credit pool: the total number of RDMA READ WRs that the
- * receive side issues for large messages never exceeds limit. When a single message's READ
- * chain exceeds the remaining credits it is submitted in batches: each batch ends with a
- * tail WR that requests a completion, and that batch's CQE returns the batch credits and
- * drives the next batch / wakes other waiting connections.
+ * One process-wide credit pool with two dimensions packed into one 64-bit atomic: the WR
+ * count (high 16 bits) bounds SQ/CQE occupancy, the in-flight SGE bytes (low 48 bits) bound
+ * the receive-side memory window (0 bytes keeps that dimension off).
+ *
+ * When a single message's READ chain exceeds the remaining credits it is submitted in
+ * batches: each batch ends with a tail WR that requests a completion, and that batch's CQE
+ * returns the batch credits and drives the next batch / wakes other waiting connections.
  *
  * The wait table is keyed by fd; each entry also carries sockGeneration - the fd generation
  * taken from UrmaSocket's cqe_generation_ field - so a closed connection's entry is never
@@ -56,34 +58,85 @@ public:
     using DrainFn = std::function<bool(int fd, uint64_t sockGeneration)>;
     using NotifyFn = std::function<int(int fd)>;
 
+    /* One grant: the WR count admitted and the exact SGE bytes charged for them. */
+    struct Grant {
+        uint32_t wrs{0};
+        uint64_t bytes{0};
+    };
+
     static UrmaFcRxCreditLimiter &Instance() noexcept;
 
-    /* startup-only one-shot: set the switch/limit and install the three hooks with the gate
-     * open (active_ set to enabled; when disabled the gate stays closed). Must be called
-     * before any poller/connection thread starts (see UrmaBackend::Init step2.5); afterwards
-     * enabled_/limit_ and the three hook pointers are read-only, hence plain members.
-     * Not noexcept: copying the std::function hooks may allocate. */
+    /* startup-only one-shot: set the switch/limits and install the hooks, opening the gate;
+     * must run before any poller/connection thread starts (afterwards they are read-only).
+     * This overload keeps the byte dimension disabled. */
     void Init(bool enabled, uint32_t limit, DrainFn drain, NotifyFn notify, WakeOwnersFn wakeOwners);
+
+    /* As above plus the in-flight byte ceiling (0 keeps the byte dimension disabled). */
+    void Init(bool enabled, uint32_t limitWrs, uint64_t limitBytes, DrainFn drain, NotifyFn notify,
+              WakeOwnersFn wakeOwners);
 
     bool Enabled() const noexcept
     {
         return enabled_;
     }
 
+    /* Smallest batch worth posting (limit/16, at least 1): a smaller grant is refused and the
+     * chain re-parks, so a nearly spent budget cannot fragment it into one-CQE-per-WR batches.
+     * Capped by how many WRs of this slice's average SGE size the byte window can hold. */
+    uint32_t BatchFloor(uint32_t sliceWrs, uint64_t sliceBytes) const noexcept
+    {
+        uint32_t batchFloor = limit_ / 16U;
+        if (batchFloor == 0) {
+            batchFloor = 1U;
+        }
+        if (limit_bytes_ != 0 && sliceWrs != 0) {
+            const uint64_t avgWrBytes = (sliceBytes + sliceWrs - 1U) / sliceWrs;
+            if (avgWrBytes != 0) {
+                const uint64_t byteWindowWrs = limit_bytes_ / avgWrBytes;
+                if (byteWindowWrs < batchFloor) {
+                    batchFloor = (byteWindowWrs == 0) ? 1U : static_cast<uint32_t>(byteWindowWrs);
+                }
+            }
+        }
+        return batchFloor;
+    }
+
     /* Acquire up to demandCreditCount credits, return the granted amount [0, demandCreditCount];
-     * 0 means credits exhausted. Grants everything when disabled. */
+     * 0 means credits exhausted. Grants everything when disabled. WR count only. */
     uint32_t AcquireCredit(uint32_t demandCreditCount) noexcept;
+
+    /* WR-count convenience form of the exact AcquireCreditFor below. */
+    uint32_t AcquireCreditFor(int fd, uint64_t sockGeneration, uint32_t demandCreditCount) noexcept;
+
+    /* As the exact AcquireCredit, but consumes this connection's wake reservation first (WRs
+     * and byte charge), so a woken owner is guaranteed to find its credits. fd < 0 skips it
+     * (unit tests / non-waiter paths) and the call degrades to the exact AcquireCredit. */
+    Grant AcquireCreditFor(int fd, uint64_t sockGeneration, uint32_t startWrs, uint32_t wantWrs, uint32_t chainWrs,
+                           const uint64_t *cumBytes) noexcept;
+
+    /* Exact per-WR acquisition: charges cumBytes[startWrs + granted] - cumBytes[startWrs], so
+     * a byte-window boundary is hit exactly instead of by mean estimate. cumBytes may be null
+     * (then only the WR dimension is charged). */
+    Grant AcquireCredit(uint32_t startWrs, uint32_t wantWrs, uint32_t chainWrs, const uint64_t *cumBytes) noexcept;
 
     /* Return creditCount credits; wakes waiters when any exist. */
     void ReleaseCredit(uint32_t creditCount) noexcept;
 
-    /* Register/unregister a connection (idempotent; the same fd overwrites sockGeneration,
-     * re-anchors owner to the current thread and updates the credit demand). creditBudget is the
-     * remaining WR count of the current READ chain (>0); it limits wake-ups, not reservations.
-     * Contract: ParkSocket must run on the thread that can drain the connection (the owner
-     * poller thread in POLLER mode) - directed wake-up relies on owner matching a poller;
-     * parking from any other thread leaves the idle-tick fallback as the only driver. */
-    void ParkSocket(int fd, uint64_t sockGeneration, uint32_t creditBudget) noexcept;
+    /* Return creditCount WRs and byteCount bytes together (the batch CQE path). */
+    void ReleaseCredit(uint32_t creditCount, uint64_t byteCount) noexcept;
+
+    /* As ReleaseCredit, but does not wake waiters: the chain continuation re-consumes the
+     * charge immediately. The caller must call NotifyIfAvailable() if capacity is left over. */
+    void ReleaseCreditNoNotify(uint32_t creditCount, uint64_t byteCount) noexcept;
+
+    /* Recompute the free WR budget and wake waiters when any remain (no-op when none wait or
+     * the pool is still fully used). */
+    void NotifyIfAvailable() noexcept;
+
+    /* Register/unregister a connection (idempotent; same fd refreshes sockGeneration/owner and
+     * the pending WR/byte demand that bounds wake reservations, so a wake never over-commits
+     * either dimension). Must run on the thread that can drain the connection (owner poller). */
+    void ParkSocket(int fd, uint64_t sockGeneration, uint32_t creditBudget, uint64_t creditByteBudget = 0) noexcept;
     void UnparkSocket(int fd, uint64_t sockGeneration) noexcept;
 
     /* Clear the wake de-dup mark (called when the execution thread starts draining, so that
@@ -109,32 +162,65 @@ public:
      * poller/read threads). */
     void DrainOwnThread() noexcept;
 
-    /* Select waiters round-robin within a wakeBudget derived from availableCredit (the credits
-     * still free after this release). The wakeBudget is deliberately over-committed (about
-     * 1.5x + 1) because a wake-up is a hint, not a reservation: a stolen credit must not leave
-     * the woken owner empty-handed until the next release. With wakeOwners registered,
-     * aggregate and wake owner threads directly (multi-poller POLLER); otherwise notify read
-     * sides one fd at a time (EPOLL); no-op when neither hook exists. */
+    /* Wake waiters round-robin within availableCredit, each with its wake pre-charged into used_
+     * in both dimensions (bounded by its own demand), so the wake is affordable by construction.
+     * With wakeOwners the owner threads are aggregated and woken directly; else per-fd notify. */
     void NotifyOtherThread(uint32_t availableCredit) noexcept;
 
 private:
     struct Waiter {
+        int fd{0}; /* map key copy: the drain list walk yields fds directly */
         uint64_t sockGeneration{0};
         std::thread::id owner{};
-        uint32_t creditBudget{0};
+        uint32_t creditBudget{0};   /* pending WR count of the parked chain */
+        uint64_t avgWrBytes{0};     /* SGE bytes per WR of that chain (reservation estimate) */
+        uint32_t reservedWrs{0};    /* WR credits pre-charged by a wake, already in used_ */
+        uint64_t reservedBytes{0};  /* byte credits pre-charged for them, already in used_ */
         bool wake_pending{false};
+        bool linked{false}; /* on its owner bucket list */
+        Waiter *ownPrev{nullptr};
+        Waiter *ownNext{nullptr};
     };
+
+    /* Waiters are bucketed by owner thread (one cache line per bucket) so DrainOwnThread walks only
+     * its own bucket; a thread owning nothing checks its bucket count without the lock. */
+    static constexpr uint32_t kOwnerBuckets = 128;
+    struct alignas(64) OwnerBucket {
+        Waiter *head{nullptr};
+        std::atomic<uint32_t> count{0};
+    };
+
+    static uint32_t BucketOf(const std::thread::id &owner) noexcept;
+    /* Caller must hold mutex_. */
+    void LinkWaiterLocked(Waiter &waiter) noexcept;
+    void UnlinkWaiterLocked(Waiter &waiter) noexcept;
+
+    /* Global CAS admission without a reservation: charges wantWrs WRs plus the equal-size byte
+     * estimate, capped by the window. Returns what was actually charged. */
+    Grant AcquireGlobal(uint32_t wantWrs, uint64_t wantBytes) noexcept;
+
+    /* Adjust only the byte dimension of used_, settling a wake reservation's estimate against
+     * the exact SGE bytes of the consumed WRs (their WR part is already claimed). */
+    void ChargeBytesOnly(uint64_t bytes) noexcept;
+    void ReturnBytesOnly(uint64_t bytes) noexcept;
+
+    /* Return a waiter's unused reservation to the global pool. Caller must hold mutex_. */
+    void ReleaseReservationLocked(Waiter &waiter) noexcept;
+
+    /* Total credits reserved across all waiters: the hot AcquireCreditFor path skips the
+     * wait-table mutex when no reservation is outstanding. */
+    std::atomic<uint32_t> reservedTotalWrs_{0};
+    std::atomic<uint64_t> reservedTotalBytes_{0};
 
     UrmaFcRxCreditLimiter() = default;
 
-    /* enabled_/limit_ are written once by Init() during startup, before any poller or
-     * connection thread exists, and stay read-only afterwards - hence plain members. They sit
-     * on a different cache line from mutex_/waiters_ below (the alignas on mutex_ does the
-     * separation) to avoid false sharing; used_ is the only cross-thread accounting point and
-     * waiting_ lets lock-free paths skip wake-ups when nobody waits, so both stay atomic. */
+    /* enabled_/limit_/limit_bytes_ are written once by Init() before any thread exists, hence
+     * plain members and kept off the mutex_ cache line; used_/waiting_ are the only cross-thread
+     * accounting and stay atomic (used_ packs WR count in the high 16 bits, bytes in the low 48). */
     bool enabled_{false};
-    std::atomic<uint32_t> used_{0};
+    std::atomic<uint64_t> used_{0};
     uint32_t limit_{0};
+    uint64_t limit_bytes_{0}; /* 0 = byte dimension disabled (WR count only) */
     std::atomic<uint32_t> waiting_{0};
     /* The three hooks are installed in one go by Init() (before any poller/connection thread
      * exists) and stay read-only afterwards - plain members suffice; uninstall no longer
@@ -153,6 +239,7 @@ private:
      * bouncing. */
     alignas(64) std::mutex mutex_;
     std::unordered_map<int, Waiter> waiters_;
+    OwnerBucket ownerBuckets_[kOwnerBuckets];
     int next_waiter_fd_{-1}; /* Resume round-robin selection after the previously selected fd. */
 };
 
