@@ -421,7 +421,7 @@ TEST_F(UrmaDataRxTest, DestructorFlushesPartiallyConsumedBlockCache)
         MakeScopeExit([saved_readv_unlimited]() { GlobalSetting::UBS_READV_UNLIMITED = saved_readv_unlimited; });
 
     {
-        UrmaRxOps rx(TEST_FD);
+        UrmaRxOps rx(TEST_FD, 0);
         auto *slot = rx.InsertSlot(0);
         ASSERT_NE(slot, nullptr);
         WriteImmData imm;

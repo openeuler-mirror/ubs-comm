@@ -440,7 +440,8 @@ TEST_F(UbsocketSockPosixTest, HandshakeOpt_FullAsyncOptUnsupported_NoTfoFallback
 
     EXPECT_EQ(static_cast<int>(UBS_OK),
               static_cast<int>(ops.CallDoConnectViaHandshakeOpt(
-                  sock, reinterpret_cast<const struct sockaddr *>(&address), sizeof(address))));
+                  RefStaticCast<Socket>(sock), reinterpret_cast<const struct sockaddr *>(&address),
+                  sizeof(address))));
     EXPECT_EQ(1, g_connectCalls); /* 只 connect 一次，禁止 DOUBLE-CONNECT */
     EXPECT_EQ(0, g_sendtoCalls);  /* 未走 TFO sendto */
     EXPECT_EQ(UBHandshakeMode::UB_SOCK_OPT, GlobalSetting::UBS_HAND_SHAKE_MODE);
@@ -466,7 +467,8 @@ TEST_F(UbsocketSockPosixTest, HandshakeOpt_SyncOptUnsupported_FallsBackTfo)
 
     EXPECT_EQ(static_cast<int>(UBS_OK),
               static_cast<int>(ops.CallDoConnectViaHandshakeOpt(
-                  sock, reinterpret_cast<const struct sockaddr *>(&address), sizeof(address))));
+                  RefStaticCast<Socket>(sock), reinterpret_cast<const struct sockaddr *>(&address),
+                  sizeof(address))));
     EXPECT_EQ(1, g_sendtoCalls);  /* 走了 TFO sendto(MSG_FASTOPEN) */
     EXPECT_EQ(0, g_connectCalls); /* TFO 路径不再调 connect */
     EXPECT_EQ(UBHandshakeMode::TFO, GlobalSetting::UBS_HAND_SHAKE_MODE);
