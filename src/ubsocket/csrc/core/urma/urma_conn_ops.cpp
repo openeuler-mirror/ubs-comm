@@ -265,6 +265,7 @@ void UrmaConnOps::ClientOnConnFailed()
     }
     sockBase->connect_error_.store(err, std::memory_order_release);
     sockBase->State(SOCK_STAT_CLOSE);
+    SocketConnHelper::LogClientConnectFailure(fd_, &addr_, addr_len_, err);
     sockBase->NotifyConnectFailed();
 }
 

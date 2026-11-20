@@ -224,9 +224,12 @@ UBS_API int UB_API_WRAP(connect)(int fd, const struct sockaddr *address, socklen
     errno = 0;
     Result connect_ret = sockBase->Connect(sock, address, address_len);
     if (connect_ret != UBS_OK) {
-        if (errno == 0) {
-            errno = EIO; /* 内层未设置 errno（如纯参数校验失败）时的兜底 */
+        const int error = errno == 0 ? EIO : errno;
+        if (error != EINPROGRESS && error != EALREADY && error != EISCONN) {
+            const auto *peer = error == EFAULT ? nullptr : address;
+            SocketConnHelper::LogClientConnectFailure(fd, peer, address_len, error);
         }
+        errno = error;
         return -1;
     }
     return 0;

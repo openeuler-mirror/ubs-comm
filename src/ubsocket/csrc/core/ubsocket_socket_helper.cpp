@@ -80,6 +80,19 @@ uint16_t SocketConnHelper::ExtractPortFromSockAddr(const struct sockaddr *addres
     return port;
 }
 
+void SocketConnHelper::LogClientConnectFailure(int fd, const struct sockaddr *address, socklen_t address_len, int error)
+{
+    std::string peer_ip;
+    uint16_t peer_port = 0;
+    if (address != nullptr && address_len >= sizeof(sockaddr_in) && address->sa_family == AF_INET) {
+        peer_ip = ExtractIpFromSockAddr(address);
+        peer_port = ExtractPortFromSockAddr(address);
+    }
+
+    UBS_VLOG_ERR("Failed to connect to %s:%u, fd: %d, errno: %d\n", peer_ip.empty() ? "unknown" : peer_ip.c_str(),
+                 static_cast<unsigned int>(peer_port), fd, error);
+}
+
 ssize_t SocketConnHelper::SendSocketData(int fd, const void *buf, size_t size, uint32_t timeout_ms)
 {
     errno = 0;
