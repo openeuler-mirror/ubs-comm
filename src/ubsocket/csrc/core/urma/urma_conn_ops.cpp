@@ -401,23 +401,21 @@ Result UrmaConnOps::BuildNegotiateReply()
     selected_context_ = UrmaBackend::Instance().GetContextPoll()->SelectContext(
         UrmaPortSelectionPolicy::PSP_ROUND_ROBIN, &selected_context_index_, req_.context_health, req_.context_count);
 
-    uint32_t local_send_kb = UrmaSetting::UBS_CONNECTS_BUF_DEFAULT_KB;
-    uint32_t local_recv_kb = UrmaSetting::UBS_CONNECTS_BUF_DEFAULT_KB;
-    if (req_.send_buf_kb != local_send_kb || req_.recv_buf_kb != local_recv_kb) {
-        UBS_VLOG_WARN("UrmaConnOps buf_size mismatch, peer send=%uKB recv=%uKB vs local send=%uKB recv=%uKB, fd=%d\n",
-                      req_.send_buf_kb, req_.recv_buf_kb, local_send_kb, local_recv_kb, fd_);
+    uint32_t local_kb = UrmaSetting::UBS_CONNECTS_BUF_DEFAULT_KB;
+    if (req_.send_buf_kb != local_kb || req_.recv_buf_kb != local_kb) {
+        UBS_VLOG_WARN("UrmaConnOps buf_size mismatch, peer send=%uKB recv=%uKB vs local=%uKB, fd=%d\n", req_.send_buf_kb,
+                      req_.recv_buf_kb, local_kb, fd_);
         MarkFailure(ECONNREFUSED, false);
         return UBS_ERROR;
     }
-    send_buf_kb_ = local_send_kb;
-    recv_buf_kb_ = local_recv_kb;
+    conn_buf_kb_ = local_kb;
 
     UrmaNegotiateRsp rsp = {};
     rsp.ret_code = 0;
     rsp.negotiated_version = negotiated_version_;
     rsp.trans_mode = trans_mode_;
-    rsp.send_buf_kb = send_buf_kb_;
-    rsp.recv_buf_kb = recv_buf_kb_;
+    rsp.send_buf_kb = conn_buf_kb_;
+    rsp.recv_buf_kb = conn_buf_kb_;
     rsp.conn_flag = conn_flag_;
     rsp.selected_context_index = selected_context_index_;
     rsp.conn_id = conn_id_;
@@ -440,13 +438,9 @@ void UrmaConnOps::ApplyNegotiatedConfig()
     if (selected_context_ != nullptr) {
         urma_sock_->context_ = selected_context_; /* friend 访问，与同步路径一致 */
     }
-    if (role_ == ConnRole::kServer) {
-        urma_sock_->SetPeerVersion(peer_version_);
-    }
     /* 根据协商后的 buf_size 初始化 send/recv ring buffer */
-    if (urma_sock_->InitBufs(send_buf_kb_, recv_buf_kb_) != UBS_OK) {
-        UBS_SLOG_ERR("UrmaConnOps InitBufs failed, fd=" << fd_ << " send_kb=" << send_buf_kb_
-                                                        << " recv_kb=" << recv_buf_kb_);
+    if (urma_sock_->InitBufs(conn_buf_kb_) != UBS_OK) {
+        UBS_SLOG_ERR("UrmaConnOps InitBufs failed, fd=" << fd_ << " buf_kb=" << conn_buf_kb_);
     }
 }
 
@@ -689,8 +683,7 @@ ConnStageResult UrmaConnOps::DoWaitNegotiate()
         trans_mode_ = rsp_.trans_mode;
         conn_flag_ = rsp_.conn_flag;
         conn_id_ = rsp_.conn_id;
-        send_buf_kb_ = rsp_.send_buf_kb;
-        recv_buf_kb_ = rsp_.recv_buf_kb;
+        conn_buf_kb_ = rsp_.send_buf_kb;
 
         /* 按 server 选中的 index 解析 context；先写回 flags（失败路径据此判定可降级性，对齐同步顺序） */
         if (rsp_.selected_context_index >= 0 &&

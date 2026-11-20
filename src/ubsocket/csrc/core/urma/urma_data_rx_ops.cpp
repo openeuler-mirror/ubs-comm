@@ -1070,7 +1070,7 @@ Result UrmaRxOps::IssueComposeReadRequest(const SocketPtr &sock, uint64_t seq_no
     WriteImmData imm_data{write_imm};
     auto *urma_sock = static_cast<UrmaSocket *>(sock.Get());
     const auto offset = imm_data.ubsocket.buffer_offset * UrmaSetting::URMA_SND_BUFF_ALLOC_UNIT;
-    if (UNLIKELY(offset + sizeof(UrmaMessageHead) > urma_sock->recv_buf_size_)) {
+    if (UNLIKELY(offset + sizeof(UrmaMessageHead) > urma_sock->conn_buf_size_)) {
         UBS_VLOG_ERR("socket(%d) compose seq(%lu) invalid ctrl offset(%lu)", sock->Fd(), seq_no,
                      static_cast<unsigned long>(offset));
         return UBS_ERROR;
@@ -1107,13 +1107,13 @@ Result UrmaRxOps::ParseComposeSlices(const SocketPtr &sock, UrmaSocket *urma_soc
     const auto *recv_base = reinterpret_cast<const uint8_t *>(urma_sock->recv_buf_addr_);
     const auto *head = reinterpret_cast<const UrmaMessageHead *>(recv_base + offset);
     const uint32_t msg_size = head->message_size;
-    if (UNLIKELY(msg_size < sizeof(UrmaMessageHead) || offset + msg_size > urma_sock->recv_buf_size_)) {
+    if (UNLIKELY(msg_size < sizeof(UrmaMessageHead) || offset + msg_size > urma_sock->conn_buf_size_)) {
         UBS_VLOG_ERR("socket(%d) compose seq(%lu) invalid message size(%u) at offset(%lu), recv buf size(%lu)",
                      sock->Fd(), seq_no, msg_size, static_cast<unsigned long>(offset),
-                     static_cast<unsigned long>(urma_sock->recv_buf_size_));
+                     static_cast<unsigned long>(urma_sock->conn_buf_size_));
         return UBS_ERROR;
     }
-    if (UNLIKELY(!ParseComposeChain(recv_base, urma_sock->recv_buf_size_, offset, msg_size, head->data_count, parsed,
+    if (UNLIKELY(!ParseComposeChain(recv_base, urma_sock->conn_buf_size_, offset, msg_size, head->data_count, parsed,
                                     total_logical))) {
         UBS_VLOG_ERR("socket(%d) compose seq(%lu) parse slice chain failed", sock->Fd(), seq_no);
         return UBS_ERROR;

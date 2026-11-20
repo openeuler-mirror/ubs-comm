@@ -46,7 +46,6 @@ TracePrintThread::~TracePrintThread()
         if (sock == nullptr || sock->Type() == SocketType::SOCK_TYPE_TCP) {
             return;
         }
-        TRACE_FLUSH(sock->split_trace_);
     });
 }
 
@@ -95,7 +94,6 @@ void TracePrintThread::DrainAllSockets()
             return;
         }
         socket_count++;
-        TRACE_DRAIN_AND_PRINT(sock->split_trace_);
     });
 }
 } // namespace ubs

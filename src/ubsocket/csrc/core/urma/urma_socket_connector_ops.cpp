@@ -148,7 +148,7 @@ Result UrmaConnectorOps::CreateSocketResources(SocketPtr &sock)
     }
 
     /* 根据协商后的 buf_size 初始化 send/recv ring buffer（两端已校验一致，等于 UBS_CONNECTS_BUF_DEFAULT_KB） */
-    Result buf_ret = urma_sock->InitBufs(UrmaSetting::UBS_CONNECTS_BUF_DEFAULT_KB, UrmaSetting::UBS_CONNECTS_BUF_DEFAULT_KB);
+    Result buf_ret = urma_sock->InitBufs(UrmaSetting::UBS_CONNECTS_BUF_DEFAULT_KB);
     if (UNLIKELY(buf_ret != UBS_OK)) {
         UBS_VLOG_ERR("CreateSocketResources InitBufs failed, fd=%d, ret=%d", urma_sock->Fd(), buf_ret);
         return buf_ret;

@@ -46,7 +46,7 @@ enum dev_schedule_policy {
     CPU_AFFINITY_PRIORITY = 3,
 };
 
-enum ub_trans_mode {
+enum ub_trans_mode : uint8_t {
     RC_TP,
     RM_TP,
     RM_CTP,

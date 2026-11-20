@@ -47,8 +47,6 @@ DataTx &DataTx::operator=(DataTx &&other) noexcept
 
 ssize_t DataTx::WriteV(const SocketPtr &sock, const struct iovec *iov, int iovcnt, uint32_t flags) noexcept
 {
-    auto *trace = sock->split_trace_;
-    TRACE_ADD_WRITE_SIMPLE(trace, CORE_WRITE, fd_);
     PROF_START(CORE_WRITE);
 
     if (sock->State() == SOCK_STAT_BROKEN) {

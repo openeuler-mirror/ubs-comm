@@ -114,7 +114,6 @@ Result UrmaAcceptorOps::Negotiate(SocketPtr socketPtr)
         return UBS_TCP_EXCHANGE | UBS_DEGRADABLE_MASK;
     }
     uint32_t negotiated_version = negotiated.GetWhole();
-    urma_sock->SetPeerVersion(peer_version.GetWhole());
 
     urma_sock->SetTransMode(std::min(req.trans_mode, UrmaSetting::UBS_TRANS_MODE));
     urma_sock->SetSocketFlags(NegotiateConnFlag(req.conn_flag));
@@ -187,7 +186,7 @@ Result UrmaAcceptorOps::CreateSocketResources(SocketPtr socketPtr)
     }
 
     /* 根据协商后的 buf_size 初始化 send/recv ring buffer（两端已校验一致，等于 UBS_CONNECTS_BUF_DEFAULT_KB） */
-    Result buf_ret = urma_sock->InitBufs(UrmaSetting::UBS_CONNECTS_BUF_DEFAULT_KB, UrmaSetting::UBS_CONNECTS_BUF_DEFAULT_KB);
+    Result buf_ret = urma_sock->InitBufs(UrmaSetting::UBS_CONNECTS_BUF_DEFAULT_KB);
     if (UNLIKELY(buf_ret != UBS_OK)) {
         UBS_VLOG_ERR("CreateSocketResources InitBufs failed, fd=%d, ret=%d", urma_sock->Fd(), buf_ret);
         return buf_ret;

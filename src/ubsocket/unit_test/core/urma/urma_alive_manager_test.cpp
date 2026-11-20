@@ -149,7 +149,7 @@ static ProbeTestEnv MakeProbeReadySocket(int fd = TEST_FD)
     env.sock = MakeRef<UrmaSocket>(fd);
     env.sock->recv_buf_addr_ = 0;
     env.sock->send_buf_addr_ = reinterpret_cast<uintptr_t>(g_mock_buf);
-    env.sock->send_buf_size_ = ProbeTestEnv::SEND_BUF_SIZE;
+    env.sock->conn_buf_size_ = ProbeTestEnv::SEND_BUF_SIZE;
     env.sock->send_buf_ = new UrmaSockRingBuf(ProbeTestEnv::SEND_BUF_SIZE);
     env.sock->rmt_recv_buf_addr_ = reinterpret_cast<uintptr_t>(g_mock_buf);
     AttachDummyJetty(env.sock);

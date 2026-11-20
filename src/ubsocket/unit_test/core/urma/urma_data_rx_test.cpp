@@ -86,9 +86,8 @@ protected:
 
         auto urma_sock = MakeRef<UrmaSocket>(TEST_FD);
         urma_sock->recv_buf_addr_ = reinterpret_cast<uintptr_t>(g_recv_buf);
-        urma_sock->recv_buf_size_ = static_cast<uint32_t>(BUF_SIZE);
         urma_sock->send_buf_addr_ = reinterpret_cast<uintptr_t>(g_recv_buf);
-        urma_sock->send_buf_size_ = static_cast<uint32_t>(BUF_SIZE);
+        urma_sock->conn_buf_size_ = static_cast<uint32_t>(BUF_SIZE);
         sock_ = RefConvert<UrmaSocket, Socket>(urma_sock);
 
         MOCKER(::eventfd_write).stubs().will(returnValue(0));
@@ -533,9 +532,8 @@ protected:
 
         auto urma_sock = MakeRef<UrmaSocket>(TEST_FD);
         urma_sock->recv_buf_addr_ = reinterpret_cast<uintptr_t>(g_recv_buf);
-        urma_sock->recv_buf_size_ = static_cast<uint32_t>(BUF_SIZE);
         urma_sock->send_buf_addr_ = reinterpret_cast<uintptr_t>(g_recv_buf);
-        urma_sock->send_buf_size_ = static_cast<uint32_t>(BUF_SIZE);
+        urma_sock->conn_buf_size_ = static_cast<uint32_t>(BUF_SIZE);
         sock_ = RefConvert<UrmaSocket, Socket>(urma_sock);
 
         saved_mode_ = UrmaSetting::UBS_EPOLL_MODE;

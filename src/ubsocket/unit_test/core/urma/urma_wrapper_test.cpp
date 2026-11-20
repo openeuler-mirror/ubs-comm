@@ -837,7 +837,6 @@ TEST_F(UrmaWrapperTest, RxResponseCtrlMessageBuildsSendImmediateRequest)
     alignas(64) uint8_t recvBuf[2 * kUnit]{};
     auto urmaSocket = MakeRef<UrmaSocket>(91);
     urmaSocket->recv_buf_addr_ = reinterpret_cast<uintptr_t>(recvBuf);
-    urmaSocket->rmt_send_buf_addr_ = 0x8000;
     urmaSocket->local_ctrl_target_seg_ = &g_targetSeg;
     urmaSocket->jetty_ = RefStaticCast<UrmaAbstractJetty, UrmaDedicatedJetty>(dedicatedJetty);
     SocketPtr socket = RefConvert<UrmaSocket, Socket>(urmaSocket);

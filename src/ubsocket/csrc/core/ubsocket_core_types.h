@@ -52,29 +52,8 @@ using SocketPtr = Ref<Socket>;
 
 class Socket {
 public:
-    Socket(int fd, SocketType type) : raw_socket_(fd), type_(type)
-    {
-        if (type == SocketType::SOCK_TYPE_TCP) {
-            return;
-        }
-        if (!GlobalSetting::UBS_SPLIT_TRACE_ENABLED) {
-            return;
-        }
-        if ((GlobalSetting::UBS_SPLIT_TRACE_LEVEL & SplitTraceLevel::LEVEL_UBSOCKET) != SplitTraceLevel::LEVEL_NONE) {
-            split_trace_ = new (std::nothrow) SplitTrace();
-        }
-    }
-    virtual ~Socket()
-    {
-        if (type_ == SocketType::SOCK_TYPE_TCP) {
-            return;
-        }
-        if (split_trace_ != nullptr) {
-            TRACE_FLUSH(split_trace_);
-            delete split_trace_;
-            split_trace_ = nullptr;
-        }
-    }
+    Socket(int fd, SocketType type) : raw_socket_(fd), type_(type) {}
+    virtual ~Socket() = default;
 
     /**
      * Get and set socket state
@@ -161,7 +140,6 @@ public:
     int raw_socket_ = -1;                                     /* fd of raw socket */
     int event_fd_ = -1;                                       /* event fd */
     uint64_t conn_add_id = 0;                                 /* packed peer address: (ipv4 << 16) | port, 0 = unset */
-    SplitTrace *split_trace_ = nullptr;
 };
 
 ALWAYS_INLINE SocketState Socket::State() const noexcept
@@ -177,9 +155,6 @@ ALWAYS_INLINE SocketType Socket::Type() const noexcept
 ALWAYS_INLINE void Socket::State(const SocketState state) noexcept
 {
     state_ = state;
-    if (state == SOCK_STAT_CLOSE) {
-        TRACE_FLUSH(split_trace_);
-    }
 }
 
 ALWAYS_INLINE int Socket::Fd() const noexcept
