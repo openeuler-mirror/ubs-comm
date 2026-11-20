@@ -815,6 +815,10 @@ ConnStageResult UrmaConnOps::DoWaitPeerAck()
         return ConnStageResult::kFailed;
     }
 
+    if (UrmaBackend::Instance().DropTcpRetainFd(fd_) && urma_sock_ != nullptr) {
+        urma_sock_->SetSocketFlags(URMA_SOCKET_MASK_TCP_DUPED);
+    }
+
     if (urma_sock_ != nullptr) {
         urma_sock_->CommitRemotePeer(peer_seg_ex_); /* 内部含 SetSocketFlags(BIND_REMOTE) */
     }

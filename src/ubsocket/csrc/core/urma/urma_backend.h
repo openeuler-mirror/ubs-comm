@@ -101,6 +101,8 @@ public:
     /* 全局单调递增连接号分配器（同步/异步建链共用，保证 conn_id 全局唯一） */
     uint64_t AllocConnId() noexcept;
 
+    bool DropTcpRetainFd(int fd) noexcept;
+
 private:
     void UnInitInner() noexcept;
 
@@ -127,6 +129,8 @@ private:
 
     Result InitKeepAliveManager();
     void UnInitKeepAliveManager();
+
+    Result InitDevNullFd();
 
     Result HandleCqe(uint32_t flags, int cr_count, urma_cr_t *cr);
     void HandleErrorCqe(urma_cr_t *cr);
@@ -167,6 +171,7 @@ private:
 
     std::mutex broken_conn_mutex_;                   /* guards broken_conns_ */
     std::map<uint64_t, uint64_t> broken_conns_{};    /* peer addr id -> last broken conn_id */
+    int dev_null_fd_ = -1; /* file descriptor point to linux /dev/null device */
 };
 
 } // namespace urma
