@@ -937,15 +937,22 @@ void UrmaJetty::Destroy() noexcept
             raw_target_jetty_ != nullptr) {
             auto result = UrmaApi::urma_unbind_jetty(raw_jetty_);
             if (result != URMA_SUCCESS) {
-                UBS_VLOG_WARN("[URMA_API] urma_unbind_jetty() failed, errno: %d", errno);
+                UBS_VLOG_WARN("[URMA_API] Failed to unbind jetty, errno: %d", errno);
+            } else {
+                UBS_SLOG_DEBUG("[URMA_API] unbind jetty, local jetty_id: " << jetty_id_ << ", peer "
+                                                                           << raw_target_jetty_->id);
             }
         }
 
         /* un-import target jetty if imported */
         if (raw_target_jetty_ != nullptr) {
+            const auto peer_jetty_id = raw_target_jetty_->id;
             auto result = UrmaApi::urma_unimport_jetty(raw_target_jetty_);
             if (result != URMA_SUCCESS) {
-                UBS_VLOG_WARN("[URMA_API] urma_unimport_jetty() failed, errno: %d", errno);
+                UBS_VLOG_WARN("[URMA_API] Failed to unimport peer jetty, errno: %d", errno);
+            } else {
+                UBS_SLOG_DEBUG("[URMA_API] Finish to unimport pjetty, local jetty_id: " << jetty_id_ << ", peer "
+                                                                                        << peer_jetty_id);
             }
         }
 
