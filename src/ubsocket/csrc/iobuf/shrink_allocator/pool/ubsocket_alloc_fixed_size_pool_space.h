@@ -46,12 +46,9 @@ public:
             }
 
             start_ = candidate;
-            /* Disable transparent huge pages before registering with the NIC. */
-            if (madvise(result, spaceSizeBytes, MADV_NOHUGEPAGE) != 0) {
-                UBS_VLOG_ERR("[IOBUF_POOL] Failed to disable huge pages for pool, errno(%d)", errno);
-                munmap(result, spaceSizeBytes);
-                start_ = 0;
-                return UBS_ERROR;
+            /* Request transparent huge pages before registering with the NIC. */
+            if (madvise(result, spaceSizeBytes, MADV_HUGEPAGE) != 0) {
+                UBS_VLOG_WARN("[IOBUF_POOL] Failed to request huge pages for pool, errno(%d)", errno);
             }
 #ifdef ENABLE_OPEN_EULER
             madvise(reinterpret_cast<void *>(start_), spaceSizeBytes, MADV_FCMA_ENABLE);
