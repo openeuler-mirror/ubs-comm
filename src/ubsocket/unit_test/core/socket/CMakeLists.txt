@@ -82,3 +82,27 @@ target_link_libraries(ubsocket_core_types_test PRIVATE
 target_sources(ubsocket_core_types_test PRIVATE
         ubsocket_core_types_test.cpp
 )
+
+add_conn_test(ubsocket_socket_helper_test)
+target_link_libraries(ubsocket_socket_helper_test PRIVATE
+        ubsocket_static boundscheck GTest::gtest_main pthread
+)
+target_sources(ubsocket_socket_helper_test PRIVATE
+        ubsocket_socket_helper_test.cpp
+)
+
+add_conn_test(ubsocket_tx_cqe_poller_test)
+target_link_libraries(ubsocket_tx_cqe_poller_test PRIVATE
+        ubsocket_static boundscheck mockcpp GTest::gtest_main pthread
+)
+target_sources(ubsocket_tx_cqe_poller_test PRIVATE
+        ubsocket_tx_cqe_poller_test.cpp
+)
+
+add_conn_test(ubsocket_socket_connector_test)
+target_link_libraries(ubsocket_socket_connector_test PRIVATE
+        ubsocket_static boundscheck mockcpp GTest::gtest_main pthread
+)
+target_sources(ubsocket_socket_connector_test PRIVATE
+        ubsocket_socket_connector_test.cpp
+)
