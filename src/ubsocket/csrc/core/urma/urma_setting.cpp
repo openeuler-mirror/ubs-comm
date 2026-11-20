@@ -89,7 +89,7 @@ std::string UrmaSetting::UBS_BUF_PAGE_TYPE =
     "large"; /* page type: "large"(64K) | "tiny"(4K, pure CTP), unified with legacy umq block_type */
 uint16_t UrmaSetting::UBS_BUF_BATCH_SIZE = 8;
 uint64_t UrmaSetting::UBS_BAD_UBPORT_TTL = 300;
-uint32_t UrmaSetting::UBS_KEEPALIVE_TIME = 180;
+uint32_t UrmaSetting::UBS_KEEPALIVE_TIME = 0;
 uint32_t UrmaSetting::UBS_KEEPALIVE_INTVL = 0;
 uint32_t UrmaSetting::UBS_KEEPALIVE_PROBES = 1;
 
