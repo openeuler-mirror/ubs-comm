@@ -102,8 +102,7 @@ int epoll_wait(int epfd, struct epoll_event *events, int maxevents, int timeout)
 | UBS_RX_MAX_IN_FLIGHT | 接收端在途(已到达接收端但未被接收端 readv处理)的数据包窗口大小，超过该窗口的在途数据包会被直接丢弃。在数据量和并发量比较大的场景，该值需要适当调大。 | [1, 65536] | 256 | 否 |
 | UBS_JFR_PREPOST_COUNT | 建链时，提前下发的 recv wr 数量。在并发量比较大的场景，该值需要适当调大。 | [1, 8192] | 128 | 否 |
 | UBS_FLOW_CONTROL | 流控模式。rx_fc 为接收侧大消息流控（当前实现）：进程内所有连接在途的 RDMA READ WR 共享同一信用池，避免高并发大消息瞬间打爆发送端内存与完成队列；多 poller 线程（多 device/context）下信用跨线程归还时会定向唤醒对应 poller，无需额外配置。none 为关闭。tx_rx_fc 为收发双向流控，暂未支持，配置后按关闭处理并打印告警。busy_poll 模式下 poller 不阻塞等待、无法被唤醒，rx_fc 会自动关闭并打印告警——此时流控不生效，在途 READ WR 恢复无上限，相关场景请勿依赖本开关。 | none\|rx_fc\|tx_rx_fc | none | 否 |
-| UBS_RX_CREDIT_READ_WRS | 接收侧大消息流控的进程级信用额度（WR 条数维度），即所有连接同时在途的 RDMA READ WR 总数上限。超过上限的 READ 链会暂存并按批提交，由 CQE 归还信用后继续；授予量低于进程级最小批（额度/16，且不超过字节窗口能容纳的 WR 数）时视为碎片，信用归还并继续等待更大的批。平均包长小于 8KB 时由本维度先限流（字节窗口折算出的条数超过发送队列深度），大于 8KB 时由 `UBS_RX_CREDIT_BYTES` 先限流。 | [64, 8192] | 1024 | 否 |
-| UBS_RX_CREDIT_BYTES | 接收侧大消息流控的内存维度额度，即所有连接同时在途的 RDMA READ SGE 字节总数上限，与 `UBS_RX_CREDIT_READ_WRS` 共同约束同一信用池：WR 条数守护发送队列/完成队列占用，字节数守护接收侧 block 工作集，两者任一先到即限流。超过上限的 READ 链会暂存并按批提交，由 CQE 归还信用后继续；被唤醒的等待者会先消费为其预留的信用，避免被其他线程抢走后立即重新挂起。仅在 `UBS_FLOW_CONTROL=rx_fc` 时生效。 | [1048576, 1073741824]（1MiB~1GiB） | 8388608（8MiB） | 否 |
+| UBS_RX_CREDIT_READ_WRS | 接收侧大消息流控的进程级信用额度，即所有连接同时在途的 RDMA READ WR 总数上限。超过上限的 READ 链会暂存并按批提交，由 CQE 归还信用后继续。 | [64, 32768] | 256 | 否 |
 
 
 

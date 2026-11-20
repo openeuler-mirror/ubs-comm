@@ -137,10 +137,6 @@ public:
     /* flow control mode + process-level in-flight RDMA READ WR credit limit (over-limit READ chains park and resume as CQEs return credits). */
     static FlowControlMode UBS_FLOW_CONTROL;
     static uint32_t UBS_RX_CREDIT_READ_WRS;
-    /* process-level in-flight READ bytes: the memory-side counterpart of the WR limit (both
-     * gate the same credit pool). Must be set together with the WR limit; 0 is not allowed by
-     * the config rule. */
-    static uint64_t UBS_RX_CREDIT_BYTES;
     /* setting for epoll handle mode */
     static EpollHandleMode UBS_EPOLL_MODE;
     static uint64_t UBS_BAD_UBPORT_TTL;

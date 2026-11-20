@@ -150,7 +150,7 @@ TEST_F(TestUrmaFcRxCreditLimiter, NotifyOtherThreadNotifiesEachWaiterOnceUntilCl
     EXPECT_EQ(g_notify_calls.load(), 4);
 }
 
-TEST_F(TestUrmaFcRxCreditLimiter, NotifyOtherThreadReservesWakeWithinBudget)
+TEST_F(TestUrmaFcRxCreditLimiter, NotifyOtherThreadOverCommitsBudgetToAbsorbStolenCredits)
 {
     auto &limiter = UrmaFcRxCreditLimiter::Instance();
     limiter.Init(true, 4, nullptr, &NotifyHookOk, nullptr);
@@ -159,15 +159,9 @@ TEST_F(TestUrmaFcRxCreditLimiter, NotifyOtherThreadReservesWakeWithinBudget)
     limiter.ParkSocket(FD_A, GEN_A, 3); /* demand exceeds the released amount */
     limiter.ParkSocket(FD_B, GEN_B, 2);
     limiter.ReleaseCredit(2);
-    /* The release only pays for one wake: the selected waiter is charged both credits up front
-     * (its reservation), so waking a second owner would over-commit the pool. */
-    EXPECT_EQ(g_notify_calls.load(), 1);
-
-    /* The pool looks empty to everybody else, but the woken owner finds its credits. */
-    EXPECT_EQ(limiter.AcquireCredit(2), 0U);
-    const int woken = g_notify_last_fd.load();
-    const uint32_t generation = (woken == FD_A) ? GEN_A : GEN_B;
-    EXPECT_EQ(limiter.AcquireCreditFor(woken, generation, 2), 2U);
+    /* Budget is over-committed (2 -> 4), so both waiters are woken: if one loses the race for
+     * the credits the other can still use the release instead of waiting for the next one. */
+    EXPECT_EQ(g_notify_calls.load(), 2);
 }
 
 TEST_F(TestUrmaFcRxCreditLimiter, NotifyOtherThreadWakesRoundRobinWithinBudget)
@@ -182,16 +176,16 @@ TEST_F(TestUrmaFcRxCreditLimiter, NotifyOtherThreadWakesRoundRobinWithinBudget)
     limiter.ParkSocket(FD_B, GEN_B, 2);
     limiter.ParkSocket(FD_C, GEN_C, 2);
 
-    /* One released credit reserves exactly one WR for the selected waiter, so each release wakes
-     * one waiter; the round-robin cursor must visit a different waiter each time. */
+    /* One released credit grants a budget of 2, so each release wakes exactly one waiter; the
+     * round-robin cursor must visit a different waiter each time. */
     int visited[3] = {-1, -1, -1};
     for (int round = 0; round < 3; ++round) {
         limiter.ReleaseCredit(1);
         const int fd = g_notify_last_fd.load();
         visited[round] = fd;
-        const uint32_t generation = (fd == FD_A) ? GEN_A : ((fd == FD_B) ? GEN_B : GEN_C);
+        const uint64_t generation = (fd == FD_A) ? GEN_A : ((fd == FD_B) ? GEN_B : GEN_C);
         limiter.ClearWakePending(fd, generation);
-        EXPECT_EQ(limiter.AcquireCreditFor(fd, generation, 1), 1U);
+        EXPECT_EQ(limiter.AcquireCredit(1), 1U);
     }
     EXPECT_EQ(g_notify_calls.load(), 3);
     EXPECT_NE(visited[0], visited[1]);
@@ -342,97 +336,4 @@ TEST_F(TestUrmaFcRxCreditLimiter, NotifyOtherThreadWakeOwnersFailureRollsBackAll
 
     limiter.UnparkSocket(FD_A, GEN_A);
     limiter.UnparkSocket(FD_B, GEN_B);
-}
-
-namespace {
-constexpr uint64_t MIB = 1024ULL * 1024ULL;
-
-/* Prefix sums of n WRs with uniform size. */
-std::vector<uint64_t> UniformCumBytes(uint32_t n, uint64_t perWr)
-{
-    std::vector<uint64_t> cum;
-    cum.reserve(n + 1U);
-    cum.push_back(0);
-    for (uint32_t i = 0; i < n; ++i) {
-        cum.push_back(cum.back() + perWr);
-    }
-    return cum;
-}
-} // namespace
-
-TEST_F(TestUrmaFcRxCreditLimiter, ExactCumBytesFitsWholeByteWindow)
-{
-    auto &limiter = UrmaFcRxCreditLimiter::Instance();
-    limiter.Init(true, 1024, 8 * MIB, nullptr, nullptr, nullptr);
-    auto cum = UniformCumBytes(10, MIB);
-
-    /* 8MiB window and eight exact 1MiB WRs: all eight fit (a mean estimate would allow only 7). */
-    auto grant = limiter.AcquireCredit(0, 10, 10, cum.data());
-    EXPECT_EQ(8U, grant.wrs);
-    EXPECT_EQ(8 * MIB, grant.bytes);
-
-    /* The window is full: the next batch is refused. */
-    EXPECT_EQ(0U, limiter.AcquireCredit(8, 2, 2, cum.data()).wrs);
-
-    /* Returning the exact bytes re-opens room for exactly two more. */
-    limiter.ReleaseCredit(8, 8 * MIB);
-    grant = limiter.AcquireCredit(8, 2, 2, cum.data());
-    EXPECT_EQ(2U, grant.wrs);
-    EXPECT_EQ(2 * MIB, grant.bytes);
-    limiter.ReleaseCredit(2, 2 * MIB);
-}
-
-TEST_F(TestUrmaFcRxCreditLimiter, CumBytesChargesOnlyTheGrantedPrefix)
-{
-    auto &limiter = UrmaFcRxCreditLimiter::Instance();
-    limiter.Init(true, 1024, 5 * MIB / 2, nullptr, nullptr, nullptr); /* 2.5MiB */
-    auto cum = UniformCumBytes(4, MIB);
-
-    auto grant = limiter.AcquireCredit(0, 4, 4, cum.data());
-    EXPECT_EQ(2U, grant.wrs);
-    EXPECT_EQ(2 * MIB, grant.bytes);
-    limiter.ReleaseCredit(grant.wrs, grant.bytes);
-}
-
-TEST_F(TestUrmaFcRxCreditLimiter, ByteWindowStillAdmitsOneWrToAvoidStarvation)
-{
-    auto &limiter = UrmaFcRxCreditLimiter::Instance();
-    limiter.Init(true, 1024, 64 * 1024, nullptr, nullptr, nullptr); /* 64KiB window */
-    auto cum = UniformCumBytes(2, MIB); /* each WR alone is larger than the whole window */
-
-    /* Empty pool: one WR is admitted anyway, otherwise the chain could never start. */
-    auto grant = limiter.AcquireCredit(0, 1, 2, cum.data());
-    EXPECT_EQ(1U, grant.wrs);
-    EXPECT_EQ(MIB, grant.bytes);
-
-    /* Pool not empty: the oversized WR is refused until the in-flight one returns. */
-    EXPECT_EQ(0U, limiter.AcquireCredit(1, 1, 1, cum.data()).wrs);
-
-    limiter.ReleaseCredit(grant.wrs, grant.bytes);
-    EXPECT_EQ(1U, limiter.AcquireCredit(1, 1, 1, cum.data()).wrs);
-}
-
-TEST_F(TestUrmaFcRxCreditLimiter, WrDimensionStillCapsWhenBytesAllow)
-{
-    auto &limiter = UrmaFcRxCreditLimiter::Instance();
-    limiter.Init(true, 2, 8 * MIB, nullptr, nullptr, nullptr);
-    auto cum = UniformCumBytes(4, MIB);
-
-    auto grant = limiter.AcquireCredit(0, 4, 4, cum.data());
-    EXPECT_EQ(2U, grant.wrs);
-    EXPECT_EQ(2 * MIB, grant.bytes);
-    EXPECT_EQ(0U, limiter.AcquireCredit(2, 2, 2, cum.data()).wrs);
-    limiter.ReleaseCredit(grant.wrs, grant.bytes);
-}
-
-TEST_F(TestUrmaFcRxCreditLimiter, DisabledGrantsEverythingWithExactBytes)
-{
-    auto &limiter = UrmaFcRxCreditLimiter::Instance();
-    limiter.Init(false, 4, 8 * MIB, nullptr, nullptr, nullptr);
-    auto cum = UniformCumBytes(4, MIB);
-
-    auto grant = limiter.AcquireCredit(0, 4, 4, cum.data());
-    EXPECT_EQ(4U, grant.wrs);
-    EXPECT_EQ(4 * MIB, grant.bytes);
-    limiter.ReleaseCredit(grant.wrs, grant.bytes); /* no-op when disabled, must not crash */
 }
