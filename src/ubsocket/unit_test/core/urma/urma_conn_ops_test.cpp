@@ -27,7 +27,7 @@
 #include "core/urma/urma_conn_ops.h"
 #include "core/urma/urma_setting.h"
 #include "core/urma/urma_socket.h"
-#include "core/urma/urma_socket_seg_ex.h"
+#include "core/urma/urma_socket_types.h"
 #include "under_api/dl_libc_api.h"
 
 using namespace ock::ubs;

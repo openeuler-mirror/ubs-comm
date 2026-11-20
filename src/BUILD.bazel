@@ -111,7 +111,6 @@ cc_library(
         "ubsocket/csrc/common",
         "ubsocket/csrc/core",
         "ubsocket/csrc/core/urma",
-        "ubsocket/csrc/core/urma/credit_scheduler",
         "ubsocket/csrc/iobuf",
         "ubsocket/csrc/profiling",
         "ubsocket/csrc/under_api",

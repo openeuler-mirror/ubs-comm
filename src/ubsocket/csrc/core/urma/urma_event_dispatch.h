@@ -69,8 +69,8 @@ public:
 std::unique_ptr<UrmaRxDispatcher> CreateUrmaRxDispatcher();
 
 /*
- * Process-wide characteristics of the active EpollHandleMode. Both UrmaPoller and
- * UrmaEventPoll consult this instead of the raw enum, so adding a mode only changes the
+ * Process-wide characteristics of the active EpollHandleMode. UrmaEventPoll consults
+ * this instead of the raw enum, so adding a mode only changes the
  * switch in UrmaHandleModeCapsNow().
  */
 struct UrmaHandleModeCaps {

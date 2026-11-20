@@ -11,7 +11,11 @@
 #ifndef UBS_COMM_URMA_SOCKET_TYPES_H
 #define UBS_COMM_URMA_SOCKET_TYPES_H
 
+#include <climits>
+#include <cstring>
+
 #include "common/ubsocket_common_includes.h"
+#include "core/ubsocket_conn_types.h"
 #include "under_api/urma/urma_types.h"
 #include "urma_setting.h"
 
@@ -288,6 +292,52 @@ struct UrmaNegotiateRsp {
     uint64_t conn_id; /* acceptor-assigned connection id, 0 means invalid */
 };
 
+/**
+ * @brief Unique identifier for a remote node
+ *
+ * A remote node is identified by the triple (EID, process-id, namespace, conn_id).
+ * Used as the key in unordered_map for remote segment lookup.
+ */
+struct IdentifyNode {
+    urma_eid_t eid;        /**< URMA endpoint identifier (16 bytes) */
+    uint32_t pid;          /**< OS process identifier */
+    char ns[NAME_MAX + 1]; /**< Logical namespace for multi-tenancy */
+    uint32_t ctx_id;      /**< Context id  */
+
+    IdentifyNode() noexcept : eid({0}), pid(0), ctx_id(0)
+    {
+        ns[0] = '\0';
+    }
+
+    explicit IdentifyNode(urma_eid_t e, uint32_t p, const char *n, uint64_t c = 0) noexcept : eid(e), pid(p), ctx_id(c)
+    {
+        strncpy(ns, n, NAME_MAX + 1);
+        ns[NAME_MAX] = '\0';
+    }
+
+    bool operator==(const IdentifyNode &other) const
+    {
+        return eid.in6.subnet_prefix == other.eid.in6.subnet_prefix &&
+               eid.in6.interface_id == other.eid.in6.interface_id && pid == other.pid &&
+               strncmp(ns, other.ns, NAME_MAX + 1) == 0 && ctx_id == other.ctx_id;
+    }
+};
+
+/**
+ * @brief Hash functor for IdentifyNode
+ *
+ * Combines hashes of all five fields (subnet_prefix, interface_id, pid, ns, conn_id)
+ * using XOR, suitable for use as the hash policy of std::unordered_map.
+ */
+struct RemoteNodeHash {
+    size_t operator()(const IdentifyNode &node) const noexcept
+    {
+        return std::hash<uint64_t>()(node.eid.in6.subnet_prefix) ^ std::hash<uint64_t>()(node.eid.in6.interface_id) ^
+               std::hash<uint32_t>()(node.pid) ^ std::hash<std::string>()(node.ns) ^
+               std::hash<uint64_t>()(node.ctx_id);
+    }
+};
+
 struct UrmaSockBufInfo {
     uintptr_t buf = 0; /* address of buf */
     uint32_t size = 0; /* size in bytes */
@@ -305,6 +355,22 @@ struct UrmaSockExInfo {
     uint32_t local_fd = 0;
     uint32_t local_gen = 0;
 };
+
+/*
+ * 段信息交换 wire 帧（非 LengthPrefixed，两端按 sizeof 定长收发的裸 struct）。
+ * 字段类型与顺序必须与同步路径 UrmaSocket::DoExchangeSocketResources 内部定义完全一致，
+ * 保证全异步 server 与既有 client/半异步 server wire 互通。
+ */
+struct UrmaSockSegExInfo {
+    UrmaSockExInfo ex{};
+    IdentifyNode node;
+    uint32_t uasid;
+    uintptr_t pool_start_addr;
+    urma_seg_t seg{};
+};
+
+static_assert(sizeof(UrmaSockSegExInfo) <= CONN_CTRL_BUF_SIZE,
+              "UrmaSockSegExInfo must fit in the per-connection control buffer");
 
 enum UrmaDataSizeType : uint8_t {
     DST_SMALL_DATA = 0,

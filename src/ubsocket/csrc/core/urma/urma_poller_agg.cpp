@@ -449,7 +449,7 @@ void UrmaSharedJfcAggPollerWithThread::BusyPoll() noexcept
                     // TODO
                 }
             } catch (...) {
-                UBS_VLOG_ERR("Exception caught in UrmaPoller");
+                UBS_VLOG_ERR("Exception caught in UrmaSharedJfcAggPollerWithThread");
             }
         }
     }
@@ -502,7 +502,7 @@ void UrmaSharedJfcAggPollerWithThread::EventPoll() noexcept
             }
             DrainCqes(ev_jfc, static_cast<uint32_t>(cnt));
         } catch (...) {
-            UBS_VLOG_ERR("Exception caught in UrmaPoller");
+            UBS_VLOG_ERR("Exception caught in UrmaSharedJfcAggPollerWithThread");
         }
     }
 }

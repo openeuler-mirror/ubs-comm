@@ -25,7 +25,6 @@
 #include "core/ubsocket_wakeup_event.h"
 #include "core/urma/urma_backend.h"
 #include "core/urma/urma_event_epoll.h"
-#include "core/urma/urma_poller.h"
 #include "core/urma/urma_poller_agg.h"
 #include "core/urma/urma_setting.h"
 #include "core/urma/urma_socket.h"
@@ -126,7 +125,6 @@ static int g_waitJfcCalls = 0;
 static int g_waitJfcSeq[4] = {0};
 static int g_waitJfcSeqLen = 0;
 static urma_jfc_t *g_waitJfcOut = nullptr;
-static UrmaPoller *g_pollerToStop = nullptr;
 static int g_rearmJfcCalls = 0;
 static int g_pollJfcCalls = 0;
 static int g_pollJfcSeqPos = 0;
@@ -171,14 +169,10 @@ static urma_status_t MockDeleteJfc(urma_jfc_t *)
     return URMA_SUCCESS;
 }
 
-/* wait_jfc mock: 序列驱动返回值；返回 1 时回填 g_waitJfcOut；
- * 第二次及以后调用若设置了 g_pollerToStop 则置 stopping_ 让 EventPoll 循环退出 */
+/* wait_jfc mock: 序列驱动返回值；返回 1 时回填 g_waitJfcOut */
 static int MockWaitJfc(urma_jfce_t *, uint32_t, int, urma_jfc_t *jfc[])
 {
     int idx = g_waitJfcCalls++;
-    if (idx > 0 && g_pollerToStop != nullptr) {
-        g_pollerToStop->stopping_ = true;
-    }
     int ret = (idx < g_waitJfcSeqLen) ? g_waitJfcSeq[idx] : -1;
     if (ret == 1) {
         jfc[0] = g_waitJfcOut;
@@ -223,7 +217,6 @@ static void ResetMockCounters()
     g_waitJfcSeq[1] = 0;
     g_waitJfcSeqLen = 0;
     g_waitJfcOut = nullptr;
-    g_pollerToStop = nullptr;
     g_rearmJfcCalls = 0;
     g_pollJfcCalls = 0;
     g_pollJfcSeqPos = 0;
@@ -975,7 +968,6 @@ struct DispatcherPollerEnv {
     UrmaContextPtr context{nullptr};
     UrmaJfcePtr jfce{nullptr};
     UrmaJfcPtr jfc{nullptr};
-    UrmaPollerPtr poller{nullptr};
     UrmaAggPollerPtr aggPoller{nullptr};
 };
 
@@ -990,7 +982,6 @@ DispatcherPollerEnv MakeDispatcherPollerEnv()
     env.context = MakeRef<UrmaContext>(env.rawContext.get(), env.device, urma_eid_info_t{});
     env.jfce = MakeRef<UrmaJfce>(env.rawJfce.get(), env.context);
     env.jfc = MakeRef<UrmaJfc>(EVENT_POLLING, env.raw_jfc.get(), env.rawJfce.get(), env.context);
-    env.poller = MakeRef<UrmaPoller>(0, MockCqeHandler, env.jfc);
     auto agg = MakeRef<UrmaDedicatedJfcAggPoller>();
     agg->jfce_ = env.jfce;
     agg->handler_ = MockCqeHandler;
@@ -1068,9 +1059,6 @@ protected:
 
     void ClearPollerSet()
     {
-        auto &set = UrmaPollerSet::Instance();
-        set.pollers_.clear();
-        set.inited_ = false;
         UrmaBackend::Instance().poller_set_ = nullptr;
     }
 
@@ -1462,59 +1450,6 @@ TEST_F(UrmaEventPollDispatcherTest, EpollWait_NullOutputWithPendingReadableRetur
     errno = 0;
     EXPECT_EQ(-1, poll.EpollWait(nullptr, 1, 0));
     EXPECT_EQ(EFAULT, errno);
-}
-
-TEST_F(UrmaEventPollDispatcherTest, Poller_StartStop_SkipIndependentThread)
-{
-    auto poller = MakeRef<UrmaPoller>(7, MockCqeHandler, UrmaJfcPtr{});
-    ASSERT_NE(nullptr, poller.Get());
-    EXPECT_EQ(UBS_OK, poller->Start());
-    poller->Stop();
-}
-
-TEST_F(UrmaEventPollDispatcherTest, Poller_PollAndDispatch_DrainUntilZero)
-{
-    auto env = MakeDispatcherPollerEnv();
-
-    g_pollJfcSeq[0] = 2;
-    g_pollJfcSeq[1] = 0;
-    g_pollJfcSeqLen = 2;
-    ock::ubs::Result res = env.poller->PollAndDispatch();
-    EXPECT_EQ(UBS_OK, res);
-    EXPECT_EQ(0, g_ackJfcCalls);
-    EXPECT_EQ(1, g_cqeHandlerCalls);
-    EXPECT_EQ(2, g_cqeHandlerLastCnt);
-    EXPECT_GE(g_rearmJfcCalls, 1);
-}
-
-TEST_F(UrmaEventPollDispatcherTest, Poller_EventPoll_AcksAfterEachWait)
-{
-    auto env = MakeDispatcherPollerEnv();
-    g_waitJfcOut = env.raw_jfc.get(); /* wait 返回本 poller 的 jfc 句柄 */
-    g_pollerToStop = env.poller.Get();
-    g_waitJfcSeq[0] = 1; /* 首次 wait 返回事件；第二次由 mock 置 stopping_ 并返回 -1 退出循环 */
-    g_waitJfcSeqLen = 1;
-    g_pollJfcSeq[0] = 0; /* DrainCqes 首轮 poll 返回 0 → rearm → 退出 */
-    g_pollJfcSeqLen = 1;
-
-    env.poller->EventPoll();
-
-    EXPECT_EQ(2, g_waitJfcCalls);       /* 一次事件 + 一次退出 */
-    EXPECT_EQ(1, g_ackJfcCalls);        /* 每个 wait 事件恰好 ack 一次 */
-    EXPECT_EQ(1u, g_ackJfcLastNevents); /* nevents=1 */
-    EXPECT_GE(g_rearmJfcCalls, 1);
-}
-
-TEST_F(UrmaEventPollDispatcherTest, Poller_EventPoll_WaitError_NoAck)
-{
-    auto env = MakeDispatcherPollerEnv();
-    g_pollerToStop = env.poller.Get();
-    g_waitJfcSeqLen = 0; /* 所有 wait 返回 -1（错误）；第二次置 stopping_ 退出 */
-
-    env.poller->EventPoll();
-
-    EXPECT_EQ(2, g_waitJfcCalls);
-    EXPECT_EQ(0, g_ackJfcCalls); /* 错误返回无事件，不得 ack */
 }
 
 /* Per-JFC destruction drains its CQEs without consuming notifications from the shared JFCE. */
