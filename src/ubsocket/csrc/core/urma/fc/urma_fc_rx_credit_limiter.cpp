@@ -296,6 +296,50 @@ void UrmaFcRxCreditLimiter::ReleaseReservationLocked(Waiter &waiter) noexcept
     }
 }
 
+uint32_t UrmaFcRxCreditLimiter::BucketOf(const std::thread::id &owner) noexcept
+{
+    return static_cast<uint32_t>(std::hash<std::thread::id>{}(owner)) & (kOwnerBuckets - 1U);
+}
+
+void UrmaFcRxCreditLimiter::LinkWaiterLocked(Waiter &waiter) noexcept
+{
+    const auto owner = std::this_thread::get_id();
+    if (waiter.linked && waiter.owner == owner) {
+        return;
+    }
+    UnlinkWaiterLocked(waiter);
+    OwnerBucket &bucket = ownerBuckets_[BucketOf(owner)];
+    waiter.owner = owner;
+    waiter.ownPrev = nullptr;
+    waiter.ownNext = bucket.head;
+    if (bucket.head != nullptr) {
+        bucket.head->ownPrev = &waiter;
+    }
+    bucket.head = &waiter;
+    waiter.linked = true;
+    bucket.count.fetch_add(1U, std::memory_order_relaxed); /* hint only: mutex_ orders the list */
+}
+
+void UrmaFcRxCreditLimiter::UnlinkWaiterLocked(Waiter &waiter) noexcept
+{
+    if (!waiter.linked) {
+        return;
+    }
+    OwnerBucket &bucket = ownerBuckets_[BucketOf(waiter.owner)];
+    if (waiter.ownPrev != nullptr) {
+        waiter.ownPrev->ownNext = waiter.ownNext;
+    } else {
+        bucket.head = waiter.ownNext;
+    }
+    if (waiter.ownNext != nullptr) {
+        waiter.ownNext->ownPrev = waiter.ownPrev;
+    }
+    waiter.ownPrev = nullptr;
+    waiter.ownNext = nullptr;
+    waiter.linked = false;
+    bucket.count.fetch_sub(1U, std::memory_order_relaxed);
+}
+
 void UrmaFcRxCreditLimiter::ParkSocket(int fd, uint64_t sockGeneration, uint32_t creditBudget,
                                        uint64_t creditByteBudget) noexcept
 {
@@ -304,12 +348,13 @@ void UrmaFcRxCreditLimiter::ParkSocket(int fd, uint64_t sockGeneration, uint32_t
     /* Re-parking this connection: any reservation it did not consume goes back before the new
      * park, otherwise it would stay charged while also waiting for a new wake. */
     ReleaseReservationLocked(waiter);
+    waiter.fd = fd;
     waiter.sockGeneration = sockGeneration;
-    waiter.owner = std::this_thread::get_id();
     waiter.creditBudget = creditBudget;
     /* Equal-size WR estimate of this chain, used to bound the wake reservation in bytes. */
     waiter.avgWrBytes = (creditBudget != 0) ? (creditByteBudget / creditBudget) : 0ULL;
     waiter.wake_pending = false;
+    LinkWaiterLocked(waiter);
     waiting_.store(static_cast<uint32_t>(waiters_.size()), std::memory_order_release);
 }
 
@@ -319,6 +364,7 @@ void UrmaFcRxCreditLimiter::UnparkSocket(int fd, uint64_t sockGeneration) noexce
     auto it = waiters_.find(fd);
     if (it != waiters_.end() && it->second.sockGeneration == sockGeneration) {
         ReleaseReservationLocked(it->second);
+        UnlinkWaiterLocked(it->second);
         waiters_.erase(it);
         waiting_.store(static_cast<uint32_t>(waiters_.size()), std::memory_order_release);
     }
@@ -342,11 +388,19 @@ void UrmaFcRxCreditLimiter::Init(bool enabled, uint32_t limit, DrainFn drain, No
 void UrmaFcRxCreditLimiter::Init(bool enabled, uint32_t limitWrs, uint64_t limitBytes, DrainFn drain, NotifyFn notify,
                                  WakeOwnersFn wakeOwners)
 {
+    std::lock_guard<std::mutex> lock(mutex_);
     limit_ = limitWrs;
     limit_bytes_ = limitBytes;
     used_.store(0, std::memory_order_relaxed);
     reservedTotalWrs_.store(0, std::memory_order_relaxed);
     reservedTotalBytes_.store(0, std::memory_order_relaxed);
+    /* Rebuild the wait table (startup-only, before worker threads exist). */
+    waiters_.clear();
+    for (auto &bucket : ownerBuckets_) {
+        bucket.head = nullptr;
+        bucket.count.store(0, std::memory_order_relaxed);
+    }
+    waiting_.store(0, std::memory_order_release);
     drain_ = std::move(drain);
     notify_ = std::move(notify);
     wake_owners_ = std::move(wakeOwners);
@@ -365,7 +419,7 @@ void UrmaFcRxCreditLimiter::Deactivate() noexcept
 
 void UrmaFcRxCreditLimiter::DrainOwnThread() noexcept
 {
-    if (!active_.load(std::memory_order_acquire) || waiting_.load(std::memory_order_acquire) == 0) {
+    if (!active_.load(std::memory_order_acquire)) {
         return;
     }
     if (UNLIKELY(!drain_)) {
@@ -373,14 +427,22 @@ void UrmaFcRxCreditLimiter::DrainOwnThread() noexcept
     }
 
     std::vector<std::pair<int, uint64_t>> mine;
+    const auto self = std::this_thread::get_id();
+    const uint32_t bucket = BucketOf(self);
+    /* Lock-free fast path: a thread that owns no parked connection (the common case at scale)
+     * exits without touching mutex_; only this thread adds to its bucket, so a nonzero count
+     * guarantees there is something to collect. */
+    if (ownerBuckets_[bucket].count.load(std::memory_order_acquire) == 0) {
+        return;
+    }
     {
         std::lock_guard<std::mutex> lock(mutex_);
-        const auto self = std::this_thread::get_id();
-        for (auto &entry : waiters_) {
-            if (entry.second.owner == self) {
-                entry.second.wake_pending = false;
-                mine.emplace_back(entry.first, entry.second.sockGeneration);
+        for (Waiter *waiter = ownerBuckets_[bucket].head; waiter != nullptr; waiter = waiter->ownNext) {
+            if (waiter->owner != self) {
+                continue; /* hash collision with another owner thread */
             }
+            waiter->wake_pending = false;
+            mine.emplace_back(waiter->fd, waiter->sockGeneration);
         }
     }
     for (const auto &waiter : mine) {
@@ -388,11 +450,11 @@ void UrmaFcRxCreditLimiter::DrainOwnThread() noexcept
             UnparkSocket(waiter.first, waiter.second);
             continue;
         }
-        /* The drain had its chance to consume the wake reservation. Whatever is left goes back
-         * to the global pool so other waiters can use it instead of it being held idle. */
+        /* The drain had its chance to consume the wake reservation; the rest goes back to the
+         * global pool. Only the owner may settle it - a re-park elsewhere owns the new one. */
         std::lock_guard<std::mutex> lock(mutex_);
         auto it = waiters_.find(waiter.first);
-        if (it != waiters_.end() && it->second.sockGeneration == waiter.second) {
+        if (it != waiters_.end() && it->second.sockGeneration == waiter.second && it->second.owner == self) {
             ReleaseReservationLocked(it->second);
         }
     }

@@ -169,6 +169,7 @@ public:
 
 private:
     struct Waiter {
+        int fd{0}; /* map key copy: the drain list walk yields fds directly */
         uint64_t sockGeneration{0};
         std::thread::id owner{};
         uint32_t creditBudget{0};   /* pending WR count of the parked chain */
@@ -176,7 +177,23 @@ private:
         uint32_t reservedWrs{0};    /* WR credits pre-charged by a wake, already in used_ */
         uint64_t reservedBytes{0};  /* byte credits pre-charged for them, already in used_ */
         bool wake_pending{false};
+        bool linked{false}; /* on its owner bucket list */
+        Waiter *ownPrev{nullptr};
+        Waiter *ownNext{nullptr};
     };
+
+    /* Waiters are bucketed by owner thread (one cache line per bucket) so DrainOwnThread walks only
+     * its own bucket; a thread owning nothing checks its bucket count without the lock. */
+    static constexpr uint32_t kOwnerBuckets = 128;
+    struct alignas(64) OwnerBucket {
+        Waiter *head{nullptr};
+        std::atomic<uint32_t> count{0};
+    };
+
+    static uint32_t BucketOf(const std::thread::id &owner) noexcept;
+    /* Caller must hold mutex_. */
+    void LinkWaiterLocked(Waiter &waiter) noexcept;
+    void UnlinkWaiterLocked(Waiter &waiter) noexcept;
 
     /* Global CAS admission without a reservation: charges wantWrs WRs plus the equal-size byte
      * estimate, capped by the window. Returns what was actually charged. */
@@ -222,6 +239,7 @@ private:
      * bouncing. */
     alignas(64) std::mutex mutex_;
     std::unordered_map<int, Waiter> waiters_;
+    OwnerBucket ownerBuckets_[kOwnerBuckets];
     int next_waiter_fd_{-1}; /* Resume round-robin selection after the previously selected fd. */
 };
 
