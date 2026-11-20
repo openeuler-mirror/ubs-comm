@@ -39,11 +39,11 @@ namespace urma {
  * 低 8 位随 user_ctx 盖章 (SenderCRContext.gen), fd 复用后新旧 socket 世代不同,
  * CQE 分发时比对即可识别并丢弃上一连接的晚到 CQE。
  * 误放行需要同一 fd 在晚到 CQE 存活窗口内被复用 256 次, 实际不可达; 表容量与
- * ArraySet<Socket>::FD_CAPACITY_HARD_LIMIT 对齐, 支持 fd 范围内索引一一对应,
+ * FD_CAPACITY_HARD_LIMIT 对齐, 支持 fd 范围内索引一一对应,
  * 不存在不同 fd 互相污染世代的问题(全局计数方案在连接风暴下 256 次构造即回绕)。
  * 注意: fd >= kFdEpochTableSize 时 & 掩码会别名到另一 fd 的表项, 当前 ArraySet
- * 硬上限(65536)保证这类 fd 无法注册, 若未来放宽上限须同步扩表 */
-static constexpr uint32_t kFdEpochTableSize = 65536;
+ * 硬上限保证这类 fd 无法注册。 */
+static constexpr uint32_t kFdEpochTableSize = FD_CAPACITY_HARD_LIMIT;
 static std::atomic<uint8_t> g_fd_cqe_epochs[kFdEpochTableSize];
 
 static uint8_t NextFdGeneration(int fd) noexcept

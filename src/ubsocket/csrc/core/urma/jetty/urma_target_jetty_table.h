@@ -22,7 +22,7 @@ namespace urma {
 
 /* shard number of the lock array; prime 17 so hash % spreads over every bit of the mixed key hash */
 constexpr size_t SHARD_COUNT = 17;
-/* pre-hash bucket budget ceiling, aligned with ArraySet<Socket>::FD_CAPACITY_HARD_LIMIT */
+/* Ceiling for the initial hash bucket reservation. */
 constexpr uint32_t ENTRY_CAPACITY_HARD_LIMIT = 65536;
 
 /*

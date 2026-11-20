@@ -196,6 +196,8 @@ UBS_API int UB_API_WRAP(connect)(int fd, const struct sockaddr *address, socklen
         if (GlobalSetting::UBS_DIRECT_IO_ENABLE) {
             return LibcApi::connect(fd, address, address_len);
         }
+        UBS_VLOG_ERR("connect socket lookup failed, fd=%d, capacity=%u\n", fd,
+                     ArraySet<Socket>::GetInstance().Capacity());
         errno = EBADF;
         return -1;
     }

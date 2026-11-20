@@ -209,18 +209,15 @@ void UrmaBackend::UnInitInner() noexcept
     /* do reverse step with init; upper layers exist only after a full (non urma-only) init */
     if (!init_urma_only_) {
         UnInitKeepAliveManager();
-        /*
-         * Stop the CQE pollers first: while they run they may still AcquireSlot/Free from the
-         * object pools below, so the pools must not be torn down under a live poller thread.
-         */
+        StopPollerSet();
+        /* Release the Jetty pool while the poller's JFCs and JFCEs are still alive. */
+        UnInitJettyPool();
         UnInitPollerSet();
 
         UnInitObjectPool();
 
         UnInitIoBufPool();
         g_zcopy_allocator = nullptr;
-
-        UnInitJettyPool();
 
         /* Must run before UnInitContextPool(): the table holds UrmaContext references taken
          * from the context pool. */
@@ -473,6 +470,13 @@ Result UrmaBackend::InitPollerSet() noexcept
     return UBS_OK;
 }
 
+void UrmaBackend::StopPollerSet() noexcept
+{
+    if (poller_set_ != nullptr) {
+        poller_set_->Stop();
+    }
+}
+
 void UrmaBackend::UnInitPollerSet() noexcept
 {
     if (poller_set_ == nullptr) {
@@ -540,14 +544,11 @@ void UrmaBackend::SetLogLevel(int level) noexcept
 }
 
 namespace {
-/* 与 ArraySet<Socket>::FD_CAPACITY_HARD_LIMIT(65536, private) 对齐的硬上限 */
-constexpr uint32_t kPendingCloseCapacityHardLimit = 65536;
-
 /* 懒初始化容量来源: 与 ArraySet<Socket> 对齐覆盖进程合法 fd 范围; 未初始化(UT)时退回硬上限 */
 uint32_t GetPendingCloseCapacity()
 {
     uint32_t cap = ArraySet<Socket>::GetInstance().Capacity();
-    return (cap > 0) ? cap : kPendingCloseCapacityHardLimit;
+    return (cap > 0) ? cap : FD_CAPACITY_HARD_LIMIT;
 }
 } // namespace
 

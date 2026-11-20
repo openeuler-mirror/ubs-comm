@@ -235,6 +235,9 @@ public:
      */
     Result Init(const UrmaAggPollerOptions &options) noexcept;
 
+    /* Join background threads during serialized backend teardown. UnInit releases the resources. */
+    void Stop() noexcept;
+
     /**
      * @brief Un-initialize
      */

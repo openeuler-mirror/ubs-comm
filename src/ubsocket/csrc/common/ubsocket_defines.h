@@ -40,6 +40,9 @@ using Result = int32_t;
 
 #define RPC_ADPT_FD_MAX (8192)
 
+// The URMA immediate-data format carries an 18-bit fd.
+constexpr uint32_t FD_CAPACITY_HARD_LIMIT = 1U << 18;
+
 enum dev_schedule_policy {
     ROUND_ROBIN = 1,
     CPU_AFFINITY = 2,

@@ -119,6 +119,7 @@ private:
     void UnInitJettyPool() noexcept;
 
     Result InitPollerSet() noexcept;
+    void StopPollerSet() noexcept;
     void UnInitPollerSet() noexcept;
 
     Result InitIoBufPool() noexcept;

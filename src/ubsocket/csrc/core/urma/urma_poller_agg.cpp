@@ -199,7 +199,7 @@ Result UrmaSharedJfcAggPollerWithThread::Start(const UrmaAppPollerStartOptions &
 
 void UrmaSharedJfcAggPollerWithThread::Stop() noexcept
 {
-    if (!started_.load()) {
+    if (!started_.load() && !thread_.joinable()) {
         UBS_VLOG_DEBUG("Not started");
         return;
     }
@@ -687,6 +687,27 @@ Result UrmaAggPollerSet::CreatePollers() noexcept
 
     UBS_VLOG_TRACE("Init without thread finished, poller size(%d)", pollers_.size());
     return UBS_OK;
+}
+
+void UrmaAggPollerSet::Stop() noexcept
+{
+    std::unique_lock<std::mutex> guard(mutex_);
+    /* Synchronous pollers release their JFCs and JFCEs in Stop(), during UnInit. */
+    if (!inited_ || !options_.run_in_thread) {
+        return;
+    }
+
+    /* Keep WakeOwners from accessing pollers while their threads are being joined. */
+    decltype(pollers_) pollers;
+    pollers.swap(pollers_);
+    guard.unlock();
+    for (const auto &item : pollers) {
+        if (item.second != nullptr) {
+            item.second->Stop();
+        }
+    }
+    guard.lock();
+    pollers_.swap(pollers);
 }
 
 void UrmaAggPollerSet::UnInit() noexcept
