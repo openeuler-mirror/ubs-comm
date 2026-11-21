@@ -152,6 +152,7 @@ void FixedGlobalCache::UnInitInner() noexcept
     direct_.Reset();
     blocks_.Reset();
     maintainer_.Reset();
+    dfx_.DfxReset();
 }
 
 uint32_t FixedGlobalCache::BatchAllocate(uint16_t requestSize, BatchFill fill, FixedMiniBlock *&blocks)

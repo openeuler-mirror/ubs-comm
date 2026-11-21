@@ -108,6 +108,7 @@ void Maintainer::Run(FixedGlobalCache &gc) noexcept
 
         lock.lock();
         if (doMini) {
+            gc.dfx_.DfxNoteExpandMini(miniResult);
             miniExpandPending = false;
             lastMiniExpandResult = miniResult;
             if (miniResult != UBS_OK) {
@@ -115,6 +116,7 @@ void Maintainer::Run(FixedGlobalCache &gc) noexcept
             }
         }
         if (doDirect) {
+            gc.dfx_.DfxNoteExpandDirect(directResult);
             directExpandPending = false;
             lastDirectExpandResult = directResult;
             if (directResult != UBS_OK) {
@@ -195,6 +197,7 @@ void Maintainer::FinishRetire(FixedGlobalCache &gc, BlockMeta *meta, uint64_t no
     auto result = gc.options_.expanded_callback(meta->address, SIZE_1K * meta->sizeKb, BlockExpandFlag::REMOVE);
     const bool reclaimed = (result == UBS_OK);
     if (reclaimed) {
+        gc.dfx_.DfxNoteShrinkRetired(meta->isDirect);
         if (madvise(reinterpret_cast<void *>(meta->address), static_cast<size_t>(meta->sizeKb) * SIZE_1K,
                     MADV_DONTNEED) != 0) {
             /* The VA can still be reused after a failed madvise. */
@@ -202,6 +205,7 @@ void Maintainer::FinishRetire(FixedGlobalCache &gc, BlockMeta *meta, uint64_t no
                           meta->blockIndex, meta->address);
         }
     } else {
+        gc.dfx_.DfxNoteShrinkFail(meta->isDirect);
         UBS_VLOG_ERR("[IOBUF_POOL] Block %u at 0x%lx: unregister failed, isolated as ERROR", meta->blockIndex,
                      meta->address);
     }
@@ -290,8 +294,12 @@ Result Maintainer::ExpandMiniFromHighWater(FixedGlobalCache &gc) noexcept
     FixedMiniBlock *head = nullptr;
     MakeMiniBlocksForBlock(gc, meta, count, head);
     AttachMiniBatch(gc, meta, head, count);
-    UBS_VLOG_INFO("[IOBUF_POOL] [expand] mini pool: block %u registered at high water, %u minis", meta.blockIndex,
-                  count);
+    /* PreExpandBlocksLocked runs before the maintenance thread starts, so its blocks are init-path, not async. */
+    const char *provenance = gc.maintainer_.running.load() ?
+                             (gc.maintainer_.miniExpandBySync.load(std::memory_order_relaxed) ? "sync" : "async") :
+                             "init path";
+    UBS_VLOG_INFO("[IOBUF_POOL] [expand] mini pool: block %u registered at high water (%s), %u minis", meta.blockIndex,
+                  provenance, count);
     return UBS_OK;
 }
 
@@ -314,9 +322,11 @@ Result Maintainer::ExpandDirectFromHighWater(FixedGlobalCache &gc) noexcept
     const uint32_t usedBlocks = gc.direct_.usedBlocks;
     const uint64_t allocatedBytes = gc.direct_.allocatedBytes;
     pthread_spin_unlock(&gc.spinlock_aligned_);
-    UBS_VLOG_INFO("[IOBUF_POOL] [expand] direct pool: block %u registered at high water, %uKB, resident=%u used=%u "
-                  "allocated=%luB",
-                  meta->blockIndex, meta->sizeKb, resident, usedBlocks, static_cast<unsigned long>(allocatedBytes));
+    UBS_VLOG_INFO("[IOBUF_POOL] [expand] direct pool: block %u registered at high water (%s), %uKB, resident=%u "
+                  "used=%u allocated=%luB",
+                  meta->blockIndex, gc.maintainer_.directExpandBySync.load(std::memory_order_relaxed) ? "sync" :
+                                                                                                       "async",
+                  meta->sizeKb, resident, usedBlocks, static_cast<unsigned long>(allocatedBytes));
     return UBS_OK;
 }
 
@@ -397,7 +407,8 @@ Result Maintainer::DoExpandMini(FixedGlobalCache &gc) noexcept
         FixedMiniBlock *head = nullptr;
         MakeMiniBlocksForBlock(gc, meta, count, head);
         AttachMiniBatch(gc, meta, head, count);
-        UBS_VLOG_INFO("[IOBUF_POOL] [expand] mini pool: block %u re-registered, %u minis", meta.blockIndex, count);
+        UBS_VLOG_INFO("[IOBUF_POOL] [expand] mini pool: block %u re-registered (%s), %u minis", meta.blockIndex,
+                      gc.maintainer_.miniExpandBySync.load(std::memory_order_relaxed) ? "sync" : "async", count);
         return UBS_OK;
     }
 
@@ -439,9 +450,11 @@ Result Maintainer::DoExpandDirect(FixedGlobalCache &gc) noexcept
         const uint32_t usedBlocks = gc.direct_.usedBlocks;
         const uint64_t allocatedBytes = gc.direct_.allocatedBytes;
         pthread_spin_unlock(&gc.spinlock_aligned_);
-        UBS_VLOG_INFO("[IOBUF_POOL] [expand] direct pool: block %u re-registered from retired VA, %uKB, resident=%u "
-                      "used=%u allocated=%luB",
-                      meta.blockIndex, meta.sizeKb, resident, usedBlocks, static_cast<unsigned long>(allocatedBytes));
+        UBS_VLOG_INFO("[IOBUF_POOL] [expand] direct pool: block %u re-registered from retired VA (%s), %uKB, "
+                      "resident=%u used=%u allocated=%luB",
+                      meta.blockIndex, gc.maintainer_.directExpandBySync.load(std::memory_order_relaxed) ? "sync" :
+                                                                                                         "async",
+                      meta.sizeKb, resident, usedBlocks, static_cast<unsigned long>(allocatedBytes));
         return UBS_OK;
     }
 
@@ -487,6 +500,7 @@ Result Maintainer::RequestExpandMini(FixedGlobalCache &gc, ExpandWait wait) noex
         return UBS_ERROR;
     }
     miniExpandPending = true;
+    miniExpandBySync.store(wait == ExpandWait::Sync, std::memory_order_relaxed);
     lock.unlock();
     UBS_VLOG_DEBUG("[IOBUF_POOL] expand mini requested (sync=%d)", wait == ExpandWait::Sync ? 1 : 0);
     cv.notify_one();
@@ -512,6 +526,7 @@ Result Maintainer::RequestExpandDirect(FixedGlobalCache &gc, ExpandWait wait) no
         return UBS_ERROR;
     }
     directExpandPending = true;
+    directExpandBySync.store(wait == ExpandWait::Sync, std::memory_order_relaxed);
     lock.unlock();
     UBS_VLOG_DEBUG("[IOBUF_POOL] expand direct requested (sync=%d)", wait == ExpandWait::Sync ? 1 : 0);
     cv.notify_one();
