@@ -244,10 +244,9 @@ ALWAYS_INLINE void BatchFree(UrmaDataMeta *m) noexcept
 }
 
 /*
- * Fixed-size object pool for UrmaRxOps::DataSlot nodes. A DataSlot is an intrusive linked-list
- * node (~48B) that must fit the 64B mini block of the shared ObjectGlobalCache. This replaces the
- * former 256-entry inline array (16KB per connection) so that idle connections hold no slot memory
- * and active ones hold only as many nodes as there are in-flight messages.
+ * Fixed-size object pool for UrmaRxOps::DataSlot nodes. A DataSlot must fit (and now exactly
+ * fills) the 64B mini block of the shared ObjectGlobalCache, so new fields need another home;
+ * this replaces the former 256-entry inline array (16KB per connection).
  */
 class UrmaDataSlotPool {
 public:
@@ -281,7 +280,7 @@ ALWAYS_INLINE Result UrmaDataSlotPool::Init() noexcept
 
     ObjectPoolOptions options;
     options.block_size_mb = 2;
-    options.mini_block_size_bytes = 64; /* must hold one DataSlot (~48B) */
+    options.mini_block_size_bytes = 64; /* must hold one DataSlot (64B) */
     options.tc_batch_alloc_count = 128;
 
     auto tmp_gc = MakeRef<ObjectGlobalCache>("UrmaDataSlotPool", options);

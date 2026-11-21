@@ -64,6 +64,7 @@ const char *FlowControlModeToStr(FlowControlMode mode)
 #define ENV_UBS_FLOW_CONTROL "UBS_FLOW_CONTROL"
 #define ENV_UBS_RX_CREDIT_READ_WRS "UBS_RX_CREDIT_READ_WRS"
 #define ENV_URMA_CTRL_CHANNEL_MODE "UBS_CTRL_CHANNEL_MODE"
+#define ENV_UBS_RX_CREDIT_BYTES "UBS_RX_CREDIT_BYTES"
 
 std::string UrmaSetting::UBS_DEV_NAME = "";
 std::string UrmaSetting::UBS_DEV_EID;
@@ -119,10 +120,19 @@ uint32_t UrmaSetting::UBS_TX_MERGE_MAX_IOVCNT =
     8; /* merge 模式: writev iov 个数下限, 小于则跳过 merge 回退 threshold 原始流程 */
 uint32_t UrmaSetting::UBS_RX_MAX_IN_FLIGHT =
     256; /* rx reorder window bound; must exceed max ctrl msgs per send_buf (cap/alloc_unit) or the overflow path drops events */
-/* Flow control defaults to none: opt in with UBS_FLOW_CONTROL=rx_fc (all connections'
- * in-flight READ WRs then share one credit pool; auto-disabled under busy_poll). */
-FlowControlMode UrmaSetting::UBS_FLOW_CONTROL = FlowControlMode::NONE;
-uint32_t UrmaSetting::UBS_RX_CREDIT_READ_WRS = 256;
+/* Flow control defaults to rx_fc (all connections' in-flight READ WRs share one credit pool);
+ * opt out with UBS_FLOW_CONTROL=none. Auto-disabled with a warning under busy_poll, where the
+ * poller never blocks and therefore cannot be woken. */
+FlowControlMode UrmaSetting::UBS_FLOW_CONTROL = FlowControlMode::RX_FC;
+/* WR side of the same credit pool: bounds outstanding READ WRs, which the byte window cannot
+ * express for small packets (8MiB/128B would admit ~64K WRs). 2048 WRs leaves the process-level
+ * batch floor at limit/16 = 128 WRs while staying inside the per-connection JFS depth (8K);
+ * <8KB packets bind on this dimension first. */
+uint32_t UrmaSetting::UBS_RX_CREDIT_READ_WRS = 2048;
+/* In-flight READ byte window (memory-side bound of the same credit pool). 8MiB keeps the
+ * receive-side block working set bounded regardless of message size; the WR limit above
+ * remains the SQ-occupancy safety net. */
+uint64_t UrmaSetting::UBS_RX_CREDIT_BYTES = 8ULL * 1024 * 1024;
 EpollHandleMode UrmaSetting::UBS_EPOLL_MODE = POLLER;
 UrmaJettyType UrmaSetting::UBS_JETTY_POOL_MODE = JETTY_TYPE_SHARED; /* env "dedicated" | "shared", RC forces dedicated */
 uint32_t UrmaSetting::UBS_JETTY_POOL_SHARED_TX_COUNT = 128;      /* shared pool send pJetty count */
@@ -169,6 +179,7 @@ void UrmaSetting::Init() noexcept
         {"UBS_CTRL_CHANNEL_MODE", UBS_CTRL_CHANNEL_MODE == CtrlChannelMode::ISOLATED ? "isolated" : "shared"},
         {"UBS_FLOW_CONTROL", FlowControlModeToStr(UBS_FLOW_CONTROL)},
         {"UBS_RX_CREDIT_READ_WRS", std::to_string(UBS_RX_CREDIT_READ_WRS)},
+        {"UBS_RX_CREDIT_BYTES", std::to_string(UBS_RX_CREDIT_BYTES)},
     };
     for (const auto &item : config_items) {
         UBS_VLOG_DEBUG("urma config: %s=%s", item.first, item.second.c_str());
@@ -211,7 +222,8 @@ void UrmaSetting::AddRules()
                                {ENV_UBS_COMPOSE_SEND_BUF_UNITS, false, 1, 511},
                                {ENV_UBS_COMPOSE_LARGE_64K_UNITS, false, 4, 64},
                                {ENV_URMA_RX_MAX_IN_FLIGHT, false, 1, 65536},
-                               {ENV_UBS_RX_CREDIT_READ_WRS, false, 64, 32 * 1024},
+                               {ENV_UBS_RX_CREDIT_READ_WRS, false, 64, 8 * 1024},
+                               {ENV_UBS_RX_CREDIT_BYTES, false, 1024 * 1024, 1024L * 1024 * 1024},
                                {ENV_UBS_TX_MERGE_MAX_IOVCNT, false, 1, 65536},
                                {ENV_URMA_JETTY_POOL_SHARED_TX_COUNT, false, 1, SHARED_TX_COUNT_MAX},
                                {ENV_URMA_JETTY_POOL_SHARED_RX_COUNT, false, 4, SHARED_RX_COUNT_MAX}};
@@ -321,6 +333,9 @@ Result UrmaSetting::LoadEnv()
     }
     if (GS::GetEnvAndValidate(ENV_UBS_RX_CREDIT_READ_WRS, int64_env_value)) {
         UBS_RX_CREDIT_READ_WRS = static_cast<uint32_t>(int64_env_value);
+    }
+    if (GS::GetEnvAndValidate(ENV_UBS_RX_CREDIT_BYTES, int64_env_value)) {
+        UBS_RX_CREDIT_BYTES = static_cast<uint64_t>(int64_env_value);
     }
     if (GS::GetEnvAndValidate("UBS_BUF_EXPAND_SIZE_MB", int64_env_value)) {
         UBS_BUF_BLOCK_SIZE_MB = static_cast<uint16_t>(int64_env_value);
