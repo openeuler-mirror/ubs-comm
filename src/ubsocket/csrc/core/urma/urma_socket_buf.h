@@ -38,8 +38,6 @@ public:
     static constexpr uint64_t kChunkSize = 64;
     /** Maximum capacity (4MB) */
     static constexpr uint64_t kMaxCapacity = 4 * 1024 * 1024;
-    /** Bitmap array size (computed from max capacity) */
-    static constexpr uint64_t kMaxChunks = kMaxCapacity / kChunkSize;
 
     virtual ~UrmaSockBuf() = 0;
 
@@ -123,7 +121,7 @@ public:
      */
     explicit UrmaSockRingBuf(uint64_t capacity);
 
-    ~UrmaSockRingBuf() override = default;
+    ~UrmaSockRingBuf() override;
 
     bool Allocate(uint64_t size, uint64_t &offset) noexcept override;
     uint64_t Allocate(uint64_t minSize, uint64_t maxSize, uint64_t &offset) noexcept override;
@@ -171,8 +169,8 @@ private:
     const uint64_t cap_mask_;
     const uint64_t num_chunks_;
 
-    // ---- Bitmap (reclaimer exclusive read/write, cache line 4+) ----
-    alignas(64) uint64_t bitmap_[UrmaSockBuf::kMaxChunks / 64];
+    // ---- Bitmap (reclaimer exclusive read/write), sized to num_chunks_ at construction ----
+    uint64_t *bitmap_ = nullptr; /* 64B-aligned, allocated by posix_memalign in the constructor */
 
     friend class UrmaSockContinuousBuf;
 };
@@ -313,7 +311,8 @@ public:
      */
     explicit UrmaSockContinuousBuf(UrmaSockBuf *base, uintptr_t addr) noexcept
         : base_{static_cast<UrmaSockRingBuf *>(base)},
-          capacity_{base->Capacity()}, start_addr_{addr}
+          capacity_{base->Capacity()},
+          start_addr_{addr}
     {
         pthread_spin_init(&lock_, 0);
     }
@@ -346,7 +345,7 @@ private:
         uint64_t offset;
         uint64_t size;
 
-        LaterReleaseNode() noexcept: next{nullptr}, offset{0}, size{0} {}
+        LaterReleaseNode() noexcept : next{nullptr}, offset{0}, size{0} {}
         LaterReleaseNode(uint64_t o, uint64_t s) noexcept : next{nullptr}, offset{o}, size{s} {}
     };
 
