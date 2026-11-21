@@ -108,7 +108,7 @@ void UpdateTimespec(struct timespec *t, uint64_t ms)
 
 void UrmaAliveManager::RunInThread()
 {
-    pthread_setname_np(pthread_self(), "ub_keep_alive");
+    pthread_setname_np(pthread_self(), "ubs_keepalive");
     struct timespec exceptTime;
     // 初始化wait超时时间
     clock_gettime(CLOCK_REALTIME, &exceptTime);
