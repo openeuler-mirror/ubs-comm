@@ -880,9 +880,10 @@ void UrmaBackend::HandleErrorCqe(urma_cr_t *cr)
             }
             urma_sock->NotifySocketReadable();
             UBS_VLOG_WARN("handle error cr for channel broken: status=%u, user_ctx=0x%lx, op_code=%u, flag=0x%hhx, "
-                          "fd=%d, sender_type=%d, conn_id=%lu",
+                          "fd=%d, sender_type=%d, conn_id=%lu, seqNo=%u",
                           cr->status, cr->user_ctx, cr->opcode, cr->flag.value, sock_fd,
-                          static_cast<int>(cr_context.type), (unsigned long)urma_sock->GetConnId());
+                          static_cast<int>(cr_context.type), (unsigned long)urma_sock->GetConnId(),
+                          static_cast<unsigned>(cr_context.seq_no));
             break;
         }
 
@@ -907,9 +908,10 @@ void UrmaBackend::HandleErrorCqe(urma_cr_t *cr)
             LibcApi::shutdown(urma_sock->Fd(), SHUT_RD);
             urma_sock->NotifySocketReadable();
             UBS_VLOG_WARN("handle error cr for channel broken: status=%u, user_ctx=0x%lx, op_code=%u, flag=0x%hhx, "
-                          "fd=%d, sender_type=%d, conn_id=%lu",
+                          "fd=%d, sender_type=%d, conn_id=%lu, seqNo=%u",
                           cr->status, cr->user_ctx, cr->opcode, cr->flag.value, sock_fd,
-                          static_cast<int>(cr_context.type), (unsigned long)urma_sock->GetConnId());
+                          static_cast<int>(cr_context.type), (unsigned long)urma_sock->GetConnId(),
+                          static_cast<unsigned>(cr_context.seq_no));
             break;
         }
 
