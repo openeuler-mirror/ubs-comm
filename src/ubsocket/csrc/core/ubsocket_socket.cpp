@@ -310,7 +310,8 @@ void SocketBase::DeferEpollAdd(EventPoll *ep, uint32_t events, const epoll_data_
         return;
     }
     pending_ops_->Set(ep, events, data);
-    /* 写后读：若收尾已切终态，则自行消费 pending（与收尾的读后写构成双重检查） */
+    /* write-then-read: if the finish path already switched to the final state, consume the pending
+     * entry here (forms the double check with the finish path's read-then-write) */
     if (state_ != SOCK_STAT_CONNECTING) {
         RegisterPendingEpollAdd();
     }
@@ -339,7 +340,8 @@ void SocketBase::RegisterPendingEpollAdd()
     EventPoll *ep = nullptr;
     uint32_t events = 0;
     epoll_data_t data = {};
-    /* 应用尚未 ADD 或已被消费，无需注册；Take 内已清空，避免重入 EEXIST */
+    /* nothing pending (application has not ADDed yet, or it was already consumed): no need to
+     * register; Take has cleared it to avoid re-entry EEXIST */
     if (!pending_ops_->Take(ep, events, data)) {
         return;
     }

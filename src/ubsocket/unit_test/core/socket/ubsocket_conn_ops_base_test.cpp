@@ -436,7 +436,8 @@ protected:
         sock_ = MakeRef<urma::UrmaSocket>(TEST_FD);
         sock_->recv_buf_addr_ = 0;
         sock_->send_buf_addr_ = 0;
-        /* 正式代码在 Initialize() 中按异步建链模式创建，UT 直接构造时手动补上 */
+        /* production code creates it in Initialize() for async connect mode; the UT builds the
+         * socket directly, so add it manually */
         sock_->pending_ops_ = new PendingConnectOps();
     }
 
@@ -483,7 +484,7 @@ TEST_F(SocketPendingEpollTest, DeferEpollAdd_NotConnecting_RegistersImmediately)
 
 TEST_F(SocketPendingEpollTest, RegisterPendingEpollAdd_NoPending_NoOp)
 {
-    sock_->RegisterPendingEpollAdd(); /* 无待注册项直接返回 */
+    sock_->RegisterPendingEpollAdd(); /* nothing pending: returns directly */
 }
 
 TEST_F(SocketPendingEpollTest, RegisterPendingEpollAdd_WithPending_RegistersAndClears)

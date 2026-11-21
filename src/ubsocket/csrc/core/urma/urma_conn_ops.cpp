@@ -194,14 +194,6 @@ bool UrmaConnOps::DegradeToTcp(SocketCreateType create_type)
     }
     raw->create_type_ = create_type;
     ArraySet<Socket>::GetInstance().OverrideItem(fd_, raw.Get());
-
-    if (GlobalSetting::UBS_TRACE_ENABLED) {
-        auto *sockBase = RefStaticCastToRaw<SocketBase>(sock_);
-        if (sockBase != nullptr) {
-            sockBase->GetStatsMgr()->UpdateTraceStats(Statistics::StatsMgr::CONN_COUNT, 1);
-            sockBase->GetStatsMgr()->UpdateTraceStats(Statistics::StatsMgr::ACTIVE_OPEN_COUNT, 1);
-        }
-    }
     UBS_VLOG_INFO("ubsocket is degraded to TCP.\n");
     return true;
 }
@@ -226,15 +218,12 @@ void UrmaConnOps::OnConnDone()
     }
     sock_->create_type_ = SOCK_CREATE_TYPE_CONNECT;
     sock_->State(SOCK_STAT_ESTABLISHED);
-    if (GlobalSetting::UBS_TRACE_ENABLED) {
-        sockBase->GetStatsMgr()->UpdateTraceStats(Statistics::StatsMgr::CONN_COUNT, 1);
-        sockBase->GetStatsMgr()->UpdateTraceStats(Statistics::StatsMgr::ACTIVE_OPEN_COUNT, 1);
-    }
 
     /* 连接已就绪可写：先置 writable_ready_，延迟注册时据此补投 EPOLLOUT（应用尚未 ADD 则维持该标志） */
     sockBase->SetWritableReady(true);
     sockBase->RegisterPendingEpollAdd();
-    /* 建链结束：仅建链期使用的延迟注册对象与 acceptor_/connector_ 立即释放 */
+    /* connect finished: release the deferred-registration object and acceptor_/connector_ that are
+     * only used during connect */
     sockBase->ReleaseConnObjects();
 }
 

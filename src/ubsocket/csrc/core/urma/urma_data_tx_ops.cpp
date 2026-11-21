@@ -283,12 +283,6 @@ ssize_t UrmaTxOps::WriteVOnce(const SocketPtr &sock, const struct iovec *iov, in
      * per batch and send_buf slots are freed by per-batch acks, avoiding first-message latency
      * dragged by a whole-list pull and long occupation of the send ring */
     const ssize_t ret = ExecuteTxPlan(sock, plan_iov, plan, flags);
-
-    if (ret > 0 && GlobalSetting::UBS_TRACE_ENABLED) {
-        SocketBasePtr sockptr = RefConvert<Socket, SocketBase>(sock);
-        sockptr->GetStatsMgr()->UpdateTraceStats(Statistics::StatsMgr::TX_PACKET_COUNT, 1);
-        sockptr->GetStatsMgr()->UpdateTraceStats(Statistics::StatsMgr::TX_BYTE_COUNT, ret);
-    }
     return ret;
 }
 

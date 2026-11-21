@@ -62,7 +62,7 @@ public:
         }
     }
 
-    /* 取出并清空；返回 false 表示没有待注册项 */
+    /* Take out and clear the pending entry; returns false when nothing is pending */
     bool Take(EventPoll *&ep, uint32_t &events, epoll_data_t &data)
     {
         std::lock_guard<std::mutex> lock(mutex_);
@@ -96,10 +96,10 @@ private:
         data_ = {};
     }
 
-    mutable std::mutex mutex_; /* 保护以下建链期暂存信息 */
-    EventPoll *ep_ = nullptr;  /* 应用调用 epoll_ctl(ADD) 时使用的 epoll */
-    uint32_t events_ = 0;      /* 应用关注的 events */
-    epoll_data_t data_ = {};   /* 应用关注的 data */
+    mutable std::mutex mutex_; /* protects the pending entry below */
+    EventPoll *ep_ = nullptr;  /* epoll used by the application's epoll_ctl(ADD) */
+    uint32_t events_ = 0;      /* events the application is interested in */
+    epoll_data_t data_ = {};   /* data the application passed in */
 };
 
 class SocketBase : public Socket {
@@ -124,7 +124,6 @@ public:
         if (type == SocketType::SOCK_TYPE_TCP) {
             return;
         }
-        stats_mgr_.InitStatsMgr();
         if (GlobalSetting::ClientAsyncConnectEnabled()) {
             pending_ops_ = new (std::nothrow) PendingConnectOps();
             if (UNLIKELY(pending_ops_ == nullptr)) {
@@ -199,7 +198,8 @@ public:
     void NotifyConnectFailed();
 
     /*
-     * 建链收尾：释放仅建链期使用的延迟注册对象，并把 acceptor_/connector_ 置空释放。
+     * Connect finish: release the deferred-registration object that is only used during connect,
+     * and release acceptor_/connector_ (set to nullptr after free).
      */
     void ReleaseConnObjects();
 
@@ -214,10 +214,6 @@ public:
     {
         return &tx_;
     }
-    Statistics::StatsMgr *GetStatsMgr()
-    {
-        return &stats_mgr_;
-    }
 
 protected:
     virtual int DoNotifyWritable();
@@ -231,9 +227,8 @@ protected:
     DataRx rx_;                              /* take charge of receive */
     Acceptor *acceptor_ = nullptr;           /* acceptor of ubsocket */
     Connector *connector_ = nullptr;         /* connector of ubsocket */
-    PendingConnectOps* pending_ops_ = nullptr; /* 仅异步建链模式创建 */
+    PendingConnectOps* pending_ops_ = nullptr; /* created only in async connect mode */
     std::atomic<uint32_t> events_{0};        /* 上层关注的 epoll events 事件 */
-    Statistics::StatsMgr stats_mgr_ = {};    /* socket统计信息 */
     std::atomic<bool> writable_ready_{true}; /* 为 true 表示已经接收到对端的流控回复报文，可写 */
 
     friend class DataTx;

@@ -198,11 +198,6 @@ int Connector::Connect(SocketPtr &sock, const struct sockaddr *address, socklen_
     connector_ops_->conn_info.type_fd = 1;
     sock->create_type_ = SOCK_CREATE_TYPE_CONNECT;
 
-    if (GlobalSetting::UBS_TRACE_ENABLED) {
-        sockBase->GetStatsMgr()->UpdateTraceStats(Statistics::StatsMgr::CONN_COUNT, 1);
-        sockBase->GetStatsMgr()->UpdateTraceStats(Statistics::StatsMgr::ACTIVE_OPEN_COUNT, 1);
-    }
-
     PROF_END(CORE_CONNECT, !ret);
     return ret;
 }

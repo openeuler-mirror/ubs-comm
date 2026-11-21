@@ -138,7 +138,8 @@ int Acceptor::AcceptOne(const SocketPtr &sock, struct sockaddr *address, socklen
         if (sock_obj != nullptr && sock_obj->Type() != SocketType::SOCK_TYPE_TCP) {
             UBS_VLOG_TRACE("accept on socket(%d) raw tcp connected fd=%d array set exist", sock->Fd(), fd);
             auto sockBase = RefStaticCastToRaw<SocketBase>(sock_obj);
-            /* 建链收尾后 acceptor_ 已释放，陈旧 socket 对象可能残留于 ArraySet，需判空 */
+            /* acceptor_ may already be released after connect finish while a stale socket object
+             * remains in ArraySet, so check for null */
             if (sockBase != nullptr && sockBase->acceptor_ != nullptr) {
                 sockBase->acceptor_->acceptor_ops_->conn_info.peer_ip = peerIp;
                 sockBase->acceptor_->acceptor_ops_->conn_info.peer_fd = fd;
@@ -410,12 +411,10 @@ Result Acceptor::DoAccept(int new_fd, const std::string &peerIp)
 
     new_socket_obj->create_type_ = SOCK_CREATE_TYPE_ACCEPT;
     newSocket->acceptor_->acceptor_ops_->conn_info.create_time = std::chrono::system_clock::now();
-    /* 握手完成：仅建链期使用的延迟注册对象与 acceptor_/connector_ 立即释放 */
+    /* handshake done: release the deferred-registration object and acceptor_/connector_ that are
+     * only used during connect */
     newSocket->ReleaseConnObjects();
 
-    if (GlobalSetting::UBS_TRACE_ENABLED) {
-        newSocket->GetStatsMgr()->UpdateTraceStats(Statistics::StatsMgr::CONN_COUNT, 1);
-    }
     //TODO: 优化建链成功的打印日志
     UBS_VLOG_TRACE("UB connection has been successfully established new fd: %d\n", new_fd);
     PROF_END(CORE_ACCEPT, true);
