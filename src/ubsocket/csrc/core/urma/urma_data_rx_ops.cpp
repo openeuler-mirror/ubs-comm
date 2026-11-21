@@ -1062,6 +1062,10 @@ void UrmaRxOps::BuildReadWrs(const SocketPtr &sock, uint32_t data_count, uint64_
         src_sge.tseg = nullptr;
         src_sge.user_tseg = &urma_sock->remote_user_tseg;
 
+        if (UNLIKELY(src_sge.user_tseg->token_id == 0)) {
+            UBS_VLOG_ERR("BuildReadWrs user_tseg->token_id is zero.");
+        }
+
         dst_sge.addr = reinterpret_cast<uintptr_t>(local_block->data) + local_offset;
         dst_sge.len = seg_size;
         dst_sge.tseg = ctx.allocator->get_local_target_seg(ctx.urma_sock->GetContext(),
@@ -1243,6 +1247,10 @@ void UrmaRxOps::BuildComposeReadWrs(const SocketPtr &sock, const std::vector<Com
             src.len = static_cast<uint32_t>(n);
             src.tseg = nullptr;
             src.user_tseg = &urma_sock->remote_user_tseg;
+
+            if (UNLIKELY(src.user_tseg->token_id == 0)) {
+                UBS_VLOG_ERR("BuildComposeReadWrs user_tseg->token_id is zero.");
+            }
             dst.addr = reinterpret_cast<uintptr_t>(local_block->data) + in_block;
             dst.len = static_cast<uint32_t>(n);
             dst.tseg = ctx.allocator->get_local_target_seg(ctx.urma_sock->GetContext(),

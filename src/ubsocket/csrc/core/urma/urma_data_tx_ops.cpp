@@ -350,6 +350,10 @@ void UrmaTxOps::SetupSgeContext(const UrmaSocketPtr &sock, uint64_t buf_offset, 
     ctx.dst_sges[0].tseg = nullptr;
     ctx.dst_sges[0].user_tseg = &urma_sock->remote_user_tseg;
 
+    if (UNLIKELY(ctx.dst_sges[0].user_tseg->token_id == 0)) {
+        UBS_VLOG_ERR("SetupSgeContext user_tseg->token_id is zero.");
+    }
+
     ctx.src_sg = {.sge = ctx.src_sges.data(), .num_sge = 1};
     ctx.dst_sg = {.sge = ctx.dst_sges.data(), .num_sge = 1};
 }
