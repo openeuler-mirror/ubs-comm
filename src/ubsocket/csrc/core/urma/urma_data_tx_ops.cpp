@@ -156,6 +156,9 @@ void FinalizeComposeBlockRefs(std::vector<BlockRef> *&refs_ptr, std::vector<Bloc
     if (large_idx == 0) {
         delete refs_ptr;
         refs_ptr = nullptr;
+        /* All-inline compose carries no refs: stamp the in-flight sentinel or
+         * ValidateAckSlot would treat the 0 slot head as idle and drop the ack */
+        head->user_ctx = URMA_INLINE_USER_CTX_SENTINEL;
         return;
     }
     refs.resize(large_idx);

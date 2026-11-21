@@ -682,9 +682,10 @@ UrmaMessageHead *UrmaSocket::ValidateAckSlot(const WriteImmData &imm, bool expec
                      static_cast<unsigned long>(imm.ubsocket.seq), static_cast<unsigned long long>(send_offset));
         return nullptr;
     }
-    /* Misrouted ack: opcode routing is one-to-one, so an in-flight flag type that does
-     * not match this path means the peer stamped the wrong opcode */
-    if (UNLIKELY((user_ctx_out == URMA_INLINE_USER_CTX_SENTINEL) == expect_refs)) {
+    /* Misrouted ack: opcode routing is one-to-one. POST_WRITE legitimately carries
+     * both in-flight forms (sentinel = all-inline compose, real pointer = large
+     * message), so only the in-band path rejects the pointer form here. */
+    if (UNLIKELY(!expect_refs && user_ctx_out != URMA_INLINE_USER_CTX_SENTINEL)) {
         UBS_VLOG_ERR("socket(%d) drop ack: seq(%lu) offset(%llu) misplaced user_ctx", raw_socket_,
                      static_cast<unsigned long>(imm.ubsocket.seq), static_cast<unsigned long long>(send_offset));
         return nullptr;
@@ -719,21 +720,25 @@ void UrmaSocket::HandlePostWrite(const WriteImmData &imm)
         const auto trace_time = head->trace_time;
         PROF_RECORD(URMA_FULL_IO_LARGE, ubsocket_get_timeNs() - trace_time, true);
     }
-    auto *block_refs_ptr = reinterpret_cast<std::vector<BlockRef> *>(user_ctx);
+    /* Sentinel = all-inline compose: no block refs to return, the slot release below
+     * completes the ack; a real pointer is the large-message refs vector */
+    if (user_ctx != URMA_INLINE_USER_CTX_SENTINEL) {
+        auto *block_refs_ptr = reinterpret_cast<std::vector<BlockRef> *>(user_ctx);
+        for (auto &block_ref : *block_refs_ptr) {
+            block_ref.block->DecRef();
+        }
+        delete block_refs_ptr;
+    }
     /* Relaxed is enough: this poller thread is the only reader of the in-flight flag;
      * cross-thread ordering with slot reuse is enforced by the ring accounting Release.
      * After Release the slot may be reused by the write thread, so head must not be
-     * accessed past this point (block_refs_ptr is a local copy of the pointer value) */
+     * accessed past this point */
     __atomic_store_n(&head->user_ctx, 0, __ATOMIC_RELAXED);
     const uint64_t send_offset = reinterpret_cast<uintptr_t>(head) - send_buf_addr_;
     if (send_buf_ != nullptr && head->message_size > 0) {
         send_buf_->Release(send_offset, head->message_size);
         NotifyWritable(); /* wake blocking writev waiters */
     }
-    for (auto &block_ref : *block_refs_ptr) {
-        block_ref.block->DecRef();
-    }
-    delete block_refs_ptr;
 }
 
 void UrmaSocket::HandleWriteInBand(const WriteImmData &imm)
