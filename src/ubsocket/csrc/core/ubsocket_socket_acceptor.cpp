@@ -138,9 +138,13 @@ int Acceptor::AcceptOne(const SocketPtr &sock, struct sockaddr *address, socklen
         if (sock_obj != nullptr && sock_obj->Type() != SocketType::SOCK_TYPE_TCP) {
             UBS_VLOG_TRACE("accept on socket(%d) raw tcp connected fd=%d array set exist", sock->Fd(), fd);
             auto sockBase = RefStaticCastToRaw<SocketBase>(sock_obj);
-            sockBase->acceptor_->acceptor_ops_->conn_info.peer_ip = peerIp;
-            sockBase->acceptor_->acceptor_ops_->conn_info.peer_fd = fd;
-            sockBase->acceptor_->acceptor_ops_->conn_info.create_time = std::chrono::system_clock::now();
+            /* acceptor_ may already be released after connect finish while a stale socket object
+             * remains in ArraySet, so check for null */
+            if (sockBase != nullptr && sockBase->acceptor_ != nullptr) {
+                sockBase->acceptor_->acceptor_ops_->conn_info.peer_ip = peerIp;
+                sockBase->acceptor_->acceptor_ops_->conn_info.peer_fd = fd;
+                sockBase->acceptor_->acceptor_ops_->conn_info.create_time = std::chrono::system_clock::now();
+            }
         }
     }
     if (fd < 0) {
@@ -407,10 +411,10 @@ Result Acceptor::DoAccept(int new_fd, const std::string &peerIp)
 
     new_socket_obj->create_type_ = SOCK_CREATE_TYPE_ACCEPT;
     newSocket->acceptor_->acceptor_ops_->conn_info.create_time = std::chrono::system_clock::now();
+    /* handshake done: release the deferred-registration object and acceptor_/connector_ that are
+     * only used during connect */
+    newSocket->ReleaseConnObjects();
 
-    if (GlobalSetting::UBS_TRACE_ENABLED) {
-        newSocket->GetStatsMgr()->UpdateTraceStats(Statistics::StatsMgr::CONN_COUNT, 1);
-    }
     //TODO: 优化建链成功的打印日志
     UBS_VLOG_TRACE("UB connection has been successfully established new fd: %d\n", new_fd);
     PROF_END(CORE_ACCEPT, true);
@@ -479,14 +483,7 @@ int Acceptor::Listen(int backlog)
     return 0;
 }
 
-Acceptor::~Acceptor()
-{
-    if (GlobalSetting::UBS_TRACE_ENABLED) {
-        Statistics::StatsMgr::SubMConnCount();
-    }
-    /* wakeup_event_ (a member destroyed after this struct) unregisters itself in CleanUp;
-     * leftover ready_queue fds and lock destruction are handled by AsyncAcceptInfo::~AsyncAcceptInfo */
-}
+Acceptor::~Acceptor() {}
 
 Acceptor::AsyncAcceptInfo::~AsyncAcceptInfo()
 {

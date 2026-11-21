@@ -731,11 +731,6 @@ ssize_t UrmaRxOps::ReadV(const SocketPtr &sock, const struct iovec *iov, int iov
     }
 
     const ssize_t result = ReadVOnce(sock, iov, iovcnt, flags);
-    if (result > 0 && GlobalSetting::UBS_TRACE_ENABLED) {
-        SocketBasePtr sockptr = RefConvert<Socket, SocketBase>(sock);
-        sockptr->GetStatsMgr()->UpdateTraceStats(Statistics::StatsMgr::RX_PACKET_COUNT, 1);
-        sockptr->GetStatsMgr()->UpdateTraceStats(Statistics::StatsMgr::RX_BYTE_COUNT, result);
-    }
     return result;
 }
 

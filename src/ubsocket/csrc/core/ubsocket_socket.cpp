@@ -306,54 +306,44 @@ int SocketBase::ConnectAsync(SocketPtr &sock, const struct sockaddr *address, so
 
 void SocketBase::DeferEpollAdd(EventPoll *ep, uint32_t events, const epoll_data_t &data)
 {
-    bool need_register = false;
-    {
-        std::lock_guard<std::mutex> lock(pending_epoll_mutex_);
-        pending_epoll_ = ep;
-        pending_epoll_events_ = events;
-        pending_epoll_data_ = data;
-        /* 写后读：若收尾已切终态，则自行消费 pending（与收尾的读后写构成双重检查） */
-        need_register = (state_ != SOCK_STAT_CONNECTING);
+    if (UNLIKELY(pending_ops_ == nullptr)) {
+        return;
     }
-    if (need_register) {
+    pending_ops_->Set(ep, events, data);
+    /* write-then-read: if the finish path already switched to the final state, consume the pending
+     * entry here (forms the double check with the finish path's read-then-write) */
+    if (state_ != SOCK_STAT_CONNECTING) {
         RegisterPendingEpollAdd();
     }
 }
 
 void SocketBase::UpdatePendingEpoll(uint32_t events, const epoll_data_t &data)
 {
-    std::lock_guard<std::mutex> lock(pending_epoll_mutex_);
-    if (pending_epoll_ != nullptr) {
-        pending_epoll_events_ = events;
-        pending_epoll_data_ = data;
+    if (pending_ops_ != nullptr) {
+        pending_ops_->Update(events, data);
     }
 }
 
 void SocketBase::ClearPendingEpoll()
 {
-    std::lock_guard<std::mutex> lock(pending_epoll_mutex_);
-    pending_epoll_ = nullptr;
-    pending_epoll_events_ = 0;
-    pending_epoll_data_ = {};
+    if (pending_ops_ != nullptr) {
+        pending_ops_->Clear();
+    }
 }
 
 void SocketBase::RegisterPendingEpollAdd()
 {
+    if (UNLIKELY(pending_ops_ == nullptr)) {
+        return;
+    }
+
     EventPoll *ep = nullptr;
     uint32_t events = 0;
     epoll_data_t data = {};
-    {
-        std::lock_guard<std::mutex> lock(pending_epoll_mutex_);
-        if (pending_epoll_ == nullptr) {
-            return; /* 应用尚未 ADD，无需注册 */
-        }
-        ep = pending_epoll_;
-        events = pending_epoll_events_;
-        data = pending_epoll_data_;
-        /* 先清，避免重入 EEXIST；此时 ArraySet[fd] 已是最终类型（UB/降级 TCP/失败） */
-        pending_epoll_ = nullptr;
-        pending_epoll_events_ = 0;
-        pending_epoll_data_ = {};
+    /* nothing pending (application has not ADDed yet, or it was already consumed): no need to
+     * register; Take has cleared it to avoid re-entry EEXIST */
+    if (!pending_ops_->Take(ep, events, data)) {
+        return;
     }
 
     struct epoll_event ev = {};
@@ -364,13 +354,28 @@ void SocketBase::RegisterPendingEpollAdd()
 
 void SocketBase::NotifyConnectFailed()
 {
-    {
-        std::lock_guard<std::mutex> lock(pending_epoll_mutex_);
-        if (pending_epoll_ != nullptr) {
-            pending_epoll_events_ |= EPOLLERR;
-        }
+    if (pending_ops_ != nullptr) {
+        pending_ops_->MarkError();
     }
     RegisterPendingEpollAdd();
+}
+
+void SocketBase::ReleaseConnObjects()
+{
+    if (acceptor_ != nullptr) {
+        delete acceptor_;
+        acceptor_ = nullptr;
+    }
+
+    if (connector_ != nullptr) {
+        delete connector_;
+        connector_ = nullptr;
+    }
+
+    if (pending_ops_ != nullptr) {
+        delete pending_ops_;
+        pending_ops_ = nullptr;
+    }
 }
 
 int SocketBase::GetSockOpt(int fd, int level, int optname, void *optval, socklen_t *optlen)

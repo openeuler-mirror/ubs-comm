@@ -436,6 +436,9 @@ protected:
         sock_ = MakeRef<urma::UrmaSocket>(TEST_FD);
         sock_->recv_buf_addr_ = 0;
         sock_->send_buf_addr_ = 0;
+        /* production code creates it in Initialize() for async connect mode; the UT builds the
+         * socket directly, so add it manually */
+        sock_->pending_ops_ = new PendingConnectOps();
     }
 
     void TearDown() override
@@ -458,8 +461,10 @@ TEST_F(SocketPendingEpollTest, DeferEpollAdd_Connecting_OnlyRecordsPending)
 
     sock_->DeferEpollAdd(&ep, EPOLLIN | EPOLLOUT, data);
     EXPECT_EQ(0, ep.ctl_calls); /* 未注册内核 */
-    EXPECT_EQ(EPOLLIN | EPOLLOUT, sock_->pending_epoll_events_);
-    EXPECT_EQ(static_cast<EventPoll *>(&ep), sock_->pending_epoll_);
+    ASSERT_NE(nullptr, sock_->pending_ops_);
+    EXPECT_TRUE(sock_->pending_ops_->Valid());
+    EXPECT_EQ(EPOLLIN | EPOLLOUT, sock_->pending_ops_->events_);
+    EXPECT_EQ(static_cast<EventPoll *>(&ep), sock_->pending_ops_->ep_);
 }
 
 TEST_F(SocketPendingEpollTest, DeferEpollAdd_NotConnecting_RegistersImmediately)
@@ -474,12 +479,12 @@ TEST_F(SocketPendingEpollTest, DeferEpollAdd_NotConnecting_RegistersImmediately)
     EXPECT_EQ(EPOLL_CTL_ADD, ep.last_op);
     EXPECT_EQ(TEST_FD, ep.last_fd);
     EXPECT_EQ(EPOLLIN, ep.last_event.events);
-    EXPECT_EQ(static_cast<EventPoll *>(nullptr), sock_->pending_epoll_);
+    EXPECT_FALSE(sock_->pending_ops_->Valid());
 }
 
 TEST_F(SocketPendingEpollTest, RegisterPendingEpollAdd_NoPending_NoOp)
 {
-    sock_->RegisterPendingEpollAdd(); /* pending_epoll_ == nullptr 直接返回 */
+    sock_->RegisterPendingEpollAdd(); /* nothing pending: returns directly */
 }
 
 TEST_F(SocketPendingEpollTest, RegisterPendingEpollAdd_WithPending_RegistersAndClears)
@@ -487,17 +492,14 @@ TEST_F(SocketPendingEpollTest, RegisterPendingEpollAdd_WithPending_RegistersAndC
     TestEventPoll ep(TEST_EPOLL_FD);
     epoll_data_t data;
     data.u32 = 77;
-    sock_->pending_epoll_ = &ep;
-    sock_->pending_epoll_events_ = EPOLLIN | EPOLLET;
-    sock_->pending_epoll_data_ = data;
+    sock_->pending_ops_->Set(&ep, EPOLLIN | EPOLLET, data);
 
     sock_->RegisterPendingEpollAdd();
     EXPECT_EQ(1, ep.ctl_calls);
     EXPECT_EQ(EPOLL_CTL_ADD, ep.last_op);
     EXPECT_EQ(TEST_FD, ep.last_fd);
     EXPECT_EQ(EPOLLIN | EPOLLET, static_cast<int>(ep.last_event.events));
-    EXPECT_EQ(static_cast<EventPoll *>(nullptr), sock_->pending_epoll_);
-    EXPECT_EQ(0u, sock_->pending_epoll_events_);
+    EXPECT_FALSE(sock_->pending_ops_->Valid());
 }
 
 TEST_F(SocketPendingEpollTest, UpdatePendingEpoll_WithPending_UpdatesEvents)
@@ -505,15 +507,14 @@ TEST_F(SocketPendingEpollTest, UpdatePendingEpoll_WithPending_UpdatesEvents)
     TestEventPoll ep(TEST_EPOLL_FD);
     epoll_data_t data;
     data.u64 = 1;
-    sock_->pending_epoll_ = &ep;
-    sock_->pending_epoll_events_ = EPOLLIN;
-    sock_->pending_epoll_data_ = data;
+    sock_->pending_ops_->Set(&ep, EPOLLIN, data);
 
     epoll_data_t new_data;
     new_data.u64 = 2;
     sock_->UpdatePendingEpoll(EPOLLOUT, new_data);
-    EXPECT_EQ(EPOLLOUT, sock_->pending_epoll_events_);
-    EXPECT_EQ(static_cast<uint64_t>(2), sock_->pending_epoll_data_.u64);
+    ASSERT_TRUE(sock_->pending_ops_->Valid());
+    EXPECT_EQ(EPOLLOUT, sock_->pending_ops_->events_);
+    EXPECT_EQ(static_cast<uint64_t>(2), sock_->pending_ops_->data_.u64);
 }
 
 TEST_F(SocketPendingEpollTest, ClearPendingEpoll_ResetsAll)
@@ -521,13 +522,10 @@ TEST_F(SocketPendingEpollTest, ClearPendingEpoll_ResetsAll)
     TestEventPoll ep(TEST_EPOLL_FD);
     epoll_data_t data;
     data.u64 = 3;
-    sock_->pending_epoll_ = &ep;
-    sock_->pending_epoll_events_ = EPOLLIN;
-    sock_->pending_epoll_data_ = data;
+    sock_->pending_ops_->Set(&ep, EPOLLIN, data);
 
     sock_->ClearPendingEpoll();
-    EXPECT_EQ(static_cast<EventPoll *>(nullptr), sock_->pending_epoll_);
-    EXPECT_EQ(0u, sock_->pending_epoll_events_);
+    EXPECT_FALSE(sock_->pending_ops_->Valid());
 }
 
 TEST_F(SocketPendingEpollTest, NotifyConnectFailed_MergesEpollErrAndRegisters)
@@ -535,11 +533,10 @@ TEST_F(SocketPendingEpollTest, NotifyConnectFailed_MergesEpollErrAndRegisters)
     TestEventPoll ep(TEST_EPOLL_FD);
     epoll_data_t data;
     data.u64 = 9;
-    sock_->pending_epoll_ = &ep;
-    sock_->pending_epoll_events_ = EPOLLIN | EPOLLOUT;
-    sock_->pending_epoll_data_ = data;
+    sock_->pending_ops_->Set(&ep, EPOLLIN | EPOLLOUT, data);
 
     sock_->NotifyConnectFailed();
     EXPECT_EQ(1, ep.ctl_calls);
     EXPECT_EQ(EPOLLIN | EPOLLOUT | EPOLLERR, static_cast<int>(ep.last_event.events));
+    EXPECT_FALSE(sock_->pending_ops_->Valid());
 }

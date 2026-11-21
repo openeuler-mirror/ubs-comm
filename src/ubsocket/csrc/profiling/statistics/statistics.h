@@ -221,7 +221,7 @@ public:
                 return;
             }
             data->socketId = fd;
-            static_cast<SocketBase *>(sock)->GetStatsMgr()->GetSocketCLIData(data);
+            // fill ub statistic data
             data += 1;
             doneNum += 1;
         });
@@ -488,7 +488,7 @@ protected:
                 if (sock == nullptr || sock->Type() == SocketType::SOCK_TYPE_TCP) {
                     return;
                 }
-                static_cast<SocketBase *>(sock)->GetStatsMgr()->OutputStats(fd, m_oss);
+               // out put socket statistic data
             });
         }
         Statistics::Recorder::FillEmptyForm(m_oss);

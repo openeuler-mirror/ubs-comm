@@ -155,6 +155,10 @@ void UrmaConnOps::OnConnEstablished()
     }
     if (sock_ != nullptr) {
         sock_->State(SOCK_STAT_ESTABLISHED);
+        auto *sockBase = RefStaticCastToRaw<SocketBase>(sock_);
+        if (sockBase != nullptr) {
+            sockBase->ReleaseConnObjects();
+        }
     }
     if (was_blocking_) {
         SocketConnHelper::SetBlocking(fd_);
@@ -190,14 +194,6 @@ bool UrmaConnOps::DegradeToTcp(SocketCreateType create_type)
     }
     raw->create_type_ = create_type;
     ArraySet<Socket>::GetInstance().OverrideItem(fd_, raw.Get());
-
-    if (GlobalSetting::UBS_TRACE_ENABLED) {
-        auto *sockBase = RefStaticCastToRaw<SocketBase>(sock_);
-        if (sockBase != nullptr) {
-            sockBase->GetStatsMgr()->UpdateTraceStats(Statistics::StatsMgr::CONN_COUNT, 1);
-            sockBase->GetStatsMgr()->UpdateTraceStats(Statistics::StatsMgr::ACTIVE_OPEN_COUNT, 1);
-        }
-    }
     UBS_VLOG_INFO("ubsocket is degraded to TCP.\n");
     return true;
 }
@@ -222,14 +218,13 @@ void UrmaConnOps::OnConnDone()
     }
     sock_->create_type_ = SOCK_CREATE_TYPE_CONNECT;
     sock_->State(SOCK_STAT_ESTABLISHED);
-    if (GlobalSetting::UBS_TRACE_ENABLED) {
-        sockBase->GetStatsMgr()->UpdateTraceStats(Statistics::StatsMgr::CONN_COUNT, 1);
-        sockBase->GetStatsMgr()->UpdateTraceStats(Statistics::StatsMgr::ACTIVE_OPEN_COUNT, 1);
-    }
 
     /* 连接已就绪可写：先置 writable_ready_，延迟注册时据此补投 EPOLLOUT（应用尚未 ADD 则维持该标志） */
     sockBase->SetWritableReady(true);
     sockBase->RegisterPendingEpollAdd();
+    /* connect finished: release the deferred-registration object and acceptor_/connector_ that are
+     * only used during connect */
+    sockBase->ReleaseConnObjects();
 }
 
 void UrmaConnOps::OnConnFailed()

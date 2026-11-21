@@ -304,10 +304,10 @@ return sockBase->Connect(sock, address, address_len);
 **机制**：
 
 1. `UrmaEventPoll::EpollCtlAdd` 发现 `sock->State() == SOCK_STAT_CONNECTING` 时：
-   - 只记录应用的 `EventPoll*`、`events`、`data` 到 `SocketBase` 的 `pending_epoll_*`；
+   - 只记录应用的 `EventPoll*`、`events`、`data` 到 `SocketBase` 的 `pending_ops_`（`PendingConnectOps` 对象，构造中创建、含内部互斥锁）；
    - 不调用内核 `epoll_ctl`，返回 `0`。
-2. `EpollCtlMod` 仅更新 `pending_epoll_events_` / `pending_epoll_data_`。
-3. `EpollCtlDel` 清空 `pending_epoll_*`，不碰内核。
+2. `EpollCtlMod` 仅更新 `pending_ops_` 对象内的 events/data。
+3. `EpollCtlDel` 清空 `pending_ops_`，不碰内核。
 4. 建链收尾（成功 UB / 降级 TCP / 失败）调用 `RegisterPendingEpollAdd()`：
    - 取出并清空 pending；
    - 调 `ep->EpollCtl(EPOLL_CTL_ADD, raw_socket_, &ev)`；
@@ -315,8 +315,8 @@ return sockBase->Connect(sock, address, address_len);
 
 **并发双重检查**：
 
-- `EpollCtlAdd`：先写 `pending_epoll_*`，再读 `State()`；若已非 `CONNECTING`，立即自行注册。
-- 收尾：先把 `State()` 切到终态，再读 `pending_epoll_*`；非空则注册并清空。
+- `EpollCtlAdd`：先写 `pending_ops_`，再读 `State()`；若已非 `CONNECTING`，立即自行注册。
+- 收尾：先把 `State()` 切到终态，再读 `pending_ops_`；非空则注册并清空。
 - 两次“写后读”保证 pending 要么被收尾消费、要么被 `EpollCtlAdd` 自己消费，不丢事件。
 
 ### 7.4 `writable_ready_` 初值陷阱

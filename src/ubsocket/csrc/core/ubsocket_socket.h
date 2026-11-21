@@ -35,6 +35,73 @@ using SocketBasePtr = Ref<SocketBase>;
 
 class UBConnOpsBase; /* defined in core/ubsocket_conn_ops_base.h */
 
+class PendingConnectOps {
+public:
+    void Set(EventPoll *ep, uint32_t events, const epoll_data_t &data)
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        ep_ = ep;
+        events_ = events;
+        data_ = data;
+    }
+
+    void Update(uint32_t events, const epoll_data_t &data)
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        if (ep_ != nullptr) {
+            events_ = events;
+            data_ = data;
+        }
+    }
+
+    void MarkError()
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        if (ep_ != nullptr) {
+            events_ |= EPOLLERR;
+        }
+    }
+
+    /* Take out and clear the pending entry; returns false when nothing is pending */
+    bool Take(EventPoll *&ep, uint32_t &events, epoll_data_t &data)
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        if (ep_ == nullptr) {
+            return false;
+        }
+        ep = ep_;
+        events = events_;
+        data = data_;
+        ResetLocked();
+        return true;
+    }
+
+    void Clear()
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        ResetLocked();
+    }
+
+    bool Valid() const
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        return ep_ != nullptr;
+    }
+
+private:
+    void ResetLocked()
+    {
+        ep_ = nullptr;
+        events_ = 0;
+        data_ = {};
+    }
+
+    mutable std::mutex mutex_; /* protects the pending entry below */
+    EventPoll *ep_ = nullptr;  /* epoll used by the application's epoll_ctl(ADD) */
+    uint32_t events_ = 0;      /* events the application is interested in */
+    epoll_data_t data_ = {};   /* data the application passed in */
+};
+
 class SocketBase : public Socket {
 public:
     static Result Create(int fd, SocketType t, SocketPtr &sock);
@@ -57,7 +124,12 @@ public:
         if (type == SocketType::SOCK_TYPE_TCP) {
             return;
         }
-        stats_mgr_.InitStatsMgr();
+        if (GlobalSetting::ClientAsyncConnectEnabled()) {
+            pending_ops_ = new (std::nothrow) PendingConnectOps();
+            if (UNLIKELY(pending_ops_ == nullptr)) {
+                UBS_SLOG_ERR("UrmaSocket: pending_ops_ alloc failed, fd=" << raw_socket_);
+            }
+        }
     }
 
     ~SocketBase() override
@@ -67,19 +139,11 @@ public:
         }
         if (GlobalSetting::UBS_TRACE_ENABLED) {
             Statistics::StatsMgr::SubMConnCount();
-            if (connector_ != nullptr && IsClient()) {
+            if (create_type_ == SocketCreateType::SOCK_CREATE_TYPE_CONNECT) {
                 Statistics::StatsMgr::SubMActiveConnCount();
             }
         }
-        if (acceptor_ != nullptr) {
-            delete acceptor_;
-            acceptor_ = nullptr;
-        }
-
-        if (connector_ != nullptr) {
-            delete connector_;
-            connector_ = nullptr;
-        }
+        ReleaseConnObjects();
     }
 
     virtual Result Initialize() noexcept = 0;
@@ -133,6 +197,12 @@ public:
     /* 失败收尾：把 EPOLLERR 并入待注册事件后落注册，保证应用 epoll_wait 被唤醒 */
     void NotifyConnectFailed();
 
+    /*
+     * Connect finish: release the deferred-registration object that is only used during connect,
+     * and release acceptor_/connector_ (set to nullptr after free).
+     */
+    void ReleaseConnObjects();
+
     /* 异步建链状态：connect 失败原因（POSIX errno，读后由 getsockopt(SO_ERROR) 清零） */
     std::atomic<int> connect_error_{0};
 
@@ -143,15 +213,6 @@ public:
     DataTx *GetTx()
     {
         return &tx_;
-    }
-    Statistics::StatsMgr *GetStatsMgr()
-    {
-        return &stats_mgr_;
-    }
-
-    bool IsClient()
-    {
-        return connector_->IsClient();
     }
 
 protected:
@@ -166,14 +227,8 @@ protected:
     DataRx rx_;                              /* take charge of receive */
     Acceptor *acceptor_ = nullptr;           /* acceptor of ubsocket */
     Connector *connector_ = nullptr;         /* connector of ubsocket */
-    EventPoll *pending_epoll_ = nullptr;     /* 建链中应用 epoll_ctl(ADD) 的 epoll；收尾时按最终类型注册 */
-    std::mutex pending_epoll_mutex_;         /* 保护 pending_epoll_*，应用线程与 poll 线程收尾并发 */
-    epoll_data_t pending_epoll_data_ = {};   /* 应用关注的 data（收尾注册时使用） */
-
-    uint32_t pending_epoll_events_ = 0;      /* 应用关注的 events（收尾注册时使用）*/
+    PendingConnectOps* pending_ops_ = nullptr; /* created only in async connect mode */
     std::atomic<uint32_t> events_{0};        /* 上层关注的 epoll events 事件 */
-
-    Statistics::StatsMgr stats_mgr_ = {};    /* socket统计信息 */
     std::atomic<bool> writable_ready_{true}; /* 为 true 表示已经接收到对端的流控回复报文，可写 */
 
     friend class DataTx;
@@ -200,7 +255,11 @@ ALWAYS_INLINE int SocketBase::Connect(SocketPtr &sock, const struct sockaddr *ad
         return UBS_ERROR;
     }
 
-    return connector_->Connect(sock, address, address_len);
+    int ret = connector_->Connect(sock, address, address_len);
+    if (ret == UBS_OK) {
+        ReleaseConnObjects();
+    }
+    return ret;
 }
 
 ALWAYS_INLINE ssize_t SocketBase::WriteV(const SocketPtr &sock, const struct iovec *iov, int iovcnt)
