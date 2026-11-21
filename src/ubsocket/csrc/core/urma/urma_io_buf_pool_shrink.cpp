@@ -12,7 +12,6 @@
 
 #include "iobuf/shrink_allocator/ubsocket_alloc_fixed_size.h"
 #include "iobuf/shrink_allocator/ubsocket_alloc_fixed_size_config.h"
-#include "urma_setting.h"
 
 namespace ock {
 namespace ubs {
@@ -43,16 +42,8 @@ Result UrmaIoBufferPool::init_shrink(const UrmaContextPoolPtr &ctxPool) noexcept
     options.init_size_mb = static_cast<uint32_t>(options_.init_block_count) * options_.block_size_mb;
     options.init_direct_size_mb = static_cast<uint32_t>(options_.init_direct_block_count) * options_.block_size_mb;
     options.mini_block_size_kb = options_.mini_block_size_kb;
-    options.batch_size = UrmaSetting::UBS_BUF_BATCH_SIZE;
     options.async_expand = options_.async_expand;
     options.async_expand_threshold = options_.async_expand_threshold;
-    options.shrink_free_ratio = UrmaSetting::UBS_BUF_SHRINK_FREE_RATIO;
-    options.shrink_min_free_blocks = UrmaSetting::UBS_BUF_SHRINK_MIN_FREE_BLOCKS;
-    options.shrink_min_resident_mini_blocks = UrmaSetting::UBS_BUF_SHRINK_MIN_RESIDENT_MINI_BLOCKS;
-    options.shrink_min_resident_direct_blocks = UrmaSetting::UBS_BUF_SHRINK_MIN_RESIDENT_DIRECT_BLOCKS;
-    options.shrink_decay_ms = UrmaSetting::UBS_BUF_SHRINK_DECAY_MS;
-    options.shrink_tick_ms = UrmaSetting::UBS_BUF_SHRINK_TICK_MS;
-    options.shrink_cooldown_ms = UrmaSetting::UBS_BUF_SHRINK_COOLDOWN_MS;
     options.expanded_callback = [this, ctxPool](uintptr_t address, uint64_t size, uint32_t flag) {
         return flag == shrink_allocator::ADD ? register_shrink_mem(ctxPool, address, size) :
                                                deregister_shrink_mem(address);

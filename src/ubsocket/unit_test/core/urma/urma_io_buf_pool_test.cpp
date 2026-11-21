@@ -60,8 +60,8 @@ class UrmaIoBufPoolTest : public testing::Test {
 protected:
     void SetUp() override
     {
-        previousShrink_ = UrmaSetting::UBS_BUF_SHRINK_ENABLE;
-        UrmaSetting::UBS_BUF_SHRINK_ENABLE = false;
+        previousShrink_ = UrmaSetting::UBS_BUF_SHRINK_MODE;
+        UrmaSetting::UBS_BUF_SHRINK_MODE = BufShrinkMode::DISABLED;
         memset(&g_targetSeg, 0, sizeof(g_targetSeg));
         memset(rawContexts_, 0, sizeof(rawContexts_));
         g_registerResult = nullptr;
@@ -95,10 +95,10 @@ protected:
         otherCtx_ = nullptr;
         ctx_ = nullptr;
         device_ = nullptr;
-        UrmaSetting::UBS_BUF_SHRINK_ENABLE = previousShrink_;
+        UrmaSetting::UBS_BUF_SHRINK_MODE = previousShrink_;
     }
 
-    bool previousShrink_ = false;
+    BufShrinkMode previousShrink_ = BufShrinkMode::DISABLED;
     UrmaIoBufferPool pool_;
     urma_context_t rawContexts_[2]{};
     UrmaDevicePtr device_;
@@ -151,7 +151,7 @@ TEST_F(UrmaIoBufPoolTest, InitAllocateAndReleaseUseRealFixedAllocator)
 
 TEST_F(UrmaIoBufPoolTest, ShrinkModeSelectsItsOwnAllocatorForThePoolLifetime)
 {
-    UrmaSetting::UBS_BUF_SHRINK_ENABLE = true;
+    UrmaSetting::UBS_BUF_SHRINK_MODE = BufShrinkMode::ENABLED;
     allocator::FixedAllocatorOptions options;
     options.pool_space_start_tb = 100;
     options.pool_space_size_gb = 2;
@@ -167,7 +167,7 @@ TEST_F(UrmaIoBufPoolTest, ShrinkModeSelectsItsOwnAllocatorForThePoolLifetime)
     ASSERT_TRUE(pool_.shrink_enabled());
     EXPECT_EQ(2U, g_registerCalls);
 
-    UrmaSetting::UBS_BUF_SHRINK_ENABLE = false;
+    UrmaSetting::UBS_BUF_SHRINK_MODE = BufShrinkMode::DISABLED;
     EXPECT_EQ(UBS_OK, pool_.init(options, contexts));
     EXPECT_TRUE(pool_.shrink_enabled());
     EXPECT_EQ(2U, g_registerCalls);
