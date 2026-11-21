@@ -420,7 +420,7 @@ void UrmaSharedJfcAggPollerWithThread::RunInThread() noexcept
 {
     started_.store(true);
     UBS_VLOG_DEBUG("thread for urma agg poller(%d) is started", index_);
-    std::string thread_name = "ubs_apoller_" + std::to_string(index_);
+    std::string thread_name = "ubs_poller_" + std::to_string(index_);
     pthread_setname_np(pthread_self(), thread_name.c_str());
 
     if (busy_poll_) {
