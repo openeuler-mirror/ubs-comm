@@ -35,19 +35,9 @@ const char *FlowControlModeToStr(FlowControlMode mode)
 #define ENV_URMA_EPOLL_HANDLE_MODE "UBS_EPOLL_MODE"
 #define ENV_URMA_BUF_DIRECT_INIT_SIZE_MB "UBS_BUF_DIRECT_INIT_SIZE_MB"
 #define ENV_URMA_BUF_INIT_SIZE_MB "UBS_BUF_INIT_SIZE_MB"
-#define ENV_UBS_BUF_BLOCK_SIZE_MB "UBS_BUF_BLOCK_SIZE_MB"
-#define ENV_UBS_BUF_BATCH_SIZE "UBS_BUF_BATCH_SIZE"
 #define ENV_UBS_BUF_SHRINK_ENABLE "UBS_BUF_SHRINK_ENABLE"
-#define ENV_UBS_BUF_SHRINK_FREE_RATIO "UBS_BUF_SHRINK_FREE_RATIO"
-#define ENV_UBS_BUF_SHRINK_MIN_FREE_BLOCKS "UBS_BUF_SHRINK_MIN_FREE_BLOCKS"
-#define ENV_UBS_BUF_SHRINK_MIN_RESIDENT_MINI_BLOCKS "UBS_BUF_SHRINK_MIN_RESIDENT_MINI_BLOCKS"
-#define ENV_UBS_BUF_SHRINK_MIN_RESIDENT_DIRECT_BLOCKS "UBS_BUF_SHRINK_MIN_RESIDENT_DIRECT_BLOCKS"
-#define ENV_UBS_BUF_SHRINK_DECAY_MS "UBS_BUF_SHRINK_DECAY_MS"
-#define ENV_UBS_BUF_SHRINK_TICK_MS "UBS_BUF_SHRINK_TICK_MS"
-#define ENV_UBS_BUF_SHRINK_COOLDOWN_MS "UBS_BUF_SHRINK_COOLDOWN_MS"
 #define ENV_URMA_POLLER_COUNT "UBS_POLLER_COUNT"
 #define ENV_URMA_POLLER_CQ_DEPTH "UBS_POLLER_CQ_DEPTH"
-#define ENV_URMA_BUF_PAGE_TYPE "UBS_BUF_PAGE_TYPE"
 #define ENV_URMA_CONNECTS_BUF_DEFAULT_KB "UBS_CONNECTS_BUF_DEFAULT_KB"
 #define ENV_URMA_LINK_PRIORITY "UBS_LINK_PRIORITY"
 #define ENV_UBS_INLINE_DATA_THRESHOLD "UBS_INLINE_DATA_THRESHOLD"
@@ -82,27 +72,14 @@ uint16_t UrmaSetting::UBS_POLLER_COUNT = 2;
 uint32_t UrmaSetting::UBS_POLLER_CQ_DEPTH = 16384;
 bool UrmaSetting::UBS_POLLER_BUSY_POLLING = false;
 
-uint32_t UrmaSetting::UBS_BUF_POOL_SPACE_SIZE = 32;
-uint16_t UrmaSetting::UBS_BUF_BLOCK_SIZE_MB = 4;
 uint16_t UrmaSetting::UBS_BUF_INIT_SIZE_MB = 256;
 uint32_t UrmaSetting::UBS_BUF_DIRECT_INIT_SIZE_MB = 64;
-std::string UrmaSetting::UBS_BUF_PAGE_TYPE =
-    "large"; /* page type: "large"(64K) | "tiny"(4K, pure CTP), unified with legacy umq block_type */
-uint16_t UrmaSetting::UBS_BUF_BATCH_SIZE = 8;
 uint64_t UrmaSetting::UBS_BAD_UBPORT_TTL = 300;
 uint32_t UrmaSetting::UBS_KEEPALIVE_TIME = 0;
 uint32_t UrmaSetting::UBS_KEEPALIVE_INTVL = 0;
 uint32_t UrmaSetting::UBS_KEEPALIVE_PROBES = 1;
 
-bool UrmaSetting::UBS_BUF_ASYNC_EXPAND = true;
-bool UrmaSetting::UBS_BUF_SHRINK_ENABLE = false;
-uint32_t UrmaSetting::UBS_BUF_SHRINK_FREE_RATIO = 80;
-uint32_t UrmaSetting::UBS_BUF_SHRINK_MIN_FREE_BLOCKS = 0;
-uint32_t UrmaSetting::UBS_BUF_SHRINK_MIN_RESIDENT_MINI_BLOCKS = 0;
-uint32_t UrmaSetting::UBS_BUF_SHRINK_MIN_RESIDENT_DIRECT_BLOCKS = 0;
-uint32_t UrmaSetting::UBS_BUF_SHRINK_DECAY_MS = 60000;
-uint32_t UrmaSetting::UBS_BUF_SHRINK_TICK_MS = 1000;
-uint32_t UrmaSetting::UBS_BUF_SHRINK_COOLDOWN_MS = 200;
+BufShrinkMode UrmaSetting::UBS_BUF_SHRINK_MODE = BufShrinkMode::ENABLED;
 uint32_t UrmaSetting::UBS_CONNECTS_BUF_DEFAULT_KB = 128;
 uint32_t UrmaSetting::UBS_INLINE_DATA_THRESHOLD =
     2048; /* inline budget in bytes (incl. header); effective dispatch threshold = value - URMA_INLINE_MESSAGE_CTRL_COST (default 2048-48=2000, the historical behavior) */
@@ -167,7 +144,7 @@ void UrmaSetting::Init() noexcept
         {"UBS_EPOLL_MODE", UBS_EPOLL_MODE == POLLER ? "poller" : "epoll"},
         {"UBS_POLLER_COUNT", std::to_string(UBS_POLLER_COUNT)},
         {"UBS_POLLER_CQ_DEPTH", std::to_string(UBS_POLLER_CQ_DEPTH)},
-        {"UBS_BUF_PAGE_TYPE", UBS_BUF_PAGE_TYPE},
+        {ENV_UBS_BUF_SHRINK_ENABLE, UBS_BUF_SHRINK_MODE == BufShrinkMode::ENABLED ? "1" : "0"},
         {"UBS_CONNECTS_BUF_DEFAULT_KB", std::to_string(UBS_CONNECTS_BUF_DEFAULT_KB)},
         {"UBS_INLINE_DATA_THRESHOLD", std::to_string(UBS_INLINE_DATA_THRESHOLD)},
         {"UBS_DIRECT_IO_ENABLE", GlobalSetting::UBS_DIRECT_IO_ENABLE ? "true" : "false"},
@@ -199,19 +176,8 @@ void UrmaSetting::AddRules()
      * JFS/JFR_DEPTH upper bound is device max_xxx_depth (checked at create time). */
     Int64Rule rules_int64[] = {{ENV_URMA_EID_IDX, false, 0, 256},
                                {ENV_URMA_BUF_DIRECT_INIT_SIZE_MB, false, 1, UINT16_MAX},
-                               {"UBS_BUF_DIRECT_INIT_BLOCK_COUNT", false, 1, 2048},
-                               {"UBS_BUF_EXPAND_SIZE_MB", false, 2, 128},
                                {ENV_URMA_BUF_INIT_SIZE_MB, false, 1, UINT16_MAX},
-                               {ENV_UBS_BUF_BLOCK_SIZE_MB, false, 2, 128},
-                               {ENV_UBS_BUF_BATCH_SIZE, false, 2, 256},
                                {ENV_UBS_BUF_SHRINK_ENABLE, false, 0, 1},
-                               {ENV_UBS_BUF_SHRINK_FREE_RATIO, false, 0, 100},
-                               {ENV_UBS_BUF_SHRINK_MIN_FREE_BLOCKS, false, 0, 65536},
-                               {ENV_UBS_BUF_SHRINK_MIN_RESIDENT_MINI_BLOCKS, false, 0, 65536},
-                               {ENV_UBS_BUF_SHRINK_MIN_RESIDENT_DIRECT_BLOCKS, false, 0, 65536},
-                               {ENV_UBS_BUF_SHRINK_DECAY_MS, false, 0, 60000},
-                               {ENV_UBS_BUF_SHRINK_TICK_MS, false, 50, 60000},
-                               {ENV_UBS_BUF_SHRINK_COOLDOWN_MS, false, 0, 60000},
                                {ENV_URMA_POLLER_COUNT, false, 1, 16},
                                {ENV_URMA_POLLER_CQ_DEPTH, false, 4096, UINT32_MAX},
                                {ENV_URMA_CONNECTS_BUF_DEFAULT_KB, false, 4, 256},
@@ -229,8 +195,7 @@ void UrmaSetting::AddRules()
                                {ENV_URMA_JETTY_POOL_SHARED_RX_COUNT, false, 4, SHARED_RX_COUNT_MAX}};
 
     /* str enum rules: name, required, enum */
-    StrEnumRule rules_str_enum[] = {{ENV_URMA_BUF_PAGE_TYPE, false, "large|tiny"},
-                                    {ENV_URMA_EPOLL_HANDLE_MODE, false, "poller|epoll"},
+    StrEnumRule rules_str_enum[] = {{ENV_URMA_EPOLL_HANDLE_MODE, false, "poller|epoll"},
                                     {ENV_UBS_TX_PLAN_MODE, false, "threshold|merge|compose|auto"},
                                     {ENV_URMA_JETTY_POOL_MODE, false, "dedicated|shared"},
                                     {ENV_URMA_CTRL_CHANNEL_MODE, false, "isolated|shared"},
@@ -276,9 +241,6 @@ Result UrmaSetting::LoadEnv()
     }
     if (GS::GetEnvAndValidate(ENV_URMA_POLLER_CQ_DEPTH, int64_env_value)) {
         UBS_POLLER_CQ_DEPTH = static_cast<uint32_t>(int64_env_value);
-    }
-    if (GS::GetEnvAndValidate(ENV_URMA_BUF_PAGE_TYPE, str_env_value)) {
-        UBS_BUF_PAGE_TYPE = str_env_value;
     }
     if (GS::GetEnvAndValidate(ENV_URMA_CONNECTS_BUF_DEFAULT_KB, int64_env_value)) {
         const uint32_t raw_kb = static_cast<uint32_t>(int64_env_value);
@@ -337,56 +299,15 @@ Result UrmaSetting::LoadEnv()
     if (GS::GetEnvAndValidate(ENV_UBS_RX_CREDIT_BYTES, int64_env_value)) {
         UBS_RX_CREDIT_BYTES = static_cast<uint64_t>(int64_env_value);
     }
-    if (GS::GetEnvAndValidate("UBS_BUF_EXPAND_SIZE_MB", int64_env_value)) {
-        UBS_BUF_BLOCK_SIZE_MB = static_cast<uint16_t>(int64_env_value);
-    }
-    if (GS::GetEnvAndValidate(ENV_UBS_BUF_BLOCK_SIZE_MB, int64_env_value)) {
-        UBS_BUF_BLOCK_SIZE_MB = static_cast<uint16_t>(int64_env_value);
-    }
     if (GS::GetEnvAndValidate(ENV_URMA_BUF_INIT_SIZE_MB, int64_env_value)) {
         UBS_BUF_INIT_SIZE_MB = static_cast<uint16_t>(int64_env_value);
-    }
-    if (GS::GetEnvAndValidate(ENV_UBS_BUF_BATCH_SIZE, int64_env_value)) {
-        UBS_BUF_BATCH_SIZE = static_cast<uint16_t>(int64_env_value);
-    }
-    UBS_BUF_SHRINK_ENABLE = GS::GetEnvAndValidate(ENV_UBS_BUF_SHRINK_ENABLE, int64_env_value) && int64_env_value == 1;
-    if (GS::GetEnvAndValidate("UBS_BUF_DIRECT_INIT_BLOCK_COUNT", int64_env_value)) {
-        const uint32_t blockMb = UBS_BUF_SHRINK_ENABLE ? UBS_BUF_BLOCK_SIZE_MB : 16;
-        UBS_BUF_DIRECT_INIT_SIZE_MB = static_cast<uint32_t>(int64_env_value) * blockMb;
     }
     if (GS::GetEnvAndValidate(ENV_URMA_BUF_DIRECT_INIT_SIZE_MB, int64_env_value)) {
         UBS_BUF_DIRECT_INIT_SIZE_MB = static_cast<uint16_t>(int64_env_value);
     }
-    if (UBS_BUF_SHRINK_ENABLE) {
-        UBS_BUF_SHRINK_FREE_RATIO = 80;
-        UBS_BUF_SHRINK_MIN_FREE_BLOCKS = 0;
-        UBS_BUF_SHRINK_MIN_RESIDENT_MINI_BLOCKS = 0;
-        UBS_BUF_SHRINK_MIN_RESIDENT_DIRECT_BLOCKS = 0;
-        UBS_BUF_SHRINK_DECAY_MS = 60000;
-        UBS_BUF_SHRINK_TICK_MS = 1000;
-        UBS_BUF_SHRINK_COOLDOWN_MS = 200;
-        if (GS::GetEnvAndValidate(ENV_UBS_BUF_SHRINK_FREE_RATIO, int64_env_value)) {
-            UBS_BUF_SHRINK_FREE_RATIO = static_cast<uint32_t>(int64_env_value);
-        }
-        if (GS::GetEnvAndValidate(ENV_UBS_BUF_SHRINK_MIN_FREE_BLOCKS, int64_env_value)) {
-            UBS_BUF_SHRINK_MIN_FREE_BLOCKS = static_cast<uint32_t>(int64_env_value);
-        }
-        if (GS::GetEnvAndValidate(ENV_UBS_BUF_SHRINK_MIN_RESIDENT_MINI_BLOCKS, int64_env_value)) {
-            UBS_BUF_SHRINK_MIN_RESIDENT_MINI_BLOCKS = static_cast<uint32_t>(int64_env_value);
-        }
-        if (GS::GetEnvAndValidate(ENV_UBS_BUF_SHRINK_MIN_RESIDENT_DIRECT_BLOCKS, int64_env_value)) {
-            UBS_BUF_SHRINK_MIN_RESIDENT_DIRECT_BLOCKS = static_cast<uint32_t>(int64_env_value);
-        }
-        if (GS::GetEnvAndValidate(ENV_UBS_BUF_SHRINK_DECAY_MS, int64_env_value)) {
-            UBS_BUF_SHRINK_DECAY_MS = static_cast<uint32_t>(int64_env_value);
-        }
-        if (GS::GetEnvAndValidate(ENV_UBS_BUF_SHRINK_TICK_MS, int64_env_value)) {
-            UBS_BUF_SHRINK_TICK_MS = static_cast<uint32_t>(int64_env_value);
-        }
-        if (GS::GetEnvAndValidate(ENV_UBS_BUF_SHRINK_COOLDOWN_MS, int64_env_value)) {
-            UBS_BUF_SHRINK_COOLDOWN_MS = static_cast<uint32_t>(int64_env_value);
-        }
-    }
+    const bool shrinkDisabled = GS::GetEnvAndValidate(ENV_UBS_BUF_SHRINK_ENABLE, int64_env_value) &&
+                                int64_env_value == 0;
+    UBS_BUF_SHRINK_MODE = shrinkDisabled ? BufShrinkMode::DISABLED : BufShrinkMode::ENABLED;
     if (UBS_TX_PLAN_MODE == TxPlanMode::COMPOSE || UBS_TX_PLAN_MODE == TxPlanMode::AUTO) {
         UBS_VLOG_INFO("UBS_COMPOSE_MAX_SEND_BUF_UNITS=%u, UBS_COMPOSE_MAX_LARGE_64K_UNITS=%u",
                       UBS_COMPOSE_MAX_SEND_BUF_UNITS, UBS_COMPOSE_MAX_LARGE_64K_UNITS);

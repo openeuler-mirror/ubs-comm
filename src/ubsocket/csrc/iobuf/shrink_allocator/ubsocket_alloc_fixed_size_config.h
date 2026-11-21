@@ -43,13 +43,13 @@ constexpr uint32_t POOL_SIZE_GB_MAX = 128;
 constexpr uint32_t POOL_SIZE_GB_FALLBACK = 32;
 constexpr uint32_t BLOCK_SIZE_MB_MIN = 2;
 constexpr uint32_t BLOCK_SIZE_MB_MAX = 128;
-constexpr uint32_t BLOCK_SIZE_MB_FALLBACK = 4;
+constexpr uint32_t BLOCK_SIZE_MB_FALLBACK = 8;
 constexpr uint32_t MINI_BLOCK_SIZE_KB_MIN = 2;
 constexpr uint32_t MINI_BLOCK_SIZE_KB_MAX = 256;
 constexpr uint32_t MINI_BLOCK_SIZE_KB_FALLBACK = 8;
 constexpr uint32_t BATCH_SIZE_MIN = 2;
 constexpr uint32_t BATCH_SIZE_MAX = 256;
-constexpr uint16_t DEFAULT_BATCH_SIZE = 8;
+constexpr uint16_t DEFAULT_BATCH_SIZE = 16;
 /* Bound retries while asynchronous expansion catches up. */
 constexpr uint32_t ASYNC_EXPAND_MAX_RETRIES = 64;
 

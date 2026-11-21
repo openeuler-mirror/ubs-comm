@@ -12,6 +12,7 @@
 
 #include "fc/urma_fc_event_adapter.h"
 #include "fc/urma_fc_rx_credit_limiter.h"
+#include "iobuf/shrink_allocator/ubsocket_alloc_fixed_size_config.h"
 #include "jetty/urma_jetty_pool_abstract.h"
 #include "jetty/urma_target_jetty_table.h"
 #include "under_api/dl_api.h"
@@ -500,16 +501,15 @@ Result UrmaBackend::InitIoBufPool() noexcept
 
     allocator::FixedAllocatorOptions options;
     options.pool_space_size_gb = UrmaSetting::UBS_BUF_POOL_SPACE_SIZE;
-    options.block_size_mb = UrmaSetting::UBS_BUF_SHRINK_ENABLE ? UrmaSetting::UBS_BUF_BLOCK_SIZE_MB : 16;
+    options.block_size_mb =
+        UrmaSetting::UBS_BUF_SHRINK_MODE == BufShrinkMode::ENABLED ? shrink_allocator::BLOCK_SIZE_MB_FALLBACK : 16;
     /* Round startup capacity up to whole blocks, with a minimum of one block. */
     const auto deriveBlockCount = [](uint32_t sizeMb, uint16_t blockSizeMb) -> uint16_t {
         const uint32_t blocks = (sizeMb + blockSizeMb - 1) / blockSizeMb;
         return static_cast<uint16_t>(blocks == 0 ? 1 : blocks);
     };
     options.init_block_count = deriveBlockCount(UrmaSetting::UBS_BUF_INIT_SIZE_MB, options.block_size_mb);
-    /* page type unified with legacy umq block_type: "large"=64K, "tiny"=4K (pure CTP).
-     * Both levels divide the UBS_BUF_BLOCK_SIZE_MB block evenly (FixedAllocator hard constraint). */
-    options.mini_block_size_kb = (UrmaSetting::UBS_BUF_PAGE_TYPE == "tiny") ? 4 : 64;
+    options.mini_block_size_kb = 64;
     options.async_expand = UrmaSetting::UBS_BUF_ASYNC_EXPAND;
     options.init_direct_block_count = deriveBlockCount(UrmaSetting::UBS_BUF_DIRECT_INIT_SIZE_MB, options.block_size_mb);
 

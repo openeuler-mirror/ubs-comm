@@ -18,7 +18,6 @@ void FixedThreadCache2::UpdateBatchSize() noexcept
 {
     const uint32_t configured = (gc_ != nullptr) ? gc_->BatchSize() : DEFAULT_BATCH_SIZE;
     batch_size_ = (configured == 0) ? DEFAULT_BATCH_SIZE : configured;
-    free_threshold_ = 2 * batch_size_;
 }
 
 FixedMiniBlock *FixedThreadCache2::AllocateFromGC(uint32_t requestSize, uint32_t &allocatedCount) noexcept

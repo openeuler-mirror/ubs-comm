@@ -23,7 +23,7 @@ Result UrmaIoBufferPool::init(const UrmaContextPoolPtr &ctx_pool) noexcept
     if (initialized_) {
         return UBS_OK;
     }
-    if (UrmaSetting::UBS_BUF_SHRINK_ENABLE) {
+    if (UrmaSetting::UBS_BUF_SHRINK_MODE == BufShrinkMode::ENABLED) {
         const auto result = init_shrink(ctx_pool);
         initialized_ = result == UBS_OK;
         return result;

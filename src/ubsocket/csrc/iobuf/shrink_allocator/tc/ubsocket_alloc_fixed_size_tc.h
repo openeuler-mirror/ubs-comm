@@ -39,7 +39,7 @@ public:
     /* Refill from the global cache in whole batches. */
     bool Allocate(uintptr_t &address) noexcept;
 
-    /* Return a full batch to the global cache when the local threshold is exceeded. */
+    /* Return a full batch to the global cache once more than one batch is cached. */
     void Free(uintptr_t address) noexcept;
 
     bool BatchAllocate(uint16_t batchSize, uintptr_t *&address) noexcept;
@@ -67,7 +67,6 @@ private:
 private:
     /* Thread-owned chains and counts. */
     uint32_t batch_size_ = DEFAULT_BATCH_SIZE;         /* how many mini blocks per batch */
-    uint32_t free_threshold_ = 2 * DEFAULT_BATCH_SIZE; /* free one batch when n*m count beyond this */
     uint32_t unaligned_free_count_ = 0;                /* how many mini blocks in unaligned list */
     uint32_t n_m_aligned_free_count_ = 0;              /* how many mini blocks in n*m aligned list */
     FixedMiniBlock *unaligned_head_ = nullptr;         /* head of unaligned list */
@@ -75,6 +74,7 @@ private:
     FixedMiniBlock *n_m_aligned_head_ = nullptr;       /* head of n*m aligned list */
     FixedMiniBlock *n_m_aligned_tail_ = nullptr;       /* tail of n*m aligned list */
     Ref<FixedGlobalCache> gc_{nullptr};                /* point to global cache */
+    uint64_t reserved_ = 0;                            /* Pad the thread cache to a full cache line. */
 };
 
 ALWAYS_INLINE uint32_t FixedThreadCache2::AlignDown(uint32_t size) const noexcept
@@ -165,7 +165,8 @@ ALWAYS_INLINE void FixedThreadCache2::TryFreeToNMAligned() noexcept
 
 ALWAYS_INLINE void FixedThreadCache2::FreeToGC() noexcept
 {
-    if (n_m_aligned_free_count_ <= free_threshold_ || n_m_aligned_head_ == nullptr) {
+    /* Keep at most one full batch locally; anything beyond it goes back to the global cache. */
+    if (n_m_aligned_free_count_ <= batch_size_ || n_m_aligned_head_ == nullptr) {
         return;
     }
 

@@ -1309,9 +1309,10 @@ TEST(ShrinkAllocatorTest, LateGcReturnAfterPoolUnmaps)
     ASSERT_EQ(UBS_OK, pool.Init(options));
     Ref<shrink::FixedGlobalCache> gc = pool.gc_;
     shrink::FixedMiniBlock *nodes = nullptr;
-    ASSERT_EQ(8U, gc->BatchAllocate(8, shrink::BatchFill::RequireFull, nodes));
+    const auto batchSize = gc->BatchSize();
+    ASSERT_EQ(batchSize, gc->BatchAllocate(batchSize, shrink::BatchFill::RequireFull, nodes));
     pool.UnInit();
     ASSERT_FALSE(gc->IsInit());
-    gc->BatchFree(nodes, 8);
+    gc->BatchFree(nodes, batchSize);
     EXPECT_EQ(0U, gc->mini_.freeMinis);
 }
