@@ -614,12 +614,10 @@ Result UrmaAggPollerSet::CreatePollers() noexcept
     pollers_.clear();
 
     /* step2: create jfce */
-    auto all_contexts = options_.context_pool->Contexts();
-    for (auto &iter : all_contexts) {
-        auto &ctx = iter.second;
+    auto contexts = options_.context_pool->SortedContexts();
+    for (auto ctx : contexts) {
         if (ctx == nullptr) {
-            UBS_VLOG_WARN("context for dev(%s) eid index(%d) is null, dont create jfce for this device",
-                          iter.first.first.c_str(), iter.first.second);
+            UBS_VLOG_WARN("context is null, dont create jfce for this device");
             continue;
         }
 
@@ -628,8 +626,8 @@ Result UrmaAggPollerSet::CreatePollers() noexcept
         /* create jfce */
         UrmaJfcePtr jfce;
         if (ctx->CreateJfce(jfce) != UBS_OK) {
-            UBS_VLOG_ERR("Failed to create UrmaJfce with dev(%s) eid index(%d)", iter.first.first.c_str(),
-                         iter.first.second);
+            UBS_VLOG_ERR("Failed to create UrmaJfce with dev(%s) eid index(%d)", ctx->Device()->DeviceName().data(),
+                         ctx->EidInfo().eid_index);
             UnInitInner();
             return UBS_ERROR;
         }
@@ -639,8 +637,8 @@ Result UrmaAggPollerSet::CreatePollers() noexcept
             jfc_cfg.jfce = jfce->GetRawJfce();
             UrmaJfcPtr jfc;
             if (ctx->CreateJfc(jfc_cfg, options_.polling_type, jfc) != UBS_OK) {
-                UBS_VLOG_ERR("Failed to create UrmaJfc with dev(%s) eid index(%d)", iter.first.first.c_str(),
-                             iter.first.second);
+                UBS_VLOG_ERR("Failed to create UrmaJfc with dev(%s) eid index(%d)", ctx->Device()->DeviceName().data(),
+                             ctx->EidInfo().eid_index);
                 UnInitInner();
                 return UBS_ERROR;
             }
@@ -658,8 +656,8 @@ Result UrmaAggPollerSet::CreatePollers() noexcept
             /* case1: for async poller, which is running in thread */
             tmp_poller = new (std::nothrow) UrmaSharedJfcAggPollerWithThread();
             if (UNLIKELY(tmp_poller == nullptr)) {
-                UBS_VLOG_ERR("Failed to create agg poller for dev(%s) eid index(%d)", iter.first.first.c_str(),
-                             iter.first.second);
+                UBS_VLOG_ERR("Failed to create agg poller for dev(%s) eid index(%d)", ctx->Device()->DeviceName().data(),
+                             ctx->EidInfo().eid_index);
                 UnInitInner();
                 return UBS_MALLOC_FAILED;
             }
@@ -667,16 +665,16 @@ Result UrmaAggPollerSet::CreatePollers() noexcept
             /*case2: for sync poller */
             tmp_poller = new (std::nothrow) UrmaDedicatedJfcAggPoller();
             if (UNLIKELY(tmp_poller == nullptr)) {
-                UBS_VLOG_ERR("Failed to create agg poller for dev(%s) eid index(%d)", iter.first.first.c_str(),
-                             iter.first.second);
+                UBS_VLOG_ERR("Failed to create agg poller for dev(%s) eid index(%d)", ctx->Device()->DeviceName().data(),
+                             ctx->EidInfo().eid_index);
                 UnInitInner();
                 return UBS_MALLOC_FAILED;
             }
         }
         auto result = tmp_poller->Start(start_options);
         if (UNLIKELY(result != UBS_OK)) {
-            UBS_VLOG_ERR("Failed to start agg poller for dev(%s) eid index(%d)", iter.first.first.c_str(),
-                         iter.first.second);
+            UBS_VLOG_ERR("Failed to start agg poller for dev(%s) eid index(%d)", ctx->Device()->DeviceName().data(),
+                         ctx->EidInfo().eid_index);
             UnInitInner();
             return UBS_ERROR;
         }
