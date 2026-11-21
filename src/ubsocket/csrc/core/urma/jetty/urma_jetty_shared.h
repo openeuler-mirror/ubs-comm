@@ -14,6 +14,7 @@
 #include <atomic>
 
 #include "urma_jetty_abstract.h"
+#include "urma_jetty_shared_types.h"
 
 namespace ock {
 namespace ubs {
@@ -28,16 +29,16 @@ namespace urma {
  *                                   |
  *            +----------------------+---------------------------+
  *            | send role                                        | recv role
- *            | (pJetty picked per post)                         | (one pJetty, fixed per connection)
+ *            | (pJetty pinned per connection)                   | (one pJetty, fixed per connection)
  *            v                                                  v
  *     PostSendWr / PostWriteImm / PostSendImm                      PostRecvWr
  *            |                                                  |
- *            | pool picks a send pJetty on every post           | always forwards to the single
- *            | (round-robin over the ctx's send bucket;         | recv pJetty bound via
- *            | ctrl-only posts pick the reserved ctrl           | BindRecvJetty() at negotiate
- *            | slot when the ctrl channel is isolated;          | time; its raw id is what the
- *            | a failed main post retries once on the           | peer imports as its target
- *            | candidate pick from the same range)              |
+ *            | land on the send pJetty resolved once at         | always forwards to the single
+ *            | acquire (the pool hashes the connection's        | recv pJetty bound via
+ *            | local fd onto one data slot and pins the         | BindRecvJetty() at negotiate
+ *            | result in this wrapper; ctrl-only posts take     | time; its raw id is what the
+ *            | the reserved ctrl slot when the ctrl channel     | peer imports as its target
+ *            | is isolated)                                     |
  *            v                                                  v
  *     [ send pJetty #0 ] [ send pJetty #1 ] ...                    [ recv pJetty ]
  *      shared jfs; per-jetty post cadence                           shared jfr; peer CQEs routed by
@@ -47,8 +48,10 @@ namespace urma {
  * Notes:
  * - Every send/recv pJetty above is owned by the pool and shared by all connections of the same
  *   ctx; this wrapper only holds references (pool_ and recv_jetty_), never hardware resources.
- * - The send pick varies from post to post, while the recv jetty is bound once; when a ctx owns
- *   a single jetty, both roles may land on the same physical jetty.
+ * - The send pick is resolved once at acquire time from the connection's local_fd (its local
+ *   socket fd) and pinned in data_/ctrl_, so one connection always lands on the same send pJetty
+ *   and the per-post work shrinks to a cadence bump plus the post itself; the recv jetty is bound
+ *   once. When a ctx owns a single jetty, both roles may land on the same physical jetty.
  * - JettyId()/Context()/Token() delegate to the recv jetty, because the negotiate phase
  *   advertises the recv jetty's identity to the peer.
  */
@@ -57,10 +60,19 @@ public:
     /**
      * @brief Create a virtual jetty served by the given shared pool
      *
-     * @param pool  [in] the pool handing this jetty out, owns the send pJetties picked by every
-     *                   post and the recv jetty bound later; kept as a counted reference
+     * @param pool            [in] the pool handing this jetty out, owns the send pJetties the
+     *                             pinned slots point at and the recv jetty bound later; kept as
+     *                             a counted ref
+     * @param local_fd        [in] the connection's local socket fd the send pick was resolved
+     *                             from; kept so a slot rebuild can re-pin with the same fd
+     * @param slots           [in] data/ctrl send slots posts land on, resolved once at acquire
+     *                             time; ctrl shares the data pick unless the ctrl channel is
+     *                             isolated
+     * @param complete_period [in] one CQE per complete_period posts on a jetty, so the shared jfs
+     *                             drains
      */
-    explicit UrmaSharedJetty(const UrmaSharedJettyPoolPtr &pool) noexcept;
+    UrmaSharedJetty(const UrmaSharedJettyPoolPtr &pool, uint32_t local_fd, UrmaSendJettySlots slots,
+                    uint32_t complete_period) noexcept;
 
     ~UrmaSharedJetty() override = default;
 
@@ -143,25 +155,24 @@ public:
 
 private:
     /**
-     * @brief Common tail shared by PostWriteImm and PostSendImm
+     * @brief Stamp the peer-local fd/gen into one imm data word
      *
-     * Stamps dst_fd into the imm data, decodes the imm opcode to route ctrl notifications
-     * (same policy as PostWriteImm), picks a send jetty from the pool together with a fallback
-     * candidate, and ORs the per-jetty post cadence into the completion enable so the shared
-     * jfs drains.
+     * The receiver uses these fields to route the shared-jfr imm CQE to the right socket. The
+     * routing class (IsCtrlOpcode) is decoded by the caller, so this method only mutates imm_data.
      *
-     * @param imm_data        [in,out] imm data to stamp dst_fd into, written back on return
-     * @param complete_enable [in,out] completion enable, OR-ed with the picked jetty's cadence
-     * @param main_pick       [out] picked send jetty, valid only on success
-     * @param candidate_pick  [out] fallback send jetty for a failed main post; its jetty is null
-     *                             when the ctx owns a single usable send jetty
+     * @param imm_data [in,out] imm data to stamp dst_fd/gen into, written back on return
      */
-    urma_status_t PrepareImmSend(uint64_t &imm_data, uint32_t &complete_enable, UrmaSendJettyPick &main_pick,
-                                 UrmaSendJettyPick &candidate_pick) noexcept;
+    void StampImmData(uint64_t &imm_data) noexcept;
 
     const UrmaSharedJettyPoolPtr pool_;
     UrmaTargetJetty target_jetty_{};
     UrmaJettyPtr recv_jetty_;
+    /* send pick, resolved once at acquire time: data/ctrl slots plus the fd the pick was
+     * resolved from (kept for a stage-2 slot rebuild re-pin) */
+    uint32_t local_fd_ = 0;
+    UrmaSendJettySlots slots_{};
+    /* one CQE per complete_period_ posts on a jetty, so the shared jfs drains */
+    uint32_t complete_period_ = 0;
     std::atomic<uint32_t> peer_fd_{0};
     std::atomic<uint8_t> peer_gen_{0};
 };

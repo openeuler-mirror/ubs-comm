@@ -56,22 +56,13 @@ Result SetupBucket(BucketType &bucket, const UrmaContextPtr &ctx, const std::vec
 }
 
 /*
- * Round-robin pick over one ctx's bucket. The picked range depends on the ctrl reservation:
- *  - data posts (is_ctrl=false): [0, data_slot_count); when a ctrl slot is reserved this excludes
- *    it, so data traffic never lands on the control channel.
- *  - ctrl posts (is_ctrl=true): [data_slot_count, slots.size()) if a ctrl slot is reserved
- *    (exactly one slot, its own round-robin counter); otherwise the full [0, slots.size())
- *    range shared with data — a ctx with a single send jetty shares it between ctrl and data.
- * The ctrl-slot counter is resolved per bucket type via CtrlSlotIndex(): send buckets own the
- * counter, recv buckets carry none and are never picked with is_ctrl=true.
- * When complete_period is non-zero (send picks), the picked jetty counts the post and every
- * complete_period-th one sets the out slot's complete_enable to 1. When out_candidate is given,
- * it receives the next slot of the same range as the fallback post target (null on a single-slot
- * range); recv picks never ask for a candidate.
+ * Round-robin pick over one ctx's recv bucket. Recv picks happen once per connection bind, are
+ * never ctrl (recv buckets carry no reserved ctrl slot). Send picks are resolved once per
+ * connection by UrmaJettySlotBuckets::ResolveSendJetty() instead — they carry no per-post work
+ * at all beyond the per-jetty cadence bump.
  */
 template <typename BucketType, typename SlotType>
-Result PickSlot(std::vector<BucketType> &buckets, const UrmaContextPtr &context, bool is_ctrl, uint32_t complete_period,
-                SlotType *out_slot, SlotType *out_candidate = nullptr) noexcept
+Result PickSlotRR(std::vector<BucketType> &buckets, const UrmaContextPtr &context, SlotType *out_slot) noexcept
 {
     if (UNLIKELY(context == nullptr || out_slot == nullptr)) {
         UBS_VLOG_ERR("Failed to pick jetty slot as the context or the out slot is null");
@@ -92,38 +83,10 @@ Result PickSlot(std::vector<BucketType> &buckets, const UrmaContextPtr &context,
             return UBS_ERROR;
         }
 
-        uint32_t begin = 0;
-        uint32_t end = static_cast<uint32_t>(bucket.slots.size());
-        uint32_t *counter = &bucket.slot_index;
-        if (is_ctrl && bucket.data_slot_count < end) {
-            /* ctrl-only reservation exists: pick inside the reserved tail range */
-            begin = bucket.data_slot_count;
-            counter = bucket.CtrlSlotIndex();
-        } else if (!is_ctrl && bucket.data_slot_count > 0 && bucket.data_slot_count < end) {
-            /* data posts never pick the reserved ctrl slot */
-            end = bucket.data_slot_count;
-        }
-
-        const uint32_t range = end - begin;
-        const uint32_t slot_idx = FetchAddRoundRobin(*counter, range);
-        auto &picked = bucket.slots[begin + slot_idx];
+        const uint32_t slot_idx = FetchAddRoundRobin(bucket.slot_index, static_cast<uint32_t>(bucket.slots.size()));
+        auto &picked = bucket.slots[slot_idx];
         out_slot->jetty = picked.jetty;
         out_slot->bucket_index = static_cast<uint32_t>(i);
-        out_slot->complete_enable = complete_period > 0 ? picked.OnPost(complete_period) : 0;
-
-        if (out_candidate != nullptr) {
-            /* candidate: the next slot in the same round-robin range */
-            if (range > 1) {
-                auto &next = bucket.slots[begin + (slot_idx + 1) % range];
-                out_candidate->jetty = next.jetty;
-                out_candidate->bucket_index = out_slot->bucket_index;
-                out_candidate->complete_enable = complete_period > 0 ? next.OnPost(complete_period) : 0;
-            } else {
-                out_candidate->jetty = nullptr;
-                out_candidate->bucket_index = out_slot->bucket_index;
-                out_candidate->complete_enable = 0;
-            }
-        }
         return UBS_OK;
     }
 
@@ -268,6 +231,8 @@ Result UrmaSharedJettyPool::Init(const UrmaJettyPoolOptions &options) noexcept
     }
 
     options_ = options;
+    /* one CQE per jfs_depth/4 posts; the options are frozen after Init, so is the period */
+    complete_period_ = std::max(1U, options_.jfs_depth / 4U);
     inited_ = true;
 
     /* should execute after io buffer pool initialization */
@@ -385,7 +350,16 @@ Result UrmaSharedJettyPool::AcquireJetty(const UrmaJfcPtr &jfc, UrmaJettyOptions
         return pick_result;
     }
 
-    auto shared_jetty = MakeRef<UrmaSharedJetty>(this);
+    /* the send pick is resolved once here and kept in the wrapper */
+    UrmaSendJettySlots slots;
+    const Result resolve_result =
+        slot_buckets_.ResolveSendJetty(recv_slot.bucket_index, jetty_options.local_fd, &slots);
+    if (UNLIKELY(resolve_result != UBS_OK)) {
+        UBS_VLOG_ERR("Failed to resolve the send pick while getting jetty from the shared jetty pool");
+        return resolve_result;
+    }
+
+    auto shared_jetty = MakeRef<UrmaSharedJetty>(this, jetty_options.local_fd, slots, complete_period_);
     if (UNLIKELY(shared_jetty == nullptr)) {
         UBS_VLOG_ERR("Failed to allocate virtual jetty while getting jetty from the shared jetty pool");
         return UBS_ERROR;
@@ -393,7 +367,8 @@ Result UrmaSharedJettyPool::AcquireJetty(const UrmaJfcPtr &jfc, UrmaJettyOptions
 
     shared_jetty->BindRecvJetty(recv_slot.jetty);
     jetty = RefStaticCast<UrmaAbstractJetty, UrmaSharedJetty>(shared_jetty);
-    UBS_VLOG_TRACE("Got shared jetty, recv jetty id(%u), ctx(%u)", recv_slot.jetty->JettyId(), recv_slot.bucket_index);
+    UBS_VLOG_TRACE("Got shared jetty, recv jetty id(%u), ctx(%u), local fd(%u)", recv_slot.jetty->JettyId(),
+                   recv_slot.bucket_index, jetty_options.local_fd);
     return UBS_OK;
 }
 
@@ -408,31 +383,6 @@ void UrmaSharedJettyPool::ReleaseJetty(const UrmaAbstractJettyPtr &jetty) noexce
      * unbind it so the returned wrapper no longer advertises it */
     auto shared_jetty = RefStaticCast<UrmaSharedJetty, UrmaAbstractJetty>(jetty);
     shared_jetty->BindRecvJetty(nullptr);
-}
-
-Result UrmaSharedJettyPool::PickSendJetty(const UrmaContextPtr &ctx, bool is_ctrl, UrmaSendJettyPick &main_jetty,
-                                          UrmaSendJettyPick &candidate_jetty) noexcept
-{
-    if (UNLIKELY(!inited_)) {
-        UBS_SLOG_ERR("Failed to pick send jetty as the shared jetty pool is not initialized");
-        return UBS_ERROR;
-    }
-
-    UrmaSendJettySlot send_slot;
-    UrmaSendJettySlot candidate_slot;
-    /* one CQE per jfs_depth/4 posts */
-    const uint32_t complete_period = std::max(1U, options_.jfs_depth / 4U);
-    const Result pick_result =
-        slot_buckets_.PickSendJettySlot(ctx, is_ctrl, complete_period, &send_slot, &candidate_slot);
-    if (UNLIKELY(pick_result != UBS_OK)) {
-        UBS_SLOG_ERR("Failed to pick send jetty from the shared jetty pool slot buckets");
-        return pick_result;
-    }
-    main_jetty.jetty = send_slot.jetty;
-    main_jetty.complete_enable = send_slot.complete_enable;
-    candidate_jetty.jetty = candidate_slot.jetty;
-    candidate_jetty.complete_enable = candidate_slot.complete_enable;
-    return UBS_OK;
 }
 
 uint32_t UrmaSharedJettyPool::EffectiveSendCount(uint32_t requested, uint32_t ctx_count, bool isolate_ctrl) noexcept
@@ -504,14 +454,40 @@ void UrmaJettySlotBuckets::UnInit() noexcept
 Result UrmaJettySlotBuckets::PickRecvJettySlot(const UrmaContextPtr &context,
                                                UrmaRecvJettySlot *recv_jetty_slot) noexcept
 {
-    return PickSlot(recv_jetty_slot_buckets_, context, false, 0, recv_jetty_slot);
+    return PickSlotRR(recv_jetty_slot_buckets_, context, recv_jetty_slot);
 }
 
-Result UrmaJettySlotBuckets::PickSendJettySlot(const UrmaContextPtr &context, bool is_ctrl, uint32_t complete_period,
-                                               UrmaSendJettySlot *send_jetty_slot,
-                                               UrmaSendJettySlot *candidate_slot) noexcept
+Result UrmaJettySlotBuckets::ResolveSendJetty(uint32_t bucket_index, uint32_t local_fd,
+                                              UrmaSendJettySlots *slots) noexcept
 {
-    return PickSlot(send_jetty_slot_buckets_, context, is_ctrl, complete_period, send_jetty_slot, candidate_slot);
+    if (UNLIKELY(bucket_index >= send_jetty_slot_buckets_.size())) {
+        UBS_SLOG_ERR("Failed to resolve send jetty as the bucket index(" << bucket_index << ") is out of range("
+                                                                         << send_jetty_slot_buckets_.size()
+                                                                         << ")");
+        return UBS_INVALID_PARAM;
+    }
+    if (UNLIKELY(slots == nullptr)) {
+        UBS_SLOG_ERR("Failed to resolve send jetty as the out slots is null");
+        return UBS_INVALID_PARAM;
+    }
+    auto &bucket = send_jetty_slot_buckets_[bucket_index];
+    if (UNLIKELY(bucket.slots.empty())) {
+        UBS_SLOG_ERR("Failed to resolve send jetty as the send bucket is empty");
+        return UBS_ERROR;
+    }
+
+    /* data posts pick [0, data_slot_count): the whole range unless a ctrl slot is reserved */
+    const uint32_t data_idx = HashSlotIndex(local_fd, bucket.data_slot_count);
+    slots->data = &bucket.slots[data_idx];
+
+    if (bucket.data_slot_count < bucket.slots.size()) {
+        /* ctrl channel isolated: ctrl posts always take the reserved tail slot */
+        slots->ctrl = &bucket.slots[bucket.data_slot_count];
+    } else {
+        /* ctrl shares the data range, so it lands on the same (fixed) pick */
+        slots->ctrl = slots->data;
+    }
+    return UBS_OK;
 }
 
 } // namespace urma

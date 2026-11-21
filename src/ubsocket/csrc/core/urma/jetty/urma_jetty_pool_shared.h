@@ -38,21 +38,6 @@ public:
 
     void ReleaseJetty(const UrmaAbstractJettyPtr &jetty) noexcept override;
 
-    /**
-     * @brief Pick a send pJetty of the given ctx together with a fallback candidate
-     *
-     * @param ctx              [in] context whose send bucket is picked from
-     * @param is_ctrl          [in] true picks the ctx's reserved ctrl-only jetty when the pool
-     *                              isolates the ctrl channel, falling back to the shared range otherwise
-     * @param main_jetty            [out] the picked physical jetty with its forced-completion flag
-     * @param candidate_jetty  [out] the next physical jetty of the same round-robin range, to be
-     *                              used only when the post on the main jetty failed; its jetty is
-     *                              null when the ctx owns a single usable send jetty, so the
-     *                              caller skips the fallback post
-     */
-    Result PickSendJetty(const UrmaContextPtr &ctx, bool is_ctrl, UrmaSendJettyPick &main_jetty,
-                         UrmaSendJettyPick &candidate_jetty) noexcept;
-
 private:
     /**
      * @brief Effective send pJetty count given the requested pool size and the ctx count
@@ -95,6 +80,8 @@ private:
     std::mutex mutex_;                  /* protect all members below */
     bool inited_ = false;               /* inited or not */
     UrmaJettyPoolOptions options_{};    /* options given by Init() */
+    uint32_t complete_period_ = 0;      /* one CQE per complete_period_ posts on a send jetty,
+                                         * jfs_depth/4, frozen after Init */
     UrmaJettySlotBuckets slot_buckets_; /* send/recv pJetty slots buckets */
 };
 } // namespace urma

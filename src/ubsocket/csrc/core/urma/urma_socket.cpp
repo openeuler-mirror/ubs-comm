@@ -475,7 +475,7 @@ Result UrmaSocket::CreateUrmaResources()
     jetty_options.link_priority = (UrmaSetting::UBS_LINK_PRIORITY == UBSOCKET_LINK_PRIORITY_NOT_SET) ?
                                       UINT8_MAX :
                                       static_cast<uint8_t>(UrmaSetting::UBS_LINK_PRIORITY);
-
+    jetty_options.local_fd = static_cast<uint32_t>(raw_socket_);
     ret = jetty_pool->AcquireJetty(jfc, jetty_options, jetty_);
     if (ret != UBS_OK) {
         UBS_SLOG_ERR("UrmaSocket: create jetty from pool failed, fd=" << raw_socket_);

@@ -390,6 +390,8 @@ Result UrmaBackend::InitJettyPool() noexcept
     UrmaJettyPoolOptions options;
     options.context_pool = context_pool_;
     options.poller_set = poller_set_;
+    options.jfs_depth = CalcJfsDepthOf(UrmaSetting::UBS_CONNECTS_BUF_DEFAULT_KB * 1024U);
+    options.jfr_depth = CalcJfrDepthOf(UrmaSetting::UBS_CONNECTS_BUF_DEFAULT_KB * 1024U);
 
     UrmaJettyType pool_type = JETTY_TYPE_DEDICATED;
     if (UrmaSetting::UBS_JETTY_POOL_MODE == JETTY_TYPE_SHARED) {
@@ -400,13 +402,8 @@ Result UrmaBackend::InitJettyPool() noexcept
             options.init_jetty_count = static_cast<uint16_t>(UrmaSetting::UBS_JETTY_POOL_SHARED_TX_COUNT);
             options.max_jetty_count = static_cast<uint16_t>(UrmaSetting::UBS_JETTY_POOL_SHARED_TX_COUNT);
             options.shared_rx_count = UrmaSetting::UBS_JETTY_POOL_SHARED_RX_COUNT;
-            options.jfs_depth = URMA_MAX_JFS_DEPTH;
             options.jfr_depth = URMA_MAX_JFC_DEPTH;
-
         }
-    } else {
-        options.jfs_depth = CalcJfsDepthOf(UrmaSetting::UBS_CONNECTS_BUF_DEFAULT_KB * 1024U);
-        options.jfr_depth = CalcJfrDepthOf(UrmaSetting::UBS_CONNECTS_BUF_DEFAULT_KB * 1024U);
     }
 
     auto tmp_jetty_pool = UrmaAbstractJettyPool::CreatePool(0, pool_type, 0);

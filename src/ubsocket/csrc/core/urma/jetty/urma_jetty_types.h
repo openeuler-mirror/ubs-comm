@@ -67,6 +67,9 @@ struct UrmaJettyOptions {
     urma_transport_mode_t transport_mode = URMA_TM_RM; /* trans mode of the connection */
     urma_tp_type_t tp_type = URMA_CTP;                 /* rtp/ctp/utp of the connection */
     uint8_t link_priority = UINT8_MAX;                 /* jfs priority (SL), UINT8_MAX = not set */
+    /* the connection's local socket fd; the shared pool hashes it to pin the connection onto one
+     * send pJetty, the dedicated pool ignores it */
+    uint32_t local_fd = 0;
     uint32_t jfs_depth = 0;
     uint32_t jfr_depth = 0;
 };
