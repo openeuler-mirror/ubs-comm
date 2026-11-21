@@ -35,6 +35,9 @@
 #include "core/urma/urma_backend.h"
 #include "core/urma/urma_data_rx_ops.h"
 #include "core/urma/urma_data_tx_ops.h"
+#include "core/urma/urma_data_tx_plan.h"
+#include "core/urma/urma_data_tx_preprocess.h"
+#include "core/urma/urma_io_buf_pool.h"
 #include "core/urma/urma_event_dispatch.h"
 #include "core/urma/urma_setting.h"
 #include "core/urma/urma_socket.h"
@@ -58,6 +61,10 @@ static constexpr uint64_t TEST_CHUNK = UrmaSockBuf::kChunkSize;
 static char g_mock_buf[256 * 1024];
 static UrmaJetty *dummy_jetty_ = nullptr;      /* 文件级: 供匿名 namespace 助手函数共享 */
 static UrmaDedicatedJettyPtr dummy_dedicated_; /* dummy 物理 jetty 的 wrapper */
+
+/* all-tiny compose batches never dereference the pool; a non-null pointer passes
+ * Build's pool check */
+UrmaIoBufferPool g_composePool;
 
 static urma_status_t MockUrmaPostSendWrSuccess(urma_jetty_t *, urma_jfs_wr_t *, urma_jfs_wr_t **)
 {
@@ -1830,6 +1837,59 @@ TEST_F(UrmaSocketTest, Shutdown_EntryAndFlags)
             DestroyCloseEnv(env);
         }
     }
+}
+
+/* all-inline compose messages (every slice <= 100B, large_idx == 0) must stamp the
+ * slot head with the in-flight sentinel; previously user_ctx stayed 0, so the
+ * matching ack was dropped as "slot idle" and the slot leaked until window deadlock */
+TEST_F(UrmaSocketTest, ComposeAllInlineMessageStampAndAckRelease)
+{
+    MOCKER(eventfd_write).stubs().will(returnValue(0));
+    auto env = MakeBoundCloseEnv();
+    g_postSendWrCalls = 0;
+    UrmaApi::urma_post_jetty_send_wr_ptr = MockPostSendWrCapture;
+
+    /* force the compose plan: AUTO picks by ratio and Threshold steals all-tiny input */
+    const auto savedPlanMode = UrmaSetting::UBS_TX_PLAN_MODE;
+    UrmaSetting::UBS_TX_PLAN_MODE = TxPlanMode::COMPOSE;
+    auto &pre = DataTxPreprocess::GetInstance();
+    const auto savedPool = pre.pool;
+    const auto savedInRange = pre.all_in_range;
+    pre.pool = &g_composePool; /* all-tiny slices never dereference the pool */
+    pre.all_in_range = true;
+
+    char buf[100] = {0};
+    struct iovec iov[2] = {{buf, 50}, {buf + 50, 50}};
+    const uint64_t used_before = env.sock->send_buf_->Used();
+    UrmaTxOps tx_ops(TEST_FD, ComposeTxPlanBuilder::Instance());
+    auto sock = RefConvert<UrmaSocket, Socket>(env.sock);
+    errno = 0;
+    ASSERT_EQ(static_cast<ssize_t>(100), tx_ops.WriteVOnce(sock, iov, 2, 0));
+    ASSERT_EQ(1, g_postSendWrCalls);
+
+    WriteImmData sent{g_lastNotifyData};
+    ASSERT_EQ(static_cast<uint64_t>(PRE_WRITE_COMPOSE), sent.ubsocket.opcode);
+    EXPECT_GT(env.sock->send_buf_->Used(), used_before); /* slot in flight */
+
+    /* before the fix user_ctx stayed 0; now the head carries the in-flight sentinel */
+    auto *head = reinterpret_cast<UrmaMessageHead *>(
+        env.sock->send_buf_addr_ + static_cast<uint64_t>(sent.ubsocket.buffer_offset) *
+                                       UrmaSetting::URMA_SND_BUFF_ALLOC_UNIT);
+    EXPECT_EQ(URMA_INLINE_USER_CTX_SENTINEL, head->user_ctx);
+
+    /* before the fix this ack was dropped as slot idle, Used never fell */
+    WriteImmData ack{POST_WRITE, sent.ubsocket.buffer_offset, 0, TEST_FD};
+    env.sock->HandleRecvCqe(ack);
+    EXPECT_EQ(used_before, env.sock->send_buf_->Used());
+
+    /* duplicate ack after release is discarded as slot idle */
+    env.sock->HandleRecvCqe(ack);
+    EXPECT_EQ(used_before, env.sock->send_buf_->Used());
+
+    pre.pool = savedPool;
+    pre.all_in_range = savedInRange;
+    UrmaSetting::UBS_TX_PLAN_MODE = savedPlanMode;
+    DestroyCloseEnv(env);
 }
 
 /* shutdown 与本端 IO 门控: SHUT_WR 后 writev 返回 EPIPE; SHUT_RD 后 readv 一次性返回 EOF 且不 post */
