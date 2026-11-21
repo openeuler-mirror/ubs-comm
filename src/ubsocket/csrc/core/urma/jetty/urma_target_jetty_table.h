@@ -13,6 +13,7 @@
 
 #include <unordered_map>
 
+#include "common/ubsocket_leaky_singleton.h"
 #include "common/ubsocket_lock.h"
 #include "core/urma/urma_wrapper.h"
 
@@ -39,8 +40,7 @@ struct UrmaTargetJettyKey {
     ALWAYS_INLINE bool operator==(const UrmaTargetJettyKey &rhs) const noexcept
     {
         return ctx == rhs.ctx && token == rhs.token && jetty_id.uasid == rhs.jetty_id.uasid &&
-               jetty_id.id == rhs.jetty_id.id &&
-               jetty_id.eid.in6.subnet_prefix == rhs.jetty_id.eid.in6.subnet_prefix &&
+               jetty_id.id == rhs.jetty_id.id && jetty_id.eid.in6.subnet_prefix == rhs.jetty_id.eid.in6.subnet_prefix &&
                jetty_id.eid.in6.interface_id == rhs.jetty_id.eid.in6.interface_id;
     }
 
@@ -62,8 +62,7 @@ struct UrmaTargetJettyKey {
 
         ALWAYS_INLINE size_t operator()(const UrmaTargetJettyKey &key) const noexcept
         {
-            return HashJettyId(key.jetty_id) ^ Mix64(reinterpret_cast<uint64_t>(key.ctx)) ^
-                   (Mix64(key.token) << 2);
+            return HashJettyId(key.jetty_id) ^ Mix64(reinterpret_cast<uint64_t>(key.ctx)) ^ (Mix64(key.token) << 2);
         }
     };
 };
@@ -77,12 +76,13 @@ struct UrmaTargetJettyKey {
  * always runs outside any lock; concurrent misses on the same key are reconciled by a
  * double-check after the import.
  */
-class UrmaTargetJettyTable {
+class UrmaTargetJettyTable : LeakySingleton<UrmaTargetJettyTable> {
+    friend class LeakySingleton<UrmaTargetJettyTable>;
+
 public:
     ALWAYS_INLINE static UrmaTargetJettyTable &Instance() noexcept
     {
-        static UrmaTargetJettyTable instance;
-        return instance;
+        return LeakySingleton<UrmaTargetJettyTable>::Instance();
     }
 
     /**
