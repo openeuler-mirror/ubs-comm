@@ -346,6 +346,17 @@ void SocketBase::RegisterPendingEpollAdd()
         return;
     }
 
+    /* fd 号可能已被内核复用: 只有表中该 fd 仍映射到本对象(或本连接降级后的 TCP socket)
+     * 时才允许注册, 否则会把上一个连接的事件类型/应用数据落到新连接的 fd 上。 */
+    SocketPtr current = ArraySet<Socket>::GetInstance().GetItem(raw_socket_);
+    if (UNLIKELY(current.Get() != static_cast<Socket *>(this))) {
+        if (current.Get() == nullptr || current->Type() != SocketType::SOCK_TYPE_TCP) {
+            UBS_VLOG_WARN("skip pending epoll add, fd(%d) no longer maps to this socket, current: %p\n", raw_socket_,
+                          static_cast<void *>(current.Get()));
+            return;
+        }
+    }
+
     struct epoll_event ev = {};
     ev.events = events;
     ev.data = data;
@@ -371,11 +382,7 @@ void SocketBase::ReleaseConnObjects()
         delete connector_;
         connector_ = nullptr;
     }
-
-    if (pending_ops_ != nullptr) {
-        delete pending_ops_;
-        pending_ops_ = nullptr;
-    }
+    /* pending_ops_ 延迟到 ~SocketBase 释放, 避免与并发 EpollCtlDel::ClearPendingEpoll 竞争 */
 }
 
 int SocketBase::GetSockOpt(int fd, int level, int optname, void *optval, socklen_t *optlen)

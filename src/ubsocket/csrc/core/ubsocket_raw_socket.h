@@ -77,9 +77,17 @@ public:
     }
 
 private:
-    Result Initialize() noexcept override {}
+    Result Initialize() noexcept override
+    {
+        return UBS_OK;
+    }
+
     void UnInitialize() noexcept override {}
-    bool IsBindRemote() override {}
+
+    bool IsBindRemote() override
+    {
+        return false;
+    }
 };
 
 using RawSocketPtr = Ref<RawSocket>;

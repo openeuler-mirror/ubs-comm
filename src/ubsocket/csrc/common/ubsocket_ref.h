@@ -198,6 +198,18 @@ public:
          */
     }
 
+    /*
+     * Adopt an already-acquired reference: the caller transfers ownership of one
+     * reference to newObj into the returned Ref without increasing the refcount.
+     * Used by registries (e.g. ArraySet) that hand out the reference stored in a slot.
+     */
+    static Ref<T> Adopt(T *newObj) noexcept
+    {
+        Ref<T> ref;
+        ref.mObj = newObj;
+        return ref;
+    }
+
     ~Ref()
     {
         if (mObj != nullptr) {

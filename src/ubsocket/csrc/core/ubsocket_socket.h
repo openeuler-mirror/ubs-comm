@@ -144,6 +144,11 @@ public:
             }
         }
         ReleaseConnObjects();
+        /* pending_ops_ 不随 ReleaseConnObjects 提前释放: 并发 epoll_ctl(DEL) 在观察到
+         * SOCK_STAT_CONNECTING 后会调用 ClearPendingEpoll(), 提前 delete 会造成
+         * use-after-free。对象析构时已无其它线程持有引用, 此处释放安全。 */
+        delete pending_ops_;
+        pending_ops_ = nullptr;
     }
 
     virtual Result Initialize() noexcept = 0;

@@ -193,7 +193,12 @@ bool UrmaConnOps::DegradeToTcp(SocketCreateType create_type)
         return false;
     }
     raw->create_type_ = create_type;
-    ArraySet<Socket>::GetInstance().OverrideItem(fd_, raw.Get());
+    /* fd 号可能已被内核复用并映射到新连接: 只有槽位仍是本连接的对象时才替换,
+     * 否则会把新连接的注册项挤掉(旧对象被释放, 新 fd 语义错乱)。 */
+    if (!ArraySet<Socket>::GetInstance().OverrideItemIf(fd_, sock_.Get(), raw.Get())) {
+        UBS_VLOG_WARN("UrmaConnOps degrade skipped, fd(%d) no longer belongs to this socket\n", fd_);
+        return false;
+    }
     UBS_VLOG_INFO("ubsocket is degraded to TCP.\n");
     return true;
 }
@@ -268,7 +273,10 @@ void UrmaConnOps::ServerOnConnFailed()
 {
     bool expected = true;
     if (registered_.compare_exchange_strong(expected, false)) {
-        ArraySet<Socket>::GetInstance().OverrideItem(fd_, nullptr);
+        /* 只摘除本连接的注册项: fd 被复用后槽位可能已属于新连接, 不能误删(会释放新对象) */
+        if (sock_ == nullptr || !ArraySet<Socket>::GetInstance().OverrideItemIf(fd_, sock_.Get(), nullptr)) {
+            UBS_VLOG_WARN("UrmaConnOps server cleanup skipped, fd(%d) no longer belongs to this socket\n", fd_);
+        }
     }
 }
 
@@ -548,7 +556,20 @@ Result UrmaConnOps::RegisterSocket()
     if (!registered_.compare_exchange_strong(expected, true)) {
         return UBS_OK; /* 其他路径已注册 */
     }
-    ArraySet<Socket>::GetInstance().OverrideItem(fd_, sock_.Get());
+    /* fd 号可能已被内核复用: 槽位已属于另一条 UBS 连接时拒绝注册, 不能覆盖别人的对象;
+     * 槽位为空或仍是 accept 时放入的 TCP RawSocket 占位时才允许替换。 */
+    SocketPtr current = ArraySet<Socket>::GetInstance().GetItem(fd_);
+    if (current.Get() != nullptr && current.Get() != sock_.Get() &&
+        current->Type() != SocketType::SOCK_TYPE_TCP) {
+        registered_.store(false, std::memory_order_release);
+        UBS_VLOG_ERR("UrmaConnOps register socket failed, fd(%d) already owned by another ubsocket\n", fd_);
+        return UBS_ERROR;
+    }
+    if (!ArraySet<Socket>::GetInstance().OverrideItemIf(fd_, current.Get(), sock_.Get())) {
+        registered_.store(false, std::memory_order_release);
+        UBS_VLOG_ERR("UrmaConnOps register socket failed, fd(%d) mapping changed concurrently\n", fd_);
+        return UBS_ERROR;
+    }
     UBS_VLOG_DEBUG("UrmaConnOps socket registered into ArraySet, fd: %d\n", fd_);
     return UBS_OK;
 }
