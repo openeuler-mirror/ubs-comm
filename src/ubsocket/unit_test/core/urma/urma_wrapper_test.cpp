@@ -12,6 +12,7 @@
 #include <mockcpp/mockcpp.hpp>
 
 #include <sstream>
+#include <vector>
 
 #include "jetty/urma_jetty_dedicated.h"
 #include "urma_data_rx_ops.h"
@@ -333,6 +334,26 @@ protected:
     UrmaContextPtr context_{nullptr};
     bool savedApiLoaded_{false};
 };
+
+TEST_F(UrmaWrapperTest, ContextSurvivesMoreThan65536References)
+{
+    constexpr uint32_t wrapBoundary = 1U << 16;
+    std::vector<UrmaContextPtr> holders;
+    holders.reserve(wrapBoundary);
+    holders.assign(wrapBoundary - 1, context_);
+
+    // Fail before releasing a reference that would delete the context on the old implementation.
+    ASSERT_EQ(wrapBoundary, context_->ref_count_);
+
+    holders.push_back(context_);
+    holders.pop_back();
+    EXPECT_EQ(0U, g_deleteCount);
+    holders.clear();
+    EXPECT_EQ(0U, g_deleteCount);
+
+    context_ = nullptr;
+    EXPECT_EQ(1U, g_deleteCount);
+}
 
 TEST_F(UrmaWrapperTest, Device_FormatsAttributesAndEnumValues)
 {

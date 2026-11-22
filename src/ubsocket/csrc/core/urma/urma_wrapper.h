@@ -163,7 +163,7 @@ struct UrmaBadPortRecord {
     std::atomic<uint64_t> error_occurred_time{0};
 };
 
-class UrmaContext : public Referable {
+class UrmaContext : public Referable32 {
 public:
     static Result CreateContext(const std::string &devName, uint32_t eidIndex, UrmaContextPtr &out);
     static Result LookupContext(const std::string &devName, uint32_t eidIndex, UrmaContextPtr &out);
@@ -496,7 +496,7 @@ ALWAYS_INLINE uint32_t UrmaJfr::Token() const noexcept
     return token_;
 }
 
-class UrmaJetty : public Referable {
+class UrmaJetty : public Referable32 {
 public:
     UrmaJetty(urma_tp_type_t rtp_ctp_utp, uint32_t jettyId, urma_jetty_t *jetty, const UrmaContextPtr &ctx,
               const UrmaJfsPtr &jfs, const UrmaJfrPtr &jfr)

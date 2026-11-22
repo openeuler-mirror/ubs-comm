@@ -24,7 +24,7 @@ namespace urma {
  * physical jetty for every request, while the shared implementation hands several requests the
  * same pre-created physical jetty(s).
  */
-class UrmaAbstractJettyPool : public Referable {
+class UrmaAbstractJettyPool : public Referable32 {
 public:
     /**
      * @brief Create a concrete jetty pool by the given type
