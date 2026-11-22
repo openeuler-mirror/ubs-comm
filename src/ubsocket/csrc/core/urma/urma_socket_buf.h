@@ -92,6 +92,11 @@ public:
         (void)alloc;
         return false;
     }
+
+    virtual uint64_t StatAvailable() const noexcept
+    {
+        return UINT64_MAX;
+    }
 };
 using UrmaSockBufPtr = Ref<UrmaSockBuf>;
 
@@ -126,6 +131,17 @@ public:
     bool Allocate(uint64_t size, uint64_t &offset) noexcept override;
     uint64_t Allocate(uint64_t minSize, uint64_t maxSize, uint64_t &offset) noexcept override;
     void Release(uint64_t offset, uint64_t size) noexcept override;
+    uint64_t StatAvailable() const noexcept override
+    {
+        for (unsigned attempt = 0; attempt < 3; ++attempt) {
+            const auto reclaimed = reclaim_tail_.load(std::memory_order_acquire);
+            const auto used = alloc_tail_atomic_.load(std::memory_order_acquire) - reclaimed;
+            if (used <= capacity_ && reclaimed == reclaim_tail_.load(std::memory_order_acquire)) {
+                return capacity_ - used;
+            }
+        }
+        return UINT64_MAX;
+    }
     uint64_t Available() const noexcept override;
     uint64_t Used() const noexcept override;
     uint64_t Capacity() const noexcept override
@@ -326,6 +342,10 @@ public:
     bool Allocate(uint64_t size, uint64_t &offset) noexcept override;
     uint64_t Allocate(uint64_t min_size, uint64_t max_size, uint64_t &offset) noexcept override;
     void Release(uint64_t offset, uint64_t size) noexcept override;
+    uint64_t StatAvailable() const noexcept override
+    {
+        return base_->StatAvailable();
+    }
     uint64_t Available() const noexcept override;
     uint64_t Used() const noexcept override;
     uint64_t Capacity() const noexcept override

@@ -15,6 +15,7 @@
 #include <atomic>
 #include <condition_variable>
 
+#include "iobuf/ubsocket_alloc_fixed_size_stats.h"
 #include "ubsocket_alloc_fixed_size_ra.h"
 #include "ubsocket_alloc_fixed_size_types.h"
 
@@ -99,6 +100,32 @@ public:
      * @param address      [in] address of memory to be freed
      */
     void DirectFree(uintptr_t address) noexcept;
+
+    FixedAllocatorStats GetStats() noexcept
+    {
+        FixedAllocatorStats stats;
+        {
+            std::unique_lock<std::mutex> lock(mutex_, std::try_to_lock);
+            if (!lock.owns_lock() || !IsInit()) {
+                return stats;
+            }
+            if (pool_space_start_address_ != 0 && pool_space_end_address_ >= pool_space_start_address_) {
+                stats.reserved_bytes = pool_space_end_address_ - pool_space_start_address_;
+                stats.reserved_valid = true;
+            }
+            if (pthread_spin_trylock(&spinlock_unaligned_) == 0) {
+                if (pthread_spin_trylock(&spinlock_aligned_) == 0) {
+                    stats.mini_total_blocks = total_mini_blocks_;
+                    stats.mini_global_free_blocks = uint64_t{free_mini_blocks_aligned_} + free_mini_blocks_unaligned_;
+                    stats.mini_valid = true;
+                    pthread_spin_unlock(&spinlock_aligned_);
+                }
+                pthread_spin_unlock(&spinlock_unaligned_);
+            }
+        }
+        stats.direct_valid = direct_allocator_.GetStatSizes(stats.direct_total_bytes, stats.direct_free_bytes);
+        return stats;
+    }
 
 private:
     void UnInitInner() noexcept;

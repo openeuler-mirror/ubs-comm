@@ -56,6 +56,9 @@ public:
      */
     virtual urma_jetty_id_t RawJettyId() const noexcept = 0;
 
+    /** Read the EID of the imported peer jetty, if available. */
+    virtual bool GetRemoteEid(urma_eid_t &eid) const noexcept = 0;
+
     /**
      * @brief Get the token that the peer needs to access the jfr of this jetty
      *

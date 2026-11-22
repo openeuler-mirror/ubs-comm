@@ -240,6 +240,17 @@ public:
     bool DirectAllocate(uint32_t size, uintptr_t &address) noexcept;
     void DirectFree(uintptr_t address) noexcept;
 
+    bool GetStatSizes(uint64_t &total, uint64_t &free) noexcept
+    {
+        std::unique_lock<std::mutex> lock(mutex_, std::try_to_lock);
+        if (!lock.owns_lock() || sub_allocator_ == nullptr) {
+            return false;
+        }
+        total = sub_allocator_->GetTotalSize();
+        free = sub_allocator_->GetFreeSize();
+        return free <= total;
+    }
+
 private:
     Result DoSyncExpand() noexcept;
     bool NeedAsyncExpandLocked() noexcept;

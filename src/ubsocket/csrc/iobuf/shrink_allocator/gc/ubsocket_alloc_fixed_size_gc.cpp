@@ -16,6 +16,32 @@ namespace ock {
 namespace ubs {
 namespace shrink_allocator {
 
+FixedAllocatorStats FixedGlobalCache::GetStats() noexcept
+{
+    FixedAllocatorStats stats;
+    if (space_.IsReserved()) {
+        stats.reserved_bytes = space_.End() - space_.Start();
+        stats.reserved_valid = true;
+    }
+
+    if (pthread_spin_trylock(&spinlock_aligned_) != 0) {
+        return stats;
+    }
+    stats.mini_total_blocks = mini_.totalMini;
+    stats.mini_global_free_blocks = mini_.freeMinis;
+    const auto directResident = direct_.resident;
+    const auto directAllocated = direct_.allocatedBytes;
+    pthread_spin_unlock(&spinlock_aligned_);
+
+    stats.mini_valid = true;
+    stats.direct_total_bytes = uint64_t{directResident} * options_.block_size_mb * SIZE_1M;
+    if (directAllocated <= stats.direct_total_bytes) {
+        stats.direct_free_bytes = stats.direct_total_bytes - directAllocated;
+        stats.direct_valid = true;
+    }
+    return stats;
+}
+
 uint32_t FixedGlobalCache::AlignUpToSingleBatchSize(uint32_t size) noexcept
 {
     const uint32_t batchSize = options_.batch_size;

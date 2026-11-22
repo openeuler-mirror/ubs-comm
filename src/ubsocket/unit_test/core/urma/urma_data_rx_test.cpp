@@ -79,7 +79,6 @@ protected:
         errno = 0;
         LockRegistry::RegisterDefaultOps();
         ArraySet<Socket>::GetInstance().Init();
-        GlobalSetting::UBS_TRACE_ENABLED = false;
         GlobalSetting::UBS_SPLIT_TRACE_ENABLED = false;
 
         memset(g_recv_buf, 0, BUF_SIZE);
@@ -508,6 +507,36 @@ TEST_F(UrmaDataRxTest, DataReadFinished_SeqMatchesConsumed_ReturnsOk)
     GlobalMockObject::verify();
 }
 
+TEST_F(UrmaDataRxTest, DataReadFinished_BatchedRead_CountsOnceAfterFinalBatch)
+{
+    UrmaRxOps rx(TEST_FD, 0);
+    auto *slot = rx.InsertSlot(0);
+    ASSERT_NE(nullptr, slot);
+    slot->rx_state.store(URMA_RX_STS_READING, std::memory_order_release);
+    slot->held = 1;
+    slot->wr_ctx = new UrmaRxOps::BuildReadWrCtx(&g_dummy_alloc, static_cast<UrmaSocket *>(sock_.Get()), 0);
+    MOCKER_CPP(&UrmaRxOps::FcTryPostReadChain).expects(once()).will(returnValue(static_cast<int32_t>(UBS_OK)));
+    auto &stats = static_cast<SocketBase *>(sock_.Get())->GetStatistics();
+
+    EXPECT_EQ(UBS_LATER_SEQ, rx.DataReadFinished(sock_, 0));
+    EXPECT_EQ(URMA_RX_STS_READING, slot->rx_state.load());
+    EXPECT_EQ(0u, stats.counters_[StatCounters::RX_PACKET_COUNT].load());
+    EXPECT_EQ(0u, stats.counters_[StatCounters::LARGE_RX_COUNT].load());
+
+    delete slot->wr_ctx;
+    slot->wr_ctx = nullptr;
+    slot->held = 1;
+    EXPECT_EQ(UBS_OK, rx.DataReadFinished(sock_, 0));
+    EXPECT_EQ(URMA_RX_STS_DATA_READY, slot->rx_state.load());
+    EXPECT_EQ(1u, stats.counters_[StatCounters::RX_PACKET_COUNT].load());
+    EXPECT_EQ(1u, stats.counters_[StatCounters::LARGE_RX_COUNT].load());
+
+    EXPECT_EQ(UBS_ERROR, rx.DataReadFinished(sock_, 0));
+    EXPECT_EQ(1u, stats.counters_[StatCounters::RX_PACKET_COUNT].load());
+    EXPECT_EQ(1u, stats.counters_[StatCounters::LARGE_RX_COUNT].load());
+    GlobalMockObject::verify();
+}
+
 TEST_F(UrmaDataRxTest, DataReadFinished_SeqNotConsumed_ReturnsLaterSeq)
 {
     UrmaRxOps rx(TEST_FD, 0);
@@ -534,7 +563,6 @@ protected:
         errno = 0;
         LockRegistry::RegisterDefaultOps();
         ArraySet<Socket>::GetInstance().Init();
-        GlobalSetting::UBS_TRACE_ENABLED = false;
         GlobalSetting::UBS_SPLIT_TRACE_ENABLED = false;
 
         memset(g_recv_buf, 0, BUF_SIZE);

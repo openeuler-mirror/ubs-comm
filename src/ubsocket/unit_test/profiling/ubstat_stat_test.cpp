@@ -1,0 +1,189 @@
+/*
+ * Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
+ *
+ * ubs-comm is licensed under the Mulan PSL v2.
+ * You can use this software according to the terms and conditions of the Mulan PSL v2.
+ * You may obtain a copy of Mulan PSL v2 at:
+ *      http://license.coscl.org.cn/MulanPSL2
+ * THIS SOFTWARE IS PROVIDED ON AN "AS IS" BASIS, WITHOUT WARRANTIES OF ANY KIND, EITHER EXPRESS OR
+ * IMPLIED, INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT, MERCHANTABILITY OR FIT FOR A PARTICULAR PURPOSE.
+ * See the Mulan PSL v2 for more details.
+ */
+
+#include <array>
+#include <atomic>
+#include <cstdint>
+#include <cstring>
+#include <sstream>
+#include <string>
+
+#include "common/ubsocket_scope_exit.h"
+#include "profiling/statistics/cli_message_buffer.h"
+#include "profiling/statistics/cli_message_header.h"
+#include "profiling/statistics/stat_collector.h"
+#include "profiling/statistics/stat_counters.h"
+#include "profiling/statistics/stat_data.h"
+#include "profiling/statistics/stat_format.h"
+
+#include <gtest/gtest.h>
+
+namespace ock {
+namespace ubs {
+namespace {
+
+constexpr uint32_t CONTROL_TEST_DATA_SIZE = 0x01020304;
+constexpr uint32_t INITIAL_CAPACITY = 16;
+constexpr uint32_t INITIAL_DATA_SIZE = 8;
+constexpr uint32_t GROWN_CAPACITY = 32;
+constexpr uint32_t ONE_ENTRY_SIZE = sizeof(StatDataHeader) + sizeof(StatDataEntry);
+constexpr uint64_t WIDE_RETRY_COUNT = 4294967301ULL;
+constexpr uint64_t WIDE_TRAFFIC_COUNT = 4294967313ULL;
+
+class UbstatStatTest : public testing::Test {};
+
+TEST_F(UbstatStatTest, CLIControlHeader_StatResponse_MatchesSevenByteLayout)
+{
+    const CLIControlHeader header{CLICommand::STAT, CLIErrorCode::INTERNAL_ERROR, CONTROL_TEST_DATA_SIZE,
+                                  CLITypeParam::INVALID};
+    const std::array<uint8_t, 7> expected{2, 1, 4, 3, 2, 1, 0};
+    ASSERT_EQ(sizeof(header), expected.size());
+    EXPECT_EQ(std::memcmp(&header, expected.data(), expected.size()), 0);
+}
+
+TEST_F(UbstatStatTest, AllocateIfNeed_Reuse_KeepsAddressAndValidLength)
+{
+    CLIMessageBuffer buffer;
+    ASSERT_TRUE(buffer.AllocateIfNeed(INITIAL_CAPACITY));
+    ASSERT_TRUE(buffer.SetDataLen(INITIAL_DATA_SIZE));
+    const auto *before = buffer.Data();
+
+    EXPECT_TRUE(buffer.AllocateIfNeed(INITIAL_DATA_SIZE));
+    EXPECT_EQ(buffer.Data(), before);
+    EXPECT_FALSE(buffer.SetDataLen(INITIAL_CAPACITY + 1));
+    EXPECT_EQ(buffer.DataLen(), INITIAL_DATA_SIZE);
+}
+
+TEST_F(UbstatStatTest, AllocateIfNeed_Grow_ResetsValidLength)
+{
+    CLIMessageBuffer buffer;
+    ASSERT_TRUE(buffer.AllocateIfNeed(INITIAL_CAPACITY));
+    ASSERT_TRUE(buffer.SetDataLen(INITIAL_DATA_SIZE));
+
+    ASSERT_TRUE(buffer.AllocateIfNeed(GROWN_CAPACITY));
+    EXPECT_EQ(buffer.DataLen(), 0U);
+    EXPECT_TRUE(buffer.SetDataLen(GROWN_CAPACITY));
+}
+
+TEST_F(UbstatStatTest, ValidSize_EmptyOrOneEntry_AcceptsMatchingLengths)
+{
+    StatDataHeader header;
+    EXPECT_EQ(std::memcmp(header.magic, "UST2", sizeof(header.magic)), 0);
+    EXPECT_TRUE(header.ValidSize(sizeof(StatDataHeader)));
+    header.socket_num = 1;
+
+    EXPECT_TRUE(header.ValidSize(ONE_ENTRY_SIZE));
+}
+
+TEST_F(UbstatStatTest, ValidSize_IncompatibleOrTruncatedData_RejectsResponse)
+{
+    StatDataHeader header;
+    header.socket_num = 1;
+    EXPECT_FALSE(header.ValidSize(ONE_ENTRY_SIZE - 1));
+    EXPECT_FALSE(header.ValidSize(ONE_ENTRY_SIZE + 1));
+
+    header.magic[0] = 'X';
+    EXPECT_FALSE(header.ValidSize(ONE_ENTRY_SIZE));
+}
+
+TEST_F(UbstatStatTest, CountConnection_RepeatedRegistration_UpdatesCountersOnce)
+{
+    const auto connections = StatCounters::GetConnCount();
+    const auto clients = StatCounters::GetActiveConnCount();
+    {
+        StatCounters server;
+        ASSERT_TRUE(server.CountConnection(false));
+        EXPECT_FALSE(server.IsClient());
+        EXPECT_EQ(StatCounters::GetConnCount(), connections + 1);
+        EXPECT_EQ(StatCounters::GetActiveConnCount(), clients);
+
+        StatCounters client;
+        ASSERT_TRUE(client.CountConnection(true));
+        EXPECT_FALSE(client.CountConnection(false));
+        EXPECT_TRUE(client.IsClient());
+        EXPECT_EQ(StatCounters::GetConnCount(), connections + 2);
+        EXPECT_EQ(StatCounters::GetActiveConnCount(), clients + 1);
+    }
+    EXPECT_EQ(StatCounters::GetConnCount(), connections);
+    EXPECT_EQ(StatCounters::GetActiveConnCount(), clients);
+}
+
+TEST_F(UbstatStatTest, CollectStat_DestroyedCounters_PreservesGlobalTrafficTotals)
+{
+    CLIMessageBuffer buffer;
+    ASSERT_TRUE(CollectStat(buffer));
+    const auto before = *static_cast<const StatDataHeader *>(buffer.Data());
+    constexpr uint64_t sentPackets = 9;
+    constexpr uint64_t receivedPackets = 7;
+    constexpr uint64_t receivedBytes = 2048;
+    {
+        StatCounters first;
+        StatCounters second;
+        first.UpdateStats(StatCounters::TX_PACKET_COUNT, sentPackets);
+        first.UpdateStats(StatCounters::RX_PACKET_COUNT, receivedPackets);
+        first.UpdateStats(StatCounters::TX_BYTE_COUNT, WIDE_TRAFFIC_COUNT);
+        first.UpdateStats(StatCounters::RX_BYTE_COUNT, receivedBytes);
+        first.UpdateStats(StatCounters::LARGE_TX_COUNT, 1);
+        first.UpdateStats(StatCounters::LARGE_RX_COUNT, 1);
+        second.UpdateStats(StatCounters::TX_PACKET_COUNT, sentPackets);
+        second.UpdateStats(StatCounters::RX_PACKET_COUNT, receivedPackets);
+        second.UpdateStats(StatCounters::TX_BYTE_COUNT, WIDE_TRAFFIC_COUNT);
+        second.UpdateStats(StatCounters::RX_BYTE_COUNT, receivedBytes);
+
+        StatDataEntry row{};
+        first.GetSocketStatCounters(&row);
+        EXPECT_EQ(static_cast<uint64_t>(row.send_packets), sentPackets);
+        EXPECT_EQ(static_cast<uint64_t>(row.recv_packets), receivedPackets);
+        EXPECT_EQ(static_cast<uint64_t>(row.send_bytes), WIDE_TRAFFIC_COUNT);
+        EXPECT_EQ(static_cast<uint64_t>(row.recv_bytes), receivedBytes);
+        EXPECT_EQ(static_cast<uint64_t>(row.large_tx), 1U);
+        EXPECT_EQ(static_cast<uint64_t>(row.large_rx), 1U);
+    }
+    ASSERT_TRUE(CollectStat(buffer));
+    const auto &after = *static_cast<const StatDataHeader *>(buffer.Data());
+    ASSERT_TRUE(after.ValidSize(buffer.DataLen()));
+    EXPECT_EQ(static_cast<uint64_t>(after.send_packets), before.send_packets + 2 * sentPackets);
+    EXPECT_EQ(static_cast<uint64_t>(after.recv_packets), before.recv_packets + 2 * receivedPackets);
+    EXPECT_EQ(static_cast<uint64_t>(after.send_bytes), before.send_bytes + 2 * WIDE_TRAFFIC_COUNT);
+    EXPECT_EQ(static_cast<uint64_t>(after.recv_bytes), before.recv_bytes + 2 * receivedBytes);
+
+    std::ostringstream json;
+    OutputKpiJson(json, after);
+    EXPECT_NE(json.str().find("\"sendBytes\":" + std::to_string(after.send_bytes) + ','), std::string::npos);
+}
+
+TEST_F(UbstatStatTest, CollectStat_RetryCountExceeds32Bits_PreservesValueInTextAndJson)
+{
+    const auto previousCount = StatCounters::TX_RETRY_COUNT.exchange(WIDE_RETRY_COUNT, std::memory_order_relaxed);
+    auto restore = MakeScopeExit([&] { StatCounters::TX_RETRY_COUNT.store(previousCount, std::memory_order_relaxed); });
+    CLIMessageBuffer buffer;
+    ASSERT_TRUE(CollectStat(buffer));
+    ASSERT_GE(buffer.DataLen(), sizeof(StatDataHeader));
+    const auto &header = *static_cast<const StatDataHeader *>(buffer.Data());
+    ASSERT_TRUE(header.ValidSize(buffer.DataLen()));
+    EXPECT_EQ(static_cast<uint64_t>(header.re_tx_count), WIDE_RETRY_COUNT);
+
+    const auto retryText = std::to_string(WIDE_RETRY_COUNT);
+    const auto text = FormatStat(buffer, false);
+    const auto key = text.find("ReTx Count");
+    ASSERT_NE(key, std::string::npos);
+    const auto lineEnd = text.find('\n', key);
+    EXPECT_NE(text.substr(key, lineEnd - key).find(retryText), std::string::npos);
+
+    std::ostringstream json;
+    OutputKpiJson(json, header);
+    EXPECT_NE(json.str().find("\"reTxCount\":" + retryText + ','), std::string::npos);
+}
+
+} // namespace
+} // namespace ubs
+} // namespace ock

@@ -11,7 +11,7 @@
 
 #include "cli/cli_args_parser.h"
 
-using namespace Statistics;
+using namespace ock::ubs;
 
 namespace {
 

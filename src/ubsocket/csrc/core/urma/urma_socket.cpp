@@ -9,6 +9,7 @@
  * See the Mulan PSL v2 for more details.
  */
 
+#include <arpa/inet.h>
 #include <errno.h>
 #include <sys/eventfd.h>
 #include <sys/socket.h>
@@ -16,12 +17,14 @@
 #include <atomic>
 #include <chrono>
 #include <cstring>
+#include <new>
 #include <utility>
 
 #include "common/ubsocket_common_includes.h"
 #include "common/ubsocket_defines.h"
 #include "core/ubsocket_socket_helper.h"
 #include "jetty/urma_jetty_abstract.h"
+#include "profiling/statistics/stat_data.h"
 #include "under_api/dl_libc_api.h"
 #include "under_api/urma/dl_urma_api.h"
 #include "urma_backend.h"
@@ -34,6 +37,92 @@
 namespace ock {
 namespace ubs {
 namespace urma {
+
+void UrmaSocket::RecordConnectionStats(bool isClient) noexcept
+{
+    std::lock_guard<std::mutex> lock(ctrl_mutex_);
+    if (!statistics_.CountConnection(isClient)) {
+        const char *existingRole = statistics_.IsClient() ? "client" : "server";
+        const char *requestedRole = isClient ? "client" : "server";
+        UBS_VLOG_WARN("Duplicate stat connection publication. State: fd=%d, existing role=%s, requested role=%s. "
+                      "Impact: the existing connection metadata is retained. "
+                      "Action: check connection establishment logs for duplicate publication on this fd.",
+                      Fd(), existingRole, requestedRole);
+        return;
+    }
+}
+
+bool UrmaSocket::GetSocketStatInfo(StatDataEntry &row) const noexcept
+{
+    StatDataEntry sample{};
+    urma_eid_t remoteEid{};
+    bool hasLocalEid;
+    bool hasRemoteEid;
+    SocketState state;
+
+    {
+        std::lock_guard<std::mutex> lock(ctrl_mutex_);
+        if (!statistics_.IsConnectionRegistered()) {
+            return false;
+        }
+        sample.conn_id = GetConnId();
+        sample.metadata = sample.conn_id != 0 ? STAT_CONN : 0;
+        sample.is_client = statistics_.IsClient();
+        hasLocalEid = context_ != nullptr;
+        if (hasLocalEid) {
+            memcpy(sample.local_eid, &context_->EidInfo().eid, sizeof(sample.local_eid));
+        }
+        hasRemoteEid = jetty_ != nullptr && jetty_->GetRemoteEid(remoteEid);
+        const auto *sendCtx = SendCtx();
+        if (sendCtx != nullptr && sendCtx->buf != nullptr) {
+            const auto capacity = sendCtx->buf->Capacity();
+            const auto available = sendCtx->buf->StatAvailable();
+            if (available <= capacity) {
+                sample.metadata |= STAT_RING;
+                sample.ring_capacity = capacity;
+                sample.ring_available = available;
+            }
+        }
+        state = State();
+    }
+
+    sample.socket_id = Fd();
+    const auto peerIp = GetStatPeerIp();
+    if (!peerIp.empty()) {
+        memcpy(sample.remote_ip, peerIp.c_str(), peerIp.size() + 1);
+        sample.metadata |= STAT_IP;
+    }
+    if (hasLocalEid) {
+        sample.metadata |= STAT_LOCAL_EID;
+    }
+    if (hasRemoteEid) {
+        memcpy(sample.remote_eid, &remoteEid, sizeof(sample.remote_eid));
+        sample.metadata |= STAT_REMOTE_EID;
+    }
+    sample.close_directions = (IsReadShutdown() ? STAT_RD : 0) | (IsWriteShutdown() ? STAT_WR : 0);
+    const auto peer = peer_close_.load(std::memory_order_acquire);
+    if (peer == PeerCloseState::RESET) {
+        sample.close_directions |= STAT_PEER_RESET;
+    } else if (peer == PeerCloseState::CLOSED) {
+        sample.close_directions |= STAT_PEER_CLOSED;
+    } else if (peer == PeerCloseState::SHUT_WR) {
+        sample.close_directions |= STAT_PEER_WR;
+    }
+    if (peer == PeerCloseState::RESET) {
+        sample.state = STAT_RESET;
+    } else if (peer == PeerCloseState::CLOSED || state == SOCK_STAT_CLOSE) {
+        sample.state = STAT_CLOSED;
+    } else if (state == SOCK_STAT_BROKEN) {
+        sample.state = STAT_BROKEN;
+    } else if (state == SOCK_STAT_SHUTDOWN || sample.close_directions != 0) {
+        sample.state = STAT_SHUTDOWN;
+    } else if (state == SOCK_STAT_ESTABLISHED || state == SOCK_STAT_INIT) {
+        sample.state = STAT_ESTABLISHED;
+    }
+
+    row = sample;
+    return true;
+}
 
 /* fd 世代号表(per-fd epoch): 按 fd 索引, 仅同一 fd 被复用(重新构造 UrmaSocket)时自增,
  * 低 8 位随 user_ctx 盖章 (SenderCRContext.gen), fd 复用后新旧 socket 世代不同,
@@ -209,22 +298,30 @@ void UrmaSocket::MaybeReleaseIdleSendBuf(uint64_t now, uint32_t idle_sec) noexce
         return;
     }
 
-    auto ctx = reinterpret_cast<SendBufCtx *>(addr_with_time.u.address);
     const uint64_t last_sec = (last_app_write_sec_high_.load(std::memory_order_relaxed) << 16) |
                               addr_with_time.u.timestamp;
     const uint64_t now_sec = now / UBSOCKET_NS_TO_SEC;
     if (LIKELY(last_sec == 0 || now_sec < last_sec || now_sec - last_sec < idle_sec)) {
         return;
     }
-    const uint64_t create_sec = ctx->create_time_ns / UBSOCKET_NS_TO_SEC;
-    if (UNLIKELY(create_sec + idle_sec > now_sec || ctx->buf == nullptr || ctx->buf->Used() != 0)) {
-        return;
-    }
+    SendBufCtx *ctx;
+    {
+        // Serialize detachment with stat reads and connection teardown.
+        std::unique_lock<std::mutex> lock(ctrl_mutex_, std::try_to_lock);
+        if (!lock.owns_lock() || send_buf_ctx_.load(std::memory_order_acquire) != addr_with_time.value) {
+            return;
+        }
+        ctx = reinterpret_cast<SendBufCtx *>(addr_with_time.u.address);
+        const uint64_t create_sec = ctx->create_time_ns / UBSOCKET_NS_TO_SEC;
+        if (UNLIKELY(create_sec + idle_sec > now_sec || ctx->buf == nullptr || ctx->buf->Used() != 0)) {
+            return;
+        }
 
-    /* Still idle: detach the bundle and reclaim the ring memory. */
-    if (!send_buf_ctx_.compare_exchange_strong(addr_with_time.value, 0UL, std::memory_order_acq_rel,
-                                               std::memory_order_relaxed)) {
-        return; /* another path changed it; retry on the next scan */
+        /* Still idle: detach the bundle and reclaim the ring memory. */
+        if (!send_buf_ctx_.compare_exchange_strong(addr_with_time.value, 0UL, std::memory_order_acq_rel,
+                                                   std::memory_order_relaxed)) {
+            return; /* another path changed it; retry on the next scan */
+        }
     }
     const uintptr_t addr = ctx->addr;
     ctx->buf = nullptr; /* release the ring wrapper */
@@ -935,10 +1032,47 @@ void UrmaSocket::HandleWriteInBandAck(const WriteImmData &imm)
     }
 }
 
-Result UrmaSocket::ExchangeSocketResources(bool send_first)
+void UrmaSocket::CaptureServerPeerAddrId() noexcept
+{
+    const int savedErrno = errno;
+    sockaddr_in peer{};
+    socklen_t length = sizeof(peer);
+    auto *address = static_cast<sockaddr *>(static_cast<void *>(&peer));
+    if (LibcApi::getpeername(Fd(), address, &length) == 0 && length == sizeof(peer)) {
+        SetPeerAddrId(SocketConnHelper::PackSockAddrToId(address));
+    }
+    errno = savedErrno;
+}
+
+std::string UrmaSocket::GetStatPeerIp() const noexcept
+{
+    const auto ip = static_cast<uint32_t>(GetPeerAddrId() >> 16);
+    if (ip == 0) {
+        return {};
+    }
+
+    in_addr address{};
+    address.s_addr = htonl(ip);
+    char peerIp[INET_ADDRSTRLEN];
+    const char *text = inet_ntop(AF_INET, &address, peerIp, sizeof(peerIp));
+    if (text == nullptr) {
+        return {};
+    }
+
+    try {
+        return std::string(text);
+    } catch (const std::bad_alloc &) {
+        return {};
+    }
+}
+
+Result UrmaSocket::ExchangeSocketResources(bool send_first, ConnRole role)
 {
     Result ret = DoExchangeSocketResources(send_first);
     if (ret == UBS_OK) {
+        if (role == ConnRole::kServer) {
+            CaptureServerPeerAddrId();
+        }
         if (UrmaBackend::Instance().DropTcpRetainFd(raw_socket_)) {
             SetSocketFlags(URMA_SOCKET_MASK_TCP_DUPED);
         }

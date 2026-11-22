@@ -198,7 +198,6 @@ protected:
     {
         errno = 0;
         g_closeCallCount = 0;
-        GlobalSetting::UBS_TRACE_ENABLED = false;
         GlobalSetting::UBS_SPLIT_TRACE_ENABLED = false;
         GlobalSetting::UBS_NATIVE_TCP_MODE = false;
         GlobalSetting::UBS_DIRECT_IO_ENABLE = false;
@@ -432,7 +431,7 @@ TEST_F(UbsocketSockPosixTest, HandshakeOpt_FullAsyncOptUnsupported_NoTfoFallback
     g_sendtoCalls = 0;
     g_connectCalls = 0;
 
-    auto sock = MakeRef<TestSocket>(TEST_FD, SocketType::SOCK_TYPE_URMA);
+    auto sock = RefStaticCast<Socket>(MakeRef<TestSocket>(TEST_FD, SocketType::SOCK_TYPE_URMA));
     TestConnectorOps ops(TEST_FD);
     struct sockaddr_in address;
     memset(&address, 0, sizeof(address));
@@ -458,7 +457,7 @@ TEST_F(UbsocketSockPosixTest, HandshakeOpt_SyncOptUnsupported_FallsBackTfo)
     g_sendtoCalls = 0;
     g_connectCalls = 0;
 
-    auto sock = MakeRef<TestSocket>(TEST_FD, SocketType::SOCK_TYPE_URMA);
+    auto sock = RefStaticCast<Socket>(MakeRef<TestSocket>(TEST_FD, SocketType::SOCK_TYPE_URMA));
     TestConnectorOps ops(TEST_FD);
     struct sockaddr_in address;
     memset(&address, 0, sizeof(address));

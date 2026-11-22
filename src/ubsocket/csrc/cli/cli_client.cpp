@@ -8,49 +8,107 @@
 */
 
 #include "cli_client.h"
-#include <cstring>
 
+#include <sys/socket.h>
+#include <sys/time.h>
+#include <sys/un.h>
+#include <cstddef>
+#include <cstring>
+#include <unordered_map>
+
+#include "cli_log.h"
 #include "common/ubsocket_common_includes.h"
 #include "core/ubsocket_socket_helper.h"
+#include "profiling/statistics/cli_message_buffer.h"
+#include "profiling/statistics/cli_message_header.h"
+#include "profiling/statistics/stat_data.h"
 #include "under_api/dl_libc_api.h"
 
-#include "cli_args_parser.h"
-#include "cli_terminal_display.h"
+namespace ock {
+namespace ubs {
 
-using namespace ock::ubs;
-using ock::ubs::LibcApi;
-using ock::ubs::SocketConnHelper;
+CLIClient::CLIClient(std::string serverPath, int pid)
+    : target_pid_(static_cast<uint32_t>(pid)),
+      server_path_(serverPath + std::to_string(pid))
+{
+}
 
-namespace Statistics {
-
-int CLIClient::ProcessStat(int sockfd, CLIMessage &response)
+int CLIClient::QueryStat(int sockFd, CLIMessageBuffer &response)
 {
     CLIControlHeader header{};
-    header.mCmdId = CLICommand::STAT;
-    if (SocketConnHelper::SendSocketData(sockfd, &header, sizeof(CLIControlHeader), cliclientIoTimeoutMs) !=
+    header.cmd_id = CLICommand::STAT;
+    if (SocketConnHelper::SendSocketData(sockFd, &header, sizeof(CLIControlHeader), CLI_CLIENT_IO_TIMEOUT_MS) !=
         sizeof(CLIControlHeader)) {
-        CLI_LOG("Failed to send CLIControlHeader\n");
+        CLI_LOG("Failed to send stat request. State: pid=%u, fd=%d, errno=%d. "
+                "Impact: no snapshot was received. Action: confirm the target process is running and retry stat.\n",
+                target_pid_, sockFd, errno);
         return -1;
     }
-    if (SocketConnHelper::RecvSocketData(sockfd, &header, sizeof(CLIControlHeader), cliclientIoTimeoutMs) !=
+    if (SocketConnHelper::RecvSocketData(sockFd, &header, sizeof(CLIControlHeader), CLI_CLIENT_IO_TIMEOUT_MS) !=
         sizeof(CLIControlHeader)) {
-        CLI_LOG("Failed to recv CLIControlHeader\n");
+        CLI_LOG("Failed to receive stat response header. State: pid=%u, fd=%d, errno=%d. "
+                "Impact: no snapshot was received. Action: check the target process logs and retry stat.\n",
+                target_pid_, sockFd, errno);
         return -1;
     }
-    uint32_t payloadLen = header.mDataSize;
-    if (payloadLen == 0 || payloadLen > maxResponseSize) {
-        CLI_LOG("Invalid payload size: %d\n", payloadLen);
+    if (header.cmd_id != CLICommand::STAT) {
+        CLI_LOG("Unexpected stat response header. State: pid=%u, command=%u. "
+                "Action: check that ubstat and the target use the same CLI protocol.\n",
+                target_pid_, static_cast<unsigned>(header.cmd_id));
+        return -1;
+    }
+    if (header.error_code != CLIErrorCode::OK) {
+        CLI_LOG("Target process rejected the stat request. State: pid=%u, response code=%u. "
+                "Impact: no snapshot was returned. Action: check the target process logs.\n",
+                target_pid_, static_cast<unsigned>(header.error_code));
+        return -1;
+    }
+    uint32_t payloadLen = header.data_size;
+    if (payloadLen < sizeof(StatDataHeader) || payloadLen > MAX_RESPONSE_SIZE) {
+        CLI_LOG("Stat response length is out of bounds. State: pid=%u, declared=%u, allowed=%zu..%zu bytes. "
+                "Impact: the response was discarded. Action: verify stat protocol compatibility with the target.\n",
+                target_pid_, payloadLen, sizeof(StatDataHeader), MAX_RESPONSE_SIZE);
         return -1;
     }
 
     if (!response.AllocateIfNeed(payloadLen)) {
-        CLI_LOG("Failed to alloc response memory\n");
+        CLI_LOG("Failed to allocate stat response buffer. State: pid=%u, requested=%u bytes. "
+                "Impact: the snapshot could not be read. Action: check available memory and retry stat.\n",
+                target_pid_, payloadLen);
         return -1;
     }
 
-    if (SocketConnHelper::RecvSocketData(sockfd, response.Data(), payloadLen, cliclientIoTimeoutMs) != payloadLen) {
-        CLI_LOG("Failed to recv server msg\n");
+    if (SocketConnHelper::RecvSocketData(sockFd, response.Data(), payloadLen, CLI_CLIENT_IO_TIMEOUT_MS) != payloadLen) {
+        CLI_LOG("Failed to receive stat payload. State: pid=%u, expected=%u bytes, errno=%d. "
+                "Impact: no complete snapshot is available. Action: check the target process logs and retry stat.\n",
+                target_pid_, payloadLen, errno);
         return -1;
+    }
+    const auto *data = static_cast<const StatDataHeader *>(response.Data());
+    if (!data->ValidSize(payloadLen)) {
+        const uint64_t expectedLen = sizeof(StatDataHeader) + uint64_t{data->socket_num} * sizeof(StatDataEntry);
+        CLI_LOG("Stat payload failed validation. State: expected=%llu, received=%u bytes. "
+                "Impact: the snapshot was discarded. "
+                "Action: verify that ubstat and the target UBSocket build support the same stat protocol.\n",
+                static_cast<unsigned long long>(expectedLen), payloadLen);
+        return -1;
+    }
+    if (data->pid != target_pid_) {
+        CLI_LOG("Stat response PID mismatch. State: requested pid=%u, response pid=%u. "
+                "Impact: the snapshot was discarded. Action: confirm the target PID and retry stat.\n",
+                target_pid_, data->pid);
+        return -1;
+    }
+    // Validate the role byte before the formatter reads it as a bool.
+    const auto *entry = static_cast<const unsigned char *>(response.Data()) + sizeof(StatDataHeader);
+    for (uint32_t index = 0; index < data->socket_num; ++index) {
+        if (entry[offsetof(StatDataEntry, is_client)] > 1) {
+            CLI_LOG("Invalid client flag in stat payload. State: pid=%u, entry=%u. "
+                    "Impact: the snapshot was discarded. Action: check the target UBSocket build.\n",
+                    target_pid_, index);
+            return -1;
+        }
+        entry += sizeof(StatDataEntry);
     }
     response.SetDataLen(payloadLen);
     return 0;
@@ -73,29 +131,27 @@ CLITypeParam tranCliTypeParam(const std::string &name, CLITypeParam *type,
     return CLITypeParam::INVALID;
 }
 
-int CLIClient::ProcessDelayQuery(int sockfd, CLIMessage &response, CLIArgsParser::ParsedArgs &args)
+int CLIClient::ProcessDelayQuery(int sockFd, CLIMessageBuffer &response, CLIArgsParser::ParsedArgs &args)
 {
     CLIControlHeader header{};
-    header.Reset();
-    header.mCmdId = CLICommand::DELAY;
-    header.mValue = args.value;
-    if (tranCliTypeParam(args.type, &header.mType, delayTypeNameToType) == CLITypeParam::INVALID) {
+    header.cmd_id = CLICommand::DELAY;
+    if (tranCliTypeParam(args.type, &header.type, delayTypeNameToType) == CLITypeParam::INVALID) {
         CLI_LOG("Invalid type param for delay\n");
         return -1;
     }
 
-    if (SocketConnHelper::SendSocketData(sockfd, &header, sizeof(CLIControlHeader), cliclientIoTimeoutMs) !=
+    if (SocketConnHelper::SendSocketData(sockFd, &header, sizeof(CLIControlHeader), CLI_CLIENT_IO_TIMEOUT_MS) !=
         sizeof(CLIControlHeader)) {
         CLI_LOG("Failed to send CLIControlHeader\n");
         return -1;
     }
-    if (SocketConnHelper::RecvSocketData(sockfd, &header, sizeof(CLIControlHeader), cliclientIoTimeoutMs) !=
+    if (SocketConnHelper::RecvSocketData(sockFd, &header, sizeof(CLIControlHeader), CLI_CLIENT_IO_TIMEOUT_MS) !=
         sizeof(CLIControlHeader)) {
         CLI_LOG("Failed to recv CLIControlHeader\n");
         return -1;
     }
-    uint32_t payloadLen = header.mDataSize;
-    if (payloadLen == 0 || payloadLen > maxResponseSize) {
+    uint32_t payloadLen = header.data_size;
+    if (payloadLen == 0 || payloadLen > MAX_RESPONSE_SIZE) {
         CLI_LOG("Invalid paylaod size: %d\n", payloadLen);
         return -1;
     }
@@ -105,7 +161,7 @@ int CLIClient::ProcessDelayQuery(int sockfd, CLIMessage &response, CLIArgsParser
         return -1;
     }
 
-    if (SocketConnHelper::RecvSocketData(sockfd, response.Data(), payloadLen, cliclientIoTimeoutMs) != payloadLen) {
+    if (SocketConnHelper::RecvSocketData(sockFd, response.Data(), payloadLen, CLI_CLIENT_IO_TIMEOUT_MS) != payloadLen) {
         CLI_LOG("Failed to recv server msg\n");
         return -1;
     }
@@ -113,53 +169,43 @@ int CLIClient::ProcessDelayQuery(int sockfd, CLIMessage &response, CLIArgsParser
     return 0;
 }
 
-int CLIClient::Query(CLIArgsParser::ParsedArgs &args, CLIMessage &response)
+int CLIClient::Query(CLIArgsParser::ParsedArgs &args, CLIMessageBuffer &response)
 {
-    if (!IsServerAvailable()) {
-        CLI_LOG("server is not available\n");
-        return -1;
-    }
-
-    int sockfd = socket(AF_UNIX, SOCK_STREAM, 0);
-    if (sockfd < 0) {
+    int sockFd = socket(AF_UNIX, SOCK_STREAM, 0);
+    if (sockFd < 0) {
         CLI_LOG("failed to create socket\n");
         return -1;
     }
 
-    auto guard = MakeScopeExit([sockfd]() { ::close(sockfd); });
+    auto guard = MakeScopeExit([sockFd]() { ::close(sockFd); });
 
     struct sockaddr_un addr {};
     addr.sun_family = AF_UNIX;
     addr.sun_path[0] = '\0';
-    strncpy(addr.sun_path + 1, mServerPath.c_str(), sizeof(addr.sun_path) - 1);
+    strncpy(addr.sun_path + 1, server_path_.c_str(), sizeof(addr.sun_path) - 1);
 
     addr.sun_path[sizeof(addr.sun_path) - 1] = '\0';
-    if (connect(sockfd, (struct sockaddr *)&addr, sizeof(addr)) < 0) {
+    if (connect(sockFd, static_cast<const sockaddr *>(static_cast<const void *>(&addr)), sizeof(addr)) < 0) {
         CLI_LOG("Failed to connect server errno=%d, error=%s\n", errno, ock::ubs::Func::Error2Str(errno));
         return -1;
     }
 
-    if (SetSocketTimeout(sockfd) != 0) {
+    if (SetSocketTimeout(sockFd) != 0) {
         CLI_LOG("SetSocketTimeout failed\n");
         return -1;
     }
 
     int ret = 0;
     if (args.command == CLICommand::STAT) {
-        ret = ProcessStat(sockfd, response);
+        ret = QueryStat(sockFd, response);
         return ret;
     }
 
     if (args.command == CLICommand::DELAY) {
-        ret = ProcessDelayQuery(sockfd, response, args);
+        ret = ProcessDelayQuery(sockFd, response, args);
         return ret;
     }
     return 0;
-}
-
-bool CLIClient::IsServerAvailable()
-{
-    return access(mServerPath.c_str(), F_OK);
 }
 
 int CLIClient::SetSocketTimeout(int sockFd) const
@@ -180,4 +226,5 @@ int CLIClient::SetSocketTimeout(int sockFd) const
 
     return 0;
 }
-} // namespace Statistics
+} // namespace ubs
+} // namespace ock

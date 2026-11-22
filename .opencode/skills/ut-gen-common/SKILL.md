@@ -47,7 +47,6 @@ void SetUp() override
     GlobalSetting::UBS_ENABLE_SHARE_JFR = false;
     GlobalSetting::UBS_RX_DEPTH = TEST_DEPTH;
     GlobalSetting::UBS_TX_DEPTH = TEST_DEPTH;
-    GlobalSetting::UBS_TRACE_ENABLED = false;
     GlobalSetting::UBS_EPOLL_TIMEOUT_MS = 100;
 }
 ```

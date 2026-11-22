@@ -233,6 +233,12 @@ uintptr_t FixedAllocator::MiniBlockHead(uintptr_t address) const noexcept
     return address & mini_block_head_mask_;
 }
 
+FixedAllocatorStats FixedAllocator::GetStats() noexcept
+{
+    std::unique_lock<std::mutex> lock(mutex_, std::try_to_lock);
+    return lock.owns_lock() && gc_ != nullptr ? gc_->GetStats() : FixedAllocatorStats{};
+}
+
 bool FixedAllocator::DfxCollectDumpData(FixedPoolDumpData &out) noexcept
 {
     if (UNLIKELY(gc_ == nullptr)) {

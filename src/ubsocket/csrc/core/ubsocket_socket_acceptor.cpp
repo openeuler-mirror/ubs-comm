@@ -14,7 +14,6 @@
 #include "common/ubsocket_version.h"
 #include "core/ubsocket_conn_reactor.h"
 #include "include/ubsocket_sock.h"
-#include "profiling/statistics/statistics_statsmgr.h"
 #include "ubsocket_core_types.h"
 #include "ubsocket_event_epoll.h"
 #include "ubsocket_raw_socket.h"
@@ -410,6 +409,7 @@ Result Acceptor::DoAccept(int new_fd, const std::string &peerIp)
     }
 
     new_socket_obj->create_type_ = SOCK_CREATE_TYPE_ACCEPT;
+    new_socket_obj->RecordConnectionStats(false);
     newSocket->acceptor_->acceptor_ops_->conn_info.create_time = std::chrono::system_clock::now();
     /* handshake done: release the deferred-registration object and acceptor_/connector_ that are
      * only used during connect */
@@ -483,7 +483,7 @@ int Acceptor::Listen(int backlog)
     return 0;
 }
 
-Acceptor::~Acceptor() {}
+Acceptor::~Acceptor() = default;
 
 Acceptor::AsyncAcceptInfo::~AsyncAcceptInfo()
 {

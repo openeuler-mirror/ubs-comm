@@ -31,8 +31,8 @@
 #error "No backend enabled. Enable BUILD_URMA_DLOPEN_BACKEND"
 #endif
 #include "include/ubsocket.h"
-#include "profiling/statistics/statistics.h"
-#include "profiling/statistics/ubsocket_print_stats_mgr.h"
+#include "profiling/statistics/cli_server.h"
+#include "profiling/statistics/stat_export_worker.h"
 #include "profiling/trace/ubsocket_trace.h"
 #include "ubsocket_struct_helper.h"
 #include "under_api/dl_api.h"
@@ -187,11 +187,9 @@ UBS_API int ubsocket_init(u_init_options_t *options)
         }
     }
 
-    if (GlobalSetting::UBS_CLI_ENABLED) {
 #ifdef URMA_DLOPEN_BACKEND_ENABLED
-        (void)Statistics::GlobalStatsMgr::GetGlobalStatsMgr(UBS_TRANS_MODE_UB);
+    CLIServer::Start();
 #endif
-    }
 
     /* last step: set initialized */
     GlobalSetting::UBS_INITED = true;
@@ -204,12 +202,8 @@ UBS_API int ubsocket_init(u_init_options_t *options)
     UBS_VLOG_DEBUG("client-side connection establishment mode: %s",
                    GlobalSetting::ClientAsyncConnectEnabled() ? "full_async" : "sync");
 
-    /* do trace log initial */
-    if (GlobalSetting::UBS_TRACE_ENABLED) {
-        UbsTransMode transMode = UBS_TRANS_MODE_UB;
-        Statistics::PrintStatsMgr::StartStatsCollection(GlobalSetting::UBS_TRACE_TIME,
-                                                        GlobalSetting::UBS_TRACE_FILE_PATH,
-                                                        GlobalSetting::UBS_TRACE_FILE_SIZE, transMode);
+    if (GlobalSetting::UBS_STAT_EXPORT_ENABLE) {
+        StatExportWorker::Start(GlobalSetting::UBS_STAT_INTERVAL, GlobalSetting::UBS_STAT_FILE_PATH);
     }
 #ifdef UBS_SPLIT_TRACE_ENABLED_COMPILE
     if (GlobalSetting::UBS_SPLIT_TRACE_ENABLED) {
@@ -230,6 +224,8 @@ UBS_API int ubsocket_init(u_init_options_t *options)
 
 void ubsocket_uninit()
 {
+    StatExportWorker::Stop();
+    CLIServer::Stop();
     if (GlobalSetting::UBS_PROF_ENABLE) {
         Profiling::Uninit();
     }
@@ -248,9 +244,6 @@ void ubsocket_uninit()
         }
     }
 #endif
-    if (GlobalSetting::UBS_TRACE_ENABLED) {
-        Statistics::PrintStatsMgr::StopStatsCollection();
-    }
 
     // 用户需要在程序退出时调用 ubsocket_uninit 保证所有的 socket ref 释放，否则会延迟至 ArraySet 单例析构。在 brpc 场
     // 景下，由于 brpc worker 不会主动 join, worker 可能仍会尝试访问 ArraySet<Socket> 或者 ArraySet<EventPoll>

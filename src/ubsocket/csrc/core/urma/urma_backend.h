@@ -49,6 +49,8 @@ public:
     static Result CreateAcceptorOps(SocketType value, const SocketPtr &sock, AcceptorOps *&acceptor) noexcept;
     static Result CreateConnectorOps(SocketType value, const SocketPtr &sock, ConnectorOps *&connector) noexcept;
 
+    bool GetPoolStats(UrmaPoolStats &stats) noexcept;
+
     UrmaIoBufferPool *GetAllocator() noexcept;
 
     UrmaContextPoolPtr GetContextPoll() noexcept;

@@ -95,6 +95,7 @@ void *UrmaIoBufferPool::allocate(size_t size)
     if (LIKELY(allocated)) {
         return reinterpret_cast<void *>(address);
     }
+    RecordAllocationFailure(mini_failures_);
     return nullptr;
 }
 
@@ -115,7 +116,27 @@ void *UrmaIoBufferPool::direct_allocate(size_t size) noexcept
     if (LIKELY(allocated)) {
         return reinterpret_cast<void *>(address);
     }
+    RecordAllocationFailure(direct_failures_);
     return nullptr;
+}
+
+void UrmaIoBufferPool::RecordAllocationFailure(int &counter) noexcept
+{
+    std::lock_guard<std::mutex> lock(allocation_failures_mutex_);
+    if (counter < INT_MAX) {
+        ++counter;
+    }
+}
+
+UrmaPoolStats UrmaIoBufferPool::GetPoolStats() noexcept
+{
+    UrmaPoolStats stats;
+    stats.memory = shrink_enabled() ? shrink_allocator_->GetStats() : fixed_allocator_.GetStats();
+    stats.mini_block_size = get_mini_block_size();
+    std::lock_guard<std::mutex> lock(allocation_failures_mutex_);
+    stats.mini_failures = static_cast<uint64_t>(mini_failures_);
+    stats.direct_failures = static_cast<uint64_t>(direct_failures_);
+    return stats;
 }
 
 void UrmaIoBufferPool::direct_release(void *ptr) noexcept

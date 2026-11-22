@@ -71,9 +71,9 @@ int epoll_wait(int epfd, struct epoll_event *events, int maxevents, int timeout)
 | UBSOCKET_POOL_INITIAL_SIZE           | IO内存总大小（MB）                                   | 正整数                                                                                                                                                                 | 1024              | 否                                  |
 | UBSOCKET_SCHEDULE_POLICY             | 设置多平面负载分担策略                                     | affinity_priority:亲和优先策略，优先尝试使用和业务线程所在CPU亲和的IODIE进行UB通信，失败则轮询查找可用平面建链。<br>affinity：亲和策略，使用和业务线程所在CPU亲和的IODIE进行UB通信。<br>rr：轮转策略，多个socket采用round robin的策略使用不同IODIE进行UB通信。 | affinity_priority | 否                                  |
 | UBSOCKET_SHARE_JFR_LOOP_POLL_ENABLED | 设置是否开启共享JFR循环轮询模式                                     | false, true                                                                                                                                                             | true              | 否                                  |
-| UBSOCKET_MONITOR_INTERVAL                  | 控制维测数据输出间隔（单位s）                                 | [1, 300]                                                                                                                                                                | 10                | 否                                  |
-| UBSOCKET_MONITOR_FILE_PATH             | 控制维测数据输出路径，路径长度范围在1到512bytes                    | [1, 512]                                                                                                                                                                | /tmp/ubsocket/log | 否                                  |
-| UBSOCKET_MONITOR_FILE_SIZE             | 控制维测数据文件大小（MB）                                  | [1, 300]                                                                                                                                                                | 10                | 否                                  |
+| UBS_STAT_EXPORT_ENABLE | 是否开启后台周期 stat 采集和落盘 | true, false | false | 否 |
+| UBS_STAT_INTERVAL                  | 后台每轮 stat 采集和落盘完成后的等待时间（秒）                                 | [1, 300]                                                                                                                                                                | 120               | 否                                  |
+| UBS_STAT_FILE_PATH             | stat JSON 和 TXT 共用的落盘目录，路径长度为 1～512 字节                    | [1, 512]                                                                                                                                                                | /tmp/ubsocket/log | 否                                  |
 | UBSOCKET_SHARE_JFR_ENABLE            | 设置是否开启共享JFR                                     | false, true                                                                                                                                                             | true              | 否                                  |
 | UBSOCKET_LINK_PRIORITY               | 设置流量优先级，按照环境配置映射到SL上                            | [-1, 15], -1表示不设置                                                                                                                                                                | 4                | 否 |
 | UBSOCKET_POOL_MAX_SIZE               | 单bRPC 进程UB 通信内存占用弹性扩容最大值，单位MB                   | `[UBSOCKET_POOL_INITIAL_SIZE + 64, 6144]`, 单次最小扩容大小为 64M，因此 `UBSOCKET_POOL_MAX_SIZE - UBSOCKET_POOL_INITIAL_SIZE >= 64M`                                                | 2048              | 否                                  |
@@ -306,7 +306,7 @@ UBSocket提供了两种日志输出方式。
 
 ### 6.3 容器环境变量设置
 
-容器拉起时需配置以下环境变量，确保UB socket软件正常输出流量日志，用于容器内agent采集数据，各环境变量默认值及配置要求如下
+容器内的 agent 可以读取 UBSocket 定期导出的流量指标。需要调整落盘间隔或目录时，可在启动业务进程前配置以下环境变量。
 
 **表 6-1**  环境变量说明
 
@@ -322,70 +322,46 @@ UBSocket提供了两种日志输出方式。
 </th>
 </tr>
 </thead>
-<tbody><tr id="row71744264512"><td class="cellrowborder" valign="top" width="23.11768823117688%" headers="mcps1.2.6.1.1 "><p id="p1036112101156"><a name="p1036112101156"></a><a name="p1036112101156"></a>UBSOCKET_MONITOR_ENABLE</p>
-</td>
-<td class="cellrowborder" valign="top" width="7.519248075192481%" headers="mcps1.2.6.1.2 "><p id="p820513440611"><a name="p820513440611"></a><a name="p820513440611"></a>true/false</p>
-</td>
-<td class="cellrowborder" valign="top" width="14.44855514448555%" headers="mcps1.2.6.1.3 "><p id="p63612010859"><a name="p63612010859"></a><a name="p63612010859"></a>true</p>
-</td>
-<td class="cellrowborder" valign="top" width="25.72742725727427%" headers="mcps1.2.6.1.4 "><p id="p11362141018517"><a name="p11362141018517"></a><a name="p11362141018517"></a>控制UB socket流量指标采集功能的开启/关闭</p>
-</td>
-<td class="cellrowborder" valign="top" width="29.187081291870815%" headers="mcps1.2.6.1.5 "><p id="p43626107515"><a name="p43626107515"></a><a name="p43626107515"></a>默认设置为true。手动设置为false时无法输出日志供Filebeat采集</p>
-</td>
-</tr>
-<tr id="row191745262519"><td class="cellrowborder" valign="top" width="23.11768823117688%" headers="mcps1.2.6.1.1 "><p id="p2036215101151"><a name="p2036215101151"></a><a name="p2036215101151"></a>UBSOCKET_MONITOR_INTERVAL</p>
+<tbody><tr id="row191745262519"><td class="cellrowborder" valign="top" width="23.11768823117688%" headers="mcps1.2.6.1.1 "><p id="p2036215101151"><a name="p2036215101151"></a><a name="p2036215101151"></a>UBS_STAT_INTERVAL</p>
 </td>
 <td class="cellrowborder" valign="top" width="7.519248075192481%" headers="mcps1.2.6.1.2 "><p id="p4205044664"><a name="p4205044664"></a><a name="p4205044664"></a>[1,300]</p>
 </td>
-<td class="cellrowborder" valign="top" width="14.44855514448555%" headers="mcps1.2.6.1.3 "><p id="p183620101355"><a name="p183620101355"></a><a name="p183620101355"></a>10s</p>
+<td class="cellrowborder" valign="top" width="14.44855514448555%" headers="mcps1.2.6.1.3 "><p id="p183620101355"><a name="p183620101355"></a><a name="p183620101355"></a>120s</p>
 </td>
-<td class="cellrowborder" valign="top" width="25.72742725727427%" headers="mcps1.2.6.1.4 "><p id="p1636216106512"><a name="p1636216106512"></a><a name="p1636216106512"></a>UB socket流量数据的输出时间间隔</p>
+<td class="cellrowborder" valign="top" width="25.72742725727427%" headers="mcps1.2.6.1.4 "><p id="p1636216106512"><a name="p1636216106512"></a><a name="p1636216106512"></a>后台每轮 stat 采集和落盘完成后的等待时间</p>
 </td>
-<td class="cellrowborder" valign="top" width="29.187081291870815%" headers="mcps1.2.6.1.5 "><p id="p17362810455"><a name="p17362810455"></a><a name="p17362810455"></a>默认10秒，可根据客户监控需求调整</p>
+<td class="cellrowborder" valign="top" width="29.187081291870815%" headers="mcps1.2.6.1.5 "><p id="p17362810455"><a name="p17362810455"></a><a name="p17362810455"></a>默认 120 秒，可根据监控需求调整</p>
 </td>
 </tr>
-<tr id="row41751726458"><td class="cellrowborder" valign="top" width="23.11768823117688%" headers="mcps1.2.6.1.1 "><p id="p836211101557"><a name="p836211101557"></a><a name="p836211101557"></a>UBSOCKET_MONITOR_FILE_PATH</p>
+<tr id="row41751726458"><td class="cellrowborder" valign="top" width="23.11768823117688%" headers="mcps1.2.6.1.1 "><p id="p836211101557"><a name="p836211101557"></a><a name="p836211101557"></a>UBS_STAT_FILE_PATH</p>
 </td>
-<td class="cellrowborder" valign="top" width="7.519248075192481%" headers="mcps1.2.6.1.2 "><p id="p18205644861"><a name="p18205644861"></a><a name="p18205644861"></a>路径字符长度小于512bytes</p>
+<td class="cellrowborder" valign="top" width="7.519248075192481%" headers="mcps1.2.6.1.2 "><p id="p18205644861"><a name="p18205644861"></a><a name="p18205644861"></a>路径非空，长度不超过 512 字节</p>
 </td>
 <td class="cellrowborder" valign="top" width="14.44855514448555%" headers="mcps1.2.6.1.3 "><p id="p23625101553"><a name="p23625101553"></a><a name="p23625101553"></a>/tmp/ubsocket/log</p>
 </td>
 <td class="cellrowborder" valign="top" width="25.72742725727427%" headers="mcps1.2.6.1.4 "><p id="p036214101255"><a name="p036214101255"></a><a name="p036214101255"></a>UB socket流量指标文件的输出根路径</p>
 </td>
-<td class="cellrowborder" valign="top" width="29.187081291870815%" headers="mcps1.2.6.1.5 "><p id="p1136241012510"><a name="p1136241012510"></a><a name="p1136241012510"></a>默认路径可直接使用，若自定义路径，需确保Filebeat具备该路径的读取权限</p>
-</td>
-</tr>
-<tr id="row124816106207"><td class="cellrowborder" valign="top" width="23.11768823117688%" headers="mcps1.2.6.1.1 "><p id="p1548261015207"><a name="p1548261015207"></a><a name="p1548261015207"></a>UBSOCKET_MONITOR_FILE_SIZE</p>
-</td>
-<td class="cellrowborder" valign="top" width="7.519248075192481%" headers="mcps1.2.6.1.2 "><p id="p1648261020209"><a name="p1648261020209"></a><a name="p1648261020209"></a>[1,300]</p>
-</td>
-<td class="cellrowborder" valign="top" width="14.44855514448555%" headers="mcps1.2.6.1.3 "><p id="p4482141052019"><a name="p4482141052019"></a><a name="p4482141052019"></a>10MB</p>
-</td>
-<td class="cellrowborder" valign="top" width="25.72742725727427%" headers="mcps1.2.6.1.4 "><p id="p2482210182011"><a name="p2482210182011"></a><a name="p2482210182011"></a>控制UB Socket输出流量指标文件的大小</p>
-</td>
-<td class="cellrowborder" valign="top" width="29.187081291870815%" headers="mcps1.2.6.1.5 "><p id="p24820106206"><a name="p24820106206"></a><a name="p24820106206"></a>默认10MB，可根据客户监控需求调整；超过大小指标文件会进程转储，转储文件格式为ubsocket_kpi_timestamp.json</p>
+<td class="cellrowborder" valign="top" width="29.187081291870815%" headers="mcps1.2.6.1.5 "><p id="p1136241012510"><a name="p1136241012510"></a><a name="p1136241012510"></a>业务进程需要读写权限，采集 agent 需要读取权限</p>
 </td>
 </tr>
 </tbody>
 </table>
 
-```shell
-$ # 开启UB socket流量指标采集功能
-```
+使用 URMA 后端时，UBSocket 初始化后即可查询统计。后台落盘默认关闭，启动业务进程前设置 `UBS_STAT_EXPORT_ENABLE=true` 即可开启。
 
 ### 6.4 文件内容说明
 
-开启UB socket流量指标采集功能后，UB socket会定期输出性能数据，其中格式和内容如下：
+开启后台落盘后，每轮采集分别追加 KPI JSON 和 TXT。
 
 -   文件输出路径：默认路径为/tmp/ubsocket/log/，支持通过环境变量指定路径
--   文件名称：ubsocket\_kpi\.json; 容器内存在多个ubsockt进程时，每个UB socket会输出到同一份文件
--   文件权限：640
--   文件转储：日志文件超过10M后自动归档，由客户容器内的日志agent负责文件的删除
--   文件格式：输出文件为一个json格式格式内容，格式如下：
+-   同目录的业务进程共用 `ubsocket_kpi.json` 和 `ubsocket_stats.txt`，按内容中的 PID 区分记录。
+-   新建活动文件的权限为 `0640`，实际权限受进程 umask 影响。
+-   文件转储：活动文件超过 20 MiB 后自动归档并压缩，每类保留最新 3 份历史。归档命名和 TXT 快照参见 [stat 使用指导](UBSTAT-STAT-USER-GUIDE.ch.md)。
+-   KPI 文件每轮追加一行 JSON。以下两行分别是完整记录。
 
-    ```json
-    {"timeStamp":"2026-02-05 14:00:00","trafficRecords":{"totalConnections":58,"activeConnections":32,"sendPackets":1245,"receivePackets":987,"sendBytes":156892,"receiveBytes":102456,"errorPackets":0,"lostPackets":0}}
-    {"timeStamp":"2026-02-05 14:00:10","trafficRecords":{"totalConnections":61,"activeConnections":35,"sendPackets":1321,"receivePackets":1053,"sendBytes":168945,"receiveBytes":110238,"errorPackets":0,"lostPackets":0}}
+    ```jsonl
+    {"timeStamp":"2026-02-05 14:00:00","pid":"12345","trafficRecords":{"totalConnections":58,"activeConnections":32,"reTxCount":0,"sendPackets":1245,"receivePackets":987,"sendBytes":156892,"receiveBytes":102456,"errorPackets":0,"lostPackets":0}}
+    {"timeStamp":"2026-02-05 14:00:10","pid":"12345","trafficRecords":{"totalConnections":61,"activeConnections":35,"reTxCount":0,"sendPackets":1321,"receivePackets":1053,"sendBytes":168945,"receiveBytes":110238,"errorPackets":0,"lostPackets":0}}
     ```
 
 **表 6-2**  json格式字段说明
@@ -409,76 +385,86 @@ $ # 开启UB socket流量指标采集功能
 <td class="cellrowborder" valign="top" width="37.85%" headers="mcps1.2.5.1.4 "><p id="p638616325147"><a name="p638616325147"></a><a name="p638616325147"></a>记录UB socket本次采集流量数据的具体时间，用于运维系统追溯数据时序、关联同期指标</p>
 </td>
 </tr>
+<tr><td class="cellrowborder"><p>pid</p></td>
+<td class="cellrowborder"><p>业务进程 PID</p></td>
+<td class="cellrowborder"><p>—</p></td>
+<td class="cellrowborder"><p>本条记录所属业务进程的 PID，以 JSON 字符串表示。</p></td>
+</tr>
 <tr id="row518512315399"><td class="cellrowborder" valign="top" width="25%" headers="mcps1.2.5.1.1 "><p id="p1615765913141"><a name="p1615765913141"></a><a name="p1615765913141"></a>totalConnections</p>
 </td>
-<td class="cellrowborder" valign="top" width="25%" headers="mcps1.2.5.1.2 "><p id="p14185523143915"><a name="p14185523143915"></a><a name="p14185523143915"></a>UB socket主动打开连接数</p>
+<td class="cellrowborder" valign="top" width="25%" headers="mcps1.2.5.1.2 "><p id="p14185523143915"><a name="p14185523143915"></a><a name="p14185523143915"></a>UB socket总连接数</p>
 </td>
 <td class="cellrowborder" valign="top" width="12.15%" headers="mcps1.2.5.1.3 "><p id="p191855238399"><a name="p191855238399"></a><a name="p191855238399"></a>个</p>
 </td>
-<td class="cellrowborder" valign="top" width="37.85%" headers="mcps1.2.5.1.4 "><p id="p218502373916"><a name="p218502373916"></a><a name="p218502373916"></a>UB socket总连接数量</p>
+<td class="cellrowborder" valign="top" width="37.85%" headers="mcps1.2.5.1.4 "><p id="p218502373916"><a name="p218502373916"></a><a name="p218502373916"></a>UB 建链成功后已登记且尚未析构的连接对象数</p>
 </td>
 </tr>
 <tr id="row91864232394"><td class="cellrowborder" valign="top" width="25%" headers="mcps1.2.5.1.1 "><p id="p14157159171411"><a name="p14157159171411"></a><a name="p14157159171411"></a>activeConnections</p>
 </td>
-<td class="cellrowborder" valign="top" width="25%" headers="mcps1.2.5.1.2 "><p id="p1418611237393"><a name="p1418611237393"></a><a name="p1418611237393"></a>UB socket连接数</p>
+<td class="cellrowborder" valign="top" width="25%" headers="mcps1.2.5.1.2 "><p id="p1418611237393"><a name="p1418611237393"></a><a name="p1418611237393"></a>UB socket主动打开连接数</p>
 </td>
 <td class="cellrowborder" valign="top" width="12.15%" headers="mcps1.2.5.1.3 "><p id="p11862236399"><a name="p11862236399"></a><a name="p11862236399"></a>个</p>
 </td>
-<td class="cellrowborder" valign="top" width="37.85%" headers="mcps1.2.5.1.4 "><p id="p191861523183919"><a name="p191861523183919"></a><a name="p191861523183919"></a>UB socket作为客户端主动发起的连接数量</p>
+<td class="cellrowborder" valign="top" width="37.85%" headers="mcps1.2.5.1.4 "><p id="p191861523183919"><a name="p191861523183919"></a><a name="p191861523183919"></a>上述对象中由本端主动发起的连接数</p>
 </td>
+</tr>
+<tr><td class="cellrowborder"><p>reTxCount</p></td>
+<td class="cellrowborder"><p>重传计数</p></td>
+<td class="cellrowborder"><p>次</p></td>
+<td class="cellrowborder"><p>底层重传计数的缓存值。</p></td>
 </tr>
 <tr id="row181864237392"><td class="cellrowborder" valign="top" width="25%" headers="mcps1.2.5.1.1 "><p id="p815775916144"><a name="p815775916144"></a><a name="p815775916144"></a>sendPackets</p>
 </td>
 <td class="cellrowborder" valign="top" width="25%" headers="mcps1.2.5.1.2 "><p id="p141861023183914"><a name="p141861023183914"></a><a name="p141861023183914"></a>UB socket发送包数</p>
 </td>
-<td class="cellrowborder" valign="top" width="12.15%" headers="mcps1.2.5.1.3 "><p id="p1184515551977"><a name="p1184515551977"></a><a name="p1184515551977"></a>pkg/s</p>
+<td class="cellrowborder" valign="top" width="12.15%" headers="mcps1.2.5.1.3 "><p id="p1184515551977"><a name="p1184515551977"></a><a name="p1184515551977"></a>包</p>
 </td>
-<td class="cellrowborder" valign="top" width="37.85%" headers="mcps1.2.5.1.4 "><p id="p01865233399"><a name="p01865233399"></a><a name="p01865233399"></a>本次采集周期内UB socket发送报文数量</p>
+<td class="cellrowborder" valign="top" width="37.85%" headers="mcps1.2.5.1.4 "><p id="p01865233399"><a name="p01865233399"></a><a name="p01865233399"></a>进程生命周期内累计成功提交的逻辑包数，包含已关闭连接的流量</p>
 </td>
 </tr>
 <tr id="row974012507424"><td class="cellrowborder" valign="top" width="25%" headers="mcps1.2.5.1.1 "><p id="p615765911146"><a name="p615765911146"></a><a name="p615765911146"></a>receivePackets</p>
 </td>
 <td class="cellrowborder" valign="top" width="25%" headers="mcps1.2.5.1.2 "><p id="p35021059194217"><a name="p35021059194217"></a><a name="p35021059194217"></a>UB socket接收包数</p>
 </td>
-<td class="cellrowborder" valign="top" width="12.15%" headers="mcps1.2.5.1.3 "><p id="p16858195517710"><a name="p16858195517710"></a><a name="p16858195517710"></a>pkg/s</p>
+<td class="cellrowborder" valign="top" width="12.15%" headers="mcps1.2.5.1.3 "><p id="p16858195517710"><a name="p16858195517710"></a><a name="p16858195517710"></a>包</p>
 </td>
-<td class="cellrowborder" valign="top" width="37.85%" headers="mcps1.2.5.1.4 "><p id="p398214173477"><a name="p398214173477"></a><a name="p398214173477"></a>本次采集周期内UB socket接收报文数量</p>
+<td class="cellrowborder" valign="top" width="37.85%" headers="mcps1.2.5.1.4 "><p id="p398214173477"><a name="p398214173477"></a><a name="p398214173477"></a>进程生命周期内累计首次接收就绪的逻辑包数，包含已关闭连接的流量</p>
 </td>
 </tr>
 <tr id="row69135610427"><td class="cellrowborder" valign="top" width="25%" headers="mcps1.2.5.1.1 "><p id="p1115725981412"><a name="p1115725981412"></a><a name="p1115725981412"></a>sendBytes</p>
 </td>
 <td class="cellrowborder" valign="top" width="25%" headers="mcps1.2.5.1.2 "><p id="p0910567423"><a name="p0910567423"></a><a name="p0910567423"></a>UB socket发送字节数</p>
 </td>
-<td class="cellrowborder" valign="top" width="12.15%" headers="mcps1.2.5.1.3 "><p id="p1395569421"><a name="p1395569421"></a><a name="p1395569421"></a>bytes/s</p>
+<td class="cellrowborder" valign="top" width="12.15%" headers="mcps1.2.5.1.3 "><p id="p1395569421"><a name="p1395569421"></a><a name="p1395569421"></a>字节</p>
 </td>
-<td class="cellrowborder" valign="top" width="37.85%" headers="mcps1.2.5.1.4 "><p id="p48143256479"><a name="p48143256479"></a><a name="p48143256479"></a>单位时间内UB socket发送的总数据量</p>
+<td class="cellrowborder" valign="top" width="37.85%" headers="mcps1.2.5.1.4 "><p id="p48143256479"><a name="p48143256479"></a><a name="p48143256479"></a>进程生命周期内累计成功提交的业务字节数，包含已关闭连接的流量</p>
 </td>
 </tr>
 <tr id="row6375653104213"><td class="cellrowborder" valign="top" width="25%" headers="mcps1.2.5.1.1 "><p id="p215785916148"><a name="p215785916148"></a><a name="p215785916148"></a>receiveBytes</p>
 </td>
 <td class="cellrowborder" valign="top" width="25%" headers="mcps1.2.5.1.2 "><p id="p18516162164415"><a name="p18516162164415"></a><a name="p18516162164415"></a>UB socket接收字节数</p>
 </td>
-<td class="cellrowborder" valign="top" width="12.15%" headers="mcps1.2.5.1.3 "><p id="p212710451719"><a name="p212710451719"></a><a name="p212710451719"></a>bytes/s</p>
+<td class="cellrowborder" valign="top" width="12.15%" headers="mcps1.2.5.1.3 "><p id="p212710451719"><a name="p212710451719"></a><a name="p212710451719"></a>字节</p>
 </td>
-<td class="cellrowborder" valign="top" width="37.85%" headers="mcps1.2.5.1.4 "><p id="p1581432534718"><a name="p1581432534718"></a><a name="p1581432534718"></a>单位时间内UB socket接收的总数据量</p>
+<td class="cellrowborder" valign="top" width="37.85%" headers="mcps1.2.5.1.4 "><p id="p1581432534718"><a name="p1581432534718"></a><a name="p1581432534718"></a>进程生命周期内累计交付给应用的业务字节数，包含已关闭连接的流量</p>
 </td>
 </tr>
 <tr id="row1423119440"><td class="cellrowborder" valign="top" width="25%" headers="mcps1.2.5.1.1 "><p id="p615795918147"><a name="p615795918147"></a><a name="p615795918147"></a>errorPackets</p>
 </td>
 <td class="cellrowborder" valign="top" width="25%" headers="mcps1.2.5.1.2 "><p id="p108312418441"><a name="p108312418441"></a><a name="p108312418441"></a>UB socket传输错误包数</p>
 </td>
-<td class="cellrowborder" valign="top" width="12.15%" headers="mcps1.2.5.1.3 "><p id="p283317399457"><a name="p283317399457"></a><a name="p283317399457"></a>pkg/s</p>
+<td class="cellrowborder" valign="top" width="12.15%" headers="mcps1.2.5.1.3 "><p id="p283317399457"><a name="p283317399457"></a><a name="p283317399457"></a>包</p>
 </td>
-<td class="cellrowborder" valign="top" width="37.85%" headers="mcps1.2.5.1.4 "><p id="p20221184414"><a name="p20221184414"></a><a name="p20221184414"></a>单位时间内出现的传输错误报文数量</p>
+<td class="cellrowborder" valign="top" width="37.85%" headers="mcps1.2.5.1.4 "><p id="p20221184414"><a name="p20221184414"></a><a name="p20221184414"></a>固定为 0 的兼容占位，不表示已确认没有错误</p>
 </td>
 </tr>
 <tr id="row1423119440"><td class="cellrowborder" valign="top" width="25%" headers="mcps1.2.5.1.1 "><p id="p615795918147"><a name="p615795918147"></a><a name="p615795918147"></a>lostPackets</p>
 </td>
 <td class="cellrowborder" valign="top" width="25%" headers="mcps1.2.5.1.2 "><p id="p108312418441"><a name="p108312418441"></a><a name="p108312418441"></a>UB socket传输丢失包数</p>
 </td>
-<td class="cellrowborder" valign="top" width="12.15%" headers="mcps1.2.5.1.3 "><p id="p283317399457"><a name="p283317399457"></a><a name="p283317399457"></a>pkg/s</p>
+<td class="cellrowborder" valign="top" width="12.15%" headers="mcps1.2.5.1.3 "><p id="p283317399457"><a name="p283317399457"></a><a name="p283317399457"></a>包</p>
 </td>
-<td class="cellrowborder" valign="top" width="37.85%" headers="mcps1.2.5.1.4 "><p id="p20221184414"><a name="p20221184414"></a><a name="p20221184414"></a>单位时间内出现的传输丢失报文数量</p>
+<td class="cellrowborder" valign="top" width="37.85%" headers="mcps1.2.5.1.4 "><p id="p20221184414"><a name="p20221184414"></a><a name="p20221184414"></a>固定为 0 的兼容占位，不表示已确认没有丢包</p>
 </td>
 </tr>
 </tbody>
@@ -489,7 +475,7 @@ $ # 开启UB socket流量指标采集功能
 -   数据采集：由客户在容器内部署agent，读取文件并解析最新的数据
 -   数据处理：
     -   每次读取最新的数据，并按照json格式进行解析获取相关kpi指标
-    -   若容器内存在多个UB socket进程，将生成多个对应进程ID的指标文件（即多个ubsocket\_kpi\_<pid\>.json文件），需客户在运维系统侧做指标汇聚处理，将多个进程的指标相加，汇总为一个容器维度的整体指标
+    -   同一输出目录中的多个进程共用 `ubsocket_kpi.json`。按记录中的 `pid` 区分来源，再汇总所需的进程指标。
 
 ## 7 错误码含义和处理建议
 
@@ -869,147 +855,44 @@ bazel build @ubsocket//src:ubstat -c dbg --fission=no --strip=never
 
 #### 9.3.2 核心命令说明
 
-工具包含以下命令，分别对应不同的查询能力：
-
-| 命令       | 功能说明                                           |
-| ------------ | ---------------------------------------------------- |
-| `stat` | 查询指定进程中每个网络套接字（socket）的详细信息   |
-| `topo` | 查询指定进程中一对EID（网络标识符）的网络拓扑关系 |
-| `delay` | 查看或操作指定进程的trace打点时延 |
-| `fc` | 查询指定进程的流控（Flow Control）统计信息 |
-| `qbuf` | 查询指定进程的Qbuf内存池统计信息 |
-| `io` | 查询指定进程的IO收发包统计信息 |
-| `probe`   | 查询指定进程中探测包的打点数据和通信时延           |
+| 命令 | 功能说明 |
+| --- | --- |
+| `stat` | 查询指定进程的 URMA 全局指标和已登记连接的明细 |
+| `delay` | 查看或操作指定进程的 trace 打点时延 |
 
 #### 9.3.3 全局通用选项（所有命令适用）
 
-以下选项对 **所有** 命令均生效，其中 `-p` 为必填项：
-
-| 选项格式              | 必选 / 可选 | 说明                                                  |
-| ----------------------- | ------------- | ------------------------------------------------------- |
-| `-p, --pid ` | 必选        | 指定要查询的进程 ID（PID），取值范围：0 \~ 2147483647 |
-| `-h, --help`      | 可选        | 显示本帮助信息并退出                                  |
+| 选项格式 | 必选 / 可选 | 说明 |
+| --- | --- | --- |
+| `-p, --pid <pid>` | 必选 | 指定要查询的进程 ID。 |
+| `-h, --help` | 可选 | 显示帮助信息。 |
 
 #### 9.3.4 命令专属选项
 
-不同命令有专属参数要求，需严格按规则使用：
-
-##### 9.3.4.1 适用于 `stat`、`fc`、`qbuf`、`io`、`probe` 命令的选项
-
-| 选项格式          | 必选 / 可选 | 说明                                                           |
-| ------------------- | ------------- | ---------------------------------------------------------------- |
-| `-w, --watch` | 可选        | 启用实时监控模式（每秒自动刷新打印信息）                     |
-| 注意事项          | -           | 以上命令**不支持** `-s`/`-d`参数，请勿添加 |
-
-##### 9.3.4.2 仅适用于 `topo` 命令的选项
-
-| 选项格式                 | 必选 / 可选 | 说明                                                  |
-| -------------------------- | ------------- | ------------------------------------------------------- |
-| `-s, --srceid ` | 必选        | 指定源 EID，必须为有效的 IPv6 地址                    |
-| `-d, --dsteid ` | 必选        | 指定目的 EID，必须为有效的 IPv6 地址                  |
-| 注意事项                 | -           | `topo`命令**不支持** `-w`参数，请勿添加 |
-
-##### 9.3.4.3 仅适用于 `delay` 命令的选项
-
-| 选项格式                 | 必选 / 可选 | 说明                                                  |
-| -------------------------- | ------------- | ------------------------------------------------------- |
-| `-t, --type <op_type>` | 必选        | 指定操作类型，取值为 `query`（查询时延）、`enable`（启用打点）、`reset`（重置） |
-| `-v, --value <quantile>` | 可选        | 仅当 `type` 为 `query` 时可用，指定查询的百分位值 |
-| `-e, --enable <enable_switches>` | 仅当 `type` 为 `enable` 时必选 | 指定要启用的trace开关，可为 `trace`、`quantile`、`log` 的组合，未指定的开关将被关闭 |
+| 命令 | 选项 | 必选 / 可选 | 说明 |
+| --- | --- | --- | --- |
+| `stat` | `-w, --watch` | 可选 | 每轮查询结束后等待 1 秒再刷新。 |
+| `delay` | `-t, --type <op_type>` | 必选 | 取值为 `query`（查询时延）、`enable`（启用打点）或 `reset`（重置）。 |
 
 #### 9.3.5 `stat` 命令输出字段说明
 
-执行 `stat` 命令后，终端首先输出统计头部（Header），包含进程级汇总信息和内存池状态，各字段含义如下：
-
-| 字段 | 含义 | 说明 |
-| --- | --- | --- |
-| Total Sockets | 当前进程的UBSocket连接总数 | 包含unknown、listen、connect、accept类型链路统计 |
-| Connect Calls | 建立成功的UBSocket连接数量 | 包含connect、accept类型连接成功链路统计 |
-| Active Conns | 主动发起连接的数量 | 主动发起UB建连且处于通信状态的连接数量 |
-| ReTx Count | 累计重传次数 | 数据发送失败后重新发送的累计次数 |
-| Pool Total Capacity | UB通信内存池总容量 | 池中当前总共存在多少节点，用来确认资源规模 |
-| Pool Available Count | UB通信内存池当前可用空闲节点数 | 池中活跃且未被借出节点（`global_num`）与线程本地缓存节点（`cache_num`）之和 |
-| Pool In Use Count | UB通信内存池当前已被借用节点数 | 当前已被UB连接借走的节点，反映真实负载 |
+URMA `stat` 的进程级指标、连接明细和完整输出示例参见 [stat 使用指导](UBSTAT-STAT-USER-GUIDE.ch.md)。
 
 #### 9.3.6 实操示例
 
-##### 示例 1：查询进程 1234 的套接字详细信息
-
-```
+```bash
+# 查询进程 1234 的统计信息
 ./ubstat stat -p 1234
-```
 
-##### 示例 2：实时监控进程 1234 的套接字信息（每秒刷新）
-
-```
+# 持续刷新进程 1234 的统计信息
 ./ubstat stat -p 1234 -w
-```
 
-##### 示例 3：查询进程 1234 中指定 EID 对的拓扑关系
-
-```
-./ubstat topo -p 1234 -s 4245:4944:0000:0000:0000:0000:0100:0000 -d 4245:4944:0000:0000:0000:0000:0200:0000
-```
-
-##### 示例 4：查询进程 1234 的trace打点时延
-
-```
+# 查询进程 1234 的 trace 打点时延
 ./ubstat delay -p 1234 -t query
-```
 
-##### 示例 5：启用进程 1234 的trace打点功能
-
-```
+# 启用进程 1234 的 trace 打点
 ./ubstat delay -p 1234 -t enable
 ```
-
-##### 示例 6：查询进程 1234 的流控信息
-
-```
-./ubstat fc -p 1234
-```
-
-##### 示例 7：实时监控进程 1234 的流控信息（每秒刷新）
-
-```
-./ubstat fc -p 1234 -w
-```
-
-##### 示例 8：查询进程 1234 的Qbuf内存池统计信息
-
-```
-./ubstat qbuf -p 1234
-```
-
-##### 示例 9：实时监控进程 1234 的Qbuf内存池统计信息（每秒刷新）
-
-```
-./ubstat qbuf -p 1234 -w
-```
-
-##### 示例 10：查询进程 1234 的IO收发包统计信息
-
-```
-./ubstat io -p 1234
-```
-
-##### 示例 11：实时监控进程 1234 的IO收发包统计信息（每秒刷新）
-
-```
-./ubstat io -p 1234 -w
-```
-
-##### 示例 12：查询进程 1234 的探测包打点数据和通信时延
-
-```
-./ubstat probe -p 1234
-```
-
-#### 9.3.7 总结
-
-1. 所有命令均​**必须指定 `-p` 参数**​（进程 ID），否则无法执行查询；
-2. `stat`、`fc`、`qbuf`、`io`、`probe` 命令支持 `-w` 实时监控，但不支持 `-s/-d`；`topo` 命令必须指定 `-s/-d`（IPv6 格式），但不支持 `-w`；`delay` 命令使用 `-t/-v/-e` 控制打点操作；
-3. 执行 `./ubstat -h` 可快速查看内置帮助信息。
 
 ## 10 流量优先级配置说明
 

@@ -10,34 +10,38 @@
 #ifndef CLI_CLIENT
 #define CLI_CLIENT
 
-#include "cli_args_parser.h"
-#include "profiling/statistics/cli_message.h"
+#include <cstddef>
+#include <cstdint>
+#include <string>
 
-namespace Statistics {
+#include "cli_args_parser.h"
+
+namespace ock {
+namespace ubs {
+
+class CLIMessageBuffer;
+
 class CLIClient {
 public:
-    static constexpr size_t maxResponseSize = 32 * 1024 * 1024; // 32M
-    static constexpr uint32_t cliclientIoTimeoutMs = 200;
+    static constexpr size_t MAX_RESPONSE_SIZE = 32 * 1024 * 1024; // 32M
+    static constexpr uint32_t CLI_CLIENT_IO_TIMEOUT_MS = 200;
 
-    explicit CLIClient(std::string severPath, int pid)
-    {
-        mServerPath = severPath + std::to_string(pid);
-    }
+    explicit CLIClient(std::string serverPath, int pid);
 
     ~CLIClient() = default;
 
-    int Query(CLIArgsParser::ParsedArgs &args, CLIMessage &response);
-
-    bool IsServerAvailable();
-
-    int SetSocketTimeout(int sockFd) const;
-
-    int ProcessStat(int sockfd, CLIMessage &response);
-
-    int ProcessDelayQuery(int sockfd, CLIMessage &response, CLIArgsParser::ParsedArgs &args);
+    int Query(CLIArgsParser::ParsedArgs &args, CLIMessageBuffer &response);
 
 private:
-    std::string mServerPath;
+    int SetSocketTimeout(int sockFd) const;
+
+    int QueryStat(int sockFd, CLIMessageBuffer &response);
+
+    int ProcessDelayQuery(int sockFd, CLIMessageBuffer &response, CLIArgsParser::ParsedArgs &args);
+
+    uint32_t target_pid_;
+    std::string server_path_;
 };
-} // namespace Statistics
+} // namespace ubs
+} // namespace ock
 #endif

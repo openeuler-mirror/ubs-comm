@@ -18,6 +18,7 @@
 #include "common/ubsocket_global_setting.h"
 #include "profiling/impl/ubsocket_prof_tracer.h"
 #include "profiling/impl/ubsocket_prof_tracer_ext.h"
+#include "profiling/statistics/stat_counters.h"
 #include "under_api/urma/dl_urma_api.h"
 
 using namespace ock::ubs;
@@ -41,6 +42,7 @@ class UrmaExtraProf : public ExtraProf {
 public:
     void Start() override
     {
+        std::lock_guard<std::mutex> lock(ock::ubs::StatCounters::URMA_PERF_MUTEX);
         if (UrmaApi::IsLoaded()) {
             auto ret = UrmaApi::urma_start_perf();
             if (ret != URMA_SUCCESS) {
@@ -51,6 +53,7 @@ public:
 
     void GetInfo(std::ostream &os) override
     {
+        std::lock_guard<std::mutex> lock(ock::ubs::StatCounters::URMA_PERF_MUTEX);
         if (!UrmaApi::IsLoaded()) {
             return;
         }

@@ -10,6 +10,8 @@
  */
 
 #include "urma_io_buf_pool.h"
+
+#include "iobuf/shrink_allocator/ubsocket_alloc_fixed_size.h"
 #include "urma_socket_types.h"
 
 #include <gtest/gtest.h>
@@ -147,6 +149,21 @@ TEST_F(UrmaIoBufPoolTest, InitAllocateAndReleaseUseRealFixedAllocator)
     void *directBlock = pool_.direct_allocate(SIZE_4K);
     ASSERT_NE(nullptr, directBlock);
     pool_.direct_release(directBlock);
+
+    constexpr uint16_t batchSize = 2;
+    allocator::FixedLinkedBlock *blocks = nullptr;
+    ASSERT_TRUE(pool_.multi_allocate(batchSize, blocks));
+    ASSERT_NE(nullptr, blocks);
+    ASSERT_NE(nullptr, blocks->next);
+    pool_.deallocate(blocks->next);
+    pool_.deallocate(blocks);
+    EXPECT_EQ(0U, pool_.GetPoolStats().mini_failures);
+
+    blocks = nullptr;
+    MOCKER_CPP(&allocator::FixedAllocator::BatchAllocateWithLinkList).expects(once()).will(returnValue(false));
+    EXPECT_FALSE(pool_.multi_allocate(batchSize, blocks));
+    EXPECT_EQ(1U, pool_.GetPoolStats().mini_failures);
+    GlobalMockObject::verify();
 }
 
 TEST_F(UrmaIoBufPoolTest, ShrinkModeSelectsItsOwnAllocatorForThePoolLifetime)
@@ -172,6 +189,16 @@ TEST_F(UrmaIoBufPoolTest, ShrinkModeSelectsItsOwnAllocatorForThePoolLifetime)
     EXPECT_TRUE(pool_.shrink_enabled());
     EXPECT_EQ(2U, g_registerCalls);
 
+    const auto capacity = pool_.GetPoolStats().memory;
+    EXPECT_TRUE(capacity.reserved_valid);
+    EXPECT_EQ(2ULL * SIZE_1G, capacity.reserved_bytes);
+    EXPECT_TRUE(capacity.mini_valid);
+    EXPECT_EQ(256U, capacity.mini_total_blocks);
+    EXPECT_EQ(capacity.mini_total_blocks, capacity.mini_global_free_blocks);
+    EXPECT_TRUE(capacity.direct_valid);
+    EXPECT_EQ(2U * SIZE_1M, capacity.direct_total_bytes);
+    EXPECT_EQ(capacity.direct_total_bytes, capacity.direct_free_bytes);
+
     auto *block = pool_.allocate(1024);
     ASSERT_NE(nullptr, block);
     const auto address = reinterpret_cast<uintptr_t>(block);
@@ -187,10 +214,24 @@ TEST_F(UrmaIoBufPoolTest, ShrinkModeSelectsItsOwnAllocatorForThePoolLifetime)
     auto *next = batch->next;
     pool_.deallocate(batch);
     pool_.deallocate(next);
+    EXPECT_EQ(0U, pool_.GetPoolStats().mini_failures);
+
+    batch = nullptr;
+    MOCKER_CPP(&shrink_allocator::FixedAllocator::BatchAllocateWithLinkList).expects(once()).will(returnValue(false));
+    EXPECT_FALSE(pool_.multi_allocate(2, batch));
+    EXPECT_EQ(1U, pool_.GetPoolStats().mini_failures);
+    GlobalMockObject::verify();
 
     auto *direct = pool_.direct_allocate(SIZE_4K);
     ASSERT_NE(nullptr, direct);
+    const auto afterAllocate = pool_.GetPoolStats().memory;
+    EXPECT_TRUE(afterAllocate.direct_valid);
+    EXPECT_EQ(capacity.direct_total_bytes, afterAllocate.direct_total_bytes);
+    EXPECT_EQ(capacity.direct_free_bytes, afterAllocate.direct_free_bytes + SIZE_4K);
     pool_.direct_release(direct);
+    const auto afterRelease = pool_.GetPoolStats().memory;
+    EXPECT_TRUE(afterRelease.direct_valid);
+    EXPECT_EQ(capacity.direct_free_bytes, afterRelease.direct_free_bytes);
     pool_.un_init();
     EXPECT_EQ(2U, g_unregisterCalls);
     EXPECT_FALSE(pool_.shrink_enabled());

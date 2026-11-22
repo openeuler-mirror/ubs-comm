@@ -28,6 +28,7 @@
 #include "iobuf/shrink_allocator/ubsocket_alloc_fixed_size_config.h"
 #include "iobuf/shrink_allocator/ubsocket_alloc_fixed_size_dfx.h"
 #include "iobuf/shrink_allocator/ubsocket_alloc_fixed_size_types.h"
+#include "iobuf/ubsocket_alloc_fixed_size_stats.h"
 
 namespace ock {
 namespace ubs {
@@ -38,6 +39,7 @@ struct DfxDumper;
 /* GC owns shared pool state. Lock order: unaligned -> aligned.
  * Heap allocations and the direct/init state are cache-line aligned. */
 class alignas(CACHE_LINE_ALIGNMENT) FixedGlobalCache : public Referable {
+    friend class FixedAllocator;
     friend class Maintainer;
     friend struct DfxDumper;
 
@@ -100,6 +102,8 @@ public:
     }
 
 private:
+    /* FixedAllocator holds its lifecycle mutex while reading the snapshot. */
+    FixedAllocatorStats GetStats() noexcept;
     void UnInitInner() noexcept;
     Result ReserveSpace() noexcept;
 

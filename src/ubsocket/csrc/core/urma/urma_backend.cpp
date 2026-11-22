@@ -1119,6 +1119,16 @@ Result UrmaBackend::CreateConnectorOps(SocketType value, const SocketPtr &sock, 
     return UBS_OK;
 }
 
+bool UrmaBackend::GetPoolStats(UrmaPoolStats &stats) noexcept
+{
+    std::unique_lock<std::mutex> lock(mutex_, std::try_to_lock);
+    if (!lock.owns_lock() || !inited_ || io_buff_pool_ == nullptr) {
+        return false;
+    }
+    stats = io_buff_pool_->GetPoolStats();
+    return true;
+}
+
 UrmaIoBufferPool *UrmaBackend::GetAllocator() noexcept
 {
     if (UNLIKELY(io_buff_pool_ == nullptr)) {

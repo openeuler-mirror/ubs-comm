@@ -96,6 +96,12 @@ public:
         return recv_jetty_ != nullptr ? recv_jetty_->RawJettyId() : urma_jetty_id_t();
     }
 
+    bool GetRemoteEid(urma_eid_t &) const noexcept override
+    {
+        // The remote EID can change for a shared jetty.
+        return false;
+    }
+
     ALWAYS_INLINE uint32_t Token() const noexcept override
     {
         return recv_jetty_ != nullptr ? recv_jetty_->Token() : 0;

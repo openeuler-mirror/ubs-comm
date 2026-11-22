@@ -87,17 +87,6 @@ for (auto &t : threads) { t.join(); }
 EXPECT_LE(tracer.GetCount(), 256);
 ```
 
-## GlobalSetting依赖
-
-`GlobalSetting::UBS_TRACE_ENABLED` 控制性能追踪是否活跃。SetUp中设置:
-
-```cpp
-void SetUp() override
-{
-    GlobalSetting::UBS_TRACE_ENABLED = true;  // 或false测试禁用路径
-}
-```
-
 ## 优先级
 
 低优先级模块 — 行数少，逻辑简单。重点:

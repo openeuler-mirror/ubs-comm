@@ -72,8 +72,10 @@ public:
     int Fd() const noexcept;
 
     uint64_t GetPeerAddrId() const noexcept;
+    void SetPeerAddrId(uint64_t peerAddrId) noexcept;
 
 public:
+    virtual void RecordConnectionStats(bool) noexcept {}
     virtual bool IsBindRemote() = 0;
 
     /*
@@ -165,6 +167,11 @@ ALWAYS_INLINE int Socket::Fd() const noexcept
 ALWAYS_INLINE uint64_t Socket::GetPeerAddrId() const noexcept
 {
     return conn_add_id;
+}
+
+ALWAYS_INLINE void Socket::SetPeerAddrId(uint64_t peerAddrId) noexcept
+{
+    conn_add_id = peerAddrId;
 }
 
 struct ConnInfo {

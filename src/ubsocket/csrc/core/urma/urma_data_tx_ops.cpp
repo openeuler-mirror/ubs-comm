@@ -286,6 +286,10 @@ ssize_t UrmaTxOps::WriteVOnce(const SocketPtr &sock, const struct iovec *iov, in
      * per batch and send_buf slots are freed by per-batch acks, avoiding first-message latency
      * dragged by a whole-list pull and long occupation of the send ring */
     const ssize_t ret = ExecuteTxPlan(sock, plan_iov, plan, flags);
+
+    if (ret > 0) {
+        urma_sock->GetStatistics().UpdateStats(StatCounters::TX_BYTE_COUNT, ret);
+    }
     return ret;
 }
 
@@ -459,6 +463,7 @@ ssize_t UrmaTxOps::WriteInline(const SocketPtr &sock, const iovec *iov, int iovc
     }
 
     /* POSIX: report the payload bytes committed, not the padded block. */
+    urma_sock->GetStatistics().UpdateStats(StatCounters::TX_PACKET_COUNT, 1);
     return static_cast<ssize_t>(payload_len);
 }
 
@@ -627,6 +632,9 @@ ssize_t UrmaTxOps::WriteZeroCopy(const SocketPtr &sock, const iovec *iov, int io
 
     UBS_VLOG_TRACE("ctl_msg(req_id=%lx, seq_no=%lx, msg_size=%hu, data_count=%u, buf_count=%u, return %zu", request_id,
                    seq_no, head->message_size, head->data_count, valid_count, total);
+    auto &stats = urma_sock->GetStatistics();
+    stats.UpdateStats(StatCounters::TX_PACKET_COUNT, 1);
+    stats.UpdateStats(StatCounters::LARGE_TX_COUNT, 1);
     return static_cast<ssize_t>(total);
 }
 
@@ -772,6 +780,7 @@ ssize_t UrmaTxOps::FinishComposeSend(const SocketPtr &sock, UrmaSocket *urma_soc
                                      std::vector<BlockRef> *&block_refs_ptr, UrmaMessageHead *head) noexcept
 {
     auto *send_ctx = urma_sock->SendCtx();
+    const bool hasLargeSlice = block_refs_ptr != nullptr;
     head->trace_time = ubsocket_get_timeNs();
     WriteImmData imm{PRE_WRITE_COMPOSE, buf_offset / UrmaSetting::URMA_SND_BUFF_ALLOC_UNIT};
     urma_rw_wr_t rw = {.src = sge.src_sg, .dst = sge.dst_sg, .target_hint = 0, .notify_data = imm.data};
@@ -801,6 +810,11 @@ ssize_t UrmaTxOps::FinishComposeSend(const SocketPtr &sock, UrmaSocket *urma_soc
         ClearWritableIfBlocked(sock);
         errno = EAGAIN;
         return -1;
+    }
+    auto &stats = urma_sock->GetStatistics();
+    stats.UpdateStats(StatCounters::TX_PACKET_COUNT, 1);
+    if (hasLargeSlice) {
+        stats.UpdateStats(StatCounters::LARGE_TX_COUNT, 1);
     }
     return static_cast<ssize_t>(total);
 }

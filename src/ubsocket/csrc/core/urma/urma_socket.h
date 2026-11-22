@@ -13,16 +13,18 @@
 
 #include <atomic>
 #include <mutex>
+#include <string>
 #include <utility>
 
+#include "core/ubsocket_conn_types.h"
 #include "core/ubsocket_socket.h"
+#include "jetty/urma_jetty_abstract.h"
+#include "jetty/urma_jetty_shared.h"
 #include "urma_backend.h"
 #include "urma_setting.h"
 #include "urma_socket_buf.h"
 #include "urma_socket_types.h"
 #include "urma_wrapper.h"
-#include "jetty/urma_jetty_abstract.h"
-#include "jetty/urma_jetty_shared.h"
 
 namespace ock {
 namespace ubs {
@@ -135,7 +137,9 @@ public:
     Result CreateUrmaResources();
     void DestroyUrmaResources();
 
-    Result ExchangeSocketResources(bool send_first = true);
+    Result ExchangeSocketResources(bool send_first = true, ConnRole role = ConnRole::kClient);
+
+    std::string GetStatPeerIp() const noexcept;
 
     /*
      * 全异步 server 建链专用入口（无 friend 注入通道，供外部状态机复用本 socket 资源状态）：
@@ -202,6 +206,8 @@ public:
     }
 
     bool IsBindRemote() override;
+    void RecordConnectionStats(bool isClient) noexcept override;
+    bool GetSocketStatInfo(StatDataEntry &row) const noexcept;
 
     void SetTransMode(ub_trans_mode mode)
     {
@@ -406,6 +412,7 @@ protected:
 
 private:
     int DeliverReadable();
+    void CaptureServerPeerAddrId() noexcept;
     /* Transport resources detached from the socket under ctrl_mutex_. Destroying the bundle must
      * happen OUTSIDE ctrl_mutex_ (jetty/jfr/jfs delete can take hundreds of ms; holding the lock
      * across it stalls control posts and, if the waiter is a shared poller/worker, other sockets). */
@@ -455,7 +462,8 @@ private:
     uintptr_t rmt_recv_buf_addr_ = 0;                   /* peer recv buffer address targeted by remote write */
     uint64_t conn_id_{0};                               /* acceptor-assigned connection id, 0 means not negotiated */
     std::atomic<UrmaReadableNotifier *> readable_notifier_{nullptr}; /* poll that may deliver readable inline */
-    std::mutex ctrl_mutex_;                          /* serializes control posts with transport resource destruction */
+    // Guards control posts, stat reads and resource detachment.
+    mutable std::mutex ctrl_mutex_;
     uint32_t conn_buf_size_ = 0;                     /* size of dedicate send/recv buffer (same size), max size 256k */
     std::atomic<uint32_t> reach_epoll_events_{0};    /* events reached but not yet reported to epoll_wait */
     struct linger linger_ = {0, 0};                  /* shadow copy of SO_LINGER config */

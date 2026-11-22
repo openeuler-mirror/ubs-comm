@@ -631,6 +631,7 @@ Result UrmaRxOps::ProcessDataReached(const SocketPtr &sock, uint64_t seq_no, uin
             slot->start_read_time = ubsocket_get_timeNs();
         }
         slot->rx_state.store(URMA_RX_STS_DATA_READY, std::memory_order_release);
+        static_cast<SocketBase *>(sock.Get())->GetStatistics().UpdateStats(StatCounters::RX_PACKET_COUNT, 1);
     }
     auto res = seq_no == consume_seq_no_.load(std::memory_order_acquire) ? UBS_OK : UBS_LATER_SEQ;
     UBS_VLOG_TRACE("socket(%d) data reached seq_no(%lu) consumed(%lu) res(%d)", sock->Fd(), seq_no,
@@ -668,6 +669,9 @@ Result UrmaRxOps::ProcessDataReadFinished(const SocketPtr &sock, uint64_t seq_no
         heldBytes = slot->held_bytes.exchange(0, std::memory_order_acq_rel);
         suffix_pending = slot->wr_ctx != nullptr;
         if (!suffix_pending) {
+            auto &stats = static_cast<SocketBase *>(sock.Get())->GetStatistics();
+            stats.UpdateStats(StatCounters::RX_PACKET_COUNT, 1);
+            stats.UpdateStats(StatCounters::LARGE_RX_COUNT, 1);
             if (ubsocket_prof_enabled != 0) {
                 slot->start_read_time = ubsocket_get_timeNs();
             }
@@ -786,6 +790,9 @@ ssize_t UrmaRxOps::ReadV(const SocketPtr &sock, const struct iovec *iov, int iov
     }
 
     const ssize_t result = ReadVOnce(sock, iov, iovcnt, flags);
+    if (result > 0) {
+        urma_sock->GetStatistics().UpdateStats(StatCounters::RX_BYTE_COUNT, result);
+    }
     return result;
 }
 
@@ -1151,6 +1158,7 @@ Result UrmaRxOps::IssueComposeReadRequest(const SocketPtr &sock, uint64_t seq_no
         ResponseCtrlMessage(sock, POST_WRITE, imm_data.ubsocket.buffer_offset, seq_no);
         SpinGuard guard(&slot_lock_);
         slot.rx_state.store(URMA_RX_STS_DATA_READY, std::memory_order_release);
+        urma_sock->GetStatistics().UpdateStats(StatCounters::RX_PACKET_COUNT, 1);
         return UBS_OK;
     }
     return PostComposeReads(sock, seq_no, urma_sock, slot, ptr_slices);

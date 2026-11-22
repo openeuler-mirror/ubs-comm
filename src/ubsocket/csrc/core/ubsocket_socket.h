@@ -18,7 +18,7 @@
 
 #include "common/ubsocket_common_includes.h"
 #include "include/ubsocket_def.h"
-#include "profiling/statistics/statistics_statsmgr.h"
+#include "profiling/statistics/stat_counters.h"
 #include "ubsocket_conn_types.h"
 #include "ubsocket_core_types.h"
 #include "ubsocket_data_rx.h"
@@ -137,12 +137,6 @@ public:
         if (type_ == SocketType::SOCK_TYPE_TCP) {
             return;
         }
-        if (GlobalSetting::UBS_TRACE_ENABLED) {
-            Statistics::StatsMgr::SubMConnCount();
-            if (create_type_ == SocketCreateType::SOCK_CREATE_TYPE_CONNECT) {
-                Statistics::StatsMgr::SubMActiveConnCount();
-            }
-        }
         ReleaseConnObjects();
         /* pending_ops_ 不随 ReleaseConnObjects 提前释放: 并发 epoll_ctl(DEL) 在观察到
          * SOCK_STAT_CONNECTING 后会调用 ClearPendingEpoll(), 提前 delete 会造成
@@ -220,6 +214,11 @@ public:
         return &tx_;
     }
 
+    StatCounters &GetStatistics()
+    {
+        return statistics_;
+    }
+
 protected:
     virtual int DoNotifyWritable();
     static Result CreateTxOps(SocketType value, const SocketPtr &sock, DataTxOps *&ops);
@@ -234,6 +233,8 @@ protected:
     Connector *connector_ = nullptr;         /* connector of ubsocket */
     PendingConnectOps* pending_ops_ = nullptr; /* created only in async connect mode */
     std::atomic<uint32_t> events_{0};        /* 上层关注的 epoll events 事件 */
+
+    StatCounters statistics_ = {};
     std::atomic<bool> writable_ready_{true}; /* 为 true 表示已经接收到对端的流控回复报文，可写 */
 
     friend class DataTx;

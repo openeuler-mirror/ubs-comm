@@ -46,6 +46,7 @@
 #include "core/urma/urma_wrapper.h"
 #include "iobuf/ubsocket_iobuf.h"
 #include "iobuf/ubsocket_zcopy_adapter.h"
+#include "profiling/statistics/stat_data.h"
 #include "under_api/dl_libc_api.h"
 #include "under_api/urma/dl_urma_api.h"
 
@@ -119,7 +120,6 @@ protected:
     void SetUp() override
     {
         errno = 0;
-        GlobalSetting::UBS_TRACE_ENABLED = false;
         GlobalSetting::UBS_SPLIT_TRACE_ENABLED = false;
         LockRegistry::RegisterDefaultOps();
         ArraySet<Socket>::GetInstance().Init();
@@ -219,7 +219,16 @@ TEST_F(UrmaSocketTest, MaybeReleaseIdleSendBuf_ReclaimsIdleSendRing)
     MOCKER_CPP(&UrmaBackend::GetAllocator).stubs().will(returnValue(&g_composePool));
     MOCKER_CPP(&UrmaIoBufferPool::direct_release).stubs().will(invoke(MockDirectRelease));
     auto sock = MakeRef<UrmaSocket>(TEST_FD);
+    sock->RecordConnectionStats(true);
+    StatDataEntry row{};
+    ASSERT_TRUE(sock->GetSocketStatInfo(row));
+    EXPECT_EQ(0, row.metadata & STAT_RING);
+
     auto *ctx = AttachSendCtx(sock.Get(), new UrmaSockRingBuf(TEST_CAPACITY), reinterpret_cast<uintptr_t>(g_mock_buf));
+    ASSERT_TRUE(sock->GetSocketStatInfo(row));
+    EXPECT_NE(0, row.metadata & STAT_RING);
+    EXPECT_EQ(TEST_CAPACITY, row.ring_capacity);
+    EXPECT_EQ(TEST_CAPACITY, row.ring_available);
 
     const uint64_t idle_ns = static_cast<uint64_t>(UrmaSetting::UBS_SEND_BUF_IDLE_RELEASE_SEC) * UBSOCKET_S_TO_NS;
     /* now must be based on the ctx's real monotonic create_time, otherwise the creation
@@ -227,6 +236,11 @@ TEST_F(UrmaSocketTest, MaybeReleaseIdleSendBuf_ReclaimsIdleSendRing)
     const uint64_t now = ctx->create_time_ns + idle_ns + 100;
     sock->MaybeReleaseIdleSendBuf(now, UrmaSetting::UBS_SEND_BUF_IDLE_RELEASE_SEC);
     EXPECT_EQ(nullptr, sock->SendCtx());
+    ASSERT_TRUE(sock->GetSocketStatInfo(row));
+    EXPECT_EQ(0, row.metadata & STAT_RING);
+
+    sock = nullptr;
+    GlobalMockObject::verify();
 }
 
 /* 未达到空闲窗口 (或仍有在途占用) 时不回收 */

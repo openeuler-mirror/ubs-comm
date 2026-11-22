@@ -15,11 +15,13 @@
 #include <pthread.h>
 #include <cstring>
 #include <memory>
+#include <mutex>
 #include <unordered_map>
 #include <vector>
 #include "common/ubsocket_common_includes.h"
 #include "common/ubsocket_obj_pool.h"
 #include "iobuf/allocator/ubsocket_alloc_fixed_size.h"
+#include "iobuf/ubsocket_alloc_fixed_size_stats.h"
 #include "iobuf/ubsocket_zcopy_adapter.h"
 #include "under_api/urma/urma_types.h"
 #include "urma_context_pool.h"
@@ -43,6 +45,13 @@ struct MemPoolTargetSegments {
     std::unordered_map<uint32_t, std::vector<urma_target_seg_t *>> local_target_segs_; /**< Local buffer segments */
 };
 
+struct UrmaPoolStats {
+    FixedAllocatorStats memory;
+    uint32_t mini_block_size = 0;
+    uint64_t mini_failures = 0;
+    uint64_t direct_failures = 0;
+};
+
 /**
  * @brief URMA zero-copy memory allocator
  *
@@ -63,6 +72,9 @@ public:
     {
         return shrink_allocator_ != nullptr;
     }
+
+    UrmaPoolStats GetPoolStats() noexcept;
+
     Result init(const UrmaContextPoolPtr &ctx_pool) noexcept;
     Result init(const allocator::FixedAllocatorOptions &options, const UrmaContextPoolPtr &ctx_pool) noexcept;
     void un_init() noexcept;
@@ -89,11 +101,15 @@ private:
     bool shrink_in_range(uintptr_t address, uint64_t size) noexcept;
     Result register_mem(const UrmaContextPoolPtr &ctx_pool, uintptr_t ptr, size_t size) noexcept;
     Result deregister_mem(const UrmaContextPoolPtr &ctx_pool, uintptr_t ptr, size_t size) noexcept;
+    void RecordAllocationFailure(int &counter) noexcept;
 
     uintptr_t local_start_addr_{0};
     bool initialized_ = false;
     MemPoolTargetSegments target_segments_;
     DECLARE_REF_COUNT_VARIABLE;
+    std::mutex allocation_failures_mutex_;
+    int mini_failures_{0};
+    int direct_failures_{0};
     allocator::FixedAllocator fixed_allocator_;
     allocator::FixedAllocatorOptions options_;
     std::unique_ptr<shrink_allocator::FixedAllocator> shrink_allocator_;
@@ -102,10 +118,12 @@ using UrmaIoBufferPoolPtr = Ref<UrmaIoBufferPool>;
 
 ALWAYS_INLINE bool UrmaIoBufferPool::multi_allocate(uint16_t count, allocator::FixedLinkedBlock *&blocks) noexcept
 {
-    if (UNLIKELY(shrink_enabled())) {
-        return allocate_shrink_batch(count, blocks);
+    const bool allocated = UNLIKELY(shrink_enabled()) ? allocate_shrink_batch(count, blocks) :
+                                                        fixed_allocator_.BatchAllocateWithLinkList(count, blocks);
+    if (UNLIKELY(!allocated)) {
+        RecordAllocationFailure(mini_failures_);
     }
-    return fixed_allocator_.BatchAllocateWithLinkList(count, blocks);
+    return allocated;
 }
 
 ALWAYS_INLINE uintptr_t UrmaIoBufferPool::get_local_start_addr() const noexcept

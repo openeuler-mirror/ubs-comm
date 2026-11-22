@@ -9,76 +9,26 @@
 
 #include "cli_args_parser.h"
 
+#include <getopt.h>
 #include <cerrno>
 #include <cstdint>
 #include <cstdlib>
 
-namespace Statistics {
+#include "cli_log.h"
 
-const struct option CLIArgsParser::options[] = {
+namespace ock {
+namespace ubs {
+
+namespace {
+constexpr option OPTIONS[] = {
     {"pid", required_argument, nullptr, 'p'},
     {"help", no_argument, nullptr, 'h'},
     {"watch", no_argument, nullptr, 'w'},
     {"type", required_argument, nullptr, 't'},
-    {"enable", required_argument, nullptr, 'e'},
-    {"value", required_argument, nullptr, 'v'},
     {nullptr, 0, nullptr, 0},
 };
 
-bool CLIArgsParser::Parse(int argc, char *argv[], ParsedArgs &args)
-{
-    optind = 0;
-    int opt;
-    while ((opt = getopt_long(argc, argv, "hwp:t:e:v:", options, nullptr)) != -1) {
-        switch (opt) {
-            case 'p': {
-                char *endPtr = nullptr;
-                errno = 0;
-                long pid = strtol(optarg, &endPtr, 10);
-                if (errno != 0 || endPtr == optarg || *endPtr != '\0' || pid < 0 || pid > INT32_MAX) {
-                    CLI_LOG("Invalid pid %s\n", optarg);
-                    return false;
-                }
-                args.pid = static_cast<int>(pid);
-                break;
-            }
-            case 'w':
-                args.watch = true;
-                break;
-            case 't':
-                args.type = optarg;
-                break;
-            case 'v':
-                try {
-                    args.value = std::stod(optarg);
-                } catch (...) {
-                    return false;
-                }
-                break;
-            case 'e':
-                args.enable = optarg;
-                break;
-            case 'h':
-            default:
-                PrintUsage(argv[0]);
-                return false;
-        }
-    }
-    if (optind >= argc) {
-        CLI_LOG("Missing command (e.g., 'stat', 'delay')\n");
-        PrintUsage(argv[0]);
-        return false;
-    }
-
-    std::string cmd = argv[optind];
-    if (!IsCommandValid(cmd)) {
-        return false;
-    }
-    args.command = GetCmd(cmd);
-    return true;
-}
-
-void CLIArgsParser::PrintUsage(const char *progName)
+void PrintUsage(const char *progName)
 {
     printf("=============================================\n");
     printf("Usage: %s <command> [options]\n", progName);
@@ -97,9 +47,6 @@ void CLIArgsParser::PrintUsage(const char *progName)
     printf("\n");
     printf("  [delay command only]:\n");
     printf("    -t, --type <op_type>   Required, specify operation you want (must in query, enable, reset)\n");
-    printf("    -v, --value <quantile>   Optional, when type is 'query' could be used\n");
-    printf("    -e, --enable <enable_switches>   Required when type is 'enable', specify trace switches you want"
-           " (could be a combination of (trace,quantile,log), which not use will be closed)\n");
     printf("\n");
     printf("Examples:\n");
     printf("  1. Query socket info of process 1234:\n");
@@ -113,24 +60,60 @@ void CLIArgsParser::PrintUsage(const char *progName)
     printf("=============================================\n");
 }
 
-bool CLIArgsParser::IsCommandValid(std::string &cmd)
+CLICommand ParseCommand(const std::string &cmd)
 {
-    static const std::vector<std::string> cmdSet = {"stat", "delay"};
-    auto it = std::find(cmdSet.begin(), cmdSet.end(), cmd);
-    if (it == cmdSet.end()) {
+    if (cmd == "stat") {
+        return CLICommand::STAT;
+    }
+    if (cmd == "delay") {
+        return CLICommand::DELAY;
+    }
+    return CLICommand::INVALID;
+}
+} // namespace
+
+bool CLIArgsParser::Parse(int argc, char *argv[], ParsedArgs &args)
+{
+    optind = 0;
+    int opt;
+    while ((opt = getopt_long(argc, argv, "hwp:t:", OPTIONS, nullptr)) != -1) {
+        switch (opt) {
+            case 'p': {
+                char *endPtr = nullptr;
+                errno = 0;
+                long pid = strtol(optarg, &endPtr, 10);
+                if (errno != 0 || endPtr == optarg || *endPtr != '\0' || pid < 0 || pid > INT32_MAX) {
+                    CLI_LOG("Invalid pid %s\n", optarg);
+                    return false;
+                }
+                args.pid = static_cast<int>(pid);
+                break;
+            }
+            case 'w':
+                args.watch = true;
+                break;
+            case 't':
+                args.type = optarg;
+                break;
+            case 'h':
+            default:
+                PrintUsage(argv[0]);
+                return false;
+        }
+    }
+    if (optind >= argc) {
+        CLI_LOG("Missing command (e.g., 'stat', 'delay')\n");
+        PrintUsage(argv[0]);
+        return false;
+    }
+
+    args.command = ParseCommand(argv[optind]);
+    if (args.command == CLICommand::INVALID) {
         CLI_LOG("Invalid command (e.g., 'stat', 'delay')\n");
         return false;
     }
     return true;
 }
 
-CLICommand CLIArgsParser::GetCmd(std::string &cmd)
-{
-    if (cmd == "stat") {
-        return CLICommand::STAT;
-    } else if (cmd == "delay") {
-        return CLICommand::DELAY;
-    }
-    return CLICommand::INVALID;
-}
-} // namespace Statistics
+} // namespace ubs
+} // namespace ock

@@ -17,14 +17,11 @@ std::mutex GlobalSetting::MUTEX;
 uint32_t GlobalSetting::UBS_ALLOWED_PROTOCOL = 0; /* no protocol by default */
 bool GlobalSetting::UBS_NATIVE_TCP_MODE = false;  /* use ubsocket by default */
 bool GlobalSetting::UBS_DIRECT_IO_ENABLE = false;
-bool GlobalSetting::UBS_TRACE_ENABLED = true;
 bool GlobalSetting::UBS_SPLIT_TRACE_ENABLED = false;
 uint32_t GlobalSetting::UBS_SPLIT_TRACE_BUF_CAPACITY = 65535;
 uint32_t GlobalSetting::UBS_SPLIT_TRACE_DRAIN_INTERVAL_MS = 10;
 SplitTraceLevel GlobalSetting::UBS_SPLIT_TRACE_LEVEL = SplitTraceLevel::LEVEL_ALL;
-bool GlobalSetting::UBS_CLI_ENABLED = true;
-bool GlobalSetting::UBS_INITED = false;                      /* not inited by default */
-std::string GlobalSetting::UBS_TRANS_MODE = "ub";            /* transport mode, from env */
+bool GlobalSetting::UBS_INITED = false;                           /* not inited by default */
 ConnMode GlobalSetting::UBS_CONNECTS_MODE = ConnMode::FULL_ASYNC; /* conn mode: SYNC | HALF_ASYNC | FULL_ASYNC */
 bool GlobalSetting::UBS_AUTO_FALLBACK_TCP = true;
 bool GlobalSetting::UBS_READV_UNLIMITED = true;
@@ -40,9 +37,9 @@ bool GlobalSetting::UBS_PROF_ENABLE = false;
 std::string GlobalSetting::UBS_PROF_MODE = "fast";
 uint16_t GlobalSetting::UBS_PROF_DUMP_INTERVAL_MIN = 1;
 std::string GlobalSetting::UBS_PROF_DUMP_PATH = "/tmp/ubsocket/profiling";
-uint64_t GlobalSetting::UBS_TRACE_TIME = UBSOCKET_TRACE_TIME_DEFAULT;
-uint64_t GlobalSetting::UBS_TRACE_FILE_SIZE = UBSOCKET_TRACE_FILE_SIZE_DEFAULT;
-std::string GlobalSetting::UBS_TRACE_FILE_PATH = "/tmp/ubsocket/log";
+bool GlobalSetting::UBS_STAT_EXPORT_ENABLE = false;
+uint64_t GlobalSetting::UBS_STAT_INTERVAL = UBSOCKET_STAT_INTERVAL_DEFAULT;
+std::string GlobalSetting::UBS_STAT_FILE_PATH = "/tmp/ubsocket/log";
 LinkSelectionPolicy GlobalSetting::LINK_SELECTION_POLICY = LinkSelectionPolicy::BONDING_BACKUP;
 uint32_t GlobalSetting::UBS_PORT_COOLDOWN_SEC = 60;
 uint32_t GlobalSetting::UBS_PRE_ALLOC_SYSTEM_FD_NUM = 45000; /* fd table pre-expansion target, 0 = off */
@@ -59,9 +56,9 @@ uint32_t GlobalSetting::UBS_PRE_ALLOC_SYSTEM_FD_NUM = 45000; /* fd table pre-exp
 #define ENV_PROF_MODE "UBS_PROF_MODE"
 #define ENV_PROF_DUMP_INTERVAL_MIN "UBS_PROF_DUMP_INTERVAL_MIN"
 #define ENV_PROF_DUMP_PATH "UBS_PROF_DUMP_FILE_PATH"
-#define ENV_TRACE_TIME "UBS_MONITOR_INTERVAL"
-#define ENV_TRACE_FILE_SIZE "UBS_MONITOR_FILE_SIZE"
-#define ENV_TRACE_FILE_PATH "UBS_MONITOR_FILE_PATH"
+#define ENV_STAT_EXPORT_ENABLE "UBS_STAT_EXPORT_ENABLE"
+#define ENV_STAT_INTERVAL "UBS_STAT_INTERVAL"
+#define ENV_STAT_FILE_PATH "UBS_STAT_FILE_PATH"
 #define ENV_PORT_COOLDOWN_SEC "UBS_PORT_COOLDOWN_SEC"
 #define ENV_DIRECT_IO_ENABLE "UBS_DIRECT_IO_ENABLE"
 #define ENV_PRE_ALLOC_SYSTEM_FD_NUM "UBS_PRE_ALLOC_SYSTEM_FD_NUM"
@@ -77,8 +74,7 @@ void GlobalSetting::AddRules() noexcept
     /* int64 rule: name, required, min, max */
     Int64Rule rules_int64[] = {
         {ENV_PROF_DUMP_INTERVAL_MIN, false, 1, 5},
-        {ENV_TRACE_TIME, false, UBSOCKET_TRACE_TIME_MIN, UBSOCKET_TRACE_TIME_MAX},
-        {ENV_TRACE_FILE_SIZE, false, UBSOCKET_TRACE_FILE_SIZE_MIN, UBSOCKET_TRACE_FILE_SIZE_MAX},
+        {ENV_STAT_INTERVAL, false, UBSOCKET_STAT_INTERVAL_MIN, UBSOCKET_STAT_INTERVAL_MAX},
         {ENV_CONN_POLL_THREAD_NUM, false, 1, UINT32_MAX},
         {ENV_PORT_COOLDOWN_SEC, false, 1, 300},
         {ENV_PRE_ALLOC_SYSTEM_FD_NUM, false, 0, 1048576},
@@ -89,11 +85,12 @@ void GlobalSetting::AddRules() noexcept
                                     {ENV_OPT_LINK_HANDSHAKE_ENABLE, false, "true|false"},
                                     {ENV_PROF_ENABLE, false, "true|false"},
                                     {ENV_PROF_MODE, false, "fast|ext"},
+                                    {ENV_STAT_EXPORT_ENABLE, false, "true|false"},
                                     {ENV_DIRECT_IO_ENABLE, false, "true|false"}};
 
     /* str not empty rules: name, required, maxLen */
-    StrNotEmptyRule rules_str_not_empty[] = {{ENV_PROF_DUMP_PATH, false, UBSOCKET_TRACE_FILE_PATH_LEN_MAX},
-                                             {ENV_TRACE_FILE_PATH, false, UBSOCKET_TRACE_FILE_PATH_LEN_MAX}};
+    StrNotEmptyRule rules_str_not_empty[] = {{ENV_PROF_DUMP_PATH, false, UBSOCKET_DUMP_PATH_LEN_MAX},
+                                             {ENV_STAT_FILE_PATH, false, UBSOCKET_DUMP_PATH_LEN_MAX}};
 
     for (auto &item : rules_int64) {
         Validator::Instance().AddNumRule(item);
@@ -251,16 +248,14 @@ Result GlobalSetting::LoadEnv() noexcept
         UBS_PROF_DUMP_PATH = strEnvValue;
     }
 
-    if (GetEnvAndValidate(ENV_TRACE_TIME, envValue)) {
-        UBS_TRACE_TIME = static_cast<uint32_t>(envValue);
+    UBS_STAT_EXPORT_ENABLE = GetEnvAndValidate(ENV_STAT_EXPORT_ENABLE, strEnvValue) && Func::BoolFromStr(strEnvValue);
+
+    if (GetEnvAndValidate(ENV_STAT_INTERVAL, envValue)) {
+        UBS_STAT_INTERVAL = static_cast<uint32_t>(envValue);
     }
 
-    if (GetEnvAndValidate(ENV_TRACE_FILE_SIZE, envValue)) {
-        UBS_TRACE_FILE_SIZE = static_cast<uint32_t>(envValue);
-    }
-
-    if (GetEnvAndValidateNotEmpty(ENV_TRACE_FILE_PATH, strEnvValue)) {
-        UBS_TRACE_FILE_PATH = strEnvValue;
+    if (GetEnvAndValidateNotEmpty(ENV_STAT_FILE_PATH, strEnvValue)) {
+        UBS_STAT_FILE_PATH = strEnvValue;
     }
 
     if (GetEnvAndValidate(ENV_PORT_COOLDOWN_SEC, envValue)) {
