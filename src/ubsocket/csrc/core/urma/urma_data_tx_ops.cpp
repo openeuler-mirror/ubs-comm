@@ -350,10 +350,6 @@ void UrmaTxOps::SetupSgeContext(const UrmaSocketPtr &sock, uint64_t buf_offset, 
     ctx.dst_sges[0].tseg = nullptr;
     ctx.dst_sges[0].user_tseg = &urma_sock->remote_user_tseg;
 
-    if (UNLIKELY(ctx.dst_sges[0].user_tseg->token_id == 0)) {
-        UBS_VLOG_ERR("SetupSgeContext user_tseg->token_id is zero.");
-    }
-
     ctx.src_sg = {.sge = ctx.src_sges.data(), .num_sge = 1};
     ctx.dst_sg = {.sge = ctx.dst_sges.data(), .num_sge = 1};
 }
@@ -432,6 +428,11 @@ ssize_t UrmaTxOps::WriteInline(const SocketPtr &sock, const iovec *iov, int iovc
     auto user_ctx = SenderCRContext{CTRL_DATA_REQUEST, seq_no, fd_, urma_sock->CqeGeneration()}.value;
     auto req = (UrmaCtrlMessage *)(ctx.src_sges[0].addr);
     req->head.trace_time = ubsocket_get_timeNs();
+
+    if (UNLIKELY(rw.dst.sge->user_tseg->token_id == 0)) {
+        UBS_VLOG_ERR("PostWriteImm WRITE_IN_BAND remote dst token_id=0 fd=%d seq=%lu addr=0x%lx len=%u user_ctx=0x%lx",
+                     fd_, seq_no, rw.dst.sge->addr, rw.dst.sge->len, user_ctx);
+    }
     auto urma_ret =
         urma_sock->jetty_->PostWriteImm(rw, user_ctx, seq_no % (urma_sock->CalcJfsDepth() / 4) == 0 ? 1 : 0);
     UBS_VLOG_TRACE("urma_socket_message: socket(%d) send req write_imm(%u:%u) req_id(%lu) seq(%lu) return(%d)",
@@ -761,6 +762,12 @@ ssize_t UrmaTxOps::FinishComposeSend(const SocketPtr &sock, UrmaSocket *urma_soc
     WriteImmData imm{PRE_WRITE_COMPOSE, buf_offset / UrmaSetting::URMA_SND_BUFF_ALLOC_UNIT};
     urma_rw_wr_t rw = {.src = sge.src_sg, .dst = sge.dst_sg, .target_hint = 0, .notify_data = imm.data};
     auto user_ctx = SenderCRContext{CTRL_DATA_REQUEST, seq_no, fd_, urma_sock->CqeGeneration()}.value;
+
+    if (UNLIKELY(rw.dst.sge->user_tseg->token_id == 0)) {
+        UBS_VLOG_ERR("PostWriteImm PRE_WRITE_COMPOSE remote dst token_id=0 fd=%d seq=%lu addr=0x%lx len=%u "
+                     "user_ctx=0x%lx",
+                     fd_, seq_no, rw.dst.sge->addr, rw.dst.sge->len, user_ctx);
+    }
     auto ret =
         urma_sock->jetty_->PostWriteImm(rw, user_ctx, seq_no % (urma_sock->CalcJfsDepth() / 4) == 0 ? 1 : 0);
     if (UNLIKELY(ret != URMA_SUCCESS)) {
