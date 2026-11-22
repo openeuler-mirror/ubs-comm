@@ -50,6 +50,24 @@ constexpr int MAX_EPOLL_EVENT_NUM = 32;
 constexpr int MAX_EPOLL_FD_NUM = 16;
 constexpr size_t UDS_SUN_PATH_NAME_MAX = 32;
 
+const char *IobufError(int error)
+{
+    switch (error) {
+        case EOPNOTSUPP:
+            return "the shrink allocator is disabled or unavailable on this backend";
+        case ENODEV:
+            return "the URMA memory pool is not initialized";
+        case EBUSY:
+            return "the URMA backend is busy";
+        case EINVAL:
+            return "invalid iobuf request";
+        case EMSGSIZE:
+            return "the DFX dump exceeds the CLI response limit";
+        default:
+            return "could not collect or format the DFX snapshot";
+    }
+}
+
 class FdGuard {
 public:
     explicit FdGuard(int fd) : fd_(fd) {}
@@ -327,6 +345,29 @@ void CLIServer::ProcessStatRequest(int fd, CLIMessageBuffer &msg, CLIControlHead
     }
 }
 
+void CLIServer::ProcessIobufRequest(int fd, CLIControlHeader header)
+{
+    std::string dump;
+    int error = header.data_size == 0 ? CollectIobuf(dump) : EINVAL;
+    if (error == 0 && dump.size() > CLI_MAX_RESPONSE_SIZE) {
+        error = EMSGSIZE;
+    }
+    const char *payload = error == 0 ? dump.data() : IobufError(error);
+    const auto size = static_cast<uint32_t>(error == 0 ? dump.size() : std::strlen(payload));
+
+    header.Reset();
+    header.cmd_id = CLICommand::IOBUF;
+    header.error_code = error == 0 ? CLIErrorCode::OK : CLIErrorCode::INTERNAL_ERROR;
+    header.data_size = size;
+    if (SocketConnHelper::SendSocketData(fd, &header, sizeof(header), LISTENER_SEND_RECV_TIMEOUT_MS) !=
+            sizeof(header) ||
+        SocketConnHelper::SendSocketData(fd, payload, size, LISTENER_SEND_RECV_TIMEOUT_MS) != size) {
+        UBS_VLOG_ERR("Failed to send iobuf response. State: fd=%d, errno=%d. "
+                     "Impact: the client cannot read a complete dump. Action: retry iobuf.",
+                     fd, errno);
+    }
+}
+
 void CLIServer::Process(uint32_t events)
 {
     CLIMessageBuffer msg{};
@@ -372,6 +413,8 @@ void CLIServer::Process(uint32_t events)
 
     if (header.cmd_id == CLICommand::STAT) {
         ProcessStatRequest(fd, msg, header);
+    } else if (header.cmd_id == CLICommand::IOBUF) {
+        ProcessIobufRequest(fd, header);
     } else if (header.cmd_id == CLICommand::DELAY) {
         ProcessDelayRequest(fd, msg, header);
     }

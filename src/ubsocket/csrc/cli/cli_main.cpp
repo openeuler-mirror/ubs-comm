@@ -28,22 +28,23 @@ int main(int argc, char *argv[])
     ock::ubs::CLIMessageBuffer response{};
     ock::ubs::LibcApi::Load();
     int result = EXIT_SUCCESS;
-    if (args.command == ock::ubs::CLICommand::STAT) {
+    if (args.command == ock::ubs::CLICommand::STAT || args.command == ock::ubs::CLICommand::IOBUF) {
+        const auto display = args.command == ock::ubs::CLICommand::STAT ? ock::ubs::TerminalDisplay::DisplayStat :
+                                                                          ock::ubs::TerminalDisplay::DisplayIobuf;
         result = client.Query(args, response);
-        if (result == 0 && !ock::ubs::TerminalDisplay::DisplayStat(response, args.watch)) {
+        if (result == 0 && !display(response, args.watch)) {
             result = EXIT_FAILURE;
         }
         while (args.watch) {
             sleep(1);
             if (client.Query(args, response) == 0) {
-                ock::ubs::TerminalDisplay::DisplayStat(response, args.watch);
+                display(response, args.watch);
             }
         }
     } else if (args.command == ock::ubs::CLICommand::DELAY) {
-        ock::ubs::TerminalDisplay player{};
         result = client.Query(args, response);
-        if (result == 0) {
-            player.DisplayDelayTraceInfo(static_cast<uint8_t *>(response.Data()), response.DataLen());
+        if (result == 0 && !ock::ubs::TerminalDisplay::DisplayDelayTraceInfo(response)) {
+            result = EXIT_FAILURE;
         }
     } else {
         CLI_LOG("Invalid command\n");

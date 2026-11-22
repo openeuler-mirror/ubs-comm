@@ -15,6 +15,6 @@
 
 #include <cstdio>
 
-#define CLI_LOG(fmt, ...) printf("[%s:%d %s] " fmt, __FILE__, __LINE__, __FUNCTION__, ##__VA_ARGS__)
+#define CLI_LOG(fmt, ...) std::fprintf(stderr, "[%s:%d %s] " fmt, __FILE__, __LINE__, __FUNCTION__, ##__VA_ARGS__)
 
 #endif // UBS_COMM_CLI_LOG_H

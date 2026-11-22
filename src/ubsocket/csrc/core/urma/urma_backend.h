@@ -50,6 +50,7 @@ public:
     static Result CreateConnectorOps(SocketType value, const SocketPtr &sock, ConnectorOps *&connector) noexcept;
 
     bool GetPoolStats(UrmaPoolStats &stats) noexcept;
+    int CollectIobufDump(shrink_allocator::FixedPoolDumpData &dump) noexcept;
 
     UrmaIoBufferPool *GetAllocator() noexcept;
 

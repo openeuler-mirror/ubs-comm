@@ -24,6 +24,8 @@
 #include <vector>
 
 #include "common/ubsocket_logger.h"
+#include "common/ubsocket_scope_exit.h"
+#include "core/urma/urma_backend.h"
 #include "profiling/statistics/stat_export_worker.h"
 #include "under_api/dl_libc_api.h"
 
@@ -165,7 +167,47 @@ TEST_F(TestStatExportWorker, Export_RollsBackAnInterruptedAppend)
     const auto data = ReadFile("ubsocket_stats.txt");
     EXPECT_EQ(data.substr(0, committed.size()), committed);
     EXPECT_EQ(data.find("partial snapshot"), std::string::npos);
+    EXPECT_NE(data.find("iobuf: N/A\n"), std::string::npos);
     EXPECT_TRUE(ReadFile(".ubsocket_stats.lock").empty());
+}
+
+TEST_F(TestStatExportWorker, Export_ShrinkPoolAppendsStatAndDfxAsOneGroup)
+{
+    auto &backend = urma::UrmaBackend::Instance();
+    const auto previousMode = urma::UrmaSetting::UBS_BUF_SHRINK_MODE;
+    const auto previousPool = backend.io_buff_pool_;
+    const bool wasInited = backend.inited_;
+    auto restore = MakeScopeExit([&] {
+        StatExportWorker::Stop();
+        backend.inited_ = wasInited;
+        backend.io_buff_pool_ = previousPool;
+        urma::UrmaSetting::UBS_BUF_SHRINK_MODE = previousMode;
+    });
+
+    urma::UrmaSetting::UBS_BUF_SHRINK_MODE = urma::BufShrinkMode::ENABLED;
+    auto pool = MakeRef<urma::UrmaIoBufferPool>();
+    allocator::FixedAllocatorOptions options;
+    options.pool_space_start_tb = 100;
+    options.pool_space_size_gb = 2;
+    options.block_size_mb = 2;
+    options.init_block_count = 1;
+    options.mini_block_size_kb = 8;
+    ASSERT_EQ(UBS_OK, pool->init(options, MakeRef<urma::UrmaContextPool>()));
+    backend.io_buff_pool_ = pool;
+    backend.inited_ = true;
+
+    StatExportWorker::Start(1, directory_);
+    const auto endMarker = "[dfx] ================= iobuf pool dfx dump END =================\n";
+    ASSERT_TRUE(WaitFor([&] { return ReadFile("ubsocket_stats.txt").find(endMarker) != std::string::npos; }));
+    StatExportWorker::Stop();
+    const auto text = ReadFile("ubsocket_stats.txt");
+    const auto stat = text.find("CLI URMA STATISTICS");
+    ASSERT_NE(stat, std::string::npos);
+    const auto begin = text.find("[dfx] ================= iobuf pool dfx dump BEGIN =================\n", stat);
+    ASSERT_NE(begin, std::string::npos);
+    EXPECT_NE(text.find(endMarker, begin), std::string::npos);
+    EXPECT_EQ(text.find("CLI URMA STATISTICS", stat + 1), std::string::npos);
+    EXPECT_EQ(text.find("iobuf: N/A"), std::string::npos);
 }
 
 TEST_F(TestStatExportWorker, Export_ReportsFileErrorsWithRateLimiting)

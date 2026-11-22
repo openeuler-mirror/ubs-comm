@@ -114,6 +114,37 @@ int CLIClient::QueryStat(int sockFd, CLIMessageBuffer &response)
     return 0;
 }
 
+int CLIClient::QueryIobuf(int sockFd, CLIMessageBuffer &response)
+{
+    CLIControlHeader header{};
+    header.cmd_id = CLICommand::IOBUF;
+    if (SocketConnHelper::SendSocketData(sockFd, &header, sizeof(header), CLI_CLIENT_IO_TIMEOUT_MS) != sizeof(header)) {
+        CLI_LOG("Failed to send iobuf request for pid %u: %s\n", target_pid_, Func::Error2Str(errno));
+        return -1;
+    }
+    if (SocketConnHelper::RecvSocketData(sockFd, &header, sizeof(header), CLI_CLIENT_IO_TIMEOUT_MS) != sizeof(header)) {
+        CLI_LOG("Failed to receive iobuf response for pid %u. Check that the target supports iobuf.\n", target_pid_);
+        return -1;
+    }
+    const uint32_t size = header.data_size;
+    if (header.cmd_id != CLICommand::IOBUF || size == 0 || size > MAX_RESPONSE_SIZE) {
+        CLI_LOG("Invalid iobuf response header for pid %u.\n", target_pid_);
+        return -1;
+    }
+    if (!response.AllocateIfNeed(size) ||
+        SocketConnHelper::RecvSocketData(sockFd, response.Data(), size, CLI_CLIENT_IO_TIMEOUT_MS) != size) {
+        CLI_LOG("Could not read a complete iobuf response for pid %u.\n", target_pid_);
+        return -1;
+    }
+    if (header.error_code != CLIErrorCode::OK) {
+        CLI_LOG("iobuf query failed for pid %u: %.*s\n", target_pid_, static_cast<int>(size),
+                static_cast<const char *>(response.Data()));
+        return -1;
+    }
+    response.SetDataLen(size);
+    return 0;
+}
+
 static std::unordered_map<std::string, CLITypeParam> delayTypeNameToType = {
     {"query", CLITypeParam::TRACE_OP_QUERY},
     {"enable", CLITypeParam::TRACE_OP_ENABLE_TRACE},
@@ -173,7 +204,7 @@ int CLIClient::Query(CLIArgsParser::ParsedArgs &args, CLIMessageBuffer &response
 {
     int sockFd = socket(AF_UNIX, SOCK_STREAM, 0);
     if (sockFd < 0) {
-        CLI_LOG("failed to create socket\n");
+        CLI_LOG("Failed to create CLI socket: %s\n", Func::Error2Str(errno));
         return -1;
     }
 
@@ -186,12 +217,11 @@ int CLIClient::Query(CLIArgsParser::ParsedArgs &args, CLIMessageBuffer &response
 
     addr.sun_path[sizeof(addr.sun_path) - 1] = '\0';
     if (connect(sockFd, static_cast<const sockaddr *>(static_cast<const void *>(&addr)), sizeof(addr)) < 0) {
-        CLI_LOG("Failed to connect server errno=%d, error=%s\n", errno, ock::ubs::Func::Error2Str(errno));
+        CLI_LOG("Failed to connect to CLI server for pid %u: %s\n", target_pid_, Func::Error2Str(errno));
         return -1;
     }
 
     if (SetSocketTimeout(sockFd) != 0) {
-        CLI_LOG("SetSocketTimeout failed\n");
         return -1;
     }
 
@@ -199,6 +229,10 @@ int CLIClient::Query(CLIArgsParser::ParsedArgs &args, CLIMessageBuffer &response
     if (args.command == CLICommand::STAT) {
         ret = QueryStat(sockFd, response);
         return ret;
+    }
+
+    if (args.command == CLICommand::IOBUF) {
+        return QueryIobuf(sockFd, response);
     }
 
     if (args.command == CLICommand::DELAY) {
@@ -215,12 +249,12 @@ int CLIClient::SetSocketTimeout(int sockFd) const
     tv.tv_usec = 0;
 
     if (LibcApi::setsockopt(sockFd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv)) < 0) {
-        CLI_LOG("set SO_RCVTIMEO fail\n");
+        CLI_LOG("Failed to set SO_RCVTIMEO: %s\n", Func::Error2Str(errno));
         return -1;
     }
 
     if (LibcApi::setsockopt(sockFd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv)) < 0) {
-        CLI_LOG("set SO_SNDTIMEO fail\n");
+        CLI_LOG("Failed to set SO_SNDTIMEO: %s\n", Func::Error2Str(errno));
         return -1;
     }
 

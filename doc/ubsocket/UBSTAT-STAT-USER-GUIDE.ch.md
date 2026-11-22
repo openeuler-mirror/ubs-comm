@@ -1,4 +1,4 @@
-# stat 命令行使用指导
+# stat 与 iobuf 命令行使用指导
 
 ## 1. statistics 功能
 
@@ -11,7 +11,7 @@ statistics 提供 UBSocket 连接状态、累计收发数据和缓冲资源的�
 
 ### 1.2 开关控制
 
-使用 URMA 后端时，UBSocket 初始化会启动 CLI 服务，`ubstat stat` 可直接查询。后台周期采集和落盘默认关闭，在启动业务进程前设置 `UBS_STAT_EXPORT_ENABLE=true` 即可开启。
+使用 URMA 后端时，UBSocket 初始化会启动 CLI 服务，`ubstat stat` 和 `ubstat iobuf` 可直接查询。后台周期采集和落盘默认关闭，在启动业务进程前设置 `UBS_STAT_EXPORT_ENABLE=true` 即可开启。
 后台线程启动后立即尝试采集并落盘，此后按配置等待并重复采集。CLI 查询和后台落盘都独立于 `UBS_PROF_ENABLE`。
 
 #### 1.2.1 环境变量
@@ -35,6 +35,15 @@ ubstat stat --pid <pid> -w  # 持续刷新
 UBSocket v2 的 stat IPC 要求客户端和服务端使用相同的消息格式。部署时请配套更新 `ubstat` 和目标进程加载的 UBSocket 库。
 
 单次 stat 查询、协议校验或终端输出失败时，命令返回非零退出码；watch 模式遇到查询失败会继续按周期重试。
+
+使用 `ubstat iobuf` 查看缩容内存池的 DFX 快照，输出采用 DFX 原有文本格式。
+
+```bash
+ubstat iobuf -p <pid>       # Query once
+ubstat iobuf --pid <pid> -w # Refresh once per second
+```
+
+缩容内存池关闭或 DFX 采集失败时，单次查询会向 stderr 输出原因并返回非零。watch 模式每秒重试。
 
 ### 1.3 输出信息
 
@@ -109,7 +118,7 @@ KPI JSON 的文件格式、字段名、字段顺序、JSON 结构以及默认导
 
 ##### 1.3.2.2 统计快照文件
 
-- **活动文件**：`<dump_dir>/ubsocket_stats.txt`，同目录的业务进程共用，每轮追加一个完整快照，通过块内的 `PID` 区分来源。
+- **活动文件**：`<dump_dir>/ubsocket_stats.txt`，同目录的业务进程共用。后台线程每轮将 `stat` 和紧随其后的 `iobuf` 原文作为一组追加，用 `stat` 部分的 `PID` 区分来源。DFX 不可用时，同组写入 `iobuf: N/A`。
 - **归档文件**：`<dump_dir>/ubsocket_stats.txt.<YYYYMMDD-HHMMSS>.gz`。同一秒内重复归档时，在时间戳后加上 9 位补零序号（如 `.000000001`）。保留最新 3 份历史（含待压缩文件），活动文件另计，与 KPI JSON 分开计数。
 - **单文件阈值**：固定为 20 MiB（20971520 字节），完整写入一个快照后，活动文件严格超过阈值才归档。
 

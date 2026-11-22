@@ -135,13 +135,18 @@ void StatExportWorker::ExportStatFiles()
         return;
     }
     const auto &header = *static_cast<const StatDataHeader *>(message.Data());
+    std::string iobuf;
+    if (CollectIobuf(iobuf) != 0) {
+        iobuf = "iobuf: N/A\n";
+    }
+
     std::ostringstream json;
     json.imbue(std::locale::classic());
     OutputKpiJson(json, header);
     OutputStat("ubsocket_kpi", ".json", json.str() + '\n');
     OutputStat("ubsocket_stats", ".txt",
                "==================== " + StatTime(header.sample_time) + " ====================\n" +
-                   FormatStat(message, false) + '\n');
+                   FormatStat(message, false) + '\n' + iobuf + '\n');
 }
 
 void StatExportWorker::CreateDirectory(const std::string &path)

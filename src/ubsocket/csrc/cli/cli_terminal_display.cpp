@@ -9,6 +9,7 @@
 #include "cli_terminal_display.h"
 
 #include <unistd.h>
+#include <cstdio>
 #include <cstring>
 #include <ctime>
 #include <iomanip>
@@ -45,10 +46,7 @@ bool TerminalDisplay::DisplayStat(const CLIMessageBuffer &message, bool watch)
     try {
         const bool interactive = isatty(STDOUT_FILENO) == 1;
         const auto text = FormatStat(message, interactive);
-        if (watch && interactive && printf("%s%s", CLEAR_SCREEN, CURSOR_HOME) < 0) {
-            return false;
-        }
-        return fwrite(text.data(), 1, text.size(), stdout) == text.size() && fflush(stdout) == 0;
+        return WriteSnapshot(text.data(), text.size(), watch && interactive);
     } catch (...) {
         CLI_LOG("Failed to format stat snapshot. State: response size=%u bytes. "
                 "Impact: the snapshot was not displayed. Action: retry stat and check available memory if it recurs.\n",
@@ -57,37 +55,52 @@ bool TerminalDisplay::DisplayStat(const CLIMessageBuffer &message, bool watch)
     }
 }
 
-void TerminalDisplay::DisplayDelayTraceInfo(uint8_t *data, uint32_t dataLen)
+bool TerminalDisplay::DisplayIobuf(const CLIMessageBuffer &message, bool watch)
 {
+    return WriteSnapshot(message.Data(), message.DataLen(), watch && isatty(STDOUT_FILENO) == 1);
+}
+
+bool TerminalDisplay::WriteSnapshot(const void *data, size_t size, bool clear)
+{
+    if ((clear && std::printf("%s%s", CLEAR_SCREEN, CURSOR_HOME) < 0) || std::fwrite(data, 1, size, stdout) != size ||
+        std::fflush(stdout) != 0) {
+        CLI_LOG("Failed to write the response to stdout.\n");
+        return false;
+    }
+    return true;
+}
+
+bool TerminalDisplay::DisplayDelayTraceInfo(const CLIMessageBuffer &message)
+{
+    const auto *data = static_cast<const char *>(message.Data());
+    const auto dataLen = message.DataLen();
     if (data == nullptr) {
         CLI_LOG("Invalid data, data is null\n");
-        return;
+        return false;
     }
     uint32_t headerSize = sizeof(CLIDelayHeader);
     if (dataLen < headerSize) {
         CLI_LOG("Invalid data size\n");
-        return;
+        return false;
     }
     CLIDelayHeader header{};
     memcpy(&header, data, headerSize);
 
     if (header.retCode != 0) {
-        printf("Error occur while deal delay operation\n");
-        return;
+        CLI_LOG("Delay operation failed. Response code: %d\n", header.retCode);
+        return false;
     }
     if (header.tracePointDataSize != dataLen - headerSize) {
         CLI_LOG("Invalid data size\n");
-        return;
+        return false;
     }
 
     if (dataLen == headerSize) {
-        PrintProfValue();
-        return;
+        constexpr char success[] = "Success to deal delay operation. \n";
+        return WriteSnapshot(success, sizeof(success) - 1, false);
     }
 
-    std::string recvDataStr(static_cast<const char *>(static_cast<const void *>(data + headerSize)),
-                            header.tracePointDataSize);
-    PrintProfData(recvDataStr);
+    return PrintProfData(std::string(data + headerSize, header.tracePointDataSize));
 }
 
 void TerminalDisplay::PrintProfTitle(std::ostringstream &oss)
@@ -108,7 +121,7 @@ void TerminalDisplay::PrintProfTitle(std::ostringstream &oss)
         << "AVG(ns)" << std::setw(COL_WIDTH_MIN) << "MAX(ns)" << std::setw(COL_WIDTH_MIN) << "MIN(ns)" << "\n";
 }
 
-void TerminalDisplay::PrintProfData(std::string &outputData)
+bool TerminalDisplay::PrintProfData(const std::string &outputData)
 {
     std::ostringstream oss;
     PrintProfTitle(oss);
@@ -134,14 +147,8 @@ void TerminalDisplay::PrintProfData(std::string &outputData)
         oss << "\n";
     }
     oss << "Success to deal delay operation. \n";
-    printf("%s", oss.str().c_str());
-}
-
-void TerminalDisplay::PrintProfValue()
-{
-    std::ostringstream oss;
-    oss << "Success to deal delay operation. \n";
-    printf("%s", oss.str().c_str());
+    const auto text = oss.str();
+    return WriteSnapshot(text.data(), text.size(), false);
 }
 } // namespace ubs
 } // namespace ock

@@ -23,7 +23,7 @@ class CLIMessageBuffer;
 
 class CLIClient {
 public:
-    static constexpr size_t MAX_RESPONSE_SIZE = 32 * 1024 * 1024; // 32M
+    static constexpr size_t MAX_RESPONSE_SIZE = CLI_MAX_RESPONSE_SIZE;
     static constexpr uint32_t CLI_CLIENT_IO_TIMEOUT_MS = 200;
 
     explicit CLIClient(std::string serverPath, int pid);
@@ -36,6 +36,7 @@ private:
     int SetSocketTimeout(int sockFd) const;
 
     int QueryStat(int sockFd, CLIMessageBuffer &response);
+    int QueryIobuf(int sockFd, CLIMessageBuffer &response);
 
     int ProcessDelayQuery(int sockFd, CLIMessageBuffer &response, CLIArgsParser::ParsedArgs &args);
 

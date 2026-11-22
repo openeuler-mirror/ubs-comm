@@ -12,6 +12,8 @@
 
 #include "stat_collector.h"
 
+#include <cerrno>
+
 #ifdef URMA_DLOPEN_BACKEND_ENABLED
 #include <unistd.h>
 #include <cstring>
@@ -22,6 +24,7 @@
 
 #include "core/urma/urma_backend.h"
 #include "core/urma/urma_socket.h"
+#include "iobuf/shrink_allocator/ubsocket_alloc_fixed_size_dfx.h"
 #include "stat_counters.h"
 #include "stat_data.h"
 #endif
@@ -116,6 +119,32 @@ bool CollectStat(CLIMessageBuffer &message)
         return message.SetDataLen(totalSize);
     } catch (...) {
         return false;
+    }
+#endif
+}
+
+int CollectIobuf(std::string &text)
+{
+#ifndef URMA_DLOPEN_BACKEND_ENABLED
+    (void)text;
+    return EOPNOTSUPP;
+#else
+    try {
+        shrink_allocator::FixedPoolDumpData dump;
+        const int error = urma::UrmaBackend::Instance().CollectIobufDump(dump);
+        if (error != 0) {
+            return error;
+        }
+
+        std::ostringstream output;
+        shrink_allocator::DfxFormatDumpData(dump, output);
+        if (!output) {
+            return EIO;
+        }
+        text = output.str();
+        return text.empty() ? EIO : 0;
+    } catch (...) {
+        return EIO;
     }
 #endif
 }

@@ -13,12 +13,15 @@
 #ifndef UBS_COMM_STAT_COLLECTOR_H
 #define UBS_COMM_STAT_COLLECTOR_H
 
+#include <string>
+
 #include "cli_message_buffer.h"
 
 namespace ock {
 namespace ubs {
 
 bool CollectStat(CLIMessageBuffer &message);
+int CollectIobuf(std::string &text);
 
 } // namespace ubs
 } // namespace ock

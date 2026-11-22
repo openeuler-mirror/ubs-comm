@@ -27,6 +27,34 @@ TEST(CLIArgsParserTest, Parse_ValidPid_ReturnsTrue)
     EXPECT_EQ(1234, args.pid);
 }
 
+TEST(CLIArgsParserTest, Parse_IobufWithPidAndWatch_ReturnsTrue)
+{
+    char prog[] = "ubstat";
+    char cmd[] = "iobuf";
+    char opt[] = "-p";
+    char val[] = "1234";
+    char watch[] = "--watch";
+    char *argv[] = {prog, cmd, opt, val, watch, nullptr};
+    CLIArgsParser::ParsedArgs args;
+    ASSERT_TRUE(CLIArgsParser::Parse(5, argv, args));
+    EXPECT_EQ(CLICommand::IOBUF, args.command);
+    EXPECT_EQ(1234, args.pid);
+    EXPECT_TRUE(args.watch);
+}
+
+TEST(CLIArgsParserTest, Parse_MissingPid_ReturnsFalseForAllCommands)
+{
+    char prog[] = "ubstat";
+    char stat[] = "stat";
+    char iobuf[] = "iobuf";
+    char delay[] = "delay";
+    for (auto *command : {stat, iobuf, delay}) {
+        char *argv[] = {prog, command, nullptr};
+        CLIArgsParser::ParsedArgs args;
+        EXPECT_FALSE(CLIArgsParser::Parse(2, argv, args)) << command;
+    }
+}
+
 TEST(CLIArgsParserTest, Parse_PidOutOfIntRange_ReturnsFalse)
 {
     char prog[] = "ubstat";

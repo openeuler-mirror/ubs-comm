@@ -18,10 +18,13 @@
 namespace ock {
 namespace ubs {
 
+constexpr uint32_t CLI_MAX_RESPONSE_SIZE = 32U * 1024 * 1024;
+
 enum class CLICommand : uint8_t {
     INVALID = 0,
     STAT = 2,
     DELAY = 3,
+    IOBUF = 4,
 };
 
 enum class CLITypeParam : uint8_t {

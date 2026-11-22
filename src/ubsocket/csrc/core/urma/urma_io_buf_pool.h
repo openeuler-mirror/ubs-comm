@@ -31,6 +31,7 @@ namespace ock {
 namespace ubs {
 namespace shrink_allocator {
 class FixedAllocator;
+struct FixedPoolDumpData;
 }
 namespace urma {
 
@@ -74,6 +75,7 @@ public:
     }
 
     UrmaPoolStats GetPoolStats() noexcept;
+    int CollectIobufDump(shrink_allocator::FixedPoolDumpData &dump) noexcept;
 
     Result init(const UrmaContextPoolPtr &ctx_pool) noexcept;
     Result init(const allocator::FixedAllocatorOptions &options, const UrmaContextPoolPtr &ctx_pool) noexcept;

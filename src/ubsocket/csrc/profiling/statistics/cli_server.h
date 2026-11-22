@@ -44,6 +44,7 @@ private:
     void ProcessEpollEvents(const epoll_event *events, int eventCount);
     void Process(uint32_t events);
     void ProcessStatRequest(int fd, CLIMessageBuffer &msg, CLIControlHeader &header);
+    void ProcessIobufRequest(int fd, CLIControlHeader header);
     void ProcessDelayRequest(int fd, CLIMessageBuffer &msg, CLIControlHeader header);
     void DealDelayOperation(CLIDelayHeader &delayHeader, std::string &trace, CLIControlHeader header);
     void WakeupEpoll();
