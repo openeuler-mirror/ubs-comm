@@ -92,6 +92,7 @@ public:
      * 以上方法与同步路径的阻塞流程互不共享，仅在本 socket 对象上做等价的状态推进。
      */
     Result BuildLocalSegExInfo(UrmaSockSegExInfo &local) noexcept;
+    void BindPeerInfo(const UrmaSockExInfo &ex) noexcept;
     Result ImportPeerSegments(const UrmaSockSegExInfo &peer) noexcept;
     void CommitRemotePeer(const UrmaSockSegExInfo &peer) noexcept;
 

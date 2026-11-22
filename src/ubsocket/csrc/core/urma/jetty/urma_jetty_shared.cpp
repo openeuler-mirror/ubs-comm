@@ -18,7 +18,12 @@
 namespace ock {
 namespace ubs {
 namespace urma {
-UrmaSharedJetty::UrmaSharedJetty(const UrmaSharedJettyPoolPtr &pool) noexcept : pool_(pool)
+UrmaSharedJetty::UrmaSharedJetty(const UrmaSharedJettyPoolPtr &pool, uint32_t local_fd, UrmaSendJettySlots slots,
+                                 uint32_t complete_period) noexcept
+    : pool_(pool),
+      local_fd_(local_fd),
+      slots_(slots),
+      complete_period_(complete_period)
 {
     // To avoid circular dependencies, the constructor implementation is not inlined.
     UBS_ASSERT(pool_ != nullptr);
@@ -61,9 +66,26 @@ Result UrmaSharedJetty::ImportRemoteJetty(const UrmaContextPtr &ctx, const urma_
 
 urma_status_t UrmaSharedJetty::PostSendWr(urma_jfs_wr_t *wr, urma_jfs_wr_t **badWr) noexcept
 {
-    UrmaSendJettyPick main_pick{};
-    UrmaSendJettyPick candidate_pick{};
-    if (UNLIKELY(pool_->PickSendJetty(Context(), false, main_pick, candidate_pick) != UBS_OK)) {
+    auto *tjetty = target_jetty_.jetty;
+    if (UNLIKELY(tjetty == nullptr)) {
+        UBS_VLOG_ERR("Failed to post tx caused by target jetty is null");
+        return URMA_FAIL;
+    }
+    /* the pick was resolved at acquire time: every post of this connection lands on the same
+     * pinned data slot, read through the slot so the per-jetty cadence counter is bumped */
+    wr->flag.bs.complete_enable |= slots_.data->OnPost(complete_period_);
+    return slots_.data->jetty->PostSendWr(wr, badWr, tjetty);
+}
+
+urma_status_t UrmaSharedJetty::PostWriteImm(const urma_rw_wr_t &rw, uint64_t userCtx, uint32_t completeEnable) noexcept
+{
+    urma_rw_wr_t stamped = rw;
+    /* the pick was resolved at acquire time: ctrl posts take the ctrl slot, data posts the
+     * pinned data slot — no pool interaction on the post path */
+    const bool is_ctrl = IsCtrlOpcode(WriteImmData(stamped.notify_data).ubsocket.opcode);
+    StampImmData(stamped.notify_data);
+    auto *slot = is_ctrl ? slots_.ctrl : slots_.data;
+    if (UNLIKELY(slot == nullptr || slot->jetty == nullptr)) {
         return URMA_EAGAIN;
     }
     auto *tjetty = target_jetty_.jetty;
@@ -71,80 +93,42 @@ urma_status_t UrmaSharedJetty::PostSendWr(urma_jfs_wr_t *wr, urma_jfs_wr_t **bad
         UBS_VLOG_ERR("Failed to post tx caused by target jetty is null");
         return URMA_FAIL;
     }
-    /* per-jetty post cadence forces a local CQE so the shared jfs drains */
-    wr->flag.bs.complete_enable |= main_pick.complete_enable;
-    urma_status_t ret = main_pick.jetty->PostSendWr(wr, badWr, tjetty);
-    if (UNLIKELY(ret != URMA_SUCCESS) && candidate_pick.jetty != nullptr) {
-        /* the main jetty rejected the post (e.g. its jfs is full): retry once on the candidate */
-        wr->flag.bs.complete_enable |= candidate_pick.complete_enable;
-        ret = candidate_pick.jetty->PostSendWr(wr, badWr, tjetty);
-    }
-    return ret;
-}
-
-urma_status_t UrmaSharedJetty::PostWriteImm(const urma_rw_wr_t &rw, uint64_t userCtx, uint32_t completeEnable) noexcept
-{
-    urma_rw_wr_t stamped = rw;
-    UrmaSendJettyPick main_pick{};
-    UrmaSendJettyPick candidate_pick{};
-    const urma_status_t ret = PrepareImmSend(stamped.notify_data, completeEnable, main_pick, candidate_pick);
-    if (UNLIKELY(ret != URMA_SUCCESS)) {
-        return ret;
-    }
-    auto *tjetty = target_jetty_.jetty;
-    if (UNLIKELY(tjetty == nullptr)) {
-        UBS_VLOG_ERR("Failed to post tx caused by target jetty is null");
-        return URMA_FAIL;
-    }
-    urma_status_t post_ret = main_pick.jetty->PostWriteImm(stamped, userCtx, tjetty, completeEnable);
-    if (UNLIKELY(post_ret != URMA_SUCCESS) && candidate_pick.jetty != nullptr) {
-        /* the main jetty rejected the post (e.g. its jfs is full): retry once on the candidate */
-        completeEnable |= candidate_pick.complete_enable;
-        post_ret = candidate_pick.jetty->PostWriteImm(stamped, userCtx, tjetty, completeEnable);
-    }
-    return post_ret;
+    /* per-jetty post cadence forces a local CQE so the shared jfs drains; OR keeps any
+     * completion the caller explicitly asked for */
+    completeEnable |= slot->OnPost(complete_period_);
+    return slot->jetty->PostWriteImm(stamped, userCtx, tjetty, completeEnable);
 }
 
 urma_status_t UrmaSharedJetty::PostSendImm(const urma_send_wr_t &sendWr, uint64_t userCtx,
                                            uint32_t completeEnable) noexcept
 {
     urma_send_wr_t stamped = sendWr;
-    UrmaSendJettyPick main_pick{};
-    UrmaSendJettyPick candidate_pick{};
-    const urma_status_t ret = PrepareImmSend(stamped.imm_data, completeEnable, main_pick, candidate_pick);
-    if (UNLIKELY(ret != URMA_SUCCESS)) {
-        return ret;
+    /* the pick was resolved at acquire time: ctrl posts take the ctrl slot, data posts the
+     * pinned data slot — no pool interaction on the post path */
+    const bool is_ctrl = IsCtrlOpcode(WriteImmData(stamped.imm_data).ubsocket.opcode);
+    StampImmData(stamped.imm_data);
+    auto *slot = is_ctrl ? slots_.ctrl : slots_.data;
+    if (UNLIKELY(slot == nullptr || slot->jetty == nullptr)) {
+        return URMA_EAGAIN;
     }
     auto *tjetty = target_jetty_.jetty;
     if (UNLIKELY(tjetty == nullptr)) {
         UBS_VLOG_ERR("Failed to post tx caused by target jetty is null");
         return URMA_FAIL;
     }
-    urma_status_t post_ret = main_pick.jetty->PostSendImm(stamped, userCtx, tjetty, completeEnable);
-    if (UNLIKELY(post_ret != URMA_SUCCESS) && candidate_pick.jetty != nullptr) {
-        /* the main jetty rejected the post (e.g. its jfs is full): retry once on the candidate */
-        completeEnable |= candidate_pick.complete_enable;
-        post_ret = candidate_pick.jetty->PostSendImm(stamped, userCtx, tjetty, completeEnable);
-    }
-    return post_ret;
+    /* per-jetty post cadence forces a local CQE so the shared jfs drains; OR keeps any
+     * completion the caller explicitly asked for */
+    completeEnable |= slot->OnPost(complete_period_);
+    return slot->jetty->PostSendImm(stamped, userCtx, tjetty, completeEnable);
 }
 
-urma_status_t UrmaSharedJetty::PrepareImmSend(uint64_t &imm_data, uint32_t &complete_enable,
-                                              UrmaSendJettyPick &main_pick, UrmaSendJettyPick &candidate_pick) noexcept
+void UrmaSharedJetty::StampImmData(uint64_t &imm_data) noexcept
 {
-    // stamp dst_fd/gen = peer-advertised fd & fd-generation snapshot
+    // dst fd/gen = peer-advertised local fd/generation, used by the receiver to route the imm CQE
     WriteImmData imm{imm_data};
-    const bool is_ctrl = IsCtrlOpcode(imm.ubsocket.opcode);
     imm.ubsocket.fd = static_cast<uint64_t>(peer_fd_.load(std::memory_order_relaxed));
     imm.ubsocket.gen = peer_gen_.load(std::memory_order_relaxed);
     imm_data = imm.data;
-    if (UNLIKELY(pool_->PickSendJetty(Context(), is_ctrl, main_pick, candidate_pick) != UBS_OK)) {
-        return URMA_EAGAIN;
-    }
-    /* per-jetty post cadence forces a local CQE so the shared jfs drains; OR keeps any
-     * completion the caller explicitly asked for */
-    complete_enable |= main_pick.complete_enable;
-    return URMA_SUCCESS;
 }
 
 } // namespace urma

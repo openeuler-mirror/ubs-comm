@@ -475,7 +475,7 @@ Result UrmaSocket::CreateUrmaResources()
     jetty_options.link_priority = (UrmaSetting::UBS_LINK_PRIORITY == UBSOCKET_LINK_PRIORITY_NOT_SET) ?
                                       UINT8_MAX :
                                       static_cast<uint8_t>(UrmaSetting::UBS_LINK_PRIORITY);
-
+    jetty_options.local_fd = static_cast<uint32_t>(raw_socket_);
     ret = jetty_pool->AcquireJetty(jfc, jetty_options, jetty_);
     if (ret != UBS_OK) {
         UBS_SLOG_ERR("UrmaSocket: create jetty from pool failed, fd=" << raw_socket_);
@@ -902,6 +902,7 @@ Result UrmaSocket::DoExchangeSocketResources(bool send_first)
         ack_ret = UBS_TCP_EXCHANGE;
         goto CLEAN_URMA_RESOURCE;
     }
+    BindPeerInfo(peer.ex);
 
     local_ctrl_target_seg_ = local_seg;
 
@@ -927,18 +928,7 @@ Result UrmaSocket::DoExchangeSocketResources(bool send_first)
         goto CLEAN_URMA_RESOURCE;
     }
 
-    {
-        std::lock_guard<std::mutex> guard(ctrl_mutex_);
-        rmt_recv_buf_addr_ = peer.ex.my_recv_buf.buf;
-        remote_user_tseg.token_id = peer.ex.seg_token;
-        remote_user_tseg.token_value.token = peer.ex.seg_token;
-        auto shared = SharedJetty();
-        if (shared != nullptr) {
-            shared->SetPeerFd(peer.ex.local_fd);
-            shared->SetPeerGen(peer.ex.local_gen);
-        }
-        SetSocketFlags(URMA_SOCKET_MASK_BIND_REMOTE);
-    }
+    SetSocketFlags(URMA_SOCKET_MASK_BIND_REMOTE);
     UBS_VLOG_TRACE("urma socket exchange socket result success, peer buf=(0x%lx:0x%lx), local buf=(0x%lx:0x%lx)",
                    peer.ex.my_send_buf.buf, peer.ex.my_recv_buf.buf, local.ex.my_send_buf.buf,
                    local.ex.my_recv_buf.buf);
@@ -1028,11 +1018,6 @@ Result UrmaSocket::ImportPeerSegments(const UrmaSockSegExInfo &peer) noexcept
     local_ctrl_target_seg_ = (local_ctrl_target_seg_ != nullptr) ?
                                  local_ctrl_target_seg_ :
                                  allocator->get_local_target_seg(context_, recv_buf_addr_);
-    auto shared = SharedJetty();
-    if (shared != nullptr) {
-        shared->SetPeerFd(peer.ex.local_fd);
-        shared->SetPeerGen(peer.ex.local_gen);
-    }
     if (jetty_->IsDedicated() && local_ctrl_target_seg_ != nullptr) {
         /* 异步路径: 预投深度见 DoExchangeSocketResources 处注释 */
         PostEmptyRecvWorkerRecords(local_ctrl_target_seg_, CalcJfrDepth());
@@ -1040,19 +1025,23 @@ Result UrmaSocket::ImportPeerSegments(const UrmaSockSegExInfo &peer) noexcept
     return UBS_OK;
 }
 
-void UrmaSocket::CommitRemotePeer(const UrmaSockSegExInfo &peer) noexcept
+void UrmaSocket::BindPeerInfo(const UrmaSockExInfo &ex) noexcept
 {
     std::lock_guard<std::mutex> guard(ctrl_mutex_);
-    rmt_recv_buf_addr_ = peer.ex.my_recv_buf.buf;
-    remote_user_tseg.token_id = peer.ex.seg_token;
-    remote_user_tseg.token_value.token = peer.ex.seg_token;
+    rmt_recv_buf_addr_ = ex.my_recv_buf.buf;
+    remote_user_tseg.token_id = ex.seg_token;
+    remote_user_tseg.token_value.token = ex.seg_token;
     if (jetty_ != nullptr) {
         auto shared = SharedJetty();
         if (shared != nullptr) {
-            shared->SetPeerFd(peer.ex.local_fd);
-            shared->SetPeerGen(peer.ex.local_gen);
+            shared->SetPeerFd(ex.local_fd);
+            shared->SetPeerGen(ex.local_gen);
         }
     }
+}
+
+void UrmaSocket::CommitRemotePeer(const UrmaSockSegExInfo &peer) noexcept
+{
     SetSocketFlags(URMA_SOCKET_MASK_BIND_REMOTE);
 }
 

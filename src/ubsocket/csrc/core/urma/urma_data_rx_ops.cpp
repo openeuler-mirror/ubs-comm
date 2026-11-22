@@ -616,7 +616,7 @@ Result UrmaRxOps::ProcessDataReached(const SocketPtr &sock, uint64_t seq_no, uin
         if (UNLIKELY(res == UBS_ERROR)) {
             RemoveSlot(slot);
         }
-        return res;
+        return res == UBS_OK ? UBS_DEFERRED : res;
     }
 
     {

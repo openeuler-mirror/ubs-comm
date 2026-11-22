@@ -496,6 +496,8 @@ Result UrmaConnOps::ImportPeerAndStageAck()
         UBS_VLOG_ERR("UrmaConnOps ImportPeerSegments failed, fd: %d, ret: %d\n", fd_, ret);
         return ret;
     }
+    /* Bind peer seg info should execute before ack ret */
+    urma_sock_->BindPeerInfo(peer_seg_ex_.ex);
     peer_imported_.store(true, std::memory_order_release);
 
     /* 不在重活内发送：暂存 ack，交由后续 Execute 非阻塞续发；置 wants_writable_ 让 reactor 追加 POLLOUT */

@@ -818,9 +818,12 @@ TEST_F(UrmaConnOpsTest, ClientDoWaitPeerAck_Happy_CommitsAndReturnsDone)
     UrmaBackend::Instance().dev_null_fd_ = 5;
     LibcApi::dup3_ptr = MockDup3Success;
 
+    /* 本用例跳过了阶段 C（kWaitPeerRes），手动模拟其中的 BindPeerInfo 生效 */
+    UrmaSocket *urma_sock = RefStaticCastToRaw<UrmaSocket>(sock_ptr);
+    urma_sock->BindPeerInfo(ops->peer_seg_ex_.ex);
+
     EXPECT_EQ(ConnStageResult::kDone, ops->Execute(1000));
     EXPECT_EQ(ConnState::kConnEstablished, ops->State());
-    UrmaSocket *urma_sock = RefStaticCastToRaw<UrmaSocket>(sock_ptr);
     EXPECT_TRUE(urma_sock->IsBindRemote()); /* CommitRemotePeer 内 SetBindRemote(true) */
     EXPECT_EQ(42u, urma_sock->rmt_recv_buf_addr_);
     EXPECT_TRUE(urma_sock->FdDuplicated()) << "async connect success must drop the retain TCP fd";
