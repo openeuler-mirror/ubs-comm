@@ -430,6 +430,11 @@ void UrmaFcRxCreditLimiter::UnparkSocket(int fd, uint64_t sockGeneration) noexce
 
 void UrmaFcRxCreditLimiter::ClearWakePending(int fd, uint64_t sockGeneration) noexcept
 {
+    /* Hot path: the wait table is empty (waiting_ mirrors waiters_.size() under mutex_), so
+     * there is no mark to clear and the process-level mutex is not worth taking. */
+    if (waiting_.load(std::memory_order_acquire) == 0) {
+        return;
+    }
     std::lock_guard<std::mutex> lock(mutex_);
     auto it = waiters_.find(fd);
     if (it != waiters_.end() && it->second.sockGeneration == sockGeneration) {

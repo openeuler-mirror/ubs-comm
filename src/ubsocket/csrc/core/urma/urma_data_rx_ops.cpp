@@ -496,9 +496,10 @@ Result UrmaRxOps::FcTryPostReadChain(const SocketPtr &sock, DataSlot &slot, uint
 
 void UrmaRxOps::FcDrainParkedReads(const SocketPtr &sock) noexcept
 {
-    /* Return immediately when disabled: there can be no PARKED slot and no wait mark to clear,
-     * avoiding a lock on every readv. */
-    if (!UrmaFcRxCreditLimiter::Instance().Enabled()) {
+    /* Return immediately when disabled or nobody waits process-wide: there can be no PARKED
+     * slot on this connection to resume and no wait mark to clear (the unregister and the
+     * ClearWakePending below are both no-ops), so skip the lock and the slot scan entirely. */
+    if (!UrmaFcRxCreditLimiter::Instance().Enabled() || !UrmaFcRxCreditLimiter::Instance().HasWaiters()) {
         return;
     }
     UrmaFcRxCreditLimiter::Instance().ClearWakePending(fd_, sockGeneration_);
@@ -536,7 +537,7 @@ void UrmaRxOps::FcDrainParkedReads(const SocketPtr &sock) noexcept
 
 void UrmaRxOps::FcUnparkIfNoParked() noexcept
 {
-    if (!UrmaFcRxCreditLimiter::Instance().Enabled()) {
+    if (!UrmaFcRxCreditLimiter::Instance().Enabled() || !UrmaFcRxCreditLimiter::Instance().HasWaiters()) {
         return;
     }
     {
