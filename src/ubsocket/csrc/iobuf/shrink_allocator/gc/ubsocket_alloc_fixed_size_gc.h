@@ -26,16 +26,20 @@
 #include "iobuf/shrink_allocator/pool/ubsocket_alloc_fixed_size_mini_pool.h"
 #include "iobuf/shrink_allocator/pool/ubsocket_alloc_fixed_size_pool_space.h"
 #include "iobuf/shrink_allocator/ubsocket_alloc_fixed_size_config.h"
+#include "iobuf/shrink_allocator/ubsocket_alloc_fixed_size_dfx.h"
 #include "iobuf/shrink_allocator/ubsocket_alloc_fixed_size_types.h"
 
 namespace ock {
 namespace ubs {
 namespace shrink_allocator {
 
+struct DfxDumper;
+
 /* GC owns shared pool state. Lock order: unaligned -> aligned.
  * Heap allocations and the direct/init state are cache-line aligned. */
 class alignas(CACHE_LINE_ALIGNMENT) FixedGlobalCache : public Referable {
     friend class Maintainer;
+    friend struct DfxDumper;
 
 public:
     FixedGlobalCache() noexcept
@@ -87,6 +91,14 @@ public:
 
     void DirectFree(uintptr_t address) noexcept;
 
+    void DfxDumpToLog() noexcept;
+
+    /* DFX: 每发生一次 TC 绑定(含换绑到本池)计数加一, 用于 total_tc 历史累计。 */
+    void DfxNoteTcBind() noexcept
+    {
+        dfx_.tcBindTotal.fetch_add(1, std::memory_order_relaxed);
+    }
+
 private:
     void UnInitInner() noexcept;
     Result ReserveSpace() noexcept;
@@ -130,6 +142,8 @@ private:
     FixedAllocatorOptions options_;
 
     Maintainer maintainer_;
+
+    alignas(CACHE_LINE_ALIGNMENT) FixedDfxCounters dfx_;
 };
 
 } // namespace shrink_allocator

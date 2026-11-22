@@ -11,6 +11,7 @@
 #include "iobuf/shrink_allocator/ubsocket_alloc_fixed_size.h"
 #include "iobuf/shrink_allocator/gc/ubsocket_alloc_fixed_size_gc.h"
 #include "iobuf/shrink_allocator/tc/ubsocket_alloc_fixed_size_tc.h"
+#include "iobuf/shrink_allocator/ubsocket_alloc_fixed_size_dfx.h"
 
 #include <sstream>
 
@@ -59,6 +60,7 @@ void FixedAllocator::UnInit() noexcept
         return;
     }
 
+    gc_->DfxDumpToLog();
     UnInitInner();
     UBS_VLOG_INFO("[IOBUF_POOL] iobuf pool uninitialized");
 }
@@ -229,6 +231,28 @@ uint32_t FixedAllocator::AlignUp4K(uint32_t size) noexcept
 uintptr_t FixedAllocator::MiniBlockHead(uintptr_t address) const noexcept
 {
     return address & mini_block_head_mask_;
+}
+
+bool FixedAllocator::DfxCollectDumpData(FixedPoolDumpData &out) noexcept
+{
+    if (UNLIKELY(gc_ == nullptr)) {
+        return false;
+    }
+    return shrink_allocator::DfxCollectDumpData(*gc_.Get(), out);
+}
+
+void FixedAllocator::DfxFormatDumpData(const FixedPoolDumpData &data, std::ostream &os) noexcept
+{
+    shrink_allocator::DfxFormatDumpData(data, os);
+}
+
+void FixedAllocator::DfxDumpToLog() noexcept
+{
+    if (UNLIKELY(gc_ == nullptr)) {
+        UBS_VLOG_INFO("[IOBUF_POOL] [dfx dump] pool not initialized");
+        return;
+    }
+    gc_->DfxDumpToLog();
 }
 
 } // namespace shrink_allocator

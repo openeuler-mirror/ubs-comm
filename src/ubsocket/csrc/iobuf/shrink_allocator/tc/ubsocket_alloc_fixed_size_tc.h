@@ -15,6 +15,7 @@
 #include <cstdint>
 
 #include "iobuf/shrink_allocator/gc/ubsocket_alloc_fixed_size_gc.h"
+#include "iobuf/shrink_allocator/ubsocket_alloc_fixed_size_dfx.h"
 #include "iobuf/shrink_allocator/ubsocket_alloc_fixed_size_types.h"
 
 namespace ock {
@@ -27,6 +28,10 @@ public:
     explicit FixedThreadCache2(FixedGlobalCache *pool = nullptr) noexcept : gc_(pool)
     {
         UpdateBatchSize();
+        if (pool != nullptr) {
+            GetDfxTcRegistry().DfxBind(this);
+            pool->DfxNoteTcBind();
+        }
     }
 
     ~FixedThreadCache2()
@@ -48,6 +53,15 @@ public:
     bool BatchAllocate(uint16_t batchSize, FixedMiniBlock *&block) noexcept;
 
     void UnInit() noexcept;
+
+    void DfxFillSnapshot(uint32_t &unaligned, uint32_t &alignedMinis, int64_t &borrowed,
+                         FixedGlobalCache *&owner) const noexcept
+    {
+        owner = gc_.Get();
+        unaligned = unaligned_free_count_;
+        alignedMinis = n_m_aligned_free_count_;
+        borrowed = dfx_borrowed_;
+    }
 
 private:
     void UpdateBatchSize() noexcept;
@@ -74,7 +88,7 @@ private:
     FixedMiniBlock *n_m_aligned_head_ = nullptr;       /* head of n*m aligned list */
     FixedMiniBlock *n_m_aligned_tail_ = nullptr;       /* tail of n*m aligned list */
     Ref<FixedGlobalCache> gc_{nullptr};                /* point to global cache */
-    uint64_t reserved_ = 0;                            /* Pad the thread cache to a full cache line. */
+    int64_t dfx_borrowed_ = 0;                         /* signed net borrowed from GC at batch-transfer points */
 };
 
 ALWAYS_INLINE uint32_t FixedThreadCache2::AlignDown(uint32_t size) const noexcept
@@ -180,6 +194,7 @@ ALWAYS_INLINE void FixedThreadCache2::FreeToGC() noexcept
     n_m_aligned_free_count_ = n_m_aligned_free_count_ - batch_size_;
     n_m_aligned_tail_ = (n_m_aligned_free_count_ == 0) ? nullptr : n_m_aligned_tail_;
     group->next_n_m->next = nullptr;
+    dfx_borrowed_ -= batch_size_;
     gc_->BatchFree(group, batch_size_);
 }
 

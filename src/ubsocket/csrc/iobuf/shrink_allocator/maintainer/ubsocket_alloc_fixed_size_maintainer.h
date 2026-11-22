@@ -36,6 +36,10 @@ public:
     std::condition_variable cv;
     bool miniExpandPending = false;
     bool directExpandPending = false;
+    /* Log provenance only: set by the last request that raised the pending flag, read by the worker when
+     * printing. Concurrent requests collapse into one execution, so the tag reflects the last requester. */
+    std::atomic<bool> miniExpandBySync{false};
+    std::atomic<bool> directExpandBySync{false};
     Result lastMiniExpandResult = UBS_OK;
     Result lastDirectExpandResult = UBS_OK;
     uint64_t lastRetireMs = 0;
@@ -45,6 +49,8 @@ public:
         running.store(false, std::memory_order_relaxed);
         miniExpandPending = false;
         directExpandPending = false;
+        miniExpandBySync.store(false, std::memory_order_relaxed);
+        directExpandBySync.store(false, std::memory_order_relaxed);
         lastMiniExpandResult = UBS_OK;
         lastDirectExpandResult = UBS_OK;
         lastRetireMs = 0;

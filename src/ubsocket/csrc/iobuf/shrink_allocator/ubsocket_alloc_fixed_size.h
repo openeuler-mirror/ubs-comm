@@ -53,6 +53,14 @@ public:
 
     void DirectFree(uintptr_t address) noexcept;
 
+    /* DFX 三接口: 取快照结构 / 结构渲染为文本 / 快照+渲染+日志输出。
+     * UnInit 前会自动经 DfxDumpToLog 输出最终快照。 */
+    bool DfxCollectDumpData(FixedPoolDumpData &out) noexcept;
+
+    void DfxFormatDumpData(const FixedPoolDumpData &data, std::ostream &os) noexcept;
+
+    void DfxDumpToLog() noexcept;
+
 private:
     void UnInitInner() noexcept;
     FixedThreadCache2 &GetTC() noexcept;
