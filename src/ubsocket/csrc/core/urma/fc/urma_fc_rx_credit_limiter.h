@@ -151,6 +151,18 @@ public:
         return waiting_.load(std::memory_order_acquire) != 0;
     }
 
+    /* Thread-local credit cache: credits are charged exactly at the pool when borrowed, so
+     * pool.used == inflight + sum of shards always holds. POLLER-only, active only while
+     * nobody waits; every decline flushes the balance back (wedge-free by construction). */
+    /* Whole-chain admit from this thread's cache; wrs == 0 = declined (and flushed). */
+    Grant ShardAdmit(uint32_t wantWrs, uint64_t sliceBytes) noexcept;
+
+    /* Absorb a release; false = declined (and flushed), the caller returns to the pool. */
+    bool ShardGiveBack(uint32_t creditCount, uint64_t byteCount) noexcept;
+
+    /* Return this thread's whole cache to the pool (idempotent; wired to the poller tick). */
+    void ShardFlushThread() noexcept;
+
     /* teardown closes the gate: UnInit calls this first, so every reader (DrainOwnThread/
      * NotifyOtherThread/the adapter's WakeOwnersHook) exits early; the hook pointers stay
      * installed and are never cleared. */
@@ -237,6 +249,12 @@ private:
      * WakeOwnersHook) check it first and exit early when closed - replacing the old
      * hook-pointer-nulling scheme. */
     std::atomic<bool> active_{false};
+
+    /* POLLER mode, gate open, nobody waits (active_ first: its acquire publishes the rest). */
+    bool ShardCacheUsable() const noexcept
+    {
+        return active_.load(std::memory_order_acquire) && enabled_ && wake_owners_ && !HasWaiters();
+    }
     /* Serialization point for ParkSocket/UnparkSocket/NotifyOtherThread/DrainOwnThread:
      * placed on its own cache line away from the hot counters above to reduce CAS cache-line
      * bouncing. */

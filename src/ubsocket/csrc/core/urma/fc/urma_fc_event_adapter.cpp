@@ -138,9 +138,9 @@ int32_t UrmaFcEventAdapter::GetPollerWaitTimeoutMs() noexcept
 
 void UrmaFcEventAdapter::PollerWaitTimeoutTick() noexcept
 {
-    /* Timeout fallback: drain waiting connections owned by this thread, exiting near
-     * zero-cost when nobody waits. The poller invokes this through the registered hook and
-     * stays flow-control-agnostic. */
+    /* Timeout fallback: return this thread's cached credits (an idle thread's shard must not
+     * delay a waiter elsewhere), then drain waiting connections owned by this thread. */
+    UrmaFcRxCreditLimiter::Instance().ShardFlushThread();
     UrmaFcRxCreditLimiter::Instance().DrainOwnThread();
 }
 

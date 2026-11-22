@@ -406,8 +406,12 @@ Result UrmaRxOps::FcTryPostReadChain(const SocketPtr &sock, DataSlot &slot, uint
     if (resumingParkedSlot) {
         wantMin = std::max(1U, remaining / 4U);
     }
-    auto grant = UrmaFcRxCreditLimiter::Instance().AcquireCreditForWaiter(fd_, sockGeneration_, slot.next_post,
-                                                                          remaining, remaining, cumBytes);
+    /* Shard cache first (whole chain only, always >= wantMin); a decline flushes it. */
+    auto grant = UrmaFcRxCreditLimiter::Instance().ShardAdmit(remaining, sliceBytes);
+    if (grant.wrs == 0) {
+        grant = UrmaFcRxCreditLimiter::Instance().AcquireCreditForWaiter(fd_, sockGeneration_, slot.next_post,
+                                                                         remaining, remaining, cumBytes);
+    }
     if (grant.wrs == 0 || grant.wrs < wantMin) {
         if (grant.wrs != 0) {
             UrmaFcRxCreditLimiter::Instance().ReleaseCredit(grant.wrs, grant.bytes);
@@ -671,9 +675,10 @@ Result UrmaRxOps::ProcessDataReadFinished(const SocketPtr &sock, uint64_t seq_no
     }
 
     if (suffix_pending) {
-        /* Intermediate batch: release without waking (the continuation re-consumes the charge
-         * immediately); wake only if capacity is left over. */
-        UrmaFcRxCreditLimiter::Instance().ReleaseCreditNoNotify(held, heldBytes);
+        /* Intermediate batch: release without waking (the continuation re-consumes it). */
+        if (!UrmaFcRxCreditLimiter::Instance().ShardGiveBack(held, heldBytes)) {
+            UrmaFcRxCreditLimiter::Instance().ReleaseCreditNoNotify(held, heldBytes);
+        }
         uint32_t grantedCredit = 0;
         auto res = FcTryPostReadChain(sock, *slot, &grantedCredit);
         if (UNLIKELY(res == UBS_ERROR)) {
@@ -690,9 +695,10 @@ Result UrmaRxOps::ProcessDataReadFinished(const SocketPtr &sock, uint64_t seq_no
         return UBS_LATER_SEQ;
     }
 
-    /* Final batch: return this batch's charge (outside the lock) and let parked chains on other
-     * connections use it. */
-    UrmaFcRxCreditLimiter::Instance().ReleaseCredit(held, heldBytes);
+    /* Final batch: return this batch's charge (outside the lock) for parked chains to use. */
+    if (!UrmaFcRxCreditLimiter::Instance().ShardGiveBack(held, heldBytes)) {
+        UrmaFcRxCreditLimiter::Instance().ReleaseCredit(held, heldBytes);
+    }
 
     if (ubsocket_prof_enabled != 0) {
         auto used = ubsocket_get_timeNs() - prev_start_read_time;

@@ -268,6 +268,48 @@ void UrmaFcRxCreditLimiter::ReleaseCreditNoNotify(uint32_t creditCount, uint64_t
     }
 }
 
+namespace {
+/* Per-thread cache of exactly-charged pool credits; owner-thread-only, plain members. */
+struct CreditShard {
+    uint32_t wrs{0};
+    uint64_t bytes{0};
+};
+thread_local CreditShard t_creditShard;
+} // namespace
+
+UrmaFcRxCreditLimiter::Grant UrmaFcRxCreditLimiter::ShardAdmit(uint32_t wantWrs, uint64_t sliceBytes) noexcept
+{
+    /* Decline flushes, so the pool acquire below sees the exact ledger. */
+    if (!ShardCacheUsable() || t_creditShard.wrs < wantWrs || t_creditShard.bytes < sliceBytes) {
+        ShardFlushThread();
+        return Grant{};
+    }
+    t_creditShard.wrs -= wantWrs;
+    t_creditShard.bytes -= sliceBytes;
+    return Grant{wantWrs, sliceBytes, false};
+}
+
+bool UrmaFcRxCreditLimiter::ShardGiveBack(uint32_t creditCount, uint64_t byteCount) noexcept
+{
+    if (!ShardCacheUsable()) {
+        ShardFlushThread();
+        return false;
+    }
+    t_creditShard.wrs += creditCount;
+    t_creditShard.bytes += byteCount;
+    return true;
+}
+
+void UrmaFcRxCreditLimiter::ShardFlushThread() noexcept
+{
+    if (t_creditShard.wrs == 0 && t_creditShard.bytes == 0) {
+        return;
+    }
+    const CreditShard shard = t_creditShard;
+    t_creditShard = {};
+    ReleaseCredit(shard.wrs, shard.bytes);
+}
+
 void UrmaFcRxCreditLimiter::NotifyIfAvailable() noexcept
 {
     if (!enabled_ || waiting_.load(std::memory_order_acquire) == 0) {
@@ -440,6 +482,12 @@ void UrmaFcRxCreditLimiter::DrainOwnThread() noexcept
     }
     if (UNLIKELY(!drain_)) {
         return; /* gate open but no drain hook installed (misconfigured Init) */
+    }
+
+    /* Batch-tail backstop: with waiters, flush this thread's cache so a busy thread's
+     * balance cannot delay a wake (its idle tick never fires). */
+    if (HasWaiters()) {
+        ShardFlushThread();
     }
 
     std::vector<std::pair<int, uint64_t>> mine;

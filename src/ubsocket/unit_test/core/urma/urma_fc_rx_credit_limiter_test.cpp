@@ -460,3 +460,87 @@ TEST_F(TestUrmaFcRxCreditLimiter, DisabledGrantsEverythingWithExactBytes)
     EXPECT_EQ(4 * MIB, grant.bytes);
     limiter.ReleaseCredit(grant.wrs, grant.bytes); /* no-op when disabled, must not crash */
 }
+
+TEST_F(TestUrmaFcRxCreditLimiter, ShardRecyclesCreditsWithoutPoolTouch)
+{
+    auto &limiter = UrmaFcRxCreditLimiter::Instance();
+    /* Limits exactly fit one chain, so "the shard absorbed it" is observable from the pool. */
+    limiter.Init(true, 4, 4 * MIB, nullptr, nullptr, WakeOwnersHook);
+    limiter.ShardFlushThread();
+    auto cum = UniformCumBytes(4, MIB);
+
+    auto g0 = limiter.AcquireCredit(0, 4, 4, cum.data());
+    ASSERT_EQ(4U, g0.wrs);
+    EXPECT_TRUE(limiter.ShardGiveBack(g0.wrs, g0.bytes));
+    auto grant = limiter.ShardAdmit(4, 4 * MIB);
+    EXPECT_EQ(4U, grant.wrs);
+    EXPECT_EQ(4 * MIB, grant.bytes);
+    EXPECT_FALSE(grant.fromReservation);
+    /* Served from the shard: the pool stays exhausted, nothing leaked back. */
+    EXPECT_EQ(0U, limiter.AcquireCredit(0, 1, 1, cum.data()).wrs);
+
+    /* Release + serve again (zero pool interaction), then flush makes the pool whole. */
+    EXPECT_TRUE(limiter.ShardGiveBack(grant.wrs, grant.bytes));
+    EXPECT_EQ(4U, limiter.ShardAdmit(4, 4 * MIB).wrs);
+    EXPECT_TRUE(limiter.ShardGiveBack(4, 4 * MIB));
+    limiter.ShardFlushThread();
+    EXPECT_EQ(4U, limiter.AcquireCredit(0, 4, 4, cum.data()).wrs);
+}
+
+TEST_F(TestUrmaFcRxCreditLimiter, ShardServeNeedsBothDimensions)
+{
+    auto &limiter = UrmaFcRxCreditLimiter::Instance();
+    limiter.Init(true, 2, 2 * MIB, nullptr, nullptr, WakeOwnersHook);
+    limiter.ShardFlushThread();
+    auto cum = UniformCumBytes(2, MIB);
+
+    auto g0 = limiter.AcquireCredit(0, 2, 2, cum.data());
+    ASSERT_EQ(2U, g0.wrs);
+    EXPECT_TRUE(limiter.ShardGiveBack(g0.wrs, g0.bytes));
+    /* Byte balance short: decline and flush (the pool was fully used). */
+    EXPECT_EQ(0U, limiter.ShardAdmit(2, 2 * MIB + 1).wrs);
+    EXPECT_EQ(2U, limiter.AcquireCredit(0, 2, 2, cum.data()).wrs);
+
+    /* Symmetric WR-short decline. */
+    EXPECT_TRUE(limiter.ShardGiveBack(2, 2 * MIB));
+    EXPECT_EQ(0U, limiter.ShardAdmit(3, MIB).wrs);
+    EXPECT_EQ(2U, limiter.AcquireCredit(0, 2, 2, cum.data()).wrs);
+}
+
+TEST_F(TestUrmaFcRxCreditLimiter, ShardDeclinesAndFlushesWhenWaitersExist)
+{
+    auto &limiter = UrmaFcRxCreditLimiter::Instance();
+    limiter.Init(true, 2, 2 * MIB, DrainHookOk, NotifyHookOk, WakeOwnersHook);
+    limiter.ShardFlushThread();
+    auto cum = UniformCumBytes(2, MIB);
+    auto g0 = limiter.AcquireCredit(0, 2, 2, cum.data());
+    ASSERT_EQ(2U, g0.wrs);
+    EXPECT_TRUE(limiter.ShardGiveBack(g0.wrs, g0.bytes));
+    EXPECT_EQ(0U, limiter.AcquireCredit(0, 1, 1, cum.data()).wrs); /* pool fully used */
+
+    /* The waiter's byte demand (8 MiB) exceeds the flush, so the demand-matched wake cannot
+     * pre-reserve it and the probe below can see whether the admit decline flushed. */
+    limiter.ParkSocket(FD_A, GEN_A, 2, 8 * MIB);
+    EXPECT_EQ(0U, limiter.ShardAdmit(1, MIB).wrs);
+    EXPECT_EQ(2U, limiter.AcquireCredit(0, 2, 2, cum.data()).wrs); /* admit flushed the hoard */
+    EXPECT_FALSE(limiter.ShardGiveBack(1, MIB));
+    limiter.UnparkSocket(FD_A, GEN_A);
+    limiter.ReleaseCredit(2, 2 * MIB);
+
+    /* Waiters gone: the cache re-engages. */
+    EXPECT_TRUE(limiter.ShardGiveBack(g0.wrs, g0.bytes));
+    EXPECT_EQ(2U, limiter.ShardAdmit(2, 2 * MIB).wrs);
+    limiter.ShardFlushThread();
+}
+
+TEST_F(TestUrmaFcRxCreditLimiter, ShardStaysOffWithoutWakeOwnersHook)
+{
+    auto &limiter = UrmaFcRxCreditLimiter::Instance();
+    limiter.Init(true, 4, 4 * MIB, nullptr, NotifyHookOk, nullptr); /* EPOLL mode */
+    limiter.ShardFlushThread();
+    auto cum = UniformCumBytes(4, MIB);
+
+    EXPECT_FALSE(limiter.ShardGiveBack(4, 4 * MIB)); /* declined: cache off */
+    EXPECT_EQ(0U, limiter.ShardAdmit(4, 4 * MIB).wrs);
+    EXPECT_EQ(4U, limiter.AcquireCredit(0, 4, 4, cum.data()).wrs);
+}
