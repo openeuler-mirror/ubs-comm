@@ -39,6 +39,20 @@ public:
 private:
     UrmaEventPoll *prev_;
 };
+
+/*
+ * GetItem + fd 一致性校验: 槽位索引与对象内记录的 fd 必须一致。
+ * fd 复用/对象错配时拒绝使用, 避免对失效对象做虚调用, 或把事件注册到错误连接上。
+ */
+SocketPtr GetSocketChecked(int fd)
+{
+    SocketPtr sock = ArraySet<Socket>::GetInstance().GetItem(fd);
+    if (UNLIKELY(sock.Get() != nullptr && sock->Fd() != fd)) {
+        UBS_VLOG_ERR("urma event poll socket lookup mismatch, index fd: %d, object fd: %d\n", fd, sock->Fd());
+        return SocketPtr();
+    }
+    return sock;
+}
 } // namespace
 
 UrmaEventPoll::UrmaEventPoll(int epoll_fd) noexcept : EventPoll(epoll_fd), dispatch_caps_(UrmaHandleModeCapsNow()) {}
@@ -150,7 +164,7 @@ void UrmaEventPoll::UnbindReadableNotifiers() noexcept
         if (UNLIKELY(event_data == nullptr || event_data->event_type != EPOLL_EVENT_UB_SOCKET_IN)) {
             continue;
         }
-        auto sock = ArraySet<Socket>::GetInstance().GetItem(event_data->socket_fd);
+        auto sock = GetSocketChecked(event_data->socket_fd);
         if (UNLIKELY(sock == nullptr || sock->Type() != SocketType::SOCK_TYPE_URMA)) {
             continue;
         }
@@ -297,7 +311,7 @@ int UrmaEventPoll::EpollWait(struct epoll_event *events, int maxevents, int time
         }
 
         /* 常规 urma socket eventfd 事件(如 EPOLLOUT / 跨线程通知), 与原有处理一致 */
-        auto sock = ArraySet<Socket>::GetInstance().GetItem(event_data->socket_fd);
+        auto sock = GetSocketChecked(event_data->socket_fd);
         if (UNLIKELY(sock == nullptr || sock->Type() == SocketType::SOCK_TYPE_TCP)) {
             UBS_VLOG_ERR("event wait wake up socket(%d) invalid.", event_data->socket_fd);
             continue;
@@ -443,7 +457,7 @@ int UrmaEventPoll::EpollCtlAdd(int fd, struct epoll_event *event)
 
     UBS_VLOG_TRACE("urma epoll(%d) add(fd=%d, event=0x%x, data=%lx)", epoll_fd_, fd, event->events, event->data);
 
-    auto sock = ArraySet<Socket>::GetInstance().GetItem(fd);
+    auto sock = GetSocketChecked(fd);
     /* 建链中（异步 connect）：最终类型未定，先记录应用 events/data，待收尾按最终类型注册（延迟注册） */
     if (sock != nullptr && sock->State() == SOCK_STAT_CONNECTING) {
         auto sockBase = RefStaticCastToRaw<SocketBase>(sock);
@@ -493,7 +507,7 @@ int UrmaEventPoll::EpollCtlMod(int fd, struct epoll_event *event)
     }
 
     UBS_VLOG_TRACE("urma epoll(%d) mod(fd=%d, event=0x%x, data=%lx)", epoll_fd_, fd, event->events, event->data);
-    auto sock = ArraySet<Socket>::GetInstance().GetItem(fd);
+    auto sock = GetSocketChecked(fd);
     /* 建链中：仅更新延迟注册的 events/data，不碰内核（尚未注册） */
     if (sock != nullptr && sock->State() == SOCK_STAT_CONNECTING) {
         auto sockBase = RefStaticCastToRaw<SocketBase>(sock);
@@ -546,7 +560,7 @@ int UrmaEventPoll::EpollCtlDel(int fd)
     }
 
     UBS_VLOG_TRACE("urma epoll(%d) del(fd=%d)", epoll_fd_, fd);
-    auto sock = ArraySet<Socket>::GetInstance().GetItem(fd);
+    auto sock = GetSocketChecked(fd);
     /* 建链中：本就没注册内核，仅清空延迟注册的 pending（不能走 IsSocketEventDataExist 的 ENOENT 分支） */
     if (sock != nullptr && sock->State() == SOCK_STAT_CONNECTING) {
         auto sockBase = RefStaticCastToRaw<SocketBase>(sock);

@@ -415,6 +415,11 @@ int ConnReactorThread::ScanTimeoutConnections()
     {
         std::lock_guard<std::mutex> locker(conn_map_mutex_);
         for (auto &kv : conn_ops_map_) {
+            /* 已 Cancel/Abort 的连接由取消队列负责摘除并归还 fd, 不得再走 OnConnFailed
+             * (否则会对已复用该 fd 号的新连接执行清理/降级) */
+            if (kv.second.ops->IsAborted()) {
+                continue;
+            }
             uint64_t last_active = kv.second.ops->LastActiveMs();
             /* last_active==0 表示刚提交尚未首帧驱动，跳过防御误杀 */
             if (last_active == 0) {
