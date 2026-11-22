@@ -54,14 +54,50 @@ static inline int16_t faa_int16_release(int16_t *val, int16_t add)
     return old;
 }
 
+static inline int32_t faa_int32_relax(int32_t *val, int32_t add)
+{
+    int32_t old;
+    asm volatile("ldadd %w[add], %w[old], [%[addr]]"
+                 : [old] "=r"(old), "+Q"(*val)
+                 : [addr] "r"(val), [add] "r"(add)
+                 : "memory");
+    return old;
+}
+
+static inline int32_t faa_int32_acq_rel(int32_t *val, int32_t add)
+{
+    int32_t old;
+    asm volatile("ldaddal %w[add], %w[old], [%[addr]]"
+                 : [old] "=r"(old), "+Q"(*val)
+                 : [addr] "r"(val), [add] "r"(add)
+                 : "memory");
+    return old;
+}
+
+static inline int32_t faa_int32_release(int32_t *val, int32_t add)
+{
+    int32_t old;
+    asm volatile("ldaddl %w[add], %w[old], [%[addr]]"
+                 : [old] "=r"(old), "+Q"(*val)
+                 : [addr] "r"(val), [add] "r"(add)
+                 : "memory");
+    return old;
+}
+
 #define ATOMIC_INT16_FAA_RELAX(VAR_PTR, N) faa_int16_relax(VAR_PTR, N)
 #define ATOMIC_INT16_FAA_ACQ_REL(VAR_PTR, N) faa_int16_acq_rel(VAR_PTR, N)
 #define ATOMIC_INT16_FAA_REL(VAR_PTR, N) faa_int16_release(VAR_PTR, N)
+#define ATOMIC_INT32_FAA_RELAX(VAR_PTR, N) faa_int32_relax(VAR_PTR, N)
+#define ATOMIC_INT32_FAA_ACQ_REL(VAR_PTR, N) faa_int32_acq_rel(VAR_PTR, N)
+#define ATOMIC_INT32_FAA_REL(VAR_PTR, N) faa_int32_release(VAR_PTR, N)
 
 #else
 #define ATOMIC_INT16_FAA_RELAX(VAR_PTR, N) __atomic_fetch_add(VAR_PTR, N, __ATOMIC_RELAXED)
 #define ATOMIC_INT16_FAA_ACQ_REL(VAR_PTR, N) __atomic_fetch_add(VAR_PTR, N, __ATOMIC_ACQ_REL)
 #define ATOMIC_INT16_FAA_REL(VAR_PTR, N) __atomic_fetch_add(VAR_PTR, N, __ATOMIC_RELEASE)
+#define ATOMIC_INT32_FAA_RELAX(VAR_PTR, N) __atomic_fetch_add(VAR_PTR, N, __ATOMIC_RELAXED)
+#define ATOMIC_INT32_FAA_ACQ_REL(VAR_PTR, N) __atomic_fetch_add(VAR_PTR, N, __ATOMIC_ACQ_REL)
+#define ATOMIC_INT32_FAA_REL(VAR_PTR, N) __atomic_fetch_add(VAR_PTR, N, __ATOMIC_RELEASE)
 #endif
 
 class Referable {
@@ -84,6 +120,28 @@ public:
 
 protected:
     int16_t ref_count_ = 0;
+};
+
+class Referable32 {
+public:
+    Referable32() = default;
+    virtual ~Referable32() = default;
+
+    ALWAYS_INLINE void IncreaseRef()
+    {
+        ATOMIC_INT32_FAA_RELAX(&ref_count_, 1);
+    }
+
+    ALWAYS_INLINE void DecreaseRef()
+    {
+        if (ATOMIC_INT32_FAA_REL(&ref_count_, -1) == 1) {
+            __atomic_thread_fence(__ATOMIC_ACQUIRE);
+            delete this;
+        }
+    }
+
+protected:
+    int32_t ref_count_ = 0;
 };
 
 #define DECLARE_REF_COUNT_VARIABLE int16_t ref_count_ = 0;
