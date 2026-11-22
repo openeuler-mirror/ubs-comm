@@ -509,6 +509,12 @@ TEST_F(UrmaSocketTest, SegmentExchangeHelpersRejectMissingResourcesAndCommitPeer
 
     info.ex.my_recv_buf.buf = 202;
     info.ex.seg_token = 303;
+    /* BindPeerInfo 使对端通告信息生效，但不打开发送闸门 */
+    sock.BindPeerInfo(info.ex);
+    EXPECT_EQ(202U, sock.rmt_recv_buf_addr_);
+    EXPECT_EQ(303U, sock.remote_user_tseg.token_id);
+    EXPECT_FALSE(sock.IsBindRemote());
+    /* CommitRemotePeer 仅置 bind-remote（发送闸门），不再重复写对端信息 */
     sock.CommitRemotePeer(info);
     EXPECT_EQ(202U, sock.rmt_recv_buf_addr_);
     EXPECT_EQ(303U, sock.remote_user_tseg.token_id);
