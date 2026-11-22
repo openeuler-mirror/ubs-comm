@@ -727,7 +727,11 @@ urma_jfc_cfg_t UrmaContext::CreateJfcCfg(uint32_t queueDepth, uint64_t userCtx)
 
     cfg.depth = queueDepth;
     cfg.user_ctx = userCtx;
-    cfg.flag.bs.lock_free = 1;
+    /* 关闭 lock_free: 该 JFC 同时承载发送与接收完成, 且 jetty 销毁时驱动会调用
+     * udma_u_clean_jfc 压缩 CQE 环。lock_free 模式下 poll 与 clean 都不持 cq->lock,
+     * 二者并发改环会重复投递或跳过完成(ci 与 clean 的 ci += nfreed 叠加), 导致
+     * 完成丢失后发送侧 ci 冻结、JFS 被判满(udma_sq_overflow)而挂死连接。 */
+    cfg.flag.bs.lock_free = 0;
 
     return cfg;
 }
