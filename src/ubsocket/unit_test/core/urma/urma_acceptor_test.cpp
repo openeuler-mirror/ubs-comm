@@ -120,7 +120,6 @@ protected:
         errno = 0;
         g_send_call_count = 0;
         g_recv_call_count = 0;
-        GlobalSetting::UBS_TRACE_ENABLED = false;
         GlobalSetting::UBS_SPLIT_TRACE_ENABLED = false;
         LockRegistry::RegisterDefaultOps();
         ArraySet<Socket>::GetInstance().Init();
@@ -367,7 +366,6 @@ protected:
     void SetUp() override
     {
         errno = 0;
-        GlobalSetting::UBS_TRACE_ENABLED = false;
         GlobalSetting::UBS_SPLIT_TRACE_ENABLED = false;
         LockRegistry::RegisterDefaultOps();
         ArraySet<Socket>::GetInstance().Init();

@@ -301,6 +301,12 @@ public:
         return poll_ptr(fds, nfds, timeout);
     }
 
+    static int getpeername(int fd, struct sockaddr *name, socklen_t *length)
+    {
+        ENSURE_LOADED(-1);
+        return getpeername_ptr(fd, name, length);
+    }
+
     static int getsockopt(int fd, int level, int optname, void *optval, socklen_t *optlen)
     {
         ENSURE_LOADED(-1);

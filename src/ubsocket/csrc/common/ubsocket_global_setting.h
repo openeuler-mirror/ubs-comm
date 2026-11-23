@@ -95,14 +95,11 @@ public:
     static uint32_t UBS_ALLOWED_PROTOCOL;              /* allowed protocol, from API */
     static bool UBS_NATIVE_TCP_MODE;                   /* native tcp mode, pass all logic of this library, from API */
     static bool UBS_DIRECT_IO_ENABLE;                  /* if pass unmanaged fd through to libc directly, from env */
-    static bool UBS_TRACE_ENABLED;                     /* if enable tracing, from env */
     static bool UBS_SPLIT_TRACE_ENABLED;               /* if enable split trace, from env */
     static uint32_t UBS_SPLIT_TRACE_BUF_CAPACITY;      /* split trace buffer capacity per socket, from env */
     static uint32_t UBS_SPLIT_TRACE_DRAIN_INTERVAL_MS; /* split trace drain interval in ms, from env */
     static SplitTraceLevel UBS_SPLIT_TRACE_LEVEL;      /* split trace level bitmask: ubsocket / urma */
-    static bool UBS_CLI_ENABLED;
-    static bool UBS_INITED;                          /* if ubsocket initialized, from API */
-    static std::string UBS_TRANS_MODE;               /* transport mode, from env */
+    static bool UBS_INITED;                            /* if ubsocket initialized, from API */
     static ConnMode UBS_CONNECTS_MODE;               /* conn mode enum (server/client share one tier): SYNC | HALF_ASYNC(client falls back to SYNC) | FULL_ASYNC */
     static bool UBS_AUTO_FALLBACK_TCP;               /* if auto fallback to tcp, from API override by from env */
     static bool UBS_READV_UNLIMITED;                 /* if enable readv limit report, from env */
@@ -120,10 +117,10 @@ public:
     static UBHandshakeMode UBS_HAND_SHAKE_MODE;
     static uint32_t UBS_CONNECTS_POLL_THREAD_NUM; /* unified conn-establishment thread count, shared by half-async ExecutorService and full-async ConnDispatcher */
 
-    /* trace statistic related */
-    static uint64_t UBS_TRACE_TIME;
-    static uint64_t UBS_TRACE_FILE_SIZE;
-    static std::string UBS_TRACE_FILE_PATH;
+    /* Periodic stat export. */
+    static bool UBS_STAT_EXPORT_ENABLE;
+    static uint64_t UBS_STAT_INTERVAL;
+    static std::string UBS_STAT_FILE_PATH;
 
     // 通信链路选择，不直接由外部环境变量控制
     static LinkSelectionPolicy LINK_SELECTION_POLICY;

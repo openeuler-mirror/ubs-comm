@@ -10,6 +10,8 @@
  */
 #include "urma_io_buf_pool.h"
 
+#include <cerrno>
+
 #include "iobuf/shrink_allocator/ubsocket_alloc_fixed_size.h"
 #include "iobuf/shrink_allocator/ubsocket_alloc_fixed_size_config.h"
 
@@ -24,6 +26,14 @@ UrmaIoBufferPool::~UrmaIoBufferPool()
     if (shrink_enabled()) {
         un_init();
     }
+}
+
+int UrmaIoBufferPool::CollectIobufDump(shrink_allocator::FixedPoolDumpData &dump) noexcept
+{
+    if (!shrink_enabled()) {
+        return EOPNOTSUPP;
+    }
+    return shrink_allocator_->DfxCollectDumpData(dump) ? 0 : EIO;
 }
 
 Result UrmaIoBufferPool::init_shrink(const UrmaContextPoolPtr &ctxPool) noexcept

@@ -61,7 +61,7 @@ graph TD
     end
 
     subgraph PROF["Profiling — csrc/profiling/"]
-        PROF_TRACER["ProfTracer / Tracepoint / StatsMgr / ProbeManager"]
+        PROF_TRACER["ProfTracer / Tracepoint / StatCounters / CLIServer / StatExportWorker / ProbeManager"]
     end
 
     subgraph TRANSPORT["Transport — liburma.so → UB内核驱动 → RDMA-like硬件"]
@@ -583,17 +583,24 @@ flowchart TD
     STEP3 --> STEP4["step4: SocketSet/ArraySet EpollPoll Init"]
     STEP4 --> STEP6["step5: UrmaBackend::Init → urma_init<br/>+ ContextPool/JettyPool/PollerSet/IoBufPool初始化<br/>（注册零拷贝分配器）"]
     STEP6 --> STEP7["step6: signal SIGUSR2 → dump handler"]
-    STEP7 --> STEP8{维测开关?}
-    STEP8 -->|prof| PROF["Profiling::Init"]
-    STEP8 -->|cli| CLI["GlobalStatsMgr"]
-    STEP8 -->|probe| PROBE["ProbeManager::Start"]
-    STEP8 -->|trace| TRACE["PrintStatsMgr + SplitTrace"]
-    PROF --> DONE
-    CLI --> DONE
-    PROBE --> DONE
-    TRACE --> DONE
-    DONE["step N: UBS_INITED = true"]
+    STEP7 --> STEP8{UBS_PROF_ENABLE}
+    STEP8 -->|开启| PROF["Profiling::Init"]
+    STEP8 -->|关闭| URMA_BUILD
+    PROF --> URMA_BUILD{URMA 后端构建}
+    URMA_BUILD -->|是| CLI["CLIServer::Start"]
+    URMA_BUILD -->|否| INITED
+    CLI --> INITED["UBS_INITED = true"]
+    INITED --> STAT_SWITCH{UBS_STAT_EXPORT_ENABLE}
+    STAT_SWITCH -->|开启| EXPORT["StatExportWorker::Start"]
+    STAT_SWITCH -->|关闭| TRACE_SWITCH
+    EXPORT --> TRACE_SWITCH{开启 UBSocket SplitTrace}
+    TRACE_SWITCH -->|是| TRACE["TracePrintThread::Instance().Start"]
+    TRACE_SWITCH -->|否| DONE
+    TRACE --> DONE["初始化返回"]
 ```
+
+URMA 的 `stat` 请求和后台落盘都调用 `CollectStat()`。采集时读取 `StatCounters` 和现有连接及内存池状态。
+显式调用 `ubsocket_uninit()` 时先停止落盘线程，再停止 CLI 服务，随后释放 socket 和后端资源。
 
 ### 8.2 初始化选项（`u_init_options_t`）
 

@@ -21,7 +21,6 @@
 #include "common/ubsocket_version.h"
 #include "core/ubsocket_socket.h"
 #include "core/ubsocket_socket_helper.h"
-#include "profiling/statistics/statistics_statsmgr.h"
 #include "under_api/dl_libc_api.h"
 #include "urma_setting.h"
 
@@ -155,6 +154,7 @@ void UrmaConnOps::OnConnEstablished()
     }
     if (sock_ != nullptr) {
         sock_->State(SOCK_STAT_ESTABLISHED);
+        sock_->RecordConnectionStats(false);
         auto *sockBase = RefStaticCastToRaw<SocketBase>(sock_);
         if (sockBase != nullptr) {
             sockBase->ReleaseConnObjects();
@@ -223,6 +223,7 @@ void UrmaConnOps::OnConnDone()
     }
     sock_->create_type_ = SOCK_CREATE_TYPE_CONNECT;
     sock_->State(SOCK_STAT_ESTABLISHED);
+    sock_->RecordConnectionStats(true);
 
     /* 连接已就绪可写：先置 writable_ready_，延迟注册时据此补投 EPOLLOUT（应用尚未 ADD 则维持该标志） */
     sockBase->SetWritableReady(true);
@@ -615,7 +616,7 @@ ConnStageResult UrmaConnOps::DoWaitTcpConnect()
 
     /* 记录对端地址 id（坏链记录以 peer 地址为 key，对齐同步路径 Connector::Connect） */
     if (sock_ != nullptr) {
-        sock_->conn_add_id = SocketConnHelper::PackSockAddrToId(&addr_);
+        sock_->SetPeerAddrId(SocketConnHelper::PackSockAddrToId(&addr_));
     }
 
     /* 对端非 UB（如 client UB + server TCP）时不做提前降级，继续走 Negotiate，与同步路径
@@ -831,6 +832,9 @@ ConnStageResult UrmaConnOps::DoWaitPeerAck()
         return ConnStageResult::kFailed;
     }
 
+    if (role_ == ConnRole::kServer && urma_sock_ != nullptr) {
+        urma_sock_->CaptureServerPeerAddrId();
+    }
     if (UrmaBackend::Instance().DropTcpRetainFd(fd_) && urma_sock_ != nullptr) {
         urma_sock_->SetSocketFlags(URMA_SOCKET_MASK_TCP_DUPED);
     }

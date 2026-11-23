@@ -307,7 +307,6 @@ protected:
     void SetUp() override
     {
         errno = 0;
-        GlobalSetting::UBS_TRACE_ENABLED = false;
         GlobalSetting::UBS_SPLIT_TRACE_ENABLED = false;
         GlobalSetting::UBS_ENABLE_DEGRADE = true;
         GlobalSetting::UBS_BACKUP_LINK_ENABLED = false;

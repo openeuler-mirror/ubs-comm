@@ -56,9 +56,6 @@ enum ub_trans_mode : uint8_t {
     RC_CTP
 };
 
-/* 统计/trace 采集的传输层模式标记（urma-only，仅保留 UB 模式占位） */
-enum UbsTransMode : uint32_t { UBS_TRANS_MODE_UB = 0 };
-
 // 描述在 Connect/Accept 间的握手状态
 enum class UBHandshakeState : uint32_t {
     kOK = 0,
@@ -240,16 +237,10 @@ constexpr uint16_t NODE_STR_SIZE = 4;
 
 static const std::string EMPTY_STR;
 
-constexpr uint32_t UBSOCKET_TRACE_TIME_DEFAULT = 10;
-constexpr uint32_t UBSOCKET_TRACE_TIME_MIN = 1;
-constexpr uint32_t UBSOCKET_TRACE_TIME_MAX = 300;
-
-constexpr uint32_t UBSOCKET_TRACE_FILE_SIZE_DEFAULT = 10;
-constexpr uint32_t UBSOCKET_TRACE_FILE_SIZE_MIN = 1;
-constexpr uint32_t UBSOCKET_TRACE_FILE_SIZE_MAX = 300;
-
-constexpr uint32_t UBSOCKET_TRACE_FILE_PATH_LEN_MIN = 1;
-constexpr uint32_t UBSOCKET_TRACE_FILE_PATH_LEN_MAX = 512;
+constexpr uint32_t UBSOCKET_STAT_INTERVAL_DEFAULT = 120;
+constexpr uint32_t UBSOCKET_STAT_INTERVAL_MIN = 1;
+constexpr uint32_t UBSOCKET_STAT_INTERVAL_MAX = 300;
+constexpr uint32_t UBSOCKET_DUMP_PATH_LEN_MAX = 512;
 
 constexpr int8_t UBSOCKET_LINK_PRIORITY_NOT_SET = -1;
 constexpr int8_t UBSOCKET_LINK_PRIORITY_DEFAULT = 4;

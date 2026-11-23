@@ -95,7 +95,6 @@ protected:
     {
         errno = 0;
         LockRegistry::RegisterDefaultOps();
-        GlobalSetting::UBS_TRACE_ENABLED = false;
         GlobalSetting::UBS_SPLIT_TRACE_ENABLED = false;
     }
 };

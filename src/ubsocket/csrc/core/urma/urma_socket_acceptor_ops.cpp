@@ -198,7 +198,7 @@ Result UrmaAcceptorOps::CreateSocketResources(SocketPtr socketPtr)
         return res;
     }
 
-    return urma_sock->ExchangeSocketResources();
+    return urma_sock->ExchangeSocketResources(true, ConnRole::kServer);
 }
 
 void UrmaAcceptorOps::DestroySocketResources() {}

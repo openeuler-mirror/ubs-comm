@@ -229,7 +229,6 @@ protected:
     void SetUp() override
     {
         errno = 0;
-        GlobalSetting::UBS_TRACE_ENABLED = false;
         GlobalSetting::UBS_SPLIT_TRACE_ENABLED = false;
         LockRegistry::RegisterDefaultOps();
         /* UT 不经过 ubsocket_init: 手动创建全局 socket-epoll 读写锁, 让 mapper 的加锁
@@ -999,7 +998,6 @@ protected:
         savedApiLoaded_ = UrmaApi::LOADED;
         UrmaApi::LOADED = true;
         errno = 0;
-        GlobalSetting::UBS_TRACE_ENABLED = false;
         GlobalSetting::UBS_SPLIT_TRACE_ENABLED = false;
         LockRegistry::RegisterDefaultOps();
         /* 同 UrmaEventPollTest: UT 不经过 ubsocket_init, 手动创建全局 socket-epoll 读写锁 */

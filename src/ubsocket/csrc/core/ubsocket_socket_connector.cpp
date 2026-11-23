@@ -14,7 +14,6 @@
 
 #include "common/ubsocket_common_includes.h"
 #include "common/ubsocket_scope_exit.h"
-#include "profiling/statistics/statistics_statsmgr.h"
 #include "ubsocket_raw_socket.h"
 #include "ubsocket_socket.h"
 #include "ubsocket_socket_helper.h"
@@ -41,7 +40,6 @@ Result ConnectorOps::DoTcpConnect(int new_fd, const struct sockaddr *address, so
         std::string peer_ip = SocketConnHelper::ExtractIpFromSockAddr(address);
         conn_info.peer_ip = peer_ip;
         conn_info.peer_fd = new_fd;
-        conn_info.create_time = std::chrono::system_clock::now();
     }
 
     // TODO: m_tx_use_tcp || m_rx_use_tcp 如何处理
@@ -167,7 +165,6 @@ int Connector::Connect(SocketPtr &sock, const struct sockaddr *address, socklen_
     }
 
     PROF_START(CORE_CONNECT);
-    auto sockBase = RefStaticCastToRaw<SocketBase>(sock);
     bool is_blocking = SocketConnHelper::IsBlocking(raw_fd_);
 
     Result ret = connector_ops_->PrepareConnect(raw_fd_, address, address_len, sock);
@@ -175,7 +172,7 @@ int Connector::Connect(SocketPtr &sock, const struct sockaddr *address, socklen_
         PROF_END(CORE_CONNECT, false);
         return ret;
     }
-    sock->conn_add_id = SocketConnHelper::PackSockAddrToId(address);
+    sock->SetPeerAddrId(SocketConnHelper::PackSockAddrToId(address));
 
     ret = connector_ops_->Negotiate(raw_fd_, sock);
     if (ret == UBS_OK) {
@@ -198,10 +195,13 @@ int Connector::Connect(SocketPtr &sock, const struct sockaddr *address, socklen_
     connector_ops_->conn_info.type_fd = 1;
     sock->create_type_ = SOCK_CREATE_TYPE_CONNECT;
 
+    if (ret == UBS_OK) {
+        sock->RecordConnectionStats(true);
+    }
     PROF_END(CORE_CONNECT, !ret);
     return ret;
 }
 
-Connector::~Connector(){}
+Connector::~Connector() = default;
 } // namespace ubs
 } // namespace ock

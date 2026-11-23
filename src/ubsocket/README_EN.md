@@ -91,9 +91,9 @@ When starting `UBSocket`, you can configure environment variables. The following
 | UBS_BUF_PAGE_TYPE    | Buffer pool page type (unified memory pool granularity for URMA/UMQ)| large (64K), tiny (4K, pure CTP)                                 | large    | No                               |
 | UBSOCKET_POOL_INITIAL_SIZE | Total size of the I/O memory, in MB.| Set based on application requirements                                                | 1024    | No                               |
 | UBSOCKET_SCHEDULE_POLICY | Multi-plane load balancing policy| affinity_priority, affinity, rr                                               | affinity_priority   | No                               |
-| UBS_MONITOR_INTERVAL        | Interval for outputting maintenance and test data (unit: s)  | [1, 300]                                                    | 10       | No                              |
-| UBS_MONITOR_FILE_PATH   | Output path of maintenance and test data. The path length ranges from 1 to 512 bytes. | [1, 512]                                                    | /tmp/ubsocket/log | No                       |
-| UBS_MONITOR_FILE_SIZE   | Size of the maintenance and test data file (MB)  | [1, 300]                                                   | 10 | No                       |
+| UBS_STAT_EXPORT_ENABLE | Enable background stat collection and file export | true, false | false | No |
+| UBS_STAT_INTERVAL | Wait in seconds after each background stat collection and export cycle | [1, 300] | 120 | No |
+| UBS_STAT_FILE_PATH   | Output directory shared by the stat JSON and TXT files (1 to 512 bytes). | [1, 512]                                                    | /tmp/ubsocket/log | No                       |
 | UBS_SHARE_JFR_ENABLE  | Whether to enable JFR sharing| false, true                                              | true   | No                               |
 | UBSOCKET_USE_BRPC_ZCOPY    | Whether to use the brpc zcopy function| false, true                                               | true   | No                               |
 | UBSOCKET_LINK_PRIORITY     | SL priority of URMA traffic| [0, 15] | -1 | No|

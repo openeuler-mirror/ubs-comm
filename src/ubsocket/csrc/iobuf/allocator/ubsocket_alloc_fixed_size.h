@@ -127,6 +127,11 @@ public:
      */
     void DirectFree(uintptr_t address) noexcept;
 
+    FixedAllocatorStats GetStats() noexcept
+    {
+        return gc_ != nullptr ? gc_->GetStats() : FixedAllocatorStats{};
+    }
+
 private:
     Result VerifyOptions(FixedAllocatorOptions &options) noexcept;
     void UnInitInner() noexcept;

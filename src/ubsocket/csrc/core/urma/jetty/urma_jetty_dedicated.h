@@ -54,6 +54,16 @@ public:
         return jetty_->RawJettyId();;
     }
 
+    bool GetRemoteEid(urma_eid_t &eid) const noexcept override
+    {
+        const auto *target = jetty_->RawTargetJetty();
+        if (target == nullptr) {
+            return false;
+        }
+        eid = target->id.eid;
+        return true;
+    }
+
     ALWAYS_INLINE uint32_t Token() const noexcept override
     {
         return jetty_->Token();

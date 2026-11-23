@@ -42,7 +42,9 @@
 | --- | --- | --- | --- | --- | --- | --- | --- | --- |
 | `UBS_ALLOWED_PROTOCOL` | uint32_t | 0 | 协议位集 | 允许的协议（`UBS_PROTOCOL_TCP`/`UBS_PROTOCOL_UB_RM_RTP`/`UBS_PROTOCOL_UB_RC_RTP`） | 是(API) | — | — | — |
 | `UBS_NATIVE_TCP_MODE` | bool | false | true/false | 纯 TCP 透传模式；`UBS_ALLOWED_PROTOCOL==TCP` 时 LoadEnv 自动置 true | 是(API/派生) | — | — | — |
-| `UBS_CLI_ENABLED` | bool | true | true/false | CLI 监听使能（env 入口已去除，恒默认值） | 否 | — | — | — |
+| `UBS_STAT_EXPORT_ENABLE` | bool | false | true/false | 后台周期 stat 采集和落盘开关 | 是 | `UBS_STAT_EXPORT_ENABLE` | — | — |
+| `UBS_STAT_INTERVAL` | uint64_t | 120 | 1–300 秒 | 后台每轮 stat 采集和落盘完成后的等待时间 | 是 | `UBS_STAT_INTERVAL` | — | — |
+| `UBS_STAT_FILE_PATH` | std::string | "/tmp/ubsocket/log" | 非空，长度 ≤ 512 字节 | stat JSON 和 TXT 共用的落盘目录 | 是 | `UBS_STAT_FILE_PATH` | — | — |
 | `UBS_PROF_ENABLE` | bool | false | true/false | 性能打点开关 | 是 | `UBS_PROF_ENABLE` | `ubsocket_prof_enable` | — |
 | `UBS_PROF_MODE` | std::string | "fast" | fast/ext | 打点模式（fast 高性能 7 字段, ext 含百分位 11 字段） | 是 | `UBS_PROF_MODE` | `ubsocket_prof_mode` | — |
 | `UBS_PROF_DUMP_INTERVAL_MIN` | uint16_t | 1 | 1-5 | 打点 dump 周期（分钟） | 是 | `UBS_PROF_DUMP_INTERVAL_MIN` | `ubsocket_prof_dump_interval_min` | — |

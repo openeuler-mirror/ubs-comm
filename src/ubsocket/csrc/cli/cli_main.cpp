@@ -7,39 +7,50 @@
  * History: 2026-02-09
 */
 
+#include <unistd.h>
+#include <cstdlib>
+
 #include "cli_args_parser.h"
 #include "cli_client.h"
+#include "cli_log.h"
 #include "cli_terminal_display.h"
+#include "profiling/statistics/cli_message_buffer.h"
 #include "under_api/dl_libc_api.h"
 
 int main(int argc, char *argv[])
 {
-    Statistics::CLIArgsParser::ParsedArgs args;
-    if (!Statistics::CLIArgsParser::Parse(argc, argv, args)) {
+    ock::ubs::CLIArgsParser::ParsedArgs args;
+    if (!ock::ubs::CLIArgsParser::Parse(argc, argv, args)) {
         return -1;
     }
 
-    Statistics::CLIClient client("ubscli-", args.pid);
-    Statistics::TerminalDisplay player{};
-    Statistics::CLIMessage response{};
+    ock::ubs::CLIClient client("ubscli-", args.pid);
+    ock::ubs::CLIMessageBuffer response{};
     ock::ubs::LibcApi::Load();
-    if (args.command == Statistics::CLICommand::STAT) {
-        client.Query(args, response);
-        player.DisplaySocketInfo(reinterpret_cast<uint8_t *>(response.Data()), response.DataLen());
+    int result = EXIT_SUCCESS;
+    if (args.command == ock::ubs::CLICommand::STAT || args.command == ock::ubs::CLICommand::IOBUF) {
+        const auto display = args.command == ock::ubs::CLICommand::STAT ? ock::ubs::TerminalDisplay::DisplayStat :
+                                                                          ock::ubs::TerminalDisplay::DisplayIobuf;
+        result = client.Query(args, response);
+        if (result == 0 && !display(response, args.watch)) {
+            result = EXIT_FAILURE;
+        }
         while (args.watch) {
             sleep(1);
-            client.Query(args, response);
-            player.DisplaySocketInfo(reinterpret_cast<uint8_t *>(response.Data()), response.DataLen());
+            if (client.Query(args, response) == 0) {
+                display(response, args.watch);
+            }
         }
-    } else if (args.command == Statistics::CLICommand::DELAY) {
-        if (client.Query(args, response) != 0) {
-            return 0;
+    } else if (args.command == ock::ubs::CLICommand::DELAY) {
+        result = client.Query(args, response);
+        if (result == 0 && !ock::ubs::TerminalDisplay::DisplayDelayTraceInfo(response)) {
+            result = EXIT_FAILURE;
         }
-        player.DisplayDelayTraceInfo(reinterpret_cast<uint8_t *>(response.Data()), response.DataLen());
     } else {
         CLI_LOG("Invalid command\n");
+        result = EXIT_FAILURE;
     }
     ock::ubs::LibcApi::UnLoad();
 
-    return 0;
+    return result == 0 ? EXIT_SUCCESS : EXIT_FAILURE;
 }
