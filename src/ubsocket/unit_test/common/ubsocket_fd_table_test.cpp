@@ -142,18 +142,19 @@ TEST(FdTablePreExpandTest, TargetAboveSoftLimitIsClampedNotFailed)
 
 TEST(FdTableSettingTest, DefaultAndEnv)
 {
-    EXPECT_EQ(GlobalSetting::UBS_PRE_ALLOC_SYSTEM_FD_NUM, 45000u);
+    constexpr uint32_t defaultTarget = 100000;
+    EXPECT_EQ(GlobalSetting::UBS_PRE_ALLOC_SYSTEM_FD_NUM, defaultTarget);
     GlobalSetting::AddRules();
     struct Case {
         const char *env;
         uint32_t expect;
-    } cases[] = {{"0", 0}, {"70000", 70000}, {"1048576", 1048576}, {"-1", 45000}, {"1048577", 45000}};
+    } cases[] = {{"0", 0}, {"70000", 70000}, {"1048576", 1048576}, {"-1", defaultTarget}, {"1048577", defaultTarget}};
     for (const auto &c : cases) {
-        GlobalSetting::UBS_PRE_ALLOC_SYSTEM_FD_NUM = 45000;
+        GlobalSetting::UBS_PRE_ALLOC_SYSTEM_FD_NUM = defaultTarget;
         setenv("UBS_PRE_ALLOC_SYSTEM_FD_NUM", c.env, 1);
         EXPECT_EQ(GlobalSetting::LoadEnv(), UBS_OK) << "env=" << c.env;
         EXPECT_EQ(GlobalSetting::UBS_PRE_ALLOC_SYSTEM_FD_NUM, c.expect) << "env=" << c.env;
     }
     unsetenv("UBS_PRE_ALLOC_SYSTEM_FD_NUM");
-    GlobalSetting::UBS_PRE_ALLOC_SYSTEM_FD_NUM = 45000;
+    GlobalSetting::UBS_PRE_ALLOC_SYSTEM_FD_NUM = defaultTarget;
 }
