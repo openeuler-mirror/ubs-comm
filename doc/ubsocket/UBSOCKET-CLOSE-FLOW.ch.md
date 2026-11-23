@@ -266,7 +266,7 @@ flowchart TD
 | 要素 | 取值 |
 |------|------|
 | ring 槽位 | send ring 分配 `UrmaCtrlOnlyBufSize`（128B，`urma_socket_types.h:238`） |
-| 消息头 | `UrmaMessageHead`：`request_id=(fd<<32)|seq`、`sequence_no=全局 ctrl 序号`、`message_size=0`（无 payload，接收方仅消费 imm opcode） |
+| 消息头 | `UrmaMessageHead`：`sequence_no=全局 ctrl 序号`、`message_size=0`（无 payload，接收方仅消费 imm opcode） |
 | sge | src=本端 `send_buf_addr_+off`（`local_ctrl_target_seg_`），dst=对端 `rmt_recv_buf_addr_+off`（`remote_ctrl_target_seg_`） |
 | imm data | `WriteImmData{CLOSE, off/unit}` |
 | user_ctx | `SenderCRContext{CLOSE_NOTIFY, seq_no, fd, gen}`——`type=CLOSE_NOTIFY` 时第二字段为 seq_no（CQE 侧仅按 fd 释放 hold，不查 ArraySet、不做世代比对，槽位即证明） |

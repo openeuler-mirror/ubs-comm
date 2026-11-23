@@ -55,7 +55,6 @@ struct ComposeParsedSlice {
     size_t logical_offset;
     const uint8_t *inline_data; /* data slices only */
     uint64_t addr;              /* ptr slices only */
-    uint32_t flags;             /* ptr slices only */
 };
 
 class UrmaRxOps : public DataRxOps {
@@ -168,7 +167,7 @@ private:
          * Atomic and claimed with exchange(0): the batch-tail CQE and the teardown/split path
          * may race, and only one of them may return a given batch's charge. */
         std::atomic<uint16_t> held{0};
-        uint16_t next_post{0}; /* index of the first WR not yet posted */
+        uint16_t next_post{0};               /* index of the first WR not yet posted */
         std::atomic<uint32_t> held_bytes{0}; /* exact SGE bytes charged for the held batch */
     };
     static_assert(sizeof(DataSlot) <= 64, "DataSlot must fit the 64B UrmaDataSlotPool stride");
@@ -235,7 +234,6 @@ private:
     struct ComposePtrSliceInfo {
         uint64_t addr;
         uint32_t size;
-        uint32_t flags;
         size_t logical_offset;
     };
 
@@ -324,6 +322,17 @@ private:
     Result ProcessDataReached(const SocketPtr &sock, uint64_t seq_no, uint64_t write_imm) noexcept;
 
     /*
+     * Maps a 27-bit on-wire sequence number into the 64-bit logical space anchored at
+     * `consumed` (the next seq the consumer expects). Valid in-flight seqs are in
+     * [consumed, consumed + UBS_RX_MAX_IN_FLIGHT) and the window is kept well below 2^26,
+     * so the only wrap case is a wire value that falls just before `consumed` in the
+     * current epoch but is actually an early message of the next epoch. A value that is
+     * genuinely behind (stale/duplicate) or too far ahead is returned as-is and then
+     * rejected by the existing stale/window checks. Defined inline below.
+     */
+    static uint64_t ExpandSeqNo(uint64_t wireSeq, uint64_t consumed) noexcept;
+
+    /*
      * Real processing backend: validates READING -> sends POST_WRITE response -> sets
      * DATA_READY. Actors same as above.
      */
@@ -394,7 +403,8 @@ private:
      * UBS_RX_MAX_IN_FLIGHT): a seq at or beyond consumed + bound is rejected. Keep the configured
      * value above the max ctrl messages per send_buf (cap / UrmaSetting::URMA_SND_BUFF_ALLOC_UNIT, default
      * 131072/1024 = 128), otherwise the rejection path drops WRITE_IMM events that no retry
-     * path re-delivers and the send ring deadlocks.
+     * path re-delivers and the send ring deadlocks. It is also kept well below 2^26 so the
+     * 27-bit on-wire sequence number expands unambiguously into the 64-bit logical sequence.
      */
     static constexpr uint64_t INVALID_SEQ = UINT64_MAX;
 
@@ -419,6 +429,15 @@ private:
     BlockCache block_cache_;                          /* cache for zero-copy block management */
     std::unique_ptr<UrmaRxDispatcher> rx_dispatcher_; /* mode-selected RX event delivery strategy */
 };
+
+ALWAYS_INLINE uint64_t UrmaRxOps::ExpandSeqNo(uint64_t wireSeq, uint64_t consumed) noexcept
+{
+    uint64_t candidate = (consumed & ~(URMA_SEQ_WIRE_MOD - 1)) | (wireSeq & (URMA_SEQ_WIRE_MOD - 1));
+    if (candidate < consumed && (consumed - candidate) > URMA_SEQ_WIRE_HALF) {
+        candidate += URMA_SEQ_WIRE_MOD;
+    }
+    return candidate;
+}
 
 } // namespace urma
 } // namespace ubs

@@ -756,8 +756,7 @@ namespace {
 inline void WriteIdleHead(uintptr_t start_addr, uint64_t offset, uint64_t size) noexcept
 {
     auto *head = reinterpret_cast<UrmaMessageHead *>(start_addr + offset);
-    head->message_size = static_cast<uint16_t>(size);
-    head->user_ctx = 0;
+    head->ms_ctx = PackMessageSizeUserCtx(static_cast<uint32_t>(size), 0);
 }
 } // namespace
 

@@ -140,12 +140,12 @@ static uint8_t NextFdGeneration(int fd) noexcept
     if (fd < 0) {
         return 0;
     }
-    return g_fd_cqe_epochs[static_cast<uint32_t>(fd) & (kFdEpochTableSize - 1)].fetch_add(
-        1, std::memory_order_relaxed);
+    return g_fd_cqe_epochs[static_cast<uint32_t>(fd) & (kFdEpochTableSize - 1)].fetch_add(1, std::memory_order_relaxed);
 }
 
 UrmaSocket::UrmaSocket(int fd) noexcept
-    : SocketBase(fd, SocketType::SOCK_TYPE_URMA), cqe_generation_(NextFdGeneration(fd))
+    : SocketBase(fd, SocketType::SOCK_TYPE_URMA),
+      cqe_generation_(NextFdGeneration(fd))
 {
     socket_flags = 0;
 
@@ -798,9 +798,9 @@ void UrmaSocket::HandlePreWrite(const WriteImmData &imm)
         return;
     }
     auto req = reinterpret_cast<UrmaCtrlMessage *>(recv_buf_addr_ + recv_ctl_off);
-    UBS_VLOG_TRACE("urma_socket_message: socket(%d) recv req write_imm(%u:%u) req_id(%lu) seq(%lu)", raw_socket_,
+    UBS_VLOG_TRACE("urma_socket_message: socket(%d) recv req write_imm(%u:%u) seq(%lu)", raw_socket_,
                    static_cast<unsigned>(imm.ubsocket.opcode), static_cast<unsigned>(imm.ubsocket.buffer_offset),
-                   req->head.request_id, req->head.sequence_no);
+                   static_cast<unsigned long>(req->head.sequence_no));
     auto res = rdma_rx_ops->DataReached(this, req->head.sequence_no, imm.data);
     /*
      * Only genuine failures are logged. UBS_LATER_SEQ (stored out of order) and UBS_DEFERRED
@@ -838,7 +838,7 @@ void UrmaSocket::ReleasePendingTxMsgs() noexcept
         auto *head = reinterpret_cast<UrmaMessageHead *>(send_ctx->addr + (pos & cap_mask));
         /* relaxed load: teardown runs after the poller has quiesced this socket
          * (fd retired before UnInitialize), no concurrent reader/writer to pair with */
-        const auto user_ctx = __atomic_load_n(&head->user_ctx, __ATOMIC_RELAXED);
+        const auto user_ctx = UnpackUserCtx(__atomic_load_n(&head->ms_ctx, __ATOMIC_RELAXED));
         if (user_ctx != 0 && user_ctx != URMA_INLINE_USER_CTX_SENTINEL) {
             auto *block_refs_ptr = reinterpret_cast<std::vector<BlockRef> *>(user_ctx);
             for (auto &block_ref : *block_refs_ptr) {
@@ -848,7 +848,7 @@ void UrmaSocket::ReleasePendingTxMsgs() noexcept
             /* idempotency: clear the flag so a repeated walk of the same window (the
              * fallback already ran once, or the destructor runs it again) cannot
              * double-free the same block_refs */
-            __atomic_store_n(&head->user_ctx, 0, __ATOMIC_RELAXED);
+            __atomic_fetch_and(&head->ms_ctx, URMA_MS_CTX_SIZE_MASK, __ATOMIC_RELAXED);
         }
         const auto msg_size = head->message_size;
         if (msg_size == 0) {
@@ -895,7 +895,7 @@ UrmaMessageHead *UrmaSocket::ValidateAckSlot(const WriteImmData &imm, bool expec
         return nullptr;
     }
     auto *head = reinterpret_cast<UrmaMessageHead *>(send_ctx->addr + send_offset);
-    user_ctx_out = __atomic_load_n(&head->user_ctx, __ATOMIC_ACQUIRE);
+    user_ctx_out = UnpackUserCtx(__atomic_load_n(&head->ms_ctx, __ATOMIC_ACQUIRE));
     /* Slot not in flight: this message's ack was already processed and the slot
      * released, i.e. a duplicate/late ack; dropping it is correct */
     if (user_ctx_out == 0) {
@@ -955,7 +955,7 @@ void UrmaSocket::HandlePostWrite(const WriteImmData &imm)
      * cross-thread ordering with slot reuse is enforced by the ring accounting Release.
      * After Release the slot may be reused by the write thread, so head must not be
      * accessed past this point */
-    __atomic_store_n(&head->user_ctx, 0, __ATOMIC_RELAXED);
+    __atomic_fetch_and(&head->ms_ctx, URMA_MS_CTX_SIZE_MASK, __ATOMIC_RELAXED);
     if (send_ctx != nullptr && send_ctx->buf != nullptr && head->message_size > 0) {
         const uint64_t send_offset = reinterpret_cast<uintptr_t>(head) - send_ctx->addr;
         send_ctx->buf->Release(send_offset, head->message_size);
@@ -976,9 +976,9 @@ void UrmaSocket::HandleWriteInBand(const WriteImmData &imm)
         return;
     }
     auto req = reinterpret_cast<UrmaCtrlMessage *>(recv_buf_addr_ + recv_offset);
-    UBS_VLOG_TRACE("urma_socket_message: socket(%d) recv req write_imm(%u:%u) req_id(%lu) seq(%lu)", raw_socket_,
+    UBS_VLOG_TRACE("urma_socket_message: socket(%d) recv req write_imm(%u:%u) seq(%lu)", raw_socket_,
                    static_cast<unsigned>(imm.ubsocket.opcode), static_cast<unsigned>(imm.ubsocket.buffer_offset),
-                   req->head.request_id, req->head.sequence_no);
+                   static_cast<unsigned long>(req->head.sequence_no));
     auto res = urma_rx_ops->DataReached(this, req->head.sequence_no, imm.data);
     if (LIKELY(res == UBS_OK)) {
         NotifySocketReadable();
@@ -1024,7 +1024,7 @@ void UrmaSocket::HandleWriteInBandAck(const WriteImmData &imm)
      * cross-thread ordering with slot reuse is enforced by the ring accounting Release.
      * After Release the slot may be reused by the write thread, so head must not be
      * accessed past this point */
-    __atomic_store_n(&head->user_ctx, 0, __ATOMIC_RELAXED);
+    __atomic_fetch_and(&head->ms_ctx, URMA_MS_CTX_SIZE_MASK, __ATOMIC_RELAXED);
     if (send_ctx != nullptr && send_ctx->buf != nullptr && head->message_size > 0) {
         const uint64_t send_offset = reinterpret_cast<uintptr_t>(head) - send_ctx->addr;
         send_ctx->buf->Release(send_offset, head->message_size);

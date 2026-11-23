@@ -195,8 +195,8 @@ private:
  * * 64KB (default 16 -> 1MB) and send_buf occupancy <= UBS_COMPOSE_MAX_SEND_BUF_UNITS * 128B
  * (default 8 -> 1KB, including every slice header and inline payload). If any iov is outside the
  * pool the whole plan falls back to ThresholdTxPlanBuilder. The first slice type goes into
- * UrmaMessageHead::reserved (low 2 bits); every later type is carried by the previous slice's
- * `next` field.
+ * UrmaMessageHead::first_slice_type (1 bit); every later type is carried by the previous slice's
+ * `next_slice_type` field.
  */
 class ComposeTxPlanBuilder : public TxPlanBuilder {
 public:

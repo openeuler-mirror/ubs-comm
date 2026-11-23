@@ -50,9 +50,9 @@ enum class TxPlanMode : uint8_t {
 
 /* flow control mode selection (UBS_FLOW_CONTROL env, string form): "none" | "rx_fc" | "tx_rx_fc" */
 enum class FlowControlMode : uint8_t {
-    NONE = 0,    /* flow control disabled */
-    RX_FC,       /* rx credit flow control: process-level in-flight READ WR credit pool */
-    TX_RX_FC,    /* reserved for combined tx/rx flow control; not implemented yet */
+    NONE = 0, /* flow control disabled */
+    RX_FC,    /* rx credit flow control: process-level in-flight READ WR credit pool */
+    TX_RX_FC, /* reserved for combined tx/rx flow control; not implemented yet */
 };
 
 /* ctrl channel mode (UBS_CTRL_CHANNEL_MODE env, string form): "isolated" | "shared" */
@@ -61,8 +61,7 @@ enum class CtrlChannelMode : uint8_t {
     SHARED,       /* ctrl and data share the ctx send pJetties; default */
 };
 
-enum class BufShrinkMode : uint8_t
-{
+enum class BufShrinkMode : uint8_t {
     DISABLED,
     ENABLED,
 };
@@ -121,10 +120,10 @@ public:
     static uint32_t
         UBS_TX_MERGE_MAX_IOVCNT; /* merge 模式: writev 的 iov 个数超过此值则跳过 merge 回退 threshold 原始流程; range 1-65536, 默认 128 */
     static uint32_t
-        UBS_RX_MAX_IN_FLIGHT; /* rx reorder window bound: seq at or beyond consumed + this is rejected (keep > max ctrl msgs per send_buf) */
+        UBS_RX_MAX_IN_FLIGHT; /* rx reorder window bound: seq at or beyond consumed + this is rejected (keep > max ctrl msgs per send_buf; the 27-bit wire seq expands into the 64-bit logical space as long as this stays below 2^26) */
     /* setting for shared jetty pool */
     static UrmaJettyType UBS_JETTY_POOL_MODE;
-    static uint32_t UBS_JETTY_POOL_SHARED_TX_COUNT;       /* send pJetty count of the shared pool */
+    static uint32_t UBS_JETTY_POOL_SHARED_TX_COUNT; /* send pJetty count of the shared pool */
     static uint32_t UBS_JETTY_POOL_SHARED_RX_COUNT;
     /* ctrl channel mode from UBS_CTRL_CHANNEL_MODE: "isolated" | "shared" (see CtrlChannelMode).
      * ISOLATED reserves one send pJetty per ctx for control-plane WRITE_IMMs only: the shared

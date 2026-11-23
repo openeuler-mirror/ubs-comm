@@ -37,8 +37,8 @@
 #include "core/urma/urma_data_tx_ops.h"
 #include "core/urma/urma_data_tx_plan.h"
 #include "core/urma/urma_data_tx_preprocess.h"
-#include "core/urma/urma_io_buf_pool.h"
 #include "core/urma/urma_event_dispatch.h"
+#include "core/urma/urma_io_buf_pool.h"
 #include "core/urma/urma_setting.h"
 #include "core/urma/urma_socket.h"
 #include "core/urma/urma_socket_buf.h"
@@ -484,13 +484,13 @@ TEST_F(UrmaSocketTest, HandlePostWritePreservesDescriptorsWhenReleasedSlotIsReus
     constexpr uint64_t capacity = 131072;
     constexpr uint64_t messageSize = 384;
     const uint64_t newOffsets[] = {37632, 103936};
-    const uint32_t affectedPages[] = {7, 15};
+    const uint32_t affectedPages[] = {14, 30};
     for (size_t index = 0; index < 2; ++index) {
         const uint64_t newOffset = newOffsets[index];
         const uint32_t page = affectedPages[index];
         SCOPED_TRACE(page);
         const uint64_t oldOffset = newOffset + sizeof(UrmaMessageHead) + page * sizeof(PageBufferInMessage) -
-                                   offsetof(UrmaMessageHead, user_ctx);
+                                   offsetof(UrmaMessageHead, ms_ctx);
         std::vector<uint64_t> storage(capacity / sizeof(uint64_t));
         Block block(nullptr, 0, 2);
         auto sock = MakeRef<UrmaSocket>(TEST_FD);
@@ -530,13 +530,13 @@ TEST_F(UrmaSocketTest, HandlePostWritePreservesDescriptorsWhenReleasedSlotIsReus
             ASSERT_EQ(newOffset, reusedOffset);
             auto *newHead = reinterpret_cast<UrmaMessageHead *>(sock->SendCtx()->addr + reusedOffset);
             newHead->message_size = messageSize;
-            newHead->data_count = 16;
+            newHead->data_count = 32;
             newHead->user_ctx = 0;
             pages = reinterpret_cast<PageBufferInMessage *>(newHead + 1);
-            for (uint32_t i = 0; i < 16; ++i) {
-                pages[i] = {0x21000000020UL + i * 65536UL, 65504, 0xa7600};
+            for (uint32_t i = 0; i < 32; ++i) {
+                pages[i] = {0x21000000020UL + i * 65536UL, 65504};
             }
-            EXPECT_EQ(reinterpret_cast<void *>(&oldHead->user_ctx), reinterpret_cast<void *>(&pages[page].addr));
+            EXPECT_EQ(reinterpret_cast<void *>(&oldHead->ms_ctx), reinterpret_cast<void *>(&pages[page]));
         };
         WriteImmData postAck{POST_WRITE, static_cast<uint32_t>(oldOffset / UrmaSetting::URMA_SND_BUFF_ALLOC_UNIT)};
         postAck.ubsocket.seq = kSeq;
@@ -548,10 +548,9 @@ TEST_F(UrmaSocketTest, HandlePostWritePreservesDescriptorsWhenReleasedSlotIsReus
         GlobalMockObject::verify();
 
         ASSERT_NE(nullptr, pages);
-        for (uint32_t i = 0; i < 16; ++i) {
+        for (uint32_t i = 0; i < 32; ++i) {
             EXPECT_EQ(0x21000000020UL + i * 65536UL, pages[i].addr);
             EXPECT_EQ(65504U, pages[i].size);
-            EXPECT_EQ(0xa7600U, pages[i].flags);
         }
         EXPECT_EQ(1, block.nshared.load());
         EXPECT_EQ(capacity - messageSize, sock->SendCtx()->buf->Available());
@@ -568,6 +567,7 @@ TEST_F(UrmaSocketTest, StaleDuplicateAcksAreDroppedWithoutDoubleRelease)
     MOCKER(eventfd_write).stubs().will(returnValue(0));
     UrmaSocket sock(TEST_FD);
     sock.event_fd_ = 8;
+    sock.conn_buf_size_ = TEST_CAPACITY;
     auto rbTreeBuf = MakeRef<UrmaSockRbTreeBuf>(TEST_CAPACITY);
     AttachSendCtx(&sock, RefConvert<UrmaSockRbTreeBuf, UrmaSockBuf>(rbTreeBuf).Get(),
                   reinterpret_cast<uintptr_t>(g_mock_buf));
