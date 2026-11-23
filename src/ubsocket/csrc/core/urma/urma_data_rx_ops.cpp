@@ -1024,7 +1024,15 @@ Block *UrmaRxOps::AllocBlocksForReq(uint32_t total_bytes) noexcept
     auto allocator = UrmaBackend::Instance().GetAllocator();
     auto block_size = allocator->get_mini_block_size();
     auto block_capacity = static_cast<uint32_t>(block_size - sizeof(Block));
-    auto block_count = static_cast<uint16_t>((total_bytes + block_capacity - 1) / block_capacity);
+    /* 64-bit division before narrowing: a message needing more than UINT16_MAX blocks cannot be
+     * represented by multi_allocate()'s uint16 count, so fail instead of truncating the count. */
+    const uint64_t block_count64 = (static_cast<uint64_t>(total_bytes) + block_capacity - 1) / block_capacity;
+    if (UNLIKELY(block_count64 > UINT16_MAX)) {
+        UBS_VLOG_ERR("allocate for bytes(%u) needs block_count(%lu) beyond uint16 limit(%u)", total_bytes,
+                     static_cast<unsigned long>(block_count64), static_cast<unsigned>(UINT16_MAX));
+        return nullptr;
+    }
+    auto block_count = static_cast<uint16_t>(block_count64);
 
     allocator::FixedLinkedBlock *mini_block_head = nullptr;
     if (UNLIKELY(!allocator->multi_allocate(block_count, mini_block_head) || mini_block_head == nullptr)) {
