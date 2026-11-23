@@ -307,8 +307,13 @@ bool UrmaTxOps::Writable(const SocketPtr &sock) noexcept
 {
     /* here we already hold the reference by input param, use raw pointer directly,
      * to avoid increase and def ref */
-    auto urma_sock = dynamic_cast<UrmaSocket *>(sock.Get());
-    return urma_sock->send_buf_->Available() >= UrmaSetting::URMA_SND_BUFF_ALLOC_UNIT;
+    auto urma_sock = static_cast<UrmaSocket *>(sock.Get());
+    auto *send_ctx = urma_sock->SendCtx();
+    if (UNLIKELY(send_ctx == nullptr || send_ctx->buf == nullptr)) {
+        /* First write lazily allocates the send ring; a reclaimed ring is likewise writable. */
+        return true;
+    }
+    return send_ctx->buf->Available() >= UrmaSetting::URMA_SND_BUFF_ALLOC_UNIT;
 }
 
 void UrmaTxOps::CopyFromIovToSendBuf(const struct iovec *iov, int iovcnt, const std::vector<urma_sge_t> &dest) noexcept
@@ -340,11 +345,12 @@ void UrmaTxOps::SetupSgeContext(const UrmaSocketPtr &sock, uint64_t buf_offset, 
                                 SgeContext &ctx) noexcept
 {
     auto urma_sock = static_cast<UrmaSocket *>(sock.Get());
+    auto *send_ctx = urma_sock->SendCtx();
     ctx.src_sges.resize(1);
     ctx.dst_sges.resize(1);
-    ctx.src_sges[0].addr = sock->send_buf_addr_ + buf_offset;
+    ctx.src_sges[0].addr = send_ctx->addr + buf_offset;
     ctx.src_sges[0].len = static_cast<uint32_t>(alloc_size);
-    ctx.src_sges[0].tseg = sock->local_ctrl_target_seg_;
+    ctx.src_sges[0].tseg = (send_ctx->seg != nullptr) ? send_ctx->seg : sock->SendSeg();
     ctx.dst_sges[0].addr = sock->rmt_recv_buf_addr_ + buf_offset;
     ctx.dst_sges[0].len = static_cast<uint32_t>(alloc_size);
     ctx.dst_sges[0].tseg = nullptr;
@@ -359,8 +365,9 @@ ssize_t UrmaTxOps::WriteInline(const SocketPtr &sock, const iovec *iov, int iovc
 {
     /* here we already hold the reference by input param, use raw pointer directly,
      * to avoid increase and def ref */
-    auto urma_sock = dynamic_cast<UrmaSocket *>(sock.Get());
-    if (UNLIKELY(urma_sock->send_buf_ == nullptr)) {
+    auto urma_sock = static_cast<UrmaSocket *>(sock.Get());
+    SendBufCtx *send_ctx;
+    if (UNLIKELY(!urma_sock->EnsureSendBuf(send_ctx))) {
         errno = ENOTCONN;
         return -1;
     }
@@ -369,7 +376,7 @@ ssize_t UrmaTxOps::WriteInline(const SocketPtr &sock, const iovec *iov, int iovc
     auto min_bytes = URMA_ROUND_UP_TO_UNIT(URMA_INLINE_MESSAGE_CTRL_COST + 1UL, unit);
     auto max_bytes = URMA_ROUND_UP_TO_UNIT(URMA_INLINE_MESSAGE_CTRL_COST + total, unit);
     uint64_t buf_offset = 0;
-    auto real_size = urma_sock->send_buf_->Allocate(min_bytes, max_bytes, buf_offset);
+    auto real_size = send_ctx->buf->Allocate(min_bytes, max_bytes, buf_offset);
     if (real_size < min_bytes) {
         ClearWritableIfBlocked(sock);
         errno = EAGAIN;
@@ -381,7 +388,7 @@ ssize_t UrmaTxOps::WriteInline(const SocketPtr &sock, const iovec *iov, int iovc
     const size_t payload_capacity = static_cast<size_t>(real_size) - URMA_INLINE_MESSAGE_CTRL_COST;
     const size_t payload_len = (total < payload_capacity) ? total : payload_capacity;
     if (UNLIKELY(payload_len == 0)) {
-        urma_sock->send_buf_->Release(buf_offset, real_size);
+        send_ctx->buf->Release(buf_offset, real_size);
         ClearWritableIfBlocked(sock);
         errno = EAGAIN;
         return -1;
@@ -443,7 +450,7 @@ ssize_t UrmaTxOps::WriteInline(const SocketPtr &sock, const iovec *iov, int iovc
         /* Clear the in-flight flag before Release: a stale sentinel value left behind
          * after slot reuse would fool the ack's null-check */
         req->head.user_ctx = 0;
-        urma_sock->send_buf_->Release(buf_offset, real_size);
+        send_ctx->buf->Release(buf_offset, real_size);
         UBS_SLOG_ERR("[URMA_API] Urma post write_imm for seq_no: "
                      << seq_no << " request: " << ctrl_message.head.request_id << " return " << urma_ret);
         ClearWritableIfBlocked(sock);
@@ -503,7 +510,8 @@ ssize_t UrmaTxOps::WriteZeroCopy(const SocketPtr &sock, const iovec *iov, int io
                                  std::vector<BlockRef> *owned_refs) noexcept
 {
     UrmaSocketPtr urma_sock = RefStaticCast<UrmaSocket>(sock);
-    if (UNLIKELY(urma_sock->send_buf_ == nullptr)) {
+    SendBufCtx *send_ctx;
+    if (UNLIKELY(!urma_sock->EnsureSendBuf(send_ctx))) {
         delete owned_refs;
         errno = ENOTCONN;
         return -1;
@@ -531,13 +539,12 @@ ssize_t UrmaTxOps::WriteZeroCopy(const SocketPtr &sock, const iovec *iov, int io
 
     uint64_t buf_offset = 0;
     PROF_START(URMA_ALLOC_SEND_BUF);
-    if (!urma_sock->send_buf_->Allocate(need_size, buf_offset)) {
+    if (!send_ctx->buf->Allocate(need_size, buf_offset)) {
         PROF_END(URMA_ALLOC_SEND_BUF, false);
         /* Transient backpressure: the ring refills as acks return, so this is not fatal.
          * Permanent forms always have a root cause logged at ERR (beyond window / HandleErrorCqe). */
         UBS_VLOG_TRACE("socket(%d) allocate send buf with size(%lu) failed, cap(%lu) used(%lu) ava(%lu).", sock->Fd(),
-                       need_size, urma_sock->send_buf_->Capacity(), urma_sock->send_buf_->Used(),
-                       urma_sock->send_buf_->Available());
+                       need_size, send_ctx->buf->Capacity(), send_ctx->buf->Used(), send_ctx->buf->Available());
         delete block_refs_ptr;
         ClearWritableIfBlocked(sock);
         errno = EAGAIN;
@@ -572,7 +579,7 @@ ssize_t UrmaTxOps::WriteZeroCopy(const SocketPtr &sock, const iovec *iov, int io
             UBS_SLOG_ERR("WriteZeroCopy: local target seg is null, block_size_mb="
                          << std::dec << (allocator->get_block_size() >> 20U));
             head->user_ctx = 0;
-            urma_sock->send_buf_->Release(buf_offset, need_size);
+            send_ctx->buf->Release(buf_offset, need_size);
             errno = EINVAL;
             delete block_refs_ptr;
             ClearWritableIfBlocked(sock);
@@ -607,7 +614,7 @@ ssize_t UrmaTxOps::WriteZeroCopy(const SocketPtr &sock, const iovec *iov, int io
         /* Post failure never produces an ack: clear the in-flight flag before Release so
          * a stale pointer left after slot reuse cannot be misjudged by a later ack */
         head->user_ctx = 0;
-        urma_sock->send_buf_->Release(buf_offset, need_size);
+        send_ctx->buf->Release(buf_offset, need_size);
         UBS_SLOG_ERR("[URMA_API] Urma post write_imm for request: " << request_id << " return " << urma_ret);
         errno = EAGAIN;
         for (uint32_t i = 0; i < valid_count; i++) {
@@ -704,7 +711,13 @@ ssize_t UrmaTxOps::WriteCompose(const SocketPtr &sock, const iovec *iov, int iov
 {
     (void)flags;
     auto *urma_sock = dynamic_cast<UrmaSocket *>(sock.Get());
-    if (UNLIKELY(urma_sock == nullptr || urma_sock->send_buf_ == nullptr)) {
+    if (UNLIKELY(urma_sock == nullptr)) {
+        errno = ENOTCONN;
+        return -1;
+    }
+
+    SendBufCtx *send_ctx;
+    if (UNLIKELY(!urma_sock->EnsureSendBuf(send_ctx))) {
         errno = ENOTCONN;
         return -1;
     }
@@ -727,7 +740,7 @@ ssize_t UrmaTxOps::WriteCompose(const SocketPtr &sock, const iovec *iov, int iov
     const uint32_t unit = UrmaSetting::URMA_SND_BUFF_ALLOC_UNIT;
     const size_t alloc_size = URMA_ROUND_UP_TO_UNIT(bytes_to_be_copied, unit);
     uint64_t buf_offset = 0;
-    if (UNLIKELY(!urma_sock->send_buf_->Allocate(alloc_size, buf_offset))) {
+    if (UNLIKELY(!send_ctx->buf->Allocate(alloc_size, buf_offset))) {
         delete block_refs_ptr;
         ClearWritableIfBlocked(sock);
         errno = EAGAIN;
@@ -744,7 +757,7 @@ ssize_t UrmaTxOps::WriteCompose(const SocketPtr &sock, const iovec *iov, int iov
 
     ComposeEncodeCtx enc{dst, dst + sizeof(UrmaMessageHead), head, allocator, urma_sock->GetContext(), &block_refs};
     if (UNLIKELY(!EncodeComposeSlices(enc, iov, iovcnt))) {
-        urma_sock->send_buf_->Release(buf_offset, alloc_size);
+        send_ctx->buf->Release(buf_offset, alloc_size);
         delete block_refs_ptr;
         ClearWritableIfBlocked(sock);
         errno = EINVAL;
@@ -758,6 +771,7 @@ ssize_t UrmaTxOps::FinishComposeSend(const SocketPtr &sock, UrmaSocket *urma_soc
                                      size_t alloc_size, const SgeContext &sge, size_t total,
                                      std::vector<BlockRef> *&block_refs_ptr, UrmaMessageHead *head) noexcept
 {
+    auto *send_ctx = urma_sock->SendCtx();
     head->trace_time = ubsocket_get_timeNs();
     WriteImmData imm{PRE_WRITE_COMPOSE, buf_offset / UrmaSetting::URMA_SND_BUFF_ALLOC_UNIT};
     urma_rw_wr_t rw = {.src = sge.src_sg, .dst = sge.dst_sg, .target_hint = 0, .notify_data = imm.data};
@@ -774,7 +788,9 @@ ssize_t UrmaTxOps::FinishComposeSend(const SocketPtr &sock, UrmaSocket *urma_soc
         /* Post failure never produces an ack: clear the in-flight flag before Release so
          * a stale pointer left after slot reuse cannot be misjudged by a later ack */
         head->user_ctx = 0;
-        urma_sock->send_buf_->Release(buf_offset, alloc_size);
+        if (send_ctx != nullptr && send_ctx->buf != nullptr) {
+            send_ctx->buf->Release(buf_offset, alloc_size);
+        }
         if (block_refs_ptr != nullptr) {
             for (auto &ref : *block_refs_ptr) {
                 ref.block->DecRef();

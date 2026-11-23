@@ -61,6 +61,7 @@ static constexpr uint64_t TEST_CHUNK = UrmaSockBuf::kChunkSize;
 static char g_mock_buf[256 * 1024];
 static UrmaJetty *dummy_jetty_ = nullptr;      /* 文件级: 供匿名 namespace 助手函数共享 */
 static UrmaDedicatedJettyPtr dummy_dedicated_; /* dummy 物理 jetty 的 wrapper */
+static urma_target_seg_t g_test_seg{};         /* 供 lazy/eager send 分配 UT 使用 */
 
 /* all-tiny compose batches never dereference the pool; a non-null pointer passes
  * Build's pool check */
@@ -86,6 +87,29 @@ static void ReleaseAndReuseControlSlot(uint64_t offset, uint64_t size)
 {
     g_releaseRing->Release(offset, size);
     g_reuseControlSlot();
+}
+
+/* Build and install a send-buffer bundle for tests that drive the socket directly. */
+static SendBufCtx *AttachSendCtx(UrmaSocket *sock, UrmaSockBuf *ring, uintptr_t addr, urma_target_seg_t *seg = nullptr)
+{
+    auto *ctx = new SendBufCtx(UrmaSockBufPtr(ring), addr, seg);
+    const uint64_t now_sec = ubsocket_get_timeNs() / UBSOCKET_NS_TO_SEC;
+    SendBufAddrWithTime packed;
+    packed.u.address = reinterpret_cast<uint64_t>(ctx);
+    packed.u.timestamp = static_cast<uint16_t>(now_sec);
+    sock->send_buf_ctx_.store(packed.value);
+    sock->last_app_write_sec_high_.store(now_sec >> 16);
+    return ctx;
+}
+
+/* Update the packed last-write timestamp (low 16 bits + high atomic) used by the idle scan. */
+static void SetSendBufWriteSec(UrmaSocket *sock, uint64_t sec)
+{
+    SendBufAddrWithTime packed;
+    packed.value = sock->send_buf_ctx_.load();
+    packed.u.timestamp = static_cast<uint16_t>(sec);
+    sock->send_buf_ctx_.store(packed.value);
+    sock->last_app_write_sec_high_.store(sec >> 16);
 }
 
 } // namespace
@@ -132,6 +156,117 @@ TEST_F(UrmaSocketTest, InitBufs_AllocateFail_ReturnsMallocFailed)
     ASSERT_NE(nullptr, sock.Get());
     EXPECT_EQ(UBS_MALLOC_FAILED, sock->InitBufs(16));
     GlobalMockObject::verify();
+}
+
+/* 建链只申请 recv 缓冲, send 缓冲延迟到首次写再申请 */
+TEST_F(UrmaSocketTest, InitBufs_AllocatesRecvOnly_SendBufferLazy)
+{
+    MOCKER_CPP(&UrmaIoBufferPool::direct_allocate).stubs().will(invoke(MockDirectAllocate));
+    MOCKER_CPP(&UrmaIoBufferPool::direct_release).stubs().will(invoke(MockDirectRelease));
+    MOCKER_CPP(&UrmaBackend::GetAllocator).stubs().will(returnValue(&g_composePool));
+    auto sock = MakeRef<UrmaSocket>(TEST_FD);
+    ASSERT_EQ(UBS_OK, sock->InitBufs(16));
+    EXPECT_NE(0u, sock->recv_buf_addr_);
+    EXPECT_EQ(nullptr, sock->SendCtx());
+    sock->recv_buf_addr_ = 0; /* 避免析构走真实 allocator 释放 recv */
+}
+
+/* 关闭开关: 建链时立即分配 send 缓冲 (回退到 eager 行为) */
+TEST_F(UrmaSocketTest, InitBufs_SwitchDisabled_AllocatesSendEagerly)
+{
+    const bool saved = UrmaSetting::UBS_SEND_BUF_LAZY_ALLOC;
+    UrmaSetting::UBS_SEND_BUF_LAZY_ALLOC = false;
+    MOCKER_CPP(&UrmaIoBufferPool::direct_allocate).stubs().will(invoke(MockDirectAllocate));
+    MOCKER_CPP(&UrmaIoBufferPool::direct_release).stubs().will(invoke(MockDirectRelease));
+    MOCKER_CPP(&UrmaBackend::GetAllocator).stubs().will(returnValue(&g_composePool));
+    MOCKER_CPP(&UrmaIoBufferPool::get_local_target_seg).stubs().will(returnValue(&g_test_seg));
+
+    auto sock = MakeRef<UrmaSocket>(TEST_FD);
+    ASSERT_EQ(UBS_OK, sock->InitBufs(16));
+    EXPECT_NE(0u, sock->recv_buf_addr_);
+    EXPECT_NE(nullptr, sock->SendCtx());
+
+    UrmaSetting::UBS_SEND_BUF_LAZY_ALLOC = saved;
+}
+
+/* 关闭开关: 空闲 scan 不再回收 send 缓冲 */
+TEST_F(UrmaSocketTest, MaybeReleaseIdleSendBuf_DisabledBySwitch)
+{
+    const bool saved = UrmaSetting::UBS_SEND_BUF_LAZY_ALLOC;
+    UrmaSetting::UBS_SEND_BUF_LAZY_ALLOC = false;
+    auto sock = MakeRef<UrmaSocket>(TEST_FD);
+    auto *ctx = AttachSendCtx(sock.Get(), new UrmaSockRingBuf(TEST_CAPACITY), reinterpret_cast<uintptr_t>(g_mock_buf));
+
+    const uint64_t idle_ns = static_cast<uint64_t>(UrmaSetting::UBS_SEND_BUF_IDLE_RELEASE_SEC) * UBSOCKET_S_TO_NS;
+    sock->MaybeReleaseIdleSendBuf(ctx->create_time_ns + idle_ns + 100, UrmaSetting::UBS_SEND_BUF_IDLE_RELEASE_SEC);
+    EXPECT_EQ(ctx, sock->SendCtx());
+
+    UrmaSetting::UBS_SEND_BUF_LAZY_ALLOC = saved;
+}
+
+/* send 缓冲懒申请需要已建立的传输资源; 未建链/无 context 时返回失败 */
+TEST_F(UrmaSocketTest, EnsureSendBuf_WithoutContext_Fails)
+{
+    auto sock = MakeRef<UrmaSocket>(TEST_FD);
+    SendBufCtx *buf_ctx = nullptr;
+    EXPECT_FALSE(sock->EnsureSendBuf(buf_ctx));
+    EXPECT_EQ(nullptr, sock->SendCtx());
+}
+
+/* 空闲超过 UBS_SEND_BUF_IDLE_RELEASE_SEC 后回收 send 缓冲并清空指针 */
+TEST_F(UrmaSocketTest, MaybeReleaseIdleSendBuf_ReclaimsIdleSendRing)
+{
+    MOCKER_CPP(&UrmaBackend::GetAllocator).stubs().will(returnValue(&g_composePool));
+    MOCKER_CPP(&UrmaIoBufferPool::direct_release).stubs().will(invoke(MockDirectRelease));
+    auto sock = MakeRef<UrmaSocket>(TEST_FD);
+    auto *ctx = AttachSendCtx(sock.Get(), new UrmaSockRingBuf(TEST_CAPACITY), reinterpret_cast<uintptr_t>(g_mock_buf));
+
+    const uint64_t idle_ns = static_cast<uint64_t>(UrmaSetting::UBS_SEND_BUF_IDLE_RELEASE_SEC) * UBSOCKET_S_TO_NS;
+    /* now must be based on the ctx's real monotonic create_time, otherwise the creation
+     * grace check (`create_time + idle <= now`) would block the reclaim */
+    const uint64_t now = ctx->create_time_ns + idle_ns + 100;
+    sock->MaybeReleaseIdleSendBuf(now, UrmaSetting::UBS_SEND_BUF_IDLE_RELEASE_SEC);
+    EXPECT_EQ(nullptr, sock->SendCtx());
+}
+
+/* 未达到空闲窗口 (或仍有在途占用) 时不回收 */
+TEST_F(UrmaSocketTest, MaybeReleaseIdleSendBuf_KeepsRecentOrInFlightRing)
+{
+    MOCKER_CPP(&UrmaBackend::GetAllocator).stubs().will(returnValue(&g_composePool));
+    MOCKER_CPP(&UrmaIoBufferPool::direct_release).stubs().will(invoke(MockDirectRelease));
+    auto sock = MakeRef<UrmaSocket>(TEST_FD);
+    auto *ctx = AttachSendCtx(sock.Get(), new UrmaSockRingBuf(TEST_CAPACITY), reinterpret_cast<uintptr_t>(g_mock_buf));
+
+    const uint64_t idle_ns = static_cast<uint64_t>(UrmaSetting::UBS_SEND_BUF_IDLE_RELEASE_SEC) * UBSOCKET_S_TO_NS;
+    const uint32_t idle_sec = UrmaSetting::UBS_SEND_BUF_IDLE_RELEASE_SEC;
+    const uint64_t base_sec = ctx->create_time_ns / UBSOCKET_NS_TO_SEC;
+    /* 创建已超过 idle, 但最后一次写仍在 idle 窗口内: 不回收 */
+    SetSendBufWriteSec(sock.Get(), base_sec + idle_sec / 2);
+    sock->MaybeReleaseIdleSendBuf(ctx->create_time_ns + idle_ns + 100, idle_sec);
+    EXPECT_EQ(ctx, sock->SendCtx());
+
+    /* 有在途占用: 即使已空闲足够久也不回收 */
+    uint64_t offset = 0;
+    ASSERT_TRUE(sock->SendCtx()->buf->Allocate(TEST_CHUNK, offset));
+    SetSendBufWriteSec(sock.Get(), 1);
+    sock->MaybeReleaseIdleSendBuf(ctx->create_time_ns + idle_ns + 100, idle_sec);
+    EXPECT_EQ(ctx, sock->SendCtx());
+}
+
+/* 每次写都会经 EnsureSendBuf 刷新空闲计时, 活跃连接不会被误回收 */
+TEST_F(UrmaSocketTest, EnsureSendBuf_RefreshesIdleTimer)
+{
+    auto sock = MakeRef<UrmaSocket>(TEST_FD);
+    AttachSendCtx(sock.Get(), new UrmaSockRingBuf(TEST_CAPACITY), reinterpret_cast<uintptr_t>(g_mock_buf));
+    SetSendBufWriteSec(sock.Get(), 1);
+
+    SendBufCtx *buf_ctx = nullptr;
+    ASSERT_TRUE(sock->EnsureSendBuf(buf_ctx));
+    EXPECT_NE(nullptr, buf_ctx);
+    SendBufAddrWithTime packed;
+    packed.value = sock->send_buf_ctx_.load();
+    const uint64_t last_sec = (sock->last_app_write_sec_high_.load() << 16) | packed.u.timestamp;
+    EXPECT_GT(last_sec, 1U);
 }
 
 TEST_F(UrmaSocketTest, Initialize_Success_ReturnsOk)
@@ -233,10 +368,10 @@ TEST_F(UrmaSocketTest, SendAcknowledgementsReleaseAllocatedBuffer)
     MOCKER(eventfd_write).stubs().will(returnValue(0));
     UrmaSocket sock(TEST_FD);
     sock.event_fd_ = 8;
-    sock.send_buf_addr_ = reinterpret_cast<uintptr_t>(g_mock_buf);
     sock.conn_buf_size_ = TEST_CAPACITY;
     auto rbTreeBuf = MakeRef<UrmaSockRbTreeBuf>(TEST_CAPACITY);
-    sock.send_buf_ = RefConvert<UrmaSockRbTreeBuf, UrmaSockBuf>(rbTreeBuf);
+    AttachSendCtx(&sock, RefConvert<UrmaSockRbTreeBuf, UrmaSockBuf>(rbTreeBuf).Get(),
+                  reinterpret_cast<uintptr_t>(g_mock_buf));
 
     /* An ack releases the slot only when it matches the stamp in the slot head; a data
      * message's user_ctx is a real pointer */
@@ -246,31 +381,31 @@ TEST_F(UrmaSocketTest, SendAcknowledgementsReleaseAllocatedBuffer)
 
     constexpr uint64_t kPostWriteSeq = 100;
     uint64_t offset = UINT64_MAX;
-    ASSERT_TRUE(sock.send_buf_->Allocate(TEST_CHUNK, offset));
+    ASSERT_TRUE(sock.SendCtx()->buf->Allocate(TEST_CHUNK, offset));
     /* Sender-side stamping: seq/message_size/user_ctx all live in the slot head (a data
      * message's user_ctx is a real pointer) */
-    auto *dataHead = reinterpret_cast<UrmaMessageHead *>(sock.send_buf_addr_ + offset);
+    auto *dataHead = reinterpret_cast<UrmaMessageHead *>(sock.SendCtx()->addr + offset);
     dataHead->sequence_no = kPostWriteSeq;
     dataHead->message_size = TEST_CHUNK;
     dataHead->user_ctx = reinterpret_cast<uintptr_t>(refs);
     WriteImmData postAck{POST_WRITE, static_cast<uint32_t>(offset / UrmaSetting::URMA_SND_BUFF_ALLOC_UNIT)};
     postAck.ubsocket.seq = kPostWriteSeq;
     sock.HandleRecvCqe(postAck);
-    EXPECT_EQ(TEST_CAPACITY, sock.send_buf_->Available());
+    EXPECT_EQ(TEST_CAPACITY, sock.SendCtx()->buf->Available());
     EXPECT_EQ(1, block.nshared.load()); /* block_refs returned and deleted */
     EXPECT_EQ(0U, dataHead->user_ctx);  /* in-flight flag cleared; late ack dropped as slot idle */
 
     constexpr uint64_t kInBandSeq = 101;
-    ASSERT_TRUE(sock.send_buf_->Allocate(TEST_CHUNK, offset));
+    ASSERT_TRUE(sock.SendCtx()->buf->Allocate(TEST_CHUNK, offset));
     /* inline/ctrl message: user_ctx stamped with the sentinel, no block_refs */
-    auto *ctrlHead = reinterpret_cast<UrmaMessageHead *>(sock.send_buf_addr_ + offset);
+    auto *ctrlHead = reinterpret_cast<UrmaMessageHead *>(sock.SendCtx()->addr + offset);
     ctrlHead->sequence_no = kInBandSeq;
     ctrlHead->message_size = TEST_CHUNK;
     ctrlHead->user_ctx = URMA_INLINE_USER_CTX_SENTINEL;
     WriteImmData inBandAck{WRITE_IN_BAND_ACK, static_cast<uint32_t>(offset / UrmaSetting::URMA_SND_BUFF_ALLOC_UNIT)};
     inBandAck.ubsocket.seq = kInBandSeq;
     sock.HandleRecvCqe(inBandAck);
-    EXPECT_EQ(TEST_CAPACITY, sock.send_buf_->Available());
+    EXPECT_EQ(TEST_CAPACITY, sock.SendCtx()->buf->Available());
     EXPECT_EQ(0U, ctrlHead->user_ctx);
 }
 
@@ -282,10 +417,10 @@ TEST_F(UrmaSocketTest, SendAcknowledgementsRejectMismatchedOffsetAndSeq)
     MOCKER(eventfd_write).stubs().will(returnValue(0));
     UrmaSocket sock(TEST_FD);
     sock.event_fd_ = 8;
-    sock.send_buf_addr_ = reinterpret_cast<uintptr_t>(g_mock_buf);
     sock.conn_buf_size_ = TEST_CAPACITY;
     auto rbTreeBuf = MakeRef<UrmaSockRbTreeBuf>(TEST_CAPACITY);
-    sock.send_buf_ = RefConvert<UrmaSockRbTreeBuf, UrmaSockBuf>(rbTreeBuf);
+    AttachSendCtx(&sock, RefConvert<UrmaSockRbTreeBuf, UrmaSockBuf>(rbTreeBuf).Get(),
+                  reinterpret_cast<uintptr_t>(g_mock_buf));
 
     /* TEST_CAPACITY holds exactly 2 alloc units: slot 2 already starts at the end of the ring */
     const auto outOfRange = static_cast<uint32_t>(TEST_CAPACITY / UrmaSetting::URMA_SND_BUFF_ALLOC_UNIT);
@@ -293,7 +428,7 @@ TEST_F(UrmaSocketTest, SendAcknowledgementsRejectMismatchedOffsetAndSeq)
     sock.HandleRecvCqe(WriteImmData{POST_WRITE, outOfRange});
     /* 0xFFFF is the wire maximum (16-bit field): 0xFFFF * unit is far beyond the ring */
     sock.HandleRecvCqe(WriteImmData{POST_WRITE, 0xFFFF});
-    EXPECT_EQ(TEST_CAPACITY, sock.send_buf_->Available());
+    EXPECT_EQ(TEST_CAPACITY, sock.SendCtx()->buf->Available());
 
     /* Table-free dedup: identity lives in the slot head; an ack must hit both the
      * in-flight flag and the stamped seq */
@@ -302,9 +437,9 @@ TEST_F(UrmaSocketTest, SendAcknowledgementsRejectMismatchedOffsetAndSeq)
     refs->front().block = &block;
 
     uint64_t offset = UINT64_MAX;
-    ASSERT_TRUE(sock.send_buf_->Allocate(TEST_CHUNK, offset));
+    ASSERT_TRUE(sock.SendCtx()->buf->Allocate(TEST_CHUNK, offset));
     constexpr uint64_t kSeq = 7;
-    auto *head = reinterpret_cast<UrmaMessageHead *>(sock.send_buf_addr_ + offset);
+    auto *head = reinterpret_cast<UrmaMessageHead *>(sock.SendCtx()->addr + offset);
     head->sequence_no = kSeq;
     head->message_size = TEST_CHUNK;
     head->user_ctx = reinterpret_cast<uintptr_t>(refs);
@@ -319,14 +454,14 @@ TEST_F(UrmaSocketTest, SendAcknowledgementsRejectMismatchedOffsetAndSeq)
     WriteImmData misplaced{WRITE_IN_BAND_ACK, static_cast<uint32_t>(offset / UrmaSetting::URMA_SND_BUFF_ALLOC_UNIT)};
     misplaced.ubsocket.seq = kSeq;
     sock.HandleRecvCqe(misplaced);
-    EXPECT_EQ(TEST_CAPACITY - TEST_CHUNK, sock.send_buf_->Available());
+    EXPECT_EQ(TEST_CAPACITY - TEST_CHUNK, sock.SendCtx()->buf->Available());
     EXPECT_EQ(2, block.nshared.load());
 
     /* Only an ack matching the stamp releases the slot */
     WriteImmData ack{POST_WRITE, static_cast<uint32_t>(offset / UrmaSetting::URMA_SND_BUFF_ALLOC_UNIT)};
     ack.ubsocket.seq = kSeq;
     sock.HandleRecvCqe(ack);
-    EXPECT_EQ(TEST_CAPACITY, sock.send_buf_->Available());
+    EXPECT_EQ(TEST_CAPACITY, sock.SendCtx()->buf->Available());
     EXPECT_EQ(1, block.nshared.load());
 }
 
@@ -345,10 +480,10 @@ TEST_F(UrmaSocketTest, HandlePostWritePreservesDescriptorsWhenReleasedSlotIsReus
         std::vector<uint64_t> storage(capacity / sizeof(uint64_t));
         Block block(nullptr, 0, 2);
         auto sock = MakeRef<UrmaSocket>(TEST_FD);
-        sock->send_buf_addr_ = reinterpret_cast<uintptr_t>(storage.data());
         sock->conn_buf_size_ = capacity;
         auto *ring = new UrmaSockRingBuf(capacity);
-        sock->send_buf_ = new UrmaSockContinuousBuf(ring, sock->send_buf_addr_);
+        AttachSendCtx(sock.Get(), new UrmaSockContinuousBuf(ring, reinterpret_cast<uintptr_t>(storage.data())),
+                      reinterpret_cast<uintptr_t>(storage.data()));
 
         uint64_t offset = 0;
         ASSERT_TRUE(ring->Allocate(oldOffset, offset));
@@ -363,7 +498,7 @@ TEST_F(UrmaSocketTest, HandlePostWritePreservesDescriptorsWhenReleasedSlotIsReus
         ring->Release(offset, newOffset);
         ASSERT_EQ(oldOffset - newOffset, ring->Available());
 
-        auto *oldHead = reinterpret_cast<UrmaMessageHead *>(sock->send_buf_addr_ + oldOffset);
+        auto *oldHead = reinterpret_cast<UrmaMessageHead *>(sock->SendCtx()->addr + oldOffset);
         auto *refs = new std::vector<BlockRef>(1);
         refs->front().block = &block;
         /* Sender-side stamping: seq/user_ctx/message_size all live in the slot head (the
@@ -377,9 +512,9 @@ TEST_F(UrmaSocketTest, HandlePostWritePreservesDescriptorsWhenReleasedSlotIsReus
         PageBufferInMessage *pages = nullptr;
         g_reuseControlSlot = [&] {
             uint64_t reusedOffset = 0;
-            ASSERT_TRUE(sock->send_buf_->Allocate(messageSize, reusedOffset));
+            ASSERT_TRUE(sock->SendCtx()->buf->Allocate(messageSize, reusedOffset));
             ASSERT_EQ(newOffset, reusedOffset);
-            auto *newHead = reinterpret_cast<UrmaMessageHead *>(sock->send_buf_addr_ + reusedOffset);
+            auto *newHead = reinterpret_cast<UrmaMessageHead *>(sock->SendCtx()->addr + reusedOffset);
             newHead->message_size = messageSize;
             newHead->data_count = 16;
             newHead->user_ctx = 0;
@@ -405,7 +540,7 @@ TEST_F(UrmaSocketTest, HandlePostWritePreservesDescriptorsWhenReleasedSlotIsReus
             EXPECT_EQ(0xa7600U, pages[i].flags);
         }
         EXPECT_EQ(1, block.nshared.load());
-        EXPECT_EQ(capacity - messageSize, sock->send_buf_->Available());
+        EXPECT_EQ(capacity - messageSize, sock->SendCtx()->buf->Available());
     }
 }
 
@@ -419,19 +554,19 @@ TEST_F(UrmaSocketTest, StaleDuplicateAcksAreDroppedWithoutDoubleRelease)
     MOCKER(eventfd_write).stubs().will(returnValue(0));
     UrmaSocket sock(TEST_FD);
     sock.event_fd_ = 8;
-    sock.send_buf_addr_ = reinterpret_cast<uintptr_t>(g_mock_buf);
     auto rbTreeBuf = MakeRef<UrmaSockRbTreeBuf>(TEST_CAPACITY);
-    sock.send_buf_ = RefConvert<UrmaSockRbTreeBuf, UrmaSockBuf>(rbTreeBuf);
+    AttachSendCtx(&sock, RefConvert<UrmaSockRbTreeBuf, UrmaSockBuf>(rbTreeBuf).Get(),
+                  reinterpret_cast<uintptr_t>(g_mock_buf));
 
     Block block(nullptr, 0, 2);
     auto *refs = new std::vector<BlockRef>(1);
     refs->front().block = &block;
 
     uint64_t offset = UINT64_MAX;
-    ASSERT_TRUE(sock.send_buf_->Allocate(TEST_CHUNK, offset));
+    ASSERT_TRUE(sock.SendCtx()->buf->Allocate(TEST_CHUNK, offset));
     constexpr uint64_t kSeq = 42;
     /* Sender-side stamping: identity lives in the slot head, no separate registry */
-    auto *head = reinterpret_cast<UrmaMessageHead *>(sock.send_buf_addr_ + offset);
+    auto *head = reinterpret_cast<UrmaMessageHead *>(sock.SendCtx()->addr + offset);
     head->sequence_no = kSeq;
     head->message_size = TEST_CHUNK;
     head->user_ctx = reinterpret_cast<uintptr_t>(refs);
@@ -439,13 +574,13 @@ TEST_F(UrmaSocketTest, StaleDuplicateAcksAreDroppedWithoutDoubleRelease)
     WriteImmData ack{POST_WRITE, static_cast<uint32_t>(offset / UrmaSetting::URMA_SND_BUFF_ALLOC_UNIT)};
     ack.ubsocket.seq = kSeq;
     sock.HandleRecvCqe(ack);
-    EXPECT_EQ(TEST_CAPACITY, sock.send_buf_->Available());
+    EXPECT_EQ(TEST_CAPACITY, sock.SendCtx()->buf->Available());
     EXPECT_EQ(1, block.nshared.load());
 
     /* Late/duplicate ack: the slot is released (user_ctx cleared) -> dropped by the
      * null-check, no memory touched */
     sock.HandleRecvCqe(ack);
-    EXPECT_EQ(TEST_CAPACITY, sock.send_buf_->Available());
+    EXPECT_EQ(TEST_CAPACITY, sock.SendCtx()->buf->Available());
     EXPECT_EQ(1, block.nshared.load());
 }
 
@@ -461,11 +596,11 @@ TEST_F(UrmaSocketTest, StaleDuplicateAcksAreDroppedWithoutDoubleRelease)
 TEST_F(UrmaSocketTest, ReleasePendingTxMsgsReclaimsPendingBlockRefsAndSkipsSentinelAndIdleSlots)
 {
     UrmaSocket sock(TEST_FD);
-    sock.send_buf_addr_ = reinterpret_cast<uintptr_t>(g_mock_buf);
     /* The fallback walks the ring's accounting frontiers, so a ring allocator exposing
      * them is required */
     auto ringBuf = MakeRef<UrmaSockRingBuf>(TEST_CAPACITY);
-    sock.send_buf_ = RefConvert<UrmaSockRingBuf, UrmaSockBuf>(ringBuf);
+    AttachSendCtx(&sock, RefConvert<UrmaSockRingBuf, UrmaSockBuf>(ringBuf).Get(),
+                  reinterpret_cast<uintptr_t>(g_mock_buf));
 
     Block block(nullptr, 0, 2); /* 2 initial refs: 1 held by sender + 1 by the in-flight slot */
     auto *refs = new std::vector<BlockRef>(1);
@@ -474,22 +609,22 @@ TEST_F(UrmaSocketTest, ReleasePendingTxMsgsReclaimsPendingBlockRefsAndSkipsSenti
     uint64_t inlineOffset = UINT64_MAX;
     uint64_t idleOffset = UINT64_MAX;
     uint64_t dataOffset = UINT64_MAX;
-    ASSERT_TRUE(sock.send_buf_->Allocate(TEST_CHUNK, inlineOffset));
-    ASSERT_TRUE(sock.send_buf_->Allocate(TEST_CHUNK, idleOffset));
-    ASSERT_TRUE(sock.send_buf_->Allocate(TEST_CHUNK, dataOffset));
+    ASSERT_TRUE(sock.SendCtx()->buf->Allocate(TEST_CHUNK, inlineOffset));
+    ASSERT_TRUE(sock.SendCtx()->buf->Allocate(TEST_CHUNK, idleOffset));
+    ASSERT_TRUE(sock.SendCtx()->buf->Allocate(TEST_CHUNK, dataOffset));
 
-    auto *inlineHead = reinterpret_cast<UrmaMessageHead *>(sock.send_buf_addr_ + inlineOffset);
+    auto *inlineHead = reinterpret_cast<UrmaMessageHead *>(sock.SendCtx()->addr + inlineOffset);
     inlineHead->sequence_no = 1;
     inlineHead->message_size = TEST_CHUNK;
     /* inline/ctrl message: sentinel, the fallback must never dereference it */
     inlineHead->user_ctx = URMA_INLINE_USER_CTX_SENTINEL;
-    auto *idleHead = reinterpret_cast<UrmaMessageHead *>(sock.send_buf_addr_ + idleOffset);
+    auto *idleHead = reinterpret_cast<UrmaMessageHead *>(sock.SendCtx()->addr + idleOffset);
     idleHead->sequence_no = 2;
     idleHead->message_size = TEST_CHUNK;
     idleHead->user_ctx = 0; /* slot already released by an ack: skipped by the fallback */
     /* Data message placed at the chain tail: if the chained advance (message_size
      * rounded up to 64B chunks) breaks midway, the scan cannot reach it */
-    auto *dataHead = reinterpret_cast<UrmaMessageHead *>(sock.send_buf_addr_ + dataOffset);
+    auto *dataHead = reinterpret_cast<UrmaMessageHead *>(sock.SendCtx()->addr + dataOffset);
     dataHead->sequence_no = 3;
     dataHead->message_size = TEST_CHUNK;
     dataHead->user_ctx = reinterpret_cast<uintptr_t>(refs);
@@ -497,7 +632,7 @@ TEST_F(UrmaSocketTest, ReleasePendingTxMsgsReclaimsPendingBlockRefsAndSkipsSenti
     sock.ReleasePendingTxMsgs();
     EXPECT_EQ(1, block.nshared.load()); /* in-flight block_refs returned and deleted */
     /* The fallback only reclaims block_refs; slot accounting is not released per slot */
-    EXPECT_EQ(TEST_CAPACITY - 3 * TEST_CHUNK, sock.send_buf_->Available());
+    EXPECT_EQ(TEST_CAPACITY - 3 * TEST_CHUNK, sock.SendCtx()->buf->Available());
 }
 
 TEST_F(UrmaSocketTest, SegmentExchangeHelpersRejectMissingResourcesAndCommitPeer)
@@ -946,9 +1081,9 @@ static CloseTestEnv MakeBoundCloseEnv(bool withJetty = true, int fd = TEST_FD)
     CloseTestEnv env;
     env.sock = MakeRef<UrmaSocket>(fd);
     env.sock->SetSocketFlags(URMA_SOCKET_MASK_BIND_REMOTE);
-    env.sock->send_buf_addr_ = reinterpret_cast<uintptr_t>(g_mock_buf);
     env.sock->conn_buf_size_ = CloseTestEnv::SEND_BUF_SIZE;
-    env.sock->send_buf_ = new UrmaSockRingBuf(CloseTestEnv::SEND_BUF_SIZE);
+    AttachSendCtx(env.sock.Get(), new UrmaSockRingBuf(CloseTestEnv::SEND_BUF_SIZE),
+                  reinterpret_cast<uintptr_t>(g_mock_buf));
     env.sock->rmt_recv_buf_addr_ = reinterpret_cast<uintptr_t>(g_mock_buf);
     if (withJetty) {
         AttachDummyJetty(env.sock);
@@ -1199,8 +1334,8 @@ TEST_F(UrmaSocketTest, PostCloseToPeer_Behavior)
         uint64_t inflight_off = 0;
         UrmaSockRingBuf *send_buf = nullptr;
         if (c.in_flight_bytes > 0) {
-            ASSERT_TRUE(env.sock->send_buf_->Allocate(c.in_flight_bytes, inflight_off));
-            send_buf = env.sock->send_buf_.Get();
+            ASSERT_TRUE(env.sock->SendCtx()->buf->Allocate(c.in_flight_bytes, inflight_off));
+            send_buf = env.sock->SendCtx()->buf.Get();
         }
         std::thread releaser;
         if (c.release_delay_us > 0) {
@@ -1274,7 +1409,7 @@ TEST_F(UrmaSocketTest, PostCloseToPeer_SkipConditions_NoPost)
         SCOPED_TRACE("case: peer_already_closed");
         auto urma_sock = MakeRef<UrmaSocket>(TEST_FD);
         urma_sock->SetSocketFlags(URMA_SOCKET_MASK_BIND_REMOTE);
-        urma_sock->send_buf_ = new UrmaSockRingBuf(8192);
+        AttachSendCtx(urma_sock.Get(), new UrmaSockRingBuf(8192), 0);
         WriteImmData imm;
         imm.ubsocket.opcode = CLOSE;
         urma_sock->HandleRecvCqe(imm);
@@ -1293,7 +1428,7 @@ TEST_F(UrmaSocketTest, PostCloseToPeer_PeerReset_SkipsImmediatelyWithoutDrain)
 
     /* 在途占用永不释放: 未修复时会空等满 timeout (500ms) */
     uint64_t inflight_off = 0;
-    ASSERT_TRUE(env.sock->send_buf_->Allocate(1024, inflight_off));
+    ASSERT_TRUE(env.sock->SendCtx()->buf->Allocate(1024, inflight_off));
 
     g_postSendWrCalls = 0;
     UrmaApi::urma_post_jetty_send_wr_ptr = MockPostSendWrCapture;
@@ -1866,7 +2001,7 @@ TEST_F(UrmaSocketTest, ComposeAllInlineMessageStampAndAckRelease)
 
     char buf[100] = {0};
     struct iovec iov[2] = {{buf, 50}, {buf + 50, 50}};
-    const uint64_t used_before = env.sock->send_buf_->Used();
+    const uint64_t used_before = env.sock->SendCtx()->buf->Used();
     UrmaTxOps tx_ops(TEST_FD, ComposeTxPlanBuilder::Instance());
     auto sock = RefConvert<UrmaSocket, Socket>(env.sock);
     errno = 0;
@@ -1875,22 +2010,22 @@ TEST_F(UrmaSocketTest, ComposeAllInlineMessageStampAndAckRelease)
 
     WriteImmData sent{g_lastNotifyData};
     ASSERT_EQ(static_cast<uint64_t>(PRE_WRITE_COMPOSE), sent.ubsocket.opcode);
-    EXPECT_GT(env.sock->send_buf_->Used(), used_before); /* slot in flight */
+    EXPECT_GT(env.sock->SendCtx()->buf->Used(), used_before); /* slot in flight */
 
     /* before the fix user_ctx stayed 0; now the head carries the in-flight sentinel */
-    auto *head = reinterpret_cast<UrmaMessageHead *>(
-        env.sock->send_buf_addr_ + static_cast<uint64_t>(sent.ubsocket.buffer_offset) *
-                                       UrmaSetting::URMA_SND_BUFF_ALLOC_UNIT);
+    auto *head = reinterpret_cast<UrmaMessageHead *>(env.sock->SendCtx()->addr +
+                                                     static_cast<uint64_t>(sent.ubsocket.buffer_offset) *
+                                                         UrmaSetting::URMA_SND_BUFF_ALLOC_UNIT);
     EXPECT_EQ(URMA_INLINE_USER_CTX_SENTINEL, head->user_ctx);
 
     /* before the fix this ack was dropped as slot idle, Used never fell */
     WriteImmData ack{POST_WRITE, sent.ubsocket.buffer_offset, 0, TEST_FD};
     env.sock->HandleRecvCqe(ack);
-    EXPECT_EQ(used_before, env.sock->send_buf_->Used());
+    EXPECT_EQ(used_before, env.sock->SendCtx()->buf->Used());
 
     /* duplicate ack after release is discarded as slot idle */
     env.sock->HandleRecvCqe(ack);
-    EXPECT_EQ(used_before, env.sock->send_buf_->Used());
+    EXPECT_EQ(used_before, env.sock->SendCtx()->buf->Used());
 
     pre.pool = savedPool;
     pre.all_in_range = savedInRange;
@@ -1963,12 +2098,12 @@ TEST_F(UrmaSocketTest, Shutdown_Wr_SendImm_NoSendBufOccupation)
     EXPECT_EQ(URMA_OPC_SEND_IMM, static_cast<int>(g_lastWrOpcode));
     WriteImmData imm{g_lastNotifyData};
     EXPECT_EQ(SHUTDOWN, imm.ubsocket.opcode);
-    EXPECT_EQ(0U, env.sock->send_buf_->Used());
+    EXPECT_EQ(0U, env.sock->SendCtx()->buf->Used());
 
     /* WR 上屏: 发送 CQE 到达, 无本地副作用走兜底 continue, send_buf 保持 0 */
     auto cr = MakeShutdownSendCqe(0, TEST_FD, env.sock->CqeGeneration());
     UrmaBackend::Instance().HandleCqe(0, 1, &cr);
-    EXPECT_EQ(0U, env.sock->send_buf_->Used());
+    EXPECT_EQ(0U, env.sock->SendCtx()->buf->Used());
 
     ArraySet<Socket>::GetInstance().OverrideItem(TEST_FD, nullptr);
     DestroyCloseEnv(env);

@@ -21,9 +21,10 @@ namespace ubs {
 namespace urma {
 
 struct UrmaAliveConf {
-    uint32_t keepalive_time = 0;   // 连接空闲多久开始探测
-    uint32_t keepalive_intvl = 75; // 两次探测间隔
-    uint32_t keepalive_probes = 1; // 最多发多少次探测
+    uint32_t keepalive_time = 0;            // 连接空闲多久开始探测
+    uint32_t keepalive_intvl = 75;          // 两次探测间隔
+    uint32_t keepalive_probes = 1;          // 最多发多少次探测
+    uint32_t send_buf_idle_release_sec = 0; // 空闲 send buffer 回收窗口(秒), 0 表示禁用
 };
 
 class UrmaAliveInfo : public Referable {

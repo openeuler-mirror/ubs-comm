@@ -84,62 +84,164 @@ Result UrmaSocket::Initialize() noexcept
 
 Result UrmaSocket::InitBufs(uint32_t buf_kb) noexcept
 {
-    if (send_buf_ != nullptr) {
-        return UBS_OK; /* already allocated */
+    if (recv_buf_addr_ != 0) {
+        return UBS_OK; /* recv already allocated */
     }
     conn_buf_size_ = buf_kb * 1024;
     /* wire buffer_offset is a 16-bit field in alloc-unit slots: cap each ring to the addressable range */
     const uint64_t max_ring_bytes = (1ULL << 16) * UrmaSetting::URMA_SND_BUFF_ALLOC_UNIT;
-    if (conn_buf_size_ > max_ring_bytes) {
+    if (UNLIKELY(conn_buf_size_ > max_ring_bytes)) {
         UBS_SLOG_ERR("UrmaSocket: buffer size("
                      << conn_buf_size_ << ") exceeds wire offset addressing limit " << max_ring_bytes
                      << " bytes (16bit x alloc_unit=" << UrmaSetting::URMA_SND_BUFF_ALLOC_UNIT << ")");
         return UBS_ERROR;
     }
 
-    auto buffer = UrmaBackend::Instance().GetAllocator()->direct_allocate(conn_buf_size_ * 2U);
+    /* Only the recv buffer is allocated at connect time; the send buffer is allocated lazily
+     * on the first write and reclaimed after an idle period, so idle connections only pay for
+     * their recv ring. */
+    auto buffer = UrmaBackend::Instance().GetAllocator()->direct_allocate(conn_buf_size_);
     if (UNLIKELY(buffer == nullptr)) {
-        UBS_SLOG_ERR("UrmaSocket: malloc buf failed, fd=" << raw_socket_);
-        send_buf_addr_ = 0;
+        UBS_SLOG_ERR("UrmaSocket: malloc recv buf failed, fd=" << raw_socket_);
         recv_buf_addr_ = 0;
         return UBS_MALLOC_FAILED;
     }
     recv_buf_addr_ = reinterpret_cast<uintptr_t>(buffer);
-    send_buf_addr_ = recv_buf_addr_ + conn_buf_size_;
-
-    UrmaSockBuf *base_ring_buf = nullptr;
-    try {
-        base_ring_buf = new (std::nothrow) UrmaSockRingBuf(conn_buf_size_);
-    } catch (...) {
-        /* nothrow new does not suppress constructor exceptions (bad_alloc / invalid_argument) */
-        base_ring_buf = nullptr;
+    if (!UrmaSetting::UBS_SEND_BUF_LAZY_ALLOC) {
+        /* Feature disabled: keep the historical eager allocation (no idle reclaim). */
+        SendBufCtx *buf_ctx;
+        if (UNLIKELY(!EnsureSendBuf(buf_ctx))) {
+            UBS_SLOG_ERR("UrmaSocket: eager send buf alloc failed, fd=" << raw_socket_);
+            UrmaBackend::Instance().GetAllocator()->direct_release(buffer);
+            recv_buf_addr_ = 0;
+            return UBS_MALLOC_FAILED;
+        }
     }
-    if (UNLIKELY(base_ring_buf == nullptr)) {
-        UBS_SLOG_ERR("UrmaSocket: ringbuf alloc failed, fd=" << raw_socket_);
-        UrmaBackend::Instance().GetAllocator()->direct_release(buffer);
-        send_buf_addr_ = 0;
-        recv_buf_addr_ = 0;
-        return UBS_MALLOC_FAILED;
-    }
-
-    send_buf_ = new (std::nothrow) UrmaSockContinuousBuf(base_ring_buf, send_buf_addr_);
-    if (UNLIKELY(send_buf_ == nullptr)) {
-        UBS_SLOG_ERR("UrmaSocket: ringbuf alloc failed, fd=" << raw_socket_);
-        delete base_ring_buf;
-        UrmaBackend::Instance().GetAllocator()->direct_release(buffer);
-        send_buf_addr_ = 0;
-        recv_buf_addr_ = 0;
-        return UBS_MALLOC_FAILED;
-    }
+    UBS_VLOG_INFO("urma_socket fd=%d init recv buf %u KB, lazy_send=%d, send_buf_idle_release_sec=%u", raw_socket_,
+                  buf_kb, static_cast<int>(UrmaSetting::UBS_SEND_BUF_LAZY_ALLOC),
+                  static_cast<unsigned>(UrmaSetting::UBS_SEND_BUF_IDLE_RELEASE_SEC));
 
     return UBS_OK;
+}
+
+bool UrmaSocket::EnsureSendBuf(SendBufCtx *&buf_ctx) noexcept
+{
+    /* Every write path goes through EnsureSendBuf, so this is the natural place to refresh
+     * the idle-reclaim timestamp (also when the send ring already exists). */
+    const uint64_t now_ns = ubsocket_get_timeNs();
+    const uint64_t now_sec = now_ns / UBSOCKET_NS_TO_SEC;
+    /* Publish the high seconds before the packed low 16 bits: a reader observing a
+     * mismatched pair sees a newer (future) timestamp and skips reclaim, never an
+     * artificially old one that could free an in-use ring. */
+    last_app_write_sec_high_.store(now_sec >> 16, std::memory_order_relaxed);
+    SendBufAddrWithTime addr_with_time;
+    auto old_value = addr_with_time.value = send_buf_ctx_.load(std::memory_order_relaxed);
+    addr_with_time.u.timestamp = static_cast<uint16_t>(now_sec);
+    if (send_buf_ctx_.compare_exchange_strong(old_value, addr_with_time.value, std::memory_order_acq_rel,
+                                              std::memory_order_relaxed)) {
+        if (addr_with_time.u.address != 0) {
+            buf_ctx = reinterpret_cast<SendBufCtx *>(addr_with_time.u.address);
+            return true;
+        }
+    }
+
+    auto allocator = UrmaBackend::Instance().GetAllocator();
+    if (UNLIKELY(allocator == nullptr)) {
+        UBS_VLOG_WARN("allocator from backend is null.");
+        return false;
+    }
+
+    auto *buffer = allocator->direct_allocate(conn_buf_size_);
+    if (UNLIKELY(buffer == nullptr)) {
+        UBS_VLOG_WARN("socket(%d) lazy send buf alloc %u KB failed", raw_socket_, conn_buf_size_ / 1024U);
+        return false;
+    }
+    UrmaSockBuf *base = nullptr;
+    try {
+        base = new (std::nothrow) UrmaSockRingBuf(conn_buf_size_);
+    } catch (...) {
+        base = nullptr;
+    }
+    if (UNLIKELY(base == nullptr)) {
+        UBS_VLOG_WARN("create urma socket ring buffer failed.");
+        allocator->direct_release(buffer);
+        return false;
+    }
+    UrmaSockBufPtr ring = new (std::nothrow) UrmaSockContinuousBuf(base, reinterpret_cast<uintptr_t>(buffer));
+    if (UNLIKELY(ring == nullptr)) {
+        UBS_VLOG_WARN("create urma socket continuous buffer failed.");
+        delete base;
+        allocator->direct_release(buffer);
+        return false;
+    }
+    auto addr = reinterpret_cast<uintptr_t>(buffer);
+    auto *seg = allocator->get_local_target_seg(context_, addr);
+    if (UNLIKELY(seg == nullptr)) {
+        UBS_VLOG_WARN("get_local_target_seg failed.");
+        ring = nullptr;
+        allocator->direct_release(buffer);
+        return false;
+    }
+    auto ctx = new (std::nothrow) SendBufCtx(std::move(ring), addr, seg);
+    if (UNLIKELY(ctx == nullptr)) {
+        ring = nullptr;
+        allocator->direct_release(buffer);
+        return false;
+    }
+
+    buf_ctx = ctx;
+    addr_with_time.u.address = reinterpret_cast<uint64_t>(ctx);
+    send_buf_ctx_.store(addr_with_time.value, std::memory_order_release);
+    UBS_VLOG_DEBUG("socket(%d) lazy send buf allocated %u KB at 0x%lx", raw_socket_, conn_buf_size_ / 1024U,
+                   static_cast<unsigned long>(addr));
+    return true;
+}
+
+void UrmaSocket::MaybeReleaseIdleSendBuf(uint64_t now, uint32_t idle_sec) noexcept
+{
+    if (!UrmaSetting::UBS_SEND_BUF_LAZY_ALLOC || idle_sec == 0) {
+        return;
+    }
+
+    SendBufAddrWithTime addr_with_time;
+    addr_with_time.value = send_buf_ctx_.load(std::memory_order_acquire);
+    if (addr_with_time.u.address == 0) {
+        return;
+    }
+
+    auto ctx = reinterpret_cast<SendBufCtx *>(addr_with_time.u.address);
+    const uint64_t last_sec = (last_app_write_sec_high_.load(std::memory_order_relaxed) << 16) |
+                              addr_with_time.u.timestamp;
+    const uint64_t now_sec = now / UBSOCKET_NS_TO_SEC;
+    if (LIKELY(last_sec == 0 || now_sec < last_sec || now_sec - last_sec < idle_sec)) {
+        return;
+    }
+    const uint64_t create_sec = ctx->create_time_ns / UBSOCKET_NS_TO_SEC;
+    if (UNLIKELY(create_sec + idle_sec > now_sec || ctx->buf == nullptr || ctx->buf->Used() != 0)) {
+        return;
+    }
+
+    /* Still idle: detach the bundle and reclaim the ring memory. */
+    if (!send_buf_ctx_.compare_exchange_strong(addr_with_time.value, 0UL, std::memory_order_acq_rel,
+                                               std::memory_order_relaxed)) {
+        return; /* another path changed it; retry on the next scan */
+    }
+    const uintptr_t addr = ctx->addr;
+    ctx->buf = nullptr; /* release the ring wrapper */
+    delete ctx;
+    UBS_VLOG_INFO("urma_socket fd=%d idle %us, reclaim lazy send buf %u KB", raw_socket_,
+                  static_cast<unsigned>(idle_sec), conn_buf_size_ / 1024U);
+    auto *allocator = UrmaBackend::Instance().GetAllocator();
+    if (addr != 0 && allocator != nullptr) {
+        allocator->direct_release(reinterpret_cast<void *>(addr));
+    }
 }
 
 void UrmaSocket::UnInitialize() noexcept
 {
     /* Connection teardown: disconnect fallback releases pending block_refs (acks never
      * arrive on an abnormal disconnect). Must run BEFORE DeferDestroyUrmaResources()
-     * detaches send_buf_, otherwise the fallback never executes; MarkFdRetired
+     * detaches the send bundle, otherwise the fallback never executes; MarkFdRetired
      * (PostCloseToPeer) has already quiesced the poller, so this walk races with
      * nothing. */
     ReleasePendingTxMsgs();
@@ -168,12 +270,12 @@ UrmaSocket::DetachedUrmaResources UrmaSocket::DetachUrmaResources(bool include_i
     local_ctrl_target_seg_ = nullptr;
 
     if (include_io_buffers) {
-        res.send_buf = std::move(send_buf_);
-        send_buf_ = nullptr;
-        res.buffer = reinterpret_cast<void *>(recv_buf_addr_);
+        SendBufAddrWithTime addr_with_time;
+        addr_with_time.value = send_buf_ctx_.exchange(0UL, std::memory_order_acq_rel);
+        res.send_ctx = reinterpret_cast<SendBufCtx *>(addr_with_time.u.address);
+        res.recv_buffer = reinterpret_cast<void *>(recv_buf_addr_);
         recv_buf_addr_ = 0;
-        send_buf_addr_ = 0;
-        if (res.buffer != nullptr) {
+        if (res.recv_buffer != nullptr) {
             res.allocator = UrmaBackend::Instance().GetAllocator();
         }
     }
@@ -188,12 +290,20 @@ void UrmaSocket::DestroyDetachedUrmaResources(DetachedUrmaResources &&res) noexc
     }
     /* Release the detached references only after the destroy calls complete. */
     res.jetty = nullptr;
-    res.send_buf = nullptr;
     res.context = nullptr;
-    if (res.buffer != nullptr && res.allocator != nullptr) {
-        res.allocator->direct_release(res.buffer);
+    if (res.recv_buffer != nullptr && res.allocator != nullptr) {
+        res.allocator->direct_release(res.recv_buffer);
     }
-    res.buffer = nullptr;
+    if (res.send_ctx != nullptr) {
+        const uintptr_t addr = res.send_ctx->addr;
+        res.send_ctx->buf = nullptr;
+        delete res.send_ctx;
+        res.send_ctx = nullptr;
+        if (addr != 0 && res.allocator != nullptr) {
+            res.allocator->direct_release(reinterpret_cast<void *>(addr));
+        }
+    }
+    res.recv_buffer = nullptr;
     res.allocator = nullptr;
     PROF_END(UB_DESTROY_RES, true);
 }
@@ -201,7 +311,7 @@ void UrmaSocket::DestroyDetachedUrmaResources(DetachedUrmaResources &&res) noexc
 void UrmaSocket::DeferDestroyUrmaResources() noexcept
 {
     DetachedUrmaResources res = DetachUrmaResources(true);
-    if (res.jetty == nullptr && res.send_buf == nullptr && res.context == nullptr && res.buffer == nullptr) {
+    if (res.jetty == nullptr && res.send_ctx == nullptr && res.context == nullptr && res.recv_buffer == nullptr) {
         return;
     }
 
@@ -279,7 +389,7 @@ int UrmaSocket::GetLingerOpt(struct linger &value) noexcept
 Result UrmaSocket::PostCtrlOnlyNotification(IOOpcode opcode, OneSideSenderType notify) noexcept
 {
     std::lock_guard<std::mutex> guard(ctrl_mutex_);
-    if (!IsBindRemote() || jetty_ == nullptr || send_buf_ == nullptr ||
+    if (!IsBindRemote() || jetty_ == nullptr ||
         ((opcode == KEEP_ALIVE || opcode == KEEP_ALIVE_ACK) && !CanKeepAlive())) {
         return UBS_ERROR;
     }
@@ -317,8 +427,9 @@ bool UrmaSocket::PostCloseToPeer(int timeout_ms) noexcept
     UrmaBackend::Instance().MarkFdRetired(raw_socket_);
 
     /* 跳过条件: 未建链 / jetty 无效 / 对端已关 (幂等) / 连接已 reset (对端不可达,
-     * drain 空等无意义, post 必失败) / 无发送缓冲 */
-    if (!IsBindRemote() || jetty_ == nullptr || IsPeerClosed() || IsPeerReset() || send_buf_ == nullptr) {
+     * drain 空等无意义, post 必失败)。send buffer 可能已因空闲回收而不存在, 这不阻止
+     * 发送无 payload 的 CLOSE 通知。 */
+    if (!IsBindRemote() || jetty_ == nullptr || IsPeerClosed() || IsPeerReset()) {
         return false;
     }
 
@@ -345,12 +456,14 @@ bool UrmaSocket::PostCloseToPeer(int timeout_ms) noexcept
      * 再 post CLOSE)。超时兜底保证 close 不会无限阻塞。
      */
     const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(drain_ms);
-    if (drain_ms > 0 && send_buf_->Used() > 0) {
-        while (send_buf_->Used() > 0) {
+    auto *send_ctx = SendCtx();
+    auto *send_ring = (send_ctx != nullptr) ? send_ctx->buf.Get() : nullptr;
+    if (drain_ms > 0 && send_ring != nullptr && send_ring->Used() > 0) {
+        while (send_ring->Used() > 0) {
             if (std::chrono::steady_clock::now() >= deadline) {
                 UBS_VLOG_WARN("UrmaSocket(%d): PostCloseToPeer drain timeout after %ums, remaining used %lu bytes, "
                               "post CLOSE anyway",
-                              raw_socket_, drain_ms, send_buf_->Used());
+                              raw_socket_, drain_ms, send_ring->Used());
                 break;
             }
             usleep(1000); /* 1ms 轮询 */
@@ -409,7 +522,7 @@ int UrmaSocket::Shutdown(int how) noexcept
     const bool doWr = (how == SHUT_WR || how == SHUT_RDWR);
     const bool doRd = (how == SHUT_RD || how == SHUT_RDWR);
     if (doWr && !IsWriteShutdown()) {
-        if (jetty_ == nullptr || send_buf_ == nullptr) { /* 传输资源已销毁视作断链 */
+        if (jetty_ == nullptr) { /* 传输资源已销毁视作断链 */
             errno = ENOTCONN;
             return -1;
         }
@@ -612,19 +725,20 @@ void UrmaSocket::ReleasePendingTxMsgs() noexcept
      * accounting window [reclaim, alloc), walk the slots inside it chained by
      * head.message_size, and DecRef+delete the block_refs of data messages holding
      * real pointers; sentinel and cleared slots are skipped. Destruction is
-     * single-threaded and lock-free; must run before send_buf is handed to the reaper. */
-    if (send_buf_ == nullptr || send_buf_addr_ == 0) {
+     * single-threaded and lock-free; must run before the send bundle is handed to the reaper. */
+    auto *send_ctx = SendCtx();
+    if (send_ctx == nullptr || send_ctx->buf == nullptr || send_ctx->addr == 0) {
         return;
     }
     const uint64_t chunk = UrmaSockBuf::kChunkSize;
-    const uint64_t cap_mask = send_buf_->Capacity() - 1;
+    const uint64_t cap_mask = send_ctx->buf->Capacity() - 1;
     uint64_t pos = 0;
     uint64_t alloc_tail = 0;
-    if (!send_buf_->PendingWindow(pos, alloc_tail)) {
+    if (!send_ctx->buf->PendingWindow(pos, alloc_tail)) {
         return;
     }
     while (pos < alloc_tail) {
-        auto *head = reinterpret_cast<UrmaMessageHead *>(send_buf_addr_ + (pos & cap_mask));
+        auto *head = reinterpret_cast<UrmaMessageHead *>(send_ctx->addr + (pos & cap_mask));
         /* relaxed load: teardown runs after the poller has quiesced this socket
          * (fd retired before UnInitialize), no concurrent reader/writer to pair with */
         const auto user_ctx = __atomic_load_n(&head->user_ctx, __ATOMIC_RELAXED);
@@ -661,9 +775,19 @@ void UrmaSocket::ReleasePendingTxMsgs() noexcept
  * a reused slot). The write thread writes sequence_no first and then release-writes
  * user_ctx, so once the poller acquire-reads a non-empty value it must see the
  * matching seq. On failure, log, drop, and return nullptr. */
-UrmaMessageHead *UrmaSocket::ValidateAckSlot(const WriteImmData &imm, bool expect_refs,
-                                             uintptr_t &user_ctx_out) noexcept
+UrmaMessageHead *UrmaSocket::ValidateAckSlot(const WriteImmData &imm, bool expect_refs, uintptr_t &user_ctx_out,
+                                             SendBufCtx *&ctx_out) noexcept
 {
+    ctx_out = nullptr;
+    /* A late duplicate ACK may arrive after the idle scan reclaimed the lazily allocated
+     * send ring; drop it instead of dereferencing a stale address. */
+    auto *send_ctx = SendCtx();
+    if (UNLIKELY(send_ctx == nullptr || send_ctx->buf == nullptr || send_ctx->addr == 0)) {
+        UBS_VLOG_TRACE("socket(%d) drop ack: send buffer reclaimed (offset=%u)", raw_socket_,
+                       static_cast<unsigned>(imm.ubsocket.buffer_offset));
+        return nullptr;
+    }
+    ctx_out = send_ctx;
     const uint64_t send_offset =
         static_cast<uint64_t>(imm.ubsocket.buffer_offset) * UrmaSetting::URMA_SND_BUFF_ALLOC_UNIT;
     /* Out-of-range slot: reachable only when the two ends' imm layout/version mismatch
@@ -673,7 +797,7 @@ UrmaMessageHead *UrmaSocket::ValidateAckSlot(const WriteImmData &imm, bool expec
                      static_cast<unsigned long long>(send_offset));
         return nullptr;
     }
-    auto *head = reinterpret_cast<UrmaMessageHead *>(send_buf_addr_ + send_offset);
+    auto *head = reinterpret_cast<UrmaMessageHead *>(send_ctx->addr + send_offset);
     user_ctx_out = __atomic_load_n(&head->user_ctx, __ATOMIC_ACQUIRE);
     /* Slot not in flight: this message's ack was already processed and the slot
      * released, i.e. a duplicate/late ack; dropping it is correct */
@@ -708,7 +832,8 @@ UrmaMessageHead *UrmaSocket::ValidateAckSlot(const WriteImmData &imm, bool expec
 void UrmaSocket::HandlePostWrite(const WriteImmData &imm)
 {
     uintptr_t user_ctx = 0;
-    auto *head = ValidateAckSlot(imm, true, user_ctx);
+    SendBufCtx *send_ctx = nullptr;
+    auto *head = ValidateAckSlot(imm, true, user_ctx, send_ctx);
     if (head == nullptr) {
         return;
     }
@@ -734,9 +859,9 @@ void UrmaSocket::HandlePostWrite(const WriteImmData &imm)
      * After Release the slot may be reused by the write thread, so head must not be
      * accessed past this point */
     __atomic_store_n(&head->user_ctx, 0, __ATOMIC_RELAXED);
-    const uint64_t send_offset = reinterpret_cast<uintptr_t>(head) - send_buf_addr_;
-    if (send_buf_ != nullptr && head->message_size > 0) {
-        send_buf_->Release(send_offset, head->message_size);
+    if (send_ctx != nullptr && send_ctx->buf != nullptr && head->message_size > 0) {
+        const uint64_t send_offset = reinterpret_cast<uintptr_t>(head) - send_ctx->addr;
+        send_ctx->buf->Release(send_offset, head->message_size);
         NotifyWritable(); /* wake blocking writev waiters */
     }
 }
@@ -785,7 +910,8 @@ void UrmaSocket::HandleWriteInBandAck(const WriteImmData &imm)
     /* inline/ctrl messages carry no block_refs and their in-flight flag is the sentinel
      * value; once validation passes, only the slot is released */
     uintptr_t user_ctx = 0;
-    auto *head = ValidateAckSlot(imm, false, user_ctx);
+    SendBufCtx *send_ctx = nullptr;
+    auto *head = ValidateAckSlot(imm, false, user_ctx, send_ctx);
     if (head == nullptr) {
         return;
     }
@@ -802,9 +928,9 @@ void UrmaSocket::HandleWriteInBandAck(const WriteImmData &imm)
      * After Release the slot may be reused by the write thread, so head must not be
      * accessed past this point */
     __atomic_store_n(&head->user_ctx, 0, __ATOMIC_RELAXED);
-    const uint64_t send_offset = reinterpret_cast<uintptr_t>(head) - send_buf_addr_;
-    if (send_buf_ != nullptr && head->message_size > 0) {
-        send_buf_->Release(send_offset, head->message_size);
+    if (send_ctx != nullptr && send_ctx->buf != nullptr && head->message_size > 0) {
+        const uint64_t send_offset = reinterpret_cast<uintptr_t>(head) - send_ctx->addr;
+        send_ctx->buf->Release(send_offset, head->message_size);
         NotifyWritable(); /* wake blocking writev waiters */
     }
 }
@@ -844,8 +970,9 @@ Result UrmaSocket::DoExchangeSocketResources(bool send_first)
         goto CLEAN_URMA_RESOURCE;
     }
 
-    local.ex.my_send_buf.buf = send_buf_addr_;
-    local.ex.my_send_buf.size = conn_buf_size_;
+    /* send buffer is lazily allocated on first write; the peer never reads my_send_buf */
+    local.ex.my_send_buf.buf = 0;
+    local.ex.my_send_buf.size = 0;
     local.ex.my_recv_buf.buf = recv_buf_addr_;
     local.ex.my_recv_buf.size = conn_buf_size_;
     local.ex.raw_jetty_id = jetty_->RawJettyId();
@@ -868,7 +995,7 @@ Result UrmaSocket::DoExchangeSocketResources(bool send_first)
     UBS_VLOG_TRACE(
         "send buf(0x%lx, %u) recv buf(0x%lx, %u) jetty-id(eid=(%lx:%lx), uasid=%u, id=%u) "
         "seg(start_ptr=0x%lx, seg(va=0x%lx, len=%lu, attr=%x, token_id=%u), user_ctx=0x%lx, mva=0x%lx, token_id=%p",
-        send_buf_addr_, conn_buf_size_, recv_buf_addr_, conn_buf_size_, local.ex.raw_jetty_id.eid.in6.subnet_prefix,
+        0ul, 0u, recv_buf_addr_, conn_buf_size_, local.ex.raw_jetty_id.eid.in6.subnet_prefix,
         local.ex.raw_jetty_id.eid.in6.interface_id, local.ex.raw_jetty_id.uasid, local.ex.raw_jetty_id.id,
         local.pool_start_addr, local_seg->seg.ubva.va, local_seg->seg.len, local_seg->seg.attr, local_seg->seg.token_id,
         local_seg->user_ctx, local_seg->mva, local_seg->token_id);
@@ -971,14 +1098,15 @@ void UrmaSocket::PostEmptyRecvWorkerRecords(urma_target_seg_t *seg, uint32_t cou
 
 Result UrmaSocket::BuildLocalSegExInfo(UrmaSockSegExInfo &local) noexcept
 {
-    if (UNLIKELY(context_ == nullptr || jetty_ == nullptr || send_buf_ == nullptr)) {
+    if (UNLIKELY(context_ == nullptr || jetty_ == nullptr)) {
         UBS_SLOG_ERR("UrmaSocket: BuildLocalSegExInfo resource not created, fd=" << raw_socket_);
         return UBS_ERROR;
     }
 
     auto allocator = UrmaBackend::Instance().GetAllocator();
-    local.ex.my_send_buf.buf = send_buf_addr_;
-    local.ex.my_send_buf.size = conn_buf_size_;
+    /* send buffer is lazily allocated on first write; the peer never reads my_send_buf */
+    local.ex.my_send_buf.buf = 0;
+    local.ex.my_send_buf.size = 0;
     local.ex.my_recv_buf.buf = recv_buf_addr_;
     local.ex.my_recv_buf.size = conn_buf_size_;
     local.ex.raw_jetty_id = jetty_->RawJettyId();

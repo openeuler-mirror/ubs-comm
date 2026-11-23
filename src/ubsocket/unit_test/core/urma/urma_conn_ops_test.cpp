@@ -185,7 +185,6 @@ static UrmaSocketPtr MakeTestUrmaSocket(int fd = TEST_FD)
 {
     auto sock = MakeRef<UrmaSocket>(fd);
     sock->recv_buf_addr_ = 0;
-    sock->send_buf_addr_ = 0;
     sock->conn_buf_size_ = 0;
     return sock;
 }

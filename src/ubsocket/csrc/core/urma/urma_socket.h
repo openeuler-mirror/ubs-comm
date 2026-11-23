@@ -11,7 +11,9 @@
 #ifndef UBS_COMM_URMA_SOCKET_H
 #define UBS_COMM_URMA_SOCKET_H
 
+#include <atomic>
 #include <mutex>
+#include <utility>
 
 #include "core/ubsocket_socket.h"
 #include "urma_backend.h"
@@ -65,6 +67,37 @@ ALWAYS_INLINE Result SocketMaskToErrnoFlag(uint32_t conn_flag)
     return ret;
 }
 
+class UrmaSockBuf;
+class UrmaIoBufferPool;
+
+/*
+ * Per-socket send buffer bundle. Published atomically through send_buf_ctx_ so writers and
+ * the ACK path read the ring allocator, its base address and its registered target segment
+ * as one consistent snapshot; the idle scan swaps it out to reclaim the ring.
+ */
+struct SendBufCtx {
+    SendBufCtx(UrmaSockBufPtr &&bf, uintptr_t ad, urma_target_seg_t *sg) noexcept
+        : buf(std::move(bf)),
+          addr(ad),
+          seg(sg),
+          create_time_ns(ubsocket_get_timeNs())
+    {
+    }
+
+    UrmaSockBufPtr buf;            /* owning ring allocator */
+    uintptr_t addr;                /* ring base address */
+    urma_target_seg_t *seg;        /* local target segment backing the ring */
+    const uint64_t create_time_ns; /* bundle creation timestamp (diagnostics) */
+};
+
+union SendBufAddrWithTime {
+    struct {
+        uint64_t timestamp : 16;
+        uint64_t address : 48;
+    } u;
+    uint64_t value{0};
+};
+
 class UrmaSocket : public SocketBase {
 public:
     explicit UrmaSocket(int fd) noexcept;
@@ -76,6 +109,28 @@ public:
     Result Initialize() noexcept override;
     void UnInitialize() noexcept override;
     Result InitBufs(uint32_t buf_kb) noexcept;
+
+    /* Lazily allocated send buffer lifecycle.
+     * The send ring is allocated on the first write (EnsureSendBuf) and reclaimed after
+     * UBS_SEND_BUF_IDLE_RELEASE_SEC of no writes (MaybeReleaseIdleSendBuf, driven by the
+     * keepalive/idle scan thread). */
+    bool EnsureSendBuf(SendBufCtx *&buf_ctx) noexcept;
+    void MaybeReleaseIdleSendBuf(uint64_t now, uint32_t idle_sec) noexcept;
+
+    SendBufCtx *SendCtx() const noexcept
+    {
+        SendBufAddrWithTime addr_with_time;
+        addr_with_time.value = send_buf_ctx_.load(std::memory_order_acquire);
+        return reinterpret_cast<SendBufCtx *>(addr_with_time.u.address);
+    }
+
+    /* Local target segment backing the send ring; falls back to the recv segment for the
+     * legacy/test single-buffer layout. */
+    urma_target_seg_t *SendSeg() const noexcept
+    {
+        auto *ctx = SendCtx();
+        return (ctx != nullptr && ctx->seg != nullptr) ? ctx->seg : local_ctrl_target_seg_;
+    }
 
     Result CreateUrmaResources();
     void DestroyUrmaResources();
@@ -265,7 +320,8 @@ public:
      * comparison; on failure, log, drop, and return nullptr. expect_refs=true is the
      * data-message path (requires a real pointer), false the inline/ctrl path
      * (requires the sentinel) */
-    UrmaMessageHead *ValidateAckSlot(const WriteImmData &imm, bool expect_refs, uintptr_t &user_ctx_out) noexcept;
+    UrmaMessageHead *ValidateAckSlot(const WriteImmData &imm, bool expect_refs, uintptr_t &user_ctx_out,
+                                     SendBufCtx *&ctx_out) noexcept;
 
     /* Disconnect fallback: when acks no longer arrive, walk the ring's in-flight window
      * to reclaim data-message block_refs */
@@ -355,12 +411,12 @@ private:
      * across it stalls control posts and, if the waiter is a shared poller/worker, other sockets). */
     struct DetachedUrmaResources {
         UrmaAbstractJettyPtr jetty;
-        UrmaSockBufPtr send_buf;
+        SendBufCtx *send_ctx{nullptr};
         UrmaContextPtr context;
-        void *buffer{nullptr};
+        void *recv_buffer{nullptr}; /* recv buffer base */
         UrmaIoBufferPool *allocator{nullptr};
     };
-    /* Detach under ctrl_mutex_ (fast, O(1)). include_io_buffers=true also detaches send_buf_ and
+    /* Detach under ctrl_mutex_ (fast, O(1)). include_io_buffers=true also detaches the send bundle and
      * the recv/send buffer allocation (destructor path); false keeps them in place (error path). */
     DetachedUrmaResources DetachUrmaResources(bool include_io_buffers) noexcept;
     /* Destroy a detached bundle. MUST NOT be called while holding ctrl_mutex_. */
@@ -389,25 +445,25 @@ private:
         return l.l_onoff == 0 ? 0U : static_cast<uint32_t>(l.l_linger) * 1000U;
     }
 
-    UrmaAbstractJettyPtr jetty_;                        /* could be dedicated jetty or shared (virtual) jetty */
-    UrmaSockBufPtr send_buf_{nullptr};                  /* local/send buffer and remote buffer allocator */
-    UrmaContextPtr context_{nullptr};                   /* urma context this socket is bound to */
+    UrmaAbstractJettyPtr jetty_;                       /* could be dedicated jetty or shared (virtual) jetty */
+    std::atomic<uint64_t> send_buf_ctx_{0};            /* lazily allocated send ring bundle (atomic snapshot) */
+    std::atomic<uint64_t> last_app_write_sec_high_{0}; /* high seconds of the last write, paired with packed low 16 bits */
+    UrmaContextPtr context_{nullptr};                  /* urma context this socket is bound to */
     urma_target_seg_t *local_ctrl_target_seg_{nullptr}; /* local segment bound to recv sges of control WRs */
     UrmaAliveInfoPtr alive_Info_{nullptr};              /* keepalive entry registered in UrmaAliveManager */
-    uintptr_t send_buf_addr_ = 0;                       /* dedicate send buffer, i.e. not shared */
     uintptr_t recv_buf_addr_ = 0;                       /* dedicate recv buffer, i.e. not shared */
     uintptr_t rmt_recv_buf_addr_ = 0;                   /* peer recv buffer address targeted by remote write */
     uint64_t conn_id_{0};                               /* acceptor-assigned connection id, 0 means not negotiated */
     std::atomic<UrmaReadableNotifier *> readable_notifier_{nullptr}; /* poll that may deliver readable inline */
-    std::mutex ctrl_mutex_;                             /* serializes control posts with transport resource destruction */
-    uint32_t conn_buf_size_ = 0;                        /* size of dedicate send/recv buffer (same size), max size 256k */
-    std::atomic<uint32_t> reach_epoll_events_{0};       /* events reached but not yet reported to epoll_wait */
-    struct linger linger_ = {0, 0};                     /* shadow copy of SO_LINGER config */
-    urma_user_tseg_t remote_user_tseg{};                /* peer-imported user segment used by remote write */
-    std::atomic<uint16_t> socket_flags{0};              /* bitmask of URMA_SOCKET_MASK_* flags */
-    ub_trans_mode trans_mode{RM_CTP};                   /* negotiated UB transport mode */
-    uint8_t cqe_generation_{0};                         /* per-fd generation stamped into CQE user_ctx */
-    std::atomic<bool> socket_readable_ready_{false};    /* true: readable data pending, initially not readable */
+    std::mutex ctrl_mutex_;                          /* serializes control posts with transport resource destruction */
+    uint32_t conn_buf_size_ = 0;                     /* size of dedicate send/recv buffer (same size), max size 256k */
+    std::atomic<uint32_t> reach_epoll_events_{0};    /* events reached but not yet reported to epoll_wait */
+    struct linger linger_ = {0, 0};                  /* shadow copy of SO_LINGER config */
+    urma_user_tseg_t remote_user_tseg{};             /* peer-imported user segment used by remote write */
+    std::atomic<uint16_t> socket_flags{0};           /* bitmask of URMA_SOCKET_MASK_* flags */
+    ub_trans_mode trans_mode{RM_CTP};                /* negotiated UB transport mode */
+    uint8_t cqe_generation_{0};                      /* per-fd generation stamped into CQE user_ctx */
+    std::atomic<bool> socket_readable_ready_{false}; /* true: readable data pending, initially not readable */
     std::atomic<PeerCloseState> peer_close_{PeerCloseState::NONE};    /* peer side: SHUT_WR/CLOSED/RESET */
     std::atomic<LocalCloseState> local_close_{LocalCloseState::NONE}; /* local side: SHUT_WR/SHUT_RD bits */
 

@@ -31,6 +31,7 @@ constexpr uint32_t URMA_SEND_BUF_OFFSET_GRANULARITY = 8192;     /* 8K */
 constexpr uint32_t URMA_SEND_LEN_GRANULARITY = 1024;            /* 1K */
 constexpr size_t URMA_SHARED_BUF_DEFAULT_PAGE_SIZE = 16 * 1024; /* 16KB */
 constexpr uint32_t kDefaultCqPollBatch = 32;
+constexpr uint32_t UBSOCKET_NS_TO_SEC = 1000000000U;
 
 /*
  * ub_trans_mode -> URMA transport mode / tp type 的集中映射，供 UrmaSocket 与预创建资源池共用，

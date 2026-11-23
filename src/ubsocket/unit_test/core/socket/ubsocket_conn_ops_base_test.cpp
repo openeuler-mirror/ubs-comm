@@ -435,7 +435,6 @@ protected:
         ArraySet<Socket>::GetInstance().Init();
         sock_ = MakeRef<urma::UrmaSocket>(TEST_FD);
         sock_->recv_buf_addr_ = 0;
-        sock_->send_buf_addr_ = 0;
         /* production code creates it in Initialize() for async connect mode; the UT builds the
          * socket directly, so add it manually */
         sock_->pending_ops_ = new PendingConnectOps();
