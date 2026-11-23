@@ -243,7 +243,20 @@ Result Maintainer::ExpandOneBlock(FixedGlobalCache &gc, BlockMeta &meta) noexcep
     meta.state = BlockState::REGISTERING;
     pthread_spin_unlock(&gc.spinlock_aligned_);
 
-    auto result = gc.options_.expanded_callback(meta.address, SIZE_1K * meta.sizeKb, BlockExpandFlag::ADD);
+    /* Enable THP only for this block while the callback pins its pages: the fault path picks the
+     * largest THP order whose aligned window fits inside the VMA, so a block-sized VM_HUGEPAGE
+     * VMA caps the mapping at 2M on a 64K-page kernel instead of 512M. Restore MADV_NOHUGEPAGE
+     * right after so the VMA merges back and khugepaged stops scanning the pool. */
+    const uint64_t blockBytes = SIZE_1K * meta.sizeKb;
+    if (madvise(reinterpret_cast<void *>(meta.address), blockBytes, MADV_HUGEPAGE) != 0) {
+        UBS_VLOG_WARN("[IOBUF_POOL] Failed to request huge pages for block %u at 0x%lx", meta.blockIndex,
+                      meta.address);
+    }
+    auto result = gc.options_.expanded_callback(meta.address, blockBytes, BlockExpandFlag::ADD);
+    if (madvise(reinterpret_cast<void *>(meta.address), blockBytes, MADV_NOHUGEPAGE) != 0) {
+        UBS_VLOG_WARN("[IOBUF_POOL] Failed to restore huge page policy for block %u at 0x%lx", meta.blockIndex,
+                      meta.address);
+    }
     if (result != UBS_OK) {
         UBS_VLOG_ERR("[IOBUF_POOL] Failed to register block %u at 0x%lx, disable it", meta.blockIndex, meta.address);
         pthread_spin_lock(&gc.spinlock_aligned_);
