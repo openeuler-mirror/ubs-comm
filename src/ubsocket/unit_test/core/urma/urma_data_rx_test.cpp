@@ -86,7 +86,16 @@ protected:
 
         auto urma_sock = MakeRef<UrmaSocket>(TEST_FD);
         urma_sock->recv_buf_addr_ = reinterpret_cast<uintptr_t>(g_recv_buf);
-        urma_sock->send_buf_addr_ = reinterpret_cast<uintptr_t>(g_recv_buf);
+        {
+            auto *send_ctx = new SendBufCtx(UrmaSockBufPtr(new UrmaSockRingBuf(BUF_SIZE)),
+                                            reinterpret_cast<uintptr_t>(g_recv_buf), nullptr);
+            const uint64_t now_sec = ubsocket_get_timeNs() / UBSOCKET_NS_TO_SEC;
+            SendBufAddrWithTime packed;
+            packed.u.address = reinterpret_cast<uint64_t>(send_ctx);
+            packed.u.timestamp = static_cast<uint16_t>(now_sec);
+            urma_sock->send_buf_ctx_.store(packed.value);
+            urma_sock->last_app_write_sec_high_.store(now_sec >> 16);
+        }
         urma_sock->conn_buf_size_ = static_cast<uint32_t>(BUF_SIZE);
         sock_ = RefConvert<UrmaSocket, Socket>(urma_sock);
 
@@ -532,7 +541,16 @@ protected:
 
         auto urma_sock = MakeRef<UrmaSocket>(TEST_FD);
         urma_sock->recv_buf_addr_ = reinterpret_cast<uintptr_t>(g_recv_buf);
-        urma_sock->send_buf_addr_ = reinterpret_cast<uintptr_t>(g_recv_buf);
+        {
+            auto *send_ctx = new SendBufCtx(UrmaSockBufPtr(new UrmaSockRingBuf(BUF_SIZE)),
+                                            reinterpret_cast<uintptr_t>(g_recv_buf), nullptr);
+            const uint64_t now_sec = ubsocket_get_timeNs() / UBSOCKET_NS_TO_SEC;
+            SendBufAddrWithTime packed;
+            packed.u.address = reinterpret_cast<uint64_t>(send_ctx);
+            packed.u.timestamp = static_cast<uint16_t>(now_sec);
+            urma_sock->send_buf_ctx_.store(packed.value);
+            urma_sock->last_app_write_sec_high_.store(now_sec >> 16);
+        }
         urma_sock->conn_buf_size_ = static_cast<uint32_t>(BUF_SIZE);
         sock_ = RefConvert<UrmaSocket, Socket>(urma_sock);
 

@@ -102,6 +102,10 @@ public:
     static BufShrinkMode UBS_BUF_SHRINK_MODE;
     /* externalized from constants */
     static uint32_t UBS_CONNECTS_BUF_DEFAULT_KB; /* unified send/recv buffer default KB, negotiated via handshake */
+    static bool
+        UBS_SEND_BUF_LAZY_ALLOC; /* true: allocate the send ring on first write and reclaim it when idle; false: eager send allocation, no reclaim */
+    static uint32_t
+        UBS_SEND_BUF_IDLE_RELEASE_SEC; /* idle window (seconds) after which the lazily allocated send buffer is reclaimed; 0 disables */
     static uint32_t
         UBS_INLINE_DATA_THRESHOLD; /* inline budget in bytes incl. header: total <= (value - header cost) goes inline (WRITE_IN_BAND), else large path; range 256-4096 */
     static uint32_t

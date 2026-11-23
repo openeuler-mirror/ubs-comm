@@ -148,7 +148,7 @@ static urma_status_t MockPostSendWrRecordMsgs(urma_jetty_t *, urma_jfs_wr_t *wr,
 static bool ReserveSendBuf(const UrmaSocketPtr &urma_sock, uint64_t size)
 {
     uint64_t preOffset = 0;
-    const uint64_t real = urma_sock->send_buf_->Allocate(size, size, preOffset);
+    const uint64_t real = urma_sock->SendCtx()->buf->Allocate(size, size, preOffset);
     if (real == 0) {
         return false;
     }
@@ -165,7 +165,20 @@ static bool LeaveSendBufAvailable(const UrmaSocketPtr &urma_sock, uint64_t avail
     if (!ReserveSendBuf(urma_sock, SEND_BUF_SIZE - available)) {
         return false;
     }
-    return urma_sock->send_buf_->Available() == available;
+    return urma_sock->SendCtx()->buf->Available() == available;
+}
+
+/* Build and install a send-buffer bundle for tests that drive the socket directly. */
+static SendBufCtx *AttachSendCtx(UrmaSocket *sock, UrmaSockBuf *ring, uintptr_t addr, urma_target_seg_t *seg = nullptr)
+{
+    auto *ctx = new SendBufCtx(UrmaSockBufPtr(ring), addr, seg);
+    const uint64_t now_sec = ubsocket_get_timeNs() / UBSOCKET_NS_TO_SEC;
+    SendBufAddrWithTime packed;
+    packed.u.address = reinterpret_cast<uint64_t>(ctx);
+    packed.u.timestamp = static_cast<uint16_t>(now_sec);
+    sock->send_buf_ctx_.store(packed.value);
+    sock->last_app_write_sec_high_.store(now_sec >> 16);
+    return ctx;
 }
 } // namespace
 
@@ -231,11 +244,11 @@ protected:
         memset(g_send_buf, 0, sizeof(g_send_buf));
         auto urma_sock = MakeRef<UrmaSocket>(TEST_FD);
         urma_sock->event_fd_ = 42;
-        urma_sock->send_buf_addr_ = reinterpret_cast<uintptr_t>(g_send_buf);
         urma_sock->conn_buf_size_ = SEND_BUF_SIZE;
         /* CalcJfsDepth() derives the notify cadence from conn_buf_size_; keep it non-zero so
          * seq_no % (depth / 4) does not divide by zero in the mocked TX path */
-        urma_sock->send_buf_ = new (std::nothrow) UrmaSockRingBuf(SEND_BUF_SIZE);
+        AttachSendCtx(urma_sock.Get(), new (std::nothrow) UrmaSockRingBuf(SEND_BUF_SIZE),
+                      reinterpret_cast<uintptr_t>(g_send_buf));
         urma_sock->local_ctrl_target_seg_ = &g_local_tseg;
         urma_sock->jetty_ = RefStaticCast<UrmaAbstractJetty, UrmaDedicatedJetty>(dummy_dedicated_);
         urma_sock->rmt_recv_buf_addr_ = reinterpret_cast<uintptr_t>(g_send_buf);
@@ -298,8 +311,6 @@ TEST_F(UrmaTxOpsTest, WriteV_NullSendBuf_ReturnsEnotconn)
     UrmaTxOps tx(TEST_FD);
     auto urma_sock = MakeRef<UrmaSocket>(TEST_FD);
     urma_sock->event_fd_ = 42;
-    urma_sock->send_buf_ = nullptr;
-    urma_sock->send_buf_addr_ = reinterpret_cast<uintptr_t>(g_send_buf);
     urma_sock->local_ctrl_target_seg_ = &g_local_tseg;
     urma_sock->jetty_ = RefStaticCast<UrmaAbstractJetty, UrmaDedicatedJetty>(dummy_dedicated_);
     urma_sock->rmt_recv_buf_addr_ = reinterpret_cast<uintptr_t>(g_send_buf);
@@ -687,7 +698,7 @@ TEST_F(UrmaTxOpsTest, WriteV_LargeIo_PostWriteImmFail_RollsBackSlotStamp)
     EXPECT_EQ(-1, tx.WriteV(sock, &iov, 1, flags));
     EXPECT_EQ(EAGAIN, errno);
     /* 回滚完整: 槽位已 Release, 容量恢复满额 */
-    EXPECT_EQ(SEND_BUF_SIZE, urma_sock->send_buf_->Available());
+    EXPECT_EQ(SEND_BUF_SIZE, urma_sock->SendCtx()->buf->Available());
 
     /* No residual stamp: when the failed message's seq(0)/offset(0) ack arrives, the
      * slot is no longer in flight (user_ctx=0) and the ack must be dropped. Had the
@@ -698,7 +709,7 @@ TEST_F(UrmaTxOpsTest, WriteV_LargeIo_PostWriteImmFail_RollsBackSlotStamp)
     urma_sock->HandleRecvCqe(ack);
     auto *sent_block = reinterpret_cast<Block *>(g_io_mem); /* AllocIoBlock 在 g_io_mem 起始构造 Block */
     EXPECT_EQ(100, sent_block->nshared.load());
-    EXPECT_EQ(SEND_BUF_SIZE, urma_sock->send_buf_->Available());
+    EXPECT_EQ(SEND_BUF_SIZE, urma_sock->SendCtx()->buf->Available());
 }
 
 TEST_F(UrmaTxOpsTest, WriteV_LargeIo_AllocFail_ReturnsEagain)
@@ -858,8 +869,8 @@ TEST_F(UrmaTxOpsTest, WriteV_Inline_RingBufWrap_Success)
     auto urma_sock = RefConvert<Socket, UrmaSocket>(sock);
 
     uint64_t pre_offset = 0;
-    urma_sock->send_buf_->Allocate(SEND_BUF_SIZE - 64UL, pre_offset);
-    urma_sock->send_buf_->Release(pre_offset, SEND_BUF_SIZE - 64UL);
+    urma_sock->SendCtx()->buf->Allocate(SEND_BUF_SIZE - 64UL, pre_offset);
+    urma_sock->SendCtx()->buf->Release(pre_offset, SEND_BUF_SIZE - 64UL);
 
     char data[] = "abcde";
     struct iovec iov;
@@ -911,7 +922,7 @@ TEST_F(UrmaTxOpsTest, WriteV_Inline_BlockTooSmall_SendsPayloadPrefix)
     const auto ret = tx.WriteV(sock, &iov, 1, 0);
 
     EXPECT_EQ(static_cast<ssize_t>(1040), ret);
-    EXPECT_EQ(0UL, urma_sock->send_buf_->Available());
+    EXPECT_EQ(0UL, urma_sock->SendCtx()->buf->Available());
     auto *ctrl = reinterpret_cast<UrmaCtrlMessage *>(g_send_buf + (SEND_BUF_SIZE - 1088UL));
     EXPECT_EQ(1040U, ctrl->head.data_count); /* the copied prefix, never the requested total */
     EXPECT_EQ(1088U, ctrl->head.message_size);
@@ -1017,7 +1028,7 @@ TEST_F(UrmaTxOpsTest, WriteV_BlockingFd_ShortWriteReturnsPrefixAndCallerCanRetry
     auto *firstCtrl = reinterpret_cast<UrmaCtrlMessage *>(g_send_buf + preSize);
     EXPECT_EQ(0, memcmp(firstCtrl->small_io.data, data.data(), 1040U));
 
-    urmaSock->send_buf_->Release(0, preSize);
+    urmaSock->SendCtx()->buf->Release(0, preSize);
     struct iovec remainder = {data.data() + 1040U, data.size() - 1040U};
     EXPECT_EQ(482, tx.WriteV(sock, &remainder, 1, 0));
     ASSERT_EQ(2U, g_postedMsgs.size());

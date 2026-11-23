@@ -39,6 +39,8 @@ const char *FlowControlModeToStr(FlowControlMode mode)
 #define ENV_URMA_POLLER_COUNT "UBS_POLLER_COUNT"
 #define ENV_URMA_POLLER_CQ_DEPTH "UBS_POLLER_CQ_DEPTH"
 #define ENV_URMA_CONNECTS_BUF_DEFAULT_KB "UBS_CONNECTS_BUF_DEFAULT_KB"
+#define ENV_URMA_SEND_BUF_LAZY_ALLOC "UBS_SEND_BUF_LAZY_ALLOC"
+#define ENV_URMA_SEND_BUF_IDLE_RELEASE_SEC "UBS_SEND_BUF_IDLE_RELEASE_SEC"
 #define ENV_URMA_LINK_PRIORITY "UBS_LINK_PRIORITY"
 #define ENV_UBS_INLINE_DATA_THRESHOLD "UBS_INLINE_DATA_THRESHOLD"
 #define ENV_URMA_WRITE_LARGE_THRESHOLD "UBS_WRITE_LARGE_THRESHOLD"
@@ -81,6 +83,8 @@ uint32_t UrmaSetting::UBS_KEEPALIVE_PROBES = 1;
 
 BufShrinkMode UrmaSetting::UBS_BUF_SHRINK_MODE = BufShrinkMode::ENABLED;
 uint32_t UrmaSetting::UBS_CONNECTS_BUF_DEFAULT_KB = 128;
+bool UrmaSetting::UBS_SEND_BUF_LAZY_ALLOC = true;
+uint32_t UrmaSetting::UBS_SEND_BUF_IDLE_RELEASE_SEC = 30;
 uint32_t UrmaSetting::UBS_INLINE_DATA_THRESHOLD =
     2048; /* inline budget in bytes (incl. header); effective dispatch threshold = value - URMA_INLINE_MESSAGE_CTRL_COST (default 2048-48=2000, the historical behavior) */
 uint32_t UrmaSetting::UBS_WRITE_LARGE_THRESHOLD =
@@ -146,6 +150,8 @@ void UrmaSetting::Init() noexcept
         {"UBS_POLLER_CQ_DEPTH", std::to_string(UBS_POLLER_CQ_DEPTH)},
         {ENV_UBS_BUF_SHRINK_ENABLE, UBS_BUF_SHRINK_MODE == BufShrinkMode::ENABLED ? "1" : "0"},
         {"UBS_CONNECTS_BUF_DEFAULT_KB", std::to_string(UBS_CONNECTS_BUF_DEFAULT_KB)},
+        {"UBS_SEND_BUF_LAZY_ALLOC", UBS_SEND_BUF_LAZY_ALLOC ? "true" : "false"},
+        {"UBS_SEND_BUF_IDLE_RELEASE_SEC", std::to_string(UBS_SEND_BUF_IDLE_RELEASE_SEC)},
         {"UBS_INLINE_DATA_THRESHOLD", std::to_string(UBS_INLINE_DATA_THRESHOLD)},
         {"UBS_DIRECT_IO_ENABLE", GlobalSetting::UBS_DIRECT_IO_ENABLE ? "true" : "false"},
         {"UBS_WRITE_LARGE_THRESHOLD", std::to_string(UBS_WRITE_LARGE_THRESHOLD)},
@@ -181,6 +187,8 @@ void UrmaSetting::AddRules()
                                {ENV_URMA_POLLER_COUNT, false, 1, 16},
                                {ENV_URMA_POLLER_CQ_DEPTH, false, 4096, UINT32_MAX},
                                {ENV_URMA_CONNECTS_BUF_DEFAULT_KB, false, 4, 256},
+                               {ENV_URMA_SEND_BUF_LAZY_ALLOC, false, 0, 1},
+                               {ENV_URMA_SEND_BUF_IDLE_RELEASE_SEC, false, 0, 86400},
                                {ENV_URMA_LINK_PRIORITY, false, UBSOCKET_LINK_PRIORITY_NOT_SET, URMA_MAX_PRIORITY},
                                {ENV_UBS_INLINE_DATA_THRESHOLD, false, 256, 4096},
                                {ENV_URMA_WRITE_LARGE_THRESHOLD, false, 0, 1024},
@@ -249,6 +257,12 @@ Result UrmaSetting::LoadEnv()
             UBS_VLOG_WARN("UBS_CONNECTS_BUF_DEFAULT_KB=%u is not a power of two, rounded down to %u", raw_kb, pow2_kb);
         }
         UBS_CONNECTS_BUF_DEFAULT_KB = pow2_kb;
+    }
+    if (GS::GetEnvAndValidate(ENV_URMA_SEND_BUF_LAZY_ALLOC, int64_env_value)) {
+        UBS_SEND_BUF_LAZY_ALLOC = (int64_env_value != 0);
+    }
+    if (GS::GetEnvAndValidate(ENV_URMA_SEND_BUF_IDLE_RELEASE_SEC, int64_env_value)) {
+        UBS_SEND_BUF_IDLE_RELEASE_SEC = static_cast<uint32_t>(int64_env_value);
     }
     if (GS::GetEnvAndValidate(ENV_URMA_LINK_PRIORITY, int64_env_value)) {
         UBS_LINK_PRIORITY = static_cast<int8_t>(int64_env_value);

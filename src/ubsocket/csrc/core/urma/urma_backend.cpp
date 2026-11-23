@@ -276,6 +276,8 @@ Result UrmaBackend::InitKeepAliveManager()
     conf.keepalive_time = UrmaSetting::UBS_KEEPALIVE_TIME;
     conf.keepalive_intvl = UrmaSetting::UBS_KEEPALIVE_INTVL;
     conf.keepalive_probes = UrmaSetting::UBS_KEEPALIVE_PROBES;
+    conf.send_buf_idle_release_sec = UrmaSetting::UBS_SEND_BUF_LAZY_ALLOC ? UrmaSetting::UBS_SEND_BUF_IDLE_RELEASE_SEC :
+                                                                            0;
     Result result = tmp_alive_manager->Init(conf);
     if (result != UBS_OK) {
         UBS_VLOG_ERR("Failed to initialize urma context pool, result: %d", result);

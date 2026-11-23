@@ -169,7 +169,6 @@ protected:
         dedicatedJetty_ = MakeRef<UrmaDedicatedJetty>(jetty_);
 
         sock_ = MakeRef<UrmaSocket>(TEST_FD);
-        sock_->send_buf_addr_ = 0x1000;
         sock_->recv_buf_addr_ = 0x2000;
         sock_->conn_buf_size_ = 4096 * 1024;
         sock_->jetty_ = RefStaticCast<UrmaAbstractJetty, UrmaDedicatedJetty>(dedicatedJetty_);

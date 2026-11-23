@@ -148,9 +148,15 @@ static ProbeTestEnv MakeProbeReadySocket(int fd = TEST_FD)
     ProbeTestEnv env;
     env.sock = MakeRef<UrmaSocket>(fd);
     env.sock->recv_buf_addr_ = 0;
-    env.sock->send_buf_addr_ = reinterpret_cast<uintptr_t>(g_mock_buf);
     env.sock->conn_buf_size_ = ProbeTestEnv::SEND_BUF_SIZE;
-    env.sock->send_buf_ = new UrmaSockRingBuf(ProbeTestEnv::SEND_BUF_SIZE);
+    auto *send_ctx = new SendBufCtx(UrmaSockBufPtr(new UrmaSockRingBuf(ProbeTestEnv::SEND_BUF_SIZE)),
+                                    reinterpret_cast<uintptr_t>(g_mock_buf), nullptr);
+    const uint64_t now_sec = ubsocket_get_timeNs() / UBSOCKET_NS_TO_SEC;
+    SendBufAddrWithTime packed;
+    packed.u.address = reinterpret_cast<uint64_t>(send_ctx);
+    packed.u.timestamp = static_cast<uint16_t>(now_sec);
+    env.sock->send_buf_ctx_.store(packed.value);
+    env.sock->last_app_write_sec_high_.store(now_sec >> 16);
     env.sock->rmt_recv_buf_addr_ = reinterpret_cast<uintptr_t>(g_mock_buf);
     AttachDummyJetty(env.sock);
     env.sock->SetSocketFlags(URMA_SOCKET_MASK_BIND_REMOTE);
@@ -409,7 +415,7 @@ TEST_F(UrmaAliveManagerTest, SendResponse_PostsKeepAliveAckImm)
     EXPECT_EQ(1, g_postSendWrCalls.load());
     const WriteImmData imm{g_lastNotifyData.load()};
     EXPECT_EQ(static_cast<uint64_t>(IOOpcode::KEEP_ALIVE_ACK), imm.ubsocket.opcode);
-    EXPECT_EQ(0u, env.sock->send_buf_->Used()); /* SEND_IMM 零 payload, 不占 send_buf */
+    EXPECT_EQ(0u, env.sock->SendCtx()->buf->Used()); /* SEND_IMM 零 payload, 不占 send_buf */
     DestroyProbeEnv(env);
 }
 
@@ -443,7 +449,7 @@ TEST_F(UrmaAliveManagerTest, SendProbe_PostFail_ReturnsErrorStillCounts)
     UrmaApi::urma_post_jetty_send_wr_ptr = MockPostSendWrFail;
     EXPECT_EQ(UBS_ERROR, mgr->SendProbePacket(RefConvert<UrmaSocket, Socket>(env.sock).Get()));
     EXPECT_EQ(1u, env.sock->alive_Info_->GetProbesSent()); /* 计数先于 post, 失败不回退 */
-    EXPECT_EQ(0u, env.sock->send_buf_->Used()); /* 零 payload 未分配槽, 失败也无槽需回滚 */
+    EXPECT_EQ(0u, env.sock->SendCtx()->buf->Used());       /* 零 payload 未分配槽, 失败也无槽需回滚 */
     UrmaApi::urma_post_jetty_send_wr_ptr = MockPostSendWrCapture;
     DestroyProbeEnv(env);
 }
@@ -684,12 +690,12 @@ TEST_F(UrmaAliveManagerTest, HandleCqe_ProbeSendDone_ZeroPayloadNoCtrlSlot)
 
     /* 真实发一个探测包: 零 payload SEND_IMM, 不占 send_buf */
     ASSERT_EQ(UBS_OK, mgr->SendProbePacket(RefConvert<UrmaSocket, Socket>(env.sock).Get()));
-    ASSERT_EQ(0u, env.sock->send_buf_->Used());
+    ASSERT_EQ(0u, env.sock->SendCtx()->buf->Used());
 
     /* 发送完成 CQE 到达: 无本地副作用走兜底 continue, send_buf 仍为 0 */
     auto cr = MakeSenderCtrlDoneCqe(KEEP_ALIVE_PROBE, 0, TEST_FD, env.sock->CqeGeneration());
     UrmaBackend::Instance().HandleCqe(0, 1, &cr);
-    EXPECT_EQ(0u, env.sock->send_buf_->Used());
+    EXPECT_EQ(0u, env.sock->SendCtx()->buf->Used());
 
     ArraySet<Socket>::GetInstance().OverrideItem(TEST_FD, nullptr);
     DestroyProbeEnv(env);
@@ -822,24 +828,41 @@ TEST_F(UrmaAliveManagerTest, CheckSocket_TimestampBoundaries_OnlyExpiredConnecti
 
 TEST_F(UrmaAliveManagerTest, PostCtrlOnlyNotification_MissingResources_ReturnsErrorWithoutAllocation)
 {
-    constexpr int MISSING_RESOURCE_COUNT = 3;
+    /* send_buf_ is intentionally NOT a required resource: control notifications are
+     * zero-payload SEND_WITH_IMM and must still work after the lazily allocated send
+     * ring has been reclaimed by the idle scan. */
+    constexpr int MISSING_RESOURCE_COUNT = 2;
     for (int missing = 0; missing < MISSING_RESOURCE_COUNT; ++missing) {
         auto env = MakeProbeReadySocket();
         if (missing == 0) {
             env.sock->socket_flags.store(0);
-        } else if (missing == 1) {
-            env.sock->jetty_ = nullptr;
         } else {
-            env.sock->send_buf_ = nullptr;
+            env.sock->jetty_ = nullptr;
         }
         EXPECT_EQ(UBS_ERROR, env.sock->PostCtrlOnlyNotification(KEEP_ALIVE, KEEP_ALIVE_PROBE));
         EXPECT_EQ(UBS_ERROR, env.sock->PostCtrlOnlyNotification(KEEP_ALIVE_ACK, KEEP_ALIVE_PROBE));
         EXPECT_EQ(0, g_postSendWrCalls.load());
-        if (env.sock->send_buf_ != nullptr) {
-            EXPECT_EQ(0u, env.sock->send_buf_->Used());
+        if (env.sock->SendCtx() != nullptr) {
+            EXPECT_EQ(0u, env.sock->SendCtx()->buf->Used());
         }
         DestroyProbeEnv(env);
     }
+    GlobalMockObject::verify();
+}
+
+TEST_F(UrmaAliveManagerTest, CheckSocket_ReclaimsIdleSendBuffer)
+{
+    auto mgr = MakeRef<UrmaAliveManager>();
+    mgr->options = MakeConf(0, 0, 0);
+    mgr->options.send_buf_idle_release_sec = 30;
+    auto env = MakeProbeReadySocket();
+
+    const uint64_t idle_ns = 30ULL * UBSOCKET_S_TO_NS;
+    const uint64_t now = env.sock->SendCtx()->create_time_ns + idle_ns + 100;
+    mgr->CheckSocket(env.sock.Get(), now);
+    EXPECT_EQ(nullptr, env.sock->SendCtx());
+
+    DestroyProbeEnv(env);
     GlobalMockObject::verify();
 }
 
