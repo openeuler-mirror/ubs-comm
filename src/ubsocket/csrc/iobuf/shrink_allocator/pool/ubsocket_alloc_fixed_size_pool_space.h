@@ -46,9 +46,12 @@ public:
             }
 
             start_ = candidate;
-            /* Request transparent huge pages before registering with the NIC. */
-            if (madvise(result, spaceSizeBytes, MADV_HUGEPAGE) != 0) {
-                UBS_VLOG_WARN("[IOBUF_POOL] Failed to request huge pages for pool, errno(%d)", errno);
+            /* Keep the reserved VMA out of THP: on a 64K-page kernel the fault path picks the
+             * largest THP order whose aligned window fits inside the VMA, and a GB-scale
+             * VM_HUGEPAGE VMA always fits a 512M PMD window. Expansion re-enables THP per
+             * block so the largest fitting order stays 2M. */
+            if (madvise(result, spaceSizeBytes, MADV_NOHUGEPAGE) != 0) {
+                UBS_VLOG_WARN("[IOBUF_POOL] Failed to exclude pool from huge pages, errno(%d)", errno);
             }
 #ifdef ENABLE_OPEN_EULER
             madvise(reinterpret_cast<void *>(start_), spaceSizeBytes, MADV_FCMA_ENABLE);
