@@ -738,6 +738,7 @@ urma_jfs_cfg_t UrmaContext::CreateJfsCfg(uint32_t queueDepth, urma_transport_mod
     }
 
     cfg.flag.bs.order_type = URMA_DEF_ORDER;
+    cfg.flag.bs.error_suspend = 1;
     cfg.trans_mode = transMode;
     cfg.depth = queueDepth;
     cfg.max_sge = device_->DeviceAttributes().dev_cap.max_jfs_sge;
@@ -961,6 +962,23 @@ void UrmaJetty::Destroy() noexcept
 
     raw_target_jetty_ = nullptr;
     raw_jetty_ = nullptr;
+}
+
+Result UrmaJetty::MarkError() noexcept
+{
+    if (UNLIKELY(raw_jetty_ == nullptr || !UrmaApi::IsLoaded())) {
+        return UBS_ERROR;
+    }
+    urma_jetty_attr_t attr = {};
+    attr.mask = JETTY_STATE;
+    attr.state = URMA_JETTY_STATE_ERROR;
+    const urma_status_t st = UrmaApi::urma_modify_jetty(raw_jetty_, &attr);
+    if (UNLIKELY(st != URMA_SUCCESS)) {
+        UBS_VLOG_WARN("[URMA_API] Failed to mark jetty(%u) ERROR, status(%d), errno(%d)", jetty_id_,
+                      static_cast<int>(st), errno);
+        return UBS_ERROR;
+    }
+    return UBS_OK;
 }
 
 Result UrmaJetty::ImportRemoteJetty(urma_jetty_id_t &jettyId, uint32_t &token) noexcept

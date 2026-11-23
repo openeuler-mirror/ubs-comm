@@ -535,6 +535,11 @@ public:
      */
     void Destroy() noexcept;
 
+    /**
+     * @brief Move the raw jetty to ERROR state so the hardware flushes in-flight WRs
+     */
+    Result MarkError() noexcept;
+
     urma_jetty_t *Handle() const noexcept;
 
     /**

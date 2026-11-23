@@ -11,6 +11,10 @@
 #ifndef UBS_COMM_URMA_ABSTRACT_JETTY_POOL_H
 #define UBS_COMM_URMA_ABSTRACT_JETTY_POOL_H
 
+#include <functional>
+#include <string>
+#include <vector>
+
 #include "urma_jetty_abstract.h"
 #include "urma_jetty_types.h"
 
@@ -83,6 +87,49 @@ public:
      * @param jetty  [in] jetty got from @see GetJetty(), null is allowed and does nothing
      */
     virtual void ReleaseJetty(const UrmaAbstractJettyPtr &jetty) noexcept = 0;
+
+    /**
+     * @brief Snapshot the send-slot status for observability (the stat command footer)
+     *
+     * The dedicated mode owns no shared slots, so the default reports an empty snapshot;
+     *
+     * @param ctxs [out] one entry per bucket, in bucket order
+     * @param rows [out] one entry per send slot
+     *
+     * @return true if the pool exists and the snapshot was taken, false when the pool is not
+     * initialized (the caller then omits the footer)
+     */
+    virtual bool CollectPoolStat(std::vector<UrmaJettyPoolCtxInfo> &ctxs,
+                                 std::vector<UrmaJettyPoolStatRow> &rows) noexcept
+    {
+        (void)ctxs;
+        (void)rows;
+        return true; /* dedicated mode: per-connection jetties, no shared-slot rows */
+    }
+
+    /*
+     * Callback for every drained error CR of DrainFlushedJetty. It is invoked synchronously on
+     * the caller's thread only.
+     */
+    using DrainCrHandler = std::function<void(urma_cr_t *, const UrmaContextPtr &)>;
+
+    /**
+     * @brief Drain the outstanding send WQEs of a flushed pooled send jetty
+     *
+     * Only the shared pool implements the drain — dedicated send jets own no slot to rebuild
+     * and their flushes are fully covered by the default no-op.
+     *
+     * @param ctx            [in] the ctx the flushed jetty belongs to (as polled by the caller)
+     * @param jetty_id       [in] cr.local_id of the flushed jetty
+     * @param on_drained_cr  [in] callback invoked for each routable drained error CR
+     */
+    virtual void DrainFlushedJetty(const UrmaContextPtr &ctx, uint32_t jetty_id,
+                                   const DrainCrHandler &on_drained_cr) noexcept
+    {
+        (void)ctx;
+        (void)jetty_id;
+        (void)on_drained_cr; /* dedicated mode: nothing pooled to drain */
+    }
 
 protected:
     /**

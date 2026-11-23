@@ -146,8 +146,8 @@ private:
 
     Result InitDevNullFd();
 
-    Result HandleCqe(uint32_t flags, int cr_count, urma_cr_t *cr);
-    void HandleErrorCqe(urma_cr_t *cr);
+    Result HandleCqe(uint32_t flags, int cr_count, urma_cr_t *cr, const UrmaContextPtr &ctx);
+    void HandleErrorCqe(urma_cr_t *cr, const UrmaContextPtr &ctx);
     /* SenderCRContext.seq_no is only 30 bits; UINT32_MAX means it was not decoded from
      * user_ctx, which keeps it distinct from a legitimate 0 */
     static constexpr uint32_t INVALID_CR_SEQ_NO = UINT32_MAX;

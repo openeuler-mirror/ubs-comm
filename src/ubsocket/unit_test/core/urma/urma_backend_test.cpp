@@ -604,7 +604,7 @@ TEST_F(UrmaBreakConnectionTest, HandleErrorCqe_BreakingStatuses_PreservePathCool
         MOCKER_CPP(&LibcApi::shutdown).expects(once()).will(returnValue(0));
         MOCKER_CPP(&UrmaSocket::NotifySocketReadable).expects(once()).will(returnValue(0));
 
-        backend_->HandleErrorCqe(&cr);
+        backend_->HandleErrorCqe(&cr, nullptr);
         EXPECT_EQ(SOCK_STAT_BROKEN, sock->State());
         EXPECT_EQ(22u, backend_->TakeBrokenConnId(11));
         EXPECT_EQ(cases[i].expected_cooling_mask, UrmaJettyPathPool::CooledMask(dst_ip));
@@ -626,13 +626,13 @@ TEST_F(UrmaBackendTest, HandleCqeIgnoresUnsupportedOrMissingSockets)
     crs[3].status = URMA_CR_SUCCESS;
     crs[3].opcode = URMA_CR_OPC_WRITE_WITH_IMM;
     crs[3].user_ctx = SenderCRContext{CTRL_DATA_REQUEST, 0, 778, 0}.value; /* fd 未注册, gen 任意 */
-    EXPECT_EQ(UBS_OK, backend_->HandleCqe(0, 4, crs));
+    EXPECT_EQ(UBS_OK, backend_->HandleCqe(0, 4, crs, nullptr));
 
     urma_cr_t error{};
     error.status = URMA_CR_LOC_OPERATION_ERR;
-    backend_->HandleErrorCqe(&error);
+    backend_->HandleErrorCqe(&error, nullptr);
     error.user_ctx = SenderCRContext{READ_DATA_REQUEST, 1, 779, 0}.value; /* fd 未注册, gen 任意 */
-    backend_->HandleErrorCqe(&error);
+    backend_->HandleErrorCqe(&error, nullptr);
 }
 
 TEST_F(UrmaBackendTest, HandleCqeDispatchesValidSocketAndErrorPaths)
@@ -665,16 +665,16 @@ TEST_F(UrmaBackendTest, HandleCqeDispatchesValidSocketAndErrorPaths)
     crs[2].user_ctx = ReceiverCRContext(0).value;
     WriteImmData imm{CLOSE, 0, 0, fd, urmaSocket->CqeGeneration()};
     crs[2].imm_data = imm.data;
-    EXPECT_EQ(UBS_OK, backend_->HandleCqe(0, 3, crs));
+    EXPECT_EQ(UBS_OK, backend_->HandleCqe(0, 3, crs, nullptr));
 
     urma_cr_t error{};
     error.user_ctx = SenderCRContext{CTRL_DATA_REQUEST, 5, fd, urmaSocket->CqeGeneration()}.value;
     error.status = URMA_CR_LOC_LEN_ERR;
-    backend_->HandleErrorCqe(&error);
+    backend_->HandleErrorCqe(&error, nullptr);
     EXPECT_FALSE(urmaSocket->IsPeerReset());
 
     error.status = URMA_CR_LOC_OPERATION_ERR;
-    backend_->HandleErrorCqe(&error);
+    backend_->HandleErrorCqe(&error, nullptr);
     EXPECT_TRUE(urmaSocket->IsClosed());
     urmaSocket->jetty_ = nullptr;
     dedicatedJetty = nullptr; /* 释放 wrapper, 物理 dummy 剩测试自持的一份引用 */
@@ -706,7 +706,7 @@ TEST_F(UrmaBackendTest, RecvImmediateRoutesFdZero)
     cr.user_ctx = 0;                                 /* pool WR: 走 imm.fd 路由 */
     WriteImmData imm{CLOSE, 0, 0, fd, urmaSocket->CqeGeneration()};
     cr.imm_data = imm.data;
-    EXPECT_EQ(UBS_OK, backend_->HandleCqe(0, 1, &cr));
+    EXPECT_EQ(UBS_OK, backend_->HandleCqe(0, 1, &cr, nullptr));
 
     urmaSocket->jetty_ = nullptr;
     dedicatedJetty = nullptr; /* 释放 wrapper, 物理 dummy 剩测试自持的一份引用 */
@@ -755,13 +755,13 @@ TEST_F(UrmaBackendTest, HandleCqeDropsStaleGenerationCqes)
     crs[2].flag.bs.s_r = 0;
     crs[2].opcode = URMA_CR_OPC_SEND_WITH_IMM;
     crs[2].user_ctx = SenderCRContext{SHUTDOWN_NOTIFY, 2, fd, staleGen}.value;
-    EXPECT_EQ(UBS_OK, backend_->HandleCqe(0, 3, crs));
+    EXPECT_EQ(UBS_OK, backend_->HandleCqe(0, 3, crs, nullptr));
 
     /* 错误 CQE 分支: gen 不匹配丢弃, 不推进 socket 状态 */
     urma_cr_t staleErr{};
     staleErr.status = URMA_CR_LOC_LEN_ERR;
     staleErr.user_ctx = SenderCRContext{CTRL_DATA_REQUEST, 5, fd, staleGen}.value;
-    backend_->HandleErrorCqe(&staleErr);
+    backend_->HandleErrorCqe(&staleErr, nullptr);
     EXPECT_FALSE(urmaSocket->IsPeerReset());
     EXPECT_FALSE(urmaSocket->IsClosed());
 
@@ -798,7 +798,7 @@ TEST_F(UrmaBackendTest, CqeGenerationStaysWithinEightBitsAcrossFdReuse)
     cr.status = URMA_CR_SUCCESS;
     cr.flag.bs.s_r = 0;
     cr.user_ctx = SenderCRContext{READ_DATA_REQUEST, 1, fd, sock->CqeGeneration()}.value;
-    EXPECT_EQ(UBS_OK, backend_->HandleCqe(0, 1, &cr));
+    EXPECT_EQ(UBS_OK, backend_->HandleCqe(0, 1, &cr, nullptr));
     sock->jetty_ = nullptr;
     dedicatedJetty = nullptr; /* 释放 wrapper, 物理 dummy 剩测试自持的一份引用 */
     free(dummyJetty);
@@ -1002,7 +1002,7 @@ TEST_F(UrmaBackendTest, HandleCqe_SameFdReadDoneBatch_UsesSocketCache)
                                           urmaSocket->CqeGeneration()}
                              .value;
     }
-    EXPECT_EQ(UBS_OK, backend_->HandleCqe(0, 4, crs));
+    EXPECT_EQ(UBS_OK, backend_->HandleCqe(0, 4, crs, nullptr));
 
     urmaSocket->jetty_ = nullptr;
     dedicatedJetty = nullptr;

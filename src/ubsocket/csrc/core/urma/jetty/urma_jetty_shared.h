@@ -40,7 +40,7 @@ namespace urma {
  *            v                                                  v
  *     [ send pJetty #0 ] [ send pJetty #1 ] ...                    [ recv pJetty ]
  *      shared jfs; per-jetty post cadence                           shared jfr; peer CQEs routed by
- *      forces a local CQE every period-th post                      the sender-stamped dst_fd in
+ *      forces a local CQE every period-th post
  *      so the shared jfs drains                                     WRITE_IMM
  *
  * Notes:
@@ -113,6 +113,11 @@ public:
     ALWAYS_INLINE uint32_t CtrlToken() const noexcept
     {
         return ctrl_recv_jetty_ != nullptr ? ctrl_recv_jetty_->Token() : 0;
+    }
+
+    ALWAYS_INLINE uint32_t SendJettyId() const noexcept
+    {
+        return slots_.data != nullptr && slots_.data->jetty != nullptr ? slots_.data->jetty->JettyId() : 0;
     }
 
     ALWAYS_INLINE void Destroy() noexcept override

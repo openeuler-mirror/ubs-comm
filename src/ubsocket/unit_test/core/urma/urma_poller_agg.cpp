@@ -84,7 +84,7 @@ urma_jfc_t *MockCreateJfc(urma_context_t *, urma_jfc_cfg_t *)
     return &g_createdJfc[g_createdJfcCount++];
 }
 
-ock::ubs::Result HandleCqe(uint32_t, int count, urma_cr_t *)
+ock::ubs::Result HandleCqe(uint32_t, int count, urma_cr_t *, const UrmaContextPtr &)
 {
     ++g_handlerCount;
     g_handlerCqeCount += static_cast<uint32_t>(count);
@@ -400,7 +400,7 @@ TEST_F(UrmaPollerAggTest, Shared_BusyPollDispatchesUntilStopped)
 {
     UrmaSharedJfcAggPollerWithThread poller;
     poller.jfc_vector_ = {jfc1_};
-    poller.cqe_handler_ = [&poller](uint32_t, int, urma_cr_t *) {
+    poller.cqe_handler_ = [&poller](uint32_t, int, urma_cr_t *, const UrmaContextPtr &) {
         ++g_handlerCount;
         poller.stopping_ = true;
         return UBS_OK;
@@ -478,6 +478,12 @@ TEST_F(UrmaPollerAggTest, PollerSet_CreateDedicatedPollerAndSelectJfc)
     UrmaJfcPtr selected;
     EXPECT_EQ(UBS_OK, pollers.SelectJfc(context_, selected));
     EXPECT_NE(nullptr, selected.Get());
+    auto *firstJfc = selected->Handle();
+    EXPECT_EQ(UBS_OK, pollers.SelectJfc(context_, selected));
+    EXPECT_NE(nullptr, selected.Get());
+    /* per-jetty creation in the shared pool relies on this round-robin to spread jetties
+     * across all jfcs of the ctx when UBS_POLLER_COUNT > 1 */
+    EXPECT_NE(firstJfc, selected->Handle());
     EXPECT_EQ(2u, g_createdJfcCount);
 }
 

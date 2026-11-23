@@ -213,6 +213,11 @@ protected:
         dummy_jetty_ = static_cast<UrmaJetty *>(malloc(sizeof(UrmaJetty)));
         memset(dummy_jetty_, 0, sizeof(UrmaJetty));
         dummy_jetty_->ref_count_ = 1;
+        /* UrmaJetty::PostSendWr now rejects a null raw handle before reaching the mocked SDK
+         * entry. Give the dummy a non-null handle: the post mocks ignore it, but the guard needs
+         * it to let the send path under test run. */
+        static urma_jetty_t dummy_raw_jetty = {};
+        dummy_jetty_->raw_jetty_ = &dummy_raw_jetty;
         dummy_dedicated_ = MakeRef<UrmaDedicatedJetty>(UrmaJettyPtr(dummy_jetty_));
 
         MOCKER(::eventfd).stubs().will(returnValue(TEST_FD));

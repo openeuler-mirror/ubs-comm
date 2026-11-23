@@ -133,6 +133,9 @@ static void AttachDummyJetty(const UrmaSocketPtr &sock)
     dummy_jetty_ = static_cast<UrmaJetty *>(malloc(sizeof(UrmaJetty)));
     memset(dummy_jetty_, 0, sizeof(UrmaJetty));
     dummy_jetty_->ref_count_ = 1;
+    /* UrmaJetty::PostSendWr rejects a null raw handle before reaching the mocked SDK entry. */
+    static urma_jetty_t dummy_raw_jetty = {};
+    dummy_jetty_->raw_jetty_ = &dummy_raw_jetty;
     dummy_dedicated_ = MakeRef<UrmaDedicatedJetty>(UrmaJettyPtr(dummy_jetty_));
     sock->jetty_ = RefStaticCast<UrmaAbstractJetty, UrmaDedicatedJetty>(dummy_dedicated_);
 }
@@ -635,7 +638,7 @@ TEST_F(UrmaAliveManagerTest, HandleCqe_KeepAliveImm_RespondsAckAndRefreshesActiv
 
     auto cr = MakeRecvImmCqe(IOOpcode::KEEP_ALIVE, TEST_FD, env.sock->CqeGeneration());
     g_postSendWrCalls.store(0);
-    UrmaBackend::Instance().HandleCqe(0, 1, &cr);
+    UrmaBackend::Instance().HandleCqe(0, 1, &cr, nullptr);
 
     EXPECT_EQ(1, g_postSendWrCalls.load()); /* 回了 ACK */
     const WriteImmData ackImm{g_lastNotifyData.load()};
@@ -661,7 +664,7 @@ TEST_F(UrmaAliveManagerTest, HandleCqe_KeepAliveAckImm_ResetsProbes)
 
     auto cr = MakeRecvImmCqe(IOOpcode::KEEP_ALIVE_ACK, TEST_FD, env.sock->CqeGeneration());
     g_postSendWrCalls.store(0);
-    UrmaBackend::Instance().HandleCqe(0, 1, &cr);
+    UrmaBackend::Instance().HandleCqe(0, 1, &cr, nullptr);
 
     EXPECT_EQ(0, g_postSendWrCalls.load()); /* ACK 不再触发回包 */
     EXPECT_EQ(0u, env.sock->GetAliveInfo()->GetProbesSent());
@@ -686,7 +689,7 @@ TEST_F(UrmaAliveManagerTest, HandleCqe_ProbeSendDone_ZeroPayloadNoCtrlSlot)
 
     /* 发送完成 CQE 到达: 无本地副作用走兜底 continue, send_buf 仍为 0 */
     auto cr = MakeSenderCtrlDoneCqe(KEEP_ALIVE_PROBE, 0, TEST_FD, env.sock->CqeGeneration());
-    UrmaBackend::Instance().HandleCqe(0, 1, &cr);
+    UrmaBackend::Instance().HandleCqe(0, 1, &cr, nullptr);
     EXPECT_EQ(0u, env.sock->send_buf_->Used());
 
     ArraySet<Socket>::GetInstance().OverrideItem(TEST_FD, nullptr);
@@ -708,7 +711,7 @@ TEST_F(UrmaAliveManagerTest, HandleCqe_CtrlDataRequestDone_DoesNotRefreshActiveT
     ArraySet<Socket>::GetInstance().OverrideItem(TEST_FD, RefConvert<UrmaSocket, Socket>(sock).Get());
 
     auto cr = MakeSenderCtrlDoneCqe(OneSideSenderType::CTRL_DATA_REQUEST, 7, TEST_FD, sock->CqeGeneration());
-    UrmaBackend::Instance().HandleCqe(0, 1, &cr);
+    UrmaBackend::Instance().HandleCqe(0, 1, &cr, nullptr);
     EXPECT_EQ(stale, sock->GetAliveInfo()->GetLastActiveTime());
 
     UrmaBackend::Instance().UnInitKeepAliveManager();
@@ -730,7 +733,7 @@ TEST_F(UrmaAliveManagerTest, HandleCqe_KeepAliveDisabled_RespondsButNoRefresh)
 
     auto cr = MakeRecvImmCqe(IOOpcode::KEEP_ALIVE, TEST_FD, env.sock->CqeGeneration());
     g_postSendWrCalls.store(0);
-    UrmaBackend::Instance().HandleCqe(0, 1, &cr);
+    UrmaBackend::Instance().HandleCqe(0, 1, &cr, nullptr);
 
     EXPECT_EQ(1, g_postSendWrCalls.load());                          /* ACK 仍回 */
     EXPECT_EQ(stale, env.sock->GetAliveInfo()->GetLastActiveTime()); /* 不刷新 */

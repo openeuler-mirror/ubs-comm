@@ -137,7 +137,7 @@ static int g_pollJfcSeqPos = 0;
 static int g_pollJfcSeq[8] = {0};
 static int g_pollJfcSeqLen = 0;
 
-static ock::ubs::Result MockCqeHandler(uint32_t, int crCount, urma_cr_t *)
+static ock::ubs::Result MockCqeHandler(uint32_t, int crCount, urma_cr_t *, const UrmaContextPtr &)
 {
     g_cqeHandlerCalls++;
     g_cqeHandlerLastCnt = crCount;
