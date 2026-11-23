@@ -40,7 +40,7 @@ private:
 
 /* ---- PRE_WRITE_COMPOSE parsing / materialization helpers ---- */
 
-/* Walks the slice chain (first type in head.reserved low 2 bits, then each slice's next).
+/* Walks the slice chain (first type in head.first_slice_type, then each slice's next).
  * msg_size is the control message size carried by the head; parsing is bounded by it (not by the
  * whole recv ring) and the accumulated logical payload is capped by the protocol maximum. */
 bool ParseComposeChain(const uint8_t *base, uint32_t buf_size, uint64_t recv_offset, uint32_t msg_size,
@@ -53,7 +53,7 @@ bool ParseComposeChain(const uint8_t *base, uint32_t buf_size, uint64_t recv_off
     const auto *end = base + recv_offset + msg_size;
     const auto *head = reinterpret_cast<const UrmaMessageHead *>(base + recv_offset);
     const uint8_t *p = base + recv_offset + sizeof(UrmaMessageHead);
-    uint8_t type = static_cast<uint8_t>(head->reserved & 0x3U);
+    uint8_t type = static_cast<uint8_t>(head->first_slice_type);
 
     total_logical = 0;
     slices.clear();
@@ -93,10 +93,9 @@ bool ParseComposeChain(const uint8_t *base, uint32_t buf_size, uint64_t recv_off
             slice.size = desc.size;
             slice.logical_offset = total_logical;
             slice.addr = desc.addr;
-            slice.flags = desc.flags;
             p += sizeof(desc);
             total_logical += desc.size;
-            type = static_cast<uint8_t>(desc.next);
+            type = static_cast<uint8_t>(desc.next_slice_type);
         } else {
             return false;
         }
@@ -357,7 +356,6 @@ void UrmaRxOps::ReleaseAllSlots() noexcept
     }
 }
 
-
 Result UrmaRxOps::FcTryPostReadChain(const SocketPtr &sock, DataSlot &slot, uint32_t *grantedOut) noexcept
 {
     if (grantedOut != nullptr) {
@@ -577,6 +575,7 @@ void UrmaRxOps::FcAbortRead(uint64_t seq_no) noexcept
 Result UrmaRxOps::ProcessDataReached(const SocketPtr &sock, uint64_t seq_no, uint64_t write_imm) noexcept
 {
     uint64_t consumed = consume_seq_no_.load(std::memory_order_acquire);
+    seq_no = ExpandSeqNo(seq_no, consumed);
     if (seq_no < consumed) {
         UBS_VLOG_WARN("socket(%d) data reached seq(%lu) below consumed consumed(%lu) max(%lu)", sock->Fd(), seq_no,
                       consumed);
@@ -1016,10 +1015,10 @@ Result UrmaRxOps::IssueReadRequest(const SocketPtr &sock, uint64_t seq_no, uint6
     }
 
     auto res = FcTryPostReadChain(sock, slot);
-    UBS_VLOG_TRACE("urma_socket_message: socket(%d) one-side-re write_imm(%u:%u) req_id(%lu) seq(%lu) res(%d)",
-                   sock->Fd(), static_cast<unsigned>(imm_data.ubsocket.opcode),
-                   static_cast<unsigned>(imm_data.ubsocket.buffer_offset), req->head.request_id, req->head.sequence_no,
-                   res);
+    UBS_VLOG_TRACE("urma_socket_message: socket(%d) one-side-re write_imm(%u:%u) seq(%lu) res(%d)", sock->Fd(),
+                   static_cast<unsigned>(imm_data.ubsocket.opcode),
+                   static_cast<unsigned>(imm_data.ubsocket.buffer_offset),
+                   static_cast<unsigned long>(req->head.sequence_no), res);
     if (res == UBS_OK) {
         UBS_VLOG_TRACE("socket(%d) send read data to blocks request for seq(%lu) success.", sock->Fd(), seq_no);
     }
@@ -1213,7 +1212,7 @@ Result UrmaRxOps::MaterializeComposePayload(const SocketPtr &sock, uint64_t seq_
                 return UBS_ERROR;
             }
         } else {
-            ptr_slices.push_back({slice.addr, slice.size, slice.flags, slice.logical_offset});
+            ptr_slices.push_back({slice.addr, slice.size, slice.logical_offset});
         }
     }
     return UBS_OK;

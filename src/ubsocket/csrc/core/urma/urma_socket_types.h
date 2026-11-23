@@ -124,9 +124,13 @@ union WriteImmData {
     WriteImmData(uint64_t data) noexcept : data(data) {}
     WriteImmData(uint64_t op, uint64_t buf_off) noexcept : ubsocket{op, buf_off, 0, 0, 0, 0} {}
     WriteImmData(uint64_t op, uint64_t buf_off, uint64_t _seq, uint64_t _fd) noexcept
-        : ubsocket{op, buf_off, _seq, _fd, 0, 0} {}
+        : ubsocket{op, buf_off, _seq, _fd, 0, 0}
+    {
+    }
     WriteImmData(uint64_t op, uint64_t buf_off, uint64_t _seq, uint64_t _fd, uint64_t _gen) noexcept
-        : ubsocket{op, buf_off, _seq, _fd, _gen, 0} {}
+        : ubsocket{op, buf_off, _seq, _fd, _gen, 0}
+    {
+    }
 };
 
 /* Ack seq stamping and the sender-side comparison must use the same bit width;
@@ -134,6 +138,14 @@ union WriteImmData {
  * smaller than the 15-bit space (32768), so no two in-flight slots can collide on
  * the same masked seq even after wrap */
 constexpr uint64_t URMA_IMM_ACK_SEQ_MASK = (1ULL << 15) - 1;
+
+/* On-wire sequence_no is 27 bits; the RX side keeps a 64-bit logical sequence
+ * (consume_seq_no_) and expands every received wire value into that space. The
+ * expansion is unambiguous as long as the reorder window is below 2^26, which
+ * UBS_RX_MAX_IN_FLIGHT is capped well under. */
+constexpr uint32_t URMA_SEQ_WIRE_BITS = 27;
+constexpr uint64_t URMA_SEQ_WIRE_MOD = (1ULL << URMA_SEQ_WIRE_BITS);
+constexpr uint64_t URMA_SEQ_WIRE_HALF = URMA_SEQ_WIRE_MOD / 2;
 
 /* Slot head.user_ctx tri-state: 0 = not in flight; SENTINEL = in flight without
  * block_refs (written by inline/ctrl); real pointer = in flight (data message,
@@ -179,24 +191,64 @@ enum class LocalCloseState : uint8_t {
     SHUT_RDWR = 3, /* 两个方向同时生效 */
 };
 
+/*
+ * Memory layout (little-endian), sizeof(UrmaMessageHead) = 24 bytes:
+ *
+ *   [0..7 seq/offset/count/opcode/slice][8..15 ms_ctx][16..23 trace_time]
+ *
+ *   offset  bytes  field
+ *   ------  -----  ------------------------------------------------------------
+ *   0x00      8    one uint64_t bitfield word:
+ *                    sequence_no     : 27   bits [26:0]
+ *                    data_offset     : 12   bits [38:27]
+ *                    data_count      : 18   bits [56:39]  (small io: bytes, large io: buffer count)
+ *                    opcode          : 6    bits [62:57]  (same as WriteImmData::ubsocket.opcode)
+ *                    first_slice_type: 1    bit  [63]     (0=DATA, 1=PTR; PRE_WRITE_COMPOSE only)
+ *   0x08      8    ms_ctx, one uint64_t word:
+ *                    message_size    : 16   bits [15:0]
+ *                    user_ctx        : 48   bits [63:16]  (in-flight flag / block_refs ptr)
+ *   0x10      8    trace_time             (uintptr_t)
+ *   ------  -----  ------------------------------------------------------------
+ *   total    24    (16-byte alignment no longer guaranteed)
+ */
 struct UrmaMessageHead {
-    uint64_t request_id;
-    uint64_t sequence_no;
-    uint32_t flags = 0;
-    uint32_t data_offset;
-    uint32_t data_count; // small io: bytes count, large io: buffer count
-    uint16_t message_size;
-    uint16_t reserved = 0;
-    uintptr_t user_ctx = 0;
+    uint64_t sequence_no : 27;
+    uint64_t data_offset : 12;
+    uint64_t data_count : 18;      // small io: bytes count, large io: buffer count
+    uint64_t opcode : 6;           // same meaning as WriteImmData::ubsocket.opcode (IOOpcode)
+    uint64_t first_slice_type : 1; // PRE_WRITE_COMPOSE first slice type (never END): 0=DATA, 1=PTR
+    union {
+        struct {
+            uint64_t message_size : 16; /* ring slot size (inline/large io) or compose message size */
+            uint64_t user_ctx : 48;     /* in-flight flag or block_refs pointer (fits 48-bit user VA) */
+        };
+        uint64_t ms_ctx; /* whole-word access for atomic publish/clear of message_size + user_ctx */
+    };
     uintptr_t trace_time = 0;
 };
-static_assert(sizeof(UrmaMessageHead) % 16 == 0, "UrmaMessageHead size must be 16B-aligned");
+
+/* message_size occupies the low 16 bits of ms_ctx and user_ctx the high 48 bits
+ * (little-endian bitfield layout). Atomic publish/clear must operate on the whole
+ * ms_ctx word; these helpers pack/unpack it without touching unrelated bits. */
+constexpr uint64_t URMA_MS_CTX_SIZE_MASK = 0xFFFFULL;
+constexpr uint64_t URMA_MS_CTX_USER_CTX_MASK = 0xFFFFFFFFFFFFULL;
+
+inline uint64_t PackMessageSizeUserCtx(uint32_t messageSize, uintptr_t userCtx) noexcept
+{
+    return (static_cast<uint64_t>(messageSize) & URMA_MS_CTX_SIZE_MASK) |
+           ((static_cast<uint64_t>(userCtx) & URMA_MS_CTX_USER_CTX_MASK) << 16);
+}
+
+inline uintptr_t UnpackUserCtx(uint64_t msCtx) noexcept
+{
+    return static_cast<uintptr_t>(msCtx >> 16);
+}
 
 struct PageBufferInMessage {
-    uint64_t addr;
-    uint32_t size;
-    uint32_t flags;
+    uint64_t addr : 48; /* buffer address (fits 48-bit user VA) */
+    uint64_t size : 16; /* segment length; <= 64KB - sizeof(Block), fits 16 bits */
 };
+static_assert(sizeof(PageBufferInMessage) == sizeof(uint64_t), "PageBufferInMessage must be one 8-byte word");
 
 /* Compose 小IO内联段与描述符段的分界阈值（字节）：<= 该值的 iov 内联进 PRE_WRITE_COMPOSE */
 #define URMA_COMPOSE_TINY_IO_MAX 100U
@@ -213,23 +265,24 @@ struct PageBufferInMessage {
 #define URMA_COMPOSE_MAX_CTRL_BYTES (511ULL * 128ULL)
 #define URMA_COMPOSE_MAX_LOGICAL_BYTES (URMA_COMPOSE_MAX_LARGE_BYTES + URMA_COMPOSE_MAX_CTRL_BYTES)
 
-/* next 字段编码：下一段的类型（首段类型存放在 UrmaMessageHead::reserved 低 2 位） */
+/* next 字段编码：下一段的类型（首段类型存放在 UrmaMessageHead::first_slice_type 1 位） */
 enum ComposeSliceType : uint8_t {
-    COMPOSE_SLICE_END = 0,
-    COMPOSE_SLICE_DATA = 1,
-    COMPOSE_SLICE_PTR = 2,
+    COMPOSE_SLICE_DATA = 0,
+    COMPOSE_SLICE_PTR = 1,
+    COMPOSE_SLICE_END = 2,
 };
 
-struct ComposePtrSlice {
-    uint64_t addr;
-    uint32_t size : 30;
-    uint32_t next : 2; // 0: last, 1: small, 2: large
-    uint32_t flags;
+struct __attribute__((packed)) ComposePtrSlice {
+    uint64_t addr : 48;
+    uint64_t size : 16;
+    uint8_t next_slice_type : 2; // next slice type: 0=DATA, 1=PTR, 2=END (ComposeSliceType)
+    uint8_t reserved : 6;
 };
+static_assert(sizeof(ComposePtrSlice) == 9, "ComposePtrSlice must be 9 packed bytes");
 
 struct ComposeDataSlice {
     uint16_t size : 14;
-    uint16_t next_slice_type : 2; // 0: end, 1: data, 2: ptr
+    uint16_t next_slice_type : 2; // next slice type: 0=DATA, 1=PTR, 2=END (ComposeSliceType)
     uint8_t data[0];
 };
 
@@ -303,7 +356,7 @@ struct IdentifyNode {
     urma_eid_t eid;        /**< URMA endpoint identifier (16 bytes) */
     uint32_t pid;          /**< OS process identifier */
     char ns[NAME_MAX + 1]; /**< Logical namespace for multi-tenancy */
-    uint32_t ctx_id;      /**< Context id  */
+    uint32_t ctx_id;       /**< Context id  */
 
     IdentifyNode() noexcept : eid({0}), pid(0), ctx_id(0)
     {
@@ -334,8 +387,7 @@ struct RemoteNodeHash {
     size_t operator()(const IdentifyNode &node) const noexcept
     {
         return std::hash<uint64_t>()(node.eid.in6.subnet_prefix) ^ std::hash<uint64_t>()(node.eid.in6.interface_id) ^
-               std::hash<uint32_t>()(node.pid) ^ std::hash<std::string>()(node.ns) ^
-               std::hash<uint64_t>()(node.ctx_id);
+               std::hash<uint32_t>()(node.pid) ^ std::hash<std::string>()(node.ns) ^ std::hash<uint64_t>()(node.ctx_id);
     }
 };
 

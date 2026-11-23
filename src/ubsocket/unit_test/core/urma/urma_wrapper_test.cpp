@@ -862,7 +862,6 @@ TEST_F(UrmaWrapperTest, RxResponseCtrlMessageBuildsSendImmediateRequest)
     urmaSocket->jetty_ = RefStaticCast<UrmaAbstractJetty, UrmaDedicatedJetty>(dedicatedJetty);
     SocketPtr socket = RefConvert<UrmaSocket, Socket>(urmaSocket);
     auto *response = reinterpret_cast<UrmaCtrlMessage *>(recvBuf + kUnit);
-    response->head.request_id = 7;
     response->head.sequence_no = 9;
 
     UrmaRxOps rx(91, 0);

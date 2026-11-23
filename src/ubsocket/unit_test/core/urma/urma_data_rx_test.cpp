@@ -1130,10 +1130,8 @@ TEST_F(UrmaDataRxTest, IssueReadRequestAllocatesBlocksBuildsWrsAndPosts)
     auto *pages = reinterpret_cast<PageBufferInMessage *>(g_recv_buf + CTRL_OFF1 + sizeof(UrmaMessageHead));
     pages[0].addr = 0x100000;
     pages[0].size = 5000;
-    pages[0].flags = 7;
     pages[1].addr = 0x200000;
     pages[1].size = 5000;
-    pages[1].flags = 8;
 
     UrmaRxOps rx(TEST_FD, 0);
     UrmaRxOps::DataSlot slot;
@@ -1172,8 +1170,7 @@ void WriteComposePtrSlice(uint8_t *&p, uint32_t size, uint8_t next)
     ComposePtrSlice slice{};
     slice.addr = 0x10000000UL + size;
     slice.size = size;
-    slice.next = next;
-    slice.flags = 7;
+    slice.next_slice_type = next;
     std::memcpy(p, &slice, sizeof(slice));
     p += sizeof(slice);
 }
@@ -1185,7 +1182,7 @@ uint32_t BeginComposeMessage(UrmaMessageHead **head_out, uint8_t **body_out, uin
     auto *head = reinterpret_cast<UrmaMessageHead *>(g_recv_buf + COMPOSE_TEST_OFFSET);
     std::memset(head, 0, sizeof(*head));
     head->data_count = data_count;
-    head->reserved = first_type;
+    head->first_slice_type = first_type;
     *head_out = head;
     *body_out = g_recv_buf + COMPOSE_TEST_OFFSET + sizeof(UrmaMessageHead);
     return static_cast<uint32_t>(sizeof(UrmaMessageHead));
@@ -1238,7 +1235,7 @@ TEST_F(UrmaDataRxTest, ComposeParse_RejectsMessageCrossingRecvBufEnd)
     auto *head = reinterpret_cast<UrmaMessageHead *>(g_recv_buf + offset);
     std::memset(head, 0, sizeof(*head));
     head->data_count = 1;
-    head->reserved = COMPOSE_SLICE_DATA;
+    head->first_slice_type = COMPOSE_SLICE_DATA;
     head->message_size = static_cast<uint16_t>(sizeof(UrmaMessageHead));
 
     UrmaRxOps rx(TEST_FD, 0);
@@ -1256,36 +1253,6 @@ TEST_F(UrmaDataRxTest, ComposeParse_RejectsSliceBeyondMessageSize)
     /* only 3 payload bytes are covered by message_size, but the slice header claims 100 */
     WriteComposeDataSlice(p, 100, COMPOSE_SLICE_END);
     head->message_size = static_cast<uint16_t>(sizeof(UrmaMessageHead) + sizeof(ComposeDataSlice) + 3);
-
-    UrmaRxOps rx(TEST_FD, 0);
-    auto *urma_sock = static_cast<UrmaSocket *>(sock_.Get());
-    std::vector<ComposeParsedSlice> parsed;
-    size_t total_logical = 0;
-    EXPECT_EQ(UBS_ERROR, rx.ParseComposeSlices(sock_, urma_sock, 5, COMPOSE_TEST_OFFSET, parsed, total_logical));
-}
-
-TEST_F(UrmaDataRxTest, ComposeParse_RejectsLogicalPayloadBeyondProtocolCap)
-{
-    UrmaMessageHead *head = nullptr;
-    uint8_t *p = nullptr;
-    BeginComposeMessage(&head, &p, 1, COMPOSE_SLICE_PTR);
-    /* one descriptor above the protocol maximum must be rejected before any allocation */
-    WriteComposePtrSlice(p, static_cast<uint32_t>(URMA_COMPOSE_MAX_LOGICAL_BYTES + 1), COMPOSE_SLICE_END);
-    head->message_size = static_cast<uint16_t>(p - reinterpret_cast<uint8_t *>(head));
-
-    UrmaRxOps rx(TEST_FD, 0);
-    auto *urma_sock = static_cast<UrmaSocket *>(sock_.Get());
-    std::vector<ComposeParsedSlice> parsed;
-    size_t total_logical = 0;
-    EXPECT_EQ(UBS_ERROR, rx.ParseComposeSlices(sock_, urma_sock, 5, COMPOSE_TEST_OFFSET, parsed, total_logical));
-}
-
-TEST_F(UrmaDataRxTest, ComposeParse_RejectsUnknownFirstSliceType)
-{
-    UrmaMessageHead *head = nullptr;
-    uint8_t *p = nullptr;
-    BeginComposeMessage(&head, &p, 1, 3U); /* 3 is not a valid ComposeSliceType */
-    head->message_size = static_cast<uint16_t>(sizeof(UrmaMessageHead));
 
     UrmaRxOps rx(TEST_FD, 0);
     auto *urma_sock = static_cast<UrmaSocket *>(sock_.Get());

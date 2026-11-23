@@ -38,7 +38,6 @@ struct ComposePrevSlice {
     uint32_t offset;
     uint32_t size;
     uint64_t addr;
-    uint32_t flags;
 };
 
 struct ComposeEncodeCtx {
@@ -50,7 +49,7 @@ struct ComposeEncodeCtx {
     std::vector<BlockRef> *block_refs;
     uint32_t large_idx = 0;
     bool first = true;
-    ComposePrevSlice prev{false, false, 0, 0, 0, 0};
+    ComposePrevSlice prev{false, false, 0, 0, 0};
 };
 
 void PatchPrevComposeSlice(ComposeEncodeCtx &c, uint8_t next_type) noexcept
@@ -68,8 +67,7 @@ void PatchPrevComposeSlice(ComposeEncodeCtx &c, uint8_t next_type) noexcept
         ComposePtrSlice slice{};
         slice.addr = c.prev.addr;
         slice.size = c.prev.size;
-        slice.next = next_type;
-        slice.flags = c.prev.flags;
+        slice.next_slice_type = next_type;
         memcpy(at, &slice, sizeof(slice));
     }
     c.prev.valid = false;
@@ -81,7 +79,7 @@ void EncodeComposeDataSlice(ComposeEncodeCtx &c, const struct iovec &v) noexcept
     const uint32_t offset = static_cast<uint32_t>(c.p - c.dst);
     PatchPrevComposeSlice(c, COMPOSE_SLICE_DATA);
     if (c.first) {
-        c.head->reserved = COMPOSE_SLICE_DATA;
+        c.head->first_slice_type = COMPOSE_SLICE_DATA;
         c.first = false;
     }
     ComposeDataSlice slice{};
@@ -90,7 +88,7 @@ void EncodeComposeDataSlice(ComposeEncodeCtx &c, const struct iovec &v) noexcept
     memcpy(c.p, &slice, sizeof(ComposeDataSlice));
     memcpy(c.p + sizeof(ComposeDataSlice), v.iov_base, len);
     c.p += sizeof(ComposeDataSlice) + len;
-    c.prev = ComposePrevSlice{true, true, offset, static_cast<uint32_t>(len), 0, 0};
+    c.prev = ComposePrevSlice{true, true, offset, static_cast<uint32_t>(len), 0};
 }
 
 bool EncodeComposePtrSlice(ComposeEncodeCtx &c, const struct iovec &v) noexcept
@@ -105,15 +103,13 @@ bool EncodeComposePtrSlice(ComposeEncodeCtx &c, const struct iovec &v) noexcept
     }
     PatchPrevComposeSlice(c, COMPOSE_SLICE_PTR);
     if (c.first) {
-        c.head->reserved = COMPOSE_SLICE_PTR;
+        c.head->first_slice_type = COMPOSE_SLICE_PTR;
         c.first = false;
     }
-    const uint32_t token = local_seg->seg.token_id;
     ComposePtrSlice slice{};
     slice.addr = addr;
     slice.size = static_cast<uint32_t>(len);
-    slice.next = COMPOSE_SLICE_END;
-    slice.flags = token;
+    slice.next_slice_type = COMPOSE_SLICE_END;
     memcpy(c.p, &slice, sizeof(slice));
     c.p += sizeof(slice);
     BlockRef &ref = (*c.block_refs)[c.large_idx];
@@ -121,7 +117,7 @@ bool EncodeComposePtrSlice(ComposeEncodeCtx &c, const struct iovec &v) noexcept
     ref.offset = static_cast<uint32_t>(addr - (block_head + sizeof(Block)));
     ref.length = static_cast<uint32_t>(len);
     ++c.large_idx;
-    c.prev = ComposePrevSlice{true, false, offset, static_cast<uint32_t>(len), addr, token};
+    c.prev = ComposePrevSlice{true, false, offset, static_cast<uint32_t>(len), addr};
     return true;
 }
 
@@ -137,17 +133,14 @@ bool EncodeComposeSlices(ComposeEncodeCtx &c, const struct iovec *iov, int iovcn
     return true;
 }
 
-void SetupComposeHead(UrmaMessageHead *head, uint64_t request_id, uint64_t seq_no, size_t alloc_size,
-                      int slice_count) noexcept
+void SetupComposeHead(UrmaMessageHead *head, uint64_t seq_no, size_t alloc_size, int slice_count) noexcept
 {
-    head->request_id = request_id;
-    head->sequence_no = seq_no;
-    head->flags = 0;
+    head->sequence_no = static_cast<uint32_t>(seq_no);
     head->data_offset = 0;
-    head->message_size = static_cast<uint16_t>(alloc_size);
+    head->opcode = static_cast<uint32_t>(PRE_WRITE_COMPOSE);
+    head->ms_ctx = PackMessageSizeUserCtx(static_cast<uint32_t>(alloc_size), 0);
     head->data_count = static_cast<uint32_t>(slice_count);
-    head->reserved = 0;
-    head->user_ctx = 0;
+    head->first_slice_type = COMPOSE_SLICE_DATA;
 }
 
 void FinalizeComposeBlockRefs(std::vector<BlockRef> *&refs_ptr, std::vector<BlockRef> &refs, uint32_t large_idx,
@@ -162,9 +155,10 @@ void FinalizeComposeBlockRefs(std::vector<BlockRef> *&refs_ptr, std::vector<Bloc
         return;
     }
     refs.resize(large_idx);
-    /* compose data message: release-write user_ctx (real pointer); once the poller
-     * acquire-reads a non-empty value it must also see the matching seq */
-    __atomic_store_n(&head->user_ctx, reinterpret_cast<uintptr_t>(refs_ptr), __ATOMIC_RELEASE);
+    /* compose data message: release-write the whole message_size+user_ctx word (real pointer);
+     * once the poller acquire-reads a non-empty value it must also see the matching seq */
+    __atomic_store_n(&head->ms_ctx, PackMessageSizeUserCtx(head->message_size, reinterpret_cast<uintptr_t>(refs_ptr)),
+                     __ATOMIC_RELEASE);
     for (auto &ref : refs) {
         ref.block->IncRef();
     }
@@ -400,16 +394,15 @@ ssize_t UrmaTxOps::WriteInline(const SocketPtr &sock, const iovec *iov, int iovc
 
     UrmaCtrlMessage ctrl_message;
     auto seq_no = __atomic_fetch_add(&seq_gen_, 1U, __ATOMIC_RELAXED);
-    ctrl_message.head.request_id = (static_cast<uint64_t>(fd_) << 32) | (seq_no & 0xFFFFFFFFUL);
-    ctrl_message.head.sequence_no = seq_no;
-    ctrl_message.head.flags = 0;
-    ctrl_message.head.message_size = real_size;
+    ctrl_message.head.sequence_no = static_cast<uint32_t>(seq_no);
+    ctrl_message.head.opcode = static_cast<uint32_t>(WRITE_IN_BAND);
     ctrl_message.head.data_count = static_cast<uint32_t>(payload_len);
-    /* inline/ctrl messages carry no block_refs: the in-flight flag is written as the
-     * sentinel value (only null-checked, never dereferenced) */
-    ctrl_message.head.user_ctx = URMA_INLINE_USER_CTX_SENTINEL;
-    UBS_VLOG_TRACE("ctl_msg(req_id=%lx, seq_no=%lx, msg_size=%hu, body_size=%u", ctrl_message.head.request_id,
-                   ctrl_message.head.sequence_no, ctrl_message.head.message_size, ctrl_message.head.data_count);
+    /* message_size + user_ctx packed in one word; inline/ctrl carry no block_refs, so the
+     * in-flight flag is the sentinel value (only null-checked, never dereferenced) */
+    ctrl_message.head.ms_ctx = PackMessageSizeUserCtx(real_size, URMA_INLINE_USER_CTX_SENTINEL);
+    UBS_VLOG_TRACE("ctl_msg(seq_no=%lx, msg_size=%hu, body_size=%u",
+                   static_cast<unsigned long>(ctrl_message.head.sequence_no), ctrl_message.head.message_size,
+                   static_cast<unsigned>(ctrl_message.head.data_count));
 
     /* Fixed-capacity stack buffer: avoid a per-send heap allocation on the small-IO hot path. */
     struct iovec data_iov[UrmaSetting::MAX_TX_IOV_CNT + 1U];
@@ -446,17 +439,16 @@ ssize_t UrmaTxOps::WriteInline(const SocketPtr &sock, const iovec *iov, int iovc
     }
     auto urma_ret =
         urma_sock->jetty_->PostWriteImm(rw, user_ctx, seq_no % (urma_sock->CalcJfsDepth() / 4) == 0 ? 1 : 0);
-    UBS_VLOG_TRACE("urma_socket_message: socket(%d) send req write_imm(%u:%u) req_id(%lu) seq(%lu) return(%d)",
-                   sock->Fd(), static_cast<unsigned>(imm_data.ubsocket.opcode),
-                   static_cast<unsigned>(imm_data.ubsocket.buffer_offset), req->head.request_id, req->head.sequence_no,
-                   urma_ret);
+    UBS_VLOG_TRACE("urma_socket_message: socket(%d) send req write_imm(%u:%u) seq(%lu) return(%d)", sock->Fd(),
+                   static_cast<unsigned>(imm_data.ubsocket.opcode),
+                   static_cast<unsigned>(imm_data.ubsocket.buffer_offset),
+                   static_cast<unsigned long>(req->head.sequence_no), urma_ret);
     if (urma_ret != URMA_SUCCESS) {
         /* Clear the in-flight flag before Release: a stale sentinel value left behind
          * after slot reuse would fool the ack's null-check */
         req->head.user_ctx = 0;
         send_ctx->buf->Release(buf_offset, real_size);
-        UBS_SLOG_ERR("[URMA_API] Urma post write_imm for seq_no: "
-                     << seq_no << " request: " << ctrl_message.head.request_id << " return " << urma_ret);
+        UBS_SLOG_ERR("[URMA_API] Urma post write_imm for seq_no: " << seq_no << " return " << urma_ret);
         ClearWritableIfBlocked(sock);
         errno = EAGAIN;
         return -1;
@@ -561,17 +553,15 @@ ssize_t UrmaTxOps::WriteZeroCopy(const SocketPtr &sock, const iovec *iov, int io
     SetupSgeContext(urma_sock, buf_offset, need_size, ctx);
 
     auto seq_no = __atomic_fetch_add(&seq_gen_, 1U, __ATOMIC_RELAXED);
-    const auto request_id = (static_cast<uint64_t>(fd_) << 32) | (seq_no & 0xFFFFFFFFUL);
 
     char *dst = reinterpret_cast<char *>(ctx.src_sges[0].addr);
     auto *head = reinterpret_cast<UrmaMessageHead *>(dst);
-    head->request_id = request_id;
-    head->sequence_no = seq_no;
-    head->flags = 0;
+    head->sequence_no = static_cast<uint32_t>(seq_no);
     head->data_offset = 0;
+    head->opcode = static_cast<uint32_t>(PRE_WRITE);
     head->message_size = static_cast<uint16_t>(need_size);
     head->data_count = valid_count;
-    head->user_ctx = reinterpret_cast<uintptr_t>(block_refs_ptr);
+    head->ms_ctx = PackMessageSizeUserCtx(head->message_size, reinterpret_cast<uintptr_t>(block_refs_ptr));
 
     auto allocator = UrmaBackend::Instance().GetAllocator();
     auto *bufs = reinterpret_cast<PageBufferInMessage *>(head + 1);
@@ -590,9 +580,7 @@ ssize_t UrmaTxOps::WriteZeroCopy(const SocketPtr &sock, const iovec *iov, int io
             ClearWritableIfBlocked(sock);
             return -1;
         }
-        bufs[i].flags = local_seg->seg.token_id;
-        UBS_VLOG_TRACE("WriteZeroCopy: socket(%d) buf[%u] size=%u flags=%u", sock->Fd(), i, bufs[i].size,
-                       bufs[i].flags);
+        UBS_VLOG_TRACE("WriteZeroCopy: socket(%d) buf[%u] size=%u", sock->Fd(), i, bufs[i].size);
     }
 
     WriteImmData imm_data{PRE_WRITE, buf_offset / unit};
@@ -604,23 +592,25 @@ ssize_t UrmaTxOps::WriteZeroCopy(const SocketPtr &sock, const iovec *iov, int io
         block_refs[i].block->IncRef();
     }
 
-    /* Stamp before post: release-write user_ctx last. sequence_no and the other head
-     * fields are plain-written in the head init block above; the release write of
-     * user_ctx publishes them all, so once the poller acquire-reads a non-empty value
-     * it must see the matching seq (same ordering as the compose/ctrl stamp paths) */
-    __atomic_store_n(&head->user_ctx, reinterpret_cast<uintptr_t>(block_refs_ptr), __ATOMIC_RELEASE);
+    /* Stamp before post: release-write the message_size+user_ctx word last. sequence_no and the
+     * other head fields are plain-written in the head init block above; the release write of
+     * ms_ctx publishes them all, so once the poller acquire-reads a non-empty value it must see
+     * the matching seq (same ordering as the compose/ctrl stamp paths) */
+    __atomic_store_n(&head->ms_ctx,
+                     PackMessageSizeUserCtx(head->message_size, reinterpret_cast<uintptr_t>(block_refs_ptr)),
+                     __ATOMIC_RELEASE);
     auto urma_ret =
         urma_sock->jetty_->PostWriteImm(rw, user_ctx, seq_no % (urma_sock->CalcJfsDepth() / 4) == 0 ? 1 : 0);
-    UBS_VLOG_TRACE("urma_socket_message: socket(%d) send req write_imm(%u:%u) req_id(%lu) seq(%lu) return(%d)",
-                   sock->Fd(), static_cast<unsigned>(imm_data.ubsocket.opcode),
-                   static_cast<unsigned>(imm_data.ubsocket.buffer_offset), head->request_id, head->sequence_no,
-                   urma_ret);
+    UBS_VLOG_TRACE("urma_socket_message: socket(%d) send req write_imm(%u:%u) seq(%lu) return(%d)", sock->Fd(),
+                   static_cast<unsigned>(imm_data.ubsocket.opcode),
+                   static_cast<unsigned>(imm_data.ubsocket.buffer_offset),
+                   static_cast<unsigned long>(head->sequence_no), urma_ret);
     if (urma_ret != URMA_SUCCESS) {
         /* Post failure never produces an ack: clear the in-flight flag before Release so
          * a stale pointer left after slot reuse cannot be misjudged by a later ack */
         head->user_ctx = 0;
         send_ctx->buf->Release(buf_offset, need_size);
-        UBS_SLOG_ERR("[URMA_API] Urma post write_imm for request: " << request_id << " return " << urma_ret);
+        UBS_SLOG_ERR("[URMA_API] Urma post write_imm for seq: " << seq_no << " return " << urma_ret);
         errno = EAGAIN;
         for (uint32_t i = 0; i < valid_count; i++) {
             block_refs[i].block->DecRef();
@@ -630,8 +620,8 @@ ssize_t UrmaTxOps::WriteZeroCopy(const SocketPtr &sock, const iovec *iov, int io
         return -1;
     }
 
-    UBS_VLOG_TRACE("ctl_msg(req_id=%lx, seq_no=%lx, msg_size=%hu, data_count=%u, buf_count=%u, return %zu", request_id,
-                   seq_no, head->message_size, head->data_count, valid_count, total);
+    UBS_VLOG_TRACE("ctl_msg(seq_no=%lx, msg_size=%hu, data_count=%u, buf_count=%u, return %zu", seq_no,
+                   head->message_size, static_cast<unsigned>(head->data_count), valid_count, total);
     auto &stats = urma_sock->GetStatistics();
     stats.UpdateStats(StatCounters::TX_PACKET_COUNT, 1);
     stats.UpdateStats(StatCounters::LARGE_TX_COUNT, 1);
@@ -758,10 +748,9 @@ ssize_t UrmaTxOps::WriteCompose(const SocketPtr &sock, const iovec *iov, int iov
     SgeContext sge;
     SetupSgeContext(urma_sock, buf_offset, alloc_size, sge);
     const auto seq_no = __atomic_fetch_add(&seq_gen_, 1U, __ATOMIC_RELAXED);
-    const auto request_id = (static_cast<uint64_t>(fd_) << 32) | (seq_no & 0xFFFFFFFFUL);
     char *dst = reinterpret_cast<char *>(sge.src_sges[0].addr);
     auto *head = reinterpret_cast<UrmaMessageHead *>(dst);
-    SetupComposeHead(head, request_id, seq_no, alloc_size, iovcnt);
+    SetupComposeHead(head, seq_no, alloc_size, iovcnt);
 
     ComposeEncodeCtx enc{dst, dst + sizeof(UrmaMessageHead), head, allocator, urma_sock->GetContext(), &block_refs};
     if (UNLIKELY(!EncodeComposeSlices(enc, iov, iovcnt))) {
@@ -791,8 +780,7 @@ ssize_t UrmaTxOps::FinishComposeSend(const SocketPtr &sock, UrmaSocket *urma_soc
                      "user_ctx=0x%lx",
                      fd_, seq_no, rw.dst.sge->addr, rw.dst.sge->len, user_ctx);
     }
-    auto ret =
-        urma_sock->jetty_->PostWriteImm(rw, user_ctx, seq_no % (urma_sock->CalcJfsDepth() / 4) == 0 ? 1 : 0);
+    auto ret = urma_sock->jetty_->PostWriteImm(rw, user_ctx, seq_no % (urma_sock->CalcJfsDepth() / 4) == 0 ? 1 : 0);
     if (UNLIKELY(ret != URMA_SUCCESS)) {
         /* Post failure never produces an ack: clear the in-flight flag before Release so
          * a stale pointer left after slot reuse cannot be misjudged by a later ack */

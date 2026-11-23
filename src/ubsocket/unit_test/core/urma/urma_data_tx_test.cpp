@@ -387,7 +387,7 @@ TEST_F(UrmaTxOpsTest, WriteV_LargeIo_Success)
     UrmaTxOps tx(TEST_FD);
     auto sock = MakeTestSocket();
 
-    /* 数据量需超过内联阈值(UBS_INLINE_DATA_THRESHOLD 默认 2048，有效 2048-48=2000B)才走 PRE_WRITE 大 IO 路径 */
+    /* 数据量需超过内联阈值(UBS_INLINE_DATA_THRESHOLD 默认 2048，有效 2048-24=2024B)才走 PRE_WRITE 大 IO 路径 */
     const size_t data_len = 4096;
     char *data = AllocIoBlock();
     memset(data, 'X', data_len);
@@ -409,7 +409,6 @@ TEST_F(UrmaTxOpsTest, WriteV_LargeIo_Success)
     auto *body = reinterpret_cast<PageBufferInMessage *>(ctrl + 1);
     EXPECT_EQ(reinterpret_cast<uint64_t>(data), body[0].addr);
     EXPECT_EQ(data_len, body[0].size);
-    EXPECT_EQ(0u, body[0].flags);
 }
 
 /* 2×1500B: 每个 iov 均低于内联阈值但总量超阈值 → 不再拼成一条大包 ctrl 消息,
@@ -909,7 +908,7 @@ TEST_F(UrmaTxOpsTest, WriteV_Inline_BlockTooSmall_SendsPayloadPrefix)
     UrmaTxOps tx(TEST_FD);
     auto sock = MakeTestSocket();
     auto urma_sock = RefConvert<Socket, UrmaSocket>(sock);
-    ASSERT_TRUE(LeaveSendBufAvailable(urma_sock, 1088UL)); /* 1088 - 48 = 1040 payload bytes fit */
+    ASSERT_TRUE(LeaveSendBufAvailable(urma_sock, 1088UL)); /* 1088 - 24 = 1064 payload bytes fit */
 
     std::vector<char> data(1522);
     FillTestPayload(data, 7);
@@ -920,12 +919,12 @@ TEST_F(UrmaTxOpsTest, WriteV_Inline_BlockTooSmall_SendsPayloadPrefix)
     /* TEST_FD is mocked as non-blocking, so the caller gets the short write back */
     const auto ret = tx.WriteV(sock, &iov, 1, 0);
 
-    EXPECT_EQ(static_cast<ssize_t>(1040), ret);
+    EXPECT_EQ(static_cast<ssize_t>(1064), ret);
     EXPECT_EQ(0UL, urma_sock->SendCtx()->buf->Available());
     auto *ctrl = reinterpret_cast<UrmaCtrlMessage *>(g_send_buf + (SEND_BUF_SIZE - 1088UL));
-    EXPECT_EQ(1040U, ctrl->head.data_count); /* the copied prefix, never the requested total */
+    EXPECT_EQ(1064U, ctrl->head.data_count); /* the copied prefix, never the requested total */
     EXPECT_EQ(1088U, ctrl->head.message_size);
-    EXPECT_EQ(0, memcmp(ctrl->small_io.data, data.data(), 1040U));
+    EXPECT_EQ(0, memcmp(ctrl->small_io.data, data.data(), 1064U));
 }
 
 TEST_F(UrmaTxOpsTest, WriteV_Inline_BlockTooSmall_MinBlockBoundary)
@@ -943,11 +942,11 @@ TEST_F(UrmaTxOpsTest, WriteV_Inline_BlockTooSmall_MinBlockBoundary)
 
     const auto ret = tx.WriteV(sock, &iov, 1, 0);
 
-    EXPECT_EQ(static_cast<ssize_t>(976), ret); /* 1024 - sizeof(UrmaMessageHead) */
+    EXPECT_EQ(static_cast<ssize_t>(1000), ret); /* 1024 - sizeof(UrmaMessageHead) */
     auto *ctrl = reinterpret_cast<UrmaCtrlMessage *>(g_send_buf + (SEND_BUF_SIZE - 1024UL));
-    EXPECT_EQ(976U, ctrl->head.data_count);
+    EXPECT_EQ(1000U, ctrl->head.data_count);
     EXPECT_EQ(1024U, ctrl->head.message_size);
-    EXPECT_EQ(0, memcmp(ctrl->small_io.data, data.data(), 976U));
+    EXPECT_EQ(0, memcmp(ctrl->small_io.data, data.data(), 1000U));
 }
 
 TEST_F(UrmaTxOpsTest, WriteV_Inline_BlockEnough_SendsWholePayload)
@@ -992,11 +991,11 @@ TEST_F(UrmaTxOpsTest, WriteV_Inline_BlockTooSmall_SplitsInsideSecondIov)
 
     const auto ret = tx.WriteV(sock, iov, 2, 0);
 
-    EXPECT_EQ(static_cast<ssize_t>(1040), ret);
+    EXPECT_EQ(static_cast<ssize_t>(1064), ret);
     auto *ctrl = reinterpret_cast<UrmaCtrlMessage *>(g_send_buf + (SEND_BUF_SIZE - 1088UL));
-    EXPECT_EQ(1040U, ctrl->head.data_count);
+    EXPECT_EQ(1064U, ctrl->head.data_count);
     EXPECT_EQ(0, memcmp(ctrl->small_io.data, first.data(), first.size()));
-    EXPECT_EQ(0, memcmp(ctrl->small_io.data + first.size(), second.data(), 40U));
+    EXPECT_EQ(0, memcmp(ctrl->small_io.data + first.size(), second.data(), 64U));
 }
 
 TEST_F(UrmaTxOpsTest, WriteV_BlockingFd_ShortWriteReturnsPrefixAndCallerCanRetry)
@@ -1021,19 +1020,19 @@ TEST_F(UrmaTxOpsTest, WriteV_BlockingFd_ShortWriteReturnsPrefixAndCallerCanRetry
     struct iovec iov = {data.data(), data.size()};
     UrmaApi::urma_post_jetty_send_wr_ptr = MockPostSendWrRecordMsgs;
 
-    EXPECT_EQ(1040, tx.WriteV(sock, &iov, 1, 0));
+    EXPECT_EQ(1064, tx.WriteV(sock, &iov, 1, 0));
     ASSERT_EQ(1U, g_postedMsgs.size());
-    EXPECT_EQ(1040U, g_postedMsgs[0].data_count);
+    EXPECT_EQ(1064U, g_postedMsgs[0].data_count);
     auto *firstCtrl = reinterpret_cast<UrmaCtrlMessage *>(g_send_buf + preSize);
-    EXPECT_EQ(0, memcmp(firstCtrl->small_io.data, data.data(), 1040U));
+    EXPECT_EQ(0, memcmp(firstCtrl->small_io.data, data.data(), 1064U));
 
     urmaSock->SendCtx()->buf->Release(0, preSize);
-    struct iovec remainder = {data.data() + 1040U, data.size() - 1040U};
-    EXPECT_EQ(482, tx.WriteV(sock, &remainder, 1, 0));
+    struct iovec remainder = {data.data() + 1064U, data.size() - 1064U};
+    EXPECT_EQ(458, tx.WriteV(sock, &remainder, 1, 0));
     ASSERT_EQ(2U, g_postedMsgs.size());
-    EXPECT_EQ(482U, g_postedMsgs[1].data_count);
+    EXPECT_EQ(458U, g_postedMsgs[1].data_count);
     auto *secondCtrl = reinterpret_cast<UrmaCtrlMessage *>(g_send_buf);
-    EXPECT_EQ(0, memcmp(secondCtrl->small_io.data, data.data() + 1040U, 482U));
+    EXPECT_EQ(0, memcmp(secondCtrl->small_io.data, data.data() + 1064U, 458U));
 }
 
 TEST_F(UrmaTxOpsTest, WriteV_BlockingFd_BufferFullReturnsEagain)

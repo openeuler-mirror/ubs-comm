@@ -8,9 +8,9 @@
  * IMPLIED, INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT, MERCHANTABILITY OR FIT FOR A PARTICULAR PURPOSE.
  * See the Mulan PSL v2 for more details.
  */
-#include "jetty/urma_jetty_types.h" /* UrmaJettyType complete definition (fwd-declared in urma_setting.h) */
 #include "urma_setting.h"
 #include <utility>
+#include "jetty/urma_jetty_types.h" /* UrmaJettyType complete definition (fwd-declared in urma_setting.h) */
 
 namespace ock {
 namespace ubs {
@@ -86,7 +86,7 @@ uint32_t UrmaSetting::UBS_CONNECTS_BUF_DEFAULT_KB = 128;
 bool UrmaSetting::UBS_SEND_BUF_LAZY_ALLOC = true;
 uint32_t UrmaSetting::UBS_SEND_BUF_IDLE_RELEASE_SEC = 30;
 uint32_t UrmaSetting::UBS_INLINE_DATA_THRESHOLD =
-    2048; /* inline budget in bytes (incl. header); effective dispatch threshold = value - URMA_INLINE_MESSAGE_CTRL_COST (default 2048-48=2000, the historical behavior) */
+    2048; /* inline budget in bytes (incl. header); effective dispatch threshold = value - URMA_INLINE_MESSAGE_CTRL_COST (default 2048-24=2024) */
 uint32_t UrmaSetting::UBS_WRITE_LARGE_THRESHOLD =
     64; /* large-iov batching threshold in ThresholdTxPlanBuilder; 0 = flush each large iov individually */
 uint32_t UrmaSetting::UBS_WRITE_SMALL_THRESHOLD =
@@ -115,9 +115,10 @@ uint32_t UrmaSetting::UBS_RX_CREDIT_READ_WRS = 2048;
  * remains the SQ-occupancy safety net. */
 uint64_t UrmaSetting::UBS_RX_CREDIT_BYTES = 8ULL * 1024 * 1024;
 EpollHandleMode UrmaSetting::UBS_EPOLL_MODE = POLLER;
-UrmaJettyType UrmaSetting::UBS_JETTY_POOL_MODE = JETTY_TYPE_SHARED; /* env "dedicated" | "shared", RC forces dedicated */
-uint32_t UrmaSetting::UBS_JETTY_POOL_SHARED_TX_COUNT = 128;      /* shared pool send pJetty count */
-uint32_t UrmaSetting::UBS_JETTY_POOL_SHARED_RX_COUNT = 4;             /* total shared jfr count, split across pool ctxs */
+UrmaJettyType UrmaSetting::UBS_JETTY_POOL_MODE =
+    JETTY_TYPE_SHARED;                                      /* env "dedicated" | "shared", RC forces dedicated */
+uint32_t UrmaSetting::UBS_JETTY_POOL_SHARED_TX_COUNT = 128; /* shared pool send pJetty count */
+uint32_t UrmaSetting::UBS_JETTY_POOL_SHARED_RX_COUNT = 4;   /* total shared jfr count, split across pool ctxs */
 CtrlChannelMode UrmaSetting::UBS_CTRL_CHANNEL_MODE = CtrlChannelMode::ISOLATED; /* env "isolated" | "shared"(default) */
 
 void UrmaSetting::Init() noexcept
@@ -195,7 +196,7 @@ void UrmaSetting::AddRules()
                                {ENV_URMA_WRITE_SMALL_THRESHOLD, false, 1, 32},
                                {ENV_UBS_COMPOSE_SEND_BUF_UNITS, false, 1, 511},
                                {ENV_UBS_COMPOSE_LARGE_64K_UNITS, false, 4, 64},
-                               {ENV_URMA_RX_MAX_IN_FLIGHT, false, 1, 65536},
+                               {ENV_URMA_RX_MAX_IN_FLIGHT, false, 1, 32767},
                                {ENV_UBS_RX_CREDIT_READ_WRS, false, 64, 8 * 1024},
                                {ENV_UBS_RX_CREDIT_BYTES, false, 1024 * 1024, 1024L * 1024 * 1024},
                                {ENV_UBS_TX_MERGE_MAX_IOVCNT, false, 1, 65536},
@@ -303,9 +304,9 @@ Result UrmaSetting::LoadEnv()
     }
     if (GS::GetEnvAndValidate(ENV_UBS_FLOW_CONTROL, str_env_value)) {
         /* StrEnumRule has validated the value is "none" | "rx_fc" | "tx_rx_fc" */
-        UBS_FLOW_CONTROL = (str_env_value == "rx_fc")   ? FlowControlMode::RX_FC
-                           : (str_env_value == "tx_rx_fc") ? FlowControlMode::TX_RX_FC
-                                                           : FlowControlMode::NONE;
+        UBS_FLOW_CONTROL = (str_env_value == "rx_fc")    ? FlowControlMode::RX_FC :
+                           (str_env_value == "tx_rx_fc") ? FlowControlMode::TX_RX_FC :
+                                                           FlowControlMode::NONE;
     }
     if (GS::GetEnvAndValidate(ENV_UBS_RX_CREDIT_READ_WRS, int64_env_value)) {
         UBS_RX_CREDIT_READ_WRS = static_cast<uint32_t>(int64_env_value);
