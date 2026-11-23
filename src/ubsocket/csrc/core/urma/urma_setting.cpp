@@ -74,7 +74,7 @@ uint16_t UrmaSetting::UBS_POLLER_COUNT = 2;
 uint32_t UrmaSetting::UBS_POLLER_CQ_DEPTH = 16384;
 bool UrmaSetting::UBS_POLLER_BUSY_POLLING = false;
 
-uint16_t UrmaSetting::UBS_BUF_INIT_SIZE_MB = 256;
+uint16_t UrmaSetting::UBS_BUF_INIT_SIZE_MB = 64;
 uint32_t UrmaSetting::UBS_BUF_DIRECT_INIT_SIZE_MB = 64;
 uint64_t UrmaSetting::UBS_BAD_UBPORT_TTL = 300;
 uint32_t UrmaSetting::UBS_KEEPALIVE_TIME = 0;
