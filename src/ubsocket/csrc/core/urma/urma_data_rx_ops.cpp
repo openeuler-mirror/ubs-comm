@@ -636,7 +636,13 @@ Result UrmaRxOps::ProcessDataReached(const SocketPtr &sock, uint64_t seq_no, uin
         if (UNLIKELY(res == UBS_ERROR)) {
             RemoveSlot(slot);
         }
+#ifdef NOT_NOTIFY_FOR_COMPOSE_CTRL_DATA
+        /* Macro defined: defer the readable notification for compose data (no readv wakeup). */
         return res == UBS_OK ? UBS_DEFERRED : res;
+#else
+        /* Default: notify readable as soon as compose data is ready. */
+        return res;
+#endif
     }
 
     {
