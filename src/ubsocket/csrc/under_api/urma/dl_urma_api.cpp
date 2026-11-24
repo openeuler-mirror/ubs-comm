@@ -151,12 +151,24 @@ DL_API_DEFINE(UrmaApi, urma_get_eid_by_ip);
 DL_API_DEFINE(UrmaApi, urma_get_ip_by_eid);
 DL_API_DEFINE(UrmaApi, urma_get_smac);
 DL_API_DEFINE(UrmaApi, urma_get_dmac);
+DL_API_DEFINE(UrmaApi, urma_get_perf_info);
+DL_API_DEFINE(UrmaApi, urma_start_perf);
+DL_API_DEFINE(UrmaApi, urma_stop_perf);
 
 Result UrmaApi::Load() noexcept
 {
     std::lock_guard<std::mutex> guard(LOAD_MUTEX);
     if (LOADED) {
         return UBS_OK;
+    }
+
+    /* step0: preload liburma-udma.so via standard ld.so search so that when
+       liburma.so's internal init dlopens it by absolute path, ld.so reuses
+       the already-loaded handle (SONAME dedup) instead of opening the file.
+       Intentionally never dlclosed: the held refcount pins it resident,
+       matching the RTLD_NODELETE lifetime of liburma.so below. */
+    if (dlopen("liburma-udma.so", RTLD_NOW | RTLD_GLOBAL) == nullptr) {
+        UBS_VLOG_WARN("Preload liburma-udma failed, error: %s", dlerror());
     }
 
     /* step1: open library file */
@@ -303,6 +315,9 @@ Result UrmaApi::Load() noexcept
     DL_API_LOAD(urma_get_ip_by_eid);
     DL_API_LOAD(urma_get_smac);
     DL_API_LOAD(urma_get_dmac);
+    DL_API_LOAD(urma_get_perf_info);
+    DL_API_LOAD(urma_start_perf);
+    DL_API_LOAD(urma_stop_perf);
 
     /* step3: close handle */
     dlclose(handle);
@@ -461,6 +476,9 @@ void UrmaApi::UnLoadInner() noexcept
     DL_API_SET_NULL(urma_get_ip_by_eid);
     DL_API_SET_NULL(urma_get_smac);
     DL_API_SET_NULL(urma_get_dmac);
+    DL_API_SET_NULL(urma_get_perf_info);
+    DL_API_SET_NULL(urma_start_perf);
+    DL_API_SET_NULL(urma_stop_perf);
 }
 
 } // namespace ubs

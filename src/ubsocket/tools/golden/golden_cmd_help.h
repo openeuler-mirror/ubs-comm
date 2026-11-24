@@ -52,10 +52,5 @@ protected:
         return 0;
     }
 };
-
-static SubCommand *CreateHelp(const ParamMap &params)
-{
-    return new (std::nothrow) SubCommandHelp(SUB_CMD_MINUS_H, params);
-}
 } // namespace golden
 #endif // UBS_COMM_GOLDEN_CMD_HELP_H

@@ -44,9 +44,6 @@ private:
     DECLARE_REF_COUNT_VARIABLE;
 };
 using TraceCombinerPtr = Ref<TraceCombiner>;
-
-/* Shared column title for tracepoint stats output (dump file & CLI query). */
-void WriteTracePointTitle(std::ostringstream &oss);
 } // namespace profiling
 } // namespace ubs
 } // namespace ock

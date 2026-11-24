@@ -15,23 +15,13 @@
 
 namespace ock {
 namespace ubs {
-enum InnerCode : int32_t
-{
+enum InnerCode : int32_t {
     UBS_OK = 0,
     UBS_ERROR = static_cast<int32_t>(0x80000001u),
     UBS_DL_LOAD_SYM_FAILED = static_cast<int32_t>(0x80000100u),
     UBS_DL_OPEN_LIB_FAILED,
     UBS_INVALID_PARAM,
     UBS_MALLOC_FAILED,
-
-    // UMQ 相关错误
-    UBS_UMQ_CREATE = static_cast<int32_t>(0x80000401u),
-    UBS_UMQ_DEV_ADD,
-    UBS_UMQ_BIND_INFO_GET,
-    UBS_UMQ_BIND,
-    UBS_UMQ_BUF_ALLOC,
-    UBS_UMQ_POST,
-    UBS_UMQ_MAX,
 
     // ubsocket 相关错误
     UBS_SET_DEV_INFO = static_cast<int32_t>(0x80001001u),
@@ -40,12 +30,16 @@ enum InnerCode : int32_t
     UBS_NEW_SOCKET_FD,
     UBS_TCP_EXCHANGE,
     UBS_UB_ACCEPT,
-    UBS_NO_MAIN_UMQ,
     UBS_MAX,
     UBS_UB_DEV_ERROR,
-    UBS_UMQ_ERROR,
     UBS_CONN_RETRY_FAILED,
     UBS_CONN_ROUTE,
+    UBS_LATER_SEQ,
+    // Dispatcher mode: event enqueued onto the rx dispatch queue and read side woken;
+    // actual processing happens when ReadV drains the queue
+    UBS_DEFERRED,
+    // 非阻塞 send 遇 EAGAIN：本次未发完（非错误），需等 fd 可写后重试
+    UBS_WOULD_BLOCK,
 
     // 特殊标记位，使用 bit 30 和 bit 29，最高位 (bit 31) 为 1 表示负数错误
     UBS_RETRYABLE_MASK = 0x40000000,  // 可重试标记 (bit 30)

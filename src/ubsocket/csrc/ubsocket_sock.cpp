@@ -10,69 +10,50 @@
  */
 #include <netinet/in.h>
 #include <netinet/tcp.h>
+#include <cstdarg>
 #include "common/ubsocket_common_includes.h"
+#include "core/ubsocket_conn_reactor.h"
+#include "core/ubsocket_raw_socket.h"
 #include "core/ubsocket_data_tx.h"
 #include "core/ubsocket_socket.h"
 #include "core/ubsocket_socket_helper.h"
-#include "core/ubsocket_tx_cqe_poller.h"
 #include "include/ubsocket.h"
 
 using namespace ock::ubs;
-
-// ===== Public C API for UB degradation support =====
-
-UBS_API int ubsocket_is_ub_transport(int fd)
-{
-    if (fd < 0 || GlobalSetting::UBS_NATIVE_TCP_MODE || !GlobalSetting::UBS_INITED) {
-        return -1;
-    }
-    SocketPtr sock = ArraySet<Socket>::GetInstance().GetItem(fd);
-    if (sock == nullptr) {
-        return 0; // not in ArraySet → TCP (degraded or plain TCP)
-    }
-    return 1; // in ArraySet → UB transport active
-}
-
-UBS_API int ubsocket_set_degrade_enable(int enable)
-{
-    // Set directly even if UBS_INITED is false, so that brpc can set
-    // the flag before ubsocket_init() runs (GlobalInitialize may be
-    // deferred). LoadEnv will not override this if the env var is
-    // not set.
-    GlobalSetting::UBS_ENABLE_DEGRADE = (enable != 0);
-    return 0;
-}
-
 UBS_API int UB_API_WRAP(socket)(int domain, int type, int protocol)
 {
     if (GlobalSetting::UBS_NATIVE_TCP_MODE) {
         return LibcApi::socket(domain, type, protocol);
     }
     int fd;
-    if (domain == AF_SMC) {
-        fd = LibcApi::socket(AF_INET, type, protocol);
-    } else {
-        return LibcApi::socket(domain, type, protocol);
-    }
+    UBS_VLOG_TRACE("create socket with domain(%d) AF_SMC=%d.", domain, AF_SMC);
+    bool useUb = domain == AF_SMC;
+    domain = useUb ? AF_INET : domain;
+    fd = LibcApi::socket(domain, type, protocol);
     if (fd < 0) {
+        UBS_VLOG_ERR("socket() failed, ret: %d, errno: %d, errmsg: %s\n", fd, errno, Func::Error2Str(errno));
         return fd;
     }
-    /* 同 Acceptor::DoAccept：fd 超出 ArraySet 容量时登记会静默失败（issue #44），这里按 EMFILE 明确拒绝 */
-    const uint32_t fd_capacity = ArraySet<Socket>::GetInstance().Capacity();
-    if (UNLIKELY(static_cast<uint32_t>(fd) >= fd_capacity)) {
-        UBS_VLOG_ERR("socket() fd %d exceeds socket table capacity %u (RLIMIT_NOFILE / FD_CAPACITY_HARD_LIMIT)\n", fd,
-                     fd_capacity);
-        LibcApi::close(fd);
-        errno = EMFILE;
-        return -1;
-    }
     SocketPtr socketPtr;
-    Result ret = SocketBase::Create(fd, SocketType::SOCK_TYPE_UMQ, socketPtr);
+    SocketType socketType = useUb ? SocketType::SOCK_TYPE_URMA : SocketType::SOCK_TYPE_TCP;
+    Result ret = SocketBase::Create(fd, socketType, socketPtr);
     if (ret != UBS_OK) {
         UBS_VLOG_ERR("CreateSocketFd() failed, fd: %d, ret: %d\n", fd, ret);
         LibcApi::close(fd);
+        /* POSIX 出口：失败返回 -1 + errno（内部未设 errno 时按失败类型兜底） */
+        errno = (ret == UBS_MALLOC_FAILED) ? ENOMEM : EIO;
         return -1;
     }
+    if (useUb) {
+        int event_fd = eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC);
+        if (event_fd < 0) {
+            UBS_VLOG_ERR("eventfd() failed, ret: %d, errno: %d, errmsg: %s\n", event_fd, errno, Func::Error2Str(errno));
+            LibcApi::close(fd);
+            return -1;
+        }
+        socketPtr->event_fd_ = event_fd;
+    }
+    UBS_VLOG_TRACE("create ub socket(%d) success.", fd);
     ArraySet<Socket>::GetInstance().OverrideItem(fd, socketPtr.Get());
     return fd;
 }
@@ -83,6 +64,11 @@ UBS_API int UB_API_WRAP(shutdown)(int fd, int how)
         return LibcApi::shutdown(fd, how);
     }
 
+    /* URMA socket 半关闭走 Shutdown 虚方法 (post SHUTDOWN / 收发门控); */
+    SocketPtr sock = ArraySet<Socket>::GetInstance().GetItem(fd);
+    if (sock.Get() != nullptr && sock->Type() == SocketType::SOCK_TYPE_URMA) {
+        return sock->Shutdown(how);
+    }
     return LibcApi::shutdown(fd, how);
 }
 
@@ -91,39 +77,26 @@ UBS_API int UB_API_WRAP(close)(int fd)
     if (GlobalSetting::UBS_NATIVE_TCP_MODE) {
         return LibcApi::close(fd);
     }
-    bool need_shutdown = false;
-    {
-        SocketPtr close_sock = ArraySet<Socket>::GetInstance().GetItem(fd);
-        // 跳过 listen fd：shutdown 后 accept() 持续返回 EINVAL，brpc accept 循环会忙循环；且 listen fd 无 writev。
-        need_shutdown = (close_sock != nullptr && close_sock->create_type_ != SOCK_CREATE_TYPE_LISTEN);
-    }
-    if (need_shutdown) {
-        // 关闭窗口：OverrideItem 移除 ArraySet 后，socket 析构会执行 UMQ 拆除(毫秒级)，期间 ArraySet
-        // 已空但 fd 仍开，并发 writev 会回退到原生 TCP 把真实数据发到对端(对端 UMQ 模式读不到，导致
-        // 残留数据堵住 FIN 检测、socket 泄漏)。先 shutdown(不释放 fd 号、不改变拆除顺序)使该窗口内
-        // writev 拿到 EPIPE，并立即向对端发 FIN。shutdown 仅置状态，fd 在 UMQ 拆除期间仍有效。
-        LibcApi::shutdown(fd, SHUT_RDWR);
-    }
-    /* OverrideItem hands back the ArraySet's ref — for a socket brpc has already
-     * deregistered (RemoveConsumer precedes close) that is the LAST ref, and
-     * dropping it here would run ~UmqSocket's UB teardown (unbind + up to
-     * UMQ_DESTROY_FLUSH_TIMEOUT_MS of CQE drain + destroy) inline on this —
-     * typically a brpc worker — thread. Hand it to the reaper instead; the
-     * fd itself is closed right away. If the reaper is not running, the ref
-     * drops at scope exit → inline teardown exactly as before. */
-    SocketPtr last_ref = ArraySet<Socket>::GetInstance().OverrideItem(fd, nullptr);
-    if (last_ref != nullptr && last_ref->create_type_ != SOCK_CREATE_TYPE_LISTEN) {
-        /* The fd goes with the socket: the reaper closes it only after the
-         * UMQ is destroyed, so the kernel cannot recycle this number for a
-         * new link while the old UMQ (umq_ctx == fd) is still alive and its
-         * completions could be misrouted to the newcomer. shutdown() above
-         * already sent FIN and blocks any further I/O on the number. */
-        if (TxCqePoller::Instance().RetireSocket(fd, std::move(last_ref))) {
-            return 0; /* parked: reaper owns fd + socket from here */
+    SocketPtr sock = ArraySet<Socket>::GetInstance().GetItem(fd);
+    if (sock.Get() != nullptr) {
+        /* 建链中 close：先让 reactor 停止推进并移出监听（fd 归应用，不在此 close），再注销 ArraySet 并 close */
+        if (sock->State() == SOCK_STAT_CONNECTING) {
+            ConnDispatcher::Instance().Cancel(fd);
         }
-        /* reaper not running: last_ref (if still held) drops at scope exit → inline teardown */
+        sock->State(SOCK_STAT_CLOSE);
+        sock->OnLocalClose();
     }
-    return close(fd);
+    ArraySet<Socket>::GetInstance().OverrideItem(fd, nullptr);
+    OnSocketClosed(fd);
+    /* 有序关闭 — 本端即将 close, 发送 FIN-like CLOSE 通知对端 */
+    if (sock.Get() != nullptr) {
+        if (sock->PostCloseToPeer()) {
+            /* fd 号已被传输层占位接管, 由 hold 释放路径 close 归还;
+             * 此处再 close 会把占位号提前还给内核, fd 复用防护窗口失效 */
+            return 0;
+        }
+    }
+    return LibcApi::close(fd);
 }
 
 UBS_API int UB_API_WRAP(accept)(int fd, struct sockaddr *address, socklen_t *address_len)
@@ -133,12 +106,21 @@ UBS_API int UB_API_WRAP(accept)(int fd, struct sockaddr *address, socklen_t *add
     }
 
     SocketPtr sock = ArraySet<Socket>::GetInstance().GetItem(fd);
-    auto sockBase = RefConvert<Socket, SocketBase>(sock);
-    if (sockBase == nullptr) {
-        return LibcApi::accept(fd, address, address_len);
+    if (sock == nullptr) {
+        if (GlobalSetting::UBS_DIRECT_IO_ENABLE) {
+            return LibcApi::accept(fd, address, address_len);
+        }
+        errno = EBADF;
+        return -1;
     }
-
-    return sockBase->Accept(sock, address, address_len);
+    auto sockBase = RefStaticCastToRaw<SocketBase>(sock);
+    int ret = sockBase->Accept(sock, address, address_len);
+    UBS_VLOG_TRACE("accept on fd(%d) is ubsocket, use ubsocket accept return %d.", fd, ret);
+    /* POSIX 出口：仅 UBS_ERROR（acceptor 未设置等内层异常）规范化为 -1，errno 已由内层设置 */
+    if (ret == static_cast<int>(UBS_ERROR)) {
+        return -1;
+    }
+    return ret;
 }
 
 UBS_API int UB_API_WRAP(accept4)(int fd, struct sockaddr *address, socklen_t *address_len, int flags)
@@ -152,7 +134,7 @@ UBS_API int UB_API_WRAP(accept4)(int fd, struct sockaddr *address, socklen_t *ad
 
 UBS_API int UB_API_WRAP(bind)(int fd, const struct sockaddr *addr, socklen_t addrlen)
 {
-    UBS_VLOG_DEBUG("Binding to IP: %s, Port: %d\n", SocketConnHelper::ExtractIpFromSockAddr(addr).c_str(),
+    UBS_VLOG_INFO("Binding to IP: %s, Port: %d\n", SocketConnHelper::ExtractIpFromSockAddr(addr).c_str(),
                   SocketConnHelper::ExtractPortFromSockAddr(addr));
     if (GlobalSetting::UBS_NATIVE_TCP_MODE) {
         return LibcApi::bind(fd, addr, addrlen);
@@ -169,22 +151,33 @@ UBS_API int UB_API_WRAP(listen)(int fd, int backlog)
 
     SocketPtr sock = ArraySet<Socket>::GetInstance().GetItem(fd);
     if (sock == nullptr) {
+        if (GlobalSetting::UBS_DIRECT_IO_ENABLE) {
+            return LibcApi::listen(fd, backlog);
+        }
+        errno = EBADF;
+        return -1;
+    }
+    if (sock->Type() == SocketType::SOCK_TYPE_TCP) {
         return LibcApi::listen(fd, backlog);
     }
     sock->create_type_ = SOCK_CREATE_TYPE_LISTEN;
     UBHandshakeMode ubHandshakeMode = GlobalSetting::UBS_HAND_SHAKE_MODE;
     if (ubHandshakeMode == UBHandshakeMode::UB_SOCK_OPT) {
-        UBS_VLOG_DEBUG("Enable ub handshake option\n");
+        UBS_VLOG_INFO("Enable ub handshake option\n");
         int opt = 1;
         if (LibcApi::setsockopt(fd, IPPROTO_TCP, TCP_UB_SOCKET_HANDSHAKE, &opt, sizeof(opt)) == 0) {
             return LibcApi::listen(fd, backlog);
         }
-        UBS_VLOG_WARN("Unable to enable ub handshake option. Handshake mode fallback to TFO.\n");
+        if (GlobalSetting::GetConnMode() == ConnMode::FULL_ASYNC) {
+            UBS_VLOG_INFO("Unable to enable ub handshake option in full_async mode, Handshake mode fallback to TCP.\n");
+            return LibcApi::listen(fd, backlog);
+        }
+        UBS_VLOG_INFO("Unable to enable ub handshake option. Handshake mode fallback to TFO.\n");
         GlobalSetting::UBS_HAND_SHAKE_MODE = UBHandshakeMode::TFO;
         ubHandshakeMode = UBHandshakeMode::TFO;
     }
     if (ubHandshakeMode == UBHandshakeMode::TFO) {
-        UBS_VLOG_DEBUG("Enable Server TFO, with QLen %d\n", backlog);
+        UBS_VLOG_INFO("Enable Server TFO, with QLen %d\n", backlog);
         // enable tfo
         if (LibcApi::setsockopt(fd, SOL_TCP, TCP_FASTOPEN, &backlog, sizeof(backlog)) < 0) {
             UBS_VLOG_WARN("Unable to enable server TFO.\n");
@@ -200,11 +193,48 @@ UBS_API int UB_API_WRAP(connect)(int fd, const struct sockaddr *address, socklen
     }
     SocketPtr sock = ArraySet<Socket>::GetInstance().GetItem(fd);
     if (sock == nullptr) {
-        return LibcApi::connect(fd, address, address_len);
+        if (GlobalSetting::UBS_DIRECT_IO_ENABLE) {
+            return LibcApi::connect(fd, address, address_len);
+        }
+        UBS_VLOG_ERR("connect socket lookup failed, fd=%d, capacity=%u\n", fd,
+                     ArraySet<Socket>::GetInstance().Capacity());
+        errno = EBADF;
+        return -1;
     }
     sock->create_type_ = SOCK_CREATE_TYPE_CONNECT;
-    auto sockBase = RefConvert<Socket, SocketBase>(sock);
-    return sockBase->Connect(sock, address, address_len);
+    auto sockBase = RefStaticCastToRaw<SocketBase>(sock);
+
+    /* 全异步 connect 分流：仅非阻塞 fd、非 TFO、非纯 TCP。TFO 会临时切阻塞，不能污染共享 poll 线程。 */
+    bool nonblocking = !SocketConnHelper::IsBlocking(fd);
+    bool tfo = (GlobalSetting::UBS_HAND_SHAKE_MODE == UBHandshakeMode::TFO);
+    if (GlobalSetting::ClientAsyncConnectEnabled() && nonblocking && !tfo && sock->Type() != SocketType::SOCK_TYPE_TCP) {
+        /* 建链中二次 connect：不重复提交，透传 libc 得到 EALREADY/EISCONN/0（对齐 POSIX） */
+        if (sock->State() == SOCK_STAT_CONNECTING) {
+            return LibcApi::connect(fd, address, address_len);
+        }
+
+        if (sockBase->ConnectAsync(sock, address, address_len) == 0) {
+            errno = EINPROGRESS;
+            return -1;
+        }
+        UBS_VLOG_WARN("async connect submit failed, fallback to sync connect, fd: %d\n", fd);
+    }
+
+    /* POSIX 出口：内层 Result 失败统一规范化为 -1 + errno（errno 由 urma 转换层设置）。
+     * 调用前必须 errno = 0：内层存在只返回 Result 不设置 errno 的失败路径（如 connector 空指针/参数校验），
+     * 若不重置，陈旧 errno 会透传掩盖 EIO 兜底。 */
+    errno = 0;
+    Result connect_ret = sockBase->Connect(sock, address, address_len);
+    if (connect_ret != UBS_OK) {
+        const int error = errno == 0 ? EIO : errno;
+        if (error != EINPROGRESS && error != EALREADY && error != EISCONN) {
+            const auto *peer = error == EFAULT ? nullptr : address;
+            SocketConnHelper::LogClientConnectFailure(fd, peer, address_len, error);
+        }
+        errno = error;
+        return -1;
+    }
+    return 0;
 }
 
 UBS_API ssize_t UB_API_WRAP(readv)(int fd, const struct iovec *iov, int iovcnt)
@@ -213,10 +243,14 @@ UBS_API ssize_t UB_API_WRAP(readv)(int fd, const struct iovec *iov, int iovcnt)
         return LibcApi::readv(fd, iov, iovcnt);
     }
     SocketPtr sock = ArraySet<Socket>::GetInstance().GetItem(fd);
-    auto sockBase = RefConvert<Socket, SocketBase>(sock);
-    if (sockBase == nullptr) {
-        return LibcApi::readv(fd, iov, iovcnt);
+    if (sock == nullptr) {
+        if (GlobalSetting::UBS_DIRECT_IO_ENABLE) {
+            return LibcApi::readv(fd, iov, iovcnt);
+        }
+        errno = EBADF;
+        return -1;
     }
+    auto sockBase = RefStaticCastToRaw<SocketBase>(sock);
     return sockBase->ReadV(sock, iov, iovcnt);
 }
 
@@ -226,10 +260,14 @@ UBS_API ssize_t UB_API_WRAP(writev)(int fd, const struct iovec *iov, int iovcnt)
         return LibcApi::writev(fd, iov, iovcnt);
     }
     SocketPtr sock = ArraySet<Socket>::GetInstance().GetItem(fd);
-    auto sockBase = RefConvert<Socket, SocketBase>(sock);
-    if (sockBase == nullptr) {
-        return LibcApi::writev(fd, iov, iovcnt);
+    if (sock == nullptr) {
+        if (GlobalSetting::UBS_DIRECT_IO_ENABLE) {
+            return LibcApi::writev(fd, iov, iovcnt);
+        }
+        errno = EBADF;
+        return -1;
     }
+    auto sockBase = RefStaticCastToRaw<SocketBase>(sock);
     return sockBase->WriteV(sock, iov, iovcnt);
 }
 
@@ -239,7 +277,21 @@ UBS_API ssize_t UB_API_WRAP(send)(int fd, const void *buf, size_t len, int flags
         return LibcApi::send(fd, buf, len, flags);
     }
 
-    return 0;
+    SocketPtr sock = ArraySet<Socket>::GetInstance().GetItem(fd);
+    if (sock == nullptr) {
+        UBS_VLOG_TRACE("send on fd(%d) not ubsocket, use libc send.", fd);
+        if (GlobalSetting::UBS_DIRECT_IO_ENABLE) {
+            return LibcApi::send(fd, buf, len, flags);
+        }
+        errno = EBADF;
+        return -1;
+    }
+    if (len == 0) {
+        return 0;
+    }
+
+    auto sockBase = RefStaticCastToRaw<SocketBase>(sock);
+    return sockBase->Send(sock, buf, len, flags);
 }
 
 UBS_API ssize_t UB_API_WRAP(recv)(int fd, void *buf, size_t len, int flags)
@@ -248,7 +300,21 @@ UBS_API ssize_t UB_API_WRAP(recv)(int fd, void *buf, size_t len, int flags)
         return LibcApi::recv(fd, buf, len, flags);
     }
 
-    return 0;
+    SocketPtr sock = ArraySet<Socket>::GetInstance().GetItem(fd);
+    if (sock == nullptr) {
+        UBS_VLOG_TRACE("recv on fd(%d) not ubsocket, use libc recv.", fd);
+        if (GlobalSetting::UBS_DIRECT_IO_ENABLE) {
+            return LibcApi::recv(fd, buf, len, flags);
+        }
+        errno = EBADF;
+        return -1;
+    }
+    if (len == 0) {
+        return 0;
+    }
+
+    auto sockBase = RefStaticCastToRaw<SocketBase>(sock);
+    return sockBase->Recv(sock, buf, len, flags);
 }
 
 UBS_API ssize_t UB_API_WRAP(read)(int fd, void *buf, size_t nbyte)
@@ -341,17 +407,18 @@ UBS_API int UB_API_WRAP(setsockopt)(int fd, int level, int optname, const void *
         return LibcApi::setsockopt(fd, level, optname, optval, optlen);
     }
 
-    /* design §4.2: intercept SOL_UB level options (e.g. UBS_OPT_RPC_TIMEOUT_MS)
-     * and route them to the SocketBase::SetSockOpt handler. Lower levels fall
-     * through to the libc setsockopt. */
-    if (level >= static_cast<int>(UbsocketLevel::SOL_UB)) {
+    /* SO_LINGER: 传输后端影子配置 (URMA 用于控制 close 行为), 其余 socket 类型透传内核。 */
+    if (level == SOL_SOCKET && optname == SO_LINGER) {
         SocketPtr sock = ArraySet<Socket>::GetInstance().GetItem(fd);
-        auto sockBase = RefConvert<Socket, SocketBase>(sock);
-        if (sockBase == nullptr) {
-            errno = ENOTSOCK;
-            return -1;
+        if (sock != nullptr && sock->Type() == SocketType::SOCK_TYPE_URMA) {
+            if (optval == nullptr || optlen < sizeof(struct linger)) {
+                errno = EINVAL;
+                return -1;
+            }
+            if (sock->SetLingerOpt(*static_cast<const struct linger *>(optval)) == 0) {
+                return 0;
+            }
         }
-        return sockBase->SetSockOpt(fd, level, optname, optval, optlen);
     }
 
     return LibcApi::setsockopt(fd, level, optname, optval, optlen);
@@ -364,9 +431,38 @@ UBS_API int UB_API_WRAP(getsockopt)(int fd, int level, int optname, void *optval
     }
 
     SocketPtr sock = ArraySet<Socket>::GetInstance().GetItem(fd);
-    auto sockBase = RefConvert<Socket, SocketBase>(sock);
-    if (sockBase == nullptr) {
-        return LibcApi::getsockopt(fd, level, optname, optval, optlen);
+    if (sock == nullptr) {
+        if (GlobalSetting::UBS_DIRECT_IO_ENABLE) {
+            return LibcApi::getsockopt(fd, level, optname, optval, optlen);
+        }
+        errno = EBADF;
+        return -1;
+    }
+    auto sockBase = RefStaticCastToRaw<SocketBase>(sock);
+
+    /* SO_LINGER: URMA 影子配置回读 */
+    if (level == SOL_SOCKET && optname == SO_LINGER && sock->Type() == SocketType::SOCK_TYPE_URMA) {
+        if (optval == nullptr || optlen == nullptr || *optlen < sizeof(struct linger)) {
+            errno = EINVAL;
+            return -1;
+        }
+        struct linger value = {};
+        if (sock->GetLingerOpt(value) == 0) {
+            *static_cast<struct linger *>(optval) = value;
+            *optlen = sizeof(struct linger);
+            return 0;
+        }
+    }
+
+    if (level == SOL_SOCKET && optname == SO_ERROR && sock->Type() == SocketType::SOCK_TYPE_URMA &&
+        sock->FdDuplicated()) {
+        if (optval == nullptr || optlen == nullptr || *optlen < sizeof(int)) {
+            errno = EINVAL;
+            return -1;
+        }
+        *static_cast<int *>(optval) = (sock->State() == SOCK_STAT_BROKEN) ? ECONNRESET : 0;
+        *optlen = sizeof(int);
+        return 0;
     }
 
     if (level < static_cast<int>(UbsocketLevel::SOL_UB)) {

@@ -18,32 +18,16 @@ namespace ock {
 namespace ubs {
 class Profiling {
 public:
-    static int Init(uint32_t tracepoint_count, const char *dumpPath, uint16_t dumpIntervaMin)
+    static int Init(uint32_t tracepoint_count, const char *dumpPath, uint16_t dumpIntervaMin,
+                    extra_prof_type_t extraProfType = EXTRA_PROF_NONE)
     {
         ubsocket_prof_option_t option{};
         option.tracepoint_count = tracepoint_count;
         option.enable_dump = 1;
         option.dump_file_path = dumpPath;
         option.dump_interval_min = dumpIntervaMin;
+        option.extra_prof_type = extraProfType;
         return ubsocket_prof_init(&option);
-    }
-
-    static void InitClockTimer()
-    {
-#if defined(ENABLE_CPU_MONOTONIC) && defined(__aarch64__)
-        /* get frequ */
-        uint64_t tmpFreq = 0;
-        __asm__ volatile("mrs %0, cntfrq_el0" : "=r"(tmpFreq));
-
-        /* calculate */
-        tmpFreq = tmpFreq / 1000L / 1000L;
-        if (tmpFreq == 0) {
-            UBS_VLOG_ERR("Ubsocket prof get cpu freq failed for arm cpu");
-            ubsocket_arm_cpu_freq = 1;
-        } else {
-            ubsocket_arm_cpu_freq = tmpFreq;
-        }
-#endif
     }
 
     static int Uninit()
@@ -58,7 +42,7 @@ public:
         if (len < 0 || out_buf == nullptr) {
             return UBS_ERROR;
         }
-        out_str.append(out_buf, len);
+        out_str = std::string(out_buf, len);
         free(out_buf);
         return UBS_OK;
     }

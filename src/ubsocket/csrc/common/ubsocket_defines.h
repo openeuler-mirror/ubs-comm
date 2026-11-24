@@ -40,13 +40,16 @@ using Result = int32_t;
 
 #define RPC_ADPT_FD_MAX (8192)
 
+// The URMA immediate-data format carries an 18-bit fd.
+constexpr uint32_t FD_CAPACITY_HARD_LIMIT = 1U << 18;
+
 enum dev_schedule_policy {
     ROUND_ROBIN = 1,
     CPU_AFFINITY = 2,
     CPU_AFFINITY_PRIORITY = 3,
 };
 
-enum ub_trans_mode {
+enum ub_trans_mode : uint8_t {
     RC_TP,
     RM_TP,
     RM_CTP,
@@ -95,6 +98,60 @@ enum class LinkSelectionPolicy : uint8_t {
     RAW_DEVICE,
 };
 
+enum class SplitTraceLevel : uint8_t {
+    LEVEL_NONE = 0,
+    LEVEL_UBSOCKET = 1 << 0, // 0x01
+    LEVEL_URMA = 1 << 2,     // 0x04
+
+    LEVEL_ALL = LEVEL_UBSOCKET | LEVEL_URMA
+};
+
+/**
+ * @brief Describes how epoll events are handled for multiple concurrent connections
+ *        in ubsocket: which thread (or thread group) executes the read/write
+ *        operations once epoll_wait returns ready events.
+ */
+enum EpollHandleMode : uint8_t {
+    EPOLL_HANDLE_MODE_MIN = 0,
+
+    /**
+     * @brief Thread-per-connection mode.
+     *
+     * Each connection owns a dedicated thread that blocks in epoll_wait;
+     * when an event arrives, read/write is executed on that same thread.
+     *
+     * Pros: lock-free, no cross-thread switching, low read/write latency.
+     * Cons: thread overhead grows with the number of connections.
+     */
+    POLLER = EPOLL_HANDLE_MODE_MIN,
+
+    /**
+     * @brief Epoll-integrated mode (ubsocket itself spawns NO worker pool).
+     *
+     * A single dispatcher (epoll_wait) thread polls the JFC inline and turns ready urma sockets
+     * into readable events; the actual read/write is executed on an EXTERNAL IO thread pool of
+     * the application (e.g. brpc IO threads calling readv/writev).
+     *
+     * Pros: thread count is bounded by the external pool, scales to a large number of connections.
+     * Cons: cross-thread dispatch overhead and lock contention.
+     */
+    EPOLL,
+
+    EPOLL_HANDLE_MODE_COUNT
+};
+
+// 重载按位与运算符，支持 enum class 直接参与位运算
+inline SplitTraceLevel operator&(SplitTraceLevel lhs, SplitTraceLevel rhs)
+{
+    return static_cast<SplitTraceLevel>(static_cast<uint8_t>(lhs) & static_cast<uint8_t>(rhs));
+}
+
+// 重载按位或运算符，方便组合
+inline SplitTraceLevel operator|(SplitTraceLevel lhs, SplitTraceLevel rhs)
+{
+    return static_cast<SplitTraceLevel>(static_cast<uint8_t>(lhs) | static_cast<uint8_t>(rhs));
+}
+
 #ifndef TCP_UB_SOCKET_HANDSHAKE
 #define TCP_UB_SOCKET_HANDSHAKE 144
 #endif
@@ -119,10 +176,7 @@ enum class LinkSelectionPolicy : uint8_t {
 
 constexpr uint64_t CONTROL_PLANE_PROTOCOL_NEGOTIATION = 0xff52504341445054;
 constexpr uint32_t NEGOTIATE_SOCKET_ID_MAX_NUM = 256;
-constexpr uint32_t UMQ_BIND_INFO_SIZE_MAX = 8192;
-/* 方案B：NegotiateReq 尾部可携带客户端 bind_info（≤ UMQ_BIND_INFO_SIZE_MAX），
- * 发送缓冲随之扩大：magic+version+len(16) + req(≤64) + size(8) + bind_info(8192)。 */
-constexpr uint32_t NEGOTIATE_REQ_BUFFER_SIZE = 8320;
+constexpr uint32_t NEGOTIATE_REQ_BUFFER_SIZE = 64;
 constexpr uint32_t DIVIDED_NUMBER = 2;
 constexpr uint32_t CACHE_LINE_ALIGNMENT = 64;
 constexpr uint16_t TX_HANDLE_THRESHOLD = 2;
@@ -134,28 +188,27 @@ constexpr uint32_t TX_SGE_MAX = 1;
 /* unsolicited bytes use the same setting as brpc
  * accumulated bytes exceed UNSOLICITED_BYTES_MAX will generate a solicited interrupt event at remote */
 constexpr uint32_t TX_UNSOLICITED_BYTES_MAX = 1048576;
-constexpr uint32_t NEGOTIATE_TIMEOUT_MS = 20000;
-constexpr uint32_t SEND_RECV_POLL_SLICE_MS = 10;
 constexpr uint32_t FLUSH_SOCKET_MSG_BUFFER_LEN = 1024;
 constexpr uint32_t FLUSH_TIMEOUT_MS = 200;
-constexpr uint32_t CONTROL_PLANE_TIMEOUT_MS = 20000;
-// 析构路径 flush 超时: 覆盖硬件 RNR 重试周期 (rnr_retry=6, err_timeout=2s => 12s) + 3s 余量
-constexpr uint32_t UMQ_DESTROY_FLUSH_TIMEOUT_MS = 15000;
-// umq_destroy 重试: jetty 仍 BUSY 时 (in-flight WR 未完成) 间隔重试
-constexpr int UMQ_DESTROY_MAX_RETRIES = 3;
-constexpr int UMQ_DESTROY_RETRY_INTERVAL_US = 500000;
-constexpr uint64_t UMQ_MEM_MIN_EXPAND_SIZE_MB = 64;
-constexpr uint32_t UBS_RX_PORT_NUM = 4;
+constexpr uint32_t CONTROL_PLANE_TIMEOUT_MS = 2000;
+/* 协商超时拆分（客户端等响应 vs 服务端等首包，对超时需求相反，共用一个常量会互相伤害）：
+ * 1) NEGOTIATE_REPLY_TIMEOUT_MS(2s) — 客户端连接发起后等对端响应(rsp)的预算。全异步 server 的
+ *    rsp 由 poll 线程收 req 后内联发送，不经重活队列，延迟仅为 poll 调度量级；
+ *    但 poll 线程可能被其他连接的收发占用，故给足一个控制面预算(2s)而非原来的 10ms。
+ * 2) NEGOTIATE_ACCEPT_TIMEOUT_MS(10ms) — 服务端同步/半异步 worker 等客户端首包(req)及回包。该路径
+ *    每连接独占 worker，短超时可及时回收"只连不发"的连接；放大到秒级会让少数坏连接钉死 worker。 */
+constexpr uint32_t NEGOTIATE_REPLY_TIMEOUT_MS = 2000;
+constexpr uint32_t NEGOTIATE_ACCEPT_TIMEOUT_MS = 10;
 
+constexpr uint64_t SIZE_1K = 1024;
 constexpr uint64_t SIZE_4K = 4096;
 constexpr uint64_t SIZE_8K = 8192;
 constexpr uint64_t SIZE_16K = 16384;
 constexpr uint64_t SIZE_32K = 32768;
 constexpr uint64_t SIZE_64K = 65536;
-constexpr uint64_t SIZE_128K = 131072;
-constexpr uint64_t SIZE_256K = 262144;
-constexpr uint64_t SIZE_512K = 524288;
 constexpr uint64_t SIZE_1M = 1048576;
+constexpr uint64_t SIZE_1G = 1073741824;
+constexpr uint64_t SIZE_1T = 1099511627776;
 constexpr uint64_t MASK_DIFF = 1;
 constexpr uint64_t IOBUF_DIFF = 32;
 constexpr uint16_t REFILL_THRESHOLD = 32;
@@ -167,11 +220,9 @@ constexpr uint32_t GET_PER_ACK = 32;
 // see #66
 constexpr uint32_t POLL_BATCH_MAX = 256;
 
-constexpr const uint32_t NET_STR_ERROR_BUF_SIZE = 128;
+constexpr uint32_t POLL_TX_RETRY_MAX_CNT = 50;
 
-constexpr uint32_t BLOCK_TYPE_STR_LEN_MAX = 64;
-constexpr const char *DEFAULT_QBUF_BLOCK_TYPE = "default"; // CTP:4k TP:8k
-constexpr const char *LARGE_QBUF_BLOCK_TYPE = "large";     // 64k
+constexpr const uint32_t NET_STR_ERROR_BUF_SIZE = 128;
 
 constexpr uint32_t BRPC_SYM_STR_LEN_MAX = 128;
 constexpr uint32_t BRPC_ALLOC_DEFAULT_BUF_NUM = 1;
@@ -186,38 +237,10 @@ constexpr uint16_t NODE_STR_SIZE = 4;
 
 static const std::string EMPTY_STR;
 
-constexpr uint32_t UBSOCKET_TRACE_TIME_DEFAULT = 1;
-constexpr uint32_t UBSOCKET_TRACE_TIME_MIN = 1;
-constexpr uint32_t UBSOCKET_TRACE_TIME_MAX = 300;
-
-/* KPI 落盘：UBSOCKET_MONITOR_FILE_SIZE 现为磁盘总占用上限（覆盖式轮转，单位 MB），
-   环境变量可配，默认 40MB，范围 [10, 600]。落盘最多 2 个文件（1 活动 + 1 轮转槽位），
-   单文件轮转大小 = 上限 / 2，超阈值后循环覆写最旧的槽位文件。 */
-constexpr uint32_t UBSOCKET_TRACE_FILE_SIZE_DEFAULT = 40;
-constexpr uint32_t UBSOCKET_TRACE_FILE_SIZE_MIN = 10;
-constexpr uint32_t UBSOCKET_TRACE_FILE_SIZE_MAX = 600;
-
-constexpr uint32_t UBSOCKET_TRACE_FILE_PATH_LEN_MIN = 1;
-constexpr uint32_t UBSOCKET_TRACE_FILE_PATH_LEN_MAX = 512;
-
-constexpr uint32_t UBSOCKET_PROBE_TIME_MS_MIN = 1;
-constexpr uint32_t UBSOCKET_PROBE_TIME_MS_MAX = 360000;
-
-constexpr uint32_t UBSOCKET_PROBE_BATCH_MIN = 1;
-constexpr uint32_t UBSOCKET_PROBE_BATCH_MAX = 500;
-
-/* TX-STAT: 发送侧流控统计探测（默认开启；采样间隔/落盘文件可配置） */
-constexpr bool UBSOCKET_TX_STAT_ENABLE_DEFAULT = true;
-constexpr uint32_t UBSOCKET_TX_STAT_INTERVAL_MS_DEFAULT = 1000; /* 1s */
-constexpr uint32_t UBSOCKET_TX_STAT_INTERVAL_MS_MIN = 1000;     /* 下限 1s 硬约束 */
-constexpr uint32_t UBSOCKET_TX_STAT_INTERVAL_MS_MAX = 3600000;  /* 1h */
-constexpr uint32_t UBSOCKET_TX_STAT_MAX_MB_DEFAULT = 64;
-constexpr uint32_t UBSOCKET_TX_STAT_MAX_MB_MIN = 1;
-constexpr uint32_t UBSOCKET_TX_STAT_MAX_MB_MAX = 4096;
-constexpr uint32_t UBSOCKET_TX_STAT_HEARTBEAT_SEC_DEFAULT = 0; /* 0=关闭心跳 */
-constexpr uint32_t UBSOCKET_TX_STAT_HEARTBEAT_SEC_MAX = 3600;
-constexpr uint32_t UBSOCKET_TX_STAT_FILE_LEN_MAX = 256;
-constexpr const char *UBSOCKET_TX_STAT_FILE_DEFAULT = "/tmp/ubsocket/stat/tx_stat_<pid>.log";
+constexpr uint32_t UBSOCKET_STAT_INTERVAL_DEFAULT = 120;
+constexpr uint32_t UBSOCKET_STAT_INTERVAL_MIN = 1;
+constexpr uint32_t UBSOCKET_STAT_INTERVAL_MAX = 300;
+constexpr uint32_t UBSOCKET_DUMP_PATH_LEN_MAX = 512;
 
 constexpr int8_t UBSOCKET_LINK_PRIORITY_NOT_SET = -1;
 constexpr int8_t UBSOCKET_LINK_PRIORITY_DEFAULT = 4;
@@ -226,6 +249,9 @@ constexpr uint8_t BRPC_TRACE_FIRST_STR_SIZE = 4;
 constexpr uint8_t BRPC_TRACE_SECOND_VALUE_SIZE = 4;
 constexpr uint8_t BRPC_TRACE_HEADER_SIZE = 12;
 constexpr uint32_t BRPC_TRACE_FIRST_MAGIC = 0x50525043U;
+
+static constexpr uint64_t UBSOCKET_MS_TO_NS = 1000000ULL;
+static constexpr uint64_t UBSOCKET_S_TO_NS = 1000000000ULL;
 } // namespace ubs
 } // namespace ock
 

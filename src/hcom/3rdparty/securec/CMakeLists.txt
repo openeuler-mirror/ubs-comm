@@ -48,14 +48,14 @@ if(NOT LIBBOUNDCHECK_INCLUDE_DIR OR NOT LIBBOUNDCHECK_SHARED_LIBRARY)
                 FetchContent_Declare(
                         libboundscheck
                         GIT_REPOSITORY https://atomgit.com/openeuler/libboundscheck.git
-                        GIT_TAG        v1.1.16
+                        GIT_TAG        master
                 )
                 FetchContent_MakeAvailable(libboundscheck)
                 # 获取 hcom 源码路径
                 FetchContent_GetProperties(libboundscheck)
                 set(SECUREC_SRC_DIR ${libboundscheck_SOURCE_DIR}/src/hcom)
                 execute_process(
-                        COMMAND make CC=${CMAKE_C_COMPILER}
+                        COMMAND make CC=gcc
                         WORKING_DIRECTORY ${libboundscheck_SOURCE_DIR}
                         RESULT_VARIABLE MAKE_RESULT
                 )

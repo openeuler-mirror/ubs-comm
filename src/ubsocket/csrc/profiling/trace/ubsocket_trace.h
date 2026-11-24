@@ -12,219 +12,633 @@
 #define UBS_COMM_UBSOCKET_TRACE_H
 
 #include <atomic>
-#include <cstdint>
-#include <cstdio>
-#include <cstring>
-#include <algorithm>
+#include <memory>
 #include <thread>
-#include <chrono>
 #include "common/ubsocket_common_includes.h"
 #include "common/ubsocket_global_setting.h"
 #include "include/ubsocket_def.h"
-#include "profiling/ubsocket_prof.h"
 
 namespace ock {
 namespace ubs {
 
-class Socket;
-
-enum TracePath : uint8_t {
-    PATH_UB_TX_ASYNC = 0,
-    PATH_UB_TX       = 1,
-    PATH_UB_RX       = 2,
-    PATH_BRPC_PROC   = 3,
-    PATH_COUNT,
+struct SplitTraceInfo {
+    uint64_t start_timestamp = 0;
+    uint64_t end_timestamp = 0;
+    int raw_socket = -1;
+    int peer_socket = -1;
+    uint32_t seq_no = 0;
+    uint32_t data_size = 0;
+    uint32_t offset = 0;
+    ProfilingTPId type = CORE_WRITE;
+    uint32_t poll_num = 0;
+    bool is_first = false;
 };
 
-enum PathUBTxAsyncPoint : uint16_t {
-    TX_ASYNC_UMQ_POLL_BEGIN = 0,
-    TX_ASYNC_UMQ_POLL,
-    TX_ASYNC_PROCESS_CQE,
-    TX_ASYNC_BUF_FREE,
-    TX_ASYNC_POINT_COUNT,
+class TraceRegistry {
+public:
+    static Result RegisterRpcIdOps(u_external_rpc_id_ops_t *ops);
+
+public:
+    static u_external_rpc_id_ops_t RPC_ID_OPS;
 };
 
-enum PathUBTxPoint : uint16_t {
-    BRPC_TX_SERIALIZE = 0,
-    BRPC_TX_SOCKET_WRITE,
-    TX_POST_ENTRY,
-    TX_POST_ROUTE,
-    TX_POST_UMQ_POST,
-    TX_POST_EXIT,
-    BRPC_TX_POINT_COUNT,
-};
+class SplitTrace {
+    static constexpr uint32_t DEFAULT_BUF_CAPACITY = 65535;
+    static constexpr uint32_t DEFAULT_DRAIN_INTERVAL_MS = 10;
 
-enum PathUBRxPoint : uint16_t {
-    RX_EPOLL_RUN_PROCESS_EVENT = 0,
-    RX_EPOLL_RUN_QUANTUM,
-    BRPC_RX_EPOLL,
-    BRPC_RX_MSG_ENTRY,
-    RX_POLL_ENTRY,
-    RX_POLL_GET_AND_POP,
-    RX_POLL_DELIVER_SEG,
-    BRPC_RX_ADOPT,
-    BRPC_RX_DISPATCH,
-    BRPC_RX_POINT_COUNT,
-};
+    struct TraceBuffer {
+        std::unique_ptr<SplitTraceInfo[]> data;
+        uint32_t capacity{0};
+        uint32_t count{0};
+        uint32_t dropped_count{0};
+        alignas(64) std::atomic<bool> frozen{false};
 
-enum PathBrpcProcPoint : uint16_t {
-    BRPC_PROC_SND_REQ = 0,
-    BRPC_PROC_RCV_REQ,
-    BRPC_PROC_SND_RESP,
-    BRPC_PROC_RCV_RESP,
-    BRPC_PROC_POINT_COUNT,
-};
+        TraceBuffer() = default;
+        explicit TraceBuffer(uint32_t cap) : data(std::make_unique<SplitTraceInfo[]>(cap)), capacity(cap) {}
+        TraceBuffer(TraceBuffer &&other) noexcept
+            : data(std::move(other.data)),
+              capacity(other.capacity),
+              count(other.count),
+              dropped_count(other.dropped_count),
+              frozen(other.frozen.load(std::memory_order_relaxed))
+        {
+        }
+        TraceBuffer &operator=(TraceBuffer &&other) noexcept
+        {
+            if (this != &other) {
+                data = std::move(other.data);
+                capacity = other.capacity;
+                count = other.count;
+                dropped_count = other.dropped_count;
+                frozen.store(other.frozen.load(std::memory_order_relaxed), std::memory_order_relaxed);
+            }
+            return *this;
+        }
+        TraceBuffer(const TraceBuffer &) = delete;
+        TraceBuffer &operator=(const TraceBuffer &) = delete;
 
-constexpr uint16_t MAX_POINT_COUNT = 9;  // BRPC_RX and BRPC_TX have 9, BRPC_PROC has 4
-template <uint16_t N>
-struct PointData {
-    uint64_t ts[N];
-    uint32_t count[N];
-    std::atomic<uint64_t> point_bitmap[(N + 63) / 64];
+        void Reset()
+        {
+            count = 0;
+            dropped_count = 0;
+        }
+    };
 
-    void ResetBitmap() noexcept
+    uint32_t buf_capacity_{DEFAULT_BUF_CAPACITY};
+    uint32_t swap_threshold_{DEFAULT_BUF_CAPACITY / 2};
+
+    alignas(64) std::atomic<uint32_t> write_active_idx_{0};
+    TraceBuffer write_bufs_[2];
+
+    alignas(64) std::atomic<uint32_t> read_active_idx_{0};
+    TraceBuffer read_bufs_[2];
+
+    alignas(64) std::atomic<uint32_t> epoll_active_idx_{0};
+    TraceBuffer epoll_bufs_[2];
+
+public:
+    static bool &SuppressTrace()
     {
-        for (uint16_t i = 0; i < (N + 63) / 64; i++) {
-            point_bitmap[i].store(0, std::memory_order_relaxed);
-        }
-        for (uint16_t i = 0; i < N; i++) {
-            ts[i] = 0;
-            count[i] = 0;
-        }
+        static thread_local bool value = false;
+        return value;
     }
 
-    void RecordPoint(uint16_t idx, uint64_t t, uint32_t cnt) noexcept
+    SplitTrace()
     {
-        if (idx >= N) {
+        buf_capacity_ = GlobalSetting::UBS_SPLIT_TRACE_BUF_CAPACITY;
+        swap_threshold_ = buf_capacity_ / 2;
+        write_bufs_[0] = TraceBuffer(buf_capacity_);
+        write_bufs_[1] = TraceBuffer(buf_capacity_);
+        read_bufs_[0] = TraceBuffer(buf_capacity_);
+        read_bufs_[1] = TraceBuffer(buf_capacity_);
+        epoll_bufs_[0] = TraceBuffer(buf_capacity_);
+        epoll_bufs_[1] = TraceBuffer(buf_capacity_);
+    }
+
+    void AddWriteTrace(ProfilingTPId type, int raw_socket)
+    {
+        auto idx = write_active_idx_.load(std::memory_order_acquire);
+        auto &buf = write_bufs_[idx];
+        if (buf.count >= buf_capacity_) {
+            buf.dropped_count++;
             return;
         }
-        ts[idx] = t;
-        count[idx] = cnt;
-        point_bitmap[idx / 64].fetch_or(1ULL << (idx % 64), std::memory_order_relaxed);
+        auto &trace_info = buf.data[buf.count];
+        trace_info.raw_socket = raw_socket;
+        trace_info.seq_no = 0;
+        trace_info.type = type;
+        trace_info.start_timestamp = ubsocket_get_timeNs_compile();
+        buf.count++;
     }
 
-    bool HasPoint(uint16_t idx) const noexcept
+    void AddWriteTrace(ProfilingTPId type, int raw_socket, uint32_t seq_no, uint32_t data_size, uint32_t offset,
+                       bool is_first)
     {
-        if (idx >= N) {
-            return false;
+        auto idx = write_active_idx_.load(std::memory_order_acquire);
+        auto &buf = write_bufs_[idx];
+        if (buf.count >= buf_capacity_) {
+            buf.dropped_count++;
+            return;
         }
-        return (point_bitmap[idx / 64].load(std::memory_order_acquire) & (1ULL << (idx % 64))) != 0;
+        auto &trace_info = buf.data[buf.count];
+        trace_info.raw_socket = raw_socket;
+        trace_info.seq_no = seq_no;
+        trace_info.data_size = data_size;
+        trace_info.offset = offset;
+        trace_info.type = type;
+        trace_info.is_first = is_first;
+        trace_info.start_timestamp = ubsocket_get_timeNs_compile();
+        buf.count++;
     }
-};
 
-struct TraceSlot {
-    static constexpr uint8_t STATE_IDLE = 0;
-    static constexpr uint8_t STATE_DONE = 1;
+    void UpdateWriteFirstTrace(ProfilingTPId type, uint32_t seq_no, uint32_t data_size, uint32_t offset, bool is_first,
+                               uint32_t expected_backfill_count = 1)
+    {
+        auto idx = write_active_idx_.load(std::memory_order_acquire);
+        auto &buf = write_bufs_[idx];
+        if (buf.count == 0) {
+            return;
+        }
+        uint32_t pos = buf.count;
+        for (uint32_t i = buf.count; i-- > 0;) {
+            if (buf.data[i].type == type) {
+                pos = i;
+                break;
+            }
+        }
+        if (pos >= buf.count) {
+            return;
+        }
+        uint32_t backfill_count = 0;
+        for (uint32_t i = pos; i < buf.count; ++i) {
+            if (buf.data[i].seq_no != 0) {
+                break;
+            }
+            buf.data[i].seq_no = seq_no;
+            buf.data[i].data_size = data_size;
+            buf.data[i].offset = offset;
+            buf.data[i].is_first = is_first;
+            ++backfill_count;
+        }
+    }
 
-    std::atomic<uint8_t> state{0};
-    uint8_t path{0};
-    int32_t fd{-1};
-    uint64_t trace_id{0};
+    void UpdateWriteLastTrace(ProfilingTPId type, uint32_t data_size, uint32_t offset)
+    {
+        auto idx = write_active_idx_.load(std::memory_order_acquire);
+        auto &buf = write_bufs_[idx];
+        if (buf.count == 0) {
+            return;
+        }
+        auto &trace_info = buf.data[buf.count - 1];
+        trace_info.data_size = data_size;
+        trace_info.offset = offset;
+        trace_info.type = type;
+        trace_info.start_timestamp = ubsocket_get_timeNs_compile();
+    }
 
-    union {
-        PointData<TX_ASYNC_POINT_COUNT>      tx_post_async;
-        PointData<BRPC_TX_POINT_COUNT>         brpc_tx;
-        PointData<BRPC_RX_POINT_COUNT>         brpc_rx;
-        PointData<BRPC_PROC_POINT_COUNT>    brpc_proc;
-    } points;
+    void UpdateWriteLastTraceEndTime(ProfilingTPId type)
+    {
+        auto idx = write_active_idx_.load(std::memory_order_acquire);
+        auto &buf = write_bufs_[idx];
+        if (buf.count == 0) {
+            return;
+        }
+        auto &trace_info = buf.data[buf.count - 1];
+        if (trace_info.type != type) {
+            return;
+        }
+        trace_info.end_timestamp = ubsocket_get_timeNs_compile();
 
-    void Reset() noexcept;
-    void FillPoint(uint8_t p, uint16_t idx, uint64_t t, uint32_t cnt) noexcept;
-};
+        // write end time record
+        uint32_t pos = buf.count;
+        for (uint32_t i = buf.count; i-- > 0;) {
+            if (buf.data[i].type == CORE_WRITE) {
+                pos = i;
+                break;
+            }
+        }
+        if (pos >= buf.count) {
+            return;
+        }
+        buf.data[pos].end_timestamp = trace_info.end_timestamp;
+    }
 
-class GlobalTracePool {
-public:
-    static GlobalTracePool &Instance();
+    void AddReadTrace(ProfilingTPId type, int raw_socket, uint32_t seq_no, uint32_t data_size, uint32_t offset)
+    {
+        auto idx = read_active_idx_.load(std::memory_order_acquire);
+        auto &buf = read_bufs_[idx];
+        if (buf.count >= buf_capacity_) {
+            buf.dropped_count++;
+            return;
+        }
+        auto &trace_info = buf.data[buf.count];
+        trace_info.raw_socket = raw_socket;
+        trace_info.seq_no = seq_no;
+        trace_info.data_size = data_size;
+        trace_info.offset = offset;
+        trace_info.type = type;
+        trace_info.start_timestamp = ubsocket_get_timeNs_compile();
+        buf.count++;
+    }
 
-    // Allocate slot, fill from thread_local points, mark DONE — all in one call.
-    int16_t AllocAndFillSlot(uint64_t traceId, int fd, uint8_t path) noexcept;
+    void AddWriteTrace(ProfilingTPId type, int raw_socket, uint64_t start_time, uint64_t end_time,
+                       uint32_t poll_num = 0)
+    {
+        auto idx = write_active_idx_.load(std::memory_order_acquire);
+        auto &buf = write_bufs_[idx];
+        if (buf.count >= buf_capacity_) {
+            buf.dropped_count++;
+            return;
+        }
+        auto &trace_info = buf.data[buf.count];
+        trace_info.raw_socket = raw_socket;
+        if (buf.count >= 1) {
+            auto &last_trace = buf.data[buf.count - 1];
+            trace_info.seq_no = last_trace.seq_no;
+            trace_info.data_size = last_trace.data_size;
+            trace_info.offset = last_trace.offset;
+        }
+        trace_info.type = type;
+        trace_info.poll_num = poll_num;
+        trace_info.start_timestamp = start_time;
+        trace_info.end_timestamp = end_time;
+        buf.count++;
+    }
 
-    // Sequential drain: walk [drain_index, write_index), output DONE slots.
-    void DrainAll(uint64_t now) noexcept;
+    void AddReadTrace(ProfilingTPId type, int raw_socket, uint64_t start_time, uint64_t end_time, uint32_t poll_num = 0)
+    {
+        auto idx = read_active_idx_.load(std::memory_order_acquire);
+        auto &buf = read_bufs_[idx];
+        if (buf.count >= buf_capacity_) {
+            buf.dropped_count++;
+            return;
+        }
+        auto &trace_info = buf.data[buf.count];
+        trace_info.raw_socket = raw_socket;
+        if (buf.count >= 1) {
+            auto &last_trace = buf.data[buf.count - 1];
+            trace_info.seq_no = last_trace.seq_no;
+            trace_info.data_size = last_trace.data_size;
+            trace_info.offset = last_trace.offset;
+        }
+        trace_info.type = type;
+        trace_info.poll_num = poll_num;
+        trace_info.start_timestamp = start_time;
+        trace_info.end_timestamp = end_time;
+        buf.count++;
+    }
 
-    bool LazyInit() noexcept;
-    void DestroyPool() noexcept;
-    bool IsReady() const noexcept { return slots_ != nullptr; }
+    void UpdateLastReadTrace(ProfilingTPId type)
+    {
+        auto idx = read_active_idx_.load(std::memory_order_acquire);
+        auto &buf = read_bufs_[idx];
+        if (buf.count == 0) {
+            return;
+        }
+        auto &trace_info = buf.data[buf.count - 1];
+        trace_info.type = type;
+        trace_info.start_timestamp = ubsocket_get_timeNs_compile();
+    }
+
+    void AddEpollTrace(ProfilingTPId type, int raw_socket, uint32_t seq_no, uint32_t data_size, uint32_t offset)
+    {
+        auto idx = epoll_active_idx_.load(std::memory_order_acquire);
+        auto &buf = epoll_bufs_[idx];
+        if (buf.count >= buf_capacity_) {
+            buf.dropped_count++;
+            return;
+        }
+        buf.data[buf.count] = SplitTraceInfo{};
+        auto &trace_info = buf.data[buf.count];
+        trace_info.raw_socket = raw_socket;
+        trace_info.seq_no = seq_no;
+        trace_info.data_size = data_size;
+        trace_info.offset = offset;
+        trace_info.type = type;
+        trace_info.start_timestamp = ubsocket_get_timeNs_compile();
+        buf.count++;
+    }
+
+    void AddEpollTrace(ProfilingTPId type, int raw_socket, uint32_t seq_no, uint32_t data_size, uint32_t offset,
+                       uint64_t start_timestamp, uint64_t end_timestamp)
+    {
+        auto idx = epoll_active_idx_.load(std::memory_order_acquire);
+        auto &buf = epoll_bufs_[idx];
+        if (buf.count >= buf_capacity_) {
+            buf.dropped_count++;
+            return;
+        }
+        auto &trace_info = buf.data[buf.count];
+        trace_info.raw_socket = raw_socket;
+        trace_info.seq_no = seq_no;
+        trace_info.data_size = data_size;
+        trace_info.offset = offset;
+        trace_info.type = type;
+        trace_info.start_timestamp = start_timestamp;
+        trace_info.end_timestamp = end_timestamp;
+        buf.count++;
+    }
+
+    void AddEpollTrace(ProfilingTPId type)
+    {
+        auto idx = epoll_active_idx_.load(std::memory_order_acquire);
+        auto &buf = epoll_bufs_[idx];
+        if (buf.count >= buf_capacity_) {
+            buf.dropped_count++;
+            return;
+        }
+        if (buf.count < 1) {
+            return;
+        }
+        auto &last_trace = buf.data[buf.count - 1];
+        auto &trace_info = buf.data[buf.count];
+        trace_info.raw_socket = last_trace.raw_socket;
+        trace_info.seq_no = last_trace.seq_no;
+        trace_info.data_size = last_trace.data_size;
+        trace_info.offset = last_trace.offset;
+        trace_info.type = type;
+        trace_info.start_timestamp = ubsocket_get_timeNs_compile();
+        buf.count++;
+    }
+
+    void TrySwap()
+    {
+        TrySwapBuffer(write_active_idx_, write_bufs_);
+        TrySwapBuffer(read_active_idx_, read_bufs_);
+    }
+
+    void TrySwapEpoll()
+    {
+        TrySwapBuffer(epoll_active_idx_, epoll_bufs_);
+    }
+
+    void Flush()
+    {
+        FlushBuffer(write_active_idx_, write_bufs_, "Write");
+        FlushBuffer(read_active_idx_, read_bufs_, "Read");
+        FlushBuffer(epoll_active_idx_, epoll_bufs_, "Epoll");
+    }
+
+    void DrainAndPrint()
+    {
+        DrainBuffer(write_active_idx_, write_bufs_, "Write");
+        DrainBuffer(read_active_idx_, read_bufs_, "Read");
+        DrainBuffer(epoll_active_idx_, epoll_bufs_, "Epoll");
+    }
+    uint32_t pack_size{0};
+    std::queue<uint32_t> pack_size_list;
+    alignas(uint32_t) uint8_t header_cache[8] = {0};
+    uint8_t header_cache_size = 0;
+    uint8_t previous_write_cache_size = 0;
+    bool pending_header = false;
 
 private:
-    GlobalTracePool() = default;
-    ~GlobalTracePool() { DestroyPool(); }
+    static void PrintSplitTraceInfo(const SplitTraceInfo &trace_info, const char *label)
+    {
+        uint64_t duration = trace_info.end_timestamp > 0 ? trace_info.end_timestamp - trace_info.start_timestamp : 0;
+        UBS_VLOG_INFO("[%s] raw_socket: %d is_first: %d seq: %u data_size: %u offset: %u type: %u "
+                      "poll_num: %u start_timestamp: %lu end_timestamp: %lu%s\n",
+                      label, trace_info.raw_socket, trace_info.is_first, trace_info.seq_no, trace_info.data_size,
+                      trace_info.offset, static_cast<uint32_t>(trace_info.type), trace_info.poll_num,
+                      trace_info.start_timestamp, trace_info.end_timestamp,
+                      trace_info.end_timestamp > 0 ? (" duration: " + std::to_string(duration) + " ns").c_str() : "");
+    }
 
-    TraceSlot *slots_{nullptr};
-    uint32_t num_slots_{0};
-    std::atomic<uint32_t> write_index_{0};
-    std::atomic<uint32_t> drain_index_{0};
+    void TrySwapBuffer(std::atomic<uint32_t> &active_idx, TraceBuffer bufs[2])
+    {
+        auto idx = active_idx.load(std::memory_order_acquire);
+        if (bufs[idx].count < swap_threshold_) {
+            return;
+        }
+        auto other = 1 - idx;
+        if (bufs[other].frozen.load(std::memory_order_acquire)) {
+            return;
+        }
+        if (bufs[other].count > 0) {
+            return;
+        }
+        bufs[idx].frozen.store(true, std::memory_order_release);
+        active_idx.store(other, std::memory_order_release);
+    }
+
+    void FlushBuffer(std::atomic<uint32_t> &active_idx, TraceBuffer bufs[2], const char *label)
+    {
+        auto idx = active_idx.load(std::memory_order_acquire);
+        auto other = 1 - idx;
+        PrintBuffer(bufs[other], label);
+        bufs[other].Reset();
+        bufs[other].frozen.store(false, std::memory_order_release);
+        PrintBuffer(bufs[idx], label);
+        bufs[idx].Reset();
+    }
+
+    void PrintBuffer(const TraceBuffer &buf, const char *label) const
+    {
+        if (buf.count == 0) {
+            return;
+        }
+        if (buf.dropped_count > 0) {
+            UBS_VLOG_WARN("=== %s Trace (dropped: %u) ===\n", label, buf.dropped_count);
+        } else {
+            UBS_VLOG_DEBUG("=== %s Trace ===\n", label);
+        }
+        for (uint32_t j = 0; j < buf.count; j++) {
+            PrintSplitTraceInfo(buf.data[j], label);
+        }
+    }
+
+    void DrainBuffer(std::atomic<uint32_t> &active_idx, TraceBuffer bufs[2], const char *label)
+    {
+        auto idx = active_idx.load(std::memory_order_acquire);
+        auto drain_idx = 1 - idx;
+        auto &buf = bufs[drain_idx];
+        if (!buf.frozen.load(std::memory_order_acquire)) {
+            return;
+        }
+        PrintBuffer(buf, label);
+        buf.Reset();
+        buf.frozen.store(false, std::memory_order_release);
+    }
 };
 
-class SplitTraceDrainThread {
+class TracePrintThread {
 public:
-    static SplitTraceDrainThread &Instance();
-    ~SplitTraceDrainThread();
+    static TracePrintThread &Instance();
+    ~TracePrintThread();
     void Start();
     void Stop();
-    static void EnsureSplitTraceDir() noexcept;
-    static const char *PointName(uint8_t path, uint16_t idx) noexcept;
-    static int FormatSlot(char *buf, int bufsize, const TraceSlot &slot) noexcept;
 
 private:
     void Run();
-    void DrainAll();
+    void DrainAllSockets();
 
     std::thread thread_;
     std::atomic<bool> running_{false};
-    uint64_t drain_count_{0};
 };
 
-// ===== Thread-local trace points =====
-// Pattern: STRACE_POINT × N → STRACE_END
-// STRACE_POINT:      record current timestamp internally (most call sites)
-// STRACE_POINT_TIMER: record a pre-captured timestamp (e.g. epoll_ts)
-// STRACE_END:    sample decision, allocate slot, fill all points, mark DONE
+/* Trace macros controlled by compile-time flag - completely removed when disabled */
+#ifdef UBS_SPLIT_TRACE_ENABLED_COMPILE
+#define TRACE_ADD_READ(trace, type, raw_socket, start_time, end_time)              \
+    do {                                                                           \
+        if ((trace) != nullptr) {                                                  \
+            (trace)->AddReadTrace((type), (raw_socket), (start_time), (end_time)); \
+        }                                                                          \
+    } while (0)
 
-// API
-void SplitTraceRecordPoint(uint8_t path, uint16_t pointIdx, uint64_t ts);
-void SplitTraceEnd(int fd, uint64_t trace_id, uint8_t path);
-void SplitTraceReset(uint8_t path);
+#define TRACE_ADD_READ_DETAIL(trace, type, raw_socket, seq_no, data_size, offset)         \
+    do {                                                                                  \
+        if ((trace) != nullptr) {                                                         \
+            (trace)->AddReadTrace((type), (raw_socket), (seq_no), (data_size), (offset)); \
+        }                                                                                 \
+    } while (0)
 
-// Always CLOCK_MONOTONIC — same domain as brpc's butil::cpuwide_time_ns(),
-// so cross-source deltas in the offline visualizer are valid. Do NOT use
-// ubsocket_get_timeNs(): under ENABLE_CPU_MONOTONIC on aarch64 it reads
-// raw cntvct_el0 whose zero point differs from CLOCK_MONOTONIC.
-static inline uint64_t SplitTraceNowNs()
-{
-    struct timespec tp;
-    clock_gettime(CLOCK_MONOTONIC, &tp);
-    return (uint64_t)tp.tv_sec * 1000000000ULL + (uint64_t)tp.tv_nsec;
-}
+#define TRACE_UPDATE_LAST_READ(trace, type)       \
+    do {                                          \
+        if ((trace) != nullptr) {                 \
+            (trace)->UpdateLastReadTrace((type)); \
+        }                                         \
+    } while (0)
 
-#define STRACE_POINT(path, idx) \
-    do { if (::ock::ubs::GlobalSetting::UBS_SPLIT_TRACE_ENABLED) { \
-        ::ock::ubs::SplitTraceRecordPoint(path, idx, ::ock::ubs::SplitTraceNowNs()); \
-    } } while (0)
+#define TRACE_ADD_WRITE(trace, type, raw_socket, start_time, end_time, poll_num)                \
+    do {                                                                                        \
+        if ((trace) != nullptr) {                                                               \
+            (trace)->AddWriteTrace((type), (raw_socket), (start_time), (end_time), (poll_num)); \
+        }                                                                                       \
+    } while (0)
 
-#define STRACE_POINT_TIMER(path, idx, ts) \
-    do { if (::ock::ubs::GlobalSetting::UBS_SPLIT_TRACE_ENABLED) { \
-        ::ock::ubs::SplitTraceRecordPoint(path, idx, ts); \
-    } } while (0)
+#define TRACE_ADD_WRITE_SIMPLE(trace, type, raw_socket)   \
+    do {                                                  \
+        if ((trace) != nullptr) {                         \
+            (trace)->AddWriteTrace((type), (raw_socket)); \
+        }                                                 \
+    } while (0)
 
-#define STRACE_END(fd, trace_id, path) \
-    do { if (::ock::ubs::GlobalSetting::UBS_SPLIT_TRACE_ENABLED) { \
-        ::ock::ubs::SplitTraceEnd(fd, trace_id, path); \
-    } } while (0)
+#define TRACE_ADD_WRITE_DETAIL(trace, type, raw_socket, seq_no, data_size, offset, is_first)           \
+    do {                                                                                               \
+        if ((trace) != nullptr) {                                                                      \
+            (trace)->AddWriteTrace((type), (raw_socket), (seq_no), (data_size), (offset), (is_first)); \
+        }                                                                                              \
+    } while (0)
 
-#define STRACE_RESET(path) \
-    do { if (::ock::ubs::GlobalSetting::UBS_SPLIT_TRACE_ENABLED) { \
-        ::ock::ubs::SplitTraceReset(path); \
-    } } while (0)
+#define TRACE_UPDATE_WRITE_FIRST(trace, type, seq_no, data_size, offset, is_first)               \
+    do {                                                                                         \
+        if ((trace) != nullptr) {                                                                \
+            (trace)->UpdateWriteFirstTrace((type), (seq_no), (data_size), (offset), (is_first)); \
+        }                                                                                        \
+    } while (0)
 
-struct SplitTraceInfo;
-class TraceRegistry {
-public:
-    static Result RegisterTlsOps(u_external_tls_ops_t *ops);
+#define TRACE_UPDATE_WRITE_LAST(trace, type, data_size, offset)           \
+    do {                                                                  \
+        if ((trace) != nullptr) {                                         \
+            (trace)->UpdateWriteLastTrace((type), (data_size), (offset)); \
+        }                                                                 \
+    } while (0)
 
-public:
-    static u_external_tls_ops_t   TLS_OPS;
-};
+#define TRACE_UPDATE_WRITE_LAST_END(trace, type)          \
+    do {                                                  \
+        if ((trace) != nullptr) {                         \
+            (trace)->UpdateWriteLastTraceEndTime((type)); \
+        }                                                 \
+    } while (0)
+
+#define TRACE_ADD_EPOLL(trace, type)        \
+    do {                                    \
+        if ((trace) != nullptr) {           \
+            (trace)->AddEpollTrace((type)); \
+        }                                   \
+    } while (0)
+
+#define TRACE_ADD_EPOLL_DETAIL(trace, type, raw_socket, seq_no, data_size, offset)         \
+    do {                                                                                   \
+        if ((trace) != nullptr) {                                                          \
+            (trace)->AddEpollTrace((type), (raw_socket), (seq_no), (data_size), (offset)); \
+        }                                                                                  \
+    } while (0)
+
+#define TRACE_ADD_EPOLL_FULL(trace, type, raw_socket, seq_no, data_size, offset, start, end)               \
+    do {                                                                                                   \
+        if ((trace) != nullptr) {                                                                          \
+            (trace)->AddEpollTrace((type), (raw_socket), (seq_no), (data_size), (offset), (start), (end)); \
+        }                                                                                                  \
+    } while (0)
+
+#define TRACE_TRY_SWAP(trace)     \
+    do {                          \
+        if ((trace) != nullptr) { \
+            (trace)->TrySwap();   \
+        }                         \
+    } while (0)
+
+#define TRACE_TRY_SWAP_EPOLL(trace)  \
+    do {                             \
+        if ((trace) != nullptr) {    \
+            (trace)->TrySwapEpoll(); \
+        }                            \
+    } while (0)
+
+#define TRACE_FLUSH(trace)        \
+    do {                          \
+        if ((trace) != nullptr) { \
+            (trace)->Flush();     \
+        }                         \
+    } while (0)
+
+#define TRACE_DRAIN_AND_PRINT(trace)  \
+    do {                              \
+        if ((trace) != nullptr) {     \
+            (trace)->DrainAndPrint(); \
+        }                             \
+    } while (0)
+#else
+#define TRACE_ADD_READ(trace, type, raw_socket, start_time, end_time) \
+    do {                                                              \
+    } while (0)
+#define TRACE_ADD_READ_DETAIL(trace, type, raw_socket, seq_no, data_size, offset) \
+    do {                                                                          \
+    } while (0)
+#define TRACE_UPDATE_LAST_READ(trace, type) \
+    do {                                    \
+    } while (0)
+#define TRACE_ADD_WRITE(trace, type, raw_socket, start_time, end_time, poll_num) \
+    do {                                                                         \
+    } while (0)
+#define TRACE_ADD_WRITE_SIMPLE(trace, type, raw_socket) \
+    do {                                                \
+    } while (0)
+#define TRACE_ADD_WRITE_DETAIL(trace, type, raw_socket, seq_no, data_size, offset, is_first) \
+    do {                                                                                     \
+    } while (0)
+#define TRACE_UPDATE_WRITE_FIRST(trace, type, seq_no, data_size, offset, is_first) \
+    do {                                                                           \
+    } while (0)
+#define TRACE_UPDATE_WRITE_LAST(trace, type, data_size, offset) \
+    do {                                                        \
+    } while (0)
+#define TRACE_UPDATE_WRITE_LAST_END(trace, type) \
+    do {                                         \
+    } while (0)
+#define TRACE_ADD_EPOLL(trace, type) \
+    do {                             \
+    } while (0)
+#define TRACE_ADD_EPOLL_DETAIL(trace, type, raw_socket, seq_no, data_size, offset) \
+    do {                                                                           \
+    } while (0)
+#define TRACE_ADD_EPOLL_FULL(trace, type, raw_socket, seq_no, data_size, offset, start, end) \
+    do {                                                                                     \
+    } while (0)
+#define TRACE_TRY_SWAP(trace) \
+    do {                      \
+    } while (0)
+#define TRACE_TRY_SWAP_EPOLL(trace) \
+    do {                            \
+    } while (0)
+#define TRACE_FLUSH(trace) \
+    do {                   \
+    } while (0)
+#define TRACE_DRAIN_AND_PRINT(trace) \
+    do {                             \
+    } while (0)
+#endif
 
 } // namespace ubs
 } // namespace ock

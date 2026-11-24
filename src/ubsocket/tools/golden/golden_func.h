@@ -27,6 +27,12 @@ public:
     static std::string StrLowerCase(const std::string &src) noexcept;
     static void StrLowerCaseDirect(std::string &src) noexcept;
     static bool BoolFromStr(const std::string &src) noexcept;
+    static bool IsValidIpv4(const std::string &src) noexcept;
+
+    /*
+     * @brief socket domain by protocol: AF_SMC enables UB acceleration in ubsocket, others are plain TCP
+     */
+    static int SocketDomain(const std::string &protocol) noexcept;
 
     static uint64_t TimeUs() noexcept;
 };
@@ -39,11 +45,11 @@ inline int Func::ProtocolFromString(const std::string &src) noexcept
     for (auto &item : split) {
         if (item == "tcp") {
             allowedProtocol |= UBS_PROTOCOL_TCP;
-        } else if (item == "ub_rm_rtp") {
-            allowedProtocol |= UBS_PROTOCOL_UB_RM_RTP;
-        } else if (item == "ub_rc_rtp") {
-            allowedProtocol |= UBS_PROTOCOL_UB_RC_RTP;
-        } else if (item == "ub_rm_ctp") {
+        } else if (item == "ub") {
+            /* Communication type is normalized to tcp|ub: ub always maps to UB RM RTP (RM_CTP),
+             * matching the default transfer mode on the socket side. ubsocket only initializes the
+             * zero-copy memory pool (ubsocket.cpp ubsocket_iobuf_allocate) when allowed_protocol
+             * is UB RM/RC RTP, which is the prerequisite for golden using pooled message buffers. */
             allowedProtocol |= UBS_PROTOCOL_UB_RM_RTP;
         }
     }
@@ -114,6 +120,19 @@ inline void Func::StrLowerCaseDirect(std::string &src) noexcept
 inline bool Func::BoolFromStr(const std::string &src) noexcept
 {
     return StrLowerCase(StrTrim(src)) == "true";
+}
+
+inline bool Func::IsValidIpv4(const std::string &src) noexcept
+{
+    struct in_addr addr {
+    };
+    return inet_pton(AF_INET, src.c_str(), &addr) == 1;
+}
+
+inline int Func::SocketDomain(const std::string &protocol) noexcept
+{
+    /* ubsocket only takes the UB path when domain is AF_SMC, any other domain falls back to plain TCP */
+    return protocol == "tcp" ? AF_INET : AF_SMC;
 }
 
 inline uint64_t Func::TimeUs() noexcept

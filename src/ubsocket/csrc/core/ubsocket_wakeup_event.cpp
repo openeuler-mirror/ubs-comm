@@ -4,7 +4,6 @@
  */
 
 #include "ubsocket_wakeup_event.h"
-#include "ubsocket_socket.h"
 #include <sys/epoll.h>
 #include <sys/eventfd.h>
 #include <unistd.h>
@@ -35,8 +34,7 @@ int UbsocketWakeupEvent::Initialize(int epollFd)
         return -1;
     }
 
-    struct epoll_event event {
-    };
+    struct epoll_event event {};
     event.events = EPOLLIN;
     event.data.ptr = &ready_event_;
     int ret = epoll_ctl(epollFd_, EPOLL_CTL_ADD, fd, &event);
@@ -55,12 +53,11 @@ void UbsocketWakeupEvent::CleanUp()
 {
     if (readyEventFd_ >= 0) {
         if (epollFd_ >= 0) {
-            /* Drop this listener's entry from the poll's wakeup table before the eventfd goes:
-             * the registered callback captures our owner, which is being torn down. */
-            EventPollPtr aepRef = ArraySet<EventPoll>::GetInstance().GetItem(epollFd_);
-            auto *aep = (AsyncEventPoll *)aepRef.Get();
-            if (aep != nullptr) {
-                aep->RemoveWakeupCallback(&ready_event_);
+            /* Unregister from the EventPoll wakeup table before removing the kernel entry; the order matters,
+             * otherwise the poll thread may still hit the callback for a DELed/closed eventfd */
+            EventPollPtr poll = ArraySet<EventPoll>::GetInstance().GetItem(epollFd_);
+            if (poll != nullptr) {
+                poll->RemoveWakeupCallback(&ready_event_);
             }
             epoll_ctl(epollFd_, EPOLL_CTL_DEL, readyEventFd_, nullptr);
         }
@@ -72,20 +69,19 @@ void UbsocketWakeupEvent::CleanUp()
 void UbsocketWakeupEvent::WakeUpReadyEventFd(int fd)
 {
     if (UNLIKELY(readyEventFd_ < 0)) {
-        UBS_VLOG_WARN("UbsocketWakeupEvent: WakeUpReadyEventFd failed, not initialized. listen_fd=%d\n", fd);
+        UBS_VLOG_WARN("UbsocketWakeupEvent: WakeUpReadyEventFd failed, not initialized, listen_fd=%d\n", fd);
         return;
     }
 
     uint64_t notification = 1;
     if (eventfd_write(readyEventFd_, notification) < 0) {
-        UBS_VLOG_ERR("UbsocketWakeupEvent: WakeUpReadyEventFd eventfd_write failed. eventfd=%d listen_fd=%d "
-                     "errno=%d (%s)\n",
+        UBS_VLOG_ERR("UbsocketWakeupEvent: WakeUpReadyEventFd eventfd_write failed, eventfd=%d listen_fd=%d errno=%d "
+                     "(%s)\n",
                      readyEventFd_, fd, errno, strerror(errno));
     }
 }
 
-int UbsocketWakeupEvent::ProcessReadyEvents(struct epoll_event *events, int maxevents,
-                                            std::unordered_map<int, EpollEvent *> &socket_data)
+int UbsocketWakeupEvent::ProcessReadyEvents(EventPoll *ep, struct epoll_event *events, int maxevents)
 {
     // Step 1: consume the eventfd counter (wakeup notification)
     uint64_t u;
@@ -93,27 +89,17 @@ int UbsocketWakeupEvent::ProcessReadyEvents(struct epoll_event *events, int maxe
     if (s != sizeof(uint64_t)) {
         UBS_VLOG_ERR("UbsocketWakeupEvent: ProcessReadyEvents read failed\n");
     }
-    // Step2: 通过 ArraySet<Socket> 线程安全地获取 listen_fd_ 对应的 SocketBase
-    //         （原子加载 + 引用计数），再从 SocketBase 中取出注册 epoll 时保存的
-    //         event.data（brpc SocketId）和 event.events，构造返回事件。
-    //         避免直接访问 socket_data_（unordered_map）与 RemoveSocketEventData
-    //         持锁 erase 的并发数据竞争。
-    auto sock = ArraySet<Socket>::GetInstance().GetItem(listen_fd_);
-    if (UNLIKELY(sock == nullptr)) {
-        UBS_VLOG_ERR("UbsocketWakeupEvent: listen_fd_=%d not found in ArraySet<Socket>\n", listen_fd_);
+    // Step2: 通过 listen_fd_ 取该 epoll 上注册的 epoll_event 并填到 events[0]
+    UBS_ASSERT_MSG_RETURN(ep != nullptr && events != nullptr && maxevents > 0, 0,
+                          "UbsocketWakeupEvent: ProcessReadyEvents invalid args");
+    //        socket_data_ 会被其它线程并发插入/删除/重哈希, 无锁读会偶发查不到 listen_fd_ 的情况
+    if (UNLIKELY(!ep->GetRegisteredEvent(listen_fd_, events[0]))) {
+        UBS_VLOG_ERR("UbsocketWakeupEvent: listen_fd_=%d not found in socket_data\n", listen_fd_);
         return 0;
     }
 
-    auto sockBase = RefConvert<Socket, SocketBase>(sock);
-    if (UNLIKELY(sockBase == nullptr)) {
-        UBS_VLOG_ERR("UbsocketWakeupEvent: listen_fd_=%d failed to convert to SocketBase\n", listen_fd_);
-        return 0;
-    }
-    events[0].events = sockBase->GetEvents();
-    events[0].data = sockBase->GetEpollData();
-
-    UBS_VLOG_DEBUG("UbsocketWakeupEvent: ProcessReadyEvents done, pending:%llu, listen_fd:%d",
-                   (unsigned long long)u, listen_fd_);
+    UBS_VLOG_DEBUG("UbsocketWakeupEvent: ProcessReadyEvents done, pending:%llu, listen_fd:%d, epollEvent:%p\n",
+                   (unsigned long long)u, listen_fd_, ep);
     return 1;
 }
 

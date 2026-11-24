@@ -43,12 +43,61 @@ static inline int16_t faa_int16_acq_rel(int16_t *val, int16_t add)
                  : "memory");
     return old;
 }
+
+static inline int16_t faa_int16_release(int16_t *val, int16_t add)
+{
+    int16_t old;
+    asm volatile("ldaddlh %w[add], %w[old], [%[addr]]"
+                 : [old] "=r"(old), "+Q"(*val)
+                 : [addr] "r"(val), [add] "r"(add)
+                 : "memory");
+    return old;
+}
+
+static inline int32_t faa_int32_relax(int32_t *val, int32_t add)
+{
+    int32_t old;
+    asm volatile("ldadd %w[add], %w[old], [%[addr]]"
+                 : [old] "=r"(old), "+Q"(*val)
+                 : [addr] "r"(val), [add] "r"(add)
+                 : "memory");
+    return old;
+}
+
+static inline int32_t faa_int32_acq_rel(int32_t *val, int32_t add)
+{
+    int32_t old;
+    asm volatile("ldaddal %w[add], %w[old], [%[addr]]"
+                 : [old] "=r"(old), "+Q"(*val)
+                 : [addr] "r"(val), [add] "r"(add)
+                 : "memory");
+    return old;
+}
+
+static inline int32_t faa_int32_release(int32_t *val, int32_t add)
+{
+    int32_t old;
+    asm volatile("ldaddl %w[add], %w[old], [%[addr]]"
+                 : [old] "=r"(old), "+Q"(*val)
+                 : [addr] "r"(val), [add] "r"(add)
+                 : "memory");
+    return old;
+}
+
 #define ATOMIC_INT16_FAA_RELAX(VAR_PTR, N) faa_int16_relax(VAR_PTR, N)
 #define ATOMIC_INT16_FAA_ACQ_REL(VAR_PTR, N) faa_int16_acq_rel(VAR_PTR, N)
+#define ATOMIC_INT16_FAA_REL(VAR_PTR, N) faa_int16_release(VAR_PTR, N)
+#define ATOMIC_INT32_FAA_RELAX(VAR_PTR, N) faa_int32_relax(VAR_PTR, N)
+#define ATOMIC_INT32_FAA_ACQ_REL(VAR_PTR, N) faa_int32_acq_rel(VAR_PTR, N)
+#define ATOMIC_INT32_FAA_REL(VAR_PTR, N) faa_int32_release(VAR_PTR, N)
 
 #else
 #define ATOMIC_INT16_FAA_RELAX(VAR_PTR, N) __atomic_fetch_add(VAR_PTR, N, __ATOMIC_RELAXED)
 #define ATOMIC_INT16_FAA_ACQ_REL(VAR_PTR, N) __atomic_fetch_add(VAR_PTR, N, __ATOMIC_ACQ_REL)
+#define ATOMIC_INT16_FAA_REL(VAR_PTR, N) __atomic_fetch_add(VAR_PTR, N, __ATOMIC_RELEASE)
+#define ATOMIC_INT32_FAA_RELAX(VAR_PTR, N) __atomic_fetch_add(VAR_PTR, N, __ATOMIC_RELAXED)
+#define ATOMIC_INT32_FAA_ACQ_REL(VAR_PTR, N) __atomic_fetch_add(VAR_PTR, N, __ATOMIC_ACQ_REL)
+#define ATOMIC_INT32_FAA_REL(VAR_PTR, N) __atomic_fetch_add(VAR_PTR, N, __ATOMIC_RELEASE)
 #endif
 
 class Referable {
@@ -63,13 +112,36 @@ public:
 
     ALWAYS_INLINE void DecreaseRef()
     {
-        if (ATOMIC_INT16_FAA_ACQ_REL(&ref_count_, -1) == 1) {
+        if (ATOMIC_INT16_FAA_REL(&ref_count_, -1) == 1) {
+            __atomic_thread_fence(__ATOMIC_ACQUIRE);
             delete this;
         }
     }
 
 protected:
     int16_t ref_count_ = 0;
+};
+
+class Referable32 {
+public:
+    Referable32() = default;
+    virtual ~Referable32() = default;
+
+    ALWAYS_INLINE void IncreaseRef()
+    {
+        ATOMIC_INT32_FAA_RELAX(&ref_count_, 1);
+    }
+
+    ALWAYS_INLINE void DecreaseRef()
+    {
+        if (ATOMIC_INT32_FAA_REL(&ref_count_, -1) == 1) {
+            __atomic_thread_fence(__ATOMIC_ACQUIRE);
+            delete this;
+        }
+    }
+
+protected:
+    int32_t ref_count_ = 0;
 };
 
 #define DECLARE_REF_COUNT_VARIABLE int16_t ref_count_ = 0;
@@ -82,7 +154,8 @@ protected:
                                                               \
     ALWAYS_INLINE void DecreaseRef()                          \
     {                                                         \
-        if (ATOMIC_INT16_FAA_ACQ_REL(&ref_count_, -1) == 1) { \
+        if (ATOMIC_INT16_FAA_REL(&ref_count_, -1) == 1) {     \
+            __atomic_thread_fence(__ATOMIC_ACQUIRE);          \
             delete this;                                      \
         }                                                     \
     }
@@ -105,10 +178,6 @@ public:
         }
     }
 
-    struct adopt_ref_t {};
-    static constexpr adopt_ref_t adopt_ref{};
-    Ref(T *newObj, adopt_ref_t) noexcept : mObj(newObj) {}
-
     Ref(const Ref<T> &other) noexcept
     {
         /*
@@ -127,6 +196,18 @@ public:
          * move constructor
          * since this mObj is null, just exchange
          */
+    }
+
+    /*
+     * Adopt an already-acquired reference: the caller transfers ownership of one
+     * reference to newObj into the returned Ref without increasing the refcount.
+     * Used by registries (e.g. ArraySet) that hand out the reference stored in a slot.
+     */
+    static Ref<T> Adopt(T *newObj) noexcept
+    {
+        Ref<T> ref;
+        ref.mObj = newObj;
+        return ref;
     }
 
     ~Ref()
@@ -213,9 +294,6 @@ private:
     T *mObj = nullptr;
 };
 
-template <typename T>
-constexpr typename Ref<T>::adopt_ref_t Ref<T>::adopt_ref;
-
 template <typename C, typename... ARGS>
 inline Ref<C> MakeRef(ARGS... args)
 {
@@ -239,6 +317,23 @@ Ref<To> RefDynamicCast(const Ref<From> &from)
 {
     return Ref<To>(dynamic_cast<To *>(from.Get()));
 }
+
+/**
+ * @param zero overhead cast, use this if the following conditions satisfied:
+ * 1 if you sure the the child class is certain class, you can use this one
+ * 2 if you don't switch thread and make sure you hold the reference
+ *
+ * @tparam To              [in] target class type
+ * @tparam From            [in] source class type
+ * @param from             [in] source ref object
+ * @return target raw ptr
+ */
+template <typename To, typename From>
+inline To *RefStaticCastToRaw(const Ref<From> &from)
+{
+    return static_cast<To *>(from.Get());
+}
+
 } // namespace ubs
 } // namespace ock
 

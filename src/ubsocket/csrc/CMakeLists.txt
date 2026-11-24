@@ -23,14 +23,12 @@ target_compile_options(entry_objects PRIVATE -fPIC)
 # core objects
 file(GLOB CORE_SRCS ${UBSOCKET_CSRC_DIR}/core/*.cpp)
 
-### umq source
-file(GLOB UMQ_CORE_SRCS ${UBSOCKET_CSRC_DIR}/core/umq/*.cpp)
-list(APPEND CORE_SRCS ${UMQ_CORE_SRCS})
-
 if (BUILD_URMA_DLOPEN_BACKEND)
     ### urma source
     file(GLOB URMA_CORE_SRCS ${UBSOCKET_CSRC_DIR}/core/urma/*.cpp)
-    list(APPEND CORE_SRCS ${URMA_CORE_SRCS})
+    file(GLOB URMA_JETTY_SRCS ${UBSOCKET_CSRC_DIR}/core/urma/jetty/*.cpp)
+    file(GLOB URMA_FC_SRCS ${UBSOCKET_CSRC_DIR}/core/urma/fc/*.cpp)
+    list(APPEND CORE_SRCS ${URMA_CORE_SRCS} ${URMA_JETTY_SRCS} ${URMA_FC_SRCS})
 endif ()
 
 add_library(core_objects OBJECT ${CORE_SRCS})
@@ -42,13 +40,13 @@ add_library(under_api_objects OBJECT ${UNDER_API_SRCS})
 target_compile_options(under_api_objects PRIVATE -fPIC)
 
 # iobuf objects
-file(GLOB IOBUF_SRCS ${UBSOCKET_CSRC_DIR}/iobuf/*.cpp)
+file(GLOB_RECURSE IOBUF_SRCS ${UBSOCKET_CSRC_DIR}/iobuf/*.cpp)
 add_library(iobuf_objects OBJECT ${IOBUF_SRCS})
 target_compile_options(iobuf_objects PRIVATE -fPIC)
 
 file(GLOB_RECURSE PROFILING_SRCS ${UBSOCKET_CSRC_DIR}/profiling/*.cpp)
 add_library(profiling_objects OBJECT ${PROFILING_SRCS})
-target_compile_options(profiling_objects PRIVATE -fPIC -ftls-model=initial-exec)
+target_compile_options(profiling_objects PRIVATE -fPIC)
 
 ###########################################################################
 ## libraries
@@ -62,10 +60,6 @@ add_library(ubsocket_static STATIC
         $<TARGET_OBJECTS:profiling_objects>
 )
 set_target_properties(ubsocket_static PROPERTIES OUTPUT_NAME "ubsocket")
-if(BUILD_UMQ_ADAPTER_BACKEND)
-    target_link_directories(ubsocket_static PUBLIC ${UMQ_LIB_DIR} ${UMQ_QBUF_LIB_DIR})
-    target_link_libraries(ubsocket_static PUBLIC umq umq_buf)
-endif()
 
 # shared library
 add_library(ubsocket_shared SHARED
@@ -78,10 +72,6 @@ add_library(ubsocket_shared SHARED
 )
 set_target_properties(ubsocket_shared PROPERTIES OUTPUT_NAME "ubsocket")
 target_link_libraries(ubsocket_shared PUBLIC pthread)
-if(BUILD_UMQ_ADAPTER_BACKEND)
-    target_link_directories(ubsocket_shared PUBLIC ${UMQ_LIB_DIR} ${UMQ_QBUF_LIB_DIR})
-    target_link_libraries(ubsocket_shared PUBLIC umq umq_buf)
-endif()
 
 if(UBSOCKET_BUILD_CLI)
   message(STATUS "Building CLI component...")

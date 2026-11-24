@@ -11,6 +11,7 @@
 #ifndef UBS_COMM_DL_URMA_API_H
 #define UBS_COMM_DL_URMA_API_H
 
+#include <ostream>
 #include "under_api/dl_api.h"
 #include "urma_types.h"
 
@@ -124,7 +125,7 @@ using urma_free_token_id_api = urma_status_t (*)(urma_token_id_t *token_id);
 using urma_register_seg_api = urma_target_seg_t *(*)(urma_context_t *ctx, urma_seg_cfg_t *seg_cfg);
 using urma_unregister_seg_api = urma_status_t (*)(urma_target_seg_t *target_seg);
 using urma_import_seg_api = urma_target_seg_t *(*)(urma_context_t *ctx, urma_seg_t *seg, urma_token_t *token_value,
-                                                   uint64_t addr);
+                                                   uint64_t addr, urma_import_seg_flag_t flag);
 using urma_unimport_seg_api = urma_status_t (*)(urma_target_seg_t *tseg);
 
 using urma_post_jfs_wr_api = urma_status_t (*)(urma_jfs_t *jfs, urma_jfs_wr_t *wr, urma_jfs_wr_t **bad_wr);
@@ -178,10 +179,21 @@ using urma_get_ip_by_eid_api = urma_status_t (*)(const urma_context_t *ctx, cons
 using urma_get_smac_api = urma_status_t (*)(const urma_context_t *ctx, uint8_t *mac);
 using urma_get_dmac_api = urma_status_t (*)(const urma_context_t *ctx, const urma_net_addr_t *net_addr, uint8_t *mac);
 
+using urma_get_perf_info_api = urma_status_t (*)(char *perf_buf, uint32_t *length);
+
+using urma_start_perf_api = urma_status_t (*)(void);
+
+using urma_stop_perf_api = urma_status_t (*)(void);
+
 class UrmaApi {
 public:
     static Result Load() noexcept;
     static void UnLoad() noexcept;
+
+    static bool IsLoaded() noexcept
+    {
+        return LOADED;
+    }
 
     static urma_status_t urma_init(urma_init_attr_t *conf)
     {
@@ -641,9 +653,9 @@ public:
     }
 
     static urma_target_seg_t *urma_import_seg(urma_context_t *ctx, urma_seg_t *seg, urma_token_t *token_value,
-                                              uint64_t addr)
+                                              uint64_t addr, urma_import_seg_flag_t flag)
     {
-        return urma_import_seg_ptr(ctx, seg, token_value, addr);
+        return urma_import_seg_ptr(ctx, seg, token_value, addr, flag);
     }
 
     static urma_status_t urma_unimport_seg(urma_target_seg_t *tseg)
@@ -817,6 +829,21 @@ public:
         return urma_get_dmac_ptr(ctx, net_addr, mac);
     }
 
+    static urma_status_t urma_get_perf_info(char *perf_buf, uint32_t *length)
+    {
+        return urma_get_perf_info_ptr(perf_buf, length);
+    }
+
+    static urma_status_t urma_start_perf(void)
+    {
+        return urma_start_perf_ptr();
+    }
+
+    static urma_status_t urma_stop_perf(void)
+    {
+        return urma_stop_perf_ptr();
+    }
+
 private:
     DL_API_DECLARE(urma_init);
     DL_API_DECLARE(urma_uninit);
@@ -954,6 +981,9 @@ private:
     DL_API_DECLARE(urma_get_ip_by_eid);
     DL_API_DECLARE(urma_get_smac);
     DL_API_DECLARE(urma_get_dmac);
+    DL_API_DECLARE(urma_get_perf_info);
+    DL_API_DECLARE(urma_start_perf);
+    DL_API_DECLARE(urma_stop_perf);
 
 private:
     static void UnLoadInner() noexcept;
@@ -963,4 +993,11 @@ private:
 } // namespace ubs
 } // namespace ock
 
+ALWAYS_INLINE std::ostream &operator<<(std::ostream &os, const urma_seg_t &seg) noexcept
+{
+    os << "{eid: 0x" << std::hex << seg.ubva.eid.in6.subnet_prefix << ":0x" << seg.ubva.eid.in6.interface_id
+       << ", uasid: " << std::dec << seg.ubva.uasid << ", va: 0x" << std::hex << seg.ubva.va << ", len: " << std::dec
+       << seg.len << ", attr: 0x" << std::hex << seg.attr.value << ", token_id: " << std::dec << seg.token_id << "}";
+    return os;
+}
 #endif // UBS_COMM_DL_URMA_API_H

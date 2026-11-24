@@ -32,16 +32,14 @@ public:
 
     inline NResult AddToLocalMap(uint32_t key, const ShmHandlePtr &shmHandle)
     {
-        RWLockGuard guard(mLRwLock);
-        guard.LockWrite();
+        RWLockGuard(mLRwLock).LockWrite();
         mMrLKeyFdMap.emplace(key, shmHandle);
         return NN_OK;
     }
 
     inline void ClearLocalMap()
     {
-        RWLockGuard guard(mLRwLock);
-        guard.LockWrite();
+        RWLockGuard(mLRwLock).LockWrite();
         if (!mMrLKeyFdMap.empty()) {
             mMrLKeyFdMap.clear();
         }
@@ -49,8 +47,7 @@ public:
 
     inline ShmHandlePtr GetFromLocalMap(uint32_t key)
     {
-        RWLockGuard guard(mLRwLock);
-        guard.LockRead();
+        RWLockGuard(mLRwLock).LockRead();
         auto iter = mMrLKeyFdMap.find(key);
         if (iter == mMrLKeyFdMap.end()) {
             return nullptr;
@@ -60,16 +57,14 @@ public:
 
     inline NResult AddToRemoteMap(uint32_t key, const ShmHandlePtr &shmHandle)
     {
-        RWLockGuard guard(mRRwLock);
-        guard.LockWrite();
+        RWLockGuard(mRRwLock).LockWrite();
         mMrRKeyFdMap.emplace(key, shmHandle);
         return NN_OK;
     }
 
     inline void ClearRemoteMap()
     {
-        RWLockGuard guard(mRRwLock);
-        guard.LockWrite();
+        RWLockGuard(mRRwLock).LockWrite();
         if (!mMrRKeyFdMap.empty()) {
             mMrRKeyFdMap.clear();
         }
@@ -77,8 +72,7 @@ public:
 
     inline ShmHandlePtr GetFromRemoteMap(uint32_t key)
     {
-        RWLockGuard guard(mRRwLock);
-        guard.LockRead();
+        RWLockGuard(mRRwLock).LockRead();
         auto iter = mMrRKeyFdMap.find(key);
         if (iter == mMrRKeyFdMap.end()) {
             return nullptr;

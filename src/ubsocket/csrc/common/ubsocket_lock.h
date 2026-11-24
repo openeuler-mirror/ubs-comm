@@ -11,8 +11,6 @@
 #ifndef UBS_COMM_UBSOCKET_LOCK_H
 #define UBS_COMM_UBSOCKET_LOCK_H
 
-#include <mutex>
-
 #include "include/ubsocket_def.h"
 #include "ubsocket_defines.h"
 #include "ubsocket_errno.h"
@@ -54,11 +52,6 @@ public:
     static Result RegisterSemOps(u_external_semaphore_ops_t *ops);
 
 public:
-    /* 外部（bthread 感知）ops 是否已注册：握手事件等待器据此选择
-     * "外部 sem 直等 / LOCK_OPS 闸门交接 / 传统 poll 回退" 三档机制 */
-    static bool ExternalLockOpsRegistered();
-    static bool ExternalSemOpsRegistered();
-
     static u_external_lock_ops_t LOCK_OPS;       /* global lock ops, registered from external or use default ops */
     static u_external_rw_lock_ops_t RW_LOCK_OPS; /* global rw lock ops, registered from external or use default ops */
     static u_external_semaphore_ops_t SEM_OPS;   /* global sem ops, registered from external or use default ops */
@@ -71,19 +64,9 @@ public:
         LockRegistry::LOCK_OPS.lock(lock_);
     }
 
-    /* 非阻塞获取（pthread/bthread try_lock：成功返回 0）。获取失败时不持锁，
-     * 析构不会误解锁；用 OwnsLock() 判定结果。获取成功后与阻塞版行为一致
-     * （可用 Unlock() 提前释放，析构幂等）。 */
-    Locker(u_mutex_t *lock, std::try_to_lock_t) : lock_(lock), unlocked_(LockRegistry::LOCK_OPS.try_lock(lock) != 0) {}
-
     ~Locker()
     {
         Unlock();
-    }
-
-    bool OwnsLock() const
-    {
-        return !unlocked_;
     }
 
     void Unlock()

@@ -9,6 +9,10 @@
  * See the Mulan PSL v2 for more details.
  */
 #include "golden_cmd_connecting.h"
+
+#include <exception>
+#include <locale>
+
 #include "core/urma/urma_backend.h"
 #include "core/urma/urma_wrapper.h"
 #include "golden_cmd_profiling.h"
@@ -28,11 +32,29 @@ void SubCommandConnecting::SetRules() noexcept
     param_rules_[PARAM_PORT] = {PARAM_PORT, PDT_INT64, true, 10001L, 10000, 65535, ""};
 
     example_.push_back("server: " + program + " " + name_ + " --" + PARAM_ROLE + "=server --" + PARAM_PROTOCOL +
-                       "=tcp --" + PARAM_IP + "=127.0.0.1 --" + PARAM_PORT + "=10001 --" + PARAM_CONN_DEV_NAME +
-                       "= --" + PARAM_CONN_DEV_EID + "=0");
+                       "=urma_rtp --" + PARAM_IP + "=127.0.0.1 --" + PARAM_PORT + "=10001 --" + PARAM_CONN_DEV_NAME +
+                       "=<dev> --" + PARAM_CONN_DEV_EID +
+                       "=<index>  # use urma_admin show --all --whole to get the actual eid index");
     example_.push_back("client: " + program + " " + name_ + " --" + PARAM_ROLE + "=client --" + PARAM_PROTOCOL +
-                       "=tcp --" + PARAM_IP + "=127.0.0.1 --" + PARAM_PORT + "=10001 --" + PARAM_CONN_DEV_NAME +
-                       "= --" + PARAM_CONN_DEV_EID + "=0");
+                       "=urma_rtp --" + PARAM_IP + "=127.0.0.1 --" + PARAM_PORT + "=10001 --" + PARAM_CONN_DEV_NAME +
+                       "=<dev> --" + PARAM_CONN_DEV_EID + "=<index>");
+}
+
+int SubCommandConnecting::DoParamByRule() noexcept
+{
+    auto verified = SubCommand::DoParamByRule();
+    if (verified != 0) {
+        return verified;
+    }
+
+    const std::string &ip = param_rules_[PARAM_IP].strRule.value;
+    if (!Func::IsValidIpv4(ip)) {
+        std::cout << "Invalid param '--" << PARAM_IP << "=" << ip << "', which should be a valid IPv4 address"
+                  << std::endl;
+        return -1;
+    }
+
+    return 0;
 }
 
 int SubCommandConnecting::DoInitialize() noexcept
@@ -45,14 +67,6 @@ int SubCommandConnecting::DoInitialize() noexcept
     protocol_ = param_rules_[PARAM_PROTOCOL].strRule.value;
     ip_ = param_rules_[PARAM_IP].strRule.value;
     port_ = param_rules_[PARAM_PORT].int64Rule.value;
-
-    LOG_DEBUG(*this);
-
-    struct sockaddr_in addr;
-    if (inet_pton(AF_INET, ip_.c_str(), &addr.sin_addr) <= 0) {
-        std::cout << "Invalid ip '" << ip_ << "'" << std::endl;
-        return -1;
-    }
 
     LOG_DEBUG(*this);
 
@@ -77,10 +91,9 @@ int SubCommandConnecting::DoExecute() noexcept
 
 int SubCommandConnecting::DoExecuteUrma() noexcept
 {
-#ifdef URMA_BACKEND_ENABLED
     using namespace ock::ubs;
     using namespace ock::ubs::urma;
-    auto result = Urma::Init();
+    auto result = UrmaBackend::Instance().Init();
     if (result != 0) {
         std::cout << "Init urma backend failed" << std::endl;
         return -1;
@@ -101,8 +114,8 @@ int SubCommandConnecting::DoExecuteUrma() noexcept
         UrmaServer server(*this, context);
         return server.Run();
     }
-#endif
-    std::cout << "urma build not enabled, use -DBUILD_URMA_BACKEND=ON when compiling" << std::endl;
+
+    std::cout << "Un-reachable path" << std::endl;
     return -1;
 }
 
@@ -110,9 +123,8 @@ int UrmaClient::Run() noexcept
 {
     LOG_DEBUG("start enter");
 
-#ifdef URMA_BACKEND_ENABLED
     /* step0: create thread pool */
-    GlobalSetting::UBS_THREAD_POOL_SIZE = cmd_.thread_count_;
+    GlobalSetting::UBS_CONNECTS_POLL_THREAD_NUM = cmd_.thread_count_;
     if (!thread_pool_.Start()) {
         std::cout << "Failed to start thread pool for server" << std::endl;
         return -1;
@@ -162,7 +174,14 @@ int UrmaClient::Run() noexcept
             PROF_START(CONN_URMA_CREATE_JETTY);
             urma_jetty_cfg_t jetty_cfg = context_->CreateJettyCfg();
             UrmaJettyPtr jetty;
-            if (context_->CreateJetty(jetty_cfg, URMA_RTP, jfs, jfr, jetty) != UBS_OK) {
+            /*
+             * tp_type must match the ubsocket socket side: the production path uses
+             * UrmaTpTypeOf(UBS_TRANS_MODE) (urma_socket.h GetUrmaTpType); the default
+             * UBS_TRANS_MODE=RM_CTP maps to URMA_CTP. A previously hard-coded URMA_RTP was
+             * inconsistent with the socket side (URMA_CTP) and caused ImportRemoteJetty EPERM.
+             */
+            if (context_->CreateJetty(jetty_cfg, UrmaTpTypeOf(UrmaSetting::UBS_TRANS_MODE), jfs, jfr, jetty) !=
+                UBS_OK) {
                 std::cout << "Create urma jetty failed, errno " << errno << std::endl;
                 ++finished_task;
                 PROF_END(CONN_URMA_CREATE_JETTY, false);
@@ -258,7 +277,15 @@ int UrmaClient::Run() noexcept
             return 0;
         }
 
-        std::cout.imbue(std::locale("en_US.UTF-8"));
+        /* The container may not have the en_US.UTF-8 locale; constructing std::locale directly
+         * would throw std::runtime_error and abort. Fall back to the default locale on failure,
+         * which only affects thousands-separator grouping and not functionality. */
+        try {
+            std::cout.imbue(std::locale("en_US.UTF-8"));
+        } catch (const std::exception &e) {
+            std::cout << "Warning: en_US.UTF-8 locale unavailable, fall back to default locale, reason: " << e.what()
+                      << std::endl;
+        }
 
         std::cout << "\nConnect performance summary:" << std::endl;
         auto total = group->Get(CONN_URMA_TOTAL).data;
@@ -304,9 +331,6 @@ int UrmaClient::Run() noexcept
         HEAD_COUT << "Import jetty min time: " << import.min_time / K << " us\n";
         HEAD_COUT << "Import jetty max time: " << import.max_time / K << " us\n\n";
     }
-#else
-    std::cout << "URMA_BACKEND_ENABLED is not enabled" << std::endl;
-#endif
 
     return 0;
 }
@@ -314,9 +338,9 @@ int UrmaClient::Run() noexcept
 int UrmaServer::Run() noexcept
 {
     LOG_DEBUG("start enter");
-#ifdef URMA_BACKEND_ENABLED
+
     /* step0: create thread pool */
-    GlobalSetting::UBS_THREAD_POOL_SIZE = cmd_.thread_count_;
+    GlobalSetting::UBS_CONNECTS_POLL_THREAD_NUM = cmd_.thread_count_;
     if (!thread_pool_.Start()) {
         std::cout << "Failed to start thread pool for server" << std::endl;
         return -1;
@@ -354,9 +378,12 @@ int UrmaServer::Run() noexcept
 
     /* step3: accept clients */
     std::cout << "Waiting for client to connect, please run following cmd for client:" << std::endl;
+    /* Echo the local actual device-eid-index value: it used to be hard-coded to 0, but on
+     * hosts where eids are not numbered from 0 (check the real eidN with
+     * urma_admin show --all --whole) copying it directly causes Create context failed. */
     std::cout << "  golden conn --role=client --protocol=" << cmd_.protocol_ << " --ip=" << cmd_.ip_
-              << " --port=" << cmd_.port_ << " --thread-count=8 --device-eid-index=0"
-              << " --device-name=..." << std::endl;
+              << " --port=" << cmd_.port_ << " --thread-count=8 --device-eid-index=" << cmd_.device_eid_index_
+              << " --device-name=" << cmd_.device_name_ << std::endl;
 
     uint32_t client_max = 8192;
     std::cout
@@ -401,7 +428,9 @@ int UrmaServer::Run() noexcept
 
             urma_jetty_cfg_t jetty_cfg = context_->CreateJettyCfg();
             UrmaJettyPtr jetty;
-            if (context_->CreateJetty(jetty_cfg, URMA_RTP, jfs, jfr, jetty) != UBS_OK) {
+            /* tp_type matching the client/socket side; see UrmaClient::Run for details */
+            if (context_->CreateJetty(jetty_cfg, UrmaTpTypeOf(UrmaSetting::UBS_TRANS_MODE), jfs, jfr, jetty) !=
+                UBS_OK) {
                 std::cout << "Create urma jetty failed, errno " << errno << std::endl;
                 return;
             }
@@ -440,9 +469,6 @@ int UrmaServer::Run() noexcept
             close(client_fd);
         });
     }
-#else
-    std::cout << "URMA_BACKEND_ENABLED is not enabled" << std::endl;
-#endif
 
     return 0;
 }

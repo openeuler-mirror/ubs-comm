@@ -27,6 +27,7 @@ enum ProfilingTPId : uint32_t {
     CORE_ACCEPT,
     CORE_WRITE,
     CORE_READ,
+
     CORE_READ_EAGAIN,
     CORE_READ_POLL_RX,
     CORE_READ_HANDLE_BUF,
@@ -42,7 +43,6 @@ enum ProfilingTPId : uint32_t {
     CORE_WRITE_POST_SEND,
     CORE_WRITE_BUILD_IOV,
     CORE_WRITE_MEM_COPY,
-    CORE_WRITE_UMQ_POST,
     CORE_WRITE_POLL_CQE,
     CORE_WRITE_DO_TX_POLL,
     CORE_WRITE_REARM,
@@ -59,7 +59,6 @@ enum ProfilingTPId : uint32_t {
     BRPC_SERVER_PROCESS_REQ,
     BRPC_CLIENT_PROCESS_RSP,
 
-    CORE_WRITE_UMQ_POLL,
     CORE_WRITE_ALLOC_TX_BUF,
 
     CORE_WRITE_POLL_CQE_DECREF,
@@ -68,160 +67,51 @@ enum ProfilingTPId : uint32_t {
     CORE_READ_RX_DATA_SET_REARM,
     CORE_READ_RX_DATA_SET_RECV,
 
-    // umq函数级打点
-    UMQ_BIND_INFO_GET,
-    UMQ_BIND,
-    UMQ_DEV_ADD,
-    UMQ_BUF_ALLOC,
-    UMQ_INTERRUPT_FD_GET,
-    UMQ_STATE_GET,
-    UMQ_REARM_INTERRUPT,
-    UMQ_BUF_FREE,
-    UMQ_GET_CQ_EVENT,
-    UMQ_ACK_INTERRUPT,
-    UMQ_DEV_INFO_GET,
-    UMQ_GET_ROUTE_LIST,
-    UMQ_POLL_WRITE,
-    UMQ_POLL_READ,
-    UMQ_POST_RX,
-    UMQ_CFG_GET,
-    UMQ_CREATE,
+    // urma_socket打点
+    URMA_ALLOC_SEND_BUF,     // 申请send_buf
+    URMA_INLINE_MEM_CPY,     // 小IOmemcpy耗时
+    URMA_FULL_IO_INLINE,     // 小IO通信处理完整流程用时
+    URMA_FULL_IO_LARGE,      // 大IO通信处理完整流程用时
+    _URMA_TX_PLAN_THRESHOLD, // Threshold tx_plan build耗时
+    _URMA_TX_PLAN_MERGE,     // Merge tx_plan build耗时
+    _URMA_TX_PLAN_COMPOSE,   // Compose tx_plan build耗时
+    _URMA_IMM_REACH_PROC,    // 接收端收到IMM数据处理用时
+    _URMA_LARGE_DATA_PULL,   // 接收端拉起数据块用时
+    _URMA_PULL_FINISH_PROC,  // 接收端收到ru 拉取
+    _URMA_DEAL_SLOT_DATA,    // slot数据准备完成到读取时间
+    _URMA_DEAL_SLOT_DATA_INLINE, // 小包(WRITE_IN_BAND): inline数据就绪 -> 应用readv 时间（start=ProcessDataReached）
+    __URMA_IMPORT_REMOTE_SEG,    // 接收端 ImportRemoteSegments 导入远端段耗时
+    __URMA_ALLOC_READ_BLOCKS,    // 接收端 AllocBlocksForReq 为 read 分配 block 耗时
+    _URMA_DEAL_SLOT_DATA_LARGE,  // 大包(PRE_WRITE): read完成(数据就绪) -> 应用readv 时间（start=ProcessDataReadFinished）
+    __URMA_SLOT_EPOLL_PROC,      // slot数据准备完到收到epoll事件时间
+    ___URMA_EVENT_WRITE,         // event_fd wr
+    ___URMA_EVENT_CLOSED,        // socket closed notify
+    __URMA_DEAL_EPOLL_EVENT,     // epoll事件处理用时
+    __URMA_EPOLL_DRAIN_PENDING,  // epoll_wait入口先吐出未放下可读事件 DrainPendingReadable 耗时
 
-    /* TX/RX unified poller latency tracepoints.
-     * TX_CQE_LATENCY: post READ (umq_post TX) → HandleTxCompletion
-     * (TX CQE reclamation) end-to-end latency. The core metric for the
-     * unified poller: P99 target < 100us with eventfd wake. */
-    TX_CQE_LATENCY_POST_READ,
-    TX_CQE_LATENCY_HANDLE_COMPLETION,
+    // UBS_TX_PLAN_MODE=auto 时的 plan_builder 选择次数（success_count）；TPS = TX Plan Select
+    _URMA_TPS_THR, // threshold
+    _URMA_TPS_MRG, // merge
+    _URMA_TPS_CMP, // compose
 
-    // Native data-plane receive dispatch latency (brpc use_ub_native path):
-    //   RX_READ  = poller dispatch entry -> ubs_poll returned data (adopt)
-    //   RX_PROC  = ubs_poll returned data -> ProcessNewMessage done (bthread wake)
-    BRPC_NATIVE_RX_READ,
-    BRPC_NATIVE_RX_PROC,
-
-    // Native data-plane send post latency (ubs_post in DoUbsNativeWrite)
-    BRPC_NATIVE_TX_POST,
-
-    // Server service handler pure execution time (PerfTestServiceImpl::Test)
-    BRPC_SERVER_SERVICE,
-
-    // Full wire-to-wire gap measurements for ub_native path:
-    //   CLI_PRE_POST    = client CallMethod entry -> ubs_post start
-    //                     (total client pre-send overhead: serialize + IssueRPC + Write + StartWrite)
-    //   SRV_DISPATCH_SVC = server data arrived (OnUbNativeMessages) -> service starts (Test entry)
-    //                     (dispatch + ProcessNewMessage + bthread scheduling + deserialize)
-    //   SRV_SVC_TO_POST  = server service done (Test exit) -> ubs_post start
-    //                     (done->Run + SendRpcResponse + serialize response + Write + StartWrite)
-    //   SRV_SVC_DONE_STAMP = stamp slot for service-done time (not a prof histogram entry)
-    BRPC_CLI_PRE_POST,
-    BRPC_SRV_DISPATCH_SVC,
-    BRPC_SRV_SVC_TO_POST,
-    BRPC_SRV_SVC_DONE_STAMP,
-
-    // Pure bthread scheduling delay: ubs_poll return → ProcessInputMessage entry
-    BRPC_BTHREAD_SCHED,
-
-    /* =========================================================================
-     * ub_native / bigdata adaptive send-receive flow overhead tracepoints.
-     * Maps 1:1 to the stages in docs/ubsocket/UBSOCKET-BRPC-UB-NATIVE-FLOW.ch.md.
-     * Safe on poller/RX threads (thread_local storage, no locks).
-     * ========================================================================= */
-
-    /* Send path (TrySenderPost): route small/large segments, build bufs, submit */
-    UBS_NATIVE_TRY_SENDER_POST,
-    UBS_NATIVE_HANDLE_SMALL_SEGMENT,
-    UBS_NATIVE_BUILD_SMALL_DATA,
-    UBS_NATIVE_HANDLE_COALESCED_SMALL_SEGMENT,
-    UBS_NATIVE_BUILD_COALESCED_SMALL_DATA,
-    UBS_NATIVE_HANDLE_LARGE_SEGMENT,
-    UBS_NATIVE_FLUSH_PENDING_OFFER,
-    UBS_NATIVE_UMQ_POST_SEND,
-
-    /* TX CQE completion (HandleTxCompletion): READ / BIG_CTRL / SEND branches */
-    UBS_NATIVE_HANDLE_TX_COMPLETION,
-    UBS_NATIVE_TX_CQE_READ,
-    UBS_NATIVE_TX_CQE_CTRL,
-    UBS_NATIVE_TX_CQE_SEND,
-    UBS_NATIVE_FINALIZE_IO,
-    UBS_NATIVE_DELIVER_TO_RX_QUEUE,
-    UBS_NATIVE_DRAIN_DEFERRED_CTRL,
-    UBS_NATIVE_RETRY_PENDING_READS,
-
-    /* RX path (HandleRxControl / DoReadOffer): parse offer, import mempool, post READ WRs */
-    UBS_NATIVE_HANDLE_RX_CONTROL,
-    UBS_NATIVE_DO_READ_OFFER,
-    UBS_NATIVE_PARSE_READ_OFFER,
-    UBS_NATIVE_MEMPOOL_IMPORT,
-    UBS_NATIVE_READ_WR_ALLOC,
-    UBS_NATIVE_CONFIGURE_ORDERED_READ,
-    UBS_NATIVE_UMQ_POST_READ,
-    UBS_NATIVE_SEND_SIMPLE_CTRL,
-
-    /* End-to-end p99 breakdown tracepoints (added to localise p99=215us long-tail).
-     * UBS_NATIVE_BRPC_QUEUE: Channel::CallMethod entry → ubs_post start
-     *                       (= brpc-side pre-send overhead incl. bthread queue,
-     *                        IssueRPC, serialize, Write, StartWrite).
-     * UBS_NATIVE_NET_RTT:    sender ubs_post end → receiver DoUbsNativeRead entry
-     *                       (= wire transport latency, the missing p99 gap).
-     * UBS_NATIVE_SRV_DISPATCH: server ubs_post end → ProcessInputMessage entry
-     *                       (= server-side wake + bthread scheduling).
-     * UBS_NATIVE_FULL_RPC:   Channel::CallMethod entry → final done.Run entry
-     *                       (= true end-to-end RPC wall-time, used as p99 anchor). */
-    UBS_NATIVE_BRPC_QUEUE,
-    UBS_NATIVE_NET_RTT,
-    UBS_NATIVE_SRV_DISPATCH,
-    UBS_NATIVE_FULL_RPC,
-
-    /* FinalizeIo sub-stage tracepoints (added to localise p99=13.6us long-tail).
-     * Break the 8.3us avg / 13.6us p99 of UBS_NATIVE_FINALIZE_IO into the
-     * individual segments so we can see which part owns the long-tail:
-     *   FINALIZE_LINK           - LinkReadQbufsInOrder chain walk
-     *   FINALIZE_STATE_LOCK     - state->mutex + active_io.erase + destroying check
-     *   FINALIZE_ARRAYSET_GET   - ArraySet<Socket>::GetItem(fd) for DeliverToRxQueue
-     *   FINALIZE_DELIVER_ENQ    - RX-enqueue stripe lock + rxQueue->Enqueue (incl. OOO)
-     *   FINALIZE_DELIVER_WAKE   - NotifyReadable (eventfd_write / epoll dispatch)
-     *   FINALIZE_DONE_ALLOC     - SendSimpleCtrl umq_buf_alloc
-     *   FINALIZE_DONE_POST      - SendSimpleCtrl umq_post doorbell */
-    UBS_NATIVE_FINALIZE_LINK,
-    UBS_NATIVE_FINALIZE_STATE_LOCK,
-    UBS_NATIVE_FINALIZE_ARRAYSET_GET,
-    UBS_NATIVE_FINALIZE_DELIVER_ENQ,
-    UBS_NATIVE_FINALIZE_DELIVER_WAKE,
-    UBS_NATIVE_FINALIZE_DONE_ALLOC,
-    UBS_NATIVE_FINALIZE_DONE_POST,
-
-    /* =========================================================================
-     * DIAG tracepoints: gen-check overhead breakdown (added to localise the
-     * +5us P99 regression in CORE_WRITE_DO_TX_POLL observed when gen-check
-     * feature was merged).
-     *   SWEEP_FOR_SOCK     - full SweepExpiredForSocket wall-time (4 calls/
-     *                        socket per poller tick). The "tax" we pay even
-     *                        when the feature is off.
-     *   SWEEP_FASTPATH     - time spent in the fast-path branch only (feature
-     *                        off OR zero-deadline counters). Should be ~30ns.
-     *   SWEEP_FULL         - time spent in the full sweep branch (mutex lock
-     *                        + container iteration). Non-zero only when
-     *                        effective_timeout != 0.
-     *   PINNED_SEAL_ONLY   - SealOnly wall-time incl. create_ns timestamp +
-     *                        PinnedEntry construction. Hot path on every READ.
-     *   READ_GEN_FETCH_ADD - g_read_gen.fetch_add(1) in TrySenderPost. */
-    UBS_NATIVE_SWEEP_FOR_SOCK,
-    UBS_NATIVE_SWEEP_FASTPATH,
-    UBS_NATIVE_SWEEP_FULL,
-    UBS_NATIVE_PINNED_SEAL_ONLY,
-    UBS_NATIVE_READ_GEN_FETCH_ADD,
-    UBS_NATIVE_RETRY_READS_FOR_SOCK,
+    UB_DESTROY_RES, // UrmaSocket::DestroyUrmaResources 时长
 
     // count the number of ProfilingTPId
     UBSOCKET_PROF_COUNT,
 };
 
+/* extra prof type: none or urma (底层库性能统计) */
+typedef enum {
+    EXTRA_PROF_NONE = 0, /* 不启用额外性能统计 */
+    EXTRA_PROF_URMA = 1, /* 启用 urma 库性能统计 */
+} extra_prof_type_t;
+
 typedef struct {
-    uint32_t tracepoint_count;  /* how many trace points to be recorded */
-    int32_t enable_dump;        /* dump to file or not */
-    const char *dump_file_path; /* dump file path */
-    uint16_t dump_interval_min; /* dump interval in min */
+    uint32_t tracepoint_count;         /* how many trace points to be recorded */
+    int32_t enable_dump;               /* dump to file or not */
+    const char *dump_file_path;        /* dump file path */
+    uint16_t dump_interval_min;        /* dump interval in min */
+    extra_prof_type_t extra_prof_type; /* 额外性能统计类型 */
 } ubsocket_prof_option_t;
 
 int ubsocket_prof_init(ubsocket_prof_option_t *option);
@@ -234,6 +124,53 @@ int ubsocket_prof_record(uint32_t tracepoint_id, const char *tracepoint_name, ui
 int ubsocket_prof_combind(char **out_buf);
 
 void ubsocket_prof_reset();
+
+/*
+ * ubsocket_get_timeNs_compile
+ * 受 UBS_SPLIT_TRACE_ENABLED_COMPILE 控制，编译时未使能，无法使用
+ * 
+ * ubsocket_get_timeNs
+ * 受到 ubsocket_prof_enabled 控制，只用于 高性能打点宏
+ * 主流程中不调用该函数
+ */
+#ifdef UBS_SPLIT_TRACE_ENABLED_COMPILE
+#define PROF_TRACE_TIMESTAMP_DEFINE(timestamp) uint64_t #timestamp = 0
+#define PROF_TRACE_TIMESTAMP(timestamp) uint64_t #timestamp = ubsocket_get_timeNs_compile()
+#define PROF_TRACE_TIMESTAMP_ASSIGN(timestamp) #timestamp = ubsocket_get_timeNs_compile()
+
+#if defined(ENABLE_CPU_MONOTONIC) && defined(__aarch64__)
+#define ubsocket_get_timeNs_compile()                              \
+    ({                                                             \
+        uint64_t _timeValue = 0;                                   \
+        __asm__ volatile("mrs %0, cntvct_el0" : "=r"(_timeValue)); \
+        _timeValue * 1000L / ubsocket_arm_cpu_freq;                \
+    })
+#else
+#define ubsocket_get_timeNs_compile()                                                 \
+    ({                                                                                \
+        uint64_t _result = 0;                                                         \
+        do {                                                                          \
+            struct timespec _tpDelay = {0, 0};                                        \
+            clock_gettime(CLOCK_MONOTONIC, &_tpDelay);                                \
+            _result = (uint64_t)(_tpDelay.tv_sec * 1000000000ULL + _tpDelay.tv_nsec); \
+        } while (0);                                                                  \
+        _result;                                                                      \
+    })
+#endif
+#else // UBS_SPLIT_TRACE_ENABLED_COMPILE
+
+#define PROF_TRACE_TIMESTAMP_DEFINE(timestamp) \
+    do {                                       \
+    } while (0)
+#define PROF_TRACE_TIMESTAMP(timestamp) \
+    do {                                \
+    } while (0)
+#define PROF_TRACE_TIMESTAMP_ASSIGN(timestamp) \
+    do {                                       \
+    } while (0)
+
+#define ubsocket_get_timeNs_compile() 0
+#endif // UBS_SPLIT_TRACE_ENABLED_COMPILE
 
 static __always_inline uint64_t ubsocket_get_timeNs()
 {
@@ -273,6 +210,15 @@ static __always_inline uint64_t ubsocket_get_timeNs()
 
 #ifdef __cplusplus
 }
+#endif
+
+#ifdef __cplusplus
+#include <ostream>
+/*
+ * 获取额外性能统计信息（如 urma 库统计），直接写入 stream，避免中间 buffer 拷贝
+ * 内部执行: stop_perf → get_perf_info → start_perf（重启统计）
+ */
+void ubsocket_prof_get_extra_info_stream(std::ostream &os);
 #endif
 
 #endif // UBS_COMM_UBSOCKET_PROFILING_H

@@ -68,15 +68,6 @@ def parse_latency(log_lines):
             return int(m.group(1)) * 1000  # us → ns
     return None
 
-def parse_connection_established(lines):
-    """从建链日志中提取 fd -> umq_id 映射"""
-    mapping = {}
-    for line in lines:
-        m = re.search(r'UB connection has been successfully established new fd:\s*(\d+),\s*umq id:\s*(\d+)', line)
-        if m:
-            mapping[int(m.group(1))] = int(m.group(2))
-    return mapping
-
 # ========== 过滤函数 ==========
 def filter_lines_by_seq(lines, start_seq, end_seq, include_zero=False):
     filtered = []
@@ -464,16 +455,14 @@ def parse_umq_entries(lines):
     return entries
 
 
-def find_umq_batch(umq_entries, start_seq, end_seq, consumed, umq_id=None):
+def find_umq_batch(umq_entries, start_seq, end_seq, consumed):
     """根据 msn 范围从 UMQ 列表中找第一个未消费的匹配 POST。
-        找到后把该 POST 的索引标记为已消费，避免后续重复匹配。"""
+       找到后把该 POST 的索引标记为已消费，避免后续重复匹配。"""
     if not umq_entries:
         return None
 
     for i, entry in enumerate(umq_entries):
         if i in consumed:
-            continue
-        if umq_id is not None and entry.get('umq_id') != umq_id:
             continue
         if entry['type'] == 'POST' and entry.get('items'):
             first_msn = entry['items'][0]['msn']
@@ -616,7 +605,7 @@ def _compute_side_sums(rows):
             urma_sum += dur
     return umq_sum, urma_sum
 
-def build_rows_for_side(side, write_data, epoll_rounds, read_rounds, umq_entries=None, umq_id=None):
+def build_rows_for_side(side, write_data, epoll_rounds, read_rounds, umq_entries=None):
     rows = []
     is_client = (side == 'Client')
     consumed = set()
@@ -637,7 +626,7 @@ def build_rows_for_side(side, write_data, epoll_rounds, read_rounds, umq_entries
                           format_duration(post[2] if post else None), ''))
             if umq_entries:
                 batch = find_umq_batch(umq_entries, group.get('start_seq'),
-                                        group.get('end_seq'), consumed, umq_id)
+                                        group.get('end_seq'), consumed)
                 rows.extend(_build_umq_sub_rows_from_batch(batch))
         epoll_base = CLIENT_WRITE_BASE + 2 * len(writevs)
         epoll_rows_per_round = EPOLL_ROWS_PER_ROUND_CLIENT
@@ -657,7 +646,7 @@ def build_rows_for_side(side, write_data, epoll_rounds, read_rounds, umq_entries
                           format_duration(post[2] if post else None), ''))
             if umq_entries:
                 batch = find_umq_batch(umq_entries, group.get('start_seq'),
-                                        group.get('end_seq'), consumed, umq_id)
+                                        group.get('end_seq'), consumed)
                 rows.extend(_build_umq_sub_rows_from_batch(batch))
         epoll_base = SERVER_WRITE_BASE + 2 * len(writevs)
         epoll_rows_per_round = EPOLL_ROWS_PER_ROUND_SERVER
@@ -668,21 +657,21 @@ def build_rows_for_side(side, write_data, epoll_rounds, read_rounds, umq_entries
         t9_data = rnd.get('type9')
         t13_data = rnd.get('type13')
 
-        if t9_data and isinstance(t9_data, tuple) and t9_data[0] is not None:
+        if t9_data and isinstance(t9_data, tuple) and t9_data[0] is not None \
+           and t13_data and isinstance(t13_data, tuple) and t13_data[0] is not None:
             t9_start = t9_data[0]
-            t14_last = rnd.get('type14_last')
-            if t14_last is not None:
-                dur = int(t14_last) - int(t9_start)
-                ep_remark = ''
-                fs = rnd.get('type14_first_seq')
-                ls = rnd.get('type14_last_seq')
-                if fs is not None and ls is not None:
-                    ep_remark = 'seq:{}~{}'.format(fs, ls)
-                rows.append(('', 'process one event', '9/13', '',
-                             str(t9_start), str(t14_last),
-                             format_duration(dur), ep_remark))
-            else:
-                rows.append(('', 'process one event', '9/13', '', '', '', '', ''))
+            t13_end = t13_data[1] if t13_data[1] is not None and int(t13_data[1]) != 0 else t13_data[0]
+            dur = int(t13_end) - int(t9_start)
+            ep_remark = ''
+            fs = rnd.get('type14_first_seq')
+            ls = rnd.get('type14_last_seq')
+            if fs is not None and ls is not None:
+                ep_remark = 'seq:{}~{}'.format(fs, ls)
+            rows.append(('', 'process one event', '9/13', '',
+                         str(t9_start), str(t13_end),
+                         format_duration(dur), ep_remark))
+        else:
+            rows.append(('', 'process one event', '9/13', '', '', '', '', ''))
 
         if umq_entries:
             rows.extend(_build_umq_epoll_sub_rows(umq_entries, rnd))
@@ -835,7 +824,7 @@ def _compute_brpc_time(server_rows):
                          f'writeV入口_start={writev_start} - readv结束_end={readv_end}'))
 
 # ========== UMQ/URMA 关联行构建 ==========
-def build_umq_urma_rows(side, write_data, umq_entries, umq_id=None):
+def build_umq_urma_rows(side, write_data, umq_entries):
     """对每个 writev 分组，匹配 UMQ 批次并生成关联行"""
     rows = []
     if not umq_entries:
@@ -849,7 +838,7 @@ def build_umq_urma_rows(side, write_data, umq_entries, umq_id=None):
         if start_seq is None or end_seq is None:
             continue
 
-        batch = find_umq_batch(umq_entries, start_seq, end_seq, consumed, umq_id)
+        batch = find_umq_batch(umq_entries, start_seq, end_seq, consumed)
         if batch is None:
             print(f"[WARN] [{side}] 未找到匹配 writev seq {start_seq}~{end_seq} 的 UMQ POST，跳过")
             continue
@@ -921,8 +910,7 @@ def find_effective_start(write_data, target_seq):
 # ========== 新格式CSV输出（4级层次+阶段分组+轮次展开）==========
 def build_target_csv(c_write_data, c_epoll_rounds, c_read_rounds,
                       s_write_data, s_epoll_rounds, s_read_rounds,
-                      client_umq_entries, server_umq_entries,
-                      client_umq_id=None, server_umq_id=None):
+                      client_umq_entries, server_umq_entries):
     """按目标CSV格式生成4级层次行。列数根据实际轮次动态确定。
     返回 list of lists: [阶段描述, L1bPRC, L2UBSocket, L3UMQ, L4UMRA,
                          调用次数, 第1次, 第2次, ..., 第N次, 总耗时]
@@ -983,7 +971,7 @@ def build_target_csv(c_write_data, c_epoll_rounds, c_read_rounds,
             phase_rows[0][0] = name
         return phase_rows
 
-    def _collect_umq_write_data(writevs, umq_entries, umq_id=None):
+    def _collect_umq_write_data(writevs, umq_entries):
         result = []
         consumed = set()
         for group in writevs:
@@ -992,7 +980,7 @@ def build_target_csv(c_write_data, c_epoll_rounds, c_read_rounds,
                 'post_item_cnt': 0,
             }
             batch = find_umq_batch(umq_entries, group.get('start_seq'),
-                                    group.get('end_seq'), consumed, umq_id)
+                                    group.get('end_seq'), consumed)
             if batch:
                 for entry in batch:
                     if entry['type'] == 'POST':
@@ -1052,10 +1040,10 @@ def build_target_csv(c_write_data, c_epoll_rounds, c_read_rounds,
             result.append(data)
         return result
 
-    def _build_write_phase(write_data, umq_entries, brpc_label='bRPCsend', umq_id=None):
+    def _build_write_phase(write_data, umq_entries, brpc_label='bRPCsend'):
         phase_rows = []
         writevs = write_data.get('writevs', [])
-        umq_data_list = _collect_umq_write_data(writevs, umq_entries, umq_id)
+        umq_data_list = _collect_umq_write_data(writevs, umq_entries)
 
         wv_vals = []; post_vals = []; post_umq_vals = []
 
@@ -1097,9 +1085,13 @@ def build_target_csv(c_write_data, c_epoll_rounds, c_read_rounds,
 
         for i, rnd in enumerate(epoll_rounds):
             t9 = rnd.get('type9')
-            t14_last = rnd.get('type14_last')
-            if t9 and t9[0] is not None and t14_last is not None:
-                poe_vals.append(int(t14_last) - int(t9[0]))
+            t13 = rnd.get('type13')
+            if t9 and t13 and t9[0] is not None:
+                t13_end = t13[1] if t13[1] is not None and int(t13[1]) != 0 else t13[0]
+                if t13_end is not None:
+                    poe_vals.append(int(t13_end) - int(t9[0]))
+                else:
+                    poe_vals.append(0)
             else:
                 poe_vals.append(0)
 
@@ -1158,7 +1150,6 @@ def build_target_csv(c_write_data, c_epoll_rounds, c_read_rounds,
                         break
             async_vals.append(val)
         cc, cols, total = _rvals(async_vals)
-        async_total = total
         phase_rows.append(_row('', '', 'async epoll event', '', '', cc, cols, total))
 
         phase_rows.append(_empty_row('', '', 'UB-epoll waiter', '', ''))
@@ -1179,25 +1170,14 @@ def build_target_csv(c_write_data, c_epoll_rounds, c_read_rounds,
         cc, cols, total = _rvals(readv_vals)
         phase_rows.append(_row('', '', 'readV', '', '', cc, cols, total))
 
-        if brpc_recv_value is not None and brpc_recv_value > 0:
-            r = _blank()
-            r[0] = ''; r[1] = 'Server bRPC process'
-            r[5] = '1'
-            r[6] = str(brpc_recv_value)
-            r[6 + max_rounds] = str(brpc_recv_value)
-            phase_rows.append(r)
-        else:
-            phase_rows.append(_empty_row('', 'Server bRPC process', '', '', ''))
-
-        return phase_rows, async_total
+        return phase_rows
 
     # Phase 1: 发送请求流程 (Client Write)
     rows.extend(_merge_phase(
-        _build_write_phase(c_write_data, client_umq_entries or [], umq_id=client_umq_id), '发送请求流程'))
+        _build_write_phase(c_write_data, client_umq_entries or []), '发送请求流程'))
     rows.append(_blank())
 
     # Phase 2: 接受请求流程 (Server Epoll → Read)
-    os_schedule = 0
     brpc_recv = 0
     s_wv = s_write_data.get('writevs')
     if s_wv and s_read_rounds:
@@ -1205,23 +1185,22 @@ def build_target_csv(c_write_data, c_epoll_rounds, c_read_rounds,
         last_t3 = s_read_rounds[-1].get('type3')
         if wv and wv[0] and last_t3 and last_t3[1]:
             brpc_recv = int(wv[0]) - int(last_t3[1])
-    phase_rows, async_total = _build_epoll_phase(s_epoll_rounds, s_read_rounds,
-                                                  server_umq_entries or [], brpc_recv)
-    os_schedule += async_total
-    rows.extend(_merge_phase(phase_rows, '接受请求流程'))
+    rows.extend(_merge_phase(
+        _build_epoll_phase(s_epoll_rounds, s_read_rounds,
+                           server_umq_entries or [], brpc_recv), '接受请求流程'))
     rows.append(_blank())
 
     # Phase 3: 发送响应流程 (Server Write)
     rows.extend(_merge_phase(
-        _build_write_phase(s_write_data, server_umq_entries or [], 'Server bRPC send rsp', umq_id=server_umq_id),
+        _build_write_phase(s_write_data, server_umq_entries or [], 'Server bRPC send rsp'),
         '发送响应流程'))
     rows.append(_blank())
 
     # Phase 4: 接收响应流程 (Client Epoll → Read)
-    phase_rows, async_total = _build_epoll_phase(c_epoll_rounds, c_read_rounds,
-                                                  client_umq_entries or [], None, 'Server bRpc recv rsp')
-    os_schedule += async_total
-    rows.extend(_merge_phase(phase_rows, '接收响应流程'))
+    rows.extend(_merge_phase(
+        _build_epoll_phase(c_epoll_rounds, c_read_rounds,
+                           client_umq_entries or [], None, 'Server bRpc recv rsp'),
+        '接收响应流程'))
     rows.append(_blank())
 
     # brpc process end
@@ -1232,7 +1211,7 @@ def build_target_csv(c_write_data, c_epoll_rounds, c_read_rounds,
     r[6 + max_rounds] = ''
     rows.append(r)
 
-    return rows, max_rounds, os_schedule
+    return rows, max_rounds
 
 
 def write_target_csv(prefix, rows):
@@ -1250,8 +1229,7 @@ def build_software_unit_csv(c_write_data, c_epoll_rounds, c_read_rounds,
                               s_write_data, s_epoll_rounds, s_read_rounds,
                               c_umq, s_umq,
                               brpc_time, total_time, lat_ns,
-                              transmission,
-                              client_umq_id=None, server_umq_id=None):
+                              transmission):
     """按软件单元时延数据.csv格式生成软件单元时延表。
     Columns: Client发送Req | Client接收Rsp | Server接收Req | Server发送Rsp (各含子功能+时延)
     """
@@ -1265,7 +1243,7 @@ def build_software_unit_csv(c_write_data, c_epoll_rounds, c_read_rounds,
         return label, _ufmt(val) if label else ''
 
     # ---- Phase 1: Client发送Req = Client Write ----
-    def _write_totals(write_data, umq_entries, umq_id=None):
+    def _write_totals(write_data, umq_entries):
         writevs = write_data.get('writevs', [])
         consumed = set()
         l2_w, l2_post = 0, 0
@@ -1279,7 +1257,7 @@ def build_software_unit_csv(c_write_data, c_epoll_rounds, c_read_rounds,
             if post and post[2]: l2_post += post[2]
 
             batch = find_umq_batch(umq_entries, group.get('start_seq'),
-                                    group.get('end_seq'), consumed, umq_id)
+                                    group.get('end_seq'), consumed)
             if batch:
                 for entry in batch:
                     if entry['type'] == 'POST':
@@ -1307,9 +1285,11 @@ def build_software_unit_csv(c_write_data, c_epoll_rounds, c_read_rounds,
 
         for rnd in epoll_rounds:
             t9 = rnd.get('type9')
-            t14_last = rnd.get('type14_last')
-            if t9 and t9[0] and t14_last is not None:
-                l2_poe += int(t14_last) - int(t9[0])
+            t13 = rnd.get('type13')
+            if t9 and t13 and t9[0]:
+                t13_end = t13[1] if t13[1] is not None and int(t13[1]) != 0 else t13[0]
+                if t13_end is not None:
+                    l2_poe += int(t13_end) - int(t9[0])
 
             t9_start = t9[0] if t9 else None
             batch, last_idx = find_umq_epoll_batch(umq_entries, t9_start) if t9_start else (None, -1)
@@ -1383,10 +1363,10 @@ def build_software_unit_csv(c_write_data, c_epoll_rounds, c_read_rounds,
             'l4_poll_subs': l4_poll_subs, 'l4_post_subs': l4_post_subs,
         }
 
-    p1 = _write_totals(c_write_data, c_umq or [], client_umq_id)
+    p1 = _write_totals(c_write_data, c_umq or [])
     p4 = _epoll_totals(c_epoll_rounds, c_read_rounds, c_umq or [])
     p2 = _epoll_totals(s_epoll_rounds, s_read_rounds, s_umq or [])
-    p3 = _write_totals(s_write_data, s_umq or [], server_umq_id)
+    p3 = _write_totals(s_write_data, s_umq or [])
 
     # ---- Build output rows ----
     rows = []
@@ -1580,24 +1560,6 @@ def main():
     client_umq_entries = parse_umq_entries(c_cats['UMQ'])
     server_umq_entries = parse_umq_entries(s_cats['UMQ'])
 
-    # 从建链日志提取 fd -> umq_id 映射，供 find_umq_batch 匹配时按 umq_id 过滤
-    client_umq_id = None
-    server_umq_id = None
-    if args.client_fd is not None:
-        client_fd_to_umq = parse_connection_established(all_clines)
-        client_umq_id = client_fd_to_umq.get(args.client_fd)
-        if client_umq_id is not None:
-            print(f"[INFO] [Client] fd={args.client_fd} -> umq_id={client_umq_id}")
-        else:
-            print(f"[WARN] [Client] 未找到 fd={args.client_fd} 对应的 umq_id")
-    if args.server_fd is not None:
-        server_fd_to_umq = parse_connection_established(all_slines)
-        server_umq_id = server_fd_to_umq.get(args.server_fd)
-        if server_umq_id is not None:
-            print(f"[INFO] [Server] fd={args.server_fd} -> umq_id={server_umq_id}")
-        else:
-            print(f"[WARN] [Server] 未找到 fd={args.server_fd} 对应的 umq_id")
-
     # Parse 99th-Latency from client log (before dump)
     lat_ns = parse_latency(all_clines)
 
@@ -1610,15 +1572,15 @@ def main():
                 for i, line in enumerate(lst, 1):
                     print(f"  [{i}] {line.rstrip()}")
         # UMQ: 仅 dump 匹配到的批次
-        for label, wd, entries, umq_id in [('Client', c_write_data, client_umq_entries, client_umq_id),
-                                            ('Server', s_write_data, server_umq_entries, server_umq_id)]:
+        for label, wd, entries in [('Client', c_write_data, client_umq_entries),
+                                    ('Server', s_write_data, server_umq_entries)]:
             consumed = set()
             for group in wd.get('writevs', []):
                 start_seq = group.get('start_seq')
                 end_seq = group.get('end_seq')
                 if start_seq is None or end_seq is None:
                     continue
-                batch = find_umq_batch(entries, start_seq, end_seq, consumed, umq_id)
+                batch = find_umq_batch(entries, start_seq, end_seq, consumed)
                 if batch:
                     total_lines = sum(len(e['_raw']) for e in batch)
                     print(f"\n--- {label} UMQ matched batch for seq {start_seq}~{end_seq} "
@@ -1711,11 +1673,9 @@ def main():
           f"Epoll={len(s_epoll)}, Read={len(s_read)}")
 
     client_rows, client_total = build_rows_for_side('Client', c_write_data, c_epoll_rounds, c_read_rounds,
-                                                        client_umq_entries if client_umq_entries else None,
-                                                        umq_id=client_umq_id)
+                                                        client_umq_entries if client_umq_entries else None)
     server_rows, server_total = build_rows_for_side('Server', s_write_data, s_epoll_rounds, s_read_rounds,
-                                                      server_umq_entries if server_umq_entries else None,
-                                                      umq_id=server_umq_id)
+                                                      server_umq_entries if server_umq_entries else None)
 
     def _sum_row(rows, label):
         for row in rows:
@@ -1754,7 +1714,6 @@ def main():
         server_rows.append(('', 'P99时延', '', '', '', '',
                              format_duration(lat_ns), f'99th-Latency={lat_ns}ns ({lat_ns//1000}us)'))
 
-
     # UMQ/URMA 关联
     if client_umq_entries:
         print(f"[INFO] [Client] 从日志中分离到 {len(c_cats['UMQ'])} 行 UMQ，解析出 {len(client_umq_entries)} 条记录")
@@ -1767,11 +1726,9 @@ def main():
     if args.output_csv:
         write_csv(args.output_csv, client_rows, server_rows)
 
-        target_rows, max_rounds, os_schedule = build_target_csv(c_write_data, c_epoll_rounds, c_read_rounds,
-                                                                  s_write_data, s_epoll_rounds, s_read_rounds,
-                                                                  client_umq_entries, server_umq_entries,
-                                                                  client_umq_id=client_umq_id,
-                                                                  server_umq_id=server_umq_id)
+        target_rows, max_rounds = build_target_csv(c_write_data, c_epoll_rounds, c_read_rounds,
+                                                     s_write_data, s_epoll_rounds, s_read_rounds,
+                                                     client_umq_entries, server_umq_entries)
 
         target_rows.append([''] * (7 + max_rounds))
 
@@ -1783,7 +1740,6 @@ def main():
             ('Client等待耗时',      client_total),
             ('Server处理耗时',      server_total),
             ('传输时间',            client_total - server_total),
-            ('OS调度耗时',          os_schedule),
             ('总耗时',              total_time),
         ]:
             target_rows.append([desc] + [''] * (5 + max_rounds) + [str(val)])
@@ -1796,9 +1752,7 @@ def main():
                                             s_write_data, s_epoll_rounds, s_read_rounds,
                                             client_umq_entries, server_umq_entries,
                                             brpc_time, total_time, lat_ns,
-                                            transmission,
-                                            client_umq_id=client_umq_id,
-                                            server_umq_id=server_umq_id)
+                                            transmission)
         target_rows.append([])
         target_rows.append([])
         target_rows.append([])

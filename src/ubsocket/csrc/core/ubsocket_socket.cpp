@@ -9,35 +9,126 @@
  * See the Mulan PSL v2 for more details.
  */
 #include "ubsocket_socket.h"
+#include "ubsocket_conn_reactor.h"
 #include "ubsocket_data_rx.h"
 #include "ubsocket_data_tx.h"
+#include "ubsocket_raw_socket.h"
 #include "ubsocket_tx_cqe_poller.h"
-#include "umq/umq_data_rx_ops.h"
-#include "umq/umq_data_tx_ops.h"
-#include "umq/umq_socket.h"
-#include "umq/umq_socket_acceptor.h"
-#include "umq/umq_socket_connector.h"
+#include "urma/urma_conn_ops.h"
+#include "urma/urma_data_rx_ops.h"
+#include "urma/urma_data_tx_ops.h"
+#include "urma/urma_socket.h"
+#include "urma/urma_socket_acceptor_ops.h"
+#include "urma/urma_socket_connector_ops.h"
 
 namespace ock {
 namespace ubs {
+namespace {
+/*
+ * POSIX flags parsed by the UB managed data path. Any other bit - supported by send/recv but not
+ * implemented here, or undefined - is rejected with -1/EINVAL instead of being silently ignored.
+ */
+constexpr int MANAGED_SEND_FLAG_MASK = MSG_DONTWAIT | MSG_NOSIGNAL;
+constexpr int MANAGED_RECV_FLAG_MASK = MSG_DONTWAIT | MSG_WAITALL | MSG_NOSIGNAL;
+
+} // namespace
+
+ssize_t SocketBase::Send(const SocketPtr &sock, const void *buf, size_t len, int flags)
+{
+    if (UNLIKELY(sock->State() == SOCK_STAT_RAW_ESTABLISHED)) {
+        return LibcApi::send(sock->Fd(), buf, len, flags);
+    }
+
+    if (UNLIKELY((flags & ~MANAGED_SEND_FLAG_MASK) != 0)) {
+        errno = EINVAL;
+        UBS_VLOG_WARN("send unsupported flags, fd: %d, flags: %#x, supported: %#x\n", sock->Fd(), flags,
+                      MANAGED_SEND_FLAG_MASK);
+        return -1;
+    }
+
+    uint32_t ioFlags = UBS_IO_FLAG_USE_BRPC_BLOCK;
+    if ((flags & MSG_DONTWAIT) != 0) {
+        ioFlags |= UBS_IO_FLAG_DONT_WAIT;
+    }
+
+    struct iovec iov = {const_cast<void *>(buf), len};
+    return tx_.WriteV(sock, &iov, 1, ioFlags);
+}
+
+ssize_t SocketBase::Recv(const SocketPtr &sock, void *buf, size_t len, int flags)
+{
+    if (UNLIKELY(buf == nullptr && len > 0)) {
+        errno = EINVAL;
+        UBS_VLOG_WARN("recv invalid argument, fd: %d, buf is null with len: %zu\n", sock->Fd(), len);
+        return -1;
+    }
+
+    if (UNLIKELY(sock->State() == SOCK_STAT_RAW_ESTABLISHED)) {
+        return LibcApi::recv(sock->Fd(), buf, len, flags);
+    }
+
+    if (UNLIKELY((flags & ~MANAGED_RECV_FLAG_MASK) != 0)) {
+        errno = EINVAL;
+        UBS_VLOG_WARN("recv unsupported flags, fd: %d, flags: %#x, supported: %#x\n", sock->Fd(), flags,
+                      MANAGED_RECV_FLAG_MASK);
+        return -1;
+    }
+
+    const bool dontWait = (flags & MSG_DONTWAIT) != 0;
+    const bool waitAll = (flags & MSG_WAITALL) != 0;
+    uint32_t ioFlags = UBS_IO_FLAG_USE_BRPC_BLOCK;
+    if (dontWait) {
+        ioFlags |= UBS_IO_FLAG_DONT_WAIT;
+    }
+
+    size_t total = 0;
+    while (total < len) {
+        struct iovec iov = {static_cast<char *>(buf) + total, len - total};
+        ssize_t ret = rx_.ReadV(sock, &iov, 1, ioFlags);
+        if (ret > 0) {
+            total += static_cast<size_t>(ret);
+            if (!waitAll || dontWait) {
+                return static_cast<ssize_t>(total);
+            }
+            continue; /* MSG_WAITALL on a blocking fd: keep reading until len is filled */
+        }
+        if (ret == 0) { /* EOF */
+            return total > 0 ? static_cast<ssize_t>(total) : 0;
+        }
+        /* error/EAGAIN: bytes already read are returned, otherwise the error is passed through */
+        return total > 0 ? static_cast<ssize_t>(total) : -1;
+    }
+    return static_cast<ssize_t>(total);
+}
+
 Result SocketBase::Create(int fd, ock::ubs::SocketType t, SocketPtr &outSocket)
 {
-    if (t == SocketType::SOCK_TYPE_UMQ) {
-        /* step1: create umq socket */
-        using namespace umq;
-        auto umqSock = MakeRef<UmqSocket>(fd);
-        if (umqSock == nullptr) {
+    if (t == SocketType::SOCK_TYPE_TCP) {
+        auto rawSock = MakeRef<RawSocket>(fd);
+        if (rawSock == nullptr) {
+            return UBS_MALLOC_FAILED;
+        }
+        rawSock->State(SocketState::SOCK_STAT_RAW_ESTABLISHED);
+        auto sock = RefStaticCast<Socket>(rawSock);
+        outSocket = sock;
+        return UBS_OK;
+    }
+
+#ifdef URMA_DLOPEN_BACKEND_ENABLED
+    if (t == SocketType::SOCK_TYPE_URMA) {
+        using namespace urma;
+        auto urmaSock = MakeRef<UrmaSocket>(fd);
+        if (urmaSock == nullptr) {
             return UBS_MALLOC_FAILED;
         }
 
-        /* step2: do initialize */
-        auto result = umqSock->Initialize();
+        auto result = urmaSock->Initialize();
         if (result != UBS_OK) {
             return result;
         }
 
-        auto sock = RefConvert<UmqSocket, Socket>(umqSock);
-        auto sockBase = RefConvert<UmqSocket, SocketBase>(umqSock);
+        auto sock = RefStaticCast<Socket>(urmaSock);
+        auto sockBase = RefStaticCast<SocketBase>(urmaSock);
 
         AcceptorOps *acceptorOps = nullptr;
         result = CreateAcceptorOps(t, sock, acceptorOps);
@@ -45,97 +136,100 @@ Result SocketBase::Create(int fd, ock::ubs::SocketType t, SocketPtr &outSocket)
             return result;
         }
 
-        SocketExt *ext = sockBase->EnsureExt();
-        if (ext == nullptr) {
+        ConnectorOps *connectorOps = nullptr;
+        result = CreateConnectorOps(t, sock, connectorOps);
+        if (UNLIKELY(result != UBS_OK)) {
             delete acceptorOps;
-            return UBS_MALLOC_FAILED;
-        }
-        auto *hs = new (std::nothrow) HandshakeCtx;
-        if (hs == nullptr) {
-            delete acceptorOps;
-            return UBS_MALLOC_FAILED;
-        }
-        ext->hs = hs;
-        hs->acceptor.Init(sock, acceptorOps);
-        /*
-         * connector 仅 connect 路径需要，accepted 链路终生不用（每链路 UmqConnectorOps
-         * 约 0.3KB），改为 Connect() 首次调用时经 EnsureConnector 惰性创建。
-         * acceptor 无法惰性创建：conn_info/type_fd/Negotiate 挂在 acceptor_ops_ 上，
-         * accepted 与 connected 两种角色都会读取——但可以随 HandshakeCtx 在
-         * OnEstablished 收尾时整体释放（监听/TCP 链路保留到析构）。
-         */
-
-        /* Start the background TX CQE poller for all TP modes: in POOL mode
-         * it is the only TX CQE drain channel for UB-native mode. */
-        result = TxCqePoller::Instance().Start();
-
-        if (result != UBS_OK) {
             return result;
         }
-        // TODO：资源回收时进行销毁
 
-        /* assign out */
+        sockBase->acceptor_ = new (std::nothrow) Acceptor(sock, acceptorOps);
+        if (UNLIKELY(sockBase->acceptor_ == nullptr)) {
+            delete connectorOps;
+            delete acceptorOps;
+            return UBS_MALLOC_FAILED;
+        }
+        sockBase->connector_ = new (std::nothrow) Connector(sock, connectorOps);
+        if (UNLIKELY(sockBase->connector_ == nullptr)) {
+            delete sockBase->acceptor_;
+            sockBase->acceptor_ = nullptr;
+            delete connectorOps;
+            return UBS_MALLOC_FAILED;
+        }
+
         outSocket = sock;
-
         return UBS_OK;
-    } else {
-        return UBS_INVALID_PARAM;
     }
+#endif
+
+    return UBS_INVALID_PARAM;
 } // namespace ubs
 
 Result SocketBase::GenerateSocketCommOps(const SocketPtr &sock)
 {
-    if (sock == nullptr) {
-        return UBS_INVALID_PARAM;
-    }
-    auto sockBase = RefConvert<Socket, SocketBase>(sock);
-    if (sock->type_ != SocketType::SOCK_TYPE_UMQ) {
-        /* invalid type（与原 CreateTxOps/CreateRxOps 对非 UMQ 类型的行为一致） */
-        return UBS_INVALID_PARAM;
+    auto sockBase = RefStaticCastToRaw<SocketBase>(sock);
+    DataTxOps *txOps = nullptr;
+    Result result = CreateTxOps(sock->type_, sock, txOps);
+    if (UNLIKELY(result != UBS_OK)) {
+        return result;
     }
 
-    /* Rx/Tx ops 按值内嵌于 UmqSocket：此处仅重建并接线，无堆分配。
-     * 重协商路径重复进入时，placement-new 重建等价于旧实现的 ops 替换。 */
-    umq::UmqSocketPtr umqSock = RefConvert<Socket, umq::UmqSocket>(sock);
-    DataTxOps *tx_ops = umqSock->ReinitTxOps();
-    DataRxOps *rx_ops = umqSock->ReinitRxOps();
-    if (tx_ops == nullptr || rx_ops == nullptr) {
-        /* 数据面表页分配失败：按建链资源不足处理 */
-        return UBS_MALLOC_FAILED;
+    DataRxOps *rxOps = nullptr;
+    result = CreateRxOps(sock->type_, sock, rxOps);
+    if (UNLIKELY(result != UBS_OK)) {
+        delete txOps;
+        return result;
     }
-    umq::DataPlaneEntry *entry = umq::DataPlaneTable::Live(sock->Fd());
-    if (entry == nullptr) {
-        return UBS_MALLOC_FAILED;
-    }
-    entry->txw = DataTx(sock, tx_ops);
-    entry->rxw = DataRx(sock, rx_ops);
+
+    sockBase->tx_ = DataTx(sock, txOps);
+    sockBase->rx_ = DataRx(sock, rxOps);
     return UBS_OK;
 }
 
+Result SocketBase::CreateTxOps(SocketType value, const SocketPtr &sock, DataTxOps *&ops)
+{
+    if (sock == nullptr) {
+        return UBS_INVALID_PARAM;
+    }
+
+#ifdef URMA_DLOPEN_BACKEND_ENABLED
+    if (value == SocketType::SOCK_TYPE_URMA) {
+        return urma::UrmaBackend::CreateTxOps(value, sock, ops);
+    }
+#endif
+
+    /* invalid type */
+    return UBS_INVALID_PARAM;
+}
+
+Result SocketBase::CreateRxOps(SocketType value, const SocketPtr &sock, DataRxOps *&ops)
+{
+    if (sock == nullptr) {
+        return UBS_INVALID_PARAM;
+    }
+
+#ifdef URMA_DLOPEN_BACKEND_ENABLED
+    if (value == SocketType::SOCK_TYPE_URMA) {
+        return urma::UrmaBackend::CreateRxOps(value, sock, ops);
+    }
+#endif
+
+    /* invalid type */
+    return UBS_INVALID_PARAM;
+}
 Result SocketBase::CreateAcceptorOps(SocketType value, const SocketPtr &sock, AcceptorOps *&acceptorOps)
 {
     if (sock == nullptr) {
         return UBS_INVALID_PARAM;
     }
 
-    if (value == SocketType::SOCK_TYPE_UMQ) {
-        using namespace umq;
-        /* convert to umq socket */
-        UmqSocketPtr umqSock = RefConvert<Socket, UmqSocket>(sock);
-
-        /* create umq acceptor */
-        auto umqOps = new (std::nothrow) UmqAcceptorOps(sock->raw_socket_);
-        if (umqOps == nullptr) {
-            return UBS_MALLOC_FAILED;
-        }
-
-        /* set out ops */
-        acceptorOps = umqOps;
-        return UBS_OK;
-    } else {
-        /* invalid type */
-        return UBS_INVALID_PARAM;
+#ifdef URMA_DLOPEN_BACKEND_ENABLED
+    if (value == SocketType::SOCK_TYPE_URMA) {
+        return urma::UrmaBackend::CreateAcceptorOps(value, sock, acceptorOps);
     }
+#endif
+    /* invalid type */
+    return UBS_INVALID_PARAM;
 }
 
 Result SocketBase::CreateConnectorOps(SocketType value, const SocketPtr &sock, ConnectorOps *&connectorOps)
@@ -144,59 +238,151 @@ Result SocketBase::CreateConnectorOps(SocketType value, const SocketPtr &sock, C
         return UBS_INVALID_PARAM;
     }
 
-    if (value == SocketType::SOCK_TYPE_UMQ) {
-        using namespace umq;
-        /* convert to umq socket */
-        UmqSocketPtr umqSock = RefConvert<Socket, UmqSocket>(sock);
+#ifdef URMA_DLOPEN_BACKEND_ENABLED
+    if (value == SocketType::SOCK_TYPE_URMA) {
+        return urma::UrmaBackend::CreateConnectorOps(value, sock, connectorOps);
+    }
+#endif
+    /* invalid type */
+    return UBS_INVALID_PARAM;
+}
 
-        /* create umq acceptor */
-        auto umqOps = new (std::nothrow) UmqConnectorOps(sock->raw_socket_);
-        if (umqOps == nullptr) {
-            return UBS_MALLOC_FAILED;
-        }
-
-        /* set out ops */
-        connectorOps = umqOps;
-
-        return UBS_OK;
-    } else {
-        /* invalid type */
+Result SocketBase::CreateConnOps(ConnRole role, int fd, const SocketPtr &sock, const ConnectorOpsPtr &connector_ops,
+                                 const struct sockaddr &addr, socklen_t addr_len, SocketType t,
+                                 std::shared_ptr<UBConnOpsBase> &ops)
+{
+    if (t != SocketType::SOCK_TYPE_URMA) {
+        UBS_VLOG_ERR("CreateConnOps unsupported socket type: %d\n", static_cast<int>(t));
         return UBS_INVALID_PARAM;
+    }
+    if (role == ConnRole::kClient && (sock == nullptr || connector_ops == nullptr)) {
+        return UBS_INVALID_PARAM;
+    }
+
+#ifdef URMA_DLOPEN_BACKEND_ENABLED
+    std::shared_ptr<UBConnOpsBase> conn_ops =
+        std::make_shared<urma::UrmaConnOps>(role, fd, sock, connector_ops, addr, addr_len);
+    if (conn_ops == nullptr) {
+        return UBS_MALLOC_FAILED;
+    }
+    ops = std::move(conn_ops);
+    return UBS_OK;
+#else
+    (void)role; (void)fd; (void)sock; (void)connector_ops; (void)addr; (void)addr_len;
+    return UBS_INVALID_PARAM;
+#endif
+}
+
+int SocketBase::ConnectAsync(SocketPtr &sock, const struct sockaddr *address, socklen_t address_len)
+{
+    if (connector_ == nullptr || sock.Get() == nullptr || address == nullptr) {
+        return UBS_ERROR;
+    }
+    ConnectorOpsPtr connector_ops = connector_->GetConnectorOps();
+    if (connector_ops == nullptr) {
+        return UBS_ERROR;
+    }
+
+    /* 进入异步建链：State=CONNECTING、清 writable_ready_（§8.4 初值陷阱）、清 events 与 connect_error_ */
+    sock->State(SOCK_STAT_CONNECTING);
+    SetWritableReady(false);
+    SetEvents(0);
+    connect_error_.store(0, std::memory_order_release);
+
+    std::shared_ptr<UBConnOpsBase> ops;
+    Result ret =
+        CreateConnOps(ConnRole::kClient, raw_socket_, sock, connector_ops, *address, address_len, sock->Type(), ops);
+    if (ret == UBS_OK) {
+        ret = ConnDispatcher::Instance().Submit(raw_socket_, *address, address_len, ConnReactorThread::DoneCallback(),
+                                                ops);
+    }
+    if (ret != UBS_OK) {
+        /* 提交失败：回退同步 connect，调用方据返回值决定后续 */
+        sock->State(SOCK_STAT_INIT);
+        return ret;
+    }
+    return 0; /* 提交成功：调用方返回 -1 且 errno=EINPROGRESS */
+}
+
+void SocketBase::DeferEpollAdd(EventPoll *ep, uint32_t events, const epoll_data_t &data)
+{
+    if (UNLIKELY(pending_ops_ == nullptr)) {
+        return;
+    }
+    pending_ops_->Set(ep, events, data);
+    /* write-then-read: if the finish path already switched to the final state, consume the pending
+     * entry here (forms the double check with the finish path's read-then-write) */
+    if (state_ != SOCK_STAT_CONNECTING) {
+        RegisterPendingEpollAdd();
     }
 }
 
-Result SocketBase::EnsureConnector(const SocketPtr &sock)
+void SocketBase::UpdatePendingEpoll(uint32_t events, const epoll_data_t &data)
 {
-    /*
-     * 惰性创建 connector：仅 connect 路径进入。connect(2) 对单个 fd 由单一线程
-     * 发起（与 Accept/Connect 既有的单线程使用约定一致），无并发创建风险。
-     */
-    ConnectorOps *connectorOps = nullptr;
-    Result result = CreateConnectorOps(type_, sock, connectorOps);
-    if (result != UBS_OK) {
-        return result;
+    if (pending_ops_ != nullptr) {
+        pending_ops_->Update(events, data);
+    }
+}
+
+void SocketBase::ClearPendingEpoll()
+{
+    if (pending_ops_ != nullptr) {
+        pending_ops_->Clear();
+    }
+}
+
+void SocketBase::RegisterPendingEpollAdd()
+{
+    if (UNLIKELY(pending_ops_ == nullptr)) {
+        return;
     }
 
-    SocketExt *ext = EnsureExt();
-    if (ext == nullptr) {
-        delete connectorOps;
-        return UBS_MALLOC_FAILED;
+    EventPoll *ep = nullptr;
+    uint32_t events = 0;
+    epoll_data_t data = {};
+    /* nothing pending (application has not ADDed yet, or it was already consumed): no need to
+     * register; Take has cleared it to avoid re-entry EEXIST */
+    if (!pending_ops_->Take(ep, events, data)) {
+        return;
     }
-    if (ext->hs == nullptr) {
-        /* 防御：正常路径 Create 已分配；此处兜底纯 connect 用法 */
-        ext->hs = new (std::nothrow) HandshakeCtx;
-        if (ext->hs == nullptr) {
-            delete connectorOps;
-            return UBS_MALLOC_FAILED;
+
+    /* fd 号可能已被内核复用: 只有表中该 fd 仍映射到本对象(或本连接降级后的 TCP socket)
+     * 时才允许注册, 否则会把上一个连接的事件类型/应用数据落到新连接的 fd 上。 */
+    SocketPtr current = ArraySet<Socket>::GetInstance().GetItem(raw_socket_);
+    if (UNLIKELY(current.Get() != static_cast<Socket *>(this))) {
+        if (current.Get() == nullptr || current->Type() != SocketType::SOCK_TYPE_TCP) {
+            UBS_VLOG_WARN("skip pending epoll add, fd(%d) no longer maps to this socket, current: %p\n", raw_socket_,
+                          static_cast<void *>(current.Get()));
+            return;
         }
     }
-    HandshakeCtx *hs = static_cast<HandshakeCtx *>(ext->hs);
-    hs->connector = new (std::nothrow) Connector(sock, connectorOps);
-    if (hs->connector == nullptr) {
-        delete connectorOps;
-        return UBS_MALLOC_FAILED;
+
+    struct epoll_event ev = {};
+    ev.events = events;
+    ev.data = data;
+    (void)ep->EpollCtl(EPOLL_CTL_ADD, raw_socket_, &ev);
+}
+
+void SocketBase::NotifyConnectFailed()
+{
+    if (pending_ops_ != nullptr) {
+        pending_ops_->MarkError();
     }
-    return UBS_OK;
+    RegisterPendingEpollAdd();
+}
+
+void SocketBase::ReleaseConnObjects()
+{
+    if (acceptor_ != nullptr) {
+        delete acceptor_;
+        acceptor_ = nullptr;
+    }
+
+    if (connector_ != nullptr) {
+        delete connector_;
+        connector_ = nullptr;
+    }
+    /* pending_ops_ 延迟到 ~SocketBase 释放, 避免与并发 EpollCtlDel::ClearPendingEpoll 竞争 */
 }
 
 int SocketBase::GetSockOpt(int fd, int level, int optname, void *optval, socklen_t *optlen)
@@ -210,6 +396,11 @@ int SocketBase::GetSockOpt(int fd, int level, int optname, void *optval, socklen
     if (level == static_cast<int>(UbsocketLevel::SOL_UB)) {
         switch (static_cast<UbSocketOpt>(optname)) {
             case UbSocketOpt::UBS_OPT_PROTOCOL: {
+                if (*optlen < static_cast<socklen_t>(sizeof(int))) {
+                    errno = EINVAL;
+                    UBS_VLOG_ERR("getsockopt optlen too small\n");
+                    return -1;
+                }
                 int connectType = static_cast<int>(type_);
                 memcpy(optval, &connectType, sizeof(int));
                 *optlen = sizeof(int);
@@ -217,46 +408,6 @@ int SocketBase::GetSockOpt(int fd, int level, int optname, void *optval, socklen
             }
             default: {
                 errno = EINVAL;
-                return -1;
-            }
-        }
-    }
-    errno = EINVAL;
-    return -1;
-}
-
-int SocketBase::SetSockOpt(int fd, int level, int optname, const void *optval, socklen_t optlen)
-{
-    if (optval == nullptr || optlen == 0) {
-        errno = EINVAL;
-        UBS_VLOG_ERR("SetSockOpt optval is null or optlen is 0\n");
-        return -1;
-    }
-
-    if (level == static_cast<int>(UbsocketLevel::SOL_UB)) {
-        switch (static_cast<UbSocketOpt>(optname)) {
-            case UbSocketOpt::UBS_OPT_RPC_TIMEOUT_MS: {
-                if (optlen < sizeof(uint32_t)) {
-                    errno = EINVAL;
-                    UBS_VLOG_ERR("SetSockOpt UBS_OPT_RPC_TIMEOUT_MS optlen too small: %u\n", optlen);
-                    return -1;
-                }
-                uint32_t timeout_ms = 0;
-                (void)memcpy(&timeout_ms, optval, sizeof(uint32_t));
-                SocketPtr sock = ArraySet<Socket>::GetInstance().GetItem(fd);
-                auto umq_sock = RefConvert<Socket, umq::UmqSocket>(sock);
-                if (umq_sock == nullptr) {
-                    errno = ENOTSOCK;
-                    UBS_VLOG_ERR("SetSockOpt UBS_OPT_RPC_TIMEOUT_MS fd %d is not a umq socket\n", fd);
-                    return -1;
-                }
-                umq_sock->SetLocalRpcTimeoutMs(timeout_ms);
-                UBS_VLOG_DEBUG("SetSockOpt UBS_OPT_RPC_TIMEOUT_MS fd %d, timeout_ms: %u\n", fd, timeout_ms);
-                return 0;
-            }
-            default: {
-                errno = EINVAL;
-                UBS_VLOG_ERR("SetSockOpt unknown SOL_UB optname: %d\n", optname);
                 return -1;
             }
         }

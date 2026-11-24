@@ -93,11 +93,6 @@ public:
         return __atomic_load_n(&cons_head_, __ATOMIC_RELAXED) == __atomic_load_n(&prod_tail_, __ATOMIC_RELAXED);
     }
 
-    [[nodiscard]] uint64_t Capacity() const noexcept
-    {
-        return capacity_;
-    }
-
 private:
     template <typename U>
     bool PushImpl(U &&item) noexcept

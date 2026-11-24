@@ -8,20 +8,16 @@
 # IMPLIED, INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT, MERCHANTABILITY OR FIT FOR A PARTICULAR PURPOSE.
 # See the Mulan PSL v2 for more details.
 #
-option(BUILD_UMQ_ADAPTER_BACKEND "build umq adapter backend" ON)
-option(BUILD_UMQ_DLOPEN_BACKEND "build umq dlopen backend" OFF)
-option(BUILD_URMA_DLOPEN_BACKEND "build urma dlopen backend" OFF)
+option(BUILD_URMA_DLOPEN_BACKEND "build urma dlopen backend" ON)
 option(ENABLE_OBJECT_COUNTING "enable object couting to detect memory leak" OFF)
 option(UBSOCKET_ENABLE_COVERAGE "Enable coverage reporting for ubsocket UT" OFF)
 option(UBSOCKET_BUILD_CLI "Enable CLI component build" OFF)
 option(ENABLE_CPU_HARDWARE_ACCELERATION "Enable cpu instruction acceleration" OFF)
 
-if (BUILD_UMQ_ADAPTER_BACKEND AND BUILD_UMQ_DLOPEN_BACKEND)
-    message(FATAL_ERROR "BUILD_UMQ_ADAPTER_BACKEND and BUILD_UMQ_DLOPEN_BACKEND cannot both be ON")
+if (NOT BUILD_URMA_DLOPEN_BACKEND)
+    message(FATAL_ERROR "BUILD_URMA_DLOPEN_BACKEND must be ON (urma is the only backend)")
 endif ()
 
-message(STATUS "ubsocket: BUILD_UMQ_ADAPTER_BACKEND = ${BUILD_UMQ_ADAPTER_BACKEND}")
-message(STATUS "ubsocket: BUILD_UMQ_DLOPEN_BACKEND = ${BUILD_UMQ_DLOPEN_BACKEND}")
 message(STATUS "ubsocket: BUILD_URMA_DLOPEN_BACKEND = ${BUILD_URMA_DLOPEN_BACKEND}")
 message(STATUS "ubsocket: ENABLE_OBJECT_COUNTING = ${ENABLE_OBJECT_COUNTING}")
 message(STATUS "ubsocket: UBSOCKET_BUILD_CLI = ${UBSOCKET_BUILD_CLI}")
@@ -30,6 +26,8 @@ message(STATUS "ubsocket: ENABLE_CPU_HARDWARE_ACCELERATION = ${ENABLE_CPU_HARDWA
 set(UBSOCKET_BASE_DIR ${CMAKE_CURRENT_SOURCE_DIR})
 set(UBSOCKET_CSRC_DIR ${CMAKE_CURRENT_SOURCE_DIR}/csrc)
 set(UBSOCKET_INSTALL_DIR ${CMAKE_CURRENT_SOURCE_DIR}/output/ubsocket)
+set(CMAKE_CXX_STANDARD 17)
+set(CMAKE_CXX_STANDARD_REQUIRED ON)
 
 message(STATUS "ubsocket: CMAKE_BUILD_TYPE = ${CMAKE_BUILD_TYPE}")
 message(STATUS "ubsocket: UBSOCKET_BASE_DIR = ${UBSOCKET_BASE_DIR}")
@@ -40,6 +38,7 @@ include(cmake/config_last_commit.cmake)
 add_compile_options(-Wunused-variable -Wunused-value -Wcast-align)
 add_compile_options(-fpermissive -Wno-error)
 add_compile_options(-Wcast-qual -Winvalid-pch -Wwrite-strings -Wsign-compare -Wfloat-equal -Wextra -Wno-deprecated-declarations)
+add_compile_options(-DENABLE_CPU_MONOTONIC)
 
 if (${CMAKE_BUILD_TYPE} MATCHES "RELEASE")
     add_compile_options(-fvisibility=hidden -fvisibility-inlines-hidden)
@@ -54,6 +53,7 @@ elseif (${CMAKE_BUILD_TYPE} MATCHES "ASAN")
     set(CMAKE_C_FLAGS "${CMAKE_C_FLAGS} -fsanitize=${SANITIZERS}")
     set(CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS} -fsanitize=${SANITIZERS}")
     add_link_options(-fsanitize=${SANITIZERS})
+    add_compile_definitions(UBS_BUILD_WITH_ASAN)
 else ()
     add_compile_options(-g -ggdb3 -O0 -fno-omit-frame-pointer -rdynamic -fPIC)
 endif ()
@@ -71,40 +71,6 @@ if (BUILD_URMA_DLOPEN_BACKEND)
     add_definitions(-DURMA_BACKEND_ENABLED)
 endif ()
 
-if (BUILD_UMQ_DLOPEN_BACKEND)
-    add_definitions(-DUMQ_DLOPEN_BACKEND_ENABLED)
-endif ()
-
-if (BUILD_UMQ_ADAPTER_BACKEND)
-    add_definitions(-DUMQ_ADAPTER_BACKEND_ENABLED)
-
-    set(UMQ_BUILD_DIR "${UBSOCKET_BASE_DIR}/../hcom/umq/build")
-    set(UMQ_LIB_DIR "${UMQ_BUILD_DIR}/src")
-    set(UMQ_QBUF_LIB_DIR "${UMQ_LIB_DIR}/qbuf")
-
-    if (NOT EXISTS "${UMQ_LIB_DIR}/libumq.so")
-        message(STATUS "ubsocket: libumq.so not found, building umq automatically...")
-        file(MAKE_DIRECTORY "${UMQ_BUILD_DIR}")
-        execute_process(
-                COMMAND ${CMAKE_COMMAND} -DUSE_URMA_STUB=ON -S "${UBSOCKET_BASE_DIR}/../hcom/umq" -B "${UMQ_BUILD_DIR}"
-                RESULT_VARIABLE UMQ_CMAKE_RESULT
-        )
-        if (NOT UMQ_CMAKE_RESULT EQUAL 0)
-            message(FATAL_ERROR "ubsocket: umq cmake failed: ${UMQ_CMAKE_RESULT}")
-        endif ()
-        execute_process(
-                COMMAND ${CMAKE_COMMAND} --build "${UMQ_BUILD_DIR}" -j ${CMAKE_BUILD_PARALLEL_LEVEL}
-                RESULT_VARIABLE UMQ_BUILD_RESULT
-        )
-        if (NOT UMQ_BUILD_RESULT EQUAL 0)
-            message(FATAL_ERROR "ubsocket: umq build failed: ${UMQ_BUILD_RESULT}")
-        endif ()
-        message(STATUS "ubsocket: umq built successfully")
-    else ()
-        message(STATUS "ubsocket: libumq.so found at ${UMQ_LIB_DIR}")
-    endif ()
-endif ()
-
 if (ENABLE_OBJECT_COUNTING)
     add_definitions(-DOBJ_COUNTING_ENABLED)
 endif ()
@@ -117,22 +83,18 @@ include_directories(
         ${UBSOCKET_BASE_DIR}/
         ${UBSOCKET_BASE_DIR}/csrc
         ${CMAKE_CURRENT_BINARY_DIR}/csrc/common   # generated ubsocket_version_defs.h
-        ${UBSOCKET_BASE_DIR}/../hcom
-        ${UBSOCKET_BASE_DIR}/../hcom/umq/include
-        ${UBSOCKET_BASE_DIR}/../hcom/umq/include/umq
-        ${UBSOCKET_BASE_DIR}/csrc/core/umq
 )
 
 add_subdirectory(csrc)
 add_subdirectory(tools/golden)
+add_subdirectory(tools/allocator)
 
 option(UBSOCKET_BUILD_TESTS "Build tests" OFF)
 if (UBSOCKET_BUILD_TESTS)
     enable_testing()
+    add_subdirectory(3rdparty/boundscheck)
     add_subdirectory(3rdparty/gtest)
     add_subdirectory(3rdparty/mockcpp)
-    # securec 安全库: 系统缺失时经 FetchContent 从源码构建, 供 UT 链接
-    add_subdirectory(3rdparty/boundscheck)
     add_subdirectory(unit_test)
 
     if (UBSOCKET_ENABLE_COVERAGE)
@@ -144,47 +106,40 @@ if (UBSOCKET_BUILD_TESTS)
         set(UBSOCKET_COVERAGE_INITIAL ${CMAKE_BINARY_DIR}/coverage_initial.info)
         set(UBSOCKET_COVERAGE_COMBINED ${CMAKE_BINARY_DIR}/coverage_combined.info)
         set(UBSOCKET_COVERAGE_FILTERED ${CMAKE_BINARY_DIR}/coverage_filtered.info)
-        # lcov config file to exclude log-macro branches from branch coverage
-        set(UBSOCKET_LCOVRC ${CMAKE_BINARY_DIR}/lcovrc)
-        file(WRITE ${UBSOCKET_LCOVRC}
-            "lcov_branch_coverage = 1\n"
-            "lcov_excl_br_line = UBS_VLOG_|UBS_SLOG_|UBS_DATAPATH_LOG|UBS_LOG\n"
-        )
 
         add_custom_target(coverage
             COMMAND ${CMAKE_COMMAND} -E echo "Zeroing coverage counters..."
-            COMMAND ${LCOV_PATH} --config-file ${UBSOCKET_LCOVRC} --directory ${CMAKE_BINARY_DIR} --zerocounters
+            COMMAND ${LCOV_PATH} --directory ${CMAKE_BINARY_DIR} --zerocounters --rc lcov_branch_coverage=1
             COMMAND ${CMAKE_CTEST_COMMAND} --output-on-failure
             COMMAND ${CMAKE_COMMAND} -E echo "Capturing initial zero-coverage baseline..."
-            COMMAND ${LCOV_PATH} --config-file ${UBSOCKET_LCOVRC}
+            COMMAND ${LCOV_PATH} --rc lcov_branch_coverage=1
                 --directory ${CMAKE_BINARY_DIR}
                 --base-directory ${UBSOCKET_BASE_DIR}/csrc
                 --initial --capture --output-file ${UBSOCKET_COVERAGE_INITIAL}
                 --ignore-errors gcov
             COMMAND ${CMAKE_COMMAND} -E echo "Capturing runtime coverage data..."
-            COMMAND ${LCOV_PATH} --config-file ${UBSOCKET_LCOVRC}
+            COMMAND ${LCOV_PATH} --rc lcov_branch_coverage=1
                 --directory ${CMAKE_BINARY_DIR}
                 --base-directory ${UBSOCKET_BASE_DIR}/csrc
                 --capture --output-file ${UBSOCKET_COVERAGE_INFO}
                 --ignore-errors gcov
             COMMAND ${CMAKE_COMMAND} -E echo "Combining initial and runtime coverage..."
-            COMMAND ${LCOV_PATH} --config-file ${UBSOCKET_LCOVRC}
+            COMMAND ${LCOV_PATH} --rc lcov_branch_coverage=1
                 -a ${UBSOCKET_COVERAGE_INITIAL}
                 -a ${UBSOCKET_COVERAGE_INFO}
                 --output-file ${UBSOCKET_COVERAGE_COMBINED}
-                --ignore-errors gcov
             COMMAND ${CMAKE_COMMAND} -E echo "Filtering coverage data..."
-            COMMAND ${LCOV_PATH} --config-file ${UBSOCKET_LCOVRC}
+            COMMAND ${LCOV_PATH} --rc lcov_branch_coverage=1
                 --remove ${UBSOCKET_COVERAGE_COMBINED}
-                '*/_deps/*' '*/usr/include/*' '/opt/*' '*/3rdparty/*' '*/unit_test/*' '*/tools/*' '*/csrc/under_api/*'
+                '*/_deps/*' '/usr/include/*' '*/3rdparty/*' '*/unit_test/*' '*/tools/*'
                 --output-file ${UBSOCKET_COVERAGE_FILTERED}
                 --ignore-errors gcov
             COMMAND ${CMAKE_COMMAND} -E echo "Generating TXT summary report..."
-            COMMAND ${LCOV_PATH} --config-file ${UBSOCKET_LCOVRC}
+            COMMAND ${LCOV_PATH} --rc lcov_branch_coverage=1
                 --summary ${UBSOCKET_COVERAGE_FILTERED}
                 > ${CMAKE_BINARY_DIR}/coverage_summary.txt
                 2>&1 || true
-            COMMAND ${LCOV_PATH} --config-file ${UBSOCKET_LCOVRC}
+            COMMAND ${LCOV_PATH} --rc lcov_branch_coverage=1
                 --list ${UBSOCKET_COVERAGE_FILTERED}
                 > ${CMAKE_BINARY_DIR}/coverage_detailed.txt
                 2>&1 || true

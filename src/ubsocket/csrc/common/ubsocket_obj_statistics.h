@@ -16,8 +16,7 @@
 namespace ock {
 namespace ubs {
 
-enum ObjectEnum
-{
+enum ObjectEnum {
     /* ubsocket related */
     UBS_SOCKET = 0,
 
@@ -27,9 +26,7 @@ enum ObjectEnum
     UBS_URMA_JFS,
     UBS_URMA_JFR,
     UBS_URMA_JFC,
-
-    /* umq related */
-    UBS_UMQ_SOCKET,
+    UBS_URMA_JFCE,
 
     /* add before count */
     OBJECT_COUNT

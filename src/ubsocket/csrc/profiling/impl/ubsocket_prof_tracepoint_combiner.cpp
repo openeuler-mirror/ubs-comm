@@ -4,7 +4,7 @@ namespace ock {
 namespace ubs {
 namespace profiling {
 constexpr int COL_WIDTH_MIN = 20;
-constexpr int COL_WIDTH_MAX = 45;
+constexpr int COL_WIDTH_MAX = 30;
 
 int TraceCombiner::CombinerTracePoint(Tracepoint &outTracePoint, const Tracepoint &pointB)
 {
@@ -36,7 +36,9 @@ void TraceCombiner::OutputTraceGroup(std::ostringstream &oss, const TraceGroupPt
 int TraceCombiner::OutputTraceGroupCli(char **out_buf, const TraceGroupPtr &allTraceGroup)
 {
     std::ostringstream oss;
-    OutputTraceGroup(oss, allTraceGroup);
+    for (size_t i = 0; i < allTraceGroup->points_.size(); i++) {
+        OutputTracePointCli(oss, allTraceGroup->points_[i]);
+    }
     std::string out_str = oss.str();
     size_t data_len = out_str.size();
     char *buf = (char *)malloc(data_len + 1);
@@ -46,21 +48,20 @@ int TraceCombiner::OutputTraceGroupCli(char **out_buf, const TraceGroupPtr &allT
     memcpy(buf, out_str.c_str(), data_len);
     buf[data_len] = '\0';
     *out_buf = buf;
-    return static_cast<int>(data_len);
+    return data_len;
 }
 
 void TraceCombiner::OutputTracePointCli(std::ostringstream &oss, const Tracepoint &totalTracePoint)
 {
-    OutputTracePointStats(oss, totalTracePoint);
-}
-
-void WriteTracePointTitle(std::ostringstream &oss)
-{
-    oss << std::left << std::setw(COL_WIDTH_MAX) << "[TRACE_NAME]" << std::setw(COL_WIDTH_MIN) << "SUCCESS"
-        << std::setw(COL_WIDTH_MIN) << "FAILURE" << std::setw(COL_WIDTH_MIN) << "TOTAL(ns)"
-        << std::setw(COL_WIDTH_MIN) << "AVG(ns)" << std::setw(COL_WIDTH_MIN) << "MAX(ns)"
-        << std::setw(COL_WIDTH_MIN) << "MIN(ns)"
-        << "\n";
+    if (!totalTracePoint.has_name) {
+        return;
+    }
+    oss << ("[" + std::string(totalTracePoint.GetName()) + "]") << "," << totalTracePoint.data.success_count << ","
+        << totalTracePoint.data.failure_count << "," << totalTracePoint.data.total_time << ","
+        << (totalTracePoint.data.success_count ? totalTracePoint.data.total_time / totalTracePoint.data.success_count :
+                                                 0)
+        << "," << totalTracePoint.data.max_time << ","
+        << (totalTracePoint.data.success_count ? totalTracePoint.data.min_time : 0) << ";";
 }
 
 void TraceCombiner::OutputTracePointStats(std::ostringstream &oss, const Tracepoint &totalTracePoint)

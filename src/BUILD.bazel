@@ -1,5 +1,19 @@
 load("@rules_cc//cc:defs.bzl", "cc_binary", "cc_import", "cc_library")
 
+config_setting(
+    name = "ubsocket_with_asan",
+    values = {"define": "ubsocket_with_asan=true"},
+)
+
+UBSOCKET_ASAN_COPTS = [
+    "-fsanitize=address",
+    "-fno-omit-frame-pointer",
+    "-DUBS_BUILD_WITH_ASAN",
+]
+
+UBSOCKET_ASAN_LINKOPTS = [
+    "-fsanitize=address",
+]
 
 cc_library(
     name = "boundscheck_lib",
@@ -36,24 +50,6 @@ cc_library(
     visibility = ["//visibility:public"],
 )
 
-cc_import(
-  name = "libumq",
-  shared_library = ":libumq.so",
-)
-
-
-
-cc_binary(
-    name = "libumq.so",
-    linkshared = True,
-    deps = [
-        "//src/hcom/umq/src:umq_lib",
-    ],
-    dynamic_deps = ["//src/hcom/umq/src/qbuf:umq_buf"],
-    visibility = ["//visibility:public"],
-)
-
-
 cc_binary(
     name = "libubsocket.so",
     srcs = glob([
@@ -68,14 +64,17 @@ cc_binary(
         "-D_GNU_SOURCE",
         "-std=c++17",
         "-fPIC",
-    ],
+    ] + select({
+        ":ubsocket_with_asan": UBSOCKET_ASAN_COPTS,
+        "//conditions:default": [],
+    }),
+    linkopts = select({
+        ":ubsocket_with_asan": UBSOCKET_ASAN_LINKOPTS,
+        "//conditions:default": [],
+    }),
     includes = [".", "ubsocket", "ubsocket/brpc"],
     deps = [
         ":boundscheck_lib",  # 依赖 boundscheck 库
-#        ":libumq_buf",
-        "//src/hcom/umq/src:umq_aggregate",
-        ":libumq",
-#        ":libumq_ub",
     ],
     linkshared = True, 
     visibility = ["//visibility:public"],
@@ -92,30 +91,34 @@ cc_library(
     hdrs = glob(["ubsocket/include/*.h"]),
     copts = [
         "-D_GNU_SOURCE",
-        # 指定和umq一起编译
-        "-DUMQ_ADAPTER_BACKEND_ENABLED",
-        "-DENABLE_CPU_MONOTONIC",
+        # urma 模式（和原代码 ubsocket.cpp 硬编码 UrmaBackend::Init 一致）
+        "-DURMA_DLOPEN_BACKEND_ENABLED",
+        "-DURMA_BACKEND_ENABLED",
         "-std=c++17",
         "-fPIC",
-    ],
+    ] + select({
+        ":ubsocket_with_asan": UBSOCKET_ASAN_COPTS,
+        "//conditions:default": [],
+    }),
+    linkopts = select({
+        ":ubsocket_with_asan": UBSOCKET_ASAN_LINKOPTS,
+        "//conditions:default": [],
+    }),
     includes = [
         "ubsocket/include",
         "ubsocket",
         "ubsocket/csrc",
         "ubsocket/csrc/common",
         "ubsocket/csrc/core",
-        "ubsocket/csrc/core/umq",
+        "ubsocket/csrc/core/urma",
         "ubsocket/csrc/iobuf",
         "ubsocket/csrc/profiling",
         "ubsocket/csrc/under_api",
-
-        # 需要使用hcom中的umq头文件
-        "hcom/"
+        "ubsocket/csrc/under_api/urma",
     ],
     deps = [
         ":boundscheck_lib",
         ":ubsocket_version_defs",
-        "//src/hcom/umq:umq",
     ],
     visibility = ["//visibility:public"],
 )
@@ -136,7 +139,14 @@ cc_binary(
         "-std=c++17",
         "-fPIC",
         "-Wno-unused-function"
-    ],
+    ] + select({
+        ":ubsocket_with_asan": UBSOCKET_ASAN_COPTS,
+        "//conditions:default": [],
+    }),
+    linkopts = select({
+        ":ubsocket_with_asan": UBSOCKET_ASAN_LINKOPTS,
+        "//conditions:default": [],
+    }),
     deps = [
         "//src:ubsocket"
     ],
@@ -154,75 +164,20 @@ cc_binary(
         "-D_GNU_SOURCE",
         "-std=c++17",
         "-fPIC"
-    ],
+    ] + select({
+        ":ubsocket_with_asan": UBSOCKET_ASAN_COPTS,
+        "//conditions:default": [],
+    }),
+    linkopts = select({
+        ":ubsocket_with_asan": UBSOCKET_ASAN_LINKOPTS,
+        "//conditions:default": [],
+    }),
     includes = [".", "ubsocket", "ubsocket/csrc/cli"],
     deps = [
         ":boundscheck_lib",  # 依赖 boundscheck 库
-        "//src/hcom/umq:umq",
         ":ubsocket"
     ],
     visibility = ["//visibility:public"],
-)
-
-load("//src/hcom/umq/bazel:copts.bzl", "UMQ_DEFAULT_STATIC_COPTS")
-
-cc_library(
-    name = "ubsocketall",
-    srcs = glob([
-        "src/hcom/umq/src/dfx/*.c",
-        "src/hcom/umq/src/qbuf/*.c",
-        "src/hcom/umq/src/umq_ub/**/*.c",
-        "src/hcom/umq/src/*.c",
-        "src/hcom/umq/util/*.c",
-        "src/hcom/umq/util/*.cpp",
-        "ubsocket/*.cpp",
-        "ubsocket/*.c",
-        "ubsocket/brpc/*.cpp",
-    ]),
-    hdrs = glob([
-        "src/hcom/umq/src/dfx/*.h",
-        "src/hcom/umq/src/qbuf/*.h",
-        "src/hcom/umq/src/umq_ub/**/*.h",
-        "src/hcom/umq/src/*.h",
-        "src/hcom/umq/util/*.h",
-        "ubsocket/*.h",
-        "ubsocket/brpc/*.h",
-    ]),
-    includes = [
-    ".", "ubsocket", "ubsocket/brpc",
-        "src/hcom/umq/src/dfx",
-        "src/hcom/umq/src/qbuf",
-        "src/hcom/umq/src/umq_ub",
-        "src/hcom/umq/src/umq_ub/core",
-        "src/hcom/umq/src/umq_ub/core/flow_control",
-        "src/hcom/umq/src/umq_ub/core/private",
-        "src/hcom/umq/src/umq_ub/core/private",
-        "src/hcom/umq/src",
-        "src/hcom/umq/util",
-    ],
-    copts = UMQ_DEFAULT_STATIC_COPTS + [
-        "-DUMQ_STATIC_LIB",
-    ],
-    linkopts = ["-lpthread"],
-    deps = [
-        "//src/hcom/umq/include:umq_headers",
-        "//src/hcom/umq/include:umq_tp_headers",
-        "//src/hcom/umq/include:umq_ub_headers",
-        "//src/hcom/umq/include/umq:umq_headers",
-        "@boringssl//:ssl",
-        "@boringssl//:crypto",
-        "@urma//:urma_headers",
-        "@urma//:urma_lib",
-        "@urma//:tpsa_lib",
-        "//src/hcom/umq/include:framework_headers",
-        ":boundscheck_lib",
-    ],
-    features = [
-        "static_library",
-        "-pic",
-        "-supports_pic",
-    ],
-    linkstatic = True,
 )
 
 # 4. 聚合目标保持不变
@@ -231,10 +186,6 @@ filegroup(
     srcs = [
         ":libubsocket.so",
         ":libboundscheck",
-        "//src/hcom/umq/src:umq",
-        "//src/hcom/umq/src/qbuf:umq_buf",
-        "//src/hcom/umq/src/umq_ub:umq_ub",
-
     ],
     visibility = ["//visibility:public"],
 )

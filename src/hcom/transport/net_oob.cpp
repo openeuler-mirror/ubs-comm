@@ -457,8 +457,7 @@ NResult OOBTCPServer::StartForUds()
         return NN_INVALID_PARAM;
     }
 
-    struct sockaddr_un address {
-    };
+    struct sockaddr_un address {};
     socklen_t addressLen = 0;
     NN_ASSERT_LOG_RETURN(sizeof(address.sun_path) - 1 > mUdsName.length(), NN_INVALID_PARAM);
     bzero(&address, sizeof(address));
@@ -621,11 +620,7 @@ void OOBTCPServer::RunInThread()
             pollEventFd.events = POLLIN;
             pollEventFd.revents = 0;
 
-#ifdef TEST_LLT
-            int rc = poll(&pollEventFd, 1, NN_NO50);
-#else
             int rc = poll(&pollEventFd, 1, NN_NO500);
-#endif
             if (rc < 0 && errno != EINTR) {
                 char buf[NET_STR_ERROR_BUF_SIZE] = {0};
                 NN_LOG_ERROR("Get poll event failed, errno "
@@ -946,8 +941,7 @@ NResult OOBTCPClient::ConnectWithFd(const std::string &filename, int &fd)
         return NN_OOB_CLIENT_SOCKET_ERROR;
     }
 
-    struct sockaddr_un address {
-    };
+    struct sockaddr_un address {};
     socklen_t addressLen = 0;
     NN_ASSERT_LOG_RETURN(sizeof(address.sun_path) - 1 > filename.length(), NN_INVALID_PARAM);
 

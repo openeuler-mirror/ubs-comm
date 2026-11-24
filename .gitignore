@@ -1,10 +1,11 @@
+.idea/
 .vscode/
 .DS_Store
 **/build/
 out/
 dist/
 tmp_build_dir/
-build_qbuf_tool/
+/Testing/
 compile_commands.json
 bazel-bin
 bazel-out

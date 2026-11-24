@@ -12,7 +12,6 @@
 #include <stdbool.h>
 #include <stdint.h>
 #include "urma_types.h"
-#include "uvs_api.h"
 
 // === URMA function pointer types - Device/Init ===
 typedef urma_status_t (*urma_init_t)(urma_init_attr_t *conf);
@@ -60,28 +59,19 @@ typedef urma_status_t (*urma_post_jfr_wr_t)(urma_jfr_t *jfr, urma_jfr_wr_t *wr, 
 typedef urma_status_t (*urma_get_rjetty_t)(urma_jetty_t *jetty, urma_rjetty_t **rjetty, uint32_t *length);
 typedef void (*urma_put_rjetty_t)(urma_rjetty_t *rjetty);
 
-// === URMA function pointer types - Bondp ===
-typedef bool (*bondp_jetty_is_available_t)(const urma_jetty_t *jetty);
-
 // === URMA function pointer types - Segment ===
-typedef urma_token_id_t *(*urma_alloc_token_id_t)(urma_context_t *ctx);
-typedef urma_status_t (*urma_free_token_id_t)(urma_token_id_t *token_id);
 typedef urma_target_seg_t* (*urma_register_seg_t)(urma_context_t *ctx, urma_seg_cfg_t *seg_cfg);
 typedef urma_status_t (*urma_unregister_seg_t)(urma_target_seg_t *target_seg);
 typedef urma_target_seg_t* (*urma_import_seg_t)(urma_context_t *ctx, urma_seg_t *seg,
     urma_token_t *token_value, uint64_t addr, urma_import_seg_flag_t flag);
 typedef urma_status_t (*urma_unimport_seg_t)(urma_target_seg_t *tseg);
-typedef urma_status_t (*urma_get_seg_ctx_t)(urma_target_seg_t *tseg, urma_seg_t **seg, uint32_t *size);
-typedef void (*urma_put_seg_ctx_t)(urma_seg_t *seg);
-typedef urma_status_t (*urma_fill_user_tseg_t)(urma_target_seg_t *tseg, urma_token_t *token,
-    urma_user_tseg_t *user_tseg, uint32_t *size);
 
 // === URMA function pointer types - Async Event ===
 typedef urma_status_t (*urma_get_async_event_t)(urma_context_t *ctx, urma_async_event_t *event);
 typedef void (*urma_ack_async_event_t)(urma_async_event_t *event);
 
 // === URMA function pointer types - Log ===
-typedef void (*urma_log_set_level_t)(urma_vlog_level_t level);
+typedef urma_status_t (*urma_log_set_level_t)(urma_vlog_level_t level);
 typedef urma_status_t (*urma_register_log_func_t)(urma_log_cb_t func);
 typedef urma_status_t (*urma_register_loc_log_func_t)(urma_loc_log_cb func);
 typedef urma_status_t (*urma_unregister_log_func_t)(void);
@@ -93,8 +83,8 @@ typedef urma_status_t (*urma_user_ctl_t)(urma_context_t *ctx, urma_user_ctl_in_t
 typedef int (*urma_str_to_eid_t)(const char *buf, urma_eid_t *eid);
 
 // === UVS function pointer types ===
-typedef int (*uvs_get_path_set_t)(const uvs_eid_t *src_bonding_eid, const uvs_eid_t *dst_bonding_eid,
-    enum uvs_tp_type tp_type, bool iodie_level, uvs_path_set_t *uvs_path_set);
+typedef int (*uvs_get_path_set_t)(const void *src_bonding_eid, const void *dst_bonding_eid, uint32_t tp_type,
+    bool multi_path, void *path_set);
 
 // === DFX perf ===
 typedef urma_status_t (*urma_start_perf_t)(void);
@@ -146,19 +136,11 @@ typedef struct umq_symbol_urma {
     urma_get_rjetty_t urma_get_rjetty;
     urma_put_rjetty_t urma_put_rjetty;
 
-    // Bondp
-    bondp_jetty_is_available_t bondp_jetty_is_available;
-
     // Segment
-    urma_alloc_token_id_t urma_alloc_token_id;
-    urma_free_token_id_t urma_free_token_id;
     urma_register_seg_t urma_register_seg;
     urma_unregister_seg_t urma_unregister_seg;
     urma_import_seg_t urma_import_seg;
     urma_unimport_seg_t urma_unimport_seg;
-    urma_get_seg_ctx_t urma_get_seg_ctx;
-    urma_put_seg_ctx_t urma_put_seg_ctx;
-    urma_fill_user_tseg_t urma_fill_user_tseg;
 
     // Async Event
     urma_get_async_event_t urma_get_async_event;

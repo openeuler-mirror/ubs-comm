@@ -10,11 +10,7 @@
  */
 #include "dl_api.h"
 #include "dl_libc_api.h"
-#include "dl_umq_api.h"
-
-#ifdef URMA_DLOPEN_BACKEND_ENABLED
 #include "urma/dl_urma_api.h"
-#endif
 
 namespace ock {
 namespace ubs {
@@ -32,16 +28,7 @@ Result DlApi::Load(int libraries) noexcept
         }
     }
 
-    if ((libraries & LOAD_UMQ) == LOAD_UMQ) {
-        UBS_VLOG_DEBUG("load umq api");
-        result = UmqApi::Load();
-        UBS_VLOG_DEBUG("finished umq api loading, result: %d", result);
-        if (result != UBS_OK) {
-            goto ERROR;
-        }
-    }
-
-#ifdef URMA_DLOPEN_BACKEND_ENABLED
+    /* load urma api */
     if ((libraries & LOAD_URMA) == LOAD_URMA) {
         UBS_VLOG_DEBUG("load urma api");
         result = UrmaApi::Load();
@@ -50,17 +37,12 @@ Result DlApi::Load(int libraries) noexcept
             goto ERROR;
         }
     }
-#endif
 
     goto OK;
 
 ERROR:
     LibcApi::UnLoad();
-    UmqApi::UnLoad();
-
-#ifdef URMA_DLOPEN_BACKEND_ENABLED
     UrmaApi::UnLoad();
-#endif
 
 OK:
     return result;
@@ -68,12 +50,9 @@ OK:
 
 void DlApi::UnLoad(int libraries) noexcept
 {
+    (void)libraries;
     LibcApi::UnLoad();
-    UmqApi::UnLoad();
-
-#ifdef URMA_DLOPEN_BACKEND_ENABLED
     UrmaApi::UnLoad();
-#endif
 }
 } // namespace ubs
 } // namespace ock

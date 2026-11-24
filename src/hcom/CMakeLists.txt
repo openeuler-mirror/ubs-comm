@@ -104,7 +104,7 @@ if (${CMAKE_BUILD_TYPE} MATCHES "release")
         -Wsign-compare
         -Wfloat-equal
         -Wextra
-        -std=c++11
+        -std=c++17
         -fPIC
         -fstack-protector-strong
         -Wl,-z,relro,-z,now,-z,noexecstack
@@ -128,7 +128,7 @@ else ()
         -Wsign-compare
         -Wfloat-equal
         -Wextra
-        -std=c++11
+        -std=c++17
         #-fsanitize=address
         #-fno-omit-frame-pointer
         -fstack-protector-strong
@@ -160,7 +160,6 @@ message(STATUS "BUILD_WITH_HW_CRC: ${BUILD_WITH_HW_CRC}")
 
 #enable object statistics
 add_definitions(-DENABLE_OBJ_GLOBAL_STATISTICS)
-add_definitions(-DUMQ_QBUF_DEBUG)
 
 set(CMAKE_C_STANDARD 11)
 
@@ -191,7 +190,6 @@ set(HCOM_SRC_INCLUDE_PATH
 )
 
 file(GLOB_RECURSE HCOM *.cpp *.h)
-list(FILTER HCOM EXCLUDE REGEX "umq/build/")
 
 file(GLOB HCOM_RDMA_COMMON "${HCOM_SRC_DIR}/src/hcom/transport/rdma/*")
 file(GLOB_RECURSE HCOM_RDMA_SRCS

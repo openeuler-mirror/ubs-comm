@@ -16,7 +16,6 @@
 #include <unistd.h>
 #include <atomic>
 #include <cstdarg>
-#include <cstdint>
 #include <cstdio>
 #include <cstring>
 #include <ctime>
@@ -27,13 +26,14 @@
 
 #include "ubsocket_defines.h"
 
+// #define UBS_LOG_TRACE_ENABLED
+
 namespace ock {
 namespace ubs {
 
 using ExternalLog = void (*)(int level, const char *msg, const char *filename, int line);
 
-enum LogLevel
-{
+enum LogLevel {
     LEVEL_DEBUG = 0,
     LEVEL_INFO,
     LEVEL_NOTICE,
@@ -55,7 +55,13 @@ public:
     Logger() = default;
     ~Logger()
     {
-        mLogFunc = nullptr;
+        /*
+         * 最后兜底地解除宿主日志钩子：第三方库（例如 liburma）可能仍会在自己的终结器中输出日志，
+         * 而该终结器可能在此析构函数之后运行。若将此类日志转发给已经关闭的宿主日志记录器
+         * （例如调用 ShutdownGoogleLogging() 之后的 glog），会导致中止。
+         * mLogFunc 是 std::atomic，保证这次清零不会被编译器当作死存储删除。
+         */
+        mLogFunc.store(nullptr, std::memory_order_release);
     }
 
     void SetLogLevel(int level) noexcept;
@@ -94,7 +100,7 @@ private:
 
 private:
     LogLevel logLevel = LEVEL_INFO;
-    ExternalLog mLogFunc = nullptr;
+    std::atomic<ExternalLog> mLogFunc{nullptr};
 };
 
 #ifndef UBS_LOG_LINE
@@ -124,15 +130,14 @@ ALWAYS_INLINE void Logger::SetLogLevel(int level) noexcept
 
 ALWAYS_INLINE void Logger::SetExternalLogFunction(ExternalLog func)
 {
-    mLogFunc = func;
+    mLogFunc.store(func, std::memory_order_release);
 }
 
 ALWAYS_INLINE void Logger::LogDefault(int level, const std::string &msg, const char *filename, int line) const noexcept
 {
     static const char *levelStr[] = {"D", "I", "N", "W", "E"};
 
-    struct timeval tv {
-    };
+    struct timeval tv{};
     char strTime[24L];
 
     int ret = gettimeofday(&tv, nullptr);
@@ -141,8 +146,7 @@ ALWAYS_INLINE void Logger::LogDefault(int level, const std::string &msg, const c
     }
 
     time_t timeStamp = tv.tv_sec;
-    struct tm localTime {
-    };
+    struct tm localTime{};
     struct tm *resultTime = localtime_r(&timeStamp, &localTime);
     if ((resultTime != nullptr) && (strftime(strTime, sizeof strTime, "%Y%m%d %H:%M:%S.", resultTime) != 0)) {
         std::cout << levelStr[level] << strTime << tv.tv_usec << PID_TID << " " << filename << ":" << line << "] "
@@ -154,8 +158,9 @@ ALWAYS_INLINE void Logger::LogDefault(int level, const std::string &msg, const c
 
 ALWAYS_INLINE void Logger::Log(int level, const std::ostringstream &oss, const char *filename, int line) const noexcept
 {
-    if (mLogFunc != nullptr) {
-        mLogFunc(level, oss.str().c_str(), filename, line);
+    ExternalLog func = mLogFunc.load(std::memory_order_acquire);
+    if (func != nullptr) {
+        func(level, oss.str().c_str(), filename, line);
     } else {
         LogDefault(level, oss.str(), filename, line);
     }
@@ -199,12 +204,6 @@ ALWAYS_INLINE void Logger::Log(int level, const std::ostringstream &oss, const c
         }                                                              \
     } while (0)
 
-#define UBS_VLOG_ERR(__format, ...) UBS_LOG(ock::ubs::LEVEL_ERR, __format, ##__VA_ARGS__)
-#define UBS_VLOG_WARN(__format, ...) UBS_LOG(ock::ubs::LEVEL_WARN, __format, ##__VA_ARGS__)
-#define UBS_VLOG_NOTICE(__format, ...) UBS_LOG(ock::ubs::LEVEL_NOTICE, __format, ##__VA_ARGS__)
-#define UBS_VLOG_INFO(__format, ...) UBS_LOG(ock::ubs::LEVEL_INFO, __format, ##__VA_ARGS__)
-#define UBS_VLOG_DEBUG(__format, ...) UBS_LOG(ock::ubs::LEVEL_DEBUG, __format, ##__VA_ARGS__)
-
 /* 限频日志：每个调用点（源码行）专属的静态原子 gate，interval_ns 内最多打一条，
  * 防止高频触发路径刷屏。利用 __LINE__ 拼接出当前行专属的静态原子变量，互不干扰，
  * 调用方无需自备 gate 变量（隐式限频）；使用处须可见 ubsocket_get_timeNs()
@@ -243,27 +242,24 @@ ALWAYS_INLINE void Logger::Log(int level, const std::ostringstream &oss, const c
 #define UBS_VLOG_INFO_EVERY_SECOND(__format, ...)  UBS_VLOG_INFO_EVERY_NSEC(1000000000ULL, __format, ##__VA_ARGS__)
 #define UBS_VLOG_DEBUG_EVERY_SECOND(__format, ...) UBS_VLOG_DEBUG_EVERY_NSEC(1000000000ULL, __format, ##__VA_ARGS__)
 
+#define UBS_VLOG_ERR(__format, ...) UBS_LOG(ock::ubs::LEVEL_ERR, __format, ##__VA_ARGS__)
+#define UBS_VLOG_WARN(__format, ...) UBS_LOG(ock::ubs::LEVEL_WARN, __format, ##__VA_ARGS__)
+#define UBS_VLOG_NOTICE(__format, ...) UBS_LOG(ock::ubs::LEVEL_NOTICE, __format, ##__VA_ARGS__)
+#define UBS_VLOG_INFO(__format, ...) UBS_LOG(ock::ubs::LEVEL_INFO, __format, ##__VA_ARGS__)
+#define UBS_VLOG_DEBUG(__format, ...) UBS_LOG(ock::ubs::LEVEL_DEBUG, __format, ##__VA_ARGS__)
+
 #define UBS_SLOG_ERR(ARGS) UBS_LOG_STREAM(ock::ubs::LEVEL_ERR, ARGS)
 #define UBS_SLOG_WARN(ARGS) UBS_LOG_STREAM(ock::ubs::LEVEL_WARN, ARGS)
 #define UBS_SLOG_NOTICE(ARGS) UBS_LOG_STREAM(ock::ubs::LEVEL_NOTICE, ARGS)
 #define UBS_SLOG_INFO(ARGS) UBS_LOG_STREAM(ock::ubs::LEVEL_INFO, ARGS)
 #define UBS_SLOG_DEBUG(ARGS) UBS_LOG_STREAM(ock::ubs::LEVEL_DEBUG, ARGS)
 
-/*
- * Adaptive I/O data-path routing trace. Compile with -DUBS_DATAPATH_DEBUG=1 to
- * confirm which path (SMALL_DATA SEND vs READ_OFFER/RDMA READ) each segment took
- * on both the send and receive sides. Compiled out (zero cost) by default.
- */
-#ifndef UBS_DATAPATH_DEBUG
-#define UBS_DATAPATH_DEBUG 0
-#endif
-
-#if UBS_DATAPATH_DEBUG
-#define UBS_DATAPATH_LOG(__format, ...) UBS_VLOG_NOTICE(__format, ##__VA_ARGS__)
+#ifdef UBS_LOG_TRACE_ENABLED
+#define UBS_VLOG_TRACE(__format, ...) UBS_LOG(ock::ubs::LEVEL_INFO, "[TRACE] " __format, ##__VA_ARGS__)
+#define UBS_SLOG_TRACE(ARGS) UBS_LOG_STREAM(ock::ubs::LEVEL_INFO, "[TRACE] " << ARGS)
 #else
-#define UBS_DATAPATH_LOG(__format, ...) \
-    do {                                \
-    } while (0)
+#define UBS_VLOG_TRACE(__format, ...)
+#define UBS_SLOG_TRACE(ARGS)
 #endif
 
 #define UBS_ASSERT(CONDITION)                      \
@@ -279,6 +275,14 @@ ALWAYS_INLINE void Logger::Log(int level, const std::ostringstream &oss, const c
             UBS_SLOG_ERR("Assert " << #CONDITION); \
             return RETURN_VALUE;                   \
         }                                          \
+    } while (0)
+
+#define UBS_ASSERT_MSG_RETURN(CONDITION, RETURN_VALUE, MSG) \
+    do {                                                    \
+        if (UNLIKELY(!(CONDITION))) {                       \
+            UBS_SLOG_ERR(MSG);                              \
+            return RETURN_VALUE;                            \
+        }                                                   \
     } while (0)
 
 #endif // UBS_COMM_UBSOCKET_LOGGER_H

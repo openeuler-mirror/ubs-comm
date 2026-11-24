@@ -10,165 +10,73 @@
  */
 
 #include "ubsocket_data_rx.h"
+
 #include "common/ubsocket_common_includes.h"
-#include "profiling/statistics/rx_stat_block.h"
-#include "profiling/ubsocket_prof.h"
 #include "ubsocket_socket.h"
 
 namespace ock {
 namespace ubs {
-DataRx::DataRx(const SocketPtr &sock, DataRxOps *ops) : rx_ops_(ops)
+DataRx::DataRx(const SocketPtr &sock, DataRxOps *ops) : fd_(sock->raw_socket_), event_fd_(sock->event_fd_), rx_ops_(ops)
 {
     /* caller must make sure ops is not null */
-    (void)sock;
 }
 
-ssize_t DataRx::ReadV(const SocketPtr &sock, const struct iovec *iov, int iovcnt)
+DataRx::~DataRx()
 {
-    PROF_START(CORE_READ);
-    PROF_START(CORE_READ_EAGAIN);
-    if (sock->State() == SOCK_STAT_RAW_ESTABLISHED) {
-        ssize_t size = LibcApi::readv(sock->raw_socket_, iov, iovcnt);
-        PROF_END(CORE_READ, size >= 0);
-        return size;
+    delete rx_ops_;
+    rx_ops_ = nullptr;
+}
+
+DataRx::DataRx(DataRx &&other) noexcept : fd_(other.fd_), event_fd_(other.event_fd_), rx_ops_(other.rx_ops_)
+{
+    other.rx_ops_ = nullptr;
+}
+
+DataRx &DataRx::operator=(DataRx &&other) noexcept
+{
+    if (this != &other) {
+        delete rx_ops_;
+        fd_ = other.fd_;
+        event_fd_ = other.event_fd_;
+        rx_ops_ = other.rx_ops_;
+        other.rx_ops_ = nullptr;
+    }
+    return *this;
+}
+
+ssize_t DataRx::ReadV(const SocketPtr &sock, const struct iovec *iov, int iovcnt, uint32_t flags)
+{
+    if (UNLIKELY(iov == nullptr || iovcnt == 0)) {
+        errno = EINVAL;
+        UBS_VLOG_WARN("ReadV invalid argument, fd: %d, ret: %d, errno: %d, errmsg: %s\n", fd_, -1, errno,
+                      Func::Error2Str(errno));
+        return -1;
     }
 
-    /* 可读通知去重：开始读数据之前，先把该连接的"在途通知"标志清回 false。
-     * 先清后读才能不漏唤醒：
-     *   - 清标志之前到达的数据，由本次读循环取走（生产端都是先 AddQbuf 再发通知）；
-     *   - 清标志之后到达的数据，生产端会看到 false 而重新产生一张通知。
-     * 若反过来先读后清，读的过程中新到的数据就可能既没被本次读走、又因标志仍为
-     * true 而被跳过入环，形成"数据在队列里但没人被叫醒"。
-     * sock 在本调用链上恒为 SocketBase（入口 UB_API_WRAP(readv) 已做 RefConvert 判空），
-     * 故 static_cast 安全，与 share-JFR runner 的 (SocketBase*)socket_obj 写法一致。 */
-    static_cast<SocketBase *>(sock.Get())->ClearReadableNotifyPending();
+    UBS_VLOG_TRACE("enter DataRx::ReadV fd=%d, iovcnt=%d, iov[0].buf=%p", sock->Fd(), iovcnt, iov[0].iov_base);
 
-    if (iov == nullptr || iovcnt == 0) {
-        errno = EINVAL;
-        UBS_VLOG_WARN("ReadV invalid argument, fd: %d, ret: %d, errno: %d, errmsg: %s\n", sock->raw_socket_, -1, errno,
-                      Func::Error2Str(errno));
-        PROF_END(CORE_READ, false);
-        return UBS_ERROR;
+    if (sock->State() == SOCK_STAT_BROKEN) {
+        errno = EPIPE;
+        UBS_VLOG_TRACE("socket(%d) is broken for physical link error.", sock->Fd());
+        return -1;
     }
 
     for (int i = 0; i < iovcnt; i++) {
-        if (iov[i].iov_base == nullptr) {
+        if (UNLIKELY(iov[i].iov_base == nullptr)) {
             errno = EINVAL;
-            UBS_VLOG_WARN("ReadV invalid argument, fd: %d, ret: %d, errno: %d, errmsg: %s\n", sock->raw_socket_, -1, errno,
+            UBS_VLOG_WARN("ReadV invalid argument, fd: %d, ret: %d, errno: %d, errmsg: %s\n", fd_, -1, errno,
                           Func::Error2Str(errno));
-            PROF_END(CORE_READ, false);
-            return UBS_ERROR;
+            return -1;
         }
     }
 
-    /* 原 OutputErrorMagicNumber（协议嗅探字节回放）已删除：其状态从无写点
-     * （recv_size 恒 0，函数恒返 0），协议失配路径直接 close fd，降级链路在
-     * 上方 RAW_ESTABLISHED 分支短路——三个字段与函数均为死代码。 */
-    ssize_t rx_total_len = 0;
-
-    PROF_START(CORE_READ_POLL_RX);
-    int ret = rx_ops_->PollRx(sock);
-    PROF_END(CORE_READ_POLL_RX, ret >= 0);
-
-    if (ret < 0) {
-        PROF_END(CORE_READ, false);
-        return ret;
+    if (UNLIKELY(rx_ops_ == nullptr)) {
+        errno = ENOTCONN;
+        UBS_VLOG_ERR("socket(%d) rx ops null", sock->Fd());
+        return -1;
     }
 
-    uint32_t max_buf_size;
-    if (GlobalSetting::UBS_READV_UNLIMITED) {
-        max_buf_size = UINT32_MAX;
-    } else {
-        max_buf_size = 0;
-        for (int i = 0; i < iovcnt; i++) {
-            max_buf_size += iov[i].iov_len;
-        }
-    }
-
-    ret = rx_ops_->RxDataSet(iov[0].iov_base, max_buf_size);
-    if (ret < 0) {
-        if (!((errno == EINTR) || (errno == EAGAIN))) {
-            PROF_END(CORE_READ, false);
-        } else {
-            PROF_END(CORE_READ_EAGAIN, true);
-        }
-        return ret;
-    }
-    rx_total_len = ret;
-    if (GlobalSetting::UBS_MONITOR_ENABLE) {
-        SocketBasePtr sockptr = RefConvert<Socket, SocketBase>(sock);
-        /* mgr 为惰性指针（trace 开而 mgr 缺失 = 分配失败或非工厂构造的测试 socket） */
-        if (auto *mgr = sockptr->GetStatsMgr()) {
-            mgr->UpdateTraceStats(Statistics::StatsMgr::RX_BYTE_COUNT, rx_total_len);
-        }
-    }
-    PROF_END(CORE_READ, rx_total_len != 0);
-
-    return rx_total_len;
-}
-
-ssize_t DataRxOps::RxDataSet(void *buf, uint32_t size)
-{
-    Block *out_first_block = DataToBlock(buf);
-    if (out_first_block == nullptr) {
-        RX_DATASET_ERR_ADD(this, rxstat::RX_DATASET_NO_BLOCK);
-        errno = EINVAL;
-        UBS_VLOG_ERR("ReadV failed to locate brpc block for data %p, fd: %d\n", buf, OwnerFd());
-        return UBS_ERROR;
-    }
-    ssize_t rx_total_len = block_cache_.CutAndInsertAfter(size, out_first_block);
-    if (rx_total_len == 0) {
-        /*
-         * m_rx.epoll_event_num_ not equals to m_rx.m_expect_epoll_event_num means another epoll event is reported
-         * during readv processing procedure, set m_rx.m_poll to enable poll RX operation and set errno to EINTR
-         * to let brpc retry and call readv()
-         */
-        if (!epoll_event_num_.compare_exchange_strong(expect_epoll_event_num_, 0, std::memory_order_release,
-                                                      std::memory_order_acquire)) {
-            poll_ = true;
-            errno = EINTR;
-            return UBS_ERROR;
-        }
-        auto trace_sock = ArraySet<Socket>::GetInstance().GetItem(OwnerFd());
-        if (trace_sock != nullptr && trace_sock->State() == SOCK_STAT_CLOSE) {
-            return 0;
-        }
-
-        if (flow_control_failed_) {
-            RX_DATASET_ERR_ADD(this, rxstat::RX_FLOW_CTRL_FAILED);
-            errno = EIO;
-            UBS_VLOG_ERR("ReadV flow control failed, fd: %d, ret: %d, errno: %d, errmsg: %s\n", OwnerFd(), -1, errno,
-                         Func::Error2Str(errno));
-            return UBS_ERROR;
-        }
-
-        if (RearmRxInterrupt() < 0) {
-            RX_DATASET_ERR_ADD(this, rxstat::RX_REARM_FAIL);
-            errno = EIO;
-            UBS_VLOG_ERR("ReadV RearmRxInterrupt() failed, fd: %d, ret: %d, errno: %d, errmsg: %s\n", OwnerFd(), -1, errno,
-                         Func::Error2Str(errno));
-            return UBS_ERROR;
-        }
-
-        // UB 链路上无数据，但还是触发了 EPOLLIN 事件，可能是对端 TCP 连接关闭了，此种场景下向 brpc
-        // 返回 0 暗示读到 EOF, brpc 随后会主动关闭连接.
-        char b[1];
-        int n = LibcApi::recv(OwnerFd(), b, sizeof(b), MSG_PEEK | MSG_DONTWAIT);
-        if (n == 0) {
-            RX_DATASET_ERR_ADD(this, rxstat::RX_PEER_CLOSED);
-            UBS_VLOG_DEBUG("The TCP connection has been closed by peer.\n");
-            return 0;
-        }
-
-        /* return UBS_ERROR and set errno to EAGAIN to notice user no more data to read */
-        errno = EAGAIN;
-        return UBS_ERROR;
-    }
-
-    /* Set the first block as used to prevent brpc from utilizing this block,
-     * and only use it as the head of the block linked list. */
-    out_first_block->size = out_first_block->cap;
-    return rx_total_len;
+    return rx_ops_->ReadV(sock, iov, iovcnt, flags);
 }
 } // namespace ubs
 } // namespace ock

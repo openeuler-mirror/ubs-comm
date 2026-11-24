@@ -24,6 +24,8 @@ public:
 protected:
     void SetRules() noexcept override;
 
+    int DoParamByRule() noexcept override;
+
     int DoInitialize() noexcept override;
 
     int DoExecute() noexcept override;
@@ -56,6 +58,7 @@ public:
 private:
     const SubCommandPingpong &cmd_;
     int fd_ = -1;
+    int epoll_fd_ = -1;
 };
 
 class PPServer {
@@ -69,12 +72,8 @@ private:
     const SubCommandPingpong &cmd_;
     int fd_ = -1;
     int client_fd_ = -1;
+    int epoll_fd_ = -1;
 };
-
-static SubCommand *CreatePingpong(const ParamMap &params)
-{
-    return new (std::nothrow) SubCommandPingpong(SUB_CMD_PINGPONG, params);
-}
 } // namespace golden
 
 #endif // UBS_COMM_GOLDEN_PING_H

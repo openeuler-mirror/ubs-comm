@@ -13,7 +13,6 @@
 
 namespace ock {
 namespace hcom {
-
 PublisherServiceImp::~PublisherServiceImp()
 {
     Stop();
@@ -91,23 +90,45 @@ void PublisherServiceImp::DestroyMemoryRegion(UBSHcomNetMemoryRegionPtr &mr)
 SerResult PublisherServiceImp::ServiceRequestReceived(const UBSHcomNetRequestContext &ctx)
 {
     HcomSeqNo netSeqNo(ctx.Header().seqNo);
-    MultiCastIoContext *ioContext = mPeriodicMgr->GetIoContext(netSeqNo.wholeSeq);
-    if (NN_UNLIKELY(ioContext == nullptr)) {
-        NN_LOG_WARN("Multicast IO context is unavailable, seq no " << netSeqNo.wholeSeq << ".");
+
+    PublisherContext *pubCtx = nullptr;
+    mPublisher->mPubCtxStore->GetBySeqNo(netSeqNo.wholeSeq, pubCtx);
+    if (NN_UNLIKELY(pubCtx == nullptr)) {
+        NN_LOG_ERROR("Publisher context is nullptr, maybe timeout or broken before handle, ep Id "
+                     << ctx.EndPoint()->Id() << " seqNo " << netSeqNo.wholeSeq);
         return SER_ERROR;
     }
 
     SubscriptionInfoPtr subscriberInfo = reinterpret_cast<SubscriptionInfo *>(ctx.EndPoint()->UpCtx());
     if (NN_UNLIKELY(subscriberInfo == nullptr)) {
         NN_LOG_ERROR("Get subscribe info failed, maybe broken then handle, ep Id " << ctx.EndPoint()->Id());
-        ioContext->ReleaseAccess();
         return SER_ERROR;
     }
 
     // ctx和msg都是thread local的变量，在线程销毁（即接收worker线程）的时候会被销毁
-    ioContext->mPublisherCtx.MarkReplied(subscriberInfo, ctx.Message());
-    ioContext->mPublisher->TryCompleteIoContext(ioContext);
-    ioContext->ReleaseAccess();
+    pubCtx->MarkReplied(subscriberInfo, ctx.Message());
+    if (pubCtx->GetReplyCount() < pubCtx->GetSendCount()) {
+        return SER_OK;
+    }
+
+    MultiCastServiceTimer *timer = nullptr;
+    if (NN_UNLIKELY(mPublisher->mCtxStore->GetSeqNoAndRemove(netSeqNo.wholeSeq, timer) != SER_OK)) {
+        HcomSeqNo dumpSeq(netSeqNo.wholeSeq);
+        NN_LOG_WARN("publisher fetch " << dumpSeq.ToString() << " context failed");
+        return SER_ERROR;
+    }
+    timer->RunCallBack(*pubCtx);
+    timer->MarkFinished();
+    timer->DecreaseRef();
+
+    // 仅在所有请求都到了之后才销毁
+    PublisherContext *context = nullptr;
+    if (NN_UNLIKELY(mPublisher->mPubCtxStore->GetSeqNoAndRemove(netSeqNo.wholeSeq, context) != SER_OK)) {
+        HcomSeqNo dumpSeq(netSeqNo.wholeSeq);
+        NN_LOG_ERROR("publisher fetch " << dumpSeq.ToString() << " context failed");
+        return SER_ERROR;
+    }
+    mPublisher->mPubCtxStore->Return(context);
     return SER_OK;
 }
 
@@ -121,21 +142,19 @@ void PublisherServiceImp::RegisterSubscriptionExceptionHandler(const Subscriptio
     mSubscriptionExceptionHandler = handler;
 }
 
-void PublisherServiceImp::DirectEraseEp(const UBSHcomNetEndpointPtr &ep)
+void PublisherServiceImp::DirectEraseEp(UBSHcomNetEndpointPtr ep)
 {
     NN_LOG_INFO("erase ep from map " << ep->Id());
-    auto info = mPublisher->GetSubscribeByEpId(ep->Id());
-    if (info.Get() == nullptr) {
-        NN_LOG_WARN("Subscription of ep " << ep->Id() << " is nullptr when erase ep");
-        return;
-    }
-    mPublisher->DelSubscription(info);
+    RWLockGuard(mPublisher->mRwLock).LockWrite();
+    mPublisher->mEpMap.erase(ep->Id());
+    mPublisher->mSubCount--;
 }
 
-void PublisherServiceImp::EraseEpCb(PublisherContext &, const UBSHcomNetEndpointPtr &ep)
+void PublisherServiceImp::EraseEpCb(PublisherContext &ctx, uintptr_t epPtr)
 {
+    auto ep = reinterpret_cast<UBSHcomNetEndpoint *>(epPtr);
     if (ep == nullptr) {
-        NN_LOG_WARN("Erase endpoint is null.");
+        NN_LOG_WARN("Erase ep is null");
         return;
     }
 
@@ -145,8 +164,9 @@ void PublisherServiceImp::EraseEpCb(PublisherContext &, const UBSHcomNetEndpoint
 SerResult PublisherServiceImp::DelayEraseEp(const UBSHcomNetEndpointPtr &ep, uint16_t delayTime)
 {
     NN_LOG_INFO("delay erase ep " << ep->Id());
+    auto epPtr = reinterpret_cast<uintptr_t>(ep.Get());
     MultiCastCallback *newCallback =
-        NewMultiCastCallback(&PublisherServiceImp::EraseEpCb, this, std::placeholders::_1, ep);
+        NewMultiCastCallback(&PublisherServiceImp::EraseEpCb, this, std::placeholders::_1, epPtr);
     if (newCallback == nullptr) {
         NN_LOG_ERROR("Failed to new callback obj.");
         return SER_NEW_OBJECT_FAILED;
@@ -155,40 +175,41 @@ SerResult PublisherServiceImp::DelayEraseEp(const UBSHcomNetEndpointPtr &ep, uin
     auto ctxStorePtr = mPublisher->mCtxStore;
     if (ctxStorePtr == nullptr) {
         NN_LOG_ERROR("Failed to get channel ctx store.");
-        DestroyCallback(newCallback);
+        delete newCallback;
         return SER_ERROR;
     }
     auto timerPtr = ctxStorePtr->GetCtxObj<HcomServiceTimer>();
     if (NN_UNLIKELY(timerPtr == nullptr)) {
         NN_LOG_ERROR("Failed to get context object from memory pool.");
-        DestroyCallback(newCallback);
+        delete newCallback;
         return SER_NEW_OBJECT_FAILED;
     }
 
     auto timer = new (timerPtr)
         MultiCastServiceTimer(mPublisher.Get(), ctxStorePtr, delayTime, reinterpret_cast<uintptr_t>(newCallback),
                               MultiCastSyncCBType::BROKEN);
-    timer->IncreaseRef();
 
     uint32_t seqNo = NN_NO0;
     auto result = ctxStorePtr->PutAndGetSeqNo(timer, seqNo);
     if (NN_UNLIKELY(result != SER_OK)) {
         NN_LOG_ERROR("Failed to generate seqNo by context store pool.");
-        timer->DeleteCallBack();
-        timer->DecreaseRef();
+        ctxStorePtr->Return(timerPtr);
+        delete newCallback;
         return SER_NEW_OBJECT_FAILED;
     }
 
+    timer->IncreaseRef();
     timer->SeqNo(seqNo);
 
     result = mPeriodicMgr->AddTimer(timer);
     if (NN_UNLIKELY(result != SER_OK)) {
         NN_LOG_ERROR("Failed to add timer in for timeout control.");
         timer->EraseSeqNo();
-        timer->DeleteCallBack();
-        timer->DecreaseRef();
+        ctxStorePtr->Return(timerPtr);
+        delete newCallback;
         return result;
     }
+    timer->IncreaseRef();
     return SER_OK;
 }
 
@@ -213,7 +234,7 @@ SerResult PublisherServiceImp::NewSubscriptionCallback(const std::string &ipPort
         return SER_ERROR;
     }
 
-    if (mPublisher->mSubCount.load(std::memory_order_acquire) == mCfg.GetMaxSubscriberNum()) {
+    if (mPublisher->mSubCount == mCfg.GetMaxSubscriberNum()) {
         NN_LOG_ERROR("subscriber num is over limit " << mCfg.GetMaxSubscriberNum());
         return SER_ERROR;
     }
@@ -291,9 +312,6 @@ SerResult PublisherServiceImp::CreateResource(uint32_t threadNum)
         NN_LOG_ERROR("Invalid periodicThreadNum " << threadNum << ", must range in [1, 4]");
         return SER_INVALID_PARAM;
     }
-    if (NN_UNLIKELY(!MultiCastCallbackPool::Instance().Initialize())) {
-        NN_LOG_WARN("Initialize multicast callback pool failed, fallback to heap allocation.");
-    }
 
     int cpuId = -1;
     if (GetConfig().GetPeriodicCpuId() > 0) {
@@ -301,8 +319,7 @@ SerResult PublisherServiceImp::CreateResource(uint32_t threadNum)
     }
 
     MultiCastPeriodicManagerPtr periodicMgr = new (std::nothrow)
-        MultiCastPeriodicManager(static_cast<uint16_t>(threadNum), GetConfig().GetName(), cpuId,
-                                 mCfg.GetMulticastIoContextCount(), GetConfig().GetMaxSubscriberNum());
+        MultiCastPeriodicManager(NN_NO1, GetConfig().GetName(), cpuId);
     if (NN_UNLIKELY(periodicMgr.Get() == nullptr)) {
         NN_LOG_ERROR("Create periodic manager failed");
         return SER_NEW_OBJECT_FAILED;
@@ -313,10 +330,9 @@ SerResult PublisherServiceImp::CreateResource(uint32_t threadNum)
         return SER_TIMER_NOT_WORK;
     }
 
-    static_assert(sizeof(MultiCastServiceTimer) <= NN_NO128, "Multicast timer exceeds memory pool block size");
     NetMemPoolFixedOptions options = {};
     options.superBlkSizeMB = NN_NO1;
-    options.minBlkSize = NN_NO128;
+    options.minBlkSize = NN_NO64;
     options.tcExpandBlkCnt = NN_NO256;
     NetMemPoolFixedPtr ctxMemPool = new (std::nothrow) NetMemPoolFixed("PublisherServiceCtxTimer", options);
     if (NN_UNLIKELY(ctxMemPool.Get() == nullptr)) {
@@ -330,8 +346,25 @@ SerResult PublisherServiceImp::CreateResource(uint32_t threadNum)
         return SER_NEW_OBJECT_FAILED;
     }
 
+    NetMemPoolFixedOptions pubOptions = {};
+    pubOptions.superBlkSizeMB = NN_NO1;
+    pubOptions.minBlkSize = NN_NO32;
+    pubOptions.tcExpandBlkCnt = NN_NO256;
+    NetMemPoolFixedPtr pubCtxMemPool = new (std::nothrow) NetMemPoolFixed("PublisherServiceCtxSubInfo", options);
+    if (NN_UNLIKELY(pubCtxMemPool.Get() == nullptr)) {
+        NN_LOG_ERROR("Create mem pool failed");
+        return SER_NEW_OBJECT_FAILED;
+    }
+
+    auto result = pubCtxMemPool->Initialize();
+    if (NN_UNLIKELY(result != SER_OK)) {
+        NN_LOG_ERROR("Init mem pool failed");
+        return SER_NEW_OBJECT_FAILED;
+    }
+
     mPeriodicMgr = periodicMgr;
     mCtxMemPool = ctxMemPool;
+    mPubCtxMemPool = pubCtxMemPool;
     return SER_OK;
 }
 
@@ -432,6 +465,10 @@ void PublisherServiceImp::Stop()
         mCtxMemPool.Set(nullptr);
     }
 
+    if (mPubCtxMemPool.Get() != nullptr) {
+        mPubCtxMemPool.Set(nullptr);
+    }
+
     UBSHcomNetDriver::DestroyInstance(mDriverPtr->Name());
 
     mStarted = false;
@@ -504,9 +541,9 @@ SerResult PublisherServiceImp::CreatePublisher(NetRef<Publisher> &publisher)
         return SER_NEW_OBJECT_FAILED;
     }
 
-    if (NN_UNLIKELY(tmpPub->Initialize(reinterpret_cast<uintptr_t>(mCtxMemPool.Get()),
-                                       reinterpret_cast<uintptr_t>(mPeriodicMgr.Get()), mCtxStoreCapacity,
-                                       mCfg.GetProtocol()))) {
+    if (NN_UNLIKELY(tmpPub->Initialize(
+            reinterpret_cast<uintptr_t>(mCtxMemPool.Get()), reinterpret_cast<uintptr_t>(mPubCtxMemPool.Get()),
+            reinterpret_cast<uintptr_t>(mPeriodicMgr.Get()), mCtxStoreCapacity, mCfg.GetProtocol()))) {
         NN_LOG_ERROR("Failed to initialize publisher");
         delete tmpPub;
         return SER_NEW_OBJECT_FAILED;

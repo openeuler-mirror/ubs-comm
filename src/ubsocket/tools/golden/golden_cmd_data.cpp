@@ -14,7 +14,6 @@
 
 #include <fcntl.h>
 #include <sys/epoll.h>
-#include <sys/uio.h>
 #include <unistd.h>
 #include <csignal>
 #include <cstring>
@@ -23,104 +22,19 @@
 #include <string>
 #include <unordered_map>
 
-#include "iobuf/ubsocket_iobuf.h"
-#include <core/umq/umq_setting.h>
-
 namespace golden {
-
-using namespace ock::ubs;
-
-static void *PtrFloorToBoundary(void *ptr)
-{
-    return (void *)((uint64_t)ptr & ~umq::UmqSetting::FloorMask());
-}
-
-// Allocate a single UB page (8K). The returned pointer is the Block data area, suitable for
-// use as the head of a zero-copy Block chain during UB receive, or as a staging buffer for send.
-// For send buffers that must hold more than one page of data, use malloc() instead and call
-// SendDataUb() which handles the UB zero-copy requirement by staging through UB pages.
-static void *AllocUbBuf(size_t dataSize)
-{
-    // UMQ buffer allocation must use the full page size so that
-    // PtrFloorToBoundary() can correctly locate the Block header.
-    // The page size = UmqSetting::GetIOBufSize() + IOBUF_DIFF (typically 8K).
-    // The caller's dataSize must be <= UmqSetting::GetIOBufSize().
-    size_t pageSize = umq::UmqSetting::GetIOBufSize() + IOBUF_DIFF;
-    (void)dataSize;  // dataSize is validated by caller; we always allocate a full page
-    ubs_iobuf_alloc_option_t option = {};
-    option.flag = UBS_IOBUF_ALLOC_FLAG_POOL_TYPE;
-    option.pool_type = UBS_IOBUF_POOL_NORMAL;
-    void *raw = ubsocket_iobuf_allocate(pageSize, &option);
-    if (raw == nullptr) {
-        return nullptr;
-    }
-    Block *block = new (raw) Block(reinterpret_cast<char *>(raw) + sizeof(Block),
-                                   static_cast<uint32_t>(pageSize - sizeof(Block)), IOBUF_BLOCK_FLAGS_UB);
-    return block->data;
-}
-
-static void FreeUbBuf(void *data)
-{
-    if (data == nullptr) {
-        return;
-    }
-    Block *block = reinterpret_cast<Block *>(PtrFloorToBoundary(data));
-    block->DecRef();
-}
-
-// Send data over a UB socket in page-sized chunks.
-// UB writev uses zero-copy (UmqIovConverter), which requires each chunk of data to reside
-// within a UB-allocated page so that DataToBlock() can locate the Block header.  This helper
-// allocates a UB staging page for each chunk, copies the data in, posts it via ubsocket_writev,
-// and then releases the staging page (safe because PostSend calls IncRef on the Block).
-// The caller's data buffer can be any readable memory (e.g. malloc).
-//
-// Returns the total number of bytes sent on success, or -1 on fatal error.
-static ssize_t SendDataUb(int fd, const uint8_t *data, size_t len)
-{
-    size_t chunkSize = umq::UmqSetting::GetIOBufSize();
-    size_t totalSent = 0;
-
-    while (totalSent < len) {
-        size_t thisChunk = std::min(chunkSize, len - totalSent);
-
-        void *ubPage = AllocUbBuf(thisChunk);
-        if (ubPage == nullptr) {
-            errno = ENOMEM;
-            return -1;
-        }
-        memcpy(ubPage, data + totalSent, thisChunk);
-
-        struct iovec iov[1];
-        iov[0].iov_base = ubPage;
-        iov[0].iov_len = thisChunk;
-
-        ssize_t sent = ubsocket_writev(fd, iov, 1);
-
-        // Free the staging page now — PostSend already called IncRef on the Block, so the
-        // page stays alive until the TX completion does the matching DecRef.
-        FreeUbBuf(ubPage);
-
-        if (sent < 0) {
-            if (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR) {
-                usleep(100);  // brief back-off to avoid spinning on a full TX queue
-                continue;
-            }
-            std::cout << "Error: writev failed, errno: " << errno << std::endl;
-            return -1;
-        }
-        totalSent += static_cast<size_t>(sent);
-    }
-    return static_cast<ssize_t>(totalSent);
-}
 
 constexpr int MAX_EVENTS = 16;
 constexpr size_t HEADER_SIZE = sizeof(uint32_t) * 3;
+/* header is split into 3 iov segments: seq + crc + msgSize, one uint32_t each (matching the HEADER_SIZE layout) */
+constexpr int HEADER_IOVEC_COUNT = 3;
+/* Upper bound of payload-block iovs: a 1MB payload split by <=64KB blocks = ceil(1MB/64KB) = 17 blocks; use 32 for headroom */
+constexpr int MAX_PAYLOAD_IOV_COUNT = 32;
+constexpr int MAX_MSG_IOVEC_COUNT = HEADER_IOVEC_COUNT + MAX_PAYLOAD_IOV_COUNT;
 constexpr int64_t DEFAULT_MSG_COUNT = 100;
 constexpr int64_t DEFAULT_MSG_SIZE = 1024;
 constexpr size_t MAX_MSG_SIZE = 1 * 1024 * 1024;
 constexpr int64_t MICROSECONDS_PER_SECOND = 1000000LL;
-constexpr int MSG_IOVEC_COUNT = 4;
 constexpr int MIN_PORT = 10000;
 constexpr int MAX_PORT = 65535;
 constexpr int64_t MAX_MSG_COUNT = 100000;
@@ -133,18 +47,6 @@ static void HandleSignal(int sig)
     if (sig == SIGINT || sig == SIGTERM) {
         g_quitFlag = 1;
     }
-}
-
-static int SetNonBlocking(int fd)
-{
-    int flags = fcntl(fd, F_GETFL, 0);
-    if (flags < 0) {
-        return -errno;
-    }
-    if (flags & O_NONBLOCK) {
-        return 0;
-    }
-    return fcntl(fd, F_SETFL, flags | O_NONBLOCK);
 }
 
 static uint32_t CalculateCRC32(const uint8_t *data, size_t len)
@@ -164,12 +66,6 @@ static uint32_t ReadUint32Le(const uint8_t *buf)
     return val;
 }
 
-static bool IsValidIPv4(const std::string &ip)
-{
-    struct sockaddr_in addr;
-    return inet_pton(AF_INET, ip.c_str(), &addr.sin_addr) == 1;
-}
-
 static bool ValidateParamNotEmpty(const std::string &name, const std::string &value)
 {
     if (value.empty()) {
@@ -182,7 +78,7 @@ static bool ValidateParamNotEmpty(const std::string &name, const std::string &va
 void SubCommandData::SetRules() noexcept
 {
     param_rules_[PARAM_ROLE] = {PARAM_ROLE, PDT_STR_ENUM, true, "", "client|server", ""};
-    param_rules_[PARAM_PROTOCOL] = {PARAM_PROTOCOL, PDT_STR_ENUM, true, "tcp", "tcp|ub_rm_rtp|ub_rc_rtp|ub_rm_ctp", ""};
+    param_rules_[PARAM_PROTOCOL] = {PARAM_PROTOCOL, PDT_STR_ENUM, true, "tcp", "tcp|ub", ""};
     param_rules_[PARAM_IP] = {PARAM_IP, PDT_STR, false, "", "", "Server IP address (client only)"};
     param_rules_[PARAM_PORT] = {PARAM_PORT, PDT_INT64, true, 10001L, 10000, 65535, ""};
 
@@ -200,6 +96,24 @@ void SubCommandData::SetRules() noexcept
                        " --msg-count=100 --msg-size=1024 --qps=1000");
 }
 
+int SubCommandData::DoParamByRule() noexcept
+{
+    auto verified = SubCommand::DoParamByRule();
+    if (verified != 0) {
+        return verified;
+    }
+
+    if (int ret = ValidateCommonParams(); ret != 0) {
+        return ret;
+    }
+
+    if (int ret = ValidateClientParams(); ret != 0) {
+        return ret;
+    }
+
+    return ValidateServerParams();
+}
+
 int SubCommandData::DoInitialize() noexcept
 {
     role_ = param_rules_[PARAM_ROLE].strRule.value;
@@ -210,32 +124,27 @@ int SubCommandData::DoInitialize() noexcept
     msgSize_ = param_rules_["msg-size"].int64Rule.value;
     qps_ = param_rules_["qps"].int64Rule.value;
 
-    if (int ret = ValidateCommonParams(); ret != 0) {
-        return ret;
-    }
-
-    if (role_ == "client") {
-        return ValidateClientParams();
-    } else {
-        return ValidateServerParams();
-    }
+    return InitUbsocket(protocol_);
 }
 
 int SubCommandData::ValidateCommonParams() noexcept
 {
-    if (role_ != "client" && role_ != "server") {
-        std::cout << "Error: Invalid role '" << role_ << "', must be 'client' or 'server'" << std::endl;
+    const std::string &role = param_rules_[PARAM_ROLE].strRule.value;
+    const std::string &protocol = param_rules_[PARAM_PROTOCOL].strRule.value;
+    const int64_t port = param_rules_[PARAM_PORT].int64Rule.value;
+
+    if (role != "client" && role != "server") {
+        std::cout << "Error: Invalid role '" << role << "', must be 'client' or 'server'" << std::endl;
         return -1;
     }
 
-    if (protocol_ != "tcp" && protocol_ != "ub_rm_rtp" && protocol_ != "ub_rc_rtp" && protocol_ != "ub_rm_ctp") {
-        std::cout << "Error: Invalid protocol '" << protocol_ << "', must be 'tcp', 'ub_rm_rtp', 'ub_rc_rtp' or 'ub_rm_ctp'"
-                  << std::endl;
+    if (protocol != "tcp" && protocol != "ub") {
+        std::cout << "Error: Invalid protocol '" << protocol << "', must be 'tcp' or 'ub'" << std::endl;
         return -1;
     }
 
-    if (port_ < MIN_PORT || port_ > MAX_PORT) {
-        std::cout << "Error: Invalid port " << port_ << ", must be between " << MIN_PORT << " and " << MAX_PORT
+    if (port < MIN_PORT || port > MAX_PORT) {
+        std::cout << "Error: Invalid port " << port << ", must be between " << MIN_PORT << " and " << MAX_PORT
                   << std::endl;
         return -1;
     }
@@ -245,24 +154,34 @@ int SubCommandData::ValidateCommonParams() noexcept
 
 int SubCommandData::ValidateClientParams() noexcept
 {
-    if (!ValidateParamNotEmpty("ip", ip_)) {
+    /* client only params, nothing to check for server role */
+    if (param_rules_[PARAM_ROLE].strRule.value == "server") {
+        return 0;
+    }
+
+    const std::string &ip = param_rules_[PARAM_IP].strRule.value;
+    const int64_t msgCount = param_rules_["msg-count"].int64Rule.value;
+    const int64_t msgSize = param_rules_["msg-size"].int64Rule.value;
+    const int64_t qps = param_rules_["qps"].int64Rule.value;
+
+    if (!ValidateParamNotEmpty("ip", ip)) {
         return -1;
     }
-    if (!IsValidIPv4(ip_)) {
-        std::cout << "Error: Invalid IPv4 address '" << ip_ << "'" << std::endl;
+    if (!Func::IsValidIpv4(ip)) {
+        std::cout << "Error: Invalid IPv4 address '" << ip << "'" << std::endl;
         return -1;
     }
 
-    if (msgCount_ < 1 || msgCount_ > MAX_MSG_COUNT) {
-        std::cout << "Error: msg-count must be between 1 and " << MAX_MSG_COUNT << ", got " << msgCount_ << std::endl;
+    if (msgCount < 1 || msgCount > MAX_MSG_COUNT) {
+        std::cout << "Error: msg-count must be between 1 and " << MAX_MSG_COUNT << ", got " << msgCount << std::endl;
         return -1;
     }
-    if (msgSize_ < 1 || msgSize_ > static_cast<int64_t>(MAX_MSG_SIZE)) {
-        std::cout << "Error: msg-size must be between 1 and " << MAX_MSG_SIZE << ", got " << msgSize_ << std::endl;
+    if (msgSize < 1 || msgSize > static_cast<int64_t>(MAX_MSG_SIZE)) {
+        std::cout << "Error: msg-size must be between 1 and " << MAX_MSG_SIZE << ", got " << msgSize << std::endl;
         return -1;
     }
-    if (qps_ < 0 || qps_ > MAX_QPS) {
-        std::cout << "Error: qps must be between 0 and " << MAX_QPS << ", got " << qps_ << std::endl;
+    if (qps < 0 || qps > MAX_QPS) {
+        std::cout << "Error: qps must be between 0 and " << MAX_QPS << ", got " << qps << std::endl;
         return -1;
     }
 
@@ -271,20 +190,14 @@ int SubCommandData::ValidateClientParams() noexcept
 
 int SubCommandData::ValidateServerParams() noexcept
 {
-    if (!ip_.empty()) {
+    /* only server role has this restriction */
+    if (param_rules_[PARAM_ROLE].strRule.value == "client") {
+        return 0;
+    }
+
+    /* msg-count/msg-size/qps keep their default values for server role, which are valid by rule */
+    if (!param_rules_[PARAM_IP].strRule.value.empty()) {
         std::cout << "Error: --ip is not allowed for server role" << std::endl;
-        return -1;
-    }
-    if (params_.find("msg-count") != params_.end()) {
-        std::cout << "Error: --msg-count is not allowed for server role" << std::endl;
-        return -1;
-    }
-    if (params_.find("msg-size") != params_.end()) {
-        std::cout << "Error: --msg-size is not allowed for server role" << std::endl;
-        return -1;
-    }
-    if (params_.find("qps") != params_.end()) {
-        std::cout << "Error: --qps is not allowed for server role" << std::endl;
         return -1;
     }
 
@@ -366,36 +279,34 @@ struct MessageHeader {
     uint32_t msgSize;
 };
 
-static ssize_t SendMessage(int fd, const uint8_t *buf, size_t totalLen, bool isUb)
+/*
+ * Large-payload send: header (3 segments) + payload block chain (N pooled blocks) are writev'd
+ * together. When the payload exceeds the single-block limit, PooledIovChain splits it into
+ * multiple <=64KB pooled blocks, one iov per block -- consistent with brpc multi-BlockRef
+ * packing; the library's WriteZeroCopy takes the block header per iov and sends zero-copy.
+ * For <=64KB the chain is a single block, equivalent to the old behavior.
+ */
+static ssize_t SendMessageChain(int fd, uint32_t seq, uint32_t crc, uint32_t msgSize, PooledIovChain &chain)
 {
-    struct iovec iov[1];
-    iov[0].iov_base = const_cast<uint8_t *>(buf);
-    iov[0].iov_len = totalLen;
+    struct iovec iov[MAX_MSG_IOVEC_COUNT];
+    iov[0].iov_base = &seq;
+    iov[0].iov_len = sizeof(uint32_t);
+    iov[1].iov_base = &crc;
+    iov[1].iov_len = sizeof(uint32_t);
+    iov[2].iov_base = &msgSize;
+    iov[2].iov_len = sizeof(uint32_t);
 
-    return isUb ? ubsocket_writev(fd, iov, 1) : ::writev(fd, iov, 1);
-}
+    int count = chain.IovCount();
+    if (count > MAX_PAYLOAD_IOV_COUNT) {
+        std::cout << "Error: too many payload blocks " << count << std::endl;
+        errno = E2BIG;
+        return -1;
+    }
+    for (int i = 0; i < count; i++) {
+        iov[HEADER_IOVEC_COUNT + i] = chain.Iovs()[i];
+    }
 
-// For UB mode: copy received data from zero-copy Block chain (rooted at ubChunk) into the flat dest buffer.
-// Returns the number of bytes copied (should equal totalRecvd on success).
-static ssize_t CopyRecvFromBlockChain(uint8_t *ubChunk, uint8_t *destBuf, ssize_t destOffset, ssize_t totalRecvd)
-{
-    if (totalRecvd <= 0) {
-        return totalRecvd;
-    }
-    Block *head = reinterpret_cast<Block *>(PtrFloorToBoundary(ubChunk));
-    head->size = 0;
-    Block *rxBlock = head->GetNext();
-    size_t copied = 0;
-    while (rxBlock != nullptr && copied < static_cast<size_t>(totalRecvd)) {
-        uint32_t dataSize = rxBlock->cap;
-        memcpy(destBuf + destOffset + copied, rxBlock->data, dataSize);
-        copied += dataSize;
-        Block *next = rxBlock->GetNext();
-        rxBlock->DecRef();
-        rxBlock = next;
-    }
-    head->SetNext(nullptr);
-    return static_cast<ssize_t>(copied);
+    return ubsocket_writev(fd, iov, HEADER_IOVEC_COUNT + count);
 }
 
 static bool ReadHeader(int fd, uint8_t *buf, ssize_t &offset)
@@ -464,9 +375,8 @@ private:
     int epollFd_ = -1;
     uint8_t *sendBuf_ = nullptr;
     uint8_t *recvBuf_ = nullptr;
-    uint8_t *recvUbChunk_ = nullptr;
     size_t recvBufSize_ = 0;
-    size_t recvUbChunkSize_ = 0;
+    bool recvBufPooled_ = false;
     int64_t msgSent_ = 0;
     int64_t msgRecv_ = 0;
     int64_t outstanding_ = 0;
@@ -497,19 +407,11 @@ SubCommandData::DataClient::~DataClient()
 
 void SubCommandData::DataClient::Cleanup()
 {
-    if (sendBuf_) {
-        // sendBuf_ is always malloc'd (see Run()), regardless of protocol
-        free(sendBuf_);
-        sendBuf_ = nullptr;
-    }
-    if (recvUbChunk_) {
-        FreeUbBuf(recvUbChunk_);
-        recvUbChunk_ = nullptr;
-    }
-    if (recvBuf_) {
-        free(recvBuf_);
-        recvBuf_ = nullptr;
-    }
+    std::free(sendBuf_);
+    sendBuf_ = nullptr;
+    FreeMsgBuf(recvBuf_, recvBufPooled_);
+    recvBuf_ = nullptr;
+    recvBufPooled_ = false;
     if (epollFd_ >= 0) {
         close(epollFd_);
         epollFd_ = -1;
@@ -522,11 +424,7 @@ void SubCommandData::DataClient::Cleanup()
 
 int SubCommandData::DataClient::InitSocket()
 {
-    if (cmd_.IsUbProtocol()) {
-        fd_ = ubsocket_socket(AF_SMC, SOCK_STREAM, 0);
-    } else {
-        fd_ = ::socket(AF_INET, SOCK_STREAM, 0);
-    }
+    fd_ = ubsocket_socket(Func::SocketDomain(cmd_.protocol_), SOCK_STREAM, 0);
     if (fd_ < 0) {
         std::cout << "Error: create socket failed, errno: " << errno << std::endl;
         return -errno;
@@ -543,8 +441,7 @@ int SubCommandData::DataClient::InitSocket()
     addr.sin_port = htons(cmd_.port_);
     inet_pton(AF_INET, cmd_.ip_.c_str(), &addr.sin_addr);
 
-    int ret = cmd_.IsUbProtocol() ? ubsocket_connect(fd_, AsSockaddr(&addr), sizeof(addr))
-                                  : ::connect(fd_, AsSockaddr(&addr), sizeof(addr));
+    int ret = ubsocket_connect(fd_, AsSockaddr(&addr), sizeof(addr));
     if (ret < 0 && errno != EINPROGRESS) {
         std::cout << "Error: connect failed, errno: " << errno << std::endl;
         Cleanup();
@@ -556,11 +453,7 @@ int SubCommandData::DataClient::InitSocket()
 
 int SubCommandData::DataClient::SetupEpoll()
 {
-    if (cmd_.IsUbProtocol()) {
-        epollFd_ = ubsocket_epoll_create1(0);
-    } else {
-        epollFd_ = ::epoll_create1(0);
-    }
+    epollFd_ = ubsocket_epoll_create1(0);
     if (epollFd_ < 0) {
         std::cout << "Error: create epoll failed, errno: " << errno << std::endl;
         Cleanup();
@@ -570,8 +463,7 @@ int SubCommandData::DataClient::SetupEpoll()
     struct epoll_event ev;
     ev.events = EPOLLIN | EPOLLOUT | EPOLLET;
     ev.data.fd = fd_;
-    if (cmd_.IsUbProtocol() ? ubsocket_epoll_ctl(epollFd_, EPOLL_CTL_ADD, fd_, &ev) < 0
-                            : ::epoll_ctl(epollFd_, EPOLL_CTL_ADD, fd_, &ev) < 0) {
+    if (ubsocket_epoll_ctl(epollFd_, EPOLL_CTL_ADD, fd_, &ev) < 0) {
         std::cout << "Error: epoll_ctl add failed, errno: " << errno << std::endl;
         Cleanup();
         return -errno;
@@ -605,17 +497,9 @@ int SubCommandData::DataClient::HandleEpollOut(uint64_t &totalBytesSent, TokenBu
         }
     }
     while (msgSent_ < cmd_.msgCount_ && outstanding_ < kWindowSize) {
-        int64_t before = msgSent_;
-        int ret = SendOneMessage(tokenBucket, totalBytesSent);
-        if (ret < 0) {
+        if (SendOneMessage(tokenBucket, totalBytesSent) < 0) {
             return -1;
         }
-        if (msgSent_ == before) {
-            // No message was sent (EAGAIN or QPS-limited); stop and wait for next event
-            break;
-        }
-
-        usleep(10);
     }
     return 0;
 }
@@ -641,28 +525,45 @@ int SubCommandData::DataClient::SendOneMessage(TokenBucket &tokenBucket, uint64_
         return 0;
     }
 
-    uint32_t crc = CalculateCRC32(sendBuf_ + HEADER_SIZE, static_cast<size_t>(cmd_.msgSize_));
+    /*
+     * UB large messages take the WriteZeroCopy zero-copy path, so the payload must live in pooled
+     * registered memory. The peer acks only after the RDMA READ completes; reusing the same send
+     * block would let later messages in the window overwrite data not yet fetched. Therefore each
+     * message allocates its own pooled block (when the pool is unavailable, SendOneMessage sends
+     * directly from the sendBuf_ template). When the payload exceeds the single-block limit (64KB,
+     * e.g. 128KB), PooledIovChain splits it into multiple pooled blocks and sends them as multiple
+     * iovs, consistent with brpc multi-BlockRef packing. After sending, FreeMsgBuf: the large-message
+     * path already IncRef'd on the library side, so DecRef only drops the local initial reference;
+     * the ack path releases the rest.
+     */
+    PooledIovChain chain;
+    if (!chain.Alloc(sendBuf_, static_cast<size_t>(cmd_.msgSize_), cmd_.protocol_ != "tcp")) {
+        std::cout << "Error: allocate pooled payload buffer failed" << std::endl;
+        return -1;
+    }
+
+    uint32_t crc = CalculateCRC32(sendBuf_, cmd_.msgSize_);
     uint32_t seq = static_cast<uint32_t>(msgSent_);
     uint32_t msgSize = static_cast<uint32_t>(cmd_.msgSize_);
 
-    // Pack header at the beginning of sendBuf_
-    memcpy(sendBuf_, &seq, sizeof(uint32_t));
-    memcpy(sendBuf_ + sizeof(uint32_t), &crc, sizeof(uint32_t));
-    memcpy(sendBuf_ + sizeof(uint32_t) * 2, &msgSize, sizeof(uint32_t));
-
-    size_t totalLen = HEADER_SIZE + static_cast<size_t>(msgSize);
-    ssize_t sent;
-    if (cmd_.IsUbProtocol()) {
-        sent = SendDataUb(fd_, sendBuf_, totalLen);
-    } else {
-        sent = SendMessage(fd_, sendBuf_, totalLen, false);
-    }
+    ssize_t sent = SendMessageChain(fd_, seq, crc, msgSize, chain);
     if (sent < 0) {
-        if (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR) {
+        if (errno == EAGAIN || errno == EWOULDBLOCK) {
             return 0;
         }
         std::cout << "Error: writev failed, errno: " << errno << std::endl;
         return -errno;
+    }
+
+    /* Short-write guard: one message is a 12B header + msgSize payload and must be sent as a
+     * whole. The underlying zcopy may submit only the header and still return a positive value if
+     * the payload stage fails; without this check we would treat half a message as sent and wait
+     * for the echo until timeout. */
+    ssize_t expectLen = static_cast<ssize_t>(HEADER_SIZE) + static_cast<ssize_t>(msgSize);
+    if (sent != expectLen) {
+        std::cout << "Error: writev short write, expect " << expectLen << " bytes but sent " << sent << " bytes"
+                  << std::endl;
+        return -1;
     }
 
     msgSent_++;
@@ -679,21 +580,10 @@ int SubCommandData::DataClient::ReceiveResponses(uint64_t &totalBytesRecv)
             return -1;
         }
 
-        bool isUb = cmd_.IsUbProtocol();
-        struct iovec iov[1];
-        if (isUb) {
-            // Use the small UB chunk as the readv iov target (Block chain head).
-            // Data arrives in the Block chain, not in this buffer.
-            iov[0].iov_base = recvUbChunk_;
-            iov[0].iov_len = recvUbChunkSize_;
-        } else {
-            iov[0].iov_base = recvBuf_ + recvOffset_;
-            iov[0].iov_len = recvBufSize_ - static_cast<size_t>(recvOffset_);
-        }
-
-        ssize_t recvd = isUb ? ubsocket_readv(fd_, iov, 1) : ::readv(fd_, iov, 1);
+        ssize_t recvd = ReadvToContiguous(fd_, recvBuf_ + recvOffset_, recvBufSize_ - static_cast<size_t>(recvOffset_),
+                                          cmd_.protocol_ != "tcp");
         if (recvd < 0) {
-            if (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR) {
+            if (errno == EAGAIN || errno == EWOULDBLOCK) {
                 break;
             }
             std::cout << "Error: readv failed, errno: " << errno << std::endl;
@@ -702,10 +592,6 @@ int SubCommandData::DataClient::ReceiveResponses(uint64_t &totalBytesRecv)
         if (recvd == 0) {
             std::cout << "[CLIENT] Error: connection closed by peer" << std::endl;
             return -1;
-        }
-
-        if (isUb) {
-            recvd = CopyRecvFromBlockChain(recvUbChunk_, recvBuf_, recvOffset_, recvd);
         }
 
         recvOffset_ += recvd;
@@ -795,16 +681,6 @@ int SubCommandData::DataClient::ProcessEvents(epoll_event *events, int nfds, Tok
         if (events[i].events & (EPOLLERR | EPOLLHUP)) {
             return HandleEpollError();
         }
-
-        // Edge-triggered epoll: EPOLLOUT may have been processed above while the window was full.
-        // After EPOLLIN acks freed window slots, we must try sending again — the socket has been
-        // writable all along, so no new EPOLLOUT transition will fire.
-        if (msgSent_ < cmd_.msgCount_ && outstanding_ < kWindowSize) {
-            int ret = HandleEpollOut(totalBytesSent, tokenBucket);
-            if (ret < 0) {
-                return ret;
-            }
-        }
     }
     return 0;
 }
@@ -826,58 +702,39 @@ void SubCommandData::DataClient::PrintReport(uint64_t totalBytesSent, uint64_t t
 
 int SubCommandData::DataClient::Run()
 {
-    // Create socket and connect first — required to initialize UMQ before buffer allocation
+    /* sendBuf_ only serves as the random-data template source: each send copies it into a new
+     * pooled block via PooledIovChain (which can split blocks and supports >64KB payloads), so the
+     * template itself can be heap-allocated and no longer goes through the pool. */
+    sendBuf_ = static_cast<uint8_t *>(std::malloc(static_cast<size_t>(cmd_.msgSize_)));
+    recvBufSize_ = static_cast<size_t>(kWindowSize) * (static_cast<size_t>(cmd_.msgSize_) + HEADER_SIZE);
+    recvBuf_ = static_cast<uint8_t *>(AllocMsgBuf(recvBufSize_, cmd_.protocol_ != "tcp", recvBufPooled_));
+    acked_.resize(cmd_.msgCount_, false);
+    if (!sendBuf_ || !recvBuf_) {
+        std::cout << "Error: allocate message buffer failed" << std::endl;
+        std::free(sendBuf_);
+        sendBuf_ = nullptr;
+        FreeMsgBuf(recvBuf_, recvBufPooled_);
+        recvBuf_ = nullptr;
+        recvBufPooled_ = false;
+        return -1;
+    }
+    /* recvBuf is the window aggregate buffer (kWindowSize x one message); the receive path goes
+     * through the ReadvToContiguous pooled anchor relay, and the parse buffer itself does not
+     * participate in zero-copy decisions, so it stays heap-allocated. */
+
+    std::random_device rd;
+    std::mt19937 gen(rd());
+    std::uniform_int_distribution<uint32_t> dist(0, 0xFFFFFFFF);
+    for (size_t i = 0; i < static_cast<size_t>(cmd_.msgSize_); ++i) {
+        sendBuf_[i] = static_cast<uint8_t>(dist(gen) & 0xFF);
+    }
+
     if (InitSocket() < 0) {
         return -1;
     }
 
     if (SetupEpoll() < 0) {
         return -1;
-    }
-
-    bool isUb = cmd_.IsUbProtocol();
-
-    // recvBuf_ is a malloc'd flat buffer for the sliding window.
-    // Only the send side data lives in it (after being copied from the UB chain).
-    recvBufSize_ = static_cast<size_t>(kWindowSize) * (static_cast<size_t>(cmd_.msgSize_) + HEADER_SIZE);
-    recvBuf_ = reinterpret_cast<uint8_t *>(malloc(recvBufSize_));
-
-    // For UB mode: allocate a small UB chunk as the readv iov target (Block chain head).
-    // The actual received data arrives in the chain, not in this buffer.
-    if (isUb) {
-        recvUbChunkSize_ = umq::UmqSetting::GetIOBufSize();
-        recvUbChunk_ = reinterpret_cast<uint8_t *>(AllocUbBuf(recvUbChunkSize_));
-    }
-
-    size_t sendDataSize = HEADER_SIZE + static_cast<size_t>(cmd_.msgSize_);
-    // sendBuf_ is always malloc'd — SendDataUb() handles the UB zero-copy requirement by
-    // staging through UB pages internally.
-    sendBuf_ = reinterpret_cast<uint8_t *>(malloc(sendDataSize));
-
-    acked_.resize(cmd_.msgCount_, false);
-    if (!sendBuf_ || !recvBuf_ || (isUb && !recvUbChunk_)) {
-        std::cout << "Error: failed to allocate buffer" << std::endl;
-        if (sendBuf_) {
-            free(sendBuf_);
-            sendBuf_ = nullptr;
-        }
-        if (recvUbChunk_) {
-            FreeUbBuf(recvUbChunk_);
-            recvUbChunk_ = nullptr;
-        }
-        if (recvBuf_) {
-            free(recvBuf_);
-            recvBuf_ = nullptr;
-        }
-        Cleanup();
-        return -1;
-    }
-
-    std::random_device rd;
-    std::mt19937 gen(rd());
-    std::uniform_int_distribution<uint32_t> dist(0, 0xFFFFFFFF);
-    for (size_t i = 0; i < static_cast<size_t>(cmd_.msgSize_); ++i) {
-        sendBuf_[HEADER_SIZE + i] = static_cast<uint8_t>(dist(gen) & 0xFF);
     }
 
     const int defaultEpollTimeoutMs = 1000;
@@ -890,10 +747,8 @@ int SubCommandData::DataClient::Run()
     uint64_t totalBytesRecv = 0;
 
     while (msgRecv_ < cmd_.msgCount_) {
-        // std::cout << "===xzd " << __FUNCTION__ << ":" << __LINE__ << std::endl;
         struct epoll_event events[MAX_EVENTS];
-        int nfds = cmd_.IsUbProtocol() ? ubsocket_epoll_wait(epollFd_, events, MAX_EVENTS, defaultEpollTimeoutMs)
-                                        : ::epoll_wait(epollFd_, events, MAX_EVENTS, defaultEpollTimeoutMs);
+        int nfds = ubsocket_epoll_wait(epollFd_, events, MAX_EVENTS, defaultEpollTimeoutMs);
         if (nfds < 0) {
             if (errno == EINTR) {
                 continue;
@@ -927,8 +782,10 @@ int SubCommandData::DataClient::Run()
 
 struct ClientState {
     uint8_t *recvBuf = nullptr;
-    uint8_t *sendBuf = nullptr;
-    uint8_t *recvUbChunk = nullptr;
+    /* Current echo block chain to send (pool first, may split into multiple blocks); released when fully sent */
+    PooledIovChain echoChain;
+    bool recvBufPooled = false;
+    size_t echoTotal = 0; /* Total bytes of the current echo message */
     int64_t msgRecv = 0;
     int64_t msgSent = 0;
     int64_t errorCount = 0;
@@ -975,22 +832,10 @@ void SubCommandData::DataServer::Cleanup()
     for (auto &pair : clients_) {
         int fd = pair.first;
         golden::ClientState &state = pair.second;
-        if (cmd_.IsUbProtocol()) {
-            ubsocket_epoll_ctl(epollFd_, EPOLL_CTL_DEL, fd, nullptr);
-        } else {
-            ::epoll_ctl(epollFd_, EPOLL_CTL_DEL, fd, nullptr);
-        }
+        ubsocket_epoll_ctl(epollFd_, EPOLL_CTL_DEL, fd, nullptr);
         close(fd);
-        if (state.recvUbChunk) {
-            FreeUbBuf(state.recvUbChunk);
-        }
-        if (state.recvBuf) {
-            free(state.recvBuf);
-        }
-        if (state.sendBuf) {
-            // sendBuf is always malloc'd (see AcceptClient()), regardless of protocol
-            free(state.sendBuf);
-        }
+        FreeMsgBuf(state.recvBuf, state.recvBufPooled);
+        state.echoChain.Reset();
     }
     clients_.clear();
 
@@ -1006,18 +851,23 @@ void SubCommandData::DataServer::Cleanup()
 
 int SubCommandData::DataServer::InitListener()
 {
-    if (cmd_.IsUbProtocol()) {
-        listenFd_ = ubsocket_socket(AF_SMC, SOCK_STREAM, 0);
-    } else {
-        listenFd_ = ::socket(AF_INET, SOCK_STREAM, 0);
-    }
+    listenFd_ = ubsocket_socket(Func::SocketDomain(cmd_.protocol_), SOCK_STREAM, 0);
     if (listenFd_ < 0) {
         std::cout << "Error: create socket failed, errno: " << errno << std::endl;
         return -errno;
     }
 
+    /* Set the listen fd non-blocking, matching pp: this prevents the extreme race where an eventfd
+     * wakeup maps to the listen fd while ready_queue is empty, making ubsocket_accept fall back to a
+     * blocking raw accept and hang. AcceptClient already handles EAGAIN by returning 0, so semantics
+     * are unchanged. */
+    if (SetNonBlocking(listenFd_) < 0) {
+        std::cout << "Error: set listen fd non-blocking failed, errno: " << errno << std::endl;
+        return -errno;
+    }
+
     int opt = 1;
-    if (setsockopt(listenFd_, SOL_SOCKET, SO_REUSEADDR, &opt, sizeof(opt)) < 0) {
+    if (ubsocket_setsockopt(listenFd_, SOL_SOCKET, SO_REUSEADDR, &opt, sizeof(opt)) < 0) {
         std::cout << "Error: setsockopt failed, errno: " << errno << std::endl;
         return -errno;
     }
@@ -1027,14 +877,12 @@ int SubCommandData::DataServer::InitListener()
     addr.sin_port = htons(cmd_.port_);
     addr.sin_addr.s_addr = htonl(INADDR_ANY);
 
-    if (cmd_.IsUbProtocol() ? ubsocket_bind(listenFd_, AsSockaddr(&addr), sizeof(addr)) < 0
-                            : ::bind(listenFd_, AsSockaddr(&addr), sizeof(addr)) < 0) {
+    if (ubsocket_bind(listenFd_, AsSockaddr(&addr), sizeof(addr)) < 0) {
         std::cout << "Error: bind failed, errno: " << errno << std::endl;
         return -errno;
     }
 
-    if (cmd_.IsUbProtocol() ? ubsocket_listen(listenFd_, 128) < 0
-                            : ::listen(listenFd_, 128) < 0) {
+    if (ubsocket_listen(listenFd_, 128) < 0) {
         std::cout << "Error: listen failed, errno: " << errno << std::endl;
         return -errno;
     }
@@ -1044,11 +892,7 @@ int SubCommandData::DataServer::InitListener()
 
 int SubCommandData::DataServer::SetupEpoll()
 {
-    if (cmd_.IsUbProtocol()) {
-        epollFd_ = ubsocket_epoll_create1(0);
-    } else {
-        epollFd_ = ::epoll_create1(0);
-    }
+    epollFd_ = ubsocket_epoll_create1(0);
     if (epollFd_ < 0) {
         std::cout << "Error: create epoll failed, errno: " << errno << std::endl;
         return -errno;
@@ -1057,8 +901,7 @@ int SubCommandData::DataServer::SetupEpoll()
     struct epoll_event ev;
     ev.events = EPOLLIN;
     ev.data.fd = listenFd_;
-    if (cmd_.IsUbProtocol() ? ubsocket_epoll_ctl(epollFd_, EPOLL_CTL_ADD, listenFd_, &ev) < 0
-                            : ::epoll_ctl(epollFd_, EPOLL_CTL_ADD, listenFd_, &ev) < 0) {
+    if (ubsocket_epoll_ctl(epollFd_, EPOLL_CTL_ADD, listenFd_, &ev) < 0) {
         std::cout << "Error: epoll_ctl add listen failed, errno: " << errno << std::endl;
         return -errno;
     }
@@ -1070,8 +913,7 @@ int SubCommandData::DataServer::AcceptClient()
 {
     struct sockaddr_in clientAddr;
     socklen_t len = sizeof(clientAddr);
-    int fd = cmd_.IsUbProtocol() ? ubsocket_accept(listenFd_, AsSockaddr(&clientAddr), &len)
-                                 : ::accept(listenFd_, AsSockaddr(&clientAddr), &len);
+    int fd = ubsocket_accept(listenFd_, AsSockaddr(&clientAddr), &len);
     if (fd < 0) {
         if (errno == EAGAIN || errno == EWOULDBLOCK) {
             return 0;
@@ -1087,50 +929,33 @@ int SubCommandData::DataServer::AcceptClient()
     }
 
     size_t bufSize = static_cast<size_t>(kWindowSize) * (MAX_MSG_SIZE + HEADER_SIZE);
-    bool isUb = cmd_.IsUbProtocol();
-    // recvBuf is a malloc'd flat buffer for the sliding window
-    uint8_t *recvBuf = reinterpret_cast<uint8_t *>(malloc(bufSize));
-    // For UB mode: allocate a small UB chunk as the readv iov target (Block chain head)
-    uint8_t *recvUbChunk = nullptr;
-    if (isUb) {
-        size_t chunkSize = umq::UmqSetting::GetIOBufSize();
-        recvUbChunk = reinterpret_cast<uint8_t *>(AllocUbBuf(chunkSize));
-    }
-    uint8_t *sendBuf = nullptr;
-    // sendBuf is always malloc'd — SendDataUb() handles the UB zero-copy requirement by
-    // staging through UB pages internally.
-    sendBuf = reinterpret_cast<uint8_t *>(malloc(bufSize));
-    if (!recvBuf || !sendBuf || (isUb && !recvUbChunk)) {
-        std::cout << "Error: failed to allocate buffer for client " << fd << std::endl;
-        if (recvUbChunk) {
-            FreeUbBuf(recvUbChunk);
-        }
-        if (recvBuf) {
-            free(recvBuf);
-        }
-        if (sendBuf) {
-            free(sendBuf);
-        }
+    bool recvBufPooled = false;
+    uint8_t *recvBuf = static_cast<uint8_t *>(AllocMsgBuf(bufSize, cmd_.protocol_ != "tcp", recvBufPooled));
+    if (!recvBuf) {
+        std::cout << "Error: allocate message buffer failed for client " << fd << std::endl;
+        FreeMsgBuf(recvBuf, recvBufPooled);
         close(fd);
         return -1;
     }
+    /* recvBuf is the kWindowSize x MAX_MSG_SIZE aggregate receive buffer, naturally above the pool
+     * limit, so keep it heap-allocated; the receive path reads via ReadvToContiguous (pooled anchor
+     * funnel), and this buffer does not participate in zero-copy decisions, so no warning. Echo send
+     * blocks are pooled per message by size (TrySendEcho), with no need to preallocate a large sendBuf. */
 
-    clients_[fd] = {recvBuf, sendBuf, recvUbChunk, 0, 0, 0, 0, 0, 0, Func::TimeUs()};
+    ClientState state;
+    state.recvBuf = recvBuf;
+    state.recvBufPooled = recvBufPooled;
+    state.timeStart = Func::TimeUs();
+    clients_[fd] = std::move(state);
 
     struct epoll_event ev;
     ev.events = EPOLLIN | EPOLLOUT | EPOLLET;
     ev.data.fd = fd;
-    int epollRet = cmd_.IsUbProtocol() ? ubsocket_epoll_ctl(epollFd_, EPOLL_CTL_ADD, fd, &ev)
-                                        : ::epoll_ctl(epollFd_, EPOLL_CTL_ADD, fd, &ev);
+    int epollRet = ubsocket_epoll_ctl(epollFd_, EPOLL_CTL_ADD, fd, &ev);
     if (epollRet < 0) {
         std::cout << "Error: epoll_ctl add client failed, errno: " << errno << std::endl;
         int savedFd = fd;
-        bool ubProto = cmd_.IsUbProtocol();
-        if (ubProto) {
-            FreeUbBuf(recvUbChunk);
-        }
-        free(recvBuf);
-        free(sendBuf);
+        FreeMsgBuf(recvBuf, recvBufPooled);
         close(fd);
         fd = -1;
         clients_.erase(savedFd);
@@ -1146,22 +971,7 @@ int SubCommandData::DataServer::AcceptClient()
 
 int SubCommandData::DataServer::HandleClientOut(int fd, uint64_t &totalBytesSent)
 {
-    // First, flush any pending send data left over from a previous EAGAIN.
-    int ret = TrySendPending(fd, totalBytesSent);
-    if (ret < 0) {
-        return ret;
-    }
-
-    // If the pending send was fully drained, try to echo more accumulated received data.
-    // This is necessary with edge-triggered epoll: EPOLLOUT fires when the socket becomes
-    // writable after a send-buffer-full EAGAIN, but HandleClientIn (the only other caller of
-    // TrySendEcho) won't run unless new client data (EPOLLIN) arrives — which may never come
-    // if the client is waiting for these very echoes.
-    auto it = clients_.find(fd);
-    if (it != clients_.end() && it->second.pendingSendSize <= 0) {
-        ret = TrySendEcho(fd, totalBytesSent);
-    }
-    return ret;
+    return TrySendPending(fd, totalBytesSent);
 }
 
 int SubCommandData::DataServer::HandleClientIn(int fd, uint64_t &totalBytesRecv, uint64_t &totalBytesSent)
@@ -1185,32 +995,33 @@ int SubCommandData::DataServer::TrySendPending(int fd, uint64_t &totalBytesSent)
 
     golden::ClientState &state = it->second;
 
-    if (state.pendingSendSize <= 0) {
-        return 0;
-    }
-
-    ssize_t sent;
-    if (cmd_.IsUbProtocol()) {
-        sent = SendDataUb(fd, state.sendBuf, static_cast<size_t>(state.pendingSendSize));
-    } else {
+    while (state.pendingSendSize > 0) {
+        /* The already-sent part may span several blocks: locate the iov start and in-block offset of the remaining segment via the block chain */
         struct iovec sendIov[1];
-        sendIov[0].iov_base = state.sendBuf;
-        sendIov[0].iov_len = static_cast<size_t>(state.pendingSendSize);
-        sent = ::writev(fd, sendIov, 1);
-    }
-
-    if (sent < 0) {
-        if (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR) {
-            return 0;
+        if (!state.echoChain.RemainingFrom(state.echoTotal - static_cast<size_t>(state.pendingSendSize), sendIov[0])) {
+            /* Offset reached the chain tail: normally only at the point where the whole message has just been sent; exit and let the upper layer zero the counters */
+            break;
         }
-        std::cout << "Error: writev failed, errno: " << errno << std::endl;
-        return -errno;
-    }
 
-    totalBytesSent += static_cast<uint64_t>(sent);
-    state.totalBytesSent += static_cast<uint64_t>(sent);
-    state.msgSent++;
-    state.pendingSendSize -= sent;
+        ssize_t sent = ubsocket_writev(fd, sendIov, 1);
+        if (sent < 0) {
+            if (errno == EAGAIN || errno == EWOULDBLOCK) {
+                break;
+            }
+            std::cout << "Error: writev failed, errno: " << errno << std::endl;
+            return -errno;
+        }
+
+        totalBytesSent += sent;
+        state.totalBytesSent += sent;
+        state.pendingSendSize -= sent;
+        if (state.pendingSendSize == 0) {
+            /* The whole echo message has been sent: release the block chain and count one message */
+            state.echoChain.Reset();
+            state.echoTotal = 0;
+            state.msgSent++;
+        }
+    }
     return 0;
 }
 
@@ -1244,10 +1055,17 @@ int SubCommandData::DataServer::TrySendEcho(int fd, uint64_t &totalBytesSent)
         }
 
         size_t copySize = HEADER_SIZE + msgSize;
-        if (copySize > 0) {
-            memcpy(state.sendBuf, state.recvBuf, copySize);
+        /* The echo send block is pooled per message size: the library's WriteZeroCopy requires the
+         * iov to fall inside registered pool memory; a heap buffer would be taken as a fake block
+         * header by the bit mask and rejected with EINVAL. For >64KB (e.g. 128KB) messages,
+         * PooledIovChain splits them into multiple pooled blocks sent as multiple iovs (consistent
+         * with brpc multi-BlockRef packing). */
+        if (!state.echoChain.Alloc(state.recvBuf, copySize, cmd_.protocol_ != "tcp")) {
+            std::cout << "Error: allocate echo buffer failed for client " << fd << std::endl;
+            return -1;
         }
-        state.pendingSendSize = copySize;
+        state.echoTotal = copySize;
+        state.pendingSendSize = static_cast<ssize_t>(copySize);
 
         int ret = TrySendPending(fd, totalBytesSent);
         if (ret < 0) {
@@ -1255,7 +1073,7 @@ int SubCommandData::DataServer::TrySendEcho(int fd, uint64_t &totalBytesSent)
         }
 
         if (state.pendingSendSize > 0) {
-            break;
+            break; /* EAGAIN: keep echoChain and wait for EPOLLOUT to continue */
         }
 
         state.msgRecv++;
@@ -1279,28 +1097,20 @@ int SubCommandData::DataServer::ProcessRecvData(int fd, uint64_t &totalBytesRecv
 
     golden::ClientState &state = it->second;
     size_t recvBufSize = static_cast<size_t>(kWindowSize) * (MAX_MSG_SIZE + HEADER_SIZE);
-    while (true) {
+    bool keepReading = true;
+    while (keepReading) {
         if (state.recvOffset >= static_cast<ssize_t>(recvBufSize)) {
             std::cout << "Error: recvOffset " << state.recvOffset << " exceeds buffer size " << recvBufSize
                       << std::endl;
             return -1;
         }
 
-        bool isUb = cmd_.IsUbProtocol();
-        struct iovec iov[1];
-        if (isUb) {
-            size_t chunkSize = umq::UmqSetting::GetIOBufSize();
-            iov[0].iov_base = state.recvUbChunk;
-            iov[0].iov_len = chunkSize;
-        } else {
-            iov[0].iov_base = state.recvBuf + state.recvOffset;
-            iov[0].iov_len = recvBufSize - static_cast<size_t>(state.recvOffset);
-        }
-
-        ssize_t recvd = isUb ? ubsocket_readv(fd, iov, 1) : ::readv(fd, iov, 1);
+        ssize_t recvd = ReadvToContiguous(fd, state.recvBuf + state.recvOffset,
+                                          recvBufSize - static_cast<size_t>(state.recvOffset), cmd_.protocol_ != "tcp");
         if (recvd < 0) {
-            if (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR) {
-                break;
+            if (errno == EAGAIN || errno == EWOULDBLOCK) {
+                keepReading = false;
+                continue;
             }
             std::cout << "Error: readv failed, errno: " << errno << std::endl;
             return -errno;
@@ -1308,10 +1118,6 @@ int SubCommandData::DataServer::ProcessRecvData(int fd, uint64_t &totalBytesRecv
         if (recvd == 0) {
             std::cout << "Client " << fd << " disconnected" << std::endl;
             return -1;
-        }
-
-        if (isUb) {
-            recvd = CopyRecvFromBlockChain(state.recvUbChunk, state.recvBuf, state.recvOffset, recvd);
         }
 
         state.recvOffset += recvd;
@@ -1344,23 +1150,11 @@ void SubCommandData::DataServer::ResetClientState(int fd, uint64_t &totalBytesRe
     std::cout << "Total bytes sent: " << state.totalBytesSent << std::endl;
     std::cout << "Duration: " << durationUs / 1000.0 << " ms" << std::endl;
 
-    if (cmd_.IsUbProtocol()) {
-        ubsocket_epoll_ctl(epollFd_, EPOLL_CTL_DEL, fd, nullptr);
-    } else {
-        ::epoll_ctl(epollFd_, EPOLL_CTL_DEL, fd, nullptr);
-    }
+    ubsocket_epoll_ctl(epollFd_, EPOLL_CTL_DEL, fd, nullptr);
     close(fd);
 
-    if (state.recvUbChunk) {
-        FreeUbBuf(state.recvUbChunk);
-    }
-    if (state.recvBuf) {
-        free(state.recvBuf);
-    }
-    if (state.sendBuf) {
-        // sendBuf is always malloc'd (see AcceptClient()), regardless of protocol
-        free(state.sendBuf);
-    }
+    FreeMsgBuf(state.recvBuf, state.recvBufPooled);
+    state.echoChain.Reset();
 
     clients_.erase(it);
 }
@@ -1424,7 +1218,7 @@ int SubCommandData::DataServer::Run()
         return -1;
     }
 
-    std::cout << "Data server listening on " << cmd_.ip_ << ":" << cmd_.port_ << std::endl;
+    std::cout << "Data server listening on 0.0.0.0:" << cmd_.port_ << std::endl;
 
     struct sigaction sa;
     memset(&sa, 0, sizeof(sa));
@@ -1437,8 +1231,7 @@ int SubCommandData::DataServer::Run()
 
     while (!g_quitFlag) {
         struct epoll_event events[MAX_EVENTS];
-        int nfds = cmd_.IsUbProtocol() ? ubsocket_epoll_wait(epollFd_, events, MAX_EVENTS, 1000)
-                                        : ::epoll_wait(epollFd_, events, MAX_EVENTS, 1000);
+        int nfds = ubsocket_epoll_wait(epollFd_, events, MAX_EVENTS, 1000);
         if (nfds == 0) {
             continue;
         }
@@ -1461,26 +1254,6 @@ int SubCommandData::DataServer::Run()
 
 int SubCommandData::DoExecute() noexcept
 {
-    if (protocol_ != "tcp") {
-        u_init_options_t options;
-        if (ubsocket_init_options(&options) != 0) {
-            std::cout << "Inner error: set ubsocket options failed" << std::endl;
-            return -1;
-        }
-
-        options.allowed_protocol = Func::ProtocolFromString(protocol_);
-        GlobalSetting::UBS_BACKUP_LINK_ENABLED = true;
-        ::setenv("UBSOCKET_FLOW_CONTROL_ENABLE", "false", 1);
-        ::setenv("UBSOCKET_UB_TRANS_MODE", "RM_CTP", 1);
-
-        if (ubsocket_init(&options) != 0) {
-            std::cout << "Inner error: initialize ubsocket failed" << std::endl;
-            return -1;
-        }
-    } else {
-        GlobalSetting::UBS_NATIVE_TCP_MODE = true;
-    }
-
     if (role_ == "client") {
         DataClient client(*this);
         return client.Run();
@@ -1491,11 +1264,6 @@ int SubCommandData::DoExecute() noexcept
 
     std::cout << "Invalid role" << std::endl;
     return -1;
-}
-
-SubCommand *CreateData(const ParamMap &params)
-{
-    return new (std::nothrow) SubCommandData(SUB_CMD_DATA, params);
 }
 
 } // namespace golden

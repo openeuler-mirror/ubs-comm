@@ -28,38 +28,19 @@ extern "C" {
 int ubsocket_init_options(u_init_options_t *options);
 
 /**
- * @brief Initialize ubsocket library.
+ * @brief Initialize ubsocket library
  *
- * Must be called at most once per process. A second call before
- * ubsocket_uninit() is a no-op (returns UBS_OK). After ubsocket_uninit() has
- * been called, re-initialization is NOT supported: ubsocket_init() fails with
- * errno EPERM.
- *
- * @param options          [in] init options
- * @return UBS_OK on success; negative on failure with errno set:
- *           EINVAL - null or invalid options;
- *           EBADF  - underlying API load / lock registration failed;
- *           EPERM  - ubsocket_uninit() was already called.
+ * @param options          [in] options for
+ * @return
  */
 int ubsocket_init(u_init_options_t *options);
 
 /**
- * @brief Un-initialize ubsocket library.
+ * @brief Un-initialize ubsocket library
  *
- * Must be called at most once per process, typically before exit. This is
- * irreversible: after it returns, the library cannot be re-initialized.
+ * @param flags
  */
 void ubsocket_uninit();
-
-
-/**
- * @brief Get SplitTrace RX timestamps from the UmqSocket associated with fd.
- * @param fd [in] raw socket fd
- * @param process_ts [out] timestamp at ProcessOneEvent entry (epoll_wait return)
- * @param notify_ts [out] timestamp before eventfd_write or direct dispatch
- * @return 0 on success, -1 if fd not found or timestamps not set
- */
-int ubs_pop_rx_timestamps(int fd, uint64_t *process_ts, uint64_t *notify_ts);
 
 /**
  * @brief Get version of ubsocet library
@@ -83,50 +64,15 @@ int ubsocket_set_logger(void (*func)(int level, const char *msg, const char *fil
  */
 int ubsocket_set_log_level(int level);
 
-typedef enum ubs_iobuf_pool_type
-{
-    UBS_IOBUF_POOL_TINY = 1,
-    UBS_IOBUF_POOL_NORMAL = 2,
-    UBS_IOBUF_POOL_ESCAPE = 3,
-} ubs_iobuf_pool_type_t;
-
-typedef struct ubs_iobuf_alloc_option {
-    uint32_t flag;
-    ubs_iobuf_pool_type_t pool_type;
-} ubs_iobuf_alloc_option_t;
-
-#define UBS_IOBUF_ALLOC_FLAG_POOL_TYPE 1U
-
-void *ubsocket_iobuf_allocate(size_t size, const ubs_iobuf_alloc_option_t *option);
+/**
+ * @brief Allocate a buffer from the registered memory pool (for zero-copy IO).
+ * @param size [in] bytes to allocate
+ * @param flags [in] allocation flags
+ * @return buffer address, nullptr on failure
+ */
+void *ubsocket_iobuf_allocate(size_t size, uint32_t flags);
 
 void ubsocket_iobuf_deallocate(void *addr);
-
-/**
- * @brief Check whether a fd is using UB native transport.
- *
- * After connect/accept, ubscomm may degrade a connection to TCP
- * (fd removed from ArraySet). This function provides a direct query
- * for the upper layer (e.g. brpc) to detect degradation.
- *
- * @param fd          [in] file descriptor to check
- * @return 1 if fd is UB transport (in ArraySet)
- *         0 if fd is TCP (not in ArraySet, degraded or plain TCP)
- *         -1 on error (UBS_NATIVE_TCP_MODE or not initialized)
- */
-int ubsocket_is_ub_transport(int fd);
-
-/**
- * @brief Enable or disable UB-to-TCP degradation at runtime.
- *
- * Sets GlobalSetting::UBS_ENABLE_DEGRADE directly, avoiding the need
- * to call setenv("UBSOCKET_DEGRADE_ENABLE") before ubsocket_init().
- * When degradation is disabled, ubscomm will not degrade connections
- * to TCP during connect/accept negotiation — failures are hard errors.
- *
- * @param enable      [in] 1 to enable degradation, 0 to disable
- * @return 0 on success, -1 if ubsocket not initialized
- */
-int ubsocket_set_degrade_enable(int enable);
 
 #ifdef __cplusplus
 }

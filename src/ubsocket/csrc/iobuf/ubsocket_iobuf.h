@@ -22,13 +22,6 @@ namespace ock {
 namespace ubs {
 
 const uint16_t IOBUF_BLOCK_FLAGS_UB = 1 << 2;
-const uint16_t IOBUF_BLOCK_FLAGS_UB_TINY_POOL = 1 << 3;
-const uint16_t IOBUF_BLOCK_FLAGS_UB_HUGE_POOL = 1 << 4;
-/* design §4.1/§4.4: marks large UB blocks whose data starts 8B into the usable
- * area, leaving headroom at the front for the 8-byte read_gen value. The sender
- * writes gen into (data - 8) during post; the receiver checks this flag to
- * decide whether to extend READ range and validate gen. */
-const uint16_t IOBUF_BLOCK_FLAGS_GEN_HEADROOM = 1 << 5;
 struct Block {
     std::atomic<int> nshared;
     uint16_t flags;
@@ -154,13 +147,15 @@ public:
                         break;
                     }
                     /* Increase nshared to 2, and ensure cap equals size. Based on the logic from brpc's dec_ref
-                     * (release the block when nshared reduces to 1) and make sure the block can be removed from 
+                     * (release the block when nshared reduces to 1) and make sure the block can be removed from
                      * _block cache list to prevent it from being used by brpc again. */
                     partial_block_.offset = cut_size - rx_total_len;
                     partial_block_.length = cache_block->cap - partial_block_.offset;
                     partial_block_.block = cache_block;
                     partial_block_.block->cap = partial_block_.offset;
                     cache_block->IncRef();
+                } else {
+                    break;
                 }
                 last_cache_block = cache_block;
                 rx_total_len = cut_size;

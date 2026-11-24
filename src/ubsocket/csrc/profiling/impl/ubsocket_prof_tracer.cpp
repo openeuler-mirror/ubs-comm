@@ -51,34 +51,25 @@ Result Tracer::Init(const TracerOptions &options) noexcept
 
     options_ = options;
     inited_ = true;
-    UBS_VLOG_DEBUG("Ubsocket tracer init success.");
+    UBS_VLOG_INFO("Ubsocket tracer init success.");
     return UBS_OK;
 }
 
 void Tracer::UnInit() noexcept
 {
-    DumpThreadPtr dump_thread;
-    {
-        std::lock_guard<std::mutex> guard(mutex_);
-        if (!inited_) {
-            UBS_VLOG_DEBUG("Tracer not initialized");
-            return;
-        }
-        // Move the dump thread out under the lock, but do not stop it here.
-        // The dumper thread performs its final DumpData() -> Combine() before
-        // exiting, and Combine() locks mutex_ itself.
-        dump_thread = std::move(dump_thread_);
+    std::lock_guard<std::mutex> guard(mutex_);
+    if (!inited_) {
+        UBS_VLOG_DEBUG("Tracer not initialized");
+        return;
     }
 
-    if (dump_thread != nullptr) {
-        dump_thread->DumpStop();
+    if (dump_thread_ != nullptr) {
+        dump_thread_->DumpStop();
+        dump_thread_ = nullptr;
     }
 
-    {
-        std::lock_guard<std::mutex> guard(mutex_);
-        inited_ = false;
-    }
-    UBS_VLOG_DEBUG("Ubsocket tracer uninit success.");
+    inited_ = false;
+    UBS_VLOG_INFO("Ubsocket tracer uninit success.");
 }
 
 Result Tracer::CreateTraceGroup() noexcept

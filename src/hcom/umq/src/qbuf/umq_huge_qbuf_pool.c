@@ -211,7 +211,7 @@ int umq_huge_qbuf_config_init(huge_qbuf_pool_cfg_t *cfg)
         return -UMQ_ERR_EINVAL;
     }
 
-    if (cfg->type >= HUGE_QBUF_POOL_SIZE_TYPE_MAX) {
+    if (cfg->type < 0 || cfg->type >= HUGE_QBUF_POOL_SIZE_TYPE_MAX) {
         UMQ_VLOG_ERR(VLOG_UMQ, "huge qbuf pool type: %d is invalid\n", cfg->type);
         return -UMQ_ERR_EINVAL;
     }
@@ -272,7 +272,6 @@ static ALWAYS_INLINE void umq_huge_qbuf_alloc_data_with_split(huge_pool_t *pool,
         cur_node->headroom_size = headroom_size_temp;
         cur_node->total_data_size = total_data_size;
         cur_node->first_fragment = first_fragment;
-        cur_node->rsvd1 = 0;
         cur_node->data_size = remaining_size >= max_data_capacity ? max_data_capacity : remaining_size;
         remaining_size -= cur_node->data_size;
         if (remaining_size == 0) {
@@ -321,7 +320,6 @@ static ALWAYS_INLINE void umq_huge_qbuf_alloc_data_with_combine(huge_pool_t *poo
         cur_node->headroom_size = headroom_size_temp;
         cur_node->total_data_size = total_data_size;
         cur_node->first_fragment = first_fragment;
-        cur_node->rsvd1 = 0;
         cur_node->data_size = remaining_size >= max_data_capacity ? max_data_capacity : remaining_size;
         remaining_size -= cur_node->data_size;
         if (remaining_size == 0) {
@@ -380,11 +378,7 @@ int umq_huge_qbuf_alloc(huge_qbuf_pool_size_type_t type, uint32_t request_size, 
         align_size -= (uint64_t)sizeof(umq_buf_t);
         actual_buf_count = num * ((request_size + headroom_size + align_size - 1) / (align_size));
     }
-    if (UMQ_MAX_SGE_NUM == 1 && actual_buf_count != num) {
-        (void)pthread_spin_unlock(&pool->block_pool.global_mutex);
-        UMQ_LIMIT_VLOG_ERR(VLOG_UMQ, "only one qbuf can be allocated when UMQ_MAX_SGE_NUM equals 1\n");
-        return -UMQ_ERR_EINVAL;
-    }
+
     while (pool->block_pool.buf_cnt_with_data < actual_buf_count) {
         int ret = umq_huge_qbuf_pool_init(type, pool);
         if (ret != UMQ_SUCCESS) {
@@ -421,9 +415,6 @@ void umq_huge_qbuf_free(umq_buf_list_t *list)
 {
     if (!g_huge_pool_ctx.inited) {
         UMQ_LIMIT_VLOG_ERR(VLOG_UMQ, "huge qbuf pool has not been inited\n");
-        return;
-    }
-    if (list == NULL || QBUF_LIST_FIRST(list) == NULL) {
         return;
     }
 
@@ -511,6 +502,7 @@ int umq_huge_qbuf_pool_info_get(umq_qbuf_pool_stats_t *qbuf_pool_stats)
      * If it is not initialized, no statistics are returned, yet the operation itself returns successfully
      */
     if (!g_huge_pool_ctx.inited) {
+        UMQ_VLOG_DEBUG(VLOG_UMQ, "huge qbuf pool has not been inited\n");
         return UMQ_SUCCESS;
     }
 

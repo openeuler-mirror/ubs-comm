@@ -15,17 +15,17 @@
 #include "golden_cmd_pingpong.h"
 #include "golden_cmd_pingpong_epoll.h"
 #include "golden_cmd_show.h"
-#include "golden_cmd_ub_native_data.h"
+#include "golden_cmd_version.h"
 
 namespace golden {
 void SubCommandRegistry::RegisterAll() noexcept
 {
-    (void)RegisterSubCommand(SUB_CMD_MINUS_H, CreateHelp);
-    (void)RegisterSubCommand(SUB_CMD_PINGPONG, CreatePingpong);
-    (void)RegisterSubCommand(SUB_CMD_PINGPONG_EPOLL, CreatePingpongEpoll);
-    (void)RegisterSubCommand(SUB_CMD_DATA, CreateData);
-    (void)RegisterSubCommand(SUB_CMD_UB_NATIVE_DATA, CreateUbNativeData);
-    (void)RegisterSubCommand(SUB_CMD_SHOW, CreateShow);
-    (void)RegisterSubCommand(SUB_CMD_CONN, CreateConn);
+    RegisterSubCommand<SubCommandHelp>(SUB_CMD_MINUS_H);
+    RegisterSubCommand<SubCommandVersion>(SUB_CMD_MINUS_V);
+    RegisterSubCommand<SubCommandPingpong>(SUB_CMD_PINGPONG);
+    RegisterSubCommand<SubCommandPingpongEpoll>(SUB_CMD_PINGPONG_EPOLL);
+    RegisterSubCommand<SubCommandData>(SUB_CMD_DATA);
+    RegisterSubCommand<SubCommandShow>(SUB_CMD_SHOW);
+    RegisterSubCommand<SubCommandConnecting>(SUB_CMD_CONN);
 }
 } // namespace golden

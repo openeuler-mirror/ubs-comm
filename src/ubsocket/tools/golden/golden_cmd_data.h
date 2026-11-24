@@ -18,21 +18,15 @@ namespace golden {
 
 constexpr int64_t kWindowSize = 32;
 
-SubCommand *CreateData(const ParamMap &params);
-
 class SubCommandData : public SubCommand {
 public:
     SubCommandData(const std::string &name, const ParamMap &params) : SubCommand(name, params) {}
 
 protected:
     void SetRules() noexcept override;
+    int DoParamByRule() noexcept override;
     int DoInitialize() noexcept override;
     int DoExecute() noexcept override;
-
-    bool IsUbProtocol() const noexcept
-    {
-        return protocol_ == "ub_rm_rtp" || protocol_ == "ub_rc_rtp" || protocol_ == "ub_rm_ctp";
-    }
 
 private:
     int ValidateCommonParams() noexcept;
