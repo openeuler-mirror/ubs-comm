@@ -217,7 +217,7 @@ protected:
         g_dup3Ret = 0;
         g_fcntlGetRet = 0;
 
-        GlobalSetting::UBS_TRACE_ENABLED = false;
+        GlobalSetting::UBS_SPLIT_TRACE_ENABLED = false;
         GlobalSetting::UBS_HAND_SHAKE_MODE = UBHandshakeMode::UB_SOCK_OPT;
     }
 
@@ -282,7 +282,6 @@ TEST_F(UbsocketSocketConnectorTest, ConnectSuccessRunsAllPhases)
     EXPECT_EQ(SOCK_CREATE_TYPE_CONNECT, sock->create_type_);
     EXPECT_NE(0U, sock->conn_add_id);
     EXPECT_EQ(ops.Get(), connector.GetConnectorOps().Get());
-    EXPECT_TRUE(connector.IsClient());
 }
 
 TEST_F(UbsocketSocketConnectorTest, ConnectPrepareFailureSkipsLaterPhases)
@@ -325,15 +324,6 @@ TEST_F(UbsocketSocketConnectorTest, ConnectDegradableFailureFallsBackToRawSocket
     ASSERT_NE(nullptr, fallback.Get());
     EXPECT_EQ(SocketType::SOCK_TYPE_TCP, fallback->Type());
     EXPECT_EQ(SOCK_CREATE_TYPE_CONNECT, fallback->create_type_);
-}
-
-TEST_F(UbsocketSocketConnectorTest, IsClientFalseForServerSideInfo)
-{
-    auto sock = MakeSock();
-    auto ops = MakeRef<TestConnectorOps>();
-    ops->conn_info.type_fd = 0;
-    Connector connector(sock, ops.Get());
-    EXPECT_FALSE(connector.IsClient());
 }
 
 TEST_F(UbsocketSocketConnectorTest, DoTcpConnectUnsupportedModeCallsLibcConnect)

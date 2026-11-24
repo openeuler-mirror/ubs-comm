@@ -136,13 +136,13 @@ TEST_F(UrmaDataRxTest, DataReached_SlotFree_ReturnsOk)
     EXPECT_EQ(UBS_OK, result);
 }
 
-TEST_F(UrmaDataRxTest, DataReached_SlotOccupied_ReturnsPrefillRx)
+TEST_F(UrmaDataRxTest, DataReached_DuplicateInFlightSequence_ReturnsPrefillRx)
 {
     UrmaRxOps rx(TEST_FD, 0);
-    WriteImmData imm;
+    WriteImmData imm{};
     imm.ubsocket.opcode = WRITE_IN_BAND;
     ASSERT_EQ(UBS_OK, rx.DataReached(sock_, 0, imm.data));
-    auto result = rx.DataReached(sock_, 256, 0x2000);
+    auto result = rx.DataReached(sock_, 0, imm.data);
     EXPECT_EQ(UBS_PREFILL_RX, result);
 }
 

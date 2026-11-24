@@ -29,9 +29,7 @@ const char *g_envNames[] = {"UBS_CONNECTS_MODE",
                             "UBS_PROF_MODE",
                             "UBS_PROF_DUMP_INTERVAL_MIN",
                             "UBS_PROF_DUMP_FILE_PATH",
-                            "UBS_MONITOR_INTERVAL",
-                            "UBS_MONITOR_FILE_SIZE",
-                            "UBS_MONITOR_FILE_PATH",
+                            "UBS_STAT_FILE_PATH",
                             "UBS_PORT_COOLDOWN_SEC",
                             "UBS_PRE_ALLOC_SYSTEM_FD_NUM",
                             "UBS_DIRECT_IO_ENABLE"};
@@ -73,9 +71,7 @@ protected:
         GlobalSetting::UBS_PROF_MODE = "fast";
         GlobalSetting::UBS_PROF_DUMP_INTERVAL_MIN = 1;
         GlobalSetting::UBS_PROF_DUMP_PATH = "/tmp/ubsocket/profiling";
-        GlobalSetting::UBS_TRACE_TIME = savedTraceTime_;
-        GlobalSetting::UBS_TRACE_FILE_SIZE = savedTraceFileSize_;
-        GlobalSetting::UBS_TRACE_FILE_PATH = "/tmp/ubsocket/log";
+        GlobalSetting::UBS_STAT_FILE_PATH = savedStatPath_;
         GlobalSetting::UBS_PORT_COOLDOWN_SEC = 60;
         GlobalSetting::UBS_PRE_ALLOC_SYSTEM_FD_NUM = 45000;
     }
@@ -88,8 +84,7 @@ protected:
     std::map<std::string, std::pair<bool, std::string>> savedEnv_;
     uint32_t savedAllowedProtocol_ = GlobalSetting::UBS_ALLOWED_PROTOCOL;
     uint32_t savedPollThreadNum_ = GlobalSetting::UBS_CONNECTS_POLL_THREAD_NUM;
-    uint64_t savedTraceTime_ = GlobalSetting::UBS_TRACE_TIME;
-    uint64_t savedTraceFileSize_ = GlobalSetting::UBS_TRACE_FILE_SIZE;
+    std::string savedStatPath_ = GlobalSetting::UBS_STAT_FILE_PATH;
 };
 
 TEST_F(UbsocketGlobalSettingTest, ConnModeConversionsAndGetters)
@@ -176,7 +171,7 @@ TEST_F(UbsocketGlobalSettingTest, GetEnvAndValidateNotEmptyRule)
     SetEnv(ENV_PROF_DUMP_PATH, "");
     EXPECT_FALSE(GlobalSetting::GetEnvAndValidateNotEmpty(ENV_PROF_DUMP_PATH, value));
 
-    SetEnv(ENV_PROF_DUMP_PATH, std::string(UBSOCKET_TRACE_FILE_PATH_LEN_MAX + 1, 'a'));
+    SetEnv(ENV_PROF_DUMP_PATH, std::string(UBSOCKET_DUMP_PATH_LEN_MAX + 1, 'a'));
     EXPECT_FALSE(GlobalSetting::GetEnvAndValidateNotEmpty(ENV_PROF_DUMP_PATH, value));
 
     unsetenv(ENV_PROF_DUMP_PATH);
@@ -192,7 +187,7 @@ TEST_F(UbsocketGlobalSettingTest, LoadEnvAppliesRuledValuesAndRejectsInvalid)
     SetEnv("UBS_PROF_MODE", "ext");
     SetEnv("UBS_PROF_DUMP_INTERVAL_MIN", "2");
     SetEnv("UBS_PROF_DUMP_FILE_PATH", "/tmp/ubsocket/dump");
-    SetEnv("UBS_MONITOR_FILE_PATH", "/tmp/ubsocket/trace");
+    SetEnv("UBS_STAT_FILE_PATH", "/tmp/ubsocket/stat");
     SetEnv("UBS_PORT_COOLDOWN_SEC", "5");
     SetEnv("UBS_PRE_ALLOC_SYSTEM_FD_NUM", "128");
     SetEnv("UBS_DIRECT_IO_ENABLE", "true");
@@ -205,7 +200,7 @@ TEST_F(UbsocketGlobalSettingTest, LoadEnvAppliesRuledValuesAndRejectsInvalid)
     EXPECT_EQ("ext", GlobalSetting::UBS_PROF_MODE);
     EXPECT_EQ(2, GlobalSetting::UBS_PROF_DUMP_INTERVAL_MIN);
     EXPECT_EQ("/tmp/ubsocket/dump", GlobalSetting::UBS_PROF_DUMP_PATH);
-    EXPECT_EQ("/tmp/ubsocket/trace", GlobalSetting::UBS_TRACE_FILE_PATH);
+    EXPECT_EQ("/tmp/ubsocket/stat", GlobalSetting::UBS_STAT_FILE_PATH);
     EXPECT_EQ(5U, GlobalSetting::UBS_PORT_COOLDOWN_SEC);
     EXPECT_EQ(128U, GlobalSetting::UBS_PRE_ALLOC_SYSTEM_FD_NUM);
     EXPECT_TRUE(GlobalSetting::UBS_DIRECT_IO_ENABLE);

@@ -430,8 +430,10 @@ protected:
         errno = 0;
         GlobalSetting::UBS_SPLIT_TRACE_ENABLED = false;
         LockRegistry::RegisterDefaultOps();
-        ArraySet<Socket>::GetInstance().Init();
+        auto &sockets = ArraySet<Socket>::GetInstance();
+        ASSERT_EQ(0, sockets.Init());
         sock_ = MakeRef<urma::UrmaSocket>(TEST_FD);
+        ASSERT_TRUE(sockets.OverrideItemIf(TEST_FD, nullptr, sock_.Get()));
         sock_->recv_buf_addr_ = 0;
         /* production code creates it in Initialize() for async connect mode; the UT builds the
          * socket directly, so add it manually */

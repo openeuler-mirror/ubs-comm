@@ -27,7 +27,7 @@
 using namespace ock::ubs;
 
 namespace {
-static const int TEST_FD = 4096;
+static const int TEST_FD = 100;
 
 static int g_closeCallCount = 0;
 
@@ -68,7 +68,7 @@ public:
     int connect_errno = 0;
     int Connect(SocketPtr &, const struct sockaddr *, socklen_t) override
     {
-        if (connect_result != UBS_OK) {
+        if (connect_result != UBS_OK && connect_errno != 0) {
             errno = connect_errno;
         }
         return static_cast<int>(connect_result);
@@ -76,8 +76,12 @@ public:
 
     /* accept 出口：返回可配置 int */
     int accept_ret = -1;
+    int accept_errno = 0;
     int Accept(const SocketPtr &, struct sockaddr *, socklen_t *) override
     {
+        if (accept_errno != 0) {
+            errno = accept_errno;
+        }
         return accept_ret;
     }
 };
@@ -205,8 +209,10 @@ protected:
         GlobalSetting::UBS_CONNECTS_MODE = ConnMode::SYNC;
         GlobalSetting::UBS_HAND_SHAKE_MODE = UBHandshakeMode::UB_SOCK_OPT;
         LockRegistry::RegisterDefaultOps();
-        ArraySet<Socket>::GetInstance().Init();
-        (void)LibcApi::Load(); /* 先置 LOADED=true，防止后续 ENSURE_LOADED 覆盖已装的 mock _ptr */
+        ASSERT_EQ(0, ArraySet<Socket>::GetInstance().Init());
+        ASSERT_EQ(UBS_OK, LibcApi::Load());
+        saved_close_ptr_ = LibcApi::close_ptr;
+        saved_fcntl_ptr_ = LibcApi::fcntl_ptr;
         LibcApi::close_ptr = MockCloseSuccess;
         LibcApi::fcntl_ptr = MockFcntlBlocking;
         /* 保存真实入口：LibcApi::Load() 在 LOADED=true 时是空操作，TearDown 必须显式还原 */
@@ -222,8 +228,8 @@ protected:
         errno = 0;
         GlobalMockObject::verify();
         ArraySet<Socket>::GetInstance().ReleaseAll();
-        LibcApi::close_ptr = nullptr;
-        LibcApi::fcntl_ptr = nullptr;
+        LibcApi::close_ptr = saved_close_ptr_;
+        LibcApi::fcntl_ptr = saved_fcntl_ptr_;
         LibcApi::setsockopt_ptr = saved_setsockopt_ptr_;
         LibcApi::getsockopt_ptr = saved_getsockopt_ptr_;
         LibcApi::connect_ptr = saved_connect_ptr_;
@@ -232,6 +238,8 @@ protected:
     }
 
 protected:
+    close_api saved_close_ptr_ = nullptr;
+    fcntl_api saved_fcntl_ptr_ = nullptr;
     setsockopt_api saved_setsockopt_ptr_ = nullptr;
     getsockopt_api saved_getsockopt_ptr_ = nullptr;
     connect_api saved_connect_ptr_ = nullptr;
@@ -246,7 +254,7 @@ TEST_F(UbsocketSockPosixTest, Connect_InnerError_ReturnsMinusOneKeepsErrno)
     raw->State(SOCK_STAT_ESTABLISHED);
     raw->connect_result = UBS_ERROR;
     raw->connect_errno = ECONNREFUSED; /* 模拟内层已设置的 errno */
-    ArraySet<Socket>::GetInstance().OverrideItem(TEST_FD, raw.Get());
+    ASSERT_TRUE(ArraySet<Socket>::GetInstance().OverrideItemIf(TEST_FD, nullptr, raw.Get()));
 
     struct sockaddr_in address;
     memset(&address, 0, sizeof(address));
@@ -265,7 +273,7 @@ TEST_F(UbsocketSockPosixTest, Connect_InnerErrorNoErrno_FallsBackEio)
     raw->State(SOCK_STAT_ESTABLISHED);
     raw->connect_result = UBS_ERROR;
     raw->connect_errno = 0; /* 内层未设置 errno */
-    ArraySet<Socket>::GetInstance().OverrideItem(TEST_FD, raw.Get());
+    ASSERT_TRUE(ArraySet<Socket>::GetInstance().OverrideItemIf(TEST_FD, nullptr, raw.Get()));
 
     struct sockaddr_in address;
     memset(&address, 0, sizeof(address));
@@ -283,7 +291,7 @@ TEST_F(UbsocketSockPosixTest, Connect_StaleErrnoBeforeCall_DoesNotLeak)
     raw->State(SOCK_STAT_ESTABLISHED);
     raw->connect_result = UBS_ERROR;
     raw->connect_errno = 0;
-    ArraySet<Socket>::GetInstance().OverrideItem(TEST_FD, raw.Get());
+    ASSERT_TRUE(ArraySet<Socket>::GetInstance().OverrideItemIf(TEST_FD, nullptr, raw.Get()));
 
     struct sockaddr_in address;
     memset(&address, 0, sizeof(address));
@@ -301,7 +309,7 @@ TEST_F(UbsocketSockPosixTest, Connect_InnerOk_ReturnsZero)
     auto raw = MakeRef<TestSocket>(TEST_FD, SocketType::SOCK_TYPE_URMA);
     raw->State(SOCK_STAT_ESTABLISHED);
     raw->connect_result = UBS_OK;
-    ArraySet<Socket>::GetInstance().OverrideItem(TEST_FD, raw.Get());
+    ASSERT_TRUE(ArraySet<Socket>::GetInstance().OverrideItemIf(TEST_FD, nullptr, raw.Get()));
 
     struct sockaddr_in address;
     memset(&address, 0, sizeof(address));
@@ -350,9 +358,9 @@ TEST_F(UbsocketSockPosixTest, Accept_InnerUbsError_ReturnsMinusOne)
     auto raw = MakeRef<TestSocket>(TEST_FD, SocketType::SOCK_TYPE_URMA);
     raw->State(SOCK_STAT_ESTABLISHED);
     raw->accept_ret = static_cast<int>(UBS_ERROR);
-    ArraySet<Socket>::GetInstance().OverrideItem(TEST_FD, raw.Get());
+    raw->accept_errno = EINVAL;
+    ASSERT_TRUE(ArraySet<Socket>::GetInstance().OverrideItemIf(TEST_FD, nullptr, raw.Get()));
 
-    errno = EINVAL; /* 模拟内层设置的 errno */
     int ret = UB_API_WRAP(accept)(TEST_FD, nullptr, nullptr);
     EXPECT_EQ(-1, ret);
     EXPECT_EQ(EINVAL, errno);
@@ -364,7 +372,7 @@ TEST_F(UbsocketSockPosixTest, Accept_InnerOk_ReturnsFd)
     auto raw = MakeRef<TestSocket>(TEST_FD, SocketType::SOCK_TYPE_URMA);
     raw->State(SOCK_STAT_ESTABLISHED);
     raw->accept_ret = TEST_FD + 1;
-    ArraySet<Socket>::GetInstance().OverrideItem(TEST_FD, raw.Get());
+    ASSERT_TRUE(ArraySet<Socket>::GetInstance().OverrideItemIf(TEST_FD, nullptr, raw.Get()));
 
     int ret = UB_API_WRAP(accept)(TEST_FD, nullptr, nullptr);
     EXPECT_EQ(TEST_FD + 1, ret);
@@ -391,7 +399,7 @@ TEST_F(UbsocketSockPosixTest, Listen_FullAsyncOptUnsupported_NoTfoFallback)
 
     auto raw = MakeRef<TestSocket>(TEST_FD, SocketType::SOCK_TYPE_URMA);
     raw->State(SOCK_STAT_INIT);
-    ArraySet<Socket>::GetInstance().OverrideItem(TEST_FD, raw.Get());
+    ASSERT_TRUE(ArraySet<Socket>::GetInstance().OverrideItemIf(TEST_FD, nullptr, raw.Get()));
 
     EXPECT_EQ(0, UB_API_WRAP(listen)(TEST_FD, 128));
     EXPECT_EQ(1, g_handshakeOptSetsockoptCalls);
@@ -411,7 +419,7 @@ TEST_F(UbsocketSockPosixTest, Listen_SyncOptUnsupported_FallsBackTfo)
 
     auto raw = MakeRef<TestSocket>(TEST_FD, SocketType::SOCK_TYPE_URMA);
     raw->State(SOCK_STAT_INIT);
-    ArraySet<Socket>::GetInstance().OverrideItem(TEST_FD, raw.Get());
+    ASSERT_TRUE(ArraySet<Socket>::GetInstance().OverrideItemIf(TEST_FD, nullptr, raw.Get()));
 
     EXPECT_EQ(0, UB_API_WRAP(listen)(TEST_FD, 128));
     EXPECT_EQ(1, g_handshakeOptSetsockoptCalls);
