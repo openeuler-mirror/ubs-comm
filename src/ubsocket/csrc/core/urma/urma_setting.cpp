@@ -100,7 +100,7 @@ TxPlanMode UrmaSetting::UBS_TX_PLAN_MODE = TxPlanMode::AUTO;
 uint32_t UrmaSetting::UBS_TX_MERGE_MAX_IOVCNT =
     8; /* merge 模式: writev iov 个数下限, 小于则跳过 merge 回退 threshold 原始流程 */
 uint32_t UrmaSetting::UBS_RX_MAX_IN_FLIGHT =
-    256; /* rx reorder window bound; must exceed max ctrl msgs per send_buf (cap/alloc_unit) or the overflow path drops events */
+    1024; /* rx reorder window bound; must exceed max ctrl msgs per send_buf (cap/alloc_unit) or the overflow path drops events */
 /* Flow control defaults to rx_fc (all connections' in-flight READ WRs share one credit pool);
  * opt out with UBS_FLOW_CONTROL=none. Auto-disabled with a warning under busy_poll, where the
  * poller never blocks and therefore cannot be woken. */
