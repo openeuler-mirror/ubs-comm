@@ -946,6 +946,27 @@ void UrmaSockContinuousBuf::ReleaseAllLaterNodes() noexcept
     later_release_node_count.fetch_sub(count, std::memory_order_relaxed);
 }
 
+void UrmaSockContinuousBuf::DeferRelease(uint64_t offset, uint64_t size) noexcept
+{
+    uint64_t real_offset = offset;
+    uint64_t real_size = size;
+    if (UNLIKELY(offset == 0)) {
+        real_offset = wrap_end_offset_.exchange(0U, std::memory_order_relaxed);
+        if (real_offset != 0) {
+            real_size += (capacity_ - real_offset);
+        }
+    }
+    AddLaterReleaseNode(real_offset, real_size);
+}
+
+void UrmaSockContinuousBuf::FlushDeferredReleases() noexcept
+{
+    if (later_release_node_count.load(std::memory_order_relaxed) == 0) {
+        return;
+    }
+    ReleaseAllLaterNodes();
+}
+
 } // namespace urma
 } // namespace ubs
 } // namespace ock

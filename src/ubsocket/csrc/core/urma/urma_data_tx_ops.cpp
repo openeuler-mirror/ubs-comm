@@ -386,7 +386,7 @@ ssize_t UrmaTxOps::WriteInline(const SocketPtr &sock, const iovec *iov, int iovc
     const size_t payload_capacity = static_cast<size_t>(real_size) - URMA_INLINE_MESSAGE_CTRL_COST;
     const size_t payload_len = (total < payload_capacity) ? total : payload_capacity;
     if (UNLIKELY(payload_len == 0)) {
-        send_ctx->buf->Release(buf_offset, real_size);
+        send_ctx->buf->DeferRelease(buf_offset, real_size);
         ClearWritableIfBlocked(sock);
         errno = EAGAIN;
         return -1;
@@ -447,7 +447,7 @@ ssize_t UrmaTxOps::WriteInline(const SocketPtr &sock, const iovec *iov, int iovc
         /* Clear the in-flight flag before Release: a stale sentinel value left behind
          * after slot reuse would fool the ack's null-check */
         req->head.user_ctx = 0;
-        send_ctx->buf->Release(buf_offset, real_size);
+        send_ctx->buf->DeferRelease(buf_offset, real_size);
         UBS_SLOG_ERR("[URMA_API] Urma post write_imm for seq_no: " << seq_no << " return " << urma_ret);
         ClearWritableIfBlocked(sock);
         errno = EAGAIN;
@@ -574,7 +574,7 @@ ssize_t UrmaTxOps::WriteZeroCopy(const SocketPtr &sock, const iovec *iov, int io
             UBS_SLOG_ERR("WriteZeroCopy: local target seg is null, block_size_mb="
                          << std::dec << (allocator->get_block_size() >> 20U));
             head->user_ctx = 0;
-            send_ctx->buf->Release(buf_offset, need_size);
+            send_ctx->buf->DeferRelease(buf_offset, need_size);
             errno = EINVAL;
             delete block_refs_ptr;
             ClearWritableIfBlocked(sock);
@@ -609,7 +609,7 @@ ssize_t UrmaTxOps::WriteZeroCopy(const SocketPtr &sock, const iovec *iov, int io
         /* Post failure never produces an ack: clear the in-flight flag before Release so
          * a stale pointer left after slot reuse cannot be misjudged by a later ack */
         head->user_ctx = 0;
-        send_ctx->buf->Release(buf_offset, need_size);
+        send_ctx->buf->DeferRelease(buf_offset, need_size);
         UBS_SLOG_ERR("[URMA_API] Urma post write_imm for seq: " << seq_no << " return " << urma_ret);
         errno = EAGAIN;
         for (uint32_t i = 0; i < valid_count; i++) {
@@ -754,7 +754,7 @@ ssize_t UrmaTxOps::WriteCompose(const SocketPtr &sock, const iovec *iov, int iov
 
     ComposeEncodeCtx enc{dst, dst + sizeof(UrmaMessageHead), head, allocator, urma_sock->GetContext(), &block_refs};
     if (UNLIKELY(!EncodeComposeSlices(enc, iov, iovcnt))) {
-        send_ctx->buf->Release(buf_offset, alloc_size);
+        send_ctx->buf->DeferRelease(buf_offset, alloc_size);
         delete block_refs_ptr;
         ClearWritableIfBlocked(sock);
         errno = EINVAL;
@@ -786,7 +786,7 @@ ssize_t UrmaTxOps::FinishComposeSend(const SocketPtr &sock, UrmaSocket *urma_soc
          * a stale pointer left after slot reuse cannot be misjudged by a later ack */
         head->user_ctx = 0;
         if (send_ctx != nullptr && send_ctx->buf != nullptr) {
-            send_ctx->buf->Release(buf_offset, alloc_size);
+            send_ctx->buf->DeferRelease(buf_offset, alloc_size);
         }
         if (block_refs_ptr != nullptr) {
             for (auto &ref : *block_refs_ptr) {

@@ -827,6 +827,7 @@ void UrmaSocket::ReleasePendingTxMsgs() noexcept
     if (send_ctx == nullptr || send_ctx->buf == nullptr || send_ctx->addr == 0) {
         return;
     }
+    send_ctx->buf->FlushDeferredReleases();
     const uint64_t chunk = UrmaSockBuf::kChunkSize;
     const uint64_t cap_mask = send_ctx->buf->Capacity() - 1;
     uint64_t pos = 0;
