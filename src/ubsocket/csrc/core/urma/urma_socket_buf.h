@@ -66,6 +66,25 @@ public:
     virtual void Release(uint64_t offset, uint64_t size) noexcept = 0;
 
     /**
+     * @brief Defer a release from a non-reclaimer thread; the reclaimer reclaims it later.
+     *        Default releases immediately for allocators without a deferred queue.
+     */
+    virtual void DeferRelease(uint64_t offset, uint64_t size) noexcept
+    {
+        Release(offset, size);
+    }
+
+    /**
+     * @brief Reclaim every slot queued by DeferRelease (reclaimer path)
+     *
+     * Must run on the single reclaimer thread, or on a quiesced teardown context where
+     * no concurrent reclaimer exists.
+     */
+    virtual void FlushDeferredReleases() noexcept
+    {
+    }
+
+    /**
      * @brief Query available space (called by allocator)
      * @return Allocatable byte count
      */
@@ -342,6 +361,8 @@ public:
     bool Allocate(uint64_t size, uint64_t &offset) noexcept override;
     uint64_t Allocate(uint64_t min_size, uint64_t max_size, uint64_t &offset) noexcept override;
     void Release(uint64_t offset, uint64_t size) noexcept override;
+    void DeferRelease(uint64_t offset, uint64_t size) noexcept override;
+    void FlushDeferredReleases() noexcept override;
     uint64_t StatAvailable() const noexcept override
     {
         return base_->StatAvailable();
