@@ -783,14 +783,73 @@ void UrmaBackend::LogInvalidFd(int fd, Socket *sock, const char *site) noexcept
     UBS_VLOG_ERR("socket is invalid for fd: %d (site=%s)", fd, site);
 }
 
+void UrmaBackend::TryBreakConnection(UrmaSocket &sock, const urma_cr_t &cr, bool cool_down_port)
+{
+    if (!sock.LinkSwitchEnable()) {
+        UBS_VLOG_ERR("skip breaking connection with link switching disabled: fd=%d, status=%u, user_ctx=0x%lx, "
+                     "op_code=%u, local_id=%u, flag=0x%hhx",
+                     sock.Fd(), static_cast<unsigned>(cr.status), cr.user_ctx, static_cast<unsigned>(cr.opcode),
+                     cr.local_id, cr.flag.value);
+        return;
+    }
+    if (sock.State() == SocketState::SOCK_STAT_BROKEN) {
+        UBS_VLOG_DEBUG("skip breaking an already broken connection: fd=%d, status=%u", sock.Fd(),
+                       static_cast<unsigned>(cr.status));
+        return;
+    }
+
+    bool port_cooled = false;
+    if (cool_down_port) {
+        auto ctx = sock.GetContext();
+        if (ctx != nullptr) {
+            ctx->RecordPortError(cr.status);
+            port_cooled = true;
+        } else {
+            UBS_VLOG_WARN("break connection without port cooling: context is null, fd=%d, status=%u", sock.Fd(),
+                          static_cast<unsigned>(cr.status));
+        }
+    }
+
+    if (sock.create_type_ == SOCK_CREATE_TYPE_CONNECT) {
+        RecordBrokenConn(sock.GetPeerAddrId(), sock.GetConnId());
+    }
+    sock.State(SocketState::SOCK_STAT_BROKEN);
+    if (!sock.FdDuplicated()) {
+        LibcApi::shutdown(sock.Fd(), SHUT_RD);
+    }
+    sock.NotifySocketReadable();
+    UBS_VLOG_ERR("connection broken: fd=%d, conn_id=%lu, status=%u, user_ctx=0x%lx, local_id=%u, "
+                 "op_code=%u, flag=0x%hhx, port_cooled=%d",
+                 sock.Fd(), static_cast<unsigned long>(sock.GetConnId()), static_cast<unsigned>(cr.status), cr.user_ctx,
+                 cr.local_id, static_cast<unsigned>(cr.opcode), cr.flag.value, static_cast<int>(port_cooled));
+}
+
 void UrmaBackend::HandleErrorCqe(urma_cr_t *cr)
 {
-    int sock_fd = -1;
-    if (cr->user_ctx != 0) {
-        sock_fd = static_cast<int>(SenderCRContext{cr->user_ctx}.fd);
+    if (cr->status == URMA_CR_WR_FLUSH_ERR_DONE || cr->status == URMA_CR_WR_SUSPEND_DONE) {
+        // Hardware constructs a fake CQE, and user_ctx is invalid.
+        UBS_VLOG_DEBUG("handle error cr for flush/suspend done: status=%u, user_ctx=0x%lx, op_code=%u, flag=0x%hhx",
+                       cr->status, cr->user_ctx, cr->opcode, cr->flag.value);
+        return;
     }
+
+    int sock_fd = -1;
+    uint8_t cqe_gen = 0;
+    if (cr->user_ctx != 0) {
+        SenderCRContext tmp_ctx{cr->user_ctx};
+        sock_fd = static_cast<int>(tmp_ctx.fd);
+        cqe_gen = tmp_ctx.gen;
+    } else {
+        if (cr->flag.bs.s_r == 1 && (cr->opcode == URMA_CR_OPC_WRITE_WITH_IMM || cr->opcode == URMA_CR_OPC_SEND_WITH_IMM)) {
+            const WriteImmData imm{cr->imm_data};
+            sock_fd = static_cast<int>(imm.ubsocket.fd);
+            cqe_gen = static_cast<uint8_t>(imm.ubsocket.gen);
+        }
+    }
+
     if (sock_fd < 0) {
-        UBS_VLOG_TRACE("error cr has no valid user_ctx, skip notify: status=%u", cr->status);
+        UBS_VLOG_WARN("error cr has no valid fd, skip notify: status=%u, user_ctx=0x%lx, op_code=%u, flag=0x%hhx",
+                       cr->status, cr->user_ctx, cr->opcode, cr->flag.value);
         return;
     }
 
@@ -807,32 +866,36 @@ void UrmaBackend::HandleErrorCqe(urma_cr_t *cr)
     }
 
     auto urma_sock = RefStaticCastToRaw<UrmaSocket>(sock);
-    SenderCRContext cr_context{cr->user_ctx}; /* 错误 CQE 的 sender 上下文（type/fd/seq_no/gen） */
-    if (UNLIKELY(cr_context.gen != urma_sock->CqeGeneration())) {
+    if (UNLIKELY(cqe_gen != urma_sock->CqeGeneration())) {
         /* 上一连接的晚到错误 CQE 属预期内 (fd 复用/teardown flush): 不污染新 socket 状态,
          * TRACE 级避免风暴刷屏 */
-        UBS_VLOG_WARN("drop stale error cqe for fd(%d) gen mismatch: ctx_gen=%u cur_gen=%u status=%u", sock_fd,
-                      static_cast<unsigned>(cr_context.gen), static_cast<unsigned>(urma_sock->CqeGeneration()),
+        UBS_VLOG_TRACE("drop stale error cqe for fd(%d) gen mismatch: ctx_gen=%u cur_gen=%u status=%u", sock_fd,
+                      static_cast<unsigned>(cqe_gen), static_cast<unsigned>(urma_sock->CqeGeneration()),
                       static_cast<unsigned>(cr->status));
         return;
     }
-    if (cr_context.type == KEEP_ALIVE_PROBE) {
-        // no need switch route for keep_alive probe
-        UBS_VLOG_WARN("handle error cr for keepalive probe: status=%u, user_ctx=0x%lx, op_code=%u, flag=0x%hhx",
-                      cr->status, cr->user_ctx, cr->opcode, cr->flag.value);
-        return;
-    }
-    if (cr_context.type == READ_DATA_REQUEST && cr->flag.bs.s_r == 0) {
-        /*
-         * A failed READ batch never produces DataReadFinished: tear the chain down here
-         * and return its batch credits, otherwise process-level READ credits leak forever
-         * and starve every large-message connection in the end.
-         */
-        auto *rx_ops = urma_sock->GetUrmaRxOps();
-        if (rx_ops != nullptr) {
-            rx_ops->FcAbortRead(cr_context.seq_no);
+
+    if (cr->flag.bs.s_r == 0) {
+        SenderCRContext cr_context{cr->user_ctx};
+        if (cr_context.type == KEEP_ALIVE_PROBE) {
+            // no need switch route for keep_alive probe
+            UBS_VLOG_WARN("handle error cr for keepalive probe: status=%u, user_ctx=0x%lx, op_code=%u, flag=0x%hhx",
+                        cr->status, cr->user_ctx, cr->opcode, cr->flag.value);
+            return;
+        }
+        if (cr_context.type == READ_DATA_REQUEST) {
+            /*
+            * A failed READ batch never produces DataReadFinished: tear the chain down here
+            * and return its batch credits, otherwise process-level READ credits leak forever
+            * and starve every large-message connection in the end.
+            */
+            auto *rx_ops = urma_sock->GetUrmaRxOps();
+            if (rx_ops != nullptr) {
+                rx_ops->FcAbortRead(cr_context.seq_no);
+            }
         }
     }
+
     if (cr->flag.bs.s_r != 0 && (cr->opcode == URMA_CR_OPC_WRITE_WITH_IMM || cr->opcode == URMA_CR_OPC_SEND_WITH_IMM)) {
         /* 无 jetty (fd 复用尚未建链 / 资源已并发销毁) 时跳过 recv WR 回填, 后续错误状态处理照常 */
         if (LIKELY(urma_sock->JettyReady())) {
@@ -844,99 +907,32 @@ void UrmaBackend::HandleErrorCqe(urma_cr_t *cr)
     switch (cr->status) {
         case URMA_CR_SUCCESS:
             break;
-        // case need switch route with port cooling status 2/4/9
+        // switch route with port cooling status 2/4/9
         case URMA_CR_LOC_LEN_ERR:
         case URMA_CR_LOC_ACCESS_ERR:
-        case URMA_CR_ACK_TIMEOUT_ERR: {
-            if (!urma_sock->LinkSwitchEnable()) {
-                UBS_VLOG_ERR("handle error cr: status=%u, user_ctx=0x%lx, op_code=%u, flag=0x%hhx, fd: %d", cr->status,
-                             cr->user_ctx, cr->opcode, cr->flag.value, sock_fd);
-                break;
-            }
-            if (urma_sock->State() == SocketState::SOCK_STAT_BROKEN) {
-                UBS_VLOG_TRACE("handle error cr success: status=%u, user_ctx=0x%lx, op_code=%u, flag=0x%hhx, fd=%d, "
-                               "sender_type=%d",
-                               cr->status, cr->user_ctx, cr->opcode, cr->flag.value, sock_fd,
-                               static_cast<int>(cr_context.type));
-                break;
-            }
-            /* 局部持有 Ref 快照: 判空与 RecordPortError 针对同一对象, Ref 拷贝自带保活 */
-            auto ctx = urma_sock->GetContext();
-            if (ctx == nullptr) {
-                /* 资源已并发销毁 (DestroyUrmaResources 置空 context_ 但对象仍在 ArraySet):
-                 * 只留日志不做状态推进, 避免 RecordPortError 空指针 */
-                UBS_VLOG_TRACE("handle error cr for fd(%d) without context, skip port error: status=%u", sock_fd,
-                               cr->status);
-                break;
-            }
-            ctx->RecordPortError(cr->status);
-            if (urma_sock->create_type_ == SOCK_CREATE_TYPE_CONNECT) {
-                UrmaBackend::Instance().RecordBrokenConn(urma_sock->GetPeerAddrId(), urma_sock->GetConnId());
-            }
-            urma_sock->State(SocketState::SOCK_STAT_BROKEN);
-            if (!urma_sock->FdDuplicated()) {
-                LibcApi::shutdown(urma_sock->Fd(), SHUT_RD);
-            }
-            urma_sock->NotifySocketReadable();
-            UBS_VLOG_WARN("handle error cr for channel broken: status=%u, user_ctx=0x%lx, op_code=%u, flag=0x%hhx, "
-                          "fd=%d, sender_type=%d, conn_id=%lu, seqNo=%u",
-                          cr->status, cr->user_ctx, cr->opcode, cr->flag.value, sock_fd,
-                          static_cast<int>(cr_context.type), (unsigned long)urma_sock->GetConnId(),
-                          static_cast<unsigned>(cr_context.seq_no));
+        case URMA_CR_ACK_TIMEOUT_ERR:
+            TryBreakConnection(*urma_sock, *cr, true);
             break;
-        }
-
-        // case need broken channel without port cooling status 8/10/15
-        case URMA_CR_REM_ACCESS_ABORT_ERR:
-        case URMA_CR_RNR_RETRY_CNT_EXC_ERR:
-        case URMA_CR_LOC_DATA_POISON: {
-            if (!urma_sock->LinkSwitchEnable()) {
-                UBS_VLOG_ERR("handle error cr: status=%u, user_ctx=0x%lx, op_code=%u, flag=0x%hhx, fd: %d", cr->status,
-                             cr->user_ctx, cr->opcode, cr->flag.value, sock_fd);
-                break;
-            }
-            if (urma_sock->State() == SocketState::SOCK_STAT_BROKEN) {
-                UBS_VLOG_TRACE("handle error cr success: status=%u, user_ctx=0x%lx, op_code=%u, flag=0x%hhx, fd=%d, sender_type=%d", cr->status,
-                               cr->user_ctx, cr->opcode, cr->flag.value, sock_fd, static_cast<int>(cr_context.type));
-                break;
-            }
-            if (urma_sock->create_type_ == SOCK_CREATE_TYPE_CONNECT) {
-                UrmaBackend::Instance().RecordBrokenConn(urma_sock->GetPeerAddrId(), urma_sock->GetConnId());
-            }
-            urma_sock->State(SocketState::SOCK_STAT_BROKEN);
-            LibcApi::shutdown(urma_sock->Fd(), SHUT_RD);
-            urma_sock->NotifySocketReadable();
-            UBS_VLOG_WARN("handle error cr for channel broken: status=%u, user_ctx=0x%lx, op_code=%u, flag=0x%hhx, "
-                          "fd=%d, sender_type=%d, conn_id=%lu, seqNo=%u",
-                          cr->status, cr->user_ctx, cr->opcode, cr->flag.value, sock_fd,
-                          static_cast<int>(cr_context.type), (unsigned long)urma_sock->GetConnId(),
-                          static_cast<unsigned>(cr_context.seq_no));
-            break;
-        }
-
-        /* connection-level error: reset the socket, inject HUP|RDHUP and release waiters
-         * 日志级别按 status 分组: 远端类错误 E / flush 完成类 T / 本地与未知类 W */
-        case URMA_CR_WR_FLUSH_ERR:
-        case URMA_CR_WR_SUSPEND_DONE:
-        case URMA_CR_WR_FLUSH_ERR_DONE:
-            UBS_VLOG_TRACE("handle error cr: status=%u, user_ctx=0x%lx, op_code=%u, flag=0x%hhx", cr->status,
-                           cr->user_ctx, cr->opcode, cr->flag.value);
-            break;
-
+        // broken channel without port cooling status 1/3/5/6/7/8/10/11/14/15/16
+        case URMA_CR_UNSUPPORTED_OPCODE_ERR:
+        case URMA_CR_LOC_OPERATION_ERR:
         case URMA_CR_REM_RESP_LEN_ERR:
         case URMA_CR_REM_UNSUPPORTED_REQ_ERR:
         case URMA_CR_REM_OPERATION_ERR:
-        case URMA_CR_REM_DATA_POISON:
-            UBS_VLOG_ERR("handle error cr: status=%u, user_ctx=0x%lx, op_code=%u, flag=0x%hhx", cr->status,
-                         cr->user_ctx, cr->opcode, cr->flag.value);
-            break;
-
-        case URMA_CR_LOC_OPERATION_ERR:
-        case URMA_CR_UNSUPPORTED_OPCODE_ERR:
+        case URMA_CR_REM_ACCESS_ABORT_ERR:
+        case URMA_CR_RNR_RETRY_CNT_EXC_ERR:
+        case URMA_CR_WR_FLUSH_ERR:
         case URMA_CR_WR_UNHANDLED:
+        case URMA_CR_LOC_DATA_POISON:
+        case URMA_CR_REM_DATA_POISON:
+            TryBreakConnection(*urma_sock, *cr, false);
+            break;
+        // Flush/suspend done CQEs are handled before looking up the socket.
         default:
-            UBS_VLOG_WARN("handle error cr: status=%u, user_ctx=0x%lx, op_code=%u, flag=0x%hhx", cr->status,
-                          cr->user_ctx, cr->opcode, cr->flag.value);
+            UBS_VLOG_WARN("skip breaking connection for unknown CQE status: fd=%d, status=%u, user_ctx=0x%lx, "
+                          "op_code=%u, local_id=%u, flag=0x%hhx",
+                          sock_fd, static_cast<unsigned>(cr->status), cr->user_ctx, static_cast<unsigned>(cr->opcode),
+                          cr->local_id, cr->flag.value);
             break;
     }
 }
@@ -1029,8 +1025,7 @@ Result UrmaBackend::HandleCqe(uint32_t flags, int cr_count, urma_cr_t *cr)
             if (UNLIKELY(gen != urma_sock->CqeGeneration())) {
                 /* fd 复用后世代不同: 丢弃上一连接的晚到 WRITE_WITH_IMM CQE */
                 UBS_VLOG_WARN("drop recv-imm cqe for fd(%d) gen mismatch: ctx_gen=%u cur_gen=%u", fd,
-                              static_cast<unsigned>(gen),
-                              static_cast<unsigned>(urma_sock->CqeGeneration()));
+                              static_cast<unsigned>(gen), static_cast<unsigned>(urma_sock->CqeGeneration()));
                 continue;
             }
             urma_sock->PostEmptyRecvWorkerRecords();
