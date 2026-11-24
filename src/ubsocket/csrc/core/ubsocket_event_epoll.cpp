@@ -24,6 +24,11 @@ namespace ubs {
 std::unordered_map<int, EpollMapperPtr> g_socket_epoll_mappers{};
 u_rw_lock_t *g_socket_epoll_lock = nullptr;
 
+void InitSocketEpollMappers()
+{
+    g_socket_epoll_mappers.reserve(EPOLL_MAP_INITIAL_CAPACITY);
+}
+
 EpollMapperPtr GetSocketEpollMapper(int socket_fd)
 {
     ReadLocker s_lock(g_socket_epoll_lock);

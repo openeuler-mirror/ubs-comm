@@ -143,6 +143,7 @@ UBS_API int ubsocket_init(u_init_options_t *options)
         errno = ENOMEM;
         return -1;
     }
+    InitSocketEpollMappers();
     ArraySet<EventPoll>::GetInstance().Init();
 
     /* step5: backend init */
