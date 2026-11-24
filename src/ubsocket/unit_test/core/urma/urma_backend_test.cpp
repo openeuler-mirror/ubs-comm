@@ -117,7 +117,10 @@ protected:
         /* 生产路径由 ubsocket_init 注册锁 ops；UT 直接驱动 UnInitInner 时必须自行注册，
          * 否则 UrmaTargetJettyTable 构造里的 RW_LOCK_OPS.create 是空函数指针（SIGSEGV） */
         LockRegistry::RegisterDefaultOps();
-        ArraySet<Socket>::GetInstance().Init();
+        ASSERT_EQ(0, ArraySet<Socket>::GetInstance().Init());
+        ASSERT_EQ(UBS_OK, LibcApi::Load());
+        savedClose_ = LibcApi::close_ptr;
+        savedDup3_ = LibcApi::dup3_ptr;
         UrmaApi::urma_init_ptr = MockInit;
         UrmaApi::urma_uninit_ptr = MockUninit;
         UrmaApi::urma_register_log_func_ptr = MockRegisterLog;
@@ -136,10 +139,23 @@ protected:
         backend_->alive_manager_ = nullptr;
         backend_->ClearPendingClose();
         backend_->broken_conns_.clear();
+        LibcApi::close_ptr = savedClose_;
+        LibcApi::dup3_ptr = savedDup3_;
+        CloseDevNullFd();
         GlobalMockObject::verify();
     }
 
+    void CloseDevNullFd()
+    {
+        if (backend_->dev_null_fd_ >= 0) {
+            EXPECT_EQ(0, ::close(backend_->dev_null_fd_));
+            backend_->dev_null_fd_ = -1;
+        }
+    }
+
     UrmaBackend *backend_{nullptr};
+    close_api savedClose_ = nullptr;
+    dup3_api savedDup3_ = nullptr;
 };
 
 TEST_F(UrmaBackendTest, UrmaCore_InitFailureSuccessAndUninit)
@@ -803,6 +819,7 @@ TEST_F(UrmaBackendTest, FullInitCleansUpForEveryFailedUpperLayerStage)
         MOCKER_CPP(&UrmaBackend::UnInitInner).expects(once());
         EXPECT_EQ(UBS_ERROR, backend_->Init(false));
         GlobalMockObject::verify();
+        CloseDevNullFd();
     }
 }
 

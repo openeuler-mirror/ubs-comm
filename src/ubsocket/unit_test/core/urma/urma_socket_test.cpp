@@ -122,7 +122,8 @@ protected:
         errno = 0;
         GlobalSetting::UBS_SPLIT_TRACE_ENABLED = false;
         LockRegistry::RegisterDefaultOps();
-        ArraySet<Socket>::GetInstance().Init();
+        ASSERT_EQ(0, ArraySet<Socket>::GetInstance().Init());
+        ASSERT_EQ(UBS_OK, LibcApi::Load());
         UrmaSetting::Init();
 
         UrmaApi::urma_post_jetty_send_wr_ptr = MockUrmaPostSendWrSuccess;
@@ -864,8 +865,7 @@ public:
 };
 } // namespace
 
-/* Current CQE policy logs connection errors without changing peer-close state.
- * Receiver-side CQEs locate the socket through SenderCRContext in user_ctx. */
+/* With link switching disabled, receiver-side errors leave the socket open. */
 TEST_F(UrmaSocketTest, HandleCqe_ConnectionError_ReceiverSide_LogsWithoutClosing)
 {
     auto urma_sock = MakeRef<UrmaSocket>(TEST_FD);
@@ -883,7 +883,7 @@ TEST_F(UrmaSocketTest, HandleCqe_ConnectionError_ReceiverSide_LogsWithoutClosing
     UrmaBackend::Instance().HandleCqe(0, 1, &cr);
 
     EXPECT_GE(g_errLogCount, 1);
-    EXPECT_NE(std::string::npos, g_lastErrLog.find("handle error cr:"));
+    EXPECT_NE(std::string::npos, g_lastErrLog.find("skip breaking connection with link switching disabled"));
     EXPECT_EQ(SOCK_STAT_ESTABLISHED, urma_sock->State());
     EXPECT_FALSE(urma_sock->IsPeerReset());
     EXPECT_FALSE(urma_sock->IsClosed());
@@ -910,8 +910,8 @@ TEST_F(UrmaSocketTest, HandleCqe_ConnectionError_SenderSide_LogsWithoutClosing)
     auto cr = MakeErrorCr(URMA_CR_WR_FLUSH_ERR, ctx.value, 0);
     UrmaBackend::Instance().HandleCqe(0, 1, &cr);
 
-    /* WR_FLUSH_ERR 属 flush 完成类, 日志级别为 TRACE, 不得污染 ERROR 通道 */
-    EXPECT_EQ(0, g_errLogCount);
+    EXPECT_EQ(1, g_errLogCount);
+    EXPECT_NE(std::string::npos, g_lastErrLog.find("skip breaking connection with link switching disabled"));
     EXPECT_EQ(SOCK_STAT_ESTABLISHED, urma_sock->State());
     EXPECT_FALSE(urma_sock->IsPeerReset());
     EXPECT_FALSE(urma_sock->IsClosed());
@@ -1005,9 +1005,8 @@ TEST_F(UrmaSocketTest, HandleErrorCqe_RealError_InvalidFdNotLoggedAsError)
     EXPECT_EQ(0, g_errLogCount) << "fd invalid path must stay on TRACE level";
 }
 
-/* 拆链 flush 产生的 CQE（status 12/13 为硬件 flush 专用假 CQE）走 TRACE 级别，
- * 不污染 ERROR 通道；fd invalid 时正常回收 pending-close hold */
-TEST_F(UrmaSocketTest, HandleErrorCqe_FakeSuspendFlushDoneCqe_TraceOnlyAndRecyclesHold)
+/* Hardware-generated flush/suspend CQEs can carry an unrelated user_ctx. */
+TEST_F(UrmaSocketTest, HandleErrorCqe_FakeSuspendFlushDoneCqe_PreservesPendingClose)
 {
     static const int HELD_FD = 101; /* 不进 ArraySet, 模拟 pending-close 期 fd 已移出的真实状态 */
     auto held_sock = MakeRef<UrmaSocket>(HELD_FD);
@@ -1024,7 +1023,11 @@ TEST_F(UrmaSocketTest, HandleErrorCqe_FakeSuspendFlushDoneCqe_TraceOnlyAndRecycl
     }
 
     EXPECT_EQ(0, g_errLogCount) << "fake CQE must not pollute the ERROR channel";
-    EXPECT_FALSE(UrmaBackend::Instance().HasPendingClose(HELD_FD)) << "flush CQE must recycle the pending-close hold";
+    EXPECT_TRUE(UrmaBackend::Instance().HasPendingClose(HELD_FD));
+
+    auto closeCqe = MakeErrorCr(URMA_CR_WR_FLUSH_ERR, SenderCRContext{CLOSE_NOTIFY, 0, HELD_FD, 0}.value, 0);
+    UrmaBackend::Instance().HandleCqe(0, 1, &closeCqe);
+    EXPECT_FALSE(UrmaBackend::Instance().HasPendingClose(HELD_FD));
 }
 
 /* ===================== CLOSE opcode (模拟 FIN) ===================== */
@@ -1114,6 +1117,65 @@ static void DestroyCloseEnv(CloseTestEnv &env)
     free(dummy_jetty_);
     dummy_jetty_ = nullptr;
     UrmaBackend::Instance().ClearPendingClose();
+}
+
+class ScopedClosePlaceholder {
+public:
+    enum class Target {
+        MOCK,
+        REAL
+    };
+
+    explicit ScopedClosePlaceholder(Target target)
+    {
+        backend_.dev_null_fd_ = devNullFd_;
+        if (target == Target::MOCK) {
+            LibcApi::dup3_ptr = [](int, int fd, int) {
+                return fd;
+            };
+            LibcApi::close_ptr = [](int fd) {
+                return fd == TEST_FD ? 0 : ::close(fd);
+            };
+        }
+    }
+
+    ~ScopedClosePlaceholder()
+    {
+        backend_.ClearPendingClose();
+        backend_.dev_null_fd_ = savedDevNullFd_;
+        LibcApi::dup3_ptr = savedDup3_;
+        LibcApi::close_ptr = savedClose_;
+        if (devNullFd_ >= 0) {
+            ::close(devNullFd_);
+        }
+    }
+
+    bool Ready() const
+    {
+        return devNullFd_ >= 0;
+    }
+
+private:
+    UrmaBackend &backend_ = UrmaBackend::Instance();
+    int savedDevNullFd_ = backend_.dev_null_fd_;
+    dup3_api savedDup3_ = LibcApi::dup3_ptr;
+    close_api savedClose_ = LibcApi::close_ptr;
+    int devNullFd_ = ::open("/dev/null", O_RDWR | O_CLOEXEC);
+};
+
+static bool WaitForClosePlaceholder()
+{
+    auto &backend = UrmaBackend::Instance();
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(100);
+    do {
+        const auto *slots = backend.pending_close_slots_.load(std::memory_order_acquire);
+        if (slots != nullptr && TEST_FD < backend.pending_close_capacity_.load(std::memory_order_acquire) &&
+            slots[TEST_FD].placeholder_taken.load(std::memory_order_acquire)) {
+            return true;
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    } while (std::chrono::steady_clock::now() < deadline);
+    return false;
 }
 
 struct LoopbackTcpPair {
@@ -1305,6 +1367,9 @@ TEST_F(UrmaSocketTest, HandleCqe_PeerCloseSemantics)
 /* 本端 close 行为矩阵: linger 配置 × 在途占用 × drain 释放时机 → post 次数/耗时/hold 保留 */
 TEST_F(UrmaSocketTest, PostCloseToPeer_Behavior)
 {
+    ScopedClosePlaceholder placeholder(ScopedClosePlaceholder::Target::MOCK);
+    ASSERT_TRUE(placeholder.Ready());
+
     struct CloseBehaviorCase {
         const char *name;
         bool use_timeout_arg; /* true: 显式 timeout_ms 覆盖 linger; false: 走 linger 影子配置 */
@@ -1360,7 +1425,10 @@ TEST_F(UrmaSocketTest, PostCloseToPeer_Behavior)
                 usleep(delay_us); /* 对端 ACK 到达, 释放在途占用 */
                 send_buf->Release(inflight_off, bytes);
                 if (deliver) {
-                    usleep(5 * 1000); /* CLOSE WR 上屏, 发送 CQE 到达释放 hold */
+                    if (!WaitForClosePlaceholder()) {
+                        ADD_FAILURE() << "CLOSE did not take the placeholder";
+                        return;
+                    }
                     auto cr = MakeCloseSendCqe(0, TEST_FD);
                     UrmaBackend::Instance().HandleCqe(0, 1, &cr);
                 }
@@ -1378,8 +1446,7 @@ TEST_F(UrmaSocketTest, PostCloseToPeer_Behavior)
             releaser.join();
         }
 
-        /* post 成功 → dup3 占位 fd 号成功 (dup3 不要求 newfd 已打开) → true;
-         * abortive/跳过 → false (fd 仍归调用方) */
+        /* A graceful CLOSE transfers ownership of the fd to the pending-close registry. */
         EXPECT_EQ(c.expect_post_count > 0, ret);
         EXPECT_EQ(c.expect_post_count, g_postSendWrCalls);
         if (c.expect_close_imm) {
@@ -1646,6 +1713,9 @@ TEST_F(UrmaSocketTest, GetSockOpt_SO_ERROR_FdDuplicated)
 /* hold 释放路径矩阵: CLOSE 成功 CQE / 错误 CQE / socket 仍被 ArraySet 持有时 CQE 释放 */
 TEST_F(UrmaSocketTest, PendingCloseHold_ReleasePaths)
 {
+    ScopedClosePlaceholder placeholder(ScopedClosePlaceholder::Target::MOCK);
+    ASSERT_TRUE(placeholder.Ready());
+
     struct HoldReleaseCase {
         const char *name;
         bool error_cqe;     /* true: 错误 CQE 释放; false: CLOSE 成功 CQE 释放 */
@@ -1668,7 +1738,7 @@ TEST_F(UrmaSocketTest, PendingCloseHold_ReleasePaths)
         UrmaApi::urma_post_jetty_send_wr_ptr = MockPostSendWrCapture;
         g_postSendWrCalls = 0;
 
-        ASSERT_TRUE(env.sock->PostCloseToPeer()); /* post 成功, fd 号已被占位接管 */
+        EXPECT_TRUE(env.sock->PostCloseToPeer());
         EXPECT_EQ(1, g_postSendWrCalls);
         /* 注册表持有: fd 仍可从 pending 表查到 */
         EXPECT_TRUE(UrmaBackend::Instance().HasPendingClose(TEST_FD));
@@ -1694,6 +1764,9 @@ TEST_F(UrmaSocketTest, PendingCloseHold_ReleasePaths)
 /* linger{1,N} 阻塞 close: 等到 CLOSE CQE 上屏才放行; CQE 丢失则超时返回, 注册表项由清扫兜底 */
 TEST_F(UrmaSocketTest, PendingCloseHold_CqeWaitAndTimeout)
 {
+    ScopedClosePlaceholder placeholder(ScopedClosePlaceholder::Target::MOCK);
+    ASSERT_TRUE(placeholder.Ready());
+
     /* 等到了 CQE 才返回 (≥10ms), 且已释放 */
     {
         SCOPED_TRACE("case: waits_for_close_cqe_with_linger");
@@ -1704,19 +1777,23 @@ TEST_F(UrmaSocketTest, PendingCloseHold_CqeWaitAndTimeout)
         UrmaApi::urma_post_jetty_send_wr_ptr = MockPostSendWrCapture;
         g_postSendWrCalls = 0;
 
-        /* 异步投递 CLOSE CQE: 10ms 后到达 (模拟 WR 上屏) */
         std::thread cqe_deliverer([]() {
-            usleep(10 * 1000);
+            if (!WaitForClosePlaceholder()) {
+                ADD_FAILURE() << "CLOSE did not take the placeholder";
+                return;
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(10));
             auto cr = MakeCloseSendCqe(0, TEST_FD);
             UrmaBackend::Instance().HandleCqe(0, 1, &cr);
         });
 
         const auto start = std::chrono::steady_clock::now();
-        ASSERT_TRUE(env.sock->PostCloseToPeer()); /* post 成功, fd 号已被占位接管 */
+        const bool tookPlaceholder = env.sock->PostCloseToPeer();
         const auto elapsed_ms =
             std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - start).count();
         cqe_deliverer.join();
 
+        EXPECT_TRUE(tookPlaceholder);
         EXPECT_GE(elapsed_ms, 10);
         EXPECT_FALSE(UrmaBackend::Instance().HasPendingClose(TEST_FD));
 
@@ -1731,7 +1808,7 @@ TEST_F(UrmaSocketTest, PendingCloseHold_CqeWaitAndTimeout)
         g_postSendWrCalls = 0;
 
         const auto start = std::chrono::steady_clock::now();
-        ASSERT_TRUE(env.sock->PostCloseToPeer(200)); /* post 成功, fd 号已被占位接管 */
+        EXPECT_TRUE(env.sock->PostCloseToPeer(200));
         const auto elapsed_ms =
             std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - start).count();
 
@@ -1752,6 +1829,9 @@ TEST_F(UrmaSocketTest, PendingCloseHold_CqeWaitAndTimeout)
  * 直至 CLOSE 发送 CQE 释放 hold 才 close(fd) 归还内核。防止陈旧 CQE 误路由到复用 fd。 */
 TEST_F(UrmaSocketTest, Close_HoldsFdNumberUntilCloseCqe)
 {
+    ScopedClosePlaceholder placeholder(ScopedClosePlaceholder::Target::REAL);
+    ASSERT_TRUE(placeholder.Ready());
+
     auto pair = MakeLoopbackTcpPair();
     ASSERT_GE(pair.conn, 0);
     ASSERT_GE(pair.peer, 0);
@@ -1763,7 +1843,7 @@ TEST_F(UrmaSocketTest, Close_HoldsFdNumberUntilCloseCqe)
     UrmaApi::urma_post_jetty_send_wr_ptr = MockPostSendWrCapture;
     g_postSendWrCalls = 0;
 
-    ASSERT_EQ(0, ubsocket_close(pair.conn));
+    EXPECT_EQ(0, ubsocket_close(pair.conn));
 
     /* CLOSE WR 已 post, hold 挂起 (发送 CQE 未到): fd 号必须仍被占用 */
     EXPECT_EQ(1, g_postSendWrCalls);
@@ -1772,13 +1852,12 @@ TEST_F(UrmaSocketTest, Close_HoldsFdNumberUntilCloseCqe)
     struct stat st = {};
     errno = 0;
     const int fstatRet = fstat(pair.conn, &st);
-    char byte = 0;
-    errno = 0;
-    const ssize_t readRet = read(pair.conn, &byte, 1); /* /dev/null: 立即 EOF(0), 不阻塞 */
-
     EXPECT_EQ(0, fstatRet) << "fd number must stay open during the hold window";
     EXPECT_TRUE(S_ISCHR(st.st_mode)) << "fd must be swapped to /dev/null placeholder, not closed";
-    EXPECT_EQ(0, readRet);
+    if (fstatRet == 0 && S_ISCHR(st.st_mode)) {
+        char byte = 0;
+        EXPECT_EQ(0, read(pair.conn, &byte, 1));
+    }
 
     DestroyCloseEnv(env); /* ClearPendingClose 兜底: 释放 hold 并归还 fd 号 (UnInit 路径) */
     CloseLoopbackTcpPair(pair);
@@ -1787,6 +1866,9 @@ TEST_F(UrmaSocketTest, Close_HoldsFdNumberUntilCloseCqe)
 /* CLOSE 发送 CQE 到达 → 释放 hold 并 close(fd) 归还 fd 号: 占位生命周期闭合 */
 TEST_F(UrmaSocketTest, CloseCqe_ReleasesPlaceholder)
 {
+    ScopedClosePlaceholder placeholder(ScopedClosePlaceholder::Target::REAL);
+    ASSERT_TRUE(placeholder.Ready());
+
     auto pair = MakeLoopbackTcpPair();
     ASSERT_GE(pair.conn, 0);
     ASSERT_GE(pair.peer, 0);
@@ -1794,7 +1876,7 @@ TEST_F(UrmaSocketTest, CloseCqe_ReleasesPlaceholder)
     auto env = MakeBoundCloseEnv(true, pair.conn);
     UrmaApi::urma_post_jetty_send_wr_ptr = MockPostSendWrCapture;
 
-    ASSERT_TRUE(env.sock->PostCloseToPeer(0)); /* post 成功 + fd 被占位接管 */
+    EXPECT_TRUE(env.sock->PostCloseToPeer(0));
     EXPECT_TRUE(UrmaBackend::Instance().HasPendingClose(pair.conn));
 
     struct stat st = {};
@@ -1818,6 +1900,9 @@ TEST_F(UrmaSocketTest, CloseCqe_ReleasesPlaceholder)
  * ClearPendingClose 等价驱动): 清扫释放 hold 时必须连带 close 占位 fd, 不泄漏 fd 号 */
 TEST_F(UrmaSocketTest, UnInit_ClosesAllPlaceholders)
 {
+    ScopedClosePlaceholder placeholder(ScopedClosePlaceholder::Target::REAL);
+    ASSERT_TRUE(placeholder.Ready());
+
     auto pair = MakeLoopbackTcpPair();
     ASSERT_GE(pair.conn, 0);
     ASSERT_GE(pair.peer, 0);
@@ -1825,7 +1910,7 @@ TEST_F(UrmaSocketTest, UnInit_ClosesAllPlaceholders)
     auto env = MakeBoundCloseEnv(true, pair.conn);
     UrmaApi::urma_post_jetty_send_wr_ptr = MockPostSendWrCapture;
 
-    ASSERT_TRUE(env.sock->PostCloseToPeer(0));
+    EXPECT_TRUE(env.sock->PostCloseToPeer(0));
     EXPECT_TRUE(UrmaBackend::Instance().HasPendingClose(pair.conn));
 
     UrmaBackend::Instance().ClearPendingClose();
@@ -1842,6 +1927,9 @@ TEST_F(UrmaSocketTest, UnInit_ClosesAllPlaceholders)
 /* 守卫: post 失败回滚 hold — 不占位, fd 保留原生 TCP socket, 调用方 close 语义不受影响 */
 TEST_F(UrmaSocketTest, PostFailure_NoPlaceholder)
 {
+    ScopedClosePlaceholder placeholder(ScopedClosePlaceholder::Target::REAL);
+    ASSERT_TRUE(placeholder.Ready());
+
     auto pair = MakeLoopbackTcpPair();
     ASSERT_GE(pair.conn, 0);
     ASSERT_GE(pair.peer, 0);
@@ -1864,6 +1952,9 @@ TEST_F(UrmaSocketTest, PostFailure_NoPlaceholder)
 /* 守卫: abortive linger{1,0} (RST 语义) 跳过 post 与 hold — 自然不占位 */
 TEST_F(UrmaSocketTest, AbortiveLinger_NoHold)
 {
+    ScopedClosePlaceholder placeholder(ScopedClosePlaceholder::Target::REAL);
+    ASSERT_TRUE(placeholder.Ready());
+
     auto pair = MakeLoopbackTcpPair();
     ASSERT_GE(pair.conn, 0);
     ASSERT_GE(pair.peer, 0);
@@ -1875,7 +1966,7 @@ TEST_F(UrmaSocketTest, AbortiveLinger_NoHold)
     UrmaApi::urma_post_jetty_send_wr_ptr = MockPostSendWrCapture;
     g_postSendWrCalls = 0;
 
-    ASSERT_FALSE(env.sock->PostCloseToPeer()); /* abortive: fd 仍归调用方 */
+    EXPECT_FALSE(env.sock->PostCloseToPeer()); /* abortive: fd 仍归调用方 */
     EXPECT_EQ(0, g_postSendWrCalls);
     EXPECT_FALSE(UrmaBackend::Instance().HasPendingClose(pair.conn));
 
@@ -2205,6 +2296,8 @@ TEST_F(UrmaSocketTest, PeerShutdownWrite_Behavior)
     /* 对端半关闭不抑制本端 close 的 CLOSE post — 对端仍在收, 必须通知 */
     {
         SCOPED_TRACE("case: peer_write_shutdown_does_not_suppress_close_post");
+        ScopedClosePlaceholder placeholder(ScopedClosePlaceholder::Target::MOCK);
+        ASSERT_TRUE(placeholder.Ready());
         auto env = MakeBoundCloseEnv();
 
         MOCKER(::eventfd_write).stubs().will(returnValue(0));

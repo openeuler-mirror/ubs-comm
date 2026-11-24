@@ -464,7 +464,7 @@ TEST_F(UrmaPollerAggTest, PollerSet_CreateDedicatedPollerAndSelectJfc)
     UrmaAggPollerSet pollers;
     auto options = MakeSetOptions();
     options.poller_count_per_context = 2;
-    options.context_pool->contexts_[{"ut_dev", 0}] = context_;
+    options.context_pool->sorted_contexts_.push_back(context_);
     ASSERT_EQ(UBS_OK, pollers.Init(options));
     ASSERT_EQ(1u, pollers.GetAllPollers().size());
     UrmaJfcPtr selected;
@@ -479,7 +479,7 @@ TEST_F(UrmaPollerAggTest, PollerSet_CreateThreadedPollerAndStop)
     auto options = MakeSetOptions();
     options.run_in_thread = true;
     options.polling_type = BUSY_POLLING;
-    options.context_pool->contexts_[{"ut_dev", 0}] = context_;
+    options.context_pool->sorted_contexts_.push_back(context_);
 
     ASSERT_EQ(UBS_OK, pollers.Init(options));
     ASSERT_EQ(1U, pollers.GetAllPollers().size());
@@ -493,7 +493,7 @@ TEST_F(UrmaPollerAggTest, PollerSet_CreateThreadedPollerAndStop)
 TEST_F(UrmaPollerAggTest, PollerSet_CreatePollerRollsBackDriverFailures)
 {
     auto options = MakeSetOptions();
-    options.context_pool->contexts_[{"ut_dev", 0}] = context_;
+    options.context_pool->sorted_contexts_.push_back(context_);
     UrmaAggPollerSet jfceFailure;
     g_failCreateJfce = true;
     EXPECT_EQ(UBS_ERROR, jfceFailure.Init(options));

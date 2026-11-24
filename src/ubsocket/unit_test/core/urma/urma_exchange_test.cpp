@@ -142,6 +142,8 @@ protected:
         LockRegistry::RegisterDefaultOps();
         ArraySet<Socket>::GetInstance().Init();
         UrmaSetting::Init();
+        ASSERT_EQ(UBS_OK, LibcApi::Load());
+        savedDup3_ = LibcApi::dup3_ptr;
 
         memset(&g_fake_urg_seg, 0, sizeof(g_fake_urg_seg));
 
@@ -179,6 +181,7 @@ protected:
     void TearDown() override
     {
         errno = 0;
+        LibcApi::dup3_ptr = savedDup3_;
         GlobalMockObject::verify();
         ArraySet<Socket>::GetInstance().ReleaseAll();
         sock_ = nullptr;
@@ -202,6 +205,7 @@ protected:
         UrmaApi::urma_post_jetty_recv_wr_ptr = nullptr;
     }
 
+    dup3_api savedDup3_ = nullptr;
     UrmaContextPtr ctx_{nullptr};
     UrmaJfcPtr jfc_{nullptr};
     UrmaJfsPtr jfs_{nullptr};
@@ -329,7 +333,6 @@ TEST_F(ExchangeSocketResourcesTest, SendFirst_Success_ReturnsOk)
     GlobalMockObject::verify();
 
     UrmaBackend::Instance().dev_null_fd_ = -1;
-    LibcApi::dup3_ptr = nullptr;
 }
 
 TEST_F(ExchangeSocketResourcesTest, NotSendFirst_SendSocketDataFails_ReturnsTcpExchange)
@@ -363,5 +366,4 @@ TEST_F(ExchangeSocketResourcesTest, NotSendFirst_Success_ReturnsOk)
     GlobalMockObject::verify();
 
     UrmaBackend::Instance().dev_null_fd_ = -1;
-    LibcApi::dup3_ptr = nullptr;
 }

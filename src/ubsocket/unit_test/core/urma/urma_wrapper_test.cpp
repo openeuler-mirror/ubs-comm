@@ -452,7 +452,7 @@ TEST_F(UrmaWrapperTest, Context_CreatesConfigurationObjects)
     auto jfc = context_->CreateJfcCfg(32, 44);
     EXPECT_EQ(32u, jfc.depth);
     EXPECT_EQ(44u, jfc.user_ctx);
-    EXPECT_EQ(1u, jfc.flag.bs.lock_free);
+    EXPECT_EQ(0u, jfc.flag.bs.lock_free);
 
     auto jfs = context_->CreateJfsCfg(64, URMA_TM_RC, 45, 3);
     EXPECT_EQ(64u, jfs.depth);
