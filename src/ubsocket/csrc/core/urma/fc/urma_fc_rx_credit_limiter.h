@@ -83,6 +83,63 @@ public:
         return enabled_;
     }
 
+    /* Slot-park KPI counters, reported by the rx ops layer: a fresh PARKED transition counts
+     * one park (repeatStall marks a later stall of the same chain), and a successful post
+     * after a stall folds its duration into max/total. Cumulative since process start (Init
+     * does not reset them); relaxed atomics - KPI only. Off by default (UBS_FC_STAT_ENABLE):
+     * the report methods are no-ops until SetStatEnabled(true). */
+    void SetStatEnabled(bool enabled) noexcept
+    {
+        statEnabled_ = enabled;
+    }
+
+    bool StatEnabled() const noexcept
+    {
+        return statEnabled_;
+    }
+
+    void ReportSlotParked(bool repeatStall) noexcept;
+    void ReportSlotResumed(uint64_t parkedDurationNs) noexcept;
+
+    uint64_t ParkCount() const noexcept
+    {
+        return parkCount_.load(std::memory_order_relaxed);
+    }
+
+    uint64_t RepeatParkCount() const noexcept
+    {
+        return repeatParkCount_.load(std::memory_order_relaxed);
+    }
+
+    uint64_t MaxParkDurationNs() const noexcept
+    {
+        return maxParkDurationNs_.load(std::memory_order_relaxed);
+    }
+
+    uint64_t TotalParkDurationNs() const noexcept
+    {
+        return totalParkDurationNs_.load(std::memory_order_relaxed);
+    }
+
+    /* Instantaneous count of connections with parked chains (the wait table is fd-keyed:
+     * several chains of one connection count as one). */
+    uint64_t WaitingCount() const noexcept
+    {
+        return waiting_.load(std::memory_order_relaxed);
+    }
+
+    /* Wakes actually issued (demand-matched selections in NotifyOtherThread). */
+    uint64_t WakeCount() const noexcept
+    {
+        return wakeCount_.load(std::memory_order_relaxed);
+    }
+
+    /* Failed admissions where the pool granted literally nothing (fully exhausted). */
+    uint64_t ZeroGrantCount() const noexcept
+    {
+        return zeroGrantCount_.load(std::memory_order_relaxed);
+    }
+
     /* Smallest batch worth posting (limit/16, at least 1): a smaller grant is refused and the
      * chain re-parks, so a nearly spent budget cannot fragment it into one-CQE-per-WR batches.
      * Capped by how many WRs of this slice's average SGE size the byte window can hold. */
@@ -226,6 +283,16 @@ private:
      * wait-table mutex when no reservation is outstanding. */
     std::atomic<uint32_t> reservedTotalWrs_{0};
     std::atomic<uint64_t> reservedTotalBytes_{0};
+    /* Slot-park KPI counters (see the report methods above). Off by default: every report
+     * method is a no-op until SetStatEnabled(true) flips this relaxed switch, and counters
+     * are only read once per stats dump - no cache-line isolation needed. */
+    bool statEnabled_{false}; /* written once at startup, read-only afterwards */
+    std::atomic<uint64_t> parkCount_{0};
+    std::atomic<uint64_t> repeatParkCount_{0};
+    std::atomic<uint64_t> maxParkDurationNs_{0};
+    std::atomic<uint64_t> totalParkDurationNs_{0};
+    std::atomic<uint64_t> wakeCount_{0};
+    std::atomic<uint64_t> zeroGrantCount_{0};
 
     UrmaFcRxCreditLimiter() = default;
 

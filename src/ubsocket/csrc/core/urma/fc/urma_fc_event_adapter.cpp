@@ -66,6 +66,7 @@ void UrmaFcEventAdapter::Init()
         UrmaFcRxCreditLimiter::Instance().Init(fc_enabled, UrmaSetting::UBS_RX_CREDIT_READ_WRS,
                                                UrmaSetting::UBS_RX_CREDIT_BYTES, &DrainHook, nullptr, &WakeOwnersHook);
     }
+    UrmaFcRxCreditLimiter::Instance().SetStatEnabled(UrmaSetting::UBS_FC_STAT_ENABLE);
     if (fc_enabled) {
         UBS_VLOG_INFO("rx read-credit flow control enabled, limit(%u wrs, %llu KB)",
                       UrmaSetting::UBS_RX_CREDIT_READ_WRS,

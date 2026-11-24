@@ -196,6 +196,9 @@ private:
         /* Prefix sums of the per-WR SGE bytes (cum_bytes[k] = bytes of the first k WRs) so the
          * credit limiter charges a batch exactly. Only built when flow control is enabled. */
         std::vector<uint64_t> cum_bytes;
+        /* Park KPI: last stall timestamp + total stalls of this chain. */
+        uint64_t park_start_ns{0};
+        uint32_t park_episodes{0};
 
         BuildReadWrCtx(UrmaIoBufferPool *alloca, UrmaSocket *sock, uint64_t ctx) noexcept
             : allocator(alloca),

@@ -21,6 +21,7 @@
 #include <utility>
 
 #include "cli_message_buffer.h"
+#include "core/urma/fc/urma_fc_rx_credit_limiter.h"
 #include "stat_data.h"
 
 namespace ock {
@@ -219,7 +220,20 @@ void OutputKpiJson(std::ostringstream &oss, const StatDataHeader &header)
         << ",\"activeConnections\":" << header.active_conn << ",\"reTxCount\":" << header.re_tx_count
         << ",\"sendPackets\":" << header.send_packets << ",\"receivePackets\":" << header.recv_packets
         << ",\"sendBytes\":" << header.send_bytes << ",\"receiveBytes\":" << header.recv_bytes
-        << ",\"errorPackets\":0,\"lostPackets\":0}}";
+        << ",\"errorPackets\":0,\"lostPackets\":0}";
+    /* Slot-park KPIs of the rx READ credit pool; all 0 until UBS_FC_STAT_ENABLE turns the
+     * accounting on. Read once per export period, off the data plane. waiting_ is live FC
+     * state rather than a gated counter, so force it to 0 while the switch is off to keep
+     * the whole flowControl block all-zero, as documented in the user guide. */
+    const auto &fcLimiter = ock::ubs::urma::UrmaFcRxCreditLimiter::Instance();
+    oss << ",\"flowControl\":{\"ubsStatFcRxParkCount\":" << fcLimiter.ParkCount()
+        << ",\"ubsStatFcRxRepeatParkCount\":" << fcLimiter.RepeatParkCount()
+        << ",\"ubsStatFcRxMaxParkDurationNs\":" << fcLimiter.MaxParkDurationNs()
+        << ",\"ubsStatFcRxTotalParkDurationNs\":" << fcLimiter.TotalParkDurationNs()
+        << ",\"ubsStatFcRxParkedWaiters\":"
+        << (fcLimiter.StatEnabled() ? fcLimiter.WaitingCount() : 0U)
+        << ",\"ubsStatFcRxWakeCount\":" << fcLimiter.WakeCount()
+        << ",\"ubsStatFcRxZeroGrantCount\":" << fcLimiter.ZeroGrantCount() << "}}";
 }
 
 } // namespace ubs
