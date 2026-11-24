@@ -22,6 +22,8 @@
 namespace ock {
 namespace ubs {
 
+constexpr uint32_t EPOLL_MAP_INITIAL_CAPACITY = 45000;
+
 enum EpollEventType : uint64_t {
     EPOLL_EVENT_RAW_SOCKET = 0,
     EPOLL_EVENT_UB_SOCKET_IN,
@@ -101,6 +103,7 @@ private:
  * 最后一个持有者释放后对象自动析构 */
 using EpollMapperPtr = std::shared_ptr<EpollMapper>;
 extern u_rw_lock_t *g_socket_epoll_lock;
+void InitSocketEpollMappers();
 EpollMapperPtr GetSocketEpollMapper(int socket_fd);
 bool CreateSocketEpollMapper(int socket_fd, EpollMapperPtr &mapper);
 /**

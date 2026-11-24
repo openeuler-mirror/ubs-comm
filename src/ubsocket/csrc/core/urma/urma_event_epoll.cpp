@@ -55,7 +55,10 @@ SocketPtr GetSocketChecked(int fd)
 }
 } // namespace
 
-UrmaEventPoll::UrmaEventPoll(int epoll_fd) noexcept : EventPoll(epoll_fd), dispatch_caps_(UrmaHandleModeCapsNow()) {}
+UrmaEventPoll::UrmaEventPoll(int epoll_fd) noexcept : EventPoll(epoll_fd), dispatch_caps_(UrmaHandleModeCapsNow())
+{
+    socket_data_.reserve(EPOLL_MAP_INITIAL_CAPACITY);
+}
 
 Result UrmaEventPoll::Init() noexcept
 {

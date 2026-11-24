@@ -36,6 +36,12 @@
 using namespace ock::ubs;
 using namespace ock::ubs::urma;
 
+namespace ock {
+namespace ubs {
+extern std::unordered_map<int, EpollMapperPtr> g_socket_epoll_mappers;
+} // namespace ubs
+} // namespace ock
+
 namespace {
 static const int TEST_EPOLL_FD = 42;
 static const int TEST_SOCK_FD = 100;
@@ -289,6 +295,58 @@ protected:
         ArraySet<Socket>::GetInstance().OverrideItem(fd, sock.Get());
     }
 };
+
+TEST_F(UrmaEventPollTest, SocketMapDoesNotRehashWithinInitialCapacity)
+{
+    constexpr uint32_t count = EPOLL_MAP_INITIAL_CAPACITY;
+    UrmaEventPoll poll(TEST_EPOLL_FD);
+    const auto buckets = poll.socket_data_.bucket_count();
+    ASSERT_GE(buckets * poll.socket_data_.max_load_factor(), count);
+
+    bool inserted = true;
+    bool rehashed = false;
+    for (uint32_t i = 0; i < count; ++i) {
+        inserted = poll.InsertSocketEventData(static_cast<int>(i * 2), nullptr) && inserted;
+        rehashed = poll.socket_data_.bucket_count() != buckets || rehashed;
+    }
+    EXPECT_TRUE(inserted);
+    EXPECT_FALSE(rehashed);
+    EXPECT_EQ(count, poll.socket_data_.size());
+    EXPECT_TRUE(poll.IsSocketEventDataExist(0));
+    EXPECT_TRUE(poll.IsSocketEventDataExist(80000));
+    EXPECT_TRUE(poll.IsSocketEventDataExist((count - 1) * 2));
+}
+
+TEST_F(UrmaEventPollTest, MapperTableDoesNotRehashWithinInitialCapacity)
+{
+    constexpr uint32_t count = EPOLL_MAP_INITIAL_CAPACITY;
+    CleanAllSocketEpollMappers();
+    InitSocketEpollMappers();
+    const auto buckets = g_socket_epoll_mappers.bucket_count();
+    ASSERT_GE(buckets * g_socket_epoll_mappers.max_load_factor(), count);
+
+    bool inserted = true;
+    bool rehashed = false;
+    for (uint32_t i = 0; i < count; ++i) {
+        EpollMapperPtr mapper;
+        inserted = CreateSocketEpollMapper(static_cast<int>(i * 2), mapper) && inserted;
+        rehashed = g_socket_epoll_mappers.bucket_count() != buckets || rehashed;
+    }
+    EXPECT_TRUE(inserted);
+    EXPECT_FALSE(rehashed);
+    EXPECT_EQ(count, g_socket_epoll_mappers.size());
+    EXPECT_NE(nullptr, GetSocketEpollMapper(0));
+    EXPECT_NE(nullptr, GetSocketEpollMapper(80000));
+    EXPECT_NE(nullptr, GetSocketEpollMapper((count - 1) * 2));
+    auto first = GetSocketEpollMapper(0);
+    InitSocketEpollMappers();
+    EXPECT_EQ(first, GetSocketEpollMapper(0));
+    EXPECT_EQ(buckets, g_socket_epoll_mappers.bucket_count());
+    CleanAllSocketEpollMappers();
+    InitSocketEpollMappers();
+    EXPECT_TRUE(g_socket_epoll_mappers.empty());
+    EXPECT_EQ(buckets, g_socket_epoll_mappers.bucket_count());
+}
 
 TEST_F(UrmaEventPollTest, EpollCtl_UnknownOp_SetsErrnoEINVAL)
 {
