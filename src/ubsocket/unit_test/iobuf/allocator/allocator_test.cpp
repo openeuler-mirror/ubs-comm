@@ -32,9 +32,9 @@ struct CallbackCounter {
             if (fail_after.load() > 0 && add_count.load() >= fail_after.load()) {
                 return UBS_ERROR;
             }
-            if (mlock(reinterpret_cast<void *>(address), size) != 0) {
-                return UBS_ERROR;
-            }
+            /* mlock 仅模拟真实注册回调的行为,CI 容器常无 mlock 权限(CAP_IPC_LOCK/RLIMIT_MEMLOCK),
+             * 失败不应影响 mock 语义;失败注入统一走 fail_after */
+            (void)mlock(reinterpret_cast<void *>(address), size);
             add_count.fetch_add(1);
         } else if (flags == BlockExpandFlag::REMOVE) {
             munlock(reinterpret_cast<void *>(address), size);
