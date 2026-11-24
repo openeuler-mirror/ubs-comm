@@ -94,7 +94,7 @@ public:
     static uint32_t UBS_POLLER_CQ_DEPTH;
     static bool UBS_POLLER_BUSY_POLLING;
     /* setting for ub buffer pool */
-    static constexpr uint32_t UBS_BUF_POOL_SPACE_SIZE = 32;
+    static uint32_t UBS_BUF_POOL_SPACE_SIZE;
     static uint16_t UBS_BUF_INIT_SIZE_MB;
     static uint32_t UBS_BUF_DIRECT_INIT_SIZE_MB;
     static constexpr bool UBS_BUF_ASYNC_EXPAND = true;

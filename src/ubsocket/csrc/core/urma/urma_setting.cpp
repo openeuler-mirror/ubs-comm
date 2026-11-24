@@ -35,6 +35,7 @@ const char *FlowControlModeToStr(FlowControlMode mode)
 #define ENV_URMA_EPOLL_HANDLE_MODE "UBS_EPOLL_MODE"
 #define ENV_URMA_BUF_DIRECT_INIT_SIZE_MB "UBS_BUF_DIRECT_INIT_SIZE_MB"
 #define ENV_URMA_BUF_INIT_SIZE_MB "UBS_BUF_INIT_SIZE_MB"
+#define ENV_URMA_BUF_POOL_SPACE_SIZE "UBS_BUF_POOL_SPACE_SIZE"
 #define ENV_UBS_BUF_SHRINK_ENABLE "UBS_BUF_SHRINK_ENABLE"
 #define ENV_URMA_POLLER_COUNT "UBS_POLLER_COUNT"
 #define ENV_URMA_POLLER_CQ_DEPTH "UBS_POLLER_CQ_DEPTH"
@@ -74,6 +75,7 @@ uint16_t UrmaSetting::UBS_POLLER_COUNT = 2;
 uint32_t UrmaSetting::UBS_POLLER_CQ_DEPTH = 16384;
 bool UrmaSetting::UBS_POLLER_BUSY_POLLING = false;
 
+uint32_t UrmaSetting::UBS_BUF_POOL_SPACE_SIZE = 3;
 uint16_t UrmaSetting::UBS_BUF_INIT_SIZE_MB = 64;
 uint32_t UrmaSetting::UBS_BUF_DIRECT_INIT_SIZE_MB = 64;
 uint64_t UrmaSetting::UBS_BAD_UBPORT_TTL = 300;
@@ -150,6 +152,7 @@ void UrmaSetting::Init() noexcept
         {"UBS_POLLER_COUNT", std::to_string(UBS_POLLER_COUNT)},
         {"UBS_POLLER_CQ_DEPTH", std::to_string(UBS_POLLER_CQ_DEPTH)},
         {ENV_UBS_BUF_SHRINK_ENABLE, UBS_BUF_SHRINK_MODE == BufShrinkMode::ENABLED ? "1" : "0"},
+        {ENV_URMA_BUF_POOL_SPACE_SIZE, std::to_string(UBS_BUF_POOL_SPACE_SIZE)},
         {"UBS_CONNECTS_BUF_DEFAULT_KB", std::to_string(UBS_CONNECTS_BUF_DEFAULT_KB)},
         {"UBS_SEND_BUF_LAZY_ALLOC", UBS_SEND_BUF_LAZY_ALLOC ? "true" : "false"},
         {"UBS_SEND_BUF_IDLE_RELEASE_SEC", std::to_string(UBS_SEND_BUF_IDLE_RELEASE_SEC)},
@@ -184,6 +187,7 @@ void UrmaSetting::AddRules()
     Int64Rule rules_int64[] = {{ENV_URMA_EID_IDX, false, 0, 256},
                                {ENV_URMA_BUF_DIRECT_INIT_SIZE_MB, false, 1, UINT16_MAX},
                                {ENV_URMA_BUF_INIT_SIZE_MB, false, 1, UINT16_MAX},
+                               {ENV_URMA_BUF_POOL_SPACE_SIZE, false, 2, 32},
                                {ENV_UBS_BUF_SHRINK_ENABLE, false, 0, 1},
                                {ENV_URMA_POLLER_COUNT, false, 1, 16},
                                {ENV_URMA_POLLER_CQ_DEPTH, false, 4096, UINT32_MAX},
@@ -319,6 +323,9 @@ Result UrmaSetting::LoadEnv()
     }
     if (GS::GetEnvAndValidate(ENV_URMA_BUF_DIRECT_INIT_SIZE_MB, int64_env_value)) {
         UBS_BUF_DIRECT_INIT_SIZE_MB = static_cast<uint16_t>(int64_env_value);
+    }
+    if (GS::GetEnvAndValidate(ENV_URMA_BUF_POOL_SPACE_SIZE, int64_env_value)) {
+        UBS_BUF_POOL_SPACE_SIZE = static_cast<uint32_t>(int64_env_value);
     }
     const bool shrinkDisabled = GS::GetEnvAndValidate(ENV_UBS_BUF_SHRINK_ENABLE, int64_env_value) &&
                                 int64_env_value == 0;
