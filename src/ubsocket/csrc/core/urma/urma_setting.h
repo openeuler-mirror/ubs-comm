@@ -139,6 +139,9 @@ public:
      * gate the same credit pool). Must be set together with the WR limit; 0 is not allowed by
      * the config rule. */
     static uint64_t UBS_RX_CREDIT_BYTES;
+    /* slot-park KPI counters (flowControl block in the periodic stats dump): off by default -
+     * the park/resume/wake accounting only runs while enabled. */
+    static bool UBS_FC_STAT_ENABLE;
     /* setting for epoll handle mode */
     static EpollHandleMode UBS_EPOLL_MODE;
     static uint64_t UBS_BAD_UBPORT_TTL;

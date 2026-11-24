@@ -544,3 +544,53 @@ TEST_F(TestUrmaFcRxCreditLimiter, ShardStaysOffWithoutWakeOwnersHook)
     EXPECT_EQ(0U, limiter.ShardAdmit(4, 4 * MIB).wrs);
     EXPECT_EQ(4U, limiter.AcquireCredit(0, 4, 4, cum.data()).wrs);
 }
+
+TEST_F(TestUrmaFcRxCreditLimiter, ParkStatCountsEventsAndKeepsMaxDuration)
+{
+    auto &limiter = UrmaFcRxCreditLimiter::Instance();
+    limiter.Init(true, 10, 0, nullptr, nullptr, nullptr);
+    EXPECT_FALSE(limiter.StatEnabled()); /* default off: reports are no-ops */
+    limiter.ReportSlotParked(false);
+    const uint64_t baseCount = limiter.ParkCount();
+    const uint64_t baseRepeat = limiter.RepeatParkCount();
+    EXPECT_EQ(limiter.ParkCount(), baseCount); /* still not counted while disabled */
+    limiter.SetStatEnabled(true);
+    const uint64_t baseMax = limiter.MaxParkDurationNs();
+    const uint64_t baseTotal = limiter.TotalParkDurationNs();
+    limiter.ReportSlotParked(false);
+    limiter.ReportSlotParked(true);
+    EXPECT_EQ(limiter.ParkCount(), baseCount + 2U);
+    EXPECT_EQ(limiter.RepeatParkCount(), baseRepeat + 1U);
+    limiter.ReportSlotResumed(100);
+    limiter.ReportSlotResumed(300);
+    limiter.ReportSlotResumed(200); /* below the running max, must not lower it */
+    EXPECT_EQ(limiter.MaxParkDurationNs(), (baseMax >= 300U) ? baseMax : 300U);
+    EXPECT_EQ(limiter.TotalParkDurationNs(), baseTotal + 600U);
+
+    /* parkedWaiters is the live wait-table size; wakeCount moves only on real wakes. */
+    const uint64_t baseWake = limiter.WakeCount();
+    limiter.Init(true, 4, 0, nullptr, &NotifyHookOk, nullptr);
+    limiter.AcquireCredit(4);
+    limiter.ParkSocket(FD_A, GEN_A, 2);
+    EXPECT_EQ(limiter.WaitingCount(), 1U);
+    limiter.ReleaseCredit(2); /* affordable: wakes FD_A (demand 2) */
+    EXPECT_EQ(limiter.WakeCount(), baseWake + 1U);
+    limiter.UnparkSocket(FD_A, GEN_A);
+    EXPECT_EQ(limiter.WaitingCount(), 0U);
+    limiter.SetStatEnabled(false); /* don't leak the switch into later cases */
+}
+
+TEST_F(TestUrmaFcRxCreditLimiter, ZeroGrantCountsPoolExhaustedAdmissions)
+{
+    auto &limiter = UrmaFcRxCreditLimiter::Instance();
+    limiter.Init(true, 2, 0, nullptr, nullptr, nullptr);
+    limiter.SetStatEnabled(true);
+    /* Leaky singleton: assert deltas over the baseline. */
+    const uint64_t baseZero = limiter.ZeroGrantCount();
+    limiter.AcquireCredit(2); /* exhaust the pool */
+    EXPECT_EQ(limiter.AcquireCredit(0, 2, 2, nullptr).wrs, 0U); /* take == 0: pool exhausted */
+    EXPECT_EQ(limiter.ZeroGrantCount(), baseZero + 1U);
+    limiter.ReleaseCredit(1);
+    EXPECT_EQ(limiter.AcquireCredit(0, 1, 1, nullptr).wrs, 1U); /* partial grant: not a zero grant */
+    EXPECT_EQ(limiter.ZeroGrantCount(), baseZero + 1U);
+}

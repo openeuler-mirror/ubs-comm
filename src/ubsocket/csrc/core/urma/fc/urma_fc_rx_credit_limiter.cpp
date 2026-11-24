@@ -97,6 +97,9 @@ UrmaFcRxCreditLimiter::Grant UrmaFcRxCreditLimiter::AcquireCredit(uint32_t start
             take = 1;
         }
         if (take == 0) {
+            if (statEnabled_) {
+                zeroGrantCount_.fetch_add(1U, std::memory_order_relaxed);
+            }
             return Grant{0, 0};
         }
 
@@ -442,6 +445,30 @@ void UrmaFcRxCreditLimiter::ClearWakePending(int fd, uint64_t sockGeneration) no
     }
 }
 
+void UrmaFcRxCreditLimiter::ReportSlotParked(bool repeatStall) noexcept
+{
+    if (!statEnabled_) {
+        return;
+    }
+    parkCount_.fetch_add(1U, std::memory_order_relaxed);
+    if (repeatStall) {
+        repeatParkCount_.fetch_add(1U, std::memory_order_relaxed);
+    }
+}
+
+void UrmaFcRxCreditLimiter::ReportSlotResumed(uint64_t parkedDurationNs) noexcept
+{
+    if (!statEnabled_) {
+        return;
+    }
+    auto cur = maxParkDurationNs_.load(std::memory_order_relaxed);
+    while (parkedDurationNs > cur &&
+           !maxParkDurationNs_.compare_exchange_weak(cur, parkedDurationNs, std::memory_order_relaxed,
+                                                        std::memory_order_relaxed)) {
+    }
+    totalParkDurationNs_.fetch_add(parkedDurationNs, std::memory_order_relaxed);
+}
+
 void UrmaFcRxCreditLimiter::Init(bool enabled, uint32_t limit, DrainFn drain, NotifyFn notify,
                                  WakeOwnersFn wakeOwners)
 {
@@ -588,6 +615,9 @@ void UrmaFcRxCreditLimiter::NotifyOtherThread(uint32_t availableCredit) noexcept
             reservedTotalWrs_.fetch_add(reserved.wrs, std::memory_order_acq_rel);
             reservedTotalBytes_.fetch_add(reserved.bytes, std::memory_order_acq_rel);
             entry.second.wake_pending = true;
+            if (statEnabled_) {
+                wakeCount_.fetch_add(1U, std::memory_order_relaxed);
+            }
             wakeBudget -= reserved.wrs;
             if (wake_owners_) {
                 marked.emplace_back(entry.first, entry.second.sockGeneration);

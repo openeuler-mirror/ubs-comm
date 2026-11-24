@@ -21,6 +21,7 @@ statistics 提供 UBSocket 连接状态、累计收发数据和缓冲资源的�
 | `UBS_STAT_EXPORT_ENABLE` | `false` | `true` 或 `false` | 控制后台周期采集和落盘。CLI 查询独立运行。 |
 | `UBS_STAT_INTERVAL` | `120` | 整数，1～300 秒 | 后台每轮采集和落盘完成后的等待时间。实际周期还包含采集、写文件和归档耗时。 |
 | `UBS_STAT_FILE_PATH` | `/tmp/ubsocket/log` | 路径字符串 | 指定 KPI JSON 和 TXT 共用的落盘目录。路径非空且长度不超过 512 字节，业务进程需具备对应目录和文件的读写权限。 |
+| `UBS_FC_STAT_ENABLE` | `false` | `0` 或 `1` | 控制 KPI JSON 中 `flowControl` 段的停等计数是否统计。关闭时该段各字段恒为 0；非零值仅在 `UBS_FLOW_CONTROL=rx_fc` 且非 busy_poll 时产生。 |
 
 #### 1.2.2 命令行
 
@@ -95,7 +96,7 @@ SocketFd | Conn Id | Role   | State       | Close Directions | Peer IP    | Loca
 完整 JSON 对象示例如下，每条记录占一行：
 
 ```json
-{"timeStamp":"2026-11-03 10:00:00","pid":"12345","trafficRecords":{"totalConnections":1,"activeConnections":1,"reTxCount":3,"sendPackets":180,"receivePackets":150,"sendBytes":4194304,"receiveBytes":2097152,"errorPackets":0,"lostPackets":0}}
+{"timeStamp":"2026-11-03 10:00:00","pid":"12345","trafficRecords":{"totalConnections":1,"activeConnections":1,"reTxCount":3,"sendPackets":180,"receivePackets":150,"sendBytes":4194304,"receiveBytes":2097152,"errorPackets":0,"lostPackets":0},"flowControl":{"ubsStatFcRxParkCount":12,"ubsStatFcRxRepeatParkCount":2,"ubsStatFcRxMaxParkDurationNs":35200,"ubsStatFcRxTotalParkDurationNs":86400,"ubsStatFcRxParkedWaiters":3,"ubsStatFcRxWakeCount":10,"ubsStatFcRxZeroGrantCount":5}}
 ```
 
 | JSON 字段 | 类型 | 说明 |
@@ -111,6 +112,13 @@ SocketFd | Conn Id | Role   | State       | Close Directions | Peer IP    | Loca
 | `receiveBytes` | number（uint64） | 累计交付给应用的业务字节数汇总，单位为 byte。 |
 | `errorPackets` | number | 固定为 `0` 的兼容占位，不表示已确认没有错误。 |
 | `lostPackets` | number | 固定为 `0` 的兼容占位，不表示已确认没有丢包。 |
+| `flowControl.ubsStatFcRxParkCount` | number（uint64） | 流控开启时，READ 链因信用不足新转入停等的累计次数；同一停等链的重试刷新不重复计，链中途续批再停等算新一次。流控关闭或 `UBS_FC_STAT_ENABLE=false` 时恒为 0。 |
+| `flowControl.ubsStatFcRxRepeatParkCount` | number（uint64） | 同一条链第 2 次及以后的停等次数——多批长链在批边界反复停等的信号。 |
+| `flowControl.ubsStatFcRxMaxParkDurationNs` | number（uint64） | 单次停等的最大时长，纳秒。 |
+| `flowControl.ubsStatFcRxTotalParkDurationNs` | number（uint64） | 已结束（成功投出批次）停等的时长累加，纳秒。被拆链终止的停等不计入。除以 `flowControl.ubsStatFcRxParkCount` 得平均停等时长的下界近似（分母含未闭合停等，系统性偏低）。 |
+| `flowControl.ubsStatFcRxParkedWaiters` | number（uint64） | 本条记录写入时刻存在停等需求的连接数（等待表按连接键控；单连接多条停等链计为 1，且注销依赖拥有者线程的后续扫描，存在短暂滞留）。 |
+| `flowControl.ubsStatFcRxWakeCount` | number（uint64） | demand-matched 唤醒选中的等待者次数（选中即预扣预留；通知失败回滚不回退此计数，本线程自选不发生跨线程通知）。 |
+| `flowControl.ubsStatFcRxZeroGrantCount` | number（uint64） | 信用池一颗都给不出的累计次数（`take == 0` 的池耗尽出口，不含部分授予被地板值拒绝的情形）。 |
 
 KPI JSON 的收发包数和字节数按进程生命周期累计，包含已关闭连接产生的流量。CLI 和 TXT 在明细表中显示采集时仍在 fd 表中且已登记的 URMA socket 计数。
 

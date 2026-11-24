@@ -422,6 +422,13 @@ Result UrmaRxOps::FcTryPostReadChain(const SocketPtr &sock, DataSlot &slot, uint
          * table is a connection-level hint and other slots may still be PARKED; it is
          * unregistered uniformly by FcDrainParkedReads once its scan finds no PARKED slot.
          */
+        /* Park stat: count fresh stalls only; the WR context brackets the park window. Runs
+         * only while UBS_FC_STAT_ENABLE is on (zero cost otherwise). */
+        if (UrmaFcRxCreditLimiter::Instance().StatEnabled() && !resumingParkedSlot && slot.wr_ctx != nullptr) {
+            auto &limiter = UrmaFcRxCreditLimiter::Instance();
+            limiter.ReportSlotParked(slot.wr_ctx->park_episodes++ != 0);
+            slot.wr_ctx->park_start_ns = ubsocket_get_timeNs();
+        }
         FcParkReadSlot(slot, remaining, sliceBytes);
         grant = UrmaFcRxCreditLimiter::Instance().AcquireCreditForWaiter(fd_, sockGeneration_, slot.next_post,
                                                                          remaining, remaining, cumBytes);
@@ -472,6 +479,7 @@ Result UrmaRxOps::FcTryPostReadChain(const SocketPtr &sock, DataSlot &slot, uint
         return UBS_ERROR;
     }
 
+    const bool wasParked = slot.rx_state.load(std::memory_order_relaxed) == URMA_RX_STS_PARKED;
     {
         /* Publish held/held_bytes/next_post only after a successful post: the CQE returns the
          * batch charge based on (READING, held>0). */
@@ -480,6 +488,14 @@ Result UrmaRxOps::FcTryPostReadChain(const SocketPtr &sock, DataSlot &slot, uint
         slot.held_bytes.store(static_cast<uint32_t>(grant.bytes), std::memory_order_relaxed);
         slot.next_post = static_cast<uint16_t>(batch_end);
         slot.rx_state.store(URMA_RX_STS_READING, std::memory_order_release);
+    }
+    /* Park window closed: fold the stall length into the KPI before releasing `posting`
+     * (keeps the read of park_start_ns inside the window where the context cannot be freed
+     * by a racing error CQE) and before the final-batch path frees the context. A zero
+     * timestamp means the stall was stamped while the stat switch was off - nothing to fold. */
+    if (UrmaFcRxCreditLimiter::Instance().StatEnabled() && wasParked && slot.wr_ctx != nullptr &&
+        slot.wr_ctx->park_start_ns != 0) {
+        UrmaFcRxCreditLimiter::Instance().ReportSlotResumed(ubsocket_get_timeNs() - slot.wr_ctx->park_start_ns);
     }
     slot.posting.store(false, std::memory_order_release);
 

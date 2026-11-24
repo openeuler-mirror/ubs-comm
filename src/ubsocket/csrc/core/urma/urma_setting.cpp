@@ -58,6 +58,7 @@ const char *FlowControlModeToStr(FlowControlMode mode)
 #define ENV_UBS_RX_CREDIT_READ_WRS "UBS_RX_CREDIT_READ_WRS"
 #define ENV_URMA_CTRL_CHANNEL_MODE "UBS_CTRL_CHANNEL_MODE"
 #define ENV_UBS_RX_CREDIT_BYTES "UBS_RX_CREDIT_BYTES"
+#define ENV_UBS_FC_STAT_ENABLE "UBS_FC_STAT_ENABLE"
 
 std::string UrmaSetting::UBS_DEV_NAME = "";
 std::string UrmaSetting::UBS_DEV_EID;
@@ -116,6 +117,9 @@ uint32_t UrmaSetting::UBS_RX_CREDIT_READ_WRS = 2048;
  * receive-side block working set bounded regardless of message size; the WR limit above
  * remains the SQ-occupancy safety net. */
 uint64_t UrmaSetting::UBS_RX_CREDIT_BYTES = 8ULL * 1024 * 1024;
+/* Slot-park KPI counters (flowControl block in the periodic stats dump): off by default -
+ * the park/resume/wake accounting only runs while enabled. */
+bool UrmaSetting::UBS_FC_STAT_ENABLE = false;
 EpollHandleMode UrmaSetting::UBS_EPOLL_MODE = POLLER;
 UrmaJettyType UrmaSetting::UBS_JETTY_POOL_MODE =
     JETTY_TYPE_SHARED;                                      /* env "dedicated" | "shared", RC forces dedicated */
@@ -167,6 +171,7 @@ void UrmaSetting::Init() noexcept
         {"UBS_FLOW_CONTROL", FlowControlModeToStr(UBS_FLOW_CONTROL)},
         {"UBS_RX_CREDIT_READ_WRS", std::to_string(UBS_RX_CREDIT_READ_WRS)},
         {"UBS_RX_CREDIT_BYTES", std::to_string(UBS_RX_CREDIT_BYTES)},
+        {"UBS_FC_STAT_ENABLE", UBS_FC_STAT_ENABLE ? "true" : "false"},
     };
     for (const auto &item : config_items) {
         UBS_VLOG_DEBUG("urma config: %s=%s", item.first, item.second.c_str());
@@ -203,6 +208,7 @@ void UrmaSetting::AddRules()
                                {ENV_URMA_RX_MAX_IN_FLIGHT, false, 1, 32767},
                                {ENV_UBS_RX_CREDIT_READ_WRS, false, 64, 8 * 1024},
                                {ENV_UBS_RX_CREDIT_BYTES, false, 1024 * 1024, 1024L * 1024 * 1024},
+                               {ENV_UBS_FC_STAT_ENABLE, false, 0, 1},
                                {ENV_UBS_TX_MERGE_MAX_IOVCNT, false, 1, 65536},
                                {ENV_URMA_JETTY_POOL_SHARED_TX_COUNT, false, 1, SHARED_TX_COUNT_MAX},
                                {ENV_URMA_JETTY_POOL_SHARED_RX_COUNT, false, 4, SHARED_RX_COUNT_MAX}};
@@ -318,6 +324,7 @@ Result UrmaSetting::LoadEnv()
     if (GS::GetEnvAndValidate(ENV_UBS_RX_CREDIT_BYTES, int64_env_value)) {
         UBS_RX_CREDIT_BYTES = static_cast<uint64_t>(int64_env_value);
     }
+    UBS_FC_STAT_ENABLE = GS::GetEnvAndValidate(ENV_UBS_FC_STAT_ENABLE, int64_env_value) && int64_env_value == 1;
     if (GS::GetEnvAndValidate(ENV_URMA_BUF_INIT_SIZE_MB, int64_env_value)) {
         UBS_BUF_INIT_SIZE_MB = static_cast<uint16_t>(int64_env_value);
     }
