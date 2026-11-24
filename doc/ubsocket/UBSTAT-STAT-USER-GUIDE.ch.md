@@ -186,5 +186,5 @@ SocketFd | Conn Id | Role   | State       | Close Directions | Peer IP    | Loca
 | `Large Rx Packets` | 累计首次接收就绪的大数据逻辑包数，是 Recv Packets 的子集。 |
 | `Error Packets` | 固定为 `0` 的兼容占位，不表示已确认没有错误。 |
 | `Lost Packets` | 固定为 `0` 的兼容占位，不表示已确认没有丢包。 |
-| `Send Ring Capacity` | 发送 Ring 总容量，默认 128 KiB，由建链时使用的 `UBS_CONNECTS_BUF_DEFAULT_KB` 配置确定。发送 Ring 尚未分配或已空闲回收时，容量和可用空间均显示 `N/A`。 |
+| `Send Ring Capacity` | 发送 Ring 总容量，默认 64 KiB，由建链时使用的 `UBS_CONNECTS_BUF_DEFAULT_KB` 配置确定。发送 Ring 尚未分配或已空闲回收时，容量和可用空间均显示 `N/A`。 |
 | `Send Ring Available` | 发送 Ring 当前可分配空间，不等于可一次连续分配的业务 payload 大小。 |

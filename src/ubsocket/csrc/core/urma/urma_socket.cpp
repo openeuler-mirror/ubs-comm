@@ -206,7 +206,7 @@ Result UrmaSocket::InitBufs(uint32_t buf_kb) noexcept
             return UBS_MALLOC_FAILED;
         }
     }
-    UBS_VLOG_INFO("urma_socket fd=%d init recv buf %u KB, lazy_send=%d, send_buf_idle_release_sec=%u", raw_socket_,
+    UBS_VLOG_DEBUG("urma_socket fd=%d init recv buf %u KB, lazy_send=%d, send_buf_idle_release_sec=%u", raw_socket_,
                   buf_kb, static_cast<int>(UrmaSetting::UBS_SEND_BUF_LAZY_ALLOC),
                   static_cast<unsigned>(UrmaSetting::UBS_SEND_BUF_IDLE_RELEASE_SEC));
 
@@ -326,7 +326,7 @@ void UrmaSocket::MaybeReleaseIdleSendBuf(uint64_t now, uint32_t idle_sec) noexce
     const uintptr_t addr = ctx->addr;
     ctx->buf = nullptr; /* release the ring wrapper */
     delete ctx;
-    UBS_VLOG_INFO("urma_socket fd=%d idle %us, reclaim lazy send buf %u KB", raw_socket_,
+    UBS_VLOG_DEBUG("urma_socket fd=%d idle %us, reclaim lazy send buf %u KB", raw_socket_,
                   static_cast<unsigned>(idle_sec), conn_buf_size_ / 1024U);
     auto *allocator = UrmaBackend::Instance().GetAllocator();
     if (addr != 0 && allocator != nullptr) {
