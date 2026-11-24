@@ -416,6 +416,146 @@ TEST_F(UrmaBackendTest, AllocConnIdIsMonotonicAndNeverZero)
     EXPECT_EQ(first + 1, second);
 }
 
+class UrmaBreakConnectionTest : public UrmaBackendTest {
+protected:
+    Ref<UrmaSocket> MakeSocket()
+    {
+        auto sock = MakeRef<UrmaSocket>(777);
+        sock->event_fd_ = -1;
+        sock->create_type_ = SOCK_CREATE_TYPE_CONNECT;
+        sock->conn_add_id = 11;
+        sock->SetConnId(22);
+        sock->SetSocketFlags(URMA_SOCKET_MASK_LINK_SWITCH);
+        sock->State(SOCK_STAT_ESTABLISHED);
+        auto device = MakeRef<UrmaDevice>("ut_dev", "", urma_device_attr_t{});
+        sock->context_ = MakeRef<UrmaContext>(nullptr, device, urma_eid_info_t{});
+        return sock;
+    }
+};
+
+TEST_F(UrmaBreakConnectionTest, TryBreakConnection_LinkSwitchDisabled_PreservesConnectionAndPort)
+{
+    auto sock = MakeSocket();
+    sock->socket_flags.store(0);
+    urma_cr_t cr{};
+    cr.status = URMA_CR_ACK_TIMEOUT_ERR;
+    MOCKER_CPP(&LibcApi::shutdown).expects(never());
+    MOCKER_CPP(&UrmaSocket::NotifySocketReadable).expects(never());
+
+    backend_->TryBreakConnection(*sock.Get(), cr, true);
+    EXPECT_EQ(SOCK_STAT_ESTABLISHED, sock->State());
+    EXPECT_FALSE(sock->GetContext()->IsBadPort());
+    EXPECT_EQ(0u, backend_->TakeBrokenConnId(11));
+    GlobalMockObject::verify();
+}
+
+TEST_F(UrmaBreakConnectionTest, TryBreakConnection_RepeatedError_DoesNotRefreshCoolingOrNotifyAgain)
+{
+    auto sock = MakeSocket();
+    urma_cr_t cr{};
+    cr.status = URMA_CR_ACK_TIMEOUT_ERR;
+    MOCKER_CPP(&LibcApi::shutdown).expects(once()).with(eq(777), eq(SHUT_RD)).will(returnValue(0));
+    MOCKER_CPP(&UrmaSocket::NotifySocketReadable).expects(once()).will(returnValue(0));
+
+    backend_->TryBreakConnection(*sock.Get(), cr, true);
+    EXPECT_EQ(SOCK_STAT_BROKEN, sock->State());
+    EXPECT_TRUE(sock->GetContext()->IsBadPort());
+    EXPECT_EQ(22u, backend_->TakeBrokenConnId(11));
+    const auto errorTime = sock->GetContext()->bad_record_.error_occurred_time.load();
+    cr.status = URMA_CR_LOC_LEN_ERR;
+    backend_->TryBreakConnection(*sock.Get(), cr, true);
+    EXPECT_EQ(errorTime, sock->GetContext()->bad_record_.error_occurred_time.load());
+    EXPECT_EQ(URMA_CR_ACK_TIMEOUT_ERR, sock->GetContext()->bad_record_.last_error.load());
+    GlobalMockObject::verify();
+}
+
+TEST_F(UrmaBreakConnectionTest, TryBreakConnection_CoolingDisabled_BreaksAndRecordsClientWithoutCooling)
+{
+    auto sock = MakeSocket();
+    urma_cr_t cr{};
+    cr.status = URMA_CR_REM_ACCESS_ABORT_ERR;
+    MOCKER_CPP(&LibcApi::shutdown).expects(once()).with(eq(777), eq(SHUT_RD)).will(returnValue(0));
+    MOCKER_CPP(&UrmaSocket::NotifySocketReadable).expects(once()).will(returnValue(0));
+
+    backend_->TryBreakConnection(*sock.Get(), cr, false);
+    EXPECT_EQ(SOCK_STAT_BROKEN, sock->State());
+    EXPECT_EQ(22u, backend_->TakeBrokenConnId(11));
+    EXPECT_FALSE(sock->GetContext()->IsBadPort());
+    GlobalMockObject::verify();
+}
+
+TEST_F(UrmaBreakConnectionTest, TryBreakConnection_MissingContext_StillRecordsAndBreaksClient)
+{
+    auto sock = MakeSocket();
+    sock->context_ = nullptr;
+    urma_cr_t cr{};
+    cr.status = URMA_CR_LOC_ACCESS_ERR;
+    MOCKER_CPP(&LibcApi::shutdown).expects(once()).with(eq(777), eq(SHUT_RD)).will(returnValue(0));
+    MOCKER_CPP(&UrmaSocket::NotifySocketReadable).expects(once()).will(returnValue(0));
+
+    backend_->TryBreakConnection(*sock.Get(), cr, true);
+    EXPECT_EQ(SOCK_STAT_BROKEN, sock->State());
+    EXPECT_EQ(22u, backend_->TakeBrokenConnId(11));
+    GlobalMockObject::verify();
+}
+
+TEST_F(UrmaBreakConnectionTest, TryBreakConnection_AcceptSocket_DoesNotRecordClientBrokenConnection)
+{
+    auto sock = MakeSocket();
+    sock->create_type_ = SOCK_CREATE_TYPE_ACCEPT;
+    urma_cr_t cr{};
+    cr.status = URMA_CR_RNR_RETRY_CNT_EXC_ERR;
+    MOCKER_CPP(&LibcApi::shutdown).expects(once()).will(returnValue(0));
+    MOCKER_CPP(&UrmaSocket::NotifySocketReadable).expects(once()).will(returnValue(0));
+
+    backend_->TryBreakConnection(*sock.Get(), cr, false);
+    EXPECT_EQ(SOCK_STAT_BROKEN, sock->State());
+    EXPECT_EQ(0u, backend_->TakeBrokenConnId(11));
+    GlobalMockObject::verify();
+}
+
+TEST_F(UrmaBreakConnectionTest, TryBreakConnection_DuplicatedFd_NotifiesWithoutShutdown)
+{
+    auto sock = MakeSocket();
+    sock->SetSocketFlags(URMA_SOCKET_MASK_TCP_DUPED);
+    urma_cr_t cr{};
+    cr.status = URMA_CR_REM_ACCESS_ABORT_ERR;
+    MOCKER_CPP(&LibcApi::shutdown).expects(never());
+    MOCKER_CPP(&UrmaSocket::NotifySocketReadable).expects(once()).will(returnValue(0));
+
+    backend_->TryBreakConnection(*sock.Get(), cr, false);
+    EXPECT_EQ(SOCK_STAT_BROKEN, sock->State());
+    EXPECT_EQ(22u, backend_->TakeBrokenConnId(11));
+    GlobalMockObject::verify();
+}
+
+TEST_F(UrmaBreakConnectionTest, HandleErrorCqe_BreakingStatuses_PreserveCoolingPolicy)
+{
+    const urma_cr_status_t statuses[] = {URMA_CR_LOC_LEN_ERR,           URMA_CR_LOC_ACCESS_ERR,
+                                         URMA_CR_ACK_TIMEOUT_ERR,       URMA_CR_REM_ACCESS_ABORT_ERR,
+                                         URMA_CR_RNR_RETRY_CNT_EXC_ERR, URMA_CR_LOC_DATA_POISON};
+    for (size_t i = 0; i < sizeof(statuses) / sizeof(statuses[0]); ++i) {
+        SCOPED_TRACE(static_cast<unsigned>(statuses[i]));
+        auto sock = MakeSocket();
+        ArraySet<Socket>::GetInstance().OverrideItem(sock->Fd(), sock.Get());
+        backend_->EraseBrokenConn(11);
+        urma_cr_t cr{};
+        cr.status = statuses[i];
+        cr.user_ctx = SenderCRContext{CTRL_DATA_REQUEST, 5, sock->Fd(), sock->CqeGeneration()}.value;
+        MOCKER_CPP(&LibcApi::shutdown).expects(once()).will(returnValue(0));
+        MOCKER_CPP(&UrmaSocket::NotifySocketReadable).expects(once()).will(returnValue(0));
+
+        backend_->HandleErrorCqe(&cr);
+        EXPECT_EQ(SOCK_STAT_BROKEN, sock->State());
+        EXPECT_EQ(22u, backend_->TakeBrokenConnId(11));
+        EXPECT_EQ(i < 3, sock->GetContext()->IsBadPort());
+        if (i < 3) {
+            EXPECT_EQ(statuses[i], sock->GetContext()->bad_record_.last_error.load());
+        }
+        GlobalMockObject::verify();
+    }
+}
+
 TEST_F(UrmaBackendTest, HandleCqeIgnoresUnsupportedOrMissingSockets)
 {
     urma_cr_t crs[4]{};

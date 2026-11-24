@@ -29,6 +29,8 @@ namespace ock {
 namespace ubs {
 namespace urma {
 
+class UrmaSocket;
+
 class UrmaBackend {
 public:
     static UrmaBackend &Instance()
@@ -138,6 +140,7 @@ private:
 
     Result HandleCqe(uint32_t flags, int cr_count, urma_cr_t *cr);
     void HandleErrorCqe(urma_cr_t *cr);
+    void TryBreakConnection(UrmaSocket &sock, const urma_cr_t &cr, bool cool_down_port);
     void LogInvalidFd(int fd, Socket *sock, const char *site) noexcept;
 
 private:
