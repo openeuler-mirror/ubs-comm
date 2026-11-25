@@ -153,7 +153,6 @@ enum UrmaJfcPollingType {
 constexpr uint8_t URMA_TOKEN_POLICY_PLAIN_TEXT = URMA_TOKEN_PLAIN_TEXT;
 constexpr uint8_t URMA_JFR_RNR_TIMER_DEFAULT = 19; /* RNR single retransmission time: 2us*2^19 = 1.049s */
 constexpr uint8_t URMA_JFS_RNR_RETRY_DEFAULT = 6;
-constexpr uint8_t URMA_JFS_ERROR_TIMEOUT = 2;
 
 struct UrmaBadPortRecord {
     /* Cross-thread without a shared lock: written by the CQE poller thread (RecordPortError),

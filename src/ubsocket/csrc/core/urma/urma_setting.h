@@ -88,6 +88,7 @@ public:
     static uint32_t UBS_DEV_EID_INDEX;
     /* setting for tp */
     static ub_trans_mode UBS_TRANS_MODE;
+    static uint8_t UBS_JFS_ERR_TIMEOUT;
     static int8_t UBS_LINK_PRIORITY;
     /* setting for poller */
     static uint16_t UBS_POLLER_COUNT;

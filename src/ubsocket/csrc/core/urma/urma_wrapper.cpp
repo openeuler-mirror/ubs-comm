@@ -754,7 +754,7 @@ urma_jfs_cfg_t UrmaContext::CreateJfsCfg(uint32_t queueDepth, urma_transport_mod
     cfg.max_rsge = device_->DeviceAttributes().dev_cap.max_jfs_rsge;
     cfg.max_inline_data = device_->DeviceAttributes().dev_cap.max_jfs_inline_len;
     cfg.rnr_retry = URMA_JFS_RNR_RETRY_DEFAULT;
-    cfg.err_timeout = URMA_JFS_ERROR_TIMEOUT;
+    cfg.err_timeout = UrmaSetting::UBS_JFS_ERR_TIMEOUT;
     cfg.user_ctx = userCtx;
     if (priority != UINT8_MAX) {
         cfg.priority = priority;
