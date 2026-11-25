@@ -20,6 +20,7 @@
 #include <set>
 
 #include "common/ubsocket_ref.h"
+#include "urma_socket_types.h"
 
 namespace ock {
 namespace ubs {
@@ -381,12 +382,17 @@ public:
     }
 
 private:
+    /* Embedded in the ring slot at start_addr_ + offset. The leading reserved_header
+     * member keeps the slot head a walkable idle head (each DeferRelease call site
+     * guarantees it) so the node data never aliases ms_ctx. Requires a 64-byte
+     * minimal slot (kChunkSize). */
     struct LaterReleaseNode {
+        UrmaMessageHead reserved_header;
         LaterReleaseNode *next;
         uint64_t offset;
         uint64_t size;
 
-        LaterReleaseNode() noexcept : next{nullptr}, offset{0}, size{0} {}
+        LaterReleaseNode() noexcept : reserved_header{}, next{nullptr}, offset{0}, size{0} {}
         LaterReleaseNode(uint64_t o, uint64_t s) noexcept : next{nullptr}, offset{o}, size{s} {}
     };
 
