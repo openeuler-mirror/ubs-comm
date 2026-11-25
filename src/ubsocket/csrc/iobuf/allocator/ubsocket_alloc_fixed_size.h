@@ -147,14 +147,7 @@ private:
 
 ALWAYS_INLINE FixedThreadCache2 &FixedAllocator::GetTC() noexcept
 {
-    /*
-     * The thread cache is thread local while the allocator is not: it may have been UnInit()ed and
-     * Init()ed again (with a brand new global cache) since this thread used it the last time. So it
-     * must be rebound to the current global cache on every call - Rebind is only a pointer compare
-     * when the binding is unchanged.
-     */
-    static thread_local FixedThreadCache2 tc;
-    tc.Rebind(gc_.Get());
+    static thread_local FixedThreadCache2 tc(gc_.Get());
     return tc;
 }
 

@@ -28,7 +28,10 @@ public:
 
 public:
     FixedGlobalCache() = default;
-    virtual ~FixedGlobalCache() = default;
+    virtual ~FixedGlobalCache()
+    {
+        UBS_VLOG_INFO("GC destroy tid=%ld gc=%p", syscall(SYS_gettid), static_cast<void *>(this));
+    }
 
     ALWAYS_INLINE bool IsInit() const noexcept
     {
@@ -67,6 +70,9 @@ public:
      * @param freeSize     [in] count of mini blocks
      */
     void BatchFree(FixedMiniBlock *block, uint16_t freeSize) noexcept;
+
+    void ReleaseThreadCache(FixedMiniBlock *alignedBlocks, uint16_t alignedCount, FixedMiniBlock *unalignedBlocks,
+                            uint16_t unalignedCount) noexcept;
 
     /**
      * @brief Check if the address in range the global cache
@@ -544,7 +550,9 @@ ALWAYS_INLINE void FixedGlobalCache::UnInitInner() noexcept
 
     /* un-reserve space */
     if (pool_space_start_address_ != 0) {
-        munmap(reinterpret_cast<void *>(pool_space_start_address_), SIZE_1G * options_.pool_space_size_gb);
+        if (munmap(reinterpret_cast<void *>(pool_space_start_address_), SIZE_1G * options_.pool_space_size_gb) == 0) {
+            UBS_VLOG_INFO("VA unmap tid=%ld gc=%p", syscall(SYS_gettid), static_cast<void *>(this));
+        }
         pool_space_start_address_ = 0;
     }
 
@@ -797,6 +805,23 @@ ALWAYS_INLINE void FixedGlobalCache::BatchFree(FixedMiniBlock *block, uint16_t f
     /* tidy */
     TidyUnaligned();
     pthread_spin_unlock(&spinlock_unaligned_);
+}
+
+ALWAYS_INLINE void FixedGlobalCache::ReleaseThreadCache(FixedMiniBlock *alignedBlocks, uint16_t alignedCount,
+                                                        FixedMiniBlock *unalignedBlocks,
+                                                        uint16_t unalignedCount) noexcept
+{
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (!IsInit()) {
+        return;
+    }
+
+    if (alignedBlocks != nullptr) {
+        BatchFree(alignedBlocks, alignedCount);
+    }
+    if (unalignedBlocks != nullptr) {
+        BatchFree(unalignedBlocks, unalignedCount);
+    }
 }
 
 ALWAYS_INLINE bool FixedGlobalCache::InRange(uintptr_t address, uint64_t size) noexcept

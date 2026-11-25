@@ -67,9 +67,6 @@ void FixedAllocator::UnInit() noexcept
 
 void FixedAllocator::UnInitInner() noexcept
 {
-    auto &tc_ = GetTC();
-    tc_.UnInit();
-
     if (gc_ != nullptr) {
         gc_->UnInit();
         gc_ = nullptr;

@@ -34,12 +34,7 @@ public:
         }
     }
 
-    ~FixedThreadCache2()
-    {
-        UnInit();
-    }
-
-    void Rebind(FixedGlobalCache *pool) noexcept;
+    ~FixedThreadCache2();
 
     /* Refill from the global cache in whole batches. */
     bool Allocate(uintptr_t &address) noexcept;
@@ -66,7 +61,6 @@ public:
 private:
     void UpdateBatchSize() noexcept;
     FixedMiniBlock *AllocateFromGC(uint32_t requestSize, uint32_t &allocatedCount) noexcept;
-    void FreeAllToGC() noexcept;
     void FreeToGC() noexcept;
     void DropAll() noexcept;
 

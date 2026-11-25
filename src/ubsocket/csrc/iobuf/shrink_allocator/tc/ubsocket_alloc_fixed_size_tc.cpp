@@ -23,7 +23,6 @@ void FixedDfxTcRegistry::DfxUnbind(FixedThreadCache2 *tc) noexcept
         if (entries_[i].tc != tc) {
             continue;
         }
-        /* 调用方保证归还已完成(FreeAllToGC/DropAll 在前), 此处计数即最终未归还量。 */
         uint32_t unaligned = 0;
         uint32_t alignedMinis = 0;
         int64_t borrowed = 0;
@@ -39,6 +38,12 @@ void FixedDfxTcRegistry::DfxUnbind(FixedThreadCache2 *tc) noexcept
         entries_.erase(entries_.begin() + static_cast<std::ptrdiff_t>(i));
         return;
     }
+}
+
+FixedThreadCache2::~FixedThreadCache2()
+{
+    UBS_VLOG_INFO("TC destroy tid=%ld gc=%p", syscall(SYS_gettid), static_cast<void *>(gc_.Get()));
+    UnInit();
 }
 
 void FixedThreadCache2::UpdateBatchSize() noexcept
@@ -71,37 +76,14 @@ void FixedThreadCache2::UnInit() noexcept
     if (gc_ == nullptr) {
         return;
     }
-    if (gc_->IsInit()) {
-        FreeAllToGC();
-    } else {
-        DropAll();
+    const uint32_t cachedCount = n_m_aligned_free_count_ + unaligned_free_count_;
+    if (gc_->ReleaseThreadCache(n_m_aligned_head_, n_m_aligned_free_count_, unaligned_head_, unaligned_free_count_)) {
+        dfx_borrowed_ -= cachedCount;
     }
+    DropAll();
     /* 先归还再注销: 快照里留下的才是最终未归还量。 */
     GetDfxTcRegistry().DfxUnbind(this);
     gc_ = nullptr;
-}
-
-void FixedThreadCache2::Rebind(FixedGlobalCache *pool) noexcept
-{
-    if (gc_.Get() == pool) {
-        return;
-    }
-
-    if (gc_ != nullptr) {
-        if (gc_->IsInit()) {
-            FreeAllToGC();
-        } else {
-            DropAll();
-        }
-    }
-    GetDfxTcRegistry().DfxUnbind(this);
-    dfx_borrowed_ = 0;
-    gc_ = pool;
-    UpdateBatchSize();
-    if (pool != nullptr) {
-        GetDfxTcRegistry().DfxBind(this);
-        pool->DfxNoteTcBind();
-    }
 }
 
 void FixedThreadCache2::DropAll() noexcept
@@ -112,26 +94,6 @@ void FixedThreadCache2::DropAll() noexcept
     n_m_aligned_head_ = nullptr;
     n_m_aligned_tail_ = nullptr;
     n_m_aligned_free_count_ = 0;
-}
-
-void FixedThreadCache2::FreeAllToGC() noexcept
-{
-    if (unaligned_free_count_ == 0 && n_m_aligned_free_count_ == 0) {
-        return;
-    }
-    if (gc_ == nullptr) {
-        DropAll();
-        return;
-    }
-
-    if (n_m_aligned_head_ != nullptr) {
-        gc_->BatchFree(n_m_aligned_head_, n_m_aligned_free_count_);
-    }
-    if (unaligned_head_ != nullptr) {
-        gc_->BatchFree(unaligned_head_, unaligned_free_count_);
-    }
-    dfx_borrowed_ -= (n_m_aligned_free_count_ + unaligned_free_count_);
-    DropAll();
 }
 
 } // namespace shrink_allocator

@@ -30,17 +30,11 @@ public:
 
     ~FixedThreadCache2()
     {
+        UBS_VLOG_INFO("TC destroy tid=%ld gc=%p", syscall(SYS_gettid), static_cast<void *>(gc_.Get()));
         UnInit();
     }
 
     void UnInit() noexcept;
-
-    /**
-     * @brief Rebind this thread cache to the given global cache
-     *
-     * @param pool    [in] the cache to be bound to
-     */
-    void Rebind(FixedGlobalCache *pool) noexcept;
 
     /**
      * @brief Allocate one buffer from thread cache, if there are no enough buffer, allocate from global cache
@@ -77,7 +71,6 @@ public:
 
 private:
     FixedMiniBlock *AllocateFromGC(uint16_t requestSize, uint16_t &allocatedCount) noexcept;
-    void FreeAllToGC() noexcept;
     void FreeToGC() noexcept;
     void DropAll() noexcept;
 
@@ -115,29 +108,9 @@ ALWAYS_INLINE void FixedThreadCache2::UnInit() noexcept
         return;
     }
 
-    if (LIKELY(gc_->IsInit())) {
-        FreeAllToGC();
-    } else {
-        /* the pool has already been released, the mini blocks held here died together with it */
-        DropAll();
-    }
-
+    gc_->ReleaseThreadCache(n_m_aligned_head_, n_m_aligned_free_count_, unaligned_head_, unaligned_free_count_);
+    DropAll();
     gc_ = nullptr;
-}
-
-ALWAYS_INLINE void FixedThreadCache2::Rebind(FixedGlobalCache *pool) noexcept
-{
-    if (gc_.Get() == pool) {
-        return;
-    }
-
-    if (gc_ != nullptr && gc_->IsInit()) {
-        FreeAllToGC();
-    } else {
-        DropAll();
-    }
-
-    gc_ = pool;
 }
 
 ALWAYS_INLINE void FixedThreadCache2::DropAll() noexcept
@@ -162,29 +135,6 @@ ALWAYS_INLINE FixedMiniBlock *FixedThreadCache2::AllocateFromGC(uint16_t request
 
     allocatedCount = gc_->BatchAllocate(requestSize, false, tmp);
     return tmp;
-}
-
-ALWAYS_INLINE void FixedThreadCache2::FreeAllToGC() noexcept
-{
-    if (UNLIKELY(gc_ == nullptr)) {
-        return;
-    }
-
-    /* step1: free n*m aligned */
-    if (n_m_aligned_head_ != nullptr) {
-        gc_->BatchFree(n_m_aligned_head_, n_m_aligned_free_count_);
-        n_m_aligned_head_ = nullptr;
-        n_m_aligned_tail_ = nullptr;
-        n_m_aligned_free_count_ = 0;
-    }
-
-    /* step2: free unaligned */
-    if (unaligned_head_ != nullptr) {
-        gc_->BatchFree(unaligned_head_, unaligned_free_count_);
-        unaligned_head_ = nullptr;
-        unaligned_tail_ = nullptr;
-        unaligned_free_count_ = 0;
-    }
 }
 
 ALWAYS_INLINE bool FixedThreadCache2::Allocate(uintptr_t &address) noexcept
