@@ -42,6 +42,7 @@ const char *FlowControlModeToStr(FlowControlMode mode)
 #define ENV_URMA_CONNECTS_BUF_DEFAULT_KB "UBS_CONNECTS_BUF_DEFAULT_KB"
 #define ENV_URMA_SEND_BUF_LAZY_ALLOC "UBS_SEND_BUF_LAZY_ALLOC"
 #define ENV_URMA_SEND_BUF_IDLE_RELEASE_SEC "UBS_SEND_BUF_IDLE_RELEASE_SEC"
+#define ENV_UBS_JFS_ERR_TIMEOUT "UBS_JFS_ERR_TIMEOUT"
 #define ENV_URMA_LINK_PRIORITY "UBS_LINK_PRIORITY"
 #define ENV_UBS_INLINE_DATA_THRESHOLD "UBS_INLINE_DATA_THRESHOLD"
 #define ENV_URMA_WRITE_LARGE_THRESHOLD "UBS_WRITE_LARGE_THRESHOLD"
@@ -70,6 +71,7 @@ constexpr int UrmaSetting::MAX_TX_IOV_CNT;
 constexpr uint32_t UrmaSetting::URMA_MEDIUM_IO_MAX_SIZE;
 
 ub_trans_mode UrmaSetting::UBS_TRANS_MODE = ub_trans_mode::RM_CTP;
+uint8_t UrmaSetting::UBS_JFS_ERR_TIMEOUT = 2;
 int8_t UrmaSetting::UBS_LINK_PRIORITY = UBSOCKET_LINK_PRIORITY_NOT_SET;
 
 uint16_t UrmaSetting::UBS_POLLER_COUNT = 2;
@@ -149,6 +151,7 @@ void UrmaSetting::Init() noexcept
         {"UBS_PROF_DUMP_FILE_PATH", GlobalSetting::UBS_PROF_DUMP_PATH},
         {"UBS_OPT_LINK_HANDSHAKE_ENABLE",
          GlobalSetting::UBS_HAND_SHAKE_MODE == UBHandshakeMode::UB_SOCK_OPT ? "true" : "false"},
+        {ENV_UBS_JFS_ERR_TIMEOUT, std::to_string(UBS_JFS_ERR_TIMEOUT)},
         {"UBS_LINK_PRIORITY", std::to_string(UBS_LINK_PRIORITY)},
         {"UBS_DEV_NAME", UBS_DEV_NAME},
         {"UBS_DEV_EID_INDEX", std::to_string(UBS_DEV_EID_INDEX)},
@@ -199,6 +202,7 @@ void UrmaSetting::AddRules()
                                {ENV_URMA_CONNECTS_BUF_DEFAULT_KB, false, 4, 256},
                                {ENV_URMA_SEND_BUF_LAZY_ALLOC, false, 0, 1},
                                {ENV_URMA_SEND_BUF_IDLE_RELEASE_SEC, false, 0, 86400},
+                               {ENV_UBS_JFS_ERR_TIMEOUT, false, 0, 31},
                                {ENV_URMA_LINK_PRIORITY, false, UBSOCKET_LINK_PRIORITY_NOT_SET, URMA_MAX_PRIORITY},
                                {ENV_UBS_INLINE_DATA_THRESHOLD, false, 256, 4096},
                                {ENV_URMA_WRITE_LARGE_THRESHOLD, false, 0, 1024},
@@ -274,6 +278,9 @@ Result UrmaSetting::LoadEnv()
     }
     if (GS::GetEnvAndValidate(ENV_URMA_SEND_BUF_IDLE_RELEASE_SEC, int64_env_value)) {
         UBS_SEND_BUF_IDLE_RELEASE_SEC = static_cast<uint32_t>(int64_env_value);
+    }
+    if (GS::GetEnvAndValidate(ENV_UBS_JFS_ERR_TIMEOUT, int64_env_value)) {
+        UBS_JFS_ERR_TIMEOUT = static_cast<uint8_t>(int64_env_value);
     }
     if (GS::GetEnvAndValidate(ENV_URMA_LINK_PRIORITY, int64_env_value)) {
         UBS_LINK_PRIORITY = static_cast<int8_t>(int64_env_value);
