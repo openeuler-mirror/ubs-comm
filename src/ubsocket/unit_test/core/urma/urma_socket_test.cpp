@@ -650,6 +650,67 @@ TEST_F(UrmaSocketTest, ReleasePendingTxMsgsReclaimsPendingBlockRefsAndSkipsSenti
     EXPECT_EQ(TEST_CAPACITY - 3 * TEST_CHUNK, sock.SendCtx()->buf->Available());
 }
 
+/*
+ * Regression of the teardown coredump: a tx error path parks a LaterReleaseNode
+ * inside the abandoned ring slot. The node parks past the slot head, so the head
+ * must stay a walkable idle head {message_size, user_ctx=0} the whole time — the
+ * walk reads it, chain-steps across and keeps reclaiming the in-flight data
+ * message chained behind.
+ */
+TEST_F(UrmaSocketTest, ReleasePendingTxMsgsRestoresDeferredSlotsBeforeWalk)
+{
+    constexpr uint64_t capacity = 131072;
+    constexpr uint64_t deferredOffset = 65536;
+    UrmaSocket sock(TEST_FD);
+    /* UrmaSockContinuousBuf takes ownership of the ring (deleted in ~UrmaSockContinuousBuf) */
+    AttachSendCtx(&sock, new UrmaSockContinuousBuf(new UrmaSockRingBuf(capacity),
+                                                   reinterpret_cast<uintptr_t>(g_mock_buf)),
+                  reinterpret_cast<uintptr_t>(g_mock_buf));
+
+    /* [0, 64KB): post-ack idle slots (user_ctx=0, valid message_size) — must be skipped */
+    for (uint64_t off = 0; off < deferredOffset; off += TEST_CHUNK) {
+        uint64_t slot = UINT64_MAX;
+        ASSERT_TRUE(sock.SendCtx()->buf->Allocate(TEST_CHUNK, slot));
+        ASSERT_EQ(off, slot);
+        auto *head = reinterpret_cast<UrmaMessageHead *>(sock.SendCtx()->addr + slot);
+        head->message_size = TEST_CHUNK;
+        head->user_ctx = 0;
+    }
+
+    /* the abandoned slot: tx error path stamps user_ctx=0, then DeferRelease parks a
+     * node past the slot head (the head itself must stay untouched and walkable) */
+    uint64_t deferredSlot = UINT64_MAX;
+    ASSERT_TRUE(sock.SendCtx()->buf->Allocate(TEST_CHUNK, deferredSlot));
+    ASSERT_EQ(deferredOffset, deferredSlot);
+    auto *deferredHead = reinterpret_cast<UrmaMessageHead *>(sock.SendCtx()->addr + deferredSlot);
+    deferredHead->message_size = TEST_CHUNK;
+    deferredHead->user_ctx = 0;
+    sock.SendCtx()->buf->DeferRelease(deferredSlot, TEST_CHUNK);
+    /* precondition: the parked node did NOT alias the head — it stays walkable */
+    ASSERT_EQ(0U, UnpackUserCtx(deferredHead->ms_ctx));
+    ASSERT_EQ(TEST_CHUNK, deferredHead->message_size);
+
+    /* in-flight data message chained behind the deferred slot: acks never arrive */
+    Block block(nullptr, 0, 2);
+    auto *refs = new std::vector<BlockRef>(1);
+    refs->front().block = &block;
+    uint64_t dataSlot = UINT64_MAX;
+    ASSERT_TRUE(sock.SendCtx()->buf->Allocate(TEST_CHUNK, dataSlot));
+    ASSERT_EQ(deferredOffset + TEST_CHUNK, dataSlot);
+    auto *dataHead = reinterpret_cast<UrmaMessageHead *>(sock.SendCtx()->addr + dataSlot);
+    dataHead->message_size = TEST_CHUNK;
+    dataHead->user_ctx = reinterpret_cast<uintptr_t>(refs);
+
+    sock.ReleasePendingTxMsgs();
+    /* the in-flight block_refs behind the deferred slot were reclaimed */
+    EXPECT_EQ(1, block.nshared.load());
+    /* the deferred slot head stayed a walkable idle head */
+    EXPECT_EQ(0U, UnpackUserCtx(deferredHead->ms_ctx));
+    EXPECT_EQ(TEST_CHUNK, deferredHead->message_size);
+    /* flush released the deferred slot accounting; reclaim_tail_ stays at 0 */
+    EXPECT_EQ(capacity - deferredOffset - 2 * TEST_CHUNK, sock.SendCtx()->buf->Available());
+}
+
 TEST_F(UrmaSocketTest, SegmentExchangeHelpersRejectMissingResourcesAndCommitPeer)
 {
     UrmaSocket sock(TEST_FD);

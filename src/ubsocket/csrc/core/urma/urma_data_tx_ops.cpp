@@ -386,6 +386,11 @@ ssize_t UrmaTxOps::WriteInline(const SocketPtr &sock, const iovec *iov, int iovc
     const size_t payload_capacity = static_cast<size_t>(real_size) - URMA_INLINE_MESSAGE_CTRL_COST;
     const size_t payload_len = (total < payload_capacity) ? total : payload_capacity;
     if (UNLIKELY(payload_len == 0)) {
+        /* no message is written to this slot: stamp an idle head over whatever the
+         * slot holds (a previous message's head, incl. a deleted block_refs pointer
+         * that must never survive as user_ctx) before parking the deferred node */
+        auto *head = reinterpret_cast<UrmaMessageHead *>(send_ctx->addr + buf_offset);
+        head->ms_ctx = PackMessageSizeUserCtx(static_cast<uint16_t>(real_size), 0);
         send_ctx->buf->DeferRelease(buf_offset, real_size);
         ClearWritableIfBlocked(sock);
         errno = EAGAIN;
