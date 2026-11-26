@@ -118,7 +118,6 @@ private:
     /* Client 专有 */
     bool tcp_connect_started_ = false; /* 阶段 A 是否已发起非阻塞 connect */
     bool degradable_ = false;          /* 仅 poll 线程访问：本次失败是否可降级 */
-    std::vector<UrmaContextPtr> sorted_contexts_; /* 本端 context 排序快照：req 填充与 rsp index 解析共用 */
     uint64_t sent_last_conn_id_ = 0; /* 已随 req 发出的对端坏链 conn_id（0 = 无），协商成功后流转 EraseBrokenConn */
 
     /* Server 专有 */
@@ -139,8 +138,9 @@ private:
     uint32_t peer_version_ = 0;
     ub_trans_mode trans_mode_{RM_CTP};
     uint32_t conn_flag_ = 0;
-    UrmaContextPtr selected_context_{nullptr}; /* 协商选出的 context（server: SelectContext；client: index 解析） */
-    int32_t selected_context_index_{-1};
+    UrmaContextPtr selected_context_{nullptr}; /* 协商选出的本端 context */
+    int32_t selected_path_id_{0};
+    int32_t local_active_index_{-1};
     uint64_t conn_id_{0}; /* 本连接号：server 分配 / client 来自 rsp */
     /* 协商后的 buf size（KB）：两端不一致时降级 TCP，一致时取该值初始化 send/recv buf */
     uint32_t conn_buf_kb_ = 0;

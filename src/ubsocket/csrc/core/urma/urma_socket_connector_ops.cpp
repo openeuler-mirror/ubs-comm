@@ -16,6 +16,7 @@
 #include "common/ubsocket_common_includes.h"
 #include "common/ubsocket_version.h"
 #include "core/ubsocket_socket_helper.h"
+#include "urma_jetty_path_pool.h"
 #include "urma_socket.h"
 
 namespace ock {
@@ -56,6 +57,11 @@ Result UrmaConnectorOps::PrepareConnect(int new_fd, const struct sockaddr *addre
     raw_fd_ = new_fd;
     SocketConnHelper::SetTcpNoDelay(new_fd);
     conn_info.peer_ip = SocketConnHelper::ExtractIpFromSockAddr(address);
+    if (sock != nullptr && address != nullptr && address->sa_family == AF_INET) {
+        auto *urma_sock = RefStaticCastToRaw<UrmaSocket>(sock);
+        const auto *addr_in = reinterpret_cast<const sockaddr_in *>(address);
+        urma_sock->SetDstIp(ntohl(addr_in->sin_addr.s_addr));
+    }
     conn_info.create_time = std::chrono::system_clock::now();
     conn_info.type_fd = 1;
     UBS_VLOG_TRACE("prepare connect fd=%d, ip=%s, create_time=%lu", raw_fd_, conn_info.peer_ip.c_str(),
@@ -80,14 +86,18 @@ Result UrmaConnectorOps::Negotiate(int new_fd, const SocketPtr &sock)
     req.recv_buf_kb = UrmaSetting::UBS_CONNECTS_BUF_DEFAULT_KB;
     req.conn_flag |= GlobalSetting::UBS_ENABLE_DEGRADE ? URMA_SOCKET_MASK_DEGRADE : 0;
     req.conn_flag |= GlobalSetting::UBS_BACKUP_LINK_ENABLED ? URMA_SOCKET_MASK_LINK_SWITCH : 0;
+    req.path_cooling_mask = UrmaJettyPathPool::CooledMask(urma_sock->DstIp());
+    UrmaJettyPathPool::LogPathCoolingHandshake(new_fd, urma_sock->DstIp(), req.path_cooling_mask);
 
-    /* fill local context health list from sorted_contexts_ */
-    auto sorted_contexts = UrmaBackend::Instance().GetContextPoll()->SortedContexts();
+    auto context_pool = UrmaBackend::Instance().GetContextPoll();
+    req.client_physical_cpu_id = context_pool->PhysicalCpuId();
+    /* Keep the legacy enumeration on wire; port health is superseded by path_cooling_mask. */
+    auto sorted_contexts = context_pool->SortedContexts();
     req.context_count = std::min(static_cast<uint32_t>(sorted_contexts.size()), URMA_MAX_CONTEXT_COUNT);
     for (uint32_t i = 0; i < req.context_count; ++i) {
         const auto &ctx = sorted_contexts[i];
         req.context_health[i].eid_index = ctx->EidInfo().eid_index;
-        req.context_health[i].is_bad = ctx->IsBadPort() ? 1 : 0;
+        req.context_health[i].is_bad = 0;
     }
 
     /* carry last broken conn_id for this peer so server can clean stale resources */
@@ -128,14 +138,22 @@ Result UrmaConnectorOps::Negotiate(int new_fd, const SocketPtr &sock)
     urma_sock->SetTransMode(rsp.trans_mode);
     urma_sock->SetSocketFlags(rsp.conn_flag);
     urma_sock->SetConnId(rsp.conn_id);
-    /* apply negotiated context if acceptor selected one */
-    if (rsp.selected_context_index < 0 || static_cast<uint32_t>(rsp.selected_context_index) >= req.context_count) {
-        UBS_VLOG_WARN("negotiate fd=%d, has no context valid: %d", raw_fd_, rsp.selected_context_index);
+    int32_t local_active_index = -1;
+    if (!context_pool->PathIndices(rsp.selected_path_id, &local_active_index, nullptr)) {
+        UBS_VLOG_WARN("negotiate fd=%d, has no path valid: %d", raw_fd_, rsp.selected_path_id);
         return UBS_TCP_EXCHANGE | SocketMaskToErrnoFlag(urma_sock->socket_flags);
     }
-    urma_sock->context_ = sorted_contexts[rsp.selected_context_index];
-    UBS_VLOG_TRACE("negotiate fd=%d, buf_size(%u, %u) eid(%lx, %lx) sel_ctx=%d", raw_fd_, rsp.send_buf_kb, rsp.recv_buf_kb,
-                   urma_sock->context_->EidInfo().eid.in6.subnet_prefix, urma_sock->context_->EidInfo().eid.in6.interface_id, rsp.selected_context_index);
+    urma_sock->context_ = context_pool->ContextByActiveIndex(local_active_index);
+    if (urma_sock->context_ == nullptr) {
+        UBS_VLOG_WARN("negotiate fd=%d, path=%d has no local context at active=%d", raw_fd_, rsp.selected_path_id,
+                      local_active_index);
+        return UBS_TCP_EXCHANGE | SocketMaskToErrnoFlag(urma_sock->socket_flags);
+    }
+    urma_sock->SetPathInfo(rsp.selected_path_id, local_active_index);
+    char path_text[URMA_PATH_TEXT_SIZE];
+    UrmaJettyPathPool::FormatPath(rsp.selected_path_id, path_text, sizeof(path_text));
+    UBS_VLOG_DEBUG("path applied: role=client fd=%d conn_id=%lu %s eid=" EID_FMT, raw_fd_,
+                   static_cast<unsigned long>(rsp.conn_id), path_text, EID_ARGS(urma_sock->context_->EidInfo().eid));
     return UBS_OK;
 }
 

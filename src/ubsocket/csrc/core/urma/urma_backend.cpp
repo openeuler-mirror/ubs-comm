@@ -19,6 +19,7 @@
 #include "under_api/dl_libc_api.h"
 #include "urma_data_rx_ops.h"
 #include "urma_data_tx_ops.h"
+#include "urma_jetty_path_pool.h"
 #include "urma_resource_reaper.h"
 #include "urma_socket.h"
 #include "urma_socket_acceptor_ops.h"
@@ -783,7 +784,7 @@ void UrmaBackend::LogInvalidFd(int fd, Socket *sock, const char *site) noexcept
     UBS_VLOG_ERR("socket is invalid for fd: %d (site=%s)", fd, site);
 }
 
-void UrmaBackend::TryBreakConnection(UrmaSocket &sock, const urma_cr_t &cr, bool cool_down_port)
+void UrmaBackend::TryBreakConnection(UrmaSocket &sock, const urma_cr_t &cr, bool cool_down_path)
 {
     if (!sock.LinkSwitchEnable()) {
         UBS_VLOG_ERR("skip breaking connection with link switching disabled: fd=%d, status=%u, user_ctx=0x%lx, "
@@ -798,19 +799,19 @@ void UrmaBackend::TryBreakConnection(UrmaSocket &sock, const urma_cr_t &cr, bool
         return;
     }
 
-    bool port_cooled = false;
-    if (cool_down_port) {
-        auto ctx = sock.GetContext();
-        if (ctx != nullptr) {
-            ctx->RecordPortError(cr.status);
-            port_cooled = true;
-        } else {
-            UBS_VLOG_WARN("break connection without port cooling: context is null, fd=%d, status=%u", sock.Fd(),
-                          static_cast<unsigned>(cr.status));
+    const bool is_client = sock.create_type_ == SOCK_CREATE_TYPE_CONNECT;
+    if (cool_down_path && is_client) {
+        urma_eid_t client_eid{};
+        const urma_eid_t *client_eid_ptr = nullptr;
+        auto context = sock.GetContext();
+        if (context != nullptr) {
+            client_eid = context->EidInfo().eid;
+            client_eid_ptr = &client_eid;
         }
+        UrmaJettyPathPool::MarkPathCooling(sock.DstIp(), sock.PathId(), cr.status, client_eid_ptr);
     }
 
-    if (sock.create_type_ == SOCK_CREATE_TYPE_CONNECT) {
+    if (is_client) {
         RecordBrokenConn(sock.GetPeerAddrId(), sock.GetConnId());
     }
     sock.State(SocketState::SOCK_STAT_BROKEN);
@@ -819,9 +820,10 @@ void UrmaBackend::TryBreakConnection(UrmaSocket &sock, const urma_cr_t &cr, bool
     }
     sock.NotifySocketReadable();
     UBS_VLOG_ERR("connection broken: fd=%d, conn_id=%lu, status=%u, user_ctx=0x%lx, local_id=%u, "
-                 "op_code=%u, flag=0x%hhx, port_cooled=%d",
+                 "op_code=%u, flag=0x%hhx, path_id=%d, path_cooling=%d",
                  sock.Fd(), static_cast<unsigned long>(sock.GetConnId()), static_cast<unsigned>(cr.status), cr.user_ctx,
-                 cr.local_id, static_cast<unsigned>(cr.opcode), cr.flag.value, static_cast<int>(port_cooled));
+                 cr.local_id, static_cast<unsigned>(cr.opcode), cr.flag.value, sock.PathId(),
+                 static_cast<int>(cool_down_path && is_client));
 }
 
 void UrmaBackend::HandleErrorCqe(urma_cr_t *cr)
@@ -907,13 +909,13 @@ void UrmaBackend::HandleErrorCqe(urma_cr_t *cr)
     switch (cr->status) {
         case URMA_CR_SUCCESS:
             break;
-        // switch route with port cooling status 2/4/9
+        // switch route with client path cooling status 2/4/9
         case URMA_CR_LOC_LEN_ERR:
         case URMA_CR_LOC_ACCESS_ERR:
         case URMA_CR_ACK_TIMEOUT_ERR:
             TryBreakConnection(*urma_sock, *cr, true);
             break;
-        // broken channel without port cooling status 1/3/5/6/7/8/10/11/14/15/16
+        // broken channel without path cooling status 1/3/5/6/7/8/10/11/14/15/16
         case URMA_CR_UNSUPPORTED_OPCODE_ERR:
         case URMA_CR_LOC_OPERATION_ERR:
         case URMA_CR_REM_RESP_LEN_ERR:

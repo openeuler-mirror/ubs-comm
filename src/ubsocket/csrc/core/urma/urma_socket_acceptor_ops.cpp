@@ -18,6 +18,7 @@
 #include "core/ubsocket_socket_helper.h"
 #include "urma_setting.h"
 #include "urma_socket.h"
+#include "urma_jetty_path_pool.h"
 
 namespace ock {
 namespace ubs {
@@ -123,18 +124,20 @@ Result UrmaAcceptorOps::Negotiate(SocketPtr socketPtr)
         CleanStaleSock(req.last_conn_id, urma_sock);
     }
 
-    /* match peer context health list against local contexts, select first healthy pair */
     UrmaNegotiateRsp rsp = {};
-    int32_t selected_index = -1;
-    if (req.context_count == 0 || req.context_count > URMA_MAX_CONTEXT_COUNT) {
-        UBS_VLOG_ERR("negotiate fd=%d, invalid context_count=%u", fd, req.context_count);
-        return UBS_INVALID_PARAM;
-    }
-    auto nego_ctx = UrmaBackend::Instance().GetContextPoll()->SelectContext(
-        UrmaPortSelectionPolicy::PSP_ROUND_ROBIN, &selected_index, req.context_health, req.context_count);
+    int32_t selected_path_id = 0;
+    int32_t local_active_index = -1;
+    auto nego_ctx = UrmaBackend::Instance().GetContextPoll()->SelectPath(req.path_cooling_mask,
+                                                                       req.client_physical_cpu_id, &selected_path_id,
+                                                                       &local_active_index);
     if (nego_ctx != nullptr) {
         urma_sock->context_ = nego_ctx;
-        UBS_VLOG_TRACE("negotiate fd=%d, selected context index=%d", fd, selected_index);
+        urma_sock->SetPathInfo(selected_path_id, local_active_index);
+        char path_text[URMA_PATH_TEXT_SIZE];
+        UrmaJettyPathPool::FormatPath(selected_path_id, path_text, sizeof(path_text));
+        UBS_VLOG_DEBUG("path applied: role=server fd=%d conn_id=%lu %s eid=" EID_FMT, fd,
+                       static_cast<unsigned long>(urma_sock->GetConnId()), path_text,
+                       EID_ARGS(nego_ctx->EidInfo().eid));
     }
 
     uint32_t local_send_kb = UrmaSetting::UBS_CONNECTS_BUF_DEFAULT_KB;
@@ -160,7 +163,8 @@ Result UrmaAcceptorOps::Negotiate(SocketPtr socketPtr)
     rsp.send_buf_kb = local_send_kb;
     rsp.recv_buf_kb = local_recv_kb;
     rsp.conn_flag = urma_sock->socket_flags;
-    rsp.selected_context_index = selected_index;
+    rsp.selected_context_index = -1; /* deprecated */
+    rsp.selected_path_id = selected_path_id;
     rsp.conn_id = urma_sock->GetConnId();
 
     ret = SocketConnHelper::SendLengthPrefixed(fd, &rsp, sizeof(rsp), NEGOTIATE_ACCEPT_TIMEOUT_MS);
@@ -170,11 +174,12 @@ Result UrmaAcceptorOps::Negotiate(SocketPtr socketPtr)
         return ret;
     }
     if (nego_ctx == nullptr) {
-        UBS_VLOG_WARN("negotiate fd=%d, has no context valid: %d", fd, rsp.selected_context_index);
+        UBS_VLOG_WARN("negotiate fd=%d, has no path valid: %d", fd, rsp.selected_path_id);
         return UBS_TCP_EXCHANGE | SocketMaskToErrnoFlag(urma_sock->socket_flags);
     }
-    UBS_VLOG_TRACE("negotiate fd=%d, buf_size(%u, %u) eid(%lx, %lx) sel_ctx=%d", fd, rsp.send_buf_kb, rsp.recv_buf_kb,
-                   urma_sock->context_->EidInfo().eid.in6.subnet_prefix, urma_sock->context_->EidInfo().eid.in6.interface_id, selected_index);
+    UBS_VLOG_TRACE("negotiate fd=%d, buf_size(%u, %u) eid(%lx, %lx) path=%d", fd, rsp.send_buf_kb, rsp.recv_buf_kb,
+                   urma_sock->context_->EidInfo().eid.in6.subnet_prefix,
+                   urma_sock->context_->EidInfo().eid.in6.interface_id, selected_path_id);
     return UBS_OK;
 }
 

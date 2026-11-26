@@ -82,6 +82,7 @@ uint32_t UrmaSetting::UBS_BUF_POOL_SPACE_SIZE = 3;
 uint16_t UrmaSetting::UBS_BUF_INIT_SIZE_MB = 64;
 uint32_t UrmaSetting::UBS_BUF_DIRECT_INIT_SIZE_MB = 64;
 uint64_t UrmaSetting::UBS_BAD_UBPORT_TTL = 300;
+uint64_t UrmaSetting::UBS_PATH_COOLING_TTL = 300;
 uint32_t UrmaSetting::UBS_KEEPALIVE_TIME = 0;
 uint32_t UrmaSetting::UBS_KEEPALIVE_INTVL = 0;
 uint32_t UrmaSetting::UBS_KEEPALIVE_PROBES = 1;

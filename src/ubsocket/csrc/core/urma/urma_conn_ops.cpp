@@ -22,6 +22,7 @@
 #include "core/ubsocket_socket.h"
 #include "core/ubsocket_socket_helper.h"
 #include "under_api/dl_libc_api.h"
+#include "urma_jetty_path_pool.h"
 #include "urma_setting.h"
 
 namespace ock {
@@ -332,14 +333,18 @@ Result UrmaConnOps::BuildNegotiateReq()
     req.recv_buf_kb = UrmaSetting::UBS_CONNECTS_BUF_DEFAULT_KB;
     req.conn_flag |= GlobalSetting::UBS_ENABLE_DEGRADE ? URMA_SOCKET_MASK_DEGRADE : 0;
     req.conn_flag |= GlobalSetting::UBS_BACKUP_LINK_ENABLED ? URMA_SOCKET_MASK_LINK_SWITCH : 0;
+    req.path_cooling_mask = UrmaJettyPathPool::CooledMask(urma_sock_->DstIp());
+    UrmaJettyPathPool::LogPathCoolingHandshake(fd_, urma_sock_->DstIp(), req.path_cooling_mask);
 
-    /* 本端 context 健康列表：server 据此选择健康 context pair，选中 index 由 rsp 带回 */
-    sorted_contexts_ = UrmaBackend::Instance().GetContextPoll()->SortedContexts();
-    req.context_count = std::min(static_cast<uint32_t>(sorted_contexts_.size()), URMA_MAX_CONTEXT_COUNT);
+    auto context_pool = UrmaBackend::Instance().GetContextPoll();
+    req.client_physical_cpu_id = context_pool->PhysicalCpuId();
+    /* Keep the legacy enumeration on wire; port health is superseded by path_cooling_mask. */
+    auto sorted_contexts = context_pool->SortedContexts();
+    req.context_count = std::min(static_cast<uint32_t>(sorted_contexts.size()), URMA_MAX_CONTEXT_COUNT);
     for (uint32_t i = 0; i < req.context_count; ++i) {
-        const auto &ctx = sorted_contexts_[i];
+        const auto &ctx = sorted_contexts[i];
         req.context_health[i].eid_index = ctx->EidInfo().eid_index;
-        req.context_health[i].is_bad = ctx->IsBadPort() ? 1 : 0;
+        req.context_health[i].is_bad = 0;
     }
 
     /* 携带对端上次坏链的 conn_id，server 据此清理陈旧连接 */
@@ -359,12 +364,6 @@ Result UrmaConnOps::BuildNegotiateReply()
 {
     if (!pending_send_buf_.empty()) {
         return UBS_OK; /* 已构建，等待 poll 线程续发 */
-    }
-
-    if (req_.context_count == 0 || req_.context_count > URMA_MAX_CONTEXT_COUNT) {
-        UBS_VLOG_ERR("UrmaConnOps invalid peer context_count(%u), fd: %d\n", req_.context_count, fd_);
-        MarkFailure(EINVAL, false);
-        return UBS_ERROR;
     }
 
     UBSVersion local_version = UBS_PROTOCOL_VERSION;
@@ -401,9 +400,9 @@ Result UrmaConnOps::BuildNegotiateReply()
     }
     conn_id_ = UrmaBackend::Instance().AllocConnId();
 
-    /* 对端 context 健康列表 × 本端 context 列表 → 选出健康 pair（无则 selected_context_ 为空，rsp 携带 -1） */
-    selected_context_ = UrmaBackend::Instance().GetContextPoll()->SelectContext(
-        UrmaPortSelectionPolicy::PSP_ROUND_ROBIN, &selected_context_index_, req_.context_health, req_.context_count);
+    selected_context_ = UrmaBackend::Instance().GetContextPoll()->SelectPath(req_.path_cooling_mask,
+                                                                            req_.client_physical_cpu_id,
+                                                                            &selected_path_id_, &local_active_index_);
 
     uint32_t local_kb = UrmaSetting::UBS_CONNECTS_BUF_DEFAULT_KB;
     if (req_.send_buf_kb != local_kb || req_.recv_buf_kb != local_kb) {
@@ -421,7 +420,8 @@ Result UrmaConnOps::BuildNegotiateReply()
     rsp.send_buf_kb = conn_buf_kb_;
     rsp.recv_buf_kb = conn_buf_kb_;
     rsp.conn_flag = conn_flag_;
-    rsp.selected_context_index = selected_context_index_;
+    rsp.selected_context_index = -1; /* deprecated */
+    rsp.selected_path_id = selected_path_id_;
     rsp.conn_id = conn_id_;
 
     uint32_t body_len = sizeof(rsp);
@@ -441,6 +441,12 @@ void UrmaConnOps::ApplyNegotiatedConfig()
     urma_sock_->SetConnId(conn_id_);
     if (selected_context_ != nullptr) {
         urma_sock_->context_ = selected_context_; /* friend 访问，与同步路径一致 */
+        urma_sock_->SetPathInfo(selected_path_id_, local_active_index_);
+        char path_text[URMA_PATH_TEXT_SIZE];
+        UrmaJettyPathPool::FormatPath(selected_path_id_, path_text, sizeof(path_text));
+        UBS_VLOG_DEBUG("path applied: role=%s fd=%d conn_id=%lu %s eid=" EID_FMT,
+                       role_ == ConnRole::kClient ? "client" : "server", fd_, static_cast<unsigned long>(conn_id_),
+                       path_text, EID_ARGS(selected_context_->EidInfo().eid));
     }
     /* 根据协商后的 buf_size 初始化 send/recv ring buffer */
     if (urma_sock_->InitBufs(conn_buf_kb_) != UBS_OK) {
@@ -704,14 +710,14 @@ ConnStageResult UrmaConnOps::DoWaitNegotiate()
         conn_id_ = rsp_.conn_id;
         conn_buf_kb_ = rsp_.send_buf_kb;
 
-        /* 按 server 选中的 index 解析 context；先写回 flags（失败路径据此判定可降级性，对齐同步顺序） */
-        if (rsp_.selected_context_index >= 0 &&
-            static_cast<uint32_t>(rsp_.selected_context_index) < sorted_contexts_.size()) {
-            selected_context_ = sorted_contexts_[static_cast<uint32_t>(rsp_.selected_context_index)];
+        auto context_pool = UrmaBackend::Instance().GetContextPoll();
+        selected_path_id_ = rsp_.selected_path_id;
+        if (context_pool->PathIndices(selected_path_id_, &local_active_index_, nullptr)) {
+            selected_context_ = context_pool->ContextByActiveIndex(local_active_index_);
         }
         ApplyNegotiatedConfig();
         if (selected_context_ == nullptr) {
-            UBS_VLOG_WARN("UrmaConnOps negotiate has no context valid: %d, fd: %d\n", rsp_.selected_context_index, fd_);
+            UBS_VLOG_WARN("UrmaConnOps negotiate has no path valid: %d, fd: %d\n", selected_path_id_, fd_);
             MarkFailure(ECONNREFUSED, urma_sock_->DegradeEnable());
             return ConnStageResult::kFailed;
         }
@@ -739,10 +745,10 @@ ConnStageResult UrmaConnOps::DoWaitNegotiate()
             state_.store(ConnState::kConnEstablished, std::memory_order_release);
             return ConnStageResult::kDone;
         }
-        /* No healthy context pair: the rsp carrying selected_context_index=-1 has been sent; degrade
-         * in-band and deliver (kDone), otherwise fail and close */
+        /* No usable path: the rsp carrying selected_path_id=0 has been sent; degrade in-band and
+         * deliver (kDone), otherwise fail and close. */
         if (selected_context_ == nullptr) {
-            UBS_VLOG_WARN("UrmaConnOps negotiate has no context valid, fd: %d\n", fd_);
+            UBS_VLOG_WARN("UrmaConnOps negotiate has no path valid, fd: %d\n", fd_);
             if (!DegradeToTcp(SOCK_CREATE_TYPE_ACCEPT)) {
                 UBS_VLOG_ERR("UrmaConnOps negotiate has no context valid, degrade to TCP failed, fd: %d\n", fd_);
                 return ConnStageResult::kFailed;

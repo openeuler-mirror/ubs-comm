@@ -24,6 +24,7 @@
 #include "urma_backend.h"
 #include "urma_context_pool.h"
 #include "urma_io_buf_pool.h"
+#include "urma_jetty_path_pool.h"
 #include "urma_poller_agg.h"
 #include "urma_socket.h"
 
@@ -449,10 +450,12 @@ protected:
     }
 };
 
-TEST_F(UrmaBreakConnectionTest, TryBreakConnection_LinkSwitchDisabled_PreservesConnectionAndPort)
+TEST_F(UrmaBreakConnectionTest, TryBreakConnection_LinkSwitchDisabled_PreservesConnectionAndPath)
 {
     auto sock = MakeSocket();
     sock->socket_flags.store(0);
+    sock->SetDstIp(0x0a000001);
+    sock->SetPathInfo(1, 6);
     urma_cr_t cr{};
     cr.status = URMA_CR_ACK_TIMEOUT_ERR;
     MOCKER_CPP(&LibcApi::shutdown).expects(never());
@@ -461,13 +464,16 @@ TEST_F(UrmaBreakConnectionTest, TryBreakConnection_LinkSwitchDisabled_PreservesC
     backend_->TryBreakConnection(*sock.Get(), cr, true);
     EXPECT_EQ(SOCK_STAT_ESTABLISHED, sock->State());
     EXPECT_FALSE(sock->GetContext()->IsBadPort());
+    EXPECT_EQ(0, UrmaJettyPathPool::CooledMask(sock->DstIp()));
     EXPECT_EQ(0u, backend_->TakeBrokenConnId(11));
     GlobalMockObject::verify();
 }
 
-TEST_F(UrmaBreakConnectionTest, TryBreakConnection_RepeatedError_DoesNotRefreshCoolingOrNotifyAgain)
+TEST_F(UrmaBreakConnectionTest, TryBreakConnection_RepeatedError_DoesNotNotifyAgain)
 {
     auto sock = MakeSocket();
+    sock->SetDstIp(0x0a000002);
+    sock->SetPathInfo(1, 6);
     urma_cr_t cr{};
     cr.status = URMA_CR_ACK_TIMEOUT_ERR;
     MOCKER_CPP(&LibcApi::shutdown).expects(once()).with(eq(777), eq(SHUT_RD)).will(returnValue(0));
@@ -475,19 +481,21 @@ TEST_F(UrmaBreakConnectionTest, TryBreakConnection_RepeatedError_DoesNotRefreshC
 
     backend_->TryBreakConnection(*sock.Get(), cr, true);
     EXPECT_EQ(SOCK_STAT_BROKEN, sock->State());
-    EXPECT_TRUE(sock->GetContext()->IsBadPort());
+    EXPECT_FALSE(sock->GetContext()->IsBadPort());
+    EXPECT_EQ(1, UrmaJettyPathPool::CooledMask(sock->DstIp()));
     EXPECT_EQ(22u, backend_->TakeBrokenConnId(11));
-    const auto errorTime = sock->GetContext()->bad_record_.error_occurred_time.load();
     cr.status = URMA_CR_LOC_LEN_ERR;
     backend_->TryBreakConnection(*sock.Get(), cr, true);
-    EXPECT_EQ(errorTime, sock->GetContext()->bad_record_.error_occurred_time.load());
-    EXPECT_EQ(URMA_CR_ACK_TIMEOUT_ERR, sock->GetContext()->bad_record_.last_error.load());
+    EXPECT_EQ(1, UrmaJettyPathPool::CooledMask(sock->DstIp()));
+    EXPECT_FALSE(sock->GetContext()->IsBadPort());
     GlobalMockObject::verify();
 }
 
 TEST_F(UrmaBreakConnectionTest, TryBreakConnection_CoolingDisabled_BreaksAndRecordsClientWithoutCooling)
 {
     auto sock = MakeSocket();
+    sock->SetDstIp(0x0a000003);
+    sock->SetPathInfo(1, 6);
     urma_cr_t cr{};
     cr.status = URMA_CR_REM_ACCESS_ABORT_ERR;
     MOCKER_CPP(&LibcApi::shutdown).expects(once()).with(eq(777), eq(SHUT_RD)).will(returnValue(0));
@@ -497,12 +505,15 @@ TEST_F(UrmaBreakConnectionTest, TryBreakConnection_CoolingDisabled_BreaksAndReco
     EXPECT_EQ(SOCK_STAT_BROKEN, sock->State());
     EXPECT_EQ(22u, backend_->TakeBrokenConnId(11));
     EXPECT_FALSE(sock->GetContext()->IsBadPort());
+    EXPECT_EQ(0, UrmaJettyPathPool::CooledMask(sock->DstIp()));
     GlobalMockObject::verify();
 }
 
 TEST_F(UrmaBreakConnectionTest, TryBreakConnection_MissingContext_StillRecordsAndBreaksClient)
 {
     auto sock = MakeSocket();
+    sock->SetDstIp(0x0a000004);
+    sock->SetPathInfo(1, 6);
     sock->context_ = nullptr;
     urma_cr_t cr{};
     cr.status = URMA_CR_LOC_ACCESS_ERR;
@@ -512,20 +523,24 @@ TEST_F(UrmaBreakConnectionTest, TryBreakConnection_MissingContext_StillRecordsAn
     backend_->TryBreakConnection(*sock.Get(), cr, true);
     EXPECT_EQ(SOCK_STAT_BROKEN, sock->State());
     EXPECT_EQ(22u, backend_->TakeBrokenConnId(11));
+    EXPECT_EQ(1, UrmaJettyPathPool::CooledMask(sock->DstIp()));
     GlobalMockObject::verify();
 }
 
-TEST_F(UrmaBreakConnectionTest, TryBreakConnection_AcceptSocket_DoesNotRecordClientBrokenConnection)
+TEST_F(UrmaBreakConnectionTest, TryBreakConnection_AcceptSocket_DoesNotRecordPathOrBrokenConnection)
 {
     auto sock = MakeSocket();
     sock->create_type_ = SOCK_CREATE_TYPE_ACCEPT;
+    sock->SetDstIp(0x0a000005);
+    sock->SetPathInfo(1, 6);
     urma_cr_t cr{};
-    cr.status = URMA_CR_RNR_RETRY_CNT_EXC_ERR;
+    cr.status = URMA_CR_ACK_TIMEOUT_ERR;
     MOCKER_CPP(&LibcApi::shutdown).expects(once()).will(returnValue(0));
     MOCKER_CPP(&UrmaSocket::NotifySocketReadable).expects(once()).will(returnValue(0));
 
-    backend_->TryBreakConnection(*sock.Get(), cr, false);
+    backend_->TryBreakConnection(*sock.Get(), cr, true);
     EXPECT_EQ(SOCK_STAT_BROKEN, sock->State());
+    EXPECT_EQ(0, UrmaJettyPathPool::CooledMask(sock->DstIp()));
     EXPECT_EQ(0u, backend_->TakeBrokenConnId(11));
     GlobalMockObject::verify();
 }
@@ -545,7 +560,7 @@ TEST_F(UrmaBreakConnectionTest, TryBreakConnection_DuplicatedFd_NotifiesWithoutS
     GlobalMockObject::verify();
 }
 
-TEST_F(UrmaBreakConnectionTest, HandleErrorCqe_BreakingStatuses_PreserveCoolingPolicy)
+TEST_F(UrmaBreakConnectionTest, HandleErrorCqe_BreakingStatuses_PreservePathCoolingPolicy)
 {
     const urma_cr_status_t statuses[] = {URMA_CR_LOC_LEN_ERR,           URMA_CR_LOC_ACCESS_ERR,
                                          URMA_CR_ACK_TIMEOUT_ERR,       URMA_CR_REM_ACCESS_ABORT_ERR,
@@ -553,6 +568,9 @@ TEST_F(UrmaBreakConnectionTest, HandleErrorCqe_BreakingStatuses_PreserveCoolingP
     for (size_t i = 0; i < sizeof(statuses) / sizeof(statuses[0]); ++i) {
         SCOPED_TRACE(static_cast<unsigned>(statuses[i]));
         auto sock = MakeSocket();
+        const uint32_t dst_ip = static_cast<uint32_t>(0x0a000100U + i);
+        sock->SetDstIp(dst_ip);
+        sock->SetPathInfo(1, 6);
         ArraySet<Socket>::GetInstance().OverrideItem(sock->Fd(), sock.Get());
         backend_->EraseBrokenConn(11);
         urma_cr_t cr{};
@@ -564,10 +582,8 @@ TEST_F(UrmaBreakConnectionTest, HandleErrorCqe_BreakingStatuses_PreserveCoolingP
         backend_->HandleErrorCqe(&cr);
         EXPECT_EQ(SOCK_STAT_BROKEN, sock->State());
         EXPECT_EQ(22u, backend_->TakeBrokenConnId(11));
-        EXPECT_EQ(i < 3, sock->GetContext()->IsBadPort());
-        if (i < 3) {
-            EXPECT_EQ(statuses[i], sock->GetContext()->bad_record_.last_error.load());
-        }
+        EXPECT_EQ(i < 3 ? 1 : 0, UrmaJettyPathPool::CooledMask(dst_ip));
+        EXPECT_FALSE(sock->GetContext()->IsBadPort());
         GlobalMockObject::verify();
     }
 }
