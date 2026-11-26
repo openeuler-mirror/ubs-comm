@@ -74,16 +74,21 @@ public:
     /**
      * @brief Get env and validate by rule
      *
-     * @param name         [in] name of the env and rule
-     * @param out          [in] converted value
+     * @param name             [in] name of the env and rule
+     * @param out              [out] parsed env value, only valid on true
+     * @param defaultValue4log [in] default value kept by caller when validation fails, appended to the warn log
      * @return true if have env and validate result is ok
      * false if no env
      * false if has env but validate failed
      */
-    static bool GetEnvAndValidate(const std::string &name, int64_t &out) noexcept;
-    static bool GetEnvAndValidate(const std::string &name, float &out) noexcept;
-    static bool GetEnvAndValidate(const std::string &name, std::string &out) noexcept;
-    static bool GetEnvAndValidateNotEmpty(const std::string &name, std::string &out) noexcept;
+    static bool GetEnvAndValidate(const std::string &name, int64_t &out,
+                                  const std::string &defaultValue4log = "") noexcept;
+    static bool GetEnvAndValidate(const std::string &name, float &out,
+                                  const std::string &defaultValue4log = "") noexcept;
+    static bool GetEnvAndValidate(const std::string &name, std::string &out,
+                                  const std::string &defaultValue4log = "") noexcept;
+    static bool GetEnvAndValidateNotEmpty(const std::string &name, std::string &out,
+                                          const std::string &defaultValue4log = "") noexcept;
 
     /**
      * @brief Add setting verify rules
@@ -189,57 +194,62 @@ ALWAYS_INLINE bool GlobalSetting::GetEnv(const std::string &name, std::string &o
     return true;
 }
 
-ALWAYS_INLINE bool GlobalSetting::GetEnvAndValidate(const std::string &name, int64_t &out) noexcept
+ALWAYS_INLINE bool GlobalSetting::GetEnvAndValidate(const std::string &name, int64_t &out,
+                                                    const std::string &defaultValue4log) noexcept
 {
     if (!GetEnv(name, out)) {
         return false;
     }
 
     if (!Validator::Instance().Validate(name, static_cast<int64_t>(out))) {
-        /* invalid env value is non-fatal: value not assigned, valid default kept, so warn instead of err */
-        UBS_SLOG_WARN(Validator::Instance().LastErrMsg());
+        /* invalid env value is non-fatal: value not assigned, valid default kept, so warn instead of err;
+         * tell the user which default value takes effect */
+        UBS_SLOG_WARN(Validator::Instance().LastErrMsg() << ", use default value '" << defaultValue4log << "'");
         return false;
     }
 
     return true;
 }
 
-ALWAYS_INLINE bool GlobalSetting::GetEnvAndValidate(const std::string &name, float &out) noexcept
+ALWAYS_INLINE bool GlobalSetting::GetEnvAndValidate(const std::string &name, float &out,
+                                                    const std::string &defaultValue4log) noexcept
 {
     if (!GetEnv(name, out)) {
         return false;
     }
 
     if (!Validator::Instance().Validate(name, static_cast<float>(out))) {
-        UBS_SLOG_WARN(Validator::Instance().LastErrMsg());
+        UBS_SLOG_WARN(Validator::Instance().LastErrMsg() << ", use default value '" << defaultValue4log << "'");
         return false;
     }
 
     return true;
 }
 
-ALWAYS_INLINE bool GlobalSetting::GetEnvAndValidate(const std::string &name, std::string &out) noexcept
+ALWAYS_INLINE bool GlobalSetting::GetEnvAndValidate(const std::string &name, std::string &out,
+                                                    const std::string &defaultValue4log) noexcept
 {
     if (!GetEnv(name, out)) {
         return false;
     }
 
     if (!Validator::Instance().ValidateStrEnum(name, out)) {
-        UBS_SLOG_WARN(Validator::Instance().LastErrMsg());
+        UBS_SLOG_WARN(Validator::Instance().LastErrMsg() << ", use default value '" << defaultValue4log << "'");
         return false;
     }
 
     return true;
 }
 
-ALWAYS_INLINE bool GlobalSetting::GetEnvAndValidateNotEmpty(const std::string &name, std::string &out) noexcept
+ALWAYS_INLINE bool GlobalSetting::GetEnvAndValidateNotEmpty(const std::string &name, std::string &out,
+                                                            const std::string &defaultValue4log) noexcept
 {
     if (!GetEnv(name, out)) {
         return false;
     }
 
     if (!Validator::Instance().ValidateStrEmpty(name, out)) {
-        UBS_SLOG_WARN(Validator::Instance().LastErrMsg());
+        UBS_SLOG_WARN(Validator::Instance().LastErrMsg() << ", use default value '" << defaultValue4log << "'");
         return false;
     }
 
