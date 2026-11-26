@@ -13,6 +13,7 @@
 #include <algorithm>
 #include <cstring>
 
+#include "fc/urma_fc_tx_credit_limiter.h"
 #include "iobuf/ubsocket_iobuf.h"
 #include "urma_data_tx_preprocess.h"
 #include "urma_setting.h"
@@ -28,6 +29,26 @@ namespace {
 ssize_t BytesWrittenOrError(size_t done) noexcept
 {
     return done > 0 ? static_cast<ssize_t>(done) : -1;
+}
+
+/* Payload bytes the peer will RDMA READ for one batch; the same amount its block_ref lengths
+ * return to the gate on ack. LARGE carries every byte, COMPOSE only its pointer slices (tiny
+ * slices are copied inline), INLINE nothing. */
+uint64_t CreditBytesOf(const TxBatch &batch, const struct iovec *iov, int count) noexcept
+{
+    if (batch.type == TxBatchType::LARGE) {
+        return batch.bytes;
+    }
+    if (batch.type != TxBatchType::COMPOSE) {
+        return 0;
+    }
+    uint64_t bytes = 0;
+    for (int i = 0; i < count; ++i) {
+        if (iov[i].iov_len > URMA_COMPOSE_TINY_IO_MAX) {
+            bytes += iov[i].iov_len;
+        }
+    }
+    return bytes;
 }
 
 /* ---- COMPOSE send-side encoding helpers ---- */
@@ -279,10 +300,22 @@ ssize_t UrmaTxOps::WriteVOnce(const SocketPtr &sock, const struct iovec *iov, in
      * single INLINE batch, sharing the same executor with split cases; the receiver gets data
      * per batch and send_buf slots are freed by per-batch acks, avoiding first-message latency
      * dragged by a whole-list pull and long occupation of the send ring */
-    const ssize_t ret = ExecuteTxPlan(sock, plan_iov, plan, flags);
+    bool credit_denied = false;
+    const ssize_t ret = ExecuteTxPlan(sock, plan_iov, plan, flags, credit_denied);
 
     if (ret > 0) {
         urma_sock->GetStatistics().UpdateStats(StatCounters::TX_BYTE_COUNT, ret);
+    } else if (ret == 0 && credit_denied) {
+        /* Nothing committed: the plan opens with a credit-requiring batch. The socket is parked
+         * in the gate's wait table with this batch's demand, so the matched wake is the wakeup
+         * source: clear the EPOLLOUT reach bit but do NOT refill it through Writable() -
+         * CanAcquire(1) reports "writable" while the pool holds fewer bytes than this batch
+         * needs, and the refill makes level-triggered epoll spin on the deny loop (review
+         * B3-01/S2). Concurrent send-buf releases re-arm the bit on their own. */
+        auto *blocked_sock = static_cast<UrmaSocket *>(sock.Get());
+        (void)blocked_sock->FetchAndReachEpollEvents(EPOLLOUT);
+        errno = EAGAIN;
+        return -1;
     }
     return ret;
 }
@@ -306,6 +339,11 @@ bool UrmaTxOps::Writable(const SocketPtr &sock) noexcept
     /* here we already hold the reference by input param, use raw pointer directly,
      * to avoid increase and def ref */
     auto urma_sock = static_cast<UrmaSocket *>(sock.Get());
+    /* A send_buf slot is not enough: the TX gate must also admit READ payload, otherwise the
+     * writer would be woken, allocate, and fail admission again (busy EPOLLOUT loop). */
+    if (!UrmaFcTxCreditLimiter::Instance().CanAcquire(1)) {
+        return false;
+    }
     auto *send_ctx = urma_sock->SendCtx();
     if (UNLIKELY(send_ctx == nullptr || send_ctx->buf == nullptr)) {
         /* First write lazily allocates the send ring; a reclaimed ring is likewise writable. */
@@ -813,16 +851,37 @@ ssize_t UrmaTxOps::FinishComposeSend(const SocketPtr &sock, UrmaSocket *urma_soc
 }
 
 ssize_t UrmaTxOps::ExecuteTxPlan(const SocketPtr &sock, const struct iovec *iov, const TxPlan &plan,
-                                 uint32_t flags) noexcept
+                                 uint32_t flags, bool &credit_denied) noexcept
 {
     size_t committed = 0;
     /* First batch starts at 0, each later batch starts at the previous end_pos; intervals index
      * the preprocessed valid-iov list */
     int start_pos = 0;
+    auto *urma_sock = RefStaticCastToRaw<UrmaSocket>(sock);
+    auto &limiter = UrmaFcTxCreditLimiter::Instance();
 
     for (int b = 0; b < plan.count; ++b) {
         const TxBatch &batch = plan.batches[b];
         const int count = batch.end_pos - start_pos;
+        const uint64_t charge = CreditBytesOf(batch, iov + start_pos, count);
+        if (charge != 0) {
+            uint64_t granted = limiter.AcquireCredit(charge);
+            if (granted == 0) {
+                /* Park then re-check: registration (with this batch's demand) makes the socket
+                 * eligible for the next matching wake-up. Two-tier reclaim before the retry -
+                 * writer account residuals fold back, release shards drain - leaves the pool
+                 * view exact (the crux of the tiered-shard wiring). */
+                const uint64_t epoch = limiter.ParkSocket(sock->Fd(), urma_sock->SockGeneration(), charge);
+                limiter.ShardReclaimAll();
+                granted = limiter.AcquireCredit(charge);
+                if (granted == 0) {
+                    /* Keep the registration (the socket close path removes it) and stop here. */
+                    credit_denied = true;
+                    break;
+                }
+                limiter.UnparkSocketIfEpoch(sock->Fd(), urma_sock->SockGeneration(), epoch);
+            }
+        }
         ssize_t ret = -1;
         if (batch.type == TxBatchType::INLINE) {
             ret = WriteInline(sock, iov + start_pos, count, batch.bytes, flags);
@@ -837,6 +896,10 @@ ssize_t UrmaTxOps::ExecuteTxPlan(const SocketPtr &sock, const struct iovec *iov,
 #endif
         }
         if (ret < 0) {
+            if (charge != 0) {
+                /* No descriptor was posted, so no ack will ever return this batch's charge. */
+                limiter.ReleaseCredit(charge);
+            }
             return BytesWrittenOrError(committed);
         }
         committed += static_cast<size_t>(ret);

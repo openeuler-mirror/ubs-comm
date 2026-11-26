@@ -48,11 +48,12 @@ enum class TxPlanMode : uint8_t {
     AUTO,          /* pick per writev from the iov size mix (SelectTxPlanBuilder); default */
 };
 
-/* flow control mode selection (UBS_FLOW_CONTROL env, string form): "none" | "rx_fc" | "tx_rx_fc" */
+/* flow control mode selection (UBS_FLOW_CONTROL env, string form): "none" | "rx_fc" | "tx_fc" | "tx_rx_fc" */
 enum class FlowControlMode : uint8_t {
-    NONE = 0, /* flow control disabled */
-    RX_FC,    /* rx credit flow control: process-level in-flight READ WR credit pool */
-    TX_RX_FC, /* reserved for combined tx/rx flow control; not implemented yet */
+    NONE = 0,    /* flow control disabled */
+    RX_FC,       /* rx credit flow control: process-level in-flight READ WR credit pool */
+    TX_FC,       /* tx byte gate only: in-flight READ payload promised via PRE_WRITE */
+    TX_RX_FC,    /* rx pool plus the tx byte gate */
 };
 
 /* ctrl channel mode (UBS_CTRL_CHANNEL_MODE env, string form): "isolated" | "shared" */
@@ -135,14 +136,23 @@ public:
     static CtrlChannelMode UBS_CTRL_CHANNEL_MODE;
     /* flow control mode + process-level in-flight RDMA READ WR credit limit (over-limit READ chains park and resume as CQEs return credits). */
     static FlowControlMode UBS_FLOW_CONTROL;
-    static uint32_t UBS_RX_CREDIT_READ_WRS;
+    static uint32_t UBS_FC_RX_CREDIT_READ_WRS;
     /* process-level in-flight READ bytes: the memory-side counterpart of the WR limit (both
      * gate the same credit pool). Must be set together with the WR limit; 0 is not allowed by
      * the config rule. */
-    static uint64_t UBS_RX_CREDIT_BYTES;
+    static uint64_t UBS_FC_RX_CREDIT_BYTES;
     /* slot-park KPI counters (flowControl block in the periodic stats dump): off by default -
      * the park/resume/wake accounting only runs while enabled. */
     static bool UBS_FC_STAT_ENABLE;
+    /* Process-level byte bound for READ payload promised to peers via TX (each PRE_WRITE /
+     * PRE_WRITE_COMPOSE charges the bytes the peer will READ). Guards the fan-in topology where N
+     * receivers pull from one source and each is bounded only by its own pool. Only effective with
+     * UBS_FLOW_CONTROL=tx_fc or tx_rx_fc; 0 means unlimited (the TX gate stays disabled). */
+    static uint64_t UBS_FC_TX_CREDIT_BYTES;
+    /* Pre-borrow shard chunk in bytes. Default 512KB; 0=disabled (admission takes the global
+     * pool path). >0: writers borrow the whole chunk from the pool into a thread-local atomic
+     * account and spend admissions with a conditional CAS on it. */
+    static uint64_t UBS_FC_TX_CREDIT_SHARD_CHUNK;
     /* setting for epoll handle mode */
     static EpollHandleMode UBS_EPOLL_MODE;
     static uint64_t UBS_BAD_UBPORT_TTL;

@@ -23,10 +23,11 @@ namespace urma {
 
 /*
  * Flow-control event adapter: the only component under fc/ allowed to know the host
- * socket/event layer. Where the three callbacks land:
+ * socket/event layer. Where the callbacks land:
  *  - drain: locate UrmaSocket and UrmaRxOps by (fd, sockGeneration) and drain their parked
  *    READ chains;
  *  - notify: wake the read side (EPOLL mode);
+ *  - txNotify: wake the writer blocked on TX credits (EPOLLOUT latch + socket eventfd);
  *  - wakeOwners: wake the owner poller directly (multi-poller POLLER mode, through
  *    UrmaAggPollerSet::WakeOwners on the poller's loopback wake-up channel).
  * It also provides the poller idle-tick configuration and callback: GetPollerWaitTimeoutMs
@@ -58,8 +59,11 @@ public:
     static void UnInit() noexcept;
 
     static bool DrainHook(int fd, uint64_t sockGeneration) noexcept;
-    static int NotifyHook(int fd) noexcept;
+    static int RxNotifyHook(int fd) noexcept;
     static bool WakeOwnersHook(const std::vector<std::thread::id> &owners) noexcept;
+    /* TX credit wake-up: latch EPOLLOUT and signal the socket's eventfd so the blocked writer
+     * re-enters writev. Validation of (fd, sockGeneration) mirrors DrainHook. */
+    static int TxNotifyHook(int fd, uint64_t sockGeneration) noexcept;
 
     /* poller idle tick: obtain the wait timeout at startup and register the timeout action
      * (see urma_poller_agg.h). */

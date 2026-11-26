@@ -15,6 +15,7 @@
 #include <vector>
 
 #include "core/ubsocket_data_tx.h"
+#include "fc/urma_fc_tx_credit_limiter.h"
 #include "iobuf/allocator/ubsocket_alloc_fixed_size.h"
 #include "iobuf/ubsocket_iobuf.h"
 #include "urma_data_tx_plan.h"
@@ -134,9 +135,14 @@ private:
      * the first batch starts at 0; intervals index the preprocessed valid-iov list. Stops at the
      * first error or short write and reports the
      * committed prefix (POSIX); EAGAIN means nothing was committed.
+     * Each READ-requiring batch charges its payload bytes to the process-level TX gate right
+     * before it is posted (LARGE = all iov bytes, COMPOSE = pointer-slice bytes). When the gate
+     * denies, the socket is parked, the batch is not posted, and credit_denied is set so the
+     * caller can report EAGAIN if nothing was committed.
      * Returns: bytes sent (may be less than the requested total), or -1 with errno set.
      */
-    ssize_t ExecuteTxPlan(const SocketPtr &sock, const struct iovec *iov, const TxPlan &plan, uint32_t flags) noexcept;
+    ssize_t ExecuteTxPlan(const SocketPtr &sock, const struct iovec *iov, const TxPlan &plan, uint32_t flags,
+                          bool &credit_denied) noexcept;
 
     /*
      * One accumulated large batch. merge_repack (set by the Merge builder, if enabled) repacks into fresh pool
