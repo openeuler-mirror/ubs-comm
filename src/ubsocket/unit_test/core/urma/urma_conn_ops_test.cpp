@@ -25,6 +25,7 @@
 #include "core/ubsocket_socket_helper.h"
 #include "core/urma/urma_backend.h"
 #include "core/urma/urma_conn_ops.h"
+#include "core/urma/urma_jetty_path_pool.h"
 #include "core/urma/urma_setting.h"
 #include "core/urma/urma_socket.h"
 #include "core/urma/urma_socket_types.h"
@@ -269,10 +270,10 @@ static UrmaNegotiateReq MakeCompatReq()
     req.send_buf_kb = UrmaSetting::UBS_CONNECTS_BUF_DEFAULT_KB;
     req.recv_buf_kb = UrmaSetting::UBS_CONNECTS_BUF_DEFAULT_KB;
     req.conn_flag = URMA_SOCKET_MASK_DEGRADE;
-    /* a real peer always advertises at least one context; BuildNegotiateReply validates it */
-    req.context_count = 1;
+    req.context_count = 1; /* legacy enumeration, no longer used for path selection */
     req.context_health[0].eid_index = 0;
     req.context_health[0].is_bad = 0;
+    req.client_physical_cpu_id = 0;
     return req;
 }
 
@@ -285,6 +286,8 @@ static UrmaNegotiateRsp MakeCompatRsp(int ret_code = 0)
     rsp.send_buf_kb = UrmaSetting::UBS_CONNECTS_BUF_DEFAULT_KB;
     rsp.recv_buf_kb = UrmaSetting::UBS_CONNECTS_BUF_DEFAULT_KB;
     rsp.conn_flag = URMA_SOCKET_MASK_DEGRADE;
+    rsp.selected_context_index = -1;
+    rsp.selected_path_id = 1;
     return rsp;
 }
 
@@ -463,6 +466,28 @@ TEST_F(UrmaConnOpsTest, DoWaitTcpConnect_NotUbsConnection_StagesNegotiateReq)
     GlobalMockObject::verify();
 }
 
+TEST_F(UrmaConnOpsTest, ClientBuildNegotiateReq_ReportsCooledPathMask)
+{
+    SocketPtr sock_ptr;
+    ConnectorOpsPtr conn_ops;
+    auto ops = MakeClientOps(sock_ptr, conn_ops);
+    auto *urma_sock = RefStaticCastToRaw<UrmaSocket>(sock_ptr);
+    const uint32_t dst_ip = 0x7f000004;
+    urma_sock->SetDstIp(dst_ip);
+    UrmaJettyPathPool::MarkPathCooling(dst_ip, 4, URMA_CR_ACK_TIMEOUT_ERR);
+    auto context_pool = MakeRef<UrmaContextPool>();
+    context_pool->physical_cpu_id_ = 1;
+    MOCKER_CPP(&UrmaBackend::GetContextPoll).stubs().will(returnValue(context_pool));
+
+    ASSERT_EQ(UBS_OK, ops->BuildNegotiateReq());
+    ASSERT_EQ(sizeof(uint32_t) + sizeof(UrmaNegotiateReq), ops->pending_send_buf_.size());
+    UrmaNegotiateReq req = {};
+    memcpy(&req, ops->pending_send_buf_.data() + sizeof(uint32_t), sizeof(req));
+    EXPECT_EQ(0x08, static_cast<unsigned>(req.path_cooling_mask));
+    EXPECT_EQ(1, req.client_physical_cpu_id);
+    GlobalMockObject::verify();
+}
+
 /* ==================== DoWaitNegotiate (Client) ==================== */
 
 TEST_F(UrmaConnOpsTest, ClientDoWaitNegotiate_FlushEagain_ReturnsPending)
@@ -534,7 +559,9 @@ TEST_F(UrmaConnOpsTest, ClientDoWaitNegotiate_CreateResourcesFail_DegradableByCo
     ConnectorOpsPtr conn_ops;
     auto ops = MakeClientOpsInState(sock_ptr, conn_ops, ConnState::kWaitNegotiate);
     auto dev = MakeRef<UrmaDevice>("ut_dev", "", urma_device_attr_t{});
-    ops->sorted_contexts_.push_back(MakeRef<UrmaContext>(nullptr, dev, urma_eid_info_t{}));
+    auto context_pool = MakeRef<UrmaContextPool>();
+    context_pool->contexts_by_index_[6] = MakeRef<UrmaContext>(nullptr, dev, urma_eid_info_t{});
+    MOCKER_CPP(&UrmaBackend::GetContextPoll).stubs().will(returnValue(context_pool));
     UrmaNegotiateRsp rsp = MakeCompatRsp();
     rsp.conn_flag = URMA_SOCKET_MASK_DEGRADE;
     std::vector<uint8_t> wire = MakeLpFrame(&rsp, sizeof(rsp));
@@ -555,7 +582,9 @@ TEST_F(UrmaConnOpsTest, ClientDoWaitNegotiate_Happy_StagesLocalSegAndSwitchesSta
     ConnectorOpsPtr conn_ops;
     auto ops = MakeClientOpsInState(sock_ptr, conn_ops, ConnState::kWaitNegotiate);
     auto dev = MakeRef<UrmaDevice>("ut_dev", "", urma_device_attr_t{});
-    ops->sorted_contexts_.push_back(MakeRef<UrmaContext>(nullptr, dev, urma_eid_info_t{}));
+    auto context_pool = MakeRef<UrmaContextPool>();
+    context_pool->contexts_by_index_[6] = MakeRef<UrmaContext>(nullptr, dev, urma_eid_info_t{});
+    MOCKER_CPP(&UrmaBackend::GetContextPoll).stubs().will(returnValue(context_pool));
     UrmaNegotiateRsp rsp = MakeCompatRsp();
     std::vector<uint8_t> wire = MakeLpFrame(&rsp, sizeof(rsp));
     PushSendOk();
@@ -573,6 +602,8 @@ TEST_F(UrmaConnOpsTest, ClientDoWaitNegotiate_Happy_StagesLocalSegAndSwitchesSta
     /* 协商配置已应用到 socket */
     UrmaSocket *urma_sock = RefStaticCastToRaw<UrmaSocket>(sock_ptr);
     EXPECT_EQ(rsp.trans_mode, urma_sock->trans_mode);
+    EXPECT_EQ(rsp.selected_path_id, urma_sock->PathId());
+    EXPECT_EQ(6, urma_sock->LocalActiveIndex());
     GlobalMockObject::verify();
 }
 
@@ -648,10 +679,11 @@ TEST_F(UrmaConnOpsTest, ServerDoWaitNegotiate_FlushRspEagain_ReturnsPending)
     EXPECT_TRUE(ops->WantsWritable());
 }
 
-TEST_F(UrmaConnOpsTest, ServerDoWaitNegotiate_Happy_CreatesSocketAndStagesLocalSeg)
+TEST_F(UrmaConnOpsTest, ServerDoWaitNegotiate_HappySkipsMaskedPathAndStagesLocalSeg)
 {
     auto ops = MakeServerOps();
     UrmaNegotiateReq req = MakeCompatReq();
+    req.path_cooling_mask = 0x01;
     std::vector<uint8_t> wire = MakeLpFrame(&req, sizeof(req));
     PushRecvData(wire.data(), wire.size());
     PushSendOk();
@@ -665,12 +697,17 @@ TEST_F(UrmaConnOpsTest, ServerDoWaitNegotiate_Happy_CreatesSocketAndStagesLocalS
     auto dev = MakeRef<UrmaDevice>("ut_dev", "", urma_device_attr_t{});
     auto tmp_ctx = MakeRef<UrmaContext>(nullptr, dev, urma_eid_info_t{});
     tmp_ctx->SetAffinity(false);
-    tmp_context_pool->sorted_contexts_.push_back(tmp_ctx);
+    tmp_context_pool->contexts_by_index_[6] = tmp_ctx;
+    tmp_context_pool->contexts_by_index_[7] = tmp_ctx;
     MOCKER_CPP(&UrmaBackend::GetContextPoll).stubs().will(returnValue(tmp_context_pool));
 
     EXPECT_EQ(ConnStageResult::kPending, ops->Execute(1000));
     EXPECT_EQ(ConnState::kWaitPeerRes, ops->State());
     ASSERT_NE(nullptr, ops->urma_sock_);
+    EXPECT_EQ(2, ops->selected_path_id_);
+    EXPECT_EQ(7, ops->local_active_index_);
+    EXPECT_EQ(2, ops->urma_sock_->PathId());
+    EXPECT_EQ(7, ops->urma_sock_->LocalActiveIndex());
     EXPECT_NE(nullptr, ops->sock_.Get());
     EXPECT_EQ(TEST_EVENT_FD, ops->urma_sock_->event_fd_);
     EXPECT_EQ(SOCK_CREATE_TYPE_ACCEPT, ops->sock_->create_type_);

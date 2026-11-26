@@ -60,8 +60,7 @@ static ock::ubs::Result MockRecvPrefixedMajorMismatch(int, void *body, uint32_t,
     req->trans_mode = RM_CTP;
     req->send_buf_kb = 16;
     req->recv_buf_kb = 16;
-    /* a real peer always advertises at least one context; the server validates the count */
-    req->context_count = 1;
+    req->context_count = 1; /* legacy enumeration, no longer used for path selection */
     return UBS_OK;
 }
 
@@ -73,9 +72,16 @@ static ock::ubs::Result MockRecvPrefixedCompatible(int, void *body, uint32_t, ui
     /* negotiate now requires both ends to agree on the default ring size */
     req->send_buf_kb = UrmaSetting::UBS_CONNECTS_BUF_DEFAULT_KB;
     req->recv_buf_kb = UrmaSetting::UBS_CONNECTS_BUF_DEFAULT_KB;
-    /* a real peer always advertises at least one context; the server validates the count */
-    req->context_count = 1;
+    req->context_count = 1; /* legacy enumeration, no longer used for path selection */
+    req->client_physical_cpu_id = 0;
     return UBS_OK;
+}
+
+static ock::ubs::Result MockRecvPrefixedCompatibleWithPath1Cooling(int fd, void *body, uint32_t size, uint32_t timeout)
+{
+    auto result = MockRecvPrefixedCompatible(fd, body, size, timeout);
+    static_cast<UrmaNegotiateReq *>(body)->path_cooling_mask = 0x01;
+    return result;
 }
 
 static ock::ubs::Result MockRecvPrefixedWithStaleConn(int fd, void *body, uint32_t size, uint32_t timeout)
@@ -130,7 +136,9 @@ protected:
         auto dev = MakeRef<UrmaDevice>("ut_dev", "", dev_attr);
         auto ctx = MakeRef<UrmaContext>(nullptr, dev, eid_info);
         ctx->affinity_ = false;
-        UrmaBackend::Instance().context_pool_->sorted_contexts_.push_back(ctx);
+        auto context_pool = UrmaBackend::Instance().context_pool_;
+        context_pool->contexts_by_index_[6] = ctx;
+        context_pool->sorted_contexts_.push_back(ctx);
     }
 
     void TearDown() override
@@ -222,7 +230,7 @@ TEST_F(UrmaAcceptorOpsTest, Negotiate_NoContext_ReturnsTcpExchange)
     UrmaDevicePtr target_dev;
     urma_eid_info_t eid_info;
     auto tmp_context = MakeRef<UrmaContext>(nullptr, target_dev, eid_info);
-    MOCKER_CPP(&UrmaContextPool::SelectContext).stubs().will(returnValue(tmp_context));
+    tmp_context_pool->contexts_by_index_[6] = tmp_context;
     ock::ubs::Result ret = ops.Negotiate(sock_ptr);
     EXPECT_EQ(UBS_ERROR, ret);
 
@@ -263,7 +271,7 @@ TEST_F(UrmaAcceptorOpsTest, Negotiate_SendRspFails_ReturnsError)
     UrmaDevicePtr target_dev;
     urma_eid_info_t eid_info;
     auto tmp_context = MakeRef<UrmaContext>(nullptr, target_dev, eid_info);
-    MOCKER_CPP(&UrmaContextPool::SelectContext).stubs().will(returnValue(tmp_context));
+    tmp_context_pool->contexts_by_index_[6] = tmp_context;
 
     ock::ubs::Result ret = ops.Negotiate(sock_ptr);
     EXPECT_NE(UBS_OK, ret);
@@ -271,13 +279,13 @@ TEST_F(UrmaAcceptorOpsTest, Negotiate_SendRspFails_ReturnsError)
     GlobalMockObject::verify();
 }
 
-TEST_F(UrmaAcceptorOpsTest, Negotiate_Success)
+TEST_F(UrmaAcceptorOpsTest, Negotiate_SuccessSkipsMaskedPath)
 {
     UrmaAcceptorOps ops(TEST_FD);
     auto sock = MakeRef<UrmaSocket>(TEST_FD);
     auto sock_ptr = RefConvert<UrmaSocket, Socket>(sock);
 
-    MOCKER_CPP(&SocketConnHelper::RecvLengthPrefixed).stubs().will(invoke(MockRecvPrefixedCompatible));
+    MOCKER_CPP(&SocketConnHelper::RecvLengthPrefixed).stubs().will(invoke(MockRecvPrefixedCompatibleWithPath1Cooling));
 
     MOCKER_CPP(&SocketConnHelper::SendLengthPrefixed).stubs().will(returnValue(static_cast<ock::ubs::Result>(UBS_OK)));
     auto tmp_context_pool = MakeRef<UrmaContextPool>();
@@ -285,10 +293,13 @@ TEST_F(UrmaAcceptorOpsTest, Negotiate_Success)
     UrmaDevicePtr target_dev;
     urma_eid_info_t eid_info;
     auto tmp_context = MakeRef<UrmaContext>(nullptr, target_dev, eid_info);
-    MOCKER_CPP(&UrmaContextPool::SelectContext).stubs().will(returnValue(tmp_context));
+    tmp_context_pool->contexts_by_index_[6] = tmp_context;
+    tmp_context_pool->contexts_by_index_[7] = tmp_context;
 
     ock::ubs::Result ret = ops.Negotiate(sock_ptr);
     EXPECT_EQ(UBS_OK, ret);
+    EXPECT_EQ(2, sock->PathId());
+    EXPECT_EQ(7, sock->LocalActiveIndex());
 
     GlobalMockObject::verify();
 }

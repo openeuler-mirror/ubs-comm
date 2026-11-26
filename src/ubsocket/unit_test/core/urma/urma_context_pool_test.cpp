@@ -135,87 +135,135 @@ TEST_F(UrmaContextPoolTest, InitSortedContextsPrioritizesAffinityAndKeepsBadPort
     EXPECT_EQ(context2_.Get(), pool.SortedContexts()[1].Get());
 }
 
-TEST_F(UrmaContextPoolTest, SelectContextHandlesHealthPolicyAndIndex)
+TEST_F(UrmaContextPoolTest, SelectPathRoundRobinWithinFirstUsableTier)
 {
     UrmaContextPool pool;
-    context1_->SetAffinity(true);
-    context2_->SetAffinity(false);
-    pool.sorted_contexts_ = {context1_, context2_};
-    UrmaContextHealthEntry health[2]{};
-    health[0].eid_index = 1;
-    health[1].eid_index = 2;
-    int32_t selected = -1;
-    EXPECT_EQ(context1_.Get(), pool.SelectContext(PSP_ROUND_ROBIN, &selected, health, 2).Get());
-    EXPECT_EQ(0, selected);
+    pool.physical_cpu_id_ = 0;
 
-    health[0].is_bad = true;
-    EXPECT_EQ(context2_.Get(), pool.SelectContext(PSP_RANDOM, &selected, health, 2).Get());
-    EXPECT_EQ(1, selected);
-    health[1].is_bad = true;
-    EXPECT_EQ(nullptr, pool.SelectContext(PSP_ROUND_ROBIN, &selected, health, 2).Get());
+    pool.contexts_by_index_[6] = context1_;
+    pool.contexts_by_index_[7] = context2_;
+
+    int32_t path_id = 0;
+    int32_t active_index = -1;
+    EXPECT_EQ(context1_.Get(), pool.SelectPath(0, 0, &path_id, &active_index).Get());
+    EXPECT_EQ(1, path_id);
+    EXPECT_EQ(6, active_index);
+    EXPECT_EQ(context2_.Get(), pool.SelectPath(0, 0, &path_id, &active_index).Get());
+    EXPECT_EQ(2, path_id);
+    EXPECT_EQ(7, active_index);
 }
 
-TEST_F(UrmaContextPoolTest, SelectContextRoundRobinAndInvalidPolicy)
+TEST_F(UrmaContextPoolTest, SelectPathRoundRobinIsIndependentPerPlane)
 {
     UrmaContextPool pool;
-    context1_->SetAffinity(true);
-    context2_->SetAffinity(true);
-    pool.sorted_contexts_ = {context1_, context2_};
-    UrmaContextHealthEntry health[2]{};
-    int32_t selected = -1;
-    EXPECT_EQ(context1_.Get(), pool.SelectContext(PSP_ROUND_ROBIN, &selected, health, 2).Get());
-    EXPECT_EQ(context2_.Get(), pool.SelectContext(PSP_ROUND_ROBIN, &selected, health, 2).Get());
-    EXPECT_EQ(nullptr, pool.SelectContext(PSP_COUNT, &selected, health, 2).Get());
+    pool.physical_cpu_id_ = 0;
+    pool.contexts_by_index_[6] = context1_; /* same path 1 and cross path 7 */
+    pool.contexts_by_index_[7] = context2_; /* same path 2 and cross path 8 */
+
+    int32_t path_id = 0;
+    int32_t active_index = -1;
+    pool.SelectPath(0, 0, &path_id, &active_index);
+    EXPECT_EQ(1, path_id);
+    pool.SelectPath(0, 1, &path_id, &active_index);
+    EXPECT_EQ(7, path_id);
+    pool.SelectPath(0, 0, &path_id, &active_index);
+    EXPECT_EQ(2, path_id);
+    pool.SelectPath(0, 1, &path_id, &active_index);
+    EXPECT_EQ(8, path_id);
 }
 
-/* 严格亲和: 本 chip 有健康口时异 chip 不参与, 全坏才收满异 chip 两口, 四个位置全坏返回
- * nullptr。index 始终是原始位置, 不能因跳过坏口而压缩。 */
-TEST_F(UrmaContextPoolTest, SelectContextPrefersSameChipThenFallsBackToCrossChip)
+TEST_F(UrmaContextPoolTest, SelectPathSkipsPeerMaskAndReportsStats)
 {
     UrmaContextPool pool;
-    context1_->SetAffinity(true);
-    context2_->SetAffinity(true);
-    context3_->SetAffinity(false);
-    context4_->SetAffinity(false);
-    pool.sorted_contexts_ = {context1_, context2_, context3_, context4_};
-    UrmaContextHealthEntry health[4]{};
-    int32_t selected = -1;
+    pool.physical_cpu_id_ = 0;
 
-    context1_->RecordPortError(1); /* 位置 0 坏: 只选位置 1 */
-    EXPECT_EQ(context2_.Get(), pool.SelectContext(PSP_ROUND_ROBIN, &selected, health, 4).Get());
-    EXPECT_EQ(1, selected);
+    pool.contexts_by_index_[6] = context1_;
+    pool.contexts_by_index_[7] = context2_;
 
-    context2_->RecordPortError(1); /* 本 chip 全坏: 异 chip 两个口都要进候选 */
-    EXPECT_EQ(context3_.Get(), pool.SelectContext(PSP_ROUND_ROBIN, &selected, health, 4).Get());
-    EXPECT_EQ(2, selected);
-    EXPECT_EQ(context4_.Get(), pool.SelectContext(PSP_ROUND_ROBIN, &selected, health, 4).Get());
-    EXPECT_EQ(3, selected);
+    int32_t path_id = 0;
+    int32_t active_index = -1;
+    PathSelectStats stats;
+    EXPECT_EQ(context2_.Get(), pool.SelectPath(0x01, 0, &path_id, &active_index, &stats).Get());
+    EXPECT_EQ(2, path_id);
+    EXPECT_EQ(7, active_index);
+    EXPECT_EQ(1U, stats.skipped_by_mask);
 
-    context3_->RecordPortError(1); /* 四个位置全坏: 没有兜底路径 */
-    context4_->RecordPortError(1);
-    EXPECT_EQ(nullptr, pool.SelectContext(PSP_ROUND_ROBIN, &selected, health, 4).Get());
+    EXPECT_EQ(nullptr, pool.SelectPath(0xff, 0, &path_id, &active_index, &stats).Get());
+    EXPECT_EQ(0, path_id);
+    EXPECT_EQ(-1, active_index);
+    EXPECT_EQ(4U, stats.skipped_by_mask);
 }
 
-/* 对端上报的冷却与本端等价: 位置 0 被对端标坏时位置 1 仍是 index 1;
- * 位置 0(对端) + 位置 1(本端) 同时失效才退异 chip, index 仍是 2。 */
-TEST_F(UrmaContextPoolTest, SelectContextMergesPeerBadPortWithoutShiftingIndex)
+TEST_F(UrmaContextPoolTest, SelectPathSkipsMissingContexts)
 {
     UrmaContextPool pool;
-    context1_->SetAffinity(true);
-    context2_->SetAffinity(true);
-    context3_->SetAffinity(false);
-    context4_->SetAffinity(false);
-    pool.sorted_contexts_ = {context1_, context2_, context3_, context4_};
-    UrmaContextHealthEntry health[4]{};
-    health[0].is_bad = true;
+    pool.physical_cpu_id_ = 0;
 
-    int32_t selected = -1;
-    EXPECT_EQ(context2_.Get(), pool.SelectContext(PSP_ROUND_ROBIN, &selected, health, 4).Get());
-    EXPECT_EQ(1, selected);
+    pool.contexts_by_index_[7] = context2_; /* path 1 has no context, path 2 is usable */
 
-    context2_->RecordPortError(1);
-    EXPECT_EQ(context3_.Get(), pool.SelectContext(PSP_ROUND_ROBIN, &selected, health, 4).Get());
-    EXPECT_EQ(2, selected);
+    int32_t path_id = 0;
+    int32_t active_index = -1;
+    EXPECT_EQ(context2_.Get(), pool.SelectPath(0, 0, &path_id, &active_index).Get());
+    EXPECT_EQ(2, path_id);
+    EXPECT_EQ(7, active_index);
+
+    pool.contexts_by_index_[7] = nullptr;
+    EXPECT_EQ(nullptr, pool.SelectPath(0, 0, &path_id, &active_index).Get());
+    EXPECT_EQ(0, path_id);
+    EXPECT_EQ(-1, active_index);
+}
+
+TEST_F(UrmaContextPoolTest, SelectPathHardFiltersOtherPlane)
+{
+    UrmaContextPool pool;
+    pool.physical_cpu_id_ = 0;
+    pool.contexts_by_index_[6] = context1_; /* same-plane path 1 */
+
+    int32_t path_id = 0;
+    int32_t active_index = -1;
+    EXPECT_EQ(context1_.Get(), pool.SelectPath(0, 0, &path_id, &active_index).Get());
+    EXPECT_EQ(1, path_id);
+
+    pool.contexts_by_index_[6] = nullptr;
+    EXPECT_EQ(nullptr, pool.SelectPath(0, 0, &path_id, &active_index).Get());
+    EXPECT_EQ(0, path_id);
+    EXPECT_EQ(-1, active_index);
+
+    pool.contexts_by_index_[15] = context3_; /* cross-plane path 5 */
+    pool.physical_cpu_id_ = 1;
+    EXPECT_EQ(context3_.Get(), pool.SelectPath(0, 0, &path_id, &active_index).Get());
+    EXPECT_EQ(5, path_id);
+    EXPECT_EQ(15, active_index);
+}
+
+TEST_F(UrmaContextPoolTest, SelectPathRejectsUnknownClientCpu)
+{
+    UrmaContextPool pool;
+    pool.physical_cpu_id_ = 0;
+
+    pool.contexts_by_index_[6] = context1_;
+
+    int32_t path_id = 0;
+    int32_t active_index = -1;
+    EXPECT_EQ(nullptr, pool.SelectPath(0, -1, &path_id, &active_index).Get());
+    EXPECT_EQ(0, path_id);
+    EXPECT_EQ(-1, active_index);
+}
+
+TEST_F(UrmaContextPoolTest, PathIndicesUsesClientFrame)
+{
+    UrmaContextPool pool;
+
+    int32_t local_index = -1;
+    int32_t target_index = -1;
+    EXPECT_TRUE(pool.PathIndices(5, &local_index, &target_index));
+    EXPECT_EQ(6, local_index);
+    EXPECT_EQ(15, target_index);
+    EXPECT_TRUE(pool.PathIndices(8, &local_index, &target_index));
+    EXPECT_EQ(16, local_index);
+    EXPECT_EQ(7, target_index);
+    EXPECT_FALSE(pool.PathIndices(0, &local_index, &target_index));
+    EXPECT_FALSE(pool.PathIndices(9, &local_index, &target_index));
 }
 
 /* 亲和分组跨 device 生效(字典序靠后的同 chip device 提到最前);
@@ -234,12 +282,14 @@ TEST_F(UrmaContextPoolTest, InitSortedContextsGroupsAffinityWithoutEmptyModulo)
 
     UrmaContextPool crossOnly;
     crossOnly.physical_cpu_id_ = 3; /* 无 udmac3, 全部异 chip */
-    crossOnly.select_point_ = 7;
+    crossOnly.select_point_same_ = 7;
+    crossOnly.select_point_cross_ = 7;
     crossOnly.contexts_[{"udmac0", 1}] = context1_;
     crossOnly.contexts_[{"udmac1", 2}] = context2_;
     crossOnly.InitSortedContexts();
     EXPECT_FALSE(context1_->IsAffinity());
-    EXPECT_EQ(0u, crossOnly.select_point_); /* 无同 chip 候选时轮询游标重置为 0 */
+    EXPECT_EQ(0u, crossOnly.select_point_same_); /* 无同 chip 候选时轮询游标重置为 0 */
+    EXPECT_EQ(0u, crossOnly.select_point_cross_);
 }
 
 TEST_F(UrmaContextPoolTest, SettingLoadEnvAppliesAllUrmaOptions)

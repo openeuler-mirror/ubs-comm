@@ -407,6 +407,32 @@ public:
         return context_;
     }
 
+    void SetPathInfo(int32_t path_id, int32_t local_active_index) noexcept
+    {
+        path_id_ = path_id;
+        local_active_index_ = local_active_index;
+    }
+
+    int32_t PathId() const noexcept
+    {
+        return path_id_;
+    }
+
+    int32_t LocalActiveIndex() const noexcept
+    {
+        return local_active_index_;
+    }
+
+    void SetDstIp(uint32_t dst_ip) noexcept
+    {
+        dst_ip_ = dst_ip;
+    }
+
+    uint32_t DstIp() const noexcept
+    {
+        return dst_ip_;
+    }
+
 protected:
     int DoNotifyWritable() override;
 
@@ -456,6 +482,9 @@ private:
     std::atomic<uint64_t> send_buf_ctx_{0};            /* lazily allocated send ring bundle (atomic snapshot) */
     std::atomic<uint64_t> last_app_write_sec_high_{0}; /* high seconds of the last write, paired with packed low 16 bits */
     UrmaContextPtr context_{nullptr};                  /* urma context this socket is bound to */
+    int32_t path_id_{0};                               /* negotiated logical path, 0 means unselected */
+    int32_t local_active_index_{-1};                   /* local port slot of path_id_ */
+    uint32_t dst_ip_{0};                               /* client connect target IPv4, host byte order */
     urma_target_seg_t *local_ctrl_target_seg_{nullptr}; /* local segment bound to recv sges of control WRs */
     UrmaAliveInfoPtr alive_Info_{nullptr};              /* keepalive entry registered in UrmaAliveManager */
     uintptr_t recv_buf_addr_ = 0;                       /* dedicate recv buffer, i.e. not shared */
