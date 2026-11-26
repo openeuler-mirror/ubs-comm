@@ -72,6 +72,7 @@ Result UrmaBackend::Init(bool initUrmaOnly) noexcept
 
     /* step0: init setting */
     UrmaSetting::Init();
+    SocketBase::InitDeferCloseRegistry();
 
     if (InitDevNullFd() != UBS_OK) {
         UBS_VLOG_ERR("Failed to initialize backend as init /dev/null fd failed");
@@ -184,6 +185,10 @@ void UrmaBackend::UnInit() noexcept
     }
 
     ClearPendingClose();
+
+    /* stop the keepalive thread (which sweeps the deferred-close list) before destroying the list */
+    UnInitKeepAliveManager();
+    SocketBase::UninitDeferCloseRegistry();
 
     UnInitInner();
 

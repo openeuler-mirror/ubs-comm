@@ -90,11 +90,16 @@ UBS_API int UB_API_WRAP(close)(int fd)
     OnSocketClosed(fd);
     /* 有序关闭 — 本端即将 close, 发送 FIN-like CLOSE 通知对端 */
     if (sock.Get() != nullptr) {
+        /* PostCloseToPeer 未接管 fd：入延迟链表，由 keepalive 线程超时后统一真正 close。
+         * 此处必须 return，避免与延迟关闭形成双重 close（fd 复用后会误关其它连接）。 */
+        sock->DeferClose();
+
         if (sock->PostCloseToPeer()) {
             /* fd 号已被传输层占位接管, 由 hold 释放路径 close 归还;
              * 此处再 close 会把占位号提前还给内核, fd 复用防护窗口失效 */
             return 0;
         }
+        return 0;
     }
     return LibcApi::close(fd);
 }

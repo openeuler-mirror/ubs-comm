@@ -132,6 +132,8 @@ public:
         return -1;
     }
 
+    virtual void DeferClose() noexcept = 0;
+
     DEFINE_REF_OPERATION_FUNC
 
 public:

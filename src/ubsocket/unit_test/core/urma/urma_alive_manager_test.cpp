@@ -303,13 +303,14 @@ TEST_F(UrmaAliveManagerTest, KeepAliveEnable_DefaultDisabled_FollowsOptions)
     EXPECT_FALSE(mgr->KeepAliveEnable());
 }
 
-TEST_F(UrmaAliveManagerTest, Init_TimeZero_DisabledNoThread)
+TEST_F(UrmaAliveManagerTest, Init_TimeZero_StillStartsThread)
 {
     auto mgr = MakeRef<UrmaAliveManager>();
+    mgr->mIntervalMs = 10;
     EXPECT_EQ(UBS_OK, mgr->Init(MakeConf(0, 75, 9)));
     EXPECT_FALSE(mgr->KeepAliveEnable());
-    EXPECT_FALSE(mgr->mRunning.load());
-    mgr->UnInit(); /* 应为安全 no-op */
+    EXPECT_TRUE(mgr->mRunning.load());
+    mgr->UnInit();
     EXPECT_FALSE(mgr->mRunning.load());
 }
 

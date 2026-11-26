@@ -11,6 +11,7 @@
 #ifndef UBS_COMM_UBSOCKET_CONNECTION_H
 #define UBS_COMM_UBSOCKET_CONNECTION_H
 
+#include <pthread.h>
 #include <sys/socket.h>
 #include <chrono>
 #include <memory>
@@ -118,6 +119,10 @@ public:
                                 const struct sockaddr &addr, socklen_t addr_len, SocketType t,
                                 std::shared_ptr<UBConnOpsBase> &ops);
 
+    static void InitDeferCloseRegistry() noexcept;
+    static void UninitDeferCloseRegistry() noexcept;
+    static void RealCloseSocketBefore(uint64_t before_ns) noexcept;
+
 public:
     SocketBase(int fd, SocketType type) : Socket(fd, type)
     {
@@ -219,6 +224,8 @@ public:
         return statistics_;
     }
 
+    void DeferClose() noexcept override;
+
 protected:
     virtual int DoNotifyWritable();
     static Result CreateTxOps(SocketType value, const SocketPtr &sock, DataTxOps *&ops);
@@ -236,6 +243,17 @@ protected:
 
     StatCounters statistics_ = {};
     std::atomic<bool> writable_ready_{true}; /* 为 true 表示已经接收到对端的流控回复报文，可写 */
+
+    SocketBase *next_close_socket_{nullptr};
+    uint64_t close_time_ = 0;
+    std::atomic<bool> defer_close_enqueued_{false}; /* 防止同一 socket 重复入延迟关闭链表 */
+
+    static pthread_spinlock_t defer_close_sockets_lock_;
+    static SocketBase *defer_close_sockets_head_;
+    static SocketBase *defer_close_sockets_tail_;
+    static bool defer_close_sockets_inited_;
+
+    static void RealCloseSocket(SocketBase *sock) noexcept;
 
     friend class DataTx;
     friend class DataRx;
