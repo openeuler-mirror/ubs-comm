@@ -170,7 +170,9 @@ void FixedGlobalCache::UnInitInner() noexcept
 
     /* Unmap the reserved VA before resetting its bounds. */
     if (space_.IsReserved()) {
-        munmap(reinterpret_cast<void *>(space_.Start()), SIZE_1G * options_.pool_space_size_gb);
+        if (munmap(reinterpret_cast<void *>(space_.Start()), SIZE_1G * options_.pool_space_size_gb) == 0) {
+            UBS_VLOG_INFO("VA unmap tid=%ld gc=%p", syscall(SYS_gettid), static_cast<void *>(this));
+        }
     }
     space_.Reset();
     mini_.Reset();
@@ -276,6 +278,22 @@ void FixedGlobalCache::BatchFree(FixedMiniBlock *block, uint32_t freeSize) noexc
     }
     pthread_spin_unlock(&spinlock_aligned_);
     pthread_spin_unlock(&spinlock_unaligned_);
+}
+
+bool FixedGlobalCache::ReleaseThreadCache(FixedMiniBlock *alignedBlocks, uint32_t alignedCount,
+                                          FixedMiniBlock *unalignedBlocks, uint32_t unalignedCount) noexcept
+{
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (!IsInit()) {
+        return false;
+    }
+    if (alignedBlocks != nullptr) {
+        BatchFree(alignedBlocks, alignedCount);
+    }
+    if (unalignedBlocks != nullptr) {
+        BatchFree(unalignedBlocks, unalignedCount);
+    }
+    return true;
 }
 
 bool FixedGlobalCache::InRange(uintptr_t address, uint64_t size) noexcept

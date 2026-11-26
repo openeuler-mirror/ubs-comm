@@ -54,6 +54,7 @@ public:
     {
         pthread_spin_destroy(&spinlock_aligned_);
         pthread_spin_destroy(&spinlock_unaligned_);
+        UBS_VLOG_INFO("GC destroy tid=%ld gc=%p", syscall(SYS_gettid), static_cast<void *>(this));
     }
 
     ALWAYS_INLINE bool IsInit() const noexcept
@@ -72,6 +73,9 @@ public:
 
     /* Return each mini block to its owning block. */
     void BatchFree(FixedMiniBlock *block, uint32_t freeSize) noexcept;
+
+    bool ReleaseThreadCache(FixedMiniBlock *alignedBlocks, uint32_t alignedCount, FixedMiniBlock *unalignedBlocks,
+                            uint32_t unalignedCount) noexcept;
 
     ALWAYS_INLINE uint16_t BatchSize() const noexcept
     {

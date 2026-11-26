@@ -67,9 +67,6 @@ void FixedAllocator::UnInit() noexcept
 
 void FixedAllocator::UnInitInner() noexcept
 {
-    auto &tc_ = GetTC();
-    tc_.UnInit();
-
     if (gc_ != nullptr) {
         gc_->UnInit();
         gc_ = nullptr;
@@ -211,9 +208,7 @@ bool FixedAllocator::EnsureInited() const noexcept
 
 FixedThreadCache2 &FixedAllocator::GetTC() noexcept
 {
-    /* Rebind the thread-local cache in case the pool has been reinitialized. */
-    static thread_local FixedThreadCache2 tc;
-    tc.Rebind(gc_.Get());
+    static thread_local FixedThreadCache2 tc(gc_.Get());
     return tc;
 }
 
