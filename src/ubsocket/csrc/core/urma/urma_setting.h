@@ -82,6 +82,9 @@ public:
     /* TX preprocessing medium/large boundary: iovs above the small threshold and below this are
      * medium IO, at or above this are large IO. */
     static constexpr uint32_t URMA_MEDIUM_IO_MAX_SIZE = 24 * 1024;
+    /* Deferred-close window (seconds): a socket enqueued via DeferClose is really closed by the
+     * keepalive thread once it has been on the deferred list for at least this long. */
+    static constexpr uint32_t URMA_DEFER_CLOSE_TIMEOUT_SEC = 30;
 
 public:
     static std::string UBS_DEV_NAME;

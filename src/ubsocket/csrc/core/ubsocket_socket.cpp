@@ -33,6 +33,109 @@ constexpr int MANAGED_RECV_FLAG_MASK = MSG_DONTWAIT | MSG_WAITALL | MSG_NOSIGNAL
 
 } // namespace
 
+pthread_spinlock_t SocketBase::defer_close_sockets_lock_;
+SocketBase *SocketBase::defer_close_sockets_head_ = nullptr;
+SocketBase *SocketBase::defer_close_sockets_tail_ = nullptr;
+bool SocketBase::defer_close_sockets_inited_ = false;
+
+void SocketBase::InitDeferCloseRegistry() noexcept
+{
+    if (defer_close_sockets_inited_) {
+        return;
+    }
+    defer_close_sockets_head_ = defer_close_sockets_tail_ = nullptr;
+    pthread_spin_init(&defer_close_sockets_lock_, 0);
+    defer_close_sockets_inited_ = true;
+}
+
+void SocketBase::UninitDeferCloseRegistry() noexcept
+{
+    if (!defer_close_sockets_inited_) {
+        return;
+    }
+    RealCloseSocketBefore(UINT64_MAX);
+    pthread_spin_destroy(&defer_close_sockets_lock_);
+    defer_close_sockets_inited_ = false;
+}
+
+void SocketBase::DeferClose() noexcept
+{
+    /* 幂等：并发/重复 close 只允许入队一次，避免重复 IncreaseRef 与链表自我成环 */
+    bool expected = false;
+    if (!defer_close_enqueued_.compare_exchange_strong(expected, true, std::memory_order_acq_rel,
+                                                       std::memory_order_relaxed)) {
+        return;
+    }
+    if (!defer_close_sockets_inited_) {
+        /* registry not initialized: fall back to closing the fd now; the caller still owns the
+         * object reference and will destroy it when its SocketPtr goes out of scope. */
+        if (!FdDuplicated() && Fd() >= 0) {
+            (void)LibcApi::close(Fd());
+        }
+        return;
+    }
+    IncreaseRef();
+    close_time_ = ubsocket_get_timeNs();
+    next_close_socket_ = nullptr;
+
+    pthread_spin_lock(&defer_close_sockets_lock_);
+    if (defer_close_sockets_tail_ == nullptr) {
+        defer_close_sockets_head_ = this;
+    } else {
+        defer_close_sockets_tail_->next_close_socket_ = this;
+    }
+    defer_close_sockets_tail_ = this;
+    pthread_spin_unlock(&defer_close_sockets_lock_);
+}
+
+void SocketBase::RealCloseSocketBefore(uint64_t before_ns) noexcept
+{
+    if (!defer_close_sockets_inited_) {
+        return;
+    }
+    SocketBase *expired = nullptr;
+
+    pthread_spin_lock(&defer_close_sockets_lock_);
+    SocketBase *prev = nullptr;
+    SocketBase *cur = defer_close_sockets_head_;
+    while (cur != nullptr) {
+        SocketBase *next = cur->next_close_socket_;
+        if (cur->close_time_ <= before_ns) {
+            if (prev == nullptr) {
+                defer_close_sockets_head_ = next;
+            } else {
+                prev->next_close_socket_ = next;
+            }
+            if (defer_close_sockets_tail_ == cur) {
+                defer_close_sockets_tail_ = prev;
+            }
+            cur->next_close_socket_ = expired;
+            expired = cur;
+        } else {
+            prev = cur;
+        }
+        cur = next;
+    }
+    pthread_spin_unlock(&defer_close_sockets_lock_);
+
+    while (expired != nullptr) {
+        SocketBase *next = expired->next_close_socket_;
+        RealCloseSocket(expired);
+        expired = next;
+    }
+}
+
+void SocketBase::RealCloseSocket(SocketBase *sock) noexcept
+{
+    if (sock == nullptr) {
+        return;
+    }
+    if (!sock->FdDuplicated() && sock->Fd() >= 0) {
+        (void)LibcApi::close(sock->Fd());
+    }
+    sock->DecreaseRef();
+}
+
 ssize_t SocketBase::Send(const SocketPtr &sock, const void *buf, size_t len, int flags)
 {
     if (UNLIKELY(sock->State() == SOCK_STAT_RAW_ESTABLISHED)) {

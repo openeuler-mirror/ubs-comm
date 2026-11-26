@@ -22,11 +22,6 @@ Result UrmaAliveManager::Init(const UrmaAliveConf &options_)
     if (mRunning.exchange(true)) {
         return UBS_OK;
     }
-    if (options_.keepalive_time == 0 && options_.send_buf_idle_release_sec == 0) {
-        UBS_VLOG_DEBUG("UrmaAlive is disabled (UBS_KEEP_ALIVE_TIME=0, send_buf_idle_release_sec=0)\n");
-        mRunning.store(false);
-        return UBS_OK;
-    }
     sem_init(&mSem, 0, 0);
     options = options_;
     mWorkerThread = std::thread(&UrmaAliveManager::RunInThread, this);
@@ -121,8 +116,14 @@ void UrmaAliveManager::RunInThread()
         if (!mRunning) {
             break;
         }
-        ArraySet<Socket>::GetInstance().ForEach(
-            [&](int fd, Socket *socket) { CheckSocket(socket, ubsocket_get_timeNs()); });
+        if (KeepAliveEnable() || options.send_buf_idle_release_sec != 0) {
+            ArraySet<Socket>::GetInstance().ForEach(
+                [&](int fd, Socket *socket) { CheckSocket(socket, ubsocket_get_timeNs()); });
+        }
+
+        const uint64_t now = ubsocket_get_timeNs();
+        const uint64_t timeout_ns = static_cast<uint64_t>(UrmaSetting::URMA_DEFER_CLOSE_TIMEOUT_SEC) * UBSOCKET_S_TO_NS;
+        SocketBase::RealCloseSocketBefore(now > timeout_ns ? now - timeout_ns : 0);
 
         // 刷新wait的超时时间
         clock_gettime(CLOCK_REALTIME, &exceptTime);
