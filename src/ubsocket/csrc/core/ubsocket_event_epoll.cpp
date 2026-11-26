@@ -146,7 +146,7 @@ void EventPoll::SetWakeupCallback(EpollEvent *ready_event,
     if (ready_event == nullptr) {
         return;
     }
-    /* Writers serialize: copy-modify-publish a new snapshot; the poll hot path loads it once per batch, lock-free. */
+    /* Writers serialize to copy, modify, and publish a new snapshot. */
     Locker locker(wakeup_mutex_);
     auto next = std::make_shared<WakeupTable>();
     const auto current = LoadWakeupTable();

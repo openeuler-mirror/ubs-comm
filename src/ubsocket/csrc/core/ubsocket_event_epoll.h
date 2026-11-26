@@ -28,6 +28,7 @@ enum EpollEventType : uint64_t {
     EPOLL_EVENT_RAW_SOCKET = 0,
     EPOLL_EVENT_UB_SOCKET_IN,
     EPOLL_EVENT_JFCE_FD,
+    EPOLL_EVENT_ACCEPT_WAKEUP,
     EPOLL_EVENT_BUTT
 };
 
@@ -222,8 +223,8 @@ protected:
     u_rw_lock_t *data_lock_ = nullptr; /* 保护实现类的 fd 注册表(读多写少) */
 
     /* Async accept wakeup table: one entry per listener's UbsocketWakeupEvent, keyed by its ready_event address.
-     * COW publishing: writers copy-modify-publish under wakeup_mutex_; the poll hot path loads one snapshot
-     * per batch and walks it lock-free. Remove only affects later snapshots (same as V1 !465). */
+     * COW publishing: writers copy-modify-publish under wakeup_mutex_; a wait batch loads at most one snapshot
+     * when handling accept wakeups. Remove only affects later snapshots (same as V1 !465). */
     struct WakeupEntry {
         EpollEvent *ready_event;
         std::function<int(EventPoll *, struct epoll_event *, int)> cb;
