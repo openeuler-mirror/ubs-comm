@@ -111,12 +111,13 @@ uint32_t UrmaSetting::UBS_TX_MERGE_MAX_IOVCNT =
     8; /* merge 模式: writev iov 个数下限, 小于则跳过 merge 回退 threshold 原始流程 */
 uint32_t UrmaSetting::UBS_RX_MAX_IN_FLIGHT =
     1024; /* rx reorder window bound; must exceed max ctrl msgs per send_buf (cap/alloc_unit) or the overflow path drops events */
-/* Flow control defaults to tx_rx_fc: the receive-side credit pool (in-flight READ WRs/bytes)
- * plus the transmit-side byte gate (READ payload promised to peers). Both protect the same
- * fan-in topology from the two ends. Opt out with UBS_FLOW_CONTROL=none (or narrow it to rx_fc /
- * tx_fc). The RX pool is auto-disabled with a warning under busy_poll, where the poller never
- * blocks and therefore cannot be woken; the TX gate stays on (driven by the writer thread). */
-FlowControlMode UrmaSetting::UBS_FLOW_CONTROL = FlowControlMode::TX_RX_FC;
+/* Flow control defaults to tx_fc: the process-level byte gate on the transmit side (READ payload
+ * promised to peers via PRE_WRITE / PRE_WRITE_COMPOSE), which is the source-side bound for the
+ * fan-in topology. The receive-side credit pool is opt-in (UBS_FLOW_CONTROL=rx_fc, or tx_rx_fc
+ * for both ends); UBS_FLOW_CONTROL=none disables everything. The TX gate is driven by the writer
+ * thread and wakes through the socket's EPOLLOUT latch, so busy_poll does not affect it (that mode
+ * only auto-disables the RX pool, which needs a blocking poller to be woken). */
+FlowControlMode UrmaSetting::UBS_FLOW_CONTROL = FlowControlMode::TX_FC;
 /* WR side of the same credit pool: bounds outstanding READ WRs, which the byte window cannot
  * express for small packets (8MiB/128B would admit ~64K WRs). 2048 WRs leaves the process-level
  * batch floor at limit/16 = 128 WRs while staying inside the per-connection JFS depth (8K);
