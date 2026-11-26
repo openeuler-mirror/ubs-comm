@@ -21,7 +21,8 @@ statistics 提供 UBSocket 连接状态、累计收发数据和缓冲资源的�
 | `UBS_STAT_EXPORT_ENABLE` | `false` | `true` 或 `false` | 控制后台周期采集和落盘。CLI 查询独立运行。 |
 | `UBS_STAT_INTERVAL` | `120` | 整数，1～300 秒 | 后台每轮采集和落盘完成后的等待时间。实际周期还包含采集、写文件和归档耗时。 |
 | `UBS_STAT_FILE_PATH` | `/tmp/ubsocket/log` | 路径字符串 | 指定 KPI JSON 和 TXT 共用的落盘目录。路径非空且长度不超过 512 字节，业务进程需具备对应目录和文件的读写权限。 |
-| `UBS_FC_STAT_ENABLE` | `false` | `0` 或 `1` | 控制 KPI JSON 中 `flowControl` 段的停等计数是否统计。关闭时该段各字段恒为 0；非零值仅在 `UBS_FLOW_CONTROL=rx_fc` 且非 busy_poll 时产生。 |
+| `UBS_FC_STAT_ENABLE` | `false` | `0` 或 `1` | 控制 KPI JSON 中 `flowControl` 段的流控计数是否统计。关闭时该段各字段恒为 0；RX 侧字段（`ubsStatFcRx*`）非零值仅在 `UBS_FLOW_CONTROL=rx_fc` 或 `tx_rx_fc` 且非 busy_poll 时产生，TX 侧字段（`ubsStatFcTx*`）仅在 `UBS_FLOW_CONTROL=tx_fc` 或 `tx_rx_fc` 且 `UBS_FC_TX_CREDIT_BYTES` 非 0 时产生。 |
+| `UBS_FC_TX_CREDIT_SHARD_CHUNK` | `524288`（512KB） | `0`~`1073741824` | 借出式分片 chunk 大小。0=禁用；>0 时写线程准入走本地原子账户。影响 `ubsStatFcTxBorrowCount`/`FoldBackCount`/`ReclaimCount` 等分片字段的产生。 |
 
 #### 1.2.2 命令行
 
@@ -96,7 +97,7 @@ SocketFd | Conn Id | Role   | State       | Close Directions | Peer IP    | Loca
 完整 JSON 对象示例如下，每条记录占一行：
 
 ```json
-{"timeStamp":"2026-11-03 10:00:00","pid":"12345","trafficRecords":{"totalConnections":1,"activeConnections":1,"reTxCount":3,"sendPackets":180,"receivePackets":150,"sendBytes":4194304,"receiveBytes":2097152,"errorPackets":0,"lostPackets":0},"flowControl":{"ubsStatFcRxParkCount":12,"ubsStatFcRxRepeatParkCount":2,"ubsStatFcRxMaxParkDurationNs":35200,"ubsStatFcRxTotalParkDurationNs":86400,"ubsStatFcRxParkedWaiters":3,"ubsStatFcRxWakeCount":10,"ubsStatFcRxZeroGrantCount":5}}
+{"timeStamp":"2026-11-03 10:00:00","pid":"12345","trafficRecords":{"totalConnections":1,"activeConnections":1,"reTxCount":3,"sendPackets":180,"receivePackets":150,"sendBytes":4194304,"receiveBytes":2097152,"errorPackets":0,"lostPackets":0},"flowControl":{"ubsStatFcRxParkCount":12,"ubsStatFcRxRepeatParkCount":2,"ubsStatFcRxMaxParkDurationNs":35200,"ubsStatFcRxTotalParkDurationNs":86400,"ubsStatFcRxParkedWaiters":3,"ubsStatFcRxWakeCount":10,"ubsStatFcRxZeroGrantCount":5,"ubsStatFcTxParkCount":8,"ubsStatFcTxRepeatParkCount":1,"ubsStatFcTxMaxParkDurationNs":28800,"ubsStatFcTxTotalParkDurationNs":61200,"ubsStatFcTxParkedWaiters":2,"ubsStatFcTxWakeCount":7,"ubsStatFcTxDenyCount":14,"ubsStatFcTxGateSkipCount":96,"ubsStatFcTxMatchMissCount":3,"ubsStatFcTxOversizeGrantCount":0,"ubsStatFcTxBorrowCount":24,"ubsStatFcTxFoldBackCount":3,"ubsStatFcTxReclaimCount":2,"ubsStatFcTxReleaseFoldCount":18}}
 ```
 
 | JSON 字段 | 类型 | 说明 |
@@ -119,6 +120,20 @@ SocketFd | Conn Id | Role   | State       | Close Directions | Peer IP    | Loca
 | `flowControl.ubsStatFcRxParkedWaiters` | number（uint64） | 本条记录写入时刻存在停等需求的连接数（等待表按连接键控；单连接多条停等链计为 1，且注销依赖拥有者线程的后续扫描，存在短暂滞留）。 |
 | `flowControl.ubsStatFcRxWakeCount` | number（uint64） | demand-matched 唤醒选中的等待者次数（选中即预扣预留；通知失败回滚不回退此计数，本线程自选不发生跨线程通知）。 |
 | `flowControl.ubsStatFcRxZeroGrantCount` | number（uint64） | 信用池一颗都给不出的累计次数（`take == 0` 的池耗尽出口，不含部分授予被地板值拒绝的情形）。 |
+| `flowControl.ubsStatFcTxParkCount` | number（uint64） | TX 门（发送侧字节闸门）累计挂起次数：批次按批全或无被拒后登记等待表的次数。`UBS_FC_STAT_ENABLE=false` 时恒为 0。 |
+| `flowControl.ubsStatFcTxRepeatParkCount` | number（uint64） | 同一 fd 上前一次挂起尚未被匹配唤醒/自查归还时再次挂起的次数——被唤醒后竞争输掉或部分提交后再撞闸的信号，持续偏高说明唤醒带宽不足。 |
+| `flowControl.ubsStatFcTxMaxParkDurationNs` | number（uint64） | 单次挂起到被匹配唤醒（或写者自身复查成功）的最大时长，纳秒；被关闭/拆链终止的挂起不计入。 |
+| `flowControl.ubsStatFcTxTotalParkDurationNs` | number（uint64） | 已闭合挂起的时长累加，纳秒；除以 `ubsStatFcTxParkCount` 得平均挂起时长的下界近似。 |
+| `flowControl.ubsStatFcTxParkedWaiters` | number（uint64） | 本条记录写入时刻等待表中的挂起 fd 数（重挂覆盖同一 fd 只计 1）。 |
+| `flowControl.ubsStatFcTxWakeCount` | number（uint64） | 需求匹配唤醒成功送达的次数（`TakeMatchingWaitersLocked` 选中且 notify 成功；失败重插走 `wake_lost` 口径不进此计数）。 |
+| `flowControl.ubsStatFcTxDenyCount` | number（uint64） | 按批全或无准入被拒的累计次数（含批间拒绝；`UBS_FC_TX_CREDIT_BYTES` 关闭时恒 0）。 |
+| `flowControl.ubsStatFcTxGateSkipCount` | number（uint64） | 归还时可用余量低于已挂起需求下界（`min_want_`）而免锁跳过唤醒扫描的次数——饱和期正常值，持续为 0 说明从未进入饱和区。 |
+| `flowControl.ubsStatFcTxMatchMissCount` | number（uint64） | 归还时取了锁、扫了等待表但没有任何等待者需求能放下的次数——与 `GateSkipCount` 合读可判断饱和深度。 |
+| `flowControl.ubsStatFcTxOversizeGrantCount` | number（uint64） | 单条消息超过整个窗口、借池空透传放行的次数（每次透传瞬时超限，超限量=该消息大小）。 |
+| `flowControl.ubsStatFcTxBorrowCount` | number（uint64） | 借出式分片启用（`UBS_FC_TX_CREDIT_SHARD_CHUNK`>0）时，写线程向池整段借出 chunk 的累计次数。稳态下该值增长越慢，说明分片摊薄池 CAS 的效果越好。 |
+| `flowControl.ubsStatFcTxFoldBackCount` | number（uint64） | 挂起前把本线程分片残余折返还池的次数——准入被拒时的自发回收。持续偏高说明 chunk 配额与批大小不匹配。 |
+| `flowControl.ubsStatFcTxReclaimCount` | number（uint64） | 挂册路径两级回收的次数（把全部写线程账户残余与 poller 归还分片抽回池，重试前池面精确）。 |
+| `flowControl.ubsStatFcTxReleaseFoldCount` | number（uint64） | poller 归还分片余额过折返阈值（64KB）折返还池的次数。增长越快说明归还侧私有行批量效果越好。 |
 
 KPI JSON 的收发包数和字节数按进程生命周期累计，包含已关闭连接产生的流量。CLI 和 TXT 在明细表中显示采集时仍在 fd 表中且已登记的 URMA socket 计数。
 

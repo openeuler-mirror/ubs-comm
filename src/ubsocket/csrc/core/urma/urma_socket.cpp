@@ -23,6 +23,7 @@
 #include "common/ubsocket_common_includes.h"
 #include "common/ubsocket_defines.h"
 #include "core/ubsocket_socket_helper.h"
+#include "fc/urma_fc_tx_credit_limiter.h"
 #include "jetty/urma_jetty_abstract.h"
 #include "profiling/statistics/stat_data.h"
 #include "under_api/dl_libc_api.h"
@@ -336,6 +337,11 @@ void UrmaSocket::MaybeReleaseIdleSendBuf(uint64_t now, uint32_t idle_sec) noexce
 
 void UrmaSocket::UnInitialize() noexcept
 {
+    /* Drop any TX-credit registration: a parked writer can only be woken through this fd, so keeping
+     * it past teardown leaks the wait table. Idempotent with OnLocalClose(). */
+    if (UrmaFcTxCreditLimiter::Instance().Enabled()) {
+        UrmaFcTxCreditLimiter::Instance().UnparkSocketAny(raw_socket_);
+    }
     /* Connection teardown: disconnect fallback releases pending block_refs (acks never
      * arrive on an abnormal disconnect). Must run BEFORE DeferDestroyUrmaResources()
      * detaches the send bundle, otherwise the fallback never executes; MarkFdRetired
@@ -421,6 +427,10 @@ void UrmaSocket::OnLocalClose() noexcept
     /* 在 fd 从 ArraySet 摘除前标记 retired：关闭收尾阶段晚到的 CQE 可安全降级 */
     UrmaBackend::Instance().MarkFdRetired(raw_socket_);
     MergeLocalCloseState(LocalCloseState::SHUT_RDWR);
+    /* 注销 TX 额度等待登记：fd 关闭后无法再被唤醒，遗留条目会累积并在 Release 时白占唤醒名额。 */
+    if (UrmaFcTxCreditLimiter::Instance().Enabled()) {
+        UrmaFcTxCreditLimiter::Instance().UnparkSocketAny(raw_socket_);
+    }
 }
 
 /* 对端状态推进: 终态 (CLOSED/RESET) 吸收后续事件, 其余按偏序前进。
@@ -835,6 +845,11 @@ void UrmaSocket::ReleasePendingTxMsgs() noexcept
     if (!send_ctx->buf->PendingWindow(pos, alloc_tail)) {
         return;
     }
+    /* Each reclaimed slot charged the TX gate for the READ payload its block_refs describe; sum
+     * the lengths (identical to the charge) and return the socket's total in one shot instead
+     * of one CAS per slot. Skipped entirely while the gate is off (default): no extra pass. */
+    const bool txFcOn = UrmaFcTxCreditLimiter::Instance().Enabled();
+    uint64_t reclaimedBytes = 0;
     while (pos < alloc_tail) {
         auto *head = reinterpret_cast<UrmaMessageHead *>(send_ctx->addr + (pos & cap_mask));
         /* relaxed load: teardown runs after the poller has quiesced this socket
@@ -843,6 +858,9 @@ void UrmaSocket::ReleasePendingTxMsgs() noexcept
         if (user_ctx != 0 && user_ctx != URMA_INLINE_USER_CTX_SENTINEL) {
             auto *block_refs_ptr = reinterpret_cast<std::vector<BlockRef> *>(user_ctx);
             for (auto &block_ref : *block_refs_ptr) {
+                if (txFcOn) {
+                    reclaimedBytes += block_ref.length;
+                }
                 block_ref.block->DecRef();
             }
             delete block_refs_ptr;
@@ -863,6 +881,9 @@ void UrmaSocket::ReleasePendingTxMsgs() noexcept
             break;
         }
         pos += (msg_size + chunk - 1) / chunk * chunk;
+    }
+    if (txFcOn && reclaimedBytes != 0) {
+        UrmaFcTxCreditLimiter::Instance().ReleaseCredit(reclaimedBytes);
     }
 }
 
@@ -947,6 +968,16 @@ void UrmaSocket::HandlePostWrite(const WriteImmData &imm)
      * completes the ack; a real pointer is the large-message refs vector */
     if (user_ctx != URMA_INLINE_USER_CTX_SENTINEL) {
         auto *block_refs_ptr = reinterpret_cast<std::vector<BlockRef> *>(user_ctx);
+        /* The TX gate charged this descriptor's READ payload; block_ref lengths are exactly that
+         * charge. Return it BEFORE NotifyWritable, otherwise a woken writer could see "buffer
+         * writable but no credit left" and park spuriously. */
+        if (UrmaFcTxCreditLimiter::Instance().Enabled()) {
+            uint64_t releasedBytes = 0;
+            for (auto &block_ref : *block_refs_ptr) {
+                releasedBytes += block_ref.length;
+            }
+            UrmaFcTxCreditLimiter::Instance().ReleaseCreditEx(releasedBytes);
+        }
         for (auto &block_ref : *block_refs_ptr) {
             block_ref.block->DecRef();
         }

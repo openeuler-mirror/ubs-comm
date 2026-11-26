@@ -11,7 +11,6 @@
 #include "urma_fc_rx_credit_limiter.h"
 
 #include <algorithm>
-#include <new>
 #include <utility>
 
 #include "common/ubsocket_logger.h"
@@ -34,15 +33,7 @@ constexpr uint64_t FC_BYTES_MASK = (1ULL << FC_WR_SHIFT) - 1ULL;
 
 UrmaFcRxCreditLimiter &UrmaFcRxCreditLimiter::Instance() noexcept
 {
-    /*
-     * Leaky singleton on aligned static storage + placement new: C++11 global operator new
-     * does not honor over-alignment (this class has an alignas(64) member); static storage
-     * keeps the alignment guaranteed by the compiler. Constructed on first use and never
-     * destroyed, avoiding use-after-destroy during the static destruction phase.
-     */
-    alignas(UrmaFcRxCreditLimiter) static unsigned char storage[sizeof(UrmaFcRxCreditLimiter)];
-    static UrmaFcRxCreditLimiter *instance = new (storage) UrmaFcRxCreditLimiter();
-    return *instance;
+    return LeakySingleton<UrmaFcRxCreditLimiter>::Instance();
 }
 
 uint32_t UrmaFcRxCreditLimiter::AcquireCredit(uint32_t demandCreditCount) noexcept
@@ -494,17 +485,9 @@ void UrmaFcRxCreditLimiter::Init(bool enabled, uint32_t limitWrs, uint64_t limit
     drain_ = std::move(drain);
     notify_ = std::move(notify);
     wake_owners_ = std::move(wakeOwners);
-    enabled_ = enabled;
     /* Installing the hooks opens the gate only when enabled; when disabled the gate stays
      * closed and every reader exits early. */
-    active_.store(enabled, std::memory_order_release);
-}
-
-void UrmaFcRxCreditLimiter::Deactivate() noexcept
-{
-    /* teardown closes the gate: runs first, all readers exit early; the hook pointers stay
-     * installed and are never cleared. */
-    active_.store(false, std::memory_order_release);
+    OpenGate(enabled);
 }
 
 void UrmaFcRxCreditLimiter::DrainOwnThread() noexcept

@@ -22,6 +22,7 @@
 
 #include "cli_message_buffer.h"
 #include "core/urma/fc/urma_fc_rx_credit_limiter.h"
+#include "core/urma/fc/urma_fc_tx_credit_limiter.h"
 #include "stat_data.h"
 
 namespace ock {
@@ -233,7 +234,28 @@ void OutputKpiJson(std::ostringstream &oss, const StatDataHeader &header)
         << ",\"ubsStatFcRxParkedWaiters\":"
         << (fcLimiter.StatEnabled() ? fcLimiter.WaitingCount() : 0U)
         << ",\"ubsStatFcRxWakeCount\":" << fcLimiter.WakeCount()
-        << ",\"ubsStatFcRxZeroGrantCount\":" << fcLimiter.ZeroGrantCount() << "}}";
+        << ",\"ubsStatFcRxZeroGrantCount\":" << fcLimiter.ZeroGrantCount();
+    /* Same contract for the TX byte gate: every counter stays zero unless
+     * UBS_FC_STAT_ENABLE turned the export on, so a switched-off deployment keeps the
+     * whole flowControl block all-zero as documented. The TX gate's own counters are
+     * stat-gated at collection; the per-field StatEnabled() masking stays as the
+     * explicit export contract. */
+    const auto &fcTxLimiter = ock::ubs::urma::UrmaFcTxCreditLimiter::Instance();
+    const bool txStat = fcTxLimiter.StatEnabled();
+    oss << ",\"ubsStatFcTxParkCount\":" << (txStat ? fcTxLimiter.ParkCount() : 0U)
+        << ",\"ubsStatFcTxRepeatParkCount\":" << (txStat ? fcTxLimiter.RepeatParkCount() : 0U)
+        << ",\"ubsStatFcTxMaxParkDurationNs\":" << (txStat ? fcTxLimiter.MaxParkDurationNs() : 0U)
+        << ",\"ubsStatFcTxTotalParkDurationNs\":" << (txStat ? fcTxLimiter.TotalParkDurationNs() : 0U)
+        << ",\"ubsStatFcTxParkedWaiters\":" << (txStat ? fcTxLimiter.WaitingCount() : 0U)
+        << ",\"ubsStatFcTxWakeCount\":" << (txStat ? fcTxLimiter.WakeCount() : 0U)
+        << ",\"ubsStatFcTxDenyCount\":" << (txStat ? fcTxLimiter.DenyCount() : 0U)
+        << ",\"ubsStatFcTxGateSkipCount\":" << (txStat ? fcTxLimiter.GateSkipCount() : 0U)
+        << ",\"ubsStatFcTxMatchMissCount\":" << (txStat ? fcTxLimiter.MatchMissCount() : 0U)
+        << ",\"ubsStatFcTxOversizeGrantCount\":" << (txStat ? fcTxLimiter.OversizeGrantCount() : 0U)
+        << ",\"ubsStatFcTxBorrowCount\":" << (txStat ? fcTxLimiter.BorrowCount() : 0U)
+        << ",\"ubsStatFcTxFoldBackCount\":" << (txStat ? fcTxLimiter.FoldBackCount() : 0U)
+        << ",\"ubsStatFcTxReclaimCount\":" << (txStat ? fcTxLimiter.ReclaimCount() : 0U)
+        << ",\"ubsStatFcTxReleaseFoldCount\":" << (txStat ? fcTxLimiter.ReleaseFoldCount() : 0U) << "}}";
 }
 
 } // namespace ubs

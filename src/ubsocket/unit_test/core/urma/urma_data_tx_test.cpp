@@ -23,6 +23,7 @@
 #include "common/ubsocket_lock.h"
 #include "common/ubsocket_scope_exit.h"
 #include "core/ubsocket_socket.h"
+#include "core/urma/fc/urma_fc_tx_credit_limiter.h"
 #include "core/urma/jetty/urma_jetty_dedicated.h"
 #include "core/urma/urma_backend.h"
 #include "core/urma/urma_data_tx_ops.h"
@@ -140,6 +141,14 @@ static urma_status_t MockPostSendWrRecordMsgs(urma_jetty_t *, urma_jfs_wr_t *wr,
     return URMA_SUCCESS;
 }
 
+/* TX credit limiter wake-up hook: counts notifications only (single-threaded fixture). */
+static int g_txFcNotifies = 0;
+static int MockTxFcNotify(int, uint64_t)
+{
+    ++g_txFcNotifies;
+    return 0;
+}
+
 /* Reserve `size` bytes in the send ring and stamp a self-consistent empty head on the
  * reserved region: the disconnect fallback walks the pending window chained by
  * head.message_size, and a reserved-never-written slot (message_size==0) is a foreign
@@ -193,6 +202,9 @@ protected:
         UrmaSetting::Init();
         savedTxPlanMode_ = UrmaSetting::UBS_TX_PLAN_MODE;
         UrmaSetting::UBS_TX_PLAN_MODE = TxPlanMode::THRESHOLD;
+        /* Limiter disabled by default: only the TX FC cases opt in through Init(). */
+        UrmaFcTxCreditLimiter::Instance().Init(false, 0, nullptr);
+        g_txFcNotifies = 0;
 
         dummy_jetty_ = static_cast<UrmaJetty *>(malloc(sizeof(UrmaJetty)));
         memset(dummy_jetty_, 0, sizeof(UrmaJetty));
@@ -227,6 +239,8 @@ protected:
         UrmaApi::urma_post_jetty_send_wr_ptr = nullptr;
         UrmaApi::urma_post_jetty_recv_wr_ptr = nullptr;
         UrmaSetting::UBS_TX_PLAN_MODE = savedTxPlanMode_;
+        UrmaFcTxCreditLimiter::Instance().Deactivate();
+        UrmaFcTxCreditLimiter::Instance().Init(false, 0, nullptr);
         if (dummy_jetty_ != nullptr) {
             dummy_dedicated_ = nullptr; /* 释放 wrapper, 物理 dummy 剩测试自持的一份引用 */
             free(dummy_jetty_);
@@ -1141,4 +1155,389 @@ TEST_F(UrmaTxOpsTest, WriteV_DontWait_ReturnsEagainWithoutWaiting)
 
     ASSERT_EQ(0, ::close(fd_pair[0]));
     ASSERT_EQ(0, ::close(fd_pair[1]));
+}
+
+/* ---------------- TX pre-write credit flow control ---------------- */
+
+/* K == 0 short circuit: an INLINE-only plan posts no PRE_WRITE descriptor, so admission must not
+ * be entered at all (Acquire(0) == 0 would otherwise read as "exhausted" and park forever). */
+TEST_F(UrmaTxOpsTest, WriteV_TxFc_InlineOnlyPlanDoesNotConsumeCredit)
+{
+    auto &limiter = UrmaFcTxCreditLimiter::Instance();
+    limiter.Init(true, 1, MockTxFcNotify);
+
+    UrmaTxOps tx(TEST_FD);
+    auto sock = MakeTestSocket();
+    char data[100] = {};
+    struct iovec iov = {data, sizeof(data)};
+
+    EXPECT_EQ(static_cast<ssize_t>(sizeof(data)), tx.WriteV(sock, &iov, 1, 0));
+    /* the only credit is still free: no descriptor was admitted, and nothing was parked */
+    EXPECT_TRUE(limiter.CanAcquire(1));
+    EXPECT_FALSE(limiter.HasWaiters());
+    EXPECT_EQ(1U, limiter.AcquireCredit(1));
+    EXPECT_EQ(0U, limiter.AcquireCredit(1));
+}
+
+/* Disabled baseline: no accounting, no parking, no wake-ups. */
+TEST_F(UrmaTxOpsTest, WriteV_TxFc_DisabledLimiterNeverParksOrCharges)
+{
+    auto &limiter = UrmaFcTxCreditLimiter::Instance();
+    ASSERT_FALSE(limiter.Enabled()); /* SetUp leaves the limiter switched off */
+
+    UrmaTxOps tx(TEST_FD);
+    auto sock = MakeTestSocket();
+    char *data = AllocIoBlock();
+    memset(data, 'Z', 4096);
+    struct iovec iov[1] = {{data, 4096}};
+
+    EXPECT_EQ(static_cast<ssize_t>(4096), tx.WriteV(sock, iov, 1, UBS_IO_FLAG_USE_BRPC_BLOCK));
+    EXPECT_FALSE(limiter.HasWaiters());
+    EXPECT_EQ(0, g_txFcNotifies);
+    EXPECT_TRUE(limiter.CanAcquire(1));
+}
+
+/* Byte accounting: two LARGE descriptors charge the sum of their payload bytes. */
+TEST_F(UrmaTxOpsTest, WriteV_TxFc_LargePlanChargesPayloadBytes)
+{
+    auto &limiter = UrmaFcTxCreditLimiter::Instance();
+    limiter.Init(true, 16 * 1024, MockTxFcNotify);
+    UrmaSetting::UBS_WRITE_LARGE_THRESHOLD = 0; /* flush each large iov individually */
+
+    UrmaTxOps tx(TEST_FD);
+    auto sock = MakeTestSocket();
+    UrmaApi::urma_post_jetty_send_wr_ptr = MockPostSendWrRecordMsgs;
+
+    char *data1 = AllocIoBlock();
+    char *data2 = AllocIoBlock();
+    memset(data1, 'A', 4096);
+    memset(data2, 'B', 4096);
+    struct iovec iov[2] = {{data1, 4096}, {data2, 4096}};
+
+    const uint32_t flags = UBS_IO_FLAG_USE_BRPC_BLOCK;
+    EXPECT_EQ(static_cast<ssize_t>(8192), tx.WriteV(sock, iov, 2, flags));
+    ASSERT_EQ(2U, g_postedMsgs.size());
+    EXPECT_EQ(static_cast<uint64_t>(PRE_WRITE), g_postedMsgs[0].opcode);
+    EXPECT_EQ(static_cast<uint64_t>(PRE_WRITE), g_postedMsgs[1].opcode);
+
+    /* exactly 8192 payload bytes are in flight */
+    EXPECT_TRUE(limiter.CanAcquire(8192));
+    EXPECT_FALSE(limiter.CanAcquire(8193));
+}
+
+/* Forward declaration: defined with the ack-chain test below. */
+static UrmaMessageHead *FindStampedHead(uint64_t &offset_out);
+
+/* COMPOSE accounting: the peer only RDMA READs the pointer slices; the tiny inline slice is
+ * copied into the control message and must not be charged. The ack returns exactly the pointer
+ * slice bytes (the block_ref lengths kept by FinalizeComposeBlockRefs). */
+TEST_F(UrmaTxOpsTest, WriteV_TxFc_ComposeChargesPointerSliceBytesOnly)
+{
+    auto &limiter = UrmaFcTxCreditLimiter::Instance();
+    limiter.Init(true, 4100, MockTxFcNotify);
+
+    UrmaTxOps tx(TEST_FD, ComposeTxPlanBuilder::Instance());
+    auto sock = MakeTestSocket();
+    auto urma_sock = RefConvert<Socket, UrmaSocket>(sock);
+    UrmaApi::urma_post_jetty_send_wr_ptr = MockPostSendWrRecordMsgs;
+
+    char *tiny = AllocIoBlock();
+    char *large = AllocIoBlock();
+    memset(tiny, 'T', 100);
+    memset(large, 'U', 4096);
+    struct iovec iov[2] = {{tiny, 100}, {large, 4096}};
+    const uint32_t flags = UBS_IO_FLAG_USE_BRPC_BLOCK;
+
+    ASSERT_EQ(static_cast<ssize_t>(4196), tx.WriteV(sock, iov, 2, flags));
+    ASSERT_EQ(1U, g_postedMsgs.size());
+    EXPECT_EQ(static_cast<uint64_t>(PRE_WRITE_COMPOSE), g_postedMsgs[0].opcode);
+    EXPECT_EQ(2U, g_postedMsgs[0].data_count);
+
+    /* 4096 charged (not 4196): 4 bytes of the 4100-byte window remain */
+    EXPECT_TRUE(limiter.CanAcquire(4));
+    EXPECT_FALSE(limiter.CanAcquire(5));
+
+    uint64_t offset = 0;
+    UrmaMessageHead *head = FindStampedHead(offset);
+    ASSERT_NE(nullptr, head);
+    WriteImmData ack{POST_WRITE, static_cast<uint32_t>(offset / UrmaSetting::URMA_SND_BUFF_ALLOC_UNIT)};
+    ack.ubsocket.seq = head->sequence_no;
+    urma_sock->HandlePostWrite(ack);
+
+    /* the ack returns the same 4096 bytes the batch was charged for */
+    EXPECT_TRUE(limiter.CanAcquire(4100));
+    EXPECT_EQ(4100U, limiter.AcquireCredit(4100));
+    EXPECT_EQ(0U, limiter.AcquireCredit(1));
+}
+
+/* Oversize pass-through at the executor level: a descriptor larger than the whole window is
+ * admitted only while the pool is empty; the next one waits for the first to be acked. */
+TEST_F(UrmaTxOpsTest, WriteV_TxFc_OversizeDescriptorGrantedOnlyOnEmptyPool)
+{
+    auto &limiter = UrmaFcTxCreditLimiter::Instance();
+    limiter.Init(true, 2048, MockTxFcNotify);
+
+    UrmaTxOps tx(TEST_FD);
+    auto sock = MakeTestSocket();
+    UrmaApi::urma_post_jetty_send_wr_ptr = MockPostSendWrRecordMsgs;
+
+    char *data1 = AllocIoBlock();
+    char *data2 = AllocIoBlock();
+    memset(data1, 'V', 4096);
+    memset(data2, 'W', 4096);
+    struct iovec iov1[1] = {{data1, 4096}};
+    struct iovec iov2[1] = {{data2, 4096}};
+    const uint32_t flags = UBS_IO_FLAG_USE_BRPC_BLOCK;
+
+    EXPECT_EQ(static_cast<ssize_t>(4096), tx.WriteV(sock, iov1, 1, flags));
+    ASSERT_EQ(1U, g_postedMsgs.size());
+    EXPECT_EQ(static_cast<uint64_t>(PRE_WRITE), g_postedMsgs[0].opcode);
+    EXPECT_FALSE(limiter.CanAcquire(1)); /* 4096 in flight exceeds the 2048 window */
+
+    errno = 0;
+    EXPECT_EQ(-1, tx.WriteV(sock, iov2, 1, flags));
+    EXPECT_EQ(EAGAIN, errno);
+    EXPECT_EQ(1U, g_postedMsgs.size());
+    EXPECT_TRUE(limiter.HasWaiters());
+
+    /* draining the pool re-admits an oversize message */
+    limiter.ReleaseCredit(4096);
+    EXPECT_FALSE(limiter.HasWaiters());
+    EXPECT_EQ(static_cast<ssize_t>(4096), tx.WriteV(sock, iov2, 1, flags));
+    EXPECT_EQ(2U, g_postedMsgs.size());
+}
+
+/* Exhaustion: EAGAIN, the EPOLLOUT reach bit is cleared (LT would otherwise spin) and the socket
+ * stays registered so the ack-side Release can wake it. */
+TEST_F(UrmaTxOpsTest, WriteV_TxFc_ExhaustedFirstBatch_ReturnsEagainClearsLatchAndParks)
+{
+    auto &limiter = UrmaFcTxCreditLimiter::Instance();
+    limiter.Init(true, 1, MockTxFcNotify);
+    ASSERT_EQ(1U, limiter.AcquireCredit(1)); /* drain the pool */
+
+    UrmaTxOps tx(TEST_FD);
+    auto sock = MakeTestSocket();
+    auto urma_sock = RefConvert<Socket, UrmaSocket>(sock);
+    urma_sock->SetEvents(EPOLLOUT);
+    urma_sock->SetReachEpollEvents(EPOLLOUT);
+
+    char *data = AllocIoBlock();
+    memset(data, 'C', 4096);
+    struct iovec iov[1] = {{data, 4096}};
+
+    errno = 0;
+    EXPECT_EQ(-1, tx.WriteV(sock, iov, 1, UBS_IO_FLAG_USE_BRPC_BLOCK));
+    EXPECT_EQ(EAGAIN, errno);
+    EXPECT_TRUE(limiter.HasWaiters());
+    EXPECT_EQ(0U, urma_sock->GetReachEpollEvents() & EPOLLOUT);
+
+    /* ack returns the credit and wakes the parked socket, dropping its registration */
+    limiter.ReleaseCredit(1);
+    EXPECT_EQ(1, g_txFcNotifies);
+    EXPECT_FALSE(limiter.HasWaiters());
+    EXPECT_TRUE(limiter.CanAcquire(1));
+}
+
+/* Partial commit: an INLINE prefix that needs no credit is delivered even when the plan's first
+ * credit-requiring batch is denied; only an empty prefix reports EAGAIN. */
+TEST_F(UrmaTxOpsTest, WriteV_TxFc_InlinePrefixCommittedWhenCreditExhausted)
+{
+    auto &limiter = UrmaFcTxCreditLimiter::Instance();
+    limiter.Init(true, 1, MockTxFcNotify);
+    ASSERT_EQ(1U, limiter.AcquireCredit(1)); /* drain the pool */
+
+    UrmaTxOps tx(TEST_FD);
+    auto sock = MakeTestSocket();
+    UrmaApi::urma_post_jetty_send_wr_ptr = MockPostSendWrRecordMsgs;
+
+    char tiny[100] = {};
+    char *large = AllocIoBlock();
+    memset(large, 'D', 4096);
+    struct iovec iov[2] = {{tiny, sizeof(tiny)}, {large, 4096}};
+    const uint32_t flags = UBS_IO_FLAG_USE_BRPC_BLOCK;
+
+    /* the plan is [INLINE, LARGE]: the prefix is posted, the large descriptor is skipped */
+    EXPECT_EQ(static_cast<ssize_t>(sizeof(tiny)), tx.WriteV(sock, iov, 2, flags));
+    ASSERT_EQ(1U, g_postedMsgs.size());
+    EXPECT_EQ(static_cast<uint64_t>(WRITE_IN_BAND), g_postedMsgs[0].opcode);
+    EXPECT_TRUE(limiter.HasWaiters()); /* registration kept: the retry still needs a wake-up */
+
+    /* retry with the remaining (credit-requiring) iov: nothing to commit, EAGAIN */
+    errno = 0;
+    EXPECT_EQ(-1, tx.WriteV(sock, &iov[1], 1, flags));
+    EXPECT_EQ(EAGAIN, errno);
+    EXPECT_EQ(1U, g_postedMsgs.size());
+}
+
+/* Byte gate: the window fits exactly one descriptor, so the executor stops at the second batch
+ * and reports the committed prefix. */
+TEST_F(UrmaTxOpsTest, WriteV_TxFc_ByteGateStopsAtSecondDescriptor)
+{
+    auto &limiter = UrmaFcTxCreditLimiter::Instance();
+    limiter.Init(true, 4096, MockTxFcNotify);
+    UrmaSetting::UBS_WRITE_LARGE_THRESHOLD = 0; /* flush each large iov individually */
+
+    UrmaTxOps tx(TEST_FD);
+    auto sock = MakeTestSocket();
+    UrmaApi::urma_post_jetty_send_wr_ptr = MockPostSendWrRecordMsgs;
+
+    char *data1 = AllocIoBlock();
+    char *data2 = AllocIoBlock();
+    memset(data1, 'E', 4096);
+    memset(data2, 'F', 4096);
+    struct iovec iov[2] = {{data1, 4096}, {data2, 4096}};
+
+    /* the first descriptor fills the window; the second is denied */
+    EXPECT_EQ(static_cast<ssize_t>(4096), tx.WriteV(sock, iov, 2, UBS_IO_FLAG_USE_BRPC_BLOCK));
+    ASSERT_EQ(1U, g_postedMsgs.size());
+    EXPECT_FALSE(limiter.CanAcquire(1));
+}
+
+/* Connection close drops the registration: a parked writer can never be woken through a closed
+ * fd, so the entry would otherwise leak and consume wake-up budget forever. */
+TEST_F(UrmaTxOpsTest, WriteV_TxFc_LocalCloseUnparksWaiter)
+{
+    auto &limiter = UrmaFcTxCreditLimiter::Instance();
+    limiter.Init(true, 1, MockTxFcNotify);
+    ASSERT_EQ(1U, limiter.AcquireCredit(1));
+
+    UrmaTxOps tx(TEST_FD);
+    auto sock = MakeTestSocket();
+    char *data = AllocIoBlock();
+    memset(data, 'G', 4096);
+    struct iovec iov[1] = {{data, 4096}};
+
+    errno = 0;
+    EXPECT_EQ(-1, tx.WriteV(sock, iov, 1, UBS_IO_FLAG_USE_BRPC_BLOCK));
+    EXPECT_EQ(EAGAIN, errno);
+    ASSERT_TRUE(limiter.HasWaiters());
+
+    sock->OnLocalClose();
+    EXPECT_FALSE(limiter.HasWaiters());
+}
+
+/* Locate the in-flight slot stamped by a successful large WriteV (ring is zeroed per case, only
+ * one descriptor posted). Returns nullptr if nothing was stamped. */
+static UrmaMessageHead *FindStampedHead(uint64_t &offset_out)
+{
+    for (uint64_t offset = 0; offset + sizeof(UrmaMessageHead) <= SEND_BUF_SIZE;
+         offset += UrmaSetting::URMA_SND_BUFF_ALLOC_UNIT) {
+        auto *head = reinterpret_cast<UrmaMessageHead *>(g_send_buf + offset);
+        if (head->user_ctx != 0 && head->user_ctx != URMA_INLINE_USER_CTX_SENTINEL) {
+            offset_out = offset;
+            return head;
+        }
+    }
+    return nullptr;
+}
+
+/* Real ack chain: a POST_WRITE ack must both restore admission and wake the parked writer exactly
+ * once; a duplicate ack for the already-released slot must not refund the payload twice. */
+TEST_F(UrmaTxOpsTest, WriteV_TxFc_AckReturnsCreditAndWakesParkedWaiter)
+{
+    auto &limiter = UrmaFcTxCreditLimiter::Instance();
+    limiter.Init(true, 8192, MockTxFcNotify);
+    UrmaSetting::UBS_WRITE_LARGE_THRESHOLD = 0; /* flush each large iov individually */
+
+    UrmaTxOps tx(TEST_FD);
+    auto sock = MakeTestSocket();
+    auto urma_sock = RefConvert<Socket, UrmaSocket>(sock);
+    UrmaApi::urma_post_jetty_send_wr_ptr = MockPostSendWrRecordMsgs;
+    const uint32_t flags = UBS_IO_FLAG_USE_BRPC_BLOCK;
+
+    /* two descriptors (4096 + 4096) fill the 8192-byte window */
+    char *data1 = AllocIoBlock();
+    char *data2 = AllocIoBlock();
+    memset(data1, 'H', 4096);
+    memset(data2, 'H', 4096);
+    struct iovec iov1[1] = {{data1, 4096}};
+    struct iovec iov2[1] = {{data2, 4096}};
+    EXPECT_EQ(static_cast<ssize_t>(4096), tx.WriteV(sock, iov1, 1, flags));
+    EXPECT_EQ(static_cast<ssize_t>(4096), tx.WriteV(sock, iov2, 1, flags));
+    ASSERT_EQ(2U, g_postedMsgs.size());
+    EXPECT_EQ(static_cast<uint64_t>(PRE_WRITE), g_postedMsgs[0].opcode);
+    EXPECT_EQ(static_cast<uint64_t>(PRE_WRITE), g_postedMsgs[1].opcode);
+    EXPECT_FALSE(limiter.CanAcquire(1)); /* window exactly full */
+
+    /* a third descriptor is denied: EAGAIN and the socket registers for the ack wake-up */
+    char *data3 = AllocIoBlock();
+    memset(data3, 'I', 4096);
+    struct iovec iov3[1] = {{data3, 4096}};
+    errno = 0;
+    EXPECT_EQ(-1, tx.WriteV(sock, iov3, 1, flags));
+    EXPECT_EQ(EAGAIN, errno);
+    ASSERT_TRUE(limiter.HasWaiters());
+
+    /* ack the first stamped slot: its payload returns, the waiter is woken once and unregistered */
+    uint64_t offset = 0;
+    UrmaMessageHead *head = FindStampedHead(offset);
+    ASSERT_NE(nullptr, head);
+    WriteImmData ack{POST_WRITE, static_cast<uint32_t>(offset / UrmaSetting::URMA_SND_BUFF_ALLOC_UNIT)};
+    ack.ubsocket.seq = head->sequence_no;
+    urma_sock->HandlePostWrite(ack);
+
+    EXPECT_TRUE(limiter.CanAcquire(4096));
+    EXPECT_FALSE(limiter.HasWaiters());
+    EXPECT_EQ(1, g_txFcNotifies);
+
+    /* duplicate ack hitting the released slot (user_ctx cleared): dropped, no second refund */
+    urma_sock->HandlePostWrite(ack);
+    EXPECT_FALSE(limiter.HasWaiters());
+    EXPECT_EQ(1, g_txFcNotifies);
+    EXPECT_EQ(4096U, limiter.AcquireCredit(4096)); /* exactly one 4096-byte refund happened */
+    EXPECT_EQ(0U, limiter.AcquireCredit(1));       /* the other descriptor is still in flight */
+}
+
+/* Teardown path: UnInitialize() drops the registration (the parked writer can never be woken
+ * through a torn-down fd) and reclaims the credits still held by unacked in-flight slots. */
+TEST_F(UrmaTxOpsTest, WriteV_TxFc_UnInitializeUnparksWaiter)
+{
+    auto &limiter = UrmaFcTxCreditLimiter::Instance();
+    limiter.Init(true, 1, MockTxFcNotify);
+    ASSERT_EQ(1U, limiter.AcquireCredit(1)); /* drain the pool */
+
+    UrmaTxOps tx(TEST_FD);
+    auto sock = MakeTestSocket();
+    auto urma_sock = RefConvert<Socket, UrmaSocket>(sock);
+    char *data = AllocIoBlock();
+    memset(data, 'L', 4096);
+    struct iovec iov[1] = {{data, 4096}};
+
+    errno = 0;
+    EXPECT_EQ(-1, tx.WriteV(sock, iov, 1, UBS_IO_FLAG_USE_BRPC_BLOCK));
+    EXPECT_EQ(EAGAIN, errno);
+    ASSERT_TRUE(limiter.HasWaiters());
+
+    urma_sock->UnInitialize();
+    EXPECT_FALSE(limiter.HasWaiters());
+}
+
+/* Teardown reclaim: when acks never arrive (abnormal disconnect) every posted descriptor still
+ * holds its payload bytes; ReleasePendingTxMsgs() returns them in one shot and is idempotent. */
+TEST_F(UrmaTxOpsTest, WriteV_TxFc_TeardownReclaimsPostedCredits)
+{
+    auto &limiter = UrmaFcTxCreditLimiter::Instance();
+    limiter.Init(true, 8192, MockTxFcNotify);
+    UrmaSetting::UBS_WRITE_LARGE_THRESHOLD = 0; /* flush each large iov individually */
+
+    UrmaTxOps tx(TEST_FD);
+    auto sock = MakeTestSocket();
+    auto urma_sock = RefConvert<Socket, UrmaSocket>(sock);
+    UrmaApi::urma_post_jetty_send_wr_ptr = MockPostSendWrRecordMsgs;
+
+    char *data1 = AllocIoBlock();
+    char *data2 = AllocIoBlock();
+    memset(data1, 'J', 4096);
+    memset(data2, 'K', 4096);
+    struct iovec iov[2] = {{data1, 4096}, {data2, 4096}};
+
+    EXPECT_EQ(static_cast<ssize_t>(8192), tx.WriteV(sock, iov, 2, UBS_IO_FLAG_USE_BRPC_BLOCK));
+    ASSERT_EQ(2U, g_postedMsgs.size());
+    EXPECT_FALSE(limiter.CanAcquire(1)); /* window exactly full */
+
+    urma_sock->ReleasePendingTxMsgs();
+    EXPECT_EQ(8192U, limiter.AcquireCredit(8192)); /* both in-flight payloads returned */
+    EXPECT_EQ(0U, limiter.AcquireCredit(1));
+    urma_sock->ReleasePendingTxMsgs();
+    EXPECT_EQ(0U, limiter.AcquireCredit(1)); /* idempotent: cleared slots are not refunded twice */
 }

@@ -20,6 +20,9 @@
 #include <utility>
 #include <vector>
 
+#include "common/ubsocket_leaky_singleton.h"
+#include "urma_fc_common.h"
+
 namespace ock {
 namespace ubs {
 namespace urma {
@@ -33,24 +36,26 @@ namespace urma {
  *
  * When a single message's READ chain exceeds the remaining credits it is submitted in
  * batches: each batch ends with a tail WR that requests a completion, and that batch's CQE
- * returns the batch credits and drives the next batch / wakes other waiting connections.
+ * returns the batch credits and drives the next batch / wakes other waiting sockets.
  *
  * The wait table is keyed by fd; each entry also carries sockGeneration - the fd generation
- * taken from UrmaSocket's cqe_generation_ field - so a closed connection's entry is never
- * mistaken for (or used to wake) a new connection that reuses the same fd. The wait table
- * only provides the mechanism: the concrete "drain a connection" action lands through the
+ * taken from UrmaSocket's cqe_generation_ field - so a closed socket's entry is never
+ * mistaken for (or used to wake) a new socket that reuses the same fd. The wait table
+ * only provides the mechanism: the concrete "drain a socket" action lands through the
  * registered callbacks (urma_fc_event_adapter wires them to the socket/event layer), so this
  * component does not depend on any core header.
  *
  * Callback contract:
- *  - drain(fd, sockGeneration): drain the connection's parked READ chains after validating
+ *  - drain(fd, sockGeneration): drain the socket's parked READ chains after validating
  *    sockGeneration; return false when fd is stale/reused, the caller then removes the wait
- *    entry. Must be called on the connection's own execution thread.
+ *    entry. Must be called on the socket's own execution thread.
  *  - notify(fd): tell the read side that new data/credits are available (EPOLL mode); a
- *    non-zero return means the notification failed and a later release retries. Not
- *    registered in POLLER mode (the poller's bounded wait covers it, see FcEventPollWaitMs).
+ *    non-zero return means the notification failed and a later release retries. The fd
+ *    generation is validated in drain, not here, so a reused fd can only get a harmless
+ *    spurious wake. Not registered in POLLER mode (the poller's bounded wait covers it, see
+ *    FcEventPollWaitMs).
  */
-class UrmaFcRxCreditLimiter {
+class UrmaFcRxCreditLimiter : public FcLimiter, public LeakySingleton<UrmaFcRxCreditLimiter> {
 public:
     /* POLLER-mode directed wake-up: owners is aggregated and de-duplicated; false means at
      * least one wake failed to land, the caller rolls the wake marks back for a later retry. */
@@ -70,18 +75,13 @@ public:
     static UrmaFcRxCreditLimiter &Instance() noexcept;
 
     /* startup-only one-shot: set the switch/limits and install the hooks, opening the gate;
-     * must run before any poller/connection thread starts (afterwards they are read-only).
+     * must run before any poller/read thread starts (afterwards they are read-only).
      * This overload keeps the byte dimension disabled. */
     void Init(bool enabled, uint32_t limit, DrainFn drain, NotifyFn notify, WakeOwnersFn wakeOwners);
 
     /* As above plus the in-flight byte ceiling (0 keeps the byte dimension disabled). */
     void Init(bool enabled, uint32_t limitWrs, uint64_t limitBytes, DrainFn drain, NotifyFn notify,
               WakeOwnersFn wakeOwners);
-
-    bool Enabled() const noexcept
-    {
-        return enabled_;
-    }
 
     /* Slot-park KPI counters, reported by the rx ops layer: a fresh PARKED transition counts
      * one park (repeatStall marks a later stall of the same chain), and a successful post
@@ -168,7 +168,7 @@ public:
     /* WR-count convenience form of the exact AcquireCreditForWaiter below. */
     uint32_t AcquireCreditForWaiter(int fd, uint64_t sockGeneration, uint32_t demandCreditCount) noexcept;
 
-    /* As the exact AcquireCredit, but consumes this connection's wake reservation first (WRs
+    /* As the exact AcquireCredit, but consumes this socket's wake reservation first (WRs
      * and byte charge), so a woken owner is guaranteed to find its credits. fd < 0 skips it
      * (unit tests / non-waiter paths) and the call degrades to the exact AcquireCredit. */
     Grant AcquireCreditForWaiter(int fd, uint64_t sockGeneration, uint32_t startWrs, uint32_t wantWrs,
@@ -193,9 +193,9 @@ public:
      * the pool is still fully used). */
     void NotifyIfAvailable() noexcept;
 
-    /* Register/unregister a connection (idempotent; same fd refreshes sockGeneration/owner and
+    /* Register/unregister a socket (idempotent; same fd refreshes sockGeneration/owner and
      * the pending WR/byte demand that bounds wake reservations, so a wake never over-commits
-     * either dimension). Must run on the thread that can drain the connection (owner poller). */
+     * either dimension). Must run on the thread that can drain the socket (owner poller). */
     void ParkSocket(int fd, uint64_t sockGeneration, uint32_t creditBudget, uint64_t creditByteBudget = 0) noexcept;
     void UnparkSocket(int fd, uint64_t sockGeneration) noexcept;
 
@@ -223,14 +223,12 @@ public:
     /* teardown closes the gate: UnInit calls this first, so every reader (DrainOwnThread/
      * NotifyOtherThread/the adapter's WakeOwnersHook) exits early; the hook pointers stay
      * installed and are never cleared. */
-    void Deactivate() noexcept;
-
-    bool Active() const noexcept
+    void Deactivate() noexcept
     {
-        return active_.load(std::memory_order_acquire);
+        FcLimiter::Deactivate();
     }
 
-    /* Drain the waiting connections owned by the current thread (batch-tail call of the
+    /* Drain the waiting sockets owned by the current thread (batch-tail call of the
      * poller/read threads). */
     void DrainOwnThread() noexcept;
 
@@ -248,7 +246,7 @@ private:
         uint64_t avgWrBytes{0};     /* SGE bytes per WR of that chain (reservation estimate) */
         uint32_t reservedWrs{0};    /* WR credits pre-charged by a wake, already in used_ */
         uint64_t reservedBytes{0};  /* byte credits pre-charged for them, already in used_ */
-        bool wake_pending{false};
+        bool wake_pending{false}; /* wake de-dup: same anti-stale role as the TX side's epoch */
         bool linked{false}; /* on its owner bucket list */
         Waiter *ownPrev{nullptr};
         Waiter *ownNext{nullptr};
@@ -295,27 +293,23 @@ private:
     std::atomic<uint64_t> zeroGrantCount_{0};
 
     UrmaFcRxCreditLimiter() = default;
+    friend class LeakySingleton<UrmaFcRxCreditLimiter>;
 
-    /* enabled_/limit_/limit_bytes_ are written once by Init() before any thread exists, hence
-     * plain members and kept off the mutex_ cache line; used_/waiting_ are the only cross-thread
-     * accounting and stay atomic (used_ packs WR count in the high 16 bits, bytes in the low 48). */
-    bool enabled_{false};
-    std::atomic<uint64_t> used_{0};
+    /* limit_/limit_bytes_ are written once by Init() before any thread exists, hence plain
+     * members and kept off the mutex_ cache line; used_/waiting_ are the only cross-thread
+     * accounting and stay atomic (used_ packs WR count in the high 16 bits, bytes in the low 48).
+     * enabled_/active_ come from FcLimiter; used_ sits on its own line because its CAS is the
+     * hottest write and must not share a line with the gate flags. */
+    alignas(64) std::atomic<uint64_t> used_{0};
     uint32_t limit_{0};
     uint64_t limit_bytes_{0}; /* 0 = byte dimension disabled (WR count only) */
     std::atomic<uint32_t> waiting_{0};
-    /* The three hooks are installed in one go by Init() (before any poller/connection thread
+    /* The three hooks are installed in one go by Init() (before any poller/read thread
      * exists) and stay read-only afterwards - plain members suffice; uninstall no longer
-     * nulls them, the active_ gate below carries that (avoids a teardown write racing live
-     * readers). */
+     * nulls them, the active_ gate carries that (avoids a teardown write racing live readers). */
     DrainFn drain_{};
     NotifyFn notify_{};
     WakeOwnersFn wake_owners_{};
-    /* The only runtime gate: opened when Init() installs the hooks, closed first thing by
-     * UnInit (Deactivate). Readers (DrainOwnThread/NotifyOtherThread/the adapter's
-     * WakeOwnersHook) check it first and exit early when closed - replacing the old
-     * hook-pointer-nulling scheme. */
-    std::atomic<bool> active_{false};
 
     /* POLLER mode, gate open, nobody waits (active_ first: its acquire publishes the rest). */
     bool ShardCacheUsable() const noexcept
