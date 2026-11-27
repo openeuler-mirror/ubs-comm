@@ -13,6 +13,7 @@
 
 #include <atomic>
 #include <mutex>
+#include <vector>
 #include "common/ubsocket_common_includes.h"
 #include "common/ubsocket_defines.h"
 #include "common/ubsocket_obj_pool.h"
@@ -65,6 +66,16 @@ public:
     UrmaAggPollerSetPtr GetPollerSet() noexcept;
 
     UrmaAbstractJettyPoolPtr GetJettyPool() noexcept;
+
+    /**
+     * @brief Snapshot the jetty pool status
+     *
+     * @param ctxs [out] one entry per pool bucket (shared pool only)
+     * @param rows [out] one entry per shared data/ctrl send slot, remote_count left zero
+     *
+     * @return true if a snapshot was taken, false if the backend is busy or not initialized
+     */
+    bool GetJettyPoolStat(std::vector<UrmaJettyPoolCtxInfo> &ctxs, std::vector<UrmaJettyPoolStatRow> &rows) noexcept;
 
     UrmaAliveManagerPtr GetAliveManager() noexcept;
 

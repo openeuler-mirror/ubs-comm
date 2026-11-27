@@ -120,6 +120,11 @@ public:
         return slots_.data != nullptr && slots_.data->jetty != nullptr ? slots_.data->jetty->JettyId() : 0;
     }
 
+    ALWAYS_INLINE uint32_t CtrlSendJettyId() const noexcept
+    {
+        return slots_.ctrl != nullptr && slots_.ctrl->jetty != nullptr ? slots_.ctrl->jetty->JettyId() : 0;
+    }
+
     ALWAYS_INLINE void Destroy() noexcept override
     {
         data_recv_jetty_ = nullptr;

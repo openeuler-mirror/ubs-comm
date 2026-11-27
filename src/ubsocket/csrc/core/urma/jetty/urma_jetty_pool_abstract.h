@@ -21,6 +21,34 @@
 namespace ock {
 namespace ubs {
 namespace urma {
+
+/* Role of a pooled send slot: ctrl is a separate bucket only when the ctrl channel is isolated. */
+enum class JettyStatRole : uint8_t {
+    DATA = 0,
+    CTRL = 1
+};
+
+/* One per-ctx entry of the pool status snapshot. */
+struct UrmaJettyPoolCtxInfo {
+    uint32_t bucket_index = 0;
+    uint32_t eid_index = 0; /* eid index of the ctx the bucket serves */
+    std::string eid_text;   /* the ctx's eid in "xxxx:xxxx:...:xxxx" text, for the stat dump */
+    std::string dev_name;   /* device name of the ctx the bucket serves */
+    uint32_t recv_slots = 0;
+    uint32_t ctrl_recv_slots = 0;
+};
+
+/* One send-slot row of the pool status snapshot */
+struct UrmaJettyPoolStatRow {
+    uint32_t bucket_index = 0;                /* pool-local ctx index the send slot belongs to */
+    JettyStatRole role = JettyStatRole::DATA; /* data or ctrl send slot; ids are only unique per role */
+    uint32_t jetty_id = 0;                    /* physical jetty id, same value as the keeper rebuild log */
+    uint8_t state = 0;                        /* JettyHealthState of the slot */
+    uint64_t wr_posts = 0;                    /* cumulative posts through the slot since its creation (monotonic) */
+    uint32_t ctx_id = 0;                      /* id of the owning ctx */
+    uint32_t remote_count = 0;                /* sockets pinned on this slot, filled by the statistics layer */
+};
+
 /**
  * @brief Jetty pool interface
  *

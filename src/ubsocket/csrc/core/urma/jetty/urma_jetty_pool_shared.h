@@ -48,6 +48,9 @@ public:
     bool RepostCtrlRecv(const UrmaJettyPtr &ctrl_jetty, const UrmaContextPtr &ctx) noexcept;
     uint32_t GetRecvPageSize() const noexcept;
 
+    bool CollectPoolStat(std::vector<UrmaJettyPoolCtxInfo> &ctxs,
+                         std::vector<UrmaJettyPoolStatRow> &rows) noexcept override;
+
     /**
      * @brief Rebuild one send slot with a fresh physical jetty
      *

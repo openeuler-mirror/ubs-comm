@@ -1531,6 +1531,16 @@ bool UrmaBackend::GetPoolStats(UrmaPoolStats &stats) noexcept
     return true;
 }
 
+bool UrmaBackend::GetJettyPoolStat(std::vector<UrmaJettyPoolCtxInfo> &ctxs,
+                                   std::vector<UrmaJettyPoolStatRow> &rows) noexcept
+{
+    std::unique_lock<std::mutex> lock(mutex_, std::try_to_lock);
+    if (!lock.owns_lock() || !inited_ || jetty_pool_ == nullptr) {
+        return false;
+    }
+    return jetty_pool_->CollectPoolStat(ctxs, rows);
+}
+
 int UrmaBackend::CollectIobufDump(shrink_allocator::FixedPoolDumpData &dump) noexcept
 {
     std::unique_lock<std::mutex> lock(mutex_, std::try_to_lock);

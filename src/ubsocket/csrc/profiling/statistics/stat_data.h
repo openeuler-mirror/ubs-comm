@@ -37,6 +37,18 @@ enum StatPoolField : uint8_t {
 constexpr uint32_t STAT_DATA_HEADER_SIZE = 145;
 constexpr uint32_t STAT_DATA_ENTRY_SIZE = 158;
 
+/* Optional trailing text footer (jetty pool snapshot) is framed so its length can be checked
+ * without changing the fixed UST2 header/entry layout. */
+constexpr char STAT_FOOTER_MAGIC[4] = {'U', 'S', 'T', 'F'};
+constexpr uint32_t STAT_FOOTER_HEADER_SIZE = 8;
+constexpr uint32_t STAT_FOOTER_MAX_SIZE = 8U * 1024 * 1024;
+
+struct __attribute__((packed)) StatFooterHeader {
+    char magic[4];
+    uint32_t length;
+};
+static_assert(sizeof(StatFooterHeader) == STAT_FOOTER_HEADER_SIZE, "stat footer envelope layout");
+
 // The CLI and exporter use the same fixed little-endian response layout.
 struct __attribute__((packed)) StatDataHeader {
     char magic[4] = {'U', 'S', 'T', '2'};
@@ -105,10 +117,49 @@ struct __attribute__((packed)) StatDataEntry {
 static_assert(sizeof(StatDataHeader) == STAT_DATA_HEADER_SIZE && sizeof(StatDataEntry) == STAT_DATA_ENTRY_SIZE,
               "stat response layout");
 
+inline bool StatHeaderMagicValid(const StatDataHeader &header)
+{
+    return std::memcmp(header.magic, "UST2", sizeof(header.magic)) == 0;
+}
+
+inline uint64_t StatBinarySize(const StatDataHeader &header)
+{
+    return sizeof(StatDataHeader) + uint64_t{header.socket_num} * sizeof(StatDataEntry);
+}
+
 inline bool StatDataHeader::ValidSize(uint32_t size) const
 {
-    return std::memcmp(magic, "UST2", sizeof(magic)) == 0 &&
-           sizeof(StatDataHeader) + uint64_t{socket_num} * sizeof(StatDataEntry) == size;
+    return StatHeaderMagicValid(*this) && StatBinarySize(*this) == size;
+}
+
+/* Validate the whole payload: exact binary size when no footer is present, otherwise an 8-byte
+ * envelope (magic + text length) followed by exactly that many text bytes. On success the text
+ * span is returned; zero length means a legacy footer-less payload. */
+inline bool StatPayloadValid(const StatDataHeader &header, const void *payload, uint32_t size, uint32_t &text_offset,
+                             uint32_t &text_size)
+{
+    text_offset = 0;
+    text_size = 0;
+    if (payload == nullptr || !StatHeaderMagicValid(header)) {
+        return false;
+    }
+    const uint64_t binary_size = StatBinarySize(header);
+    if (size == binary_size) {
+        return true;
+    }
+    if (size < binary_size + STAT_FOOTER_HEADER_SIZE) {
+        return false;
+    }
+    StatFooterHeader envelope;
+    std::memcpy(&envelope, static_cast<const uint8_t *>(payload) + binary_size, sizeof(envelope));
+    if (std::memcmp(envelope.magic, STAT_FOOTER_MAGIC, sizeof(envelope.magic)) != 0 ||
+        envelope.length > STAT_FOOTER_MAX_SIZE ||
+        binary_size + STAT_FOOTER_HEADER_SIZE + uint64_t{envelope.length} != size) {
+        return false;
+    }
+    text_offset = static_cast<uint32_t>(binary_size + STAT_FOOTER_HEADER_SIZE);
+    text_size = envelope.length;
+    return true;
 }
 
 } // namespace ubs

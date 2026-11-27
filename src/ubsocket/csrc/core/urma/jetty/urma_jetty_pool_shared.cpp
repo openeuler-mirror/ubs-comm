@@ -770,6 +770,21 @@ bool UrmaSharedJettyPool::CollectPoolStat(std::vector<UrmaJettyPoolCtxInfo> &ctx
         info.eid_text = eid_text;
         info.dev_name =
             bucket.ctx->Device() != nullptr ? bucket.ctx->Device()->DeviceName() : std::string("unknown");
+        /* recv jetties ride the same per-ctx bucket index as the send buckets */
+        if (i < slot_buckets_.RecvBuckets().size()) {
+            for (auto &slot : slot_buckets_.RecvBuckets()[i].slots) {
+                if (slot.jetty != nullptr) {
+                    ++info.recv_slots;
+                }
+            }
+        }
+        if (i < slot_buckets_.CtrlRecvBuckets().size()) {
+            for (auto &slot : slot_buckets_.CtrlRecvBuckets()[i].slots) {
+                if (slot.jetty != nullptr) {
+                    ++info.ctrl_recv_slots;
+                }
+            }
+        }
         ctxs.push_back(info);
     }
 
