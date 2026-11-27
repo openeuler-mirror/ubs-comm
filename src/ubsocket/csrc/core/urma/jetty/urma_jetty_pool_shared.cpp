@@ -161,13 +161,18 @@ Result UrmaSharedJettyPool::Init(const UrmaJettyPoolOptions &options) noexcept
         return UBS_ERROR;
     }
 
+    uint8_t link_priority = (UrmaSetting::UBS_LINK_PRIORITY == UBSOCKET_LINK_PRIORITY_NOT_SET) ?
+                                UINT8_MAX :
+                                static_cast<uint8_t>(UrmaSetting::UBS_LINK_PRIORITY);
     UrmaJettyOptions recv_jetty_options; /* defaults: URMA_TM_RM, URMA_CTP, priority not set */
     recv_jetty_options.jfs_depth = URMA_IDLE_JETTY_DEPTH;
     recv_jetty_options.jfr_depth = options.jfr_depth;
+    recv_jetty_options.link_priority = link_priority;
 
     UrmaJettyOptions send_jetty_options;
     send_jetty_options.jfs_depth = options.jfs_depth;
     send_jetty_options.jfr_depth = URMA_IDLE_JETTY_DEPTH;
+    send_jetty_options.link_priority = link_priority;
 
     const uint32_t ctx_count = static_cast<uint32_t>(snapshot_ctxs.size());
     const uint32_t rx_jetty_per_ctx = std::max(1u, options.shared_rx_count / ctx_count);
