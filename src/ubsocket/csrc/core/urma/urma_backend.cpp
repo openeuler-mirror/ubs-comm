@@ -1000,8 +1000,8 @@ Result UrmaBackend::HandleCqe(uint32_t flags, int cr_count, urma_cr_t *cr)
             if (cr[i].user_ctx == 0) {
                 WriteImmData imm{cr[i].imm_data};
                 fd = static_cast<int>(imm.ubsocket.fd);
-                if (UNLIKELY(fd <= 0)) {
-                    UBS_VLOG_WARN("recv-imm cqe with pool wr but no fd for routing, imm=0x%lx", cr[i].imm_data);
+                if (UNLIKELY(fd < 0)) {
+                    UBS_VLOG_WARN("recv-imm cqe with negative fd for routing, imm=0x%lx", cr[i].imm_data);
                     continue;
                 }
             } else {
