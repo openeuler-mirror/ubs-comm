@@ -76,6 +76,30 @@ private:
     std::mutex mutex_;
 };
 
+ALWAYS_INLINE bool FixedAllocator::EnsureInited() const noexcept
+{
+    if (LIKELY(gc_ != nullptr)) {
+        return true;
+    }
+    UBS_VLOG_ERR("[IOBUF_POOL] Not initialized");
+    return false;
+}
+
+ALWAYS_INLINE bool FixedAllocator::InRange(uintptr_t address, uint64_t size) noexcept
+{
+    if (UNLIKELY(!EnsureInited())) {
+        return false;
+    }
+
+    if (UNLIKELY(address == 0 || size == 0)) {
+        UBS_VLOG_DEBUG("[IOBUF_POOL] InRange rejected: address=0x%lx size=%llu", address,
+                       static_cast<unsigned long long>(size));
+        return false;
+    }
+
+    return gc_->InRange(address, size);
+}
+
 } // namespace shrink_allocator
 } // namespace ubs
 } // namespace ock

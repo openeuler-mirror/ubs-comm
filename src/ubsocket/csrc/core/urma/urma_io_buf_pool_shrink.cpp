@@ -158,16 +158,6 @@ bool UrmaIoBufferPool::allocate_shrink_batch(uint16_t count, allocator::FixedLin
     return true;
 }
 
-uintptr_t UrmaIoBufferPool::shrink_mini_block_head(uintptr_t address) const noexcept
-{
-    return shrink_allocator_->MiniBlockHead(address);
-}
-
-bool UrmaIoBufferPool::shrink_in_range(uintptr_t address, uint64_t size) noexcept
-{
-    return shrink_allocator_->InRange(address, size);
-}
-
 } // namespace urma
 } // namespace ubs
 } // namespace ock

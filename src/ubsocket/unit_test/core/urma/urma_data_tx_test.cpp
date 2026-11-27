@@ -54,41 +54,27 @@ static urma_status_t MockPostSendWrFail(urma_jetty_t *, urma_jfs_wr_t *, urma_jf
 }
 
 static const size_t BLOCK_SIZE = 8192;
-alignas(8192) static uint8_t g_io_mem[4 * BLOCK_SIZE];
 static UrmaIoBufferPool g_dummy_alloc;
-static int g_next_io_block = 0;
 static std::vector<uintptr_t> g_largeIoAddrs;
 static std::vector<uint32_t> g_largeIoLens;
 
+/* MiniBlockHead / InRange 已内联进调用方，mock 拦不到：直接从真实初始化的池里取
+ * mini block，让生产侧的内联实现自然判定为“池内”。 */
 static char *AllocIoBlock()
 {
-    int idx = g_next_io_block++;
-    auto *block = new (g_io_mem + idx * BLOCK_SIZE)
-        Block(reinterpret_cast<char *>(g_io_mem + idx * BLOCK_SIZE + sizeof(Block)), BLOCK_SIZE - sizeof(Block));
+    uintptr_t addr = 0;
+    if (!g_dummy_alloc.fixed_allocator_.Allocate(addr)) {
+        return nullptr;
+    }
+    auto *block = new (reinterpret_cast<void *>(addr))
+        Block(reinterpret_cast<char *>(addr + sizeof(Block)), BLOCK_SIZE - sizeof(Block));
     block->nshared.store(100, std::memory_order_relaxed);
     return block->data;
-}
-
-static uintptr_t MockMiniBlockHead(uintptr_t addr)
-{
-    auto base = reinterpret_cast<uintptr_t>(g_io_mem);
-    if (addr >= base && addr < base + sizeof(g_io_mem)) {
-        return base + ((addr - base) / BLOCK_SIZE) * BLOCK_SIZE;
-    }
-    return g_dummy_alloc.fixed_allocator_.MiniBlockHead(addr);
 }
 
 static urma_target_seg_t *MockGetLocalTargetSeg(UrmaContextPtr ctx, uintptr_t)
 {
     return &g_local_tseg;
-}
-
-/* Treat the test-owned g_io_mem arena as inside the pool; other addresses (heap iovs) are out of
- * range, matching the real allocator for this fixture. */
-static bool MockInRange(uintptr_t address, uint64_t size)
-{
-    const auto base = reinterpret_cast<uintptr_t>(g_io_mem);
-    return address >= base && address + size <= base + sizeof(g_io_mem);
 }
 
 static urma_status_t MockPostSendWrCaptureLargeIoAndFail(urma_jetty_t *, urma_jfs_wr_t *wr, urma_jfs_wr_t **)
@@ -216,23 +202,18 @@ protected:
 
         UrmaApi::urma_post_jetty_send_wr_ptr = MockPostSendWrSuccess;
 
-        g_next_io_block = 0;
         g_largeIoAddrs.clear();
         g_largeIoLens.clear();
         g_postedMsgs.clear();
         UrmaSetting::UBS_WRITE_LARGE_THRESHOLD = 64;
         UrmaSetting::UBS_WRITE_SMALL_THRESHOLD = 16;
+        InitDummyAllocator();
         MOCKER_CPP(&UrmaBackend::GetAllocator).stubs().will(returnValue(&g_dummy_alloc));
-        MOCKER_CPP(&UrmaIoBufferPool::get_mini_block_head).stubs().will(invoke(MockMiniBlockHead));
         MOCKER_CPP(&UrmaIoBufferPool::get_local_target_seg).stubs().will(invoke(MockGetLocalTargetSeg));
-        MOCKER_CPP(&allocator::FixedAllocator::InRange).stubs().will(invoke(MockInRange));
-
-        g_dummy_alloc.fixed_allocator_.mini_block_head_mask_ = ~(BLOCK_SIZE - 1UL);
     }
 
     void TearDown() override
     {
-        g_dummy_alloc.fixed_allocator_.UnInit();
         errno = 0;
         GlobalMockObject::verify();
         ArraySet<Socket>::GetInstance().ReleaseAll();
@@ -719,7 +700,7 @@ TEST_F(UrmaTxOpsTest, WriteV_LargeIo_PostWriteImmFail_RollsBackSlotStamp)
     WriteImmData ack{POST_WRITE, 0};
     ack.ubsocket.seq = 0;
     urma_sock->HandleRecvCqe(ack);
-    auto *sent_block = reinterpret_cast<Block *>(g_io_mem); /* AllocIoBlock 在 g_io_mem 起始构造 Block */
+    auto *sent_block = reinterpret_cast<Block *>(data - sizeof(Block)); /* AllocIoBlock 在块首构造 Block */
     EXPECT_EQ(100, sent_block->nshared.load());
     EXPECT_EQ(SEND_BUF_SIZE, urma_sock->SendCtx()->buf->Available());
 }
