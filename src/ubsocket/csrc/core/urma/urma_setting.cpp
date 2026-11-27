@@ -75,7 +75,7 @@ constexpr int UrmaSetting::MAX_TX_IOV_CNT;
 constexpr uint32_t UrmaSetting::URMA_MEDIUM_IO_MAX_SIZE;
 
 ub_trans_mode UrmaSetting::UBS_TRANS_MODE = ub_trans_mode::RM_CTP;
-uint8_t UrmaSetting::UBS_JFS_ERR_TIMEOUT = 2;
+uint8_t UrmaSetting::UBS_JFS_ERR_TIMEOUT = 17;
 int8_t UrmaSetting::UBS_LINK_PRIORITY = UBSOCKET_LINK_PRIORITY_NOT_SET;
 
 uint16_t UrmaSetting::UBS_POLLER_COUNT = 2;
