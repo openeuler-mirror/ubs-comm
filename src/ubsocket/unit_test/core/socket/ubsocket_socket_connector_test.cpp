@@ -8,8 +8,8 @@
  * IMPLIED, INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT, MERCHANTABILITY OR FIT FOR A PARTICULAR PURPOSE.
  * See the Mulan PSL v2 for more details.
  */
-#include <gtest/gtest.h>
 #include <arpa/inet.h>
+#include <gtest/gtest.h>
 #include <netinet/in.h>
 #include <netinet/tcp.h>
 #include <sys/socket.h>
@@ -172,6 +172,15 @@ protected:
     }
 };
 
+class TimeoutNegotiationOps : public TestConnectorOps {
+public:
+    ock::ubs::Result Negotiate(int fd, const SocketPtr &) override
+    {
+        uint32_t reply = 0;
+        return SocketConnHelper::RecvLengthPrefixed(fd, &reply, sizeof(reply), 5);
+    }
+};
+
 sockaddr_in MakeSockAddrV4()
 {
     sockaddr_in addr{};
@@ -259,12 +268,12 @@ TEST_F(UbsocketSocketConnectorTest, ConnectRejectsNullOpsAndNullSocket)
     struct sockaddr_in addr = MakeSockAddrV4();
 
     Connector noOps(sock, nullptr);
-    EXPECT_EQ(UBS_ERROR, noOps.Connect(sock, reinterpret_cast<sockaddr *>(&addr), sizeof(addr)));
+    EXPECT_EQ(-1, noOps.Connect(sock, reinterpret_cast<sockaddr *>(&addr), sizeof(addr)));
 
     auto ops = MakeRef<TestConnectorOps>();
     Connector connector(sock, ops.Get());
     SocketPtr nullSock;
-    EXPECT_EQ(UBS_ERROR, connector.Connect(nullSock, reinterpret_cast<sockaddr *>(&addr), sizeof(addr)));
+    EXPECT_EQ(-1, connector.Connect(nullSock, reinterpret_cast<sockaddr *>(&addr), sizeof(addr)));
 }
 
 TEST_F(UbsocketSocketConnectorTest, ConnectSuccessRunsAllPhases)
@@ -292,7 +301,7 @@ TEST_F(UbsocketSocketConnectorTest, ConnectPrepareFailureSkipsLaterPhases)
     struct sockaddr_in addr = MakeSockAddrV4();
 
     Connector connector(sock, ops.Get());
-    EXPECT_EQ(UBS_ERROR, connector.Connect(sock, reinterpret_cast<sockaddr *>(&addr), sizeof(addr)));
+    EXPECT_EQ(-1, connector.Connect(sock, reinterpret_cast<sockaddr *>(&addr), sizeof(addr)));
     EXPECT_EQ(1, ops->prepareCalls);
     EXPECT_EQ(0, ops->negotiateCalls);
     EXPECT_EQ(0, ops->createCalls);
@@ -306,9 +315,46 @@ TEST_F(UbsocketSocketConnectorTest, ConnectNegotiateFailureSkipsResourceCreation
     struct sockaddr_in addr = MakeSockAddrV4();
 
     Connector connector(sock, ops.Get());
-    EXPECT_EQ(UBS_ERROR, connector.Connect(sock, reinterpret_cast<sockaddr *>(&addr), sizeof(addr)));
+    errno = EINPROGRESS;
+    const int ret = connector.Connect(sock, reinterpret_cast<sockaddr *>(&addr), sizeof(addr));
+    const int error = errno;
+    EXPECT_EQ(-1, ret);
+    EXPECT_EQ(ECONNREFUSED, error);
     EXPECT_EQ(1, ops->negotiateCalls);
     EXPECT_EQ(0, ops->createCalls);
+}
+
+TEST_F(UbsocketSocketConnectorTest, ConnectPreservesNegotiationReadTimeout)
+{
+    int fds[2];
+    ASSERT_EQ(0, socketpair(AF_UNIX, SOCK_STREAM | SOCK_NONBLOCK, 0, fds));
+    auto sock = MakeSock(fds[0]);
+    auto ops = MakeRef<TimeoutNegotiationOps>();
+    struct sockaddr_in addr = MakeSockAddrV4();
+    Connector connector(sock, ops.Get());
+
+    const int ret = connector.Connect(sock, reinterpret_cast<sockaddr *>(&addr), sizeof(addr));
+    const int error = errno;
+    ::close(fds[0]);
+    ::close(fds[1]);
+    EXPECT_EQ(-1, ret);
+    EXPECT_EQ(ETIMEDOUT, error);
+}
+
+TEST_F(UbsocketSocketConnectorTest, ConnectReportsErrorWhenTcpFallbackFails)
+{
+    auto sock = MakeSock();
+    auto ops = MakeRef<TestConnectorOps>();
+    ops->createRet = UBS_ERROR | UBS_DEGRADABLE_MASK;
+    struct sockaddr_in addr = MakeSockAddrV4();
+    Connector connector(sock, ops.Get());
+
+    MOCKER_CPP(&SocketBase::Create).expects(once()).will(returnValue(static_cast<ock::ubs::Result>(UBS_MALLOC_FAILED)));
+    errno = EINPROGRESS;
+    const int ret = connector.Connect(sock, reinterpret_cast<sockaddr *>(&addr), sizeof(addr));
+    const int error = errno;
+    EXPECT_EQ(-1, ret);
+    EXPECT_EQ(ECONNREFUSED, error);
 }
 
 TEST_F(UbsocketSocketConnectorTest, ConnectDegradableFailureFallsBackToRawSocket)
