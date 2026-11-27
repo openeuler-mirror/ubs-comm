@@ -656,6 +656,38 @@ TEST_F(UrmaBackendTest, HandleCqeDispatchesValidSocketAndErrorPaths)
     free(dummyJetty);
 }
 
+/* BUG-P3-003 门禁: fd 0 是 POSIX 合法 fd, wire fd 字段(18bit)也允许 0;
+ * 池化 WR 的 recv-imm 必须按 imm.fd=0 正常路由, 不得把 0 当"未盖章"哨兵丢弃。 */
+TEST_F(UrmaBackendTest, RecvImmediateRoutesFdZero)
+{
+    constexpr int fd = 0;
+    auto urmaSocket = MakeRef<UrmaSocket>(fd);
+    urmaSocket->event_fd_ = -1;
+    auto *dummyJetty = static_cast<UrmaJetty *>(malloc(sizeof(UrmaJetty)));
+    memset(dummyJetty, 0, sizeof(UrmaJetty));
+    dummyJetty->ref_count_ = 1;
+    auto dedicatedJetty = MakeRef<UrmaDedicatedJetty>(UrmaJettyPtr(dummyJetty));
+    urmaSocket->jetty_ = RefStaticCast<UrmaAbstractJetty, UrmaDedicatedJetty>(dedicatedJetty);
+    SocketPtr socket = RefConvert<UrmaSocket, Socket>(urmaSocket);
+    ArraySet<Socket>::GetInstance().OverrideItem(fd, socket.Get());
+
+    /* 路由命中证据: 分发前置动作恰好执行一次; CLOSE 经 HandleRecvCqe 真实推进对端关闭状态 */
+    MOCKER_CPP(&UrmaSocket::PostEmptyRecvWorkerRecords).expects(once());
+
+    urma_cr_t cr{};
+    cr.status = URMA_CR_SUCCESS;
+    cr.flag.bs.s_r = 1;                              /* receiver side */
+    cr.opcode = URMA_CR_OPC_WRITE_WITH_IMM;
+    cr.user_ctx = 0;                                 /* pool WR: 走 imm.fd 路由 */
+    WriteImmData imm{CLOSE, 0, 0, fd, urmaSocket->CqeGeneration()};
+    cr.imm_data = imm.data;
+    EXPECT_EQ(UBS_OK, backend_->HandleCqe(0, 1, &cr));
+
+    urmaSocket->jetty_ = nullptr;
+    dedicatedJetty = nullptr; /* 释放 wrapper, 物理 dummy 剩测试自持的一份引用 */
+    free(dummyJetty);
+}
+
 /* 世代号校验负向用例: gen 不匹配(CqeGeneration()+1)的晚到 CQE 必须在有效分发点
  * (read-done / recv-imm)被丢弃; ctrl 类发送 CQE 无本地副作用, 走兜底 continue。
  * 防止后续重构误删校验或调换顺序。 */
