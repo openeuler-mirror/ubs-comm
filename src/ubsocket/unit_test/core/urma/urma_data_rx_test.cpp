@@ -43,9 +43,12 @@ static const size_t ZC_BLOCK_SIZE = 8192;
 const size_t CTRL_OFF1 = UrmaSetting::URMA_SND_BUFF_ALLOC_UNIT;
 const size_t CTRL_OFF2 = 2 * UrmaSetting::URMA_SND_BUFF_ALLOC_UNIT;
 static uint8_t g_recv_buf[BUF_SIZE];
-alignas(8192) static uint8_t g_zc_mem[4 * ZC_BLOCK_SIZE];
+/* 默认分配器：保持未初始化，用于验证降级/失败路径。 */
 static UrmaIoBufferPool g_dummy_alloc;
-static int g_zc_block_idx = 0;
+/* 真实初始化的小池子：MiniBlockHead / InRange 已是头文件内联实现，mock 拦不到，
+ * 零拷贝用例必须让目标块真实落在池内。 */
+static UrmaIoBufferPool g_zc_pool;
+static UrmaIoBufferPool *g_alloc = &g_dummy_alloc;
 static urma_target_seg_t g_target_seg;
 
 static urma_status_t MockPostReadWrSuccess(urma_jetty_t *, urma_jfs_wr_t *, urma_jfs_wr_t **)
@@ -53,22 +56,46 @@ static urma_status_t MockPostReadWrSuccess(urma_jetty_t *, urma_jfs_wr_t *, urma
     return URMA_SUCCESS;
 }
 
-static Block *AllocZcBlock()
+static UrmaIoBufferPool *CurrentAllocator()
 {
-    int idx = g_zc_block_idx++;
-    auto *block = new (g_zc_mem + idx * ZC_BLOCK_SIZE)
-        Block(reinterpret_cast<char *>(g_zc_mem + idx * ZC_BLOCK_SIZE + sizeof(Block)), ZC_BLOCK_SIZE - sizeof(Block));
-    block->nshared.store(100, std::memory_order_relaxed);
-    return block;
+    return g_alloc;
 }
 
-static uintptr_t MockMiniBlockHead(uintptr_t addr)
+/* 池子扩容回调：UT 不做 NIC 注册，直接返回成功。 */
+static int32_t NoopExpandCallback(uintptr_t, uint64_t, uint32_t)
 {
-    auto base = reinterpret_cast<uintptr_t>(g_zc_mem);
-    if (addr >= base && addr < base + sizeof(g_zc_mem)) {
-        return base + ((addr - base) / ZC_BLOCK_SIZE) * ZC_BLOCK_SIZE;
+    return UBS_OK;
+}
+
+static void InitZcPoolOnce()
+{
+    static bool inited = false;
+    if (inited) {
+        return;
     }
-    return g_dummy_alloc.fixed_allocator_.MiniBlockHead(addr);
+    allocator::FixedAllocatorOptions options;
+    options.pool_space_start_tb = 120;
+    options.pool_space_size_gb = 2;
+    options.block_size_mb = 2;
+    options.init_block_count = 1;
+    options.mini_block_size_kb = static_cast<uint32_t>(ZC_BLOCK_SIZE / 1024);
+    options.expanded_callback = NoopExpandCallback;
+    ASSERT_EQ(UBS_OK, g_zc_pool.fixed_allocator_.Init(options));
+    g_zc_pool.options_ = options;
+    inited = true;
+}
+
+static Block *AllocZcBlock()
+{
+    InitZcPoolOnce();
+    uintptr_t addr = 0;
+    if (!g_zc_pool.fixed_allocator_.Allocate(addr)) {
+        return nullptr;
+    }
+    auto *block = new (reinterpret_cast<void *>(addr))
+        Block(reinterpret_cast<char *>(addr + sizeof(Block)), ZC_BLOCK_SIZE - sizeof(Block));
+    block->nshared.store(100, std::memory_order_relaxed);
+    return block;
 }
 } // namespace
 
@@ -101,17 +128,12 @@ protected:
         MOCKER(::eventfd_write).stubs().will(returnValue(0));
         MOCKER(::eventfd).stubs().will(returnValue(42));
         MOCKER_CPP(&UrmaRxOps::ResponseCtrlMessage).stubs().will(returnValue(static_cast<int32_t>(UBS_OK)));
-        MOCKER_CPP(&UrmaBackend::GetAllocator).stubs().will(returnValue(&g_dummy_alloc));
-        MOCKER_CPP(&UrmaIoBufferPool::get_mini_block_head).stubs().will(invoke(MockMiniBlockHead));
-
-        g_dummy_alloc.fixed_allocator_.mini_block_head_mask_ = ~(ZC_BLOCK_SIZE - 1UL);
-
-        g_zc_block_idx = 0;
+        MOCKER_CPP(&UrmaBackend::GetAllocator).stubs().will(invoke(CurrentAllocator));
     }
 
     void TearDown() override
     {
-        g_dummy_alloc.fixed_allocator_.UnInit();
+        g_alloc = &g_dummy_alloc;
         errno = 0;
         GlobalMockObject::verify();
         ArraySet<Socket>::GetInstance().ReleaseAll();
@@ -370,6 +392,7 @@ TEST_F(UrmaDataRxTest, ReadV_LaterSeqArrivedFirst_ReturnsEAGAIN)
 
 TEST_F(UrmaDataRxTest, ZeroCopyRead_Success_LinksBlocksAndSendsPostWrite)
 {
+    g_alloc = &g_zc_pool;
     auto *cache_block = AllocZcBlock();
     auto *iov_block = AllocZcBlock();
     const char test_data[] = "hello_zero_copy!";
@@ -408,6 +431,7 @@ TEST_F(UrmaDataRxTest, DestructorFlushesPartiallyConsumedBlockCache)
      * the first block ends up split (one ref in the brpc chain, one kept by BlockCache::partial_block_)
      * and the second one stays entirely in the cache. Both cache-held refs must be released when the
      * owner dies, otherwise the blocks never return to the iobuf pool. */
+    g_alloc = &g_zc_pool;
     auto *cut_source = AllocZcBlock();
     auto *cached_source = AllocZcBlock();
     auto *iov_block = AllocZcBlock();
@@ -479,6 +503,40 @@ TEST_F(UrmaDataRxTest, ZeroCopyRead_NotDataReady_ReturnsEagain)
     auto zc_ret = rx.ReadV(sock_, &zc_iov, 1, UBS_IO_FLAG_USE_BRPC_BLOCK);
     EXPECT_EQ(-1, zc_ret);
     EXPECT_EQ(EAGAIN, errno);
+    GlobalMockObject::verify();
+}
+
+TEST_F(UrmaDataRxTest, ZeroCopyRead_DstNotInPool_FallsBackToCopy)
+{
+    /* 目标 buffer 不在 ubsocket 池内（brpc escape block 或普通堆/栈内存）时，按 mini block 掩码出来的
+     * Block* 是野指针，必须退回 ConsumeBlockData 拷贝路径。 */
+    auto *cache_block = AllocZcBlock();
+    const char test_data[] = "fallback_to_copy!";
+    memcpy(cache_block->data, test_data, sizeof(test_data));
+    cache_block->size = sizeof(test_data);
+    cache_block->cap = sizeof(test_data);
+
+    UrmaRxOps rx(TEST_FD, 0);
+    auto *slot = rx.InsertSlot(0);
+    ASSERT_NE(slot, nullptr);
+    WriteImmData imm;
+    imm.ubsocket.opcode = PRE_WRITE;
+    imm.ubsocket.buffer_offset = 0;
+    slot->write_imm = imm.data;
+    slot->data_block = cache_block;
+    slot->rx_state.store(URMA_RX_STS_DATA_READY, std::memory_order_release);
+    rx.consume_seq_no_.store(0, std::memory_order_relaxed);
+
+    char dst[64] = {0};
+    struct iovec zc_iov;
+    zc_iov.iov_base = dst;
+    zc_iov.iov_len = sizeof(dst);
+
+    auto zc_ret = rx.ReadV(sock_, &zc_iov, 1, UBS_IO_FLAG_USE_BRPC_BLOCK);
+    EXPECT_EQ(static_cast<ssize_t>(sizeof(test_data)), zc_ret);
+    EXPECT_STREQ(test_data, dst);
+    /* 拷贝路径同样要把消息消费完并推进 seq */
+    EXPECT_EQ(rx.FindSlot(0), nullptr);
     GlobalMockObject::verify();
 }
 
@@ -589,10 +647,6 @@ protected:
         MOCKER(::eventfd).stubs().will(returnValue(42));
         MOCKER_CPP(&UrmaRxOps::ResponseCtrlMessage).stubs().will(returnValue(static_cast<int32_t>(UBS_OK)));
         MOCKER_CPP(&UrmaBackend::GetAllocator).stubs().will(returnValue(&g_dummy_alloc));
-        MOCKER_CPP(&UrmaIoBufferPool::get_mini_block_head).stubs().will(invoke(MockMiniBlockHead));
-
-        g_dummy_alloc.fixed_allocator_.mini_block_head_mask_ = ~(ZC_BLOCK_SIZE - 1UL);
-        g_zc_block_idx = 0;
     }
 
     void TearDown() override

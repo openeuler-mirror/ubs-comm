@@ -21,6 +21,7 @@
 #include "common/ubsocket_common_includes.h"
 #include "common/ubsocket_obj_pool.h"
 #include "iobuf/allocator/ubsocket_alloc_fixed_size.h"
+#include "iobuf/shrink_allocator/ubsocket_alloc_fixed_size.h"
 #include "iobuf/ubsocket_alloc_fixed_size_stats.h"
 #include "iobuf/ubsocket_zcopy_adapter.h"
 #include "under_api/urma/urma_types.h"
@@ -161,6 +162,16 @@ ALWAYS_INLINE bool UrmaIoBufferPool::InRange(uintptr_t address, uint64_t size) n
         return shrink_in_range(address, size);
     }
     return fixed_allocator_.InRange(address, size);
+}
+
+ALWAYS_INLINE uintptr_t UrmaIoBufferPool::shrink_mini_block_head(uintptr_t address) const noexcept
+{
+    return shrink_allocator_->MiniBlockHead(address);
+}
+
+ALWAYS_INLINE bool UrmaIoBufferPool::shrink_in_range(uintptr_t address, uint64_t size) noexcept
+{
+    return shrink_allocator_->InRange(address, size);
 }
 
 class UrmaDataMetaPool {

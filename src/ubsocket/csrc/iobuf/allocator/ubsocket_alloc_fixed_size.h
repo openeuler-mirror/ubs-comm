@@ -163,6 +163,20 @@ ALWAYS_INLINE uintptr_t FixedAllocator::MiniBlockHead(uintptr_t address) const n
     return address & mini_block_head_mask_;
 }
 
+ALWAYS_INLINE bool FixedAllocator::InRange(uintptr_t address, uint64_t size) noexcept
+{
+    if (UNLIKELY(gc_ == nullptr)) {
+        UBS_VLOG_ERR("Not initialized");
+        return false;
+    }
+
+    if (UNLIKELY(address == 0 || size == 0)) {
+        return false;
+    }
+
+    return gc_->InRange(address, size);
+}
+
 } // namespace allocator
 } // namespace ubs
 } // namespace ock

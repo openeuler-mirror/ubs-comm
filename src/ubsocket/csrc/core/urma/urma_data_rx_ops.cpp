@@ -882,7 +882,26 @@ ssize_t UrmaRxOps::ReadVOnce(const SocketPtr &sock, const struct iovec *iov, int
     }
 
     WriteImmData imm_data{slot->write_imm};
-    if (imm_data.ubsocket.opcode == PRE_WRITE && (flags & UBS_IO_FLAG_USE_BRPC_BLOCK) == UBS_IO_FLAG_USE_BRPC_BLOCK) {
+    bool zero_copy = imm_data.ubsocket.opcode == PRE_WRITE &&
+                     (flags & UBS_IO_FLAG_USE_BRPC_BLOCK) == UBS_IO_FLAG_USE_BRPC_BLOCK;
+    /* ZeroCopyRead 只按 iov[0] 定位目标块，多 iov 时越界/丢数据，退回拷贝路径。 */
+    if (zero_copy && iovcnt != 1) {
+        zero_copy = false;
+    }
+    /*
+     * 零拷贝读把 iov[0].iov_base 按 mini block 掩码成 Block* 后直接解引用；dst 不在 ubsocket 池内时
+     * （如 brpc IOBuf 走 escape malloc 的块）掩码结果是野指针，不能当 Block 用，退回下面的拷贝路径。
+     */
+    if (zero_copy && w.iov[0].iov_base != nullptr && w.iov[0].iov_len != 0) {
+        auto allocator = UrmaBackend::Instance().GetAllocator();
+        const uintptr_t dst = reinterpret_cast<uintptr_t>(w.iov[0].iov_base);
+        if (UNLIKELY(allocator == nullptr || !allocator->InRange(dst, w.iov[0].iov_len))) {
+            UBS_VLOG_WARN_EVERY_SECOND("readv fd=%d zcopy dst %p len=%zu not pool mini block, fallback to copy",
+                                       sock->Fd(), w.iov[0].iov_base, w.iov[0].iov_len);
+            zero_copy = false;
+        }
+    }
+    if (zero_copy) {
         ssize_t size = ZeroCopyRead(sock, *slot, seq, w);
         PROF_END(CORE_READ, size >= 0);
         ClearReadableIfDrained(sock);

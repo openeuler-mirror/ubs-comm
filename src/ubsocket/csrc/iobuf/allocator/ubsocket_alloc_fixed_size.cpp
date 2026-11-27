@@ -142,20 +142,6 @@ bool FixedAllocator::BatchAllocateWithLinkList(uint16_t batchSize, FixedLinkedBl
     return true;
 }
 
-bool FixedAllocator::InRange(uintptr_t address, uint64_t size) noexcept
-{
-    if (UNLIKELY(gc_ == nullptr)) {
-        UBS_VLOG_ERR("Not initialized");
-        return false;
-    }
-
-    if (UNLIKELY(address == 0 || size == 0)) {
-        return false;
-    }
-
-    return gc_->InRange(address, size);
-}
-
 bool FixedAllocator::BatchInRange(uint16_t batchSize, uintptr_t *addresses, uint64_t *size) noexcept
 {
     if (UNLIKELY(gc_ == nullptr)) {

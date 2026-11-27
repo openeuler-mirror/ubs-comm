@@ -143,21 +143,6 @@ bool FixedAllocator::BatchAllocateWithLinkList(uint16_t batchSize, FixedLinkedBl
     return true;
 }
 
-bool FixedAllocator::InRange(uintptr_t address, uint64_t size) noexcept
-{
-    if (UNLIKELY(!EnsureInited())) {
-        return false;
-    }
-
-    if (UNLIKELY(address == 0 || size == 0)) {
-        UBS_VLOG_DEBUG("[IOBUF_POOL] InRange rejected: address=0x%lx size=%llu", address,
-                       static_cast<unsigned long long>(size));
-        return false;
-    }
-
-    return gc_->InRange(address, size);
-}
-
 bool FixedAllocator::BatchInRange(uint16_t batchSize, uintptr_t *addresses, uint64_t *size) noexcept
 {
     if (UNLIKELY(!EnsureInited())) {
@@ -195,15 +180,6 @@ void FixedAllocator::DirectFree(uintptr_t address) noexcept
     }
 
     gc_->DirectFree(address);
-}
-
-bool FixedAllocator::EnsureInited() const noexcept
-{
-    if (LIKELY(gc_ != nullptr)) {
-        return true;
-    }
-    UBS_VLOG_ERR("[IOBUF_POOL] Not initialized");
-    return false;
 }
 
 FixedThreadCache2 &FixedAllocator::GetTC() noexcept
