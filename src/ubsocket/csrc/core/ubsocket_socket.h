@@ -105,7 +105,7 @@ private:
 
 class SocketBase : public Socket {
 public:
-    static Result Create(int fd, SocketType t, SocketPtr &sock);
+    static Result Create(int fd, SocketProtocol t, SocketPtr &sock);
 
     static Result GenerateSocketCommOps(const SocketPtr &sock);
 
@@ -113,10 +113,10 @@ public:
      * 全异步建链状态机工厂（通用层唯一可引用具体实现的地方，约束同 SocketBase::Create）。
      * 按 role 创建统一的 UrmaConnOps：client 额外注入应用 socket 与 per-socket connector ops
      * （route/retry 状态必须复用同一实例），server 传 nullptr。当前目标传输层固定 URMA，
-     * 后续扩展传输时在此按 SocketType 分发即可。
+     * 后续扩展传输时在此按 SocketProtocol 分发即可。
      */
     static Result CreateConnOps(ConnRole role, int fd, const SocketPtr &sock, const ConnectorOpsPtr &connector_ops,
-                                const struct sockaddr &addr, socklen_t addr_len, SocketType t,
+                                const struct sockaddr &addr, socklen_t addr_len, SocketProtocol t,
                                 std::shared_ptr<UBConnOpsBase> &ops);
 
     static void InitDeferCloseRegistry() noexcept;
@@ -124,9 +124,9 @@ public:
     static void RealCloseSocketBefore(uint64_t before_ns) noexcept;
 
 public:
-    SocketBase(int fd, SocketType type) : Socket(fd, type)
+    SocketBase(int fd, SocketProtocol type) : Socket(fd, type)
     {
-        if (type == SocketType::SOCK_TYPE_TCP) {
+        if (type == SocketProtocol::TCP) {
             return;
         }
         if (GlobalSetting::ClientAsyncConnectEnabled()) {
@@ -139,7 +139,7 @@ public:
 
     ~SocketBase() override
     {
-        if (type_ == SocketType::SOCK_TYPE_TCP) {
+        if (type_ == SocketProtocol::TCP) {
             return;
         }
         ReleaseConnObjects();
@@ -228,10 +228,10 @@ public:
 
 protected:
     virtual int DoNotifyWritable();
-    static Result CreateTxOps(SocketType value, const SocketPtr &sock, DataTxOps *&ops);
-    static Result CreateRxOps(SocketType value, const SocketPtr &sock, DataRxOps *&ops);
-    static Result CreateAcceptorOps(SocketType value, const SocketPtr &sock, AcceptorOps *&acceptor);
-    static Result CreateConnectorOps(SocketType value, const SocketPtr &sock, ConnectorOps *&connector);
+    static Result CreateTxOps(SocketProtocol value, const SocketPtr &sock, DataTxOps *&ops);
+    static Result CreateRxOps(SocketProtocol value, const SocketPtr &sock, DataRxOps *&ops);
+    static Result CreateAcceptorOps(SocketProtocol value, const SocketPtr &sock, AcceptorOps *&acceptor);
+    static Result CreateConnectorOps(SocketProtocol value, const SocketPtr &sock, ConnectorOps *&connector);
 
 protected:
     DataTx tx_;                              /* take charge of send */

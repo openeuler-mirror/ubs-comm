@@ -133,7 +133,7 @@ void UrmaAliveManager::RunInThread()
 
 void UrmaAliveManager::CheckSocket(Socket *socket, uint64_t now)
 {
-    if (socket == nullptr || socket->Type() != SocketType::SOCK_TYPE_URMA) {
+    if (socket == nullptr || socket->Type() != SocketProtocol::URMA) {
         return;
     }
     auto *urmaSocket = RefStaticCastToRaw<UrmaSocket, Socket>(socket);

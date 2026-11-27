@@ -28,7 +28,7 @@ namespace {
  * still the originally registered URMA one. */
 ALWAYS_INLINE bool IsUrmaSocket(const SocketPtr &sock) noexcept
 {
-    return sock != nullptr && sock->Type() == SocketType::SOCK_TYPE_URMA;
+    return sock != nullptr && sock->Type() == SocketProtocol::URMA;
 }
 } // namespace
 

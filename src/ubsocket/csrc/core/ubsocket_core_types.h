@@ -11,6 +11,8 @@
 #ifndef UBS_COMM_UBSOCKET_CORE_TYPES_H
 #define UBS_COMM_UBSOCKET_CORE_TYPES_H
 
+#include "include/ubsocket_def.h"
+
 #include <sys/socket.h> /* struct linger */
 
 #include "common/ubsocket_common_includes.h"
@@ -31,12 +33,7 @@ enum SocketState : uint8_t {
     SOCK_STATE_COUNT
 };
 
-enum class SocketType : uint8_t {
-    SOCK_TYPE_TCP = 0, /* only contains raw socket */
-    SOCK_TYPE_SHM,     /* an ubsocket based on shm */
-    SOCK_TYPE_URMA,    /* an ubsocket based on urma */
-    SOCK_TYPE_COUNT    /* add type before COUNT */
-};
+using SocketProtocol = ::UbsocketProtocol;
 
 enum SocketCreateType : uint8_t {
     SOCK_CREATE_TYPE_UNKNOWN = 0, /* unknown */
@@ -52,7 +49,7 @@ using SocketPtr = Ref<Socket>;
 
 class Socket {
 public:
-    Socket(int fd, SocketType type) : raw_socket_(fd), type_(type) {}
+    Socket(int fd, SocketProtocol type) : raw_socket_(fd), type_(type) {}
     virtual ~Socket() = default;
 
     /**
@@ -64,7 +61,7 @@ public:
     /**
      * Get the socket type tcp, urma, etc
      */
-    SocketType Type() const noexcept;
+    SocketProtocol Type() const noexcept;
 
     /**
      * Get the raw fd
@@ -139,7 +136,7 @@ public:
 public:
     DECLARE_REF_COUNT_VARIABLE;                               /* ref count int16_t */
     SocketState state_ = SOCK_STAT_INIT;                      /* state of ubsocket */
-    SocketType type_ = SocketType::SOCK_TYPE_TCP;             /* type of ubsocket */
+    SocketProtocol type_ = SocketProtocol::TCP;             /* type of ubsocket */
     SocketCreateType create_type_ = SOCK_CREATE_TYPE_UNKNOWN; /* created because of what */
     int raw_socket_ = -1;                                     /* fd of raw socket */
     int event_fd_ = -1;                                       /* event fd */
@@ -151,7 +148,7 @@ ALWAYS_INLINE SocketState Socket::State() const noexcept
     return state_;
 }
 
-ALWAYS_INLINE SocketType Socket::Type() const noexcept
+ALWAYS_INLINE SocketProtocol Socket::Type() const noexcept
 {
     return type_;
 }
@@ -198,10 +195,10 @@ struct AsyncAcceptInfo {
 };
 
 const std::string &SocketStateToStr(const SocketState value);
-const std::string &SocketTypeToStr(SocketType value);
+const std::string &SocketProtocolToStr(SocketProtocol value);
 const std::string &SocketCreateTypeToStr(SocketCreateType value);
 bool SocketStateValid(SocketState value);
-bool SocketTypeValid(SocketType value);
+bool SocketProtocolValid(SocketProtocol value);
 bool SocketCreateTypeValid(SocketCreateType value);
 } // namespace ubs
 } // namespace ock

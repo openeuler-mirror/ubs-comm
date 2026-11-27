@@ -90,6 +90,14 @@ enum class UbsocketLevel : int {
     SOL_UB = 0x1000,
 };
 
+// Values returned by SOL_UB / UBS_OPT_PROTOCOL.
+enum class UbsocketProtocol : uint8_t {
+    TCP = 0,
+    URMA = 1,
+    SHM = 2,
+    COUNT
+};
+
 enum class UbSocketOpt : int {
     UBS_OPT_PROTOCOL = 1,
 };

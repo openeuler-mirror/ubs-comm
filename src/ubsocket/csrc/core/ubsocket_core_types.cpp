@@ -22,15 +22,14 @@ const std::string &SocketStateToStr(const SocketState value)
 
     return strings[SOCK_STATE_COUNT];
 }
-const std::string &SocketTypeToStr(SocketType value)
+const std::string &SocketProtocolToStr(SocketProtocol value)
 {
-    static std::string strings[static_cast<uint8_t>(SocketType::SOCK_TYPE_COUNT) + 1L] = {"TCP", "SHM", "URMA",
-                                                                                          "UNKNOWN"};
-    if (SocketTypeValid(value)) {
+    static std::string strings[static_cast<uint8_t>(SocketProtocol::COUNT) + 1L] = {"TCP", "URMA", "SHM", "UNKNOWN"};
+    if (SocketProtocolValid(value)) {
         return strings[static_cast<uint8_t>(value)];
     }
 
-    return strings[static_cast<uint8_t>(SocketType::SOCK_TYPE_COUNT)];
+    return strings[static_cast<uint8_t>(SocketProtocol::COUNT)];
 }
 
 const std::string &SocketCreateTypeToStr(SocketCreateType value)
@@ -48,9 +47,9 @@ bool SocketStateValid(SocketState value)
     return (value < SOCK_STATE_COUNT);
 }
 
-bool SocketTypeValid(SocketType value)
+bool SocketProtocolValid(SocketProtocol value)
 {
-    return (value < SocketType::SOCK_TYPE_COUNT);
+    return (value < SocketProtocol::COUNT);
 }
 
 bool SocketCreateTypeValid(SocketCreateType value)

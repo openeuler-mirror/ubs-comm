@@ -114,7 +114,7 @@ int MockFcntlVariadic(int, int cmd, ...)
 
 class ConnectorTestSocket : public SocketBase {
 public:
-    ConnectorTestSocket(int fd, SocketType type) : SocketBase(fd, type) {}
+    ConnectorTestSocket(int fd, SocketProtocol type) : SocketBase(fd, type) {}
     ock::ubs::Result Initialize() noexcept override
     {
         return UBS_OK;
@@ -239,7 +239,7 @@ protected:
 
     static SocketPtr MakeSock(int fd = TEST_FD)
     {
-        auto raw = MakeRef<ConnectorTestSocket>(fd, SocketType::SOCK_TYPE_URMA);
+        auto raw = MakeRef<ConnectorTestSocket>(fd, SocketProtocol::URMA);
         return RefConvert<ConnectorTestSocket, Socket>(raw);
     }
 
@@ -322,8 +322,20 @@ TEST_F(UbsocketSocketConnectorTest, ConnectDegradableFailureFallsBackToRawSocket
     EXPECT_EQ(UBS_OK, connector.Connect(sock, reinterpret_cast<sockaddr *>(&addr), sizeof(addr)));
     auto fallback = ArraySet<Socket>::GetInstance().GetItem(TEST_FD);
     ASSERT_NE(nullptr, fallback.Get());
-    EXPECT_EQ(SocketType::SOCK_TYPE_TCP, fallback->Type());
+    EXPECT_EQ(SocketProtocol::TCP, fallback->Type());
     EXPECT_EQ(SOCK_CREATE_TYPE_CONNECT, fallback->create_type_);
+    auto *raw = RefStaticCastToRaw<SocketBase>(fallback);
+    int protocol = -1;
+    socklen_t len = sizeof(protocol);
+    ASSERT_EQ(0, raw->GetSockOpt(TEST_FD, static_cast<int>(UbsocketLevel::SOL_UB),
+                                 static_cast<int>(UbSocketOpt::UBS_OPT_PROTOCOL), &protocol, &len));
+    EXPECT_EQ(static_cast<int>(SocketProtocol::TCP), protocol);
+    EXPECT_EQ(sizeof(protocol), len);
+
+    int socket_error = 0;
+    g_getsockoptMode = 1;
+    ASSERT_EQ(0, raw->GetSockOpt(TEST_FD, SOL_SOCKET, SO_ERROR, &socket_error, &len));
+    EXPECT_EQ(1, socket_error);
 }
 
 TEST_F(UbsocketSocketConnectorTest, DoTcpConnectUnsupportedModeCallsLibcConnect)

@@ -45,11 +45,11 @@ public:
 
     void SetLogLevel(int level) noexcept;
 
-    Result CreateSocket(int fd, SocketType t, SocketPtr &outSocket) noexcept;
-    static Result CreateTxOps(SocketType value, const SocketPtr &sock, DataTxOps *&ops) noexcept;
-    static Result CreateRxOps(SocketType value, const SocketPtr &sock, DataRxOps *&ops) noexcept;
-    static Result CreateAcceptorOps(SocketType value, const SocketPtr &sock, AcceptorOps *&acceptor) noexcept;
-    static Result CreateConnectorOps(SocketType value, const SocketPtr &sock, ConnectorOps *&connector) noexcept;
+    Result CreateSocket(int fd, SocketProtocol t, SocketPtr &outSocket) noexcept;
+    static Result CreateTxOps(SocketProtocol value, const SocketPtr &sock, DataTxOps *&ops) noexcept;
+    static Result CreateRxOps(SocketProtocol value, const SocketPtr &sock, DataRxOps *&ops) noexcept;
+    static Result CreateAcceptorOps(SocketProtocol value, const SocketPtr &sock, AcceptorOps *&acceptor) noexcept;
+    static Result CreateConnectorOps(SocketProtocol value, const SocketPtr &sock, ConnectorOps *&connector) noexcept;
 
     bool GetPoolStats(UrmaPoolStats &stats) noexcept;
     int CollectIobufDump(shrink_allocator::FixedPoolDumpData &dump) noexcept;

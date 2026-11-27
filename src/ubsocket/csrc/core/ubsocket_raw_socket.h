@@ -17,13 +17,13 @@ namespace ock {
 namespace ubs {
 class RawSocket : public SocketBase {
 public:
-    explicit RawSocket(int fd) noexcept : SocketBase(fd, SocketType::SOCK_TYPE_TCP){}
+    explicit RawSocket(int fd) noexcept : SocketBase(fd, SocketProtocol::TCP){}
     ~RawSocket() override {}
 
     static Result SetRawSocket(int new_fd, SocketCreateType type)
     {
         SocketPtr socketPtr;
-        Result ret = SocketBase::Create(new_fd, SocketType::SOCK_TYPE_TCP, socketPtr);
+        Result ret = SocketBase::Create(new_fd, SocketProtocol::TCP, socketPtr);
         if (ret != UBS_OK) {
             UBS_VLOG_ERR("Create raw socketFd failed, fd: %d, ret: %d\n", new_fd, ret);
             return ret;
@@ -73,6 +73,10 @@ public:
 
     ALWAYS_INLINE int GetSockOpt(int fd, int level, int optname, void *optval, socklen_t *optlen) override
     {
+        if (level == static_cast<int>(UbsocketLevel::SOL_UB) &&
+            optname == static_cast<int>(UbSocketOpt::UBS_OPT_PROTOCOL)) {
+            return SocketBase::GetSockOpt(fd, level, optname, optval, optlen);
+        }
         return LibcApi::getsockopt(fd, level, optname, optval, optlen);
     }
 

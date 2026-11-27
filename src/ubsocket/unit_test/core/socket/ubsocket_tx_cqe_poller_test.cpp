@@ -115,7 +115,7 @@ int ExtTryLock(u_mutex_t *)
 
 class PollerTestSocket : public SocketBase {
 public:
-    PollerTestSocket(int fd, SocketType type) : SocketBase(fd, type) {}
+    PollerTestSocket(int fd, SocketProtocol type) : SocketBase(fd, type) {}
     ock::ubs::Result Initialize() noexcept override
     {
         return UBS_OK;
@@ -299,10 +299,10 @@ TEST_F(UbsocketTxCqePollerTest, TimerEventPollsSocketsAndSkipsInvalidEntries)
     TxCqePoller poller;
     /* null entry and a socket without tx ops must not crash the poller thread */
     poller.sockets_.push_back(SocketPtr());
-    auto noTxRaw = MakeRef<PollerTestSocket>(TEST_FD, SocketType::SOCK_TYPE_URMA);
+    auto noTxRaw = MakeRef<PollerTestSocket>(TEST_FD, SocketProtocol::URMA);
     poller.sockets_.push_back(RefConvert<PollerTestSocket, Socket>(noTxRaw));
 
-    auto raw = MakeRef<PollerTestSocket>(TEST_FD + 2, SocketType::SOCK_TYPE_URMA);
+    auto raw = MakeRef<PollerTestSocket>(TEST_FD + 2, SocketProtocol::URMA);
     SocketPtr sock = RefConvert<PollerTestSocket, Socket>(raw);
     raw->tx_ = DataTx(sock, new FakeTxOps());
     poller.sockets_.push_back(sock);

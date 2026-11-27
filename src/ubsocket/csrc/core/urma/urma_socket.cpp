@@ -145,7 +145,7 @@ static uint8_t NextFdGeneration(int fd) noexcept
 }
 
 UrmaSocket::UrmaSocket(int fd) noexcept
-    : SocketBase(fd, SocketType::SOCK_TYPE_URMA),
+    : SocketBase(fd, SocketProtocol::URMA),
       cqe_generation_(NextFdGeneration(fd))
 {
     socket_flags = 0;

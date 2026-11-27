@@ -168,7 +168,7 @@ void UrmaEventPoll::UnbindReadableNotifiers() noexcept
             continue;
         }
         auto sock = GetSocketChecked(event_data->socket_fd);
-        if (UNLIKELY(sock == nullptr || sock->Type() != SocketType::SOCK_TYPE_URMA)) {
+        if (UNLIKELY(sock == nullptr || sock->Type() != SocketProtocol::URMA)) {
             continue;
         }
         auto urma_sock = RefStaticCastToRaw<UrmaSocket>(sock);
@@ -315,7 +315,7 @@ int UrmaEventPoll::EpollWait(struct epoll_event *events, int maxevents, int time
 
         /* 常规 urma socket eventfd 事件(如 EPOLLOUT / 跨线程通知), 与原有处理一致 */
         auto sock = GetSocketChecked(event_data->socket_fd);
-        if (UNLIKELY(sock == nullptr || sock->Type() == SocketType::SOCK_TYPE_TCP)) {
+        if (UNLIKELY(sock == nullptr || sock->Type() == SocketProtocol::TCP)) {
             UBS_VLOG_ERR("event wait wake up socket(%d) invalid.", event_data->socket_fd);
             continue;
         }
@@ -476,7 +476,7 @@ int UrmaEventPoll::EpollCtlAdd(int fd, struct epoll_event *event)
         return -1;
     }
 
-    if (UNLIKELY(sock == nullptr || sock->Type() == SocketType::SOCK_TYPE_TCP || !sock->IsBindRemote())) {
+    if (UNLIKELY(sock == nullptr || sock->Type() == SocketProtocol::TCP || !sock->IsBindRemote())) {
         return AddRawSocketEvent(fd, event);
     }
 
@@ -520,7 +520,7 @@ int UrmaEventPoll::EpollCtlMod(int fd, struct epoll_event *event)
         }
     }
 
-    if (UNLIKELY(sock == nullptr || sock->Type() == SocketType::SOCK_TYPE_TCP || !sock->IsBindRemote())) {
+    if (UNLIKELY(sock == nullptr || sock->Type() == SocketProtocol::TCP || !sock->IsBindRemote())) {
         return ModRawSocketEvent(fd, event);
     }
 
@@ -575,7 +575,7 @@ int UrmaEventPoll::EpollCtlDel(int fd)
 
     /* May run on another thread: ForgetFd clears only the pending mark; the drain drops the entry as stale. */
     readable_events_.ForgetFd(fd);
-    if (UNLIKELY(sock == nullptr || sock->Type() == SocketType::SOCK_TYPE_TCP || !sock->IsBindRemote())) {
+    if (UNLIKELY(sock == nullptr || sock->Type() == SocketProtocol::TCP || !sock->IsBindRemote())) {
         UBS_VLOG_DEBUG("sock is nullptr for origin sock, socket: %d", fd);
         return DelRawSocketEvent(fd);
     }

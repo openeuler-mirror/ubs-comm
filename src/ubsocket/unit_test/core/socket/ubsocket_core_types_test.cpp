@@ -13,18 +13,18 @@ using namespace ock::ubs;
 
 namespace {
 
-TEST(CoreTypesTest, SocketTypeToStr_ValidValues)
+TEST(CoreTypesTest, SocketProtocolToStr_ValidValues)
 {
-    EXPECT_EQ("TCP", SocketTypeToStr(SocketType::SOCK_TYPE_TCP));
-    EXPECT_EQ("SHM", SocketTypeToStr(SocketType::SOCK_TYPE_SHM));
-    EXPECT_EQ("URMA", SocketTypeToStr(SocketType::SOCK_TYPE_URMA));
+    EXPECT_EQ("TCP", SocketProtocolToStr(SocketProtocol::TCP));
+    EXPECT_EQ("SHM", SocketProtocolToStr(SocketProtocol::SHM));
+    EXPECT_EQ("URMA", SocketProtocolToStr(SocketProtocol::URMA));
 }
 
 /* 回归: 非法值必须返回数组末尾的兜底元素, 不得用非法值越界索引 */
-TEST(CoreTypesTest, SocketTypeToStr_InvalidValueReturnsFallback)
+TEST(CoreTypesTest, SocketProtocolToStr_InvalidValueReturnsFallback)
 {
-    EXPECT_EQ("UNKNOWN", SocketTypeToStr(static_cast<SocketType>(0xFF)));
-    EXPECT_EQ("UNKNOWN", SocketTypeToStr(SocketType::SOCK_TYPE_COUNT));
+    EXPECT_EQ("UNKNOWN", SocketProtocolToStr(static_cast<SocketProtocol>(0xFF)));
+    EXPECT_EQ("UNKNOWN", SocketProtocolToStr(SocketProtocol::COUNT));
 }
 
 TEST(CoreTypesTest, SocketCreateTypeToStr_ValidValues)

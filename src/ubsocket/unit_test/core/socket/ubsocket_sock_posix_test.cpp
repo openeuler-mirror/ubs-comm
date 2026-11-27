@@ -50,7 +50,7 @@ static int MockFcntlBlocking(int fd, int cmd, ...)
 /* SocketBase 抽象类双实现：仅覆盖被测 POSIX 出口调用的虚函数 */
 class TestSocket : public SocketBase {
 public:
-    TestSocket(int fd, SocketType type) : SocketBase(fd, type) {}
+    TestSocket(int fd, SocketProtocol type) : SocketBase(fd, type) {}
 
     ock::ubs::Result Initialize() noexcept override
     {
@@ -250,7 +250,7 @@ protected:
 /* connect：内层返回 UBS_ERROR 且已设置 errno（如 urma 转换层 Convert 产物）→ 对外层返回 -1，errno 保留内层设置值 */
 TEST_F(UbsocketSockPosixTest, Connect_InnerError_ReturnsMinusOneKeepsErrno)
 {
-    auto raw = MakeRef<TestSocket>(TEST_FD, SocketType::SOCK_TYPE_URMA);
+    auto raw = MakeRef<TestSocket>(TEST_FD, SocketProtocol::URMA);
     raw->State(SOCK_STAT_ESTABLISHED);
     raw->connect_result = UBS_ERROR;
     raw->connect_errno = ECONNREFUSED; /* 模拟内层已设置的 errno */
@@ -269,7 +269,7 @@ TEST_F(UbsocketSockPosixTest, Connect_InnerError_ReturnsMinusOneKeepsErrno)
 /* connect：内层返回非 0 Result 且未设置 errno（errno==0）→ 兜底 EIO */
 TEST_F(UbsocketSockPosixTest, Connect_InnerErrorNoErrno_FallsBackEio)
 {
-    auto raw = MakeRef<TestSocket>(TEST_FD, SocketType::SOCK_TYPE_URMA);
+    auto raw = MakeRef<TestSocket>(TEST_FD, SocketProtocol::URMA);
     raw->State(SOCK_STAT_ESTABLISHED);
     raw->connect_result = UBS_ERROR;
     raw->connect_errno = 0; /* 内层未设置 errno */
@@ -287,7 +287,7 @@ TEST_F(UbsocketSockPosixTest, Connect_InnerErrorNoErrno_FallsBackEio)
 /* connect：调用前残留陈旧 errno，内层失败且未设置 errno → 必须兜底 EIO，不得透传陈旧值 */
 TEST_F(UbsocketSockPosixTest, Connect_StaleErrnoBeforeCall_DoesNotLeak)
 {
-    auto raw = MakeRef<TestSocket>(TEST_FD, SocketType::SOCK_TYPE_URMA);
+    auto raw = MakeRef<TestSocket>(TEST_FD, SocketProtocol::URMA);
     raw->State(SOCK_STAT_ESTABLISHED);
     raw->connect_result = UBS_ERROR;
     raw->connect_errno = 0;
@@ -306,7 +306,7 @@ TEST_F(UbsocketSockPosixTest, Connect_StaleErrnoBeforeCall_DoesNotLeak)
 /* connect：内层成功（UBS_OK=0）→ 对外层返回 0 */
 TEST_F(UbsocketSockPosixTest, Connect_InnerOk_ReturnsZero)
 {
-    auto raw = MakeRef<TestSocket>(TEST_FD, SocketType::SOCK_TYPE_URMA);
+    auto raw = MakeRef<TestSocket>(TEST_FD, SocketProtocol::URMA);
     raw->State(SOCK_STAT_ESTABLISHED);
     raw->connect_result = UBS_OK;
     ASSERT_TRUE(ArraySet<Socket>::GetInstance().OverrideItemIf(TEST_FD, nullptr, raw.Get()));
@@ -355,7 +355,7 @@ TEST_F(UbsocketSockPosixTest, Socket_CreateOtherError_ReturnsMinusOneEio)
 /* accept：内层返回 UBS_ERROR → 对外层规范化为 -1（errno 由内层设置） */
 TEST_F(UbsocketSockPosixTest, Accept_InnerUbsError_ReturnsMinusOne)
 {
-    auto raw = MakeRef<TestSocket>(TEST_FD, SocketType::SOCK_TYPE_URMA);
+    auto raw = MakeRef<TestSocket>(TEST_FD, SocketProtocol::URMA);
     raw->State(SOCK_STAT_ESTABLISHED);
     raw->accept_ret = static_cast<int>(UBS_ERROR);
     raw->accept_errno = EINVAL;
@@ -369,7 +369,7 @@ TEST_F(UbsocketSockPosixTest, Accept_InnerUbsError_ReturnsMinusOne)
 /* accept：内层返回正常 fd → 透传 fd */
 TEST_F(UbsocketSockPosixTest, Accept_InnerOk_ReturnsFd)
 {
-    auto raw = MakeRef<TestSocket>(TEST_FD, SocketType::SOCK_TYPE_URMA);
+    auto raw = MakeRef<TestSocket>(TEST_FD, SocketProtocol::URMA);
     raw->State(SOCK_STAT_ESTABLISHED);
     raw->accept_ret = TEST_FD + 1;
     ASSERT_TRUE(ArraySet<Socket>::GetInstance().OverrideItemIf(TEST_FD, nullptr, raw.Get()));
@@ -397,7 +397,7 @@ TEST_F(UbsocketSockPosixTest, Listen_FullAsyncOptUnsupported_NoTfoFallback)
     g_handshakeOptSetsockoptCalls = 0;
     g_tfoSetsockoptCalls = 0;
 
-    auto raw = MakeRef<TestSocket>(TEST_FD, SocketType::SOCK_TYPE_URMA);
+    auto raw = MakeRef<TestSocket>(TEST_FD, SocketProtocol::URMA);
     raw->State(SOCK_STAT_INIT);
     ASSERT_TRUE(ArraySet<Socket>::GetInstance().OverrideItemIf(TEST_FD, nullptr, raw.Get()));
 
@@ -417,7 +417,7 @@ TEST_F(UbsocketSockPosixTest, Listen_SyncOptUnsupported_FallsBackTfo)
     g_handshakeOptSetsockoptCalls = 0;
     g_tfoSetsockoptCalls = 0;
 
-    auto raw = MakeRef<TestSocket>(TEST_FD, SocketType::SOCK_TYPE_URMA);
+    auto raw = MakeRef<TestSocket>(TEST_FD, SocketProtocol::URMA);
     raw->State(SOCK_STAT_INIT);
     ASSERT_TRUE(ArraySet<Socket>::GetInstance().OverrideItemIf(TEST_FD, nullptr, raw.Get()));
 
@@ -439,7 +439,7 @@ TEST_F(UbsocketSockPosixTest, HandshakeOpt_FullAsyncOptUnsupported_NoTfoFallback
     g_sendtoCalls = 0;
     g_connectCalls = 0;
 
-    auto sock = RefStaticCast<Socket>(MakeRef<TestSocket>(TEST_FD, SocketType::SOCK_TYPE_URMA));
+    auto sock = RefStaticCast<Socket>(MakeRef<TestSocket>(TEST_FD, SocketProtocol::URMA));
     TestConnectorOps ops(TEST_FD);
     struct sockaddr_in address;
     memset(&address, 0, sizeof(address));
@@ -466,7 +466,7 @@ TEST_F(UbsocketSockPosixTest, HandshakeOpt_SyncOptUnsupported_FallsBackTfo)
     g_sendtoCalls = 0;
     g_connectCalls = 0;
 
-    auto sock = RefStaticCast<Socket>(MakeRef<TestSocket>(TEST_FD, SocketType::SOCK_TYPE_URMA));
+    auto sock = RefStaticCast<Socket>(MakeRef<TestSocket>(TEST_FD, SocketProtocol::URMA));
     TestConnectorOps ops(TEST_FD);
     struct sockaddr_in address;
     memset(&address, 0, sizeof(address));
