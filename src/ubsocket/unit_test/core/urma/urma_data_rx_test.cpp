@@ -70,6 +70,13 @@ static uintptr_t MockMiniBlockHead(uintptr_t addr)
     }
     return g_dummy_alloc.fixed_allocator_.MiniBlockHead(addr);
 }
+
+/* 零拷贝目标校验：只有 g_zc_mem 里的模拟块算“池内”，其它 buffer 一律走拷贝路径。 */
+static bool MockInRange(uintptr_t addr, uint64_t size)
+{
+    const auto base = reinterpret_cast<uintptr_t>(g_zc_mem);
+    return addr >= base && size <= sizeof(g_zc_mem) && addr - base <= sizeof(g_zc_mem) - size;
+}
 } // namespace
 
 class UrmaDataRxTest : public ::testing::Test {
@@ -103,6 +110,7 @@ protected:
         MOCKER_CPP(&UrmaRxOps::ResponseCtrlMessage).stubs().will(returnValue(static_cast<int32_t>(UBS_OK)));
         MOCKER_CPP(&UrmaBackend::GetAllocator).stubs().will(returnValue(&g_dummy_alloc));
         MOCKER_CPP(&UrmaIoBufferPool::get_mini_block_head).stubs().will(invoke(MockMiniBlockHead));
+        MOCKER_CPP(&allocator::FixedAllocator::InRange).stubs().will(invoke(MockInRange));
 
         g_dummy_alloc.fixed_allocator_.mini_block_head_mask_ = ~(ZC_BLOCK_SIZE - 1UL);
 
@@ -482,6 +490,40 @@ TEST_F(UrmaDataRxTest, ZeroCopyRead_NotDataReady_ReturnsEagain)
     GlobalMockObject::verify();
 }
 
+TEST_F(UrmaDataRxTest, ZeroCopyRead_DstNotInPool_FallsBackToCopy)
+{
+    /* 目标 buffer 不在 ubsocket 池内（brpc escape block 或普通堆/栈内存）时，按 mini block 掩码出来的
+     * Block* 是野指针，必须退回 ConsumeBlockData 拷贝路径。 */
+    auto *cache_block = AllocZcBlock();
+    const char test_data[] = "fallback_to_copy!";
+    memcpy(cache_block->data, test_data, sizeof(test_data));
+    cache_block->size = sizeof(test_data);
+    cache_block->cap = sizeof(test_data);
+
+    UrmaRxOps rx(TEST_FD, 0);
+    auto *slot = rx.InsertSlot(0);
+    ASSERT_NE(slot, nullptr);
+    WriteImmData imm;
+    imm.ubsocket.opcode = PRE_WRITE;
+    imm.ubsocket.buffer_offset = 0;
+    slot->write_imm = imm.data;
+    slot->data_block = cache_block;
+    slot->rx_state.store(URMA_RX_STS_DATA_READY, std::memory_order_release);
+    rx.consume_seq_no_.store(0, std::memory_order_relaxed);
+
+    char dst[64] = {0};
+    struct iovec zc_iov;
+    zc_iov.iov_base = dst;
+    zc_iov.iov_len = sizeof(dst);
+
+    auto zc_ret = rx.ReadV(sock_, &zc_iov, 1, UBS_IO_FLAG_USE_BRPC_BLOCK);
+    EXPECT_EQ(static_cast<ssize_t>(sizeof(test_data)), zc_ret);
+    EXPECT_STREQ(test_data, dst);
+    /* 拷贝路径同样要把消息消费完并推进 seq */
+    EXPECT_EQ(rx.FindSlot(0), nullptr);
+    GlobalMockObject::verify();
+}
+
 TEST_F(UrmaDataRxTest, DataReadFinished_WrongState_ReturnsError)
 {
     UrmaRxOps rx(TEST_FD, 0);
@@ -590,6 +632,7 @@ protected:
         MOCKER_CPP(&UrmaRxOps::ResponseCtrlMessage).stubs().will(returnValue(static_cast<int32_t>(UBS_OK)));
         MOCKER_CPP(&UrmaBackend::GetAllocator).stubs().will(returnValue(&g_dummy_alloc));
         MOCKER_CPP(&UrmaIoBufferPool::get_mini_block_head).stubs().will(invoke(MockMiniBlockHead));
+        MOCKER_CPP(&allocator::FixedAllocator::InRange).stubs().will(invoke(MockInRange));
 
         g_dummy_alloc.fixed_allocator_.mini_block_head_mask_ = ~(ZC_BLOCK_SIZE - 1UL);
         g_zc_block_idx = 0;
