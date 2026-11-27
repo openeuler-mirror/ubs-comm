@@ -407,19 +407,6 @@ int SocketBase::ConnectAsync(SocketPtr &sock, const struct sockaddr *address, so
     return 0; /* 提交成功：调用方返回 -1 且 errno=EINPROGRESS */
 }
 
-void SocketBase::DeferEpollAdd(EventPoll *ep, uint32_t events, const epoll_data_t &data)
-{
-    if (UNLIKELY(pending_ops_ == nullptr)) {
-        return;
-    }
-    pending_ops_->Set(ep, events, data);
-    /* write-then-read: if the finish path already switched to the final state, consume the pending
-     * entry here (forms the double check with the finish path's read-then-write) */
-    if (state_ != SOCK_STAT_CONNECTING) {
-        RegisterPendingEpollAdd();
-    }
-}
-
 void SocketBase::UpdatePendingEpoll(uint32_t events, const epoll_data_t &data)
 {
     if (pending_ops_ != nullptr) {

@@ -458,7 +458,7 @@ TEST_F(SocketPendingEpollTest, DeferEpollAdd_Connecting_OnlyRecordsPending)
     epoll_data_t data;
     data.u64 = 0x1234;
 
-    sock_->DeferEpollAdd(&ep, EPOLLIN | EPOLLOUT, data);
+    EXPECT_TRUE(sock_->DeferEpollAdd(&ep, EPOLLIN | EPOLLOUT, data));
     EXPECT_EQ(0, ep.ctl_calls); /* 未注册内核 */
     ASSERT_NE(nullptr, sock_->pending_ops_);
     EXPECT_TRUE(sock_->pending_ops_->Valid());
@@ -466,19 +466,16 @@ TEST_F(SocketPendingEpollTest, DeferEpollAdd_Connecting_OnlyRecordsPending)
     EXPECT_EQ(static_cast<EventPoll *>(&ep), sock_->pending_ops_->ep_);
 }
 
-TEST_F(SocketPendingEpollTest, DeferEpollAdd_NotConnecting_RegistersImmediately)
+TEST_F(SocketPendingEpollTest, DeferEpollAdd_AfterConnect_ReturnsFalse)
 {
     TestEventPoll ep(TEST_EPOLL_FD);
-    sock_->state_ = SOCK_STAT_INIT; /* 已切终态：双重检查自行消费 pending */
+    sock_->SetAsyncConnectState(SOCK_STAT_ESTABLISHED);
+    sock_->ReleaseConnObjects();
     epoll_data_t data;
     data.u64 = 0x5678;
 
-    sock_->DeferEpollAdd(&ep, EPOLLIN, data);
-    EXPECT_EQ(1, ep.ctl_calls);
-    EXPECT_EQ(EPOLL_CTL_ADD, ep.last_op);
-    EXPECT_EQ(TEST_FD, ep.last_fd);
-    EXPECT_EQ(EPOLLIN, ep.last_event.events);
-    EXPECT_FALSE(sock_->pending_ops_->Valid());
+    EXPECT_FALSE(sock_->DeferEpollAdd(&ep, EPOLLIN, data));
+    EXPECT_EQ(0, ep.ctl_calls);
 }
 
 TEST_F(SocketPendingEpollTest, RegisterPendingEpollAdd_NoPending_NoOp)

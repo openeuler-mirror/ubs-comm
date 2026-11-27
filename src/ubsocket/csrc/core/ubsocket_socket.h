@@ -194,7 +194,8 @@ public:
      * 建链中应用 epoll_ctl(ADD) 时最终类型未定（可能降级纯 TCP），故先只记录应用的 epoll/events/data，
      * 待建链收尾按最终类型注册。写 pending 与读 State / 读 pending 与切终态构成双重检查，保证事件不丢。
      */
-    void DeferEpollAdd(EventPoll *ep, uint32_t events, const epoll_data_t &data);
+    bool DeferEpollAdd(EventPoll *ep, uint32_t events, const epoll_data_t &data);
+    void SetAsyncConnectState(SocketState state);
     void UpdatePendingEpoll(uint32_t events, const epoll_data_t &data);
     void ClearPendingEpoll();
     void RegisterPendingEpollAdd();
@@ -284,6 +285,23 @@ ALWAYS_INLINE int SocketBase::Connect(SocketPtr &sock, const struct sockaddr *ad
         ReleaseConnObjects();
     }
     return ret;
+}
+
+inline void SocketBase::SetAsyncConnectState(SocketState state)
+{
+    State(state);
+}
+
+inline bool SocketBase::DeferEpollAdd(EventPoll *ep, uint32_t events, const epoll_data_t &data)
+{
+    (void)pthread_spin_lock(&connect_state_lock_);
+    if (state_ != SOCK_STAT_CONNECTING || pending_ops_ == nullptr) {
+        (void)pthread_spin_unlock(&connect_state_lock_);
+        return false;
+    }
+    pending_ops_->Set(ep, events, data);
+    (void)pthread_spin_unlock(&connect_state_lock_);
+    return true;
 }
 
 ALWAYS_INLINE ssize_t SocketBase::WriteV(const SocketPtr &sock, const struct iovec *iov, int iovcnt)

@@ -11,12 +11,13 @@
 #ifndef UBS_COMM_UBSOCKET_CORE_TYPES_H
 #define UBS_COMM_UBSOCKET_CORE_TYPES_H
 
-#include "include/ubsocket_def.h"
-
+#include <atomic>
+#include <pthread.h>
 #include <sys/socket.h> /* struct linger */
 
 #include "common/ubsocket_common_includes.h"
 #include "common/ubsocket_defines.h"
+#include "include/ubsocket_def.h"
 #include "profiling/trace/ubsocket_trace.h"
 
 namespace ock {
@@ -49,8 +50,15 @@ using SocketPtr = Ref<Socket>;
 
 class Socket {
 public:
-    Socket(int fd, SocketProtocol type) : raw_socket_(fd), type_(type) {}
-    virtual ~Socket() = default;
+    Socket(int fd, SocketProtocol type) : type_(type), raw_socket_(fd)
+    {
+        (void)pthread_spin_init(&connect_state_lock_, PTHREAD_PROCESS_PRIVATE);
+    }
+
+    virtual ~Socket()
+    {
+        (void)pthread_spin_destroy(&connect_state_lock_);
+    }
 
     /**
      * Get and set socket state
@@ -135,17 +143,21 @@ public:
 
 public:
     DECLARE_REF_COUNT_VARIABLE;                               /* ref count int16_t */
-    SocketState state_ = SOCK_STAT_INIT;                      /* state of ubsocket */
-    SocketProtocol type_ = SocketProtocol::TCP;             /* type of ubsocket */
+    SocketState state_ = SOCK_STAT_INIT;                      /* guarded by connect_state_lock_ */
+    const SocketProtocol type_ = SocketProtocol::TCP;         /* type of ubsocket */
     SocketCreateType create_type_ = SOCK_CREATE_TYPE_UNKNOWN; /* created because of what */
     int raw_socket_ = -1;                                     /* fd of raw socket */
     int event_fd_ = -1;                                       /* event fd */
     uint64_t conn_add_id = 0;                                 /* packed peer address: (ipv4 << 16) | port, 0 = unset */
+    mutable pthread_spinlock_t connect_state_lock_{};
 };
 
 ALWAYS_INLINE SocketState Socket::State() const noexcept
 {
-    return state_;
+    (void)pthread_spin_lock(&connect_state_lock_);
+    const SocketState state = state_;
+    (void)pthread_spin_unlock(&connect_state_lock_);
+    return state;
 }
 
 ALWAYS_INLINE SocketProtocol Socket::Type() const noexcept
@@ -155,7 +167,9 @@ ALWAYS_INLINE SocketProtocol Socket::Type() const noexcept
 
 ALWAYS_INLINE void Socket::State(const SocketState state) noexcept
 {
+    (void)pthread_spin_lock(&connect_state_lock_);
     state_ = state;
+    (void)pthread_spin_unlock(&connect_state_lock_);
 }
 
 ALWAYS_INLINE int Socket::Fd() const noexcept
