@@ -223,11 +223,10 @@ void UrmaConnOps::OnConnDone()
         connector_ops_->conn_info.type_fd = 1;
     }
     sock_->create_type_ = SOCK_CREATE_TYPE_CONNECT;
-    sock_->State(SOCK_STAT_ESTABLISHED);
-    sock_->RecordConnectionStats(true);
-
     /* 连接已就绪可写：先置 writable_ready_，延迟注册时据此补投 EPOLLOUT（应用尚未 ADD 则维持该标志） */
     sockBase->SetWritableReady(true);
+    sockBase->SetAsyncConnectState(SOCK_STAT_ESTABLISHED);
+    sock_->RecordConnectionStats(true);
     sockBase->RegisterPendingEpollAdd();
     /* connect finished: release the deferred-registration object and acceptor_/connector_ that are
      * only used during connect */
@@ -256,6 +255,7 @@ void UrmaConnOps::ClientOnConnFailed()
     if (degradable_ && DegradeToTcp()) {
         sockBase->connect_error_.store(0, std::memory_order_release);
         sockBase->SetWritableReady(true);
+        sockBase->SetAsyncConnectState(SOCK_STAT_CLOSE);
         sockBase->RegisterPendingEpollAdd();
         return;
     }
@@ -266,7 +266,7 @@ void UrmaConnOps::ClientOnConnFailed()
         err = ECONNREFUSED;
     }
     sockBase->connect_error_.store(err, std::memory_order_release);
-    sockBase->State(SOCK_STAT_CLOSE);
+    sockBase->SetAsyncConnectState(SOCK_STAT_CLOSE);
     SocketConnHelper::LogClientConnectFailure(fd_, &addr_, addr_len_, err);
     sockBase->NotifyConnectFailed();
 }

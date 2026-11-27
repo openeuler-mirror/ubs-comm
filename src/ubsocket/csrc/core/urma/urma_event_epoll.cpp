@@ -465,8 +465,9 @@ int UrmaEventPoll::EpollCtlAdd(int fd, struct epoll_event *event)
     if (sock != nullptr && sock->State() == SOCK_STAT_CONNECTING) {
         auto sockBase = RefStaticCastToRaw<SocketBase>(sock);
         if (sockBase != nullptr) {
-            sockBase->DeferEpollAdd(this, event->events, event->data);
-            return 0;
+            if (sockBase->DeferEpollAdd(this, event->events, event->data)) {
+                return 0;
+            }
         }
     }
 
