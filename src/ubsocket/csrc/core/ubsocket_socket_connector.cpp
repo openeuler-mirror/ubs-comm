@@ -89,7 +89,7 @@ Result ConnectorOps::DoConnectViaHandshakeOpt(const SocketPtr &sock, const struc
 {
     int opt = 1;
     int ret = LibcApi::setsockopt(raw_fd_, IPPROTO_TCP, TCP_UB_SOCKET_HANDSHAKE, &opt, sizeof(opt));
-  if (ret < 0 && (errno == ENOPROTOOPT || errno == EOPNOTSUPP)) {
+    if (ret < 0 && (errno == ENOPROTOOPT || errno == EOPNOTSUPP)) {
         if (GlobalSetting::GetConnMode() == ConnMode::FULL_ASYNC) {
             UBS_VLOG_INFO("UB handshake socket option not supported, Handshake mode fallback to TCP.\n");
         } else {
@@ -156,12 +156,14 @@ int Connector::Connect(SocketPtr &sock, const struct sockaddr *address, socklen_
 {
     if (UNLIKELY(connector_ops_ == nullptr)) {
         UBS_VLOG_INFO("Un-reachable path, connector ops is null");
-        return UBS_ERROR;
+        errno = EISCONN;
+        return -1;
     }
 
     if (UNLIKELY(sock.Get() == nullptr)) {
         UBS_VLOG_INFO("Un-reachable path, param socket is null");
-        return UBS_ERROR;
+        errno = ECONNREFUSED;
+        return -1;
     }
 
     PROF_START(CORE_CONNECT);
@@ -170,7 +172,10 @@ int Connector::Connect(SocketPtr &sock, const struct sockaddr *address, socklen_
     Result ret = connector_ops_->PrepareConnect(raw_fd_, address, address_len, sock);
     if (ret != UBS_OK) {
         PROF_END(CORE_CONNECT, false);
-        return ret;
+        if (ret != -1) {
+            errno = ECONNREFUSED;
+        }
+        return -1;
     }
     sock->SetPeerAddrId(SocketConnHelper::PackSockAddrToId(address));
 
@@ -186,7 +191,9 @@ int Connector::Connect(SocketPtr &sock, const struct sockaddr *address, socklen_
     if (ret != UBS_OK && IsDegradable(ret)) {
         ret = RawSocket::SetRawSocket(raw_fd_, SOCK_CREATE_TYPE_CONNECT);
         if (ret != UBS_OK) {
-            return ret;
+            PROF_END(CORE_CONNECT, false);
+            errno = ECONNREFUSED;
+            return -1;
         }
         UBS_VLOG_INFO("ubsocket is degraded to TCP.\n");
         return UBS_OK;
@@ -195,11 +202,15 @@ int Connector::Connect(SocketPtr &sock, const struct sockaddr *address, socklen_
     connector_ops_->conn_info.type_fd = 1;
     sock->create_type_ = SOCK_CREATE_TYPE_CONNECT;
 
-    if (ret == UBS_OK) {
-        sock->RecordConnectionStats(true);
+    if (ret != UBS_OK) {
+        const int error = (errno == ETIMEDOUT) ? ETIMEDOUT : ECONNREFUSED;
+        PROF_END(CORE_CONNECT, false);
+        errno = error;
+        return -1;
     }
-    PROF_END(CORE_CONNECT, !ret);
-    return ret;
+    sock->RecordConnectionStats(true);
+    PROF_END(CORE_CONNECT, true);
+    return UBS_OK;
 }
 
 Connector::~Connector() = default;
