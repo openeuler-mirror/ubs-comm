@@ -134,7 +134,7 @@ int Acceptor::AcceptOne(const SocketPtr &sock, struct sockaddr *address, socklen
         // 使用提取的接口获取IP地址
         peerIp = SocketConnHelper::ExtractIpFromSockAddr(address);
         SocketPtr sock_obj = ArraySet<Socket>::GetInstance().GetItem(fd);
-        if (sock_obj != nullptr && sock_obj->Type() != SocketType::SOCK_TYPE_TCP) {
+        if (sock_obj != nullptr && sock_obj->Type() != SocketProtocol::TCP) {
             UBS_VLOG_TRACE("accept on socket(%d) raw tcp connected fd=%d array set exist", sock->Fd(), fd);
             auto sockBase = RefStaticCastToRaw<SocketBase>(sock_obj);
             /* acceptor_ may already be released after connect finish while a stale socket object
@@ -219,7 +219,7 @@ int Acceptor::AcceptOne(const SocketPtr &sock, struct sockaddr *address, socklen
         };
         std::shared_ptr<UBConnOpsBase> conn_ops;
         Result submit_ret = SocketBase::CreateConnOps(ConnRole::kServer, fd, nullptr, nullptr, addr_tmp, len_tmp,
-                                                      SocketType::SOCK_TYPE_URMA, conn_ops);
+                                                      SocketProtocol::URMA, conn_ops);
         if (submit_ret == UBS_OK) {
             submit_ret = ConnDispatcher::Instance().Submit(fd, addr_tmp, len_tmp, done_cb, conn_ops);
         }
@@ -367,7 +367,7 @@ Result Acceptor::DoAccept(int new_fd, const std::string &peerIp)
 
     // TODO；使用 Socket 工厂方法统一创建, create 增加三种create fd透传
     SocketPtr new_socket_obj;
-    ret = SocketBase::Create(new_fd, SocketType::SOCK_TYPE_URMA, new_socket_obj);
+    ret = SocketBase::Create(new_fd, SocketProtocol::URMA, new_socket_obj);
     if (ret != UBS_OK) {
         LibcApi::close(event_fd);
         PROF_END(CORE_ACCEPT, false);

@@ -35,7 +35,7 @@ UBS_API int UB_API_WRAP(socket)(int domain, int type, int protocol)
         return fd;
     }
     SocketPtr socketPtr;
-    SocketType socketType = useUb ? SocketType::SOCK_TYPE_URMA : SocketType::SOCK_TYPE_TCP;
+    SocketProtocol socketType = useUb ? SocketProtocol::URMA : SocketProtocol::TCP;
     Result ret = SocketBase::Create(fd, socketType, socketPtr);
     if (ret != UBS_OK) {
         UBS_VLOG_ERR("CreateSocketFd() failed, fd: %d, ret: %d\n", fd, ret);
@@ -66,7 +66,7 @@ UBS_API int UB_API_WRAP(shutdown)(int fd, int how)
 
     /* URMA socket 半关闭走 Shutdown 虚方法 (post SHUTDOWN / 收发门控); */
     SocketPtr sock = ArraySet<Socket>::GetInstance().GetItem(fd);
-    if (sock.Get() != nullptr && sock->Type() == SocketType::SOCK_TYPE_URMA) {
+    if (sock.Get() != nullptr && sock->Type() == SocketProtocol::URMA) {
         return sock->Shutdown(how);
     }
     return LibcApi::shutdown(fd, how);
@@ -162,7 +162,7 @@ UBS_API int UB_API_WRAP(listen)(int fd, int backlog)
         errno = EBADF;
         return -1;
     }
-    if (sock->Type() == SocketType::SOCK_TYPE_TCP) {
+    if (sock->Type() == SocketProtocol::TCP) {
         return LibcApi::listen(fd, backlog);
     }
     sock->create_type_ = SOCK_CREATE_TYPE_LISTEN;
@@ -212,7 +212,7 @@ UBS_API int UB_API_WRAP(connect)(int fd, const struct sockaddr *address, socklen
     /* 全异步 connect 分流：仅非阻塞 fd、非 TFO、非纯 TCP。TFO 会临时切阻塞，不能污染共享 poll 线程。 */
     bool nonblocking = !SocketConnHelper::IsBlocking(fd);
     bool tfo = (GlobalSetting::UBS_HAND_SHAKE_MODE == UBHandshakeMode::TFO);
-    if (GlobalSetting::ClientAsyncConnectEnabled() && nonblocking && !tfo && sock->Type() != SocketType::SOCK_TYPE_TCP) {
+    if (GlobalSetting::ClientAsyncConnectEnabled() && nonblocking && !tfo && sock->Type() != SocketProtocol::TCP) {
         /* 建链中二次 connect：不重复提交，透传 libc 得到 EALREADY/EISCONN/0（对齐 POSIX） */
         if (sock->State() == SOCK_STAT_CONNECTING) {
             return LibcApi::connect(fd, address, address_len);
@@ -415,7 +415,7 @@ UBS_API int UB_API_WRAP(setsockopt)(int fd, int level, int optname, const void *
     /* SO_LINGER: 传输后端影子配置 (URMA 用于控制 close 行为), 其余 socket 类型透传内核。 */
     if (level == SOL_SOCKET && optname == SO_LINGER) {
         SocketPtr sock = ArraySet<Socket>::GetInstance().GetItem(fd);
-        if (sock != nullptr && sock->Type() == SocketType::SOCK_TYPE_URMA) {
+        if (sock != nullptr && sock->Type() == SocketProtocol::URMA) {
             if (optval == nullptr || optlen < sizeof(struct linger)) {
                 errno = EINVAL;
                 return -1;
@@ -446,7 +446,7 @@ UBS_API int UB_API_WRAP(getsockopt)(int fd, int level, int optname, void *optval
     auto sockBase = RefStaticCastToRaw<SocketBase>(sock);
 
     /* SO_LINGER: URMA 影子配置回读 */
-    if (level == SOL_SOCKET && optname == SO_LINGER && sock->Type() == SocketType::SOCK_TYPE_URMA) {
+    if (level == SOL_SOCKET && optname == SO_LINGER && sock->Type() == SocketProtocol::URMA) {
         if (optval == nullptr || optlen == nullptr || *optlen < sizeof(struct linger)) {
             errno = EINVAL;
             return -1;
@@ -459,7 +459,7 @@ UBS_API int UB_API_WRAP(getsockopt)(int fd, int level, int optname, void *optval
         }
     }
 
-    if (level == SOL_SOCKET && optname == SO_ERROR && sock->Type() == SocketType::SOCK_TYPE_URMA &&
+    if (level == SOL_SOCKET && optname == SO_ERROR && sock->Type() == SocketProtocol::URMA &&
         sock->FdDuplicated()) {
         if (optval == nullptr || optlen == nullptr || *optlen < sizeof(int)) {
             errno = EINVAL;

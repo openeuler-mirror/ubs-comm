@@ -787,16 +787,16 @@ TEST_F(UrmaBackendTest, FactoryCreatesAllOperationObjects)
     DataRxOps *rx = nullptr;
     AcceptorOps *acceptor = nullptr;
     ConnectorOps *connector = nullptr;
-    EXPECT_EQ(UBS_OK, UrmaBackend::CreateTxOps(SocketType::SOCK_TYPE_URMA, socket, tx));
-    EXPECT_EQ(UBS_OK, UrmaBackend::CreateRxOps(SocketType::SOCK_TYPE_URMA, socket, rx));
-    EXPECT_EQ(UBS_OK, UrmaBackend::CreateAcceptorOps(SocketType::SOCK_TYPE_URMA, socket, acceptor));
-    EXPECT_EQ(UBS_OK, UrmaBackend::CreateConnectorOps(SocketType::SOCK_TYPE_URMA, socket, connector));
+    EXPECT_EQ(UBS_OK, UrmaBackend::CreateTxOps(SocketProtocol::URMA, socket, tx));
+    EXPECT_EQ(UBS_OK, UrmaBackend::CreateRxOps(SocketProtocol::URMA, socket, rx));
+    EXPECT_EQ(UBS_OK, UrmaBackend::CreateAcceptorOps(SocketProtocol::URMA, socket, acceptor));
+    EXPECT_EQ(UBS_OK, UrmaBackend::CreateConnectorOps(SocketProtocol::URMA, socket, connector));
     delete tx;
     delete rx;
     delete acceptor;
     delete connector;
     SocketPtr out;
-    EXPECT_EQ(UBS_OK, backend_->CreateSocket(1, SocketType::SOCK_TYPE_URMA, out));
+    EXPECT_EQ(UBS_OK, backend_->CreateSocket(1, SocketProtocol::URMA, out));
 }
 
 TEST_F(UrmaBackendTest, ObjectPoolsInitializeAndUninitialize)

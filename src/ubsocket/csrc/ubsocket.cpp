@@ -264,7 +264,7 @@ void ubsocket_uninit()
      * waits for those CQEs before force-releasing any leftover holds.
      */
     ArraySet<Socket>::GetInstance().ForEach([](int /*fd*/, Socket *sock) {
-        if (sock != nullptr && sock->Type() == SocketType::SOCK_TYPE_URMA) {
+        if (sock != nullptr && sock->Type() == SocketProtocol::URMA) {
             (void)sock->PostCloseToPeer();
         }
     });

@@ -64,7 +64,7 @@ uint32_t NegotiateConnFlag(uint32_t peer_flag)
 void UrmaAcceptorOps::CleanStaleSock(uint64_t stale_conn_id, Socket *cur_sock)
 {
     ArraySet<Socket>::GetInstance().ForEach([&](int stale_fd, Socket *stale_sock) {
-        if (stale_sock == nullptr || stale_sock->Type() != SocketType::SOCK_TYPE_URMA ||
+        if (stale_sock == nullptr || stale_sock->Type() != SocketProtocol::URMA ||
             stale_sock->create_type_ != SOCK_CREATE_TYPE_ACCEPT || stale_sock == cur_sock || stale_fd == cur_sock->Fd()) {
             return;
         }

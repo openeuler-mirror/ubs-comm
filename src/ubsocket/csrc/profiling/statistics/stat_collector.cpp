@@ -91,7 +91,7 @@ bool CollectStat(CLIMessageBuffer &message)
         header.process_start_ticks = std::stoull(field);
         std::vector<StatDataEntry> rows;
         ArraySet<Socket>::GetInstance().ForEach([&](int, Socket *sock) {
-            if (sock->Type() != SocketType::SOCK_TYPE_URMA) {
+            if (sock->Type() != SocketProtocol::URMA) {
                 return;
             }
             auto *urmaSocket = static_cast<UrmaSocket *>(sock);

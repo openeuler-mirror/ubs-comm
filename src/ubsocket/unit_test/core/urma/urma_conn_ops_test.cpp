@@ -291,7 +291,7 @@ static UrmaNegotiateRsp MakeCompatRsp(int ret_code = 0)
     return rsp;
 }
 
-static ock::ubs::Result MockCreateUrmaSocket(int fd, SocketType, SocketPtr &sock)
+static ock::ubs::Result MockCreateUrmaSocket(int fd, SocketProtocol, SocketPtr &sock)
 {
     UrmaSocketPtr created = MakeTestUrmaSocket(fd);
     sock = RefConvert<UrmaSocket, Socket>(created);
@@ -1014,7 +1014,7 @@ TEST_F(UrmaConnOpsTest, DegradeToTcpReplacesRegisteredSocket)
     EXPECT_TRUE(ops->DegradeToTcp());
     auto replacement = ArraySet<Socket>::GetInstance().GetItem(TEST_FD);
     ASSERT_NE(nullptr, replacement.Get());
-    EXPECT_EQ(SocketType::SOCK_TYPE_TCP, replacement->Type());
+    EXPECT_EQ(SocketProtocol::TCP, replacement->Type());
     EXPECT_EQ(SOCK_CREATE_TYPE_CONNECT, replacement->create_type_);
 }
 

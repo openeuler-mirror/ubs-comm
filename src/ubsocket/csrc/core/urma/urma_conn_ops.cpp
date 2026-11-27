@@ -188,7 +188,7 @@ uint64_t UrmaConnOps::IdleTimeoutMs() const
 bool UrmaConnOps::DegradeToTcp(SocketCreateType create_type)
 {
     SocketPtr raw;
-    Result ret = SocketBase::Create(fd_, SocketType::SOCK_TYPE_TCP, raw);
+    Result ret = SocketBase::Create(fd_, SocketProtocol::TCP, raw);
     if (ret != UBS_OK) {
         UBS_VLOG_ERR("UrmaConnOps degrade create raw socket failed, fd: %d, ret: %d\n", fd_, ret);
         return false;
@@ -286,7 +286,7 @@ void UrmaConnOps::CleanStaleSock(uint64_t stale_conn_id)
 {
     /* 对齐同步路径：遍历 ArraySet，清理同 conn_id 的陈旧 URMA accept 连接（本连接尚未注册，无自清理风险） */
     ArraySet<Socket>::GetInstance().ForEach([&](int stale_fd, Socket *stale_sock) {
-        if (stale_sock == nullptr || stale_sock->Type() != SocketType::SOCK_TYPE_URMA ||
+        if (stale_sock == nullptr || stale_sock->Type() != SocketProtocol::URMA ||
             stale_sock->create_type_ != SOCK_CREATE_TYPE_ACCEPT || stale_fd == fd_) {
             return;
         }
@@ -526,7 +526,7 @@ bool UrmaConnOps::EnsureSocketCreated()
     }
 
     SocketPtr created;
-    Result ret = SocketBase::Create(fd_, SocketType::SOCK_TYPE_URMA, created);
+    Result ret = SocketBase::Create(fd_, SocketProtocol::URMA, created);
     int event_fd = (ret == UBS_OK) ? eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC) : -1;
     if (ret != UBS_OK) {
         UBS_VLOG_ERR("UrmaConnOps create urma socket failed, fd: %d, ret: %d\n", fd_, ret);
@@ -569,7 +569,7 @@ Result UrmaConnOps::RegisterSocket()
      * 槽位为空或仍是 accept 时放入的 TCP RawSocket 占位时才允许替换。 */
     SocketPtr current = ArraySet<Socket>::GetInstance().GetItem(fd_);
     if (current.Get() != nullptr && current.Get() != sock_.Get() &&
-        current->Type() != SocketType::SOCK_TYPE_TCP) {
+        current->Type() != SocketProtocol::TCP) {
         registered_.store(false, std::memory_order_release);
         UBS_VLOG_ERR("UrmaConnOps register socket failed, fd(%d) already owned by another ubsocket\n", fd_);
         return UBS_ERROR;

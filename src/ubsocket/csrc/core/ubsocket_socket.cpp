@@ -204,9 +204,9 @@ ssize_t SocketBase::Recv(const SocketPtr &sock, void *buf, size_t len, int flags
     return static_cast<ssize_t>(total);
 }
 
-Result SocketBase::Create(int fd, ock::ubs::SocketType t, SocketPtr &outSocket)
+Result SocketBase::Create(int fd, SocketProtocol t, SocketPtr &outSocket)
 {
-    if (t == SocketType::SOCK_TYPE_TCP) {
+    if (t == SocketProtocol::TCP) {
         auto rawSock = MakeRef<RawSocket>(fd);
         if (rawSock == nullptr) {
             return UBS_MALLOC_FAILED;
@@ -218,7 +218,7 @@ Result SocketBase::Create(int fd, ock::ubs::SocketType t, SocketPtr &outSocket)
     }
 
 #ifdef URMA_DLOPEN_BACKEND_ENABLED
-    if (t == SocketType::SOCK_TYPE_URMA) {
+    if (t == SocketProtocol::URMA) {
         using namespace urma;
         auto urmaSock = MakeRef<UrmaSocket>(fd);
         if (urmaSock == nullptr) {
@@ -289,14 +289,14 @@ Result SocketBase::GenerateSocketCommOps(const SocketPtr &sock)
     return UBS_OK;
 }
 
-Result SocketBase::CreateTxOps(SocketType value, const SocketPtr &sock, DataTxOps *&ops)
+Result SocketBase::CreateTxOps(SocketProtocol value, const SocketPtr &sock, DataTxOps *&ops)
 {
     if (sock == nullptr) {
         return UBS_INVALID_PARAM;
     }
 
 #ifdef URMA_DLOPEN_BACKEND_ENABLED
-    if (value == SocketType::SOCK_TYPE_URMA) {
+    if (value == SocketProtocol::URMA) {
         return urma::UrmaBackend::CreateTxOps(value, sock, ops);
     }
 #endif
@@ -305,14 +305,14 @@ Result SocketBase::CreateTxOps(SocketType value, const SocketPtr &sock, DataTxOp
     return UBS_INVALID_PARAM;
 }
 
-Result SocketBase::CreateRxOps(SocketType value, const SocketPtr &sock, DataRxOps *&ops)
+Result SocketBase::CreateRxOps(SocketProtocol value, const SocketPtr &sock, DataRxOps *&ops)
 {
     if (sock == nullptr) {
         return UBS_INVALID_PARAM;
     }
 
 #ifdef URMA_DLOPEN_BACKEND_ENABLED
-    if (value == SocketType::SOCK_TYPE_URMA) {
+    if (value == SocketProtocol::URMA) {
         return urma::UrmaBackend::CreateRxOps(value, sock, ops);
     }
 #endif
@@ -320,14 +320,14 @@ Result SocketBase::CreateRxOps(SocketType value, const SocketPtr &sock, DataRxOp
     /* invalid type */
     return UBS_INVALID_PARAM;
 }
-Result SocketBase::CreateAcceptorOps(SocketType value, const SocketPtr &sock, AcceptorOps *&acceptorOps)
+Result SocketBase::CreateAcceptorOps(SocketProtocol value, const SocketPtr &sock, AcceptorOps *&acceptorOps)
 {
     if (sock == nullptr) {
         return UBS_INVALID_PARAM;
     }
 
 #ifdef URMA_DLOPEN_BACKEND_ENABLED
-    if (value == SocketType::SOCK_TYPE_URMA) {
+    if (value == SocketProtocol::URMA) {
         return urma::UrmaBackend::CreateAcceptorOps(value, sock, acceptorOps);
     }
 #endif
@@ -335,14 +335,14 @@ Result SocketBase::CreateAcceptorOps(SocketType value, const SocketPtr &sock, Ac
     return UBS_INVALID_PARAM;
 }
 
-Result SocketBase::CreateConnectorOps(SocketType value, const SocketPtr &sock, ConnectorOps *&connectorOps)
+Result SocketBase::CreateConnectorOps(SocketProtocol value, const SocketPtr &sock, ConnectorOps *&connectorOps)
 {
     if (sock == nullptr) {
         return UBS_INVALID_PARAM;
     }
 
 #ifdef URMA_DLOPEN_BACKEND_ENABLED
-    if (value == SocketType::SOCK_TYPE_URMA) {
+    if (value == SocketProtocol::URMA) {
         return urma::UrmaBackend::CreateConnectorOps(value, sock, connectorOps);
     }
 #endif
@@ -351,10 +351,10 @@ Result SocketBase::CreateConnectorOps(SocketType value, const SocketPtr &sock, C
 }
 
 Result SocketBase::CreateConnOps(ConnRole role, int fd, const SocketPtr &sock, const ConnectorOpsPtr &connector_ops,
-                                 const struct sockaddr &addr, socklen_t addr_len, SocketType t,
+                                 const struct sockaddr &addr, socklen_t addr_len, SocketProtocol t,
                                  std::shared_ptr<UBConnOpsBase> &ops)
 {
-    if (t != SocketType::SOCK_TYPE_URMA) {
+    if (t != SocketProtocol::URMA) {
         UBS_VLOG_ERR("CreateConnOps unsupported socket type: %d\n", static_cast<int>(t));
         return UBS_INVALID_PARAM;
     }
@@ -453,7 +453,7 @@ void SocketBase::RegisterPendingEpollAdd()
      * 时才允许注册, 否则会把上一个连接的事件类型/应用数据落到新连接的 fd 上。 */
     SocketPtr current = ArraySet<Socket>::GetInstance().GetItem(raw_socket_);
     if (UNLIKELY(current.Get() != static_cast<Socket *>(this))) {
-        if (current.Get() == nullptr || current->Type() != SocketType::SOCK_TYPE_TCP) {
+        if (current.Get() == nullptr || current->Type() != SocketProtocol::TCP) {
             UBS_VLOG_WARN("skip pending epoll add, fd(%d) no longer maps to this socket, current: %p\n", raw_socket_,
                           static_cast<void *>(current.Get()));
             return;

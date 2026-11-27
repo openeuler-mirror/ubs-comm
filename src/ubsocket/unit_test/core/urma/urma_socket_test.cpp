@@ -145,7 +145,7 @@ TEST_F(UrmaSocketTest, Construct_Destruct_NoCrash)
 {
     UrmaSocket sock(TEST_FD);
     EXPECT_EQ(TEST_FD, sock.Fd());
-    EXPECT_EQ(SocketType::SOCK_TYPE_URMA, sock.Type());
+    EXPECT_EQ(SocketProtocol::URMA, sock.Type());
 }
 
 TEST_F(UrmaSocketTest, InitBufs_AllocateFail_ReturnsMallocFailed)

@@ -861,7 +861,7 @@ void UrmaBackend::HandleErrorCqe(urma_cr_t *cr)
     }
 
     auto sock = ArraySet<Socket>::GetInstance().GetItem(sock_fd);
-    if (UNLIKELY(sock == nullptr || sock->Type() != SocketType::SOCK_TYPE_URMA)) {
+    if (UNLIKELY(sock == nullptr || sock->Type() != SocketProtocol::URMA)) {
         /* pending-close hold */
         if (sock == nullptr) {
             ReleasePendingClose(sock_fd);
@@ -971,7 +971,7 @@ Result UrmaBackend::HandleCqe(uint32_t flags, int cr_count, urma_cr_t *cr)
                 auto seq_no = cr_context.seq_no;
                 UBS_VLOG_TRACE("send side cqe user ctx(0x%lx) socket(%d) seq_no(%u)", cr[i].user_ctx, sock_fd, seq_no);
                 auto sock = ArraySet<Socket>::GetInstance().GetItem(sock_fd);
-                if (UNLIKELY(sock == nullptr || sock->Type() != SocketType::SOCK_TYPE_URMA)) {
+                if (UNLIKELY(sock == nullptr || sock->Type() != SocketProtocol::URMA)) {
                     LogInvalidFd(sock_fd, sock.Get(), "read_done");
                     continue;
                 }
@@ -1009,7 +1009,7 @@ Result UrmaBackend::HandleCqe(uint32_t flags, int cr_count, urma_cr_t *cr)
                 fd = static_cast<int>(cr_context.fd);
             }
             auto sock = ArraySet<Socket>::GetInstance().GetItem(fd);
-            if (UNLIKELY(sock == nullptr || sock->Type() != SocketType::SOCK_TYPE_URMA)) {
+            if (UNLIKELY(sock == nullptr || sock->Type() != SocketProtocol::URMA)) {
                 LogInvalidFd(fd, sock.Get(), "recv_imm");
                 continue;
             }
@@ -1051,12 +1051,12 @@ Result UrmaBackend::HandleCqe(uint32_t flags, int cr_count, urma_cr_t *cr)
     return UBS_OK;
 }
 
-Result UrmaBackend::CreateSocket(int fd, SocketType t, SocketPtr &outSocket) noexcept
+Result UrmaBackend::CreateSocket(int fd, SocketProtocol t, SocketPtr &outSocket) noexcept
 {
     return UBS_OK;
 }
 
-Result UrmaBackend::CreateTxOps(SocketType value, const SocketPtr &sock, DataTxOps *&ops) noexcept
+Result UrmaBackend::CreateTxOps(SocketProtocol value, const SocketPtr &sock, DataTxOps *&ops) noexcept
 {
     /* Plan strategy assembly point: THRESHOLD = threshold splitting, MERGE = mini-block merge,
      * COMPOSE = mixed inline/descriptor messages. AUTO (the default) is selected per writev in
@@ -1083,7 +1083,7 @@ Result UrmaBackend::CreateTxOps(SocketType value, const SocketPtr &sock, DataTxO
     return UBS_OK;
 }
 
-Result UrmaBackend::CreateRxOps(SocketType value, const SocketPtr &sock, DataRxOps *&ops) noexcept
+Result UrmaBackend::CreateRxOps(SocketProtocol value, const SocketPtr &sock, DataRxOps *&ops) noexcept
 {
     auto *urma_sock = RefStaticCastToRaw<UrmaSocket>(sock);
     auto rx_ops = new (std::nothrow) UrmaRxOps(sock->raw_socket_, urma_sock->SockGeneration());
@@ -1096,7 +1096,7 @@ Result UrmaBackend::CreateRxOps(SocketType value, const SocketPtr &sock, DataRxO
     return UBS_OK;
 }
 
-Result UrmaBackend::CreateAcceptorOps(SocketType value, const SocketPtr &sock, AcceptorOps *&ops) noexcept
+Result UrmaBackend::CreateAcceptorOps(SocketProtocol value, const SocketPtr &sock, AcceptorOps *&ops) noexcept
 {
     (void)value;
     auto tmp_ops = new (std::nothrow) UrmaAcceptorOps(sock->raw_socket_);
@@ -1109,7 +1109,7 @@ Result UrmaBackend::CreateAcceptorOps(SocketType value, const SocketPtr &sock, A
     return UBS_OK;
 }
 
-Result UrmaBackend::CreateConnectorOps(SocketType value, const SocketPtr &sock, ConnectorOps *&ops) noexcept
+Result UrmaBackend::CreateConnectorOps(SocketProtocol value, const SocketPtr &sock, ConnectorOps *&ops) noexcept
 {
     auto tmp_ops = new (std::nothrow) UrmaConnectorOps(sock->raw_socket_);
     if (UNLIKELY(tmp_ops == nullptr)) {

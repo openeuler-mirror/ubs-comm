@@ -43,7 +43,7 @@ TracePrintThread::~TracePrintThread()
         thread_.join();
     }
     ArraySet<Socket>::GetInstance().ForEach([](int, Socket *sock) {
-        if (sock == nullptr || sock->Type() == SocketType::SOCK_TYPE_TCP) {
+        if (sock == nullptr || sock->Type() == SocketProtocol::TCP) {
             return;
         }
     });
@@ -90,7 +90,7 @@ void TracePrintThread::DrainAllSockets()
 {
     int socket_count = 0;
     ArraySet<Socket>::GetInstance().ForEach([&socket_count](int, Socket *sock) {
-        if (sock == nullptr || sock->Type() == SocketType::SOCK_TYPE_TCP) {
+        if (sock == nullptr || sock->Type() == SocketProtocol::TCP) {
             return;
         }
         socket_count++;
