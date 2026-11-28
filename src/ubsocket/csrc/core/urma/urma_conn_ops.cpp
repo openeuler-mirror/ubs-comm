@@ -204,10 +204,29 @@ bool UrmaConnOps::DegradeToTcp(SocketCreateType create_type)
     return true;
 }
 
+ConnStageResult UrmaConnOps::ServerDegradeToTcp()
+{
+    if (!degradable_) {
+        return ConnStageResult::kFailed;
+    }
+    if (!DegradeToTcp(SOCK_CREATE_TYPE_ACCEPT)) {
+        UBS_VLOG_ERR("UrmaConnOps degrade to TCP failed, fd: %d\n", fd_);
+        return ConnStageResult::kFailed;
+    }
+    state_.store(ConnState::kConnEstablished, std::memory_order_release);
+    if (sock_ != nullptr) {
+        OnConnCleanup();
+    }
+    if (was_blocking_) {
+        SocketConnHelper::SetBlocking(fd_);
+    }
+    return ConnStageResult::kDone;
+}
+
 void UrmaConnOps::OnConnDone()
 {
     if (role_ != ConnRole::kClient) {
-        return; /* Server 的 ESTABLISHED/blocking 收尾在 DoWaitPeerAck 内联完成 */
+        return; /* Server ESTABLISHED/blocking finalization is inline in DoWaitPeerAck or the degrade branch */
     }
     if (sock_ == nullptr) {
         return;
@@ -807,8 +826,19 @@ ConnStageResult UrmaConnOps::DoWaitPeerRes()
     Result import_ret = ImportPeerAndStageAck();
     if (import_ret != UBS_OK) {
         UBS_VLOG_WARN("UrmaConnOps ImportPeerAndStageAck failed, fd: %d, ret: %d\n", fd_, import_ret);
-        MarkFailure(ECONNREFUSED, IsDegradable(import_ret) || (urma_sock_ != nullptr && urma_sock_->DegradeEnable()));
-        return ConnStageResult::kFailed;
+        /* Only record the request here: TCP may be delivered only after both ACKs are exchanged, so a timeout
+         * in kWaitPeerAck must still report a connection failure to the caller. */
+        MarkFailure(ECONNREFUSED, false);
+        degrade_requested_ = IsDegradable(import_ret) || (urma_sock_ != nullptr && urma_sock_->DegradeEnable());
+        /* Notify the peer and drain both ACKs before exposing a raw TCP socket to the application. */
+        Result ack_ret = import_ret;
+        if (degrade_requested_) {
+            ack_ret |= UBS_DEGRADABLE_MASK;
+        }
+        StageControl(&ack_ret, sizeof(ack_ret));
+        import_remote_failed_ = true;
+        state_.store(ConnState::kWaitPeerAck, std::memory_order_release);
+        return ConnStageResult::kPending;
     }
     state_.store(ConnState::kWaitPeerAck, std::memory_order_release);
     return ConnStageResult::kPending; /* 下一阶段由后续 POLLOUT（续发 ack）驱动 */
@@ -830,13 +860,27 @@ ConnStageResult UrmaConnOps::DoWaitPeerAck()
         return ConnStageResult::kFailed;
     }
 
-    Result peer_ack = UBS_OK; /* peer_ret 只校验字节数，值不参与判定（与同步路径一致） */
+    Result peer_ack = UBS_OK;
     int recv_ret = RecvFixedRaw(&peer_ack, sizeof(peer_ack));
     if (recv_ret == 0) {
         return ConnStageResult::kPending;
     }
     if (recv_ret < 0) {
         MarkFailure(ECONNREFUSED, false);
+        return ConnStageResult::kFailed;
+    }
+
+    /* Both ACKs are consumed before degradation, so no control bytes leak into subsequent TCP data. */
+    if (import_remote_failed_ || peer_ack != UBS_OK) {
+        if (import_remote_failed_) {
+            /* Both ACKs are now exchanged: only here may the requested degradation deliver TCP. */
+            degradable_ = degrade_requested_;
+        } else {
+            MarkFailure(ECONNREFUSED, IsDegradable(peer_ack) && urma_sock_ != nullptr && urma_sock_->DegradeEnable());
+        }
+        if (role_ == ConnRole::kServer) {
+            return ServerDegradeToTcp();
+        }
         return ConnStageResult::kFailed;
     }
 

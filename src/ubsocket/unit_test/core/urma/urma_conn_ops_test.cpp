@@ -22,6 +22,7 @@
 #include "common/ubsocket_global_setting.h"
 #include "common/ubsocket_lock.h"
 #include "common/ubsocket_version.h"
+#include "core/ubsocket_raw_socket.h"
 #include "core/ubsocket_socket_helper.h"
 #include "core/urma/urma_backend.h"
 #include "core/urma/urma_conn_ops.h"
@@ -291,8 +292,14 @@ static UrmaNegotiateRsp MakeCompatRsp(int ret_code = 0)
     return rsp;
 }
 
-static ock::ubs::Result MockCreateUrmaSocket(int fd, SocketProtocol, SocketPtr &sock)
+static ock::ubs::Result MockCreateSocket(int fd, SocketProtocol protocol, SocketPtr &sock)
 {
+    if (protocol == SocketProtocol::TCP) {
+        auto raw = MakeRef<RawSocket>(fd);
+        raw->State(SOCK_STAT_RAW_ESTABLISHED);
+        sock = RefConvert<RawSocket, Socket>(raw);
+        return UBS_OK;
+    }
     UrmaSocketPtr created = MakeTestUrmaSocket(fd);
     sock = RefConvert<UrmaSocket, Socket>(created);
     return UBS_OK;
@@ -714,7 +721,7 @@ TEST_F(UrmaConnOpsTest, ServerDoWaitNegotiate_HappySkipsMaskedPathAndStagesLocal
     PushSendOk();
 
     MOCKER(eventfd).stubs().will(returnValue(TEST_EVENT_FD));
-    MOCKER_CPP(&SocketBase::Create).stubs().will(invoke(MockCreateUrmaSocket));
+    MOCKER_CPP(&SocketBase::Create).stubs().will(invoke(MockCreateSocket));
     MOCKER_CPP(&SocketBase::GenerateSocketCommOps).stubs().will(returnValue(static_cast<ock::ubs::Result>(UBS_OK)));
     MOCKER_CPP(&UrmaSocket::CreateUrmaResources).stubs().will(returnValue(static_cast<ock::ubs::Result>(UBS_OK)));
     MOCKER_CPP(&UrmaSocket::BuildLocalSegExInfo).stubs().will(returnValue(static_cast<ock::ubs::Result>(UBS_OK)));
@@ -792,11 +799,12 @@ TEST_F(UrmaConnOpsTest, DoWaitPeerRes_RecvError_ReturnsFailed)
     EXPECT_EQ(ECONNREFUSED, ops->FailureErrno());
 }
 
-TEST_F(UrmaConnOpsTest, DoWaitPeerRes_ImportPeerFails_ReturnsFailed)
+TEST_F(UrmaConnOpsTest, DoWaitPeerRes_ImportPeerFails_StagesFailureAck)
 {
     SocketPtr sock_ptr;
     ConnectorOpsPtr conn_ops;
     auto ops = MakeClientOps(sock_ptr, conn_ops);
+    RefStaticCastToRaw<UrmaSocket>(sock_ptr)->SetSocketFlags(URMA_SOCKET_MASK_DEGRADE);
     ops->state_.store(ConnState::kWaitPeerRes, std::memory_order_release);
     ops->StageControl("seg", 3);
     UrmaSockSegExInfo peer = {};
@@ -807,7 +815,16 @@ TEST_F(UrmaConnOpsTest, DoWaitPeerRes_ImportPeerFails_ReturnsFailed)
     auto tmp_context_pool = MakeRef<UrmaContextPool>();
     MOCKER_CPP(&UrmaBackend::GetContextPoll).stubs().will(returnValue(tmp_context_pool));
 
-    EXPECT_EQ(ConnStageResult::kFailed, ops->Execute(1000));
+    EXPECT_EQ(ConnStageResult::kPending, ops->Execute(1000));
+    EXPECT_EQ(ConnState::kWaitPeerAck, ops->State());
+    EXPECT_TRUE(ops->import_remote_failed_);
+    EXPECT_TRUE(ops->degrade_requested_);
+    /* Peer ACK not received yet: TCP must not be marked deliverable */
+    EXPECT_FALSE(ops->degradable_);
+    ASSERT_EQ(sizeof(ock::ubs::Result), ops->pending_send_buf_.size());
+    ock::ubs::Result staged = 0;
+    memcpy(&staged, ops->pending_send_buf_.data(), sizeof(staged));
+    EXPECT_NE(0u, static_cast<uint32_t>(staged) & UBS_DEGRADABLE_MASK);
     EXPECT_FALSE(ops->peer_imported_.load());
     GlobalMockObject::verify();
 }
@@ -833,6 +850,38 @@ TEST_F(UrmaConnOpsTest, ServerDoWaitPeerRes_Happy_RegistersAndStagesAck)
     EXPECT_TRUE(ops->peer_imported_.load());
     EXPECT_FALSE(ops->pending_send_buf_.empty()); /* ack 已暂存 */
     EXPECT_NE(nullptr, ArraySet<Socket>::GetInstance().GetItem(TEST_FD).Get());
+    GlobalMockObject::verify();
+}
+
+TEST_F(UrmaConnOpsTest, ServerImportFailure_CompletesAckExchangeBeforeDegrade)
+{
+    auto ops = MakeServerOps();
+    ops->state_.store(ConnState::kWaitPeerRes, std::memory_order_release);
+    ops->sock_ = RefConvert<UrmaSocket, Socket>(MakeTestUrmaSocket());
+    ops->urma_sock_ = RefStaticCastToRaw<UrmaSocket>(ops->sock_);
+    ops->urma_sock_->SetSocketFlags(URMA_SOCKET_MASK_DEGRADE);
+    ops->StageControl("seg", 3);
+    UrmaSockSegExInfo peer = {};
+    PushSendOk(3);
+    PushRecvData(&peer, sizeof(peer));
+    MOCKER_CPP(&UrmaSocket::ImportPeerSegments).stubs().will(returnValue(static_cast<ock::ubs::Result>(UBS_ERROR)));
+    MOCKER_CPP(&UrmaSocket::DestroyUrmaResources).stubs();
+    auto tmp_context_pool = MakeRef<UrmaContextPool>();
+    MOCKER_CPP(&UrmaBackend::GetContextPoll).stubs().will(returnValue(tmp_context_pool));
+
+    EXPECT_EQ(ConnStageResult::kPending, ops->Execute(1000));
+    EXPECT_EQ(ConnState::kWaitPeerAck, ops->State());
+    EXPECT_TRUE(ops->import_remote_failed_);
+    ASSERT_TRUE(ops->registered_.load());
+
+    ock::ubs::Result peer_ack = UBS_OK;
+    PushSendOk(sizeof(ock::ubs::Result));
+    PushRecvData(&peer_ack, sizeof(peer_ack));
+    EXPECT_EQ(ConnStageResult::kDone, ops->Execute(1000));
+    EXPECT_TRUE(ops->pending_send_buf_.empty());
+    auto raw = RefDynamicCast<RawSocket>(ArraySet<Socket>::GetInstance().GetItem(TEST_FD));
+    ASSERT_NE(nullptr, raw.Get());
+    EXPECT_EQ(SOCK_CREATE_TYPE_ACCEPT, raw->create_type_);
     GlobalMockObject::verify();
 }
 
@@ -862,6 +911,93 @@ TEST_F(UrmaConnOpsTest, DoWaitPeerAck_RecvError_ReturnsFailed)
     PushRecvError(ECONNRESET);
 
     EXPECT_EQ(ConnStageResult::kFailed, ops->Execute(1000));
+}
+
+TEST_F(UrmaConnOpsTest, ClientDoWaitPeerAck_PeerFailure_MarksDegradable)
+{
+    SocketPtr sock_ptr;
+    ConnectorOpsPtr conn_ops;
+    auto ops = MakeClientOps(sock_ptr, conn_ops);
+    ops->state_.store(ConnState::kWaitPeerAck, std::memory_order_release);
+    RefStaticCastToRaw<UrmaSocket>(sock_ptr)->SetSocketFlags(URMA_SOCKET_MASK_DEGRADE);
+    ock::ubs::Result peer_ack = UBS_TCP_EXCHANGE | UBS_DEGRADABLE_MASK;
+    PushSendOk();
+    PushRecvData(&peer_ack, sizeof(peer_ack));
+
+    EXPECT_EQ(ConnStageResult::kFailed, ops->Execute(1000));
+    EXPECT_TRUE(ops->degradable_);
+    EXPECT_EQ(ECONNREFUSED, ops->FailureErrno());
+    EXPECT_EQ(ConnState::kWaitPeerAck, ops->State());
+}
+
+TEST_F(UrmaConnOpsTest, ClientImportFailure_PeerAckExchanged_MarksDegradable)
+{
+    SocketPtr sock_ptr;
+    ConnectorOpsPtr conn_ops;
+    auto ops = MakeClientOps(sock_ptr, conn_ops);
+    ops->state_.store(ConnState::kWaitPeerAck, std::memory_order_release);
+    ops->SetFailureErrno(ECONNREFUSED); /* as recorded by DoWaitPeerRes before waiting for the peer ACK */
+    ops->import_remote_failed_ = true;
+    ops->degrade_requested_ = true;
+    ock::ubs::Result peer_ack = UBS_OK;
+    PushRecvData(&peer_ack, sizeof(peer_ack));
+
+    EXPECT_EQ(ConnStageResult::kFailed, ops->Execute(1000));
+    EXPECT_TRUE(ops->degradable_);
+    EXPECT_EQ(ECONNREFUSED, ops->FailureErrno());
+    EXPECT_EQ(ConnState::kWaitPeerAck, ops->State());
+}
+
+TEST_F(UrmaConnOpsTest, ClientImportFailure_MissingPeerAck_TimeoutFailsWithoutTcpDelivery)
+{
+    SocketPtr sock_ptr;
+    ConnectorOpsPtr conn_ops;
+    auto ops = MakeClientOps(sock_ptr, conn_ops);
+    ops->state_.store(ConnState::kWaitPeerAck, std::memory_order_release);
+    ops->import_remote_failed_ = true;
+    ops->degrade_requested_ = true;
+
+    /* Peer ACK never arrives: recv returns EAGAIN and the connection stays in kWaitPeerAck */
+    EXPECT_EQ(ConnStageResult::kPending, ops->Execute(1000));
+    EXPECT_FALSE(ops->degradable_);
+
+    /* Reactor idle timeout: SetFailureErrno then OnConnFailed must report failure, not deliver TCP */
+    ops->SetFailureErrno(ETIMEDOUT);
+    MOCKER_CPP(&UrmaSocket::DestroyUrmaResources).stubs();
+    ops->OnConnFailed();
+
+    auto *sock_base = RefStaticCastToRaw<SocketBase>(sock_ptr);
+    EXPECT_EQ(ETIMEDOUT, sock_base->connect_error_.load());
+    EXPECT_EQ(SOCK_STAT_CLOSE, sock_ptr->State());
+    /* No RawSocket delivered: the fd slot must not be replaced */
+    EXPECT_EQ(nullptr, ArraySet<Socket>::GetInstance().GetItem(TEST_FD).Get());
+    GlobalMockObject::verify();
+}
+
+TEST_F(UrmaConnOpsTest, ClientImportFailure_PartialPeerAck_TimeoutFailsWithoutTcpDelivery)
+{
+    SocketPtr sock_ptr;
+    ConnectorOpsPtr conn_ops;
+    auto ops = MakeClientOps(sock_ptr, conn_ops);
+    ops->state_.store(ConnState::kWaitPeerAck, std::memory_order_release);
+    ops->import_remote_failed_ = true;
+    ops->degrade_requested_ = true;
+    uint16_t partial_ack = 0;
+    PushRecvData(&partial_ack, sizeof(partial_ack));
+
+    /* Only half of the ACK arrives: still kPending and degradation stays uncommitted */
+    EXPECT_EQ(ConnStageResult::kPending, ops->Execute(1000));
+    EXPECT_FALSE(ops->degradable_);
+
+    ops->SetFailureErrno(ETIMEDOUT);
+    MOCKER_CPP(&UrmaSocket::DestroyUrmaResources).stubs();
+    ops->OnConnFailed();
+
+    auto *sock_base = RefStaticCastToRaw<SocketBase>(sock_ptr);
+    EXPECT_EQ(ETIMEDOUT, sock_base->connect_error_.load());
+    EXPECT_EQ(SOCK_STAT_CLOSE, sock_ptr->State());
+    EXPECT_EQ(nullptr, ArraySet<Socket>::GetInstance().GetItem(TEST_FD).Get());
+    GlobalMockObject::verify();
 }
 
 TEST_F(UrmaConnOpsTest, ClientDoWaitPeerAck_Happy_CommitsAndReturnsDone)
