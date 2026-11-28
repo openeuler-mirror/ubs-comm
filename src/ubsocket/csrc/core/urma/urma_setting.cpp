@@ -96,7 +96,7 @@ uint32_t UrmaSetting::UBS_CONNECTS_BUF_DEFAULT_KB = 64;
 bool UrmaSetting::UBS_SEND_BUF_LAZY_ALLOC = false;
 uint32_t UrmaSetting::UBS_SEND_BUF_IDLE_RELEASE_SEC = 3;
 uint32_t UrmaSetting::UBS_INLINE_DATA_THRESHOLD =
-    4096; /* inline budget in bytes (incl. header); effective dispatch threshold = value - URMA_INLINE_MESSAGE_CTRL_COST (default 4096-24=4072) */
+    6144; /* inline budget in bytes (incl. header); effective dispatch threshold = value - URMA_INLINE_MESSAGE_CTRL_COST (default 6144-24=6120) */
 uint32_t UrmaSetting::UBS_WRITE_LARGE_THRESHOLD =
     64; /* large-iov batching threshold in ThresholdTxPlanBuilder; 0 = flush each large iov individually */
 uint32_t UrmaSetting::UBS_WRITE_SMALL_THRESHOLD =
@@ -220,7 +220,7 @@ void UrmaSetting::AddRules()
                                {ENV_URMA_SEND_BUF_IDLE_RELEASE_SEC, false, 0, 86400},
                                {ENV_UBS_JFS_ERR_TIMEOUT, false, 0, 31},
                                {ENV_URMA_LINK_PRIORITY, false, UBSOCKET_LINK_PRIORITY_NOT_SET, URMA_MAX_PRIORITY},
-                               {ENV_UBS_INLINE_DATA_THRESHOLD, false, 256, 4096},
+                               {ENV_UBS_INLINE_DATA_THRESHOLD, false, 256, 8192},
                                {ENV_URMA_WRITE_LARGE_THRESHOLD, false, 0, 1024},
                                {ENV_URMA_WRITE_SMALL_THRESHOLD, false, 1, 32},
                                {ENV_UBS_COMPOSE_SEND_BUF_UNITS, false, 1, 511},
