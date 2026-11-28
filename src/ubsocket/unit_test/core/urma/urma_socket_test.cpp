@@ -64,6 +64,22 @@ static UrmaJetty *dummy_jetty_ = nullptr;      /* 文件级: 供匿名 namespace
 static UrmaDedicatedJettyPtr dummy_dedicated_; /* dummy 物理 jetty 的 wrapper */
 static urma_target_seg_t g_test_seg{};         /* 供 lazy/eager send 分配 UT 使用 */
 
+/* 显式验证懒分配语义的用例不依赖进程默认值；作用域退出即恢复，断言失败也不污染后续用例 */
+class ScopedLazySendAlloc {
+public:
+    explicit ScopedLazySendAlloc(bool enabled) : saved_(UrmaSetting::UBS_SEND_BUF_LAZY_ALLOC)
+    {
+        UrmaSetting::UBS_SEND_BUF_LAZY_ALLOC = enabled;
+    }
+    ~ScopedLazySendAlloc()
+    {
+        UrmaSetting::UBS_SEND_BUF_LAZY_ALLOC = saved_;
+    }
+
+private:
+    bool saved_;
+};
+
 /* all-tiny compose batches never dereference the pool; a non-null pointer passes
  * Build's pool check */
 UrmaIoBufferPool g_composePool;
@@ -162,6 +178,7 @@ TEST_F(UrmaSocketTest, InitBufs_AllocateFail_ReturnsMallocFailed)
 /* 建链只申请 recv 缓冲, send 缓冲延迟到首次写再申请 */
 TEST_F(UrmaSocketTest, InitBufs_AllocatesRecvOnly_SendBufferLazy)
 {
+    ScopedLazySendAlloc lazy(true);
     MOCKER_CPP(&UrmaIoBufferPool::direct_allocate).stubs().will(invoke(MockDirectAllocate));
     MOCKER_CPP(&UrmaIoBufferPool::direct_release).stubs().will(invoke(MockDirectRelease));
     MOCKER_CPP(&UrmaBackend::GetAllocator).stubs().will(returnValue(&g_composePool));
@@ -217,6 +234,7 @@ TEST_F(UrmaSocketTest, EnsureSendBuf_WithoutContext_Fails)
 /* 空闲超过 UBS_SEND_BUF_IDLE_RELEASE_SEC 后回收 send 缓冲并清空指针 */
 TEST_F(UrmaSocketTest, MaybeReleaseIdleSendBuf_ReclaimsIdleSendRing)
 {
+    ScopedLazySendAlloc lazy(true);
     MOCKER_CPP(&UrmaBackend::GetAllocator).stubs().will(returnValue(&g_composePool));
     MOCKER_CPP(&UrmaIoBufferPool::direct_release).stubs().will(invoke(MockDirectRelease));
     auto sock = MakeRef<UrmaSocket>(TEST_FD);
@@ -247,6 +265,7 @@ TEST_F(UrmaSocketTest, MaybeReleaseIdleSendBuf_ReclaimsIdleSendRing)
 /* 未达到空闲窗口 (或仍有在途占用) 时不回收 */
 TEST_F(UrmaSocketTest, MaybeReleaseIdleSendBuf_KeepsRecentOrInFlightRing)
 {
+    ScopedLazySendAlloc lazy(true);
     MOCKER_CPP(&UrmaBackend::GetAllocator).stubs().will(returnValue(&g_composePool));
     MOCKER_CPP(&UrmaIoBufferPool::direct_release).stubs().will(invoke(MockDirectRelease));
     auto sock = MakeRef<UrmaSocket>(TEST_FD);
@@ -663,8 +682,8 @@ TEST_F(UrmaSocketTest, ReleasePendingTxMsgsRestoresDeferredSlotsBeforeWalk)
     constexpr uint64_t deferredOffset = 65536;
     UrmaSocket sock(TEST_FD);
     /* UrmaSockContinuousBuf takes ownership of the ring (deleted in ~UrmaSockContinuousBuf) */
-    AttachSendCtx(&sock, new UrmaSockContinuousBuf(new UrmaSockRingBuf(capacity),
-                                                   reinterpret_cast<uintptr_t>(g_mock_buf)),
+    AttachSendCtx(&sock,
+                  new UrmaSockContinuousBuf(new UrmaSockRingBuf(capacity), reinterpret_cast<uintptr_t>(g_mock_buf)),
                   reinterpret_cast<uintptr_t>(g_mock_buf));
 
     /* [0, 64KB): post-ack idle slots (user_ctx=0, valid message_size) — must be skipped */

@@ -188,6 +188,9 @@ protected:
         UrmaSetting::Init();
         savedTxPlanMode_ = UrmaSetting::UBS_TX_PLAN_MODE;
         UrmaSetting::UBS_TX_PLAN_MODE = TxPlanMode::THRESHOLD;
+        savedInlineThreshold_ = UrmaSetting::UBS_INLINE_DATA_THRESHOLD;
+        /* 本 fixture 的 iov 尺寸(1500/4096)按 2048B 预算设计，固定开关避免默认值变化改变用例语义 */
+        UrmaSetting::UBS_INLINE_DATA_THRESHOLD = 2048;
         /* Limiter disabled by default: only the TX FC cases opt in through Init(). */
         UrmaFcTxCreditLimiter::Instance().Init(false, 0, nullptr);
         g_txFcNotifies = 0;
@@ -220,6 +223,7 @@ protected:
         UrmaApi::urma_post_jetty_send_wr_ptr = nullptr;
         UrmaApi::urma_post_jetty_recv_wr_ptr = nullptr;
         UrmaSetting::UBS_TX_PLAN_MODE = savedTxPlanMode_;
+        UrmaSetting::UBS_INLINE_DATA_THRESHOLD = savedInlineThreshold_;
         UrmaFcTxCreditLimiter::Instance().Deactivate();
         UrmaFcTxCreditLimiter::Instance().Init(false, 0, nullptr);
         if (dummy_jetty_ != nullptr) {
@@ -269,6 +273,7 @@ protected:
     UrmaJetty *dummy_jetty_ = nullptr;
     UrmaDedicatedJettyPtr dummy_dedicated_{nullptr};
     TxPlanMode savedTxPlanMode_ = TxPlanMode::MERGE;
+    uint32_t savedInlineThreshold_ = 0;
 };
 
 TEST_F(UrmaTxOpsTest, WriteV_InvalidIovcnt_ReturnsZero)
@@ -382,7 +387,7 @@ TEST_F(UrmaTxOpsTest, WriteV_LargeIo_Success)
     UrmaTxOps tx(TEST_FD);
     auto sock = MakeTestSocket();
 
-    /* 数据量需超过内联阈值(UBS_INLINE_DATA_THRESHOLD 默认 2048，有效 2048-24=2024B)才走 PRE_WRITE 大 IO 路径 */
+    /* 本 fixture 固定阈值 2048B(有效 2024B)，4096B 才走 PRE_WRITE 大 IO 路径 */
     const size_t data_len = 4096;
     char *data = AllocIoBlock();
     memset(data, 'X', data_len);
