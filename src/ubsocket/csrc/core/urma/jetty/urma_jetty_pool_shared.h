@@ -38,6 +38,16 @@ public:
 
     void ReleaseJetty(const UrmaAbstractJettyPtr &jetty) noexcept override;
 
+    /*
+     * Shared conn-buf recv-page helpers. The jfr_index is ReceiverCRContext.with_buf.jfr_index;
+     * buf_index is the global recv page index inside IntermediateBufPool.
+     */
+    bool ResolveRecvPage(uint32_t jfr_index, uint32_t buf_index, void *&page) noexcept;
+    bool RepostRecvPage(uint32_t jfr_index, uint32_t buf_index) noexcept;
+    void ReleaseRecvPage(uint32_t buf_index) noexcept;
+    bool RepostCtrlRecv(const UrmaJettyPtr &ctrl_jetty, const UrmaContextPtr &ctx) noexcept;
+    uint32_t GetRecvPageSize() const noexcept;
+
 private:
     /**
      * @brief Effective send pJetty count given the requested pool size and the ctx count
@@ -75,6 +85,10 @@ private:
      * not ready or posting failed on any recv jetty
      */
     Result PrefillRxWr() noexcept;
+    Result PrefillConnBufRxWr() noexcept;
+
+    bool PostBufferedRecv(const UrmaRecvJettySlot &slot, uint32_t buf_index) noexcept;
+    bool PostEmptyRecv(const UrmaJettyPtr &jetty, const UrmaContextPtr &ctx) noexcept;
 
 private:
     std::mutex mutex_;                  /* protect all members below */
@@ -83,6 +97,7 @@ private:
     uint32_t complete_period_ = 0;      /* one CQE per complete_period_ posts on a send jetty,
                                          * jfs_depth/4, frozen after Init */
     UrmaJettySlotBuckets slot_buckets_; /* send/recv pJetty slots buckets */
+    IntermediateBufPool *conn_buf_pool_ = nullptr; /* global send/recv arena owner (shared conn-buf) */
 };
 } // namespace urma
 } // namespace ubs

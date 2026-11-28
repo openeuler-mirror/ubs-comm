@@ -12,6 +12,7 @@
 #define UBS_COMM_URMA_SOCKET_H
 
 #include <atomic>
+#include <memory>
 #include <mutex>
 #include <string>
 #include <utility>
@@ -20,9 +21,12 @@
 #include "core/ubsocket_socket.h"
 #include "jetty/urma_jetty_abstract.h"
 #include "jetty/urma_jetty_shared.h"
+#include "tx_rx/urma_data_rx_handler.h"
+#include "tx_rx/urma_data_tx_plan.h"
+#include "tx_rx/urma_data_tx_send_buf.h"
+#include "tx_rx/urma_data_ring_buf.h"
 #include "urma_backend.h"
 #include "urma_setting.h"
-#include "urma_socket_buf.h"
 #include "urma_socket_types.h"
 #include "urma_wrapper.h"
 
@@ -72,34 +76,6 @@ ALWAYS_INLINE Result SocketMaskToErrnoFlag(uint32_t conn_flag)
 class UrmaSockBuf;
 class UrmaIoBufferPool;
 
-/*
- * Per-socket send buffer bundle. Published atomically through send_buf_ctx_ so writers and
- * the ACK path read the ring allocator, its base address and its registered target segment
- * as one consistent snapshot; the idle scan swaps it out to reclaim the ring.
- */
-struct SendBufCtx {
-    SendBufCtx(UrmaSockBufPtr &&bf, uintptr_t ad, urma_target_seg_t *sg) noexcept
-        : buf(std::move(bf)),
-          addr(ad),
-          seg(sg),
-          create_time_ns(ubsocket_get_timeNs())
-    {
-    }
-
-    UrmaSockBufPtr buf;            /* owning ring allocator */
-    uintptr_t addr;                /* ring base address */
-    urma_target_seg_t *seg;        /* local target segment backing the ring */
-    const uint64_t create_time_ns; /* bundle creation timestamp (diagnostics) */
-};
-
-union SendBufAddrWithTime {
-    struct {
-        uint64_t timestamp : 16;
-        uint64_t address : 48;
-    } u;
-    uint64_t value{0};
-};
-
 class UrmaSocket : public SocketBase {
 public:
     explicit UrmaSocket(int fd) noexcept;
@@ -112,30 +88,27 @@ public:
     void UnInitialize() noexcept override;
     Result InitBufs(uint32_t buf_kb) noexcept;
 
-    /* Lazily allocated send buffer lifecycle.
-     * The send ring is allocated on the first write (EnsureSendBuf) and reclaimed after
-     * UBS_SEND_BUF_IDLE_RELEASE_SEC of no writes (MaybeReleaseIdleSendBuf, driven by the
-     * keepalive/idle scan thread). */
-    bool EnsureSendBuf(SendBufCtx *&buf_ctx) noexcept;
-    void MaybeReleaseIdleSendBuf(uint64_t now, uint32_t idle_sec) noexcept;
-
-    SendBufCtx *SendCtx() const noexcept
-    {
-        SendBufAddrWithTime addr_with_time;
-        addr_with_time.value = send_buf_ctx_.load(std::memory_order_acquire);
-        return reinterpret_cast<SendBufCtx *>(addr_with_time.u.address);
-    }
-
     /* Local target segment backing the send ring; falls back to the recv segment for the
      * legacy/test single-buffer layout. */
     urma_target_seg_t *SendSeg() const noexcept
     {
-        auto *ctx = SendCtx();
-        return (ctx != nullptr && ctx->seg != nullptr) ? ctx->seg : local_ctrl_target_seg_;
+        return local_ctrl_target_seg_;
+    }
+
+    UrmaSockBuf *SendBuf() const noexcept
+    {
+        return send_buf_.Get();
+    }
+
+    uintptr_t SendBufAddr() const noexcept
+    {
+        return send_buf_addr_;
     }
 
     Result CreateUrmaResources();
     void DestroyUrmaResources();
+    Result BindConnBufResources() noexcept;
+    void ReleaseConnBufResources() noexcept;
 
     Result ExchangeSocketResources(bool send_first = true, ConnRole role = ConnRole::kClient);
 
@@ -171,6 +144,18 @@ public:
             return nullptr;
         }
         return !jetty_->IsDedicated() ? RefStaticCast<UrmaSharedJetty>(jetty_) : nullptr;
+    }
+
+    urma_jetty_id_t SharedCtrlRawJettyId() noexcept
+    {
+        auto shared = SharedJetty();
+        return shared != nullptr ? shared->RawCtrlJettyId() : urma_jetty_id_t();
+    }
+
+    uint32_t SharedCtrlJettyToken() noexcept
+    {
+        auto shared = SharedJetty();
+        return shared != nullptr ? shared->CtrlToken() : 0;
     }
 
     /* CQE 分发入口判活: 仅拦截 jetty_ 为空的场景 (fd 复用后尚未建链的新 socket,
@@ -326,8 +311,7 @@ public:
      * comparison; on failure, log, drop, and return nullptr. expect_refs=true is the
      * data-message path (requires a real pointer), false the inline/ctrl path
      * (requires the sentinel) */
-    UrmaMessageHead *ValidateAckSlot(const WriteImmData &imm, bool expect_refs, uintptr_t &user_ctx_out,
-                                     SendBufCtx *&ctx_out) noexcept;
+    UrmaMessageHead *ValidateAckSlot(const WriteImmData &imm, bool expect_refs, uintptr_t &user_ctx_out) noexcept;
 
     /* Disconnect fallback: when acks no longer arrive, walk the ring's in-flight window
      * to reclaim data-message block_refs */
@@ -407,6 +391,28 @@ public:
         return context_;
     }
 
+    // TODO: 确认方法是否都在使用
+    ConnBufMode GetConnBufMode() const noexcept
+    {
+        return conn_buf_mode_;
+    }
+
+    RxDataHandler *ConnBufRxHandler() noexcept
+    {
+        return rx_data_handler_.get();
+    }
+
+    bool InlineCqeReleaseEnabled() const noexcept
+    {
+        return conn_buf_mode_ == ConnBufMode::SHARED_CONN_BUF &&
+               (peer_conn_buf_caps_ & UBS_CONN_BUF_CAP_INLINE_CQE_RELEASE) != 0;
+    }
+
+    /* Shared small-IO SEND completion: buf_id is carried in SenderCRContext.seq_no. */
+    void HandleInlineSendCompletion(uint32_t buf_id) noexcept;
+    /* Error/flush completion for a shared small-IO send. Idempotent. */
+    void ReleaseInlineSendBuf(uint32_t buf_id) noexcept;
+
     void SetPathInfo(int32_t path_id, int32_t local_active_index) noexcept
     {
         path_id_ = path_id;
@@ -444,9 +450,9 @@ private:
      * across it stalls control posts and, if the waiter is a shared poller/worker, other sockets). */
     struct DetachedUrmaResources {
         UrmaAbstractJettyPtr jetty;
-        SendBufCtx *send_ctx{nullptr};
+        UrmaSockBufPtr send_buf;
         UrmaContextPtr context;
-        void *recv_buffer{nullptr}; /* recv buffer base */
+        void *buffer{nullptr}; /* recv/send contiguous buffer base */
         UrmaIoBufferPool *allocator{nullptr};
     };
     /* Detach under ctrl_mutex_ (fast, O(1)). include_io_buffers=true also detaches the send bundle and
@@ -460,6 +466,9 @@ private:
     void DeferDestroyUrmaResources() noexcept;
     Result DoExchangeSocketResources(bool send_first);
     Result PostShutdownWriteToPeer() noexcept;
+    /* Dedicated mode returns the per-socket recv buffer; shared mode returns the shared
+     * recv arena base without allocating a per-socket recv buffer. */
+    uintptr_t LocalRecvBufAddr() const noexcept;
 
     Result PostCtrlOnlyNotification(IOOpcode opcode, OneSideSenderType notify) noexcept;
     ALWAYS_INLINE bool CanKeepAlive() noexcept;
@@ -478,9 +487,19 @@ private:
         return l.l_onoff == 0 ? 0U : static_cast<uint32_t>(l.l_linger) * 1000U;
     }
 
+    ConnBufMode conn_buf_mode_ = ConnBufMode::DEDICATED_CONN_BUF;
+    uint32_t peer_conn_buf_caps_ = 0;
+    std::unique_ptr<SendBufProvider> tx_buf_provider_;
+
+    bool TxBufValid() const noexcept
+    {
+        return tx_buf_provider_ != nullptr;
+    }
+    std::unique_ptr<RxDataHandler> rx_data_handler_;
+
     UrmaAbstractJettyPtr jetty_;                       /* could be dedicated jetty or shared (virtual) jetty */
-    std::atomic<uint64_t> send_buf_ctx_{0};            /* lazily allocated send ring bundle (atomic snapshot) */
-    std::atomic<uint64_t> last_app_write_sec_high_{0}; /* high seconds of the last write, paired with packed low 16 bits */
+    UrmaSockBufPtr send_buf_{nullptr};                  /* send ring allocator */
+    uintptr_t send_buf_addr_ = 0;                       /* send ring base address */
     UrmaContextPtr context_{nullptr};                  /* urma context this socket is bound to */
     int32_t path_id_{0};                               /* negotiated logical path, 0 means unselected */
     int32_t local_active_index_{-1};                   /* local port slot of path_id_ */
@@ -508,6 +527,9 @@ private:
     friend class UrmaConnOps;
     friend class UrmaConnectorOps;
     friend class UrmaTxOps;
+    friend class DataTxPlanExecutor;
+    friend class RingRxDataHandler;
+    friend class SharedConnBufRxDataHandler;
     friend class UrmaRxOps;
     friend class QueueRxDispatcher; /* drains deferred events: re-reads seq from recv_buf */
     friend class UrmaAliveManager;

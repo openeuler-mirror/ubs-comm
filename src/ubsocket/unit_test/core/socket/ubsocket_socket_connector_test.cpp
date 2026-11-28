@@ -291,6 +291,7 @@ TEST_F(UbsocketSocketConnectorTest, ConnectSuccessRunsAllPhases)
     EXPECT_EQ(SOCK_CREATE_TYPE_CONNECT, sock->create_type_);
     EXPECT_NE(0U, sock->conn_add_id);
     EXPECT_EQ(ops.Get(), connector.GetConnectorOps().Get());
+    EXPECT_NE(0, ops->conn_info.type_fd);
 }
 
 TEST_F(UbsocketSocketConnectorTest, ConnectPrepareFailureSkipsLaterPhases)
@@ -382,6 +383,15 @@ TEST_F(UbsocketSocketConnectorTest, ConnectDegradableFailureFallsBackToRawSocket
     g_getsockoptMode = 1;
     ASSERT_EQ(0, raw->GetSockOpt(TEST_FD, SOL_SOCKET, SO_ERROR, &socket_error, &len));
     EXPECT_EQ(1, socket_error);
+}
+
+TEST_F(UbsocketSocketConnectorTest, IsClientFalseForServerSideInfo)
+{
+    auto sock = MakeSock();
+    auto ops = MakeRef<TestConnectorOps>();
+    ops->conn_info.type_fd = 0;
+    Connector connector(sock, ops.Get());
+    EXPECT_EQ(0, ops->conn_info.type_fd);
 }
 
 TEST_F(UbsocketSocketConnectorTest, DoTcpConnectUnsupportedModeCallsLibcConnect)

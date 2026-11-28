@@ -17,10 +17,11 @@
 #include "common/ubsocket_defines.h"
 #include "common/ubsocket_obj_pool.h"
 #include "core/ubsocket_socket.h"
+#include "jetty/urma_jetty_pool_abstract.h"
 #include "urma_alive_manager.h"
 #include "urma_context_pool.h"
+#include "urma_inter_buf_pool.h"
 #include "urma_io_buf_pool.h"
-#include "jetty/urma_jetty_pool_abstract.h"
 #include "urma_poller_agg.h"
 #include "urma_setting.h"
 #include "urma_wrapper.h"
@@ -55,6 +56,8 @@ public:
     int CollectIobufDump(shrink_allocator::FixedPoolDumpData &dump) noexcept;
 
     UrmaIoBufferPool *GetAllocator() noexcept;
+
+    IntermediateBufPool *GetConnBufPool() noexcept;
 
     UrmaContextPoolPtr GetContextPoll() noexcept;
 
@@ -130,6 +133,9 @@ private:
     Result InitIoBufPool() noexcept;
     void UnInitIoBufPool() noexcept;
 
+    Result InitConnBufPool() noexcept;
+    void UnInitConnBufPool() noexcept;
+
     Result InitObjectPool() noexcept;
     void UnInitObjectPool() noexcept;
 
@@ -146,6 +152,7 @@ private:
 private:
     /* put the hottest used variables on the head */
     UrmaIoBufferPoolPtr io_buff_pool_; /* io buffer pool */
+    IntermediateBufPoolPtr conn_buf_pool_; /* global shared conn-buf send/recv arenas */
     UrmaContextPoolPtr context_pool_;  /* urma context pool */
     UrmaAggPollerSetPtr poller_set_;   /* urma poller set */
     UrmaAbstractJettyPoolPtr jetty_pool_; /* jetty pool, dedicated for now */

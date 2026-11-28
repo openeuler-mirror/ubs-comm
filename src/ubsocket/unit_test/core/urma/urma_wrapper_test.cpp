@@ -851,6 +851,11 @@ TEST_F(UrmaWrapperTest, RxResponseCtrlMessageBuildsSendImmediateRequest)
     auto jetty = MakeRef<UrmaJetty>(URMA_UTP, 1, &g_jetty, context_, jfs, jfr);
     jetty->raw_target_jetty_ = &g_targetJetty;
     auto dedicatedJetty = MakeRef<UrmaDedicatedJetty>(jetty);
+    /* PostSendImm 走 StampImmData 覆盖 imm.ubsocket.fd/gen：生产路径由 BindPeerInfo
+     * (urma_socket.cpp) 从握手的对端 local_fd/gen 灌入；UT 不走握手，需手工补齐，
+     * 否则盖成默认 0。这里对端 fd 与本地 fd 同为 91，所以期望值仍是 91。 */
+    dedicatedJetty->SetPeerFd(91);
+    dedicatedJetty->SetPeerGen(0);
 
     /* UT never loads env, so the alloc unit stays at its default 1024
      * (matches UrmaSetting::URMA_SND_BUFF_ALLOC_UNIT); pinned as constexpr for the array bound. */

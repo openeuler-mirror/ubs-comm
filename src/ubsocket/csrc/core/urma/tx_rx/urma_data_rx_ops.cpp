@@ -10,6 +10,9 @@
  */
 #include "urma_data_rx_ops.h"
 
+#include "jetty/urma_jetty_pool_shared.h"
+#include "urma_inter_buf_pool.h"
+
 #include "fc/urma_fc_rx_credit_limiter.h"
 #include "urma_backend.h"
 #include "urma_setting.h"
@@ -250,6 +253,94 @@ UrmaRxOps::DataSlot *UrmaRxOps::HeadSlot() noexcept
     return head_;
 }
 
+bool UrmaRxOps::ResolveRecvCtrl(UrmaSocket *urma_sock, uint64_t buf_offset, const uint8_t *&base,
+                                size_t &capacity) noexcept
+{
+    if (conn_buf_mode_ == ConnBufMode::SHARED_CONN_BUF) {
+        if (UNLIKELY(conn_buf_pool_ == nullptr)) {
+            return false;
+        }
+        base = static_cast<const uint8_t *>(conn_buf_pool_->ResolveRecvBuf(static_cast<uint32_t>(buf_offset)));
+        capacity = conn_buf_pool_->GetPageSize();
+        return base != nullptr;
+    }
+    if (UNLIKELY(urma_sock == nullptr)) {
+        return false;
+    }
+    const uint64_t offset = buf_offset * UrmaSetting::URMA_SND_BUFF_ALLOC_UNIT;
+    if (UNLIKELY(offset + sizeof(UrmaMessageHead) > urma_sock->conn_buf_size_)) {
+        return false;
+    }
+    base = reinterpret_cast<const uint8_t *>(urma_sock->recv_buf_addr_) + offset;
+    capacity = urma_sock->conn_buf_size_ - offset;
+    return true;
+}
+
+Result UrmaRxOps::ProcessDataReachedPool(const SocketPtr &sock, ReceiverCRContext recv_ctx, uint64_t write_imm) noexcept
+{
+    (void)write_imm;
+    if (UNLIKELY(conn_buf_mode_ != ConnBufMode::SHARED_CONN_BUF || conn_buf_pool_ == nullptr ||
+                 recv_ctx.with_buf.use_buf == 0)) {
+        return UBS_ERROR;
+    }
+    auto *page = static_cast<const uint8_t *>(conn_buf_pool_->ResolveRecvBuf(recv_ctx.with_buf.buf_index));
+    if (UNLIKELY(page == nullptr)) {
+        UBS_VLOG_ERR("socket(%d) shared recv page(%u) is not allocated", sock->Fd(),
+                     static_cast<unsigned>(recv_ctx.with_buf.buf_index));
+        return UBS_ERROR;
+    }
+    const auto *head = reinterpret_cast<const UrmaMessageHead *>(page);
+    const uint32_t jfr_index = static_cast<uint32_t>(recv_ctx.with_buf.jfr_index);
+    const uint32_t buf_index = static_cast<uint32_t>(recv_ctx.with_buf.buf_index);
+    /*
+     * Keep the sender's wire buffer id in buffer_offset: it is what the POST_WRITE ACK must
+     * echo. The receive page/jfr are local-only bookkeeping, stored in the unused fd/seq
+     * fields of this slot's copy (the ACK uses buffer_offset + the explicit seq argument).
+     */
+    WriteImmData imm{head->opcode, head->data_offset};
+    imm.ubsocket.fd = buf_index;
+    imm.ubsocket.seq = jfr_index;
+    return ProcessDataReached(sock, head->sequence_no, imm.data);
+}
+
+void UrmaRxOps::DiscardPoolRecv(ReceiverCRContext recv_ctx) noexcept
+{
+    if (conn_buf_mode_ != ConnBufMode::SHARED_CONN_BUF || conn_buf_pool_ == nullptr || recv_ctx.with_buf.use_buf == 0) {
+        return;
+    }
+    const auto buf_index = static_cast<uint32_t>(recv_ctx.with_buf.buf_index);
+    const auto jfr_index = static_cast<uint32_t>(recv_ctx.with_buf.jfr_index);
+    if (shared_jetty_pool_ == nullptr || !shared_jetty_pool_->RepostRecvPage(jfr_index, buf_index)) {
+        conn_buf_pool_->FreeRecvBuf(buf_index);
+    }
+}
+
+void UrmaRxOps::ReleaseSharedPage(uint64_t write_imm) noexcept
+{
+    if (conn_buf_mode_ != ConnBufMode::SHARED_CONN_BUF || conn_buf_pool_ == nullptr) {
+        return;
+    }
+    WriteImmData imm{write_imm};
+    /* fd/seq hold the receive page/jfr bookkeeping; buffer_offset is the sender's wire id. */
+    const auto buf_index = static_cast<uint32_t>(imm.ubsocket.fd);
+    const auto jfr_index = static_cast<uint32_t>(imm.ubsocket.seq);
+    if (shared_jetty_pool_ == nullptr || !shared_jetty_pool_->RepostRecvPage(jfr_index, buf_index)) {
+        conn_buf_pool_->FreeRecvBuf(buf_index);
+    }
+}
+
+void UrmaRxOps::ReleaseSharedInlinePage(uint64_t write_imm) noexcept
+{
+    if (conn_buf_mode_ != ConnBufMode::SHARED_CONN_BUF) {
+        return;
+    }
+    WriteImmData imm{write_imm};
+    if (imm.ubsocket.opcode == PRE_WRITE || imm.ubsocket.opcode == PRE_WRITE_COMPOSE) {
+        return;
+    }
+    ReleaseSharedPage(write_imm);
+}
+
 void UrmaRxOps::RetireHead(DataSlot *slot) noexcept
 {
     if (slot == nullptr) {
@@ -258,6 +349,7 @@ void UrmaRxOps::RetireHead(DataSlot *slot) noexcept
     ReleaseBlockInSlot(*slot);
 
     uint64_t retired_seq = slot->seq_no;
+    uint64_t retired_imm = slot->write_imm;
     {
         SpinGuard guard(&slot_lock_);
         if (UNLIKELY(head_ != slot)) {
@@ -271,6 +363,7 @@ void UrmaRxOps::RetireHead(DataSlot *slot) noexcept
         consume_seq_no_.store(retired_seq + 1, std::memory_order_release);
         consume_offset_ = 0;
     }
+    ReleaseSharedInlinePage(retired_imm);
     ReleaseSlot(slot);
 }
 
@@ -345,6 +438,7 @@ void UrmaRxOps::ReleaseAllSlots() noexcept
 
     while (slot != nullptr) {
         DataSlot *next = slot->next;
+        ReleaseSharedInlinePage(slot->write_imm);
         ReleaseBlockInSlot(*slot);
         /* Teardown fallback: return the in-flight batch credits and free the unposted WR chain. */
         ReleaseSlot(slot);
@@ -352,6 +446,7 @@ void UrmaRxOps::ReleaseAllSlots() noexcept
     }
 
     for (auto *zombie : zombies) {
+        ReleaseSharedInlinePage(zombie->write_imm);
         ReleaseSlot(zombie);
     }
 }
@@ -1017,17 +1112,30 @@ Result UrmaRxOps::IssueReadRequest(const SocketPtr &sock, uint64_t seq_no, uint6
 {
     WriteImmData imm_data{write_imm};
     auto urma_sock = static_cast<UrmaSocket *>(sock.Get());
-    auto offset = imm_data.ubsocket.buffer_offset * UrmaSetting::URMA_SND_BUFF_ALLOC_UNIT;
-    auto req = reinterpret_cast<UrmaCtrlMessage *>(urma_sock->recv_buf_addr_ + offset);
+    const uint64_t recv_index = conn_buf_mode_ == ConnBufMode::SHARED_CONN_BUF ? imm_data.ubsocket.fd :
+                                                                                 imm_data.ubsocket.buffer_offset;
+    const uint8_t *ctrl_base = nullptr;
+    size_t ctrl_capacity = 0;
+    if (UNLIKELY(!ResolveRecvCtrl(urma_sock, recv_index, ctrl_base, ctrl_capacity) || ctrl_base == nullptr)) {
+        UBS_VLOG_ERR("socket(%d) seq(%lu) invalid read control buffer index(%lu)", sock->Fd(), seq_no,
+                     static_cast<unsigned long>(recv_index));
+        ReleaseSharedPage(write_imm);
+        return UBS_ERROR;
+    }
+    auto req = reinterpret_cast<const UrmaCtrlMessage *>(ctrl_base);
     auto data_count = req->head.data_count;
-
-    auto need_size = sizeof(UrmaMessageHead) + data_count * sizeof(PageBufferInMessage);
-    need_size = URMA_ROUND_UP_TO_UNIT(need_size, UrmaSetting::URMA_SND_BUFF_ALLOC_UNIT);
+    const uint64_t need_size = sizeof(UrmaMessageHead) + data_count * sizeof(PageBufferInMessage);
+    if (UNLIKELY(need_size > ctrl_capacity)) {
+        UBS_VLOG_ERR("socket(%d) seq(%lu) read control data_count(%u) exceeds buffer capacity(%zu)", sock->Fd(), seq_no,
+                     static_cast<unsigned>(data_count), ctrl_capacity);
+        ReleaseSharedPage(write_imm);
+        return UBS_ERROR;
+    }
 
     uint32_t total_bytes = 0;
     for (auto i = 0U; i < data_count; i++) {
-        uint64_t entry_offset = offset + sizeof(UrmaMessageHead) + i * sizeof(PageBufferInMessage);
-        auto *buf = reinterpret_cast<const PageBufferInMessage *>(urma_sock->recv_buf_addr_ + entry_offset);
+        const uint64_t entry_offset = sizeof(UrmaMessageHead) + i * sizeof(PageBufferInMessage);
+        auto *buf = reinterpret_cast<const PageBufferInMessage *>(ctrl_base + entry_offset);
         total_bytes += buf->size;
     }
 
@@ -1039,6 +1147,7 @@ Result UrmaRxOps::IssueReadRequest(const SocketPtr &sock, uint64_t seq_no, uint6
     PROF_END(__URMA_ALLOC_READ_BLOCKS, head_block != nullptr);
     if (UNLIKELY(head_block == nullptr)) {
         UBS_VLOG_ERR("socket(fd) allocate for seq(%lu) bytes(%u) allocate failed.", sock->Fd(), seq_no, total_bytes);
+        ReleaseSharedPage(write_imm);
         return UBS_ERROR;
     }
     slot.data_block = head_block;
@@ -1049,9 +1158,14 @@ Result UrmaRxOps::IssueReadRequest(const SocketPtr &sock, uint64_t seq_no, uint6
     if (UNLIKELY(slot.wr_ctx == nullptr)) {
         UBS_VLOG_ERR("socket(%d) seq(%lu) allocate read wr ctx failed", sock->Fd(), seq_no);
         ReleaseBlockInSlot(slot);
+        ReleaseSharedPage(write_imm);
         return UBS_ERROR;
     }
-    BuildReadWrs(sock, data_count, offset, head_block, *slot.wr_ctx);
+    BuildReadWrs(sock, data_count, 0, head_block, *slot.wr_ctx, ctrl_base);
+    if (conn_buf_mode_ == ConnBufMode::SHARED_CONN_BUF) {
+        /* The control page has been copied into the READ WR descriptors; the arena page can return. */
+        ReleaseSharedPage(write_imm);
+    }
 
     if (UNLIKELY(slot.wr_ctx->wrs.empty())) {
         UBS_VLOG_ERR("send request READ for socket(%d) seq_no(%lu) wrs is empty", sock->Fd(), seq_no);
@@ -1113,19 +1227,22 @@ Block *UrmaRxOps::AllocBlocksForReq(uint32_t total_bytes) noexcept
 }
 
 void UrmaRxOps::BuildReadWrs(const SocketPtr &sock, uint32_t data_count, uint64_t msg_offset, Block *head_block,
-                             BuildReadWrCtx &ctx) noexcept
+                             BuildReadWrCtx &ctx, const uint8_t *ctrl_base) noexcept
 {
     size_t remote_idx = 0;
     uint32_t remote_offset = 0;
     Block *local_block = head_block;
     auto urma_sock = static_cast<UrmaSocket *>(sock.Get());
     uint32_t local_offset = 0;
+    const uint8_t *base = ctrl_base != nullptr ?
+                              ctrl_base :
+                              reinterpret_cast<const uint8_t *>(ctx.urma_sock->recv_buf_addr_ + msg_offset);
 
     uint32_t common_complete_enable = 0;
     const bool fcOn = UrmaFcRxCreditLimiter::Instance().Enabled();
     while (remote_idx < data_count && local_block != nullptr) {
-        uint64_t entry_offset = msg_offset + sizeof(UrmaMessageHead) + remote_idx * sizeof(PageBufferInMessage);
-        const auto *buf = reinterpret_cast<const PageBufferInMessage *>(ctx.urma_sock->recv_buf_addr_ + entry_offset);
+        const uint64_t entry_offset = sizeof(UrmaMessageHead) + remote_idx * sizeof(PageBufferInMessage);
+        const auto *buf = reinterpret_cast<const PageBufferInMessage *>(base + entry_offset);
         uint32_t remote_remain = buf->size - remote_offset;
         uint32_t local_remain = local_block->cap - local_offset;
         uint32_t seg_size = std::min(remote_remain, local_remain);
@@ -1185,22 +1302,28 @@ Result UrmaRxOps::IssueComposeReadRequest(const SocketPtr &sock, uint64_t seq_no
 {
     WriteImmData imm_data{write_imm};
     auto *urma_sock = static_cast<UrmaSocket *>(sock.Get());
-    const auto offset = imm_data.ubsocket.buffer_offset * UrmaSetting::URMA_SND_BUFF_ALLOC_UNIT;
-    if (UNLIKELY(offset + sizeof(UrmaMessageHead) > urma_sock->conn_buf_size_)) {
-        UBS_VLOG_ERR("socket(%d) compose seq(%lu) invalid ctrl offset(%lu)", sock->Fd(), seq_no,
-                     static_cast<unsigned long>(offset));
+    const uint8_t *ctrl_base = nullptr;
+    size_t ctrl_capacity = 0;
+    const uint64_t recv_index = conn_buf_mode_ == ConnBufMode::SHARED_CONN_BUF ? imm_data.ubsocket.fd :
+                                                                                 imm_data.ubsocket.buffer_offset;
+    if (UNLIKELY(!ResolveRecvCtrl(urma_sock, recv_index, ctrl_base, ctrl_capacity))) {
+        UBS_VLOG_ERR("socket(%d) compose seq(%lu) invalid ctrl buffer index(%lu)", sock->Fd(), seq_no,
+                     static_cast<unsigned long>(recv_index));
+        ReleaseSharedPage(write_imm);
         return UBS_ERROR;
     }
     std::vector<ComposeParsedSlice> parsed;
     size_t total_logical = 0;
-    auto res = ParseComposeSlices(sock, urma_sock, seq_no, offset, parsed, total_logical);
+    auto res = ParseComposeSlices(sock, ctrl_base, ctrl_capacity, seq_no, parsed, total_logical);
     if (UNLIKELY(res != UBS_OK)) {
+        ReleaseSharedPage(write_imm);
         return res;
     }
 
     std::vector<ComposePtrSliceInfo> ptr_slices;
     res = MaterializeComposePayload(sock, seq_no, slot, parsed, total_logical, ptr_slices);
     if (UNLIKELY(res != UBS_OK)) {
+        ReleaseSharedPage(write_imm);
         return res;
     }
 
@@ -1213,25 +1336,26 @@ Result UrmaRxOps::IssueComposeReadRequest(const SocketPtr &sock, uint64_t seq_no
         SpinGuard guard(&slot_lock_);
         slot.rx_state.store(URMA_RX_STS_DATA_READY, std::memory_order_release);
         urma_sock->GetStatistics().UpdateStats(StatCounters::RX_PACKET_COUNT, 1);
+        ReleaseSharedPage(write_imm);
         return UBS_OK;
     }
-    return PostComposeReads(sock, seq_no, urma_sock, slot, ptr_slices);
+    auto post_res = PostComposeReads(sock, seq_no, urma_sock, slot, ptr_slices);
+    ReleaseSharedPage(write_imm);
+    return post_res;
 }
 
-Result UrmaRxOps::ParseComposeSlices(const SocketPtr &sock, UrmaSocket *urma_sock, uint64_t seq_no, uint64_t offset,
-                                     std::vector<ComposeParsedSlice> &parsed, size_t &total_logical) noexcept
+Result UrmaRxOps::ParseComposeSlices(const SocketPtr &sock, const uint8_t *ctrl_base, size_t ctrl_capacity,
+                                     uint64_t seq_no, std::vector<ComposeParsedSlice> &parsed,
+                                     size_t &total_logical) noexcept
 {
-    const auto *recv_base = reinterpret_cast<const uint8_t *>(urma_sock->recv_buf_addr_);
-    const auto *head = reinterpret_cast<const UrmaMessageHead *>(recv_base + offset);
+    const auto *head = reinterpret_cast<const UrmaMessageHead *>(ctrl_base);
     const uint32_t msg_size = head->message_size;
-    if (UNLIKELY(msg_size < sizeof(UrmaMessageHead) || offset + msg_size > urma_sock->conn_buf_size_)) {
-        UBS_VLOG_ERR("socket(%d) compose seq(%lu) invalid message size(%u) at offset(%lu), recv buf size(%lu)",
-                     sock->Fd(), seq_no, msg_size, static_cast<unsigned long>(offset),
-                     static_cast<unsigned long>(urma_sock->conn_buf_size_));
+    if (UNLIKELY(msg_size < sizeof(UrmaMessageHead) || msg_size > ctrl_capacity)) {
+        UBS_VLOG_ERR("socket(%d) compose seq(%lu) invalid message size(%u), ctrl capacity(%lu)", sock->Fd(), seq_no,
+                     msg_size, static_cast<unsigned long>(ctrl_capacity));
         return UBS_ERROR;
     }
-    if (UNLIKELY(!ParseComposeChain(recv_base, urma_sock->conn_buf_size_, offset, msg_size, head->data_count, parsed,
-                                    total_logical))) {
+    if (UNLIKELY(!ParseComposeChain(ctrl_base, ctrl_capacity, 0, msg_size, head->data_count, parsed, total_logical))) {
         UBS_VLOG_ERR("socket(%d) compose seq(%lu) parse slice chain failed", sock->Fd(), seq_no);
         return UBS_ERROR;
     }
@@ -1417,23 +1541,29 @@ bool UrmaRxOps::ConsumeBlockData(const SocketPtr &sock, DataSlot &slot, IovWrite
 
 bool UrmaRxOps::ConsumeInlineData(const SocketPtr &sock, DataSlot &slot, IovWriter &w, uint32_t flags) noexcept
 {
+    (void)flags;
     WriteImmData imm_data{slot.write_imm};
     auto seq = slot.seq_no;
-    auto urma_sock = static_cast<UrmaSocket *>(sock.Get());
 
-    auto recv_offset = imm_data.ubsocket.buffer_offset * UrmaSetting::URMA_SND_BUFF_ALLOC_UNIT;
-    auto req = reinterpret_cast<UrmaCtrlMessage *>(urma_sock->recv_buf_addr_ + recv_offset);
-    auto body_start = recv_offset + URMA_INLINE_MESSAGE_CTRL_COST;
-    auto available = static_cast<size_t>(req->head.data_count) - consume_offset_;
+    const uint8_t *src_base = nullptr;
+    size_t capacity = 0;
+    auto *urma_sock = static_cast<UrmaSocket *>(sock.Get());
+    const uint64_t recv_index = conn_buf_mode_ == ConnBufMode::SHARED_CONN_BUF ? imm_data.ubsocket.fd :
+                                                                                 imm_data.ubsocket.buffer_offset;
+    if (UNLIKELY(!ResolveRecvCtrl(urma_sock, recv_index, src_base, capacity))) {
+        UBS_VLOG_ERR("socket(%d) inline seq(%lu) invalid buffer index(%lu)", sock->Fd(), seq,
+                     static_cast<unsigned long>(recv_index));
+        return false;
+    }
+    const auto *req = reinterpret_cast<const UrmaCtrlMessage *>(src_base);
+    const auto available = static_cast<size_t>(req->head.data_count) - consume_offset_;
 
     size_t copied = 0;
     while (w.idx < w.iovcnt && copied < available) {
         auto iov_remain = static_cast<size_t>(w.iov[w.idx].iov_len) - w.offset;
         auto copy_len = std::min(iov_remain, available - copied);
         auto *iov_dst = static_cast<uint8_t *>(w.iov[w.idx].iov_base) + w.offset;
-        auto read_offset = body_start + consume_offset_ + copied;
-        auto *src_base = reinterpret_cast<uint8_t *>(urma_sock->recv_buf_addr_);
-
+        auto read_offset = static_cast<size_t>(URMA_INLINE_MESSAGE_CTRL_COST) + consume_offset_ + copied;
         std::memcpy(iov_dst, src_base + read_offset, copy_len);
 
         copied += copy_len;
@@ -1446,7 +1576,11 @@ bool UrmaRxOps::ConsumeInlineData(const SocketPtr &sock, DataSlot &slot, IovWrit
     }
 
     if (copied == available) {
-        ResponseCtrlMessage(sock, WRITE_IN_BAND_ACK, imm_data.ubsocket.buffer_offset, seq);
+        /* Capable shared peers release their 4K send page from the sender SEND completion CQE.
+         * Legacy peers still require the in-band ACK to release their ring/shared page. */
+        if (UNLIKELY(!urma_sock->InlineCqeReleaseEnabled())) {
+            ResponseCtrlMessage(sock, WRITE_IN_BAND_ACK, imm_data.ubsocket.buffer_offset, seq);
+        }
         return true;
     }
 

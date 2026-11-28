@@ -14,11 +14,12 @@
 #include "fc/urma_fc_rx_credit_limiter.h"
 #include "iobuf/shrink_allocator/ubsocket_alloc_fixed_size_config.h"
 #include "jetty/urma_jetty_pool_abstract.h"
+#include "jetty/urma_jetty_pool_shared.h"
 #include "jetty/urma_target_jetty_table.h"
+#include "tx_rx/urma_data_rx_ops.h"
+#include "tx_rx/urma_data_tx_ops.h"
 #include "under_api/dl_api.h"
 #include "under_api/dl_libc_api.h"
-#include "urma_data_rx_ops.h"
-#include "urma_data_tx_ops.h"
 #include "urma_jetty_path_pool.h"
 #include "urma_resource_reaper.h"
 #include "urma_socket.h"
@@ -29,6 +30,63 @@
 namespace ock {
 namespace ubs {
 namespace urma {
+
+namespace {
+constexpr uint16_t CONN_BUF_PAGE_SIZE_KB = URMA_CONN_BUF_PAGE_SIZE / SIZE_1K;
+
+/* Shared conn-buf arena geometry: one page per (jfr x depth) slot. Both the io pool (which must
+ * pre-reserve enough direct memory for the two arenas) and the conn-buf pool use this so they
+ * always agree on the arena size. */
+struct ConnBufGeometry {
+    uint32_t healthy_ctxs = 0;
+    uint32_t jetties_per_ctx = 0;
+    uint64_t actual_jetties = 0;
+    uint32_t depth = 0;
+    uint32_t pages = 0;
+};
+
+Result CalcConnBufGeometry(const UrmaContextPoolPtr &context_pool, ConnBufGeometry &geo) noexcept
+{
+    for (const auto &ctx : context_pool->SortedContexts()) {
+        if (ctx != nullptr && !ctx->IsBadPort()) {
+            ++geo.healthy_ctxs;
+        }
+    }
+    const uint32_t requested_jetties = UrmaSetting::UBS_JETTY_POOL_SHARED_RX_COUNT;
+    geo.depth = UrmaSetting::UBS_RX_DATA_QUEUE_DEPTH;
+    if (UNLIKELY(geo.healthy_ctxs == 0 || requested_jetties == 0 || geo.depth == 0 || geo.depth > URMA_MAX_JFC_DEPTH)) {
+        return UBS_INVALID_PARAM;
+    }
+    /* Shared jetty pool picks max(1, shared_rx_count / ctx_count) jfrs per healthy ctx; the
+     * arena must cover that actual total, not the requested total (they differ when
+     * shared_rx_count is smaller than the ctx count or is not divisible by it). */
+    geo.jetties_per_ctx = std::max(1U, requested_jetties / geo.healthy_ctxs);
+    geo.actual_jetties = static_cast<uint64_t>(geo.jetties_per_ctx) * geo.healthy_ctxs;
+    const uint64_t pages64 = geo.actual_jetties * geo.depth;
+    if (UNLIKELY(pages64 > UINT16_MAX || (pages64 % allocator::STATIC_ALLOC_GC_BATCH_SIZE) != 0)) {
+        return UBS_INVALID_PARAM;
+    }
+    geo.pages = static_cast<uint32_t>(pages64);
+    return UBS_OK;
+}
+
+void RefillPoolRecvWr(ReceiverCRContext recv_ctx) noexcept
+{
+    if (recv_ctx.with_buf.use_buf == 0) {
+        return;
+    }
+    auto *pool = UrmaBackend::Instance().GetConnBufPool();
+    if (pool == nullptr) {
+        return;
+    }
+    auto abstract_pool = UrmaBackend::Instance().GetJettyPool();
+    auto *shared_pool = abstract_pool != nullptr ? RefStaticCastToRaw<UrmaSharedJettyPool>(abstract_pool) : nullptr;
+    if (shared_pool == nullptr ||
+        !shared_pool->RepostRecvPage(recv_ctx.with_buf.jfr_index, recv_ctx.with_buf.buf_index)) {
+        pool->FreeRecvBuf(recv_ctx.with_buf.buf_index);
+    }
+}
+} // namespace
 
 void UrmaLog(int level, char *message)
 {
@@ -134,6 +192,14 @@ Result UrmaBackend::Init(bool initUrmaOnly) noexcept
             return UBS_ERROR;
         }
 
+        /* step5.5: init global shared conn-buf arenas (send/recv 4K pages) */
+        result = InitConnBufPool();
+        if (UNLIKELY(result != UBS_OK)) {
+            UnInitInner();
+            UBS_VLOG_ERR("Failed to initialize backend as init conn-buf pool failed");
+            return UBS_ERROR;
+        }
+
         /* step6: init jetty pool with shared mode or dedicated mode */
         result = InitJettyPool();
         if (UNLIKELY(result != UBS_OK)) {
@@ -223,6 +289,7 @@ void UrmaBackend::UnInitInner() noexcept
 
         UnInitObjectPool();
 
+        UnInitConnBufPool();
         UnInitIoBufPool();
         g_zcopy_allocator = nullptr;
 
@@ -282,8 +349,6 @@ Result UrmaBackend::InitKeepAliveManager()
     conf.keepalive_time = UrmaSetting::UBS_KEEPALIVE_TIME;
     conf.keepalive_intvl = UrmaSetting::UBS_KEEPALIVE_INTVL;
     conf.keepalive_probes = UrmaSetting::UBS_KEEPALIVE_PROBES;
-    conf.send_buf_idle_release_sec = UrmaSetting::UBS_SEND_BUF_LAZY_ALLOC ? UrmaSetting::UBS_SEND_BUF_IDLE_RELEASE_SEC :
-                                                                            0;
     Result result = tmp_alive_manager->Init(conf);
     if (result != UBS_OK) {
         UBS_VLOG_ERR("Failed to initialize urma context pool, result: %d", result);
@@ -411,6 +476,7 @@ Result UrmaBackend::InitJettyPool() noexcept
             options.max_jetty_count = static_cast<uint16_t>(UrmaSetting::UBS_JETTY_POOL_SHARED_TX_COUNT);
             options.shared_rx_count = UrmaSetting::UBS_JETTY_POOL_SHARED_RX_COUNT;
             options.jfr_depth = URMA_MAX_JFC_DEPTH;
+            options.conn_buf_pool = conn_buf_pool_.Get();
         }
     }
 
@@ -508,6 +574,24 @@ Result UrmaBackend::InitIoBufPool() noexcept
     options.pool_space_size_gb = UrmaSetting::UBS_BUF_POOL_SPACE_SIZE;
     options.block_size_mb =
         UrmaSetting::UBS_BUF_SHRINK_MODE == BufShrinkMode::ENABLED ? shrink_allocator::BLOCK_SIZE_MB_FALLBACK : 16;
+
+    /* Shared conn-buf reserves two arenas (send + recv) out of the direct pool, one page per
+     * jfr x depth slot. Each arena is carved from whole blocks, so pre-size the direct pool to
+     * cover both (= 2 * ceil(arena / block) blocks) and avoid expansion during arena setup. */
+    if (UrmaSetting::UBS_CONNECTS_BUF_SHARED_ENABLE && UrmaSetting::UBS_JETTY_POOL_MODE == JETTY_TYPE_SHARED) {
+        ConnBufGeometry geo;
+        if (CalcConnBufGeometry(context_pool_, geo) == UBS_OK) {
+            const uint64_t arena_bytes = static_cast<uint64_t>(CONN_BUF_PAGE_SIZE_KB) * SIZE_1K * geo.pages;
+            const uint64_t block_bytes = static_cast<uint64_t>(options.block_size_mb) * SIZE_1M;
+            const uint64_t chunks = (arena_bytes + block_bytes - 1) / block_bytes;
+            const uint64_t reserved_bytes = 2U * chunks * block_bytes;
+            const uint64_t direct_mb = (reserved_bytes + SIZE_1M - 1) / SIZE_1M;
+            UrmaSetting::UBS_BUF_DIRECT_INIT_SIZE_MB = static_cast<uint32_t>(direct_mb);
+            UBS_VLOG_INFO("Shared conn-buf pre-reserves %llu MiB direct memory for both arenas",
+                          static_cast<unsigned long long>(direct_mb));
+        }
+    }
+
     /* Round startup capacity up to whole blocks, with a minimum of one block. */
     const auto deriveBlockCount = [](uint32_t sizeMb, uint16_t blockSizeMb) -> uint16_t {
         const uint32_t blocks = (sizeMb + blockSizeMb - 1) / blockSizeMb;
@@ -528,6 +612,48 @@ Result UrmaBackend::InitIoBufPool() noexcept
     g_zcopy_allocator = io_buff_pool_.Get();
 
     return UBS_OK;
+}
+
+Result UrmaBackend::InitConnBufPool() noexcept
+{
+    if (context_pool_ == nullptr) {
+        UBS_VLOG_ERR("No context_pool_ set, probably not init context pool");
+        return UBS_ERROR;
+    }
+    if (!UrmaSetting::UBS_CONNECTS_BUF_SHARED_ENABLE || UrmaSetting::UBS_JETTY_POOL_MODE != JETTY_TYPE_SHARED) {
+        UBS_VLOG_DEBUG("Shared conn-buf mode is disabled or the jetty pool is dedicated, skip conn-buf pool init");
+        return UBS_OK;
+    }
+
+    auto pool = MakeRef<IntermediateBufPool>();
+    if (UNLIKELY(pool == nullptr)) {
+        UBS_VLOG_ERR("Failed to create conn-buf pool, probably out of memory");
+        return UBS_MALLOC_FAILED;
+    }
+    ConnBufGeometry geo;
+    auto result = CalcConnBufGeometry(context_pool_, geo);
+    if (UNLIKELY(result != UBS_OK)) {
+        UBS_VLOG_ERR("Invalid shared conn-buf geometry, ctx(%u) jetties(%u) depth(%u)", geo.healthy_ctxs,
+                     UrmaSetting::UBS_JETTY_POOL_SHARED_RX_COUNT, UrmaSetting::UBS_RX_DATA_QUEUE_DEPTH);
+        return result;
+    }
+    UBS_VLOG_INFO("Shared conn-buf geometry: ctx(%u) jfr/ctx(%u) total jfr(%llu) pages(%u) depth(%u)", geo.healthy_ctxs,
+                  geo.jetties_per_ctx, static_cast<unsigned long long>(geo.actual_jetties), geo.pages, geo.depth);
+    result = pool->Init(CONN_BUF_PAGE_SIZE_KB, geo.pages, geo.pages, io_buff_pool_);
+    if (UNLIKELY(result != UBS_OK)) {
+        UBS_VLOG_ERR("Failed to init conn-buf pool, result %d", result);
+        return result;
+    }
+    conn_buf_pool_ = pool;
+    return UBS_OK;
+}
+
+void UrmaBackend::UnInitConnBufPool() noexcept
+{
+    if (conn_buf_pool_ != nullptr) {
+        conn_buf_pool_->UnInit();
+        conn_buf_pool_ = nullptr;
+    }
 }
 
 void UrmaBackend::UnInitIoBufPool() noexcept
@@ -842,21 +968,23 @@ void UrmaBackend::HandleErrorCqe(urma_cr_t *cr)
 
     int sock_fd = -1;
     uint8_t cqe_gen = 0;
-    if (cr->user_ctx != 0) {
-        SenderCRContext tmp_ctx{cr->user_ctx};
-        sock_fd = static_cast<int>(tmp_ctx.fd);
-        cqe_gen = tmp_ctx.gen;
-    } else {
-        if (cr->flag.bs.s_r == 1 && (cr->opcode == URMA_CR_OPC_WRITE_WITH_IMM || cr->opcode == URMA_CR_OPC_SEND_WITH_IMM)) {
+    if (cr->flag.bs.s_r != 0) {
+        /* Receiver-side error: user_ctx is a ReceiverCRContext (recv page/JFR hint, no routing
+         * info). The routing fd/gen always come from the immediate data stamped by the sender. */
+        if (cr->opcode == URMA_CR_OPC_WRITE_WITH_IMM || cr->opcode == URMA_CR_OPC_SEND_WITH_IMM) {
             const WriteImmData imm{cr->imm_data};
             sock_fd = static_cast<int>(imm.ubsocket.fd);
             cqe_gen = static_cast<uint8_t>(imm.ubsocket.gen);
         }
+    } else if (cr->user_ctx != 0) {
+        SenderCRContext tmp_ctx{cr->user_ctx};
+        sock_fd = static_cast<int>(tmp_ctx.fd);
+        cqe_gen = tmp_ctx.gen;
     }
 
     if (sock_fd < 0) {
         UBS_VLOG_WARN("error cr has no valid fd, skip notify: status=%u, user_ctx=0x%lx, op_code=%u, flag=0x%hhx",
-                       cr->status, cr->user_ctx, cr->opcode, cr->flag.value);
+                      cr->status, cr->user_ctx, cr->opcode, cr->flag.value);
         return;
     }
 
@@ -877,8 +1005,8 @@ void UrmaBackend::HandleErrorCqe(urma_cr_t *cr)
         /* 上一连接的晚到错误 CQE 属预期内 (fd 复用/teardown flush): 不污染新 socket 状态,
          * TRACE 级避免风暴刷屏 */
         UBS_VLOG_TRACE("drop stale error cqe for fd(%d) gen mismatch: ctx_gen=%u cur_gen=%u status=%u", sock_fd,
-                      static_cast<unsigned>(cqe_gen), static_cast<unsigned>(urma_sock->CqeGeneration()),
-                      static_cast<unsigned>(cr->status));
+                       static_cast<unsigned>(cqe_gen), static_cast<unsigned>(urma_sock->CqeGeneration()),
+                       static_cast<unsigned>(cr->status));
         return;
     }
 
@@ -887,7 +1015,7 @@ void UrmaBackend::HandleErrorCqe(urma_cr_t *cr)
         if (cr_context.type == KEEP_ALIVE_PROBE) {
             // no need switch route for keep_alive probe
             UBS_VLOG_WARN("handle error cr for keepalive probe: status=%u, user_ctx=0x%lx, op_code=%u, flag=0x%hhx",
-                        cr->status, cr->user_ctx, cr->opcode, cr->flag.value);
+                          cr->status, cr->user_ctx, cr->opcode, cr->flag.value);
             return;
         }
         if (cr_context.type == READ_DATA_REQUEST) {
@@ -900,13 +1028,21 @@ void UrmaBackend::HandleErrorCqe(urma_cr_t *cr)
             if (rx_ops != nullptr) {
                 rx_ops->FcAbortRead(cr_context.seq_no);
             }
+        } else if (cr_context.type == CTRL_DATA_INLINE) {
+            /* A failed shared small-IO SEND will not produce a success CQE; return its 4K page now. */
+            urma_sock->ReleaseInlineSendBuf(static_cast<uint32_t>(cr_context.seq_no));
         }
     }
 
     if (cr->flag.bs.s_r != 0 && (cr->opcode == URMA_CR_OPC_WRITE_WITH_IMM || cr->opcode == URMA_CR_OPC_SEND_WITH_IMM)) {
         /* 无 jetty (fd 复用尚未建链 / 资源已并发销毁) 时跳过 recv WR 回填, 后续错误状态处理照常 */
         if (LIKELY(urma_sock->JettyReady())) {
-            urma_sock->PostEmptyRecvWorkerRecords();
+            if (urma_sock->GetConnBufMode() == ConnBufMode::SHARED_CONN_BUF &&
+                urma_sock->ConnBufRxHandler() != nullptr) {
+                urma_sock->ConnBufRxHandler()->RefillRecvWr(sock, ReceiverCRContext{cr->user_ctx});
+            } else if (urma_sock->GetConnBufMode() != ConnBufMode::SHARED_CONN_BUF) {
+                urma_sock->PostEmptyRecvWorkerRecords();
+            }
         } else {
             UBS_VLOG_WARN("drop stale read-done cqe for fd(%d) without jetty", sock_fd);
         }
@@ -962,6 +1098,29 @@ Result UrmaBackend::HandleCqe(uint32_t flags, int cr_count, urma_cr_t *cr)
                     ReleasePendingClose(cr_context.fd);
                     continue;
                 }
+                if (cr_context.type == CTRL_DATA_INLINE) {
+                    const int sock_fd = static_cast<int>(cr_context.fd);
+                    const auto buf_id = static_cast<uint32_t>(cr_context.seq_no);
+                    auto sock = ArraySet<Socket>::GetInstance().GetItem(sock_fd);
+                    if (UNLIKELY(sock == nullptr || sock->Type() != SocketProtocol::URMA)) {
+                        LogInvalidFd(sock_fd, sock.Get(), "inline_send_done");
+                        continue;
+                    }
+                    auto urma_sock = RefStaticCastToRaw<UrmaSocket>(sock);
+                    if (UNLIKELY(!urma_sock->JettyReady())) {
+                        UBS_VLOG_WARN("drop stale inline send cqe for fd(%d) without jetty: buf_id=%u", sock_fd,
+                                      buf_id);
+                        continue;
+                    }
+                    if (UNLIKELY(cr_context.gen != urma_sock->CqeGeneration())) {
+                        UBS_VLOG_WARN("drop inline send cqe for fd(%d) gen mismatch: ctx_gen=%u cur_gen=%u buf_id=%u",
+                                      sock_fd, static_cast<unsigned>(cr_context.gen),
+                                      static_cast<unsigned>(urma_sock->CqeGeneration()), buf_id);
+                        continue;
+                    }
+                    urma_sock->HandleInlineSendCompletion(buf_id);
+                    continue;
+                }
                 /* SHUTDOWN_NOTIFY/KEEP_ALIVE_PROBE 走零 payload SEND_IMM, 发送 CQE 无资源
                  * 释放、无状态推进, 与其他无需本地完成处理的 type 一并在此兜底丢弃。 */
                 if (cr_context.type != READ_DATA_REQUEST) {
@@ -996,47 +1155,75 @@ Result UrmaBackend::HandleCqe(uint32_t flags, int cr_count, urma_cr_t *cr)
 
         // receiver side
         if (cr[i].opcode == URMA_CR_OPC_WRITE_WITH_IMM || cr[i].opcode == URMA_CR_OPC_SEND_WITH_IMM) {
-            int fd = -1;
-            if (cr[i].user_ctx == 0) {
-                WriteImmData imm{cr[i].imm_data};
-                fd = static_cast<int>(imm.ubsocket.fd);
-                if (UNLIKELY(fd < 0)) {
-                    UBS_VLOG_WARN("recv-imm cqe with negative fd for routing, imm=0x%lx", cr[i].imm_data);
-                    continue;
-                }
-            } else {
-                SenderCRContext cr_context{cr[i].user_ctx};
-                fd = static_cast<int>(cr_context.fd);
+            /* receiver-side CQE: user_ctx is a ReceiverCRContext (recv buffer hint, not routing);
+             * the routing fd/gen always come from the imm data stamped by the sender.
+             * fd 0 is a valid descriptor, so only negative values are rejected. */
+            const ReceiverCRContext recv_ctx{cr[i].user_ctx};
+            const WriteImmData imm{cr[i].imm_data};
+            const int fd = static_cast<int>(imm.ubsocket.fd);
+            if (UNLIKELY(fd < 0)) {
+                UBS_VLOG_WARN("recv-imm cqe with negative fd for routing, imm=0x%lx", cr[i].imm_data);
+                RefillPoolRecvWr(recv_ctx);
+                continue;
             }
             auto sock = ArraySet<Socket>::GetInstance().GetItem(fd);
             if (UNLIKELY(sock == nullptr || sock->Type() != SocketProtocol::URMA)) {
                 LogInvalidFd(fd, sock.Get(), "recv_imm");
+                RefillPoolRecvWr(recv_ctx);
                 continue;
             }
 
             auto urma_sock = RefStaticCastToRaw<UrmaSocket>(sock);
+            auto *rx_path = urma_sock->ConnBufRxHandler();
+            const bool shared = urma_sock->GetConnBufMode() == ConnBufMode::SHARED_CONN_BUF;
             if (UNLIKELY(!urma_sock->JettyReady())) {
-                /* fd 复用后新 socket 尚在协商 / 资源已并发销毁: 丢弃晚到 WRITE_WITH_IMM CQE,
-                 * 避免空 jetty 回填 recv WR (coredump: PostEmptyRecvWorkerRecords) 与误注入可读事件 */
-                UBS_VLOG_WARN("drop stale recv-imm cqe for fd(%d) without jetty", fd);
+                if (shared && rx_path != nullptr) {
+                    rx_path->RefillRecvWr(sock, recv_ctx);
+                } else {
+                    UBS_VLOG_WARN("drop stale recv-imm cqe for fd(%d) without jetty", fd);
+                }
                 continue;
             }
-            uint8_t gen;
-            if (cr[i].user_ctx != 0) {
-                SenderCRContext cr_context{cr[i].user_ctx};
-                gen = cr_context.gen;
-            } else {
-                const WriteImmData imm{cr[i].imm_data};
-                gen = static_cast<uint8_t>(imm.ubsocket.gen);
-            }
+            const uint8_t gen = static_cast<uint8_t>(imm.ubsocket.gen);
             if (UNLIKELY(gen != urma_sock->CqeGeneration())) {
-                /* fd 复用后世代不同: 丢弃上一连接的晚到 WRITE_WITH_IMM CQE */
-                UBS_VLOG_WARN("drop recv-imm cqe for fd(%d) gen mismatch: ctx_gen=%u cur_gen=%u", fd,
-                              static_cast<unsigned>(gen), static_cast<unsigned>(urma_sock->CqeGeneration()));
+                if (shared && rx_path != nullptr) {
+                    rx_path->RefillRecvWr(sock, recv_ctx);
+                } else {
+                    UBS_VLOG_WARN("drop recv-imm cqe for fd(%d) gen mismatch: ctx_gen=%u cur_gen=%u", fd,
+                                  static_cast<unsigned>(gen), static_cast<unsigned>(urma_sock->CqeGeneration()));
+                }
                 continue;
             }
-            urma_sock->PostEmptyRecvWorkerRecords();
-            urma_sock->HandleRecvCqe(cr[i].imm_data);
+
+            auto *rx_ops = urma_sock->GetUrmaRxOps();
+            if (shared) {
+                if (UNLIKELY(rx_ops == nullptr || rx_path == nullptr)) {
+                    UBS_VLOG_WARN("drop shared recv-imm cqe for fd(%d) without bound rx path", fd);
+                    continue;
+                }
+                Result res = UBS_ERROR;
+                if (recv_ctx.with_buf.use_buf != 0) {
+                    res = rx_path->OnDataCqe(*rx_ops, sock, imm, recv_ctx, 0);
+                    if (LIKELY(res == UBS_OK)) {
+                        urma_sock->NotifySocketReadable();
+                    } else if (UNLIKELY(res != UBS_LATER_SEQ && res != UBS_DEFERRED)) {
+                        UBS_VLOG_ERR("socket fd(%d) process shared data cqe failed: %d", fd, res);
+                    }
+                } else {
+                    res = rx_path->OnControlCqe(sock, imm, recv_ctx);
+                    if (UNLIKELY(res != UBS_OK)) {
+                        UBS_VLOG_ERR("socket fd(%d) process shared control cqe failed: %d", fd, res);
+                    }
+                }
+            } else if (LIKELY(rx_ops != nullptr && rx_path != nullptr)) {
+                /* Dedicate conn-buf keeps the legacy full dispatch: refill the ring WR
+                 * then route by imm opcode (data / ACK / close notification). */
+                (void)rx_path->OnControlCqe(sock, imm, recv_ctx);
+            } else {
+                /* Unbound socket (UT / early teardown): keep the legacy direct dispatch. */
+                urma_sock->PostEmptyRecvWorkerRecords();
+                urma_sock->HandleRecvCqe(imm);
+            }
             if (alive_manager_->KeepAliveEnable()) {
                 // receive and update active time
                 urma_sock->GetAliveInfo()->UpdateActiveTime();
@@ -1058,22 +1245,7 @@ Result UrmaBackend::CreateSocket(int fd, SocketProtocol t, SocketPtr &outSocket)
 
 Result UrmaBackend::CreateTxOps(SocketProtocol value, const SocketPtr &sock, DataTxOps *&ops) noexcept
 {
-    /* Plan strategy assembly point: THRESHOLD = threshold splitting, MERGE = mini-block merge,
-     * COMPOSE = mixed inline/descriptor messages. AUTO (the default) is selected per writev in
-     * WriteVOnce via SelectTxPlanBuilder; the threshold builder here is only a placeholder. */
-    TxPlanBuilder *builder = nullptr;
-#if UBS_ENABLE_MERGE_TX_PLAN
-    if (UrmaSetting::UBS_TX_PLAN_MODE == TxPlanMode::MERGE) {
-        builder = &MergeTxPlanBuilder::Instance();
-    } else if (UrmaSetting::UBS_TX_PLAN_MODE == TxPlanMode::COMPOSE) {
-#else
-    if (UrmaSetting::UBS_TX_PLAN_MODE == TxPlanMode::COMPOSE) {
-#endif
-        builder = &ComposeTxPlanBuilder::Instance();
-    } else {
-        builder = &ThresholdTxPlanBuilder::Instance();
-    }
-    auto tx_ops = new (std::nothrow) UrmaTxOps(sock->raw_socket_, *builder);
+    auto tx_ops = new (std::nothrow) UrmaTxOps(sock->raw_socket_);
     if (UNLIKELY(tx_ops == nullptr)) {
         UBS_VLOG_ERR("Failed to create urma tx ops, probably out of memory");
         return UBS_MALLOC_FAILED;
@@ -1141,6 +1313,11 @@ int UrmaBackend::CollectIobufDump(shrink_allocator::FixedPoolDumpData &dump) noe
         return ENODEV;
     }
     return io_buff_pool_->CollectIobufDump(dump);
+}
+
+IntermediateBufPool *UrmaBackend::GetConnBufPool() noexcept
+{
+    return conn_buf_pool_.Get();
 }
 
 UrmaIoBufferPool *UrmaBackend::GetAllocator() noexcept

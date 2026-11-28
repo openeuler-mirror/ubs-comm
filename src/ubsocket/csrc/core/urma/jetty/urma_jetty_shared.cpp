@@ -30,8 +30,9 @@ UrmaSharedJetty::UrmaSharedJetty(const UrmaSharedJettyPoolPtr &pool, uint32_t lo
 }
 
 Result UrmaSharedJetty::ImportRemoteJetty(const UrmaContextPtr &ctx, const urma_jetty_id_t &peer_jetty_id,
-                                          uint32_t peer_token) noexcept
+                                          uint32_t peer_token, UrmaJettyRole role) noexcept
 {
+    auto &target = role == UrmaJettyRole::CTRL ? ctrl_target_jetty_ : data_target_jetty_;
     if (UNLIKELY(ctx == nullptr || peer_jetty_id.id == 0)) {
         return UBS_INVALID_PARAM;
     }
@@ -40,8 +41,8 @@ Result UrmaSharedJetty::ImportRemoteJetty(const UrmaContextPtr &ctx, const urma_
         return UBS_INVALID_PARAM;
     }
 
-    if (target_jetty_.jetty != nullptr && target_jetty_.ctx != nullptr && target_jetty_.ctx->Handle() == raw_ctx &&
-        target_jetty_.peer_jetty_id.id == peer_jetty_id.id && target_jetty_.peer_token == peer_token) {
+    if (target.jetty != nullptr && target.ctx != nullptr && target.ctx->Handle() == raw_ctx &&
+        target.peer_jetty_id.id == peer_jetty_id.id && target.peer_token == peer_token) {
         return UBS_OK;
     }
 
@@ -56,17 +57,17 @@ Result UrmaSharedJetty::ImportRemoteJetty(const UrmaContextPtr &ctx, const urma_
         return UBS_ERROR;
     }
 
-    target_jetty_.ctx = ctx;
-    target_jetty_.jetty = tjetty;
-    target_jetty_.peer_jetty_id = peer_jetty_id;
-    target_jetty_.peer_token = peer_token;
+    target.ctx = ctx;
+    target.jetty = tjetty;
+    target.peer_jetty_id = peer_jetty_id;
+    target.peer_token = peer_token;
 
     return UBS_OK;
 }
 
 urma_status_t UrmaSharedJetty::PostSendWr(urma_jfs_wr_t *wr, urma_jfs_wr_t **badWr) noexcept
 {
-    auto *tjetty = target_jetty_.jetty;
+    auto *tjetty = data_target_jetty_.jetty;
     if (UNLIKELY(tjetty == nullptr)) {
         UBS_VLOG_ERR("Failed to post tx caused by target jetty is null");
         return URMA_FAIL;
@@ -88,7 +89,7 @@ urma_status_t UrmaSharedJetty::PostWriteImm(const urma_rw_wr_t &rw, uint64_t use
     if (UNLIKELY(slot == nullptr || slot->jetty == nullptr)) {
         return URMA_EAGAIN;
     }
-    auto *tjetty = target_jetty_.jetty;
+    auto *tjetty = (is_ctrl ? ctrl_target_jetty_ : data_target_jetty_).jetty;
     if (UNLIKELY(tjetty == nullptr)) {
         UBS_VLOG_ERR("Failed to post tx caused by target jetty is null");
         return URMA_FAIL;
@@ -111,7 +112,7 @@ urma_status_t UrmaSharedJetty::PostSendImm(const urma_send_wr_t &sendWr, uint64_
     if (UNLIKELY(slot == nullptr || slot->jetty == nullptr)) {
         return URMA_EAGAIN;
     }
-    auto *tjetty = target_jetty_.jetty;
+    auto *tjetty = (is_ctrl ? ctrl_target_jetty_ : data_target_jetty_).jetty;
     if (UNLIKELY(tjetty == nullptr)) {
         UBS_VLOG_ERR("Failed to post tx caused by target jetty is null");
         return URMA_FAIL;
@@ -122,13 +123,44 @@ urma_status_t UrmaSharedJetty::PostSendImm(const urma_send_wr_t &sendWr, uint64_
     return slot->jetty->PostSendImm(stamped, userCtx, tjetty, completeEnable);
 }
 
-void UrmaSharedJetty::StampImmData(uint64_t &imm_data) noexcept
+urma_status_t UrmaSharedJetty::PostSendImmWithBuf(const urma_send_wr_t &sendWr, uint64_t userCtx,
+                                                  uint32_t completeEnable) noexcept
 {
-    // dst fd/gen = peer-advertised local fd/generation, used by the receiver to route the imm CQE
-    WriteImmData imm{imm_data};
-    imm.ubsocket.fd = static_cast<uint64_t>(peer_fd_.load(std::memory_order_relaxed));
-    imm.ubsocket.gen = peer_gen_.load(std::memory_order_relaxed);
-    imm_data = imm.data;
+    /* PostSendImm already carries the send WR's src SGE chain, so the payload path is identical:
+     * route ctrl/data slot, stamp peer fd/gen and post SEND_WITH_IMM. */
+    return PostSendImm(sendWr, userCtx, completeEnable);
+}
+
+bool UrmaSharedJetty::RepostCtrlRecv() noexcept
+{
+    if (UNLIKELY(pool_ == nullptr || ctrl_recv_jetty_ == nullptr)) {
+        return false;
+    }
+    return pool_->RepostCtrlRecv(ctrl_recv_jetty_, ctrl_recv_jetty_->Context());
+}
+
+bool UrmaSharedJetty::ResolveRecvPage(uint32_t jfr_index, uint32_t buf_index, void *&page) noexcept
+{
+    if (UNLIKELY(pool_ == nullptr)) {
+        page = nullptr;
+        return false;
+    }
+    return pool_->ResolveRecvPage(jfr_index, buf_index, page);
+}
+
+bool UrmaSharedJetty::RepostRecvPage(uint32_t jfr_index, uint32_t buf_index) noexcept
+{
+    if (UNLIKELY(pool_ == nullptr)) {
+        return false;
+    }
+    return pool_->RepostRecvPage(jfr_index, buf_index);
+}
+
+void UrmaSharedJetty::ReleaseRecvPage(uint32_t buf_index) noexcept
+{
+    if (LIKELY(pool_ != nullptr)) {
+        pool_->ReleaseRecvPage(buf_index);
+    }
 }
 
 } // namespace urma

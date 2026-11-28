@@ -111,8 +111,8 @@ urma 不仅缺 socket 主体，整条传输适配层配套文件都没有。逐�
 |------|------------|----------|--------|
 | connector | `umq_socket_connector.h/.cpp` | `urma_socket_connector.h/.cpp` | P1 |
 | acceptor | `umq_socket_acceptor.h/.cpp` | `urma_socket_acceptor.h/.cpp` | P1 |
-| TX ops | `umq_data_tx_ops.h/.cpp` | `urma_data_tx_ops.h/.cpp` | P1 |
-| RX ops | `umq_data_rx_ops.h/.cpp` | `urma_data_rx_ops.h/.cpp` | P1 |
+| TX ops | `umq_data_tx_ops.h/.cpp` | `tx_rx/urma_data_tx_ops.h/.cpp` | P1 |
+| RX ops | `umq_data_rx_ops.h/.cpp` | `tx_rx/urma_data_rx_ops.h/.cpp` | P1 |
 | epoll ops | `umq_epoll_ops.h` | `urma_epoll_ops.h` | P1 |
 | errno converter | `umq_errno_converter.h/.cpp` | `urma_errno_converter.h/.cpp` | P1 |
 | conn helper | `umq_conn_helper.h/.cpp` | `urma_conn_helper.h/.cpp` | P1 |
@@ -156,7 +156,7 @@ P0（基础，阻塞后续）：
 
 P1（传输主体，使 urma socket 可用）：
   3. UrmaSocket 类实现（对照 UmqSocket 成员/方法，handle 改 UrmaJettyPtr）
-  4. urma_data_tx_ops / urma_data_rx_ops（收发核心）
+  4. tx_rx/urma_data_tx_ops / tx_rx/urma_data_rx_ops（收发核心）
   5. urma_socket_connector / urma_socket_acceptor（连接建立）
   6. urma_epoll_ops / urma_errno_converter / urma_conn_helper / urma_buf_converter
   7. urma_buffer_receive_queue / urma_bounded_seq / urma_qbuf_list / urma_tx_helper

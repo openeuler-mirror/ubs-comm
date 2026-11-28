@@ -10,7 +10,7 @@
  */
 #include "urma_event_epoll.h"
 #include "common/ubsocket_common_includes.h"
-#include "urma_data_rx_ops.h"
+#include "tx_rx/urma_data_rx_ops.h"
 #include "urma_event_dispatch.h"
 
 namespace ock {

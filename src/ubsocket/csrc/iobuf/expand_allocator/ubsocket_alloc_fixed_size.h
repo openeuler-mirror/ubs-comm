@@ -12,11 +12,11 @@
 #ifndef UBS_COMM_UBSOCKET_ALLOC_FIXED_H
 #define UBS_COMM_UBSOCKET_ALLOC_FIXED_H
 
-#include "ubsocket_alloc_fixed_size_types.h"
 #include "ubsocket_alloc_fixed_size_gc.h"
 #include "ubsocket_alloc_fixed_size_tc.h"
 #include "ubsocket_alloc_fixed_size_tc2.h"
 #include "ubsocket_alloc_fixed_size_twin.h"
+#include "ubsocket_alloc_fixed_size_types.h"
 
 namespace ock {
 namespace ubs {
@@ -156,7 +156,6 @@ ALWAYS_INLINE uint32_t FixedAllocator::AlignUp4K(uint32_t size) noexcept
     constexpr uint32_t ALIGN_4K_MASK = ~(static_cast<uint32_t>(SIZE_4K) - 1);
     return (size + SIZE_4K - 1UL) & ALIGN_4K_MASK;
 }
-
 
 ALWAYS_INLINE uintptr_t FixedAllocator::MiniBlockHead(uintptr_t address) const noexcept
 {

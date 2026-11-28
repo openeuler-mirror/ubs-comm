@@ -82,6 +82,8 @@ endif ()
 include_directories(
         ${UBSOCKET_BASE_DIR}/
         ${UBSOCKET_BASE_DIR}/csrc
+        ${UBSOCKET_BASE_DIR}/csrc/core/urma
+        ${UBSOCKET_BASE_DIR}/csrc/core/urma/tx_rx
         ${CMAKE_CURRENT_BINARY_DIR}/csrc/common   # generated ubsocket_version_defs.h
 )
 

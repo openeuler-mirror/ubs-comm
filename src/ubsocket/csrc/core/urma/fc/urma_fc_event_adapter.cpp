@@ -12,7 +12,7 @@
 
 #include "common/ubsocket_common_includes.h"
 #include "core/ubsocket_socket.h"
-#include "core/urma/urma_data_rx_ops.h"
+#include "core/urma/tx_rx/urma_data_rx_ops.h"
 #include "core/urma/urma_poller_agg.h"
 #include "core/urma/urma_setting.h"
 #include "core/urma/urma_socket.h"

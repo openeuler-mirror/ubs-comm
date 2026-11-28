@@ -11,6 +11,9 @@
 #ifndef UBS_COMM_URMA_ABSTRACT_JETTY_H
 #define UBS_COMM_URMA_ABSTRACT_JETTY_H
 
+#include <atomic>
+
+#include "core/urma/urma_socket_types.h"
 #include "urma_jetty_shared_types.h"
 #include "urma_jetty_types.h"
 
@@ -80,11 +83,29 @@ public:
      *                        happen on a local jetty living on this very context
      * @param peer_jetty_id  [in] raw jetty id of the peer jetty to reach
      * @param peerToken    [in] jfr token of the peer jetty
+     * @param role         [in] DATA or CTRL receive jetty; dedicated jetties ignore it
      *
      * @return UBS_OK, or an error if the import/bind failed
      */
     virtual Result ImportRemoteJetty(const UrmaContextPtr &ctx, const urma_jetty_id_t &peer_jetty_id,
-                                     uint32_t peer_token) noexcept = 0;
+                                     uint32_t peer_token, UrmaJettyRole role = UrmaJettyRole::DATA) noexcept = 0;
+
+    /**
+     * @brief Record the peer's local fd/gen advertised at connect
+     *
+     * Every WRITE_IMM/SEND_IMM carries the routing fd/gen in its imm data: the receiver looks
+     * the CQE's socket up by imm.ubsocket.fd, so the sender must stamp the peer identity on
+     * every imm post via @see StampImmData.
+     */
+    void SetPeerFd(uint32_t peer_fd) noexcept
+    {
+        peer_fd_.store(peer_fd, std::memory_order_relaxed);
+    }
+
+    void SetPeerGen(uint8_t peer_gen) noexcept
+    {
+        peer_gen_.store(peer_gen, std::memory_order_relaxed);
+    }
 
     /**
      * @brief Post one or a chain of send work requests to the remote jetty
@@ -140,6 +161,47 @@ public:
      */
     virtual urma_status_t PostSendImm(const urma_send_wr_t &sendWr, uint64_t userCtx,
                                       uint32_t completeEnable = 0) noexcept = 0;
+
+    /**
+     * @brief Post a SEND_IMM work request whose payload is a local buffer
+     *
+     * Unlike @see PostSendImm(), which delivers only the immediate data, this variant also
+     * carries the local buffer referenced by the send WR's sge chain into the peer's posted
+     * recv WR buffer. The target selection follows the same rules as PostSendImm(): dedicated
+     * posts on the owned physical jetty, shared picks the connection's send pJetty.
+     *
+     * @param sendWr          [in] send descriptor referencing the local buffer payload
+     * @param userCtx         [in] user context carried by the completion record
+     * @param completeEnable  [in] whether a local completion record is required
+     *
+     * @return URMA_SUCCESS if posted, URMA_EAGAIN if the pool has no send jetty yet, otherwise
+     * an urma status
+     */
+    virtual urma_status_t PostSendImmWithBuf(const urma_send_wr_t &sendWr, uint64_t userCtx,
+                                             uint32_t completeEnable = 0) noexcept = 0;
+
+protected:
+    /**
+     * @brief Stamp the peer-local fd/gen into one imm data word
+     *
+     * The receiver routes every imm CQE by these fields (it looks the socket up by
+     * imm.ubsocket.fd), so imm senders must run the word through this before posting. The
+     * routing class (IsCtrlOpcode) is decoded by the caller, so this only mutates fd/gen.
+     *
+     * @param imm_data [in,out] imm data to stamp dst_fd/gen into, written back on return
+     */
+    void StampImmData(uint64_t &imm_data) const noexcept
+    {
+        WriteImmData imm{imm_data};
+        imm.ubsocket.fd = static_cast<uint64_t>(peer_fd_.load(std::memory_order_relaxed));
+        imm.ubsocket.gen = peer_gen_.load(std::memory_order_relaxed);
+        imm_data = imm.data;
+    }
+
+    /* peer identity advertised at connect (the peer's local fd/gen), stamped into every imm post
+     * so the peer can route the CQE to this connection; reset by Destroy on teardown */
+    std::atomic<uint32_t> peer_fd_{0};
+    std::atomic<uint8_t> peer_gen_{0};
 };
 } // namespace urma
 } // namespace ubs

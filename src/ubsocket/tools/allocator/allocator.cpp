@@ -16,7 +16,7 @@
 #include <vector>
 
 #include "common/ubsocket_logger.h"
-#include "iobuf/allocator/ubsocket_alloc_fixed_size.h"
+#include "iobuf/expand_allocator/ubsocket_alloc_fixed_size.h"
 
 using namespace ock::ubs;
 using namespace ock::ubs::allocator;

@@ -13,7 +13,7 @@
 #include <pthread.h>
 #include <thread>
 
-#include "iobuf/allocator/ubsocket_alloc_fixed_size.h"
+#include "iobuf/expand_allocator/ubsocket_alloc_fixed_size.h"
 #include "iobuf/shrink_allocator/ubsocket_alloc_fixed_size.h"
 
 using namespace ock::ubs;

@@ -25,8 +25,6 @@
 | `UBS_KEEPALIVE_INTVL` | uint32_t | 0 | — | 触发后探测周期，当前不使用（env 入口已去除，恒默认值） | 否 | — | — | — |
 | `UBS_KEEPALIVE_PROBES` | uint32_t | 1 | — | 探测次数上限，超过断链，目前固定为 1（env 入口已去除，恒默认值） | 否 | — | — | — |
 | `UBS_CONNECTS_BUF_DEFAULT_KB` | uint32_t | 64 | 4-256，且必须为 2 的幂（非 2 的幂向下取整，如 200→128） | 收发缓冲环默认大小 KB（原 SEND/RECV 两常数归一，经握手报文上报） | 是 | `UBS_CONNECTS_BUF_DEFAULT_KB` | `ubsocket_connects_buf_default_kb` | — |
-| `UBS_SEND_BUF_LAZY_ALLOC` | bool | false | 0/1 | send ring 懒分配：true=首次写时才分配并在空闲超 `UBS_SEND_BUF_IDLE_RELEASE_SEC` 后回收；false=建链时立即分配且不回收 | 是 | `UBS_SEND_BUF_LAZY_ALLOC` | — | — |
-| `UBS_SEND_BUF_IDLE_RELEASE_SEC` | uint32_t | 3 | 0-86400 | 懒分配 send ring 的空闲回收窗口（秒），超过该时长无写则回收 send buffer；0=禁用回收（需 `UBS_SEND_BUF_LAZY_ALLOC=true` 才生效） | 是 | `UBS_SEND_BUF_IDLE_RELEASE_SEC` | — | — |
 | `UBS_INLINE_DATA_THRESHOLD` | uint32_t | 4096 | 256-4096 | 大小包派发预算（字节，含 24B 消息头）：单笔 writev 总量 ≤ (值−24) 走 inline（WRITE_IN_BAND），否则走大包路径；默认 4096−24=4072；仅本端策略，无需两端一致 | 是 | `UBS_INLINE_DATA_THRESHOLD` | `ubsocket_inline_data_threshold` | — |
 | `UBS_BUF_DIRECT_INIT_BLOCK_COUNT` | uint16_t | 4 | 1-2048 | 直初始化块数 | 是 | `UBS_BUF_DIRECT_INIT_BLOCK_COUNT` | — | — |
 | `UBS_WRITE_LARGE_THRESHOLD` | uint32_t | 64 | 0-1024 | 单次writev发送中大iovec分批发送，该值限制每批大iovec数量；0表示逐个flush | 是 | `UBS_WRITE_LARGE_THRESHOLD` | `ubsocket_write_large_threshold` | — |

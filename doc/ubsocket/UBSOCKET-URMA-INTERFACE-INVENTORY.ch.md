@@ -229,7 +229,7 @@
 
 | urma 接口 | 调用点 |
 | --- | --- |
-| `urma_post_jetty_send_wr` | 经 `UrmaJetty::PostSendWr` → `urma_data_rx_ops.cpp:658`、`urma_poller_agg.cpp:339`；经 `PostWriteImm` → `urma_data_tx_ops.cpp:316/435`、`urma_data_rx_ops.cpp:605`、`urma_socket.cpp:290` |
+| `urma_post_jetty_send_wr` | 经 `UrmaJetty::PostSendWr` → `core/urma/tx_rx/urma_data_rx_ops.cpp:658`、`urma_poller_agg.cpp:339`；经 `PostWriteImm` → `core/urma/tx_rx/urma_data_tx_ops.cpp:316/435`、`core/urma/tx_rx/urma_data_rx_ops.cpp:605`、`urma_socket.cpp:290` |
 | `urma_post_jetty_recv_wr` | 经 `UrmaJetty::PostRecvWr` → `urma_socket.cpp:873`、`urma_poller_agg.cpp:302` |
 
 ### 完成队列（Poll / Wait / Ack / Rearm）

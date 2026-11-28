@@ -39,6 +39,7 @@ enum UrmaJettyType : uint8_t;
 constexpr uint32_t URMA_MAX_JFS_DEPTH = 8U * 1024U;  /* JFS (send queue) max depth: 8K */
 constexpr uint32_t URMA_MAX_JFC_DEPTH = 32U * 1024U; /* JFC/JFR (completion/receive side) max depth: 32K */
 constexpr uint32_t URMA_IDLE_JETTY_DEPTH = 1U;       /* Minimal depth for the idle jetty */
+constexpr uint32_t URMA_CONN_BUF_PAGE_SIZE = 4096U;  /* shared conn-buf send/recv page size in bytes */
 
 /* send plan builder selection (UBS_TX_PLAN_MODE env, string form): "threshold" | "merge" | "compose" | "auto" */
 enum class TxPlanMode : uint8_t {
@@ -106,10 +107,6 @@ public:
     static BufShrinkMode UBS_BUF_SHRINK_MODE;
     /* externalized from constants */
     static uint32_t UBS_CONNECTS_BUF_DEFAULT_KB; /* unified send/recv buffer default KB, negotiated via handshake */
-    static bool
-        UBS_SEND_BUF_LAZY_ALLOC; /* true: allocate the send ring on first write and reclaim it when idle; false: eager send allocation, no reclaim */
-    static uint32_t
-        UBS_SEND_BUF_IDLE_RELEASE_SEC; /* idle window (seconds) after which the lazily allocated send buffer is reclaimed; 0 disables */
     static uint32_t
         UBS_INLINE_DATA_THRESHOLD; /* inline budget in bytes incl. header: total <= (value - header cost) goes inline (WRITE_IN_BAND), else large path; range 256-8192 */
     static uint32_t
@@ -125,7 +122,9 @@ public:
     static uint32_t
         UBS_TX_MERGE_MAX_IOVCNT; /* merge 模式: writev 的 iov 个数超过此值则跳过 merge 回退 threshold 原始流程; range 1-65536, 默认 128 */
     static uint32_t
-        UBS_RX_MAX_IN_FLIGHT; /* rx reorder window bound: seq at or beyond consumed + this is rejected (keep > max ctrl msgs per send_buf; the 27-bit wire seq expands into the 64-bit logical space as long as this stays below 2^26) */
+        UBS_RX_MAX_IN_FLIGHT; /* rx reorder window bound: seq at or beyond consumed + this is rejected (keep > max ctrl msgs per send_buf; the 23-bit wire seq expands into the 64-bit logical space as long as this stays below 2^22) */
+    /* per data jetty rx data queue depth, i.e. recv data WRs posted on its jfr (UBS_RX_DATA_QUEUE_DEPTH, default 2048) */
+    static uint32_t UBS_RX_DATA_QUEUE_DEPTH;
     /* setting for shared jetty pool */
     static UrmaJettyType UBS_JETTY_POOL_MODE;
     static uint32_t UBS_JETTY_POOL_SHARED_TX_COUNT; /* send pJetty count of the shared pool */
@@ -137,6 +136,8 @@ public:
      * send jetty shares it between ctrl and data (reservation needs >= 2 per ctx). Dedicated-mode
      * jetty pools are unaffected (one jetty per connection). */
     static CtrlChannelMode UBS_CTRL_CHANNEL_MODE;
+    /* whether the connects buffer is shared across connections (UBS_CONNECTS_BUF_SHARED_ENABLE, default true) */
+    static bool UBS_CONNECTS_BUF_SHARED_ENABLE;
     /* flow control mode + process-level in-flight RDMA READ WR credit limit (over-limit READ chains park and resume as CQEs return credits). */
     static FlowControlMode UBS_FLOW_CONTROL;
     static uint32_t UBS_FC_RX_CREDIT_READ_WRS;

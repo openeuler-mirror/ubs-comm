@@ -185,7 +185,7 @@ bool MergeTxPlanBuilder::Build(const struct iovec *iov, int iovcnt, TxPlan &plan
          *  - not overlapping any merged entry already emitted for this block.
          * With these guards a copy only ever touches gap bytes inside the list's own span;
          * dense upper-layer layouts (brpc) leave no such gaps and the merge degenerates to
-         * a 1:1 view — the LARGE-path repack in UrmaTxOps::WriteLargePath delivers the
+         * a 1:1 view — the LARGE-path repack in DataTxPlanExecutor::WriteLargePath delivers the
          * block-granularity coalescing for such layouts. */
         const uintptr_t span_end = pre.merge_span_end[i]; /* end of this list's span inside the block */
 
@@ -260,7 +260,7 @@ bool MergeTxPlanBuilder::Build(const struct iovec *iov, int iovcnt, TxPlan &plan
     /* Batch planning at mini-block granularity — every batch is LARGE. This replaces the
      * threshold INLINE/LARGE dispatch for the merge strategy: instead of pushing each ~2KB
      * inline (WRITE_IN_BAND), batches accumulate up to one mini block of payload and the
-     * large path (UrmaTxOps::WriteLargePath in merge mode → WriteLargeIO) repacks each batch
+     * large path (DataTxPlanExecutor::WriteLargePath in merge mode → WriteLargeIO) repacks each batch
      * into fresh pool blocks — one contiguous copy per block, one PageBufferInMessage
      * descriptor per block, so the peer issues one full-block RDMA READ per batch instead of
      * per-message inline pushes. Fewer, larger reads is the whole point of the merge mode.
@@ -291,7 +291,7 @@ ComposeTxPlanBuilder::ComposeTxPlanBuilder() noexcept
 {
     sendLimit_ = static_cast<size_t>(UrmaSetting::UBS_COMPOSE_MAX_SEND_BUF_UNITS) *
                  static_cast<size_t>(UrmaSetting::URMA_SND_BUFF_ALLOC_UNIT);
-    largeLimit_ = static_cast<size_t>(UrmaSetting::UBS_COMPOSE_MAX_LARGE_64K_UNITS) * 64U * 1024U;
+    largeLimit_ = static_cast<size_t>(UrmaSetting::UBS_COMPOSE_MAX_LARGE_64K_UNITS) * (64U * 1024U - sizeof(Block));
 }
 
 bool ComposeTxPlanBuilder::Build(const struct iovec *iov, int iovcnt, TxPlan &plan) noexcept
@@ -317,7 +317,7 @@ bool ComposeTxPlanBuilder::Build(const struct iovec *iov, int iovcnt, TxPlan &pl
         /* 一条 PRE_WRITE_COMPOSE 的头部 + 所有段头/内联小段必须落在 send_limit 内，
          * 且大IO数据总量不超过 UBS_COMPOSE_MAX_LARGE_64K_UNITS * 64KB */
         size_t bytes_to_be_copied = sizeof(UrmaMessageHead);
-        size_t large_bytes = 0;
+        size_t total_bytes = 0;
         size_t bytes = 0;
         uint16_t large_cnt = 0;
         int start = i;
@@ -326,13 +326,13 @@ bool ComposeTxPlanBuilder::Build(const struct iovec *iov, int iovcnt, TxPlan &pl
             const size_t len = iov[j].iov_len;
             size_t slice_size = 0;
 
+            if (total_bytes + len > largeLimit_) {
+                break;
+            }
             if (len <= URMA_COMPOSE_TINY_IO_MAX) {
                 slice_size = sizeof(ComposeDataSlice) + len;
             } else {
-                if (large_bytes + len > largeLimit_) {
-                    break;
-                }
-                large_bytes += len;
+                total_bytes += len;
                 ++large_cnt;
                 slice_size = sizeof(ComposePtrSlice);
             }
@@ -393,6 +393,73 @@ TxPlanBuilder *SelectTxPlanBuilder(size_t tiny_cnt, size_t small_cnt, size_t med
     }
     RecordBuilderSelection(selected);
     return selected;
+}
+
+TxPlanBuilder *TxPlanPolicy::SelectShared(const DataTxPreprocess &pre) const noexcept
+{
+    if (UrmaSetting::UBS_TX_PLAN_MODE == TxPlanMode::THRESHOLD) {
+        return &ThresholdTxPlanBuilder::Instance();
+    }
+    if (UrmaSetting::UBS_TX_PLAN_MODE == TxPlanMode::COMPOSE) {
+        return &ComposeTxPlanBuilder::Instance();
+    }
+    if (UrmaSetting::UBS_TX_PLAN_MODE == TxPlanMode::AUTO) {
+        return SelectTxPlanBuilder(pre.tiny_iov_cnt, pre.small_iov_cnt, pre.medium_iov_cnt,
+                                   static_cast<size_t>(pre.real_iov_cnt));
+    }
+    /* Shared conn-buf has no merge transport; threshold is the safe fallback. */
+    return &ThresholdTxPlanBuilder::Instance();
+}
+
+TxPlanBuilder *TxPlanPolicy::SelectDedicated(const DataTxPreprocess &pre) const noexcept
+{
+    if (UrmaSetting::UBS_TX_PLAN_MODE == TxPlanMode::AUTO) {
+        return SelectTxPlanBuilder(pre.tiny_iov_cnt, pre.small_iov_cnt, pre.medium_iov_cnt,
+                                   static_cast<size_t>(pre.real_iov_cnt));
+    }
+#if UBS_ENABLE_MERGE_TX_PLAN
+    if (UrmaSetting::UBS_TX_PLAN_MODE == TxPlanMode::MERGE) {
+        return &MergeTxPlanBuilder::Instance();
+    }
+#endif
+    if (UrmaSetting::UBS_TX_PLAN_MODE == TxPlanMode::COMPOSE) {
+        return &ComposeTxPlanBuilder::Instance();
+    }
+    return &ThresholdTxPlanBuilder::Instance();
+}
+
+bool TxPlanPolicy::Build(bool shared_conn_buf, const DataTxPreprocess &pre, const struct iovec *iov, int iovcnt,
+                         TxPlan &plan) const noexcept
+{
+    if (shared_conn_buf) {
+        /* One shared conn-buf message must fit a 4K page. */
+        ComposeTxPlanBuilder::Instance().SetSendLimit(URMA_CONN_BUF_PAGE_SIZE);
+        TxPlanBuilder *builder = SelectShared(pre);
+        if (LIKELY(builder->Build(iov, iovcnt, plan))) {
+            return true;
+        }
+        if (builder == &ThresholdTxPlanBuilder::Instance()) {
+            return false;
+        }
+        return ThresholdTxPlanBuilder::Instance().Build(iov, iovcnt, plan);
+    }
+
+    TxPlanBuilder *builder = SelectDedicated(pre);
+    if (LIKELY(builder != nullptr && builder->Build(iov, iovcnt, plan))) {
+        return true;
+    }
+    /* A builder that cannot handle this input falls back to the threshold strategy. */
+    if (UNLIKELY(builder == &ThresholdTxPlanBuilder::Instance() ||
+                 !ThresholdTxPlanBuilder::Instance().Build(iov, iovcnt, plan))) {
+        return false;
+    }
+    return true;
+}
+
+const TxPlanPolicy &GetTxPlanPolicy() noexcept
+{
+    static const TxPlanPolicy instance;
+    return instance;
 }
 
 } // namespace urma

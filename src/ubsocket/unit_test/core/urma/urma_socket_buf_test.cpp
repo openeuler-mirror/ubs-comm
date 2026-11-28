@@ -18,7 +18,7 @@
 #include <thread>
 #include <vector>
 
-#include "core/urma/urma_socket_buf.h"
+#include "core/urma/tx_rx/urma_data_ring_buf.h"
 #include "core/urma/urma_socket_types.h"
 
 using namespace ock::ubs::urma;

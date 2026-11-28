@@ -27,6 +27,9 @@ namespace ock {
 namespace ubs {
 namespace urma {
 
+class IntermediateBufPool;
+class UrmaSharedJettyPool;
+
 /*
  * Receive slot state machine for tracking per-message lifecycle:
  *   IDLE      --(WRITE_IN_BAND CQE arrives)--> DATA_READY  (inline data, ready to consume)
@@ -86,6 +89,24 @@ public:
     }
 
     /*
+     * Shared conn-buf "data reached" entry. The receiver context carries the buffered page the
+     * payload landed in; the dispatcher defers the slot progression exactly like DataReached().
+     */
+    Result DataReachedPool(const SocketPtr &sock, ReceiverCRContext recv_ctx, uint64_t write_imm) noexcept
+    {
+        return rx_dispatcher_->HandlePoolDataReached(*this, sock, recv_ctx, write_imm);
+    }
+
+    Result ProcessDataReachedPool(const SocketPtr &sock, ReceiverCRContext recv_ctx, uint64_t write_imm) noexcept;
+
+    void DiscardPendingEvents() noexcept
+    {
+        rx_dispatcher_->DiscardPending(*this, SocketPtr{});
+    }
+
+    void DiscardPoolRecv(ReceiverCRContext recv_ctx) noexcept;
+
+    /*
      * Poller/CQE-side "RDMA READ finished" entry, invoked when a READ_DATA_REQUEST CQE arrives.
      * Validates the slot is in READING, replies POST_WRITE to the sender, and transitions
      * the slot to DATA_READY. Strategy semantics match DataReached.
@@ -138,12 +159,27 @@ public:
      */
     void FcAbortRead(uint64_t seq_no) noexcept;
 
+    /* Shared conn-buf wiring: mode and arena owner, set once when the socket is assembled. */
+    void SetConnBuf(ConnBufMode mode, IntermediateBufPool *pool, UrmaSharedJettyPool *shared_pool) noexcept
+    {
+        conn_buf_mode_ = mode;
+        conn_buf_pool_ = pool;
+        shared_jetty_pool_ = shared_pool;
+    }
+
 private:
+    friend class RingRxDataHandler;
+    friend class SharedConnBufRxDataHandler;
+
     /*
      * Single read attempt: consumes whatever data is ready. EAGAIN means
      * nothing was consumed, so the blocking loop can retry after a wakeup.
      */
     ssize_t ReadVOnce(const SocketPtr &sock, const struct iovec *iov, int iovcnt, uint32_t flags);
+
+    void ReleaseSharedInlinePage(uint64_t write_imm) noexcept;
+    void ReleaseSharedPage(uint64_t write_imm) noexcept;
+    bool ResolveRecvCtrl(UrmaSocket *urma_sock, uint64_t buf_offset, const uint8_t *&base, size_t &capacity) noexcept;
 
     /* A built READ WR chain, held by DataSlot while a suffix is not posted yet (defined below). */
     struct BuildReadWrCtx;
@@ -250,6 +286,8 @@ private:
     Result IssueComposeReadRequest(const SocketPtr &sock, uint64_t seq_no, uint64_t write_imm, DataSlot &slot) noexcept;
 
     /* Parses the compose slice chain from recv_buf (validates geometry, rejects empty chains). */
+    Result ParseComposeSlices(const SocketPtr &sock, const uint8_t *ctrl_base, size_t ctrl_capacity, uint64_t seq_no,
+                              std::vector<ComposeParsedSlice> &parsed, size_t &total_logical) noexcept;
     Result ParseComposeSlices(const SocketPtr &sock, UrmaSocket *urma_sock, uint64_t seq_no, uint64_t offset,
                               std::vector<ComposeParsedSlice> &parsed, size_t &total_logical) noexcept;
 
@@ -280,7 +318,7 @@ private:
      * Results accumulated into ctx.wrs as a linked list.
      */
     void BuildReadWrs(const SocketPtr &sock, uint32_t data_count, uint64_t msg_offset, Block *head_block,
-                      BuildReadWrCtx &ctx) noexcept;
+                      BuildReadWrCtx &ctx, const uint8_t *ctrl_base = nullptr) noexcept;
 
     /*
      * Zero-copy read for PRE_WRITE (large IO) with UBS_IO_FLAG_USE_BRPC_BLOCK.
@@ -325,9 +363,9 @@ private:
     Result ProcessDataReached(const SocketPtr &sock, uint64_t seq_no, uint64_t write_imm) noexcept;
 
     /*
-     * Maps a 27-bit on-wire sequence number into the 64-bit logical space anchored at
+     * Maps a 23-bit on-wire sequence number into the 64-bit logical space anchored at
      * `consumed` (the next seq the consumer expects). Valid in-flight seqs are in
-     * [consumed, consumed + UBS_RX_MAX_IN_FLIGHT) and the window is kept well below 2^26,
+     * [consumed, consumed + UBS_RX_MAX_IN_FLIGHT) and the window is kept well below 2^22,
      * so the only wrap case is a wire value that falls just before `consumed` in the
      * current epoch but is actually an early message of the next epoch. A value that is
      * genuinely behind (stale/duplicate) or too far ahead is returned as-is and then
@@ -406,8 +444,8 @@ private:
      * UBS_RX_MAX_IN_FLIGHT): a seq at or beyond consumed + bound is rejected. Keep the configured
      * value above the max ctrl messages per send_buf (cap / UrmaSetting::URMA_SND_BUFF_ALLOC_UNIT, default
      * 131072/1024 = 128), otherwise the rejection path drops WRITE_IMM events that no retry
-     * path re-delivers and the send ring deadlocks. It is also kept well below 2^26 so the
-     * 27-bit on-wire sequence number expands unambiguously into the 64-bit logical sequence.
+     * path re-delivers and the send ring deadlocks. It is also kept well below 2^22 so the
+     * 23-bit on-wire sequence number expands unambiguously into the 64-bit logical sequence.
      */
     static constexpr uint64_t INVALID_SEQ = UINT64_MAX;
 
@@ -431,6 +469,9 @@ private:
 
     BlockCache block_cache_;                          /* cache for zero-copy block management */
     std::unique_ptr<UrmaRxDispatcher> rx_dispatcher_; /* mode-selected RX event delivery strategy */
+    ConnBufMode conn_buf_mode_ = ConnBufMode::DEDICATED_CONN_BUF;
+    IntermediateBufPool *conn_buf_pool_ = nullptr;
+    UrmaSharedJettyPool *shared_jetty_pool_ = nullptr;
 };
 
 ALWAYS_INLINE uint64_t UrmaRxOps::RecoverSeqNo(uint64_t wireSeq, uint64_t consumed) noexcept
@@ -440,6 +481,17 @@ ALWAYS_INLINE uint64_t UrmaRxOps::RecoverSeqNo(uint64_t wireSeq, uint64_t consum
         candidate += URMA_SEQ_WIRE_MOD;
     }
     return candidate;
+}
+
+ALWAYS_INLINE Result UrmaRxOps::ParseComposeSlices(const SocketPtr &sock, UrmaSocket *urma_sock, uint64_t seq_no,
+                                                   uint64_t offset, std::vector<ComposeParsedSlice> &parsed,
+                                                   size_t &total_logical) noexcept
+{
+    if (UNLIKELY(urma_sock == nullptr || offset > urma_sock->conn_buf_size_)) {
+        return UBS_ERROR;
+    }
+    const auto *base = reinterpret_cast<const uint8_t *>(urma_sock->recv_buf_addr_) + offset;
+    return ParseComposeSlices(sock, base, urma_sock->conn_buf_size_ - offset, seq_no, parsed, total_logical);
 }
 
 } // namespace urma

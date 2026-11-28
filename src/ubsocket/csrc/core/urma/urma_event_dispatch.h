@@ -15,6 +15,7 @@
 #include <memory>
 
 #include "core/ubsocket_core_types.h"
+#include "urma_socket_types.h"
 
 namespace ock {
 namespace ubs {
@@ -58,11 +59,22 @@ public:
     virtual Result HandleDataReadFinished(UrmaRxOps &ops, const SocketPtr &sock, uint64_t seq_no) noexcept = 0;
 
     /*
+     * Shared conn-buf poller-side arrival: the payload landed in a global recv page referenced
+     * by recv_ctx. Inline mode advances the slot now; Queue mode enqueues a DATA_REACHED_POOL
+     * command carrying recv_ctx.
+     */
+    virtual Result HandlePoolDataReached(UrmaRxOps &ops, const SocketPtr &sock, ReceiverCRContext recv_ctx,
+                                         uint64_t write_imm) noexcept = 0;
+
+    /*
      * Consumer side, invoked at the start of every ReadV. Queue mode drains the deferred
      * events (the only place that advances slots / posts QP work for that connection);
      * Inline mode is a no-op.
      */
     virtual void DrainEvents(UrmaRxOps &ops, const SocketPtr &sock) noexcept = 0;
+
+    /* Socket teardown: drop queued commands without dispatching them (returns recv pages). */
+    virtual void DiscardPending(UrmaRxOps &ops, const SocketPtr &sock) noexcept = 0;
 };
 
 /* Create the per-connection strategy matching the active EpollHandleMode. */

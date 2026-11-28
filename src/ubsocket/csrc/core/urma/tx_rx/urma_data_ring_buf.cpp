@@ -14,7 +14,7 @@
 #include <stdexcept>
 #include <string>
 
-#include "urma_socket_buf.h"
+#include "urma_data_ring_buf.h"
 #include "urma_socket_types.h"
 
 #include "common/ubsocket_logger.h"

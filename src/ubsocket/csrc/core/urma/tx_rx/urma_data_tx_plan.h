@@ -21,6 +21,8 @@ namespace ock {
 namespace ubs {
 namespace urma {
 
+class DataTxPreprocess;
+
 /* Batch send type: carried by each plan entry; the executor dispatches on it */
 enum class TxBatchType : uint8_t {
     INLINE = 0, /* Small path: ctrl header + payload copied inline into send_buf, WRITE_IN_BAND (WriteInline) */
@@ -105,7 +107,7 @@ public:
 
 /*
  * Send plan generation interface: splits the whole iov array and produces the ordered batch cuts
- * taken by the executor (UrmaTxOps::ExecuteTxPlan). Must finish in a single pass and accumulate
+ * taken by the executor (DataTxPlanExecutor::Execute). Must finish in a single pass and accumulate
  * total_bytes along the way. Future scenarios (priority scheduling, adaptive fusion, etc.) provide
  * their own implementations.
  * Contract: Build resets the plan and generates from scratch; returns false when the strategy
@@ -162,7 +164,7 @@ private:
  *     (brpc: [body][header] per block, iov order [header, body]) leave no safe gaps and this
  *     stage degenerates to a 1:1 view;
  *  2. batch planning at block payload granularity, every batch LARGE — the large path
- *     (UrmaTxOps::WriteLargePath in merge mode → WriteLargeIO) then repacks each batch into
+ *     (DataTxPlanExecutor::WriteLargePath in merge mode → WriteLargeIO) then repacks each batch into
  *     fresh pool blocks: one contiguous copy per block, one PageBufferInMessage descriptor
  *     per block, so the peer issues one full-block RDMA READ per batch instead of per-message
  *     inline pushes (fewer, larger reads). UBS_INLINE_DATA_THRESHOLD is not consulted: merge
@@ -208,6 +210,12 @@ public:
 
     bool Build(const struct iovec *iov, int iovcnt, TxPlan &plan) noexcept override;
 
+    /* Shared conn-buf: cap one message's control bytes to one 4K page. */
+    void SetSendLimit(size_t bytes) noexcept
+    {
+        sendLimit_ = bytes;
+    }
+
 private:
     ComposeTxPlanBuilder() noexcept;
 
@@ -215,6 +223,26 @@ private:
     size_t sendLimit_{0};  /* send_buf bytes per COMPOSE message */
     size_t largeLimit_{0}; /* large-IO bytes per COMPOSE message */
 };
+
+/*
+ * Send-plan policy. Single concrete implementation: the conn-buf mode is passed by the caller so
+ * shared conn-buf (4K page, no merge transport) and dedicated conn-buf select different builders
+ * at runtime.
+ */
+class TxPlanPolicy {
+public:
+    /* Build the plan according to the policy, including 4K splitting for shared conn-buf. */
+    bool Build(bool shared_conn_buf, const DataTxPreprocess &pre, const struct iovec *iov, int iovcnt,
+               TxPlan &plan) const noexcept;
+
+private:
+    /* Select the builder for the current writev (may be null when fixed by the policy). */
+    TxPlanBuilder *SelectShared(const DataTxPreprocess &pre) const noexcept;
+    TxPlanBuilder *SelectDedicated(const DataTxPreprocess &pre) const noexcept;
+};
+
+/* Process-wide stateless plan policy. */
+const TxPlanPolicy &GetTxPlanPolicy() noexcept;
 
 } // namespace urma
 } // namespace ubs

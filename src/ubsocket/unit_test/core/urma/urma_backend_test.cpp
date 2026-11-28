@@ -15,10 +15,10 @@
 #include <cstdlib>
 #include <cstring>
 
+#include "common/ubsocket_lock.h"
 #include "jetty/urma_jetty_dedicated.h"
 #include "jetty/urma_jetty_pool_abstract.h"
 #include "jetty/urma_jetty_pool_dedicated.h"
-#include "common/ubsocket_lock.h"
 #include "under_api/dl_api.h"
 #include "under_api/dl_libc_api.h"
 #include "urma_backend.h"
@@ -601,7 +601,7 @@ TEST_F(UrmaBackendTest, HandleCqeIgnoresUnsupportedOrMissingSockets)
     crs[2].opcode = URMA_CR_OPC_WRITE_WITH_IMM;
     crs[3].status = URMA_CR_SUCCESS;
     crs[3].opcode = URMA_CR_OPC_WRITE_WITH_IMM;
-    crs[3].user_ctx = SenderCRContext{CTRL_DATA_RECEiVE, 0, 778, 0}.value; /* fd 未注册, gen 任意 */
+    crs[3].user_ctx = SenderCRContext{CTRL_DATA_REQUEST, 0, 778, 0}.value; /* fd 未注册, gen 任意 */
     EXPECT_EQ(UBS_OK, backend_->HandleCqe(0, 4, crs));
 
     urma_cr_t error{};
@@ -638,8 +638,8 @@ TEST_F(UrmaBackendTest, HandleCqeDispatchesValidSocketAndErrorPaths)
     crs[2].status = URMA_CR_SUCCESS;
     crs[2].flag.bs.s_r = 1;
     crs[2].opcode = URMA_CR_OPC_WRITE_WITH_IMM;
-    crs[2].user_ctx = SenderCRContext{CTRL_DATA_RECEiVE, 2, fd, urmaSocket->CqeGeneration()}.value;
-    WriteImmData imm{CLOSE, 0};
+    crs[2].user_ctx = ReceiverCRContext(0).value;
+    WriteImmData imm{CLOSE, 0, 0, fd, urmaSocket->CqeGeneration()};
     crs[2].imm_data = imm.data;
     EXPECT_EQ(UBS_OK, backend_->HandleCqe(0, 3, crs));
 
@@ -722,8 +722,8 @@ TEST_F(UrmaBackendTest, HandleCqeDropsStaleGenerationCqes)
     crs[1].status = URMA_CR_SUCCESS;
     crs[1].flag.bs.s_r = 1;
     crs[1].opcode = URMA_CR_OPC_WRITE_WITH_IMM;
-    crs[1].user_ctx = SenderCRContext{CTRL_DATA_RECEiVE, 0, fd, staleGen}.value;
-    WriteImmData imm{CLOSE, 0};
+    crs[1].user_ctx = ReceiverCRContext(0).value;
+    WriteImmData imm{CLOSE, 0, 0, fd, staleGen};
     crs[1].imm_data = imm.data;
     /* SHUTDOWN 发送 CQE: 零 payload SEND_IMM 无本地副作用, 无论 gen 是否匹配都走兜底
      * continue; 此处用 staleGen 反向验证它不会被误路由到 read-done 分支。 */
@@ -758,7 +758,7 @@ TEST_F(UrmaBackendTest, CqeGenerationStaysWithinEightBitsAcrossFdReuse)
         ASSERT_LT(sock->CqeGeneration(), 256) << "reuse round " << i;
     }
     /* 跨过 256 后: 盖章(构造内掩码)与比对(getter)两侧位宽一致 */
-    auto stamped = SenderCRContext{CTRL_DATA_RECEiVE, 0, fd, sock->CqeGeneration()};
+    auto stamped = SenderCRContext{CTRL_DATA_REQUEST, 0, fd, sock->CqeGeneration()};
     EXPECT_EQ(stamped.gen, sock->CqeGeneration());
     /* 分发比对通过: 用当前世代构造的 CQE 可正常分发(read-done 分支) */
     SocketPtr socket = RefConvert<UrmaSocket, Socket>(sock);
@@ -842,9 +842,11 @@ TEST_F(UrmaBackendTest, FullInitRunsAllUpperLayerStages)
     backend_->urma_inited_ = true;
     MOCKER_CPP(&UrmaBackend::InitContextPool).expects(once()).will(returnValue(static_cast<int32_t>(UBS_OK)));
     MOCKER_CPP(&UrmaBackend::InitPollerSet).expects(once()).will(returnValue(static_cast<int32_t>(UBS_OK)));
-    MOCKER_CPP(&UrmaBackend::InitJettyPool).expects(once()).will(returnValue(static_cast<int32_t>(UBS_OK)));
     MOCKER_CPP(&UrmaBackend::InitIoBufPool).expects(once()).will(returnValue(static_cast<int32_t>(UBS_OK)));
+    MOCKER_CPP(&UrmaBackend::InitConnBufPool).expects(once()).will(returnValue(static_cast<int32_t>(UBS_OK)));
+    MOCKER_CPP(&UrmaBackend::InitJettyPool).expects(once()).will(returnValue(static_cast<int32_t>(UBS_OK)));
     MOCKER_CPP(&UrmaBackend::InitObjectPool).expects(once()).will(returnValue(static_cast<int32_t>(UBS_OK)));
+    MOCKER_CPP(&UrmaBackend::InitKeepAliveManager).expects(once()).will(returnValue(static_cast<int32_t>(UBS_OK)));
 
     EXPECT_EQ(UBS_OK, backend_->Init(false));
     EXPECT_TRUE(backend_->inited_);
@@ -852,10 +854,14 @@ TEST_F(UrmaBackendTest, FullInitRunsAllUpperLayerStages)
 
 TEST_F(UrmaBackendTest, FullInitCleansUpForEveryFailedUpperLayerStage)
 {
-    using InitStage = ock::ubs::Result (UrmaBackend::*)() noexcept;
-    /* 必须与 UrmaBackend::Init 的实际调用顺序一致：ContextPool -> PollerSet -> IoBufPool -> JettyPool -> ObjectPool */
-    const InitStage stages[] = {&UrmaBackend::InitContextPool, &UrmaBackend::InitPollerSet, &UrmaBackend::InitIoBufPool,
-                                &UrmaBackend::InitJettyPool, &UrmaBackend::InitObjectPool};
+    /* 非 noexcept 成员指针可同时承接 noexcept 阶段和 InitKeepAliveManager（非 noexcept）。
+     * 顺序必须与 UrmaBackend::Init 一致：ContextPool -> PollerSet -> IoBufPool -> ConnBufPool
+     * -> JettyPool -> ObjectPool -> KeepAliveManager */
+    using InitStage = ock::ubs::Result (UrmaBackend::*)();
+    const InitStage stages[] = {&UrmaBackend::InitContextPool,     &UrmaBackend::InitPollerSet,
+                                &UrmaBackend::InitIoBufPool,       &UrmaBackend::InitConnBufPool,
+                                &UrmaBackend::InitJettyPool,       &UrmaBackend::InitObjectPool,
+                                &UrmaBackend::InitKeepAliveManager};
     for (auto failedStage : stages) {
         backend_->urma_inited_ = true;
         for (auto stage : stages) {

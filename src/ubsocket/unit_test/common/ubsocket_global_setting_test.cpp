@@ -71,6 +71,9 @@ protected:
         GlobalSetting::UBS_PROF_MODE = "fast";
         GlobalSetting::UBS_PROF_DUMP_INTERVAL_MIN = 1;
         GlobalSetting::UBS_PROF_DUMP_PATH = "/tmp/ubsocket/profiling";
+        GlobalSetting::UBS_SPLIT_TRACE_ENABLED = false;
+        GlobalSetting::UBS_SPLIT_TRACE_BUF_CAPACITY = 65535;
+        GlobalSetting::UBS_SPLIT_TRACE_DRAIN_INTERVAL_MS = 10;
         GlobalSetting::UBS_STAT_FILE_PATH = savedStatPath_;
         GlobalSetting::UBS_PORT_COOLDOWN_SEC = 60;
         GlobalSetting::UBS_PRE_ALLOC_SYSTEM_FD_NUM = 45000;
