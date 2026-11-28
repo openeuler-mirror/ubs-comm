@@ -70,6 +70,8 @@ enum ProfilingTPId : uint32_t {
     // urma_socket打点
     URMA_ALLOC_SEND_BUF,     // 申请send_buf
     URMA_INLINE_MEM_CPY,     // 小IOmemcpy耗时
+    URMA_INLINE_POST,        // 小IO POST_WRITE/POST_SEND 提交耗时
+    URMA_INLINE_ACK_PROC,    // 小IO WRITE_IN_BAND_ACK 处理耗时
     URMA_FULL_IO_INLINE,     // 小IO通信处理完整流程用时
     URMA_FULL_IO_LARGE,      // 大IO通信处理完整流程用时
     _URMA_TX_PLAN_THRESHOLD, // Threshold tx_plan build耗时
@@ -95,6 +97,8 @@ enum ProfilingTPId : uint32_t {
     _URMA_TPS_CMP, // compose
 
     UB_DESTROY_RES, // UrmaSocket::DestroyUrmaResources 时长
+    URMA_INLINE_CQE_RELEASE, // shared 小IO 发送完成 CQE 释放 send_buf 耗时
+    URMA_LARGE_ACK_PROC,     // 大IO POST_WRITE ACK 处理耗时
 
     // count the number of ProfilingTPId
     UBSOCKET_PROF_COUNT,

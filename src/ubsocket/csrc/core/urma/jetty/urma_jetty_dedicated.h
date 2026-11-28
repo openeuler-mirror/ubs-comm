@@ -51,7 +51,7 @@ public:
 
     ALWAYS_INLINE urma_jetty_id_t RawJettyId() const noexcept override
     {
-        return jetty_->RawJettyId();;
+        return jetty_->RawJettyId();
     }
 
     bool GetRemoteEid(urma_eid_t &eid) const noexcept override
@@ -75,8 +75,10 @@ public:
     }
 
     ALWAYS_INLINE Result ImportRemoteJetty(const UrmaContextPtr &ctx, const urma_jetty_id_t &peer_jetty_id,
-                                           uint32_t peer_token) noexcept override
+                                           uint32_t peer_token,
+                                           UrmaJettyRole role = UrmaJettyRole::DATA) noexcept override
     {
+        (void)role;
         urma_jetty_id_t jettyId = peer_jetty_id;
         return jetty_->ImportRemoteJetty(jettyId, peer_token);
     }
@@ -94,13 +96,25 @@ public:
     ALWAYS_INLINE urma_status_t PostWriteImm(const urma_rw_wr_t &rw, uint64_t userCtx,
                                              uint32_t completeEnable = 0) noexcept override
     {
-        return jetty_->PostWriteImm(rw, userCtx, completeEnable);
+        urma_rw_wr_t stamped = rw;
+        StampImmData(stamped.notify_data);
+        return jetty_->PostWriteImm(stamped, userCtx, completeEnable);
     }
 
     ALWAYS_INLINE urma_status_t PostSendImm(const urma_send_wr_t &sendWr, uint64_t userCtx,
                                             uint32_t completeEnable = 0) noexcept override
     {
-        return jetty_->PostSendImm(sendWr, userCtx, completeEnable);
+        urma_send_wr_t stamped = sendWr;
+        StampImmData(stamped.imm_data);
+        return jetty_->PostSendImm(stamped, userCtx, completeEnable);
+    }
+
+    ALWAYS_INLINE urma_status_t PostSendImmWithBuf(const urma_send_wr_t &sendWr, uint64_t userCtx,
+                                                   uint32_t completeEnable = 0) noexcept override
+    {
+        urma_send_wr_t stamped = sendWr;
+        StampImmData(stamped.imm_data);
+        return jetty_->PostSendImm(stamped, userCtx, completeEnable);
     }
 
 private:

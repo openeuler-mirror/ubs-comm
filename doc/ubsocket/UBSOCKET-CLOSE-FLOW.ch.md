@@ -308,7 +308,7 @@ sequenceDiagram
     Note over App2: 应用随后 close -> 对端跳过 post (IsPeerClosed) 直接 libc close
 ```
 
-对端读语义判据（`urma_data_rx_ops.cpp:519-545`，head slot 无数据时）：
+对端读语义判据（`core/urma/tx_rx/urma_data_rx_ops.cpp:519-545`，head slot 无数据时）：
 
 | 对端状态 | readv 返回 | writev 返回 |
 |----------|-----------|------------|
@@ -316,7 +316,7 @@ sequenceDiagram
 | `CLOSED`（对端 CLOSE）/ `IsClosed()`（本地 HUP）/ `SHUT_WR`（对端半关） | `0`（EOF，数据已排尽后才报告） | `SHUT_WR` 时仍可写；`CLOSED` 时 `-1/EPIPE` |
 | 正常（无数据） | `-1 / EAGAIN` | 正常 |
 
-写侧拦截（`urma_data_tx_ops.cpp:253-274`）：`SOCK_STAT_CLOSE / IsPeerClosed / IsPeerReset / IsClosed` → `-1/EPIPE`；`IsWriteShutdown`（本端 SHUT_WR）→ `-1/EPIPE`。
+写侧拦截（`core/urma/tx_rx/urma_data_tx_ops.cpp:253-274`）：`SOCK_STAT_CLOSE / IsPeerClosed / IsPeerReset / IsClosed` → `-1/EPIPE`；`IsWriteShutdown`（本端 SHUT_WR）→ `-1/EPIPE`。
 
 epoll 上报细节（`urma_event_epoll.cpp:313-324`）：`EPOLLHUP|EPOLLRDHUP`（closed bits）**无条件上报**（对齐内核语义，应用未关注也报告），普通事件位按 `reach & interest` 过滤；ET/ONESHOT 模式取走即清，LT 模式保留并重写 eventfd。
 
@@ -348,7 +348,7 @@ flowchart TD
 - **对端收到 SHUTDOWN**（`urma_socket.cpp:538` → `OnPeerShutdownWrite`，`urma_socket.cpp:412`）：`PeerCloseState=SHUT_WR` + `EPOLLRDHUP` + eventfd 唤醒；对端 readv 排尽数据后得 `EOF`，但**对端仍可写**（本端 close 时因 `IsPeerClosed()==false` 仍会 post CLOSE——这是 SHUTDOWN 与 CLOSED 的关键区别，`urma_socket.h:210` 注释）。
 - **SHUTDOWN 发送 CQE**（`urma_backend.cpp:824`）：`SHUTDOWN_NOTIFY` → `OnPostCtrlOnlyNotificationFinished`（`urma_socket.cpp:403`）释放 ctrl ring 槽（socket 保持存活，与 CLOSE 的 hold 释放不同）；世代不匹配的晚到 ctrl CQE 丢弃（防污染新连接 send_buf 记账）。
 - **SHUT_RD 无通知**：对齐 TCP——对端无感知，本端 readv 立即 `0/EOF`。
-- RDMA 队列保序保证 SHUTDOWN imm 排在所有已发数据之后（`urma_data_rx_ops.cpp:529` 注释），故对端"排尽后 EOF"语义成立。
+- RDMA 队列保序保证 SHUTDOWN imm 排在所有已发数据之后（`core/urma/tx_rx/urma_data_rx_ops.cpp:529` 注释），故对端"排尽后 EOF"语义成立。
 
 ### 3.4 异常通知（非 graceful）
 
@@ -364,13 +364,13 @@ flowchart TD
 | POSIX 场景 | UBSocket 行为 | 实现位置 |
 |-----------|--------------|---------|
 | `close()` 默认 | 立即返回；FIN-like CLOSE 异步送达 | `ubsocket_sock.cpp:75` |
-| `close()` 后 readv | 数据面先排尽，然后 EOF | `urma_data_rx_ops.cpp:526-541` |
+| `close()` 后 readv | 数据面先排尽，然后 EOF | `core/urma/tx_rx/urma_data_rx_ops.cpp:526-541` |
 | `SO_LINGER{1,0}` | abortive，不发 CLOSE，对端最终 `ECONNRESET` | `urma_socket.cpp:298` |
 | `SO_LINGER{1,N}` | 阻塞至排空+CLOSE 上屏或 N 秒 | `urma_socket.cpp:309-356` |
 | `shutdown(SHUT_WR)` | SHUTDOWN imm 通知；对端 drain 后 EOF、仍可写 | `urma_socket.cpp:360` |
 | `shutdown(SHUT_RD)` | 仅本地 EOF，无通知 | `urma_socket.cpp:386` |
 | 对端 `close()` | `CLOSE` imm → HUP+RDHUP → readv EOF | `urma_socket.cpp:188` |
 | 对端 RST | 错误 CQE/keepalive → `ECONNRESET` | `urma_socket.cpp:195` |
-| 写已关闭连接 | `-1/EPIPE` | `urma_data_tx_ops.cpp:256` |
+| 写已关闭连接 | `-1/EPIPE` | `core/urma/tx_rx/urma_data_tx_ops.cpp:256` |
 
 ---

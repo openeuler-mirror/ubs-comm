@@ -22,13 +22,17 @@ Result UrmaAliveManager::Init(const UrmaAliveConf &options_)
     if (mRunning.exchange(true)) {
         return UBS_OK;
     }
+    if (options_.keepalive_time == 0) {
+        UBS_VLOG_DEBUG("UrmaAlive is disabled (UBS_KEEP_ALIVE_TIME=0)\n");
+        mRunning.store(false);
+        return UBS_OK;
+    }
     sem_init(&mSem, 0, 0);
     options = options_;
     mWorkerThread = std::thread(&UrmaAliveManager::RunInThread, this);
 
-    UBS_VLOG_DEBUG(
-        "UrmaAliveManager started, keep_alive_time=%u s, intvl=%u s, probes=%u, send_buf_idle_release_sec=%u\n",
-        options.keepalive_time, options.keepalive_intvl, options.keepalive_probes, options.send_buf_idle_release_sec);
+    UBS_VLOG_DEBUG("UrmaAliveManager started, keep_alive_time=%u s, intvl=%u s, probes=%u\n", options.keepalive_time,
+                   options.keepalive_intvl, options.keepalive_probes);
     return UBS_OK;
 }
 
@@ -116,7 +120,7 @@ void UrmaAliveManager::RunInThread()
         if (!mRunning) {
             break;
         }
-        if (KeepAliveEnable() || options.send_buf_idle_release_sec != 0) {
+        if (KeepAliveEnable()) {
             ArraySet<Socket>::GetInstance().ForEach(
                 [&](int fd, Socket *socket) { CheckSocket(socket, ubsocket_get_timeNs()); });
         }
@@ -140,11 +144,6 @@ void UrmaAliveManager::CheckSocket(Socket *socket, uint64_t now)
     // The acquire in CanKeepAlive observes resources published after peer import/ack.
     if (!urmaSocket->CanKeepAlive()) {
         return;
-    }
-    /* Idle send-buffer reclaim runs independently of keepalive: the lazily allocated send
-     * ring is returned to the allocator after UBS_SEND_BUF_IDLE_RELEASE_SEC without writes. */
-    if (options.send_buf_idle_release_sec != 0) {
-        urmaSocket->MaybeReleaseIdleSendBuf(now, options.send_buf_idle_release_sec);
     }
     if (!KeepAliveEnable()) {
         return;

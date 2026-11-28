@@ -11,8 +11,6 @@
 #ifndef UBS_COMM_URMA_SHARED_JETTY_H
 #define UBS_COMM_URMA_SHARED_JETTY_H
 
-#include <atomic>
-
 #include "urma_jetty_abstract.h"
 #include "urma_jetty_shared_types.h"
 
@@ -83,17 +81,22 @@ public:
 
     ALWAYS_INLINE uint32_t JettyId() const noexcept override
     {
-        return recv_jetty_ != nullptr ? recv_jetty_->JettyId() : 0;
+        return data_recv_jetty_ != nullptr ? data_recv_jetty_->JettyId() : 0;
     }
 
     ALWAYS_INLINE UrmaContextPtr Context() const noexcept override
     {
-        return recv_jetty_ != nullptr ? recv_jetty_->Context() : nullptr;
+        return data_recv_jetty_ != nullptr ? data_recv_jetty_->Context() : nullptr;
     }
 
     ALWAYS_INLINE urma_jetty_id_t RawJettyId() const noexcept override
     {
-        return recv_jetty_ != nullptr ? recv_jetty_->RawJettyId() : urma_jetty_id_t();
+        return data_recv_jetty_ != nullptr ? data_recv_jetty_->RawJettyId() : urma_jetty_id_t();
+    }
+
+    ALWAYS_INLINE urma_jetty_id_t RawCtrlJettyId() const noexcept
+    {
+        return ctrl_recv_jetty_ != nullptr ? ctrl_recv_jetty_->RawJettyId() : urma_jetty_id_t();
     }
 
     bool GetRemoteEid(urma_eid_t &) const noexcept override
@@ -104,22 +107,33 @@ public:
 
     ALWAYS_INLINE uint32_t Token() const noexcept override
     {
-        return recv_jetty_ != nullptr ? recv_jetty_->Token() : 0;
+        return data_recv_jetty_ != nullptr ? data_recv_jetty_->Token() : 0;
+    }
+
+    ALWAYS_INLINE uint32_t CtrlToken() const noexcept
+    {
+        return ctrl_recv_jetty_ != nullptr ? ctrl_recv_jetty_->Token() : 0;
     }
 
     ALWAYS_INLINE void Destroy() noexcept override
     {
-        recv_jetty_ = nullptr;
+        data_recv_jetty_ = nullptr;
+        ctrl_recv_jetty_ = nullptr;
     }
 
-    Result ImportRemoteJetty(const UrmaContextPtr &ctx, const urma_jetty_id_t &peer_jetty_id,
-                             uint32_t peer_token) noexcept override;
+    Result ImportRemoteJetty(const UrmaContextPtr &ctx, const urma_jetty_id_t &peer_jetty_id, uint32_t peer_token,
+                             UrmaJettyRole role = UrmaJettyRole::DATA) noexcept override;
 
     urma_status_t PostSendWr(urma_jfs_wr_t *wr, urma_jfs_wr_t **badWr) noexcept override;
 
     urma_status_t PostRecvWr(urma_jfr_wr_t *wr, urma_jfr_wr_t **badWr) noexcept override
     {
-        return recv_jetty_ != nullptr ? recv_jetty_->PostRecvWr(wr, badWr) : URMA_FAIL;
+        return data_recv_jetty_ != nullptr ? data_recv_jetty_->PostRecvWr(wr, badWr) : URMA_FAIL;
+    }
+
+    urma_status_t PostCtrlRecvWr(urma_jfr_wr_t *wr, urma_jfr_wr_t **badWr) noexcept
+    {
+        return ctrl_recv_jetty_ != nullptr ? ctrl_recv_jetty_->PostRecvWr(wr, badWr) : URMA_FAIL;
     }
 
     /**
@@ -133,17 +147,11 @@ public:
     urma_status_t PostWriteImm(const urma_rw_wr_t &rw, uint64_t userCtx, uint32_t completeEnable = 0) noexcept override;
 
     urma_status_t PostSendImm(const urma_send_wr_t &sendWr, uint64_t userCtx,
-                                            uint32_t completeEnable = 0) noexcept override;
+                              uint32_t completeEnable = 0) noexcept override;
 
-    ALWAYS_INLINE void SetPeerFd(uint32_t peer_fd) noexcept
-    {
-        peer_fd_.store(peer_fd, std::memory_order_relaxed);
-    }
-
-    ALWAYS_INLINE void SetPeerGen(uint8_t peer_gen) noexcept
-    {
-        peer_gen_.store(peer_gen, std::memory_order_relaxed);
-    }
+    /* TODO: post SEND_IMM with a local buffer payload; see UrmaAbstractJetty::PostSendImmWithBuf */
+    urma_status_t PostSendImmWithBuf(const urma_send_wr_t &sendWr, uint64_t userCtx,
+                                     uint32_t completeEnable = 0) noexcept override;
 
     /**
      * @brief Bind the recv jetty this connection receives on
@@ -156,31 +164,31 @@ public:
      */
     ALWAYS_INLINE void BindRecvJetty(const UrmaJettyPtr &recv_jetty) noexcept
     {
-        recv_jetty_ = recv_jetty;
+        data_recv_jetty_ = recv_jetty;
     }
 
-private:
-    /**
-     * @brief Stamp the peer-local fd/gen into one imm data word
-     *
-     * The receiver uses these fields to route the shared-jfr imm CQE to the right socket. The
-     * routing class (IsCtrlOpcode) is decoded by the caller, so this method only mutates imm_data.
-     *
-     * @param imm_data [in,out] imm data to stamp dst_fd/gen into, written back on return
-     */
-    void StampImmData(uint64_t &imm_data) noexcept;
+    ALWAYS_INLINE void BindCtrlRecvJetty(const UrmaJettyPtr &recv_jetty) noexcept
+    {
+        ctrl_recv_jetty_ = recv_jetty;
+    }
 
+    bool RepostCtrlRecv() noexcept;
+    bool ResolveRecvPage(uint32_t jfr_index, uint32_t buf_index, void *&page) noexcept;
+    bool RepostRecvPage(uint32_t jfr_index, uint32_t buf_index) noexcept;
+    void ReleaseRecvPage(uint32_t buf_index) noexcept;
+
+private:
     const UrmaSharedJettyPoolPtr pool_;
-    UrmaTargetJetty target_jetty_{};
-    UrmaJettyPtr recv_jetty_;
+    UrmaTargetJetty data_target_jetty_{};
+    UrmaTargetJetty ctrl_target_jetty_{};
+    UrmaJettyPtr data_recv_jetty_;
+    UrmaJettyPtr ctrl_recv_jetty_;
     /* send pick, resolved once at acquire time: data/ctrl slots plus the fd the pick was
      * resolved from (kept for a stage-2 slot rebuild re-pin) */
     uint32_t local_fd_ = 0;
     UrmaSendJettySlots slots_{};
     /* one CQE per complete_period_ posts on a jetty, so the shared jfs drains */
     uint32_t complete_period_ = 0;
-    std::atomic<uint32_t> peer_fd_{0};
-    std::atomic<uint8_t> peer_gen_{0};
 };
 } // namespace urma
 } // namespace ubs

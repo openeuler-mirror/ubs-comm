@@ -16,9 +16,10 @@
 
 #include "core/ubsocket_data_tx.h"
 #include "fc/urma_fc_tx_credit_limiter.h"
-#include "iobuf/allocator/ubsocket_alloc_fixed_size.h"
+#include "iobuf/expand_allocator/ubsocket_alloc_fixed_size.h"
 #include "iobuf/ubsocket_iobuf.h"
 #include "urma_data_tx_plan.h"
+#include "urma_data_tx_send_buf.h"
 #include "urma_socket.h"
 
 namespace ock {
@@ -27,23 +28,13 @@ namespace urma {
 
 class UrmaTxOps : public DataTxOps {
 public:
-    /*
-     * The send plan generator is injected via the builder parameter as a non-owning pointer; it
-     * defaults to ThresholdTxPlanBuilder (threshold splitting). In UBS_TX_PLAN_MODE=auto (default)
-     * WriteVOnce overrides it per writev via SelectTxPlanBuilder. Future scenarios can swap in
-     * other TxPlanBuilder implementations at the UrmaBackend assembly point.
-     */
-    explicit UrmaTxOps(int fd, TxPlanBuilder &builder = ThresholdTxPlanBuilder::Instance())
-        : fd_(fd),
-          plan_builder_(&builder)
-    {
-    }
+    explicit UrmaTxOps(int fd) : fd_(fd) {}
 
     ~UrmaTxOps() override = default;
 
     /*
      * Main send entry point (override of DataTxOps::WriteV). One pass builds the whole-list send
-     * plan (TxPlanBuilder, see urma_data_tx_plan.h) which ExecuteTxPlan then sends in order: inline
+     * plan (TxPlanBuilder, see urma_data_tx_plan.h) which DataTxPlanExecutor::Execute then sends in order: inline
      * batches via WriteInline (RDMA WRITE_IMM with inline data), large batches via WriteLargePath.
      *
      * Each call submits once without waiting for buffer space. The caller retries any remainder.
@@ -62,6 +53,36 @@ public:
      * Currently a no-op stub returning UBS_OK.
      */
     Result TriggerPollOut(const SocketPtr &sock, uint32_t flags) noexcept override;
+
+    /* Accessors used by the shared conn-buf send helpers. */
+    int Fd() const noexcept
+    {
+        return fd_;
+    }
+
+    uint64_t NextSeq() noexcept
+    {
+        return __atomic_fetch_add(&seq_gen_, 1U, __ATOMIC_RELAXED);
+    }
+
+    void ClearWritableOnBlocked(const SocketPtr &sock) noexcept
+    {
+        ClearWritableIfBlocked(sock);
+    }
+
+    /* Bind the per-connection conn-buf strategy assembled by UrmaSocket. Both handles are
+     * non-owning; ownership stays with the socket. `shared_conn_buf` selects the send
+     * implementation (SEND_IMM via shared 4K pages vs WRITE_IMM via the per-socket ring). */
+    void SetConnBufResources(bool shared_conn_buf, SendBufProvider &provider) noexcept
+    {
+        shared_conn_buf_ = shared_conn_buf;
+        tx_buf_provider_ = &provider;
+    }
+
+    void ClearConnBufResources() noexcept
+    {
+        tx_buf_provider_ = nullptr;
+    }
 
 private:
     /* One send attempt: may commit only part of the payload; EAGAIN means nothing was committed. */
@@ -84,73 +105,11 @@ private:
         urma_sg_t dst_sg;                 /* destination scatter-gather descriptor */
     };
 
-    /*
-     * Small IO path (≤ UBS_INLINE_DATA_THRESHOLD - header). Copies control message header +
-     * user data into a send_buf allocation, then posts RDMA WRITE_IMM with
-     * WRITE_IN_BAND opcode. Data arrives inline at the receiver's recv_buf.
-     *
-     * Returns: payload bytes sent (excludes header), or -1 with errno set.
-     */
-    ssize_t WriteInline(const SocketPtr &sock, const iovec *iov, int iovcnt, size_t total, uint32_t flags) noexcept;
-
-    /*
-     * Large IO path (with UBS_IO_FLAG_USE_BRPC_BLOCK). Builds PageBufferInMessage
-     * descriptors for each BRPC Block in the iov, then posts RDMA WRITE_IMM with
-     * PRE_WRITE opcode. The receiver uses these descriptors to issue RDMA READs
-     * that pull the actual data. Sender's Blocks are IncRef'd to prevent premature
-     * release; they are DecRef'd when POST_WRITE acknowledgement arrives.
-     *
-     * Returns: total bytes committed, or -1 with errno set.
-     */
-    ssize_t WriteZeroCopy(const SocketPtr &sock, const iovec *iov, int iovcnt, size_t total, uint32_t flags,
-                          std::vector<BlockRef> *owned_refs = nullptr) noexcept;
-
-    /*
-     * Large IO path WITHOUT zero-copy. Allocates local Blocks, copies user data
-     * from iov into them, then sends via WriteZeroCopy. The allocated Blocks are
-     * ref-counted and freed by the POST_WRITE/DecRef path on the receiver side.
-     *
-     * Returns: total bytes committed, or -1 with errno set.
-     */
-    ssize_t WriteLargeIO(const SocketPtr &sock, const iovec *iov, int iovcnt, size_t total, uint32_t flags) noexcept;
-
-    /*
-     * Compose path: encode one PRE_WRITE_COMPOSE control message mixing small inline slices and
-     * page-buffer descriptors (one slice per valid iov, original order), post it via
-     * WRITE_IN_BAND and keep the referenced blocks alive until POST_WRITE returns.
-     * Returns: total logical bytes committed, or -1 with errno set.
-     */
-    ssize_t WriteCompose(const SocketPtr &sock, const iovec *iov, int iovcnt, size_t total, uint32_t bytes_to_be_copied,
-                         uint16_t large_count, uint32_t flags) noexcept;
-
     /* Post the encoded COMPOSE message and finish: on POST failure release the send_buf and the
      * block references. Returns total committed bytes or -1 with errno set. */
     ssize_t FinishComposeSend(const SocketPtr &sock, UrmaSocket *urma_sock, uint64_t seq_no, uint64_t buf_offset,
                               size_t alloc_size, const SgeContext &sge, size_t total,
                               std::vector<BlockRef> *&block_refs_ptr, UrmaMessageHead *head) noexcept;
-
-    /*
-     * Batch executor: walks the send plan in order and dispatches each batch by type —
-     * INLINE via WriteInline, LARGE via WriteLargePath. Batch k spans [prev end_pos, end_pos),
-     * the first batch starts at 0; intervals index the preprocessed valid-iov list. Stops at the
-     * first error or short write and reports the
-     * committed prefix (POSIX); EAGAIN means nothing was committed.
-     * Each READ-requiring batch charges its payload bytes to the process-level TX gate right
-     * before it is posted (LARGE = all iov bytes, COMPOSE = pointer-slice bytes). When the gate
-     * denies, the socket is parked, the batch is not posted, and credit_denied is set so the
-     * caller can report EAGAIN if nothing was committed.
-     * Returns: bytes sent (may be less than the requested total), or -1 with errno set.
-     */
-    ssize_t ExecuteTxPlan(const SocketPtr &sock, const struct iovec *iov, const TxPlan &plan, uint32_t flags,
-                          bool &credit_denied) noexcept;
-
-    /*
-     * One accumulated large batch. merge_repack (set by the Merge builder, if enabled) repacks into fresh pool
-     * blocks via WriteLargeIO; otherwise BRPC-block backed iovs go zero-copy via WriteZeroCopy and
-     * non-BRPC iovs via WriteLargeIO. All-or-nothing per call.
-     */
-    ssize_t WriteLargePath(const SocketPtr &sock, const struct iovec *iov, int iovcnt, size_t total, uint32_t flags,
-                           bool merge_repack) noexcept;
 
     /*
      * Scatter-gather copy from source iov entries into destination SGEs. Handles
@@ -187,10 +146,42 @@ private:
     void ClearWritableIfBlocked(const SocketPtr &sock) noexcept;
 
     int fd_ = -1;          /* socket file descriptor */
+    bool shared_conn_buf_{false}; /* SEND_IMM shared-page path vs WRITE_IMM ring path */
     uint64_t seq_gen_ = 0; /* atomic sequence number generator for request IDs */
-    /* Send plan generator (constructor-injected, non-owning pointer) */
-    TxPlanBuilder *plan_builder_;
+    SendBufProvider *tx_buf_provider_{nullptr};
+    friend class DataTxPlanExecutor;
 };
+
+ALWAYS_INLINE void UrmaTxOps::SetupSgeContext(const UrmaSocketPtr &sock, uint64_t buf_offset, uint64_t alloc_size,
+                                              SgeContext &ctx) noexcept
+{
+    auto urma_sock = static_cast<UrmaSocket *>(sock.Get());
+    ctx.src_sges.resize(1);
+    ctx.dst_sges.resize(1);
+    ctx.src_sges[0].addr = urma_sock->send_buf_addr_ + buf_offset;
+    ctx.src_sges[0].len = static_cast<uint32_t>(alloc_size);
+    ctx.src_sges[0].tseg = sock->SendSeg();
+    ctx.dst_sges[0].addr = sock->rmt_recv_buf_addr_ + buf_offset;
+    ctx.dst_sges[0].len = static_cast<uint32_t>(alloc_size);
+    ctx.dst_sges[0].tseg = nullptr;
+    ctx.dst_sges[0].user_tseg = &urma_sock->remote_user_tseg;
+
+    ctx.src_sg = {.sge = ctx.src_sges.data(), .num_sge = 1};
+    ctx.dst_sg = {.sge = ctx.dst_sges.data(), .num_sge = 1};
+}
+
+ALWAYS_INLINE void UrmaTxOps::ClearWritableIfBlocked(const SocketPtr &sock) noexcept
+{
+    auto urma_sock = dynamic_cast<UrmaSocket *>(sock.Get());
+    if (urma_sock == nullptr) {
+        return;
+    }
+    /* Clear bit first, then re-check and refill: prevents lost wakeup race with NotifyWritable */
+    urma_sock->FetchAndReachEpollEvents(EPOLLOUT);
+    if (Writable(sock)) {
+        (void)urma_sock->NotifyWritable();
+    }
+}
 
 } // namespace urma
 } // namespace ubs

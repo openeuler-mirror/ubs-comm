@@ -92,6 +92,13 @@ static ssize_t MockSendFail(int, const void *buf, size_t, uint32_t)
 static ssize_t MockRecvSuccess(int, const void *buf, size_t size, uint32_t)
 {
     memset(const_cast<void *>(buf), 0, size);
+    auto *peer = static_cast<UrmaSockSegExInfo *>(const_cast<void *>(buf));
+    const bool shared = UrmaSetting::UBS_CONNECTS_BUF_SHARED_ENABLE &&
+                        UrmaSetting::UBS_JETTY_POOL_MODE == JETTY_TYPE_SHARED;
+    peer->ex.exchange_version = URMA_EXCHANGE_VERSION;
+    peer->ex.conn_buf_mode = shared ? static_cast<uint8_t>(ConnBufMode::SHARED_CONN_BUF) :
+                                      static_cast<uint8_t>(ConnBufMode::DEDICATED_CONN_BUF);
+    peer->ex.conn_buf_caps = shared ? UBS_CONN_BUF_CAP_SHARED : 0;
     return static_cast<ssize_t>(size);
 }
 
@@ -139,6 +146,8 @@ protected:
     {
         errno = 0;
         GlobalSetting::UBS_SPLIT_TRACE_ENABLED = false;
+        savedJettyPoolMode_ = UrmaSetting::UBS_JETTY_POOL_MODE;
+        UrmaSetting::UBS_JETTY_POOL_MODE = JETTY_TYPE_DEDICATED;
         LockRegistry::RegisterDefaultOps();
         ArraySet<Socket>::GetInstance().Init();
         UrmaSetting::Init();
@@ -203,9 +212,11 @@ protected:
         UrmaApi::urma_unregister_seg_ptr = nullptr;
         UrmaApi::urma_unimport_seg_ptr = nullptr;
         UrmaApi::urma_post_jetty_recv_wr_ptr = nullptr;
+        UrmaSetting::UBS_JETTY_POOL_MODE = savedJettyPoolMode_;
     }
 
     dup3_api savedDup3_ = nullptr;
+    UrmaJettyType savedJettyPoolMode_ = JETTY_TYPE_DEDICATED;
     UrmaContextPtr ctx_{nullptr};
     UrmaJfcPtr jfc_{nullptr};
     UrmaJfsPtr jfs_{nullptr};

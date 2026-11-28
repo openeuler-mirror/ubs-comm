@@ -19,6 +19,18 @@
 namespace ock {
 namespace ubs {
 namespace urma {
+
+class IntermediateBufPool;
+
+/*
+ * Role of a remote receive jetty imported by the shared conn-buf mode: buffered payloads land
+ * on the data jetty, zero-payload control messages (ACK/CLOSE/SHUTDOWN/KEEP_ALIVE) land on the
+ * ctrl jetty. Dedicated jetties ignore the role.
+ */
+enum class UrmaJettyRole : uint8_t {
+    DATA = 0,
+    CTRL = 1,
+};
 enum UrmaJettyType : uint8_t {
     JETTY_TYPE_DEDICATED = 0, /* maps to one physical jetty */
     JETTY_TYPE_SHARED,        /* dynamic using physical jetty(s) */
@@ -56,6 +68,9 @@ struct UrmaJettyPoolOptions {
     /* poller set to reuse the per-context jfc from; required by the shared pool, which never
      * creates jfc(s) of its own. Forward-declared to avoid the poller_agg include cycle */
     UrmaAggPollerSetPtr poller_set = nullptr;
+    /* Global shared conn-buf arena owner; required by the shared pool when the shared
+     * conn-buf mode is active, unused by the dedicated pool. */
+    IntermediateBufPool *conn_buf_pool = nullptr;
 };
 
 /*

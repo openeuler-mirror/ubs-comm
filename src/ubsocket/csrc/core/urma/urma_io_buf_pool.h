@@ -20,7 +20,7 @@
 #include <vector>
 #include "common/ubsocket_common_includes.h"
 #include "common/ubsocket_obj_pool.h"
-#include "iobuf/allocator/ubsocket_alloc_fixed_size.h"
+#include "iobuf/expand_allocator/ubsocket_alloc_fixed_size.h"
 #include "iobuf/shrink_allocator/ubsocket_alloc_fixed_size.h"
 #include "iobuf/ubsocket_alloc_fixed_size_stats.h"
 #include "iobuf/ubsocket_zcopy_adapter.h"
@@ -33,7 +33,7 @@ namespace ubs {
 namespace shrink_allocator {
 class FixedAllocator;
 struct FixedPoolDumpData;
-}
+} // namespace shrink_allocator
 namespace urma {
 
 /**

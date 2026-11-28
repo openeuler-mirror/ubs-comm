@@ -15,7 +15,7 @@
 #include "common/ubsocket_common_includes.h"
 #include "common/ubsocket_errno.h"
 #include "common/ubsocket_mpsc_ring_queue.h"
-#include "urma_data_rx_ops.h"
+#include "tx_rx/urma_data_rx_ops.h"
 #include "urma_setting.h"
 #include "urma_socket.h"
 #include "urma_socket_types.h"
@@ -64,7 +64,19 @@ public:
         return ops.ProcessDataReadFinished(sock, seq_no);
     }
 
+    Result HandlePoolDataReached(UrmaRxOps &ops, const SocketPtr &sock, ReceiverCRContext recv_ctx,
+                                 uint64_t write_imm) noexcept override
+    {
+        return ops.ProcessDataReachedPool(sock, recv_ctx, write_imm);
+    }
+
     void DrainEvents(UrmaRxOps &ops, const SocketPtr &sock) noexcept override
+    {
+        (void)ops;
+        (void)sock;
+    }
+
+    void DiscardPending(UrmaRxOps &ops, const SocketPtr &sock) noexcept override
     {
         (void)ops;
         (void)sock;
@@ -94,9 +106,26 @@ public:
         (void)ops;
         (void)seq_no;
         EnsureQueue();
-        auto command = EpollDispatchCommandUnion::MakeDataReached(static_cast<uint32_t>(write_imm));
+        auto command = EpollDispatchCommandUnion::MakeDataReached(write_imm);
         if (UNLIKELY(!queue_->Push(command.value))) {
             LogQueueFull(sock, command.Type());
+            return UBS_ERROR;
+        }
+        static_cast<UrmaSocket *>(sock.Get())->NotifySocketReadable();
+        return UBS_DEFERRED;
+    }
+
+    Result HandlePoolDataReached(UrmaRxOps &ops, const SocketPtr &sock, ReceiverCRContext recv_ctx,
+                                 uint64_t write_imm) noexcept override
+    {
+        (void)write_imm;
+        EnsureQueue();
+        auto command = EpollDispatchCommandUnion::MakeDataReachedPool(recv_ctx);
+        if (UNLIKELY(!queue_->Push(command.value))) {
+            LogQueueFull(sock, command.Type());
+            /* The queued event owns the recv page reference: dropping it without returning the
+             * page leaks arena capacity. */
+            ops.DiscardPoolRecv(recv_ctx);
             return UBS_ERROR;
         }
         static_cast<UrmaSocket *>(sock.Get())->NotifySocketReadable();
@@ -129,7 +158,9 @@ public:
         while ((count = queue_->MultiPop(events, BATCH_SIZE)) > 0) {
             for (auto i = 0U; i < count; i++) {
                 EpollDispatchCommandUnion command{events[i]};
-                if (command.Type() == EpollDispatchCommandType::DATA_REACHED) {
+                if (command.Type() == EpollDispatchCommandType::DATA_REACHED_POOL) {
+                    ops.ProcessDataReachedPool(sock, command.RecvCtx(), 0);
+                } else if (command.Type() == EpollDispatchCommandType::DATA_REACHED) {
                     WriteImmData imm_data{command.ImmData()};
                     auto recv_offset = imm_data.ubsocket.buffer_offset * UrmaSetting::URMA_SND_BUFF_ALLOC_UNIT;
                     auto req = reinterpret_cast<UrmaCtrlMessage *>(urma_sock->recv_buf_addr_ + recv_offset);
@@ -141,6 +172,25 @@ public:
         }
         /* 事件排空后推进本连接因信用耗尽而停驻的 READ 链 (EPOLL 模式由读线程执行)。 */
         ops.FcDrainParkedReads(sock);
+    }
+
+    void DiscardPending(UrmaRxOps &ops, const SocketPtr &sock) noexcept override
+    {
+        (void)sock;
+        if (UNLIKELY(queue_ == nullptr)) {
+            return;
+        }
+        constexpr uint64_t BATCH_SIZE = 64;
+        uint64_t events[BATCH_SIZE];
+        uint64_t count;
+        while ((count = queue_->MultiPop(events, BATCH_SIZE)) > 0) {
+            for (auto i = 0U; i < count; i++) {
+                EpollDispatchCommandUnion command{events[i]};
+                if (command.Type() == EpollDispatchCommandType::DATA_REACHED_POOL) {
+                    ops.DiscardPoolRecv(command.RecvCtx());
+                }
+            }
+        }
     }
 
 private:

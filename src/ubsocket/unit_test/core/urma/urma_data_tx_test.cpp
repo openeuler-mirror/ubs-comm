@@ -16,6 +16,7 @@
 #include <unistd.h>
 #include <cerrno>
 #include <cstring>
+#include <memory>
 #include <mockcpp/mockcpp.hpp>
 #include <vector>
 
@@ -25,8 +26,8 @@
 #include "core/ubsocket_socket.h"
 #include "core/urma/fc/urma_fc_tx_credit_limiter.h"
 #include "core/urma/jetty/urma_jetty_dedicated.h"
+#include "core/urma/tx_rx/urma_data_tx_ops.h"
 #include "core/urma/urma_backend.h"
-#include "core/urma/urma_data_tx_ops.h"
 #include "core/urma/urma_io_buf_pool.h"
 #include "core/urma/urma_setting.h"
 #include "core/urma/urma_socket.h"
@@ -143,7 +144,7 @@ static int MockTxFcNotify(int, uint64_t)
 static bool ReserveSendBuf(const UrmaSocketPtr &urma_sock, uint64_t size)
 {
     uint64_t preOffset = 0;
-    const uint64_t real = urma_sock->SendCtx()->buf->Allocate(size, size, preOffset);
+    const uint64_t real = urma_sock->send_buf_->Allocate(size, size, preOffset);
     if (real == 0) {
         return false;
     }
@@ -160,20 +161,33 @@ static bool LeaveSendBufAvailable(const UrmaSocketPtr &urma_sock, uint64_t avail
     if (!ReserveSendBuf(urma_sock, SEND_BUF_SIZE - available)) {
         return false;
     }
-    return urma_sock->SendCtx()->buf->Available() == available;
+    return urma_sock->send_buf_->Available() == available;
 }
 
 /* Build and install a send-buffer bundle for tests that drive the socket directly. */
-static SendBufCtx *AttachSendCtx(UrmaSocket *sock, UrmaSockBuf *ring, uintptr_t addr, urma_target_seg_t *seg = nullptr)
+static void AttachSendBuf(UrmaSocket *sock, UrmaSockBuf *ring, uintptr_t addr, urma_target_seg_t *seg = nullptr)
 {
-    auto *ctx = new SendBufCtx(UrmaSockBufPtr(ring), addr, seg);
-    const uint64_t now_sec = ubsocket_get_timeNs() / UBSOCKET_NS_TO_SEC;
-    SendBufAddrWithTime packed;
-    packed.u.address = reinterpret_cast<uint64_t>(ctx);
-    packed.u.timestamp = static_cast<uint16_t>(now_sec);
-    sock->send_buf_ctx_.store(packed.value);
-    sock->last_app_write_sec_high_.store(now_sec >> 16);
-    return ctx;
+    sock->send_buf_ = UrmaSockBufPtr(ring);
+    sock->send_buf_addr_ = addr;
+    if (seg != nullptr) {
+        sock->local_ctrl_target_seg_ = seg;
+    }
+}
+
+/* Install the production ring provider on a test socket so ACK teardown takes the same path
+ * as a bound connection instead of the legacy socket-only branch. */
+static void AttachRingProvider(UrmaSocket *sock)
+{
+    sock->tx_buf_provider_ = CreateDedicatedSendBufProvider(*sock);
+}
+
+/* Install the ring provider on the tx ops for Writable()/provider-path assertions. */
+static void AttachRingProvider(UrmaTxOps &tx, UrmaSocket *sock)
+{
+    /* The tx ops keeps a non-owning pointer; hold the provider for the fixture lifetime. */
+    static std::unique_ptr<SendBufProvider> provider;
+    provider = CreateDedicatedSendBufProvider(*sock);
+    tx.SetConnBufResources(false, *provider);
 }
 } // namespace
 
@@ -186,6 +200,7 @@ protected:
         LockRegistry::RegisterDefaultOps();
         ArraySet<Socket>::GetInstance().Init();
         UrmaSetting::Init();
+        UrmaSetting::UBS_CONNECTS_BUF_SHARED_ENABLE = false;
         savedTxPlanMode_ = UrmaSetting::UBS_TX_PLAN_MODE;
         UrmaSetting::UBS_TX_PLAN_MODE = TxPlanMode::THRESHOLD;
         savedInlineThreshold_ = UrmaSetting::UBS_INLINE_DATA_THRESHOLD;
@@ -245,7 +260,7 @@ protected:
         urma_sock->conn_buf_size_ = SEND_BUF_SIZE;
         /* CalcJfsDepth() derives the notify cadence from conn_buf_size_; keep it non-zero so
          * seq_no % (depth / 4) does not divide by zero in the mocked TX path */
-        AttachSendCtx(urma_sock.Get(), new (std::nothrow) UrmaSockRingBuf(SEND_BUF_SIZE),
+        AttachSendBuf(urma_sock.Get(), new (std::nothrow) UrmaSockRingBuf(SEND_BUF_SIZE),
                       reinterpret_cast<uintptr_t>(g_send_buf));
         urma_sock->local_ctrl_target_seg_ = &g_local_tseg;
         urma_sock->jetty_ = RefStaticCast<UrmaAbstractJetty, UrmaDedicatedJetty>(dummy_dedicated_);
@@ -671,6 +686,30 @@ TEST_F(UrmaTxOpsTest, WriteV_LargeIo_PostWriteImmFail_ReturnsEagain)
     EXPECT_EQ(EAGAIN, errno);
 }
 
+/* A credit-admitted batch that fails before it reaches the peer can never be acked. The executor
+ * must refund the batch's READ payload directly instead of leaving the global gate permanently
+ * consumed. */
+TEST_F(UrmaTxOpsTest, WriteV_TxFc_PostFailureRefundsCredit)
+{
+    auto &limiter = UrmaFcTxCreditLimiter::Instance();
+    limiter.Init(true, 8192, MockTxFcNotify);
+
+    UrmaTxOps tx(TEST_FD);
+    auto sock = MakeTestSocket();
+    UrmaApi::urma_post_jetty_send_wr_ptr = MockPostSendWrFail;
+
+    char *data = AllocIoBlock();
+    memset(data, 'X', 4096);
+    struct iovec iov = {data, 4096};
+
+    errno = 0;
+    const uint32_t flags = UBS_IO_FLAG_USE_BRPC_BLOCK;
+    EXPECT_EQ(-1, tx.WriteV(sock, &iov, 1, flags));
+    EXPECT_EQ(EAGAIN, errno);
+    EXPECT_TRUE(limiter.CanAcquire(4096));
+    EXPECT_EQ(8192U, limiter.AcquireCredit(8192));
+}
+
 /*
  * Ack rollback on post failure: the slot in-flight flag must be cleared and the slot
  * released (.seq is 0 on the first send). If a stamp remains in the slot, a message
@@ -696,7 +735,7 @@ TEST_F(UrmaTxOpsTest, WriteV_LargeIo_PostWriteImmFail_RollsBackSlotStamp)
     EXPECT_EQ(-1, tx.WriteV(sock, &iov, 1, flags));
     EXPECT_EQ(EAGAIN, errno);
     /* 回滚完整: 槽位已 Release, 容量恢复满额 */
-    EXPECT_EQ(SEND_BUF_SIZE, urma_sock->SendCtx()->buf->Available());
+    EXPECT_EQ(SEND_BUF_SIZE, urma_sock->send_buf_->Available());
 
     /* No residual stamp: when the failed message's seq(0)/offset(0) ack arrives, the
      * slot is no longer in flight (user_ctx=0) and the ack must be dropped. Had the
@@ -707,7 +746,7 @@ TEST_F(UrmaTxOpsTest, WriteV_LargeIo_PostWriteImmFail_RollsBackSlotStamp)
     urma_sock->HandleRecvCqe(ack);
     auto *sent_block = reinterpret_cast<Block *>(data - sizeof(Block)); /* AllocIoBlock 在块首构造 Block */
     EXPECT_EQ(100, sent_block->nshared.load());
-    EXPECT_EQ(SEND_BUF_SIZE, urma_sock->SendCtx()->buf->Available());
+    EXPECT_EQ(SEND_BUF_SIZE, urma_sock->send_buf_->Available());
 }
 
 TEST_F(UrmaTxOpsTest, WriteV_LargeIo_AllocFail_ReturnsEagain)
@@ -867,8 +906,8 @@ TEST_F(UrmaTxOpsTest, WriteV_Inline_RingBufWrap_Success)
     auto urma_sock = RefConvert<Socket, UrmaSocket>(sock);
 
     uint64_t pre_offset = 0;
-    urma_sock->SendCtx()->buf->Allocate(SEND_BUF_SIZE - 64UL, pre_offset);
-    urma_sock->SendCtx()->buf->Release(pre_offset, SEND_BUF_SIZE - 64UL);
+    urma_sock->send_buf_->Allocate(SEND_BUF_SIZE - 64UL, pre_offset);
+    urma_sock->send_buf_->Release(pre_offset, SEND_BUF_SIZE - 64UL);
 
     char data[] = "abcde";
     struct iovec iov;
@@ -920,7 +959,7 @@ TEST_F(UrmaTxOpsTest, WriteV_Inline_BlockTooSmall_SendsPayloadPrefix)
     const auto ret = tx.WriteV(sock, &iov, 1, 0);
 
     EXPECT_EQ(static_cast<ssize_t>(1064), ret);
-    EXPECT_EQ(0UL, urma_sock->SendCtx()->buf->Available());
+    EXPECT_EQ(0UL, urma_sock->send_buf_->Available());
     auto *ctrl = reinterpret_cast<UrmaCtrlMessage *>(g_send_buf + (SEND_BUF_SIZE - 1088UL));
     EXPECT_EQ(1064U, ctrl->head.data_count); /* the copied prefix, never the requested total */
     EXPECT_EQ(1088U, ctrl->head.message_size);
@@ -1026,7 +1065,7 @@ TEST_F(UrmaTxOpsTest, WriteV_BlockingFd_ShortWriteReturnsPrefixAndCallerCanRetry
     auto *firstCtrl = reinterpret_cast<UrmaCtrlMessage *>(g_send_buf + preSize);
     EXPECT_EQ(0, memcmp(firstCtrl->small_io.data, data.data(), 1064U));
 
-    urmaSock->SendCtx()->buf->Release(0, preSize);
+    urmaSock->send_buf_->Release(0, preSize);
     struct iovec remainder = {data.data() + 1064U, data.size() - 1064U};
     EXPECT_EQ(458, tx.WriteV(sock, &remainder, 1, 0));
     ASSERT_EQ(2U, g_postedMsgs.size());
@@ -1165,6 +1204,24 @@ TEST_F(UrmaTxOpsTest, WriteV_TxFc_InlineOnlyPlanDoesNotConsumeCredit)
     EXPECT_EQ(0U, limiter.AcquireCredit(1));
 }
 
+/* Provider-backed Writable() must include the TX gate, not just send-buffer space; otherwise
+ * EPOLLOUT remains latched while every PRE_WRITE is denied. */
+TEST_F(UrmaTxOpsTest, Writable_TxFc_ProviderHonorsCredit)
+{
+    auto &limiter = UrmaFcTxCreditLimiter::Instance();
+    limiter.Init(true, 1, MockTxFcNotify);
+    ASSERT_EQ(1U, limiter.AcquireCredit(1));
+
+    UrmaTxOps tx(TEST_FD);
+    auto sock = MakeTestSocket();
+    auto urma_sock = RefConvert<Socket, UrmaSocket>(sock);
+    AttachRingProvider(tx, urma_sock.Get());
+
+    EXPECT_FALSE(tx.Writable(sock));
+    limiter.ReleaseCredit(1);
+    EXPECT_TRUE(tx.Writable(sock));
+}
+
 /* Disabled baseline: no accounting, no parking, no wake-ups. */
 TEST_F(UrmaTxOpsTest, WriteV_TxFc_DisabledLimiterNeverParksOrCharges)
 {
@@ -1219,10 +1276,11 @@ static UrmaMessageHead *FindStampedHead(uint64_t &offset_out);
  * slice bytes (the block_ref lengths kept by FinalizeComposeBlockRefs). */
 TEST_F(UrmaTxOpsTest, WriteV_TxFc_ComposeChargesPointerSliceBytesOnly)
 {
+    UrmaSetting::UBS_TX_PLAN_MODE = TxPlanMode::COMPOSE;
     auto &limiter = UrmaFcTxCreditLimiter::Instance();
     limiter.Init(true, 4100, MockTxFcNotify);
 
-    UrmaTxOps tx(TEST_FD, ComposeTxPlanBuilder::Instance());
+    UrmaTxOps tx(TEST_FD);
     auto sock = MakeTestSocket();
     auto urma_sock = RefConvert<Socket, UrmaSocket>(sock);
     UrmaApi::urma_post_jetty_send_wr_ptr = MockPostSendWrRecordMsgs;
@@ -1472,6 +1530,39 @@ TEST_F(UrmaTxOpsTest, WriteV_TxFc_AckReturnsCreditAndWakesParkedWaiter)
     EXPECT_EQ(1, g_txFcNotifies);
     EXPECT_EQ(4096U, limiter.AcquireCredit(4096)); /* exactly one 4096-byte refund happened */
     EXPECT_EQ(0U, limiter.AcquireCredit(1));       /* the other descriptor is still in flight */
+}
+
+/* Normal production ACK path: TxBufValid() true selects the provider branch, so the block-ref
+ * release helper must also return the TX credit (the legacy branch below is unreachable). */
+TEST_F(UrmaTxOpsTest, WriteV_TxFc_ProviderAckReturnsCredit)
+{
+    auto &limiter = UrmaFcTxCreditLimiter::Instance();
+    limiter.Init(true, 4096, MockTxFcNotify);
+
+    UrmaTxOps tx(TEST_FD);
+    auto sock = MakeTestSocket();
+    auto urma_sock = RefConvert<Socket, UrmaSocket>(sock);
+    AttachRingProvider(urma_sock.Get());
+    UrmaApi::urma_post_jetty_send_wr_ptr = MockPostSendWrRecordMsgs;
+
+    char *data = AllocIoBlock();
+    memset(data, 'P', 4096);
+    struct iovec iov = {data, 4096};
+    const uint32_t flags = UBS_IO_FLAG_USE_BRPC_BLOCK;
+
+    EXPECT_EQ(static_cast<ssize_t>(4096), tx.WriteV(sock, &iov, 1, flags));
+    EXPECT_FALSE(limiter.CanAcquire(1));
+
+    uint64_t offset = 0;
+    UrmaMessageHead *head = FindStampedHead(offset);
+    ASSERT_NE(nullptr, head);
+    WriteImmData ack{POST_WRITE, static_cast<uint32_t>(offset / UrmaSetting::URMA_SND_BUFF_ALLOC_UNIT)};
+    ack.ubsocket.seq = head->sequence_no;
+    urma_sock->HandlePostWrite(ack);
+
+    EXPECT_TRUE(limiter.CanAcquire(4096));
+    EXPECT_EQ(4096U, limiter.AcquireCredit(4096));
+    EXPECT_EQ(0U, limiter.AcquireCredit(1));
 }
 
 /* Teardown path: UnInitialize() drops the registration (the parked writer can never be woken

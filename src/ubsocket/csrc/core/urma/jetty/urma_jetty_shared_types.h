@@ -82,6 +82,9 @@ inline uint32_t HashSlotIndex(uint32_t key, uint32_t range) noexcept
 struct UrmaJettySlotBase {
     UrmaJettyPtr jetty;
     uint32_t bucket_index;
+    /* global index among all recv jetties of the same role; data slots use it as the jfr_index
+     * stamped into ReceiverCRContext so the receive path can locate the owning jfr */
+    uint32_t global_index = 0;
 };
 
 struct UrmaSendJettySlot : UrmaJettySlotBase {
@@ -130,11 +133,17 @@ class UrmaJettySlotBuckets {
 public:
     Result Init(const std::vector<UrmaContextPtr> &ctxs,
                 const std::vector<std::vector<UrmaJettyPtr>> &send_jetties_per_ctx,
-                const std::vector<std::vector<UrmaJettyPtr>> &recv_jetties_per_ctx, bool isolate_ctrl) noexcept;
+                const std::vector<std::vector<UrmaJettyPtr>> &recv_jetties_per_ctx,
+                const std::vector<std::vector<UrmaJettyPtr>> &ctrl_recv_jetties_per_ctx, bool isolate_ctrl) noexcept;
 
     void UnInit() noexcept;
 
     Result PickRecvJettySlot(const UrmaContextPtr &context, UrmaRecvJettySlot *recv_jetty_slot) noexcept;
+
+    Result PickCtrlRecvJettySlot(const UrmaContextPtr &context, UrmaRecvJettySlot *recv_jetty_slot) noexcept;
+
+    /* Resolve a data recv slot by its global jfr index (ReceiverCRContext.jfr_index). */
+    Result ResolveRecvJettySlot(uint32_t jfr_index, UrmaRecvJettySlot *recv_jetty_slot) noexcept;
 
     /**
      * @brief Resolve the send jetty slots one connection lands on within its ctx's send bucket
@@ -164,9 +173,15 @@ public:
         return recv_jetty_slot_buckets_;
     }
 
+    const std::vector<UrmaRecvJettySlotBucket> &CtrlRecvBuckets() const noexcept
+    {
+        return ctrl_recv_jetty_slot_buckets_;
+    }
+
 private:
     std::vector<UrmaSendJettySlotBucket> send_jetty_slot_buckets_;
     std::vector<UrmaRecvJettySlotBucket> recv_jetty_slot_buckets_;
+    std::vector<UrmaRecvJettySlotBucket> ctrl_recv_jetty_slot_buckets_;
 };
 
 /**

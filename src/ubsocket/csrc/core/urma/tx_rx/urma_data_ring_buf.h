@@ -9,8 +9,8 @@
  * See the Mulan PSL v2 for more details.
  */
 
-#ifndef UBS_COMM_UBSOCKET_SOCKET_BUF_H
-#define UBS_COMM_UBSOCKET_SOCKET_BUF_H
+#ifndef UBS_COMM_UBSOCKET_DATA_RING_BUF_H
+#define UBS_COMM_UBSOCKET_DATA_RING_BUF_H
 
 #include <pthread.h>
 #include <atomic>
@@ -413,4 +413,4 @@ private:
 } // namespace ubs
 } // namespace ock
 
-#endif // UBS_COMM_UBSOCKET_SOCKET_BUF_H
+#endif // UBS_COMM_UBSOCKET_DATA_RING_BUF_H

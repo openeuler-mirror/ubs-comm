@@ -354,7 +354,7 @@ ut-gen (root)               ← 通用模式、mockcpp技巧、分析方法论�
 
 #### 写 UT 时 (opencode 交互)
 
-1. 告诉 opencode 要为哪个文件写 UT，例如："为 urma_data_tx_ops.cpp 写 UT"
+1. 告诉 opencode 要为哪个文件写 UT，例如："为 core/urma/tx_rx/urma_data_tx_ops.cpp 写 UT"
 2. opencode 自动加载 `ut-gen` + 对应模块子skill (根据文件所在模块)
 3. Skill 中的覆盖率数据、mock 策略、已知陷阱会作为上下文注入
 4. 写完 UT 后更新 ut-coverage-coord 的进度表

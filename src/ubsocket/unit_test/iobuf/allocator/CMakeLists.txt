@@ -6,7 +6,6 @@ set(ALLOCATOR_INCLUDE_DIRS
     ${UBSOCKET_BASE_DIR}/csrc
     ${UBSOCKET_BASE_DIR}/csrc/common
     ${UBSOCKET_BASE_DIR}/csrc/iobuf
-    ${UBSOCKET_BASE_DIR}/csrc/iobuf/allocator
 )
 
 add_executable(allocator_test "")

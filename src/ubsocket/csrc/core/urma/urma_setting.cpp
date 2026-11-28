@@ -42,8 +42,6 @@ const char *FlowControlModeToStr(FlowControlMode mode)
 #define ENV_URMA_POLLER_COUNT "UBS_POLLER_COUNT"
 #define ENV_URMA_POLLER_CQ_DEPTH "UBS_POLLER_CQ_DEPTH"
 #define ENV_URMA_CONNECTS_BUF_DEFAULT_KB "UBS_CONNECTS_BUF_DEFAULT_KB"
-#define ENV_URMA_SEND_BUF_LAZY_ALLOC "UBS_SEND_BUF_LAZY_ALLOC"
-#define ENV_URMA_SEND_BUF_IDLE_RELEASE_SEC "UBS_SEND_BUF_IDLE_RELEASE_SEC"
 #define ENV_UBS_JFS_ERR_TIMEOUT "UBS_JFS_ERR_TIMEOUT"
 #define ENV_URMA_LINK_PRIORITY "UBS_LINK_PRIORITY"
 #define ENV_UBS_INLINE_DATA_THRESHOLD "UBS_INLINE_DATA_THRESHOLD"
@@ -60,6 +58,8 @@ const char *FlowControlModeToStr(FlowControlMode mode)
 #define ENV_UBS_FLOW_CONTROL "UBS_FLOW_CONTROL"
 #define ENV_UBS_FC_RX_CREDIT_READ_WRS "UBS_FC_RX_CREDIT_READ_WRS"
 #define ENV_URMA_CTRL_CHANNEL_MODE "UBS_CTRL_CHANNEL_MODE"
+#define ENV_UBS_CONNECTS_BUF_SHARED_ENABLE "UBS_CONNECTS_BUF_SHARED_ENABLE"
+#define ENV_UBS_RX_DATA_QUEUE_DEPTH "UBS_RX_DATA_QUEUE_DEPTH"
 #define ENV_UBS_FC_RX_CREDIT_BYTES "UBS_FC_RX_CREDIT_BYTES"
 #define ENV_UBS_FC_STAT_ENABLE "UBS_FC_STAT_ENABLE"
 #define ENV_UBS_FC_TX_CREDIT_BYTES "UBS_FC_TX_CREDIT_BYTES"
@@ -93,8 +93,6 @@ uint32_t UrmaSetting::UBS_KEEPALIVE_PROBES = 1;
 
 BufShrinkMode UrmaSetting::UBS_BUF_SHRINK_MODE = BufShrinkMode::ENABLED;
 uint32_t UrmaSetting::UBS_CONNECTS_BUF_DEFAULT_KB = 64;
-bool UrmaSetting::UBS_SEND_BUF_LAZY_ALLOC = false;
-uint32_t UrmaSetting::UBS_SEND_BUF_IDLE_RELEASE_SEC = 3;
 uint32_t UrmaSetting::UBS_INLINE_DATA_THRESHOLD =
     6144; /* inline budget in bytes (incl. header); effective dispatch threshold = value - URMA_INLINE_MESSAGE_CTRL_COST (default 6144-24=6120) */
 uint32_t UrmaSetting::UBS_WRITE_LARGE_THRESHOLD =
@@ -111,6 +109,8 @@ uint32_t UrmaSetting::UBS_TX_MERGE_MAX_IOVCNT =
     8; /* merge 模式: writev iov 个数下限, 小于则跳过 merge 回退 threshold 原始流程 */
 uint32_t UrmaSetting::UBS_RX_MAX_IN_FLIGHT =
     1024; /* rx reorder window bound; must exceed max ctrl msgs per send_buf (cap/alloc_unit) or the overflow path drops events */
+uint32_t UrmaSetting::UBS_RX_DATA_QUEUE_DEPTH =
+    2048; /* per data jetty rx data queue depth: recv data WRs posted on its jfr */
 /* Flow control defaults to tx_fc: the process-level byte gate on the transmit side (READ payload
  * promised to peers via PRE_WRITE / PRE_WRITE_COMPOSE), which is the source-side bound for the
  * fan-in topology. The receive-side credit pool is opt-in (UBS_FLOW_CONTROL=rx_fc, or tx_rx_fc
@@ -142,6 +142,7 @@ UrmaJettyType UrmaSetting::UBS_JETTY_POOL_MODE =
 uint32_t UrmaSetting::UBS_JETTY_POOL_SHARED_TX_COUNT = 128; /* shared pool send pJetty count */
 uint32_t UrmaSetting::UBS_JETTY_POOL_SHARED_RX_COUNT = 4;   /* total shared jfr count, split across pool ctxs */
 CtrlChannelMode UrmaSetting::UBS_CTRL_CHANNEL_MODE = CtrlChannelMode::ISOLATED; /* env "isolated" | "shared"(default) */
+bool UrmaSetting::UBS_CONNECTS_BUF_SHARED_ENABLE = true;
 
 void UrmaSetting::Init() noexcept
 {
@@ -175,8 +176,6 @@ void UrmaSetting::Init() noexcept
         {ENV_UBS_BUF_SHRINK_ENABLE, UBS_BUF_SHRINK_MODE == BufShrinkMode::ENABLED ? "1" : "0"},
         {ENV_URMA_BUF_POOL_SPACE_SIZE, std::to_string(UBS_BUF_POOL_SPACE_SIZE)},
         {"UBS_CONNECTS_BUF_DEFAULT_KB", std::to_string(UBS_CONNECTS_BUF_DEFAULT_KB)},
-        {"UBS_SEND_BUF_LAZY_ALLOC", UBS_SEND_BUF_LAZY_ALLOC ? "true" : "false"},
-        {"UBS_SEND_BUF_IDLE_RELEASE_SEC", std::to_string(UBS_SEND_BUF_IDLE_RELEASE_SEC)},
         {"UBS_INLINE_DATA_THRESHOLD", std::to_string(UBS_INLINE_DATA_THRESHOLD)},
         {"UBS_DIRECT_IO_ENABLE", GlobalSetting::UBS_DIRECT_IO_ENABLE ? "true" : "false"},
         {"UBS_WRITE_LARGE_THRESHOLD", std::to_string(UBS_WRITE_LARGE_THRESHOLD)},
@@ -185,6 +184,8 @@ void UrmaSetting::Init() noexcept
         {"UBS_JETTY_POOL_SHARED_TX_COUNT", std::to_string(UBS_JETTY_POOL_SHARED_TX_COUNT)},
         {"UBS_JETTY_POOL_SHARED_RX_COUNT", std::to_string(UBS_JETTY_POOL_SHARED_RX_COUNT)},
         {"UBS_CTRL_CHANNEL_MODE", UBS_CTRL_CHANNEL_MODE == CtrlChannelMode::ISOLATED ? "isolated" : "shared"},
+        {"UBS_CONNECTS_BUF_SHARED_ENABLE", UBS_CONNECTS_BUF_SHARED_ENABLE ? "true" : "false"},
+        {"UBS_RX_DATA_QUEUE_DEPTH", std::to_string(UBS_RX_DATA_QUEUE_DEPTH)},
         {"UBS_FLOW_CONTROL", FlowControlModeToStr(UBS_FLOW_CONTROL)},
         {"UBS_FC_RX_CREDIT_READ_WRS", std::to_string(UBS_FC_RX_CREDIT_READ_WRS)},
         {"UBS_FC_RX_CREDIT_BYTES", std::to_string(UBS_FC_RX_CREDIT_BYTES)},
@@ -216,8 +217,6 @@ void UrmaSetting::AddRules()
                                {ENV_URMA_POLLER_COUNT, false, 1, 16},
                                {ENV_URMA_POLLER_CQ_DEPTH, false, 4096, UINT32_MAX},
                                {ENV_URMA_CONNECTS_BUF_DEFAULT_KB, false, 4, 256},
-                               {ENV_URMA_SEND_BUF_LAZY_ALLOC, false, 0, 1},
-                               {ENV_URMA_SEND_BUF_IDLE_RELEASE_SEC, false, 0, 86400},
                                {ENV_UBS_JFS_ERR_TIMEOUT, false, 0, 31},
                                {ENV_URMA_LINK_PRIORITY, false, UBSOCKET_LINK_PRIORITY_NOT_SET, URMA_MAX_PRIORITY},
                                {ENV_UBS_INLINE_DATA_THRESHOLD, false, 256, 8192},
@@ -233,7 +232,9 @@ void UrmaSetting::AddRules()
                                {ENV_UBS_FC_TX_CREDIT_SHARD_CHUNK, false, 0, 1024L * 1024 * 1024},
                                {ENV_UBS_TX_MERGE_MAX_IOVCNT, false, 1, 65536},
                                {ENV_URMA_JETTY_POOL_SHARED_TX_COUNT, false, 1, SHARED_TX_COUNT_MAX},
-                               {ENV_URMA_JETTY_POOL_SHARED_RX_COUNT, false, 4, SHARED_RX_COUNT_MAX}};
+                               {ENV_URMA_JETTY_POOL_SHARED_RX_COUNT, false, 4, SHARED_RX_COUNT_MAX},
+                               {ENV_UBS_CONNECTS_BUF_SHARED_ENABLE, false, 0, 1},
+                               {ENV_UBS_RX_DATA_QUEUE_DEPTH, false, 1, 32768}};
 
     /* str enum rules: name, required, enum */
     StrEnumRule rules_str_enum[] = {{ENV_URMA_EPOLL_HANDLE_MODE, false, "poller|epoll"},
@@ -290,12 +291,6 @@ Result UrmaSetting::LoadEnv()
             UBS_VLOG_WARN("UBS_CONNECTS_BUF_DEFAULT_KB=%u is not a power of two, rounded down to %u", raw_kb, pow2_kb);
         }
         UBS_CONNECTS_BUF_DEFAULT_KB = pow2_kb;
-    }
-    if (GS::GetEnvAndValidate(ENV_URMA_SEND_BUF_LAZY_ALLOC, int64_env_value)) {
-        UBS_SEND_BUF_LAZY_ALLOC = (int64_env_value != 0);
-    }
-    if (GS::GetEnvAndValidate(ENV_URMA_SEND_BUF_IDLE_RELEASE_SEC, int64_env_value)) {
-        UBS_SEND_BUF_IDLE_RELEASE_SEC = static_cast<uint32_t>(int64_env_value);
     }
     if (GS::GetEnvAndValidate(ENV_UBS_JFS_ERR_TIMEOUT, int64_env_value)) {
         UBS_JFS_ERR_TIMEOUT = static_cast<uint8_t>(int64_env_value);
@@ -386,6 +381,12 @@ Result UrmaSetting::LoadEnv()
     if (GS::GetEnvAndValidate(ENV_URMA_CTRL_CHANNEL_MODE, str_env_value)) {
         /* StrEnumRule has validated the value is "isolated" or "shared" */
         UBS_CTRL_CHANNEL_MODE = (str_env_value == "isolated") ? CtrlChannelMode::ISOLATED : CtrlChannelMode::SHARED;
+    }
+    if (GS::GetEnvAndValidate(ENV_UBS_CONNECTS_BUF_SHARED_ENABLE, int64_env_value)) {
+        UBS_CONNECTS_BUF_SHARED_ENABLE = (int64_env_value != 0);
+    }
+    if (GS::GetEnvAndValidate(ENV_UBS_RX_DATA_QUEUE_DEPTH, int64_env_value)) {
+        UBS_RX_DATA_QUEUE_DEPTH = static_cast<uint32_t>(int64_env_value);
     }
     return UBS_OK;
 }

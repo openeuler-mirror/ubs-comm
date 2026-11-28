@@ -25,8 +25,8 @@
 #include "common/ubsocket_scope_exit.h"
 #include "core/ubsocket_socket.h"
 #include "core/urma/jetty/urma_jetty_dedicated.h"
+#include "core/urma/tx_rx/urma_data_rx_ops.h"
 #include "core/urma/urma_backend.h"
-#include "core/urma/urma_data_rx_ops.h"
 #include "core/urma/urma_io_buf_pool.h"
 #include "core/urma/urma_setting.h"
 #include "core/urma/urma_socket.h"
@@ -113,14 +113,8 @@ protected:
         auto urma_sock = MakeRef<UrmaSocket>(TEST_FD);
         urma_sock->recv_buf_addr_ = reinterpret_cast<uintptr_t>(g_recv_buf);
         {
-            auto *send_ctx = new SendBufCtx(UrmaSockBufPtr(new UrmaSockRingBuf(BUF_SIZE)),
-                                            reinterpret_cast<uintptr_t>(g_recv_buf), nullptr);
-            const uint64_t now_sec = ubsocket_get_timeNs() / UBSOCKET_NS_TO_SEC;
-            SendBufAddrWithTime packed;
-            packed.u.address = reinterpret_cast<uint64_t>(send_ctx);
-            packed.u.timestamp = static_cast<uint16_t>(now_sec);
-            urma_sock->send_buf_ctx_.store(packed.value);
-            urma_sock->last_app_write_sec_high_.store(now_sec >> 16);
+            urma_sock->send_buf_ = UrmaSockBufPtr(new UrmaSockRingBuf(BUF_SIZE));
+            urma_sock->send_buf_addr_ = reinterpret_cast<uintptr_t>(g_recv_buf);
         }
         urma_sock->conn_buf_size_ = static_cast<uint32_t>(BUF_SIZE);
         sock_ = RefConvert<UrmaSocket, Socket>(urma_sock);
@@ -612,14 +606,14 @@ TEST_F(UrmaDataRxTest, DataReadFinished_SeqNotConsumed_ReturnsLaterSeq)
 
 /*
  * Regression for the READ completion token wrap: SenderCRContext::seq_no only carries the low
- * URMA_SEQ_WIRE_BITS of the 64-bit slot sequence. Once seq_gen_ reaches 2^27 the token wraps to 0,
+ * URMA_SEQ_WIRE_BITS of the 64-bit slot sequence. Once seq_gen_ reaches 2^23 the token wraps to 0,
  * so ProcessDataReadFinished / FcAbortRead must re-expand it through RecoverSeqNo (the same rule used
  * for wire messages) before matching a slot. A wrapped token must hit the in-flight slot exactly
  * once, must never match another epoch, and a duplicate completion must not release the slot twice.
  */
 TEST_F(UrmaDataRxTest, ReadCompletionAboveThirtyBitsMatchesSlotByCompletionToken)
 {
-    constexpr uint64_t WRAP_POINT = URMA_SEQ_WIRE_MOD; /* first seq the 27-bit token truncates */
+    constexpr uint64_t WRAP_POINT = URMA_SEQ_WIRE_MOD; /* first seq the 23-bit token truncates */
 
     /* Half-space expansion anchored at the consumer cursor: a zero token on the boundary stays in
      * the current epoch, a value behind consumed is returned as-is, and an early next-epoch token
@@ -631,7 +625,7 @@ TEST_F(UrmaDataRxTest, ReadCompletionAboveThirtyBitsMatchesSlotByCompletionToken
     UrmaRxOps rx(TEST_FD, 0);
     rx.consume_seq_no_.store(WRAP_POINT, std::memory_order_release);
 
-    /* Two in-flight READ slots above 2^27; their completion tokens carry only low bits 0 and 1. */
+    /* Two in-flight READ slots above 2^23; their completion tokens carry only low bits 0 and 1. */
     auto *head_slot = rx.InsertSlot(WRAP_POINT);
     auto *next_slot = rx.InsertSlot(WRAP_POINT + 1);
     ASSERT_NE(head_slot, nullptr);
@@ -668,7 +662,7 @@ TEST_F(UrmaDataRxTest, FcAbortReadAboveWrapFindsSlotByCompletionToken)
     ASSERT_NE(slot, nullptr);
     slot->rx_state.store(URMA_RX_STS_READING, std::memory_order_release);
 
-    /* The error CQE only carries the low 27 bits (= 5); expansion must resolve the full seq. */
+    /* The error CQE only carries the low 23 bits (= 5); expansion must resolve the full seq. */
     rx.FcAbortRead(5);
 
     EXPECT_EQ(nullptr, rx.FindSlot(WRAP_POINT + 5));
@@ -693,14 +687,8 @@ protected:
         auto urma_sock = MakeRef<UrmaSocket>(TEST_FD);
         urma_sock->recv_buf_addr_ = reinterpret_cast<uintptr_t>(g_recv_buf);
         {
-            auto *send_ctx = new SendBufCtx(UrmaSockBufPtr(new UrmaSockRingBuf(BUF_SIZE)),
-                                            reinterpret_cast<uintptr_t>(g_recv_buf), nullptr);
-            const uint64_t now_sec = ubsocket_get_timeNs() / UBSOCKET_NS_TO_SEC;
-            SendBufAddrWithTime packed;
-            packed.u.address = reinterpret_cast<uint64_t>(send_ctx);
-            packed.u.timestamp = static_cast<uint16_t>(now_sec);
-            urma_sock->send_buf_ctx_.store(packed.value);
-            urma_sock->last_app_write_sec_high_.store(now_sec >> 16);
+            urma_sock->send_buf_ = UrmaSockBufPtr(new UrmaSockRingBuf(BUF_SIZE));
+            urma_sock->send_buf_addr_ = reinterpret_cast<uintptr_t>(g_recv_buf);
         }
         urma_sock->conn_buf_size_ = static_cast<uint32_t>(BUF_SIZE);
         sock_ = RefConvert<UrmaSocket, Socket>(urma_sock);
