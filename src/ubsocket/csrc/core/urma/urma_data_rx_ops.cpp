@@ -567,6 +567,9 @@ void UrmaRxOps::FcUnparkIfNoParked() noexcept
 
 void UrmaRxOps::FcAbortRead(uint64_t seq_no) noexcept
 {
+    const uint64_t expand_anchor = consume_seq_no_.load(std::memory_order_acquire);
+    seq_no = RecoverSeqNo(seq_no, expand_anchor);
+
     DataSlot *slot = nullptr;
     {
         SpinGuard guard(&slot_lock_);
@@ -591,7 +594,7 @@ void UrmaRxOps::FcAbortRead(uint64_t seq_no) noexcept
 Result UrmaRxOps::ProcessDataReached(const SocketPtr &sock, uint64_t seq_no, uint64_t write_imm) noexcept
 {
     uint64_t consumed = consume_seq_no_.load(std::memory_order_acquire);
-    seq_no = ExpandSeqNo(seq_no, consumed);
+    seq_no = RecoverSeqNo(seq_no, consumed);
     if (seq_no < consumed) {
         UBS_VLOG_WARN("socket(%d) data reached seq(%lu) below consumed consumed(%lu) max(%lu)", sock->Fd(), seq_no,
                       consumed);
@@ -662,6 +665,9 @@ Result UrmaRxOps::ProcessDataReached(const SocketPtr &sock, uint64_t seq_no, uin
 
 Result UrmaRxOps::ProcessDataReadFinished(const SocketPtr &sock, uint64_t seq_no) noexcept
 {
+    const uint64_t expand_anchor = consume_seq_no_.load(std::memory_order_acquire);
+    seq_no = RecoverSeqNo(seq_no, expand_anchor);
+
     uint64_t write_imm = 0;
     uint64_t prev_start_read_time = 0;
     uint32_t held = 0;

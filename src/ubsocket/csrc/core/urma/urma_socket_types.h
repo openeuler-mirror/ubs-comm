@@ -67,6 +67,15 @@ enum OneSideSenderType : uint8_t {
     KEEP_ALIVE_PROBE,      /* probe message for check health status of the connection */
 };
 
+/* On-wire sequence_no is 27 bits; the RX side keeps a 64-bit logical sequence
+ * (consume_seq_no_) and expands every received wire value into that space. The
+ * expansion is unambiguous as long as the reorder window is below 2^26, which
+ * UBS_RX_MAX_IN_FLIGHT is capped well under. The same width is reused for the seq_no
+ * field of SenderCRContext so that READ completion tokens expand through the same rule. */
+constexpr uint32_t URMA_SEQ_WIRE_BITS = 27;
+constexpr uint64_t URMA_SEQ_WIRE_MOD = (1ULL << URMA_SEQ_WIRE_BITS);
+constexpr uint64_t URMA_SEQ_WIRE_HALF = URMA_SEQ_WIRE_MOD / 2;
+
 /*
  * SenderCRContext packs operation type, sequence number and socket fd into a 64-bit value
  * stored in the URMA completion record's user_ctx field. When a CQE is polled, the receiver
@@ -74,19 +83,21 @@ enum OneSideSenderType : uint8_t {
  *
  * Bit layout:
  *   type    [ 0: 3]  4 bits  — OneSideSenderType
- *   seq_no  [ 4:33] 30 bits  — message sequence number
- *   fd      [34:53] 20 bits  — socket file descriptor
- *   gen     [54:61]  8 bits  — socket fd generation (低 8 位): fd 复用后新旧 socket 世代不同,
+ *   seq_no  [ 4:30] 27 bits  — low 27 bits of seq_gen_, same width as the on-wire
+ *                              UrmaMessageHead::sequence_no; RX re-expands it with RecoverSeqNo
+ *                              before matching the 64-bit slot sequence.
+ *   fd      [31:50] 20 bits  — socket file descriptor
+ *   gen     [51:58]  8 bits  — socket fd generation (低 8 位): fd 复用后新旧 socket 世代不同,
  *                              CQE 分发时据此识别并丢弃上一连接的晚到 CQE
- *   rsvd    [62:63]  2 bits  — padding, must be 0
+ *   rsvd    [59:63]  5 bits  — padding, must be 0
  */
 union SenderCRContext {
     struct {
         uint64_t type : 4;    /* operation type (OneSideSenderType) */
-        uint64_t seq_no : 30; /* message sequence number */
+        uint64_t seq_no : 27; /* low URMA_SEQ_WIRE_BITS of the message sequence number */
         uint64_t fd : 20;     /* socket file descriptor */
         uint64_t gen : 8;     /* socket fd generation, stamped from UrmaSocket::CqeGeneration() */
-        uint64_t rsvd : 2;    /* padding, must be 0 */
+        uint64_t rsvd : 5;    /* padding, must be 0 */
     };
     uint64_t value;
 
@@ -138,14 +149,6 @@ union WriteImmData {
  * smaller than the 15-bit space (32768), so no two in-flight slots can collide on
  * the same masked seq even after wrap */
 constexpr uint64_t URMA_IMM_ACK_SEQ_MASK = (1ULL << 15) - 1;
-
-/* On-wire sequence_no is 27 bits; the RX side keeps a 64-bit logical sequence
- * (consume_seq_no_) and expands every received wire value into that space. The
- * expansion is unambiguous as long as the reorder window is below 2^26, which
- * UBS_RX_MAX_IN_FLIGHT is capped well under. */
-constexpr uint32_t URMA_SEQ_WIRE_BITS = 27;
-constexpr uint64_t URMA_SEQ_WIRE_MOD = (1ULL << URMA_SEQ_WIRE_BITS);
-constexpr uint64_t URMA_SEQ_WIRE_HALF = URMA_SEQ_WIRE_MOD / 2;
 
 /* Slot head.user_ctx tri-state: 0 = not in flight; SENTINEL = in flight without
  * block_refs (written by inline/ctrl); real pointer = in flight (data message,
