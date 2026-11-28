@@ -150,6 +150,10 @@ void UrmaIoBufferPool::direct_release(void *ptr) noexcept
 
 urma_target_seg_t *UrmaIoBufferPool::get_local_target_seg(UrmaContextPtr ctx, uintptr_t ptr) const noexcept
 {
+    if (UNLIKELY(ctx == nullptr)) {
+        UBS_SLOG_WARN("get_local_target_seg: null context, addr=0x" << std::hex << ptr);
+        return nullptr;
+    }
     uint32_t block_index = static_cast<uint32_t>(((ptr - local_start_addr_) >> 20) / options_.block_size_mb);
     if (UNLIKELY(block_index >= (options_.pool_space_size_gb << 10) / options_.block_size_mb)) {
         return nullptr;

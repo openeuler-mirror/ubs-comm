@@ -715,12 +715,14 @@ ConnStageResult UrmaConnOps::DoWaitNegotiate()
         if (context_pool->PathIndices(selected_path_id_, &local_active_index_, nullptr)) {
             selected_context_ = context_pool->ContextByActiveIndex(local_active_index_);
         }
-        ApplyNegotiatedConfig();
         if (selected_context_ == nullptr) {
+            /* 无可用 path: 不能进入 ApplyNegotiatedConfig，否则 InitBufs 会解引用空 context_。
+             * 此时 socket flags 尚未写回，直接按协商 conn_flag 判定可降级性（与 DegradeEnable 等价） */
             UBS_VLOG_WARN("UrmaConnOps negotiate has no path valid: %d, fd: %d\n", selected_path_id_, fd_);
-            MarkFailure(ECONNREFUSED, urma_sock_->DegradeEnable());
+            MarkFailure(ECONNREFUSED, (conn_flag_ & URMA_SOCKET_MASK_DEGRADE) != 0);
             return ConnStageResult::kFailed;
         }
+        ApplyNegotiatedConfig();
     } else {
         Result build_ret = BuildNegotiateReply();
         if (build_ret != UBS_OK) {
