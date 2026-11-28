@@ -2093,7 +2093,7 @@ TEST_F(UrmaEventPollTest, EpollWait_AcceptWakeup_InjectsListenFdEvent)
     g_epollWaitReturn = 1;
     g_epollWaitAutoFill = false;
     struct epoll_event events[4]{};
-    events[0].data.ptr = wakeup.GetReadyEvent(); /* 模拟内核回传唤醒 eventfd 的内部条目 */
+    events[0].data.ptr = wakeup.GetReadyEvent();
 
     EXPECT_EQ(1, poll.EpollWait(events, 4, 0));
     EXPECT_EQ(reg.events, events[0].events);
@@ -2136,7 +2136,7 @@ TEST_F(UrmaEventPollTest, EpollWait_AcceptWakeup_ListenFdNotRegistered_NoEventRe
     GlobalMockObject::verify();
 }
 
-/* Multi-listener: two wakeups on one EventPoll, each hit by data.ptr without clobbering (issue #3) */
+/* Multiple listener wakeups and regular events share one wait batch. */
 TEST_F(UrmaEventPollTest, EpollWait_AcceptWakeup_TwoListeners_EachDeliveredAndRemovable)
 {
     SetUpMocks();
@@ -2186,17 +2186,23 @@ TEST_F(UrmaEventPollTest, EpollWait_AcceptWakeup_TwoListeners_EachDeliveredAndRe
     ASSERT_EQ(static_cast<ssize_t>(sizeof(notification)), write(wakeFdA, &notification, sizeof(notification)));
     ASSERT_EQ(static_cast<ssize_t>(sizeof(notification)), write(wakeFdB, &notification, sizeof(notification)));
 
-    g_epollWaitReturn = 2;
+    g_epollWaitReturn = 3;
     g_epollWaitAutoFill = false;
+    struct epoll_event rawRegistration {};
+    rawRegistration.data.u64 = UINT64_MAX;
+    EpollEvent rawEvent(EPOLL_EVENT_RAW_SOCKET, TEST_EVENT_FD, rawRegistration);
     struct epoll_event events[4]{};
-    events[0].data.ptr = wakeupA.GetReadyEvent(); /* simulate kernel returning A's wakeup eventfd entry */
-    events[1].data.ptr = wakeupB.GetReadyEvent(); /* simulate kernel returning B's wakeup eventfd entry */
+    events[0].data.ptr = wakeupA.GetReadyEvent();
+    events[1].events = EPOLLOUT;
+    events[1].data.ptr = &rawEvent;
+    events[2].data.ptr = wakeupB.GetReadyEvent();
 
-    /* Both wakeups translate into their own listen fd registered events */
-    EXPECT_EQ(2, poll.EpollWait(events, 4, 0));
+    EXPECT_EQ(3, poll.EpollWait(events, 4, 0));
     EXPECT_EQ(regA.events, events[0].events);
     EXPECT_EQ(regA.data.u64, events[0].data.u64);
-    EXPECT_EQ(regB.data.u64, events[1].data.u64);
+    EXPECT_EQ(static_cast<uint32_t>(EPOLLOUT), events[1].events);
+    EXPECT_EQ(rawRegistration.data.u64, events[1].data.u64);
+    EXPECT_EQ(regB.data.u64, events[2].data.u64);
     EXPECT_EQ(1, callsA);
     EXPECT_EQ(1, callsB);
 
@@ -2204,9 +2210,11 @@ TEST_F(UrmaEventPollTest, EpollWait_AcceptWakeup_TwoListeners_EachDeliveredAndRe
     poll.RemoveWakeupCallback(wakeupA.GetReadyEvent());
     EXPECT_EQ(1, poll.WakeupCallbackCount());
     ASSERT_EQ(static_cast<ssize_t>(sizeof(notification)), write(wakeFdB, &notification, sizeof(notification)));
-    g_epollWaitReturn = 1;
+    g_epollWaitReturn = 2;
     events[0] = {};
-    events[0].data.ptr = wakeupB.GetReadyEvent();
+    events[0].data.ptr = wakeupA.GetReadyEvent();
+    events[1] = {};
+    events[1].data.ptr = wakeupB.GetReadyEvent();
     EXPECT_EQ(1, poll.EpollWait(events, 4, 0));
     EXPECT_EQ(regB.data.u64, events[0].data.u64);
     EXPECT_EQ(1, callsA); /* A no longer invoked */
@@ -2222,6 +2230,29 @@ TEST_F(UrmaEventPollTest, EpollWait_AcceptWakeup_TwoListeners_EachDeliveredAndRe
     EXPECT_EQ(0, poll.EpollCtl(EPOLL_CTL_DEL, TEST_SOCK_FD_2, nullptr));
     (void)close(wakeFdA);
     (void)close(wakeFdB);
+    GlobalMockObject::verify();
+}
+
+TEST_F(UrmaEventPollTest, EpollWait_OnlyRegularEvents_SkipsWakeupLookup)
+{
+    SetUpMocks();
+    UrmaEventPoll poll(TEST_EPOLL_FD);
+    UbsocketWakeupEvent wakeup;
+    poll.SetWakeupCallback(wakeup.GetReadyEvent(), [](EventPoll *, struct epoll_event *, int) { return 0; });
+    ASSERT_EQ(1, poll.WakeupCallbackCount());
+
+    struct epoll_event registration {};
+    registration.data.u64 = UINT64_MAX;
+    EpollEvent rawEvent(EPOLL_EVENT_RAW_SOCKET, TEST_SOCK_FD, registration);
+    struct epoll_event events[1]{};
+    events[0].events = EPOLLIN;
+    events[0].data.ptr = &rawEvent;
+    g_epollWaitReturn = 1;
+
+    MOCKER(&EventPoll::FindWakeup).expects(never());
+    EXPECT_EQ(1, poll.EpollWait(events, 1, 0));
+    EXPECT_EQ(static_cast<uint32_t>(EPOLLIN), events[0].events);
+    EXPECT_EQ(registration.data.u64, events[0].data.u64);
     GlobalMockObject::verify();
 }
 

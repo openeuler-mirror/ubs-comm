@@ -273,8 +273,8 @@ int UrmaEventPoll::EpollWait(struct epoll_event *events, int maxevents, int time
     if (UNLIKELY(ret < 0)) {
         return ret;
     }
-    /* Multi-listener wakeup table: one snapshot per batch; events hit their own callback by data.ptr */
-    const auto wakeups = LoadWakeupTable();
+    WakeupTablePtr wakeups;
+    bool wakeups_loaded = false;
     PROF_START(__URMA_DEAL_EPOLL_EVENT);
     for (auto i = 0; i < ret && i < maxevents; ++i) {
         auto event_data = static_cast<EpollEvent *>(events[i].data.ptr);
@@ -283,14 +283,22 @@ int UrmaEventPoll::EpollWait(struct epoll_event *events, int maxevents, int time
             continue;
         }
 
-        /* 异步 accept 唤醒事件: 需放回出参数组, 供上层处理 (处理到事件槽位) */
-        const auto wakeup_cb = (wakeups == nullptr) ? nullptr : FindWakeup(*wakeups, event_data);
-        if (wakeup_cb != nullptr) {
-            if (out < static_cast<uint32_t>(maxevents)) {
-                auto processed = (*wakeup_cb)(this, events + out, maxevents - static_cast<int>(out));
-                out += static_cast<uint32_t>(processed > 0 ? processed : 0);
+        if (UNLIKELY(event_data->event_type == EPOLL_EVENT_ACCEPT_WAKEUP)) {
+            if (out >= static_cast<uint32_t>(maxevents)) {
+                continue;
             }
-            continue; /* eventfd must not fall through to socket dispatch */
+            if (!wakeups_loaded) {
+                wakeups = LoadWakeupTable();
+                wakeups_loaded = true;
+            }
+            if (wakeups != nullptr) {
+                const auto wakeup_cb = FindWakeup(*wakeups, event_data);
+                if (wakeup_cb != nullptr && *wakeup_cb) {
+                    auto processed = (*wakeup_cb)(this, events + out, maxevents - static_cast<int>(out));
+                    out += static_cast<uint32_t>(processed > 0 ? processed : 0);
+                }
+            }
+            continue;
         }
 
         /* JFCE 中断事件: 仅内部唤醒, 不外发; 内联 poll+派发, 直接产出可读 socket 事件 */

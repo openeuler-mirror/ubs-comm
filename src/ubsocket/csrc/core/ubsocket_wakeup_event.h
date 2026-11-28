@@ -69,7 +69,7 @@ public:
 private:
     int epollFd_ = -1;
     int readyEventFd_ = -1;
-    EpollEvent ready_event_ = {EPOLL_EVENT_UB_SOCKET_IN, -1, {}};
+    EpollEvent ready_event_ = {EPOLL_EVENT_ACCEPT_WAKEUP, -1, {}};
     int listen_fd_ = -1; // listen fd for injecting EPOLLIN after wakeup
 };
 
