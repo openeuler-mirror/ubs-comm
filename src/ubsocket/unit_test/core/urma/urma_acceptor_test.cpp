@@ -117,6 +117,22 @@ static void *MockDirectAllocate(size_t)
     return g_mock_buf;
 }
 static void MockDirectRelease(void *) {}
+
+/* CreateSocketResources 传播类用例不验证 eager 分配语义，不依赖进程默认值；作用域退出即恢复，断言失败也不污染后续用例 */
+class ScopedLazySendAlloc {
+public:
+    explicit ScopedLazySendAlloc(bool enabled) : saved_(UrmaSetting::UBS_SEND_BUF_LAZY_ALLOC)
+    {
+        UrmaSetting::UBS_SEND_BUF_LAZY_ALLOC = enabled;
+    }
+    ~ScopedLazySendAlloc()
+    {
+        UrmaSetting::UBS_SEND_BUF_LAZY_ALLOC = saved_;
+    }
+
+private:
+    bool saved_;
+};
 } // namespace
 
 class UrmaAcceptorOpsTest : public ::testing::Test {
@@ -316,6 +332,8 @@ TEST_F(UrmaAcceptorOpsTest, CreateSocketResources_GenerateOpsFails_ReturnsError)
     UrmaAcceptorOps ops(TEST_FD);
     auto sock = MakeRef<UrmaSocket>(TEST_FD);
     SocketPtr sock_ptr = RefConvert<UrmaSocket, Socket>(sock);
+    /* 本用例只断言 GenerateSocketCommOps 失败传播，eager send 分配需要真实 allocator+context，超出用例范围 */
+    ScopedLazySendAlloc lazy(true);
     MOCKER_CPP(&UrmaIoBufferPool::direct_allocate).stubs().will(invoke(MockDirectAllocate));
     MOCKER_CPP(&UrmaIoBufferPool::direct_release).stubs().will(invoke(MockDirectRelease));
     MOCKER_CPP(&SocketBase::GenerateSocketCommOps).stubs().will(returnValue(static_cast<ock::ubs::Result>(UBS_ERROR)));
@@ -329,6 +347,8 @@ TEST_F(UrmaAcceptorOpsTest, CreateSocketResources_PropagatesExchangeResult)
     UrmaAcceptorOps ops(TEST_FD);
     auto sock = MakeRef<UrmaSocket>(TEST_FD);
     SocketPtr sock_ptr = RefConvert<UrmaSocket, Socket>(sock);
+    /* 本用例只断言 ExchangeSocketResources 结果传播，eager send 分配需要真实 allocator+context，超出用例范围 */
+    ScopedLazySendAlloc lazy(true);
     MOCKER_CPP(&UrmaIoBufferPool::direct_allocate).stubs().will(invoke(MockDirectAllocate));
     MOCKER_CPP(&UrmaIoBufferPool::direct_release).stubs().will(invoke(MockDirectRelease));
     MOCKER_CPP(&SocketBase::GenerateSocketCommOps).stubs().will(returnValue(static_cast<ock::ubs::Result>(UBS_OK)));

@@ -104,6 +104,22 @@ static void *MockDirectAllocate(size_t)
 
 static void MockDirectRelease(void *) {}
 
+/* 空闲回收用例显式验证懒分配语义，不依赖进程默认值；作用域退出即恢复，断言失败也不污染后续用例 */
+class ScopedLazySendAlloc {
+public:
+    explicit ScopedLazySendAlloc(bool enabled) : saved_(UrmaSetting::UBS_SEND_BUF_LAZY_ALLOC)
+    {
+        UrmaSetting::UBS_SEND_BUF_LAZY_ALLOC = enabled;
+    }
+    ~ScopedLazySendAlloc()
+    {
+        UrmaSetting::UBS_SEND_BUF_LAZY_ALLOC = saved_;
+    }
+
+private:
+    bool saved_;
+};
+
 /* 构造 receiver 侧 SEND_WITH_IMM CQE: imm 携带 opcode, sender ctx 携带 fd 路由与世代号 */
 static urma_cr_t MakeRecvImmCqe(IOOpcode opcode, int fd, uint8_t gen)
 {
@@ -852,6 +868,8 @@ TEST_F(UrmaAliveManagerTest, PostCtrlOnlyNotification_MissingResources_ReturnsEr
 
 TEST_F(UrmaAliveManagerTest, CheckSocket_ReclaimsIdleSendBuffer)
 {
+    ScopedLazySendAlloc lazy(true);
+    MOCKER_CPP(&UrmaIoBufferPool::direct_release).stubs().will(invoke(MockDirectRelease));
     auto mgr = MakeRef<UrmaAliveManager>();
     mgr->options = MakeConf(0, 0, 0);
     mgr->options.send_buf_idle_release_sec = 30;
