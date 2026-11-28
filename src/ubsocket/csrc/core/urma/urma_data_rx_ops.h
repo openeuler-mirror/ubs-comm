@@ -333,7 +333,7 @@ private:
      * genuinely behind (stale/duplicate) or too far ahead is returned as-is and then
      * rejected by the existing stale/window checks. Defined inline below.
      */
-    static uint64_t ExpandSeqNo(uint64_t wireSeq, uint64_t consumed) noexcept;
+    static uint64_t RecoverSeqNo(uint64_t wireSeq, uint64_t consumed) noexcept;
 
     /*
      * Real processing backend: validates READING -> sends POST_WRITE response -> sets
@@ -433,7 +433,7 @@ private:
     std::unique_ptr<UrmaRxDispatcher> rx_dispatcher_; /* mode-selected RX event delivery strategy */
 };
 
-ALWAYS_INLINE uint64_t UrmaRxOps::ExpandSeqNo(uint64_t wireSeq, uint64_t consumed) noexcept
+ALWAYS_INLINE uint64_t UrmaRxOps::RecoverSeqNo(uint64_t wireSeq, uint64_t consumed) noexcept
 {
     uint64_t candidate = (consumed & ~(URMA_SEQ_WIRE_MOD - 1)) | (wireSeq & (URMA_SEQ_WIRE_MOD - 1));
     if (candidate < consumed && (consumed - candidate) > URMA_SEQ_WIRE_HALF) {
