@@ -65,7 +65,7 @@ public:
     int real_iov_cnt{0};
     size_t total_bytes{0};
     uint16_t tiny_iov_cnt{0};   // len <= URMA_COMPOSE_TINY_IO_MAX (100B)
-    uint16_t small_iov_cnt{0};  // tiny < len <= UBS_INLINE_DATA_THRESHOLD (default 2K)
+    uint16_t small_iov_cnt{0};  // tiny < len <= UBS_INLINE_DATA_THRESHOLD (default 6K)
     uint16_t medium_iov_cnt{0}; // small < len < URMA_MEDIUM_IO_MAX_SIZE (24K)
     uint16_t large_iov_cnt{0};  // len >= URMA_MEDIUM_IO_MAX_SIZE (24K)
     bool all_in_range{true};

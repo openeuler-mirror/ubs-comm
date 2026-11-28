@@ -111,7 +111,7 @@ public:
     static uint32_t
         UBS_SEND_BUF_IDLE_RELEASE_SEC; /* idle window (seconds) after which the lazily allocated send buffer is reclaimed; 0 disables */
     static uint32_t
-        UBS_INLINE_DATA_THRESHOLD; /* inline budget in bytes incl. header: total <= (value - header cost) goes inline (WRITE_IN_BAND), else large path; range 256-4096 */
+        UBS_INLINE_DATA_THRESHOLD; /* inline budget in bytes incl. header: total <= (value - header cost) goes inline (WRITE_IN_BAND), else large path; range 256-8192 */
     static uint32_t
         UBS_WRITE_LARGE_THRESHOLD; /* large-iov batching threshold: a large batch is flushed once it holds more iovs than this */
     static uint32_t
