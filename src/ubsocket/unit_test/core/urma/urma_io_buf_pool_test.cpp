@@ -244,6 +244,10 @@ TEST_F(UrmaIoBufPoolTest, GetLocalTargetSegHandlesBoundsMissingContextAndHit)
     EXPECT_EQ(&g_targetSeg, pool_.get_local_target_seg(ctx_, pool_.local_start_addr_));
     EXPECT_EQ(nullptr, pool_.get_local_target_seg(otherCtx_, pool_.local_start_addr_));
     EXPECT_EQ(nullptr, pool_.get_local_target_seg(ctx_, pool_.local_start_addr_ + SIZE_1G));
+
+    /* 空 context（对端无可用 path 时 client 未绑定 context）必须安全返回，而非解引用崩溃 */
+    UrmaContextPtr nullCtx;
+    EXPECT_EQ(nullptr, pool_.get_local_target_seg(nullCtx, pool_.local_start_addr_));
 }
 
 TEST_F(UrmaIoBufPoolTest, RegisterMemSkipsNullContextAndStoresSegment)

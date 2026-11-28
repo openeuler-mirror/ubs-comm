@@ -607,6 +607,31 @@ TEST_F(UrmaConnOpsTest, ClientDoWaitNegotiate_Happy_StagesLocalSegAndSwitchesSta
     GlobalMockObject::verify();
 }
 
+TEST_F(UrmaConnOpsTest, ClientDoWaitNegotiate_NoUsablePath_SkipsInitBufsAndDegrades)
+{
+    SocketPtr sock_ptr;
+    ConnectorOpsPtr conn_ops;
+    auto ops = MakeClientOpsInState(sock_ptr, conn_ops, ConnState::kWaitNegotiate);
+    /* 对端所有 path 冷却时回 selected_path_id=0，本端解析不到 context */
+    auto context_pool = MakeRef<UrmaContextPool>();
+    MOCKER_CPP(&UrmaBackend::GetContextPoll).stubs().will(returnValue(context_pool));
+    UrmaNegotiateRsp rsp = MakeCompatRsp();
+    rsp.selected_path_id = 0;
+    std::vector<uint8_t> wire = MakeLpFrame(&rsp, sizeof(rsp));
+    PushSendOk();
+    PushRecvData(wire.data(), wire.size());
+
+    EXPECT_EQ(ConnStageResult::kFailed, ops->Execute(1000));
+    EXPECT_EQ(ECONNREFUSED, ops->FailureErrno());
+    EXPECT_TRUE(ops->degradable_); /* rsp conn_flag 带 DEGRADABLE → 带内降级 */
+
+    /* 无 context 时不得进入 InitBufs：eager 发送 buf 分配会解引用空 context 崩溃 */
+    UrmaSocket *urma_sock = RefStaticCastToRaw<UrmaSocket>(sock_ptr);
+    EXPECT_TRUE(urma_sock->context_ == nullptr);
+    EXPECT_EQ(static_cast<uintptr_t>(0), urma_sock->recv_buf_addr_);
+    GlobalMockObject::verify();
+}
+
 /* ==================== DoWaitNegotiate (Server) ==================== */
 
 TEST_F(UrmaConnOpsTest, ServerDoWaitNegotiate_ReqHalfFrame_ReturnsPending)
