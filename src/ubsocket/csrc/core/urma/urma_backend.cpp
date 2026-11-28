@@ -299,24 +299,24 @@ Result UrmaBackend::InitUrma() noexcept
 {
     UBS_VLOG_DEBUG("enter");
 
-    /* init urma */
-    urma_init_attr_t init_attr;
-    bzero(&init_attr, sizeof(init_attr));
-    auto result = UrmaApi::urma_init(&init_attr);
-    if (result != 0) {
-        errno = UrmaErrnoConverter::Convert(result, UrmaApiGroup::UAG_LIFECYCLE);
-        UBS_VLOG_ERR("[URMA_API] Init urma failed, result: %d, errno: %d", result, errno);
-        return result;
-    }
-
-    /* register log function */
-    result = UrmaApi::urma_register_log_func(UrmaLog);
+    /* register log function before urma init, so that init logs can be captured */
+    auto result = UrmaApi::urma_register_log_func(UrmaLog);
     if (result != URMA_SUCCESS) {
         UBS_VLOG_WARN("[URMA_API] Set urma log function failed, result %d", result);
     }
 
     /* set log level */
     UrmaApi::urma_log_set_level(UrmaGetLogLevel());
+
+    /* init urma */
+    urma_init_attr_t init_attr;
+    bzero(&init_attr, sizeof(init_attr));
+    result = UrmaApi::urma_init(&init_attr);
+    if (result != 0) {
+        errno = UrmaErrnoConverter::Convert(result, UrmaApiGroup::UAG_LIFECYCLE);
+        UBS_VLOG_ERR("[URMA_API] Init urma failed, result: %d, errno: %d", result, errno);
+        return result;
+    }
 
     urma_inited_ = true;
 

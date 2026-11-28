@@ -177,7 +177,8 @@ TEST_F(UrmaBackendTest, UrmaCore_InitFailureSuccessAndUninit)
     g_registerReturn = URMA_FAIL;
     EXPECT_EQ(UBS_OK, backend_->InitUrma());
     EXPECT_TRUE(backend_->urma_inited_);
-    EXPECT_EQ(1u, g_logSetCount);
+
+    EXPECT_EQ(3u, g_logSetCount);
     backend_->UnInitUrma();
     backend_->UnInitUrma();
     EXPECT_EQ(1u, g_uninitCount);
