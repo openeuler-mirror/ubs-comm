@@ -182,6 +182,7 @@ private:
 
     void RunInThread() noexcept;
     void EventPoll() noexcept;
+    static void RearmJfcs(urma_jfc_t **ev_jfc, uint32_t jfc_cnt) noexcept;
     Result DrainCqes(urma_jfc_t **ev_jfc, uint32_t jfc_cnt) noexcept;
     void BusyPoll() noexcept;
 
