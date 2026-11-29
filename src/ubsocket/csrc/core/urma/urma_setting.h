@@ -97,6 +97,7 @@ public:
     static int8_t UBS_LINK_PRIORITY;
     /* setting for poller */
     static uint16_t UBS_POLLER_COUNT;
+    static uint16_t UBS_POLL_BATCH_COUNT;
     static uint32_t UBS_POLLER_CQ_DEPTH;
     static bool UBS_POLLER_BUSY_POLLING;
     /* setting for ub buffer pool */
