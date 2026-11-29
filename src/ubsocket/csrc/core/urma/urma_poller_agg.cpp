@@ -525,7 +525,7 @@ void UrmaSharedJfcAggPollerWithThread::RearmJfcs(urma_jfc_t **ev_jfc, uint32_t j
 
 Result UrmaSharedJfcAggPollerWithThread::DrainCqes(urma_jfc_t **ev_jfc, uint32_t jfc_cnt) noexcept
 {
-    constexpr int32_t POLL_BATCH_SIZE = 128;
+    int32_t POLL_BATCH_SIZE = UrmaSetting::UBS_POLL_BATCH_COUNT;
     constexpr uint64_t MAX_JFC_CONTINUOUS_POLL_NS = 100 * 1000;
     urma_cr_t crs[POLL_BATCH_SIZE]{};
 

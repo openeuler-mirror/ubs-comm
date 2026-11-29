@@ -40,6 +40,7 @@ const char *FlowControlModeToStr(FlowControlMode mode)
 #define ENV_URMA_BUF_POOL_SPACE_SIZE "UBS_BUF_POOL_SPACE_SIZE"
 #define ENV_UBS_BUF_SHRINK_ENABLE "UBS_BUF_SHRINK_ENABLE"
 #define ENV_URMA_POLLER_COUNT "UBS_POLLER_COUNT"
+#define ENV_URMA_POLL_BATCH_SIZE "UBS_POLL_BATCH_SIZE"
 #define ENV_URMA_POLLER_CQ_DEPTH "UBS_POLLER_CQ_DEPTH"
 #define ENV_URMA_CONNECTS_BUF_DEFAULT_KB "UBS_CONNECTS_BUF_DEFAULT_KB"
 #define ENV_UBS_JFS_ERR_TIMEOUT "UBS_JFS_ERR_TIMEOUT"
@@ -79,6 +80,7 @@ uint8_t UrmaSetting::UBS_JFS_ERR_TIMEOUT = 17;
 int8_t UrmaSetting::UBS_LINK_PRIORITY = UBSOCKET_LINK_PRIORITY_NOT_SET;
 
 uint16_t UrmaSetting::UBS_POLLER_COUNT = 1;
+uint16_t UrmaSetting::UBS_POLL_BATCH_COUNT = 32;
 uint32_t UrmaSetting::UBS_POLLER_CQ_DEPTH = 16384;
 bool UrmaSetting::UBS_POLLER_BUSY_POLLING = false;
 
@@ -234,6 +236,7 @@ void UrmaSetting::AddRules()
                                {ENV_URMA_JETTY_POOL_SHARED_TX_COUNT, false, 1, SHARED_TX_COUNT_MAX},
                                {ENV_URMA_JETTY_POOL_SHARED_RX_COUNT, false, 4, SHARED_RX_COUNT_MAX},
                                {ENV_UBS_CONNECTS_BUF_SHARED_ENABLE, false, 0, 1},
+                               {ENV_URMA_POLL_BATCH_SIZE, false, 16, 256},
                                {ENV_UBS_RX_DATA_QUEUE_DEPTH, false, 1, 32768}};
 
     /* str enum rules: name, required, enum */
@@ -387,6 +390,9 @@ Result UrmaSetting::LoadEnv()
     }
     if (GS::GetEnvAndValidate(ENV_UBS_RX_DATA_QUEUE_DEPTH, int64_env_value)) {
         UBS_RX_DATA_QUEUE_DEPTH = static_cast<uint32_t>(int64_env_value);
+    }
+    if (GS::GetEnvAndValidate(ENV_URMA_POLL_BATCH_SIZE, int64_env_value)) {
+        UBS_POLL_BATCH_COUNT = static_cast<uint32_t>(int64_env_value);
     }
     return UBS_OK;
 }
