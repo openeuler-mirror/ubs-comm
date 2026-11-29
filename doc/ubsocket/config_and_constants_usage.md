@@ -12,7 +12,7 @@
 | `UBS_TRANS_MODE` | ub_trans_mode | RM_CTP | RC_TP/RM_TP/RM_CTP/RC_CTP | 传输模式，conn/acceptor/connector ops 创建选项 | 否 | — | — | — |
 | `UBS_LINK_PRIORITY` | int8_t | 4 | -1~15（-1=不设置，建链换算为 UINT8_MAX 交由底层默认） | link/jetty 优先级（SL），经 CreateJfsJfrJetty 传入 jetty 创建 | 是 | `UBS_LINK_PRIORITY` | `ubsocket_link_priority`(默认空=不覆盖env) | — |
 | `UBS_EPOLL_MODE` | EpollHandleMode | POLLER | POLLER/EPOLL (poller=独立poller线程, epoll=集成到epoll) | poller 线程模型 | 是 | `UBS_EPOLL_MODE` | `ubsocket_epoll_handle_mode` | — |
-| `UBS_POLLER_COUNT` | uint16_t | 2 | 1-16 | 每 context 创建 poller 数，仅 POLLER 模式生效（≤16 为消费层硬约束） | 是 | `UBS_POLLER_COUNT` | `ubsocket_ub_poller_count` | — |
+| `UBS_POLLER_COUNT` | uint16_t | 1 | 1-16 | 每 context 创建 poller 数，仅 POLLER 模式生效（≤16 为消费层硬约束） | 是 | `UBS_POLLER_COUNT` | `ubsocket_ub_poller_count` | — |
 | `UBS_POLLER_CQ_DEPTH` | uint32_t | 16384 | ≥4096 | CQ 队列深度（上限受设备 max_jfc_depth） | 是 | `UBS_POLLER_CQ_DEPTH` | `ubsocket_ub_poller_cq_depth` | — |
 | `UBS_POLLER_BUSY_POLLING` | bool | false | 0-1 | 独立线程 poller 下的忙轮询模式（env 入口已去除，恒默认值） | 否 | — | — | — |
 | `UBS_BUF_POOL_SPACE_SIZE` | uint32_t | 32 (GB) | — | 内存池总大小 | 否 | — | — | — |
