@@ -78,7 +78,7 @@ ub_trans_mode UrmaSetting::UBS_TRANS_MODE = ub_trans_mode::RM_CTP;
 uint8_t UrmaSetting::UBS_JFS_ERR_TIMEOUT = 17;
 int8_t UrmaSetting::UBS_LINK_PRIORITY = UBSOCKET_LINK_PRIORITY_NOT_SET;
 
-uint16_t UrmaSetting::UBS_POLLER_COUNT = 2;
+uint16_t UrmaSetting::UBS_POLLER_COUNT = 1;
 uint32_t UrmaSetting::UBS_POLLER_CQ_DEPTH = 16384;
 bool UrmaSetting::UBS_POLLER_BUSY_POLLING = false;
 

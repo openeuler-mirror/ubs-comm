@@ -509,7 +509,7 @@ void UrmaSharedJfcAggPollerWithThread::EventPoll() noexcept
 
 Result UrmaSharedJfcAggPollerWithThread::DrainCqes(urma_jfc_t **ev_jfc, uint32_t jfc_cnt) noexcept
 {
-    constexpr int32_t POLL_BATCH_SIZE = 32;
+    constexpr int32_t POLL_BATCH_SIZE = 128;
     urma_cr_t crs[POLL_BATCH_SIZE]{};
 
     /* Wake-ring maintenance (owner thread). The drain loop below runs until every JFC
