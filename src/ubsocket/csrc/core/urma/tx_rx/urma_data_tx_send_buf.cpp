@@ -10,11 +10,11 @@
  */
 #include "urma_data_tx_send_buf.h"
 
-#include <mutex>
 #include <new>
 #include <unordered_set>
 #include <vector>
 
+#include "csrc/common/ubsocket_spin_lock.h"
 #include "urma_inter_buf_pool.h"
 #include "urma_setting.h"
 #include "urma_socket.h"
@@ -204,7 +204,7 @@ public:
         }
         bool released = false;
         {
-            std::lock_guard<std::mutex> lock(mutex_);
+            SpinLockGuard guard(in_flight_lock_);
             released = in_flight_.erase(static_cast<uint32_t>(buf_id)) != 0;
         }
         if (released) {
@@ -243,7 +243,7 @@ public:
         }
         bool released = false;
         {
-            std::lock_guard<std::mutex> lock(mutex_);
+            SpinLockGuard guard(in_flight_lock_);
             released = in_flight_.erase(static_cast<uint32_t>(slot.buf_id)) != 0;
         }
         if (released) {
@@ -278,7 +278,7 @@ public:
         }
         std::vector<uint32_t> pending;
         {
-            std::lock_guard<std::mutex> lock(mutex_);
+            SpinLockGuard guard(in_flight_lock_);
             pending.assign(in_flight_.begin(), in_flight_.end());
             in_flight_.clear();
         }
@@ -316,7 +316,7 @@ private:
             return false;
         }
         {
-            std::lock_guard<std::mutex> lock(mutex_);
+            SpinLockGuard guard(in_flight_lock_);
             in_flight_.insert(index);
         }
         ref.addr = static_cast<uint8_t *>(page);
@@ -328,7 +328,10 @@ private:
 
     UrmaSocket *sock_{nullptr};
     IntermediateBufPool *pool_{nullptr};
-    mutable std::mutex mutex_;
+    /* in_flight_ is written on every shared conn-buf acquire (sender side) and erased on every
+     * ACK release (poller side). Critical sections hold only a single hash insert/erase with no
+     * blocking call inside, so a userspace TAS spinlock avoids the mutex futex-wait detour. */
+    SpinLock in_flight_lock_;
     std::unordered_set<uint32_t> in_flight_;
     WaitNode node;
     std::atomic<uint32_t> sink{WAIT_QUEUE_SINK_EMPTY};

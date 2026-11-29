@@ -16,6 +16,8 @@
 #include <cassert>
 #include <cstdint>
 
+#include "csrc/common/ubsocket_spin_lock.h"
+
 namespace ock {
 namespace ubs {
 namespace urma {
@@ -29,49 +31,6 @@ struct WaitNode {
     void *wake_ctx{nullptr};
     std::atomic<uint32_t> *grant_sink{nullptr};
     std::atomic<bool> in_queue{false};
-};
-
-class WaitQueueSpinLock {
-public:
-    WaitQueueSpinLock() : flag_(ATOMIC_FLAG_INIT) {}
-
-    void Lock()
-    {
-        while (flag_.test_and_set(std::memory_order_acquire)) {
-        }
-    }
-
-    void Unlock()
-    {
-        flag_.clear(std::memory_order_release);
-    }
-
-    bool TryLock()
-    {
-        return !flag_.test_and_set(std::memory_order_acquire);
-    }
-
-private:
-    std::atomic_flag flag_;
-};
-
-class WaitQueueLockGuard {
-public:
-    explicit WaitQueueLockGuard(WaitQueueSpinLock &lock) : lock_(lock)
-    {
-        lock_.Lock();
-    }
-
-    ~WaitQueueLockGuard()
-    {
-        lock_.Unlock();
-    }
-
-    WaitQueueLockGuard(const WaitQueueLockGuard &) = delete;
-    WaitQueueLockGuard &operator=(const WaitQueueLockGuard &) = delete;
-
-private:
-    WaitQueueSpinLock &lock_;
 };
 
 class WaitQueue {
@@ -101,7 +60,7 @@ public:
         if (node == nullptr) {
             return false;
         }
-        WaitQueueLockGuard guard(lock_);
+        SpinLockGuard guard(lock_);
         if (node->in_queue.load(std::memory_order_relaxed)) {
             return false;
         }
@@ -123,7 +82,7 @@ public:
         if (node == nullptr) {
             return false;
         }
-        WaitQueueLockGuard guard(lock_);
+        SpinLockGuard guard(lock_);
         if (!node->in_queue.load(std::memory_order_relaxed)) {
             return false;
         }
@@ -139,7 +98,7 @@ public:
         }
         WaitNode *granted = nullptr;
         {
-            WaitQueueLockGuard guard(lock_);
+            SpinLockGuard guard(lock_);
             WaitNode *head = head_;
             if (head == nullptr) {
                 return;
@@ -177,7 +136,7 @@ private:
     WaitNode *head_{nullptr};
     WaitNode *tail_{nullptr};
     std::atomic<uint32_t> waiter_count_{0};
-    WaitQueueSpinLock lock_;
+    SpinLock lock_;
 };
 
 }
