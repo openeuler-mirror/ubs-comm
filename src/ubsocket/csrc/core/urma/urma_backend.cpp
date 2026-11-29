@@ -16,6 +16,7 @@
 #include "jetty/urma_jetty_pool_abstract.h"
 #include "jetty/urma_jetty_pool_shared.h"
 #include "jetty/urma_target_jetty_table.h"
+#include "tx_rx/urma_data_rx_inflight.h"
 #include "tx_rx/urma_data_rx_ops.h"
 #include "tx_rx/urma_data_tx_ops.h"
 #include "under_api/dl_api.h"
@@ -965,6 +966,12 @@ void UrmaBackend::HandleErrorCqe(urma_cr_t *cr)
                        cr->status, cr->user_ctx, cr->opcode, cr->flag.value);
         return;
     }
+    if (cr->flag.bs.s_r == 0 && cr->user_ctx != 0) {
+        const SenderCRContext cr_context{cr->user_ctx};
+        if (cr_context.type == READ_DATA_REQUEST) {
+            UrmaRxReadingInflight::Decrease();
+        }
+    }
 
     int sock_fd = -1;
     uint8_t cqe_gen = 0;
@@ -1126,6 +1133,7 @@ Result UrmaBackend::HandleCqe(uint32_t flags, int cr_count, urma_cr_t *cr)
                 if (cr_context.type != READ_DATA_REQUEST) {
                     continue;
                 }
+                UrmaRxReadingInflight::Decrease();
                 auto sock_fd = cr_context.fd;
                 auto seq_no = cr_context.seq_no;
                 UBS_VLOG_TRACE("send side cqe user ctx(0x%lx) socket(%d) seq_no(%u)", cr[i].user_ctx, sock_fd, seq_no);

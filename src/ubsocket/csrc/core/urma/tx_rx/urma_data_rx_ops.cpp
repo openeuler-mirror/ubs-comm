@@ -14,6 +14,7 @@
 #include "urma_inter_buf_pool.h"
 
 #include "fc/urma_fc_rx_credit_limiter.h"
+#include "tx_rx/urma_data_rx_inflight.h"
 #include "urma_backend.h"
 #include "urma_setting.h"
 #include "urma_socket.h"
@@ -573,6 +574,7 @@ Result UrmaRxOps::FcTryPostReadChain(const SocketPtr &sock, DataSlot &slot, uint
         slot.posting.store(false, std::memory_order_release);
         return UBS_ERROR;
     }
+    UrmaRxReadingInflight::Increase();
 
     const bool wasParked = slot.rx_state.load(std::memory_order_relaxed) == URMA_RX_STS_PARKED;
     {

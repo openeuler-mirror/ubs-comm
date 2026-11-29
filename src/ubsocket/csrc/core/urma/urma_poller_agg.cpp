@@ -11,6 +11,7 @@
 #include <cerrno>
 #include <cstdlib>
 
+#include "tx_rx/urma_data_rx_inflight.h"
 #include "urma_poller_agg.h"
 #include "urma_setting.h"
 
@@ -507,16 +508,8 @@ void UrmaSharedJfcAggPollerWithThread::EventPoll() noexcept
     }
 }
 
-Result UrmaSharedJfcAggPollerWithThread::DrainCqes(urma_jfc_t **ev_jfc, uint32_t jfc_cnt) noexcept
+void UrmaSharedJfcAggPollerWithThread::RearmJfcs(urma_jfc_t **ev_jfc, uint32_t jfc_cnt) noexcept
 {
-    constexpr int32_t POLL_BATCH_SIZE = 128;
-    urma_cr_t crs[POLL_BATCH_SIZE]{};
-
-    /* Wake-ring maintenance (owner thread). The drain loop below runs until every JFC
-     * reports empty, so any pending wakeup CQEs are reaped within this round and a fresh
-     * wake may be armed from this point on. */
-    wake_in_flight_.store(false, std::memory_order_release);
-
     for (uint32_t i = 0; i < jfc_cnt; ++i) {
         if (UNLIKELY(ev_jfc[i] == nullptr)) {
             continue;
@@ -528,7 +521,20 @@ Result UrmaSharedJfcAggPollerWithThread::DrainCqes(urma_jfc_t **ev_jfc, uint32_t
                          errno);
         }
     }
+}
 
+Result UrmaSharedJfcAggPollerWithThread::DrainCqes(urma_jfc_t **ev_jfc, uint32_t jfc_cnt) noexcept
+{
+    constexpr int32_t POLL_BATCH_SIZE = 128;
+    constexpr uint64_t MAX_JFC_CONTINUOUS_POLL_NS = 100 * 1000;
+    urma_cr_t crs[POLL_BATCH_SIZE]{};
+
+    /* Wake-ring maintenance (owner thread). The drain loop below runs until every JFC
+     * reports empty, so any pending wakeup CQEs are reaped within this round and a fresh
+     * wake may be armed from this point on. */
+    wake_in_flight_.store(false, std::memory_order_release);
+
+    const uint64_t jfc_deadline_ns = ubsocket_get_timeNs();
     while (!stopping_) {
         bool finish = true;
         for (uint32_t i = 0; i < jfc_cnt; ++i) {
@@ -537,11 +543,17 @@ Result UrmaSharedJfcAggPollerWithThread::DrainCqes(urma_jfc_t **ev_jfc, uint32_t
             }
             auto cnt = UrmaApi::urma_poll_jfc(ev_jfc[i], POLL_BATCH_SIZE, crs);
             if (UNLIKELY(cnt == 0)) {
+                if ((UrmaRxReadingInflight::Counter() > 0) &&
+                    (ubsocket_get_timeNs() - jfc_deadline_ns < MAX_JFC_CONTINUOUS_POLL_NS)) {
+                    finish = false;
+                }
                 continue;
             }
 
             if (UNLIKELY(cnt < 0)) {
                 UBS_VLOG_ERR("[URMA_API] poll jfc failed return: %d", cnt);
+                RearmJfcs(ev_jfc, jfc_cnt);
+                UrmaRxReadingInflight::Reset();
                 return UBS_ERROR;
             }
             finish = false;
@@ -556,6 +568,31 @@ Result UrmaSharedJfcAggPollerWithThread::DrainCqes(urma_jfc_t **ev_jfc, uint32_t
             break;
         }
     }
+
+    RearmJfcs(ev_jfc, jfc_cnt);
+
+    for (uint32_t i = 0; i < jfc_cnt; ++i) {
+        if (UNLIKELY(ev_jfc[i] == nullptr)) {
+            continue;
+        }
+        auto cnt = UrmaApi::urma_poll_jfc(ev_jfc[i], POLL_BATCH_SIZE, crs);
+        if (UNLIKELY(cnt == 0)) {
+            continue;
+        }
+
+        if (UNLIKELY(cnt < 0)) {
+            UBS_VLOG_ERR("[URMA_API] poll jfc failed return: %d", cnt);
+            UrmaRxReadingInflight::Reset();
+            return UBS_ERROR;
+        }
+        auto result = cqe_handler_(0, cnt, crs);
+#ifdef UBS_LOG_TRACE_ENABLED
+        UBS_VLOG_TRACE("cqe handler processed (%d) and return %d, continue polling", cnt, result);
+#else
+        (void)result;
+#endif
+    }
+    UrmaRxReadingInflight::Reset();
     return UBS_OK;
 }
 

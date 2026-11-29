@@ -423,9 +423,11 @@ TEST_F(UrmaPollerAggTest, Shared_DrainCqesHandlesEmptySuccessAndFailure)
     g_pollReturns[1] = 0;
     EXPECT_EQ(UBS_OK, poller.DrainCqes(events, 2));
     EXPECT_EQ(1u, g_handlerCount);
-    EXPECT_EQ(2u, g_pollCount);
+    /* 排空 2 次 poll + rearm 后补一轮单次 poll 1 次 = 3 次 */
+    EXPECT_EQ(3u, g_pollCount);
     EXPECT_EQ(1u, g_rearmCount);
-    EXPECT_EQ(0u, g_pollCountAtRearm);
+    /* rearm 从排空前后移到排空后，rearm 时已完成 2 次 poll */
+    EXPECT_EQ(2u, g_pollCountAtRearm);
 
     poller.stopping_ = false;
     g_pollIndex = 0;
@@ -433,9 +435,10 @@ TEST_F(UrmaPollerAggTest, Shared_DrainCqesHandlesEmptySuccessAndFailure)
     EXPECT_EQ(UBS_ERROR, poller.DrainCqes(events + 1, 1));
     /* poll 失败只向上返回错误，不再置 stopping_（见 57e333f4） */
     EXPECT_FALSE(poller.stopping_);
-    EXPECT_EQ(3u, g_pollCount);
+    /* 首轮 3 次 + 失败路径 1 次 = 4 次 */
+    EXPECT_EQ(4u, g_pollCount);
     EXPECT_EQ(2u, g_rearmCount);
-    EXPECT_EQ(2u, g_pollCountAtRearm);
+    EXPECT_EQ(4u, g_pollCountAtRearm);
 }
 
 TEST_F(UrmaPollerAggTest, PollerSet_VerifyOptionsAndEmptyPoolLifecycle)
