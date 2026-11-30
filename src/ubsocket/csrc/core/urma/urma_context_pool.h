@@ -320,8 +320,22 @@ ALWAYS_INLINE void UrmaContextPool::InitSortedContexts() noexcept
     const uint64_t select_point = candidate_on_same_chip.empty() ? 0 : numa_node_id_ % candidate_on_same_chip.size();
     select_point_same_ = select_point;
     select_point_cross_ = select_point;
-    sorted_contexts_.swap(candidate_on_same_chip);
-    sorted_contexts_.insert(sorted_contexts_.end(), candidateOnDifferentChip.begin(), candidateOnDifferentChip.end());
+    sorted_contexts_.clear();
+    if (physical_cpu_id_ == 0) {
+        if (!candidate_on_same_chip.empty()) {
+            sorted_contexts_.push_back(candidate_on_same_chip.front());
+        }
+        if (!candidateOnDifferentChip.empty()) {
+            sorted_contexts_.push_back(candidateOnDifferentChip.back());
+        }
+    } else {
+        if (!candidate_on_same_chip.empty()) {
+            sorted_contexts_.push_back(candidate_on_same_chip.back());
+        }
+        if (!candidateOnDifferentChip.empty()) {
+            sorted_contexts_.push_back(candidateOnDifferentChip.front());
+        }
+    }
 }
 
 ALWAYS_INLINE Result UrmaContextPool::GetContext(const std::string &devName, uint32_t eidIndex,
@@ -439,42 +453,38 @@ inline UrmaContextPtr UrmaContextPool::SelectPath(uint8_t peer_path_cooling_mask
         }
     }
     const uint8_t relevant_peer_mask = static_cast<uint8_t>(peer_path_cooling_mask & allowed_mask);
-    for (uint32_t current_tier = 0; current_tier < tier_count; ++current_tier) {
-        uint8_t candidate_paths[URMA_MAX_PATH_NUM] = {};
-        int32_t candidate_indices[URMA_MAX_PATH_NUM] = {};
-        UrmaContextPtr candidate_contexts[URMA_MAX_PATH_NUM];
-        uint32_t candidate_count = 0;
-        uint8_t candidate_mask = 0;
-        for (uint32_t i = 0; i < URMA_MAX_PATH_NUM; ++i) {
-            const uint8_t path_id = order[i];
-            if (path_id == 0 || path_id > URMA_MAX_PATH_NUM || tier[i] != current_tier) {
-                continue;
-            }
-            if ((relevant_peer_mask & static_cast<uint8_t>(1U << (path_id - 1))) != 0) {
-                ++skipped_by_mask;
-                continue;
-            }
-            int32_t active_index = -1;
-            if (!UrmaJettyPathPool::PathIndices(path_id, nullptr, &active_index)) {
-                continue;
-            }
-            if (active_index < 0 || active_index >= static_cast<int32_t>(URMA_MAX_ACTIVE_INDEX)) {
-                continue;
-            }
-            UrmaContextPtr ctx = contexts_by_index_[active_index];
-            if (ctx == nullptr) {
-                continue;
-            }
-            candidate_paths[candidate_count] = path_id;
-            candidate_indices[candidate_count] = active_index;
-            candidate_contexts[candidate_count] = ctx;
-            candidate_mask = static_cast<uint8_t>(candidate_mask | static_cast<uint8_t>(1U << (path_id - 1)));
-            ++candidate_count;
-        }
-        if (candidate_count == 0) {
+    uint8_t candidate_paths[URMA_MAX_PATH_NUM] = {};
+    int32_t candidate_indices[URMA_MAX_PATH_NUM] = {};
+    UrmaContextPtr candidate_contexts[URMA_MAX_PATH_NUM];
+    uint32_t candidate_count = 0;
+    uint8_t candidate_mask = 0;
+    for (uint32_t i = 0; i < URMA_MAX_PATH_NUM; ++i) {
+        const uint8_t path_id = order[i];
+        if (path_id == 0 || path_id > URMA_MAX_PATH_NUM) {
             continue;
         }
-
+        if ((relevant_peer_mask & static_cast<uint8_t>(1U << (path_id - 1))) != 0) {
+            ++skipped_by_mask;
+            continue;
+        }
+        int32_t active_index = -1;
+        if (!UrmaJettyPathPool::PathIndices(path_id, nullptr, &active_index)) {
+            continue;
+        }
+        if (active_index < 0 || active_index >= static_cast<int32_t>(URMA_MAX_ACTIVE_INDEX)) {
+            continue;
+        }
+        UrmaContextPtr ctx = contexts_by_index_[active_index];
+        if (ctx == nullptr) {
+            continue;
+        }
+        candidate_paths[candidate_count] = path_id;
+        candidate_indices[candidate_count] = active_index;
+        candidate_contexts[candidate_count] = ctx;
+        candidate_mask = static_cast<uint8_t>(candidate_mask | static_cast<uint8_t>(1U << (path_id - 1)));
+        ++candidate_count;
+    }
+    if (candidate_count != 0) {
         const bool same_plane = client_physical_cpu_id == physical_cpu_id_;
         uint64_t &select_point = same_plane ? select_point_same_ : select_point_cross_;
         const uint64_t rr = select_point++;
@@ -494,12 +504,11 @@ inline UrmaContextPtr UrmaContextPool::SelectPath(uint8_t peer_path_cooling_mask
         UrmaJettyPathPool::FormatPath(candidate_paths[pos], selected_path, sizeof(selected_path));
         UrmaJettyPathPool::FormatPathList(candidate_mask, candidates, sizeof(candidates));
         UrmaJettyPathPool::FormatPathList(relevant_peer_mask, cooled_paths, sizeof(cooled_paths));
-        const char *affinity = current_tier == 0 ? "yes" : "no";
         const auto &server_eid = candidate_contexts[pos]->EidInfo().eid;
         UBS_VLOG_DEBUG("path select: role=server result=ok %s client_cpu=%d server_cpu=%d "
-                       "server_eid=" EID_FMT " affinity=%s candidates=[%s] cooled_paths=[%s]",
-                       selected_path, client_physical_cpu_id, physical_cpu_id_,
-                       EID_ARGS(server_eid), affinity, candidates, cooled_paths);
+                       "server_eid=" EID_FMT " candidates=[%s] cooled_paths=[%s]",
+                       selected_path, client_physical_cpu_id, physical_cpu_id_, EID_ARGS(server_eid), candidates,
+                       cooled_paths);
         return candidate_contexts[pos];
     }
     if (stats != nullptr) {
@@ -546,28 +555,21 @@ ALWAYS_INLINE void UrmaContextPool::InitPathSlots() noexcept
 {
     contexts_by_index_.fill(nullptr);
 
-    /* Group live contexts by chip (udmac<N> gives the real chip, other devices get a logical
-     * chip in first-seen order). Slots inside a chip follow eid_index ascending, which matches
-     * the (dev_name, eid_index) ordering of contexts_. No physical port calibration is done. */
+    /* Path slots are built from the same candidate set the poller set registers
+     * (sorted_contexts_): every context SelectPath can return must be resolvable by
+     * ContextByActiveIndex and have a poller, otherwise SelectJfc misses it. Group by chip
+     * (udmac<N> gives the real chip, other devices get a logical chip in first-seen order);
+     * slots inside a chip follow eid_index ascending, which matches the (dev_name, eid_index)
+     * ordering of contexts_. No physical port calibration is done. */
     std::map<int32_t, std::vector<UrmaContextPtr>> by_chip;
     std::map<std::string, int32_t> logical_chip_by_dev;
     int32_t next_logical_chip = 1;
-    uint32_t first_eid_index = UINT32_MAX;
 
-    for (auto &item : contexts_) {
-        const std::string &dev_name = item.first.first;
-        const uint32_t eid_index = item.first.second;
-        if (SKIP_PRIMARY_EID && UrmaSetting::UBS_DEV_NAME.empty() && first_eid_index == UINT32_MAX) {
-            first_eid_index = eid_index;
+    for (auto &ctx : sorted_contexts_) {
+        if (ctx == nullptr || ctx->Device() == nullptr) {
             continue;
         }
-        if (first_eid_index == eid_index) {
-            continue;
-        }
-        if (item.second == nullptr) {
-            continue;
-        }
-
+        const std::string &dev_name = ctx->Device()->DeviceName();
         int32_t chip = ParseChipFromDevName(dev_name);
         if (chip < 0) {
             auto it = logical_chip_by_dev.find(dev_name);
@@ -580,7 +582,7 @@ ALWAYS_INLINE void UrmaContextPool::InitPathSlots() noexcept
                 chip = it->second;
             }
         }
-        by_chip[chip].push_back(item.second);
+        by_chip[chip].push_back(ctx);
     }
 
     for (auto &kv : by_chip) {
