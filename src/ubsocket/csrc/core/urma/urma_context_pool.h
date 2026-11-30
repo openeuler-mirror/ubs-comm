@@ -329,11 +329,11 @@ ALWAYS_INLINE void UrmaContextPool::InitSortedContexts() noexcept
             sorted_contexts_.push_back(candidateOnDifferentChip.back());
         }
     } else {
-        if (!candidate_on_same_chip.empty()) {
-            sorted_contexts_.push_back(candidate_on_same_chip.back());
-        }
         if (!candidateOnDifferentChip.empty()) {
             sorted_contexts_.push_back(candidateOnDifferentChip.front());
+        }
+        if (!candidate_on_same_chip.empty()) {
+            sorted_contexts_.push_back(candidate_on_same_chip.back());
         }
     }
 }
@@ -453,38 +453,42 @@ inline UrmaContextPtr UrmaContextPool::SelectPath(uint8_t peer_path_cooling_mask
         }
     }
     const uint8_t relevant_peer_mask = static_cast<uint8_t>(peer_path_cooling_mask & allowed_mask);
-    uint8_t candidate_paths[URMA_MAX_PATH_NUM] = {};
-    int32_t candidate_indices[URMA_MAX_PATH_NUM] = {};
-    UrmaContextPtr candidate_contexts[URMA_MAX_PATH_NUM];
-    uint32_t candidate_count = 0;
-    uint8_t candidate_mask = 0;
-    for (uint32_t i = 0; i < URMA_MAX_PATH_NUM; ++i) {
-        const uint8_t path_id = order[i];
-        if (path_id == 0 || path_id > URMA_MAX_PATH_NUM) {
+    for (uint32_t current_tier = 0; current_tier < tier_count; ++current_tier) {
+        uint8_t candidate_paths[URMA_MAX_PATH_NUM] = {};
+        int32_t candidate_indices[URMA_MAX_PATH_NUM] = {};
+        UrmaContextPtr candidate_contexts[URMA_MAX_PATH_NUM];
+        uint32_t candidate_count = 0;
+        uint8_t candidate_mask = 0;
+        for (uint32_t i = 0; i < URMA_MAX_PATH_NUM; ++i) {
+            const uint8_t path_id = order[i];
+            if (path_id == 0 || path_id > URMA_MAX_PATH_NUM || tier[i] != current_tier) {
+                continue;
+            }
+            if ((relevant_peer_mask & static_cast<uint8_t>(1U << (path_id - 1))) != 0) {
+                ++skipped_by_mask;
+                continue;
+            }
+            int32_t active_index = -1;
+            if (!UrmaJettyPathPool::PathIndices(path_id, nullptr, &active_index)) {
+                continue;
+            }
+            if (active_index < 0 || active_index >= static_cast<int32_t>(URMA_MAX_ACTIVE_INDEX)) {
+                continue;
+            }
+            UrmaContextPtr ctx = contexts_by_index_[active_index];
+            if (ctx == nullptr) {
+                continue;
+            }
+            candidate_paths[candidate_count] = path_id;
+            candidate_indices[candidate_count] = active_index;
+            candidate_contexts[candidate_count] = ctx;
+            candidate_mask = static_cast<uint8_t>(candidate_mask | static_cast<uint8_t>(1U << (path_id - 1)));
+            ++candidate_count;
+        }
+        if (candidate_count == 0) {
             continue;
         }
-        if ((relevant_peer_mask & static_cast<uint8_t>(1U << (path_id - 1))) != 0) {
-            ++skipped_by_mask;
-            continue;
-        }
-        int32_t active_index = -1;
-        if (!UrmaJettyPathPool::PathIndices(path_id, nullptr, &active_index)) {
-            continue;
-        }
-        if (active_index < 0 || active_index >= static_cast<int32_t>(URMA_MAX_ACTIVE_INDEX)) {
-            continue;
-        }
-        UrmaContextPtr ctx = contexts_by_index_[active_index];
-        if (ctx == nullptr) {
-            continue;
-        }
-        candidate_paths[candidate_count] = path_id;
-        candidate_indices[candidate_count] = active_index;
-        candidate_contexts[candidate_count] = ctx;
-        candidate_mask = static_cast<uint8_t>(candidate_mask | static_cast<uint8_t>(1U << (path_id - 1)));
-        ++candidate_count;
-    }
-    if (candidate_count != 0) {
+
         const bool same_plane = client_physical_cpu_id == physical_cpu_id_;
         uint64_t &select_point = same_plane ? select_point_same_ : select_point_cross_;
         const uint64_t rr = select_point++;
@@ -504,11 +508,12 @@ inline UrmaContextPtr UrmaContextPool::SelectPath(uint8_t peer_path_cooling_mask
         UrmaJettyPathPool::FormatPath(candidate_paths[pos], selected_path, sizeof(selected_path));
         UrmaJettyPathPool::FormatPathList(candidate_mask, candidates, sizeof(candidates));
         UrmaJettyPathPool::FormatPathList(relevant_peer_mask, cooled_paths, sizeof(cooled_paths));
+        const char *affinity = current_tier == 0 ? "yes" : "no";
         const auto &server_eid = candidate_contexts[pos]->EidInfo().eid;
         UBS_VLOG_DEBUG("path select: role=server result=ok %s client_cpu=%d server_cpu=%d "
-                       "server_eid=" EID_FMT " candidates=[%s] cooled_paths=[%s]",
-                       selected_path, client_physical_cpu_id, physical_cpu_id_, EID_ARGS(server_eid), candidates,
-                       cooled_paths);
+                       "server_eid=" EID_FMT " affinity=%s candidates=[%s] cooled_paths=[%s]",
+                       selected_path, client_physical_cpu_id, physical_cpu_id_,
+                       EID_ARGS(server_eid), affinity, candidates, cooled_paths);
         return candidate_contexts[pos];
     }
     if (stats != nullptr) {
