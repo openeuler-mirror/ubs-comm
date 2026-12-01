@@ -266,9 +266,8 @@ TEST_F(UrmaContextPoolTest, PathIndicesUsesClientFrame)
     EXPECT_FALSE(pool.PathIndices(9, &local_index, &target_index));
 }
 
-/* 亲和分组跨 device 生效(字典序靠后的同 chip device 也能入列);
- * 列表按 "client chip 0 的平面" 排序: server cpu != 0 时 client0 是跨平面 →
- * [0]=异 chip 候选(front), [1]=同 chip 候选(back)。全为异 chip 时游标初始化不能对空候选取模。 */
+/* 亲和分组跨 device 生效(字典序靠后的同 chip device 提到最前);
+ * 全为异 chip 时游标初始化不能对空候选取模。 */
 TEST_F(UrmaContextPoolTest, InitSortedContextsGroupsAffinityWithoutEmptyModulo)
 {
     UrmaContextPool pool;
@@ -277,8 +276,7 @@ TEST_F(UrmaContextPoolTest, InitSortedContextsGroupsAffinityWithoutEmptyModulo)
     pool.contexts_[{"udmac1", 2}] = context3_;
     pool.InitSortedContexts();
     ASSERT_EQ(2u, pool.SortedContexts().size());
-    EXPECT_EQ(context1_.Get(), pool.SortedContexts()[0].Get());
-    EXPECT_EQ(context3_.Get(), pool.SortedContexts()[1].Get());
+    EXPECT_EQ(context3_.Get(), pool.SortedContexts()[0].Get());
     EXPECT_TRUE(context3_->IsAffinity());
     EXPECT_FALSE(context1_->IsAffinity());
 

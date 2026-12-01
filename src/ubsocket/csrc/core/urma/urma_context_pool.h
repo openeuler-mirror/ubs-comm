@@ -320,22 +320,8 @@ ALWAYS_INLINE void UrmaContextPool::InitSortedContexts() noexcept
     const uint64_t select_point = candidate_on_same_chip.empty() ? 0 : numa_node_id_ % candidate_on_same_chip.size();
     select_point_same_ = select_point;
     select_point_cross_ = select_point;
-    sorted_contexts_.clear();
-    if (physical_cpu_id_ == 0) {
-        if (!candidate_on_same_chip.empty()) {
-            sorted_contexts_.push_back(candidate_on_same_chip.front());
-        }
-        if (!candidateOnDifferentChip.empty()) {
-            sorted_contexts_.push_back(candidateOnDifferentChip.back());
-        }
-    } else {
-        if (!candidateOnDifferentChip.empty()) {
-            sorted_contexts_.push_back(candidateOnDifferentChip.front());
-        }
-        if (!candidate_on_same_chip.empty()) {
-            sorted_contexts_.push_back(candidate_on_same_chip.back());
-        }
-    }
+    sorted_contexts_.swap(candidate_on_same_chip);
+    sorted_contexts_.insert(sorted_contexts_.end(), candidateOnDifferentChip.begin(), candidateOnDifferentChip.end());
 }
 
 ALWAYS_INLINE Result UrmaContextPool::GetContext(const std::string &devName, uint32_t eidIndex,
@@ -560,21 +546,28 @@ ALWAYS_INLINE void UrmaContextPool::InitPathSlots() noexcept
 {
     contexts_by_index_.fill(nullptr);
 
-    /* Path slots are built from the same candidate set the poller set registers
-     * (sorted_contexts_): every context SelectPath can return must be resolvable by
-     * ContextByActiveIndex and have a poller, otherwise SelectJfc misses it. Group by chip
-     * (udmac<N> gives the real chip, other devices get a logical chip in first-seen order);
-     * slots inside a chip follow eid_index ascending, which matches the (dev_name, eid_index)
-     * ordering of contexts_. No physical port calibration is done. */
+    /* Group live contexts by chip (udmac<N> gives the real chip, other devices get a logical
+     * chip in first-seen order). Slots inside a chip follow eid_index ascending, which matches
+     * the (dev_name, eid_index) ordering of contexts_. No physical port calibration is done. */
     std::map<int32_t, std::vector<UrmaContextPtr>> by_chip;
     std::map<std::string, int32_t> logical_chip_by_dev;
     int32_t next_logical_chip = 1;
+    uint32_t first_eid_index = UINT32_MAX;
 
-    for (auto &ctx : sorted_contexts_) {
-        if (ctx == nullptr || ctx->Device() == nullptr) {
+    for (auto &item : contexts_) {
+        const std::string &dev_name = item.first.first;
+        const uint32_t eid_index = item.first.second;
+        if (SKIP_PRIMARY_EID && UrmaSetting::UBS_DEV_NAME.empty() && first_eid_index == UINT32_MAX) {
+            first_eid_index = eid_index;
             continue;
         }
-        const std::string &dev_name = ctx->Device()->DeviceName();
+        if (first_eid_index == eid_index) {
+            continue;
+        }
+        if (item.second == nullptr) {
+            continue;
+        }
+
         int32_t chip = ParseChipFromDevName(dev_name);
         if (chip < 0) {
             auto it = logical_chip_by_dev.find(dev_name);
@@ -587,7 +580,7 @@ ALWAYS_INLINE void UrmaContextPool::InitPathSlots() noexcept
                 chip = it->second;
             }
         }
-        by_chip[chip].push_back(ctx);
+        by_chip[chip].push_back(item.second);
     }
 
     for (auto &kv : by_chip) {
