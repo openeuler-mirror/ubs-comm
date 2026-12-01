@@ -18,7 +18,7 @@
 
 #include "stat_data.h"
 
-#ifdef URMA_DLOPEN_BACKEND_ENABLED
+#ifdef URMA_BACKEND_ENABLED
 #include "common/ubsocket_logger.h"
 #include "under_api/urma/dl_urma_api.h"
 #endif
@@ -26,7 +26,7 @@
 namespace ock {
 namespace ubs {
 
-#ifdef URMA_DLOPEN_BACKEND_ENABLED
+#ifdef URMA_BACKEND_ENABLED
 /* TryGetRetryCount: pure text parsing, no backend dependency.
  * URMA (urma_get_perf_info) returns perf info text containing "retry_count: N",
  * this helper parses it. */
@@ -78,7 +78,7 @@ std::mutex StatCounters::URMA_PERF_MUTEX;
 
 void StatCounters::UpdateReTxCount()
 {
-#ifdef URMA_DLOPEN_BACKEND_ENABLED
+#ifdef URMA_BACKEND_ENABLED
     if (!UrmaApi::IsLoaded()) {
         return;
     }
