@@ -5,6 +5,13 @@ config_setting(
     values = {"define": "ubsocket_with_asan=true"},
 )
 
+# urma 加载方式：默认 link（编译期链接 liburma.so），
+# 传 --define ubsocket_urma_dlopen=true 切换为 dlopen（运行时加载）。
+config_setting(
+    name = "ubsocket_urma_dlopen",
+    values = {"define": "ubsocket_urma_dlopen=true"},
+)
+
 UBSOCKET_ASAN_COPTS = [
     "-fsanitize=address",
     "-fno-omit-frame-pointer",
@@ -91,16 +98,24 @@ cc_library(
     hdrs = glob(["ubsocket/include/*.h"]),
     copts = [
         "-D_GNU_SOURCE",
-        # urma 模式（和原代码 ubsocket.cpp 硬编码 UrmaBackend::Init 一致）
-        "-DURMA_DLOPEN_BACKEND_ENABLED",
         "-DURMA_BACKEND_ENABLED",
         "-std=c++17",
         "-fPIC",
+        "-isystem/usr/include/ub/umdk/urma",
+        "-isystem/usr/include/umdk/urma",
     ] + select({
+        # 默认 link：编译期直接绑定 ::urma_* 并链接 liburma.so/liburma-udma.so
+        ":ubsocket_urma_dlopen": ["-DURMA_DLOPEN_BACKEND_ENABLED"],
+        "//conditions:default": ["-DURMA_LINK_BACKEND_ENABLED"],
+    }) + select({
         ":ubsocket_with_asan": UBSOCKET_ASAN_COPTS,
         "//conditions:default": [],
     }),
     linkopts = select({
+        # dlopen 模式运行时加载，不需要链接 liburma
+        ":ubsocket_urma_dlopen": [],
+        "//conditions:default": ["-lurma", "-lurma-udma"],
+    }) + select({
         ":ubsocket_with_asan": UBSOCKET_ASAN_LINKOPTS,
         "//conditions:default": [],
     }),

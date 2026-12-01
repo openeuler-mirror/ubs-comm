@@ -14,7 +14,7 @@
 
 #include <cerrno>
 
-#ifdef URMA_DLOPEN_BACKEND_ENABLED
+#ifdef URMA_BACKEND_ENABLED
 #include <unistd.h>
 #include <cstring>
 #include <ctime>
@@ -32,7 +32,7 @@
 namespace ock {
 namespace ubs {
 
-#ifdef URMA_DLOPEN_BACKEND_ENABLED
+#ifdef URMA_BACKEND_ENABLED
 namespace {
 void CollectPoolStats(StatDataHeader &header)
 {
@@ -68,7 +68,7 @@ void CollectPoolStats(StatDataHeader &header)
 
 bool CollectStat(CLIMessageBuffer &message)
 {
-#ifndef URMA_DLOPEN_BACKEND_ENABLED
+#ifndef URMA_BACKEND_ENABLED
     (void)message;
     return false;
 #else
@@ -125,7 +125,7 @@ bool CollectStat(CLIMessageBuffer &message)
 
 int CollectIobuf(std::string &text)
 {
-#ifndef URMA_DLOPEN_BACKEND_ENABLED
+#ifndef URMA_BACKEND_ENABLED
     (void)text;
     return EOPNOTSUPP;
 #else

@@ -14,6 +14,9 @@
 #include <ostream>
 #include "under_api/dl_api.h"
 #include "urma_types.h"
+#ifdef URMA_LINK_BACKEND_ENABLED
+#include "urma_api.h"
+#endif
 
 namespace ock {
 namespace ubs {

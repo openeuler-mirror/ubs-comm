@@ -11,7 +11,7 @@
 #include <signal.h>
 #include "common/ubsocket_common_includes.h"
 #include "core/ubsocket_event_epoll.h"
-#ifdef URMA_DLOPEN_BACKEND_ENABLED
+#ifdef URMA_BACKEND_ENABLED
     #include "core/urma/urma_event_epoll.h"
 #endif
 #include "include/ubsocket.h"
@@ -30,7 +30,7 @@ UBS_API int UB_API_WRAP(epoll_create)(int size)
         return epollFd;
     }
 
-#ifdef URMA_DLOPEN_BACKEND_ENABLED
+#ifdef URMA_BACKEND_ENABLED
     auto urma_poll = new (std::nothrow) urma::UrmaEventPoll(epollFd);
     if (UNLIKELY(urma_poll == nullptr || urma_poll->Init() != UBS_OK)) {
         UBS_VLOG_ERR("create async event poll failed, epoll fd: %d\n", epollFd);
@@ -101,7 +101,7 @@ UBS_API int UB_API_WRAP(epoll_create1)(int flags)
         return epollFd;
     }
 
-#ifdef URMA_DLOPEN_BACKEND_ENABLED
+#ifdef URMA_BACKEND_ENABLED
     auto urma_poll = new (std::nothrow) urma::UrmaEventPoll(epollFd);
     if (UNLIKELY(urma_poll == nullptr)) {
         UBS_VLOG_ERR("create urma event poll failed, epoll fd: %d\n", epollFd);

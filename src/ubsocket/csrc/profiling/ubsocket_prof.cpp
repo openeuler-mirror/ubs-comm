@@ -37,7 +37,7 @@ public:
     virtual void GetInfo(std::ostream &os) = 0;
 };
 
-#ifdef URMA_DLOPEN_BACKEND_ENABLED
+#ifdef URMA_BACKEND_ENABLED
 class UrmaExtraProf : public ExtraProf {
 public:
     void Start() override
@@ -147,7 +147,7 @@ int ubsocket_prof_init(ubsocket_prof_option_t *option)
 
     delete g_extra_prof;
     g_extra_prof = nullptr;
-#ifdef URMA_DLOPEN_BACKEND_ENABLED
+#ifdef URMA_BACKEND_ENABLED
     if (option->extra_prof_type == EXTRA_PROF_URMA) {
         g_extra_prof = new (std::nothrow) UrmaExtraProf();
         if (g_extra_prof != nullptr) {

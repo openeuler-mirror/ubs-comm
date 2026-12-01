@@ -217,7 +217,7 @@ Result SocketBase::Create(int fd, SocketProtocol t, SocketPtr &outSocket)
         return UBS_OK;
     }
 
-#ifdef URMA_DLOPEN_BACKEND_ENABLED
+#ifdef URMA_BACKEND_ENABLED
     if (t == SocketProtocol::URMA) {
         using namespace urma;
         auto urmaSock = MakeRef<UrmaSocket>(fd);
@@ -295,7 +295,7 @@ Result SocketBase::CreateTxOps(SocketProtocol value, const SocketPtr &sock, Data
         return UBS_INVALID_PARAM;
     }
 
-#ifdef URMA_DLOPEN_BACKEND_ENABLED
+#ifdef URMA_BACKEND_ENABLED
     if (value == SocketProtocol::URMA) {
         return urma::UrmaBackend::CreateTxOps(value, sock, ops);
     }
@@ -311,7 +311,7 @@ Result SocketBase::CreateRxOps(SocketProtocol value, const SocketPtr &sock, Data
         return UBS_INVALID_PARAM;
     }
 
-#ifdef URMA_DLOPEN_BACKEND_ENABLED
+#ifdef URMA_BACKEND_ENABLED
     if (value == SocketProtocol::URMA) {
         return urma::UrmaBackend::CreateRxOps(value, sock, ops);
     }
@@ -326,7 +326,7 @@ Result SocketBase::CreateAcceptorOps(SocketProtocol value, const SocketPtr &sock
         return UBS_INVALID_PARAM;
     }
 
-#ifdef URMA_DLOPEN_BACKEND_ENABLED
+#ifdef URMA_BACKEND_ENABLED
     if (value == SocketProtocol::URMA) {
         return urma::UrmaBackend::CreateAcceptorOps(value, sock, acceptorOps);
     }
@@ -341,7 +341,7 @@ Result SocketBase::CreateConnectorOps(SocketProtocol value, const SocketPtr &soc
         return UBS_INVALID_PARAM;
     }
 
-#ifdef URMA_DLOPEN_BACKEND_ENABLED
+#ifdef URMA_BACKEND_ENABLED
     if (value == SocketProtocol::URMA) {
         return urma::UrmaBackend::CreateConnectorOps(value, sock, connectorOps);
     }
@@ -362,7 +362,7 @@ Result SocketBase::CreateConnOps(ConnRole role, int fd, const SocketPtr &sock, c
         return UBS_INVALID_PARAM;
     }
 
-#ifdef URMA_DLOPEN_BACKEND_ENABLED
+#ifdef URMA_BACKEND_ENABLED
     std::shared_ptr<UBConnOpsBase> conn_ops =
         std::make_shared<urma::UrmaConnOps>(role, fd, sock, connector_ops, addr, addr_len);
     if (conn_ops == nullptr) {

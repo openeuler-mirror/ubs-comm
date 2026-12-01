@@ -20,7 +20,7 @@
 #include "core/ubsocket_event_epoll.h"
 #include "core/ubsocket_tx_cqe_poller.h"
 /* ubsocket backend selection: urma only (see CMakeLists.txt) */
-#ifdef URMA_DLOPEN_BACKEND_ENABLED
+#ifdef URMA_BACKEND_ENABLED
 #include "core/urma/urma_backend.h"
 #define UBS_BACKEND_INIT()            urma::UrmaBackend::Instance().Init()
 #define UBS_BACKEND_UNINIT()          urma::UrmaBackend::Instance().UnInit()
@@ -28,7 +28,7 @@
 #define UBS_BACKEND_GET_ALLOCATOR()   urma::UrmaBackend::Instance().GetAllocator()
 #define UBS_LOAD_FLAGS                (LOAD_LIBC | LOAD_URMA)
 #else
-#error "No backend enabled. Enable BUILD_URMA_DLOPEN_BACKEND"
+#error "No backend enabled. Enable BUILD_URMA_DLOPEN_BACKEND or BUILD_URMA_LINK_BACKEND"
 #endif
 #include "include/ubsocket.h"
 #include "profiling/statistics/cli_server.h"
@@ -176,7 +176,7 @@ UBS_API int ubsocket_init(u_init_options_t *options)
     std::signal(SIGUSR2, ubsocket_handle_signal);
 
     if (GlobalSetting::UBS_PROF_ENABLE) {
-#ifdef URMA_DLOPEN_BACKEND_ENABLED
+#ifdef URMA_BACKEND_ENABLED
         auto extraProfType = UrmaApi::IsLoaded() ? EXTRA_PROF_URMA : EXTRA_PROF_NONE;
 #else
         auto extraProfType = EXTRA_PROF_NONE;
@@ -188,7 +188,7 @@ UBS_API int ubsocket_init(u_init_options_t *options)
         }
     }
 
-#ifdef URMA_DLOPEN_BACKEND_ENABLED
+#ifdef URMA_BACKEND_ENABLED
     CLIServer::Start();
 #endif
 
@@ -213,7 +213,7 @@ UBS_API int ubsocket_init(u_init_options_t *options)
         }
 
         if ((GlobalSetting::UBS_SPLIT_TRACE_LEVEL & SplitTraceLevel::LEVEL_URMA) != SplitTraceLevel::LEVEL_NONE) {
-#ifdef URMA_DLOPEN_BACKEND_ENABLED
+#ifdef URMA_BACKEND_ENABLED
             /* liburma 当前无 trace API，no-op；未来 liburma 如新增 trace API 可在此补充 */
 #endif
         }
@@ -239,7 +239,7 @@ void ubsocket_uninit()
         }
 
         if ((GlobalSetting::UBS_SPLIT_TRACE_LEVEL & SplitTraceLevel::LEVEL_URMA) != SplitTraceLevel::LEVEL_NONE) {
-#ifdef URMA_DLOPEN_BACKEND_ENABLED
+#ifdef URMA_BACKEND_ENABLED
             /* liburma 无 trace stop API，no-op */
 #endif
         }

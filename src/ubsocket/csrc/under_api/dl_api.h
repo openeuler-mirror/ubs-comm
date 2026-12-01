@@ -21,6 +21,7 @@ namespace ock {
 namespace ubs {
 #define DL_API_DECLARE(__api_name) static __api_name##_api __api_name##_ptr;
 #define DL_API_DEFINE(CLASS_NAME, __api_name) __api_name##_api CLASS_NAME::__api_name##_ptr = nullptr;
+#define DL_API_LINK_DEFINE(CLASS_NAME, __api_name) __api_name##_api CLASS_NAME::__api_name##_ptr = ::__api_name;
 #define DL_API_SET_NULL(__api_name) __api_name##_ptr = nullptr;
 
 #define LOAD_LIBC 1 << 0L
