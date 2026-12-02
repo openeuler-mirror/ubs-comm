@@ -100,6 +100,8 @@ public:
     static uint16_t UBS_POLL_BATCH_COUNT;
     static uint32_t UBS_POLLER_CQ_DEPTH;
     static bool UBS_POLLER_BUSY_POLLING;
+    /* Adaptive hybrid spin budget (us) in EventPoll DrainCqes before rearm+sleep; 0 = disabled, default 50 */
+    static uint32_t UBS_POLLER_SPIN_US;
     /* setting for ub buffer pool */
     static uint32_t UBS_BUF_POOL_SPACE_SIZE;
     static uint16_t UBS_BUF_INIT_SIZE_MB;

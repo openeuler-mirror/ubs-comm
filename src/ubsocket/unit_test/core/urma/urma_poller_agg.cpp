@@ -15,12 +15,13 @@
 
 #include "fc/urma_fc_event_adapter.h"
 #include "urma_poller_agg.h"
+#include "urma_setting.h"
 
 using namespace ock::ubs;
 using namespace ock::ubs::urma;
 
 namespace {
-int g_pollReturns[4]{};
+int g_pollReturns[8]{};
 uint32_t g_pollIndex = 0;
 uint32_t g_pollCount = 0;
 uint32_t g_rearmCount = 0;
@@ -38,7 +39,7 @@ int g_waitReturn = 0;
 int MockPollJfc(urma_jfc_t *, int, urma_cr_t *)
 {
     ++g_pollCount;
-    return g_pollReturns[g_pollIndex < 4 ? g_pollIndex++ : 3];
+    return g_pollReturns[g_pollIndex < 8 ? g_pollIndex++ : 7];
 }
 
 urma_status_t MockRearmJfc(urma_jfc_t *, bool)
@@ -96,6 +97,8 @@ protected:
     void SetUp() override
     {
         savedApiLoaded_ = UrmaApi::LOADED;
+        savedSpinUs_ = UrmaSetting::UBS_POLLER_SPIN_US;
+        UrmaSetting::UBS_POLLER_SPIN_US = 0;
         UrmaApi::LOADED = true;
         g_pollIndex = 0;
         g_pollCount = 0;
@@ -147,6 +150,7 @@ protected:
         UrmaApi::urma_create_jfce_ptr = nullptr;
         UrmaApi::urma_create_jfc_ptr = nullptr;
         GlobalMockObject::verify();
+        UrmaSetting::UBS_POLLER_SPIN_US = savedSpinUs_;
         UrmaApi::LOADED = savedApiLoaded_;
     }
 
@@ -177,6 +181,7 @@ protected:
     UrmaJfcPtr jfc1_{nullptr};
     UrmaJfcPtr jfc2_{nullptr};
     bool savedApiLoaded_{false};
+    uint32_t savedSpinUs_{50};
 };
 
 TEST_F(UrmaPollerAggTest, Options_StreamContainsConfiguration)
@@ -678,4 +683,40 @@ TEST_F(UrmaPollerAggTest, Wakeup_RepostFailureStillDelivered)
 
     EXPECT_TRUE(poller.Wakeup()); /* 在途 send 未收割: 敲门合并, 不再投递 */
     EXPECT_EQ(1, g_wakeupSendCalls);
+}
+
+TEST_F(UrmaPollerAggTest, Shared_DrainCqes_PostRearmProgressLoopsBackToDrain)
+{
+    UrmaSharedJfcAggPollerWithThread poller;
+    poller.cqe_handler_ = HandleCqe;
+    urma_jfc_t *events[1] = {&raw_jfc_[0]};
+    g_pollReturns[0] = 1;
+    g_pollReturns[1] = 0;
+    g_pollReturns[2] = 2; /* post-rearm catches 2 CQEs and loops back into DrainCqes */
+    g_pollReturns[3] = 0;
+    g_pollReturns[4] = 0;
+
+    EXPECT_EQ(UBS_OK, poller.DrainCqes(events, 1));
+    EXPECT_EQ(2u, g_handlerCount);
+    EXPECT_EQ(3u, g_handlerCqeCount);
+    EXPECT_EQ(2u, g_rearmCount);
+}
+
+TEST_F(UrmaPollerAggTest, Shared_DrainCqes_AdaptiveSpinCatchesDelayedCqeWithoutRearm)
+{
+    UrmaSetting::UBS_POLLER_SPIN_US = 500;
+    UrmaSharedJfcAggPollerWithThread poller;
+    poller.cqe_handler_ = HandleCqe;
+    urma_jfc_t *events[1] = {&raw_jfc_[0]};
+    g_pollReturns[0] = 1;
+    g_pollReturns[1] = 0;
+    g_pollReturns[2] = 0;
+    g_pollReturns[3] = 2; /* caught inside spin window before RearmJfcs */
+    g_pollReturns[4] = 0;
+
+    EXPECT_EQ(UBS_OK, poller.DrainCqes(events, 1));
+    EXPECT_EQ(2u, g_handlerCount);
+    EXPECT_EQ(3u, g_handlerCqeCount);
+    EXPECT_EQ(1u, g_rearmCount);
+    EXPECT_GE(g_pollCountAtRearm, 5u);
 }
