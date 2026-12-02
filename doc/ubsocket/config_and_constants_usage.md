@@ -4,31 +4,39 @@
 
 定义: `urma/urma_setting.h`，默认值与环境变量加载: `urma/urma_setting.cpp`，`UrmaSetting::Init()` 启动时加载。
 
+说明列标注“开发调试项”的配置仅供开发、调试阶段定位问题或调优使用，默认值为现网推荐值，非必要不建议在现网修改。
+
 | 配置项目或变量名 | 类型 | 默认值 | 取值范围 | 说明 | 是否对外 | 环境变量名 | brpc变量名 | 处理 |
 | --- | --- | --- | --- | --- | --- | --- | --- | --- |
 | `UBS_DEV_NAME` | std::string | "" | 非空(必填) | UB 设备名称；指定后按 EID_INDEX 精确选卡，为空自动选卡 | 是 | `UBS_DEV_NAME` | `ubsocket_ub_dev`(默认空=不覆盖env) | — |
-| `UBS_DEV_EID` | std::string | 空 | — | 仅赋默认值，范围内无消费方 | 否 | — | — | — |
 | `UBS_DEV_EID_INDEX` | uint32_t | 0 | 0-256 | EID 序号选择 | 是 | `UBS_DEV_EID_INDEX` | `ubsocket_ub_eid_idx` | — |
-| `UBS_TRANS_MODE` | ub_trans_mode | RM_CTP | RC_TP/RM_TP/RM_CTP/RC_CTP | 传输模式，conn/acceptor/connector ops 创建选项 | 否 | — | — | — |
-| `UBS_LINK_PRIORITY` | int8_t | 4 | -1~15（-1=不设置，建链换算为 UINT8_MAX 交由底层默认） | link/jetty 优先级（SL），经 CreateJfsJfrJetty 传入 jetty 创建 | 是 | `UBS_LINK_PRIORITY` | `ubsocket_link_priority`(默认空=不覆盖env) | — |
+| `UBS_LINK_PRIORITY` | int8_t | -1 | -1~15（-1=不设置，建链换算为 UINT8_MAX 交由底层默认） | link/jetty 优先级（SL），经 CreateJfsJfrJetty 传入 jetty 创建；brpc 场景下 gflag 默认值 4 覆盖库默认值 | 是 | `UBS_LINK_PRIORITY` | `ubsocket_link_priority` | — |
 | `UBS_EPOLL_MODE` | EpollHandleMode | POLLER | POLLER/EPOLL (poller=独立poller线程, epoll=集成到epoll) | poller 线程模型 | 是 | `UBS_EPOLL_MODE` | `ubsocket_epoll_handle_mode` | — |
 | `UBS_POLLER_COUNT` | uint16_t | 1 | 1-16 | 每 context 创建 poller 数，仅 POLLER 模式生效（≤16 为消费层硬约束） | 是 | `UBS_POLLER_COUNT` | `ubsocket_ub_poller_count` | — |
 | `UBS_POLLER_CQ_DEPTH` | uint32_t | 16384 | ≥4096 | CQ 队列深度（上限受设备 max_jfc_depth） | 是 | `UBS_POLLER_CQ_DEPTH` | `ubsocket_ub_poller_cq_depth` | — |
-| `UBS_POLLER_BUSY_POLLING` | bool | false | 0-1 | 独立线程 poller 下的忙轮询模式（env 入口已去除，恒默认值） | 否 | — | — | — |
-| `UBS_BUF_POOL_SPACE_SIZE` | uint32_t | 32 (GB) | — | 内存池总大小 | 否 | — | — | — |
-| `UBS_BUF_EXPAND_SIZE_MB` | uint16_t | 16 (MB) | — | GC 申请内存块粒度 | 否 | — | — | — |
-| `UBS_BUF_INIT_SIZE_MB` | uint16_t | 256 (MB) | — | tc 初始化内存大小 | 否 | — | — | — |
-| `UBS_BUF_PAGE_TYPE` | std::string | "large" | "large"(64K) / "tiny"(4K, 纯CTP) | 内存池页/块类型（urma 页粒度与 umq 块粒度共用，档位换算在各池消费点执行，两档均整除 16MB block） | 是 | `UBS_BUF_PAGE_TYPE` | `ubsocket_ub_buf_page_type` | — |
-| `UBS_BUF_ASYNC_EXPAND` | bool | true | — | 内存池异步扩容 | 否 | — | — | — |
-| `UBS_BAD_UBPORT_TTL` | uint64_t | 300 | — | 故障端口冷却时间 | 否 | — | — | — |
-| `UBS_KEEPALIVE_TIME` | uint32_t | 180 | — | keepalive 空闲触发时间，0=禁用（env 入口已去除，恒默认值） | 否 | — | — | — |
-| `UBS_KEEPALIVE_INTVL` | uint32_t | 0 | — | 触发后探测周期，当前不使用（env 入口已去除，恒默认值） | 否 | — | — | — |
-| `UBS_KEEPALIVE_PROBES` | uint32_t | 1 | — | 探测次数上限，超过断链，目前固定为 1（env 入口已去除，恒默认值） | 否 | — | — | — |
-| `UBS_CONNECTS_BUF_DEFAULT_KB` | uint32_t | 64 | 4-256，且必须为 2 的幂（非 2 的幂向下取整，如 200→128） | 收发缓冲环默认大小 KB（原 SEND/RECV 两常数归一，经握手报文上报） | 是 | `UBS_CONNECTS_BUF_DEFAULT_KB` | `ubsocket_connects_buf_default_kb` | — |
-| `UBS_INLINE_DATA_THRESHOLD` | uint32_t | 4096 | 256-4096 | 大小包派发预算（字节，含 24B 消息头）：单笔 writev 总量 ≤ (值−24) 走 inline（WRITE_IN_BAND），否则走大包路径；默认 4096−24=4072；仅本端策略，无需两端一致 | 是 | `UBS_INLINE_DATA_THRESHOLD` | `ubsocket_inline_data_threshold` | — |
-| `UBS_BUF_DIRECT_INIT_BLOCK_COUNT` | uint16_t | 4 | 1-2048 | 直初始化块数 | 是 | `UBS_BUF_DIRECT_INIT_BLOCK_COUNT` | — | — |
+| `UBS_POLL_BATCH_SIZE` | uint16_t | 32 | 16-256 | 聚合 poller 单轮 drain 时一次拉取的 CQE 数上限（`UrmaSharedJfcAggPollerWithThread::DrainCqes`），开发调试项 | 是 | `UBS_POLL_BATCH_SIZE` | — | — |
+| `UBS_JFS_ERR_TIMEOUT` | uint8_t | 17 | 0-31 | JFS 发送超时时间，创建 JFS 时作为 `jfs_cfg.err_timeout` 传入，开发调试项 | 是 | `UBS_JFS_ERR_TIMEOUT` | `ubsocket_jfs_err_timeout` | — |
+| `UBS_BUF_POOL_SPACE_SIZE` | uint32_t | 3 (GB) | [2, 32] | URMA buffer 池总空间（GB）；不限 QPS 场景需适当调大 | 是 | `UBS_BUF_POOL_SPACE_SIZE` | `ubsocket_ub_buf_pool_space_size` | — |
+| `UBS_BUF_INIT_SIZE_MB` | uint16_t | 64 (MB) | [1, 65535] | URMA IO buffer 池初始化大小（MB）；不限 QPS 场景需适当调大 | 是 | `UBS_BUF_INIT_SIZE_MB` | `ubsocket_ub_buf_init_size_mb` | — |
+| `UBS_BUF_DIRECT_INIT_SIZE_MB` | uint32_t | 64 (MB) | [1, 65535] | URMA 缓冲 buffer 初始化大小（MB）；共享 Jetty 且 `UBS_CONNECTS_BUF_SHARED_ENABLE=1` 时可能被改写 | 是 | `UBS_BUF_DIRECT_INIT_SIZE_MB` | `ubsocket_ub_buf_direct_init_size_mb` | — |
+| `UBS_BUF_SHRINK_ENABLE` | bool | 1 | 0 / 1 | 是否启用 URMA buffer 池收缩，开发调试项 | 是 | `UBS_BUF_SHRINK_ENABLE` | — | — |
+| `UBS_CONNECTS_BUF_DEFAULT_KB` | uint32_t | 64 | 4-256，且必须为 2 的幂（非 2 的幂向下取整，如 200→128） | 收发缓冲环默认大小 KB（原 SEND/RECV 两常数归一，经握手报文上报）；brpc 场景下 gflag 默认值 128 覆盖库默认值 | 是 | `UBS_CONNECTS_BUF_DEFAULT_KB` | `ubsocket_connects_buf_default_kb` | — |
+| `UBS_CONNECTS_BUF_SHARED_ENABLE` | bool | 1 | 0 / 1 | 是否跨连接共享 connects 收发缓冲；与共享 Jetty 同时开启时可能改写 `UBS_BUF_DIRECT_INIT_SIZE_MB` | 是 | `UBS_CONNECTS_BUF_SHARED_ENABLE` | `ubsocket_connects_buf_shared_enable` | — |
+| `UBS_TX_PLAN_MODE` | std::string | "auto" | "threshold" / "merge" / "compose" / "auto" | 发送计划（tx plan builder）选择策略：threshold=阈值分批（小包内联、大包走 PRE_WRITE）；merge=按 mini block 合并后走大IO（实验特性）；compose=单条消息混合内联小IO与 PageBuffer 大IO；auto=按 iov 尺寸分布自动选择。固定值模式下不再按分布调整，开发调试项 | 是 | `UBS_TX_PLAN_MODE` | — | — |
+| `UBS_INLINE_DATA_THRESHOLD` | uint32_t | 6144 | 256-8192 | 大小包派发预算（字节，含 24B 消息头）：单笔 writev 总量 ≤ (值−24) 走 inline（WRITE_IN_BAND），否则走大包路径；默认 6144−24=6120；仅本端策略，无需两端一致 | 是 | `UBS_INLINE_DATA_THRESHOLD` | `ubsocket_inline_data_threshold` | — |
 | `UBS_WRITE_LARGE_THRESHOLD` | uint32_t | 64 | 0-1024 | 单次writev发送中大iovec分批发送，该值限制每批大iovec数量；0表示逐个flush | 是 | `UBS_WRITE_LARGE_THRESHOLD` | `ubsocket_write_large_threshold` | — |
-| `UBS_RX_MAX_IN_FLIGHT` | uint32_t | 256 | 1-65536 | 接收侧在途窗口：已到达但尚未被readv消费的报文数，超出窗口的报文直接丢弃；数据量与并发高时建议增大 | 是 | `UBS_RX_MAX_IN_FLIGHT` | `ubsocket_rx_max_in_flight` | — |
+| `UBS_WRITE_SMALL_THRESHOLD` | uint32_t | 16 | 1-32 | 小 iovec 合并上限：一批 INLINE 小包最多容纳该数量的小 iov，再加入一个会超出则当前 iov 起新的一批；开发调试项 | 是 | `UBS_WRITE_SMALL_THRESHOLD` | — | — |
+| `UBS_TX_MERGE_MAX_IOVCNT` | uint32_t | 8 | 1-65536 | merge 模式下 writev 的 iov 个数下限：iov 个数小于该值则跳过 merge，回退 threshold 原始流程；开发调试项 | 是 | `UBS_TX_MERGE_MAX_IOVCNT` | — | — |
+| `UBS_COMPOSE_MAX_SEND_BUF_UNITS` | uint32_t | 8 | 1-511 | compose 单条 PRE_WRITE_COMPOSE 消息占用 send_buf 的上限（1 unit = 128B），超出则拆成多条消息；默认 8 即 1KB；开发调试项 | 是 | `UBS_COMPOSE_MAX_SEND_BUF_UNITS` | — | — |
+| `UBS_COMPOSE_MAX_LARGE_64K_UNITS` | uint32_t | 16 | 4-64 | compose 单条消息携带的大IO数据量上限，单位 64KB（默认 16 即 1MB），超出则拆成多条消息；开发调试项 | 是 | `UBS_COMPOSE_MAX_LARGE_64K_UNITS` | — | — |
+| `UBS_RX_MAX_IN_FLIGHT` | uint32_t | 1024 | 1-32767 | 接收侧在途窗口：已到达但尚未被readv消费的报文数，超出窗口的报文直接丢弃；数据量与并发高时建议增大 | 是 | `UBS_RX_MAX_IN_FLIGHT` | `ubsocket_rx_max_in_flight` | — |
+| `UBS_RX_DATA_QUEUE_DEPTH` | uint32_t | 2048 | 1-32768 | 每个 data jetty 的接收数据队列深度，即在其 jfr 上 post 的 recv 数据 WR 数；开发调试项 | 是 | `UBS_RX_DATA_QUEUE_DEPTH` | — | — |
+| `UBS_FLOW_CONTROL` | std::string | "tx_fc" | "none" / "rx_fc" / "tx_fc" / "tx_rx_fc" | 流控模式：none=关闭；rx_fc=接收侧大消息流控（进程内所有连接在途的 RDMA READ WR 共享信用池）；tx_fc=发送侧流控（默认开启，`UBS_FC_TX_CREDIT_BYTES` 置 0 关闭）；tx_rx_fc=收发双向流控。busy_poll 模式下 rx_fc 自动关闭并打印告警，tx_fc 不受影响；开发调试项 | 是 | `UBS_FLOW_CONTROL` | — | — |
+| `UBS_FC_RX_CREDIT_READ_WRS` | uint32_t | 2048 | 64-8192 | 接收侧大消息流控的进程级信用额度（WR 条数维度）：所有连接同时在途的 RDMA READ WR 总数上限，超限的 READ 链暂存并按批提交，由 CQE 归还信用后继续；仅 `UBS_FLOW_CONTROL=rx_fc` 或 `tx_rx_fc` 时生效；开发调试项 | 是 | `UBS_FC_RX_CREDIT_READ_WRS` | — | — |
+| `UBS_FC_RX_CREDIT_BYTES` | uint64_t | 8 MiB | 1 MiB - 1 GiB | 接收侧大消息流控的内存维度额度：所有连接同时在途的 RDMA READ SGE 字节总数上限，与 `UBS_FC_RX_CREDIT_READ_WRS` 共同约束同一信用池，任一先到即限流；仅 `UBS_FLOW_CONTROL=rx_fc` 或 `tx_rx_fc` 时生效；开发调试项 | 是 | `UBS_FC_RX_CREDIT_BYTES` | — | — |
+| `UBS_FC_TX_CREDIT_BYTES` | uint64_t | 8 MiB (8388608) | 0 - 1 GiB | 发送侧大消息流控的进程级信用额度（字节）：本进程所有连接同时在途的 PRE_WRITE / PRE_WRITE_COMPOSE 所承诺的对端 RDMA READ payload 字节总数上限；准入按批全或无，由 socket 的 EPOLLOUT 唤醒后重试；仅 `UBS_FLOW_CONTROL=tx_fc` 或 `tx_rx_fc` 时生效，0 表示不限制；开发调试项 | 是 | `UBS_FC_TX_CREDIT_BYTES` | — | — |
+| `UBS_FC_TX_CREDIT_SHARD_CHUNK` | uint64_t | 512 KiB (524288) | 0 - 1 GiB | 发送侧流控的借出式分片 chunk（字节）：>0 时写线程向池整段借出该额度到线程本地原子账户，批准入走账户扣减；仅 `UBS_FC_TX_CREDIT_BYTES`>0 且 `UBS_FLOW_CONTROL=tx_fc` 或 `tx_rx_fc` 时生效，0 表示禁用分片（准入走全局池）；开发调试项 | 是 | `UBS_FC_TX_CREDIT_SHARD_CHUNK` | — | — |
+| `UBS_FC_STAT_ENABLE` | bool | false | 0 / 1 | 是否开启流控 slot-park KPI 计数（周期 stat dump 中的 flowControl 块）；关闭时 park/resume/wake 记账不执行，数据面零开销 | 是 | `UBS_FC_STAT_ENABLE` | `ubsocket_fc_stat_enable` | — |
 | `UBS_JETTY_POOL_MODE` | std::string | "shared" | "shared" / "dedicated" | Jetty工作模式，分为共享Jetty或独占Jetty | 是 | `UBS_JETTY_POOL_MODE` | `ubsocket_jetty_pool_mode` | — |
 | `UBS_JETTY_POOL_SHARED_TX_COUNT` | uint32_t | 128 | 1-1024 | 仅共享Jetty时生效，Jetty池用于发送的Jetty数量 | 是 | `UBS_JETTY_POOL_SHARED_TX_COUNT` | `ubsocket_jetty_pool_shared_tx_count` | — |
 | `UBS_JETTY_POOL_SHARED_RX_COUNT` | uint32_t | 4 | 4-64 | 仅共享Jetty时生效，Jetty池用于接收的Jetty数量 | 是 | `UBS_JETTY_POOL_SHARED_RX_COUNT` | `ubsocket_jetty_pool_shared_rx_count` | — |
@@ -39,20 +47,19 @@
 定义: `common/ubsocket_global_setting.h`，默认值与环境变量加载: `ubsocket_global_setting.cpp`（`LoadEnv()`/`AddRules()`）。
 
 | 配置项目或变量名 | 类型 | 默认值 | 取值范围 | 说明 | 是否对外 | 环境变量名 | brpc变量名 | 处理 |
-| --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
 | `UBS_ALLOWED_PROTOCOL` | uint32_t | 0 | 协议位集 | 允许的协议（`UBS_PROTOCOL_TCP`/`UBS_PROTOCOL_UB_RM_RTP`/`UBS_PROTOCOL_UB_RC_RTP`） | 是(API) | — | — | — |
 | `UBS_NATIVE_TCP_MODE` | bool | false | true/false | 纯 TCP 透传模式；`UBS_ALLOWED_PROTOCOL==TCP` 时 LoadEnv 自动置 true | 是(API/派生) | — | — | — |
-| `UBS_STAT_EXPORT_ENABLE` | bool | false | true/false | 后台周期 stat 采集和落盘开关 | 是 | `UBS_STAT_EXPORT_ENABLE` | — | — |
-| `UBS_STAT_INTERVAL` | uint64_t | 120 | 1–300 秒 | 后台每轮 stat 采集和落盘完成后的等待时间 | 是 | `UBS_STAT_INTERVAL` | — | — |
-| `UBS_STAT_FILE_PATH` | std::string | "/tmp/ubsocket/log" | 非空，长度 ≤ 512 字节 | stat JSON 和 TXT 共用的落盘目录 | 是 | `UBS_STAT_FILE_PATH` | — | — |
+| `UBS_PORT_COOLDOWN_SEC` | uint32_t | 60 | 1-300 | 故障 port 口冷却时间（秒）；开发调试项 | 是 | `UBS_PORT_COOLDOWN_SEC` | — | — |
+| `UBS_PRE_ALLOC_SYSTEM_FD_NUM` | uint32_t | 100000 | 0-1048576 | fd 表预扩容目标：`ubsocket_init` 一开始就把进程 fd 表撑到能容纳该 fd 号，避免建链途中多线程扩容等待 RCU 宽限期；默认 100000 对应 131072 档；0=关闭；开发调试项 | 是 | `UBS_PRE_ALLOC_SYSTEM_FD_NUM` | — | — |
+| `UBS_STAT_EXPORT_ENABLE` | bool | false | true/false | 后台周期 stat 采集和落盘开关 | 是 | `UBS_STAT_EXPORT_ENABLE` | `ubsocket_stat_export_enable` | — |
+| `UBS_STAT_INTERVAL` | uint64_t | 120 | 1–300 秒 | 后台每轮 stat 采集和落盘完成后的等待时间 | 是 | `UBS_STAT_INTERVAL` | `ubsocket_stat_interval` | — |
+| `UBS_STAT_FILE_PATH` | std::string | "/tmp/ubsocket/log" | 非空，长度 ≤ 512 字节 | stat JSON 和 TXT 共用的落盘目录 | 是 | `UBS_STAT_FILE_PATH` | `ubsocket_stat_file_path` | — |
 | `UBS_PROF_ENABLE` | bool | false | true/false | 性能打点开关 | 是 | `UBS_PROF_ENABLE` | `ubsocket_prof_enable` | — |
 | `UBS_PROF_MODE` | std::string | "fast" | fast/ext | 打点模式（fast 高性能 7 字段, ext 含百分位 11 字段） | 是 | `UBS_PROF_MODE` | `ubsocket_prof_mode` | — |
 | `UBS_PROF_DUMP_INTERVAL_MIN` | uint16_t | 1 | 1-5 | 打点 dump 周期（分钟） | 是 | `UBS_PROF_DUMP_INTERVAL_MIN` | `ubsocket_prof_dump_interval_min` | — |
 | `UBS_PROF_DUMP_PATH` | std::string | "/tmp/ubsocket/profiling" | 非空,长度≤512 | 打点 dump 路径 | 是 | `UBS_PROF_DUMP_FILE_PATH` | `ubsocket_prof_dump_file_path` | — |
 | `UBS_OPT_LINK_HANDSHAKE_ENABLE` | bool | true | TRUE/FALSE | UB 通信建链握手开关：TRUE=UB 优化链路握手（ub_sock_opt，默认）；FALSE=TFO 握手 | 是 | `UBS_OPT_LINK_HANDSHAKE_ENABLE` | `ubsocket_opt_link_handshake_enable` | — |
-| `UBS_ENABLE_DEGRADE` | bool | true | true/false | 允许降级 TCP（env 入口已去除，恒默认值） | 否 | — | — | — |
-| `UBS_BACKUP_LINK_ENABLED` | bool | true | true/false | 主备链路开关（env 入口已去除，恒默认值） | 否 | — | — | — |
-| `UBS_READV_UNLIMITED` | bool | true | true/false | readv 读取 max_size 开关（env 入口已去除，恒默认值） | 否 | — | — | — |
 | `UBS_DIRECT_IO_ENABLE` | bool | false | true/false | 非 ubsocket 托管 fd（sock 表查不到）在 accept/listen/connect/readv/writev/send 等入口直接透传 libc，避免误报 EBADF（rpc_dump 等自建 fd 工具场景，上游 !113 引入） | 是 | `UBS_DIRECT_IO_ENABLE` | `ubsocket_direct_io_enable` | — |
 | `UBS_CONNECTS_MODE` | ConnMode | "full_async" | "sync" / "half_async" / "full_async" | 建链模式（server/client 共用一档）：sync=两侧同步；half_async=server 半异步线程池（client 不支持半异步，回退同步）；full_async=server 全异步 reactor + client 全异步 connect。env/gflag 字符串经 `ConnModeFromStr` 解析为枚举，调用点经 `GetConnMode()` 取值比较 | 是 | `UBS_CONNECTS_MODE` | `ubsocket_connects_mode` | — |
 | `UBS_CONNECTS_POLL_THREAD_NUM` | uint32_t | 1 | ≥1 | 统一建链线程数：半异步 ExecutorService 与全异步 ConnDispatcher 共用（旧名 `UBSOCKET_SERVER_ASYNC_HANDLER_NUM` 已不再读取） | 是 | `UBS_CONNECTS_POLL_THREAD_NUM` | `ubsocket_connects_poll_thread_num` | — |

@@ -205,7 +205,7 @@ void UrmaSetting::AddRules()
     /* int64 rule: name, required, min, max
      * ranges below MUST stay aligned with consumer-layer hard constraints:
      * POLLER_COUNT <=16 (UrmaAggPollerSet::VerifyOptions), CQ_DEPTH >=4096 (rule's own min)
-     * PAGE_TYPE levels "large"(64K) / "tiny"(4K, pure CTP) must divide the 16MB block (FixedAllocator init),
+     * mini block is fixed at 64KB and must divide the allocator block size,
      * CONNECTS_BUF <=256 KB (per-connection send/recv ring upper bound: 256KB/128B = 2048 slots,
      * x2.2 = 4506 JFS/JFR depth, staying below the 8K/32K hardware depth caps; the wire
      * buffer_offset itself allows 16bit x 128B = 8MB), and it must be a power of two:

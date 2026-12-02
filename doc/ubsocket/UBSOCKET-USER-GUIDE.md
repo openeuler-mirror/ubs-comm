@@ -63,49 +63,56 @@ int epoll_wait(int epfd, struct epoll_event *events, int maxevents, int timeout)
 
 在启动`UBSocket`时，支持通过环境变量进行配置，各环境变量的含义如下。
 
+标注“开发调试项”的环境变量仅供开发、调试阶段定位问题或调优使用，默认值为现网推荐值，非必要不建议在现网修改。
+
 | 名称                                   | 含义                                              | 取值范围                                                                                                                                                                    | 默认值               | 必填                                |
 |:-------------------------------------|:------------------------------------------------|:------------------------------------------------------------------------------------------------------------------------------------------------------------------------|:------------------| ----------------------------------- |
-| UBSOCKET_TX_DEPTH                    | 发送队列深度                                          | 最小值是2，设置上限由实际机器环境决定（根据命令`urma_admin show --whole`中`max_jfc_depth`与`max_jfs_depth`两者的最小值）                                                                                | 1024              | 否                                  |
-| UBSOCKET_RX_DEPTH                    | 接受队列深度                                          | 最小值是2，设置上限由实际机器环境决定（根据命令`urma_admin show --whole`中`max_jfc_depth`与`max_jfr_depth`两者的最小值）                                                                                | 2048              | 否                                  |
-| UBS_BUF_PAGE_TYPE                    | 内存池的最小分片（urma/umq 归一）                        | large：64K,tiny：4K(纯CTP)             | large             | 否                                  |
-| UBSOCKET_POOL_INITIAL_SIZE           | IO内存总大小（MB）                                   | 正整数                                                                                                                                                                 | 1024              | 否                                  |
-| UBSOCKET_SCHEDULE_POLICY             | 设置多平面负载分担策略                                     | affinity_priority:亲和优先策略，优先尝试使用和业务线程所在CPU亲和的IODIE进行UB通信，失败则轮询查找可用平面建链。<br>affinity：亲和策略，使用和业务线程所在CPU亲和的IODIE进行UB通信。<br>rr：轮转策略，多个socket采用round robin的策略使用不同IODIE进行UB通信。 | affinity_priority | 否                                  |
-| UBSOCKET_SHARE_JFR_LOOP_POLL_ENABLED | 设置是否开启共享JFR循环轮询模式                                     | false, true                                                                                                                                                             | true              | 否                                  |
+| UBS_BUF_INIT_SIZE_MB                 | URMA IO buffer 池初始化大小（MB）；不限 QPS 场景需适当调大 | [1, 65535]                                                                                                                                                             | 64                | 否                                  |
+| UBS_BUF_DIRECT_INIT_SIZE_MB          | URMA 缓冲 buffer 初始化大小（MB）；默认值由共享 buf 开关 `UBS_CONNECTS_BUF_SHARED_ENABLE` 决定                     | [1, 65535]；共享 Jetty 且 `UBS_CONNECTS_BUF_SHARED_ENABLE=1` 时可能被改写                                                                                                 | 64                | 否                                  |
+| UBS_BUF_POOL_SPACE_SIZE              | URMA buffer 池总空间（GB）；不限 QPS 场景需适当调大     | [2, 32]                                                                                                                                                                | 3                 | 否                                  |
+| UBS_BUF_SHRINK_ENABLE                | 是否启用 URMA buffer 池收缩。开发调试项。                           | 0 关闭，1 开启                                                                                                                                                           | 1                 | 否                                  |
+| UBS_CONNECTS_BUF_SHARED_ENABLE       | 是否跨连接共享 connects 收发缓冲                        | 0 关闭，1 开启；与共享 Jetty 同时开启时可能改写 `UBS_BUF_DIRECT_INIT_SIZE_MB`                                                                                              | 1                 | 否                                  |
 | UBS_STAT_EXPORT_ENABLE | 是否开启后台周期 stat 采集和落盘 | true, false | false | 否 |
 | UBS_STAT_INTERVAL                  | 后台每轮 stat 采集和落盘完成后的等待时间（秒）                                 | [1, 300]                                                                                                                                                                | 120               | 否                                  |
 | UBS_STAT_FILE_PATH             | stat JSON 和 TXT 共用的落盘目录，路径长度为 1～512 字节                    | [1, 512]                                                                                                                                                                | /tmp/ubsocket/log | 否                                  |
-| UBSOCKET_SHARE_JFR_ENABLE            | 设置是否开启共享JFR                                     | false, true                                                                                                                                                             | true              | 否                                  |
-| UBSOCKET_LINK_PRIORITY               | 设置流量优先级，按照环境配置映射到SL上                            | [-1, 15], -1表示不设置                                                                                                                                                                | 4                | 否 |
-| UBSOCKET_POOL_MAX_SIZE               | 单bRPC 进程UB 通信内存占用弹性扩容最大值，单位MB                   | `[UBSOCKET_POOL_INITIAL_SIZE + 64, 6144]`, 单次最小扩容大小为 64M，因此 `UBSOCKET_POOL_MAX_SIZE - UBSOCKET_POOL_INITIAL_SIZE >= 64M`                                                | 2048              | 否                                  |
-| UBSOCKET_BUF_POOL_DEPTH              | 单bRPC进程线程内存池深度                                  | 应用按需配置                                                                                                                                                                  | 24576             | 否                                  |
-| UBSOCKET_PROBE_INTERVAL_MS               | 每次探测的时间间隔（单位ms）                                 | [1, 360000ULL]                                                                                                                                                          | 1000              | 否                                  |
-| UBSOCKET_PROBE_BATCH_SIZE                 | 每次探测的连接数量                                       | [1, 500]                                                                                                                                                                | 10                | 否                                  |
-| UBSOCKET_PROF_ENABLE                | 是否打开profiling打点功能                                        | false, true                                                                                                                                                             | false             | 否                                  |
-| UBSOCKET_PROF_MODE                | 是否打开profiling百分位统计功能，fast：关闭，ext：打开                                        | fast, ext                     | fast            | 否                                  |
-| UBSOCKET_PROF_DUMP_INTERVAL_MIN                | 每次统计profiling打点数据时间间隔（单位s）                | [1,5]                                                                                                                                                             | 1             | 否                                  |
-| UBSOCKET_PROF_DUMP_FILE_PATH                | profiling打点数据输出路径                | [1,512]                                                                                                                                                            | /tmp/ubsocket/profiling             | 否                                  |
-| UBSOCKET_UB_TRANS_MODE | ub协议模式 |`RC_TP`，`RM_TP`, `RM_CTP`, `RC_CTP`  | `RM_CTP` | 否 |
-| UBSOCKET_FLOW_CONTROL_ENABLE | 是否开启流控 | false, true | true | 否 |
-| UBS_OPT_LINK_HANDSHAKE_ENABLE        | UB通信建链握手开关（当前恒为UB优化链路握手）                      | false, true                                                                                                                                                             | true              | 否                                  |
-| UBSOCKET_ASYNC_ACCEPT_THREAD_NUM | ubsocket后台线程池的线程数 | [1,64] | 1 | 否 |
-| UBSOCKET_ASYNC_ACCEPT_ENABLE | 是否允许 ubsocket 在server做accept时做异步accept | false, true | false | 否 |
-| UBSOCKET_JETTY_TYPE | jetty连接复用方式 | single,pool | pool | 否 |
-| UBSOCKET_JETTY_POOL_SIZE | jetty连接池大小,jetty连接池大小需要占用fd，因此建议ulimit -n 65535 | [1, 1000] | 800 | 否 |
-| UBSOCKET_INITIAL_CREDIT | 首次流控请求所申请的信用个数, 单个 WR 消耗 1 个信用 | [1, 1024] | 16| 否 |
-| UBSOCKET_MAX_CREDIT_PER_REQUEST | 流控信用被耗尽后会在前一次的申请个数基础上翻倍申请<br>例如第1次如果申请 16, 被耗尽后会申请 256 信令。但是最多不会超过此值 | [1, 1024] | 256| 否 |
-| UBSOCKET_MIN_RESERVED_CREDIT | 单个连接最小保留的的流控信用。如果连接所持有的流控信用小于此值，这些信用不会因连接无活动而归还给上层 | [1, 1024] | 2 | 否 |
-| UBS_TX_PLAN_MODE | 发送计划（tx plan builder）选择策略：threshold=阈值分批（小包内联、大包走 PRE_WRITE）；merge=按 mini block 合并后走大IO；compose=单条消息混合内联小IO与 PageBuffer 大IO；auto=按 iov 尺寸分布自动选择。固定值模式下不再按分布调整。 | threshold\|merge\|compose\|auto | auto | 否 |
-| UBS_WRITE_LARGE_THRESHOLD | 在一次writev发送时，不是将所有的大包iov一起发送，而是分批发送。该值控制每批的大包数量。 | [1, 1024] | 64 | 否 |
-| UBS_WRITE_SMALL_THRESHOLD | 在一次writev发送时，最多合并到同一批（INLINE 小包）的小 IO iov 个数；再加入一个就会超过该值，则当前 iov 起新的一批。 | [1, 32] | 16 | 否 |
-| UBS_COMPOSE_MAX_SEND_BUF_UNITS | Compose 单条 PRE_WRITE_COMPOSE 消息占用 send_buf 的上限（1 unit = 128B），超出则拆成多条消息。 | [1, 511] | 8 | 否 |
-| UBS_COMPOSE_MAX_LARGE_64K_UNITS | Compose 单条消息携带的大IO数据量上限，单位 64KB（如 16 表示 1MB），超出则拆成多条消息。 | [4, 64] | 16 | 否 |
-| UBS_RX_MAX_IN_FLIGHT | 接收端在途(已到达接收端但未被接收端 readv处理)的数据包窗口大小，超过该窗口的在途数据包会被直接丢弃。在数据量和并发量比较大的场景，该值需要适当调大。 | [1, 65536] | 1024 | 否 |
-| UBS_JFR_PREPOST_COUNT | 建链时，提前下发的 recv wr 数量。在并发量比较大的场景，该值需要适当调大。 | [1, 8192] | 128 | 否 |
-| UBS_FLOW_CONTROL | 流控模式。rx_fc 为接收侧大消息流控：进程内所有连接在途的 RDMA READ WR 共享同一信用池，避免高并发大消息瞬间打爆发送端内存与完成队列；多 poller 线程（多 device/context）下信用跨线程归还时会定向唤醒对应 poller，无需额外配置。none 为关闭。tx_fc 为发送侧流控（默认开启；`UBS_FC_TX_CREDIT_BYTES` 默认 8MiB 即生效，置 0 关闭），适用于只做数据源的进程，接收侧信用池保持关闭。tx_rx_fc 为收发双向流控：同时开启 rx_fc 与发送侧流控。busy_poll 模式下 poller 不阻塞等待、无法被唤醒，rx_fc 会自动关闭并打印告警；发送侧流控由写线程驱动、经 socket 的 EPOLLOUT 唤醒，不受 busy_poll 影响。 | none\|rx_fc\|tx_fc\|tx_rx_fc | tx_fc | 否 |
-| UBS_FC_RX_CREDIT_READ_WRS | 接收侧大消息流控的进程级信用额度（WR 条数维度），即所有连接同时在途的 RDMA READ WR 总数上限。超过上限的 READ 链会暂存并按批提交，由 CQE 归还信用后继续；授予量低于进程级最小批（额度/16，且不超过字节窗口能容纳的 WR 数）时视为碎片，信用归还并继续等待更大的批。平均包长小于 8KB 时由本维度先限流（字节窗口折算出的条数超过发送队列深度），大于 8KB 时由 `UBS_FC_RX_CREDIT_BYTES` 先限流。 | [64, 8192] | 2048 | 否 |
-| UBS_FC_RX_CREDIT_BYTES | 接收侧大消息流控的内存维度额度，即所有连接同时在途的 RDMA READ SGE 字节总数上限，与 `UBS_FC_RX_CREDIT_READ_WRS` 共同约束同一信用池：WR 条数守护发送队列/完成队列占用，字节数守护接收侧 block 工作集，两者任一先到即限流。超过上限的 READ 链会暂存并按批提交，由 CQE 归还信用后继续；被唤醒的等待者会先消费为其预留的信用，避免被其他线程抢走后立即重新挂起。仅在 `UBS_FLOW_CONTROL=rx_fc` 或 `tx_rx_fc` 时生效。 | [1048576, 1073741824]（1MiB~1GiB） | 8388608（8MiB） | 否 |
-| UBS_FC_TX_CREDIT_BYTES | 发送侧大消息流控的进程级信用额度（字节），即本进程所有连接同时在途（已下发但未收到回执）的大消息 PRE_WRITE / PRE_WRITE_COMPOSE 描述符所承诺的对端 RDMA READ payload 字节总数上限，是与接收侧 `UBS_FC_RX_CREDIT_BYTES` 对应的发送侧额度。准入按批全或无：单批字节需求放不下时整批拒绝并挂起，由 socket 的 EPOLLOUT 唤醒后重试；若单条消息大于整个窗口且池为空，则整条放行（超窗透传），此后恢复按上限限制。仅在 `UBS_FLOW_CONTROL=tx_fc` 或 `tx_rx_fc` 时生效，0 表示不限制（关闭）；默认 8MiB（8388608）。 | [0, 1073741824]（0~1GiB） | 8388608 | 否 |
-| UBS_FC_TX_CREDIT_SHARD_CHUNK | 借出式分片 chunk（字节）。>0 时写线程向池整段借出该额度到线程本地原子账户，批准入走账户扣减（零全局 CAS 竞争），仅在 `UBS_FC_TX_CREDIT_BYTES`>0 且 `UBS_FLOW_CONTROL=tx_fc` 或 `tx_rx_fc` 时生效；0 表示禁用分片（准入走全局池）。默认 512KB（524288），适配 4KB~100KB 混合负载；不超过 `UBS_FC_TX_CREDIT_BYTES`/4。 | [0, 1073741824]（0~1GiB） | 524288 | 否 |
+| UBS_PROF_ENABLE | 是否打开 profiling 打点功能 | true, false | false | 否 |
+| UBS_PROF_MODE | profiling 打点模式：fast=高性能 7 字段；ext=含百分位统计 11 字段 | fast, ext | fast | 否 |
+| UBS_PROF_DUMP_INTERVAL_MIN | profiling 打点数据 dump 周期（分钟） | [1, 5] | 1 | 否 |
+| UBS_PROF_DUMP_FILE_PATH | profiling 打点数据输出路径，长度 1～512 字节 | [1, 512] | /tmp/ubsocket/profiling | 否 |
+| UBS_OPT_LINK_HANDSHAKE_ENABLE        | UB 通信建链握手模式：true=UB 优化链路握手，false=TFO 握手                      | false, true                                                                                                                                                             | true              | 否                                  |
+| UBS_CONNECTS_MODE | 建链模式（server/client 共用一档）：sync=两侧同步建链；half_async=server 半异步线程池（client 不支持半异步，回退同步）；full_async=server 全异步 reactor + client 全异步 connect | sync\|half_async\|full_async | full_async | 否 |
+| UBS_CONNECTS_POLL_THREAD_NUM | 统一建链线程数，半异步线程池与全异步建链分发器共用 | [1, 4294967295] | 1 | 否 |
+| UBS_TX_PLAN_MODE | 发送计划（tx plan builder）选择策略：threshold=阈值分批（小包内联、大包走 PRE_WRITE）；merge=按 mini block 合并后走大IO；compose=单条消息混合内联小IO与 PageBuffer 大IO；auto=按 iov 尺寸分布自动选择。固定值模式下不再按分布调整。开发调试项。 | threshold\|merge\|compose\|auto | auto | 否 |
+| UBS_WRITE_LARGE_THRESHOLD | 在一次writev发送时，不是将所有的大包iov一起发送，而是分批发送。该值控制每批的大包数量。 | [0, 1024] | 64 | 否 |
+| UBS_WRITE_SMALL_THRESHOLD | 在一次writev发送时，最多合并到同一批（INLINE 小包）的小 IO iov 个数；再加入一个就会超过该值，则当前 iov 起新的一批。开发调试项。 | [1, 32] | 16 | 否 |
+| UBS_COMPOSE_MAX_SEND_BUF_UNITS | Compose 单条 PRE_WRITE_COMPOSE 消息占用 send_buf 的上限（1 unit = 128B），超出则拆成多条消息。开发调试项。 | [1, 511] | 8 | 否 |
+| UBS_COMPOSE_MAX_LARGE_64K_UNITS | Compose 单条消息携带的大IO数据量上限，单位 64KB（如 16 表示 1MB），超出则拆成多条消息。开发调试项。 | [4, 64] | 16 | 否 |
+| UBS_RX_MAX_IN_FLIGHT | 接收端在途(已到达接收端但未被接收端 readv处理)的数据包窗口大小，超过该窗口的在途数据包会被直接丢弃。在数据量和并发量比较大的场景，该值需要适当调大。 | [1, 32767] | 1024 | 否 |
+| UBS_FLOW_CONTROL | 流控模式。rx_fc 为接收侧大消息流控：进程内所有连接在途的 RDMA READ WR 共享同一信用池，避免高并发大消息瞬间打爆发送端内存与完成队列；多 poller 线程（多 device/context）下信用跨线程归还时会定向唤醒对应 poller，无需额外配置。none 为关闭。tx_fc 为发送侧流控（默认开启；`UBS_FC_TX_CREDIT_BYTES` 默认 8MiB 即生效，置 0 关闭），适用于只做数据源的进程，接收侧信用池保持关闭。tx_rx_fc 为收发双向流控：同时开启 rx_fc 与发送侧流控。busy_poll 模式下 poller 不阻塞等待、无法被唤醒，rx_fc 会自动关闭并打印告警；发送侧流控由写线程驱动、经 socket 的 EPOLLOUT 唤醒，不受 busy_poll 影响。开发调试项。 | none\|rx_fc\|tx_fc\|tx_rx_fc | tx_fc | 否 |
+| UBS_FC_RX_CREDIT_READ_WRS | 接收侧大消息流控的进程级信用额度（WR 条数维度），即所有连接同时在途的 RDMA READ WR 总数上限。超过上限的 READ 链会暂存并按批提交，由 CQE 归还信用后继续；授予量低于进程级最小批（额度/16，且不超过字节窗口能容纳的 WR 数）时视为碎片，信用归还并继续等待更大的批。平均包长小于 8KB 时由本维度先限流（字节窗口折算出的条数超过发送队列深度），大于 8KB 时由 `UBS_FC_RX_CREDIT_BYTES` 先限流。开发调试项。 | [64, 8192] | 2048 | 否 |
+| UBS_FC_RX_CREDIT_BYTES | 接收侧大消息流控的内存维度额度，即所有连接同时在途的 RDMA READ SGE 字节总数上限，与 `UBS_FC_RX_CREDIT_READ_WRS` 共同约束同一信用池：WR 条数守护发送队列/完成队列占用，字节数守护接收侧 block 工作集，两者任一先到即限流。超过上限的 READ 链会暂存并按批提交，由 CQE 归还信用后继续；被唤醒的等待者会先消费为其预留的信用，避免被其他线程抢走后立即重新挂起。仅在 `UBS_FLOW_CONTROL=rx_fc` 或 `tx_rx_fc` 时生效。开发调试项。 | [1048576, 1073741824]（1MiB~1GiB） | 8388608（8MiB） | 否 |
+| UBS_FC_TX_CREDIT_BYTES | 发送侧大消息流控的进程级信用额度（字节），即本进程所有连接同时在途（已下发但未收到回执）的大消息 PRE_WRITE / PRE_WRITE_COMPOSE 描述符所承诺的对端 RDMA READ payload 字节总数上限，是与接收侧 `UBS_FC_RX_CREDIT_BYTES` 对应的发送侧额度。准入按批全或无：单批字节需求放不下时整批拒绝并挂起，由 socket 的 EPOLLOUT 唤醒后重试；若单条消息大于整个窗口且池为空，则整条放行（超窗透传），此后恢复按上限限制。仅在 `UBS_FLOW_CONTROL=tx_fc` 或 `tx_rx_fc` 时生效，0 表示不限制（关闭）；默认 8MiB（8388608）。开发调试项。 | [0, 1073741824]（0~1GiB） | 8388608 | 否 |
+| UBS_FC_TX_CREDIT_SHARD_CHUNK | 借出式分片 chunk（字节）。>0 时写线程向池整段借出该额度到线程本地原子账户，批准入走账户扣减（零全局 CAS 竞争），仅在 `UBS_FC_TX_CREDIT_BYTES`>0 且 `UBS_FLOW_CONTROL=tx_fc` 或 `tx_rx_fc` 时生效；0 表示禁用分片（准入走全局池）。默认 512KB（524288），适配 4KB~100KB 混合负载。开发调试项。 | [0, 1073741824]（0~1GiB） | 524288 | 否 |
+| UBS_FC_STAT_ENABLE | 是否开启流控 slot-park KPI 计数（周期 stat dump 中的 flowControl 块）。关闭时 park/resume/wake 记账不执行，数据面零开销。 | 0, 1 | 0 | 否 |
+| UBS_INLINE_DATA_THRESHOLD | 大小包派发预算（字节，含 24B 消息头）：单笔 writev 总量 ≤ (值−24) 走 inline（WRITE_IN_BAND），否则走大包路径；默认 6144−24=6120。仅本端策略，无需两端一致。 | [256, 8192] | 6144 | 否 |
+| UBS_JFS_ERR_TIMEOUT | JFS 发送超时时间，创建 JFS 时作为 `jfs_cfg.err_timeout` 传入。开发调试项。 | [0, 31] | 17 | 否 |
+| UBS_TX_MERGE_MAX_IOVCNT | merge 模式下 writev 的 iov 个数下限：iov 个数小于该值则跳过 merge，回退 threshold 原始流程。开发调试项。 | [1, 65536] | 8 | 否 |
+| UBS_RX_DATA_QUEUE_DEPTH | 每个 data jetty 的接收数据队列深度，即在其 jfr 上 post 的 recv 数据 WR 数。开发调试项。 | [1, 32768] | 2048 | 否 |
+| UBS_POLL_BATCH_SIZE | 聚合 poller 单轮 drain 时一次拉取的 CQE 数上限。开发调试项。 | [16, 256] | 32 | 否 |
+| UBS_PORT_COOLDOWN_SEC | 故障 port 口冷却时间（秒）。开发调试项。 | [1, 300] | 60 | 否 |
+| UBS_PRE_ALLOC_SYSTEM_FD_NUM | fd 表预扩容目标：`ubsocket_init` 一开始把进程 fd 表撑到能容纳该 fd 号，避免建链途中多线程扩容等待 RCU 宽限期；默认 100000 对应 131072 档；0=关闭。开发调试项。 | [0, 1048576] | 100000 | 否 |
+| UBS_DEV_NAME | UB 设备名称。指定后按 `UBS_DEV_EID_INDEX` 精确选卡，为空自动选卡（默认 bonding 设备）。调试裸设备时先通过 `urma_admin show` 查询再填写。 | 非空设备名或空 | 空 | 否 |
+| UBS_DEV_EID_INDEX | EID 序号选择，与 `UBS_DEV_NAME` 配套使用。 | [0, 256] | 0 | 否 |
+| UBS_LINK_PRIORITY | link/jetty 优先级（SL），经 CreateJfsJfrJetty 传入 jetty 创建。-1 表示不设置，建链时换算为 UINT8_MAX 交由底层默认。brpc 场景下 gflag `ubsocket_link_priority` 默认值 4 覆盖。 | [-1, 15] | -1 | 否 |
+| UBS_EPOLL_MODE | poller 线程模型：poller=独立 poller 线程；epoll=集成到 epoll。 | poller, epoll | poller | 否 |
+| UBS_POLLER_COUNT | 每个 context 创建的 poller 数，仅 POLLER 模式生效。 | [1, 16] | 1 | 否 |
+| UBS_POLLER_CQ_DEPTH | CQ 队列深度，上限受设备 `max_jfc_depth` 限制。 | [4096, 4294967295] | 16384 | 否 |
+| UBS_CONNECTS_BUF_DEFAULT_KB | 收发缓冲环默认大小（KB），经握手报文上报。必须为 2 的幂，非 2 的幂向下取整（如 200→128）。brpc 场景下 gflag `ubsocket_connects_buf_default_kb` 默认值 128 覆盖。 | [4, 256] | 64 | 否 |
+| UBS_DIRECT_IO_ENABLE | 非 ubsocket 托管的 fd（sock 表查不到）在 accept/listen/connect/readv/writev/send 等入口直接透传 libc，避免误报 EBADF（rpc_dump 等自建 fd 的工具场景）。 | false, true | false | 否 |
+| UBS_JETTY_POOL_MODE | Jetty 工作模式：shared=共享 Jetty；dedicated=独占 Jetty。 | shared, dedicated | shared | 否 |
+| UBS_JETTY_POOL_SHARED_TX_COUNT | 仅共享 Jetty 时生效，Jetty 池中用于发送的 Jetty 数量。 | [1, 1024] | 128 | 否 |
+| UBS_JETTY_POOL_SHARED_RX_COUNT | 仅共享 Jetty 时生效，Jetty 池中用于接收的 Jetty 数量。 | [4, 64] | 4 | 否 |
+| UBS_CTRL_CHANNEL_MODE | 仅共享 Jetty 时生效，控制消息通道模式：isolated=每个 ctx 预留一个发送 Jetty 专用于控制面 WRITE_IMM，与数据通道分离；shared=控制与数据消息共用通道。 | isolated, shared | isolated | 否 |
 
 
 
@@ -113,12 +120,10 @@ int epoll_wait(int epfd, struct epoll_event *events, int maxevents, int timeout)
 > 说明：
 >
 > - 环境变量仅在通过`LD_PRELOAD`方式使用`UBSocket`时生效；`bRPC`与`UBSocket`集成在一起的场景下，`bRPC`在启动时通过gflags重新设置了全部环境变量的值，故此时各配置的值以gflags的值为准。
-> - `UBSocket`支持使用bonding设备和普通udma设备，默认使用bonding设备（不需要用户配置`UBSOCKET_DEV_NAME`、`UBSOCKET_EID_IDX`、`UBSOCKET_DEV_NAME`等）。普通udma设备通常在调试时使用，需通过`urma_admin show`查看设备情况和填充对应信息。
-> - 裸设备相关配置项的范围和限制：`UBSOCKET_DEV_NAME`须为本机已存在的udma裸设备名（以`udma`为前缀，否则不按裸设备处理），长度须小于64字节；`UBSOCKET_EID_IDX`取值范围为[0, 1024]，且不能超出该设备通过`urma_admin show`查询到的实际EID个数。urma后端下对应配置项为`UBSOCKET_UB_DEV`（设备名，非空，限制同上）与`UBSOCKET_UB_EID_IDX`（[0, 1024]），并通过`UBSOCKET_UB_BOUNDING_DEV=0`显式指定不使用bonding设备、直接走裸设备。
-> - 裸设备（普通udma设备）的配置依赖于实际组网连线：`UBSOCKET_DEV_NAME`、`UBSOCKET_EID_IDX`等配置项的取值并非任意，必须与本机和对端设备的实际物理连线情况一致。配置前需通过`urma_admin show`确认各设备的名称、EID及端口连接状态（端口须为`up`），并确保通信两端所配置的设备/EID之间物理链路可达；若配置的设备与实际连线不匹配，将导致建链失败或降级为TCP。组网连线调整后，相关配置需同步更新。
-> - `UBSOCKET_JETTY_POOL_SIZE`参数设定值初始化时需要占用fd，因此需要确保有足够的fd，建议ulimit -n 65535。
-> - `UBSOCKET_POOL_INITIAL_SIZE` 最小值参考（单位 MB）：((UBSOCKET_RX_DEPTH * 4 + UBSOCKET_BUF_POOL_DEPTH) * (UBS_BUF_PAGE_TYPE分片 + 128)) / 1024 / 1024。该参数是在初始化时需要分配的内存池的大小，必须配置充足保证初始化成功；若运行时内存池不足，会在 `UBSOCKET_POOL_MAX_SIZE` 限制范围内弹性扩容。
-> - `UBSOCKET_UB_TRANS_MODE` 设置为 CTP 模式（`RM_CTP`/`RC_CTP`）时，`UBS_BUF_PAGE_TYPE` 设为 `tiny`此时size大小为4K。
+> - `UBSocket`默认使用bonding设备，不需要用户配置设备信息。普通udma设备通常在调试时使用，需通过`urma_admin show`查看设备情况后，配置`UBS_DEV_NAME`与`UBS_DEV_EID_INDEX`。
+> - 裸设备相关配置项的范围和限制：`UBS_DEV_NAME`须为本机已存在的udma裸设备名；`UBS_DEV_EID_INDEX`取值范围为[0, 256]，且不能超出该设备通过`urma_admin show`查询到的实际EID个数。
+> - 裸设备（普通udma设备）的配置依赖于实际组网连线：`UBS_DEV_NAME`、`UBS_DEV_EID_INDEX`等配置项的取值并非任意，必须与本机和对端设备的实际物理连线情况一致。配置前需通过`urma_admin show`确认各设备的名称、EID及端口连接状态（端口须为`up`），并确保通信两端所配置的设备/EID之间物理链路可达；若配置的设备与实际连线不匹配，将导致建链失败或降级为TCP。组网连线调整后，相关配置需同步更新。
+> - 不限 QPS 场景下，`UBS_BUF_INIT_SIZE_MB` 与 `UBS_BUF_POOL_SPACE_SIZE` 需按负载适当调大，避免内存池不足。
 
 参考如下命令进行环境变量配置即可。
 
@@ -247,7 +252,6 @@ make -j32
 
 ```shell
 $ export LD_PRELOAD=libubsocket.so
-$ export UBSOCKET_UB_FORCE=true
 $ ./echo_c++_srever  # 或者./echo_c++_client
 ```
 
@@ -697,18 +701,7 @@ UBSocket接口返回值含义与原生Socket接口保持一致，返回-1表示�
 
 ## 8 常见问题排查指导
 
-### 8.1 环境变量UBS_BUF_PAGE_TYPE如何使用
-
-`bRPC`内部实现了内存池管理功能，默认单个内存块大小为8K，通过增大内存块大小，可以提升大包发送性能。通过调整`bRPC源码`和调整`UBSocket`配置项可以使用大内存块传输，具体需要做如下两部分调整：
-
-- 修改BRPC源码`iobuf.h`iobuf.h中`DEFAULT_BLOCK_SIZE`，可以从8K（8192）调整为16K/32K/64K。
-- 通过`UBSocket`配置项`UBS_BUF_PAGE_TYPE`，相应调整`UBSocket`中内存块大小。
-
-> 说明：
->
-> 启用更大的内存块后，可能需要消耗更多内存，可以通过`UBSOCKET_POOL_INITIAL_SIZE`配置`UBSocket`内存池大小。
-
-### 8.2 内存不足问题如何处理
+### 8.1 内存不足问题如何处理
 
 使用ub通信时，udma设备会直接访问内存。故ub使用的内存，需要提前注册。
 
@@ -724,9 +717,9 @@ UBSocket接口返回值含义与原生Socket接口保持一致，返回-1表示�
 
 - 确认内存池大小配置是否合理
 
-  `UBSocket`默认的内存池大小为1G，可以需要根据程序的需要，通过`UBSOCKET_POOL_INITIAL_SIZE`环境变量等合理配置内存池大小。
+  内存池初始化大小由`UBS_BUF_INIT_SIZE_MB`（默认 64MB）、池总空间由`UBS_BUF_POOL_SPACE_SIZE`（默认 3GB）配置，不限 QPS 场景需按负载适当调大，避免内存池不足。
 
-### 8.3 通信超时卡死问题如何排查
+### 8.2 通信超时卡死问题如何排查
 
 当使用UBSocket通信时，如果出现以下日志，表明通信可能出现了超时或卡死：
 

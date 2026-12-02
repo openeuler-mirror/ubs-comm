@@ -25,12 +25,8 @@ bool GlobalSetting::UBS_INITED = false;                           /* not inited 
 ConnMode GlobalSetting::UBS_CONNECTS_MODE = ConnMode::FULL_ASYNC; /* conn mode: SYNC | HALF_ASYNC | FULL_ASYNC */
 bool GlobalSetting::UBS_AUTO_FALLBACK_TCP = true;
 bool GlobalSetting::UBS_READV_UNLIMITED = true;
-bool GlobalSetting::UBS_ENABLE_SHARE_JFR = true;
-bool GlobalSetting::UBS_SHARE_JFR_LOOP_POLL_ENABLED = true;
 bool GlobalSetting::UBS_ENABLE_DEGRADE = true;
 bool GlobalSetting::UBS_BACKUP_LINK_ENABLED = true;
-uint32_t GlobalSetting::UBS_TX_DEPTH = 1024;
-uint32_t GlobalSetting::UBS_RX_DEPTH = 2048;
 UBHandshakeMode GlobalSetting::UBS_HAND_SHAKE_MODE = UBHandshakeMode::UB_SOCK_OPT;
 uint32_t GlobalSetting::UBS_CONNECTS_POLL_THREAD_NUM = 1; /* unified conn-establishment thread count, shared by half-async ExecutorService and full-async ConnDispatcher */
 bool GlobalSetting::UBS_PROF_ENABLE = false;
@@ -46,10 +42,6 @@ uint32_t GlobalSetting::UBS_PRE_ALLOC_SYSTEM_FD_NUM = 100000; /* fd table pre-ex
 
 /* environment variable name */
 #define ENV_CONNECTS_MODE "UBS_CONNECTS_MODE" /* conn mode: "sync" | "half_async" | "full_async" */
-#define ENV_SHARE_JFR_LOOP_POLL_ENABLED "UBS_SHARE_JFR_LOOP_POLL_ENABLED"
-#define ENV_ENABLE_SHARE_JFR "UBS_SHARE_JFR_ENABLE"
-#define ENV_UBS_RX_DEPTH "UBS_RX_DEPTH"
-#define ENV_UBS_TX_DEPTH "UBS_TX_DEPTH"
 #define ENV_OPT_LINK_HANDSHAKE_ENABLE "UBS_OPT_LINK_HANDSHAKE_ENABLE" /* UB optimized-link handshake switch, TRUE/FALSE; FALSE = TFO handshake mode */
 #define ENV_CONN_POLL_THREAD_NUM "UBS_CONNECTS_POLL_THREAD_NUM"          /* unified conn-establishment thread count (half-async + full-async shared) */
 #define ENV_PROF_ENABLE "UBS_PROF_ENABLE"
@@ -67,7 +59,9 @@ uint32_t GlobalSetting::UBS_PRE_ALLOC_SYSTEM_FD_NUM = 100000; /* fd table pre-ex
  * UBSOCKET_DEGRADE_ENABLE,UBSOCKET_CLI_ENABLE, UBSOCKET_PROBE_ENABLE, UBSOCKET_BACKUP_LINK_ENABLE,
  * UBSOCKET_READV_UNLIMITED, UBSOCKET_UB_HANDSHAKE_MODE,
  * UBS_ASYNC_ACCEPT_ENABLE, UBS_ASYNC_CONNECTOR_THREAD_COUNT, UBS_ASYNC_ACCEPT_THREAD_NUM
- * (unified into UBS_CONNECTS_MODE / UBS_CONNECTS_POLL_THREAD_NUM) */
+ * (unified into UBS_CONNECTS_MODE / UBS_CONNECTS_POLL_THREAD_NUM),
+ * UBS_SHARE_JFR_ENABLE, UBS_SHARE_JFR_LOOP_POLL_ENABLED, UBS_TX_DEPTH, UBS_RX_DEPTH
+ * (removed together with their fields, no code path consumed them) */
 
 void GlobalSetting::AddRules() noexcept
 {
@@ -206,22 +200,6 @@ Result GlobalSetting::LoadEnv() noexcept
     /* load from env */
     if (GetEnvAndValidate(ENV_CONNECTS_MODE, strEnvValue)) {
         UBS_CONNECTS_MODE = ConnModeFromStr(strEnvValue);
-    }
-
-    if (GetEnvAndValidate(ENV_ENABLE_SHARE_JFR, strEnvValue)) {
-        UBS_ENABLE_SHARE_JFR = Func::BoolFromStr(strEnvValue);
-    }
-
-    if (GetEnvAndValidate(ENV_SHARE_JFR_LOOP_POLL_ENABLED, strEnvValue)) {
-        UBS_SHARE_JFR_LOOP_POLL_ENABLED = Func::BoolFromStr(strEnvValue);
-    }
-
-    if (GetEnvAndValidate(ENV_UBS_TX_DEPTH, envValue)) {
-        UBS_TX_DEPTH = static_cast<uint32_t>(envValue);
-    }
-
-    if (GetEnvAndValidate(ENV_UBS_RX_DEPTH, envValue)) {
-        UBS_RX_DEPTH = static_cast<uint32_t>(envValue);
     }
 
     if (GetEnvAndValidate(ENV_OPT_LINK_HANDSHAKE_ENABLE, strEnvValue)) {
