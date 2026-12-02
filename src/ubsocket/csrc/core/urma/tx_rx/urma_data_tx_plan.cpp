@@ -37,6 +37,11 @@ void TxPlan::Reset() noexcept
 
 bool ThresholdTxPlanBuilder::Build(const struct iovec *iov, int iovcnt, TxPlan &plan) noexcept
 {
+    /* Shared conn-buf mode has its own tiered planner; dispatch before the (de)profiling below so
+     * BuildForSharedConnBuf owns its PROF_START/PROF_END and plan.Reset(). */
+    if (UrmaSetting::UBS_CONNECTS_BUF_SHARED_ENABLE) {
+        return BuildForSharedConnBuf(iov, iovcnt, plan);
+    }
     PROF_START(_URMA_TX_PLAN_THRESHOLD);
     plan.Reset();
     if (UNLIKELY(iov == nullptr || iovcnt <= 0)) {
@@ -117,6 +122,119 @@ bool ThresholdTxPlanBuilder::Build(const struct iovec *iov, int iovcnt, TxPlan &
      * one), no empty-interval risk */
     if (hasUnsplitBatch) {
         splitBatch(static_cast<int16_t>(iovcnt));
+    }
+    PROF_END(_URMA_TX_PLAN_THRESHOLD, true);
+    return true;
+}
+
+bool ThresholdTxPlanBuilder::BuildForSharedConnBuf(const struct iovec *iov, int iovcnt, TxPlan &plan) noexcept
+{
+    PROF_START(_URMA_TX_PLAN_THRESHOLD);
+    plan.Reset();
+    if (UNLIKELY(iov == nullptr || iovcnt <= 0)) {
+        PROF_END(_URMA_TX_PLAN_THRESHOLD, false); /* empty input, 统计为false，不记录耗时*/
+        return true;                              /* Empty input: produce an empty plan, total_bytes == 0 */
+    }
+    if (UNLIKELY(iovcnt > UrmaSetting::MAX_TX_IOV_CNT)) {
+        iovcnt = UrmaSetting::MAX_TX_IOV_CNT;
+    }
+
+    /* Tier boundaries for the shared conn-buf planner:
+     *   tiny : len <= 2K, merged inline up to one 4K page
+     *   small: 2K < len <= 20K, emitted alone as one DIRECT message
+     *   large: len > 20K, batched by iov count only (UBS_WRITE_LARGE_THRESHOLD), no byte cap */
+    constexpr size_t tinyMax = 2U * 1024U;
+    constexpr size_t smallMax = 20U * 1024U;
+    constexpr size_t tinyCap = static_cast<size_t>(URMA_CONN_BUF_PAGE_SIZE) - URMA_INLINE_MESSAGE_CTRL_COST;
+    /* Runtime setting loaded from UBS_WRITE_LARGE_THRESHOLD, cannot be constexpr. */
+    const size_t largeLimit = static_cast<size_t>(UrmaSetting::UBS_WRITE_LARGE_THRESHOLD);
+
+    /* At most one unsplit batch exists at any time. IDLE holds none; TINY/LARGE accumulate a
+     * homogeneous batch described by batchBytes/batchCount. A small iov never opens a batch (it
+     * is emitted in place as a single DIRECT batch). Flushing writes the exclusive end index of
+     * the open batch and resets the accumulators (invariant: a closed batch leaves them zero). */
+    enum class BatchState : uint8_t {
+        IDLE,
+        TINY,
+        LARGE,
+    };
+    BatchState state = BatchState::IDLE;
+    size_t batchBytes = 0;
+    size_t batchCount = 0;
+
+    /* Tiny flush: one accumulated iov becomes DIRECT, several become INLINE. */
+    const auto flushTiny = [&](int16_t endPos) noexcept {
+        plan.Append(endPos, batchCount == 1 ? TxBatchType::DIRECT : TxBatchType::INLINE,
+                    static_cast<uint32_t>(batchBytes));
+        batchBytes = 0;
+        batchCount = 0;
+    };
+    /* Large flush: always LARGE. */
+    const auto flushLarge = [&](int16_t endPos) noexcept {
+        plan.Append(endPos, TxBatchType::LARGE, static_cast<uint32_t>(batchBytes));
+        batchBytes = 0;
+        batchCount = 0;
+    };
+
+    for (int i = 0; i < iovcnt; ++i) {
+        const size_t len = iov[i].iov_len;
+        plan.total_bytes += len;
+
+        if (len <= tinyMax) {
+            /* tiny: join the open tiny batch while it fits a page, else cut before this iov */
+            if (state == BatchState::TINY) {
+                if (batchBytes + len <= tinyCap) {
+                    batchBytes += len;
+                    ++batchCount;
+                } else {
+                    flushTiny(static_cast<int16_t>(i));
+                    batchBytes = len;
+                    batchCount = 1;
+                }
+            } else {
+                if (state == BatchState::LARGE) {
+                    flushLarge(static_cast<int16_t>(i));
+                }
+                state = BatchState::TINY;
+                batchBytes = len;
+                batchCount = 1;
+            }
+        } else if (len <= smallMax) {
+            /* small: close any open batch, then emit this iov alone as DIRECT */
+            if (state == BatchState::TINY) {
+                flushTiny(static_cast<int16_t>(i));
+            } else if (state == BatchState::LARGE) {
+                flushLarge(static_cast<int16_t>(i));
+            }
+            state = BatchState::IDLE;
+            plan.Append(static_cast<int16_t>(i + 1), TxBatchType::DIRECT, static_cast<uint32_t>(len));
+        } else {
+            /* large: join the open large batch until it reaches the iov-count cap, else cut */
+            if (state == BatchState::LARGE) {
+                if (batchCount >= largeLimit) {
+                    flushLarge(static_cast<int16_t>(i));
+                    batchBytes = len;
+                    batchCount = 1;
+                } else {
+                    batchBytes += len;
+                    ++batchCount;
+                }
+            } else {
+                if (state == BatchState::TINY) {
+                    flushTiny(static_cast<int16_t>(i));
+                }
+                state = BatchState::LARGE;
+                batchBytes = len;
+                batchCount = 1;
+            }
+        }
+    }
+
+    /* Tail flush: an open batch always holds at least one valid iov, no empty-interval risk */
+    if (state == BatchState::TINY) {
+        flushTiny(static_cast<int16_t>(iovcnt));
+    } else if (state == BatchState::LARGE) {
+        flushLarge(static_cast<int16_t>(iovcnt));
     }
     PROF_END(_URMA_TX_PLAN_THRESHOLD, true);
     return true;

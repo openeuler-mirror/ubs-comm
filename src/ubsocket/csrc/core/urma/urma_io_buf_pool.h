@@ -89,6 +89,12 @@ public:
     uintptr_t get_local_start_addr() const noexcept;
     uintptr_t get_mini_block_head(uintptr_t addr) const noexcept;
     uint32_t get_mini_block_size() const noexcept;
+    /* Map between a mini-block head address and its pool-relative index (index = (head -
+     * local_start) / mini_block_size). The index fits SenderCRContext.direct.mini_block (21 bits
+     * covers a 128GB pool of 64KB blocks). Callers must ensure the address is a mini-block head
+     * (get_mini_block_head) inside the pool. */
+    uint32_t get_mini_block_index(uintptr_t block_head) const noexcept;
+    uintptr_t get_mini_block_head_by_index(uint32_t index) const noexcept;
     uint32_t get_block_size() const noexcept;
     bool InRange(uintptr_t address, uint64_t size) noexcept;
     urma_target_seg_t *get_local_target_seg(UrmaContextPtr ctx, uintptr_t ptr) const noexcept;
@@ -152,6 +158,16 @@ ALWAYS_INLINE uint32_t UrmaIoBufferPool::get_block_size() const noexcept
 {
     return static_cast<uint32_t>(options_.block_size_mb) << 20;
     ;
+}
+
+ALWAYS_INLINE uint32_t UrmaIoBufferPool::get_mini_block_index(uintptr_t block_head) const noexcept
+{
+    return static_cast<uint32_t>((block_head - local_start_addr_) / get_mini_block_size());
+}
+
+ALWAYS_INLINE uintptr_t UrmaIoBufferPool::get_mini_block_head_by_index(uint32_t index) const noexcept
+{
+    return local_start_addr_ + static_cast<uintptr_t>(index) * get_mini_block_size();
 }
 
 /* Whether [address, address + size) falls inside the registered buffer pool; callers use it

@@ -25,9 +25,10 @@ class DataTxPreprocess;
 
 /* Batch send type: carried by each plan entry; the executor dispatches on it */
 enum class TxBatchType : uint8_t {
-    INLINE = 0, /* Small path: ctrl header + payload copied inline into send_buf, WRITE_IN_BAND (WriteInline) */
-    LARGE = 1,  /* Large path: page-buffer descriptors + PRE_WRITE, receiver pulls via RDMA READ (WriteLargePath) */
-    COMPOSE = 2 /* Compose batch: one PRE_WRITE_COMPOSE message mixing inline tiny IO and page-buffer large IO */
+    INLINE = 0,  /* Small path: ctrl header + payload copied inline into send_buf, WRITE_IN_BAND (WriteInline) */
+    LARGE = 1,   /* Large path: page-buffer descriptors + PRE_WRITE, receiver pulls via RDMA READ (WriteLargePath) */
+    COMPOSE = 2, /* Compose batch: one PRE_WRITE_COMPOSE message mixing inline tiny IO and page-buffer large IO */
+    DIRECT = 3   /* Single pool-backed iov sent zero-copy via SEND_WITH_IMM, no UrmaMessageHead (SendDirect) */
 };
 
 /*
@@ -148,6 +149,14 @@ public:
     }
 
     bool Build(const struct iovec *iov, int iovcnt, TxPlan &plan) noexcept override;
+
+    /*
+     * Shared conn-buf plan: three-tier (tiny/small/large) state machine. tiny iovs merge into an
+     * INLINE batch capped at one 4K page (a lone tiny goes DIRECT); each small iov (2K, 20K] is
+     * emitted alone as DIRECT; large iovs (>20K) batch by iov count only. Entry-by-entry rules are
+     * documented at the definition.
+     */
+    bool BuildForSharedConnBuf(const struct iovec *iov, int iovcnt, TxPlan &plan) noexcept;
 
 private:
     ThresholdTxPlanBuilder() = default;

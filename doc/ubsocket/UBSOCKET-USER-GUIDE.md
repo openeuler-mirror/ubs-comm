@@ -82,7 +82,7 @@ int epoll_wait(int epfd, struct epoll_event *events, int maxevents, int timeout)
 | UBS_OPT_LINK_HANDSHAKE_ENABLE        | UB 通信建链握手模式：true=UB 优化链路握手，false=TFO 握手                      | false, true                                                                                                                                                             | true              | 否                                  |
 | UBS_CONNECTS_MODE | 建链模式（server/client 共用一档）：sync=两侧同步建链；half_async=server 半异步线程池（client 不支持半异步，回退同步）；full_async=server 全异步 reactor + client 全异步 connect | sync\|half_async\|full_async | full_async | 否 |
 | UBS_CONNECTS_POLL_THREAD_NUM | 统一建链线程数，半异步线程池与全异步建链分发器共用 | [1, 4294967295] | 1 | 否 |
-| UBS_TX_PLAN_MODE | 发送计划（tx plan builder）选择策略：threshold=阈值分批（小包内联、大包走 PRE_WRITE）；merge=按 mini block 合并后走大IO；compose=单条消息混合内联小IO与 PageBuffer 大IO；auto=按 iov 尺寸分布自动选择。固定值模式下不再按分布调整。开发调试项。 | threshold\|merge\|compose\|auto | auto | 否 |
+| UBS_TX_PLAN_MODE | 发送计划（tx plan builder）选择策略：threshold=阈值分批（小包内联、大包走 PRE_WRITE）；merge=按 mini block 合并后走大IO；compose=单条消息混合内联小IO与 PageBuffer 大IO；auto=按 iov 尺寸分布自动选择。固定值模式下不再按分布调整。开发调试项。 | threshold\|merge\|compose\|auto | threshold | 否 |
 | UBS_WRITE_LARGE_THRESHOLD | 在一次writev发送时，不是将所有的大包iov一起发送，而是分批发送。该值控制每批的大包数量。 | [0, 1024] | 64 | 否 |
 | UBS_WRITE_SMALL_THRESHOLD | 在一次writev发送时，最多合并到同一批（INLINE 小包）的小 IO iov 个数；再加入一个就会超过该值，则当前 iov 起新的一批。开发调试项。 | [1, 32] | 16 | 否 |
 | UBS_COMPOSE_MAX_SEND_BUF_UNITS | Compose 单条 PRE_WRITE_COMPOSE 消息占用 send_buf 的上限（1 unit = 128B），超出则拆成多条消息。开发调试项。 | [1, 511] | 8 | 否 |

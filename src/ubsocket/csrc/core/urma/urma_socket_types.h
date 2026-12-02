@@ -72,13 +72,14 @@ inline urma_tp_type_t UrmaTpTypeOf(ub_trans_mode mode) noexcept
  * user_ctx field. The receiver uses it to dispatch the correct CQE handler upon operation completion.
  */
 enum OneSideSenderType : uint8_t {
-    CTRL_DATA_REQUEST = 1, /* write-in-band: inline-data RDMA WRITE_IMM CQE */
-    CTRL_DATA_RESPONSE,    /* post-write: response to a PRE_WRITE or inline-data ack */
-    READ_DATA_REQUEST,     /* pre-write large IO: RDMA READ completion, data now in local blocks */
-    CLOSE_NOTIFY,          /* pending-close hold: CLOSE WR flushed to peer, may release the held socket */
-    SHUTDOWN_NOTIFY,       /* SHUT_WR half-close: SHUTDOWN WR flushed, release the ctrl slot (socket stays alive) */
-    KEEP_ALIVE_PROBE,      /* probe message for check health status of the connection */
-    CTRL_DATA_INLINE = 7,  /* shared small-IO SEND completion; seq_no carries send_buf buf_id */
+    CTRL_DATA_REQUEST = 1,   /* write-in-band: inline-data RDMA WRITE_IMM CQE */
+    CTRL_DATA_RESPONSE,      /* post-write: response to a PRE_WRITE or inline-data ack */
+    READ_DATA_REQUEST,       /* pre-write large IO: RDMA READ completion, data now in local blocks */
+    CLOSE_NOTIFY,            /* pending-close hold: CLOSE WR flushed to peer, may release the held socket */
+    SHUTDOWN_NOTIFY,         /* SHUT_WR half-close: SHUTDOWN WR flushed, release the ctrl slot (socket stays alive) */
+    KEEP_ALIVE_PROBE,        /* probe message for check health status of the connection */
+    CTRL_DATA_INLINE = 7,    /* shared small-IO SEND completion; seq_no carries send_buf buf_id */
+    DIRECT_DATA_REQUEST = 8, /* DIRECT zero-copy SEND completion; mini_block carries the pool block index */
 };
 
 /* On-wire sequence_no is 23 bits (UrmaMessageHead); the RX side keeps a 64-bit logical
@@ -95,35 +96,53 @@ constexpr uint64_t URMA_SEQ_WIRE_HALF = URMA_SEQ_WIRE_MOD / 2;
  * stored in the URMA completion record's user_ctx field. When a CQE is polled, the receiver
  * decodes user_ctx via this union to locate the corresponding connection and dispatch the handler.
  *
- * Bit layout:
- *   type    [ 0: 3]  4 bits  — OneSideSenderType
- *   seq_no  [ 4:26] 23 bits  — low 23 bits of seq_gen_, same width as the on-wire
- *                              UrmaMessageHead::sequence_no; RX re-expands it with RecoverSeqNo
- *                              before matching the 64-bit slot sequence.
- *   fd      [27:46] 20 bits  — socket file descriptor
- *   gen     [47:54]  8 bits  — socket fd generation (低 8 位): fd 复用后新旧 socket 世代不同,
- *                              CQE 分发时据此识别并丢弃上一连接的晚到 CQE
- *   rsvd    [55:63]  9 bits  — padding, must be 0
+ * Bit layout (both views are 64 bits total, so the union stays one word):
+ *   comm view:
+ *     type    [ 0: 4]  5 bits  — OneSideSenderType
+ *     seq_no  [ 5:27] 23 bits  — low 23 bits of seq_gen_, same width as the on-wire
+ *                                UrmaMessageHead::sequence_no; RX re-expands it with RecoverSeqNo
+ *                                before matching the 64-bit slot sequence.
+ *     fd      [28:47] 20 bits  — socket file descriptor
+ *     gen     [48:55]  8 bits  — socket fd generation (低 8 位): fd 复用后新旧 socket 世代不同,
+ *                                CQE 分发时据此识别并丢弃上一连接的晚到 CQE
+ *     rsvd    [56:63]  8 bits  — padding, must be 0
+ *   direct view (DIRECT zero-copy SEND completion):
+ *     type       [ 0: 4]  5 bits  — OneSideSenderType (DIRECT_DATA_REQUEST)
+ *     mini_block [ 5:25] 21 bits  — pool mini-block index (relative to the pool base),
+ *                                    enough for up to 128GB / 64KB = 2^21 blocks
+ *     reserved   [26:63] 38 bits  — padding, must be 0
  */
 union SenderCRContext {
     struct {
-        uint64_t type : 4;    /* operation type (OneSideSenderType) */
+        uint64_t type : 5;    /* operation type (OneSideSenderType) */
         uint64_t seq_no : 23; /* low URMA_SEQ_WIRE_BITS of the message sequence number */
         uint64_t fd : 20;     /* socket file descriptor */
         uint64_t gen : 8;     /* socket fd generation, stamped from UrmaSocket::CqeGeneration() */
-        uint64_t rsvd : 9;    /* padding, must be 0 */
-    };
+        uint64_t rsvd : 8;    /* padding, must be 0 */
+    } comm;
+    struct {
+        uint64_t type : 5;        /* operation type (OneSideSenderType) */
+        uint64_t mini_block : 21; /* pool mini-block index carried by a DIRECT message */
+        uint64_t reserved : 38;   /* padding, must be 0 */
+    } direct;
     uint64_t value;
 
     SenderCRContext(uint64_t val = 0) noexcept : value{val} {}
     /* gen 不提供默认值: 漏盖默认 0 会导致该 WR 的 CQE 被世代校验永久丢弃(连接挂死),
      * 必须显式传参 —— 无世代校验路径(如 CLOSE_NOTIFY 的 pending-close 分发)传 0 即可 */
-    SenderCRContext(OneSideSenderType t, uint64_t seq, int fd_in, uint8_t gen_in) noexcept
-        : type(t),
-          seq_no{seq},
-          fd{static_cast<uint64_t>(fd_in)},
-          gen{gen_in}
+    SenderCRContext(OneSideSenderType t, uint64_t seq, int fd_in, uint8_t gen_in) noexcept : comm{}
     {
+        comm.type = t;
+        comm.seq_no = seq;
+        comm.fd = static_cast<uint64_t>(fd_in);
+        comm.gen = gen_in;
+    }
+    /* DIRECT completion: no socket routing, only the pool mini-block index is needed so the
+     * sender CQE handler can locate the Block and drop one reference. */
+    SenderCRContext(OneSideSenderType t, uint32_t block_index) noexcept : direct{}
+    {
+        direct.type = t;
+        direct.mini_block = block_index;
     }
 };
 
@@ -209,6 +228,8 @@ enum IOOpcode : uint8_t {
     KEEP_ALIVE = 6,        /* keep alive probe msg */
     KEEP_ALIVE_ACK = 7,    /* ack for keep alive probe msg */
     PRE_WRITE_COMPOSE = 8,
+    DIRECT_SEND = 9,     /* DIRECT zero-copy SEND: no UrmaMessageHead, routing/framing carried in imm */
+    POOL_DATA_BLOCK = 10 /* local-only RX marker: pool page (DIRECT/INLINE) materialized as a Block chain */
 };
 
 inline bool IsCtrlOpcode(uint64_t opcode) noexcept
@@ -350,7 +371,14 @@ struct UrmaCtrlMessage {
         UrmaMessageInlineBody small_io;
     };
 };
-constexpr uint32_t URMA_INLINE_MESSAGE_CTRL_COST = sizeof(UrmaMessageHead);
+constexpr uint32_t URMA_INLINE_BLOCK_HEAD_SIZE =
+    32U; /* sizeof(ubs::Block); see static_assert in urma_data_rx_ops.cpp */
+/* Inline payload offset. The 24-byte UrmaMessageHead is followed by an 8-byte pad so the payload
+ * starts at sizeof(Block): the receiver overwrites [0,32) with a valid Block and hands the page to
+ * the upper layer via the same zero-copy path as DIRECT. */
+constexpr uint32_t URMA_INLINE_MESSAGE_CTRL_COST = URMA_INLINE_BLOCK_HEAD_SIZE;
+static_assert(sizeof(UrmaMessageHead) <= URMA_INLINE_MESSAGE_CTRL_COST,
+              "inline payload offset must cover UrmaMessageHead");
 
 /* Round a byte count up to a whole multiple of `unit`: the single arithmetic form behind
  * every ring allocation size and transfer-length computation. Both arguments are fully
@@ -547,9 +575,10 @@ using UrmaCqeHandler = std::function<Result(uint32_t flags, int cr_count, urma_c
  * (MPSCRingQueue<uint64_t>).
  */
 enum class EpollDispatchCommandType : uint16_t {
-    DATA_REACHED,       /**< dedicate conn-buf: imm_data; forwarded to UrmaRxOps::ProcessDataReached */
-    DATA_REACHED_POOL,  /**< shared conn-buf: ReceiverCRContext; forwarded to UrmaRxOps::ProcessDataReached */
-    DATA_READ_FINISHED, /**< RDMA READ completed (seq_no); forwarded to UrmaRxOps::ProcessDataReadFinished */
+    DATA_REACHED,             /**< dedicate conn-buf: imm_data; forwarded to UrmaRxOps::ProcessDataReached */
+    DATA_REACHED_POOL,        /**< shared conn-buf: ReceiverCRContext; forwarded to UrmaRxOps::ProcessDataReached */
+    DATA_READ_FINISHED,       /**< RDMA READ completed (seq_no); forwarded to UrmaRxOps::ProcessDataReadFinished */
+    DATA_REACHED_POOL_DIRECT, /**< shared conn-buf DIRECT: recv_ctx + seq + length, no header in the page */
 };
 
 /**
@@ -571,6 +600,21 @@ union EpollDispatchCommandUnion {
         uint64_t command : 2; /* bits 62-63: EpollDispatchCommandType */
     } data_reached;
 
+    /* DATA_REACHED_POOL (INLINE) reuses bit 24 of the imm word to flag that the poller already
+     * reposted a fresh page and the received page is now owned by the slot (built into a Block). */
+    static constexpr uint64_t DATA_REACHED_POOL_REPOSTED_BIT = 1ULL << 24;
+
+    /* DATA_REACHED_POOL_DIRECT: the DIRECT page carries raw payload (no UrmaMessageHead), so the
+     * drain side needs the wire seq and the payload length carried alongside the recv page. */
+    struct {
+        uint64_t recv_ctx : 24; /* bits 0-23: ReceiverCRContext low 24 bits (use_buf/jfr/buf) */
+        uint64_t seq : 15;      /* bits 24-38: DIRECT wire seq (imm.ubsocket.seq) */
+        uint64_t len : 13;      /* bits 39-51: payload length (<= 4K page) */
+        uint64_t reposted : 1;  /* bit 52: poller already reposted a fresh page; slot owns the old one */
+        uint64_t reserved : 9;  /* bits 53-61: must be 0 */
+        uint64_t command : 2;   /* bits 62-63: EpollDispatchCommandType */
+    } pool_direct;
+
     struct {
         uint64_t seq_no : 32;   /* bits 0-31: message sequence number */
         uint64_t reserved : 30; /* bits 32-61: must be 0 */
@@ -589,11 +633,24 @@ union EpollDispatchCommandUnion {
         return cmd;
     }
 
-    static EpollDispatchCommandUnion MakeDataReachedPool(ReceiverCRContext recv_ctx) noexcept
+    static EpollDispatchCommandUnion MakeDataReachedPool(ReceiverCRContext recv_ctx, bool reposted = false) noexcept
     {
         EpollDispatchCommandUnion cmd;
-        cmd.data_reached.imm = recv_ctx.value;
+        cmd.data_reached.imm = (recv_ctx.value & 0xFFFFFFULL) | (reposted ? DATA_REACHED_POOL_REPOSTED_BIT : 0ULL);
         cmd.data_reached.command = static_cast<uint64_t>(EpollDispatchCommandType::DATA_REACHED_POOL);
+        return cmd;
+    }
+
+    static EpollDispatchCommandUnion MakeDataReachedPoolDirect(ReceiverCRContext recv_ctx, uint16_t seq, uint16_t len,
+                                                               bool reposted = false) noexcept
+    {
+        EpollDispatchCommandUnion cmd;
+        cmd.pool_direct.recv_ctx = recv_ctx.value & 0xFFFFFFULL;
+        cmd.pool_direct.seq = seq;
+        cmd.pool_direct.len = (len > 0x1FFFU) ? 0x1FFFU : len;
+        cmd.pool_direct.reposted = reposted ? 1U : 0U;
+        cmd.pool_direct.reserved = 0;
+        cmd.pool_direct.command = static_cast<uint64_t>(EpollDispatchCommandType::DATA_REACHED_POOL_DIRECT);
         return cmd;
     }
 
@@ -624,7 +681,29 @@ union EpollDispatchCommandUnion {
     /* Valid when Type() == DATA_REACHED_POOL. */
     ReceiverCRContext RecvCtx() const noexcept
     {
-        return ReceiverCRContext{data_reached.imm};
+        return ReceiverCRContext{data_reached.imm & 0xFFFFFFULL};
+    }
+    bool PoolReposted() const noexcept
+    {
+        return (data_reached.imm & DATA_REACHED_POOL_REPOSTED_BIT) != 0;
+    }
+
+    /* Valid when Type() == DATA_REACHED_POOL_DIRECT. */
+    ReceiverCRContext PoolDirectRecvCtx() const noexcept
+    {
+        return ReceiverCRContext{pool_direct.recv_ctx};
+    }
+    uint16_t PoolDirectSeq() const noexcept
+    {
+        return static_cast<uint16_t>(pool_direct.seq);
+    }
+    uint16_t PoolDirectLen() const noexcept
+    {
+        return static_cast<uint16_t>(pool_direct.len);
+    }
+    bool PoolDirectReposted() const noexcept
+    {
+        return pool_direct.reposted != 0;
     }
 
     /* Valid when Type() == DATA_READ_FINISHED. */
