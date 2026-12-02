@@ -1090,9 +1090,62 @@ void UrmaBackend::HandleErrorCqe(urma_cr_t *cr)
 Result UrmaBackend::HandleCqe(uint32_t flags, int cr_count, urma_cr_t *cr)
 {
     (void)flags;
+
+    constexpr uint32_t SOCKET_CACHE_SLOTS = 4;
+    constexpr uint32_t SOCKET_CACHE_MASK = SOCKET_CACHE_SLOTS - 1U;
+    int cached_fds[SOCKET_CACHE_SLOTS] = {-1, -1, -1, -1};
+    SocketPtr cached_socks[SOCKET_CACHE_SLOTS];
+    auto lookup_socket = [&](int fd) -> const SocketPtr & {
+        const uint32_t slot = static_cast<uint32_t>(fd) & SOCKET_CACHE_MASK;
+        if (cached_fds[slot] != fd || cached_socks[slot] == nullptr) {
+            cached_socks[slot] = ArraySet<Socket>::GetInstance().GetItem(fd);
+            cached_fds[slot] = (cached_socks[slot] != nullptr) ? fd : -1;
+        }
+        return cached_socks[slot];
+    };
+    auto invalidate_cache = [&](int fd) {
+        const uint32_t slot = static_cast<uint32_t>(fd) & SOCKET_CACHE_MASK;
+        if (cached_fds[slot] == fd) {
+            cached_fds[slot] = -1;
+            cached_socks[slot] = nullptr;
+        }
+    };
+    auto clear_cache = [&]() {
+        for (uint32_t s = 0; s < SOCKET_CACHE_SLOTS; ++s) {
+            cached_fds[s] = -1;
+            cached_socks[s] = nullptr;
+        }
+    };
+
+    constexpr uint32_t MAX_BATCH_NOTIFY_SOCKS = 32;
+    SocketPtr notify_socks[MAX_BATCH_NOTIFY_SOCKS];
+    uint32_t notify_cnt = 0;
+    auto flush_readable_notifies = [&]() {
+        for (uint32_t n = 0; n < notify_cnt; ++n) {
+            RefStaticCastToRaw<UrmaSocket>(notify_socks[n])->NotifySocketReadable();
+            notify_socks[n] = nullptr;
+        }
+        notify_cnt = 0;
+    };
+    auto record_readable = [&](const SocketPtr &sock) {
+        if (notify_cnt > 0 && notify_socks[notify_cnt - 1].Get() == sock.Get()) {
+            return;
+        }
+        for (uint32_t n = 0; n < notify_cnt; ++n) {
+            if (notify_socks[n].Get() == sock.Get()) {
+                return;
+            }
+        }
+        if (UNLIKELY(notify_cnt >= MAX_BATCH_NOTIFY_SOCKS)) {
+            flush_readable_notifies();
+        }
+        notify_socks[notify_cnt++] = sock;
+    };
+
     for (auto i = 0; i < cr_count; i++) {
         if (cr[i].status != URMA_CR_SUCCESS) {
             HandleErrorCqe(&cr[i]);
+            clear_cache();
             continue;
         }
 
@@ -1102,13 +1155,14 @@ Result UrmaBackend::HandleCqe(uint32_t flags, int cr_count, urma_cr_t *cr)
                 if (cr_context.type == CLOSE_NOTIFY) {
                     /* pending-close hold: the CLOSE WR has been flushed to the peer —
                      * the held socket (fd already left ArraySet) can now be released */
+                    invalidate_cache(static_cast<int>(cr_context.fd));
                     ReleasePendingClose(cr_context.fd);
                     continue;
                 }
                 if (cr_context.type == CTRL_DATA_INLINE) {
                     const int sock_fd = static_cast<int>(cr_context.fd);
                     const auto buf_id = static_cast<uint32_t>(cr_context.seq_no);
-                    auto sock = ArraySet<Socket>::GetInstance().GetItem(sock_fd);
+                    const auto &sock = lookup_socket(sock_fd);
                     if (UNLIKELY(sock == nullptr || sock->Type() != SocketProtocol::URMA)) {
                         LogInvalidFd(sock_fd, sock.Get(), "inline_send_done");
                         continue;
@@ -1137,7 +1191,7 @@ Result UrmaBackend::HandleCqe(uint32_t flags, int cr_count, urma_cr_t *cr)
                 auto sock_fd = cr_context.fd;
                 auto seq_no = cr_context.seq_no;
                 UBS_VLOG_TRACE("send side cqe user ctx(0x%lx) socket(%d) seq_no(%u)", cr[i].user_ctx, sock_fd, seq_no);
-                auto sock = ArraySet<Socket>::GetInstance().GetItem(sock_fd);
+                const auto &sock = lookup_socket(static_cast<int>(sock_fd));
                 if (UNLIKELY(sock == nullptr || sock->Type() != SocketProtocol::URMA)) {
                     LogInvalidFd(sock_fd, sock.Get(), "read_done");
                     continue;
@@ -1174,7 +1228,7 @@ Result UrmaBackend::HandleCqe(uint32_t flags, int cr_count, urma_cr_t *cr)
                 RefillPoolRecvWr(recv_ctx);
                 continue;
             }
-            auto sock = ArraySet<Socket>::GetInstance().GetItem(fd);
+            const auto &sock = lookup_socket(fd);
             if (UNLIKELY(sock == nullptr || sock->Type() != SocketProtocol::URMA)) {
                 LogInvalidFd(fd, sock.Get(), "recv_imm");
                 RefillPoolRecvWr(recv_ctx);
@@ -1213,7 +1267,7 @@ Result UrmaBackend::HandleCqe(uint32_t flags, int cr_count, urma_cr_t *cr)
                 if (recv_ctx.with_buf.use_buf != 0) {
                     res = rx_path->OnDataCqe(*rx_ops, sock, imm, recv_ctx, 0);
                     if (LIKELY(res == UBS_OK)) {
-                        urma_sock->NotifySocketReadable();
+                        record_readable(sock);
                     } else if (UNLIKELY(res != UBS_LATER_SEQ && res != UBS_DEFERRED)) {
                         UBS_VLOG_ERR("socket fd(%d) process shared data cqe failed: %d", fd, res);
                     }
@@ -1240,6 +1294,7 @@ Result UrmaBackend::HandleCqe(uint32_t flags, int cr_count, urma_cr_t *cr)
             // TODO: other opcode
         }
     }
+    flush_readable_notifies();
     /* This thread just processed CQEs: opportunistically drain the parked READ chains
      * owned by this thread (the POLLER-mode batch-tail driver). */
     UrmaFcRxCreditLimiter::Instance().DrainOwnThread();

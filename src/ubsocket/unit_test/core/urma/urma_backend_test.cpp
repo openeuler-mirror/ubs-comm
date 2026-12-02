@@ -953,3 +953,33 @@ TEST_F(UrmaBackendTest, ContextPoolUninitReleasesStoredPool)
     backend_->UnInitContextPool();
     EXPECT_EQ(nullptr, backend_->context_pool_.Get());
 }
+
+TEST_F(UrmaBackendTest, HandleCqe_SameFdReadDoneBatch_UsesSocketCache)
+{
+    constexpr int fd = 777;
+    auto urmaSocket = MakeRef<UrmaSocket>(fd);
+    urmaSocket->event_fd_ = -1;
+    auto *dummyJetty = static_cast<UrmaJetty *>(malloc(sizeof(UrmaJetty)));
+    memset(dummyJetty, 0, sizeof(UrmaJetty));
+    dummyJetty->ref_count_ = 1;
+    auto dedicatedJetty = MakeRef<UrmaDedicatedJetty>(UrmaJettyPtr(dummyJetty));
+    urmaSocket->jetty_ = RefStaticCast<UrmaAbstractJetty, UrmaDedicatedJetty>(dedicatedJetty);
+    SocketPtr socket = RefConvert<UrmaSocket, Socket>(urmaSocket);
+    ArraySet<Socket>::GetInstance().OverrideItem(fd, socket.Get());
+
+    MOCKER_CPP(&UrmaSocket::DataReadFinished).expects(exactly(4));
+
+    urma_cr_t crs[4]{};
+    for (int i = 0; i < 4; ++i) {
+        crs[i].status = URMA_CR_SUCCESS;
+        crs[i].flag.bs.s_r = 0;
+        crs[i].user_ctx = SenderCRContext{READ_DATA_REQUEST, static_cast<uint32_t>(i + 1), fd,
+                                          urmaSocket->CqeGeneration()}
+                             .value;
+    }
+    EXPECT_EQ(UBS_OK, backend_->HandleCqe(0, 4, crs));
+
+    urmaSocket->jetty_ = nullptr;
+    dedicatedJetty = nullptr;
+    free(dummyJetty);
+}
