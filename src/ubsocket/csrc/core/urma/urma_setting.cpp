@@ -403,6 +403,14 @@ Result UrmaSetting::LoadEnv()
     if (GS::GetEnvAndValidate(ENV_URMA_POLL_BATCH_SIZE, int64_env_value)) {
         UBS_POLL_BATCH_COUNT = static_cast<uint32_t>(int64_env_value);
     }
+    /* Shared conn-buf mode always plans via ThresholdTxPlanBuilder (which dispatches to
+     * BuildForSharedConnBuf); AUTO's per-iov-size compose/merge selection does not apply there,
+     * so pin AUTO to THRESHOLD once the final mode flags are known. */
+    if (UBS_CONNECTS_BUF_SHARED_ENABLE && UBS_JETTY_POOL_MODE == JETTY_TYPE_SHARED &&
+        UBS_TX_PLAN_MODE == TxPlanMode::AUTO) {
+        UBS_TX_PLAN_MODE = TxPlanMode::THRESHOLD;
+        UBS_VLOG_INFO("shared conn-buf: force UBS_TX_PLAN_MODE=AUTO to THRESHOLD");
+    }
     return UBS_OK;
 }
 } // namespace urma
