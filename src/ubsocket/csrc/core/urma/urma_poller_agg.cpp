@@ -593,7 +593,7 @@ Result UrmaSharedJfcAggPollerWithThread::DrainCqes(urma_jfc_t **ev_jfc, uint32_t
             if (((++idle_rounds & 3U) == 0U) && (ubsocket_get_timeNs() - idle_start_ns >= budget_ns)) {
                 break;
             }
-            PollerCpuYield();
+            // PollerCpuYield();
         }
 
         RearmJfcs(ev_jfc, jfc_cnt);
