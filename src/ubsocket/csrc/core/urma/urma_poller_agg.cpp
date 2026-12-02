@@ -25,6 +25,8 @@ constexpr uint32_t WAKEUP_BUF_SIZE = 64;
 constexpr uint32_t WAKEUP_BUF_ALIGN = 4096;
 constexpr uint32_t WAKEUP_QUEUE_DEPTH = 16;
 
+/* Hint the CPU during idle spin (pause/yield). Kept for heavy-load / SMT-friendly
+ * busy-poll; the DrainCqes call site is commented out for now to keep poll density. */
 ALWAYS_INLINE void PollerCpuYield() noexcept
 {
 #if defined(__aarch64__)
@@ -595,6 +597,8 @@ Result UrmaSharedJfcAggPollerWithThread::DrainCqes(urma_jfc_t **ev_jfc, uint32_t
             if (((++idle_rounds & 3U) == 0U) && (ubsocket_get_timeNs() - idle_start_ns >= budget_ns)) {
                 break;
             }
+            /* Heavy load / shared-core: re-enable PollerCpuYield() to ease SMT contention.
+             * Left off for now so the spin window keeps max poll density. */
             // PollerCpuYield();
         }
 
