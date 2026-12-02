@@ -57,6 +57,34 @@ cc_library(
     visibility = ["//visibility:public"],
 )
 
+# Release metadata (Bazel build stamping): generate build_stamp.h from the workspace status file.
+# tools/workspace_status.sh (the --workspace_status_command in .bazelrc) emits two STABLE_ keys:
+#   STABLE_GIT_COMMIT -> UBS_GIT_LAST_COMMIT (bare token, stringified twice through UBS_XSTR)
+#   STABLE_BUILD_TIME -> UBS_BUILD_TIME (string literal)
+# Without a status script neither macro is generated and the #ifndef fallbacks in
+# ubsocket_version.h apply (unknown / compile-time timestamp).
+# stamp = True makes this genrule depend on bazel-out/stable-status.txt and volatile-status.txt.
+genrule(
+    name = "generate_ubs_build_stamp",
+    outs = ["build_stamp.h"],
+    stamp = True,
+    cmd = "{ " +
+          "echo '#ifndef UBS_COMM_BUILD_STAMP_H'; " +
+          "echo '#define UBS_COMM_BUILD_STAMP_H'; " +
+          "sed -nE 's/^STABLE_GIT_COMMIT (.*)/#define UBS_GIT_LAST_COMMIT \\1/p' bazel-out/stable-status.txt; " +
+          "sed -nE 's/^STABLE_BUILD_TIME (.*)/#define UBS_BUILD_TIME \"\\1\"/p' bazel-out/stable-status.txt; " +
+          "echo '#endif // UBS_COMM_BUILD_STAMP_H'; } > $@",
+)
+
+# Expose the generated header through the virtual include path ubs_build_stamp/build_stamp.h,
+# so that every consumer uses the same include spelling regardless of its package.
+cc_library(
+    name = "ubs_build_stamp",
+    hdrs = [":generate_ubs_build_stamp"],
+    include_prefix = "ubs_build_stamp",
+    visibility = ["//visibility:public"],
+)
+
 cc_binary(
     name = "libubsocket.so",
     srcs = glob([
@@ -96,6 +124,9 @@ cc_library(
 
     # 对外公开的.h文件
     hdrs = glob(["ubsocket/include/*.h"]),
+    # Only csrc/common/ubsocket_version.cpp includes the generated build_stamp.h, so a new
+    # release timestamp recompiles just that TU plus the link, with no library-wide rebuild.
+    local_defines = ["UBS_USE_BUILD_STAMP"],
     copts = [
         "-D_GNU_SOURCE",
         "-DURMA_BACKEND_ENABLED",
@@ -134,6 +165,7 @@ cc_library(
     deps = [
         ":boundscheck_lib",
         ":ubsocket_version_defs",
+        ":ubs_build_stamp",
     ],
     visibility = ["//visibility:public"],
 )

@@ -279,7 +279,7 @@ void ubsocket_uninit()
 UBS_API const char *ubsocket_version()
 {
     /* log full version */
-    std::cout << "full version: " << UBS_LIB_VERSION_FULL << std::endl;
+    std::cout << "full version: " << BuildVersionFull() << std::endl;
     /* return short version */
     return UBS_LIB_VERSION;
 }

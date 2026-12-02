@@ -158,16 +158,28 @@ int EpollClient::Run()
             if (evs & (EPOLLERR | EPOLLHUP)) {
                 int err = 0;
                 socklen_t len = sizeof(err);
-                getsockopt(fd_, SOL_SOCKET, SO_ERROR, &err, &len);
+                if (ubsocket_getsockopt(fd_, SOL_SOCKET, SO_ERROR, &err, &len) < 0) {
+                    std::cout << "Error: getsockopt failed, errno: " << errno << std::endl;
+                    return -errno;
+                }
                 std::cout << "socket error: " << err << std::endl;
                 return -1;
             }
 
             if (evs & EPOLLOUT) {
                 if (!connected) {
+                    /*
+                     * ubsocket_getsockopt (not libc): once the URMA connection is established the fd
+                     * is a /dev/null placeholder and libc would answer ENOTSOCK. The library maps
+                     * SO_ERROR from the socket state for duplicated URMA fds and passes through to
+                     * libc while the fd is still a real TCP socket.
+                     */
                     int err = 0;
                     socklen_t len = sizeof(err);
-                    getsockopt(fd_, SOL_SOCKET, SO_ERROR, &err, &len);
+                    if (ubsocket_getsockopt(fd_, SOL_SOCKET, SO_ERROR, &err, &len) < 0) {
+                        std::cout << "Error: getsockopt failed, errno: " << errno << std::endl;
+                        return -errno;
+                    }
                     if (err != 0 && err != EINPROGRESS) {
                         std::cout << "connect error: " << err << std::endl;
                         return -1;

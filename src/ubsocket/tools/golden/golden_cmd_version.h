@@ -40,7 +40,9 @@ protected:
     int DoExecute() noexcept override
     {
         const std::string library_prefix = "library ";
-        std::string version = UBS_LIB_VERSION_FULL;
+        // The full version string is exported by libubsocket (ock::ubs::BuildVersionFull), so
+        // golden's own TU needs none of the build-system commit/time macros.
+        std::string version = ock::ubs::BuildVersionFull();
         if (version.compare(0, library_prefix.size(), library_prefix) == 0) {
             version.erase(0, library_prefix.size());
         }

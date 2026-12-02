@@ -1,0 +1,19 @@
+# ---------------------------------------------------------------------------
+# Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
+# ubs-comm is licensed under the Mulan PSL v2.
+#
+# Bazel release metadata (build stamping)
+#
+# The workspace status script injects the release commit and the release time into the
+# build artifacts; the build time and the commit printed by "golden -v" /
+# ubsocket_version() come from here:
+#   tools/workspace_status.sh  ->  build_stamp.h (genrule in src/BUILD.bazel)
+#   ->  ubsocket.cpp:BuildVersionFull()
+#
+# Note: the script runs once per build (git rev-parse + date, negligible cost);
+# otherwise the commit reported by "golden -v" degrades to unknown.
+# ---------------------------------------------------------------------------
+build --workspace_status_command=tools/workspace_status.sh
+
+# Keep in sync with build_bazel.sh: this repo uses WORKSPACE, bzlmod stays disabled
+build --noenable_bzlmod
