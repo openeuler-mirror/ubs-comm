@@ -243,6 +243,7 @@ clang-tidy当前有预存配置问题(no checks enabled)，hcom release build也
 
 ## Known Gotchas
 
+- **`golden -v` 的 commit/build time 从哪来**(Bazel build stamping): `UBS_LIB_VERSION_FULL` 里的 `UBS_GIT_LAST_COMMIT` / `UBS_BUILD_TIME` 由构建系统注入 —— CMake 走 `cmake/config_last_commit.cmake` 的 `add_compile_definitions`; Bazel 走 `.bazelrc` 的 `--workspace_status_command=tools/workspace_status.sh` → `src/BUILD.bazel:generate_ubs_build_stamp` genrule 生成 `build_stamp.h` → **仅** `csrc/common/ubsocket_version.cpp` 引入(`UBS_USE_BUILD_STAMP`, `local_defines`)。**绝不要把生成的 stamp 头文件挂进 `ubsocket_version.h`** — 那会让全库 TU 随每次出包时间戳变化级联重编; 现在时间戳变化只重编 1 个 TU + 重链。`golden` 通过 `ock::ubs::BuildVersionFull()`(`UBS_API`) 取全版本号, 自身 TU 不需要 stamp 宏。两个键都带 `STABLE_` 前缀, 因此参与 action key(时间戳每次变化→该 genrule 每次重跑); 若要缓存友好, 把脚本里的 `STABLE_BUILD_TIME` 改成 `BUILD_TIME`(volatile, 不 invalidate, 但会读到旧值)。`tools/workspace_status.sh` 必须保持可执行位(`100755`)。
 - CMake编译 **C++11** (`-std=c++11`) 但 `.clang-format` 设 `Standard: c++17` — 格式化用c++17规则，但代码必须兼容c++11
 - `IncludeBlocks: Preserve` 在clang-format中意味着自动排序不会重排includes；手动排序必须遵循依赖链(如 `umq_data_tx_ops.h` 必须在 `umq_buf_converter.h` 之前，因为后者用到 `umq_buf_t`)
 - `SortIncludes: true` 实际上只在Preserve块内排序，不是全局排序

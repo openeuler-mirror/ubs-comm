@@ -476,7 +476,13 @@ int SubCommandData::DataClient::HandleConnect()
 {
     int error = 0;
     socklen_t len = sizeof(error);
-    if (getsockopt(fd_, SOL_SOCKET, SO_ERROR, &error, &len) < 0) {
+    /*
+     * Must go through ubsocket_getsockopt, not libc: after the URMA connection is established the
+     * library replaces the fd with a /dev/null placeholder (dup3), so a raw libc getsockopt on that
+     * fd returns ENOTSOCK (88). ubsocket_getsockopt adapts SO_ERROR from the socket state for
+     * duplicated URMA fds and passes through to libc for plain TCP ones.
+     */
+    if (ubsocket_getsockopt(fd_, SOL_SOCKET, SO_ERROR, &error, &len) < 0) {
         std::cout << "Error: getsockopt failed, errno: " << errno << std::endl;
         return -errno;
     }
