@@ -100,7 +100,9 @@ public:
     static uint16_t UBS_POLL_BATCH_COUNT;
     static uint32_t UBS_POLLER_CQ_DEPTH;
     static bool UBS_POLLER_BUSY_POLLING;
-    /* Adaptive hybrid spin budget (us) in EventPoll DrainCqes before rearm+sleep; 0 = disabled, default 50 */
+    /* Adaptive hybrid spin budget (us) in DrainCqes before rearm+sleep; default 50.
+     * 0 disables idle spin when no READ is in flight; with READ inflight, DrainCqes still
+     * applies a 100us floor (MAX_JFC_CONTINUOUS_POLL_NS) so completions are not missed. */
     static uint32_t UBS_POLLER_SPIN_US;
     /* setting for ub buffer pool */
     static uint32_t UBS_BUF_POOL_SPACE_SIZE;

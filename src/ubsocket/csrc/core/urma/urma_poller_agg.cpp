@@ -547,6 +547,7 @@ Result UrmaSharedJfcAggPollerWithThread::DrainCqes(urma_jfc_t **ev_jfc, uint32_t
 
     const uint64_t spin_budget_ns = static_cast<uint64_t>(UrmaSetting::UBS_POLLER_SPIN_US) * 1000ULL;
     while (!stopping_) {
+        /* Timestamp of the first empty poll in this idle stretch; 0 means still busy / not timing yet. */
         uint64_t idle_start_ns = 0;
         uint32_t idle_rounds = 0;
         while (!stopping_) {
@@ -580,6 +581,7 @@ Result UrmaSharedJfcAggPollerWithThread::DrainCqes(urma_jfc_t **ev_jfc, uint32_t
             }
 
             const bool has_read_inflight = (UrmaRxReadingInflight::Counter() > 0);
+            /* UBS_POLLER_SPIN_US=0 only zeros the no-inflight path; READ inflight keeps >=100us. */
             const uint64_t budget_ns =
                 has_read_inflight ? ((spin_budget_ns > MAX_JFC_CONTINUOUS_POLL_NS) ? spin_budget_ns
                                                                                    : MAX_JFC_CONTINUOUS_POLL_NS)
