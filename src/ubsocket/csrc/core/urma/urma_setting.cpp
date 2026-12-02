@@ -65,6 +65,7 @@ const char *FlowControlModeToStr(FlowControlMode mode)
 #define ENV_UBS_FC_STAT_ENABLE "UBS_FC_STAT_ENABLE"
 #define ENV_UBS_FC_TX_CREDIT_BYTES "UBS_FC_TX_CREDIT_BYTES"
 #define ENV_UBS_FC_TX_CREDIT_SHARD_CHUNK "UBS_FC_TX_CREDIT_SHARD_CHUNK"
+#define ENV_UBS_POLLER_SPIN_US "UBS_POLLER_SPIN_US"
 
 std::string UrmaSetting::UBS_DEV_NAME = "";
 std::string UrmaSetting::UBS_DEV_EID;
@@ -83,6 +84,7 @@ uint16_t UrmaSetting::UBS_POLLER_COUNT = 1;
 uint16_t UrmaSetting::UBS_POLL_BATCH_COUNT = 32;
 uint32_t UrmaSetting::UBS_POLLER_CQ_DEPTH = 16384;
 bool UrmaSetting::UBS_POLLER_BUSY_POLLING = false;
+uint32_t UrmaSetting::UBS_POLLER_SPIN_US = 50;
 
 uint32_t UrmaSetting::UBS_BUF_POOL_SPACE_SIZE = 3;
 uint16_t UrmaSetting::UBS_BUF_INIT_SIZE_MB = 64;
@@ -175,6 +177,7 @@ void UrmaSetting::Init() noexcept
         {"UBS_EPOLL_MODE", UBS_EPOLL_MODE == POLLER ? "poller" : "epoll"},
         {"UBS_POLLER_COUNT", std::to_string(UBS_POLLER_COUNT)},
         {"UBS_POLLER_CQ_DEPTH", std::to_string(UBS_POLLER_CQ_DEPTH)},
+        {"UBS_POLLER_SPIN_US", std::to_string(UBS_POLLER_SPIN_US)},
         {ENV_UBS_BUF_SHRINK_ENABLE, UBS_BUF_SHRINK_MODE == BufShrinkMode::ENABLED ? "1" : "0"},
         {ENV_URMA_BUF_POOL_SPACE_SIZE, std::to_string(UBS_BUF_POOL_SPACE_SIZE)},
         {"UBS_CONNECTS_BUF_DEFAULT_KB", std::to_string(UBS_CONNECTS_BUF_DEFAULT_KB)},
@@ -237,7 +240,8 @@ void UrmaSetting::AddRules()
                                {ENV_URMA_JETTY_POOL_SHARED_RX_COUNT, false, 4, SHARED_RX_COUNT_MAX},
                                {ENV_UBS_CONNECTS_BUF_SHARED_ENABLE, false, 0, 1},
                                {ENV_URMA_POLL_BATCH_SIZE, false, 16, 256},
-                               {ENV_UBS_RX_DATA_QUEUE_DEPTH, false, 1, 32768}};
+                               {ENV_UBS_RX_DATA_QUEUE_DEPTH, false, 1, 32768},
+                               {ENV_UBS_POLLER_SPIN_US, false, 0, 1000}};
 
     /* str enum rules: name, required, enum */
     StrEnumRule rules_str_enum[] = {{ENV_URMA_EPOLL_HANDLE_MODE, false, "poller|epoll"},
@@ -286,6 +290,9 @@ Result UrmaSetting::LoadEnv()
     }
     if (GS::GetEnvAndValidate(ENV_URMA_POLLER_CQ_DEPTH, int64_env_value)) {
         UBS_POLLER_CQ_DEPTH = static_cast<uint32_t>(int64_env_value);
+    }
+    if (GS::GetEnvAndValidate(ENV_UBS_POLLER_SPIN_US, int64_env_value)) {
+        UBS_POLLER_SPIN_US = static_cast<uint32_t>(int64_env_value);
     }
     if (GS::GetEnvAndValidate(ENV_URMA_CONNECTS_BUF_DEFAULT_KB, int64_env_value)) {
         const uint32_t raw_kb = static_cast<uint32_t>(int64_env_value);

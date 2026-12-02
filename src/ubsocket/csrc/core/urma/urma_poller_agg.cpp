@@ -24,6 +24,19 @@ constexpr uint32_t WAKEUP_MSG_LEN = 1;
 constexpr uint32_t WAKEUP_BUF_SIZE = 64;
 constexpr uint32_t WAKEUP_BUF_ALIGN = 4096;
 constexpr uint32_t WAKEUP_QUEUE_DEPTH = 16;
+
+/* Hint the CPU during idle spin (pause/yield). Kept for heavy-load / SMT-friendly
+ * busy-poll; the DrainCqes call site is commented out for now to keep poll density. */
+ALWAYS_INLINE void PollerCpuYield() noexcept
+{
+#if defined(__aarch64__)
+    asm volatile("yield" ::: "memory");
+#elif defined(__x86_64__)
+    asm volatile("pause" ::: "memory");
+#else
+    std::this_thread::yield();
+#endif
+}
 } // namespace
 
 Result UrmaDedicatedJfcAggPoller::Start(const UrmaAppPollerStartOptions &options) noexcept
@@ -534,29 +547,78 @@ Result UrmaSharedJfcAggPollerWithThread::DrainCqes(urma_jfc_t **ev_jfc, uint32_t
      * wake may be armed from this point on. */
     wake_in_flight_.store(false, std::memory_order_release);
 
-    const uint64_t jfc_deadline_ns = ubsocket_get_timeNs();
+    const uint64_t spin_budget_ns = static_cast<uint64_t>(UrmaSetting::UBS_POLLER_SPIN_US) * 1000ULL;
     while (!stopping_) {
-        bool finish = true;
+        /* Timestamp of the first empty poll in this idle stretch; 0 means still busy / not timing yet. */
+        uint64_t idle_start_ns = 0;
+        uint32_t idle_rounds = 0;
+        while (!stopping_) {
+            bool any_progress = false;
+            for (uint32_t i = 0; i < jfc_cnt; ++i) {
+                if (UNLIKELY(ev_jfc[i] == nullptr)) {
+                    continue;
+                }
+                auto cnt = UrmaApi::urma_poll_jfc(ev_jfc[i], POLL_BATCH_SIZE, crs);
+                if (UNLIKELY(cnt < 0)) {
+                    UBS_VLOG_ERR("[URMA_API] poll jfc failed return: %d", cnt);
+                    RearmJfcs(ev_jfc, jfc_cnt);
+                    UrmaRxReadingInflight::Reset();
+                    return UBS_ERROR;
+                }
+                if (cnt == 0) {
+                    continue;
+                }
+                any_progress = true;
+                auto result = cqe_handler_(0, cnt, crs);
+#ifdef UBS_LOG_TRACE_ENABLED
+                UBS_VLOG_TRACE("cqe handler processed (%d) and return %d, continue polling", cnt, result);
+#else
+                (void)result;
+#endif
+            }
+            if (any_progress) {
+                idle_start_ns = 0;
+                idle_rounds = 0;
+                continue;
+            }
+
+            const bool has_read_inflight = (UrmaRxReadingInflight::Counter() > 0);
+            /* UBS_POLLER_SPIN_US=0 only zeros the no-inflight path; READ inflight keeps >=100us. */
+            const uint64_t budget_ns =
+                has_read_inflight ? ((spin_budget_ns > MAX_JFC_CONTINUOUS_POLL_NS) ? spin_budget_ns
+                                                                                   : MAX_JFC_CONTINUOUS_POLL_NS)
+                                  : spin_budget_ns;
+            if (budget_ns == 0) {
+                break;
+            }
+            if (idle_start_ns == 0) {
+                idle_start_ns = ubsocket_get_timeNs();
+            }
+            if (((++idle_rounds & 3U) == 0U) && (ubsocket_get_timeNs() - idle_start_ns >= budget_ns)) {
+                break;
+            }
+            /* Heavy load / shared-core: re-enable PollerCpuYield() to ease SMT contention.
+             * Left off for now so the spin window keeps max poll density. */
+            // PollerCpuYield();
+        }
+
+        RearmJfcs(ev_jfc, jfc_cnt);
+
+        bool post_rearm_progress = false;
         for (uint32_t i = 0; i < jfc_cnt; ++i) {
             if (UNLIKELY(ev_jfc[i] == nullptr)) {
                 continue;
             }
             auto cnt = UrmaApi::urma_poll_jfc(ev_jfc[i], POLL_BATCH_SIZE, crs);
-            if (UNLIKELY(cnt == 0)) {
-                if ((UrmaRxReadingInflight::Counter() > 0) &&
-                    (ubsocket_get_timeNs() - jfc_deadline_ns < MAX_JFC_CONTINUOUS_POLL_NS)) {
-                    finish = false;
-                }
-                continue;
-            }
-
             if (UNLIKELY(cnt < 0)) {
                 UBS_VLOG_ERR("[URMA_API] poll jfc failed return: %d", cnt);
-                RearmJfcs(ev_jfc, jfc_cnt);
                 UrmaRxReadingInflight::Reset();
                 return UBS_ERROR;
             }
-            finish = false;
+            if (UNLIKELY(cnt == 0)) {
+                continue;
+            }
+            post_rearm_progress = true;
             auto result = cqe_handler_(0, cnt, crs);
 #ifdef UBS_LOG_TRACE_ENABLED
             UBS_VLOG_TRACE("cqe handler processed (%d) and return %d, continue polling", cnt, result);
@@ -564,33 +626,9 @@ Result UrmaSharedJfcAggPollerWithThread::DrainCqes(urma_jfc_t **ev_jfc, uint32_t
             (void)result;
 #endif
         }
-        if (finish) {
+        if (!post_rearm_progress) {
             break;
         }
-    }
-
-    RearmJfcs(ev_jfc, jfc_cnt);
-
-    for (uint32_t i = 0; i < jfc_cnt; ++i) {
-        if (UNLIKELY(ev_jfc[i] == nullptr)) {
-            continue;
-        }
-        auto cnt = UrmaApi::urma_poll_jfc(ev_jfc[i], POLL_BATCH_SIZE, crs);
-        if (UNLIKELY(cnt == 0)) {
-            continue;
-        }
-
-        if (UNLIKELY(cnt < 0)) {
-            UBS_VLOG_ERR("[URMA_API] poll jfc failed return: %d", cnt);
-            UrmaRxReadingInflight::Reset();
-            return UBS_ERROR;
-        }
-        auto result = cqe_handler_(0, cnt, crs);
-#ifdef UBS_LOG_TRACE_ENABLED
-        UBS_VLOG_TRACE("cqe handler processed (%d) and return %d, continue polling", cnt, result);
-#else
-        (void)result;
-#endif
     }
     UrmaRxReadingInflight::Reset();
     return UBS_OK;
