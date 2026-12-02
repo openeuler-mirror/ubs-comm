@@ -19,26 +19,9 @@ namespace ubs {
 namespace urma {
 
 namespace {
-constexpr uint32_t CONN_BUF_POOL_SPACE_GB = 2;
-constexpr uint32_t CONN_BUF_DIRECT_BLOCKS = 2; /* one for the send arena, one for the recv arena */
-constexpr uint32_t CONN_BUF_MAX_BLOCK_MB = 128;
-
-uint32_t BytesToBlockMb(uint64_t bytes) noexcept
-{
-    const uint64_t mb = (bytes + SIZE_1M - 1) / SIZE_1M;
-    if (mb < 2) {
-        return 2;
-    }
-    if (mb > CONN_BUF_MAX_BLOCK_MB) {
-        return CONN_BUF_MAX_BLOCK_MB;
-    }
-    return static_cast<uint32_t>(mb);
-}
-
-/* direct_allocate rejects a single request larger than one block, so an arena bigger than a
- * block is carved from several consecutive blocks. The flat base + index * page_size addressing
- * used by this pool needs one continuous region, so verify each chunk is adjacent to the
- * previous one and fail otherwise. */
+/* direct_allocate rejects a single request larger than one block, so an arena bigger than a block
+ * is carved from several consecutive blocks. The flat base + index * page_size addressing used by
+ * this pool needs one continuous region, so verify each chunk is adjacent to the previous one. */
 bool AllocateContiguousArena(const UrmaIoBufferPoolPtr &io_pool, uint64_t bytes, void *&base,
                              uint64_t &reserved) noexcept
 {
@@ -87,246 +70,146 @@ void ReleaseContiguousArena(const UrmaIoBufferPoolPtr &io_pool, uintptr_t base, 
 }
 } // namespace
 
-/* Handoff grant policy for the send-waiter queue: allocates one send page on behalf of
- * the queue head and publishes its index into the head's grant sink. The granted owner
- * physically holds the page, so the woken retry cannot lose it to re-contention.
- * Runs under the queue spinlock: lock order is queue spinlock -> allocator internals
- * (I1), and this code must never take the queue lock again (non-recursive spinlock). */
-Result IntermediateBufPool::Init(uint16_t page_size_kb, uint32_t send_page_count, uint32_t recv_page_count,
+Result IntermediateBufPool::Init(uint16_t page_size_kb, uint32_t total_page_count,
                                  const UrmaIoBufferPoolPtr &io_buffer_pool) noexcept
 {
-    /* step1: check init with lock */
     std::lock_guard<std::mutex> lock(mutex_);
     if (inited_) {
         UBS_VLOG_DEBUG("Intermediate buf pool already initialized");
         return UBS_OK;
     }
 
-    /* step2: check params */
-    if (page_size_kb == 0 || send_page_count == 0 || recv_page_count == 0 || io_buffer_pool == nullptr) {
-        UBS_VLOG_ERR("Invalid params, page_size_kb=%u send_page_count=%u recv_page_count=%u", page_size_kb,
-                     send_page_count, recv_page_count);
+    /* The send path stamps the page index into the 16-bit wire buffer_offset, so the combined
+     * page count must stay addressable in 16 bits. */
+    if (UNLIKELY(page_size_kb == 0 || total_page_count == 0 || io_buffer_pool == nullptr ||
+                 total_page_count > UINT16_MAX)) {
+        UBS_VLOG_ERR("Invalid params, page_size_kb=%u total_page_count=%u", page_size_kb, total_page_count);
         return UBS_INVALID_PARAM;
     }
 
-    if (io_buffer_pool == nullptr) {
-        UBS_VLOG_ERR("Invalid params, io buffer pool is null");
-        return UBS_INVALID_PARAM;
-    }
-
-    /* step3: allocate two buffer from ctx pool, the sizes are page_size_kb*send_page_count and
-     * page_size_kb*recv_page_count */
+    /* The aligned static allocator requires whole batches and an exact MiB-sized arena. */
     const uint64_t page_size = static_cast<uint64_t>(page_size_kb) * SIZE_1K;
-    const uint64_t send_bytes = page_size * send_page_count;
-    const uint64_t recv_bytes = page_size * recv_page_count;
+    const uint64_t total_bytes = page_size * total_page_count;
+    if (UNLIKELY((total_page_count % allocator::STATIC_ALLOC_GC_BATCH_SIZE) != 0 || (total_bytes % SIZE_1M) != 0)) {
+        UBS_VLOG_ERR("Invalid geometry, total_page_count=%u total_bytes=%llu", total_page_count,
+                     static_cast<unsigned long long>(total_bytes));
+        return UBS_INVALID_PARAM;
+    }
 
-    void *send_base = nullptr;
-    uint64_t send_reserved = 0;
-    if (UNLIKELY(!AllocateContiguousArena(io_buffer_pool, send_bytes, send_base, send_reserved))) {
-        UBS_VLOG_ERR("Failed to allocate send arena, bytes=%llu", static_cast<unsigned long long>(send_bytes));
+    void *base = nullptr;
+    uint64_t reserved = 0;
+    if (UNLIKELY(!AllocateContiguousArena(io_buffer_pool, total_bytes, base, reserved))) {
+        UBS_VLOG_ERR("Failed to allocate conn-buf arena, bytes=%llu", static_cast<unsigned long long>(total_bytes));
         return UBS_MALLOC_FAILED;
     }
 
-    void *recv_base = nullptr;
-    uint64_t recv_reserved = 0;
-    if (UNLIKELY(!AllocateContiguousArena(io_buffer_pool, recv_bytes, recv_base, recv_reserved))) {
-        UBS_VLOG_ERR("Failed to allocate recv arena, bytes=%llu", static_cast<unsigned long long>(recv_bytes));
-        ReleaseContiguousArena(io_buffer_pool, reinterpret_cast<uintptr_t>(send_base), send_reserved);
-        return UBS_MALLOC_FAILED;
-    }
+    allocator::StaticFixedAllocOptions options;
+    options.mini_block_size_kb = page_size_kb;
+    options.mini_block_count = total_page_count;
+    options.enable_aligned_alloc = true;
+    options.gc_mem_start_address = reinterpret_cast<uintptr_t>(base);
+    options.gc_mem_size_mb = static_cast<uint32_t>(total_bytes / SIZE_1M);
 
-    /* step4: init send_buf_allocator_ with aligned allocation enabled (TC + GC batch lists) */
-    allocator::StaticFixedAllocOptions send_options;
-    send_options.mini_block_size_kb = page_size_kb;
-    send_options.mini_block_count = send_page_count;
-    send_options.enable_aligned_alloc = true;
-    send_options.gc_mem_start_address = reinterpret_cast<uintptr_t>(send_base);
-    send_options.gc_mem_size_mb = static_cast<uint32_t>(send_bytes / SIZE_1M);
-
-    auto result = send_buf_allocator_.Init(send_options);
+    auto result = buf_allocator_.Init(options);
     if (UNLIKELY(result != UBS_OK)) {
-        UBS_VLOG_ERR("Failed to initialize send buf allocator, result=%d", result);
-        ReleaseContiguousArena(io_buffer_pool, reinterpret_cast<uintptr_t>(recv_base), recv_reserved);
-        ReleaseContiguousArena(io_buffer_pool, reinterpret_cast<uintptr_t>(send_base), send_reserved);
+        UBS_VLOG_ERR("Failed to initialize conn-buf allocator, result=%d", result);
+        ReleaseContiguousArena(io_buffer_pool, reinterpret_cast<uintptr_t>(base), reserved);
         return result;
     }
 
-    /* step5: init recv_buf_allocator_ with aligned allocation disabled */
-    allocator::StaticFixedAllocOptions recv_options;
-    recv_options.mini_block_size_kb = page_size_kb;
-    recv_options.mini_block_count = recv_page_count;
-    recv_options.enable_aligned_alloc = false;
-    recv_options.gc_mem_start_address = reinterpret_cast<uintptr_t>(recv_base);
-    recv_options.gc_mem_size_mb = static_cast<uint32_t>(recv_bytes / SIZE_1M);
-
-    result = recv_buf_allocator_.Init(recv_options);
-    if (UNLIKELY(result != UBS_OK)) {
-        UBS_VLOG_ERR("Failed to initialize recv buf allocator, result=%d", result);
-        send_buf_allocator_.UnInit();
-        ReleaseContiguousArena(io_buffer_pool, reinterpret_cast<uintptr_t>(recv_base), recv_reserved);
-        ReleaseContiguousArena(io_buffer_pool, reinterpret_cast<uintptr_t>(send_base), send_reserved);
-        return result;
-    }
-
-    /* step6: assign variables */
     page_size_ = page_size;
-    send_buf_base_addr_ = reinterpret_cast<uintptr_t>(send_base);
-    recv_buf_base_addr_ = reinterpret_cast<uintptr_t>(recv_base);
-    send_arena_reserved_ = send_reserved;
-    recv_arena_reserved_ = recv_reserved;
+    buf_base_addr_ = reinterpret_cast<uintptr_t>(base);
+    arena_reserved_ = reserved;
     io_buf_pool_ = io_buffer_pool;
     inited_ = true;
 
-    UBS_VLOG_INFO("Intermediate buf pool initialized, page_size=%llu send=%u recv=%u",
-                  static_cast<unsigned long long>(page_size), send_page_count, recv_page_count);
+    UBS_VLOG_INFO("Intermediate buf pool initialized, page_size=%llu pages=%u",
+                  static_cast<unsigned long long>(page_size), total_page_count);
     return UBS_OK;
 }
 
 void IntermediateBufPool::UnInitInner() noexcept
 {
-    /* step1: get start address of recv_buf_allocator_ then uninit recv_buf_allocator_ */
-    uintptr_t recv_address = 0;
-    if (recv_buf_allocator_.GetMemStartAddress(recv_address)) {
-        recv_buf_allocator_.UnInit();
+    uintptr_t address = 0;
+    if (buf_allocator_.GetMemStartAddress(address)) {
+        buf_allocator_.UnInit();
     }
-
-    /* step2: get start address of send_buf_allocator_ then uninit send_buf_allocator_ */
-    uintptr_t send_address = 0;
-    if (send_buf_allocator_.GetMemStartAddress(send_address)) {
-        send_buf_allocator_.UnInit();
+    if (io_buf_pool_ != nullptr && address != 0) {
+        ReleaseContiguousArena(io_buf_pool_, address, arena_reserved_);
     }
-
-    /* step3: free memory io buf pool; each arena may span several contiguous blocks */
-    if (io_buf_pool_ != nullptr) {
-        if (recv_address != 0) {
-            ReleaseContiguousArena(io_buf_pool_, recv_address, recv_arena_reserved_);
-        }
-        if (send_address != 0) {
-            ReleaseContiguousArena(io_buf_pool_, send_address, send_arena_reserved_);
-        }
-        io_buf_pool_ = nullptr;
-    }
+    io_buf_pool_ = nullptr;
 
     page_size_ = 0;
-    send_buf_base_addr_ = 0;
-    recv_buf_base_addr_ = 0;
-    send_arena_reserved_ = 0;
-    recv_arena_reserved_ = 0;
+    buf_base_addr_ = 0;
+    arena_reserved_ = 0;
 }
 
-bool IntermediateBufPool::AllocateSendBuf(uint32_t &index, void *&page) noexcept
+bool IntermediateBufPool::AllocateBuf(uint32_t &index, void *&page) noexcept
 {
-    /* Q2 arbitration (the queue is the single arbitration point): while a waiter is
-     * queued, acquires must not bypass the FIFO - a direct allocation could steal the
-     * very page the head's next grant would hand over (e.g. in the I4 lost-race window
-     * where freed pages sit in the arena while the head waits). Callers register a
-     * waiter instead; RegisterSendWaiter's anti-stall pump hands a free page over
-     * immediately when one exists. The grant path goes through AllocateSendBufQuiet,
-     * which intentionally does NOT gate on the queue (it IS the queue's grant). */
-    if (UNLIKELY(send_wait_queue_.HasWaiters())) {
+    /* While a waiter is queued, acquires must not bypass the FIFO - a direct allocation could
+     * steal the very page the head's next grant would hand over. Callers register a waiter
+     * instead; RegisterWaiter's anti-stall pump hands a free page over immediately when one
+     * exists. The grant path goes through AllocateBufQuiet, which intentionally does NOT gate on
+     * the queue (it IS the queue's grant). */
+    if (UNLIKELY(wait_queue_.HasWaiters())) {
         return false;
     }
-
-    /* step1: check param */
     if (UNLIKELY(page_size_ == 0)) {
         UBS_VLOG_ERR("Invalid page size");
         return false;
     }
-
-    /* step2: check init without lock */
     if (UNLIKELY(!inited_)) {
         UBS_VLOG_ERR("Intermediate buf pool is not initialized");
         return false;
     }
 
-    /* step3: allocate one page through the thread cache, then derive its arena index */
     uintptr_t address = 0;
-    if (UNLIKELY(!send_buf_allocator_.TcAllocate(address) || address == 0)) {
-        UBS_VLOG_ERR("Failed to allocate one send buffer");
+    if (UNLIKELY(!buf_allocator_.TcAllocate(address) || address == 0)) {
+        UBS_VLOG_ERR("Failed to allocate one conn buffer");
         return false;
     }
-    index = static_cast<uint32_t>((address - send_buf_base_addr_) / page_size_);
+    index = static_cast<uint32_t>((address - buf_base_addr_) / page_size_);
     page = reinterpret_cast<void *>(address);
-
     return true;
 }
 
-bool IntermediateBufPool::RegisterSendWaiter(WaitNode *node) noexcept
+uint32_t IntermediateBufPool::AllocateBufs(uint32_t indices[], void *pages[], uint32_t count) noexcept
 {
-    if (UNLIKELY(node == nullptr || node->grant_sink == nullptr)) {
-        /* A grant must have somewhere to publish the page index; without a sink the
-         * grant path would dereference null under the queue spinlock. */
-        UBS_VLOG_ERR("Reject send waiter without grant sink");
-        return false;
-    }
-    if (UNLIKELY(!send_wait_queue_.Enqueue(node))) {
-        /* Already queued (caller raced its own in_queue check): nothing enqueued and no
-         * pump - the caller keeps ownership of any wake state. */
-        return false;
-    }
-    /* Trigger point 2 (anti-stall): pages may sit free with no release event in flight;
-     * the enqueuer pumps so free pages and queued waiters never linger together. */
-    SendBufGrantPolicy grant_policy{this};
-    send_wait_queue_.OnRelease(grant_policy);
-    return true;
-}
-
-bool IntermediateBufPool::AllocateRecvBuf(uint32_t &index, void *&page) noexcept
-{
-    /* step1: check param */
-    if (UNLIKELY(page_size_ == 0)) {
-        UBS_VLOG_ERR("Invalid page size");
-        return false;
-    }
-
-    /* step2: check init without lock */
-    if (UNLIKELY(!inited_)) {
-        UBS_VLOG_ERR("Intermediate buf pool is not initialized");
-        return false;
-    }
-
-    /* step3: call recv_buf_allocator_ to allocate with gc */
-    uintptr_t addresses[1] = {0};
-    uintptr_t *out = addresses;
-    if (UNLIKELY(recv_buf_allocator_.GcAllocate(out, 1) == 0 || addresses[0] == 0)) {
-        UBS_VLOG_ERR("Failed to allocate one recv buffer");
-        return false;
-    }
-
-    index = static_cast<uint32_t>((addresses[0] - recv_buf_base_addr_) / page_size_);
-    page = reinterpret_cast<void *>(addresses[0]);
-    return true;
-}
-
-uint32_t IntermediateBufPool::AllocateRecvBufs(uint32_t indices[], void *pages[], uint32_t count) noexcept
-{
-    /* step1: check init without lock */
     if (UNLIKELY(!inited_)) {
         UBS_VLOG_ERR("Intermediate buf pool is not initialized");
         return 0;
     }
-
-    /* step2: check params */
     if (UNLIKELY(indices == nullptr || pages == nullptr || count == 0)) {
         UBS_VLOG_ERR("Invalid params, indices=%p pages=%p count=%u", indices, pages, count);
         return 0;
     }
 
-    /* the gc api takes a 16-bit demand */
-    if (UNLIKELY(count > UINT16_MAX)) {
-        UBS_VLOG_ERR("Invalid params, count=%u is larger than %u", count, UINT16_MAX);
-        return 0;
-    }
-
-    /* step3: call recv_buf_allocator_ to allocate with gc */
-    std::vector<uintptr_t> addresses(count, 0);
-    uintptr_t *out = addresses.data();
-    const uint32_t allocated = recv_buf_allocator_.GcAllocate(out, static_cast<uint16_t>(count));
-    for (uint32_t i = 0; i < allocated; ++i) {
-        indices[i] = static_cast<uint32_t>((addresses[i] - recv_buf_base_addr_) / page_size_);
-        pages[i] = reinterpret_cast<void *>(addresses[i]);
+    uint32_t allocated = 0;
+    for (; allocated < count; ++allocated) {
+        if (!AllocateBuf(indices[allocated], pages[allocated])) {
+            break;
+        }
     }
     return allocated;
+}
+
+bool IntermediateBufPool::RegisterWaiter(WaitNode *node) noexcept
+{
+    if (UNLIKELY(node == nullptr || node->grant_sink == nullptr)) {
+        /* A grant must have somewhere to publish the page index; without a sink the grant path
+         * would dereference null under the queue spinlock. */
+        UBS_VLOG_ERR("Reject waiter without grant sink");
+        return false;
+    }
+    if (UNLIKELY(!wait_queue_.Enqueue(node))) {
+        /* Already queued (caller raced its own in_queue check): nothing enqueued and no pump. */
+        return false;
+    }
+    /* Anti-stall: pages may sit free with no release event in flight; the enqueuer pumps so free
+     * pages and queued waiters never linger together. */
+    BufGrantPolicy grant_policy{this};
+    wait_queue_.OnRelease(grant_policy);
+    return true;
 }
 
 } // namespace urma

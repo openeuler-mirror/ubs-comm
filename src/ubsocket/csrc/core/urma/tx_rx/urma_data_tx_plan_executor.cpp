@@ -27,6 +27,10 @@ namespace urma {
 
 namespace {
 
+/* The inline payload offset must equal the receiving Block header so the receiver can overlay a
+ * valid Block over the head+pad region and reuse the DIRECT zero-copy path. */
+static_assert(URMA_INLINE_MESSAGE_CTRL_COST == sizeof(Block), "inline payload offset must equal sizeof(Block)");
+
 void SetupComposeHead(UrmaMessageHead *head, uint64_t seq_no, size_t alloc_size, int slice_count) noexcept
 {
     head->sequence_no = static_cast<uint32_t>(seq_no);
@@ -110,6 +114,8 @@ ssize_t DataTxPlanExecutor::Execute(const SocketPtr &sock, const TxPlan &plan, u
         if (batch.type == TxBatchType::INLINE) {
             ret = shared_conn_buf_ ? SendInlineShared(sock, iov + start_pos, count, batch.bytes) :
                                      WriteInline(sock, iov + start_pos, count, batch.bytes, flags);
+        } else if (batch.type == TxBatchType::DIRECT) {
+            ret = SendDirect(sock, iov + start_pos, count, batch.bytes, flags);
         } else if (batch.type == TxBatchType::COMPOSE) {
             ret = shared_conn_buf_ ? SendComposeShared(sock, iov + start_pos, count, batch.bytes,
                                                        batch.bytes_to_be_copied, batch.large_count) :
@@ -184,23 +190,30 @@ ssize_t DataTxPlanExecutor::WriteInline(const SocketPtr &sock, const struct iove
         return -1;
     }
 
-    UrmaCtrlMessage ctrl_message;
+    /* Header + 8-byte pad so the inline payload starts at sizeof(Block); the receiver overwrites
+     * [0, sizeof(Block)) with a valid Block and hands the page to the zero-copy path. */
+    struct InlineCtrlHead {
+        UrmaMessageHead head;
+        uint8_t pad[URMA_INLINE_MESSAGE_CTRL_COST - sizeof(UrmaMessageHead)];
+    };
+    static_assert(sizeof(InlineCtrlHead) == URMA_INLINE_MESSAGE_CTRL_COST,
+                  "inline control head must equal URMA_INLINE_MESSAGE_CTRL_COST");
+    InlineCtrlHead ctrl{};
     auto seq_no = __atomic_fetch_add(&ops_.seq_gen_, 1U, __ATOMIC_RELAXED);
-    ctrl_message.head.sequence_no = static_cast<uint32_t>(seq_no);
-    ctrl_message.head.opcode = static_cast<uint32_t>(WRITE_IN_BAND);
-    ctrl_message.head.data_count = static_cast<uint32_t>(payload_len);
+    ctrl.head.sequence_no = static_cast<uint32_t>(seq_no);
+    ctrl.head.opcode = static_cast<uint32_t>(WRITE_IN_BAND);
+    ctrl.head.data_count = static_cast<uint32_t>(payload_len);
     /* message_size + user_ctx packed in one word; inline/ctrl carry no block_refs, so the
      * in-flight flag is the sentinel value (only null-checked, never dereferenced) */
-    ctrl_message.head.ms_ctx = PackMessageSizeUserCtx(real_size, URMA_INLINE_USER_CTX_SENTINEL);
-    UBS_VLOG_TRACE("ctl_msg(seq_no=%lx, msg_size=%hu, body_size=%u",
-                   static_cast<unsigned long>(ctrl_message.head.sequence_no), ctrl_message.head.message_size,
-                   static_cast<unsigned>(ctrl_message.head.data_count));
+    ctrl.head.ms_ctx = PackMessageSizeUserCtx(real_size, URMA_INLINE_USER_CTX_SENTINEL);
+    UBS_VLOG_TRACE("ctl_msg(seq_no=%lx, msg_size=%hu, body_size=%u", static_cast<unsigned long>(ctrl.head.sequence_no),
+                   static_cast<unsigned>(ctrl.head.message_size), static_cast<unsigned>(ctrl.head.data_count));
 
     /* Fixed-capacity stack buffer: avoid a per-send heap allocation on the small-IO hot path. */
     struct iovec data_iov[UrmaSetting::MAX_TX_IOV_CNT + 1U];
     int data_cnt = 0;
-    data_iov[data_cnt].iov_base = reinterpret_cast<char *>(&ctrl_message);
-    data_iov[data_cnt].iov_len = URMA_INLINE_MESSAGE_CTRL_COST;
+    data_iov[data_cnt].iov_base = reinterpret_cast<char *>(&ctrl);
+    data_iov[data_cnt].iov_len = sizeof(ctrl);
     ++data_cnt;
     if (LIKELY(payload_len == total)) {
         /* Whole batch fits: the preprocessed list has no null/empty entries, so use it directly. */
@@ -607,6 +620,8 @@ ssize_t DataTxPlanExecutor::SendInlineShared(const SocketPtr &sock, const struct
 
     auto *head = reinterpret_cast<UrmaMessageHead *>(ref.addr);
     head->ms_ctx = PackMessageSizeUserCtx(ref.size, URMA_INLINE_USER_CTX_SENTINEL);
+    /* Zero the 8-byte pad between the head and the block-aligned payload (no stale page bytes leak). */
+    std::memset(ref.addr + sizeof(UrmaMessageHead), 0, URMA_INLINE_MESSAGE_CTRL_COST - sizeof(UrmaMessageHead));
     PROF_START(URMA_INLINE_MEM_CPY);
     CopyIovPrefixLocal(iov, iovcnt, payload_len, ref.addr + URMA_INLINE_MESSAGE_CTRL_COST);
     PROF_END(URMA_INLINE_MEM_CPY, true);
@@ -629,6 +644,89 @@ ssize_t DataTxPlanExecutor::SendInlineShared(const SocketPtr &sock, const struct
 
     urma_sock->GetStatistics().UpdateStats(StatCounters::TX_PACKET_COUNT, 1);
     return static_cast<ssize_t>(payload_len);
+}
+
+ssize_t DataTxPlanExecutor::SendDirect(const SocketPtr &sock, const struct iovec *iov, int iovcnt, size_t total,
+                                        uint32_t flags) noexcept
+{
+    auto *urma_sock = static_cast<UrmaSocket *>(sock.Get());
+    auto *pool = DataTxPreprocess::GetInstance().pool;
+    /* A DIRECT message has no UrmaMessageHead: the sender reserves sizeof(Block) bytes in front of
+     * the payload so the receiver can overwrite them with a valid Block and hand the page to the
+     * zero-copy path. Each chunk is therefore capped at URMA_CONN_BUF_PAGE_SIZE - sizeof(Block) and
+     * never crosses a 64K mini-block boundary (one Block ref per chunk => one CQE => one DecRef). */
+    const size_t chunkCap = static_cast<size_t>(URMA_CONN_BUF_PAGE_SIZE) - sizeof(Block);
+    /* SenderCRContext.direct.mini_block is a 21-bit pool-relative index. */
+    constexpr uint32_t kMaxBlockIndex = (1U << 21);
+
+    const auto fallbackInline = [&]() -> ssize_t {
+        return shared_conn_buf_ ? SendInlineShared(sock, iov, iovcnt, total) :
+                                  WriteInline(sock, iov, iovcnt, total, flags);
+    };
+
+    if (UNLIKELY(pool == nullptr || urma_sock == nullptr)) {
+        return fallbackInline();
+    }
+
+    /* The planner always emits DIRECT for a single pool-resident iov, so the batch is assumed
+     * valid here (iovcnt == 1, registered memory). Defensive: the whole iov must live in one
+     * mini-block and start after its Block header, otherwise the prefix would read out of the
+     * referenced block. Fall back to the copy path in that (non-planned) case. */
+    const size_t miniSize = pool->get_mini_block_size();
+    const uintptr_t iovBase = reinterpret_cast<uintptr_t>(iov[0].iov_base);
+    const uintptr_t baseHead = pool->get_mini_block_head(iovBase);
+    const size_t iovLen = iov[0].iov_len;
+    if (UNLIKELY(iovBase < baseHead + sizeof(Block) || iovBase + iovLen > baseHead + miniSize)) {
+        return fallbackInline();
+    }
+
+    auto socketCtx = urma_sock->GetContext();
+    size_t offset = 0;
+    while (offset < iovLen) {
+        const uintptr_t addr = iovBase + offset;
+        const uintptr_t blockHead = pool->get_mini_block_head(addr);
+        const uintptr_t blockEnd = blockHead + miniSize;
+        size_t chunk = std::min(chunkCap, iovLen - offset);
+        if (addr + chunk > blockEnd) {
+            chunk = blockEnd - addr; /* never cross a mini-block boundary */
+        }
+        const uint32_t blockIndex = pool->get_mini_block_index(blockHead);
+        auto *block = reinterpret_cast<Block *>(blockHead);
+        auto *tseg = pool->get_local_target_seg(socketCtx, addr);
+        if (UNLIKELY(tseg == nullptr || blockIndex >= kMaxBlockIndex)) {
+            errno = EINVAL;
+            return offset > 0 ? static_cast<ssize_t>(offset) : -1;
+        }
+
+        /* One extra reference per chunk; released by this chunk's own completion CQE. */
+        block->IncRef();
+        urma_sge_t src{};
+        /* Prepend sizeof(Block) bytes (don't-care content) so the receiver's payload lands at the
+         * block-aligned offset sizeof(Block). */
+        src.addr = static_cast<uint64_t>(addr - sizeof(Block));
+        src.len = static_cast<uint32_t>(chunk + sizeof(Block));
+        src.tseg = tseg;
+        urma_send_wr_t wr{};
+        wr.src = {.sge = &src, .num_sge = 1};
+        /* No header: opcode + per-chunk seq + byte offset within this direct message go in
+         * the imm. fd/gen are stamped by the jetty (StampImmData). */
+        WriteImmData imm{static_cast<uint64_t>(DIRECT_SEND), offset};
+        imm.ubsocket.seq = ops_.NextSeq() & URMA_IMM_ACK_SEQ_MASK;
+        wr.imm_data = imm.data;
+        const uint64_t userCtx = SenderCRContext{DIRECT_DATA_REQUEST, blockIndex}.value;
+
+        /* Force a completion for every chunk: the CQE is what releases the Block reference. */
+        const bool posted = urma_sock->Jetty()->PostSendImmWithBuf(wr, userCtx, 1U) == URMA_SUCCESS;
+        if (UNLIKELY(!posted)) {
+            block->DecRef();
+            ops_.ClearWritableIfBlocked(sock);
+            errno = EAGAIN;
+            return offset > 0 ? static_cast<ssize_t>(offset) : -1;
+        }
+        urma_sock->GetStatistics().UpdateStats(StatCounters::TX_PACKET_COUNT, 1);
+        offset += chunk;
+    }
+    return static_cast<ssize_t>(offset);
 }
 
 ssize_t DataTxPlanExecutor::SendComposeShared(const SocketPtr &sock, const struct iovec *iov, int iovcnt, size_t total,

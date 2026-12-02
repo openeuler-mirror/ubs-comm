@@ -193,7 +193,7 @@ uintptr_t UrmaSocket::LocalRecvBufAddr() const noexcept
 {
     if (ResolveConnBufModeOnce() == ConnBufMode::SHARED_CONN_BUF) {
         auto *pool = UrmaBackend::Instance().GetConnBufPool();
-        return pool != nullptr ? reinterpret_cast<uintptr_t>(pool->GetRecvBufStartAddr()) : 0;
+        return pool != nullptr ? reinterpret_cast<uintptr_t>(pool->GetBufStartAddr()) : 0;
     }
     return recv_buf_addr_;
 }

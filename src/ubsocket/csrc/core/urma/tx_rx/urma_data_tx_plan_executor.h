@@ -67,6 +67,19 @@ private:
                         uint32_t flags) noexcept;
 
     /*
+     * DIRECT zero-copy path: sends the caller's pool-backed buffer(s) as-is via SEND_WITH_IMM,
+     * no UrmaMessageHead and no send_buf allocation. Each logical iov is cut into <=4K chunks
+     * that never cross a 64K mini-block boundary; every chunk is one SEND with an independent
+     * seq and one extra Block reference (released by its own completion CQE). Routing/framing
+     * bytes live in the imm (DIRECT_SEND opcode); fd/gen are stamped by the jetty. Falls back to
+     * the inline path for any iov that is not pool-backed.
+     *
+     * Returns: bytes committed (may be short on EAGAIN), or -1 with errno set.
+     */
+    ssize_t SendDirect(const SocketPtr &sock, const struct iovec *iov, int iovcnt, size_t total,
+                        uint32_t flags) noexcept;
+
+    /*
      * Large IO path (with UBS_IO_FLAG_USE_BRPC_BLOCK). Builds PageBufferInMessage
      * descriptors for each BRPC Block in the iov, then posts RDMA WRITE_IMM with
      * PRE_WRITE opcode. The receiver uses these descriptors to issue RDMA READs

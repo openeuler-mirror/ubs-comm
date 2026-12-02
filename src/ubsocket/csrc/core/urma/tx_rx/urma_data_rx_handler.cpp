@@ -33,10 +33,10 @@ public:
     }
 
     Result OnDataCqe(UrmaRxOps &ops, const SocketPtr &sock, const WriteImmData &imm, ReceiverCRContext recv_ctx,
-                     uint64_t seq_no) noexcept override
+                     uint32_t actual_data_size) noexcept override
     {
         (void)recv_ctx;
-        (void)seq_no;
+        (void)actual_data_size;
         auto *urma_sock = static_cast<UrmaSocket *>(sock.Get());
         const uint64_t recv_offset =
             static_cast<uint64_t>(imm.ubsocket.buffer_offset) * UrmaSetting::URMA_SND_BUFF_ALLOC_UNIT;
@@ -96,14 +96,13 @@ public:
     }
 
     Result OnDataCqe(UrmaRxOps &ops, const SocketPtr &sock, const WriteImmData &imm, ReceiverCRContext recv_ctx,
-                     uint64_t seq_no) noexcept override
+                     uint32_t actual_data_size) noexcept override
     {
-        (void)seq_no;
         if (UNLIKELY(recv_ctx.with_buf.use_buf == 0)) {
             return OnControlCqe(sock, imm, recv_ctx);
         }
         PROF_START(_URMA_IMM_REACH_PROC);
-        const auto res = ops.DataReachedPool(sock, recv_ctx, imm.data);
+        const auto res = ops.DataReachedPool(sock, recv_ctx, imm.data, actual_data_size);
         PROF_END(_URMA_IMM_REACH_PROC, res != UBS_ERROR);
         return res;
     }
@@ -131,7 +130,7 @@ public:
                 return;
             }
             if (pool_ != nullptr) {
-                pool_->FreeRecvBuf(recv_ctx.with_buf.buf_index);
+                pool_->FreeBuf(recv_ctx.with_buf.buf_index);
             }
             return;
         }
