@@ -135,7 +135,7 @@ Result IntermediateBufPool::Init(uint16_t page_size_kb, uint32_t send_page_count
         return UBS_MALLOC_FAILED;
     }
 
-    /* step4: init send_buf_allocator_ with aligned allocation enabled */
+    /* step4: init send_buf_allocator_ with aligned allocation enabled (TC + GC batch lists) */
     allocator::StaticFixedAllocOptions send_options;
     send_options.mini_block_size_kb = page_size_kb;
     send_options.mini_block_count = send_page_count;
@@ -175,10 +175,6 @@ Result IntermediateBufPool::Init(uint16_t page_size_kb, uint32_t send_page_count
     send_arena_reserved_ = send_reserved;
     recv_arena_reserved_ = recv_reserved;
     io_buf_pool_ = io_buffer_pool;
-    /* send arena free count is tracked by send_buf_allocator_ (FreeBlockCount), which is
-     * the authoritative source behind GetFreeSendBufCount; only the recv arena still
-     * keeps a manual counter (GcAllocate/GcFree take bulk counts). */
-    free_recv_count_.store(recv_page_count, std::memory_order_relaxed);
     inited_ = true;
 
     UBS_VLOG_INFO("Intermediate buf pool initialized, page_size=%llu send=%u recv=%u",
@@ -195,8 +191,8 @@ void IntermediateBufPool::UnInitInner() noexcept
     }
 
     /* step2: get start address of send_buf_allocator_ then uninit send_buf_allocator_ */
-    const uintptr_t send_address = send_buf_allocator_.BaseAddress();
-    if (send_address != 0) {
+    uintptr_t send_address = 0;
+    if (send_buf_allocator_.GetMemStartAddress(send_address)) {
         send_buf_allocator_.UnInit();
     }
 
@@ -216,7 +212,6 @@ void IntermediateBufPool::UnInitInner() noexcept
     recv_buf_base_addr_ = 0;
     send_arena_reserved_ = 0;
     recv_arena_reserved_ = 0;
-    free_recv_count_.store(0, std::memory_order_relaxed);
 }
 
 bool IntermediateBufPool::AllocateSendBuf(uint32_t &index, void *&page) noexcept
@@ -244,11 +239,14 @@ bool IntermediateBufPool::AllocateSendBuf(uint32_t &index, void *&page) noexcept
         return false;
     }
 
-    /* step3: call send_buf_allocator_ to allocate one block with its index */
-    if (UNLIKELY(!send_buf_allocator_.Allocate(index, page))) {
+    /* step3: allocate one page through the thread cache, then derive its arena index */
+    uintptr_t address = 0;
+    if (UNLIKELY(!send_buf_allocator_.TcAllocate(address) || address == 0)) {
         UBS_VLOG_ERR("Failed to allocate one send buffer");
         return false;
     }
+    index = static_cast<uint32_t>((address - send_buf_base_addr_) / page_size_);
+    page = reinterpret_cast<void *>(address);
 
     return true;
 }
@@ -297,7 +295,6 @@ bool IntermediateBufPool::AllocateRecvBuf(uint32_t &index, void *&page) noexcept
 
     index = static_cast<uint32_t>((addresses[0] - recv_buf_base_addr_) / page_size_);
     page = reinterpret_cast<void *>(addresses[0]);
-    free_recv_count_.fetch_sub(1, std::memory_order_relaxed);
     return true;
 }
 
@@ -329,7 +326,6 @@ uint32_t IntermediateBufPool::AllocateRecvBufs(uint32_t indices[], void *pages[]
         indices[i] = static_cast<uint32_t>((addresses[i] - recv_buf_base_addr_) / page_size_);
         pages[i] = reinterpret_cast<void *>(addresses[i]);
     }
-    free_recv_count_.fetch_sub(allocated, std::memory_order_relaxed);
     return allocated;
 }
 

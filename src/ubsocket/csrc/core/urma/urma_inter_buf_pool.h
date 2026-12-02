@@ -18,7 +18,6 @@
 #include <vector>
 
 #include "iobuf/static_allocator/ubsocket_alloc_static_fixed_size.h"
-#include "iobuf/static_allocator/ubsocket_alloc_static_fixed_size_hash.h"
 #include "urma_io_buf_pool.h"
 #include "urma_wait_queue.h"
 
@@ -99,11 +98,8 @@ private:
     uintptr_t recv_buf_base_addr_{0};
     uint64_t send_arena_reserved_{0};
     uint64_t recv_arena_reserved_{0};
-    allocator::StaticHashAllocator send_buf_allocator_;
+    allocator::StaticFixedAllocator send_buf_allocator_;
     allocator::StaticFixedAllocator recv_buf_allocator_;
-    /* Recv-arena free count (GcAllocate/GcFree take bulk counts). The send arena tracks
-     * its free count inside send_buf_allocator_ (FreeBlockCount). */
-    std::atomic<uint32_t> free_recv_count_{0};
     mutable std::mutex mutex_;
     bool inited_{false};
     /* Send-waiter queue of the shared conn-buf backpressure path. Never touched by the
@@ -144,15 +140,22 @@ ALWAYS_INLINE bool IntermediateBufPool::AllocateSendBufQuiet(uint32_t &index, vo
     if (UNLIKELY(page_size_ == 0) || UNLIKELY(!inited_)) {
         return false;
     }
-    return send_buf_allocator_.Allocate(index, page);
+    uintptr_t address = 0;
+    if (UNLIKELY(!send_buf_allocator_.TcAllocate(address) || address == 0)) {
+        return false;
+    }
+    index = static_cast<uint32_t>((address - send_buf_base_addr_) / page_size_);
+    page = reinterpret_cast<void *>(address);
+    return true;
 }
 
 ALWAYS_INLINE void IntermediateBufPool::ReturnSendBufQuiet(uint32_t index) noexcept
 {
-    if (UNLIKELY(!inited_)) {
+    if (UNLIKELY(!inited_ || index >= GetSendBufCount())) {
         return;
     }
-    send_buf_allocator_.Free(index);
+    const uintptr_t address = send_buf_base_addr_ + static_cast<uintptr_t>(index) * page_size_;
+    send_buf_allocator_.TcFree(address);
 }
 
 ALWAYS_INLINE void IntermediateBufPool::FreeSendBuf(uint32_t index) noexcept
@@ -161,7 +164,12 @@ ALWAYS_INLINE void IntermediateBufPool::FreeSendBuf(uint32_t index) noexcept
         UBS_VLOG_ERR("Intermediate buf pool is not initialized");
         return;
     }
-    send_buf_allocator_.Free(index);
+    if (UNLIKELY(index >= GetSendBufCount())) {
+        UBS_VLOG_ERR("Invalid send buf index(%u) for free", index);
+        return;
+    }
+    const uintptr_t address = send_buf_base_addr_ + static_cast<uintptr_t>(index) * page_size_;
+    send_buf_allocator_.TcFree(address);
     /* Release-event trigger (trigger point 1): grant the freed page to the queue head.
      * No waiters -> HasWaiters fast path, zero cost. */
     SendBufGrantPolicy grant_policy{this};
@@ -200,7 +208,6 @@ ALWAYS_INLINE void IntermediateBufPool::FreeRecvBuf(uint32_t index) noexcept
     }
     uintptr_t address = recv_buf_base_addr_ + static_cast<uintptr_t>(index) * page_size_;
     recv_buf_allocator_.GcFree(&address, 1);
-    free_recv_count_.fetch_add(1, std::memory_order_relaxed);
 }
 
 ALWAYS_INLINE void IntermediateBufPool::UnInit() noexcept
@@ -216,7 +223,7 @@ ALWAYS_INLINE void IntermediateBufPool::UnInit() noexcept
 
 ALWAYS_INLINE uint32_t IntermediateBufPool::GetSendBufCount() const noexcept
 {
-    return send_buf_allocator_.TotalBlockCount();
+    return send_buf_allocator_.GetBlockCount();
 }
 
 ALWAYS_INLINE uint32_t IntermediateBufPool::GetFreeSendBufCount() const noexcept
@@ -231,7 +238,7 @@ ALWAYS_INLINE uint32_t IntermediateBufPool::GetRecvBufCount() const noexcept
 
 ALWAYS_INLINE uint32_t IntermediateBufPool::GetFreeRecvBufCount() const noexcept
 {
-    return free_recv_count_.load(std::memory_order_relaxed);
+    return recv_buf_allocator_.FreeBlockCount();
 }
 
 ALWAYS_INLINE uint32_t IntermediateBufPool::GetPageSize() const noexcept
