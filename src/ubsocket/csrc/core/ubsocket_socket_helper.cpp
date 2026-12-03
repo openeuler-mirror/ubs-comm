@@ -214,6 +214,11 @@ Result SocketConnHelper::RecvLengthPrefixed(int fd, void *body, uint32_t obj_siz
                      Func::Error2Str(errno));
         return UBS_ERROR;
     }
+    
+    if (body_len == 0) {
+        UBS_VLOG_ERR("reject invalid zero body_len frame, fd=%d", fd);
+        return UBS_ERROR;
+    }
     uint32_t read_len = std::min(body_len, obj_size);
     std::vector<uint8_t> buf(read_len);
     if (RecvSocketData(fd, buf.data(), read_len, timeout_ms) != static_cast<int>(read_len)) {
