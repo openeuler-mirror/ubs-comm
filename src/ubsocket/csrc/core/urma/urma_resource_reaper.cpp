@@ -11,6 +11,8 @@
 #include "urma_resource_reaper.h"
 
 #include <pthread.h>
+#include <algorithm>
+#include <exception>
 #include <utility>
 
 #include "common/ubsocket_logger.h"
@@ -60,9 +62,9 @@ void UrmaResourceReaper::Stop()
     if (thread_.joinable()) {
         thread_.join();
     }
-    /* RunInThread drains the queue before exiting; this is a defensive sweep for tasks which
+    /* Run drains the queue before exiting; this is a defensive sweep for tasks which
      * could only be enqueued by a racing Submit() during the stop window. */
-    std::deque<std::function<void()>> leftovers;
+    std::deque<Task> leftovers;
     {
         std::lock_guard<std::mutex> lock(mutex_);
         leftovers.swap(tasks_);
@@ -70,8 +72,8 @@ void UrmaResourceReaper::Stop()
         stopping_ = false;
     }
     for (auto &task : leftovers) {
-        if (task) {
-            task();
+        if (task.fn) {
+            task.fn();
         }
     }
     UBS_VLOG_DEBUG("urma resource reaper stopped");
@@ -79,14 +81,25 @@ void UrmaResourceReaper::Stop()
 
 void UrmaResourceReaper::Submit(std::function<void()> task)
 {
+    SubmitDelayed(std::move(task), std::chrono::milliseconds::zero());
+}
+
+void UrmaResourceReaper::SubmitDelayed(std::function<void()> task, std::chrono::milliseconds delay)
+{
     if (!task) {
         return;
     }
     bool run_inline = false;
     {
-        std::lock_guard<std::mutex> lock(mutex_);
+        std::unique_lock<std::mutex> lock(mutex_);
         if (started_ && !stopping_) {
-            tasks_.push_back(std::move(task));
+            try {
+                tasks_.push_back(Task{std::move(task), std::chrono::steady_clock::now() + delay});
+            } catch (const std::exception &error) {
+                lock.unlock();
+                UBS_VLOG_WARN("Failed to enqueue URMA resource reaper task (%s)", error.what());
+                return;
+            }
         } else {
             /* No worker available: execute inline (outside the lock) to guarantee destruction
              * rather than leak. */
@@ -109,13 +122,24 @@ void UrmaResourceReaper::Run()
             std::unique_lock<std::mutex> lock(mutex_);
             cv_.wait(lock, [this]() { return stopping_ || !tasks_.empty(); });
             if (tasks_.empty()) {
-                if (stopping_) {
-                    break;
-                }
-                continue;
+                break;
             }
-            task = std::move(tasks_.front());
-            tasks_.pop_front();
+
+            auto ready = tasks_.begin();
+            if (!stopping_) {
+                const auto now = std::chrono::steady_clock::now();
+                auto nextReady = ready->ready_at;
+                for (; ready != tasks_.end() && ready->ready_at > now; ++ready) {
+                    nextReady = std::min(nextReady, ready->ready_at);
+                }
+                if (ready == tasks_.end()) {
+                    // Recheck deadlines when a new task arrives.
+                    cv_.wait_until(lock, nextReady);
+                    continue;
+                }
+            }
+            task = std::move(ready->fn);
+            tasks_.erase(ready);
         }
         if (task) {
             task();

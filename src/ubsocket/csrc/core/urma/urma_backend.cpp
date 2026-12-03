@@ -10,6 +10,8 @@
  */
 #include "urma_backend.h"
 
+#include <chrono>
+
 #include "fc/urma_fc_event_adapter.h"
 #include "fc/urma_fc_rx_credit_limiter.h"
 #include "iobuf/shrink_allocator/ubsocket_alloc_fixed_size_config.h"
@@ -240,6 +242,8 @@ Result UrmaBackend::Init(bool initUrmaOnly) noexcept
         /* step8: start the dedicated resource reaper. Socket teardown detaches jetty/jfr/jfs and
          * submits them here instead of destroying inline on the upper layer's (brpc worker) thread. */
         UrmaResourceReaper::Instance().Start();
+        defer_close_sweep_enabled_.store(true);
+        ScheduleDeferredCloseSweep();
 
         /* step8.5: the adapter takes the poller set by strong reference (after
          * InitPollerSet the set is ready) and never clears it afterwards; teardown is
@@ -263,9 +267,7 @@ void UrmaBackend::UnInit() noexcept
 
     ClearPendingClose();
 
-    /* stop the keepalive thread (which sweeps the deferred-close list) before destroying the list */
     UnInitKeepAliveManager();
-    SocketBase::UninitDeferCloseRegistry();
 
     UnInitInner();
 
@@ -275,6 +277,7 @@ void UrmaBackend::UnInit() noexcept
 
 void UrmaBackend::UnInitInner() noexcept
 {
+    defer_close_sweep_enabled_.store(false);
     if (dev_null_fd_ >= 0) {
         LibcApi::close(dev_null_fd_);
         dev_null_fd_ = -1;
@@ -289,6 +292,7 @@ void UrmaBackend::UnInitInner() noexcept
      * only detach resources and enqueue them; the actual delete jetty/jfr/jfs happens here.
      */
     UrmaResourceReaper::Instance().Stop();
+    SocketBase::UninitDeferCloseRegistry();
 
     /* do reverse step with init; upper layers exist only after a full (non urma-only) init */
     if (!init_urma_only_) {
@@ -348,6 +352,22 @@ Result UrmaBackend::InitDevNullFd()
         return UBS_ERROR;
     }
     return UBS_OK;
+}
+
+void UrmaBackend::ScheduleDeferredCloseSweep()
+{
+    constexpr auto interval = std::chrono::seconds(1);
+    constexpr uint64_t timeoutNs = static_cast<uint64_t>(UrmaSetting::URMA_DEFER_CLOSE_TIMEOUT_SEC) * UBSOCKET_S_TO_NS;
+    UrmaResourceReaper::Instance().SubmitDelayed(
+        [this]() {
+            if (!defer_close_sweep_enabled_.load()) {
+                return;
+            }
+            const uint64_t now = ubsocket_get_timeNs();
+            SocketBase::RealCloseSocketBefore(now > timeoutNs ? now - timeoutNs : 0);
+            ScheduleDeferredCloseSweep();
+        },
+        interval);
 }
 
 Result UrmaBackend::InitKeepAliveManager()

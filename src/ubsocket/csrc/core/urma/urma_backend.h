@@ -141,6 +141,7 @@ private:
 
     Result InitKeepAliveManager();
     void UnInitKeepAliveManager();
+    void ScheduleDeferredCloseSweep();
 
     Result InitDevNullFd();
 
@@ -167,6 +168,7 @@ private:
     bool inited_ = false;      /* init flag for whole backend */
     bool urma_inited_ = false; /* init flag for urma init */
     bool init_urma_only_ = false;
+    std::atomic<bool> defer_close_sweep_enabled_{false};
 
     /*
      * pending-close hold registry — 无锁 fd 直接寻址, 容量与 ArraySet<Socket> 对齐。
