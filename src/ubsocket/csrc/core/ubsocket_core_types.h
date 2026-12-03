@@ -139,10 +139,10 @@ public:
 
     virtual void DeferClose() noexcept = 0;
 
-    DEFINE_REF_OPERATION_FUNC
+    DEFINE_REF_OPERATION_FUNC_32
 
 public:
-    DECLARE_REF_COUNT_VARIABLE;                               /* ref count int16_t */
+    DECLARE_REF_COUNT_VARIABLE_32;                            /* ref count int32_t */
     SocketState state_ = SOCK_STAT_INIT;                      /* guarded by connect_state_lock_ */
     const SocketProtocol type_ = SocketProtocol::TCP;         /* type of ubsocket */
     SocketCreateType create_type_ = SOCK_CREATE_TYPE_UNKNOWN; /* created because of what */
