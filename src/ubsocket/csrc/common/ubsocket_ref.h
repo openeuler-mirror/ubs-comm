@@ -160,6 +160,25 @@ protected:
         }                                                     \
     }
 
+/* 32-bit variants: use for high-fanout objects (e.g. Socket) where a
+ * 16-bit refcount can wrap around to negative under extreme concurrency
+ * and trigger premature delete. */
+#define DECLARE_REF_COUNT_VARIABLE_32 int32_t ref_count_ = 0;
+
+#define DEFINE_REF_OPERATION_FUNC_32                       \
+    ALWAYS_INLINE void IncreaseRef()                          \
+    {                                                         \
+        ATOMIC_INT32_FAA_RELAX(&ref_count_, 1);               \
+    }                                                         \
+                                                              \
+    ALWAYS_INLINE void DecreaseRef()                          \
+    {                                                         \
+        if (ATOMIC_INT32_FAA_REL(&ref_count_, -1) == 1) {     \
+            __atomic_thread_fence(__ATOMIC_ACQUIRE);          \
+            delete this;                                      \
+        }                                                     \
+    }
+
 template <typename T>
 class Ref {
 public:
