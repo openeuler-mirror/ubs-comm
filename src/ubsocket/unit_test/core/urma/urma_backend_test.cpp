@@ -759,7 +759,7 @@ TEST_F(UrmaBackendTest, CqeGenerationStaysWithinEightBitsAcrossFdReuse)
     }
     /* 跨过 256 后: 盖章(构造内掩码)与比对(getter)两侧位宽一致 */
     auto stamped = SenderCRContext{CTRL_DATA_REQUEST, 0, fd, sock->CqeGeneration()};
-    EXPECT_EQ(stamped.comm.gen, sock->CqeGeneration());
+    EXPECT_EQ(stamped.gen, sock->CqeGeneration());
     /* 分发比对通过: 用当前世代构造的 CQE 可正常分发(read-done 分支) */
     SocketPtr socket = RefConvert<UrmaSocket, Socket>(sock);
     ArraySet<Socket>::GetInstance().OverrideItem(fd, socket.Get());

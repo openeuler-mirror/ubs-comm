@@ -39,7 +39,7 @@ inline std::ostream &operator<<(std::ostream &os, const StaticFixedAllocOptions 
     return os;
 }
 
-constexpr uint16_t STATIC_ALLOC_GC_BATCH_SIZE = 8;
+constexpr uint16_t STATIC_ALLOC_GC_BATCH_SIZE = 4;
 
 struct StaticFixedMiniBlock {
     StaticFixedMiniBlock *next = nullptr;   /* link to next block */

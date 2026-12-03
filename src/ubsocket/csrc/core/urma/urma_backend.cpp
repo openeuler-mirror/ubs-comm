@@ -13,7 +13,6 @@
 #include "fc/urma_fc_event_adapter.h"
 #include "fc/urma_fc_rx_credit_limiter.h"
 #include "iobuf/shrink_allocator/ubsocket_alloc_fixed_size_config.h"
-#include "iobuf/ubsocket_iobuf.h"
 #include "jetty/urma_jetty_pool_abstract.h"
 #include "jetty/urma_jetty_pool_shared.h"
 #include "jetty/urma_target_jetty_table.h"
@@ -85,7 +84,7 @@ void RefillPoolRecvWr(ReceiverCRContext recv_ctx) noexcept
     auto *shared_pool = abstract_pool != nullptr ? RefStaticCastToRaw<UrmaSharedJettyPool>(abstract_pool) : nullptr;
     if (shared_pool == nullptr ||
         !shared_pool->RepostRecvPage(recv_ctx.with_buf.jfr_index, recv_ctx.with_buf.buf_index)) {
-        pool->FreeBuf(recv_ctx.with_buf.buf_index);
+        pool->FreeRecvBuf(recv_ctx.with_buf.buf_index);
     }
 }
 } // namespace
@@ -577,10 +576,9 @@ Result UrmaBackend::InitIoBufPool() noexcept
     options.block_size_mb =
         UrmaSetting::UBS_BUF_SHRINK_MODE == BufShrinkMode::ENABLED ? shrink_allocator::BLOCK_SIZE_MB_FALLBACK : 16;
 
-    /* Shared conn-buf reserves one combined send+recv arena out of the direct pool, one page per
-     * jfr x depth slot for each direction. The arena is carved from whole blocks, so pre-size the
-     * direct pool to cover both directions (= 2 * ceil(arena / block) blocks) and avoid expansion
-     * during arena setup. */
+    /* Shared conn-buf reserves two arenas (send + recv) out of the direct pool, one page per
+     * jfr x depth slot. Each arena is carved from whole blocks, so pre-size the direct pool to
+     * cover both (= 2 * ceil(arena / block) blocks) and avoid expansion during arena setup. */
     if (UrmaSetting::UBS_CONNECTS_BUF_SHARED_ENABLE && UrmaSetting::UBS_JETTY_POOL_MODE == JETTY_TYPE_SHARED) {
         ConnBufGeometry geo;
         if (CalcConnBufGeometry(context_pool_, geo) == UBS_OK) {
@@ -642,7 +640,7 @@ Result UrmaBackend::InitConnBufPool() noexcept
     }
     UBS_VLOG_INFO("Shared conn-buf geometry: ctx(%u) jfr/ctx(%u) total jfr(%llu) pages(%u) depth(%u)", geo.healthy_ctxs,
                   geo.jetties_per_ctx, static_cast<unsigned long long>(geo.actual_jetties), geo.pages, geo.depth);
-    result = pool->Init(CONN_BUF_PAGE_SIZE_KB, 2U * geo.pages, io_buff_pool_);
+    result = pool->Init(CONN_BUF_PAGE_SIZE_KB, geo.pages, geo.pages, io_buff_pool_);
     if (UNLIKELY(result != UBS_OK)) {
         UBS_VLOG_ERR("Failed to init conn-buf pool, result %d", result);
         return result;
@@ -960,22 +958,6 @@ void UrmaBackend::TryBreakConnection(UrmaSocket &sock, const urma_cr_t &cr, bool
                  static_cast<int>(cool_down_path && is_client));
 }
 
-namespace {
-/* DIRECT zero-copy completion: free the one Block reference the sender took for this chunk.
- * The user_ctx carries only a pool-relative block index, so no socket lookup is needed. */
-void ReleaseDirectBlock(uint32_t blockIndex) noexcept
-{
-    auto *allocator = UrmaBackend::Instance().GetAllocator();
-    if (UNLIKELY(allocator == nullptr)) {
-        return;
-    }
-    const auto head = allocator->get_mini_block_head_by_index(blockIndex);
-    if (LIKELY(head != 0)) {
-        reinterpret_cast<Block *>(head)->DecRef();
-    }
-}
-} // namespace
-
 void UrmaBackend::HandleErrorCqe(urma_cr_t *cr)
 {
     if (cr->status == URMA_CR_WR_FLUSH_ERR_DONE || cr->status == URMA_CR_WR_SUSPEND_DONE) {
@@ -986,12 +968,7 @@ void UrmaBackend::HandleErrorCqe(urma_cr_t *cr)
     }
     if (cr->flag.bs.s_r == 0 && cr->user_ctx != 0) {
         const SenderCRContext cr_context{cr->user_ctx};
-        if (cr_context.comm.type == DIRECT_DATA_REQUEST) {
-            /* DIRECT has no socket routing: just drop the chunk's block reference and stop. */
-            ReleaseDirectBlock(cr_context.direct.mini_block);
-            return;
-        }
-        if (cr_context.comm.type == READ_DATA_REQUEST) {
+        if (cr_context.type == READ_DATA_REQUEST) {
             UrmaRxReadingInflight::Decrease();
         }
     }
@@ -1008,8 +985,8 @@ void UrmaBackend::HandleErrorCqe(urma_cr_t *cr)
         }
     } else if (cr->user_ctx != 0) {
         SenderCRContext tmp_ctx{cr->user_ctx};
-        sock_fd = static_cast<int>(tmp_ctx.comm.fd);
-        cqe_gen = tmp_ctx.comm.gen;
+        sock_fd = static_cast<int>(tmp_ctx.fd);
+        cqe_gen = tmp_ctx.gen;
     }
 
     if (sock_fd < 0) {
@@ -1042,13 +1019,13 @@ void UrmaBackend::HandleErrorCqe(urma_cr_t *cr)
 
     if (cr->flag.bs.s_r == 0) {
         SenderCRContext cr_context{cr->user_ctx};
-        if (cr_context.comm.type == KEEP_ALIVE_PROBE) {
+        if (cr_context.type == KEEP_ALIVE_PROBE) {
             // no need switch route for keep_alive probe
             UBS_VLOG_WARN("handle error cr for keepalive probe: status=%u, user_ctx=0x%lx, op_code=%u, flag=0x%hhx",
                           cr->status, cr->user_ctx, cr->opcode, cr->flag.value);
             return;
         }
-        if (cr_context.comm.type == READ_DATA_REQUEST) {
+        if (cr_context.type == READ_DATA_REQUEST) {
             /*
             * A failed READ batch never produces DataReadFinished: tear the chain down here
             * and return its batch credits, otherwise process-level READ credits leak forever
@@ -1056,11 +1033,11 @@ void UrmaBackend::HandleErrorCqe(urma_cr_t *cr)
             */
             auto *rx_ops = urma_sock->GetUrmaRxOps();
             if (rx_ops != nullptr) {
-                rx_ops->FcAbortRead(cr_context.comm.seq_no);
+                rx_ops->FcAbortRead(cr_context.seq_no);
             }
-        } else if (cr_context.comm.type == CTRL_DATA_INLINE) {
+        } else if (cr_context.type == CTRL_DATA_INLINE) {
             /* A failed shared small-IO SEND will not produce a success CQE; return its 4K page now. */
-            urma_sock->ReleaseInlineSendBuf(static_cast<uint32_t>(cr_context.comm.seq_no));
+            urma_sock->ReleaseInlineSendBuf(static_cast<uint32_t>(cr_context.seq_no));
         }
     }
 
@@ -1175,21 +1152,16 @@ Result UrmaBackend::HandleCqe(uint32_t flags, int cr_count, urma_cr_t *cr)
         if (cr[i].flag.bs.s_r == 0) { // sender side
             if (cr[i].user_ctx != 0) {
                 SenderCRContext cr_context{cr[i].user_ctx};
-                if (cr_context.comm.type == DIRECT_DATA_REQUEST) {
-                    /* DIRECT chunk send completion: release its block reference, no socket routing. */
-                    ReleaseDirectBlock(cr_context.direct.mini_block);
-                    continue;
-                }
-                if (cr_context.comm.type == CLOSE_NOTIFY) {
+                if (cr_context.type == CLOSE_NOTIFY) {
                     /* pending-close hold: the CLOSE WR has been flushed to the peer —
                      * the held socket (fd already left ArraySet) can now be released */
-                    invalidate_cache(static_cast<int>(cr_context.comm.fd));
-                    ReleasePendingClose(cr_context.comm.fd);
+                    invalidate_cache(static_cast<int>(cr_context.fd));
+                    ReleasePendingClose(cr_context.fd);
                     continue;
                 }
-                if (cr_context.comm.type == CTRL_DATA_INLINE) {
-                    const int sock_fd = static_cast<int>(cr_context.comm.fd);
-                    const auto buf_id = static_cast<uint32_t>(cr_context.comm.seq_no);
+                if (cr_context.type == CTRL_DATA_INLINE) {
+                    const int sock_fd = static_cast<int>(cr_context.fd);
+                    const auto buf_id = static_cast<uint32_t>(cr_context.seq_no);
                     const auto &sock = lookup_socket(sock_fd);
                     if (UNLIKELY(sock == nullptr || sock->Type() != SocketProtocol::URMA)) {
                         LogInvalidFd(sock_fd, sock.Get(), "inline_send_done");
@@ -1201,9 +1173,9 @@ Result UrmaBackend::HandleCqe(uint32_t flags, int cr_count, urma_cr_t *cr)
                                       buf_id);
                         continue;
                     }
-                    if (UNLIKELY(cr_context.comm.gen != urma_sock->CqeGeneration())) {
+                    if (UNLIKELY(cr_context.gen != urma_sock->CqeGeneration())) {
                         UBS_VLOG_WARN("drop inline send cqe for fd(%d) gen mismatch: ctx_gen=%u cur_gen=%u buf_id=%u",
-                                      sock_fd, static_cast<unsigned>(cr_context.comm.gen),
+                                      sock_fd, static_cast<unsigned>(cr_context.gen),
                                       static_cast<unsigned>(urma_sock->CqeGeneration()), buf_id);
                         continue;
                     }
@@ -1212,12 +1184,12 @@ Result UrmaBackend::HandleCqe(uint32_t flags, int cr_count, urma_cr_t *cr)
                 }
                 /* SHUTDOWN_NOTIFY/KEEP_ALIVE_PROBE 走零 payload SEND_IMM, 发送 CQE 无资源
                  * 释放、无状态推进, 与其他无需本地完成处理的 type 一并在此兜底丢弃。 */
-                if (cr_context.comm.type != READ_DATA_REQUEST) {
+                if (cr_context.type != READ_DATA_REQUEST) {
                     continue;
                 }
                 UrmaRxReadingInflight::Decrease();
-                auto sock_fd = cr_context.comm.fd;
-                auto seq_no = cr_context.comm.seq_no;
+                auto sock_fd = cr_context.fd;
+                auto seq_no = cr_context.seq_no;
                 UBS_VLOG_TRACE("send side cqe user ctx(0x%lx) socket(%d) seq_no(%u)", cr[i].user_ctx, sock_fd, seq_no);
                 const auto &sock = lookup_socket(static_cast<int>(sock_fd));
                 if (UNLIKELY(sock == nullptr || sock->Type() != SocketProtocol::URMA)) {
@@ -1230,10 +1202,10 @@ Result UrmaBackend::HandleCqe(uint32_t flags, int cr_count, urma_cr_t *cr)
                     UBS_VLOG_WARN("drop stale read-done cqe for fd(%d) without jetty: seq_no=%u", sock_fd, seq_no);
                     continue;
                 }
-                if (UNLIKELY(cr_context.comm.gen != urma_sock->CqeGeneration())) {
+                if (UNLIKELY(cr_context.gen != urma_sock->CqeGeneration())) {
                     /* fd 复用后世代不同: 丢弃上一连接的晚到 READ 完成 CQE */
                     UBS_VLOG_WARN("drop read-done cqe for fd(%d) gen mismatch: ctx_gen=%u cur_gen=%u seq_no=%u",
-                                  sock_fd, static_cast<unsigned>(cr_context.comm.gen),
+                                  sock_fd, static_cast<unsigned>(cr_context.gen),
                                   static_cast<unsigned>(urma_sock->CqeGeneration()), seq_no);
                     continue;
                 }
@@ -1293,7 +1265,7 @@ Result UrmaBackend::HandleCqe(uint32_t flags, int cr_count, urma_cr_t *cr)
                 }
                 Result res = UBS_ERROR;
                 if (recv_ctx.with_buf.use_buf != 0) {
-                    res = rx_path->OnDataCqe(*rx_ops, sock, imm, recv_ctx, cr[i].completion_len);
+                    res = rx_path->OnDataCqe(*rx_ops, sock, imm, recv_ctx, 0);
                     if (LIKELY(res == UBS_OK)) {
                         record_readable(sock);
                     } else if (UNLIKELY(res != UBS_LATER_SEQ && res != UBS_DEFERRED)) {

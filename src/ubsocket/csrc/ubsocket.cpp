@@ -22,12 +22,11 @@
 /* ubsocket backend selection: urma only (see CMakeLists.txt) */
 #ifdef URMA_BACKEND_ENABLED
 #include "core/urma/urma_backend.h"
-#define UBS_BACKEND_INIT() urma::UrmaBackend::Instance().Init()
-#define UBS_BACKEND_UNINIT() urma::UrmaBackend::Instance().UnInit()
-#define UBS_BACKEND_SET_LOG_LEVEL(l) urma::UrmaBackend::Instance().SetLogLevel(l)
-#define UBS_BACKEND_GET_ALLOCATOR() urma::UrmaBackend::Instance().GetAllocator()
-#define UBS_BACKEND_GET_CONN_BUF_POOL() urma::UrmaBackend::Instance().GetConnBufPool()
-#define UBS_LOAD_FLAGS (LOAD_LIBC | LOAD_URMA)
+#define UBS_BACKEND_INIT()            urma::UrmaBackend::Instance().Init()
+#define UBS_BACKEND_UNINIT()          urma::UrmaBackend::Instance().UnInit()
+#define UBS_BACKEND_SET_LOG_LEVEL(l)  urma::UrmaBackend::Instance().SetLogLevel(l)
+#define UBS_BACKEND_GET_ALLOCATOR()   urma::UrmaBackend::Instance().GetAllocator()
+#define UBS_LOAD_FLAGS                (LOAD_LIBC | LOAD_URMA)
 #else
 #error "No backend enabled. Enable BUILD_URMA_DLOPEN_BACKEND or BUILD_URMA_LINK_BACKEND"
 #endif
@@ -322,16 +321,8 @@ UBS_API void *ubsocket_iobuf_allocate(size_t size, uint32_t flags)
 
 UBS_API void ubsocket_iobuf_deallocate(void *addr)
 {
-    if (UNLIKELY(addr == nullptr)) {
+    if (addr == nullptr || g_zcopy_allocator == nullptr) {
         return;
     }
-    /* DIRECT/INLINE pool pages are handed to the upper layer as brpc Blocks; route them back to the
-     * conn-buf arena instead of the zero-copy allocator. Block::DecRef passes the page head. */
-    auto *conn_pool = UBS_BACKEND_GET_CONN_BUF_POOL();
-    if (conn_pool != nullptr && conn_pool->FreeBufByAddr(addr)) {
-        return;
-    }
-    if (LIKELY(g_zcopy_allocator != nullptr)) {
-        g_zcopy_allocator->deallocate(addr);
-    }
+    g_zcopy_allocator->deallocate(addr);
 }

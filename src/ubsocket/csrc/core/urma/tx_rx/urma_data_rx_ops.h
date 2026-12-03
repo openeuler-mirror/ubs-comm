@@ -19,9 +19,7 @@
 #include "core/ubsocket_data_rx.h"
 #include "fc/urma_fc_rx_credit_limiter.h"
 #include "iobuf/ubsocket_iobuf.h"
-#include "jetty/urma_jetty_pool_shared.h"
 #include "urma_event_dispatch.h"
-#include "urma_inter_buf_pool.h"
 #include "urma_socket.h"
 #include "urma_socket_types.h"
 
@@ -94,31 +92,19 @@ public:
      * Shared conn-buf "data reached" entry. The receiver context carries the buffered page the
      * payload landed in; the dispatcher defers the slot progression exactly like DataReached().
      */
-    Result DataReachedPool(const SocketPtr &sock, ReceiverCRContext recv_ctx, uint64_t write_imm,
-                           uint32_t actual_data_size) noexcept
+    Result DataReachedPool(const SocketPtr &sock, ReceiverCRContext recv_ctx, uint64_t write_imm) noexcept
     {
-        return rx_dispatcher_->HandlePoolDataReached(*this, sock, recv_ctx, write_imm, actual_data_size);
+        return rx_dispatcher_->HandlePoolDataReached(*this, sock, recv_ctx, write_imm);
     }
 
-    Result ProcessDataReachedPool(const SocketPtr &sock, ReceiverCRContext recv_ctx, uint64_t write_imm,
-                                  uint32_t actual_data_size, bool page_handoff) noexcept;
-
-    /*
-     * Poller-side page handoff for DIRECT / INLINE: acquire a fresh conn-buf page and repost it as
-     * the jfr's recv WR, so the received page becomes owned by this connection and can be turned
-     * into a Block for the zero-copy read path. Returns false (the received page stays the recv
-     * page, copy fallback) when the arena is exhausted or the repost fails.
-     */
-    bool TryRepostPoolPage(ReceiverCRContext recv_ctx) noexcept;
+    Result ProcessDataReachedPool(const SocketPtr &sock, ReceiverCRContext recv_ctx, uint64_t write_imm) noexcept;
 
     void DiscardPendingEvents() noexcept
     {
         rx_dispatcher_->DiscardPending(*this, SocketPtr{});
     }
 
-    /* already_reposted: the poller already installed a fresh recv page, so the received page is
-     * ours and must be freed instead of reposted. */
-    void DiscardPoolRecv(ReceiverCRContext recv_ctx, bool already_reposted = false) noexcept;
+    void DiscardPoolRecv(ReceiverCRContext recv_ctx) noexcept;
 
     /*
      * Poller/CQE-side "RDMA READ finished" entry, invoked when a READ_DATA_REQUEST CQE arrives.
@@ -193,8 +179,6 @@ private:
 
     void ReleaseSharedInlinePage(uint64_t write_imm) noexcept;
     void ReleaseSharedPage(uint64_t write_imm) noexcept;
-    /* Return a conn-buf page (identified by its address) to the IntermediateBufPool. */
-    void FreePoolPageByAddr(const void *page) noexcept;
     bool ResolveRecvCtrl(UrmaSocket *urma_sock, uint64_t buf_offset, const uint8_t *&base, size_t &capacity) noexcept;
 
     /* A built READ WR chain, held by DataSlot while a suffix is not posted yet (defined below). */
@@ -376,8 +360,7 @@ private:
      * Executed by one of two actors — the poller thread in Inline mode, or the ReadV drain
      * in Dispatcher mode; the rx_dispatcher_ strategy guarantees they never run concurrently.
      */
-    Result ProcessDataReached(const SocketPtr &sock, uint64_t seq_no, uint64_t write_imm,
-                              Block *prebuilt_block = nullptr) noexcept;
+    Result ProcessDataReached(const SocketPtr &sock, uint64_t seq_no, uint64_t write_imm) noexcept;
 
     /*
      * Maps a 23-bit on-wire sequence number into the 64-bit logical space anchored at
@@ -491,50 +474,11 @@ private:
     UrmaSharedJettyPool *shared_jetty_pool_ = nullptr;
 };
 
-ALWAYS_INLINE void UrmaRxOps::DiscardPoolRecv(ReceiverCRContext recv_ctx, bool already_reposted) noexcept
-{
-    if (conn_buf_mode_ != ConnBufMode::SHARED_CONN_BUF || conn_buf_pool_ == nullptr || recv_ctx.with_buf.use_buf == 0) {
-        return;
-    }
-    const auto buf_index = static_cast<uint32_t>(recv_ctx.with_buf.buf_index);
-    if (already_reposted) {
-        /* The poller installed a fresh recv page; this one is owned by us and must be released. */
-        conn_buf_pool_->FreeBuf(buf_index);
-        return;
-    }
-    const auto jfr_index = static_cast<uint32_t>(recv_ctx.with_buf.jfr_index);
-    if (shared_jetty_pool_ == nullptr || !shared_jetty_pool_->RepostRecvPage(jfr_index, buf_index)) {
-        conn_buf_pool_->FreeBuf(buf_index);
-    }
-}
-
-ALWAYS_INLINE void UrmaRxOps::FreePoolPageByAddr(const void *page) noexcept
-{
-    if (UNLIKELY(conn_buf_pool_ == nullptr)) {
-        return;
-    }
-    (void)conn_buf_pool_->FreeBufByAddr(page);
-}
-
 ALWAYS_INLINE uint64_t UrmaRxOps::RecoverSeqNo(uint64_t wireSeq, uint64_t consumed) noexcept
 {
     uint64_t candidate = (consumed & ~(URMA_SEQ_WIRE_MOD - 1)) | (wireSeq & (URMA_SEQ_WIRE_MOD - 1));
     if (candidate < consumed && (consumed - candidate) > URMA_SEQ_WIRE_HALF) {
         candidate += URMA_SEQ_WIRE_MOD;
-    }
-    return candidate;
-}
-
-/* DIRECT carries its seq in the 15-bit imm.ubsocket.seq field (no UrmaMessageHead), so it is
- * expanded modulo 2^15 instead of the 23-bit wire width. Unambiguous only while the in-flight
- * window stays below 2^14; UBS_RX_MAX_IN_FLIGHT (default 1024) satisfies this by default. */
-ALWAYS_INLINE uint64_t RecoverDirectSeqNo(uint64_t wireSeq, uint64_t consumed) noexcept
-{
-    constexpr uint64_t DIRECT_SEQ_MOD = (1ULL << 15);
-    constexpr uint64_t DIRECT_SEQ_HALF = DIRECT_SEQ_MOD / 2;
-    uint64_t candidate = (consumed & ~(DIRECT_SEQ_MOD - 1)) | (wireSeq & (DIRECT_SEQ_MOD - 1));
-    if (candidate < consumed && (consumed - candidate) > DIRECT_SEQ_HALF) {
-        candidate += DIRECT_SEQ_MOD;
     }
     return candidate;
 }

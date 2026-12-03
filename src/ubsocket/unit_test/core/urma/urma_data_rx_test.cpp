@@ -249,7 +249,7 @@ TEST_F(UrmaDataRxTest, ReadV_ClosedWithData_DrainsThenEof)
     auto *ctrl = reinterpret_cast<UrmaCtrlMessage *>(g_recv_buf + CTRL_OFF1);
     ctrl->head.data_count = body_size;
     const char test_data[] = "0123456789";
-    memcpy((reinterpret_cast<char *>(ctrl) + URMA_INLINE_MESSAGE_CTRL_COST), test_data, body_size);
+    memcpy(ctrl->small_io.data, test_data, body_size);
 
     WriteImmData imm;
     imm.ubsocket.opcode = WRITE_IN_BAND;
@@ -278,7 +278,7 @@ TEST_F(UrmaDataRxTest, ReadV_SingleMsgSingleIov_ReturnsFullData)
     auto *ctrl = reinterpret_cast<UrmaCtrlMessage *>(g_recv_buf + buf_unit * UrmaSetting::URMA_SND_BUFF_ALLOC_UNIT);
     ctrl->head.data_count = body_size;
     const char test_data[] = "0123456789";
-    memcpy((reinterpret_cast<char *>(ctrl) + URMA_INLINE_MESSAGE_CTRL_COST), test_data, body_size);
+    memcpy(ctrl->small_io.data, test_data, body_size);
 
     WriteImmData imm;
     imm.ubsocket.opcode = WRITE_IN_BAND;
@@ -305,14 +305,14 @@ TEST_F(UrmaDataRxTest, ReadV_MultiMsgMultiIov_ReturnsTotalData)
     const uint32_t buf_unit2 = 2;
     auto *ctrl1 = reinterpret_cast<UrmaCtrlMessage *>(g_recv_buf + buf_unit1 * UrmaSetting::URMA_SND_BUFF_ALLOC_UNIT);
     ctrl1->head.data_count = body1;
-    memcpy((reinterpret_cast<char *>(ctrl1) + URMA_INLINE_MESSAGE_CTRL_COST), "hello", body1);
+    memcpy(ctrl1->small_io.data, "hello", body1);
     WriteImmData imm1;
     imm1.ubsocket.opcode = WRITE_IN_BAND;
     imm1.ubsocket.buffer_offset = buf_unit1;
 
     auto *ctrl2 = reinterpret_cast<UrmaCtrlMessage *>(g_recv_buf + buf_unit2 * UrmaSetting::URMA_SND_BUFF_ALLOC_UNIT);
     ctrl2->head.data_count = body2;
-    memcpy((reinterpret_cast<char *>(ctrl2) + URMA_INLINE_MESSAGE_CTRL_COST), "world", body2);
+    memcpy(ctrl2->small_io.data, "world", body2);
     WriteImmData imm2;
     imm2.ubsocket.opcode = WRITE_IN_BAND;
     imm2.ubsocket.buffer_offset = buf_unit2;
@@ -343,7 +343,7 @@ TEST_F(UrmaDataRxTest, ReadV_PartialRead_ReturnsPartialData)
     auto *ctrl = reinterpret_cast<UrmaCtrlMessage *>(g_recv_buf + buf_unit * UrmaSetting::URMA_SND_BUFF_ALLOC_UNIT);
     ctrl->head.data_count = body_size;
     const char test_data[] = "0123456789ABCDEFGHIJ";
-    memcpy((reinterpret_cast<char *>(ctrl) + URMA_INLINE_MESSAGE_CTRL_COST), test_data, body_size);
+    memcpy(ctrl->small_io.data, test_data, body_size);
 
     WriteImmData imm;
     imm.ubsocket.opcode = WRITE_IN_BAND;
@@ -367,7 +367,7 @@ TEST_F(UrmaDataRxTest, ReadV_LaterSeqArrivedFirst_ReturnsEAGAIN)
     const uint32_t body_size = 10;
     auto *ctrl = reinterpret_cast<UrmaCtrlMessage *>(g_recv_buf + CTRL_OFF2);
     ctrl->head.data_count = body_size;
-    memcpy((reinterpret_cast<char *>(ctrl) + URMA_INLINE_MESSAGE_CTRL_COST), "ABCDEFGHIJ", body_size);
+    memcpy(ctrl->small_io.data, "ABCDEFGHIJ", body_size);
     WriteImmData imm;
     imm.ubsocket.opcode = WRITE_IN_BAND;
     imm.ubsocket.buffer_offset = CTRL_OFF2 / UrmaSetting::URMA_SND_BUFF_ALLOC_UNIT;
@@ -755,7 +755,7 @@ TEST_F(UrmaDataRxDispatcherTest, ReadV_DrainsDeferredInlineMessage_ReturnsData)
     ctrl->head.data_count = body_size;
     ctrl->head.sequence_no = 0; /* seq re-read by the drain from recv_buf */
     const char test_data[] = "0123456789";
-    memcpy((reinterpret_cast<char *>(ctrl) + URMA_INLINE_MESSAGE_CTRL_COST), test_data, body_size);
+    memcpy(ctrl->small_io.data, test_data, body_size);
 
     WriteImmData imm;
     imm.ubsocket.opcode = WRITE_IN_BAND;
@@ -782,7 +782,7 @@ TEST_F(UrmaDataRxDispatcherTest, ReadV_DrainsMultipleDeferredMessages_InOrder)
     auto *ctrl1 = reinterpret_cast<UrmaCtrlMessage *>(g_recv_buf + buf_unit1 * UrmaSetting::URMA_SND_BUFF_ALLOC_UNIT);
     ctrl1->head.data_count = 5;
     ctrl1->head.sequence_no = 0;
-    memcpy((reinterpret_cast<char *>(ctrl1) + URMA_INLINE_MESSAGE_CTRL_COST), "hello", 5);
+    memcpy(ctrl1->small_io.data, "hello", 5);
     WriteImmData imm1;
     imm1.ubsocket.opcode = WRITE_IN_BAND;
     imm1.ubsocket.buffer_offset = buf_unit1;
@@ -790,7 +790,7 @@ TEST_F(UrmaDataRxDispatcherTest, ReadV_DrainsMultipleDeferredMessages_InOrder)
     auto *ctrl2 = reinterpret_cast<UrmaCtrlMessage *>(g_recv_buf + buf_unit2 * UrmaSetting::URMA_SND_BUFF_ALLOC_UNIT);
     ctrl2->head.data_count = 5;
     ctrl2->head.sequence_no = 1;
-    memcpy((reinterpret_cast<char *>(ctrl2) + URMA_INLINE_MESSAGE_CTRL_COST), "world", 5);
+    memcpy(ctrl2->small_io.data, "world", 5);
     WriteImmData imm2;
     imm2.ubsocket.opcode = WRITE_IN_BAND;
     imm2.ubsocket.buffer_offset = buf_unit2;
@@ -821,7 +821,7 @@ TEST_F(UrmaDataRxDispatcherTest, ReadV_NoDataThenDeferredData_ReturnsEagainThenP
     auto *ctrl = reinterpret_cast<UrmaCtrlMessage *>(g_recv_buf + bufUnit * UrmaSetting::URMA_SND_BUFF_ALLOC_UNIT);
     ctrl->head.data_count = sizeof(testData) - 1;
     ctrl->head.sequence_no = 0;
-    std::copy_n(testData, sizeof(testData) - 1, (reinterpret_cast<char *>(ctrl) + URMA_INLINE_MESSAGE_CTRL_COST));
+    std::copy_n(testData, sizeof(testData) - 1, ctrl->small_io.data);
     WriteImmData imm;
     imm.ubsocket.opcode = WRITE_IN_BAND;
     imm.ubsocket.buffer_offset = bufUnit;
@@ -853,7 +853,7 @@ TEST_F(UrmaDataRxTest, ReadV_BlockingFd_NoDataReturnsEagainThenReceivesPayload)
     const char testData[] = "0123456789";
     auto *ctrl = reinterpret_cast<UrmaCtrlMessage *>(g_recv_buf + CTRL_OFF1);
     ctrl->head.data_count = sizeof(testData) - 1;
-    std::copy_n(testData, sizeof(testData) - 1, (reinterpret_cast<char *>(ctrl) + URMA_INLINE_MESSAGE_CTRL_COST));
+    std::copy_n(testData, sizeof(testData) - 1, ctrl->small_io.data);
     WriteImmData imm;
     imm.ubsocket.opcode = WRITE_IN_BAND;
     imm.ubsocket.buffer_offset = CTRL_OFF1 / UrmaSetting::URMA_SND_BUFF_ALLOC_UNIT;
@@ -900,7 +900,7 @@ TEST_F(UrmaDataRxTest, ReadV_ConsumeAll_ClearsReachEpollIn)
     const uint32_t body_size = 10;
     auto *ctrl = reinterpret_cast<UrmaCtrlMessage *>(g_recv_buf + CTRL_OFF1);
     ctrl->head.data_count = body_size;
-    memcpy((reinterpret_cast<char *>(ctrl) + URMA_INLINE_MESSAGE_CTRL_COST), "0123456789", body_size);
+    memcpy(ctrl->small_io.data, "0123456789", body_size);
     WriteImmData imm;
     imm.ubsocket.opcode = WRITE_IN_BAND;
     imm.ubsocket.buffer_offset = CTRL_OFF1 / UrmaSetting::URMA_SND_BUFF_ALLOC_UNIT;
@@ -925,7 +925,7 @@ TEST_F(UrmaDataRxTest, ReadV_PartialRead_KeepsReachEpollIn)
     const uint32_t body_size = 20;
     auto *ctrl = reinterpret_cast<UrmaCtrlMessage *>(g_recv_buf + CTRL_OFF1);
     ctrl->head.data_count = body_size;
-    memcpy((reinterpret_cast<char *>(ctrl) + URMA_INLINE_MESSAGE_CTRL_COST), "0123456789ABCDEFGHIJ", body_size);
+    memcpy(ctrl->small_io.data, "0123456789ABCDEFGHIJ", body_size);
     WriteImmData imm;
     imm.ubsocket.opcode = WRITE_IN_BAND;
     imm.ubsocket.buffer_offset = CTRL_OFF1 / UrmaSetting::URMA_SND_BUFF_ALLOC_UNIT;
@@ -996,7 +996,7 @@ TEST_F(UrmaDataRxTest, ReadV_PeerClosedWithData_DrainsInOrderThenEof)
     const uint32_t body_size = 10;
     auto *ctrl = reinterpret_cast<UrmaCtrlMessage *>(g_recv_buf + CTRL_OFF1);
     ctrl->head.data_count = body_size;
-    memcpy((reinterpret_cast<char *>(ctrl) + URMA_INLINE_MESSAGE_CTRL_COST), "0123456789", body_size);
+    memcpy(ctrl->small_io.data, "0123456789", body_size);
     WriteImmData data_imm;
     data_imm.ubsocket.opcode = WRITE_IN_BAND;
     data_imm.ubsocket.buffer_offset = CTRL_OFF1 / UrmaSetting::URMA_SND_BUFF_ALLOC_UNIT;

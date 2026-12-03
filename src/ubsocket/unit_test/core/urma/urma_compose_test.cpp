@@ -62,9 +62,6 @@ protected:
     void SetUp() override
     {
         UrmaSetting::Init();
-        /* These tests validate the legacy threshold/compose planner; disable the shared conn-buf
-         * redirect so Build() does not branch into BuildForSharedConnBuf (DIRECT). */
-        UrmaSetting::UBS_CONNECTS_BUF_SHARED_ENABLE = false;
         UrmaSetting::UBS_COMPOSE_MAX_SEND_BUF_UNITS = 8;   /* 8 * 128B = 1KB per message */
         UrmaSetting::UBS_COMPOSE_MAX_LARGE_64K_UNITS = 16; /* 16 * 64KB = 1MB large payload per message */
         InitFakePoolOnce();
@@ -92,11 +89,11 @@ protected:
 
 /* ---------------- AUTO plan builder selection ---------------- */
 
-TEST_F(UrmaComposePlanTest, DefaultPlanModeIsThreshold)
+TEST_F(UrmaComposePlanTest, DefaultPlanModeIsAuto)
 {
-    /* The compiled default is THRESHOLD; UrmaSetting::Init() only overrides it when the env is set. */
+    /* The compiled default is AUTO; UrmaSetting::Init() only overrides it when the env is set. */
     if (getenv("UBS_TX_PLAN_MODE") == nullptr) {
-        EXPECT_EQ(TxPlanMode::THRESHOLD, UrmaSetting::UBS_TX_PLAN_MODE);
+        EXPECT_EQ(TxPlanMode::AUTO, UrmaSetting::UBS_TX_PLAN_MODE);
     }
 }
 

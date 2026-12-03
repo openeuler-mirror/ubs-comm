@@ -11,8 +11,6 @@
 #ifndef UBS_COMM_UBSOCKET_ALLOC_STATIC_SIZE_GC_H
 #define UBS_COMM_UBSOCKET_ALLOC_STATIC_SIZE_GC_H
 
-#include <atomic>
-
 #include "ubsocket_alloc_static_fixed_size_types.h"
 
 namespace ock {
@@ -29,19 +27,6 @@ public:
     bool Inited() noexcept
     {
         return inited_;
-    }
-
-    /* Aggregate free count across both GC lists. Blocks cached in thread caches are NOT
-     * included. Mutations run under the list spinlocks; the atomic only serves lock-free
-     * readers, so relaxed ordering is sufficient. In aligned mode allocation only serves
-     * whole batches, so a free count below one batch can satisfy no request: report 0. */
-    uint32_t FreeBlockCount() const noexcept
-    {
-        const uint32_t free_blocks = free_blocks_.load(std::memory_order_relaxed);
-        if (aligned_allocation_ && free_blocks < STATIC_ALLOC_GC_BATCH_SIZE) {
-            return 0;
-        }
-        return free_blocks;
     }
 
     /**
@@ -94,7 +79,6 @@ private:
     pthread_spinlock_t unaligned_spinlock_;                  /* allocate first lock spin lock */
     bool inited_ = false;                                    /* init or not */
     bool aligned_allocation_ = false;                        /* aligned allocation */
-    std::atomic<uint32_t> free_blocks_{0};                   /* total free blocks in both GC lists */
     uint64_t reserved[1];                                    /* reserved for 64 bytes */
 
     /* non-hot area */
@@ -186,7 +170,6 @@ ALWAYS_INLINE Result StaticFixedGlobalCache::Init(const StaticFixedAllocOptions 
     pthread_spin_lock(&unaligned_spinlock_);
 
     total_mini_blocks_ = mini_blocks_created;
-    free_blocks_.store(mini_blocks_created, std::memory_order_relaxed);
     inited_ = true;
     aligned_allocation_ = options_.enable_aligned_alloc;
     if (aligned_allocation_) {
@@ -226,7 +209,6 @@ ALWAYS_INLINE void StaticFixedGlobalCache::UnInitInner() noexcept
     aligned_free_mini_blocks_ = 0;
     unaligned_free_mini_blocks_ = 0;
     total_mini_blocks_ = 0;
-    free_blocks_.store(0, std::memory_order_relaxed);
 
     inited_ = false;
     pthread_spin_unlock(&aligned_spinlock_);
@@ -317,7 +299,6 @@ ALWAYS_INLINE uint32_t StaticFixedGlobalCache::AlignedAllocOneBatchInnerPartial(
         aligned_mini_blocks__ = one_batch->next_n->next;
         one_batch->next_n->next = nullptr;
         aligned_free_mini_blocks_ -= one_block_blocks;
-        free_blocks_.fetch_sub(one_block_blocks, std::memory_order_relaxed);
         pthread_spin_unlock(&aligned_spinlock_);
         blocks = one_batch;
         return one_block_blocks;
@@ -344,7 +325,6 @@ ALWAYS_INLINE uint32_t StaticFixedGlobalCache::AlignedAllocOneBatchInnerPartial(
     const uint32_t unaligned_block_count = unaligned_free_mini_blocks_;
     unaligned_mini_blocks__ = nullptr;
     unaligned_free_mini_blocks_ = 0;
-    free_blocks_.fetch_sub(unaligned_block_count, std::memory_order_relaxed);
     pthread_spin_unlock(&unaligned_spinlock_);
 
     blocks = unaligned_blocks;
@@ -377,7 +357,6 @@ ALWAYS_INLINE void StaticFixedGlobalCache::AlignedBatchFree(StaticFixedMiniBlock
         block->next_n->next = aligned_mini_blocks__;
         aligned_mini_blocks__ = block;
         aligned_free_mini_blocks_ += freeSize;
-        free_blocks_.fetch_add(freeSize, std::memory_order_relaxed);
         pthread_spin_unlock(&aligned_spinlock_);
         return;
     }
@@ -394,7 +373,6 @@ ALWAYS_INLINE void StaticFixedGlobalCache::AlignedBatchFree(StaticFixedMiniBlock
     block->next_n->next = unaligned_mini_blocks__;
     unaligned_mini_blocks__ = block;
     unaligned_free_mini_blocks_ += freeSize;
-    free_blocks_.fetch_add(freeSize, std::memory_order_relaxed);
 
     /* step4: do tidy under lock */
     TidyUnaligned();
@@ -496,7 +474,6 @@ ALWAYS_INLINE uint32_t StaticFixedGlobalCache::UnalignedAllocateMany(uintptr_t *
     /* the rest of the un-aligned list stays cached */
     unaligned_mini_blocks__ = node;
     unaligned_free_mini_blocks_ -= out_count;
-    free_blocks_.fetch_sub(out_count, std::memory_order_relaxed);
 
     pthread_spin_unlock(&unaligned_spinlock_);
     return out_count;
@@ -530,7 +507,6 @@ ALWAYS_INLINE void StaticFixedGlobalCache::UnalignedFreeMany(uintptr_t *blocks, 
     tail->next = unaligned_mini_blocks__;
     unaligned_mini_blocks__ = head;
     unaligned_free_mini_blocks_ += count;
-    free_blocks_.fetch_add(count, std::memory_order_relaxed);
     pthread_spin_unlock(&unaligned_spinlock_);
 }
 

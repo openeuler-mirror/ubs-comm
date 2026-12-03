@@ -46,7 +46,7 @@ enum class TxPlanMode : uint8_t {
     THRESHOLD = 0, /* threshold splitting */
     MERGE,         /* mini-block merge: coalesce iovs at 64KB granularity before planning */
     COMPOSE,       /* compose: one PRE_WRITE_COMPOSE message mixing inline small IO and page-buffer large IO */
-    AUTO,          /* pick per writev from the iov size mix (SelectTxPlanBuilder) */
+    AUTO,          /* pick per writev from the iov size mix (SelectTxPlanBuilder); default */
 };
 
 /* flow control mode selection (UBS_FLOW_CONTROL env, string form): "none" | "rx_fc" | "tx_fc" | "tx_rx_fc" */
@@ -122,7 +122,7 @@ public:
     static uint32_t UBS_COMPOSE_MAX_SEND_BUF_UNITS;
     /* compose: large-IO payload cap per message in 64KB units; range 4-64; default 16 (=1MB) */
     static uint32_t UBS_COMPOSE_MAX_LARGE_64K_UNITS;
-    /* send plan builder selection from UBS_TX_PLAN_MODE: threshold | merge | compose | auto; default threshold */
+    /* send plan builder selection from UBS_TX_PLAN_MODE: threshold | merge | compose | auto; default auto */
     static TxPlanMode UBS_TX_PLAN_MODE;
     static uint32_t
         UBS_TX_MERGE_MAX_IOVCNT; /* merge 模式: writev 的 iov 个数超过此值则跳过 merge 回退 threshold 原始流程; range 1-65536, 默认 128 */
