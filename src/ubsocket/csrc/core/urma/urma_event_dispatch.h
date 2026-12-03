@@ -64,7 +64,7 @@ public:
      * command carrying recv_ctx.
      */
     virtual Result HandlePoolDataReached(UrmaRxOps &ops, const SocketPtr &sock, ReceiverCRContext recv_ctx,
-                                         uint64_t write_imm, uint32_t actual_data_size) noexcept = 0;
+                                         uint64_t write_imm) noexcept = 0;
 
     /*
      * Consumer side, invoked at the start of every ReadV. Queue mode drains the deferred

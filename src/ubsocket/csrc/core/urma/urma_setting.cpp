@@ -98,7 +98,7 @@ uint32_t UrmaSetting::UBS_KEEPALIVE_PROBES = 1;
 BufShrinkMode UrmaSetting::UBS_BUF_SHRINK_MODE = BufShrinkMode::ENABLED;
 uint32_t UrmaSetting::UBS_CONNECTS_BUF_DEFAULT_KB = 64;
 uint32_t UrmaSetting::UBS_INLINE_DATA_THRESHOLD =
-    6144; /* inline budget in bytes (incl. block-aligned header); effective dispatch threshold = value - URMA_INLINE_MESSAGE_CTRL_COST (default 6144-32=6112) */
+    6144; /* inline budget in bytes (incl. header); effective dispatch threshold = value - URMA_INLINE_MESSAGE_CTRL_COST (default 6144-24=6120) */
 uint32_t UrmaSetting::UBS_WRITE_LARGE_THRESHOLD =
     64; /* large-iov batching threshold in ThresholdTxPlanBuilder; 0 = flush each large iov individually */
 uint32_t UrmaSetting::UBS_WRITE_SMALL_THRESHOLD =
@@ -108,7 +108,7 @@ uint32_t UrmaSetting::UBS_COMPOSE_MAX_SEND_BUF_UNITS = 8;
 /* compose: large-IO payload cap per message in 64KB units, 16 -> 1MB */
 uint32_t UrmaSetting::UBS_COMPOSE_MAX_LARGE_64K_UNITS = 16;
 /* send plan builder selection from UBS_TX_PLAN_MODE: threshold | merge | compose | auto */
-TxPlanMode UrmaSetting::UBS_TX_PLAN_MODE = TxPlanMode::THRESHOLD;
+TxPlanMode UrmaSetting::UBS_TX_PLAN_MODE = TxPlanMode::AUTO;
 uint32_t UrmaSetting::UBS_TX_MERGE_MAX_IOVCNT =
     8; /* merge 模式: writev iov 个数下限, 小于则跳过 merge 回退 threshold 原始流程 */
 uint32_t UrmaSetting::UBS_RX_MAX_IN_FLIGHT =
@@ -313,16 +313,14 @@ Result UrmaSetting::LoadEnv()
     }
     if (GS::GetEnvAndValidate(ENV_UBS_TX_PLAN_MODE, str_env_value)) {
         /* StrEnumRule already restricts values to "threshold|merge|compose|auto"; the else branch is defensive */
-        if (str_env_value == "threshold") {
-            UBS_TX_PLAN_MODE = TxPlanMode::THRESHOLD;
-        } else if (str_env_value == "merge") {
+        if (str_env_value == "merge") {
             UBS_TX_PLAN_MODE = TxPlanMode::MERGE;
         } else if (str_env_value == "compose") {
             UBS_TX_PLAN_MODE = TxPlanMode::COMPOSE;
         } else if (str_env_value == "auto") {
             UBS_TX_PLAN_MODE = TxPlanMode::AUTO;
         } else {
-            UBS_TX_PLAN_MODE = TxPlanMode::THRESHOLD;
+            UBS_TX_PLAN_MODE = TxPlanMode::AUTO;
         }
         UBS_VLOG_INFO("UBS_TX_PLAN_MODE=%s(%d)", str_env_value.c_str(), static_cast<int>(UBS_TX_PLAN_MODE));
     }
@@ -402,14 +400,6 @@ Result UrmaSetting::LoadEnv()
     }
     if (GS::GetEnvAndValidate(ENV_URMA_POLL_BATCH_SIZE, int64_env_value)) {
         UBS_POLL_BATCH_COUNT = static_cast<uint32_t>(int64_env_value);
-    }
-    /* Shared conn-buf mode always plans via ThresholdTxPlanBuilder (which dispatches to
-     * BuildForSharedConnBuf); AUTO's per-iov-size compose/merge selection does not apply there,
-     * so pin AUTO to THRESHOLD once the final mode flags are known. */
-    if (UBS_CONNECTS_BUF_SHARED_ENABLE && UBS_JETTY_POOL_MODE == JETTY_TYPE_SHARED &&
-        UBS_TX_PLAN_MODE == TxPlanMode::AUTO) {
-        UBS_TX_PLAN_MODE = TxPlanMode::THRESHOLD;
-        UBS_VLOG_INFO("shared conn-buf: force UBS_TX_PLAN_MODE=AUTO to THRESHOLD");
     }
     return UBS_OK;
 }

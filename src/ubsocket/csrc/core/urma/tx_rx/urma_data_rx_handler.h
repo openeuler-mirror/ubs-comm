@@ -34,10 +34,9 @@ class RxDataHandler {
 public:
     virtual ~RxDataHandler() = default;
 
-    /* Poller-side data CQE (WRITE_IN_BAND / PRE_WRITE_COMPOSE / DIRECT). actual_data_size is the
-     * SEND completion byte count (used by DIRECT, which carries no UrmaMessageHead). */
+    /* Poller-side data CQE (WRITE_IN_BAND / PRE_WRITE_COMPOSE). */
     virtual Result OnDataCqe(UrmaRxOps &ops, const SocketPtr &sock, const WriteImmData &imm, ReceiverCRContext recv_ctx,
-                             uint32_t actual_data_size) noexcept = 0;
+                             uint64_t seq_no) noexcept = 0;
     /* Poller-side control CQE (zero-payload SEND: ACK/CLOSE/SHUTDOWN/KEEP_ALIVE). */
     virtual Result OnControlCqe(const SocketPtr &sock, const WriteImmData &imm,
                                 ReceiverCRContext recv_ctx) noexcept = 0;

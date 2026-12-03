@@ -64,16 +64,10 @@ public:
         return ops.ProcessDataReadFinished(sock, seq_no);
     }
 
-    Result HandlePoolDataReached(UrmaRxOps &ops, const SocketPtr &sock, ReceiverCRContext recv_ctx, uint64_t write_imm,
-                                 uint32_t actual_data_size) noexcept override
+    Result HandlePoolDataReached(UrmaRxOps &ops, const SocketPtr &sock, ReceiverCRContext recv_ctx,
+                                 uint64_t write_imm) noexcept override
     {
-        const WriteImmData imm{write_imm};
-        bool reposted = false;
-        if (imm.ubsocket.opcode == DIRECT_SEND || imm.ubsocket.opcode == WRITE_IN_BAND) {
-            /* Poller-side immediate repost: the received page can then be handed to the reader as a Block. */
-            reposted = ops.TryRepostPoolPage(recv_ctx);
-        }
-        return ops.ProcessDataReachedPool(sock, recv_ctx, write_imm, actual_data_size, reposted);
+        return ops.ProcessDataReachedPool(sock, recv_ctx, write_imm);
     }
 
     void DrainEvents(UrmaRxOps &ops, const SocketPtr &sock) noexcept override
@@ -121,28 +115,17 @@ public:
         return UBS_DEFERRED;
     }
 
-    Result HandlePoolDataReached(UrmaRxOps &ops, const SocketPtr &sock, ReceiverCRContext recv_ctx, uint64_t write_imm,
-                                 uint32_t actual_data_size) noexcept override
+    Result HandlePoolDataReached(UrmaRxOps &ops, const SocketPtr &sock, ReceiverCRContext recv_ctx,
+                                 uint64_t write_imm) noexcept override
     {
+        (void)write_imm;
         EnsureQueue();
-        EpollDispatchCommandUnion command;
-        const WriteImmData imm{write_imm};
-        bool reposted = false;
-        if (imm.ubsocket.opcode == DIRECT_SEND || imm.ubsocket.opcode == WRITE_IN_BAND) {
-            /* Poller-side immediate repost: the received page becomes ours, carried to the reader. */
-            reposted = ops.TryRepostPoolPage(recv_ctx);
-        }
-        if (UNLIKELY(imm.ubsocket.opcode == DIRECT_SEND)) {
-            command = EpollDispatchCommandUnion::MakeDataReachedPoolDirect(
-                recv_ctx, static_cast<uint16_t>(imm.ubsocket.seq), static_cast<uint16_t>(actual_data_size), reposted);
-        } else {
-            command = EpollDispatchCommandUnion::MakeDataReachedPool(recv_ctx, reposted);
-        }
+        auto command = EpollDispatchCommandUnion::MakeDataReachedPool(recv_ctx);
         if (UNLIKELY(!queue_->Push(command.value))) {
             LogQueueFull(sock, command.Type());
             /* The queued event owns the recv page reference: dropping it without returning the
-             * page leaks arena capacity. A reposted page is ours, so free it instead of reposting. */
-            ops.DiscardPoolRecv(recv_ctx, reposted);
+             * page leaks arena capacity. */
+            ops.DiscardPoolRecv(recv_ctx);
             return UBS_ERROR;
         }
         static_cast<UrmaSocket *>(sock.Get())->NotifySocketReadable();
@@ -176,14 +159,7 @@ public:
             for (auto i = 0U; i < count; i++) {
                 EpollDispatchCommandUnion command{events[i]};
                 if (command.Type() == EpollDispatchCommandType::DATA_REACHED_POOL) {
-                    ops.ProcessDataReachedPool(sock, command.RecvCtx(), 0, 0, command.PoolReposted());
-                } else if (command.Type() == EpollDispatchCommandType::DATA_REACHED_POOL_DIRECT) {
-                    /* Rebuild the sender-side imm shape (opcode + wire seq); length rides along
-                     * because the DIRECT page has no UrmaMessageHead to read it from. */
-                    WriteImmData imm{static_cast<uint64_t>(DIRECT_SEND), 0};
-                    imm.ubsocket.seq = command.PoolDirectSeq();
-                    ops.ProcessDataReachedPool(sock, command.PoolDirectRecvCtx(), imm.data, command.PoolDirectLen(),
-                                               command.PoolDirectReposted());
+                    ops.ProcessDataReachedPool(sock, command.RecvCtx(), 0);
                 } else if (command.Type() == EpollDispatchCommandType::DATA_REACHED) {
                     WriteImmData imm_data{command.ImmData()};
                     auto recv_offset = imm_data.ubsocket.buffer_offset * UrmaSetting::URMA_SND_BUFF_ALLOC_UNIT;
@@ -211,9 +187,7 @@ public:
             for (auto i = 0U; i < count; i++) {
                 EpollDispatchCommandUnion command{events[i]};
                 if (command.Type() == EpollDispatchCommandType::DATA_REACHED_POOL) {
-                    ops.DiscardPoolRecv(command.RecvCtx(), command.PoolReposted());
-                } else if (command.Type() == EpollDispatchCommandType::DATA_REACHED_POOL_DIRECT) {
-                    ops.DiscardPoolRecv(command.PoolDirectRecvCtx(), command.PoolDirectReposted());
+                    ops.DiscardPoolRecv(command.RecvCtx());
                 }
             }
         }

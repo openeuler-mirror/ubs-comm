@@ -10,10 +10,6 @@
  */
 #include "urma_data_rx_ops.h"
 
-#include <algorithm>
-#include <cstring>
-#include <new>
-
 #include "jetty/urma_jetty_pool_shared.h"
 #include "urma_inter_buf_pool.h"
 
@@ -136,15 +132,6 @@ bool CopyIntoBlockChain(Block *head, size_t offset, const void *src, size_t len)
         }
     }
     return copied == len;
-}
-
-/* Overlay a valid Block on a received conn-buf page. The wire payload starts at sizeof(Block)
- * (DIRECT sends a 32-byte prefix; INLINE pads the 24-byte UrmaMessageHead by 8 bytes), so the
- * whole page becomes a zero-copy Block without moving the payload. */
-Block *BuildPoolBlock(uint8_t *page, uint32_t length, uint32_t pageSize) noexcept
-{
-    const uint32_t cap = std::min(length, pageSize - static_cast<uint32_t>(sizeof(Block)));
-    return new (page) Block(reinterpret_cast<char *>(page) + sizeof(Block), cap);
 }
 } // namespace
 
@@ -274,7 +261,7 @@ bool UrmaRxOps::ResolveRecvCtrl(UrmaSocket *urma_sock, uint64_t buf_offset, cons
         if (UNLIKELY(conn_buf_pool_ == nullptr)) {
             return false;
         }
-        base = static_cast<const uint8_t *>(conn_buf_pool_->ResolveBuf(static_cast<uint32_t>(buf_offset)));
+        base = static_cast<const uint8_t *>(conn_buf_pool_->ResolveRecvBuf(static_cast<uint32_t>(buf_offset)));
         capacity = conn_buf_pool_->GetPageSize();
         return base != nullptr;
     }
@@ -290,87 +277,43 @@ bool UrmaRxOps::ResolveRecvCtrl(UrmaSocket *urma_sock, uint64_t buf_offset, cons
     return true;
 }
 
-Result UrmaRxOps::ProcessDataReachedPool(const SocketPtr &sock, ReceiverCRContext recv_ctx, uint64_t write_imm,
-                                         uint32_t actual_data_size, bool page_handoff) noexcept
+Result UrmaRxOps::ProcessDataReachedPool(const SocketPtr &sock, ReceiverCRContext recv_ctx, uint64_t write_imm) noexcept
 {
+    (void)write_imm;
     if (UNLIKELY(conn_buf_mode_ != ConnBufMode::SHARED_CONN_BUF || conn_buf_pool_ == nullptr ||
                  recv_ctx.with_buf.use_buf == 0)) {
         return UBS_ERROR;
     }
-    const uint32_t buf_index = static_cast<uint32_t>(recv_ctx.with_buf.buf_index);
-    auto *page = static_cast<uint8_t *>(conn_buf_pool_->ResolveBuf(buf_index));
+    auto *page = static_cast<const uint8_t *>(conn_buf_pool_->ResolveRecvBuf(recv_ctx.with_buf.buf_index));
     if (UNLIKELY(page == nullptr)) {
-        UBS_VLOG_ERR("socket(%d) shared recv page(%u) is not allocated", sock->Fd(), static_cast<unsigned>(buf_index));
-        if (page_handoff) {
-            /* The poller already reposted a fresh page, so this one must be returned instead of reposted. */
-            conn_buf_pool_->FreeBuf(buf_index);
-        }
+        UBS_VLOG_ERR("socket(%d) shared recv page(%u) is not allocated", sock->Fd(),
+                     static_cast<unsigned>(recv_ctx.with_buf.buf_index));
         return UBS_ERROR;
     }
-    const uint32_t jfr_index = static_cast<uint32_t>(recv_ctx.with_buf.jfr_index);
-    const uint32_t page_size = conn_buf_pool_->GetPageSize();
-
-    const WriteImmData sender_imm{write_imm};
-    if (UNLIKELY(sender_imm.ubsocket.opcode == DIRECT_SEND)) {
-        /* DIRECT: the wire payload is [sizeof(Block) prefix][user data]; only the user-data length
-         * comes from the SEND completion. The wire seq lives in the imm (15 bits). fd/seq carry the
-         * receive page/jfr bookkeeping and buffer_offset stores the user-data length. */
-        const uint32_t bounded = actual_data_size > page_size ? page_size : actual_data_size;
-        const uint32_t data_len = bounded > sizeof(Block) ? bounded - static_cast<uint32_t>(sizeof(Block)) : 0U;
-        Block *prebuilt = page_handoff ? BuildPoolBlock(page, data_len, page_size) : nullptr;
-        WriteImmData slot_imm{DIRECT_SEND, data_len};
-        slot_imm.ubsocket.fd = buf_index;
-        slot_imm.ubsocket.seq = jfr_index;
-        const uint64_t seq_no =
-            RecoverDirectSeqNo(sender_imm.ubsocket.seq, consume_seq_no_.load(std::memory_order_acquire));
-        return ProcessDataReached(sock, seq_no, slot_imm.data, prebuilt);
-    }
-
     const auto *head = reinterpret_cast<const UrmaMessageHead *>(page);
-    /* Capture every wire field BEFORE overlaying the Block: BuildPoolBlock overwrites [0, sizeof(Block)),
-     * which covers the 24-byte UrmaMessageHead. */
-    const uint32_t opcode = static_cast<uint32_t>(head->opcode);
-    const uint64_t wire_seq = head->sequence_no;
-    const uint32_t data_offset = static_cast<uint32_t>(head->data_offset);
-    const uint32_t data_count = static_cast<uint32_t>(head->data_count);
-    Block *prebuilt = nullptr;
-    if (UNLIKELY(page_handoff)) {
-        if (opcode != WRITE_IN_BAND) {
-            /* Defensive: the poller only hands off DIRECT / INLINE pages. Return the page rather
-             * than leaking it and let the message fail (the control page was not processed). */
-            UBS_VLOG_ERR("socket(%d) unexpected pool handoff for opcode(%u)", sock->Fd(), opcode);
-            conn_buf_pool_->FreeBuf(buf_index);
-            return UBS_ERROR;
-        }
-        prebuilt = BuildPoolBlock(page, data_count, page_size);
-    }
+    const uint32_t jfr_index = static_cast<uint32_t>(recv_ctx.with_buf.jfr_index);
+    const uint32_t buf_index = static_cast<uint32_t>(recv_ctx.with_buf.buf_index);
     /*
-     * Keep the sender's wire buffer id in buffer_offset: it is what the POST_WRITE/WRITE_IN_BAND_ACK
-     * must echo. The receive page/jfr are local-only bookkeeping, stored in the unused fd/seq
+     * Keep the sender's wire buffer id in buffer_offset: it is what the POST_WRITE ACK must
+     * echo. The receive page/jfr are local-only bookkeeping, stored in the unused fd/seq
      * fields of this slot's copy (the ACK uses buffer_offset + the explicit seq argument).
      */
-    WriteImmData imm{opcode, data_offset};
+    WriteImmData imm{head->opcode, head->data_offset};
     imm.ubsocket.fd = buf_index;
     imm.ubsocket.seq = jfr_index;
-    return ProcessDataReached(sock, wire_seq, imm.data, prebuilt);
+    return ProcessDataReached(sock, head->sequence_no, imm.data);
 }
 
-bool UrmaRxOps::TryRepostPoolPage(ReceiverCRContext recv_ctx) noexcept
+void UrmaRxOps::DiscardPoolRecv(ReceiverCRContext recv_ctx) noexcept
 {
-    if (UNLIKELY(conn_buf_mode_ != ConnBufMode::SHARED_CONN_BUF || conn_buf_pool_ == nullptr ||
-                 shared_jetty_pool_ == nullptr || recv_ctx.with_buf.use_buf == 0)) {
-        return false;
+    if (conn_buf_mode_ != ConnBufMode::SHARED_CONN_BUF || conn_buf_pool_ == nullptr || recv_ctx.with_buf.use_buf == 0) {
+        return;
     }
-    uint32_t new_index = 0;
-    void *new_page = nullptr;
-    if (UNLIKELY(!conn_buf_pool_->AllocateBuf(new_index, new_page))) {
-        return false;
+    const auto buf_index = static_cast<uint32_t>(recv_ctx.with_buf.buf_index);
+    const auto jfr_index = static_cast<uint32_t>(recv_ctx.with_buf.jfr_index);
+    if (shared_jetty_pool_ == nullptr || !shared_jetty_pool_->RepostRecvPage(jfr_index, buf_index)) {
+        conn_buf_pool_->FreeRecvBuf(buf_index);
     }
-    if (UNLIKELY(!shared_jetty_pool_->RepostRecvPage(static_cast<uint32_t>(recv_ctx.with_buf.jfr_index), new_index))) {
-        conn_buf_pool_->FreeBuf(new_index);
-        return false;
-    }
-    return true;
 }
 
 void UrmaRxOps::ReleaseSharedPage(uint64_t write_imm) noexcept
@@ -383,7 +326,7 @@ void UrmaRxOps::ReleaseSharedPage(uint64_t write_imm) noexcept
     const auto buf_index = static_cast<uint32_t>(imm.ubsocket.fd);
     const auto jfr_index = static_cast<uint32_t>(imm.ubsocket.seq);
     if (shared_jetty_pool_ == nullptr || !shared_jetty_pool_->RepostRecvPage(jfr_index, buf_index)) {
-        conn_buf_pool_->FreeBuf(buf_index);
+        conn_buf_pool_->FreeRecvBuf(buf_index);
     }
 }
 
@@ -393,10 +336,7 @@ void UrmaRxOps::ReleaseSharedInlinePage(uint64_t write_imm) noexcept
         return;
     }
     WriteImmData imm{write_imm};
-    /* PRE_WRITE pages are released by the READ path; POOL_DATA_BLOCK pages were handed to the
-     * upper layer as a Block (released via ubsocket_iobuf_deallocate), so never repost them. */
-    if (imm.ubsocket.opcode == PRE_WRITE || imm.ubsocket.opcode == PRE_WRITE_COMPOSE ||
-        imm.ubsocket.opcode == POOL_DATA_BLOCK) {
+    if (imm.ubsocket.opcode == PRE_WRITE || imm.ubsocket.opcode == PRE_WRITE_COMPOSE) {
         return;
     }
     ReleaseSharedPage(write_imm);
@@ -748,70 +688,40 @@ void UrmaRxOps::FcAbortRead(uint64_t seq_no) noexcept
     RemoveSlot(slot);
 }
 
-Result UrmaRxOps::ProcessDataReached(const SocketPtr &sock, uint64_t seq_no, uint64_t write_imm,
-                                     Block *prebuilt_block) noexcept
+Result UrmaRxOps::ProcessDataReached(const SocketPtr &sock, uint64_t seq_no, uint64_t write_imm) noexcept
 {
-    const auto dropReceivedPage = [&]() noexcept {
-        if (prebuilt_block != nullptr) {
-            /* The poller already reposted a fresh page, so this page is ours to release. */
-            FreePoolPageByAddr(prebuilt_block);
-            prebuilt_block = nullptr;
-        } else {
-            /* No handoff: the page was consumed from the jfr, repost it so the prefill depth holds. */
-            ReleaseSharedPage(write_imm);
-        }
-    };
-
     uint64_t consumed = consume_seq_no_.load(std::memory_order_acquire);
     seq_no = RecoverSeqNo(seq_no, consumed);
     if (seq_no < consumed) {
         UBS_VLOG_WARN("socket(%d) data reached seq(%lu) below consumed consumed(%lu) max(%lu)", sock->Fd(), seq_no,
                       consumed);
-        /* Already consumed: stale/duplicate delivery, ignore (mirrors the old slot-reuse path).
-         * Shared conn-buf: the page was consumed from the jfr, repost it so the prefill depth holds. */
-        dropReceivedPage();
+        /* Already consumed: stale/duplicate delivery, ignore (mirrors the old slot-reuse path). */
         return UBS_LATER_SEQ;
     }
     const uint64_t maxInFlight = static_cast<uint64_t>(UrmaSetting::UBS_RX_MAX_IN_FLIGHT);
     if (UNLIKELY(seq_no >= consumed + maxInFlight)) {
         UBS_SLOG_ERR("socket(" << sock->Fd() << ") data reached seq(" << seq_no << ") beyond window consumed("
                                << consumed << ") max(" << maxInFlight << "), message dropped without ack, rx stalls");
-        dropReceivedPage();
         return UBS_PREFILL_RX;
     }
 
     auto *slot = AcquireSlot(seq_no);
     if (UNLIKELY(slot == nullptr)) {
-        dropReceivedPage();
         return UBS_ERROR;
     }
 
-    const WriteImmData imm_data{write_imm};
-    /* INLINE keeps the sender's page alive until the receiver acks; legacy peers (no inline CQE
-     * release) need WRITE_IN_BAND_ACK. DIRECT has no sender-side page, so it never acks. */
-    const bool inline_handoff = prebuilt_block != nullptr && imm_data.ubsocket.opcode == WRITE_IN_BAND;
     {
         SpinGuard guard(&slot_lock_);
         if (UNLIKELY(FindSlotLocked(seq_no) != nullptr)) {
             UBS_VLOG_ERR("socket(%d) data reached seq(%lu) already in flight", sock->Fd(), seq_no);
             ReleaseSlot(slot);
-            dropReceivedPage();
             return UBS_PREFILL_RX;
         }
-        if (prebuilt_block != nullptr) {
-            /* The received pool page is now a Block owned by the slot; mark it so the read/retire
-             * paths treat it as a block chain and never repost the page. */
-            WriteImmData slot_imm{write_imm};
-            slot_imm.ubsocket.opcode = static_cast<uint64_t>(POOL_DATA_BLOCK);
-            slot->write_imm = slot_imm.data;
-            slot->data_block = prebuilt_block;
-            prebuilt_block = nullptr;
-        } else {
-            slot->write_imm = write_imm;
-        }
+        slot->write_imm = write_imm;
         InsertSlotLocked(slot);
     }
 
+    WriteImmData imm_data{write_imm};
     if (imm_data.ubsocket.opcode == PRE_WRITE) {
         auto res = IssueReadRequest(sock, seq_no, write_imm, *slot);
         if (UNLIKELY(res == UBS_ERROR)) {
@@ -843,10 +753,6 @@ Result UrmaRxOps::ProcessDataReached(const SocketPtr &sock, uint64_t seq_no, uin
         }
         slot->rx_state.store(URMA_RX_STS_DATA_READY, std::memory_order_release);
         static_cast<SocketBase *>(sock.Get())->GetStatistics().UpdateStats(StatCounters::RX_PACKET_COUNT, 1);
-    }
-    if (inline_handoff && UNLIKELY(!static_cast<UrmaSocket *>(sock.Get())->InlineCqeReleaseEnabled())) {
-        /* The data now lives in the receiver's Block page; release the sender's inline send page. */
-        (void)ResponseCtrlMessage(sock, WRITE_IN_BAND_ACK, imm_data.ubsocket.buffer_offset, seq_no);
     }
     auto res = seq_no == consume_seq_no_.load(std::memory_order_acquire) ? UBS_OK : UBS_LATER_SEQ;
     UBS_VLOG_TRACE("socket(%d) data reached seq_no(%lu) consumed(%lu) res(%d)", sock->Fd(), seq_no,
@@ -1079,10 +985,8 @@ ssize_t UrmaRxOps::ReadVOnce(const SocketPtr &sock, const struct iovec *iov, int
     }
 
     WriteImmData imm_data{slot->write_imm};
-    /* PRE_WRITE large IO and POOL_DATA_BLOCK (DIRECT/INLINE pool handoff) both carry a received
-     * Block chain, so they take the same zero-copy read path. */
-    const bool block_ready = imm_data.ubsocket.opcode == PRE_WRITE || imm_data.ubsocket.opcode == POOL_DATA_BLOCK;
-    bool zero_copy = block_ready && (flags & UBS_IO_FLAG_USE_BRPC_BLOCK) == UBS_IO_FLAG_USE_BRPC_BLOCK;
+    bool zero_copy = imm_data.ubsocket.opcode == PRE_WRITE &&
+                     (flags & UBS_IO_FLAG_USE_BRPC_BLOCK) == UBS_IO_FLAG_USE_BRPC_BLOCK;
     /* ZeroCopyRead 只按 iov[0] 定位目标块，多 iov 时越界/丢数据，退回拷贝路径。 */
     if (zero_copy && iovcnt != 1) {
         zero_copy = false;
@@ -1119,9 +1023,6 @@ ssize_t UrmaRxOps::ReadVOnce(const SocketPtr &sock, const struct iovec *iov, int
             fully_consumed = ConsumeBlockData(sock, *slot, w, flags);
         } else if (imm_data.ubsocket.opcode == PRE_WRITE_COMPOSE) {
             /* 组合消息在 RECEIVED 时已物化为本地 block 链（小段拷贝 + 大段 READ），按块链顺序消费 */
-            fully_consumed = ConsumeBlockData(sock, *slot, w, flags);
-        } else if (imm_data.ubsocket.opcode == POOL_DATA_BLOCK) {
-            /* DIRECT/INLINE pool handoff: the received page is a Block chain. */
             fully_consumed = ConsumeBlockData(sock, *slot, w, flags);
         } else {
             fully_consumed = ConsumeInlineData(sock, *slot, w, flags);
@@ -1657,21 +1558,14 @@ bool UrmaRxOps::ConsumeInlineData(const SocketPtr &sock, DataSlot &slot, IovWrit
         return false;
     }
     const auto *req = reinterpret_cast<const UrmaCtrlMessage *>(src_base);
-    /* Both DIRECT and INLINE place the payload at sizeof(Block): DIRECT sends a 32-byte prefix,
-     * INLINE pads the 24-byte UrmaMessageHead by 8 bytes (block-aligned). DIRECT carries its
-     * payload length in buffer_offset (set by ProcessDataReachedPool from the SEND completion). */
-    const bool isDirect = (imm_data.ubsocket.opcode == DIRECT_SEND);
-    const size_t baseOffset = sizeof(Block);
-    const size_t payloadLen = isDirect ? static_cast<size_t>(imm_data.ubsocket.buffer_offset) :
-                                         static_cast<size_t>(req->head.data_count);
-    const auto available = payloadLen - consume_offset_;
+    const auto available = static_cast<size_t>(req->head.data_count) - consume_offset_;
 
     size_t copied = 0;
     while (w.idx < w.iovcnt && copied < available) {
         auto iov_remain = static_cast<size_t>(w.iov[w.idx].iov_len) - w.offset;
         auto copy_len = std::min(iov_remain, available - copied);
         auto *iov_dst = static_cast<uint8_t *>(w.iov[w.idx].iov_base) + w.offset;
-        auto read_offset = baseOffset + consume_offset_ + copied;
+        auto read_offset = static_cast<size_t>(URMA_INLINE_MESSAGE_CTRL_COST) + consume_offset_ + copied;
         std::memcpy(iov_dst, src_base + read_offset, copy_len);
 
         copied += copy_len;
@@ -1685,9 +1579,8 @@ bool UrmaRxOps::ConsumeInlineData(const SocketPtr &sock, DataSlot &slot, IovWrit
 
     if (copied == available) {
         /* Capable shared peers release their 4K send page from the sender SEND completion CQE.
-         * Legacy peers still require the in-band ACK to release their ring/shared page. DIRECT
-         * has no sender-side page to release, so it never ACKs. */
-        if (!isDirect && UNLIKELY(!urma_sock->InlineCqeReleaseEnabled())) {
+         * Legacy peers still require the in-band ACK to release their ring/shared page. */
+        if (UNLIKELY(!urma_sock->InlineCqeReleaseEnabled())) {
             ResponseCtrlMessage(sock, WRITE_IN_BAND_ACK, imm_data.ubsocket.buffer_offset, seq);
         }
         return true;
