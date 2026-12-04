@@ -807,7 +807,7 @@ TEST_F(UrmaSocketTest, HandleCqe_ConnectionError_ReceiverSide_LogsWithoutClosing
     UrmaBackend::Instance().HandleCqe(0, 1, &cr);
 
     EXPECT_GE(g_errLogCount, 1);
-    EXPECT_NE(std::string::npos, g_lastErrLog.find("skip breaking connection with link switching disabled"));
+    EXPECT_NE(std::string::npos, g_lastErrLog.find("Link switching is disabled"));
     EXPECT_EQ(SOCK_STAT_ESTABLISHED, urma_sock->State());
     EXPECT_FALSE(urma_sock->IsPeerReset());
     EXPECT_FALSE(urma_sock->IsClosed());
@@ -835,7 +835,7 @@ TEST_F(UrmaSocketTest, HandleCqe_ConnectionError_SenderSide_LogsWithoutClosing)
     UrmaBackend::Instance().HandleCqe(0, 1, &cr);
 
     EXPECT_EQ(1, g_errLogCount);
-    EXPECT_NE(std::string::npos, g_lastErrLog.find("skip breaking connection with link switching disabled"));
+    EXPECT_NE(std::string::npos, g_lastErrLog.find("Link switching is disabled"));
     EXPECT_EQ(SOCK_STAT_ESTABLISHED, urma_sock->State());
     EXPECT_FALSE(urma_sock->IsPeerReset());
     EXPECT_FALSE(urma_sock->IsClosed());

@@ -226,8 +226,11 @@ ssize_t DataTxPlanExecutor::WriteInline(const SocketPtr &sock, const struct iove
     req->head.trace_time = ubsocket_get_timeNs();
 
     if (UNLIKELY(rw.dst.sge->user_tseg->token_id == 0)) {
-        UBS_VLOG_ERR("PostWriteImm WRITE_IN_BAND remote dst token_id=0 fd=%d seq=%lu addr=0x%lx len=%u user_ctx=0x%lx",
-                     ops_.fd_, seq_no, rw.dst.sge->addr, rw.dst.sge->len, user_ctx);
+        UBS_SLOG_ERR("The in-band write uses remote destination token_id 0 so the segment may be unregistered and the "
+                     "post may fail at the URMA layer; verify remote user token registration before posting. ( "
+                     << "token_id=0, seq=" << seq_no << ", addr=0x" << std::hex << rw.dst.sge->addr << std::dec
+                     << ", len=" << rw.dst.sge->len << ", user_ctx=0x" << std::hex << user_ctx << std::dec << ", "
+                     << urma_sock->LogInfo() << " )");
     }
     PROF_START(URMA_INLINE_POST);
     auto urma_ret =
@@ -242,7 +245,9 @@ ssize_t DataTxPlanExecutor::WriteInline(const SocketPtr &sock, const struct iove
          * after slot reuse would fool the ack's null-check */
         req->head.user_ctx = 0;
         urma_sock->send_buf_->DeferRelease(buf_offset, real_size);
-        UBS_SLOG_ERR("[URMA_API] Urma post write_imm for seq_no: " << seq_no << " return " << urma_ret);
+        UBS_SLOG_ERR("Urma post write_imm for an in-band control message failed so send-ring space is deferred-released "
+                     "and the write returns EAGAIN; check jetty depth and link health. ( "
+                     << "seq=" << seq_no << ", urma_ret=" << urma_ret << ", " << urma_sock->LogInfo() << " )");
         ops_.ClearWritableIfBlocked(sock);
         errno = EAGAIN;
         return -1;
@@ -269,8 +274,9 @@ ssize_t DataTxPlanExecutor::WriteZeroCopy(const SocketPtr &sock, const struct io
     if (block_refs_ptr == nullptr) {
         block_refs_ptr = new (std::nothrow) std::vector<BlockRef>(static_cast<size_t>(iovcnt));
         if (UNLIKELY(block_refs_ptr == nullptr)) {
-            UBS_VLOG_ERR("socket(%d) write bytes(%zu) allocate BlockRef with count(%d) failed!", sock->Fd(), total,
-                         iovcnt);
+            UBS_SLOG_ERR("Allocating the BlockRef vector for a zero-copy write failed so the write returns ENOMEM; check "
+                         "process memory and iovcnt. ( "
+                         << "total=" << total << ", iovcnt=" << iovcnt << ", " << urma_sock->LogInfo() << " )");
             errno = ENOMEM;
             return -1;
         }
@@ -321,8 +327,11 @@ ssize_t DataTxPlanExecutor::WriteZeroCopy(const SocketPtr &sock, const struct io
         bufs[i].size = block_refs[i].length;
         auto *local_seg = allocator->get_local_target_seg(socket_ctx, bufs[i].addr);
         if (UNLIKELY(local_seg == nullptr)) {
-            UBS_SLOG_ERR("WriteZeroCopy: local target seg is null, block_size_mb="
-                         << std::dec << (allocator->get_block_size() >> 20U));
+            UBS_SLOG_ERR("WriteZeroCopy could not resolve a local target segment for a page buffer so the send buffer "
+                         "is deferred-released and the write returns EINVAL; check allocator registration for iov "
+                         "addresses. ( "
+                         << "block_size_mb=" << std::dec << (allocator->get_block_size() >> 20U) << ", "
+                         << urma_sock->LogInfo() << " )");
             head->user_ctx = 0;
             urma_sock->send_buf_->DeferRelease(buf_offset, need_size);
             errno = EINVAL;
@@ -360,7 +369,9 @@ ssize_t DataTxPlanExecutor::WriteZeroCopy(const SocketPtr &sock, const struct io
          * a stale pointer left after slot reuse cannot be misjudged by a later ack */
         head->user_ctx = 0;
         urma_sock->send_buf_->DeferRelease(buf_offset, need_size);
-        UBS_SLOG_ERR("[URMA_API] Urma post write_imm for seq: " << seq_no << " return " << urma_ret);
+        UBS_SLOG_ERR("Urma post write_imm for a PRE_WRITE request failed so send-ring space is deferred-released, block "
+                     "refs are dropped, and the write returns EAGAIN; check jetty health. ( "
+                     << "seq=" << seq_no << ", urma_ret=" << urma_ret << ", " << urma_sock->LogInfo() << " )");
         errno = EAGAIN;
         for (uint32_t i = 0; i < valid_count; i++) {
             block_refs[i].block->DecRef();
@@ -395,7 +406,10 @@ ssize_t DataTxPlanExecutor::WriteLargeIO(const SocketPtr &sock, const struct iov
 
     allocator::FixedLinkedBlock *mini_block_head = nullptr;
     if (UNLIKELY(!allocator->multi_allocate(block_count, mini_block_head) || mini_block_head == nullptr)) {
-        UBS_VLOG_ERR("socket(%d) write bytes(%zu) allocate(%hu) block failed.", sock->Fd(), total, block_count);
+        UBS_SLOG_ERR("multi_allocate failed for the large write block chain so the write returns ENOMEM; check "
+                     "allocator free memory versus total payload size. ( "
+                     << "total=" << total << ", block_count=" << block_count << ", "
+                     << RefStaticCastToRaw<UrmaSocket>(sock)->LogInfo() << " )");
         delete refs;
         errno = ENOMEM;
         return -1L;

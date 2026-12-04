@@ -16,6 +16,7 @@
 
 namespace ock {
 namespace ubs {
+
 DataRx::DataRx(const SocketPtr &sock, DataRxOps *ops) : fd_(sock->raw_socket_), event_fd_(sock->event_fd_), rx_ops_(ops)
 {
     /* caller must make sure ops is not null */
@@ -48,8 +49,8 @@ ssize_t DataRx::ReadV(const SocketPtr &sock, const struct iovec *iov, int iovcnt
 {
     if (UNLIKELY(iov == nullptr || iovcnt == 0)) {
         errno = EINVAL;
-        UBS_VLOG_WARN("ReadV invalid argument, fd: %d, ret: %d, errno: %d, errmsg: %s\n", fd_, -1, errno,
-                      Func::Error2Str(errno));
+        UBS_SLOG_WARN("ReadV rejected invalid arguments and returns -1/EINVAL; fix the iovec list before retrying. ( "
+                      << sock->LogInfo() << ", errno=" << errno << ", errmsg=" << Func::Error2Str(errno) << " )");
         return -1;
     }
 
@@ -64,15 +65,16 @@ ssize_t DataRx::ReadV(const SocketPtr &sock, const struct iovec *iov, int iovcnt
     for (int i = 0; i < iovcnt; i++) {
         if (UNLIKELY(iov[i].iov_base == nullptr)) {
             errno = EINVAL;
-            UBS_VLOG_WARN("ReadV invalid argument, fd: %d, ret: %d, errno: %d, errmsg: %s\n", fd_, -1, errno,
-                          Func::Error2Str(errno));
+            UBS_SLOG_WARN("ReadV rejected a null iov_base and returns -1/EINVAL; fix the iovec list before retrying. ( "
+                          << sock->LogInfo() << ", errno=" << errno << ", errmsg=" << Func::Error2Str(errno) << " )");
             return -1;
         }
     }
 
     if (UNLIKELY(rx_ops_ == nullptr)) {
         errno = ENOTCONN;
-        UBS_VLOG_ERR("socket(%d) rx ops null", sock->Fd());
+        UBS_SLOG_ERR("ReadV found no rx ops, so the call returns -1/ENOTCONN; finish connection setup before reading. ( "
+                     << sock->LogInfo() << " )");
         return -1;
     }
 

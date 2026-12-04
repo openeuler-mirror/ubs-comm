@@ -51,7 +51,9 @@ Result UrmaConnectorOps::PrepareConnect(int new_fd, const struct sockaddr *addre
 {
     Result ret = DoTcpConnect(new_fd, address, address_len, sock);
     if (ret != UBS_OK) {
-        UBS_VLOG_ERR("urma socket connect tcp failed: %d", ret);
+        UBS_SLOG_ERR("URMA client TCP connect failed, so the connection cannot be prepared; check peer reachability "
+                     "and the returned error. ( "
+                     << "ret=" << ret << ", local_fd=" << new_fd << " )");
         return ret;
     }
     raw_fd_ = new_fd;
@@ -74,7 +76,9 @@ Result UrmaConnectorOps::Negotiate(int new_fd, const SocketPtr &sock)
     (void)new_fd;
     UrmaSocket *urma_sock = RefStaticCastToRaw<UrmaSocket>(sock);
     if (UNLIKELY(urma_sock == nullptr)) {
-        UBS_VLOG_ERR("negotiate fd=%d, socket not urma-socket.");
+        UBS_SLOG_ERR("URMA client negotiate received a non-URMA socket object, so handshake aborts; check socket "
+                     "creation and type. ( "
+                     << "local_fd=" << raw_fd_ << " )");
         return UBS_INVALID_PARAM;
     }
 
@@ -106,20 +110,27 @@ Result UrmaConnectorOps::Negotiate(int new_fd, const SocketPtr &sock)
 
     Result ret = SocketConnHelper::SendLengthPrefixed(raw_fd_, &req, sizeof(req), NEGOTIATE_REPLY_TIMEOUT_MS);
     if (ret != UBS_OK) {
-        UBS_VLOG_ERR("negotiate fd=%d, send length prefixed for req(%zu: ver=%u) buff_size_kb(%u, %u) failed: %d",
-                     new_fd, sizeof(req), req.peer_version, req.send_buf_kb, req.recv_buf_kb, ret);
+        UBS_SLOG_ERR("URMA client negotiate failed to send the request frame, so handshake aborts before a reply can be "
+                     "received; check connectivity and timeout. ( "
+                     << "req_size=" << sizeof(req) << ", peer_version=" << req.peer_version
+                     << ", send_buf_kb=" << req.send_buf_kb << ", recv_buf_kb=" << req.recv_buf_kb << ", ret=" << ret
+                     << ", " << urma_sock->LogInfo() << " )");
         return ret;
     }
 
     UrmaNegotiateRsp rsp = {};
     ret = SocketConnHelper::RecvLengthPrefixed(raw_fd_, &rsp, sizeof(rsp), NEGOTIATE_REPLY_TIMEOUT_MS);
     if (ret != UBS_OK) {
-        UBS_VLOG_ERR("negotiate fd=%d, recv rsp of size=%zu failed: %d", raw_fd_, sizeof(rsp), ret);
+        UBS_SLOG_ERR("URMA client negotiate failed to receive the server reply frame, so handshake aborts; check peer "
+                     "version and path logs. ( "
+                     << "rsp_size=" << sizeof(rsp) << ", ret=" << ret << ", " << urma_sock->LogInfo() << " )");
         return ret;
     }
 
     if (rsp.ret_code != 0) {
-        UBS_VLOG_WARN("negotiate fd=%d, recv rsp ret_code=%d, buf_size mismatch, fail", raw_fd_, rsp.ret_code);
+        UBS_SLOG_WARN("URMA client negotiate received a failing reply ret_code (typically buffer-size mismatch), so URMA "
+                      "accept is aborted on this path. ( "
+                      << "ret_code=" << rsp.ret_code << ", " << urma_sock->LogInfo() << " )");
         return UBS_UB_ACCEPT;
     }
 
@@ -127,8 +138,10 @@ Result UrmaConnectorOps::Negotiate(int new_fd, const SocketPtr &sock)
     UBSVersion negotiated_ver(negotiated_version);
     VersionCheckResult ver_result = negotiated_ver.ValidateNegotiated(local_version);
     if (ver_result == VersionCheckResult::kMajorMismatch) {
-        UBS_VLOG_ERR("negotiate fd=%d, version major mismatch (server version %u.%u.%u), degrade to TCP", raw_fd_,
-                     negotiated_ver.major, negotiated_ver.minor, negotiated_ver.patch);
+        UBS_SLOG_ERR("URMA client negotiate detected a major version mismatch with the server, so this connection will "
+                     "degrade to TCP if degradation is enabled. ( "
+                     << "server_version=" << negotiated_ver.major << "." << negotiated_ver.minor << "."
+                     << negotiated_ver.patch << ", " << urma_sock->LogInfo() << " )");
         return UBS_TCP_EXCHANGE | UBS_DEGRADABLE_MASK;
     }
     /* negotiate succeeded: drop the broken record for this peer */
@@ -140,13 +153,17 @@ Result UrmaConnectorOps::Negotiate(int new_fd, const SocketPtr &sock)
     urma_sock->SetConnId(rsp.conn_id);
     int32_t local_active_index = -1;
     if (!context_pool->PathIndices(rsp.selected_path_id, &local_active_index, nullptr)) {
-        UBS_VLOG_WARN("negotiate fd=%d, has no path valid: %d", raw_fd_, rsp.selected_path_id);
+        UBS_SLOG_WARN("URMA client negotiate selected a path that is not valid locally, so URMA setup cannot continue "
+                      "and the connection may degrade to TCP if allowed. ( "
+                      << "selected_path_id=" << rsp.selected_path_id << ", " << urma_sock->LogInfo() << " )");
         return UBS_TCP_EXCHANGE | SocketMaskToErrnoFlag(urma_sock->socket_flags);
     }
     urma_sock->context_ = context_pool->ContextByActiveIndex(local_active_index);
     if (urma_sock->context_ == nullptr) {
-        UBS_VLOG_WARN("negotiate fd=%d, path=%d has no local context at active=%d", raw_fd_, rsp.selected_path_id,
-                      local_active_index);
+        UBS_SLOG_WARN("URMA client negotiate has no local URMA context for the selected path, so URMA setup cannot "
+                      "continue and the connection may degrade to TCP if allowed. ( "
+                      << "selected_path_id=" << rsp.selected_path_id << ", local_active_index=" << local_active_index
+                      << ", " << urma_sock->LogInfo() << " )");
         return UBS_TCP_EXCHANGE | SocketMaskToErrnoFlag(urma_sock->socket_flags);
     }
     urma_sock->SetPathInfo(rsp.selected_path_id, local_active_index);
@@ -161,20 +178,26 @@ Result UrmaConnectorOps::CreateSocketResources(SocketPtr &sock)
 {
     UrmaSocket *urma_sock = RefStaticCastToRaw<UrmaSocket>(sock);
     if (urma_sock == nullptr) {
-        UBS_VLOG_ERR("CreateSocketResources fd=%d, socket not urma-socket.");
+        UBS_SLOG_ERR("CreateSocketResources received a non-URMA socket object, so resource setup aborts; check socket "
+                     "creation and type. ( "
+                     << "local_fd=" << raw_fd_ << " )");
         return UBS_INVALID_PARAM;
     }
 
     /* 根据协商后的 buf_size 初始化 send/recv ring buffer（两端已校验一致，等于 UBS_CONNECTS_BUF_DEFAULT_KB） */
     Result buf_ret = urma_sock->InitBufs(UrmaSetting::UBS_CONNECTS_BUF_DEFAULT_KB);
     if (UNLIKELY(buf_ret != UBS_OK)) {
-        UBS_VLOG_ERR("CreateSocketResources InitBufs failed, fd=%d, ret=%d", urma_sock->Fd(), buf_ret);
+        UBS_SLOG_ERR("URMA client CreateSocketResources failed to initialize ring buffers, so resource setup aborts and "
+                     "the connection cannot be established. ( "
+                     << "ret=" << buf_ret << ", " << urma_sock->LogInfo() << " )");
         return buf_ret;
     }
 
     auto res = urma_sock->GenerateSocketCommOps(sock);
     if (UNLIKELY(res != UBS_OK)) {
-        UBS_VLOG_ERR("GenerateSocketCommOps failed: %d", res);
+        UBS_SLOG_ERR("URMA client CreateSocketResources failed to generate socket comm ops, so resource exchange cannot "
+                     "start and setup aborts. ( "
+                     << "ret=" << res << ", " << urma_sock->LogInfo() << " )");
         return res;
     }
 

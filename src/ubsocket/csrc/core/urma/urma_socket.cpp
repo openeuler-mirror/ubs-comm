@@ -63,10 +63,8 @@ void UrmaSocket::RecordConnectionStats(bool isClient) noexcept
     if (!statistics_.CountConnection(isClient)) {
         const char *existingRole = statistics_.IsClient() ? "client" : "server";
         const char *requestedRole = isClient ? "client" : "server";
-        UBS_VLOG_WARN("Duplicate stat connection publication. State: fd=%d, existing role=%s, requested role=%s. "
-                      "Impact: the existing connection metadata is retained. "
-                      "Action: check connection establishment logs for duplicate publication on this fd.",
-                      Fd(), existingRole, requestedRole);
+        UBS_SLOG_WARN("Duplicate connection stat publication was ignored so existing metadata is retained; review connection establishment for repeated publication. ( "
+                      << LogInfo() << ", existing_role=" << existingRole << ", requested_role=" << requestedRole << " )");
         return;
     }
 }
@@ -181,7 +179,7 @@ Result UrmaSocket::Initialize() noexcept
     if (aliveMgr != nullptr && aliveMgr->KeepAliveEnable()) {
         alive_Info_ = new (std::nothrow) UrmaAliveInfo();
         if (UNLIKELY(alive_Info_ == nullptr)) {
-            UBS_SLOG_ERR("UrmaSocket: alive_Info_ alloc failed, fd=" << raw_socket_);
+            UBS_SLOG_ERR("Failed to allocate keepalive info, so socket initialization aborts; check memory pressure. ( " << LogInfo() << " )");
             return UBS_MALLOC_FAILED;
         }
     }
@@ -204,9 +202,9 @@ Result UrmaSocket::InitBufs(uint32_t buf_kb) noexcept
     /* wire buffer_offset is a 16-bit field in alloc-unit slots: cap each ring to the addressable range */
     const uint64_t max_ring_bytes = (1ULL << 16) * UrmaSetting::URMA_SND_BUFF_ALLOC_UNIT;
     if (UNLIKELY(conn_buf_size_ > max_ring_bytes)) {
-        UBS_SLOG_ERR("UrmaSocket: buffer size("
-                     << conn_buf_size_ << ") exceeds wire offset addressing limit " << max_ring_bytes
-                     << " bytes (16bit x alloc_unit=" << UrmaSetting::URMA_SND_BUFF_ALLOC_UNIT << ")");
+        UBS_SLOG_ERR("Negotiated buffer size exceeds the wire offset addressing limit, so InitBufs aborts; reduce the negotiated size or alloc unit. ( "
+                     << LogInfo() << ", conn_buf_size=" << conn_buf_size_ << ", max_ring_bytes=" << max_ring_bytes
+                     << ", alloc_unit=" << UrmaSetting::URMA_SND_BUFF_ALLOC_UNIT << " )");
         return UBS_ERROR;
     }
 
@@ -224,7 +222,8 @@ Result UrmaSocket::InitBufs(uint32_t buf_kb) noexcept
     /* Historical layout: one contiguous allocation holds recv then send ring. */
     auto *buffer = UrmaBackend::Instance().GetAllocator()->direct_allocate(conn_buf_size_ * 2U);
     if (UNLIKELY(buffer == nullptr)) {
-        UBS_SLOG_ERR("UrmaSocket: malloc buf failed, fd=" << raw_socket_);
+        UBS_SLOG_ERR("Failed to allocate the receive/send buffer arena, so socket init aborts; check memory pressure. ( "
+                     << LogInfo() << " )");
         recv_buf_addr_ = 0;
         return UBS_MALLOC_FAILED;
     }
@@ -238,14 +237,16 @@ Result UrmaSocket::InitBufs(uint32_t buf_kb) noexcept
         base_ring_buf = nullptr;
     }
     if (UNLIKELY(base_ring_buf == nullptr)) {
-        UBS_SLOG_ERR("UrmaSocket: ringbuf alloc failed, fd=" << raw_socket_);
+        UBS_SLOG_ERR("Urma socket ring buffer allocation failed, so init rolls back; check conn_buf_size and OOM. ( "
+                     << LogInfo() << " )");
         UrmaBackend::Instance().GetAllocator()->direct_release(buffer);
         recv_buf_addr_ = 0;
         return UBS_MALLOC_FAILED;
     }
     UrmaSockBufPtr ring = new (std::nothrow) UrmaSockContinuousBuf(base_ring_buf, send_addr);
     if (UNLIKELY(ring == nullptr)) {
-        UBS_SLOG_ERR("UrmaSocket: ringbuf alloc failed, fd=" << raw_socket_);
+        UBS_SLOG_ERR("Urma socket ring buffer allocation failed, so init rolls back; check conn_buf_size and OOM. ( "
+                     << LogInfo() << " )");
         delete base_ring_buf;
         UrmaBackend::Instance().GetAllocator()->direct_release(buffer);
         recv_buf_addr_ = 0;
@@ -253,7 +254,8 @@ Result UrmaSocket::InitBufs(uint32_t buf_kb) noexcept
     }
     auto *seg = UrmaBackend::Instance().GetAllocator()->get_local_target_seg(context_, send_addr);
     if (UNLIKELY(seg == nullptr)) {
-        UBS_SLOG_ERR("UrmaSocket: get_local_target_seg failed, fd=" << raw_socket_);
+        UBS_SLOG_ERR("get_local_target_seg failed for the send ring, so init rolls back; verify context and registered memory. ( "
+                     << LogInfo() << " )");
         ring = nullptr;
         UrmaBackend::Instance().GetAllocator()->direct_release(buffer);
         recv_buf_addr_ = 0;
@@ -450,8 +452,8 @@ Result UrmaSocket::PostCtrlOnlyNotification(IOOpcode opcode, OneSideSenderType n
 
     auto urma_ret = jetty_->PostSendImm(send_wr, user_ctx, 1);
     if (urma_ret != URMA_SUCCESS) {
-        UBS_SLOG_ERR("[URMA_API] UrmaSocket(" << raw_socket_
-                                              << "): post ctrl notification send_imm failed, ret=" << urma_ret);
+        UBS_SLOG_ERR("[URMA_API] PostSendImm for a ctrl notification failed, so the control message is not delivered; inspect URMA device health and jetty state. ( "
+                     << LogInfo() << ", urma_ret=" << urma_ret << " )");
         return UBS_ERROR;
     }
     return UBS_OK;
@@ -481,7 +483,8 @@ bool UrmaSocket::PostCloseToPeer(int timeout_ms) noexcept
     if (timeout_ms >= 0) {
         drain_ms = static_cast<uint32_t>(timeout_ms);
     } else if (IsAbortiveLinger(linger_)) {
-        UBS_VLOG_WARN("UrmaSocket(%d): abortive close (SO_LINGER {1,0}), skip posting CLOSE", raw_socket_);
+        UBS_SLOG_WARN("Abortive close (SO_LINGER {1,0}) skips posting CLOSE to the peer; expect RST-like teardown on the remote side. ( "
+                      << LogInfo() << " )");
         return false;
     } else {
         drain_ms = LingerToDrainTimeoutMs(linger_);
@@ -496,9 +499,8 @@ bool UrmaSocket::PostCloseToPeer(int timeout_ms) noexcept
     if (drain_ms > 0 && send_ring != nullptr && send_ring->Used() > 0) {
         while (send_ring->Used() > 0) {
             if (std::chrono::steady_clock::now() >= deadline) {
-                UBS_VLOG_WARN("UrmaSocket(%d): PostCloseToPeer drain timeout after %ums, remaining used %lu bytes, "
-                              "post CLOSE anyway",
-                              raw_socket_, drain_ms, send_ring->Used());
+                UBS_SLOG_WARN("Send-ring drain timed out before close, so CLOSE is posted with data still in flight; peer may still be processing buffered sends. ( "
+                              << LogInfo() << ", drain_ms=" << drain_ms << ", remaining_used_bytes=" << send_ring->Used() << " )");
                 break;
             }
             usleep(1000); /* 1ms 轮询 */
@@ -532,9 +534,8 @@ bool UrmaSocket::PostCloseToPeer(int timeout_ms) noexcept
     if (drain_ms > 0) {
         while (UrmaBackend::Instance().HasPendingClose(raw_socket_)) {
             if (std::chrono::steady_clock::now() >= deadline) {
-                UBS_VLOG_WARN("UrmaSocket(%d): PostCloseToPeer CLOSE-CQE wait timeout after %ums, "
-                              "socket held until CQE or sweep",
-                              raw_socket_, drain_ms);
+                UBS_SLOG_WARN("Timed out waiting for the CLOSE send CQE, so the fd placeholder may not be taken; socket remains held until CQE or sweep. ( "
+                              << LogInfo() << ", drain_ms=" << drain_ms << " )");
                 break;
             }
             usleep(1000);
@@ -565,8 +566,8 @@ int UrmaSocket::Shutdown(int how) noexcept
         MergeLocalCloseState(LocalCloseState::SHUT_WR);
         if (PostShutdownWriteToPeer() != UBS_OK) {
             /* best-effort: 半关闭本端语义已生效, 通知失败仅记录 */
-            UBS_SLOG_ERR("[URMA_API] UrmaSocket(" << raw_socket_
-                                                  << "): post SHUTDOWN failed, half-close is local-only");
+            UBS_SLOG_ERR("[URMA_API] Post SHUTDOWN to peer failed, so half-close is local-only; peer may keep sending until it detects closure. ( "
+                         << LogInfo() << " )");
         }
     }
     if (doRd && !IsReadShutdown()) {
@@ -666,19 +667,19 @@ void UrmaSocket::ReleaseConnBufResources() noexcept
 Result UrmaSocket::CreateUrmaResources()
 {
     if (context_ == nullptr) {
-        UBS_SLOG_ERR("UrmaSocket: GetUrmaContext failed, fd=" << raw_socket_);
+        UBS_SLOG_ERR("Urma context is missing, so URMA resource creation aborts; verify GetUrmaContext and backend readiness. ( " << LogInfo() << " )");
         return UBS_ERROR;
     }
 
     UrmaJfcPtr jfc;
     auto ret = UrmaBackend::Instance().GetPollerSet()->SelectJfc(context_, jfc);
     if (ret != UBS_OK) {
-        UBS_SLOG_ERR("UrmaSocket: SelectPoller failed, fd=" << raw_socket_);
+        UBS_SLOG_ERR("JFC poller selection failed, so URMA resource creation aborts; check poller pool and context binding. ( " << LogInfo() << " )");
         return ret;
     }
     auto jetty_pool = UrmaBackend::Instance().GetJettyPool();
     if (UNLIKELY(jetty_pool == nullptr)) {
-        UBS_SLOG_ERR("UrmaSocket: jetty pool not ready, fd=" << raw_socket_);
+        UBS_SLOG_ERR("Jetty pool is not ready, so URMA resource creation aborts; wait for jetty pool initialization. ( " << LogInfo() << " )");
         return UBS_ERROR;
     }
 
@@ -692,19 +693,22 @@ Result UrmaSocket::CreateUrmaResources()
     jetty_options.local_fd = static_cast<uint32_t>(raw_socket_);
     ret = jetty_pool->AcquireJetty(jfc, jetty_options, jetty_);
     if (ret != UBS_OK) {
-        UBS_SLOG_ERR("UrmaSocket: create jetty from pool failed, fd=" << raw_socket_);
+        UBS_SLOG_ERR("Jetty acquisition from the pool failed, so URMA resource creation aborts; check jetty pool capacity and JFC binding. ( "
+                     << LogInfo() << " )");
         return ret;
     }
 
     ret = BindConnBufResources();
     if (ret != UBS_OK) {
-        UBS_SLOG_ERR("UrmaSocket: bind conn-buf resources failed, fd=" << raw_socket_);
+        UBS_SLOG_ERR("Binding conn-buf resources failed, so URMA resource creation aborts; check shared conn-buf pool and jetty binding. ( "
+                     << LogInfo() << " )");
         jetty_pool->ReleaseJetty(jetty_);
         jetty_ = nullptr;
         return ret;
     }
 
-    UBS_SLOG_DEBUG("UrmaSocket: resources created, fd=" << raw_socket_);
+    UBS_SLOG_DEBUG("URMA socket resources created, so jetty and JFC are ready for negotiate and data path. ( "
+                   << LogInfo() << " )");
     return UBS_OK;
 }
 
@@ -794,7 +798,8 @@ void UrmaSocket::HandleRecvCqe(const WriteImmData &imm)
             UrmaBackend::Instance().GetAliveManager()->HandleAckPacket(this);
             break;
         default:
-            UBS_SLOG_ERR("UrmaSocket: poll unknown imm ubsocket opcode: " << imm.ubsocket.opcode);
+            UBS_SLOG_ERR("Poll received an unknown immediate-message opcode, so the notification is ignored; check protocol version mismatch. ( "
+                         << LogInfo() << ", opcode=" << imm.ubsocket.opcode << " )");
             break;
     }
 }
@@ -805,9 +810,10 @@ void UrmaSocket::HandlePreWrite(const WriteImmData &imm)
     auto rdma_rx_ops = reinterpret_cast<UrmaRxOps *>(rx_.GetRxOps());
     auto recv_ctl_off = static_cast<uint32_t>(imm.ubsocket.buffer_offset * UrmaSetting::URMA_SND_BUFF_ALLOC_UNIT);
     if (UNLIKELY(recv_ctl_off >= conn_buf_size_)) {
-        UBS_VLOG_ERR("socket fd(%d) receive invalid imm(opcode: %u, off:%u) off_by_bytes: %u", raw_socket_,
-                     static_cast<unsigned>(imm.ubsocket.opcode), static_cast<unsigned>(imm.ubsocket.buffer_offset),
-                     recv_ctl_off);
+        UBS_SLOG_ERR("Pre-write immediate points outside the recv buffer, so the control message is dropped; verify peer offset encoding. ( "
+                     << LogInfo() << ", opcode=" << static_cast<unsigned>(imm.ubsocket.opcode)
+                     << ", buffer_offset=" << static_cast<unsigned>(imm.ubsocket.buffer_offset)
+                     << ", off_by_bytes=" << recv_ctl_off << " )");
         return;
     }
     auto req = reinterpret_cast<UrmaCtrlMessage *>(recv_buf_addr_ + recv_ctl_off);
@@ -821,7 +827,8 @@ void UrmaSocket::HandlePreWrite(const WriteImmData &imm)
      * codes are negative.
      */
     if (UNLIKELY(res != UBS_OK && res != UBS_LATER_SEQ && res != UBS_DEFERRED)) {
-        UBS_VLOG_ERR("socket fd(%d) process large io ctrl message failed: %d", raw_socket_, res);
+        UBS_SLOG_ERR("Processing a large IO control message failed, so data reach handling is incomplete; inspect RxOps error path. ( "
+                     << LogInfo() << ", res=" << res << " )");
     }
     PROF_END(_URMA_IMM_REACH_PROC, true);
 }
@@ -941,8 +948,8 @@ void UrmaSocket::ReleasePendingTxMsgs() noexcept
              * here means accounting/content mismatch (e.g. a reserved-never-written
              * region); stepping by a guessed size would misalign the walk and read
              * payload bytes as head fields, dereferencing garbage pointers. Stop. */
-            UBS_VLOG_ERR("socket(%d) pending tx walk hit size-0 slot at offset %llu, stop reclaim", raw_socket_,
-                         static_cast<unsigned long long>(pos & cap_mask));
+            UBS_SLOG_ERR("Pending TX walk hit a zero message_size slot, so reclaim stops early to avoid misaligned reads; inspect send-ring accounting. ( "
+                         << LogInfo() << ", slot_offset=" << static_cast<unsigned long long>(pos & cap_mask) << " )");
             break;
         }
         pos += (msg_size + chunk - 1) / chunk * chunk;
@@ -974,8 +981,8 @@ UrmaMessageHead *UrmaSocket::ValidateAckSlot(const WriteImmData &imm, bool expec
     /* Out-of-range slot: reachable only when the two ends' imm layout/version mismatch
      * (mixed-version deployment) or the peer data is corrupted */
     if (UNLIKELY(send_offset + sizeof(UrmaCtrlMessage) > conn_buf_size_)) {
-        UBS_VLOG_ERR("socket(%d) drop ack: offset(%llu) outside send buffer", raw_socket_,
-                     static_cast<unsigned long long>(send_offset));
+        UBS_SLOG_ERR("Ack references a send-buffer offset outside the ring, so the ack is dropped; check mixed-version imm layout. ( "
+                     << LogInfo() << ", send_offset=" << static_cast<unsigned long long>(send_offset) << " )");
         return nullptr;
     }
     auto *head = reinterpret_cast<UrmaMessageHead *>(send_buf_addr_ + send_offset);
@@ -983,16 +990,18 @@ UrmaMessageHead *UrmaSocket::ValidateAckSlot(const WriteImmData &imm, bool expec
     /* Slot not in flight: this message's ack was already processed and the slot
      * released, i.e. a duplicate/late ack; dropping it is correct */
     if (user_ctx_out == 0) {
-        UBS_VLOG_ERR("socket(%d) drop ack: seq(%lu) offset(%llu) slot idle", raw_socket_,
-                     static_cast<unsigned long>(imm.ubsocket.seq), static_cast<unsigned long long>(send_offset));
+        UBS_SLOG_ERR("Ack targets an idle send slot, so the duplicate or late ack is dropped; this is expected after slot reuse. ( "
+                     << LogInfo() << ", seq=" << static_cast<unsigned long>(imm.ubsocket.seq)
+                     << ", send_offset=" << static_cast<unsigned long long>(send_offset) << " )");
         return nullptr;
     }
     /* Misrouted ack: opcode routing is one-to-one. POST_WRITE legitimately carries
      * both in-flight forms (sentinel = all-inline compose, real pointer = large
      * message), so only the in-band path rejects the pointer form here. */
     if (UNLIKELY(!expect_refs && user_ctx_out != URMA_INLINE_USER_CTX_SENTINEL)) {
-        UBS_VLOG_ERR("socket(%d) drop ack: seq(%lu) offset(%llu) misplaced user_ctx", raw_socket_,
-                     static_cast<unsigned long>(imm.ubsocket.seq), static_cast<unsigned long long>(send_offset));
+        UBS_SLOG_ERR("In-band ack carries an unexpected user_ctx form, so the ack is dropped as misrouted; verify opcode routing. ( "
+                     << LogInfo() << ", seq=" << static_cast<unsigned long>(imm.ubsocket.seq)
+                     << ", send_offset=" << static_cast<unsigned long long>(send_offset) << " )");
         return nullptr;
     }
     /* seq is plain-read: the user_ctx acquire above pairs with its release write,
@@ -1002,9 +1011,10 @@ UrmaMessageHead *UrmaSocket::ValidateAckSlot(const WriteImmData &imm, bool expec
      * indicate a seq width/version mismatch between the two ends (mixed-version
      * deployment) */
     if (UNLIKELY((slot_seq & URMA_IMM_ACK_SEQ_MASK) != imm.ubsocket.seq)) {
-        UBS_VLOG_ERR("socket(%d) drop ack: seq(%lu) offset(%llu) slot seq(%lu)", raw_socket_,
-                     static_cast<unsigned long>(imm.ubsocket.seq), static_cast<unsigned long long>(send_offset),
-                     static_cast<unsigned long>(slot_seq));
+        UBS_SLOG_ERR("Ack sequence does not match the in-flight slot, so the ack is dropped as stale or reused; check seq width and version. ( "
+                     << LogInfo() << ", seq=" << static_cast<unsigned long>(imm.ubsocket.seq)
+                     << ", send_offset=" << static_cast<unsigned long long>(send_offset)
+                     << ", slot_seq=" << static_cast<unsigned long>(slot_seq) << " )");
         return nullptr;
     }
     return head;
@@ -1085,9 +1095,10 @@ void UrmaSocket::HandleWriteInBand(const WriteImmData &imm)
     auto urma_rx_ops = reinterpret_cast<UrmaRxOps *>(rx_.GetRxOps());
     const auto recv_offset = static_cast<uint64_t>(imm.ubsocket.buffer_offset) * UrmaSetting::URMA_SND_BUFF_ALLOC_UNIT;
     if (UNLIKELY(recv_offset + sizeof(UrmaCtrlMessage) > conn_buf_size_)) {
-        UBS_VLOG_ERR("socket fd(%d) receive invalid imm(opcode: %u, off:%u) off_by_bytes: %llu", raw_socket_,
-                     static_cast<unsigned>(imm.ubsocket.opcode), static_cast<unsigned>(imm.ubsocket.buffer_offset),
-                     static_cast<unsigned long long>(recv_offset));
+        UBS_SLOG_ERR("In-band write immediate points outside the recv buffer, so the message is dropped; verify peer offset encoding. ( "
+                     << LogInfo() << ", opcode=" << static_cast<unsigned>(imm.ubsocket.opcode)
+                     << ", buffer_offset=" << static_cast<unsigned>(imm.ubsocket.buffer_offset)
+                     << ", off_by_bytes=" << static_cast<unsigned long long>(recv_offset) << " )");
         PROF_END(_URMA_IMM_REACH_PROC, false);
         return;
     }
@@ -1099,7 +1110,8 @@ void UrmaSocket::HandleWriteInBand(const WriteImmData &imm)
     if (LIKELY(res == UBS_OK)) {
         NotifySocketReadable();
     } else if (UNLIKELY(res != UBS_LATER_SEQ && res != UBS_DEFERRED)) {
-        UBS_VLOG_ERR("socket fd(%d) process inline io ctrl message failed: %d", raw_socket_, res);
+        UBS_SLOG_ERR("Processing an inline IO control message failed, so readability is not signaled; inspect RxOps error path. ( "
+                     << LogInfo() << ", res=" << res << " )");
     }
     PROF_END(_URMA_IMM_REACH_PROC, true);
 }
@@ -1113,7 +1125,8 @@ void UrmaSocket::DataReadFinished(uint32_t seq_no)
     if (LIKELY(res == UBS_OK)) {
         NotifySocketReadable();
     } else if (UNLIKELY(res != UBS_LATER_SEQ && res != UBS_DEFERRED)) {
-        UBS_VLOG_ERR("socket fd(%d) process data read finished failed: %d", raw_socket_, res);
+        UBS_SLOG_ERR("DataReadFinished handling failed, so readability is not signaled; inspect RxOps completion path. ( "
+                     << LogInfo() << ", res=" << res << " )");
     }
     PROF_END(_URMA_PULL_FINISH_PROC, true);
 }
@@ -1299,9 +1312,9 @@ Result UrmaSocket::DoExchangeSocketResources(bool send_first)
     local.pool_start_addr = allocator->get_local_start_addr();
     local_seg = allocator->get_local_target_seg(context_, local_recv_addr);
     if (local.pool_start_addr == 0 || local_seg == nullptr) {
-        UBS_SLOG_ERR("UrmaSocket: Failed local pool address: " << std::hex << local.pool_start_addr
-                                                               << " get local target_seg @0x" << std::hex
-                                                               << local_recv_addr);
+        UBS_SLOG_ERR("Local pool address or target segment lookup failed, so control-plane exchange falls back to TCP; verify memory registration. ( "
+                     << LogInfo() << ", pool_start_addr=0x" << std::hex << local.pool_start_addr
+                     << ", recv_buf_addr=0x" << local_recv_addr << std::dec << " )");
         ack_ret = UBS_TCP_EXCHANGE;
         goto CLEAN_URMA_RESOURCE;
     }
@@ -1325,14 +1338,16 @@ Result UrmaSocket::DoExchangeSocketResources(bool send_first)
     if (send_first) {
         if (SocketConnHelper::SendSocketData(raw_socket_, &local, sizeof(local), CONTROL_PLANE_TIMEOUT_MS) !=
             sizeof(local)) {
-            UBS_VLOG_ERR("UrmaSocket send socket(%d) data size(%zu) failed.", raw_socket_, sizeof(local));
+            UBS_SLOG_ERR("Control-plane exchange failed to send local seg info, so setup falls back to TCP; check TCP control channel. ( "
+                         << LogInfo() << ", expected_bytes=" << sizeof(local) << " )");
             ack_ret = UBS_TCP_EXCHANGE;
             goto CLEAN_URMA_RESOURCE;
         }
     }
 
     if (SocketConnHelper::RecvSocketData(raw_socket_, &peer, sizeof(peer), CONTROL_PLANE_TIMEOUT_MS) != sizeof(peer)) {
-        UBS_VLOG_ERR("UrmaSocket recv socket(%d) data size(%zu) failed.", raw_socket_, sizeof(peer));
+        UBS_SLOG_ERR("Control-plane exchange failed to receive peer seg info, so setup falls back to TCP; check TCP control channel. ( "
+                     << LogInfo() << ", expected_bytes=" << sizeof(peer) << " )");
         ack_ret = UBS_TCP_EXCHANGE;
         goto CLEAN_URMA_RESOURCE;
     }
@@ -1367,7 +1382,8 @@ Result UrmaSocket::DoExchangeSocketResources(bool send_first)
     }
     if (UNLIKELY(jetty_->ImportRemoteJetty(context_, peer.ex.raw_jetty_id, peer.ex.jetty_token, UrmaJettyRole::DATA) !=
                  UBS_OK)) {
-        UBS_VLOG_ERR("UrmaSocket import remote jetty failed.", raw_socket_, sizeof(peer));
+        UBS_SLOG_ERR("Importing the remote jetty during exchange failed, so setup falls back to TCP; verify peer jetty id and token. ( "
+                     << LogInfo() << " )");
         ack_ret = UBS_TCP_EXCHANGE;
         goto CLEAN_URMA_RESOURCE;
     }
@@ -1379,13 +1395,15 @@ Result UrmaSocket::DoExchangeSocketResources(bool send_first)
         goto CLEAN_URMA_RESOURCE;
     }
     BindPeerInfo(peer.ex);
+    SetPeerPid(peer.node.pid);
 
     local_ctrl_target_seg_ = local_seg;
 
     if (!send_first) {
         if (SocketConnHelper::SendSocketData(raw_socket_, &local, sizeof(local), CONTROL_PLANE_TIMEOUT_MS) !=
             sizeof(local)) {
-            UBS_VLOG_ERR("UrmaSocket send socket(%d) data size(%zu) failed.", raw_socket_, sizeof(local));
+            UBS_SLOG_ERR("Control-plane exchange failed to send local seg info, so setup falls back to TCP; check TCP control channel. ( "
+                         << LogInfo() << ", expected_bytes=" << sizeof(local) << " )");
             ack_ret = UBS_TCP_EXCHANGE;
             goto CLEAN_URMA_RESOURCE;
         }
@@ -1393,13 +1411,15 @@ Result UrmaSocket::DoExchangeSocketResources(bool send_first)
 
     if (SocketConnHelper::SendSocketData(raw_socket_, &ack_ret, sizeof(ack_ret), CONTROL_PLANE_TIMEOUT_MS) !=
         sizeof(ack_ret)) {
-        UBS_VLOG_ERR("UrmaSocket send socket(%d) data size(%zu) failed.", raw_socket_, sizeof(ack_ret));
+        UBS_SLOG_ERR("Control-plane exchange failed to send ack result, so setup falls back to TCP; check TCP control channel. ( "
+                     << LogInfo() << ", expected_bytes=" << sizeof(ack_ret) << " )");
         ack_ret = UBS_TCP_EXCHANGE;
         goto CLEAN_URMA_RESOURCE;
     }
     if (SocketConnHelper::RecvSocketData(raw_socket_, &peer_ret, sizeof(peer_ret), CONTROL_PLANE_TIMEOUT_MS) !=
         sizeof(peer_ret)) {
-        UBS_VLOG_ERR("UrmaSocket recv socket(%d) data size(%zu) failed.", raw_socket_, sizeof(ack_ret));
+        UBS_SLOG_ERR("Control-plane exchange failed to receive peer ack result, so setup falls back to TCP; check TCP control channel. ( "
+                     << LogInfo() << ", expected_bytes=" << sizeof(peer_ret) << " )");
         ack_ret = UBS_TCP_EXCHANGE;
         goto CLEAN_URMA_RESOURCE;
     }
@@ -1420,7 +1440,8 @@ void UrmaSocket::PostEmptyRecvWorkerRecords(urma_target_seg_t *seg, uint32_t cou
 {
     seg = (seg != nullptr) ? seg : local_ctrl_target_seg_;
     if (UNLIKELY(seg == nullptr)) {
-        UBS_SLOG_ERR("Failed to post recv wr for seg is null");
+        UBS_SLOG_ERR("Cannot post empty recv WRs because the target segment is null, so early recv posting is skipped; complete seg setup first. ( "
+                     << LogInfo() << " )");
         return;
     }
     urma_sge_t sge = {};
@@ -1438,7 +1459,8 @@ void UrmaSocket::PostEmptyRecvWorkerRecords(urma_target_seg_t *seg, uint32_t cou
     urma_jfr_wr_t *bad_wr = nullptr;
     for (auto i = 0U; i < count; i++) {
         if (jetty_->PostRecvWr(&wr, &bad_wr) != URMA_SUCCESS) {
-            UBS_SLOG_ERR("[URMA_API] Failed to post recv wr for WRITE_IMM failed with index: " << i);
+            UBS_SLOG_ERR("[URMA_API] PostRecvWr for WRITE_IMM failed, so the JFR depth may be short; inspect URMA API errors and jetty state. ( "
+                         << LogInfo() << ", index=" << i << " )");
         }
     }
 }
@@ -1448,7 +1470,8 @@ void UrmaSocket::PostEmptyRecvWorkerRecords(urma_target_seg_t *seg, uint32_t cou
 Result UrmaSocket::BuildLocalSegExInfo(UrmaSockSegExInfo &local) noexcept
 {
     if (UNLIKELY(context_ == nullptr || jetty_ == nullptr)) {
-        UBS_SLOG_ERR("UrmaSocket: BuildLocalSegExInfo resource not created, fd=" << raw_socket_);
+        UBS_SLOG_ERR("BuildLocalSegExInfo called before context or jetty exists, so async seg publish aborts; create URMA resources first. ( "
+                     << LogInfo() << " )");
         return UBS_ERROR;
     }
 
@@ -1477,8 +1500,8 @@ Result UrmaSocket::BuildLocalSegExInfo(UrmaSockSegExInfo &local) noexcept
     local.pool_start_addr = allocator->get_local_start_addr();
     urma_target_seg_t *local_seg = allocator->get_local_target_seg(context_, local_recv_addr);
     if (UNLIKELY(local.pool_start_addr == 0 || local_seg == nullptr)) {
-        UBS_SLOG_ERR("UrmaSocket: BuildLocalSegExInfo failed, pool_start=0x" << std::hex << local.pool_start_addr
-                                                                             << " fd=" << raw_socket_);
+        UBS_SLOG_ERR("BuildLocalSegExInfo could not resolve pool or local segment, so async connect falls back to TCP exchange; verify registration. ( "
+                     << LogInfo() << ", pool_start_addr=0x" << std::hex << local.pool_start_addr << std::dec << " )");
         return UBS_TCP_EXCHANGE;
     }
     local.seg = local_seg->seg;
@@ -1490,10 +1513,16 @@ Result UrmaSocket::BuildLocalSegExInfo(UrmaSockSegExInfo &local) noexcept
 Result UrmaSocket::ImportPeerSegments(const UrmaSockSegExInfo &peer) noexcept
 {
     if (UNLIKELY(jetty_ == nullptr)) {
-        UBS_SLOG_ERR("UrmaSocket: ImportPeerSegments jetty not created, fd=" << raw_socket_);
+        UBS_SLOG_ERR("ImportPeerSegments called before jetty exists, so peer import aborts; create jetty before importing peer. ( "
+                     << LogInfo() << " )");
         return UBS_ERROR;
     }
 
+    /* Peer fd is known from the exchange blob before jetty import; stamp it with pid so fail-path LogInfo
+     * (and subsequent DegradeToTcp) does not print peer_fd=0 after SetPeerPid alone. BindPeerInfo still
+     * re-stamps Socket + jetty peer identity on the success path. */
+    SetPeerFd(peer.ex.local_fd);
+    SetPeerPid(peer.node.pid);
     auto allocator = UrmaBackend::Instance().GetAllocator();
     const auto local_mode = ResolveConnBufModeOnce();
     const bool legacy_peer = peer.ex.exchange_version == 0;
@@ -1520,7 +1549,8 @@ Result UrmaSocket::ImportPeerSegments(const UrmaSockSegExInfo &peer) noexcept
     }
     if (UNLIKELY(jetty_->ImportRemoteJetty(context_, peer.ex.raw_jetty_id, peer.ex.jetty_token, UrmaJettyRole::DATA) !=
                  UBS_OK)) {
-        UBS_SLOG_ERR("UrmaSocket: import remote jetty failed, fd=" << raw_socket_);
+        UBS_SLOG_ERR("Importing remote jetty on async path failed, so connect falls back to TCP exchange; verify peer jetty id and token. ( "
+                     << LogInfo() << " )");
         return UBS_TCP_EXCHANGE;
     }
     if (!jetty_->IsDedicated() &&
@@ -1547,6 +1577,8 @@ void UrmaSocket::BindPeerInfo(const UrmaSockExInfo &ex) noexcept
     remote_user_tseg.token_id = ex.seg_token;
     remote_user_tseg.token_value.token = ex.seg_token;
     peer_conn_buf_caps_ = ex.conn_buf_caps;
+    /* Socket::LogInfo peer_fd/peer_pid pair; jetty peer fd is also stamped for shared-jfr imm routing. */
+    SetPeerFd(ex.local_fd);
     if (jetty_ != nullptr) {
         /* both dedicated and shared jetties stamp the peer identity into imm posts: the receiver
          * routes shared-jfr imm CQEs by imm.ubsocket.fd and drops fd-less ones (urma_backend.cpp) */

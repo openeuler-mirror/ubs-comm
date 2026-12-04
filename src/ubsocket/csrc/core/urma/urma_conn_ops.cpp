@@ -51,6 +51,9 @@ UrmaConnOps::UrmaConnOps(ConnRole role, int fd, const SocketPtr &sock, const Con
       sock_(sock),
       connector_ops_(connector_ops)
 {
+    if (sock_ != nullptr) {
+        sock_->SetPeerAddrId(SocketConnHelper::PackSockAddrToId(&addr_));
+    }
     if (role == ConnRole::kClient) {
         urma_sock_ = RefStaticCastToRaw<UrmaSocket>(sock);
         lp_reader_.Begin(&rsp_, sizeof(rsp_));
@@ -102,7 +105,9 @@ TfoPreambleOutcome UrmaConnOps::RecvTfoPreamble()
 
     /* Advance 只累积到 expected，不会多读 body；对端关闭/recv 出错返回 kFailed */
     if (buf_.Advance(fd_, sizeof(uint64_t)) < 0) {
-        UBS_VLOG_WARN("UrmaConnOps recv tfo preamble failed, fd: %d, errno: %d\n", fd_, errno);
+        UBS_SLOG_WARN("UrmaConnOps failed to receive the TFO control-plane preamble, so negotiate cannot start and "
+                      "setup will abort; check peer protocol and socket readability. ( "
+                      << "errno=" << errno << ", local_fd=" << fd_ << " )");
         return TfoPreambleOutcome::kFailed;
     }
     if (!buf_.Ready(sizeof(uint64_t))) {
@@ -113,8 +118,9 @@ TfoPreambleOutcome UrmaConnOps::RecvTfoPreamble()
     memcpy(&magic, buf_.Data(), sizeof(magic));
     buf_.Reset();
     if (magic != CONTROL_PLANE_PROTOCOL_NEGOTIATION) {
-        UBS_VLOG_ERR("UrmaConnOps tfo preamble mismatch, fd: %d, magic: 0x%lx\n", fd_,
-                     static_cast<unsigned long>(magic));
+        UBS_SLOG_ERR("UrmaConnOps TFO preamble magic did not match the URMA control-plane marker, so handshake fails "
+                     "and the connection will close without degradation. ( "
+                     << "magic=0x" << std::hex << magic << std::dec << ", local_fd=" << fd_ << " )");
         return TfoPreambleOutcome::kFailed;
     }
     tfo_preamble_done_ = true;
@@ -135,7 +141,9 @@ Result UrmaConnOps::PrepareSocket()
 
     Result ret = SocketBase::GenerateSocketCommOps(sock_);
     if (ret != UBS_OK) {
-        UBS_VLOG_ERR("UrmaConnOps GenerateSocketCommOps failed, fd: %d, ret: %d\n", fd_, ret);
+        UBS_SLOG_ERR("UrmaConnOps failed to generate socket comm ops during client prepare, so URMA resource setup "
+                     "cannot proceed and connection establishment aborts. ( "
+                     << "ret=" << ret << ", local_fd=" << fd_ << " )");
     }
     return ret;
 }
@@ -160,6 +168,10 @@ void UrmaConnOps::OnConnEstablished()
         if (sockBase != nullptr) {
             sockBase->ReleaseConnObjects();
         }
+    }
+    if (urma_sock_ != nullptr) {
+        UBS_SLOG_DEBUG("Server URMA connection established, so the accept path can hand the fd to the application. ( "
+                       << urma_sock_->LogInfo() << " )");
     }
     if (was_blocking_) {
         SocketConnHelper::SetBlocking(fd_);
@@ -190,17 +202,50 @@ bool UrmaConnOps::DegradeToTcp(SocketCreateType create_type)
     SocketPtr raw;
     Result ret = SocketBase::Create(fd_, SocketProtocol::TCP, raw);
     if (ret != UBS_OK) {
-        UBS_VLOG_ERR("UrmaConnOps degrade create raw socket failed, fd: %d, ret: %d\n", fd_, ret);
+        UBS_SLOG_ERR("UrmaConnOps failed to wrap the fd as a raw TCP socket during degradation, so in-band URMA-to-TCP "
+                     "fallback cannot complete and setup fails. ( "
+                     << "ret=" << ret << ", local_fd=" << fd_ << " )");
         return false;
     }
     raw->create_type_ = create_type;
-    /* fd 号可能已被内核复用并映射到新连接: 只有槽位仍是本连接的对象时才替换,
-     * 否则会把新连接的注册项挤掉(旧对象被释放, 新 fd 语义错乱)。 */
-    if (!ArraySet<Socket>::GetInstance().OverrideItemIf(fd_, sock_.Get(), raw.Get())) {
-        UBS_VLOG_WARN("UrmaConnOps degrade skipped, fd(%d) no longer belongs to this socket\n", fd_);
+    /*
+     * fd 号可能已被内核复用并映射到新连接: 只有槽位仍是本连接可替换的对象时才替换,
+     * 否则会把新连接的注册项挤掉(旧对象被释放, 新 fd 语义错乱)。
+     *
+     * Server 在 negotiate 阶段可能尚未 RegisterSocket(注册点在 BeforeImportPeer):
+     * 此时槽位仍是 accept 放入的 TCP 占位(或空), 与 RegisterSocket 的可替换条件一致。
+     */
+    const Socket *expected = sock_.Get();
+    SocketPtr current;
+    if (!registered_.load(std::memory_order_acquire)) {
+        current = ArraySet<Socket>::GetInstance().GetItem(fd_);
+        if (current.Get() != nullptr && current.Get() != sock_.Get() &&
+            current->Type() != SocketProtocol::TCP) {
+            UBS_SLOG_WARN("UrmaConnOps skipped URMA-to-TCP degradation because this connection no longer owns the fd "
+                          "slot, so fallback cannot be applied safely. ( "
+                          << "local_fd=" << fd_ << " )");
+            return false;
+        }
+        expected = current.Get();
+    }
+    if (!ArraySet<Socket>::GetInstance().OverrideItemIf(fd_, expected, raw.Get())) {
+        UBS_SLOG_WARN("UrmaConnOps skipped URMA-to-TCP degradation because this connection no longer owns the fd slot, "
+                      "so fallback cannot be applied safely. ( "
+                      << "local_fd=" << fd_ << " )");
         return false;
     }
-    UBS_VLOG_INFO("ubsocket is degraded to TCP.\n");
+    if (sock_ != nullptr) {
+        UBS_SLOG_INFO("UBSocket degraded this connection to TCP after the URMA path failed, so traffic continues over "
+                      "TCP; check negotiate/version/path logs if URMA was expected. ( "
+                      << sock_->LogInfo() << " )");
+    } else {
+        /* sock_ not created yet (server no-path / mismatch before EnsureSocketCreated); peer from accept addr_. */
+        UBS_SLOG_INFO("UBSocket degraded this connection to TCP after the URMA path failed, so traffic continues over "
+                      "TCP; check negotiate/version/path logs if URMA was expected. ( "
+                      << "local_fd=" << fd_ << ", peer="
+                      << SocketConnHelper::ExtractIpFromSockAddr(&addr_) << ":"
+                      << SocketConnHelper::ExtractPortFromSockAddr(&addr_) << " )");
+    }
     return true;
 }
 
@@ -210,7 +255,11 @@ ConnStageResult UrmaConnOps::ServerDegradeToTcp()
         return ConnStageResult::kFailed;
     }
     if (!DegradeToTcp(SOCK_CREATE_TYPE_ACCEPT)) {
-        UBS_VLOG_ERR("UrmaConnOps degrade to TCP failed, fd: %d\n", fd_);
+        UBS_SLOG_ERR("UrmaConnOps failed to degrade to TCP on the server import/ack failure path, so the accept "
+                     "path cannot deliver a TCP fallback fd. ( "
+                     << "local_fd=" << fd_ << ", peer="
+                     << SocketConnHelper::ExtractIpFromSockAddr(&addr_) << ":"
+                     << SocketConnHelper::ExtractPortFromSockAddr(&addr_) << " )");
         return ConnStageResult::kFailed;
     }
     state_.store(ConnState::kConnEstablished, std::memory_order_release);
@@ -296,7 +345,9 @@ void UrmaConnOps::ServerOnConnFailed()
     if (registered_.compare_exchange_strong(expected, false)) {
         /* 只摘除本连接的注册项: fd 被复用后槽位可能已属于新连接, 不能误删(会释放新对象) */
         if (sock_ == nullptr || !ArraySet<Socket>::GetInstance().OverrideItemIf(fd_, sock_.Get(), nullptr)) {
-            UBS_VLOG_WARN("UrmaConnOps server cleanup skipped, fd(%d) no longer belongs to this socket\n", fd_);
+            UBS_SLOG_WARN("UrmaConnOps skipped server ArraySet cleanup because this connection no longer owns the fd "
+                          "slot, so the mapping was left unchanged to protect a newer connection. ( "
+                          << "local_fd=" << fd_ << " )");
         }
     }
 }
@@ -340,7 +391,9 @@ Result UrmaConnOps::BuildNegotiateReq()
         return UBS_OK; /* 已构建，等待 poll 线程续发 */
     }
     if (urma_sock_ == nullptr) {
-        UBS_VLOG_ERR("UrmaConnOps build negotiate req urma_sock null, fd: %d\n", fd_);
+        UBS_SLOG_ERR("UrmaConnOps cannot build the negotiate request because the URMA socket object is missing, so "
+                     "client handshake aborts before sending. ( "
+                     << "local_fd=" << fd_ << " )");
         return UBS_ERROR;
     }
 
@@ -390,8 +443,10 @@ Result UrmaConnOps::BuildNegotiateReply()
     UBSVersion negotiated;
     VersionCheckResult ver_result = local_version.Negotiate(peer_version, negotiated);
     if (ver_result == VersionCheckResult::kMajorMismatch) {
-        UBS_VLOG_WARN("UrmaConnOps version major mismatch, peer=%u, local=%u, fd=%d\n", peer_version.major,
-                      local_version.major, fd_);
+        UBS_SLOG_WARN("UrmaConnOps server negotiate detected a major protocol version mismatch with the peer, so a "
+                      "mismatch reply will be sent and the accept path may degrade to TCP. ( "
+                      << "peer_major=" << peer_version.major << ", local_major=" << local_version.major
+                      << ", local_fd=" << fd_ << " )");
         /* 版本 major 不匹配：negotiated_version 发本端版本号，供对端 ValidateNegotiated 判定降级；
          * rsp 照常经 FlushStaged 发出，降级决策由 DoWaitNegotiate 依据 negotiate_mismatch_ 执行 */
         UrmaNegotiateRsp rsp = {};
@@ -425,8 +480,10 @@ Result UrmaConnOps::BuildNegotiateReply()
 
     uint32_t local_kb = UrmaSetting::UBS_CONNECTS_BUF_DEFAULT_KB;
     if (req_.send_buf_kb != local_kb || req_.recv_buf_kb != local_kb) {
-        UBS_VLOG_WARN("UrmaConnOps buf_size mismatch, peer send=%uKB recv=%uKB vs local=%uKB, fd=%d\n", req_.send_buf_kb,
-                      req_.recv_buf_kb, local_kb, fd_);
+        UBS_SLOG_WARN("UrmaConnOps server negotiate rejected mismatched buffer sizes, so the handshake fails and the "
+                      "peer will see connection refused; align UBS_CONNECTS_BUF settings on both ends. ( "
+                      << "peer_send_kb=" << req_.send_buf_kb << ", peer_recv_kb=" << req_.recv_buf_kb
+                      << ", local_kb=" << local_kb << ", local_fd=" << fd_ << " )");
         MarkFailure(ECONNREFUSED, false);
         return UBS_ERROR;
     }
@@ -469,7 +526,9 @@ void UrmaConnOps::ApplyNegotiatedConfig()
     }
     /* 根据协商后的 buf_size 初始化 send/recv ring buffer */
     if (urma_sock_->InitBufs(conn_buf_kb_) != UBS_OK) {
-        UBS_SLOG_ERR("UrmaConnOps InitBufs failed, fd=" << fd_ << " buf_kb=" << conn_buf_kb_);
+        UBS_SLOG_ERR("UrmaConnOps failed to initialize negotiated ring buffers, so URMA data paths cannot be used on "
+                     "this connection; check buffer sizing and memory pressure. ( "
+                     << "buf_kb=" << conn_buf_kb_ << ", local_fd=" << fd_ << " )");
     }
 }
 
@@ -478,27 +537,37 @@ void UrmaConnOps::ApplyNegotiatedConfig()
 Result UrmaConnOps::CreateResourcesAndStageLocal()
 {
     if (urma_sock_ == nullptr && role_ == ConnRole::kClient) {
-        UBS_VLOG_ERR("UrmaConnOps create resources urma_sock null, fd: %d\n", fd_);
+        UBS_SLOG_ERR("UrmaConnOps cannot create URMA resources because the URMA socket object is missing, so resource "
+                     "exchange aborts. ( "
+                     << "local_fd=" << fd_ << " )");
         return UBS_ERROR;
     }
 
     Result ret = PrepareSocket(); /* Client: GenerateSocketCommOps；Server: EnsureSocketCreated + ApplyConfig */
     if (ret != UBS_OK) {
-        UBS_VLOG_ERR("UrmaConnOps prepare socket failed, fd: %d, ret: %d\n", fd_, ret);
+        UBS_SLOG_ERR("UrmaConnOps prepare socket failed before URMA resource creation, so staged local segments "
+                     "cannot be built and setup aborts. ( "
+                     << "ret=" << ret << ", local_fd=" << fd_ << " )");
         return ret;
     }
     if (urma_sock_ == nullptr) {
-        UBS_VLOG_ERR("UrmaConnOps create resources urma_sock null, fd: %d\n", fd_);
+        UBS_SLOG_ERR("UrmaConnOps cannot create URMA resources because the URMA socket object is missing, so resource "
+                     "exchange aborts. ( "
+                     << "local_fd=" << fd_ << " )");
         return UBS_ERROR;
     }
     ret = urma_sock_->CreateUrmaResources();
     if (ret != UBS_OK) {
-        UBS_VLOG_ERR("UrmaConnOps CreateUrmaResources failed, fd: %d, ret: %d\n", fd_, ret);
+        UBS_SLOG_ERR("UrmaConnOps CreateUrmaResources failed, so jetty and segment setup aborts and the connection "
+                     "cannot complete unless degradation is allowed. ( "
+                     << "ret=" << ret << ", local_fd=" << fd_ << " )");
         return ret;
     }
     ret = urma_sock_->BuildLocalSegExInfo(local_seg_ex_);
     if (ret != UBS_OK) {
-        UBS_VLOG_ERR("UrmaConnOps BuildLocalSegExInfo failed, fd: %d, ret: %d\n", fd_, ret);
+        UBS_SLOG_ERR("UrmaConnOps failed to build local segment export info for the peer, so resource exchange cannot "
+                     "continue and setup aborts. ( "
+                     << "ret=" << ret << ", local_fd=" << fd_ << " )");
         return ret;
     }
     /* 不在重活内发送：暂存 local seg，交由后续 Execute 非阻塞续发；置 wants_writable_ 让 reactor 追加 POLLOUT */
@@ -513,13 +582,17 @@ Result UrmaConnOps::ImportPeerAndStageAck()
     }
     /* Server 侧 ArraySet 注册已由 BeforeImportPeer 内联完成；防御性校验，保证投空 recv WR 前 socket 已可见 */
     if (role_ == ConnRole::kServer && !registered_.load(std::memory_order_acquire)) {
-        UBS_VLOG_ERR("UrmaConnOps import peer before register, fd: %d\n", fd_);
+        UBS_SLOG_ERR("UrmaConnOps attempted to import peer segments before the socket was registered, so setup aborts "
+                     "to avoid inconsistent ArraySet state. ( "
+                     << "local_fd=" << fd_ << " )");
         return UBS_ERROR;
     }
 
     Result ret = urma_sock_->ImportPeerSegments(peer_seg_ex_);
     if (ret != UBS_OK) {
-        UBS_VLOG_ERR("UrmaConnOps ImportPeerSegments failed, fd: %d, ret: %d\n", fd_, ret);
+        UBS_SLOG_ERR("UrmaConnOps ImportPeerSegments failed, so remote memory cannot be bound and the connection "
+                     "exchange aborts. ( "
+                     << "ret=" << ret << ", local_fd=" << fd_ << " )");
         return ret;
     }
     /* Bind peer seg info should execute before ack ret */
@@ -540,7 +613,9 @@ bool UrmaConnOps::EnsureSocketCreated()
 
     int nb_ret = SocketConnHelper::SetNonBlocking(fd_);
     if (nb_ret != 0) {
-        UBS_VLOG_ERR("UrmaConnOps set nonblocking failed, fd: %d, errno: %d\n", fd_, errno);
+        UBS_SLOG_ERR("UrmaConnOps failed to set the accepted fd non-blocking before creating the URMA socket, so async "
+                     "handshake cannot proceed and setup aborts. ( "
+                     << "errno=" << errno << ", local_fd=" << fd_ << " )");
         return false;
     }
 
@@ -548,27 +623,34 @@ bool UrmaConnOps::EnsureSocketCreated()
     Result ret = SocketBase::Create(fd_, SocketProtocol::URMA, created);
     int event_fd = (ret == UBS_OK) ? eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC) : -1;
     if (ret != UBS_OK) {
-        UBS_VLOG_ERR("UrmaConnOps create urma socket failed, fd: %d, ret: %d\n", fd_, ret);
+        UBS_SLOG_ERR("UrmaConnOps failed to create the URMA socket wrapper for this accepted fd, so negotiate cannot "
+                     "continue on the URMA path. ( "
+                     << "ret=" << ret << ", local_fd=" << fd_ << " )");
         return false;
     }
 
     if (event_fd < 0) {
-        UBS_VLOG_ERR("UrmaConnOps eventfd() failed, fd: %d, errno: %d, errmsg: %s\n", fd_, errno,
-                     Func::Error2Str(errno));
+        UBS_SLOG_ERR("UrmaConnOps eventfd() failed while creating the URMA socket, so readiness signaling cannot be "
+                     "registered and setup aborts. ( "
+                     << "errno=" << errno << ", errmsg=" << Func::Error2Str(errno) << ", local_fd=" << fd_ << " )");
         return false;
     }
     created->event_fd_ = event_fd;
 
     ret = SocketBase::GenerateSocketCommOps(created);
     if (ret != UBS_OK) {
-        UBS_VLOG_ERR("UrmaConnOps GenerateSocketCommOps failed, fd: %d, ret: %d\n", fd_, ret);
+        UBS_SLOG_ERR("UrmaConnOps failed to generate socket comm ops for the accepted URMA socket, so async handshake "
+                     "cannot continue and setup aborts. ( "
+                     << "ret=" << ret << ", local_fd=" << fd_ << " )");
         return false; /* created 释放时 UnInitialize 会关闭 event_fd_ */
     }
 
     created->create_type_ = SOCK_CREATE_TYPE_ACCEPT;
     sock_ = created;
     urma_sock_ = RefStaticCastToRaw<UrmaSocket>(sock_);
-    UBS_VLOG_DEBUG("UrmaConnOps socket created, fd: %d\n", fd_);
+    sock_->SetPeerAddrId(SocketConnHelper::PackSockAddrToId(&Addr()));
+    UBS_SLOG_DEBUG("UrmaConnOps created the URMA socket object, so buffer init and jetty setup can continue. ( "
+                   << urma_sock_->LogInfo() << " )");
     return true;
 }
 
@@ -590,15 +672,20 @@ Result UrmaConnOps::RegisterSocket()
     if (current.Get() != nullptr && current.Get() != sock_.Get() &&
         current->Type() != SocketProtocol::TCP) {
         registered_.store(false, std::memory_order_release);
-        UBS_VLOG_ERR("UrmaConnOps register socket failed, fd(%d) already owned by another ubsocket\n", fd_);
+        UBS_SLOG_ERR("UrmaConnOps refused to register the socket because the fd is already owned by another UBSocket, so "
+                     "setup aborts to avoid corrupting the global fd map. ( "
+                     << "local_fd=" << fd_ << " )");
         return UBS_ERROR;
     }
     if (!ArraySet<Socket>::GetInstance().OverrideItemIf(fd_, current.Get(), sock_.Get())) {
         registered_.store(false, std::memory_order_release);
-        UBS_VLOG_ERR("UrmaConnOps register socket failed, fd(%d) mapping changed concurrently\n", fd_);
+        UBS_SLOG_ERR("UrmaConnOps register socket failed because the fd mapping changed concurrently, so setup aborts "
+                     "without updating ArraySet. ( "
+                     << "local_fd=" << fd_ << " )");
         return UBS_ERROR;
     }
-    UBS_VLOG_DEBUG("UrmaConnOps socket registered into ArraySet, fd: %d\n", fd_);
+    UBS_SLOG_DEBUG("UrmaConnOps registered the socket into ArraySet, so the fd maps to the URMA socket for later I/O. ( "
+                   << urma_sock_->LogInfo() << " )");
     return UBS_OK;
 }
 
@@ -613,7 +700,9 @@ ConnStageResult UrmaConnOps::DoWaitTcpConnect()
     if (!tcp_connect_started_) {
         Result ret = connector_ops_->PrepareConnect(fd_, &addr_, addr_len_, sock_);
         if (ret != UBS_OK) {
-            UBS_VLOG_WARN("UrmaConnOps PrepareConnect failed, fd: %d, ret: %d\n", fd_, ret);
+            UBS_SLOG_WARN("UrmaConnOps PrepareConnect failed during the non-blocking TCP handshake, so URMA negotiate "
+                          "never starts and connect fails. ( "
+                          << "ret=" << ret << ", local_fd=" << fd_ << " )");
             MarkFailure(ECONNREFUSED, false);
             return ConnStageResult::kFailed;
         }
@@ -627,12 +716,16 @@ ConnStageResult UrmaConnOps::DoWaitTcpConnect()
     socklen_t len = sizeof(err);
     if (LibcApi::getsockopt(fd_, SOL_SOCKET, SO_ERROR, &err, &len) != 0) {
         int get_err = (errno != 0) ? errno : ECONNREFUSED;
-        UBS_VLOG_WARN("UrmaConnOps getsockopt SO_ERROR failed, fd: %d, errno: %d\n", fd_, get_err);
+        UBS_SLOG_WARN("UrmaConnOps could not read SO_ERROR after POLLOUT, so the TCP connect outcome is unknown and "
+                      "setup fails conservatively. ( "
+                      << "errno=" << get_err << ", local_fd=" << fd_ << " )");
         MarkFailure(get_err, false);
         return ConnStageResult::kFailed;
     }
     if (err != 0) {
-        UBS_VLOG_WARN("UrmaConnOps tcp connect failed, fd: %d, so_error: %d\n", fd_, err);
+        UBS_SLOG_WARN("UrmaConnOps TCP connect failed with a non-zero SO_ERROR, so URMA negotiate will not run and "
+                      "connect fails. ( "
+                      << "so_error=" << err << ", local_fd=" << fd_ << " )");
         MarkFailure(err, false);
         return ConnStageResult::kFailed;
     }
@@ -668,7 +761,9 @@ ConnStageResult UrmaConnOps::DoWaitNegotiate()
             return ConnStageResult::kPending; /* 保留 fd + POLLOUT，可写后重入续发 */
         }
         if (flush == ConnFlushOutcome::kFailed) {
-            UBS_VLOG_WARN("UrmaConnOps send negotiate req failed, fd: %d\n", fd_);
+            UBS_SLOG_WARN("UrmaConnOps failed to finish sending the negotiate request frame, so handshake aborts before "
+                          "a server reply can be received. ( "
+                          << "local_fd=" << fd_ << " )");
             MarkFailure(ECONNREFUSED, false);
             return ConnStageResult::kFailed;
         }
@@ -703,7 +798,9 @@ ConnStageResult UrmaConnOps::DoWaitNegotiate()
 
     if (is_client) {
         if (rsp_.ret_code != 0) {
-            UBS_VLOG_WARN("UrmaConnOps negotiate rsp ret_code=%d, fd: %d, fail\n", rsp_.ret_code, fd_);
+            UBS_SLOG_WARN("UrmaConnOps client negotiate received a failing reply ret_code, so URMA setup aborts on this "
+                          "connection. ( "
+                          << "ret_code=" << rsp_.ret_code << ", local_fd=" << fd_ << " )");
             MarkFailure(ECONNREFUSED, false);
             return ConnStageResult::kFailed;
         }
@@ -711,8 +808,10 @@ ConnStageResult UrmaConnOps::DoWaitNegotiate()
         UBSVersion negotiated_ver(rsp_.negotiated_version);
         if (negotiated_ver.ValidateNegotiated(local_version) == VersionCheckResult::kMajorMismatch) {
             /* 置 degradable_ 后由 ClientOnConnFailed 走 DegradeToTcp 带内降级 */
-            UBS_VLOG_WARN("UrmaConnOps version major mismatch, server version=%u.%u.%u, fd: %d\n",
-                          negotiated_ver.major, negotiated_ver.minor, negotiated_ver.patch, fd_);
+            UBS_SLOG_WARN("UrmaConnOps client negotiate detected a major version mismatch with the server, so this "
+                          "connection will degrade to TCP if degradation is enabled. ( "
+                          << "server_version=" << negotiated_ver.major << "." << negotiated_ver.minor << "."
+                          << negotiated_ver.patch << ", local_fd=" << fd_ << " )");
             MarkFailure(ECONNREFUSED, true);
             return ConnStageResult::kFailed;
         }
@@ -736,8 +835,12 @@ ConnStageResult UrmaConnOps::DoWaitNegotiate()
         }
         if (selected_context_ == nullptr) {
             /* 无可用 path: 不能进入 ApplyNegotiatedConfig，否则 InitBufs 会解引用空 context_。
-             * 此时 socket flags 尚未写回，直接按协商 conn_flag 判定可降级性（与 DegradeEnable 等价） */
-            UBS_VLOG_WARN("UrmaConnOps negotiate has no path valid: %d, fd: %d\n", selected_path_id_, fd_);
+             * 此时 socket flags 尚未写回，直接按协商 conn_flag 判定可降级性（与 DegradeEnable 等价）。
+             * 仍写回 conn_id，避免失败日志里 LogInfo 的 conn_id 一直为 0。 */
+            urma_sock_->SetConnId(conn_id_);
+            UBS_SLOG_WARN("UrmaConnOps client negotiate found no usable local URMA context for the selected path, so "
+                          "setup fails and may degrade to TCP if allowed. ( "
+                          << "selected_path_id=" << selected_path_id_ << ", " << urma_sock_->LogInfo() << " )");
             MarkFailure(ECONNREFUSED, (conn_flag_ & URMA_SOCKET_MASK_DEGRADE) != 0);
             return ConnStageResult::kFailed;
         }
@@ -745,7 +848,9 @@ ConnStageResult UrmaConnOps::DoWaitNegotiate()
     } else {
         Result build_ret = BuildNegotiateReply();
         if (build_ret != UBS_OK) {
-            UBS_VLOG_WARN("UrmaConnOps BuildNegotiateReply failed, fd: %d, ret: %d\n", fd_, build_ret);
+            UBS_SLOG_WARN("UrmaConnOps BuildNegotiateReply failed, so the server cannot form a negotiate reply and "
+                          "handshake aborts. ( "
+                          << "ret=" << build_ret << ", local_fd=" << fd_ << " )");
             return ConnStageResult::kFailed;
         }
         ConnFlushOutcome flush = FlushStaged();
@@ -754,13 +859,17 @@ ConnStageResult UrmaConnOps::DoWaitNegotiate()
             return ConnStageResult::kPending;
         }
         if (flush == ConnFlushOutcome::kFailed) {
-            UBS_VLOG_WARN("UrmaConnOps send negotiate reply failed, fd: %d\n", fd_);
+            UBS_SLOG_WARN("UrmaConnOps failed to finish sending the negotiate reply frame, so the client cannot "
+                          "complete handshake and setup fails. ( "
+                          << "local_fd=" << fd_ << " )");
             return ConnStageResult::kFailed;
         }
         /* mismatch rsp 已发回对端，本侧带内降级为 TCP；kDone 触发 done_cb，brpc 以普通 TCP 接受该 fd */
         if (negotiate_mismatch_) {
             if (!DegradeToTcp(SOCK_CREATE_TYPE_ACCEPT)) {
-                UBS_VLOG_ERR("UrmaConnOps negotiate mismatch degrade to TCP failed, fd: %d\n", fd_);
+                UBS_SLOG_ERR("UrmaConnOps failed to degrade to TCP after sending a version-mismatch negotiate reply, so "
+                             "the accept path cannot complete in-band fallback. ( "
+                             << "local_fd=" << fd_ << " )");
                 return ConnStageResult::kFailed;
             }
             state_.store(ConnState::kConnEstablished, std::memory_order_release);
@@ -769,9 +878,18 @@ ConnStageResult UrmaConnOps::DoWaitNegotiate()
         /* No usable path: the rsp carrying selected_path_id=0 has been sent; degrade in-band and
          * deliver (kDone), otherwise fail and close. */
         if (selected_context_ == nullptr) {
-            UBS_VLOG_WARN("UrmaConnOps negotiate has no path valid, fd: %d\n", fd_);
+            /* Server peer identity is not on the socket yet (CaptureServerPeerAddrId runs later); use accept addr_. */
+            UBS_SLOG_WARN("UrmaConnOps server negotiate found no usable jetty path after sending the reply, so URMA "
+                          "cannot be used and in-band TCP degradation is required. ( "
+                          << "local_fd=" << fd_ << ", peer="
+                          << SocketConnHelper::ExtractIpFromSockAddr(&addr_) << ":"
+                          << SocketConnHelper::ExtractPortFromSockAddr(&addr_) << " )");
             if (!DegradeToTcp(SOCK_CREATE_TYPE_ACCEPT)) {
-                UBS_VLOG_ERR("UrmaConnOps negotiate has no context valid, degrade to TCP failed, fd: %d\n", fd_);
+                UBS_SLOG_ERR("UrmaConnOps failed to degrade to TCP after a no-valid-path negotiate reply, so the "
+                             "accept path cannot deliver a TCP fallback fd. ( "
+                             << "local_fd=" << fd_ << ", peer="
+                             << SocketConnHelper::ExtractIpFromSockAddr(&addr_) << ":"
+                             << SocketConnHelper::ExtractPortFromSockAddr(&addr_) << " )");
                 return ConnStageResult::kFailed;
             }
             state_.store(ConnState::kConnEstablished, std::memory_order_release);
@@ -782,7 +900,9 @@ ConnStageResult UrmaConnOps::DoWaitNegotiate()
     /* 内联重活：建 URMA 资源 + 组 local seg（暂存待发），不做阻塞 IO */
     Result create_ret = CreateResourcesAndStageLocal();
     if (create_ret != UBS_OK) {
-        UBS_VLOG_WARN("UrmaConnOps CreateResourcesAndStageLocal failed, fd: %d, ret: %d\n", fd_, create_ret);
+        UBS_SLOG_WARN("UrmaConnOps CreateResourcesAndStageLocal failed, so local URMA resources and staged segments "
+                      "cannot be prepared and setup fails or may degrade. ( "
+                      << "ret=" << create_ret << ", local_fd=" << fd_ << " )");
         MarkFailure(ECONNREFUSED, IsDegradable(create_ret) || (urma_sock_ != nullptr && urma_sock_->DegradeEnable()));
         return ConnStageResult::kFailed;
     }
@@ -801,7 +921,9 @@ ConnStageResult UrmaConnOps::DoWaitPeerRes()
         return ConnStageResult::kPending;
     }
     if (flush == ConnFlushOutcome::kFailed) {
-        UBS_VLOG_WARN("UrmaConnOps send local seg failed, fd: %d\n", fd_);
+        UBS_SLOG_WARN("UrmaConnOps failed to finish sending the local segment export frame, so peer resource exchange "
+                      "stalls and setup fails or may degrade. ( "
+                      << "local_fd=" << fd_ << " )");
         MarkFailure(ECONNREFUSED, urma_sock_ != nullptr && urma_sock_->DegradeEnable());
         return ConnStageResult::kFailed;
     }
@@ -818,14 +940,18 @@ ConnStageResult UrmaConnOps::DoWaitPeerRes()
     /* Server 先注册 ArraySet（先于 ImportPeerSegments，保证导入期间投空 recv WR 产生 WRITE_IMM 时可回查 socket） */
     Result hook_ret = BeforeImportPeer();
     if (hook_ret != UBS_OK) {
-        UBS_VLOG_ERR("UrmaConnOps register socket failed, fd: %d, ret: %d\n", fd_, hook_ret);
+        UBS_SLOG_ERR("UrmaConnOps BeforeImportPeer register hook failed, so peer segments cannot be imported safely and "
+                     "setup aborts. ( "
+                     << "ret=" << hook_ret << ", local_fd=" << fd_ << " )");
         return ConnStageResult::kFailed;
     }
 
     /* 内联重活：导入对端段 + 组 ack（暂存待发），不做阻塞 IO */
     Result import_ret = ImportPeerAndStageAck();
     if (import_ret != UBS_OK) {
-        UBS_VLOG_WARN("UrmaConnOps ImportPeerAndStageAck failed, fd: %d, ret: %d\n", fd_, import_ret);
+        UBS_SLOG_WARN("UrmaConnOps ImportPeerAndStageAck failed, so remote segments cannot be bound and setup fails or "
+                      "may degrade. ( "
+                      << "ret=" << import_ret << ", local_fd=" << fd_ << " )");
         /* Only record the request here: TCP may be delivered only after both ACKs are exchanged, so a timeout
          * in kWaitPeerAck must still report a connection failure to the caller. */
         MarkFailure(ECONNREFUSED, false);
@@ -855,7 +981,9 @@ ConnStageResult UrmaConnOps::DoWaitPeerAck()
         return ConnStageResult::kPending;
     }
     if (flush == ConnFlushOutcome::kFailed) {
-        UBS_VLOG_WARN("UrmaConnOps send peer ack failed, fd: %d\n", fd_);
+        UBS_SLOG_WARN("UrmaConnOps failed to finish sending the peer-import ack frame, so resource exchange cannot "
+                      "complete and setup fails. ( "
+                      << "local_fd=" << fd_ << " )");
         MarkFailure(ECONNREFUSED, false);
         return ConnStageResult::kFailed;
     }

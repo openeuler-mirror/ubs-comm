@@ -214,16 +214,6 @@ public:
         socket_flags.fetch_or(mask, std::memory_order_release);
     }
 
-    uint64_t GetConnId() const
-    {
-        return conn_id_;
-    }
-
-    void SetConnId(uint64_t id)
-    {
-        conn_id_ = id;
-    }
-
     bool DegradeEnable()
     {
         return (socket_flags.load(std::memory_order_relaxed) & URMA_SOCKET_MASK_DEGRADE) != 0;
@@ -508,7 +498,7 @@ private:
     UrmaAliveInfoPtr alive_Info_{nullptr};              /* keepalive entry registered in UrmaAliveManager */
     uintptr_t recv_buf_addr_ = 0;                       /* dedicate recv buffer, i.e. not shared */
     uintptr_t rmt_recv_buf_addr_ = 0;                   /* peer recv buffer address targeted by remote write */
-    uint64_t conn_id_{0};                               /* acceptor-assigned connection id, 0 means not negotiated */
+
     std::atomic<UrmaReadableNotifier *> readable_notifier_{nullptr}; /* poll that may deliver readable inline */
     // Guards control posts, stat reads and resource detachment.
     mutable std::mutex ctrl_mutex_;

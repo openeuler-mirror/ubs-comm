@@ -82,7 +82,10 @@ ssize_t UrmaTxOps::WriteVOnce(const SocketPtr &sock, const struct iovec *iov, in
     TxPlan &plan = TxPlan::Local();
     auto &pre = DataTxPreprocess::GetInstance();
     if (UNLIKELY(!GetTxPlanPolicy().Build(shared_conn_buf_, pre, iov, iovcnt, plan))) {
-        UBS_VLOG_ERR("writev on urma socket(%d) iovcnt(%d) rejected by conn-buf policy", sock->Fd(), iovcnt);
+        auto *urma_sock = RefStaticCastToRaw<UrmaSocket>(sock);
+        UBS_SLOG_ERR("writev could not build a transmit plan for this iov list so the write fails with EINVAL; check "
+                     "iov layout, sizes, and conn-buf TxPlan policy settings. ( "
+                     << "iovcnt=" << iovcnt << ", " << urma_sock->LogInfo() << " )");
         errno = EINVAL;
         return -1;
     }
@@ -108,7 +111,9 @@ ssize_t UrmaTxOps::WriteVOnce(const SocketPtr &sock, const struct iovec *iov, in
                  urma_sock->IsClosed())) {
         if (UNLIKELY(urma_sock->IsPeerReset())) {
             /* 连接级错误 CQE：异常断开，保留 ERR */
-            UBS_VLOG_ERR("writev on reset urma socket(%d), return EPIPE", sock->Fd());
+            UBS_SLOG_ERR("writev was attempted on a peer-reset URMA socket so the write fails with EPIPE; check "
+                         "whether the peer sent a connection-level error and reconnect if needed. ( "
+                         << urma_sock->LogInfo() << " )");
         } else {
             /* 对端 CLOSE / HUP：正常收尾，降级避免刷屏 */
             UBS_VLOG_TRACE("writev on closed urma socket(%d), return EPIPE", sock->Fd());
@@ -119,7 +124,9 @@ ssize_t UrmaTxOps::WriteVOnce(const SocketPtr &sock, const struct iovec *iov, in
 
     /* 本端 SHUT_WR — 后续 writev 返回 -1/EPIPE */
     if (UNLIKELY(urma_sock->IsWriteShutdown())) {
-        UBS_VLOG_ERR("writev on write-shutdown urma socket(%d), return EPIPE", sock->Fd());
+        UBS_SLOG_ERR("writev was attempted after local SHUT_WR on this socket so the write fails with EPIPE; stop "
+                     "sending or re-establish the connection if more data is required. ( "
+                     << urma_sock->LogInfo() << " )");
         errno = EPIPE;
         return -1;
     }
@@ -250,9 +257,11 @@ ssize_t UrmaTxOps::FinishComposeSend(const SocketPtr &sock, UrmaSocket *urma_soc
     auto user_ctx = SenderCRContext{CTRL_DATA_REQUEST, seq_no, fd_, urma_sock->CqeGeneration()}.value;
 
     if (UNLIKELY(rw.dst.sge->user_tseg->token_id == 0)) {
-        UBS_VLOG_ERR("PostWriteImm PRE_WRITE_COMPOSE remote dst token_id=0 fd=%d seq=%lu addr=0x%lx len=%u "
-                     "user_ctx=0x%lx",
-                     fd_, seq_no, rw.dst.sge->addr, rw.dst.sge->len, user_ctx);
+        UBS_SLOG_ERR("The compose write uses remote destination token_id 0 so the segment may be unregistered and the "
+                     "post may fail at the URMA layer; verify remote user token registration before posting. ( "
+                     << "token_id=0, seq=" << seq_no << ", addr=0x" << std::hex << rw.dst.sge->addr << std::dec
+                     << ", len=" << rw.dst.sge->len << ", user_ctx=0x" << std::hex << user_ctx << std::dec << ", "
+                     << urma_sock->LogInfo() << " )");
     }
     auto ret = urma_sock->jetty_->PostWriteImm(rw, user_ctx, seq_no % (urma_sock->CalcJfsDepth() / 4) == 0 ? 1 : 0);
     if (UNLIKELY(ret != URMA_SUCCESS)) {
@@ -269,6 +278,9 @@ ssize_t UrmaTxOps::FinishComposeSend(const SocketPtr &sock, UrmaSocket *urma_soc
             delete block_refs_ptr;
             block_refs_ptr = nullptr;
         }
+        UBS_SLOG_ERR("Urma post write_imm for a compose control message failed so send-ring space is deferred-released "
+                     "and the write returns EAGAIN; check jetty depth and link health. ( "
+                     << "seq=" << seq_no << ", urma_ret=" << ret << ", " << urma_sock->LogInfo() << " )");
         ClearWritableIfBlocked(sock);
         errno = EAGAIN;
         return -1;
