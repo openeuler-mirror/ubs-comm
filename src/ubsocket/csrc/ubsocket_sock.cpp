@@ -90,6 +90,10 @@ UBS_API int UB_API_WRAP(close)(int fd)
     OnSocketClosed(fd);
     /* 有序关闭 — 本端即将 close, 发送 FIN-like CLOSE 通知对端 */
     if (sock.Get() != nullptr) {
+        /* Pure TCP without URMA CQE, no need for fd reaping protection with delay closure, simply close.*/
+        if (sock->Type() == SocketProtocol::TCP) {
+            return LibcApi::close(fd);
+        }
         /* PostCloseToPeer 未接管 fd：入延迟链表，由 keepalive 线程超时后统一真正 close。
          * 此处必须 return，避免与延迟关闭形成双重 close（fd 复用后会误关其它连接）。 */
         sock->DeferClose();
