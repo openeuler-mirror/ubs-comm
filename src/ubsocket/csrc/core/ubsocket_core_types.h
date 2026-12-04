@@ -79,6 +79,22 @@ public:
     uint64_t GetPeerAddrId() const noexcept;
     void SetPeerAddrId(uint64_t peerAddrId) noexcept;
 
+    uint64_t GetConnId() const noexcept;
+    void SetConnId(uint64_t id) noexcept;
+
+    uint32_t GetPeerPid() const noexcept;
+    void SetPeerPid(uint32_t pid) noexcept;
+
+    uint32_t GetPeerFd() const noexcept;
+    void SetPeerFd(uint32_t peerFd) noexcept;
+
+    /*
+     * Connection identity for logs: local_fd / conn_id / peer_ip:port / peer_fd / peer_pid.
+     * Thread-local buffer — do not call twice in the same printf-style line.
+     * peer_ip is emitted once SetPeerAddrId has run; peer_fd/peer_pid wait until peer_pid is bound.
+     */
+    const char *LogInfo() const noexcept;
+
 public:
     virtual void RecordConnectionStats(bool) noexcept {}
     virtual bool IsBindRemote() = 0;
@@ -150,6 +166,9 @@ public:
     int event_fd_ = -1;                                       /* event fd */
     uint64_t conn_add_id = 0;                                 /* packed peer address: (ipv4 << 16) | port, 0 = unset */
     mutable pthread_spinlock_t connect_state_lock_{};
+    uint64_t conn_id_{0};                                     /* connection id, 0 means not negotiated */
+    uint32_t peer_pid_{0};                                    /* peer OS pid, 0 if unbound */
+    uint32_t peer_fd_{0};                                     /* peer socket fd, 0 if unbound */
 };
 
 ALWAYS_INLINE SocketState Socket::State() const noexcept
@@ -185,6 +204,36 @@ ALWAYS_INLINE uint64_t Socket::GetPeerAddrId() const noexcept
 ALWAYS_INLINE void Socket::SetPeerAddrId(uint64_t peerAddrId) noexcept
 {
     conn_add_id = peerAddrId;
+}
+
+ALWAYS_INLINE uint64_t Socket::GetConnId() const noexcept
+{
+    return conn_id_;
+}
+
+ALWAYS_INLINE void Socket::SetConnId(uint64_t id) noexcept
+{
+    conn_id_ = id;
+}
+
+ALWAYS_INLINE uint32_t Socket::GetPeerPid() const noexcept
+{
+    return peer_pid_;
+}
+
+ALWAYS_INLINE void Socket::SetPeerPid(uint32_t pid) noexcept
+{
+    peer_pid_ = pid;
+}
+
+ALWAYS_INLINE uint32_t Socket::GetPeerFd() const noexcept
+{
+    return peer_fd_;
+}
+
+ALWAYS_INLINE void Socket::SetPeerFd(uint32_t peerFd) noexcept
+{
+    peer_fd_ = peerFd;
 }
 
 struct ConnInfo {

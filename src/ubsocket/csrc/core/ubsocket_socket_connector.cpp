@@ -65,15 +65,17 @@ Result ConnectorOps::DoTcpConnect(int new_fd, const struct sockaddr *address, so
             // 内核选项建链场景：fd是非阻塞套接字，调用connect返回-1，errno为EINPROGRESS，网络正在建连，需修正ret
             ret = UBS_OK;
         } else if (errno != EISCONN) {
-            UBS_VLOG_ERR("connect() failed, ret: %d, errno: %d, errmsg: %s, fd: %d\n", ret, errno,
-                         Func::Error2Str(errno), new_fd);
+            UBS_SLOG_ERR("connect() failed and TCP setup aborts without DoConnect; return the error to the caller. ( "
+                         << "ret=" << ret << ", errno=" << errno << ", errmsg=" << Func::Error2Str(errno)
+                         << ", fd=" << new_fd << " )");
             return ret;
         }
     }
 
     int tcpNoDelayRet = SocketConnHelper::SetTcpNoDelay(new_fd);
     if (tcpNoDelayRet != 0) {
-        UBS_VLOG_WARN("Set TCP_NODELAY failed, fd %d, ret %d, errno %d\n", new_fd, tcpNoDelayRet, errno);
+        UBS_SLOG_WARN("SetTcpNoDelay failed and latency may be higher; connection proceeds but Nagle may apply. ( "
+                      << "fd=" << new_fd << ", ret=" << tcpNoDelayRet << ", errno=" << errno << " )");
     }
     bool is_blocking = SocketConnHelper::IsBlocking(raw_fd_);
     if (!is_blocking) {
@@ -126,8 +128,10 @@ Result ConnectorOps::DoConnectViaTfo(const SocketPtr &sock, const struct sockadd
     LibcApi::setsockopt(raw_fd_, SOL_TCP, TCP_FASTOPEN, &fast_open, sizeof(fast_open));
     ssize_t sendto_ret = LibcApi::sendto(raw_fd_, send_buf, buf_len, MSG_FASTOPEN, address, address_len);
     if (sendto_ret < 0 && errno != 0) {
-        UBS_VLOG_ERR("TFO sendto[1] failed, ret: %zd, errno %d, err msg: %s\n", sendto_ret, errno,
-                     Func::Error2Str(errno));
+        UBS_SLOG_ERR("The first TFO sendto with MSG_FASTOPEN failed, so setup may retry if the socket is not a UB "
+                     "connection yet; check errno and kernel TFO support. ( "
+                     << "sendto_ret=" << sendto_ret << ", errno=" << errno << ", errmsg=" << Func::Error2Str(errno)
+                     << ", fd=" << raw_fd_ << " )");
     }
     if (!SocketConnHelper::IsUbsConnection(raw_fd_)) {
         UBS_VLOG_INFO("TFO Cookie not found or not used. Retrying for immediate SYN+Data.\n");
@@ -135,14 +139,19 @@ Result ConnectorOps::DoConnectViaTfo(const SocketPtr &sock, const struct sockadd
         LibcApi::setsockopt(tmp_fd, SOL_TCP, TCP_FASTOPEN, &fast_open, sizeof(fast_open));
         sendto_ret = LibcApi::sendto(tmp_fd, send_buf, buf_len, MSG_FASTOPEN, address, address_len);
         if (sendto_ret < 0 && errno != 0) {
-            UBS_VLOG_ERR("TFO sendto[2] failed, ret: %zd, errno %d, err msg: %s\n", sendto_ret, errno,
-                         Func::Error2Str(errno));
+            UBS_SLOG_ERR("The retry TFO sendto on a temporary socket failed, so immediate SYN+Data may not be sent; "
+                         "check errno before dup3. ( "
+                         << "sendto_ret=" << sendto_ret << ", errno=" << errno << ", errmsg=" << Func::Error2Str(errno)
+                         << ", tmp_fd=" << tmp_fd << " )");
         }
 
         int dup3_ret = dup3(tmp_fd, raw_fd_, O_CLOEXEC);
         LibcApi::close(tmp_fd);
         if (dup3_ret < 0) {
-            UBS_VLOG_ERR("dup3 failed, ret: %d, errno %d, err msg: %s\n", dup3_ret, errno, Func::Error2Str(errno));
+            UBS_SLOG_ERR("dup3 failed to replace the connect socket with the retry TFO fd, so TFO connect aborts; "
+                         "check errno and fd ownership. ( "
+                         << "dup3_ret=" << dup3_ret << ", errno=" << errno << ", errmsg=" << Func::Error2Str(errno)
+                         << ", src_fd=" << tmp_fd << ", dst_fd=" << raw_fd_ << " )");
             return UBS_ERROR;
         }
     } else {
@@ -195,7 +204,9 @@ int Connector::Connect(SocketPtr &sock, const struct sockaddr *address, socklen_
             errno = ECONNREFUSED;
             return -1;
         }
-        UBS_VLOG_INFO("ubsocket is degraded to TCP.\n");
+        UBS_SLOG_INFO("UBSocket degraded this connection to TCP after the URMA path failed, so traffic continues over "
+                      "TCP; check negotiate/version/path logs if URMA was expected. ( "
+                      << sock->LogInfo() << " )");
         return UBS_OK;
     }
 

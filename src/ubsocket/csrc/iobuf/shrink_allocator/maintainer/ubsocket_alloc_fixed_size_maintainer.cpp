@@ -279,6 +279,7 @@ Result Maintainer::ExpandOneBlock(FixedGlobalCache &gc, BlockMeta &meta) noexcep
 
 Result Maintainer::ExpandMiniFromHighWater(FixedGlobalCache &gc) noexcept
 {
+    const uint64_t expand_begin_ns = ubsocket_get_timeNs();
     BlockMeta *mp = nullptr;
     uintptr_t cur = 0;
     const uint64_t blockBytes = static_cast<uint64_t>(gc.options_.block_size_mb) * SIZE_1M;
@@ -300,6 +301,11 @@ Result Maintainer::ExpandMiniFromHighWater(FixedGlobalCache &gc) noexcept
     auto &meta = *mp;
     auto result = ExpandOneBlock(gc, meta);
     if (result != UBS_OK) {
+        const uint64_t expand_cost_us = (ubsocket_get_timeNs() - expand_begin_ns) / 1000;
+        UBS_SLOG_WARN("[IOBUF_POOL] [expand] IOBUF mini pool ExpandOneBlock failed while carving from high water, so "
+                      "this expansion attempt aborts and the caller receives an error; check registration and THP "
+                      "paths. ( block=" << meta.blockIndex << ", result=" << result
+                      << ", cost_us=" << expand_cost_us << " )");
         return result;
     }
 
@@ -311,8 +317,10 @@ Result Maintainer::ExpandMiniFromHighWater(FixedGlobalCache &gc) noexcept
     const char *provenance = gc.maintainer_.running.load() ?
                              (gc.maintainer_.miniExpandBySync.load(std::memory_order_relaxed) ? "sync" : "async") :
                              "init path";
-    UBS_VLOG_INFO("[IOBUF_POOL] [expand] mini pool: block %u registered at high water (%s), %u minis", meta.blockIndex,
-                  provenance, count);
+    const uint64_t expand_cost_us = (ubsocket_get_timeNs() - expand_begin_ns) / 1000;
+    UBS_SLOG_INFO("[IOBUF_POOL] [expand] IOBUF mini pool registered a new block from high water and attached minis for "
+                  "allocation. ( block=" << meta.blockIndex << ", provenance=" << provenance << ", minis=" << count
+                  << ", cost_us=" << expand_cost_us << " )");
     return UBS_OK;
 }
 

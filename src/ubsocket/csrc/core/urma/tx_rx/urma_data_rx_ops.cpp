@@ -24,6 +24,19 @@ namespace ubs {
 namespace urma {
 
 namespace {
+
+/* ERR/WARN helper when the call site only has fd_ (no SocketPtr): look up Socket for LogInfo. */
+const char *RxLogInfoByFd(int fd) noexcept
+{
+    SocketPtr sock = ArraySet<Socket>::GetInstance().GetItem(fd);
+    if (sock != nullptr) {
+        return sock->LogInfo();
+    }
+    static thread_local char fallback[48];
+    (void)snprintf(fallback, sizeof(fallback), "local_fd=%d", fd);
+    return fallback;
+}
+
 /* RAII guard for the per-connection slot-list spinlock. */
 class SpinGuard {
 public:
@@ -154,8 +167,9 @@ UrmaRxOps::DataSlot *UrmaRxOps::AcquireSlot(uint64_t seq_no) noexcept
 {
     auto *mem = UrmaDataSlotPool::Instance().Allocate();
     if (UNLIKELY(mem == nullptr)) {
-        UBS_SLOG_ERR("socket(" << fd_ << ") allocate rx slot for seq(" << seq_no
-                               << ") failed, message dropped without ack, rx stalls");
+        UBS_SLOG_ERR("Rx slot allocation failed for this sequence so the message is dropped without ack and receive "
+                     "stalls on this connection; check memory pressure and slot pool sizing. ( "
+                     << "seq=" << seq_no << ", " << RxLogInfoByFd(fd_) << " )");
         return nullptr;
     }
 
@@ -354,7 +368,9 @@ void UrmaRxOps::RetireHead(DataSlot *slot) noexcept
     {
         SpinGuard guard(&slot_lock_);
         if (UNLIKELY(head_ != slot)) {
-            UBS_VLOG_ERR("socket(%d) retire non-head slot seq(%lu)", fd_, retired_seq);
+            UBS_SLOG_ERR("RetireHead was invoked on a non-head slot so the consume chain is left inconsistent and this "
+                         "slot is not released; check for concurrent retire or slot list corruption. ( "
+                         << "retired_seq=" << retired_seq << ", " << RxLogInfoByFd(fd_) << " )");
             return;
         }
         head_ = slot->next;
@@ -460,14 +476,18 @@ Result UrmaRxOps::FcTryPostReadChain(const SocketPtr &sock, DataSlot &slot, uint
     auto *urma_sock = static_cast<UrmaSocket *>(sock.Get());
     BuildReadWrCtx *ctx = slot.wr_ctx;
     if (UNLIKELY(ctx == nullptr)) {
-        UBS_VLOG_ERR("socket(%d) seq(%lu) continue read chain without wr ctx", sock->Fd(), slot.seq_no);
+        UBS_SLOG_ERR("Resuming the read chain found no work-request context so posting cannot continue and the call "
+                     "returns UBS_ERROR; check whether a prior batch failure already tore down wr_ctx. ( "
+                     << "seq=" << slot.seq_no << ", " << urma_sock->LogInfo() << " )");
         return UBS_ERROR;
     }
 
     const uint32_t total = static_cast<uint32_t>(ctx->wrs.size());
     if (UNLIKELY(total == 0 || total > UINT16_MAX || slot.next_post > total)) {
-        UBS_VLOG_ERR("socket(%d) seq(%lu) invalid read chain total(%u) next(%hu)", sock->Fd(), slot.seq_no, total,
-                     slot.next_post);
+        UBS_SLOG_ERR("The read-chain metadata is invalid so the slot is reset to idle, buffers are released, and the "
+                     "call returns UBS_ERROR; check wr_ctx sizing and next_post bookkeeping. ( "
+                     << "seq=" << slot.seq_no << ", total=" << total << ", next_post=" << slot.next_post << ", "
+                     << urma_sock->LogInfo() << " )");
         slot.rx_state.store(URMA_RX_STS_IDLE, std::memory_order_release);
         ReleaseBlockInSlot(slot);
         delete slot.wr_ctx;
@@ -555,9 +575,12 @@ Result UrmaRxOps::FcTryPostReadChain(const SocketPtr &sock, DataSlot &slot, uint
     for (const auto *wr = &ctx->wrs[slot.next_post]; wr != nullptr; wr = wr->next) {
         const auto &src = *wr->rw.src.sge;
         if (UNLIKELY(src.user_tseg->token_id == 0)) {
-            UBS_VLOG_ERR("PostSendWr READ remote src token_id=0 fd=%d seq=%lu addr=0x%lx len=%u "
-                         "user_ctx=0x%lx batch_tail_user_ctx=0x%lx",
-                         sock->Fd(), slot.seq_no, src.addr, src.len, wr->user_ctx, batch_tail.user_ctx);
+            UBS_SLOG_ERR("A READ work request uses remote source token_id 0 so the segment may be unregistered and the "
+                         "post may fail at the URMA layer; verify remote user token registration and addressing. ( "
+                         << "token_id=0, seq=" << slot.seq_no << ", addr=0x" << std::hex << src.addr << std::dec
+                         << ", len=" << src.len << ", user_ctx=0x" << std::hex << wr->user_ctx
+                         << ", batch_tail_user_ctx=0x" << batch_tail.user_ctx << std::dec << ", "
+                         << urma_sock->LogInfo() << " )");
         }
     }
 
@@ -565,7 +588,9 @@ Result UrmaRxOps::FcTryPostReadChain(const SocketPtr &sock, DataSlot &slot, uint
     auto ret = urma_sock->jetty_->PostSendWr(&ctx->wrs[slot.next_post], &bad_wr);
     batch_tail.next = cut;
     if (UNLIKELY(ret != URMA_SUCCESS)) {
-        UBS_VLOG_ERR("socket(%d) seq(%lu) post read batch failed: %d", sock->Fd(), slot.seq_no, ret);
+        UBS_SLOG_ERR("Posting a read batch to the jetty failed so flow-control credits are released, the slot is torn "
+                     "down, and the call returns UBS_ERROR; check jetty depth, link health, and URMA return codes. ( "
+                     << "seq=" << slot.seq_no << ", ret=" << ret << ", " << urma_sock->LogInfo() << " )");
         UrmaFcRxCreditLimiter::Instance().ReleaseCredit(grant.wrs, grant.bytes);
         slot.rx_state.store(URMA_RX_STS_IDLE, std::memory_order_release);
         ReleaseBlockInSlot(slot);
@@ -634,7 +659,10 @@ void UrmaRxOps::FcDrainParkedReads(const SocketPtr &sock) noexcept
 
         auto res = FcTryPostReadChain(sock, *slot);
         if (UNLIKELY(res == UBS_ERROR)) {
-            UBS_VLOG_ERR("socket(%d) drain parked seq(%lu) failed", sock->Fd(), slot->seq_no);
+            auto *urma_sock = static_cast<UrmaSocket *>(sock.Get());
+            UBS_SLOG_ERR("Draining a parked read slot failed so the slot is removed and the drain loop continues with "
+                         "the next parked entry; check read-chain state and prior post failures. ( "
+                         << "seq=" << slot->seq_no << ", " << urma_sock->LogInfo() << " )");
             RemoveSlot(slot);
             continue;
         }
@@ -684,7 +712,9 @@ void UrmaRxOps::FcAbortRead(uint64_t seq_no) noexcept
     if (slot == nullptr) {
         return;
     }
-    UBS_VLOG_WARN("socket(%d) abort read chain seq(%lu) on error cqe", fd_, seq_no);
+    UBS_SLOG_WARN("An error completion aborted the in-flight read chain for this sequence so the slot is removed and "
+                  "no further batches run; check the URMA error CQE that triggered the abort. ( "
+                  << "seq=" << seq_no << ", " << RxLogInfoByFd(fd_) << " )");
     RemoveSlot(slot);
 }
 
@@ -693,15 +723,20 @@ Result UrmaRxOps::ProcessDataReached(const SocketPtr &sock, uint64_t seq_no, uin
     uint64_t consumed = consume_seq_no_.load(std::memory_order_acquire);
     seq_no = RecoverSeqNo(seq_no, consumed);
     if (seq_no < consumed) {
-        UBS_VLOG_WARN("socket(%d) data reached seq(%lu) below consumed consumed(%lu) max(%lu)", sock->Fd(), seq_no,
-                      consumed);
+        auto *urma_sock = static_cast<UrmaSocket *>(sock.Get());
+        UBS_SLOG_WARN("Data arrived for a sequence already past the consume cursor so this delivery is treated as stale "
+                      "and ignored with UBS_LATER_SEQ; check for duplicate imm notifications or reordering. ( "
+                      << "seq=" << seq_no << ", consumed=" << consumed << ", " << urma_sock->LogInfo() << " )");
         /* Already consumed: stale/duplicate delivery, ignore (mirrors the old slot-reuse path). */
         return UBS_LATER_SEQ;
     }
     const uint64_t maxInFlight = static_cast<uint64_t>(UrmaSetting::UBS_RX_MAX_IN_FLIGHT);
     if (UNLIKELY(seq_no >= consumed + maxInFlight)) {
-        UBS_SLOG_ERR("socket(" << sock->Fd() << ") data reached seq(" << seq_no << ") beyond window consumed("
-                               << consumed << ") max(" << maxInFlight << "), message dropped without ack, rx stalls");
+        auto *urma_sock = static_cast<UrmaSocket *>(sock.Get());
+        UBS_SLOG_ERR("Data arrived beyond the in-flight receive window so the message is dropped without ack and "
+                     "receive stalls with UBS_PREFILL_RX; check send pacing or raise UBS_RX_MAX_IN_FLIGHT. ( "
+                     << "seq=" << seq_no << ", consumed=" << consumed << ", max_in_flight=" << maxInFlight << ", "
+                     << urma_sock->LogInfo() << " )");
         return UBS_PREFILL_RX;
     }
 
@@ -713,7 +748,10 @@ Result UrmaRxOps::ProcessDataReached(const SocketPtr &sock, uint64_t seq_no, uin
     {
         SpinGuard guard(&slot_lock_);
         if (UNLIKELY(FindSlotLocked(seq_no) != nullptr)) {
-            UBS_VLOG_ERR("socket(%d) data reached seq(%lu) already in flight", sock->Fd(), seq_no);
+            auto *urma_sock = static_cast<UrmaSocket *>(sock.Get());
+            UBS_SLOG_ERR("Data arrived for a sequence that already has an in-flight slot so the duplicate slot is "
+                         "released and the call returns UBS_PREFILL_RX; check for duplicate imm delivery. ( "
+                         << "seq=" << seq_no << ", " << urma_sock->LogInfo() << " )");
             ReleaseSlot(slot);
             return UBS_PREFILL_RX;
         }
@@ -776,8 +814,11 @@ Result UrmaRxOps::ProcessDataReadFinished(const SocketPtr &sock, uint64_t seq_no
         slot = FindSlotLocked(seq_no);
         if (UNLIKELY(slot == nullptr || slot->rx_state.load(std::memory_order_acquire) != URMA_RX_STS_READING ||
                      slot->held.load(std::memory_order_acquire) == 0)) {
-            UBS_VLOG_ERR("urma socket fd(%d) data state seq(%lu) should be(%hhu) with pending batch but mismatched",
-                         sock->Fd(), seq_no, URMA_RX_STS_READING);
+            auto *urma_sock = static_cast<UrmaSocket *>(sock.Get());
+            UBS_SLOG_ERR("Read-finished handling found the slot state inconsistent with an in-flight batch so the "
+                         "completion is ignored and the call returns UBS_ERROR; check for raced retire or stale CQE. ( "
+                         << "seq=" << seq_no << ", expected_state=" << URMA_RX_STS_READING << ", "
+                         << urma_sock->LogInfo() << " )");
             return UBS_ERROR;
         }
 
@@ -811,7 +852,10 @@ Result UrmaRxOps::ProcessDataReadFinished(const SocketPtr &sock, uint64_t seq_no
         uint32_t grantedCredit = 0;
         auto res = FcTryPostReadChain(sock, *slot, &grantedCredit);
         if (UNLIKELY(res == UBS_ERROR)) {
-            UBS_VLOG_ERR("socket(%d) continue read chain for seq(%lu) failed", sock->Fd(), seq_no);
+            auto *urma_sock = static_cast<UrmaSocket *>(sock.Get());
+            UBS_SLOG_ERR("Continuing the multi-batch read chain after an intermediate completion failed so the slot "
+                         "is removed and progress on this sequence stops; check wr_ctx and credit grants. ( "
+                         << "seq=" << seq_no << ", " << urma_sock->LogInfo() << " )");
             RemoveSlot(slot);
         }
         if (grantedCredit < held) {
@@ -865,7 +909,10 @@ ssize_t UrmaRxOps::ZeroCopyRead(const SocketPtr &sock, DataSlot &slot, uint64_t 
     auto allocator = UrmaBackend::Instance().GetAllocator();
     auto block = allocator->get_mini_block_head(reinterpret_cast<uintptr_t>(w.iov[0].iov_base));
     if (block == 0) {
-        UBS_VLOG_ERR("zcopy read fd(%d) first addr: %p invalid", fd_, w.iov[0].iov_base);
+        auto *urma_sock = static_cast<UrmaSocket *>(sock.Get());
+        UBS_SLOG_ERR("Zero-copy read could not resolve the first iov address to a mini block so the read fails with "
+                     "EINVAL; check that the caller iov points into allocator-backed memory. ( "
+                     << "iov_base=" << w.iov[0].iov_base << ", " << urma_sock->LogInfo() << " )");
         errno = EINVAL;
         return -1;
     }
@@ -881,7 +928,10 @@ ssize_t UrmaRxOps::ZeroCopyRead(const SocketPtr &sock, DataSlot &slot, uint64_t 
 
     ssize_t rx_total_len = block_cache_.CutAndInsertAfter(iov_total, out_first_block);
     if (rx_total_len == 0) {
-        UBS_VLOG_ERR("zcopy read fd(%d) first addr: %p invalid, return 0", fd_, w.iov[0].iov_base);
+        auto *urma_sock = static_cast<UrmaSocket *>(sock.Get());
+        UBS_SLOG_ERR("Zero-copy read cut produced no bytes into the caller buffer so the read fails with EAGAIN; check "
+                     "iov sizes, cache state, and whether more data is pending on the slot. ( "
+                     << "iov_base=" << w.iov[0].iov_base << ", " << urma_sock->LogInfo() << " )");
         errno = EAGAIN;
         return -1;
     }
@@ -1102,8 +1152,9 @@ Result UrmaRxOps::ResponseCtrlMessage(const SocketPtr &sock, IOOpcode opcode, ui
     send_wr.imm_data = imm_data.data;
     auto urma_ret = urma_sock->jetty_->PostSendImm(send_wr, 0);
     if (urma_ret != URMA_SUCCESS) {
-        UBS_SLOG_ERR("[URMA_API] Urma post send_imm error, fd " << sock->raw_socket_ << ", seq " << ack_seq
-                                                                << " return " << urma_ret);
+        UBS_SLOG_ERR("Posting a control immediate ack to the peer failed so the sender may not release ring space and "
+                     "the call returns UBS_ERROR; check jetty health and URMA return codes. ( "
+                     << "ack_seq=" << ack_seq << ", urma_ret=" << urma_ret << ", " << urma_sock->LogInfo() << " )");
         return UBS_ERROR;
     }
 
@@ -1148,7 +1199,9 @@ Result UrmaRxOps::IssueReadRequest(const SocketPtr &sock, uint64_t seq_no, uint6
     auto *head_block = AllocBlocksForReq(total_bytes);
     PROF_END(__URMA_ALLOC_READ_BLOCKS, head_block != nullptr);
     if (UNLIKELY(head_block == nullptr)) {
-        UBS_VLOG_ERR("socket(fd) allocate for seq(%lu) bytes(%u) allocate failed.", sock->Fd(), seq_no, total_bytes);
+        UBS_SLOG_ERR("Block allocation for an incoming PRE_WRITE read failed so the read request returns UBS_ERROR "
+                     "without posting RDMA reads; check allocator memory and message size. ( "
+                     << "seq=" << seq_no << ", total_bytes=" << total_bytes << ", " << urma_sock->LogInfo() << " )");
         ReleaseSharedPage(write_imm);
         return UBS_ERROR;
     }
@@ -1158,7 +1211,9 @@ Result UrmaRxOps::IssueReadRequest(const SocketPtr &sock, uint64_t seq_no, uint6
     auto allocator = UrmaBackend::Instance().GetAllocator();
     slot.wr_ctx = new (std::nothrow) BuildReadWrCtx(allocator, urma_sock, user_ctx);
     if (UNLIKELY(slot.wr_ctx == nullptr)) {
-        UBS_VLOG_ERR("socket(%d) seq(%lu) allocate read wr ctx failed", sock->Fd(), seq_no);
+        UBS_SLOG_ERR("Allocating the read work-request context failed so posted buffers are released and the read "
+                     "returns UBS_ERROR; check process memory and allocator state. ( "
+                     << "seq=" << seq_no << ", " << urma_sock->LogInfo() << " )");
         ReleaseBlockInSlot(slot);
         ReleaseSharedPage(write_imm);
         return UBS_ERROR;
@@ -1170,7 +1225,9 @@ Result UrmaRxOps::IssueReadRequest(const SocketPtr &sock, uint64_t seq_no, uint6
     }
 
     if (UNLIKELY(slot.wr_ctx->wrs.empty())) {
-        UBS_VLOG_ERR("send request READ for socket(%d) seq_no(%lu) wrs is empty", sock->Fd(), seq_no);
+        UBS_SLOG_ERR("Building the PRE_WRITE read produced no work requests so buffers are released and the call "
+                     "returns UBS_ERROR; check page-buffer descriptors in the control message. ( "
+                     << "seq=" << seq_no << ", " << urma_sock->LogInfo() << " )");
         delete slot.wr_ctx;
         slot.wr_ctx = nullptr;
         ReleaseBlockInSlot(slot);
@@ -1197,15 +1254,20 @@ Block *UrmaRxOps::AllocBlocksForReq(uint32_t total_bytes) noexcept
      * represented by multi_allocate()'s uint16 count, so fail instead of truncating the count. */
     const uint64_t block_count64 = (static_cast<uint64_t>(total_bytes) + block_capacity - 1) / block_capacity;
     if (UNLIKELY(block_count64 > UINT16_MAX)) {
-        UBS_VLOG_ERR("allocate for bytes(%u) needs block_count(%lu) beyond uint16 limit(%u)", total_bytes,
-                     static_cast<unsigned long>(block_count64), static_cast<unsigned>(UINT16_MAX));
+        UBS_SLOG_ERR("The receive size requires more mini blocks than multi_allocate can represent so allocation "
+                     "fails and the read cannot proceed; check message size limits and UINT16_MAX block cap. ( "
+                     << "total_bytes=" << total_bytes << ", block_count=" << static_cast<unsigned long>(block_count64)
+                     << ", uint16_max=" << static_cast<unsigned>(UINT16_MAX) << ", " << RxLogInfoByFd(fd_) << " )");
         return nullptr;
     }
     auto block_count = static_cast<uint16_t>(block_count64);
 
     allocator::FixedLinkedBlock *mini_block_head = nullptr;
     if (UNLIKELY(!allocator->multi_allocate(block_count, mini_block_head) || mini_block_head == nullptr)) {
-        UBS_VLOG_ERR("allocate for bytes(%u) block_count(%hu) failed.", total_bytes, block_count);
+        UBS_SLOG_ERR("multi_allocate failed for the computed block count so receive buffers cannot be built; check "
+                     "allocator free memory and fragmentation. ( "
+                     << "total_bytes=" << total_bytes << ", block_count=" << block_count << ", "
+                     << RxLogInfoByFd(fd_) << " )");
         return nullptr;
     }
 
@@ -1309,8 +1371,10 @@ Result UrmaRxOps::IssueComposeReadRequest(const SocketPtr &sock, uint64_t seq_no
     const uint64_t recv_index = conn_buf_mode_ == ConnBufMode::SHARED_CONN_BUF ? imm_data.ubsocket.fd :
                                                                                  imm_data.ubsocket.buffer_offset;
     if (UNLIKELY(!ResolveRecvCtrl(urma_sock, recv_index, ctrl_base, ctrl_capacity))) {
-        UBS_VLOG_ERR("socket(%d) compose seq(%lu) invalid ctrl buffer index(%lu)", sock->Fd(), seq_no,
-                     static_cast<unsigned long>(recv_index));
+        UBS_SLOG_ERR("The compose control buffer index could not be resolved so compose handling returns "
+                     "UBS_ERROR without reading payload; check buffer_offset/fd index and conn-buf mode. ( "
+                     << "seq=" << seq_no << ", recv_index=" << static_cast<unsigned long>(recv_index) << ", "
+                     << urma_sock->LogInfo() << " )");
         ReleaseSharedPage(write_imm);
         return UBS_ERROR;
     }
@@ -1352,17 +1416,24 @@ Result UrmaRxOps::ParseComposeSlices(const SocketPtr &sock, const uint8_t *ctrl_
 {
     const auto *head = reinterpret_cast<const UrmaMessageHead *>(ctrl_base);
     const uint32_t msg_size = head->message_size;
+    auto *urma_sock = static_cast<UrmaSocket *>(sock.Get());
     if (UNLIKELY(msg_size < sizeof(UrmaMessageHead) || msg_size > ctrl_capacity)) {
-        UBS_VLOG_ERR("socket(%d) compose seq(%lu) invalid message size(%u), ctrl capacity(%lu)", sock->Fd(), seq_no,
-                     msg_size, static_cast<unsigned long>(ctrl_capacity));
+        UBS_SLOG_ERR("The compose message header reports an invalid size for this control buffer so parsing returns "
+                     "UBS_ERROR; check sender message_size and slot capacity. ( "
+                     << "seq=" << seq_no << ", msg_size=" << msg_size << ", ctrl_capacity="
+                     << static_cast<unsigned long>(ctrl_capacity) << ", " << urma_sock->LogInfo() << " )");
         return UBS_ERROR;
     }
     if (UNLIKELY(!ParseComposeChain(ctrl_base, ctrl_capacity, 0, msg_size, head->data_count, parsed, total_logical))) {
-        UBS_VLOG_ERR("socket(%d) compose seq(%lu) parse slice chain failed", sock->Fd(), seq_no);
+        UBS_SLOG_ERR("Parsing the compose slice chain from the control buffer failed so compose returns UBS_ERROR; "
+                     "check message layout, data_count, and cross-chunk boundaries. ( "
+                     << "seq=" << seq_no << ", " << urma_sock->LogInfo() << " )");
         return UBS_ERROR;
     }
     if (UNLIKELY(parsed.empty())) {
-        UBS_VLOG_ERR("socket(%d) compose seq(%lu) has no slice", sock->Fd(), seq_no);
+        UBS_SLOG_ERR("The compose message contained no slices after parsing so compose returns UBS_ERROR; check "
+                     "sender compose encoding and data_count. ( "
+                     << "seq=" << seq_no << ", " << urma_sock->LogInfo() << " )");
         return UBS_ERROR;
     }
     return UBS_OK;
@@ -1372,15 +1443,22 @@ Result UrmaRxOps::MaterializeComposePayload(const SocketPtr &sock, uint64_t seq_
                                             const std::vector<ComposeParsedSlice> &parsed, size_t total_logical,
                                             std::vector<ComposePtrSliceInfo> &ptr_slices) noexcept
 {
+    auto *urma_sock = static_cast<UrmaSocket *>(sock.Get());
     if (UNLIKELY(total_logical == 0 || total_logical > URMA_COMPOSE_MAX_LOGICAL_BYTES)) {
-        UBS_VLOG_ERR("socket(%d) compose seq(%lu) invalid logical payload(%zu)", sock->Fd(), seq_no, total_logical);
+        UBS_SLOG_ERR("The compose logical payload size is zero or above the configured cap so materialization returns "
+                     "UBS_ERROR; check slice sizes and URMA_COMPOSE_MAX_LOGICAL_BYTES. ( "
+                     << "seq=" << seq_no << ", total_logical=" << total_logical << ", " << urma_sock->LogInfo()
+                     << " )");
         return UBS_ERROR;
     }
     /* 把整条逻辑载荷物化到本地 block 链：小段立即从 recv_buf 拷入，大段稍后由 RDMA READ 写入
      * 对应的逻辑偏移。这样 POST_WRITE 可以在 READ 完成时立即回，不必等应用消费掉内联小段。 */
     auto *head_block = AllocBlocksForReq(static_cast<uint32_t>(total_logical));
     if (UNLIKELY(head_block == nullptr)) {
-        UBS_VLOG_ERR("socket(%d) compose seq(%lu) allocate(%zu) failed", sock->Fd(), seq_no, total_logical);
+        UBS_SLOG_ERR("Allocator could not reserve blocks for the compose logical payload so compose returns "
+                     "UBS_ERROR; check allocator memory and total_logical size. ( "
+                     << "seq=" << seq_no << ", total_logical=" << total_logical << ", " << urma_sock->LogInfo()
+                     << " )");
         return UBS_ERROR;
     }
     slot.data_block = head_block;
@@ -1389,7 +1467,9 @@ Result UrmaRxOps::MaterializeComposePayload(const SocketPtr &sock, uint64_t seq_
         if (slice.type == COMPOSE_SLICE_DATA) {
             if (UNLIKELY(!CopyIntoBlockChain(head_block, slice.logical_offset, slice.inline_data, slice.size))) {
                 ReleaseBlockInSlot(slot);
-                UBS_VLOG_ERR("socket(%d) compose seq(%lu) copy inline slice failed", sock->Fd(), seq_no);
+                UBS_SLOG_ERR("Copying an inline compose slice into the local block chain failed so buffers are released "
+                             "and compose returns UBS_ERROR; check logical_offset and slice size. ( "
+                             << "seq=" << seq_no << ", " << urma_sock->LogInfo() << " )");
                 return UBS_ERROR;
             }
         } else {
@@ -1407,7 +1487,9 @@ Result UrmaRxOps::PostComposeReads(const SocketPtr &sock, uint64_t seq_no, UrmaS
     slot.wr_ctx = new (std::nothrow) BuildReadWrCtx(allocator, urma_sock, user_ctx);
     if (UNLIKELY(slot.wr_ctx == nullptr)) {
         ReleaseBlockInSlot(slot);
-        UBS_VLOG_ERR("socket(%d) compose seq(%lu) allocate read wr ctx failed", sock->Fd(), seq_no);
+        UBS_SLOG_ERR("Allocating the compose read work-request context failed so buffers are released and compose "
+                     "returns UBS_ERROR; check process memory. ( "
+                     << "seq=" << seq_no << ", " << urma_sock->LogInfo() << " )");
         return UBS_ERROR;
     }
     BuildComposeReadWrs(sock, ptr_slices, slot.data_block, *slot.wr_ctx);
@@ -1415,7 +1497,9 @@ Result UrmaRxOps::PostComposeReads(const SocketPtr &sock, uint64_t seq_no, UrmaS
         delete slot.wr_ctx;
         slot.wr_ctx = nullptr;
         ReleaseBlockInSlot(slot);
-        UBS_VLOG_ERR("socket(%d) compose seq(%lu) build read wrs failed", sock->Fd(), seq_no);
+        UBS_SLOG_ERR("Building compose RDMA read work requests produced an empty chain so buffers are released and "
+                     "compose returns UBS_ERROR; check pointer slice addresses and target segments. ( "
+                     << "seq=" << seq_no << ", " << urma_sock->LogInfo() << " )");
         return UBS_ERROR;
     }
 
@@ -1487,7 +1571,10 @@ bool UrmaRxOps::ConsumeBlockData(const SocketPtr &sock, DataSlot &slot, IovWrite
 
     Block *block = slot.data_block;
     if (UNLIKELY(block == nullptr)) {
-        UBS_VLOG_ERR("readv fd=%d pre_write seq=%lu data_block is null", sock->Fd(), seq);
+        auto *urma_sock = static_cast<UrmaSocket *>(sock.Get());
+        UBS_SLOG_ERR("readv on a PRE_WRITE slot found no data_block so ConsumeBlockData returns false and the caller "
+                     "gets no payload; check whether the read chain failed or the slot was torn down early. ( "
+                     << "seq=" << seq << ", " << urma_sock->LogInfo() << " )");
         return false;
     }
 

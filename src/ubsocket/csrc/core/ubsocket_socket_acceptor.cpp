@@ -30,7 +30,9 @@ Result AcceptorOps::DoVersionNegotiate(int fd, uint32_t &negotiated_version, uin
     // 1. 读取对端版本号 (4B)
     if (SocketConnHelper::RecvSocketData(fd, &peer_version, sizeof(peer_version), NEGOTIATE_ACCEPT_TIMEOUT_MS) !=
         sizeof(peer_version)) {
-        UBS_VLOG_ERR("DoVersionNegotiate: failed to recv version, fd: %d\n", fd);
+        UBS_SLOG_ERR("Version negotiation failed to receive peer version and will fall back to TCP exchange; check peer "
+                     "connectivity and timeouts. ( "
+                     << "fd=" << fd << " )");
         return UBS_TCP_EXCHANGE;
     }
 
@@ -42,8 +44,9 @@ Result AcceptorOps::DoVersionNegotiate(int fd, uint32_t &negotiated_version, uin
     negotiated_version = negotiated.GetWhole();
 
     if (vc_result == VersionCheckResult::kMajorMismatch) {
-        UBS_VLOG_WARN("Version major mismatch: peer=%u, local=%u, fd=%d, Peer IP:%s, fallback to TCP\n", peer_ver.major,
-                      local_version.major, fd, conn_info.peer_ip.c_str());
+        UBS_SLOG_WARN("Accept major version mismatch will fall back to TCP; check peer and local protocol versions. ( "
+                      << "peer_major=" << peer_ver.major << ", local_major=" << local_version.major << ", fd=" << fd
+                      << ", peer_ip=" << conn_info.peer_ip << " )");
         // 发送 mismatch 版本号通知对端
         uint32_t mismatch_version = local_version.GetWhole();
         SocketConnHelper::SendSocketData(fd, &mismatch_version, sizeof(mismatch_version), CONTROL_PLANE_TIMEOUT_MS);
@@ -63,12 +66,16 @@ int AcceptorOps::ValidateProtocol(int fd, uint64_t &protocol_negotiation, ssize_
     protocol_negotiation_recv_size = SocketConnHelper::RecvSocketData(
         fd, &protocol_negotiation, sizeof(protocol_negotiation), NEGOTIATE_ACCEPT_TIMEOUT_MS);
     if (protocol_negotiation_recv_size <= 0) {
-        UBS_VLOG_ERR("Validate protocol failed, fd: %d, ret: %zd\n", fd, protocol_negotiation_recv_size);
+        UBS_SLOG_ERR("Protocol validation receive failed and the connection will be rejected; check peer handshake and "
+                     "socket health. ( "
+                     << "fd=" << fd << ", ret=" << protocol_negotiation_recv_size << " )");
         return -1;
     }
     if (protocol_negotiation_recv_size != sizeof(protocol_negotiation) ||
         protocol_negotiation != CONTROL_PLANE_PROTOCOL_NEGOTIATION) {
-        UBS_VLOG_ERR("Validate protocol mismatch, fd: %d, ret: %zd\n", fd, protocol_negotiation_recv_size);
+        UBS_SLOG_ERR("Protocol validation payload mismatch and the connection will be rejected; verify peer speaks the "
+                     "expected control-plane protocol. ( "
+                     << "fd=" << fd << ", ret=" << protocol_negotiation_recv_size << " )");
         return protocol_negotiation_recv_size;
     }
     return 0;
@@ -124,7 +131,8 @@ int Acceptor::AcceptOne(const SocketPtr &sock, struct sockaddr *address, socklen
         }
         int tcpNoDelayRet = SocketConnHelper::SetTcpNoDelay(fd);
         if (tcpNoDelayRet != 0) {
-            UBS_VLOG_WARN("Set TCP_NODELAY failed, fd %d, ret %d, errno %d\n", fd, tcpNoDelayRet, errno);
+            UBS_SLOG_WARN("SetTcpNoDelay failed and latency may be higher; connection proceeds but Nagle may apply. ( "
+                          << "fd=" << fd << ", ret=" << tcpNoDelayRet << ", errno=" << errno << " )");
         }
     }
     std::string peerIp;
@@ -156,8 +164,9 @@ int Acceptor::AcceptOne(const SocketPtr &sock, struct sockaddr *address, socklen
          * b. fd为阻塞，则等待直到有连接完成或者触发异常，比如被信号中断，返回-1，errno为EINTR，保持原错误码直接返回上层
          */
         if ((errno != EAGAIN) && (errno != EWOULDBLOCK)) { // nonblocking
-            UBS_VLOG_ERR("accept() failed, Peer IP:%s, fd: %d, ret: %d, errno: %d, errmsg: %s\n", GetPeerIp().c_str(),
-                         sock->raw_socket_, fd, errno, Func::Error2Str(errno));
+            UBS_SLOG_ERR("accept() failed and no connection was accepted; inspect errno and system limits. ( "
+                         << "peer_ip=" << GetPeerIp() << ", listen_fd=" << sock->raw_socket_ << ", ret=" << fd
+                         << ", errno=" << errno << ", errmsg=" << Func::Error2Str(errno) << " )");
             return fd;
         }
         UBS_VLOG_DEBUG("tcp accept need try again, fd: %d, %d, %s\n", sock->raw_socket_, errno, Func::Error2Str(errno));
@@ -198,10 +207,7 @@ int Acceptor::AcceptOne(const SocketPtr &sock, struct sockaddr *address, socklen
         if (!InitWakeupEvent()) {
             UBS_VLOG_INFO("server async(reactor) wakeup init failed, fallback to sync accept. listen_fd=%d conn_fd=%d\n",
                           raw_fd_, fd);
-            if (peerIp.length() == 0) {
-                peerIp = SocketConnHelper::ExtractIpFromSockAddr(&addr_tmp);
-            }
-            if (!ProcessUBConnection(fd, peerIp)) {
+            if (!ProcessUBConnection(fd, &addr_tmp)) {
                 errno = ECONNRESET;
                 return -1;
             }
@@ -229,10 +235,7 @@ int Acceptor::AcceptOne(const SocketPtr &sock, struct sockaddr *address, socklen
         }
         // 创建/分发失败（类型不支持/ops 分配失败/reactor 未启动/队列满等）：回退同步建链，避免丢连接
         UBS_VLOG_DEBUG("submit server async(reactor) conn failed, use sync accept. fd:%d ret:%d\n", fd, submit_ret);
-        if (peerIp.length() == 0) {
-            peerIp = SocketConnHelper::ExtractIpFromSockAddr(&addr_tmp);
-        }
-        if (!ProcessUBConnection(fd, peerIp)) {
+        if (!ProcessUBConnection(fd, &addr_tmp)) {
             errno = ECONNRESET;
             return -1;
         }
@@ -245,10 +248,7 @@ int Acceptor::AcceptOne(const SocketPtr &sock, struct sockaddr *address, socklen
         if (!InitWakeupEvent()) {
             UBS_VLOG_INFO("async accept wakeup init failed, fallback to sync accept. listen_fd=%d conn_fd=%d\n", raw_fd_,
                           fd);
-            if (peerIp.length() == 0) {
-                peerIp = SocketConnHelper::ExtractIpFromSockAddr(&addr_tmp);
-            }
-            if (!ProcessUBConnection(fd, peerIp)) {
+            if (!ProcessUBConnection(fd, &addr_tmp)) {
                 errno = ECONNRESET;
                 return -1;
             }
@@ -259,8 +259,7 @@ int Acceptor::AcceptOne(const SocketPtr &sock, struct sockaddr *address, socklen
         // sock keeps the listening Socket (and its acceptor_/queue/eventfd) alive while the pool holds this task
         auto exec_ret = ExecutorService::GetExecutorService()->Execute([this, sock, fd, addr_tmp, len_tmp]() {
             UBS_VLOG_DEBUG("async accept start. fd:%d\n", fd);
-            std::string ip = SocketConnHelper::ExtractIpFromSockAddr(&addr_tmp);
-            if (ProcessUBConnection(fd, ip)) {
+            if (ProcessUBConnection(fd, &addr_tmp)) {
                 {
                     Locker sLock(ubSocket_async_accept_info.lock);
                     ubSocket_async_accept_info.ready_queue.push(std::make_tuple(fd, addr_tmp, len_tmp));
@@ -278,20 +277,14 @@ int Acceptor::AcceptOne(const SocketPtr &sock, struct sockaddr *address, socklen
         }
         ubSocket_async_accept_info.asyncTaskNum.fetch_sub(1U); /* revert on submit failure */
         UBS_VLOG_DEBUG("submit async accept task failed, use sync accept. fd:%d\n", fd);
-        if (peerIp.length() == 0) {
-            peerIp = SocketConnHelper::ExtractIpFromSockAddr(&addr_tmp);
-        }
-        if (!ProcessUBConnection(fd, peerIp)) {
+        if (!ProcessUBConnection(fd, &addr_tmp)) {
             errno = ECONNRESET;
             return -1;
         }
         return fd;
     } else {
         UBS_VLOG_TRACE("async acceptor disabled.");
-        if (peerIp.length() == 0) {
-            peerIp = SocketConnHelper::ExtractIpFromSockAddr(&addr_tmp);
-        }
-        if (!ProcessUBConnection(fd, peerIp)) {
+        if (!ProcessUBConnection(fd, &addr_tmp)) {
             errno = ECONNRESET;
             return -1;
         }
@@ -322,7 +315,7 @@ bool Acceptor::TryPopAsyncReadyFd(int &fd, struct sockaddr *address, socklen_t *
     return false;
 }
 
-bool Acceptor::ProcessUBConnection(int fd, const std::string &peerIp)
+bool Acceptor::ProcessUBConnection(int fd, const struct sockaddr *peer_addr)
 {
     bool is_blocking = SocketConnHelper::IsBlocking(fd);
     if (is_blocking) {
@@ -333,14 +326,18 @@ bool Acceptor::ProcessUBConnection(int fd, const std::string &peerIp)
     ssize_t protocol_negotiation_recv_size = 0;
     int ret = acceptor_ops_->ValidateProtocol(fd, protocol_negotiation, protocol_negotiation_recv_size);
     if (ret > 0 || ret == -1) {
-        UBS_VLOG_ERR("Protocol dismatch,Peer IP:%s, fd: %d\n", GetPeerIp().c_str(), fd);
+        UBS_SLOG_ERR("Protocol mismatch during accept and the connection was closed; verify peer protocol negotiation. ( "
+                     << "peer_ip=" << SocketConnHelper::ExtractIpFromSockAddr(peer_addr) << ", fd=" << fd << " )");
         LibcApi::close(fd);
         return false; /* fd closed: caller must not enqueue or return it */
     }
     if (ret == 0) {
-        auto err = DoAccept(fd, peerIp);
+        auto err = DoAccept(fd, peer_addr);
         if (!IsOk(err)) {
-            UBS_VLOG_WARN("Fatal error occurred,Peer IP:%s, fd: %d fallback to TCP/IP\n", peerIp.data(), fd);
+            UBS_SLOG_WARN("Fatal accept error occurred and this connection will fall back to TCP/IP; flush dirty link "
+                          "data before user traffic. ( "
+                          << "peer_ip=" << SocketConnHelper::ExtractIpFromSockAddr(peer_addr) << ", fd=" << fd
+                          << " )");
             // Clear messages that already exist on the TCP link to prevent
             // dirty messages from affecting user data transmission
             SocketConnHelper::FlushSocketMsg(fd);
@@ -354,13 +351,14 @@ bool Acceptor::ProcessUBConnection(int fd, const std::string &peerIp)
     return true;
 }
 
-Result Acceptor::DoAccept(int new_fd, const std::string &peerIp)
+Result Acceptor::DoAccept(int new_fd, const struct sockaddr *peer_addr)
 {
     PROF_START(CORE_ACCEPT);
     Result ret = UBS_OK;
     int event_fd = eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC);
     if (event_fd < 0) {
-        UBS_VLOG_ERR("eventfd() failed, ret: %d, errno: %d, errmsg: %s\n", event_fd, errno, Func::Error2Str(errno));
+        UBS_SLOG_ERR("eventfd() creation failed and accept cannot complete; check fd limits and kernel support. ( "
+                     << "ret=" << event_fd << ", errno=" << errno << ", errmsg=" << Func::Error2Str(errno) << " )");
         PROF_END(CORE_ACCEPT, false);
         return UBS_NEW_SOCKET_FD;
     }
@@ -373,7 +371,9 @@ Result Acceptor::DoAccept(int new_fd, const std::string &peerIp)
         PROF_END(CORE_ACCEPT, false);
         return ret;
     }
+    const std::string peerIp = SocketConnHelper::ExtractIpFromSockAddr(peer_addr);
     new_socket_obj->event_fd_ = event_fd;
+    new_socket_obj->SetPeerAddrId(SocketConnHelper::PackSockAddrToId(peer_addr));
     auto newSocket = RefStaticCastToRaw<SocketBase>(new_socket_obj);
     newSocket->acceptor_->acceptor_ops_->event_fd = event_fd;
     newSocket->acceptor_->acceptor_ops_->conn_info.peer_ip = peerIp;
@@ -398,7 +398,9 @@ Result Acceptor::DoAccept(int new_fd, const std::string &peerIp)
             if (ret != UBS_OK) {
                 return ret;
             }
-            UBS_VLOG_INFO("ubsocket is degraded to TCP.\n");
+            UBS_SLOG_INFO("UBSocket degraded this connection to TCP after the URMA path failed, so traffic continues "
+                          "over TCP; check negotiate/version/path logs if URMA was expected. ( "
+                          << new_socket_obj->LogInfo() << " )");
             return UBS_OK;
         }
         ArraySet<Socket>::GetInstance().OverrideItem(new_fd, nullptr);
@@ -440,23 +442,24 @@ bool Acceptor::InitWakeupEvent()
     /* 1. Locate the epoll of this listen fd (brpc default event_dispatcher_num=1: listeners share one EventPoll) */
     EpollMapperPtr mapper = GetSocketEpollMapper(raw_fd_);
     if (mapper == nullptr) {
-        UBS_VLOG_WARN("async accept: listen_fd=%d not registered on any epoll; accept falls back to sync, retried on "
-                      "next accept\n",
-                      raw_fd_);
+        UBS_SLOG_WARN("Async accept listen socket is not registered on any epoll so accept falls back to sync; "
+                      "registration will retry on next accept. ( "
+                      << "listen_fd=" << raw_fd_ << " )");
         return false;
     }
     const int epoll_fd = mapper->QueryFirst();
     if (epoll_fd < 0) {
-        UBS_VLOG_WARN("async accept: no epoll mapping, listen_fd=%d; accept falls back to sync, retried on next "
-                      "accept\n",
-                      raw_fd_);
+        UBS_SLOG_WARN("Async accept has no epoll mapping so accept falls back to sync; mapping will retry on next "
+                      "accept. ( "
+                      << "listen_fd=" << raw_fd_ << " )");
         return false;
     }
 
     /* 2. Init wakeup_event_: create eventfd + epoll ADD; Initialize is idempotent, retry on next Accept */
     if (wakeup_event_.Initialize(epoll_fd) != 0) {
-        UBS_VLOG_WARN("async accept: wakeup_event_ init failed, listen_fd=%d epoll_fd=%d; accept falls back to sync, retried on next accept\n",
-                      raw_fd_, epoll_fd);
+        UBS_SLOG_WARN("Async accept wakeup event initialization failed so accept falls back to sync; init will retry on "
+                      "next accept. ( "
+                      << "listen_fd=" << raw_fd_ << ", epoll_fd=" << epoll_fd << " )");
         return false;
     }
     wakeup_event_.SetListenFd(raw_fd_);
@@ -465,9 +468,9 @@ bool Acceptor::InitWakeupEvent()
     EventPollPtr aep_ref = ArraySet<EventPoll>::GetInstance().GetItem(epoll_fd);
     if (aep_ref == nullptr) {
         /* EventPoll not in ArraySet yet: stay not-ready, retry registration on next Accept */
-        UBS_VLOG_WARN("async accept: EventPoll not yet registered, epoll_fd=%d; accept falls back to sync, registration "
-                      "retried on next accept\n",
-                      epoll_fd);
+        UBS_SLOG_WARN("Async accept EventPoll is not yet registered so accept falls back to sync; registration will "
+                      "retry on next accept. ( "
+                      << "epoll_fd=" << epoll_fd << " )");
         return false;
     }
     aep_ref->SetWakeupCallback(wakeup_event_.GetReadyEvent(), [this](EventPoll *ep, struct epoll_event *ev, int me) {

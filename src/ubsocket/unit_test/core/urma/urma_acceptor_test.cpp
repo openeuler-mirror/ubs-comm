@@ -620,7 +620,10 @@ TEST_F(UrmaAcceptorWakeupTest, ProcessUBConnection_ProtocolMismatch_ReturnsFalse
         sock->raw_socket_ = listenFdA_;
         SocketPtr sockBase = RefConvert<UrmaSocket, Socket>(sock);
         std::unique_ptr<Acceptor> acc(new Acceptor(sockBase, new ProtocolMismatchOps(listenFdA_)));
-        EXPECT_FALSE(acc->ProcessUBConnection(fds[0], "127.0.0.1"));
+        sockaddr_in peer{};
+        peer.sin_family = AF_INET;
+        peer.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+        EXPECT_FALSE(acc->ProcessUBConnection(fds[0], reinterpret_cast<const sockaddr *>(&peer)));
         EXPECT_EQ(fds[0], closed_fd); /* fd closed by ProcessUBConnection */
     }
 
@@ -662,7 +665,10 @@ TEST_F(UrmaAcceptorWakeupTest, ProcessUBConnection_ProtocolReadFailure_ReturnsFa
         sock->raw_socket_ = listenFdA_;
         SocketPtr sockBase = RefConvert<UrmaSocket, Socket>(sock);
         std::unique_ptr<Acceptor> acc(new Acceptor(sockBase, new ProtocolReadFailureOps(listenFdA_)));
-        EXPECT_FALSE(acc->ProcessUBConnection(fds[0], "127.0.0.1"));
+        sockaddr_in peer{};
+        peer.sin_family = AF_INET;
+        peer.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+        EXPECT_FALSE(acc->ProcessUBConnection(fds[0], reinterpret_cast<const sockaddr *>(&peer)));
         EXPECT_EQ(fds[0], closed_fd);
     }
 

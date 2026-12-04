@@ -146,7 +146,11 @@ private:
 
     Result HandleCqe(uint32_t flags, int cr_count, urma_cr_t *cr);
     void HandleErrorCqe(urma_cr_t *cr);
-    void TryBreakConnection(UrmaSocket &sock, const urma_cr_t &cr, bool cool_down_path);
+    /* SenderCRContext.seq_no is only 30 bits; UINT32_MAX means it was not decoded from
+     * user_ctx, which keeps it distinct from a legitimate 0 */
+    static constexpr uint32_t INVALID_CR_SEQ_NO = UINT32_MAX;
+    void TryBreakConnection(UrmaSocket &sock, const urma_cr_t &cr, bool cool_down_path,
+                            uint32_t seq_no = INVALID_CR_SEQ_NO);
     void LogInvalidFd(int fd, Socket *sock, const char *site) noexcept;
 
 private:

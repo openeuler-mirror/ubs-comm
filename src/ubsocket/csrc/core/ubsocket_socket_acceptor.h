@@ -81,8 +81,8 @@ private:
     int AcceptOne(const SocketPtr &sock, struct sockaddr *address, socklen_t *address_len, bool &continueAccept);
     bool TryPopAsyncReadyFd(int &fd, struct sockaddr *address, socklen_t *address_len);
     /* @return true: fd valid and deliverable (enqueue/return); false: fd closed, caller must not enqueue or return */
-    bool ProcessUBConnection(int fd, const std::string &peerIp);
-    Result DoAccept(int new_fd, const std::string &peerIp);
+    bool ProcessUBConnection(int fd, const struct sockaddr *peer_addr);
+    Result DoAccept(int new_fd, const struct sockaddr *peer_addr);
 
     /* Per-listener lazy init of wakeup_event_ (retriable on failure): sets wakeup_ready only after
      * eventfd creation + epoll ADD + wakeup table registration all succeed.

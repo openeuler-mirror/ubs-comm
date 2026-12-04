@@ -123,7 +123,8 @@ Result UrmaBackend::Init(bool initUrmaOnly) noexcept
 {
     std::lock_guard<std::mutex> locker(mutex_);
     if (inited_) {
-        UBS_VLOG_ERR("Already initialize, skip initialization");
+        UBS_SLOG_ERR("The URMA backend is already initialized, so this Init call is ignored and returns success; "
+                     "avoid duplicate init from callers.");
         return UBS_OK;
     }
 
@@ -134,7 +135,8 @@ Result UrmaBackend::Init(bool initUrmaOnly) noexcept
     SocketBase::InitDeferCloseRegistry();
 
     if (InitDevNullFd() != UBS_OK) {
-        UBS_VLOG_ERR("Failed to initialize backend as init /dev/null fd failed");
+        UBS_SLOG_ERR("Backend initialization failed because the /dev/null placeholder fd could not be opened, so URMA "
+                     "cannot start; fix devnull access before retrying Init.");
         return UBS_ERROR;
     }
 
@@ -148,7 +150,8 @@ Result UrmaBackend::Init(bool initUrmaOnly) noexcept
         result = LoadUrmaApi();
         if (UNLIKELY(result != UBS_OK)) {
             UnInitInner();
-            UBS_VLOG_ERR("Failed to initialize backend as load urma api failed");
+            UBS_SLOG_ERR("Backend initialization failed because loading the URMA API library failed, so teardown ran "
+                         "and Init returns an error; verify URMA is installed and loadable.");
             return UBS_ERROR;
         }
 
@@ -156,7 +159,8 @@ Result UrmaBackend::Init(bool initUrmaOnly) noexcept
         result = InitUrma();
         if (UNLIKELY(result != UBS_OK)) {
             UnInitInner();
-            UBS_VLOG_ERR("Failed to initialize backend as init urma failed");
+            UBS_SLOG_ERR("Backend initialization failed because URMA core init failed, so teardown ran and Init "
+                         "returns an error; check URMA device/driver state and prior InitUrma logs.");
             return UBS_ERROR;
         }
     }
@@ -173,7 +177,8 @@ Result UrmaBackend::Init(bool initUrmaOnly) noexcept
         result = InitContextPool();
         if (UNLIKELY(result != UBS_OK)) {
             UnInitInner();
-            UBS_VLOG_ERR("Failed to initialize backend as init context pool failed");
+            UBS_SLOG_ERR("Backend initialization failed because the URMA context pool could not be initialized, so "
+                         "teardown ran and Init returns an error; check device configuration and earlier pool logs.");
             return UBS_ERROR;
         }
 
@@ -181,7 +186,8 @@ Result UrmaBackend::Init(bool initUrmaOnly) noexcept
         result = InitPollerSet();
         if (UNLIKELY(result != UBS_OK)) {
             UnInitInner();
-            UBS_VLOG_ERR("Failed to initialize backend as init poller set failed");
+            UBS_SLOG_ERR("Backend initialization failed because the URMA poller set could not be initialized, so "
+                         "teardown ran and Init returns an error; check poller settings and context pool health.");
             return UBS_ERROR;
         }
 
@@ -189,7 +195,8 @@ Result UrmaBackend::Init(bool initUrmaOnly) noexcept
         result = InitIoBufPool();
         if (UNLIKELY(result != UBS_OK)) {
             UnInitInner();
-            UBS_VLOG_ERR("Failed to initialize backend as init io buffer pool failed");
+            UBS_SLOG_ERR("Backend initialization failed because the IO buffer pool could not be initialized, so "
+                         "teardown ran and Init returns an error; check buffer pool sizing and memory.");
             return UBS_ERROR;
         }
 
@@ -205,7 +212,8 @@ Result UrmaBackend::Init(bool initUrmaOnly) noexcept
         result = InitJettyPool();
         if (UNLIKELY(result != UBS_OK)) {
             UnInitInner();
-            UBS_VLOG_ERR("Failed to initialize backend as init jetty pool failed");
+            UBS_SLOG_ERR("Backend initialization failed because the jetty pool could not be initialized, so teardown "
+                         "ran and Init returns an error; check jetty pool mode and context/poller readiness.");
             return UBS_ERROR;
         }
 
@@ -213,7 +221,8 @@ Result UrmaBackend::Init(bool initUrmaOnly) noexcept
         result = InitObjectPool();
         if (UNLIKELY(result != UBS_OK)) {
             UnInitInner();
-            UBS_VLOG_ERR("Failed to initialize backend as init object pool failed");
+            UBS_SLOG_ERR("Backend initialization failed because the object pool could not be initialized, so teardown "
+                         "ran and Init returns an error; check object pool configuration and memory.");
             return UBS_ERROR;
         }
 
@@ -221,7 +230,8 @@ Result UrmaBackend::Init(bool initUrmaOnly) noexcept
         result = InitKeepAliveManager();
         if (UNLIKELY(result != UBS_OK)) {
             UnInitInner();
-            UBS_VLOG_ERR("Failed to initialize backend as init keep_alive manager failed");
+            UBS_SLOG_ERR("Backend initialization failed because the keep-alive manager could not be initialized, so "
+                         "teardown ran and Init returns an error; check keepalive settings and memory.");
             return UBS_ERROR;
         }
         /* step7.5: 预热 pending-close 无锁注册表(65K 槽位零初始化耗时毫秒级), 移出 close 热路径 */
@@ -312,7 +322,8 @@ Result UrmaBackend::LoadUrmaApi() noexcept
 {
     auto result = DlApi::Load(LOAD_URMA);
     if (result != UBS_OK) {
-        UBS_VLOG_ERR("Load urma api failed, result: %d", result);
+        UBS_SLOG_ERR("Loading the URMA API shared library failed, so URMA features are unavailable until load "
+                     "succeeds; check library path and installation. ( result=" << result << " )");
         return result;
     }
 
@@ -332,7 +343,8 @@ Result UrmaBackend::InitDevNullFd()
 {
     dev_null_fd_ = LibcApi::open("/dev/null", O_RDWR | O_CLOEXEC);
     if (dev_null_fd_ < 0) {
-        UBS_VLOG_ERR("Failed to open /dev/null, errno: %d : %s", errno, strerror(errno));
+        UBS_SLOG_ERR("Opening /dev/null for the socket placeholder failed, so backend init cannot continue; check "
+                     "permissions and fd limits. ( errno=" << errno << ", err=" << strerror(errno) << " )");
         return UBS_ERROR;
     }
     return UBS_OK;
@@ -342,7 +354,8 @@ Result UrmaBackend::InitKeepAliveManager()
 {
     auto tmp_alive_manager = MakeRef<UrmaAliveManager>();
     if (tmp_alive_manager == nullptr) {
-        UBS_VLOG_ERR("Create alive_manager object failed, probably out of memory");
+        UBS_SLOG_ERR("Allocating the URMA keep-alive manager object failed, probably due to out-of-memory, so Init "
+                     "returns an error; check system memory pressure.");
         return UBS_ERROR;
     }
 
@@ -352,7 +365,8 @@ Result UrmaBackend::InitKeepAliveManager()
     conf.keepalive_probes = UrmaSetting::UBS_KEEPALIVE_PROBES;
     Result result = tmp_alive_manager->Init(conf);
     if (result != UBS_OK) {
-        UBS_VLOG_ERR("Failed to initialize urma context pool, result: %d", result);
+        UBS_SLOG_ERR("Initializing the URMA keep-alive manager failed, so Init returns an error; check keepalive "
+                     "configuration and URMA health. ( result=" << result << " )");
         return result;
     }
 
@@ -368,7 +382,8 @@ Result UrmaBackend::InitUrma() noexcept
     /* register log function before urma init, so that init logs can be captured */
     auto result = UrmaApi::urma_register_log_func(UrmaLog);
     if (result != URMA_SUCCESS) {
-        UBS_VLOG_WARN("[URMA_API] Set urma log function failed, result %d", result);
+        UBS_SLOG_WARN("Registering the URMA log callback failed, so URMA may log without UBSocket routing; init "
+                      "continues but URMA diagnostics may be limited. ( result=" << result << " )");
     }
 
     /* set log level */
@@ -380,7 +395,7 @@ Result UrmaBackend::InitUrma() noexcept
     result = UrmaApi::urma_init(&init_attr);
     if (result != 0) {
         errno = UrmaErrnoConverter::Convert(result, UrmaApiGroup::UAG_LIFECYCLE);
-        UBS_VLOG_ERR("[URMA_API] Init urma failed, result: %d, errno: %d", result, errno);
+        UBS_SLOG_ERR("URMA core urma_init failed, so URMA backend startup cannot proceed; check driver/device state and mapped errno. ( result=" << result << ", errno=" << errno << " )");
         return result;
     }
 
@@ -412,7 +427,8 @@ Result UrmaBackend::InitContextPool() noexcept
 {
     auto tmp_context_pool = MakeRef<UrmaContextPool>();
     if (tmp_context_pool == nullptr) {
-        UBS_VLOG_ERR("Create context pool object failed, probably out of memory");
+        UBS_SLOG_ERR("Allocating the URMA context pool object failed, probably due to out-of-memory, so Init returns "
+                     "an error; check system memory.");
         return UBS_ERROR;
     }
 
@@ -428,14 +444,16 @@ Result UrmaBackend::InitContextPool() noexcept
     }
 
     if (result != UBS_OK) {
-        UBS_VLOG_ERR("Add urma device failed, result: %d", result);
+        UBS_SLOG_ERR("Adding the configured URMA device to the context pool failed, so Init returns an error; check "
+                     "UBS_DEV_NAME/EID settings and device visibility. ( result=" << result << " )");
         return result;
     }
 
     /* create context in context pool */
     result = tmp_context_pool->Init();
     if (result != UBS_OK) {
-        UBS_VLOG_ERR("Failed to initialize urma context pool, result: %d", result);
+        UBS_SLOG_ERR("Initializing the URMA context pool failed, so Init returns an error; check device add logs and "
+                     "URMA context creation. ( result=" << result << " )");
         return result;
     }
 
@@ -457,7 +475,8 @@ void UrmaBackend::UnInitContextPool() noexcept
 Result UrmaBackend::InitJettyPool() noexcept
 {
     if (context_pool_ == nullptr) {
-        UBS_VLOG_ERR("No context_pool_ set, probably not init context pool");
+        UBS_SLOG_ERR("The context pool was not initialized before jetty pool setup, so jetty Init is aborted; ensure "
+                     "InitContextPool ran successfully first.");
         return UBS_ERROR;
     }
 
@@ -470,7 +489,8 @@ Result UrmaBackend::InitJettyPool() noexcept
     UrmaJettyType pool_type = JETTY_TYPE_DEDICATED;
     if (UrmaSetting::UBS_JETTY_POOL_MODE == JETTY_TYPE_SHARED) {
         if (UrmaTransModeOf(UrmaSetting::UBS_TRANS_MODE) == URMA_TM_RC) {
-            UBS_VLOG_WARN("URMA_TM_RC forces the dedicated jetty pool, ignoring UBS_JETTY_POOL_MODE=shared");
+            UBS_SLOG_WARN("URMA_TM_RC requires a dedicated jetty pool, so UBS_JETTY_POOL_MODE=shared is ignored and "
+                          "dedicated mode is used; adjust env if shared mode was intended.");
         } else {
             pool_type = JETTY_TYPE_SHARED;
             options.init_jetty_count = static_cast<uint16_t>(UrmaSetting::UBS_JETTY_POOL_SHARED_TX_COUNT);
@@ -483,13 +503,15 @@ Result UrmaBackend::InitJettyPool() noexcept
 
     auto tmp_jetty_pool = UrmaAbstractJettyPool::CreatePool(0, pool_type, 0);
     if (tmp_jetty_pool == nullptr) {
-        UBS_VLOG_ERR("Failed to create Urma jetty pool, probably out of memory");
+        UBS_SLOG_ERR("Creating the URMA jetty pool object failed, probably due to out-of-memory, so Init returns an "
+                     "error; check memory and jetty pool type.");
         return UBS_ERROR;
     }
 
     auto result = tmp_jetty_pool->Init(options);
     if (result != UBS_OK) {
-        UBS_VLOG_ERR("Failed to init Urma jetty pool, result %d", result);
+        UBS_SLOG_ERR("Initializing the URMA jetty pool failed, so Init returns an error; check jetty counts, depths, "
+                     "and context/poller readiness. ( result=" << result << " )");
         return UBS_ERROR;
     }
 
@@ -509,13 +531,15 @@ void UrmaBackend::UnInitJettyPool() noexcept
 Result UrmaBackend::InitPollerSet() noexcept
 {
     if (context_pool_ == nullptr) {
-        UBS_VLOG_ERR("No context_pool_ probably not init poller pool");
+        UBS_SLOG_ERR("The context pool was not initialized before poller setup, so poller Init is aborted; run "
+                     "InitContextPool successfully before InitPollerSet.");
         return UBS_ERROR;
     }
 
     auto tmp_poller_set = MakeRef<UrmaAggPollerSet>();
     if (tmp_poller_set == nullptr) {
-        UBS_VLOG_ERR("Failed to create Urma poller set, probably out of memory");
+        UBS_SLOG_ERR("Creating the URMA poller set object failed, probably due to out-of-memory, so Init returns an "
+                     "error; check system memory.");
         return UBS_ERROR;
     }
 
@@ -536,7 +560,8 @@ Result UrmaBackend::InitPollerSet() noexcept
 
     auto result = tmp_poller_set->Init(options);
     if (result != UBS_OK) {
-        UBS_VLOG_ERR("Failed to init Urma poller set, result %d", result);
+        UBS_SLOG_ERR("Initializing the URMA poller set failed, so completion polling cannot start; check poller "
+                     "options, thread limits, and context pool. ( result=" << result << " )");
         return UBS_ERROR;
     }
     poller_set_ = tmp_poller_set;
@@ -561,13 +586,15 @@ void UrmaBackend::UnInitPollerSet() noexcept
 Result UrmaBackend::InitIoBufPool() noexcept
 {
     if (context_pool_ == nullptr) {
-        UBS_VLOG_ERR("No context_pool_ probably not init poller pool");
+        UBS_SLOG_ERR("The context pool was not initialized before IO buffer pool setup, so IO buffer Init is aborted; "
+                     "ensure InitContextPool completed first.");
         return UBS_ERROR;
     }
 
     auto tmp_io_buf_pool = MakeRef<UrmaIoBufferPool>();
     if (tmp_io_buf_pool == nullptr) {
-        UBS_VLOG_ERR("Failed to create Urma io buff pool, probably out of memory");
+        UBS_SLOG_ERR("Creating the URMA IO buffer pool object failed, probably due to out-of-memory, so Init returns an "
+                     "error; check buffer settings and memory.");
         return UBS_ERROR;
     }
 
@@ -605,7 +632,8 @@ Result UrmaBackend::InitIoBufPool() noexcept
 
     auto result = tmp_io_buf_pool->init(options, context_pool_);
     if (result != UBS_OK) {
-        UBS_VLOG_ERR("Failed to init io buff pool, result %d", result);
+        UBS_SLOG_ERR("Initializing the URMA IO buffer pool failed, so zero-copy buffers are unavailable; check pool "
+                     "sizing, shrink mode, and context pool. ( result=" << result << " )");
         return UBS_ERROR;
     }
 
@@ -693,7 +721,8 @@ void UrmaBackend::EnsurePendingCloseRegistry() noexcept
         const uint32_t cap = GetPendingCloseCapacity();
         auto *slots = new (std::nothrow) PendingCloseSlot[cap]();
         if (slots == nullptr) {
-            UBS_VLOG_ERR("pending-close registry alloc failed (capacity=%u), degrade to disabled\n", cap);
+            UBS_SLOG_ERR("Allocating the pending-close registry failed, so pending-close optimization is disabled and "
+                         "close paths may be slower; check memory for capacity slots. ( capacity=" << cap << " )");
             return;
         }
         pending_close_capacity_.store(cap, std::memory_order_release);
@@ -827,8 +856,9 @@ bool UrmaBackend::TakeFdPlaceholder(int fd) noexcept
 
     if (!static_cast<UrmaSocket *>(sock)->FdDuplicated()) {
         if (!DropTcpRetainFd(fd)) {
-            UBS_VLOG_WARN("dup placeholder onto fd(%d) failed (devnull_fd=%d), degrade to no placeholder",
-                          fd, dev_null_fd_);
+            UBS_SLOG_WARN("Duping /dev/null onto the socket fd for pending-close placeholder failed, so the placeholder "
+                          "is skipped and fd reuse races may worsen; check devnull_fd and dup permissions. ( fd="
+                          << fd << ", devnull_fd=" << dev_null_fd_ << " )");
             return false;
         }
     }
@@ -876,7 +906,8 @@ uint64_t UrmaBackend::AllocConnId() noexcept
 bool UrmaBackend::DropTcpRetainFd(int fd) noexcept
 {
     if (UNLIKELY(dev_null_fd_ < 0)) {
-        UBS_VLOG_WARN("DropTcpRetainFd skipped for fd(%d): no /dev/null placeholder", fd);
+        UBS_SLOG_WARN("DropTcpRetainFd skipped because /dev/null was never opened, so the kernel may retain the TCP fd "
+                      "longer; ensure InitDevNullFd succeeded. ( fd=" << fd << " )");
         return false;
     }
     static constexpr int RETRY_INTERVAL_US = 100;
@@ -889,18 +920,22 @@ bool UrmaBackend::DropTcpRetainFd(int fd) noexcept
         }
         const int savedErrno = errno;
         if (savedErrno != EINTR && savedErrno != EBUSY) {
-            UBS_VLOG_WARN("Failed to dup /dev/null to socket(%d) errno: %d : %s", fd, savedErrno,
-                          strerror(savedErrno));
+            UBS_SLOG_WARN("Duping /dev/null onto the socket fd failed, so the TCP retain fd could not be dropped; check "
+                          "errno and whether the fd is still valid. ( fd=" << fd << ", errno=" << savedErrno
+                          << ", err=" << strerror(savedErrno) << " )");
             return false;
         }
         if (++retry_times > RETRY_MAX_TIMES) {
-            UBS_VLOG_WARN("Failed to dup /dev/null to socket(%d) after retry (%d) times errno: %d : %s", fd,
-                          RETRY_MAX_TIMES, savedErrno, strerror(savedErrno));
+            UBS_SLOG_WARN("Duping /dev/null onto the socket fd failed after retries, so the TCP retain fd could not be "
+                          "dropped; investigate persistent EINTR/EBUSY or fd state. ( fd=" << fd
+                          << ", retries=" << RETRY_MAX_TIMES << ", errno=" << savedErrno
+                          << ", err=" << strerror(savedErrno) << " )");
             return false;
         }
         std::this_thread::sleep_for(std::chrono::microseconds(RETRY_INTERVAL_US));
     }
-    UBS_VLOG_WARN("Drop TCP retain fd failed, fd: %d\n", fd);
+    UBS_SLOG_WARN("Dropping the TCP retain fd failed unexpectedly, so the placeholder was not installed; check prior "
+                  "dup warnings for this fd. ( fd=" << fd << " )");
     return false;
 }
 
@@ -913,21 +948,26 @@ void UrmaBackend::LogInvalidFd(int fd, Socket *sock, const char *site) noexcept
         UBS_VLOG_DEBUG("socket is invalid for closed fd: %d (site=%s)", fd, site);
         return;
     }
-    UBS_VLOG_ERR("socket is invalid for fd: %d (site=%s)", fd, site);
+    UBS_SLOG_ERR("A completion referenced an invalid or non-URMA socket fd, so the CQE was dropped; investigate fd "
+                 "reuse, teardown races, or wrong protocol at this site. ( fd=" << fd << ", site=" << site << " )");
 }
 
-void UrmaBackend::TryBreakConnection(UrmaSocket &sock, const urma_cr_t &cr, bool cool_down_path)
+void UrmaBackend::TryBreakConnection(UrmaSocket &sock, const urma_cr_t &cr, bool cool_down_path, uint32_t seq_no)
 {
+    const int64_t seq_show = (seq_no == INVALID_CR_SEQ_NO) ? -1 : static_cast<int64_t>(seq_no);
+
     if (!sock.LinkSwitchEnable()) {
-        UBS_VLOG_ERR("skip breaking connection with link switching disabled: fd=%d, status=%u, user_ctx=0x%lx, "
-                     "op_code=%u, local_id=%u, flag=0x%hhx",
-                     sock.Fd(), static_cast<unsigned>(cr.status), cr.user_ctx, static_cast<unsigned>(cr.opcode),
-                     cr.local_id, cr.flag.value);
+        UBS_SLOG_ERR("Link switching is disabled, so this URMA CR error did not break the connection; enable link "
+                     "switching if path failover is expected. ( "
+                     << sock.LogInfo() << ", status=" << static_cast<unsigned>(cr.status) << ", seq_no=" << seq_show
+                     << ", user_ctx=" << cr.user_ctx << ", local_id=" << static_cast<unsigned>(cr.local_id)
+                     << ", op_code=" << static_cast<unsigned>(cr.opcode)
+                     << ", flag=0x" << std::hex << static_cast<unsigned>(cr.flag.value) << std::dec << " )");
         return;
     }
     if (sock.State() == SocketState::SOCK_STAT_BROKEN) {
-        UBS_VLOG_DEBUG("skip breaking an already broken connection: fd=%d, status=%u", sock.Fd(),
-                       static_cast<unsigned>(cr.status));
+        UBS_SLOG_DEBUG("skip breaking an already broken connection: "
+                       << sock.LogInfo() << ", status=" << static_cast<unsigned>(cr.status) << ", seq_no=" << seq_show);
         return;
     }
 
@@ -939,6 +979,11 @@ void UrmaBackend::TryBreakConnection(UrmaSocket &sock, const urma_cr_t &cr, bool
         if (context != nullptr) {
             client_eid = context->EidInfo().eid;
             client_eid_ptr = &client_eid;
+        } else {
+            UBS_SLOG_WARN("The connection will break without path cooling because the URMA context is null; check why "
+                          "the context was cleared before this error path. ( "
+                          << sock.LogInfo() << ", status=" << static_cast<unsigned>(cr.status)
+                          << ", seq_no=" << seq_show << " )");
         }
         UrmaJettyPathPool::MarkPathCooling(sock.DstIp(), sock.PathId(), cr.status, client_eid_ptr);
     }
@@ -951,18 +996,21 @@ void UrmaBackend::TryBreakConnection(UrmaSocket &sock, const urma_cr_t &cr, bool
         LibcApi::shutdown(sock.Fd(), SHUT_RD);
     }
     sock.NotifySocketReadable();
-    UBS_VLOG_ERR("connection broken: fd=%d, conn_id=%lu, status=%u, user_ctx=0x%lx, local_id=%u, "
-                 "op_code=%u, flag=0x%hhx, path_id=%d, path_cooling=%d",
-                 sock.Fd(), static_cast<unsigned long>(sock.GetConnId()), static_cast<unsigned>(cr.status), cr.user_ctx,
-                 cr.local_id, static_cast<unsigned>(cr.opcode), cr.flag.value, sock.PathId(),
-                 static_cast<int>(cool_down_path && is_client));
+    UBS_SLOG_ERR("An URMA completion error broke this connection and left the socket BROKEN so later I/O returns "
+                 "EPIPE; check peer/link health and whether path cooling or reconnect is expected. ( "
+                 << sock.LogInfo() << ", status=" << static_cast<unsigned>(cr.status) << ", seq_no=" << seq_show
+                 << ", user_ctx=" << cr.user_ctx << ", local_id=" << static_cast<unsigned>(cr.local_id)
+                 << ", op_code=" << static_cast<unsigned>(cr.opcode)
+                 << ", flag=0x" << std::hex << static_cast<unsigned>(cr.flag.value) << std::dec
+                 << ", path_id=" << sock.PathId()
+                 << ", path_cooling=" << static_cast<int>(cool_down_path && is_client) << " )");
 }
 
 void UrmaBackend::HandleErrorCqe(urma_cr_t *cr)
 {
     if (cr->status == URMA_CR_WR_FLUSH_ERR_DONE || cr->status == URMA_CR_WR_SUSPEND_DONE) {
         // Hardware constructs a fake CQE, and user_ctx is invalid.
-        UBS_VLOG_DEBUG("handle error cr for flush/suspend done: status=%u, user_ctx=0x%lx, op_code=%u, flag=0x%hhx",
+        UBS_VLOG_DEBUG("handle error cr for flush/suspend done: status=%u, user_ctx=%lu, op_code=%u, flag=0x%hhx",
                        cr->status, cr->user_ctx, cr->opcode, cr->flag.value);
         return;
     }
@@ -975,6 +1023,7 @@ void UrmaBackend::HandleErrorCqe(urma_cr_t *cr)
 
     int sock_fd = -1;
     uint8_t cqe_gen = 0;
+    uint32_t seq_no = INVALID_CR_SEQ_NO;
     if (cr->flag.bs.s_r != 0) {
         /* Receiver-side error: user_ctx is a ReceiverCRContext (recv page/JFR hint, no routing
          * info). The routing fd/gen always come from the immediate data stamped by the sender. */
@@ -987,11 +1036,14 @@ void UrmaBackend::HandleErrorCqe(urma_cr_t *cr)
         SenderCRContext tmp_ctx{cr->user_ctx};
         sock_fd = static_cast<int>(tmp_ctx.fd);
         cqe_gen = tmp_ctx.gen;
+        seq_no = static_cast<uint32_t>(tmp_ctx.seq_no);
     }
 
     if (sock_fd < 0) {
-        UBS_VLOG_WARN("error cr has no valid fd, skip notify: status=%u, user_ctx=0x%lx, op_code=%u, flag=0x%hhx",
-                      cr->status, cr->user_ctx, cr->opcode, cr->flag.value);
+        UBS_SLOG_WARN("An error completion had no routable socket fd, so connection break/notify was skipped; inspect "
+                      "imm_data/user_ctx encoding for corrupt CQEs. ( status=" << static_cast<unsigned>(cr->status)
+                      << ", user_ctx=" << cr->user_ctx << ", op_code=" << static_cast<unsigned>(cr->opcode)
+                      << ", flag=0x" << std::hex << static_cast<unsigned>(cr->flag.value) << std::dec << " )");
         return;
     }
 
@@ -1002,7 +1054,7 @@ void UrmaBackend::HandleErrorCqe(urma_cr_t *cr)
             ReleasePendingClose(sock_fd);
         }
         UBS_VLOG_TRACE(
-            "handle error cr failed for fd invalid: status=%u, user_ctx=0x%lx, op_code=%u, flag=0x%hhx, fd: %d",
+            "handle error cr failed for fd invalid: status=%u, user_ctx=%lu, op_code=%u, flag=0x%hhx, fd: %d",
             cr->status, cr->user_ctx, cr->opcode, cr->flag.value, sock_fd);
         return;
     }
@@ -1021,8 +1073,11 @@ void UrmaBackend::HandleErrorCqe(urma_cr_t *cr)
         SenderCRContext cr_context{cr->user_ctx};
         if (cr_context.type == KEEP_ALIVE_PROBE) {
             // no need switch route for keep_alive probe
-            UBS_VLOG_WARN("handle error cr for keepalive probe: status=%u, user_ctx=0x%lx, op_code=%u, flag=0x%hhx",
-                          cr->status, cr->user_ctx, cr->opcode, cr->flag.value);
+            UBS_SLOG_WARN("A keepalive probe CR failed and was ignored without breaking the connection; check "
+                          "peer/link health if probes keep failing. ( "
+                          << urma_sock->LogInfo() << ", status=" << static_cast<unsigned>(cr->status)
+                          << ", user_ctx=" << cr->user_ctx << ", op_code=" << static_cast<unsigned>(cr->opcode)
+                          << ", flag=0x" << std::hex << static_cast<unsigned>(cr->flag.value) << std::dec << " )");
             return;
         }
         if (cr_context.type == READ_DATA_REQUEST) {
@@ -1051,7 +1106,11 @@ void UrmaBackend::HandleErrorCqe(urma_cr_t *cr)
                 urma_sock->PostEmptyRecvWorkerRecords();
             }
         } else {
-            UBS_VLOG_WARN("drop stale read-done cqe for fd(%d) without jetty", sock_fd);
+            UBS_SLOG_WARN("Dropped a stale read-done CQE because the jetty is not ready, so no further completion "
+                          "handling runs for it; ignore if this follows fd reuse or teardown. ( "
+                          << urma_sock->LogInfo() << ", seq_no="
+                          << (seq_no == INVALID_CR_SEQ_NO ? static_cast<int64_t>(-1) : static_cast<int64_t>(seq_no))
+                          << " )");
         }
     }
     switch (cr->status) {
@@ -1061,7 +1120,7 @@ void UrmaBackend::HandleErrorCqe(urma_cr_t *cr)
         case URMA_CR_LOC_LEN_ERR:
         case URMA_CR_LOC_ACCESS_ERR:
         case URMA_CR_ACK_TIMEOUT_ERR:
-            TryBreakConnection(*urma_sock, *cr, true);
+            TryBreakConnection(*urma_sock, *cr, true, seq_no);
             break;
         // broken channel without path cooling status 1/3/5/6/7/8/10/11/14/15/16
         case URMA_CR_UNSUPPORTED_OPCODE_ERR:
@@ -1075,14 +1134,16 @@ void UrmaBackend::HandleErrorCqe(urma_cr_t *cr)
         case URMA_CR_WR_UNHANDLED:
         case URMA_CR_LOC_DATA_POISON:
         case URMA_CR_REM_DATA_POISON:
-            TryBreakConnection(*urma_sock, *cr, false);
+            TryBreakConnection(*urma_sock, *cr, false, seq_no);
             break;
         // Flush/suspend done CQEs are handled before looking up the socket.
         default:
-            UBS_VLOG_WARN("skip breaking connection for unknown CQE status: fd=%d, status=%u, user_ctx=0x%lx, "
-                          "op_code=%u, local_id=%u, flag=0x%hhx",
-                          sock_fd, static_cast<unsigned>(cr->status), cr->user_ctx, static_cast<unsigned>(cr->opcode),
-                          cr->local_id, cr->flag.value);
+            UBS_SLOG_WARN("Skipped breaking the connection for an unrecognized CQE status, so the socket stays up; "
+                          "check whether this status needs a break policy. ( "
+                          << urma_sock->LogInfo() << ", status=" << static_cast<unsigned>(cr->status)
+                          << ", user_ctx=" << cr->user_ctx << ", local_id=" << static_cast<unsigned>(cr->local_id)
+                          << ", op_code=" << static_cast<unsigned>(cr->opcode)
+                          << ", flag=0x" << std::hex << static_cast<unsigned>(cr->flag.value) << std::dec << " )");
             break;
     }
 }
@@ -1199,14 +1260,18 @@ Result UrmaBackend::HandleCqe(uint32_t flags, int cr_count, urma_cr_t *cr)
                 auto urma_sock = RefStaticCastToRaw<UrmaSocket>(sock);
                 if (UNLIKELY(!urma_sock->JettyReady())) {
                     /* fd 复用后新 socket 尚在协商 / 资源已并发销毁: 丢弃上一连接的晚到 READ 完成 CQE */
-                    UBS_VLOG_WARN("drop stale read-done cqe for fd(%d) without jetty: seq_no=%u", sock_fd, seq_no);
+                    UBS_SLOG_WARN("Dropped a stale read-done CQE because the jetty is not ready, so the sequence was "
+                                  "not completed; ignore if this follows fd reuse or teardown. ( "
+                                  << urma_sock->LogInfo() << ", seq_no=" << seq_no << " )");
                     continue;
                 }
                 if (UNLIKELY(cr_context.gen != urma_sock->CqeGeneration())) {
                     /* fd 复用后世代不同: 丢弃上一连接的晚到 READ 完成 CQE */
-                    UBS_VLOG_WARN("drop read-done cqe for fd(%d) gen mismatch: ctx_gen=%u cur_gen=%u seq_no=%u",
-                                  sock_fd, static_cast<unsigned>(cr_context.gen),
-                                  static_cast<unsigned>(urma_sock->CqeGeneration()), seq_no);
+                    UBS_SLOG_WARN("Dropped a read-done CQE due to generation mismatch after fd reuse, so it will not "
+                                  "update the new socket; ignore unless mismatches spike. ( "
+                                  << urma_sock->LogInfo() << ", ctx_gen=" << static_cast<unsigned>(cr_context.gen)
+                                  << ", cur_gen=" << static_cast<unsigned>(urma_sock->CqeGeneration())
+                                  << ", seq_no=" << seq_no << " )");
                     continue;
                 }
                 urma_sock->DataReadFinished(seq_no);
@@ -1224,7 +1289,9 @@ Result UrmaBackend::HandleCqe(uint32_t flags, int cr_count, urma_cr_t *cr)
             const WriteImmData imm{cr[i].imm_data};
             const int fd = static_cast<int>(imm.ubsocket.fd);
             if (UNLIKELY(fd < 0)) {
-                UBS_VLOG_WARN("recv-imm cqe with negative fd for routing, imm=0x%lx", cr[i].imm_data);
+                UBS_SLOG_WARN("A recv-imm CQE carried a negative fd in immediate data, so routing was skipped; "
+                              "check peer encoding of WriteImmData/fd injection. ( imm=0x" << std::hex
+                              << cr[i].imm_data << std::dec << " )");
                 RefillPoolRecvWr(recv_ctx);
                 continue;
             }
@@ -1242,7 +1309,9 @@ Result UrmaBackend::HandleCqe(uint32_t flags, int cr_count, urma_cr_t *cr)
                 if (shared && rx_path != nullptr) {
                     rx_path->RefillRecvWr(sock, recv_ctx);
                 } else {
-                    UBS_VLOG_WARN("drop stale recv-imm cqe for fd(%d) without jetty", fd);
+                    UBS_SLOG_WARN("Dropped a stale recv-imm CQE because the jetty is not ready, so no recv WR refill or "
+                                  "readable notify runs for it; ignore if this follows fd reuse or teardown. ( "
+                                  << urma_sock->LogInfo() << " )");
                 }
                 continue;
             }
@@ -1251,8 +1320,10 @@ Result UrmaBackend::HandleCqe(uint32_t flags, int cr_count, urma_cr_t *cr)
                 if (shared && rx_path != nullptr) {
                     rx_path->RefillRecvWr(sock, recv_ctx);
                 } else {
-                    UBS_VLOG_WARN("drop recv-imm cqe for fd(%d) gen mismatch: ctx_gen=%u cur_gen=%u", fd,
-                                  static_cast<unsigned>(gen), static_cast<unsigned>(urma_sock->CqeGeneration()));
+                    UBS_SLOG_WARN("Dropped a recv-imm CQE due to generation mismatch after fd reuse, so it will not "
+                                  "touch the new socket; ignore unless mismatches spike. ( "
+                                  << urma_sock->LogInfo() << ", ctx_gen=" << static_cast<unsigned>(gen)
+                                  << ", cur_gen=" << static_cast<unsigned>(urma_sock->CqeGeneration()) << " )");
                 }
                 continue;
             }
@@ -1310,7 +1381,8 @@ Result UrmaBackend::CreateTxOps(SocketProtocol value, const SocketPtr &sock, Dat
 {
     auto tx_ops = new (std::nothrow) UrmaTxOps(sock->raw_socket_);
     if (UNLIKELY(tx_ops == nullptr)) {
-        UBS_VLOG_ERR("Failed to create urma tx ops, probably out of memory");
+        UBS_SLOG_ERR("Creating URMA transmit ops failed, probably due to out-of-memory, so the socket cannot send over "
+                     "URMA; retry after relieving memory pressure.");
         return UBS_MALLOC_FAILED;
     }
 
@@ -1323,7 +1395,8 @@ Result UrmaBackend::CreateRxOps(SocketProtocol value, const SocketPtr &sock, Dat
     auto *urma_sock = RefStaticCastToRaw<UrmaSocket>(sock);
     auto rx_ops = new (std::nothrow) UrmaRxOps(sock->raw_socket_, urma_sock->SockGeneration());
     if (UNLIKELY(rx_ops == nullptr)) {
-        UBS_VLOG_ERR("Failed to create urma rx ops, probably out of memory");
+        UBS_SLOG_ERR("Creating URMA receive ops failed, probably due to out-of-memory, so the socket cannot receive over "
+                     "URMA; retry after relieving memory pressure.");
         return UBS_MALLOC_FAILED;
     }
 
@@ -1336,7 +1409,8 @@ Result UrmaBackend::CreateAcceptorOps(SocketProtocol value, const SocketPtr &soc
     (void)value;
     auto tmp_ops = new (std::nothrow) UrmaAcceptorOps(sock->raw_socket_);
     if (UNLIKELY(tmp_ops == nullptr)) {
-        UBS_VLOG_ERR("Failed to create urma acceptor ops, probably out of memory");
+        UBS_SLOG_ERR("Creating URMA acceptor ops failed, probably due to out-of-memory, so accept cannot proceed over "
+                     "URMA; retry after relieving memory pressure.");
         return UBS_MALLOC_FAILED;
     }
 
@@ -1348,7 +1422,8 @@ Result UrmaBackend::CreateConnectorOps(SocketProtocol value, const SocketPtr &so
 {
     auto tmp_ops = new (std::nothrow) UrmaConnectorOps(sock->raw_socket_);
     if (UNLIKELY(tmp_ops == nullptr)) {
-        UBS_VLOG_ERR("Failed to create urma connector ops, probably out of memory");
+        UBS_SLOG_ERR("Creating URMA connector ops failed, probably due to out-of-memory, so connect cannot proceed over "
+                     "URMA; retry after relieving memory pressure.");
         return UBS_MALLOC_FAILED;
     }
 
