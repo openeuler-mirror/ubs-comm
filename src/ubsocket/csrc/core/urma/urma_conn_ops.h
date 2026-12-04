@@ -91,8 +91,9 @@ private:
     bool EnsureSocketCreated(); /* Server：首帧收满后创建 UrmaSocket + eventfd + comm ops */
     Result RegisterSocket();    /* Server：注册进 ArraySet（先于 ImportPeerSegments） */
 
-    /* Client 降级与收尾 */
+    /* Client degrades in OnConnFailed; server uses the MarkFailure flag for inline degradation. */
     void MarkFailure(int err_no, bool degradable);
+    ConnStageResult ServerDegradeToTcp();
     bool DegradeToTcp(SocketCreateType create_type = SOCK_CREATE_TYPE_CONNECT);
     void OnConnCleanup();
     void ClientOnConnFailed();
@@ -117,7 +118,6 @@ private:
 
     /* Client 专有 */
     bool tcp_connect_started_ = false; /* 阶段 A 是否已发起非阻塞 connect */
-    bool degradable_ = false;          /* 仅 poll 线程访问：本次失败是否可降级 */
     uint64_t sent_last_conn_id_ = 0; /* 已随 req 发出的对端坏链 conn_id（0 = 无），协商成功后流转 EraseBrokenConn */
 
     /* Server 专有 */
@@ -128,6 +128,9 @@ private:
 
     /* 双方共用 */
     std::atomic<bool> peer_imported_{false}; /* 对端段是否已写入分配器 */
+    bool import_remote_failed_ = false;    /* Remote jetty import failed locally: degrade or fail only after both ACKs are exchanged */
+    bool degrade_requested_ = false;       /* Local failure may request degradation; effective only after both ACKs are exchanged */
+    bool degradable_ = false;              /* Poll thread only: whether the failure may deliver TCP to the application */
 
     LengthPrefixedReader lp_reader_; /* Client 读 NegotiateRsp / Server 读 NegotiateReq */
     UrmaNegotiateReq req_{};
