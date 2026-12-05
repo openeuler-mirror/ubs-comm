@@ -175,7 +175,7 @@ ssize_t DataTxPlanExecutor::Execute(const SocketPtr &sock, const TxPlan &plan, u
                 /* Gate matches the ACK/teardown Enabled() check; otherwise the ledger counter
                  * would only ever grow while the gate is off. */
                 if (limiter.Enabled()) {
-                    urma_sock->ChargeTxInflight(charge);
+                    urma_sock->IncreaseTxInflight(charge);
                 }
                 PROF_END(URMA_TX_FC_CHARGE_INFLIGHT, true);
             }
@@ -206,7 +206,7 @@ ssize_t DataTxPlanExecutor::Execute(const SocketPtr &sock, const TxPlan &plan, u
              * a successfully posted batch returns > 0 and is released by its ACK. */
             if (charge != 0) {
                 /* Claim from the ledger first, or the error/teardown drain releases it twice. */
-                const uint64_t claimed = urma_sock->ClaimTxInflight(charge);
+                const uint64_t claimed = urma_sock->DecreaseTxInflight(charge);
                 if (claimed != 0) {
                     urma_sock->ReleaseTxCreditWithLedger(claimed, false);
                 }

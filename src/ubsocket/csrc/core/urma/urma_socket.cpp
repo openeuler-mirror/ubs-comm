@@ -860,7 +860,7 @@ void ReleaseHeadBlockRefs(void *ctx, UrmaMessageHead *head, bool useReleaseShard
             PROF_START(URMA_TX_FC_ACK);
             PROF_START(URMA_TX_FC_ACK_INFLIGHT);
             /* Claim first: the error path may have drained this socket already. */
-            const uint64_t claimed = urma_sock->ClaimTxInflight(releasedBytes);
+            const uint64_t claimed = urma_sock->DecreaseTxInflight(releasedBytes);
             PROF_END(URMA_TX_FC_ACK_INFLIGHT, true);
             if (claimed != 0) {
                 urma_sock->ReleaseTxCreditWithLedger(claimed, useReleaseShard);
@@ -967,7 +967,7 @@ void UrmaSocket::ReleasePendingTxMsgs() noexcept
     }
     if (txFcOn && reclaimedBytes != 0) {
         /* Claim first: the error path may have already drained this socket. */
-        const uint64_t claimed = ClaimTxInflight(reclaimedBytes);
+        const uint64_t claimed = DecreaseTxInflight(reclaimedBytes);
         if (claimed != 0) {
             ReleaseTxCreditWithLedger(claimed, false);
         }
@@ -979,23 +979,23 @@ void UrmaSocket::ReleaseInFlightTxCredit() noexcept
     /* Return only the per-socket ledger; do NOT walk pages/block_refs - a writer may be
      * publishing them and freeing that page races it (free-list corruption / UAF). Teardown
      * reclaims pages. exchange(0) keeps concurrent error paths idempotent. */
-    const int64_t outstanding = tx_inflight_credit_.exchange(0, std::memory_order_acq_rel);
+    const int32_t outstanding = tx_inflight_credit_.exchange(0, std::memory_order_acq_rel);
     if (outstanding > 0) {
         ReleaseTxCreditWithLedger(static_cast<uint64_t>(outstanding), false);
     }
 }
 
-uint64_t UrmaSocket::ClaimTxInflight(uint64_t bytes) noexcept
+uint64_t UrmaSocket::DecreaseTxInflight(uint64_t bytes) noexcept
 {
     if (bytes == 0) {
         return 0;
     }
-    int64_t current = tx_inflight_credit_.load(std::memory_order_relaxed);
+    int32_t current = tx_inflight_credit_.load(std::memory_order_relaxed);
     for (;;) {
         if (current <= 0) {
             return 0;
         }
-        const int64_t take = std::min(static_cast<int64_t>(bytes), current);
+        const int32_t take = (bytes < static_cast<uint64_t>(current)) ? static_cast<int32_t>(bytes) : current;
         if (tx_inflight_credit_.compare_exchange_weak(current, current - take, std::memory_order_relaxed,
                                                       std::memory_order_relaxed)) {
             return static_cast<uint64_t>(take);
@@ -1009,9 +1009,9 @@ void UrmaSocket::ReleaseTxCreditWithLedger(uint64_t bytes, bool useShard) noexce
         return;
     }
     bool consumedLedger = false;
-    int64_t ledger = tx_reclaimed_credit_.load(std::memory_order_relaxed);
+    int32_t ledger = tx_reclaimed_credit_.load(std::memory_order_relaxed);
     while (ledger > 0) {
-        const int64_t consume = std::min(static_cast<int64_t>(bytes), ledger);
+        const int32_t consume = (bytes < static_cast<uint64_t>(ledger)) ? static_cast<int32_t>(bytes) : ledger;
         if (tx_reclaimed_credit_.compare_exchange_weak(ledger, ledger - consume, std::memory_order_relaxed,
                                                        std::memory_order_relaxed)) {
             bytes -= static_cast<uint64_t>(consume);
@@ -1148,7 +1148,7 @@ void UrmaSocket::HandlePostWrite(const WriteImmData &imm)
             }
             PROF_START(URMA_TX_FC_ACK);
             PROF_START(URMA_TX_FC_ACK_INFLIGHT);
-            const uint64_t claimed = ClaimTxInflight(releasedBytes);
+            const uint64_t claimed = DecreaseTxInflight(releasedBytes);
             PROF_END(URMA_TX_FC_ACK_INFLIGHT, true);
             if (claimed != 0) {
                 ReleaseTxCreditWithLedger(claimed, true);

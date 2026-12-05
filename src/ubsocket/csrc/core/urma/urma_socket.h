@@ -318,19 +318,19 @@ public:
     void ReleaseTxCreditWithLedger(uint64_t bytes, bool useShard) noexcept;
 
     /* Charge bookkeeping: track bytes admitted from the TX pool for this socket. */
-    void ChargeTxInflight(uint64_t bytes) noexcept
+    void IncreaseTxInflight(uint64_t bytes) noexcept
     {
-        tx_inflight_credit_.fetch_add(static_cast<int64_t>(bytes), std::memory_order_relaxed);
+        tx_inflight_credit_.fetch_add(static_cast<int32_t>(bytes), std::memory_order_relaxed);
     }
 
     /* Claim up to bytes of in-flight credit; returns the claimed amount (0 if already drained). */
-    uint64_t ClaimTxInflight(uint64_t bytes) noexcept;
+    uint64_t DecreaseTxInflight(uint64_t bytes) noexcept;
 
     /* Idle reclaim: credit the per-socket ledger so later ACKs/teardown consume it
      * instead of double-releasing to the pool. Called with the park demand. */
     void ReclaimIdleCredit(uint64_t bytes) noexcept
     {
-        tx_reclaimed_credit_.fetch_add(static_cast<int64_t>(bytes), std::memory_order_relaxed);
+        tx_reclaimed_credit_.fetch_add(static_cast<int32_t>(bytes), std::memory_order_relaxed);
     }
 
     void PostEmptyRecvWorkerRecords(urma_target_seg_t *seg = nullptr, uint32_t count = 1) noexcept;
@@ -542,11 +542,11 @@ private:
     /* TX credit idle reclaim ledger: tx_reclaimed_credit_ is credited by idle reclaim
      * (using park demand) and consumed by ACK/teardown before releasing to the pool,
      * preventing double-release. */
-    alignas(64) std::atomic<int64_t> tx_reclaimed_credit_{0};
+    std::atomic<int32_t> tx_reclaimed_credit_{0};
 
     /* Bytes admitted from the TX pool, not yet ACKed/refunded/drained; the error path drains
      * it in one shot. */
-    alignas(64) std::atomic<int64_t> tx_inflight_credit_{0};
+    std::atomic<int32_t> tx_inflight_credit_{0};
 
     friend class UrmaAcceptorOps;
     friend class UrmaConnOps;

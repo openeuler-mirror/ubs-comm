@@ -52,31 +52,31 @@ protected:
 TEST_F(TxIdleReclaimTest, ChargeAndAckCancelOut)
 {
     UrmaSocket sock(TEST_FD);
-    sock.ChargeTxInflight(1000);
+    sock.IncreaseTxInflight(1000);
     EXPECT_EQ(1000, sock.tx_inflight_credit_.load(std::memory_order_relaxed));
-    sock.ClaimTxInflight(1000);
+    sock.DecreaseTxInflight(1000);
     EXPECT_EQ(0, sock.tx_inflight_credit_.load(std::memory_order_relaxed));
     EXPECT_EQ(0, sock.tx_reclaimed_credit_.load(std::memory_order_relaxed));
 }
 
-TEST_F(TxIdleReclaimTest, ClaimTxInflightClampsToTracked)
+TEST_F(TxIdleReclaimTest, DecreaseTxInflightClampsToTracked)
 {
     UrmaSocket sock(TEST_FD);
-    sock.ChargeTxInflight(1000);
-    EXPECT_EQ(400U, sock.ClaimTxInflight(400));
+    sock.IncreaseTxInflight(1000);
+    EXPECT_EQ(400U, sock.DecreaseTxInflight(400));
     EXPECT_EQ(600, sock.tx_inflight_credit_.load(std::memory_order_relaxed));
     /* Request more than tracked: claim everything that is left. */
-    EXPECT_EQ(600U, sock.ClaimTxInflight(10000));
+    EXPECT_EQ(600U, sock.DecreaseTxInflight(10000));
     EXPECT_EQ(0, sock.tx_inflight_credit_.load(std::memory_order_relaxed));
     /* Already drained: no negative balance, no claim. */
-    EXPECT_EQ(0U, sock.ClaimTxInflight(100));
+    EXPECT_EQ(0U, sock.DecreaseTxInflight(100));
 }
 
-TEST_F(TxIdleReclaimTest, ClaimTxInflightZeroBytesIsNoop)
+TEST_F(TxIdleReclaimTest, DecreaseTxInflightZeroBytesIsNoop)
 {
     UrmaSocket sock(TEST_FD);
-    sock.ChargeTxInflight(500);
-    EXPECT_EQ(0U, sock.ClaimTxInflight(0));
+    sock.IncreaseTxInflight(500);
+    EXPECT_EQ(0U, sock.DecreaseTxInflight(0));
     EXPECT_EQ(500, sock.tx_inflight_credit_.load(std::memory_order_relaxed));
 }
 
@@ -86,7 +86,7 @@ TEST_F(TxIdleReclaimTest, AckAfterErrorDrainDoesNotDoubleRelease)
     auto &limiter = UrmaFcTxCreditLimiter::Instance();
     UrmaSocket sock(TEST_FD);
     ASSERT_EQ(1000, limiter.AcquireCredit(1000));
-    sock.ChargeTxInflight(1000);
+    sock.IncreaseTxInflight(1000);
     EXPECT_EQ(1000U, limiter.OutstandingBytes());
 
     sock.ReleaseInFlightTxCredit();
@@ -94,7 +94,7 @@ TEST_F(TxIdleReclaimTest, AckAfterErrorDrainDoesNotDoubleRelease)
     EXPECT_EQ(0, sock.tx_inflight_credit_.load(std::memory_order_relaxed));
 
     /* Late ACK mirrors ReleaseHeadBlockRefs: claim returns 0, so nothing is released. */
-    const uint64_t claimed = sock.ClaimTxInflight(1000);
+    const uint64_t claimed = sock.DecreaseTxInflight(1000);
     EXPECT_EQ(0U, claimed);
     if (claimed != 0) {
         sock.ReleaseTxCreditWithLedger(claimed, true);
@@ -108,9 +108,9 @@ TEST_F(TxIdleReclaimTest, ErrorDrainAfterAckDoesNotDoubleRelease)
     auto &limiter = UrmaFcTxCreditLimiter::Instance();
     UrmaSocket sock(TEST_FD);
     ASSERT_EQ(1000, limiter.AcquireCredit(1000));
-    sock.ChargeTxInflight(1000);
+    sock.IncreaseTxInflight(1000);
 
-    const uint64_t claimed = sock.ClaimTxInflight(1000);
+    const uint64_t claimed = sock.DecreaseTxInflight(1000);
     ASSERT_EQ(1000U, claimed);
     sock.ReleaseTxCreditWithLedger(claimed, true);
     EXPECT_EQ(0U, limiter.OutstandingBytes());
@@ -124,9 +124,9 @@ TEST_F(TxIdleReclaimTest, PartialAckThenErrorDrainsResidual)
     auto &limiter = UrmaFcTxCreditLimiter::Instance();
     UrmaSocket sock(TEST_FD);
     ASSERT_EQ(1000, limiter.AcquireCredit(1000));
-    sock.ChargeTxInflight(1000);
+    sock.IncreaseTxInflight(1000);
 
-    const uint64_t acked = sock.ClaimTxInflight(400);
+    const uint64_t acked = sock.DecreaseTxInflight(400);
     ASSERT_EQ(400U, acked);
     sock.ReleaseTxCreditWithLedger(acked, true);
     EXPECT_EQ(600U, limiter.OutstandingBytes());
@@ -146,14 +146,14 @@ TEST_F(TxIdleReclaimTest, ConcurrentClaimsWithErrorDrainAccountEachByteOnce)
 
     UrmaSocket sock(TEST_FD);
     ASSERT_EQ(kTotal, limiter.AcquireCredit(kTotal));
-    sock.ChargeTxInflight(kTotal);
+    sock.IncreaseTxInflight(kTotal);
 
     std::atomic<uint64_t> totalClaimed{0};
     std::vector<std::thread> threads;
     threads.reserve(kThreads);
     for (int i = 0; i < kThreads; ++i) {
         threads.emplace_back([&sock, &totalClaimed]() {
-            totalClaimed.fetch_add(sock.ClaimTxInflight(kPer), std::memory_order_relaxed);
+            totalClaimed.fetch_add(sock.DecreaseTxInflight(kPer), std::memory_order_relaxed);
         });
     }
     sock.ReleaseInFlightTxCredit();
@@ -259,7 +259,7 @@ TEST_F(TxIdleReclaimTest, FullReclaimScenario)
     EXPECT_EQ(0U, limiter.OutstandingBytes());
     EXPECT_EQ(4096, sock.tx_reclaimed_credit_.load(std::memory_order_relaxed));
     sock.ReleaseTxCreditWithLedger(4096, false);
-    sock.ClaimTxInflight(4096);
+    sock.DecreaseTxInflight(4096);
     EXPECT_EQ(0U, limiter.OutstandingBytes());
     EXPECT_EQ(0, sock.tx_reclaimed_credit_.load(std::memory_order_relaxed));
 }
@@ -282,7 +282,7 @@ TEST_F(TxIdleReclaimTest, ReclaimThenCloseNoDoubleRelease)
     sock.ReclaimIdleCredit(500);
     limiter.ReleaseCredit(500);
     EXPECT_EQ(0U, limiter.OutstandingBytes());
-    sock.ClaimTxInflight(500);
+    sock.DecreaseTxInflight(500);
     sock.ReleaseTxCreditWithLedger(500, false);
     EXPECT_EQ(0U, limiter.OutstandingBytes());
 }
