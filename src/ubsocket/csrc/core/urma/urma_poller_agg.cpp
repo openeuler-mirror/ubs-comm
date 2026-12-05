@@ -499,11 +499,12 @@ void UrmaSharedJfcAggPollerWithThread::EventPoll() noexcept
                 break;
             }
             if (cnt < 0) {
-                if (errno == EINTR) {
+                if (errno == EINTR || errno == EAGAIN) {
                     continue; /* interrupted by an unrelated signal, re-check stopping_ */
                 }
                 UBS_VLOG_ERR("[URMA_API] Failed to wait jfc cnt: %d, errno: %d", cnt, errno);
-                continue;
+                stopping_ = true;
+                break;
             }
             if (UNLIKELY(cnt == 0)) {
                 /* Timed out (or the driver returned spuriously): let the registrant drive this
