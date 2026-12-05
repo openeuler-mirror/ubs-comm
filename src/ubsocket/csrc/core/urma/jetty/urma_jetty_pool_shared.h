@@ -52,17 +52,17 @@ private:
     /**
      * @brief Effective send pJetty count given the requested pool size and the ctx count
      *
-     * Every pool resource context must own at least one send pJetty; with ctrl-channel isolation
-     * on, every ctx must own two (one reserved ctrl jetty + at least one data jetty).
+     * Every pool resource context must own at least one send pJetty. With ctrl-channel isolation
+     * on, the pool additionally creates a ctrl send bucket per ctx mirroring the data send bucket
+     * in slot count, so the total tx jetties double while the data budget keeps its full size —
+     * hence the data floor does not depend on the isolation switch.
      *
-     * @param requested    [in] pool size asked for (UBS_JETTY_POOL_SHARED_TX_COUNT), must be non-zero
-     * @param ctx_count     [in] number of pool resource contexts the pool serves
-     * @param isolate_ctrl  [in] whether the ctrl channel is isolated
-     *                        (UBS_CTRL_CHANNEL_MODE == CtrlChannelMode::ISOLATED)
+     * @param requested  [in] pool size asked for (UBS_JETTY_POOL_SHARED_TX_COUNT), must be non-zero
+     * @param ctx_count  [in] number of pool resource contexts the pool serves
      *
-     * @return at least ctxCount (2x with isolation), capped at SHARED_TX_COUNT_MAX
+     * @return at least ctxCount, capped at SHARED_TX_COUNT_MAX
      */
-    static uint32_t EffectiveSendCount(uint32_t requested, uint32_t ctx_count, bool isolate_ctrl) noexcept;
+    static uint32_t EffectiveSendCount(uint32_t requested, uint32_t ctx_count) noexcept;
 
     /**
      * @brief Verify the options that the shared mode depends on

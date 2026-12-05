@@ -105,7 +105,8 @@ struct UrmaRecvJettySlot : UrmaJettySlotBase {};
 
 /**
  * The data/ctrl send slots one connection lands on, resolved once per acquire. ctrl == data
- * unless the pool reserves a ctrl-only tail slot (ctrl channel isolated).
+ * unless the pool isolates the ctrl channel, where the ctrl slot comes from the ctx's dedicated
+ * ctrl send bucket (same count and hash pick as the data bucket).
  */
 struct UrmaSendJettySlots {
     UrmaSendJettySlot *data = nullptr;
@@ -116,10 +117,6 @@ template <typename SlotType>
 struct UrmaJettySlotBucketBase {
     UrmaContextPtr ctx;
     std::vector<SlotType> slots;
-    /* send slots usable by data posts: [0, data_slot_count); [data_slot_count, slots.size()) is
-     * reserved for ctrl-only posts when the pool isolates the ctrl channel. Always kept equal to
-     * slots.size() unless a ctrl slot is reserved, so ctrl and data share the full range. */
-    uint32_t data_slot_count = 0;
     /* round-robin counter for recv picks (one per bind), written only via atomic_ref on the data
      * path (see atomic_ref rules); send picks are stateless (local-fd hash) and never touch it */
     uint32_t slot_index = 0;
@@ -133,6 +130,7 @@ class UrmaJettySlotBuckets {
 public:
     Result Init(const std::vector<UrmaContextPtr> &ctxs,
                 const std::vector<std::vector<UrmaJettyPtr>> &send_jetties_per_ctx,
+                const std::vector<std::vector<UrmaJettyPtr>> &ctrl_send_jetties_per_ctx,
                 const std::vector<std::vector<UrmaJettyPtr>> &recv_jetties_per_ctx,
                 const std::vector<std::vector<UrmaJettyPtr>> &ctrl_recv_jetties_per_ctx, bool isolate_ctrl) noexcept;
 
@@ -146,19 +144,13 @@ public:
     Result ResolveRecvJettySlot(uint32_t jfr_index, UrmaRecvJettySlot *recv_jetty_slot) noexcept;
 
     /**
-     * @brief Resolve the send jetty slots one connection lands on within its ctx's send bucket
-     *
-     * Hashes local_fd as-is into the bucket's data range (socket fds are never zero, so a zero
-     * fd would mean a caller bug — harmless to the pick semantics and visible in the acquire
-     * trace log), resolving the connection onto one data slot; the ctrl slot is the reserved
-     * tail slot when the pool isolates the ctrl channel, the data slot otherwise. Callers keep
-     * local_fd so a slot rebuild can re-resolve with the same fd (stage 2).
+     * @brief Resolve the send jetty slots one connection lands on within its ctx's send buckets
      *
      * @param bucket_index [in] index of the ctx's send bucket, as returned by the recv pick
      * @param local_fd     [in] the connection's local socket fd, hashed into the bucket's pick range
      * @param slots        [out] data/ctrl slots the connection lands on
      *
-     * @return UBS_OK if resolved, UBS_ERROR if the bucket is empty, UBS_INVALID_PARAM if the
+     * @return UBS_OK if resolved, UBS_ERROR if a bucket is empty, UBS_INVALID_PARAM if the
      * bucket index is out of range
      */
     Result ResolveSendJetty(uint32_t bucket_index, uint32_t local_fd, UrmaSendJettySlots *slots) noexcept;
@@ -166,6 +158,11 @@ public:
     const std::vector<UrmaSendJettySlotBucket> &SendBuckets() const noexcept
     {
         return send_jetty_slot_buckets_;
+    }
+
+    const std::vector<UrmaSendJettySlotBucket> &CtrlSendBuckets() const noexcept
+    {
+        return ctrl_send_jetty_slot_buckets_;
     }
 
     const std::vector<UrmaRecvJettySlotBucket> &RecvBuckets() const noexcept
@@ -180,6 +177,7 @@ public:
 
 private:
     std::vector<UrmaSendJettySlotBucket> send_jetty_slot_buckets_;
+    std::vector<UrmaSendJettySlotBucket> ctrl_send_jetty_slot_buckets_;
     std::vector<UrmaRecvJettySlotBucket> recv_jetty_slot_buckets_;
     std::vector<UrmaRecvJettySlotBucket> ctrl_recv_jetty_slot_buckets_;
 };

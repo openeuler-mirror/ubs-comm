@@ -53,8 +53,6 @@ Result SetupBucket(BucketType &bucket, const UrmaContextPtr &ctx, const std::vec
         slot.global_index = global_index++;
         bucket.slots.push_back(slot);
     }
-    /* default: no ctrl reservation, the whole range serves both ctrl and data posts */
-    bucket.data_slot_count = static_cast<uint32_t>(bucket.slots.size());
     return UBS_OK;
 }
 
@@ -178,6 +176,11 @@ Result UrmaSharedJettyPool::Init(const UrmaJettyPoolOptions &options) noexcept
     send_jetty_options.jfr_depth = URMA_IDLE_JETTY_DEPTH;
     send_jetty_options.link_priority = link_priority;
 
+    UrmaJettyOptions ctrl_send_jetty_options;
+    ctrl_send_jetty_options.jfs_depth = URMA_MAX_JFS_DEPTH;
+    ctrl_send_jetty_options.jfr_depth = URMA_IDLE_JETTY_DEPTH;
+    ctrl_send_jetty_options.link_priority = link_priority;
+
     const uint32_t ctx_count = static_cast<uint32_t>(snapshot_ctxs.size());
     const uint32_t rx_jetty_per_ctx = std::max(1u, options.shared_rx_count / ctx_count);
     if (rx_jetty_per_ctx * ctx_count != options.shared_rx_count) {
@@ -187,20 +190,22 @@ Result UrmaSharedJettyPool::Init(const UrmaJettyPoolOptions &options) noexcept
     }
 
     const bool isolate_ctrl = UrmaSetting::UBS_CTRL_CHANNEL_MODE == CtrlChannelMode::ISOLATED;
-    const uint32_t tx_jetty_count = EffectiveSendCount(options.init_jetty_count, ctx_count, isolate_ctrl);
+    const uint32_t tx_jetty_count = EffectiveSendCount(options.init_jetty_count, ctx_count);
     if (tx_jetty_count != options.init_jetty_count) {
-        UBS_VLOG_WARN("Jetty pool size(%u) is smaller than the per-ctx floor(ctx(%u)%s), raised to %u",
-                      static_cast<uint32_t>(options.init_jetty_count), ctx_count,
-                      isolate_ctrl ? " x 2: 1 ctrl + 1 data" : ": at least one send jetty", tx_jetty_count);
+        UBS_VLOG_WARN("Jetty pool size(%u) is smaller than the per-ctx floor(ctx(%u): at least one send jetty), "
+                      "raised to %u",
+                      static_cast<uint32_t>(options.init_jetty_count), ctx_count, tx_jetty_count);
     }
 
     std::vector<std::vector<UrmaJettyPtr>> recv_jetties_per_ctx(ctx_count);
     std::vector<std::vector<UrmaJettyPtr>> ctrl_recv_jetties_per_ctx(ctx_count);
     std::vector<std::vector<UrmaJettyPtr>> send_jetties_per_ctx(ctx_count);
+    std::vector<std::vector<UrmaJettyPtr>> ctrl_send_jetties_per_ctx(ctx_count);
     auto failInit = [&](Result r) noexcept {
         DestroyJetties(recv_jetties_per_ctx);
         DestroyJetties(ctrl_recv_jetties_per_ctx);
         DestroyJetties(send_jetties_per_ctx);
+        DestroyJetties(ctrl_send_jetties_per_ctx);
         UnInitInner();
         return r;
     };
@@ -245,10 +250,23 @@ Result UrmaSharedJettyPool::Init(const UrmaJettyPoolOptions &options) noexcept
             }
             send_jetties_per_ctx[i].push_back(raw_send_jetty);
         }
+
+        if (isolate_ctrl) {
+            ctrl_send_jetties_per_ctx[i].reserve(tx_bucket_size);
+            for (uint32_t j = 0; j < tx_bucket_size; j++) {
+                UrmaJettyPtr raw_ctrl_send_jetty;
+                if (UNLIKELY(CreatePhysicalJetty(jfc, ctrl_send_jetty_options, raw_ctrl_send_jetty) != UBS_OK)) {
+                    UBS_VLOG_ERR("Failed to create ctrl send jetty(%u) on ctx(%u) while initializing shared jetty pool",
+                                 j, i);
+                    return failInit(UBS_ERROR);
+                }
+                ctrl_send_jetties_per_ctx[i].push_back(raw_ctrl_send_jetty);
+            }
+        }
     }
 
-    result = slot_buckets_.Init(snapshot_ctxs, send_jetties_per_ctx, recv_jetties_per_ctx, ctrl_recv_jetties_per_ctx,
-                                isolate_ctrl);
+    result = slot_buckets_.Init(snapshot_ctxs, send_jetties_per_ctx, ctrl_send_jetties_per_ctx, recv_jetties_per_ctx,
+                                ctrl_recv_jetties_per_ctx, isolate_ctrl);
     if (UNLIKELY(result != UBS_OK)) {
         return failInit(UBS_ERROR);
     }
@@ -267,10 +285,11 @@ Result UrmaSharedJettyPool::Init(const UrmaJettyPoolOptions &options) noexcept
         return UBS_ERROR;
     }
 
-    UBS_VLOG_INFO("Shared jetty pool initialized: ctx(%u), send jetty(%u), data/ctrl jfr(%u) per ctx, total jfr(%u), "
-                  "ctrl channel(%s), conn-buf pool(%s)",
-                  ctx_count, tx_jetty_count, rx_jetty_per_ctx, rx_jetty_per_ctx * ctx_count,
-                  isolate_ctrl ? "isolated (1 send jetty per ctx reserved)" : "shared with data",
+    UBS_VLOG_INFO("Shared jetty pool initialized: ctx(%u), data send jetty(%u), ctrl send jetty(%u), data/ctrl jfr(%u) "
+                  "per ctx, total jfr(%u), ctrl channel(%s), conn-buf pool(%s)",
+                  ctx_count, tx_jetty_count, isolate_ctrl ? tx_jetty_count : 0U, rx_jetty_per_ctx,
+                  rx_jetty_per_ctx * ctx_count,
+                  isolate_ctrl ? "isolated" : "shared with data",
                   conn_buf_pool_ != nullptr ? "on" : "off");
     return UBS_OK;
 }
@@ -278,6 +297,13 @@ Result UrmaSharedJettyPool::Init(const UrmaJettyPoolOptions &options) noexcept
 void UrmaSharedJettyPool::UnInitInner() noexcept
 {
     for (const auto &bucket : slot_buckets_.SendBuckets()) {
+        for (const auto &slot : bucket.slots) {
+            if (slot.jetty != nullptr) {
+                slot.jetty->Destroy();
+            }
+        }
+    }
+    for (const auto &bucket : slot_buckets_.CtrlSendBuckets()) {
         for (const auto &slot : bucket.slots) {
             if (slot.jetty != nullptr) {
                 slot.jetty->Destroy();
@@ -356,7 +382,8 @@ Result UrmaSharedJettyPool::PrefillRxWr() noexcept
     }
 
     const auto &ctrl_buckets = slot_buckets_.CtrlRecvBuckets();
-    const uint32_t ctrl_depth = CalcJfrDepthOf(UrmaSetting::UBS_CONNECTS_BUF_DEFAULT_KB * 1024U);
+
+    const uint32_t ctrl_depth = options_.jfr_depth;
     for (const auto &bucket : ctrl_buckets) {
         for (const auto &slot : bucket.slots) {
             for (uint32_t j = 0; j < ctrl_depth; j++) {
@@ -411,7 +438,7 @@ Result UrmaSharedJettyPool::PrefillConnBufRxWr() noexcept
     }
 
     const auto &ctrl_buckets = slot_buckets_.CtrlRecvBuckets();
-    const uint32_t ctrl_depth = CalcJfrDepthOf(UrmaSetting::UBS_CONNECTS_BUF_DEFAULT_KB * 1024U);
+    const uint32_t ctrl_depth = options_.jfr_depth;
     for (const auto &bucket : ctrl_buckets) {
         for (const auto &slot : bucket.slots) {
             for (uint32_t j = 0; j < ctrl_depth; j++) {
@@ -553,10 +580,9 @@ void UrmaSharedJettyPool::ReleaseJetty(const UrmaAbstractJettyPtr &jetty) noexce
     shared_jetty->BindCtrlRecvJetty(nullptr);
 }
 
-uint32_t UrmaSharedJettyPool::EffectiveSendCount(uint32_t requested, uint32_t ctx_count, bool isolate_ctrl) noexcept
+uint32_t UrmaSharedJettyPool::EffectiveSendCount(uint32_t requested, uint32_t ctx_count) noexcept
 {
-    /* ctrl isolation needs one reserved ctrl jetty plus at least one data jetty per ctx */
-    const uint32_t floor = isolate_ctrl ? ctx_count * 2U : ctx_count;
+    const uint32_t floor = ctx_count;
     uint32_t effective = requested < floor ? floor : requested;
     if (effective > SHARED_TX_COUNT_MAX) {
         effective = SHARED_TX_COUNT_MAX;
@@ -566,18 +592,21 @@ uint32_t UrmaSharedJettyPool::EffectiveSendCount(uint32_t requested, uint32_t ct
 
 Result UrmaJettySlotBuckets::Init(const std::vector<UrmaContextPtr> &ctxs,
                                   const std::vector<std::vector<UrmaJettyPtr>> &send_jetties_per_ctx,
+                                  const std::vector<std::vector<UrmaJettyPtr>> &ctrl_send_jetties_per_ctx,
                                   const std::vector<std::vector<UrmaJettyPtr>> &recv_jetties_per_ctx,
                                   const std::vector<std::vector<UrmaJettyPtr>> &ctrl_recv_jetties_per_ctx,
                                   bool isolate_ctrl) noexcept
 {
     if (UNLIKELY(ctxs.empty() || send_jetties_per_ctx.size() != ctxs.size() ||
-                 recv_jetties_per_ctx.size() != ctxs.size() || ctrl_recv_jetties_per_ctx.size() != ctxs.size())) {
+                 ctrl_send_jetties_per_ctx.size() != ctxs.size() || recv_jetties_per_ctx.size() != ctxs.size() ||
+                 ctrl_recv_jetties_per_ctx.size() != ctxs.size())) {
         UBS_VLOG_ERR("Failed to init jetty slot buckets as the ctx count and the per-ctx jetty lists do not match");
         return UBS_INVALID_PARAM;
     }
     UnInit();
     const size_t ctx_count = ctxs.size();
     send_jetty_slot_buckets_.reserve(ctx_count);
+    ctrl_send_jetty_slot_buckets_.reserve(ctx_count);
     recv_jetty_slot_buckets_.reserve(ctx_count);
     ctrl_recv_jetty_slot_buckets_.reserve(ctx_count);
 
@@ -585,7 +614,7 @@ Result UrmaJettySlotBuckets::Init(const std::vector<UrmaContextPtr> &ctxs,
     for (size_t i = 0; i < ctx_count; i++) {
         const auto bucket_index = static_cast<uint32_t>(i);
         if (UNLIKELY(ctxs[i] == nullptr || send_jetties_per_ctx[i].empty() || recv_jetties_per_ctx[i].empty() ||
-                     ctrl_recv_jetties_per_ctx[i].empty())) {
+                     ctrl_recv_jetties_per_ctx[i].empty() || (isolate_ctrl && ctrl_send_jetties_per_ctx[i].empty()))) {
             UBS_VLOG_ERR("Failed to init jetty slot buckets as ctx(%zu) is null or owns no jetty", i);
             UnInit();
             return UBS_INVALID_PARAM;
@@ -596,12 +625,18 @@ Result UrmaJettySlotBuckets::Init(const std::vector<UrmaContextPtr> &ctxs,
             UnInit();
             return UBS_INVALID_PARAM;
         }
-        /* ctrl isolation: reserve the last send slot as ctrl-only, but only when the ctx owns
-         * more than one; a single-jetty ctx shares it between ctrl and data posts */
-        if (isolate_ctrl && send_bucket.slots.size() > 1) {
-            send_bucket.data_slot_count = static_cast<uint32_t>(send_bucket.slots.size()) - 1;
-        }
         send_jetty_slot_buckets_.push_back(send_bucket);
+
+        if (isolate_ctrl) {
+            /* dedicated ctrl send bucket, same slot count and ctx layout as the data bucket */
+            UrmaSendJettySlotBucket ctrl_send_bucket;
+            if (UNLIKELY(SetupBucket(ctrl_send_bucket, ctxs[i], ctrl_send_jetties_per_ctx[i], bucket_index) !=
+                         UBS_OK)) {
+                UnInit();
+                return UBS_INVALID_PARAM;
+            }
+            ctrl_send_jetty_slot_buckets_.push_back(ctrl_send_bucket);
+        }
 
         UrmaRecvJettySlotBucket recv_bucket;
         if (UNLIKELY(SetupBucket(recv_bucket, ctxs[i], recv_jetties_per_ctx[i], bucket_index, global_recv_base) !=
@@ -620,16 +655,18 @@ Result UrmaJettySlotBuckets::Init(const std::vector<UrmaContextPtr> &ctxs,
         ctrl_recv_jetty_slot_buckets_.push_back(ctrl_recv_bucket);
     }
 
-    UBS_VLOG_INFO("Jetty slot buckets initialized: ctx(%zu), send slot(%zu), data recv slot(%zu), ctrl recv slot(%zu), "
-                  "ctrl isolated(%d)",
-                  ctx_count, send_jetty_slot_buckets_.size(), recv_jetty_slot_buckets_.size(),
-                  ctrl_recv_jetty_slot_buckets_.size(), static_cast<int>(isolate_ctrl));
+    UBS_VLOG_INFO("Jetty slot buckets initialized: ctx(%zu), send bucket(%zu), ctrl send bucket(%zu), "
+                  "data recv slot(%zu), ctrl recv slot(%zu), ctrl isolated(%d)",
+                  ctx_count, send_jetty_slot_buckets_.size(), ctrl_send_jetty_slot_buckets_.size(),
+                  recv_jetty_slot_buckets_.size(), ctrl_recv_jetty_slot_buckets_.size(),
+                  static_cast<int>(isolate_ctrl));
     return UBS_OK;
 }
 
 void UrmaJettySlotBuckets::UnInit() noexcept
 {
     send_jetty_slot_buckets_.clear();
+    ctrl_send_jetty_slot_buckets_.clear();
     recv_jetty_slot_buckets_.clear();
     ctrl_recv_jetty_slot_buckets_.clear();
 }
@@ -681,17 +718,28 @@ Result UrmaJettySlotBuckets::ResolveSendJetty(uint32_t bucket_index, uint32_t lo
         return UBS_ERROR;
     }
 
-    /* data posts pick [0, data_slot_count): the whole range unless a ctrl slot is reserved */
-    const uint32_t data_idx = HashSlotIndex(local_fd, bucket.data_slot_count);
+    /* data posts hash over the whole data send bucket */
+    const uint32_t data_idx = HashSlotIndex(local_fd, static_cast<uint32_t>(bucket.slots.size()));
     slots->data = &bucket.slots[data_idx];
 
-    if (bucket.data_slot_count < bucket.slots.size()) {
-        /* ctrl channel isolated: ctrl posts always take the reserved tail slot */
-        slots->ctrl = &bucket.slots[bucket.data_slot_count];
-    } else {
+    if (ctrl_send_jetty_slot_buckets_.empty()) {
         /* ctrl shares the data range, so it lands on the same (fixed) pick */
         slots->ctrl = slots->data;
+        return UBS_OK;
     }
+    if (UNLIKELY(bucket_index >= ctrl_send_jetty_slot_buckets_.size())) {
+        UBS_SLOG_ERR("Failed to resolve ctrl send jetty as the bucket index("
+                     << bucket_index << ") is out of range(" << ctrl_send_jetty_slot_buckets_.size() << ")");
+        return UBS_ERROR;
+    }
+    /* ctrl channel isolated: the same fd is hashed into the ctx's dedicated ctrl send bucket */
+    auto &ctrl_bucket = ctrl_send_jetty_slot_buckets_[bucket_index];
+    if (UNLIKELY(ctrl_bucket.slots.empty())) {
+        UBS_SLOG_ERR("Failed to resolve ctrl send jetty as the ctrl send bucket is empty");
+        return UBS_ERROR;
+    }
+    const uint32_t ctrl_idx = HashSlotIndex(local_fd, static_cast<uint32_t>(ctrl_bucket.slots.size()));
+    slots->ctrl = &ctrl_bucket.slots[ctrl_idx];
     return UBS_OK;
 }
 
