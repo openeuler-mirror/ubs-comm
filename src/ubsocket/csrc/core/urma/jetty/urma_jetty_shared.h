@@ -34,9 +34,9 @@ namespace urma {
  *            | land on the send pJetty resolved once at         | always forwards to the single
  *            | acquire (the pool hashes the connection's        | recv pJetty bound via
  *            | local fd onto one data slot and pins the         | BindRecvJetty() at negotiate
- *            | result in this wrapper; ctrl-only posts take     | time; its raw id is what the
- *            | the reserved ctrl slot when the ctrl channel     | peer imports as its target
- *            | is isolated)                                     |
+ *            | result in this wrapper; ctrl-only posts hash     | time; its raw id is what the
+ *            | into the ctx's dedicated ctrl send bucket when   | peer imports as its target
+ *            | the ctrl channel is isolated)                    |
  *            v                                                  v
  *     [ send pJetty #0 ] [ send pJetty #1 ] ...                    [ recv pJetty ]
  *      shared jfs; per-jetty post cadence                           shared jfr; peer CQEs routed by
@@ -65,7 +65,7 @@ public:
      *                             from; kept so a slot rebuild can re-pin with the same fd
      * @param slots           [in] data/ctrl send slots posts land on, resolved once at acquire
      *                             time; ctrl shares the data pick unless the ctrl channel is
-     *                             isolated
+     *                             isolated (then hashed into the dedicated ctrl send bucket)
      * @param complete_period [in] one CQE per complete_period posts on a jetty, so the shared jfs
      *                             drains
      */
@@ -140,9 +140,9 @@ public:
      * @brief Post one WRITE_IMM, routing ctrl notifications onto the ctrl channel
      *
      * The imm opcode is decoded from rw.notify_data (IsCtrlOpcode): connection-management
-     * notifications go to the ctx's reserved ctrl-only jetty when the pool runs the ctrl
-     * channel isolated, everything else (data WRITE_IMMs and ACK responses) never picks it;
-     * without isolation both share the same range.
+     * notifications go to the ctx's dedicated ctrl send jetty (hash-picked once at acquire) when
+     * the pool runs the ctrl channel isolated, everything else (data WRITE_IMMs and ACK
+     * responses) never picks it; without isolation both share the same range.
      */
     urma_status_t PostWriteImm(const urma_rw_wr_t &rw, uint64_t userCtx, uint32_t completeEnable = 0) noexcept override;
 
