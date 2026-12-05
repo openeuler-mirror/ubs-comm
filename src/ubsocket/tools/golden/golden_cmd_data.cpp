@@ -503,7 +503,11 @@ int SubCommandData::DataClient::HandleEpollOut(uint64_t &totalBytesSent, TokenBu
         }
     }
     while (msgSent_ < cmd_.msgCount_ && outstanding_ < kWindowSize) {
-        if (SendOneMessage(tokenBucket, totalBytesSent) < 0) {
+        int ret = SendOneMessage(tokenBucket, totalBytesSent);
+        if (ret == -EAGAIN) {
+            break;
+        }
+        if (ret < 0) {
             return -1;
         }
     }
@@ -555,7 +559,7 @@ int SubCommandData::DataClient::SendOneMessage(TokenBucket &tokenBucket, uint64_
     ssize_t sent = SendMessageChain(fd_, seq, crc, msgSize, chain);
     if (sent < 0) {
         if (errno == EAGAIN || errno == EWOULDBLOCK) {
-            return 0;
+            return -EAGAIN;
         }
         std::cout << "Error: writev failed, errno: " << errno << std::endl;
         return -errno;
@@ -679,6 +683,12 @@ int SubCommandData::DataClient::ProcessEvents(epoll_event *events, int nfds, Tok
 
         if (events[i].events & EPOLLIN) {
             int ret = HandleEpollIn(totalBytesRecv);
+            if (ret < 0) {
+                return ret;
+            }
+            // Retry sending after reads: a response can reopen the send window while the
+            // socket stays writable, so edge-triggered epoll may not deliver another EPOLLOUT.
+            ret = HandleEpollOut(totalBytesSent, tokenBucket);
             if (ret < 0) {
                 return ret;
             }
