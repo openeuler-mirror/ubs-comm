@@ -242,6 +242,11 @@ ALWAYS_INLINE void Logger::Log(int level, const std::ostringstream &oss, const c
 #define UBS_VLOG_INFO_EVERY_SECOND(__format, ...)  UBS_VLOG_INFO_EVERY_NSEC(1000000000ULL, __format, ##__VA_ARGS__)
 #define UBS_VLOG_DEBUG_EVERY_SECOND(__format, ...) UBS_VLOG_DEBUG_EVERY_NSEC(1000000000ULL, __format, ##__VA_ARGS__)
 
+#define UBS_VLOG_ERR_EVERY_MINUTE(__format, ...)   UBS_VLOG_ERR_EVERY_NSEC(60000000000ULL, __format, ##__VA_ARGS__)
+#define UBS_VLOG_WARN_EVERY_MINUTE(__format, ...)  UBS_VLOG_WARN_EVERY_NSEC(60000000000ULL, __format, ##__VA_ARGS__)
+#define UBS_VLOG_INFO_EVERY_MINUTE(__format, ...)  UBS_VLOG_INFO_EVERY_NSEC(60000000000ULL, __format, ##__VA_ARGS__)
+#define UBS_VLOG_DEBUG_EVERY_MINUTE(__format, ...) UBS_VLOG_DEBUG_EVERY_NSEC(60000000000ULL, __format, ##__VA_ARGS__)
+
 #define UBS_VLOG_ERR(__format, ...) UBS_LOG(ock::ubs::LEVEL_ERR, __format, ##__VA_ARGS__)
 #define UBS_VLOG_WARN(__format, ...) UBS_LOG(ock::ubs::LEVEL_WARN, __format, ##__VA_ARGS__)
 #define UBS_VLOG_NOTICE(__format, ...) UBS_LOG(ock::ubs::LEVEL_NOTICE, __format, ##__VA_ARGS__)

@@ -307,6 +307,40 @@ public:
      * to reclaim data-message block_refs */
     void ReleasePendingTxMsgs() noexcept;
 
+    /* Error-CQE / connection-break path: release all in-flight TX credit for this socket
+     * immediately, without waiting for UnInitialize. Breaks the TX-credit deadlock where a
+     * killed peer's unacked PRE_WRITE charges pin the process-level pool and starve every
+     * healthy connection. Idempotent: ReleasePendingTxMsgs clears ms_ctx after release and
+     * OnSocketClose clears the in_flight_ set, so the eventual UnInitialize re-entrance is a
+     * no-op. Safe to call from the poller thread: writer-side new charges after BROKEN are
+     * blocked by WriteVOnce's state check. */
+    void ReleaseInFlightTxCredit() noexcept;
+
+    /* Return TX credit through the per-socket ledger: first consume any credit pre-released by
+     * idle reclaim, then release the remainder to the pool. useShard=true uses the poller release
+     * shard (ACK path); false releases directly (teardown path). */
+    void ReleaseTxCreditWithLedger(uint64_t bytes, bool useShard) noexcept;
+
+    /* ACK path bookkeeping. Zero per-socket overhead: idle reclaim uses park demand
+     * (not inflight tracking) so the hot path stays clean. */
+    void OnTxCreditAcked(uint64_t bytes) noexcept
+    {
+        (void)bytes;
+    }
+
+    /* Charge path bookkeeping. Zero per-socket overhead. */
+    void ChargeTxInflight(uint64_t bytes) noexcept
+    {
+        (void)bytes;
+    }
+
+    /* Idle reclaim: credit the per-socket ledger so later ACKs/teardown consume it
+     * instead of double-releasing to the pool. Called with the park demand. */
+    void ReclaimIdleCredit(uint64_t bytes) noexcept
+    {
+        tx_reclaimed_credit_.fetch_add(static_cast<int64_t>(bytes), std::memory_order_relaxed);
+    }
+
     void PostEmptyRecvWorkerRecords(urma_target_seg_t *seg = nullptr, uint32_t count = 1) noexcept;
     /*
      * JFS (SQ) depth: 220% of the ring slots, capped at the JFS hardware limit (8K). The SQ is
@@ -512,6 +546,11 @@ private:
     std::atomic<bool> socket_readable_ready_{false}; /* true: readable data pending, initially not readable */
     std::atomic<PeerCloseState> peer_close_{PeerCloseState::NONE};    /* peer side: SHUT_WR/CLOSED/RESET */
     std::atomic<LocalCloseState> local_close_{LocalCloseState::NONE}; /* local side: SHUT_WR/SHUT_RD bits */
+
+    /* TX credit idle reclaim ledger: tx_reclaimed_credit_ is credited by idle reclaim
+     * (using park demand) and consumed by ACK/teardown before releasing to the pool,
+     * preventing double-release. No per-message counters — zero hot-path overhead. */
+    alignas(64) std::atomic<int64_t> tx_reclaimed_credit_{0};
 
     friend class UrmaAcceptorOps;
     friend class UrmaConnOps;
