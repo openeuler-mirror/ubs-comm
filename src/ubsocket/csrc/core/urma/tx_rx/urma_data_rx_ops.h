@@ -381,8 +381,11 @@ private:
 
     /* Post the next READ WR batch (prefix from slot.next_post), truncated to the granted credits;
      * a sub-floor sliver is refused and the chain re-parks. Returns UBS_OK / UBS_LATER_SEQ /
-     * UBS_ERROR; grantedOut reports the granted WR count (0 when parked). */
-    Result FcTryPostReadChain(const SocketPtr &sock, DataSlot &slot, uint32_t *grantedOut = nullptr) noexcept;
+     * UBS_ERROR; grantedOut reports the granted WR count (0 when parked). chargeCredit == false
+     * (COMPOSE) bypasses the RX credit gate: the whole remaining suffix is posted in one batch and
+     * no credit is charged, so its CQE must not return any. */
+    Result FcTryPostReadChain(const SocketPtr &sock, DataSlot &slot, uint32_t *grantedOut = nullptr,
+                              bool chargeCredit = true) noexcept;
 
     /* Marks the slot PARKED and registers its remaining credit demand (creditBudget WRs and
      * creditByteBudget SGE bytes) in the process-level wait table, so a wake reservation never

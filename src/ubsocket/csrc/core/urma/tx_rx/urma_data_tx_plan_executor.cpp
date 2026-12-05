@@ -99,24 +99,18 @@ ssize_t BytesWrittenOrError(size_t done) noexcept
     return done > 0 ? static_cast<ssize_t>(done) : -1;
 }
 
-/* Payload bytes the peer will RDMA READ for one batch; the same amount its block_ref lengths
- * return to the gate on ack. LARGE carries every byte, COMPOSE only its pointer slices (tiny
- * slices are copied inline), INLINE nothing. */
-uint64_t CreditBytesOf(const TxBatch &batch, const struct iovec *iov, int count) noexcept
+/* Payload bytes the peer will RDMA READ for one gated batch; the same amount its block_ref
+ * lengths return to the gate on ack. Only LARGE is gated (carries every byte); COMPOSE
+ * (pointer slices) and INLINE are ungated, so their acks (POST_WRITE_COMPOSE / WRITE_IN_BAND_ACK)
+ * must not return credit. */
+ALWAYS_INLINE uint64_t CreditBytesOf(const TxBatch &batch, const struct iovec *iov, int count) noexcept
 {
+    (void)iov;
+    (void)count;
     if (batch.type == TxBatchType::LARGE) {
         return batch.bytes;
     }
-    if (batch.type != TxBatchType::COMPOSE) {
-        return 0;
-    }
-    uint64_t bytes = 0;
-    for (int i = 0; i < count; ++i) {
-        if (iov[i].iov_len > URMA_COMPOSE_TINY_IO_MAX) {
-            bytes += iov[i].iov_len;
-        }
-    }
-    return bytes;
+    return 0;
 }
 } // namespace
 

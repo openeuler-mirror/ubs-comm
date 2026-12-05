@@ -54,7 +54,7 @@ ConnBufMode ResolveConnBufModeOnce() noexcept
     return ConnBufMode::SHARED_CONN_BUF;
 }
 
-void ReleaseAckHeadBlockRefs(void *ctx, UrmaMessageHead *head) noexcept;
+void ReleaseAckHeadBlockRefs(void *ctx, UrmaMessageHead *head, bool releaseCredit) noexcept;
 void ReleaseCloseHeadBlockRefs(void *ctx, UrmaMessageHead *head) noexcept;
 } // namespace
 
@@ -775,6 +775,7 @@ void UrmaSocket::HandleRecvCqe(const WriteImmData &imm)
             HandlePreWrite(imm);
             break;
         case POST_WRITE:
+        case POST_WRITE_COMPOSE:
             HandlePostWrite(imm);
             break;
         case WRITE_IN_BAND:
@@ -833,11 +834,11 @@ void UrmaSocket::HandlePreWrite(const WriteImmData &imm)
 }
 
 namespace {
-/* Return the block refs carried by a data-message head. The same refs are the TX gate's
- * accounting unit: their lengths are exactly the payload the peer was allowed to READ, so
- * the credit must be returned here as well. ACK paths use the CQE release shard to avoid a
- * global CAS per completion; teardown paths return directly to the pool. */
-void ReleaseHeadBlockRefs(void *ctx, UrmaMessageHead *head, bool useReleaseShard) noexcept
+/* Return the block refs carried by a data-message head. Only gated messages (PRE_WRITE / LARGE)
+ * charged the TX gate for their READ payload, so only they return credit; COMPOSE is ungated and
+ * its ack must not inflate the pool. ACK paths use the CQE release shard to avoid a global CAS per
+ * completion; teardown paths return directly to the pool. */
+void ReleaseHeadBlockRefs(void *ctx, UrmaMessageHead *head, bool useReleaseShard, bool releaseCredit) noexcept
 {
     (void)ctx;
     if (head == nullptr) {
@@ -847,10 +848,10 @@ void ReleaseHeadBlockRefs(void *ctx, UrmaMessageHead *head, bool useReleaseShard
     if (user_ctx != 0 && user_ctx != URMA_INLINE_USER_CTX_SENTINEL) {
         auto *block_refs_ptr = reinterpret_cast<std::vector<BlockRef> *>(user_ctx);
         auto *urma_sock = static_cast<UrmaSocket *>(ctx);
-        const bool txFcOn = UrmaFcTxCreditLimiter::Instance().Enabled();
+        const bool returnCredit = releaseCredit && UrmaFcTxCreditLimiter::Instance().Enabled();
         uint64_t releasedBytes = 0;
         for (auto &block_ref : *block_refs_ptr) {
-            if (txFcOn) {
+            if (returnCredit) {
                 releasedBytes += block_ref.length;
             }
             block_ref.block->DecRef();
@@ -868,16 +869,18 @@ void ReleaseHeadBlockRefs(void *ctx, UrmaMessageHead *head, bool useReleaseShard
     __atomic_fetch_and(&head->ms_ctx, URMA_MS_CTX_SIZE_MASK, __ATOMIC_RELAXED);
 }
 
-/* Provider-based ACK path: return block refs and TX credit (shard release). */
-void ReleaseAckHeadBlockRefs(void *ctx, UrmaMessageHead *head) noexcept
+/* Provider-based ACK path: return block refs and, for gated messages, TX credit (shard release). */
+void ReleaseAckHeadBlockRefs(void *ctx, UrmaMessageHead *head, bool releaseCredit) noexcept
 {
-    ReleaseHeadBlockRefs(ctx, head, true);
+    ReleaseHeadBlockRefs(ctx, head, true, releaseCredit);
 }
 
-/* Teardown path: no CQE thread/shard to fold from later, return credit directly. */
+/* Teardown path: no CQE thread/shard to fold from later, return credit directly. The head is still
+ * valid here, so charge eligibility comes from the original opcode (compose is ungated). */
 void ReleaseCloseHeadBlockRefs(void *ctx, UrmaMessageHead *head) noexcept
 {
-    ReleaseHeadBlockRefs(ctx, head, false);
+    const bool releaseCredit = head != nullptr && head->opcode == static_cast<uint64_t>(PRE_WRITE);
+    ReleaseHeadBlockRefs(ctx, head, false, releaseCredit);
 }
 
 bool ValidateProviderAckHead(const WriteImmData &imm, bool expect_refs, AckSlot &slot, uintptr_t &user_ctx_out) noexcept
@@ -918,9 +921,10 @@ void UrmaSocket::ReleasePendingTxMsgs() noexcept
     if (!send_buf_->PendingWindow(pos, alloc_tail)) {
         return;
     }
-    /* Each reclaimed slot charged the TX gate for the READ payload its block_refs describe; sum
-     * the lengths (identical to the charge) and return the socket's total in one shot instead
-     * of one CAS per slot. Skipped entirely while the gate is off (default): no extra pass. */
+    /* Each gated (PRE_WRITE) reclaimed slot charged the TX gate for the READ payload its block_refs
+     * describe; sum those lengths (identical to the charge) and return the socket's total in one
+     * shot instead of one CAS per slot. Compose slots are ungated and contribute nothing. Skipped
+     * entirely while the gate is off (default): no extra pass. */
     const bool txFcOn = UrmaFcTxCreditLimiter::Instance().Enabled();
     uint64_t reclaimedBytes = 0;
     while (pos < alloc_tail) {
@@ -930,8 +934,11 @@ void UrmaSocket::ReleasePendingTxMsgs() noexcept
         const auto user_ctx = UnpackUserCtx(__atomic_load_n(&head->ms_ctx, __ATOMIC_RELAXED));
         if (user_ctx != 0 && user_ctx != URMA_INLINE_USER_CTX_SENTINEL) {
             auto *block_refs_ptr = reinterpret_cast<std::vector<BlockRef> *>(user_ctx);
+            /* Only gated (PRE_WRITE) slots charged the TX gate; compose slots must not add to the
+             * reclaimed total even though they carry block_refs. */
+            const bool returnCredit = txFcOn && head->opcode == static_cast<uint64_t>(PRE_WRITE);
             for (auto &block_ref : *block_refs_ptr) {
-                if (txFcOn) {
+                if (returnCredit) {
                     reclaimedBytes += block_ref.length;
                 }
                 block_ref.block->DecRef();
@@ -1043,9 +1050,9 @@ UrmaMessageHead *UrmaSocket::ValidateAckSlot(const WriteImmData &imm, bool expec
                      << ", send_offset=" << static_cast<unsigned long long>(send_offset) << " )");
         return nullptr;
     }
-    /* Misrouted ack: opcode routing is one-to-one. POST_WRITE legitimately carries
-     * both in-flight forms (sentinel = all-inline compose, real pointer = large
-     * message), so only the in-band path rejects the pointer form here. */
+    /* Misrouted ack: opcode routing is one-to-one. POST_WRITE (large) carries a real
+     * pointer, POST_WRITE_COMPOSE carries both forms (sentinel = all-inline compose, real
+     * pointer = pointer slices); only the in-band path rejects the pointer form here. */
     if (UNLIKELY(!expect_refs && user_ctx_out != URMA_INLINE_USER_CTX_SENTINEL)) {
         UBS_SLOG_ERR("In-band ack carries an unexpected user_ctx form, so the ack is dropped as misrouted; verify opcode routing. ( "
                      << LogInfo() << ", seq=" << static_cast<unsigned long>(imm.ubsocket.seq)
@@ -1071,6 +1078,10 @@ UrmaMessageHead *UrmaSocket::ValidateAckSlot(const WriteImmData &imm, bool expec
 void UrmaSocket::HandlePostWrite(const WriteImmData &imm)
 {
     PROF_START(URMA_LARGE_ACK_PROC);
+    /* POST_WRITE_COMPOSE releases the send slot/refs but must not return TX credit: compose was
+     * never charged (see CreditBytesOf). The opcode is the only reliable discriminator here, since
+     * the send slot may already be gone by the time the ack arrives. */
+    const bool releaseCredit = imm.ubsocket.opcode != POST_WRITE_COMPOSE;
     if (TxBufValid()) {
         AckSlot slot = tx_buf_provider_->ResolveAck(imm.ubsocket.buffer_offset);
         uintptr_t user_ctx = 0;
@@ -1085,7 +1096,7 @@ void UrmaSocket::HandlePostWrite(const WriteImmData &imm)
             const auto trace_time = slot.head->trace_time;
             PROF_RECORD(URMA_FULL_IO_LARGE, ubsocket_get_timeNs() - trace_time, true);
         }
-        ReleaseAckHeadBlockRefs(this, slot.head);
+        ReleaseAckHeadBlockRefs(this, slot.head, releaseCredit);
         tx_buf_provider_->ReleaseOnAck(slot);
         NotifyWritable();
         PROF_END(URMA_LARGE_ACK_PROC, true);
@@ -1109,10 +1120,10 @@ void UrmaSocket::HandlePostWrite(const WriteImmData &imm)
      * completes the ack; a real pointer is the large-message refs vector */
     if (user_ctx != URMA_INLINE_USER_CTX_SENTINEL) {
         auto *block_refs_ptr = reinterpret_cast<std::vector<BlockRef> *>(user_ctx);
-        /* The TX gate charged this descriptor's READ payload; block_ref lengths are exactly that
+        /* Only gated (PRE_WRITE) descriptors charged the TX gate; block_ref lengths are exactly that
          * charge. Return it BEFORE NotifyWritable, otherwise a woken writer could see "buffer
          * writable but no credit left" and park spuriously. */
-        if (UrmaFcTxCreditLimiter::Instance().Enabled()) {
+        if (releaseCredit && UrmaFcTxCreditLimiter::Instance().Enabled()) {
             uint64_t releasedBytes = 0;
             for (auto &block_ref : *block_refs_ptr) {
                 releasedBytes += block_ref.length;

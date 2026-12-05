@@ -1271,10 +1271,9 @@ TEST_F(UrmaTxOpsTest, WriteV_TxFc_LargePlanChargesPayloadBytes)
 /* Forward declaration: defined with the ack-chain test below. */
 static UrmaMessageHead *FindStampedHead(uint64_t &offset_out);
 
-/* COMPOSE accounting: the peer only RDMA READs the pointer slices; the tiny inline slice is
- * copied into the control message and must not be charged. The ack returns exactly the pointer
- * slice bytes (the block_ref lengths kept by FinalizeComposeBlockRefs). */
-TEST_F(UrmaTxOpsTest, WriteV_TxFc_ComposeChargesPointerSliceBytesOnly)
+/* COMPOSE is ungated: a compose batch charges no TX credit, and its ack (POST_WRITE_COMPOSE)
+ * must not return any, otherwise the pool would inflate and bypass the gate. */
+TEST_F(UrmaTxOpsTest, WriteV_TxFc_ComposeUngatedAckDoesNotReturnCredit)
 {
     UrmaSetting::UBS_TX_PLAN_MODE = TxPlanMode::COMPOSE;
     auto &limiter = UrmaFcTxCreditLimiter::Instance();
@@ -1297,18 +1296,17 @@ TEST_F(UrmaTxOpsTest, WriteV_TxFc_ComposeChargesPointerSliceBytesOnly)
     EXPECT_EQ(static_cast<uint64_t>(PRE_WRITE_COMPOSE), g_postedMsgs[0].opcode);
     EXPECT_EQ(2U, g_postedMsgs[0].data_count);
 
-    /* 4096 charged (not 4196): 4 bytes of the 4100-byte window remain */
-    EXPECT_TRUE(limiter.CanAcquire(4));
-    EXPECT_FALSE(limiter.CanAcquire(5));
+    /* no charge: the whole 4100-byte window is still free */
+    EXPECT_TRUE(limiter.CanAcquire(4100));
 
     uint64_t offset = 0;
     UrmaMessageHead *head = FindStampedHead(offset);
     ASSERT_NE(nullptr, head);
-    WriteImmData ack{POST_WRITE, static_cast<uint32_t>(offset / UrmaSetting::URMA_SND_BUFF_ALLOC_UNIT)};
+    WriteImmData ack{POST_WRITE_COMPOSE, static_cast<uint32_t>(offset / UrmaSetting::URMA_SND_BUFF_ALLOC_UNIT)};
     ack.ubsocket.seq = head->sequence_no;
     urma_sock->HandlePostWrite(ack);
 
-    /* the ack returns the same 4096 bytes the batch was charged for */
+    /* the compose ack releases the slot/refs but returns nothing: still exactly the 4100 free */
     EXPECT_TRUE(limiter.CanAcquire(4100));
     EXPECT_EQ(4100U, limiter.AcquireCredit(4100));
     EXPECT_EQ(0U, limiter.AcquireCredit(1));
