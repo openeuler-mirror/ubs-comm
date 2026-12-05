@@ -307,13 +307,9 @@ public:
      * to reclaim data-message block_refs */
     void ReleasePendingTxMsgs() noexcept;
 
-    /* Error-CQE / connection-break path: release all in-flight TX credit for this socket
-     * immediately, without waiting for UnInitialize. Breaks the TX-credit deadlock where a
-     * killed peer's unacked PRE_WRITE charges pin the process-level pool and starve every
-     * healthy connection. Idempotent: ReleasePendingTxMsgs clears ms_ctx after release and
-     * OnSocketClose clears the in_flight_ set, so the eventual UnInitialize re-entrance is a
-     * no-op. Safe to call from the poller thread: writer-side new charges after BROKEN are
-     * blocked by WriteVOnce's state check. */
+    /* Error-CQE / connection-break: return this socket's in-flight TX credit so parked writers
+     * resume. Must not walk pages/block_refs (races a live writer: free-list corruption / UAF);
+     * teardown reclaims them. Idempotent via exchange(0). */
     void ReleaseInFlightTxCredit() noexcept;
 
     /* Return TX credit through the per-socket ledger: first consume any credit pre-released by
@@ -321,18 +317,14 @@ public:
      * shard (ACK path); false releases directly (teardown path). */
     void ReleaseTxCreditWithLedger(uint64_t bytes, bool useShard) noexcept;
 
-    /* ACK path bookkeeping. Zero per-socket overhead: idle reclaim uses park demand
-     * (not inflight tracking) so the hot path stays clean. */
-    void OnTxCreditAcked(uint64_t bytes) noexcept
-    {
-        (void)bytes;
-    }
-
-    /* Charge path bookkeeping. Zero per-socket overhead. */
+    /* Charge bookkeeping: track bytes admitted from the TX pool for this socket. */
     void ChargeTxInflight(uint64_t bytes) noexcept
     {
-        (void)bytes;
+        tx_inflight_credit_.fetch_add(static_cast<int64_t>(bytes), std::memory_order_relaxed);
     }
+
+    /* Claim up to bytes of in-flight credit; returns the claimed amount (0 if already drained). */
+    uint64_t ClaimTxInflight(uint64_t bytes) noexcept;
 
     /* Idle reclaim: credit the per-socket ledger so later ACKs/teardown consume it
      * instead of double-releasing to the pool. Called with the park demand. */
@@ -549,8 +541,12 @@ private:
 
     /* TX credit idle reclaim ledger: tx_reclaimed_credit_ is credited by idle reclaim
      * (using park demand) and consumed by ACK/teardown before releasing to the pool,
-     * preventing double-release. No per-message counters — zero hot-path overhead. */
+     * preventing double-release. */
     alignas(64) std::atomic<int64_t> tx_reclaimed_credit_{0};
+
+    /* Bytes admitted from the TX pool, not yet ACKed/refunded/drained; the error path drains
+     * it in one shot. */
+    alignas(64) std::atomic<int64_t> tx_inflight_credit_{0};
 
     friend class UrmaAcceptorOps;
     friend class UrmaConnOps;

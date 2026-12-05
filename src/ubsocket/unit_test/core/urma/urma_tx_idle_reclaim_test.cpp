@@ -11,6 +11,7 @@
 #include <gtest/gtest.h>
 
 #include <atomic>
+#include <thread>
 #include <tuple>
 #include <vector>
 
@@ -48,12 +49,122 @@ protected:
     }
 };
 
-TEST_F(TxIdleReclaimTest, ChargeAndAckAreZeroOverhead)
+TEST_F(TxIdleReclaimTest, ChargeAndAckCancelOut)
 {
     UrmaSocket sock(TEST_FD);
     sock.ChargeTxInflight(1000);
-    sock.OnTxCreditAcked(1000);
+    EXPECT_EQ(1000, sock.tx_inflight_credit_.load(std::memory_order_relaxed));
+    sock.ClaimTxInflight(1000);
+    EXPECT_EQ(0, sock.tx_inflight_credit_.load(std::memory_order_relaxed));
     EXPECT_EQ(0, sock.tx_reclaimed_credit_.load(std::memory_order_relaxed));
+}
+
+TEST_F(TxIdleReclaimTest, ClaimTxInflightClampsToTracked)
+{
+    UrmaSocket sock(TEST_FD);
+    sock.ChargeTxInflight(1000);
+    EXPECT_EQ(400U, sock.ClaimTxInflight(400));
+    EXPECT_EQ(600, sock.tx_inflight_credit_.load(std::memory_order_relaxed));
+    /* Request more than tracked: claim everything that is left. */
+    EXPECT_EQ(600U, sock.ClaimTxInflight(10000));
+    EXPECT_EQ(0, sock.tx_inflight_credit_.load(std::memory_order_relaxed));
+    /* Already drained: no negative balance, no claim. */
+    EXPECT_EQ(0U, sock.ClaimTxInflight(100));
+}
+
+TEST_F(TxIdleReclaimTest, ClaimTxInflightZeroBytesIsNoop)
+{
+    UrmaSocket sock(TEST_FD);
+    sock.ChargeTxInflight(500);
+    EXPECT_EQ(0U, sock.ClaimTxInflight(0));
+    EXPECT_EQ(500, sock.tx_inflight_credit_.load(std::memory_order_relaxed));
+}
+
+/* Error path drains first; a late ACK for the same bytes must not return credit again. */
+TEST_F(TxIdleReclaimTest, AckAfterErrorDrainDoesNotDoubleRelease)
+{
+    auto &limiter = UrmaFcTxCreditLimiter::Instance();
+    UrmaSocket sock(TEST_FD);
+    ASSERT_EQ(1000, limiter.AcquireCredit(1000));
+    sock.ChargeTxInflight(1000);
+    EXPECT_EQ(1000U, limiter.OutstandingBytes());
+
+    sock.ReleaseInFlightTxCredit();
+    EXPECT_EQ(0U, limiter.OutstandingBytes());
+    EXPECT_EQ(0, sock.tx_inflight_credit_.load(std::memory_order_relaxed));
+
+    /* Late ACK mirrors ReleaseHeadBlockRefs: claim returns 0, so nothing is released. */
+    const uint64_t claimed = sock.ClaimTxInflight(1000);
+    EXPECT_EQ(0U, claimed);
+    if (claimed != 0) {
+        sock.ReleaseTxCreditWithLedger(claimed, true);
+    }
+    EXPECT_EQ(0U, limiter.OutstandingBytes());
+}
+
+/* ACK first; the later error drain sees nothing and does not release again. */
+TEST_F(TxIdleReclaimTest, ErrorDrainAfterAckDoesNotDoubleRelease)
+{
+    auto &limiter = UrmaFcTxCreditLimiter::Instance();
+    UrmaSocket sock(TEST_FD);
+    ASSERT_EQ(1000, limiter.AcquireCredit(1000));
+    sock.ChargeTxInflight(1000);
+
+    const uint64_t claimed = sock.ClaimTxInflight(1000);
+    ASSERT_EQ(1000U, claimed);
+    sock.ReleaseTxCreditWithLedger(claimed, true);
+    EXPECT_EQ(0U, limiter.OutstandingBytes());
+
+    sock.ReleaseInFlightTxCredit();
+    EXPECT_EQ(0U, limiter.OutstandingBytes());
+}
+
+TEST_F(TxIdleReclaimTest, PartialAckThenErrorDrainsResidual)
+{
+    auto &limiter = UrmaFcTxCreditLimiter::Instance();
+    UrmaSocket sock(TEST_FD);
+    ASSERT_EQ(1000, limiter.AcquireCredit(1000));
+    sock.ChargeTxInflight(1000);
+
+    const uint64_t acked = sock.ClaimTxInflight(400);
+    ASSERT_EQ(400U, acked);
+    sock.ReleaseTxCreditWithLedger(acked, true);
+    EXPECT_EQ(600U, limiter.OutstandingBytes());
+
+    sock.ReleaseInFlightTxCredit();
+    EXPECT_EQ(0U, limiter.OutstandingBytes());
+}
+
+/* Concurrent ACK claims racing the error drain: each charged byte is claimed by exactly one
+ * side, so the pool still owes exactly the bytes the racers are holding (no double release). */
+TEST_F(TxIdleReclaimTest, ConcurrentClaimsWithErrorDrainAccountEachByteOnce)
+{
+    auto &limiter = UrmaFcTxCreditLimiter::Instance();
+    constexpr uint64_t kTotal = 100000;
+    constexpr int kThreads = 4;
+    constexpr uint64_t kPer = kTotal / kThreads;
+
+    UrmaSocket sock(TEST_FD);
+    ASSERT_EQ(kTotal, limiter.AcquireCredit(kTotal));
+    sock.ChargeTxInflight(kTotal);
+
+    std::atomic<uint64_t> totalClaimed{0};
+    std::vector<std::thread> threads;
+    threads.reserve(kThreads);
+    for (int i = 0; i < kThreads; ++i) {
+        threads.emplace_back([&sock, &totalClaimed]() {
+            totalClaimed.fetch_add(sock.ClaimTxInflight(kPer), std::memory_order_relaxed);
+        });
+    }
+    sock.ReleaseInFlightTxCredit();
+    for (auto &t : threads) {
+        t.join();
+    }
+
+    EXPECT_EQ(0, sock.tx_inflight_credit_.load(std::memory_order_relaxed));
+    EXPECT_LE(totalClaimed.load(std::memory_order_relaxed), kTotal);
+    /* Drained bytes left the pool; the bytes claimed by the racers are still owed by it. */
+    EXPECT_EQ(totalClaimed.load(std::memory_order_relaxed), limiter.OutstandingBytes());
 }
 
 TEST_F(TxIdleReclaimTest, ReclaimIdleCreditCreditsLedger)
@@ -148,7 +259,7 @@ TEST_F(TxIdleReclaimTest, FullReclaimScenario)
     EXPECT_EQ(0U, limiter.OutstandingBytes());
     EXPECT_EQ(4096, sock.tx_reclaimed_credit_.load(std::memory_order_relaxed));
     sock.ReleaseTxCreditWithLedger(4096, false);
-    sock.OnTxCreditAcked(4096);
+    sock.ClaimTxInflight(4096);
     EXPECT_EQ(0U, limiter.OutstandingBytes());
     EXPECT_EQ(0, sock.tx_reclaimed_credit_.load(std::memory_order_relaxed));
 }
@@ -171,7 +282,7 @@ TEST_F(TxIdleReclaimTest, ReclaimThenCloseNoDoubleRelease)
     sock.ReclaimIdleCredit(500);
     limiter.ReleaseCredit(500);
     EXPECT_EQ(0U, limiter.OutstandingBytes());
-    sock.OnTxCreditAcked(500);
+    sock.ClaimTxInflight(500);
     sock.ReleaseTxCreditWithLedger(500, false);
     EXPECT_EQ(0U, limiter.OutstandingBytes());
 }

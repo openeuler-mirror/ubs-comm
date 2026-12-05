@@ -858,10 +858,13 @@ void ReleaseHeadBlockRefs(void *ctx, UrmaMessageHead *head, bool useReleaseShard
         }
         if (releasedBytes != 0) {
             PROF_START(URMA_TX_FC_ACK);
-            urma_sock->ReleaseTxCreditWithLedger(releasedBytes, useReleaseShard);
             PROF_START(URMA_TX_FC_ACK_INFLIGHT);
-            urma_sock->OnTxCreditAcked(releasedBytes);
+            /* Claim first: the error path may have drained this socket already. */
+            const uint64_t claimed = urma_sock->ClaimTxInflight(releasedBytes);
             PROF_END(URMA_TX_FC_ACK_INFLIGHT, true);
+            if (claimed != 0) {
+                urma_sock->ReleaseTxCreditWithLedger(claimed, useReleaseShard);
+            }
             PROF_END(URMA_TX_FC_ACK, true);
         }
         delete block_refs_ptr;
@@ -963,25 +966,40 @@ void UrmaSocket::ReleasePendingTxMsgs() noexcept
         pos += (msg_size + chunk - 1) / chunk * chunk;
     }
     if (txFcOn && reclaimedBytes != 0) {
-        ReleaseTxCreditWithLedger(reclaimedBytes, false);
+        /* Claim first: the error path may have already drained this socket. */
+        const uint64_t claimed = ClaimTxInflight(reclaimedBytes);
+        if (claimed != 0) {
+            ReleaseTxCreditWithLedger(claimed, false);
+        }
     }
 }
 
 void UrmaSocket::ReleaseInFlightTxCredit() noexcept
 {
-    /* Dedicated send ring: walk the in-flight window and return each slot's block_ref
-     * lengths to the pool. Idempotent - the walk clears ms_ctx's in-flight flag, so a
-     * later re-entrance (UnInitialize) sees only idle/sentinel slots and returns. */
-    ReleasePendingTxMsgs();
-    /* Shared conn-buf: walk this socket's in-flight 4K pages through the same teardown
-     * sink the close path uses (ReleaseCloseHeadBlockRefs returns credit directly to the
-     * pool, not the CQE shard). Idempotent - OnSocketClose clears in_flight_, so the
-     * later UnInitialize re-entrance finds an empty set and is a no-op. The provider
-     * object itself is left intact: the socket may still receive late error CQEs that
-     * resolve via ResolveAck, and UnInitialize owns its final reset. */
-    if (TxBufValid()) {
-        InFlightReleaseSink sink{this, ReleaseCloseHeadBlockRefs};
-        tx_buf_provider_->OnSocketClose(sink);
+    /* Return only the per-socket ledger; do NOT walk pages/block_refs - a writer may be
+     * publishing them and freeing that page races it (free-list corruption / UAF). Teardown
+     * reclaims pages. exchange(0) keeps concurrent error paths idempotent. */
+    const int64_t outstanding = tx_inflight_credit_.exchange(0, std::memory_order_acq_rel);
+    if (outstanding > 0) {
+        ReleaseTxCreditWithLedger(static_cast<uint64_t>(outstanding), false);
+    }
+}
+
+uint64_t UrmaSocket::ClaimTxInflight(uint64_t bytes) noexcept
+{
+    if (bytes == 0) {
+        return 0;
+    }
+    int64_t current = tx_inflight_credit_.load(std::memory_order_relaxed);
+    for (;;) {
+        if (current <= 0) {
+            return 0;
+        }
+        const int64_t take = std::min(static_cast<int64_t>(bytes), current);
+        if (tx_inflight_credit_.compare_exchange_weak(current, current - take, std::memory_order_relaxed,
+                                                      std::memory_order_relaxed)) {
+            return static_cast<uint64_t>(take);
+        }
     }
 }
 
@@ -1129,10 +1147,12 @@ void UrmaSocket::HandlePostWrite(const WriteImmData &imm)
                 releasedBytes += block_ref.length;
             }
             PROF_START(URMA_TX_FC_ACK);
-            ReleaseTxCreditWithLedger(releasedBytes, true);
             PROF_START(URMA_TX_FC_ACK_INFLIGHT);
-            OnTxCreditAcked(releasedBytes);
+            const uint64_t claimed = ClaimTxInflight(releasedBytes);
             PROF_END(URMA_TX_FC_ACK_INFLIGHT, true);
+            if (claimed != 0) {
+                ReleaseTxCreditWithLedger(claimed, true);
+            }
             PROF_END(URMA_TX_FC_ACK, true);
         }
         for (auto &block_ref : *block_refs_ptr) {

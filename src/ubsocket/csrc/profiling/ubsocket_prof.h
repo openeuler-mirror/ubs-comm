@@ -104,11 +104,11 @@ enum ProfilingTPId : uint32_t {
      * regression source. All use PROF_START/PROF_END (cntvct_el0, zero overhead
      * when ubsocket_prof_enabled == 0). */
     URMA_TX_FC_CHARGE,           // AcquireCredit + ChargeTxInflight 总耗时
-    URMA_TX_FC_ACK,              // ReleaseTxCreditWithLedger + OnTxCreditAcked 总耗时
+    URMA_TX_FC_ACK,              // ClaimTxInflight + ReleaseTxCreditWithLedger 总耗时
     URMA_TX_FC_DENY,             // deny 路径总耗时 (Park+ShardReclaim+AcquireCredit retry)
     URMA_TX_FC_RECLAIM_SCAN,     // ReclaimIdleSockets 扫描耗时
     URMA_TX_FC_CHARGE_INFLIGHT,  // ChargeTxInflight 单独耗时 (fetch_add + timeNs)
-    URMA_TX_FC_ACK_INFLIGHT,     // OnTxCreditAcked 单独耗时 (fetch_sub + timeNs)
+    URMA_TX_FC_ACK_INFLIGHT,     // ClaimTxInflight 单独耗时 (CAS + timeNs)
 
     // count the number of ProfilingTPId
     UBSOCKET_PROF_COUNT,
