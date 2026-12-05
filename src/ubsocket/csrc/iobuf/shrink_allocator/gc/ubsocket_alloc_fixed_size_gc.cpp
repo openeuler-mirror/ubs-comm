@@ -229,8 +229,8 @@ uint32_t FixedGlobalCache::BatchAllocateInner(uint16_t requestSize, FixedMiniBlo
 
         if (async_expand_enable_) {
             if (allocated_one_time == 0 && ++idle_rounds >= ASYNC_EXPAND_MAX_RETRIES) {
-                UBS_VLOG_ERR("[IOBUF_POOL] Failed to allocate %u mini blocks, expander cannot catch up",
-                             aligned_request_size);
+                UBS_VLOG_ERR_EVERY_SECOND("[IOBUF_POOL] Failed to allocate %u mini blocks, expander cannot catch up",
+                                          aligned_request_size);
                 break;
             }
             if (allocated_one_time == 0) {
