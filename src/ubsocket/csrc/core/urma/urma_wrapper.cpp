@@ -641,18 +641,12 @@ Result UrmaContext::CreateJfr(urma_jfr_cfg_t &cfg, const UrmaJfcPtr &jfc, UrmaJf
     return UBS_OK;
 }
 
-Result UrmaContext::CreateJetty(urma_jetty_cfg_t &cfg, urma_tp_type_t rtp_ctp_utp, const UrmaJfsPtr &jfs,
+Result UrmaContext::CreateJetty(urma_jetty_cfg_t &cfg, urma_jfs_cfg_t &jfsCfg, urma_tp_type_t rtp_ctp_utp,
                                 const UrmaJfrPtr &jfr, UrmaJettyPtr &out)
 {
     UBS_VLOG_DEBUG("enter");
     if (UNLIKELY(raw_context_ == nullptr)) {
         UBS_VLOG_ERR("Create jetty failed, as context is null");
-        return UBS_ERROR;
-    }
-
-    if (UNLIKELY(jfs == nullptr || jfs->raw_jfs_ == nullptr || jfs->jfc_ == nullptr ||
-                 jfs->jfc_->raw_jfc_ == nullptr)) {
-        UBS_VLOG_ERR("Create jetty failed, as jfs or it jfc is null");
         return UBS_ERROR;
     }
 
@@ -662,7 +656,8 @@ Result UrmaContext::CreateJetty(urma_jetty_cfg_t &cfg, urma_tp_type_t rtp_ctp_ut
         return UBS_ERROR;
     }
 
-    cfg.jfs_cfg = jfs->raw_jfs_->jfs_cfg;
+    cfg.jfs_cfg = jfsCfg;
+    cfg.jfs_cfg.jfc = jfr->jfc_->raw_jfc_;
     cfg.shared.jfr = jfr->raw_jfr_;
     cfg.shared.jfc = jfr->jfc_->raw_jfc_;
 
@@ -677,7 +672,7 @@ Result UrmaContext::CreateJetty(urma_jetty_cfg_t &cfg, urma_tp_type_t rtp_ctp_ut
         return UBS_ERROR;
     }
 
-    auto jetty = MakeRef<UrmaJetty>(rtp_ctp_utp, raw_jetty->jetty_id.id, raw_jetty, this, jfs, jfr);
+    auto jetty = MakeRef<UrmaJetty>(rtp_ctp_utp, raw_jetty->jetty_id.id, raw_jetty, this, jfr);
     if (jetty == nullptr) {
         UrmaApi::urma_delete_jetty(raw_jetty);
         UBS_VLOG_ERR("Create UrmaJetty object failed, probably out of memory");
@@ -690,30 +685,25 @@ Result UrmaContext::CreateJetty(urma_jetty_cfg_t &cfg, urma_tp_type_t rtp_ctp_ut
     return UBS_OK;
 }
 
-Result UrmaContext::CreateJfsJfrJetty(const UrmaJfcPtr &jfc, uint32_t jfsDepth, uint32_t jfrDepth,
-                                      urma_transport_mode_t transMode, urma_tp_type_t tpType, UrmaJfsPtr &jfs,
-                                      UrmaJfrPtr &jfr, UrmaJettyPtr &jetty, uint8_t priority)
+Result UrmaContext::CreateJfrJetty(const UrmaJfcPtr &jfc, uint32_t jfsDepth, uint32_t jfrDepth,
+                                   urma_transport_mode_t transMode, urma_tp_type_t tpType, UrmaJfrPtr &jfr,
+                                   UrmaJettyPtr &jetty, uint8_t priority)
 {
     if (UNLIKELY(jfc == nullptr)) {
-        UBS_VLOG_ERR("Create jfs/jfr/jetty failed as jfc is null");
+        UBS_VLOG_ERR("Create jfr/jetty failed as jfc is null");
         return UBS_INVALID_PARAM;
-    }
-
-    urma_jfs_cfg_t jfs_cfg = CreateJfsCfg(jfsDepth, transMode, 0, priority);
-    if (UNLIKELY(CreateJfs(jfs_cfg, jfc, jfs) != UBS_OK)) {
-        UBS_VLOG_ERR("Failed to create jfs while creating jfs/jfr/jetty");
-        return UBS_ERROR;
     }
 
     urma_jfr_cfg_t jfr_cfg = CreateJfrCfg(jfrDepth, transMode, 0, 0);
     if (UNLIKELY(CreateJfr(jfr_cfg, jfc, jfr) != UBS_OK)) {
-        UBS_VLOG_ERR("Failed to create jfr while creating jfs/jfr/jetty");
+        UBS_VLOG_ERR("Failed to create jfr while creating jfr/jetty");
         return UBS_ERROR;
     }
 
+    urma_jfs_cfg_t jfs_cfg = CreateJfsCfg(jfsDepth, transMode, 0, priority);
     urma_jetty_cfg_t jetty_cfg = CreateJettyCfg(0);
-    if (UNLIKELY(CreateJetty(jetty_cfg, tpType, jfs, jfr, jetty) != UBS_OK)) {
-        UBS_VLOG_ERR("Failed to create jetty while creating jfs/jfr/jetty");
+    if (UNLIKELY(CreateJetty(jetty_cfg, jfs_cfg, tpType, jfr, jetty) != UBS_OK)) {
+        UBS_VLOG_ERR("Failed to create jetty while creating jfr/jetty");
         return UBS_ERROR;
     }
 
@@ -1122,7 +1112,7 @@ std::ostream &operator<<(std::ostream &os, const urma_jetty_t &o)
 std::ostream &operator<<(std::ostream &os, const UrmaJetty &o)
 {
     os << "jetty id: " << o.jetty_id_ << std::hex << " raw_jetty: " << o.raw_jetty_ << ", context: " << o.context_.Get()
-       << ", jfs: " << o.jfs_.Get() << ", jfr: " << o.jfr_.Get() << std::dec;
+       << ", jfr: " << o.jfr_.Get() << std::dec;
 
     if (o.raw_jetty_ != nullptr) {
         os << ", " << *(o.raw_jetty_);

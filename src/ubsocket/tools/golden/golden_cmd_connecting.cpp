@@ -133,7 +133,7 @@ int UrmaClient::Run() noexcept
     std::atomic<int32_t> finished_task = 0;
     for (int32_t i = 0; i < cmd_.thread_count_; i++) {
         thread_pool_.Execute([this, &finished_task]() {
-            /* step1: create jfc, jfs, jfr, jetty */
+            /* step1: create jfc, jfr, jetty */
             PROF_START(CONN_URMA_TOTAL);
             PROF_START(CONN_URMA_CREATE_JFC);
             urma_jfc_cfg_t jfc_cfg = context_->CreateJfcCfg(1024);
@@ -146,18 +146,6 @@ int UrmaClient::Run() noexcept
                 return;
             }
             PROF_END(CONN_URMA_CREATE_JFC, true);
-
-            PROF_START(CONN_URMA_CREATE_JFS);
-            urma_jfs_cfg_t jfs_cfg = context_->CreateJfsCfg(256, URMA_TM_RM);
-            UrmaJfsPtr jfs;
-            if (context_->CreateJfs(jfs_cfg, jfc, jfs) != UBS_OK) {
-                std::cout << "Create urma jfs failed, errno " << errno << std::endl;
-                ++finished_task;
-                PROF_END(CONN_URMA_CREATE_JFS, false);
-                PROF_END(CONN_URMA_TOTAL, false);
-                return;
-            }
-            PROF_END(CONN_URMA_CREATE_JFS, true);
 
             PROF_START(CONN_URMA_CREATE_JFR);
             urma_jfr_cfg_t jfr_cfg = context_->CreateJfrCfg(256, URMA_TM_RM, 0);
@@ -173,6 +161,8 @@ int UrmaClient::Run() noexcept
 
             PROF_START(CONN_URMA_CREATE_JETTY);
             urma_jetty_cfg_t jetty_cfg = context_->CreateJettyCfg();
+            /* the raw jetty builds its jfs from jfs_cfg */
+            auto jfs_cfg = context_->CreateJfsCfg(256, URMA_TM_RM);
             UrmaJettyPtr jetty;
             /*
              * tp_type must match the ubsocket socket side: the production path uses
@@ -180,7 +170,7 @@ int UrmaClient::Run() noexcept
              * UBS_TRANS_MODE=RM_CTP maps to URMA_CTP. A previously hard-coded URMA_RTP was
              * inconsistent with the socket side (URMA_CTP) and caused ImportRemoteJetty EPERM.
              */
-            if (context_->CreateJetty(jetty_cfg, UrmaTpTypeOf(UrmaSetting::UBS_TRANS_MODE), jfs, jfr, jetty) !=
+            if (context_->CreateJetty(jetty_cfg, jfs_cfg, UrmaTpTypeOf(UrmaSetting::UBS_TRANS_MODE), jfr, jetty) !=
                 UBS_OK) {
                 std::cout << "Create urma jetty failed, errno " << errno << std::endl;
                 ++finished_task;
@@ -302,7 +292,6 @@ int UrmaClient::Run() noexcept
         std::cout << "\nDetails:\n";
         auto jfc = group->Get(CONN_URMA_CREATE_JFC).data;
         auto jfr = group->Get(CONN_URMA_CREATE_JFR).data;
-        auto jfs = group->Get(CONN_URMA_CREATE_JFS).data;
         auto jetty = group->Get(CONN_URMA_CREATE_JETTY).data;
         auto exchg = group->Get(CONN_URMA_EXCHANGE_JETTY).data;
         auto import = group->Get(CONN_URMA_IMPORT_JETTY).data;
@@ -314,10 +303,6 @@ int UrmaClient::Run() noexcept
         HEAD_COUT << "Create jfr avg time: " << jfr.total_time / jfr.success_count / K << " us\n";
         HEAD_COUT << "Create jfr min time: " << jfr.min_time / K << " us\n";
         HEAD_COUT << "Create jfr max time: " << jfr.max_time / K << " us\n\n";
-
-        HEAD_COUT << "Create jfs avg time: " << jfs.total_time / jfs.success_count / K << " us\n";
-        HEAD_COUT << "Create jfs min time: " << jfs.min_time / K << " us\n";
-        HEAD_COUT << "Create jfs max time: " << jfs.max_time / K << " us\n\n";
 
         HEAD_COUT << "Create jetty avg time: " << jetty.total_time / jetty.success_count / K << " us\n";
         HEAD_COUT << "Create jetty min time: " << jetty.min_time / K << " us\n";
@@ -404,18 +389,11 @@ int UrmaServer::Run() noexcept
         }
 
         thread_pool_.Execute([this, client_fd]() {
-            /* step1: create jfc, jfs, jfr, jetty */
+            /* step1: create jfc, jfr, jetty */
             urma_jfc_cfg_t jfc_cfg = context_->CreateJfcCfg(1024);
             UrmaJfcPtr jfc;
             if (this->context_->CreateJfc(jfc_cfg, EVENT_POLLING, jfc) != UBS_OK) {
                 std::cout << "Create urma jfc failed, errno " << errno << std::endl;
-                return;
-            }
-
-            urma_jfs_cfg_t jfs_cfg = context_->CreateJfsCfg(256, URMA_TM_RM);
-            UrmaJfsPtr jfs;
-            if (context_->CreateJfs(jfs_cfg, jfc, jfs) != UBS_OK) {
-                std::cout << "Create urma jfs failed, errno " << errno << std::endl;
                 return;
             }
 
@@ -427,9 +405,11 @@ int UrmaServer::Run() noexcept
             }
 
             urma_jetty_cfg_t jetty_cfg = context_->CreateJettyCfg();
+            /* the raw jetty builds its jfs from jfs_cfg */
+            auto jfs_cfg = context_->CreateJfsCfg(256, URMA_TM_RM);
             UrmaJettyPtr jetty;
             /* tp_type matching the client/socket side; see UrmaClient::Run for details */
-            if (context_->CreateJetty(jetty_cfg, UrmaTpTypeOf(UrmaSetting::UBS_TRANS_MODE), jfs, jfr, jetty) !=
+            if (context_->CreateJetty(jetty_cfg, jfs_cfg, UrmaTpTypeOf(UrmaSetting::UBS_TRANS_MODE), jfr, jetty) !=
                 UBS_OK) {
                 std::cout << "Create urma jetty failed, errno " << errno << std::endl;
                 return;

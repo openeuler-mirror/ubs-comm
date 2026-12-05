@@ -341,7 +341,7 @@ TEST_F(UrmaPollerAggTest, Shared_WakeupRegistrationFailureReleasesBuffer)
     MOCKER_CPP(&UrmaApi::urma_register_seg)
         .expects(once())
         .will(returnValue(static_cast<urma_target_seg_t *>(nullptr)));
-    MOCKER_CPP(&UrmaContext::CreateJfsJfrJetty).expects(never());
+    MOCKER_CPP(&UrmaContext::CreateJfrJetty).expects(never());
 
     errno = 0;
     EXPECT_EQ(UBS_ERROR, poller.SetupWakeupJetty());
@@ -385,7 +385,7 @@ TEST_F(UrmaPollerAggTest, Shared_WakeupResourceFailureUnregistersSegment)
     UrmaSharedJfcAggPollerWithThread poller;
     poller.jfc_vector_ = {jfc1_};
     MOCKER_CPP(&UrmaApi::urma_register_seg).expects(once()).will(returnValue(&segment));
-    MOCKER_CPP(&UrmaContext::CreateJfsJfrJetty)
+    MOCKER_CPP(&UrmaContext::CreateJfrJetty)
         .expects(once())
         .will(returnValue(static_cast<ock::ubs::Result>(UBS_ERROR)));
     MOCKER_CPP(&UrmaApi::urma_unregister_seg).expects(once()).will(returnValue(URMA_SUCCESS));
@@ -625,7 +625,7 @@ TEST_F(UrmaPollerAggTest, Wakeup_SendsAndRepostsRecvWr)
     WakeupApiMockGuard guard;
     UrmaSharedJfcAggPollerWithThread poller;
     poller.wakeup_jetty_ =
-        MakeRef<UrmaJetty>(URMA_UTP, 1, &g_wakeupDummyJetty, context_, UrmaJfsPtr(), UrmaJfrPtr());
+        MakeRef<UrmaJetty>(URMA_UTP, 1, &g_wakeupDummyJetty, context_, UrmaJfrPtr());
     poller.wakeup_seg_ = &g_wakeupDummySeg;
     poller.wakeup_buf_ = &g_wakeupDummySeg;
     /* 桩掉 Destroy: 析构会经 LOADED=true 的 API 指针删除假 jetty。 */
@@ -651,7 +651,7 @@ TEST_F(UrmaPollerAggTest, Wakeup_SendFailReturnsFalseRecvSkipped)
     g_failWakeupSend = true;
     UrmaSharedJfcAggPollerWithThread poller;
     poller.wakeup_jetty_ =
-        MakeRef<UrmaJetty>(URMA_UTP, 1, &g_wakeupDummyJetty, context_, UrmaJfsPtr(), UrmaJfrPtr());
+        MakeRef<UrmaJetty>(URMA_UTP, 1, &g_wakeupDummyJetty, context_, UrmaJfrPtr());
     poller.wakeup_seg_ = &g_wakeupDummySeg;
     poller.wakeup_buf_ = &g_wakeupDummySeg;
     MOCKER_CPP(&UrmaJetty::Destroy).stubs();
@@ -672,7 +672,7 @@ TEST_F(UrmaPollerAggTest, Wakeup_RepostFailureStillDelivered)
     g_failWakeupRecv = true; /* send 成功但补投失败: 唤醒已送达, 只记日志 */
     UrmaSharedJfcAggPollerWithThread poller;
     poller.wakeup_jetty_ =
-        MakeRef<UrmaJetty>(URMA_UTP, 1, &g_wakeupDummyJetty, context_, UrmaJfsPtr(), UrmaJfrPtr());
+        MakeRef<UrmaJetty>(URMA_UTP, 1, &g_wakeupDummyJetty, context_, UrmaJfrPtr());
     poller.wakeup_seg_ = &g_wakeupDummySeg;
     poller.wakeup_buf_ = &g_wakeupDummySeg;
     MOCKER_CPP(&UrmaJetty::Destroy).stubs();
