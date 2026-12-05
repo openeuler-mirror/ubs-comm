@@ -15,7 +15,7 @@
 | `UBS_POLLER_COUNT` | uint16_t | 1 | 1-16 | 每 context 创建 poller 数，仅 POLLER 模式生效（≤16 为消费层硬约束） | 是 | `UBS_POLLER_COUNT` | `ubsocket_ub_poller_count` | — |
 | `UBS_POLLER_CQ_DEPTH` | uint32_t | 16384 | ≥4096 | CQ 队列深度（上限受设备 max_jfc_depth） | 是 | `UBS_POLLER_CQ_DEPTH` | `ubsocket_ub_poller_cq_depth` | — |
 | `UBS_POLL_BATCH_SIZE` | uint16_t | 32 | 16-256 | 聚合 poller 单轮 drain 时一次拉取的 CQE 数上限（`UrmaSharedJfcAggPollerWithThread::DrainCqes`），开发调试项 | 是 | `UBS_POLL_BATCH_SIZE` | — | — |
-| `UBS_JFS_ERR_TIMEOUT` | uint8_t | 17 | 0-31 | JFS 发送超时时间，创建 JFS 时作为 `jfs_cfg.err_timeout` 传入，开发调试项 | 是 | `UBS_JFS_ERR_TIMEOUT` | `ubsocket_jfs_err_timeout` | — |
+| `UBS_JFS_ERR_TIMEOUT` | uint8_t | 9 | 0-31 | JFS 发送超时时间，创建 JFS 时作为 `jfs_cfg.err_timeout` 传入，开发调试项 | 是 | `UBS_JFS_ERR_TIMEOUT` | `ubsocket_jfs_err_timeout` | — |
 | `UBS_BUF_POOL_SPACE_SIZE` | uint32_t | 3 (GB) | [2, 32] | URMA buffer 池总空间（GB）；不限 QPS 场景需适当调大 | 是 | `UBS_BUF_POOL_SPACE_SIZE` | `ubsocket_ub_buf_pool_space_size` | — |
 | `UBS_BUF_INIT_SIZE_MB` | uint16_t | 64 (MB) | [1, 65535] | URMA IO buffer 池初始化大小（MB）；不限 QPS 场景需适当调大 | 是 | `UBS_BUF_INIT_SIZE_MB` | `ubsocket_ub_buf_init_size_mb` | — |
 | `UBS_BUF_DIRECT_INIT_SIZE_MB` | uint32_t | 64 (MB) | [1, 65535] | URMA 缓冲 buffer 初始化大小（MB）；共享 Jetty 且 `UBS_CONNECTS_BUF_SHARED_ENABLE=1` 时可能被改写 | 是 | `UBS_BUF_DIRECT_INIT_SIZE_MB` | `ubsocket_ub_buf_direct_init_size_mb` | — |
