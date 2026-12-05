@@ -209,14 +209,15 @@ enum IOOpcode : uint8_t {
     KEEP_ALIVE = 6,        /* keep alive probe msg */
     KEEP_ALIVE_ACK = 7,    /* ack for keep alive probe msg */
     PRE_WRITE_COMPOSE = 8,
+    POST_WRITE_COMPOSE = 9, /* compose ack: release send buf/refs but do NOT return TX credit (compose is ungated) */
 };
 
 inline bool IsCtrlOpcode(uint64_t opcode) noexcept
 {
     /* Zero-payload SEND_WITH_IMM notifications: they are received on the ctrl recv jetty so
      * they never consume a buffered 4K data page. */
-    return opcode == POST_WRITE || opcode == WRITE_IN_BAND_ACK || opcode == CLOSE || opcode == SHUTDOWN ||
-           opcode == KEEP_ALIVE || opcode == KEEP_ALIVE_ACK;
+    return opcode == POST_WRITE || opcode == POST_WRITE_COMPOSE || opcode == WRITE_IN_BAND_ACK || opcode == CLOSE ||
+           opcode == SHUTDOWN || opcode == KEEP_ALIVE || opcode == KEEP_ALIVE_ACK;
 }
 
 /*

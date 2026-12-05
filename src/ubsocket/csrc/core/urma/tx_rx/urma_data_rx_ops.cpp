@@ -185,7 +185,9 @@ void UrmaRxOps::FcReleaseSlotChargeAndCtx(DataSlot &slot) noexcept
     if (slot.held.load(std::memory_order_relaxed) != 0 || slot.held_bytes.load(std::memory_order_relaxed) != 0) {
         const uint32_t held = slot.held.exchange(0, std::memory_order_acq_rel);
         const uint32_t heldBytes = slot.held_bytes.exchange(0, std::memory_order_acq_rel);
-        if (held > 0 || heldBytes > 0) {
+        /* COMPOSE chains carry a held marker but no charge (gated off at post time), so teardown
+         * must not return RX credit for them. */
+        if ((held > 0 || heldBytes > 0) && WriteImmData{slot.write_imm}.ubsocket.opcode != PRE_WRITE_COMPOSE) {
             UrmaFcRxCreditLimiter::Instance().ReleaseCredit(held, heldBytes);
         }
     }
@@ -468,7 +470,8 @@ void UrmaRxOps::ReleaseAllSlots() noexcept
     }
 }
 
-Result UrmaRxOps::FcTryPostReadChain(const SocketPtr &sock, DataSlot &slot, uint32_t *grantedOut) noexcept
+Result UrmaRxOps::FcTryPostReadChain(const SocketPtr &sock, DataSlot &slot, uint32_t *grantedOut,
+                                     bool chargeCredit) noexcept
 {
     if (grantedOut != nullptr) {
         *grantedOut = 0;
@@ -509,52 +512,59 @@ Result UrmaRxOps::FcTryPostReadChain(const SocketPtr &sock, DataSlot &slot, uint
     /* cum_bytes is only materialized when flow control is enabled. */
     const uint64_t *cumBytes = ctx->cum_bytes.empty() ? nullptr : ctx->cum_bytes.data();
     const uint64_t sliceBytes = (cumBytes != nullptr) ? (cumBytes[total] - cumBytes[slot.next_post]) : 0ULL;
-    /* Smallest grant worth posting: anything less is returned and the chain re-parks, so a nearly
-     * spent budget cannot fragment it into one-CQE-per-WR batches. */
-    const uint32_t floor = UrmaFcRxCreditLimiter::Instance().BatchFloor(remaining, sliceBytes);
-    /* A parked chain also resumes on a partial grant: a quarter of what is left (at least one WR).
-     * That keeps a nearly spent pool from stranding the chain, while the bound keeps the per-wake
-     * progress from degenerating into one WR at a time. */
-    const bool resumingParkedSlot = slot.rx_state.load(std::memory_order_acquire) == URMA_RX_STS_PARKED;
-    uint32_t wantMin = std::min(remaining, floor);
-    if (resumingParkedSlot) {
-        wantMin = std::max(1U, remaining / 4U);
-    }
-    /* Shard cache first (whole chain only, always >= wantMin); a decline flushes it. */
-    auto grant = UrmaFcRxCreditLimiter::Instance().ShardAdmit(remaining, sliceBytes);
-    if (grant.wrs == 0) {
-        grant = UrmaFcRxCreditLimiter::Instance().AcquireCreditForWaiter(fd_, sockGeneration_, slot.next_post,
-                                                                         remaining, remaining, cumBytes);
-    }
-    if (grant.wrs == 0 || grant.wrs < wantMin) {
-        if (grant.wrs != 0) {
-            UrmaFcRxCreditLimiter::Instance().ReleaseCredit(grant.wrs, grant.bytes);
+    UrmaFcRxCreditLimiter::Grant grant{};
+    if (chargeCredit) {
+        /* Smallest grant worth posting: anything less is returned and the chain re-parks, so a nearly
+         * spent budget cannot fragment it into one-CQE-per-WR batches. */
+        const uint32_t floor = UrmaFcRxCreditLimiter::Instance().BatchFloor(remaining, sliceBytes);
+        /* A parked chain also resumes on a partial grant: a quarter of what is left (at least one WR).
+         * That keeps a nearly spent pool from stranding the chain, while the bound keeps the per-wake
+         * progress from degenerating into one WR at a time. */
+        const bool resumingParkedSlot = slot.rx_state.load(std::memory_order_acquire) == URMA_RX_STS_PARKED;
+        uint32_t wantMin = std::min(remaining, floor);
+        if (resumingParkedSlot) {
+            wantMin = std::max(1U, remaining / 4U);
         }
-        /*
-         * Register the wait entry before retrying: a release may happen between AcquireCredit and
-         * ParkSocket, so parking first guarantees no missed wake-up. If the retry still yields 0
-         * the slot stays PARKED, driven by this thread's next HandleCqe batch-tail
-         * DrainOwnThread. On success the entry is not unregistered here either: the wait
-         * table is a connection-level hint and other slots may still be PARKED; it is
-         * unregistered uniformly by FcDrainParkedReads once its scan finds no PARKED slot.
-         */
-        /* Park stat: count fresh stalls only; the WR context brackets the park window. Runs
-         * only while UBS_FC_STAT_ENABLE is on (zero cost otherwise). */
-        if (UrmaFcRxCreditLimiter::Instance().StatEnabled() && !resumingParkedSlot && slot.wr_ctx != nullptr) {
-            auto &limiter = UrmaFcRxCreditLimiter::Instance();
-            limiter.ReportSlotParked(slot.wr_ctx->park_episodes++ != 0);
-            slot.wr_ctx->park_start_ns = ubsocket_get_timeNs();
+        /* Shard cache first (whole chain only, always >= wantMin); a decline flushes it. */
+        grant = UrmaFcRxCreditLimiter::Instance().ShardAdmit(remaining, sliceBytes);
+        if (grant.wrs == 0) {
+            grant = UrmaFcRxCreditLimiter::Instance().AcquireCreditForWaiter(fd_, sockGeneration_, slot.next_post,
+                                                                             remaining, remaining, cumBytes);
         }
-        FcParkReadSlot(slot, remaining, sliceBytes);
-        grant = UrmaFcRxCreditLimiter::Instance().AcquireCreditForWaiter(fd_, sockGeneration_, slot.next_post,
-                                                                         remaining, remaining, cumBytes);
-        if (grant.wrs == 0 || (!grant.fromReservation && grant.wrs < wantMin)) {
+        if (grant.wrs == 0 || grant.wrs < wantMin) {
             if (grant.wrs != 0) {
                 UrmaFcRxCreditLimiter::Instance().ReleaseCredit(grant.wrs, grant.bytes);
             }
-            slot.posting.store(false, std::memory_order_release);
-            return UBS_LATER_SEQ;
+            /*
+             * Register the wait entry before retrying: a release may happen between AcquireCredit and
+             * ParkSocket, so parking first guarantees no missed wake-up. If the retry still yields 0
+             * the slot stays PARKED, driven by this thread's next HandleCqe batch-tail
+             * DrainOwnThread. On success the entry is not unregistered here either: the wait
+             * table is a connection-level hint and other slots may still be PARKED; it is
+             * unregistered uniformly by FcDrainParkedReads once its scan finds no PARKED slot.
+             */
+            /* Park stat: count fresh stalls only; the WR context brackets the park window. Runs
+             * only while UBS_FC_STAT_ENABLE is on (zero cost otherwise). */
+            if (UrmaFcRxCreditLimiter::Instance().StatEnabled() && !resumingParkedSlot && slot.wr_ctx != nullptr) {
+                auto &limiter = UrmaFcRxCreditLimiter::Instance();
+                limiter.ReportSlotParked(slot.wr_ctx->park_episodes++ != 0);
+                slot.wr_ctx->park_start_ns = ubsocket_get_timeNs();
+            }
+            FcParkReadSlot(slot, remaining, sliceBytes);
+            grant = UrmaFcRxCreditLimiter::Instance().AcquireCreditForWaiter(fd_, sockGeneration_, slot.next_post,
+                                                                             remaining, remaining, cumBytes);
+            if (grant.wrs == 0 || (!grant.fromReservation && grant.wrs < wantMin)) {
+                if (grant.wrs != 0) {
+                    UrmaFcRxCreditLimiter::Instance().ReleaseCredit(grant.wrs, grant.bytes);
+                }
+                slot.posting.store(false, std::memory_order_release);
+                return UBS_LATER_SEQ;
+            }
         }
+    } else {
+        /* Ungated chain (COMPOSE): charge nothing and submit the whole remaining suffix as one batch.
+         * The batch-tail CQE completes it; release paths keyed on PRE_WRITE_COMPOSE return no credit. */
+        grant.wrs = remaining;
     }
 
     if (grantedOut != nullptr) {
@@ -591,7 +601,9 @@ Result UrmaRxOps::FcTryPostReadChain(const SocketPtr &sock, DataSlot &slot, uint
         UBS_SLOG_ERR("Posting a read batch to the jetty failed so flow-control credits are released, the slot is torn "
                      "down, and the call returns UBS_ERROR; check jetty depth, link health, and URMA return codes. ( "
                      << "seq=" << slot.seq_no << ", ret=" << ret << ", " << urma_sock->LogInfo() << " )");
-        UrmaFcRxCreditLimiter::Instance().ReleaseCredit(grant.wrs, grant.bytes);
+        if (chargeCredit) {
+            UrmaFcRxCreditLimiter::Instance().ReleaseCredit(grant.wrs, grant.bytes);
+        }
         slot.rx_state.store(URMA_RX_STS_IDLE, std::memory_order_release);
         ReleaseBlockInSlot(slot);
         delete slot.wr_ctx;
@@ -657,7 +669,8 @@ void UrmaRxOps::FcDrainParkedReads(const SocketPtr &sock) noexcept
             return;
         }
 
-        auto res = FcTryPostReadChain(sock, *slot);
+        const bool chargeRxCredit = WriteImmData{slot->write_imm}.ubsocket.opcode != PRE_WRITE_COMPOSE;
+        auto res = FcTryPostReadChain(sock, *slot, nullptr, chargeRxCredit);
         if (UNLIKELY(res == UBS_ERROR)) {
             auto *urma_sock = static_cast<UrmaSocket *>(sock.Get());
             UBS_SLOG_ERR("Draining a parked read slot failed so the slot is removed and the drain loop continues with "
@@ -844,13 +857,15 @@ Result UrmaRxOps::ProcessDataReadFinished(const SocketPtr &sock, uint64_t seq_no
         }
     }
 
+    /* COMPOSE chains are ungated: their CQE must not return RX credit (nothing was charged). */
+    const bool chargeRxCredit = WriteImmData{write_imm}.ubsocket.opcode != PRE_WRITE_COMPOSE;
     if (suffix_pending) {
         /* Intermediate batch: release without waking (the continuation re-consumes it). */
-        if (!UrmaFcRxCreditLimiter::Instance().ShardGiveBack(held, heldBytes)) {
+        if (chargeRxCredit && !UrmaFcRxCreditLimiter::Instance().ShardGiveBack(held, heldBytes)) {
             UrmaFcRxCreditLimiter::Instance().ReleaseCreditNoNotify(held, heldBytes);
         }
         uint32_t grantedCredit = 0;
-        auto res = FcTryPostReadChain(sock, *slot, &grantedCredit);
+        auto res = FcTryPostReadChain(sock, *slot, &grantedCredit, chargeRxCredit);
         if (UNLIKELY(res == UBS_ERROR)) {
             auto *urma_sock = static_cast<UrmaSocket *>(sock.Get());
             UBS_SLOG_ERR("Continuing the multi-batch read chain after an intermediate completion failed so the slot "
@@ -868,8 +883,9 @@ Result UrmaRxOps::ProcessDataReadFinished(const SocketPtr &sock, uint64_t seq_no
         return UBS_LATER_SEQ;
     }
 
-    /* Final batch: return this batch's charge (outside the lock) for parked chains to use. */
-    if (!UrmaFcRxCreditLimiter::Instance().ShardGiveBack(held, heldBytes)) {
+    /* Final batch: return this batch's charge (outside the lock) for parked chains to use.
+     * COMPOSE returns nothing because it was never charged. */
+    if (chargeRxCredit && !UrmaFcRxCreditLimiter::Instance().ShardGiveBack(held, heldBytes)) {
         UrmaFcRxCreditLimiter::Instance().ReleaseCredit(held, heldBytes);
     }
 
@@ -879,7 +895,10 @@ Result UrmaRxOps::ProcessDataReadFinished(const SocketPtr &sock, uint64_t seq_no
     }
 
     WriteImmData imm_data{write_imm};
-    ResponseCtrlMessage(sock, POST_WRITE, imm_data.ubsocket.buffer_offset, seq_no);
+    /* Compose acks use a distinct opcode so the sender skips TX-credit return (compose is ungated);
+     * large IO keeps POST_WRITE, which does return credit. */
+    const IOOpcode ack_opcode = imm_data.ubsocket.opcode == PRE_WRITE_COMPOSE ? POST_WRITE_COMPOSE : POST_WRITE;
+    ResponseCtrlMessage(sock, ack_opcode, imm_data.ubsocket.buffer_offset, seq_no);
 
     uint64_t consumed = consume_seq_no_.load(std::memory_order_acquire);
     bool head_ready = false;
@@ -1394,11 +1413,12 @@ Result UrmaRxOps::IssueComposeReadRequest(const SocketPtr &sock, uint64_t seq_no
     }
 
     if (ptr_slices.empty()) {
-        /* 全部是内联小段：已物化到本地 block，直接回 POST_WRITE 并置为可读。
+        /* 全部是内联小段：已物化到本地 block，直接回 POST_WRITE_COMPOSE 并置为可读。compose 不计 TX
+         * credit，故 ack 用独立 opcode，sender 据此跳过 ReleaseCredit*。
          * ack_seq must carry the seq of this compose message: the sender dedups acks by
          * comparing the slot in-flight flag with the seq; 0 would be treated as a
          * misplaced ack and dropped, leaving send-ring slots never released (hang). */
-        ResponseCtrlMessage(sock, POST_WRITE, imm_data.ubsocket.buffer_offset, seq_no);
+        ResponseCtrlMessage(sock, POST_WRITE_COMPOSE, imm_data.ubsocket.buffer_offset, seq_no);
         SpinGuard guard(&slot_lock_);
         slot.rx_state.store(URMA_RX_STS_DATA_READY, std::memory_order_release);
         urma_sock->GetStatistics().UpdateStats(StatCounters::RX_PACKET_COUNT, 1);
@@ -1503,7 +1523,8 @@ Result UrmaRxOps::PostComposeReads(const SocketPtr &sock, uint64_t seq_no, UrmaS
         return UBS_ERROR;
     }
 
-    return FcTryPostReadChain(sock, slot);
+    /* COMPOSE is ungated on the receive side: no RX credit is charged for its READ chain. */
+    return FcTryPostReadChain(sock, slot, nullptr, false);
 }
 
 void UrmaRxOps::BuildComposeReadWrs(const SocketPtr &sock, const std::vector<ComposePtrSliceInfo> &ptr_slices,
