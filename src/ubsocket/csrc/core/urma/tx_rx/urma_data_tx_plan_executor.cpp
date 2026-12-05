@@ -43,9 +43,9 @@ void SetupComposeHead(UrmaMessageHead *head, uint64_t seq_no, size_t alloc_size,
 
 /* Inline idle-credit reclaim: ask the limiter for parked waiters whose park duration
  * exceeds the timeout, then credit each idle socket's ledger and release the park demand
- * to the pool. The per-socket ledger prevents a later ACK/teardown from double-releasing.
- * This avoids per-message inflight tracking entirely — zero hot-path overhead.
- * Caller holds BeginReclaimIdle. */
+ * to the pool. The per-socket reclaimed ledger prevents a later ACK/teardown from
+ * double-releasing. This path needs no per-message accounting - the in-flight ledger exists
+ * only for the error-path drain. Caller holds BeginReclaimIdle. */
 void ReclaimIdleSockets(UrmaFcTxCreditLimiter &limiter, uint64_t timeoutNs) noexcept
 {
     if (timeoutNs == 0) {
@@ -172,7 +172,11 @@ ssize_t DataTxPlanExecutor::Execute(const SocketPtr &sock, const TxPlan &plan, u
             }
             if (granted > 0) {
                 PROF_START(URMA_TX_FC_CHARGE_INFLIGHT);
-                urma_sock->ChargeTxInflight(charge);
+                /* Gate matches the ACK/teardown Enabled() check; otherwise the ledger counter
+                 * would only ever grow while the gate is off. */
+                if (limiter.Enabled()) {
+                    urma_sock->IncreaseTxInflight(charge);
+                }
                 PROF_END(URMA_TX_FC_CHARGE_INFLIGHT, true);
             }
             PROF_END(URMA_TX_FC_CHARGE, granted > 0);
@@ -201,7 +205,11 @@ ssize_t DataTxPlanExecutor::Execute(const SocketPtr &sock, const TxPlan &plan, u
              * will ever return its payload bytes. Refund the whole batch before unwinding;
              * a successfully posted batch returns > 0 and is released by its ACK. */
             if (charge != 0) {
-                limiter.ReleaseCredit(charge);
+                /* Claim from the ledger first, or the error/teardown drain releases it twice. */
+                const uint64_t claimed = urma_sock->DecreaseTxInflight(charge);
+                if (claimed != 0) {
+                    urma_sock->ReleaseTxCreditWithLedger(claimed, false);
+                }
             }
             return BytesWrittenOrError(committed);
         }
