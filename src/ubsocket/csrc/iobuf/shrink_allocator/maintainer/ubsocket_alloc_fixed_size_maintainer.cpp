@@ -11,6 +11,7 @@
 #include <sys/mman.h>
 
 #include "iobuf/shrink_allocator/gc/ubsocket_alloc_fixed_size_gc.h"
+#include "profiling/ubsocket_prof.h"
 
 namespace ock {
 namespace ubs {
@@ -289,8 +290,9 @@ Result Maintainer::ExpandMiniFromHighWater(FixedGlobalCache &gc) noexcept
     /* The remaining VA may be smaller than one block. */
     if (gc.space_.End() - cur < blockBytes || index >= gc.blocks_.size()) {
         pthread_spin_unlock(&gc.spinlock_aligned_);
-        UBS_VLOG_ERR("[IOBUF_POOL] Failed to expand block as run out of space, start 0x%lx-end 0x%lx, current 0x%lx",
-                     gc.space_.Start(), gc.space_.End(), cur);
+        UBS_VLOG_ERR_EVERY_SECOND(
+            "[IOBUF_POOL] Failed to expand block as run out of space, start 0x%lx-end 0x%lx, current 0x%lx",
+            gc.space_.Start(), gc.space_.End(), cur);
         return UBS_ERROR;
     }
     mp = &gc.blocks_[index];

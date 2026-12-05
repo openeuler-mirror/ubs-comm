@@ -118,9 +118,9 @@ ALWAYS_INLINE bool FixedThreadCache2::Allocate(uintptr_t &address) noexcept
     uint32_t allocated_count = 0;
     FixedMiniBlock *mini_block_from_gc = AllocateFromGC(batch_size_, allocated_count);
     if (UNLIKELY(mini_block_from_gc == nullptr || allocated_count < batch_size_)) {
-        UBS_VLOG_ERR("[IOBUF_POOL] Failed to allocate one batch with batch size(%u) from global cache, "
-                     "ret allocated_count is %u",
-                     batch_size_, allocated_count);
+        UBS_VLOG_ERR_EVERY_SECOND("[IOBUF_POOL] Failed to allocate one batch with batch size(%u) from global cache, "
+                                  "ret allocated_count is %u",
+                                  batch_size_, allocated_count);
         if (mini_block_from_gc != nullptr) {
             gc_->BatchFree(mini_block_from_gc, allocated_count);
         }
