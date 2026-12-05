@@ -96,7 +96,7 @@ int epoll_wait(int epfd, struct epoll_event *events, int maxevents, int timeout)
 | UBS_FC_TX_CREDIT_IDLE_TIMEOUT_MS | 发送侧信用空闲回收超时（毫秒）。当 `AcquireCredit` 拒绝（进程级字节池被在途 charge 钉死）且某 socket 的在途字节已超过此超时未收到任何 ACK 时，扫描线程会原子清零该 socket 的在途账本并将对应字节归还进程池，使健康连接恢复发送。per-socket ledger 保证后续迟到 ACK 不会重复归还。正常路径零开销，仅在 deny 路径触发。适用于对端 SIGKILL 等静默死亡场景（无 error CQE、ACK 永不到达）的停摆自愈。0 表示禁用。仅在 `UBS_FLOW_CONTROL=tx_fc` 或 `tx_rx_fc` 且 `UBS_FC_TX_CREDIT_BYTES`>0 时生效。 | [0, 60000]（0~60s） | 20 | 否 |
 | UBS_FC_STAT_ENABLE | 是否开启流控 slot-park KPI 计数（周期 stat dump 中的 flowControl 块）。关闭时 park/resume/wake 记账不执行，数据面零开销。 | 0, 1 | 0 | 否 |
 | UBS_INLINE_DATA_THRESHOLD | 大小包派发预算（字节，含 24B 消息头）：单笔 writev 总量 ≤ (值−24) 走 inline（WRITE_IN_BAND），否则走大包路径；默认 6144−24=6120。仅本端策略，无需两端一致。 | [256, 8192] | 6144 | 否 |
-| UBS_JFS_ERR_TIMEOUT | JFS 发送超时时间，创建 JFS 时作为 `jfs_cfg.err_timeout` 传入。开发调试项。 | [0, 31] | 17 | 否 |
+| UBS_JFS_ERR_TIMEOUT | JFS 发送超时时间，创建 JFS 时作为 `jfs_cfg.err_timeout` 传入。开发调试项。 | [0, 31] | 9 | 否 |
 | UBS_TX_MERGE_MAX_IOVCNT | merge 模式下 writev 的 iov 个数下限：iov 个数小于该值则跳过 merge，回退 threshold 原始流程。开发调试项。 | [1, 65536] | 8 | 否 |
 | UBS_RX_DATA_QUEUE_DEPTH | 每个 data jetty 的接收数据队列深度，即在其 jfr 上 post 的 recv 数据 WR 数。开发调试项。 | [1, 32768] | 2048 | 否 |
 | UBS_POLL_BATCH_SIZE | 聚合 poller 单轮 drain 时一次拉取的 CQE 数上限。开发调试项。 | [16, 256] | 32 | 否 |

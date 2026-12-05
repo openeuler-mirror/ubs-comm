@@ -1153,20 +1153,20 @@ void UrmaBackend::HandleErrorCqe(urma_cr_t *cr)
     switch (cr->status) {
         case URMA_CR_SUCCESS:
             break;
-        // switch route with client path cooling status 2/4/9
+        // switch route with client path cooling status 2/4/9/10
         case URMA_CR_LOC_LEN_ERR:
         case URMA_CR_LOC_ACCESS_ERR:
         case URMA_CR_ACK_TIMEOUT_ERR:
+        case URMA_CR_RNR_RETRY_CNT_EXC_ERR:
             TryBreakConnection(*urma_sock, *cr, true, seq_no);
             break;
-        // broken channel without path cooling status 1/3/5/6/7/8/10/11/14/15/16
+        // broken channel without path cooling status 1/3/5/6/7/8/11/14/15/16
         case URMA_CR_UNSUPPORTED_OPCODE_ERR:
         case URMA_CR_LOC_OPERATION_ERR:
         case URMA_CR_REM_RESP_LEN_ERR:
         case URMA_CR_REM_UNSUPPORTED_REQ_ERR:
         case URMA_CR_REM_OPERATION_ERR:
         case URMA_CR_REM_ACCESS_ABORT_ERR:
-        case URMA_CR_RNR_RETRY_CNT_EXC_ERR:
         case URMA_CR_WR_FLUSH_ERR:
         case URMA_CR_WR_UNHANDLED:
         case URMA_CR_LOC_DATA_POISON:
