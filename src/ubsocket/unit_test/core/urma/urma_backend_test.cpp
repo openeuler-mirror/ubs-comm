@@ -12,8 +12,10 @@
 #include <mockcpp/mockcpp.hpp>
 
 #include <cerrno>
+#include <chrono>
 #include <cstdlib>
 #include <cstring>
+#include <future>
 
 #include "common/ubsocket_lock.h"
 #include "jetty/urma_jetty_dedicated.h"
@@ -26,6 +28,7 @@
 #include "urma_io_buf_pool.h"
 #include "urma_jetty_path_pool.h"
 #include "urma_poller_agg.h"
+#include "urma_resource_reaper.h"
 #include "urma_socket.h"
 
 namespace ock {
@@ -158,6 +161,23 @@ protected:
     close_api savedClose_ = nullptr;
     dup3_api savedDup3_ = nullptr;
 };
+
+TEST(UrmaResourceReaperTest, SubmitDelayed_AllowsReadyTasksAndDrainsOnStop)
+{
+    std::promise<void> immediate;
+    std::promise<void> delayed;
+    auto immediateDone = immediate.get_future();
+    auto delayedDone = delayed.get_future();
+    UrmaResourceReaper reaper;
+    reaper.Start();
+    reaper.SubmitDelayed([&delayed] { delayed.set_value(); }, std::chrono::milliseconds(250));
+    reaper.Submit([&immediate] { immediate.set_value(); });
+
+    ASSERT_EQ(std::future_status::ready, immediateDone.wait_for(std::chrono::milliseconds(100)));
+    EXPECT_EQ(std::future_status::timeout, delayedDone.wait_for(std::chrono::milliseconds::zero()));
+    reaper.Stop();
+    EXPECT_EQ(std::future_status::ready, delayedDone.wait_for(std::chrono::milliseconds::zero()));
+}
 
 TEST_F(UrmaBackendTest, UrmaCore_InitFailureSuccessAndUninit)
 {
@@ -850,6 +870,7 @@ TEST_F(UrmaBackendTest, FullInitRunsAllUpperLayerStages)
 
     EXPECT_EQ(UBS_OK, backend_->Init(false));
     EXPECT_TRUE(backend_->inited_);
+    backend_->UnInit();
 }
 
 TEST_F(UrmaBackendTest, FullInitCleansUpForEveryFailedUpperLayerStage)

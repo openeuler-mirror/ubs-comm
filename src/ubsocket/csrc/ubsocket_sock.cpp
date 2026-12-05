@@ -94,7 +94,7 @@ UBS_API int UB_API_WRAP(close)(int fd)
         if (sock->Type() == SocketProtocol::TCP) {
             return LibcApi::close(fd);
         }
-        /* PostCloseToPeer 未接管 fd：入延迟链表，由 keepalive 线程超时后统一真正 close。
+        /* PostCloseToPeer 未接管 fd：入延迟链表，由资源回收线程超时后统一真正 close。
          * 此处必须 return，避免与延迟关闭形成双重 close（fd 复用后会误关其它连接）。 */
         sock->DeferClose();
 

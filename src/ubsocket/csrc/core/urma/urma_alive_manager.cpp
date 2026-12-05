@@ -125,10 +125,6 @@ void UrmaAliveManager::RunInThread()
                 [&](int fd, Socket *socket) { CheckSocket(socket, ubsocket_get_timeNs()); });
         }
 
-        const uint64_t now = ubsocket_get_timeNs();
-        const uint64_t timeout_ns = static_cast<uint64_t>(UrmaSetting::URMA_DEFER_CLOSE_TIMEOUT_SEC) * UBSOCKET_S_TO_NS;
-        SocketBase::RealCloseSocketBefore(now > timeout_ns ? now - timeout_ns : 0);
-
         // 刷新wait的超时时间
         clock_gettime(CLOCK_REALTIME, &exceptTime);
         UpdateTimespec(&exceptTime, mIntervalMs);
