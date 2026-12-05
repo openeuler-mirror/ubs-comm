@@ -162,6 +162,9 @@ public:
      * pool path). >0: writers borrow the whole chunk from the pool into a thread-local atomic
      * account and spend admissions with a conditional CAS on it. */
     static uint64_t UBS_FC_TX_CREDIT_SHARD_CHUNK;
+    /* Idle reclaim timeout (ms): when AcquireCredit denies and a socket has pending in-flight
+     * bytes with no ACK for longer than this, its TX credit is reclaimed to the pool. 0=disabled. */
+    static uint32_t UBS_FC_TX_CREDIT_IDLE_TIMEOUT_MS;
     /* setting for epoll handle mode */
     static EpollHandleMode UBS_EPOLL_MODE;
     static uint64_t UBS_BAD_UBPORT_TTL;

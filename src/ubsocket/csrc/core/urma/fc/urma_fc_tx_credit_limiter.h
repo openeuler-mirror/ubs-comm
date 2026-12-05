@@ -16,6 +16,7 @@
 #include <functional>
 #include <map>
 #include <mutex>
+#include <tuple>
 #include <utility>
 #include <vector>
 
@@ -47,7 +48,9 @@ namespace urma {
  * per-entry freshness so a stale wake can never match a newer registration. Wait table access is
  * under mutex_; notify runs unlocked.
  */
-class UrmaFcTxCreditLimiter : public FcLimiter, public LeakySingleton<UrmaFcTxCreditLimiter> {
+class UrmaFcTxCreditLimiter
+    : public FcLimiter
+    , public LeakySingleton<UrmaFcTxCreditLimiter> {
 public:
     /* Notify a socket that budget may be available; the hook validates (fd, sockGeneration) and a
      * non-zero return means the notification failed: the entry is put back with its original epoch
@@ -65,8 +68,11 @@ public:
      * (oversize pass-through). */
     uint64_t AcquireCredit(uint64_t wantBytes) noexcept;
 
-    /* Return bytes (ack: that message's payload; teardown: socket total) and wake waiters. */
-    void ReleaseCredit(uint64_t bytes) noexcept;
+    /* Return bytes (ack: that message's payload; teardown: socket total) and wake waiters.
+     * Returns the actual amount freed (clamped on underflow). fromReclaim=true suppresses
+     * the underflow error log: idle reclaim releases park demand (never acquired from the
+     * pool), so underflow is expected and not a bug. */
+    uint64_t ReleaseCredit(uint64_t bytes, bool fromReclaim = false) noexcept;
 
     /* Racy hint for Writable(): used_bytes_ + wantBytes <= limit_bytes_ (or empty oversize). */
     bool CanAcquire(uint64_t wantBytes = 1) const noexcept;
@@ -212,11 +218,37 @@ public:
     /* Ack-side release (poller/CQE thread): fetch_add this thread's release shard (private
      * cache line, zero global-line traffic); crossing releaseFoldThreshold_ folds once into
      * the pool with the matching wake. Threshold 0 folds every call (= the plain pool
-     * release baseline, the rollback switch). */
-    void ReleaseCreditEx(uint64_t bytes) noexcept;
+     * release baseline, the rollback switch). fromReclaim suppresses underflow error log
+     * when the release follows a ledger consume (reclaim previously released to pool). */
+    void ReleaseCreditEx(uint64_t bytes, bool fromReclaim = false) noexcept;
 
     /* Drain every writer account back into the pool (park-retry path). */
     void ShardReclaimAll() noexcept;
+
+    /* Single-writer guard for inline idle reclaim with rate-limiting: only one denier
+     * at a time runs the scan, and only if minIntervalNs has elapsed since the last
+     * attempt. Prevents deny storms from hammering the waiters_ lock on every message
+     * when no socket can possibly be idle yet. Must be paired with EndReclaimIdle(). */
+    bool BeginReclaimIdle(uint64_t minIntervalNs) noexcept;
+
+    void EndReclaimIdle() noexcept
+    {
+        reclaim_in_progress_.store(false, std::memory_order_release);
+    }
+
+    void IncIdleReclaimCount() noexcept
+    {
+        idleReclaimCount_.fetch_add(1, std::memory_order_relaxed);
+    }
+
+    uint64_t IdleReclaimCount() const noexcept
+    {
+        return idleReclaimCount_.load(std::memory_order_relaxed);
+    }
+
+    /* Collect (fd, sockGeneration, wantBytes) for parked waiters whose park duration
+     * exceeds timeoutNs. Called by idle reclaim under BeginReclaimIdle. */
+    void CollectIdleWaiters(uint64_t timeoutNs, std::vector<std::tuple<int, uint64_t, uint64_t>> &out) noexcept;
 
     /* Calling thread's account slot; -1 when the thread has no account. */
     int CurrentAccountSlot() const noexcept;
@@ -280,8 +312,7 @@ private:
      * full scan); an oversize waiter is only woken when nothing else matched and the pool is empty.
      * Callers invoke notify outside the lock. usedBytes is the pool state re-read under the lock
      * and decides whether an oversize waiter may run. */
-    void TakeMatchingWaitersLocked(uint64_t available, uint64_t usedBytes,
-                                   std::vector<WakeTarget> &targets) noexcept;
+    void TakeMatchingWaitersLocked(uint64_t available, uint64_t usedBytes, std::vector<WakeTarget> &targets) noexcept;
 
     /* Hot counters sit on separate cache lines from mutex_/waiters_ to keep the acquire CAS off
      * the slow-path line. enabled_/active_ come from FcLimiter. */
@@ -325,6 +356,11 @@ private:
     uint64_t releaseFoldThreshold_{0};
     std::atomic<uint64_t> releaseFoldCount_{0};
     std::atomic<uint64_t> releaseFoldBytes_{0};
+
+    /* Idle credit reclaim: single-writer guard (CAS) so concurrent deniers skip the scan. */
+    alignas(64) std::atomic<bool> reclaim_in_progress_{false};
+    std::atomic<uint64_t> last_reclaim_ns_{0};
+    std::atomic<uint64_t> idleReclaimCount_{0};
 
     /* Observation-only, benign races (lost samples) are acceptable: they never gate behaviour. */
     std::atomic<uint64_t> peak_used_{0};

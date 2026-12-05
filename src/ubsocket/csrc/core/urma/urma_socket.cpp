@@ -14,6 +14,7 @@
 #include <sys/eventfd.h>
 #include <sys/socket.h>
 #include <unistd.h>
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <cstring>
@@ -28,7 +29,6 @@
 #include "jetty/urma_jetty_pool_shared.h"
 #include "jetty/urma_jetty_types.h"
 #include "profiling/statistics/stat_data.h"
-#include "urma_socket_types.h"
 #include "tx_rx/urma_data_rx_ops.h"
 #include "tx_rx/urma_data_tx_ops.h"
 #include "under_api/dl_libc_api.h"
@@ -38,6 +38,7 @@
 #include "urma_resource_reaper.h"
 #include "urma_setting.h"
 #include "urma_socket.h"
+#include "urma_socket_types.h"
 
 namespace ock {
 namespace ubs {
@@ -159,9 +160,7 @@ static uint8_t NextFdGeneration(int fd) noexcept
     return g_fd_cqe_epochs[static_cast<uint32_t>(fd) & (kFdEpochTableSize - 1)].fetch_add(1, std::memory_order_relaxed);
 }
 
-UrmaSocket::UrmaSocket(int fd) noexcept
-    : SocketBase(fd, SocketProtocol::URMA),
-      cqe_generation_(NextFdGeneration(fd))
+UrmaSocket::UrmaSocket(int fd) noexcept : SocketBase(fd, SocketProtocol::URMA), cqe_generation_(NextFdGeneration(fd))
 {
     socket_flags = 0;
 
@@ -847,6 +846,7 @@ void ReleaseHeadBlockRefs(void *ctx, UrmaMessageHead *head, bool useReleaseShard
     const auto user_ctx = UnpackUserCtx(__atomic_load_n(&head->ms_ctx, __ATOMIC_ACQUIRE));
     if (user_ctx != 0 && user_ctx != URMA_INLINE_USER_CTX_SENTINEL) {
         auto *block_refs_ptr = reinterpret_cast<std::vector<BlockRef> *>(user_ctx);
+        auto *urma_sock = static_cast<UrmaSocket *>(ctx);
         const bool txFcOn = UrmaFcTxCreditLimiter::Instance().Enabled();
         uint64_t releasedBytes = 0;
         for (auto &block_ref : *block_refs_ptr) {
@@ -856,11 +856,12 @@ void ReleaseHeadBlockRefs(void *ctx, UrmaMessageHead *head, bool useReleaseShard
             block_ref.block->DecRef();
         }
         if (releasedBytes != 0) {
-            if (useReleaseShard) {
-                UrmaFcTxCreditLimiter::Instance().ReleaseCreditEx(releasedBytes);
-            } else {
-                UrmaFcTxCreditLimiter::Instance().ReleaseCredit(releasedBytes);
-            }
+            PROF_START(URMA_TX_FC_ACK);
+            urma_sock->ReleaseTxCreditWithLedger(releasedBytes, useReleaseShard);
+            PROF_START(URMA_TX_FC_ACK_INFLIGHT);
+            urma_sock->OnTxCreditAcked(releasedBytes);
+            PROF_END(URMA_TX_FC_ACK_INFLIGHT, true);
+            PROF_END(URMA_TX_FC_ACK, true);
         }
         delete block_refs_ptr;
     }
@@ -955,7 +956,54 @@ void UrmaSocket::ReleasePendingTxMsgs() noexcept
         pos += (msg_size + chunk - 1) / chunk * chunk;
     }
     if (txFcOn && reclaimedBytes != 0) {
-        UrmaFcTxCreditLimiter::Instance().ReleaseCredit(reclaimedBytes);
+        ReleaseTxCreditWithLedger(reclaimedBytes, false);
+    }
+}
+
+void UrmaSocket::ReleaseInFlightTxCredit() noexcept
+{
+    /* Dedicated send ring: walk the in-flight window and return each slot's block_ref
+     * lengths to the pool. Idempotent - the walk clears ms_ctx's in-flight flag, so a
+     * later re-entrance (UnInitialize) sees only idle/sentinel slots and returns. */
+    ReleasePendingTxMsgs();
+    /* Shared conn-buf: walk this socket's in-flight 4K pages through the same teardown
+     * sink the close path uses (ReleaseCloseHeadBlockRefs returns credit directly to the
+     * pool, not the CQE shard). Idempotent - OnSocketClose clears in_flight_, so the
+     * later UnInitialize re-entrance finds an empty set and is a no-op. The provider
+     * object itself is left intact: the socket may still receive late error CQEs that
+     * resolve via ResolveAck, and UnInitialize owns its final reset. */
+    if (TxBufValid()) {
+        InFlightReleaseSink sink{this, ReleaseCloseHeadBlockRefs};
+        tx_buf_provider_->OnSocketClose(sink);
+    }
+}
+
+void UrmaSocket::ReleaseTxCreditWithLedger(uint64_t bytes, bool useShard) noexcept
+{
+    if (bytes == 0) {
+        return;
+    }
+    bool consumedLedger = false;
+    int64_t ledger = tx_reclaimed_credit_.load(std::memory_order_relaxed);
+    while (ledger > 0) {
+        const int64_t consume = std::min(static_cast<int64_t>(bytes), ledger);
+        if (tx_reclaimed_credit_.compare_exchange_weak(ledger, ledger - consume, std::memory_order_relaxed,
+                                                       std::memory_order_relaxed)) {
+            bytes -= static_cast<uint64_t>(consume);
+            consumedLedger = true;
+            break;
+        }
+    }
+    if (bytes == 0) {
+        return;
+    }
+    /* If the ledger was consumed, reclaim previously released these bytes to the pool and other
+     * writers may have spent them, so the remaining release can underflow. This is expected (the
+     * clamp preserves accounting correctness), so suppress the error log. */
+    if (useShard) {
+        UrmaFcTxCreditLimiter::Instance().ReleaseCreditEx(bytes, consumedLedger);
+    } else {
+        UrmaFcTxCreditLimiter::Instance().ReleaseCredit(bytes, consumedLedger);
     }
 }
 
@@ -1069,7 +1117,12 @@ void UrmaSocket::HandlePostWrite(const WriteImmData &imm)
             for (auto &block_ref : *block_refs_ptr) {
                 releasedBytes += block_ref.length;
             }
-            UrmaFcTxCreditLimiter::Instance().ReleaseCreditEx(releasedBytes);
+            PROF_START(URMA_TX_FC_ACK);
+            ReleaseTxCreditWithLedger(releasedBytes, true);
+            PROF_START(URMA_TX_FC_ACK_INFLIGHT);
+            OnTxCreditAcked(releasedBytes);
+            PROF_END(URMA_TX_FC_ACK_INFLIGHT, true);
+            PROF_END(URMA_TX_FC_ACK, true);
         }
         for (auto &block_ref : *block_refs_ptr) {
             block_ref.block->DecRef();

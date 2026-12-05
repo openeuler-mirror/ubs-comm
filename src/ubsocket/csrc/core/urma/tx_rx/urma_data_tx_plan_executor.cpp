@@ -13,7 +13,11 @@
 #include <algorithm>
 #include <cstring>
 #include <new>
+#include <tuple>
+#include <vector>
 
+#include "common/ubsocket_set.h"
+#include "fc/urma_fc_tx_credit_limiter.h"
 #include "urma_backend.h"
 #include "urma_data_tx_ops.h"
 #include "urma_data_tx_preprocess.h"
@@ -35,6 +39,58 @@ void SetupComposeHead(UrmaMessageHead *head, uint64_t seq_no, size_t alloc_size,
     head->ms_ctx = PackMessageSizeUserCtx(static_cast<uint32_t>(alloc_size), 0);
     head->data_count = static_cast<uint32_t>(slice_count);
     head->first_slice_type = COMPOSE_SLICE_DATA;
+}
+
+/* Inline idle-credit reclaim: ask the limiter for parked waiters whose park duration
+ * exceeds the timeout, then credit each idle socket's ledger and release the park demand
+ * to the pool. The per-socket ledger prevents a later ACK/teardown from double-releasing.
+ * This avoids per-message inflight tracking entirely — zero hot-path overhead.
+ * Caller holds BeginReclaimIdle. */
+void ReclaimIdleSockets(UrmaFcTxCreditLimiter &limiter, uint64_t timeoutNs) noexcept
+{
+    if (timeoutNs == 0) {
+        return;
+    }
+    /* thread_local: first call reserves 1024, later calls clear() keeps capacity (no realloc
+     * under mutex_). 40K-connection peak touches realloc only once per thread. */
+    thread_local std::vector<std::tuple<int, uint64_t, uint64_t>> idleWaiters;
+    idleWaiters.clear();
+    if (idleWaiters.capacity() < 1024) {
+        idleWaiters.reserve(1024);
+    }
+    limiter.CollectIdleWaiters(timeoutNs, idleWaiters);
+    if (idleWaiters.empty()) {
+        return;
+    }
+    auto &socketSet = ArraySet<Socket>::GetInstance();
+    for (const auto &entry : idleWaiters) {
+        const int fd = std::get<0>(entry);
+        const uint64_t generation = std::get<1>(entry);
+        const uint64_t wantBytes = std::get<2>(entry);
+        if (wantBytes == 0) {
+            continue;
+        }
+        SocketPtr sock = socketSet.GetItem(fd);
+        if (sock == nullptr || sock->Type() != SocketProtocol::URMA) {
+            continue;
+        }
+        auto *s = RefStaticCastToRaw<UrmaSocket, Socket>(sock.Get());
+        if (s->SockGeneration() != generation) {
+            continue;
+        }
+        /* Release to pool first, then credit ledger with the ACTUAL freed amount (not wantBytes).
+         * The park demand was never acquired from the pool, so underflow is expected: ReleaseCredit
+         * clamps to 0 and returns the real freed amount. Crediting the ledger with wantBytes would
+         * over-credit it and absorb future ACKs that should return to the pool. */
+        const uint64_t actualReleased = limiter.ReleaseCredit(wantBytes, true);
+        if (actualReleased == 0) {
+            continue;
+        }
+        s->ReclaimIdleCredit(actualReleased);
+        limiter.IncIdleReclaimCount();
+        UBS_VLOG_WARN("idle credit reclaim: fd=%d want=%llu released=%llu", fd,
+                      static_cast<unsigned long long>(wantBytes), static_cast<unsigned long long>(actualReleased));
+    }
 }
 
 /* POSIX: once bytes are committed, report them instead of the failure. */
@@ -77,6 +133,10 @@ ssize_t DataTxPlanExecutor::Execute(const SocketPtr &sock, const TxPlan &plan, u
 #endif
 
     size_t committed = 0;
+    /* Idle reclaim rate-limit interval: same as the idle timeout — no socket can be idle
+     * before this elapses, so re-checking within the window is pure overhead. */
+    const uint32_t idleTimeoutMs = UrmaSetting::UBS_FC_TX_CREDIT_IDLE_TIMEOUT_MS;
+    const uint64_t timeoutNs = static_cast<uint64_t>(idleTimeoutMs) * UBSOCKET_MS_TO_NS;
     /* First batch starts at 0, each later batch starts at the previous end_pos; intervals index
      * the valid-iov list */
     int start_pos = 0;
@@ -88,22 +148,40 @@ ssize_t DataTxPlanExecutor::Execute(const SocketPtr &sock, const TxPlan &plan, u
         const int count = batch.end_pos - start_pos;
         const uint64_t charge = CreditBytesOf(batch, iov + start_pos, count);
         if (charge != 0) {
+            PROF_START(URMA_TX_FC_CHARGE);
             uint64_t granted = limiter.AcquireCredit(charge);
             if (granted == 0) {
+                UBS_VLOG_INFO_EVERY_MINUTE("tx flow contrl trigger");
                 /* Park then re-check: registration (with this batch's demand) makes the socket
                  * eligible for the next matching wake-up. Two-tier reclaim before the retry -
                  * writer account residuals fold back, release shards drain - leaves the pool
                  * view exact (the crux of the tiered-shard wiring). */
+                PROF_START(URMA_TX_FC_DENY);
                 const uint64_t epoch = limiter.ParkSocket(sock->Fd(), urma_sock->SockGeneration(), charge);
                 limiter.ShardReclaimAll();
                 granted = limiter.AcquireCredit(charge);
+                if (granted == 0 && limiter.BeginReclaimIdle(timeoutNs)) {
+                    PROF_START(URMA_TX_FC_RECLAIM_SCAN);
+                    ReclaimIdleSockets(limiter, timeoutNs);
+                    PROF_END(URMA_TX_FC_RECLAIM_SCAN, true);
+                    limiter.EndReclaimIdle();
+                    granted = limiter.AcquireCredit(charge);
+                }
+                PROF_END(URMA_TX_FC_DENY, granted > 0);
                 if (granted == 0) {
                     /* Keep the registration (the socket close path removes it) and stop here. */
                     credit_denied = true;
+                    PROF_END(URMA_TX_FC_CHARGE, false);
                     break;
                 }
                 limiter.UnparkSocketIfEpoch(sock->Fd(), urma_sock->SockGeneration(), epoch);
             }
+            if (granted > 0) {
+                PROF_START(URMA_TX_FC_CHARGE_INFLIGHT);
+                urma_sock->ChargeTxInflight(charge);
+                PROF_END(URMA_TX_FC_CHARGE_INFLIGHT, true);
+            }
+            PROF_END(URMA_TX_FC_CHARGE, granted > 0);
         }
 
         ssize_t ret = -1;

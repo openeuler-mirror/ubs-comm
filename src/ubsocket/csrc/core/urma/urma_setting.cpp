@@ -66,6 +66,7 @@ const char *FlowControlModeToStr(FlowControlMode mode)
 #define ENV_UBS_FC_TX_CREDIT_BYTES "UBS_FC_TX_CREDIT_BYTES"
 #define ENV_UBS_FC_TX_CREDIT_SHARD_CHUNK "UBS_FC_TX_CREDIT_SHARD_CHUNK"
 #define ENV_UBS_POLLER_SPIN_US "UBS_POLLER_SPIN_US"
+#define ENV_UBS_FC_TX_CREDIT_IDLE_TIMEOUT_MS "UBS_FC_TX_CREDIT_IDLE_TIMEOUT_MS"
 
 std::string UrmaSetting::UBS_DEV_NAME = "";
 std::string UrmaSetting::UBS_DEV_EID;
@@ -140,6 +141,7 @@ bool UrmaSetting::UBS_FC_STAT_ENABLE = false;
 uint64_t UrmaSetting::UBS_FC_TX_CREDIT_BYTES = 8388608;
 /* Pre-borrow shard chunk in bytes: default 512KB; 0=disabled (global pool admission). */
 uint64_t UrmaSetting::UBS_FC_TX_CREDIT_SHARD_CHUNK = 512 * 1024;
+uint32_t UrmaSetting::UBS_FC_TX_CREDIT_IDLE_TIMEOUT_MS = 20;
 EpollHandleMode UrmaSetting::UBS_EPOLL_MODE = POLLER;
 UrmaJettyType UrmaSetting::UBS_JETTY_POOL_MODE =
     JETTY_TYPE_SHARED;                                      /* env "dedicated" | "shared", RC forces dedicated */
@@ -235,6 +237,7 @@ void UrmaSetting::AddRules()
                                {ENV_UBS_FC_STAT_ENABLE, false, 0, 1},
                                {ENV_UBS_FC_TX_CREDIT_BYTES, false, 0, 1024L * 1024 * 1024},
                                {ENV_UBS_FC_TX_CREDIT_SHARD_CHUNK, false, 0, 1024L * 1024 * 1024},
+                               {ENV_UBS_FC_TX_CREDIT_IDLE_TIMEOUT_MS, false, 0, 60000},
                                {ENV_UBS_TX_MERGE_MAX_IOVCNT, false, 1, 65536},
                                {ENV_URMA_JETTY_POOL_SHARED_TX_COUNT, false, 1, SHARED_TX_COUNT_MAX},
                                {ENV_URMA_JETTY_POOL_SHARED_RX_COUNT, false, 4, SHARED_RX_COUNT_MAX},
@@ -364,6 +367,9 @@ Result UrmaSetting::LoadEnv()
     }
     if (GS::GetEnvAndValidate(ENV_UBS_FC_TX_CREDIT_SHARD_CHUNK, int64_env_value)) {
         UBS_FC_TX_CREDIT_SHARD_CHUNK = static_cast<uint64_t>(int64_env_value);
+    }
+    if (GS::GetEnvAndValidate(ENV_UBS_FC_TX_CREDIT_IDLE_TIMEOUT_MS, int64_env_value)) {
+        UBS_FC_TX_CREDIT_IDLE_TIMEOUT_MS = static_cast<uint32_t>(int64_env_value);
     }
     if (GS::GetEnvAndValidate(ENV_URMA_BUF_DIRECT_INIT_SIZE_MB, int64_env_value)) {
         UBS_BUF_DIRECT_INIT_SIZE_MB = static_cast<uint16_t>(int64_env_value);

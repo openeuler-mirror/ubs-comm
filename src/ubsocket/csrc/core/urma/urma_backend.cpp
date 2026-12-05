@@ -12,6 +12,7 @@
 
 #include "fc/urma_fc_event_adapter.h"
 #include "fc/urma_fc_rx_credit_limiter.h"
+#include "fc/urma_fc_tx_credit_limiter.h"
 #include "iobuf/shrink_allocator/ubsocket_alloc_fixed_size_config.h"
 #include "jetty/urma_jetty_pool_abstract.h"
 #include "jetty/urma_jetty_pool_shared.h"
@@ -996,6 +997,15 @@ void UrmaBackend::TryBreakConnection(UrmaSocket &sock, const urma_cr_t &cr, bool
         LibcApi::shutdown(sock.Fd(), SHUT_RD);
     }
     sock.NotifySocketReadable();
+    /* Break the TX-credit deadlock: a broken socket's in-flight PRE_WRITE charges will
+     * never be ACKed. Release them now so the process-level TX pool refills and parked
+     * writers on healthy sockets can resume. Idempotent with HandleErrorCqe's per-type
+     * release above (which runs first for sender-side error CQEs) and with the eventual
+     * UnInitialize. Gated by the TX limiter switch to avoid touching the singleton on the
+     * common path where tx_fc is off. */
+    if (UrmaFcTxCreditLimiter::Instance().Enabled()) {
+        sock.ReleaseInFlightTxCredit();
+    }
     UBS_SLOG_ERR("An URMA completion error broke this connection and left the socket BROKEN so later I/O returns "
                  "EPIPE; check peer/link health and whether path cooling or reconnect is expected. ( "
                  << sock.LogInfo() << ", status=" << static_cast<unsigned>(cr.status) << ", seq_no=" << seq_show
@@ -1093,6 +1103,13 @@ void UrmaBackend::HandleErrorCqe(urma_cr_t *cr)
         } else if (cr_context.type == CTRL_DATA_INLINE) {
             /* A failed shared small-IO SEND will not produce a success CQE; return its 4K page now. */
             urma_sock->ReleaseInlineSendBuf(static_cast<uint32_t>(cr_context.seq_no));
+        } else if (cr_context.type == CTRL_DATA_REQUEST) {
+            /* PRE_WRITE / PRE_WRITE_COMPOSE sender CQE flushed: the ACK will never arrive, so
+             * return this socket's in-flight TX byte charge now. Without this the killed-peer
+             * deadlock pins the process-level pool until UnInitialize (which never runs while
+             * every writer is parked). Bulk-release is idempotent; the subsequent
+             * TryBreakConnection below re-confirms and tops up any residual. */
+            urma_sock->ReleaseInFlightTxCredit();
         }
     }
 

@@ -105,10 +105,12 @@ ssize_t UrmaTxOps::WriteVOnce(const SocketPtr &sock, const struct iovec *iov, in
     }
 
     /* 对端已终结 (收到 CLOSE / 连接级错误) — 对端传输资源随后销毁, 写不可达, 立即 EPIPE。
-     * 不单独依赖 IsClosed()(HUP 位) 间接判断, 避免 HUP 注入源变化时此处静默失效; IsClosed() 作为兜底保留。 */
+     * 不单独依赖 IsClosed()(HUP 位) 间接判断, 避免 HUP 注入源变化时此处静默失效; IsClosed() 作为兜底保留。
+     * SOCK_STAT_BROKEN: 连接级错误 CQE 已由 TryBreakConnection/HandleErrorCqe 归还了在途 TX 信用;
+     * 此处阻断新 charge 否则 Broken socket 仍会扣进程级池子, 重新触发死锁。 */
     auto *urma_sock = RefStaticCastToRaw<UrmaSocket>(sock);
-    if (UNLIKELY(urma_sock->State() == SOCK_STAT_CLOSE || urma_sock->IsPeerClosed() || urma_sock->IsPeerReset() ||
-                 urma_sock->IsClosed())) {
+    if (UNLIKELY(urma_sock->State() == SOCK_STAT_CLOSE || urma_sock->State() == SOCK_STAT_BROKEN ||
+                 urma_sock->IsPeerClosed() || urma_sock->IsPeerReset() || urma_sock->IsClosed())) {
         if (UNLIKELY(urma_sock->IsPeerReset())) {
             /* 连接级错误 CQE：异常断开，保留 ERR */
             UBS_SLOG_ERR("writev was attempted on a peer-reset URMA socket so the write fails with EPIPE; check "
