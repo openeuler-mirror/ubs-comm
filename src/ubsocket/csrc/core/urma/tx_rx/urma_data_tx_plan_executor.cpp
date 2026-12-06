@@ -313,8 +313,7 @@ ssize_t DataTxPlanExecutor::WriteInline(const SocketPtr &sock, const struct iove
                      << urma_sock->LogInfo() << " )");
     }
     PROF_START(URMA_INLINE_POST);
-    auto urma_ret =
-        urma_sock->jetty_->PostWriteImm(rw, user_ctx, seq_no % (urma_sock->CalcJfsDepth() / 4) == 0 ? 1 : 0);
+    const auto urma_ret = urma_sock->PostTrackedWrite(rw, user_ctx, seq_no);
     PROF_END(URMA_INLINE_POST, urma_ret == URMA_SUCCESS);
     UBS_VLOG_TRACE("urma_socket_message: socket(%d) send req write_imm(%u:%u) seq(%lu) return(%d)", sock->Fd(),
                    static_cast<unsigned>(imm_data.ubsocket.opcode),
@@ -438,8 +437,7 @@ ssize_t DataTxPlanExecutor::WriteZeroCopy(const SocketPtr &sock, const struct io
     __atomic_store_n(&head->ms_ctx,
                      PackMessageSizeUserCtx(head->message_size, reinterpret_cast<uintptr_t>(block_refs_ptr)),
                      __ATOMIC_RELEASE);
-    auto urma_ret =
-        urma_sock->jetty_->PostWriteImm(rw, user_ctx, seq_no % (urma_sock->CalcJfsDepth() / 4) == 0 ? 1 : 0);
+    const auto urma_ret = urma_sock->PostTrackedWrite(rw, user_ctx, seq_no);
     UBS_VLOG_TRACE("urma_socket_message: socket(%d) send req write_imm(%u:%u) seq(%lu) return(%d)", sock->Fd(),
                    static_cast<unsigned>(imm_data.ubsocket.opcode),
                    static_cast<unsigned>(imm_data.ubsocket.buffer_offset),
@@ -675,7 +673,10 @@ bool DataTxPlanExecutor::PostImmWithBuf(const SocketPtr &sock, SendBufRef &ref, 
     const auto cqe_type = inlineCqe ? CTRL_DATA_INLINE : CTRL_DATA_REQUEST;
     const auto cqe_payload = inlineCqe ? ref.buf_id : seqNo;
     const auto user_ctx = SenderCRContext{cqe_type, cqe_payload, ops_.fd_, urma_sock->CqeGeneration()}.value;
-    return urma_sock->Jetty()->PostSendImmWithBuf(wr, user_ctx, completeEnable) == URMA_SUCCESS;
+    const auto post = [&] {
+        return urma_sock->Jetty()->PostSendImmWithBuf(wr, user_ctx, completeEnable);
+    };
+    return urma_sock->PostTrackedData(post, !inlineCqe) == URMA_SUCCESS;
 }
 
 ssize_t DataTxPlanExecutor::SendInlineShared(const SocketPtr &sock, const struct iovec *iov, int iovcnt,

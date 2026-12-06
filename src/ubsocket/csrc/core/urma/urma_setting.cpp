@@ -17,6 +17,8 @@ namespace ubs {
 namespace urma {
 
 namespace {
+constexpr uint32_t DEFAULT_TX_ACK_TIMEOUT_MS = 1000;
+
 const char *FlowControlModeToStr(FlowControlMode mode)
 {
     switch (mode) {
@@ -67,6 +69,7 @@ const char *FlowControlModeToStr(FlowControlMode mode)
 #define ENV_UBS_FC_TX_CREDIT_SHARD_CHUNK "UBS_FC_TX_CREDIT_SHARD_CHUNK"
 #define ENV_UBS_POLLER_SPIN_US "UBS_POLLER_SPIN_US"
 #define ENV_UBS_FC_TX_CREDIT_IDLE_TIMEOUT_MS "UBS_FC_TX_CREDIT_IDLE_TIMEOUT_MS"
+#define ENV_UBS_TX_ACK_TIMEOUT_MS "UBS_TX_ACK_TIMEOUT_MS"
 
 std::string UrmaSetting::UBS_DEV_NAME = "";
 std::string UrmaSetting::UBS_DEV_EID;
@@ -93,6 +96,7 @@ uint32_t UrmaSetting::UBS_BUF_DIRECT_INIT_SIZE_MB = 64;
 uint64_t UrmaSetting::UBS_BAD_UBPORT_TTL = 300;
 uint64_t UrmaSetting::UBS_PATH_COOLING_TTL = 300;
 uint32_t UrmaSetting::UBS_KEEPALIVE_TIME = 0;
+uint32_t UrmaSetting::UBS_TX_ACK_TIMEOUT_MS = DEFAULT_TX_ACK_TIMEOUT_MS;
 uint32_t UrmaSetting::UBS_KEEPALIVE_INTVL = 0;
 uint32_t UrmaSetting::UBS_KEEPALIVE_PROBES = 1;
 
@@ -238,6 +242,7 @@ void UrmaSetting::AddRules()
                                {ENV_UBS_FC_TX_CREDIT_BYTES, false, 0, 1024L * 1024 * 1024},
                                {ENV_UBS_FC_TX_CREDIT_SHARD_CHUNK, false, 0, 1024L * 1024 * 1024},
                                {ENV_UBS_FC_TX_CREDIT_IDLE_TIMEOUT_MS, false, 0, 60000},
+                               {ENV_UBS_TX_ACK_TIMEOUT_MS, false, 0, UINT32_MAX},
                                {ENV_UBS_TX_MERGE_MAX_IOVCNT, false, 1, 65536},
                                {ENV_URMA_JETTY_POOL_SHARED_TX_COUNT, false, 1, SHARED_TX_COUNT_MAX},
                                {ENV_URMA_JETTY_POOL_SHARED_RX_COUNT, false, 4, SHARED_RX_COUNT_MAX},
@@ -371,6 +376,9 @@ Result UrmaSetting::LoadEnv()
     if (GS::GetEnvAndValidate(ENV_UBS_FC_TX_CREDIT_IDLE_TIMEOUT_MS, int64_env_value)) {
         UBS_FC_TX_CREDIT_IDLE_TIMEOUT_MS = static_cast<uint32_t>(int64_env_value);
     }
+    UBS_TX_ACK_TIMEOUT_MS = GS::GetEnvAndValidate(ENV_UBS_TX_ACK_TIMEOUT_MS, int64_env_value) ?
+                                static_cast<uint32_t>(int64_env_value) :
+                                DEFAULT_TX_ACK_TIMEOUT_MS;
     if (GS::GetEnvAndValidate(ENV_URMA_BUF_DIRECT_INIT_SIZE_MB, int64_env_value)) {
         UBS_BUF_DIRECT_INIT_SIZE_MB = static_cast<uint16_t>(int64_env_value);
     }

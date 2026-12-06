@@ -1093,6 +1093,46 @@ UrmaMessageHead *UrmaSocket::ValidateAckSlot(const WriteImmData &imm, bool expec
     return head;
 }
 
+bool UrmaSocket::CanMonitorTxAck() noexcept
+{
+    const auto state = State();
+    return IsBindRemote() && state != SOCK_STAT_CLOSE && state != SOCK_STAT_BROKEN && !IsPeerClosed() && !IsPeerReset() &&
+           local_close_.load(std::memory_order_acquire) != LocalCloseState::SHUT_RDWR;
+}
+
+bool UrmaSocket::TryMarkTxAckBroken() noexcept
+{
+    (void)pthread_spin_lock(&connect_state_lock_);
+    const bool established = state_ == SOCK_STAT_ESTABLISHED;
+    if (established) {
+        state_ = SOCK_STAT_BROKEN;
+    }
+    (void)pthread_spin_unlock(&connect_state_lock_);
+    return established;
+}
+
+void UrmaSocket::RecordLastTxTime() noexcept
+{
+    auto &timer = tx_ack_timer_;
+    if (timer.tx_inflight_count_.load(std::memory_order_acquire) == 0) {
+        return;
+    }
+    timer.tx_last_time_.store(ubsocket_get_timeNs(), std::memory_order_relaxed);
+    if (!timer.tx_timer_added_.load(std::memory_order_relaxed)) {
+        PeriodicManager::Instance().Register(*this);
+    }
+}
+
+void UrmaSocket::OnDataAck() noexcept
+{
+    if (!TracksTxAck()) {
+        return;
+    }
+    auto &timer = tx_ack_timer_;
+    timer.tx_ack_time_.store(ubsocket_get_timeNs(), std::memory_order_relaxed);
+    timer.tx_inflight_count_.fetch_sub(1, std::memory_order_release);
+}
+
 void UrmaSocket::HandlePostWrite(const WriteImmData &imm)
 {
     PROF_START(URMA_LARGE_ACK_PROC);
@@ -1115,6 +1155,7 @@ void UrmaSocket::HandlePostWrite(const WriteImmData &imm)
             PROF_RECORD(URMA_FULL_IO_LARGE, ubsocket_get_timeNs() - trace_time, true);
         }
         ReleaseAckHeadBlockRefs(this, slot.head, releaseCredit);
+        OnDataAck();
         tx_buf_provider_->ReleaseOnAck(slot);
         NotifyWritable();
         PROF_END(URMA_LARGE_ACK_PROC, true);
@@ -1167,6 +1208,7 @@ void UrmaSocket::HandlePostWrite(const WriteImmData &imm)
     __atomic_fetch_and(&head->ms_ctx, URMA_MS_CTX_SIZE_MASK, __ATOMIC_RELAXED);
     if (send_buf_ != nullptr && head->message_size > 0) {
         const uint64_t send_offset = reinterpret_cast<uintptr_t>(head) - send_buf_addr_;
+        OnDataAck();
         send_buf_->Release(send_offset, head->message_size);
         NotifyWritable(); /* wake blocking writev waiters */
     }
@@ -1233,6 +1275,9 @@ void UrmaSocket::HandleWriteInBandAck(const WriteImmData &imm)
             PROF_RECORD(URMA_FULL_IO_INLINE, ubsocket_get_timeNs() - trace_time, true);
         }
         __atomic_fetch_and(&slot.head->ms_ctx, URMA_MS_CTX_SIZE_MASK, __ATOMIC_RELAXED);
+        if (!InlineCqeReleaseEnabled()) {
+            OnDataAck();
+        }
         tx_buf_provider_->ReleaseOnAck(slot);
         NotifyWritable();
         PROF_END(URMA_INLINE_ACK_PROC, true);
@@ -1261,6 +1306,7 @@ void UrmaSocket::HandleWriteInBandAck(const WriteImmData &imm)
     __atomic_fetch_and(&head->ms_ctx, URMA_MS_CTX_SIZE_MASK, __ATOMIC_RELAXED);
     if (send_buf_ != nullptr && head->message_size > 0) {
         const uint64_t send_offset = reinterpret_cast<uintptr_t>(head) - send_buf_addr_;
+        OnDataAck();
         send_buf_->Release(send_offset, head->message_size);
         NotifyWritable(); /* wake blocking writev waiters */
     }

@@ -43,6 +43,7 @@ public:
 public:
     Result Init(bool initUrmaOnly = false) noexcept;
     void UnInit() noexcept;
+    void StopTxAckTimer() noexcept;
 
     void SetLogLevel(int level) noexcept;
 

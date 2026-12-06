@@ -432,6 +432,11 @@ TEST_F(UrmaTxOpsTest, WriteV_MultiSmallIov_TotalOverThreshold_SplitIntoOrderedIn
 {
     UrmaTxOps tx(TEST_FD);
     auto sock = MakeTestSocket();
+    auto *urmaSock = RefStaticCastToRaw<UrmaSocket>(sock);
+    const auto oldAckTimeout = UrmaSetting::UBS_TX_ACK_TIMEOUT_MS;
+    auto restoreAckTimeout = MakeScopeExit([oldAckTimeout] { UrmaSetting::UBS_TX_ACK_TIMEOUT_MS = oldAckTimeout; });
+    UrmaSetting::UBS_TX_ACK_TIMEOUT_MS = 1000;
+    urmaSock->create_type_ = SOCK_CREATE_TYPE_CONNECT;
     UrmaApi::urma_post_jetty_send_wr_ptr = MockPostSendWrRecordMsgs;
 
     const size_t len1 = 1500;
@@ -449,6 +454,8 @@ TEST_F(UrmaTxOpsTest, WriteV_MultiSmallIov_TotalOverThreshold_SplitIntoOrderedIn
     uint32_t flags = UBS_IO_FLAG_USE_BRPC_BLOCK;
     auto ret = tx.WriteV(sock, iov, 2, flags);
     EXPECT_EQ(static_cast<ssize_t>(len1 + len2), ret);
+    EXPECT_EQ(2U, urmaSock->tx_ack_timer_.tx_inflight_count_.load());
+    EXPECT_GT(urmaSock->tx_ack_timer_.tx_last_time_.load(), 0U);
 
     /* 两条 inline post, 各携带一个 iov 的 payload, 顺序与 iov 一致 */
     ASSERT_EQ(2U, g_postedMsgs.size());
@@ -461,6 +468,27 @@ TEST_F(UrmaTxOpsTest, WriteV_MultiSmallIov_TotalOverThreshold_SplitIntoOrderedIn
     EXPECT_EQ(0, memcmp(ctrl1->small_io.data, data1, len1));
     auto *ctrl2 = reinterpret_cast<UrmaCtrlMessage *>(g_send_buf + ctrl1->head.message_size);
     EXPECT_EQ(0, memcmp(ctrl2->small_io.data, data2, len2));
+}
+
+TEST_F(UrmaTxOpsTest, WriteV_SecondInlinePostFails_RecordsSuccessfulPrefix)
+{
+    UrmaTxOps tx(TEST_FD);
+    auto sock = MakeTestSocket();
+    auto *urmaSock = RefStaticCastToRaw<UrmaSocket>(sock);
+    const auto oldAckTimeout = UrmaSetting::UBS_TX_ACK_TIMEOUT_MS;
+    auto restoreAckTimeout = MakeScopeExit([oldAckTimeout] { UrmaSetting::UBS_TX_ACK_TIMEOUT_MS = oldAckTimeout; });
+    UrmaSetting::UBS_TX_ACK_TIMEOUT_MS = 1000;
+    urmaSock->create_type_ = SOCK_CREATE_TYPE_CONNECT;
+    UrmaApi::urma_post_jetty_send_wr_ptr = [](urma_jetty_t *jetty, urma_jfs_wr_t *wr, urma_jfs_wr_t **badWr) {
+        return g_postedMsgs.empty() ? MockPostSendWrRecordMsgs(jetty, wr, badWr) : URMA_FAIL;
+    };
+
+    char first[1500]{};
+    char second[1500]{};
+    struct iovec iov[] = {{first, sizeof(first)}, {second, sizeof(second)}};
+    EXPECT_EQ(static_cast<ssize_t>(sizeof(first)), tx.WriteV(sock, iov, 2, 0));
+    EXPECT_EQ(1U, urmaSock->tx_ack_timer_.tx_inflight_count_.load());
+    EXPECT_GT(urmaSock->tx_ack_timer_.tx_last_time_.load(), 0U);
 }
 
 /* 2×4096B (单 iov 超阈值, 未过大包累积阈值): 合并为一条 PRE_WRITE ctrl 消息(2 个描述符) */

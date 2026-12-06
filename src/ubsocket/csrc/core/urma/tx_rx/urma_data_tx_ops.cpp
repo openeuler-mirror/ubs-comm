@@ -142,6 +142,9 @@ ssize_t UrmaTxOps::WriteVOnce(const SocketPtr &sock, const struct iovec *iov, in
     const ssize_t ret = executor.Execute(sock, plan, flags, credit_denied);
 
     if (ret > 0) {
+        if (UNLIKELY(urma_sock->TracksTxAck())) {
+            urma_sock->RecordLastTxTime();
+        }
         urma_sock->GetStatistics().UpdateStats(StatCounters::TX_BYTE_COUNT, ret);
     } else if (ret == 0 && credit_denied) {
         /* Nothing committed: the plan opens with a credit-requiring batch. The socket is parked
@@ -265,7 +268,7 @@ ssize_t UrmaTxOps::FinishComposeSend(const SocketPtr &sock, UrmaSocket *urma_soc
                      << ", len=" << rw.dst.sge->len << ", user_ctx=0x" << std::hex << user_ctx << std::dec << ", "
                      << urma_sock->LogInfo() << " )");
     }
-    auto ret = urma_sock->jetty_->PostWriteImm(rw, user_ctx, seq_no % (urma_sock->CalcJfsDepth() / 4) == 0 ? 1 : 0);
+    const auto ret = urma_sock->PostTrackedWrite(rw, user_ctx, seq_no);
     if (UNLIKELY(ret != URMA_SUCCESS)) {
         /* Post failure never produces an ack: clear the in-flight flag before Release so
          * a stale pointer left after slot reuse cannot be misjudged by a later ack */
