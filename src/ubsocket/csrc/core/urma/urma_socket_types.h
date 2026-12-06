@@ -456,6 +456,7 @@ struct UrmaSockBufInfo {
  * or the conn-buf handshake semantics change. The exchange is struct-sized, so a version
  * mismatch is rejected before any of the new fields are consumed. */
 constexpr uint32_t URMA_EXCHANGE_VERSION = 2;
+constexpr uint32_t URMA_EXCHANGE_DEGRADE_SENTINEL = URMA_EXCHANGE_VERSION + 1;
 constexpr uint32_t UBS_CONN_BUF_CAP_SHARED = 1U << 0;
 /* Shared small IO releases its 4K send_buf from the sender SEND completion CQE. Peers that do not
  * advertise this bit keep the legacy WRITE_IN_BAND_ACK release path. */
