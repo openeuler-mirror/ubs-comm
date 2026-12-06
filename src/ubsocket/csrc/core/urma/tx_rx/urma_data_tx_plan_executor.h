@@ -106,7 +106,7 @@ private:
                            bool merge_repack) noexcept;
 
     /*
-     * Shared conn-buf counterparts of the three writers above: SEND_WITH_IMM via a shared 4K
+     * Shared conn-buf counterparts of the three writers above: SEND_WITH_IMM via a shared conn-buf
      * page instead of WRITE_WITH_IMM via the per-socket ring (hence the Send* prefix). They use
      * the ops helpers (NextSeq, FillBlockRefs, ClearWritableIfBlocked, tx_buf_provider_) via the
      * existing friend access.

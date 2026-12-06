@@ -115,7 +115,7 @@ uint32_t UrmaSetting::UBS_TX_MERGE_MAX_IOVCNT =
 uint32_t UrmaSetting::UBS_RX_MAX_IN_FLIGHT =
     1024; /* rx reorder window bound; must exceed max ctrl msgs per send_buf (cap/alloc_unit) or the overflow path drops events */
 uint32_t UrmaSetting::UBS_RX_DATA_QUEUE_DEPTH =
-    2048; /* per data jetty rx data queue depth: recv data WRs posted on its jfr */
+    4096; /* per data jetty rx data queue depth: recv data WRs posted on its jfr */
 /* Flow control defaults to tx_fc: the process-level byte gate on the transmit side (READ payload
  * promised to peers via PRE_WRITE / PRE_WRITE_COMPOSE), which is the source-side bound for the
  * fan-in topology. The receive-side credit pool is opt-in (UBS_FLOW_CONTROL=rx_fc, or tx_rx_fc

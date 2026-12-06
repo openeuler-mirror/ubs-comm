@@ -159,7 +159,7 @@ public:
         if (UNLIKELY(sock_ == nullptr || pool_ == nullptr || minSize == 0 || maxSize < minSize)) {
             return false;
         }
-        /* Shared conn-buf always hands out one full 4K page. */
+        /* Shared conn-buf always hands out one full conn-buf page. */
         if (UNLIKELY(minSize > pool_->GetPageSize() || maxSize < pool_->GetPageSize())) {
             return false;
         }

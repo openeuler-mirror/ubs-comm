@@ -39,7 +39,7 @@ enum UrmaJettyType : uint8_t;
 constexpr uint32_t URMA_MAX_JFS_DEPTH = 8U * 1024U;  /* JFS (send queue) max depth: 8K */
 constexpr uint32_t URMA_MAX_JFC_DEPTH = 32U * 1024U; /* JFC/JFR (completion/receive side) max depth: 32K */
 constexpr uint32_t URMA_IDLE_JETTY_DEPTH = 1U;       /* Minimal depth for the idle jetty */
-constexpr uint32_t URMA_CONN_BUF_PAGE_SIZE = 4096U;  /* shared conn-buf send/recv page size in bytes */
+constexpr uint32_t URMA_CONN_BUF_PAGE_SIZE = 2048U;  /* shared conn-buf send/recv page size in bytes */
 
 /* send plan builder selection (UBS_TX_PLAN_MODE env, string form): "threshold" | "merge" | "compose" | "auto" */
 enum class TxPlanMode : uint8_t {
@@ -128,7 +128,7 @@ public:
         UBS_TX_MERGE_MAX_IOVCNT; /* merge 模式: writev 的 iov 个数超过此值则跳过 merge 回退 threshold 原始流程; range 1-65536, 默认 128 */
     static uint32_t
         UBS_RX_MAX_IN_FLIGHT; /* rx reorder window bound: seq at or beyond consumed + this is rejected (keep > max ctrl msgs per send_buf; the 23-bit wire seq expands into the 64-bit logical space as long as this stays below 2^22) */
-    /* per data jetty rx data queue depth, i.e. recv data WRs posted on its jfr (UBS_RX_DATA_QUEUE_DEPTH, default 2048) */
+    /* per data jetty rx data queue depth, i.e. recv data WRs posted on its jfr (UBS_RX_DATA_QUEUE_DEPTH, default 4096) */
     static uint32_t UBS_RX_DATA_QUEUE_DEPTH;
     /* setting for shared jetty pool */
     static UrmaJettyType UBS_JETTY_POOL_MODE;
@@ -195,6 +195,15 @@ inline uint32_t CalcJfrDepthOf(uint32_t recv_bytes) noexcept
     const uint32_t slots = recv_bytes / UrmaSetting::URMA_SND_BUFF_ALLOC_UNIT;
     const uint32_t depth = (slots * 22U + 9U) / 10U;
     return depth < URMA_MAX_JFC_DEPTH ? depth : URMA_MAX_JFC_DEPTH;
+}
+
+/* Shared conn-buf RX prefill depth. The unified pool holds 4 * (jetties * base_depth) pages
+ * (2K page, send+recv directions doubled), so 3 * base_depth per jfr prefills three quarters of
+ * the pool. Capped by the jfr hardware depth when the configured depth is very large. */
+inline uint32_t CalcConnBufRxPrefillDepth(uint32_t base_depth, uint32_t jfr_depth) noexcept
+{
+    const uint64_t target = 3ULL * static_cast<uint64_t>(base_depth);
+    return target < jfr_depth ? static_cast<uint32_t>(target) : jfr_depth;
 }
 } // namespace urma
 } // namespace ubs

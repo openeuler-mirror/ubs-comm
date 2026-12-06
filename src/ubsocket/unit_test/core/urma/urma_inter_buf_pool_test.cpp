@@ -19,13 +19,14 @@
 #include <mockcpp/mockcpp.hpp>
 
 #include "urma_io_buf_pool.h"
+#include "urma_setting.h"
 
 using namespace ock::ubs;
 using namespace ock::ubs::urma;
 
 namespace {
-constexpr uint32_t TEST_PAGE_SIZE_KB = 4;
-constexpr uint32_t TEST_TOTAL_PAGES = 256; /* 4KB * 256 = 1 MiB, satisfies the allocator alignment */
+constexpr uint32_t TEST_PAGE_SIZE_KB = URMA_CONN_BUF_PAGE_SIZE / SIZE_1K;
+constexpr uint32_t TEST_TOTAL_PAGES = (1U << 20) / URMA_CONN_BUF_PAGE_SIZE; /* exactly 1 MiB */
 constexpr uint32_t TEST_SEND_LIMIT = TEST_TOTAL_PAGES / 4;
 
 alignas(4096) uint8_t g_arena[1U << 20];

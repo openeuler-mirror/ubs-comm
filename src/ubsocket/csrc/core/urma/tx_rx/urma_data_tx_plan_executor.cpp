@@ -643,7 +643,7 @@ ssize_t DataTxPlanExecutor::WriteLargePath(const SocketPtr &sock, const struct i
     return WriteZeroCopy(sock, iov, iovcnt, total, flags);
 }
 
-/* ---- shared conn-buf send path (SEND_IMM via a shared 4K control page) ---- */
+/* ---- shared conn-buf send path (SEND_IMM via a shared conn-buf control page) ---- */
 
 namespace {
 
@@ -681,7 +681,7 @@ bool DataTxPlanExecutor::PostImmWithBuf(const SocketPtr &sock, SendBufRef &ref, 
     WriteImmData imm{static_cast<uint64_t>(opcode), ref.buf_id};
     wr.imm_data = imm.data;
 
-    /* Shared small IO releases the 4K page from the sender CQE, so the CQE context needs the
+    /* Shared small IO releases the conn-buf page from the sender CQE, so the CQE context needs the
      * buf_id instead of the request seq. The message header still carries the real seq_no. */
     const auto cqe_type = inlineCqe ? CTRL_DATA_INLINE : CTRL_DATA_REQUEST;
     const auto cqe_payload = inlineCqe ? ref.buf_id : seqNo;

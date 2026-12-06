@@ -83,7 +83,7 @@ Result IntermediateBufPool::Init(uint16_t page_size_kb, uint32_t total_page_coun
     /* The send path stamps the page index into the 16-bit wire buffer_offset, so the combined
      * page count must stay addressable in 16 bits. */
     if (UNLIKELY(page_size_kb == 0 || total_page_count == 0 || io_buffer_pool == nullptr ||
-                 total_page_count > UINT16_MAX)) {
+                 total_page_count > (1U << 16))) {
         UBS_VLOG_ERR("Invalid params, page_size_kb=%u total_page_count=%u", page_size_kb, total_page_count);
         return UBS_INVALID_PARAM;
     }

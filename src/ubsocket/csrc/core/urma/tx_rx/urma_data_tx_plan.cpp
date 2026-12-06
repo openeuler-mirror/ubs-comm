@@ -432,7 +432,7 @@ bool TxPlanPolicy::Build(bool shared_conn_buf, const DataTxPreprocess &pre, cons
                          TxPlan &plan) const noexcept
 {
     if (shared_conn_buf) {
-        /* One shared conn-buf message must fit a 4K page. */
+        /* One shared conn-buf message must fit a conn-buf page. */
         ComposeTxPlanBuilder::Instance().SetSendLimit(URMA_CONN_BUF_PAGE_SIZE);
         TxPlanBuilder *builder = SelectShared(pre);
         if (LIKELY(builder->Build(iov, iovcnt, plan))) {

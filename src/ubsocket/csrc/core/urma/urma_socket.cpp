@@ -1281,7 +1281,7 @@ void UrmaSocket::HandleInlineSendCompletion(uint32_t buf_id) noexcept
         return;
     }
     if (ubsocket_prof_enabled != 0) {
-        /* SEND completion means the 4K page is no longer referenced by the hardware. */
+        /* SEND completion means the conn-buf page is no longer referenced by the hardware. */
         PROF_RECORD(URMA_FULL_IO_INLINE, ubsocket_get_timeNs() - slot.head->trace_time, true);
     }
     tx_buf_provider_->ReleaseOnAck(slot);

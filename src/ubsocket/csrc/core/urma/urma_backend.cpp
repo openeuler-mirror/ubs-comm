@@ -46,6 +46,8 @@ struct ConnBufGeometry {
     uint32_t jetties_per_ctx = 0;
     uint64_t actual_jetties = 0;
     uint32_t depth = 0;
+    uint32_t prefill_depth = 0;
+    /* Half of the unified pool size; InitConnBufPool passes 2 * pages. */
     uint32_t pages = 0;
 };
 
@@ -66,11 +68,20 @@ Result CalcConnBufGeometry(const UrmaContextPoolPtr &context_pool, ConnBufGeomet
      * shared_rx_count is smaller than the ctx count or is not divisible by it). */
     geo.jetties_per_ctx = std::max(1U, requested_jetties / geo.healthy_ctxs);
     geo.actual_jetties = static_cast<uint64_t>(geo.jetties_per_ctx) * geo.healthy_ctxs;
-    const uint64_t pages64 = geo.actual_jetties * geo.depth;
-    if (UNLIKELY(pages64 > UINT16_MAX || (pages64 % allocator::STATIC_ALLOC_GC_BATCH_SIZE) != 0)) {
+    const uint64_t base_pages = geo.actual_jetties * geo.depth; /* one page per jfr x depth slot */
+    /* 2K conn-buf pages and one additional direction worth of capacity: the unified pool holds
+     * 4 * base_pages, so 3 * depth per jfr (three quarters) can be pre-posted for RX. */
+    const uint64_t total_raw = 4U * base_pages;
+    uint64_t align = SIZE_1M / URMA_CONN_BUF_PAGE_SIZE;
+    if (UNLIKELY(align == 0U || (align % allocator::STATIC_ALLOC_GC_BATCH_SIZE) != 0U)) {
+        align *= allocator::STATIC_ALLOC_GC_BATCH_SIZE;
+    }
+    const uint64_t total_pages = ((total_raw + align - 1U) / align) * align;
+    if (UNLIKELY(total_pages > (1U << 16))) {
         return UBS_INVALID_PARAM;
     }
-    geo.pages = static_cast<uint32_t>(pages64);
+    geo.prefill_depth = CalcConnBufRxPrefillDepth(geo.depth, URMA_MAX_JFC_DEPTH);
+    geo.pages = static_cast<uint32_t>(total_pages / 2U);
     return UBS_OK;
 }
 
@@ -203,7 +214,7 @@ Result UrmaBackend::Init(bool initUrmaOnly) noexcept
             return UBS_ERROR;
         }
 
-        /* step5.5: init global shared conn-buf arenas (send/recv 4K pages) */
+        /* step5.5: init global shared conn-buf arenas (2K pages) */
         result = InitConnBufPool();
         if (UNLIKELY(result != UBS_OK)) {
             UnInitInner();
@@ -688,8 +699,10 @@ Result UrmaBackend::InitConnBufPool() noexcept
                      UrmaSetting::UBS_JETTY_POOL_SHARED_RX_COUNT, UrmaSetting::UBS_RX_DATA_QUEUE_DEPTH);
         return result;
     }
-    UBS_VLOG_INFO("Shared conn-buf geometry: ctx(%u) jfr/ctx(%u) total jfr(%llu) pages(%u) depth(%u)", geo.healthy_ctxs,
-                  geo.jetties_per_ctx, static_cast<unsigned long long>(geo.actual_jetties), geo.pages, geo.depth);
+    UBS_VLOG_INFO("Shared conn-buf geometry: ctx(%u) jfr/ctx(%u) total jfr(%llu) total_pages(%u) prefill_depth(%u) "
+                  "depth(%u)",
+                  geo.healthy_ctxs, geo.jetties_per_ctx, static_cast<unsigned long long>(geo.actual_jetties),
+                  2U * geo.pages, geo.prefill_depth, geo.depth);
     result = pool->Init(CONN_BUF_PAGE_SIZE_KB, 2U * geo.pages, io_buff_pool_);
     if (UNLIKELY(result != UBS_OK)) {
         UBS_VLOG_ERR("Failed to init conn-buf pool, result %d", result);
@@ -1122,7 +1135,7 @@ void UrmaBackend::HandleErrorCqe(urma_cr_t *cr)
                 rx_ops->FcAbortRead(cr_context.seq_no);
             }
         } else if (cr_context.type == CTRL_DATA_INLINE) {
-            /* A failed shared small-IO SEND will not produce a success CQE; return its 4K page now. */
+            /* A failed shared small-IO SEND will not produce a success CQE; return its conn-buf page now. */
             urma_sock->ReleaseInlineSendBuf(static_cast<uint32_t>(cr_context.seq_no));
         } else if (cr_context.type == CTRL_DATA_REQUEST) {
             /* PRE_WRITE / PRE_WRITE_COMPOSE sender CQE flushed: the ACK will never arrive, so

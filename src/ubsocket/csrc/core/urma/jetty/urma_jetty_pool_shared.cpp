@@ -406,14 +406,14 @@ Result UrmaSharedJettyPool::PrefillConnBufRxWr() noexcept
         UBS_VLOG_ERR("Shared conn-buf pool is not set while prefilling recv wr");
         return UBS_ERROR;
     }
-    /* Prefill 3/4 of the unified pool: total = 2 * jetties * UBS_RX_DATA_QUEUE_DEPTH, so the
-     * target per-jfr depth is 1.5 * UBS_RX_DATA_QUEUE_DEPTH. The remaining 1/4 is the SEND cap. */
+    /* Prefill 3/4 of the unified pool: total = 4 * jetties * UBS_RX_DATA_QUEUE_DEPTH, so the
+     * target per-jfr depth is 3 * UBS_RX_DATA_QUEUE_DEPTH. The remaining 1/4 is the SEND cap. */
     const uint32_t configured_depth = UrmaSetting::UBS_RX_DATA_QUEUE_DEPTH;
-    const uint32_t target_depth = (configured_depth * 3U + 1U) / 2U;
-    const uint32_t data_depth = std::min(target_depth, options_.jfr_depth);
-    if (UNLIKELY(data_depth < target_depth)) {
-        UBS_VLOG_WARN("Shared conn-buf RX prefill depth capped by jfr depth: target(%u) actual(%u)",
-                      target_depth, data_depth);
+    const uint64_t target_depth = 3ULL * static_cast<uint64_t>(configured_depth);
+    const uint32_t data_depth = CalcConnBufRxPrefillDepth(configured_depth, options_.jfr_depth);
+    if (UNLIKELY(static_cast<uint64_t>(data_depth) < target_depth)) {
+        UBS_VLOG_WARN("Shared conn-buf RX prefill depth capped by jfr depth: target(%llu) actual(%u)",
+                      static_cast<unsigned long long>(target_depth), data_depth);
     }
     const auto &recv_buckets = slot_buckets_.RecvBuckets();
     uint64_t recv_slots = 0;

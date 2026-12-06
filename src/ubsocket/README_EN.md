@@ -92,7 +92,7 @@ Items marked "Development/debugging only" are for problem locating or tuning in 
 | UBS_INLINE_DATA_THRESHOLD | Small/large packet dispatch budget in bytes (including the 24B message header): a writev whose total size is <= (value - 24) goes inline (WRITE_IN_BAND), otherwise it takes the large-IO path; default 6144-24=6120. Local policy only, both ends need not match | [256, 8192] | 6144 | No |
 | UBS_JFS_ERR_TIMEOUT | JFS send timeout, passed as `jfs_cfg.err_timeout` when creating a JFS. Development/debugging only | [0, 31] | 9 | No |
 | UBS_TX_MERGE_MAX_IOVCNT | Lower bound on the writev iov count for merge mode: fewer iovs skip merge and fall back to the threshold plan. Development/debugging only | [1, 65536] | 8 | No |
-| UBS_RX_DATA_QUEUE_DEPTH | Per data jetty rx data queue depth, i.e. recv data WRs posted on its jfr. Development/debugging only | [1, 32768] | 2048 | No |
+| UBS_RX_DATA_QUEUE_DEPTH | Per data jetty rx data queue depth, i.e. recv data WRs posted on its jfr. Development/debugging only | [1, 32768] | 4096 | No |
 | UBS_POLL_BATCH_SIZE | Upper bound on the CQEs fetched per drain round by the aggregated poller. Development/debugging only | [16, 256] | 32 | No |
 | UBS_FC_STAT_ENABLE | Enable flow-control slot-park KPI counters (flowControl block in the periodic stats dump). Off = zero data-plane cost | 0, 1 | 0 | No |
 | UBS_PORT_COOLDOWN_SEC | Cooldown time (seconds) for a failed port. Development/debugging only | [1, 300] | 60 | No |
