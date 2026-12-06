@@ -112,7 +112,7 @@ protected:
         ASSERT_EQ(0, ArraySet<Socket>::GetInstance().Init());
         ASSERT_EQ(UBS_OK, LibcApi::Load());
         UrmaSetting::Init();
-        UrmaSetting::UBS_CONNECTS_BUF_SHARED_ENABLE = false;
+        UrmaSetting::UBS_CONN_SHARED_BUF_ENABLE = false;
 
         UrmaApi::urma_post_jetty_send_wr_ptr = MockUrmaPostSendWrSuccess;
         UrmaApi::urma_post_jetty_recv_wr_ptr = MockUrmaPostRecvWrSuccess;

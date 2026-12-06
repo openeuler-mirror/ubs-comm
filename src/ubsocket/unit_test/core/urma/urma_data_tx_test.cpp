@@ -200,7 +200,7 @@ protected:
         LockRegistry::RegisterDefaultOps();
         ArraySet<Socket>::GetInstance().Init();
         UrmaSetting::Init();
-        UrmaSetting::UBS_CONNECTS_BUF_SHARED_ENABLE = false;
+        UrmaSetting::UBS_CONN_SHARED_BUF_ENABLE = false;
         savedTxPlanMode_ = UrmaSetting::UBS_TX_PLAN_MODE;
         UrmaSetting::UBS_TX_PLAN_MODE = TxPlanMode::THRESHOLD;
         savedInlineThreshold_ = UrmaSetting::UBS_INLINE_DATA_THRESHOLD;

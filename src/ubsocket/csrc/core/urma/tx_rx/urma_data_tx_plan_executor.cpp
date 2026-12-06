@@ -692,7 +692,7 @@ bool DataTxPlanExecutor::PostImmWithBuf(const SocketPtr &sock, SendBufRef &ref, 
 ssize_t DataTxPlanExecutor::SendInlineShared(const SocketPtr &sock, const struct iovec *iov, int iovcnt,
                                              size_t total) noexcept
 {
-    const uint32_t page_size = UrmaSetting::URMA_CONN_BUF_PAGE_SIZE;
+    const uint32_t page_size = UrmaSetting::URMA_CONN_SHARED_BUF_PAGE_SIZE;
     SendBufRef ref;
     PROF_START(URMA_ALLOC_SEND_BUF);
     const bool acquired = ops_.tx_buf_provider_->Acquire(page_size, page_size, ref);
@@ -751,14 +751,14 @@ ssize_t DataTxPlanExecutor::SendComposeShared(const SocketPtr &sock, const struc
         errno = ENOTCONN;
         return -1;
     }
-    if (UNLIKELY(iovcnt <= 0 || bytesToBeCopied > UrmaSetting::URMA_CONN_BUF_PAGE_SIZE)) {
+    if (UNLIKELY(iovcnt <= 0 || bytesToBeCopied > UrmaSetting::URMA_CONN_SHARED_BUF_PAGE_SIZE)) {
         errno = EINVAL;
         return -1;
     }
 
     SendBufRef ref;
-    if (UNLIKELY(!ops_.tx_buf_provider_->Acquire(UrmaSetting::URMA_CONN_BUF_PAGE_SIZE,
-                                                 UrmaSetting::URMA_CONN_BUF_PAGE_SIZE, ref) ||
+    if (UNLIKELY(!ops_.tx_buf_provider_->Acquire(UrmaSetting::URMA_CONN_SHARED_BUF_PAGE_SIZE,
+                                                 UrmaSetting::URMA_CONN_SHARED_BUF_PAGE_SIZE, ref) ||
                  ref.addr == nullptr)) {
         errno = EAGAIN;
         return -1;
@@ -824,7 +824,7 @@ ssize_t DataTxPlanExecutor::SendLargeShared(const SocketPtr &sock, const struct 
     }
 
     const size_t need_size = sizeof(UrmaCtrlMessage) + static_cast<size_t>(iovcnt) * sizeof(PageBufferInMessage);
-    if (UNLIKELY(need_size > UrmaSetting::URMA_CONN_BUF_PAGE_SIZE)) {
+    if (UNLIKELY(need_size > UrmaSetting::URMA_CONN_SHARED_BUF_PAGE_SIZE)) {
         /* Too many descriptors for one shared page: keep the message on compose. */
         size_t ctrl_bytes = sizeof(UrmaMessageHead);
         uint16_t large_count = 0;
@@ -836,7 +836,7 @@ ssize_t DataTxPlanExecutor::SendLargeShared(const SocketPtr &sock, const struct 
                 ++large_count;
             }
         }
-        if (UNLIKELY(ctrl_bytes > UrmaSetting::URMA_CONN_BUF_PAGE_SIZE)) {
+        if (UNLIKELY(ctrl_bytes > UrmaSetting::URMA_CONN_SHARED_BUF_PAGE_SIZE)) {
             errno = EINVAL;
             return -1;
         }
@@ -844,8 +844,8 @@ ssize_t DataTxPlanExecutor::SendLargeShared(const SocketPtr &sock, const struct 
     }
 
     SendBufRef ref;
-    if (UNLIKELY(!ops_.tx_buf_provider_->Acquire(UrmaSetting::URMA_CONN_BUF_PAGE_SIZE,
-                                                 UrmaSetting::URMA_CONN_BUF_PAGE_SIZE, ref) ||
+    if (UNLIKELY(!ops_.tx_buf_provider_->Acquire(UrmaSetting::URMA_CONN_SHARED_BUF_PAGE_SIZE,
+                                                 UrmaSetting::URMA_CONN_SHARED_BUF_PAGE_SIZE, ref) ||
                  ref.addr == nullptr || ref.size < need_size)) {
         errno = EAGAIN;
         return -1;

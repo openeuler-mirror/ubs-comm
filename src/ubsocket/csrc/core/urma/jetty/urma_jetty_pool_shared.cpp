@@ -406,10 +406,10 @@ Result UrmaSharedJettyPool::PrefillConnBufRxWr() noexcept
         UBS_VLOG_ERR("Shared conn-buf pool is not set while prefilling recv wr");
         return UBS_ERROR;
     }
-    /* Prefill the RX share of the unified pool: total = jetties * UBS_CONN_BUF_COUNT, and
-     * UBS_CONN_BUF_RECV_PERCENT (default 75%) of each jfr's share is pre-posted for RX; the rest
+    /* Prefill the RX share of the unified pool: total = jetties * UBS_CONN_SHARED_BUF_PAGE_COUNT, and
+     * UBS_CONN_SHARED_BUF_RECV_PAGE_PERCENT (default 75%) of each jfr's share is pre-posted for RX; the rest
      * is the SEND cap. */
-    const uint32_t configured_count = UrmaSetting::UBS_CONN_BUF_COUNT;
+    const uint32_t configured_count = UrmaSetting::UBS_CONN_SHARED_BUF_PAGE_COUNT;
     const uint64_t target_depth = CalcConnBufRxPageCount(configured_count);
     const uint32_t data_depth = CalcConnBufRxPrefillDepth(configured_count, options_.jfr_depth);
     if (UNLIKELY(static_cast<uint64_t>(data_depth) < target_depth)) {

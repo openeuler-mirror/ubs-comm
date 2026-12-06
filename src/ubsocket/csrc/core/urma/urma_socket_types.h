@@ -24,7 +24,7 @@ namespace ubs {
 namespace urma {
 
 /*
- * Connection buffer mode. Selected once at startup from UBS_CONNECTS_BUF_SHARED_ENABLE and
+ * Connection buffer mode. Selected once at startup from UBS_CONN_SHARED_BUF_ENABLE and
  * stored by the initialization path only; data-plane code must not branch on it.
  */
 enum class ConnBufMode : uint8_t {
@@ -126,6 +126,14 @@ union SenderCRContext {
     {
     }
 };
+
+/* The shared conn-buf page index travels through three 17-bit fields:
+ *   UrmaMessageHead::data_offset          : 17 bits  (sender page id on the wire)
+ *   WriteImmData::ubsocket.buffer_offset  : 17 bits  (ACK echo back to the sender)
+ *   ReceiverCRContext::with_buf.buf_index : 17 bits  (receiver page id in the recv WR user_ctx)
+ * The index must therefore fit in 17 bits, so the pool can hold at most 2^17 = 131072 pages
+ * (valid indices 0 .. 2^17 - 1 = 131071). */
+constexpr uint32_t URMA_CONN_BUF_PAGE_INDEX_BITS = 17;
 
 union ReceiverCRContext {
     struct BufferedContext {

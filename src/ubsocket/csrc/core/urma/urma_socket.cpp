@@ -48,7 +48,7 @@ namespace {
 /* Resolve the startup-fixed connection buffer mode. Only the initialization path may call this. */
 ConnBufMode ResolveConnBufModeOnce() noexcept
 {
-    if (!UrmaSetting::UBS_CONNECTS_BUF_SHARED_ENABLE || UrmaSetting::UBS_JETTY_POOL_MODE != JETTY_TYPE_SHARED) {
+    if (!UrmaSetting::UBS_CONN_SHARED_BUF_ENABLE || UrmaSetting::UBS_JETTY_POOL_MODE != JETTY_TYPE_SHARED) {
         return ConnBufMode::DEDICATED_CONN_BUF;
     }
     return ConnBufMode::SHARED_CONN_BUF;

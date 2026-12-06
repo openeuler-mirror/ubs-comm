@@ -44,10 +44,10 @@ struct ConnBufGeometry {
     uint32_t healthy_ctxs = 0;
     uint32_t jetties_per_ctx = 0;
     uint64_t actual_jetties = 0;
-    uint32_t buf_count = 0;
+    uint32_t pages_per_recv_jetty = 0;
     uint32_t prefill_depth = 0;
-    /* Unified conn-buf pool page count (send+recv already combined in buf_count). */
-    uint32_t pages = 0;
+    /* Unified conn-buf pool page count (send+recv already combined in pages_per_recv_jetty). */
+    uint32_t total_pages = 0;
 };
 
 Result CalcConnBufGeometry(const UrmaContextPoolPtr &context_pool, ConnBufGeometry &geo) noexcept
@@ -58,9 +58,9 @@ Result CalcConnBufGeometry(const UrmaContextPoolPtr &context_pool, ConnBufGeomet
         }
     }
     const uint32_t requested_jetties = UrmaSetting::UBS_JETTY_POOL_SHARED_RX_COUNT;
-    geo.buf_count = UrmaSetting::UBS_CONN_BUF_COUNT;
-    if (UNLIKELY(geo.healthy_ctxs == 0 || requested_jetties == 0 || geo.buf_count == 0 ||
-                 geo.buf_count > URMA_MAX_JFC_DEPTH)) {
+    geo.pages_per_recv_jetty = UrmaSetting::UBS_CONN_SHARED_BUF_PAGE_COUNT;
+    if (UNLIKELY(geo.healthy_ctxs == 0 || requested_jetties == 0 || geo.pages_per_recv_jetty == 0 ||
+                 geo.pages_per_recv_jetty > URMA_MAX_JFC_DEPTH)) {
         return UBS_INVALID_PARAM;
     }
     /* Shared jetty pool picks max(1, shared_rx_count / ctx_count) jfrs per healthy ctx; the
@@ -68,20 +68,20 @@ Result CalcConnBufGeometry(const UrmaContextPoolPtr &context_pool, ConnBufGeomet
      * shared_rx_count is smaller than the ctx count or is not divisible by it). */
     geo.jetties_per_ctx = std::max(1U, requested_jetties / geo.healthy_ctxs);
     geo.actual_jetties = static_cast<uint64_t>(geo.jetties_per_ctx) * geo.healthy_ctxs;
-    const uint64_t base_pages = geo.actual_jetties * geo.buf_count; /* total send+recv pages per jfr */
-    /* 2K conn-buf pages; buf_count already covers both directions, so the unified pool is exactly
-     * base_pages. UBS_CONN_BUF_RECV_PERCENT (default 75%) per jfr is pre-posted for RX, the rest
+    const uint64_t base_pages = geo.actual_jetties * geo.pages_per_recv_jetty; /* total send+recv pages per jfr */
+    /* 2K conn-buf pages; pages_per_recv_jetty already covers both directions, so the unified pool is exactly
+     * base_pages. UBS_CONN_SHARED_BUF_RECV_PAGE_PERCENT (default 75%) per jfr is pre-posted for RX, the rest
      * is the SEND cap. */
-    uint64_t align = SIZE_1M / UrmaSetting::URMA_CONN_BUF_PAGE_SIZE;
+    uint64_t align = SIZE_1M / UrmaSetting::URMA_CONN_SHARED_BUF_PAGE_SIZE;
     if (UNLIKELY(align == 0U || (align % allocator::STATIC_ALLOC_GC_BATCH_SIZE) != 0U)) {
         align *= allocator::STATIC_ALLOC_GC_BATCH_SIZE;
     }
     const uint64_t total_pages = ((base_pages + align - 1U) / align) * align;
-    if (UNLIKELY(total_pages > (1U << 17))) {
+    if (UNLIKELY(total_pages > (1U << URMA_CONN_BUF_PAGE_INDEX_BITS))) {
         return UBS_INVALID_PARAM;
     }
-    geo.prefill_depth = CalcConnBufRxPrefillDepth(geo.buf_count, URMA_MAX_JFC_DEPTH);
-    geo.pages = static_cast<uint32_t>(total_pages);
+    geo.prefill_depth = CalcConnBufRxPrefillDepth(geo.pages_per_recv_jetty, URMA_MAX_JFC_DEPTH);
+    geo.total_pages = static_cast<uint32_t>(total_pages);
     return UBS_OK;
 }
 
@@ -638,10 +638,11 @@ Result UrmaBackend::InitIoBufPool() noexcept
     /* Shared conn-buf reserves one combined send+recv arena out of the direct pool, one page per
      * (jfr x conn-buf count) slot. The arena is carved from whole blocks, so pre-size the direct
      * pool to cover the arena (= ceil(arena / block) blocks) and avoid expansion during setup. */
-    if (UrmaSetting::UBS_CONNECTS_BUF_SHARED_ENABLE && UrmaSetting::UBS_JETTY_POOL_MODE == JETTY_TYPE_SHARED) {
+    if (UrmaSetting::UBS_CONN_SHARED_BUF_ENABLE && UrmaSetting::UBS_JETTY_POOL_MODE == JETTY_TYPE_SHARED) {
         ConnBufGeometry geo;
         if (CalcConnBufGeometry(context_pool_, geo) == UBS_OK) {
-            const uint64_t arena_bytes = static_cast<uint64_t>(UrmaSetting::URMA_CONN_BUF_PAGE_SIZE) * geo.pages;
+            const uint64_t arena_bytes =
+                static_cast<uint64_t>(UrmaSetting::URMA_CONN_SHARED_BUF_PAGE_SIZE) * geo.total_pages;
             const uint64_t block_bytes = static_cast<uint64_t>(options.block_size_mb) * SIZE_1M;
             const uint64_t chunks = (arena_bytes + block_bytes - 1) / block_bytes;
             const uint64_t reserved_bytes = chunks * block_bytes;
@@ -681,7 +682,7 @@ Result UrmaBackend::InitConnBufPool() noexcept
         UBS_VLOG_ERR("No context_pool_ set, probably not init context pool");
         return UBS_ERROR;
     }
-    if (!UrmaSetting::UBS_CONNECTS_BUF_SHARED_ENABLE || UrmaSetting::UBS_JETTY_POOL_MODE != JETTY_TYPE_SHARED) {
+    if (!UrmaSetting::UBS_CONN_SHARED_BUF_ENABLE || UrmaSetting::UBS_JETTY_POOL_MODE != JETTY_TYPE_SHARED) {
         UBS_VLOG_DEBUG("Shared conn-buf mode is disabled or the jetty pool is dedicated, skip conn-buf pool init");
         return UBS_OK;
     }
@@ -694,16 +695,16 @@ Result UrmaBackend::InitConnBufPool() noexcept
     ConnBufGeometry geo;
     auto result = CalcConnBufGeometry(context_pool_, geo);
     if (UNLIKELY(result != UBS_OK)) {
-        UBS_VLOG_ERR("Invalid shared conn-buf geometry, ctx(%u) jetties(%u) conn_buf_count(%u)", geo.healthy_ctxs,
-                     UrmaSetting::UBS_JETTY_POOL_SHARED_RX_COUNT, UrmaSetting::UBS_CONN_BUF_COUNT);
+        UBS_VLOG_ERR("Invalid shared conn-buf geometry, ctx(%u) jetties(%u) pages_per_recv_jetty(%u)", geo.healthy_ctxs,
+                     UrmaSetting::UBS_JETTY_POOL_SHARED_RX_COUNT, UrmaSetting::UBS_CONN_SHARED_BUF_PAGE_COUNT);
         return result;
     }
     UBS_VLOG_INFO("Shared conn-buf geometry: ctx(%u) jfr/ctx(%u) total jfr(%llu) total_pages(%u) prefill_depth(%u) "
-                  "conn_buf_count(%u)",
-                  geo.healthy_ctxs, geo.jetties_per_ctx, static_cast<unsigned long long>(geo.actual_jetties), geo.pages,
-                  geo.prefill_depth, geo.buf_count);
-    result =
-        pool->Init(static_cast<uint16_t>(UrmaSetting::URMA_CONN_BUF_PAGE_SIZE / SIZE_1K), geo.pages, io_buff_pool_);
+                  "pages_per_recv_jetty(%u)",
+                  geo.healthy_ctxs, geo.jetties_per_ctx, static_cast<unsigned long long>(geo.actual_jetties),
+                  geo.total_pages, geo.prefill_depth, geo.pages_per_recv_jetty);
+    result = pool->Init(static_cast<uint16_t>(UrmaSetting::URMA_CONN_SHARED_BUF_PAGE_SIZE / SIZE_1K), geo.total_pages,
+                        io_buff_pool_);
     if (UNLIKELY(result != UBS_OK)) {
         UBS_VLOG_ERR("Failed to init conn-buf pool, result %d", result);
         return result;

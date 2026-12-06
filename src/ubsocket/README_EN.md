@@ -83,18 +83,18 @@ Items marked "Development/debugging only" are for problem locating or tuning in 
 | Name                      | Meaning                  | Value Range                                                    | Default Value | Mandatory                              |
 | :------------------------- | :--------------------- | :----------------------------------------------------------- | :------ |----------------------------------|
 | UBS_BUF_INIT_SIZE_MB | URMA IO buffer pool initial size in MB; increase as needed for unlimited-QPS workloads | [1, 65535] | 64 | No |
-| UBS_BUF_DIRECT_INIT_SIZE_MB | URMA buffer initial size in MB; default follows the shared-buffer switch `UBS_CONNECTS_BUF_SHARED_ENABLE` | [1, 65535]; may be rewritten when shared Jetty and `UBS_CONNECTS_BUF_SHARED_ENABLE=1` | 64 | No |
+| UBS_BUF_DIRECT_INIT_SIZE_MB | URMA buffer initial size in MB; default follows the shared-buffer switch `UBS_CONN_SHARED_BUF_ENABLE` | [1, 65535]; may be rewritten when shared Jetty and `UBS_CONN_SHARED_BUF_ENABLE=1` | 64 | No |
 | UBS_BUF_POOL_SPACE_SIZE | URMA buffer pool total space in GB; increase as needed for unlimited-QPS workloads | [2, 32] | 3 | No |
 | UBS_BUF_SHRINK_ENABLE | Enable URMA buffer pool shrink. Development/debugging only | 0 = disabled, 1 = enabled | 1 | No |
-| UBS_CONNECTS_BUF_SHARED_ENABLE | Share connects send/recv buffer across connections | 0 = disabled, 1 = enabled; with shared Jetty may rewrite `UBS_BUF_DIRECT_INIT_SIZE_MB` | 1 | No |
+| UBS_CONN_SHARED_BUF_ENABLE | Share connects send/recv buffer across connections | 0 = disabled, 1 = enabled; with shared Jetty may rewrite `UBS_BUF_DIRECT_INIT_SIZE_MB` | 1 | No |
 | UBS_STAT_EXPORT_ENABLE | Enable background stat collection and file export | true, false | false | No |
 | UBS_STAT_INTERVAL | Wait in seconds after each background stat collection and export cycle | [1, 300] | 120 | No |
 | UBS_INLINE_DATA_THRESHOLD | Small/large packet dispatch budget in bytes (including the 24B message header): a writev whose total size is <= (value - 24) goes inline (WRITE_IN_BAND), otherwise it takes the large-IO path; default 6144-24=6120. Local policy only, both ends need not match | [256, 8192] | 6144 | No |
 | UBS_JFS_ERR_TIMEOUT | JFS send timeout, passed as `jfs_cfg.err_timeout` when creating a JFS. Development/debugging only | [0, 31] | 9 | No |
 | UBS_TX_MERGE_MAX_IOVCNT | Lower bound on the writev iov count for merge mode: fewer iovs skip merge and fall back to the threshold plan. Development/debugging only | [1, 65536] | 8 | No |
-| UBS_CONN_BUF_COUNT | Per data jetty conn-buf page count = total send+recv pages (directions share one pool); each ctx owns jetties_per_ctx data jetties. Development/debugging only | [1, 32768] | 16384 | No |
-| UBS_CONN_BUF_RECV_PERCENT | Percentage of the conn-buf pool reserved for RX; the rest is the SEND cap. Development/debugging only | [50, 95] | 75 | No |
-| UBS_CONN_BUF_PAGE_SIZE | Shared conn-buf send/recv page size in bytes; allowed 1024/2048/4096. Development/debugging only | {1024, 2048, 4096} | 2048 | No |
+| UBS_CONN_SHARED_BUF_PAGE_COUNT | Per data jetty conn-buf page count = total send+recv pages (directions share one pool); each ctx owns jetties_per_ctx data jetties. Development/debugging only | [1, 32768] | 16384 | No |
+| UBS_CONN_SHARED_BUF_RECV_PAGE_PERCENT | Percentage of the conn-buf pool reserved for RX; the rest is the SEND cap. Development/debugging only | [50, 95] | 75 | No |
+| UBS_CONN_SHARED_BUF_PAGE_SIZE | Shared conn-buf send/recv page size in bytes; allowed 1024/2048/4096. Development/debugging only | {1024, 2048, 4096} | 2048 | No |
 | UBS_POLL_BATCH_SIZE | Upper bound on the CQEs fetched per drain round by the aggregated poller. Development/debugging only | [16, 256] | 32 | No |
 | UBS_FC_STAT_ENABLE | Enable flow-control slot-park KPI counters (flowControl block in the periodic stats dump). Off = zero data-plane cost | 0, 1 | 0 | No |
 | UBS_PORT_COOLDOWN_SEC | Cooldown time (seconds) for a failed port. Development/debugging only | [1, 300] | 60 | No |

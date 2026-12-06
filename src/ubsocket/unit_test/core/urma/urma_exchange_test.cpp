@@ -93,7 +93,7 @@ static ssize_t MockRecvSuccess(int, const void *buf, size_t size, uint32_t)
 {
     memset(const_cast<void *>(buf), 0, size);
     auto *peer = static_cast<UrmaSockSegExInfo *>(const_cast<void *>(buf));
-    const bool shared = UrmaSetting::UBS_CONNECTS_BUF_SHARED_ENABLE &&
+    const bool shared = UrmaSetting::UBS_CONN_SHARED_BUF_ENABLE &&
                         UrmaSetting::UBS_JETTY_POOL_MODE == JETTY_TYPE_SHARED;
     peer->ex.exchange_version = URMA_EXCHANGE_VERSION;
     peer->ex.conn_buf_mode = shared ? static_cast<uint8_t>(ConnBufMode::SHARED_CONN_BUF) :

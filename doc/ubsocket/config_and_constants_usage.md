@@ -18,10 +18,10 @@
 | `UBS_JFS_ERR_TIMEOUT` | uint8_t | 9 | 0-31 | JFS 发送超时时间，创建 JFS 时作为 `jfs_cfg.err_timeout` 传入，开发调试项 | 是 | `UBS_JFS_ERR_TIMEOUT` | `ubsocket_jfs_err_timeout` | — |
 | `UBS_BUF_POOL_SPACE_SIZE` | uint32_t | 3 (GB) | [2, 32] | URMA buffer 池总空间（GB）；不限 QPS 场景需适当调大 | 是 | `UBS_BUF_POOL_SPACE_SIZE` | `ubsocket_ub_buf_pool_space_size` | — |
 | `UBS_BUF_INIT_SIZE_MB` | uint16_t | 64 (MB) | [1, 65535] | URMA IO buffer 池初始化大小（MB）；不限 QPS 场景需适当调大 | 是 | `UBS_BUF_INIT_SIZE_MB` | `ubsocket_ub_buf_init_size_mb` | — |
-| `UBS_BUF_DIRECT_INIT_SIZE_MB` | uint32_t | 64 (MB) | [1, 65535] | URMA 缓冲 buffer 初始化大小（MB）；共享 Jetty 且 `UBS_CONNECTS_BUF_SHARED_ENABLE=1` 时可能被改写 | 是 | `UBS_BUF_DIRECT_INIT_SIZE_MB` | `ubsocket_ub_buf_direct_init_size_mb` | — |
+| `UBS_BUF_DIRECT_INIT_SIZE_MB` | uint32_t | 64 (MB) | [1, 65535] | URMA 缓冲 buffer 初始化大小（MB）；共享 Jetty 且 `UBS_CONN_SHARED_BUF_ENABLE=1` 时可能被改写 | 是 | `UBS_BUF_DIRECT_INIT_SIZE_MB` | `ubsocket_ub_buf_direct_init_size_mb` | — |
 | `UBS_BUF_SHRINK_ENABLE` | bool | 1 | 0 / 1 | 是否启用 URMA buffer 池收缩，开发调试项 | 是 | `UBS_BUF_SHRINK_ENABLE` | — | — |
 | `UBS_CONNECTS_BUF_DEFAULT_KB` | uint32_t | 64 | 4-256，且必须为 2 的幂（非 2 的幂向下取整，如 200→128） | 收发缓冲环默认大小 KB（原 SEND/RECV 两常数归一，经握手报文上报）；brpc 场景下 gflag 默认值 128 覆盖库默认值 | 是 | `UBS_CONNECTS_BUF_DEFAULT_KB` | `ubsocket_connects_buf_default_kb` | — |
-| `UBS_CONNECTS_BUF_SHARED_ENABLE` | bool | 1 | 0 / 1 | 是否跨连接共享 connects 收发缓冲；与共享 Jetty 同时开启时可能改写 `UBS_BUF_DIRECT_INIT_SIZE_MB` | 是 | `UBS_CONNECTS_BUF_SHARED_ENABLE` | `ubsocket_connects_buf_shared_enable` | — |
+| `UBS_CONN_SHARED_BUF_ENABLE` | bool | 1 | 0 / 1 | 是否跨连接共享 connects 收发缓冲；与共享 Jetty 同时开启时可能改写 `UBS_BUF_DIRECT_INIT_SIZE_MB` | 是 | `UBS_CONN_SHARED_BUF_ENABLE` | `ubsocket_connects_buf_shared_enable` | — |
 | `UBS_TX_PLAN_MODE` | std::string | "auto" | "threshold" / "merge" / "compose" / "auto" | 发送计划（tx plan builder）选择策略：threshold=阈值分批（小包内联、大包走 PRE_WRITE）；merge=按 mini block 合并后走大IO（实验特性）；compose=单条消息混合内联小IO与 PageBuffer 大IO；auto=按 iov 尺寸分布自动选择。固定值模式下不再按分布调整，开发调试项 | 是 | `UBS_TX_PLAN_MODE` | — | — |
 | `UBS_INLINE_DATA_THRESHOLD` | uint32_t | 6144 | 256-8192 | 大小包派发预算（字节，含 24B 消息头）：单笔 writev 总量 ≤ (值−24) 走 inline（WRITE_IN_BAND），否则走大包路径；默认 6144−24=6120；仅本端策略，无需两端一致 | 是 | `UBS_INLINE_DATA_THRESHOLD` | `ubsocket_inline_data_threshold` | — |
 | `UBS_WRITE_LARGE_THRESHOLD` | uint32_t | 64 | 0-1024 | 单次writev发送中大iovec分批发送，该值限制每批大iovec数量；0表示逐个flush | 是 | `UBS_WRITE_LARGE_THRESHOLD` | `ubsocket_write_large_threshold` | — |
@@ -30,9 +30,9 @@
 | `UBS_COMPOSE_MAX_SEND_BUF_UNITS` | uint32_t | 8 | 1-511 | compose 单条 PRE_WRITE_COMPOSE 消息占用 send_buf 的上限（1 unit = 128B），超出则拆成多条消息；默认 8 即 1KB；开发调试项 | 是 | `UBS_COMPOSE_MAX_SEND_BUF_UNITS` | — | — |
 | `UBS_COMPOSE_MAX_LARGE_64K_UNITS` | uint32_t | 16 | 4-64 | compose 单条消息携带的大IO数据量上限，单位 64KB（默认 16 即 1MB），超出则拆成多条消息；开发调试项 | 是 | `UBS_COMPOSE_MAX_LARGE_64K_UNITS` | — | — |
 | `UBS_RX_MAX_IN_FLIGHT` | uint32_t | 1024 | 1-32767 | 接收侧在途窗口：已到达但尚未被readv消费的报文数，超出窗口的报文直接丢弃；数据量与并发高时建议增大 | 是 | `UBS_RX_MAX_IN_FLIGHT` | `ubsocket_rx_max_in_flight` | — |
-| `UBS_CONN_BUF_COUNT` | uint32_t | 16384 | 1-32768 | 每个 data jetty 的 conn-buf 页个数（send+recv 合计，收发共享同一页池）；每个 ctx 含 jetties_per_ctx 个 data jetty；开发调试项 | 是 | `UBS_CONN_BUF_COUNT` | — | — |
-| `UBS_CONN_BUF_RECV_PERCENT` | uint32_t | 75 | 50-95 | conn-buf 池中用于接收（RX）的百分比，其余作为发送（SEND）配额；开发调试项 | 是 | `UBS_CONN_BUF_RECV_PERCENT` | — | — |
-| `UBS_CONN_BUF_PAGE_SIZE` | uint32_t | 2048 | 1024/2048/4096 | shared conn-buf 收发页大小（字节），仅支持 1024/2048/4096；开发调试项 | 是 | `UBS_CONN_BUF_PAGE_SIZE` | — | — |
+| `UBS_CONN_SHARED_BUF_PAGE_COUNT` | uint32_t | 16384 | 1-32768 | 每个 data jetty 的 conn-buf 页个数（send+recv 合计，收发共享同一页池）；每个 ctx 含 jetties_per_ctx 个 data jetty；开发调试项 | 是 | `UBS_CONN_SHARED_BUF_PAGE_COUNT` | — | — |
+| `UBS_CONN_SHARED_BUF_RECV_PAGE_PERCENT` | uint32_t | 75 | 50-95 | conn-buf 池中用于接收（RX）的百分比，其余作为发送（SEND）配额；开发调试项 | 是 | `UBS_CONN_SHARED_BUF_RECV_PAGE_PERCENT` | — | — |
+| `UBS_CONN_SHARED_BUF_PAGE_SIZE` | uint32_t | 2048 | 1024/2048/4096 | shared conn-buf 收发页大小（字节），仅支持 1024/2048/4096；开发调试项 | 是 | `UBS_CONN_SHARED_BUF_PAGE_SIZE` | — | — |
 | `UBS_FLOW_CONTROL` | std::string | "tx_fc" | "none" / "rx_fc" / "tx_fc" / "tx_rx_fc" | 流控模式：none=关闭；rx_fc=接收侧大消息流控（进程内所有连接在途的 RDMA READ WR 共享信用池）；tx_fc=发送侧流控（默认开启，`UBS_FC_TX_CREDIT_BYTES` 置 0 关闭）；tx_rx_fc=收发双向流控。busy_poll 模式下 rx_fc 自动关闭并打印告警，tx_fc 不受影响；开发调试项 | 是 | `UBS_FLOW_CONTROL` | — | — |
 | `UBS_FC_RX_CREDIT_READ_WRS` | uint32_t | 2048 | 64-8192 | 接收侧大消息流控的进程级信用额度（WR 条数维度）：所有连接同时在途的 RDMA READ WR 总数上限，超限的 READ 链暂存并按批提交，由 CQE 归还信用后继续；仅 `UBS_FLOW_CONTROL=rx_fc` 或 `tx_rx_fc` 时生效；开发调试项 | 是 | `UBS_FC_RX_CREDIT_READ_WRS` | — | — |
 | `UBS_FC_RX_CREDIT_BYTES` | uint64_t | 8 MiB | 1 MiB - 1 GiB | 接收侧大消息流控的内存维度额度：所有连接同时在途的 RDMA READ SGE 字节总数上限，与 `UBS_FC_RX_CREDIT_READ_WRS` 共同约束同一信用池，任一先到即限流；仅 `UBS_FLOW_CONTROL=rx_fc` 或 `tx_rx_fc` 时生效；开发调试项 | 是 | `UBS_FC_RX_CREDIT_BYTES` | — | — |

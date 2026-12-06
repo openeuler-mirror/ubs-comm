@@ -13,6 +13,7 @@
 #include <algorithm>
 
 #include "urma_setting.h"
+#include "urma_socket_types.h"
 
 namespace ock {
 namespace ubs {
@@ -83,7 +84,7 @@ Result IntermediateBufPool::Init(uint16_t page_size_kb, uint32_t total_page_coun
     /* The send path stamps the page index into the 17-bit wire buffer_offset, so the combined
      * page count must stay addressable in 17 bits. */
     if (UNLIKELY(page_size_kb == 0 || total_page_count == 0 || io_buffer_pool == nullptr ||
-                 total_page_count > (1U << 17))) {
+                 total_page_count > (1U << URMA_CONN_BUF_PAGE_INDEX_BITS))) {
         UBS_VLOG_ERR("Invalid params, page_size_kb=%u total_page_count=%u", page_size_kb, total_page_count);
         return UBS_INVALID_PARAM;
     }
@@ -168,7 +169,7 @@ bool IntermediateBufPool::AllocateBuf(BufDirection dir, uint32_t &index, void *&
         return false;
     }
 
-    if (dir == BufDirection::SEND && UNLIKELY(!TryReserveSendQuota())) {
+    if (dir == BufDirection::SEND && UNLIKELY(!TryAccqureSendQuota())) {
         return false;
     }
 

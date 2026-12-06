@@ -104,7 +104,7 @@ private:
     bool AllocateBufQuiet(BufDirection dir, uint32_t &index, void *&page) noexcept;
     void ReturnBufQuiet(BufDirection dir, uint32_t index) noexcept;
     /* SEND quota: at most send_limit_ pages may be outstanding for the TX path. */
-    bool TryReserveSendQuota() noexcept;
+    bool TryAccqureSendQuota() noexcept;
     void ReleaseSendQuota() noexcept;
 
 private:
@@ -152,7 +152,7 @@ ALWAYS_INLINE bool IntermediateBufPool::AllocateBufQuiet(BufDirection dir, uint3
     if (UNLIKELY(page_size_ == 0) || UNLIKELY(!inited_)) {
         return false;
     }
-    if (dir == BufDirection::SEND && UNLIKELY(!TryReserveSendQuota())) {
+    if (dir == BufDirection::SEND && UNLIKELY(!TryAccqureSendQuota())) {
         return false;
     }
     uintptr_t address = 0;
@@ -218,7 +218,7 @@ ALWAYS_INLINE bool IntermediateBufPool::FreeBufByAddr(BufDirection dir, const vo
     return true;
 }
 
-ALWAYS_INLINE bool IntermediateBufPool::TryReserveSendQuota() noexcept
+ALWAYS_INLINE bool IntermediateBufPool::TryAccqureSendQuota() noexcept
 {
     uint32_t cur = send_in_use_.load(std::memory_order_relaxed);
     while (cur < send_limit_) {
