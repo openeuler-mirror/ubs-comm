@@ -35,6 +35,9 @@ namespace {
  * valid Block over the head+pad region and reuse the zero-copy path. */
 static_assert(URMA_INLINE_MESSAGE_CTRL_COST == sizeof(Block), "inline payload offset must equal sizeof(Block)");
 
+/* Rate-limit window for the TX flow-control logs (trigger + idle reclaim): 10 minutes. */
+constexpr uint64_t FC_LOG_INTERVAL_NS = 600000000000ULL;
+
 void SetupComposeHead(UrmaMessageHead *head, uint64_t seq_no, size_t alloc_size, int slice_count) noexcept
 {
     head->sequence_no = static_cast<uint32_t>(seq_no);
@@ -92,8 +95,9 @@ void ReclaimIdleSockets(UrmaFcTxCreditLimiter &limiter, uint64_t timeoutNs) noex
         }
         s->ReclaimIdleCredit(actualReleased);
         limiter.IncIdleReclaimCount();
-        UBS_VLOG_WARN("idle credit reclaim: fd=%d want=%llu released=%llu", fd,
-                      static_cast<unsigned long long>(wantBytes), static_cast<unsigned long long>(actualReleased));
+        UBS_VLOG_WARN_EVERY_NSEC(FC_LOG_INTERVAL_NS, "idle credit reclaim: fd=%d want=%llu released=%llu", fd,
+                                 static_cast<unsigned long long>(wantBytes),
+                                 static_cast<unsigned long long>(actualReleased));
     }
 }
 
@@ -149,13 +153,15 @@ ssize_t DataTxPlanExecutor::Execute(const SocketPtr &sock, const TxPlan &plan, u
             PROF_START(URMA_TX_FC_CHARGE);
             uint64_t granted = limiter.AcquireCredit(charge);
             if (granted == 0) {
-                UBS_VLOG_INFO_EVERY_MINUTE("tx flow contrl trigger");
                 /* Park then re-check: registration (with this batch's demand) makes the socket
                  * eligible for the next matching wake-up. Two-tier reclaim before the retry -
                  * writer account residuals fold back, release shards drain - leaves the pool
                  * view exact (the crux of the tiered-shard wiring). */
                 PROF_START(URMA_TX_FC_DENY);
                 const uint64_t epoch = limiter.ParkSocket(sock->Fd(), urma_sock->SockGeneration(), charge);
+                UBS_VLOG_INFO_EVERY_NSEC(FC_LOG_INTERVAL_NS, "tx flow control trigger: fd=%d want=%llu waiters=%llu",
+                                         sock->Fd(), static_cast<unsigned long long>(charge),
+                                         static_cast<unsigned long long>(limiter.WaitingCount()));
                 limiter.ShardReclaimAll();
                 granted = limiter.AcquireCredit(charge);
                 if (granted == 0 && limiter.BeginReclaimIdle(timeoutNs)) {
