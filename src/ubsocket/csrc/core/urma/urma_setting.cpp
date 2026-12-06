@@ -117,7 +117,7 @@ uint32_t UrmaSetting::UBS_TX_MERGE_MAX_IOVCNT =
 uint32_t UrmaSetting::UBS_RX_MAX_IN_FLIGHT =
     1024; /* rx reorder window bound; must exceed max ctrl msgs per send_buf (cap/alloc_unit) or the overflow path drops events */
 uint32_t UrmaSetting::UBS_CONN_BUF_COUNT =
-    8192; /* per data jetty conn-buf page count = total send+recv pages (directions share one pool) */
+    16384; /* per data jetty conn-buf page count = total send+recv pages (directions share one pool) */
 uint32_t UrmaSetting::UBS_CONN_BUF_RECV_PERCENT =
     75; /* percentage of the conn-buf pool reserved for RX; the rest is the SEND cap */
 uint32_t UrmaSetting::URMA_CONN_BUF_PAGE_SIZE =

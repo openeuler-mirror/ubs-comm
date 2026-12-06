@@ -128,7 +128,7 @@ public:
     static uint32_t
         UBS_RX_MAX_IN_FLIGHT; /* rx reorder window bound: seq at or beyond consumed + this is rejected (keep > max ctrl msgs per send_buf; the 23-bit wire seq expands into the 64-bit logical space as long as this stays below 2^22) */
     /* per data jetty conn-buf page count = total send+recv pages (directions share one pool); the
-     * unified pool holds one jetty's worth per data jetty (UBS_CONN_BUF_COUNT, default 8192). */
+     * unified pool holds one jetty's worth per data jetty (UBS_CONN_BUF_COUNT, default 16384). */
     static uint32_t UBS_CONN_BUF_COUNT;
     /* shared conn-buf send/recv page size in bytes (UBS_CONN_BUF_PAGE_SIZE, default 2048;
      * allowed 1024 / 2048 / 4096). Runtime-configurable, read by the geometry/tx/rx paths. */
