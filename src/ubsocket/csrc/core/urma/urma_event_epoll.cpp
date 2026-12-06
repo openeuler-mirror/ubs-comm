@@ -324,7 +324,7 @@ int UrmaEventPoll::EpollWait(struct epoll_event *events, int maxevents, int time
         /* 常规 urma socket eventfd 事件(如 EPOLLOUT / 跨线程通知), 与原有处理一致 */
         auto sock = GetSocketChecked(event_data->socket_fd);
         if (UNLIKELY(sock == nullptr || sock->Type() == SocketProtocol::TCP)) {
-            UBS_VLOG_ERR("event wait wake up socket(%d) invalid.", event_data->socket_fd);
+            UBS_VLOG_DEBUG("event wait wake up socket(%d) invalid.", event_data->socket_fd);
             continue;
         }
 
