@@ -903,8 +903,13 @@ ConnStageResult UrmaConnOps::DoWaitNegotiate()
         UBS_SLOG_WARN("UrmaConnOps CreateResourcesAndStageLocal failed, so local URMA resources and staged segments "
                       "cannot be prepared and setup fails or may degrade. ( "
                       << "ret=" << create_ret << ", local_fd=" << fd_ << " )");
-        MarkFailure(ECONNREFUSED, IsDegradable(create_ret) || (urma_sock_ != nullptr && urma_sock_->DegradeEnable()));
-        return ConnStageResult::kFailed;
+        if (urma_sock_ == nullptr) {
+            MarkFailure(ECONNREFUSED, IsDegradable(create_ret));
+            return ConnStageResult::kFailed;
+        }
+        local_seg_ex_ = {};
+        local_seg_ex_.ex.exchange_version = URMA_EXCHANGE_DEGRADE_SENTINEL;
+        StageControl(&local_seg_ex_, sizeof(local_seg_ex_));
     }
     state_.store(ConnState::kWaitPeerRes, std::memory_order_release);
     return ConnStageResult::kPending; /* 下一阶段由后续 POLLOUT（续发 local seg）驱动 */

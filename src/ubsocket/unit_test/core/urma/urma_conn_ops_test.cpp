@@ -560,7 +560,7 @@ TEST_F(UrmaConnOpsTest, ClientDoWaitNegotiate_VersionMajorMismatch_ReturnsFailed
     EXPECT_EQ(ECONNREFUSED, ops->FailureErrno());
 }
 
-TEST_F(UrmaConnOpsTest, ClientDoWaitNegotiate_CreateResourcesFail_DegradableByConnFlag)
+TEST_F(UrmaConnOpsTest, ClientDoWaitNegotiate_CreateResourcesFail_StagesDegradeSentinelSeg)
 {
     SocketPtr sock_ptr;
     ConnectorOpsPtr conn_ops;
@@ -578,8 +578,12 @@ TEST_F(UrmaConnOpsTest, ClientDoWaitNegotiate_CreateResourcesFail_DegradableByCo
     MOCKER_CPP(&SocketBase::GenerateSocketCommOps).stubs().will(returnValue(static_cast<ock::ubs::Result>(UBS_OK)));
     MOCKER_CPP(&UrmaSocket::CreateUrmaResources).stubs().will(returnValue(static_cast<ock::ubs::Result>(UBS_ERROR)));
 
-    EXPECT_EQ(ConnStageResult::kFailed, ops->Execute(1000));
-    EXPECT_TRUE(ops->degradable_); /* rsp conn_flag 带 DEGRADABLE → 失败可降级 */
+    EXPECT_EQ(ConnStageResult::kPending, ops->Execute(1000));
+    EXPECT_EQ(ConnState::kWaitPeerRes, ops->State());
+    ASSERT_EQ(sizeof(UrmaSockSegExInfo), ops->pending_send_buf_.size());
+    UrmaSockSegExInfo staged = {};
+    memcpy(&staged, ops->pending_send_buf_.data(), sizeof(staged));
+    EXPECT_EQ(URMA_EXCHANGE_DEGRADE_SENTINEL, staged.ex.exchange_version);
     GlobalMockObject::verify();
 }
 
