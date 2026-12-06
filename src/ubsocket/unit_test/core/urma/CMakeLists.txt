@@ -232,6 +232,7 @@ add_urma_full_test(urma_wrapper_test urma_wrapper_test.cpp)
 add_urma_full_test(urma_fc_rx_credit_limiter_test urma_fc_rx_credit_limiter_test.cpp)
 add_urma_full_test(urma_fc_tx_credit_limiter_test urma_fc_tx_credit_limiter_test.cpp)
 add_urma_full_test(urma_tx_idle_reclaim_test urma_tx_idle_reclaim_test.cpp)
+add_urma_full_test(urma_periodic_manager_test urma_periodic_manager_test.cpp)
 
 
 add_urma_test(urma_socket_buf_test)

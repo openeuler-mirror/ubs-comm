@@ -26,6 +26,7 @@
 #include "tx_rx/urma_data_tx_send_buf.h"
 #include "tx_rx/urma_data_ring_buf.h"
 #include "urma_backend.h"
+#include "urma_periodic_manager.h"
 #include "urma_setting.h"
 #include "urma_socket_types.h"
 #include "urma_wrapper.h"
@@ -459,6 +460,63 @@ protected:
     int DoNotifyWritable() override;
 
 private:
+    ALWAYS_INLINE void AddTxAckInflight() noexcept
+    {
+        auto &timer = tx_ack_timer_;
+        auto &count = timer.tx_inflight_count_;
+        auto inflight = count.load(std::memory_order_relaxed);
+        while (true) {
+            if (inflight == 0) {
+                SpinLockGuard guard(timer.timer_spin_lock_);
+                inflight = count.load(std::memory_order_relaxed);
+                if (inflight == 0) {
+                    /* Publish a new in-flight period after clearing its send timestamp. */
+                    timer.tx_last_time_.store(0, std::memory_order_relaxed);
+                    count.store(1, std::memory_order_release);
+                    return;
+                }
+            }
+            if (count.compare_exchange_weak(inflight, inflight + 1, std::memory_order_acquire,
+                                            std::memory_order_relaxed)) {
+                return;
+            }
+        }
+    }
+
+    template <typename Post>
+    urma_status_t PostTrackedData(Post post, bool expectsAck = true) noexcept
+    {
+        if (!expectsAck || !TracksTxAck()) {
+            return post();
+        }
+        /* An ACK can be consumed before post() returns. */
+        AddTxAckInflight();
+        const auto status = post();
+        if (UNLIKELY(status != URMA_SUCCESS)) {
+            tx_ack_timer_.tx_inflight_count_.fetch_sub(1, std::memory_order_relaxed);
+        }
+        return status;
+    }
+
+    ALWAYS_INLINE urma_status_t PostTrackedWrite(const urma_rw_wr_t &wr, uint64_t userCtx, uint64_t seqNo) noexcept
+    {
+        const auto completeEnable = seqNo % (CalcJfsDepth() / 4) == 0 ? 1U : 0U;
+        return PostTrackedData([&] { return jetty_->PostWriteImm(wr, userCtx, completeEnable); });
+    }
+
+    bool TracksTxAck() const noexcept
+    {
+        return UrmaSetting::UBS_TX_ACK_TIMEOUT_MS != 0 && create_type_ == SOCK_CREATE_TYPE_CONNECT;
+    }
+    bool CanMonitorTxAck() noexcept;
+    bool TryMarkTxAckBroken() noexcept;
+    void RecordBrokenConn() noexcept
+    {
+        UrmaBackend::Instance().RecordBrokenConn(GetPeerAddrId(), GetConnId());
+    }
+    void OnDataAck() noexcept;
+    void RecordLastTxTime() noexcept;
+
     int DeliverReadable();
     void CaptureServerPeerAddrId() noexcept;
     /* Transport resources detached from the socket under ctrl_mutex_. Destroying the bundle must
@@ -548,6 +606,8 @@ private:
      * it in one shot. */
     std::atomic<int32_t> tx_inflight_credit_{0};
 
+    TxAckTimerState tx_ack_timer_;
+
     friend class UrmaAcceptorOps;
     friend class UrmaConnOps;
     friend class UrmaConnectorOps;
@@ -558,6 +618,7 @@ private:
     friend class UrmaRxOps;
     friend class QueueRxDispatcher; /* drains deferred events: re-reads seq from recv_buf */
     friend class UrmaAliveManager;
+    friend class PeriodicManager;
 };
 using UrmaSocketPtr = Ref<UrmaSocket>;
 

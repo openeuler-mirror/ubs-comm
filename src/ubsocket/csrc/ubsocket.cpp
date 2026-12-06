@@ -24,6 +24,7 @@
 #include "core/urma/urma_backend.h"
 #define UBS_BACKEND_INIT()            urma::UrmaBackend::Instance().Init()
 #define UBS_BACKEND_UNINIT()          urma::UrmaBackend::Instance().UnInit()
+#define UBS_BACKEND_STOP_TX_ACK_TIMER() urma::UrmaBackend::Instance().StopTxAckTimer()
 #define UBS_BACKEND_SET_LOG_LEVEL(l)  urma::UrmaBackend::Instance().SetLogLevel(l)
 #define UBS_BACKEND_GET_ALLOCATOR()   urma::UrmaBackend::Instance().GetAllocator()
 #define UBS_LOAD_FLAGS                (LOAD_LIBC | LOAD_URMA)
@@ -255,6 +256,7 @@ void ubsocket_uninit()
     // Join the half_async pool before socket resources are reclaimed: workers hold Acceptor refs and
     // undelivered fds; stopping late would touch freed objects, and no single Acceptor owns Stop anymore.
     ExecutorService::GetExecutorService()->Stop();
+    UBS_BACKEND_STOP_TX_ACK_TIMER();
     TxCqePoller::Instance().Stop();
     /*
      * Graceful URMA close before teardown: post a CLOSE WR on every still-open urma socket so the

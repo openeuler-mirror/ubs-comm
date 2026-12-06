@@ -170,6 +170,7 @@ public:
     static uint64_t UBS_BAD_UBPORT_TTL;
     static uint64_t UBS_PATH_COOLING_TTL;
     static uint32_t UBS_KEEPALIVE_TIME;
+    static uint32_t UBS_TX_ACK_TIMEOUT_MS;
     static uint32_t UBS_KEEPALIVE_INTVL;
     static uint32_t UBS_KEEPALIVE_PROBES;
 

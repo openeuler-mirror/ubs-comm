@@ -25,6 +25,7 @@
 #include "under_api/dl_api.h"
 #include "under_api/dl_libc_api.h"
 #include "urma_jetty_path_pool.h"
+#include "urma_periodic_manager.h"
 #include "urma_resource_reaper.h"
 #include "urma_socket.h"
 #include "urma_socket_acceptor_ops.h"
@@ -251,6 +252,12 @@ Result UrmaBackend::Init(bool initUrmaOnly) noexcept
          * covered by the active_ gate. */
         UrmaFcEventAdapter::AttachPollerSet(poller_set_);
 
+        if (UrmaSetting::UBS_TX_ACK_TIMEOUT_MS != 0 &&
+            PeriodicManager::Instance().Start(UrmaSetting::UBS_TX_ACK_TIMEOUT_MS) != UBS_OK) {
+            UnInitInner();
+            return UBS_ERROR;
+        }
+
         /* only a full init (context/poller/jetty/object pools) marks the backend usable */
         inited_ = true;
     }
@@ -266,6 +273,8 @@ void UrmaBackend::UnInit() noexcept
         return;
     }
 
+    PeriodicManager::Instance().Stop();
+
     ClearPendingClose();
 
     UnInitKeepAliveManager();
@@ -274,6 +283,12 @@ void UrmaBackend::UnInit() noexcept
 
     inited_ = false;
     UBS_VLOG_DEBUG("Un-initialized");
+}
+
+void UrmaBackend::StopTxAckTimer() noexcept
+{
+    std::lock_guard<std::mutex> locker(mutex_);
+    PeriodicManager::Instance().Stop();
 }
 
 void UrmaBackend::UnInitInner() noexcept
