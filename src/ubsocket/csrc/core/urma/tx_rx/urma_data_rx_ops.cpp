@@ -1167,6 +1167,15 @@ ssize_t UrmaRxOps::ReadVOnce(const SocketPtr &sock, const struct iovec *iov, int
     if (zero_copy && iovcnt != 1) {
         zero_copy = false;
     }
+    /* A slot partially consumed by the copy path (consume_offset_ > 0) must finish on the copy
+     * path: ZeroCopyRead re-splices the whole block chain from its start and ignores
+     * consume_offset_, which would redeliver the already-consumed prefix and desync brpc's
+     * stream (observed as "body as message header" under load when a readv boundary fell inside
+     * a DIRECT/INLINE message following compose messages). RetireHead resets the offset once the
+     * slot is fully drained, after which a later slot may use the zero-copy path again. */
+    if (zero_copy && consume_offset_ != 0) {
+        zero_copy = false;
+    }
     /*
      * 零拷贝读把 iov[0].iov_base 按 mini block 掩码成 Block* 后直接解引用；dst 不在 ubsocket 池内时
      * （如 brpc IOBuf 走 escape malloc 的块）掩码结果是野指针，不能当 Block 用，退回下面的拷贝路径。
