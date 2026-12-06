@@ -99,7 +99,7 @@ uint32_t UrmaSetting::UBS_KEEPALIVE_PROBES = 1;
 BufShrinkMode UrmaSetting::UBS_BUF_SHRINK_MODE = BufShrinkMode::ENABLED;
 uint32_t UrmaSetting::UBS_CONNECTS_BUF_DEFAULT_KB = 64;
 uint32_t UrmaSetting::UBS_INLINE_DATA_THRESHOLD =
-    6144; /* inline budget in bytes (incl. header); effective dispatch threshold = value - URMA_INLINE_MESSAGE_CTRL_COST (default 6144-24=6120) */
+    6144; /* inline budget in bytes (incl. block-aligned header); effective dispatch threshold = value - URMA_INLINE_MESSAGE_CTRL_COST (default 6144-32=6112) */
 uint32_t UrmaSetting::UBS_WRITE_LARGE_THRESHOLD =
     64; /* large-iov batching threshold in ThresholdTxPlanBuilder; 0 = flush each large iov individually */
 uint32_t UrmaSetting::UBS_WRITE_SMALL_THRESHOLD =

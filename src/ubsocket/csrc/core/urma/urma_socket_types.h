@@ -210,6 +210,7 @@ enum IOOpcode : uint8_t {
     KEEP_ALIVE_ACK = 7,    /* ack for keep alive probe msg */
     PRE_WRITE_COMPOSE = 8,
     POST_WRITE_COMPOSE = 9, /* compose ack: release send buf/refs but do NOT return TX credit (compose is ungated) */
+    POOL_DATA_BLOCK = 10    /* local-only RX marker: shared conn-buf page materialized as a Block chain */
 };
 
 inline bool IsCtrlOpcode(uint64_t opcode) noexcept
@@ -351,7 +352,14 @@ struct UrmaCtrlMessage {
         UrmaMessageInlineBody small_io;
     };
 };
-constexpr uint32_t URMA_INLINE_MESSAGE_CTRL_COST = sizeof(UrmaMessageHead);
+constexpr uint32_t URMA_INLINE_BLOCK_HEAD_SIZE =
+    32U; /* sizeof(ubs::Block); see static_assert in urma_data_tx_plan_executor.cpp */
+/* Inline payload offset. The 24-byte UrmaMessageHead is followed by an 8-byte pad so the payload
+ * starts at sizeof(Block): the receiver overwrites [0,32) with a valid Block and hands the page to
+ * the upper layer via the zero-copy path. */
+constexpr uint32_t URMA_INLINE_MESSAGE_CTRL_COST = URMA_INLINE_BLOCK_HEAD_SIZE;
+static_assert(sizeof(UrmaMessageHead) <= URMA_INLINE_MESSAGE_CTRL_COST,
+              "inline payload offset must cover UrmaMessageHead");
 
 /* Round a byte count up to a whole multiple of `unit`: the single arithmetic form behind
  * every ring allocation size and transfer-length computation. Both arguments are fully
@@ -572,6 +580,10 @@ union EpollDispatchCommandUnion {
         uint64_t command : 2; /* bits 62-63: EpollDispatchCommandType */
     } data_reached;
 
+    /* DATA_REACHED_POOL (INLINE) reuses bit 24 of the imm word to flag that the poller already
+     * reposted a fresh page and the received page is now owned by the slot (built into a Block). */
+    static constexpr uint64_t DATA_REACHED_POOL_REPOSTED_BIT = 1ULL << 24;
+
     struct {
         uint64_t seq_no : 32;   /* bits 0-31: message sequence number */
         uint64_t reserved : 30; /* bits 32-61: must be 0 */
@@ -590,10 +602,10 @@ union EpollDispatchCommandUnion {
         return cmd;
     }
 
-    static EpollDispatchCommandUnion MakeDataReachedPool(ReceiverCRContext recv_ctx) noexcept
+    static EpollDispatchCommandUnion MakeDataReachedPool(ReceiverCRContext recv_ctx, bool reposted = false) noexcept
     {
         EpollDispatchCommandUnion cmd;
-        cmd.data_reached.imm = recv_ctx.value;
+        cmd.data_reached.imm = (recv_ctx.value & 0xFFFFFFULL) | (reposted ? DATA_REACHED_POOL_REPOSTED_BIT : 0ULL);
         cmd.data_reached.command = static_cast<uint64_t>(EpollDispatchCommandType::DATA_REACHED_POOL);
         return cmd;
     }
@@ -625,7 +637,11 @@ union EpollDispatchCommandUnion {
     /* Valid when Type() == DATA_REACHED_POOL. */
     ReceiverCRContext RecvCtx() const noexcept
     {
-        return ReceiverCRContext{data_reached.imm};
+        return ReceiverCRContext{data_reached.imm & 0xFFFFFFULL};
+    }
+    bool PoolReposted() const noexcept
+    {
+        return (data_reached.imm & DATA_REACHED_POOL_REPOSTED_BIT) != 0;
     }
 
     /* Valid when Type() == DATA_READ_FINISHED. */
