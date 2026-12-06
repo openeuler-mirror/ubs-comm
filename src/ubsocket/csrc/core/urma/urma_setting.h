@@ -74,7 +74,7 @@ public:
 
 public:
     /* ---- protocol constants (NOT runtime-configurable; both ends identical by code) ---- */
-    /* wire offset granularity in bytes: the interpretation scale of the 16-bit buffer_offset
+    /* wire offset granularity in bytes: the interpretation scale of the 17-bit buffer_offset
      * wire field (see urma_socket_types.h WriteImmData) and the ring slot allocation unit */
     static constexpr uint32_t URMA_SND_BUFF_ALLOC_UNIT = 128;
     /* Max iov entries handled by one data-plane TX preprocessing/planning pass for a writev;

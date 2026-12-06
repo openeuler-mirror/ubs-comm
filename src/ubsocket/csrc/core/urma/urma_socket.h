@@ -171,9 +171,9 @@ public:
     /* fd 世代号(per-fd epoch): 进程级按 fd 索引的世代表, 仅同一 fd 被复用(重新构造
      * UrmaSocket)时自增, 构造时盖章到本 socket 发出的所有 user_ctx; fd 复用后新旧
      * socket 世代不同, CQE 分发时比对即可识别并丢弃上一连接的晚到 CQE。
-     * 位宽: 成员为 uint8_t, 有效世代空间 256; SenderCRContext.gen 为 10 bit, 直接容纳
-     * 该值, 盖章侧与比对侧无需掩码即可保持一致(误放行需同一 fd 在晚到 CQE 存活窗口内
-     * 被复用 256 次, 弱于原 10bit 全量成员的 1024 次)。
+     * 位宽: 成员为 uint8_t, 有效世代空间 128(低 7 位); SenderCRContext.gen 为 8 bit,
+     * WriteImmData::ubsocket.gen 为 7 bit, 两者都直接容纳该值, 盖章侧与比对侧无需掩码即可
+     * 保持一致(误放行需同一 fd 在晚到 CQE 存活窗口内被复用 128 次)。
      * 注意: 若未来支持同一对象 DestroyUrmaResources 后再 CreateUrmaResources 复用,
      * 须在销毁点提升 gen 并重新给已投递的 recv WR 盖章, 否则旧 jetty 的晚到
      * CQE 会因 gen 相同被放行 */
@@ -182,9 +182,10 @@ public:
         return cqe_generation_;
     }
 
-    /* Raw fd generation (uint32 storage, 16-bit value domain: the per-fd epoch table
-     * fetch_add is uint16_t). Used as the flow-control wait-table key to tell connections
-     * apart across fd reuse; constant for the socket's lifetime, readable on any thread. */
+    /* Raw fd generation (uint32 storage, 7-bit value domain: the per-fd epoch table fetch_add
+     * is masked to 0x7F to match WriteImmData::ubsocket.gen). Used as the flow-control
+     * wait-table key to tell connections apart across fd reuse; constant for the socket's
+     * lifetime, readable on any thread. */
     uint32_t SockGeneration() const noexcept
     {
         return cqe_generation_;

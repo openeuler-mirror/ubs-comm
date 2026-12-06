@@ -270,3 +270,16 @@ TEST_F(IntermediateBufPoolTest, GrantPathRespectsSendQuota)
     });
     EXPECT_TRUE(ok);
 }
+
+/* The conn-buf page index is stamped into 17-bit wire fields (data_offset/buffer_offset), so
+ * Init must accept up to 2^17 pages and reject anything beyond that. */
+TEST(IntermediateBufPoolLimit, RejectsAbove17BitAddressable)
+{
+    auto io = MakeRef<UrmaIoBufferPool>();
+    ASSERT_NE(nullptr, io.Get());
+    auto pool = MakeRef<IntermediateBufPool>();
+    ASSERT_NE(nullptr, pool.Get());
+
+    EXPECT_EQ(UBS_INVALID_PARAM, pool->Init(TEST_PAGE_SIZE_KB, (1U << 17) + 1U, io));
+    pool->UnInit();
+}

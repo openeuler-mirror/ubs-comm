@@ -39,8 +39,8 @@ enum class BufDirection : uint8_t {
  * send-side model (aligned allocation, thread-cache acquire/free).
  *
  * Index space: page index = (address - GetBufStartAddr()) / page_size. The send path stamps this
- * index into the wire buffer_offset (16-bit) and the receive path keeps it in the imm fd field, so
- * the total page count is bounded by UINT16_MAX.
+ * index into the wire buffer_offset (17-bit) and the receive path keeps it in the imm fd field, so
+ * the total page count is bounded by 2^17.
  */
 class IntermediateBufPool : public Referable {
 public:

@@ -38,7 +38,7 @@ inline const char *ConnBufModeName(ConnBufMode mode) noexcept
 }
 
 constexpr uint32_t URMA_CONTROL_PLANE_MAGIC = 0x55424C49; /* "UBLI" */
-/* wire offset granularity: the interpretation scale of the 16-bit wire field
+/* wire offset granularity: the interpretation scale of the 17-bit wire field
  * buffer_offset below — defined as UrmaSetting::URMA_SND_BUFF_ALLOC_UNIT (urma_setting.h) */
 /* URMA_SEND_BUF_DEFAULT_KB / URMA_RECV_BUF_DEFAULT_KB externalized to UrmaSetting::UBS_CONNECTS_BUF_DEFAULT_KB;
 constexpr uint32_t URMA_SEND_BUF_OFFSET_GRANULARITY = 8192;     /* 8K */
@@ -131,8 +131,8 @@ union ReceiverCRContext {
     struct BufferedContext {
         uint64_t use_buf : 1;
         uint64_t jfr_index : 7;
-        uint64_t buf_index : 16;
-        uint64_t reserved : 40;
+        uint64_t buf_index : 17;
+        uint64_t reserved : 39;
 
         explicit BufferedContext(uint32_t jfr = 0, uint32_t buf = 0) noexcept
             : use_buf{1U},
@@ -167,10 +167,10 @@ union WriteImmData {
     } urma;
     struct {
         uint64_t opcode : 5;         /* bits 0-4 UBSocket ring buffer io op code (IOOpcode, 0~31) */
-        uint64_t buffer_offset : 16; /* bits 5-20 ring buffer offset, 128B unit (0~65535 slots = 0~8MB) */
-        uint64_t seq : 15;           /* bits 21-35 seq of the request being acked (0~32767) */
-        uint64_t fd : 18;            /* bits 36-53 socket fd the request belongs to (0~262143) */
-        uint64_t gen : 8;            /* bits 54-61 socket fd generation belongs to (0~256) */
+        uint64_t buffer_offset : 17; /* bits 5-21 ring buffer offset, 128B unit (0~131071 slots = 0~16MB) */
+        uint64_t seq : 15;           /* bits 22-36 seq of the request being acked (0~32767) */
+        uint64_t fd : 18;            /* bits 37-54 socket fd the request belongs to (0~262143) */
+        uint64_t gen : 7;            /* bits 55-61 socket fd generation belongs to (0~127) */
         uint64_t reserved : 2;       /* bits 62-63 reserved, must be 0 */
     } ubsocket;
 
@@ -251,9 +251,9 @@ enum class LocalCloseState : uint8_t {
  *   ------  -----  ------------------------------------------------------------
  *   0x00      8    one uint64_t bitfield word:
  *                    sequence_no     : 23   bits [22:0]
- *                    data_offset     : 16   bits [38:23]
- *                    data_count      : 18   bits [56:39]  (small io: bytes, large io: buffer count)
- *                    opcode          : 6    bits [62:57]  (same as WriteImmData::ubsocket.opcode)
+ *                    data_offset     : 17   bits [39:23]
+ *                    data_count      : 18   bits [57:40]  (small io: bytes, large io: buffer count)
+ *                    opcode          : 5    bits [62:58]  (same as WriteImmData::ubsocket.opcode)
  *                    first_slice_type: 1    bit  [63]     (0=DATA, 1=PTR; PRE_WRITE_COMPOSE only)
  *   0x08      8    ms_ctx, one uint64_t word:
  *                    message_size    : 16   bits [15:0]
@@ -264,9 +264,9 @@ enum class LocalCloseState : uint8_t {
  */
 struct UrmaMessageHead {
     uint64_t sequence_no : 23;
-    uint64_t data_offset : 16;
+    uint64_t data_offset : 17;
     uint64_t data_count : 18;      // small io: bytes count, large io: buffer count
-    uint64_t opcode : 6;           // same meaning as WriteImmData::ubsocket.opcode (IOOpcode)
+    uint64_t opcode : 5;           // same meaning as WriteImmData::ubsocket.opcode (IOOpcode)
     uint64_t first_slice_type : 1; // PRE_WRITE_COMPOSE first slice type (never END): 0=DATA, 1=PTR
     union {
         struct {
@@ -580,9 +580,11 @@ union EpollDispatchCommandUnion {
         uint64_t command : 2; /* bits 62-63: EpollDispatchCommandType */
     } data_reached;
 
-    /* DATA_REACHED_POOL (INLINE) reuses bit 24 of the imm word to flag that the poller already
-     * reposted a fresh page and the received page is now owned by the slot (built into a Block). */
-    static constexpr uint64_t DATA_REACHED_POOL_REPOSTED_BIT = 1ULL << 24;
+    /* DATA_REACHED_POOL (INLINE) reuses bit 25 of the imm word to flag that the poller already
+     * reposted a fresh page and the received page is now owned by the slot (built into a Block).
+     * Bits 0..24 hold ReceiverCRContext (use_buf 1 + jfr_index 7 + buf_index 17). */
+    static constexpr uint64_t DATA_REACHED_POOL_CTX_MASK = 0x1FFFFFFULL;
+    static constexpr uint64_t DATA_REACHED_POOL_REPOSTED_BIT = 1ULL << 25;
 
     struct {
         uint64_t seq_no : 32;   /* bits 0-31: message sequence number */
@@ -605,7 +607,8 @@ union EpollDispatchCommandUnion {
     static EpollDispatchCommandUnion MakeDataReachedPool(ReceiverCRContext recv_ctx, bool reposted = false) noexcept
     {
         EpollDispatchCommandUnion cmd;
-        cmd.data_reached.imm = (recv_ctx.value & 0xFFFFFFULL) | (reposted ? DATA_REACHED_POOL_REPOSTED_BIT : 0ULL);
+        cmd.data_reached.imm = (recv_ctx.value & DATA_REACHED_POOL_CTX_MASK) |
+                               (reposted ? DATA_REACHED_POOL_REPOSTED_BIT : 0ULL);
         cmd.data_reached.command = static_cast<uint64_t>(EpollDispatchCommandType::DATA_REACHED_POOL);
         return cmd;
     }
@@ -637,7 +640,7 @@ union EpollDispatchCommandUnion {
     /* Valid when Type() == DATA_REACHED_POOL. */
     ReceiverCRContext RecvCtx() const noexcept
     {
-        return ReceiverCRContext{data_reached.imm & 0xFFFFFFULL};
+        return ReceiverCRContext{data_reached.imm & DATA_REACHED_POOL_CTX_MASK};
     }
     bool PoolReposted() const noexcept
     {

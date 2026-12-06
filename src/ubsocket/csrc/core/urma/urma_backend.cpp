@@ -77,7 +77,7 @@ Result CalcConnBufGeometry(const UrmaContextPoolPtr &context_pool, ConnBufGeomet
         align *= allocator::STATIC_ALLOC_GC_BATCH_SIZE;
     }
     const uint64_t total_pages = ((total_raw + align - 1U) / align) * align;
-    if (UNLIKELY(total_pages > (1U << 16))) {
+    if (UNLIKELY(total_pages > (1U << 17))) {
         return UBS_INVALID_PARAM;
     }
     geo.prefill_depth = CalcConnBufRxPrefillDepth(geo.depth, URMA_MAX_JFC_DEPTH);

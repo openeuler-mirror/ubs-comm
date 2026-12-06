@@ -1394,3 +1394,52 @@ TEST_F(UrmaDataRxTest, ComposeMaterialize_RejectsInvalidLogicalSizeBeforeAllocat
               rx.MaterializeComposePayload(sock_, 5, slot, parsed, URMA_COMPOSE_MAX_LOGICAL_BYTES + 1, ptr_slices));
     EXPECT_EQ(nullptr, slot.data_block);
 }
+/* ---- 17-bit conn-buf page index widening (was 16-bit) ---- */
+TEST(UrmaSocketTypesWidenedIndex, ReceiverContextCarries17BitBufIndex)
+{
+    constexpr uint32_t kMaxIndex = (1U << 17) - 1U;
+    ReceiverCRContext ctx(3U, kMaxIndex);
+    EXPECT_EQ(1U, ctx.with_buf.use_buf);
+    EXPECT_EQ(3U, ctx.with_buf.jfr_index);
+    EXPECT_EQ(kMaxIndex, static_cast<uint32_t>(ctx.with_buf.buf_index));
+
+    auto cmd = EpollDispatchCommandUnion::MakeDataReachedPool(ctx, true);
+    EXPECT_EQ(EpollDispatchCommandType::DATA_REACHED_POOL, cmd.Type());
+    EXPECT_TRUE(cmd.PoolReposted());
+    ReceiverCRContext decoded = cmd.RecvCtx();
+    EXPECT_EQ(1U, decoded.with_buf.use_buf);
+    EXPECT_EQ(3U, decoded.with_buf.jfr_index);
+    EXPECT_EQ(kMaxIndex, static_cast<uint32_t>(decoded.with_buf.buf_index));
+
+    auto plain = EpollDispatchCommandUnion::MakeDataReachedPool(ctx, false);
+    EXPECT_EQ(EpollDispatchCommandType::DATA_REACHED_POOL, plain.Type());
+    EXPECT_FALSE(plain.PoolReposted());
+    EXPECT_EQ(kMaxIndex, static_cast<uint32_t>(plain.RecvCtx().with_buf.buf_index));
+}
+
+TEST(UrmaSocketTypesWidenedIndex, WriteImmCarries17BitOffsetAnd7BitGen)
+{
+    constexpr uint64_t kMaxOffset = (1ULL << 17) - 1ULL;
+    WriteImmData imm{static_cast<uint64_t>(WRITE_IN_BAND), kMaxOffset, 123, 456, 127};
+    EXPECT_EQ(static_cast<uint64_t>(WRITE_IN_BAND), imm.ubsocket.opcode);
+    EXPECT_EQ(kMaxOffset, imm.ubsocket.buffer_offset);
+    EXPECT_EQ(123U, imm.ubsocket.seq);
+    EXPECT_EQ(456U, imm.ubsocket.fd);
+    EXPECT_EQ(127U, imm.ubsocket.gen);
+    EXPECT_EQ(0U, imm.ubsocket.reserved);
+}
+
+TEST(UrmaSocketTypesWidenedIndex, MessageHeadCarries17BitDataOffset)
+{
+    UrmaMessageHead head{};
+    head.sequence_no = 0x7FFFFF;
+    head.data_offset = static_cast<uint64_t>((1U << 17) - 1U);
+    head.data_count = 0x3FFFF;
+    head.opcode = static_cast<uint64_t>(WRITE_IN_BAND);
+    head.first_slice_type = 0;
+    EXPECT_EQ(0x7FFFFFU, static_cast<uint32_t>(head.sequence_no));
+    EXPECT_EQ((1U << 17) - 1U, static_cast<uint32_t>(head.data_offset));
+    EXPECT_EQ(0x3FFFFU, static_cast<uint32_t>(head.data_count));
+    EXPECT_EQ(static_cast<uint32_t>(WRITE_IN_BAND), static_cast<uint32_t>(head.opcode));
+    EXPECT_EQ(0U, static_cast<uint32_t>(head.first_slice_type));
+}
