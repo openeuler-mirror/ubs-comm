@@ -277,7 +277,7 @@ bool UrmaRxOps::ResolveRecvCtrl(UrmaSocket *urma_sock, uint64_t buf_offset, cons
         if (UNLIKELY(conn_buf_pool_ == nullptr)) {
             return false;
         }
-        base = static_cast<const uint8_t *>(conn_buf_pool_->ResolveRecvBuf(static_cast<uint32_t>(buf_offset)));
+        base = static_cast<const uint8_t *>(conn_buf_pool_->ResolveBuf(static_cast<uint32_t>(buf_offset)));
         capacity = conn_buf_pool_->GetPageSize();
         return base != nullptr;
     }
@@ -300,7 +300,7 @@ Result UrmaRxOps::ProcessDataReachedPool(const SocketPtr &sock, ReceiverCRContex
                  recv_ctx.with_buf.use_buf == 0)) {
         return UBS_ERROR;
     }
-    auto *page = static_cast<const uint8_t *>(conn_buf_pool_->ResolveRecvBuf(recv_ctx.with_buf.buf_index));
+    auto *page = static_cast<const uint8_t *>(conn_buf_pool_->ResolveBuf(recv_ctx.with_buf.buf_index));
     if (UNLIKELY(page == nullptr)) {
         UBS_VLOG_ERR("socket(%d) shared recv page(%u) is not allocated", sock->Fd(),
                      static_cast<unsigned>(recv_ctx.with_buf.buf_index));
@@ -328,7 +328,7 @@ void UrmaRxOps::DiscardPoolRecv(ReceiverCRContext recv_ctx) noexcept
     const auto buf_index = static_cast<uint32_t>(recv_ctx.with_buf.buf_index);
     const auto jfr_index = static_cast<uint32_t>(recv_ctx.with_buf.jfr_index);
     if (shared_jetty_pool_ == nullptr || !shared_jetty_pool_->RepostRecvPage(jfr_index, buf_index)) {
-        conn_buf_pool_->FreeRecvBuf(buf_index);
+        conn_buf_pool_->FreeBuf(buf_index);
     }
 }
 
@@ -342,7 +342,7 @@ void UrmaRxOps::ReleaseSharedPage(uint64_t write_imm) noexcept
     const auto buf_index = static_cast<uint32_t>(imm.ubsocket.fd);
     const auto jfr_index = static_cast<uint32_t>(imm.ubsocket.seq);
     if (shared_jetty_pool_ == nullptr || !shared_jetty_pool_->RepostRecvPage(jfr_index, buf_index)) {
-        conn_buf_pool_->FreeRecvBuf(buf_index);
+        conn_buf_pool_->FreeBuf(buf_index);
     }
 }
 

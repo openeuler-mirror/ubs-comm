@@ -87,7 +87,7 @@ void RefillPoolRecvWr(ReceiverCRContext recv_ctx) noexcept
     auto *shared_pool = abstract_pool != nullptr ? RefStaticCastToRaw<UrmaSharedJettyPool>(abstract_pool) : nullptr;
     if (shared_pool == nullptr ||
         !shared_pool->RepostRecvPage(recv_ctx.with_buf.jfr_index, recv_ctx.with_buf.buf_index)) {
-        pool->FreeRecvBuf(recv_ctx.with_buf.buf_index);
+        pool->FreeBuf(recv_ctx.with_buf.buf_index);
     }
 }
 } // namespace
@@ -624,9 +624,10 @@ Result UrmaBackend::InitIoBufPool() noexcept
     options.block_size_mb =
         UrmaSetting::UBS_BUF_SHRINK_MODE == BufShrinkMode::ENABLED ? shrink_allocator::BLOCK_SIZE_MB_FALLBACK : 16;
 
-    /* Shared conn-buf reserves two arenas (send + recv) out of the direct pool, one page per
-     * jfr x depth slot. Each arena is carved from whole blocks, so pre-size the direct pool to
-     * cover both (= 2 * ceil(arena / block) blocks) and avoid expansion during arena setup. */
+    /* Shared conn-buf reserves one combined send+recv arena out of the direct pool, one page per
+     * jfr x depth slot for each direction. The arena is carved from whole blocks, so pre-size the
+     * direct pool to cover both directions (= 2 * ceil(arena / block) blocks) and avoid expansion
+     * during arena setup. */
     if (UrmaSetting::UBS_CONNECTS_BUF_SHARED_ENABLE && UrmaSetting::UBS_JETTY_POOL_MODE == JETTY_TYPE_SHARED) {
         ConnBufGeometry geo;
         if (CalcConnBufGeometry(context_pool_, geo) == UBS_OK) {
@@ -689,7 +690,7 @@ Result UrmaBackend::InitConnBufPool() noexcept
     }
     UBS_VLOG_INFO("Shared conn-buf geometry: ctx(%u) jfr/ctx(%u) total jfr(%llu) pages(%u) depth(%u)", geo.healthy_ctxs,
                   geo.jetties_per_ctx, static_cast<unsigned long long>(geo.actual_jetties), geo.pages, geo.depth);
-    result = pool->Init(CONN_BUF_PAGE_SIZE_KB, geo.pages, geo.pages, io_buff_pool_);
+    result = pool->Init(CONN_BUF_PAGE_SIZE_KB, 2U * geo.pages, io_buff_pool_);
     if (UNLIKELY(result != UBS_OK)) {
         UBS_VLOG_ERR("Failed to init conn-buf pool, result %d", result);
         return result;
