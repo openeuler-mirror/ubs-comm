@@ -321,7 +321,7 @@ Result UrmaRxOps::ProcessDataReachedPool(const SocketPtr &sock, ReceiverCRContex
         UBS_VLOG_ERR("socket(%d) shared recv page(%u) is not allocated", sock->Fd(), static_cast<unsigned>(buf_index));
         if (page_handoff) {
             /* The poller already reposted a fresh page, so this one must be returned instead of reposted. */
-            conn_buf_pool_->FreeBuf(buf_index);
+            conn_buf_pool_->FreeBuf(BufDirection::RECV, buf_index);
         }
         return UBS_ERROR;
     }
@@ -341,7 +341,7 @@ Result UrmaRxOps::ProcessDataReachedPool(const SocketPtr &sock, ReceiverCRContex
             /* Defensive: the poller only hands off INLINE pages. Return the page rather than
              * leaking it and let the message fail (the control page was not processed). */
             UBS_VLOG_ERR("socket(%d) unexpected pool handoff for opcode(%u)", sock->Fd(), opcode);
-            conn_buf_pool_->FreeBuf(buf_index);
+            conn_buf_pool_->FreeBuf(BufDirection::RECV, buf_index);
             return UBS_ERROR;
         }
         prebuilt = BuildPoolBlock(page, data_count, page_size);
@@ -365,11 +365,11 @@ bool UrmaRxOps::TryRepostPoolPage(ReceiverCRContext recv_ctx) noexcept
     }
     uint32_t new_index = 0;
     void *new_page = nullptr;
-    if (UNLIKELY(!conn_buf_pool_->AllocateBuf(new_index, new_page))) {
+    if (UNLIKELY(!conn_buf_pool_->AllocateBuf(BufDirection::RECV, new_index, new_page))) {
         return false;
     }
     if (UNLIKELY(!shared_jetty_pool_->RepostRecvPage(static_cast<uint32_t>(recv_ctx.with_buf.jfr_index), new_index))) {
-        conn_buf_pool_->FreeBuf(new_index);
+        conn_buf_pool_->FreeBuf(BufDirection::RECV, new_index);
         return false;
     }
     return true;
@@ -383,12 +383,12 @@ void UrmaRxOps::DiscardPoolRecv(ReceiverCRContext recv_ctx, bool already_reposte
     const auto buf_index = static_cast<uint32_t>(recv_ctx.with_buf.buf_index);
     if (already_reposted) {
         /* The poller installed a fresh recv page; this one is owned by us and must be released. */
-        conn_buf_pool_->FreeBuf(buf_index);
+        conn_buf_pool_->FreeBuf(BufDirection::RECV, buf_index);
         return;
     }
     const auto jfr_index = static_cast<uint32_t>(recv_ctx.with_buf.jfr_index);
     if (shared_jetty_pool_ == nullptr || !shared_jetty_pool_->RepostRecvPage(jfr_index, buf_index)) {
-        conn_buf_pool_->FreeBuf(buf_index);
+        conn_buf_pool_->FreeBuf(BufDirection::RECV, buf_index);
     }
 }
 
@@ -397,7 +397,7 @@ void UrmaRxOps::FreePoolPageByAddr(const void *page) noexcept
     if (UNLIKELY(conn_buf_pool_ == nullptr || page == nullptr)) {
         return;
     }
-    (void)conn_buf_pool_->FreeBufByAddr(page);
+    (void)conn_buf_pool_->FreeBufByAddr(BufDirection::RECV, page);
 }
 
 void UrmaRxOps::ReleaseSharedPage(uint64_t write_imm) noexcept
@@ -410,7 +410,7 @@ void UrmaRxOps::ReleaseSharedPage(uint64_t write_imm) noexcept
     const auto buf_index = static_cast<uint32_t>(imm.ubsocket.fd);
     const auto jfr_index = static_cast<uint32_t>(imm.ubsocket.seq);
     if (shared_jetty_pool_ == nullptr || !shared_jetty_pool_->RepostRecvPage(jfr_index, buf_index)) {
-        conn_buf_pool_->FreeBuf(buf_index);
+        conn_buf_pool_->FreeBuf(BufDirection::RECV, buf_index);
     }
 }
 

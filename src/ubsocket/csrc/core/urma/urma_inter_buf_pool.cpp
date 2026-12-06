@@ -122,10 +122,12 @@ Result IntermediateBufPool::Init(uint16_t page_size_kb, uint32_t total_page_coun
     buf_base_addr_ = reinterpret_cast<uintptr_t>(base);
     arena_reserved_ = reserved;
     io_buf_pool_ = io_buffer_pool;
+    send_limit_ = total_page_count / 4U;
+    send_in_use_.store(0, std::memory_order_relaxed);
     inited_ = true;
 
-    UBS_VLOG_INFO("Intermediate buf pool initialized, page_size=%llu pages=%u",
-                  static_cast<unsigned long long>(page_size), total_page_count);
+    UBS_VLOG_INFO("Intermediate buf pool initialized, page_size=%llu pages=%u send_limit=%u",
+                  static_cast<unsigned long long>(page_size), total_page_count, send_limit_);
     return UBS_OK;
 }
 
@@ -143,9 +145,11 @@ void IntermediateBufPool::UnInitInner() noexcept
     page_size_ = 0;
     buf_base_addr_ = 0;
     arena_reserved_ = 0;
+    send_limit_ = 0;
+    send_in_use_.store(0, std::memory_order_relaxed);
 }
 
-bool IntermediateBufPool::AllocateBuf(uint32_t &index, void *&page) noexcept
+bool IntermediateBufPool::AllocateBuf(BufDirection dir, uint32_t &index, void *&page) noexcept
 {
     /* While a waiter is queued, acquires must not bypass the FIFO - a direct allocation could
      * steal the very page the head's next grant would hand over. Callers register a waiter
@@ -164,8 +168,15 @@ bool IntermediateBufPool::AllocateBuf(uint32_t &index, void *&page) noexcept
         return false;
     }
 
+    if (dir == BufDirection::SEND && UNLIKELY(!TryReserveSendQuota())) {
+        return false;
+    }
+
     uintptr_t address = 0;
     if (UNLIKELY(!buf_allocator_.TcAllocate(address) || address == 0)) {
+        if (dir == BufDirection::SEND) {
+            ReleaseSendQuota();
+        }
         UBS_VLOG_ERR("Failed to allocate one conn buffer");
         return false;
     }
@@ -174,7 +185,7 @@ bool IntermediateBufPool::AllocateBuf(uint32_t &index, void *&page) noexcept
     return true;
 }
 
-uint32_t IntermediateBufPool::AllocateBufs(uint32_t indices[], void *pages[], uint32_t count) noexcept
+uint32_t IntermediateBufPool::AllocateBufs(BufDirection dir, uint32_t indices[], void *pages[], uint32_t count) noexcept
 {
     if (UNLIKELY(!inited_)) {
         UBS_VLOG_ERR("Intermediate buf pool is not initialized");
@@ -187,7 +198,7 @@ uint32_t IntermediateBufPool::AllocateBufs(uint32_t indices[], void *pages[], ui
 
     uint32_t allocated = 0;
     for (; allocated < count; ++allocated) {
-        if (!AllocateBuf(indices[allocated], pages[allocated])) {
+        if (!AllocateBuf(dir, indices[allocated], pages[allocated])) {
             break;
         }
     }

@@ -25,6 +25,13 @@ namespace ock {
 namespace ubs {
 namespace urma {
 
+/* Whether a conn-buf page is acquired for the TX (send) or RX (receive) path. Pages stay
+ * fungible: a page released by one direction can be granted to a waiter of the other. */
+enum class BufDirection : uint8_t {
+    RECV = 0,
+    SEND = 1,
+};
+
 /*
  * Global shared conn-buf page pool. A single contiguous arena backs one fixed-size page type
  * used by both the send and receive paths (they are fungible: a page acquired as a send buffer
@@ -45,17 +52,21 @@ public:
     void UnInit() noexcept;
 
     /* Unified page acquire/release/address helpers. Returns the global page index and its address. */
-    bool AllocateBuf(uint32_t &index, void *&page) noexcept;
+    bool AllocateBuf(BufDirection dir, uint32_t &index, void *&page) noexcept;
     /* Batch acquire: loops the unified single-page path; returns the number allocated. */
-    uint32_t AllocateBufs(uint32_t indices[], void *pages[], uint32_t count) noexcept;
-    void FreeBuf(uint32_t index) noexcept;
+    uint32_t AllocateBufs(BufDirection dir, uint32_t indices[], void *pages[], uint32_t count) noexcept;
+    void FreeBuf(BufDirection dir, uint32_t index) noexcept;
     /* Release a page identified by its arena address (Block::DecRef passes the page head).
      * Returns false without side effects when the address is not an aligned page inside the
      * arena, so the caller can fall back to another allocator. */
-    bool FreeBufByAddr(const void *addr) noexcept;
+    bool FreeBufByAddr(BufDirection dir, const void *addr) noexcept;
     void *ResolveBuf(uint32_t index) const noexcept;
     uint32_t GetBufCount() const noexcept;
     uint32_t GetFreeBufCount() const noexcept;
+    /* True while the SEND outstanding count is below its 1/4 cap. */
+    bool SendQuotaAvailable() const noexcept;
+    uint32_t GetSendInUse() const noexcept;
+    uint32_t GetSendLimit() const noexcept;
 
     /* Waiter registry for the shared conn-buf backpressure path (see urma_wait_queue.h). A failing
      * AllocateBuf registers the socket's WaitNode and returns false; every freed page is granted to
@@ -90,8 +101,11 @@ private:
     /* Allocate/Free twins of the public path without the ERR log (a lost grant race is expected
      * contention, not an error) and without the waiter pump (the caller already holds the queue
      * spinlock - pumping would self-deadlock on the non-recursive lock). */
-    bool AllocateBufQuiet(uint32_t &index, void *&page) noexcept;
-    void ReturnBufQuiet(uint32_t index) noexcept;
+    bool AllocateBufQuiet(BufDirection dir, uint32_t &index, void *&page) noexcept;
+    void ReturnBufQuiet(BufDirection dir, uint32_t index) noexcept;
+    /* SEND quota: at most send_limit_ pages may be outstanding for the TX path. */
+    bool TryReserveSendQuota() noexcept;
+    void ReleaseSendQuota() noexcept;
 
 private:
     UrmaIoBufferPoolPtr io_buf_pool_{nullptr};
@@ -99,6 +113,8 @@ private:
     uintptr_t buf_base_addr_{0};
     uint64_t arena_reserved_{0};
     allocator::StaticFixedAllocator buf_allocator_;
+    uint32_t send_limit_{0};
+    std::atomic<uint32_t> send_in_use_{0};
     mutable std::mutex mutex_;
     bool inited_{false};
     /* Waiter queue of the shared conn-buf backpressure path. Nodes belong to sockets (teardown
@@ -113,7 +129,7 @@ struct IntermediateBufPool::BufGrantPolicy {
     {
         uint32_t index = 0;
         void *page = nullptr;
-        if (UNLIKELY(!pool->AllocateBufQuiet(index, page))) {
+        if (UNLIKELY(!pool->AllocateBufQuiet(BufDirection::SEND, index, page))) {
             /* I4 grant race lost: the page was taken by a concurrent acquire between the release
              * and this grant. Keep the head queued; the next freed page retries it first. */
             UBS_VLOG_TRACE("wait grant race lost, freed page taken by a concurrent acquire");
@@ -124,20 +140,26 @@ struct IntermediateBufPool::BufGrantPolicy {
                                                                 std::memory_order_relaxed))) {
             /* Defensive: a queued head must own an empty sink. Return the page WITHOUT pumping -
              * pumping from here re-enters the queue spinlock and self-deadlocks. */
-            pool->ReturnBufQuiet(index);
+            pool->ReturnBufQuiet(BufDirection::SEND, index);
             return false;
         }
         return true;
     }
 };
 
-ALWAYS_INLINE bool IntermediateBufPool::AllocateBufQuiet(uint32_t &index, void *&page) noexcept
+ALWAYS_INLINE bool IntermediateBufPool::AllocateBufQuiet(BufDirection dir, uint32_t &index, void *&page) noexcept
 {
     if (UNLIKELY(page_size_ == 0) || UNLIKELY(!inited_)) {
         return false;
     }
+    if (dir == BufDirection::SEND && UNLIKELY(!TryReserveSendQuota())) {
+        return false;
+    }
     uintptr_t address = 0;
     if (UNLIKELY(!buf_allocator_.TcAllocate(address) || address == 0)) {
+        if (dir == BufDirection::SEND) {
+            ReleaseSendQuota();
+        }
         return false;
     }
     index = static_cast<uint32_t>((address - buf_base_addr_) / page_size_);
@@ -145,16 +167,19 @@ ALWAYS_INLINE bool IntermediateBufPool::AllocateBufQuiet(uint32_t &index, void *
     return true;
 }
 
-ALWAYS_INLINE void IntermediateBufPool::ReturnBufQuiet(uint32_t index) noexcept
+ALWAYS_INLINE void IntermediateBufPool::ReturnBufQuiet(BufDirection dir, uint32_t index) noexcept
 {
     if (UNLIKELY(!inited_ || index >= GetBufCount())) {
         return;
+    }
+    if (dir == BufDirection::SEND) {
+        ReleaseSendQuota();
     }
     const uintptr_t address = buf_base_addr_ + static_cast<uintptr_t>(index) * page_size_;
     buf_allocator_.TcFree(address);
 }
 
-ALWAYS_INLINE void IntermediateBufPool::FreeBuf(uint32_t index) noexcept
+ALWAYS_INLINE void IntermediateBufPool::FreeBuf(BufDirection dir, uint32_t index) noexcept
 {
     if (UNLIKELY(!inited_)) {
         UBS_VLOG_ERR("Intermediate buf pool is not initialized");
@@ -164,6 +189,11 @@ ALWAYS_INLINE void IntermediateBufPool::FreeBuf(uint32_t index) noexcept
         UBS_VLOG_ERR("Invalid buf index(%u) for free", index);
         return;
     }
+    /* Release the SEND quota before the page becomes grantable through OnRelease; a SEND page
+     * freed here can then be handed to the queue head without exceeding the 1/4 cap. */
+    if (dir == BufDirection::SEND) {
+        ReleaseSendQuota();
+    }
     const uintptr_t address = buf_base_addr_ + static_cast<uintptr_t>(index) * page_size_;
     buf_allocator_.TcFree(address);
     /* Release-event trigger: grant the freed page to the queue head. */
@@ -171,7 +201,7 @@ ALWAYS_INLINE void IntermediateBufPool::FreeBuf(uint32_t index) noexcept
     wait_queue_.OnRelease(grant_policy);
 }
 
-ALWAYS_INLINE bool IntermediateBufPool::FreeBufByAddr(const void *addr) noexcept
+ALWAYS_INLINE bool IntermediateBufPool::FreeBufByAddr(BufDirection dir, const void *addr) noexcept
 {
     if (UNLIKELY(addr == nullptr || !inited_ || page_size_ == 0)) {
         return false;
@@ -184,8 +214,39 @@ ALWAYS_INLINE bool IntermediateBufPool::FreeBufByAddr(const void *addr) noexcept
     if (UNLIKELY(offset >= page_size_ * static_cast<uint64_t>(GetBufCount()) || (offset % page_size_) != 0)) {
         return false;
     }
-    FreeBuf(static_cast<uint32_t>(offset / page_size_));
+    FreeBuf(dir, static_cast<uint32_t>(offset / page_size_));
     return true;
+}
+
+ALWAYS_INLINE bool IntermediateBufPool::TryReserveSendQuota() noexcept
+{
+    uint32_t cur = send_in_use_.load(std::memory_order_relaxed);
+    while (cur < send_limit_) {
+        if (send_in_use_.compare_exchange_weak(cur, cur + 1U, std::memory_order_acq_rel, std::memory_order_relaxed)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+ALWAYS_INLINE void IntermediateBufPool::ReleaseSendQuota() noexcept
+{
+    send_in_use_.fetch_sub(1U, std::memory_order_acq_rel);
+}
+
+ALWAYS_INLINE bool IntermediateBufPool::SendQuotaAvailable() const noexcept
+{
+    return send_in_use_.load(std::memory_order_relaxed) < send_limit_;
+}
+
+ALWAYS_INLINE uint32_t IntermediateBufPool::GetSendInUse() const noexcept
+{
+    return send_in_use_.load(std::memory_order_relaxed);
+}
+
+ALWAYS_INLINE uint32_t IntermediateBufPool::GetSendLimit() const noexcept
+{
+    return send_limit_;
 }
 
 ALWAYS_INLINE bool IntermediateBufPool::UnregisterWaiter(WaitNode *node) noexcept

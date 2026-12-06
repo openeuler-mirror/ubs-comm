@@ -178,7 +178,7 @@ public:
 
         uint32_t index = 0;
         void *page = nullptr;
-        if (LIKELY(pool_->AllocateBuf(index, page))) {
+        if (LIKELY(pool_->AllocateBuf(BufDirection::SEND, index, page))) {
             return FillSendBufRef(index, ref);
         }
 
@@ -208,7 +208,7 @@ public:
             released = in_flight_.erase(static_cast<uint32_t>(buf_id)) != 0;
         }
         if (released) {
-            pool_->FreeBuf(static_cast<uint32_t>(buf_id));
+            pool_->FreeBuf(BufDirection::SEND, static_cast<uint32_t>(buf_id));
         }
     }
 
@@ -247,7 +247,7 @@ public:
             released = in_flight_.erase(static_cast<uint32_t>(slot.buf_id)) != 0;
         }
         if (released) {
-            pool_->FreeBuf(static_cast<uint32_t>(slot.buf_id));
+            pool_->FreeBuf(BufDirection::SEND, static_cast<uint32_t>(slot.buf_id));
         }
     }
 
@@ -259,7 +259,7 @@ public:
         if (sink.load(std::memory_order_relaxed) != WAIT_QUEUE_SINK_EMPTY) {
             return true;
         }
-        return !pool_->HasWaiters() && pool_->GetFreeBufCount() > 0;
+        return !pool_->HasWaiters() && pool_->GetFreeBufCount() > 0 && pool_->SendQuotaAvailable();
     }
 
     void OnSocketClose(InFlightReleaseSink &sinkRef) noexcept override
@@ -274,7 +274,7 @@ public:
         }
         const uint32_t granted = sink.exchange(WAIT_QUEUE_SINK_EMPTY, std::memory_order_acq_rel);
         if (granted != WAIT_QUEUE_SINK_EMPTY) {
-            pool_->FreeBuf(granted);
+            pool_->FreeBuf(BufDirection::SEND, granted);
         }
         std::vector<uint32_t> pending;
         {
@@ -287,7 +287,7 @@ public:
             if (head != nullptr && sinkRef.release != nullptr) {
                 sinkRef.release(sinkRef.ctx, head);
             }
-            pool_->FreeBuf(index);
+            pool_->FreeBuf(BufDirection::SEND, index);
         }
     }
 
@@ -312,7 +312,7 @@ private:
         auto *page = pool_->ResolveBuf(index);
         auto *seg = pool_->GetIoBufPool()->get_local_target_seg(sock_->GetContext(), reinterpret_cast<uintptr_t>(page));
         if (UNLIKELY(seg == nullptr)) {
-            pool_->FreeBuf(index);
+            pool_->FreeBuf(BufDirection::SEND, index);
             return false;
         }
         {

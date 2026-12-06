@@ -131,7 +131,7 @@ public:
                 return;
             }
             if (pool_ != nullptr) {
-                pool_->FreeBuf(recv_ctx.with_buf.buf_index);
+                pool_->FreeBuf(BufDirection::RECV, recv_ctx.with_buf.buf_index);
             }
             return;
         }

@@ -406,7 +406,15 @@ Result UrmaSharedJettyPool::PrefillConnBufRxWr() noexcept
         UBS_VLOG_ERR("Shared conn-buf pool is not set while prefilling recv wr");
         return UBS_ERROR;
     }
-    const uint32_t data_depth = std::min(UrmaSetting::UBS_RX_DATA_QUEUE_DEPTH, options_.jfr_depth);
+    /* Prefill 3/4 of the unified pool: total = 2 * jetties * UBS_RX_DATA_QUEUE_DEPTH, so the
+     * target per-jfr depth is 1.5 * UBS_RX_DATA_QUEUE_DEPTH. The remaining 1/4 is the SEND cap. */
+    const uint32_t configured_depth = UrmaSetting::UBS_RX_DATA_QUEUE_DEPTH;
+    const uint32_t target_depth = (configured_depth * 3U + 1U) / 2U;
+    const uint32_t data_depth = std::min(target_depth, options_.jfr_depth);
+    if (UNLIKELY(data_depth < target_depth)) {
+        UBS_VLOG_WARN("Shared conn-buf RX prefill depth capped by jfr depth: target(%u) actual(%u)",
+                      target_depth, data_depth);
+    }
     const auto &recv_buckets = slot_buckets_.RecvBuckets();
     uint64_t recv_slots = 0;
     for (const auto &bucket : recv_buckets) {
@@ -423,12 +431,12 @@ Result UrmaSharedJettyPool::PrefillConnBufRxWr() noexcept
             for (uint32_t j = 0; j < data_depth; j++) {
                 uint32_t buf_index = 0;
                 void *page = nullptr;
-                if (UNLIKELY(!conn_buf_pool_->AllocateBuf(buf_index, page))) {
+                if (UNLIKELY(!conn_buf_pool_->AllocateBuf(BufDirection::RECV, buf_index, page))) {
                     UBS_VLOG_ERR("Shared conn-buf recv arena exhausted while prefilling jfr(%u)", slot.global_index);
                     return UBS_ERROR;
                 }
                 if (UNLIKELY(!PostBufferedRecv(slot, buf_index))) {
-                    conn_buf_pool_->FreeBuf(buf_index);
+                    conn_buf_pool_->FreeBuf(BufDirection::RECV, buf_index);
                     UBS_VLOG_ERR("Failed to post shared conn-buf recv wr, jfr(%u), page(%u)", slot.global_index,
                                  buf_index);
                     return UBS_ERROR;
@@ -774,7 +782,7 @@ bool UrmaSharedJettyPool::RepostRecvPage(uint32_t jfr_index, uint32_t buf_index)
 void UrmaSharedJettyPool::ReleaseRecvPage(uint32_t buf_index) noexcept
 {
     if (conn_buf_pool_ != nullptr) {
-        conn_buf_pool_->FreeBuf(buf_index);
+        conn_buf_pool_->FreeBuf(BufDirection::RECV, buf_index);
     }
 }
 

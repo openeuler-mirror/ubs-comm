@@ -87,7 +87,7 @@ void RefillPoolRecvWr(ReceiverCRContext recv_ctx) noexcept
     auto *shared_pool = abstract_pool != nullptr ? RefStaticCastToRaw<UrmaSharedJettyPool>(abstract_pool) : nullptr;
     if (shared_pool == nullptr ||
         !shared_pool->RepostRecvPage(recv_ctx.with_buf.jfr_index, recv_ctx.with_buf.buf_index)) {
-        pool->FreeBuf(recv_ctx.with_buf.buf_index);
+        pool->FreeBuf(BufDirection::RECV, recv_ctx.with_buf.buf_index);
     }
 }
 } // namespace

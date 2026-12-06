@@ -328,7 +328,7 @@ UBS_API void ubsocket_iobuf_deallocate(void *addr)
     /* DIRECT/INLINE pool pages are handed to the upper layer as brpc Blocks; route them back to the
      * conn-buf arena instead of the zero-copy allocator. Block::DecRef passes the page head. */
     auto *conn_pool = UBS_BACKEND_GET_CONN_BUF_POOL();
-    if (conn_pool != nullptr && conn_pool->FreeBufByAddr(addr)) {
+    if (conn_pool != nullptr && conn_pool->FreeBufByAddr(urma::BufDirection::RECV, addr)) {
         return;
     }
     if (LIKELY(g_zcopy_allocator != nullptr)) {
