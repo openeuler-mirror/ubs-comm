@@ -60,7 +60,9 @@ const char *FlowControlModeToStr(FlowControlMode mode)
 #define ENV_UBS_FC_RX_CREDIT_READ_WRS "UBS_FC_RX_CREDIT_READ_WRS"
 #define ENV_URMA_CTRL_CHANNEL_MODE "UBS_CTRL_CHANNEL_MODE"
 #define ENV_UBS_CONNECTS_BUF_SHARED_ENABLE "UBS_CONNECTS_BUF_SHARED_ENABLE"
-#define ENV_UBS_RX_DATA_QUEUE_DEPTH "UBS_RX_DATA_QUEUE_DEPTH"
+#define ENV_UBS_CONN_BUF_COUNT "UBS_CONN_BUF_COUNT"
+#define ENV_UBS_CONN_BUF_RECV_PERCENT "UBS_CONN_BUF_RECV_PERCENT"
+#define ENV_UBS_CONN_BUF_PAGE_SIZE "UBS_CONN_BUF_PAGE_SIZE"
 #define ENV_UBS_FC_RX_CREDIT_BYTES "UBS_FC_RX_CREDIT_BYTES"
 #define ENV_UBS_FC_STAT_ENABLE "UBS_FC_STAT_ENABLE"
 #define ENV_UBS_FC_TX_CREDIT_BYTES "UBS_FC_TX_CREDIT_BYTES"
@@ -114,8 +116,12 @@ uint32_t UrmaSetting::UBS_TX_MERGE_MAX_IOVCNT =
     8; /* merge 模式: writev iov 个数下限, 小于则跳过 merge 回退 threshold 原始流程 */
 uint32_t UrmaSetting::UBS_RX_MAX_IN_FLIGHT =
     1024; /* rx reorder window bound; must exceed max ctrl msgs per send_buf (cap/alloc_unit) or the overflow path drops events */
-uint32_t UrmaSetting::UBS_RX_DATA_QUEUE_DEPTH =
-    4096; /* per data jetty rx data queue depth: recv data WRs posted on its jfr */
+uint32_t UrmaSetting::UBS_CONN_BUF_COUNT =
+    8192; /* per data jetty conn-buf page count = total send+recv pages (directions share one pool) */
+uint32_t UrmaSetting::UBS_CONN_BUF_RECV_PERCENT =
+    75; /* percentage of the conn-buf pool reserved for RX; the rest is the SEND cap */
+uint32_t UrmaSetting::URMA_CONN_BUF_PAGE_SIZE =
+    2048; /* shared conn-buf page size in bytes; UBS_CONN_BUF_PAGE_SIZE, allowed 1024/2048/4096 */
 /* Flow control defaults to tx_fc: the process-level byte gate on the transmit side (READ payload
  * promised to peers via PRE_WRITE / PRE_WRITE_COMPOSE), which is the source-side bound for the
  * fan-in topology. The receive-side credit pool is opt-in (UBS_FLOW_CONTROL=rx_fc, or tx_rx_fc
@@ -192,7 +198,9 @@ void UrmaSetting::Init() noexcept
         {"UBS_JETTY_POOL_SHARED_RX_COUNT", std::to_string(UBS_JETTY_POOL_SHARED_RX_COUNT)},
         {"UBS_CTRL_CHANNEL_MODE", UBS_CTRL_CHANNEL_MODE == CtrlChannelMode::ISOLATED ? "isolated" : "shared"},
         {"UBS_CONNECTS_BUF_SHARED_ENABLE", UBS_CONNECTS_BUF_SHARED_ENABLE ? "true" : "false"},
-        {"UBS_RX_DATA_QUEUE_DEPTH", std::to_string(UBS_RX_DATA_QUEUE_DEPTH)},
+        {"UBS_CONN_BUF_COUNT", std::to_string(UBS_CONN_BUF_COUNT)},
+        {"UBS_CONN_BUF_RECV_PERCENT", std::to_string(UBS_CONN_BUF_RECV_PERCENT)},
+        {"UBS_CONN_BUF_PAGE_SIZE", std::to_string(URMA_CONN_BUF_PAGE_SIZE)},
         {"UBS_FLOW_CONTROL", FlowControlModeToStr(UBS_FLOW_CONTROL)},
         {"UBS_FC_RX_CREDIT_READ_WRS", std::to_string(UBS_FC_RX_CREDIT_READ_WRS)},
         {"UBS_FC_RX_CREDIT_BYTES", std::to_string(UBS_FC_RX_CREDIT_BYTES)},
@@ -243,7 +251,11 @@ void UrmaSetting::AddRules()
                                {ENV_URMA_JETTY_POOL_SHARED_RX_COUNT, false, 4, SHARED_RX_COUNT_MAX},
                                {ENV_UBS_CONNECTS_BUF_SHARED_ENABLE, false, 0, 1},
                                {ENV_URMA_POLL_BATCH_SIZE, false, 16, 256},
-                               {ENV_UBS_RX_DATA_QUEUE_DEPTH, false, 1, 32768},
+                               {ENV_UBS_CONN_BUF_COUNT, false, 1, 32768},
+                               {ENV_UBS_CONN_BUF_RECV_PERCENT, false, 50, 95},
+                               /* page size in bytes: the range only pre-filters; LoadEnv further
+                                * restricts it to the power-of-two set {1024, 2048, 4096}. */
+                               {ENV_UBS_CONN_BUF_PAGE_SIZE, false, 1024, 4096},
                                {ENV_UBS_POLLER_SPIN_US, false, 0, 1000}};
 
     /* str enum rules: name, required, enum */
@@ -401,8 +413,20 @@ Result UrmaSetting::LoadEnv()
     if (GS::GetEnvAndValidate(ENV_UBS_CONNECTS_BUF_SHARED_ENABLE, int64_env_value)) {
         UBS_CONNECTS_BUF_SHARED_ENABLE = (int64_env_value != 0);
     }
-    if (GS::GetEnvAndValidate(ENV_UBS_RX_DATA_QUEUE_DEPTH, int64_env_value)) {
-        UBS_RX_DATA_QUEUE_DEPTH = static_cast<uint32_t>(int64_env_value);
+    if (GS::GetEnvAndValidate(ENV_UBS_CONN_BUF_COUNT, int64_env_value)) {
+        UBS_CONN_BUF_COUNT = static_cast<uint32_t>(int64_env_value);
+    }
+    if (GS::GetEnvAndValidate(ENV_UBS_CONN_BUF_RECV_PERCENT, int64_env_value)) {
+        UBS_CONN_BUF_RECV_PERCENT = static_cast<uint32_t>(int64_env_value);
+    }
+    if (GS::GetEnvAndValidate(ENV_UBS_CONN_BUF_PAGE_SIZE, int64_env_value)) {
+        const auto page_size = static_cast<uint32_t>(int64_env_value);
+        if (page_size == 1024U || page_size == 2048U || page_size == 4096U) {
+            URMA_CONN_BUF_PAGE_SIZE = page_size;
+        } else {
+            UBS_VLOG_ERR("Invalid UBS_CONN_BUF_PAGE_SIZE=%u (allowed 1024/2048/4096), keep default %u", page_size,
+                         URMA_CONN_BUF_PAGE_SIZE);
+        }
     }
     if (GS::GetEnvAndValidate(ENV_URMA_POLL_BATCH_SIZE, int64_env_value)) {
         UBS_POLL_BATCH_COUNT = static_cast<uint32_t>(int64_env_value);

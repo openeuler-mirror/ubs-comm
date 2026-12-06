@@ -122,7 +122,7 @@ Result IntermediateBufPool::Init(uint16_t page_size_kb, uint32_t total_page_coun
     buf_base_addr_ = reinterpret_cast<uintptr_t>(base);
     arena_reserved_ = reserved;
     io_buf_pool_ = io_buffer_pool;
-    send_limit_ = total_page_count / 4U;
+    send_limit_ = total_page_count - CalcConnBufRxPageCount(total_page_count);
     send_in_use_.store(0, std::memory_order_relaxed);
     inited_ = true;
 

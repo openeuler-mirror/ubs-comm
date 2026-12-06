@@ -39,7 +39,6 @@ enum UrmaJettyType : uint8_t;
 constexpr uint32_t URMA_MAX_JFS_DEPTH = 8U * 1024U;  /* JFS (send queue) max depth: 8K */
 constexpr uint32_t URMA_MAX_JFC_DEPTH = 32U * 1024U; /* JFC/JFR (completion/receive side) max depth: 32K */
 constexpr uint32_t URMA_IDLE_JETTY_DEPTH = 1U;       /* Minimal depth for the idle jetty */
-constexpr uint32_t URMA_CONN_BUF_PAGE_SIZE = 2048U;  /* shared conn-buf send/recv page size in bytes */
 
 /* send plan builder selection (UBS_TX_PLAN_MODE env, string form): "threshold" | "merge" | "compose" | "auto" */
 enum class TxPlanMode : uint8_t {
@@ -128,8 +127,15 @@ public:
         UBS_TX_MERGE_MAX_IOVCNT; /* merge 模式: writev 的 iov 个数超过此值则跳过 merge 回退 threshold 原始流程; range 1-65536, 默认 128 */
     static uint32_t
         UBS_RX_MAX_IN_FLIGHT; /* rx reorder window bound: seq at or beyond consumed + this is rejected (keep > max ctrl msgs per send_buf; the 23-bit wire seq expands into the 64-bit logical space as long as this stays below 2^22) */
-    /* per data jetty rx data queue depth, i.e. recv data WRs posted on its jfr (UBS_RX_DATA_QUEUE_DEPTH, default 4096) */
-    static uint32_t UBS_RX_DATA_QUEUE_DEPTH;
+    /* per data jetty conn-buf page count = total send+recv pages (directions share one pool); the
+     * unified pool holds one jetty's worth per data jetty (UBS_CONN_BUF_COUNT, default 8192). */
+    static uint32_t UBS_CONN_BUF_COUNT;
+    /* shared conn-buf send/recv page size in bytes (UBS_CONN_BUF_PAGE_SIZE, default 2048;
+     * allowed 1024 / 2048 / 4096). Runtime-configurable, read by the geometry/tx/rx paths. */
+    static uint32_t URMA_CONN_BUF_PAGE_SIZE;
+    /* percentage of the conn-buf pool reserved for RX (the rest is the SEND cap);
+     * UBS_CONN_BUF_RECV_PERCENT, default 75, range [50, 95]. */
+    static uint32_t UBS_CONN_BUF_RECV_PERCENT;
     /* setting for shared jetty pool */
     static UrmaJettyType UBS_JETTY_POOL_MODE;
     static uint32_t UBS_JETTY_POOL_SHARED_TX_COUNT; /* send pJetty count of the shared pool */
@@ -197,12 +203,19 @@ inline uint32_t CalcJfrDepthOf(uint32_t recv_bytes) noexcept
     return depth < URMA_MAX_JFC_DEPTH ? depth : URMA_MAX_JFC_DEPTH;
 }
 
-/* Shared conn-buf RX prefill depth. The unified pool holds 4 * (jetties * base_depth) pages
- * (2K page, send+recv directions doubled), so 3 * base_depth per jfr prefills three quarters of
- * the pool. Capped by the jfr hardware depth when the configured depth is very large. */
-inline uint32_t CalcConnBufRxPrefillDepth(uint32_t base_depth, uint32_t jfr_depth) noexcept
+/* Pages of the unified conn-buf pool reserved for RX (UBS_CONN_BUF_RECV_PERCENT of page_count). */
+inline uint32_t CalcConnBufRxPageCount(uint32_t page_count) noexcept
 {
-    const uint64_t target = 3ULL * static_cast<uint64_t>(base_depth);
+    return static_cast<uint32_t>(static_cast<uint64_t>(page_count) * UrmaSetting::UBS_CONN_BUF_RECV_PERCENT / 100ULL);
+}
+
+/* Shared conn-buf RX prefill depth. The unified pool holds jetties * page_count pages (2K page;
+ * page_count already covers send+recv), so UBS_CONN_BUF_RECV_PERCENT (default 75%) per jfr prefills
+ * the RX share and the rest stays as the SEND cap. Capped by the jfr hardware depth when the
+ * configured count is very large. */
+inline uint32_t CalcConnBufRxPrefillDepth(uint32_t page_count, uint32_t jfr_depth) noexcept
+{
+    const uint64_t target = CalcConnBufRxPageCount(page_count);
     return target < jfr_depth ? static_cast<uint32_t>(target) : jfr_depth;
 }
 } // namespace urma

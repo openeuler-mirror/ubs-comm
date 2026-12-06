@@ -25,8 +25,8 @@ using namespace ock::ubs;
 using namespace ock::ubs::urma;
 
 namespace {
-constexpr uint32_t TEST_PAGE_SIZE_KB = URMA_CONN_BUF_PAGE_SIZE / SIZE_1K;
-constexpr uint32_t TEST_TOTAL_PAGES = (1U << 20) / URMA_CONN_BUF_PAGE_SIZE; /* exactly 1 MiB */
+constexpr uint32_t TEST_PAGE_SIZE_KB = 2; /* 2 KiB, matches the default UBS_CONN_BUF_PAGE_SIZE */
+constexpr uint32_t TEST_TOTAL_PAGES = (1U << 20) / (TEST_PAGE_SIZE_KB * SIZE_1K); /* exactly 1 MiB */
 constexpr uint32_t TEST_SEND_LIMIT = TEST_TOTAL_PAGES / 4;
 
 alignas(4096) uint8_t g_arena[1U << 20];
@@ -282,4 +282,36 @@ TEST(IntermediateBufPoolLimit, RejectsAbove17BitAddressable)
 
     EXPECT_EQ(UBS_INVALID_PARAM, pool->Init(TEST_PAGE_SIZE_KB, (1U << 17) + 1U, io));
     pool->UnInit();
+}
+
+TEST(IntermediateBufPoolRecvPercent, PrefillDepthUsesConfiguredPercent)
+{
+    const uint32_t saved = UrmaSetting::UBS_CONN_BUF_RECV_PERCENT;
+    UrmaSetting::UBS_CONN_BUF_RECV_PERCENT = 80;
+    EXPECT_EQ(80U, CalcConnBufRxPageCount(100U));
+    EXPECT_EQ(80U, CalcConnBufRxPrefillDepth(100U, 1000U));
+    EXPECT_EQ(60U, CalcConnBufRxPrefillDepth(100U, 60U)); /* capped by jfr depth */
+    UrmaSetting::UBS_CONN_BUF_RECV_PERCENT = 60;
+    EXPECT_EQ(60U, CalcConnBufRxPageCount(100U));
+    UrmaSetting::UBS_CONN_BUF_RECV_PERCENT = saved;
+}
+
+TEST(IntermediateBufPoolRecvPercent, SendLimitIsRemainderOfRecvPercent)
+{
+    MOCKER_CPP(&UrmaIoBufferPool::direct_allocate).stubs().will(invoke(MockDirectAllocate));
+    MOCKER_CPP(&UrmaIoBufferPool::direct_release).stubs().will(invoke(MockDirectRelease));
+    const uint32_t saved = UrmaSetting::UBS_CONN_BUF_RECV_PERCENT;
+    UrmaSetting::UBS_CONN_BUF_RECV_PERCENT = 80;
+
+    auto io = MakeRef<UrmaIoBufferPool>();
+    ASSERT_NE(nullptr, io.Get());
+    io->options_.block_size_mb = 1;
+    auto pool = MakeRef<IntermediateBufPool>();
+    ASSERT_NE(nullptr, pool.Get());
+    ASSERT_EQ(UBS_OK, pool->Init(TEST_PAGE_SIZE_KB, TEST_TOTAL_PAGES, io));
+    EXPECT_EQ(TEST_TOTAL_PAGES - TEST_TOTAL_PAGES * 80U / 100U, pool->GetSendLimit());
+    pool->UnInit();
+
+    UrmaSetting::UBS_CONN_BUF_RECV_PERCENT = saved;
+    GlobalMockObject::verify();
 }

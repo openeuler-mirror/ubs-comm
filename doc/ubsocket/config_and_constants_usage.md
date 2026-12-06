@@ -30,7 +30,9 @@
 | `UBS_COMPOSE_MAX_SEND_BUF_UNITS` | uint32_t | 8 | 1-511 | compose 单条 PRE_WRITE_COMPOSE 消息占用 send_buf 的上限（1 unit = 128B），超出则拆成多条消息；默认 8 即 1KB；开发调试项 | 是 | `UBS_COMPOSE_MAX_SEND_BUF_UNITS` | — | — |
 | `UBS_COMPOSE_MAX_LARGE_64K_UNITS` | uint32_t | 16 | 4-64 | compose 单条消息携带的大IO数据量上限，单位 64KB（默认 16 即 1MB），超出则拆成多条消息；开发调试项 | 是 | `UBS_COMPOSE_MAX_LARGE_64K_UNITS` | — | — |
 | `UBS_RX_MAX_IN_FLIGHT` | uint32_t | 1024 | 1-32767 | 接收侧在途窗口：已到达但尚未被readv消费的报文数，超出窗口的报文直接丢弃；数据量与并发高时建议增大 | 是 | `UBS_RX_MAX_IN_FLIGHT` | `ubsocket_rx_max_in_flight` | — |
-| `UBS_RX_DATA_QUEUE_DEPTH` | uint32_t | 4096 | 1-32768 | 每个 data jetty 的接收数据队列深度，即在其 jfr 上 post 的 recv 数据 WR 数；开发调试项 | 是 | `UBS_RX_DATA_QUEUE_DEPTH` | — | — |
+| `UBS_CONN_BUF_COUNT` | uint32_t | 8192 | 1-32768 | 每个 data jetty 的 conn-buf 页个数（send+recv 合计，收发共享同一页池）；每个 ctx 含 jetties_per_ctx 个 data jetty；开发调试项 | 是 | `UBS_CONN_BUF_COUNT` | — | — |
+| `UBS_CONN_BUF_RECV_PERCENT` | uint32_t | 75 | 50-95 | conn-buf 池中用于接收（RX）的百分比，其余作为发送（SEND）配额；开发调试项 | 是 | `UBS_CONN_BUF_RECV_PERCENT` | — | — |
+| `UBS_CONN_BUF_PAGE_SIZE` | uint32_t | 2048 | 1024/2048/4096 | shared conn-buf 收发页大小（字节），仅支持 1024/2048/4096；开发调试项 | 是 | `UBS_CONN_BUF_PAGE_SIZE` | — | — |
 | `UBS_FLOW_CONTROL` | std::string | "tx_fc" | "none" / "rx_fc" / "tx_fc" / "tx_rx_fc" | 流控模式：none=关闭；rx_fc=接收侧大消息流控（进程内所有连接在途的 RDMA READ WR 共享信用池）；tx_fc=发送侧流控（默认开启，`UBS_FC_TX_CREDIT_BYTES` 置 0 关闭）；tx_rx_fc=收发双向流控。busy_poll 模式下 rx_fc 自动关闭并打印告警，tx_fc 不受影响；开发调试项 | 是 | `UBS_FLOW_CONTROL` | — | — |
 | `UBS_FC_RX_CREDIT_READ_WRS` | uint32_t | 2048 | 64-8192 | 接收侧大消息流控的进程级信用额度（WR 条数维度）：所有连接同时在途的 RDMA READ WR 总数上限，超限的 READ 链暂存并按批提交，由 CQE 归还信用后继续；仅 `UBS_FLOW_CONTROL=rx_fc` 或 `tx_rx_fc` 时生效；开发调试项 | 是 | `UBS_FC_RX_CREDIT_READ_WRS` | — | — |
 | `UBS_FC_RX_CREDIT_BYTES` | uint64_t | 8 MiB | 1 MiB - 1 GiB | 接收侧大消息流控的内存维度额度：所有连接同时在途的 RDMA READ SGE 字节总数上限，与 `UBS_FC_RX_CREDIT_READ_WRS` 共同约束同一信用池，任一先到即限流；仅 `UBS_FLOW_CONTROL=rx_fc` 或 `tx_rx_fc` 时生效；开发调试项 | 是 | `UBS_FC_RX_CREDIT_BYTES` | — | — |

@@ -98,7 +98,9 @@ int epoll_wait(int epfd, struct epoll_event *events, int maxevents, int timeout)
 | UBS_INLINE_DATA_THRESHOLD | 大小包派发预算（字节，含 24B 消息头）：单笔 writev 总量 ≤ (值−24) 走 inline（WRITE_IN_BAND），否则走大包路径；默认 6144−24=6120。仅本端策略，无需两端一致。 | [256, 8192] | 6144 | 否 |
 | UBS_JFS_ERR_TIMEOUT | JFS 发送超时时间，创建 JFS 时作为 `jfs_cfg.err_timeout` 传入。开发调试项。 | [0, 31] | 9 | 否 |
 | UBS_TX_MERGE_MAX_IOVCNT | merge 模式下 writev 的 iov 个数下限：iov 个数小于该值则跳过 merge，回退 threshold 原始流程。开发调试项。 | [1, 65536] | 8 | 否 |
-| UBS_RX_DATA_QUEUE_DEPTH | 每个 data jetty 的接收数据队列深度，即在其 jfr 上 post 的 recv 数据 WR 数。开发调试项。 | [1, 32768] | 4096 | 否 |
+| UBS_CONN_BUF_COUNT | 每个 data jetty 的 conn-buf 页个数（send+recv 合计，收发共享同一页池）；每个 ctx 含 jetties_per_ctx 个 data jetty。开发调试项。 | [1, 32768] | 8192 | 否 |
+| UBS_CONN_BUF_RECV_PERCENT | conn-buf 池中用于接收（RX）的百分比，其余作为发送（SEND）配额。开发调试项。 | [50, 95] | 75 | 否 |
+| UBS_CONN_BUF_PAGE_SIZE | shared conn-buf 收发页大小（字节），仅支持 1024/2048/4096。开发调试项。 | {1024, 2048, 4096} | 2048 | 否 |
 | UBS_POLL_BATCH_SIZE | 聚合 poller 单轮 drain 时一次拉取的 CQE 数上限。开发调试项。 | [16, 256] | 32 | 否 |
 | UBS_PORT_COOLDOWN_SEC | 故障 port 口冷却时间（秒）。开发调试项。 | [1, 300] | 60 | 否 |
 | UBS_PRE_ALLOC_SYSTEM_FD_NUM | fd 表预扩容目标：`ubsocket_init` 一开始把进程 fd 表撑到能容纳该 fd 号，避免建链途中多线程扩容等待 RCU 宽限期；默认 100000 对应 131072 档；0=关闭。开发调试项。 | [0, 1048576] | 100000 | 否 |
