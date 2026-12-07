@@ -200,7 +200,7 @@ ALWAYS_INLINE void StaticFixedThreadCache::FreeToGC() noexcept
 {
     /* step1: return one batch only when the cache reaches the threshold */
     if (free_count_ < STATIC_ALLOC_TC_FREE_THRESHOLD || gc_ == nullptr) {
-        UBS_VLOG_DEBUG("Un-reachable path, free_count_(%d) is not equal batch size or gc is null", free_count_);
+        UBS_VLOG_TRACE("free_count_(%d) is not equal batch size or gc is null", free_count_);
         return;
     }
 
