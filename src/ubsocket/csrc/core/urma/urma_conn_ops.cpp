@@ -422,6 +422,7 @@ Result UrmaConnOps::BuildNegotiateReq()
     /* 携带对端上次坏链的 conn_id，server 据此清理陈旧连接 */
     sent_last_conn_id_ = UrmaBackend::Instance().TakeBrokenConnId(urma_sock_->GetPeerAddrId());
     req.last_conn_id = sent_last_conn_id_;
+    req.super_pod_id = context_pool->SuperPodId();
 
     uint32_t body_len = sizeof(req);
     pending_send_buf_.resize(sizeof(uint32_t) + sizeof(req));
@@ -462,6 +463,26 @@ Result UrmaConnOps::BuildNegotiateReply()
         return UBS_OK;
     }
 
+    auto contextPool = UrmaBackend::Instance().GetContextPoll();
+    const uint32_t localSuperPodId = contextPool == nullptr ? 0 : contextPool->SuperPodId();
+    if (req_.super_pod_id != localSuperPodId) {
+        UBS_SLOG_WARN("UrmaConnOps server negotiate detected a SuperPod ID mismatch. ( "
+                      << "peer_super_pod_id=" << req_.super_pod_id << ", local_super_pod_id=" << localSuperPodId
+                      << ", local_fd=" << fd_ << " )");
+        UrmaNegotiateRsp rsp = {};
+        rsp.ret_code = URMA_NEGOTIATE_SUPER_POD_MISMATCH;
+        rsp.negotiated_version = local_version.GetWhole();
+        rsp.selected_context_index = -1; /* mismatch 通知不携带 context，对齐正常路径 -1 表示无 context 的约定 */
+        uint32_t body_len = sizeof(rsp);
+        pending_send_buf_.resize(sizeof(uint32_t) + sizeof(rsp));
+        memcpy(pending_send_buf_.data(), &body_len, sizeof(body_len));
+        memcpy(pending_send_buf_.data() + sizeof(body_len), &rsp, sizeof(rsp));
+        pending_send_off_ = 0;
+        wants_writable_ = false;
+        negotiate_mismatch_ = true;
+        return UBS_OK;
+    }
+
     /* 协商结果先缓存到本状态机：socket 对象由共享 executor 创建后再写回（见 ApplyNegotiatedConfig） */
     negotiated_version_ = negotiated.GetWhole();
     peer_version_ = peer_version.GetWhole();
@@ -474,9 +495,8 @@ Result UrmaConnOps::BuildNegotiateReply()
     }
     conn_id_ = UrmaBackend::Instance().AllocConnId();
 
-    selected_context_ = UrmaBackend::Instance().GetContextPoll()->SelectPath(req_.path_cooling_mask,
-                                                                            req_.client_physical_cpu_id,
-                                                                            &selected_path_id_, &local_active_index_);
+    selected_context_ = contextPool->SelectPath(req_.path_cooling_mask, req_.client_physical_cpu_id, &selected_path_id_,
+                                                &local_active_index_);
 
     uint32_t local_kb = UrmaSetting::UBS_CONNECTS_BUF_DEFAULT_KB;
     if (req_.send_buf_kb != local_kb || req_.recv_buf_kb != local_kb) {
@@ -797,6 +817,10 @@ ConnStageResult UrmaConnOps::DoWaitNegotiate()
     }
 
     if (is_client) {
+        if (rsp_.ret_code == URMA_NEGOTIATE_SUPER_POD_MISMATCH) {
+            MarkFailure(ECONNREFUSED, true);
+            return ConnStageResult::kFailed;
+        }
         if (rsp_.ret_code != 0) {
             UBS_SLOG_WARN("UrmaConnOps client negotiate received a failing reply ret_code, so URMA setup aborts on this "
                           "connection. ( "
@@ -867,7 +891,7 @@ ConnStageResult UrmaConnOps::DoWaitNegotiate()
         /* mismatch rsp 已发回对端，本侧带内降级为 TCP；kDone 触发 done_cb，brpc 以普通 TCP 接受该 fd */
         if (negotiate_mismatch_) {
             if (!DegradeToTcp(SOCK_CREATE_TYPE_ACCEPT)) {
-                UBS_SLOG_ERR("UrmaConnOps failed to degrade to TCP after sending a version-mismatch negotiate reply, so "
+                UBS_SLOG_ERR("UrmaConnOps failed to degrade to TCP after sending a negotiate mismatch reply, so "
                              "the accept path cannot complete in-band fallback. ( "
                              << "local_fd=" << fd_ << " )");
                 return ConnStageResult::kFailed;

@@ -107,6 +107,7 @@ Result UrmaConnectorOps::Negotiate(int new_fd, const SocketPtr &sock)
     /* carry last broken conn_id for this peer so server can clean stale resources */
     uint64_t peer_addr_id = urma_sock->GetPeerAddrId();
     req.last_conn_id = UrmaBackend::Instance().TakeBrokenConnId(peer_addr_id);
+    req.super_pod_id = context_pool->SuperPodId();
 
     Result ret = SocketConnHelper::SendLengthPrefixed(raw_fd_, &req, sizeof(req), NEGOTIATE_REPLY_TIMEOUT_MS);
     if (ret != UBS_OK) {
@@ -127,6 +128,9 @@ Result UrmaConnectorOps::Negotiate(int new_fd, const SocketPtr &sock)
         return ret;
     }
 
+    if (rsp.ret_code == URMA_NEGOTIATE_SUPER_POD_MISMATCH) {
+        return UBS_TCP_EXCHANGE | UBS_DEGRADABLE_MASK;
+    }
     if (rsp.ret_code != 0) {
         UBS_SLOG_WARN("URMA client negotiate received a failing reply ret_code (typically buffer-size mismatch), so URMA "
                       "accept is aborted on this path. ( "

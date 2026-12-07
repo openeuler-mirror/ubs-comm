@@ -14,6 +14,7 @@
 
 #include <sys/stat.h>
 #include <array>
+#include "urma_setting.h"
 #include "urma_socket_types.h"
 #include "urma_jetty_path_pool.h"
 #include "urma_wrapper.h"
@@ -94,6 +95,11 @@ public:
         return physical_cpu_id_;
     }
 
+    uint32_t SuperPodId() const noexcept
+    {
+        return super_pod_id_;
+    }
+
     /**
      * @brief Select within the plane negotiated from client/server CPU ids; never cross that plane
      */
@@ -118,11 +124,14 @@ private:
 
     static int32_t ParseChipFromDevName(const std::string &dev_name) noexcept;
 
+    static uint32_t ParseSuperPodIdFromEid(const urma_eid_t &eid) noexcept;
+
     void InitCpuInfo() noexcept;
 
 private:
     std::mutex mutex_;            /* mutex for protect all members */
     bool inited_ = false;         /* init flag */
+    uint32_t super_pod_id_ = 0;
     int16_t logic_cpu_id_ = 0;    /* which logic cpu this process running on */
     int16_t physical_cpu_id_ = 0; /* which physical cpu this process running on */
     int16_t numa_node_id_ = 0;    /* which numa node this process running on */
@@ -225,6 +234,7 @@ ALWAYS_INLINE Result UrmaContextPool::Init() noexcept
         return UBS_OK;
     }
 
+    bool parsedSuperPodId = false;
     for (auto &iter : contexts_) {
         /* skip the context that already created */
         if (iter.second != nullptr) {
@@ -242,6 +252,11 @@ ALWAYS_INLINE Result UrmaContextPool::Init() noexcept
              * invalid dev/eid config; AutoAddEidIndex entries are enumerated from the device
              * and a failure is unexpected. Contexts already created will be released in UnInitInner() */
             return result;
+        }
+
+        if (!parsedSuperPodId) {
+            super_pod_id_ = ParseSuperPodIdFromEid(iter.second->EidInfo().eid);
+            parsedSuperPodId = true;
         }
 
         UBS_VLOG_TRACE("created context for device name(%s) eid index(%d) context id(%d)", iter.first.first.c_str(),
@@ -265,6 +280,7 @@ ALWAYS_INLINE void UrmaContextPool::UnInit() noexcept
     sorted_contexts_.clear();
     contexts_by_index_.fill(nullptr);
     contexts_.clear();
+    super_pod_id_ = 0;
     inited_ = false;
 }
 
@@ -540,6 +556,21 @@ ALWAYS_INLINE int32_t UrmaContextPool::ParseChipFromDevName(const std::string &d
         return -1;
     }
     return std::atoi(dev_name.c_str() + pos) + 1;
+}
+
+// This EID layout for SuperPod ID applies only to A5 AI computing scenarios.
+// General-purpose computing scenarios do not use this layout.
+ALWAYS_INLINE uint32_t UrmaContextPool::ParseSuperPodIdFromEid(const urma_eid_t &eid) noexcept
+{
+    if (!UrmaSetting::UBS_SUPER_POD_ID_CHECK_ENABLE) {
+        return 0;
+    }
+
+    // EID bit 0 is the least significant bit of the last byte in network order.
+    // EID bits 3-7 map to SuperPod ID bits 0-4, and EID bits 88-91 map to ID bits 5-8.
+    const uint32_t lowBits = (eid.raw[15] >> 3U) & 0x1FU;
+    const uint32_t highBits = eid.raw[4] & 0x0FU;
+    return (highBits << 5U) | lowBits;
 }
 
 ALWAYS_INLINE void UrmaContextPool::InitPathSlots() noexcept
