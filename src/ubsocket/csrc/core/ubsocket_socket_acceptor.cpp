@@ -308,14 +308,8 @@ bool Acceptor::ProcessUBConnection(int fd, const struct sockaddr *peer_addr)
         // set non_blocking to apply timeout by chrono(send/recv can be returned immediately)
         SocketConnHelper::SetNonBlocking(fd);
     }
-    auto err = DoAccept(fd, peer_addr);
-    if (!IsOk(err)) {
-        UBS_SLOG_WARN("Fatal accept error occurred and this connection will fall back to TCP/IP; flush dirty link "
-                      "data before user traffic. ( "
-                      << "peer_ip=" << SocketConnHelper::ExtractIpFromSockAddr(peer_addr) << ", fd=" << fd << " )");
-        // Clear messages that already exist on the TCP link to prevent
-        // dirty messages from affecting user data transmission
-        SocketConnHelper::FlushSocketMsg(fd);
+    if (!IsOk(DoAccept(fd, peer_addr))) {
+        return false;
     }
 
     if (is_blocking) {
@@ -334,6 +328,7 @@ Result Acceptor::DoAccept(int new_fd, const struct sockaddr *peer_addr)
         UBS_SLOG_ERR("eventfd create failed and accept cannot complete; check fd limits. ( "
                      << "ret=" << event_fd << ", errno=" << errno << ", errmsg=" << Func::Error2Str(errno) << " )");
         PROF_END(CORE_ACCEPT, false);
+        LibcApi::close(new_fd);
         return UBS_NEW_SOCKET_FD;
     }
 
@@ -343,6 +338,8 @@ Result Acceptor::DoAccept(int new_fd, const struct sockaddr *peer_addr)
     if (ret != UBS_OK) {
         LibcApi::close(event_fd);
         PROF_END(CORE_ACCEPT, false);
+        new_socket_obj = nullptr;
+        LibcApi::close(new_fd);
         return ret;
     }
     const std::string peerIp = SocketConnHelper::ExtractIpFromSockAddr(peer_addr);
@@ -359,6 +356,8 @@ Result Acceptor::DoAccept(int new_fd, const struct sockaddr *peer_addr)
         new_socket_obj->event_fd_ = -1;
         LibcApi::close(event_fd);
         PROF_END(CORE_ACCEPT, false);
+        new_socket_obj = nullptr;
+        LibcApi::close(new_fd);
         return ret;
     }
     ret = newSocket->acceptor_->acceptor_ops_->Negotiate(new_socket_obj);
@@ -369,18 +368,20 @@ Result Acceptor::DoAccept(int new_fd, const struct sockaddr *peer_addr)
     if (ret != UBS_OK) {
         if (IsDegradable(ret)) {
             ret = RawSocket::SetRawSocket(new_fd, SOCK_CREATE_TYPE_ACCEPT);
-            if (ret != UBS_OK) {
-                return ret;
+            if (ret == UBS_OK) {
+                UBS_SLOG_INFO("UBSocket degraded this connection to TCP after the URMA path failed, so traffic "
+                              "continues over TCP; check negotiate/version/path logs if URMA was expected. ( "
+                              << new_socket_obj->LogInfo() << " )");
+                return UBS_OK;
             }
-            UBS_SLOG_INFO("UBSocket degraded this connection to TCP after the URMA path failed, so traffic continues "
-                          "over TCP; check negotiate/version/path logs if URMA was expected. ( "
-                          << new_socket_obj->LogInfo() << " )");
-            return UBS_OK;
         }
         ArraySet<Socket>::GetInstance().OverrideItem(new_fd, nullptr);
         new_socket_obj->event_fd_ = -1;
         LibcApi::close(event_fd);
         PROF_END(CORE_ACCEPT, false);
+        // Release the failed socket before the accepted fd can be reused.
+        new_socket_obj = nullptr;
+        LibcApi::close(new_fd);
         return ret;
     }
 
