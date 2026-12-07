@@ -34,6 +34,7 @@ const char *FlowControlModeToStr(FlowControlMode mode)
 } // namespace
 #define ENV_URMA_DEV_NAME "UBS_DEV_NAME"
 #define ENV_URMA_EID_IDX "UBS_DEV_EID_INDEX"
+#define ENV_UBS_SUPER_POD_ID_CHECK_ENABLE "UBS_SUPER_POD_ID_CHECK_ENABLE"
 #define ENV_URMA_EPOLL_HANDLE_MODE "UBS_EPOLL_MODE"
 #define ENV_URMA_BUF_DIRECT_INIT_SIZE_MB "UBS_BUF_DIRECT_INIT_SIZE_MB"
 #define ENV_URMA_BUF_INIT_SIZE_MB "UBS_BUF_INIT_SIZE_MB"
@@ -70,6 +71,7 @@ const char *FlowControlModeToStr(FlowControlMode mode)
 std::string UrmaSetting::UBS_DEV_NAME = "";
 std::string UrmaSetting::UBS_DEV_EID;
 uint32_t UrmaSetting::UBS_DEV_EID_INDEX = 0;
+bool UrmaSetting::UBS_SUPER_POD_ID_CHECK_ENABLE = false;
 
 /* C++11: out-of-line definition of the constexpr member (required when ODR-used) */
 constexpr uint32_t UrmaSetting::URMA_SND_BUFF_ALLOC_UNIT;
@@ -174,6 +176,7 @@ void UrmaSetting::Init() noexcept
         {"UBS_LINK_PRIORITY", std::to_string(UBS_LINK_PRIORITY)},
         {"UBS_DEV_NAME", UBS_DEV_NAME},
         {"UBS_DEV_EID_INDEX", std::to_string(UBS_DEV_EID_INDEX)},
+        {ENV_UBS_SUPER_POD_ID_CHECK_ENABLE, UBS_SUPER_POD_ID_CHECK_ENABLE ? "true" : "false"},
         {"UBS_EPOLL_MODE", UBS_EPOLL_MODE == POLLER ? "poller" : "epoll"},
         {"UBS_POLLER_COUNT", std::to_string(UBS_POLLER_COUNT)},
         {"UBS_POLLER_CQ_DEPTH", std::to_string(UBS_POLLER_CQ_DEPTH)},
@@ -245,6 +248,7 @@ void UrmaSetting::AddRules()
 
     /* str enum rules: name, required, enum */
     StrEnumRule rules_str_enum[] = {{ENV_URMA_EPOLL_HANDLE_MODE, false, "poller|epoll"},
+                                    {ENV_UBS_SUPER_POD_ID_CHECK_ENABLE, false, "true|false"},
                                     {ENV_UBS_TX_PLAN_MODE, false, "threshold|merge|compose|auto"},
                                     {ENV_URMA_JETTY_POOL_MODE, false, "dedicated|shared"},
                                     {ENV_URMA_CTRL_CHANNEL_MODE, false, "isolated|shared"},
@@ -281,6 +285,8 @@ Result UrmaSetting::LoadEnv()
     if (GS::GetEnvAndValidate(ENV_URMA_EID_IDX, int64_env_value)) {
         UBS_DEV_EID_INDEX = static_cast<uint32_t>(int64_env_value);
     }
+    UBS_SUPER_POD_ID_CHECK_ENABLE =
+        GS::GetEnvAndValidate(ENV_UBS_SUPER_POD_ID_CHECK_ENABLE, str_env_value) && str_env_value == "true";
 
     if (GS::GetEnvAndValidate(ENV_URMA_EPOLL_HANDLE_MODE, str_env_value)) {
         UBS_EPOLL_MODE = (str_env_value == "epoll") ? EPOLL : POLLER;

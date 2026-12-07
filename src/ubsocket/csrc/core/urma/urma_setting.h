@@ -91,6 +91,7 @@ public:
     static std::string UBS_DEV_NAME;
     static std::string UBS_DEV_EID;
     static uint32_t UBS_DEV_EID_INDEX;
+    static bool UBS_SUPER_POD_ID_CHECK_ENABLE;
     /* setting for tp */
     static ub_trans_mode UBS_TRANS_MODE;
     static uint8_t UBS_JFS_ERR_TIMEOUT;

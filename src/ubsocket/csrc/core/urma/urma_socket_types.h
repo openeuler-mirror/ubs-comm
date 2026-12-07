@@ -373,6 +373,8 @@ struct UrmaContextHealthEntry {
     uint8_t is_bad;
 };
 
+constexpr int32_t URMA_NEGOTIATE_SUPER_POD_MISMATCH = 1;
+
 struct UrmaNegotiateReq {
     uint32_t peer_version;
     ub_trans_mode trans_mode;
@@ -384,6 +386,7 @@ struct UrmaNegotiateReq {
     uint64_t last_conn_id; /* previous broken conn_id for this peer, 0 means none */
     uint8_t path_cooling_mask; /* client -> server: bit(path_id - 1) marks a cooled path */
     int32_t client_physical_cpu_id; /* client affinity sample; negative means unknown */
+    uint32_t super_pod_id;          /* 0 means unknown */
 };
 
 struct UrmaNegotiateRsp {

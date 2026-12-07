@@ -123,7 +123,7 @@ private:
     /* Server 专有 */
     std::atomic<bool> registered_{false}; /* socket 是否已注册进 ArraySet（poll 线程在 DoWaitPeerRes 内联注册） */
     bool was_blocking_ = true;            /* 建链前 fd 是否阻塞态，成功后恢复 */
-    bool negotiate_mismatch_ = false; /* 仅 poll 线程访问：版本 major mismatch，mismatch rsp 发完后带内降级为 TCP */
+    bool negotiate_mismatch_ = false; /* Fall back to TCP after the mismatch reply is sent. */
     bool tfo_preamble_done_ = false;  /* 仅 poll 线程访问：server+TFO 的 SYN 前导 magic(8B) 已消费 */
 
     /* 双方共用 */

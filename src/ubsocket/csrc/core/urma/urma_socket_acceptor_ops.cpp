@@ -122,6 +122,25 @@ Result UrmaAcceptorOps::Negotiate(SocketPtr socketPtr)
         }
         return UBS_TCP_EXCHANGE | UBS_DEGRADABLE_MASK;
     }
+
+    auto contextPool = UrmaBackend::Instance().GetContextPoll();
+    const uint32_t localSuperPodId = contextPool == nullptr ? 0 : contextPool->SuperPodId();
+    if (req.super_pod_id != localSuperPodId) {
+        UBS_SLOG_WARN("URMA accept negotiate found a SuperPod ID mismatch. ( "
+                      << "peer_super_pod_id=" << req.super_pod_id << ", local_super_pod_id=" << localSuperPodId
+                      << ", " << urma_sock->LogInfo() << " )");
+        UrmaNegotiateRsp rsp = {};
+        rsp.ret_code = URMA_NEGOTIATE_SUPER_POD_MISMATCH;
+        rsp.negotiated_version = negotiated.GetWhole();
+        rsp.selected_context_index = -1; /* mismatch 通知不携带 context */
+        ret = SocketConnHelper::SendLengthPrefixed(fd, &rsp, sizeof(rsp), NEGOTIATE_ACCEPT_TIMEOUT_MS);
+        if (ret != UBS_OK) {
+            UBS_SLOG_ERR("URMA accept negotiate failed to send the SuperPod ID mismatch reply. ( "
+                         << "ret=" << ret << ", " << urma_sock->LogInfo() << " )");
+            return ret;
+        }
+        return UBS_TCP_EXCHANGE | UBS_DEGRADABLE_MASK;
+    }
     uint32_t negotiated_version = negotiated.GetWhole();
 
     urma_sock->SetTransMode(std::min(req.trans_mode, UrmaSetting::UBS_TRANS_MODE));
@@ -135,9 +154,8 @@ Result UrmaAcceptorOps::Negotiate(SocketPtr socketPtr)
     UrmaNegotiateRsp rsp = {};
     int32_t selected_path_id = 0;
     int32_t local_active_index = -1;
-    auto nego_ctx = UrmaBackend::Instance().GetContextPoll()->SelectPath(req.path_cooling_mask,
-                                                                       req.client_physical_cpu_id, &selected_path_id,
-                                                                       &local_active_index);
+    auto nego_ctx = contextPool->SelectPath(req.path_cooling_mask, req.client_physical_cpu_id, &selected_path_id,
+                                            &local_active_index);
     if (nego_ctx != nullptr) {
         urma_sock->context_ = nego_ctx;
         urma_sock->SetPathInfo(selected_path_id, local_active_index);
