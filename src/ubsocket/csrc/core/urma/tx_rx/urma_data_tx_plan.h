@@ -210,7 +210,7 @@ public:
 
     bool Build(const struct iovec *iov, int iovcnt, TxPlan &plan) noexcept override;
 
-    /* Shared conn-buf: cap one message's control bytes to one 4K page. */
+    /* Shared conn-buf: cap one message's control bytes to one conn-buf page. */
     void SetSendLimit(size_t bytes) noexcept
     {
         sendLimit_ = bytes;
@@ -226,12 +226,12 @@ private:
 
 /*
  * Send-plan policy. Single concrete implementation: the conn-buf mode is passed by the caller so
- * shared conn-buf (4K page, no merge transport) and dedicated conn-buf select different builders
+ * shared conn-buf (conn-buf page, no merge transport) and dedicated conn-buf select different builders
  * at runtime.
  */
 class TxPlanPolicy {
 public:
-    /* Build the plan according to the policy, including 4K splitting for shared conn-buf. */
+    /* Build the plan according to the policy, including conn-buf page splitting for shared conn-buf. */
     bool Build(bool shared_conn_buf, const DataTxPreprocess &pre, const struct iovec *iov, int iovcnt,
                TxPlan &plan) const noexcept;
 

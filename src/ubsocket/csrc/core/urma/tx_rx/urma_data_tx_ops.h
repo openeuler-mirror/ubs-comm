@@ -72,7 +72,7 @@ public:
 
     /* Bind the per-connection conn-buf strategy assembled by UrmaSocket. Both handles are
      * non-owning; ownership stays with the socket. `shared_conn_buf` selects the send
-     * implementation (SEND_IMM via shared 4K pages vs WRITE_IMM via the per-socket ring). */
+     * implementation (SEND_IMM via shared conn-buf pages vs WRITE_IMM via the per-socket ring). */
     void SetConnBufResources(bool shared_conn_buf, SendBufProvider &provider) noexcept
     {
         shared_conn_buf_ = shared_conn_buf;

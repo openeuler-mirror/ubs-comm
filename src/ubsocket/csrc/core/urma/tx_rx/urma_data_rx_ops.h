@@ -97,14 +97,25 @@ public:
         return rx_dispatcher_->HandlePoolDataReached(*this, sock, recv_ctx, write_imm);
     }
 
-    Result ProcessDataReachedPool(const SocketPtr &sock, ReceiverCRContext recv_ctx, uint64_t write_imm) noexcept;
+    Result ProcessDataReachedPool(const SocketPtr &sock, ReceiverCRContext recv_ctx, uint64_t write_imm,
+                                  bool page_handoff) noexcept;
+
+    /*
+     * Poller-side page handoff for INLINE: acquire a fresh conn-buf page and repost it as the
+     * jfr's recv WR, so the received page becomes owned by this connection and can be turned
+     * into a Block for the zero-copy read path. Returns false (the received page stays the recv
+     * page, copy fallback) when the arena is exhausted or the repost fails.
+     */
+    bool TryRepostPoolPage(ReceiverCRContext recv_ctx) noexcept;
 
     void DiscardPendingEvents() noexcept
     {
         rx_dispatcher_->DiscardPending(*this, SocketPtr{});
     }
 
-    void DiscardPoolRecv(ReceiverCRContext recv_ctx) noexcept;
+    /* already_reposted: the poller already installed a fresh recv page, so the received page is
+     * ours and must be freed instead of reposted. */
+    void DiscardPoolRecv(ReceiverCRContext recv_ctx, bool already_reposted = false) noexcept;
 
     /*
      * Poller/CQE-side "RDMA READ finished" entry, invoked when a READ_DATA_REQUEST CQE arrives.
@@ -179,6 +190,8 @@ private:
 
     void ReleaseSharedInlinePage(uint64_t write_imm) noexcept;
     void ReleaseSharedPage(uint64_t write_imm) noexcept;
+    /* Return a conn-buf page (identified by its address) to the IntermediateBufPool. */
+    void FreePoolPageByAddr(const void *page) noexcept;
     bool ResolveRecvCtrl(UrmaSocket *urma_sock, uint64_t buf_offset, const uint8_t *&base, size_t &capacity) noexcept;
 
     /* A built READ WR chain, held by DataSlot while a suffix is not posted yet (defined below). */
@@ -360,7 +373,8 @@ private:
      * Executed by one of two actors — the poller thread in Inline mode, or the ReadV drain
      * in Dispatcher mode; the rx_dispatcher_ strategy guarantees they never run concurrently.
      */
-    Result ProcessDataReached(const SocketPtr &sock, uint64_t seq_no, uint64_t write_imm) noexcept;
+    Result ProcessDataReached(const SocketPtr &sock, uint64_t seq_no, uint64_t write_imm,
+                              Block *prebuilt_block = nullptr) noexcept;
 
     /*
      * Maps a 23-bit on-wire sequence number into the 64-bit logical space anchored at

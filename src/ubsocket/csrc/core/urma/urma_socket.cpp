@@ -48,7 +48,7 @@ namespace {
 /* Resolve the startup-fixed connection buffer mode. Only the initialization path may call this. */
 ConnBufMode ResolveConnBufModeOnce() noexcept
 {
-    if (!UrmaSetting::UBS_CONNECTS_BUF_SHARED_ENABLE || UrmaSetting::UBS_JETTY_POOL_MODE != JETTY_TYPE_SHARED) {
+    if (!UrmaSetting::UBS_CONN_SHARED_BUF_ENABLE || UrmaSetting::UBS_JETTY_POOL_MODE != JETTY_TYPE_SHARED) {
         return ConnBufMode::DEDICATED_CONN_BUF;
     }
     return ConnBufMode::SHARED_CONN_BUF;
@@ -142,14 +142,15 @@ bool UrmaSocket::GetSocketStatInfo(StatDataEntry &row) const noexcept
 }
 
 /* fd 世代号表(per-fd epoch): 按 fd 索引, 仅同一 fd 被复用(重新构造 UrmaSocket)时自增,
- * 低 8 位随 user_ctx 盖章 (SenderCRContext.gen), fd 复用后新旧 socket 世代不同,
- * CQE 分发时比对即可识别并丢弃上一连接的晚到 CQE。
- * 误放行需要同一 fd 在晚到 CQE 存活窗口内被复用 256 次, 实际不可达; 表容量与
+ * 低 7 位随 user_ctx 盖章 (SenderCRContext.gen / WriteImmData::ubsocket.gen 均为 7 位域),
+ * fd 复用后新旧 socket 世代不同, CQE 分发时比对即可识别并丢弃上一连接的晚到 CQE。
+ * 误放行需要同一 fd 在晚到 CQE 存活窗口内被复用 128 次, 实际不可达; 表容量与
  * FD_CAPACITY_HARD_LIMIT 对齐, 支持 fd 范围内索引一一对应,
- * 不存在不同 fd 互相污染世代的问题(全局计数方案在连接风暴下 256 次构造即回绕)。
+ * 不存在不同 fd 互相污染世代的问题(全局计数方案在连接风暴下 128 次构造即回绕)。
  * 注意: fd >= kFdEpochTableSize 时 & 掩码会别名到另一 fd 的表项, 当前 ArraySet
  * 硬上限保证这类 fd 无法注册。 */
 static constexpr uint32_t kFdEpochTableSize = FD_CAPACITY_HARD_LIMIT;
+static constexpr uint8_t kFdGenerationMask = 0x7FU;
 static std::atomic<uint8_t> g_fd_cqe_epochs[kFdEpochTableSize];
 
 static uint8_t NextFdGeneration(int fd) noexcept
@@ -157,7 +158,8 @@ static uint8_t NextFdGeneration(int fd) noexcept
     if (fd < 0) {
         return 0;
     }
-    return g_fd_cqe_epochs[static_cast<uint32_t>(fd) & (kFdEpochTableSize - 1)].fetch_add(1, std::memory_order_relaxed);
+    auto &epoch = g_fd_cqe_epochs[static_cast<uint32_t>(fd) & (kFdEpochTableSize - 1)];
+    return static_cast<uint8_t>(epoch.fetch_add(1, std::memory_order_relaxed) & kFdGenerationMask);
 }
 
 UrmaSocket::UrmaSocket(int fd) noexcept : SocketBase(fd, SocketProtocol::URMA), cqe_generation_(NextFdGeneration(fd))
@@ -190,7 +192,7 @@ uintptr_t UrmaSocket::LocalRecvBufAddr() const noexcept
 {
     if (ResolveConnBufModeOnce() == ConnBufMode::SHARED_CONN_BUF) {
         auto *pool = UrmaBackend::Instance().GetConnBufPool();
-        return pool != nullptr ? reinterpret_cast<uintptr_t>(pool->GetRecvBufStartAddr()) : 0;
+        return pool != nullptr ? reinterpret_cast<uintptr_t>(pool->GetBufStartAddr()) : 0;
     }
     return recv_buf_addr_;
 }
@@ -198,8 +200,8 @@ uintptr_t UrmaSocket::LocalRecvBufAddr() const noexcept
 Result UrmaSocket::InitBufs(uint32_t buf_kb) noexcept
 {
     conn_buf_size_ = buf_kb * 1024;
-    /* wire buffer_offset is a 16-bit field in alloc-unit slots: cap each ring to the addressable range */
-    const uint64_t max_ring_bytes = (1ULL << 16) * UrmaSetting::URMA_SND_BUFF_ALLOC_UNIT;
+    /* wire buffer_offset is a 17-bit field in alloc-unit slots: cap each ring to the addressable range */
+    const uint64_t max_ring_bytes = (1ULL << 17) * UrmaSetting::URMA_SND_BUFF_ALLOC_UNIT;
     if (UNLIKELY(conn_buf_size_ > max_ring_bytes)) {
         UBS_SLOG_ERR("Negotiated buffer size exceeds the wire offset addressing limit, so InitBufs aborts; reduce the negotiated size or alloc unit. ( "
                      << LogInfo() << ", conn_buf_size=" << conn_buf_size_ << ", max_ring_bytes=" << max_ring_bytes
@@ -1327,7 +1329,7 @@ void UrmaSocket::HandleInlineSendCompletion(uint32_t buf_id) noexcept
         return;
     }
     if (ubsocket_prof_enabled != 0) {
-        /* SEND completion means the 4K page is no longer referenced by the hardware. */
+        /* SEND completion means the conn-buf page is no longer referenced by the hardware. */
         PROF_RECORD(URMA_FULL_IO_INLINE, ubsocket_get_timeNs() - slot.head->trace_time, true);
     }
     tx_buf_provider_->ReleaseOnAck(slot);

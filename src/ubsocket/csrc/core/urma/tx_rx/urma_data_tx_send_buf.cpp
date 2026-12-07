@@ -159,7 +159,7 @@ public:
         if (UNLIKELY(sock_ == nullptr || pool_ == nullptr || minSize == 0 || maxSize < minSize)) {
             return false;
         }
-        /* Shared conn-buf always hands out one full 4K page. */
+        /* Shared conn-buf always hands out one full conn-buf page. */
         if (UNLIKELY(minSize > pool_->GetPageSize() || maxSize < pool_->GetPageSize())) {
             return false;
         }
@@ -178,7 +178,7 @@ public:
 
         uint32_t index = 0;
         void *page = nullptr;
-        if (LIKELY(pool_->AllocateSendBuf(index, page))) {
+        if (LIKELY(pool_->AllocateBuf(BufDirection::SEND, index, page))) {
             return FillSendBufRef(index, ref);
         }
 
@@ -188,7 +188,7 @@ public:
             return false;
         }
         node.wake_ctx = holder;
-        if (UNLIKELY(!pool_->RegisterSendWaiter(&node))) {
+        if (UNLIKELY(!pool_->RegisterWaiter(&node))) {
             delete holder;
             node.wake_ctx = nullptr;
             node.wake_cb = nullptr;
@@ -208,7 +208,7 @@ public:
             released = in_flight_.erase(static_cast<uint32_t>(buf_id)) != 0;
         }
         if (released) {
-            pool_->FreeSendBuf(static_cast<uint32_t>(buf_id));
+            pool_->FreeBuf(BufDirection::SEND, static_cast<uint32_t>(buf_id));
         }
     }
 
@@ -220,13 +220,13 @@ public:
                          static_cast<unsigned long long>(buf_id));
             return slot;
         }
-        const uint32_t page_count = pool_->GetSendBufCount();
+        const uint32_t page_count = pool_->GetBufCount();
         if (UNLIKELY(buf_id >= page_count)) {
             UBS_VLOG_ERR("Shared conn-buf ACK index(%llu) is out of range (send page count=%u)",
                          static_cast<unsigned long long>(buf_id), page_count);
             return slot;
         }
-        auto *head = static_cast<UrmaMessageHead *>(pool_->ResolveSendBuf(static_cast<uint32_t>(buf_id)));
+        auto *head = static_cast<UrmaMessageHead *>(pool_->ResolveBuf(static_cast<uint32_t>(buf_id)));
         if (UNLIKELY(head == nullptr)) {
             return slot;
         }
@@ -247,7 +247,7 @@ public:
             released = in_flight_.erase(static_cast<uint32_t>(slot.buf_id)) != 0;
         }
         if (released) {
-            pool_->FreeSendBuf(static_cast<uint32_t>(slot.buf_id));
+            pool_->FreeBuf(BufDirection::SEND, static_cast<uint32_t>(slot.buf_id));
         }
     }
 
@@ -259,7 +259,7 @@ public:
         if (sink.load(std::memory_order_relaxed) != WAIT_QUEUE_SINK_EMPTY) {
             return true;
         }
-        return !pool_->HasSendWaiters() && pool_->GetFreeSendBufCount() > 0;
+        return !pool_->HasWaiters() && pool_->GetFreeBufCount() > 0 && pool_->SendQuotaAvailable();
     }
 
     void OnSocketClose(InFlightReleaseSink &sinkRef) noexcept override
@@ -267,14 +267,14 @@ public:
         if (UNLIKELY(pool_ == nullptr)) {
             return;
         }
-        if (pool_->UnregisterSendWaiter(&node)) {
+        if (pool_->UnregisterWaiter(&node)) {
             delete static_cast<SocketWakeRef *>(node.wake_ctx);
             node.wake_ctx = nullptr;
             node.wake_cb = nullptr;
         }
         const uint32_t granted = sink.exchange(WAIT_QUEUE_SINK_EMPTY, std::memory_order_acq_rel);
         if (granted != WAIT_QUEUE_SINK_EMPTY) {
-            pool_->FreeSendBuf(granted);
+            pool_->FreeBuf(BufDirection::SEND, granted);
         }
         std::vector<uint32_t> pending;
         {
@@ -283,11 +283,11 @@ public:
             in_flight_.clear();
         }
         for (auto index : pending) {
-            auto *head = static_cast<UrmaMessageHead *>(pool_->ResolveSendBuf(index));
+            auto *head = static_cast<UrmaMessageHead *>(pool_->ResolveBuf(index));
             if (head != nullptr && sinkRef.release != nullptr) {
                 sinkRef.release(sinkRef.ctx, head);
             }
-            pool_->FreeSendBuf(index);
+            pool_->FreeBuf(BufDirection::SEND, index);
         }
     }
 
@@ -299,7 +299,7 @@ public:
         /* Unlink true: we removed a queued node, so no grant will fire and the holder is ours.
          * Unlink false: never queued, or the grant path already unlinked it and its thunk owns
          * the holder (wake + delete outside the queue lock) - do not double free. */
-        if (pool_->UnregisterSendWaiter(&node)) {
+        if (pool_->UnregisterWaiter(&node)) {
             delete static_cast<SocketWakeRef *>(node.wake_ctx);
             node.wake_ctx = nullptr;
             node.wake_cb = nullptr;
@@ -309,10 +309,10 @@ public:
 private:
     ALWAYS_INLINE bool FillSendBufRef(uint32_t index, SendBufRef &ref) noexcept
     {
-        auto *page = pool_->ResolveSendBuf(index);
+        auto *page = pool_->ResolveBuf(index);
         auto *seg = pool_->GetIoBufPool()->get_local_target_seg(sock_->GetContext(), reinterpret_cast<uintptr_t>(page));
         if (UNLIKELY(seg == nullptr)) {
-            pool_->FreeSendBuf(index);
+            pool_->FreeBuf(BufDirection::SEND, index);
             return false;
         }
         {

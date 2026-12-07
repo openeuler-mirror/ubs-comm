@@ -406,16 +406,25 @@ Result UrmaSharedJettyPool::PrefillConnBufRxWr() noexcept
         UBS_VLOG_ERR("Shared conn-buf pool is not set while prefilling recv wr");
         return UBS_ERROR;
     }
-    const uint32_t data_depth = std::min(UrmaSetting::UBS_RX_DATA_QUEUE_DEPTH, options_.jfr_depth);
+    /* Prefill the RX share of the unified pool: total = jetties * UBS_CONN_SHARED_BUF_PAGE_COUNT, and
+     * UBS_CONN_SHARED_BUF_RECV_PAGE_PERCENT (default 75%) of each jfr's share is pre-posted for RX; the rest
+     * is the SEND cap. */
+    const uint32_t configured_count = UrmaSetting::UBS_CONN_SHARED_BUF_PAGE_COUNT;
+    const uint64_t target_depth = CalcConnBufRxPageCount(configured_count);
+    const uint32_t data_depth = CalcConnBufRxPrefillDepth(configured_count, options_.jfr_depth);
+    if (UNLIKELY(static_cast<uint64_t>(data_depth) < target_depth)) {
+        UBS_VLOG_WARN("Shared conn-buf RX prefill depth capped by jfr depth: target(%llu) actual(%u)",
+                      static_cast<unsigned long long>(target_depth), data_depth);
+    }
     const auto &recv_buckets = slot_buckets_.RecvBuckets();
     uint64_t recv_slots = 0;
     for (const auto &bucket : recv_buckets) {
         recv_slots += bucket.slots.size();
     }
     const uint64_t required_pages = recv_slots * data_depth;
-    if (UNLIKELY(required_pages > conn_buf_pool_->GetRecvBufCount())) {
+    if (UNLIKELY(required_pages > conn_buf_pool_->GetBufCount())) {
         UBS_VLOG_ERR("Shared conn-buf arena too small: required pages(%llu), arena pages(%u)",
-                     static_cast<unsigned long long>(required_pages), conn_buf_pool_->GetRecvBufCount());
+                     static_cast<unsigned long long>(required_pages), conn_buf_pool_->GetBufCount());
         return UBS_ERROR;
     }
     for (const auto &bucket : recv_buckets) {
@@ -423,12 +432,12 @@ Result UrmaSharedJettyPool::PrefillConnBufRxWr() noexcept
             for (uint32_t j = 0; j < data_depth; j++) {
                 uint32_t buf_index = 0;
                 void *page = nullptr;
-                if (UNLIKELY(!conn_buf_pool_->AllocateRecvBuf(buf_index, page))) {
+                if (UNLIKELY(!conn_buf_pool_->AllocateBuf(BufDirection::RECV, buf_index, page))) {
                     UBS_VLOG_ERR("Shared conn-buf recv arena exhausted while prefilling jfr(%u)", slot.global_index);
                     return UBS_ERROR;
                 }
                 if (UNLIKELY(!PostBufferedRecv(slot, buf_index))) {
-                    conn_buf_pool_->FreeRecvBuf(buf_index);
+                    conn_buf_pool_->FreeBuf(BufDirection::RECV, buf_index);
                     UBS_VLOG_ERR("Failed to post shared conn-buf recv wr, jfr(%u), page(%u)", slot.global_index,
                                  buf_index);
                     return UBS_ERROR;
@@ -450,7 +459,7 @@ Result UrmaSharedJettyPool::PrefillConnBufRxWr() noexcept
         }
     }
     UBS_VLOG_INFO("Shared conn-buf recv prefilled: data depth(%u), ctrl depth(%u), recv pages(%u)", data_depth,
-                  ctrl_depth, conn_buf_pool_->GetFreeRecvBufCount());
+                  ctrl_depth, conn_buf_pool_->GetFreeBufCount());
     return UBS_OK;
 }
 
@@ -459,7 +468,7 @@ bool UrmaSharedJettyPool::PostBufferedRecv(const UrmaRecvJettySlot &slot, uint32
     if (UNLIKELY(conn_buf_pool_ == nullptr || slot.jetty == nullptr)) {
         return false;
     }
-    void *page = conn_buf_pool_->ResolveRecvBuf(buf_index);
+    void *page = conn_buf_pool_->ResolveBuf(buf_index);
     if (UNLIKELY(page == nullptr)) {
         return false;
     }
@@ -754,7 +763,7 @@ bool UrmaSharedJettyPool::ResolveRecvPage(uint32_t jfr_index, uint32_t buf_index
         UBS_VLOG_ERR("Failed to resolve shared recv jfr index(%u)", jfr_index);
         return false;
     }
-    page = conn_buf_pool_->ResolveRecvBuf(buf_index);
+    page = conn_buf_pool_->ResolveBuf(buf_index);
     return page != nullptr;
 }
 
@@ -774,7 +783,7 @@ bool UrmaSharedJettyPool::RepostRecvPage(uint32_t jfr_index, uint32_t buf_index)
 void UrmaSharedJettyPool::ReleaseRecvPage(uint32_t buf_index) noexcept
 {
     if (conn_buf_pool_ != nullptr) {
-        conn_buf_pool_->FreeRecvBuf(buf_index);
+        conn_buf_pool_->FreeBuf(BufDirection::RECV, buf_index);
     }
 }
 

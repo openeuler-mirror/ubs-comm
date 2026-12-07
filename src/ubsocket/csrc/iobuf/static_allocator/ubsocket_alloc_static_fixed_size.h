@@ -103,6 +103,15 @@ public:
      */
     uint32_t GetBlockCount() const noexcept;
 
+    /**
+     * @brief Get the free mini block count held by the global cache
+     *
+     * Blocks cached in thread caches are not included.
+     *
+     * @return free mini block count in the global cache
+     */
+    uint32_t FreeBlockCount() const noexcept;
+
 private:
     StaticFixedThreadCache &GetTC() noexcept;
 
@@ -219,6 +228,14 @@ ALWAYS_INLINE uint64_t StaticFixedAllocator::GetMemSize() noexcept
 ALWAYS_INLINE uint32_t StaticFixedAllocator::GetBlockCount() const noexcept
 {
     return block_count_;
+}
+
+ALWAYS_INLINE uint32_t StaticFixedAllocator::FreeBlockCount() const noexcept
+{
+    if (UNLIKELY(gc_ == nullptr)) {
+        return 0;
+    }
+    return gc_->FreeBlockCount();
 }
 
 ALWAYS_INLINE StaticFixedThreadCache &StaticFixedAllocator::GetTC() noexcept
