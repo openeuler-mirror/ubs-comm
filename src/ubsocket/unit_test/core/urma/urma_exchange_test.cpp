@@ -175,7 +175,7 @@ protected:
         jfc_ = MakeRef<UrmaJfc>(BUSY_POLLING, nullptr, nullptr, ctx_);
         jfs_ = MakeRef<UrmaJfs>(nullptr, ctx_, jfc_);
         jfr_ = MakeRef<UrmaJfr>(nullptr, 0, ctx_, jfc_);
-        jetty_ = MakeRef<UrmaJetty>(URMA_CTP, 1, nullptr, ctx_, jfs_, jfr_);
+        jetty_ = MakeRef<UrmaJetty>(URMA_CTP, 1, nullptr, ctx_, jfr_);
         dedicatedJetty_ = MakeRef<UrmaDedicatedJetty>(jetty_);
 
         sock_ = MakeRef<UrmaSocket>(TEST_FD);

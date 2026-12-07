@@ -101,7 +101,7 @@ Items marked "Development/debugging only" are for problem locating or tuning in 
 | UBS_PRE_ALLOC_SYSTEM_FD_NUM | fd table pre-expansion target: `ubsocket_init` grows the process fd table up front to hold this fd number, avoiding multi-thread growth waits (RCU grace period) during connection setup; default 100000 maps to the 131072 tier; 0 = off. Development/debugging only | [0, 1048576] | 100000 | No |
 | UBS_DEV_NAME | UB device name. When set, the device is selected exactly by `UBS_DEV_EID_INDEX`; when empty, the device is selected automatically (bonding device by default). Run `urma_admin show` to query devices when debugging raw devices | Non-empty device name or empty | empty | No |
 | UBS_DEV_EID_INDEX | EID index selection, used together with `UBS_DEV_NAME` | [0, 256] | 0 | No |
-| UBS_LINK_PRIORITY | link/jetty priority (SL), passed to jetty creation via CreateJfsJfrJetty. -1 = not set (converted to UINT8_MAX and left to the lower layer's default). In brpc the gflag `ubsocket_link_priority` default 4 overrides it | [-1, 15] | -1 | No |
+| UBS_LINK_PRIORITY | link/jetty priority (SL), passed to jetty creation via CreateJfrJetty. -1 = not set (converted to UINT8_MAX and left to the lower layer's default). In brpc the gflag `ubsocket_link_priority` default 4 overrides it | [-1, 15] | -1 | No |
 | UBS_EPOLL_MODE | poller thread model: poller = dedicated poller thread; epoll = integrated into epoll | poller, epoll | poller | No |
 | UBS_POLLER_COUNT | Number of pollers created per context; only effective in POLLER mode | [1, 16] | 1 | No |
 | UBS_POLLER_CQ_DEPTH | CQ depth; upper bound is the device `max_jfc_depth` | [4096, 4294967295] | 16384 | No |

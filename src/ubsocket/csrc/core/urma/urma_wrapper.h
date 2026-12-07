@@ -197,30 +197,31 @@ public:
     Result CreateJfc(urma_jfc_cfg_t &cfg, UrmaJfcePtr &jfce, UrmaJfcPtr &out);
     Result CreateJfs(urma_jfs_cfg_t &cfg, const UrmaJfcPtr &jfc, UrmaJfsPtr &out);
     Result CreateJfr(urma_jfr_cfg_t &cfg, const UrmaJfcPtr &jfc, UrmaJfrPtr &out);
-    Result CreateJetty(urma_jetty_cfg_t &cfg, urma_tp_type_t rtp_ctp_utp, const UrmaJfsPtr &jfs, const UrmaJfrPtr &jfr,
-                       UrmaJettyPtr &out);
+    Result CreateJetty(urma_jetty_cfg_t &cfg, urma_jfs_cfg_t &jfsCfg, urma_tp_type_t rtp_ctp_utp,
+                       const UrmaJfrPtr &jfr, UrmaJettyPtr &out);
 
     /**
-     * @brief Create a jfs and a jfr both bound to jfc, then a jetty over them.
+     * @brief Create a jfr bound to jfc, then a jetty over it.
      *
-     * Centralizes the jfs + jfr + jetty creation sequence shared by UrmaSocket and the
-     * agg-poller wakeup channel, so the two paths cannot drift apart.
+     * Centralizes the jfr + jetty creation sequence shared by UrmaSocket and the
+     * agg-poller wakeup channel, so the two paths cannot drift apart. No jfs handle is
+     * created here: the jfs is described by the config built from jfsDepth/transMode/priority
+     * and the raw jetty builds its jfs from that config.
      *
-     * @param jfc          [in] jfc the jfs and jfr are bound to
-     * @param jfsDepth     [in] queue depth of the jfs
+     * @param jfc          [in] jfc the jfr is bound to
+     * @param jfsDepth     [in] queue depth of the jetty's internal jfs
      * @param jfrDepth     [in] queue depth of the jfr
      * @param transMode    [in] transport mode of the jfs and jfr
      * @param tpType       [in] tp type (rc/rm)
-     * @param priority     [in] jetty priority in [0, URMA_MAX_PRIORITY]
-     * @param jfs          [out] the created jfs
      * @param jfr          [out] the created jfr
-     * @param jetty        [out] the created jetty (also holds jfs/jfr references)
+     * @param jetty        [out] the created jetty (also holds the jfr reference)
+     * @param priority     [in] jetty priority in [0, URMA_MAX_PRIORITY]
      *
      * @return 0 if successful
      */
-    Result CreateJfsJfrJetty(const UrmaJfcPtr &jfc, uint32_t jfsDepth, uint32_t jfrDepth, urma_transport_mode_t transMode,
-                             urma_tp_type_t tpType, UrmaJfsPtr &jfs, UrmaJfrPtr &jfr, UrmaJettyPtr &jetty,
-                             uint8_t priority = UINT8_MAX);
+    Result CreateJfrJetty(const UrmaJfcPtr &jfc, uint32_t jfsDepth, uint32_t jfrDepth, urma_transport_mode_t transMode,
+                          urma_tp_type_t tpType, UrmaJfrPtr &jfr, UrmaJettyPtr &jetty,
+                          uint8_t priority = UINT8_MAX);
 
     const urma_eid_info_t &EidInfo() const noexcept;
 
@@ -498,10 +499,9 @@ ALWAYS_INLINE uint32_t UrmaJfr::Token() const noexcept
 class UrmaJetty : public Referable32 {
 public:
     UrmaJetty(urma_tp_type_t rtp_ctp_utp, uint32_t jettyId, urma_jetty_t *jetty, const UrmaContextPtr &ctx,
-              const UrmaJfsPtr &jfs, const UrmaJfrPtr &jfr)
+              const UrmaJfrPtr &jfr)
         : raw_jetty_(jetty),
           context_(ctx),
-          jfs_(jfs),
           jfr_(jfr),
           jetty_id_(jettyId),
           rtp_ctp_utp_(rtp_ctp_utp)
@@ -543,14 +543,6 @@ public:
     const UrmaContextPtr &Context() const noexcept
     {
         return context_;
-    }
-
-    /**
-     * @brief Get the jfs the jetty was created over, kept alive by this wrapper
-     */
-    const UrmaJfsPtr &Jfs() const noexcept
-    {
-        return jfs_;
     }
 
     /**
@@ -611,7 +603,6 @@ private:
     urma_jetty_t *raw_jetty_ = nullptr;               /* raw jetty */
     urma_target_jetty_t *raw_target_jetty_ = nullptr; /* imported jetty */
     const UrmaContextPtr context_;                    /* hold the reference */
-    const UrmaJfsPtr jfs_;                            /* hold the reference */
     const UrmaJfrPtr jfr_;                            /* hold the reference */
     const uint32_t jetty_id_;                         /* generated jetty id */
     const urma_tp_type_t rtp_ctp_utp_;                /* tp type */

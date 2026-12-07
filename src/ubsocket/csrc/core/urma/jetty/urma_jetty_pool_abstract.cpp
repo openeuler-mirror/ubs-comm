@@ -63,16 +63,7 @@ Result UrmaAbstractJettyPool::CreatePhysicalJetty(const UrmaJfcPtr &jfc, const U
         return UBS_INVALID_PARAM;
     }
 
-    /* step1: create the jfs bound to the given jfc */
-    UrmaJfsPtr jfs;
-    urma_jfs_cfg_t jfsCfg =
-        context->CreateJfsCfg(jetty_options.jfs_depth, jetty_options.transport_mode, 0, jetty_options.link_priority);
-    if (UNLIKELY(context->CreateJfs(jfsCfg, jfc, jfs) != UBS_OK)) {
-        UBS_VLOG_ERR("Failed to create jfs while creating physical jetty");
-        return UBS_ERROR;
-    }
-
-    /* step2: create the jfr bound to the same jfc; every physical jetty owns its own jfr */
+    /* step1: create the jfr bound to the given jfc; every physical jetty owns its own jfr */
     UrmaJfrPtr jfr;
     urma_jfr_cfg_t jfrCfg =
         context->CreateJfrCfg(jetty_options.jfr_depth, jetty_options.transport_mode, Func::SecureRandUInt32());
@@ -81,9 +72,11 @@ Result UrmaAbstractJettyPool::CreatePhysicalJetty(const UrmaJfcPtr &jfc, const U
         return UBS_ERROR;
     }
 
-    /* step3: create the jetty over the jfs and jfr */
+    /* step2: create the jetty; the raw jetty builds its jfs from jfsCfg */
     urma_jetty_cfg_t jettyCfg = context->CreateJettyCfg();
-    if (UNLIKELY(context->CreateJetty(jettyCfg, jetty_options.tp_type, jfs, jfr, jetty) != UBS_OK)) {
+    auto jfsCfg =
+        context->CreateJfsCfg(jetty_options.jfs_depth, jetty_options.transport_mode, 0, jetty_options.link_priority);
+    if (UNLIKELY(context->CreateJetty(jettyCfg, jfsCfg, jetty_options.tp_type, jfr, jetty) != UBS_OK)) {
         UBS_VLOG_ERR("Failed to create jetty while creating physical jetty");
         return UBS_ERROR;
     }

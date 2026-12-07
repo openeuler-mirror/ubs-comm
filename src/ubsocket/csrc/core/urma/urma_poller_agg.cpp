@@ -294,12 +294,11 @@ Result UrmaSharedJfcAggPollerWithThread::SetupWakeupJetty() noexcept
 
     /* step2: create a jfs/jfr bound to the poller jfc and the loopback jetty, reusing the same
      * sequence as the data path (UrmaSocket::CreateUrmaResources) through the shared helper. */
-    UrmaJfsPtr wakeup_jfs;
     UrmaJfrPtr wakeup_jfr;
     auto trans_mode = UrmaTransModeOf(UrmaSetting::UBS_TRANS_MODE);
     auto tp_type = UrmaTpTypeOf(UrmaSetting::UBS_TRANS_MODE);
-    if (UNLIKELY(ctx->CreateJfsJfrJetty(jfc_vector_[0], WAKEUP_QUEUE_DEPTH, WAKEUP_QUEUE_DEPTH, trans_mode, tp_type,
-                                        wakeup_jfs, wakeup_jfr, wakeup_jetty_) != UBS_OK)) {
+    if (UNLIKELY(ctx->CreateJfrJetty(jfc_vector_[0], WAKEUP_QUEUE_DEPTH, WAKEUP_QUEUE_DEPTH, trans_mode, tp_type,
+                                     wakeup_jfr, wakeup_jetty_) != UBS_OK)) {
         UBS_VLOG_ERR("Failed to create wakeup jetty for poller(%d)", index_);
         DestroyWakeupJetty();
         return UBS_ERROR;
@@ -500,11 +499,12 @@ void UrmaSharedJfcAggPollerWithThread::EventPoll() noexcept
                 break;
             }
             if (cnt < 0) {
-                if (errno == EINTR) {
+                if (errno == EINTR || errno == EAGAIN) {
                     continue; /* interrupted by an unrelated signal, re-check stopping_ */
                 }
                 UBS_VLOG_ERR("[URMA_API] Failed to wait jfc cnt: %d, errno: %d", cnt, errno);
-                continue;
+                stopping_ = true;
+                break;
             }
             if (UNLIKELY(cnt == 0)) {
                 /* Timed out (or the driver returned spuriously): let the registrant drive this
