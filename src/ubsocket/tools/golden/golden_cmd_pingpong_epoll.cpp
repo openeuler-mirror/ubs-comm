@@ -81,7 +81,7 @@ EpollClient::~EpollClient()
         close(epoll_fd_);
     }
     if (fd_ >= 0) {
-        close(fd_);
+        ubsocket_close(fd_); /* fd 由 ubsocket_socket 创建，必须走 ubsocket_close 摘除注册表项 */
     }
 }
 
@@ -255,10 +255,10 @@ EpollServer::~EpollServer()
         close(epoll_fd_);
     }
     if (client_fd_ >= 0) {
-        close(client_fd_);
+        ubsocket_close(client_fd_); /* accept 得到的 fd 必须走 ubsocket_close 摘除注册表项 */
     }
     if (listen_fd_ >= 0) {
-        close(listen_fd_);
+        ubsocket_close(listen_fd_); /* listen fd 由 ubsocket_socket 创建，需经 ubsocket_close 注销 */
     }
 }
 
@@ -350,9 +350,10 @@ int EpollServer::Run()
                     return -errno;
                 }
                 if (SetNonBlocking(client_fd_) < 0) {
-                    close(client_fd_);
+                    int savedErrno = errno;
+                    ubsocket_close(client_fd_);
                     client_fd_ = -1;
-                    return -errno;
+                    return -savedErrno;
                 }
 
                 struct epoll_event cev;

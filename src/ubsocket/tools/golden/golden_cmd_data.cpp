@@ -413,11 +413,17 @@ void SubCommandData::DataClient::Cleanup()
     recvBuf_ = nullptr;
     recvBufPooled_ = false;
     if (epollFd_ >= 0) {
+        /* epoll fd 不能用 ubsocket_close：它对 ArraySet<Socket> 做摘表，而 epfd 登记在
+         * ArraySet<EventPoll> 中；UBSocket 也没有提供 epoll-close 封装，所以内核侧走 libc close，
+         * 遗留的 EventPoll 登记项由 ubsocket_uninit() 的 ReleaseAll 统一回收。 */
         close(epollFd_);
         epollFd_ = -1;
     }
     if (fd_ >= 0) {
-        close(fd_);
+        /* socket fd 由 UBSocket 托管：必须走 ubsocket_close，否则 UBSocket 内部的 fd->Socket
+         * 注册表不会摘除，槽位保留着已 ESTABLISHED 的旧对象，内核把 fd 号复用给下一条连接后
+         * RegisterSocket 必然判为"已归属他人"而拒绝建链。 */
+        ubsocket_close(fd_);
         fd_ = -1;
     }
 }
@@ -431,9 +437,10 @@ int SubCommandData::DataClient::InitSocket()
     }
 
     if (SetNonBlocking(fd_) < 0) {
-        std::cout << "Error: set non-blocking failed, errno: " << errno << std::endl;
+        int savedErrno = errno;
+        std::cout << "Error: set non-blocking failed, errno: " << savedErrno << std::endl;
         Cleanup();
-        return -errno;
+        return -savedErrno;
     }
 
     struct sockaddr_in addr;
@@ -443,9 +450,10 @@ int SubCommandData::DataClient::InitSocket()
 
     int ret = ubsocket_connect(fd_, AsSockaddr(&addr), sizeof(addr));
     if (ret < 0 && errno != EINPROGRESS) {
-        std::cout << "Error: connect failed, errno: " << errno << std::endl;
+        int savedErrno = errno;
+        std::cout << "Error: connect failed, errno: " << savedErrno << std::endl;
         Cleanup();
-        return -errno;
+        return -savedErrno;
     }
 
     return 0;
@@ -455,18 +463,20 @@ int SubCommandData::DataClient::SetupEpoll()
 {
     epollFd_ = ubsocket_epoll_create1(0);
     if (epollFd_ < 0) {
-        std::cout << "Error: create epoll failed, errno: " << errno << std::endl;
+        int savedErrno = errno;
+        std::cout << "Error: create epoll failed, errno: " << savedErrno << std::endl;
         Cleanup();
-        return -errno;
+        return -savedErrno;
     }
 
     struct epoll_event ev;
     ev.events = EPOLLIN | EPOLLOUT | EPOLLET;
     ev.data.fd = fd_;
     if (ubsocket_epoll_ctl(epollFd_, EPOLL_CTL_ADD, fd_, &ev) < 0) {
-        std::cout << "Error: epoll_ctl add failed, errno: " << errno << std::endl;
+        int savedErrno = errno;
+        std::cout << "Error: epoll_ctl add failed, errno: " << savedErrno << std::endl;
         Cleanup();
-        return -errno;
+        return -savedErrno;
     }
 
     return 0;
@@ -849,18 +859,18 @@ void SubCommandData::DataServer::Cleanup()
         int fd = pair.first;
         golden::ClientState &state = pair.second;
         ubsocket_epoll_ctl(epollFd_, EPOLL_CTL_DEL, fd, nullptr);
-        close(fd);
+        ubsocket_close(fd); /* accept 得到的 socket fd 必须走 ubsocket_close（见 DataClient::Cleanup） */
         FreeMsgBuf(state.recvBuf, state.recvBufPooled);
         state.echoChain.Reset();
     }
     clients_.clear();
 
     if (epollFd_ >= 0) {
-        close(epollFd_);
+        close(epollFd_); /* 同 DataClient::Cleanup：epoll fd 无 ubsocket 封装，走 libc close */
         epollFd_ = -1;
     }
     if (listenFd_ >= 0) {
-        close(listenFd_);
+        ubsocket_close(listenFd_); /* listen fd 由 ubsocket_socket 创建，需经 ubsocket_close 注销 */
         listenFd_ = -1;
     }
 }
@@ -939,9 +949,10 @@ int SubCommandData::DataServer::AcceptClient()
     }
 
     if (SetNonBlocking(fd) < 0) {
-        std::cout << "Error: set non-blocking failed, errno: " << errno << std::endl;
-        close(fd);
-        return -errno;
+        int savedErrno = errno;
+        std::cout << "Error: set non-blocking failed, errno: " << savedErrno << std::endl;
+        ubsocket_close(fd);
+        return -savedErrno;
     }
 
     size_t bufSize = static_cast<size_t>(kWindowSize) * (MAX_MSG_SIZE + HEADER_SIZE);
@@ -950,7 +961,7 @@ int SubCommandData::DataServer::AcceptClient()
     if (!recvBuf) {
         std::cout << "Error: allocate message buffer failed for client " << fd << std::endl;
         FreeMsgBuf(recvBuf, recvBufPooled);
-        close(fd);
+        ubsocket_close(fd);
         return -1;
     }
     /* recvBuf is the kWindowSize x MAX_MSG_SIZE aggregate receive buffer, naturally above the pool
@@ -969,13 +980,14 @@ int SubCommandData::DataServer::AcceptClient()
     ev.data.fd = fd;
     int epollRet = ubsocket_epoll_ctl(epollFd_, EPOLL_CTL_ADD, fd, &ev);
     if (epollRet < 0) {
-        std::cout << "Error: epoll_ctl add client failed, errno: " << errno << std::endl;
+        int savedErrno = errno;
+        std::cout << "Error: epoll_ctl add client failed, errno: " << savedErrno << std::endl;
         int savedFd = fd;
         FreeMsgBuf(recvBuf, recvBufPooled);
-        close(fd);
+        ubsocket_close(fd);
         fd = -1;
         clients_.erase(savedFd);
-        return -errno;
+        return -savedErrno;
     }
 
     char ipStr[INET_ADDRSTRLEN];
@@ -1167,7 +1179,9 @@ void SubCommandData::DataServer::ResetClientState(int fd, uint64_t &totalBytesRe
     std::cout << "Duration: " << durationUs / 1000.0 << " ms" << std::endl;
 
     ubsocket_epoll_ctl(epollFd_, EPOLL_CTL_DEL, fd, nullptr);
-    close(fd);
+    /* 断连路径的主出口：必须 ubsocket_close，否则该 fd 槽位一直保留旧 Socket 对象，
+     * 内核复用该 fd 号后新连接会被 RegisterSocket 判为冲突而拒绝。 */
+    ubsocket_close(fd);
 
     FreeMsgBuf(state.recvBuf, state.recvBufPooled);
     state.echoChain.Reset();
