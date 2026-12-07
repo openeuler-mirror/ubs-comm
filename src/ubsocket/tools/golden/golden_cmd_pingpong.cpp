@@ -82,7 +82,7 @@ PPClient::~PPClient()
     }
 
     if (fd_ != -1) {
-        close(fd_);
+        ubsocket_close(fd_); /* fd 由 ubsocket_socket 创建，必须走 ubsocket_close 摘除注册表项 */
         fd_ = -1;
     }
 }
@@ -237,12 +237,12 @@ PPServer::~PPServer()
     }
 
     if (fd_ != -1) {
-        close(fd_);
+        ubsocket_close(fd_); /* fd 由 ubsocket_socket 创建，必须走 ubsocket_close 摘除注册表项 */
         fd_ = -1;
     }
 
     if (client_fd_ != -1) {
-        close(client_fd_);
+        ubsocket_close(client_fd_); /* accept 得到的 fd 必须走 ubsocket_close 摘除注册表项 */
         client_fd_ = -1;
     }
 }
