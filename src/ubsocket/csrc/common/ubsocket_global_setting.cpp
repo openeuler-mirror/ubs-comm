@@ -198,53 +198,56 @@ Result GlobalSetting::LoadEnv() noexcept
     std::string strEnvValue;
 
     /* load from env */
-    if (GetEnvAndValidate(ENV_CONNECTS_MODE, strEnvValue)) {
+    if (GetEnvAndValidate(ENV_CONNECTS_MODE, strEnvValue, ConnModeToStr(UBS_CONNECTS_MODE))) {
         UBS_CONNECTS_MODE = ConnModeFromStr(strEnvValue);
     }
 
-    if (GetEnvAndValidate(ENV_OPT_LINK_HANDSHAKE_ENABLE, strEnvValue)) {
+    if (GetEnvAndValidate(ENV_OPT_LINK_HANDSHAKE_ENABLE, strEnvValue,
+                          UBS_HAND_SHAKE_MODE == UBHandshakeMode::UB_SOCK_OPT ? "true" : "false")) {
         /* true = UB optimized-link handshake; false = TFO handshake mode */
         UBS_HAND_SHAKE_MODE = HandShakeFromStr(strEnvValue);
     }
 
-    if (GetEnvAndValidate(ENV_CONN_POLL_THREAD_NUM, envValue)) {
+    if (GetEnvAndValidate(ENV_CONN_POLL_THREAD_NUM, envValue, std::to_string(UBS_CONNECTS_POLL_THREAD_NUM))) {
         UBS_CONNECTS_POLL_THREAD_NUM = static_cast<uint32_t>(envValue);
     }
 
-    if (GetEnvAndValidate(ENV_PROF_ENABLE, strEnvValue)) {
+    if (GetEnvAndValidate(ENV_PROF_ENABLE, strEnvValue, UBS_PROF_ENABLE ? "true" : "false")) {
         UBS_PROF_ENABLE = Func::BoolFromStr(strEnvValue);
     }
-    if (GetEnvAndValidate(ENV_PROF_MODE, strEnvValue)) {
+    if (GetEnvAndValidate(ENV_PROF_MODE, strEnvValue, UBS_PROF_MODE)) {
         UBS_PROF_MODE = strEnvValue;
     }
 
-    if (GetEnvAndValidate(ENV_PROF_DUMP_INTERVAL_MIN, envValue)) {
+    if (GetEnvAndValidate(ENV_PROF_DUMP_INTERVAL_MIN, envValue, std::to_string(UBS_PROF_DUMP_INTERVAL_MIN))) {
         UBS_PROF_DUMP_INTERVAL_MIN = static_cast<uint16_t>(envValue);
     }
 
-    if (GetEnvAndValidateNotEmpty(ENV_PROF_DUMP_PATH, strEnvValue)) {
+    if (GetEnvAndValidateNotEmpty(ENV_PROF_DUMP_PATH, strEnvValue, UBS_PROF_DUMP_PATH)) {
         UBS_PROF_DUMP_PATH = strEnvValue;
     }
 
-    UBS_STAT_EXPORT_ENABLE = GetEnvAndValidate(ENV_STAT_EXPORT_ENABLE, strEnvValue) && Func::BoolFromStr(strEnvValue);
+    if (GetEnvAndValidate(ENV_STAT_EXPORT_ENABLE, strEnvValue, UBS_STAT_EXPORT_ENABLE ? "true" : "false")) {
+        UBS_STAT_EXPORT_ENABLE = Func::BoolFromStr(strEnvValue);
+    }
 
-    if (GetEnvAndValidate(ENV_STAT_INTERVAL, envValue)) {
+    if (GetEnvAndValidate(ENV_STAT_INTERVAL, envValue, std::to_string(UBS_STAT_INTERVAL))) {
         UBS_STAT_INTERVAL = static_cast<uint32_t>(envValue);
     }
 
-    if (GetEnvAndValidateNotEmpty(ENV_STAT_FILE_PATH, strEnvValue)) {
+    if (GetEnvAndValidateNotEmpty(ENV_STAT_FILE_PATH, strEnvValue, UBS_STAT_FILE_PATH)) {
         UBS_STAT_FILE_PATH = strEnvValue;
     }
 
-    if (GetEnvAndValidate(ENV_PORT_COOLDOWN_SEC, envValue)) {
+    if (GetEnvAndValidate(ENV_PORT_COOLDOWN_SEC, envValue, std::to_string(UBS_PORT_COOLDOWN_SEC))) {
         UBS_PORT_COOLDOWN_SEC = static_cast<uint32_t>(envValue);
     }
 
-    if (GetEnvAndValidate(ENV_PRE_ALLOC_SYSTEM_FD_NUM, envValue)) {
+    if (GetEnvAndValidate(ENV_PRE_ALLOC_SYSTEM_FD_NUM, envValue, std::to_string(UBS_PRE_ALLOC_SYSTEM_FD_NUM))) {
         UBS_PRE_ALLOC_SYSTEM_FD_NUM = static_cast<uint32_t>(envValue); /* 0 = off; range 0..1048576 by validator */
     }
 
-    if (GetEnvAndValidate(ENV_DIRECT_IO_ENABLE, strEnvValue)) {
+    if (GetEnvAndValidate(ENV_DIRECT_IO_ENABLE, strEnvValue, UBS_DIRECT_IO_ENABLE ? "true" : "false")) {
         UBS_DIRECT_IO_ENABLE = Func::BoolFromStr(strEnvValue);
     }
     return UBS_OK;

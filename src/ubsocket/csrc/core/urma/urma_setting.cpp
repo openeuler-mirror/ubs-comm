@@ -19,6 +19,21 @@ namespace urma {
 namespace {
 constexpr uint32_t DEFAULT_TX_ACK_TIMEOUT_MS = 1000;
 
+const char *TxPlanModeToStr(TxPlanMode mode)
+{
+    switch (mode) {
+        case TxPlanMode::THRESHOLD:
+            return "threshold";
+        case TxPlanMode::MERGE:
+            return "merge";
+        case TxPlanMode::COMPOSE:
+            return "compose";
+        case TxPlanMode::AUTO:
+        default:
+            return "auto";
+    }
+}
+
 const char *FlowControlModeToStr(FlowControlMode mode)
 {
     switch (mode) {
@@ -157,7 +172,7 @@ UrmaJettyType UrmaSetting::UBS_JETTY_POOL_MODE =
     JETTY_TYPE_SHARED;                                      /* env "dedicated" | "shared", RC forces dedicated */
 uint32_t UrmaSetting::UBS_JETTY_POOL_SHARED_TX_COUNT = 128; /* shared pool send pJetty count */
 uint32_t UrmaSetting::UBS_JETTY_POOL_SHARED_RX_COUNT = 4;   /* total shared jfr count, split across pool ctxs */
-CtrlChannelMode UrmaSetting::UBS_CTRL_CHANNEL_MODE = CtrlChannelMode::ISOLATED; /* env "isolated" | "shared"(default) */
+CtrlChannelMode UrmaSetting::UBS_CTRL_CHANNEL_MODE = CtrlChannelMode::ISOLATED; /* env "isolated"(default) | "shared" */
 bool UrmaSetting::UBS_CONN_SHARED_BUF_ENABLE = true;
 
 void UrmaSetting::Init() noexcept
@@ -294,27 +309,29 @@ Result UrmaSetting::LoadEnv()
     std::string str_env_value;
     using GS = GlobalSetting;
 
-    if (GS::GetEnvAndValidateNotEmpty(ENV_URMA_DEV_NAME, str_env_value)) {
+    if (GS::GetEnvAndValidateNotEmpty(ENV_URMA_DEV_NAME, str_env_value, UBS_DEV_NAME)) {
         UBS_DEV_NAME = str_env_value;
     }
 
-    if (GS::GetEnvAndValidate(ENV_URMA_EID_IDX, int64_env_value)) {
+    if (GS::GetEnvAndValidate(ENV_URMA_EID_IDX, int64_env_value, std::to_string(UBS_DEV_EID_INDEX))) {
         UBS_DEV_EID_INDEX = static_cast<uint32_t>(int64_env_value);
     }
 
-    if (GS::GetEnvAndValidate(ENV_URMA_EPOLL_HANDLE_MODE, str_env_value)) {
+    if (GS::GetEnvAndValidate(ENV_URMA_EPOLL_HANDLE_MODE, str_env_value,
+                              UBS_EPOLL_MODE == POLLER ? "poller" : "epoll")) {
         UBS_EPOLL_MODE = (str_env_value == "epoll") ? EPOLL : POLLER;
     }
-    if (GS::GetEnvAndValidate(ENV_URMA_POLLER_COUNT, int64_env_value)) {
+    if (GS::GetEnvAndValidate(ENV_URMA_POLLER_COUNT, int64_env_value, std::to_string(UBS_POLLER_COUNT))) {
         UBS_POLLER_COUNT = static_cast<uint16_t>(int64_env_value);
     }
-    if (GS::GetEnvAndValidate(ENV_URMA_POLLER_CQ_DEPTH, int64_env_value)) {
+    if (GS::GetEnvAndValidate(ENV_URMA_POLLER_CQ_DEPTH, int64_env_value, std::to_string(UBS_POLLER_CQ_DEPTH))) {
         UBS_POLLER_CQ_DEPTH = static_cast<uint32_t>(int64_env_value);
     }
-    if (GS::GetEnvAndValidate(ENV_UBS_POLLER_SPIN_US, int64_env_value)) {
+    if (GS::GetEnvAndValidate(ENV_UBS_POLLER_SPIN_US, int64_env_value, std::to_string(UBS_POLLER_SPIN_US))) {
         UBS_POLLER_SPIN_US = static_cast<uint32_t>(int64_env_value);
     }
-    if (GS::GetEnvAndValidate(ENV_URMA_CONNECTS_BUF_DEFAULT_KB, int64_env_value)) {
+    if (GS::GetEnvAndValidate(ENV_URMA_CONNECTS_BUF_DEFAULT_KB, int64_env_value,
+                              std::to_string(UBS_CONNECTS_BUF_DEFAULT_KB))) {
         const uint32_t raw_kb = static_cast<uint32_t>(int64_env_value);
         const uint32_t pow2_kb = Func::FloorPow2(raw_kb);
         if (pow2_kb != raw_kb) {
@@ -322,16 +339,17 @@ Result UrmaSetting::LoadEnv()
         }
         UBS_CONNECTS_BUF_DEFAULT_KB = pow2_kb;
     }
-    if (GS::GetEnvAndValidate(ENV_UBS_JFS_ERR_TIMEOUT, int64_env_value)) {
+    if (GS::GetEnvAndValidate(ENV_UBS_JFS_ERR_TIMEOUT, int64_env_value, std::to_string(UBS_JFS_ERR_TIMEOUT))) {
         UBS_JFS_ERR_TIMEOUT = static_cast<uint8_t>(int64_env_value);
     }
-    if (GS::GetEnvAndValidate(ENV_URMA_LINK_PRIORITY, int64_env_value)) {
+    if (GS::GetEnvAndValidate(ENV_URMA_LINK_PRIORITY, int64_env_value, std::to_string(UBS_LINK_PRIORITY))) {
         UBS_LINK_PRIORITY = static_cast<int8_t>(int64_env_value);
     }
-    if (GS::GetEnvAndValidate(ENV_UBS_INLINE_DATA_THRESHOLD, int64_env_value)) {
+    if (GS::GetEnvAndValidate(ENV_UBS_INLINE_DATA_THRESHOLD, int64_env_value,
+                              std::to_string(UBS_INLINE_DATA_THRESHOLD))) {
         UBS_INLINE_DATA_THRESHOLD = static_cast<uint32_t>(int64_env_value);
     }
-    if (GS::GetEnvAndValidate(ENV_UBS_TX_PLAN_MODE, str_env_value)) {
+    if (GS::GetEnvAndValidate(ENV_UBS_TX_PLAN_MODE, str_env_value, TxPlanModeToStr(UBS_TX_PLAN_MODE))) {
         /* StrEnumRule already restricts values to "threshold|merge|compose|auto"; the else branch is defensive */
         if (str_env_value == "merge") {
             UBS_TX_PLAN_MODE = TxPlanMode::MERGE;
@@ -344,90 +362,110 @@ Result UrmaSetting::LoadEnv()
         }
         UBS_VLOG_INFO("UBS_TX_PLAN_MODE=%s(%d)", str_env_value.c_str(), static_cast<int>(UBS_TX_PLAN_MODE));
     }
-    if (GS::GetEnvAndValidate(ENV_URMA_WRITE_LARGE_THRESHOLD, int64_env_value)) {
+    if (GS::GetEnvAndValidate(ENV_URMA_WRITE_LARGE_THRESHOLD, int64_env_value,
+                              std::to_string(UBS_WRITE_LARGE_THRESHOLD))) {
         UBS_WRITE_LARGE_THRESHOLD = static_cast<uint32_t>(int64_env_value);
     }
-    if (GS::GetEnvAndValidate(ENV_URMA_WRITE_SMALL_THRESHOLD, int64_env_value)) {
+    if (GS::GetEnvAndValidate(ENV_URMA_WRITE_SMALL_THRESHOLD, int64_env_value,
+                              std::to_string(UBS_WRITE_SMALL_THRESHOLD))) {
         UBS_WRITE_SMALL_THRESHOLD = static_cast<uint32_t>(int64_env_value);
     }
-    if (GS::GetEnvAndValidate(ENV_UBS_COMPOSE_SEND_BUF_UNITS, int64_env_value)) {
+    if (GS::GetEnvAndValidate(ENV_UBS_COMPOSE_SEND_BUF_UNITS, int64_env_value,
+                              std::to_string(UBS_COMPOSE_MAX_SEND_BUF_UNITS))) {
         UBS_COMPOSE_MAX_SEND_BUF_UNITS = static_cast<uint32_t>(int64_env_value);
     }
-    if (GS::GetEnvAndValidate(ENV_UBS_COMPOSE_LARGE_64K_UNITS, int64_env_value)) {
+    if (GS::GetEnvAndValidate(ENV_UBS_COMPOSE_LARGE_64K_UNITS, int64_env_value,
+                              std::to_string(UBS_COMPOSE_MAX_LARGE_64K_UNITS))) {
         UBS_COMPOSE_MAX_LARGE_64K_UNITS = static_cast<uint32_t>(int64_env_value);
     }
-    if (GS::GetEnvAndValidate(ENV_UBS_TX_MERGE_MAX_IOVCNT, int64_env_value)) {
+    if (GS::GetEnvAndValidate(ENV_UBS_TX_MERGE_MAX_IOVCNT, int64_env_value, std::to_string(UBS_TX_MERGE_MAX_IOVCNT))) {
         UBS_TX_MERGE_MAX_IOVCNT = static_cast<uint32_t>(int64_env_value);
     }
-    if (GS::GetEnvAndValidate(ENV_URMA_RX_MAX_IN_FLIGHT, int64_env_value)) {
+    if (GS::GetEnvAndValidate(ENV_URMA_RX_MAX_IN_FLIGHT, int64_env_value, std::to_string(UBS_RX_MAX_IN_FLIGHT))) {
         UBS_RX_MAX_IN_FLIGHT = static_cast<uint32_t>(int64_env_value);
     }
-    if (GS::GetEnvAndValidate(ENV_UBS_FLOW_CONTROL, str_env_value)) {
+    if (GS::GetEnvAndValidate(ENV_UBS_FLOW_CONTROL, str_env_value, FlowControlModeToStr(UBS_FLOW_CONTROL))) {
         /* StrEnumRule has validated the value is "none" | "rx_fc" | "tx_fc" | "tx_rx_fc" */
-        UBS_FLOW_CONTROL = (str_env_value == "rx_fc")     ? FlowControlMode::RX_FC
-                           : (str_env_value == "tx_fc")   ? FlowControlMode::TX_FC
-                           : (str_env_value == "tx_rx_fc") ? FlowControlMode::TX_RX_FC
-                                                           : FlowControlMode::NONE;
+        UBS_FLOW_CONTROL = (str_env_value == "rx_fc")    ? FlowControlMode::RX_FC :
+                           (str_env_value == "tx_fc")    ? FlowControlMode::TX_FC :
+                           (str_env_value == "tx_rx_fc") ? FlowControlMode::TX_RX_FC :
+                                                           FlowControlMode::NONE;
     }
-    if (GS::GetEnvAndValidate(ENV_UBS_FC_RX_CREDIT_READ_WRS, int64_env_value)) {
+    if (GS::GetEnvAndValidate(ENV_UBS_FC_RX_CREDIT_READ_WRS, int64_env_value,
+                              std::to_string(UBS_FC_RX_CREDIT_READ_WRS))) {
         UBS_FC_RX_CREDIT_READ_WRS = static_cast<uint32_t>(int64_env_value);
     }
-    if (GS::GetEnvAndValidate(ENV_UBS_FC_RX_CREDIT_BYTES, int64_env_value)) {
+    if (GS::GetEnvAndValidate(ENV_UBS_FC_RX_CREDIT_BYTES, int64_env_value, std::to_string(UBS_FC_RX_CREDIT_BYTES))) {
         UBS_FC_RX_CREDIT_BYTES = static_cast<uint64_t>(int64_env_value);
     }
-    UBS_FC_STAT_ENABLE = GS::GetEnvAndValidate(ENV_UBS_FC_STAT_ENABLE, int64_env_value) && int64_env_value == 1;
-    if (GS::GetEnvAndValidate(ENV_URMA_BUF_INIT_SIZE_MB, int64_env_value)) {
+    if (GS::GetEnvAndValidate(ENV_UBS_FC_STAT_ENABLE, int64_env_value, UBS_FC_STAT_ENABLE ? "1" : "0")) {
+        UBS_FC_STAT_ENABLE = (int64_env_value == 1);
+    }
+    if (GS::GetEnvAndValidate(ENV_URMA_BUF_INIT_SIZE_MB, int64_env_value, std::to_string(UBS_BUF_INIT_SIZE_MB))) {
         UBS_BUF_INIT_SIZE_MB = static_cast<uint16_t>(int64_env_value);
     }
-    if (GS::GetEnvAndValidate(ENV_UBS_FC_TX_CREDIT_BYTES, int64_env_value)) {
+    if (GS::GetEnvAndValidate(ENV_UBS_FC_TX_CREDIT_BYTES, int64_env_value, std::to_string(UBS_FC_TX_CREDIT_BYTES))) {
         UBS_FC_TX_CREDIT_BYTES = static_cast<uint64_t>(int64_env_value);
     }
-    if (GS::GetEnvAndValidate(ENV_UBS_FC_TX_CREDIT_SHARD_CHUNK, int64_env_value)) {
+    if (GS::GetEnvAndValidate(ENV_UBS_FC_TX_CREDIT_SHARD_CHUNK, int64_env_value, std::to_string(UBS_FC_TX_CREDIT_SHARD_CHUNK))) {
         UBS_FC_TX_CREDIT_SHARD_CHUNK = static_cast<uint64_t>(int64_env_value);
     }
-    if (GS::GetEnvAndValidate(ENV_UBS_FC_TX_CREDIT_IDLE_TIMEOUT_MS, int64_env_value)) {
+    if (GS::GetEnvAndValidate(ENV_UBS_FC_TX_CREDIT_IDLE_TIMEOUT_MS, int64_env_value,
+                              std::to_string(UBS_FC_TX_CREDIT_IDLE_TIMEOUT_MS))) {
         UBS_FC_TX_CREDIT_IDLE_TIMEOUT_MS = static_cast<uint32_t>(int64_env_value);
     }
-    UBS_TX_ACK_TIMEOUT_MS = GS::GetEnvAndValidate(ENV_UBS_TX_ACK_TIMEOUT_MS, int64_env_value) ?
+    UBS_TX_ACK_TIMEOUT_MS = GS::GetEnvAndValidate(ENV_UBS_TX_ACK_TIMEOUT_MS, int64_env_value,
+                                                 std::to_string(DEFAULT_TX_ACK_TIMEOUT_MS)) ?
                                 static_cast<uint32_t>(int64_env_value) :
                                 DEFAULT_TX_ACK_TIMEOUT_MS;
-    if (GS::GetEnvAndValidate(ENV_URMA_BUF_DIRECT_INIT_SIZE_MB, int64_env_value)) {
+    if (GS::GetEnvAndValidate(ENV_URMA_BUF_DIRECT_INIT_SIZE_MB, int64_env_value,
+                              std::to_string(UBS_BUF_DIRECT_INIT_SIZE_MB))) {
         UBS_BUF_DIRECT_INIT_SIZE_MB = static_cast<uint16_t>(int64_env_value);
     }
-    if (GS::GetEnvAndValidate(ENV_URMA_BUF_POOL_SPACE_SIZE, int64_env_value)) {
+    if (GS::GetEnvAndValidate(ENV_URMA_BUF_POOL_SPACE_SIZE, int64_env_value, std::to_string(UBS_BUF_POOL_SPACE_SIZE))) {
         UBS_BUF_POOL_SPACE_SIZE = static_cast<uint32_t>(int64_env_value);
     }
-    const bool shrinkDisabled = GS::GetEnvAndValidate(ENV_UBS_BUF_SHRINK_ENABLE, int64_env_value) &&
-                                int64_env_value == 0;
-    UBS_BUF_SHRINK_MODE = shrinkDisabled ? BufShrinkMode::DISABLED : BufShrinkMode::ENABLED;
+    if (GS::GetEnvAndValidate(ENV_UBS_BUF_SHRINK_ENABLE, int64_env_value,
+                              UBS_BUF_SHRINK_MODE == BufShrinkMode::ENABLED ? "1" : "0")) {
+        /* 1/enable = ENABLED (default), 0/disable = DISABLED */
+        UBS_BUF_SHRINK_MODE = (int64_env_value == 0) ? BufShrinkMode::DISABLED : BufShrinkMode::ENABLED;
+    }
     if (UBS_TX_PLAN_MODE == TxPlanMode::COMPOSE || UBS_TX_PLAN_MODE == TxPlanMode::AUTO) {
         UBS_VLOG_INFO("UBS_COMPOSE_MAX_SEND_BUF_UNITS=%u, UBS_COMPOSE_MAX_LARGE_64K_UNITS=%u",
                       UBS_COMPOSE_MAX_SEND_BUF_UNITS, UBS_COMPOSE_MAX_LARGE_64K_UNITS);
     }
-    if (GS::GetEnvAndValidate(ENV_URMA_JETTY_POOL_SHARED_TX_COUNT, int64_env_value)) {
+    if (GS::GetEnvAndValidate(ENV_URMA_JETTY_POOL_SHARED_TX_COUNT, int64_env_value,
+                              std::to_string(UBS_JETTY_POOL_SHARED_TX_COUNT))) {
         UBS_JETTY_POOL_SHARED_TX_COUNT = static_cast<uint32_t>(int64_env_value);
     }
-    if (GS::GetEnvAndValidate(ENV_URMA_JETTY_POOL_MODE, str_env_value)) {
+    if (GS::GetEnvAndValidate(ENV_URMA_JETTY_POOL_MODE, str_env_value,
+                              UBS_JETTY_POOL_MODE == JETTY_TYPE_DEDICATED ? "dedicated" : "shared")) {
         /* StrEnumRule has validated the value is "dedicated" or "shared" */
         UBS_JETTY_POOL_MODE = (str_env_value == "shared") ? JETTY_TYPE_SHARED : JETTY_TYPE_DEDICATED;
     }
-    if (GS::GetEnvAndValidate(ENV_URMA_JETTY_POOL_SHARED_RX_COUNT, int64_env_value)) {
+    if (GS::GetEnvAndValidate(ENV_URMA_JETTY_POOL_SHARED_RX_COUNT, int64_env_value,
+                              std::to_string(UBS_JETTY_POOL_SHARED_RX_COUNT))) {
         UBS_JETTY_POOL_SHARED_RX_COUNT = static_cast<uint32_t>(int64_env_value);
     }
-    if (GS::GetEnvAndValidate(ENV_URMA_CTRL_CHANNEL_MODE, str_env_value)) {
+    if (GS::GetEnvAndValidate(ENV_URMA_CTRL_CHANNEL_MODE, str_env_value,
+                              UBS_CTRL_CHANNEL_MODE == CtrlChannelMode::ISOLATED ? "isolated" : "shared")) {
         /* StrEnumRule has validated the value is "isolated" or "shared" */
         UBS_CTRL_CHANNEL_MODE = (str_env_value == "isolated") ? CtrlChannelMode::ISOLATED : CtrlChannelMode::SHARED;
     }
-    if (GS::GetEnvAndValidate(ENV_UBS_CONN_SHARED_BUF_ENABLE, int64_env_value)) {
+    if (GS::GetEnvAndValidate(ENV_UBS_CONN_SHARED_BUF_ENABLE, int64_env_value,
+                              UBS_CONN_SHARED_BUF_ENABLE ? "1" : "0")) {
         UBS_CONN_SHARED_BUF_ENABLE = (int64_env_value != 0);
     }
-    if (GS::GetEnvAndValidate(ENV_UBS_CONN_SHARED_BUF_PAGE_COUNT, int64_env_value)) {
+    if (GS::GetEnvAndValidate(ENV_UBS_CONN_SHARED_BUF_PAGE_COUNT, int64_env_value,
+                              std::to_string(UBS_CONN_SHARED_BUF_PAGE_COUNT))) {
         UBS_CONN_SHARED_BUF_PAGE_COUNT = static_cast<uint32_t>(int64_env_value);
     }
-    if (GS::GetEnvAndValidate(ENV_UBS_CONN_SHARED_BUF_RECV_PAGE_PERCENT, int64_env_value)) {
+    if (GS::GetEnvAndValidate(ENV_UBS_CONN_SHARED_BUF_RECV_PAGE_PERCENT, int64_env_value,
+                              std::to_string(UBS_CONN_SHARED_BUF_RECV_PAGE_PERCENT))) {
         UBS_CONN_SHARED_BUF_RECV_PAGE_PERCENT = static_cast<uint32_t>(int64_env_value);
     }
-    if (GS::GetEnvAndValidate(ENV_UBS_CONN_SHARED_BUF_PAGE_SIZE, int64_env_value)) {
+    if (GS::GetEnvAndValidate(ENV_UBS_CONN_SHARED_BUF_PAGE_SIZE, int64_env_value,
+                              std::to_string(URMA_CONN_SHARED_BUF_PAGE_SIZE))) {
         const auto page_size = static_cast<uint32_t>(int64_env_value);
         if (page_size == 1024U || page_size == 2048U || page_size == 4096U) {
             URMA_CONN_SHARED_BUF_PAGE_SIZE = page_size;
@@ -436,7 +474,7 @@ Result UrmaSetting::LoadEnv()
                          page_size, URMA_CONN_SHARED_BUF_PAGE_SIZE);
         }
     }
-    if (GS::GetEnvAndValidate(ENV_URMA_POLL_BATCH_SIZE, int64_env_value)) {
+    if (GS::GetEnvAndValidate(ENV_URMA_POLL_BATCH_SIZE, int64_env_value, std::to_string(UBS_POLL_BATCH_COUNT))) {
         UBS_POLL_BATCH_COUNT = static_cast<uint32_t>(int64_env_value);
     }
     return UBS_OK;
