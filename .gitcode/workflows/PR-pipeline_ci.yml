@@ -31,8 +31,7 @@ stages:
     jobs:
       pre_commit:
         name: pre-commit
-        if: ${{ inputs.target_branch == 'master' || inputs.target_branch == 'openEuler-24.03-LTS-SP3' }}
-        runs-on: [self-hosted, ubse, arm, cpu=8]
+        runs-on: [self-hosted, openeuler, arm, cpu=2]
         timeout-minutes: 30
         container:
           image: swr.cn-north-4.myhuaweicloud.com/ubscore/soe:latest
@@ -41,7 +40,7 @@ stages:
           - name: Checkout PR merge code
             uses: checkout
             with:
-              ref: ${{ inputs.merge_commit_sha }}
+              ref: refs/merge-requests/${{ env.PR_ID }}/merge
               allow-unsafe-pr-checkout: true
 
           - name: Install pre-commit dependencies
@@ -73,31 +72,8 @@ stages:
             with:
               extra_args: --all-files
 
-          - name: Save result
-            if: ${{ always() }}
-            env:
-              CURRENT_JOB_STATUS: ${{ job.status }}
-            run: |
-              mkdir -p .ci-results
-              if [[ "${CURRENT_JOB_STATUS}" == "success" ]]; then
-                echo "SUCCESS" > .ci-results/pre-commit
-              else
-                echo "FAILED" > .ci-results/pre-commit
-              fi
-
-              echo "pre-commit: ${CURRENT_JOB_STATUS}" >> "${ATOMGIT_STEP_SUMMARY}"
-
-          - name: Upload result
-            if: ${{ always() }}
-            uses: upload-artifact
-            with:
-              name: ci-result-pre-commit
-              path: .ci-results/pre-commit
-              overwrite: true
-
       build_x86_64:
         name: Build_x86-64
-        if: ${{ inputs.target_branch == 'br_BeiMing.26.0.RC1' || inputs.target_branch == 'master' || inputs.target_branch == 'openEuler-24.03-LTS-SP3' }}
         runs-on: [self-hosted, ubse, x86, cpu=8]
         timeout-minutes: 90
         container:
@@ -107,7 +83,7 @@ stages:
           - name: Checkout PR merge code
             uses: checkout
             with:
-              ref: ${{ inputs.merge_commit_sha }}
+              ref: refs/merge-requests/${{ env.PR_ID }}/merge
               allow-unsafe-pr-checkout: true
 
           - name: Install dependencies
@@ -150,32 +126,9 @@ stages:
               path: dist/
               overwrite: true
 
-          - name: Save result
-            if: ${{ always() }}
-            env:
-              CURRENT_JOB_STATUS: ${{ job.status }}
-            run: |
-              mkdir -p .ci-results
-              if [[ "${CURRENT_JOB_STATUS}" == "success" ]]; then
-                echo "SUCCESS" > .ci-results/x86_64
-              else
-                echo "FAILED" > .ci-results/x86_64
-              fi
-
-              echo "x86_64: ${CURRENT_JOB_STATUS}" >> "${ATOMGIT_STEP_SUMMARY}"
-
-          - name: Upload result
-            if: ${{ always() }}
-            uses: upload-artifact
-            with:
-              name: ci-result-x86-64
-              path: .ci-results/x86_64
-              overwrite: true
-
       build_aarch64:
         name: Build_aarch64
-        if: ${{ inputs.target_branch == 'br_BeiMing.26.0.RC1' || inputs.target_branch == 'master' || inputs.target_branch == 'openEuler-24.03-LTS-SP3' }}
-        runs-on: [self-hosted, ubse, arm, cpu=16]
+        runs-on: [self-hosted, openeuler, arm, cpu=32]
         timeout-minutes: 90
         container:
           image: swr.cn-north-4.myhuaweicloud.com/ubscore/soe:latest
@@ -184,7 +137,7 @@ stages:
           - name: Checkout PR merge code
             uses: checkout
             with:
-              ref: ${{ inputs.merge_commit_sha }}
+              ref: refs/merge-requests/${{ env.PR_ID }}/merge
               allow-unsafe-pr-checkout: true
 
           - name: Install dependencies
@@ -233,32 +186,9 @@ stages:
               path: dist/
               overwrite: true
 
-          - name: Save result
-            if: ${{ always() }}
-            env:
-              CURRENT_JOB_STATUS: ${{ job.status }}
-            run: |
-              mkdir -p .ci-results
-              if [[ "${CURRENT_JOB_STATUS}" == "success" ]]; then
-                echo "SUCCESS" > .ci-results/aarch64
-              else
-                echo "FAILED" > .ci-results/aarch64
-              fi
-
-              echo "aarch64: ${CURRENT_JOB_STATUS}" >> "${ATOMGIT_STEP_SUMMARY}"
-
-          - name: Upload result
-            if: ${{ always() }}
-            uses: upload-artifact
-            with:
-              name: ci-result-aarch64
-              path: .ci-results/aarch64
-              overwrite: true
-
       ut:
         name: UT_ubscomm
-        if: ${{ inputs.target_branch == 'br_BeiMing.26.0.RC1' || inputs.target_branch == 'master' || inputs.target_branch == 'openEuler-24.03-LTS-SP3' }}
-        runs-on: [self-hosted, ubse, arm, cpu=16]
+        runs-on: [self-hosted, openeuler, arm, cpu=32]
         timeout-minutes: 120
         container:
           image: swr.cn-north-4.myhuaweicloud.com/ubscore/openeuler-24.03-lts-sp3_ci_build:latest
@@ -267,7 +197,7 @@ stages:
           - name: Checkout PR merge code
             uses: checkout
             with:
-              ref: ${{ inputs.merge_commit_sha }}
+              ref: refs/merge-requests/${{ env.PR_ID }}/merge
               allow-unsafe-pr-checkout: true
 
           - name: Install dependencies
@@ -458,26 +388,4 @@ stages:
                 src/ubsocket/build/pass_rate_summary.txt
                 src/ubsocket/build/coverage_summary.txt
                 src/ubsocket/build/coverage_report/
-              overwrite: true
-
-          - name: Save result
-            if: ${{ always() }}
-            env:
-              CURRENT_JOB_STATUS: ${{ job.status }}
-            run: |
-              mkdir -p .ci-results
-              if [[ "${CURRENT_JOB_STATUS}" == "success" ]]; then
-                echo "SUCCESS" > .ci-results/DT
-              else
-                echo "FAILED" > .ci-results/DT
-              fi
-
-              echo "DT: ${CURRENT_JOB_STATUS}" >> "${ATOMGIT_STEP_SUMMARY}"
-
-          - name: Upload result
-            if: ${{ always() }}
-            uses: upload-artifact
-            with:
-              name: ci-result-dt
-              path: .ci-results/DT
               overwrite: true
