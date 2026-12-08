@@ -444,6 +444,18 @@ TEST_F(UbsocketSocketHelperTest, RecvLengthPrefixedExactAndShortBody)
     EXPECT_EQ(0, shortOut[3]);
 }
 
+/* 与异步 LengthPrefixedReader 一致：同步路径拒绝 0 长度帧，且不做零填 */
+TEST_F(UbsocketSocketHelperTest, RecvLengthPrefixedRejectsZeroBody)
+{
+    uint8_t out[4] = {0xaa, 0xbb, 0xcc, 0xdd};
+    BuildWire(0, {}, g_recvData);
+
+    EXPECT_EQ(UBS_ERROR, SocketConnHelper::RecvLengthPrefixed(3, out, sizeof(out), 100));
+    /* 拒绝时不得零填，否则调用方会拿全零结构体继续判断 */
+    EXPECT_EQ(0xaa, out[0]);
+    EXPECT_EQ(0xdd, out[3]);
+}
+
 TEST_F(UbsocketSocketHelperTest, RecvLengthPrefixedDiscardsExcess)
 {
     std::vector<uint8_t> body = {7, 8, 9, 10, 11, 12};
