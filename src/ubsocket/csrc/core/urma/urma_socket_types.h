@@ -551,13 +551,16 @@ struct UrmaDataMeta {
     uint64_t reserved2[3]{};                     /* reserved */
 };
 
+class UrmaContext;
+
 /**
  * Urma cqe handler
  * @param flags            [in] optional flags
  * @param cr_count         [in] completion count
  * @param cr               [in] completion array ptr
+ * @param ctx              [in] the ctx the polled jfc belongs to
  */
-using UrmaCqeHandler = std::function<Result(uint32_t flags, int cr_count, urma_cr_t *cr)>;
+using UrmaCqeHandler = std::function<Result(uint32_t flags, int cr_count, urma_cr_t *cr, const Ref<UrmaContext> &ctx)>;
 
 /**
  * @brief Event types dispatched from the poller thread to the consumer thread in the

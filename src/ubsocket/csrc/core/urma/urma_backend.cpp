@@ -10,6 +10,9 @@
  */
 #include "urma_backend.h"
 
+#include <atomic>
+#include <cstdlib>
+#include <cstring>
 #include <chrono>
 
 #include "fc/urma_fc_event_adapter.h"
@@ -17,6 +20,7 @@
 #include "fc/urma_fc_tx_credit_limiter.h"
 #include "iobuf/shrink_allocator/ubsocket_alloc_fixed_size_config.h"
 #include "jetty/urma_jetty_pool_abstract.h"
+#include "jetty/urma_jetty_pool_house_keeper.h"
 #include "jetty/urma_jetty_pool_shared.h"
 #include "jetty/urma_target_jetty_table.h"
 #include "tx_rx/urma_data_rx_inflight.h"
@@ -563,7 +567,6 @@ Result UrmaBackend::InitJettyPool() noexcept
     }
 
     jetty_pool_ = tmp_jetty_pool;
-
     return UBS_OK;
 }
 
@@ -596,8 +599,8 @@ Result UrmaBackend::InitPollerSet() noexcept
     options.polling_type = UrmaSetting::UBS_POLLER_BUSY_POLLING ? BUSY_POLLING : EVENT_POLLING;
     options.poller_count_per_context = UrmaSetting::UBS_POLLER_COUNT;
     options.jfc_depth = UrmaSetting::UBS_POLLER_CQ_DEPTH;
-    options.cqe_handler =
-        std::bind(&UrmaBackend::HandleCqe, this, std::placeholders::_1, std::placeholders::_2, std::placeholders::_3);
+    options.cqe_handler = std::bind(&UrmaBackend::HandleCqe, this, std::placeholders::_1, std::placeholders::_2,
+                                    std::placeholders::_3, std::placeholders::_4);
     /* Flow-control idle tick: the limiter Init finished at step2.5, so the wait timeout is
      * decided
      * at startup; the timeout-action callback registers before the poller threads exist -
@@ -1066,9 +1069,22 @@ void UrmaBackend::TryBreakConnection(UrmaSocket &sock, const urma_cr_t &cr, bool
                  << ", path_cooling=" << static_cast<int>(cool_down_path && is_client) << " )");
 }
 
-void UrmaBackend::HandleErrorCqe(urma_cr_t *cr)
+void UrmaBackend::HandleErrorCqe(urma_cr_t *cr, const UrmaContextPtr &ctx)
 {
-    if (cr->status == URMA_CR_WR_FLUSH_ERR_DONE || cr->status == URMA_CR_WR_SUSPEND_DONE) {
+    if (cr->status == URMA_CR_WR_SUSPEND_DONE || cr->status == URMA_CR_WR_FLUSH_ERR_DONE) {
+        if (jetty_pool_ != nullptr) {
+            jetty_pool_->DrainFlushedJetty(ctx, cr->local_id,
+                                           [this](urma_cr_t *drain_cr, const UrmaContextPtr &drain_ctx) {
+                                               HandleErrorCqe(drain_cr, drain_ctx);
+                                           });
+        }
+        HousekeepingEvent evt;
+        evt.ctx = ctx;
+        evt.fd = 0;
+        evt.jetty_id = cr->local_id;
+        evt.cr_status = static_cast<int32_t>(cr->status);
+        evt.cr_flag = cr->flag;
+        UrmaJettyPoolHouseKeeper::Instance().SubmitEvent(std::move(evt));
         // Hardware constructs a fake CQE, and user_ctx is invalid.
         UBS_VLOG_DEBUG("handle error cr for flush/suspend done: status=%u, user_ctx=%lu, op_code=%u, flag=0x%hhx",
                        cr->status, cr->user_ctx, cr->opcode, cr->flag.value);
@@ -1180,6 +1196,13 @@ void UrmaBackend::HandleErrorCqe(urma_cr_t *cr)
                           << " )");
         }
     }
+    HousekeepingEvent evt;
+    evt.ctx = ctx;
+    evt.fd = static_cast<uint32_t>(sock_fd);
+    evt.jetty_id = cr->local_id;
+    evt.cr_status = static_cast<int32_t>(cr->status);
+    evt.cr_flag = cr->flag;
+    UrmaJettyPoolHouseKeeper::Instance().SubmitEvent(std::move(evt));
     switch (cr->status) {
         case URMA_CR_SUCCESS:
             break;
@@ -1215,7 +1238,7 @@ void UrmaBackend::HandleErrorCqe(urma_cr_t *cr)
     }
 }
 
-Result UrmaBackend::HandleCqe(uint32_t flags, int cr_count, urma_cr_t *cr)
+Result UrmaBackend::HandleCqe(uint32_t flags, int cr_count, urma_cr_t *cr, const UrmaContextPtr &ctx)
 {
     (void)flags;
 
@@ -1272,7 +1295,7 @@ Result UrmaBackend::HandleCqe(uint32_t flags, int cr_count, urma_cr_t *cr)
 
     for (auto i = 0; i < cr_count; i++) {
         if (cr[i].status != URMA_CR_SUCCESS) {
-            HandleErrorCqe(&cr[i]);
+            HandleErrorCqe(&cr[i], ctx);
             clear_cache();
             continue;
         }
@@ -1506,6 +1529,16 @@ bool UrmaBackend::GetPoolStats(UrmaPoolStats &stats) noexcept
     }
     stats = io_buff_pool_->GetPoolStats();
     return true;
+}
+
+bool UrmaBackend::GetJettyPoolStat(std::vector<UrmaJettyPoolCtxInfo> &ctxs,
+                                   std::vector<UrmaJettyPoolStatRow> &rows) noexcept
+{
+    std::unique_lock<std::mutex> lock(mutex_, std::try_to_lock);
+    if (!lock.owns_lock() || !inited_ || jetty_pool_ == nullptr) {
+        return false;
+    }
+    return jetty_pool_->CollectPoolStat(ctxs, rows);
 }
 
 int UrmaBackend::CollectIobufDump(shrink_allocator::FixedPoolDumpData &dump) noexcept

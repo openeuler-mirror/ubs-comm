@@ -85,9 +85,11 @@ int CLIClient::QueryStat(int sockFd, CLIMessageBuffer &response)
         return -1;
     }
     const auto *data = static_cast<const StatDataHeader *>(response.Data());
-    if (!data->ValidSize(payloadLen)) {
+    uint32_t textOffset = 0;
+    uint32_t textSize = 0;
+    if (!StatPayloadValid(*data, response.Data(), payloadLen, textOffset, textSize)) {
         const uint64_t expectedLen = sizeof(StatDataHeader) + uint64_t{data->socket_num} * sizeof(StatDataEntry);
-        CLI_LOG("Stat payload failed validation. State: expected=%llu, received=%u bytes. "
+        CLI_LOG("Stat payload failed validation. State: expected>=%llu, received=%u bytes. "
                 "Impact: the snapshot was discarded. "
                 "Action: verify that ubstat and the target UBSocket build support the same stat protocol.\n",
                 static_cast<unsigned long long>(expectedLen), payloadLen);

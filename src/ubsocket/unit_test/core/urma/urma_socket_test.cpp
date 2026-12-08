@@ -804,7 +804,7 @@ TEST_F(UrmaSocketTest, HandleCqe_ConnectionError_ReceiverSide_LogsWithoutClosing
 
     auto cr = MakeErrorCr(URMA_CR_REM_ACCESS_ABORT_ERR, ReceiverCRContext(0).value, 1);
     cr.imm_data = WriteImmData{CLOSE, 0, 0, TEST_FD, urma_sock->CqeGeneration()}.data;
-    UrmaBackend::Instance().HandleCqe(0, 1, &cr);
+    UrmaBackend::Instance().HandleCqe(0, 1, &cr, nullptr);
 
     EXPECT_GE(g_errLogCount, 1);
     EXPECT_NE(std::string::npos, g_lastErrLog.find("Link switching is disabled"));
@@ -832,7 +832,7 @@ TEST_F(UrmaSocketTest, HandleCqe_ConnectionError_SenderSide_LogsWithoutClosing)
 
     SenderCRContext ctx{READ_DATA_REQUEST, 7, TEST_FD, urma_sock->CqeGeneration()};
     auto cr = MakeErrorCr(URMA_CR_WR_FLUSH_ERR, ctx.value, 0);
-    UrmaBackend::Instance().HandleCqe(0, 1, &cr);
+    UrmaBackend::Instance().HandleCqe(0, 1, &cr, nullptr);
 
     EXPECT_EQ(1, g_errLogCount);
     EXPECT_NE(std::string::npos, g_lastErrLog.find("Link switching is disabled"));
@@ -858,7 +858,7 @@ TEST_F(UrmaSocketTest, HandleCqe_RetriableError_DoesNotNotifyClosed)
 
     auto cr = MakeErrorCr(URMA_CR_RNR_RETRY_CNT_EXC_ERR, ReceiverCRContext(0).value, 1);
     cr.imm_data = WriteImmData{CLOSE, 0, 0, TEST_FD, urma_sock->CqeGeneration()}.data;
-    UrmaBackend::Instance().HandleCqe(0, 1, &cr);
+    UrmaBackend::Instance().HandleCqe(0, 1, &cr, nullptr);
 
     EXPECT_FALSE(urma_sock->IsClosed());
     EXPECT_EQ(0u, urma_sock->GetReachEpollEvents());
@@ -881,7 +881,7 @@ TEST_F(UrmaSocketTest, HandleCqe_ConnectionError_UnknownFd_NoCrashNoNotify)
 
     auto cr = MakeErrorCr(URMA_CR_ACK_TIMEOUT_ERR, ReceiverCRContext(0).value, 1);
     cr.imm_data = WriteImmData{CLOSE, 0, 0, UNKNOWN_FD, 0}.data;
-    UrmaBackend::Instance().HandleCqe(0, 1, &cr);
+    UrmaBackend::Instance().HandleCqe(0, 1, &cr, nullptr);
 
     EXPECT_FALSE(urma_sock->IsClosed());
     EXPECT_EQ(0, g_eventfd_write_count);
@@ -907,7 +907,7 @@ TEST_F(UrmaSocketTest, HandleCqe_MixedErrors_LogWithoutClosing)
     crs[0].imm_data = WriteImmData{CLOSE, 0, 0, TEST_FD, urma_sock->CqeGeneration()}.data;
     crs[1] = MakeErrorCr(URMA_CR_RNR_RETRY_CNT_EXC_ERR, ReceiverCRContext(0).value, 1);
     crs[1].imm_data = WriteImmData{CLOSE, 0, 0, TEST_FD, urma_sock->CqeGeneration()}.data;
-    UrmaBackend::Instance().HandleCqe(0, 2, crs);
+    UrmaBackend::Instance().HandleCqe(0, 2, crs, nullptr);
 
     EXPECT_GE(g_errLogCount, 1);
     EXPECT_EQ(SOCK_STAT_ESTABLISHED, urma_sock->State());
@@ -927,7 +927,7 @@ TEST_F(UrmaSocketTest, HandleErrorCqe_RealError_InvalidFdNotLoggedAsError)
     ScopedErrLogCapture capture;
     auto cr = MakeErrorCr(URMA_CR_ACK_TIMEOUT_ERR, ReceiverCRContext(0).value, 1);
     cr.imm_data = WriteImmData{CLOSE, 0, 0, UNKNOWN_FD, 0}.data;
-    UrmaBackend::Instance().HandleCqe(0, 1, &cr);
+    UrmaBackend::Instance().HandleCqe(0, 1, &cr, nullptr);
     EXPECT_EQ(0, g_errLogCount) << "fd invalid path must stay on TRACE level";
 }
 
@@ -945,14 +945,14 @@ TEST_F(UrmaSocketTest, HandleErrorCqe_FakeSuspendFlushDoneCqe_PreservesPendingCl
         /* 复刻实测形态: flag=0x2(仅 jetty 位), user_ctx={CTRL_DATA_REQUEST,0,fd} */
         auto cr = MakeErrorCr(status, SenderCRContext{CTRL_DATA_REQUEST, 0, HELD_FD, 0}.value, 0);
         cr.flag.bs.jetty = 1;
-        UrmaBackend::Instance().HandleCqe(0, 1, &cr);
+        UrmaBackend::Instance().HandleCqe(0, 1, &cr, nullptr);
     }
 
     EXPECT_EQ(0, g_errLogCount) << "fake CQE must not pollute the ERROR channel";
     EXPECT_TRUE(UrmaBackend::Instance().HasPendingClose(HELD_FD));
 
     auto closeCqe = MakeErrorCr(URMA_CR_WR_FLUSH_ERR, SenderCRContext{CLOSE_NOTIFY, 0, HELD_FD, 0}.value, 0);
-    UrmaBackend::Instance().HandleCqe(0, 1, &closeCqe);
+    UrmaBackend::Instance().HandleCqe(0, 1, &closeCqe, nullptr);
     EXPECT_FALSE(UrmaBackend::Instance().HasPendingClose(HELD_FD));
 }
 
@@ -1009,6 +1009,9 @@ static void AttachDummyJetty(const UrmaSocketPtr &sock)
     dummy_jetty_ = static_cast<UrmaJetty *>(malloc(sizeof(UrmaJetty)));
     memset(dummy_jetty_, 0, sizeof(UrmaJetty));
     dummy_jetty_->ref_count_ = 1;
+    /* UrmaJetty::PostSendWr rejects a null raw handle before reaching the mocked SDK entry. */
+    static urma_jetty_t dummy_raw_jetty = {};
+    dummy_jetty_->raw_jetty_ = &dummy_raw_jetty;
     dummy_dedicated_ = MakeRef<UrmaDedicatedJetty>(UrmaJettyPtr(dummy_jetty_));
     sock->jetty_ = RefStaticCast<UrmaAbstractJetty, UrmaDedicatedJetty>(dummy_dedicated_);
 }
@@ -1203,7 +1206,7 @@ TEST_F(UrmaSocketTest, HandleErrorCqe_ChannelBroken_FdDuplicatedGuardsShutdown)
 
         auto cr = MakeErrorCr(URMA_CR_REM_ACCESS_ABORT_ERR,
                               SenderCRContext{CTRL_DATA_REQUEST, 0, TEST_FD, urma_sock->CqeGeneration()}.value, 0);
-        UrmaBackend::Instance().HandleCqe(0, 1, &cr);
+        UrmaBackend::Instance().HandleCqe(0, 1, &cr, nullptr);
 
         EXPECT_EQ(SOCK_STAT_BROKEN, urma_sock->State()) << "guard must not block state transition";
         EXPECT_EQ(0, g_libcShutdownCalls) << "dropped fd must not be shutdown again";
@@ -1228,7 +1231,7 @@ TEST_F(UrmaSocketTest, HandleErrorCqe_ChannelBroken_FdDuplicatedGuardsShutdown)
 
         auto cr = MakeErrorCr(URMA_CR_REM_ACCESS_ABORT_ERR,
                               SenderCRContext{CTRL_DATA_REQUEST, 0, TEST_FD, urma_sock->CqeGeneration()}.value, 0);
-        UrmaBackend::Instance().HandleCqe(0, 1, &cr);
+        UrmaBackend::Instance().HandleCqe(0, 1, &cr, nullptr);
 
         EXPECT_EQ(SOCK_STAT_BROKEN, urma_sock->State());
         EXPECT_EQ(1, g_libcShutdownCalls) << "live TCP fd must still be shutdown for read-side EOF";
@@ -1276,7 +1279,7 @@ TEST_F(UrmaSocketTest, HandleCqe_PeerCloseSemantics)
 
         auto cr = MakeErrorCr(URMA_CR_REM_ACCESS_ABORT_ERR, ReceiverCRContext(0).value, 1);
         cr.imm_data = WriteImmData{CLOSE, 0, 0, TEST_FD, urma_sock->CqeGeneration()}.data;
-        UrmaBackend::Instance().HandleCqe(0, 1, &cr);
+        UrmaBackend::Instance().HandleCqe(0, 1, &cr, nullptr);
 
         EXPECT_GE(g_errLogCount, 1);
         EXPECT_FALSE(urma_sock->IsPeerReset());
@@ -1356,7 +1359,7 @@ TEST_F(UrmaSocketTest, PostCloseToPeer_Behavior)
                         return;
                     }
                     auto cr = MakeCloseSendCqe(0, TEST_FD);
-                    UrmaBackend::Instance().HandleCqe(0, 1, &cr);
+                    UrmaBackend::Instance().HandleCqe(0, 1, &cr, nullptr);
                 }
             });
         }
@@ -1673,10 +1676,10 @@ TEST_F(UrmaSocketTest, PendingCloseHold_ReleasePaths)
             /* CLOSE WR 错误 CQE (flush): 连接已断, 直接释放 */
             auto cr = MakeErrorCr(URMA_CR_WR_FLUSH_ERR,
                                   SenderCRContext{CLOSE_NOTIFY, 0, TEST_FD, env.sock->CqeGeneration()}.value, 0);
-            UrmaBackend::Instance().HandleCqe(0, 1, &cr);
+            UrmaBackend::Instance().HandleCqe(0, 1, &cr, nullptr);
         } else {
             auto cr = MakeCloseSendCqe(0, TEST_FD);
-            UrmaBackend::Instance().HandleCqe(0, 1, &cr);
+            UrmaBackend::Instance().HandleCqe(0, 1, &cr, nullptr);
         }
         EXPECT_FALSE(UrmaBackend::Instance().HasPendingClose(TEST_FD));
 
@@ -1710,7 +1713,7 @@ TEST_F(UrmaSocketTest, PendingCloseHold_CqeWaitAndTimeout)
             }
             std::this_thread::sleep_for(std::chrono::milliseconds(10));
             auto cr = MakeCloseSendCqe(0, TEST_FD);
-            UrmaBackend::Instance().HandleCqe(0, 1, &cr);
+            UrmaBackend::Instance().HandleCqe(0, 1, &cr, nullptr);
         });
 
         const auto start = std::chrono::steady_clock::now();
@@ -1811,7 +1814,7 @@ TEST_F(UrmaSocketTest, CloseCqe_ReleasesPlaceholder)
     EXPECT_TRUE(S_ISCHR(st.st_mode)) << "hold window must keep fd occupied by /dev/null placeholder";
 
     auto cr = MakeCloseSendCqe(0, pair.conn);
-    UrmaBackend::Instance().HandleCqe(0, 1, &cr);
+    UrmaBackend::Instance().HandleCqe(0, 1, &cr, nullptr);
     EXPECT_FALSE(UrmaBackend::Instance().HasPendingClose(pair.conn));
 
     errno = 0;
@@ -2133,7 +2136,7 @@ TEST_F(UrmaSocketTest, Shutdown_Wr_SendImm_NoSendBufOccupation)
 
     /* WR 上屏: 发送 CQE 到达, 无本地副作用走兜底 continue, send_buf 保持 0 */
     auto cr = MakeShutdownSendCqe(0, TEST_FD, env.sock->CqeGeneration());
-    UrmaBackend::Instance().HandleCqe(0, 1, &cr);
+    UrmaBackend::Instance().HandleCqe(0, 1, &cr, nullptr);
     EXPECT_EQ(0U, env.sock->send_buf_->Used());
 
     ArraySet<Socket>::GetInstance().OverrideItem(TEST_FD, nullptr);

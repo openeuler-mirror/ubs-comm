@@ -131,7 +131,7 @@ Result UrmaDedicatedJfcAggPoller::poll() noexcept
             }
             finish = false;
 
-            auto result = handler_(0, cnt, crs);
+            auto result = handler_(0, cnt, crs, jfc_vector_[i]->Context());
 #ifdef UBS_LOG_TRACE_ENABLED
             UBS_VLOG_TRACE("cqe handler processed (%d) and return %d, continue polling", cnt, result);
 #else
@@ -180,6 +180,9 @@ Result UrmaSharedJfcAggPollerWithThread::Start(const UrmaAppPollerStartOptions &
     busy_poll_ = options.busyPoll;
     tick_hooks_ = options.tick_hooks;
     jfc_vector_.assign(options.jfcVector.begin(), options.jfcVector.end());
+    /* a poller serves exactly one ctx: all its jfcs were selected for the same ctx, so the
+     * first one's ctx is the poller's */
+    urma_ctx_ = jfc_vector_.empty() ? UrmaContextPtr() : jfc_vector_.front()->Context();
 
     if (cqe_handler_ == nullptr) {
         UBS_VLOG_ERR("Failed to start urma agg poller %d as cqe_handler is nullptr", index_);
@@ -454,7 +457,7 @@ void UrmaSharedJfcAggPollerWithThread::BusyPoll() noexcept
             try {
                 int polled_count = jfc_->Poll(POLL_BATCH_SIZE, crs);
                 if (polled_count > 0) { /* if polled */
-                    auto result = cqe_handler_(0, polled_count, crs);
+                    auto result = cqe_handler_(0, polled_count, crs, jfc_->Context());
                     if (UNLIKELY(result != UBS_OK)) {
                         UBS_VLOG_INFO("cqe handler processed and return %d, continue polling", result);
                     }
@@ -569,7 +572,7 @@ Result UrmaSharedJfcAggPollerWithThread::DrainCqes(urma_jfc_t **ev_jfc, uint32_t
                     continue;
                 }
                 any_progress = true;
-                auto result = cqe_handler_(0, cnt, crs);
+                auto result = cqe_handler_(0, cnt, crs, urma_ctx_);
 #ifdef UBS_LOG_TRACE_ENABLED
                 UBS_VLOG_TRACE("cqe handler processed (%d) and return %d, continue polling", cnt, result);
 #else
@@ -619,7 +622,7 @@ Result UrmaSharedJfcAggPollerWithThread::DrainCqes(urma_jfc_t **ev_jfc, uint32_t
                 continue;
             }
             post_rearm_progress = true;
-            auto result = cqe_handler_(0, cnt, crs);
+            auto result = cqe_handler_(0, cnt, crs, urma_ctx_);
 #ifdef UBS_LOG_TRACE_ENABLED
             UBS_VLOG_TRACE("cqe handler processed (%d) and return %d, continue polling", cnt, result);
 #else

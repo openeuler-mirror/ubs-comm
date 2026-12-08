@@ -208,6 +208,7 @@ private:
     std::thread thread_;                 /* thread to call urma poll or epoll_wait */
     std::vector<UrmaJfcPtr> jfc_vector_; /* one poller contains one urma poller */
     std::atomic<uint64_t> seq_{0};
+    UrmaContextPtr urma_ctx_;
 
     /* loopback wakeup resources */
     UrmaJettyPtr wakeup_jetty_;              /* loopback jetty bound to the poller jfc */

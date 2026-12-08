@@ -13,6 +13,7 @@
 
 #include <atomic>
 #include <mutex>
+#include <vector>
 #include "common/ubsocket_common_includes.h"
 #include "common/ubsocket_defines.h"
 #include "common/ubsocket_obj_pool.h"
@@ -65,6 +66,16 @@ public:
     UrmaAggPollerSetPtr GetPollerSet() noexcept;
 
     UrmaAbstractJettyPoolPtr GetJettyPool() noexcept;
+
+    /**
+     * @brief Snapshot the jetty pool status
+     *
+     * @param ctxs [out] one entry per pool bucket (shared pool only)
+     * @param rows [out] one entry per shared data/ctrl send slot, remote_count left zero
+     *
+     * @return true if a snapshot was taken, false if the backend is busy or not initialized
+     */
+    bool GetJettyPoolStat(std::vector<UrmaJettyPoolCtxInfo> &ctxs, std::vector<UrmaJettyPoolStatRow> &rows) noexcept;
 
     UrmaAliveManagerPtr GetAliveManager() noexcept;
 
@@ -146,8 +157,8 @@ private:
 
     Result InitDevNullFd();
 
-    Result HandleCqe(uint32_t flags, int cr_count, urma_cr_t *cr);
-    void HandleErrorCqe(urma_cr_t *cr);
+    Result HandleCqe(uint32_t flags, int cr_count, urma_cr_t *cr, const UrmaContextPtr &ctx);
+    void HandleErrorCqe(urma_cr_t *cr, const UrmaContextPtr &ctx);
     /* SenderCRContext.seq_no is only 30 bits; UINT32_MAX means it was not decoded from
      * user_ctx, which keeps it distinct from a legitimate 0 */
     static constexpr uint32_t INVALID_CR_SEQ_NO = UINT32_MAX;

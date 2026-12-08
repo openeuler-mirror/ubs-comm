@@ -72,21 +72,24 @@ urma_status_t UrmaSharedJetty::PostSendWr(urma_jfs_wr_t *wr, urma_jfs_wr_t **bad
         UBS_VLOG_ERR("Failed to post tx caused by target jetty is null");
         return URMA_FAIL;
     }
-    /* the pick was resolved at acquire time: every post of this connection lands on the same
-     * pinned data slot, read through the slot so the per-jetty cadence counter is bumped */
-    wr->flag.bs.complete_enable |= slots_.data->OnPost(complete_period_);
-    return slots_.data->jetty->PostSendWr(wr, badWr, tjetty);
+    auto *slot = slots_.data;
+    if (UNLIKELY(slot == nullptr)) {
+        return URMA_EAGAIN;
+    }
+    if (UNLIKELY(!slot->state.IsHealthy() || slot->jetty == nullptr)) {
+        return URMA_EAGAIN;
+    }
+    wr->flag.bs.complete_enable |= slot->state.OnPost(complete_period_);
+    return slot->jetty->PostSendWr(wr, badWr, tjetty);
 }
 
 urma_status_t UrmaSharedJetty::PostWriteImm(const urma_rw_wr_t &rw, uint64_t userCtx, uint32_t completeEnable) noexcept
 {
     urma_rw_wr_t stamped = rw;
-    /* the pick was resolved at acquire time: ctrl posts take the ctrl slot, data posts the
-     * pinned data slot — no pool interaction on the post path */
     const bool is_ctrl = IsCtrlOpcode(WriteImmData(stamped.notify_data).ubsocket.opcode);
     StampImmData(stamped.notify_data);
     auto *slot = is_ctrl ? slots_.ctrl : slots_.data;
-    if (UNLIKELY(slot == nullptr || slot->jetty == nullptr)) {
+    if (UNLIKELY(slot == nullptr)) {
         return URMA_EAGAIN;
     }
     auto *tjetty = (is_ctrl ? ctrl_target_jetty_ : data_target_jetty_).jetty;
@@ -94,9 +97,10 @@ urma_status_t UrmaSharedJetty::PostWriteImm(const urma_rw_wr_t &rw, uint64_t use
         UBS_VLOG_ERR("Failed to post tx caused by target jetty is null");
         return URMA_FAIL;
     }
-    /* per-jetty post cadence forces a local CQE so the shared jfs drains; OR keeps any
-     * completion the caller explicitly asked for */
-    completeEnable |= slot->OnPost(complete_period_);
+    if (UNLIKELY(!slot->state.IsHealthy() || slot->jetty == nullptr)) {
+        return URMA_EAGAIN;
+    }
+    completeEnable |= slot->state.OnPost(complete_period_);
     return slot->jetty->PostWriteImm(stamped, userCtx, tjetty, completeEnable);
 }
 
@@ -104,12 +108,10 @@ urma_status_t UrmaSharedJetty::PostSendImm(const urma_send_wr_t &sendWr, uint64_
                                            uint32_t completeEnable) noexcept
 {
     urma_send_wr_t stamped = sendWr;
-    /* the pick was resolved at acquire time: ctrl posts take the ctrl slot, data posts the
-     * pinned data slot — no pool interaction on the post path */
     const bool is_ctrl = IsCtrlOpcode(WriteImmData(stamped.imm_data).ubsocket.opcode);
     StampImmData(stamped.imm_data);
     auto *slot = is_ctrl ? slots_.ctrl : slots_.data;
-    if (UNLIKELY(slot == nullptr || slot->jetty == nullptr)) {
+    if (UNLIKELY(slot == nullptr)) {
         return URMA_EAGAIN;
     }
     auto *tjetty = (is_ctrl ? ctrl_target_jetty_ : data_target_jetty_).jetty;
@@ -117,9 +119,10 @@ urma_status_t UrmaSharedJetty::PostSendImm(const urma_send_wr_t &sendWr, uint64_
         UBS_VLOG_ERR("Failed to post tx caused by target jetty is null");
         return URMA_FAIL;
     }
-    /* per-jetty post cadence forces a local CQE so the shared jfs drains; OR keeps any
-     * completion the caller explicitly asked for */
-    completeEnable |= slot->OnPost(complete_period_);
+    if (UNLIKELY(!slot->state.IsHealthy() || slot->jetty == nullptr)) {
+        return URMA_EAGAIN;
+    }
+    completeEnable |= slot->state.OnPost(complete_period_);
     return slot->jetty->PostSendImm(stamped, userCtx, tjetty, completeEnable);
 }
 

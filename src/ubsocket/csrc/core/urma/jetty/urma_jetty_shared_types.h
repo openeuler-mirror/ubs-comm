@@ -11,8 +11,11 @@
 
 #ifndef UBS_COMM_URMA_JETTY_SHARED_TYPES_H
 #define UBS_COMM_URMA_JETTY_SHARED_TYPES_H
+
 #include <atomic>
+#include <thread>
 #include <vector>
+#include "common/ubsocket_defines.h"
 #include "core/urma/urma_wrapper.h"
 
 namespace ock {
@@ -22,10 +25,10 @@ namespace urma {
 /* Transient atomic view over a plain object */
 template <typename T>
 class atomic_ref {
-    std::atomic<T>* ref_;
+    std::atomic<T> *ref_;
+
 public:
-    explicit atomic_ref(T& obj)
-        : ref_(reinterpret_cast<std::atomic<T>*>(&obj)) {}
+    explicit atomic_ref(T &obj) : ref_(reinterpret_cast<std::atomic<T> *>(&obj)) {}
 
     void store(T val, std::memory_order order = std::memory_order_seq_cst) const noexcept
     {
@@ -42,8 +45,17 @@ public:
         return ref_->fetch_add(val, order);
     }
 
-    bool compare_exchange_strong(T& expected, T desired,
-                                 std::memory_order success = std::memory_order_seq_cst,
+    T fetch_sub(T val, std::memory_order order = std::memory_order_seq_cst) noexcept
+    {
+        return ref_->fetch_sub(val, order);
+    }
+
+    T exchange(T val, std::memory_order order = std::memory_order_seq_cst) noexcept
+    {
+        return ref_->exchange(val, order);
+    }
+
+    bool compare_exchange_strong(T &expected, T desired, std::memory_order success = std::memory_order_seq_cst,
                                  std::memory_order failure = std::memory_order_seq_cst) noexcept
     {
         return ref_->compare_exchange_strong(expected, desired, success, failure);
@@ -79,28 +91,90 @@ inline uint32_t HashSlotIndex(uint32_t key, uint32_t range) noexcept
     return static_cast<uint32_t>((static_cast<uint64_t>(hash) * range) >> 32);
 }
 
+enum class JettyHealthState : uint8_t {
+    HEALTHY = 0,
+    RECOVERING,
+    RETIRED
+};
+
+struct HousekeepingEvent {
+    /* Owning ctx of the jfc the CQE was polled from */
+    UrmaContextPtr ctx;
+    /* fd of the socket that reported the fault */
+    uint32_t fd;
+    /* cr.local_id from the error CQE */
+    uint32_t jetty_id;
+    int32_t cr_status;
+    urma_cr_flag_t cr_flag;
+};
+
+class SlotState {
+public:
+    SlotState() noexcept : state_(static_cast<uint32_t>(JettyHealthState::HEALTHY)), post_wr_count_(0U) {}
+
+    /* hot path: relaxed shared read, no RMW, no barrier */
+    bool IsHealthy() noexcept
+    {
+        return atomic_ref<uint32_t>(state_).load(std::memory_order_relaxed) ==
+               static_cast<uint32_t>(JettyHealthState::HEALTHY);
+    }
+
+    JettyHealthState LoadState() noexcept
+    {
+        return static_cast<JettyHealthState>(atomic_ref<uint32_t>(state_).load(std::memory_order_acquire));
+    }
+
+    uint64_t LoadPostCount() noexcept
+    {
+        return atomic_ref<uint64_t>(post_wr_count_).load(std::memory_order_relaxed);
+    }
+
+    /* cold path (keeper only): publish a new health state */
+    JettyHealthState ExchangeState(JettyHealthState state) noexcept
+    {
+        return static_cast<JettyHealthState>(
+            atomic_ref<uint32_t>(state_).exchange(static_cast<uint32_t>(state), std::memory_order_acq_rel));
+    }
+
+    /* hot path: one relaxed fetch_add + modulo; returns 1 when this post must set
+     * complete_enable. period is frozen at pool Init and non-zero; fetch_add returns the old
+     * count, so old % period == 0 means every period-th post carries a local CQE. */
+    uint32_t OnPost(uint32_t period) noexcept
+    {
+        uint64_t count = atomic_ref<uint64_t>(post_wr_count_).fetch_add(1U, std::memory_order_relaxed);
+        return count % period == 0U ? 1U : 0U;
+    }
+
+    void ResetPostCount() noexcept
+    {
+        atomic_ref<uint64_t>(post_wr_count_).store(0U, std::memory_order_relaxed);
+    }
+
+private:
+    uint32_t state_;         /* hot: relaxed read by every post, cold exchange by the keeper */
+    uint64_t post_wr_count_; /* hot: relaxed RMW per post, monotonic (compiler pads to 8B) */
+};
+
 struct UrmaJettySlotBase {
     UrmaJettyPtr jetty;
     uint32_t bucket_index;
     /* global index among all recv jetties of the same role; data slots use it as the jfr_index
      * stamped into ReceiverCRContext so the receive path can locate the owning jfr */
     uint32_t global_index = 0;
+    SlotState state;
 };
 
-struct UrmaSendJettySlot : UrmaJettySlotBase {
-    /* WRs routed to this jetty, counted across all post paths; every period-th post carries a
-     * local CQE so the shared jfs drains */
-    uint32_t wr_post_count = 0;
-
-    /* returns 1 when this post must set complete_enable; period must be non-zero */
-    uint32_t OnPost(uint32_t period) noexcept
-    {
-        atomic_ref<uint32_t> count(wr_post_count);
-        return count.fetch_add(1, std::memory_order_relaxed) % period == 0 ? 1U : 0U;
-    }
+/* One full line per send slot: jetty / state_ / post_wr_count_ are all read or written on every
+ * post and thus share one line (one fetch); the 64-byte stride prevents a neighbour's counter from
+ * landing on that same line. Keeper-only fields sit in the tail of the line and are cold. */
+struct alignas(CACHE_LINE_ALIGNMENT) UrmaSendJettySlot : UrmaJettySlotBase {
+    bool tx_flush_done = false;
+    uint64_t recovery_deadline = 0;
+    uint8_t rebuild_attempts = 0;
 };
 
-/* recv slots are never send-picked, so they carry no post cadence */
+static_assert(sizeof(UrmaSendJettySlot) == CACHE_LINE_ALIGNMENT, "A send slot must occupy exactly one cache line");
+
 struct UrmaRecvJettySlot : UrmaJettySlotBase {};
 
 /**
@@ -155,9 +229,14 @@ public:
      */
     Result ResolveSendJetty(uint32_t bucket_index, uint32_t local_fd, UrmaSendJettySlots *slots) noexcept;
 
-    const std::vector<UrmaSendJettySlotBucket> &SendBuckets() const noexcept
+    std::vector<UrmaSendJettySlotBucket> &SendBuckets() noexcept
     {
         return send_jetty_slot_buckets_;
+    }
+
+    std::vector<UrmaSendJettySlotBucket> &CtrlSendBuckets() noexcept
+    {
+        return ctrl_send_jetty_slot_buckets_;
     }
 
     const std::vector<UrmaSendJettySlotBucket> &CtrlSendBuckets() const noexcept
@@ -165,7 +244,7 @@ public:
         return ctrl_send_jetty_slot_buckets_;
     }
 
-    const std::vector<UrmaRecvJettySlotBucket> &RecvBuckets() const noexcept
+    std::vector<UrmaRecvJettySlotBucket> &RecvBuckets() noexcept
     {
         return recv_jetty_slot_buckets_;
     }

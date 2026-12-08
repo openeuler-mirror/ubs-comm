@@ -48,6 +48,49 @@ public:
     bool RepostCtrlRecv(const UrmaJettyPtr &ctrl_jetty, const UrmaContextPtr &ctx) noexcept;
     uint32_t GetRecvPageSize() const noexcept;
 
+    bool CollectPoolStat(std::vector<UrmaJettyPoolCtxInfo> &ctxs,
+                         std::vector<UrmaJettyPoolStatRow> &rows) noexcept override;
+
+    /**
+     * @brief Rebuild one send slot with a fresh physical jetty
+     *
+     * @param slot  [in] the faulty send slot (data or isolated ctrl), its jetty must be alive
+     *
+     * @return UBS_OK if rebuilt, UBS_ERROR if the pool is not initialized, the jfc selection
+     * or the physical jetty creation failed
+     */
+    Result RebuildSendJetty(UrmaSendJettySlot &slot) noexcept;
+
+    /**
+     * @brief Find the send slot currently backed by the given physical jetty id
+     *
+     * @param ctx        [in] the ctx the slot belongs to
+     * @param jetty_id   [in] jetty id
+     *
+     * @return Send Jetty Slot, nullptr when the id is not on a pooled send slot of the ctx
+     */
+    UrmaSendJettySlot *FindSendSlotByJettyId(const UrmaContextPtr &ctx, uint32_t jetty_id) noexcept;
+
+    /**
+     * @brief Drain the outstanding send WQEs of a flushed pooled send jetty
+     *
+     * @param ctx            [in] the ctx the flushed jetty belongs to (as polled by the caller)
+     * @param jetty_id       [in] cr.local_id of the flushed jetty
+     * @param on_drained_cr  [in] callback invoked for each routable drained error CR
+     */
+    void DrainFlushedJetty(const UrmaContextPtr &ctx, uint32_t jetty_id,
+                           const DrainCrHandler &on_drained_cr) noexcept override;
+
+    std::vector<UrmaSendJettySlotBucket> &SendBuckets() noexcept
+    {
+        return slot_buckets_.SendBuckets();
+    }
+
+    std::vector<UrmaSendJettySlotBucket> &CtrlSendBuckets() noexcept
+    {
+        return slot_buckets_.CtrlSendBuckets();
+    }
+
 private:
     /**
      * @brief Effective send pJetty count given the requested pool size and the ctx count

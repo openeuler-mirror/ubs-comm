@@ -22,6 +22,7 @@ namespace ubs {
 
 bool CollectStat(CLIMessageBuffer &message);
 int CollectIobuf(std::string &text);
+int CollectJettyPoolStat(std::string &text);
 
 } // namespace ubs
 } // namespace ock

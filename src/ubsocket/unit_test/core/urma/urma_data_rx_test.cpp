@@ -1228,6 +1228,9 @@ TEST_F(UrmaDataRxTest, IssueReadRequestAllocatesBlocksBuildsWrsAndPosts)
     ASSERT_NE(nullptr, rawJetty);
     memset(rawJetty, 0, sizeof(UrmaJetty));
     rawJetty->ref_count_ = 1;
+    /* UrmaJetty::PostSendWr rejects a null raw handle before reaching the mocked SDK entry. */
+    static urma_jetty_t dummy_raw_jetty = {};
+    rawJetty->raw_jetty_ = &dummy_raw_jetty;
     auto dedicated = MakeRef<UrmaDedicatedJetty>(UrmaJettyPtr(rawJetty));
     urmaSocket->jetty_ = RefStaticCast<UrmaAbstractJetty, UrmaDedicatedJetty>(dedicated);
     UrmaApi::urma_post_jetty_send_wr_ptr = MockPostReadWrSuccess;

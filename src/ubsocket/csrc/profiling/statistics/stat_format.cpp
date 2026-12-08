@@ -211,6 +211,13 @@ std::string FormatStat(const CLIMessageBuffer &message, bool color)
     for (uint32_t index = 0; index < header->socket_num; ++index) {
         printRow(StatRow(records[index]));
     }
+    /* framed text footer (the jetty pool snapshot); absent in older payloads, and malformed
+     * trailing bytes are ignored rather than printed */
+    uint32_t text_offset = 0;
+    uint32_t text_size = 0;
+    if (StatPayloadValid(*header, message.Data(), message.DataLen(), text_offset, text_size) && text_size != 0) {
+        out << '\n' << std::string(static_cast<const char *>(message.Data()) + text_offset, text_size);
+    }
     return out.str();
 }
 

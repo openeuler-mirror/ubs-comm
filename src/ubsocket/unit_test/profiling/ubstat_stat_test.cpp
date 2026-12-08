@@ -84,7 +84,7 @@ TEST_F(UbstatStatTest, ValidSize_EmptyOrOneEntry_AcceptsMatchingLengths)
     EXPECT_TRUE(header.ValidSize(ONE_ENTRY_SIZE));
 }
 
-TEST_F(UbstatStatTest, ValidSize_IncompatibleOrTruncatedData_RejectsResponse)
+TEST_F(UbstatStatTest, ValidSize_TruncatedOrTrailingData_RejectsResponse)
 {
     StatDataHeader header;
     header.socket_num = 1;
@@ -93,6 +93,106 @@ TEST_F(UbstatStatTest, ValidSize_IncompatibleOrTruncatedData_RejectsResponse)
 
     header.magic[0] = 'X';
     EXPECT_FALSE(header.ValidSize(ONE_ENTRY_SIZE));
+}
+
+/* ValidSize keeps its strict binary-only semantics; framed footers are validated from the
+ * payload bytes by StatPayloadValid(), which takes over when the binary section is not exact. */
+TEST_F(UbstatStatTest, ValidSize_TrailingTextFooter_RejectsResponse)
+{
+    StatDataHeader header;
+    header.socket_num = 1;
+    EXPECT_FALSE(header.ValidSize(ONE_ENTRY_SIZE + STAT_FOOTER_HEADER_SIZE + 4));
+    EXPECT_FALSE(header.ValidSize(ONE_ENTRY_SIZE + 1024));
+}
+
+TEST_F(UbstatStatTest, StatPayloadValid_BinaryOnly_ReportsNoFooter)
+{
+    std::array<uint8_t, ONE_ENTRY_SIZE> payload{};
+    StatDataHeader header;
+    header.socket_num = 1;
+    std::memcpy(payload.data(), &header, sizeof(header));
+
+    uint32_t offset = 99;
+    uint32_t size = 99;
+    ASSERT_TRUE(StatPayloadValid(header, payload.data(), static_cast<uint32_t>(payload.size()), offset, size));
+    EXPECT_EQ(offset, 0U);
+    EXPECT_EQ(size, 0U);
+}
+
+TEST_F(UbstatStatTest, StatPayloadValid_FramedFooter_AcceptsExactLength)
+{
+    constexpr char footerText[] = "Jetty Pool (shared) ctrl send-jetty(2)";
+    std::array<uint8_t, ONE_ENTRY_SIZE + STAT_FOOTER_HEADER_SIZE + sizeof(footerText)> payload{};
+    StatDataHeader header;
+    header.socket_num = 1;
+    std::memcpy(payload.data(), &header, sizeof(header));
+    StatFooterHeader envelope;
+    std::memcpy(envelope.magic, STAT_FOOTER_MAGIC, sizeof(envelope.magic));
+    envelope.length = sizeof(footerText);
+    std::memcpy(payload.data() + ONE_ENTRY_SIZE, &envelope, sizeof(envelope));
+    std::memcpy(payload.data() + ONE_ENTRY_SIZE + STAT_FOOTER_HEADER_SIZE, footerText, sizeof(footerText));
+
+    uint32_t offset = 0;
+    uint32_t size = 0;
+    ASSERT_TRUE(StatPayloadValid(header, payload.data(), static_cast<uint32_t>(payload.size()), offset, size));
+    EXPECT_EQ(offset, ONE_ENTRY_SIZE + STAT_FOOTER_HEADER_SIZE);
+    EXPECT_EQ(size, sizeof(footerText));
+
+    /* the CLI formats from the validated span, never from the raw trailing bytes */
+    CLIMessageBuffer buffer;
+    ASSERT_TRUE(buffer.AllocateIfNeed(payload.size()));
+    std::memcpy(buffer.Data(), payload.data(), payload.size());
+    ASSERT_TRUE(buffer.SetDataLen(static_cast<uint32_t>(payload.size())));
+    EXPECT_NE(FormatStat(buffer, false).find(footerText), std::string::npos);
+}
+
+TEST_F(UbstatStatTest, StatPayloadValid_BadEnvelopeOrLength_RejectsPayload)
+{
+    constexpr char footerText[] = "footer";
+    std::array<uint8_t, ONE_ENTRY_SIZE + STAT_FOOTER_HEADER_SIZE + sizeof(footerText)> payload{};
+    StatDataHeader header;
+    header.socket_num = 1;
+    std::memcpy(payload.data(), &header, sizeof(header));
+    StatFooterHeader envelope;
+    std::memcpy(envelope.magic, STAT_FOOTER_MAGIC, sizeof(envelope.magic));
+    envelope.length = sizeof(footerText);
+    std::memcpy(payload.data() + ONE_ENTRY_SIZE, &envelope, sizeof(envelope));
+
+    uint32_t offset = 0;
+    uint32_t size = 0;
+    const auto dataLen = static_cast<uint32_t>(payload.size());
+
+    payload[ONE_ENTRY_SIZE] = 'X';
+    EXPECT_FALSE(StatPayloadValid(header, payload.data(), dataLen, offset, size));
+    payload[ONE_ENTRY_SIZE] = STAT_FOOTER_MAGIC[0];
+
+    envelope.length = static_cast<uint32_t>(sizeof(footerText) + 1);
+    std::memcpy(payload.data() + ONE_ENTRY_SIZE, &envelope, sizeof(envelope));
+    EXPECT_FALSE(StatPayloadValid(header, payload.data(), dataLen, offset, size));
+
+    envelope.length = STAT_FOOTER_MAX_SIZE + 1;
+    std::memcpy(payload.data() + ONE_ENTRY_SIZE, &envelope, sizeof(envelope));
+    EXPECT_FALSE(StatPayloadValid(header, payload.data(), dataLen, offset, size));
+
+    envelope.length = sizeof(footerText);
+    std::memcpy(payload.data() + ONE_ENTRY_SIZE, &envelope, sizeof(envelope));
+    EXPECT_FALSE(StatPayloadValid(header, payload.data(), ONE_ENTRY_SIZE + 1, offset, size));
+    EXPECT_FALSE(StatPayloadValid(header, nullptr, dataLen, offset, size));
+}
+
+TEST_F(UbstatStatTest, FormatStat_UnframedTrailingBytes_AreIgnored)
+{
+    std::array<uint8_t, ONE_ENTRY_SIZE + 4> payload{};
+    StatDataHeader header;
+    header.socket_num = 1;
+    std::memcpy(payload.data(), &header, sizeof(header));
+    std::memset(payload.data() + ONE_ENTRY_SIZE, 'X', 4);
+
+    CLIMessageBuffer buffer;
+    ASSERT_TRUE(buffer.AllocateIfNeed(payload.size()));
+    std::memcpy(buffer.Data(), payload.data(), payload.size());
+    ASSERT_TRUE(buffer.SetDataLen(static_cast<uint32_t>(payload.size())));
+    EXPECT_EQ(FormatStat(buffer, false).find("XXXX"), std::string::npos);
 }
 
 TEST_F(UbstatStatTest, CountConnection_RepeatedRegistration_UpdatesCountersOnce)
@@ -150,7 +250,9 @@ TEST_F(UbstatStatTest, CollectStat_DestroyedCounters_PreservesGlobalTrafficTotal
     }
     ASSERT_TRUE(CollectStat(buffer));
     const auto &after = *static_cast<const StatDataHeader *>(buffer.Data());
-    ASSERT_TRUE(after.ValidSize(buffer.DataLen()));
+    uint32_t textOffset = 0;
+    uint32_t textSize = 0;
+    ASSERT_TRUE(StatPayloadValid(after, buffer.Data(), buffer.DataLen(), textOffset, textSize));
     EXPECT_EQ(static_cast<uint64_t>(after.send_packets), before.send_packets + 2 * sentPackets);
     EXPECT_EQ(static_cast<uint64_t>(after.recv_packets), before.recv_packets + 2 * receivedPackets);
     EXPECT_EQ(static_cast<uint64_t>(after.send_bytes), before.send_bytes + 2 * WIDE_TRAFFIC_COUNT);
@@ -169,7 +271,9 @@ TEST_F(UbstatStatTest, CollectStat_RetryCountExceeds32Bits_PreservesValueInTextA
     ASSERT_TRUE(CollectStat(buffer));
     ASSERT_GE(buffer.DataLen(), sizeof(StatDataHeader));
     const auto &header = *static_cast<const StatDataHeader *>(buffer.Data());
-    ASSERT_TRUE(header.ValidSize(buffer.DataLen()));
+    uint32_t textOffset = 0;
+    uint32_t textSize = 0;
+    ASSERT_TRUE(StatPayloadValid(header, buffer.Data(), buffer.DataLen(), textOffset, textSize));
     EXPECT_EQ(static_cast<uint64_t>(header.re_tx_count), WIDE_RETRY_COUNT);
 
     const auto retryText = std::to_string(WIDE_RETRY_COUNT);
