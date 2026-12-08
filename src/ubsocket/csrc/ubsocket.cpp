@@ -9,6 +9,8 @@
  * See the Mulan PSL v2 for more details.
  */
 #include <iostream>
+#include <condition_variable>
+#include <mutex>
 
 #include "common/ubsocket_common_includes.h"
 #include "common/ubsocket_fd_table.h"
@@ -41,6 +43,86 @@
 
 using namespace ock::ubs;
 
+/* zero-intrusion auto init: with LD_PRELOAD, the library initializes itself lazily on the first intercepted
+ * POSIX call, so the upper layer (brpc/gRPC/…) needs no explicit ubsocket_init call. There is deliberately no
+ * auto uninit — a __attribute__((destructor)) runs too late at process exit (after other DSOs/TUs have run their
+ * static destructors and while background worker threads are still live), so tearing down there would touch
+ * already-destroyed singletons and crash; the OS reclaims all resources at exit anyway. The full init only runs
+ * when UBS_ALLOWED_PROTOCOL is explicitly set (and resolves to a real protocol); otherwise the library stays
+ * inert and every hijacked POSIX call passes through to libc (native TCP), keeping zero overhead. */
+/* atomic: armed by the constructor when a URMA protocol is requested. Read by every intercepted entry point as a
+ * cheap "should I take the URMA path?" gate before doing any heavier synchronization. */
+static std::atomic<bool> g_auto_init_pending{false};
+/* atomic: set true once the heavyweight ubsocket_init has returned (success or not). Serves as the fast path so
+ * post-init intercepted calls skip the mutex entirely. */
+static std::atomic<bool> g_auto_init_done{false};
+/* guards the init state machine below; a condition_variable lets non-initiator threads block instead of racing. */
+static std::mutex g_auto_init_mutex;
+static std::condition_variable g_auto_init_cv;
+static bool g_auto_init_started = false;
+
+/* Re-entrancy guard, scoped to the thread that actually runs ubsocket_init. ubsocket_init dlopen's liburma and
+ * may synchronously re-enter intercepted POSIX entry points on the same thread (liburma's own socket/epoll calls).
+ * Those re-entries must fall through to native passthrough rather than block on the init mutex, otherwise the init
+ * thread deadlocks against itself. thread_local is the right tool because the re-entrancy is same-thread, not from
+ * worker threads (internal workers already use LibcApi:: / eventfd / poll, which bypass the hijack). */
+static thread_local bool g_auto_init_in_progress = false;
+
+/* Deferred auto-init: the constructor only records that a URMA protocol was requested; the real ubsocket_init
+ * runs lazily on the first intercepted POSIX call. Running it in the constructor (before main) triggers a C++
+ * static-initialization-order fiasco — namespace-scope std::map/std::vector globals in liburma and other TUs are
+ * still zero-initialized, so the full URMA init reads garbage and throws std::bad_array_new_length. */
+void UbsocketEnsureAutoInit() noexcept
+{
+    if (g_auto_init_in_progress) {
+        return; /* re-entrant call from the init thread → native passthrough */
+    }
+    if (g_auto_init_done.load(std::memory_order_acquire)) {
+        return;
+    }
+    if (!g_auto_init_pending.load(std::memory_order_acquire)) {
+        return; /* URMA not requested → native passthrough */
+    }
+
+    std::unique_lock<std::mutex> lock(g_auto_init_mutex);
+    if (g_auto_init_done.load(std::memory_order_acquire)) {
+        return;
+    }
+    if (!g_auto_init_started) {
+        g_auto_init_started = true;
+        g_auto_init_in_progress = true;
+        lock.unlock();
+
+        u_init_options_t options = {};
+        options.allowed_protocol = 0; /* 0 → keep the env-derived value set by GlobalSetting::LoadEnv() */
+        (void)ubsocket_init(&options);
+
+        g_auto_init_done.store(true, std::memory_order_release);
+        g_auto_init_in_progress = false;
+        g_auto_init_cv.notify_all();
+        return;
+    }
+
+    /* Another thread is running the heavyweight init. Block until it finishes so this thread's intercepted call
+     * observes UBS_INITED == true and takes the URMA path — otherwise it would fall through to native (UBS_INITED
+     * is still false) and create a native socket, producing a native-vs-URMA handshake mismatch. */
+    g_auto_init_cv.wait(lock, []() { return g_auto_init_done.load(std::memory_order_acquire); });
+}
+
+__attribute__((constructor)) static void UbsocketAutoInit()
+{
+    UBS_VLOG_DEBUG("init global setting");
+    /* LoadEnv() reads UBS_ALLOWED_PROTOCOL (plus the rest of the settings) so the gate below can decide
+     * whether to arm the deferred full init; validators must be registered first for the validate-variants. */
+    GlobalSetting::AddRules();
+    GlobalSetting::LoadEnv();
+    /* only URMA protocols arm the deferred full init; tcp-only (the default when UBS_ALLOWED_PROTOCOL is
+     * unset) keeps native passthrough (zero overhead). */
+    if ((GlobalSetting::UBS_ALLOWED_PROTOCOL & (UBS_PROTOCOL_UB_RM_RTP | UBS_PROTOCOL_UB_RC_RTP)) != 0) {
+        g_auto_init_pending.store(true, std::memory_order_release);
+    }
+}
+
 UBS_API int ubsocket_init_options(u_init_options_t *options)
 {
     if (options == nullptr) {
@@ -72,13 +154,11 @@ UBS_API int ubsocket_init(u_init_options_t *options)
         return UBS_OK;
     }
 
-    /* do initialization */
-    /* step1: global setting */
-    UBS_VLOG_DEBUG("init global setting");
-    GlobalSetting::AddRules();
-    GlobalSetting::LoadEnv();
-
-    GlobalSetting::UBS_ALLOWED_PROTOCOL = options->allowed_protocol;
+    /* env UBS_ALLOWED_PROTOCOL decides the underlay protocol for zero-intrusion auto-init; an
+     * explicit options->allowed_protocol (non-zero, from ubsocket_init) still overrides env. */
+    if (options->allowed_protocol != 0) {
+        GlobalSetting::UBS_ALLOWED_PROTOCOL = options->allowed_protocol;
+    }
     // Conn mode is configured only through GlobalSetting::UBS_CONNECTS_MODE
     // (env/gflag: sync / half_async / full_async); no per-option overrides.
 

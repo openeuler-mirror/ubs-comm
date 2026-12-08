@@ -90,6 +90,7 @@ include_directories(
 add_subdirectory(csrc)
 add_subdirectory(tools/golden)
 add_subdirectory(tools/allocator)
+add_subdirectory(example)
 
 option(UBSOCKET_BUILD_TESTS "Build tests" OFF)
 if (UBSOCKET_BUILD_TESTS)

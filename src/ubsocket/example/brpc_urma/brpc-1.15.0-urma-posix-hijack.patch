@@ -1,0 +1,85 @@
+From: ubscomm <ubscomm@huawei.com>
+Subject: [PATCH] brpc 1.15.0: add AF_SMC socket mode for URMA over POSIX hijacking
+
+Minimal adaptation so that brpc can transparently use URMA through
+LD_PRELOAD=libubsocket.so (POSIX interface hijacking), without linking
+libubsocket.
+
+Mechanism: ubsocket treats any socket created with domain == AF_SMC as a
+URMA socket (see ubsocket_sock.cpp: useUb = domain == AF_SMC). This patch
+adds a gflag -ubsocket_enable; when true, the client connect path
+(Socket::Connect) and the server listen path (butil::tcp_listen) create
+AF_SMC sockets instead of AF_INET. The actual kernel socket is still
+AF_INET (ubsocket maps AF_SMC -> AF_INET internally), and the AF_INET
+sockaddr used by bind()/connect() is untouched. The data plane
+(readv/writev/epoll_*) is hijacked by libubsocket.so.
+
+Note: brpc 1.15.0 already uses accept() (not accept4()), so no accept
+bridge is needed; accepted connections are registered as URMA sockets by
+ubsocket's hijacked accept().
+
+Apply with:  cd <brpc-1.15.0> && git apply brpc-1.15.0-urma-posix-hijack.patch
+
+diff --git a/src/brpc/socket.cpp b/src/brpc/socket.cpp
+index 73ea309..824e5a0 100644
+--- a/src/brpc/socket.cpp
++++ b/src/brpc/socket.cpp
+@@ -56,6 +56,15 @@
+ #include <sys/event.h>
+ #endif
+ 
++// AF_SMC is the Huawei SMC kernel address family (43). ubsocket treats a
++// socket created with this family as a URMA socket. Fall back to 43 for
++// build hosts whose libc headers do not expose AF_SMC.
++#ifndef AF_SMC
++#define AF_SMC 43
++#endif
++
++DECLARE_bool(ubsocket_enable);
++
+ namespace bthread {
+ size_t BAIDU_WEAK get_sizes(const bthread_id_list_t* list, size_t* cnt, size_t n);
+ }
+@@ -1288,7 +1297,8 @@ int Socket::Connect(const timespec* abstime,
+         PLOG(ERROR) << "Fail to get sockaddr";
+         return -1;
+     }
+-    butil::fd_guard sockfd(socket(serv_addr.ss_family, SOCK_STREAM, 0));
++    const int domain = FLAGS_ubsocket_enable ? AF_SMC : serv_addr.ss_family;
++    butil::fd_guard sockfd(socket(domain, SOCK_STREAM, 0));
+     if (sockfd < 0) {
+         PLOG(ERROR) << "Fail to create socket";
+         return -1;
+diff --git a/src/butil/endpoint.cpp b/src/butil/endpoint.cpp
+index d243252..fa08f79 100644
+--- a/src/butil/endpoint.cpp
++++ b/src/butil/endpoint.cpp
+@@ -47,6 +47,18 @@ DEFINE_bool(reuse_port, false, "Enable SO_REUSEPORT for all listened sockets");
+ 
+ DEFINE_bool(reuse_addr, true, "Enable SO_REUSEADDR for all listened sockets");
+ 
++// AF_SMC is the Huawei SMC kernel address family (43). ubsocket treats a
++// socket created with this family as a URMA socket. Fall back to 43 for
++// build hosts whose libc headers do not expose AF_SMC.
++#ifndef AF_SMC
++#define AF_SMC 43
++#endif
++
++DEFINE_bool(ubsocket_enable, false,
++            "Create AF_SMC sockets so that ubsocket (loaded via "
++            "LD_PRELOAD=libubsocket.so) hijacks the POSIX data plane and "
++            "routes traffic over URMA");
++
+ DEFINE_bool(reuse_uds_path, false, "remove unix domain socket file before listen to it");
+ 
+ __BEGIN_DECLS
+@@ -542,7 +554,8 @@ int tcp_listen(EndPoint point) {
+     if (endpoint2sockaddr(point, &serv_addr, &serv_addr_size) != 0) {
+         return -1;
+     }
+-    fd_guard sockfd(socket(serv_addr.ss_family, SOCK_STREAM, 0));
++    const int domain = FLAGS_ubsocket_enable ? AF_SMC : serv_addr.ss_family;
++    fd_guard sockfd(socket(domain, SOCK_STREAM, 0));
+     if (sockfd < 0) {
+         return -1;
+     }

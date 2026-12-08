@@ -120,6 +120,22 @@ static void RestoreClosePtr()
     }
 }
 
+/* urma_event_epoll 内部已改用 LibcApi::epoll_ctl/epoll_wait 直连 libc，
+ * 需像 close 一样同时拦截 LibcApi 函数指针，否则 MOCKER(epoll_ctl) 会失效 */
+static int (*g_origEpollCtlPtr)(int, int, int, struct epoll_event *) = nullptr;
+static int (*g_origEpollWaitPtr)(int, struct epoll_event *, int, int) = nullptr;
+static void RestoreEpollPtrs()
+{
+    if (g_origEpollCtlPtr != nullptr) {
+        LibcApi::epoll_ctl_ptr = g_origEpollCtlPtr;
+        g_origEpollCtlPtr = nullptr;
+    }
+    if (g_origEpollWaitPtr != nullptr) {
+        LibcApi::epoll_wait_ptr = g_origEpollWaitPtr;
+        g_origEpollWaitPtr = nullptr;
+    }
+}
+
 /* ---- DISPATCHER mode driver mocks ---- */
 static int g_cqeHandlerCalls = 0;
 static int g_cqeHandlerLastCnt = 0;
@@ -236,6 +252,8 @@ protected:
     {
         errno = 0;
         GlobalSetting::UBS_SPLIT_TRACE_ENABLED = false;
+        /* UT 不经过 ubsocket_init, 但 Close_* 用例调用 ubsocket_close 需受管路径; 置 true 覆盖清理逻辑 */
+        GlobalSetting::UBS_INITED = true;
         LockRegistry::RegisterDefaultOps();
         /* UT 不经过 ubsocket_init: 手动创建全局 socket-epoll 读写锁, 让 mapper 的加锁
          * 路径被真实覆盖; 否则句柄为空, 加锁形同虚设且每次访问都刷 "pointer is nullptr" */
@@ -254,6 +272,7 @@ protected:
         errno = 0;
         GlobalMockObject::verify();
         RestoreClosePtr(); /* 防止 close_ptr mock 残留污染后续用例 */
+        RestoreEpollPtrs(); /* 防止 epoll_ctl/epoll_wait 指针 mock 残留污染后续用例 */
         ArraySet<Socket>::GetInstance().ReleaseAll();
         if (g_socket_epoll_lock != nullptr) {
             LockRegistry::RW_LOCK_OPS.destroy(g_socket_epoll_lock);
@@ -263,13 +282,29 @@ protected:
 
     void SetUpMocks()
     {
+        /* urma_event_epoll 内部走 LibcApi::epoll_ctl/epoll_wait 直连, 需先确保 Load
+         * 完成(LOADED=true), 否则 ENSURE_LOADED 会触发 Load 重新 dlsym 覆盖 mock 指针 */
+        if (LibcApi::epoll_ctl_ptr == nullptr) {
+            (void)LibcApi::Load();
+        }
         MOCKER(epoll_ctl).stubs().will(invoke(MockEpollCtl));
         MOCKER(epoll_wait).stubs().will(invoke(MockEpollWait));
         MOCKER(eventfd_write).stubs().will(invoke(MockEventfdWrite));
         MOCKER(eventfd_read).stubs().will(invoke(MockEventfdRead));
+        /* 保存原始指针(首次)并 mock LibcApi 函数指针 */
+        if (g_origEpollCtlPtr == nullptr) {
+            g_origEpollCtlPtr = LibcApi::epoll_ctl_ptr;
+        }
+        if (g_origEpollWaitPtr == nullptr) {
+            g_origEpollWaitPtr = LibcApi::epoll_wait_ptr;
+        }
+        LibcApi::epoll_ctl_ptr = MockEpollCtl;
+        LibcApi::epoll_wait_ptr = MockEpollWait;
     }
 
-    /* SetUpMocks + close 双路拦截 (LibcApi::close_ptr 与裸 close) */
+    /* SetUpMocks + close 拦截。不能 MOCKER(::close)：ubsocket_sock.cpp 已将 close 设为
+     * ubsocket_close 的别名(同地址)，mockcpp 的内联补丁会同时改写 ubsocket_close 本体，
+     * 从而短路被测的 close 逻辑。内部 close 路径(UnInitialize/DeferClose)现均走 LibcApi::close_ptr。 */
     void SetUpCloseMocks()
     {
         SetUpMocks();
@@ -279,9 +314,7 @@ protected:
         if (g_origClosePtr == nullptr) {
             g_origClosePtr = LibcApi::close_ptr;
         }
-        /* 拦截两条 close 路径: LibcApi::close_ptr(ubsocket_close 尾部) 与裸 close(event_fd_)(UnInitialize) */
         LibcApi::close_ptr = MockLibcCloseForTest;
-        MOCKER(::close).stubs().will(invoke(MockLibcCloseForTest));
     }
 
     void CreateAndRegisterUrmaSocket(int fd = TEST_SOCK_FD, int event_fd = TEST_EVENT_FD)
@@ -1083,6 +1116,7 @@ protected:
         UnregisterDriverMocks();
         errno = 0;
         GlobalMockObject::verify();
+        RestoreEpollPtrs(); /* 防止 epoll_ctl/epoll_wait 指针 mock 残留污染后续用例 */
         ArraySet<Socket>::GetInstance().ReleaseAll();
         UrmaApi::LOADED = savedApiLoaded_;
         if (g_socket_epoll_lock != nullptr) {
@@ -1130,10 +1164,24 @@ protected:
 
     void SetUpMocks()
     {
+        /* urma_event_epoll 内部走 LibcApi::epoll_ctl/epoll_wait 直连, 需先确保 Load
+         * 完成(LOADED=true), 否则 ENSURE_LOADED 会触发 Load 重新 dlsym 覆盖 mock 指针 */
+        if (LibcApi::epoll_ctl_ptr == nullptr) {
+            (void)LibcApi::Load();
+        }
         MOCKER(epoll_ctl).stubs().will(invoke(MockEpollCtl));
         MOCKER(epoll_wait).stubs().will(invoke(MockEpollWait));
         MOCKER(eventfd_write).stubs().will(invoke(MockEventfdWrite));
         MOCKER(eventfd_read).stubs().will(invoke(MockEventfdRead));
+        /* 保存原始指针(首次)并 mock LibcApi 函数指针 */
+        if (g_origEpollCtlPtr == nullptr) {
+            g_origEpollCtlPtr = LibcApi::epoll_ctl_ptr;
+        }
+        if (g_origEpollWaitPtr == nullptr) {
+            g_origEpollWaitPtr = LibcApi::epoll_wait_ptr;
+        }
+        LibcApi::epoll_ctl_ptr = MockEpollCtl;
+        LibcApi::epoll_wait_ptr = MockEpollWait;
     }
 
     void CreateAndRegisterUrmaSocket(int fd = TEST_SOCK_FD, int eventFd = TEST_EVENT_FD)
@@ -2288,11 +2336,13 @@ TEST_F(UrmaEventPollTest, CleanUp_RemovesOnlyOwnWakeupFromPoll)
     wakeupA.CleanUp();
     EXPECT_EQ(1, poll->WakeupCallbackCount());
 
-    /* B still delivers: write B's eventfd and run real epoll_wait */
+    /* B still delivers: write B's eventfd and run real epoll_wait。
+     * 不能用 ::epoll_wait：其已别名到 ubsocket_epoll_wait，会走 UrmaEventPoll 的 wakeup
+     * 回调路径(要求 listen_fd 已注册到 socket_data)，与“观察内核原始 epoll”的意图不符。 */
     const uint64_t notification = 1;
     ASSERT_EQ(0, eventfd_write(wakeupB.readyEventFd_, notification));
     struct epoll_event events[4]{};
-    const int nfds = ::epoll_wait(epfd, events, 4, 100);
+    const int nfds = LibcApi::epoll_wait(epfd, events, 4, 100);
     ASSERT_GE(nfds, 1);
     bool hitB = false;
     for (int i = 0; i < nfds; ++i) {

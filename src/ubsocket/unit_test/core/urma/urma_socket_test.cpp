@@ -108,6 +108,9 @@ protected:
     {
         errno = 0;
         GlobalSetting::UBS_SPLIT_TRACE_ENABLED = false;
+        /* UT 直接调用 ubsocket_setsockopt/getsockopt/close/shutdown 等被劫持符号,
+         * 其守卫含 !UBS_INITED 透传; 置 true 覆盖受管路径（与 ubsocket_sock_posix_test 一致） */
+        GlobalSetting::UBS_INITED = true;
         LockRegistry::RegisterDefaultOps();
         ASSERT_EQ(0, ArraySet<Socket>::GetInstance().Init());
         ASSERT_EQ(UBS_OK, LibcApi::Load());
@@ -1515,8 +1518,8 @@ TEST_F(UrmaSocketTest, SetSockOpt_SO_LINGER)
         {"urma_socket_stored_and_returned", false, false, sizeof(struct linger), 0, -1, 0, true, 0, -1, true},
         /* optlen 不足 sizeof(struct linger) → EINVAL, 不落 libc */
         {"invalid_optlen_einval", false, false, 2, -1, EINVAL, 0, false, 0, -1, false},
-        /* 非管理 fd: setsockopt 透传 libc; getsockopt 对非管理 fd 返回 EBADF (既有行为) */
-        {"unmanaged_fd_passthrough_libc", true, false, sizeof(struct linger), 0, -1, 1, true, -1, EBADF, false},
+        /* 非管理 fd: setsockopt/getsockopt 均透传 libc，不再返回 EBADF */
+        {"unmanaged_fd_passthrough_libc", true, false, sizeof(struct linger), 0, -1, 1, true, 0, -1, false},
         /* native TCP 模式: 不拦截, 直接透传 libc */
         {"native_tcp_mode_passthrough_libc", false, true, sizeof(struct linger), 0, -1, 1, false, 0, -1, false},
     };

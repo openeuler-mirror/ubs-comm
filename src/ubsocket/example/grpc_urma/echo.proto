@@ -1,0 +1,20 @@
+// URMA-over-gRPC echo service definition.
+//
+// gRPC requires proto3 syntax for services. The generated C++ code is used by
+// grpc_urma_server.cpp / grpc_urma_client.cpp.
+syntax = "proto3";
+
+package ubsocket.example;
+
+// A simple echo RPC: server returns the message it received verbatim.
+service EchoService {
+    rpc Echo(EchoRequest) returns (EchoResponse);
+}
+
+message EchoRequest {
+    string message = 1;
+}
+
+message EchoResponse {
+    string message = 1;
+}

@@ -14,7 +14,7 @@
 namespace ock {
 namespace ubs {
 std::mutex GlobalSetting::MUTEX;
-uint32_t GlobalSetting::UBS_ALLOWED_PROTOCOL = 0; /* no protocol by default */
+uint32_t GlobalSetting::UBS_ALLOWED_PROTOCOL = UBS_PROTOCOL_TCP; /* TCP passthrough by default, overridable via env */
 bool GlobalSetting::UBS_NATIVE_TCP_MODE = false;  /* use ubsocket by default */
 bool GlobalSetting::UBS_DIRECT_IO_ENABLE = false;
 bool GlobalSetting::UBS_SPLIT_TRACE_ENABLED = false;
@@ -41,6 +41,7 @@ uint32_t GlobalSetting::UBS_PORT_COOLDOWN_SEC = 60;
 uint32_t GlobalSetting::UBS_PRE_ALLOC_SYSTEM_FD_NUM = 100000; /* fd table pre-expansion target, 0 = off */
 
 /* environment variable name */
+#define ENV_ALLOWED_PROTOCOL "UBS_ALLOWED_PROTOCOL" /* allowed underlay protocol: "tcp" | "ub_rm_rtp" | "ub_rc_rtp", '|'-joined, case-insensitive */
 #define ENV_CONNECTS_MODE "UBS_CONNECTS_MODE" /* conn mode: "sync" | "half_async" | "full_async" */
 #define ENV_OPT_LINK_HANDSHAKE_ENABLE "UBS_OPT_LINK_HANDSHAKE_ENABLE" /* UB optimized-link handshake switch, TRUE/FALSE; FALSE = TFO handshake mode */
 #define ENV_CONN_POLL_THREAD_NUM "UBS_CONNECTS_POLL_THREAD_NUM"          /* unified conn-establishment thread count (half-async + full-async shared) */
@@ -148,6 +149,26 @@ UBHandshakeMode HandShakeFromStr(const std::string &typeStr) noexcept
     return UBHandshakeMode::UB_SOCK_OPT;
 }
 
+/* parse UBS_ALLOWED_PROTOCOL: "tcp" | "ub_rm_rtp" | "ub_rc_rtp", '|'-joined, case-insensitive.
+ * tcp → UBS_PROTOCOL_TCP, ub_rm_rtp → UBS_PROTOCOL_UB_RM_RTP, ub_rc_rtp → UBS_PROTOCOL_UB_RC_RTP. */
+static uint32_t ProtocolFromStr(const std::string &envStr) noexcept
+{
+    uint32_t protocol = 0;
+    auto tokens = Func::StrSplit(Func::StrLowerCase(envStr), "|");
+    for (const auto &token : tokens) {
+        if (token == "tcp") {
+            protocol |= UBS_PROTOCOL_TCP;
+        } else if (token == "ub_rm_rtp") {
+            protocol |= UBS_PROTOCOL_UB_RM_RTP;
+        } else if (token == "ub_rc_rtp") {
+            protocol |= UBS_PROTOCOL_UB_RC_RTP;
+        } else {
+            UBS_VLOG_WARN("unknown token [%s] in %s, ignored\n", token.c_str(), ENV_ALLOWED_PROTOCOL);
+        }
+    }
+    return protocol;
+}
+
 SplitTraceLevel SplitTraceLevelFromStr(const std::string &env_str) noexcept
 {
     // 1. 默认打开所有 Trace 模块
@@ -249,6 +270,11 @@ Result GlobalSetting::LoadEnv() noexcept
 
     if (GetEnvAndValidate(ENV_DIRECT_IO_ENABLE, strEnvValue, UBS_DIRECT_IO_ENABLE ? "true" : "false")) {
         UBS_DIRECT_IO_ENABLE = Func::BoolFromStr(strEnvValue);
+    }
+
+    /* UBS_ALLOWED_PROTOCOL: "tcp" | "ub_rm_rtp" | "ub_rc_rtp", '|'-joined, case-insensitive (env) */
+    if (GetEnv(ENV_ALLOWED_PROTOCOL, strEnvValue)) {
+        UBS_ALLOWED_PROTOCOL = ProtocolFromStr(strEnvValue);
     }
     return UBS_OK;
 }
