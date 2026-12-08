@@ -487,7 +487,7 @@ private:
     template <typename Post>
     urma_status_t PostTrackedData(Post post, bool expectsAck = true) noexcept
     {
-        if (!expectsAck || !TracksTxAck()) {
+        if (!expectsAck || UrmaSetting::UBS_TX_ACK_TIMEOUT_MS == 0) {
             return post();
         }
         /* An ACK can be consumed before post() returns. */
@@ -505,15 +505,13 @@ private:
         return PostTrackedData([&] { return jetty_->PostWriteImm(wr, userCtx, completeEnable); });
     }
 
-    bool TracksTxAck() const noexcept
-    {
-        return UrmaSetting::UBS_TX_ACK_TIMEOUT_MS != 0 && create_type_ == SOCK_CREATE_TYPE_CONNECT;
-    }
     bool CanMonitorTxAck() noexcept;
     bool TryMarkTxAckBroken() noexcept;
     void RecordBrokenConn() noexcept
     {
-        UrmaBackend::Instance().RecordBrokenConn(GetPeerAddrId(), GetConnId());
+        if (create_type_ == SOCK_CREATE_TYPE_CONNECT) {
+            UrmaBackend::Instance().RecordBrokenConn(GetPeerAddrId(), GetConnId());
+        }
     }
     void OnDataAck() noexcept;
     void RecordLastTxTime() noexcept;

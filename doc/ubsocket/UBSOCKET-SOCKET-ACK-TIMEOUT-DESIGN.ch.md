@@ -2,9 +2,9 @@
 
 ## 1. 概述
 
-在 URMA client 上检测有数据在途、但持续没有有效协议 ACK 的连接。`send` 和 `writev` 统一在数据 batch 提交处记账，ACK 侧沿用现有去重。每个启用功能的进程启动一个 `PeriodicManager` 线程，扫描有待确认 batch 的连接和待摘除的过渡节点。
+在 URMA 连接的发送侧检测有数据在途、但持续没有有效协议 ACK 的情况，覆盖主动建链和被动接入两端。`send` 和 `writev` 统一在数据 batch 提交处记账，ACK 侧沿用现有去重。每个启用功能的进程启动一个 `PeriodicManager` 线程，扫描有待确认 batch 的连接和待摘除的过渡节点。
 
-使用连接级 ACK 无进展超时。超时后，UBSocket 将连接标记为 `SOCK_STAT_BROKEN` 并记录旧连接号。bRPC 下次写入收到 `EPIPE` 后按已有流程关闭旧 fd，UBSocket 复用现有延迟关闭队列回收剩余发送资源。当前基线为 `up/develop` 的 `3432bd74`，本地分支为 `codex/socket-ack-timeout`。
+使用连接级 ACK 无进展超时。超时后，UBSocket 将连接标记为 `SOCK_STAT_BROKEN`。主动建链的一端还会记录旧连接号，供下次建链携带。bRPC 下次写入收到 `EPIPE` 后按已有流程关闭旧 fd，UBSocket 复用现有延迟关闭队列回收剩余发送资源。
 
 ## 2. 动机与目标
 
@@ -14,11 +14,11 @@ URMA 数据 post 成功后，部分发送资源要等对端协议 ACK 才能释�
 
 ### 2.2 目标
 
-- 记录 client 最近成功发送时间、最近有效 ACK 时间和在途 batch 数。
+- 记录本端最近成功发送时间、最近有效 ACK 时间和在途 batch 数。
 - 在超时日志中关联连接、在途数量和等待时长。
 - 在 ACK 超时后让 bRPC 通过后续写入失败发现断链，沿用现有的对端通知和发送资源回收路径。
 - 按固定周期扫描活跃链，链表为空时休眠到下一轮。
-- 保持原生 TCP、TCP fallback 和 URMA server 的现有 I/O 语义。
+- 保持原生 TCP 和 TCP fallback 的现有 I/O 语义。
 
 ### 2.3 范围约束
 
@@ -29,7 +29,7 @@ URMA 数据 post 成功后，部分发送资源要等对端协议 ACK 才能释�
 ### 3.1 系统架构
 
 ```text
-URMA client 进程                                              URMA peer
+URMA 发送端                                                   URMA 对端
 
 send / writev
       |
@@ -38,14 +38,14 @@ DataTx::WriteV -> UrmaTxOps -> URMA 数据 batch post --------> 接收数据
                                      |                           |
                                      | 成功 post                 | 协议 ACK
                                      v                           v
-                              UrmaSocket 状态 <--------- client CQE poller
+                              UrmaSocket 状态 <--------- 本端 CQE poller
                                      |                      ACK 校验和去重
                                      | 登记并持有对象引用
                                      v
                               PeriodicManager
                                      |
                                      v
-                              标记 BROKEN 并记录旧连接号
+                              标记 BROKEN，主动端记录旧连接号
                                      |
                                      v
                               bRPC 写失败 -> close -> UBSocket 延迟回收
@@ -76,7 +76,7 @@ DataTx::WriteV -> UrmaTxOps -> URMA 数据 batch post --------> 接收数据
 | 待摘除 | ACK 清零或连接进入终态 | 下轮扫描摘除。清零后再次发送可复用已有登记。 |
 | 停止 | 功能关闭、初始化回滚或 `ubsocket_uninit()` | 关闭登记入口，等待线程下轮摘链并退出，释放监测引用。 |
 
-监测对象为已绑定远端 URMA 资源的 `SOCK_CREATE_TYPE_CONNECT`。同步和异步建链均以 `IsBindRemote()` 识别 URMA 就绪。本地 `close`、双向 shutdown、对端 `CLOSE` / `RESET` 或 `SOCK_STAT_BROKEN` 后退出监测。单独 `SHUT_WR` 阻止新数据 post，先前提交的 batch 仍可等待 ACK。
+监测对象为已绑定远端 URMA 资源且有待确认 batch 的连接，覆盖 `connect()` 和 `accept()` 两端。同步和异步建链均以 `IsBindRemote()` 识别 URMA 就绪。本地 `close`、双向 shutdown、对端 `CLOSE` / `RESET` 或 `SOCK_STAT_BROKEN` 后退出监测。单独 `SHUT_WR` 阻止新数据 post，先前提交的 batch 仍可等待 ACK。
 
 ### 4.2 发送、计数与登记
 
@@ -190,13 +190,15 @@ flowchart TD
 ```mermaid
 sequenceDiagram
     participant M as PeriodicManager
-    participant S as 客户端 UrmaSocket
-    participant B as 客户端 bRPC
+    participant S as 本端 UrmaSocket
+    participant B as 本端 bRPC
     participant P as 对端 UBSocket
     participant R as 现有延迟关闭队列
     M->>S: 确认超时并推进 BROKEN
     M->>M: 摘链并释放 timer 锁
-    M->>S: 记录旧 conn_id
+    opt 由本端主动建链
+        M->>S: 记录旧 conn_id
+    end
     B->>S: 下一次 send 或 writev
     S-->>B: 返回 EPIPE
     B->>S: 走现有失败处理并调用 close
@@ -211,8 +213,8 @@ sequenceDiagram
     end
 ```
 
-1. 超时分支只推进本端 `BROKEN` 状态并记录坏链。bRPC 下次写入收到 `EPIPE` 后进入已有失败处理，回收 socket 时调用 `close()`。无后续 I/O 的连接依赖应用超时或其他现有断链事件触发关闭。
-2. `close()` 摘除旧 socket 和 epoll 映射，通过 `DeferClose()` 把旧对象放入延迟队列，随后沿用 `PostCloseToPeer()` 尝试发送零 payload 的 `CLOSE`。送达后，对端读取剩余数据后看到 EOF。发送失败或对端未收到时，下次建链携带的 `last_conn_id` 可以协助服务端把旧连接标记失效。没有后续重连时，对端仍依赖现有错误感知机制。
+1. 超时分支推进本端 `BROKEN` 状态，主动建链的一端同时记录坏链。bRPC 下次写入收到 `EPIPE` 后进入已有失败处理，回收 socket 时调用 `close()`。无后续 I/O 的连接依赖应用超时或其他现有断链事件触发关闭。
+2. `close()` 摘除旧 socket 和 epoll 映射，通过 `DeferClose()` 把旧对象放入延迟队列，随后沿用 `PostCloseToPeer()` 尝试发送零 payload 的 `CLOSE`。送达后，对端读取剩余数据后看到 EOF。客户端记录了旧连接号时，下次建链可携带 `last_conn_id` 协助服务端标记旧连接失效。服务端先发现超时时，对端通过 `CLOSE` 或现有错误感知机制发现断链。
 3. 当前基线通过 `UrmaBackend::ScheduleDeferredCloseSweep()` 在 `UrmaResourceReaper` 中每秒扫描一次 `DeferClose()` 队列。关闭入队满 30 秒后释放该队列引用。扫描随完整 URMA backend 初始化启动，独立于 KeepAlive 配置。
 4. 最后一份引用释放时，`UnInitialize()` 扫描 dedicated send ring 的剩余 `BlockRef` 和 TX credit，shared provider 通过 `OnSocketClose()` 归还剩余 4 KiB 发送页及其引用和 credit。dedicated send ring 等已拆除的资源交给 `UrmaResourceReaper` 异步销毁。超时线程持有的引用在坏链登记和日志输出后释放。
 
@@ -306,7 +308,7 @@ private:
 | `UrmaSocket::PostTrackedData` | post 前调用 `AddTxAckInflight()`，driver 在锁外执行，失败原子回滚。 |
 | `UrmaSocket::OnDataAck` | 现有 ACK handler 在首次有效 ACK 的成功路径调用，更新 ACK 时间并递减在途计数。 |
 | `UrmaSocket::TryMarkTxAckBroken` | 在已有 `connect_state_lock_` 下将 `SOCK_STAT_ESTABLISHED` 转为 `SOCK_STAT_BROKEN`，返回这次调用是否完成状态推进。 |
-| `UrmaSocket::RecordBrokenConn` | 解锁后复用 `UrmaBackend::RecordBrokenConn()` 登记旧连接号。 |
+| `UrmaSocket::RecordBrokenConn` | 解锁后为 `SOCK_CREATE_TYPE_CONNECT` 连接登记旧连接号。 |
 | `PeriodicManager::Register` | 依次获取 `list_mutex_`、`timer_spin_lock_`，复核接收状态、连接、计数和登记标志，通过后持引用并挂入待接入链。 |
 | `PeriodicManager::Scan` | 遍历合并后的活跃链，原地摘除失效或超时节点，锁外报告本轮确认的超时并归还引用。返回尾节点供下轮拼接。 |
 | `UnlinkTimer` | 更新链指针并清除 `tx_timer_added_`。空闲摘链、超时摘链和停止清扫共用。 |
@@ -374,7 +376,7 @@ private:
 | `core/urma/urma_setting.*`、`urma_backend.*` | 配置解析、完整初始化、失败回滚和停止。 |
 | `ubsocket.cpp` 的 backend 生命周期调用处 | 在关闭清扫及资源释放前停止监测。 |
 
-随 UBSocket client 进程部署。`PeriodicManager` 只在 URMA 完整初始化且启用 ACK 超时时启动。延迟关闭扫描沿用 `UrmaResourceReaper`。bRPC 继续使用已有的写入和关闭接口。
+随 UBSocket 进程部署。`PeriodicManager` 只在 URMA 完整初始化且启用 ACK 超时时启动。延迟关闭扫描沿用 `UrmaResourceReaper`。bRPC 继续使用已有的写入和关闭接口。
 
 ## 8. 使用指南
 
@@ -384,7 +386,7 @@ private:
 export UBS_TX_ACK_TIMEOUT_MS=3000
 ```
 
-Socket ACK 检测默认启用，当前分支阈值为 `2000 ms`。在启动 URMA client 之前设置正值可以覆盖阈值，设置为 `0` 可以关闭 ACK 超时断链。扫描周期按 `timeout_ms / 4` 计算，限制在 `1–1000 ms`，默认休眠间隔为 `500 ms`。发现时间还受扫描耗时和调度延迟影响。
+Socket ACK 检测默认启用，阈值为 `1000 ms`。在启动 URMA 进程前设置正值可以覆盖阈值，设置为 `0` 可以关闭该进程的 ACK 超时断链。扫描周期按 `timeout_ms / 4` 计算，限制在 `1–1000 ms`，默认休眠间隔为 `250 ms`。发现时间还受扫描耗时和调度延迟影响。
 
 生产阈值应计入正常的 peer 处理、流控排队及调度延迟。使用协议 ACK 的 inline 还需计入对端应用正常的读取间隔。
 
@@ -406,8 +408,8 @@ Socket ACK 检测默认启用，当前分支阈值为 `2000 ms`。在启动 URMA
 | --- | --- |
 | Client 与 server 混合版本 | 沿用 `POST_WRITE`、`WRITE_IN_BAND_ACK`、`CLOSE` 和已有建链字段，两端可独立升级。 |
 | Shared inline CQE 能力协商 | 启用时只使用本地 SEND CQE 释放。禁用时按远端协议 ACK 记账。 |
-| 纯 TCP、TCP fallback、URMA server | 沿用原有 I/O、epoll 和 errno 语义。 |
-| 关闭与回滚 | 将环境变量设为 `0` 后按现有升级流程重启 client，或直接回退库版本。 |
+| 纯 TCP、TCP fallback | 沿用原有 I/O、epoll 和 errno 语义。 |
+| 关闭与回滚 | 将环境变量设为 `0` 后重启对应进程，或直接回退库版本。 |
 
 ### 10.2 测试与验收
 

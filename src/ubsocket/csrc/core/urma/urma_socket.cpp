@@ -1127,7 +1127,7 @@ void UrmaSocket::RecordLastTxTime() noexcept
 
 void UrmaSocket::OnDataAck() noexcept
 {
-    if (!TracksTxAck()) {
+    if (UrmaSetting::UBS_TX_ACK_TIMEOUT_MS == 0) {
         return;
     }
     auto &timer = tx_ack_timer_;
