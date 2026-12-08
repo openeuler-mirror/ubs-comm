@@ -1313,12 +1313,30 @@ Result UrmaRxOps::IssueReadRequest(const SocketPtr &sock, uint64_t seq_no, uint6
         ReleaseSharedPage(write_imm);
         return UBS_ERROR;
     }
-    auto req = reinterpret_cast<const UrmaCtrlMessage *>(ctrl_base);
-    auto data_count = req->head.data_count;
-    const uint64_t need_size = sizeof(UrmaMessageHead) + data_count * sizeof(PageBufferInMessage);
-    if (UNLIKELY(need_size > ctrl_capacity)) {
-        UBS_VLOG_ERR("socket(%d) seq(%lu) read control data_count(%u) exceeds buffer capacity(%zu)", sock->Fd(), seq_no,
-                     static_cast<unsigned>(data_count), ctrl_capacity);
+    /*
+     * The control page is peer-written memory, so head->data_count and every PageBufferInMessage in
+     * it are untrusted. Two independent bounds apply to the descriptor array: the message length the
+     * sender actually wrote (head->message_size) and the window ResolveRecvCtrl could resolve. Both
+     * must hold, so the array is checked against the tighter one. The dedicated conn-buf window is
+     * the whole receive ring, so there the sender's own length is what narrows the array - a
+     * window-sized counter would let the parse walk into other messages' slots.
+     */
+    const auto *req = reinterpret_cast<const UrmaCtrlMessage *>(ctrl_base);
+    /* Capture the wire head before any ReleaseSharedPage: in shared mode the page is reposted and
+     * another message may overwrite it as soon as it is released. */
+    const auto wire_seq = req->head.sequence_no;
+    const auto data_count = req->head.data_count;
+    const uint64_t ctrl_msg_bytes = sizeof(UrmaMessageHead) + data_count * sizeof(PageBufferInMessage);
+    const uint64_t msg_size = req->head.message_size;
+    /* The most this control message may occupy: the sender's own length, capped by the readable window. */
+    const uint64_t max_ctrl_msg_bytes = std::min(msg_size, static_cast<uint64_t>(ctrl_capacity));
+    /* The array must fit the slot, and a PRE_WRITE without descriptors cannot describe any payload. */
+    if (UNLIKELY(data_count == 0U || ctrl_msg_bytes > max_ctrl_msg_bytes)) {
+        UBS_SLOG_ERR("The read control message reports a descriptor array that does not fit its control slot so the "
+                     "PRE_WRITE is dropped without posting any read; check sender data_count/message_size. ( "
+                     << "seq=" << seq_no << ", wire_seq=" << wire_seq << ", data_count=" << data_count
+                     << ", ctrl_msg_bytes=" << ctrl_msg_bytes << ", msg_size=" << msg_size
+                     << ", ctrl_capacity=" << ctrl_capacity << ", " << urma_sock->LogInfo() << " )");
         ReleaseSharedPage(write_imm);
         return UBS_ERROR;
     }
@@ -1375,8 +1393,7 @@ Result UrmaRxOps::IssueReadRequest(const SocketPtr &sock, uint64_t seq_no, uint6
     auto res = FcTryPostReadChain(sock, slot);
     UBS_VLOG_TRACE("urma_socket_message: socket(%d) one-side-re write_imm(%u:%u) seq(%lu) res(%d)", sock->Fd(),
                    static_cast<unsigned>(imm_data.ubsocket.opcode),
-                   static_cast<unsigned>(imm_data.ubsocket.buffer_offset),
-                   static_cast<unsigned long>(req->head.sequence_no), res);
+                   static_cast<unsigned>(imm_data.ubsocket.buffer_offset), static_cast<unsigned long>(wire_seq), res);
     if (res == UBS_OK) {
         UBS_VLOG_TRACE("socket(%d) send read data to blocks request for seq(%lu) success.", sock->Fd(), seq_no);
     }

@@ -1234,6 +1234,8 @@ TEST_F(UrmaDataRxTest, IssueReadRequestAllocatesBlocksBuildsWrsAndPosts)
 
     auto *message = reinterpret_cast<UrmaCtrlMessage *>(g_recv_buf + CTRL_OFF1);
     message->head.data_count = 2;
+    /* the sender stamps the control-message length it wrote (rounded up to the alloc unit) */
+    message->head.message_size = static_cast<uint16_t>(UrmaSetting::URMA_SND_BUFF_ALLOC_UNIT);
     auto *pages = reinterpret_cast<PageBufferInMessage *>(g_recv_buf + CTRL_OFF1 + sizeof(UrmaMessageHead));
     pages[0].addr = 0x100000;
     pages[0].size = 5000;
@@ -1253,6 +1255,55 @@ TEST_F(UrmaDataRxTest, IssueReadRequestAllocatesBlocksBuildsWrsAndPosts)
     dedicated = nullptr; /* 释放 wrapper, 物理 dummy 剩测试自持的一份引用 */
     free(rawJetty);
     UrmaApi::urma_post_jetty_send_wr_ptr = nullptr;
+}
+
+TEST_F(UrmaDataRxTest, IssueReadRequestRejectsZeroDataCount)
+{
+    auto *message = reinterpret_cast<UrmaCtrlMessage *>(g_recv_buf + CTRL_OFF1);
+    message->head.data_count = 0;
+    message->head.message_size = static_cast<uint16_t>(UrmaSetting::URMA_SND_BUFF_ALLOC_UNIT);
+
+    UrmaRxOps rx(TEST_FD, 0);
+    UrmaRxOps::DataSlot slot;
+    WriteImmData imm{PRE_WRITE, CTRL_OFF1 / UrmaSetting::URMA_SND_BUFF_ALLOC_UNIT};
+    /* No descriptors at all cannot describe any payload: reject before touching the allocator. */
+    EXPECT_EQ(UBS_ERROR, rx.IssueReadRequest(sock_, 1, imm.data, slot));
+    EXPECT_EQ(nullptr, slot.data_block);
+    EXPECT_EQ(nullptr, slot.wr_ctx);
+}
+
+TEST_F(UrmaDataRxTest, IssueReadRequestRejectsDescriptorArrayBeyondMessageSize)
+{
+    auto *message = reinterpret_cast<UrmaCtrlMessage *>(g_recv_buf + CTRL_OFF1);
+    message->head.data_count = 4; /* 24 + 4 * 8 = 56 > 48 */
+    message->head.message_size = static_cast<uint16_t>(sizeof(UrmaMessageHead) + 3 * sizeof(PageBufferInMessage));
+
+    UrmaRxOps rx(TEST_FD, 0);
+    UrmaRxOps::DataSlot slot;
+    WriteImmData imm{PRE_WRITE, CTRL_OFF1 / UrmaSetting::URMA_SND_BUFF_ALLOC_UNIT};
+    /* The descriptor array must fit the message the sender declared, not the whole conn-buf window:
+     * a dedicated window is the entire ring, so a window-sized counter would parse other slots. */
+    EXPECT_EQ(UBS_ERROR, rx.IssueReadRequest(sock_, 2, imm.data, slot));
+    EXPECT_EQ(nullptr, slot.data_block);
+    EXPECT_EQ(nullptr, slot.wr_ctx);
+}
+
+TEST_F(UrmaDataRxTest, IssueReadRequestCapsDescriptorArrayAtResolvedWindow)
+{
+    /* The last alloc unit leaves a 128B window while the head claims a 512B message: the tighter of
+     * (message_size, window) is the window, so an array that only fits message_size is rejected. */
+    const size_t lastOff = BUF_SIZE - UrmaSetting::URMA_SND_BUFF_ALLOC_UNIT;
+    auto *message = reinterpret_cast<UrmaCtrlMessage *>(g_recv_buf + lastOff);
+    /* 20 descriptors need 24 + 20 * 8 = 184 bytes; the head claims a 512B message. */
+    message->head.data_count = 20;
+    message->head.message_size = static_cast<uint16_t>(UrmaSetting::URMA_SND_BUFF_ALLOC_UNIT * 4U);
+
+    UrmaRxOps rx(TEST_FD, 0);
+    UrmaRxOps::DataSlot slot;
+    WriteImmData imm{PRE_WRITE, lastOff / UrmaSetting::URMA_SND_BUFF_ALLOC_UNIT};
+    EXPECT_EQ(UBS_ERROR, rx.IssueReadRequest(sock_, 3, imm.data, slot));
+    EXPECT_EQ(nullptr, slot.data_block);
+    EXPECT_EQ(nullptr, slot.wr_ctx);
 }
 
 /* ---------------- PRE_WRITE_COMPOSE slice-chain parsing ---------------- */
