@@ -17,6 +17,7 @@
 #include "urma_event_dispatch.h"
 #include "urma_readable_event_queue.h"
 #include "urma_socket.h"
+#include "under_api/dl_libc_api.h"
 
 namespace ock {
 namespace ubs {
@@ -151,7 +152,7 @@ private:
     ALWAYS_INLINE void ClearJfceHandlers() noexcept
     {
         for (auto &it : jfce_handlers_) {
-            epoll_ctl(epoll_fd_, EPOLL_CTL_DEL, it.first, nullptr);
+            LibcApi::epoll_ctl(epoll_fd_, EPOLL_CTL_DEL, it.first, nullptr);
             delete it.second;
         }
         jfce_handlers_.clear();

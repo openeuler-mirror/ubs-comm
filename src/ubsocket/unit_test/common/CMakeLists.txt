@@ -45,6 +45,11 @@ target_compile_definitions(ubsocket_epoll_test
 		UBSOCKET_UNIT_TEST
 		)
 
+target_compile_options(ubsocket_epoll_test
+		PRIVATE
+		-fno-access-control
+		)
+
 target_include_directories(ubsocket_epoll_test
 		PRIVATE
 		${UBSOCKET_BASE_DIR}/csrc/common

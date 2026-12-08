@@ -289,7 +289,7 @@ void UrmaSocket::UnInitialize() noexcept
     alive_Info_ = nullptr;
 
     if (event_fd_ >= 0) {
-        close(event_fd_);
+        LibcApi::close(event_fd_);
         event_fd_ = -1;
     }
 }

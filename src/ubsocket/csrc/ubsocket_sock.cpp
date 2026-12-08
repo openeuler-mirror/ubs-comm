@@ -8,10 +8,12 @@
  * IMPLIED, INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT, MERCHANTABILITY OR FIT FOR A PARTICULAR PURPOSE.
  * See the Mulan PSL v2 for more details.
  */
+#include <fcntl.h>
 #include <netinet/in.h>
 #include <netinet/tcp.h>
 #include <cstdarg>
 #include "common/ubsocket_common_includes.h"
+#include "common/ubsocket_logger.h"
 #include "core/ubsocket_conn_reactor.h"
 #include "core/ubsocket_raw_socket.h"
 #include "core/ubsocket_data_tx.h"
@@ -20,14 +22,45 @@
 #include "include/ubsocket.h"
 
 using namespace ock::ubs;
+
+/* deferred zero-intrusion auto-init (defined in ubsocket.cpp): arms the lazy ubsocket_init on the first
+ * intercepted call. */
+void UbsocketEnsureAutoInit() noexcept;
+
+/* LD_PRELOAD 符号别名：以「未版本化」的 POSIX 原名导出 ubsocket_* 实现。
+   未版本化定义可匹配 glibc 的版本化引用（如 socket@GLIBC_2.2.5），从而完成 LD_PRELOAD 劫持。
+   不能用 .symver 打自定义版本（如 LIBUBSOCKET_1.0）：版本名与 glibc 不一致会静默回落到 libc。 */
+extern "C" {
+int socket(int domain, int type, int protocol) __attribute__((alias("ubsocket_socket"), visibility("default")));
+int listen(int fd, int backlog) __attribute__((alias("ubsocket_listen"), visibility("default")));
+int connect(int fd, const struct sockaddr *address, socklen_t address_len)
+    __attribute__((alias("ubsocket_connect"), visibility("default")));
+int close(int fd) __attribute__((alias("ubsocket_close"), visibility("default")));
+int accept(int fd, struct sockaddr *address, socklen_t *address_len)
+    __attribute__((alias("ubsocket_accept"), visibility("default")));
+int accept4(int fd, struct sockaddr *address, socklen_t *address_len, int flags)
+    __attribute__((alias("ubsocket_accept4"), visibility("default")));
+int getsockopt(int fd, int level, int optname, void *optval, socklen_t *optlen)
+    __attribute__((alias("ubsocket_getsockopt"), visibility("default")));
+ssize_t writev(int fd, const struct iovec *iov, int iovcnt)
+    __attribute__((alias("ubsocket_writev"), visibility("default")));
+ssize_t readv(int fd, const struct iovec *iov, int iovcnt)
+    __attribute__((alias("ubsocket_readv"), visibility("default")));
+ssize_t sendmsg(int fd, const struct msghdr *msg, int flags)
+    __attribute__((alias("ubsocket_sendmsg"), visibility("default")));
+ssize_t recvmsg(int fd, struct msghdr *msg, int flags)
+    __attribute__((alias("ubsocket_recvmsg"), visibility("default")));
+}
+
 UBS_API int UB_API_WRAP(socket)(int domain, int type, int protocol)
 {
-    if (GlobalSetting::UBS_NATIVE_TCP_MODE) {
+    UbsocketEnsureAutoInit();
+    if (GlobalSetting::UBS_NATIVE_TCP_MODE || !GlobalSetting::UBS_INITED) {
         return LibcApi::socket(domain, type, protocol);
     }
     int fd;
-    UBS_VLOG_TRACE("create socket with domain(%d) AF_SMC=%d.", domain, AF_SMC);
     bool useUb = domain == AF_SMC;
+    UBS_VLOG_DEBUG("socket() domain=%d AF_SMC=%d, protocol=%s", domain, AF_SMC, useUb ? "URMA" : "TCP");
     domain = useUb ? AF_INET : domain;
     fd = LibcApi::socket(domain, type, protocol);
     if (fd < 0) {
@@ -60,7 +93,8 @@ UBS_API int UB_API_WRAP(socket)(int domain, int type, int protocol)
 
 UBS_API int UB_API_WRAP(shutdown)(int fd, int how)
 {
-    if (GlobalSetting::UBS_NATIVE_TCP_MODE) {
+    UbsocketEnsureAutoInit();
+    if (GlobalSetting::UBS_NATIVE_TCP_MODE || !GlobalSetting::UBS_INITED) {
         return LibcApi::shutdown(fd, how);
     }
 
@@ -74,7 +108,8 @@ UBS_API int UB_API_WRAP(shutdown)(int fd, int how)
 
 UBS_API int UB_API_WRAP(close)(int fd)
 {
-    if (GlobalSetting::UBS_NATIVE_TCP_MODE) {
+    UbsocketEnsureAutoInit();
+    if (GlobalSetting::UBS_NATIVE_TCP_MODE || !GlobalSetting::UBS_INITED) {
         return LibcApi::close(fd);
     }
     SocketPtr sock = ArraySet<Socket>::GetInstance().GetItem(fd);
@@ -110,21 +145,19 @@ UBS_API int UB_API_WRAP(close)(int fd)
 
 UBS_API int UB_API_WRAP(accept)(int fd, struct sockaddr *address, socklen_t *address_len)
 {
-    if (GlobalSetting::UBS_NATIVE_TCP_MODE) {
+    UbsocketEnsureAutoInit();
+    if (GlobalSetting::UBS_NATIVE_TCP_MODE || !GlobalSetting::UBS_INITED) {
         return LibcApi::accept(fd, address, address_len);
     }
 
     SocketPtr sock = ArraySet<Socket>::GetInstance().GetItem(fd);
     if (sock == nullptr) {
-        if (GlobalSetting::UBS_DIRECT_IO_ENABLE) {
-            return LibcApi::accept(fd, address, address_len);
-        }
-        errno = EBADF;
-        return -1;
+        return LibcApi::accept(fd, address, address_len);
     }
     auto sockBase = RefStaticCastToRaw<SocketBase>(sock);
     int ret = sockBase->Accept(sock, address, address_len);
-    UBS_VLOG_TRACE("accept on fd(%d) is ubsocket, use ubsocket accept return %d.", fd, ret);
+    UBS_VLOG_DEBUG("accept() listen_fd=%d -> conn_fd=%d, protocol=%s", fd, ret,
+                sock->Type() == SocketProtocol::URMA ? "URMA" : "TCP");
     /* POSIX 出口：仅 UBS_ERROR（acceptor 未设置等内层异常）规范化为 -1，errno 已由内层设置 */
     if (ret == static_cast<int>(UBS_ERROR)) {
         return -1;
@@ -134,18 +167,45 @@ UBS_API int UB_API_WRAP(accept)(int fd, struct sockaddr *address, socklen_t *add
 
 UBS_API int UB_API_WRAP(accept4)(int fd, struct sockaddr *address, socklen_t *address_len, int flags)
 {
-    if (GlobalSetting::UBS_NATIVE_TCP_MODE) {
+    UbsocketEnsureAutoInit();
+    if (GlobalSetting::UBS_NATIVE_TCP_MODE || !GlobalSetting::UBS_INITED) {
         return LibcApi::accept4(fd, address, address_len, flags);
     }
 
-    return 0;
+    SocketPtr sock = ArraySet<Socket>::GetInstance().GetItem(fd);
+    if (sock == nullptr) {
+        return LibcApi::accept4(fd, address, address_len, flags);
+    }
+    auto sockBase = RefStaticCastToRaw<SocketBase>(sock);
+    int ret = sockBase->Accept(sock, address, address_len);
+    UBS_VLOG_DEBUG("accept4() listen_fd=%d -> conn_fd=%d, protocol=%s, flags=0x%x", fd, ret,
+                  sock->Type() == SocketProtocol::URMA ? "URMA" : "TCP", flags);
+    /* POSIX 出口：仅 UBS_ERROR（acceptor 未设置等内层异常）规范化为 -1，errno 已由内层设置 */
+    if (ret == static_cast<int>(UBS_ERROR)) {
+        return -1;
+    }
+    /* accept4 的 flags 需由本层补到新建 fd 上：内核 accept 出来的 fd 不继承监听 fd 的
+     * O_NONBLOCK/CLOEXEC，gRPC 等框架依赖此语义 */
+    if (ret >= 0) {
+        if ((flags & SOCK_NONBLOCK) != 0) {
+            (void)SocketConnHelper::SetNonBlocking(ret);
+        }
+        if ((flags & SOCK_CLOEXEC) != 0) {
+            const int fd_flags = LibcApi::fcntl(ret, F_GETFD);
+            if (fd_flags >= 0) {
+                (void)LibcApi::fcntl(ret, F_SETFD, fd_flags | FD_CLOEXEC);
+            }
+        }
+    }
+    return ret;
 }
 
 UBS_API int UB_API_WRAP(bind)(int fd, const struct sockaddr *addr, socklen_t addrlen)
 {
     UBS_VLOG_INFO("Binding to IP: %s, Port: %d\n", SocketConnHelper::ExtractIpFromSockAddr(addr).c_str(),
                   SocketConnHelper::ExtractPortFromSockAddr(addr));
-    if (GlobalSetting::UBS_NATIVE_TCP_MODE) {
+    UbsocketEnsureAutoInit();
+    if (GlobalSetting::UBS_NATIVE_TCP_MODE || !GlobalSetting::UBS_INITED) {
         return LibcApi::bind(fd, addr, addrlen);
     }
 
@@ -154,22 +214,20 @@ UBS_API int UB_API_WRAP(bind)(int fd, const struct sockaddr *addr, socklen_t add
 
 UBS_API int UB_API_WRAP(listen)(int fd, int backlog)
 {
-    if (GlobalSetting::UBS_NATIVE_TCP_MODE) {
+    UbsocketEnsureAutoInit();
+    if (GlobalSetting::UBS_NATIVE_TCP_MODE || !GlobalSetting::UBS_INITED) {
         return LibcApi::listen(fd, backlog);
     }
 
     SocketPtr sock = ArraySet<Socket>::GetInstance().GetItem(fd);
     if (sock == nullptr) {
-        if (GlobalSetting::UBS_DIRECT_IO_ENABLE) {
-            return LibcApi::listen(fd, backlog);
-        }
-        errno = EBADF;
-        return -1;
+        return LibcApi::listen(fd, backlog);
     }
     if (sock->Type() == SocketProtocol::TCP) {
         return LibcApi::listen(fd, backlog);
     }
     sock->create_type_ = SOCK_CREATE_TYPE_LISTEN;
+    UBS_VLOG_DEBUG("listen() fd=%d, protocol=URMA, backlog=%d", fd, backlog);
     UBHandshakeMode ubHandshakeMode = GlobalSetting::UBS_HAND_SHAKE_MODE;
     if (ubHandshakeMode == UBHandshakeMode::UB_SOCK_OPT) {
         UBS_VLOG_INFO("Enable ub handshake option\n");
@@ -197,20 +255,17 @@ UBS_API int UB_API_WRAP(listen)(int fd, int backlog)
 
 UBS_API int UB_API_WRAP(connect)(int fd, const struct sockaddr *address, socklen_t address_len)
 {
-    if (GlobalSetting::UBS_NATIVE_TCP_MODE) {
+    UbsocketEnsureAutoInit();
+    if (GlobalSetting::UBS_NATIVE_TCP_MODE || !GlobalSetting::UBS_INITED) {
         return LibcApi::connect(fd, address, address_len);
     }
     SocketPtr sock = ArraySet<Socket>::GetInstance().GetItem(fd);
     if (sock == nullptr) {
-        if (GlobalSetting::UBS_DIRECT_IO_ENABLE) {
-            return LibcApi::connect(fd, address, address_len);
-        }
-        UBS_VLOG_ERR("connect socket lookup failed, fd=%d, capacity=%u\n", fd,
-                     ArraySet<Socket>::GetInstance().Capacity());
-        errno = EBADF;
-        return -1;
+        return LibcApi::connect(fd, address, address_len);
     }
     sock->create_type_ = SOCK_CREATE_TYPE_CONNECT;
+    UBS_VLOG_DEBUG("connect() fd=%d, protocol=%s", fd,
+                  sock->Type() == SocketProtocol::URMA ? "URMA" : "TCP");
     auto sockBase = RefStaticCastToRaw<SocketBase>(sock);
 
     /* 全异步 connect 分流：仅非阻塞 fd、非 TFO、非纯 TCP。TFO 会临时切阻塞，不能污染共享 poll 线程。 */
@@ -248,41 +303,38 @@ UBS_API int UB_API_WRAP(connect)(int fd, const struct sockaddr *address, socklen
 
 UBS_API ssize_t UB_API_WRAP(readv)(int fd, const struct iovec *iov, int iovcnt)
 {
-    if (GlobalSetting::UBS_NATIVE_TCP_MODE) {
+    UbsocketEnsureAutoInit();
+    if (GlobalSetting::UBS_NATIVE_TCP_MODE || !GlobalSetting::UBS_INITED) {
         return LibcApi::readv(fd, iov, iovcnt);
     }
     SocketPtr sock = ArraySet<Socket>::GetInstance().GetItem(fd);
     if (sock == nullptr) {
-        if (GlobalSetting::UBS_DIRECT_IO_ENABLE) {
-            return LibcApi::readv(fd, iov, iovcnt);
-        }
-        errno = EBADF;
-        return -1;
+        return LibcApi::readv(fd, iov, iovcnt);
     }
+    UBS_VLOG_DEBUG("readv() fd=%d, protocol=%s", fd, sock->Type() == SocketProtocol::URMA ? "URMA" : "TCP");
     auto sockBase = RefStaticCastToRaw<SocketBase>(sock);
     return sockBase->ReadV(sock, iov, iovcnt);
 }
 
 UBS_API ssize_t UB_API_WRAP(writev)(int fd, const struct iovec *iov, int iovcnt)
 {
-    if (GlobalSetting::UBS_NATIVE_TCP_MODE) {
+    UbsocketEnsureAutoInit();
+    if (GlobalSetting::UBS_NATIVE_TCP_MODE || !GlobalSetting::UBS_INITED) {
         return LibcApi::writev(fd, iov, iovcnt);
     }
     SocketPtr sock = ArraySet<Socket>::GetInstance().GetItem(fd);
     if (sock == nullptr) {
-        if (GlobalSetting::UBS_DIRECT_IO_ENABLE) {
-            return LibcApi::writev(fd, iov, iovcnt);
-        }
-        errno = EBADF;
-        return -1;
+        return LibcApi::writev(fd, iov, iovcnt);
     }
+    UBS_VLOG_DEBUG("writev() fd=%d, protocol=%s", fd, sock->Type() == SocketProtocol::URMA ? "URMA" : "TCP");
     auto sockBase = RefStaticCastToRaw<SocketBase>(sock);
     return sockBase->WriteV(sock, iov, iovcnt);
 }
 
 UBS_API ssize_t UB_API_WRAP(send)(int fd, const void *buf, size_t len, int flags)
 {
-    if (GlobalSetting::UBS_NATIVE_TCP_MODE) {
+    UbsocketEnsureAutoInit();
+    if (GlobalSetting::UBS_NATIVE_TCP_MODE || !GlobalSetting::UBS_INITED) {
         return LibcApi::send(fd, buf, len, flags);
     }
 
@@ -305,7 +357,8 @@ UBS_API ssize_t UB_API_WRAP(send)(int fd, const void *buf, size_t len, int flags
 
 UBS_API ssize_t UB_API_WRAP(recv)(int fd, void *buf, size_t len, int flags)
 {
-    if (GlobalSetting::UBS_NATIVE_TCP_MODE) {
+    UbsocketEnsureAutoInit();
+    if (GlobalSetting::UBS_NATIVE_TCP_MODE || !GlobalSetting::UBS_INITED) {
         return LibcApi::recv(fd, buf, len, flags);
     }
 
@@ -328,7 +381,8 @@ UBS_API ssize_t UB_API_WRAP(recv)(int fd, void *buf, size_t len, int flags)
 
 UBS_API ssize_t UB_API_WRAP(read)(int fd, void *buf, size_t nbyte)
 {
-    if (GlobalSetting::UBS_NATIVE_TCP_MODE) {
+    UbsocketEnsureAutoInit();
+    if (GlobalSetting::UBS_NATIVE_TCP_MODE || !GlobalSetting::UBS_INITED) {
         return LibcApi::read(fd, buf, nbyte);
     }
 
@@ -337,7 +391,8 @@ UBS_API ssize_t UB_API_WRAP(read)(int fd, void *buf, size_t nbyte)
 
 UBS_API ssize_t UB_API_WRAP(write)(int fd, const void *buf, size_t nbyte)
 {
-    if (GlobalSetting::UBS_NATIVE_TCP_MODE) {
+    UbsocketEnsureAutoInit();
+    if (GlobalSetting::UBS_NATIVE_TCP_MODE || !GlobalSetting::UBS_INITED) {
         return LibcApi::write(fd, buf, nbyte);
     }
     return 0;
@@ -346,7 +401,8 @@ UBS_API ssize_t UB_API_WRAP(write)(int fd, const void *buf, size_t nbyte)
 UBS_API ssize_t UB_API_WRAP(sendto)(int fd, const void *buf, size_t len, int flags, const struct sockaddr *dest_addr,
                                     socklen_t addrlen)
 {
-    if (GlobalSetting::UBS_NATIVE_TCP_MODE) {
+    UbsocketEnsureAutoInit();
+    if (GlobalSetting::UBS_NATIVE_TCP_MODE || !GlobalSetting::UBS_INITED) {
         return LibcApi::sendto(fd, buf, len, flags, dest_addr, addrlen);
     }
 
@@ -356,7 +412,8 @@ UBS_API ssize_t UB_API_WRAP(sendto)(int fd, const void *buf, size_t len, int fla
 UBS_API ssize_t UB_API_WRAP(recvfrom)(int fd, void *buf, size_t len, int flags, struct sockaddr *dest_addr,
                                       socklen_t *addrlen)
 {
-    if (GlobalSetting::UBS_NATIVE_TCP_MODE) {
+    UbsocketEnsureAutoInit();
+    if (GlobalSetting::UBS_NATIVE_TCP_MODE || !GlobalSetting::UBS_INITED) {
         return LibcApi::recvfrom(fd, buf, len, flags, dest_addr, addrlen);
     }
 
@@ -365,21 +422,61 @@ UBS_API ssize_t UB_API_WRAP(recvfrom)(int fd, void *buf, size_t len, int flags, 
 
 UBS_API ssize_t UB_API_WRAP(sendmsg)(int fd, const struct msghdr *msg, int flags)
 {
-    return 0;
+    UbsocketEnsureAutoInit();
+    if (GlobalSetting::UBS_NATIVE_TCP_MODE || !GlobalSetting::UBS_INITED) {
+        return LibcApi::sendmsg(fd, msg, flags);
+    }
+
+    /* 非 ubsocket 托管 fd 透传 libc，保证其他库的 sendmsg 语义不受影响。 */
+    SocketPtr sock = ArraySet<Socket>::GetInstance().GetItem(fd);
+    if (sock == nullptr) {
+        return LibcApi::sendmsg(fd, msg, flags);
+    }
+    UBS_VLOG_DEBUG("sendmsg() fd=%d, protocol=%s", fd, sock->Type() == SocketProtocol::URMA ? "URMA" : "TCP");
+    if (msg == nullptr) {
+        errno = EFAULT;
+        return -1;
+    }
+    /* 已连接流式 socket 的 sendmsg 等价于 writev（msg_name/msg_control 为空，MSG_NOSIGNAL 等 flags 由
+     * URMA 数据面天然满足），直接复用 WriteV 单入口。 */
+    auto sockBase = RefStaticCastToRaw<SocketBase>(sock);
+    return sockBase->WriteV(sock, msg->msg_iov, static_cast<int>(msg->msg_iovlen));
 }
 
 UBS_API ssize_t UB_API_WRAP(recvmsg)(int fd, struct msghdr *msg, int flags)
 {
-    if (GlobalSetting::UBS_NATIVE_TCP_MODE) {
+    UbsocketEnsureAutoInit();
+    if (GlobalSetting::UBS_NATIVE_TCP_MODE || !GlobalSetting::UBS_INITED) {
         return LibcApi::recvmsg(fd, msg, flags);
     }
 
-    return 0;
+    /* 非 ubsocket 托管 fd 透传 libc，保证其他库的 recvmsg 语义不受影响。 */
+    SocketPtr sock = ArraySet<Socket>::GetInstance().GetItem(fd);
+    if (sock == nullptr) {
+        return LibcApi::recvmsg(fd, msg, flags);
+    }
+    UBS_VLOG_DEBUG("recvmsg() fd=%d, protocol=%s", fd, sock->Type() == SocketProtocol::URMA ? "URMA" : "TCP");
+    if (msg == nullptr) {
+        errno = EFAULT;
+        return -1;
+    }
+    /* 已连接流式 socket 的 recvmsg 等价于 readv；URMA 数据面无辅助数据（ancillary data），
+     * 故读完后清零 msg_controllen/msg_flags，模拟无 cmsg 返回的普通流读。 */
+    auto sockBase = RefStaticCastToRaw<SocketBase>(sock);
+    ssize_t ret = sockBase->ReadV(sock, msg->msg_iov, static_cast<int>(msg->msg_iovlen));
+    if (ret >= 0) {
+        if (msg->msg_control != nullptr) {
+            msg->msg_controllen = 0;
+        }
+        msg->msg_flags = 0;
+    }
+    return ret;
 }
 
 UBS_API ssize_t UB_API_WRAP(sendfile)(int out_fd, int in_fd, off_t *offset, size_t count)
 {
-    if (GlobalSetting::UBS_NATIVE_TCP_MODE) {
+    UbsocketEnsureAutoInit();
+    if (GlobalSetting::UBS_NATIVE_TCP_MODE || !GlobalSetting::UBS_INITED) {
         return LibcApi::sendfile64(out_fd, in_fd, offset, count);
     }
 
@@ -388,7 +485,8 @@ UBS_API ssize_t UB_API_WRAP(sendfile)(int out_fd, int in_fd, off_t *offset, size
 
 UBS_API ssize_t UB_API_WRAP(sendfile64)(int out_fd, int in_fd, off64_t *offset, size_t count)
 {
-    if (GlobalSetting::UBS_NATIVE_TCP_MODE) {
+    UbsocketEnsureAutoInit();
+    if (GlobalSetting::UBS_NATIVE_TCP_MODE || !GlobalSetting::UBS_INITED) {
         return LibcApi::sendfile64(out_fd, in_fd, offset, count);
     }
 
@@ -412,7 +510,8 @@ UBS_API int UB_API_WRAP(ioctl)(int fd, unsigned long request, ...)
 
 UBS_API int UB_API_WRAP(setsockopt)(int fd, int level, int optname, const void *optval, socklen_t optlen)
 {
-    if (GlobalSetting::UBS_NATIVE_TCP_MODE) {
+    UbsocketEnsureAutoInit();
+    if (GlobalSetting::UBS_NATIVE_TCP_MODE || !GlobalSetting::UBS_INITED) {
         return LibcApi::setsockopt(fd, level, optname, optval, optlen);
     }
 
@@ -435,17 +534,14 @@ UBS_API int UB_API_WRAP(setsockopt)(int fd, int level, int optname, const void *
 
 UBS_API int UB_API_WRAP(getsockopt)(int fd, int level, int optname, void *optval, socklen_t *optlen)
 {
-    if (GlobalSetting::UBS_NATIVE_TCP_MODE) {
+    UbsocketEnsureAutoInit();
+    if (GlobalSetting::UBS_NATIVE_TCP_MODE || !GlobalSetting::UBS_INITED) {
         return LibcApi::getsockopt(fd, level, optname, optval, optlen);
     }
 
     SocketPtr sock = ArraySet<Socket>::GetInstance().GetItem(fd);
     if (sock == nullptr) {
-        if (GlobalSetting::UBS_DIRECT_IO_ENABLE) {
-            return LibcApi::getsockopt(fd, level, optname, optval, optlen);
-        }
-        errno = EBADF;
-        return -1;
+        return LibcApi::getsockopt(fd, level, optname, optval, optlen);
     }
     auto sockBase = RefStaticCastToRaw<SocketBase>(sock);
 
@@ -478,5 +574,12 @@ UBS_API int UB_API_WRAP(getsockopt)(int fd, int level, int optname, void *optval
         return LibcApi::getsockopt(fd, level, optname, optval, optlen);
     }
 
-    return sockBase->GetSockOpt(fd, level, optname, optval, optlen);
+    int ret = sockBase->GetSockOpt(fd, level, optname, optval, optlen);
+    if (ret == 0 && optname == static_cast<int>(UbSocketOpt::UBS_OPT_PROTOCOL) && optval != nullptr &&
+        optlen != nullptr && *optlen >= sizeof(int)) {
+        int proto = *static_cast<int *>(optval);
+        UBS_VLOG_DEBUG("getsockopt() fd=%d, UBS_OPT_PROTOCOL=%d (%s)", fd, proto,
+                      proto == static_cast<int>(UbsocketProtocol::URMA) ? "URMA" : "other");
+    }
+    return ret;
 }

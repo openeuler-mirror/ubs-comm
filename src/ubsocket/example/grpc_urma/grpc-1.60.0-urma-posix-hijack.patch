@@ -1,0 +1,110 @@
+From: ubscomm <ubscomm@huawei.com>
+Subject: [PATCH] grpc 1.60.0: add AF_SMC socket mode for URMA over POSIX hijacking
+
+Minimal adaptation so that gRPC can transparently use URMA through
+LD_PRELOAD=libubsocket.so (POSIX interface hijacking), without linking
+libubsocket.
+
+Mechanism: ubsocket treats any socket created with domain == AF_SMC as a
+URMA socket (see ubsocket_sock.cpp: useUb = domain == AF_SMC). gRPC creates
+all of its TCP sockets (client connect + server listen) through the single
+choke point create_socket() in socket_utils_common_posix.cc. This patch
+overrides the socket domain from AF_INET to AF_SMC when the env var
+GRPC_UBSOCKET_ENABLE=1. The actual kernel socket is still AF_INET (ubsocket
+maps AF_SMC -> AF_INET internally), and the AF_INET sockaddr used by
+bind()/connect() is untouched. The data plane (sendmsg/recvmsg/epoll_*,
+also accept()) is hijacked by libubsocket.so.
+
+Why the extra v4-mapped-v6 handling is required: gRPC 1.60.0 converts IPv4
+targets to v4-mapped-v6 addresses before calling
+grpc_create_dualstack_socket_using_factory() — the client does it in
+tcp_client_posix.cc (grpc_tcp_client_prepare_fd) and the server in
+tcp_server_posix.cc (tcp_server_add_port). Without forcing such addresses
+back down to AF_INET, the socket is created as an AF_INET6 dual-stack socket
+(domain == AF_INET6), the AF_INET override in create_socket() never fires,
+and the data plane silently falls back to TCP even though the peer is IPv4.
+This is the exact symptom seen at runtime: ubsocket logs "socket() domain=2"
+(probe) and "socket() domain=10" (AF_INET6 data socket) but never "domain=43".
+
+Notes:
+- gRPC's grpc_accept4() calls accept() (not accept4()), so accepted
+  connections are registered as URMA sockets by ubsocket's hijacked accept().
+- Only IPv4 targets (native AF_INET or v4-mapped-v6) are overridden; native
+  IPv6 and custom socket factories keep native semantics.
+- DEBUG: temporary gpr_log diagnostics (prefix [UBSOCKET-PATCH]) are left in
+  to pinpoint why URMA is not activating. Remove them once the data plane is
+  confirmed on URMA.
+
+Apply with:  cd <grpc-1.60.0> && git apply grpc-1.60.0-urma-posix-hijack.patch
+
+diff --git a/src/core/lib/iomgr/socket_utils_common_posix.cc b/src/core/lib/iomgr/socket_utils_common_posix.cc
+index 199eb75..8da652b 100644
+--- a/src/core/lib/iomgr/socket_utils_common_posix.cc
++++ b/src/core/lib/iomgr/socket_utils_common_posix.cc
+@@ -50,6 +50,7 @@
+ 
+ #include "src/core/lib/address_utils/sockaddr_utils.h"
+ #include "src/core/lib/gpr/string.h"
++#include "src/core/lib/gprpp/env.h"
+ #include "src/core/lib/gprpp/crash.h"
+ #include "src/core/lib/gprpp/strerror.h"
+ #include "src/core/lib/iomgr/sockaddr.h"
+@@ -479,8 +480,37 @@ grpc_error_handle grpc_create_dualstack_socket(
+       nullptr, resolved_addr, type, protocol, dsmode, newfd);
+ }
+ 
++// AF_SMC is the Huawei SMC kernel address family (43). ubsocket treats a
++// socket created with this family as a URMA socket. Fall back to 43 for
++// build hosts whose libc headers do not expose AF_SMC.
++#ifndef AF_SMC
++#define AF_SMC 43
++#endif
++
++static gpr_once g_ubsocket_enable_once = GPR_ONCE_INIT;
++static int g_ubsocket_enable = 0;
++
++static void ubsocket_enable_init(void) {
++  auto env = grpc_core::GetEnv("GRPC_UBSOCKET_ENABLE");
++  g_ubsocket_enable = env.has_value() && *env == "1";
++  gpr_log(GPR_INFO, "[UBSOCKET-PATCH] env GRPC_UBSOCKET_ENABLE=%s -> enabled=%d",
++          env.has_value() ? env->c_str() : "(unset)", g_ubsocket_enable);
++}
++
++static int ubsocket_enabled(void) {
++  gpr_once_init(&g_ubsocket_enable_once, ubsocket_enable_init);
++  return g_ubsocket_enable;
++}
++
+ static int create_socket(grpc_socket_factory* factory, int domain, int type,
+                          int protocol) {
++  // URMA only applies to the default (no custom factory) AF_INET path. IPv6
++  // dual-stack and custom factories keep their native semantics.
++  if (factory == nullptr && domain == AF_INET && ubsocket_enabled()) {
++    domain = AF_SMC;
++  }
++  gpr_log(GPR_INFO, "[UBSOCKET-PATCH] create_socket factory=%p domain=%d enabled=%d",
++          factory, domain, ubsocket_enabled());
+   int res = (factory != nullptr)
+                 ? grpc_socket_factory_socket(factory, domain, type, protocol)
+                 : socket(domain, type, protocol);
+@@ -505,6 +535,20 @@ grpc_error_handle grpc_create_dualstack_socket_using_factory(
+   const grpc_sockaddr* addr =
+       reinterpret_cast<const grpc_sockaddr*>(resolved_addr->addr);
+   int family = addr->sa_family;
++  gpr_log(GPR_INFO,
++          "[UBSOCKET-PATCH] dualstack family=%d is_v4mapped=%d enabled=%d",
++          family, grpc_sockaddr_is_v4mapped(resolved_addr, nullptr),
++          ubsocket_enabled());
++  // gRPC maps IPv4 targets to v4-mapped-v6 addresses before reaching this
++  // function (both the client in tcp_client_posix.cc and the server in
++  // tcp_server_posix.cc). Force such addresses down to AF_INET so the
++  // socket is created with AF_SMC by create_socket() below instead of an
++  // IPv6 dual-stack socket; otherwise the data plane silently falls back
++  // to TCP for IPv4 peers.
++  if (ubsocket_enabled() && family == AF_INET6 &&
++      grpc_sockaddr_is_v4mapped(resolved_addr, nullptr)) {
++    family = AF_INET;
++  }
+   if (family == AF_INET6) {
+     if (grpc_ipv6_loopback_available()) {
+       *newfd = create_socket(factory, family, type, protocol);

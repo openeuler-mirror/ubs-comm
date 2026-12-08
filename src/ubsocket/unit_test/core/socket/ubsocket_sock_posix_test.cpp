@@ -148,6 +148,59 @@ static int MockListenSuccess(int fd, int backlog)
     return 0;
 }
 
+/* 非托管 fd 透传验证：记录 LibcApi 对应接口被调用次数，返回可区分的成功值 */
+static int g_acceptCalls = 0;
+static int g_readvCalls = 0;
+static int g_writevCalls = 0;
+static int g_getsockoptCalls = 0;
+static int g_listenCalls = 0;
+
+static int MockAcceptSuccess(int socket, struct sockaddr *address, socklen_t *address_len)
+{
+    (void)socket;
+    (void)address;
+    (void)address_len;
+    ++g_acceptCalls;
+    return TEST_FD + 1;
+}
+
+static int MockListenCount(int fd, int backlog)
+{
+    (void)fd;
+    (void)backlog;
+    ++g_listenCalls;
+    return 0;
+}
+
+static ssize_t MockReadvSuccess(int fildes, const struct iovec *iov, int iovcnt)
+{
+    (void)fildes;
+    (void)iov;
+    (void)iovcnt;
+    ++g_readvCalls;
+    return 1;
+}
+
+static ssize_t MockWritevSuccess(int fildes, const struct iovec *iov, int iovcnt)
+{
+    (void)fildes;
+    (void)iov;
+    (void)iovcnt;
+    ++g_writevCalls;
+    return 1;
+}
+
+static int MockGetsockoptSuccess(int fd, int level, int optname, void *optval, socklen_t *optlen)
+{
+    (void)fd;
+    (void)level;
+    (void)optname;
+    (void)optval;
+    (void)optlen;
+    ++g_getsockoptCalls;
+    return 0;
+}
+
 static ssize_t MockSendtoSuccess(int fd, const void *buf, size_t len, int flags, const struct sockaddr *to,
                                  socklen_t tolen)
 {
@@ -204,6 +257,8 @@ protected:
         g_closeCallCount = 0;
         GlobalSetting::UBS_SPLIT_TRACE_ENABLED = false;
         GlobalSetting::UBS_NATIVE_TCP_MODE = false;
+        /* UT 不经过 ubsocket_init, 但 socket/close/connect 等守卫含 !UBS_INITED 透传; 置 true 覆盖受管路径 */
+        GlobalSetting::UBS_INITED = true;
         GlobalSetting::UBS_DIRECT_IO_ENABLE = false;
         /* 同步建链：绕过 async 分支（其内部依赖 LibcApi::fcntl，variadic 不可 mock） */
         GlobalSetting::UBS_CONNECTS_MODE = ConnMode::SYNC;
@@ -221,6 +276,9 @@ protected:
         saved_connect_ptr_ = LibcApi::connect_ptr;
         saved_listen_ptr_ = LibcApi::listen_ptr;
         saved_sendto_ptr_ = LibcApi::sendto_ptr;
+        saved_accept_ptr_ = LibcApi::accept_ptr;
+        saved_readv_ptr_ = LibcApi::readv_ptr;
+        saved_writev_ptr_ = LibcApi::writev_ptr;
     }
 
     void TearDown() override
@@ -235,6 +293,9 @@ protected:
         LibcApi::connect_ptr = saved_connect_ptr_;
         LibcApi::listen_ptr = saved_listen_ptr_;
         LibcApi::sendto_ptr = saved_sendto_ptr_;
+        LibcApi::accept_ptr = saved_accept_ptr_;
+        LibcApi::readv_ptr = saved_readv_ptr_;
+        LibcApi::writev_ptr = saved_writev_ptr_;
     }
 
 protected:
@@ -245,6 +306,9 @@ protected:
     connect_api saved_connect_ptr_ = nullptr;
     listen_api saved_listen_ptr_ = nullptr;
     sendto_api saved_sendto_ptr_ = nullptr;
+    accept_api saved_accept_ptr_ = nullptr;
+    readv_api saved_readv_ptr_ = nullptr;
+    writev_api saved_writev_ptr_ = nullptr;
 };
 
 /* connect：内层返回 UBS_ERROR 且已设置 errno（如 urma 转换层 Convert 产物）→ 对外层返回 -1，errno 保留内层设置值 */
@@ -319,17 +383,20 @@ TEST_F(UbsocketSockPosixTest, Connect_InnerOk_ReturnsZero)
     EXPECT_EQ(0, ret);
 }
 
-/* connect：fd 未注册 → 对外层返回 -1 + EBADF（POSIX） */
-TEST_F(UbsocketSockPosixTest, Connect_NotRegisteredFd_ReturnsMinusOneEbadf)
+/* connect：fd 未注册 → 无条件透传 LibcApi::connect，返回 libc 结果（不再受 UBS_DIRECT_IO_ENABLE 门控） */
+TEST_F(UbsocketSockPosixTest, Connect_NotRegisteredFd_PassesThroughLibc)
 {
+    LibcApi::connect_ptr = MockConnectSuccess;
+    g_connectCalls = 0;
+
     struct sockaddr_in address;
     memset(&address, 0, sizeof(address));
     address.sin_family = AF_INET;
 
     errno = 0;
     int ret = UB_API_WRAP(connect)(TEST_FD, reinterpret_cast<struct sockaddr *>(&address), sizeof(address));
-    EXPECT_EQ(-1, ret);
-    EXPECT_EQ(EBADF, errno);
+    EXPECT_EQ(0, ret);
+    EXPECT_EQ(1, g_connectCalls);
 }
 
 /* socket：SocketBase::Create 返回 UBS_MALLOC_FAILED → -1 + ENOMEM */
@@ -378,13 +445,16 @@ TEST_F(UbsocketSockPosixTest, Accept_InnerOk_ReturnsFd)
     EXPECT_EQ(TEST_FD + 1, ret);
 }
 
-/* accept：fd 未注册 → 对外层返回 -1 + EBADF（POSIX） */
-TEST_F(UbsocketSockPosixTest, Accept_NotRegisteredFd_ReturnsMinusOneEbadf)
+/* accept：fd 未注册 → 无条件透传 LibcApi::accept */
+TEST_F(UbsocketSockPosixTest, Accept_NotRegisteredFd_PassesThroughLibc)
 {
+    LibcApi::accept_ptr = MockAcceptSuccess;
+    g_acceptCalls = 0;
+
     errno = 0;
     int ret = UB_API_WRAP(accept)(TEST_FD, nullptr, nullptr);
-    EXPECT_EQ(-1, ret);
-    EXPECT_EQ(EBADF, errno);
+    EXPECT_EQ(TEST_FD + 1, ret);
+    EXPECT_EQ(1, g_acceptCalls);
 }
 
 /* server listen：full_async 下 OPT 不可用不做 OPT->TFO 降级，握手模式与监听方式都保持不变 */
@@ -479,4 +549,63 @@ TEST_F(UbsocketSockPosixTest, HandshakeOpt_SyncOptUnsupported_FallsBackTfo)
     EXPECT_EQ(1, g_sendtoCalls);  /* 走了 TFO sendto(MSG_FASTOPEN) */
     EXPECT_EQ(0, g_connectCalls); /* TFO 路径不再调 connect */
     EXPECT_EQ(UBHandshakeMode::TFO, GlobalSetting::UBS_HAND_SHAKE_MODE);
+}
+
+/* listen：fd 未注册 → 无条件透传 LibcApi::listen */
+TEST_F(UbsocketSockPosixTest, Listen_NotRegisteredFd_PassesThroughLibc)
+{
+    LibcApi::listen_ptr = MockListenCount;
+    g_listenCalls = 0;
+
+    errno = 0;
+    int ret = UB_API_WRAP(listen)(TEST_FD, 128);
+    EXPECT_EQ(0, ret);
+    EXPECT_EQ(1, g_listenCalls);
+}
+
+/* readv：fd 未注册 → 无条件透传 LibcApi::readv */
+TEST_F(UbsocketSockPosixTest, Readv_NotRegisteredFd_PassesThroughLibc)
+{
+    LibcApi::readv_ptr = MockReadvSuccess;
+    g_readvCalls = 0;
+
+    struct iovec iov[1];
+    iov[0].iov_base = nullptr;
+    iov[0].iov_len = 0;
+
+    errno = 0;
+    ssize_t ret = UB_API_WRAP(readv)(TEST_FD, iov, 1);
+    EXPECT_EQ(1, ret);
+    EXPECT_EQ(1, g_readvCalls);
+}
+
+/* writev：fd 未注册 → 无条件透传 LibcApi::writev */
+TEST_F(UbsocketSockPosixTest, Writev_NotRegisteredFd_PassesThroughLibc)
+{
+    LibcApi::writev_ptr = MockWritevSuccess;
+    g_writevCalls = 0;
+
+    struct iovec iov[1];
+    iov[0].iov_base = nullptr;
+    iov[0].iov_len = 0;
+
+    errno = 0;
+    ssize_t ret = UB_API_WRAP(writev)(TEST_FD, iov, 1);
+    EXPECT_EQ(1, ret);
+    EXPECT_EQ(1, g_writevCalls);
+}
+
+/* getsockopt：fd 未注册 → 无条件透传 LibcApi::getsockopt */
+TEST_F(UbsocketSockPosixTest, Getsockopt_NotRegisteredFd_PassesThroughLibc)
+{
+    LibcApi::getsockopt_ptr = MockGetsockoptSuccess;
+    g_getsockoptCalls = 0;
+
+    int optval = 0;
+    socklen_t optlen = sizeof(optval);
+
+    errno = 0;
+    int ret = UB_API_WRAP(getsockopt)(TEST_FD, SOL_SOCKET, SO_ERROR, &optval, &optlen);
+    EXPECT_EQ(0, ret);
+    EXPECT_EQ(1, g_getsockoptCalls);
 }

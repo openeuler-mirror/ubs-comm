@@ -12,6 +12,7 @@
 #include "common/ubsocket_common_includes.h"
 #include "tx_rx/urma_data_rx_ops.h"
 #include "urma_event_dispatch.h"
+#include "under_api/dl_libc_api.h"
 
 namespace ock {
 namespace ubs {
@@ -122,7 +123,7 @@ Result UrmaEventPoll::Init() noexcept
         event_data->event.data.ptr = iter.second.Get();
         raw_event.events = EPOLLIN;
         raw_event.data.ptr = event_data;
-        auto ret = epoll_ctl(epoll_fd_, EPOLL_CTL_ADD, fd, &raw_event);
+        auto ret = LibcApi::epoll_ctl(epoll_fd_, EPOLL_CTL_ADD, fd, &raw_event);
         if (UNLIKELY(ret != 0)) {
             delete event_data;
             UBS_VLOG_ERR("urma epoll(%d) add JFCE fd(%d) failed: %s", epoll_fd_, fd, strerror(errno));
@@ -269,7 +270,7 @@ int UrmaEventPoll::EpollWait(struct epoll_event *events, int maxevents, int time
     ActiveEventPollGuard guard(this);
     uint64_t event_read_val;
     UBS_VLOG_TRACE("urma epoll wait(epfd=%d, max=%d, timeout=%d) start...", epoll_fd_, maxevents, timeout);
-    int ret = epoll_wait(epoll_fd_, events, maxevents, timeout);
+    int ret = LibcApi::epoll_wait(epoll_fd_, events, maxevents, timeout);
     if (UNLIKELY(ret < 0)) {
         return ret;
     }
@@ -610,7 +611,7 @@ int UrmaEventPoll::AddRawSocketEvent(int fd, struct epoll_event *event)
 
     raw_event.events = event->events;
     raw_event.data.ptr = event_data;
-    auto ret = epoll_ctl(epoll_fd_, EPOLL_CTL_ADD, fd, &raw_event);
+    auto ret = LibcApi::epoll_ctl(epoll_fd_, EPOLL_CTL_ADD, fd, &raw_event);
     if (UNLIKELY(ret < 0)) {
         UBS_VLOG_ERR("urma_event_poll add pure event for socket fd: %d failed: %d : %s\n", fd, errno, strerror(errno));
         delete event_data;
@@ -619,7 +620,7 @@ int UrmaEventPoll::AddRawSocketEvent(int fd, struct epoll_event *event)
 
     if (UNLIKELY(!InsertSocketEventData(fd, event_data))) {
         UBS_VLOG_ERR("urma_event_poll add pure event for socket fd: %d insert event data failed\n", fd);
-        epoll_ctl(epoll_fd_, EPOLL_CTL_DEL, fd, nullptr);
+        LibcApi::epoll_ctl(epoll_fd_, EPOLL_CTL_DEL, fd, nullptr);
         delete event_data;
         return -1;
     }
@@ -639,7 +640,7 @@ int UrmaEventPoll::ModRawSocketEvent(int fd, struct epoll_event *event)
     struct epoll_event raw_event {};
     raw_event.events = event->events;
     raw_event.data.ptr = event_data;
-    auto ret = epoll_ctl(epoll_fd_, EPOLL_CTL_MOD, fd, &raw_event);
+    auto ret = LibcApi::epoll_ctl(epoll_fd_, EPOLL_CTL_MOD, fd, &raw_event);
     if (UNLIKELY(ret < 0)) {
         UBS_VLOG_ERR("urma_event_poll EpollCtlMod(socket:%d) failed: %d : %s\n", fd, errno, strerror(errno));
         return -1;
@@ -655,7 +656,7 @@ int UrmaEventPoll::DelRawSocketEvent(int fd)
         errno = ENOENT;
         return -1;
     }
-    auto ret = epoll_ctl(epoll_fd_, EPOLL_CTL_DEL, fd, nullptr);
+    auto ret = LibcApi::epoll_ctl(epoll_fd_, EPOLL_CTL_DEL, fd, nullptr);
     if (UNLIKELY(ret < 0)) {
         UBS_VLOG_ERR("urma_event_poll del pure event for socket: %d failed: %d : %s\n", fd, errno, strerror(errno));
         return -1;
@@ -678,7 +679,7 @@ int UrmaEventPoll::AddUrmaSocketEvent(UrmaSocketPtr &socket, struct epoll_event 
     raw_event.data.ptr = event_data;
     UBS_VLOG_TRACE("real epoll(%d) add(fd=%d, event=0x%x, data=%lx)", epoll_fd_, socket->event_fd_, raw_event.events,
                    raw_event.data);
-    auto ret = epoll_ctl(epoll_fd_, EPOLL_CTL_ADD, socket->event_fd_, &raw_event);
+    auto ret = LibcApi::epoll_ctl(epoll_fd_, EPOLL_CTL_ADD, socket->event_fd_, &raw_event);
     if (UNLIKELY(ret < 0)) {
         UBS_VLOG_ERR("urma_event_poll add pure event for socket fd: %d, event fd: %d failed: %d : %s",
                      socket->raw_socket_, socket->event_fd_, errno, strerror(errno));
@@ -689,7 +690,7 @@ int UrmaEventPoll::AddUrmaSocketEvent(UrmaSocketPtr &socket, struct epoll_event 
     if (UNLIKELY(!InsertSocketEventData(socket->raw_socket_, event_data))) {
         UBS_VLOG_ERR("urma_event_poll add pure event for socket fd: %d, event fd: %d insert event data failed",
                      socket->raw_socket_, socket->event_fd_);
-        epoll_ctl(epoll_fd_, EPOLL_CTL_DEL, socket->event_fd_, nullptr);
+        LibcApi::epoll_ctl(epoll_fd_, EPOLL_CTL_DEL, socket->event_fd_, nullptr);
         delete event_data;
         return -1;
     }
@@ -716,7 +717,7 @@ int UrmaEventPoll::ModUrmaSocketEvent(UrmaSocketPtr &socket, struct epoll_event 
     event_data->event = *event;
     UBS_VLOG_TRACE("real epoll(%d) mod(fd=%d, event=0x%x, data=%lx)", epoll_fd_, socket->event_fd_, raw_event.events,
                    raw_event.data);
-    auto ret = epoll_ctl(epoll_fd_, EPOLL_CTL_MOD, socket->event_fd_, &raw_event);
+    auto ret = LibcApi::epoll_ctl(epoll_fd_, EPOLL_CTL_MOD, socket->event_fd_, &raw_event);
     if (UNLIKELY(ret < 0)) {
         UBS_VLOG_ERR("urma_event_poll EpollCtlMod(socket:%d, event fd: %d) failed: %d : %s\n", socket->raw_socket_,
                      socket->event_fd_, errno, strerror(errno));
@@ -740,7 +741,7 @@ int UrmaEventPoll::DelUrmaSocketEvent(UrmaSocketPtr &socket)
         socket->SetReadableNotifier(nullptr);
     }
     UBS_VLOG_TRACE("real epoll(%d) del(fd=%d, event=0x%x, data=%lx)", epoll_fd_, socket->event_fd_);
-    auto ret = epoll_ctl(epoll_fd_, EPOLL_CTL_DEL, socket->event_fd_, nullptr);
+    auto ret = LibcApi::epoll_ctl(epoll_fd_, EPOLL_CTL_DEL, socket->event_fd_, nullptr);
     if (UNLIKELY(ret < 0)) {
         UBS_VLOG_ERR("urma_event_poll del urma event for socket: %d, event fd: %d failed: %d : %s\n",
                      socket->raw_socket_, socket->event_fd_, errno, strerror(errno));
