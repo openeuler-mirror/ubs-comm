@@ -142,7 +142,7 @@ ssize_t UrmaTxOps::WriteVOnce(const SocketPtr &sock, const struct iovec *iov, in
     const ssize_t ret = executor.Execute(sock, plan, flags, credit_denied);
 
     if (ret > 0) {
-        if (UNLIKELY(urma_sock->TracksTxAck())) {
+        if (UrmaSetting::UBS_TX_ACK_TIMEOUT_MS != 0) {
             urma_sock->RecordLastTxTime();
         }
         urma_sock->GetStatistics().UpdateStats(StatCounters::TX_BYTE_COUNT, ret);

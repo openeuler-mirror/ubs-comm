@@ -49,6 +49,36 @@ TEST_F(TestUrmaPeriodicManager, EarlyAckConsumesPrecount)
     EXPECT_GT(socket_->tx_ack_timer_.tx_ack_time_.load(), 0U);
 }
 
+TEST_F(TestUrmaPeriodicManager, AcceptedSocketTimesOutWithoutRecordingBrokenConn)
+{
+    socket_->create_type_ = SOCK_CREATE_TYPE_ACCEPT;
+    socket_->SetPeerAddrId(11);
+    socket_->SetConnId(22);
+    auto &timer = socket_->tx_ack_timer_;
+    ASSERT_EQ(URMA_SUCCESS, socket_->PostTrackedData([] { return URMA_SUCCESS; }));
+    ASSERT_EQ(1U, timer.tx_inflight_count_.load());
+    socket_->OnDataAck();
+    EXPECT_EQ(0U, timer.tx_inflight_count_.load());
+
+    ASSERT_EQ(URMA_SUCCESS, socket_->PostTrackedData([] { return URMA_SUCCESS; }));
+    const auto expired = ubsocket_get_timeNs() - 2 * UBSOCKET_MS_TO_NS;
+    timer.tx_last_time_.store(expired);
+    timer.tx_ack_time_.store(expired);
+    timer.tx_timer_added_.store(true);
+    socket_->IncreaseRef();
+
+    PeriodicManager manager;
+    manager.timeout_ms_ = 1;
+    UrmaSocket *active = socket_.Get();
+    EXPECT_EQ(nullptr, manager.Scan(active));
+    EXPECT_EQ(nullptr, active);
+    EXPECT_EQ(SOCK_STAT_BROKEN, socket_->State());
+
+    auto &backend = UrmaBackend::Instance();
+    EXPECT_EQ(0U, backend.TakeBrokenConnId(socket_->GetPeerAddrId()));
+    backend.EraseBrokenConn(socket_->GetPeerAddrId());
+}
+
 TEST_F(TestUrmaPeriodicManager, FailedPostRollsBackWithoutAckProgress)
 {
     auto &timer = socket_->tx_ack_timer_;
