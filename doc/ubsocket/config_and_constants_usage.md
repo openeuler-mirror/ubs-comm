@@ -21,7 +21,7 @@
 | `UBS_BUF_DIRECT_INIT_SIZE_MB` | uint32_t | 64 (MB) | [1, 65535] | URMA 缓冲 buffer 初始化大小（MB）；共享 Jetty 且 `UBS_CONN_SHARED_BUF_ENABLE=1` 时可能被改写 | 是 | `UBS_BUF_DIRECT_INIT_SIZE_MB` | `ubsocket_ub_buf_direct_init_size_mb` | — |
 | `UBS_BUF_SHRINK_ENABLE` | bool | 1 | 0 / 1 | 是否启用 URMA buffer 池收缩，开发调试项 | 是 | `UBS_BUF_SHRINK_ENABLE` | — | — |
 | `UBS_CONNECTS_BUF_DEFAULT_KB` | uint32_t | 64 | 4-256，且必须为 2 的幂（非 2 的幂向下取整，如 200→128） | 收发缓冲环默认大小 KB（原 SEND/RECV 两常数归一，经握手报文上报）；brpc 场景下 gflag 默认值 128 覆盖库默认值 | 是 | `UBS_CONNECTS_BUF_DEFAULT_KB` | `ubsocket_connects_buf_default_kb` | — |
-| `UBS_CONN_SHARED_BUF_ENABLE` | bool | 1 | 0 / 1 | 是否跨连接共享 connects 收发缓冲；与共享 Jetty 同时开启时可能改写 `UBS_BUF_DIRECT_INIT_SIZE_MB` | 是 | `UBS_CONN_SHARED_BUF_ENABLE` | `ubsocket_connects_buf_shared_enable` | — |
+| `UBS_CONN_SHARED_BUF_ENABLE` | bool | 1 | 0 / 1 | 是否跨连接共享 connects 收发缓冲；与共享 Jetty 同时开启时可能改写 `UBS_BUF_DIRECT_INIT_SIZE_MB` | 是 | `UBS_CONN_SHARED_BUF_ENABLE` | `ubsocket_conn_shared_buf_enable` | — |
 | `UBS_TX_PLAN_MODE` | std::string | "auto" | "threshold" / "merge" / "compose" / "auto" | 发送计划（tx plan builder）选择策略：threshold=阈值分批（小包内联、大包走 PRE_WRITE）；merge=按 mini block 合并后走大IO（实验特性）；compose=单条消息混合内联小IO与 PageBuffer 大IO；auto=按 iov 尺寸分布自动选择。固定值模式下不再按分布调整，开发调试项 | 是 | `UBS_TX_PLAN_MODE` | — | — |
 | `UBS_INLINE_DATA_THRESHOLD` | uint32_t | 6144 | 256-8192 | 大小包派发预算（字节，含 24B 消息头）：单笔 writev 总量 ≤ (值−24) 走 inline（WRITE_IN_BAND），否则走大包路径；默认 6144−24=6120；仅本端策略，无需两端一致 | 是 | `UBS_INLINE_DATA_THRESHOLD` | `ubsocket_inline_data_threshold` | — |
 | `UBS_WRITE_LARGE_THRESHOLD` | uint32_t | 64 | 0-1024 | 单次writev发送中大iovec分批发送，该值限制每批大iovec数量；0表示逐个flush | 是 | `UBS_WRITE_LARGE_THRESHOLD` | `ubsocket_write_large_threshold` | — |
