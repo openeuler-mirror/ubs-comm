@@ -37,6 +37,7 @@ struct FixedAllocatorOptions {
     uint16_t init_direct_block_count = 1;            /* how many blocks expand for direct pool */
     uint32_t mini_block_size_kb = 8;                 /* size of one mini block */
     bool async_expand = false;                       /* expand in dedicated thread */
+    bool direct_async_expand = true;                /* direct pool only; false = expand on demand (sync) */
     float async_expand_threshold = 0.8;              /* expand memory when the threshold reached */
     BlockExpandCallback expanded_callback = nullptr; /* expand call back for register to NIC */
 
@@ -104,7 +105,8 @@ inline std::ostream &operator<<(std::ostream &os, const FixedAllocatorOptions &o
     os << "FixedAllocatorOptions [pool_space_start_tb: " << o.pool_space_start_tb
        << ", pool_space_size_gb: " << o.pool_space_size_gb << ", block_size_mb: " << o.block_size_mb
        << ", init_block_count: " << o.init_block_count << ", init_direct_block_count: " << o.init_direct_block_count
-       << ", mini_block_size_kb: " << o.mini_block_size_kb
+       << ", mini_block_size_kb: " << o.mini_block_size_kb << ", async_expand: " << (o.async_expand ? 1 : 0)
+       << ", direct_async_expand: " << (o.direct_async_expand ? 1 : 0)
        << ", expanded_callback: " << (o.expanded_callback == nullptr ? 0 : 1) << "]";
     return os;
 }

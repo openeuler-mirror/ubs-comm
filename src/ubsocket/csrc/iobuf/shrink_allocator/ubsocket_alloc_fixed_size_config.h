@@ -62,6 +62,7 @@ struct FixedAllocatorOptions {
     uint16_t mini_block_size_kb = MINI_BLOCK_SIZE_KB_FALLBACK; /* Power of two. */
     uint16_t batch_size = DEFAULT_BATCH_SIZE; /* Power of two. */
     bool async_expand = false;
+    bool direct_async_expand = true;    /* Direct pool only; false = expand on demand (sync), never by threshold. */
     float async_expand_threshold = 0.8f; /* Usage threshold for async expansion. */
     BlockExpandCallback expanded_callback = nullptr;
 
@@ -88,7 +89,8 @@ inline std::ostream &operator<<(std::ostream &os, const FixedAllocatorOptions &o
        << ", init_size_mb: " << o.init_size_mb << ", init_direct_size_mb: " << o.init_direct_size_mb
        << ", init_block_count: " << o.init_block_count << ", init_direct_block_count: " << o.init_direct_block_count
        << ", mini_block_size_kb: " << o.mini_block_size_kb << ", batch_size: " << o.batch_size
-       << ", async_expand: " << (o.async_expand ? 1 : 0) << ", async_expand_threshold: " << o.async_expand_threshold
+       << ", async_expand: " << (o.async_expand ? 1 : 0) << ", direct_async_expand: " << (o.direct_async_expand ? 1 : 0)
+       << ", async_expand_threshold: " << o.async_expand_threshold
        << ", expanded_callback: " << (o.expanded_callback == nullptr ? 0 : 1)
        << ", shrink_free_ratio: " << o.shrink_free_ratio << ", shrink_min_free_blocks: " << o.shrink_min_free_blocks
        << ", shrink_min_resident_mini_blocks: " << o.shrink_min_resident_mini_blocks

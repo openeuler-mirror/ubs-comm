@@ -69,6 +69,7 @@ bool DfxDumper::CollectImpl(FixedGlobalCache &gc, FixedPoolDumpData &out) noexce
         out.blockBytes = blockBytes;
         out.expandThreshold = gc.options_.async_expand_threshold;
         out.asyncExpand = gc.options_.async_expand;
+        out.directAsyncExpand = gc.direct_async_expand_enable_;
         out.shrinkMinFreeBlocks = gc.options_.shrink_min_free_blocks;
         out.shrinkFreeRatio = gc.options_.shrink_free_ratio;
         out.shrinkDecayMs = gc.options_.shrink_decay_ms;
@@ -284,7 +285,7 @@ void DfxDumper::FormatImpl(const FixedPoolDumpData &data, std::ostream &ostreamR
     (void)std::snprintf(threshold, sizeof(threshold), "%.2f", data.expandThreshold * PERCENT_BASE);
     os << "[watermark] expand(mini): usage=" << miniUsage << "% (threshold=" << threshold
        << "%, async=" << (data.asyncExpand ? 1 : 0) << ") | expand(direct): usage=" << dirUsage
-       << "% (threshold=" << threshold << "%)\n";
+       << "% (threshold=" << threshold << "%, async=" << (data.directAsyncExpand ? 1 : 0) << ")\n";
     DfxFormatShrinkWatermark(os, "mini", snap.miniResident, snap.miniUsed, snap.miniMinResident,
                              data.shrinkMinFreeBlocks, data.shrinkFreeRatio);
     DfxFormatShrinkWatermark(os, "direct", snap.dirResident, snap.dirUsed, snap.dirMinResident,

@@ -53,6 +53,7 @@ Result UrmaIoBufferPool::init_shrink(const UrmaContextPoolPtr &ctxPool) noexcept
     options.init_direct_size_mb = static_cast<uint32_t>(options_.init_direct_block_count) * options_.block_size_mb;
     options.mini_block_size_kb = options_.mini_block_size_kb;
     options.async_expand = options_.async_expand;
+    options.direct_async_expand = options_.direct_async_expand;
     options.async_expand_threshold = options_.async_expand_threshold;
     options.expanded_callback = [this, ctxPool](uintptr_t address, uint64_t size, uint32_t flag) {
         return flag == shrink_allocator::ADD ? register_shrink_mem(ctxPool, address, size) :

@@ -71,7 +71,7 @@ int epoll_wait(int epfd, struct epoll_event *events, int maxevents, int timeout)
 | UBS_BUF_DIRECT_INIT_SIZE_MB          | URMA 缓冲 buffer 初始化大小（MB）；默认值由共享 buf 开关 `UBS_CONN_SHARED_BUF_ENABLE` 决定                     | [1, 65535]；共享 Jetty 且 `UBS_CONN_SHARED_BUF_ENABLE=1` 时可能被改写                                                                                                 | 64                | 否                                  |
 | UBS_BUF_POOL_SPACE_SIZE              | URMA buffer 池总空间（GB）；不限 QPS 场景需适当调大     | [2, 32]                                                                                                                                                                | 3                 | 否                                  |
 | UBS_BUF_SHRINK_ENABLE                | 是否启用 URMA buffer 池收缩。开发调试项。                           | 0 关闭，1 开启                                                                                                                                                           | 1                 | 否                                  |
-| UBS_CONN_SHARED_BUF_ENABLE       | 是否跨连接共享 connects 收发缓冲                        | 0 关闭，1 开启；与共享 Jetty 同时开启时可能改写 `UBS_BUF_DIRECT_INIT_SIZE_MB`                                                                                              | 1                 | 否                                  |
+| UBS_CONN_SHARED_BUF_ENABLE       | 是否跨连接共享 connects 收发缓冲                        | 0 关闭，1 开启；与共享 Jetty 同时开启时可能改写 `UBS_BUF_DIRECT_INIT_SIZE_MB`，此时 direct 池关闭异步扩容（见下方说明）                                                                                              | 1                 | 否                                  |
 | UBS_STAT_EXPORT_ENABLE | 是否开启后台周期 stat 采集和落盘 | true, false | false | 否 |
 | UBS_STAT_INTERVAL                  | 后台每轮 stat 采集和落盘完成后的等待时间（秒）                                 | [1, 300]                                                                                                                                                                | 120               | 否                                  |
 | UBS_STAT_FILE_PATH             | stat JSON 和 TXT 共用的落盘目录，路径长度为 1～512 字节                    | [1, 512]                                                                                                                                                                | /tmp/ubsocket/log | 否                                  |
@@ -126,6 +126,7 @@ int epoll_wait(int epfd, struct epoll_event *events, int maxevents, int timeout)
 > - 裸设备相关配置项的范围和限制：`UBS_DEV_NAME`须为本机已存在的udma裸设备名；`UBS_DEV_EID_INDEX`取值范围为[0, 256]，且不能超出该设备通过`urma_admin show`查询到的实际EID个数。
 > - 裸设备（普通udma设备）的配置依赖于实际组网连线：`UBS_DEV_NAME`、`UBS_DEV_EID_INDEX`等配置项的取值并非任意，必须与本机和对端设备的实际物理连线情况一致。配置前需通过`urma_admin show`确认各设备的名称、EID及端口连接状态（端口须为`up`），并确保通信两端所配置的设备/EID之间物理链路可达；若配置的设备与实际连线不匹配，将导致建链失败或降级为TCP。组网连线调整后，相关配置需同步更新。
 > - 不限 QPS 场景下，`UBS_BUF_INIT_SIZE_MB` 与 `UBS_BUF_POOL_SPACE_SIZE` 需按负载适当调大，避免内存池不足。
+> - direct 池异步扩容由单双边与共享 buf 开关共同决定：`UBS_CONN_SHARED_BUF_ENABLE=1` 且 `UBS_JETTY_POOL_MODE=shared`（双边共享 conn-buf）时，arena 在启动时一次性划走 direct 池全部块，之后不再有 per-connection 的 direct 申请，因此 direct 池关闭异步（阈值触发）扩容，不会因为“块被申请光”而扩容；只有某次 direct 申请确实无法满足时才同步扩容。`UBS_CONN_SHARED_BUF_ENABLE=0` 或 `UBS_JETTY_POOL_MODE=dedicated`（单边独享 conn-buf）时，每条连接从 direct 池申请收发环，direct 池保持异步扩容。mini 池的异步扩容不受影响。
 
 参考如下命令进行环境变量配置即可。
 
