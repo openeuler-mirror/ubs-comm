@@ -162,15 +162,6 @@ TEST_F(UrmaAcceptorOpsTest, PrepareConnect_ReturnsOk)
     EXPECT_EQ(UBS_OK, ret);
 }
 
-TEST_F(UrmaAcceptorOpsTest, ValidateProtocol_ReturnsZero)
-{
-    UrmaAcceptorOps ops(TEST_FD);
-    uint64_t protocol = 0;
-    ssize_t recv_size = 0;
-    int ret = ops.ValidateProtocol(TEST_FD, protocol, recv_size);
-    EXPECT_EQ(0, ret);
-}
-
 TEST_F(UrmaAcceptorOpsTest, Negotiate_NullSocket_ReturnsInvalidParam)
 {
     UrmaAcceptorOps ops(TEST_FD);
@@ -440,7 +431,6 @@ protected:
         acceptor_.reset();
         GlobalMockObject::verify();
         GlobalSetting::UBS_CONNECTS_MODE = savedMode_;
-        GlobalSetting::UBS_HAND_SHAKE_MODE = savedHandshake_;
         UrmaAcceptorWakeupTest::TearDown();
         if (tcpListener_ >= 0) {
             (void)close(tcpListener_);
@@ -466,7 +456,6 @@ protected:
     }
 
     const ConnMode savedMode_ = GlobalSetting::UBS_CONNECTS_MODE;
-    const UBHandshakeMode savedHandshake_ = GlobalSetting::UBS_HAND_SHAKE_MODE;
     int tcpListener_ = -1;
     std::unique_ptr<Acceptor> acceptor_;
 };
@@ -475,8 +464,7 @@ TEST_P(UrmaAsyncAcceptDrainTest, DrainsListenerWithoutHandshakeWakeups)
 {
     constexpr int connectionCount = 3;
     GlobalSetting::UBS_CONNECTS_MODE = GetParam();
-    GlobalSetting::UBS_HAND_SHAKE_MODE = UBHandshakeMode::TFO;
-    // Peers close without sending a TFO preamble, so handshakes cannot wake the listener.
+    // Peers close without sending handshake data, so handshakes cannot wake the listener.
     MOCKER_CPP(&SocketConnHelper::IsUbsConnection).stubs().will(returnValue(true));
     if (GetParam() == ConnMode::FULL_ASYNC) {
         ASSERT_EQ(UBS_OK, ConnDispatcher::Instance().Start(1));
@@ -585,93 +573,4 @@ TEST_F(UrmaAcceptorWakeupTest, InitWakeupEvent_EventPollMissing_FailsThenRetries
         EXPECT_TRUE(acc->InitWakeupEvent());
         EXPECT_EQ(1, poll_->WakeupCallbackCount());
     }
-}
-
-/* ProcessUBConnection returns false on protocol failure: a closed fd must not be enqueued or returned */
-TEST_F(UrmaAcceptorWakeupTest, ProcessUBConnection_ProtocolMismatch_ReturnsFalseAndClosesFd)
-{
-    /* UrmaAcceptorOps skips protocol checks in non-TFO mode; override ValidateProtocol to hit the mismatch branch deterministically */
-    class ProtocolMismatchOps : public UrmaAcceptorOps {
-    public:
-        explicit ProtocolMismatchOps(int listenFd) : UrmaAcceptorOps(listenFd) {}
-        int ValidateProtocol(int, uint64_t &, ssize_t &recvSize) override
-        {
-            recvSize = 1; /* positive return: protocol mismatch, caller closes and rejects */
-            return 1;
-        }
-    };
-
-    static int closed_fd = -1;
-    closed_fd = -1;
-    int fds[2] = {-1, -1};
-    ASSERT_EQ(0, socketpair(AF_UNIX, SOCK_STREAM, 0, fds));
-
-    if (LibcApi::close_ptr == nullptr) {
-        (void)LibcApi::Load();
-    }
-    auto orig_close = LibcApi::close_ptr;
-    LibcApi::close_ptr = [](int fd) {
-        closed_fd = fd;
-        return 0;
-    };
-
-    {
-        auto sock = MakeRef<UrmaSocket>(listenFdA_);
-        sock->raw_socket_ = listenFdA_;
-        SocketPtr sockBase = RefConvert<UrmaSocket, Socket>(sock);
-        std::unique_ptr<Acceptor> acc(new Acceptor(sockBase, new ProtocolMismatchOps(listenFdA_)));
-        sockaddr_in peer{};
-        peer.sin_family = AF_INET;
-        peer.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
-        EXPECT_FALSE(acc->ProcessUBConnection(fds[0], reinterpret_cast<const sockaddr *>(&peer)));
-        EXPECT_EQ(fds[0], closed_fd); /* fd closed by ProcessUBConnection */
-    }
-
-    LibcApi::close_ptr = orig_close;
-    (void)orig_close(fds[1]); /* fds[0] already consumed and closed */
-}
-
-/* ValidateProtocol recv failure returns -1: fd must not be treated as deliverable after skipping DoAccept */
-TEST_F(UrmaAcceptorWakeupTest, ProcessUBConnection_ProtocolReadFailure_ReturnsFalseAndClosesFd)
-{
-    class ProtocolReadFailureOps : public UrmaAcceptorOps {
-    public:
-        explicit ProtocolReadFailureOps(int listenFd) : UrmaAcceptorOps(listenFd) {}
-        int ValidateProtocol(int, uint64_t &, ssize_t &recvSize) override
-        {
-            recvSize = -1;
-            return -1;
-        }
-    };
-
-    static int closed_fd = -1;
-    closed_fd = -1;
-    int fds[2] = {-1, -1};
-    ASSERT_EQ(0, socketpair(AF_UNIX, SOCK_STREAM, 0, fds));
-
-    if (LibcApi::close_ptr == nullptr) {
-        (void)LibcApi::Load();
-    }
-    auto orig_close = LibcApi::close_ptr;
-    static int (*real_close)(int) = nullptr;
-    real_close = orig_close;
-    LibcApi::close_ptr = [](int fd) {
-        closed_fd = fd;
-        return real_close(fd);
-    };
-
-    {
-        auto sock = MakeRef<UrmaSocket>(listenFdA_);
-        sock->raw_socket_ = listenFdA_;
-        SocketPtr sockBase = RefConvert<UrmaSocket, Socket>(sock);
-        std::unique_ptr<Acceptor> acc(new Acceptor(sockBase, new ProtocolReadFailureOps(listenFdA_)));
-        sockaddr_in peer{};
-        peer.sin_family = AF_INET;
-        peer.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
-        EXPECT_FALSE(acc->ProcessUBConnection(fds[0], reinterpret_cast<const sockaddr *>(&peer)));
-        EXPECT_EQ(fds[0], closed_fd);
-    }
-
-    LibcApi::close_ptr = orig_close;
-    (void)orig_close(fds[1]);
 }

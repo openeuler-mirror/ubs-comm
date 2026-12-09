@@ -39,10 +39,7 @@ int g_connectRet = 0;
 int g_connectErrno = 0;
 int g_setsockoptRet = 0;
 int g_setsockoptErrno = 0;
-int g_getsockoptMode = 1; /* 1: ub opt=1, 2: ub opt=0, 0: fail, 3: tfo syn-data, 4: tfo no-syn-data */
-ssize_t g_sendtoRet = 4;
-int g_socketRet = 7;
-int g_dup3Ret = 0;
+int g_getsockoptMode = 1; /* 1: ub opt=1, 2: ub opt=0, 0: fail */
 int g_fcntlGetRet = 0;
 
 int MockConnect(int, const struct sockaddr *, socklen_t)
@@ -66,33 +63,10 @@ int MockGetSockOpt(int, int, int, void *optval, socklen_t *optlen)
             *optlen = sizeof(int);
             return 0;
         }
-        case 3:
-        case 4: {
-            auto *info = static_cast<struct tcp_info *>(optval);
-            memset(info, 0, sizeof(*info));
-            info->tcpi_options = (g_getsockoptMode == 3) ? TCPI_OPT_SYN_DATA : 0;
-            *optlen = sizeof(*info);
-            return 0;
-        }
         default:
             errno = ENOPROTOOPT;
             return -1;
     }
-}
-
-ssize_t MockSendTo(int, const void *, size_t, int, const struct sockaddr *, socklen_t)
-{
-    return g_sendtoRet;
-}
-
-int MockSocket(int, int, int)
-{
-    return g_socketRet;
-}
-
-int MockDup3(int, int, int)
-{
-    return g_dup3Ret;
 }
 
 int MockClose(int)
@@ -155,21 +129,6 @@ public:
     int negotiateCalls = 0;
     int createCalls = 0;
     int destroyCalls = 0;
-    ock::ubs::Result buildTfoRet = UBS_OK;
-
-protected:
-    ock::ubs::Result BuildTfoPayload(uint8_t *buf, int &bufLen, const SocketPtr &) override
-    {
-        if (buildTfoRet != UBS_OK) {
-            return buildTfoRet;
-        }
-        buf[0] = 't';
-        buf[1] = 'f';
-        buf[2] = 'o';
-        buf[3] = '!';
-        bufLen = 4;
-        return UBS_OK;
-    }
 };
 
 class TimeoutNegotiationOps : public TestConnectorOps {
@@ -201,18 +160,12 @@ protected:
         savedConnect_ = LibcApi::connect_ptr;
         savedSetsockopt_ = LibcApi::setsockopt_ptr;
         savedGetsockopt_ = LibcApi::getsockopt_ptr;
-        savedSendto_ = LibcApi::sendto_ptr;
-        savedSocket_ = LibcApi::socket_ptr;
-        savedDup3_ = LibcApi::dup3_ptr;
         savedClose_ = LibcApi::close_ptr;
         savedFcntl_ = LibcApi::fcntl_ptr;
 
         LibcApi::connect_ptr = MockConnect;
         LibcApi::setsockopt_ptr = MockSetSockOpt;
         LibcApi::getsockopt_ptr = MockGetSockOpt;
-        LibcApi::sendto_ptr = MockSendTo;
-        LibcApi::socket_ptr = MockSocket;
-        LibcApi::dup3_ptr = MockDup3;
         LibcApi::close_ptr = MockClose;
         LibcApi::fcntl_ptr = MockFcntlVariadic;
 
@@ -221,13 +174,9 @@ protected:
         g_setsockoptRet = 0;
         g_setsockoptErrno = 0;
         g_getsockoptMode = 1;
-        g_sendtoRet = 4;
-        g_socketRet = 7;
-        g_dup3Ret = 0;
         g_fcntlGetRet = 0;
 
         GlobalSetting::UBS_SPLIT_TRACE_ENABLED = false;
-        GlobalSetting::UBS_HAND_SHAKE_MODE = UBHandshakeMode::UB_SOCK_OPT;
     }
 
     void TearDown() override
@@ -236,13 +185,9 @@ protected:
         LibcApi::connect_ptr = savedConnect_;
         LibcApi::setsockopt_ptr = savedSetsockopt_;
         LibcApi::getsockopt_ptr = savedGetsockopt_;
-        LibcApi::sendto_ptr = savedSendto_;
-        LibcApi::socket_ptr = savedSocket_;
-        LibcApi::dup3_ptr = savedDup3_;
         LibcApi::close_ptr = savedClose_;
         LibcApi::fcntl_ptr = savedFcntl_;
         ArraySet<Socket>::GetInstance().ReleaseAll();
-        GlobalSetting::UBS_HAND_SHAKE_MODE = UBHandshakeMode::UB_SOCK_OPT;
         GlobalSetting::UBS_CONNECTS_MODE = ConnMode::FULL_ASYNC;
     }
 
@@ -255,9 +200,6 @@ protected:
     connect_api savedConnect_ = nullptr;
     setsockopt_api savedSetsockopt_ = nullptr;
     getsockopt_api savedGetsockopt_ = nullptr;
-    sendto_api savedSendto_ = nullptr;
-    socket_api savedSocket_ = nullptr;
-    dup3_api savedDup3_ = nullptr;
     close_api savedClose_ = nullptr;
     fcntl_api savedFcntl_ = nullptr;
 };
@@ -394,18 +336,6 @@ TEST_F(UbsocketSocketConnectorTest, IsClientFalseForServerSideInfo)
     EXPECT_EQ(0, ops->conn_info.type_fd);
 }
 
-TEST_F(UbsocketSocketConnectorTest, DoTcpConnectUnsupportedModeCallsLibcConnect)
-{
-    auto sock = MakeSock();
-    sock->State(SOCK_STAT_RAW_ESTABLISHED);
-    auto ops = MakeRef<TestConnectorOps>();
-    ops->raw_fd_ = TEST_FD;
-    GlobalSetting::UBS_HAND_SHAKE_MODE = static_cast<UBHandshakeMode>(0xFF);
-    struct sockaddr_in addr = MakeSockAddrV4();
-
-    EXPECT_EQ(UBS_OK, ops->DoTcpConnect(TEST_FD, reinterpret_cast<sockaddr *>(&addr), sizeof(addr), sock));
-}
-
 TEST_F(UbsocketSocketConnectorTest, DoTcpConnectUbsOptSuccess)
 {
     auto sock = MakeSock();
@@ -415,23 +345,6 @@ TEST_F(UbsocketSocketConnectorTest, DoTcpConnectUbsOptSuccess)
     struct sockaddr_in addr = MakeSockAddrV4();
 
     EXPECT_EQ(UBS_OK, ops->DoTcpConnect(TEST_FD, reinterpret_cast<sockaddr *>(&addr), sizeof(addr), sock));
-}
-
-TEST_F(UbsocketSocketConnectorTest, DoTcpConnectUbsOptUnsupportedFallsBackToTfo)
-{
-    auto sock = MakeSock();
-    sock->State(SOCK_STAT_RAW_ESTABLISHED);
-    auto ops = MakeRef<TestConnectorOps>();
-    ops->raw_fd_ = TEST_FD;
-    /* OPT->TFO 回退只在非 full_async 档位发生 */
-    GlobalSetting::UBS_CONNECTS_MODE = ConnMode::SYNC;
-    g_setsockoptRet = -1;
-    g_setsockoptErrno = ENOPROTOOPT;
-    g_getsockoptMode = 3; /* tfo cookie present */
-    struct sockaddr_in addr = MakeSockAddrV4();
-
-    EXPECT_EQ(UBS_OK, ops->DoTcpConnect(TEST_FD, reinterpret_cast<sockaddr *>(&addr), sizeof(addr), sock));
-    EXPECT_EQ(UBHandshakeMode::TFO, GlobalSetting::UBS_HAND_SHAKE_MODE);
 }
 
 TEST_F(UbsocketSocketConnectorTest, DoTcpConnectInProgressIsTreatedAsSuccess)
@@ -460,54 +373,4 @@ TEST_F(UbsocketSocketConnectorTest, DoTcpConnectEisconnProceedsAndOtherErrorRetu
 
     g_connectErrno = ECONNREFUSED;
     EXPECT_EQ(-1, ops->DoTcpConnect(TEST_FD, reinterpret_cast<sockaddr *>(&addr), sizeof(addr), sock));
-}
-
-TEST_F(UbsocketSocketConnectorTest, DoConnectViaTfoBuildPayloadFailure)
-{
-    auto sock = MakeSock();
-    auto ops = MakeRef<TestConnectorOps>();
-    ops->raw_fd_ = TEST_FD;
-    ops->buildTfoRet = UBS_ERROR;
-    GlobalSetting::UBS_HAND_SHAKE_MODE = UBHandshakeMode::TFO;
-    struct sockaddr_in addr = MakeSockAddrV4();
-
-    EXPECT_EQ(UBS_ERROR, ops->DoConnectViaTfo(sock, reinterpret_cast<sockaddr *>(&addr), sizeof(addr)));
-}
-
-TEST_F(UbsocketSocketConnectorTest, DoConnectViaTfoSuccessAndNonBlockingRestore)
-{
-    auto sock = MakeSock();
-    auto ops = MakeRef<TestConnectorOps>();
-    ops->raw_fd_ = TEST_FD;
-    GlobalSetting::UBS_HAND_SHAKE_MODE = UBHandshakeMode::TFO;
-    g_fcntlGetRet = O_NONBLOCK;
-    g_getsockoptMode = 3;
-    struct sockaddr_in addr = MakeSockAddrV4();
-
-    EXPECT_EQ(UBS_OK, ops->DoConnectViaTfo(sock, reinterpret_cast<sockaddr *>(&addr), sizeof(addr)));
-}
-
-TEST_F(UbsocketSocketConnectorTest, DoConnectViaTfoRetriesWithoutCookie)
-{
-    /* production calls the global dup3(), not the LibcApi pointer wrapper */
-    MOCKER(::dup3).stubs().will(invoke(MockDup3));
-
-    auto sock = MakeSock();
-    auto ops = MakeRef<TestConnectorOps>();
-    ops->raw_fd_ = TEST_FD;
-    GlobalSetting::UBS_HAND_SHAKE_MODE = UBHandshakeMode::TFO;
-    g_getsockoptMode = 4; /* no syn-data: recreate the syn packet on a temp fd */
-    g_sendtoRet = 4;
-    g_socketRet = 7;
-    g_dup3Ret = 0;
-    struct sockaddr_in addr = MakeSockAddrV4();
-
-    EXPECT_EQ(UBS_OK, ops->DoConnectViaTfo(sock, reinterpret_cast<sockaddr *>(&addr), sizeof(addr)));
-
-    g_dup3Ret = -1;
-    EXPECT_EQ(UBS_ERROR, ops->DoConnectViaTfo(sock, reinterpret_cast<sockaddr *>(&addr), sizeof(addr)));
-
-    g_dup3Ret = 0;
-    g_sendtoRet = -1;
-    EXPECT_EQ(UBS_ERROR, ops->DoConnectViaTfo(sock, reinterpret_cast<sockaddr *>(&addr), sizeof(addr)));
 }

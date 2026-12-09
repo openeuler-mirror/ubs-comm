@@ -79,7 +79,6 @@ int epoll_wait(int epfd, struct epoll_event *events, int maxevents, int timeout)
 | UBS_PROF_MODE | profiling 打点模式：fast=高性能 7 字段；ext=含百分位统计 11 字段 | fast, ext | fast | 否 |
 | UBS_PROF_DUMP_INTERVAL_MIN | profiling 打点数据 dump 周期（分钟） | [1, 5] | 1 | 否 |
 | UBS_PROF_DUMP_FILE_PATH | profiling 打点数据输出路径，长度 1～512 字节 | [1, 512] | /tmp/ubsocket/profiling | 否 |
-| UBS_OPT_LINK_HANDSHAKE_ENABLE        | UB 通信建链握手模式：true=UB 优化链路握手，false=TFO 握手                      | false, true                                                                                                                                                             | true              | 否                                  |
 | UBS_CONNECTS_MODE | 建链模式（server/client 共用一档）：sync=两侧同步建链；half_async=server 半异步线程池（client 不支持半异步，回退同步）；full_async=server 全异步 reactor + client 全异步 connect | sync\|half_async\|full_async | full_async | 否 |
 | UBS_CONNECTS_POLL_THREAD_NUM | 统一建链线程数，半异步线程池与全异步建链分发器共用 | [1, 4294967295] | 1 | 否 |
 | UBS_TX_PLAN_MODE | 发送计划（tx plan builder）选择策略：threshold=阈值分批（小包内联、大包走 PRE_WRITE）；merge=按 mini block 合并后走大IO；compose=单条消息混合内联小IO与 PageBuffer 大IO；auto=按 iov 尺寸分布自动选择。固定值模式下不再按分布调整。开发调试项。 | threshold\|merge\|compose\|auto | auto | 否 |

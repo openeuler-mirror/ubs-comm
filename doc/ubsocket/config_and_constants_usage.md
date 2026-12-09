@@ -61,7 +61,6 @@
 | `UBS_PROF_MODE` | std::string | "fast" | fast/ext | 打点模式（fast 高性能 7 字段, ext 含百分位 11 字段） | 是 | `UBS_PROF_MODE` | `ubsocket_prof_mode` | — |
 | `UBS_PROF_DUMP_INTERVAL_MIN` | uint16_t | 1 | 1-5 | 打点 dump 周期（分钟） | 是 | `UBS_PROF_DUMP_INTERVAL_MIN` | `ubsocket_prof_dump_interval_min` | — |
 | `UBS_PROF_DUMP_PATH` | std::string | "/tmp/ubsocket/profiling" | 非空,长度≤512 | 打点 dump 路径 | 是 | `UBS_PROF_DUMP_FILE_PATH` | `ubsocket_prof_dump_file_path` | — |
-| `UBS_OPT_LINK_HANDSHAKE_ENABLE` | bool | true | TRUE/FALSE | UB 通信建链握手开关：TRUE=UB 优化链路握手（ub_sock_opt，默认）；FALSE=TFO 握手 | 是 | `UBS_OPT_LINK_HANDSHAKE_ENABLE` | `ubsocket_opt_link_handshake_enable` | — |
 | `UBS_DIRECT_IO_ENABLE` | bool | false | true/false | 非 ubsocket 托管 fd（sock 表查不到）在 accept/listen/connect/readv/writev/send 等入口直接透传 libc，避免误报 EBADF（rpc_dump 等自建 fd 工具场景，上游 !113 引入） | 是 | `UBS_DIRECT_IO_ENABLE` | `ubsocket_direct_io_enable` | — |
 | `UBS_CONNECTS_MODE` | ConnMode | "full_async" | "sync" / "half_async" / "full_async" | 建链模式（server/client 共用一档）：sync=两侧同步；half_async=server 半异步线程池（client 不支持半异步，回退同步）；full_async=server 全异步 reactor + client 全异步 connect。env/gflag 字符串经 `ConnModeFromStr` 解析为枚举，调用点经 `GetConnMode()` 取值比较 | 是 | `UBS_CONNECTS_MODE` | `ubsocket_connects_mode` | — |
 | `UBS_CONNECTS_POLL_THREAD_NUM` | uint32_t | 1 | ≥1 | 统一建链线程数：半异步 ExecutorService 与全异步 ConnDispatcher 共用（旧名 `UBSOCKET_SERVER_ASYNC_HANDLER_NUM` 已不再读取） | 是 | `UBS_CONNECTS_POLL_THREAD_NUM` | `ubsocket_connects_poll_thread_num` | — |

@@ -39,7 +39,7 @@ int g_fcntlGetRet = 0;
 int g_fcntlSetRet = 0;
 long g_fcntlSetArg = -1;
 int g_setsockoptRet = 0;
-int g_getsockoptMode = 0; /* 0: fail, 1: ub opt=1, 2: ub opt=0, 3: tfo syn-data, 4: tfo no-syn-data */
+int g_getsockoptMode = 0; /* 0: fail, 1: ub opt=1, 2: ub opt=0 */
 bool g_sendAlwaysEagain = false;
 bool g_sendFail = false;
 int g_sendCallCount = 0;
@@ -128,14 +128,6 @@ int MockGetSockOpt(int, int, int, void *optval, socklen_t *optlen)
             *optlen = sizeof(int);
             return 0;
         }
-        case 3:
-        case 4: {
-            auto *info = static_cast<struct tcp_info *>(optval);
-            memset(info, 0, sizeof(*info));
-            info->tcpi_options = (g_getsockoptMode == 3) ? TCPI_OPT_SYN_DATA : 0;
-            *optlen = sizeof(*info);
-            return 0;
-        }
         default:
             errno = ENOPROTOOPT;
             return -1;
@@ -191,7 +183,6 @@ protected:
         g_sendAlwaysEagain = false;
         g_sendFail = false;
         g_sendCallCount = 0;
-        GlobalSetting::UBS_HAND_SHAKE_MODE = UBHandshakeMode::UB_SOCK_OPT;
     }
 
     void TearDown() override
@@ -201,7 +192,6 @@ protected:
         LibcApi::fcntl_ptr = savedFcntl_;
         LibcApi::setsockopt_ptr = savedSetsockopt_;
         LibcApi::getsockopt_ptr = savedGetsockopt_;
-        GlobalSetting::UBS_HAND_SHAKE_MODE = UBHandshakeMode::UB_SOCK_OPT;
     }
 
     send_api savedSend_ = nullptr;
@@ -291,25 +281,13 @@ TEST_F(UbsocketSocketHelperTest, TcpNoDelayAndTimeout)
     EXPECT_TRUE(SocketConnHelper::IsTimeout(now - 1000, 10));
 }
 
-TEST_F(UbsocketSocketHelperTest, IsUbsConnectionHandshakeModes)
+TEST_F(UbsocketSocketHelperTest, IsUbsConnectionHandshakeOpt)
 {
-    GlobalSetting::UBS_HAND_SHAKE_MODE = UBHandshakeMode::UB_SOCK_OPT;
     g_getsockoptMode = 1;
     EXPECT_TRUE(SocketConnHelper::IsUbsConnection(3));
     g_getsockoptMode = 2;
     EXPECT_FALSE(SocketConnHelper::IsUbsConnection(3));
     g_getsockoptMode = 0;
-    EXPECT_FALSE(SocketConnHelper::IsUbsConnection(3));
-
-    GlobalSetting::UBS_HAND_SHAKE_MODE = UBHandshakeMode::TFO;
-    g_getsockoptMode = 3;
-    EXPECT_TRUE(SocketConnHelper::IsUbsConnection(3));
-    g_getsockoptMode = 4;
-    EXPECT_FALSE(SocketConnHelper::IsUbsConnection(3));
-    g_getsockoptMode = 0;
-    EXPECT_FALSE(SocketConnHelper::IsUbsConnection(3));
-
-    GlobalSetting::UBS_HAND_SHAKE_MODE = static_cast<UBHandshakeMode>(0x7F);
     EXPECT_FALSE(SocketConnHelper::IsUbsConnection(3));
 }
 

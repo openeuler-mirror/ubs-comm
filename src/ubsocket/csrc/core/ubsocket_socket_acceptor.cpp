@@ -61,26 +61,6 @@ Result AcceptorOps::DoVersionNegotiate(int fd, uint32_t &negotiated_version, uin
     return UBS_OK;
 }
 
-int AcceptorOps::ValidateProtocol(int fd, uint64_t &protocol_negotiation, ssize_t &protocol_negotiation_recv_size)
-{
-    protocol_negotiation_recv_size = SocketConnHelper::RecvSocketData(
-        fd, &protocol_negotiation, sizeof(protocol_negotiation), NEGOTIATE_ACCEPT_TIMEOUT_MS);
-    if (protocol_negotiation_recv_size <= 0) {
-        UBS_SLOG_ERR("Protocol validation receive failed and the connection will be rejected; check peer handshake and "
-                     "socket health. ( "
-                     << "fd=" << fd << ", ret=" << protocol_negotiation_recv_size << " )");
-        return -1;
-    }
-    if (protocol_negotiation_recv_size != sizeof(protocol_negotiation) ||
-        protocol_negotiation != CONTROL_PLANE_PROTOCOL_NEGOTIATION) {
-        UBS_SLOG_ERR("Protocol validation payload mismatch and the connection will be rejected; verify peer speaks the "
-                     "expected control-plane protocol. ( "
-                     << "fd=" << fd << ", ret=" << protocol_negotiation_recv_size << " )");
-        return protocol_negotiation_recv_size;
-    }
-    return 0;
-}
-
 // ======================== Acceptor 基础方法 ========================
 int Acceptor::Accept(const SocketPtr &sock, struct sockaddr *address, socklen_t *address_len)
 {
@@ -119,9 +99,9 @@ int Acceptor::AcceptOne(const SocketPtr &sock, struct sockaddr *address, socklen
     int fd = LibcApi::accept(raw_fd_, &addr_tmp, &len_tmp);
     if (fd >= 0) {
         UBS_VLOG_TRACE("accept on socket(%d) raw tcp connected fd=%d", sock->Fd(), fd);
-        // 前置判断，如果不是TFO连接，作为普通TCP连接处理
+        // Preliminary check: if it is not a UB handshake connection, handle it as a normal TCP connection.
         if (!SocketConnHelper::IsUbsConnection(fd)) {
-            UBS_VLOG_TRACE("accept on socket(%d) raw tcp connected fd=%d, not TFO return", sock->Fd(), fd);
+            UBS_VLOG_TRACE("accept on socket(%d) raw tcp connected fd=%d, not ubs connection return", sock->Fd(), fd);
             Result ret = RawSocket::SetRawSocket(fd, SOCK_CREATE_TYPE_ACCEPT);
             if (ret != UBS_OK) {
                 LibcApi::close(fd);
@@ -322,26 +302,14 @@ bool Acceptor::ProcessUBConnection(int fd, const struct sockaddr *peer_addr)
         // set non_blocking to apply timeout by chrono(send/recv can be returned immediately)
         SocketConnHelper::SetNonBlocking(fd);
     }
-    uint64_t protocol_negotiation = 0;
-    ssize_t protocol_negotiation_recv_size = 0;
-    int ret = acceptor_ops_->ValidateProtocol(fd, protocol_negotiation, protocol_negotiation_recv_size);
-    if (ret > 0 || ret == -1) {
-        UBS_SLOG_ERR("Protocol mismatch during accept and the connection was closed; verify peer protocol negotiation. ( "
-                     << "peer_ip=" << SocketConnHelper::ExtractIpFromSockAddr(peer_addr) << ", fd=" << fd << " )");
-        LibcApi::close(fd);
-        return false; /* fd closed: caller must not enqueue or return it */
-    }
-    if (ret == 0) {
-        auto err = DoAccept(fd, peer_addr);
-        if (!IsOk(err)) {
-            UBS_SLOG_WARN("Fatal accept error occurred and this connection will fall back to TCP/IP; flush dirty link "
-                          "data before user traffic. ( "
-                          << "peer_ip=" << SocketConnHelper::ExtractIpFromSockAddr(peer_addr) << ", fd=" << fd
-                          << " )");
-            // Clear messages that already exist on the TCP link to prevent
-            // dirty messages from affecting user data transmission
-            SocketConnHelper::FlushSocketMsg(fd);
-        }
+    auto err = DoAccept(fd, peer_addr);
+    if (!IsOk(err)) {
+        UBS_SLOG_WARN("Fatal accept error occurred and this connection will fall back to TCP/IP; flush dirty link "
+                      "data before user traffic. ( "
+                      << "peer_ip=" << SocketConnHelper::ExtractIpFromSockAddr(peer_addr) << ", fd=" << fd << " )");
+        // Clear messages that already exist on the TCP link to prevent
+        // dirty messages from affecting user data transmission
+        SocketConnHelper::FlushSocketMsg(fd);
     }
 
     if (is_blocking) {

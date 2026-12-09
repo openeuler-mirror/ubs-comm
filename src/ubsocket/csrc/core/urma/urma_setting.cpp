@@ -197,8 +197,6 @@ void UrmaSetting::Init() noexcept
         {"UBS_PROF_MODE", GlobalSetting::UBS_PROF_MODE},
         {"UBS_PROF_DUMP_INTERVAL_MIN", std::to_string(GlobalSetting::UBS_PROF_DUMP_INTERVAL_MIN)},
         {"UBS_PROF_DUMP_FILE_PATH", GlobalSetting::UBS_PROF_DUMP_PATH},
-        {"UBS_OPT_LINK_HANDSHAKE_ENABLE",
-         GlobalSetting::UBS_HAND_SHAKE_MODE == UBHandshakeMode::UB_SOCK_OPT ? "true" : "false"},
         {ENV_UBS_JFS_ERR_TIMEOUT, std::to_string(UBS_JFS_ERR_TIMEOUT)},
         {"UBS_LINK_PRIORITY", std::to_string(UBS_LINK_PRIORITY)},
         {"UBS_DEV_NAME", UBS_DEV_NAME},

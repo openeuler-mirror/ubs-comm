@@ -27,7 +27,8 @@ public:
     RawConnInfoV4 conn_info;
 
     // ======================== 主流程方法 ========================
-    // 阶段0：准备连接( TCP 辅助建链, 包括 TFO 发送 等 DoConnect 和 DoAccept 的前置操作)
+    // Phase 0: Prepare the connection (TCP-assisted link establishment, including the ub_sock_opt
+    // handshake prelude)
     virtual Result PrepareConnect(int new_fd) = 0;
 
     // 阶段1：协商信息
@@ -36,9 +37,6 @@ public:
     virtual Result CreateSocketResources(SocketPtr socketPtr) = 0;
     // 阶段3：销毁资源（握手失败/重试时清理已创建的资源）
     virtual void DestroySocketResources() = 0;
-
-    // ======================== 仅 accept ===========================
-    virtual int ValidateProtocol(int fd, uint64_t &protocol_negotiation, ssize_t &protocol_negotiation_recv_size);
 
     DEFINE_REF_OPERATION_FUNC
 

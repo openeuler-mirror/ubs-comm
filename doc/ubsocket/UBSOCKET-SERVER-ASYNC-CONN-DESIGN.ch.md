@@ -126,7 +126,7 @@ flowchart TD
     SD -->|"否"| SYNC["同步 / 半异步建链<br/>ProcessUBConnection 或 ExecutorService"]
     SD -->|"是"| SUB["SocketBase::CreateConnOps + ConnDispatcher::Submit"]
 
-    CA --> CD{"FULL_ASYNC 且 非阻塞且非 TFO 且非 TCP"}
+    CA --> CD{"FULL_ASYNC 且 非阻塞且非 TCP"}
     CD -->|"否"| CSYNC["同步 Connector::Connect"]
     CD -->|"是"| SUB
 
@@ -185,8 +185,7 @@ flowchart TD
 | R3 | recv | peer_ret | 裸 `Result`（4B） | poll |
 | L3 | 本地 | `CommitRemotePeer` + 置 `SOCK_STAT_ESTABLISHED` | — | **poll 内联** |
 
-> 非 TFO 模式 URMA 控制面没有 magic，Server 直接从长度前缀帧开始。
-> TFO 模式 Server 需先非阻塞消费 SYN 前导 magic(8B)，再进入长度前缀帧解析。
+> URMA 控制面没有 magic，Server 直接从长度前缀帧开始。
 
 ### 4.2 阶段拆分：三阶段
 
@@ -389,7 +388,7 @@ Server 侧关键行为：
 
 - `EnsureSocketCreated`（poll 内联）：创建 `UrmaSocket`（`SocketBase::Create`）、eventfd、
   `GenerateSocketCommOps`，并置 `create_type_ = SOCK_CREATE_TYPE_ACCEPT`；`sock_` 非空时幂等返回。
-- `DoWaitNegotiate`：消费 TFO 前导（仅 TFO）-> 增量读 req -> `BuildNegotiateReply` 暂存 rsp ->
+- `DoWaitNegotiate`：增量读 req -> `BuildNegotiateReply` 暂存 rsp ->
   `FlushStaged` -> 内联 `CreateResourcesAndStageLocal` -> `kWaitPeerRes`。
   - 版本 Major mismatch：rsp 携带本端版本与 `selected_context_index = -1`，发出后带内降级 TCP 并 `kDone`。
   - 无可用 context：rsp 已发出，本侧直接按失败处理。
@@ -540,7 +539,7 @@ UBS_BACKEND_UNINIT()
 
 | 状态 | 执行线程 | 入口先做 | 边界（recv） | 收满后内联重活 | 成功后 | 失败后 |
 |------|----------|----------|--------------|----------------|--------|--------|
-| `kWaitNegotiate` | poll | 消费 TFO 前导 + 收 R1 + 暂发 S_rsp | `UrmaNegotiateReq` | `CreateResourcesAndStageLocal`（暂存 S_local） | `kWaitPeerRes` | `kConnFailed` |
+| `kWaitNegotiate` | poll | 收 R1 + 暂发 S_rsp | `UrmaNegotiateReq` | `CreateResourcesAndStageLocal`（暂存 S_local） | `kWaitPeerRes` | `kConnFailed` |
 | `kWaitPeerRes` | poll | 续发 S_local + 内联 `RegisterSocket` | peer seg | `ImportPeerAndStageAck`（暂存 S_ack） | `kWaitPeerAck` | `kConnFailed` |
 | `kWaitPeerAck` | poll | 续发 S_ack | peer_ret | `CommitRemotePeer` + `ESTABLISHED` | `kConnEstablished` | `kConnFailed` |
 | `kConnEstablished` | poll 收尾 | `OnConnDone` + `done_cb`（ready_queue） | — | — | 终态 | — |

@@ -217,11 +217,6 @@ public:
 
     void DestroySocketResources() override {}
 
-    ock::ubs::Result BuildTfoPayload(uint8_t *, int &, const SocketPtr &) override
-    {
-        return UBS_OK;
-    }
-
     ock::ubs::Result prepare_result = UBS_OK;
 };
 

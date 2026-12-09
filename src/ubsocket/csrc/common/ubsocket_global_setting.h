@@ -115,7 +115,6 @@ public:
     static std::string UBS_PROF_DUMP_PATH;
     static uint16_t UBS_PROF_DUMP_INTERVAL_MIN;
 
-    static UBHandshakeMode UBS_HAND_SHAKE_MODE;
     static uint32_t UBS_CONNECTS_POLL_THREAD_NUM; /* unified conn-establishment thread count, shared by half-async ExecutorService and full-async ConnDispatcher */
 
     /* Periodic stat export. */

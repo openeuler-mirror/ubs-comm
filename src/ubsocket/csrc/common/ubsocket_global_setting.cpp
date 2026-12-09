@@ -27,7 +27,6 @@ bool GlobalSetting::UBS_AUTO_FALLBACK_TCP = true;
 bool GlobalSetting::UBS_READV_UNLIMITED = true;
 bool GlobalSetting::UBS_ENABLE_DEGRADE = true;
 bool GlobalSetting::UBS_BACKUP_LINK_ENABLED = true;
-UBHandshakeMode GlobalSetting::UBS_HAND_SHAKE_MODE = UBHandshakeMode::UB_SOCK_OPT;
 uint32_t GlobalSetting::UBS_CONNECTS_POLL_THREAD_NUM = 1; /* unified conn-establishment thread count, shared by half-async ExecutorService and full-async ConnDispatcher */
 bool GlobalSetting::UBS_PROF_ENABLE = false;
 std::string GlobalSetting::UBS_PROF_MODE = "fast";
@@ -43,8 +42,7 @@ uint32_t GlobalSetting::UBS_PRE_ALLOC_SYSTEM_FD_NUM = 100000; /* fd table pre-ex
 /* environment variable name */
 #define ENV_ALLOWED_PROTOCOL "UBS_ALLOWED_PROTOCOL" /* allowed underlay protocol: "tcp" | "ub_rm_rtp" | "ub_rc_rtp", '|'-joined, case-insensitive */
 #define ENV_CONNECTS_MODE "UBS_CONNECTS_MODE" /* conn mode: "sync" | "half_async" | "full_async" */
-#define ENV_OPT_LINK_HANDSHAKE_ENABLE "UBS_OPT_LINK_HANDSHAKE_ENABLE" /* UB optimized-link handshake switch, TRUE/FALSE; FALSE = TFO handshake mode */
-#define ENV_CONN_POLL_THREAD_NUM "UBS_CONNECTS_POLL_THREAD_NUM"          /* unified conn-establishment thread count (half-async + full-async shared) */
+#define ENV_CONN_POLL_THREAD_NUM "UBS_CONNECTS_POLL_THREAD_NUM" /* unified conn-establishment thread count (half-async + full-async shared) */
 #define ENV_PROF_ENABLE "UBS_PROF_ENABLE"
 #define ENV_PROF_MODE "UBS_PROF_MODE"
 #define ENV_PROF_DUMP_INTERVAL_MIN "UBS_PROF_DUMP_INTERVAL_MIN"
@@ -77,7 +75,6 @@ void GlobalSetting::AddRules() noexcept
 
     /* str enum rules: name, required, enum */
     StrEnumRule rules_str_enum[] = {{ENV_CONNECTS_MODE, false, "sync|half_async|full_async"},
-                                    {ENV_OPT_LINK_HANDSHAKE_ENABLE, false, "true|false"},
                                     {ENV_PROF_ENABLE, false, "true|false"},
                                     {ENV_PROF_MODE, false, "fast|ext"},
                                     {ENV_STAT_EXPORT_ENABLE, false, "true|false"},
@@ -138,15 +135,6 @@ const char *GlobalSetting::ConnModeToStr(ConnMode mode) noexcept
         default:
             return "full_async";
     }
-}
-
-UBHandshakeMode HandShakeFromStr(const std::string &typeStr) noexcept
-{
-    /* FALSE = TFO handshake; TRUE/ub_sock_opt = UB optimized-link handshake (default) */
-    if (typeStr == "false") {
-        return UBHandshakeMode::TFO;
-    }
-    return UBHandshakeMode::UB_SOCK_OPT;
 }
 
 /* parse UBS_ALLOWED_PROTOCOL: "tcp" | "ub_rm_rtp" | "ub_rc_rtp", '|'-joined, case-insensitive.
@@ -221,12 +209,6 @@ Result GlobalSetting::LoadEnv() noexcept
     /* load from env */
     if (GetEnvAndValidate(ENV_CONNECTS_MODE, strEnvValue, ConnModeToStr(UBS_CONNECTS_MODE))) {
         UBS_CONNECTS_MODE = ConnModeFromStr(strEnvValue);
-    }
-
-    if (GetEnvAndValidate(ENV_OPT_LINK_HANDSHAKE_ENABLE, strEnvValue,
-                          UBS_HAND_SHAKE_MODE == UBHandshakeMode::UB_SOCK_OPT ? "true" : "false")) {
-        /* true = UB optimized-link handshake; false = TFO handshake mode */
-        UBS_HAND_SHAKE_MODE = HandShakeFromStr(strEnvValue);
     }
 
     if (GetEnvAndValidate(ENV_CONN_POLL_THREAD_NUM, envValue, std::to_string(UBS_CONNECTS_POLL_THREAD_NUM))) {

@@ -177,7 +177,6 @@ classDiagram
         +Negotiate()* Result
         +CreateSocketResources()* Result
         +DestroySocketResources()*
-        +ValidateProtocol()* int
     }
 
     Socket <|-- SocketBase
@@ -262,14 +261,10 @@ sequenceDiagram
 
 ```mermaid
 graph TD
-    HANDSHAKE{握手模式?} -->|UB_SOCK_OPT| SOCK_OPT["setsockopt(TCP_UB_SOCKET_HANDSHAKE) + connect()"]
-    HANDSHAKE -->|TFO| TFO["sendto(MSG_FASTOPEN) — SYN携带协商数据"]
-    HANDSHAKE -->|NORMAL| NORMAL["普通TCP connect()"]
-    SOCK_OPT -->|ENOPROTOOPT fallback| TFO
-    TFO -->|Cookie不存在| RETRY["新fd重试sendto后dup3"]
-    TFO -->|Cookie存在| NEGOTIATE["进入协商阶段"]
+    HANDSHAKE[连接建立] --> SOCK_OPT["setsockopt(TCP_UB_SOCKET_HANDSHAKE) + connect()"]
+    SOCK_OPT -->|内核不支持| NORMAL["普通TCP connect()"]
+    SOCK_OPT --> NEGOTIATE["进入协商阶段"]
     NORMAL --> NEGOTIATE
-    RETRY --> NEGOTIATE
 ```
 
 ### 4.2 Connector 建链流程
@@ -282,7 +277,7 @@ sequenceDiagram
     participant UB as URMA后端
 
     Note over C: step0 — PrepareConnect
-    C->>TCP: TFO/UB_SOCK_OPT/Normal connect
+    C->>TCP: UB_SOCK_OPT/Normal connect
     C->>C: SetTcpNoDelay + SetNonBlocking
 
     Note over C,S: step1 — Negotiate（版本+连接参数协商）
@@ -314,14 +309,13 @@ sequenceDiagram
     A->>L: LibcApi::accept()
     alt 同步Accept
         L-->>A: new_fd
-        A->>A: 非TFO连接→直接返回fd（普通TCP）
-        A->>A: TFO连接→ProcessUBConnection
+        A->>A: 非UB连接→直接返回fd（普通TCP）
+        A->>A: UB连接→ProcessUBConnection
     else 异步Accept
         A->>A: TryPopAsyncReadyFd → ready_queue取
         L-->>A: fd（异步任务完成入队的）
     end
 
-    A->>A: ValidateProtocol → 校验magic
     A->>SOCK: SocketBase::Create → UrmaSocket
     A->>TCP: AcceptNegotiate → 收Req + 发Rsp
     A->>UB: ExchangeSocketResources（CreateUrmaResources + 段交换 + 预投recv WR）

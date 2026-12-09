@@ -7,7 +7,7 @@
 >    Client 只有 `full_async` 档启用全异步，`sync` / `half_async` 都走同步 `Connector::Connect`。
 > 3. Server / Client 共用同一套 `ConnDispatcher` / `ConnReactorThread` / `UBConnOpsBase`；
 >    URMA 传输层只有统一实现 `UrmaConnOps`，不再有独立的 `UBClientConnOps` / `UrmaClientConnOps`。
-> 4. 全异步 Client 只接管**非阻塞 fd、非 TFO、非纯 TCP** 的 URMA `connect`；其它情况回退同步。
+> 4. 全异步 Client 只接管**非阻塞 fd、非纯 TCP** 的 URMA `connect`；其它情况回退同步。
 > 5. 建链中的 `epoll_ctl(ADD/MOD/DEL)` 由 `UrmaEventPoll` 延迟注册，收尾时按最终类型落注册。
 
 ---
@@ -184,9 +184,8 @@ if (GlobalSetting::GetConnMode() == ConnMode::FULL_ASYNC) {
 
 ```cpp
 bool nonblocking = !SocketConnHelper::IsBlocking(fd);
-bool tfo = (GlobalSetting::UBS_HAND_SHAKE_MODE == UBHandshakeMode::TFO);
 
-if (GlobalSetting::ClientAsyncConnectEnabled() && nonblocking && !tfo &&
+if (GlobalSetting::ClientAsyncConnectEnabled() && nonblocking &&
     sock->Type() != SocketType::SOCK_TYPE_TCP) {
     if (sock->State() == SOCK_STAT_CONNECTING) {
         return LibcApi::connect(fd, address, address_len); /* 二次 connect 透传 */
@@ -218,9 +217,7 @@ return sockBase->Connect(sock, address, address_len);
 
 1. 首次进入调用 `connector_ops_->PrepareConnect(fd, &addr, addr_len, sock)`。
    - `DoTcpConnect` 在非阻塞 fd 上 `connect` 返回 `EINPROGRESS` / `EALREADY` 时归一为 `UBS_OK`。
-   - TFO 模式 `DoConnectViaTfo` 会临时切阻塞；**全异步 Client 整体排除 TFO**。
-   - `UB_SOCK_OPT` 若内核不支持会自动 fallback 到 TFO；首次 fallback 连接可能在 poll 线程短暂阻塞一次，
-     之后新连接按 TFO 走同步。
+   - `UB_SOCK_OPT` 若内核不支持仅告警，随后继续普通 TCP connect。
 2. 置 `wants_writable_ = true`，返回 `kPending`，等 reactor 监听 `POLLOUT`。
 3. `POLLOUT` 重入：`getsockopt(fd, SOL_SOCKET, SO_ERROR, &err)`。
    - `err != 0`：`MarkFailure(err, false)`，返回 `kFailed`。

@@ -14,27 +14,12 @@ namespace ock {
 namespace ubs {
 bool SocketConnHelper::IsUbsConnection(const int &fd)
 {
-    if (GlobalSetting::UBS_HAND_SHAKE_MODE == UBHandshakeMode::TFO) {
-        tcp_info info{};
-        socklen_t len = sizeof(info);
-        bool is_tfo_connection = false;
-        if (LibcApi::getsockopt(fd, SOL_TCP, TCP_INFO, &info, &len) == 0) {
-            // check TCPI_OPT_SYN_DATA
-            is_tfo_connection = (info.tcpi_options & TCPI_OPT_SYN_DATA) != 0;
-        }
-        UBS_VLOG_DEBUG("Current tcpi_options: 0x%x, tfo connection: %s \n", info.tcpi_options,
-                       is_tfo_connection ? "true" : "false");
-        return is_tfo_connection;
-    } else if (GlobalSetting::UBS_HAND_SHAKE_MODE == UBHandshakeMode::UB_SOCK_OPT) {
-        int opt = -1;
-        socklen_t len = sizeof(opt);
-        if (LibcApi::getsockopt(fd, IPPROTO_TCP, TCP_UB_SOCKET_HANDSHAKE, &opt, &len) == 0) {
-            UBS_VLOG_DEBUG("UB handshake socket option is %s. \n", opt == 1 ? "enabled" : "disabled");
-            return opt == 1;
-        }
-        return false;
+    int opt = -1;
+    socklen_t len = sizeof(opt);
+    if (LibcApi::getsockopt(fd, IPPROTO_TCP, TCP_UB_SOCKET_HANDSHAKE, &opt, &len) == 0) {
+        UBS_VLOG_DEBUG("UB handshake socket option is %s. \n", opt == 1 ? "enabled" : "disabled");
+        return opt == 1;
     }
-    UBS_VLOG_WARN("Unsupported handshake mode: 0x%x\n", static_cast<unsigned int>(GlobalSetting::UBS_HAND_SHAKE_MODE));
     return false;
 }
 
