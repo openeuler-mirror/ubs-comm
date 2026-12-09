@@ -132,6 +132,8 @@ public:
      * 避免建链途中多线程扩容等 RCU 宽限期。4 万条链按每条 2 个 fd 估算，默认目标 100000 对应 131072 档。
      * 0 = 关闭。env UBS_PRE_ALLOC_SYSTEM_FD_NUM，范围 0..1048576。 */
     static uint32_t UBS_PRE_ALLOC_SYSTEM_FD_NUM;
+    /* Internal switch for coalescing eventfd wakeups on server submissions. */
+    static bool UBS_ASYNC_ACCEPT_COALESCE_SUBMIT_WAKEUP;
 };
 
 ALWAYS_INLINE bool GlobalSetting::GetEnv(const std::string &name, int64_t &out) noexcept

@@ -67,9 +67,9 @@ private:
 /*
  * 全异步建链线程池中的单个线程（Server/Client 共用）：进程启动时由分发器创建，先为本线程创建专属
  * event fd 并注册进 ConnEventFdTable，随后进入 poll 循环。
- * 初始化时 poll 只监听专属 event fd；分发器把新连接任务投递到本线程 event_queue_ 并写 event fd 唤醒 poll。
- * poll 被唤醒后遍历就绪 fd：event fd 可读则 read 消费计数、取出 event_queue_ 中的 socket fd、加入监听数组
- * 监听 POLLIN 并逐个执行建链任务；socket fd 可读/可写则取 UBConnOpsBase 执行 Execute，按返回值决定 fd 去留：
+ * 初始化时 poll 只监听专属 event fd；分发器把新连接任务投递到本线程 event_queue_ 并通知 event fd。
+ * poll 返回后先消费 event fd 并处理取消，再推进就绪握手，最后从 event_queue_ 取一批新任务。
+ * 新任务还有积压时，下一轮先做非阻塞 poll。每次执行 UBConnOpsBase::Execute 后按返回值决定 fd 去留：
  * - kPending 保留监听（EAGAIN 续发时追加 POLLOUT）；kDone/kFailed 从监听数组移除。
  * 连接一经分配固定在本线程（fd 亲和性），状态机在该 poll 线程单线程推进、无锁；
  * conn_ops_map_ 由分发器线程插入、本线程读取/移除，需加锁保护。
@@ -97,15 +97,16 @@ public:
     void Stop();
 
 private:
+    void NotifySubmission(int fd, bool server);
     void RunLoop();
-    void HandleEventFd(uint64_t effective_now_ms);
+    void HandleEventFd();
     void HandleCancelQueue();
-    void HandleSocketFd(int fd, uint64_t effective_now_ms);
+    bool HandleNewConnections(uint64_t effective_now_ms);
+    void HandleSocketFd(int fd, uint64_t effective_now_ms, uint64_t generation = 0);
     void AddPollFd(int fd, short events);
     void RemovePollFd(int fd);
     void FinishConnection(int fd, ConnStageResult result);
-    /* 扫描超时连接并完成失败收尾；返回本轮 poll 应等待的毫秒数：按最近 deadline 收窄（≤ kPollTimeoutMs），
-     * 使短预算阶段（如 client 等协商响应，见 IdleTimeoutMs）的超时触发精度贴近同步路径 */
+    /* 回收超时连接，更新下次扫描时间，并返回按最近 deadline 收窄的 poll 等待时间（≤ kPollTimeoutMs）。 */
     int ScanTimeoutConnections();
     uint64_t EffectiveNow() const; /* 有效时钟 = GetTimeMs() - busy_ms_，扣除本线程内联重活耗时 */
 
@@ -120,16 +121,24 @@ private:
     struct ConnEntry {
         std::shared_ptr<UBConnOpsBase> ops;
         DoneCallback done_cb;
+        uint64_t generation = 0;
     };
     std::unordered_map<int, ConnEntry> conn_ops_map_;
     std::mutex conn_map_mutex_;
+    uint64_t next_generation_ = 0;
 
-    MPSCRingQueue<int> event_queue_{kEventQueueCapacity};
-    MPSCRingQueue<int> cancel_queue_{kEventQueueCapacity}; /* Cancel(fd) 跨线程投递，poll 线程消费 */
+    struct PendingConnection {
+        int fd;
+        uint64_t generation;
+    };
+    MPSCRingQueue<PendingConnection> event_queue_{kEventQueueCapacity};
+    MPSCRingQueue<PendingConnection> cancel_queue_{kEventQueueCapacity};
 
+    std::atomic<bool> submit_wakeup_pending_{false};
     std::atomic<bool> started_{false};
     std::atomic<bool> stopped_{false};
-    uint64_t busy_ms_ = 0; /* 累计"处理就绪 fd"耗时（含内联重活），仅 poll 线程访问 */
+    uint64_t busy_ms_ = 0;              /* 累计"处理就绪 fd"耗时（含内联重活），仅 poll 线程访问 */
+    uint64_t next_timeout_scan_ms_ = 0; /* 积压期间按有效时钟安排超时扫描，仅 poll 线程访问 */
 };
 
 /*
