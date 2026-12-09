@@ -140,6 +140,8 @@ private:
     pthread_spinlock_t spinlock_aligned_;   /* Guards buckets, free lists, candidates, and block state. */
     pthread_spinlock_t spinlock_unaligned_; /* Acquire before spinlock_aligned_. */
     bool async_expand_enable_ = false;
+    /* Direct-pool part of async_expand_enable_: false = expand only on demand (sync). */
+    bool direct_async_expand_enable_ = false;
     std::atomic<bool> init_{false};
 
     /* Direct and initialization state start on a cache-line boundary. */

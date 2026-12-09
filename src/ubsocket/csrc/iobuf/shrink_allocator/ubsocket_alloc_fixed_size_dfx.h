@@ -90,6 +90,7 @@ struct FixedPoolDumpData {
     uint64_t blockBytes = 0;
     float expandThreshold = 0.0f;
     bool asyncExpand = false;
+    bool directAsyncExpand = false;
     uint32_t shrinkMinFreeBlocks = 0;
     uint32_t shrinkFreeRatio = 0;
     uint32_t shrinkDecayMs = 0;

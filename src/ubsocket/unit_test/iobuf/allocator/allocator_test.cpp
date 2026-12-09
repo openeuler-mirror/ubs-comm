@@ -1316,3 +1316,125 @@ TEST(ShrinkAllocatorTest, LateGcReturnAfterPoolUnmaps)
     gc->BatchFree(nodes, batchSize);
     EXPECT_EQ(0U, gc->mini_.freeMinis);
 }
+
+namespace {
+/* 轮询等待 ADD 回调次数达到 expected；超时返回 false。用于观察异步扩容线程是否真的注册了新块。 */
+bool WaitForAddCount(const std::atomic<uint32_t> &counter, uint32_t expected, std::chrono::milliseconds timeout)
+{
+    const auto deadline = std::chrono::steady_clock::now() + timeout;
+    while (std::chrono::steady_clock::now() < deadline) {
+        if (counter.load() >= expected) {
+            return true;
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    }
+    return counter.load() >= expected;
+}
+
+/* direct 池 2 块 + mini 池 1 块，阈值 0.4：direct 池占用过半即触发异步扩容。 */
+shrink::FixedAllocatorOptions MakeDirectPoolOptions(std::atomic<uint32_t> &add_count, bool directAsyncExpand)
+{
+    shrink::FixedAllocatorOptions options;
+    options.pool_space_size_gb = 2;
+    options.block_size_mb = 8;
+    options.init_size_mb = 8;
+    options.init_direct_size_mb = 16;
+    options.async_expand = true;
+    options.async_expand_threshold = 0.4f;
+    options.direct_async_expand = directAsyncExpand;
+    options.expanded_callback = [&add_count](uintptr_t, uint64_t, uint32_t flags) {
+        if (flags == shrink::BlockExpandFlag::ADD) {
+            add_count.fetch_add(1);
+        }
+        return UBS_OK;
+    };
+    return options;
+}
+} /* namespace */
+
+/* 对照组：direct_async_expand 保持默认开启，direct 池被申请过半后异步扩容线程会注册新块。 */
+TEST(ShrinkAllocatorTest, DirectAsyncExpandEnabledRegistersBlockAboveThreshold)
+{
+    std::atomic<uint32_t> add_count{0};
+    auto options = MakeDirectPoolOptions(add_count, true);
+
+    shrink::FixedAllocator pool;
+    ASSERT_EQ(UBS_OK, pool.Init(options));
+    /* 初始化预扩：2 个 direct 块 + 1 个 mini 块。 */
+    ASSERT_EQ(3U, add_count.load());
+
+    uintptr_t first = 0;
+    uintptr_t second = 0;
+    ASSERT_TRUE(pool.DirectAllocate(8 * SIZE_1M, first));
+    ASSERT_TRUE(pool.DirectAllocate(8 * SIZE_1M, second));
+    EXPECT_TRUE(WaitForAddCount(add_count, 4U, std::chrono::milliseconds(500)));
+
+    pool.DirectFree(first);
+    pool.DirectFree(second);
+    pool.UnInit();
+}
+
+/* direct_async_expand=false：direct 池被全部申请走也不触发异步扩容；下一次申请无法满足时才同步扩容。 */
+TEST(ShrinkAllocatorTest, DirectAsyncExpandDisabledKeepsDirectPoolSize)
+{
+    std::atomic<uint32_t> add_count{0};
+    auto options = MakeDirectPoolOptions(add_count, false);
+
+    shrink::FixedAllocator pool;
+    ASSERT_EQ(UBS_OK, pool.Init(options));
+    ASSERT_EQ(3U, add_count.load());
+
+    uintptr_t first = 0;
+    uintptr_t second = 0;
+    ASSERT_TRUE(pool.DirectAllocate(8 * SIZE_1M, first));
+    ASSERT_TRUE(pool.DirectAllocate(8 * SIZE_1M, second));
+    /* 留出时间窗口，确认维护线程没有因为占用率超过阈值而注册新块。 */
+    std::this_thread::sleep_for(std::chrono::milliseconds(200));
+    EXPECT_EQ(3U, add_count.load());
+
+    /* direct 池已无空间：走同步扩容，新增 1 块后分配成功。 */
+    uintptr_t third = 0;
+    EXPECT_TRUE(pool.DirectAllocate(8 * SIZE_1M, third));
+    EXPECT_EQ(4U, add_count.load());
+
+    pool.DirectFree(first);
+    pool.DirectFree(second);
+    pool.DirectFree(third);
+    pool.UnInit();
+}
+
+/* 扩展分配器（非 shrink 模式）：direct_async_expand=false 时占满 direct 块不触发后台扩容，改为按需同步扩容。 */
+TEST(AllocatorDirectPoolTest, DirectAsyncExpandDisabled)
+{
+    g_callback_counter.Reset();
+    FixedAllocatorOptions opts = MakeDefaultOptions();
+    opts.direct_async_expand = false;
+    FixedAllocator alloc;
+    ASSERT_EQ(UBS_OK, alloc.Init(opts));
+    /* init_block_count=2（mini）+ init_direct_block_count=1（direct）。 */
+    const uint32_t init_adds = g_callback_counter.add_count.load();
+    ASSERT_EQ(3U, init_adds);
+
+    bool first_ok = false;
+    bool second_ok = false;
+    uint32_t adds_after_first = 0;
+    uintptr_t first = 0;
+    uintptr_t second = 0;
+    RunInWorker([&]() {
+        first_ok = alloc.DirectAllocate(8 * SIZE_1M, first);
+        /* 阈值 0.4：首块占满后 usedRatio=1.0，异步扩容开启时这里会 post 信号量并由后台线程注册新块。 */
+        std::this_thread::sleep_for(std::chrono::milliseconds(200));
+        adds_after_first = g_callback_counter.add_count.load();
+        second_ok = alloc.DirectAllocate(8 * SIZE_1M, second);
+    });
+    EXPECT_TRUE(first_ok);
+    EXPECT_EQ(init_adds, adds_after_first);
+    EXPECT_TRUE(second_ok);
+    EXPECT_EQ(init_adds + 1U, g_callback_counter.add_count.load());
+
+    RunInWorker([&]() {
+        alloc.DirectFree(first);
+        alloc.DirectFree(second);
+    });
+    alloc.UnInit();
+}

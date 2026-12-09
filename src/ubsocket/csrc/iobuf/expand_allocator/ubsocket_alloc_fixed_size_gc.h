@@ -879,7 +879,11 @@ ALWAYS_INLINE void FixedGlobalCache::StartAsyncExpandThread() noexcept
     }
 
     sem_init(&async_expand_sem_, 0, 0);
-    direct_allocator_.AsyncExpandEnable(async_expand_sem_, options_.async_expand_threshold);
+    if (options_.direct_async_expand) {
+        direct_allocator_.AsyncExpandEnable(async_expand_sem_, options_.async_expand_threshold);
+    } else {
+        UBS_VLOG_INFO("Range allocator async expand disabled by option 'direct_async_expand'");
+    }
     async_expand_thread_ = std::thread(&FixedGlobalCache::RunInThread, this);
     UBS_VLOG_DEBUG("Async expand thread started");
 }

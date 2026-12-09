@@ -78,6 +78,10 @@ void FixedGlobalCache::InitDerivedStateLocked() noexcept
                       options_.shrink_min_resident_direct_blocks, options_.init_direct_block_count);
     }
     async_expand_enable_ = options_.async_expand;
+    direct_async_expand_enable_ = options_.async_expand && options_.direct_async_expand;
+    if (async_expand_enable_ && !direct_async_expand_enable_) {
+        UBS_VLOG_INFO("[IOBUF_POOL] direct pool async expansion disabled: expands only on demand (sync)");
+    }
 }
 
 Result FixedGlobalCache::InitDirectAllocatorLocked() noexcept
@@ -377,23 +381,23 @@ bool FixedGlobalCache::DirectAllocate(uint32_t size, uintptr_t &address) noexcep
             }
         }
 
-        const ExpandWait wait = async_expand_enable_ ? ExpandWait::Async : ExpandWait::Sync;
+        const ExpandWait wait = direct_async_expand_enable_ ? ExpandWait::Async : ExpandWait::Sync;
         auto result = RequestExpandDirect(wait);
         if (result != UBS_OK) {
             UBS_VLOG_DEBUG("[IOBUF_POOL] Failed to direct allocate 0x%x bytes, expand request result=%d", size, result);
             return false;
         }
-        if (async_expand_enable_ && ++idle_rounds >= ASYNC_EXPAND_MAX_RETRIES) {
+        if (direct_async_expand_enable_ && ++idle_rounds >= ASYNC_EXPAND_MAX_RETRIES) {
             UBS_VLOG_ERR("[IOBUF_POOL] Failed to direct allocate 0x%x bytes, expander cannot catch up", size);
             return false;
         }
-        if (async_expand_enable_) {
+        if (direct_async_expand_enable_) {
             std::this_thread::sleep_for(std::chrono::milliseconds(1));
         }
     }
 
     /* Pre-expand after a successful allocation to keep the next request off the slow path. */
-    if (async_expand_enable_ && maintainer_.NeedDirectAsyncExpand(*this)) {
+    if (direct_async_expand_enable_ && maintainer_.NeedDirectAsyncExpand(*this)) {
         (void)RequestExpandDirect(ExpandWait::Async);
     }
     return true;

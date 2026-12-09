@@ -656,7 +656,9 @@ Result UrmaBackend::InitIoBufPool() noexcept
     /* Shared conn-buf reserves one combined send+recv arena out of the direct pool, one page per
      * (jfr x conn-buf count) slot. The arena is carved from whole blocks, so pre-size the direct
      * pool to cover the arena (= ceil(arena / block) blocks) and avoid expansion during setup. */
-    if (UrmaSetting::UBS_CONN_SHARED_BUF_ENABLE && UrmaSetting::UBS_JETTY_POOL_MODE == JETTY_TYPE_SHARED) {
+    const bool shared_conn_buf = UrmaSetting::UBS_CONN_SHARED_BUF_ENABLE &&
+                                 UrmaSetting::UBS_JETTY_POOL_MODE == JETTY_TYPE_SHARED;
+    if (shared_conn_buf) {
         ConnBufGeometry geo;
         if (CalcConnBufGeometry(context_pool_, geo) == UBS_OK) {
             const uint64_t arena_bytes =
@@ -670,6 +672,11 @@ Result UrmaBackend::InitIoBufPool() noexcept
                           static_cast<unsigned long long>(direct_mb));
         }
     }
+
+    /* Shared conn-buf takes every direct block at startup: disable the direct pool's async expansion. */
+    options.direct_async_expand = !shared_conn_buf;
+    UBS_VLOG_INFO("Direct pool async expansion %s (shared_conn_buf=%d)",
+                  options.direct_async_expand ? "enabled" : "disabled", shared_conn_buf ? 1 : 0);
 
     /* Round startup capacity up to whole blocks, with a minimum of one block. */
     const auto deriveBlockCount = [](uint32_t sizeMb, uint16_t blockSizeMb) -> uint16_t {
