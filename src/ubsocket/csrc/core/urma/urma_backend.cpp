@@ -389,14 +389,13 @@ void UrmaBackend::ScheduleDeferredCloseSweep()
 {
     constexpr auto interval = std::chrono::seconds(1);
     constexpr uint64_t timeoutNs = static_cast<uint64_t>(UrmaSetting::URMA_DEFER_CLOSE_TIMEOUT_SEC) * UBSOCKET_S_TO_NS;
-    UrmaResourceReaper::Instance().SubmitDelayed(
+    UrmaResourceReaper::Instance().SubmitPeriodic(
         [this]() {
             if (!defer_close_sweep_enabled_.load()) {
                 return;
             }
             const uint64_t now = ubsocket_get_timeNs();
             SocketBase::RealCloseSocketBefore(now > timeoutNs ? now - timeoutNs : 0);
-            ScheduleDeferredCloseSweep();
         },
         interval);
 }

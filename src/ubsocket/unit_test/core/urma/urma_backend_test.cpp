@@ -11,11 +11,13 @@
 #include <gtest/gtest.h>
 #include <mockcpp/mockcpp.hpp>
 
+#include <atomic>
 #include <cerrno>
 #include <chrono>
 #include <cstdlib>
 #include <cstring>
 #include <future>
+#include <thread>
 
 #include "common/ubsocket_lock.h"
 #include "jetty/urma_jetty_dedicated.h"
@@ -177,6 +179,22 @@ TEST(UrmaResourceReaperTest, SubmitDelayed_AllowsReadyTasksAndDrainsOnStop)
     EXPECT_EQ(std::future_status::timeout, delayedDone.wait_for(std::chrono::milliseconds::zero()));
     reaper.Stop();
     EXPECT_EQ(std::future_status::ready, delayedDone.wait_for(std::chrono::milliseconds::zero()));
+}
+
+TEST(UrmaResourceReaperTest, SubmitPeriodic_RearmsByItselfAndDiesOnStop)
+{
+    std::atomic<int> runs{0};
+    UrmaResourceReaper reaper;
+    reaper.Start();
+    reaper.SubmitPeriodic([&runs] { ++runs; }, std::chrono::milliseconds(100));
+
+    std::this_thread::sleep_for(std::chrono::milliseconds(350));
+    EXPECT_GE(runs.load(), 2); /* reaper 自己 re-arm，无需任务体自续期 */
+
+    reaper.Stop(); /* drain 后周期链条终止，不再 re-arm */
+    const int afterStop = runs.load();
+    std::this_thread::sleep_for(std::chrono::milliseconds(150));
+    EXPECT_EQ(runs.load(), afterStop);
 }
 
 TEST_F(UrmaBackendTest, UrmaCore_InitFailureSuccessAndUninit)
