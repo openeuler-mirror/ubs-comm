@@ -22,7 +22,6 @@ using namespace ock::ubs;
 namespace {
 const char *g_envNames[] = {"UBS_CONNECTS_MODE",
                             "UBS_ASYNC_EPOLL_WAIT_THREAD_COUNT",
-                            "UBS_OPT_LINK_HANDSHAKE_ENABLE",
                             "UBS_CONNECTS_POLL_THREAD_NUM",
                             "UBSOCKET_SERVER_ASYNC_HANDLER_NUM",
                             "UBS_PROF_ENABLE",
@@ -65,7 +64,6 @@ protected:
         GlobalSetting::UBS_NATIVE_TCP_MODE = false;
         GlobalSetting::UBS_DIRECT_IO_ENABLE = false;
         GlobalSetting::UBS_CONNECTS_MODE = ConnMode::FULL_ASYNC;
-        GlobalSetting::UBS_HAND_SHAKE_MODE = UBHandshakeMode::UB_SOCK_OPT;
         GlobalSetting::UBS_CONNECTS_POLL_THREAD_NUM = savedPollThreadNum_;
         GlobalSetting::UBS_PROF_ENABLE = false;
         GlobalSetting::UBS_PROF_MODE = "fast";
@@ -184,7 +182,6 @@ TEST_F(UbsocketGlobalSettingTest, GetEnvAndValidateNotEmptyRule)
 TEST_F(UbsocketGlobalSettingTest, LoadEnvAppliesRuledValuesAndRejectsInvalid)
 {
     SetEnv("UBS_CONNECTS_MODE", "half_async");
-    SetEnv("UBS_OPT_LINK_HANDSHAKE_ENABLE", "false");
     SetEnv("UBS_CONNECTS_POLL_THREAD_NUM", "3");
     SetEnv("UBS_PROF_ENABLE", "true");
     SetEnv("UBS_PROF_MODE", "ext");
@@ -197,7 +194,6 @@ TEST_F(UbsocketGlobalSettingTest, LoadEnvAppliesRuledValuesAndRejectsInvalid)
 
     ASSERT_EQ(UBS_OK, GlobalSetting::LoadEnv());
     EXPECT_EQ(ConnMode::HALF_ASYNC, GlobalSetting::UBS_CONNECTS_MODE);
-    EXPECT_EQ(UBHandshakeMode::TFO, GlobalSetting::UBS_HAND_SHAKE_MODE);
     EXPECT_EQ(3U, GlobalSetting::UBS_CONNECTS_POLL_THREAD_NUM);
     EXPECT_TRUE(GlobalSetting::UBS_PROF_ENABLE);
     EXPECT_EQ("ext", GlobalSetting::UBS_PROF_MODE);

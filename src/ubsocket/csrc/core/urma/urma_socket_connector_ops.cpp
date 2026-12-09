@@ -33,19 +33,6 @@ UrmaConnectorOps::~UrmaConnectorOps()
     DestroySocketResources();
 }
 
-Result UrmaConnectorOps::BuildTfoPayload(uint8_t *buf, int &buf_len, const SocketPtr &sock)
-{
-    /* SYN 前导仅携带 magic(8B) 用于协议识别；版本协商统一走 req body 的 peer_version */
-    int offset = 0;
-    uint64_t magic = CONTROL_PLANE_PROTOCOL_NEGOTIATION;
-    memcpy(buf + offset, &magic, sizeof(magic));
-    offset += sizeof(magic);
-
-    buf_len = offset;
-    (void)sock;
-    return UBS_OK;
-}
-
 Result UrmaConnectorOps::PrepareConnect(int new_fd, const struct sockaddr *address, socklen_t address_len,
                                         const SocketPtr &sock)
 {

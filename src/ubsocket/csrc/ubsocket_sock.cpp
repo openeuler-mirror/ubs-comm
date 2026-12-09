@@ -228,27 +228,9 @@ UBS_API int UB_API_WRAP(listen)(int fd, int backlog)
     }
     sock->create_type_ = SOCK_CREATE_TYPE_LISTEN;
     UBS_VLOG_DEBUG("listen() fd=%d, protocol=URMA, backlog=%d", fd, backlog);
-    UBHandshakeMode ubHandshakeMode = GlobalSetting::UBS_HAND_SHAKE_MODE;
-    if (ubHandshakeMode == UBHandshakeMode::UB_SOCK_OPT) {
-        UBS_VLOG_INFO("Enable ub handshake option\n");
-        int opt = 1;
-        if (LibcApi::setsockopt(fd, IPPROTO_TCP, TCP_UB_SOCKET_HANDSHAKE, &opt, sizeof(opt)) == 0) {
-            return LibcApi::listen(fd, backlog);
-        }
-        if (GlobalSetting::GetConnMode() == ConnMode::FULL_ASYNC) {
-            UBS_VLOG_INFO("Unable to enable ub handshake option in full_async mode, Handshake mode fallback to TCP.\n");
-            return LibcApi::listen(fd, backlog);
-        }
-        UBS_VLOG_INFO("Unable to enable ub handshake option. Handshake mode fallback to TFO.\n");
-        GlobalSetting::UBS_HAND_SHAKE_MODE = UBHandshakeMode::TFO;
-        ubHandshakeMode = UBHandshakeMode::TFO;
-    }
-    if (ubHandshakeMode == UBHandshakeMode::TFO) {
-        UBS_VLOG_INFO("Enable Server TFO, with QLen %d\n", backlog);
-        // enable tfo
-        if (LibcApi::setsockopt(fd, SOL_TCP, TCP_FASTOPEN, &backlog, sizeof(backlog)) < 0) {
-            UBS_VLOG_WARN("Unable to enable server TFO.\n");
-        }
+    int opt = 1;
+    if (LibcApi::setsockopt(fd, IPPROTO_TCP, TCP_UB_SOCKET_HANDSHAKE, &opt, sizeof(opt)) < 0) {
+        UBS_VLOG_INFO("Unable to enable ub handshake option, fallback to plain TCP.\n");
     }
     return LibcApi::listen(fd, backlog);
 }
@@ -268,10 +250,9 @@ UBS_API int UB_API_WRAP(connect)(int fd, const struct sockaddr *address, socklen
                   sock->Type() == SocketProtocol::URMA ? "URMA" : "TCP");
     auto sockBase = RefStaticCastToRaw<SocketBase>(sock);
 
-    /* 全异步 connect 分流：仅非阻塞 fd、非 TFO、非纯 TCP。TFO 会临时切阻塞，不能污染共享 poll 线程。 */
+    /* full_async connect traffic splitting: only non-blocking fds, not pure TCP. */
     bool nonblocking = !SocketConnHelper::IsBlocking(fd);
-    bool tfo = (GlobalSetting::UBS_HAND_SHAKE_MODE == UBHandshakeMode::TFO);
-    if (GlobalSetting::ClientAsyncConnectEnabled() && nonblocking && !tfo && sock->Type() != SocketProtocol::TCP) {
+    if (GlobalSetting::ClientAsyncConnectEnabled() && nonblocking && sock->Type() != SocketProtocol::TCP) {
         /* 建链中二次 connect：不重复提交，透传 libc 得到 EALREADY/EISCONN/0（对齐 POSIX） */
         if (sock->State() == SOCK_STAT_CONNECTING) {
             return LibcApi::connect(fd, address, address_len);

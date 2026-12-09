@@ -131,20 +131,6 @@ TEST_F(UrmaConnectorOpsTest, Construct_Destruct_NoCrash)
     UrmaConnectorOps ops(TEST_FD);
 }
 
-TEST_F(UrmaConnectorOpsTest, BuildTfoPayloadWritesMagic)
-{
-    UrmaConnectorOps ops(TEST_FD);
-    uint8_t payload[32]{};
-    int payloadLen = 0;
-    SocketPtr socket;
-    EXPECT_EQ(UBS_OK, ops.BuildTfoPayload(payload, payloadLen, socket));
-    ASSERT_EQ(static_cast<int>(sizeof(uint64_t)), payloadLen);
-
-    uint64_t magic = 0;
-    memcpy(&magic, payload, sizeof(magic));
-    EXPECT_EQ(CONTROL_PLANE_PROTOCOL_NEGOTIATION, magic);
-}
-
 TEST_F(UrmaConnectorOpsTest, PrepareConnectPropagatesFailure)
 {
     UrmaConnectorOps ops(TEST_FD);

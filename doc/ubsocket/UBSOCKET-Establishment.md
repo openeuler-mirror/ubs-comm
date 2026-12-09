@@ -118,7 +118,7 @@ flowchart TD
     C1 -->|"是"| C2["LibcApi::connect 直接透传"]
     C1 -->|"否"| C3{"fd 在 ArraySet 中?"}
     C3 -->|"否"| C4["UBS_DIRECT_IO_ENABLE 时透传<br/>否则 -1 / EBADF"]
-    C3 -->|"是"| C5{"FULL_ASYNC 且 非阻塞 fd<br/>且 非 TFO 且 非纯 TCP?"}
+    C3 -->|"是"| C5{"FULL_ASYNC 且 非阻塞 fd<br/>且 非纯 TCP?"}
     C5 -->|"是"| C6{"当前已 CONNECTING?"}
     C6 -->|"是"| C7["LibcApi::connect 透传<br/>得到 EALREADY / EISCONN"]
     C6 -->|"否"| C8["ConnectAsync<br/>CreateConnOps + Submit<br/>返回 -1 / EINPROGRESS"]
@@ -138,7 +138,7 @@ flowchart TD
 **关键点**：
 
 - `half_async` 的 Client 没有半异步实现，走同步 `Connector::Connect`。
-- 全异步 Client 只接收**非阻塞 fd、非 TFO、非纯 TCP** 的连接；TFO 会临时切阻塞，不能进入共享 poll 线程。
+- 全异步 Client 只接收**非阻塞 fd、非纯 TCP** 的连接。
 - 异步 accept 提交失败会回退同步 `ProcessUBConnection`，避免丢连接。
 
 ---
@@ -147,17 +147,15 @@ flowchart TD
 
 ### 3.1 TCP 连接前置
 
-UBSocket 支持两种 UB 识别方式：
+UBSocket 通过 UB 握手套接字选项识别 UB 连接：
 
-| 握手模式 | 配置 | Client 行为 | Server 行为 |
-|----------|------|-------------|-------------|
-| `UB_SOCK_OPT`（默认） | `UBS_OPT_LINK_HANDSHAKE_ENABLE=true` | `setsockopt(TCP_UB_SOCKET_HANDSHAKE)` 后 `connect()` | `listen` 前设置同一 sockopt；内核标记 UB 连接 |
-| `TFO` | `UBS_OPT_LINK_HANDSHAKE_ENABLE=false` | 临时切阻塞，`sendto(MSG_FASTOPEN)` 携带 8B magic；无 Cookie 时新建 fd 重试并 `dup3` | `accept` 后先消费 SYN 前导 magic，再进入长度前缀帧解析 |
+| 握手模式 | Client 行为 | Server 行为 |
+|----------|-------------|-------------|
+| `UB_SOCK_OPT` | `setsockopt(TCP_UB_SOCKET_HANDSHAKE)` 后 `connect()` | `listen` 前设置同一 sockopt；内核标记 UB 连接 |
 
 说明：
 
-- `UB_SOCK_OPT` 若内核不支持（`ENOPROTOOPT` / `EOPNOTSUPP`），会一次性把全局模式切到 TFO。
-- TFO 的 SYN 前导只携带 `CONTROL_PLANE_PROTOCOL_NEGOTIATION` magic（8B），**版本号在 `UrmaNegotiateReq` body 中**。
+- `UB_SOCK_OPT` 若内核不支持（`ENOPROTOOPT` / `EOPNOTSUPP`），仅记录日志并继续普通 TCP 握手。
 - 非 UB 连接（`SocketConnHelper::IsUbsConnection(fd) == false`）直接替换为 `RawSocket(SOCK_TYPE_TCP)`，
   后续完全走 libc 语义，不再进入 URMA 控制面。
 
@@ -168,7 +166,7 @@ sequenceDiagram
     autonumber
     participant C as Client
     participant S as Server
-    C->>S: TCP 建连（UB_SOCK_OPT 或 TFO SYN 前导 magic 8B）
+    C->>S: TCP 建连（UB_SOCK_OPT）
     S-->>C: TCP 建连完成
     C->>S: 4B body_len + UrmaNegotiateReq
     S-->>C: 4B body_len + UrmaNegotiateRsp
@@ -191,8 +189,7 @@ sequenceDiagram
 | local seg | 双向 | 裸 `UrmaSockSegExInfo`（约 408B） | 本端 jetty、token、send/recv buf、pool 起始地址、`urma_seg_t` |
 | ack | 双向 | 裸 `Result`（4B） | 本端导入结果 |
 
-> URMA 控制面在非 TFO 模式下**没有 magic**：`UrmaAcceptorOps::ValidateProtocol` 对非 TFO 直接返回成功，
-> 双方直接从长度前缀帧开始。
+> URMA 控制面**没有 magic**：双方直接从长度前缀帧开始。
 
 #### 协商内容
 
@@ -257,7 +254,7 @@ flowchart TD
     F -->|"是"| H{"IsUbsConnection(fd)?"}
     H -->|"否"| I["RawSocket::SetRawSocket<br/>返回纯 TCP fd"]
     H -->|"是"| J["ProcessUBConnection"]
-    J --> K["SetNonBlocking + ValidateProtocol"]
+    J --> K["SetNonBlocking"]
     K --> L["DoAccept"]
     L --> M["eventfd + SocketBase::Create(UrmaSocket)<br/>PrepareConnect + Negotiate<br/>ArraySet OverrideItem<br/>CreateSocketResources"]
     M --> N{"结果"}
@@ -278,7 +275,6 @@ ubsocket_accept(fd)
          ├─ LibcApi::accept                    // 同步取 TCP 连接
          └─ ProcessUBConnection                // 仅 UB 连接
              ├─ SocketConnHelper::SetNonBlocking
-             ├─ AcceptorOps::ValidateProtocol  // 仅 TFO 校验 magic
              └─ Acceptor::DoAccept
                  ├─ eventfd
                  ├─ SocketBase::Create(..., SOCK_TYPE_URMA)
@@ -307,13 +303,8 @@ flowchart TD
     B --> C["SocketBase::Connect"]
     C --> D["Connector::Connect"]
     D --> E["ConnectorOps::PrepareConnect"]
-    E --> F{"握手模式"}
-    F -->|"UB_SOCK_OPT"| G["setsockopt TCP_UB_SOCKET_HANDSHAKE<br/>LibcApi::connect"]
-    F -->|"TFO"| H["临时阻塞 + sendto MSG_FASTOPEN<br/>必要时新建 fd + dup3"]
-    F -->|"其他"| I["LibcApi::connect"]
+    E --> G["setsockopt TCP_UB_SOCKET_HANDSHAKE<br/>LibcApi::connect"]
     G --> J["SetTcpNoDelay / 非阻塞则恢复"]
-    H --> J
-    I --> J
     J --> K["ConnectorOps::Negotiate<br/>SendLengthPrefixed + RecvLengthPrefixed"]
     K --> L{"成功?"}
     L -->|"否"| M{"IsDegradable?"}
@@ -538,7 +529,7 @@ stateDiagram-v2
 | 状态 | Client | Server | 收满后内联重活 |
 |------|--------|--------|----------------|
 | `kWaitTcpConnect` | `PrepareConnect` 发起非阻塞 `connect`，置 `wants_writable_`；`POLLOUT` 后 `getsockopt(SO_ERROR)`；构造 `UrmaNegotiateReq` | 不进入 | 无 |
-| `kWaitNegotiate` | 续发 `NegotiateReq`；增量读 `NegotiateRsp`；校验版本 / context / buf | 消费 TFO 前导；增量读 `NegotiateReq`；构建并续发 `NegotiateRsp` | Client：`GenerateSocketCommOps` + `CreateUrmaResources` + `BuildLocalSegExInfo`<br/>Server：`EnsureSocketCreated` + `ApplyNegotiatedConfig` + `CreateUrmaResources` + `BuildLocalSegExInfo` |
+| `kWaitNegotiate` | 续发 `NegotiateReq`；增量读 `NegotiateRsp`；校验版本 / context / buf | 增量读 `NegotiateReq`；构建并续发 `NegotiateRsp` | Client：`GenerateSocketCommOps` + `CreateUrmaResources` + `BuildLocalSegExInfo`<br/>Server：`EnsureSocketCreated` + `ApplyNegotiatedConfig` + `CreateUrmaResources` + `BuildLocalSegExInfo` |
 | `kWaitPeerRes` | 续发 local seg；读 peer seg | 同 Client；额外先 `RegisterSocket` | `ImportPeerSegments`，暂存 ack |
 | `kWaitPeerAck` | 续发 ack；读 peer ack | 同 Client | `CommitRemotePeer`；Server 置 `ESTABLISHED` 并恢复原阻塞态 |
 | `kConnEstablished` | `OnConnDone`：置 `ESTABLISHED`、`writable_ready_=true`、延迟 epoll 注册 | 阶段内已完成状态切换 | 无 |
@@ -655,6 +646,6 @@ Client 全异步的 POSIX 语义：
 | 并发模型 | 一线程一连接 | 一 worker 一连接 | 一 poll 线程多连接 |
 | 线程数开销 | 无额外线程 | 随并发增长 | 固定 `UBS_CONNECTS_POLL_THREAD_NUM` |
 | 完成通知 | 函数返回 | ready_queue + eventfd | Server 同左；Client 延迟 epoll |
-| Client 支持 | 是 | 否（回退 sync） | 是（非阻塞 + 非 TFO + URMA） |
+| Client 支持 | 是 | 否（回退 sync） | 是（非阻塞 + URMA） |
 
 ---

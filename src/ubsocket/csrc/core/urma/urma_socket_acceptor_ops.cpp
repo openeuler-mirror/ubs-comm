@@ -40,19 +40,6 @@ Result UrmaAcceptorOps::PrepareConnect(int new_fd)
     return UBS_OK;
 }
 
-int UrmaAcceptorOps::ValidateProtocol(int fd, uint64_t &protocol_negotiation, ssize_t &protocol_negotiation_recv_size)
-{
-    (void)protocol_negotiation;
-    (void)protocol_negotiation_recv_size;
-    /* 非 TFO 模式：urma 控制面协商报文无 magic，无需校验 */
-    if (GlobalSetting::UBS_HAND_SHAKE_MODE != UBHandshakeMode::TFO) {
-        return 0;
-    }
-    /* TFO 模式：客户端 BuildTfoPayload 在 SYN 中仅携带前导 magic(8B)（版本协商走 req body 的
-     * peer_version），复用基类校验 magic(8B) */
-    return AcceptorOps::ValidateProtocol(fd, protocol_negotiation, protocol_negotiation_recv_size);
-}
-
 uint32_t NegotiateConnFlag(uint32_t peer_flag)
 {
     uint32_t ret_flag = 0;
@@ -91,7 +78,7 @@ Result UrmaAcceptorOps::Negotiate(SocketPtr socketPtr)
         return UBS_INVALID_PARAM;
     }
 
-    /* 版本协商统一使用 req body 中的 peer_version（TFO 的 SYN 前导仅携带 magic，不再携带 version） */
+    /* Version negotiation consistently uses peer_version from the req body */
     UrmaNegotiateReq req = {};
     Result ret = SocketConnHelper::RecvLengthPrefixed(fd, &req, sizeof(req), NEGOTIATE_ACCEPT_TIMEOUT_MS);
     if (ret != UBS_OK) {

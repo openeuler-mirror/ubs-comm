@@ -124,7 +124,6 @@ Items marked "Development/debugging only" are for problem locating or tuning in 
 | UBS_CTRL_CHANNEL_MODE | Only effective with shared Jetty; control message channel mode: isolated = one send pJetty per ctx is reserved for control-plane WRITE_IMMs and separated from the data channel; shared = control and data messages share the channel | isolated, shared | isolated | No |
 | UBS_CONNECTS_MODE | Connection establishment mode (server/client share one tier): sync = synchronous on both sides; half_async = server half-async thread pool (client falls back to sync); full_async = server full-async reactor + client full-async connect | sync, half_async, full_async | full_async | No |
 | UBS_CONNECTS_POLL_THREAD_NUM | Unified connection-establishment thread count, shared by the half-async thread pool and the full-async connect dispatcher | [1, 4294967295] | 1 | No |
-| UBS_OPT_LINK_HANDSHAKE_ENABLE | UB connection handshake mode: true = UB optimized-link handshake; false = TFO handshake | true, false | true | No |
 | UBS_PROF_ENABLE | Enable profiling tracepoints | true, false | false | No |
 | UBS_PROF_MODE | Profiling mode: fast = 7 high-performance fields; ext = 11 fields including percentiles | fast, ext | fast | No |
 | UBS_PROF_DUMP_INTERVAL_MIN | Profiling dump interval in minutes | [1, 5] | 1 | No |

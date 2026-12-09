@@ -13,7 +13,6 @@
 #include <netinet/tcp.h>
 
 #include "common/ubsocket_common_includes.h"
-#include "common/ubsocket_scope_exit.h"
 #include "ubsocket_raw_socket.h"
 #include "ubsocket_socket.h"
 #include "ubsocket_socket_helper.h"
@@ -26,15 +25,7 @@ namespace ubs {
 Result ConnectorOps::DoTcpConnect(int new_fd, const struct sockaddr *address, socklen_t address_len,
                                   const SocketPtr &sock)
 {
-    Result ret;
-    UBHandshakeMode handshake_mode = GlobalSetting::UBS_HAND_SHAKE_MODE;
-    if (handshake_mode == UBHandshakeMode::UB_SOCK_OPT) {
-        ret = DoConnectViaHandshakeOpt(sock, address, address_len);
-    } else if (handshake_mode == UBHandshakeMode::TFO) {
-        ret = DoConnectViaTfo(sock, address, address_len);
-    } else {
-        return LibcApi::connect(raw_fd_, address, address_len);
-    }
+    Result ret = DoConnectViaHandshakeOpt(sock, address, address_len);
 
     if (address != nullptr) {
         std::string peer_ip = SocketConnHelper::ExtractIpFromSockAddr(address);
@@ -89,75 +80,15 @@ Result ConnectorOps::DoTcpConnect(int new_fd, const struct sockaddr *address, so
 Result ConnectorOps::DoConnectViaHandshakeOpt(const SocketPtr &sock, const struct sockaddr *address,
                                               socklen_t address_len)
 {
+    (void)sock;
     int opt = 1;
     int ret = LibcApi::setsockopt(raw_fd_, IPPROTO_TCP, TCP_UB_SOCKET_HANDSHAKE, &opt, sizeof(opt));
     if (ret < 0 && (errno == ENOPROTOOPT || errno == EOPNOTSUPP)) {
-        if (GlobalSetting::GetConnMode() == ConnMode::FULL_ASYNC) {
-            UBS_VLOG_INFO("UB handshake socket option not supported, Handshake mode fallback to TCP.\n");
-        } else {
-            UBS_VLOG_INFO("UB handshake socket option not supported. Handshake mode fallback to TFO.\n");
-            GlobalSetting::UBS_HAND_SHAKE_MODE = UBHandshakeMode::TFO;
-            return DoConnectViaTfo(sock, address, address_len);
-        }
+        UBS_VLOG_INFO("UB handshake socket option not supported, fallback to plain TCP.\n");
     }
     ret = LibcApi::connect(raw_fd_, address, address_len);
     UBS_VLOG_DEBUG("Connect with UB handshake socket option. fd %d\n", raw_fd_);
     return ret;
-}
-
-Result ConnectorOps::DoConnectViaTfo(const SocketPtr &sock, const struct sockaddr *address, socklen_t address_len)
-{
-    uint8_t send_buf[NEGOTIATE_REQ_BUFFER_SIZE];
-    int buf_len = 0;
-    if (BuildTfoPayload(send_buf, buf_len, sock) != UBS_OK) {
-        return UBS_ERROR;
-    }
-
-    bool is_blocking = SocketConnHelper::IsBlocking(raw_fd_);
-    if (!is_blocking) {
-        SocketConnHelper::SetBlocking(raw_fd_);
-    }
-    int reset_fd = raw_fd_;
-    auto blocking_reset = MakeScopeExit([is_blocking, reset_fd]() {
-        if (!is_blocking) {
-            SocketConnHelper::SetNonBlocking(reset_fd);
-        }
-    });
-
-    constexpr int fast_open = 1;
-    LibcApi::setsockopt(raw_fd_, SOL_TCP, TCP_FASTOPEN, &fast_open, sizeof(fast_open));
-    ssize_t sendto_ret = LibcApi::sendto(raw_fd_, send_buf, buf_len, MSG_FASTOPEN, address, address_len);
-    if (sendto_ret < 0 && errno != 0) {
-        UBS_SLOG_ERR("The first TFO sendto with MSG_FASTOPEN failed, so setup may retry if the socket is not a UB "
-                     "connection yet; check errno and kernel TFO support. ( "
-                     << "sendto_ret=" << sendto_ret << ", errno=" << errno << ", errmsg=" << Func::Error2Str(errno)
-                     << ", fd=" << raw_fd_ << " )");
-    }
-    if (!SocketConnHelper::IsUbsConnection(raw_fd_)) {
-        UBS_VLOG_INFO("TFO Cookie not found or not used. Retrying for immediate SYN+Data.\n");
-        const int tmp_fd = LibcApi::socket(AF_INET, SOCK_STREAM, 0);
-        LibcApi::setsockopt(tmp_fd, SOL_TCP, TCP_FASTOPEN, &fast_open, sizeof(fast_open));
-        sendto_ret = LibcApi::sendto(tmp_fd, send_buf, buf_len, MSG_FASTOPEN, address, address_len);
-        if (sendto_ret < 0 && errno != 0) {
-            UBS_SLOG_ERR("The retry TFO sendto on a temporary socket failed, so immediate SYN+Data may not be sent; "
-                         "check errno before dup3. ( "
-                         << "sendto_ret=" << sendto_ret << ", errno=" << errno << ", errmsg=" << Func::Error2Str(errno)
-                         << ", tmp_fd=" << tmp_fd << " )");
-        }
-
-        int dup3_ret = dup3(tmp_fd, raw_fd_, O_CLOEXEC);
-        LibcApi::close(tmp_fd);
-        if (dup3_ret < 0) {
-            UBS_SLOG_ERR("dup3 failed to replace the connect socket with the retry TFO fd, so TFO connect aborts; "
-                         "check errno and fd ownership. ( "
-                         << "dup3_ret=" << dup3_ret << ", errno=" << errno << ", errmsg=" << Func::Error2Str(errno)
-                         << ", src_fd=" << tmp_fd << ", dst_fd=" << raw_fd_ << " )");
-            return UBS_ERROR;
-        }
-    } else {
-        UBS_VLOG_INFO("TFO Cookie exists, continue...\n");
-    }
-    return sendto_ret < 0 ? UBS_ERROR : UBS_OK;
 }
 
 // ======================== Connector 基础方法 ========================
