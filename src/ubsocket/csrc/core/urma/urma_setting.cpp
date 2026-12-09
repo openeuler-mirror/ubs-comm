@@ -107,7 +107,7 @@ uint16_t UrmaSetting::UBS_POLLER_COUNT = 1;
 uint16_t UrmaSetting::UBS_POLL_BATCH_COUNT = 32;
 uint32_t UrmaSetting::UBS_POLLER_CQ_DEPTH = 16384;
 bool UrmaSetting::UBS_POLLER_BUSY_POLLING = false;
-uint32_t UrmaSetting::UBS_POLLER_SPIN_US = 10;
+uint32_t UrmaSetting::UBS_POLLER_SPIN_US = 0;
 
 uint32_t UrmaSetting::UBS_BUF_POOL_SPACE_SIZE = 3;
 uint16_t UrmaSetting::UBS_BUF_INIT_SIZE_MB = 64;
