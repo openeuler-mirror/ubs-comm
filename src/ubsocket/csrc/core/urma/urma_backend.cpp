@@ -546,7 +546,11 @@ Result UrmaBackend::InitJettyPool() noexcept
             options.init_jetty_count = static_cast<uint16_t>(UrmaSetting::UBS_JETTY_POOL_SHARED_TX_COUNT);
             options.max_jetty_count = static_cast<uint16_t>(UrmaSetting::UBS_JETTY_POOL_SHARED_TX_COUNT);
             options.shared_rx_count = UrmaSetting::UBS_JETTY_POOL_SHARED_RX_COUNT;
-            options.jfr_depth = URMA_MAX_JFC_DEPTH;
+            options.jfs_depth = UrmaSetting::UBS_JETTY_POOL_SHARED_TX_DEPTH;
+            options.jfr_depth =
+                UrmaSetting::UBS_CONN_SHARED_BUF_ENABLE ?
+                    CalcConnBufRxPrefillDepth(UrmaSetting::UBS_CONN_SHARED_BUF_PAGE_COUNT, URMA_MAX_JFC_DEPTH) :
+                    URMA_MAX_JFC_DEPTH;
             options.conn_buf_pool = conn_buf_pool_.Get();
         }
     }

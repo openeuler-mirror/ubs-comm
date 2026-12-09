@@ -74,6 +74,7 @@ const char *FlowControlModeToStr(FlowControlMode mode)
 #define ENV_URMA_JETTY_POOL_MODE "UBS_JETTY_POOL_MODE"
 #define ENV_URMA_JETTY_POOL_SHARED_TX_COUNT "UBS_JETTY_POOL_SHARED_TX_COUNT"
 #define ENV_URMA_JETTY_POOL_SHARED_RX_COUNT "UBS_JETTY_POOL_SHARED_RX_COUNT"
+#define ENV_URMA_JETTY_POOL_SHARED_TX_DEPTH "UBS_JETTY_POOL_SHARED_TX_DEPTH"
 #define ENV_UBS_FLOW_CONTROL "UBS_FLOW_CONTROL"
 #define ENV_UBS_FC_RX_CREDIT_READ_WRS "UBS_FC_RX_CREDIT_READ_WRS"
 #define ENV_URMA_CTRL_CHANNEL_MODE "UBS_CTRL_CHANNEL_MODE"
@@ -174,6 +175,7 @@ UrmaJettyType UrmaSetting::UBS_JETTY_POOL_MODE =
     JETTY_TYPE_SHARED;                                      /* env "dedicated" | "shared", RC forces dedicated */
 uint32_t UrmaSetting::UBS_JETTY_POOL_SHARED_TX_COUNT = 128; /* shared pool send pJetty count */
 uint32_t UrmaSetting::UBS_JETTY_POOL_SHARED_RX_COUNT = 4;   /* total shared jfr count, split across pool ctxs */
+uint32_t UrmaSetting::UBS_JETTY_POOL_SHARED_TX_DEPTH = 2U * 1024U; /* shared TX (JFS) depth */
 CtrlChannelMode UrmaSetting::UBS_CTRL_CHANNEL_MODE = CtrlChannelMode::ISOLATED; /* env "isolated"(default) | "shared" */
 bool UrmaSetting::UBS_CONN_SHARED_BUF_ENABLE = true;
 
@@ -216,6 +218,7 @@ void UrmaSetting::Init() noexcept
         {"UBS_JETTY_POOL_MODE", UBS_JETTY_POOL_MODE == JETTY_TYPE_DEDICATED ? "dedicated" : "shared"},
         {"UBS_JETTY_POOL_SHARED_TX_COUNT", std::to_string(UBS_JETTY_POOL_SHARED_TX_COUNT)},
         {"UBS_JETTY_POOL_SHARED_RX_COUNT", std::to_string(UBS_JETTY_POOL_SHARED_RX_COUNT)},
+        {"UBS_JETTY_POOL_SHARED_TX_DEPTH", std::to_string(UBS_JETTY_POOL_SHARED_TX_DEPTH)},
         {"UBS_CTRL_CHANNEL_MODE", UBS_CTRL_CHANNEL_MODE == CtrlChannelMode::ISOLATED ? "isolated" : "shared"},
         {"UBS_CONN_SHARED_BUF_ENABLE", UBS_CONN_SHARED_BUF_ENABLE ? "true" : "false"},
         {"UBS_CONN_SHARED_BUF_PAGE_COUNT", std::to_string(UBS_CONN_SHARED_BUF_PAGE_COUNT)},
@@ -270,6 +273,7 @@ void UrmaSetting::AddRules()
                                {ENV_UBS_TX_MERGE_MAX_IOVCNT, false, 1, 65536},
                                {ENV_URMA_JETTY_POOL_SHARED_TX_COUNT, false, 1, SHARED_TX_COUNT_MAX},
                                {ENV_URMA_JETTY_POOL_SHARED_RX_COUNT, false, 4, SHARED_RX_COUNT_MAX},
+                               {ENV_URMA_JETTY_POOL_SHARED_TX_DEPTH, false, 1, URMA_MAX_JFS_DEPTH},
                                {ENV_UBS_CONN_SHARED_BUF_ENABLE, false, 0, 1},
                                {ENV_URMA_POLL_BATCH_SIZE, false, 16, 256},
                                {ENV_UBS_CONN_SHARED_BUF_PAGE_COUNT, false, 1, 32768},
@@ -450,6 +454,9 @@ Result UrmaSetting::LoadEnv()
     if (GS::GetEnvAndValidate(ENV_URMA_JETTY_POOL_SHARED_RX_COUNT, int64_env_value,
                               std::to_string(UBS_JETTY_POOL_SHARED_RX_COUNT))) {
         UBS_JETTY_POOL_SHARED_RX_COUNT = static_cast<uint32_t>(int64_env_value);
+    }
+    if (GS::GetEnvAndValidate(ENV_URMA_JETTY_POOL_SHARED_TX_DEPTH, int64_env_value)) {
+        UBS_JETTY_POOL_SHARED_TX_DEPTH = static_cast<uint32_t>(int64_env_value);
     }
     if (GS::GetEnvAndValidate(ENV_URMA_CTRL_CHANNEL_MODE, str_env_value,
                               UBS_CTRL_CHANNEL_MODE == CtrlChannelMode::ISOLATED ? "isolated" : "shared")) {
