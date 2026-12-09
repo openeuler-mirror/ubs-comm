@@ -19,6 +19,7 @@
 #include <climits>
 
 #include "common/ubsocket_common_includes.h"
+#include "common/ubsocket_fd_table.h"
 #include "common/ubsocket_global_setting.h"
 #include "ubsocket_socket_helper.h"
 #include "under_api/dl_libc_api.h"
@@ -110,9 +111,9 @@ Result ConnReactorThread::Init(int thread_index)
         return UBS_OK; /* 幂等 */
     }
 
-    int event_fd = eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC);
+    int event_fd = CreateHighEventFd();
     if (event_fd < 0) {
-        UBS_VLOG_ERR("ConnReactorThread eventfd() failed, errno: %d, errmsg: %s\n", errno, Func::Error2Str(errno));
+        UBS_VLOG_ERR("ConnReactorThread eventfd create failed, errno: %d, errmsg: %s\n", errno, Func::Error2Str(errno));
         started_.store(false);
         return UBS_ERROR;
     }

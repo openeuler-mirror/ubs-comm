@@ -40,6 +40,9 @@ uint32_t ClampFdTableTarget(uint32_t want, uint64_t rlim_cur) noexcept;
  * 返回实际使用的目标（成功），0 = 未做或失败（失败只打 WARN，不影响初始化）。 */
 uint32_t PreExpandFdTable(uint32_t want) noexcept;
 
+/* Create a nonblocking, close-on-exec eventfd above the managed socket fd range. */
+int CreateHighEventFd() noexcept;
+
 } // namespace ubs
 } // namespace ock
 

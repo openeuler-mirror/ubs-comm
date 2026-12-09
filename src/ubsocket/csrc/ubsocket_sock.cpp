@@ -13,6 +13,7 @@
 #include <netinet/tcp.h>
 #include <cstdarg>
 #include "common/ubsocket_common_includes.h"
+#include "common/ubsocket_fd_table.h"
 #include "common/ubsocket_logger.h"
 #include "core/ubsocket_conn_reactor.h"
 #include "core/ubsocket_raw_socket.h"
@@ -67,6 +68,11 @@ UBS_API int UB_API_WRAP(socket)(int domain, int type, int protocol)
         UBS_VLOG_ERR("socket() failed, ret: %d, errno: %d, errmsg: %s\n", fd, errno, Func::Error2Str(errno));
         return fd;
     }
+    if (UNLIKELY(static_cast<uint32_t>(fd) >= FD_CAPACITY_HARD_LIMIT)) {
+        LibcApi::close(fd);
+        errno = EMFILE;
+        return -1;
+    }
     SocketPtr socketPtr;
     SocketProtocol socketType = useUb ? SocketProtocol::URMA : SocketProtocol::TCP;
     Result ret = SocketBase::Create(fd, socketType, socketPtr);
@@ -78,10 +84,12 @@ UBS_API int UB_API_WRAP(socket)(int domain, int type, int protocol)
         return -1;
     }
     if (useUb) {
-        int event_fd = eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC);
+        int event_fd = CreateHighEventFd();
         if (event_fd < 0) {
-            UBS_VLOG_ERR("eventfd() failed, ret: %d, errno: %d, errmsg: %s\n", event_fd, errno, Func::Error2Str(errno));
+            const int savedErrno = errno;
+            UBS_VLOG_ERR("eventfd create failed, errno: %d, errmsg: %s\n", savedErrno, Func::Error2Str(savedErrno));
             LibcApi::close(fd);
+            errno = savedErrno;
             return -1;
         }
         socketPtr->event_fd_ = event_fd;

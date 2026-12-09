@@ -12,10 +12,13 @@
 
 #include <cerrno>
 #include <fcntl.h>
+#include <sys/eventfd.h>
 #include <sys/resource.h>
 #include <unistd.h>
 
+#include "ubsocket_defines.h"
 #include "ubsocket_logger.h"
+#include "under_api/dl_libc_api.h"
 
 namespace ock {
 namespace ubs {
@@ -48,25 +51,42 @@ uint32_t PreExpandFdTable(uint32_t want) noexcept
                       static_cast<unsigned long long>(soft));
         return 0;
     }
-    /* 这里直接用 libc：本函数在 DlApi::Load 之前调用，且 ubsocket 不拦截 open/fcntl/close */
-    const int dummy = ::open("/dev/null", O_RDONLY | O_CLOEXEC);
+    /* Resolve libc lazily so closing the temporary fds bypasses the POSIX hooks during initialization. */
+    const int dummy = LibcApi::open("/dev/null", O_RDONLY | O_CLOEXEC, 0UL);
     if (dummy < 0) {
         UBS_VLOG_WARN("pre-expand fd table: open /dev/null failed, errno %d\n", errno);
         return 0;
     }
-    const int high = ::fcntl(dummy, F_DUPFD_CLOEXEC, static_cast<int>(target));
+    const int high = LibcApi::fcntl(dummy, F_DUPFD_CLOEXEC, static_cast<unsigned long>(target));
     const int dup_errno = errno;
     uint32_t done = 0;
     if (high < 0) {
         UBS_VLOG_WARN("pre-expand fd table to %u failed, errno %d\n", target, dup_errno);
     } else {
-        (void)::close(high);
+        (void)LibcApi::close(high);
         done = target;
         UBS_VLOG_INFO("fd table pre-expanded: want %u, target %u (RLIMIT_NOFILE soft %llu)\n", want, target,
                       static_cast<unsigned long long>(soft));
     }
-    (void)::close(dummy);
+    (void)LibcApi::close(dummy);
     return done;
+}
+
+int CreateHighEventFd() noexcept
+{
+    const int minFd = static_cast<int>(FD_CAPACITY_HARD_LIMIT);
+    const int fd = LibcApi::eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC);
+    if (fd < 0 || fd >= minFd) {
+        return fd;
+    }
+
+    const int highFd = LibcApi::fcntl(fd, F_DUPFD_CLOEXEC, static_cast<unsigned long>(minFd));
+    const int savedErrno = errno;
+    (void)LibcApi::close(fd);
+    if (highFd < 0) {
+        errno = savedErrno;
+    }
+    return highFd;
 }
 
 } // namespace ubs

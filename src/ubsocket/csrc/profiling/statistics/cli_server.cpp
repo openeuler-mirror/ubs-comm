@@ -12,7 +12,6 @@
 
 #include "cli_server.h"
 
-#include <sys/eventfd.h>
 #include <sys/socket.h>
 #include <sys/time.h>
 #include <sys/un.h>
@@ -24,6 +23,7 @@
 
 #include "cli_message_buffer.h"
 #include "cli_message_header.h"
+#include "common/ubsocket_fd_table.h"
 #include "common/ubsocket_functions.h"
 #include "common/ubsocket_global_setting.h"
 #include "common/ubsocket_logger.h"
@@ -159,7 +159,7 @@ int CLIServer::InternalEpollEnable()
         return -1;
     }
 
-    wakeup_fd_ = eventfd(0, EFD_NONBLOCK);
+    wakeup_fd_ = CreateHighEventFd();
     if (wakeup_fd_ < 0) {
         UBS_VLOG_ERR("Failed to create wakeup event file descriptor");
         return -1;

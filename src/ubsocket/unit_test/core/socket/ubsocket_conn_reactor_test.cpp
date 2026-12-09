@@ -25,6 +25,7 @@
 #include <thread>
 #include <vector>
 
+#include "common/ubsocket_defines.h"
 #include "common/ubsocket_global_setting.h"
 #include "common/ubsocket_lock.h"
 #include "common/ubsocket_logger.h"
@@ -37,7 +38,18 @@ using namespace ock::ubs;
 
 namespace {
 static const int TEST_FD = 100;
-static const int TEST_EVENT_FD = 600;
+static const int TEST_EVENT_FD = static_cast<int>(FD_CAPACITY_HARD_LIMIT);
+
+static int MockCreateEventFd(unsigned int, int)
+{
+    return TEST_EVENT_FD;
+}
+
+static int MockCreateEventFdFail(unsigned int, int)
+{
+    errno = EMFILE;
+    return -1;
+}
 
 static int g_close_calls = 0;
 static int MockCloseCount(int)
@@ -301,7 +313,7 @@ TEST_F(ConnReactorTest, EventFdTable_IncDecLoad_MissingEntryNoOpAndZeroFloor)
 
 TEST_F(ConnReactorTest, Init_EventfdFail_ReturnsError)
 {
-    MOCKER(eventfd).stubs().will(returnValue(-1));
+    LibcApi::eventfd_ptr = MockCreateEventFdFail;
     ConnReactorThread thread;
     EXPECT_EQ(UBS_ERROR, thread.Init(0));
     EXPECT_FALSE(thread.started_.load());
@@ -310,7 +322,7 @@ TEST_F(ConnReactorTest, Init_EventfdFail_ReturnsError)
 
 TEST_F(ConnReactorTest, Init_Stop_RealThreadLifecycle)
 {
-    MOCKER(eventfd).stubs().will(returnValue(TEST_EVENT_FD));
+    LibcApi::eventfd_ptr = MockCreateEventFd;
     LibcApi::poll_ptr = MockPollZero;
     LibcApi::close_ptr = MockCloseCount;
 
@@ -689,7 +701,7 @@ TEST_F(ConnReactorTest, Dispatcher_CancelNotStarted_NoOp)
 
 TEST_F(ConnReactorTest, Dispatcher_StartStop_RealThreads)
 {
-    MOCKER(eventfd).stubs().will(returnValue(TEST_EVENT_FD));
+    LibcApi::eventfd_ptr = MockCreateEventFd;
     LibcApi::poll_ptr = MockPollZero;
     LibcApi::close_ptr = MockCloseCount;
 
@@ -720,7 +732,7 @@ TEST_F(ConnReactorTest, EventFdTable_DecLoad_DecrementsActiveLoad)
 
 TEST_F(ConnReactorTest, Init_SecondCall_Idempotent)
 {
-    MOCKER(eventfd).stubs().will(returnValue(TEST_EVENT_FD));
+    LibcApi::eventfd_ptr = MockCreateEventFd;
     LibcApi::poll_ptr = MockPollZero;
     LibcApi::close_ptr = MockCloseCount;
 
@@ -912,7 +924,7 @@ TEST_F(ConnReactorTest, Stop_WithPendingServerConnection_AbortsAndCloses)
 
 TEST_F(ConnReactorTest, Dispatcher_StartInitThreadFail_ReturnsError)
 {
-    MOCKER(eventfd).stubs().will(returnValue(-1)); /* 首个线程 Init 失败 */
+    LibcApi::eventfd_ptr = MockCreateEventFdFail; /* 首个线程 Init 失败 */
     ConnDispatcher &dispatcher = ConnDispatcher::Instance();
     dispatcher.Stop();
     EXPECT_EQ(UBS_ERROR, dispatcher.Start(1));
@@ -922,7 +934,7 @@ TEST_F(ConnReactorTest, Dispatcher_StartInitThreadFail_ReturnsError)
 
 TEST_F(ConnReactorTest, Dispatcher_StartTwice_Idempotent)
 {
-    MOCKER(eventfd).stubs().will(returnValue(TEST_EVENT_FD));
+    LibcApi::eventfd_ptr = MockCreateEventFd;
     LibcApi::poll_ptr = MockPollZero;
     LibcApi::close_ptr = MockCloseCount;
 
@@ -936,7 +948,7 @@ TEST_F(ConnReactorTest, Dispatcher_StartTwice_Idempotent)
 
 TEST_F(ConnReactorTest, Dispatcher_SubmitAndCancel_RealThread)
 {
-    MOCKER(eventfd).stubs().will(returnValue(TEST_EVENT_FD));
+    LibcApi::eventfd_ptr = MockCreateEventFd;
     MOCKER(eventfd_write).stubs().will(returnValue(0));
     LibcApi::poll_ptr = MockPollZero;
     LibcApi::close_ptr = MockCloseCount;
@@ -958,7 +970,7 @@ TEST_F(ConnReactorTest, Dispatcher_SubmitAndCancel_RealThread)
 
 TEST_F(ConnReactorTest, RunLoop_ProcessesReadyFds)
 {
-    MOCKER(eventfd).stubs().will(returnValue(TEST_EVENT_FD));
+    LibcApi::eventfd_ptr = MockCreateEventFd;
     MOCKER(eventfd_write).stubs().will(returnValue(0));
     LibcApi::read_ptr = MockReadEagain;
     LibcApi::close_ptr = MockCloseCount;
@@ -1055,7 +1067,7 @@ TEST_F(ConnReactorTest, RunLoop_ScanAndPollErrorPaths)
     int saved_level = Logger::Instance().GetLogLevel();
     Logger::Instance().SetLogLevel(LEVEL_COUNT); /* 静默错误日志，避免刷屏 */
 
-    MOCKER(eventfd).stubs().will(returnValue(TEST_EVENT_FD));
+    LibcApi::eventfd_ptr = MockCreateEventFd;
     MOCKER(eventfd_write).stubs().will(returnValue(0));
     LibcApi::poll_ptr = MockPollErrnoMode;
     LibcApi::close_ptr = MockCloseCount;
@@ -1077,7 +1089,7 @@ TEST_F(ConnReactorTest, RunLoop_ScanAndPollErrorPaths)
 
 TEST_F(ConnReactorTest, RunLoop_NonEintrPollErrorAfterStop_Breaks)
 {
-    MOCKER(eventfd).stubs().will(returnValue(TEST_EVENT_FD));
+    LibcApi::eventfd_ptr = MockCreateEventFd;
     MOCKER(eventfd_write).stubs().will(returnValue(0));
     LibcApi::poll_ptr = MockPollBlockUntilStoppedThenError;
     LibcApi::close_ptr = MockCloseCount;

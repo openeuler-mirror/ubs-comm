@@ -22,7 +22,9 @@
 namespace ock {
 namespace ubs {
 
-constexpr uint32_t EPOLL_MAP_INITIAL_CAPACITY = 45000;
+/* 按 20 万条连接（每条 1 个 socket fd 注册进 epoll）预留，另留约 12.5% 余量，
+ * 避免建链/事件注册期间 unordered_map rehash 打断热路径。 */
+constexpr uint32_t EPOLL_MAP_INITIAL_CAPACITY = 225000;
 
 enum EpollEventType : uint64_t {
     EPOLL_EVENT_RAW_SOCKET = 0,

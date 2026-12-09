@@ -142,7 +142,7 @@ TEST(FdTablePreExpandTest, TargetAboveSoftLimitIsClampedNotFailed)
 
 TEST(FdTableSettingTest, DefaultAndEnv)
 {
-    constexpr uint32_t defaultTarget = 100000;
+    constexpr uint32_t defaultTarget = 400000;
     EXPECT_EQ(GlobalSetting::UBS_PRE_ALLOC_SYSTEM_FD_NUM, defaultTarget);
     GlobalSetting::AddRules();
     struct Case {

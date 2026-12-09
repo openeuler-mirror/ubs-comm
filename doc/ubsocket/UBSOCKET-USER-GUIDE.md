@@ -102,7 +102,7 @@ int epoll_wait(int epfd, struct epoll_event *events, int maxevents, int timeout)
 | UBS_CONN_SHARED_BUF_PAGE_SIZE | shared conn-buf 收发页大小（字节），仅支持 1024/2048/4096。开发调试项。 | {1024, 2048, 4096} | 2048 | 否 |
 | UBS_POLL_BATCH_SIZE | 聚合 poller 单轮 drain 时一次拉取的 CQE 数上限。开发调试项。 | [16, 256] | 32 | 否 |
 | UBS_PORT_COOLDOWN_SEC | 故障 port 口冷却时间（秒）。开发调试项。 | [1, 300] | 60 | 否 |
-| UBS_PRE_ALLOC_SYSTEM_FD_NUM | fd 表预扩容目标：`ubsocket_init` 一开始把进程 fd 表撑到能容纳该 fd 号，避免建链途中多线程扩容等待 RCU 宽限期；默认 100000 对应 131072 档；0=关闭。开发调试项。 | [0, 1048576] | 100000 | 否 |
+| UBS_PRE_ALLOC_SYSTEM_FD_NUM | `ubsocket_init` 开始时预扩容进程 fd 表，避免建链期间多线程扩容等待 RCU 宽限期。默认 400000 对应 524288 档，0=关闭。开发调试项。 | [0, 1048576] | 400000 | 否 |
 | UBS_DEV_NAME | UB 设备名称。指定后按 `UBS_DEV_EID_INDEX` 精确选卡，为空自动选卡（默认 bonding 设备）。调试裸设备时先通过 `urma_admin show` 查询再填写。 | 非空设备名或空 | 空 | 否 |
 | UBS_DEV_EID_INDEX | EID 序号选择，与 `UBS_DEV_NAME` 配套使用。 | [0, 256] | 0 | 否 |
 | UBS_LINK_PRIORITY | link/jetty 优先级（SL），经 CreateJfsJfrJetty 传入 jetty 创建。-1 表示不设置，建链时换算为 UINT8_MAX 交由底层默认。brpc 场景下 gflag `ubsocket_link_priority` 默认值 4 覆盖。 | [-1, 15] | -1 | 否 |

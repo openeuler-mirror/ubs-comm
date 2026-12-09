@@ -10,7 +10,6 @@
  */
 #include "urma_conn_ops.h"
 
-#include <sys/eventfd.h>
 #include <sys/socket.h>
 
 #include <algorithm>
@@ -18,6 +17,7 @@
 #include <cstring>
 
 #include "common/ubsocket_common_includes.h"
+#include "common/ubsocket_fd_table.h"
 #include "common/ubsocket_version.h"
 #include "core/ubsocket_socket.h"
 #include "core/ubsocket_socket_helper.h"
@@ -605,7 +605,7 @@ bool UrmaConnOps::EnsureSocketCreated()
 
     SocketPtr created;
     Result ret = SocketBase::Create(fd_, SocketProtocol::URMA, created);
-    int event_fd = (ret == UBS_OK) ? eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC) : -1;
+    int event_fd = (ret == UBS_OK) ? CreateHighEventFd() : -1;
     if (ret != UBS_OK) {
         UBS_SLOG_ERR("UrmaConnOps failed to create the URMA socket wrapper for this accepted fd, so negotiate cannot "
                      "continue on the URMA path. ( "
@@ -614,7 +614,7 @@ bool UrmaConnOps::EnsureSocketCreated()
     }
 
     if (event_fd < 0) {
-        UBS_SLOG_ERR("UrmaConnOps eventfd() failed while creating the URMA socket, so readiness signaling cannot be "
+        UBS_SLOG_ERR("UrmaConnOps eventfd create failed while creating the URMA socket, so readiness cannot be "
                      "registered and setup aborts. ( "
                      << "errno=" << errno << ", errmsg=" << Func::Error2Str(errno) << ", local_fd=" << fd_ << " )");
         return false;
