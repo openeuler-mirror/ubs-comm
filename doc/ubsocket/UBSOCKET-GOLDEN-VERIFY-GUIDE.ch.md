@@ -73,7 +73,7 @@ ldd src/ubsocket/build/tools/golden/golden | grep ubsocket
 
 # 确认 urma 设备可见（底层库自带工具）
 urma_admin show               # 概览（可能只显示 bonding 设备一行）
-urma_admin show --all --whole # 拿 conn 所需 eid index: 从 udmac* 设备的 eidN 标签取 N
+urma_admin show --all --whole # 手动设置 UBS_DEV_EID_INDEX 时，从 udmac* 设备的 eidN 标签取 N
 
 # 快速冒烟：版本 + 帮助
 ./golden -v
@@ -172,22 +172,34 @@ urma_admin show --all --whole # 拿 conn 所需 eid index: 从 udmac* 设备的 
 - **参数**：`device-type`(仅 `ub`) / `device-name`(可选过滤) / `device-detail`(short\|whole, 默认 short)
 - **预期**：打印设备清单；末尾 `Total device count: N` 为**全量设备数（不受 `--device-name` 过滤影响）**；指定名称过滤时另打印 `Device count whose name contains '<name>': M`（M 为过滤后条数）。无设备时 `Init urma backend failed` 或报无设备
 
-### 3.6 `conn` — 并发建链性能
+### 3.6 `conn` — 并发 UBSocket 异步建链性能
 
 ```bash
-# 服务端（--device-eid-index 需用本机 urma_admin show --all --whole 查实际 eid index, 不一定是 0）
-./golden conn --role=server --protocol=urma_rtp --ip=127.0.0.1 --port=20000 \
-    --device-name=<device> --device-eid-index=<index> --thread-count=64
-# 客户端
-./golden conn --role=client --protocol=urma_rtp --ip=127.0.0.1 --port=20000 \
-    --device-name=<device> --device-eid-index=<index> --thread-count=64
+# 服务端监听所有本机 IPv4 地址，协议默认 ub
+./golden conn --role=server --ip=0.0.0.0 --port=20000
+
+# 客户端：64 线程并发异步建链（每线程 1 个 ubsocket_epoll + 1 条连接）
+./golden conn --role=client --protocol=ub --ip=<server-ip> --port=20000 --thread-count=64
+
+# 客户端：1024 线程并发异步建链（大并发前确认 ulimit -n 与 fs.epoll.max_user_instances）
+./golden conn --role=client --protocol=ub --ip=<server-ip> --port=20000 --thread-count=1024
+
+# 可选指定单卡与 EID（urma_rtp 等价于 ub，CLI 设备参数透传写入 UBS_DEV_NAME / UBS_DEV_EID_INDEX 并优先覆盖环境变量）
+./golden conn --role=client --protocol=urma_rtp --ip=<server-ip> --port=20000 \
+    --device-name=udmac0 --device-eid-index=2 --thread-count=64
 ```
 
-- **参数**：`device-name`(必选) / `device-eid-index`[0-100, 必选] / `thread-count`[1-1024, 默认1] / `role` / `protocol`(**仅 `urma_rtp`**) / `ip` / `port`
-- **⚠️ 地址语义**：上面示例两端均为 `127.0.0.1`，**仅适合同机**；跨机时 client 的 `--ip` 必须是 server 的 IP（server 的 `--ip` 为本端监听 IP）。
-- **⚠️ eid index**：`--device-eid-index` 取 `urma_admin show --all --whole` 中对应 `udmac*` 设备的 `eidN` 的 N（不一定从 0 开始）。server 启动会打印客户端提示命令，已回显本端实际 `--device-eid-index`/`--device-name`，可直接复制；若客户端目标设备不同，需替换为客户端本机 eid。
-- **通过判据（client 侧）**：输出 `Connect performance summary`，含 `Concurrent threads` / `Finished threads` / `Connect times` / `Total time` / `Avg time` / `Min/Max`，以及 `Create jfc/jfr/jfs/jetty avg`、`Exchange avg` 分项；`Finished threads == thread-count`、`Connect times == thread-count`、client RC=0；**不得出现 `ImportRemoteJetty EPERM`**（tp_type 已与 socket 侧一致用 `UrmaTpTypeOf(UBS_TRANS_MODE)`，EPERM 即回归）；`std::locale` 不可用时打印 `Warning: en_US.UTF-8 locale unavailable` 后继续（不 abort）
-- **⚠️ server 长驻**：server 侧无汇总报告且持续 accept，客户端完成后由测试框架 `timeout` 终止（server RC=124 属预期）；建链交换仅校验交换凭证（jetty id/token），不对业务 payload 做一致性校验。
+- **参数**：`role`（必选，`client|server`） / `protocol`（可选，`ub|tcp|urma_rtp`，默认 `ub`，`urma_rtp` 等价于 `ub`） / `ip`（必选） / `port`[10000-65535，必选] / `thread-count`[1-1024，默认 1，client 并发线程数，每线程 1 个 `ubsocket_epoll` + 1 条连接]。
+- UBSocket 默认**自动发现多个设备**。`--device-name` 和 `--device-eid-index`（`int64`，0–256）均可省略，也可按需传入：显式传入时在 `ubsocket_init()` 前透传写入 `UBS_DEV_NAME` / `UBS_DEV_EID_INDEX`（**CLI 优先覆盖已有环境变量**），并打印实际生效的设备来源（若仅传 `--device-eid-index` 而未指定设备名或 `UBS_DEV_NAME`，库侧仍走自动发现；固定单卡时需确保与对端可达的设备匹配）。工具不会自动改写 `UBS_CONN_SHARED_BUF_PAGE_COUNT` 等库侧缓冲池环境变量，多卡自动发现场景如需调整请由使用者显式设置。
+- **建链模式与内部 poll 池**：`conn` 走 UBSocket 公开 API，UB 模式在 `ubsocket_init()` 前强制设置 `UBS_CONNECTS_MODE=full_async`（覆盖外部环境变量，与 bRPC 保持一致）；库内建链 poll 线程数通过 `UBS_CONNECTS_POLL_THREAD_NUM=<N>`（默认 `1`）控制；支持 `--protocol=tcp` 在可初始化 UBSocket 的环境中作为纯 TCP 对照组。
+- server 的监听 socket 仅启用 `SO_REUSEADDR`。监听 `0.0.0.0` 时，请将建议命令中的 `--ip=<SERVER_IP>` 替换为客户端可达的服务端 IPv4 地址。若绑定了具体地址，建议命令直接显示该地址。
+- **通过判据（client + server 双端对账）**：client 输出 `Connect performance summary`，包含 `Protocol`、`Client threads`、`Target connections`、`Settled connections`、`Established (URMA/TCP)`（单列 `via epoll (async)` 与 `immediate (sync)`）、`TCP fallback`（UB 模式）、`Failed`、`Timed out`、`Wall time`、`Connect rate`（`conn/s`）以及 `Avg/Min/P50/P99/Max latency`。
+  - `ub`（强制 `full_async`）验收：要求 client 侧 `via epoll (async) == thread-count`、`immediate (sync) == 0`、`TCP fallback == 0`、`Failed == 0`、`Timed out == 0` 且 RC=0，**同时核对 server 侧 `Server summary`**（通过双端对账验证服务端实际接收连接数与协商协议与客户端一致）：
+    - **每轮重启 server**：要求 `total_accepted == urma == 本轮 thread-count`、`tcp == 0`、`register_failed == 0`；
+    - **复用同一 server 连续多轮压测**：server 汇总输出的是进程启动到退出的**累计数**，要求 `total_accepted == urma == 该 server 生命周期内所有轮次 thread-count 之和`、`tcp == 0`、`register_failed == 0`（例如先跑 1 条再跑 1024 条，全成功时应看到 `total_accepted=1025, urma=1025`）。
+  - `--protocol=tcp` 对照组：允许 `immediate (sync)` 完成，要求总 `Established == thread-count` 且 `Failed == Timed out == 0`，client RC=0。
+- **⚠️ server 长驻与退出**：server 持续异步 `accept` 并回收已关闭连接，支持连续多轮压测；遇到 `EMFILE` 等持续性 accept 错误时会输出 errno 与 `Server summary` 后返回非零退出（避免水平触发空转刷日志）；收到 `SIGINT`/`SIGTERM`（或 `timeout`）时优雅关闭全部活跃连接并输出 `Server summary`（含 `total_accepted`/`urma`/`tcp`/`register_failed`/`peak_active`/`active_at_exit`，`timeout` 触发时 server RC=124 属预期）。
+- **系统资源建议**：大并发（如 `--thread-count=1024`）时，每个 client 线程同时持有 1 个 `epoll_fd` 和 1 条 socket（每个 UB socket 打开 1 个 TCP fd 和 1 个 `eventfd` 直至批量关闭），两端 `ulimit -n` 建议 ≥ 8192，客户端同时确认 `sysctl fs.epoll.max_user_instances` ≥ `thread-count`（且每个 `UrmaEventPoll` 约预留数百 KB 哈希表内存），服务端 `net.core.somaxconn` 与 `net.ipv4.tcp_max_syn_backlog` 建议均 ≥ 1024；可根据需要通过 `UBS_CONNECTS_POLL_THREAD_NUM` 调整库内共享建链 poll 线程数。
 
 ### 3.7 日志级别
 
@@ -244,8 +256,8 @@ ctest --test-dir src/ubsocket/build \
 | `Init urma backend failed` | liburma.so 找不到 / 无 urma 设备 | 装 liburma.so 并设 `LD_LIBRARY_PATH`；用 `urma_admin show` 确认设备 |
 | 链接期 `undefined reference to ock::ubs::urma::...` | release 构建 | 改用 `-DCMAKE_BUILD_TYPE=Debug` 或 Bazel |
 | 拷到新机器报 `cannot open shared object file: libubsocket.so` | RPATH 是构建目录绝对路径 | `export LD_LIBRARY_PATH=<libubsocket目录>:$LD_LIBRARY_PATH` 或拷贝到 `/usr/lib64` |
-| `conn` 报 `invalid value for param 'protocol'` | example 误导（已修正为 `urma_rtp`） | 用 `--protocol=urma_rtp` |
-| `conn` 报 `Create context failed` | `--device-eid-index` 在本机不存在 | `urma_admin show --all --whole` 查实际 eid index |
+| `conn` 报 `invalid value for param 'protocol'` | 传入了不支持的协议名 | 用 `--protocol=ub`、`--protocol=tcp` 或兼容别名 `--protocol=urma_rtp` |
+| `conn` 报 `TCP fallback > 0` | UB 握手失败后触发 `UBS_AUTO_FALLBACK_TCP` 静默降级为 TCP | 检查服务端是否使用 `--protocol=ub`、设备/EID 与网络连通性，或设 `GOLDEN_LOG_LEVEL=0` 查看库侧握手日志 |
 | `WriteZeroCopy: local target seg is null` | 发送缓冲未走池化 registered 内存（UB 大消息零拷贝前置条件） | 已修（golden 块感知消费者方案，issue #8）：发送/回显载荷经 `PooledIovChain` 按 64KB 上限拆多个池化块、多 iov 下发（与 brpc 多 BlockRef 打包一致），≤64KB 单块、>64KB 拆块均零拷贝；接收经 `ReadvToContiguous` 池化锚点 + 块链收集；2026-11-12 实机验证 4096/1024/128KB 均 CRC 0 全量通过，128KB 无池化告警 |
 | `pp` UB 阻塞模式卡死（`Read 'pong' ... result 4 errno 0`，两端 RC=124） | 阻塞客户端 read 循环用 `errno` 判断成功读取（`golden_cmd_pingpong.cpp`）：pong 已读出但 `errno` 残留 EAGAIN 时丢弃 pong，双方死等 | 已修（issue #1，模仿 brpc errno 纪律）：client/accepted fd 设非阻塞（库走 `shortReadAllowed` 单次返回）+ `ReadvWithRetry`/`WritevWithRetry` 以 `result > 0` 优先消费、仅 `result < 0 && EAGAIN/EINTR` 短轮询重试（60s 上限），不再依据 errno 误判 |
 | `pp` UB 服务端 `SelectJfc: NO jfc created` | accept 提前返回 EAGAIN 未重试（已修） | pp 服务端监听 fd 已非阻塞 + 60s 重试轮询；accept 完成前不 uninit |

@@ -54,11 +54,6 @@ static uint32_t CalculateCRC32(const uint8_t *data, size_t len)
     return CRC::Crc32(data, len);
 }
 
-static inline struct sockaddr *AsSockaddr(struct sockaddr_in *addr)
-{
-    return static_cast<struct sockaddr *>(static_cast<void *>(addr));
-}
-
 static uint32_t ReadUint32Le(const uint8_t *buf)
 {
     uint32_t val;
@@ -448,7 +443,7 @@ int SubCommandData::DataClient::InitSocket()
     addr.sin_port = htons(cmd_.port_);
     inet_pton(AF_INET, cmd_.ip_.c_str(), &addr.sin_addr);
 
-    int ret = ubsocket_connect(fd_, AsSockaddr(&addr), sizeof(addr));
+    int ret = ubsocket_connect(fd_, Func::AsSockaddr(&addr), sizeof(addr));
     if (ret < 0 && errno != EINPROGRESS) {
         int savedErrno = errno;
         std::cout << "Error: connect failed, errno: " << savedErrno << std::endl;
@@ -903,7 +898,7 @@ int SubCommandData::DataServer::InitListener()
     addr.sin_port = htons(cmd_.port_);
     addr.sin_addr.s_addr = htonl(INADDR_ANY);
 
-    if (ubsocket_bind(listenFd_, AsSockaddr(&addr), sizeof(addr)) < 0) {
+    if (ubsocket_bind(listenFd_, Func::AsSockaddr(&addr), sizeof(addr)) < 0) {
         std::cout << "Error: bind failed, errno: " << errno << std::endl;
         return -errno;
     }
@@ -939,7 +934,7 @@ int SubCommandData::DataServer::AcceptClient()
 {
     struct sockaddr_in clientAddr;
     socklen_t len = sizeof(clientAddr);
-    int fd = ubsocket_accept(listenFd_, AsSockaddr(&clientAddr), &len);
+    int fd = ubsocket_accept(listenFd_, Func::AsSockaddr(&clientAddr), &len);
     if (fd < 0) {
         if (errno == EAGAIN || errno == EWOULDBLOCK) {
             return 0;

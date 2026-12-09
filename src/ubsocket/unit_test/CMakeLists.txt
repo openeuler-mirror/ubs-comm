@@ -5,6 +5,7 @@ add_subdirectory(core/urma)
 add_subdirectory(iobuf/allocator)
 add_subdirectory(iobuf/block_cache)
 add_subdirectory(profiling)
+add_subdirectory(tools/golden)
 
 # 顶层入口文件（csrc/ubsocket.cpp）专用测试：ubsocket_init/ubsocket_init_options 的 POSIX 出口
 add_executable(ubsocket_test "")

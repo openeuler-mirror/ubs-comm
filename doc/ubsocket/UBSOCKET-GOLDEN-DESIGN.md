@@ -30,7 +30,7 @@ Golden 是一个**独立于业务框架的最小可执行诊断工具**：它只
 | FG1 | 连通性可验证     | 提供阻塞与 epoll 非阻塞两种 pingpong，验证建链、收发、事件通知三条链路         |
 | FG2 | 数据正确性可验证   | 提供带序号、长度与 CRC32 的消息测试，能区分"丢/乱序/截断/内容损坏"             |
 | FG3 | 设备状态可观测    | 枚举本机 URMA 设备及其属性，支持按名称过滤与全量展开                       |
-| FG4 | urma建链性能量化 | 并发建链并按urma建链的各阶段（Jfc/Jfs/Jfr/Jetty/交换/Import）给出耗时分布 |
+| FG4 | UBSocket 异步建链性能量化 | 通过公开 `ubsocket_*` API 以多线程并发发起非阻塞建链（每线程 1 个 `ubsocket_epoll` + 1 条连接），统计耗时分布与建链速率 |
 
 #### 1.2.2 非功能性目标
 
@@ -81,7 +81,7 @@ Golden 采用**子命令模式**：`argv[1]` 选择子命令，其余 `--key=val
 | `pp-epoll`    | 连通性可验证     | 非阻塞 epoll 驱动的 pingpong（10 轮）                     | 非阻塞建链、事件通知、ET 模式 errno 语义                  | `tcp`、`ub` |
 | `data`        | 数据正确性可验证   | 滑动窗口 + CRC32 回显数据传输                              | 消息完整性、顺序确认、QPS 限速、部分写处理                    | `tcp`、`ub` |
 | `show`        | 设备状态可观测    | 枚举本机 URMA 设备                                     | 设备存在性、名称、EID 等属性                           | 设备查询（不涉及建链）                   |
-| `conn`        | urma建链性能量化 | 并发 URMA 建链性能测试                                   | Jfc/Jfs/Jfr/Jetty 创建 + 凭证交换 + Import 的耗时分布 | `urma_rtp`                    |
+| `conn`        | UBSocket 异步建链性能量化 | 并发 UBSocket 异步建链性能测试                           | 非阻塞 `ubsocket_connect`/`ubsocket_accept`、多线程独立 `ubsocket_epoll`、`SO_ERROR` + `UBS_OPT_PROTOCOL` 校验 | `ub`、`tcp`（兼容别名 `urma_rtp`） |
 | `-h`          | 帮助信息完整     | 给出子命令与选项列表，以及指定子命令的参数与示例                         | 无                                          | 无                             |
 | `-v`          | 帮助信息完整     | 给出库libubsocket.so所需的版本号，运行时与该版本兼容的liburma.so均可运行 | 无                                          | 无                             |
 
@@ -123,14 +123,14 @@ Golden 采用**子命令模式**：`argv[1]` 选择子命令，其余 `--key=val
 - **适用**：部署前确认 URMA 设备是否可见、EID 索引与设备命名是否匹配。
 - **前置条件**：运行期需能 dlopen 到 `liburma.so`；加载/初始化失败时打印 `Init urma backend failed` 并返回 -1。
 
-#### 2.2.5 `conn` — 并发 URMA 建链性能测试
+#### 2.2.5 `conn` — 并发 UBSocket 异步建链性能测试
 
-- **行为**：client 起 `thread-count` 个并发任务，每个任务依次创建 Jfc→Jfs→Jfr→Jetty，通过**原生 libc TCP** 与 server 交换 `UrmaExchange{token, jetty_id}`，再 `ImportRemoteJetty`；server 用原生 TCP 监听，每 `accept` 一个连接就提交一个任务做同样的资源创建与交换。
-- **控制面与数据面分离**：TCP 仅用于交换 URMA 凭证，不承载业务数据，也不经过 UBSocket（完全绕过 `ubsocket_*`）。
-- **Profiling**：client 侧按 6 个阶段 + 1 个总计打点，最终合并输出 Total/Avg/Min/Max（单位 `us`）。
-- **输出**：并发线程数、完成线程数、建链次数、总耗时、均值、最小/最大值，以及各阶段均值/最小/最大值。
-- **适用**：评估单机并发建链能力、定位建链慢在哪个阶段。
-- **前置条件**：运行期需能 dlopen 到 `liburma.so`；加载/初始化失败时打印 `Init urma backend failed` 并返回 -1。
+- **行为**：通过 UBSocket 公开 C API（`ubsocket_init`/`ubsocket_socket`/`ubsocket_connect`/`ubsocket_listen`/`ubsocket_accept`/`ubsocket_epoll_*`/`ubsocket_getsockopt`/`ubsocket_close`）端到端压测 UBSocket 全异步建链路径（UB 模式在 `ubsocket_init()` 前强制写入 `UBS_CONNECTS_MODE=full_async` 覆盖外部环境变量）。
+- **Client 并发模型**：起 `thread-count` 个并发 client 线程（线程创建失败时安全中止起跑屏障并回收已建线程，不触发 `noexcept` 终止），每个线程各自持有 1 个独立 `ubsocket_epoll` 并发起 1 条非阻塞连接（即 1 线程 = 1 epoll + 1 连接，总连接数 = `thread-count`）。所有线程通过起跑屏障同步发起，单独统计“经 epoll 异步完成”与“立即（同步）完成”的连接数，校验 `ubsocket_getsockopt(SO_ERROR) == 0` 且 UB 模式下 `SOL_UB/UBS_OPT_PROTOCOL == URMA`（检测并禁止静默降级 TCP）；UB 模式固定要求所有目标连接都必须经异步 epoll 完成且协议为 URMA（发生同步回退直接判失败），`--protocol=tcp` 对照组允许立即完成；全部连接落定后再统一批量 `ubsocket_close`。
+- **Server 并发模型**：单 `ubsocket_epoll` 驱动非阻塞 `listen_fd`（先注册 epoll 再 `accept`，满足异步 `accept` 唤醒要求），每次唤醒循环排空 `ubsocket_accept` 直到 `EAGAIN`（单连接瞬态错误继续重试，遇到 `EMFILE` 等持续性错误打印 errno 与汇总后非零退出，避免水平触发空转刷日志）；新连接在成功注册进 epoll 后再统一累计 `total_accepted` 与协议计数（注册失败单独计入 `register_failed`），并监听对端关闭自动回收；响应 `SIGINT`/`SIGTERM` 优雅清理全部活跃 fd 并输出统计。
+- `--device-name` 和 `--device-eid-index`（`int64`，0–256）为可选参数：传入时在 `ubsocket_init()` 前透传写入 `UBS_DEV_NAME` / `UBS_DEV_EID_INDEX`（CLI 优先覆盖环境变量）；不传则沿用外部环境变量或默认自动发现多设备。`--protocol=urma_rtp` 仍是 `ub` 的别名。
+- **输出**：`Protocol`、`Client threads`、`Target connections`、`Settled connections`、`Established (URMA/TCP)`（细分 `via epoll (async)` 与 `immediate (sync)`）、`TCP fallback`、`Failed`、`Timed out`、`Wall time`、`Connect rate`（`conn/s`）以及单连接 `Total/Avg/Min/P50/P99/Max latency`（`us`）。
+- **适用**：端到端验证 UBSocket `full_async` 全异步建链功能、检测同步回退与静默降级 TCP、评估多线程并发异步建链速率与尾时延。
 
 #### 2.2.6 `-h` — 帮助信息
 
@@ -151,13 +151,13 @@ Golden 采用**子命令模式**：`argv[1]` 选择子命令，其余 `--key=val
 
 | 能力                             | `pp` | `pp-epoll` | `data`     | `show` | `conn`                |
 | ------------------------------ | ---- | ---------- | ---------- | ------ | --------------------- |
-| 纯 TCP（无 UB 硬件）                 | 支持   | 支持         | 支持         | 不适用    | 不支持（控制面 TCP，业务面 URMA） |
-| UB 传输（`ub`，映射 `UBS_PROTOCOL_UB_RM_RTP`） | 支持   | 支持         | 支持         | 不适用    | 不适用                   |
-| 阻塞 I/O                         | 是    | 否          | 否          | 不适用    | 原生阻塞 TCP              |
-| 非阻塞 + EPOLLET                  | 否    | 是          | 是          | 不适用    | 否                     |
-| 消息完整性校验                        | 仅长度  | 内容比对       | CRC32 + 序号 | 不适用    | 不适用                   |
-| 性能统计                           | 总耗时  | 总耗时        | 吞吐/耗时      | 不适用    | 分阶段耗时                 |
-| 多连接                            | 否（单连接） | 否（单连接）     | server 多连接 | 不适用    | 是（≤8192）              |
+| 纯 TCP（无 UB 硬件）                 | 支持   | 支持         | 支持         | 不适用    | 支持 TCP 对照（仍需可初始化 UBSocket 环境） |
+| UB 传输（`ub`，映射 `UBS_PROTOCOL_UB_RM_RTP`） | 支持   | 支持         | 支持         | 不适用    | 支持（兼容 `urma_rtp`） |
+| 阻塞 I/O                         | 是    | 否          | 否          | 不适用    | 否                    |
+| 非阻塞 + EPOLLET                  | 否    | 是          | 是          | 不适用    | 是                    |
+| 消息完整性校验                        | 仅长度  | 内容比对       | CRC32 + 序号 | 不适用    | 不适用（仅建链 + 协议校验） |
+| 性能统计                           | 总耗时  | 总耗时        | 吞吐/耗时      | 不适用    | 墙钟/速率/P50/P99/Max |
+| 多连接                            | 否（单连接） | 否（单连接）     | server 多连接 | 不适用    | 是（client ≤1024，server 多连接常驻） |
 
 ### 2.4 参数总表
 
@@ -173,10 +173,10 @@ Golden 采用**子命令模式**：`argv[1]` 选择子命令，其余 `--key=val
 | `msg-size`         | int64 | `data`                         | 1–1048576，默认 1024                          | 单条消息体大小（仅 client 生效）   |
 | `qps`              | int64 | `data`                         | 0–100000，默认 0                              | 发送限速，0=不限（仅 client 生效） |
 | `device-type`      | enum  | `show`                         | 必选，`ub`                                    | 设备类型                   |
-| `device-name`      | str   | `show`/`conn`                  | `show` 可选（子串过滤）；`conn` 必选                 | 设备名                    |
+| `device-name`      | str   | `show`/`conn`                  | 可选 | `show` 按子串过滤，`conn` 透传写入 `UBS_DEV_NAME`（CLI 优先） |
 | `device-detail`    | enum  | `show`                         | `short\|whole`，默认 `short`                  | 输出详细程度                 |
-| `device-eid-index` | int64 | `conn`                         | 必选，0–100                                   | EID 索引                 |
-| `thread-count`     | int64 | `conn`                         | 1–1024，默认 1                                | 并发线程数                  |
+| `device-eid-index` | int64 | `conn`                         | 可选，0–256，可单独传入 | 透传写入 `UBS_DEV_EID_INDEX`（CLI 优先，配合设备名生效） |
+| `thread-count`     | int64 | `conn`                         | 1–1024，默认 1                                | 并发 client 线程数，每线程 1 个 epoll + 1 条连接（client 生效） |
 
 `-h` 与 `-v` 不参与 `ParamRuleMap`：`-h` 作为 `argv[1]` 或第三个参数被识别；`-v` 与其他子命令一样按名字查表、`Execute()`，二者都不作为其他子命令的参数声明。
 
@@ -214,13 +214,13 @@ Golden 采用**子命令模式**：`argv[1]` 选择子命令，其余 `--key=val
         v                     v                     v                   |  被 main、框架   |
 +----------------+   +----------------+   +----------------+            |  与各子命令共享   |
 |  SubCommand    |   |  SubCommand    |   |  SubCommand    |  依赖      |  自身不依赖 URMA  |
-| PP / PP-Epoll  |   |   Data (data)  |   |  Show / Conn   |------->    |                 |
+| PP/PP-Ep/Conn  |   |   Data (data)  |   |  Show (show)   |------->    |                 |
 +--------+-------+   +--------+-------+   +--------+-------+            +------------------+
          |                    |                    |
          v                    v                    v
 +----------------+   +----------------+   +----------------+
-| PPClient /     |   | DataClient /   |   | UrmaClient /   |
-| PPServer       |   | DataServer     |   | UrmaServer     |
+| PP / Epoll /   |   | DataClient /   |   | UrmaDevice     |
+| ConnClient/Srv |   | DataServer     |   | 枚举直连       |
 +--------+-------+   +--------+-------+   +--------+-------+
          |                    |                    |
          +----------+---------+                    |
@@ -228,7 +228,7 @@ Golden 采用**子命令模式**：`argv[1]` 选择子命令，其余 `--key=val
 +-------------------------------------+            |
 | UBSocket 公开 API（ubsocket_*）      |            |
 | socket/bind/listen/accept/connect/  |            |
-| readv/writev/epoll_*                |            |
+| readv/writev/getsockopt/epoll_*     |            |
 +------------------+------------------+            |
                    |                               |
                    +---------------+---------------+   南向依赖
@@ -242,10 +242,10 @@ Golden 采用**子命令模式**：`argv[1]` 选择子命令，其余 `--key=val
 
 图中两条南向路径：
 
-1. **数据面**：`pp`/`data` 经 UBSocket 公开 API（`ubsocket_*`）落到 URMA 后端；
-2. **URMA 直连**：`show` 直接枚举 `UrmaDevice`，`conn` 直接创建 `Jfc/Jfs/Jfr/Jetty` 并 `ImportRemoteJetty`（控制面用原生 libc TCP），二者都经 `under_api/urma` 的 `dlopen` 封装访问 `liburma.so`。
+1. **UBSocket 公开 API**：`pp`/`pp-epoll`/`data`/`conn` 全部经 `ubsocket_*` 公开 API 落到 URMA 后端（或 TCP）；
+2. **URMA 直连**：仅 `show` 直接枚举 `UrmaDevice`，经 `under_api/urma` 的 `dlopen` 封装访问 `liburma.so`。
 
-公共能力层（`golden_common.h`/`golden_log.h`/`golden_func.h`/`golden_crc.h`/`golden_cmd_profiling.h`）只依赖标准库与 UBSocket 公开头文件，**不直接依赖 URMA**。
+公共能力层（`golden_common.h`/`golden_log.h`/`golden_func.h`/`golden_crc.h`）只依赖标准库与 UBSocket 公开头文件，**不直接依赖 URMA**。
 
 模块分层与依赖方向（与 4.4 的单层文件划分一一对应）：
 
@@ -253,8 +253,8 @@ Golden 采用**子命令模式**：`argv[1]` 选择子命令，其余 `--key=val
 | ------- | ------------------------------------------------------------------------------------------------------------------------------------- | ---------------------------- | ---------------------------------------------- |
 | main    | `golden.cpp`                                                                                                                          | 解析、日志级别、按名取工厂并执行                       | 框架层                                            |
 | 公共框架    | `golden_cmd.h`、`golden_cmd.cpp`、`golden_cmd_parser.h`                                                                                 | 参数解析、`SubCommand` 生命周期、注册表   | 公共 util                                        |
-| 公共 util | `golden_common.h`、`golden_log.h`、`golden_func.h`、`golden_crc.h`、`golden_cmd_profiling.h`                                              | 参数模型、日志、字符串/时间/协议映射、CRC32、打点 | 标准库 + UBSocket 公开头文件（不依赖 URMA）                   |
-| 子命令     | `golden_cmd_help.h`、`golden_cmd_version.h`、`golden_cmd_pingpong.*`、`golden_cmd_pingpong_epoll.*`、`golden_cmd_data.*`、`golden_cmd_show.*`、`golden_cmd_connecting.*` | 各子命令业务实现                     | 框架层 + util + UBSocket API；`show`/`conn` 另南向依赖 URMA |
+| 公共 util | `golden_common.h`、`golden_log.h`、`golden_func.h`、`golden_crc.h`                                              | 参数模型、日志、字符串/时间/协议映射、CRC32 | 标准库 + UBSocket 公开头文件（不依赖 URMA）                   |
+| 子命令     | `golden_cmd_help.h`、`golden_cmd_version.h`、`golden_cmd_pingpong.*`、`golden_cmd_pingpong_epoll.*`、`golden_cmd_data.*`、`golden_cmd_show.*`、`golden_cmd_connecting.*` | 各子命令业务实现                     | 框架层 + util + UBSocket API；仅 `show` 另南向依赖 URMA |
 
 依赖方向严格单向：main → 框架层 → util；子命令可依赖框架层与 util，反之不允许。框架层不承载业务逻辑（`golden_cmd.cpp` 的 `RegisterAll()` 只按类型登记子命令）。client 与 server 必须共存于同一二进制，用 `--role` 切换，避免两个程序版本与参数漂移。
 
@@ -289,7 +289,7 @@ template <typename T> RegisterSubCommand(name)      // 由框架实例化 new T(
 | `pp`       | `PPClient` / `PPServer`       | `fd_`、`client_fd_`；发送 iov 由 `AllocMsgBuf(usePool=false)` 堆分配提供 |
 | `pp-epoll` | `EpollClient` / `EpollServer` | `fd_`/`client_fd_`、`epoll_fd_`                               |
 | `data`     | `DataClient` / `DataServer`   | `sendBuf_`/`recvBuf_`、`acked_[]`、`clients_`（fd → `ClientState`） |
-| `conn`     | `UrmaClient` / `UrmaServer`   | `UrmaContextPtr`、`ExecutorService`、TCP fd（原生）                   |
+| `conn`     | `UbsocketConnClient` / `UbsocketConnServer` | 每 client 线程独立 `ubsocket_epoll` 与单连接槽位、server `active_fds_`（全部经 `ubsocket_*`） |
 | `show`     | 无（`DoExecute` 内直连）            | `UrmaBackend` / `UrmaDevice` 全局设施                               |
 | `-h`       | 无                           | 读取 `cmds[]` 打印子命令与选项列表                                      |
 
@@ -312,7 +312,6 @@ src/ubsocket/tools/golden/
 ├── golden_log.h                        # 【公共 util】Log 单例 + LOG_DEBUG/LOG_INFO/LOG_ERROR
 ├── golden_func.h                       # 【公共 util】ProtocolFromString / Str* / TimeUs
 ├── golden_crc.h                        # 【公共 util】表驱动 CRC32
-├── golden_cmd_profiling.h              # 【公共 util】GoldenProfEnum + GoldenProfiling::Init()
 │
 ├── golden_cmd_help.h                   # 【子命令】help（注册名 "-h"），纯头文件实现
 ├── golden_cmd_version.h                # 【子命令】version（注册名 "-v"），纯头文件实现
@@ -330,7 +329,7 @@ src/ubsocket/tools/golden/
 | main     | `golden.cpp`                                                           | 全仓唯一含 `main()`，只做解析、日志级别、按名取工厂并执行，**不放业务逻辑**                    |
 | 构建       | `CMakeLists.txt`                                                       | 用 `file(GLOB ...)` 收集同目录 `*.cpp`，新增源文件无需改脚本                      |
 | 公共框架     | `golden_cmd.h`、`golden_cmd.cpp`、`golden_cmd_parser.h`                   | `golden_cmd.cpp` 的 `RegisterAll()` 是**唯一**引用子命令头文件的地方（按类型登记）；基类与解析器不感知具体子命令                    |
-| 公共 util | `golden_common.h`、`golden_log.h`、`golden_func.h`、`golden_crc.h`、`golden_cmd_profiling.h` | 只依赖标准库与 UBSocket 公开头文件，**不得依赖框架层或任何子命令头文件**                              |
+| 公共 util | `golden_common.h`、`golden_log.h`、`golden_func.h`、`golden_crc.h` | 只依赖标准库与 UBSocket 公开头文件，**不得依赖框架层或任何子命令头文件**                              |
 | 子命令      | `golden_cmd_<sub>.h/.cpp`，`<sub>` 为文件名后缀                          | 一子命令一对文件，与 `SUB_CMD_<XXX>` 宏一一对应；只定义子命令类，不写创建函数                     |
 
 文件名与子命令的对应关系：`pingpong` ↔ `pp`、`pingpong_epoll` ↔ `pp-epoll`、`data` ↔ `data`、`show` ↔ `show`、`connecting` ↔ `conn`、`help` ↔ `-h`、`version` ↔ `-v`。文件名是历史命名，与注册名不要求字符串一致。
@@ -680,57 +679,59 @@ DoExecute:
 
 ### 5.7 `conn` 实现
 
-#### 5.7.1 建链凭证交换
+#### 5.7.1 初始化与参数兼容
 
-```cpp
-struct UrmaExchange {
-    uint32_t token;             // 本端 jfr 的 token（jfr_cfg.token_value.token）
-    urma_jetty_id_t raw_jetty_id;
-};
-```
+`SubCommandConnecting::DoInitialize()` 统一通过 `InitUbsocket(effective_protocol_)` 初始化 UBSocket（不直接操作 `core/urma/` 或 `ubsocket_prof_init`）：
 
-双方通过**原生 libc TCP**（`socket/connect/bind/listen/accept/read/write`）互发该结构，然后 `jetty->ImportRemoteJetty(peer.raw_jetty_id, peer.token)` 完成对端导入。
+- `--protocol` 支持 `ub|tcp|urma_rtp`（默认 `ub`），`urma_rtp` 在初始化前归一为 `ub`，保证老脚本兼容；
+- `--device-name` 和 `--device-eid-index`（`PDT_INT64`，0–256）均为可选参数：显式传入时在 `InitUbsocket()` 前通过 `setenv(..., 1)` 透传写入 `UBS_DEV_NAME` / `UBS_DEV_EID_INDEX`（CLI 优先覆盖外部环境变量，因 `UrmaSetting::LoadEnv()` 在 `ubsocket_init()` 内读取而生效）；未传时保持外部环境变量不变或默认自动发现。若生效了非空 `UBS_DEV_NAME`，打印实际生效的设备来源；若仅传 `--device-eid-index` 而无设备名，则提示其需配合 `--device-name` 或 `UBS_DEV_NAME`，库仍走自动发现。
+- `DoInitialize()` 在 UB 模式下在 `InitUbsocket()` 前强制执行 `setenv("UBS_CONNECTS_MODE", "full_async", 1)` 覆盖外部环境变量（`GlobalSetting::LoadEnv()` 在 `ubsocket_init()` 内加载，与 bRPC `SetUBSocketEnv()` 时序一致）；内部建链 poll 线程池仍由 `UBS_CONNECTS_POLL_THREAD_NUM`（默认 `1`）控制，`--thread-count` 不再覆写 `GlobalSetting::UBS_CONNECTS_POLL_THREAD_NUM`。工具不为库侧缓冲池参数（如 `UBS_CONN_SHARED_BUF_PAGE_COUNT`）做额外兜底，多卡环境下按需由使用者显式配置环境变量。
 
-#### 5.7.2 并发模型
+#### 5.7.2 Client 并发与异步建链流程（`UbsocketConnClient`）
 
-| 端      | 模型                                                                                                                   |
-| ------ | -------------------------------------------------------------------------------------------------------------------- |
-| client | `ExecutorService task_count = thread_count`；主线程提交 `thread-count` 个任务后轮询 `finished_task`（每秒打印进度），全部完成后 `Stop()` 再汇总统计 |
-| server | `ExecutorService`；主线程 `accept` 循环（上限 8192），每个连接提交一个任务；任务内创建资源、交换、Import、`close(fd)`                                  |
+1. **线程分配**：启动 `thread-count` 个并发 client 线程，每个线程创建 1 个独立 `ubsocket_epoll` 并负责 1 条连接（1 线程 = 1 epoll + 1 连接）。线程创建遇到 `std::system_error`（如 Pod PID 配额不足）或 `ubsocket_epoll_create1` 失败（如 `EMFILE` 撞到 `ulimit -n` 或 `fs.epoll.max_user_instances`）时捕获/记录错误、取消启动屏障、唤醒并 join 已启动线程后返回 `-1`。
+2. **起跑屏障**：全部线程创建好 `epoll_fd` 后经条件变量同步释放并记录墙钟起点 `wall_start`。
+3. **非阻塞建链与延迟注册**：每条连接依次 `ubsocket_socket(AF_SMC/AF_INET, SOCK_STREAM, 0)` → `SetNonBlocking(fd)` → `ubsocket_connect()`：
+   - 返回 `-1` 且 `errno == EINPROGRESS`：以 `EPOLLOUT | EPOLLERR | EPOLLHUP | EPOLLET` 注册进本线程的 `ubsocket_epoll`（`ev.data.fd = fd`），完成后计入 `via epoll (async)`；
+   - 直接返回 `0`（如 TCP 回环快速完成，或 UB 模式下触发异常同步回退）：直接记录耗时、校验协议并计入 `immediate (sync)`；UB 模式下立即记录错误并判整轮失败。
+4. **事件收割与协议校验**：`ubsocket_epoll_wait`（200ms 轮询切片）等待本线程的 1 条连接就绪：
+   - 调用 `ubsocket_getsockopt(fd, SOL_SOCKET, SO_ERROR, ...)` 确认异步建链及 UB 握手无错（不直接调 libc `getsockopt`，避免 URMA `dup3(/dev/null)` 后返回 `ENOTSOCK`，同时可透出库内记录的建链失败原因）；实机验收结合 server 侧 `total_accepted`/`urma` 计数做双端对账，验证服务端实际接收连接数与协商协议；
+   - UB 模式下继续调用 `ubsocket_getsockopt(fd, SOL_UB, UBS_OPT_PROTOCOL, &proto, &len)`（`sizeof(int)`）：`URMA` 计入成功，`TCP` 计入 `TCP fallback`（判定失败，防止静默降级被误算成功）；
+   - 超时保护：单连接等待达 60s 上限触发超时，将连接标记为 `TIMEOUT`、摘除 epoll 并走 `ubsocket_close` 取消。
+5. **保活屏障与批量释放**：全部线程的连接都落定后记录 `wall_end`，再统一 `ubsocket_close(fd)` 与 `close(epoll_fd)`，保证并发连接峰值真正保持至全部建链完成。
 
-`GlobalSetting::UBS_CONNECTS_POLL_THREAD_NUM` 被设置为 `thread_count`，使 URMA 内部的连接轮询线程数与并发度匹配。
+#### 5.7.3 Server 异步接收流程（`UbsocketConnServer`）
 
-#### 5.7.3 Profiling 阶段
+- 创建非阻塞 `listen_fd`，仅启用 `SO_REUSEADDR`。`ubsocket_listen` 的 backlog 取 `max(SOMAXCONN, 4096)`。
+- 监听 `0.0.0.0` 时，建议的 client 命令显示 `--ip=<SERVER_IP>`，供用户填入可达地址。绑定具体 IP 时直接显示该 IP。示例省略可选设备参数（默认走自动发现）。
+- 先将 `listen_fd` 以 `EPOLLIN` 注册进 `ubsocket_epoll`，再进入事件循环（满足异步 `accept` 查找 `listen_fd` 所属 epoll 的前提）；
+- 每次 `listen_fd` 就绪时循环排空 `ubsocket_accept` 直至 `EAGAIN`/`EWOULDBLOCK`（单连接瞬态错误及同步/回退路径上报的 `ECONNRESET` 继续重试；`EMFILE`/`ENFILE` 等持续性错误打印 errno、输出汇总后立即返回非零，避免水平触发持续空转刷日志）；新连接先设非阻塞并注册 `EPOLLIN | EPOLLRDHUP | EPOLLET`，注册成功后统一累计 `total_accepted` 与协议计数（`urma`/`tcp`），注册失败单列为 `register_failed`；
+- 监听已建链 fd 的 `EPOLLERR | EPOLLHUP | EPOLLRDHUP` 与 `EPOLLIN` EOF（通过 `ReadvToContiguous` 安全排空），及时 `EPOLL_CTL_DEL` + `ubsocket_close` 回收资源，支持多轮压测；
+- 响应 `SIGINT`/`SIGTERM` 优雅退出，关闭全部活跃 fd、监听 fd 与 epoll fd 并打印汇总。
 
-```cpp
-enum GoldenProfEnum {
-    CONN_URMA_CREATE_JFC = 0,
-    CONN_URMA_CREATE_JFS,
-    CONN_URMA_CREATE_JFR,
-    CONN_URMA_CREATE_JETTY,
-    CONN_URMA_EXCHANGE_JETTY,   // TCP 凭证交换
-    CONN_URMA_IMPORT_JETTY,     // ImportRemoteJetty
-    CONN_URMA_TOTAL,
-    CMD_PROF_COUNT,             // 哨兵
-};
-```
-
-- `GoldenProfiling::Init()` 调 `ubsocket_prof_init()`，`tracepoint_count = CMD_PROF_COUNT + 1`，`enable_dump = 0`（禁止周期性 dump，避免污染 stdout）。
-- `PROF_START(id)` / `PROF_END(id, success)` 成对使用；**每个失败分支都必须调用** **`PROF_END(..., false)`** **再 return**，否则统计缺失。
-- 汇总用 `Tracer::Instance().Combine(group)`，按 tracepoint 取 `success_count/total_time/min_time/max_time`，统一 `/1000` 转换为微秒输出。
-- 新增 tracepoint 必须追加在 `CMD_PROF_COUNT` 之前，保持既有编号稳定（编号是统计结果的索引）。
-
-#### 5.7.4 输出格式
+#### 5.7.4 输出格式与退出码
 
 ```
 Connect performance summary:
-  Concurrent threads: N
-  Finished threads: N
-  Connect times: <success_count>
-  Total time / Avg time / Min times / Max times   (us)
-Details:
-  Create jfc / jfr / jfs / jetty / Exchange / Import jetty 的 avg/min/max (us)
+  Protocol:                     ub (expect URMA)
+  Client threads:               1024
+  Target connections:           1024
+  Settled connections:          1024
+  Established (URMA):           1024
+    - via epoll (async):        1024
+    - immediate (sync):         0
+  TCP fallback:                 0
+  Failed:                       0
+  Timed out:                    0
+  Wall time:                    <us>
+  Connect rate:                 <rate> conn/s
+  Total latency:                <us>
+  Avg / Min / P50 / P99 / Max latency (us)
 ```
+
+所有时延基于 `std::chrono::steady_clock` 统计，不依赖 `ubsocket_prof_init` 或 `std::locale`。退出码口径：
+- `ub`（强制 `full_async`）：要求 `via epoll (async) == Target connections`、`immediate (sync) == 0`、`TCP fallback == Failed == Timed out == 0` 才返回 0，否则返回 -1；
+- `tcp` 对照组：要求 `Established (TCP) == Target connections` 且 `Failed == Timed out == 0` 返回 0。
 
 ### 5.8 日志与工具函数
 
@@ -744,6 +745,7 @@ Details:
 | `StrTrim/StrSplit/StrLowerCase/StrLowerCaseDirect` | 字符串处理，`StrSplit` 去空段并返回 `set`（天然去重） | <br />                                                                                                                                                                        |
 | `BoolFromStr()`                                    | `"true"` → true（其余 false）           | <br />                                                                                                                                                                        |
 | `IsValidIpv4()`                                    | `inet_pton(AF_INET)` 严格校验 IPv4 字面量（整串匹配，`1.2.3`/`256.1.1.1`/`::1` 均非法） | <br />                                                                                                                                                                        |
+| `SocketDomain()` / `AsSockaddr()`                  | 协议到 `AF_SMC`/`AF_INET` 映射，及 `sockaddr_in*` 到 `sockaddr*` 安全类型转换 | <br />                                                                                                                                                                        |
 | `TimeUs()`                                         | `gettimeofday()` 微秒，用于总耗时统计         | <br />                                                                                                                                                                        |
 
 **`golden_crc.h`**：标准 CRC-32（多项式 `0xEDB88320` 反射查表），256 项静态表，初值 `0xFFFFFFFF`，末尾取反。表为函数内 `static`，首调初始化后零开销。
@@ -766,9 +768,7 @@ RegisterSubCommand<SubCommandXxx>(SUB_CMD_XXX);
 
 **新增参数类型**：在 `ParamDataType` 加枚举 → `Param` 加规则结构 → 实现 `SetXxxValueFromString()`/`IsXxxValueValid()` → 在 `SetValueFromString()`/`IsValueValid()`/`RequiredError()`/`InvalidError()`/`HelpString()` 的 `switch` 中补分支。
 
-**新增协议**：在 `Func::ProtocolFromString()` 增加分支，并同步更新相关子命令 `SetRules()` 中 `protocol` 的枚举串（`pp`/`pp-epoll`/`data` 三处）。
-
-**新增 Profiling 阶段**：`GoldenProfEnum` 追加在 `CMD_PROF_COUNT` 之前，并同步 `GoldenProfiling::Init()` 的 `tracepoint_count`（当前为 `CMD_PROF_COUNT + 1`）。
+**新增协议**：在 `Func::ProtocolFromString()` 增加分支，并同步更新相关子命令 `SetRules()` 中 `protocol` 的枚举串（`pp`/`pp-epoll`/`data`/`conn` 四处）。
 
 ### 5.10 已知限制
 
@@ -786,8 +786,6 @@ RegisterSubCommand<SubCommandXxx>(SUB_CMD_XXX);
 | 块所有权 | client 发送链在 writev 返回后析构释放（库侧已 IncRef，`DecRef` 只释放本地初始引用，最终由 ack 路径释放）；server 回显链整条发完后 `Reset`；与 brpc TLS 块链常驻复用不同，golden 每条消息新建链 |
 | `data` 吞吐统计      | `Mbps` 按累计发送字节/总耗时估算，含建链与限速等待时间，非纯链路带宽                                                                                                                |
 | `data` 写重试       | `HandleEpollOut` 在 `SendOneMessage` 因 `EAGAIN` 返回 0 时会立即再次进入循环，极端情况下表现为忙等                                                                             |
-| `conn` 示例文本      | 代码内 `example_` 仍写 `--protocol=tcp`，而 `protocol` 枚举仅接受 `urma_rtp`，实际传参以枚举为准                                                                            |
-| `conn` 统计除零      | 全部建链失败时 `success_count == 0`，Avg 计算会除零；正常场景需保证至少一次成功                                                                                                  |
 | `pp` 轮次          | 固定 10 次，不可配置                                                                                                                                          |
 | `pp` 的 epoll     | 创建并注册 `EPOLLOUT|EPOLLET` 但从不 `epoll_wait`，不影响收发语义（收发由阻塞 `readv/writev` 驱动） |
 | `pp-epoll`       | 非阻塞 ET 状态机，事件丢发会直接表现为超时退出；`epoll_wait` 超时固定 1000ms，不可配置 |
@@ -799,11 +797,11 @@ RegisterSubCommand<SubCommandXxx>(SUB_CMD_XXX);
 
 **现象**
 
-release 配置构建 golden 时，链接器报 `undefined reference to ock::ubs::urma::UrmaBackend::...`、`UrmaDevice::AllDevices()`、`UrmaContext::CreateContext(...)` 等未定义符号；debug / coverage 构建正常。
+release 配置构建 golden 时，链接器报 `undefined reference to ock::ubs::urma::UrmaBackend::...`、`UrmaDevice::AllDevices()` 等未定义符号；debug / coverage 构建正常。
 
 **根因**
 
-1. golden 通过父目录 `include_directories(${UBSOCKET_BASE_DIR}/csrc ...)` 拿到库内部头，直接以普通 C++ 调用方式使用 `core/urma` 的类（`show` 用 `UrmaBackend`/`UrmaDevice`，`conn` 另加 `UrmaContext`/`UrmaJfc`/`UrmaJfs`/`UrmaJfr`/`UrmaJetty`）。
+1. golden 通过父目录 `include_directories(${UBSOCKET_BASE_DIR}/csrc ...)` 拿到库内部头，其中 `show` 直接以普通 C++ 调用方式使用 `core/urma` 的类（`UrmaBackend`/`UrmaDevice`）；`conn` 已重写为仅使用公开 `ubsocket_*` C API，不再直接依赖 `core/urma`。
 2. release 构建为库加上 `-fvisibility=hidden -fvisibility-inlines-hidden`，唯一的导出手段是源码中的 `UBS_API`；而 `UBS_API` 只用于 `ubsocket.cpp` / `ubsocket_sock.cpp` / `ubsocket_epoll.cpp` 的 C API，`core/urma` 的类一处都没有。
 3. 仓库没有 version script / 导出列表，因此 release 下 `libubsocket.so` 的动态符号表中不存在这些类的符号，隐式链接（`-lubsocket`）必然失败。
 
@@ -820,7 +818,7 @@ release 配置构建 golden 时，链接器报 `undefined reference to ock::ubs:
 
 **修复方向（后续）**
 
-1. 最小改动：给 `golden` 实际引用的少量类和成员加 `UBS_API`（`UrmaBackend::Instance/Init`、`UrmaDevice::Init/AllDevices/ToString`、`UrmaContext::CreateContext/CreateJfc*/CreateJfs/CreateJfr`、`UrmaJetty::ImportRemoteJetty`、`RawJettyId` 等）。
+1. 最小改动：给 `show` 实际引用的少量类和成员加 `UBS_API`（`UrmaBackend::Instance/Init`、`UrmaDevice::Init/AllDevices/ToString` 等）。
 2. 架构方案：把 `core/urma` + `under_api/urma` 拆为独立的 `libubsocket_urma.so` 并导出符号，`libubsocket` 与 `golden` 共用同一份实现，避免双份 dlopen 状态。
-3. 公开 API 方案：在 `include/ubsocket.h` 增加只读设备枚举 C API（如 `ubsocket_get_device_list` / `ubsocket_free_device_list`），`show` 改走公开 API；`conn` 属性能专项，仍按方案 1 处理。
+3. 公开 API 方案：在 `include/ubsocket.h` 增加只读设备枚举 C API（如 `ubsocket_get_device_list` / `ubsocket_free_device_list`），`show` 改走公开 API，彻底消除对 `core/urma` 的直接依赖。
 

@@ -53,7 +53,7 @@ static SubCmd cmds[] = {{SUB_CMD_PINGPONG, "pingpong test to check if network is
                         {SUB_CMD_PINGPONG_EPOLL, "pingpong test using epoll to check if network is ok"},
                         {SUB_CMD_DATA, "pingpong test to check if data transfer is correct"},
                         {SUB_CMD_SHOW, "show device info e.g. UB and RoCE"},
-                        {SUB_CMD_CONN, "concurrent connecting performance test for UB and RoCE"}};
+                        {SUB_CMD_CONN, "concurrent connecting performance test for UBSocket"}};
 
 /* for communication */
 #define PARAM_ROLE "role"           /* server or client */
