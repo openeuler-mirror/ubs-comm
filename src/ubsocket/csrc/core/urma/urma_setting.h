@@ -141,6 +141,7 @@ public:
     static UrmaJettyType UBS_JETTY_POOL_MODE;
     static uint32_t UBS_JETTY_POOL_SHARED_TX_COUNT; /* send pJetty count of the shared pool */
     static uint32_t UBS_JETTY_POOL_SHARED_RX_COUNT;
+    static uint32_t UBS_JETTY_POOL_SHARED_TX_DEPTH;
     /* ctrl channel mode from UBS_CTRL_CHANNEL_MODE: "isolated" | "shared" (see CtrlChannelMode).
      * ISOLATED reserves one send pJetty per ctx for control-plane WRITE_IMMs only: the shared
      * jetty's PostWriteImm decodes the imm opcode (IsCtrlOnlyOpcode) and routes ctrl notifications
@@ -186,9 +187,8 @@ private:
     static Result LoadEnv();
 };
 
-/* Queue-depth derivation shared by every jetty creator (socket data path and both jetty pools),
- * so the dedicated and the shared pool build queues of the same depth for the same negotiated
- * recv ring size. recv_bytes = negotiated recv buffer size in bytes.
+/* Queue-depth derivation for per-socket jetties and the dedicated jetty pool.
+ * recv_bytes = negotiated recv buffer size in bytes.
  * 220% of the ring slots: a connection's queues carry both data and control/ACK WRs, 2x covers
  * the sum and 0.2x leaves headroom. JFS capped at 8K, JFR at 32K (hardware ceilings above). */
 inline uint32_t CalcJfsDepthOf(uint32_t recv_bytes) noexcept

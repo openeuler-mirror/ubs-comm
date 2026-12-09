@@ -441,7 +441,7 @@ Result UrmaSharedJettyPool::PrefillConnBufRxWr() noexcept
      * is the SEND cap. */
     const uint32_t configured_count = UrmaSetting::UBS_CONN_SHARED_BUF_PAGE_COUNT;
     const uint64_t target_depth = CalcConnBufRxPageCount(configured_count);
-    const uint32_t data_depth = CalcConnBufRxPrefillDepth(configured_count, options_.jfr_depth);
+    const uint32_t data_depth = CalcConnBufRxPrefillDepth(configured_count, URMA_MAX_JFC_DEPTH);
     if (UNLIKELY(static_cast<uint64_t>(data_depth) < target_depth)) {
         UBS_VLOG_WARN("Shared conn-buf RX prefill depth capped by jfr depth: target(%llu) actual(%u)",
                       static_cast<unsigned long long>(target_depth), data_depth);

@@ -42,6 +42,7 @@
 | `UBS_JETTY_POOL_MODE` | std::string | "shared" | "shared" / "dedicated" | Jetty工作模式，分为共享Jetty或独占Jetty | 是 | `UBS_JETTY_POOL_MODE` | `ubsocket_jetty_pool_mode` | — |
 | `UBS_JETTY_POOL_SHARED_TX_COUNT` | uint32_t | 128 | 1-1024 | 仅共享Jetty时生效，Jetty池用于发送的Jetty数量 | 是 | `UBS_JETTY_POOL_SHARED_TX_COUNT` | `ubsocket_jetty_pool_shared_tx_count` | — |
 | `UBS_JETTY_POOL_SHARED_RX_COUNT` | uint32_t | 4 | 4-64 | 仅共享Jetty时生效，Jetty池用于接收的Jetty数量 | 是 | `UBS_JETTY_POOL_SHARED_RX_COUNT` | `ubsocket_jetty_pool_shared_rx_count` | — |
+| `UBS_JETTY_POOL_SHARED_TX_DEPTH` | uint32_t | 2048 (2K) | 1-8192 | 仅共享Jetty时生效，每个发送 Jetty 的 JFS（发送队列）深度；共享池的发送 JFS 深度按该值显式建队列并据此计算 CQE 上报周期，不再按 `UBS_CONNECTS_BUF_DEFAULT_KB` 推导；上限为设备 max_jfs_depth (8K) | 是 | `UBS_JETTY_POOL_SHARED_TX_DEPTH` | `ubsocket_jetty_pool_shared_tx_depth` | — |
 | `UBS_CTRL_CHANNEL_MODE` | std::string | "isolated" | "isolated" / "shared" | 仅共享Jetty时生效，控制消息通道模式，与数据消息通道分离或共享 | 是 | `UBS_CTRL_CHANNEL_MODE` | `ubsocket_ctrl_channel_mode` | — |
 
 ### 1.2 GlobalSetting — 全局配置类
