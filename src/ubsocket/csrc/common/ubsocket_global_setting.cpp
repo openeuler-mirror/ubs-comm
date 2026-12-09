@@ -37,7 +37,8 @@ uint64_t GlobalSetting::UBS_STAT_INTERVAL = UBSOCKET_STAT_INTERVAL_DEFAULT;
 std::string GlobalSetting::UBS_STAT_FILE_PATH = "/tmp/ubsocket/log";
 LinkSelectionPolicy GlobalSetting::LINK_SELECTION_POLICY = LinkSelectionPolicy::BONDING_BACKUP;
 uint32_t GlobalSetting::UBS_PORT_COOLDOWN_SEC = 60;
-uint32_t GlobalSetting::UBS_PRE_ALLOC_SYSTEM_FD_NUM = 100000; /* fd table pre-expansion target, 0 = off */
+uint32_t GlobalSetting::UBS_PRE_ALLOC_SYSTEM_FD_NUM = 400000; /* fd table pre-expansion target, 0 = off */
+bool GlobalSetting::UBS_ASYNC_ACCEPT_COALESCE_SUBMIT_WAKEUP = true;
 
 /* environment variable name */
 #define ENV_ALLOWED_PROTOCOL "UBS_ALLOWED_PROTOCOL" /* allowed underlay protocol: "tcp" | "ub_rm_rtp" | "ub_rc_rtp", '|'-joined, case-insensitive */

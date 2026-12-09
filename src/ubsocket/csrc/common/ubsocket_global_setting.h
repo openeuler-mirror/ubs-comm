@@ -129,9 +129,11 @@ public:
     static uint32_t UBS_PORT_COOLDOWN_SEC;
 
     /* fd 表预扩容目标（见 ubsocket_fd_table.h）：ubsocket_init 一开始就把进程 fd 表撑到能容纳这个 fd 号，
-     * 避免建链途中多线程扩容等 RCU 宽限期。4 万条链按每条 2 个 fd 估算，默认目标 100000 对应 131072 档。
+     * 避免建链途中多线程扩容等 RCU 宽限期。默认目标 400000 对应 524288 档，覆盖 20 万条双 fd 连接。
      * 0 = 关闭。env UBS_PRE_ALLOC_SYSTEM_FD_NUM，范围 0..1048576。 */
     static uint32_t UBS_PRE_ALLOC_SYSTEM_FD_NUM;
+    /* Internal switch for coalescing eventfd wakeups on server submissions. */
+    static bool UBS_ASYNC_ACCEPT_COALESCE_SUBMIT_WAKEUP;
 };
 
 ALWAYS_INLINE bool GlobalSetting::GetEnv(const std::string &name, int64_t &out) noexcept

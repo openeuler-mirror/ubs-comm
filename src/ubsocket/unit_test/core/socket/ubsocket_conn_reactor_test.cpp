@@ -23,7 +23,9 @@
 #include <mockcpp/mockcpp.hpp>
 #include <stdexcept>
 #include <thread>
+#include <vector>
 
+#include "common/ubsocket_defines.h"
 #include "common/ubsocket_global_setting.h"
 #include "common/ubsocket_lock.h"
 #include "common/ubsocket_logger.h"
@@ -36,7 +38,18 @@ using namespace ock::ubs;
 
 namespace {
 static const int TEST_FD = 100;
-static const int TEST_EVENT_FD = 600;
+static const int TEST_EVENT_FD = static_cast<int>(FD_CAPACITY_HARD_LIMIT);
+
+static int MockCreateEventFd(unsigned int, int)
+{
+    return TEST_EVENT_FD;
+}
+
+static int MockCreateEventFdFail(unsigned int, int)
+{
+    errno = EMFILE;
+    return -1;
+}
 
 static int g_close_calls = 0;
 static int MockCloseCount(int)
@@ -241,6 +254,7 @@ protected:
     void TearDown() override
     {
         errno = 0;
+        GlobalSetting::UBS_ASYNC_ACCEPT_COALESCE_SUBMIT_WAKEUP = false;
         GlobalMockObject::verify();
         ConnEventFdTable::Instance().Unregister(TEST_EVENT_FD);
         LibcApi::UnLoad();
@@ -299,7 +313,7 @@ TEST_F(ConnReactorTest, EventFdTable_IncDecLoad_MissingEntryNoOpAndZeroFloor)
 
 TEST_F(ConnReactorTest, Init_EventfdFail_ReturnsError)
 {
-    MOCKER(eventfd).stubs().will(returnValue(-1));
+    LibcApi::eventfd_ptr = MockCreateEventFdFail;
     ConnReactorThread thread;
     EXPECT_EQ(UBS_ERROR, thread.Init(0));
     EXPECT_FALSE(thread.started_.load());
@@ -308,7 +322,7 @@ TEST_F(ConnReactorTest, Init_EventfdFail_ReturnsError)
 
 TEST_F(ConnReactorTest, Init_Stop_RealThreadLifecycle)
 {
-    MOCKER(eventfd).stubs().will(returnValue(TEST_EVENT_FD));
+    LibcApi::eventfd_ptr = MockCreateEventFd;
     LibcApi::poll_ptr = MockPollZero;
     LibcApi::close_ptr = MockCloseCount;
 
@@ -371,20 +385,95 @@ TEST_F(ConnReactorTest, AddConnection_Success_InsertsMapAndWakesEventFd)
     GlobalMockObject::verify();
 }
 
-TEST_F(ConnReactorTest, HandleEventFd_PopsQueuedFdAndDrivesToDone)
+TEST_F(ConnReactorTest, AddConnection_CoalescesServerNotificationsUntilRead)
+{
+    GlobalSetting::UBS_ASYNC_ACCEPT_COALESCE_SUBMIT_WAKEUP = true;
+    LibcApi::fcntl_ptr = MockFcntlNonBlocking;
+    LibcApi::read_ptr = MockReadEagain;
+    LibcApi::close_ptr = MockCloseCount;
+    // Two server notifications, one client notification and the Stop notification.
+    MOCKER(eventfd_write).expects(exactly(4)).will(returnValue(0));
+    ConnReactorThread thread;
+    thread.started_.store(true);
+    thread.event_fd_ = TEST_EVENT_FD;
+
+    auto first = std::make_shared<TestConnOps>(ConnRole::kServer, TEST_FD);
+    auto second = std::make_shared<TestConnOps>(ConnRole::kServer, TEST_FD + 1);
+    auto client = std::make_shared<TestConnOps>(ConnRole::kClient, TEST_FD + 2);
+    auto next = std::make_shared<TestConnOps>(ConnRole::kServer, TEST_FD + 3);
+    first->SetState(ConnState::kConnEstablished);
+    second->SetState(ConnState::kConnEstablished);
+    client->SetState(ConnState::kConnEstablished);
+    next->SetState(ConnState::kConnEstablished);
+
+    ASSERT_EQ(UBS_OK, thread.AddConnection(TEST_FD, first, {}));
+    ASSERT_EQ(UBS_OK, thread.AddConnection(TEST_FD + 1, second, {}));
+    ASSERT_EQ(UBS_OK, thread.AddConnection(TEST_FD + 2, client, {}));
+    thread.HandleEventFd();
+    while (thread.HandleNewConnections(1000)) {}
+    EXPECT_EQ(1, first->done_calls);
+    EXPECT_EQ(1, second->done_calls);
+    EXPECT_EQ(1, client->done_calls);
+
+    ASSERT_EQ(UBS_OK, thread.AddConnection(TEST_FD + 3, next, {}));
+    thread.HandleEventFd();
+    while (thread.HandleNewConnections(1000)) {}
+    EXPECT_EQ(1, next->done_calls);
+    EXPECT_TRUE(thread.event_queue_.Empty());
+    thread.Stop();
+    GlobalMockObject::verify();
+}
+
+TEST_F(ConnReactorTest, HandleNewConnections_PopsQueuedFdAndDrivesToDone)
 {
     ConnReactorThread thread;
     thread.event_fd_ = TEST_EVENT_FD;
-    LibcApi::read_ptr = MockReadEagain;
 
     auto ops = std::make_shared<TestConnOps>(ConnRole::kClient, TEST_FD);
     ops->SetState(ConnState::kConnEstablished);
     thread.conn_ops_map_[TEST_FD].ops = ops;
-    thread.event_queue_.Push(TEST_FD);
+    thread.conn_ops_map_[TEST_FD].generation = 1;
+    thread.event_queue_.Push({TEST_FD, 1});
 
-    thread.HandleEventFd(1000);
+    thread.HandleNewConnections(1000);
     EXPECT_EQ(1, ops->done_calls);
     EXPECT_TRUE(thread.conn_ops_map_.empty());
+}
+
+TEST_F(ConnReactorTest, FdReuse_SkipsOldSubmissionAndCancellation)
+{
+    MOCKER(eventfd_write).stubs().will(returnValue(0));
+    LibcApi::read_ptr = MockReadEagain;
+    LibcApi::close_ptr = MockCloseCount;
+    LibcApi::fcntl_ptr = MockFcntlNonBlocking;
+    g_exec_count.store(0);
+
+    ConnReactorThread thread;
+    thread.started_.store(true);
+    thread.event_fd_ = TEST_EVENT_FD;
+    auto cancelled = std::make_shared<TestConnOps>(ConnRole::kServer, TEST_FD);
+    ASSERT_EQ(UBS_OK, thread.AddConnection(TEST_FD, cancelled, {}));
+    thread.Cancel(TEST_FD);
+    thread.HandleSocketFd(TEST_FD, 1000);
+    EXPECT_EQ(0, cancelled->failed_calls);
+    EXPECT_EQ(0, g_close_calls);
+
+    auto reused = std::make_shared<CountingPendingOps>(ConnRole::kServer, TEST_FD);
+    ASSERT_EQ(UBS_OK, thread.AddConnection(TEST_FD, reused, {}));
+    if (thread.HandleNewConnections(1000)) {
+        thread.HandleNewConnections(1000);
+    }
+    EXPECT_EQ(1, g_exec_count.load());
+    EXPECT_TRUE(thread.event_queue_.Empty());
+    thread.HandleEventFd();
+    EXPECT_TRUE(thread.cancel_queue_.Empty());
+    auto entry = thread.conn_ops_map_.find(TEST_FD);
+    ASSERT_NE(thread.conn_ops_map_.end(), entry);
+    EXPECT_EQ(reused.get(), entry->second.ops.get());
+    ASSERT_FALSE(thread.poll_fds_.empty());
+    EXPECT_EQ(TEST_FD, thread.poll_fds_.front().fd);
+    thread.Stop();
+    GlobalMockObject::verify();
 }
 
 TEST_F(ConnReactorTest, HandleSocketFd_PendingWantsWritable_AddsPollInOut)
@@ -403,18 +492,21 @@ TEST_F(ConnReactorTest, HandleSocketFd_PendingWantsWritable_AddsPollInOut)
     EXPECT_FALSE(thread.conn_ops_map_.empty());
 }
 
-TEST_F(ConnReactorTest, HandleSocketFd_PendingNoWritable_AddsPollInOnly)
+TEST_F(ConnReactorTest, HandleSocketFd_PendingNoWritable_AddsPollInAndUpdatesDeadline)
 {
     ConnReactorThread thread;
     auto ops = std::make_shared<TestConnOps>(ConnRole::kClient, TEST_FD);
     ops->SetState(ConnState::kWaitNegotiate);
     ops->negotiate_result = ConnStageResult::kPending;
     thread.conn_ops_map_[TEST_FD].ops = ops;
+    const uint64_t deadline = 1000 + ops->IdleTimeoutMs();
+    thread.next_timeout_scan_ms_ = deadline + 1;
 
     thread.HandleSocketFd(TEST_FD, 1000);
     ASSERT_FALSE(thread.poll_fds_.empty());
     EXPECT_EQ(TEST_FD, thread.poll_fds_.back().fd);
     EXPECT_EQ(static_cast<short>(POLLIN), thread.poll_fds_.back().events);
+    EXPECT_EQ(deadline, thread.next_timeout_scan_ms_);
 }
 
 TEST_F(ConnReactorTest, FinishConnection_Done_CallsOnConnDoneAndCallback)
@@ -519,17 +611,20 @@ TEST_F(ConnReactorTest, HandleCancelQueue_ErasesConnection)
 TEST_F(ConnReactorTest, Cancel_AbortsAndQueues)
 {
     ConnReactorThread thread;
-    thread.started_.store(true);
     thread.event_fd_ = TEST_EVENT_FD;
-    MOCKER(eventfd_write).stubs().will(returnValue(0));
+    MOCKER(eventfd_write).expects(once()).will(returnValue(0));
     auto ops = std::make_shared<TestConnOps>(ConnRole::kClient, TEST_FD);
     thread.conn_ops_map_[TEST_FD].ops = ops;
+    thread.conn_ops_map_[TEST_FD].generation = 42;
 
+    thread.Cancel(TEST_FD + 1);
+    EXPECT_TRUE(thread.cancel_queue_.Empty());
     thread.Cancel(TEST_FD);
     EXPECT_TRUE(ops->IsAborted());
-    int fd = -1;
-    EXPECT_TRUE(thread.cancel_queue_.Pop(fd));
-    EXPECT_EQ(TEST_FD, fd);
+    ConnReactorThread::PendingConnection pending;
+    ASSERT_TRUE(thread.cancel_queue_.Pop(pending));
+    EXPECT_EQ(TEST_FD, pending.fd);
+    EXPECT_EQ(42U, pending.generation);
     GlobalMockObject::verify();
 }
 
@@ -606,7 +701,7 @@ TEST_F(ConnReactorTest, Dispatcher_CancelNotStarted_NoOp)
 
 TEST_F(ConnReactorTest, Dispatcher_StartStop_RealThreads)
 {
-    MOCKER(eventfd).stubs().will(returnValue(TEST_EVENT_FD));
+    LibcApi::eventfd_ptr = MockCreateEventFd;
     LibcApi::poll_ptr = MockPollZero;
     LibcApi::close_ptr = MockCloseCount;
 
@@ -637,7 +732,7 @@ TEST_F(ConnReactorTest, EventFdTable_DecLoad_DecrementsActiveLoad)
 
 TEST_F(ConnReactorTest, Init_SecondCall_Idempotent)
 {
-    MOCKER(eventfd).stubs().will(returnValue(TEST_EVENT_FD));
+    LibcApi::eventfd_ptr = MockCreateEventFd;
     LibcApi::poll_ptr = MockPollZero;
     LibcApi::close_ptr = MockCloseCount;
 
@@ -655,7 +750,7 @@ TEST_F(ConnReactorTest, AddConnection_EventQueueFull_ReturnsError)
     thread.event_fd_ = TEST_EVENT_FD;
     LibcApi::fcntl_ptr = MockFcntlNonBlocking;
     for (uint64_t i = 0; i < ConnReactorThread::kEventQueueCapacity; ++i) {
-        ASSERT_TRUE(thread.event_queue_.Push(static_cast<int>(i)));
+        ASSERT_TRUE(thread.event_queue_.Push({static_cast<int>(i), i + 1}));
     }
 
     auto ops = std::make_shared<TestConnOps>(ConnRole::kClient, TEST_FD);
@@ -697,9 +792,9 @@ TEST_F(ConnReactorTest, Cancel_EventfdWriteFail_StillQueues)
 
     thread.Cancel(TEST_FD);
     EXPECT_TRUE(ops->IsAborted());
-    int fd = -1;
-    EXPECT_TRUE(thread.cancel_queue_.Pop(fd));
-    EXPECT_EQ(TEST_FD, fd);
+    ConnReactorThread::PendingConnection pending;
+    ASSERT_TRUE(thread.cancel_queue_.Pop(pending));
+    EXPECT_EQ(TEST_FD, pending.fd);
     GlobalMockObject::verify();
 }
 
@@ -709,7 +804,7 @@ TEST_F(ConnReactorTest, HandleEventFd_ReadReturnsZeroCount_Breaks)
     thread.event_fd_ = TEST_EVENT_FD;
     LibcApi::read_ptr = MockReadZeroCount;
 
-    thread.HandleEventFd(1000); /* read 返回 8 字节但 count==0 → 立即 break */
+    thread.HandleEventFd();
     EXPECT_TRUE(thread.conn_ops_map_.empty());
 }
 
@@ -738,7 +833,7 @@ TEST_F(ConnReactorTest, HandleSocketFd_ExecuteThrows_FinishesFailed)
 TEST_F(ConnReactorTest, ScanTimeoutConnections_EmptyMap_NoOp)
 {
     ConnReactorThread thread;
-    thread.ScanTimeoutConnections(); /* 空映射直接返回 */
+    EXPECT_EQ(ConnReactorThread::kPollTimeoutMs, thread.ScanTimeoutConnections());
     EXPECT_TRUE(thread.conn_ops_map_.empty());
 }
 
@@ -766,6 +861,7 @@ TEST_F(ConnReactorTest, ScanTimeoutConnections_NearDeadline_ShrinksPollWait)
     int wait_ms = thread.ScanTimeoutConnections();
     EXPECT_GT(wait_ms, 0);
     EXPECT_LT(wait_ms, 100);
+    EXPECT_EQ(ops->LastActiveMs() + ops->IdleTimeoutMs(), thread.next_timeout_scan_ms_);
     EXPECT_EQ(0, ops->failed_calls); /* 未超时：不误杀 */
     EXPECT_FALSE(thread.conn_ops_map_.empty());
 }
@@ -814,17 +910,21 @@ TEST_F(ConnReactorTest, Stop_WithPendingServerConnection_AbortsAndCloses)
     thread.event_fd_ = TEST_EVENT_FD;
     auto ops = std::make_shared<TestConnOps>(ConnRole::kServer, TEST_FD);
     thread.conn_ops_map_[TEST_FD].ops = ops;
+    auto cancelled = std::make_shared<TestConnOps>(ConnRole::kServer, TEST_FD + 1);
+    thread.conn_ops_map_[TEST_FD + 1].ops = cancelled;
+    thread.Cancel(TEST_FD + 1);
 
     thread.Stop();
     EXPECT_TRUE(ops->IsAborted());
     EXPECT_EQ(1, ops->failed_calls);
+    EXPECT_EQ(0, cancelled->failed_calls);
     EXPECT_EQ(2, g_close_calls); /* 待建链 server fd + 线程 event fd */
     GlobalMockObject::verify();
 }
 
 TEST_F(ConnReactorTest, Dispatcher_StartInitThreadFail_ReturnsError)
 {
-    MOCKER(eventfd).stubs().will(returnValue(-1)); /* 首个线程 Init 失败 */
+    LibcApi::eventfd_ptr = MockCreateEventFdFail; /* 首个线程 Init 失败 */
     ConnDispatcher &dispatcher = ConnDispatcher::Instance();
     dispatcher.Stop();
     EXPECT_EQ(UBS_ERROR, dispatcher.Start(1));
@@ -834,7 +934,7 @@ TEST_F(ConnReactorTest, Dispatcher_StartInitThreadFail_ReturnsError)
 
 TEST_F(ConnReactorTest, Dispatcher_StartTwice_Idempotent)
 {
-    MOCKER(eventfd).stubs().will(returnValue(TEST_EVENT_FD));
+    LibcApi::eventfd_ptr = MockCreateEventFd;
     LibcApi::poll_ptr = MockPollZero;
     LibcApi::close_ptr = MockCloseCount;
 
@@ -848,7 +948,7 @@ TEST_F(ConnReactorTest, Dispatcher_StartTwice_Idempotent)
 
 TEST_F(ConnReactorTest, Dispatcher_SubmitAndCancel_RealThread)
 {
-    MOCKER(eventfd).stubs().will(returnValue(TEST_EVENT_FD));
+    LibcApi::eventfd_ptr = MockCreateEventFd;
     MOCKER(eventfd_write).stubs().will(returnValue(0));
     LibcApi::poll_ptr = MockPollZero;
     LibcApi::close_ptr = MockCloseCount;
@@ -870,7 +970,7 @@ TEST_F(ConnReactorTest, Dispatcher_SubmitAndCancel_RealThread)
 
 TEST_F(ConnReactorTest, RunLoop_ProcessesReadyFds)
 {
-    MOCKER(eventfd).stubs().will(returnValue(TEST_EVENT_FD));
+    LibcApi::eventfd_ptr = MockCreateEventFd;
     MOCKER(eventfd_write).stubs().will(returnValue(0));
     LibcApi::read_ptr = MockReadEagain;
     LibcApi::close_ptr = MockCloseCount;
@@ -895,7 +995,7 @@ TEST_F(ConnReactorTest, RunLoop_ProcessesReadyFds)
     pending_ops->SetState(ConnState::kWaitNegotiate);
     ASSERT_EQ(UBS_OK, thread.AddConnection(TEST_FD + 1, pending_ops, ConnReactorThread::DoneCallback()));
 
-    /* 唤醒 event fd：RunLoop 就绪分支 -> HandleEventFd 取出两个任务 */
+    /* 唤醒 event fd 后，RunLoop 在本轮处理新连接。 */
     g_signal_fd.store(TEST_EVENT_FD);
     EXPECT_TRUE(WaitUntil([] { return g_done_count.load() > 0 && g_exec_count.load() > 0; }));
 
@@ -907,12 +1007,67 @@ TEST_F(ConnReactorTest, RunLoop_ProcessesReadyFds)
     GlobalMockObject::verify();
 }
 
+TEST_F(ConnReactorTest, RunLoop_ReadySocketPrecedesNewConnectionsAndRepollsWithBacklog)
+{
+    constexpr int queuedCount = 24;
+    MOCKER(eventfd_write).stubs().will(returnValue(0));
+    LibcApi::read_ptr = MockReadEagain;
+    LibcApi::close_ptr = MockCloseCount;
+    LibcApi::fcntl_ptr = MockFcntlNonBlocking;
+    LibcApi::poll_ptr = [](struct pollfd *fds, nfds_t count, int timeout) -> int {
+        int round = g_poll_entered.fetch_add(1);
+        for (nfds_t i = 0; i < count; ++i) {
+            fds[i].revents = round == 0 ? POLLIN : 0;
+        }
+        if (round == 0) {
+            return static_cast<int>(count);
+        }
+        if (timeout != 0 || round > queuedCount) {
+            g_reactor_for_poll->stopped_.store(true);
+        }
+        return 0;
+    };
+
+    std::vector<int> completed;
+    ConnReactorThread thread;
+    thread.started_.store(true);
+    thread.event_fd_ = TEST_EVENT_FD;
+    thread.poll_fds_.push_back({TEST_EVENT_FD, POLLIN, 0});
+    thread.poll_fds_.push_back({TEST_FD, POLLIN, 0});
+    auto onDone = [&](int fd, const struct sockaddr &, socklen_t) {
+        completed.push_back(fd);
+        if (completed.size() == queuedCount + 1) {
+            thread.stopped_.store(true);
+        }
+    };
+    auto ready = std::make_shared<TestConnOps>(ConnRole::kServer, TEST_FD);
+    ready->SetState(ConnState::kConnEstablished);
+    thread.conn_ops_map_[TEST_FD].ops = ready;
+    thread.conn_ops_map_[TEST_FD].done_cb = onDone;
+    for (int i = 1; i <= queuedCount; ++i) {
+        auto ops = std::make_shared<TestConnOps>(ConnRole::kServer, TEST_FD + i);
+        ops->SetState(ConnState::kConnEstablished);
+        ASSERT_EQ(UBS_OK, thread.AddConnection(TEST_FD + i, ops, onDone));
+    }
+
+    g_poll_entered.store(0);
+    g_reactor_for_poll = &thread;
+    thread.RunLoop();
+    g_reactor_for_poll = nullptr;
+    thread.Stop();
+    GlobalMockObject::verify();
+
+    ASSERT_EQ(queuedCount + 1, completed.size());
+    EXPECT_EQ(TEST_FD, completed.front());
+    EXPECT_GT(g_poll_entered.load(), 1);
+}
+
 TEST_F(ConnReactorTest, RunLoop_ScanAndPollErrorPaths)
 {
     int saved_level = Logger::Instance().GetLogLevel();
     Logger::Instance().SetLogLevel(LEVEL_COUNT); /* 静默错误日志，避免刷屏 */
 
-    MOCKER(eventfd).stubs().will(returnValue(TEST_EVENT_FD));
+    LibcApi::eventfd_ptr = MockCreateEventFd;
     MOCKER(eventfd_write).stubs().will(returnValue(0));
     LibcApi::poll_ptr = MockPollErrnoMode;
     LibcApi::close_ptr = MockCloseCount;
@@ -934,7 +1089,7 @@ TEST_F(ConnReactorTest, RunLoop_ScanAndPollErrorPaths)
 
 TEST_F(ConnReactorTest, RunLoop_NonEintrPollErrorAfterStop_Breaks)
 {
-    MOCKER(eventfd).stubs().will(returnValue(TEST_EVENT_FD));
+    LibcApi::eventfd_ptr = MockCreateEventFd;
     MOCKER(eventfd_write).stubs().will(returnValue(0));
     LibcApi::poll_ptr = MockPollBlockUntilStoppedThenError;
     LibcApi::close_ptr = MockCloseCount;
@@ -988,26 +1143,16 @@ TEST_F(ConnReactorTest, AddConnection_StoppedWhileLockHeld_ReturnsError)
 
 TEST_F(ConnReactorTest, Cancel_CancelQueueFullThenStopped_Returns)
 {
-    MOCKER(eventfd_write).stubs().will(returnValue(0));
-    Logger::Instance().SetLogLevel(LEVEL_COUNT);
-
-    ConnReactorThread thread; /* 未 Init：stopped_ 默认 false，Cancel 正常入队 */
-    const uint64_t cap = static_cast<uint64_t>(ConnReactorThread::kEventQueueCapacity);
-    for (uint64_t i = 0; i < cap; ++i) {
-        thread.Cancel(static_cast<int>(i + 1)); /* 灌满 cancel_queue_，无 RunLoop 消费 */
+    ConnReactorThread thread;
+    auto ops = std::make_shared<TestConnOps>(ConnRole::kClient, TEST_FD);
+    thread.conn_ops_map_[TEST_FD].ops = ops;
+    for (uint64_t i = 0; i < ConnReactorThread::kEventQueueCapacity; ++i) {
+        ASSERT_TRUE(thread.cancel_queue_.Push({static_cast<int>(i), i + 1}));
     }
 
-    /* 队列已满：再 Cancel 进入 while(!Push) 自旋；另起线程置 stopped_ 后应从 stopped_ 分支返回 */
-    std::atomic<int> spinner_go{0};
-    std::thread spinner([&] {
-        spinner_go.store(1);
-        thread.Cancel(TEST_FD); /* Push 失败 -> 自旋 -> stopped_ 置位后 return */
-    });
-    EXPECT_TRUE(WaitUntil([&] { return spinner_go.load() > 0; }));
-    std::this_thread::sleep_for(std::chrono::milliseconds(50));
+    std::thread spinner([&] { thread.Cancel(TEST_FD); });
+    EXPECT_TRUE(WaitUntil([&] { return ops->IsAborted(); }, 100));
     thread.stopped_.store(true);
     spinner.join();
-
-    thread.stopped_.store(false);
-    GlobalMockObject::verify();
+    EXPECT_EQ(ConnReactorThread::kEventQueueCapacity, thread.cancel_queue_.Size());
 }

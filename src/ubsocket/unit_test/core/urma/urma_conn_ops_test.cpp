@@ -19,6 +19,7 @@
 
 #include <mockcpp/mockcpp.hpp>
 
+#include "common/ubsocket_defines.h"
 #include "common/ubsocket_global_setting.h"
 #include "common/ubsocket_lock.h"
 #include "common/ubsocket_version.h"
@@ -37,7 +38,7 @@ using namespace ock::ubs::urma;
 
 namespace {
 static const int TEST_FD = 100;
-static const int TEST_EVENT_FD = 700;
+static const int TEST_EVENT_FD = static_cast<int>(FD_CAPACITY_HARD_LIMIT);
 
 /* ---------- recv 行为序列 ---------- */
 struct RecvChunk {
@@ -719,7 +720,9 @@ TEST_F(UrmaConnOpsTest, ServerDoWaitNegotiate_HappySkipsMaskedPathAndStagesLocal
     PushRecvData(wire.data(), wire.size());
     PushSendOk();
 
-    MOCKER(eventfd).stubs().will(returnValue(TEST_EVENT_FD));
+    LibcApi::eventfd_ptr = [](unsigned int, int) {
+        return TEST_EVENT_FD;
+    };
     MOCKER_CPP(&SocketBase::Create).stubs().will(invoke(MockCreateSocket));
     MOCKER_CPP(&SocketBase::GenerateSocketCommOps).stubs().will(returnValue(static_cast<ock::ubs::Result>(UBS_OK)));
     MOCKER_CPP(&UrmaSocket::CreateUrmaResources).stubs().will(returnValue(static_cast<ock::ubs::Result>(UBS_OK)));

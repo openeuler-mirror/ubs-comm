@@ -10,6 +10,7 @@
  */
 #include "ubsocket_socket_acceptor.h"
 #include "common/ubsocket_common_includes.h"
+#include "common/ubsocket_fd_table.h"
 #include "common/ubsocket_thread_pool.h"
 #include "common/ubsocket_version.h"
 #include "core/ubsocket_conn_reactor.h"
@@ -98,6 +99,11 @@ int Acceptor::AcceptOne(const SocketPtr &sock, struct sockaddr *address, socklen
     socklen_t len_tmp = sizeof(addr_tmp); // 初始化 addrlen
     int fd = LibcApi::accept(raw_fd_, &addr_tmp, &len_tmp);
     if (fd >= 0) {
+        if (UNLIKELY(static_cast<uint32_t>(fd) >= FD_CAPACITY_HARD_LIMIT)) {
+            LibcApi::close(fd);
+            errno = EMFILE;
+            return -1;
+        }
         UBS_VLOG_TRACE("accept on socket(%d) raw tcp connected fd=%d", sock->Fd(), fd);
         // Preliminary check: if it is not a UB handshake connection, handle it as a normal TCP connection.
         if (!SocketConnHelper::IsUbsConnection(fd)) {
@@ -323,9 +329,9 @@ Result Acceptor::DoAccept(int new_fd, const struct sockaddr *peer_addr)
 {
     PROF_START(CORE_ACCEPT);
     Result ret = UBS_OK;
-    int event_fd = eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC);
+    int event_fd = CreateHighEventFd();
     if (event_fd < 0) {
-        UBS_SLOG_ERR("eventfd() creation failed and accept cannot complete; check fd limits and kernel support. ( "
+        UBS_SLOG_ERR("eventfd create failed and accept cannot complete; check fd limits. ( "
                      << "ret=" << event_fd << ", errno=" << errno << ", errmsg=" << Func::Error2Str(errno) << " )");
         PROF_END(CORE_ACCEPT, false);
         return UBS_NEW_SOCKET_FD;

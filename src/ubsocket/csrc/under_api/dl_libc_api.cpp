@@ -20,6 +20,7 @@ DL_API_DEFINE(LibcApi, dup3)
 DL_API_DEFINE(LibcApi, pipe)
 DL_API_DEFINE(LibcApi, socket)
 DL_API_DEFINE(LibcApi, socketpair)
+DL_API_DEFINE(LibcApi, eventfd)
 DL_API_DEFINE(LibcApi, close)
 DL_API_DEFINE(LibcApi, shutdown)
 DL_API_DEFINE(LibcApi, accept)
@@ -93,6 +94,7 @@ Result LibcApi::Load() noexcept
     DL_API_LOAD(pipe);
     DL_API_LOAD(socket);
     DL_API_LOAD(socketpair);
+    DL_API_LOAD(eventfd);
     DL_API_LOAD(close);
     DL_API_LOAD(shutdown);
     DL_API_LOAD(accept);
@@ -168,6 +170,7 @@ void LibcApi::UnLoadInner() noexcept
     DL_API_SET_NULL(pipe)
     DL_API_SET_NULL(socket)
     DL_API_SET_NULL(socketpair)
+    DL_API_SET_NULL(eventfd)
     DL_API_SET_NULL(close)
     DL_API_SET_NULL(shutdown)
     DL_API_SET_NULL(accept)

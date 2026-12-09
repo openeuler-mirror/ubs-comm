@@ -10,6 +10,7 @@
 #include <cerrno>
 #include <cstring>
 
+#include "common/ubsocket_fd_table.h"
 #include "under_api/dl_libc_api.h"
 
 namespace ock {
@@ -30,7 +31,7 @@ int UbsocketWakeupEvent::Initialize(int epollFd)
         return 0;
     }
 
-    int fd = eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC);
+    int fd = CreateHighEventFd();
     if (UNLIKELY(fd < 0)) {
         UBS_VLOG_ERR("UbsocketWakeupEvent: create ready event fd failed: %d : %s\n", errno, strerror(errno));
         return -1;
