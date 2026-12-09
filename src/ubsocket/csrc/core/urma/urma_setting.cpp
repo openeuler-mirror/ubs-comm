@@ -478,6 +478,12 @@ Result UrmaSetting::LoadEnv()
                          page_size, URMA_CONN_SHARED_BUF_PAGE_SIZE);
         }
     }
+    if (UBS_CONN_SHARED_BUF_ENABLE && UBS_INLINE_DATA_THRESHOLD > URMA_CONN_SHARED_BUF_PAGE_SIZE) {
+        UBS_VLOG_INFO("UBS_INLINE_DATA_THRESHOLD=%u exceeds UBS_CONN_SHARED_BUF_PAGE_SIZE=%u while "
+                      "UBS_CONN_SHARED_BUF_ENABLE=1, clamped to %u",
+                      UBS_INLINE_DATA_THRESHOLD, URMA_CONN_SHARED_BUF_PAGE_SIZE, URMA_CONN_SHARED_BUF_PAGE_SIZE);
+        UBS_INLINE_DATA_THRESHOLD = URMA_CONN_SHARED_BUF_PAGE_SIZE;
+    }
     if (GS::GetEnvAndValidate(ENV_URMA_POLL_BATCH_SIZE, int64_env_value, std::to_string(UBS_POLL_BATCH_COUNT))) {
         UBS_POLL_BATCH_COUNT = static_cast<uint32_t>(int64_env_value);
     }

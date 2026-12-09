@@ -94,7 +94,7 @@ int epoll_wait(int epfd, struct epoll_event *events, int maxevents, int timeout)
 | UBS_FC_TX_CREDIT_SHARD_CHUNK | 借出式分片 chunk（字节）。>0 时写线程向池整段借出该额度到线程本地原子账户，批准入走账户扣减（零全局 CAS 竞争），仅在 `UBS_FC_TX_CREDIT_BYTES`>0 且 `UBS_FLOW_CONTROL=tx_fc` 或 `tx_rx_fc` 时生效；0 表示禁用分片（准入走全局池）。默认 512KB（524288），适配 4KB~100KB 混合负载。开发调试项。 | [0, 1073741824]（0~1GiB） | 524288 | 否 |
 | UBS_FC_TX_CREDIT_IDLE_TIMEOUT_MS | 发送侧信用空闲回收超时（毫秒）。当 `AcquireCredit` 拒绝（进程级字节池被在途 charge 钉死）且某 socket 的在途字节已超过此超时未收到任何 ACK 时，扫描线程会原子清零该 socket 的在途账本并将对应字节归还进程池，使健康连接恢复发送。per-socket ledger 保证后续迟到 ACK 不会重复归还。正常路径零开销，仅在 deny 路径触发。适用于对端 SIGKILL 等静默死亡场景（无 error CQE、ACK 永不到达）的停摆自愈。0 表示禁用。仅在 `UBS_FLOW_CONTROL=tx_fc` 或 `tx_rx_fc` 且 `UBS_FC_TX_CREDIT_BYTES`>0 时生效。 | [0, 60000]（0~60s） | 20 | 否 |
 | UBS_FC_STAT_ENABLE | 是否开启流控 slot-park KPI 计数（周期 stat dump 中的 flowControl 块）。关闭时 park/resume/wake 记账不执行，数据面零开销。 | 0, 1 | 0 | 否 |
-| UBS_INLINE_DATA_THRESHOLD | 大小包派发预算（字节，含 24B 消息头）：单笔 writev 总量 ≤ (值−24) 走 inline（WRITE_IN_BAND），否则走大包路径；默认 6144−24=6120。仅本端策略，无需两端一致。 | [256, 8192] | 6144 | 否 |
+| UBS_INLINE_DATA_THRESHOLD | 大小包派发预算（字节，含 24B 消息头）：单笔 writev 总量 ≤ (值−24) 走 inline（WRITE_IN_BAND），否则走大包路径。仅本端策略，无需两端一致。`UBS_CONN_SHARED_BUF_ENABLE=1` 时不得超过 `UBS_CONN_SHARED_BUF_PAGE_SIZE`（超限启动期 page size）。 | [256, 8192] | 6144 | 否 |
 | UBS_JFS_ERR_TIMEOUT | JFS 发送超时时间，创建 JFS 时作为 `jfs_cfg.err_timeout` 传入。开发调试项。 | [0, 31] | 9 | 否 |
 | UBS_TX_MERGE_MAX_IOVCNT | merge 模式下 writev 的 iov 个数下限：iov 个数小于该值则跳过 merge，回退 threshold 原始流程。开发调试项。 | [1, 65536] | 8 | 否 |
 | UBS_CONN_SHARED_BUF_PAGE_COUNT | 每个 data jetty 的 conn-buf 页个数（send+recv 合计，收发共享同一页池）；每个 ctx 含 jetties_per_ctx 个 data jetty。开发调试项。 | [1, 32768] | 16384 | 否 |
