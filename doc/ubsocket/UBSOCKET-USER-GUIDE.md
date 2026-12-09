@@ -45,19 +45,83 @@ UBSocket通信加速库，支持拦截TCP应用中的POSIX Socket API，将TCP�
 
 ### 3.1 API说明
 
-UBSocket对外API和原生POSIX接口完全一致，bRPC场景下，截获的API列表如下：
+UBSocket通过`LD_PRELOAD=libubsocket.so`，以「未版本化符号别名」的方式透明劫持下列 22 个 POSIX Socket / epoll 接口。对外接口签名与原生 glibc 完全一致，业务无需修改源码，使能 URMA 时即可获得透明通信加速。
 
-```
+被劫持的接口按功能分为三类。下表给出每个接口对 flag / 参数的支持情况：**未在「支持」列列出的 flag 一律不支持**（透传内核、静默忽略或返回 `-1/EINVAL`，具体见「不支持」列）。
+
+#### 3.1.1 Socket 生命周期与管理
+
+| 接口 | 支持的 flag / 参数 | 不支持的 flag（行为） |
+|------|------|------|
+| `socket` | `domain=AF_SMC` 触发 URMA 数据面（内部改写为 `AF_INET`）；`type`/`protocol` 原样透传内核，含 `SOCK_STREAM`、`SOCK_NONBLOCK`、`SOCK_CLOEXEC` | 其它 `domain` 透传 libc 建原生 TCP socket，不进数据面 |
+| `connect` | 无 flag；非阻塞 fd + `full_async` 模式走异步建链；透传 `EINPROGRESS`/`EALREADY`/`EISCONN` | — |
+| `listen` | `backlog` 透传内核；URMA socket 自动开启 `TCP_UB_SOCKET_HANDSHAKE`（失败回退普通 TCP） | — |
+| `accept` | 无 flag | — |
+| `accept4` | `SOCK_NONBLOCK`（补 `O_NONBLOCK`）、`SOCK_CLOEXEC`（补 `FD_CLOEXEC`） | 其它 flag 静默忽略（不校验、不报错） |
+| `close` | 无 flag | — |
+| `shutdown` | `SHUT_RD` / `SHUT_WR` / `SHUT_RDWR` | 其它 `how` 返回 -1 |
+| `getsockopt` | `SOL_SOCKET`+`SO_LINGER`、`SOL_SOCKET`+`SO_ERROR`（URMA 影子回读）；`SOL_UB`+`UBS_OPT_PROTOCOL` 查询当前协议（`TCP`/`URMA`/`SHM`） | `level < SOL_UB` 的其它选项透传内核 |
+| `setsockopt` | `IPPROTO_TCP`+`TCP_NODELAY`/`TCP_KEEPIDLE`/`TCP_KEEPINTVL`/`TCP_KEEPCNT`（dup3 后影子应答 0）；`SOL_SOCKET`+`SO_LINGER`（URMA 影子） | 其它选项透传内核（dup3 后内核回 `ENOTSOCK`） |
+| `getsockname` | URMA 从建链快照返回；未 dup3 时回退内核 | 非托管 fd 默认 `EBADF`（`UBS_DIRECT_IO_ENABLE=1` 才透传 libc） |
+| `getpeername` | 同上 | 同上 |
+
+#### 3.1.2 数据面收发
+
+| 接口 | 支持的 flag | 不支持的 flag（行为） |
+|------|------|------|
+| `readv` | 无 flag | — |
+| `writev` | 无 flag | — |
+| `send` | `MSG_DONTWAIT`、`MSG_NOSIGNAL` | 其它 flag（`MSG_OOB`/`MSG_MORE`/`MSG_EOR` 等）→ -1/`EINVAL` |
+| `recv` | `MSG_DONTWAIT`、`MSG_WAITALL`、`MSG_NOSIGNAL` | 其它 flag（`MSG_PEEK`/`MSG_OOB`/`MSG_TRUNC` 等）→ -1/`EINVAL` |
+| `sendmsg` | 仅用 `msg->msg_iov`/`msg_iovlen`（等价 `writev`）；`MSG_NOSIGNAL` 语义天然满足（URMA 不产生 `SIGPIPE`） | `flags`、`msg_name`、`msg_control`、`msg_flags` 全部忽略（`MSG_DONTWAIT` 不生效） |
+| `recvmsg` | 仅用 `msg->msg_iov`/`msg_iovlen`（等价 `readv`） | `flags`、`msg_name` 忽略；URMA 无辅助数据，读后 `msg_controllen`/`msg_flags` 清 0；`MSG_PEEK` 等不生效 |
+
+#### 3.1.3 事件通知
+
+| 接口 | 支持的 flag / 参数 | 不支持的 flag（行为） |
+|------|------|------|
+| `epoll_create` | `size` 被内核忽略（Linux ≥ 2.6.8） | — |
+| `epoll_create1` | `EPOLL_CLOEXEC` | 其它 flag → -1/`EINVAL` |
+| `epoll_ctl` | `op`=`EPOLL_CTL_ADD`/`MOD`/`DEL`；`event.events` 关注位 `EPOLLIN`/`EPOLLOUT`/`EPOLLRDHUP`/`EPOLLHUP`，触发模式 `EPOLLET`/`EPOLLONESHOT` | 未知 `op` → -1/`EINVAL`；`fd==epfd` → -1/`EINVAL`；`EPOLLPRI`/`EPOLLWAKEUP` 未特殊处理 |
+| `epoll_wait` | `maxevents ≥ 1`；`events=nullptr` 模拟内核语义（无就绪返回 0，有就绪返回 -1/`EFAULT`） | `maxevents ≤ 0` → -1/`EINVAL` |
+| `epoll_pwait` | `sigmask` 非空时经 `pthread_sigmask` 临时替换信号屏蔽字 | — |
+
+完整签名如下：
+
+```c
+/* Socket 生命周期与管理 */
 int socket(int domain, int type, int protocol);
+int connect(int fd, const struct sockaddr *address, socklen_t address_len);
+int listen(int fd, int backlog);
+int accept(int fd, struct sockaddr *address, socklen_t *address_len);
+int accept4(int fd, struct sockaddr *address, socklen_t *address_len, int flags);
 int close(int fd);
-int accept(int socket, struct sockaddr *address, socklen_t *address_len);
-int connect(int socket, const struct sockaddr *address, socklen_t address_len);
-ssize_t readv(int fildes, const struct iovec *iov, int iovcnt);
-ssize_t writev(int fildes, const struct iovec *iov, int iovcnt);
+int shutdown(int fd, int how);
+int getsockopt(int fd, int level, int optname, void *optval, socklen_t *optlen);
+int setsockopt(int fd, int level, int optname, const void *optval, socklen_t optlen);
+int getsockname(int fd, struct sockaddr *name, socklen_t *namelen);
+int getpeername(int fd, struct sockaddr *name, socklen_t *namelen);
+
+/* 数据面收发 */
+ssize_t readv(int fd, const struct iovec *iov, int iovcnt);
+ssize_t writev(int fd, const struct iovec *iov, int iovcnt);
+ssize_t send(int fd, const void *buf, size_t len, int flags);
+ssize_t recv(int fd, void *buf, size_t len, int flags);
+ssize_t sendmsg(int fd, const struct msghdr *msg, int flags);
+ssize_t recvmsg(int fd, struct msghdr *msg, int flags);
+
+/* 事件通知 */
 int epoll_create(int size);
+int epoll_create1(int flags);
 int epoll_ctl(int epfd, int op, int fd, struct epoll_event *event);
 int epoll_wait(int epfd, struct epoll_event *events, int maxevents, int timeout);
+int epoll_pwait(int epfd, struct epoll_event *events, int maxevents, int timeout, const sigset_t *sigmask);
 ```
+
+> 说明：
+>
+> - 以上 22 个被劫持接口均采用「原生语义透传」守卫：当 `UBS_ALLOWED_PROTOCOL` 未使能 URMA（默认纯 TCP 透传）、库尚未初始化、或 fd 不在 UBSocket 托管范围（普通原生 fd）时，一律透传 libc，保证纯 TCP 原生 socket 语义不变，不误报 `EBADF`。
+> - 以下 POSIX 接口当前仅以内部 `ubsocket_*` 封装实现、**未加符号别名，不会被 `LD_PRELOAD` 劫持**（应用调用时仍走 glibc，不进入 UBSocket 数据面）：`bind` / `read` / `write` / `sendto` / `recvfrom` / `sendfile` / `sendfile64` / `fcntl` / `fcntl64` / `ioctl`。
 
 ### 3.2 环境变量说明
 
@@ -67,6 +131,7 @@ int epoll_wait(int epfd, struct epoll_event *events, int maxevents, int timeout)
 
 | 名称                                   | 含义                                              | 取值范围                                                                                                                                                                    | 默认值               | 必填                                |
 |:-------------------------------------|:------------------------------------------------|:------------------------------------------------------------------------------------------------------------------------------------------------------------------------|:------------------| ----------------------------------- |
+| UBS_ALLOWED_PROTOCOL                 | 零侵入数据面协议开关：`tcp`=纯 TCP 透传，`ub_rm_rtp`/`ub_rc_rtp`=启用 URMA 数据面；多个取值可用竖线并列、大小写不敏感；未设置时默认纯 TCP 透传（零开销），仅当解析出 `ub_rm_rtp`/`ub_rc_rtp` 时才启用 URMA | tcp\|ub_rm_rtp\|ub_rc_rtp                                                                                                                             | tcp                | 否                                  |
 | UBS_BUF_INIT_SIZE_MB                 | URMA IO buffer 池初始化大小（MB）；不限 QPS 场景需适当调大 | [1, 65535]                                                                                                                                                             | 64                | 否                                  |
 | UBS_BUF_DIRECT_INIT_SIZE_MB          | URMA 缓冲 buffer 初始化大小（MB）；默认值由共享 buf 开关 `UBS_CONN_SHARED_BUF_ENABLE` 决定                     | [1, 65535]；共享 Jetty 且 `UBS_CONN_SHARED_BUF_ENABLE=1` 时可能被改写                                                                                                 | 64                | 否                                  |
 | UBS_BUF_POOL_SPACE_SIZE              | URMA buffer 池总空间（GB）；不限 QPS 场景需适当调大     | [2, 32]                                                                                                                                                                | 3                 | 否                                  |

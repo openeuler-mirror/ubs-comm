@@ -49,8 +49,8 @@
 定义: `common/ubsocket_global_setting.h`，默认值与环境变量加载: `ubsocket_global_setting.cpp`（`LoadEnv()`/`AddRules()`）。
 
 | 配置项目或变量名 | 类型 | 默认值 | 取值范围 | 说明 | 是否对外 | 环境变量名 | brpc变量名 | 处理 |
-| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
-| `UBS_ALLOWED_PROTOCOL` | uint32_t | 0 | 协议位集 | 允许的协议（`UBS_PROTOCOL_TCP`/`UBS_PROTOCOL_UB_RM_RTP`/`UBS_PROTOCOL_UB_RC_RTP`） | 是(API) | — | — | — |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| `UBS_ALLOWED_PROTOCOL` | uint32_t | `UBS_PROTOCOL_TCP` | 协议位集 | 允许的底层协议位集（`UBS_PROTOCOL_TCP`/`UBS_PROTOCOL_UB_RM_RTP`/`UBS_PROTOCOL_UB_RC_RTP`），零侵入数据面开关；环境变量取值 `tcp` / `ub_rm_rtp` / `ub_rc_rtp`，用 `|` 连接、大小写不敏感（如 `tcp|ub_rm_rtp`）；未设置时默认 `tcp`（纯 TCP 透传、零开销），仅当解析出 `ub_rm_rtp`/`ub_rc_rtp` 时才启用 URMA 数据面；未知 token 告警并忽略 | 是(API/环境变量) | `UBS_ALLOWED_PROTOCOL` | — | — |
 | `UBS_NATIVE_TCP_MODE` | bool | false | true/false | 纯 TCP 透传模式；`UBS_ALLOWED_PROTOCOL==TCP` 时 LoadEnv 自动置 true | 是(API/派生) | — | — | — |
 | `UBS_PORT_COOLDOWN_SEC` | uint32_t | 60 | 1-300 | 故障 port 口冷却时间（秒）；开发调试项 | 是 | `UBS_PORT_COOLDOWN_SEC` | — | — |
 | `UBS_PRE_ALLOC_SYSTEM_FD_NUM` | uint32_t | 100000 | 0-1048576 | fd 表预扩容目标：`ubsocket_init` 一开始就把进程 fd 表撑到能容纳该 fd 号，避免建链途中多线程扩容等待 RCU 宽限期；默认 100000 对应 131072 档；0=关闭；开发调试项 | 是 | `UBS_PRE_ALLOC_SYSTEM_FD_NUM` | — | — |
