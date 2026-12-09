@@ -8,10 +8,11 @@
  * IMPLIED, INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT, MERCHANTABILITY OR FIT FOR A PARTICULAR PURPOSE.
  * See the Mulan PSL v2 for more details.
  */
+#include <fcntl.h>
 #include <gtest/gtest.h>
-#include <mockcpp/mockcpp.hpp>
 #include <netinet/in.h>
 #include <sys/socket.h>
+#include <mockcpp/mockcpp.hpp>
 
 #include <cerrno>
 #include <cstring>
@@ -19,6 +20,7 @@
 #include "common/ubsocket_defines.h"
 #include "common/ubsocket_global_setting.h"
 #include "common/ubsocket_lock.h"
+#include "core/ubsocket_raw_socket.h"
 #include "core/ubsocket_socket.h"
 #include "core/ubsocket_socket_connector.h"
 #include "core/ubsocket_socket_helper.h"
@@ -28,6 +30,12 @@ using namespace ock::ubs;
 
 namespace {
 static const int TEST_FD = 100;
+
+static int QueryProtocol(int fd, void *value, socklen_t *len)
+{
+    return UB_API_WRAP(getsockopt)(fd, static_cast<int>(UbsocketLevel::SOL_UB),
+                                   static_cast<int>(UbSocketOpt::UBS_OPT_PROTOCOL), value, len);
+}
 
 static int g_closeCallCount = 0;
 
@@ -236,6 +244,9 @@ protected:
     void TearDown() override
     {
         errno = 0;
+        GlobalSetting::UBS_NATIVE_TCP_MODE = savedNativeMode;
+        GlobalSetting::UBS_DIRECT_IO_ENABLE = savedDirectIo;
+        GlobalSetting::UBS_INITED = savedInited;
         GlobalMockObject::verify();
         ArraySet<Socket>::GetInstance().ReleaseAll();
         LibcApi::close_ptr = saved_close_ptr_;
@@ -250,6 +261,9 @@ protected:
     }
 
 protected:
+    const bool savedNativeMode = GlobalSetting::UBS_NATIVE_TCP_MODE;
+    const bool savedDirectIo = GlobalSetting::UBS_DIRECT_IO_ENABLE;
+    const bool savedInited = GlobalSetting::UBS_INITED;
     close_api saved_close_ptr_ = nullptr;
     fcntl_api saved_fcntl_ptr_ = nullptr;
     setsockopt_api saved_setsockopt_ptr_ = nullptr;
@@ -260,6 +274,105 @@ protected:
     readv_api saved_readv_ptr_ = nullptr;
     writev_api saved_writev_ptr_ = nullptr;
 };
+
+TEST_F(UbsocketSockPosixTest, Protocol_UnregisteredTcp_ReportsTcpInEveryIoMode)
+{
+    for (int family : {AF_INET, AF_INET6}) {
+        const int fd = LibcApi::socket(family, SOCK_STREAM, 0);
+        if (family == AF_INET6 && fd < 0 && errno == EAFNOSUPPORT) {
+            continue;
+        }
+        ASSERT_GE(fd, 0);
+        struct Mode {
+            bool nativeTcp;
+            bool directIo;
+            bool initialized;
+        };
+        const Mode nativeIoModes[] = {
+            {false, false, true}, {false, true, true}, {true, false, true}, {false, false, false}};
+        for (const Mode &mode : nativeIoModes) {
+            GlobalSetting::UBS_NATIVE_TCP_MODE = mode.nativeTcp;
+            GlobalSetting::UBS_DIRECT_IO_ENABLE = mode.directIo;
+            GlobalSetting::UBS_INITED = mode.initialized;
+            int value = -1;
+            socklen_t len = sizeof(value);
+            EXPECT_EQ(0, QueryProtocol(fd, &value, &len));
+            EXPECT_EQ(static_cast<int>(UbsocketProtocol::TCP), value);
+            EXPECT_EQ(sizeof(value), len);
+            EXPECT_EQ(nullptr, ArraySet<Socket>::GetInstance().GetItem(fd).Get());
+            EXPECT_EQ(0, UB_API_WRAP(getsockopt)(fd, SOL_SOCKET, SO_TYPE, &value, &len));
+            EXPECT_EQ(SOCK_STREAM, value);
+        }
+        EXPECT_EQ(0, saved_close_ptr_(fd));
+    }
+}
+
+TEST_F(UbsocketSockPosixTest, Protocol_RegisteredSocket_UsesNegotiatedTransportAfterTcpFallback)
+{
+    auto urma = MakeRef<TestSocket>(TEST_FD, SocketProtocol::URMA);
+    ArraySet<Socket>::GetInstance().OverrideItem(TEST_FD, urma.Get());
+    LibcApi::getsockopt_ptr = MockGetsockoptSuccess;
+    g_getsockoptCalls = 0;
+    for (auto expected : {SocketProtocol::URMA, SocketProtocol::TCP}) {
+        if (expected == SocketProtocol::TCP) {
+            ASSERT_EQ(UBS_OK, RawSocket::SetRawSocket(TEST_FD, SOCK_CREATE_TYPE_CONNECT));
+        }
+        for (bool directIo : {false, true}) {
+            GlobalSetting::UBS_DIRECT_IO_ENABLE = directIo;
+            int protocol = -1;
+            socklen_t len = sizeof(protocol);
+            EXPECT_EQ(0, QueryProtocol(TEST_FD, &protocol, &len));
+            EXPECT_EQ(static_cast<int>(expected), protocol);
+            EXPECT_EQ(sizeof(protocol), len);
+        }
+    }
+    EXPECT_EQ(0, g_getsockoptCalls);
+}
+
+TEST_F(UbsocketSockPosixTest, Protocol_UnregisteredNonTcp_RejectsUnsupportedFdsAndPreservesErrors)
+{
+    int value = -1;
+    socklen_t len = sizeof(value);
+    for (int family : {AF_UNIX, AF_INET}) {
+        const int fd = LibcApi::socket(family, family == AF_UNIX ? SOCK_STREAM : SOCK_DGRAM, 0);
+        ASSERT_GE(fd, 0);
+        EXPECT_EQ(-1, QueryProtocol(fd, &value, &len));
+        EXPECT_EQ(EOPNOTSUPP, errno);
+        EXPECT_EQ(0, saved_close_ptr_(fd));
+    }
+    const int file = ::open("/dev/null", O_RDONLY);
+    ASSERT_GE(file, 0);
+    EXPECT_EQ(-1, QueryProtocol(file, &value, &len));
+    EXPECT_EQ(ENOTSOCK, errno);
+    EXPECT_EQ(0, saved_close_ptr_(file));
+    EXPECT_EQ(-1, QueryProtocol(-1, &value, &len));
+    EXPECT_EQ(EBADF, errno);
+    EXPECT_EQ(-1, value);
+}
+
+TEST_F(UbsocketSockPosixTest, Protocol_DirectIo_ChecksOutputArguments)
+{
+    GlobalSetting::UBS_DIRECT_IO_ENABLE = true;
+    const int fd = LibcApi::socket(AF_INET, SOCK_STREAM, 0);
+    ASSERT_GE(fd, 0);
+    int value = -1;
+    socklen_t len = sizeof(value) - 1;
+    EXPECT_EQ(-1, QueryProtocol(fd, &value, &len));
+    EXPECT_EQ(EINVAL, errno);
+    len = sizeof(value);
+    EXPECT_EQ(-1, QueryProtocol(fd, nullptr, &len));
+    EXPECT_EQ(EINVAL, errno);
+    EXPECT_EQ(-1, QueryProtocol(fd, &value, nullptr));
+    EXPECT_EQ(EINVAL, errno);
+    EXPECT_EQ(-1, value);
+    int output[2] = {-1, -1};
+    len = sizeof(output);
+    EXPECT_EQ(0, QueryProtocol(fd, output, &len));
+    EXPECT_EQ(sizeof(int), len);
+    EXPECT_EQ(static_cast<int>(UbsocketProtocol::TCP), output[0]);
+    EXPECT_EQ(-1, output[1]);
+    EXPECT_EQ(0, saved_close_ptr_(fd));
+}
 
 /* connect：内层返回 UBS_ERROR 且已设置 errno（如 urma 转换层 Convert 产物）→ 对外层返回 -1，errno 保留内层设置值 */
 TEST_F(UbsocketSockPosixTest, Connect_InnerError_ReturnsMinusOneKeepsErrno)

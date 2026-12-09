@@ -12,11 +12,12 @@
 #include <netinet/in.h>
 #include <netinet/tcp.h>
 #include <cstdarg>
+#include <cstring>
 #include "common/ubsocket_common_includes.h"
 #include "common/ubsocket_logger.h"
 #include "core/ubsocket_conn_reactor.h"
-#include "core/ubsocket_raw_socket.h"
 #include "core/ubsocket_data_tx.h"
+#include "core/ubsocket_raw_socket.h"
 #include "core/ubsocket_socket.h"
 #include "core/ubsocket_socket_helper.h"
 #include "include/ubsocket.h"
@@ -513,16 +514,55 @@ UBS_API int UB_API_WRAP(setsockopt)(int fd, int level, int optname, const void *
     return LibcApi::setsockopt(fd, level, optname, optval, optlen);
 }
 
+static int GetNativeSockOpt(int fd, int level, int optname, void *optval, socklen_t *optlen)
+{
+    if (level != static_cast<int>(UbsocketLevel::SOL_UB) ||
+        optname != static_cast<int>(UbSocketOpt::UBS_OPT_PROTOCOL)) {
+        return LibcApi::getsockopt(fd, level, optname, optval, optlen);
+    }
+    if (optval == nullptr || optlen == nullptr || *optlen < sizeof(int)) {
+        errno = EINVAL;
+        return -1;
+    }
+
+    auto getSocketInt = [fd](int option, int &value) {
+        socklen_t size = sizeof(value);
+        if (LibcApi::getsockopt(fd, SOL_SOCKET, option, &value, &size) != 0) {
+            return -1;
+        }
+        if (size != sizeof(value)) {
+            errno = EOPNOTSUPP;
+            return -1;
+        }
+        return 0;
+    };
+    int domain = 0;
+    int type = 0;
+    int protocol = 0;
+    if (getSocketInt(SO_DOMAIN, domain) != 0 || getSocketInt(SO_TYPE, type) != 0 ||
+        getSocketInt(SO_PROTOCOL, protocol) != 0) {
+        return -1;
+    }
+    if ((domain != AF_INET && domain != AF_INET6) || type != SOCK_STREAM || protocol != IPPROTO_TCP) {
+        errno = EOPNOTSUPP;
+        return -1;
+    }
+    const int ubProtocol = static_cast<int>(UbsocketProtocol::TCP);
+    std::memcpy(optval, &ubProtocol, sizeof(ubProtocol));
+    *optlen = sizeof(ubProtocol);
+    return 0;
+}
+
 UBS_API int UB_API_WRAP(getsockopt)(int fd, int level, int optname, void *optval, socklen_t *optlen)
 {
     UbsocketEnsureAutoInit();
     if (GlobalSetting::UBS_NATIVE_TCP_MODE || !GlobalSetting::UBS_INITED) {
-        return LibcApi::getsockopt(fd, level, optname, optval, optlen);
+        return GetNativeSockOpt(fd, level, optname, optval, optlen);
     }
 
     SocketPtr sock = ArraySet<Socket>::GetInstance().GetItem(fd);
     if (sock == nullptr) {
-        return LibcApi::getsockopt(fd, level, optname, optval, optlen);
+        return GetNativeSockOpt(fd, level, optname, optval, optlen);
     }
     auto sockBase = RefStaticCastToRaw<SocketBase>(sock);
 
