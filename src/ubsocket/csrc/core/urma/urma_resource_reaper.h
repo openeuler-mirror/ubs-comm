@@ -44,6 +44,7 @@ public:
     void Submit(std::function<void()> task);
     // Shutdown drains delayed tasks without waiting for their deadlines.
     void SubmitDelayed(std::function<void()> task, std::chrono::milliseconds delay);
+    void SubmitPeriodic(std::function<void()> task, std::chrono::milliseconds interval);
 
 private:
     UrmaResourceReaper() = default;
@@ -52,10 +53,13 @@ private:
     UrmaResourceReaper &operator=(const UrmaResourceReaper &) = delete;
 
     void Run();
+    void EnqueueOrRun(std::function<void()> task, std::chrono::milliseconds delay,
+        std::chrono::milliseconds interval);
 
     struct Task {
         std::function<void()> fn;
         std::chrono::steady_clock::time_point ready_at;
+        std::chrono::milliseconds interval{std::chrono::milliseconds::zero()};
     };
 
     std::mutex mutex_;

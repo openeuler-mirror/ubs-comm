@@ -86,27 +86,37 @@ void UrmaResourceReaper::Submit(std::function<void()> task)
 
 void UrmaResourceReaper::SubmitDelayed(std::function<void()> task, std::chrono::milliseconds delay)
 {
+    EnqueueOrRun(std::move(task), delay, std::chrono::milliseconds::zero());
+}
+
+void UrmaResourceReaper::SubmitPeriodic(std::function<void()> task, std::chrono::milliseconds interval)
+{
+    EnqueueOrRun(std::move(task), interval, interval);
+}
+
+void UrmaResourceReaper::EnqueueOrRun(std::function<void()> task, std::chrono::milliseconds delay,
+                                      std::chrono::milliseconds interval)
+{
     if (!task) {
         return;
     }
-    bool run_inline = false;
+    bool enqueued = false;
     {
-        std::unique_lock<std::mutex> lock(mutex_);
+        std::lock_guard<std::mutex> lock(mutex_);
         if (started_ && !stopping_) {
             try {
-                tasks_.push_back(Task{std::move(task), std::chrono::steady_clock::now() + delay});
+                tasks_.push_back(Task{task, std::chrono::steady_clock::now() + delay, interval});
+                enqueued = true;
             } catch (const std::exception &error) {
-                lock.unlock();
-                UBS_VLOG_WARN("Failed to enqueue URMA resource reaper task (%s)", error.what());
-                return;
+                /* the task runs inline below instead of being dropped. */
+                UBS_VLOG_WARN("Failed to enqueue URMA resource reaper task (%s); executing it inline to avoid "
+                              "leaking URMA resources",
+                              error.what());
             }
-        } else {
-            /* No worker available: execute inline (outside the lock) to guarantee destruction
-             * rather than leak. */
-            run_inline = true;
         }
     }
-    if (run_inline) {
+    if (!enqueued) {
+        /* run inline to guarantee the task executes rather than leaks.*/
         task();
         return;
     }
@@ -138,8 +148,18 @@ void UrmaResourceReaper::Run()
                     continue;
                 }
             }
+            const auto interval = ready->interval;
             task = std::move(ready->fn);
             tasks_.erase(ready);
+            if (!stopping_ && interval > std::chrono::milliseconds::zero()) {
+                try {
+                    tasks_.push_back(Task{task, std::chrono::steady_clock::now() + interval, interval});
+                } catch (const std::exception &error) {
+                    UBS_VLOG_ERR("Re-arming a recurring resource reaper task failed (%s); the recurring chain stops "
+                                 "until it is scheduled again",
+                                 error.what());
+                }
+            }
         }
         if (task) {
             task();

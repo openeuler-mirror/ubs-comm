@@ -261,6 +261,10 @@ ALWAYS_INLINE void *IntermediateBufPool::ResolveBuf(uint32_t index) const noexce
         UBS_VLOG_ERR("Intermediate buf pool is not initialized");
         return nullptr;
     }
+    if (UNLIKELY(index >= GetBufCount())) {
+        UBS_VLOG_ERR("Invalid buf index(%u) for resolve, buf count(%u)", index, GetBufCount());
+        return nullptr;
+    }
     return reinterpret_cast<void *>(buf_base_addr_ + static_cast<uintptr_t>(index) * page_size_);
 }
 
