@@ -470,12 +470,16 @@ int UrmaEventPoll::EpollCtlAdd(int fd, struct epoll_event *event)
     UBS_VLOG_TRACE("urma epoll(%d) add(fd=%d, event=0x%x, data=%lx)", epoll_fd_, fd, event->events, event->data);
 
     auto sock = GetSocketChecked(fd);
-    /* 建链中（异步 connect）：最终类型未定，先记录应用 events/data，待收尾按最终类型注册（延迟注册） */
-    if (sock != nullptr && sock->State() == SOCK_STAT_CONNECTING) {
+    /* 建链未收尾（含 connect 之前）：最终类型未定，先记录应用 events/data，待收尾按最终类型注册 */
+    if (sock != nullptr) {
         auto sockBase = RefStaticCastToRaw<SocketBase>(sock);
-        if (sockBase != nullptr) {
+        if (sockBase != nullptr && sockBase->PendingConnectSock()) {
+            errno = 0;
             if (sockBase->DeferEpollAdd(this, event->events, event->data)) {
                 return 0;
+            }
+            if (errno == EEXIST) {
+                return -1;
             }
         }
     }
@@ -521,10 +525,10 @@ int UrmaEventPoll::EpollCtlMod(int fd, struct epoll_event *event)
 
     UBS_VLOG_TRACE("urma epoll(%d) mod(fd=%d, event=0x%x, data=%lx)", epoll_fd_, fd, event->events, event->data);
     auto sock = GetSocketChecked(fd);
-    /* 建链中：仅更新延迟注册的 events/data，不碰内核（尚未注册） */
-    if (sock != nullptr && sock->State() == SOCK_STAT_CONNECTING) {
+    /* 建链未收尾（含 connect 之前）：仅更新延迟注册的 events/data，不碰内核（尚未注册） */
+    if (sock != nullptr) {
         auto sockBase = RefStaticCastToRaw<SocketBase>(sock);
-        if (sockBase != nullptr) {
+        if (sockBase != nullptr && sockBase->PendingConnectSock()) {
             sockBase->UpdatePendingEpoll(event->events, event->data);
             return 0;
         }
@@ -574,10 +578,11 @@ int UrmaEventPoll::EpollCtlDel(int fd)
 
     UBS_VLOG_TRACE("urma epoll(%d) del(fd=%d)", epoll_fd_, fd);
     auto sock = GetSocketChecked(fd);
-    /* 建链中：本就没注册内核，仅清空延迟注册的 pending（不能走 IsSocketEventDataExist 的 ENOENT 分支） */
-    if (sock != nullptr && sock->State() == SOCK_STAT_CONNECTING) {
+    /* 建链未收尾（含 connect 之前）：本就没注册内核，仅清空延迟注册的 pending
+     *（不能走 IsSocketEventDataExist 的 ENOENT 分支） */
+    if (sock != nullptr) {
         auto sockBase = RefStaticCastToRaw<SocketBase>(sock);
-        if (sockBase != nullptr) {
+        if (sockBase != nullptr && sockBase->PendingConnectSock()) {
             sockBase->ClearPendingEpoll();
             return 0;
         }

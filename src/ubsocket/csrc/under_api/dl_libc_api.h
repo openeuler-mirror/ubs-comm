@@ -314,6 +314,12 @@ public:
         return getpeername_ptr(fd, name, length);
     }
 
+    static int getsockname(int fd, struct sockaddr *name, socklen_t *length)
+    {
+        ENSURE_LOADED(-1);
+        return getsockname_ptr(fd, name, length);
+    }
+
     static int getsockopt(int fd, int level, int optname, void *optval, socklen_t *optlen)
     {
         ENSURE_LOADED(-1);

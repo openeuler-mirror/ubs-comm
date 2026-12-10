@@ -10,6 +10,7 @@
  */
 #include <gtest/gtest.h>
 #include <sys/epoll.h>
+#include <sys/socket.h>
 #include <sys/eventfd.h>
 #include <atomic>
 #include <cerrno>
@@ -55,6 +56,7 @@ static int g_epollCtlFd = -1;
 static int g_epollCtlAddCount = 0;
 static int g_epollCtlReturn = 0;
 static void *g_lastAddDataPtr = nullptr; /* ADD 时传给内核的内部条目指针 */
+static uint32_t g_lastAddEvents = 0;     /* ADD 时传给内核的 events（用于断言 EPOLLERR/EPOLLOUT） */
 static bool g_epollWaitAutoFill = false; /* 开启后模拟内核回传内部条目 */
 
 static int MockEpollCtl(int, int op, int fd, struct epoll_event *event)
@@ -66,6 +68,7 @@ static int MockEpollCtl(int, int op, int fd, struct epoll_event *event)
     g_epollCtlFd = fd;
     if (op == EPOLL_CTL_ADD && event != nullptr) {
         g_lastAddDataPtr = event->data.ptr;
+        g_lastAddEvents = event->events;
     }
     return g_epollCtlReturn;
 }
@@ -262,6 +265,7 @@ protected:
         }
         ArraySet<Socket>::GetInstance().Init();
         UrmaSetting::Init();
+        savedConnMode_ = GlobalSetting::UBS_CONNECTS_MODE;
         ResetMockCounters();
         g_epollCtlReturn = 0;
         g_epollWaitReturn = 0;
@@ -273,6 +277,7 @@ protected:
         GlobalMockObject::verify();
         RestoreClosePtr(); /* 防止 close_ptr mock 残留污染后续用例 */
         RestoreEpollPtrs(); /* 防止 epoll_ctl/epoll_wait 指针 mock 残留污染后续用例 */
+        GlobalSetting::UBS_CONNECTS_MODE = savedConnMode_;
         ArraySet<Socket>::GetInstance().ReleaseAll();
         if (g_socket_epoll_lock != nullptr) {
             LockRegistry::RW_LOCK_OPS.destroy(g_socket_epoll_lock);
@@ -327,6 +332,30 @@ protected:
         sock->SetSocketFlags(URMA_SOCKET_MASK_BIND_REMOTE);
         ArraySet<Socket>::GetInstance().OverrideItem(fd, sock.Get());
     }
+
+    /*
+     * epoll_ctl 与 connect/accept 顺序无关性矩阵专用：按需构造指定建链模式/状态/创建类型的 socket。
+     * 建链模式必须在构造前设置——pending 延迟注册对象只在 ClientAsyncConnectEnabled() 时创建。
+     */
+    UrmaSocketPtr MakeOrderSocket(ConnMode mode, SocketState state, SocketCreateType createType, bool bindRemote,
+                                  int fd = TEST_SOCK_FD, int eventFd = TEST_EVENT_FD)
+    {
+        GlobalSetting::UBS_CONNECTS_MODE = mode;
+        auto sock = MakeRef<UrmaSocket>(fd);
+        sock->raw_socket_ = fd;
+        sock->event_fd_ = eventFd;
+        sock->State(state);
+        sock->create_type_ = createType;
+        if (bindRemote) {
+            sock->SetSocketFlags(URMA_SOCKET_MASK_BIND_REMOTE);
+        }
+        sock->writable_ready_.store(false, std::memory_order_release);
+        sock->socket_readable_ready_.store(false, std::memory_order_release);
+        ArraySet<Socket>::GetInstance().OverrideItem(fd, sock.Get());
+        return sock;
+    }
+
+    ConnMode savedConnMode_ = ConnMode::FULL_ASYNC;
 };
 
 TEST_F(UrmaEventPollTest, SocketMapDoesNotRehashWithinInitialCapacity)
@@ -2362,4 +2391,321 @@ TEST_F(UrmaEventPollTest, CleanUp_RemovesOnlyOwnWakeupFromPoll)
 
     ArraySet<EventPoll>::GetInstance().OverrideItem(epfd, nullptr); /* release the ArraySet-held reference */
     (void)close(epfd);
+}
+
+/* ============================================================================
+ * epoll_ctl 与 connect/accept 顺序无关性矩阵（目标：两种顺序等价、无依赖）
+ *
+ * 判定口径：
+ *   - 挂起：未调用内核 epoll_ctl（g_epollCtlAddCount 不涨）；
+ *   - URMA 注册：内核 fd 为 socket 的 event_fd（TEST_EVENT_FD）；
+ *   - raw 注册：内核 fd 为 socket fd（TEST_SOCK_FD）；
+ *   - 应用可见就绪位：urma_sock->GetReachEpollEvents()；
+ *   - 失败收尾：必须以 EPOLLERR 落注册（g_lastAddEvents 含 EPOLLERR）。
+ * ==========================================================================*/
+
+/* 场景 1：SYNC 模式下 connect 之前 ADD，应挂起到建链收尾 */
+TEST_F(UrmaEventPollTest, Order01_AddBeforeConnect_SyncMode_MustDefer)
+{
+    SetUpMocks();
+    UrmaEventPoll poll(TEST_EPOLL_FD);
+    auto sock = MakeOrderSocket(ConnMode::SYNC, SOCK_STAT_INIT, SOCK_CREATE_TYPE_CONNECT, false);
+
+    struct epoll_event evt {};
+    evt.events = EPOLLIN | EPOLLOUT;
+    evt.data.u64 = 0x11;
+    EXPECT_EQ(0, poll.EpollCtl(EPOLL_CTL_ADD, TEST_SOCK_FD, &evt));
+    /* "挂起"是实现层断言（libc 里没有对应物，libc 永远直接注册）；POSIX 可观察要求是
+     * epoll_ctl 返回 0 且 connect 完成后能收到 EPOLLOUT，由 Order03/Order06 覆盖。 */
+    EXPECT_EQ(0, g_epollCtlAddCount) << "SYNC 下 connect 前的 ADD 应挂起，收尾再按最终类型注册；实际内核注册 fd="
+                                     << g_epollCtlFd << "（" << TEST_SOCK_FD << "=raw sock fd, " << TEST_EVENT_FD
+                                     << "=urma event fd）";
+    (void)sock;
+}
+
+/* 场景 2：FULL_ASYNC 模式下 connect 提交之前（状态 INIT）ADD，应挂起 */
+TEST_F(UrmaEventPollTest, Order02_AddBeforeConnect_AsyncMode_MustDefer)
+{
+    SetUpMocks();
+    UrmaEventPoll poll(TEST_EPOLL_FD);
+    auto sock = MakeOrderSocket(ConnMode::FULL_ASYNC, SOCK_STAT_INIT, SOCK_CREATE_TYPE_CONNECT, false);
+
+    struct epoll_event evt {};
+    evt.events = EPOLLIN | EPOLLOUT;
+    evt.data.u64 = 0x12;
+    EXPECT_EQ(0, poll.EpollCtl(EPOLL_CTL_ADD, TEST_SOCK_FD, &evt));
+    EXPECT_EQ(0, g_epollCtlAddCount) << "FULL_ASYNC 下 connect 提交前的 ADD 也应挂起（实现层断言；"
+                                        "POSIX 可观察部分见 Order03/Order06）；实际内核注册 fd="
+                                     << g_epollCtlFd << "（" << TEST_SOCK_FD << "=raw sock fd, " << TEST_EVENT_FD
+                                     << "=urma event fd）";
+    (void)sock;
+}
+
+/* 场景 3：FULL_ASYNC 建链中 ADD → 挂起；成功后补注册必须带 EPOLLOUT */
+TEST_F(UrmaEventPollTest, Order03_AddWhileAsyncConnecting_DefersThenRegistersOnSuccess)
+{
+    SetUpMocks();
+    UrmaEventPoll poll(TEST_EPOLL_FD);
+    auto sock = MakeOrderSocket(ConnMode::FULL_ASYNC, SOCK_STAT_CONNECTING, SOCK_CREATE_TYPE_CONNECT, false);
+    auto *base = static_cast<SocketBase *>(sock.Get());
+    ASSERT_NE(nullptr, base);
+
+    struct epoll_event evt {};
+    evt.events = EPOLLIN | EPOLLOUT;
+    evt.data.u64 = 0x13;
+    EXPECT_EQ(0, poll.EpollCtl(EPOLL_CTL_ADD, TEST_SOCK_FD, &evt));
+    EXPECT_EQ(0, g_epollCtlAddCount) << "建链中的 ADD 应挂起";
+
+    sock->SetSocketFlags(URMA_SOCKET_MASK_BIND_REMOTE);
+    sock->State(SOCK_STAT_ESTABLISHED);
+    sock->writable_ready_.store(true, std::memory_order_release);
+    base->RegisterPendingEpollAdd();
+
+    EXPECT_EQ(1, g_epollCtlAddCount) << "建链收尾必须补注册一次";
+    EXPECT_EQ(TEST_EVENT_FD, g_epollCtlFd) << "应按最终类型（URMA）注册到 event_fd";
+    EXPECT_NE(0U, sock->GetReachEpollEvents() & EPOLLOUT) << "补注册必须补投 EPOLLOUT，否则应用等不到可写";
+}
+
+/* 场景 4：建链完成后 ADD，应立即按 URMA 注册 */
+TEST_F(UrmaEventPollTest, Order04_AddAfterConnectComplete_RegistersImmediately)
+{
+    SetUpMocks();
+    UrmaEventPoll poll(TEST_EPOLL_FD);
+    auto sock = MakeOrderSocket(ConnMode::FULL_ASYNC, SOCK_STAT_ESTABLISHED, SOCK_CREATE_TYPE_CONNECT, true);
+
+    struct epoll_event evt {};
+    evt.events = EPOLLIN | EPOLLOUT;
+    evt.data.u64 = 0x14;
+    EXPECT_EQ(0, poll.EpollCtl(EPOLL_CTL_ADD, TEST_SOCK_FD, &evt));
+    EXPECT_EQ(1, g_epollCtlAddCount);
+    EXPECT_EQ(TEST_EVENT_FD, g_epollCtlFd);
+    (void)sock;
+}
+
+/*
+ * 场景 5：connect 前 ADD → connect 失败，应用必须被唤醒并看到错误指示。
+ *
+ * 按 libc 语义校准（2026-12-08 用真 TCP 探针实测）：
+ *   - 失败指示是 EPOLLERR **或** EPOLLHUP（同步被拒时内核报 OUT|HUP，pending 失败时报 ERR|HUP）；
+ *   - ERR/HUP 无视注册掩码总会上报：应用只注册 EPOLLIN 时也必须收到。
+ * 因此这里只注册 EPOLLIN，断言失败收尾后落注册的 events 含 ERR 或 HUP。
+ */
+TEST_F(UrmaEventPollTest, Order05_AddBeforeConnect_FailedConnect_MustSignalErrorOrHup)
+{
+    SetUpMocks();
+    UrmaEventPoll poll(TEST_EPOLL_FD);
+    auto sock = MakeOrderSocket(ConnMode::SYNC, SOCK_STAT_INIT, SOCK_CREATE_TYPE_CONNECT, false);
+    auto *base = static_cast<SocketBase *>(sock.Get());
+    ASSERT_NE(nullptr, base);
+
+    struct epoll_event evt {};
+    evt.events = EPOLLIN; /* libc: 只关注可读也要能收到 ERR/HUP */
+    evt.data.u64 = 0x15;
+    EXPECT_EQ(0, poll.EpollCtl(EPOLL_CTL_ADD, TEST_SOCK_FD, &evt));
+
+    base->NotifyConnectFailed();
+    EXPECT_NE(0U, g_lastAddEvents & (EPOLLERR | EPOLLHUP))
+        << "connect 失败必须让应用收到 EPOLLERR/EPOLLHUP（失败位不得蒸发），实际 events=0x" << std::hex
+        << g_lastAddEvents << std::dec;
+}
+
+/* 场景 6：connect 前 ADD → connect 成功，应用必须收到 EPOLLOUT */
+TEST_F(UrmaEventPollTest, Order06_AddBeforeConnect_Succeeded_MustNotifyEpoolOut)
+{
+    SetUpMocks();
+    UrmaEventPoll poll(TEST_EPOLL_FD);
+    auto sock = MakeOrderSocket(ConnMode::SYNC, SOCK_STAT_INIT, SOCK_CREATE_TYPE_CONNECT, false);
+    auto *base = static_cast<SocketBase *>(sock.Get());
+    ASSERT_NE(nullptr, base);
+
+    struct epoll_event evt {};
+    evt.events = EPOLLIN | EPOLLOUT;
+    evt.data.u64 = 0x16;
+    EXPECT_EQ(0, poll.EpollCtl(EPOLL_CTL_ADD, TEST_SOCK_FD, &evt));
+
+    sock->SetSocketFlags(URMA_SOCKET_MASK_BIND_REMOTE);
+    sock->State(SOCK_STAT_ESTABLISHED);
+    sock->writable_ready_.store(true, std::memory_order_release);
+    base->RegisterPendingEpollAdd();
+
+    EXPECT_NE(0U, sock->GetReachEpollEvents() & EPOLLOUT) << "connect 成功必须让应用收到 EPOLLOUT";
+}
+
+/* 场景 7：FULL_ASYNC 建链中 MOD/DEL 只作用于挂起项；DEL 之后收尾不得再注册 */
+TEST_F(UrmaEventPollTest, Order07_ModDelWhileAsyncConnecting_MustNotTouchKernel)
+{
+    SetUpMocks();
+    UrmaEventPoll poll(TEST_EPOLL_FD);
+    auto sock = MakeOrderSocket(ConnMode::FULL_ASYNC, SOCK_STAT_CONNECTING, SOCK_CREATE_TYPE_CONNECT, false);
+    auto *base = static_cast<SocketBase *>(sock.Get());
+    ASSERT_NE(nullptr, base);
+
+    struct epoll_event evt {};
+    evt.events = EPOLLIN | EPOLLOUT;
+    evt.data.u64 = 0x17;
+    EXPECT_EQ(0, poll.EpollCtl(EPOLL_CTL_ADD, TEST_SOCK_FD, &evt));
+
+    struct epoll_event modEvt {};
+    modEvt.events = EPOLLIN;
+    modEvt.data.u64 = 0x1700;
+    EXPECT_EQ(0, poll.EpollCtl(EPOLL_CTL_MOD, TEST_SOCK_FD, &modEvt));
+    EXPECT_EQ(0, poll.EpollCtl(EPOLL_CTL_DEL, TEST_SOCK_FD, nullptr));
+    EXPECT_EQ(0, g_epollCtlAddCount) << "建链中的 ADD/MOD/DEL 都不应碰内核";
+
+    sock->SetSocketFlags(URMA_SOCKET_MASK_BIND_REMOTE);
+    sock->State(SOCK_STAT_ESTABLISHED);
+    base->RegisterPendingEpollAdd();
+    EXPECT_EQ(0, g_epollCtlAddCount) << "DEL 之后收尾不得再注册";
+}
+
+/* 场景 7b：SYNC 下建链前 MOD/DEL 同样不应碰内核 */
+TEST_F(UrmaEventPollTest, Order07b_ModDelBeforeConnect_SyncMode_MustNotTouchKernel)
+{
+    SetUpMocks();
+    UrmaEventPoll poll(TEST_EPOLL_FD);
+    auto sock = MakeOrderSocket(ConnMode::SYNC, SOCK_STAT_INIT, SOCK_CREATE_TYPE_CONNECT, false);
+
+    struct epoll_event evt {};
+    evt.events = EPOLLIN | EPOLLOUT;
+    evt.data.u64 = 0x18;
+    EXPECT_EQ(0, poll.EpollCtl(EPOLL_CTL_ADD, TEST_SOCK_FD, &evt));
+
+    struct epoll_event modEvt {};
+    modEvt.events = EPOLLIN;
+    modEvt.data.u64 = 0x1800;
+    EXPECT_EQ(0, poll.EpollCtl(EPOLL_CTL_MOD, TEST_SOCK_FD, &modEvt));
+    EXPECT_EQ(0, poll.EpollCtl(EPOLL_CTL_DEL, TEST_SOCK_FD, nullptr));
+    EXPECT_EQ(0, g_epollCtlAddCount) << "SYNC 下建链前的 ADD/MOD/DEL 都应挂起，不碰内核；实际内核调用次数="
+                                     << g_epollCtlAddCount << "，最后一次 fd=" << g_epollCtlFd;
+    (void)sock;
+}
+
+/* 场景 8：挂起期间重复 ADD 应返回 EEXIST（与内核语义一致） */
+TEST_F(UrmaEventPollTest, Order08_DoubleAddWhileDeferred_MustReturnEexist)
+{
+    SetUpMocks();
+    UrmaEventPoll poll(TEST_EPOLL_FD);
+    auto sock = MakeOrderSocket(ConnMode::FULL_ASYNC, SOCK_STAT_CONNECTING, SOCK_CREATE_TYPE_CONNECT, false);
+
+    struct epoll_event evt {};
+    evt.events = EPOLLIN | EPOLLOUT;
+    evt.data.u64 = 0x19;
+    EXPECT_EQ(0, poll.EpollCtl(EPOLL_CTL_ADD, TEST_SOCK_FD, &evt));
+
+    errno = 0;
+    const int secondRet = poll.EpollCtl(EPOLL_CTL_ADD, TEST_SOCK_FD, &evt);
+    const int secondErrno = errno;
+    EXPECT_EQ(-1, secondRet) << "重复 ADD 应与内核语义一致返回 EEXIST，而不是静默覆盖挂起项；实际 ret=" << secondRet;
+    EXPECT_EQ(EEXIST, secondErrno) << "实际 errno=" << secondErrno;
+    EXPECT_EQ(EEXIST, errno);
+    (void)sock;
+}
+
+/* 场景 9：收尾早于 ADD（应用晚 ADD），应立即注册 */
+TEST_F(UrmaEventPollTest, Order09_AddAfterFinish_RegistersImmediately)
+{
+    SetUpMocks();
+    UrmaEventPoll poll(TEST_EPOLL_FD);
+    auto sock = MakeOrderSocket(ConnMode::FULL_ASYNC, SOCK_STAT_CONNECTING, SOCK_CREATE_TYPE_CONNECT, false);
+    auto *base = static_cast<SocketBase *>(sock.Get());
+    ASSERT_NE(nullptr, base);
+
+    sock->SetSocketFlags(URMA_SOCKET_MASK_BIND_REMOTE);
+    sock->State(SOCK_STAT_ESTABLISHED);
+    base->RegisterPendingEpollAdd(); /* 无挂起项：应为 no-op */
+    EXPECT_EQ(0, g_epollCtlAddCount);
+
+    struct epoll_event evt {};
+    evt.events = EPOLLIN | EPOLLOUT;
+    evt.data.u64 = 0x1a;
+    EXPECT_EQ(0, poll.EpollCtl(EPOLL_CTL_ADD, TEST_SOCK_FD, &evt));
+    EXPECT_EQ(1, g_epollCtlAddCount);
+    EXPECT_EQ(TEST_EVENT_FD, g_epollCtlFd);
+}
+
+/* 场景 10：accept 返回的 socket ADD，应立即按 URMA 注册 */
+TEST_F(UrmaEventPollTest, Order10_AddOnAcceptedSocket_RegistersImmediately)
+{
+    SetUpMocks();
+    UrmaEventPoll poll(TEST_EPOLL_FD);
+    auto sock = MakeOrderSocket(ConnMode::FULL_ASYNC, SOCK_STAT_ESTABLISHED, SOCK_CREATE_TYPE_ACCEPT, true);
+
+    struct epoll_event evt {};
+    evt.events = EPOLLIN | EPOLLOUT;
+    evt.data.u64 = 0x1b;
+    EXPECT_EQ(0, poll.EpollCtl(EPOLL_CTL_ADD, TEST_SOCK_FD, &evt));
+    EXPECT_EQ(1, g_epollCtlAddCount);
+    EXPECT_EQ(TEST_EVENT_FD, g_epollCtlFd);
+    (void)sock;
+}
+
+/* 场景 11：监听 socket（listen 前/后）ADD，应按 raw 注册 */
+TEST_F(UrmaEventPollTest, Order11_AddOnListenSocket_RegistersRaw)
+{
+    SetUpMocks();
+    UrmaEventPoll poll(TEST_EPOLL_FD);
+    auto sock = MakeOrderSocket(ConnMode::FULL_ASYNC, SOCK_STAT_INIT, SOCK_CREATE_TYPE_LISTEN, false);
+
+    struct epoll_event evt {};
+    evt.events = EPOLLIN;
+    evt.data.u64 = 0x1c;
+    EXPECT_EQ(0, poll.EpollCtl(EPOLL_CTL_ADD, TEST_SOCK_FD, &evt));
+    EXPECT_EQ(1, g_epollCtlAddCount);
+    EXPECT_EQ(TEST_SOCK_FD, g_epollCtlFd) << "监听 fd 应按 raw 注册";
+    (void)sock;
+}
+
+/*
+ * 附加场景 A（POSIX 语义）：建链中 MOD 改变关注掩码后，收尾补注册必须使用**最后一次** MOD 的
+ * 掩码/数据，而不是最初的 ADD。libc 侧 MOD 覆盖注册项，收尾后应用不应再收到已取消关注的事件。
+ */
+TEST_F(UrmaEventPollTest, Order07c_ModWhileConnecting_FinishUsesLatestMask)
+{
+    SetUpMocks();
+    UrmaEventPoll poll(TEST_EPOLL_FD);
+    auto sock = MakeOrderSocket(ConnMode::FULL_ASYNC, SOCK_STAT_CONNECTING, SOCK_CREATE_TYPE_CONNECT, false);
+    auto *base = static_cast<SocketBase *>(sock.Get());
+    ASSERT_NE(nullptr, base);
+
+    struct epoll_event evt {};
+    evt.events = EPOLLIN | EPOLLOUT;
+    evt.data.u64 = 0x1d;
+    EXPECT_EQ(0, poll.EpollCtl(EPOLL_CTL_ADD, TEST_SOCK_FD, &evt));
+
+    struct epoll_event modEvt {};
+    modEvt.events = EPOLLIN; /* 应用改主意：只关注可读 */
+    modEvt.data.u64 = 0x1d00;
+    EXPECT_EQ(0, poll.EpollCtl(EPOLL_CTL_MOD, TEST_SOCK_FD, &modEvt));
+    EXPECT_EQ(0, g_epollCtlAddCount) << "建链中的 ADD/MOD 都不应碰内核";
+
+    sock->SetSocketFlags(URMA_SOCKET_MASK_BIND_REMOTE);
+    sock->State(SOCK_STAT_ESTABLISHED);
+    sock->writable_ready_.store(true, std::memory_order_release);
+    base->RegisterPendingEpollAdd();
+
+    EXPECT_EQ(1, g_epollCtlAddCount) << "收尾必须补注册一次";
+    EXPECT_EQ(TEST_EVENT_FD, g_epollCtlFd) << "应按最终类型（URMA）注册";
+    EXPECT_EQ(0U, sock->GetReachEpollEvents() & EPOLLOUT)
+        << "补注册必须使用 MOD 后的掩码（只 IN），不得补投应用已取消关注的 EPOLLOUT";
+}
+
+/*
+ * 附加场景 B（POSIX 语义，独立于 epoll 顺序）：非阻塞 connect 失败后，应用按 POSIX 约定用
+ * getsockopt(SO_ERROR) 读取失败原因（读后清零）。异步失败收尾已把 errno 写入
+ * SocketBase::connect_error_，但 SocketBase::GetSockOpt 目前只处理 SOL_UB，SOL_SOCKET/SO_ERROR
+ * 会返回 EINVAL（上层把 level<SOL_UB 转发给 libc，对 URMA 建链失败无意义）。
+ */
+TEST_F(UrmaEventPollTest, Order05b_FailedConnect_SoErrorMustReflectConnectError)
+{
+    auto sock = MakeOrderSocket(ConnMode::FULL_ASYNC, SOCK_STAT_CLOSE, SOCK_CREATE_TYPE_CONNECT, false);
+    auto *base = static_cast<SocketBase *>(sock.Get());
+    ASSERT_NE(nullptr, base);
+    /* 模拟异步失败收尾（urma_conn_ops.cpp 在 NotifyConnectFailed 前写入该值） */
+    base->connect_error_.store(ECONNREFUSED, std::memory_order_release);
+
+    int val = 0;
+    socklen_t len = sizeof(val);
+    const int ret = base->GetSockOpt(TEST_SOCK_FD, SOL_SOCKET, SO_ERROR, &val, &len);
+    EXPECT_EQ(0, ret) << "失败收尾后 getsockopt(SO_ERROR) 应成功返回并给出 connect 失败原因";
+    EXPECT_EQ(ECONNREFUSED, val);
 }

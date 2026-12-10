@@ -48,10 +48,21 @@ ssize_t writev(int fd, const struct iovec *iov, int iovcnt)
     __attribute__((alias("ubsocket_writev"), visibility("default")));
 ssize_t readv(int fd, const struct iovec *iov, int iovcnt)
     __attribute__((alias("ubsocket_readv"), visibility("default")));
+ssize_t send(int fd, const void *buf, size_t len, int flags)
+    __attribute__((alias("ubsocket_send"), visibility("default")));
+ssize_t recv(int fd, void *buf, size_t len, int flags)
+    __attribute__((alias("ubsocket_recv"), visibility("default")));
 ssize_t sendmsg(int fd, const struct msghdr *msg, int flags)
     __attribute__((alias("ubsocket_sendmsg"), visibility("default")));
 ssize_t recvmsg(int fd, struct msghdr *msg, int flags)
     __attribute__((alias("ubsocket_recvmsg"), visibility("default")));
+int shutdown(int fd, int how) __attribute__((alias("ubsocket_shutdown"), visibility("default")));
+int setsockopt(int fd, int level, int optname, const void *optval, socklen_t optlen)
+    __attribute__((alias("ubsocket_setsockopt"), visibility("default")));
+int getsockname(int fd, struct sockaddr *name, socklen_t *namelen)
+    __attribute__((alias("ubsocket_getsockname"), visibility("default")));
+int getpeername(int fd, struct sockaddr *name, socklen_t *namelen)
+    __attribute__((alias("ubsocket_getpeername"), visibility("default")));
 }
 
 UBS_API int UB_API_WRAP(socket)(int domain, int type, int protocol)
@@ -505,6 +516,19 @@ UBS_API int UB_API_WRAP(setsockopt)(int fd, int level, int optname, const void *
         return LibcApi::setsockopt(fd, level, optname, optval, optlen);
     }
 
+    /* URMA 建链收尾后真实 fd 被 dup3 顶成 /dev/null：此时内核对本 fd 的任何 TCP 选项都回
+     * ENOTSOCK，而 Envoy/libevent 之类框架在 noDelay()/keepAlive() 上对失败做 RELEASE_ASSERT
+     * → 进程直接 abort（实测的「setsockopt 崩溃」）。这四项对 UB 数据面没有意义，按影子属性应答 0；
+     * 尚未 dup3 时（建链中）真实 fd 仍是 TCP socket，选项照旧打到内核，保留握手期语义。 */
+    if (level == IPPROTO_TCP &&
+        (optname == TCP_NODELAY || optname == TCP_KEEPIDLE || optname == TCP_KEEPINTVL ||
+         optname == TCP_KEEPCNT)) {
+        SocketPtr tcpSock = ArraySet<Socket>::GetInstance().GetItem(fd);
+        if (tcpSock != nullptr && tcpSock->Type() == SocketProtocol::URMA && tcpSock->FdDuplicated()) {
+            return 0;
+        }
+    }
+
     /* SO_LINGER: 传输后端影子配置 (URMA 用于控制 close 行为), 其余 socket 类型透传内核。 */
     if (level == SOL_SOCKET && optname == SO_LINGER) {
         SocketPtr sock = ArraySet<Socket>::GetInstance().GetItem(fd);
@@ -561,6 +585,59 @@ static int GetNativeSockOpt(int fd, int level, int optname, void *optval, sockle
     return 0;
 }
 
+UBS_API int UB_API_WRAP(getsockname)(int fd, struct sockaddr *name, socklen_t *namelen)
+{
+    UbsocketEnsureAutoInit();
+    if (GlobalSetting::UBS_NATIVE_TCP_MODE || !GlobalSetting::UBS_INITED) {
+        return LibcApi::getsockname(fd, name, namelen);
+    }
+    SocketPtr sock = ArraySet<Socket>::GetInstance().GetItem(fd);
+    if (sock == nullptr) {
+        /* 未托管 fd：保持上游既有语义 —— 开了 UBS_DIRECT_IO_ENABLE 才透传 libc */
+        if (GlobalSetting::UBS_DIRECT_IO_ENABLE) {
+            return LibcApi::getsockname(fd, name, namelen);
+        }
+        errno = EBADF;
+        return -1;
+    }
+    if (name == nullptr || namelen == nullptr) {
+        errno = EFAULT;
+        return -1;
+    }
+    auto sockBase = RefStaticCastToRaw<SocketBase>(sock);
+    if (sockBase != nullptr && sockBase->GetSockName(name, namelen)) {
+        return 0;
+    }
+    /* 尚未 dup3（监听 fd / 建链中）或抓快照失败：真实 fd 还能回答 */
+    return LibcApi::getsockname(fd, name, namelen);
+}
+
+UBS_API int UB_API_WRAP(getpeername)(int fd, struct sockaddr *name, socklen_t *namelen)
+{
+    UbsocketEnsureAutoInit();
+    if (GlobalSetting::UBS_NATIVE_TCP_MODE || !GlobalSetting::UBS_INITED) {
+        return LibcApi::getpeername(fd, name, namelen);
+    }
+    SocketPtr sock = ArraySet<Socket>::GetInstance().GetItem(fd);
+    if (sock == nullptr) {
+        /* 未托管 fd：保持上游既有语义 —— 开了 UBS_DIRECT_IO_ENABLE 才透传 libc */
+        if (GlobalSetting::UBS_DIRECT_IO_ENABLE) {
+            return LibcApi::getpeername(fd, name, namelen);
+        }
+        errno = EBADF;
+        return -1;
+    }
+    if (name == nullptr || namelen == nullptr) {
+        errno = EFAULT;
+        return -1;
+    }
+    auto sockBase = RefStaticCastToRaw<SocketBase>(sock);
+    if (sockBase != nullptr && sockBase->GetPeerName(name, namelen)) {
+        return 0;
+    }
+    return LibcApi::getpeername(fd, name, namelen);
+}
+
 UBS_API int UB_API_WRAP(getsockopt)(int fd, int level, int optname, void *optval, socklen_t *optlen)
 {
     UbsocketEnsureAutoInit();
@@ -588,15 +665,24 @@ UBS_API int UB_API_WRAP(getsockopt)(int fd, int level, int optname, void *optval
         }
     }
 
-    if (level == SOL_SOCKET && optname == SO_ERROR && sock->Type() == SocketProtocol::URMA &&
-        sock->FdDuplicated()) {
+    if (level == SOL_SOCKET && optname == SO_ERROR && sock->Type() == SocketProtocol::URMA) {
         if (optval == nullptr || optlen == nullptr || *optlen < sizeof(int)) {
             errno = EINVAL;
             return -1;
         }
-        *static_cast<int *>(optval) = (sock->State() == SOCK_STAT_BROKEN) ? ECONNRESET : 0;
-        *optlen = sizeof(int);
-        return 0;
+        /* 1) 记录过建链失败原因：读后清零直接报告（URMA 协商失败时内核 SO_ERROR 是 0）
+         * 2) fd 已被 dup3 顶成 /dev/null：内核问不到，按连接状态回答
+         * 3) 其余（fd 仍是真 socket，例如建链中）：交给内核，那里才有 pending connect 结果 */
+        int err = sockBase->TakeConnectError();
+        const bool dropped = sock->FdDuplicated();
+        if (err == 0 && dropped) {
+            err = (sock->State() == SOCK_STAT_BROKEN) ? ECONNRESET : 0;
+        }
+        if (err != 0 || dropped) {
+            *static_cast<int *>(optval) = err;
+            *optlen = sizeof(int);
+            return 0;
+        }
     }
 
     if (level < static_cast<int>(UbsocketLevel::SOL_UB)) {

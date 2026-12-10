@@ -1386,6 +1386,8 @@ Result UrmaSocket::ExchangeSocketResources(bool send_first, ConnRole role)
         if (role == ConnRole::kServer) {
             CaptureServerPeerAddrId();
         }
+        /* dup3 之后 libc 再也问不到地址：趁真实 fd 还在，先把本地/对端地址存进 socket */
+        CaptureSockAddress();
         if (UrmaBackend::Instance().DropTcpRetainFd(raw_socket_)) {
             SetSocketFlags(URMA_SOCKET_MASK_TCP_DUPED);
         }

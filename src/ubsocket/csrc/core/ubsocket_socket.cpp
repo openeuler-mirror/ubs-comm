@@ -426,6 +426,10 @@ void SocketBase::RegisterPendingEpollAdd()
     if (UNLIKELY(pending_ops_ == nullptr)) {
         return;
     }
+    /* 收尾位在此自包含置位：本函数就是"建链收尾"的语义。置位后再走 ep->EpollCtl(ADD)，
+     * 使重入的 ADD 不再命中延迟判据（否则会把刚取出的挂起项又挂回 pending）。
+     * 收尾后应用才 ADD 的情况也由此走真实注册，不会被无限挂起。 */
+    connect_finished_.store(true, std::memory_order_release);
 
     EventPoll *ep = nullptr;
     uint32_t events = 0;
@@ -475,12 +479,65 @@ void SocketBase::ReleaseConnObjects()
     /* pending_ops_ 延迟到 ~SocketBase 释放, 避免与并发 EpollCtlDel::ClearPendingEpoll 竞争 */
 }
 
+void SocketBase::CaptureSockAddress() noexcept
+{
+    if (raw_socket_ < 0) {
+        return;
+    }
+    local_addr_len_ = static_cast<socklen_t>(sizeof(local_addr_));
+    if (LibcApi::getsockname(raw_socket_, reinterpret_cast<struct sockaddr *>(&local_addr_), &local_addr_len_) != 0) {
+        local_addr_len_ = 0;
+    }
+    peer_addr_len_ = static_cast<socklen_t>(sizeof(peer_addr_));
+    if (LibcApi::getpeername(raw_socket_, reinterpret_cast<struct sockaddr *>(&peer_addr_), &peer_addr_len_) != 0) {
+        peer_addr_len_ = 0;
+    }
+}
+
+bool SocketBase::GetSockName(struct sockaddr *name, socklen_t *namelen) const noexcept
+{
+    if (local_addr_len_ == 0) {
+        return false;
+    }
+    /* POSIX：*namelen 是缓冲区大小，拷 min 后回写真实长度（超长即截断） */
+    const socklen_t copyLen = (*namelen < local_addr_len_) ? *namelen : local_addr_len_;
+    (void)memcpy(name, &local_addr_, copyLen);
+    *namelen = local_addr_len_;
+    return true;
+}
+
+bool SocketBase::GetPeerName(struct sockaddr *name, socklen_t *namelen) const noexcept
+{
+    if (peer_addr_len_ == 0) {
+        return false;
+    }
+    const socklen_t copyLen = (*namelen < peer_addr_len_) ? *namelen : peer_addr_len_;
+    (void)memcpy(name, &peer_addr_, copyLen);
+    *namelen = peer_addr_len_;
+    return true;
+}
+
 int SocketBase::GetSockOpt(int fd, int level, int optname, void *optval, socklen_t *optlen)
 {
     if (optval == nullptr || optlen == nullptr) {
         errno = EINVAL;
         UBS_VLOG_ERR("getsockopt optval or optlen is null\n");
         return -1;
+    }
+
+    /* dup3 之后 fd 已不是 socket：SO_ERROR 从 socket 状态回答，POSIX 约定读后清零 */
+    if (level == SOL_SOCKET && optname == SO_ERROR) {
+        if (optlen == nullptr || *optlen < sizeof(int)) {
+            errno = EINVAL;
+            return -1;
+        }
+        int err = connect_error_.exchange(0, std::memory_order_acq_rel);
+        if (err == 0 && State() == SOCK_STAT_BROKEN) {
+            err = ECONNRESET;
+        }
+        *static_cast<int *>(optval) = err;
+        *optlen = sizeof(int);
+        return 0;
     }
 
     if (level == static_cast<int>(UbsocketLevel::SOL_UB)) {

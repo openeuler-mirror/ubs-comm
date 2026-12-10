@@ -996,6 +996,10 @@ ConnStageResult UrmaConnOps::DoWaitPeerAck()
     if (role_ == ConnRole::kServer && urma_sock_ != nullptr) {
         urma_sock_->CaptureServerPeerAddrId();
     }
+    if (urma_sock_ != nullptr) {
+        /* dup3 之后 libc 再也问不到地址：趁真实 fd 还在，先把本地/对端地址存进 socket */
+        urma_sock_->CaptureSockAddress();
+    }
     if (UrmaBackend::Instance().DropTcpRetainFd(fd_) && urma_sock_ != nullptr) {
         urma_sock_->SetSocketFlags(URMA_SOCKET_MASK_TCP_DUPED);
     }
