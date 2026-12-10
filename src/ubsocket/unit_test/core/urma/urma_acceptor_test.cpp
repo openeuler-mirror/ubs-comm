@@ -574,3 +574,27 @@ TEST_F(UrmaAcceptorWakeupTest, InitWakeupEvent_EventPollMissing_FailsThenRetries
         EXPECT_EQ(1, poll_->WakeupCallbackCount());
     }
 }
+
+TEST_F(UrmaAcceptorWakeupTest, FlushEagainReturnsAndClosesRejectedFd)
+{
+    ASSERT_EQ(UBS_OK, LibcApi::Load());
+    int fds[2] = {-1, -1};
+    ASSERT_EQ(0, socketpair(AF_UNIX, SOCK_STREAM | SOCK_NONBLOCK, 0, fds));
+    MOCKER_CPP(&SocketConnHelper::RecvLengthPrefixed).expects(once()).will(invoke(MockRecvPrefixedFail));
+    auto sock = MakeRef<UrmaSocket>(listenFdA_);
+    Acceptor acceptor(RefConvert<UrmaSocket, Socket>(sock), new UrmaAcceptorOps(listenFdA_));
+
+    sockaddr_in peer{};
+    peer.sin_family = AF_INET;
+    peer.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    EXPECT_FALSE(acceptor.ProcessUBConnection(fds[0], reinterpret_cast<const sockaddr *>(&peer)));
+    const int fdFlags = fcntl(fds[0], F_GETFD);
+    EXPECT_EQ(-1, fdFlags);
+    EXPECT_EQ(EBADF, errno);
+
+    if (fdFlags != -1) {
+        (void)close(fds[0]);
+    }
+    (void)close(fds[1]);
+    GlobalMockObject::verify();
+}
