@@ -129,11 +129,11 @@ public:
         if (type == SocketProtocol::TCP) {
             return;
         }
-        if (GlobalSetting::ClientAsyncConnectEnabled()) {
-            pending_ops_ = new (std::nothrow) PendingConnectOps();
-            if (UNLIKELY(pending_ops_ == nullptr)) {
-                UBS_SLOG_ERR("UrmaSocket: pending_ops_ alloc failed, fd=" << raw_socket_);
-            }
+        /* 延迟注册载体对 SYNC / FULL_ASYNC 一视同仁：SYNC 下同样存在「先 epoll_ctl(ADD) 再
+         * connect」的顺序（libevent/Envoy），原实现只在 FULL_ASYNC 创建载体，SYNC 无处记录。 */
+        pending_ops_ = new (std::nothrow) PendingConnectOps();
+        if (UNLIKELY(pending_ops_ == nullptr)) {
+            UBS_SLOG_ERR("UrmaSocket: pending_ops_ alloc failed, fd=" << raw_socket_);
         }
     }
 
@@ -195,6 +195,18 @@ public:
      * 待建链收尾按最终类型注册。写 pending 与读 State / 读 pending 与切终态构成双重检查，保证事件不丢。
      */
     bool DeferEpollAdd(EventPoll *ep, uint32_t events, const epoll_data_t &data);
+    /* 建链未收尾的客户端 URMA socket（含 connect 之前）：epoll_ctl(ADD) 需延迟注册。
+     * 原判据只看 SOCK_STAT_CONNECTING，漏掉「应用先 ADD、后 connect」（libevent/Envoy 时序）。 */
+    bool PendingConnectSock() noexcept;
+
+    /*
+     * 建链收尾、fd 被 dup3 顶成 /dev/null 之前抓取本地/对端地址快照（之后 libc 已无法回答
+     * getsockname/getpeername）。同步/异步两条建链路径在 DropTcpRetainFd 前各调一次。
+     */
+    void CaptureSockAddress() noexcept;
+    /* 快照填充（含 POSIX 截断语义）；无快照返回 false，调用方回退 libc */
+    bool GetSockName(struct sockaddr *name, socklen_t *namelen) const noexcept;
+    bool GetPeerName(struct sockaddr *name, socklen_t *namelen) const noexcept;
     void SetAsyncConnectState(SocketState state);
     void UpdatePendingEpoll(uint32_t events, const epoll_data_t &data);
     void ClearPendingEpoll();
@@ -210,6 +222,12 @@ public:
 
     /* 异步建链状态：connect 失败原因（POSIX errno，读后由 getsockopt(SO_ERROR) 清零） */
     std::atomic<int> connect_error_{0};
+
+    /* 读后清零：供 getsockopt(SO_ERROR) 的入口层判断"有没有记录到建链失败原因" */
+    int TakeConnectError() noexcept
+    {
+        return connect_error_.exchange(0, std::memory_order_acq_rel);
+    }
 
     DataRx *GetRx()
     {
@@ -239,7 +257,17 @@ protected:
     DataRx rx_;                              /* take charge of receive */
     Acceptor *acceptor_ = nullptr;           /* acceptor of ubsocket */
     Connector *connector_ = nullptr;         /* connector of ubsocket */
-    PendingConnectOps* pending_ops_ = nullptr; /* created only in async connect mode */
+    PendingConnectOps* pending_ops_ = nullptr; /* created for every non-TCP socket (SYNC + FULL_ASYNC) */
+
+    /* SYNC 建链收尾（成功/降级/失败）后置位：此后 epoll_ctl(ADD) 不再延迟注册。
+     * 否则失败收尾后 state_ 仍为 INIT、IsBindRemote() 仍为 false，应用再 ADD 会被无限挂起。 */
+    std::atomic<bool> connect_finished_{false};
+
+    /* dup3 前的地址快照：fd 被顶成 /dev/null 后 getsockname/getpeername 只能靠它记录地址 */
+    struct sockaddr_storage local_addr_ {};
+    struct sockaddr_storage peer_addr_ {};
+    socklen_t local_addr_len_ = 0;
+    socklen_t peer_addr_len_ = 0;
     std::atomic<uint32_t> events_{0};        /* 上层关注的 epoll events 事件 */
 
     StatCounters statistics_ = {};
@@ -281,8 +309,16 @@ ALWAYS_INLINE int SocketBase::Connect(SocketPtr &sock, const struct sockaddr *ad
     }
 
     int ret = connector_->Connect(sock, address, address_len);
+    /* 建链收尾：应用可能在建链之前就 epoll_ctl(ADD) 了（libevent/Envoy 标准时序），
+     * 此时事件被挂起在此对象上，必须在收尾点按最终类型补注册，否则应用永远收不到事件。
+     * Connector::Connect 把「协商成功」与「降级为 TCP」都收敛成 UBS_OK，故两条路径共用这里。 */
     if (ret == UBS_OK) {
+        /* 降级后 Type()==TCP，RegisterPendingEpollAdd 会自动落到 raw socket 注册 */
+        RegisterPendingEpollAdd();
         ReleaseConnObjects();
+    } else {
+        /* 失败收尾：NotifyConnectFailed 先 MarkError(并入 EPOLLERR) 再落注册，保证应用被唤醒 */
+        NotifyConnectFailed();
     }
     return ret;
 }
@@ -292,11 +328,32 @@ inline void SocketBase::SetAsyncConnectState(SocketState state)
     State(state);
 }
 
+inline bool SocketBase::PendingConnectSock() noexcept
+{
+    if (Type() != SocketProtocol::URMA || pending_ops_ == nullptr) {
+        return false;
+    }
+    /* listen/accepted 的 fd 已有确定类型，无需延迟；已绑定远端说明建链已收尾 */
+    if (create_type_ == SOCK_CREATE_TYPE_LISTEN || create_type_ == SOCK_CREATE_TYPE_ACCEPT || IsBindRemote()) {
+        return false;
+    }
+    if (connect_finished_.load(std::memory_order_acquire)) {
+        return false; /* 收尾已发生（成功/降级/失败）：按真实类型注册，不再挂起 */
+    }
+    return state_ == SOCK_STAT_INIT || state_ == SOCK_STAT_CONNECTING;
+}
+
 inline bool SocketBase::DeferEpollAdd(EventPoll *ep, uint32_t events, const epoll_data_t &data)
 {
     (void)pthread_spin_lock(&connect_state_lock_);
-    if (state_ != SOCK_STAT_CONNECTING || pending_ops_ == nullptr) {
+    if (!PendingConnectSock()) {
         (void)pthread_spin_unlock(&connect_state_lock_);
+        return false;
+    }
+    /* 挂起期重复 ADD：内核语义是 EEXIST，不能静默覆盖（否则应用拿到 0 却只有最后一次生效） */
+    if (pending_ops_->Valid()) {
+        (void)pthread_spin_unlock(&connect_state_lock_);
+        errno = EEXIST;
         return false;
     }
     pending_ops_->Set(ep, events, data);

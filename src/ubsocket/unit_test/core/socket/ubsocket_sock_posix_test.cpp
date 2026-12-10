@@ -11,6 +11,7 @@
 #include <fcntl.h>
 #include <gtest/gtest.h>
 #include <netinet/in.h>
+#include <netinet/tcp.h>
 #include <sys/socket.h>
 #include <mockcpp/mockcpp.hpp>
 
@@ -69,6 +70,11 @@ public:
     {
         return false;
     }
+    bool FdDuplicated() const noexcept override
+    {
+        return fd_duplicated;
+    }
+    bool fd_duplicated = false;
 
     /* connect 出口：返回可配置 Result；失败时按 connect_errno 模拟"内层已设置 errno"
      * （0 = 内层未设置，由出口层兜底 EIO） */
@@ -181,6 +187,38 @@ static int MockGetsockoptSuccess(int fd, int level, int optname, void *optval, s
     return 0;
 }
 
+/* getpeername 无快照时的 libc 回退：记录调用并模拟内核 ENOTCONN */
+static int g_peerNameFallbackCalls = 0;
+static int MockGetpeernameEnotconn(int, struct sockaddr *, socklen_t *)
+{
+    ++g_peerNameFallbackCalls;
+    errno = ENOTCONN;
+    return -1;
+}
+
+/* 拦截层透传探针：未托管 fd 必须原样交给 libc，且第三参数（variadic）要被完整转发 */
+static int g_socknamePassthroughCalls = 0;
+static int MockGetsocknamePassthrough(int, struct sockaddr *, socklen_t *)
+{
+    ++g_socknamePassthroughCalls;
+    return 0;
+}
+
+static int g_peerNamePassthroughCalls = 0;
+static int MockGetpeernamePassthrough(int, struct sockaddr *, socklen_t *)
+{
+    ++g_peerNamePassthroughCalls;
+    return 0;
+}
+
+/* setsockopt 影子应答探针：URMA+dup3 的 TCP 四项不应打到内核，这里记「被调用次数」 */
+static int g_shadowSetsockoptCalls = 0;
+static int MockSetsockoptCount(int, int, int, const void *, socklen_t)
+{
+    ++g_shadowSetsockoptCalls;
+    return 0;
+}
+
 /* ConnectorOps 派生实现：暴露受保护的 DoConnectViaHandshakeOpt 供 UT 直接驱动 */
 class TestConnectorOps : public ConnectorOps {
 public:
@@ -239,6 +277,8 @@ protected:
         saved_accept_ptr_ = LibcApi::accept_ptr;
         saved_readv_ptr_ = LibcApi::readv_ptr;
         saved_writev_ptr_ = LibcApi::writev_ptr;
+        saved_getsockname_ptr_ = LibcApi::getsockname_ptr;
+        saved_getpeername_ptr_ = LibcApi::getpeername_ptr;
     }
 
     void TearDown() override
@@ -258,6 +298,8 @@ protected:
         LibcApi::accept_ptr = saved_accept_ptr_;
         LibcApi::readv_ptr = saved_readv_ptr_;
         LibcApi::writev_ptr = saved_writev_ptr_;
+        LibcApi::getsockname_ptr = saved_getsockname_ptr_;
+        LibcApi::getpeername_ptr = saved_getpeername_ptr_;
     }
 
 protected:
@@ -273,6 +315,8 @@ protected:
     accept_api saved_accept_ptr_ = nullptr;
     readv_api saved_readv_ptr_ = nullptr;
     writev_api saved_writev_ptr_ = nullptr;
+    getsockname_api saved_getsockname_ptr_ = nullptr;
+    getpeername_api saved_getpeername_ptr_ = nullptr;
 };
 
 TEST_F(UbsocketSockPosixTest, Protocol_UnregisteredTcp_ReportsTcpInEveryIoMode)
@@ -612,4 +656,246 @@ TEST_F(UbsocketSockPosixTest, Getsockopt_NotRegisteredFd_PassesThroughLibc)
     int ret = UB_API_WRAP(getsockopt)(TEST_FD, SOL_SOCKET, SO_ERROR, &optval, &optlen);
     EXPECT_EQ(0, ret);
     EXPECT_EQ(1, g_getsockoptCalls);
+}
+
+/* ==================== dup3 适配：getsockname / getpeername / SO_ERROR ==================== */
+
+/* 有快照：按 POSIX 拷贝并按 *namelen 回写真实长度 */
+TEST_F(UbsocketSockPosixTest, Getsockname_Snapshot_FillsAddrAndLength)
+{
+    auto raw = MakeRef<TestSocket>(TEST_FD, SocketProtocol::URMA);
+    struct sockaddr_in local;
+    memset(&local, 0, sizeof(local));
+    local.sin_family = AF_INET;
+    local.sin_port = htons(23456);
+    local.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    memcpy(&raw->local_addr_, &local, sizeof(local));
+    raw->local_addr_len_ = sizeof(local);
+    ASSERT_TRUE(ArraySet<Socket>::GetInstance().OverrideItemIf(TEST_FD, nullptr, raw.Get()));
+
+    struct sockaddr_in out;
+    memset(&out, 0, sizeof(out));
+    socklen_t len = sizeof(out);
+    EXPECT_EQ(0, UB_API_WRAP(getsockname)(TEST_FD, reinterpret_cast<struct sockaddr *>(&out), &len));
+    EXPECT_EQ(sizeof(local), len);
+    EXPECT_EQ(AF_INET, out.sin_family);
+    EXPECT_EQ(htons(23456), out.sin_port);
+}
+
+/* 截断语义：*namelen 小于快照长度时只拷这么多，但仍回写真实长度 */
+TEST_F(UbsocketSockPosixTest, Getsockname_Snapshot_TruncatesButReportsFullLength)
+{
+    auto raw = MakeRef<TestSocket>(TEST_FD, SocketProtocol::URMA);
+    struct sockaddr_in local;
+    memset(&local, 0, sizeof(local));
+    local.sin_family = AF_INET;
+    memcpy(&raw->local_addr_, &local, sizeof(local));
+    raw->local_addr_len_ = sizeof(local);
+    ASSERT_TRUE(ArraySet<Socket>::GetInstance().OverrideItemIf(TEST_FD, nullptr, raw.Get()));
+
+    struct sockaddr_storage out;
+    memset(&out, 0, sizeof(out));
+    socklen_t len = 4; /* 只够 family */
+    EXPECT_EQ(0, UB_API_WRAP(getsockname)(TEST_FD, reinterpret_cast<struct sockaddr *>(&out), &len));
+    EXPECT_EQ(sizeof(local), len) << "回写的应是完整长度";
+    EXPECT_EQ(AF_INET, reinterpret_cast<struct sockaddr_in *>(&out)->sin_family);
+}
+
+/* 有对端快照：getpeername 直接命中 */
+TEST_F(UbsocketSockPosixTest, Getpeername_Snapshot_FillsAddr)
+{
+    auto raw = MakeRef<TestSocket>(TEST_FD, SocketProtocol::URMA);
+    struct sockaddr_in peer;
+    memset(&peer, 0, sizeof(peer));
+    peer.sin_family = AF_INET;
+    peer.sin_port = htons(34567);
+    memcpy(&raw->peer_addr_, &peer, sizeof(peer));
+    raw->peer_addr_len_ = sizeof(peer);
+    ASSERT_TRUE(ArraySet<Socket>::GetInstance().OverrideItemIf(TEST_FD, nullptr, raw.Get()));
+
+    struct sockaddr_in out;
+    memset(&out, 0, sizeof(out));
+    socklen_t len = sizeof(out);
+    EXPECT_EQ(0, UB_API_WRAP(getpeername)(TEST_FD, reinterpret_cast<struct sockaddr *>(&out), &len));
+    EXPECT_EQ(htons(34567), out.sin_port);
+}
+
+/* 无快照（未 dup3/未建链）：回退 libc，内核给 ENOTCONN */
+TEST_F(UbsocketSockPosixTest, Getpeername_NoSnapshot_FallsBackToLibc)
+{
+    auto raw = MakeRef<TestSocket>(TEST_FD, SocketProtocol::URMA);
+    ASSERT_TRUE(ArraySet<Socket>::GetInstance().OverrideItemIf(TEST_FD, nullptr, raw.Get()));
+
+    auto saved = LibcApi::getpeername_ptr;
+    LibcApi::getpeername_ptr = MockGetpeernameEnotconn;
+    g_peerNameFallbackCalls = 0;
+
+    struct sockaddr_in out;
+    socklen_t len = sizeof(out);
+    errno = 0;
+    EXPECT_EQ(-1, UB_API_WRAP(getpeername)(TEST_FD, reinterpret_cast<struct sockaddr *>(&out), &len));
+    EXPECT_EQ(ENOTCONN, errno);
+    EXPECT_EQ(1, g_peerNameFallbackCalls);
+
+    LibcApi::getpeername_ptr = saved;
+}
+
+/* 空指针：POSIX 语义 EFAULT */
+TEST_F(UbsocketSockPosixTest, Getsockname_NullArgs_ReturnsEfault)
+{
+    auto raw = MakeRef<TestSocket>(TEST_FD, SocketProtocol::URMA);
+    ASSERT_TRUE(ArraySet<Socket>::GetInstance().OverrideItemIf(TEST_FD, nullptr, raw.Get()));
+
+    socklen_t len = sizeof(struct sockaddr_in);
+    errno = 0;
+    EXPECT_EQ(-1, UB_API_WRAP(getsockname)(TEST_FD, nullptr, &len));
+    EXPECT_EQ(EFAULT, errno);
+}
+
+/* 未托管 fd：保持上游语义 —— 未开 UBS_DIRECT_IO_ENABLE 时返回 EBADF */
+TEST_F(UbsocketSockPosixTest, Getsockname_UnmanagedFd_DefaultReturnsEbadf)
+{
+    LibcApi::getsockname_ptr = MockGetsocknamePassthrough;
+    g_socknamePassthroughCalls = 0;
+
+    struct sockaddr_in out;
+    memset(&out, 0, sizeof(out));
+    socklen_t len = sizeof(out);
+    errno = 0;
+    EXPECT_EQ(-1, UB_API_WRAP(getsockname)(TEST_FD, reinterpret_cast<struct sockaddr *>(&out), &len));
+    EXPECT_EQ(EBADF, errno);
+    EXPECT_EQ(0, g_socknamePassthroughCalls);
+}
+
+/* 未托管 fd：开了 UBS_DIRECT_IO_ENABLE 才透传 libc（与其它既有入口一致） */
+TEST_F(UbsocketSockPosixTest, Getsockname_UnmanagedFd_DirectIoEnabled_PassesThroughLibc)
+{
+    GlobalSetting::UBS_DIRECT_IO_ENABLE = true; /* 对应环境变量 UBS_DIRECT_IO_ENABLE=true */
+    LibcApi::getsockname_ptr = MockGetsocknamePassthrough;
+    g_socknamePassthroughCalls = 0;
+
+    struct sockaddr_in out;
+    memset(&out, 0, sizeof(out));
+    socklen_t len = sizeof(out);
+    errno = 0;
+    EXPECT_EQ(0, UB_API_WRAP(getsockname)(TEST_FD, reinterpret_cast<struct sockaddr *>(&out), &len));
+    EXPECT_EQ(1, g_socknamePassthroughCalls);
+}
+
+/* 未托管 fd：getpeername 未开 UBS_DIRECT_IO_ENABLE 时返回 EBADF */
+TEST_F(UbsocketSockPosixTest, Getpeername_UnmanagedFd_DefaultReturnsEbadf)
+{
+    LibcApi::getpeername_ptr = MockGetpeernamePassthrough;
+    g_peerNamePassthroughCalls = 0;
+
+    struct sockaddr_in out;
+    memset(&out, 0, sizeof(out));
+    socklen_t len = sizeof(out);
+    errno = 0;
+    EXPECT_EQ(-1, UB_API_WRAP(getpeername)(TEST_FD, reinterpret_cast<struct sockaddr *>(&out), &len));
+    EXPECT_EQ(EBADF, errno);
+    EXPECT_EQ(0, g_peerNamePassthroughCalls);
+}
+
+/* 未托管 fd：getpeername 开了 UBS_DIRECT_IO_ENABLE 才透传 libc */
+TEST_F(UbsocketSockPosixTest, Getpeername_UnmanagedFd_DirectIoEnabled_PassesThroughLibc)
+{
+    GlobalSetting::UBS_DIRECT_IO_ENABLE = true; /* 对应环境变量 UBS_DIRECT_IO_ENABLE=true */
+    LibcApi::getpeername_ptr = MockGetpeernamePassthrough;
+    g_peerNamePassthroughCalls = 0;
+
+    struct sockaddr_in out;
+    memset(&out, 0, sizeof(out));
+    socklen_t len = sizeof(out);
+    errno = 0;
+    EXPECT_EQ(0, UB_API_WRAP(getpeername)(TEST_FD, reinterpret_cast<struct sockaddr *>(&out), &len));
+    EXPECT_EQ(1, g_peerNamePassthroughCalls);
+}
+
+/* setsockopt：URMA socket 的 fd 已被 dup3 顶成 /dev/null → TCP 四项影子应答 0，绝不打到内核 */
+TEST_F(UbsocketSockPosixTest, Setsockopt_TcpNoDelay_DuplicatedFd_ShadowAnswersZero)
+{
+    auto raw = MakeRef<TestSocket>(TEST_FD, SocketProtocol::URMA);
+    raw->fd_duplicated = true;
+    ASSERT_TRUE(ArraySet<Socket>::GetInstance().OverrideItemIf(TEST_FD, nullptr, raw.Get()));
+
+    LibcApi::setsockopt_ptr = MockSetsockoptCount;
+    g_shadowSetsockoptCalls = 0;
+
+    const int on = 1;
+    errno = 0;
+    EXPECT_EQ(0, UB_API_WRAP(setsockopt)(TEST_FD, IPPROTO_TCP, TCP_NODELAY, &on, sizeof(on)));
+    EXPECT_EQ(0, errno);
+    EXPECT_EQ(0, g_shadowSetsockoptCalls);
+}
+
+/* setsockopt：尚未 dup3（建链中真实 fd 仍是 TCP socket）→ 选项照旧打到内核 */
+TEST_F(UbsocketSockPosixTest, Setsockopt_TcpNoDelay_NotDuplicated_PassesThroughLibc)
+{
+    auto raw = MakeRef<TestSocket>(TEST_FD, SocketProtocol::URMA);
+    raw->fd_duplicated = false;
+    ASSERT_TRUE(ArraySet<Socket>::GetInstance().OverrideItemIf(TEST_FD, nullptr, raw.Get()));
+
+    LibcApi::setsockopt_ptr = MockSetsockoptCount;
+    g_shadowSetsockoptCalls = 0;
+
+    const int on = 1;
+    EXPECT_EQ(0, UB_API_WRAP(setsockopt)(TEST_FD, IPPROTO_TCP, TCP_NODELAY, &on, sizeof(on)));
+    EXPECT_EQ(1, g_shadowSetsockoptCalls);
+}
+
+/* setsockopt：非 TCP 项（如 SO_REUSEADDR）不受影子逻辑影响，直接透传 */
+TEST_F(UbsocketSockPosixTest, Setsockopt_ReuseAddr_DuplicatedFd_PassesThroughLibc)
+{
+    auto raw = MakeRef<TestSocket>(TEST_FD, SocketProtocol::URMA);
+    raw->fd_duplicated = true;
+    ASSERT_TRUE(ArraySet<Socket>::GetInstance().OverrideItemIf(TEST_FD, nullptr, raw.Get()));
+
+    LibcApi::setsockopt_ptr = MockSetsockoptCount;
+    g_shadowSetsockoptCalls = 0;
+
+    const int on = 1;
+    EXPECT_EQ(0, UB_API_WRAP(setsockopt)(TEST_FD, SOL_SOCKET, SO_REUSEADDR, &on, sizeof(on)));
+    EXPECT_EQ(1, g_shadowSetsockoptCalls);
+}
+
+/* 未初始化（未接管）时所有新入口一律透传：拦截层不得改动原生语义 */
+TEST_F(UbsocketSockPosixTest, Uninited_NewEntries_PassThroughLibc)
+{
+    GlobalSetting::UBS_INITED = false;
+
+    LibcApi::getsockname_ptr = MockGetsocknamePassthrough;
+    LibcApi::getpeername_ptr = MockGetpeernamePassthrough;
+    g_socknamePassthroughCalls = 0;
+    g_peerNamePassthroughCalls = 0;
+
+    struct sockaddr_in out;
+    memset(&out, 0, sizeof(out));
+    socklen_t len = sizeof(out);
+    EXPECT_EQ(0, UB_API_WRAP(getsockname)(TEST_FD, reinterpret_cast<struct sockaddr *>(&out), &len));
+    EXPECT_EQ(0, UB_API_WRAP(getpeername)(TEST_FD, reinterpret_cast<struct sockaddr *>(&out), &len));
+
+    EXPECT_EQ(1, g_socknamePassthroughCalls);
+    EXPECT_EQ(1, g_peerNamePassthroughCalls);
+}
+
+/* SO_ERROR：读后清零，第二次读到 0 */
+TEST_F(UbsocketSockPosixTest, Getsockopt_SoError_ReadsThenClears)
+{
+    auto raw = MakeRef<TestSocket>(TEST_FD, SocketProtocol::URMA);
+    raw->fd_duplicated = true; /* 模拟 dup3 之后：内核已问不到，必须由 socket 状态回答 */
+    raw->State(SOCK_STAT_ESTABLISHED);
+    raw->connect_error_.store(ECONNREFUSED, std::memory_order_release);
+    ASSERT_TRUE(ArraySet<Socket>::GetInstance().OverrideItemIf(TEST_FD, nullptr, raw.Get()));
+
+    int val = 0;
+    socklen_t len = sizeof(val);
+    EXPECT_EQ(0, UB_API_WRAP(getsockopt)(TEST_FD, SOL_SOCKET, SO_ERROR, &val, &len));
+    EXPECT_EQ(ECONNREFUSED, val);
+    EXPECT_EQ(sizeof(int), len);
+
+    val = -1;
+    len = sizeof(val);
+    EXPECT_EQ(0, UB_API_WRAP(getsockopt)(TEST_FD, SOL_SOCKET, SO_ERROR, &val, &len));
+    EXPECT_EQ(0, val) << "POSIX：SO_ERROR 读后清零";
 }
