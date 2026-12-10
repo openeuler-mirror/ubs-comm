@@ -12,8 +12,10 @@
 #include <sys/resource.h>
 #include <unistd.h>
 
+#include "common/ubsocket_defines.h"
 #include "common/ubsocket_fd_table.h"
 #include "common/ubsocket_global_setting.h"
+#include "common/ubsocket_scope_exit.h"
 
 using namespace ock::ubs;
 
@@ -73,12 +75,12 @@ TEST(FdTableClampTest, UnknownOrUnlimitedSoftLimitKeepsTarget)
     EXPECT_EQ(ClampFdTableTarget(45000, 0), 45000u);
 }
 
-// ==================== PreExpandFdTable（真实系统调用） ====================
+// ==================== InitFdTable（真实系统调用） ====================
 
-TEST(FdTablePreExpandTest, ZeroIsOffAndTouchesNothing)
+TEST(FdTablePreExpandTest, ZeroDisablesPreExpansion)
 {
     const long before = FdTableSize();
-    EXPECT_EQ(PreExpandFdTable(0), 0u);
+    EXPECT_EQ(InitFdTable(0), 0u);
     EXPECT_EQ(FdTableSize(), before);
 }
 
@@ -90,7 +92,7 @@ TEST(FdTablePreExpandTest, TableCoversTargetAndStaysAfterClose)
         GTEST_SKIP() << "RLIMIT_NOFILE soft " << soft << " too small for this case";
     }
     const uint32_t target = 3000;
-    EXPECT_EQ(PreExpandFdTable(target), target);
+    EXPECT_EQ(InitFdTable(target), target);
     const long size = FdTableSize();
     if (size < 0) {
         GTEST_SKIP() << "no /proc/self/status";
@@ -116,7 +118,7 @@ TEST(FdTablePreExpandTest, DoesNotCloseAnFdTheHostAlreadyHoldsAtTheTarget)
     close(dummy);
     ASSERT_EQ(held, target) << "fd " << target << " was expected to be free in the test process";
 
-    EXPECT_EQ(PreExpandFdTable(static_cast<uint32_t>(target)), static_cast<uint32_t>(target));
+    EXPECT_EQ(InitFdTable(static_cast<uint32_t>(target)), static_cast<uint32_t>(target));
 
     EXPECT_NE(fcntl(held, F_GETFD), -1) << "the host's fd at the target number was closed";
     close(held);
@@ -133,9 +135,45 @@ TEST(FdTablePreExpandTest, TargetAboveSoftLimitIsClampedNotFailed)
     struct rlimit low = saved;
     low.rlim_cur = 512;
     ASSERT_EQ(setrlimit(RLIMIT_NOFILE, &low), 0);
-    const uint32_t done = PreExpandFdTable(45000);
+    const uint32_t done = InitFdTable(45000);
     ASSERT_EQ(setrlimit(RLIMIT_NOFILE, &saved), 0);
     EXPECT_EQ(done, 511u);
+}
+
+TEST(FdTableEventFdTest, UsesSoftLimitFromInitialization)
+{
+    constexpr rlim_t threshold = 1UL << 19;
+    struct rlimit saved {};
+    ASSERT_EQ(getrlimit(RLIMIT_NOFILE, &saved), 0);
+    if (saved.rlim_max <= threshold) {
+        GTEST_SKIP() << "RLIMIT_NOFILE hard limit is too small to test high eventfds";
+    }
+    const auto restoreLimit = MakeScopeExit([&saved] {
+        EXPECT_EQ(setrlimit(RLIMIT_NOFILE, &saved), 0);
+        (void)InitFdTable(0);
+    });
+
+    const rlim_t softLimits[] = {65536, threshold, threshold + 1};
+    for (const rlim_t softLimit : softLimits) {
+        SCOPED_TRACE(softLimit);
+        struct rlimit limit = saved;
+        limit.rlim_cur = softLimit;
+        ASSERT_EQ(setrlimit(RLIMIT_NOFILE, &limit), 0);
+        EXPECT_EQ(InitFdTable(0), 0u);
+
+        const bool expectHighFd = softLimit > threshold;
+        limit.rlim_cur = expectHighFd ? threshold : threshold + 1;
+        ASSERT_EQ(setrlimit(RLIMIT_NOFILE, &limit), 0);
+        const int fd = CreateEventFd();
+        ASSERT_GE(fd, 0);
+
+        EXPECT_EQ(fd >= static_cast<int>(FD_CAPACITY_HARD_LIMIT), expectHighFd);
+        EXPECT_EQ(fcntl(fd, F_GETFD), FD_CLOEXEC);
+        const int statusFlags = fcntl(fd, F_GETFL);
+        EXPECT_GE(statusFlags, 0);
+        EXPECT_NE(statusFlags & O_NONBLOCK, 0);
+        EXPECT_EQ(close(fd), 0);
+    }
 }
 
 // ==================== 配置项 ====================

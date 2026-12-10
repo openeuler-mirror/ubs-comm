@@ -36,12 +36,12 @@ namespace ubs {
  * 返回实际使用的目标；0 = 不做。rlim_cur 传 0 表示无限制/未知。 */
 uint32_t ClampFdTableTarget(uint32_t want, uint64_t rlim_cur) noexcept;
 
-/* 把本进程的 fd 表预扩到能容纳 fd 号 want。want == 0 关闭。
- * 返回实际使用的目标（成功），0 = 未做或失败（失败只打 WARN，不影响初始化）。 */
-uint32_t PreExpandFdTable(uint32_t want) noexcept;
+/* 根据当前软上限确定 eventfd 分配策略，并预扩容 fd 表。want == 0 时跳过预扩容。
+ * 返回实际使用的预扩容目标，0 表示跳过或失败。 */
+uint32_t InitFdTable(uint32_t want) noexcept;
 
-/* Create a nonblocking, close-on-exec eventfd above the managed socket fd range. */
-int CreateHighEventFd() noexcept;
+/* Use high fd allocation when the fd soft limit at initialization exceeds 1 << 19. */
+int CreateEventFd() noexcept;
 
 } // namespace ubs
 } // namespace ock

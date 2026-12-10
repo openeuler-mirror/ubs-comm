@@ -111,7 +111,7 @@ Result ConnReactorThread::Init(int thread_index)
         return UBS_OK; /* 幂等 */
     }
 
-    int event_fd = CreateHighEventFd();
+    int event_fd = CreateEventFd();
     if (event_fd < 0) {
         UBS_VLOG_ERR("ConnReactorThread eventfd create failed, errno: %d, errmsg: %s\n", errno, Func::Error2Str(errno));
         started_.store(false);
