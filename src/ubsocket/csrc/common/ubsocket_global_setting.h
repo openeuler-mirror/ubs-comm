@@ -95,6 +95,12 @@ public:
      */
     static void AddRules() noexcept;
 
+    /**
+     * @brief lightweight probe: whether env UBS_ALLOWED_PROTOCOL requests a URMA protocol.
+     *        Used only to arm the deferred auto-init gate; the full settings load is in LoadEnv().
+     */
+    static bool UrmaProtocolRequestedByEnv() noexcept;
+
 public:
     static std::mutex MUTEX;
     static uint32_t UBS_ALLOWED_PROTOCOL;              /* allowed protocol, from API */

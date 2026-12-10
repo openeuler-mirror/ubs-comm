@@ -158,6 +158,16 @@ static uint32_t ProtocolFromStr(const std::string &envStr) noexcept
     return protocol;
 }
 
+bool GlobalSetting::UrmaProtocolRequestedByEnv() noexcept
+{
+    std::string strEnvValue;
+    if (!GetEnv(ENV_ALLOWED_PROTOCOL, strEnvValue)) {
+        return false;
+    }
+    uint32_t protocol = ProtocolFromStr(strEnvValue);
+    return (protocol & (UBS_PROTOCOL_UB_RM_RTP | UBS_PROTOCOL_UB_RC_RTP)) != 0;
+}
+
 SplitTraceLevel SplitTraceLevelFromStr(const std::string &env_str) noexcept
 {
     // 1. 默认打开所有 Trace 模块

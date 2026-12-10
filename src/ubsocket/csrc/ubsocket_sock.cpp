@@ -176,8 +176,8 @@ UBS_API int UB_API_WRAP(accept)(int fd, struct sockaddr *address, socklen_t *add
     }
     auto sockBase = RefStaticCastToRaw<SocketBase>(sock);
     int ret = sockBase->Accept(sock, address, address_len);
-    UBS_VLOG_DEBUG("accept() listen_fd=%d -> conn_fd=%d, protocol=%s", fd, ret,
-                sock->Type() == SocketProtocol::URMA ? "URMA" : "TCP");
+    UBS_VLOG_DEBUG_EVERY_SECOND("accept() listen_fd=%d -> conn_fd=%d, protocol=%s", fd, ret,
+                                sock->Type() == SocketProtocol::URMA ? "URMA" : "TCP");
     /* POSIX 出口：仅 UBS_ERROR（acceptor 未设置等内层异常）规范化为 -1，errno 已由内层设置 */
     if (ret == static_cast<int>(UBS_ERROR)) {
         return -1;
@@ -198,8 +198,8 @@ UBS_API int UB_API_WRAP(accept4)(int fd, struct sockaddr *address, socklen_t *ad
     }
     auto sockBase = RefStaticCastToRaw<SocketBase>(sock);
     int ret = sockBase->Accept(sock, address, address_len);
-    UBS_VLOG_DEBUG("accept4() listen_fd=%d -> conn_fd=%d, protocol=%s, flags=0x%x", fd, ret,
-                  sock->Type() == SocketProtocol::URMA ? "URMA" : "TCP", flags);
+    UBS_VLOG_DEBUG_EVERY_SECOND("accept4() listen_fd=%d -> conn_fd=%d, protocol=%s, flags=0x%x", fd, ret,
+                                sock->Type() == SocketProtocol::URMA ? "URMA" : "TCP", flags);
     /* POSIX 出口：仅 UBS_ERROR（acceptor 未设置等内层异常）规范化为 -1，errno 已由内层设置 */
     if (ret == static_cast<int>(UBS_ERROR)) {
         return -1;
@@ -312,7 +312,8 @@ UBS_API ssize_t UB_API_WRAP(readv)(int fd, const struct iovec *iov, int iovcnt)
     if (sock == nullptr) {
         return LibcApi::readv(fd, iov, iovcnt);
     }
-    UBS_VLOG_DEBUG("readv() fd=%d, protocol=%s", fd, sock->Type() == SocketProtocol::URMA ? "URMA" : "TCP");
+    UBS_VLOG_DEBUG_EVERY_SECOND("readv() fd=%d, protocol=%s", fd,
+                                sock->Type() == SocketProtocol::URMA ? "URMA" : "TCP");
     auto sockBase = RefStaticCastToRaw<SocketBase>(sock);
     return sockBase->ReadV(sock, iov, iovcnt);
 }
@@ -327,7 +328,8 @@ UBS_API ssize_t UB_API_WRAP(writev)(int fd, const struct iovec *iov, int iovcnt)
     if (sock == nullptr) {
         return LibcApi::writev(fd, iov, iovcnt);
     }
-    UBS_VLOG_DEBUG("writev() fd=%d, protocol=%s", fd, sock->Type() == SocketProtocol::URMA ? "URMA" : "TCP");
+    UBS_VLOG_DEBUG_EVERY_SECOND("writev() fd=%d, protocol=%s", fd,
+                                sock->Type() == SocketProtocol::URMA ? "URMA" : "TCP");
     auto sockBase = RefStaticCastToRaw<SocketBase>(sock);
     return sockBase->WriteV(sock, iov, iovcnt);
 }
@@ -433,7 +435,8 @@ UBS_API ssize_t UB_API_WRAP(sendmsg)(int fd, const struct msghdr *msg, int flags
     if (sock == nullptr) {
         return LibcApi::sendmsg(fd, msg, flags);
     }
-    UBS_VLOG_DEBUG("sendmsg() fd=%d, protocol=%s", fd, sock->Type() == SocketProtocol::URMA ? "URMA" : "TCP");
+    UBS_VLOG_DEBUG_EVERY_SECOND("sendmsg() fd=%d, protocol=%s", fd,
+                                sock->Type() == SocketProtocol::URMA ? "URMA" : "TCP");
     if (msg == nullptr) {
         errno = EFAULT;
         return -1;
@@ -456,7 +459,8 @@ UBS_API ssize_t UB_API_WRAP(recvmsg)(int fd, struct msghdr *msg, int flags)
     if (sock == nullptr) {
         return LibcApi::recvmsg(fd, msg, flags);
     }
-    UBS_VLOG_DEBUG("recvmsg() fd=%d, protocol=%s", fd, sock->Type() == SocketProtocol::URMA ? "URMA" : "TCP");
+    UBS_VLOG_DEBUG_EVERY_SECOND("recvmsg() fd=%d, protocol=%s", fd,
+                                sock->Type() == SocketProtocol::URMA ? "URMA" : "TCP");
     if (msg == nullptr) {
         errno = EFAULT;
         return -1;

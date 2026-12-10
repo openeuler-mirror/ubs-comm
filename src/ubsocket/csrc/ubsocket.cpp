@@ -50,8 +50,8 @@ using namespace ock::ubs;
  * already-destroyed singletons and crash; the OS reclaims all resources at exit anyway. The full init only runs
  * when UBS_ALLOWED_PROTOCOL is explicitly set (and resolves to a real protocol); otherwise the library stays
  * inert and every hijacked POSIX call passes through to libc (native TCP), keeping zero overhead. */
-/* atomic: armed by the constructor when a URMA protocol is requested. Read by every intercepted entry point as a
- * cheap "should I take the URMA path?" gate before doing any heavier synchronization. */
+/* atomic: armed by the constructor's lightweight env probe when a URMA protocol is requested. Read by every
+ * intercepted entry point as a cheap "should I take the URMA path?" gate before doing any heavier work. */
 static std::atomic<bool> g_auto_init_pending{false};
 /* atomic: set true once the heavyweight ubsocket_init has returned (success or not). Serves as the fast path so
  * post-init intercepted calls skip the mutex entirely. */
@@ -68,10 +68,11 @@ static bool g_auto_init_started = false;
  * worker threads (internal workers already use LibcApi:: / eventfd / poll, which bypass the hijack). */
 static thread_local bool g_auto_init_in_progress = false;
 
-/* Deferred auto-init: the constructor only records that a URMA protocol was requested; the real ubsocket_init
- * runs lazily on the first intercepted POSIX call. Running it in the constructor (before main) triggers a C++
- * static-initialization-order fiasco — namespace-scope std::map/std::vector globals in liburma and other TUs are
- * still zero-initialized, so the full URMA init reads garbage and throws std::bad_array_new_length. */
+/* Deferred auto-init: the constructor below only probes UBS_ALLOWED_PROTOCOL to arm the gate; the real
+ * ubsocket_init (which does the full settings load) runs lazily on the first intercepted POSIX call. Running the
+ * full init in the constructor (before main) triggers a C++ static-initialization-order fiasco — namespace-scope
+ * std::map/std::vector globals in liburma and other TUs are still zero-initialized, so the full URMA init reads
+ * garbage and throws std::bad_array_new_length. */
 void UbsocketEnsureAutoInit() noexcept
 {
     if (g_auto_init_in_progress) {
@@ -94,7 +95,7 @@ void UbsocketEnsureAutoInit() noexcept
         lock.unlock();
 
         u_init_options_t options = {};
-        options.allowed_protocol = 0; /* 0 → keep the env-derived value set by GlobalSetting::LoadEnv() */
+        options.allowed_protocol = 0; /* 0 → keep the env-derived value set by LoadEnv() inside ubsocket_init */
         (void)ubsocket_init(&options);
 
         g_auto_init_done.store(true, std::memory_order_release);
@@ -109,16 +110,12 @@ void UbsocketEnsureAutoInit() noexcept
     g_auto_init_cv.wait(lock, []() { return g_auto_init_done.load(std::memory_order_acquire); });
 }
 
+/* The constructor only probes UBS_ALLOWED_PROTOCOL with a lightweight getenv (not the full LoadEnv) to arm the
+ * gate above. The full settings load stays in ubsocket_init() at init time, so env vars the caller sets
+ * programmatically before explicit ubsocket_init() are honored. */
 __attribute__((constructor)) static void UbsocketAutoInit()
 {
-    UBS_VLOG_DEBUG("init global setting");
-    /* LoadEnv() reads UBS_ALLOWED_PROTOCOL (plus the rest of the settings) so the gate below can decide
-     * whether to arm the deferred full init; validators must be registered first for the validate-variants. */
-    GlobalSetting::AddRules();
-    GlobalSetting::LoadEnv();
-    /* only URMA protocols arm the deferred full init; tcp-only (the default when UBS_ALLOWED_PROTOCOL is
-     * unset) keeps native passthrough (zero overhead). */
-    if ((GlobalSetting::UBS_ALLOWED_PROTOCOL & (UBS_PROTOCOL_UB_RM_RTP | UBS_PROTOCOL_UB_RC_RTP)) != 0) {
+    if (GlobalSetting::UrmaProtocolRequestedByEnv()) {
         g_auto_init_pending.store(true, std::memory_order_release);
     }
 }
@@ -153,6 +150,14 @@ UBS_API int ubsocket_init(u_init_options_t *options)
     if (GlobalSetting::UBS_INITED) {
         return UBS_OK;
     }
+
+    UBS_VLOG_DEBUG("init global setting");
+    /* Full settings load happens here, at init time (not at library load): the constructor only probes
+     * UBS_ALLOWED_PROTOCOL via getenv to arm the auto-init gate, so this is the single place env is fully read.
+     * That lets the explicit-init path honor env vars the caller set programmatically (setenv/putenv) before
+     * calling ubsocket_init(). */
+    GlobalSetting::AddRules();
+    GlobalSetting::LoadEnv();
 
     /* env UBS_ALLOWED_PROTOCOL decides the underlay protocol for zero-intrusion auto-init; an
      * explicit options->allowed_protocol (non-zero, from ubsocket_init) still overrides env. */
