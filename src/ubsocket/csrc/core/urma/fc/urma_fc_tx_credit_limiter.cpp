@@ -123,11 +123,15 @@ void UrmaFcTxCreditLimiter::Init(bool enabled, uint64_t limitBytes, NotifyFn not
     }
     /* Slot allocators are never reset: monotonic allocation rules out slot reuse. */
 
+    wakeLostRaceCount_.store(0, std::memory_order_relaxed);
+    wakeDroppedCount_.store(0, std::memory_order_relaxed);
+    lastStuckReportNs_.store(0, std::memory_order_relaxed);
+    stuckReportCount_.store(0, std::memory_order_relaxed);
+
     std::lock_guard<std::mutex> lock(mutex_);
-    waiters_.clear();
+    UnlinkAllLocked();
     waiting_.store(0, std::memory_order_release);
-    next_epoch_ = 0;
-    next_waiter_fd_ = -1;
+    next_park_epoch_ = 0;
 }
 
 void UrmaFcTxCreditLimiter::Deactivate() noexcept
@@ -151,9 +155,8 @@ void UrmaFcTxCreditLimiter::Deactivate() noexcept
         used_bytes_.fetch_sub(leftover, std::memory_order_relaxed);
     }
     std::lock_guard<std::mutex> lock(mutex_);
-    waiters_.clear();
+    UnlinkAllLocked();
     waiting_.store(0, std::memory_order_release);
-    next_waiter_fd_ = -1;
     min_want_.store(UINT64_MAX, std::memory_order_relaxed);
 }
 
@@ -337,21 +340,12 @@ uint64_t UrmaFcTxCreditLimiter::ReleaseCredit(uint64_t bytes, bool fromReclaim) 
             }
             continue;
         }
-        /* Notify failed: put it back with its original epoch and demand so the owner's conditional
-         * unregister still matches and the next release keeps matching on the real demand (a lost
-         * demand would degrade matching to "any free byte"); a newer park on the same fd wins
-         * (insert fails). A gate that closed meanwhile must not be repopulated. */
+        /* Notify failed, which is what the hook reports for a socket that is gone. The registration is
+         * not touched any more: its node lives in the socket, which may be freed by now. It stays woken
+         * (later releases step over it) until its writer parks again or its socket unregisters it. */
         wake_lost_.fetch_add(1, std::memory_order_relaxed);
-        std::lock_guard<std::mutex> lock(mutex_);
-        if (!active_.load(std::memory_order_acquire)) {
-            continue;
-        }
-        auto inserted = waiters_.insert(std::make_pair(target.fd, Waiter()));
-        if (inserted.second) {
-            inserted.first->second.sockGeneration = target.sockGeneration;
-            inserted.first->second.epoch = target.epoch;
-            inserted.first->second.wantBytes = target.wantBytes;
-            waiting_.store(static_cast<uint32_t>(waiters_.size()), std::memory_order_release);
+        if (statEnabled_) {
+            wakeDroppedCount_.fetch_add(1, std::memory_order_relaxed);
         }
     }
     return freed;
@@ -473,44 +467,115 @@ void UrmaFcTxCreditLimiter::CollectIdleWaiters(uint64_t timeoutNs,
 {
     const uint64_t now = StatNowNs();
     std::lock_guard<std::mutex> lock(mutex_);
-    for (auto it = waiters_.begin(); it != waiters_.end(); ++it) {
-        const Waiter &w = it->second;
-        if (w.parkedAtNs == 0 || now < w.parkedAtNs) {
+    for (const UrmaTxCreditWaiter *w = head_; w != nullptr; w = w->next) {
+        /* Only a queued registration is waiting; a woken one is about to be answered. */
+        if (!w->queued || w->parkTime == 0 || now < w->parkTime) {
             continue;
         }
-        if (now - w.parkedAtNs >= timeoutNs) {
-            out.emplace_back(it->first, w.sockGeneration, w.wantBytes);
+        if (now - w->parkTime >= timeoutNs) {
+            out.emplace_back(w->fd, w->sockGeneration, w->wantBytes);
         }
     }
 }
 
-uint64_t UrmaFcTxCreditLimiter::ParkSocket(int fd, uint64_t sockGeneration, uint64_t wantBytes) noexcept
+void UrmaFcTxCreditLimiter::UnlinkAllLocked() noexcept
 {
-    if (!enabled_ || !active_.load(std::memory_order_acquire)) {
+    /* Every registration goes back to "not registered"; the nodes stay with their sockets. */
+    while (head_ != nullptr) {
+        RemoveLocked(*head_);
+    }
+}
+
+void UrmaFcTxCreditLimiter::UnlinkLocked(UrmaTxCreditWaiter &waiter) noexcept
+{
+    if (waiter.prev != nullptr) {
+        waiter.prev->next = waiter.next;
+    } else {
+        head_ = waiter.next;
+    }
+    if (waiter.next != nullptr) {
+        waiter.next->prev = waiter.prev;
+    } else {
+        tail_ = waiter.prev;
+    }
+    waiter.prev = nullptr;
+    waiter.next = nullptr;
+}
+
+void UrmaFcTxCreditLimiter::LinkTailLocked(UrmaTxCreditWaiter &waiter) noexcept
+{
+    waiter.prev = tail_;
+    waiter.next = nullptr;
+    if (tail_ == nullptr) {
+        head_ = &waiter;
+    } else {
+        tail_->next = &waiter;
+    }
+    tail_ = &waiter;
+}
+
+void UrmaFcTxCreditLimiter::RemoveLocked(UrmaTxCreditWaiter &waiter) noexcept
+{
+    if (waiter.queued) {
+        waiter.queued = false;
+        --queued_;
+    }
+    UnlinkLocked(waiter);
+    waiter.parkEpoch = 0;
+    PublishQueuedLocked();
+}
+
+void UrmaFcTxCreditLimiter::PublishQueuedLocked() noexcept
+{
+    /* seq_cst for every store, lowering ones included, so a registration that turns (back) into a
+     * queued one is seen by the release that reads waiting_ after its pool CAS (see AcquireCredit). */
+    waiting_.store(queued_, std::memory_order_seq_cst);
+}
+
+uint64_t UrmaFcTxCreditLimiter::ParkSocket(UrmaTxCreditWaiter &waiter, int fd, uint64_t sockGeneration,
+                                           uint64_t wantBytes, uint64_t heldParkTime, uint64_t *parkTimeOut) noexcept
+{
+    if (!enabled_ || !active_.load(std::memory_order_acquire) || fd < 0) {
         return 0;
+    }
+    /* KPI counts every park attempt, whatever state the socket is in. */
+    if (statEnabled_) {
+        parks_.fetch_add(1, std::memory_order_relaxed);
     }
 
     std::lock_guard<std::mutex> lock(mutex_);
-    /* Monotonic epoch never reused (even after erase), so a stale epoch cannot match a fresh
-     * registration on the same fd (ABA). 0 is reserved for "not parked". */
-    if (++next_epoch_ == 0) {
-        ++next_epoch_;
+    const bool registered = (waiter.parkEpoch != 0);
+    const bool wasQueued = (registered && waiter.queued);
+    if (!registered || (!wasQueued && waiter.parkTime != heldParkTime)) {
+        /* New registration: an idle node, or a woken one whose parkTime the caller does not hold. */
+        if (registered) {
+            UnlinkLocked(waiter);
+        }
+        waiter = UrmaTxCreditWaiter{};
+        waiter.parkTime = StatNowNs();
+        LinkTailLocked(waiter);
+    } else if (!wasQueued) {
+        /* Lost race: the caller holds the parkTime of this woken registration. Back to waiting in place. */
+        if (statEnabled_) {
+            wakeLostRaceCount_.fetch_add(1, std::memory_order_relaxed);
+        }
+    } else {
+        /* Still queued (a retry, possibly by another writer on the same socket): refresh in place. */
+        if (statEnabled_) {
+            repeatParkCount_.fetch_add(1, std::memory_order_relaxed);
+        }
     }
-    /* parkedAtNs is always stamped: idle reclaim uses it to detect dead parked sockets
-     * even when stat is off. */
-    const uint64_t nowNs = StatNowNs();
-    auto it = waiters_.find(fd);
-    const bool repark = (it != waiters_.end());
-    if (!repark) {
-        it = waiters_.emplace(fd, Waiter()).first;
+    /* Park epoch never reused (0 = no registration), so a stale unpark cannot match a newer one. */
+    if (++next_park_epoch_ == 0) {
+        ++next_park_epoch_;
     }
-    Waiter &waiter = it->second;
-    waiter.sockGeneration = sockGeneration;
-    waiter.epoch = next_epoch_;
+    waiter.parkEpoch = next_park_epoch_;
     waiter.wantBytes = wantBytes;
-    waiter.parkedAtNs = nowNs;
-    if (statEnabled_ && repark) {
-        repeatParkCount_.fetch_add(1U, std::memory_order_relaxed);
+    waiter.sockGeneration = sockGeneration;
+    waiter.fd = fd;
+    waiter.queued = true;
+    if (!wasQueued) {
+        ++queued_;
     }
     /* O(1) lower-bound maintenance, only ever lowered: erasures leave a stale low bound behind,
      * which costs an extra lock attempt but can never hide a wake-up. Oversize demands record 0 so
@@ -526,113 +591,116 @@ uint64_t UrmaFcTxCreditLimiter::ParkSocket(int fd, uint64_t sockGeneration, uint
     uint64_t minWant = min_want_.load(std::memory_order_relaxed);
     while (demand < minWant && !min_want_.compare_exchange_weak(minWant, demand, std::memory_order_relaxed)) {}
     /* seq_cst: see the store-load order in Acquire. */
-    waiting_.store(static_cast<uint32_t>(waiters_.size()), std::memory_order_seq_cst);
-    if (statEnabled_) {
-        parks_.fetch_add(1, std::memory_order_relaxed);
+    PublishQueuedLocked();
+    if (parkTimeOut != nullptr) {
+        *parkTimeOut = waiter.parkTime;
     }
-    return next_epoch_;
+    return waiter.parkEpoch;
 }
 
-void UrmaFcTxCreditLimiter::UnparkSocketIfEpoch(int fd, uint64_t sockGeneration, uint64_t epoch) noexcept
+void UrmaFcTxCreditLimiter::UnparkSocketIfEpoch(UrmaTxCreditWaiter &waiter, uint64_t epoch) noexcept
 {
     if (epoch == 0) {
         return;
     }
     std::lock_guard<std::mutex> lock(mutex_);
-    auto it = waiters_.find(fd);
-    /* A different epoch means another writer on this socket parked after us and is still
-     * blocked; removing it would leave that writer without a wake-up. */
-    if (it != waiters_.end() && it->second.sockGeneration == sockGeneration && it->second.epoch == epoch) {
-        if (statEnabled_) {
-            ReportParkResumedLocked(StatNowNs() - it->second.parkedAtNs);
-        }
-        waiters_.erase(it);
-        waiting_.store(static_cast<uint32_t>(waiters_.size()), std::memory_order_release);
+    /* Not this registration any more: removing it would strand the live waiter. */
+    if (waiter.parkEpoch != epoch) {
+        return;
     }
+    if (waiter.queued && statEnabled_) {
+        ReportParkResumedLocked(StatNowNs() - waiter.parkTime);
+    }
+    RemoveLocked(waiter);
 }
 
-void UrmaFcTxCreditLimiter::UnparkSocket(int fd, uint64_t sockGeneration) noexcept
+void UrmaFcTxCreditLimiter::UnparkSocket(UrmaTxCreditWaiter &waiter) noexcept
 {
     std::lock_guard<std::mutex> lock(mutex_);
-    auto it = waiters_.find(fd);
-    if (it != waiters_.end() && it->second.sockGeneration == sockGeneration) {
-        waiters_.erase(it);
-        waiting_.store(static_cast<uint32_t>(waiters_.size()), std::memory_order_release);
+    if (waiter.parkEpoch != 0) {
+        RemoveLocked(waiter);
     }
-}
-
-void UrmaFcTxCreditLimiter::UnparkSocketAny(int fd) noexcept
-{
-    /* Close path: teardown-terminated parks are not counted (same rule as UnparkSocket). */
-    std::lock_guard<std::mutex> lock(mutex_);
-    waiters_.erase(fd);
-    waiting_.store(static_cast<uint32_t>(waiters_.size()), std::memory_order_release);
 }
 
 void UrmaFcTxCreditLimiter::TakeMatchingWaitersLocked(uint64_t available, uint64_t usedBytes,
                                                       std::vector<WakeTarget> &targets) noexcept
 {
-    const std::size_t count = waiters_.size();
-    if (count == 0 || available == 0) {
-        return;
-    }
-
-    auto it = (next_waiter_fd_ >= 0) ? waiters_.find(next_waiter_fd_) : waiters_.end();
-    if (it == waiters_.end()) {
-        it = waiters_.begin();
-    }
-    /* At most one full scan: skipped (too large) waiters must not turn this into a loop. Oversize
-     * waiters are skipped here and considered only in the empty-pool pass below: waking one next to
-     * normal waiters wastes the round, because whoever acquires first (normally the small batches)
-     * leaves it parked again. */
-    for (std::size_t scanned = 0; scanned < count && available != 0; ++scanned) {
-        if (it == waiters_.end()) {
-            it = waiters_.begin();
-        }
-        const uint64_t want = it->second.wantBytes;
-        if (want > limit_bytes_ || want > available) {
-            ++it;
+    /* Strict FIFO: mark every queued registration from the head as woken while its demand still fits;
+     * the first one that does not fit ends the round for everyone behind it. A registration that is
+     * already woken is stepped over. An oversize head never fits here: it is woken only when nothing
+     * else was woken and the pool is empty, and then takes the whole window. */
+    for (UrmaTxCreditWaiter *waiter = head_; waiter != nullptr; waiter = waiter->next) {
+        if (!waiter->queued) {
             continue;
         }
-        /* Store only the resume fd, never an iterator: insertions may rehash the map. */
-        targets.push_back(WakeTarget{it->first, it->second.sockGeneration, it->second.epoch, want});
-        available -= want;
+        const bool oversize = (waiter->wantBytes > limit_bytes_);
+        if (oversize) {
+            if (!targets.empty() || usedBytes != 0) {
+                break;
+            }
+        } else {
+            if (waiter->wantBytes > available) {
+                break;
+            }
+            available -= waiter->wantBytes;
+        }
         if (statEnabled_) {
-            ReportParkResumedLocked(StatNowNs() - it->second.parkedAtNs);
+            ReportParkResumedLocked(StatNowNs() - waiter->parkTime);
         }
-        it = waiters_.erase(it);
+        waiter->queued = false;
+        --queued_; /* waiting_ counts queued registrations only */
+        targets.push_back(WakeTarget{waiter->fd, waiter->sockGeneration});
+        if (oversize) {
+            break; /* takes the whole window */
+        }
     }
+    PublishQueuedLocked();
+}
 
-    /* An oversize batch owns the whole window, so it may only run when nothing else could be woken
-     * this round and the pool is empty; it then takes the window alone. Start from the round-robin
-     * cursor too, so several oversize waiters take turns instead of pinning the lowest fd. */
-    if (targets.empty() && usedBytes == 0) {
-        const std::size_t remaining = waiters_.size();
-        auto oit = (next_waiter_fd_ >= 0) ? waiters_.find(next_waiter_fd_) : waiters_.end();
-        if (oit == waiters_.end()) {
-            oit = waiters_.begin();
+uint64_t UrmaFcTxCreditLimiter::OldestWaitNs() const noexcept
+{
+    const uint64_t now = StatNowNs();
+    std::lock_guard<std::mutex> lock(mutex_);
+    for (const UrmaTxCreditWaiter *w = head_; w != nullptr; w = w->next) {
+        if (!w->queued || w->parkTime == 0) {
+            continue;
         }
-        for (std::size_t scanned = 0; scanned < remaining; ++scanned) {
-            if (oit == waiters_.end()) {
-                oit = waiters_.begin();
+        return (now > w->parkTime) ? (now - w->parkTime) : 0ULL;
+    }
+    return 0ULL;
+}
+
+void UrmaFcTxCreditLimiter::ReportStuckWaiters(uint64_t nowNs) noexcept
+{
+    uint64_t last = lastStuckReportNs_.load(std::memory_order_relaxed);
+    if (last != 0 && nowNs - last < kStuckWaitReportIntervalNs) {
+        return;
+    }
+    int32_t oldestFd = -1;
+    uint64_t age = 0;
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        for (const UrmaTxCreditWaiter *w = head_; w != nullptr; w = w->next) {
+            if (w->queued && w->parkTime != 0 && nowNs >= w->parkTime) {
+                oldestFd = w->fd;
+                age = nowNs - w->parkTime;
+                break;
             }
-            if (oit->second.wantBytes > limit_bytes_) {
-                targets.push_back(
-                    WakeTarget{oit->first, oit->second.sockGeneration, oit->second.epoch, oit->second.wantBytes});
-                if (statEnabled_) {
-                    ReportParkResumedLocked(StatNowNs() - oit->second.parkedAtNs);
-                }
-                auto next = waiters_.erase(oit);
-                next_waiter_fd_ = (next != waiters_.end()) ? next->first : -1;
-                waiting_.store(static_cast<uint32_t>(waiters_.size()), std::memory_order_release);
-                return;
-            }
-            ++oit;
         }
     }
-    /* Resume from the element after the last one examined; -1 means start from begin() next time. */
-    next_waiter_fd_ = (it != waiters_.end()) ? it->first : -1;
-    waiting_.store(static_cast<uint32_t>(waiters_.size()), std::memory_order_release);
+    if (oldestFd == -1 || age < kStuckWaitNs) {
+        return;
+    }
+    if (!lastStuckReportNs_.compare_exchange_strong(last, nowNs, std::memory_order_relaxed)) {
+        return; /* another scanner reported within the interval */
+    }
+    if (statEnabled_) {
+        stuckReportCount_.fetch_add(1, std::memory_order_relaxed);
+    }
+    const auto queuedNow = static_cast<unsigned>(waiting_.load(std::memory_order_relaxed));
+    UBS_VLOG_WARN("tx credit wait stuck: oldest fd=%d waited %llu ms, queued=%u, pool used=%llu bytes", oldestFd,
+                  static_cast<unsigned long long>(age / UBSOCKET_MS_TO_NS), queuedNow,
+                  static_cast<unsigned long long>(used_bytes_.load(std::memory_order_relaxed)));
 }
 
 } // namespace urma

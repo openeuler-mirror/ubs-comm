@@ -262,7 +262,13 @@ void OutputKpiJson(std::ostringstream &oss, const StatDataHeader &header)
         << ",\"ubsStatFcTxBorrowCount\":" << (txStat ? fcTxLimiter.BorrowCount() : 0U)
         << ",\"ubsStatFcTxFoldBackCount\":" << (txStat ? fcTxLimiter.FoldBackCount() : 0U)
         << ",\"ubsStatFcTxReclaimCount\":" << (txStat ? fcTxLimiter.ReclaimCount() : 0U)
-        << ",\"ubsStatFcTxReleaseFoldCount\":" << (txStat ? fcTxLimiter.ReleaseFoldCount() : 0U) << "}}";
+        << ",\"ubsStatFcTxReleaseFoldCount\":"
+        << (txStat ? fcTxLimiter.ReleaseFoldCount() : 0U)
+        /* Wait-queue liveness. */
+        << ",\"ubsStatFcTxOldestWaitNs\":" << (txStat ? fcTxLimiter.OldestWaitNs() : 0U)
+        << ",\"ubsStatFcTxWakeLostRaceCount\":" << (txStat ? fcTxLimiter.WakeLostRaceCount() : 0U)
+        << ",\"ubsStatFcTxWakeDroppedCount\":" << (txStat ? fcTxLimiter.WakeDroppedCount() : 0U)
+        << ",\"ubsStatFcTxStuckReportCount\":" << (txStat ? fcTxLimiter.StuckReportCount() : 0U) << "}}";
 }
 
 } // namespace ubs
