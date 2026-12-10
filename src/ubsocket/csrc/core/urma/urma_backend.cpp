@@ -1067,7 +1067,7 @@ void UrmaBackend::TryBreakConnection(UrmaSocket &sock, const urma_cr_t &cr, bool
      * UnInitialize. Gated by the TX limiter switch to avoid touching the singleton on the
      * common path where tx_fc is off. */
     if (UrmaFcTxCreditLimiter::Instance().Enabled()) {
-        sock.ReleaseInFlightTxCredit();
+        sock.TxCredit().ReleaseInFlightTxCredit();
     }
     UBS_SLOG_ERR("An URMA completion error broke this connection and left the socket BROKEN so later I/O returns "
                  "EPIPE; check peer/link health and whether path cooling or reconnect is expected. ( "
@@ -1185,7 +1185,7 @@ void UrmaBackend::HandleErrorCqe(urma_cr_t *cr, const UrmaContextPtr &ctx)
              * deadlock pins the process-level pool until UnInitialize (which never runs while
              * every writer is parked). Bulk-release is idempotent; the subsequent
              * TryBreakConnection below re-confirms and tops up any residual. */
-            urma_sock->ReleaseInFlightTxCredit();
+            urma_sock->TxCredit().ReleaseInFlightTxCredit();
         }
     }
 

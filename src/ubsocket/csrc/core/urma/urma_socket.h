@@ -19,6 +19,7 @@
 
 #include "core/ubsocket_conn_types.h"
 #include "core/ubsocket_socket.h"
+#include "fc/urma_fc_tx_credit.h"
 #include "jetty/urma_jetty_abstract.h"
 #include "jetty/urma_jetty_shared.h"
 #include "tx_rx/urma_data_rx_handler.h"
@@ -309,30 +310,11 @@ public:
      * to reclaim data-message block_refs */
     void ReleasePendingTxMsgs() noexcept;
 
-    /* Error-CQE / connection-break: return this socket's in-flight TX credit so parked writers
-     * resume. Must not walk pages/block_refs (races a live writer: free-list corruption / UAF);
-     * teardown reclaims them. Idempotent via exchange(0). */
-    void ReleaseInFlightTxCredit() noexcept;
-
-    /* Return TX credit through the per-socket ledger: first consume any credit pre-released by
-     * idle reclaim, then release the remainder to the pool. useShard=true uses the poller release
-     * shard (ACK path); false releases directly (teardown path). */
-    void ReleaseTxCreditWithLedger(uint64_t bytes, bool useShard) noexcept;
-
-    /* Charge bookkeeping: track bytes admitted from the TX pool for this socket. */
-    void IncreaseTxInflight(uint64_t bytes) noexcept
+    /* This socket's share of the TX credit: in-flight bytes, idle reclaim ledger, the park time its
+     * writer holds and the wait registration (see UrmaFcTxCredit). */
+    UrmaFcTxCredit &TxCredit() noexcept
     {
-        tx_inflight_credit_.fetch_add(static_cast<int32_t>(bytes), std::memory_order_relaxed);
-    }
-
-    /* Claim up to bytes of in-flight credit; returns the claimed amount (0 if already drained). */
-    uint64_t DecreaseTxInflight(uint64_t bytes) noexcept;
-
-    /* Idle reclaim: credit the per-socket ledger so later ACKs/teardown consume it
-     * instead of double-releasing to the pool. Called with the park demand. */
-    void ReclaimIdleCredit(uint64_t bytes) noexcept
-    {
-        tx_reclaimed_credit_.fetch_add(static_cast<int32_t>(bytes), std::memory_order_relaxed);
+        return tx_credit_;
     }
 
     void PostEmptyRecvWorkerRecords(urma_target_seg_t *seg = nullptr, uint32_t count = 1) noexcept;
@@ -596,14 +578,8 @@ private:
     std::atomic<PeerCloseState> peer_close_{PeerCloseState::NONE};    /* peer side: SHUT_WR/CLOSED/RESET */
     std::atomic<LocalCloseState> local_close_{LocalCloseState::NONE}; /* local side: SHUT_WR/SHUT_RD bits */
 
-    /* TX credit idle reclaim ledger: tx_reclaimed_credit_ is credited by idle reclaim
-     * (using park demand) and consumed by ACK/teardown before releasing to the pool,
-     * preventing double-release. */
-    std::atomic<int32_t> tx_reclaimed_credit_{0};
-
-    /* Bytes admitted from the TX pool, not yet ACKed/refunded/drained; the error path drains
-     * it in one shot. */
-    std::atomic<int32_t> tx_inflight_credit_{0};
+    /* TX credit bookkeeping and wait registration (see TxCredit). */
+    UrmaFcTxCredit tx_credit_{};
 
     TxAckTimerState tx_ack_timer_;
 

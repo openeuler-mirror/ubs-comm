@@ -14,7 +14,6 @@
 #include <atomic>
 #include <cstdint>
 #include <functional>
-#include <map>
 #include <mutex>
 #include <tuple>
 #include <utility>
@@ -42,19 +41,24 @@ namespace urma {
  * traffic from other peers the pool may rarely be empty, so an oversize message waits until the
  * outstanding bytes drain; per-peer shares (phase 2) are the intended bound for that case.
  *
- * Waiters register per fd with an epoch (the transport wakes a socket, not a thread): ParkSocket
- * advances the epoch, UnparkSocketIfEpoch only removes the entry if unchanged, so a concurrent
- * re-park on the same fd is not lost. The epoch plays the same role as the RX side's wake_pending:
- * per-entry freshness so a stale wake can never match a newer registration. Wait table access is
- * under mutex_; notify runs unlocked.
+ * Waiters register per socket with an epoch (the transport wakes a socket, not a thread): every
+ * ParkSocket hands a fresh epoch to its caller and UnparkSocketIfEpoch only removes the entry
+ * when that epoch is unchanged, so a stale unpark cannot remove a newer registration.
+ *
+ * One registration per socket, embedded in the socket (UrmaTxCreditWaiter) and linked into a strict
+ * FIFO queue while registered (O(1) link/unlink, no allocation). Releases wake from the head; the
+ * first demand that does not fit parks everyone behind it for that round, and a woken registration
+ * keeps its position until its writer answers. Queue access is under mutex_; notify runs unlocked
+ * and nothing touches a registration after that unlock: a failed notify is not retried, the
+ * registration stays woken and leaves the queue when its socket unregisters it.
  */
 class UrmaFcTxCreditLimiter
     : public FcLimiter
     , public LeakySingleton<UrmaFcTxCreditLimiter> {
 public:
     /* Notify a socket that budget may be available; the hook validates (fd, sockGeneration) and a
-     * non-zero return means the notification failed: the entry is put back with its original epoch
-     * and demand so a later release retries it. */
+     * non-zero return means the notification failed: the registration stays woken and is counted as
+     * a dropped wake (its socket may be gone by then, so the limiter does not touch it again). */
     using NotifyFn = std::function<int(int fd, uint64_t sockGeneration)>;
 
     static UrmaFcTxCreditLimiter &Instance() noexcept;
@@ -77,20 +81,20 @@ public:
     /* Racy hint for Writable(): used_bytes_ + wantBytes <= limit_bytes_ (or empty oversize). */
     bool CanAcquire(uint64_t wantBytes = 1) const noexcept;
 
-    /* Register the socket as waiting for wantBytes; returns an advancing epoch (0 = not
-     * registered). A re-park on the same fd overwrites the demand and advances the epoch. */
-    uint64_t ParkSocket(int fd, uint64_t sockGeneration, uint64_t wantBytes) noexcept;
+    /* Register the socket that owns waiter as waiting for wantBytes; returns the park epoch (0 =
+     * the gate is closed). heldParkTime is the parkTime the caller holds from its earlier park (0 =
+     * none): the same value means a lost race and keeps the queue position; none means a new demand,
+     * which joins at the tail. parkTimeOut receives this registration's parkTime. */
+    uint64_t ParkSocket(UrmaTxCreditWaiter &waiter, int fd, uint64_t sockGeneration, uint64_t wantBytes,
+                        uint64_t heldParkTime = 0, uint64_t *parkTimeOut = nullptr) noexcept;
 
     /* Remove the registration only if it still belongs to this park epoch. */
-    void UnparkSocketIfEpoch(int fd, uint64_t sockGeneration, uint64_t epoch) noexcept;
+    void UnparkSocketIfEpoch(UrmaTxCreditWaiter &waiter, uint64_t epoch) noexcept;
 
-    /* Unconditional removal; used when the socket closes. */
-    void UnparkSocket(int fd, uint64_t sockGeneration) noexcept;
-
-    /* Close-path removal that ignores the generation: the fd is dying, so ANY entry left on it
-     * is stale - either this socket's own park or an older-generation orphan left behind by a
-     * notify-failure reinsert that raced the close (review B3-04). Never touches other fds. */
-    void UnparkSocketAny(int fd) noexcept;
+    /* Removes the socket's registration whatever its park epoch or state: for a writer admitted
+     * without parking, and for the close path - the node lives in the socket, so it must leave the
+     * queue before the socket's memory goes away. */
+    void UnparkSocket(UrmaTxCreditWaiter &waiter) noexcept;
 
     bool HasWaiters() const noexcept
     {
@@ -160,6 +164,18 @@ public:
         return match_miss_.load(std::memory_order_relaxed);
     }
 
+    /* Woken registrations whose writer lost the race for the freed bytes and parked again. */
+    uint64_t WakeLostRaceCount() const noexcept
+    {
+        return wakeLostRaceCount_.load(std::memory_order_relaxed);
+    }
+
+    /* Woken registrations whose notification failed: the limiter never retries them. */
+    uint64_t WakeDroppedCount() const noexcept
+    {
+        return wakeDroppedCount_.load(std::memory_order_relaxed);
+    }
+
     uint64_t OversizeGrantCount() const noexcept
     {
         return oversize_grant_.load(std::memory_order_relaxed);
@@ -227,7 +243,7 @@ public:
 
     /* Single-writer guard for inline idle reclaim with rate-limiting: only one denier
      * at a time runs the scan, and only if minIntervalNs has elapsed since the last
-     * attempt. Prevents deny storms from hammering the waiters_ lock on every message
+     * attempt. Prevents deny storms from hammering the wait queue lock on every message
      * when no socket can possibly be idle yet. Must be paired with EndReclaimIdle(). */
     bool BeginReclaimIdle(uint64_t minIntervalNs) noexcept;
 
@@ -249,6 +265,17 @@ public:
     /* Collect (fd, sockGeneration, wantBytes) for parked waiters whose park duration
      * exceeds timeoutNs. Called by idle reclaim under BeginReclaimIdle. */
     void CollectIdleWaiters(uint64_t timeoutNs, std::vector<std::tuple<int, uint64_t, uint64_t>> &out) noexcept;
+
+    /* Age of the oldest queued registration right now (0 when nobody waits); takes mutex_, KPI only. */
+    uint64_t OldestWaitNs() const noexcept;
+
+    /* Logs the oldest queued registration once per second while it has waited past kStuckWaitNs. */
+    void ReportStuckWaiters(uint64_t nowNs) noexcept;
+
+    uint64_t StuckReportCount() const noexcept
+    {
+        return stuckReportCount_.load(std::memory_order_relaxed);
+    }
 
     /* Calling thread's account slot; -1 when the thread has no account. */
     int CurrentAccountSlot() const noexcept;
@@ -277,20 +304,15 @@ public:
     void Deactivate() noexcept;
 
 private:
-    struct Waiter {
-        uint64_t sockGeneration{0};
-        uint64_t epoch{0};
-        uint64_t wantBytes{0};  /* demand of the parked batch; drives inclusive wake matching */
-        uint64_t parkedAtNs{0}; /* KPI: park start stamp, valid while statEnabled_ */
-    };
+    /* Oldest queued wait that trips the liveness report, and the report's rate limit. */
+    static constexpr uint64_t kStuckWaitNs = 1000ULL * 1000 * 1000;
+    static constexpr uint64_t kStuckWaitReportIntervalNs = 1000ULL * 1000 * 1000;
 
-    /* A waiter taken out of the table, carrying its epoch and demand so a failed notify can put it
-     * back unchanged. No default member initializers: C++11 aggregates cannot have them. */
+    /* One wake-up handed to the notify loop outside the lock. No default member initializers:
+     * C++11 aggregates cannot have them. */
     struct WakeTarget {
         int fd;
         uint64_t sockGeneration;
-        uint64_t epoch;
-        uint64_t wantBytes;
     };
 
     UrmaFcTxCreditLimiter() = default;
@@ -308,25 +330,33 @@ private:
     /* Conditional account spend; false when the balance is short (reclaimed concurrently). */
     static bool AccountTake(uint32_t slot, uint64_t want) noexcept;
 
-    /* Select and erase the waiters whose demand still fits in available (round-robin, at most one
-     * full scan); an oversize waiter is only woken when nothing else matched and the pool is empty.
-     * Callers invoke notify outside the lock. usedBytes is the pool state re-read under the lock
-     * and decides whether an oversize waiter may run. */
+    /* Walk the queue from the head and mark every queued registration as woken while its demand still
+     * fits in available (strict FIFO: the first one that does not fit ends the round). A registration
+     * that is already woken is stepped over. An oversize waiter is woken only when nothing else was
+     * woken and the pool is empty. Callers invoke notify outside the lock. */
     void TakeMatchingWaitersLocked(uint64_t available, uint64_t usedBytes, std::vector<WakeTarget> &targets) noexcept;
 
-    /* Hot counters sit on separate cache lines from mutex_/waiters_ to keep the acquire CAS off
-     * the slow-path line. enabled_/active_ come from FcLimiter. */
+    /* Locked helpers for the queue; RemoveLocked also returns the node to "not registered". */
+    void UnlinkAllLocked() noexcept;
+    void UnlinkLocked(UrmaTxCreditWaiter &waiter) noexcept;
+    void LinkTailLocked(UrmaTxCreditWaiter &waiter) noexcept;
+    void RemoveLocked(UrmaTxCreditWaiter &waiter) noexcept;
+    void PublishQueuedLocked() noexcept;
+
+    /* Hot counters sit on separate cache lines from mutex_/the wait queue to keep the acquire CAS
+     * off the slow-path line. enabled_/active_ come from FcLimiter. */
     uint64_t limit_bytes_{0};
     alignas(64) std::atomic<uint64_t> used_bytes_{0};
     alignas(64) std::atomic<uint32_t> waiting_{0};
     NotifyFn notify_{};
-    alignas(64) std::mutex mutex_;
-    /* Ordered by fd so the round-robin scan and the greedy packing are deterministic; lookups are
-     * only on the slow path (park/release) and the table is bounded by the socket count. */
-    std::map<int, Waiter> waiters_;
-    /* Global monotonic epoch (never reused) rules out ABA on a re-parked fd. */
-    uint64_t next_epoch_{0};
-    int next_waiter_fd_{-1}; /* round-robin resume point, -1 means start from begin() */
+    alignas(64) mutable std::mutex mutex_; /* mutable: OldestWaitNs() reads under it */
+    /* Strict FIFO of the registered UrmaTxCreditWaiter nodes (one per socket, embedded in it): every
+     * mutation O(1), no allocation. Guarded by mutex_; queued_ counts the nodes with queued set. */
+    UrmaTxCreditWaiter *head_{nullptr};
+    UrmaTxCreditWaiter *tail_{nullptr};
+    uint32_t queued_{0};
+    /* Global monotonic park epoch (never reused) rules out ABA on a re-parked socket. */
+    uint64_t next_park_epoch_{0};
     /* Smallest recorded demand (0 while an oversize waiter is parked). Erasures only ever raise
      * the true minimum, so a stale low value is safe: it makes Release take the lock needlessly
      * but never skips a wake-up. Lets saturation-time acks (available below every demand) exit
@@ -336,6 +366,8 @@ private:
     std::atomic<uint64_t> parks_{0};
     std::atomic<uint64_t> wakes_{0};
     std::atomic<uint64_t> wake_lost_{0};
+    std::atomic<uint64_t> wakeLostRaceCount_{0};
+    std::atomic<uint64_t> wakeDroppedCount_{0};
     std::atomic<uint64_t> underflow_{0};
     /* KPI accounting (UBS_FC_STAT_ENABLE): every counter is gated - zero data-plane cost
      * while the switch is off. Gate members come from FcLimiter (enabled_/active_). */
@@ -361,6 +393,10 @@ private:
     alignas(64) std::atomic<bool> reclaim_in_progress_{false};
     std::atomic<uint64_t> last_reclaim_ns_{0};
     std::atomic<uint64_t> idleReclaimCount_{0};
+
+    /* Liveness report of the deny-path scan: at most one line per second. */
+    std::atomic<uint64_t> lastStuckReportNs_{0};
+    std::atomic<uint64_t> stuckReportCount_{0};
 
     /* Observation-only, benign races (lost samples) are acceptable: they never gate behaviour. */
     std::atomic<uint64_t> peak_used_{0};

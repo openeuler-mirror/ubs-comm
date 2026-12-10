@@ -273,6 +273,24 @@ protected:
         return RefConvert<UrmaSocket, Socket>(urma_sock);
     }
 
+    /* A socket on an arbitrary fd, registered in ArraySet so the scan can resolve it. @ring must
+     * outlive the case (TearDown releases the set). */
+    SocketPtr MakeRegisteredSocket(int fd, uint8_t *ring)
+    {
+        memset(ring, 0, SEND_BUF_SIZE);
+        auto urma_sock = MakeRef<UrmaSocket>(fd);
+        urma_sock->event_fd_ = 42;
+        urma_sock->conn_buf_size_ = SEND_BUF_SIZE;
+        AttachSendBuf(urma_sock.Get(), new (std::nothrow) UrmaSockRingBuf(SEND_BUF_SIZE),
+                      reinterpret_cast<uintptr_t>(ring));
+        urma_sock->local_ctrl_target_seg_ = &g_local_tseg;
+        urma_sock->jetty_ = RefStaticCast<UrmaAbstractJetty, UrmaDedicatedJetty>(dummy_dedicated_);
+        urma_sock->rmt_recv_buf_addr_ = reinterpret_cast<uintptr_t>(g_send_buf);
+        auto sock = RefConvert<UrmaSocket, Socket>(urma_sock);
+        ArraySet<Socket>::GetInstance().OverrideItem(fd, sock.Get());
+        return sock;
+    }
+
     /* WriteLargeIO allocates mini blocks from the pool; initialize it for cases that fall back to
      * the copy path (e.g. a batch mixing in-pool and heap iovs). */
     void InitDummyAllocator()
@@ -1650,4 +1668,231 @@ TEST_F(UrmaTxOpsTest, WriteV_TxFc_TeardownReclaimsPostedCredits)
     EXPECT_EQ(0U, limiter.AcquireCredit(1));
     urma_sock->ReleasePendingTxMsgs();
     EXPECT_EQ(0U, limiter.AcquireCredit(1)); /* idempotent: cleared slots are not refunded twice */
+}
+
+/* ---------------- TX credit: the wait queue on the real write path ---------------- */
+namespace {
+static const int WAITER_FD = 101;
+static const int DENIER_FD = 102;
+static const int THIRD_FD = 104;
+static const int FOURTH_FD = 105;
+static uint8_t g_ringWaiter[SEND_BUF_SIZE];
+static uint8_t g_ringDenier[SEND_BUF_SIZE];
+static uint8_t g_ringThird[SEND_BUF_SIZE];
+static uint8_t g_ringFourth[SEND_BUF_SIZE];
+
+/* Drop the last reference to a parked socket: out of the table, so this is the destructor path and
+ * not only UnInitialize(). With @localClose the close path runs first, as for a closed connection;
+ * without it the destructor alone takes the registration out. The socket lets go of its jetty first:
+ * it is the dummy that every socket of the case shares, and destroying the socket would destroy it. */
+static void DropSocket(UrmaSocketPtr &urmaSock, SocketPtr &sock, int fd, bool localClose)
+{
+    urmaSock->jetty_ = nullptr;
+    if (localClose) {
+        sock->OnLocalClose();
+    }
+    (void)ArraySet<Socket>::GetInstance().RemoveItem(fd);
+    sock = nullptr;
+    urmaSock = nullptr;
+}
+
+/* Ack coordinates of every PRE_WRITE posted since the last g_postedSlots.clear(). */
+struct PostedSlot {
+    uint32_t offset;
+    uint32_t seq;
+};
+static std::vector<PostedSlot> g_postedSlots;
+
+static urma_status_t MockPostSendWrRecordSlots(urma_jetty_t *, urma_jfs_wr_t *wr, urma_jfs_wr_t **)
+{
+    const auto imm = WriteImmData(wr->rw.notify_data);
+    const auto *ctrl = reinterpret_cast<const UrmaCtrlMessage *>(wr->rw.src.sge[0].addr);
+    if (imm.ubsocket.opcode == PRE_WRITE) {
+        g_postedSlots.push_back(PostedSlot{static_cast<uint32_t>(imm.ubsocket.buffer_offset), ctrl->head.sequence_no});
+    }
+    return URMA_SUCCESS;
+}
+
+/* One LARGE descriptor; its posted slot is appended to @slots. */
+static ssize_t WriteDescriptor(UrmaTxOps &tx, const SocketPtr &sock, const struct iovec *iov,
+                               std::vector<PostedSlot> &slots)
+{
+    g_postedSlots.clear();
+    const ssize_t ret = tx.WriteV(sock, iov, 1, UBS_IO_FLAG_USE_BRPC_BLOCK);
+    slots.insert(slots.end(), g_postedSlots.begin(), g_postedSlots.end());
+    return ret;
+}
+
+/* Production ack chain for the listed descriptors. */
+static void AckPosted(const UrmaSocketPtr &urma_sock, const std::vector<PostedSlot> &slots)
+{
+    for (const auto &slot : slots) {
+        WriteImmData ack{POST_WRITE, slot.offset};
+        ack.ubsocket.seq = slot.seq;
+        urma_sock->HandlePostWrite(ack);
+    }
+}
+
+/* Wake-up hook that records the woken fds in notification order. */
+static std::vector<int> g_txFcWokenFds;
+static int MockTxFcNotifyRecord(int fd, uint64_t)
+{
+    g_txFcWokenFds.push_back(fd);
+    return 0;
+}
+} // namespace
+
+/* Released credit is offered to the parked writers in arrival order. */
+TEST_F(UrmaTxOpsTest, WriteV_TxFc_ReleasesWakeParkedWritersInArrivalOrder)
+{
+    auto &limiter = UrmaFcTxCreditLimiter::Instance();
+    limiter.Init(true, 4096, MockTxFcNotifyRecord);
+    UrmaApi::urma_post_jetty_send_wr_ptr = MockPostSendWrRecordSlots;
+    g_txFcWokenFds.clear();
+
+    UrmaTxOps firstTx(WAITER_FD);
+    UrmaTxOps secondTx(DENIER_FD);
+    UrmaTxOps thirdTx(THIRD_FD);
+    auto first = MakeRegisteredSocket(WAITER_FD, g_ringWaiter);
+    auto second = MakeRegisteredSocket(DENIER_FD, g_ringDenier);
+    auto third = MakeRegisteredSocket(THIRD_FD, g_ringThird);
+    auto firstUrma = RefConvert<Socket, UrmaSocket>(first);
+    auto secondUrma = RefConvert<Socket, UrmaSocket>(second);
+    auto thirdUrma = RefConvert<Socket, UrmaSocket>(third);
+
+    char *data1 = AllocIoBlock();
+    char *data2 = AllocIoBlock();
+    char *data3 = AllocIoBlock();
+    memset(data1, 'c', 4096);
+    memset(data2, 'd', 4096);
+    memset(data3, 'e', 4096);
+    struct iovec iov1[1] = {{data1, 4096}};
+    struct iovec iov2[1] = {{data2, 4096}};
+    struct iovec iov3[1] = {{data3, 4096}};
+    std::vector<PostedSlot> firstSlots;
+    std::vector<PostedSlot> secondSlots;
+    std::vector<PostedSlot> thirdSlots;
+
+    /* the first writer takes the window; the next two park in arrival order */
+    EXPECT_EQ(static_cast<ssize_t>(4096), WriteDescriptor(firstTx, first, iov1, firstSlots));
+    errno = 0;
+    EXPECT_EQ(-1, WriteDescriptor(secondTx, second, iov2, secondSlots));
+    EXPECT_EQ(EAGAIN, errno);
+    errno = 0;
+    EXPECT_EQ(-1, WriteDescriptor(thirdTx, third, iov3, thirdSlots));
+    EXPECT_EQ(EAGAIN, errno);
+    ASSERT_EQ(2U, limiter.WaitingCount());
+
+    /* its ack frees one descriptor: the second writer is woken, the third stays parked */
+    AckPosted(firstUrma, firstSlots);
+    EXPECT_EQ(0U, limiter.OutstandingBytes());
+    ASSERT_EQ(1U, g_txFcWokenFds.size());
+    EXPECT_EQ(DENIER_FD, g_txFcWokenFds[0]);
+    EXPECT_EQ(1U, limiter.WaitingCount());
+    EXPECT_EQ(static_cast<ssize_t>(4096), WriteDescriptor(secondTx, second, iov2, secondSlots));
+    EXPECT_EQ(4096U, limiter.OutstandingBytes());
+    EXPECT_EQ(0U, secondUrma->TxCredit().HeldParkTime()); /* its parkTime ended with the grant */
+
+    /* the next repayment wakes the third writer */
+    AckPosted(secondUrma, secondSlots);
+    ASSERT_EQ(2U, g_txFcWokenFds.size());
+    EXPECT_EQ(THIRD_FD, g_txFcWokenFds[1]);
+    EXPECT_EQ(0U, limiter.WaitingCount());
+    EXPECT_EQ(static_cast<ssize_t>(4096), WriteDescriptor(thirdTx, third, iov3, thirdSlots));
+    EXPECT_EQ(0U, thirdUrma->TxCredit().HeldParkTime());
+    AckPosted(thirdUrma, thirdSlots);
+    EXPECT_EQ(0U, limiter.OutstandingBytes());
+    EXPECT_EQ(4096U, limiter.AcquireCredit(4096));
+}
+
+/* A parked writer whose connection goes away leaves no waiter behind on the real write path: the
+ * waiter behind it is the one the next ack wakes, whether the one that left was still parked or had
+ * been woken without ever coming back. */
+TEST_F(UrmaTxOpsTest, WriteV_TxFc_DestroyedParkedSocketLeavesNoWaiterBehind)
+{
+    auto &limiter = UrmaFcTxCreditLimiter::Instance();
+    limiter.Init(true, 4096, MockTxFcNotifyRecord);
+    UrmaApi::urma_post_jetty_send_wr_ptr = MockPostSendWrRecordSlots;
+    g_txFcWokenFds.clear();
+
+    UrmaTxOps firstTx(WAITER_FD);
+    UrmaTxOps secondTx(DENIER_FD);
+    UrmaTxOps thirdTx(THIRD_FD);
+    UrmaTxOps fourthTx(FOURTH_FD);
+    auto first = MakeRegisteredSocket(WAITER_FD, g_ringWaiter);
+    auto second = MakeRegisteredSocket(DENIER_FD, g_ringDenier);
+    auto third = MakeRegisteredSocket(THIRD_FD, g_ringThird);
+    auto fourth = MakeRegisteredSocket(FOURTH_FD, g_ringFourth);
+    auto firstUrma = RefConvert<Socket, UrmaSocket>(first);
+    auto thirdUrma = RefConvert<Socket, UrmaSocket>(third);
+
+    char *data1 = AllocIoBlock();
+    char *data2 = AllocIoBlock();
+    char *data3 = AllocIoBlock();
+    char *data4 = AllocIoBlock();
+    memset(data1, 'm', 4096);
+    memset(data2, 'n', 4096);
+    memset(data3, 'o', 4096);
+    memset(data4, 'p', 4096);
+    struct iovec iov1[1] = {{data1, 4096}};
+    struct iovec iov2[1] = {{data2, 4096}};
+    struct iovec iov3[1] = {{data3, 4096}};
+    struct iovec iov4[1] = {{data4, 4096}};
+    std::vector<PostedSlot> firstSlots;
+    std::vector<PostedSlot> secondSlots;
+    std::vector<PostedSlot> thirdSlots;
+    std::vector<PostedSlot> fourthSlots;
+    const ssize_t written = static_cast<ssize_t>(4096);
+
+    /* the first writer takes the window; the next two park in arrival order */
+    EXPECT_EQ(written, WriteDescriptor(firstTx, first, iov1, firstSlots));
+    errno = 0;
+    EXPECT_EQ(-1, WriteDescriptor(secondTx, second, iov2, secondSlots));
+    EXPECT_EQ(EAGAIN, errno);
+    errno = 0;
+    EXPECT_EQ(-1, WriteDescriptor(thirdTx, third, iov3, thirdSlots));
+    EXPECT_EQ(EAGAIN, errno);
+    ASSERT_EQ(2U, limiter.WaitingCount());
+
+    /* the parked second writer's connection goes away */
+    {
+        auto secondUrma = RefConvert<Socket, UrmaSocket>(second);
+        DropSocket(secondUrma, second, DENIER_FD, true);
+    }
+    EXPECT_EQ(1U, limiter.WaitingCount());
+
+    /* the next ack wakes the third writer and nobody else */
+    AckPosted(firstUrma, firstSlots);
+    ASSERT_EQ(1U, g_txFcWokenFds.size());
+    EXPECT_EQ(THIRD_FD, g_txFcWokenFds[0]);
+    EXPECT_EQ(0U, limiter.WaitingCount());
+    EXPECT_EQ(written, WriteDescriptor(thirdTx, third, iov3, thirdSlots));
+
+    /* the first writer parks again with the fourth one behind it; the ack wakes the first, whose
+     * writer never comes back and whose socket is then destroyed without a local close */
+    errno = 0;
+    EXPECT_EQ(-1, WriteDescriptor(firstTx, first, iov1, firstSlots));
+    EXPECT_EQ(EAGAIN, errno);
+    errno = 0;
+    EXPECT_EQ(-1, WriteDescriptor(fourthTx, fourth, iov4, fourthSlots));
+    EXPECT_EQ(EAGAIN, errno);
+    AckPosted(thirdUrma, thirdSlots);
+    ASSERT_EQ(2U, g_txFcWokenFds.size());
+    EXPECT_EQ(WAITER_FD, g_txFcWokenFds[1]);
+    EXPECT_EQ(1U, limiter.WaitingCount());
+    DropSocket(firstUrma, first, WAITER_FD, false);
+    EXPECT_EQ(1U, limiter.WaitingCount());
+
+    /* a release finds the fourth writer alone */
+    thirdSlots.clear();
+    EXPECT_EQ(written, WriteDescriptor(thirdTx, third, iov3, thirdSlots));
+    AckPosted(thirdUrma, thirdSlots);
+    ASSERT_EQ(3U, g_txFcWokenFds.size());
+    EXPECT_EQ(FOURTH_FD, g_txFcWokenFds[2]);
+    EXPECT_EQ(0U, limiter.WaitingCount());
+    EXPECT_EQ(written, WriteDescriptor(fourthTx, fourth, iov4, fourthSlots));
+    auto fourthUrma = RefConvert<Socket, UrmaSocket>(fourth);
+    AckPosted(fourthUrma, fourthSlots);
+    EXPECT_EQ(0U, limiter.OutstandingBytes());
+    EXPECT_EQ(4096U, limiter.AcquireCredit(4096));
 }

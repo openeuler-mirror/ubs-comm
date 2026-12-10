@@ -271,10 +271,11 @@ Result UrmaSocket::InitBufs(uint32_t buf_kb) noexcept
 
 void UrmaSocket::UnInitialize() noexcept
 {
-    /* Drop any TX-credit registration: a parked writer can only be woken through this fd, so keeping
-     * it past teardown leaks the wait table. Idempotent with OnLocalClose(). */
+    /* Drop this socket's TX-credit wait registration: the node is embedded here, so it must leave
+     * the limiter's queue before the memory goes away (and a parked writer can only be woken through
+     * this fd). Idempotent with OnLocalClose(). */
     if (UrmaFcTxCreditLimiter::Instance().Enabled()) {
-        UrmaFcTxCreditLimiter::Instance().UnparkSocketAny(raw_socket_);
+        UrmaFcTxCreditLimiter::Instance().UnparkSocket(tx_credit_.waiter);
     }
     /* Connection teardown: disconnect fallback releases pending block_refs (acks never
      * arrive on an abnormal disconnect). Must run BEFORE DeferDestroyUrmaResources()
@@ -356,7 +357,7 @@ void UrmaSocket::OnLocalClose() noexcept
     MergeLocalCloseState(LocalCloseState::SHUT_RDWR);
     /* 注销 TX 额度等待登记：fd 关闭后无法再被唤醒，遗留条目会累积并在 Release 时白占唤醒名额。 */
     if (UrmaFcTxCreditLimiter::Instance().Enabled()) {
-        UrmaFcTxCreditLimiter::Instance().UnparkSocketAny(raw_socket_);
+        UrmaFcTxCreditLimiter::Instance().UnparkSocket(tx_credit_.waiter);
     }
     /* 主动取消 shared conn-buf 的 send waiter：否则 SocketWakeRef 持有的 socket 强引用会
      * 与 provider 形成环，refcount 降不到 0，析构链上的 OnSocketClose 永远不执行。 */
@@ -862,10 +863,10 @@ void ReleaseHeadBlockRefs(void *ctx, UrmaMessageHead *head, bool useReleaseShard
             PROF_START(URMA_TX_FC_ACK);
             PROF_START(URMA_TX_FC_ACK_INFLIGHT);
             /* Claim first: the error path may have drained this socket already. */
-            const uint64_t claimed = urma_sock->DecreaseTxInflight(releasedBytes);
+            const uint64_t claimed = urma_sock->TxCredit().DecreaseTxInflight(releasedBytes);
             PROF_END(URMA_TX_FC_ACK_INFLIGHT, true);
             if (claimed != 0) {
-                urma_sock->ReleaseTxCreditWithLedger(claimed, useReleaseShard);
+                urma_sock->TxCredit().ReleaseTxCreditWithLedger(claimed, useReleaseShard);
             }
             PROF_END(URMA_TX_FC_ACK, true);
         }
@@ -969,68 +970,10 @@ void UrmaSocket::ReleasePendingTxMsgs() noexcept
     }
     if (txFcOn && reclaimedBytes != 0) {
         /* Claim first: the error path may have already drained this socket. */
-        const uint64_t claimed = DecreaseTxInflight(reclaimedBytes);
+        const uint64_t claimed = tx_credit_.DecreaseTxInflight(reclaimedBytes);
         if (claimed != 0) {
-            ReleaseTxCreditWithLedger(claimed, false);
+            tx_credit_.ReleaseTxCreditWithLedger(claimed, false);
         }
-    }
-}
-
-void UrmaSocket::ReleaseInFlightTxCredit() noexcept
-{
-    /* Return only the per-socket ledger; do NOT walk pages/block_refs - a writer may be
-     * publishing them and freeing that page races it (free-list corruption / UAF). Teardown
-     * reclaims pages. exchange(0) keeps concurrent error paths idempotent. */
-    const int32_t outstanding = tx_inflight_credit_.exchange(0, std::memory_order_acq_rel);
-    if (outstanding > 0) {
-        ReleaseTxCreditWithLedger(static_cast<uint64_t>(outstanding), false);
-    }
-}
-
-uint64_t UrmaSocket::DecreaseTxInflight(uint64_t bytes) noexcept
-{
-    if (bytes == 0) {
-        return 0;
-    }
-    int32_t current = tx_inflight_credit_.load(std::memory_order_relaxed);
-    for (;;) {
-        if (current <= 0) {
-            return 0;
-        }
-        const int32_t take = (bytes < static_cast<uint64_t>(current)) ? static_cast<int32_t>(bytes) : current;
-        if (tx_inflight_credit_.compare_exchange_weak(current, current - take, std::memory_order_relaxed,
-                                                      std::memory_order_relaxed)) {
-            return static_cast<uint64_t>(take);
-        }
-    }
-}
-
-void UrmaSocket::ReleaseTxCreditWithLedger(uint64_t bytes, bool useShard) noexcept
-{
-    if (bytes == 0) {
-        return;
-    }
-    bool consumedLedger = false;
-    int32_t ledger = tx_reclaimed_credit_.load(std::memory_order_relaxed);
-    while (ledger > 0) {
-        const int32_t consume = (bytes < static_cast<uint64_t>(ledger)) ? static_cast<int32_t>(bytes) : ledger;
-        if (tx_reclaimed_credit_.compare_exchange_weak(ledger, ledger - consume, std::memory_order_relaxed,
-                                                       std::memory_order_relaxed)) {
-            bytes -= static_cast<uint64_t>(consume);
-            consumedLedger = true;
-            break;
-        }
-    }
-    if (bytes == 0) {
-        return;
-    }
-    /* If the ledger was consumed, reclaim previously released these bytes to the pool and other
-     * writers may have spent them, so the remaining release can underflow. This is expected (the
-     * clamp preserves accounting correctness), so suppress the error log. */
-    if (useShard) {
-        UrmaFcTxCreditLimiter::Instance().ReleaseCreditEx(bytes, consumedLedger);
-    } else {
-        UrmaFcTxCreditLimiter::Instance().ReleaseCredit(bytes, consumedLedger);
     }
 }
 
@@ -1191,10 +1134,10 @@ void UrmaSocket::HandlePostWrite(const WriteImmData &imm)
             }
             PROF_START(URMA_TX_FC_ACK);
             PROF_START(URMA_TX_FC_ACK_INFLIGHT);
-            const uint64_t claimed = DecreaseTxInflight(releasedBytes);
+            const uint64_t claimed = tx_credit_.DecreaseTxInflight(releasedBytes);
             PROF_END(URMA_TX_FC_ACK_INFLIGHT, true);
             if (claimed != 0) {
-                ReleaseTxCreditWithLedger(claimed, true);
+                tx_credit_.ReleaseTxCreditWithLedger(claimed, true);
             }
             PROF_END(URMA_TX_FC_ACK, true);
         }

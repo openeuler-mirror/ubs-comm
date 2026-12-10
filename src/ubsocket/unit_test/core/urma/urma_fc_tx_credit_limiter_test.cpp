@@ -11,7 +11,16 @@
 #include <gtest/gtest.h>
 
 #include <atomic>
+#include <chrono>
+#include <cstddef>
+#include <cstring>
+#include <memory>
+#include <new>
+#include <thread>
+#include <tuple>
+#include <vector>
 
+#include "core/urma/urma_socket.h"
 #include "fc/urma_fc_tx_credit_limiter.h"
 
 using namespace ock::ubs::urma;
@@ -21,9 +30,50 @@ std::atomic<int> g_notify_calls{0};
 std::atomic<int> g_notify_last_fd{-1};
 std::atomic<uint64_t> g_notify_last_generation{0};
 std::atomic<int> g_notify_fail_fd{-1};
-std::atomic<int> g_notify_mode{0}; /* one-shot: 1 = re-park the fd, 2 = close the gate */
+std::atomic<int> g_notify_mode{0}; /* one-shot: 1 = re-park the owner, 2 = close the gate, 3 = destroy it */
 constexpr int kMaxWakeSeq = 8;
 int g_notify_seq_fds[kMaxWakeSeq] = {}; /* wake order, written by the hook under the test's control */
+
+/* Stand-in for a UrmaSocket as far as the limiter is concerned: like the real socket it owns its
+ * wait registration (UrmaSocket::tx_credit_.waiter). */
+struct MockSocket {
+    int fd;
+    uint64_t generation;
+    UrmaTxCreditWaiter waiter;
+};
+
+static_assert(sizeof(UrmaTxCreditWaiter) == 56, "one registration per socket: it is paid by every UrmaSocket");
+
+/* The owner the hook re-parks in mode 1; set by the case that uses that mode. */
+MockSocket *g_notify_repark_owner = nullptr;
+
+/* A real UrmaSocket built in storage owned by the test, so that the storage can be filled with 0xEE
+ * once the socket is gone: a queue that still reached that socket's node would read 0xEE fields. */
+struct OwnerSlot {
+    alignas(UrmaSocket) std::byte storage[sizeof(UrmaSocket)];
+    UrmaSocket *owner = nullptr;
+
+    UrmaSocket *Make(int fd)
+    {
+        return owner = new (static_cast<void *>(storage)) UrmaSocket(fd);
+    }
+
+    void Destroy()
+    {
+        owner->~UrmaSocket();
+        owner = nullptr;
+        std::memset(storage, 0xEE, sizeof(storage));
+    }
+};
+
+/* The slot whose socket the hook destroys in mode 3; set by the case that uses that mode. */
+OwnerSlot *g_notify_destroy_slot = nullptr;
+
+uint64_t Park(MockSocket &sock, uint64_t wantBytes, uint64_t heldParkTime = 0, uint64_t *parkTimeOut = nullptr)
+{
+    return UrmaFcTxCreditLimiter::Instance().ParkSocket(sock.waiter, sock.fd, sock.generation, wantBytes, heldParkTime,
+                                                        parkTimeOut);
+}
 
 int NotifyHook(int fd, uint64_t sockGeneration)
 {
@@ -33,27 +83,58 @@ int NotifyHook(int fd, uint64_t sockGeneration)
     if (slot < kMaxWakeSeq) {
         g_notify_seq_fds[slot] = fd;
     }
-    /* Reentrancy check: notify runs unlocked, so an owner may re-park (or teardown may close the
-     * gate) before the failure handler puts a target back. */
+    /* Reentrancy check: notify runs unlocked, so an owner may re-park, go away, or teardown may close
+     * the gate while the release path is still in its notify loop. */
     const int mode = g_notify_mode.exchange(0);
     if (mode == 1) {
-        UrmaFcTxCreditLimiter::Instance().ParkSocket(fd, sockGeneration, 64 * 1024);
+        Park(*g_notify_repark_owner, 64 * 1024);
     } else if (mode == 2) {
         UrmaFcTxCreditLimiter::Instance().Deactivate();
+    } else if (mode == 3) {
+        g_notify_destroy_slot->Destroy();
     }
     return fd == g_notify_fail_fd.load() ? -1 : 0;
+}
+
+/* The concurrent case parks sockets on fd numbers kConcurrentFdBase ... + kConcurrentFdSpan only. */
+constexpr int kConcurrentFdBase = 3000;
+constexpr int kConcurrentThreads = 6;
+constexpr int kConcurrentPerThread = 120;
+constexpr int kConcurrentFdSpan = kConcurrentThreads * kConcurrentPerThread;
+std::atomic<int> g_notify_foreign_fds{0}; /* wake-ups that named an fd outside that range */
+
+/* Wake-up hook for the concurrent case: it counts, remembers the last fd, and counts the wake-ups
+ * that name an fd no live socket owns, which is what a queue that still leads to a dead node does. */
+int CountingNotifyHook(int fd, uint64_t)
+{
+    g_notify_calls.fetch_add(1);
+    g_notify_last_fd.store(fd);
+    if (fd < kConcurrentFdBase || fd >= kConcurrentFdBase + kConcurrentFdSpan) {
+        g_notify_foreign_fds.fetch_add(1);
+    }
+    return 0;
 }
 
 void ResetHooks()
 {
     g_notify_calls.store(0);
+    g_notify_foreign_fds.store(0);
     g_notify_last_fd.store(-1);
     g_notify_last_generation.store(0);
     g_notify_fail_fd.store(-1);
     g_notify_mode.store(0);
+    g_notify_repark_owner = nullptr;
+    g_notify_destroy_slot = nullptr;
     for (int i = 0; i < kMaxWakeSeq; ++i) {
         g_notify_seq_fds[i] = -1;
     }
+}
+
+uint64_t SteadyNowNs() noexcept
+{
+    return static_cast<uint64_t>(
+        std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch())
+            .count());
 }
 
 constexpr int FD_A = 2001;
@@ -66,6 +147,11 @@ constexpr uint64_t GEN_C = 33;
 
 class TestUrmaFcTxCreditLimiter : public testing::Test {
 protected:
+    /* Fresh owners for every case; Init() below hands any registration left behind back unregistered. */
+    MockSocket sockA{FD_A, GEN_A};
+    MockSocket sockB{FD_B, GEN_B};
+    MockSocket sockC{FD_C, GEN_C};
+
     void SetUp() override
     {
         /* The leaky singleton is shared across cases: reset the switch, the accounting, the
@@ -177,7 +263,7 @@ TEST_F(TestUrmaFcTxCreditLimiter, ShardReleaseGoesToPoolWhenWaiters)
     limiter.Init(true, 10, &NotifyHook);
     limiter.SetShardChunkBytes(4);
     EXPECT_EQ(limiter.AcquireCredit(4), 4U);
-    limiter.ParkSocket(FD_A, GEN_A, 2); /* a waiter forces the exact pool view */
+    Park(sockA, 2); /* a waiter forces the exact pool view */
     limiter.ReleaseCreditEx(4);
     EXPECT_EQ(limiter.WaitingCount(), 0U); /* matched wake fired (pool path) */
     EXPECT_EQ(limiter.OutstandingBytes(), 0U);
@@ -320,7 +406,7 @@ TEST_F(TestUrmaFcTxCreditLimiter, StatDisabledKeepsAllCountersDark)
     const uint64_t totalBefore = limiter.TotalParkDurationNs();
     EXPECT_EQ(limiter.AcquireCredit(6), 6U);
     EXPECT_EQ(limiter.AcquireCredit(8), 0U);  /* denied: shard borrow fails on the low pool */
-    limiter.ParkSocket(FD_A, GEN_A, 8);       /* parked without the KPI switch */
+    Park(sockA, 8);                           /* parked without the KPI switch */
     limiter.ReleaseCredit(6);                 /* frees 6, wakes fd A */
     EXPECT_EQ(limiter.ParkCount(), 0U);
     EXPECT_EQ(limiter.RepeatParkCount(), 0U);
@@ -346,9 +432,9 @@ TEST_F(TestUrmaFcTxCreditLimiter, StatEnabledTracksParkRepeatAndDuration)
     limiter.AcquireCredit(6);
     EXPECT_EQ(limiter.AcquireCredit(8), 0U);
     const uint64_t totalBefore = limiter.TotalParkDurationNs();
-    limiter.ParkSocket(FD_A, GEN_A, 8); /* first park of fd A */
+    Park(sockA, 8);                     /* first park of fd A */
     limiter.AcquireCredit(8);           /* denied again: the pool still holds 6 */
-    limiter.ParkSocket(FD_A, GEN_A, 8); /* re-park on the live entry: repeat */
+    Park(sockA, 8);                     /* re-park on the live entry: repeat */
     EXPECT_EQ(limiter.ParkCount(), 2U);
     EXPECT_EQ(limiter.RepeatParkCount(), 1U);
     EXPECT_EQ(limiter.WaitingCount(), 1U);
@@ -391,63 +477,82 @@ TEST_F(TestUrmaFcTxCreditLimiter, ReleaseCreditWithoutOutstandingBytesDoesNotWak
 {
     auto &limiter = UrmaFcTxCreditLimiter::Instance();
     limiter.Init(true, 4, &NotifyHook);
-    limiter.ParkSocket(FD_A, GEN_A, 1);
+    Park(sockA, 1);
     limiter.ReleaseCredit(1); /* nothing outstanding: freed == 0, no wake-up */
     EXPECT_EQ(g_notify_calls.load(), 0);
     EXPECT_TRUE(limiter.HasWaiters());
 
-    limiter.UnparkSocket(FD_A, GEN_A);
+    limiter.UnparkSocket(sockA.waiter);
     EXPECT_FALSE(limiter.HasWaiters());
 }
 
-TEST_F(TestUrmaFcTxCreditLimiter, ParkIsIdempotentAndUnparkSocketMatchesGeneration)
+/* One registration per socket: a park on a socket that is still queued keeps the position and takes
+ * a fresh park epoch; a socket that never registered is left alone by UnparkSocket. */
+TEST_F(TestUrmaFcTxCreditLimiter, ParkOnQueuedSocketRefreshesEpochAndUnparkSocketRemovesIt)
 {
     auto &limiter = UrmaFcTxCreditLimiter::Instance();
     limiter.Init(true, 4, &NotifyHook);
-    EXPECT_NE(limiter.ParkSocket(FD_A, GEN_A, 1), 0U);
+    const uint64_t first = Park(sockA, 1);
+    EXPECT_NE(first, 0U);
     EXPECT_TRUE(limiter.HasWaiters());
-    limiter.ParkSocket(FD_A, GEN_A, 2); /* same fd overwrites its entry */
-    limiter.ParkSocket(FD_B, GEN_B, 1);
-    EXPECT_TRUE(limiter.HasWaiters());
+    const uint64_t second = Park(sockA, 2); /* same socket, still queued */
+    EXPECT_NE(second, 0U);
+    EXPECT_NE(second, first); /* a fresh park epoch: the first parker no longer owns the registration */
+    EXPECT_EQ(limiter.WaitingCount(), 1U);
+    Park(sockB, 1);
+    EXPECT_EQ(limiter.WaitingCount(), 2U);
 
-    limiter.UnparkSocket(FD_A, GEN_A + 1); /* sockGeneration mismatch: not removed */
+    limiter.UnparkSocket(sockC.waiter); /* never registered: nothing to remove */
     EXPECT_TRUE(limiter.HasWaiters());
-    limiter.UnparkSocket(FD_A, GEN_A);
+    limiter.UnparkSocket(sockA.waiter);
     EXPECT_TRUE(limiter.HasWaiters());
-    limiter.UnparkSocket(FD_B, GEN_B);
+    limiter.UnparkSocket(sockB.waiter);
     EXPECT_FALSE(limiter.HasWaiters());
 }
 
-/* Close path: UnparkSocketAny takes an entry whose generation no longer matches - the
- * notify-failure reinsert orphan (review B3-04) - while UnparkSocket correctly leaves it. */
-TEST_F(TestUrmaFcTxCreditLimiter, UnparkSocketAnyRemovesStaleGenerationEntry)
+/* Close path: the registration is the socket's own node, so UnparkSocket takes it whatever its state
+ * - queued, or woken and unanswered - and hands it back unregistered. */
+TEST_F(TestUrmaFcTxCreditLimiter, UnparkSocketRemovesQueuedAndWokenRegistrations)
 {
     auto &limiter = UrmaFcTxCreditLimiter::Instance();
     limiter.Init(true, 10, &NotifyHook);
-    EXPECT_GT(limiter.ParkSocket(FD_A, GEN_A, 4), 0U);
-    limiter.UnparkSocket(FD_A, GEN_A + 1); /* generation mismatch: the orphan lingers */
-    EXPECT_TRUE(limiter.HasWaiters());
-    limiter.UnparkSocketAny(FD_A); /* the fd is dying: any entry on it goes */
+    EXPECT_GT(Park(sockA, 4), 0U);
+    EXPECT_TRUE(sockA.waiter.queued);
+
+    limiter.UnparkSocket(sockA.waiter); /* queued */
+    EXPECT_EQ(sockA.waiter.parkEpoch, 0U);
     EXPECT_FALSE(limiter.HasWaiters());
     EXPECT_EQ(limiter.AcquireCredit(10), 10U); /* pool fully admittable again */
+
+    EXPECT_GT(Park(sockA, 4), 0U);
+    g_notify_fail_fd.store(FD_A);
+    limiter.ReleaseCredit(4); /* woken; the notify fails, so its writer never answers */
+    EXPECT_FALSE(sockA.waiter.queued);
+    EXPECT_NE(sockA.waiter.parkEpoch, 0U); /* still linked: the node waits for its socket */
+
+    limiter.UnparkSocket(sockA.waiter); /* the socket closes */
+    EXPECT_EQ(sockA.waiter.parkEpoch, 0U);
+    EXPECT_EQ(sockA.waiter.prev, nullptr);
+    EXPECT_EQ(sockA.waiter.next, nullptr);
 }
 
+/* A park on a socket that is already queued refreshes the registration in place: only the latest
+ * parker's unpark drops it. */
 TEST_F(TestUrmaFcTxCreditLimiter, UnparkSocketIfEpochKeepsNewerRegistration)
 {
     auto &limiter = UrmaFcTxCreditLimiter::Instance();
     limiter.Init(true, 4, &NotifyHook);
-    const uint64_t first = limiter.ParkSocket(FD_A, GEN_A, 1);
-    const uint64_t second = limiter.ParkSocket(FD_A, GEN_A, 1); /* another writer parked after us */
-    EXPECT_NE(first, second);
+    const uint64_t first = Park(sockA, 1);
+    const uint64_t repark = Park(sockA, 1); /* still queued: refreshed */
+    EXPECT_NE(repark, 0U);
+    EXPECT_NE(repark, first);
+    EXPECT_TRUE(limiter.HasWaiters());
 
-    /* The stale epoch must not remove the live registration of the other writer. */
-    limiter.UnparkSocketIfEpoch(FD_A, GEN_A, first);
+    limiter.UnparkSocketIfEpoch(sockA.waiter, 0); /* 0 == not parked: no-op */
     EXPECT_TRUE(limiter.HasWaiters());
-    limiter.UnparkSocketIfEpoch(FD_A, GEN_A, 0); /* 0 == not parked: no-op */
+    limiter.UnparkSocketIfEpoch(sockA.waiter, first); /* the superseded parker: no match */
     EXPECT_TRUE(limiter.HasWaiters());
-    limiter.UnparkSocketIfEpoch(FD_A, GEN_A + 1, second); /* generation mismatch */
-    EXPECT_TRUE(limiter.HasWaiters());
-    limiter.UnparkSocketIfEpoch(FD_A, GEN_A, second);
+    limiter.UnparkSocketIfEpoch(sockA.waiter, repark);
     EXPECT_FALSE(limiter.HasWaiters());
 }
 
@@ -456,21 +561,22 @@ TEST_F(TestUrmaFcTxCreditLimiter, SmallReleaseCreditWakesOneWaiterWithFdAndGener
     auto &limiter = UrmaFcTxCreditLimiter::Instance();
     limiter.Init(true, 256 * 1024, &NotifyHook);
     EXPECT_EQ(limiter.AcquireCredit(256 * 1024), 256 * 1024U);
-    limiter.ParkSocket(FD_A, GEN_A, 1);
+    Park(sockA, 1);
 
     limiter.ReleaseCredit(1); /* one byte free: a 1-byte demand still fits */
     EXPECT_EQ(g_notify_calls.load(), 1);
     EXPECT_EQ(g_notify_last_fd.load(), FD_A);
     EXPECT_EQ(g_notify_last_generation.load(), GEN_A);
-    EXPECT_FALSE(limiter.HasWaiters()); /* taken out of the table by the release */
+    EXPECT_FALSE(limiter.HasWaiters()); /* taken out of the queue by the release */
 
-    /* A release with no waiters must not invoke the hook; a failed notify re-inserts the entry. */
-    limiter.ParkSocket(FD_B, GEN_B, 1);
+    /* The hook fails for a socket that is gone: its registration stays woken, nobody is waiting. */
+    Park(sockB, 1);
     g_notify_fail_fd.store(FD_B);
     limiter.ReleaseCredit(1);
     EXPECT_EQ(g_notify_calls.load(), 2);
-    EXPECT_TRUE(limiter.HasWaiters());
-    limiter.UnparkSocket(FD_B, GEN_B);
+    EXPECT_EQ(g_notify_last_fd.load(), FD_B);
+    EXPECT_FALSE(limiter.HasWaiters());
+    limiter.UnparkSocket(sockB.waiter);
 }
 
 /* Demand-aware wake-up: a 1MB free wakes only one 1MB waiter instead of a fixed slice budget. */
@@ -479,9 +585,9 @@ TEST_F(TestUrmaFcTxCreditLimiter, WakesOnlyWaitersWhoseDemandFits)
     auto &limiter = UrmaFcTxCreditLimiter::Instance();
     limiter.Init(true, 1024 * 1024, &NotifyHook);
     EXPECT_EQ(limiter.AcquireCredit(1024 * 1024), 1024 * 1024U);
-    limiter.ParkSocket(FD_A, GEN_A, 1024 * 1024);
-    limiter.ParkSocket(FD_B, GEN_B, 1024 * 1024);
-    limiter.ParkSocket(FD_C, GEN_C, 1024 * 1024);
+    Park(sockA, 1024 * 1024);
+    Park(sockB, 1024 * 1024);
+    Park(sockC, 1024 * 1024);
 
     limiter.ReleaseCredit(1024 * 1024); /* room for exactly one 1MB batch */
     EXPECT_EQ(g_notify_calls.load(), 1);
@@ -495,9 +601,9 @@ TEST_F(TestUrmaFcTxCreditLimiter, TwoWaitersWokenWhenBothFit)
     auto &limiter = UrmaFcTxCreditLimiter::Instance();
     limiter.Init(true, 2 * 1024 * 1024, &NotifyHook);
     EXPECT_EQ(limiter.AcquireCredit(2 * 1024 * 1024), 2 * 1024 * 1024U);
-    limiter.ParkSocket(FD_A, GEN_A, 1024 * 1024);
-    limiter.ParkSocket(FD_B, GEN_B, 1024 * 1024);
-    limiter.ParkSocket(FD_C, GEN_C, 1024 * 1024);
+    Park(sockA, 1024 * 1024);
+    Park(sockB, 1024 * 1024);
+    Park(sockC, 1024 * 1024);
 
     limiter.ReleaseCredit(2 * 1024 * 1024);
     EXPECT_EQ(g_notify_calls.load(), 2);
@@ -506,16 +612,15 @@ TEST_F(TestUrmaFcTxCreditLimiter, TwoWaitersWokenWhenBothFit)
     EXPECT_TRUE(limiter.HasWaiters());
 }
 
-/* Mixed demands are packed greedily in fd order: the small waiter at the head is woken first, the
- * rest of the budget is then too small for the 1MB waiters, which must not be woken speculatively. */
+/* Strict gate: the small head is woken while it fits; the next head (1MB) parks the tail for this round. */
 TEST_F(TestUrmaFcTxCreditLimiter, MixedDemandFillsRemainingBudget)
 {
     auto &limiter = UrmaFcTxCreditLimiter::Instance();
     limiter.Init(true, 1024 * 1024, &NotifyHook);
     EXPECT_EQ(limiter.AcquireCredit(1024 * 1024), 1024 * 1024U);
-    limiter.ParkSocket(FD_A, GEN_A, 256 * 1024);
-    limiter.ParkSocket(FD_B, GEN_B, 1024 * 1024);
-    limiter.ParkSocket(FD_C, GEN_C, 1024 * 1024);
+    Park(sockA, 256 * 1024);
+    Park(sockB, 1024 * 1024);
+    Park(sockC, 1024 * 1024);
 
     limiter.ReleaseCredit(1024 * 1024);
     EXPECT_EQ(g_notify_calls.load(), 1);
@@ -523,17 +628,16 @@ TEST_F(TestUrmaFcTxCreditLimiter, MixedDemandFillsRemainingBudget)
     EXPECT_TRUE(limiter.HasWaiters());
 }
 
-/* An oversize waiter is skipped while the pool is non-empty (so it cannot block others) and is
- * woken once the pool drains to zero. */
+/* An oversize waiter fits only an empty pool, so on non-empty rounds the normal head is served. */
 TEST_F(TestUrmaFcTxCreditLimiter, OversizeWaiterWokenOnlyOnEmptyPool)
 {
     auto &limiter = UrmaFcTxCreditLimiter::Instance();
     limiter.Init(true, 100, &NotifyHook);
     EXPECT_EQ(limiter.AcquireCredit(100), 100U);
-    limiter.ParkSocket(FD_A, GEN_A, 200); /* oversize: 200 > 100 */
-    limiter.ParkSocket(FD_B, GEN_B, 50);
+    Park(sockB, 50);
+    Park(sockA, 200); /* oversize: 200 > 100, queued behind B */
 
-    limiter.ReleaseCredit(50); /* pool still holds 50: only the 50-byte waiter fits */
+    limiter.ReleaseCredit(50); /* pool still holds 50: only the 50-byte head fits */
     EXPECT_EQ(g_notify_calls.load(), 1);
     EXPECT_EQ(g_notify_last_fd.load(), FD_B);
     EXPECT_TRUE(limiter.HasWaiters());
@@ -544,21 +648,19 @@ TEST_F(TestUrmaFcTxCreditLimiter, OversizeWaiterWokenOnlyOnEmptyPool)
     EXPECT_FALSE(limiter.HasWaiters());
 }
 
-/* An oversize waiter sharing an emptying pool must not starve the normal waiters: they are matched
- * first (an oversize batch needs the whole empty pool), and only a round with no normal match hands
- * the window to the oversize one. */
+/* An oversize waiter behind normal ones gets the window only once it reaches the head on an empty pool. */
 TEST_F(TestUrmaFcTxCreditLimiter, EmptyPoolPrefersNormalWaitersOverOversize)
 {
     auto &limiter = UrmaFcTxCreditLimiter::Instance();
     limiter.Init(true, 100, &NotifyHook);
     EXPECT_EQ(limiter.AcquireCredit(100), 100U);
-    limiter.ParkSocket(FD_A, GEN_A, 200); /* oversize */
-    limiter.ParkSocket(FD_B, GEN_B, 50);
-    limiter.ParkSocket(FD_C, GEN_C, 50);
+    Park(sockB, 50);
+    Park(sockC, 50);
+    Park(sockA, 200); /* oversize, last in line */
 
-    limiter.ReleaseCredit(100); /* pool reaches zero: the two normal waiters share it, A stays */
+    limiter.ReleaseCredit(100); /* pool reaches zero: the two normal heads share it, A stays */
     EXPECT_EQ(g_notify_calls.load(), 2);
-    EXPECT_EQ(g_notify_seq_fds[0], FD_B); /* per-fd order: B then C, never the oversize A */
+    EXPECT_EQ(g_notify_seq_fds[0], FD_B); /* arrival order: B then C, never the oversize A */
     EXPECT_EQ(g_notify_seq_fds[1], FD_C);
     EXPECT_TRUE(limiter.HasWaiters());
 
@@ -577,7 +679,7 @@ TEST_F(TestUrmaFcTxCreditLimiter, ReleaseCreditAboveLimitFreezesMatching)
     auto &limiter = UrmaFcTxCreditLimiter::Instance();
     limiter.Init(true, 100, &NotifyHook);
     EXPECT_EQ(limiter.AcquireCredit(200), 200U); /* oversize pass-through */
-    limiter.ParkSocket(FD_A, GEN_A, 1);
+    Park(sockA, 1);
 
     limiter.ReleaseCredit(1); /* used still 199 >= limit: nothing to wake */
     EXPECT_EQ(g_notify_calls.load(), 0);
@@ -594,9 +696,9 @@ TEST_F(TestUrmaFcTxCreditLimiter, LargeReleaseCreditWakesAllWaiters)
     auto &limiter = UrmaFcTxCreditLimiter::Instance();
     limiter.Init(true, 1024 * 1024, &NotifyHook);
     EXPECT_EQ(limiter.AcquireCredit(1024 * 1024), 1024 * 1024U);
-    limiter.ParkSocket(FD_A, GEN_A, 256 * 1024);
-    limiter.ParkSocket(FD_B, GEN_B, 256 * 1024);
-    limiter.ParkSocket(FD_C, GEN_C, 256 * 1024);
+    Park(sockA, 256 * 1024);
+    Park(sockB, 256 * 1024);
+    Park(sockC, 256 * 1024);
 
     limiter.ReleaseCredit(1024 * 1024); /* teardown-sized free: everyone fits */
     EXPECT_EQ(g_notify_calls.load(), 3);
@@ -606,111 +708,218 @@ TEST_F(TestUrmaFcTxCreditLimiter, LargeReleaseCreditWakesAllWaiters)
     EXPECT_FALSE(limiter.HasWaiters());
 }
 
-TEST_F(TestUrmaFcTxCreditLimiter, FailedNotifyKeepsOriginalEpochAndRetries)
+/* A failed notify is not retried and the limiter does not touch the registration again: it stays
+ * woken, still owned by its socket, which can drop it with its park epoch or park again in place. */
+TEST_F(TestUrmaFcTxCreditLimiter, FailedNotifyLeavesTheRegistrationWoken)
 {
     auto &limiter = UrmaFcTxCreditLimiter::Instance();
     limiter.Init(true, 1, &NotifyHook);
     EXPECT_EQ(limiter.AcquireCredit(1), 1U);
-    const uint64_t epoch = limiter.ParkSocket(FD_A, GEN_A, 1);
+    uint64_t parkTime = 0;
+    const uint64_t parkEpoch = Park(sockA, 1, 0, &parkTime);
     g_notify_fail_fd.store(FD_A);
+    const uint64_t droppedBefore = limiter.WakeDroppedCount();
 
     limiter.ReleaseCredit(1);
     EXPECT_EQ(g_notify_calls.load(), 1);
-    EXPECT_TRUE(limiter.HasWaiters()); /* re-inserted with its original epoch */
+    EXPECT_FALSE(limiter.HasWaiters()); /* woken, not put back into the waiting set */
+    EXPECT_EQ(limiter.WakeDroppedCount(), droppedBefore + 1);
+    EXPECT_EQ(sockA.waiter.parkEpoch, parkEpoch); /* untouched after the unlock */
 
-    /* The original epoch survives the failed notify, so the owner can still drop its own
-     * registration after a successful re-check. */
-    limiter.UnparkSocketIfEpoch(FD_A, GEN_A, epoch);
-    EXPECT_FALSE(limiter.HasWaiters());
-
-    /* A later release retries the wake-up against a fresh registration. */
-    limiter.ParkSocket(FD_A, GEN_A, 1);
-    g_notify_fail_fd.store(-1);
+    /* No retry: another matching release finds nobody waiting. */
     EXPECT_EQ(limiter.AcquireCredit(1), 1U);
     limiter.ReleaseCredit(1);
-    EXPECT_EQ(g_notify_calls.load(), 2);
+    EXPECT_EQ(g_notify_calls.load(), 1);
+
+    /* The writer comes back and parks again with its parkTime: waiting again at its own node. */
+    const uint64_t lostBefore = limiter.WakeLostRaceCount();
+    const uint64_t secondEpoch = Park(sockA, 1, parkTime);
+    EXPECT_GT(secondEpoch, 0U);
+    EXPECT_NE(secondEpoch, parkEpoch);
+    EXPECT_TRUE(limiter.HasWaiters());
+    EXPECT_EQ(limiter.WakeLostRaceCount(), lostBefore + 1);
+
+    /* The first park epoch is superseded: only the latest parker can drop the registration. */
+    limiter.UnparkSocketIfEpoch(sockA.waiter, parkEpoch);
+    EXPECT_TRUE(limiter.HasWaiters());
+    limiter.UnparkSocketIfEpoch(sockA.waiter, secondEpoch);
     EXPECT_FALSE(limiter.HasWaiters());
 }
 
-/* A failed notify re-inserts the waiter with its demand intact: the next releases keep matching on
- * the real 1MB demand instead of degrading to "any free byte". */
-TEST_F(TestUrmaFcTxCreditLimiter, FailedNotifyPreservesDemand)
+/* A registration whose notify failed is out of the waiting set: later releases do not offer it again,
+ * however well its demand would fit. A fresh park by its socket is served normally. */
+TEST_F(TestUrmaFcTxCreditLimiter, FailedNotifyIsNotRetriedByLaterReleases)
 {
     auto &limiter = UrmaFcTxCreditLimiter::Instance();
     limiter.Init(true, 2 * 1024 * 1024, &NotifyHook);
     EXPECT_EQ(limiter.AcquireCredit(2 * 1024 * 1024), 2 * 1024 * 1024U);
-    limiter.ParkSocket(FD_A, GEN_A, 1024 * 1024);
+    Park(sockA, 1024 * 1024);
     g_notify_fail_fd.store(FD_A);
 
-    limiter.ReleaseCredit(1024 * 1024); /* notify fails: the entry goes back with its 1MB demand */
+    limiter.ReleaseCredit(1024 * 1024); /* woken; the notify fails */
     EXPECT_EQ(g_notify_calls.load(), 1);
-    EXPECT_TRUE(limiter.HasWaiters());
-    g_notify_fail_fd.store(-1); /* a stale "fail" flag must not mask a successful wake later */
+    EXPECT_EQ(sockA.waiter.wantBytes, 1024 * 1024U); /* the node is simply left as it was */
+    g_notify_fail_fd.store(-1);
 
-    EXPECT_EQ(limiter.AcquireCredit(1024 * 1024), 1024 * 1024U);
-    limiter.ReleaseCredit(512 * 1024); /* 512KB free is below the 1MB demand: must not wake */
+    limiter.ReleaseCredit(1024 * 1024); /* the whole window is free, but nobody is waiting */
     EXPECT_EQ(g_notify_calls.load(), 1);
-    EXPECT_TRUE(limiter.HasWaiters());
+    EXPECT_FALSE(limiter.HasWaiters());
 
-    limiter.ReleaseCredit(512 * 1024); /* 1MB free matches the demand again */
+    EXPECT_EQ(limiter.AcquireCredit(2 * 1024 * 1024), 2 * 1024 * 1024U);
+    Park(sockA, 64 * 1024); /* the same node parks again, with a new demand */
+    EXPECT_EQ(sockA.waiter.wantBytes, 64 * 1024U);
+    limiter.ReleaseCredit(64 * 1024);
     EXPECT_EQ(g_notify_calls.load(), 2);
     EXPECT_EQ(g_notify_last_fd.load(), FD_A);
     EXPECT_FALSE(limiter.HasWaiters());
 }
 
-/* A re-park on the same fd replaces the recorded demand: the wake matching uses the latest one,
- * and the stale epoch can no longer remove the newer registration. */
-TEST_F(TestUrmaFcTxCreditLimiter, ReparkOverwritesDemand)
+/* A park on a socket that is already queued refreshes the demand in place: a 64KB retry is served by
+ * a 64KB free. */
+TEST_F(TestUrmaFcTxCreditLimiter, ReparkRefreshesDemandInPlace)
 {
     auto &limiter = UrmaFcTxCreditLimiter::Instance();
     limiter.Init(true, 2 * 1024 * 1024, &NotifyHook);
     EXPECT_EQ(limiter.AcquireCredit(2 * 1024 * 1024), 2 * 1024 * 1024U);
-    const uint64_t first = limiter.ParkSocket(FD_A, GEN_A, 2 * 1024 * 1024);
-    const uint64_t second = limiter.ParkSocket(FD_A, GEN_A, 64 * 1024);
-    EXPECT_NE(first, second);
-    limiter.UnparkSocketIfEpoch(FD_A, GEN_A, first); /* stale epoch: must not drop the new entry */
-    EXPECT_TRUE(limiter.HasWaiters());
+    EXPECT_GT(Park(sockA, 2 * 1024 * 1024), 0U);
+    EXPECT_NE(Park(sockA, 64 * 1024), 0U); /* refreshed: the demand is 64KB now */
+    EXPECT_EQ(limiter.WaitingCount(), 1U);
 
-    limiter.ReleaseCredit(1024 * 1024); /* room for the new 64KB demand, not for the stale 2MB one */
+    limiter.ReleaseCredit(64 * 1024); /* a 64KB free matches the refreshed demand */
     EXPECT_EQ(g_notify_calls.load(), 1);
     EXPECT_EQ(g_notify_last_fd.load(), FD_A);
     EXPECT_FALSE(limiter.HasWaiters());
 }
 
-TEST_F(TestUrmaFcTxCreditLimiter, ReleaseCreditWakesRoundRobinAcrossWaiters)
+/* Arrival order with the head woken first; a woken writer that parks again with its parkTime keeps the head. */
+TEST_F(TestUrmaFcTxCreditLimiter, ReleaseCreditWakesWaitersInArrivalOrder)
 {
     auto &limiter = UrmaFcTxCreditLimiter::Instance();
     constexpr uint64_t kUnit = 1024 * 1024;
     limiter.Init(true, 2 * kUnit, &NotifyHook);
     EXPECT_EQ(limiter.AcquireCredit(2 * kUnit), 2 * kUnit);
-    limiter.ParkSocket(FD_A, GEN_A, kUnit);
-    limiter.ParkSocket(FD_B, GEN_B, kUnit);
+    uint64_t parkTimeA = 0;
+    EXPECT_GT(Park(sockA, kUnit, 0, &parkTimeA), 0U);
+    Park(sockB, kUnit);
 
-    /* First release leaves room for exactly one 1MB batch and starts at the head of the table. */
+    /* First release leaves room for exactly one 1MB batch: the head A is woken. */
     limiter.ReleaseCredit(kUnit);
     EXPECT_EQ(g_notify_calls.load(), 1);
     EXPECT_EQ(g_notify_last_fd.load(), FD_A);
+    EXPECT_EQ(limiter.WaitingCount(), 1U); /* B; A is woken and pending */
 
-    /* Re-park the woken socket and refill the pool so the next release again frees one slot; the
-     * scan must resume after A and therefore wake B instead of A again. */
-    limiter.ParkSocket(FD_A, GEN_A, kUnit);
+    /* A loses the race and parks again with its parkTime: still at the head, ahead of B. */
+    EXPECT_EQ(limiter.AcquireCredit(kUnit), kUnit); /* somebody else took the freed unit */
+    EXPECT_GT(Park(sockA, kUnit, parkTimeA), 0U);
+    limiter.ReleaseCredit(kUnit);
+    EXPECT_EQ(g_notify_calls.load(), 2);
+    EXPECT_EQ(g_notify_last_fd.load(), FD_A);
+
+    /* A parks again WITHOUT the parkTime (a later demand): it joins the tail, so the next round is B's. */
     EXPECT_EQ(limiter.AcquireCredit(kUnit), kUnit);
+    EXPECT_GT(Park(sockA, kUnit), 0U);
+    limiter.ReleaseCredit(kUnit);
+    EXPECT_EQ(g_notify_calls.load(), 3);
+    EXPECT_EQ(g_notify_last_fd.load(), FD_B);
+
+    EXPECT_TRUE(limiter.HasWaiters()); /* A is waiting behind B now */
+}
+
+/* A park on a socket that is still queued keeps its queue position: a retry does not lose seniority. */
+TEST_F(TestUrmaFcTxCreditLimiter, ReparkKeepsQueuePosition)
+{
+    auto &limiter = UrmaFcTxCreditLimiter::Instance();
+    constexpr uint64_t kUnit = 1024 * 1024;
+    limiter.Init(true, 2 * kUnit, &NotifyHook);
+    EXPECT_EQ(limiter.AcquireCredit(2 * kUnit), 2 * kUnit);
+    Park(sockA, kUnit);
+    Park(sockB, kUnit);
+
+    /* A retries while still queued: the entry keeps its place and only takes the new demand. */
+    EXPECT_GT(Park(sockA, 64 * 1024), 0U); /* retry while queued: in place */
+    EXPECT_EQ(limiter.WaitingCount(), 2U);
+
+    limiter.ReleaseCredit(kUnit); /* one unit free: head A (64KB now) fits and is served first */
+    EXPECT_EQ(g_notify_calls.load(), 1);
+    EXPECT_EQ(g_notify_last_fd.load(), FD_A);
+    EXPECT_TRUE(limiter.HasWaiters()); /* B: 1MB - 64KB is below its demand, still queued */
+
+    /* B is next once enough budget has drained for its demand. */
     limiter.ReleaseCredit(kUnit);
     EXPECT_EQ(g_notify_calls.load(), 2);
     EXPECT_EQ(g_notify_last_fd.load(), FD_B);
-
-    EXPECT_TRUE(limiter.HasWaiters()); /* A was re-parked and is still waiting */
+    EXPECT_FALSE(limiter.HasWaiters());
 }
 
-/* A writer that re-parks while its failed notify is in flight keeps the newer registration: the
- * failure handler must not resurrect the stale 1MB demand over the refreshed 64KB one. */
-TEST_F(TestUrmaFcTxCreditLimiter, ReinsertKeepsNewerReparkAfterFailedNotify)
+/* Strict FIFO: an oversize head parks the whole queue behind it until it is served. */
+TEST_F(TestUrmaFcTxCreditLimiter, OversizeHeadBlocksSmallerWaiterUntilPoolEmpties)
+{
+    auto &limiter = UrmaFcTxCreditLimiter::Instance();
+    limiter.Init(true, 100, &NotifyHook);
+    EXPECT_EQ(limiter.AcquireCredit(100), 100U);
+    Park(sockA, 200); /* oversize head */
+    Park(sockB, 50);
+
+    limiter.ReleaseCredit(50); /* 50 free: the 200-byte head does not fit and gates B (50) */
+    EXPECT_EQ(g_notify_calls.load(), 0);
+    EXPECT_TRUE(limiter.HasWaiters());
+
+    limiter.ReleaseCredit(50); /* pool empty: the oversize head gets the whole window */
+    EXPECT_EQ(g_notify_calls.load(), 1);
+    EXPECT_EQ(g_notify_last_fd.load(), FD_A);
+    EXPECT_TRUE(limiter.HasWaiters()); /* B keeps waiting behind the served head */
+
+    /* Drain again: the oversize retry occupies the pool, then releases it, and B's turn comes. */
+    EXPECT_EQ(limiter.AcquireCredit(200), 200U);
+    limiter.ReleaseCredit(200);
+    EXPECT_EQ(g_notify_calls.load(), 2);
+    EXPECT_EQ(g_notify_last_fd.load(), FD_B);
+    EXPECT_FALSE(limiter.HasWaiters());
+}
+
+/* There is no fd-indexed table any more: a registration belongs to the socket that owns the node, so
+ * two sockets that share an fd number (it was reused) are woken independently, each with its own
+ * generation. A negative fd is rejected; fd 0 is legal. */
+TEST_F(TestUrmaFcTxCreditLimiter, RegistrationIsPerSocketNotPerFdNumber)
+{
+    auto &limiter = UrmaFcTxCreditLimiter::Instance();
+    MockSocket reused{FD_A, GEN_A + 1}; /* a later socket on the same fd number */
+    MockSocket zero{0, GEN_B};
+    limiter.Init(true, 256 * 1024, &NotifyHook);
+    EXPECT_EQ(limiter.AcquireCredit(256 * 1024), 256 * 1024U);
+    EXPECT_EQ(limiter.ParkSocket(sockA.waiter, -1, GEN_A, 1), 0U); /* negative fd: rejected */
+    EXPECT_EQ(sockA.waiter.parkEpoch, 0U);
+
+    EXPECT_GT(Park(sockA, 64 * 1024), 0U);
+    EXPECT_GT(Park(reused, 64 * 1024), 0U);
+    EXPECT_EQ(limiter.WaitingCount(), 2U);
+
+    limiter.ReleaseCredit(128 * 1024); /* both fit: two independent wake-ups, in arrival order */
+    EXPECT_EQ(g_notify_calls.load(), 2);
+    EXPECT_EQ(g_notify_seq_fds[0], FD_A);
+    EXPECT_EQ(g_notify_seq_fds[1], FD_A);
+    EXPECT_EQ(g_notify_last_generation.load(), GEN_A + 1);
+    EXPECT_FALSE(limiter.HasWaiters());
+
+    /* A woken registration stays linked until its owner unregisters it, and this owner is a local. */
+    limiter.UnparkSocket(reused.waiter);
+    EXPECT_EQ(reused.waiter.parkEpoch, 0U);
+
+    EXPECT_GT(Park(zero, 1), 0U);
+    limiter.UnparkSocket(zero.waiter);
+    EXPECT_FALSE(limiter.HasWaiters());
+}
+
+/* A writer that re-parks while its notify is in flight keeps the newer registration: the release path
+ * does not touch the node after its unlock, so the stale 1MB demand is never restored over the 64KB one. */
+TEST_F(TestUrmaFcTxCreditLimiter, FailedNotifyKeepsAReparkMadeMeanwhile)
 {
     auto &limiter = UrmaFcTxCreditLimiter::Instance();
     limiter.Init(true, 1024 * 1024, &NotifyHook);
     EXPECT_EQ(limiter.AcquireCredit(1024 * 1024), 1024 * 1024U);
-    limiter.ParkSocket(FD_A, GEN_A, 1024 * 1024);
+    Park(sockA, 1024 * 1024);
     g_notify_fail_fd.store(FD_A);
+    g_notify_repark_owner = &sockA;
     g_notify_mode.store(1); /* the owner re-parks with a 64KB demand, then the notify fails */
 
     limiter.ReleaseCredit(1024 * 1024);
@@ -726,20 +935,352 @@ TEST_F(TestUrmaFcTxCreditLimiter, ReinsertKeepsNewerReparkAfterFailedNotify)
     EXPECT_FALSE(limiter.HasWaiters());
 }
 
-/* A teardown that closes the gate while a failed notify is in flight must not be undone by the
- * failure handler re-inserting the target. */
+/* The gate is closed while a notify is in flight and that notify fails: the failure is only counted,
+ * nothing is put back into the closed gate. */
 TEST_F(TestUrmaFcTxCreditLimiter, FailedNotifyDoesNotRepopulateClosedGate)
 {
     auto &limiter = UrmaFcTxCreditLimiter::Instance();
     limiter.Init(true, 1024 * 1024, &NotifyHook);
     EXPECT_EQ(limiter.AcquireCredit(1024 * 1024), 1024 * 1024U);
-    limiter.ParkSocket(FD_A, GEN_A, 1024 * 1024);
+    Park(sockA, 1024 * 1024);
     g_notify_fail_fd.store(FD_A);
     g_notify_mode.store(2);
 
     limiter.ReleaseCredit(1024 * 1024);
     EXPECT_EQ(g_notify_calls.load(), 1);
     EXPECT_FALSE(limiter.Active());
+    EXPECT_FALSE(limiter.HasWaiters());
+    EXPECT_EQ(sockA.waiter.parkEpoch, 0U); /* handed back unregistered by Deactivate, and left so */
+}
+
+/* The woken head lost the bytes and parks again with its parkTime: back at its old position, not the tail. */
+TEST_F(TestUrmaFcTxCreditLimiter, LostRaceParksBackAtTheSamePosition)
+{
+    auto &limiter = UrmaFcTxCreditLimiter::Instance();
+    constexpr uint64_t kUnit = 1024 * 1024;
+    limiter.Init(true, 2 * kUnit, &NotifyHook);
+    EXPECT_EQ(limiter.AcquireCredit(2 * kUnit), 2 * kUnit);
+    uint64_t parkTimeA = 0;
+    EXPECT_GT(Park(sockA, kUnit, 0, &parkTimeA), 0U);
+    Park(sockB, kUnit);
+    Park(sockC, kUnit);
+    const uint64_t lostBefore = limiter.WakeLostRaceCount();
+
+    limiter.ReleaseCredit(kUnit);
+    EXPECT_EQ(g_notify_last_fd.load(), FD_A);
+    EXPECT_EQ(limiter.WaitingCount(), 2U); /* B and C; A is woken and pending */
+    EXPECT_EQ(limiter.WakeLostRaceCount(), lostBefore);
+
+    EXPECT_EQ(limiter.AcquireCredit(kUnit), kUnit); /* the bytes go to a running writer */
+    uint64_t parkTimeAgain = 0;
+    EXPECT_GT(Park(sockA, kUnit, parkTimeA, &parkTimeAgain), 0U);
+    EXPECT_EQ(parkTimeAgain, parkTimeA); /* the first-park age of the registration is kept */
+    EXPECT_EQ(limiter.WaitingCount(), 3U);
+    EXPECT_EQ(limiter.WakeLostRaceCount(), lostBefore + 1);
+
+    limiter.ReleaseCredit(kUnit);
+    EXPECT_EQ(g_notify_calls.load(), 2);
+    EXPECT_EQ(g_notify_last_fd.load(), FD_A); /* still ahead of B and C */
+}
+
+/* A woken registration does not hold the queue: the next release serves the next queued waiter. */
+TEST_F(TestUrmaFcTxCreditLimiter, WokenWaiterDoesNotBlockThoseBehind)
+{
+    auto &limiter = UrmaFcTxCreditLimiter::Instance();
+    constexpr uint64_t kUnit = 1024 * 1024;
+    limiter.Init(true, 2 * kUnit, &NotifyHook);
+    EXPECT_EQ(limiter.AcquireCredit(2 * kUnit), 2 * kUnit);
+    const uint64_t parkEpochA = Park(sockA, kUnit);
+    Park(sockB, kUnit);
+
+    limiter.ReleaseCredit(kUnit);
+    EXPECT_EQ(g_notify_last_fd.load(), FD_A); /* A is woken; its writer has not run yet */
+
+    EXPECT_EQ(limiter.AcquireCredit(kUnit), kUnit); /* A's writer takes the bytes */
+    limiter.ReleaseCredit(kUnit);                   /* a second release: the turn of B */
+    EXPECT_EQ(g_notify_calls.load(), 2);
+    EXPECT_EQ(g_notify_last_fd.load(), FD_B);
+    EXPECT_EQ(limiter.WaitingCount(), 0U); /* both woken, none queued */
+
+    limiter.UnparkSocketIfEpoch(sockA.waiter, parkEpochA); /* A's writer drops its registration */
+    EXPECT_EQ(limiter.WakeLostRaceCount(), 0U);            /* nobody lost a race here */
+}
+
+/* The hook fails for a socket that is gone. Its registration is woken and then left alone: it does not
+ * take a second turn in front of the waiters behind it, and it leaves with its socket. */
+TEST_F(TestUrmaFcTxCreditLimiter, FailedNotifyLeavesTheNextWaiterNext)
+{
+    auto &limiter = UrmaFcTxCreditLimiter::Instance();
+    constexpr uint64_t kUnit = 1024 * 1024;
+    limiter.Init(true, 2 * kUnit, &NotifyHook);
+    EXPECT_EQ(limiter.AcquireCredit(2 * kUnit), 2 * kUnit);
+    Park(sockA, kUnit); /* its socket closes while this is queued */
+    Park(sockB, kUnit);
+    g_notify_fail_fd.store(FD_A);
+    const uint64_t droppedBefore = limiter.WakeDroppedCount();
+
+    limiter.ReleaseCredit(kUnit); /* A is woken, the notify fails: A is not queued again */
+    EXPECT_EQ(g_notify_calls.load(), 1);
+    EXPECT_EQ(limiter.WaitingCount(), 1U); /* B alone */
+    EXPECT_EQ(limiter.WakeDroppedCount(), droppedBefore + 1);
+
+    EXPECT_EQ(limiter.AcquireCredit(kUnit), kUnit);
+    limiter.ReleaseCredit(kUnit);
+    EXPECT_EQ(g_notify_calls.load(), 2);
+    EXPECT_EQ(g_notify_last_fd.load(), FD_B); /* no second attempt on A */
+    EXPECT_FALSE(limiter.HasWaiters());
+
+    /* A's node is still linked (woken) until its socket unregisters it. */
+    EXPECT_NE(sockA.waiter.parkEpoch, 0U);
+    limiter.UnparkSocket(sockA.waiter);
+    EXPECT_EQ(sockA.waiter.parkEpoch, 0U);
+}
+
+/* Only queued registrations are waiting: a woken one is not handed to the idle reclaim. */
+TEST_F(TestUrmaFcTxCreditLimiter, CollectIdleWaitersSkipsWokenRegistrations)
+{
+    auto &limiter = UrmaFcTxCreditLimiter::Instance();
+    limiter.Init(true, 2, &NotifyHook);
+    EXPECT_EQ(limiter.AcquireCredit(2), 2U);
+    Park(sockA, 1);
+    Park(sockB, 1);
+    limiter.ReleaseCredit(1); /* one unit free: A alone is woken; B stays queued */
+    EXPECT_EQ(limiter.WaitingCount(), 1U);
+
+    std::vector<std::tuple<int, uint64_t, uint64_t>> idle;
+    limiter.CollectIdleWaiters(0, idle);
+    ASSERT_EQ(idle.size(), 1U);
+    EXPECT_EQ(std::get<0>(idle[0]), FD_B);
+    limiter.UnparkSocket(sockA.waiter);
+    limiter.UnparkSocket(sockB.waiter);
+}
+
+/* A young queue is not reported; a head past the threshold is reported once per second. */
+TEST_F(TestUrmaFcTxCreditLimiter, StuckWaitIsReportedOncePerSecond)
+{
+    auto &limiter = UrmaFcTxCreditLimiter::Instance();
+    limiter.Init(true, 10, &NotifyHook);
+    Park(sockA, 1);
+    Park(sockB, 1);
+    const uint64_t reports = limiter.StuckReportCount();
+    const uint64_t now = SteadyNowNs();
+
+    limiter.ReportStuckWaiters(now); /* young queue: quiet */
+    EXPECT_EQ(limiter.StuckReportCount(), reports);
+    const uint64_t later = now + 2ULL * 1000 * 1000 * 1000;
+    limiter.ReportStuckWaiters(later); /* the head has waited 2s: reported */
+    EXPECT_EQ(limiter.StuckReportCount(), reports + 1);
+    limiter.ReportStuckWaiters(later + 100ULL * 1000 * 1000); /* inside the interval: quiet */
+    EXPECT_EQ(limiter.StuckReportCount(), reports + 1);
+    limiter.ReportStuckWaiters(later + 1100ULL * 1000 * 1000);
+    EXPECT_EQ(limiter.StuckReportCount(), reports + 2);
+
+    EXPECT_GT(limiter.OldestWaitNs(), 0U);
+    limiter.UnparkSocket(sockA.waiter);
+    limiter.UnparkSocket(sockB.waiter);
+    EXPECT_EQ(limiter.OldestWaitNs(), 0U);
+    limiter.ReportStuckWaiters(later + 3ULL * 1000 * 1000 * 1000); /* empty queue: quiet */
+    EXPECT_EQ(limiter.StuckReportCount(), reports + 2);
+}
+
+/* Writers park, are woken, retry and give up on shared fds: afterwards no registration is left. */
+TEST_F(TestUrmaFcTxCreditLimiter, ConcurrentParkWakeAndRetryLeaveNoRegistrationBehind)
+{
+    auto &limiter = UrmaFcTxCreditLimiter::Instance();
+    constexpr uint64_t kUnit = 1024;
+    constexpr int kFds = 24;
+    constexpr int kThreads = 8;
+    constexpr int kRounds = 4000;
+    limiter.Init(true, 8 * kUnit, &NotifyHook);
+
+    /* One mock socket per fd number, each owning its registration like a real UrmaSocket. */
+    std::vector<std::unique_ptr<MockSocket>> sockets;
+    for (int i = 0; i < kFds; ++i) {
+        sockets.push_back(std::make_unique<MockSocket>(MockSocket{3000 + i, 5}));
+    }
+    std::vector<std::thread> threads;
+    for (int t = 0; t < kThreads; ++t) {
+        threads.emplace_back([&sockets, t]() {
+            auto &lim = UrmaFcTxCreditLimiter::Instance();
+            uint64_t held = 0;
+            for (int r = 0; r < kRounds; ++r) {
+                MockSocket &sock = *sockets[static_cast<size_t>((t * 7 + r * 5) % kFds)];
+                uint64_t parkTime = 0;
+                if (lim.AcquireCredit(kUnit) != 0) {
+                    held += kUnit;
+                } else {
+                    const uint64_t parkEpoch =
+                        lim.ParkSocket(sock.waiter, sock.fd, sock.generation, kUnit, 0, &parkTime);
+                    if (lim.AcquireCredit(kUnit) != 0) {
+                        held += kUnit;
+                        lim.UnparkSocketIfEpoch(sock.waiter, parkEpoch);
+                    } else if ((r & 1) != 0) {
+                        /* the woken writer loses the race and parks again with its parkTime */
+                        lim.ParkSocket(sock.waiter, sock.fd, sock.generation, kUnit, parkTime);
+                    }
+                }
+                if (held >= 4 * kUnit) {
+                    const uint64_t released = lim.ReleaseCredit(held);
+                    held -= released;
+                }
+            }
+            lim.ReleaseCredit(held);
+        });
+    }
+    for (auto &th : threads) {
+        th.join();
+    }
+    for (auto &socket : sockets) {
+        limiter.UnparkSocket(socket->waiter); /* the close path of every socket */
+    }
+    EXPECT_EQ(limiter.WaitingCount(), 0U);
+    EXPECT_EQ(limiter.OutstandingBytes(), 0U);
+    EXPECT_EQ(limiter.AcquireCredit(8 * kUnit), 8 * kUnit); /* the whole window is available */
+}
+
+/* Sockets come and go on several threads while releases wake the queue: every node leaves with its
+ * socket. Each socket gets a storage of its own, which stays poisoned until the case ends, so a
+ * queue that still led to any of them would read 0xEE fields once the threads are done and a fresh
+ * waiter is served. */
+TEST_F(TestUrmaFcTxCreditLimiter, ConcurrentSocketsComeAndGoWhileReleasesWake)
+{
+    auto &limiter = UrmaFcTxCreditLimiter::Instance();
+    constexpr uint64_t kUnit = 64 * 1024;
+    limiter.Init(true, 4 * kUnit, &CountingNotifyHook);
+    std::vector<std::thread> threads;
+    for (int t = 0; t < kConcurrentThreads; ++t) {
+        threads.emplace_back([&limiter, t]() {
+            std::vector<std::unique_ptr<OwnerSlot>> graves;
+            graves.reserve(kConcurrentPerThread);
+            for (int i = 0; i < kConcurrentPerThread; ++i) {
+                const int fd = kConcurrentFdBase + t * kConcurrentPerThread + i;
+                graves.push_back(std::make_unique<OwnerSlot>());
+                OwnerSlot &slot = *graves.back();
+                UrmaSocket *owner = slot.Make(fd);
+                const uint64_t parkEpoch =
+                    limiter.ParkSocket(owner->TxCredit().waiter, fd, owner->SockGeneration(), kUnit);
+                if ((i & 1) == 0 && limiter.AcquireCredit(kUnit) == kUnit) {
+                    /* every other writer tries its luck at once; when it is served its registration
+                     * ends here and the unit goes back */
+                    limiter.UnparkSocketIfEpoch(owner->TxCredit().waiter, parkEpoch);
+                    limiter.ReleaseCredit(kUnit);
+                }
+                /* the others, served or not, are still parked when the socket goes away below */
+                slot.Destroy(); /* ~UrmaSocket(): UnInitialize() unregisters, then the storage is poisoned */
+            }
+        });
+    }
+    for (auto &th : threads) {
+        th.join();
+    }
+    EXPECT_EQ(g_notify_foreign_fds.load(), 0); /* no wake-up reached a node that is gone */
+    EXPECT_EQ(limiter.WaitingCount(), 0U);
+    EXPECT_EQ(limiter.OutstandingBytes(), 0U);
+    EXPECT_EQ(limiter.AcquireCredit(4 * kUnit), 4 * kUnit);
+
+    /* A fresh waiter is served alone: no node of a socket that is gone is in the queue any more. */
+    const int callsBefore = g_notify_calls.load();
+    Park(sockB, kUnit);
+    limiter.ReleaseCredit(kUnit);
+    EXPECT_EQ(g_notify_calls.load() - callsBefore, 1);
+    EXPECT_EQ(g_notify_last_fd.load(), FD_B);
+    limiter.UnparkSocket(sockB.waiter);
+    limiter.ReleaseCredit(3 * kUnit);
+    EXPECT_EQ(limiter.AcquireCredit(4 * kUnit), 4 * kUnit);
+}
+
+/* The node lives in its socket. A socket that is destroyed, queued or woken or inside its own notify,
+ * takes its node out of the queue and the release path does not reach for it afterwards. */
+TEST_F(TestUrmaFcTxCreditLimiter, DestroyedSocketLeavesNoNodeBehind)
+{
+    auto &limiter = UrmaFcTxCreditLimiter::Instance();
+    constexpr uint64_t kUnit = 1024 * 1024;
+    limiter.Init(true, 2 * kUnit, &NotifyHook);
+    OwnerSlot slot;
+    UrmaSocket *owner = nullptr;
+
+    /* destroyed while queued: the waiter behind it is the one the release wakes */
+    EXPECT_EQ(limiter.AcquireCredit(2 * kUnit), 2 * kUnit);
+    owner = slot.Make(FD_A);
+    EXPECT_GT(limiter.ParkSocket(owner->TxCredit().waiter, FD_A, owner->SockGeneration(), kUnit), 0U);
+    Park(sockB, kUnit);
+    slot.Destroy();
+    EXPECT_EQ(limiter.WaitingCount(), 1U);
+    limiter.ReleaseCredit(kUnit);
+    EXPECT_EQ(g_notify_calls.load(), 1);
+    EXPECT_EQ(g_notify_last_fd.load(), FD_B);
+    EXPECT_FALSE(limiter.HasWaiters());
+
+    /* destroyed while woken: its node is still linked, though not waiting */
+    EXPECT_EQ(limiter.AcquireCredit(kUnit), kUnit);
+    owner = slot.Make(FD_A);
+    EXPECT_GT(limiter.ParkSocket(owner->TxCredit().waiter, FD_A, owner->SockGeneration(), kUnit), 0U);
+    Park(sockB, kUnit);
+    g_notify_fail_fd.store(FD_A);
+    limiter.ReleaseCredit(kUnit);
+    g_notify_fail_fd.store(-1);
+    EXPECT_EQ(g_notify_calls.load(), 2);
+    EXPECT_EQ(limiter.WaitingCount(), 1U);
+    slot.Destroy();
+    EXPECT_EQ(limiter.AcquireCredit(kUnit), kUnit);
+    limiter.ReleaseCredit(kUnit);
+    EXPECT_EQ(g_notify_calls.load(), 3);
+    EXPECT_EQ(g_notify_last_fd.load(), FD_B);
+    EXPECT_FALSE(limiter.HasWaiters());
+
+    /* destroyed inside its own notify: the release path is in flight and must not touch the node */
+    EXPECT_EQ(limiter.AcquireCredit(kUnit), kUnit);
+    owner = slot.Make(FD_A);
+    EXPECT_GT(limiter.ParkSocket(owner->TxCredit().waiter, FD_A, owner->SockGeneration(), kUnit), 0U);
+    Park(sockB, kUnit);
+    g_notify_destroy_slot = &slot;
+    g_notify_mode.store(3);
+    g_notify_fail_fd.store(FD_A);
+    const uint64_t droppedBefore = limiter.WakeDroppedCount();
+    limiter.ReleaseCredit(kUnit);
+    g_notify_destroy_slot = nullptr;
+    g_notify_fail_fd.store(-1);
+    EXPECT_EQ(g_notify_calls.load(), 4);
+    EXPECT_EQ(limiter.WaitingCount(), 1U);
+    EXPECT_EQ(limiter.WakeDroppedCount(), droppedBefore + 1);
+    EXPECT_EQ(limiter.AcquireCredit(kUnit), kUnit);
+    limiter.ReleaseCredit(kUnit);
+    EXPECT_EQ(g_notify_calls.load(), 5);
+    EXPECT_EQ(g_notify_last_fd.load(), FD_B);
+    EXPECT_FALSE(limiter.HasWaiters());
+    limiter.ReleaseCredit(kUnit); /* the unit taken ahead of the last wake goes back */
+
+    EXPECT_EQ(limiter.AcquireCredit(2 * kUnit), 2 * kUnit); /* nothing is held for a socket that is gone */
+}
+
+/* The nodes live in the sockets: teardown must hand every one of them back unregistered, queued or
+ * woken, so that a later park on the same socket starts clean. */
+TEST_F(TestUrmaFcTxCreditLimiter, DeactivateUnregistersEveryWaiterNode)
+{
+    auto &limiter = UrmaFcTxCreditLimiter::Instance();
+    limiter.Init(true, 2, &NotifyHook);
+    EXPECT_EQ(limiter.AcquireCredit(2), 2U);
+    Park(sockA, 1);
+    Park(sockB, 1);
+    limiter.ReleaseCredit(1); /* A is woken, B stays queued */
+    EXPECT_FALSE(sockA.waiter.queued);
+    EXPECT_TRUE(sockB.waiter.queued);
+
+    limiter.Deactivate();
+    EXPECT_FALSE(limiter.HasWaiters());
+    EXPECT_EQ(sockA.waiter.parkEpoch, 0U);
+    EXPECT_EQ(sockB.waiter.parkEpoch, 0U);
+    EXPECT_EQ(sockA.waiter.prev, nullptr);
+    EXPECT_EQ(sockA.waiter.next, nullptr);
+    EXPECT_EQ(sockB.waiter.prev, nullptr);
+    EXPECT_EQ(sockB.waiter.next, nullptr);
+
+    limiter.Init(true, 2, &NotifyHook);
+    EXPECT_EQ(limiter.AcquireCredit(2), 2U);
+    Park(sockB, 1);
+    limiter.ReleaseCredit(1);
+    EXPECT_EQ(g_notify_calls.load(), 2);      /* the first one was A's */
+    EXPECT_EQ(g_notify_last_fd.load(), FD_B); /* A's old node is no longer in the queue */
     EXPECT_FALSE(limiter.HasWaiters());
 }
 
@@ -748,13 +1289,13 @@ TEST_F(TestUrmaFcTxCreditLimiter, DeactivateGrantsEverythingAndClearsWaiters)
     auto &limiter = UrmaFcTxCreditLimiter::Instance();
     limiter.Init(true, 1, &NotifyHook);
     EXPECT_EQ(limiter.AcquireCredit(1), 1U);
-    limiter.ParkSocket(FD_A, GEN_A, 1);
+    Park(sockA, 1);
 
     limiter.Deactivate();
     EXPECT_FALSE(limiter.Active());
     EXPECT_FALSE(limiter.HasWaiters()); /* teardown drops the wait table */
     EXPECT_EQ(limiter.AcquireCredit(1000), 1000U);
-    EXPECT_EQ(limiter.ParkSocket(FD_A, GEN_A, 1), 0U);
+    EXPECT_EQ(Park(sockA, 1), 0U);
     limiter.ReleaseCredit(1); /* closed gate: no accounting, no notify */
     EXPECT_EQ(g_notify_calls.load(), 0);
 }

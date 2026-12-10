@@ -12,6 +12,7 @@
 #define UBS_COMM_URMA_FC_COMMON_H
 
 #include <atomic>
+#include <cstdint>
 
 namespace ock {
 namespace ubs {
@@ -57,6 +58,24 @@ protected:
 
     bool enabled_{false};
     std::atomic<bool> active_{false};
+};
+
+/*
+ * One TX-credit wait registration, embedded in its socket (UrmaSocket::tx_credit_.waiter).
+ *
+ * While it is registered (parkEpoch != 0) UrmaFcTxCreditLimiter links it into its wait queue and
+ * guards every field with its mutex_. The node lives as long as the socket: the socket must call
+ * UrmaFcTxCreditLimiter::UnparkSocket before its memory goes away.
+ */
+struct UrmaTxCreditWaiter {
+    uint64_t parkEpoch{0}; /* token of the registration; 0 = not registered */
+    uint64_t wantBytes{0}; /* demand of the parked batch; drives the wake matching */
+    uint64_t parkTime{0};  /* first park of this registration, in ns: its age in the queue */
+    uint64_t sockGeneration{0};
+    int32_t fd{-1};                    /* for the notify hook and the logs; never used to find the registration */
+    bool queued{false};                /* waiting for a wake-up; false = woken, its writer has not answered */
+    UrmaTxCreditWaiter *prev{nullptr}; /* queue links, valid while registered */
+    UrmaTxCreditWaiter *next{nullptr};
 };
 
 } // namespace urma
