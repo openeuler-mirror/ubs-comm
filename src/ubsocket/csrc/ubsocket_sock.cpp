@@ -85,7 +85,7 @@ UBS_API int UB_API_WRAP(socket)(int domain, int type, int protocol)
         return -1;
     }
     if (useUb) {
-        int event_fd = CreateHighEventFd();
+        int event_fd = CreateEventFd();
         if (event_fd < 0) {
             const int savedErrno = errno;
             UBS_VLOG_ERR("eventfd create failed, errno: %d, errmsg: %s\n", savedErrno, Func::Error2Str(savedErrno));

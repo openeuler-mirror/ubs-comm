@@ -329,7 +329,7 @@ Result Acceptor::DoAccept(int new_fd, const struct sockaddr *peer_addr)
 {
     PROF_START(CORE_ACCEPT);
     Result ret = UBS_OK;
-    int event_fd = CreateHighEventFd();
+    int event_fd = CreateEventFd();
     if (event_fd < 0) {
         UBS_SLOG_ERR("eventfd create failed and accept cannot complete; check fd limits. ( "
                      << "ret=" << event_fd << ", errno=" << errno << ", errmsg=" << Func::Error2Str(errno) << " )");

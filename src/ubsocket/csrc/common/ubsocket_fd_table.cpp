@@ -23,6 +23,13 @@
 namespace ock {
 namespace ubs {
 
+namespace {
+constexpr rlim_t HIGH_EVENT_FD_SOFT_LIMIT_THRESHOLD = 1UL << 19;
+constexpr unsigned long HIGH_EVENT_FD_MIN = FD_CAPACITY_HARD_LIMIT;
+/* Set during fd table initialization before starting eventfd users. */
+bool g_use_high_event_fd = false;
+} // namespace
+
 uint32_t ClampFdTableTarget(uint32_t want, uint64_t rlim_cur) noexcept
 {
     if (want == 0 || rlim_cur == 0) {
@@ -35,15 +42,18 @@ uint32_t ClampFdTableTarget(uint32_t want, uint64_t rlim_cur) noexcept
     return want;
 }
 
-uint32_t PreExpandFdTable(uint32_t want) noexcept
+uint32_t InitFdTable(uint32_t want) noexcept
 {
+    struct rlimit limit {};
+    const bool hasSoftLimit = getrlimit(RLIMIT_NOFILE, &limit) == 0;
+    g_use_high_event_fd = hasSoftLimit && limit.rlim_cur > HIGH_EVENT_FD_SOFT_LIMIT_THRESHOLD;
+
     if (want == 0) {
         return 0;
     }
-    struct rlimit rl {};
     uint64_t soft = 0;
-    if (getrlimit(RLIMIT_NOFILE, &rl) == 0 && rl.rlim_cur != RLIM_INFINITY) {
-        soft = static_cast<uint64_t>(rl.rlim_cur);
+    if (hasSoftLimit && limit.rlim_cur != RLIM_INFINITY) {
+        soft = static_cast<uint64_t>(limit.rlim_cur);
     }
     const uint32_t target = ClampFdTableTarget(want, soft);
     if (target == 0) {
@@ -72,15 +82,14 @@ uint32_t PreExpandFdTable(uint32_t want) noexcept
     return done;
 }
 
-int CreateHighEventFd() noexcept
+int CreateEventFd() noexcept
 {
-    const int minFd = static_cast<int>(FD_CAPACITY_HARD_LIMIT);
     const int fd = LibcApi::eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC);
-    if (fd < 0 || fd >= minFd) {
+    if (fd < 0 || !g_use_high_event_fd || fd >= static_cast<int>(HIGH_EVENT_FD_MIN)) {
         return fd;
     }
 
-    const int highFd = LibcApi::fcntl(fd, F_DUPFD_CLOEXEC, static_cast<unsigned long>(minFd));
+    const int highFd = LibcApi::fcntl(fd, F_DUPFD_CLOEXEC, HIGH_EVENT_FD_MIN);
     const int savedErrno = errno;
     (void)LibcApi::close(fd);
     if (highFd < 0) {

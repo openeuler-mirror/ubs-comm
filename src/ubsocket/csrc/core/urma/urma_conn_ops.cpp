@@ -605,7 +605,7 @@ bool UrmaConnOps::EnsureSocketCreated()
 
     SocketPtr created;
     Result ret = SocketBase::Create(fd_, SocketProtocol::URMA, created);
-    int event_fd = (ret == UBS_OK) ? CreateHighEventFd() : -1;
+    int event_fd = (ret == UBS_OK) ? CreateEventFd() : -1;
     if (ret != UBS_OK) {
         UBS_SLOG_ERR("UrmaConnOps failed to create the URMA socket wrapper for this accepted fd, so negotiate cannot "
                      "continue on the URMA path. ( "

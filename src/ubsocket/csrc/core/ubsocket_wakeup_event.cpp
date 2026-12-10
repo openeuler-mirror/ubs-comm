@@ -31,7 +31,7 @@ int UbsocketWakeupEvent::Initialize(int epollFd)
         return 0;
     }
 
-    int fd = CreateHighEventFd();
+    int fd = CreateEventFd();
     if (UNLIKELY(fd < 0)) {
         UBS_VLOG_ERR("UbsocketWakeupEvent: create ready event fd failed: %d : %s\n", errno, strerror(errno));
         return -1;

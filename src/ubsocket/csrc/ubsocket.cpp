@@ -169,9 +169,10 @@ UBS_API int ubsocket_init(u_init_options_t *options)
         return -1;
     }
 
-    /* fd 表预扩容：必须排在下面所有会打开 fd、会起线程的步骤之前——进程此刻若还是单线程，扩容是微秒级；
+    /* 初始化 eventfd 分配策略并预扩容 fd 表：必须排在下面所有会打开 fd、会起线程的步骤之前。
+     * 进程此刻若还是单线程，扩容是微秒级；
      * 即便已是多线程也只等一次 RCU 宽限期，后面 urma 初始化和建链期间不再扩容。失败只告警，不影响初始化。 */
-    (void)PreExpandFdTable(GlobalSetting::UBS_PRE_ALLOC_SYSTEM_FD_NUM);
+    (void)InitFdTable(GlobalSetting::UBS_PRE_ALLOC_SYSTEM_FD_NUM);
 
     /* step2: load under api */
     UBS_VLOG_DEBUG("load under api");

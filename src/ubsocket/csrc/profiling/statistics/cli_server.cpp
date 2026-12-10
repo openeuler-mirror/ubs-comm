@@ -159,7 +159,7 @@ int CLIServer::InternalEpollEnable()
         return -1;
     }
 
-    wakeup_fd_ = CreateHighEventFd();
+    wakeup_fd_ = CreateEventFd();
     if (wakeup_fd_ < 0) {
         UBS_VLOG_ERR("Failed to create wakeup event file descriptor");
         return -1;
