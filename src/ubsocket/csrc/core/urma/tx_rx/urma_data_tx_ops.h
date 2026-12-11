@@ -15,7 +15,6 @@
 #include <vector>
 
 #include "core/ubsocket_data_tx.h"
-#include "fc/urma_fc_tx_credit_limiter.h"
 #include "iobuf/expand_allocator/ubsocket_alloc_fixed_size.h"
 #include "iobuf/ubsocket_iobuf.h"
 #include "urma_data_tx_plan.h"

@@ -1791,7 +1791,7 @@ TEST_F(UrmaTxOpsTest, WriteV_TxFc_ReleasesWakeParkedWritersInArrivalOrder)
     EXPECT_EQ(1U, limiter.WaitingCount());
     EXPECT_EQ(static_cast<ssize_t>(4096), WriteDescriptor(secondTx, second, iov2, secondSlots));
     EXPECT_EQ(4096U, limiter.OutstandingBytes());
-    EXPECT_EQ(0U, secondUrma->TxCredit().HeldParkTime()); /* its parkTime ended with the grant */
+    EXPECT_EQ(0U, secondUrma->FcTxCredit().HeldParkTime()); /* its parkTime ended with the grant */
 
     /* the next repayment wakes the third writer */
     AckPosted(secondUrma, secondSlots);
@@ -1799,7 +1799,7 @@ TEST_F(UrmaTxOpsTest, WriteV_TxFc_ReleasesWakeParkedWritersInArrivalOrder)
     EXPECT_EQ(THIRD_FD, g_txFcWokenFds[1]);
     EXPECT_EQ(0U, limiter.WaitingCount());
     EXPECT_EQ(static_cast<ssize_t>(4096), WriteDescriptor(thirdTx, third, iov3, thirdSlots));
-    EXPECT_EQ(0U, thirdUrma->TxCredit().HeldParkTime());
+    EXPECT_EQ(0U, thirdUrma->FcTxCredit().HeldParkTime());
     AckPosted(thirdUrma, thirdSlots);
     EXPECT_EQ(0U, limiter.OutstandingBytes());
     EXPECT_EQ(4096U, limiter.AcquireCredit(4096));
@@ -1895,4 +1895,402 @@ TEST_F(UrmaTxOpsTest, WriteV_TxFc_DestroyedParkedSocketLeavesNoWaiterBehind)
     AckPosted(fourthUrma, fourthSlots);
     EXPECT_EQ(0U, limiter.OutstandingBytes());
     EXPECT_EQ(4096U, limiter.AcquireCredit(4096));
+}
+
+/* Per-connection share: one socket holds at most its share even while the process budget has room
+ * left, so a busy connection cannot starve the others. The share is checked before the pool, so a
+ * denial leaves the pool untouched and the socket holds no reservation. */
+TEST_F(UrmaTxOpsTest, WriteV_TxFc_PerConnectionShareLeavesRoomForOtherConnections)
+{
+    const uint64_t savedShare = UrmaSetting::UBS_FC_TX_CREDIT_PER_CONN_BYTES;
+    UrmaSetting::UBS_FC_TX_CREDIT_PER_CONN_BYTES = 8192;
+    auto restoreShare = MakeScopeExit([savedShare] { UrmaSetting::UBS_FC_TX_CREDIT_PER_CONN_BYTES = savedShare; });
+    auto &limiter = UrmaFcTxCreditLimiter::Instance();
+    limiter.Init(true, 16384, MockTxFcNotify);
+    UrmaApi::urma_post_jetty_send_wr_ptr = MockPostSendWrRecordSlots;
+
+    UrmaTxOps greedyTx(WAITER_FD);
+    UrmaTxOps otherTx(DENIER_FD);
+    auto greedy = MakeRegisteredSocket(WAITER_FD, g_ringWaiter);
+    auto other = MakeRegisteredSocket(DENIER_FD, g_ringDenier);
+    auto greedyUrma = RefConvert<Socket, UrmaSocket>(greedy);
+    auto otherUrma = RefConvert<Socket, UrmaSocket>(other);
+
+    char *data1 = AllocIoBlock();
+    char *data2 = AllocIoBlock();
+    char *data3 = AllocIoBlock();
+    char *data4 = AllocIoBlock();
+    memset(data1, 'i', 4096);
+    memset(data2, 'j', 4096);
+    memset(data3, 'k', 4096);
+    memset(data4, 'l', 4096);
+    struct iovec iov1[1] = {{data1, 4096}};
+    struct iovec iov2[1] = {{data2, 4096}};
+    struct iovec iov3[1] = {{data3, 4096}};
+    struct iovec iov4[1] = {{data4, 4096}};
+    std::vector<PostedSlot> greedySlots;
+    std::vector<PostedSlot> otherSlots;
+
+    /* two descriptors fill the share while the pool still has half its budget */
+    EXPECT_EQ(static_cast<ssize_t>(4096), WriteDescriptor(greedyTx, greedy, iov1, greedySlots));
+    EXPECT_EQ(static_cast<ssize_t>(4096), WriteDescriptor(greedyTx, greedy, iov2, greedySlots));
+    EXPECT_EQ(8192U, limiter.OutstandingBytes());
+    errno = 0;
+    EXPECT_EQ(-1, WriteDescriptor(greedyTx, greedy, iov3, greedySlots));
+    EXPECT_EQ(EAGAIN, errno);
+    EXPECT_EQ(8192U, limiter.OutstandingBytes());               /* refused before the pool was asked */
+    EXPECT_EQ(8192U, greedyUrma->FcTxCredit().inflightCredit.load()); /* no reservation left behind */
+
+    /* another connection still gets its own share */
+    EXPECT_EQ(static_cast<ssize_t>(4096), WriteDescriptor(otherTx, other, iov4, otherSlots));
+    EXPECT_EQ(12288U, limiter.OutstandingBytes());
+
+    /* the greedy writer's own ack frees its share and the pool bytes */
+    AckPosted(greedyUrma, greedySlots);
+    greedySlots.clear();
+    EXPECT_EQ(4096U, limiter.OutstandingBytes());
+    EXPECT_EQ(static_cast<ssize_t>(4096), WriteDescriptor(greedyTx, greedy, iov3, greedySlots));
+    EXPECT_EQ(8192U, limiter.OutstandingBytes());
+
+    AckPosted(greedyUrma, greedySlots);
+    AckPosted(otherUrma, otherSlots);
+    EXPECT_EQ(0U, limiter.OutstandingBytes());
+    EXPECT_EQ(16384U, limiter.AcquireCredit(16384));
+}
+
+/* A message larger than the share passes only while its connection has nothing in flight: it is a
+ * single un-acked batch, not a second one stacked on top. */
+TEST_F(UrmaTxOpsTest, WriteV_TxFc_OversizeBatchPassesOnlyOnAnIdleConnection)
+{
+    const uint64_t savedShare = UrmaSetting::UBS_FC_TX_CREDIT_PER_CONN_BYTES;
+    UrmaSetting::UBS_FC_TX_CREDIT_PER_CONN_BYTES = 2048;
+    auto restoreShare = MakeScopeExit([savedShare] { UrmaSetting::UBS_FC_TX_CREDIT_PER_CONN_BYTES = savedShare; });
+    auto &limiter = UrmaFcTxCreditLimiter::Instance();
+    limiter.Init(true, 16384, MockTxFcNotify);
+    UrmaApi::urma_post_jetty_send_wr_ptr = MockPostSendWrRecordSlots;
+
+    UrmaTxOps tx(WAITER_FD);
+    auto sock = MakeRegisteredSocket(WAITER_FD, g_ringWaiter);
+    auto urmaSock = RefConvert<Socket, UrmaSocket>(sock);
+
+    char *data1 = AllocIoBlock();
+    char *data2 = AllocIoBlock();
+    memset(data1, 'm', 4096);
+    memset(data2, 'n', 4096);
+    struct iovec iov1[1] = {{data1, 4096}};
+    struct iovec iov2[1] = {{data2, 4096}};
+    std::vector<PostedSlot> slots;
+
+    /* 4096 > 2048, but the connection is idle: the batch goes through */
+    EXPECT_EQ(static_cast<ssize_t>(4096), WriteDescriptor(tx, sock, iov1, slots));
+    EXPECT_EQ(4096U, limiter.OutstandingBytes());
+    errno = 0;
+    EXPECT_EQ(-1, WriteDescriptor(tx, sock, iov2, slots));
+    EXPECT_EQ(EAGAIN, errno);
+    EXPECT_EQ(4096U, limiter.OutstandingBytes());
+    EXPECT_EQ(4096U, urmaSock->FcTxCredit().inflightCredit.load());
+
+    /* its ack makes the connection idle again, and the next batch passes the same way */
+    AckPosted(urmaSock, slots);
+    slots.clear();
+    EXPECT_EQ(0U, limiter.OutstandingBytes());
+    EXPECT_EQ(static_cast<ssize_t>(4096), WriteDescriptor(tx, sock, iov2, slots));
+    AckPosted(urmaSock, slots);
+    EXPECT_EQ(0U, limiter.OutstandingBytes());
+    EXPECT_EQ(16384U, limiter.AcquireCredit(16384));
+}
+
+/* The ack timeout watches connections of both ends. When it breaks a dead peer's connection it
+ * returns that connection's TX credit on the spot, which otherwise only a later failed write would
+ * do. The dead connection is a connect socket in one run and an accept socket in the other. */
+class UrmaTxOpsAckTimeoutTest
+    : public UrmaTxOpsTest
+    , public ::testing::WithParamInterface<SocketCreateType> {};
+
+TEST_P(UrmaTxOpsAckTimeoutTest, WriteV_TxFc_AckTimeoutReleasesTheDeadPeersCredit)
+{
+    const auto savedAckTimeout = UrmaSetting::UBS_TX_ACK_TIMEOUT_MS;
+    auto restoreAckTimeout = MakeScopeExit([savedAckTimeout] { UrmaSetting::UBS_TX_ACK_TIMEOUT_MS = savedAckTimeout; });
+    UrmaSetting::UBS_TX_ACK_TIMEOUT_MS = 1000; /* on: connections of both ends are tracked */
+    auto &limiter = UrmaFcTxCreditLimiter::Instance();
+    limiter.Init(true, 8192, MockTxFcNotify);
+    UrmaApi::urma_post_jetty_send_wr_ptr = MockPostSendWrRecordSlots;
+
+    UrmaTxOps deadTx(THIRD_FD);
+    UrmaTxOps waiterTx(WAITER_FD);
+    UrmaTxOps denierTx(DENIER_FD);
+    auto dead = MakeRegisteredSocket(THIRD_FD, g_ringThird);
+    auto waiter = MakeRegisteredSocket(WAITER_FD, g_ringWaiter);
+    auto denier = MakeRegisteredSocket(DENIER_FD, g_ringDenier);
+    auto deadUrma = RefConvert<Socket, UrmaSocket>(dead);
+    auto waiterUrma = RefConvert<Socket, UrmaSocket>(waiter);
+    auto denierUrma = RefConvert<Socket, UrmaSocket>(denier);
+    deadUrma->create_type_ = GetParam();
+    auto &timer = deadUrma->tx_ack_timer_;
+
+    char *data1 = AllocIoBlock();
+    char *data2 = AllocIoBlock();
+    char *data3 = AllocIoBlock();
+    char *data4 = AllocIoBlock();
+    memset(data1, 'c', 4096);
+    memset(data2, 'd', 4096);
+    memset(data3, 'e', 4096);
+    memset(data4, 'f', 4096);
+    struct iovec iov1[1] = {{data1, 4096}};
+    struct iovec iov2[1] = {{data2, 4096}};
+    struct iovec iov3[1] = {{data3, 4096}};
+    struct iovec iov4[1] = {{data4, 4096}};
+    std::vector<PostedSlot> deadSlots;
+    std::vector<PostedSlot> waiterSlots;
+    std::vector<PostedSlot> denierSlots;
+
+    /* two descriptors go to a peer that is killed right after: they are never acked */
+    EXPECT_EQ(static_cast<ssize_t>(4096), WriteDescriptor(deadTx, dead, iov1, deadSlots));
+    EXPECT_EQ(static_cast<ssize_t>(4096), WriteDescriptor(deadTx, dead, iov2, deadSlots));
+    ASSERT_EQ(8192U, limiter.OutstandingBytes());
+    EXPECT_EQ(2U, timer.tx_inflight_count_.load());
+
+    /* the live writers are denied and park; the dead connection's own writer parks behind them */
+    errno = 0;
+    EXPECT_EQ(-1, WriteDescriptor(waiterTx, waiter, iov3, waiterSlots));
+    EXPECT_EQ(EAGAIN, errno);
+    errno = 0;
+    EXPECT_EQ(-1, WriteDescriptor(denierTx, denier, iov4, denierSlots));
+    EXPECT_EQ(EAGAIN, errno);
+    errno = 0;
+    EXPECT_EQ(-1, WriteDescriptor(deadTx, dead, iov3, deadSlots));
+    EXPECT_EQ(EAGAIN, errno);
+    ASSERT_EQ(3U, limiter.WaitingCount());
+
+    /* the ack timeout's periodic pass finds the connection expired. The socket is put on the list the
+     * way Register() would, with its last send dated 200 ms back; the test does not run its thread. */
+    deadUrma->State(SOCK_STAT_ESTABLISHED);
+    deadUrma->SetSocketFlags(URMA_SOCKET_MASK_BIND_REMOTE);
+    timer.tx_timer_added_.store(true);
+    deadUrma->IncreaseRef();
+    timer.tx_last_time_.store(timer.tx_last_time_.load() - 200 * UBSOCKET_MS_TO_NS);
+    PeriodicManager manager;
+    manager.timeout_ms_ = 100;
+    UrmaSocket *active = deadUrma.Get();
+    EXPECT_EQ(nullptr, manager.Scan(active));
+
+    /* broken, credit back in the pool; the live registrations are woken, the dead one is gone */
+    EXPECT_EQ(SOCK_STAT_BROKEN, deadUrma->State());
+    EXPECT_TRUE(deadUrma->FcTxCredit().TxCreditIsolated());
+    EXPECT_EQ(0, deadUrma->FcTxCredit().inflightCredit.load(std::memory_order_relaxed));
+    EXPECT_EQ(0U, limiter.OutstandingBytes());
+    EXPECT_EQ(0U, limiter.WaitingCount());
+
+    /* the dead connection's writer is answered with EPIPE before it reaches the credit gate */
+    errno = 0;
+    EXPECT_EQ(-1, WriteDescriptor(deadTx, dead, iov3, deadSlots));
+    EXPECT_EQ(EPIPE, errno);
+    EXPECT_EQ(2U, deadSlots.size());
+
+    /* the freed window belongs to the live connections */
+    EXPECT_EQ(static_cast<ssize_t>(4096), WriteDescriptor(waiterTx, waiter, iov3, waiterSlots));
+    EXPECT_EQ(static_cast<ssize_t>(4096), WriteDescriptor(denierTx, denier, iov4, denierSlots));
+    EXPECT_EQ(8192U, limiter.OutstandingBytes());
+
+    /* the "dead" peer answers after all: its acks return nothing and the connection stays broken */
+    AckPosted(deadUrma, deadSlots);
+    EXPECT_EQ(SOCK_STAT_BROKEN, deadUrma->State());
+    EXPECT_EQ(8192U, limiter.OutstandingBytes());
+    AckPosted(waiterUrma, waiterSlots);
+    AckPosted(denierUrma, denierSlots);
+    EXPECT_EQ(0U, limiter.OutstandingBytes());
+    EXPECT_EQ(8192U, limiter.AcquireCredit(8192));
+}
+
+INSTANTIATE_TEST_SUITE_P(BothEnds, UrmaTxOpsAckTimeoutTest,
+                         ::testing::Values(SOCK_CREATE_TYPE_CONNECT, SOCK_CREATE_TYPE_ACCEPT));
+
+/* A waiter its own share blocks does not spend the wake-up: the release that fits the healthy
+ * connection behind it is delivered there, and the blocked one keeps its place for its own ack. */
+TEST_F(UrmaTxOpsTest, WriteV_TxFc_ShareBlockedHeadDoesNotTakeTheWake)
+{
+    const uint64_t savedShare = UrmaSetting::UBS_FC_TX_CREDIT_PER_CONN_BYTES;
+    UrmaSetting::UBS_FC_TX_CREDIT_PER_CONN_BYTES = 4096;
+    auto restoreShare = MakeScopeExit([savedShare] { UrmaSetting::UBS_FC_TX_CREDIT_PER_CONN_BYTES = savedShare; });
+    auto &limiter = UrmaFcTxCreditLimiter::Instance();
+    g_txFcWokenFds.clear();
+    limiter.Init(true, 8192, MockTxFcNotifyRecord);
+    UrmaApi::urma_post_jetty_send_wr_ptr = MockPostSendWrRecordSlots;
+
+    UrmaTxOps blockedTx(WAITER_FD);
+    UrmaTxOps holderTx(DENIER_FD);
+    UrmaTxOps behindTx(THIRD_FD);
+    auto blocked = MakeRegisteredSocket(WAITER_FD, g_ringWaiter);
+    auto holder = MakeRegisteredSocket(DENIER_FD, g_ringDenier);
+    auto behind = MakeRegisteredSocket(THIRD_FD, g_ringThird);
+    auto blockedUrma = RefConvert<Socket, UrmaSocket>(blocked);
+    auto holderUrma = RefConvert<Socket, UrmaSocket>(holder);
+    auto behindUrma = RefConvert<Socket, UrmaSocket>(behind);
+
+    char *data1 = AllocIoBlock();
+    char *data2 = AllocIoBlock();
+    char *data3 = AllocIoBlock();
+    memset(data1, 'o', 4096);
+    memset(data2, 'p', 4096);
+    memset(data3, 'q', 4096);
+    struct iovec iov1[1] = {{data1, 4096}};
+    struct iovec iov2[1] = {{data2, 4096}};
+    struct iovec iov3[1] = {{data3, 4096}};
+    std::vector<PostedSlot> blockedSlots;
+    std::vector<PostedSlot> holderSlots;
+    std::vector<PostedSlot> behindSlots;
+
+    /* the blocked connection holds its whole share; the holder fills the rest of the pool */
+    EXPECT_EQ(static_cast<ssize_t>(4096), WriteDescriptor(blockedTx, blocked, iov1, blockedSlots));
+    EXPECT_EQ(static_cast<ssize_t>(4096), WriteDescriptor(holderTx, holder, iov2, holderSlots));
+    EXPECT_EQ(8192U, limiter.OutstandingBytes());
+
+    /* blocked queues at the head (its share is full); the healthy one queues on the empty pool */
+    errno = 0;
+    EXPECT_EQ(-1, WriteDescriptor(blockedTx, blocked, iov1, blockedSlots));
+    EXPECT_EQ(EAGAIN, errno);
+    errno = 0;
+    EXPECT_EQ(-1, WriteDescriptor(behindTx, behind, iov3, behindSlots));
+    EXPECT_EQ(EAGAIN, errno);
+    ASSERT_EQ(2U, limiter.WaitingCount());
+
+    /* the holder's ack frees exactly the head's demand: the head cannot use it, the second can */
+    AckPosted(holderUrma, holderSlots);
+    ASSERT_EQ(1U, g_txFcWokenFds.size());
+    EXPECT_EQ(THIRD_FD, g_txFcWokenFds[0]);
+    EXPECT_EQ(1U, limiter.WaitingCount());
+
+    /* the blocked connection's own ack frees its share, and it goes next */
+    AckPosted(blockedUrma, blockedSlots);
+    ASSERT_EQ(2U, g_txFcWokenFds.size());
+    EXPECT_EQ(WAITER_FD, g_txFcWokenFds[1]);
+    EXPECT_EQ(static_cast<ssize_t>(4096), WriteDescriptor(blockedTx, blocked, iov1, blockedSlots));
+    EXPECT_EQ(static_cast<ssize_t>(4096), WriteDescriptor(behindTx, behind, iov3, behindSlots));
+    AckPosted(blockedUrma, blockedSlots);
+    AckPosted(behindUrma, behindSlots);
+    EXPECT_EQ(0U, limiter.OutstandingBytes());
+}
+
+/* An isolated socket is denied before it takes pool bytes or registers, even though the verdict
+ * found nothing in flight: a writer that already passed the EPIPE check must not charge it. */
+TEST_F(UrmaTxOpsTest, WriteV_TxFc_IsolatedSocketIsDeniedWithoutRegistering)
+{
+    auto &limiter = UrmaFcTxCreditLimiter::Instance();
+    g_txFcWokenFds.clear();
+    limiter.Init(true, 8192, MockTxFcNotifyRecord);
+    UrmaApi::urma_post_jetty_send_wr_ptr = MockPostSendWrRecordSlots;
+
+    UrmaTxOps tx(WAITER_FD);
+    auto sock = MakeRegisteredSocket(WAITER_FD, g_ringWaiter);
+    auto urmaSock = RefConvert<Socket, UrmaSocket>(sock);
+    char *data = AllocIoBlock();
+    memset(data, 'r', 4096);
+    struct iovec iov[1] = {{data, 4096}};
+    std::vector<PostedSlot> slots;
+
+    urmaSock->FcTxCredit().IsolateTxCredit();
+    ASSERT_TRUE(urmaSock->FcTxCredit().TxCreditIsolated());
+    ASSERT_EQ(0U, limiter.OutstandingBytes());
+
+    errno = 0;
+    EXPECT_EQ(-1, WriteDescriptor(tx, sock, iov, slots));
+    EXPECT_EQ(EAGAIN, errno);
+    EXPECT_EQ(0U, limiter.OutstandingBytes());
+    EXPECT_EQ(0, urmaSock->FcTxCredit().inflightCredit.load());
+    EXPECT_EQ(0U, limiter.WaitingCount());
+}
+
+/* A connection already at its share is denied before the pool is asked: the pool round-trip would
+ * give the bytes back and run the release-side wake scan (a global lock) on every write of a
+ * saturated connection. Observable: the release-side counters do not move. */
+TEST_F(UrmaTxOpsTest, WriteV_TxFc_ShareSaturatedWriteDoesNotTouchThePool)
+{
+    const uint64_t savedShare = UrmaSetting::UBS_FC_TX_CREDIT_PER_CONN_BYTES;
+    UrmaSetting::UBS_FC_TX_CREDIT_PER_CONN_BYTES = 8192;
+    auto restoreShare = MakeScopeExit([savedShare] { UrmaSetting::UBS_FC_TX_CREDIT_PER_CONN_BYTES = savedShare; });
+    auto &limiter = UrmaFcTxCreditLimiter::Instance();
+    g_txFcWokenFds.clear();
+    limiter.Init(true, 12288, MockTxFcNotifyRecord);
+    limiter.SetStatEnabled(true);
+    auto restoreStat = MakeScopeExit([&limiter] { limiter.SetStatEnabled(false); });
+    UrmaApi::urma_post_jetty_send_wr_ptr = MockPostSendWrRecordSlots;
+
+    UrmaTxOps saturatedTx(WAITER_FD);
+    UrmaTxOps holderTx(DENIER_FD);
+    auto saturated = MakeRegisteredSocket(WAITER_FD, g_ringWaiter);
+    auto holder = MakeRegisteredSocket(DENIER_FD, g_ringDenier);
+    auto saturatedUrma = RefConvert<Socket, UrmaSocket>(saturated);
+    auto holderUrma = RefConvert<Socket, UrmaSocket>(holder);
+
+    char *data1 = AllocIoBlock();
+    char *data2 = AllocIoBlock();
+    char *data3 = AllocIoBlock();
+    memset(data1, 's', 4096);
+    memset(data2, 't', 4096);
+    memset(data3, 'u', 4096);
+    struct iovec iov1[1] = {{data1, 4096}};
+    struct iovec iov2[1] = {{data2, 4096}};
+    struct iovec iov3[1] = {{data3, 4096}};
+    std::vector<PostedSlot> saturatedSlots;
+    std::vector<PostedSlot> holderSlots;
+
+    /* the saturated connection takes its whole share; the holder fills the rest of the pool */
+    EXPECT_EQ(static_cast<ssize_t>(4096), WriteDescriptor(saturatedTx, saturated, iov1, saturatedSlots));
+    EXPECT_EQ(static_cast<ssize_t>(4096), WriteDescriptor(saturatedTx, saturated, iov2, saturatedSlots));
+    EXPECT_EQ(static_cast<ssize_t>(4096), WriteDescriptor(holderTx, holder, iov3, holderSlots));
+    EXPECT_EQ(12288U, limiter.OutstandingBytes());
+
+    /* a queued demand bigger than any single release, so the next release is a skip/miss */
+    UrmaSocket queued(THIRD_FD);
+    uint64_t parkTime = 0;
+    ASSERT_GT(limiter.ParkSocket(queued.FcTxCredit().waiter, THIRD_FD, queued.SockGeneration(), 8192, 0, &parkTime,
+                                 &queued.FcTxCredit().inflightCredit, 0),
+              0U);
+    ASSERT_EQ(1U, limiter.WaitingCount());
+
+    AckPosted(holderUrma, holderSlots); /* 4096 free, too small for the queued 8192 */
+    const uint64_t releaseScans = limiter.MatchMissCount() + limiter.GateSkipCount();
+    const uint64_t outstanding = limiter.OutstandingBytes();
+    EXPECT_EQ(8192U, outstanding);
+
+    /* the saturated connection's next write is denied by its share, before the pool is asked */
+    errno = 0;
+    EXPECT_EQ(-1, WriteDescriptor(saturatedTx, saturated, iov1, saturatedSlots));
+    EXPECT_EQ(EAGAIN, errno);
+    EXPECT_EQ(releaseScans, limiter.MatchMissCount() + limiter.GateSkipCount());
+    EXPECT_EQ(outstanding, limiter.OutstandingBytes());
+    EXPECT_EQ(8192, saturatedUrma->FcTxCredit().inflightCredit.load());
+    EXPECT_EQ(2U, limiter.WaitingCount()); /* it parked; the queued demand is still there */
+
+    limiter.UnparkSocket(queued.FcTxCredit().waiter);
+    limiter.UnparkSocket(saturatedUrma->FcTxCredit().waiter);
+    saturatedUrma->FcTxCredit().ReturnTxCredit(8192, false);
+    limiter.Deactivate();
+}
+
+/* The EPOLLOUT hint asks the socket's own share too: a connection at its share is reported not
+ * writable even while the pool has room, so the writer is not woken into an immediate refusal. */
+TEST_F(UrmaTxOpsTest, Writable_TxFc_ShareSaturatedConnectionIsNotWritable)
+{
+    const uint64_t savedShare = UrmaSetting::UBS_FC_TX_CREDIT_PER_CONN_BYTES;
+    UrmaSetting::UBS_FC_TX_CREDIT_PER_CONN_BYTES = 4096;
+    auto restoreShare = MakeScopeExit([savedShare] { UrmaSetting::UBS_FC_TX_CREDIT_PER_CONN_BYTES = savedShare; });
+    auto &limiter = UrmaFcTxCreditLimiter::Instance();
+    limiter.Init(true, 16384, MockTxFcNotifyRecord);
+    UrmaApi::urma_post_jetty_send_wr_ptr = MockPostSendWrRecordSlots;
+
+    UrmaTxOps tx(WAITER_FD);
+    auto sock = MakeRegisteredSocket(WAITER_FD, g_ringWaiter);
+    auto urmaSock = RefConvert<Socket, UrmaSocket>(sock);
+    char *data = AllocIoBlock();
+    memset(data, 'w', 4096);
+    struct iovec iov[1] = {{data, 4096}};
+    std::vector<PostedSlot> slots;
+
+    EXPECT_TRUE(tx.Writable(sock)); /* share free, pool has room */
+    EXPECT_EQ(static_cast<ssize_t>(4096), WriteDescriptor(tx, sock, iov, slots));
+    EXPECT_FALSE(tx.Writable(sock)); /* its share is full although the pool still has room */
+
+    AckPosted(urmaSock, slots);
+    EXPECT_TRUE(tx.Writable(sock));
 }

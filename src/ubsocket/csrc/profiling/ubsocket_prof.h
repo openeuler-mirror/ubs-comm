@@ -100,15 +100,14 @@ enum ProfilingTPId : uint32_t {
     URMA_INLINE_CQE_RELEASE, // shared 小IO 发送完成 CQE 释放 send_buf 耗时
     URMA_LARGE_ACK_PROC,     // 大IO POST_WRITE ACK 处理耗时
 
-    /* TX FC idle reclaim profiling: measure each hot-path segment to locate the
+    /* TX FC profiling: measure each hot-path segment to locate the
      * regression source. All use PROF_START/PROF_END (cntvct_el0, zero overhead
      * when ubsocket_prof_enabled == 0). */
-    URMA_TX_FC_CHARGE,           // AcquireCredit + IncreaseTxInflight 总耗时
-    URMA_TX_FC_ACK,              // DecreaseTxInflight + ReleaseTxCreditWithLedger 总耗时
+    URMA_TX_FC_CHARGE,           // AcquireCredit + TryReserveTxCredit 总耗时
+    URMA_TX_FC_ACK,              // DecreaseTxInflight + ReleaseTxCredit 总耗时
     URMA_TX_FC_DENY,             // deny 路径总耗时 (Park+ShardReclaim+AcquireCredit retry)
-    URMA_TX_FC_RECLAIM_SCAN,     // ReclaimIdleSockets 扫描耗时
-    URMA_TX_FC_CHARGE_INFLIGHT,  // IncreaseTxInflight 单独耗时 (fetch_add + timeNs)
-    URMA_TX_FC_ACK_INFLIGHT,     // DecreaseTxInflight 单独耗时 (CAS + timeNs)
+    URMA_TX_FC_CHARGE_INFLIGHT,  // TryReserveTxCredit 单独耗时 (CAS + timeNs)
+    URMA_TX_FC_ACK_INFLIGHT,     // ReturnTxCredit 单独耗时 (认领 CAS + 归还 + timeNs)
 
     // count the number of ProfilingTPId
     UBSOCKET_PROF_COUNT,

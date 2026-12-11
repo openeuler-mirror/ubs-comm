@@ -267,8 +267,7 @@ void OutputKpiJson(std::ostringstream &oss, const StatDataHeader &header)
         /* Wait-queue liveness. */
         << ",\"ubsStatFcTxOldestWaitNs\":" << (txStat ? fcTxLimiter.OldestWaitNs() : 0U)
         << ",\"ubsStatFcTxWakeLostRaceCount\":" << (txStat ? fcTxLimiter.WakeLostRaceCount() : 0U)
-        << ",\"ubsStatFcTxWakeDroppedCount\":" << (txStat ? fcTxLimiter.WakeDroppedCount() : 0U)
-        << ",\"ubsStatFcTxStuckReportCount\":" << (txStat ? fcTxLimiter.StuckReportCount() : 0U) << "}}";
+        << ",\"ubsStatFcTxWakeDroppedCount\":" << (txStat ? fcTxLimiter.WakeDroppedCount() : 0U) << "}}";
 }
 
 } // namespace ubs

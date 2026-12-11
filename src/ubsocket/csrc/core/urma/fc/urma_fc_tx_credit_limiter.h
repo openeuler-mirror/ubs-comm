@@ -15,12 +15,13 @@
 #include <cstdint>
 #include <functional>
 #include <mutex>
-#include <tuple>
 #include <utility>
 #include <vector>
 
 #include "common/ubsocket_leaky_singleton.h"
 #include "urma_fc_common.h"
+#include "urma_fc_tx_credit_shard.h"
+#include "urma_fc_tx_credit_stats.h"
 
 namespace ock {
 namespace ubs {
@@ -39,7 +40,10 @@ namespace urma {
  * When the pool is empty and the request exceeds the limit, it is granted in full (bounded
  * overshoot); once anything is in flight the normal limit applies again. Under sustained fan-in
  * traffic from other peers the pool may rarely be empty, so an oversize message waits until the
- * outstanding bytes drain; per-peer shares (phase 2) are the intended bound for that case.
+ * outstanding bytes drain. The per-connection share (UBS_FC_TX_CREDIT_PER_CONN_BYTES) is enforced
+ * by the caller against the socket's own reservation right after this pool granted, so a
+ * short share returns the pool bytes at once and the socket's in-flight count only ever holds
+ * pool-backed bytes.
  *
  * Waiters register per socket with an epoch (the transport wakes a socket, not a thread): every
  * ParkSocket hands a fresh epoch to its caller and UnparkSocketIfEpoch only removes the entry
@@ -73,10 +77,8 @@ public:
     uint64_t AcquireCredit(uint64_t wantBytes) noexcept;
 
     /* Return bytes (ack: that message's payload; teardown: socket total) and wake waiters.
-     * Returns the actual amount freed (clamped on underflow). fromReclaim=true suppresses
-     * the underflow error log: idle reclaim releases park demand (never acquired from the
-     * pool), so underflow is expected and not a bug. */
-    uint64_t ReleaseCredit(uint64_t bytes, bool fromReclaim = false) noexcept;
+     * Returns the actual amount freed (clamped on underflow). */
+    uint64_t ReleaseCredit(uint64_t bytes) noexcept;
 
     /* Racy hint for Writable(): used_bytes_ + wantBytes <= limit_bytes_ (or empty oversize). */
     bool CanAcquire(uint64_t wantBytes = 1) const noexcept;
@@ -84,9 +86,12 @@ public:
     /* Register the socket that owns waiter as waiting for wantBytes; returns the park epoch (0 =
      * the gate is closed). heldParkTime is the parkTime the caller holds from its earlier park (0 =
      * none): the same value means a lost race and keeps the queue position; none means a new demand,
-     * which joins at the tail. parkTimeOut receives this registration's parkTime. */
+     * which joins at the tail. parkTimeOut receives this registration's parkTime. inflightCredit
+     * (the socket's own counter) and perConnBytes let the wake matcher step over a registration
+     * its own share blocks; nullptr/0 mean no share. */
     uint64_t ParkSocket(UrmaTxCreditWaiter &waiter, int fd, uint64_t sockGeneration, uint64_t wantBytes,
-                        uint64_t heldParkTime = 0, uint64_t *parkTimeOut = nullptr) noexcept;
+                        uint64_t heldParkTime = 0, uint64_t *parkTimeOut = nullptr,
+                        const std::atomic<int32_t> *inflightCredit = nullptr, uint64_t perConnBytes = 0) noexcept;
 
     /* Remove the registration only if it still belongs to this park epoch. */
     void UnparkSocketIfEpoch(UrmaTxCreditWaiter &waiter, uint64_t epoch) noexcept;
@@ -117,26 +122,26 @@ public:
     /* KPI getters, all relaxed reads of event counters maintained by the gate itself. */
     uint64_t ParkCount() const noexcept
     {
-        return parks_.load(std::memory_order_relaxed);
+        return stats_.parkCount.load(std::memory_order_relaxed);
     }
 
     /* Parks that landed on an fd whose previous entry was still present (re-park without a
      * wake in between - the demand-matched wake never delivered a usable grant). */
     uint64_t RepeatParkCount() const noexcept
     {
-        return repeatParkCount_.load(std::memory_order_relaxed);
+        return stats_.repeatParkCount.load(std::memory_order_relaxed);
     }
 
     /* Parked-until-wake duration extremes; parks ended by close/teardown are not counted
      * (same rule as the RX limiter's teardown-terminated parks). */
     uint64_t MaxParkDurationNs() const noexcept
     {
-        return maxParkDurationNs_.load(std::memory_order_relaxed);
+        return stats_.maxParkDurationNs.load(std::memory_order_relaxed);
     }
 
     uint64_t TotalParkDurationNs() const noexcept
     {
-        return totalParkDurationNs_.load(std::memory_order_relaxed);
+        return stats_.totalParkDurationNs.load(std::memory_order_relaxed);
     }
 
     uint64_t WaitingCount() const noexcept
@@ -146,153 +151,120 @@ public:
 
     uint64_t WakeCount() const noexcept
     {
-        return wakes_.load(std::memory_order_relaxed);
+        return stats_.wakeCount.load(std::memory_order_relaxed);
     }
 
     uint64_t DenyCount() const noexcept
     {
-        return deny_.load(std::memory_order_relaxed);
+        return stats_.denyCount.load(std::memory_order_relaxed);
     }
 
     uint64_t GateSkipCount() const noexcept
     {
-        return gate_skip_.load(std::memory_order_relaxed);
+        return stats_.gateSkipCount.load(std::memory_order_relaxed);
     }
 
     uint64_t MatchMissCount() const noexcept
     {
-        return match_miss_.load(std::memory_order_relaxed);
+        return stats_.matchMissCount.load(std::memory_order_relaxed);
     }
 
     /* Woken registrations whose writer lost the race for the freed bytes and parked again. */
     uint64_t WakeLostRaceCount() const noexcept
     {
-        return wakeLostRaceCount_.load(std::memory_order_relaxed);
+        return stats_.wakeLostRaceCount.load(std::memory_order_relaxed);
     }
 
     /* Woken registrations whose notification failed: the limiter never retries them. */
     uint64_t WakeDroppedCount() const noexcept
     {
-        return wakeDroppedCount_.load(std::memory_order_relaxed);
+        return stats_.wakeDroppedCount.load(std::memory_order_relaxed);
     }
 
     uint64_t OversizeGrantCount() const noexcept
     {
-        return oversize_grant_.load(std::memory_order_relaxed);
+        return stats_.oversizeGrantCount.load(std::memory_order_relaxed);
     }
 
-    /* Pre-borrow shard (UBS_FC_TX_CREDIT_SHARD_CHUNK): a writer borrows a chunk from the pool
-     * into its own atomic account and spends admissions with a conditional CAS on that
-     * private line; acks go through the poller release shard (SetReleaseFoldThreshold) and
-     * the park path runs the two-tier ShardReclaimAll. Default 512KB; 0=disabled. */
-    void SetShardChunkBytes(uint64_t chunkBytes) noexcept
+    /* Acquire shard (UBS_FC_TX_CREDIT_SHARD_CHUNK): a writer borrows a chunk from the pool into
+     * its own row and spends admissions with a conditional CAS on that private line; acks go
+     * through the release shard (SetReleaseFoldThreshold) and the park path runs the two-tier
+     * ShardReclaimAll. Default 512KB; 0=disabled. */
+    void SetAcquireShardChunkBytes(uint64_t chunkBytes) noexcept
     {
-        chunkBytes_ = chunkBytes;
+        acquireShardChunkBytes_ = chunkBytes;
     }
 
-    uint64_t ShardChunkBytes() const noexcept
+    uint64_t AcquireShardChunkBytes() const noexcept
     {
-        return chunkBytes_;
+        return acquireShardChunkBytes_;
     }
 
-    bool ShardEnabled() const noexcept
+    bool AcquireShardEnabled() const noexcept
     {
-        return chunkBytes_ != 0;
+        return acquireShardChunkBytes_ != 0;
     }
 
-    /* Poller release shard (fold threshold 64KB): ack threads accumulate on a private cache
-     * line and fold once into the pool, matching wake included, past the threshold; removing
-     * the global-line CAS from every ack. 0 = fold every call (the plain-pool baseline). */
+    /* Release shard (fold threshold 64KB): ack threads accumulate on a private cache line and
+     * fold once into the pool, matching wake included, past the threshold; removing the
+     * global-line CAS from every ack. 0 = off: releases go straight to the pool and no row is
+     * ever touched (the A/B baseline; the event adapter sets it with the acquire shard's switch). */
     void SetReleaseFoldThreshold(uint64_t thresholdBytes) noexcept
     {
-        releaseFoldThreshold_ = thresholdBytes;
+        releaseFoldThresholdBytes_ = thresholdBytes;
     }
 
     uint64_t ReleaseFoldThreshold() const noexcept
     {
-        return releaseFoldThreshold_;
+        return releaseFoldThresholdBytes_;
     }
 
     bool ReleaseShardEnabled() const noexcept
     {
-        return releaseFoldThreshold_ != 0;
+        return releaseFoldThresholdBytes_ != 0;
     }
 
     /* Drain every release shard back into the pool (two-tier reclaim, tier-1: ack residuals
      * held by other poller threads are invisible to the pool until this runs; the acquire
      * slow path and the park-retry reclaim both need the exact pool view). */
-    void DrainAllReleaseShards() noexcept;
+    void DrainReleaseShards() noexcept;
 
     uint64_t ReleaseFoldCount() const noexcept
     {
-        return releaseFoldCount_.load(std::memory_order_relaxed);
+        return stats_.releaseFoldCount.load(std::memory_order_relaxed);
     }
 
     /* Sum of all release-shard balances right now (relaxed reads; KPI only, never gates). */
     uint64_t ReleaseShardResidual() const noexcept;
 
     /* Ack-side release (poller/CQE thread): fetch_add this thread's release shard (private
-     * cache line, zero global-line traffic); crossing releaseFoldThreshold_ folds once into
+     * cache line, zero global-line traffic); crossing releaseFoldThresholdBytes_ folds once into
      * the pool with the matching wake. Threshold 0 folds every call (= the plain pool
-     * release baseline, the rollback switch). fromReclaim suppresses underflow error log
-     * when the release follows a ledger consume (reclaim previously released to pool). */
-    void ReleaseCreditEx(uint64_t bytes, bool fromReclaim = false) noexcept;
+     * release baseline, the rollback switch). */
+    void ReleaseCreditEx(uint64_t bytes) noexcept;
 
     /* Drain every writer account back into the pool (park-retry path). */
     void ShardReclaimAll() noexcept;
 
-    /* Single-writer guard for inline idle reclaim with rate-limiting: only one denier
-     * at a time runs the scan, and only if minIntervalNs has elapsed since the last
-     * attempt. Prevents deny storms from hammering the wait queue lock on every message
-     * when no socket can possibly be idle yet. Must be paired with EndReclaimIdle(). */
-    bool BeginReclaimIdle(uint64_t minIntervalNs) noexcept;
-
-    void EndReclaimIdle() noexcept
-    {
-        reclaim_in_progress_.store(false, std::memory_order_release);
-    }
-
-    void IncIdleReclaimCount() noexcept
-    {
-        idleReclaimCount_.fetch_add(1, std::memory_order_relaxed);
-    }
-
-    uint64_t IdleReclaimCount() const noexcept
-    {
-        return idleReclaimCount_.load(std::memory_order_relaxed);
-    }
-
-    /* Collect (fd, sockGeneration, wantBytes) for parked waiters whose park duration
-     * exceeds timeoutNs. Called by idle reclaim under BeginReclaimIdle. */
-    void CollectIdleWaiters(uint64_t timeoutNs, std::vector<std::tuple<int, uint64_t, uint64_t>> &out) noexcept;
-
     /* Age of the oldest queued registration right now (0 when nobody waits); takes mutex_, KPI only. */
     uint64_t OldestWaitNs() const noexcept;
 
-    /* Logs the oldest queued registration once per second while it has waited past kStuckWaitNs. */
-    void ReportStuckWaiters(uint64_t nowNs) noexcept;
-
-    uint64_t StuckReportCount() const noexcept
-    {
-        return stuckReportCount_.load(std::memory_order_relaxed);
-    }
-
     /* Calling thread's account slot; -1 when the thread has no account. */
-    int CurrentAccountSlot() const noexcept;
+    int CurrentAcquireShardRow() const noexcept;
 
     uint64_t BorrowCount() const noexcept
     {
-        return borrowCount_.load(std::memory_order_relaxed);
+        return stats_.borrowCount.load(std::memory_order_relaxed);
     }
 
     uint64_t FoldBackCount() const noexcept
     {
-        return foldBackCount_.load(std::memory_order_relaxed);
+        return stats_.foldBackCount.load(std::memory_order_relaxed);
     }
 
     uint64_t ReclaimCount() const noexcept
     {
-        return reclaimCount_.load(std::memory_order_relaxed);
+        return stats_.reclaimCount.load(std::memory_order_relaxed);
     }
 
     uint64_t OutstandingBytes() const noexcept
@@ -305,8 +277,6 @@ public:
 
 private:
     /* Oldest queued wait that trips the liveness report, and the report's rate limit. */
-    static constexpr uint64_t kStuckWaitNs = 1000ULL * 1000 * 1000;
-    static constexpr uint64_t kStuckWaitReportIntervalNs = 1000ULL * 1000 * 1000;
 
     /* One wake-up handed to the notify loop outside the lock. No default member initializers:
      * C++11 aggregates cannot have them. */
@@ -328,7 +298,6 @@ private:
      * pool (caller must count them into its own ledger). */
     bool PoolAcquireExact(uint64_t wantBytes) noexcept;
     /* Conditional account spend; false when the balance is short (reclaimed concurrently). */
-    static bool AccountTake(uint32_t slot, uint64_t want) noexcept;
 
     /* Walk the queue from the head and mark every queued registration as woken while its demand still
      * fits in available (strict FIFO: the first one that does not fit ends the round). A registration
@@ -342,6 +311,12 @@ private:
     void LinkTailLocked(UrmaTxCreditWaiter &waiter) noexcept;
     void RemoveLocked(UrmaTxCreditWaiter &waiter) noexcept;
     void PublishQueuedLocked() noexcept;
+
+    /* The two shard registries: the writer's borrow rows and the poller's release rows. */
+    static constexpr uint32_t kMaxAcquireShards = 64;
+    static constexpr uint32_t kMaxReleaseShards = 32;
+    FcByteShardRegistry<kMaxAcquireShards, FcShardKind::ACQUIRE> acquireShards_;
+    FcByteShardRegistry<kMaxReleaseShards, FcShardKind::RELEASE> releaseShards_;
 
     /* Hot counters sit on separate cache lines from mutex_/the wait queue to keep the acquire CAS
      * off the slow-path line. enabled_/active_ come from FcLimiter. */
@@ -362,49 +337,13 @@ private:
      * but never skips a wake-up. Lets saturation-time acks (available below every demand) exit
      * without touching the global mutex. */
     std::atomic<uint64_t> min_want_{UINT64_MAX};
-    std::atomic<uint64_t> deny_{0};
-    std::atomic<uint64_t> parks_{0};
-    std::atomic<uint64_t> wakes_{0};
-    std::atomic<uint64_t> wake_lost_{0};
-    std::atomic<uint64_t> wakeLostRaceCount_{0};
-    std::atomic<uint64_t> wakeDroppedCount_{0};
-    std::atomic<uint64_t> underflow_{0};
-    /* KPI accounting (UBS_FC_STAT_ENABLE): every counter is gated - zero data-plane cost
-     * while the switch is off. Gate members come from FcLimiter (enabled_/active_). */
+    /* Event counters, park KPIs and shard KPIs: one place, see UrmaFcTxCreditStats. The
+     * KPI block is maintained only while UBS_FC_STAT_ENABLE is on. */
+    UrmaFcTxCreditStats stats_;
     bool statEnabled_{false};
-    std::atomic<uint64_t> repeatParkCount_{0};
-    std::atomic<uint64_t> maxParkDurationNs_{0};
-    std::atomic<uint64_t> totalParkDurationNs_{0};
-    /* Pre-borrow shard: chunk config + borrow/fold-back/reclaim counters (stat-gated event
-     * counters; dark unless UBS_FC_STAT_ENABLE turned the collection on). The account slot
-     * registry lives in the cpp anonymous namespace. */
-    uint64_t chunkBytes_{0};
-    std::atomic<uint64_t> borrowCount_{0};
-    std::atomic<uint64_t> foldBackCount_{0};
-    std::atomic<uint64_t> reclaimCount_{0};
-    /* Poller release shard: fold threshold + fold counters (stat-gated event counters; dark
-     * unless UBS_FC_STAT_ENABLE turned the collection on). The shard balance registry lives
-     * in the cpp anonymous namespace (per-CQE-thread atomic slots, g_releaseShards). */
-    uint64_t releaseFoldThreshold_{0};
-    std::atomic<uint64_t> releaseFoldCount_{0};
-    std::atomic<uint64_t> releaseFoldBytes_{0};
-
-    /* Idle credit reclaim: single-writer guard (CAS) so concurrent deniers skip the scan. */
-    alignas(64) std::atomic<bool> reclaim_in_progress_{false};
-    std::atomic<uint64_t> last_reclaim_ns_{0};
-    std::atomic<uint64_t> idleReclaimCount_{0};
-
-    /* Liveness report of the deny-path scan: at most one line per second. */
-    std::atomic<uint64_t> lastStuckReportNs_{0};
-    std::atomic<uint64_t> stuckReportCount_{0};
-
-    /* Observation-only, benign races (lost samples) are acceptable: they never gate behaviour. */
-    std::atomic<uint64_t> peak_used_{0};
-    std::atomic<uint64_t> oversize_grant_{0};
-    /* Saturation fast path, stat-gated; keep it off the counters line above: a multi-TX
-     * deployment would otherwise ping-pong that line on every short release. */
-    alignas(64) std::atomic<uint64_t> gate_skip_{0}; /* releases skipped by the demand lower bound */
-    std::atomic<uint64_t> match_miss_{0};            /* releases that scanned the table but woke nobody */
+    /* Shard knobs (their event counters live in stats_). */
+    uint64_t acquireShardChunkBytes_{0};
+    uint64_t releaseFoldThresholdBytes_{0};
 };
 
 } // namespace urma

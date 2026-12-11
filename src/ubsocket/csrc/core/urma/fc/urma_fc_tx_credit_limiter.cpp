@@ -21,46 +21,6 @@ namespace ubs {
 namespace urma {
 
 namespace {
-/* Pre-borrow shard account registry: one atomic byte balance per concurrent writer thread,
- * racing the cross-thread exchange(0) of the park reclaim. 64 slots cover every live writer;
- * an exhausted slot index degrades that thread to the plain global path for good. Threads
- * are long-lived and slots are never reused; Init zeroes all balances. */
-constexpr uint32_t kMaxFcAccounts = 64;
-constexpr uint32_t kNoFcAccount = 0xFFFFFFFFu;
-alignas(64) std::atomic<uint64_t> g_fcAccounts[kMaxFcAccounts];
-std::atomic<uint32_t> g_fcAccountNext{0};
-thread_local uint32_t t_fcAccountSlot = kNoFcAccount;
-
-uint32_t FcAccountSlot() noexcept
-{
-    uint32_t slot = t_fcAccountSlot;
-    if (UNLIKELY(slot > kMaxFcAccounts)) {
-        slot = g_fcAccountNext.fetch_add(1U, std::memory_order_relaxed);
-        t_fcAccountSlot = (slot < kMaxFcAccounts) ? slot : kMaxFcAccounts;
-    }
-    return slot;
-}
-
-/* Poller release shard registry: one atomic balance per CQE thread. Ack threads only
- * fetch_add their own slot (private cache line) and the holder folds past the threshold via
- * exchange(0); the two-tier reclaim (acquire slow path, park reclaim, gate close) drains
- * every slot from any thread - that is what makes other threads' residuals visible to the
- * pool. 32 slots, never reused; an exhausted slot index degrades to the plain pool release. */
-constexpr uint32_t kMaxFcReleaseShards = 32;
-alignas(64) std::atomic<uint64_t> g_releaseShards[kMaxFcReleaseShards];
-std::atomic<uint32_t> g_releaseShardNext{0};
-thread_local uint32_t t_releaseShardSlot = kNoFcAccount;
-
-uint32_t ReleaseShardSlot() noexcept
-{
-    uint32_t slot = t_releaseShardSlot;
-    if (UNLIKELY(slot > kMaxFcReleaseShards)) {
-        slot = g_releaseShardNext.fetch_add(1U, std::memory_order_relaxed);
-        t_releaseShardSlot = (slot < kMaxFcReleaseShards) ? slot : kMaxFcReleaseShards;
-    }
-    return slot;
-}
-
 /* KPI park clock: steady monotonic, self-contained (max/total are never compared against other
  * clocks). Read only while statEnabled_, so the default data plane never pays for it. */
 uint64_t StatNowNs() noexcept
@@ -70,22 +30,6 @@ uint64_t StatNowNs() noexcept
             .count());
 }
 } // namespace
-
-/* Conditional account spend: if ShardReclaimAll's exchange(0) drains the balance first,
- * return false and the caller falls back to the global path (safe, no ledger loss). */
-bool UrmaFcTxCreditLimiter::AccountTake(uint32_t slot, uint64_t want) noexcept
-{
-    uint64_t bal = g_fcAccounts[slot].load(std::memory_order_relaxed);
-    for (;;) {
-        if (bal < want) {
-            return false;
-        }
-        if (g_fcAccounts[slot].compare_exchange_weak(bal, bal - want, std::memory_order_relaxed,
-                                                     std::memory_order_relaxed)) {
-            return true;
-        }
-    }
-}
 
 UrmaFcTxCreditLimiter &UrmaFcTxCreditLimiter::Instance() noexcept
 {
@@ -100,33 +44,11 @@ void UrmaFcTxCreditLimiter::Init(bool enabled, uint64_t limitBytes, NotifyFn not
     /* limit == 0 means unlimited: normalize to disabled so it cannot become a permanent deny. */
     OpenGate(enabled && (limitBytes != 0));
 
-    deny_.store(0, std::memory_order_relaxed);
-    parks_.store(0, std::memory_order_relaxed);
-    wakes_.store(0, std::memory_order_relaxed);
-    wake_lost_.store(0, std::memory_order_relaxed);
-    underflow_.store(0, std::memory_order_relaxed);
-    peak_used_.store(0, std::memory_order_relaxed);
-    oversize_grant_.store(0, std::memory_order_relaxed);
-    gate_skip_.store(0, std::memory_order_relaxed);
-    match_miss_.store(0, std::memory_order_relaxed);
+    stats_.Reset();
     min_want_.store(UINT64_MAX, std::memory_order_relaxed);
-    borrowCount_.store(0, std::memory_order_relaxed);
-    foldBackCount_.store(0, std::memory_order_relaxed);
-    reclaimCount_.store(0, std::memory_order_relaxed);
-    releaseFoldCount_.store(0, std::memory_order_relaxed);
-    releaseFoldBytes_.store(0, std::memory_order_relaxed);
-    for (uint32_t i = 0; i < kMaxFcAccounts; ++i) {
-        g_fcAccounts[i].store(0, std::memory_order_relaxed);
-    }
-    for (uint32_t i = 0; i < kMaxFcReleaseShards; ++i) {
-        g_releaseShards[i].store(0, std::memory_order_relaxed);
-    }
-    /* Slot allocators are never reset: monotonic allocation rules out slot reuse. */
-
-    wakeLostRaceCount_.store(0, std::memory_order_relaxed);
-    wakeDroppedCount_.store(0, std::memory_order_relaxed);
-    lastStuckReportNs_.store(0, std::memory_order_relaxed);
-    stuckReportCount_.store(0, std::memory_order_relaxed);
+    /* Rows only; the row allocators are deliberately not reset (monotonic, never reused). */
+    acquireShards_.ClearAll();
+    releaseShards_.ClearAll();
 
     std::lock_guard<std::mutex> lock(mutex_);
     UnlinkAllLocked();
@@ -140,17 +62,11 @@ void UrmaFcTxCreditLimiter::Deactivate() noexcept
     FcLimiter::Deactivate();
     /* Fold leftover pre-borrowed balances straight out of the ledger: the gate is closed, so
      * no writer can admit anymore and ReleaseCredit would early-return on the closed gate. */
-    uint64_t releaseLeft = 0;
-    for (uint32_t i = 0; i < kMaxFcReleaseShards; ++i) {
-        releaseLeft += g_releaseShards[i].exchange(0, std::memory_order_relaxed);
-    }
+    const uint64_t releaseLeft = releaseShards_.SumAndClearAll();
     if (releaseLeft != 0 && used_bytes_.load(std::memory_order_relaxed) >= releaseLeft) {
         used_bytes_.fetch_sub(releaseLeft, std::memory_order_relaxed);
     }
-    uint64_t leftover = 0;
-    for (uint32_t i = 0; i < kMaxFcAccounts; ++i) {
-        leftover += g_fcAccounts[i].exchange(0, std::memory_order_relaxed);
-    }
+    const uint64_t leftover = acquireShards_.SumAndClearAll();
     if (leftover != 0 && used_bytes_.load(std::memory_order_relaxed) >= leftover) {
         used_bytes_.fetch_sub(leftover, std::memory_order_relaxed);
     }
@@ -165,10 +81,10 @@ void UrmaFcTxCreditLimiter::ReportParkResumedLocked(uint64_t parkedNs) noexcept
     if (!statEnabled_) {
         return;
     }
-    auto cur = maxParkDurationNs_.load(std::memory_order_relaxed);
-    while (parkedNs > cur && !maxParkDurationNs_.compare_exchange_weak(cur, parkedNs, std::memory_order_relaxed,
-                                                                       std::memory_order_relaxed)) {}
-    totalParkDurationNs_.fetch_add(parkedNs, std::memory_order_relaxed);
+    auto cur = stats_.maxParkDurationNs.load(std::memory_order_relaxed);
+    while (parkedNs > cur && !stats_.maxParkDurationNs.compare_exchange_weak(cur, parkedNs, std::memory_order_relaxed,
+                                                                             std::memory_order_relaxed)) {}
+    stats_.totalParkDurationNs.fetch_add(parkedNs, std::memory_order_relaxed);
 }
 
 bool UrmaFcTxCreditLimiter::PoolAcquireExact(uint64_t wantBytes) noexcept
@@ -179,7 +95,7 @@ bool UrmaFcTxCreditLimiter::PoolAcquireExact(uint64_t wantBytes) noexcept
         if (!oversizePass && !(used < limit_bytes_ && wantBytes <= (limit_bytes_ - used))) {
             /* All-or-nothing at batch granularity: a batch is admitted whole or not at all. */
             if (statEnabled_) {
-                deny_.fetch_add(1, std::memory_order_relaxed);
+                stats_.denyCount.fetch_add(1, std::memory_order_relaxed);
             }
             return false;
         }
@@ -187,18 +103,9 @@ bool UrmaFcTxCreditLimiter::PoolAcquireExact(uint64_t wantBytes) noexcept
          * relaxed accesses the releaser could skip the wake-up and this writer park forever. */
         if (used_bytes_.compare_exchange_weak(used, used + wantBytes, std::memory_order_seq_cst,
                                               std::memory_order_seq_cst)) {
-            /* Observation only; a lost peak sample is harmless. Gated by the stat switch: without
-             * it the data plane pays a relaxed load (and a same-line store on every new peak) per
-             * pool admission. */
-            if (statEnabled_) {
-                uint64_t peak = peak_used_.load(std::memory_order_relaxed);
-                if (used + wantBytes > peak) {
-                    peak_used_.store(used + wantBytes, std::memory_order_relaxed);
-                }
-            }
             if (oversizePass) {
                 if (statEnabled_) {
-                    oversize_grant_.fetch_add(1U, std::memory_order_relaxed);
+                    stats_.oversizeGrantCount.fetch_add(1U, std::memory_order_relaxed);
                 }
             }
             return true;
@@ -219,25 +126,25 @@ uint64_t UrmaFcTxCreditLimiter::AcquireCredit(uint64_t wantBytes) noexcept
     /* Pre-borrow shard: the fast path spends from this thread's own account (conditional CAS,
      * racing only the park reclaim); on shortfall it borrows a fresh chunk when nobody waits
      * (one pool CAS amortized over many batches) and folds its residual back through the full
-     * release path (matching wake included) when they do. chunkBytes_ == 0 (default) skips the
+     * release path (matching wake included) when they do. acquireShardChunkBytes_ == 0 (default) skips the
      * whole branch: baseline behavior. */
-    if (chunkBytes_ != 0) {
-        const uint32_t slot = FcAccountSlot();
-        if (slot < kMaxFcAccounts) {
-            if (AccountTake(slot, wantBytes)) {
+    if (acquireShardChunkBytes_ != 0) {
+        const uint32_t row = acquireShards_.RowOfThisThread();
+        if (acquireShards_.HasRow(row)) {
+            if (acquireShards_.Take(row, wantBytes)) {
                 return wantBytes; /* zero-pool-CAS fast path */
             }
             if (!HasWaiters()) {
-                const uint64_t wantChunk = std::max<uint64_t>(chunkBytes_, wantBytes);
+                const uint64_t wantChunk = std::max<uint64_t>(acquireShardChunkBytes_, wantBytes);
                 if (PoolAcquireExact(wantChunk)) {
                     if (statEnabled_) {
-                        borrowCount_.fetch_add(1U, std::memory_order_relaxed);
+                        stats_.borrowCount.fetch_add(1U, std::memory_order_relaxed);
                     }
-                    g_fcAccounts[slot].fetch_add(wantChunk, std::memory_order_relaxed);
-                    if (AccountTake(slot, wantBytes)) {
+                    acquireShards_.AddAndGet(row, wantChunk);
+                    if (acquireShards_.Take(row, wantBytes)) {
                         return wantBytes;
                     }
-                    /* account drained by a concurrent reclaim: fall back to the global path */
+                    /* row drained by a concurrent reclaim: fall back to the global path */
                     if (PoolAcquireExact(wantBytes)) {
                         return wantBytes;
                     }
@@ -246,27 +153,27 @@ uint64_t UrmaFcTxCreditLimiter::AcquireCredit(uint64_t wantBytes) noexcept
             }
             /* shortfall: fold this thread's residual through the full release path, then the
              * pool view is exact */
-            const uint64_t folded = g_fcAccounts[slot].exchange(0, std::memory_order_relaxed);
+            const uint64_t folded = acquireShards_.Exchange(row);
             if (folded != 0) {
                 if (statEnabled_) {
-                    foldBackCount_.fetch_add(1U, std::memory_order_relaxed);
+                    stats_.foldBackCount.fetch_add(1U, std::memory_order_relaxed);
                 }
                 ReleaseCredit(folded);
             }
-            /* Tier-1 reclaim: drain every release shard so the pool view is exact again */
-            DrainAllReleaseShards();
+            /* Tier-1 reclaim: drain every release row so the pool view is exact again */
+            DrainReleaseShards();
             if (PoolAcquireExact(wantBytes)) {
                 return wantBytes;
             }
             return 0;
         }
-        /* exhausted slot index: safe fallback to the plain global path */
+        /* exhausted row index: safe fallback to the plain global path */
     }
 
     return PoolAcquireExact(wantBytes) ? wantBytes : 0;
 }
 
-uint64_t UrmaFcTxCreditLimiter::ReleaseCredit(uint64_t bytes, bool fromReclaim) noexcept
+uint64_t UrmaFcTxCreditLimiter::ReleaseCredit(uint64_t bytes) noexcept
 {
     if (bytes == 0 || !enabled_ || !active_.load(std::memory_order_acquire)) {
         return 0;
@@ -276,14 +183,10 @@ uint64_t UrmaFcTxCreditLimiter::ReleaseCredit(uint64_t bytes, bool fromReclaim) 
     uint64_t freed = 0;
     uint64_t usedAfter = 0;
     for (;;) {
-        /* Underflow is expected in two scenarios: (1) reclaim releases park demand that was never
-         * acquired from the pool, (2) concurrent ACK releases in a shared pool where the CAS loop
-         * observes a transient used < bytes after another thread's release. The clamp to 0 preserves
-         * accounting correctness in both cases. Count it as a statistic but do not log: the error
+        /* Underflow is expected in one scenario: concurrent ACK releases in a shared pool where the
+         * CAS loop observes a transient used < bytes after another thread's release. The clamp to 0
+         * preserves accounting correctness then. Count it as a statistic but do not log: the error
          * log fires on normal operation and floods server logs under load. */
-        if (UNLIKELY(used < bytes)) {
-            underflow_.fetch_add(1, std::memory_order_relaxed);
-        }
         const uint64_t next = (used >= bytes) ? (used - bytes) : 0ULL;
         /* seq_cst pairs with ParkSocket's store and AcquireCredit's re-check load; see AcquireCredit. */
         if (used_bytes_.compare_exchange_weak(used, next, std::memory_order_seq_cst, std::memory_order_seq_cst)) {
@@ -310,7 +213,7 @@ uint64_t UrmaFcTxCreditLimiter::ReleaseCredit(uint64_t bytes, bool fromReclaim) 
     }
     if (available < min_want_.load(std::memory_order_relaxed)) {
         if (statEnabled_) {
-            gate_skip_.fetch_add(1, std::memory_order_relaxed);
+            stats_.gateSkipCount.fetch_add(1, std::memory_order_relaxed);
         }
         return freed;
     }
@@ -329,23 +232,22 @@ uint64_t UrmaFcTxCreditLimiter::ReleaseCredit(uint64_t bytes, bool fromReclaim) 
     }
     if (targets.empty()) {
         if (statEnabled_) {
-            match_miss_.fetch_add(1, std::memory_order_relaxed);
+            stats_.matchMissCount.fetch_add(1, std::memory_order_relaxed);
         }
         return freed;
     }
     for (const auto &target : targets) {
         if (LIKELY(notify_(target.fd, target.sockGeneration) == 0)) {
             if (statEnabled_) {
-                wakes_.fetch_add(1, std::memory_order_relaxed);
+                stats_.wakeCount.fetch_add(1, std::memory_order_relaxed);
             }
             continue;
         }
         /* Notify failed, which is what the hook reports for a socket that is gone. The registration is
          * not touched any more: its node lives in the socket, which may be freed by now. It stays woken
          * (later releases step over it) until its writer parks again or its socket unregisters it. */
-        wake_lost_.fetch_add(1, std::memory_order_relaxed);
         if (statEnabled_) {
-            wakeDroppedCount_.fetch_add(1, std::memory_order_relaxed);
+            stats_.wakeDroppedCount.fetch_add(1, std::memory_order_relaxed);
         }
     }
     return freed;
@@ -370,62 +272,59 @@ void UrmaFcTxCreditLimiter::ShardReclaimAll() noexcept
     if (!enabled_ || !active_.load(std::memory_order_acquire)) {
         return;
     }
-    /* Tier-2: writer account residuals (accounts exist only while the pre-borrow shard is on). */
-    if (chunkBytes_ != 0) {
-        uint64_t sum = 0;
-        const uint32_t n = std::min<uint32_t>(g_fcAccountNext.load(std::memory_order_relaxed), kMaxFcAccounts);
-        for (uint32_t i = 0; i < n; ++i) {
-            sum += g_fcAccounts[i].exchange(0, std::memory_order_relaxed);
-        }
+    /* Tier-2: writer residuals (rows exist only while the acquire shard is on). */
+    if (acquireShardChunkBytes_ != 0) {
+        const uint64_t sum = acquireShards_.SumAndClearAll();
         if (sum != 0) {
             if (statEnabled_) {
-                reclaimCount_.fetch_add(1U, std::memory_order_relaxed);
+                stats_.reclaimCount.fetch_add(1U, std::memory_order_relaxed);
             }
             ReleaseCredit(sum); /* full release path, matching wake included: drained bytes wake waiters at once */
         }
     }
-    /* Tier-1: poller release shard residuals, so the park-retry re-check sees an exact pool. */
-    DrainAllReleaseShards();
+    /* Tier-1: poller release residuals, so the park-retry re-check sees an exact pool. */
+    DrainReleaseShards();
 }
 
-void UrmaFcTxCreditLimiter::ReleaseCreditEx(uint64_t bytes, bool fromReclaim) noexcept
+void UrmaFcTxCreditLimiter::ReleaseCreditEx(uint64_t bytes) noexcept
 {
     if (bytes == 0 || !enabled_ || !active_.load(std::memory_order_acquire)) {
         return;
     }
-    /* Release shard: fetch_add this thread's slot (private line, zero global-line traffic);
-     * past the threshold the holder folds once into the pool with the matching wake, and
-     * threshold 0 folds every call (= the plain-pool baseline). Racing a concurrent drain,
-     * the exchange(0) return is authoritative: whichever side grabs the balance releases it,
-     * so no byte is lost. */
-    const uint32_t slot = ReleaseShardSlot();
-    if (slot >= kMaxFcReleaseShards) {
-        ReleaseCredit(bytes, fromReclaim); /* slots exhausted: safe fallback to the plain pool release */
+    /* Threshold 0 is the off switch (the event adapter forces it when the acquire shard is off):
+     * return straight to the pool without touching a row, so an A/B against the shard measures no
+     * shard activity at all - not even a row allocation. */
+    if (releaseFoldThresholdBytes_ == 0) {
+        ReleaseCredit(bytes);
         return;
     }
-    const uint64_t bal = g_releaseShards[slot].fetch_add(bytes, std::memory_order_relaxed) + bytes;
-    if (bal >= releaseFoldThreshold_) {
-        const uint64_t folded = g_releaseShards[slot].exchange(0, std::memory_order_relaxed);
+    /* Release shard: fetch_add this thread's row (private line, zero global-line traffic);
+     * past the threshold the holder folds once into the pool with the matching wake. Racing a
+     * concurrent drain, the exchange(0) return is authoritative: whichever side grabs the balance
+     * releases it, so no byte is lost. */
+    const uint32_t row = releaseShards_.RowOfThisThread();
+    if (!releaseShards_.HasRow(row)) {
+        ReleaseCredit(bytes); /* rows exhausted: safe fallback to the plain pool release */
+        return;
+    }
+    const uint64_t balance = releaseShards_.AddAndGet(row, bytes);
+    if (balance >= releaseFoldThresholdBytes_) {
+        const uint64_t folded = releaseShards_.Exchange(row);
         if (folded != 0) {
-            ReleaseCredit(folded, fromReclaim);
+            ReleaseCredit(folded);
             if (statEnabled_) {
-                releaseFoldCount_.fetch_add(1U, std::memory_order_relaxed);
-                releaseFoldBytes_.fetch_add(folded, std::memory_order_relaxed);
+                stats_.releaseFoldCount.fetch_add(1U, std::memory_order_relaxed);
             }
         }
     }
 }
 
-void UrmaFcTxCreditLimiter::DrainAllReleaseShards() noexcept
+void UrmaFcTxCreditLimiter::DrainReleaseShards() noexcept
 {
     if (!enabled_ || !active_.load(std::memory_order_acquire)) {
         return;
     }
-    uint64_t sum = 0;
-    const uint32_t n = std::min<uint32_t>(g_releaseShardNext.load(std::memory_order_relaxed), kMaxFcReleaseShards);
-    for (uint32_t i = 0; i < n; ++i) {
-        sum += g_releaseShards[i].exchange(0, std::memory_order_relaxed);
-    }
+    const uint64_t sum = releaseShards_.SumAndClearAll();
     if (sum != 0) {
         ReleaseCredit(sum); /* full release path, matching wake included */
     }
@@ -433,49 +332,13 @@ void UrmaFcTxCreditLimiter::DrainAllReleaseShards() noexcept
 
 uint64_t UrmaFcTxCreditLimiter::ReleaseShardResidual() const noexcept
 {
-    uint64_t sum = 0;
-    const uint32_t n = std::min<uint32_t>(g_releaseShardNext.load(std::memory_order_relaxed), kMaxFcReleaseShards);
-    for (uint32_t i = 0; i < n; ++i) {
-        sum += g_releaseShards[i].load(std::memory_order_relaxed);
-    }
-    return sum;
+    return releaseShards_.SumAllocated();
 }
 
-int UrmaFcTxCreditLimiter::CurrentAccountSlot() const noexcept
+int UrmaFcTxCreditLimiter::CurrentAcquireShardRow() const noexcept
 {
-    const uint32_t slot = t_fcAccountSlot;
-    return (slot < kMaxFcAccounts) ? static_cast<int>(slot) : -1;
-}
-
-bool UrmaFcTxCreditLimiter::BeginReclaimIdle(uint64_t minIntervalNs) noexcept
-{
-    const uint64_t now = StatNowNs();
-    const uint64_t last = last_reclaim_ns_.load(std::memory_order_relaxed);
-    if (now - last < minIntervalNs) {
-        return false;
-    }
-    bool expected = false;
-    if (!reclaim_in_progress_.compare_exchange_strong(expected, true, std::memory_order_acq_rel)) {
-        return false;
-    }
-    last_reclaim_ns_.store(now, std::memory_order_relaxed);
-    return true;
-}
-
-void UrmaFcTxCreditLimiter::CollectIdleWaiters(uint64_t timeoutNs,
-                                               std::vector<std::tuple<int, uint64_t, uint64_t>> &out) noexcept
-{
-    const uint64_t now = StatNowNs();
-    std::lock_guard<std::mutex> lock(mutex_);
-    for (const UrmaTxCreditWaiter *w = head_; w != nullptr; w = w->next) {
-        /* Only a queued registration is waiting; a woken one is about to be answered. */
-        if (!w->queued || w->parkTime == 0 || now < w->parkTime) {
-            continue;
-        }
-        if (now - w->parkTime >= timeoutNs) {
-            out.emplace_back(w->fd, w->sockGeneration, w->wantBytes);
-        }
-    }
+    const uint32_t row = acquireShards_.CurrentRowOfThisThread();
+    return acquireShards_.HasRow(row) ? static_cast<int>(row) : -1;
 }
 
 void UrmaFcTxCreditLimiter::UnlinkAllLocked() noexcept
@@ -484,6 +347,11 @@ void UrmaFcTxCreditLimiter::UnlinkAllLocked() noexcept
     while (head_ != nullptr) {
         RemoveLocked(*head_);
     }
+    /* The queue is empty now, so the count is 0 whatever the per-node flags said: a flag read from
+     * memory that no longer belongs to a live socket must not leave the count adrift, which would
+     * make the gate look idle and stop waking anybody. */
+    queued_ = 0;
+    PublishQueuedLocked();
 }
 
 void UrmaFcTxCreditLimiter::UnlinkLocked(UrmaTxCreditWaiter &waiter) noexcept
@@ -533,14 +401,15 @@ void UrmaFcTxCreditLimiter::PublishQueuedLocked() noexcept
 }
 
 uint64_t UrmaFcTxCreditLimiter::ParkSocket(UrmaTxCreditWaiter &waiter, int fd, uint64_t sockGeneration,
-                                           uint64_t wantBytes, uint64_t heldParkTime, uint64_t *parkTimeOut) noexcept
+                                           uint64_t wantBytes, uint64_t heldParkTime, uint64_t *parkTimeOut,
+                                           const std::atomic<int32_t> *inflightCredit, uint64_t perConnBytes) noexcept
 {
     if (!enabled_ || !active_.load(std::memory_order_acquire) || fd < 0) {
         return 0;
     }
     /* KPI counts every park attempt, whatever state the socket is in. */
     if (statEnabled_) {
-        parks_.fetch_add(1, std::memory_order_relaxed);
+        stats_.parkCount.fetch_add(1, std::memory_order_relaxed);
     }
 
     std::lock_guard<std::mutex> lock(mutex_);
@@ -557,12 +426,12 @@ uint64_t UrmaFcTxCreditLimiter::ParkSocket(UrmaTxCreditWaiter &waiter, int fd, u
     } else if (!wasQueued) {
         /* Lost race: the caller holds the parkTime of this woken registration. Back to waiting in place. */
         if (statEnabled_) {
-            wakeLostRaceCount_.fetch_add(1, std::memory_order_relaxed);
+            stats_.wakeLostRaceCount.fetch_add(1, std::memory_order_relaxed);
         }
     } else {
         /* Still queued (a retry, possibly by another writer on the same socket): refresh in place. */
         if (statEnabled_) {
-            repeatParkCount_.fetch_add(1, std::memory_order_relaxed);
+            stats_.repeatParkCount.fetch_add(1, std::memory_order_relaxed);
         }
     }
     /* Park epoch never reused (0 = no registration), so a stale unpark cannot match a newer one. */
@@ -573,6 +442,8 @@ uint64_t UrmaFcTxCreditLimiter::ParkSocket(UrmaTxCreditWaiter &waiter, int fd, u
     waiter.wantBytes = wantBytes;
     waiter.sockGeneration = sockGeneration;
     waiter.fd = fd;
+    waiter.inflightCredit = inflightCredit;
+    waiter.perConnBytes = perConnBytes;
     waiter.queued = true;
     if (!wasQueued) {
         ++queued_;
@@ -622,15 +493,29 @@ void UrmaFcTxCreditLimiter::UnparkSocket(UrmaTxCreditWaiter &waiter) noexcept
     }
 }
 
+static uint64_t HeldBytesOf(const UrmaTxCreditWaiter &waiter) noexcept
+{
+    if (waiter.inflightCredit == nullptr) {
+        return 0;
+    }
+    const int32_t held = waiter.inflightCredit->load(std::memory_order_relaxed);
+    return (held > 0) ? static_cast<uint64_t>(held) : 0ULL;
+}
+
 void UrmaFcTxCreditLimiter::TakeMatchingWaitersLocked(uint64_t available, uint64_t usedBytes,
                                                       std::vector<WakeTarget> &targets) noexcept
 {
     /* Strict FIFO: mark every queued registration from the head as woken while its demand still fits;
      * the first one that does not fit ends the round for everyone behind it. A registration that is
-     * already woken is stepped over. An oversize head never fits here: it is woken only when nothing
-     * else was woken and the pool is empty, and then takes the whole window. */
+     * already woken is stepped over, and so is one its own share blocks: no pool release can let it
+     * proceed, so it must not spend the wake-up (its ack frees the share, and the next round then
+     * finds it fitting). An oversize head never fits here: it is woken only when nothing else was
+     * woken and the pool is empty, and then takes the whole window. */
     for (UrmaTxCreditWaiter *waiter = head_; waiter != nullptr; waiter = waiter->next) {
         if (!waiter->queued) {
+            continue;
+        }
+        if (!TxCreditFitsShare(HeldBytesOf(*waiter), waiter->wantBytes, waiter->perConnBytes)) {
             continue;
         }
         const bool oversize = (waiter->wantBytes > limit_bytes_);
@@ -668,39 +553,6 @@ uint64_t UrmaFcTxCreditLimiter::OldestWaitNs() const noexcept
         return (now > w->parkTime) ? (now - w->parkTime) : 0ULL;
     }
     return 0ULL;
-}
-
-void UrmaFcTxCreditLimiter::ReportStuckWaiters(uint64_t nowNs) noexcept
-{
-    uint64_t last = lastStuckReportNs_.load(std::memory_order_relaxed);
-    if (last != 0 && nowNs - last < kStuckWaitReportIntervalNs) {
-        return;
-    }
-    int32_t oldestFd = -1;
-    uint64_t age = 0;
-    {
-        std::lock_guard<std::mutex> lock(mutex_);
-        for (const UrmaTxCreditWaiter *w = head_; w != nullptr; w = w->next) {
-            if (w->queued && w->parkTime != 0 && nowNs >= w->parkTime) {
-                oldestFd = w->fd;
-                age = nowNs - w->parkTime;
-                break;
-            }
-        }
-    }
-    if (oldestFd == -1 || age < kStuckWaitNs) {
-        return;
-    }
-    if (!lastStuckReportNs_.compare_exchange_strong(last, nowNs, std::memory_order_relaxed)) {
-        return; /* another scanner reported within the interval */
-    }
-    if (statEnabled_) {
-        stuckReportCount_.fetch_add(1, std::memory_order_relaxed);
-    }
-    const auto queuedNow = static_cast<unsigned>(waiting_.load(std::memory_order_relaxed));
-    UBS_VLOG_WARN("tx credit wait stuck: oldest fd=%d waited %llu ms, queued=%u, pool used=%llu bytes", oldestFd,
-                  static_cast<unsigned long long>(age / UBSOCKET_MS_TO_NS), queuedNow,
-                  static_cast<unsigned long long>(used_bytes_.load(std::memory_order_relaxed)));
 }
 
 } // namespace urma

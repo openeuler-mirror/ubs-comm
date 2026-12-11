@@ -17,6 +17,7 @@ URMA 数据 post 成功后，部分发送资源要等对端协议 ACK 才能释�
 - 记录本端最近成功发送时间、最近有效 ACK 时间和在途 batch 数。
 - 在超时日志中关联连接、在途数量和等待时长。
 - 在 ACK 超时后让 bRPC 通过后续写入失败发现断链，沿用现有的对端通知和发送资源回收路径。
+- 开启发送信用流控（`tx_fc`）时，判死的同时归还该连接在途的发送信用，不等到连接关闭（§4.5）。
 - 按固定周期扫描活跃链，链表为空时休眠到下一轮。
 - 保持原生 TCP 和 TCP fallback 的现有 I/O 语义。
 
@@ -199,6 +200,7 @@ sequenceDiagram
     opt 由本端主动建链
         M->>S: 记录旧 conn_id
     end
+    M->>S: 摘掉等待登记并归还在途发送信用
     B->>S: 下一次 send 或 writev
     S-->>B: 返回 EPIPE
     B->>S: 走现有失败处理并调用 close
@@ -217,8 +219,9 @@ sequenceDiagram
 2. `close()` 摘除旧 socket 和 epoll 映射，通过 `DeferClose()` 把旧对象放入延迟队列，随后沿用 `PostCloseToPeer()` 尝试发送零 payload 的 `CLOSE`。送达后，对端读取剩余数据后看到 EOF。客户端记录了旧连接号时，下次建链可携带 `last_conn_id` 协助服务端标记旧连接失效。服务端先发现超时时，对端通过 `CLOSE` 或现有错误感知机制发现断链。
 3. 当前基线通过 `UrmaBackend::ScheduleDeferredCloseSweep()` 在 `UrmaResourceReaper` 中每秒扫描一次 `DeferClose()` 队列。关闭入队满 30 秒后释放该队列引用。扫描随完整 URMA backend 初始化启动，独立于 KeepAlive 配置。
 4. 最后一份引用释放时，`UnInitialize()` 扫描 dedicated send ring 的剩余 `BlockRef` 和 TX credit，shared provider 通过 `OnSocketClose()` 归还剩余 4 KiB 发送页及其引用和 credit。dedicated send ring 等已拆除的资源交给 `UrmaResourceReaper` 异步销毁。超时线程持有的引用在坏链登记和日志输出后释放。
+5. 开启发送信用流控（`tx_fc`）时，判死分支同时调用一次 `socket->FcTxCredit().IsolateTxCredit()`（`UrmaFcTxCredit::IsolateTxCredit`，发端流控的整体设计见 [UBSOCKET-TX-FLOW-CONTROL-DESIGN.ch.md](UBSOCKET-TX-FLOW-CONTROL-DESIGN.ch.md)）：取走该连接在途的发送信用还回进程级信用池，给 socket 打隔离标记，并摘掉它的等待登记。`WriteVOnce` 之所以敢对 `BROKEN` 连接直接返回 `EPIPE`，前提是在途信用已经归还——错误 CQE 路径满足，ack 超时路径由此补齐。不补的话，没有后续 I/O 的死连接会一直押着信用，同一进程的其余连接全部被拒。隔离标记覆盖"写者刚过 `EPIPE` 检查、还没进信用闸门"的并发窗口，在途账为空时同样要打：否则那个写者会给死连接充上一笔永远没人确认的信用。先摘等待登记再归还，归还触发的唤醒才不会被死连接的队头吞掉。
 
-30 秒从 bRPC 调用 `close()` 入队时起算，到达后由下一次扫描处理。它只约束延迟队列持有的引用。如果 bRPC 尚未关闭旧 fd，或 `CLOSE` 已提交但 pending-close 引用尚未释放，实际析构还会继续等待。`CLOSE` 的发送 CQE 负责释放 pending-close 引用，它不表示对端的 RDMA READ 已排空。晚到 ACK 和 CQE 继续由现有完成路径处理，超时线程只摘除计时登记。
+30 秒从 bRPC 调用 `close()` 入队时起算，到达后由下一次扫描处理。它只约束延迟队列持有的引用。如果 bRPC 尚未关闭旧 fd，或 `CLOSE` 已提交但 pending-close 引用尚未释放，实际析构还会继续等待。`CLOSE` 的发送 CQE 负责释放 pending-close 引用，它不表示对端的 RDMA READ 已排空。晚到 ACK 和 CQE 继续由现有完成路径处理，超时线程只摘除计时登记，并归还在途的发送信用。
 
 参考 [close 入口](../../src/ubsocket/csrc/ubsocket_sock.cpp#L75)、[CLOSE 通知](../../src/ubsocket/csrc/core/urma/urma_socket.cpp#L461)、[延迟关闭队列](../../src/ubsocket/csrc/core/ubsocket_socket.cpp#L61)、[连接资源回收](../../src/ubsocket/csrc/core/urma/urma_socket.cpp#L270)、[重连旧连接清理](../../src/ubsocket/csrc/core/urma/urma_conn_ops.cpp#L422)。
 
@@ -309,6 +312,7 @@ private:
 | `UrmaSocket::OnDataAck` | 现有 ACK handler 在首次有效 ACK 的成功路径调用，更新 ACK 时间并递减在途计数。 |
 | `UrmaSocket::TryMarkTxAckBroken` | 在已有 `connect_state_lock_` 下将 `SOCK_STAT_ESTABLISHED` 转为 `SOCK_STAT_BROKEN`，返回这次调用是否完成状态推进。 |
 | `UrmaSocket::RecordBrokenConn` | 解锁后为 `SOCK_CREATE_TYPE_CONNECT` 连接登记旧连接号。 |
+| `UrmaFcTxCredit::IsolateTxCredit` | 判死分支在解锁后调用：先给 socket 打隔离标记（账面为空也打，写者可能已过 `EPIPE` 检查），再摘掉等待登记（先摘后还，这笔归还触发的唤醒不会落到死登记的队头上），最后取走在途发送信用还回信用池。只影响发送信用流控，不改断链行为。 |
 | `PeriodicManager::Register` | 依次获取 `list_mutex_`、`timer_spin_lock_`，复核接收状态、连接、计数和登记标志，通过后持引用并挂入待接入链。 |
 | `PeriodicManager::Scan` | 遍历合并后的活跃链，原地摘除失效或超时节点，锁外报告本轮确认的超时并归还引用。返回尾节点供下轮拼接。 |
 | `UnlinkTimer` | 更新链指针并清除 `tx_timer_added_`。空闲摘链、超时摘链和停止清扫共用。 |
@@ -420,6 +424,7 @@ Socket ACK 检测默认启用，阈值为 `1000 ms`。在启动 URMA 进程前�
 | 传输和去重 | Legacy ring、provider、Large / Compose、inline ACK、本地 SEND CQE、重复和乱序 ACK、slot 复用。 |
 | 并发与生命周期 | 覆盖 ACK、close 与超时竞争，旧节点摘链前后重新发送，晚到 ACK 仍只释放一次，超时摘链后不再登记。停止监测只清理引用。验证禁用保活时线程仍扫描到期条目。 |
 | bRPC 集成 | 模拟协议 ACK 停滞，验证下次写返回 `EPIPE`、bRPC 关闭旧 fd、对端 `CLOSE` 行为、重连和延迟回收。覆盖 `CLOSE` 提交失败及 pending-close 引用晚释放，分别检查 shared 页、dedicated `BlockRef` 和 TX credit。 |
+| 发送信用流控 | 判死后在途信用回池、等待登记摘除，死连接的写者得 `EPIPE` 且不再扣信用，晚到 ACK 不虚增信用。 |
 | 性能与兼容 | 使用 UBSocket `ctest` 验证 URMA、原生 TCP 和 fallback。对比功能关开时的小包吞吐及 P99，分别测量大量空闲连接与高活跃连接数下的扫描成本。 |
 
 并发测试使用 mockcpp 和同步点构造交错，延迟队列测试通过控制关闭时间验证基线的扫描和回收。单用例在 1 秒内完成。接入超时断链后验证 bRPC 关闭及传输资源回收。沿用现有单测文件及 CMake 接入方式。
