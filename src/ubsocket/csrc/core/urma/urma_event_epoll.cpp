@@ -474,13 +474,18 @@ int UrmaEventPoll::EpollCtlAdd(int fd, struct epoll_event *event)
     if (sock != nullptr) {
         auto sockBase = RefStaticCastToRaw<SocketBase>(sock);
         if (sockBase != nullptr && sockBase->PendingConnectSock()) {
-            errno = 0;
+            /* 延迟注册是"成功返回 0"，必须原样归还调用方 errno：非阻塞 connect 的调用方
+             * （gRPC 在 connect 返回 EINPROGRESS 后紧跟 epoll_ctl(ADD)）依赖 errno 仍为
+             * EINPROGRESS 判断建链是否在进行，成功路径改写 errno 会被其误判为立即连接失败。 */
+            const int savedErrno = errno;
             if (sockBase->DeferEpollAdd(this, event->events, event->data)) {
+                errno = savedErrno;
                 return 0;
             }
             if (errno == EEXIST) {
                 return -1;
             }
+            errno = savedErrno;
         }
     }
 
