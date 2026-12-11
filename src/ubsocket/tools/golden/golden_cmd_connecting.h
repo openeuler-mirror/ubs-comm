@@ -11,8 +11,11 @@
 #ifndef UBS_COMM_GOLDEN_CMD_CONNECTING_H
 #define UBS_COMM_GOLDEN_CMD_CONNECTING_H
 
-#include "common/ubsocket_thread_pool.h"
-#include "core/urma/urma_wrapper.h"
+#include <cstdint>
+#include <ostream>
+#include <string>
+#include <unordered_set>
+
 #include "golden_cmd.h"
 
 namespace golden {
@@ -31,79 +34,74 @@ protected:
 
     friend std::ostream &operator<<(std::ostream &os, const SubCommandConnecting &o)
     {
-        os << "device name: " << o.device_name_ << ", device eid index: " << o.device_eid_index_
-           << ", role: " << o.role_ << ", protocol: " << o.protocol_ << ", ip: " << o.ip_ << ", port: " << o.port_
-           << ", thread count: " << o.thread_count_;
-
+        os << "role: " << o.role_ << ", protocol: " << o.protocol_ << " (effective: " << o.effective_protocol_
+           << "), ip: " << o.ip_ << ", port: " << o.port_ << ", thread count: " << o.thread_count_;
+        if (o.has_device_name_) {
+            os << ", device name: " << o.device_name_;
+        }
+        if (o.has_device_eid_index_) {
+            os << ", device eid index: " << o.device_eid_index_;
+        }
         return os;
     }
 
 private:
-    int DoExecuteUrma() noexcept;
+    bool has_device_name_ = false;      /* whether --device-name was explicitly provided */
+    bool has_device_eid_index_ = false; /* whether --device-eid-index was explicitly provided */
+    std::string device_name_;
+    int32_t device_eid_index_ = 0;
+    std::string role_;
+    std::string protocol_;           /* CLI protocol (ub|tcp|urma_rtp) */
+    std::string effective_protocol_; /* normalized protocol (ub|tcp) */
+    std::string ip_;
+    int32_t port_ = 0;
+    int32_t thread_count_ = 1; /* concurrent client threads (1 epoll + 1 connection per thread) */
 
-private:
-    std::string device_name_;      /* sub part of device name */
-    int32_t device_eid_index_ = 0; /* eid index */
-    std::string role_;             /* client or server */
-    std::string protocol_;         /* protocol */
-    std::string ip_;               /* server ip */
-    int32_t port_ = 0;             /* server port */
-    int32_t thread_count_ = 1;     /* how many concurrent thread */
-
-    friend class UrmaServer;
-    friend class UrmaClient;
+    friend class UbsocketConnClient;
+    friend class UbsocketConnServer;
 };
 
-/*********************************urma sart*******************************************/
-struct UrmaExchange {
-    uint32_t token = 0;
-    urma_jetty_id_t raw_jetty_id{};
-
-    friend std::ostream &operator<<(std::ostream &os, const UrmaExchange &ex)
-    {
-        os << "jetty id: " << ex.raw_jetty_id.id;
-        return os;
-    }
-};
-
-class UrmaClient {
+class UbsocketConnClient {
 public:
-    explicit UrmaClient(const SubCommandConnecting &cmd, const ock::ubs::urma::UrmaContextPtr &context)
-        : cmd_(cmd),
-          context_(context)
-    {
-    }
+    explicit UbsocketConnClient(const SubCommandConnecting &cmd) noexcept : cmd_(cmd) {}
 
     int Run() noexcept;
 
 private:
     const SubCommandConnecting &cmd_;
-    const ock::ubs::urma::UrmaContextPtr context_;
-    ock::ubs::ExecutorService thread_pool_;
 };
 
-class UrmaServer {
+class UbsocketConnServer {
 public:
-    explicit UrmaServer(const SubCommandConnecting &cmd, const ock::ubs::urma::UrmaContextPtr &context)
-        : cmd_(cmd),
-          context_(context)
-    {
-    }
-    ~UrmaServer()
-    {
-        close(socket_listen_fd_);
-        socket_listen_fd_ = -1;
-    }
+    explicit UbsocketConnServer(const SubCommandConnecting &cmd) noexcept : cmd_(cmd) {}
+    ~UbsocketConnServer();
 
     int Run() noexcept;
 
 private:
+    struct ServerStats {
+        uint64_t total_accepted = 0;
+        uint64_t total_urma = 0;
+        uint64_t total_tcp = 0;
+        uint64_t proto_unknown = 0;
+        uint64_t register_failed = 0;
+        uint64_t peak_active = 0;
+    };
+
+    int SetupListenSocket() noexcept;
+    void PrintBanner() const noexcept;
+    int DrainAcceptQueue(bool expect_urma, ServerStats &stats) noexcept;
+    void DrainClientRead(int fd, bool expect_urma, uint8_t *buf, size_t buf_size) noexcept;
+    void DetachAndCloseFd(int fd) noexcept;
+    void CloseClientFd(int fd) noexcept;
+    void CloseAll() noexcept;
+
+private:
     const SubCommandConnecting &cmd_;
-    const ock::ubs::urma::UrmaContextPtr context_;
-    ock::ubs::ExecutorService thread_pool_;
-    int socket_listen_fd_ = -1;
+    int listen_fd_ = -1;
+    int epoll_fd_ = -1;
+    std::unordered_set<int> active_fds_;
 };
-/*********************************urma end*******************************************/
 } // namespace golden
 
 #endif // UBS_COMM_GOLDEN_CMD_CONNECTING_H

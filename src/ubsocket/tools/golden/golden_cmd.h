@@ -56,7 +56,7 @@ protected:
  * ubsocket resource release guard: calls ubsocket_uninit() uniformly on scope exit.
  * Symmetric with the initialization done by each subcommand's DoInitialize() via
  * InitUbsocket(); ubsocket_uninit() is idempotent, so it is a safe no-op for uninitialized
- * cases such as -h/-v, and also finalizes show/conn which initialize UrmaBackend directly.
+ * cases such as -h/-v, and also finalizes show which initializes UrmaBackend directly.
  */
 class UbsocketReleaseGuard {
 public:
