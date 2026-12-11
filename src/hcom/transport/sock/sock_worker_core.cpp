@@ -364,6 +364,11 @@ SResult SockWorker::Start()
         return SS_PARAM_INVALID;
     }
     mNeedToStop = false;
+    {
+        /* allow registrations again: a previous Stop() may have swept the list */
+        std::lock_guard<std::mutex> listGuard(mSockListMutex);
+        mStopping = false;
+    }
     std::thread tmpThread(&SockWorker::RunInThread, this, mOptions.cpuId);
     mProgressThr = std::move(tmpThread);
 
@@ -379,17 +384,55 @@ SResult SockWorker::Start()
 
 void SockWorker::Stop()
 {
-    std::lock_guard<std::mutex> guard(mMutex);
-    if (!mStarted) {
-        return;
+    {
+        std::lock_guard<std::mutex> guard(mMutex);
+        if (mStarted) {
+            mNeedToStop = true;
+            if (mProgressThr.joinable()) {
+                mProgressThr.join();
+            }
+            mStarted = false;
+        }
     }
 
-    mNeedToStop = true;
-    if (mProgressThr.joinable()) {
-        mProgressThr.join();
+    /* the progress thread is gone; reclaim the socks which were never removed from epoll */
+    ReleaseAllRegisteredSocks();
+}
+
+void SockWorker::ReleaseAllRegisteredSocks()
+{
+    std::vector<Sock *> socks;
+    {
+        std::lock_guard<std::mutex> guard(mSockListMutex);
+        /* From now on no sock may be registered again; otherwise it would keep a registration reference that
+         * nobody ever releases. */
+        mStopping = true;
+        Sock *cur = mSockHead;
+        mSockHead = nullptr;
+        while (cur != nullptr) {
+            Sock *next = cur->mWorkerNext;
+            /* unlink completely under the mutex: these fields are guarded by it, a concurrent LinkSockLocked
+             * must never observe a half-unlinked node. */
+            cur->mWorkerPrev = nullptr;
+            cur->mWorkerNext = nullptr;
+            cur->mInWorkerEpoll = false;
+            socks.push_back(cur);
+            cur = next;
+        }
     }
 
-    mStarted = false;
+    /* outside the mutex: epoll_ctl and DecreaseRef may block, and DecreaseRef may even destroy the sock */
+    for (Sock *sock : socks) {
+        if (sock->FD() != INVALID_FD) {
+            (void)epoll_ctl(mEpollHandle, EPOLL_CTL_DEL, sock->FD(), nullptr);
+        }
+        sock->DecreaseRef();
+    }
+
+    if (!socks.empty()) {
+        NN_LOG_WARN("[Sock] released " << socks.size() << " residual sock(s) still registered in worker "
+                                       << DetailName());
+    }
 }
 
 SResult SockWorker::PostReadAck(SockOpContextInfo &opCtx)

@@ -193,6 +193,24 @@ public:
         NN_LOG_TRACE_INFO("Adding sock " << sock->Id() << " address " << sock << " fd " << sock->FD()
                                          << " into sock worker " << mName);
 
+        /* Keep "added into epoll" and "tracked with the registration reference" atomic: a concurrent
+         * RemoveFromEpoll from the progress thread must never observe an fd that is registered but not
+         * tracked, otherwise the registration reference would be missed. */
+        std::lock_guard<std::mutex> guard(mSockListMutex);
+        /* Refuse registrations once the worker starts sweeping: a sock linked after the sweep would keep a
+         * registration reference which nobody ever releases. */
+        if (NN_UNLIKELY(mStopping)) {
+            NN_LOG_WARN("Reject adding sock " << sock->Id() << " fd " << sock->FD() << " into sock worker " << mName
+                                              << " as it is stopping");
+            return SS_SOCK_EPOLL_OP_FAILED;
+        }
+        /* Idempotent: a sock already linked must not be added twice, otherwise the list would become a cycle and
+         * one extra registration reference would leak. */
+        if (NN_UNLIKELY(sock->mInWorkerEpoll)) {
+            NN_LOG_ERROR("Sock " << sock->Id() << " fd " << sock->FD() << " is already registered in sock worker "
+                                 << mName);
+            return SS_OK;
+        }
         if (NN_UNLIKELY(epoll_ctl(mEpollHandle, EPOLL_CTL_ADD, sock->FD(), &evNewFd) != 0)) {
             NN_LOG_ERROR("Failed to add fd " << sock->FD() << " into epoll for sock worker " << mName << ", errno "
                                              << errno);
@@ -200,6 +218,7 @@ public:
         }
 
         sock->IncreaseRef();
+        LinkSockLocked(sock);
         return SS_OK;
     }
 
@@ -236,20 +255,23 @@ public:
     {
         NN_ASSERT_LOG_RETURN(sock != nullptr, SS_PARAM_INVALID)
 
-        if (sock->FD() == INVALID_FD) {
-            return SS_PARAM_INVALID;
+        bool owned = false;
+        {
+            std::lock_guard<std::mutex> guard(mSockListMutex);
+            owned = UnlinkSockLocked(sock);
+        }
+        if (!owned) {
+            /* never registered, or already released by ReleaseAllRegisteredSocks */
+            return SS_OK;
         }
 
-        NN_LOG_TRACE_INFO("Deleting sock " << sock->Id() << " fd " << sock->FD() << " from sock worker " << mName);
-
-        if (NN_UNLIKELY(epoll_ctl(mEpollHandle, EPOLL_CTL_DEL, sock->FD(), nullptr) != 0)) {
-            if (errno == ENOENT) {
-                NN_LOG_ERROR("Sock " << sock->Id() << " fd " << sock->FD() << " has been removed from epoll in worker "
-                                     << mName);
-                return SS_OK;
+        /* mFd may be closed already (INVALID_FD): closing an fd removes it from epoll in the kernel, and
+         * issuing EPOLL_CTL_DEL with a recycled fd number could hit an unrelated socket. */
+        if (sock->FD() != INVALID_FD) {
+            if (NN_UNLIKELY(epoll_ctl(mEpollHandle, EPOLL_CTL_DEL, sock->FD(), nullptr) != 0 && errno != ENOENT)) {
+                NN_LOG_WARN("Failed to delete fd " << sock->FD() << " from epoll in sock worker " << mName << ", errno "
+                                                   << errno << ", release sock " << sock->Id() << " anyway");
             }
-            NN_LOG_ERROR("Failed to remove from epoll for sock worker " << mName << ", errno " << errno);
-            return SS_SOCK_EPOLL_OP_FAILED;
         }
 
         sock->DecreaseRef();
@@ -264,6 +286,42 @@ private:
     SResult Validate();
     void RunInThread(int16_t cpuId);
     void UnInitializeInner();
+    void ReleaseAllRegisteredSocks();
+
+    /* The two helpers below must be called with mSockListMutex held. */
+    inline void LinkSockLocked(Sock *sock)
+    {
+        sock->mWorkerPrev = nullptr;
+        sock->mWorkerNext = mSockHead;
+        if (mSockHead != nullptr) {
+            mSockHead->mWorkerPrev = sock;
+        }
+        mSockHead = sock;
+        sock->mInWorkerEpoll = true;
+    }
+
+    /* Return true if the sock was tracked (and therefore owns one registration reference), false otherwise. */
+    inline bool UnlinkSockLocked(Sock *sock)
+    {
+        if (!sock->mInWorkerEpoll) {
+            return false;
+        }
+
+        if (sock->mWorkerPrev != nullptr) {
+            sock->mWorkerPrev->mWorkerNext = sock->mWorkerNext;
+        } else {
+            mSockHead = sock->mWorkerNext;
+        }
+        if (sock->mWorkerNext != nullptr) {
+            sock->mWorkerNext->mWorkerPrev = sock->mWorkerPrev;
+        }
+
+        sock->mWorkerPrev = nullptr;
+        sock->mWorkerNext = nullptr;
+        sock->mInWorkerEpoll = false;
+        return true;
+    }
+
     SResult HandleReceiveCtx(SockOpContextInfo &opCtx);
     SResult PostReadAck(SockOpContextInfo &opCtx);
     SResult PostReadAckHandle(SockOpContextInfo &opCtx);
@@ -323,6 +381,13 @@ private:
     SockIdleHandler mIdleHandler = nullptr;           /* no request will call this */
 
     int mEpollHandle = -1; /* event polling handle */
+
+    /* Registered-sock bookkeeping. Deliberately NOT guarded by mMutex: Stop() holds mMutex across join(),
+     * while the progress thread takes this mutex from HandleSockError -> RemoveFromEpoll. */
+    std::mutex mSockListMutex;
+    Sock *mSockHead = nullptr;
+    /* guarded by mSockListMutex: once the worker is stopping, no new sock may be registered. Reset by Start(). */
+    bool mStopping = false;
     SockOpContextInfoPool mOpCtxInfoPool;
     SockSglContextInfoPool mSglCtxInfoPool;
     SockHeaderReqInfoPool mHeaderReqInfoPool;

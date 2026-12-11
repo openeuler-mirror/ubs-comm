@@ -270,17 +270,78 @@ TEST_F(TestSockWorker, TestModifyInEpollEpollFail)
     EXPECT_EQ(res, static_cast<SResult>(SS_SOCK_EPOLL_OP_FAILED));
 }
 
-TEST_F(TestSockWorker, TestRemoveFromEpollEpollFail)
+TEST_F(TestSockWorker, TestRemoveFromEpollWithoutRegisterIsNoop)
 {
     MOCKER_CPP(&Sock::FD).stubs().will(returnValue(1));
-    MOCKER_CPP(&epoll_ctl).stubs().will(returnValue(1));
-    errno = ENOENT;
     SResult res = mSockWorker->RemoveFromEpoll(mSock);
     EXPECT_EQ(res, static_cast<SResult>(SS_OK));
+    /* not registered: the registration reference is not touched */
+    EXPECT_EQ(mSock->GetRef(), 0);
+}
 
-    errno = 0;
-    res = mSockWorker->RemoveFromEpoll(mSock);
-    EXPECT_EQ(res, static_cast<SResult>(SS_SOCK_EPOLL_OP_FAILED));
+TEST_F(TestSockWorker, TestAddToEpollThenRemoveOnce)
+{
+    /* keep one reference so that the fixture sock is not destroyed by DecreaseRef */
+    mSock->IncreaseRef();
+
+    MOCKER_CPP(&Sock::FD).stubs().will(returnValue(1));
+    MOCKER_CPP(&epoll_ctl).stubs().will(returnValue(0));
+    EXPECT_EQ(mSockWorker->AddToEpoll(mSock, 1), static_cast<SResult>(SS_OK));
+    EXPECT_EQ(mSock->GetRef(), 2);
+
+    EXPECT_EQ(mSockWorker->RemoveFromEpoll(mSock), static_cast<SResult>(SS_OK));
+    EXPECT_EQ(mSock->GetRef(), 1);
+
+    /* idempotent: already removed, no second DecreaseRef */
+    EXPECT_EQ(mSockWorker->RemoveFromEpoll(mSock), static_cast<SResult>(SS_OK));
+    EXPECT_EQ(mSock->GetRef(), 1);
+}
+
+TEST_F(TestSockWorker, TestReleaseAllRegisteredSocks)
+{
+    mSock->IncreaseRef();
+
+    SockOptions options{};
+    auto *extraSock = new (std::nothrow) Sock(SOCK_UDS, "TestSockWorker", 2, -1, options);
+    ASSERT_TRUE(extraSock != nullptr);
+    extraSock->IncreaseRef();
+
+    MOCKER_CPP(&Sock::FD).stubs().will(returnValue(1));
+    MOCKER_CPP(&epoll_ctl).stubs().will(returnValue(0));
+    EXPECT_EQ(mSockWorker->AddToEpoll(mSock, 1), static_cast<SResult>(SS_OK));
+    EXPECT_EQ(mSockWorker->AddToEpoll(extraSock, 1), static_cast<SResult>(SS_OK));
+    EXPECT_EQ(mSock->GetRef(), 2);
+    EXPECT_EQ(extraSock->GetRef(), 2);
+
+    /* residual socks still registered at worker stop are released exactly once */
+    mSockWorker->ReleaseAllRegisteredSocks();
+    EXPECT_EQ(mSock->GetRef(), 1);
+    EXPECT_EQ(extraSock->GetRef(), 1);
+
+    /* idempotent */
+    mSockWorker->ReleaseAllRegisteredSocks();
+    EXPECT_EQ(mSock->GetRef(), 1);
+    EXPECT_EQ(extraSock->GetRef(), 1);
+
+    delete extraSock;
+}
+
+TEST_F(TestSockWorker, TestAddToEpollRejectedAfterReleaseAll)
+{
+    /* keep one reference so that the fixture sock is not destroyed by DecreaseRef */
+    mSock->IncreaseRef();
+
+    MOCKER_CPP(&Sock::FD).stubs().will(returnValue(1));
+    MOCKER_CPP(&epoll_ctl).stubs().will(returnValue(0));
+    EXPECT_EQ(mSockWorker->AddToEpoll(mSock, 1), static_cast<SResult>(SS_OK));
+    EXPECT_EQ(mSock->GetRef(), 2);
+
+    mSockWorker->ReleaseAllRegisteredSocks();
+    EXPECT_EQ(mSock->GetRef(), 1);
+
+    /* once swept, the worker must refuse new registrations instead of leaking a reference */
+    EXPECT_EQ(mSockWorker->AddToEpoll(mSock, 1), static_cast<SResult>(SS_SOCK_EPOLL_OP_FAILED));
+    EXPECT_EQ(mSock->GetRef(), 1);
 }
 
 TEST_F(TestSockWorker, TestTCPInitializeOpCtxMemPoolFail)
