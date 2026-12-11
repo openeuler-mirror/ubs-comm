@@ -40,9 +40,16 @@ public:
 
     ~StatCounters()
     {
+        DecreaseConnectionCount();
+    }
+
+    void DecreaseConnectionCount() noexcept
+    {
+        connection_closed_ = true;
         if (!connection_registered_) {
             return;
         }
+        connection_registered_ = false;
         TOTAL_CONNECTIONS_COUNT.fetch_sub(1, std::memory_order_relaxed);
         if (is_client_) {
             ACTIVE_CONNECTIONS_COUNT.fetch_sub(1, std::memory_order_relaxed);
@@ -52,7 +59,7 @@ public:
     // The socket serializes registration and reads of the connection state.
     bool CountConnection(bool isClient) noexcept
     {
-        if (connection_registered_) {
+        if (connection_registered_ || connection_closed_) {
             return false;
         }
         is_client_ = isClient;
@@ -113,6 +120,7 @@ private:
     static std::atomic<uint64_t> TOTAL_TRAFFIC_COUNTERS[STAT_TYPE_COUNT];
 
     bool connection_registered_{false};
+    bool connection_closed_{false}; // Prevent late registration after local close.
     bool is_client_{false};
     std::atomic<uint64_t> counters_[STAT_TYPE_COUNT]{};
 };

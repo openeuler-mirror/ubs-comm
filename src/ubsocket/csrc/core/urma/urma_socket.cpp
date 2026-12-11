@@ -355,6 +355,10 @@ void UrmaSocket::OnLocalClose() noexcept
     /* 在 fd 从 ArraySet 摘除前标记 retired：关闭收尾阶段晚到的 CQE 可安全降级 */
     UrmaBackend::Instance().MarkFdRetired(raw_socket_);
     MergeLocalCloseState(LocalCloseState::SHUT_RDWR);
+    {
+        std::lock_guard<std::mutex> lock(ctrl_mutex_);
+        statistics_.DecreaseConnectionCount();
+    }
     /* 注销 TX 额度等待登记：fd 关闭后无法再被唤醒，遗留条目会累积并在 Release 时白占唤醒名额。 */
     if (UrmaFcTxCreditLimiter::Instance().Enabled()) {
         UrmaFcTxCreditLimiter::Instance().UnparkSocket(tx_credit_.waiter);
