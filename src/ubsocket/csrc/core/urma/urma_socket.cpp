@@ -24,7 +24,6 @@
 #include "common/ubsocket_common_includes.h"
 #include "common/ubsocket_defines.h"
 #include "core/ubsocket_socket_helper.h"
-#include "fc/urma_fc_tx_credit_limiter.h"
 #include "jetty/urma_jetty_abstract.h"
 #include "jetty/urma_jetty_pool_shared.h"
 #include "jetty/urma_jetty_types.h"
@@ -274,9 +273,7 @@ void UrmaSocket::UnInitialize() noexcept
     /* Drop this socket's TX-credit wait registration: the node is embedded here, so it must leave
      * the limiter's queue before the memory goes away (and a parked writer can only be woken through
      * this fd). Idempotent with OnLocalClose(). */
-    if (UrmaFcTxCreditLimiter::Instance().Enabled()) {
-        UrmaFcTxCreditLimiter::Instance().UnparkSocket(tx_credit_.waiter);
-    }
+    fc_tx_credit_.UnregisterWaiter();
     /* Connection teardown: disconnect fallback releases pending block_refs (acks never
      * arrive on an abnormal disconnect). Must run BEFORE DeferDestroyUrmaResources()
      * detaches the send bundle, otherwise the fallback never executes; MarkFdRetired
@@ -356,9 +353,7 @@ void UrmaSocket::OnLocalClose() noexcept
     UrmaBackend::Instance().MarkFdRetired(raw_socket_);
     MergeLocalCloseState(LocalCloseState::SHUT_RDWR);
     /* 注销 TX 额度等待登记：fd 关闭后无法再被唤醒，遗留条目会累积并在 Release 时白占唤醒名额。 */
-    if (UrmaFcTxCreditLimiter::Instance().Enabled()) {
-        UrmaFcTxCreditLimiter::Instance().UnparkSocket(tx_credit_.waiter);
-    }
+    fc_tx_credit_.UnregisterWaiter();
     /* 主动取消 shared conn-buf 的 send waiter：否则 SocketWakeRef 持有的 socket 强引用会
      * 与 provider 形成环，refcount 降不到 0，析构链上的 OnSocketClose 永远不执行。 */
     if (tx_buf_provider_ != nullptr) {
@@ -851,7 +846,7 @@ void ReleaseHeadBlockRefs(void *ctx, UrmaMessageHead *head, bool useReleaseShard
     if (user_ctx != 0 && user_ctx != URMA_INLINE_USER_CTX_SENTINEL) {
         auto *block_refs_ptr = reinterpret_cast<std::vector<BlockRef> *>(user_ctx);
         auto *urma_sock = static_cast<UrmaSocket *>(ctx);
-        const bool returnCredit = releaseCredit && UrmaFcTxCreditLimiter::Instance().Enabled();
+        const bool returnCredit = releaseCredit;
         uint64_t releasedBytes = 0;
         for (auto &block_ref : *block_refs_ptr) {
             if (returnCredit) {
@@ -863,11 +858,8 @@ void ReleaseHeadBlockRefs(void *ctx, UrmaMessageHead *head, bool useReleaseShard
             PROF_START(URMA_TX_FC_ACK);
             PROF_START(URMA_TX_FC_ACK_INFLIGHT);
             /* Claim first: the error path may have drained this socket already. */
-            const uint64_t claimed = urma_sock->TxCredit().DecreaseTxInflight(releasedBytes);
+            urma_sock->FcTxCredit().ReturnAckedTxCredit(releasedBytes, useReleaseShard);
             PROF_END(URMA_TX_FC_ACK_INFLIGHT, true);
-            if (claimed != 0) {
-                urma_sock->TxCredit().ReleaseTxCreditWithLedger(claimed, useReleaseShard);
-            }
             PROF_END(URMA_TX_FC_ACK, true);
         }
         delete block_refs_ptr;
@@ -929,9 +921,8 @@ void UrmaSocket::ReleasePendingTxMsgs() noexcept
     }
     /* Each gated (PRE_WRITE) reclaimed slot charged the TX gate for the READ payload its block_refs
      * describe; sum those lengths (identical to the charge) and return the socket's total in one
-     * shot instead of one CAS per slot. Compose slots are ungated and contribute nothing. Skipped
-     * entirely while the gate is off (default): no extra pass. */
-    const bool txFcOn = UrmaFcTxCreditLimiter::Instance().Enabled();
+     * shot instead of one CAS per slot. Compose slots are ungated and contribute nothing. The
+     * return below is a no-op while the gate is off. */
     uint64_t reclaimedBytes = 0;
     while (pos < alloc_tail) {
         auto *head = reinterpret_cast<UrmaMessageHead *>(send_buf_addr_ + (pos & cap_mask));
@@ -942,7 +933,7 @@ void UrmaSocket::ReleasePendingTxMsgs() noexcept
             auto *block_refs_ptr = reinterpret_cast<std::vector<BlockRef> *>(user_ctx);
             /* Only gated (PRE_WRITE) slots charged the TX gate; compose slots must not add to the
              * reclaimed total even though they carry block_refs. */
-            const bool returnCredit = txFcOn && head->opcode == static_cast<uint64_t>(PRE_WRITE);
+            const bool returnCredit = head->opcode == static_cast<uint64_t>(PRE_WRITE);
             for (auto &block_ref : *block_refs_ptr) {
                 if (returnCredit) {
                     reclaimedBytes += block_ref.length;
@@ -968,12 +959,9 @@ void UrmaSocket::ReleasePendingTxMsgs() noexcept
         }
         pos += (msg_size + chunk - 1) / chunk * chunk;
     }
-    if (txFcOn && reclaimedBytes != 0) {
+    if (reclaimedBytes != 0) {
         /* Claim first: the error path may have already drained this socket. */
-        const uint64_t claimed = tx_credit_.DecreaseTxInflight(reclaimedBytes);
-        if (claimed != 0) {
-            tx_credit_.ReleaseTxCreditWithLedger(claimed, false);
-        }
+        fc_tx_credit_.ReturnAckedTxCredit(reclaimedBytes, false);
     }
 }
 
@@ -1127,18 +1115,15 @@ void UrmaSocket::HandlePostWrite(const WriteImmData &imm)
         /* Only gated (PRE_WRITE) descriptors charged the TX gate; block_ref lengths are exactly that
          * charge. Return it BEFORE NotifyWritable, otherwise a woken writer could see "buffer
          * writable but no credit left" and park spuriously. */
-        if (releaseCredit && UrmaFcTxCreditLimiter::Instance().Enabled()) {
+        if (releaseCredit) {
             uint64_t releasedBytes = 0;
             for (auto &block_ref : *block_refs_ptr) {
                 releasedBytes += block_ref.length;
             }
             PROF_START(URMA_TX_FC_ACK);
             PROF_START(URMA_TX_FC_ACK_INFLIGHT);
-            const uint64_t claimed = tx_credit_.DecreaseTxInflight(releasedBytes);
+            fc_tx_credit_.ReturnAckedTxCredit(releasedBytes, true);
             PROF_END(URMA_TX_FC_ACK_INFLIGHT, true);
-            if (claimed != 0) {
-                tx_credit_.ReleaseTxCreditWithLedger(claimed, true);
-            }
             PROF_END(URMA_TX_FC_ACK, true);
         }
         for (auto &block_ref : *block_refs_ptr) {

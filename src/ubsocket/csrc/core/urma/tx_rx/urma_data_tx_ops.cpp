@@ -13,7 +13,7 @@
 #include <algorithm>
 #include <cstring>
 
-#include "fc/urma_fc_tx_credit_limiter.h"
+#include "fc/urma_fc_tx_credit_admission.h"
 #include "iobuf/ubsocket_iobuf.h"
 #include "urma_backend.h"
 #include "urma_data_tx_plan_executor.h"
@@ -149,10 +149,10 @@ ssize_t UrmaTxOps::WriteVOnce(const SocketPtr &sock, const struct iovec *iov, in
     } else if (ret == 0 && credit_denied) {
         /* Nothing committed: the plan opens with a credit-requiring batch. The socket is parked
          * in the gate's wait table with this batch's demand, so the matched wake is the wakeup
-         * source: clear the EPOLLOUT reach bit but do NOT refill it through Writable() -
-         * CanAcquire(1) reports "writable" while the pool holds fewer bytes than this batch
-         * needs, and the refill makes level-triggered epoll spin on the deny loop (review
-         * B3-01/S2). Concurrent send-buf releases re-arm the bit on their own. */
+         * source: clear the EPOLLOUT reach bit but do NOT refill it through Writable() - the hint
+         * is racy (it lets "writable" through while the pool or the share can still turn) and the
+         * refill makes level-triggered epoll spin on the deny loop (review B3-01/S2). Concurrent
+         * send-buf releases re-arm the bit on their own. */
         auto *urma_socket = static_cast<UrmaSocket *>(sock.Get());
         (void)urma_socket->FetchAndReachEpollEvents(EPOLLOUT);
         errno = EAGAIN;
@@ -177,18 +177,19 @@ Result UrmaTxOps::TriggerPollOut(const SocketPtr &sock, uint32_t flags) noexcept
 
 bool UrmaTxOps::Writable(const SocketPtr &sock) noexcept
 {
-    /* A send_buf slot/page is not enough: the TX gate must also admit READ payload, otherwise
-     * the writer would be woken, allocate, and fail admission again (busy EPOLLOUT loop). This
-     * applies to both provider-backed and legacy send buffers. */
-    if (!UrmaFcTxCreditLimiter::Instance().CanAcquire(1)) {
+    /* A send_buf slot/page is not enough: the TX gate must also admit READ payload - the pool
+     * holds the bytes and this socket's own share can take one more - otherwise the writer would
+     * be woken, allocate, and fail admission again (busy EPOLLOUT loop). This applies to both
+     * provider-backed and legacy send buffers. */
+    /* here we already hold the reference by input param, use raw pointer directly,
+     * to avoid increase and def ref */
+    auto urma_sock = static_cast<UrmaSocket *>(sock.Get());
+    if (UNLIKELY(urma_sock == nullptr) || !FcTxCreditWritable(*urma_sock)) {
         return false;
     }
     if (UNLIKELY(tx_buf_provider_ != nullptr)) {
         return tx_buf_provider_->Writable();
     }
-    /* here we already hold the reference by input param, use raw pointer directly,
-     * to avoid increase and def ref */
-    auto urma_sock = static_cast<UrmaSocket *>(sock.Get());
     if (UNLIKELY(urma_sock->send_buf_ == nullptr)) {
         return false;
     }

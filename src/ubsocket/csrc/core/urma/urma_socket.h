@@ -310,11 +310,11 @@ public:
      * to reclaim data-message block_refs */
     void ReleasePendingTxMsgs() noexcept;
 
-    /* This socket's share of the TX credit: in-flight bytes, idle reclaim ledger, the park time its
+    /* This socket's share of the TX credit: in-flight bytes, the park time its
      * writer holds and the wait registration (see UrmaFcTxCredit). */
-    UrmaFcTxCredit &TxCredit() noexcept
+    UrmaFcTxCredit &FcTxCredit() noexcept
     {
-        return tx_credit_;
+        return fc_tx_credit_;
     }
 
     void PostEmptyRecvWorkerRecords(urma_target_seg_t *seg = nullptr, uint32_t count = 1) noexcept;
@@ -579,7 +579,7 @@ private:
     std::atomic<LocalCloseState> local_close_{LocalCloseState::NONE}; /* local side: SHUT_WR/SHUT_RD bits */
 
     /* TX credit bookkeeping and wait registration (see TxCredit). */
-    UrmaFcTxCredit tx_credit_{};
+    UrmaFcTxCredit fc_tx_credit_{};
 
     TxAckTimerState tx_ack_timer_;
 

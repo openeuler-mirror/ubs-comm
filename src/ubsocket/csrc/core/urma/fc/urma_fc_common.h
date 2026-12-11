@@ -61,7 +61,21 @@ protected:
 };
 
 /*
- * One TX-credit wait registration, embedded in its socket (UrmaSocket::tx_credit_.waiter).
+ * Whether bytes fit a connection's own share (UBS_FC_TX_CREDIT_PER_CONN_BYTES). One rule for
+ * admission and for wake matching: a registration its own share blocks must not be woken for
+ * pool bytes it cannot take. perConnBytes == 0 means no share; a batch larger than the share
+ * fits only while nothing is in flight.
+ */
+inline bool TxCreditFitsShare(uint64_t heldBytes, uint64_t bytes, uint64_t perConnBytes) noexcept
+{
+    if (perConnBytes == 0) {
+        return true;
+    }
+    return (bytes <= perConnBytes) ? (heldBytes + bytes <= perConnBytes) : (heldBytes == 0);
+}
+
+/*
+ * One TX-credit wait registration, embedded in its socket (UrmaSocket::fc_tx_credit_.waiter).
  *
  * While it is registered (parkEpoch != 0) UrmaFcTxCreditLimiter links it into its wait queue and
  * guards every field with its mutex_. The node lives as long as the socket: the socket must call
@@ -74,6 +88,10 @@ struct UrmaTxCreditWaiter {
     uint64_t sockGeneration{0};
     int32_t fd{-1};                    /* for the notify hook and the logs; never used to find the registration */
     bool queued{false};                /* waiting for a wake-up; false = woken, its writer has not answered */
+    /* The socket's un-acked bytes and its share when it parked: the wake matcher steps over a
+     * registration its own share blocks (no pool release can let it proceed). */
+    const std::atomic<int32_t> *inflightCredit{nullptr};
+    uint64_t perConnBytes{0};
     UrmaTxCreditWaiter *prev{nullptr}; /* queue links, valid while registered */
     UrmaTxCreditWaiter *next{nullptr};
 };

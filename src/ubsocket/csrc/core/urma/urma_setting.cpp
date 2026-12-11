@@ -86,8 +86,8 @@ const char *FlowControlModeToStr(FlowControlMode mode)
 #define ENV_UBS_FC_STAT_ENABLE "UBS_FC_STAT_ENABLE"
 #define ENV_UBS_FC_TX_CREDIT_BYTES "UBS_FC_TX_CREDIT_BYTES"
 #define ENV_UBS_FC_TX_CREDIT_SHARD_CHUNK "UBS_FC_TX_CREDIT_SHARD_CHUNK"
+#define ENV_UBS_FC_TX_CREDIT_PER_CONN_BYTES "UBS_FC_TX_CREDIT_PER_CONN_BYTES"
 #define ENV_UBS_POLLER_SPIN_US "UBS_POLLER_SPIN_US"
-#define ENV_UBS_FC_TX_CREDIT_IDLE_TIMEOUT_MS "UBS_FC_TX_CREDIT_IDLE_TIMEOUT_MS"
 #define ENV_UBS_TX_ACK_TIMEOUT_MS "UBS_TX_ACK_TIMEOUT_MS"
 
 std::string UrmaSetting::UBS_DEV_NAME = "";
@@ -163,13 +163,14 @@ uint64_t UrmaSetting::UBS_FC_RX_CREDIT_BYTES = 8ULL * 1024 * 1024;
 /* Slot-park KPI counters (flowControl block in the periodic stats dump): off by default -
  * the park/resume/wake accounting only runs while enabled. */
 bool UrmaSetting::UBS_FC_STAT_ENABLE = false;
-/* TX byte gate default: 8MiB (2.4x the 25Gbps/1MB-message BDP, see the sizing note in
- * UBS_FC_TX_CREDIT_BYTES docs). Only takes effect with UBS_FLOW_CONTROL=tx_fc or tx_rx_fc;
+/* TX byte gate default: 16MiB, twice the single-connection share below, so one busy connection
+ * still leaves room for the others. Only takes effect with UBS_FLOW_CONTROL=tx_fc or tx_rx_fc;
  * 0 via env means unlimited (the TX gate stays disabled). */
-uint64_t UrmaSetting::UBS_FC_TX_CREDIT_BYTES = 8388608;
+uint64_t UrmaSetting::UBS_FC_TX_CREDIT_BYTES = 16ULL * 1024 * 1024;
 /* Pre-borrow shard chunk in bytes: default 512KB; 0=disabled (global pool admission). */
 uint64_t UrmaSetting::UBS_FC_TX_CREDIT_SHARD_CHUNK = 512 * 1024;
-uint32_t UrmaSetting::UBS_FC_TX_CREDIT_IDLE_TIMEOUT_MS = 20;
+/* Per-connection share: 8MiB; 0 = no cap (one connection may take the whole budget). */
+uint64_t UrmaSetting::UBS_FC_TX_CREDIT_PER_CONN_BYTES = 8ULL * 1024 * 1024;
 EpollHandleMode UrmaSetting::UBS_EPOLL_MODE = POLLER;
 UrmaJettyType UrmaSetting::UBS_JETTY_POOL_MODE =
     JETTY_TYPE_SHARED;                                      /* env "dedicated" | "shared", RC forces dedicated */
@@ -230,6 +231,7 @@ void UrmaSetting::Init() noexcept
         {"UBS_FC_STAT_ENABLE", UBS_FC_STAT_ENABLE ? "true" : "false"},
         {"UBS_FC_TX_CREDIT_BYTES", std::to_string(UBS_FC_TX_CREDIT_BYTES)},
         {"UBS_FC_TX_CREDIT_SHARD_CHUNK", std::to_string(UBS_FC_TX_CREDIT_SHARD_CHUNK)},
+        {"UBS_FC_TX_CREDIT_PER_CONN_BYTES", std::to_string(UBS_FC_TX_CREDIT_PER_CONN_BYTES)},
     };
     for (const auto &item : config_items) {
         UBS_VLOG_DEBUG("urma config: %s=%s", item.first, item.second.c_str());
@@ -268,7 +270,7 @@ void UrmaSetting::AddRules()
                                {ENV_UBS_FC_STAT_ENABLE, false, 0, 1},
                                {ENV_UBS_FC_TX_CREDIT_BYTES, false, 0, 1024L * 1024 * 1024},
                                {ENV_UBS_FC_TX_CREDIT_SHARD_CHUNK, false, 0, 1024L * 1024 * 1024},
-                               {ENV_UBS_FC_TX_CREDIT_IDLE_TIMEOUT_MS, false, 0, 60000},
+                               {ENV_UBS_FC_TX_CREDIT_PER_CONN_BYTES, false, 0, 1024L * 1024 * 1024},
                                {ENV_UBS_TX_ACK_TIMEOUT_MS, false, 0, UINT32_MAX},
                                {ENV_UBS_TX_MERGE_MAX_IOVCNT, false, 1, 65536},
                                {ENV_URMA_JETTY_POOL_SHARED_TX_COUNT, false, 1, SHARED_TX_COUNT_MAX},
@@ -418,9 +420,9 @@ Result UrmaSetting::LoadEnv()
     if (GS::GetEnvAndValidate(ENV_UBS_FC_TX_CREDIT_SHARD_CHUNK, int64_env_value, std::to_string(UBS_FC_TX_CREDIT_SHARD_CHUNK))) {
         UBS_FC_TX_CREDIT_SHARD_CHUNK = static_cast<uint64_t>(int64_env_value);
     }
-    if (GS::GetEnvAndValidate(ENV_UBS_FC_TX_CREDIT_IDLE_TIMEOUT_MS, int64_env_value,
-                              std::to_string(UBS_FC_TX_CREDIT_IDLE_TIMEOUT_MS))) {
-        UBS_FC_TX_CREDIT_IDLE_TIMEOUT_MS = static_cast<uint32_t>(int64_env_value);
+    if (GS::GetEnvAndValidate(ENV_UBS_FC_TX_CREDIT_PER_CONN_BYTES, int64_env_value,
+                              std::to_string(UBS_FC_TX_CREDIT_PER_CONN_BYTES))) {
+        UBS_FC_TX_CREDIT_PER_CONN_BYTES = static_cast<uint64_t>(int64_env_value);
     }
     UBS_TX_ACK_TIMEOUT_MS = GS::GetEnvAndValidate(ENV_UBS_TX_ACK_TIMEOUT_MS, int64_env_value,
                                                  std::to_string(DEFAULT_TX_ACK_TIMEOUT_MS)) ?

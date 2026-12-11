@@ -18,12 +18,83 @@ namespace urma {
 
 void UrmaFcTxCredit::ReleaseInFlightTxCredit() noexcept
 {
-    /* Return only the per-socket ledger; do NOT walk pages/block_refs - a writer may be
+    /* Return only the socket's in-flight credit; do NOT walk pages/block_refs - a writer may be
      * publishing them and freeing that page races it (free-list corruption / UAF). Teardown
      * reclaims pages. exchange(0) keeps concurrent error paths idempotent. */
     const int32_t outstanding = inflightCredit.exchange(0, std::memory_order_acq_rel);
     if (outstanding > 0) {
-        ReleaseTxCreditWithLedger(static_cast<uint64_t>(outstanding), false);
+        ReleaseTxCredit(static_cast<uint64_t>(outstanding), false);
+    }
+}
+
+bool UrmaFcTxCredit::TryReserveTxCredit(uint64_t bytes, uint64_t perConnBytes) noexcept
+{
+    if (bytes == 0) {
+        return true;
+    }
+    /* A connection whose peer was judged dead takes nothing, even with a free share: the verdict
+     * may have landed after the gate's entry check. */
+    if (TxCreditIsolated()) {
+        return false;
+    }
+    if (perConnBytes == 0) {
+        inflightCredit.fetch_add(static_cast<int32_t>(bytes), std::memory_order_relaxed);
+        return true;
+    }
+    int32_t current = inflightCredit.load(std::memory_order_relaxed);
+    for (;;) {
+        const uint64_t held = (current > 0) ? static_cast<uint64_t>(current) : 0ULL;
+        if (!TxCreditFitsShare(held, bytes, perConnBytes)) {
+            return false;
+        }
+        if (inflightCredit.compare_exchange_weak(current, current + static_cast<int32_t>(bytes),
+                                                 std::memory_order_relaxed, std::memory_order_relaxed)) {
+            return true;
+        }
+    }
+}
+
+bool UrmaFcTxCredit::TxCreditEnabled() const noexcept
+{
+    return UrmaFcTxCreditLimiter::Instance().Enabled();
+}
+
+void UrmaFcTxCredit::ReturnAckedTxCredit(uint64_t bytes, bool useShard) noexcept
+{
+    if (!TxCreditEnabled()) {
+        return;
+    }
+    ReturnTxCredit(bytes, useShard);
+}
+
+void UrmaFcTxCredit::UnregisterWaiter() noexcept
+{
+    if (UrmaFcTxCreditLimiter::Instance().Enabled()) {
+        UrmaFcTxCreditLimiter::Instance().UnparkSocket(waiter);
+    }
+}
+
+void UrmaFcTxCredit::IsolateTxCredit() noexcept
+{
+    /* Mark first, even with nothing in flight: a writer that already passed the EPIPE check must not
+     * charge a dead connection, and its publish (or park) then fails on the mark. */
+    heldParkTime.store(kTxCreditIsolated, std::memory_order_relaxed);
+    /* Drop the registration before returning the credit: the return wakes waiters, and a queued
+     * registration of this dead socket would take one of those wake-ups. */
+    UnregisterWaiter();
+    const int32_t outstanding = inflightCredit.exchange(0, std::memory_order_acq_rel);
+    if (outstanding > 0) {
+        ReleaseTxCredit(static_cast<uint64_t>(outstanding), false);
+    }
+}
+
+void UrmaFcTxCredit::ReturnTxCredit(uint64_t bytes, bool useShard) noexcept
+{
+    /* Claim first: a drain (error path, isolation) may already have taken these bytes, and then
+     * nothing goes back - the pool must not receive them twice. */
+    const uint64_t claimed = DecreaseTxInflight(bytes);
+    if (claimed != 0) {
+        ReleaseTxCredit(claimed, useShard);
     }
 }
 
@@ -45,32 +116,15 @@ uint64_t UrmaFcTxCredit::DecreaseTxInflight(uint64_t bytes) noexcept
     }
 }
 
-void UrmaFcTxCredit::ReleaseTxCreditWithLedger(uint64_t bytes, bool useShard) noexcept
+void UrmaFcTxCredit::ReleaseTxCredit(uint64_t bytes, bool useShard) noexcept
 {
     if (bytes == 0) {
         return;
     }
-    bool consumedLedger = false;
-    int32_t ledger = reclaimedCredit.load(std::memory_order_relaxed);
-    while (ledger > 0) {
-        const int32_t consume = (bytes < static_cast<uint64_t>(ledger)) ? static_cast<int32_t>(bytes) : ledger;
-        if (reclaimedCredit.compare_exchange_weak(ledger, ledger - consume, std::memory_order_relaxed,
-                                                  std::memory_order_relaxed)) {
-            bytes -= static_cast<uint64_t>(consume);
-            consumedLedger = true;
-            break;
-        }
-    }
-    if (bytes == 0) {
-        return;
-    }
-    /* If the ledger was consumed, reclaim previously released these bytes to the pool and other
-     * writers may have spent them, so the remaining release can underflow. This is expected (the
-     * clamp preserves accounting correctness), so suppress the error log. */
     if (useShard) {
-        UrmaFcTxCreditLimiter::Instance().ReleaseCreditEx(bytes, consumedLedger);
+        UrmaFcTxCreditLimiter::Instance().ReleaseCreditEx(bytes);
     } else {
-        UrmaFcTxCreditLimiter::Instance().ReleaseCredit(bytes, consumedLedger);
+        UrmaFcTxCreditLimiter::Instance().ReleaseCredit(bytes);
     }
 }
 

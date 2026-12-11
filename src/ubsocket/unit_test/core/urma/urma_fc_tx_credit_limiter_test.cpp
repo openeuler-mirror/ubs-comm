@@ -35,14 +35,16 @@ constexpr int kMaxWakeSeq = 8;
 int g_notify_seq_fds[kMaxWakeSeq] = {}; /* wake order, written by the hook under the test's control */
 
 /* Stand-in for a UrmaSocket as far as the limiter is concerned: like the real socket it owns its
- * wait registration (UrmaSocket::tx_credit_.waiter). */
+ * wait registration (UrmaSocket::fc_tx_credit_.waiter). */
 struct MockSocket {
     int fd;
     uint64_t generation;
     UrmaTxCreditWaiter waiter;
 };
 
-static_assert(sizeof(UrmaTxCreditWaiter) == 56, "one registration per socket: it is paid by every UrmaSocket");
+/* 72 bytes: the eight queue/demand fields plus the socket's own counter and share, which the wake
+ * matcher reads to step over a registration its own share blocks. */
+static_assert(sizeof(UrmaTxCreditWaiter) == 72, "one registration per socket: it is paid by every UrmaSocket");
 
 /* The owner the hook re-parks in mode 1; set by the case that uses that mode. */
 MockSocket *g_notify_repark_owner = nullptr;
@@ -159,7 +161,7 @@ protected:
          * clears it) before every case. */
         ResetHooks();
         UrmaFcTxCreditLimiter::Instance().Init(false, 0, nullptr);
-        UrmaFcTxCreditLimiter::Instance().SetShardChunkBytes(0);
+        UrmaFcTxCreditLimiter::Instance().SetAcquireShardChunkBytes(0);
         UrmaFcTxCreditLimiter::Instance().SetReleaseFoldThreshold(0);
         /* Every counter is stat-gated now: turn the collection on by default so the
          * per-case counter assertions keep seeing the events; the dark path has its
@@ -219,18 +221,18 @@ TEST_F(TestUrmaFcTxCreditLimiter, ShardDisabledFallsBackToPoolPath)
 {
     auto &limiter = UrmaFcTxCreditLimiter::Instance();
     limiter.Init(true, 10, &NotifyHook);
-    limiter.SetShardChunkBytes(0); /* default: disabled */
-    EXPECT_FALSE(limiter.ShardEnabled());
+    limiter.SetAcquireShardChunkBytes(0); /* default: disabled */
+    EXPECT_FALSE(limiter.AcquireShardEnabled());
     EXPECT_EQ(limiter.AcquireCredit(4), 4U);
     EXPECT_EQ(limiter.BorrowCount(), 0U);
-    EXPECT_EQ(limiter.CurrentAccountSlot(), -1);
+    EXPECT_EQ(limiter.CurrentAcquireShardRow(), -1);
 }
 
 TEST_F(TestUrmaFcTxCreditLimiter, ShardBorrowAmortizesPoolCas)
 {
     auto &limiter = UrmaFcTxCreditLimiter::Instance();
     limiter.Init(true, 10, &NotifyHook);
-    limiter.SetShardChunkBytes(4);
+    limiter.SetAcquireShardChunkBytes(4);
     EXPECT_EQ(limiter.AcquireCredit(3), 3U); /* borrow chunk 4, spend 3, residual 1 */
     EXPECT_EQ(limiter.BorrowCount(), 1U);
     EXPECT_EQ(limiter.AcquireCredit(1), 1U); /* account hit: zero pool CAS */
@@ -244,7 +246,7 @@ TEST_F(TestUrmaFcTxCreditLimiter, ShardReleaseGoesToPoolWhenNoWaiters)
 {
     auto &limiter = UrmaFcTxCreditLimiter::Instance();
     limiter.Init(true, 10, &NotifyHook);
-    limiter.SetShardChunkBytes(4);
+    limiter.SetAcquireShardChunkBytes(4);
     EXPECT_EQ(limiter.AcquireCredit(3), 3U);  /* borrow chunk 4, spend 3, residual 1 */
     EXPECT_EQ(limiter.BorrowCount(), 1U);
     EXPECT_EQ(limiter.AcquireCredit(1), 1U);  /* account hit, residual 0 */
@@ -261,7 +263,7 @@ TEST_F(TestUrmaFcTxCreditLimiter, ShardReleaseGoesToPoolWhenWaiters)
 {
     auto &limiter = UrmaFcTxCreditLimiter::Instance();
     limiter.Init(true, 10, &NotifyHook);
-    limiter.SetShardChunkBytes(4);
+    limiter.SetAcquireShardChunkBytes(4);
     EXPECT_EQ(limiter.AcquireCredit(4), 4U);
     Park(sockA, 2); /* a waiter forces the exact pool view */
     limiter.ReleaseCreditEx(4);
@@ -273,7 +275,7 @@ TEST_F(TestUrmaFcTxCreditLimiter, ShardReclaimDrainsAccounts)
 {
     auto &limiter = UrmaFcTxCreditLimiter::Instance();
     limiter.Init(true, 10, &NotifyHook);
-    limiter.SetShardChunkBytes(4);
+    limiter.SetAcquireShardChunkBytes(4);
     EXPECT_EQ(limiter.AcquireCredit(3), 3U); /* borrow chunk 4, residual 1 */
     limiter.ShardReclaimAll();
     EXPECT_EQ(limiter.OutstandingBytes(), 3U); /* residual folded back into the pool */
@@ -284,7 +286,7 @@ TEST_F(TestUrmaFcTxCreditLimiter, ShardFoldBackOnDeny)
 {
     auto &limiter = UrmaFcTxCreditLimiter::Instance();
     limiter.Init(true, 10, &NotifyHook);
-    limiter.SetShardChunkBytes(8);
+    limiter.SetAcquireShardChunkBytes(8);
     EXPECT_EQ(limiter.AcquireCredit(3), 3U); /* borrow chunk 8, residual 5 */
     EXPECT_EQ(limiter.AcquireCredit(8), 0U); /* denied: residual folded back first */
     EXPECT_EQ(limiter.FoldBackCount(), 1U);
@@ -295,18 +297,19 @@ TEST_F(TestUrmaFcTxCreditLimiter, ShardFoldBackOnDeny)
 
 /* ---- Poller release shard (SetReleaseFoldThreshold) ---- */
 
-/* Threshold 0: every ReleaseCreditEx folds straight into the pool (= the no-shard baseline). */
+/* Threshold 0 (the off switch): ReleaseCreditEx goes straight to the pool, no row, no fold
+ * count - the exact no-shard baseline an A/B run compares against. */
 TEST_F(TestUrmaFcTxCreditLimiter, ReleaseShardThresholdZeroFoldsDirectToPool)
 {
     auto &limiter = UrmaFcTxCreditLimiter::Instance();
     limiter.Init(true, 10, &NotifyHook);
-    limiter.SetShardChunkBytes(4);
+    limiter.SetAcquireShardChunkBytes(4);
     limiter.SetReleaseFoldThreshold(0);
     EXPECT_FALSE(limiter.ReleaseShardEnabled());
     EXPECT_EQ(limiter.AcquireCredit(4), 4U); /* borrow chunk 4, spend 4 */
     limiter.ReleaseCreditEx(4);
-    EXPECT_EQ(limiter.OutstandingBytes(), 0U); /* folded straight into the pool */
-    EXPECT_EQ(limiter.ReleaseFoldCount(), 1U);
+    EXPECT_EQ(limiter.OutstandingBytes(), 0U); /* straight into the pool */
+    EXPECT_EQ(limiter.ReleaseFoldCount(), 0U); /* no row was touched, so no fold happened */
     EXPECT_EQ(limiter.ReleaseShardResidual(), 0U);
 }
 
@@ -315,7 +318,7 @@ TEST_F(TestUrmaFcTxCreditLimiter, ReleaseShardAccumulatesBelowThreshold)
 {
     auto &limiter = UrmaFcTxCreditLimiter::Instance();
     limiter.Init(true, 10, &NotifyHook);
-    limiter.SetShardChunkBytes(4);
+    limiter.SetAcquireShardChunkBytes(4);
     limiter.SetReleaseFoldThreshold(8);
     EXPECT_TRUE(limiter.ReleaseShardEnabled());
     EXPECT_EQ(limiter.AcquireCredit(4), 4U);
@@ -323,7 +326,7 @@ TEST_F(TestUrmaFcTxCreditLimiter, ReleaseShardAccumulatesBelowThreshold)
     EXPECT_EQ(limiter.ReleaseFoldCount(), 0U);
     EXPECT_EQ(limiter.ReleaseShardResidual(), 2U);
     EXPECT_EQ(limiter.OutstandingBytes(), 4U); /* shard residual keeps the pool view unchanged */
-    limiter.DrainAllReleaseShards();
+    limiter.DrainReleaseShards();
     EXPECT_EQ(limiter.OutstandingBytes(), 2U); /* drained back: pool view exact again */
     EXPECT_EQ(limiter.ReleaseShardResidual(), 0U);
 }
@@ -333,7 +336,7 @@ TEST_F(TestUrmaFcTxCreditLimiter, ReleaseShardFoldsAtThreshold)
 {
     auto &limiter = UrmaFcTxCreditLimiter::Instance();
     limiter.Init(true, 10, &NotifyHook);
-    limiter.SetShardChunkBytes(4);
+    limiter.SetAcquireShardChunkBytes(4);
     limiter.SetReleaseFoldThreshold(8);
     EXPECT_EQ(limiter.AcquireCredit(4), 4U);
     EXPECT_EQ(limiter.AcquireCredit(4), 4U); /* pool full: used 8, all in flight */
@@ -351,7 +354,7 @@ TEST_F(TestUrmaFcTxCreditLimiter, AcquireSlowPathDrainsReleaseShards)
 {
     auto &limiter = UrmaFcTxCreditLimiter::Instance();
     limiter.Init(true, 8, &NotifyHook);
-    limiter.SetShardChunkBytes(4);
+    limiter.SetAcquireShardChunkBytes(4);
     limiter.SetReleaseFoldThreshold(8);
     EXPECT_EQ(limiter.AcquireCredit(4), 4U);
     EXPECT_EQ(limiter.AcquireCredit(4), 4U); /* pool full: used 8 */
@@ -367,7 +370,7 @@ TEST_F(TestUrmaFcTxCreditLimiter, ShardReclaimAllCoversReleaseShards)
 {
     auto &limiter = UrmaFcTxCreditLimiter::Instance();
     limiter.Init(true, 10, &NotifyHook);
-    limiter.SetShardChunkBytes(4);
+    limiter.SetAcquireShardChunkBytes(4);
     limiter.SetReleaseFoldThreshold(8);
     EXPECT_EQ(limiter.AcquireCredit(4), 4U); /* borrow 4, spend 4 */
     EXPECT_EQ(limiter.AcquireCredit(2), 2U); /* borrow 4, spend 2: account residual 2 */
@@ -384,7 +387,7 @@ TEST_F(TestUrmaFcTxCreditLimiter, DeactivateFoldsReleaseShardResidual)
 {
     auto &limiter = UrmaFcTxCreditLimiter::Instance();
     limiter.Init(true, 10, &NotifyHook);
-    limiter.SetShardChunkBytes(4);
+    limiter.SetAcquireShardChunkBytes(4);
     limiter.SetReleaseFoldThreshold(8);
     EXPECT_EQ(limiter.AcquireCredit(4), 4U);
     limiter.ReleaseCreditEx(2); /* shard residual 2, below threshold */
@@ -399,7 +402,7 @@ TEST_F(TestUrmaFcTxCreditLimiter, StatDisabledKeepsAllCountersDark)
     limiter.Init(true, 10, &NotifyHook);
     limiter.SetStatEnabled(false);
     EXPECT_FALSE(limiter.StatEnabled());
-    limiter.SetShardChunkBytes(4);
+    limiter.SetAcquireShardChunkBytes(4);
     /* Max/Total park durations are process-lifetime accumulators: assert the dark activity
      * adds NOTHING (delta assertion), never absolute values (earlier cases already grew them). */
     const uint64_t maxBefore = limiter.MaxParkDurationNs();
@@ -1036,53 +1039,7 @@ TEST_F(TestUrmaFcTxCreditLimiter, FailedNotifyLeavesTheNextWaiterNext)
     EXPECT_EQ(sockA.waiter.parkEpoch, 0U);
 }
 
-/* Only queued registrations are waiting: a woken one is not handed to the idle reclaim. */
-TEST_F(TestUrmaFcTxCreditLimiter, CollectIdleWaitersSkipsWokenRegistrations)
-{
-    auto &limiter = UrmaFcTxCreditLimiter::Instance();
-    limiter.Init(true, 2, &NotifyHook);
-    EXPECT_EQ(limiter.AcquireCredit(2), 2U);
-    Park(sockA, 1);
-    Park(sockB, 1);
-    limiter.ReleaseCredit(1); /* one unit free: A alone is woken; B stays queued */
-    EXPECT_EQ(limiter.WaitingCount(), 1U);
-
-    std::vector<std::tuple<int, uint64_t, uint64_t>> idle;
-    limiter.CollectIdleWaiters(0, idle);
-    ASSERT_EQ(idle.size(), 1U);
-    EXPECT_EQ(std::get<0>(idle[0]), FD_B);
-    limiter.UnparkSocket(sockA.waiter);
-    limiter.UnparkSocket(sockB.waiter);
-}
-
 /* A young queue is not reported; a head past the threshold is reported once per second. */
-TEST_F(TestUrmaFcTxCreditLimiter, StuckWaitIsReportedOncePerSecond)
-{
-    auto &limiter = UrmaFcTxCreditLimiter::Instance();
-    limiter.Init(true, 10, &NotifyHook);
-    Park(sockA, 1);
-    Park(sockB, 1);
-    const uint64_t reports = limiter.StuckReportCount();
-    const uint64_t now = SteadyNowNs();
-
-    limiter.ReportStuckWaiters(now); /* young queue: quiet */
-    EXPECT_EQ(limiter.StuckReportCount(), reports);
-    const uint64_t later = now + 2ULL * 1000 * 1000 * 1000;
-    limiter.ReportStuckWaiters(later); /* the head has waited 2s: reported */
-    EXPECT_EQ(limiter.StuckReportCount(), reports + 1);
-    limiter.ReportStuckWaiters(later + 100ULL * 1000 * 1000); /* inside the interval: quiet */
-    EXPECT_EQ(limiter.StuckReportCount(), reports + 1);
-    limiter.ReportStuckWaiters(later + 1100ULL * 1000 * 1000);
-    EXPECT_EQ(limiter.StuckReportCount(), reports + 2);
-
-    EXPECT_GT(limiter.OldestWaitNs(), 0U);
-    limiter.UnparkSocket(sockA.waiter);
-    limiter.UnparkSocket(sockB.waiter);
-    EXPECT_EQ(limiter.OldestWaitNs(), 0U);
-    limiter.ReportStuckWaiters(later + 3ULL * 1000 * 1000 * 1000); /* empty queue: quiet */
-    EXPECT_EQ(limiter.StuckReportCount(), reports + 2);
-}
-
 /* Writers park, are woken, retry and give up on shared fds: afterwards no registration is left. */
 TEST_F(TestUrmaFcTxCreditLimiter, ConcurrentParkWakeAndRetryLeaveNoRegistrationBehind)
 {
@@ -1158,11 +1115,11 @@ TEST_F(TestUrmaFcTxCreditLimiter, ConcurrentSocketsComeAndGoWhileReleasesWake)
                 OwnerSlot &slot = *graves.back();
                 UrmaSocket *owner = slot.Make(fd);
                 const uint64_t parkEpoch =
-                    limiter.ParkSocket(owner->TxCredit().waiter, fd, owner->SockGeneration(), kUnit);
+                    limiter.ParkSocket(owner->FcTxCredit().waiter, fd, owner->SockGeneration(), kUnit);
                 if ((i & 1) == 0 && limiter.AcquireCredit(kUnit) == kUnit) {
                     /* every other writer tries its luck at once; when it is served its registration
                      * ends here and the unit goes back */
-                    limiter.UnparkSocketIfEpoch(owner->TxCredit().waiter, parkEpoch);
+                    limiter.UnparkSocketIfEpoch(owner->FcTxCredit().waiter, parkEpoch);
                     limiter.ReleaseCredit(kUnit);
                 }
                 /* the others, served or not, are still parked when the socket goes away below */
@@ -1202,7 +1159,7 @@ TEST_F(TestUrmaFcTxCreditLimiter, DestroyedSocketLeavesNoNodeBehind)
     /* destroyed while queued: the waiter behind it is the one the release wakes */
     EXPECT_EQ(limiter.AcquireCredit(2 * kUnit), 2 * kUnit);
     owner = slot.Make(FD_A);
-    EXPECT_GT(limiter.ParkSocket(owner->TxCredit().waiter, FD_A, owner->SockGeneration(), kUnit), 0U);
+    EXPECT_GT(limiter.ParkSocket(owner->FcTxCredit().waiter, FD_A, owner->SockGeneration(), kUnit), 0U);
     Park(sockB, kUnit);
     slot.Destroy();
     EXPECT_EQ(limiter.WaitingCount(), 1U);
@@ -1214,7 +1171,7 @@ TEST_F(TestUrmaFcTxCreditLimiter, DestroyedSocketLeavesNoNodeBehind)
     /* destroyed while woken: its node is still linked, though not waiting */
     EXPECT_EQ(limiter.AcquireCredit(kUnit), kUnit);
     owner = slot.Make(FD_A);
-    EXPECT_GT(limiter.ParkSocket(owner->TxCredit().waiter, FD_A, owner->SockGeneration(), kUnit), 0U);
+    EXPECT_GT(limiter.ParkSocket(owner->FcTxCredit().waiter, FD_A, owner->SockGeneration(), kUnit), 0U);
     Park(sockB, kUnit);
     g_notify_fail_fd.store(FD_A);
     limiter.ReleaseCredit(kUnit);
@@ -1231,7 +1188,7 @@ TEST_F(TestUrmaFcTxCreditLimiter, DestroyedSocketLeavesNoNodeBehind)
     /* destroyed inside its own notify: the release path is in flight and must not touch the node */
     EXPECT_EQ(limiter.AcquireCredit(kUnit), kUnit);
     owner = slot.Make(FD_A);
-    EXPECT_GT(limiter.ParkSocket(owner->TxCredit().waiter, FD_A, owner->SockGeneration(), kUnit), 0U);
+    EXPECT_GT(limiter.ParkSocket(owner->FcTxCredit().waiter, FD_A, owner->SockGeneration(), kUnit), 0U);
     Park(sockB, kUnit);
     g_notify_destroy_slot = &slot;
     g_notify_mode.store(3);
@@ -1282,6 +1239,35 @@ TEST_F(TestUrmaFcTxCreditLimiter, DeactivateUnregistersEveryWaiterNode)
     EXPECT_EQ(g_notify_calls.load(), 2);      /* the first one was A's */
     EXPECT_EQ(g_notify_last_fd.load(), FD_B); /* A's old node is no longer in the queue */
     EXPECT_FALSE(limiter.HasWaiters());
+}
+
+/* Teardown empties the queue as a whole, so the count is zero afterwards even for a node whose flag
+ * still says queued. A count left adrift would make the gate look idle after the next Init and no
+ * release would wake anybody. */
+TEST_F(TestUrmaFcTxCreditLimiter, DeactivateClearsTheCountEvenIfAFlagStillSaysQueued)
+{
+    auto &limiter = UrmaFcTxCreditLimiter::Instance();
+    constexpr uint64_t kUnit = 1024;
+    limiter.Init(true, kUnit, &NotifyHook);
+    EXPECT_EQ(limiter.AcquireCredit(kUnit), kUnit);
+    EXPECT_GT(Park(sockA, kUnit), 0U);
+    limiter.ReleaseCredit(kUnit); /* woken: still linked, no longer counted */
+    EXPECT_EQ(limiter.WaitingCount(), 0U);
+
+    sockA.waiter.queued = true; /* a node that claims to be queued while the count does not */
+    limiter.Deactivate();
+    EXPECT_EQ(limiter.WaitingCount(), 0U);
+    EXPECT_FALSE(limiter.HasWaiters());
+
+    /* The next round is not off by one: one park is one waiter, and its release wakes it. */
+    limiter.Init(true, kUnit, &NotifyHook);
+    EXPECT_EQ(limiter.AcquireCredit(kUnit), kUnit);
+    EXPECT_GT(Park(sockB, kUnit), 0U);
+    EXPECT_EQ(limiter.WaitingCount(), 1U);
+    const int callsBefore = g_notify_calls.load();
+    limiter.ReleaseCredit(kUnit);
+    EXPECT_EQ(g_notify_calls.load() - callsBefore, 1);
+    limiter.UnparkSocket(sockB.waiter);
 }
 
 TEST_F(TestUrmaFcTxCreditLimiter, DeactivateGrantsEverythingAndClearsWaiters)

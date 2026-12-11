@@ -76,7 +76,7 @@ void UrmaFcEventAdapter::Init()
     const bool txFcEnabled = txFcMode && UrmaSetting::UBS_FC_TX_CREDIT_BYTES != 0;
     UrmaFcTxCreditLimiter::Instance().Init(txFcEnabled, UrmaSetting::UBS_FC_TX_CREDIT_BYTES, &TxNotifyHook);
     UrmaFcTxCreditLimiter::Instance().SetStatEnabled(UrmaSetting::UBS_FC_STAT_ENABLE);
-    UrmaFcTxCreditLimiter::Instance().SetShardChunkBytes(UrmaSetting::UBS_FC_TX_CREDIT_SHARD_CHUNK);
+    UrmaFcTxCreditLimiter::Instance().SetAcquireShardChunkBytes(UrmaSetting::UBS_FC_TX_CREDIT_SHARD_CHUNK);
     /* The release shard follows the pre-borrow shard's switch: chunk=0 forces threshold=0,
      * so the rollback path is the plain pool release exactly as designed (a release shard
      * left on alone would hide ack residuals from the pool view). */

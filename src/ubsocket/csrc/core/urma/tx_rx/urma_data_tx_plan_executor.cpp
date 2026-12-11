@@ -11,14 +11,12 @@
 #include "urma_data_tx_plan_executor.h"
 
 #include <algorithm>
-#include <chrono>
 #include <cstring>
 #include <new>
-#include <tuple>
 #include <vector>
 
 #include "common/ubsocket_set.h"
-#include "fc/urma_fc_tx_credit_limiter.h"
+#include "fc/urma_fc_tx_credit_admission.h"
 #include "urma_backend.h"
 #include "urma_data_tx_ops.h"
 #include "urma_data_tx_preprocess.h"
@@ -36,16 +34,6 @@ namespace {
  * valid Block over the head+pad region and reuse the zero-copy path. */
 static_assert(URMA_INLINE_MESSAGE_CTRL_COST == sizeof(Block), "inline payload offset must equal sizeof(Block)");
 
-/* Rate-limit window for the TX flow-control logs (trigger + idle reclaim): 10 minutes. */
-constexpr uint64_t FC_LOG_INTERVAL_NS = 600000000000ULL;
-
-uint64_t NowNs() noexcept
-{
-    return static_cast<uint64_t>(
-        std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch())
-            .count());
-}
-
 void SetupComposeHead(UrmaMessageHead *head, uint64_t seq_no, size_t alloc_size, int slice_count) noexcept
 {
     head->sequence_no = static_cast<uint32_t>(seq_no);
@@ -56,144 +44,12 @@ void SetupComposeHead(UrmaMessageHead *head, uint64_t seq_no, size_t alloc_size,
     head->first_slice_type = COMPOSE_SLICE_DATA;
 }
 
-/* Inline idle-credit reclaim: ask the limiter for parked waiters whose park duration
- * exceeds the timeout, then credit each idle socket's ledger and release the park demand
- * to the pool. The per-socket reclaimed ledger prevents a later ACK/teardown from
- * double-releasing. This path needs no per-message accounting - the in-flight ledger exists
- * only for the error-path drain. Caller holds BeginReclaimIdle. */
-void ReclaimIdleSockets(UrmaFcTxCreditLimiter &limiter, uint64_t timeoutNs) noexcept
-{
-    if (timeoutNs == 0) {
-        return;
-    }
-    /* thread_local: first call reserves 1024, later calls clear() keeps capacity (no realloc
-     * under mutex_). 40K-connection peak touches realloc only once per thread. */
-    thread_local std::vector<std::tuple<int, uint64_t, uint64_t>> idleWaiters;
-    idleWaiters.clear();
-    if (idleWaiters.capacity() < 1024) {
-        idleWaiters.reserve(1024);
-    }
-    limiter.CollectIdleWaiters(timeoutNs, idleWaiters);
-    if (idleWaiters.empty()) {
-        return;
-    }
-    auto &socketSet = ArraySet<Socket>::GetInstance();
-    for (const auto &entry : idleWaiters) {
-        const int fd = std::get<0>(entry);
-        const uint64_t generation = std::get<1>(entry);
-        const uint64_t wantBytes = std::get<2>(entry);
-        if (wantBytes == 0) {
-            continue;
-        }
-        SocketPtr sock = socketSet.GetItem(fd);
-        if (sock == nullptr || sock->Type() != SocketProtocol::URMA) {
-            continue;
-        }
-        auto *s = RefStaticCastToRaw<UrmaSocket, Socket>(sock.Get());
-        if (s->SockGeneration() != generation) {
-            continue;
-        }
-        /* Release to pool first, then credit ledger with the ACTUAL freed amount (not wantBytes).
-         * The park demand was never acquired from the pool, so underflow is expected: ReleaseCredit
-         * clamps to 0 and returns the real freed amount. Crediting the ledger with wantBytes would
-         * over-credit it and absorb future ACKs that should return to the pool. */
-        const uint64_t actualReleased = limiter.ReleaseCredit(wantBytes, true);
-        if (actualReleased == 0) {
-            continue;
-        }
-        s->TxCredit().ReclaimIdleCredit(actualReleased);
-        limiter.IncIdleReclaimCount();
-        UBS_VLOG_WARN_EVERY_NSEC(FC_LOG_INTERVAL_NS, "idle credit reclaim: fd=%d want=%llu released=%llu", fd,
-                                 static_cast<unsigned long long>(wantBytes),
-                                 static_cast<unsigned long long>(actualReleased));
-    }
-}
-
-/* TX credit gate past its fast path: the batch was denied, or was admitted while an earlier park of
- * this socket is still pending. Returns the credit taken, 0 when the batch has to wait; on success
- * nothing is left behind (no registration, no heldParkTime on the socket). */
-uint64_t TakeTxCreditSlow(UrmaFcTxCreditLimiter &limiter, UrmaSocket &urmaSock, uint64_t heldParkTime, uint64_t charge,
-                          uint64_t timeoutNs, uint64_t granted) noexcept
-{
-    const int fd = urmaSock.Fd();
-    const uint64_t generation = urmaSock.SockGeneration();
-    bool parkedHere = false;
-
-    if (granted == 0) {
-        PROF_START(URMA_TX_FC_DENY);
-        /* Park, then re-check: the registration (with this batch's demand) makes the socket
-         * eligible for the next matching wake-up. The parkTime handed back is published on the socket
-         * by compare_exchange from the heldParkTime read above: a woken writer that finds the bytes gone
-         * parks again with it and keeps its queue position, and a value published meanwhile by
-         * another writer of the same socket is never overwritten. */
-        uint64_t parkTime = 0;
-        const uint64_t parkEpoch =
-            limiter.ParkSocket(urmaSock.TxCredit().waiter, fd, generation, charge, heldParkTime, &parkTime);
-        UBS_VLOG_INFO_EVERY_NSEC(FC_LOG_INTERVAL_NS, "tx flow control trigger: fd=%d want=%llu waiters=%llu", fd,
-                                 static_cast<unsigned long long>(charge),
-                                 static_cast<unsigned long long>(limiter.WaitingCount()));
-        parkedHere = urmaSock.TxCredit().CompareExchangeHeldParkTime(heldParkTime, parkTime);
-        if (!parkedHere) {
-            /* Another writer of the same socket changed the value meanwhile: drop the registration
-             * just made. */
-            limiter.UnparkSocketIfEpoch(urmaSock.TxCredit().waiter, parkEpoch);
-        } else {
-            heldParkTime = parkTime;
-            limiter.ShardReclaimAll();
-            granted = limiter.AcquireCredit(charge);
-            if (granted == 0 && limiter.BeginReclaimIdle(timeoutNs)) {
-                PROF_START(URMA_TX_FC_RECLAIM_SCAN);
-                const uint64_t nowNs = NowNs();
-                ReclaimIdleSockets(limiter, timeoutNs);
-                limiter.ReportStuckWaiters(nowNs);
-                PROF_END(URMA_TX_FC_RECLAIM_SCAN, true);
-                limiter.EndReclaimIdle();
-                granted = limiter.AcquireCredit(charge);
-            }
-        }
-        PROF_END(URMA_TX_FC_DENY, granted > 0);
-        if (granted == 0) {
-            /* Still denied: the registration and its parkTime stay for the next park; close removes them. */
-            return 0;
-        }
-        limiter.UnparkSocketIfEpoch(urmaSock.TxCredit().waiter, parkEpoch);
-    }
-    if (heldParkTime == 0) {
-        return granted;
-    }
-    /* The pending park time ends with this grant. It is cleared by compare_exchange from the value
-     * this call owns: a value another writer of the same socket published meanwhile stays, and the
-     * credit goes back. */
-    if (!urmaSock.TxCredit().CompareExchangeHeldParkTime(heldParkTime, 0)) {
-        limiter.ReleaseCredit(granted);
-        return 0;
-    }
-    if (!parkedHere) {
-        /* Admitted without parking: the earlier park's registration is stale. */
-        limiter.UnparkSocket(urmaSock.TxCredit().waiter);
-    }
-    return granted;
-}
-
 /* POSIX: once bytes are committed, report them instead of the failure. */
 ssize_t BytesWrittenOrError(size_t done) noexcept
 {
     return done > 0 ? static_cast<ssize_t>(done) : -1;
 }
 
-/* Payload bytes the peer will RDMA READ for one gated batch; the same amount its block_ref
- * lengths return to the gate on ack. Only LARGE is gated (carries every byte); COMPOSE
- * (pointer slices) and INLINE are ungated, so their acks (POST_WRITE_COMPOSE / WRITE_IN_BAND_ACK)
- * must not return credit. */
-ALWAYS_INLINE uint64_t CreditBytesOf(const TxBatch &batch, const struct iovec *iov, int count) noexcept
-{
-    (void)iov;
-    (void)count;
-    if (batch.type == TxBatchType::LARGE) {
-        return batch.bytes;
-    }
-    return 0;
-}
 } // namespace
 
 ssize_t DataTxPlanExecutor::Execute(const SocketPtr &sock, const TxPlan &plan, uint32_t flags,
@@ -209,44 +65,18 @@ ssize_t DataTxPlanExecutor::Execute(const SocketPtr &sock, const TxPlan &plan, u
 #endif
 
     size_t committed = 0;
-    /* Idle reclaim rate-limit interval: same as the idle timeout — no socket can be idle
-     * before this elapses, so re-checking within the window is pure overhead. */
-    const uint32_t idleTimeoutMs = UrmaSetting::UBS_FC_TX_CREDIT_IDLE_TIMEOUT_MS;
-    const uint64_t timeoutNs = static_cast<uint64_t>(idleTimeoutMs) * UBSOCKET_MS_TO_NS;
     /* First batch starts at 0, each later batch starts at the previous end_pos; intervals index
      * the valid-iov list */
     int start_pos = 0;
     auto *urma_sock = RefStaticCastToRaw<UrmaSocket>(sock);
-    auto &limiter = UrmaFcTxCreditLimiter::Instance();
 
     for (int b = 0; b < plan.count; ++b) {
         const TxBatch &batch = plan.batches[b];
         const int count = batch.end_pos - start_pos;
-        const uint64_t charge = CreditBytesOf(batch, iov + start_pos, count);
-        if (charge != 0) {
-            PROF_START(URMA_TX_FC_CHARGE);
-            /* Held park time, read once per gated batch: a value other than 0 means this socket
-             * still owns a registration from an earlier park, and that ends with the next grant. */
-            const uint64_t heldParkTime = urma_sock->TxCredit().HeldParkTime();
-            uint64_t granted = limiter.AcquireCredit(charge);
-            if (UNLIKELY(granted == 0 || heldParkTime != 0)) {
-                granted = TakeTxCreditSlow(limiter, *urma_sock, heldParkTime, charge, timeoutNs, granted);
-                if (granted == 0) {
-                    credit_denied = true;
-                    PROF_END(URMA_TX_FC_CHARGE, false);
-                    break;
-                }
-            }
-            if (granted > 0) {
-                PROF_START(URMA_TX_FC_CHARGE_INFLIGHT);
-                /* Gate matches the ACK/teardown Enabled() check; otherwise the ledger counter
-                 * would only ever grow while the gate is off. */
-                if (limiter.Enabled()) {
-                    urma_sock->TxCredit().IncreaseTxInflight(charge);
-                }
-                PROF_END(URMA_TX_FC_CHARGE_INFLIGHT, true);
-            }
-            PROF_END(URMA_TX_FC_CHARGE, granted > 0);
+        const uint64_t charge = FcCalcTxCreditBytes(batch.type, batch.bytes);
+        if (charge != 0 && FcAcquireTxCreditBytes(*urma_sock, charge) == 0) {
+            credit_denied = true;
+            break;
         }
 
         ssize_t ret = -1;
@@ -272,11 +102,7 @@ ssize_t DataTxPlanExecutor::Execute(const SocketPtr &sock, const TxPlan &plan, u
              * will ever return its payload bytes. Refund the whole batch before unwinding;
              * a successfully posted batch returns > 0 and is released by its ACK. */
             if (charge != 0) {
-                /* Claim from the ledger first, or the error/teardown drain releases it twice. */
-                const uint64_t claimed = urma_sock->TxCredit().DecreaseTxInflight(charge);
-                if (claimed != 0) {
-                    urma_sock->TxCredit().ReleaseTxCreditWithLedger(claimed, false);
-                }
+                FcRefundTxCreditBytes(*urma_sock, charge);
             }
             return BytesWrittenOrError(committed);
         }

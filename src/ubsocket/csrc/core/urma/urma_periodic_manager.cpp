@@ -156,6 +156,9 @@ UrmaSocket *PeriodicManager::Scan(UrmaSocket *&active) noexcept
         }
         if (broken) {
             socket->RecordBrokenConn();
+            /* Return the TX credit this connection still holds, as the connection-error path does: a
+             * broken socket never charges again (WriteVOnce answers EPIPE). */
+            socket->FcTxCredit().IsolateTxCredit();
             UBS_SLOG_WARN("URMA data ACK timed out ( "
                           << socket->LogInfo() << ", inflight=" << inflight
                           << ", ack_wait_ms=" << waitedNs / UBSOCKET_MS_TO_NS << ", timeout_ms=" << timeout_ms_
