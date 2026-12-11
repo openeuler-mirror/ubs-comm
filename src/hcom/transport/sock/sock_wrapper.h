@@ -1623,6 +1623,14 @@ protected:
     NormalMemoryRegionFixedBuffer *mSockDriverSendMR = nullptr;
     MemoryRegionChecker *mMrChecker = nullptr;
 
+    /* Registration bookkeeping owned by SockWorker (all fields guarded by SockWorker::mSockListMutex).
+     * A Sock is linked exactly once, when it is successfully added into the worker's epoll, and the worker
+     * holds ONE reference for that registration (mInWorkerEpoll == true). Whoever unlinks it
+     * (SockWorker::RemoveFromEpoll or SockWorker::ReleaseAllRegisteredSocks) must DecreaseRef exactly once. */
+    Sock *mWorkerPrev = nullptr;
+    Sock *mWorkerNext = nullptr;
+    bool mInWorkerEpoll = false;
+
     DEFINE_RDMA_REF_COUNT_VARIABLE;
 
     friend class SockWorker;
