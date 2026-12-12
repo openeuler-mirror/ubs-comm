@@ -15,6 +15,7 @@
 #include <fcntl.h>
 #include <sys/epoll.h>
 #include <unistd.h>
+#include <algorithm>
 #include <csignal>
 #include <cstring>
 #include <ctime>
@@ -204,6 +205,13 @@ int SubCommandData::ValidateServerParams() noexcept
     return 0;
 }
 
+static int64_t GetTimeUs()
+{
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return ts.tv_sec * MICROSECONDS_PER_SECOND + ts.tv_nsec / 1000;
+}
+
 class TokenBucket {
 public:
     explicit TokenBucket(int64_t rate, int64_t burst = 0)
@@ -259,13 +267,6 @@ private:
         if (tokens_ > maxTokens) {
             tokens_ = maxTokens;
         }
-    }
-
-    static int64_t GetTimeUs()
-    {
-        struct timespec ts;
-        clock_gettime(CLOCK_MONOTONIC, &ts);
-        return ts.tv_sec * MICROSECONDS_PER_SECOND + ts.tv_nsec / 1000;
     }
 
     int64_t rate_;
@@ -384,6 +385,8 @@ private:
     bool connected_ = false;
     ssize_t recvOffset_ = 0;
     std::vector<bool> acked_;
+    std::vector<int64_t> sendStartTimes_;
+    std::vector<uint64_t> rttSamples_;
 
     void Cleanup();
     int InitSocket();
@@ -562,8 +565,11 @@ int SubCommandData::DataClient::SendOneMessage(TokenBucket &tokenBucket, uint64_
         return -1;
     }
 
-    uint32_t crc = CalculateCRC32(sendBuf_, cmd_.msgSize_);
     uint32_t seq = static_cast<uint32_t>(msgSent_);
+    if (sendStartTimes_[seq] == 0) {
+        sendStartTimes_[seq] = GetTimeUs();
+    }
+    uint32_t crc = CalculateCRC32(sendBuf_, cmd_.msgSize_);
     uint32_t msgSize = static_cast<uint32_t>(cmd_.msgSize_);
 
     ssize_t sent = SendMessageChain(fd_, seq, crc, msgSize, chain);
@@ -652,13 +658,21 @@ int SubCommandData::DataClient::ProcessRecvBuffer()
 
         uint32_t recvCrc = ReadUint32Le(recvBuf_ + sizeof(uint32_t));
         uint32_t calcCrc = CalculateCRC32(recvBuf_ + HEADER_SIZE, recvMsgSize);
-        if (recvCrc != calcCrc) {
+        bool crcValid = recvCrc == calcCrc;
+        if (!crcValid) {
             errorCount_++;
             std::cout << "[CLIENT] Warning: CRC mismatch at message " << seq
                       << ", direction: Server->Client, expected: " << calcCrc << ", got: " << recvCrc << std::endl;
         }
 
         if (!acked_[seq]) {
+            int64_t sendStart = sendStartTimes_[seq];
+            if (crcValid && sendStart != 0) {
+                int64_t receiveTime = GetTimeUs();
+                if (receiveTime >= sendStart) {
+                    rttSamples_.push_back(static_cast<uint64_t>(receiveTime - sendStart));
+                }
+            }
             acked_[seq] = true;
             outstanding_--;
 
@@ -724,6 +738,38 @@ void SubCommandData::DataClient::PrintReport(uint64_t totalBytesSent, uint64_t t
     std::cout << "Total bytes received: " << totalBytesRecv << std::endl;
     std::cout << "Duration: " << durationMs << " ms" << std::endl;
     std::cout << "Throughput: " << throughputMbps << " Mbps" << std::endl;
+
+    if (rttSamples_.empty()) {
+        std::cout << "Avg-Latency: N/A\n"
+                     "Min-Latency: N/A\n"
+                     "50th-Latency: N/A\n"
+                     "90th-Latency: N/A\n"
+                     "99th-Latency: N/A\n"
+                     "99.9th-Latency: N/A\n"
+                     "99.99th-Latency: N/A\n"
+                     "Max-Latency: N/A"
+                  << std::endl;
+        return;
+    }
+
+    uint64_t totalRttUs = 0;
+    for (uint64_t rttUs : rttSamples_) {
+        totalRttUs += rttUs;
+    }
+
+    std::sort(rttSamples_.begin(), rttSamples_.end());
+    auto percentile = [this](double fraction) {
+        size_t index = static_cast<size_t>(rttSamples_.size() * fraction);
+        return rttSamples_[std::min(index, rttSamples_.size() - 1)];
+    };
+    std::cout << "Avg-Latency: " << totalRttUs / rttSamples_.size() << "us" << std::endl;
+    std::cout << "Min-Latency: " << rttSamples_.front() << "us" << std::endl;
+    std::cout << "50th-Latency: " << percentile(0.5) << "us" << std::endl;
+    std::cout << "90th-Latency: " << percentile(0.9) << "us" << std::endl;
+    std::cout << "99th-Latency: " << percentile(0.99) << "us" << std::endl;
+    std::cout << "99.9th-Latency: " << percentile(0.999) << "us" << std::endl;
+    std::cout << "99.99th-Latency: " << percentile(0.9999) << "us" << std::endl;
+    std::cout << "Max-Latency: " << rttSamples_.back() << "us" << std::endl;
 }
 
 int SubCommandData::DataClient::Run()
@@ -735,6 +781,8 @@ int SubCommandData::DataClient::Run()
     recvBufSize_ = static_cast<size_t>(kWindowSize) * (static_cast<size_t>(cmd_.msgSize_) + HEADER_SIZE);
     recvBuf_ = static_cast<uint8_t *>(AllocMsgBuf(recvBufSize_, cmd_.protocol_ != "tcp", recvBufPooled_));
     acked_.resize(cmd_.msgCount_, false);
+    sendStartTimes_.assign(static_cast<size_t>(cmd_.msgCount_), 0);
+    rttSamples_.reserve(static_cast<size_t>(cmd_.msgCount_));
     if (!sendBuf_ || !recvBuf_) {
         std::cout << "Error: allocate message buffer failed" << std::endl;
         std::free(sendBuf_);
