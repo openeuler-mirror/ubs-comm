@@ -170,10 +170,18 @@ public:
      * pool path). >0: writers borrow the whole chunk from the pool into a thread-local atomic
      * account and spend admissions with a conditional CAS on it. */
     static uint64_t UBS_FC_TX_CREDIT_SHARD_CHUNK;
+    /* Idle reclaim timeout (ms): when AcquireCredit denies and a socket has pending in-flight
+     * bytes with no ACK for longer than this, its TX credit is reclaimed to the pool. 0=disabled. */
+    static uint32_t UBS_FC_TX_CREDIT_IDLE_TIMEOUT_MS;
     /* Per-connection share of the TX gate: un-acked bytes one socket may hold at a time. Default
      * 8MiB; 0 = no per-connection cap (one connection may take the whole budget). A batch larger
      * than the cap passes only while that connection has nothing in flight. */
     static uint64_t UBS_FC_TX_CREDIT_PER_CONN_BYTES;
+    /* cross-process time page (POLLER mode only): publish the local monotonic clock in a
+     * shared 4K page so peers can read it with a one-sided READ. Disabled automatically in
+     * EPOLL mode. REFRESH_US bounds the minimum refresh interval of the updater poller. */
+    static bool UBS_TIME_PAGE_ENABLE;
+    static uint32_t UBS_TIME_PAGE_REFRESH_US;
     /* setting for epoll handle mode */
     static EpollHandleMode UBS_EPOLL_MODE;
     static uint64_t UBS_BAD_UBPORT_TTL;

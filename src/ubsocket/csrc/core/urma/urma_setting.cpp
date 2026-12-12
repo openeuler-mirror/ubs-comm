@@ -89,6 +89,8 @@ const char *FlowControlModeToStr(FlowControlMode mode)
 #define ENV_UBS_FC_TX_CREDIT_PER_CONN_BYTES "UBS_FC_TX_CREDIT_PER_CONN_BYTES"
 #define ENV_UBS_POLLER_SPIN_US "UBS_POLLER_SPIN_US"
 #define ENV_UBS_TX_ACK_TIMEOUT_MS "UBS_TX_ACK_TIMEOUT_MS"
+#define ENV_UBS_TIME_PAGE_ENABLE "UBS_TIME_PAGE_ENABLE"
+#define ENV_UBS_TIME_PAGE_REFRESH_US "UBS_TIME_PAGE_REFRESH_US"
 
 std::string UrmaSetting::UBS_DEV_NAME = "";
 std::string UrmaSetting::UBS_DEV_EID;
@@ -169,8 +171,13 @@ bool UrmaSetting::UBS_FC_STAT_ENABLE = false;
 uint64_t UrmaSetting::UBS_FC_TX_CREDIT_BYTES = 16ULL * 1024 * 1024;
 /* Pre-borrow shard chunk in bytes: default 512KB; 0=disabled (global pool admission). */
 uint64_t UrmaSetting::UBS_FC_TX_CREDIT_SHARD_CHUNK = 512 * 1024;
+uint32_t UrmaSetting::UBS_FC_TX_CREDIT_IDLE_TIMEOUT_MS = 20;
 /* Per-connection share: 8MiB; 0 = no cap (one connection may take the whole budget). */
 uint64_t UrmaSetting::UBS_FC_TX_CREDIT_PER_CONN_BYTES = 8ULL * 1024 * 1024;
+/* Cross-process time page: enabled by default (POLLER mode only), refreshed at least every
+ * 1000us by the index-0 poller. */
+bool UrmaSetting::UBS_TIME_PAGE_ENABLE = true;
+uint32_t UrmaSetting::UBS_TIME_PAGE_REFRESH_US = 1000;
 EpollHandleMode UrmaSetting::UBS_EPOLL_MODE = POLLER;
 UrmaJettyType UrmaSetting::UBS_JETTY_POOL_MODE =
     JETTY_TYPE_SHARED;                                      /* env "dedicated" | "shared", RC forces dedicated */
@@ -206,6 +213,8 @@ void UrmaSetting::Init() noexcept
         {"UBS_DEV_EID_INDEX", std::to_string(UBS_DEV_EID_INDEX)},
         {ENV_UBS_SUPER_POD_ID_CHECK_ENABLE, UBS_SUPER_POD_ID_CHECK_ENABLE ? "true" : "false"},
         {"UBS_EPOLL_MODE", UBS_EPOLL_MODE == POLLER ? "poller" : "epoll"},
+        {"UBS_TIME_PAGE_ENABLE", UBS_TIME_PAGE_ENABLE ? "true" : "false"},
+        {"UBS_TIME_PAGE_REFRESH_US", std::to_string(UBS_TIME_PAGE_REFRESH_US)},
         {"UBS_POLLER_COUNT", std::to_string(UBS_POLLER_COUNT)},
         {"UBS_POLLER_CQ_DEPTH", std::to_string(UBS_POLLER_CQ_DEPTH)},
         {"UBS_POLLER_SPIN_US", std::to_string(UBS_POLLER_SPIN_US)},
@@ -283,6 +292,8 @@ void UrmaSetting::AddRules()
                                /* page size in bytes: the range only pre-filters; LoadEnv further
                                 * restricts it to the power-of-two set {1024, 2048, 4096}. */
                                {ENV_UBS_CONN_SHARED_BUF_PAGE_SIZE, false, 1024, 4096},
+                               {ENV_UBS_TIME_PAGE_ENABLE, false, 0, 1},
+                               {ENV_UBS_TIME_PAGE_REFRESH_US, false, 1, 1000000},
                                {ENV_UBS_POLLER_SPIN_US, false, 0, 1000}};
 
     /* str enum rules: name, required, enum */
@@ -330,6 +341,13 @@ Result UrmaSetting::LoadEnv()
     if (GS::GetEnvAndValidate(ENV_URMA_EPOLL_HANDLE_MODE, str_env_value,
                               UBS_EPOLL_MODE == POLLER ? "poller" : "epoll")) {
         UBS_EPOLL_MODE = (str_env_value == "epoll") ? EPOLL : POLLER;
+    }
+    if (GS::GetEnvAndValidate(ENV_UBS_TIME_PAGE_ENABLE, int64_env_value, UBS_TIME_PAGE_ENABLE ? "1" : "0")) {
+        UBS_TIME_PAGE_ENABLE = (int64_env_value != 0);
+    }
+    if (GS::GetEnvAndValidate(ENV_UBS_TIME_PAGE_REFRESH_US, int64_env_value,
+                              std::to_string(UBS_TIME_PAGE_REFRESH_US))) {
+        UBS_TIME_PAGE_REFRESH_US = static_cast<uint32_t>(int64_env_value);
     }
     if (GS::GetEnvAndValidate(ENV_URMA_POLLER_COUNT, int64_env_value, std::to_string(UBS_POLLER_COUNT))) {
         UBS_POLLER_COUNT = static_cast<uint16_t>(int64_env_value);

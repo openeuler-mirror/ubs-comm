@@ -1373,6 +1373,11 @@ Result UrmaSocket::DoExchangeSocketResources(bool send_first)
     local.ex.local_fd = static_cast<uint32_t>(raw_socket_);
     /* will be used to stamp into WRITE_IMM.ubsocket.gen for routing */
     local.ex.local_gen = SockGeneration();
+    {
+        auto &timePage = UrmaBackend::Instance().GetTimePage();
+        local.ex.time_page_addr = timePage.Enabled() ? timePage.BaseAddr() : 0;
+        local.ex.local_time_ns = ubsocket_get_timeNs();
+    }
     local.node = context_->GetLocalIdentifyNode();
     local.uasid = context_->Handle()->uasid;
     local.pool_start_addr = allocator->get_local_start_addr();
@@ -1561,6 +1566,11 @@ Result UrmaSocket::BuildLocalSegExInfo(UrmaSockSegExInfo &local) noexcept
     local.ex.local_fd = static_cast<uint32_t>(raw_socket_);
     /* fd 世代全量值通告对端: 对端盖进 WRITE_IMM.ubsocket.gen 供池化接收 CQE 世代校验 */
     local.ex.local_gen = SockGeneration();
+    {
+        auto &timePage = UrmaBackend::Instance().GetTimePage();
+        local.ex.time_page_addr = timePage.Enabled() ? timePage.BaseAddr() : 0;
+        local.ex.local_time_ns = ubsocket_get_timeNs();
+    }
     local.node = context_->GetLocalIdentifyNode();
     local.uasid = context_->Handle()->uasid;
     local.pool_start_addr = allocator->get_local_start_addr();
@@ -1642,6 +1652,10 @@ void UrmaSocket::BindPeerInfo(const UrmaSockExInfo &ex) noexcept
     rmt_recv_buf_addr_ = ex.my_recv_buf.buf;
     remote_user_tseg.token_id = ex.seg_token;
     remote_user_tseg.token_value.token = ex.seg_token;
+    peer_time_page_addr_ = static_cast<uintptr_t>(ex.time_page_addr);
+    time_offset_ns_ = (ex.time_page_addr != 0) ?
+                          static_cast<int64_t>(ex.local_time_ns) - static_cast<int64_t>(ubsocket_get_timeNs()) :
+                          0;
     peer_conn_buf_caps_ = ex.conn_buf_caps;
     /* Socket::LogInfo peer_fd/peer_pid pair; jetty peer fd is also stamped for shared-jfr imm routing. */
     SetPeerFd(ex.local_fd);
@@ -1656,6 +1670,73 @@ void UrmaSocket::BindPeerInfo(const UrmaSockExInfo &ex) noexcept
 void UrmaSocket::CommitRemotePeer(const UrmaSockSegExInfo &peer) noexcept
 {
     SetSocketFlags(URMA_SOCKET_MASK_BIND_REMOTE);
+}
+
+int UrmaSocket::ReadPeerTime() noexcept
+{
+    auto &timePage = UrmaBackend::Instance().GetTimePage();
+    if (UNLIKELY(!timePage.Enabled() || peer_time_page_addr_ == 0 || jetty_ == nullptr || context_ == nullptr)) {
+        return -ENOTSUP;
+    }
+    if (time_read_inflight_.exchange(true, std::memory_order_acq_rel)) {
+        return -EBUSY;
+    }
+
+    const int slot = timePage.AllocSlot();
+    if (UNLIKELY(slot < 0)) {
+        time_read_inflight_.store(false, std::memory_order_release);
+        return -ENOSPC;
+    }
+    urma_target_seg_t *localSeg = timePage.Seg(context_->Id());
+    if (UNLIKELY(localSeg == nullptr)) {
+        timePage.FreeSlot(static_cast<uint32_t>(slot));
+        time_read_inflight_.store(false, std::memory_order_release);
+        return -ENOTSUP;
+    }
+
+    urma_sge_t src{};
+    src.addr = peer_time_page_addr_;
+    src.len = sizeof(uint64_t);
+    src.tseg = nullptr;
+    src.user_tseg = &remote_user_tseg;
+
+    urma_sge_t dst{};
+    dst.addr = timePage.SlotAddr(static_cast<uint32_t>(slot));
+    dst.len = sizeof(uint64_t);
+    dst.tseg = localSeg;
+    dst.user_tseg = nullptr;
+
+    urma_jfs_wr_t wr{};
+    wr.opcode = URMA_OPC_READ;
+    wr.user_ctx = SenderCRContext(TIME_PAGE_READ, static_cast<uint64_t>(slot), raw_socket_, CqeGeneration()).value;
+    wr.flag.bs.complete_enable = 1;
+    wr.flag.bs.inline_flag = 0;
+    wr.rw.src = {.sge = &src, .num_sge = 1};
+    wr.rw.dst = {.sge = &dst, .num_sge = 1};
+    wr.next = nullptr;
+
+    urma_jfs_wr_t *badWr = nullptr;
+    auto ret = jetty_->PostSendWr(&wr, &badWr);
+    if (UNLIKELY(ret != URMA_SUCCESS)) {
+        const int postErr = UrmaErrnoConverter::Convert(ret, UrmaApiGroup::UAG_DATA_PATH);
+        timePage.FreeSlot(static_cast<uint32_t>(slot));
+        time_read_inflight_.store(false, std::memory_order_release);
+        return postErr > 0 ? -postErr : -EIO;
+    }
+    return 0;
+}
+
+uint64_t UrmaSocket::ComputePeerTimeStaleness(uint64_t peerTimeNs) const noexcept
+{
+    /* All terms are nanoseconds; the result is the staleness in nanoseconds. */
+    const int64_t localNow = static_cast<int64_t>(ubsocket_get_timeNs());
+    const int64_t staleness = localNow + time_offset_ns_ - static_cast<int64_t>(peerTimeNs);
+    return staleness > 0 ? static_cast<uint64_t>(staleness) : 0U;
+}
+
+void UrmaSocket::FinishPeerTimeRead() noexcept
+{
+    time_read_inflight_.store(false, std::memory_order_release);
 }
 
 } // namespace urma

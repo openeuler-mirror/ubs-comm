@@ -246,3 +246,5 @@ target_link_libraries(urma_socket_buf_test PRIVATE
 target_sources(urma_socket_buf_test PRIVATE
         urma_socket_buf_test.cpp
 )
+
+add_urma_full_test(urma_time_page_test urma_time_page_test.cpp)

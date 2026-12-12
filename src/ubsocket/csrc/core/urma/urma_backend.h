@@ -25,6 +25,7 @@
 #include "urma_io_buf_pool.h"
 #include "urma_poller_agg.h"
 #include "urma_setting.h"
+#include "urma_time_page.h"
 #include "urma_wrapper.h"
 
 namespace ock {
@@ -64,6 +65,14 @@ public:
     UrmaContextPoolPtr GetContextPoll() noexcept;
 
     UrmaAggPollerSetPtr GetPollerSet() noexcept;
+
+    UrmaTimePage &GetTimePage() noexcept
+    {
+        return time_page_;
+    }
+
+    /* Poller cycle hook: forwards to the process-wide time page (installed on index 0 only). */
+    static void TimePagePollCycle() noexcept;
 
     UrmaAbstractJettyPoolPtr GetJettyPool() noexcept;
 
@@ -145,6 +154,9 @@ private:
     Result InitIoBufPool() noexcept;
     void UnInitIoBufPool() noexcept;
 
+    Result InitTimePage() noexcept;
+    void UnInitTimePage() noexcept;
+
     Result InitConnBufPool() noexcept;
     void UnInitConnBufPool() noexcept;
 
@@ -174,6 +186,7 @@ private:
     UrmaAggPollerSetPtr poller_set_;   /* urma poller set */
     UrmaAbstractJettyPoolPtr jetty_pool_; /* jetty pool, dedicated for now */
     UrmaAliveManagerPtr alive_manager_;  /* alive manager */
+    UrmaTimePage time_page_;             /* process-wide 4K clock page shared to peers */
 
     /* non-hot variables */
     std::mutex mutex_;         /* mutex for things */

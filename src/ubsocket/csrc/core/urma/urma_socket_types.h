@@ -79,6 +79,7 @@ enum OneSideSenderType : uint8_t {
     SHUTDOWN_NOTIFY,       /* SHUT_WR half-close: SHUTDOWN WR flushed, release the ctrl slot (socket stays alive) */
     KEEP_ALIVE_PROBE,      /* probe message for check health status of the connection */
     CTRL_DATA_INLINE = 7,  /* shared small-IO SEND completion; seq_no carries send_buf buf_id */
+    TIME_PAGE_READ = 8,    /* one-sided READ of the peer 4K time page; seq_no carries the local slot */
 };
 
 /* On-wire sequence_no is 23 bits (UrmaMessageHead); the RX side keeps a 64-bit logical
@@ -474,7 +475,7 @@ struct UrmaSockBufInfo {
 /* Version of the resource-exchange frame. Bump when UrmaSockExInfo/UrmaSockSegExInfo layout
  * or the conn-buf handshake semantics change. The exchange is struct-sized, so a version
  * mismatch is rejected before any of the new fields are consumed. */
-constexpr uint32_t URMA_EXCHANGE_VERSION = 2;
+constexpr uint32_t URMA_EXCHANGE_VERSION = 3;
 constexpr uint32_t URMA_EXCHANGE_DEGRADE_SENTINEL = URMA_EXCHANGE_VERSION + 1;
 constexpr uint32_t UBS_CONN_BUF_CAP_SHARED = 1U << 0;
 /* Shared small IO releases its 4K send_buf from the sender SEND completion CQE. Peers that do not
@@ -494,6 +495,8 @@ struct UrmaSockExInfo {
     uint32_t seg_token = 0;   /* segment token id for import-free user tseg */
     uint32_t local_fd = 0;
     uint32_t local_gen = 0;
+    uint64_t time_page_addr = 0; /* peer VA of the 4K clock page; 0 means unsupported */
+    uint64_t local_time_ns = 0;  /* local monotonic clock sampled when this frame is built */
 };
 
 /*
