@@ -37,6 +37,12 @@ namespace urma {
 struct UrmaPollerTickHooks {
     int32_t wait_timeout_ms = -1;
     void (*on_wait_timeout)() = nullptr;
+    /* Invoked once per poll cycle (busy-poll iteration, or every wait return including the
+     * timeout path). Only installed on the index-0 poller by UrmaAggPollerSet::CreatePollers. */
+    void (*on_poll_cycle)() = nullptr;
+    /* >0: the index-0 poller uses this bounded wait timeout (ms) so on_poll_cycle also fires
+     * on idle timeouts; 0 keeps the normal wait timeout for every poller. */
+    uint32_t time_page_refresh_ms = 0;
 };
 
 struct UrmaAggPollerOptions {

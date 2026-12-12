@@ -110,6 +110,9 @@ Result UrmaDedicatedJfcAggPoller::poll() noexcept
         UBS_VLOG_ERR("[URMA_API] wait jfc failed return: %d, errno: %d", jfce_cnt, errno);
         return UBS_ERROR;
     }
+    if (tick_hooks_.on_poll_cycle != nullptr) {
+        tick_hooks_.on_poll_cycle();
+    }
     if (jfce_cnt == 0) {
         return UBS_OK; /* nothing pending: fd is clear until the next completion re-fires it */
     }
@@ -452,6 +455,7 @@ void UrmaSharedJfcAggPollerWithThread::BusyPoll() noexcept
 {
     constexpr int32_t POLL_BATCH_SIZE = 32;
     urma_cr_t crs[POLL_BATCH_SIZE]{};
+    uint32_t cycle_div = 0;
     while (!stopping_) {
         for (auto jfc_ : jfc_vector_) {
             try {
@@ -467,6 +471,11 @@ void UrmaSharedJfcAggPollerWithThread::BusyPoll() noexcept
             } catch (...) {
                 UBS_VLOG_ERR("Exception caught in UrmaSharedJfcAggPollerWithThread");
             }
+        }
+        /* Busy-poll hot loop: probe the cycle hook only every 64 rounds so the clock read +
+         * division inside the time page does not dominate each spin iteration. */
+        if (tick_hooks_.on_poll_cycle != nullptr && (cycle_div++ & 0x3FU) == 0) {
+            tick_hooks_.on_poll_cycle();
         }
     }
 }
@@ -508,6 +517,11 @@ void UrmaSharedJfcAggPollerWithThread::EventPoll() noexcept
                 UBS_VLOG_ERR("[URMA_API] Failed to wait jfc cnt: %d, errno: %d", cnt, errno);
                 stopping_ = true;
                 break;
+            }
+            /* Refresh hooks fire on every wait return - both a real event (cnt > 0) and the
+             * bounded timeout (cnt == 0). The time page only acts on index 0, throttled. */
+            if (tick_hooks_.on_poll_cycle != nullptr) {
+                tick_hooks_.on_poll_cycle();
             }
             if (UNLIKELY(cnt == 0)) {
                 /* Timed out (or the driver returned spuriously): let the registrant drive this
@@ -730,6 +744,19 @@ Result UrmaAggPollerSet::CreatePollers() noexcept
         start_options.jfcVector.swap(jfc_vector);
         start_options.busyPoll = options_.polling_type == BUSY_POLLING;
         start_options.tick_hooks = options_.tick_hooks;
+        /* Only the index-0 poller needs the bounded wait and the per-cycle hook that drive
+         * periodic time-page refreshes; every other poller keeps the normal (possibly
+         * infinite) wait and does not call the refresh hook. Never make the wait longer than
+         * an existing bounded timeout (e.g. flow control). */
+        if (options_.tick_hooks.time_page_refresh_ms > 0) {
+            if (start_options.index == 0) {
+                const int32_t refreshMs = static_cast<int32_t>(options_.tick_hooks.time_page_refresh_ms);
+                const int32_t baseMs = options_.tick_hooks.wait_timeout_ms;
+                start_options.tick_hooks.wait_timeout_ms = (baseMs > 0 && baseMs < refreshMs) ? baseMs : refreshMs;
+            } else {
+                start_options.tick_hooks.on_poll_cycle = nullptr;
+            }
+        }
         if (options_.run_in_thread) {
             /* case1: for async poller, which is running in thread */
             tmp_poller = new (std::nothrow) UrmaSharedJfcAggPollerWithThread();

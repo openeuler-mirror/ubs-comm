@@ -130,6 +130,25 @@ public:
     Result ImportPeerSegments(const UrmaSockSegExInfo &peer) noexcept;
     void CommitRemotePeer(const UrmaSockSegExInfo &peer) noexcept;
 
+    /*
+     * Cross-process time page: post a non-blocking one-sided READ of the peer's clock slot.
+     * Returns 0 on success, or a negative error code on failure without touching errno:
+     *   -ENOTSUP  feature/peer unavailable            -EBUSY  previous READ still in flight
+     *   -ENOSPC   no free landing slot               <0      one-sided post failure
+     */
+    int ReadPeerTime() noexcept;
+
+    /*
+     * Completion-side helper: returns the peer-clock staleness in nanoseconds, i.e. how long the
+     * peer's published clock appears not to have been refreshed.
+     * @param peerTimeNs  clock value read from the peer time page, in nanoseconds.
+     * @return            staleness in nanoseconds, clamped to 0.
+     */
+    uint64_t ComputePeerTimeStaleness(uint64_t peerTimeNs) const noexcept;
+
+    /* Completion-side helper: clear the in-flight marker so the next ReadPeerTime may post. */
+    void FinishPeerTimeRead() noexcept;
+
     UrmaAbstractJettyPtr Jetty() const
     {
         return jetty_;
@@ -571,6 +590,11 @@ private:
     std::atomic<uint32_t> reach_epoll_events_{0};    /* events reached but not yet reported to epoll_wait */
     struct linger linger_ = {0, 0};                  /* shadow copy of SO_LINGER config */
     urma_user_tseg_t remote_user_tseg{};             /* peer-imported user segment used by remote write */
+    /* Cross-process time page state. peer_time_page_addr_ is 0 until the exchange publishes it;
+     * time_offset_ns_ maps local -> peer clock (peer ~= local + offset). */
+    uintptr_t peer_time_page_addr_{0};
+    int64_t time_offset_ns_{0};
+    std::atomic<bool> time_read_inflight_{false};
     std::atomic<uint16_t> socket_flags{0};           /* bitmask of URMA_SOCKET_MASK_* flags */
     ub_trans_mode trans_mode{RM_CTP};                /* negotiated UB transport mode */
     uint8_t cqe_generation_{0};                      /* per-fd generation stamped into CQE user_ctx */

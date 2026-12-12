@@ -200,6 +200,10 @@ Result UrmaBackend::Init(bool initUrmaOnly) noexcept
             return UBS_ERROR;
         }
 
+        /* step3.5: init the cross-process time page before the poller threads start; the updater
+         * poller writes into it. Failure only disables the feature, never the whole backend. */
+        (void)InitTimePage();
+
         /* step4: init poller pool for cqe */
         result = InitPollerSet();
         if (UNLIKELY(result != UBS_OK)) {
@@ -337,6 +341,9 @@ void UrmaBackend::UnInitInner() noexcept
         UnInitConnBufPool();
         UnInitIoBufPool();
         g_zcopy_allocator = nullptr;
+
+        /* Stop writing the time page before the contexts it is registered on go away. */
+        UnInitTimePage();
 
         /* Must run before UnInitContextPool(): the table holds UrmaContext references taken
          * from the context pool. */
@@ -609,6 +616,12 @@ Result UrmaBackend::InitPollerSet() noexcept
      * no data race. */
     options.tick_hooks.wait_timeout_ms = UrmaFcEventAdapter::GetPollerWaitTimeoutMs();
     options.tick_hooks.on_wait_timeout = &UrmaFcEventAdapter::PollerWaitTimeoutTick;
+    /* Time page: index-0 poller refreshes the clock at least once per refresh interval; the
+     * bounded wait timeout is applied only to that poller in UrmaAggPollerSet::CreatePollers. */
+    if (time_page_.Enabled()) {
+        options.tick_hooks.on_poll_cycle = &UrmaBackend::TimePagePollCycle;
+        options.tick_hooks.time_page_refresh_ms = UrmaTimePage::RefreshIntervalMs();
+    }
 
     auto result = tmp_poller_set->Init(options);
     if (result != UBS_OK) {
@@ -754,6 +767,33 @@ void UrmaBackend::UnInitIoBufPool() noexcept
         io_buff_pool_->un_init();
         io_buff_pool_ = nullptr;
     }
+}
+
+Result UrmaBackend::InitTimePage() noexcept
+{
+    if (!UrmaSetting::UBS_TIME_PAGE_ENABLE || UrmaSetting::UBS_EPOLL_MODE != POLLER) {
+        UBS_VLOG_INFO("URMA time page disabled (enable=%d, mode=%s)", UrmaSetting::UBS_TIME_PAGE_ENABLE ? 1 : 0,
+                      UrmaSetting::UBS_EPOLL_MODE == POLLER ? "poller" : "epoll");
+        return UBS_OK;
+    }
+    if (context_pool_ == nullptr) {
+        UBS_SLOG_ERR("The time page cannot start before the context pool is initialized, so the feature stays "
+                     "disabled; verify backend init order.");
+        return UBS_ERROR;
+    }
+    /* A registration failure only disables the feature; callers see ENOTSUP from ReadPeerTime. */
+    (void)time_page_.Init(context_pool_);
+    return UBS_OK;
+}
+
+void UrmaBackend::UnInitTimePage() noexcept
+{
+    time_page_.UnInit();
+}
+
+void UrmaBackend::TimePagePollCycle() noexcept
+{
+    Instance().time_page_.OnPollCycle();
 }
 
 void UrmaBackend::SetLogLevel(int level) noexcept
@@ -1101,6 +1141,20 @@ void UrmaBackend::HandleErrorCqe(urma_cr_t *cr, const UrmaContextPtr &ctx)
     }
     if (cr->flag.bs.s_r == 0 && cr->user_ctx != 0) {
         const SenderCRContext cr_context{cr->user_ctx};
+        if (cr_context.type == TIME_PAGE_READ) {
+            /* Failed peer-time READ: no staleness update, but the landing slot and the socket's
+             * in-flight marker must be released on every exit path (invalid fd / gen mismatch). */
+            auto &timePage = GetTimePage();
+            const int timeFd = static_cast<int>(cr_context.fd);
+            auto timeSock = ArraySet<Socket>::GetInstance().GetItem(timeFd);
+            if (timeSock != nullptr && timeSock->Type() == SocketProtocol::URMA) {
+                auto urmaSock = RefStaticCastToRaw<UrmaSocket>(timeSock);
+                if (cr_context.gen == urmaSock->CqeGeneration()) {
+                    urmaSock->FinishPeerTimeRead();
+                }
+            }
+            timePage.FreeSlot(static_cast<uint32_t>(cr_context.seq_no));
+        }
         if (cr_context.type == READ_DATA_REQUEST) {
             UrmaRxReadingInflight::Decrease();
         }
@@ -1344,6 +1398,31 @@ Result UrmaBackend::HandleCqe(uint32_t flags, int cr_count, urma_cr_t *cr, const
                 }
                 /* SHUTDOWN_NOTIFY/KEEP_ALIVE_PROBE 走零 payload SEND_IMM, 发送 CQE 无资源
                  * 释放、无状态推进, 与其他无需本地完成处理的 type 一并在此兜底丢弃。 */
+                if (cr_context.type == TIME_PAGE_READ) {
+                    const int sock_fd = static_cast<int>(cr_context.fd);
+                    const uint32_t slot = static_cast<uint32_t>(cr_context.seq_no);
+                    auto &timePage = GetTimePage();
+                    const auto &sock = lookup_socket(sock_fd);
+                    if (sock != nullptr && sock->Type() == SocketProtocol::URMA) {
+                        auto urma_sock = RefStaticCastToRaw<UrmaSocket>(sock);
+                        /* Only the connection that posted the READ may clear its in-flight flag;
+                         * a late CQE from a reused fd must not disturb the new socket. */
+                        if (cr_context.gen == urma_sock->CqeGeneration()) {
+                            if (urma_sock->JettyReady() && slot >= UrmaTimePage::kFirstDataSlot &&
+                                slot < UrmaTimePage::kSlotCount) {
+                                /* The READ completion already ordered the peer DMA write before this CQE,
+                                 * and this slot has no local writer, so a plain load is sufficient. */
+                                const uint64_t peerTime = *reinterpret_cast<const uint64_t *>(timePage.SlotAddr(slot));
+                                urma_sock->ComputePeerTimeStaleness(peerTime);
+                                /* TODO: use the returned staleness (ns) with a timeout threshold to detect
+                                 * that the peer process has stopped refreshing its published time. */
+                            }
+                            urma_sock->FinishPeerTimeRead();
+                        }
+                    }
+                    timePage.FreeSlot(slot);
+                    continue;
+                }
                 if (cr_context.type != READ_DATA_REQUEST) {
                     continue;
                 }
