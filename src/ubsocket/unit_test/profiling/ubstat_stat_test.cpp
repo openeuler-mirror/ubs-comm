@@ -217,6 +217,43 @@ TEST_F(UbstatStatTest, CountConnection_RepeatedRegistration_UpdatesCountersOnce)
     EXPECT_EQ(StatCounters::GetActiveConnCount(), clients);
 }
 
+TEST_F(UbstatStatTest, DecreaseConnectionCount_UpdatesCountersOnceBeforeDestruction)
+{
+    const auto connections = StatCounters::GetConnCount();
+    const auto clients = StatCounters::GetActiveConnCount();
+    {
+        StatCounters server;
+        StatCounters client;
+        ASSERT_TRUE(server.CountConnection(false));
+        ASSERT_TRUE(client.CountConnection(true));
+
+        server.DecreaseConnectionCount();
+        EXPECT_FALSE(server.IsConnectionRegistered());
+        EXPECT_EQ(StatCounters::GetConnCount(), connections + 1);
+        EXPECT_EQ(StatCounters::GetActiveConnCount(), clients + 1);
+
+        client.DecreaseConnectionCount();
+        EXPECT_FALSE(client.IsConnectionRegistered());
+        EXPECT_EQ(StatCounters::GetConnCount(), connections);
+        EXPECT_EQ(StatCounters::GetActiveConnCount(), clients);
+        client.DecreaseConnectionCount();
+        EXPECT_FALSE(client.CountConnection(true));
+    }
+    EXPECT_EQ(StatCounters::GetConnCount(), connections);
+    EXPECT_EQ(StatCounters::GetActiveConnCount(), clients);
+}
+
+TEST_F(UbstatStatTest, DecreaseConnectionCount_BeforeRegistration_RejectsLateRegistration)
+{
+    const auto connections = StatCounters::GetConnCount();
+    const auto clients = StatCounters::GetActiveConnCount();
+    StatCounters client;
+    client.DecreaseConnectionCount();
+    EXPECT_FALSE(client.CountConnection(true));
+    EXPECT_EQ(StatCounters::GetConnCount(), connections);
+    EXPECT_EQ(StatCounters::GetActiveConnCount(), clients);
+}
+
 TEST_F(UbstatStatTest, CollectStat_DestroyedCounters_PreservesGlobalTrafficTotals)
 {
     CLIMessageBuffer buffer;
