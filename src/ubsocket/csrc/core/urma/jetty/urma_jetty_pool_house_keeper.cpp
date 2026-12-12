@@ -23,7 +23,7 @@ namespace urma {
 
 namespace {
 constexpr auto KEEPER_TICK_INTERVAL = std::chrono::milliseconds(100);
-constexpr uint64_t RECOVERY_TIMEOUT_NS = UBSOCKET_S_TO_NS;
+constexpr uint64_t RECOVERY_TIMEOUT_NS = 30 * UBSOCKET_S_TO_NS;
 /* Deferred rebuild retry: exceeding the cap marks the slot RETIRED. */
 constexpr uint64_t REBUILD_RETRY_INTERVAL_NS = 100 * UBSOCKET_MS_TO_NS;
 constexpr uint8_t MAX_REBUILD_RETRIES = 3;
@@ -238,7 +238,7 @@ void UrmaJettyPoolHouseKeeper::TickRecovering() noexcept
                 if (slot.tx_flush_done) {
                     FinishRecovery(slot);
                 } else if (now >= slot.recovery_deadline) {
-                    UBS_VLOG_ERR("House keeper drain timeout, mark slot RETIRED: jetty_id(%u)",
+                    UBS_VLOG_WARN("Jetty(%u) recovery timeout, mark retired",
                                  slot.jetty != nullptr ? slot.jetty->JettyId() : 0U);
                     slot.state.ExchangeState(JettyHealthState::RETIRED);
                 }
