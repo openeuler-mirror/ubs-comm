@@ -43,10 +43,9 @@ TracePrintThread::~TracePrintThread()
         thread_.join();
     }
     ArraySet<Socket>::GetInstance().ForEach([](int, Socket *sock) {
-        if (sock == nullptr || sock->Type() == SocketType::SOCK_TYPE_TCP) {
+        if (sock == nullptr || sock->Type() == SocketProtocol::TCP) {
             return;
         }
-        TRACE_FLUSH(sock->split_trace_);
     });
 }
 
@@ -91,11 +90,10 @@ void TracePrintThread::DrainAllSockets()
 {
     int socket_count = 0;
     ArraySet<Socket>::GetInstance().ForEach([&socket_count](int, Socket *sock) {
-        if (sock == nullptr || sock->Type() == SocketType::SOCK_TYPE_TCP) {
+        if (sock == nullptr || sock->Type() == SocketProtocol::TCP) {
             return;
         }
         socket_count++;
-        TRACE_DRAIN_AND_PRINT(sock->split_trace_);
     });
 }
 } // namespace ubs

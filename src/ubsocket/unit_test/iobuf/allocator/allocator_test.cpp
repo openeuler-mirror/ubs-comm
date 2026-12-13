@@ -10,9 +10,11 @@
  */
 
 #include <gtest/gtest.h>
+#include <pthread.h>
 #include <thread>
 
-#include "iobuf/allocator/ubsocket_alloc_fixed_size.h"
+#include "iobuf/expand_allocator/ubsocket_alloc_fixed_size.h"
+#include "iobuf/shrink_allocator/ubsocket_alloc_fixed_size.h"
 
 using namespace ock::ubs;
 using namespace ock::ubs::allocator;
@@ -30,9 +32,9 @@ struct CallbackCounter {
             if (fail_after.load() > 0 && add_count.load() >= fail_after.load()) {
                 return UBS_ERROR;
             }
-            if (mlock(reinterpret_cast<void *>(address), size) != 0) {
-                return UBS_ERROR;
-            }
+            /* mlock 仅模拟真实注册回调的行为,CI 容器常无 mlock 权限(CAP_IPC_LOCK/RLIMIT_MEMLOCK),
+             * 失败不应影响 mock 语义;失败注入统一走 fail_after */
+            (void)mlock(reinterpret_cast<void *>(address), size);
             add_count.fetch_add(1);
         } else if (flags == BlockExpandFlag::REMOVE) {
             munlock(reinterpret_cast<void *>(address), size);
@@ -203,6 +205,17 @@ TEST(AllocatorNoInitTest, FreeWithoutInitNoCrash)
     FixedAllocator a;
     RunInWorker([&]() { a.Free(0x1000); });
     SUCCEED();
+}
+
+/* 线程缓存未绑定 global cache（默认构造 pool=nullptr）时，取块路径不得解引用空的 gc_ */
+TEST(AllocatorNoInitTest, ThreadCacheAllocateWithoutGCReturnsFalse)
+{
+    FixedThreadCache2 tc;
+    uintptr_t addr = 0;
+    EXPECT_FALSE(tc.Allocate(addr));
+
+    FixedMiniBlock *block = nullptr;
+    EXPECT_FALSE(tc.BatchAllocate(static_cast<uint16_t>(FIX_GC_BATCH_FREE_SIZE), block));
 }
 
 /* ---- 2. 基础 Allocate/Free ---- */
@@ -435,6 +448,61 @@ TEST_F(AllocatorFunctionalTest, FreeBuildsNextNAndNextNMChain)
     std::set<uintptr_t> expected(addrs.begin(), addrs.end());
     std::set<uintptr_t> actual(reallocated.begin(), reallocated.end());
     EXPECT_EQ(actual, expected);
+}
+
+TEST(FixedRangeAllocatorBoundaryTest, AsyncExpansionContinuesAfterFourGiB)
+{
+    constexpr uintptr_t base = 16 * SIZE_1G;
+    constexpr uint32_t block_bytes = 16 * SIZE_1M;
+    constexpr uint32_t block_kb = block_bytes / SIZE_1K;
+    const auto make_block = [&](uint32_t index) {
+        return FixedBlock(base + static_cast<uintptr_t>(index) * block_bytes, block_kb);
+    };
+
+    // Synthetic addresses exercise the range metadata without reserving or touching 4 GiB of memory.
+    std::vector<FixedBlock> blocks;
+    for (uint32_t index = 0; index < 255; ++index) {
+        blocks.push_back(make_block(index));
+    }
+    uint32_t next_block = blocks.size();
+    FixedRangeAllocator allocator;
+    ASSERT_EQ(UBS_OK, allocator.Init(blocks.front(), [&](bool, FixedBlock &block) {
+        block = make_block(next_block++);
+        return UBS_OK;
+    }));
+    allocator.InitExtraBlocks(blocks);
+    for (uint32_t index = 0; index < 240; ++index) {
+        uintptr_t address = 0;
+        ASSERT_TRUE(allocator.DirectAllocate(block_bytes, address));
+    }
+
+    sem_t sem;
+    ASSERT_EQ(0, sem_init(&sem, 0, 0));
+    allocator.AsyncExpandEnable(sem, 0.8f);
+    EXPECT_TRUE(allocator.NeedAsyncExpand());
+    EXPECT_EQ(UBS_OK, allocator.DoAsyncExpand());
+    EXPECT_TRUE(allocator.NeedAsyncExpand());
+    EXPECT_EQ(UBS_OK, allocator.DoAsyncExpand());
+    EXPECT_EQ(257U, next_block);
+    allocator.AsyncExpandDisable();
+    EXPECT_EQ(0, sem_destroy(&sem));
+}
+
+TEST(FixedRangeAllocatorBoundaryTest, ReusesFreeRangeMergedBeyondFourGiB)
+{
+    constexpr uintptr_t base = 16 * SIZE_1G;
+    constexpr uint64_t initial_bytes = 4 * SIZE_1G - SIZE_1M;
+    constexpr uint64_t total_bytes = 4 * SIZE_1G + SIZE_1M;
+    sub::SingleAllocator allocator(base, initial_bytes);
+    allocator.ExpandRange(base + initial_bytes, 2 * SIZE_1M);
+    EXPECT_EQ(total_bytes, allocator.GetTotalSize());
+    EXPECT_EQ(total_bytes, allocator.GetFreeSize());
+
+    const uintptr_t tail = allocator.Allocate(SIZE_1M);
+    ASSERT_EQ(base + initial_bytes, tail);
+    ASSERT_TRUE(allocator.Free(tail));
+    EXPECT_EQ(total_bytes, allocator.GetFreeSize());
+    EXPECT_EQ(base, allocator.Allocate(SIZE_1G));
 }
 
 /* ---- 5. DirectAllocate / DirectFree ---- */
@@ -1115,8 +1183,258 @@ TEST_F(AllocatorSyncFunctionalTest, BatchAllocateFreeMultiBatch)
     EXPECT_EQ(unique.size(), (size_t)BATCH);
 }
 
+/* =========================================================================
+ * 8. FixedGlobalCache “不 init 直接 uninit” 收尾路径（去除 destroy 版本）
+ *
+ * 当前实现已移除 UnInitInner() 中的 pthread_spin_destroy，仅保留 init/lock/unlock。
+ * VerifyOptions / ReserveSpace / ExpandBlock / MakeMiniBlocks 任一失败都会调用
+ * UnInitInner()，此时自旋锁尚未 pthread_spin_init，收尾也不会再触碰自旋锁。
+ *
+ * 本组用例验证：
+ * - 公开 UnInit() 在未 Init 时走 IsInit() 早退，不产生错误；
+ * - 直接调用内部 UnInitInner()（绕过 IsInit 保护）不崩溃；
+ * - Init 在 pthread_spin_init 之前失败的收尾路径不崩溃。
+ * ========================================================================= */
+class GlobalCacheUninitWithoutInitTest : public testing::Test {
+protected:
+    FixedAllocatorOptions opts_{MakeDefaultOptions()};
+
+    void SetUp() override
+    {
+        g_callback_counter.Reset();
+        opts_.async_expand = false;
+    }
+
+    void TearDown() override
+    {
+        g_callback_counter.Reset();
+    }
+};
+
+/* 公开接口：从未 Init 的对象直接 UnInit，应走 IsInit() 早退，不崩溃、不报错 */
+TEST_F(GlobalCacheUninitWithoutInitTest, PublicUnInitWithoutInitIsNoOp)
+{
+    FixedGlobalCache gc;
+    ASSERT_FALSE(gc.IsInit());
+
+    gc.UnInit();
+
+    EXPECT_FALSE(gc.IsInit());
+}
+
+/* 直接对从未 Init 的对象执行内部收尾（绕过 IsInit 保护）：
+ * 自旋锁从未 init，去除 destroy 后 UnInitInner 不再触碰自旋锁 */
+TEST_F(GlobalCacheUninitWithoutInitTest, UnInitInnerWithoutInitDoesNotCrash)
+{
+    FixedGlobalCache gc;
+    ASSERT_FALSE(gc.IsInit());
+
+    gc.UnInitInner();
+
+    EXPECT_FALSE(gc.IsInit());
+}
+
+/* Init 在 pthread_spin_init 之前失败（ExpandBlock 回调失败），失败收尾 UnInitInner
+ * 同样发生在锁未 init 时；验证该路径不崩溃且正常工作 */
+TEST_F(GlobalCacheUninitWithoutInitTest, InitFailBeforeSpinInitDoesNotCrash)
+{
+    g_callback_counter.fail_after.store(1);
+    FixedGlobalCache gc;
+
+    EXPECT_EQ(gc.Init(opts_), UBS_ERROR);
+    EXPECT_FALSE(gc.IsInit());
+    /* ShrinkAllBlocks 回调被调用，证明 UnInitInner 确实执行过 */
+    EXPECT_GT(g_callback_counter.remove_count.load(), 0U);
+}
+
 int main(int argc, char **argv)
 {
     testing::InitGoogleTest(&argc, argv);
     return RUN_ALL_TESTS();
+}
+
+namespace shrink = ock::ubs::shrink_allocator;
+
+TEST(ShrinkAllocatorTest, MaximumBatchRoundTrip)
+{
+    shrink::FixedAllocatorOptions options;
+    options.init_size_mb = 128;
+    options.init_direct_size_mb = 4;
+    options.mini_block_size_kb = 2;
+    options.expanded_callback = [](uintptr_t, uint64_t, uint32_t) {
+        return UBS_OK;
+    };
+
+    shrink::FixedAllocator pool;
+    ASSERT_EQ(UBS_OK, pool.Init(options));
+    std::vector<uintptr_t> addresses(UINT16_MAX);
+    auto *output = addresses.data();
+    ASSERT_TRUE(pool.BatchAllocate(UINT16_MAX, output));
+    auto ordered = addresses;
+    std::sort(ordered.begin(), ordered.end());
+    ASSERT_NE(0U, ordered.front());
+    EXPECT_EQ(ordered.end(), std::adjacent_find(ordered.begin(), ordered.end()));
+    pool.BatchFree(UINT16_MAX, output);
+}
+
+TEST(ShrinkAllocatorTest, InitialCapacityRoundsUpAndChecksCombinedFloors)
+{
+    shrink::FixedAllocatorOptions options;
+    options.pool_space_size_gb = 2;
+    options.block_size_mb = 4;
+    options.init_size_mb = 5;
+    options.init_direct_size_mb = 9;
+    options.expanded_callback = [](uintptr_t, uint64_t, uint32_t) {
+        return UBS_OK;
+    };
+    ASSERT_EQ(UBS_OK, shrink::ValidateOptions(options));
+    EXPECT_EQ(2U, options.init_block_count);
+    EXPECT_EQ(3U, options.init_direct_block_count);
+
+    options.shrink_min_resident_mini_blocks = 300;
+    options.shrink_min_resident_direct_blocks = 300;
+    EXPECT_NE(UBS_OK, shrink::ValidateOptions(options));
+}
+
+TEST(ShrinkAllocatorTest, LateGcReturnAfterPoolUnmaps)
+{
+    shrink::FixedAllocatorOptions options;
+    options.init_size_mb = 4;
+    options.init_direct_size_mb = 4;
+    options.expanded_callback = [](uintptr_t, uint64_t, uint32_t) {
+        return UBS_OK;
+    };
+
+    shrink::FixedAllocator pool;
+    ASSERT_EQ(UBS_OK, pool.Init(options));
+    Ref<shrink::FixedGlobalCache> gc = pool.gc_;
+    shrink::FixedMiniBlock *nodes = nullptr;
+    const auto batchSize = gc->BatchSize();
+    ASSERT_EQ(batchSize, gc->BatchAllocate(batchSize, shrink::BatchFill::RequireFull, nodes));
+    pool.UnInit();
+    ASSERT_FALSE(gc->IsInit());
+    gc->BatchFree(nodes, batchSize);
+    EXPECT_EQ(0U, gc->mini_.freeMinis);
+}
+
+namespace {
+/* 轮询等待 ADD 回调次数达到 expected；超时返回 false。用于观察异步扩容线程是否真的注册了新块。 */
+bool WaitForAddCount(const std::atomic<uint32_t> &counter, uint32_t expected, std::chrono::milliseconds timeout)
+{
+    const auto deadline = std::chrono::steady_clock::now() + timeout;
+    while (std::chrono::steady_clock::now() < deadline) {
+        if (counter.load() >= expected) {
+            return true;
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    }
+    return counter.load() >= expected;
+}
+
+/* direct 池 2 块 + mini 池 1 块，阈值 0.4：direct 池占用过半即触发异步扩容。 */
+shrink::FixedAllocatorOptions MakeDirectPoolOptions(std::atomic<uint32_t> &add_count, bool directAsyncExpand)
+{
+    shrink::FixedAllocatorOptions options;
+    options.pool_space_size_gb = 2;
+    options.block_size_mb = 8;
+    options.init_size_mb = 8;
+    options.init_direct_size_mb = 16;
+    options.async_expand = true;
+    options.async_expand_threshold = 0.4f;
+    options.direct_async_expand = directAsyncExpand;
+    options.expanded_callback = [&add_count](uintptr_t, uint64_t, uint32_t flags) {
+        if (flags == shrink::BlockExpandFlag::ADD) {
+            add_count.fetch_add(1);
+        }
+        return UBS_OK;
+    };
+    return options;
+}
+} /* namespace */
+
+/* 对照组：direct_async_expand 保持默认开启，direct 池被申请过半后异步扩容线程会注册新块。 */
+TEST(ShrinkAllocatorTest, DirectAsyncExpandEnabledRegistersBlockAboveThreshold)
+{
+    std::atomic<uint32_t> add_count{0};
+    auto options = MakeDirectPoolOptions(add_count, true);
+
+    shrink::FixedAllocator pool;
+    ASSERT_EQ(UBS_OK, pool.Init(options));
+    /* 初始化预扩：2 个 direct 块 + 1 个 mini 块。 */
+    ASSERT_EQ(3U, add_count.load());
+
+    uintptr_t first = 0;
+    uintptr_t second = 0;
+    ASSERT_TRUE(pool.DirectAllocate(8 * SIZE_1M, first));
+    ASSERT_TRUE(pool.DirectAllocate(8 * SIZE_1M, second));
+    EXPECT_TRUE(WaitForAddCount(add_count, 4U, std::chrono::milliseconds(500)));
+
+    pool.DirectFree(first);
+    pool.DirectFree(second);
+    pool.UnInit();
+}
+
+/* direct_async_expand=false：direct 池被全部申请走也不触发异步扩容；下一次申请无法满足时才同步扩容。 */
+TEST(ShrinkAllocatorTest, DirectAsyncExpandDisabledKeepsDirectPoolSize)
+{
+    std::atomic<uint32_t> add_count{0};
+    auto options = MakeDirectPoolOptions(add_count, false);
+
+    shrink::FixedAllocator pool;
+    ASSERT_EQ(UBS_OK, pool.Init(options));
+    ASSERT_EQ(3U, add_count.load());
+
+    uintptr_t first = 0;
+    uintptr_t second = 0;
+    ASSERT_TRUE(pool.DirectAllocate(8 * SIZE_1M, first));
+    ASSERT_TRUE(pool.DirectAllocate(8 * SIZE_1M, second));
+    /* 留出时间窗口，确认维护线程没有因为占用率超过阈值而注册新块。 */
+    std::this_thread::sleep_for(std::chrono::milliseconds(200));
+    EXPECT_EQ(3U, add_count.load());
+
+    /* direct 池已无空间：走同步扩容，新增 1 块后分配成功。 */
+    uintptr_t third = 0;
+    EXPECT_TRUE(pool.DirectAllocate(8 * SIZE_1M, third));
+    EXPECT_EQ(4U, add_count.load());
+
+    pool.DirectFree(first);
+    pool.DirectFree(second);
+    pool.DirectFree(third);
+    pool.UnInit();
+}
+
+/* 扩展分配器（非 shrink 模式）：direct_async_expand=false 时占满 direct 块不触发后台扩容，改为按需同步扩容。 */
+TEST(AllocatorDirectPoolTest, DirectAsyncExpandDisabled)
+{
+    g_callback_counter.Reset();
+    FixedAllocatorOptions opts = MakeDefaultOptions();
+    opts.direct_async_expand = false;
+    FixedAllocator alloc;
+    ASSERT_EQ(UBS_OK, alloc.Init(opts));
+    /* init_block_count=2（mini）+ init_direct_block_count=1（direct）。 */
+    const uint32_t init_adds = g_callback_counter.add_count.load();
+    ASSERT_EQ(3U, init_adds);
+
+    bool first_ok = false;
+    bool second_ok = false;
+    uint32_t adds_after_first = 0;
+    uintptr_t first = 0;
+    uintptr_t second = 0;
+    RunInWorker([&]() {
+        first_ok = alloc.DirectAllocate(8 * SIZE_1M, first);
+        /* 阈值 0.4：首块占满后 usedRatio=1.0，异步扩容开启时这里会 post 信号量并由后台线程注册新块。 */
+        std::this_thread::sleep_for(std::chrono::milliseconds(200));
+        adds_after_first = g_callback_counter.add_count.load();
+        second_ok = alloc.DirectAllocate(8 * SIZE_1M, second);
+    });
+    EXPECT_TRUE(first_ok);
+    EXPECT_EQ(init_adds, adds_after_first);
+    EXPECT_TRUE(second_ok);
+    EXPECT_EQ(init_adds + 1U, g_callback_counter.add_count.load());
+
+    RunInWorker([&]() {
+        alloc.DirectFree(first);
+        alloc.DirectFree(second);
+    });
+    alloc.UnInit();
 }

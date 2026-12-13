@@ -42,7 +42,6 @@ int SubCommandShow::DoExecute() noexcept
     bool show_whole_info = (device_details_ == "whole");
 
     if (device_type_ == "ub") {
-#ifdef URMA_DLOPEN_BACKEND_ENABLED
         using namespace ock::ubs;
         using namespace ock::ubs::urma;
         auto result = UrmaBackend::Instance().Init(true);
@@ -77,9 +76,6 @@ int SubCommandShow::DoExecute() noexcept
             std::cout << "Device count whose name contains '" << device_name_ << "': " << filtered_dev_count
                       << std::endl;
         }
-#else
-        std::cout << "urma backend is not enabled" << std::endl;
-#endif
 
         LOG_DEBUG("leave with ub type, show whole: " << show_whole_info);
         return 0;

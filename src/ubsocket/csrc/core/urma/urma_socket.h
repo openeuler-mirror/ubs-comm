@@ -11,12 +11,24 @@
 #ifndef UBS_COMM_URMA_SOCKET_H
 #define UBS_COMM_URMA_SOCKET_H
 
-#include <pthread.h>
+#include <atomic>
+#include <memory>
 #include <mutex>
+#include <string>
+#include <utility>
 
+#include "core/ubsocket_conn_types.h"
 #include "core/ubsocket_socket.h"
+#include "fc/urma_fc_tx_credit.h"
+#include "jetty/urma_jetty_abstract.h"
+#include "jetty/urma_jetty_shared.h"
+#include "tx_rx/urma_data_rx_handler.h"
+#include "tx_rx/urma_data_tx_plan.h"
+#include "tx_rx/urma_data_tx_send_buf.h"
+#include "tx_rx/urma_data_ring_buf.h"
 #include "urma_backend.h"
-#include "urma_socket_buf.h"
+#include "urma_periodic_manager.h"
+#include "urma_setting.h"
 #include "urma_socket_types.h"
 #include "urma_wrapper.h"
 
@@ -26,7 +38,7 @@ namespace urma {
 
 class UrmaSocket;
 
-struct UrmaSockSegExInfo; /* defined in urma_socket_seg_ex.h */
+class UrmaRxOps; /* defined in urma_data_rx_ops.h (included only by .cpp; avoids the include cycle) */
 
 /*
  * Installed onto an UrmaSocket by the event poll it is registered on. When the socket becomes
@@ -46,9 +58,10 @@ public:
     virtual bool NotifyReadable(UrmaSocket &sock) noexcept = 0;
 };
 
-constexpr uint32_t URMA_SOCKET_MASK_LINK_SWITCH = 0x1; /* bit 0: link switch enabled */
-constexpr uint32_t URMA_SOCKET_MASK_DEGRADE = 0x2;     /* bit 1: degrade to tcp enabled */
-constexpr uint32_t URMA_SOCKET_MASK_BIND_REMOTE = 0x4; /* bit 2: remote resources bound (local state, never on wire) */
+constexpr uint16_t URMA_SOCKET_MASK_LINK_SWITCH = 0x1; /* bit 0: link switch enabled */
+constexpr uint16_t URMA_SOCKET_MASK_DEGRADE = 0x2;     /* bit 1: degrade to tcp enabled */
+constexpr uint16_t URMA_SOCKET_MASK_BIND_REMOTE = 0x4; /* bit 2: remote resources bound (local state, never on wire) */
+constexpr uint16_t URMA_SOCKET_MASK_TCP_DUPED = 0x8;   /* bit 3: TCP fd replaced by /dev/null (local state, never on wire) */
 
 ALWAYS_INLINE Result SocketMaskToErrnoFlag(uint32_t conn_flag)
 {
@@ -62,6 +75,9 @@ ALWAYS_INLINE Result SocketMaskToErrnoFlag(uint32_t conn_flag)
     return ret;
 }
 
+class UrmaSockBuf;
+class UrmaIoBufferPool;
+
 class UrmaSocket : public SocketBase {
 public:
     explicit UrmaSocket(int fd) noexcept;
@@ -72,11 +88,33 @@ public:
 
     Result Initialize() noexcept override;
     void UnInitialize() noexcept override;
+    Result InitBufs(uint32_t buf_kb) noexcept;
+
+    /* Local target segment backing the send ring; falls back to the recv segment for the
+     * legacy/test single-buffer layout. */
+    urma_target_seg_t *SendSeg() const noexcept
+    {
+        return local_ctrl_target_seg_;
+    }
+
+    UrmaSockBuf *SendBuf() const noexcept
+    {
+        return send_buf_.Get();
+    }
+
+    uintptr_t SendBufAddr() const noexcept
+    {
+        return send_buf_addr_;
+    }
 
     Result CreateUrmaResources();
     void DestroyUrmaResources();
+    Result BindConnBufResources() noexcept;
+    void ReleaseConnBufResources() noexcept;
 
-    Result ExchangeSocketResources(bool send_first = true);
+    Result ExchangeSocketResources(bool send_first = true, ConnRole role = ConnRole::kClient);
+
+    std::string GetStatPeerIp() const noexcept;
 
     /*
      * 全异步 server 建链专用入口（无 friend 注入通道，供外部状态机复用本 socket 资源状态）：
@@ -88,30 +126,95 @@ public:
      * 以上方法与同步路径的阻塞流程互不共享，仅在本 socket 对象上做等价的状态推进。
      */
     Result BuildLocalSegExInfo(UrmaSockSegExInfo &local) noexcept;
+    void BindPeerInfo(const UrmaSockExInfo &ex) noexcept;
     Result ImportPeerSegments(const UrmaSockSegExInfo &peer) noexcept;
     void CommitRemotePeer(const UrmaSockSegExInfo &peer) noexcept;
 
-    UrmaJettyPtr Jetty() const
+    /*
+     * Cross-process time page: post a non-blocking one-sided READ of the peer's clock slot.
+     * Returns 0 on success, or a negative error code on failure without touching errno:
+     *   -ENOTSUP  feature/peer unavailable            -EBUSY  previous READ still in flight
+     *   -ENOSPC   no free landing slot               <0      one-sided post failure
+     */
+    int ReadPeerTime() noexcept;
+
+    /*
+     * Completion-side helper: returns the peer-clock staleness in nanoseconds, i.e. how long the
+     * peer's published clock appears not to have been refreshed.
+     * @param peerTimeNs  clock value read from the peer time page, in nanoseconds.
+     * @return            staleness in nanoseconds, clamped to 0.
+     */
+    uint64_t ComputePeerTimeStaleness(uint64_t peerTimeNs) const noexcept;
+
+    /* Completion-side helper: clear the in-flight marker so the next ReadPeerTime may post. */
+    void FinishPeerTimeRead() noexcept;
+
+    UrmaAbstractJettyPtr Jetty() const
     {
         return jetty_;
     }
 
+    /**
+     * @brief Typed view of the jetty when the pool runs in the shared mode
+     *
+     * @return the shared jetty, nullptr when the jetty is dedicated or not created yet
+     */
+    UrmaSharedJettyPtr SharedJetty() noexcept
+    {
+        if (UNLIKELY(jetty_ == nullptr)) {
+            return nullptr;
+        }
+        return !jetty_->IsDedicated() ? RefStaticCast<UrmaSharedJetty>(jetty_) : nullptr;
+    }
+
+    urma_jetty_id_t SharedCtrlRawJettyId() noexcept
+    {
+        auto shared = SharedJetty();
+        return shared != nullptr ? shared->RawCtrlJettyId() : urma_jetty_id_t();
+    }
+
+    uint32_t SharedCtrlJettyToken() noexcept
+    {
+        auto shared = SharedJetty();
+        return shared != nullptr ? shared->CtrlToken() : 0;
+    }
+
+    /* CQE 分发入口判活: 仅拦截 jetty_ 为空的场景 (fd 复用后尚未建链的新 socket,
+     * 以及 DestroyUrmaResources 已执行完置空的 socket), 其上的晚到 CQE 不可分发处理。
+     * 注意: 本校验是普通非原子读, 与 DestroyUrmaResources (ctrl_mutex_ 下 Destroy 后置空)
+     * 之间无同步语义 —— 判活通过到后续使用之间仍存在并发销毁的 TOCTOU 窗口;
+     * 本校验只消除空指针面, 不覆盖并发销毁竞态 (UAF 由 Ref 对象存活语义兜底) */
+    bool JettyReady() const
+    {
+        return jetty_ != nullptr;
+    }
+
+    /* fd 世代号(per-fd epoch): 进程级按 fd 索引的世代表, 仅同一 fd 被复用(重新构造
+     * UrmaSocket)时自增, 构造时盖章到本 socket 发出的所有 user_ctx; fd 复用后新旧
+     * socket 世代不同, CQE 分发时比对即可识别并丢弃上一连接的晚到 CQE。
+     * 位宽: 成员为 uint8_t, 有效世代空间 128(低 7 位); SenderCRContext.gen 为 8 bit,
+     * WriteImmData::ubsocket.gen 为 7 bit, 两者都直接容纳该值, 盖章侧与比对侧无需掩码即可
+     * 保持一致(误放行需同一 fd 在晚到 CQE 存活窗口内被复用 128 次)。
+     * 注意: 若未来支持同一对象 DestroyUrmaResources 后再 CreateUrmaResources 复用,
+     * 须在销毁点提升 gen 并重新给已投递的 recv WR 盖章, 否则旧 jetty 的晚到
+     * CQE 会因 gen 相同被放行 */
+    uint8_t CqeGeneration() const
+    {
+        return cqe_generation_;
+    }
+
+    /* Raw fd generation (uint32 storage, 7-bit value domain: the per-fd epoch table fetch_add
+     * is masked to 0x7F to match WriteImmData::ubsocket.gen). Used as the flow-control
+     * wait-table key to tell connections apart across fd reuse; constant for the socket's
+     * lifetime, readable on any thread. */
+    uint32_t SockGeneration() const noexcept
+    {
+        return cqe_generation_;
+    }
+
     bool IsBindRemote() override;
-
-    uint32_t GetPeerVersion() const
-    {
-        return peer_version_;
-    }
-
-    void SetPeerVersion(uint32_t version)
-    {
-        peer_version_ = version;
-    }
-
-    IdentifyNode GetPeerNode() const
-    {
-        return peer_node_;
-    }
+    void RecordConnectionStats(bool isClient) noexcept override;
+    bool GetSocketStatInfo(StatDataEntry &row) const noexcept;
 
     void SetTransMode(ub_trans_mode mode)
     {
@@ -128,19 +231,9 @@ public:
         return UrmaTpTypeOf(trans_mode);
     }
 
-    void SetSocketFlags(uint32_t mask)
+    void SetSocketFlags(uint16_t mask)
     {
         socket_flags.fetch_or(mask, std::memory_order_release);
-    }
-
-    uint64_t GetConnId() const
-    {
-        return conn_id_;
-    }
-
-    void SetConnId(uint64_t id)
-    {
-        conn_id_ = id;
     }
 
     bool DegradeEnable()
@@ -153,6 +246,11 @@ public:
         return (socket_flags.load(std::memory_order_relaxed) & URMA_SOCKET_MASK_LINK_SWITCH) != 0;
     }
 
+    bool FdDuplicated() const noexcept override
+    {
+        return (socket_flags.load(std::memory_order_relaxed) & URMA_SOCKET_MASK_TCP_DUPED) != 0;
+    }
+
     UrmaAliveInfoPtr GetAliveInfo()
     {
         return alive_Info_;
@@ -160,6 +258,9 @@ public:
 
     int NotifySocketReadable();
     int NotifyClosed();
+    /* Exposes the receive-side ops for the flow-control adapter, which drains the parked
+     * READ chains of the connection addressed by (fd, sockGeneration). */
+    UrmaRxOps *GetUrmaRxOps() noexcept;
     /* Closed state check: after NotifyClosed injects, HUP bit is persistent */
     bool IsClosed() const
     {
@@ -204,8 +305,6 @@ public:
     /* shutdown(how) half-close — SHUT_WR posts a SHUTDOWN notification to the peer,
      * SHUT_RD gates local reads. return 0 on success, -1 with errno (EINVAL/ENOTCONN) */
     int Shutdown(int how) noexcept override;
-    /* SHUTDOWN WR flushed (send CQE) — release the ctrl slot; */
-    void OnPostCtrlOnlyNotificationFinished(uint64_t buf_offset_units) noexcept;
 
     bool PostCloseToPeer(int timeout_ms = -1) noexcept override;
 
@@ -219,7 +318,45 @@ public:
     void HandlePreWrite(const WriteImmData &imm);
     void HandleWriteInBand(const WriteImmData &imm);
     void DataReadFinished(uint32_t seq_no);
-    void PostEmptyRecvWorkerRecords(uint32_t count = 1);
+
+    /* Table-free ack dedup validation: range check -> null/sentinel direction -> seq
+     * comparison; on failure, log, drop, and return nullptr. expect_refs=true is the
+     * data-message path (requires a real pointer), false the inline/ctrl path
+     * (requires the sentinel) */
+    UrmaMessageHead *ValidateAckSlot(const WriteImmData &imm, bool expect_refs, uintptr_t &user_ctx_out) noexcept;
+
+    /* Disconnect fallback: when acks no longer arrive, walk the ring's in-flight window
+     * to reclaim data-message block_refs */
+    void ReleasePendingTxMsgs() noexcept;
+
+    /* This socket's share of the TX credit: in-flight bytes, the park time its
+     * writer holds and the wait registration (see UrmaFcTxCredit). */
+    UrmaFcTxCredit &FcTxCredit() noexcept
+    {
+        return fc_tx_credit_;
+    }
+
+    void PostEmptyRecvWorkerRecords(urma_target_seg_t *seg = nullptr, uint32_t count = 1) noexcept;
+    /*
+     * JFS (SQ) depth: 220% of the ring slots, capped at the JFS hardware limit (8K). The SQ is
+     * shared by READ WRs, control ACKs (POST_WRITE / WRITE_IN_BAND_ACK) and outgoing data
+     * WRITE_WITH_IMM, so the same 2x headroom is kept here as for the JFR. Used as the JFS depth and
+     * for the notify cadence.
+     */
+    ALWAYS_INLINE uint32_t CalcJfsDepth() const
+    {
+        return CalcJfsDepthOf(conn_buf_size_);
+    }
+    /*
+     * JFR (RQ) depth: 220% of the ring slots. A single connection's JFR recv WRs are consumed by the
+     * peer's data WRITE_WITH_IMM AND by its ACKs (POST_WRITE / WRITE_IN_BAND_ACK); each stream is
+     * bounded by one send ring (~slots), so 2x covers the sum and 2.2x leaves headroom. Capped at the
+     * JFC/receive-side hardware limit (32K). The number of pre-posted recv WRs must equal this value.
+     */
+    ALWAYS_INLINE uint32_t CalcJfrDepth() const
+    {
+        return CalcJfrDepthOf(conn_buf_size_);
+    }
 
     bool ExchangeSocketReadableReady(bool b)
     {
@@ -266,39 +403,6 @@ public:
         return readable_notifier_.load(std::memory_order_acquire);
     }
 
-    /*
-     * pthread_cond doorbell shared by blocking readv/writev: let blocked
-     * threads sleep on I/O events instead of busy-polling the transport.
-     */
-    void RegisterBlockingWaiter() noexcept;
-    void UnregisterBlockingWaiter() noexcept;
-
-    /*
-     * Sleep until an event of interest fires and return the bits that fired.
-     * A return of 0 means the explicit deadline expired. When deadline is
-     * nullptr, the wait rechecks every 2 minutes so an unset SO_*TIMEO cannot
-     * stall forever on a lost wakeup. Only interest bits are consumed;
-     * CLOSED/PEER_CLOSED stay sticky so a local close is never missed.
-     */
-    uint32_t WaitBlockingSignal(uint32_t interest_flags, const struct timespec *deadline) noexcept;
-
-    void NotifyBlockingWritable() noexcept;
-    void NotifyBlockingReadable() noexcept;
-
-    /*
-     * Peer death surfaces through error CQEs: UrmaBackend::HandleCqe routes
-     * connection-level errors here so blocked I/O stops waiting on a peer
-     * that is gone.
-     */
-    void NotifyBlockingPeerClosed() noexcept;
-
-    /*
-     * Read SO_SNDTIMEO/SO_RCVTIMEO (sec + usec) and convert it into an absolute
-     * CLOCK_MONOTONIC deadline. Returns false when the option is unset
-     * ({0, 0}) or getsockopt fails.
-     */
-    bool GetBlockTimeoutDeadline(int optname, struct timespec &deadline) noexcept;
-
     void OnLocalClose() noexcept override;
 
     UrmaContextPtr GetContext() noexcept
@@ -306,52 +410,147 @@ public:
         return context_;
     }
 
+    // TODO: 确认方法是否都在使用
+    ConnBufMode GetConnBufMode() const noexcept
+    {
+        return conn_buf_mode_;
+    }
+
+    RxDataHandler *ConnBufRxHandler() noexcept
+    {
+        return rx_data_handler_.get();
+    }
+
+    bool InlineCqeReleaseEnabled() const noexcept
+    {
+        return conn_buf_mode_ == ConnBufMode::SHARED_CONN_BUF &&
+               (peer_conn_buf_caps_ & UBS_CONN_BUF_CAP_INLINE_CQE_RELEASE) != 0;
+    }
+
+    /* Shared small-IO SEND completion: buf_id is carried in SenderCRContext.seq_no. */
+    void HandleInlineSendCompletion(uint32_t buf_id) noexcept;
+    /* Error/flush completion for a shared small-IO send. Idempotent. */
+    void ReleaseInlineSendBuf(uint32_t buf_id) noexcept;
+
+    void SetPathInfo(int32_t path_id, int32_t local_active_index) noexcept
+    {
+        path_id_ = path_id;
+        local_active_index_ = local_active_index;
+    }
+
+    int32_t PathId() const noexcept
+    {
+        return path_id_;
+    }
+
+    int32_t LocalActiveIndex() const noexcept
+    {
+        return local_active_index_;
+    }
+
+    void SetDstIp(uint32_t dst_ip) noexcept
+    {
+        dst_ip_ = dst_ip;
+    }
+
+    uint32_t DstIp() const noexcept
+    {
+        return dst_ip_;
+    }
+
 protected:
     int DoNotifyWritable() override;
 
 private:
+    ALWAYS_INLINE void AddTxAckInflight() noexcept
+    {
+        auto &timer = tx_ack_timer_;
+        auto &count = timer.tx_inflight_count_;
+        auto inflight = count.load(std::memory_order_relaxed);
+        while (true) {
+            if (inflight == 0) {
+                SpinLockGuard guard(timer.timer_spin_lock_);
+                inflight = count.load(std::memory_order_relaxed);
+                if (inflight == 0) {
+                    /* Publish a new in-flight period after clearing its send timestamp. */
+                    timer.tx_last_time_.store(0, std::memory_order_relaxed);
+                    count.store(1, std::memory_order_release);
+                    return;
+                }
+            }
+            if (count.compare_exchange_weak(inflight, inflight + 1, std::memory_order_acquire,
+                                            std::memory_order_relaxed)) {
+                return;
+            }
+        }
+    }
+
+    template <typename Post>
+    urma_status_t PostTrackedData(Post post, bool expectsAck = true) noexcept
+    {
+        if (!expectsAck || UrmaSetting::UBS_TX_ACK_TIMEOUT_MS == 0) {
+            return post();
+        }
+        /* An ACK can be consumed before post() returns. */
+        AddTxAckInflight();
+        const auto status = post();
+        if (UNLIKELY(status != URMA_SUCCESS)) {
+            tx_ack_timer_.tx_inflight_count_.fetch_sub(1, std::memory_order_relaxed);
+        }
+        return status;
+    }
+
+    ALWAYS_INLINE urma_status_t PostTrackedWrite(const urma_rw_wr_t &wr, uint64_t userCtx, uint64_t seqNo) noexcept
+    {
+        const auto completeEnable = seqNo % (CalcJfsDepth() / 4) == 0 ? 1U : 0U;
+        return PostTrackedData([&] { return jetty_->PostWriteImm(wr, userCtx, completeEnable); });
+    }
+
+    bool CanMonitorTxAck() noexcept;
+    bool TryMarkTxAckBroken() noexcept;
+    void RecordBrokenConn() noexcept
+    {
+        if (create_type_ == SOCK_CREATE_TYPE_CONNECT) {
+            UrmaBackend::Instance().RecordBrokenConn(GetPeerAddrId(), GetConnId());
+        }
+    }
+    void OnDataAck() noexcept;
+    void RecordLastTxTime() noexcept;
+
     int DeliverReadable();
+    void CaptureServerPeerAddrId() noexcept;
+    /* Transport resources detached from the socket under ctrl_mutex_. Destroying the bundle must
+     * happen OUTSIDE ctrl_mutex_ (jetty/jfr/jfs delete can take hundreds of ms; holding the lock
+     * across it stalls control posts and, if the waiter is a shared poller/worker, other sockets). */
+    struct DetachedUrmaResources {
+        UrmaAbstractJettyPtr jetty;
+        UrmaSockBufPtr send_buf;
+        UrmaContextPtr context;
+        void *buffer{nullptr}; /* recv/send contiguous buffer base */
+        UrmaIoBufferPool *allocator{nullptr};
+    };
+    /* Detach under ctrl_mutex_ (fast, O(1)). include_io_buffers=true also detaches the send bundle and
+     * the recv/send buffer allocation (destructor path); false keeps them in place (error path). */
+    DetachedUrmaResources DetachUrmaResources(bool include_io_buffers) noexcept;
+    /* Destroy a detached bundle. MUST NOT be called while holding ctrl_mutex_. */
+    static void DestroyDetachedUrmaResources(DetachedUrmaResources &&res) noexcept;
+    /* Detach transport resources and hand them to the dedicated reaper thread (see
+     * UrmaResourceReaper). Used on the destructor path to avoid running heavyweight
+     * jetty/jfr/jfs destroy inline on the upper layer's thread. */
+    void DeferDestroyUrmaResources() noexcept;
     Result DoExchangeSocketResources(bool send_first);
     Result PostShutdownWriteToPeer() noexcept;
+    /* Dedicated mode returns the per-socket recv buffer; shared mode returns the shared
+     * recv arena base without allocating a per-socket recv buffer. */
+    uintptr_t LocalRecvBufAddr() const noexcept;
+
     Result PostCtrlOnlyNotification(IOOpcode opcode, OneSideSenderType notify) noexcept;
-    bool CanKeepAlive() noexcept;
+    ALWAYS_INLINE bool CanKeepAlive() noexcept;
+
     /* 对端状态推进: 终态 (CLOSED/RESET) 吸收后续事件, 其余按序前进  */
     void AdvancePeerCloseState(PeerCloseState next) noexcept;
     /* 本端半关闭置位: 位或合并 (SHUT_WR + SHUT_RD → SHUT_RDWR) */
     void MergeLocalCloseState(LocalCloseState next) noexcept;
-
-    UrmaJettyPtr jetty_;      /* could be dedicated jetty or shared jetty */
-    uintptr_t send_buf_addr_; /* dedicate send buffer, i.e. not shared */
-    uintptr_t recv_buf_addr_; /* dedicate send buffer, i.e. not shared */
-    uintptr_t rmt_send_buf_addr_;
-    uintptr_t rmt_recv_buf_addr_;
-    uint32_t send_buf_size_;           /* size of dedicate send buffer, max size 4GB */
-    uint32_t recv_buf_size_;           /* size of dedicate recv buffer, max size 4GB */
-    UrmaSockBufPtr send_buf_{nullptr}; /* local/send buffer and remote buffer allocator */
-    UrmaContextPtr context_{nullptr};
-    UrmaJfcPtr jfc_{nullptr};
-    UrmaJfsPtr jfs_{nullptr};
-    UrmaJfrPtr jfr_{nullptr};
-    urma_target_seg_t *local_ctrl_target_seg_{nullptr};
-    urma_target_seg_t *remote_ctrl_target_seg_{nullptr};
-    RemoteSegmentsPtr remote_target_segs_{nullptr};
-    UrmaAliveInfoPtr alive_Info_{nullptr};
-
-    ub_trans_mode trans_mode{RM_CTP};
-    std::atomic<uint32_t> socket_flags{0};
-    std::mutex ctrl_mutex_; /* serializes control posts with transport resource destruction */
-
-    IdentifyNode peer_node_{};
-    uint32_t remote_uasid_{0};
-    uint32_t peer_version_{0};
-    uint64_t conn_id_{0}; /* acceptor-assigned connection id, 0 means not negotiated yet */
-    std::atomic<uint32_t> reach_epoll_events_{0};
-    std::atomic<bool> socket_readable_ready_{false}; // socket初始状态为不可读
-    std::atomic<PeerCloseState> peer_close_{PeerCloseState::NONE};    /* 对端: SHUT_WR/CLOSED/RESET */
-    std::atomic<LocalCloseState> local_close_{LocalCloseState::NONE}; /* 本端: SHUT_WR/SHUT_RD 位 */
-    std::atomic<UrmaReadableNotifier *> readable_notifier_{nullptr};  /* poll that may deliver readable inline */
-    /* SO_LINGER 影子配置 */
-    struct linger linger_ = {0, 0};
 
     static bool IsAbortiveLinger(const struct linger &l) noexcept
     {
@@ -362,25 +561,71 @@ private:
         return l.l_onoff == 0 ? 0U : static_cast<uint32_t>(l.l_linger) * 1000U;
     }
 
-    urma_sge_t empty_recv_sge_;
-    urma_jfr_wr_t empty_recv_wr_;
+    ConnBufMode conn_buf_mode_ = ConnBufMode::DEDICATED_CONN_BUF;
+    uint32_t peer_conn_buf_caps_ = 0;
+    std::unique_ptr<SendBufProvider> tx_buf_provider_;
 
-    /* predicate and condvar are guarded by block_mutex_. */
-    pthread_mutex_t block_mutex_;
-    pthread_cond_t block_cond_; /* initialized with CLOCK_MONOTONIC */
-    std::atomic<uint32_t> block_waiters_{0};
-    std::atomic<uint32_t> block_flags_{0}; /* predicate bits: BLOCKING_FLAG_* */
+    bool TxBufValid() const noexcept
+    {
+        return tx_buf_provider_ != nullptr;
+    }
+    std::unique_ptr<RxDataHandler> rx_data_handler_;
+
+    UrmaAbstractJettyPtr jetty_;                       /* could be dedicated jetty or shared (virtual) jetty */
+    UrmaSockBufPtr send_buf_{nullptr};                  /* send ring allocator */
+    uintptr_t send_buf_addr_ = 0;                       /* send ring base address */
+    UrmaContextPtr context_{nullptr};                  /* urma context this socket is bound to */
+    int32_t path_id_{0};                               /* negotiated logical path, 0 means unselected */
+    int32_t local_active_index_{-1};                   /* local port slot of path_id_ */
+    uint32_t dst_ip_{0};                               /* client connect target IPv4, host byte order */
+    urma_target_seg_t *local_ctrl_target_seg_{nullptr}; /* local segment bound to recv sges of control WRs */
+    UrmaAliveInfoPtr alive_Info_{nullptr};              /* keepalive entry registered in UrmaAliveManager */
+    uintptr_t recv_buf_addr_ = 0;                       /* dedicate recv buffer, i.e. not shared */
+    uintptr_t rmt_recv_buf_addr_ = 0;                   /* peer recv buffer address targeted by remote write */
+
+    std::atomic<UrmaReadableNotifier *> readable_notifier_{nullptr}; /* poll that may deliver readable inline */
+    // Guards control posts, stat reads and resource detachment.
+    mutable std::mutex ctrl_mutex_;
+    uint32_t conn_buf_size_ = 0;                     /* size of dedicate send/recv buffer (same size), max size 256k */
+    std::atomic<uint32_t> reach_epoll_events_{0};    /* events reached but not yet reported to epoll_wait */
+    struct linger linger_ = {0, 0};                  /* shadow copy of SO_LINGER config */
+    urma_user_tseg_t remote_user_tseg{};             /* peer-imported user segment used by remote write */
+    /* Cross-process time page state. peer_time_page_addr_ is 0 until the exchange publishes it;
+     * time_offset_ns_ maps local -> peer clock (peer ~= local + offset). */
+    uintptr_t peer_time_page_addr_{0};
+    int64_t time_offset_ns_{0};
+    std::atomic<bool> time_read_inflight_{false};
+    std::atomic<uint16_t> socket_flags{0};           /* bitmask of URMA_SOCKET_MASK_* flags */
+    ub_trans_mode trans_mode{RM_CTP};                /* negotiated UB transport mode */
+    uint8_t cqe_generation_{0};                      /* per-fd generation stamped into CQE user_ctx */
+    std::atomic<bool> socket_readable_ready_{false}; /* true: readable data pending, initially not readable */
+    std::atomic<PeerCloseState> peer_close_{PeerCloseState::NONE};    /* peer side: SHUT_WR/CLOSED/RESET */
+    std::atomic<LocalCloseState> local_close_{LocalCloseState::NONE}; /* local side: SHUT_WR/SHUT_RD bits */
+
+    /* TX credit bookkeeping and wait registration (see TxCredit). */
+    UrmaFcTxCredit fc_tx_credit_{};
+
+    TxAckTimerState tx_ack_timer_;
 
     friend class UrmaAcceptorOps;
     friend class UrmaConnOps;
     friend class UrmaConnectorOps;
     friend class UrmaTxOps;
+    friend class DataTxPlanExecutor;
+    friend class RingRxDataHandler;
+    friend class SharedConnBufRxDataHandler;
     friend class UrmaRxOps;
-    friend class BlockingWaiter;    /* shared blocking readv/writev wait bookkeeping (BLOCKING_FLAG_*) */
     friend class QueueRxDispatcher; /* drains deferred events: re-reads seq from recv_buf */
     friend class UrmaAliveManager;
+    friend class PeriodicManager;
 };
 using UrmaSocketPtr = Ref<UrmaSocket>;
+
+ALWAYS_INLINE bool UrmaSocket::CanKeepAlive() noexcept
+{
+    return IsBindRemote() && !IsPeerClosed() && !IsPeerReset() &&
+           local_close_.load(std::memory_order_acquire) != LocalCloseState::SHUT_RDWR;
+}
 
 ALWAYS_INLINE int UrmaSocket::DoNotifyWritable()
 {

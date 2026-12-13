@@ -110,19 +110,36 @@ static_assert(UBS_VERSION_PATCH < kProtocolPatchMax, "UBS_VERSION_PATCH exceeds 
 #define UBS_STR(x) #x
 #define UBS_XSTR(x) UBS_STR(x)
 
-// UBS_GIT_LAST_COMMIT 由 CMake config_last_commit.cmake 通过 add_compile_definitions 注入
-// Bazel 构建中不注入此宏，fallback 为 "unknown"
+// UBS_GIT_LAST_COMMIT / UBS_BUILD_TIME are injected by the build system; when they are absent
+// the safe defaults below apply:
+//   CMake: cmake/config_last_commit.cmake injects UBS_GIT_LAST_COMMIT through
+//          add_compile_definitions, and UBS_BUILD_TIME is the compile-time __DATE__ __TIME__.
+//   Bazel: --workspace_status_command in .bazelrc runs tools/workspace_status.sh, and
+//          src/BUILD.bazel:generate_ubs_build_stamp turns its output into build_stamp.h, which
+//          only common/ubsocket_version.cpp includes (UBS_USE_BUILD_STAMP); a new release
+//          timestamp therefore recompiles that single TU instead of the whole library.
 #ifndef UBS_GIT_LAST_COMMIT
 #define UBS_GIT_LAST_COMMIT unknown
+#endif
+
+// Release time (string literal). Under Bazel __DATE__ is not used directly, because it is the
+// compile time of the TU and gets pinned by the action cache; the real release time comes from
+// the workspace status script described above.
+#ifndef UBS_BUILD_TIME
+#define UBS_BUILD_TIME __DATE__ " " __TIME__
 #endif
 
 // 短版本号 — ubsocket_version() API 的返回值
 #define UBS_LIB_VERSION UBS_VERSION_STR
 
 // 全版本号 — 含构建时间与commit hash，供 golden -v / ubsocket_version() 日志使用
-#define UBS_LIB_VERSION_FULL                                                   \
-    "library version: " UBS_VERSION_STR ", build time: " __DATE__ " " __TIME__ \
-    ", commit: " UBS_XSTR(UBS_GIT_LAST_COMMIT)
+#define UBS_LIB_VERSION_FULL \
+    "library version: " UBS_VERSION_STR ", build time: " UBS_BUILD_TIME ", commit: " UBS_XSTR(UBS_GIT_LAST_COMMIT)
+
+// Runtime entry of the full version string, implemented in common/ubsocket_version.cpp.
+// The function is UBS_API (default visibility), so external executables such as golden can
+// call it through libubsocket and therefore need no build-system macro in their own TU.
+UBS_API const char *BuildVersionFull() noexcept;
 
 } // namespace ubs
 } // namespace ock

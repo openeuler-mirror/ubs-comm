@@ -69,17 +69,45 @@ enum ProfilingTPId : uint32_t {
 
     // urma_socket打点
     URMA_ALLOC_SEND_BUF,     // 申请send_buf
-    URMA_INLINE_MEM_CPY,      // 小IOmemcpy耗时
+    URMA_INLINE_MEM_CPY,     // 小IOmemcpy耗时
+    URMA_INLINE_POST,        // 小IO POST_WRITE/POST_SEND 提交耗时
+    URMA_INLINE_ACK_PROC,    // 小IO WRITE_IN_BAND_ACK 处理耗时
     URMA_FULL_IO_INLINE,     // 小IO通信处理完整流程用时
     URMA_FULL_IO_LARGE,      // 大IO通信处理完整流程用时
+    _URMA_TX_PLAN_THRESHOLD, // Threshold tx_plan build耗时
+    _URMA_TX_PLAN_MERGE,     // Merge tx_plan build耗时
+    _URMA_TX_PLAN_COMPOSE,   // Compose tx_plan build耗时
     _URMA_IMM_REACH_PROC,    // 接收端收到IMM数据处理用时
     _URMA_LARGE_DATA_PULL,   // 接收端拉起数据块用时
     _URMA_PULL_FINISH_PROC,  // 接收端收到ru 拉取
     _URMA_DEAL_SLOT_DATA,    // slot数据准备完成到读取时间
-    __URMA_SLOT_EPOLL_PROC,  // slot数据准备完到收到epoll事件时间
-    ___URMA_EVENT_WRITE,     // event_fd wr
-    ___URMA_EVENT_CLOSED,    // socket closed notify
-    __URMA_DEAL_EPOLL_EVENT, // epoll事件处理用时
+    _URMA_DEAL_SLOT_DATA_INLINE, // 小包(WRITE_IN_BAND): inline数据就绪 -> 应用readv 时间（start=ProcessDataReached）
+    __URMA_IMPORT_REMOTE_SEG,    // 接收端 ImportRemoteSegments 导入远端段耗时
+    __URMA_ALLOC_READ_BLOCKS,    // 接收端 AllocBlocksForReq 为 read 分配 block 耗时
+    _URMA_DEAL_SLOT_DATA_LARGE,  // 大包(PRE_WRITE): read完成(数据就绪) -> 应用readv 时间（start=ProcessDataReadFinished）
+    __URMA_SLOT_EPOLL_PROC,      // slot数据准备完到收到epoll事件时间
+    ___URMA_EVENT_WRITE,         // event_fd wr
+    ___URMA_EVENT_CLOSED,        // socket closed notify
+    __URMA_DEAL_EPOLL_EVENT,     // epoll事件处理用时
+    __URMA_EPOLL_DRAIN_PENDING,  // epoll_wait入口先吐出未放下可读事件 DrainPendingReadable 耗时
+
+    // UBS_TX_PLAN_MODE=auto 时的 plan_builder 选择次数（success_count）；TPS = TX Plan Select
+    _URMA_TPS_THR, // threshold
+    _URMA_TPS_MRG, // merge
+    _URMA_TPS_CMP, // compose
+
+    UB_DESTROY_RES, // UrmaSocket::DestroyUrmaResources 时长
+    URMA_INLINE_CQE_RELEASE, // shared 小IO 发送完成 CQE 释放 send_buf 耗时
+    URMA_LARGE_ACK_PROC,     // 大IO POST_WRITE ACK 处理耗时
+
+    /* TX FC profiling: measure each hot-path segment to locate the
+     * regression source. All use PROF_START/PROF_END (cntvct_el0, zero overhead
+     * when ubsocket_prof_enabled == 0). */
+    URMA_TX_FC_CHARGE,           // AcquireCredit + TryReserveTxCredit 总耗时
+    URMA_TX_FC_ACK,              // DecreaseTxInflight + ReleaseTxCredit 总耗时
+    URMA_TX_FC_DENY,             // deny 路径总耗时 (Park+ShardReclaim+AcquireCredit retry)
+    URMA_TX_FC_CHARGE_INFLIGHT,  // TryReserveTxCredit 单独耗时 (CAS + timeNs)
+    URMA_TX_FC_ACK_INFLIGHT,     // ReturnTxCredit 单独耗时 (认领 CAS + 归还 + timeNs)
 
     // count the number of ProfilingTPId
     UBSOCKET_PROF_COUNT,
@@ -92,10 +120,10 @@ typedef enum {
 } extra_prof_type_t;
 
 typedef struct {
-    uint32_t tracepoint_count;  /* how many trace points to be recorded */
-    int32_t enable_dump;        /* dump to file or not */
-    const char *dump_file_path; /* dump file path */
-    uint16_t dump_interval_min; /* dump interval in min */
+    uint32_t tracepoint_count;         /* how many trace points to be recorded */
+    int32_t enable_dump;               /* dump to file or not */
+    const char *dump_file_path;        /* dump file path */
+    uint16_t dump_interval_min;        /* dump interval in min */
     extra_prof_type_t extra_prof_type; /* 额外性能统计类型 */
 } ubsocket_prof_option_t;
 

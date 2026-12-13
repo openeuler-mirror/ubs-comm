@@ -65,3 +65,44 @@ target_link_libraries(ubsocket_conn_reactor_test PRIVATE
 target_sources(ubsocket_conn_reactor_test PRIVATE
         ubsocket_conn_reactor_test.cpp
 )
+
+# 对外 POSIX 出口（ubsocket_sock.cpp 的 connect/socket/accept）规范化测试
+add_conn_test(ubsocket_sock_posix_test)
+target_link_libraries(ubsocket_sock_posix_test PRIVATE
+        ubsocket_static mockcpp GTest::gtest_main pthread
+)
+target_sources(ubsocket_sock_posix_test PRIVATE
+        ubsocket_sock_posix_test.cpp
+)
+
+add_conn_test(ubsocket_core_types_test)
+target_link_libraries(ubsocket_core_types_test PRIVATE
+        ubsocket_static GTest::gtest_main pthread
+)
+target_sources(ubsocket_core_types_test PRIVATE
+        ubsocket_core_types_test.cpp
+)
+
+add_conn_test(ubsocket_socket_helper_test)
+target_link_libraries(ubsocket_socket_helper_test PRIVATE
+        ubsocket_static boundscheck GTest::gtest_main pthread
+)
+target_sources(ubsocket_socket_helper_test PRIVATE
+        ubsocket_socket_helper_test.cpp
+)
+
+add_conn_test(ubsocket_tx_cqe_poller_test)
+target_link_libraries(ubsocket_tx_cqe_poller_test PRIVATE
+        ubsocket_static boundscheck mockcpp GTest::gtest_main pthread
+)
+target_sources(ubsocket_tx_cqe_poller_test PRIVATE
+        ubsocket_tx_cqe_poller_test.cpp
+)
+
+add_conn_test(ubsocket_socket_connector_test)
+target_link_libraries(ubsocket_socket_connector_test PRIVATE
+        ubsocket_static boundscheck mockcpp GTest::gtest_main pthread
+)
+target_sources(ubsocket_socket_connector_test PRIVATE
+        ubsocket_socket_connector_test.cpp
+)

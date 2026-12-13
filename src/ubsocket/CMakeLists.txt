@@ -26,6 +26,8 @@ message(STATUS "ubsocket: ENABLE_CPU_HARDWARE_ACCELERATION = ${ENABLE_CPU_HARDWA
 set(UBSOCKET_BASE_DIR ${CMAKE_CURRENT_SOURCE_DIR})
 set(UBSOCKET_CSRC_DIR ${CMAKE_CURRENT_SOURCE_DIR}/csrc)
 set(UBSOCKET_INSTALL_DIR ${CMAKE_CURRENT_SOURCE_DIR}/output/ubsocket)
+set(CMAKE_CXX_STANDARD 17)
+set(CMAKE_CXX_STANDARD_REQUIRED ON)
 
 message(STATUS "ubsocket: CMAKE_BUILD_TYPE = ${CMAKE_BUILD_TYPE}")
 message(STATUS "ubsocket: UBSOCKET_BASE_DIR = ${UBSOCKET_BASE_DIR}")
@@ -51,6 +53,7 @@ elseif (${CMAKE_BUILD_TYPE} MATCHES "ASAN")
     set(CMAKE_C_FLAGS "${CMAKE_C_FLAGS} -fsanitize=${SANITIZERS}")
     set(CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS} -fsanitize=${SANITIZERS}")
     add_link_options(-fsanitize=${SANITIZERS})
+    add_compile_definitions(UBS_BUILD_WITH_ASAN)
 else ()
     add_compile_options(-g -ggdb3 -O0 -fno-omit-frame-pointer -rdynamic -fPIC)
 endif ()
@@ -79,16 +82,20 @@ endif ()
 include_directories(
         ${UBSOCKET_BASE_DIR}/
         ${UBSOCKET_BASE_DIR}/csrc
+        ${UBSOCKET_BASE_DIR}/csrc/core/urma
+        ${UBSOCKET_BASE_DIR}/csrc/core/urma/tx_rx
         ${CMAKE_CURRENT_BINARY_DIR}/csrc/common   # generated ubsocket_version_defs.h
 )
 
 add_subdirectory(csrc)
 add_subdirectory(tools/golden)
 add_subdirectory(tools/allocator)
+add_subdirectory(example)
 
 option(UBSOCKET_BUILD_TESTS "Build tests" OFF)
 if (UBSOCKET_BUILD_TESTS)
     enable_testing()
+    add_subdirectory(3rdparty/boundscheck)
     add_subdirectory(3rdparty/gtest)
     add_subdirectory(3rdparty/mockcpp)
     add_subdirectory(unit_test)

@@ -11,11 +11,14 @@
 #ifndef UBS_COMM_URMA_WRAPPER_H
 #define UBS_COMM_URMA_WRAPPER_H
 
+#include <atomic>
 #include <climits>
 #include "common/ubsocket_common_includes.h"
 #include "common/ubsocket_defines.h"
 #include "under_api/urma/dl_urma_api.h"
 #include "under_api/urma/urma_types.h"
+#include "urma_errno_converter.h"
+#include "urma_setting.h"
 #include "urma_socket_types.h"
 
 namespace ock {
@@ -150,60 +153,16 @@ enum UrmaJfcPollingType {
 constexpr uint8_t URMA_TOKEN_POLICY_PLAIN_TEXT = URMA_TOKEN_PLAIN_TEXT;
 constexpr uint8_t URMA_JFR_RNR_TIMER_DEFAULT = 19; /* RNR single retransmission time: 2us*2^19 = 1.049s */
 constexpr uint8_t URMA_JFS_RNR_RETRY_DEFAULT = 6;
-constexpr uint8_t URMA_JFS_ERROR_TIMEOUT = 2;
-
-/**
- * @brief Unique identifier for a remote node
- *
- * A remote node is identified by the triple (EID, process-id, namespace, conn_id).
- * Used as the key in unordered_map for remote segment lookup.
- */
-struct IdentifyNode {
-    urma_eid_t eid;        /**< URMA endpoint identifier (16 bytes) */
-    uint32_t pid;          /**< OS process identifier */
-    char ns[NAME_MAX + 1]; /**< Logical namespace for multi-tenancy */
-    uint32_t ctx_id;      /**< Context id  */
-
-    IdentifyNode() noexcept : eid({0}), pid(0), ctx_id(0)
-    {
-        ns[0] = '\0';
-    }
-
-    explicit IdentifyNode(urma_eid_t e, uint32_t p, const char *n, uint64_t c = 0) noexcept : eid(e), pid(p), ctx_id(c)
-    {
-        strncpy(ns, n, NAME_MAX + 1);
-        ns[NAME_MAX] = '\0';
-    }
-
-    bool operator==(const IdentifyNode &other) const
-    {
-        return eid.in6.subnet_prefix == other.eid.in6.subnet_prefix &&
-               eid.in6.interface_id == other.eid.in6.interface_id && pid == other.pid &&
-               strncmp(ns, other.ns, NAME_MAX + 1) == 0 && ctx_id == other.ctx_id;
-    }
-};
 
 struct UrmaBadPortRecord {
-    int16_t last_error = 0;
-    uint64_t error_occurred_time = 0;
+    /* Cross-thread without a shared lock: written by the CQE poller thread (RecordPortError),
+     * read/cleared by connect/select threads (IsBadPort). Relaxed is enough: the timestamp is a
+     * self-contained selection hint; last_error is diagnostics-only (recovery log). */
+    std::atomic<int16_t> last_error{0};
+    std::atomic<uint64_t> error_occurred_time{0};
 };
 
-/**
- * @brief Hash functor for IdentifyNode
- *
- * Combines hashes of all five fields (subnet_prefix, interface_id, pid, ns, conn_id)
- * using XOR, suitable for use as the hash policy of std::unordered_map.
- */
-struct RemoteNodeHash {
-    size_t operator()(const IdentifyNode &node) const noexcept
-    {
-        return std::hash<uint64_t>()(node.eid.in6.subnet_prefix) ^ std::hash<uint64_t>()(node.eid.in6.interface_id) ^
-               std::hash<uint32_t>()(node.pid) ^ std::hash<std::string>()(node.ns) ^
-               std::hash<uint64_t>()(node.ctx_id);
-    }
-};
-
-class UrmaContext : public Referable {
+class UrmaContext : public Referable32 {
 public:
     static Result CreateContext(const std::string &devName, uint32_t eidIndex, UrmaContextPtr &out);
     static Result LookupContext(const std::string &devName, uint32_t eidIndex, UrmaContextPtr &out);
@@ -213,8 +172,10 @@ public:
     static uint32_t NewJettyId() noexcept;
 
 public:
-    UrmaContext(urma_context_t *urmaContext, const UrmaDevicePtr &dev, const urma_eid_info_t &eidInfo)
+    UrmaContext(urma_context_t *urmaContext, const UrmaDevicePtr &dev, const urma_eid_info_t &eidInfo,
+                urma_token_id_t *tokenId = nullptr)
         : raw_context_(urmaContext),
+          token_id_(tokenId),
           device_(dev),
           eid_info_(eidInfo)
     {
@@ -236,36 +197,39 @@ public:
     Result CreateJfc(urma_jfc_cfg_t &cfg, UrmaJfcePtr &jfce, UrmaJfcPtr &out);
     Result CreateJfs(urma_jfs_cfg_t &cfg, const UrmaJfcPtr &jfc, UrmaJfsPtr &out);
     Result CreateJfr(urma_jfr_cfg_t &cfg, const UrmaJfcPtr &jfc, UrmaJfrPtr &out);
-    Result CreateJetty(urma_jetty_cfg_t &cfg, urma_tp_type_t rtp_ctp_utp, const UrmaJfsPtr &jfs, const UrmaJfrPtr &jfr,
-                       UrmaJettyPtr &out);
+    Result CreateJetty(urma_jetty_cfg_t &cfg, urma_jfs_cfg_t &jfsCfg, urma_tp_type_t rtp_ctp_utp,
+                       const UrmaJfrPtr &jfr, UrmaJettyPtr &out);
 
     /**
-     * @brief Create a jfs and a jfr both bound to jfc, then a jetty over them.
+     * @brief Create a jfr bound to jfc, then a jetty over it.
      *
-     * Centralizes the jfs + jfr + jetty creation sequence shared by UrmaSocket and the
-     * agg-poller wakeup channel, so the two paths cannot drift apart.
+     * Centralizes the jfr + jetty creation sequence shared by UrmaSocket and the
+     * agg-poller wakeup channel, so the two paths cannot drift apart. No jfs handle is
+     * created here: the jfs is described by the config built from jfsDepth/transMode/priority
+     * and the raw jetty builds its jfs from that config.
      *
-     * @param jfc          [in] jfc the jfs and jfr are bound to
-     * @param jfsDepth     [in] queue depth of the jfs
+     * @param jfc          [in] jfc the jfr is bound to
+     * @param jfsDepth     [in] queue depth of the jetty's internal jfs
      * @param jfrDepth     [in] queue depth of the jfr
      * @param transMode    [in] transport mode of the jfs and jfr
      * @param tpType       [in] tp type (rc/rm)
-     * @param priority     [in] jetty priority in [0, URMA_MAX_PRIORITY]
-     * @param jfs          [out] the created jfs
      * @param jfr          [out] the created jfr
-     * @param jetty        [out] the created jetty (also holds jfs/jfr references)
+     * @param jetty        [out] the created jetty (also holds the jfr reference)
+     * @param priority     [in] jetty priority in [0, URMA_MAX_PRIORITY]
      *
      * @return 0 if successful
      */
-    Result CreateJfsJfrJetty(const UrmaJfcPtr &jfc, uint32_t jfsDepth, uint32_t jfrDepth, urma_transport_mode_t transMode,
-                             urma_tp_type_t tpType, UrmaJfsPtr &jfs, UrmaJfrPtr &jfr, UrmaJettyPtr &jetty,
-                             uint8_t priority = UINT8_MAX);
+    Result CreateJfrJetty(const UrmaJfcPtr &jfc, uint32_t jfsDepth, uint32_t jfrDepth, urma_transport_mode_t transMode,
+                          urma_tp_type_t tpType, UrmaJfrPtr &jfr, UrmaJettyPtr &jetty,
+                          uint8_t priority = UINT8_MAX);
 
     const urma_eid_info_t &EidInfo() const noexcept;
 
     uint32_t Id() const noexcept;
 
     urma_context_t *Handle() const noexcept;
+
+    urma_token_id_t *TokenId() const noexcept;
 
     const UrmaDevicePtr &Device() const noexcept;
 
@@ -290,6 +254,7 @@ private:
 
 private:
     urma_context_t *raw_context_{nullptr};
+    urma_token_id_t *token_id_{nullptr};
     UrmaDevicePtr device_{nullptr};
     urma_eid_info_t eid_info_{};
     uint32_t context_id_ = UINT16_MAX;
@@ -319,6 +284,11 @@ ALWAYS_INLINE uint32_t UrmaContext::Id() const noexcept
 ALWAYS_INLINE urma_context_t *UrmaContext::Handle() const noexcept
 {
     return raw_context_;
+}
+
+ALWAYS_INLINE urma_token_id_t *UrmaContext::TokenId() const noexcept
+{
+    return token_id_;
 }
 
 ALWAYS_INLINE const UrmaDevicePtr &UrmaContext::Device() const noexcept
@@ -526,13 +496,12 @@ ALWAYS_INLINE uint32_t UrmaJfr::Token() const noexcept
     return token_;
 }
 
-class UrmaJetty : public Referable {
+class UrmaJetty : public Referable32 {
 public:
     UrmaJetty(urma_tp_type_t rtp_ctp_utp, uint32_t jettyId, urma_jetty_t *jetty, const UrmaContextPtr &ctx,
-              const UrmaJfsPtr &jfs, const UrmaJfrPtr &jfr)
+              const UrmaJfrPtr &jfr)
         : raw_jetty_(jetty),
           context_(ctx),
-          jfs_(jfs),
           jfr_(jfr),
           jetty_id_(jettyId),
           rtp_ctp_utp_(rtp_ctp_utp)
@@ -566,14 +535,57 @@ public:
      */
     void Destroy() noexcept;
 
+    /**
+     * @brief Move the raw jetty to ERROR state so the hardware flushes in-flight WRs
+     */
+    Result MarkError() noexcept;
+
     urma_jetty_t *Handle() const noexcept;
+
+    /**
+     * @brief Get the context this physical jetty was created on
+     */
+    const UrmaContextPtr &Context() const noexcept
+    {
+        return context_;
+    }
+
+    /**
+     * @brief Get the jfr the jetty was created over, kept alive by this wrapper
+     */
+    const UrmaJfrPtr &Jfr() const noexcept
+    {
+        return jfr_;
+    }
+
+    /**
+     * @brief Get the raw target jetty was created over
+     */
+    const urma_target_jetty_t *RawTargetJetty() const noexcept
+    {
+        return raw_target_jetty_;
+    }
+
+    /**
+     * @brief Get the transport mode the physical jetty was created with
+     *
+     * @return the transport mode, 0 (invalid) if the raw jetty is gone
+     */
+    urma_transport_mode_t TransMode() const noexcept
+    {
+        return raw_jetty_ != nullptr ? raw_jetty_->jetty_cfg.jfs_cfg.trans_mode
+                                     : static_cast<urma_transport_mode_t>(0);
+    }
 
     Result ImportRemoteJetty(urma_jetty_id_t &jettyId, uint32_t &token) noexcept;
 
     /**
      * @brief Post a send work request to the jetty
+     *
+     * @param tjetty  [in] target jetty the WRs are sent to, owned by the caller socket
      */
     urma_status_t PostSendWr(urma_jfs_wr_t *wr, urma_jfs_wr_t **bad_wr) noexcept;
+    urma_status_t PostSendWr(urma_jfs_wr_t *wr, urma_jfs_wr_t **bad_wr, urma_target_jetty_t *tjetty) noexcept;
 
     /**
      * @brief Post a receive work request to the jetty
@@ -583,7 +595,12 @@ public:
     /**
      * @brief Post a WRITE_IMM send work request with the given rw descriptor and user context
      */
-    urma_status_t PostWriteImm(const urma_rw_wr_t &rw, uint64_t user_ctx) noexcept;
+    urma_status_t PostWriteImm(const urma_rw_wr_t &rw, uint64_t user_ctx, uint32_t complete_enable = 0) noexcept;
+    urma_status_t PostWriteImm(const urma_rw_wr_t &rw, uint64_t user_ctx, urma_target_jetty_t *tjetty,
+                               uint32_t complete_enable = 0) noexcept;
+    urma_status_t PostSendImm(const urma_send_wr_t &send_wr, uint64_t user_ctx, urma_target_jetty_t *tjetty,
+                              uint32_t complete_enable = 0) noexcept;
+    urma_status_t PostSendImm(const urma_send_wr_t &send_wr, uint64_t user_ctx, uint32_t complete_enable = 0) noexcept;
 
     friend std::ostream &operator<<(std::ostream &os, const UrmaJetty &o);
 
@@ -591,7 +608,6 @@ private:
     urma_jetty_t *raw_jetty_ = nullptr;               /* raw jetty */
     urma_target_jetty_t *raw_target_jetty_ = nullptr; /* imported jetty */
     const UrmaContextPtr context_;                    /* hold the reference */
-    const UrmaJfsPtr jfs_;                            /* hold the reference */
     const UrmaJfrPtr jfr_;                            /* hold the reference */
     const uint32_t jetty_id_;                         /* generated jetty id */
     const urma_tp_type_t rtp_ctp_utp_;                /* tp type */
@@ -632,33 +648,77 @@ ALWAYS_INLINE urma_jetty_t *UrmaJetty::Handle() const noexcept
 
 ALWAYS_INLINE urma_status_t UrmaJetty::PostSendWr(urma_jfs_wr_t *wr, urma_jfs_wr_t **bad_wr) noexcept
 {
+    return PostSendWr(wr, bad_wr, raw_target_jetty_);
+}
+
+ALWAYS_INLINE urma_status_t UrmaJetty::PostSendWr(urma_jfs_wr_t *wr, urma_jfs_wr_t **bad_wr,
+                                                  urma_target_jetty_t *tjetty) noexcept
+{
     auto pos = wr;
     while (pos != nullptr) {
-        pos->tjetty = raw_target_jetty_;
+        pos->tjetty = tjetty;
         pos = pos->next;
     }
-    return UrmaApi::urma_post_jetty_send_wr(raw_jetty_, wr, bad_wr);
+    auto ret = UrmaApi::urma_post_jetty_send_wr(raw_jetty_, wr, bad_wr);
+    if (UNLIKELY(ret != URMA_SUCCESS)) {
+        errno = UrmaErrnoConverter::Convert(ret, UrmaApiGroup::UAG_DATA_PATH);
+    }
+    return ret;
 }
 
 ALWAYS_INLINE urma_status_t UrmaJetty::PostRecvWr(urma_jfr_wr_t *wr, urma_jfr_wr_t **bad_wr) noexcept
 {
-    return UrmaApi::urma_post_jetty_recv_wr(raw_jetty_, wr, bad_wr);
+    auto ret = UrmaApi::urma_post_jetty_recv_wr(raw_jetty_, wr, bad_wr);
+    if (UNLIKELY(ret != URMA_SUCCESS)) {
+        errno = UrmaErrnoConverter::Convert(ret, UrmaApiGroup::UAG_DATA_PATH);
+    }
+    return ret;
 }
 
-ALWAYS_INLINE urma_status_t UrmaJetty::PostWriteImm(const urma_rw_wr_t &rw, uint64_t user_ctx) noexcept
+ALWAYS_INLINE urma_status_t UrmaJetty::PostWriteImm(const urma_rw_wr_t &rw, uint64_t user_ctx,
+                                                    uint32_t complete_enable) noexcept
+{
+    return PostWriteImm(rw, user_ctx, raw_target_jetty_, complete_enable);
+}
+
+ALWAYS_INLINE urma_status_t UrmaJetty::PostWriteImm(const urma_rw_wr_t &rw, uint64_t user_ctx,
+                                                    urma_target_jetty_t *tjetty, uint32_t complete_enable) noexcept
 {
     urma_jfs_wr_t wr = {};
     wr.opcode = URMA_OPC_WRITE_IMM;
-    wr.tjetty = raw_target_jetty_;
+    wr.tjetty = tjetty;
     wr.user_ctx = user_ctx;
     wr.rw = rw;
     wr.next = nullptr;
     wr.flag.bs.comp_order = 1;
-    wr.flag.bs.complete_enable = 1;
+    wr.flag.bs.complete_enable = complete_enable;
     wr.flag.bs.inline_flag = 0;
 
     urma_jfs_wr_t *bad_wr = nullptr;
-    return PostSendWr(&wr, &bad_wr);
+    return PostSendWr(&wr, &bad_wr, tjetty);
+}
+
+ALWAYS_INLINE urma_status_t UrmaJetty::PostSendImm(const urma_send_wr_t &send_wr, uint64_t user_ctx,
+                                                   uint32_t complete_enable) noexcept
+{
+    return PostSendImm(send_wr, user_ctx, raw_target_jetty_, complete_enable);
+}
+
+ALWAYS_INLINE urma_status_t UrmaJetty::PostSendImm(const urma_send_wr_t &send_wr, uint64_t user_ctx,
+                                                   urma_target_jetty_t *tjetty, uint32_t complete_enable) noexcept
+{
+    urma_jfs_wr_t wr = {};
+    wr.opcode = URMA_OPC_SEND_IMM;
+    wr.tjetty = tjetty;
+    wr.user_ctx = user_ctx;
+    wr.send = send_wr;
+    wr.next = nullptr;
+    wr.flag.bs.comp_order = 1;
+    wr.flag.bs.complete_enable = complete_enable;
+    wr.flag.bs.inline_flag = 0;
+
+    urma_jfs_wr_t *bad_wr = nullptr;
+    return PostSendWr(&wr, &bad_wr, tjetty);
 }
 
 std::ostream &operator<<(std::ostream &os, const urma_eid_t &o);

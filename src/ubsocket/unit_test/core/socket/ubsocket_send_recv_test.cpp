@@ -74,7 +74,7 @@ private:
 /* SocketBase is abstract; this double only plugs the pure virtuals */
 class TestSocket : public SocketBase {
 public:
-    TestSocket(int fd, SocketType type) : SocketBase(fd, type) {}
+    TestSocket(int fd, SocketProtocol type) : SocketBase(fd, type) {}
     ~TestSocket() override = default;
 
     Result Initialize() noexcept override
@@ -95,7 +95,6 @@ protected:
     {
         errno = 0;
         LockRegistry::RegisterDefaultOps();
-        GlobalSetting::UBS_TRACE_ENABLED = false;
         GlobalSetting::UBS_SPLIT_TRACE_ENABLED = false;
     }
 };
@@ -103,7 +102,7 @@ protected:
 /* managed send: flags outside MSG_DONTWAIT|MSG_NOSIGNAL must fail instead of being ignored */
 TEST_F(UbsocketSendRecvTest, ManagedSendRejectsUnsupportedFlags)
 {
-    auto raw = MakeRef<TestSocket>(TEST_FD, SocketType::SOCK_TYPE_URMA);
+    auto raw = MakeRef<TestSocket>(TEST_FD, SocketProtocol::URMA);
     raw->State(SOCK_STAT_ESTABLISHED);
     SocketPtr sock = RefStaticCast<Socket>(raw);
 
@@ -119,7 +118,7 @@ TEST_F(UbsocketSendRecvTest, ManagedSendRejectsUnsupportedFlags)
 /* managed send: supported bits are accepted, they reach the data layer (no ops attached -> ENOTCONN) */
 TEST_F(UbsocketSendRecvTest, ManagedSendAcceptsSupportedFlags)
 {
-    auto raw = MakeRef<TestSocket>(TEST_FD, SocketType::SOCK_TYPE_URMA);
+    auto raw = MakeRef<TestSocket>(TEST_FD, SocketProtocol::URMA);
     raw->State(SOCK_STAT_ESTABLISHED);
     SocketPtr sock = RefStaticCast<Socket>(raw);
 
@@ -135,7 +134,7 @@ TEST_F(UbsocketSendRecvTest, ManagedSendAcceptsSupportedFlags)
 /* managed recv: flags outside MSG_DONTWAIT|MSG_WAITALL (MSG_NOSIGNAL is a tolerated send-side no-op) */
 TEST_F(UbsocketSendRecvTest, ManagedRecvRejectsUnsupportedFlags)
 {
-    auto raw = MakeRef<TestSocket>(TEST_FD, SocketType::SOCK_TYPE_URMA);
+    auto raw = MakeRef<TestSocket>(TEST_FD, SocketProtocol::URMA);
     raw->State(SOCK_STAT_ESTABLISHED);
     SocketPtr sock = RefStaticCast<Socket>(raw);
 
@@ -151,7 +150,7 @@ TEST_F(UbsocketSendRecvTest, ManagedRecvRejectsUnsupportedFlags)
 /* managed recv: supported bits are accepted, they reach the data layer (no ops attached -> ENOTCONN) */
 TEST_F(UbsocketSendRecvTest, ManagedRecvAcceptsSupportedFlags)
 {
-    auto raw = MakeRef<TestSocket>(TEST_FD, SocketType::SOCK_TYPE_URMA);
+    auto raw = MakeRef<TestSocket>(TEST_FD, SocketProtocol::URMA);
     raw->State(SOCK_STAT_ESTABLISHED);
     SocketPtr sock = RefStaticCast<Socket>(raw);
 
@@ -175,7 +174,7 @@ TEST_F(UbsocketSendRecvTest, DegradedSocketForwardsFlagsToKernel)
     /* keep the test-side end non-blocking: a silently failed send must fail the UT, not hang it */
     ASSERT_NE(-1, ::fcntl(fds[1], F_SETFL, O_NONBLOCK));
 
-    auto raw = MakeRef<TestSocket>(fds[0], SocketType::SOCK_TYPE_URMA);
+    auto raw = MakeRef<TestSocket>(fds[0], SocketProtocol::URMA);
     raw->State(SOCK_STAT_RAW_ESTABLISHED);
     SocketPtr sock = RefStaticCast<Socket>(raw);
 
@@ -213,7 +212,7 @@ TEST_F(UbsocketSendRecvTest, DegradedSocketForwardsFlagsToKernel)
 /* managed send: MSG_DONTWAIT must reach the transport as UBS_IO_FLAG_DONT_WAIT */
 TEST_F(UbsocketSendRecvTest, ManagedSendMapsDontWaitFlagToTransport)
 {
-    auto raw = MakeRef<TestSocket>(TEST_FD, SocketType::SOCK_TYPE_URMA);
+    auto raw = MakeRef<TestSocket>(TEST_FD, SocketProtocol::URMA);
     raw->State(SOCK_STAT_ESTABLISHED);
     SocketPtr sock = RefStaticCast<Socket>(raw);
     auto *txOps = new FakeTxOps();
@@ -236,7 +235,7 @@ TEST_F(UbsocketSendRecvTest, ManagedSendMapsDontWaitFlagToTransport)
 /* managed recv: MSG_WAITALL keeps reading until len is filled, MSG_DONTWAIT stops after one chunk */
 TEST_F(UbsocketSendRecvTest, ManagedRecvWaitAllLoopAndDontWaitMapping)
 {
-    auto raw = MakeRef<TestSocket>(TEST_FD, SocketType::SOCK_TYPE_URMA);
+    auto raw = MakeRef<TestSocket>(TEST_FD, SocketProtocol::URMA);
     raw->State(SOCK_STAT_ESTABLISHED);
     SocketPtr sock = RefStaticCast<Socket>(raw);
     auto *rxOps = new FakeRxOps(4);
@@ -255,4 +254,56 @@ TEST_F(UbsocketSendRecvTest, ManagedRecvWaitAllLoopAndDontWaitMapping)
 
     raw->GetRx()->rx_ops_ = nullptr;
     delete rxOps;
+}
+
+/* 回归: Recv 入口必须先拒绝 null buf + len>0, 不得在 RAW 路径透传或在 managed 路径做指针运算 */
+TEST_F(UbsocketSendRecvTest, Recv_NullBufWithLen_ReturnsEINVAL)
+{
+    auto raw = MakeRef<TestSocket>(TEST_FD, SocketProtocol::URMA);
+    raw->State(SOCK_STAT_ESTABLISHED);
+    SocketPtr sock = RefStaticCast<Socket>(raw);
+
+    errno = 0;
+    EXPECT_EQ(-1, raw->Recv(sock, nullptr, 16, 0));
+    EXPECT_EQ(EINVAL, errno);
+
+    errno = 0;
+    EXPECT_EQ(-1, raw->Recv(sock, nullptr, 16, MSG_DONTWAIT | MSG_WAITALL));
+    EXPECT_EQ(EINVAL, errno);
+}
+
+/* 回归: DataRx::ReadV 在 trace 日志访问 iov[0] 之前必须先完成 iov 判空 */
+TEST_F(UbsocketSendRecvTest, ReadV_NullIov_ReturnsEINVAL)
+{
+    auto raw = MakeRef<TestSocket>(TEST_FD, SocketProtocol::URMA);
+    raw->State(SOCK_STAT_ESTABLISHED);
+    SocketPtr sock = RefStaticCast<Socket>(raw);
+
+    errno = 0;
+    EXPECT_EQ(-1, raw->GetRx()->ReadV(sock, nullptr, 0, 0));
+    EXPECT_EQ(EINVAL, errno);
+}
+
+/* 回归: len == 0 时 buf 为 null 属于合法 POSIX 语义(返回0), 不得被新校验误伤 */
+TEST_F(UbsocketSendRecvTest, Recv_NullBufWithZeroLen_ReturnsZero)
+{
+    auto raw = MakeRef<TestSocket>(TEST_FD, SocketProtocol::URMA);
+    raw->State(SOCK_STAT_ESTABLISHED);
+    SocketPtr sock = RefStaticCast<Socket>(raw);
+
+    errno = 0;
+    EXPECT_EQ(0, raw->Recv(sock, nullptr, 0, 0));
+}
+
+/* 回归: iov 非空且 iovcnt>0 但 iov[i].iov_base 为 null 时, 循环内校验须返回 EINVAL */
+TEST_F(UbsocketSendRecvTest, ReadV_NullIovBase_ReturnsEINVAL)
+{
+    auto raw = MakeRef<TestSocket>(TEST_FD, SocketProtocol::URMA);
+    raw->State(SOCK_STAT_ESTABLISHED);
+    SocketPtr sock = RefStaticCast<Socket>(raw);
+
+    struct iovec iov = {nullptr, 16};
+    errno = 0;
+    EXPECT_EQ(-1, raw->GetRx()->ReadV(sock, &iov, 1, 0));
+    EXPECT_EQ(EINVAL, errno);
 }

@@ -22,8 +22,8 @@
 #include "core/ubsocket_conn_ops_base.h"
 #include "core/ubsocket_socket_connector.h"
 #include "urma_socket.h"
-#include "urma_socket_seg_ex.h"
 #include "urma_socket_types.h"
+#include "urma_setting.h"
 
 namespace ock {
 namespace ubs {
@@ -35,14 +35,6 @@ enum class ConnFlushOutcome : uint8_t
     kOk,      /* 无待发或已发完 */
     kPending, /* EAGAIN 未发完，等 fd 可写重入续发 */
     kFailed,  /* 发送错误 */
-};
-
-/* Server + TFO：SYN 前导 magic(8B) 的消费结果 */
-enum class TfoPreambleOutcome : uint8_t
-{
-    kOk,      /* 已消费（或非 TFO 模式无需消费），可进入长度前缀帧解析 */
-    kPending, /* 前导未收全，等 fd 可读重入续读 */
-    kFailed,  /* magic 校验失败 / 对端关闭 / recv 出错，连接终止 */
 };
 
 /*
@@ -91,8 +83,9 @@ private:
     bool EnsureSocketCreated(); /* Server：首帧收满后创建 UrmaSocket + eventfd + comm ops */
     Result RegisterSocket();    /* Server：注册进 ArraySet（先于 ImportPeerSegments） */
 
-    /* Client 降级与收尾 */
+    /* Client degrades in OnConnFailed; server uses the MarkFailure flag for inline degradation. */
     void MarkFailure(int err_no, bool degradable);
+    ConnStageResult ServerDegradeToTcp();
     bool DegradeToTcp(SocketCreateType create_type = SOCK_CREATE_TYPE_CONNECT);
     void OnConnCleanup();
     void ClientOnConnFailed();
@@ -106,9 +99,6 @@ private:
     ConnFlushOutcome FlushStaged();
     int RecvFixedRaw(void *dst, size_t size);
 
-    /* Server + TFO 前导：非阻塞消费并校验 SYN 前导 magic(8B)，对齐同步路径 ValidateProtocol 的消费顺序 */
-    TfoPreambleOutcome RecvTfoPreamble();
-
 private:
     SocketPtr sock_;                /* Client: 应用传入并保活；Server: EnsureSocketCreated 时创建 */
     ConnectorOpsPtr connector_ops_; /* Client per-socket 有状态 ops（route/retry 状态必须复用同一实例） */
@@ -117,18 +107,18 @@ private:
 
     /* Client 专有 */
     bool tcp_connect_started_ = false; /* 阶段 A 是否已发起非阻塞 connect */
-    bool degradable_ = false;          /* 仅 poll 线程访问：本次失败是否可降级 */
-    std::vector<UrmaContextPtr> sorted_contexts_; /* 本端 context 排序快照：req 填充与 rsp index 解析共用 */
     uint64_t sent_last_conn_id_ = 0; /* 已随 req 发出的对端坏链 conn_id（0 = 无），协商成功后流转 EraseBrokenConn */
 
     /* Server 专有 */
     std::atomic<bool> registered_{false}; /* socket 是否已注册进 ArraySet（poll 线程在 DoWaitPeerRes 内联注册） */
     bool was_blocking_ = true;            /* 建链前 fd 是否阻塞态，成功后恢复 */
-    bool negotiate_mismatch_ = false; /* 仅 poll 线程访问：版本 major mismatch，mismatch rsp 发完后带内降级为 TCP */
-    bool tfo_preamble_done_ = false;  /* 仅 poll 线程访问：server+TFO 的 SYN 前导 magic(8B) 已消费 */
+    bool negotiate_mismatch_ = false; /* Fall back to TCP after the mismatch reply is sent. */
 
     /* 双方共用 */
     std::atomic<bool> peer_imported_{false}; /* 对端段是否已写入分配器 */
+    bool import_remote_failed_ = false;    /* Remote jetty import failed locally: degrade or fail only after both ACKs are exchanged */
+    bool degrade_requested_ = false;       /* Local failure may request degradation; effective only after both ACKs are exchanged */
+    bool degradable_ = false;              /* Poll thread only: whether the failure may deliver TCP to the application */
 
     LengthPrefixedReader lp_reader_; /* Client 读 NegotiateRsp / Server 读 NegotiateReq */
     UrmaNegotiateReq req_{};
@@ -139,9 +129,12 @@ private:
     uint32_t peer_version_ = 0;
     ub_trans_mode trans_mode_{RM_CTP};
     uint32_t conn_flag_ = 0;
-    UrmaContextPtr selected_context_{nullptr}; /* 协商选出的 context（server: SelectContext；client: index 解析） */
-    int32_t selected_context_index_{-1};
+    UrmaContextPtr selected_context_{nullptr}; /* 协商选出的本端 context */
+    int32_t selected_path_id_{0};
+    int32_t local_active_index_{-1};
     uint64_t conn_id_{0}; /* 本连接号：server 分配 / client 来自 rsp */
+    /* 协商后的 buf size（KB）：两端不一致时降级 TCP，一致时取该值初始化 send/recv buf */
+    uint32_t conn_buf_kb_ = 0;
 
     UrmaSockSegExInfo local_seg_ex_{};
     UrmaSockSegExInfo peer_seg_ex_{};

@@ -19,6 +19,8 @@
 #include <climits>
 
 #include "common/ubsocket_common_includes.h"
+#include "common/ubsocket_fd_table.h"
+#include "common/ubsocket_global_setting.h"
 #include "ubsocket_socket_helper.h"
 #include "under_api/dl_libc_api.h"
 
@@ -28,6 +30,11 @@ namespace ubs {
 /* C++11 static constexpr ODR-use 防护：类外定义 */
 constexpr int ConnReactorThread::kPollTimeoutMs;
 constexpr uint64_t ConnReactorThread::kEventQueueCapacity;
+
+namespace {
+constexpr int kNewConnectionBatchSize = 16;
+constexpr std::chrono::microseconds kNewConnectionBatchBudget{500};
+} // namespace
 
 /* ======================== ConnEventFdTable ======================== */
 
@@ -104,13 +111,14 @@ Result ConnReactorThread::Init(int thread_index)
         return UBS_OK; /* 幂等 */
     }
 
-    int event_fd = eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC);
+    int event_fd = CreateEventFd();
     if (event_fd < 0) {
-        UBS_VLOG_ERR("ConnReactorThread eventfd() failed, errno: %d, errmsg: %s\n", errno, Func::Error2Str(errno));
+        UBS_VLOG_ERR("ConnReactorThread eventfd create failed, errno: %d, errmsg: %s\n", errno, Func::Error2Str(errno));
         started_.store(false);
         return UBS_ERROR;
     }
     event_fd_ = event_fd;
+    submit_wakeup_pending_.store(false, std::memory_order_relaxed);
 
     poll_fds_.clear();
     struct pollfd pfd = {event_fd_, POLLIN, 0};
@@ -139,6 +147,7 @@ Result ConnReactorThread::AddConnection(int fd, const std::shared_ptr<UBConnOpsB
         return UBS_ERROR;
     }
 
+    uint64_t generation = 0;
     {
         std::lock_guard<std::mutex> locker(conn_map_mutex_);
         if (stopped_.load(std::memory_order_acquire)) {
@@ -151,6 +160,8 @@ Result ConnReactorThread::AddConnection(int fd, const std::shared_ptr<UBConnOpsB
         ConnEntry entry;
         entry.ops = ops;
         entry.done_cb = done_cb;
+        generation = ++next_generation_;
+        entry.generation = generation;
         conn_ops_map_.emplace(fd, std::move(entry));
     }
 
@@ -168,7 +179,7 @@ Result ConnReactorThread::AddConnection(int fd, const std::shared_ptr<UBConnOpsB
         return UBS_ERROR;
     }
 
-    if (!event_queue_.Push(fd)) {
+    if (!event_queue_.Push(PendingConnection{fd, generation})) {
         UBS_VLOG_ERR("ConnReactorThread event queue full, fd: %d\n", fd);
         {
             std::lock_guard<std::mutex> locker(conn_map_mutex_);
@@ -178,11 +189,27 @@ Result ConnReactorThread::AddConnection(int fd, const std::shared_ptr<UBConnOpsB
         return UBS_ERROR;
     }
 
-    uint64_t notification = 1;
-    if (eventfd_write(event_fd_, notification) < 0) {
-        UBS_VLOG_ERR("ConnReactorThread wakeup eventfd_write failed, fd: %d, errno: %d\n", fd, errno);
-    }
+    NotifySubmission(fd, ops != nullptr && ops->IsServer());
     return UBS_OK;
+}
+
+void ConnReactorThread::NotifySubmission(int fd, bool server)
+{
+    const bool coalesce = server && GlobalSetting::UBS_ASYNC_ACCEPT_COALESCE_SUBMIT_WAKEUP;
+    if (coalesce && submit_wakeup_pending_.exchange(true, std::memory_order_acq_rel)) {
+        return;
+    }
+    int ret;
+    do {
+        ret = eventfd_write(event_fd_, 1);
+    } while (ret < 0 && errno == EINTR);
+    if (ret < 0 && errno != EAGAIN) {
+        const int error = errno;
+        if (coalesce) {
+            submit_wakeup_pending_.store(false, std::memory_order_release);
+        }
+        UBS_VLOG_ERR("ConnReactorThread wakeup eventfd_write failed, fd: %d, errno: %d\n", fd, error);
+    }
 }
 
 void ConnReactorThread::Cancel(int fd)
@@ -191,15 +218,18 @@ void ConnReactorThread::Cancel(int fd)
         return;
     }
     /* 先同步置 Abort()，让 poll 线程当前/后续 Execute 立即停止推进 */
+    uint64_t generation;
     {
         std::lock_guard<std::mutex> locker(conn_map_mutex_);
         auto it = conn_ops_map_.find(fd);
-        if (it != conn_ops_map_.end() && it->second.ops != nullptr) {
-            it->second.ops->Abort();
+        if (it == conn_ops_map_.end() || it->second.ops == nullptr) {
+            return;
         }
+        it->second.ops->Abort();
+        generation = it->second.generation;
     }
     /* 再异步投递，由本线程 poll 循环安全地移出监听数组与映射 */
-    while (!cancel_queue_.Push(fd)) {
+    while (!cancel_queue_.Push(PendingConnection{fd, generation})) {
         if (stopped_.load(std::memory_order_acquire)) {
             return;
         }
@@ -216,10 +246,13 @@ void ConnReactorThread::RunLoop()
     pthread_setname_np(pthread_self(), "ubs_conn_poll");
     UBS_VLOG_DEBUG("ConnReactorThread running, event_fd: %d\n", event_fd_);
 
+    bool pendingNewConnections = false;
     while (!stopped_.load(std::memory_order_acquire)) {
-        /* 每轮扫描空闲超时连接，并以最近 deadline 收窄本次 poll 等待：短预算阶段（如 client 等协商
-         * 响应 2s）在 deadline 到点即被唤醒回收，避免固定扫描间隔导致的迟到；无在途连接时为默认心跳 */
-        int poll_timeout = ScanTimeoutConnections();
+        int poll_timeout = 0;
+        if (!pendingNewConnections || EffectiveNow() >= next_timeout_scan_ms_) {
+            const int wait_ms = ScanTimeoutConnections();
+            poll_timeout = pendingNewConnections ? 0 : wait_ms;
+        }
 
         int poll_ret = LibcApi::poll(poll_fds_.data(), static_cast<nfds_t>(poll_fds_.size()), poll_timeout);
         if (poll_ret < 0) {
@@ -232,28 +265,37 @@ void ConnReactorThread::RunLoop()
             UBS_VLOG_ERR("ConnReactorThread poll failed, errno: %d, errmsg: %s\n", errno, Func::Error2Str(errno));
             continue;
         }
-        if (poll_ret == 0) {
+        if (stopped_.load(std::memory_order_acquire)) {
+            break;
+        }
+        if (poll_ret == 0 && !pendingNewConnections) {
             continue;
         }
 
         uint64_t begin_ms = SocketConnHelper::GetTimeMs();
         uint64_t effective_now_ms = (begin_ms > busy_ms_) ? (begin_ms - busy_ms_) : 0;
 
-        std::vector<int> ready_fds;
-        ready_fds.reserve(poll_fds_.size());
-        for (auto &pfd : poll_fds_) {
-            if (pfd.fd < 0 || pfd.revents == 0) {
-                continue;
-            }
-            ready_fds.push_back(pfd.fd);
+        const bool eventReady = poll_ret > 0 && poll_fds_.front().revents != 0;
+        if (eventReady) {
+            HandleEventFd();
         }
 
-        for (int fd : ready_fds) {
-            if (fd == event_fd_) {
-                HandleEventFd(effective_now_ms);
-            } else {
+        if (poll_ret > 0) {
+            std::vector<int> readyFds;
+            readyFds.reserve(poll_fds_.size());
+            for (const auto &pfd : poll_fds_) {
+                if (pfd.fd < 0 || pfd.fd == event_fd_ || pfd.revents == 0) {
+                    continue;
+                }
+                readyFds.push_back(pfd.fd);
+            }
+            for (int fd : readyFds) {
                 HandleSocketFd(fd, effective_now_ms);
             }
+        }
+
+        if (eventReady || pendingNewConnections) {
+            pendingNewConnections = HandleNewConnections(effective_now_ms);
         }
 
         /* 有效时钟记账：本段处理耗时（含内联重活）不计入任何连接的空闲；poll 等待段照常计入空闲 */
@@ -262,50 +304,61 @@ void ConnReactorThread::RunLoop()
     UBS_VLOG_DEBUG("ConnReactorThread exit, event_fd: %d\n", event_fd_);
 }
 
-void ConnReactorThread::HandleEventFd(uint64_t effective_now_ms)
+void ConnReactorThread::HandleEventFd()
 {
-    /* 消费计数（非阻塞 event fd，读到 EAGAIN 即空） */
+    /* eventfd 未开启 EFD_SEMAPHORE，一次成功读取即清除当前计数。 */
     uint64_t count = 0;
-    while (LibcApi::read(event_fd_, &count, sizeof(count)) == static_cast<ssize_t>(sizeof(count))) {
-        if (count == 0) {
+    while (LibcApi::read(event_fd_, &count, sizeof(count)) < 0 && errno == EINTR) {}
+    if (GlobalSetting::UBS_ASYNC_ACCEPT_COALESCE_SUBMIT_WAKEUP) {
+        /* Push precedes arming. Clear after the read so skipped notifications are covered by this drain;
+         * producers that arm after the clear leave a fresh notification for the next poll. */
+        submit_wakeup_pending_.exchange(false, std::memory_order_acq_rel);
+    }
+    HandleCancelQueue();
+}
+
+bool ConnReactorThread::HandleNewConnections(uint64_t effective_now_ms)
+{
+    const auto deadline = std::chrono::steady_clock::now() + kNewConnectionBatchBudget;
+    for (int handled = 0; handled < kNewConnectionBatchSize; ++handled) {
+        PendingConnection pending;
+        if (stopped_.load(std::memory_order_acquire) || !event_queue_.Pop(pending)) {
+            return false;
+        }
+        HandleSocketFd(pending.fd, effective_now_ms, pending.generation);
+        if (std::chrono::steady_clock::now() >= deadline) {
             break;
         }
     }
-
-    /* 先处理取消（可能已 close 的 fd 不应再被推进），再处理新连接任务 */
-    HandleCancelQueue();
-
-    /* event_queue_：分发器投递的新连接任务（首帧已到则推进，否则保持监听等 POLLIN） */
-    int fd = -1;
-    while (event_queue_.Pop(fd)) {
-        AddPollFd(fd, POLLIN);
-        HandleSocketFd(fd, effective_now_ms);
-    }
+    /* 本批未观察到队列为空，下一轮先做一次非阻塞 poll，再继续出队。 */
+    return true;
 }
 
 void ConnReactorThread::HandleCancelQueue()
 {
-    int fd = -1;
-    while (cancel_queue_.Pop(fd)) {
-        RemovePollFd(fd);
-        bool erased = false;
+    PendingConnection pending;
+    while (cancel_queue_.Pop(pending)) {
         {
             std::lock_guard<std::mutex> locker(conn_map_mutex_);
-            erased = conn_ops_map_.erase(fd) > 0;
+            auto it = conn_ops_map_.find(pending.fd);
+            if (it == conn_ops_map_.end() || it->second.generation != pending.generation) {
+                continue;
+            }
+            conn_ops_map_.erase(it);
         }
-        if (erased) {
-            ConnEventFdTable::Instance().DecLoad(event_fd_);
-        }
+        RemovePollFd(pending.fd);
+        ConnEventFdTable::Instance().DecLoad(event_fd_);
     }
 }
 
-void ConnReactorThread::HandleSocketFd(int fd, uint64_t effective_now_ms)
+void ConnReactorThread::HandleSocketFd(int fd, uint64_t effective_now_ms, uint64_t generation)
 {
     std::shared_ptr<UBConnOpsBase> ops;
     {
         std::lock_guard<std::mutex> locker(conn_map_mutex_);
         auto it = conn_ops_map_.find(fd);
-        if (it == conn_ops_map_.end()) {
+        /* 取消后复用的 fd 不应被上一批遗留的任务推进。 */
+        if (it == conn_ops_map_.end() || (generation != 0 && it->second.generation != generation)) {
             return;
         }
         ops = it->second.ops;
@@ -321,6 +374,7 @@ void ConnReactorThread::HandleSocketFd(int fd, uint64_t effective_now_ms)
         /* EAGAIN 续发时追加 POLLOUT，可写后唤醒本线程重入续发；其余半包场景仅监听可读 */
         short events = ops->WantsWritable() ? static_cast<short>(POLLIN | POLLOUT) : static_cast<short>(POLLIN);
         AddPollFd(fd, events);
+        next_timeout_scan_ms_ = std::min(next_timeout_scan_ms_, effective_now_ms + ops->IdleTimeoutMs());
         return; /* fd 保留在监听数组 */
     }
     FinishConnection(fd, result); /* kDone / kFailed */
@@ -374,6 +428,9 @@ void ConnReactorThread::FinishConnection(int fd, ConnStageResult result)
         conn_ops_map_.erase(it);
     }
     ConnEventFdTable::Instance().DecLoad(event_fd_);
+    if (entry.ops->IsAborted()) {
+        return;
+    }
 
     if (result == ConnStageResult::kDone) {
         entry.ops->OnConnDone();
@@ -400,9 +457,6 @@ uint64_t ConnReactorThread::EffectiveNow() const
 int ConnReactorThread::ScanTimeoutConnections()
 {
     int wait_ms = kPollTimeoutMs;
-    if (conn_ops_map_.empty()) {
-        return wait_ms;
-    }
 
     /* 用有效时钟：扣除本线程处理耗时（含内联重活），避免线程忙于其它连接时误杀等待中的连接 */
     uint64_t effective_now_ms = EffectiveNow();
@@ -415,6 +469,10 @@ int ConnReactorThread::ScanTimeoutConnections()
     {
         std::lock_guard<std::mutex> locker(conn_map_mutex_);
         for (auto &kv : conn_ops_map_) {
+            /* 已取消的连接由取消队列或 FinishConnection 摘除，fd 归调用方。 */
+            if (kv.second.ops->IsAborted()) {
+                continue;
+            }
             uint64_t last_active = kv.second.ops->LastActiveMs();
             /* last_active==0 表示刚提交尚未首帧驱动，跳过防御误杀 */
             if (last_active == 0) {
@@ -441,6 +499,7 @@ int ConnReactorThread::ScanTimeoutConnections()
                       entry.state, static_cast<unsigned long long>(entry.idle_ms));
         FinishConnection(entry.fd, ConnStageResult::kFailed);
     }
+    next_timeout_scan_ms_ = effective_now_ms + static_cast<uint64_t>(wait_ms);
     return wait_ms;
 }
 
@@ -464,6 +523,9 @@ void ConnReactorThread::Stop()
     {
         std::lock_guard<std::mutex> locker(conn_map_mutex_);
         for (auto &kv : conn_ops_map_) {
+            if (kv.second.ops->IsAborted()) {
+                continue;
+            }
             kv.second.ops->Abort();
             kv.second.ops->OnConnFailed();
             if (kv.second.ops->CloseOnFailure()) {

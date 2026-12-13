@@ -14,6 +14,7 @@
 #include <sstream>
 #include <vector>
 
+#include "jetty/urma_jetty_dedicated.h"
 #include "urma_data_rx_ops.h"
 #include "urma_socket.h"
 #include "urma_wrapper.h"
@@ -33,6 +34,7 @@ urma_device_t g_rawDevice{};
 urma_device_t *g_deviceList[2]{};
 urma_eid_info_t g_eidList[2]{};
 urma_context_t g_createdContext{};
+urma_token_id_t g_tokenId{};
 bool g_failCreate = false;
 bool g_failRearm = false;
 bool g_failImport = false;
@@ -48,6 +50,8 @@ bool g_failQueryDevice = false;
 bool g_nullEidList = false;
 bool g_nullNamedDevice = false;
 bool g_nullContext = false;
+bool g_nullTokenId = false;
+uint32_t g_freeTokenIdCount = 0;
 bool g_failDelete = false;
 
 urma_device_t **MockGetDeviceList(int *count)
@@ -82,25 +86,48 @@ urma_context_t *MockCreateContext(urma_device_t *, uint32_t)
     return g_nullContext ? nullptr : &g_createdContext;
 }
 
+urma_token_id_t *MockAllocTokenId(urma_context_t *)
+{
+    return g_nullTokenId ? nullptr : &g_tokenId;
+}
+
+urma_status_t MockFreeTokenId(urma_token_id_t *)
+{
+    ++g_freeTokenIdCount;
+    return URMA_SUCCESS;
+}
+
 urma_jfce_t *MockCreateJfce(urma_context_t *)
 {
+    if (g_failCreate) {
+        errno = ENOMEM; /* 模拟驱动已设置 errno */
+    }
     return g_failCreate ? nullptr : &g_jfce;
 }
 
 urma_jfc_t *MockCreateJfc(urma_context_t *, urma_jfc_cfg_t *)
 {
+    if (g_failCreate) {
+        errno = ENOMEM; /* 模拟驱动已设置 errno */
+    }
     return g_failCreate ? nullptr : &g_jfc;
 }
 
 urma_jfs_t *MockCreateJfs(urma_context_t *, urma_jfs_cfg_t *cfg)
 {
     g_jfs.jfs_cfg = *cfg;
+    if (g_failCreate) {
+        errno = ENOMEM; /* 模拟驱动已设置 errno */
+    }
     return g_failCreate ? nullptr : &g_jfs;
 }
 
 urma_jfr_t *MockCreateJfr(urma_context_t *, urma_jfr_cfg_t *cfg)
 {
     g_jfr.jfr_cfg = *cfg;
+    if (g_failCreate) {
+        errno = ENOMEM; /* 模拟驱动已设置 errno */
+    }
     return g_failCreate ? nullptr : &g_jfr;
 }
 
@@ -108,6 +135,9 @@ urma_jetty_t *MockCreateJetty(urma_context_t *, urma_jetty_cfg_t *cfg)
 {
     g_jetty.jetty_cfg = *cfg;
     g_jetty.jetty_id.id = 88;
+    if (g_failCreate) {
+        errno = ENOMEM; /* 模拟驱动已设置 errno */
+    }
     return g_failCreate ? nullptr : &g_jetty;
 }
 
@@ -195,7 +225,7 @@ urma_status_t MockPostSend(urma_jetty_t *, urma_jfs_wr_t *wr, urma_jfs_wr_t **)
 urma_status_t MockPostRecv(urma_jetty_t *, urma_jfr_wr_t *, urma_jfr_wr_t **)
 {
     ++g_postCount;
-    return URMA_SUCCESS;
+    return g_failPost ? URMA_FAIL : URMA_SUCCESS;
 }
 } // namespace
 
@@ -220,6 +250,8 @@ protected:
         g_nullEidList = false;
         g_nullNamedDevice = false;
         g_nullContext = false;
+        g_nullTokenId = false;
+        g_freeTokenIdCount = 0;
         g_failDelete = false;
         std::strncpy(g_rawDevice.name, "ut_dev0", sizeof(g_rawDevice.name) - 1);
         std::strncpy(g_rawDevice.path, "/sys/ut", sizeof(g_rawDevice.path) - 1);
@@ -263,6 +295,8 @@ protected:
         UrmaApi::urma_free_eid_list_ptr = MockFreeEidList;
         UrmaApi::urma_get_device_by_name_ptr = MockGetDeviceByName;
         UrmaApi::urma_create_context_ptr = MockCreateContext;
+        UrmaApi::urma_alloc_token_id_ptr = MockAllocTokenId;
+        UrmaApi::urma_free_token_id_ptr = MockFreeTokenId;
 
         urma_device_attr_t attr{};
         attr.dev_cap.max_jfs_sge = 4;
@@ -300,6 +334,26 @@ protected:
     UrmaContextPtr context_{nullptr};
     bool savedApiLoaded_{false};
 };
+
+TEST_F(UrmaWrapperTest, ContextSurvivesMoreThan65536References)
+{
+    constexpr uint32_t wrapBoundary = 1U << 16;
+    std::vector<UrmaContextPtr> holders;
+    holders.reserve(wrapBoundary);
+    holders.assign(wrapBoundary - 1, context_);
+
+    // Fail before releasing a reference that would delete the context on the old implementation.
+    ASSERT_EQ(wrapBoundary, context_->ref_count_);
+
+    holders.push_back(context_);
+    holders.pop_back();
+    EXPECT_EQ(0U, g_deleteCount);
+    holders.clear();
+    EXPECT_EQ(0U, g_deleteCount);
+
+    context_ = nullptr;
+    EXPECT_EQ(1U, g_deleteCount);
+}
 
 TEST_F(UrmaWrapperTest, Device_FormatsAttributesAndEnumValues)
 {
@@ -371,16 +425,26 @@ TEST_F(UrmaWrapperTest, Context_CreateContextCoversDriverFailuresAndCache)
     g_nullContext = true;
     EXPECT_EQ(UBS_UB_DEV_ERROR, UrmaContext::CreateContext("ut_dev", 3, out));
     g_nullContext = false;
+    g_nullTokenId = true;
+    EXPECT_EQ(UBS_UB_DEV_ERROR, UrmaContext::CreateContext("ut_dev", 3, out));
+    g_nullTokenId = false;
     g_nullEidList = true;
     EXPECT_EQ(UBS_UB_DEV_ERROR, UrmaContext::CreateContext("ut_dev", 3, out));
     g_nullEidList = false;
     EXPECT_EQ(UBS_OK, UrmaContext::CreateContext("ut_dev", 3, out));
     ASSERT_NE(nullptr, out.Get());
+    EXPECT_EQ(&g_tokenId, out->TokenId());
     EXPECT_EQ(3u, out->EidInfo().eid_index);
     UrmaContextPtr cached;
     EXPECT_EQ(UBS_OK, UrmaContext::CreateContext("ut_dev", 3, cached));
     EXPECT_EQ(out.Get(), cached.Get());
     EXPECT_EQ(UBS_ERROR, UrmaContext::LookupContext("ut_dev0", 99, cached));
+
+    /* token id allocated on context creation is freed when the context is destroyed */
+    out = nullptr;
+    cached = nullptr;
+    UrmaContext::ALL_CONTEXTS.clear();
+    EXPECT_EQ(2u, g_freeTokenIdCount);
 }
 
 TEST_F(UrmaWrapperTest, Context_CreatesConfigurationObjects)
@@ -388,7 +452,7 @@ TEST_F(UrmaWrapperTest, Context_CreatesConfigurationObjects)
     auto jfc = context_->CreateJfcCfg(32, 44);
     EXPECT_EQ(32u, jfc.depth);
     EXPECT_EQ(44u, jfc.user_ctx);
-    EXPECT_EQ(1u, jfc.flag.bs.lock_free);
+    EXPECT_EQ(0u, jfc.flag.bs.lock_free);
 
     auto jfs = context_->CreateJfsCfg(64, URMA_TM_RC, 45, 3);
     EXPECT_EQ(64u, jfs.depth);
@@ -417,6 +481,21 @@ TEST_F(UrmaWrapperTest, Context_TracksIdentityPortHealthAndIds)
     EXPECT_TRUE(context_->IsAffinity());
 }
 
+TEST_F(UrmaWrapperTest, Context_BadPortRecoversAfterTtlAndStaysHealthy)
+{
+    EXPECT_FALSE(context_->IsBadPort());
+    context_->RecordPortError(5);
+    EXPECT_TRUE(context_->IsBadPort());
+    context_->RecordPortError(7); /* 冷却期内续记错误：覆盖 extended 续期路径 */
+    EXPECT_TRUE(context_->IsBadPort());
+
+    auto savedTtl = UrmaSetting::UBS_BAD_UBPORT_TTL;
+    UrmaSetting::UBS_BAD_UBPORT_TTL = 0;        /* 任意 elapsed 都 >= 0：强制立即过期 */
+    EXPECT_FALSE(context_->IsBadPort());        /* 恢复：清零一次并打恢复日志 */
+    EXPECT_FALSE(context_->IsBadPort());        /* 时间戳保持 0：不再重复判定与打日志 */
+    UrmaSetting::UBS_BAD_UBPORT_TTL = savedTtl; /* 恢复默认值，避免污染其他用例 */
+}
+
 TEST_F(UrmaWrapperTest, Context_CreateJfceCoversValidationFailureAndSuccess)
 {
     UrmaJfcePtr jfce;
@@ -424,7 +503,9 @@ TEST_F(UrmaWrapperTest, Context_CreateJfceCoversValidationFailureAndSuccess)
     EXPECT_EQ(UBS_ERROR, context_->CreateJfce(jfce));
     context_->raw_context_ = &raw_context_;
     g_failCreate = true;
+    errno = 0;
     EXPECT_EQ(UBS_ERROR, context_->CreateJfce(jfce));
+    EXPECT_EQ(ENOMEM, errno); /* 指针型：驱动设置 errno 透传 */
     g_failCreate = false;
     ASSERT_EQ(UBS_OK, context_->CreateJfce(jfce));
     EXPECT_EQ(&g_jfce, jfce->GetRawJfce());
@@ -439,10 +520,14 @@ TEST_F(UrmaWrapperTest, Context_CreateJfcCoversEventFailuresAndSuccess)
     urma_jfc_cfg_t cfg{};
     UrmaJfcPtr jfc;
     g_failCreate = true;
+    errno = 0;
     EXPECT_EQ(UBS_ERROR, context_->CreateJfc(cfg, EVENT_POLLING, jfc));
+    EXPECT_EQ(ENOMEM, errno); /* create_jfc 指针型失败透传 */
     g_failCreate = false;
     g_failRearm = true;
+    errno = 0;
     EXPECT_EQ(UBS_ERROR, context_->CreateJfc(cfg, EVENT_POLLING, jfc));
+    EXPECT_EQ(EIO, errno); /* rearm URMA_FAIL → COMPLETION 组兜底 EIO */
     g_failRearm = false;
     cfg.jfce = nullptr;
     ASSERT_EQ(UBS_OK, context_->CreateJfc(cfg, EVENT_POLLING, jfc));
@@ -461,7 +546,9 @@ TEST_F(UrmaWrapperTest, Context_CreateJfcWithJfceValidatesAndCreates)
     EXPECT_EQ(UBS_INVALID_PARAM, context_->CreateJfc(cfg, jfce, jfc));
     jfce = MakeJfce();
     g_failCreate = true;
+    errno = 0;
     EXPECT_EQ(UBS_ERROR, context_->CreateJfc(cfg, jfce, jfc));
+    EXPECT_EQ(ENOMEM, errno); /* create_jfc 指针型失败透传 */
     g_failCreate = false;
     ASSERT_EQ(UBS_OK, context_->CreateJfc(cfg, jfce, jfc));
     EXPECT_EQ(jfce->GetRawJfce(), jfc->JfceHandle());
@@ -478,8 +565,12 @@ TEST_F(UrmaWrapperTest, Context_CreateJfsAndJfrValidateAndCreate)
     EXPECT_EQ(UBS_ERROR, context_->CreateJfr(jfrCfg, empty, jfr));
     auto jfc = MakeJfc();
     g_failCreate = true;
+    errno = 0;
     EXPECT_EQ(UBS_ERROR, context_->CreateJfs(jfsCfg, jfc, jfs));
+    EXPECT_EQ(ENOMEM, errno); /* create_jfs 指针型失败透传 */
+    errno = 0;
     EXPECT_EQ(UBS_ERROR, context_->CreateJfr(jfrCfg, jfc, jfr));
+    EXPECT_EQ(ENOMEM, errno); /* create_jfr 指针型失败透传 */
     g_failCreate = false;
     jfrCfg.token_value.token = 321;
     ASSERT_EQ(UBS_OK, context_->CreateJfs(jfsCfg, jfc, jfs));
@@ -492,21 +583,22 @@ TEST_F(UrmaWrapperTest, Context_CreateJfsAndJfrValidateAndCreate)
 TEST_F(UrmaWrapperTest, Context_CreateJettyValidatesAndCreates)
 {
     auto jfc = MakeJfc();
-    auto jfs = MakeRef<UrmaJfs>(&g_jfs, context_, jfc);
     auto jfr = MakeRef<UrmaJfr>(&g_jfr, 11, context_, jfc);
+    urma_jfs_cfg_t jfsCfg = context_->CreateJfsCfg(16, URMA_TM_RM);
     urma_jetty_cfg_t cfg{};
     UrmaJettyPtr jetty;
-    UrmaJfsPtr emptyJfs;
-    EXPECT_EQ(UBS_ERROR, context_->CreateJetty(cfg, URMA_UTP, emptyJfs, jfr, jetty));
     UrmaJfrPtr emptyJfr;
-    EXPECT_EQ(UBS_ERROR, context_->CreateJetty(cfg, URMA_UTP, jfs, emptyJfr, jetty));
+    EXPECT_EQ(UBS_ERROR, context_->CreateJetty(cfg, jfsCfg, URMA_UTP, emptyJfr, jetty));
     g_failCreate = true;
-    EXPECT_EQ(UBS_ERROR, context_->CreateJetty(cfg, URMA_UTP, jfs, jfr, jetty));
+    errno = 0;
+    EXPECT_EQ(UBS_ERROR, context_->CreateJetty(cfg, jfsCfg, URMA_UTP, jfr, jetty));
+    EXPECT_EQ(ENOMEM, errno); /* create_jetty 指针型失败透传 */
     g_failCreate = false;
-    ASSERT_EQ(UBS_OK, context_->CreateJetty(cfg, URMA_UTP, jfs, jfr, jetty));
+    ASSERT_EQ(UBS_OK, context_->CreateJetty(cfg, jfsCfg, URMA_UTP, jfr, jetty));
     EXPECT_EQ(88u, jetty->JettyId());
     EXPECT_EQ(11u, jetty->Token());
     EXPECT_EQ(&g_jetty, jetty->Handle());
+    EXPECT_EQ(URMA_TM_RM, g_jetty.jetty_cfg.jfs_cfg.trans_mode); /* jfs_cfg 透传进 raw cfg */
 }
 
 TEST_F(UrmaWrapperTest, ContextNullHandleRejectsFactoriesAndConfigBuilders)
@@ -527,7 +619,7 @@ TEST_F(UrmaWrapperTest, ContextNullHandleRejectsFactoriesAndConfigBuilders)
     EXPECT_EQ(UBS_ERROR, context_->CreateJfc(jfcCfg, jfce, jfc));
     EXPECT_EQ(UBS_ERROR, context_->CreateJfs(jfsCfg, jfc, jfs));
     EXPECT_EQ(UBS_ERROR, context_->CreateJfr(jfrCfg, jfc, jfr));
-    EXPECT_EQ(UBS_ERROR, context_->CreateJetty(jettyCfg, URMA_UTP, jfs, jfr, jetty));
+    EXPECT_EQ(UBS_ERROR, context_->CreateJetty(jettyCfg, jfsCfg, URMA_UTP, jfr, jetty));
     EXPECT_EQ(0U, context_->CreateJfsCfg(8, URMA_TM_RM).depth);
     EXPECT_EQ(0U, context_->CreateJfrCfg(8, URMA_TM_RM).depth);
     context_->raw_context_ = saved;
@@ -536,59 +628,53 @@ TEST_F(UrmaWrapperTest, ContextNullHandleRejectsFactoriesAndConfigBuilders)
     EXPECT_EQ(UBS_ERROR, nullJfce->SetNonBlocking());
 }
 
-TEST_F(UrmaWrapperTest, Context_CreateJfsJfrJettyRejectsNullJfc)
+TEST_F(UrmaWrapperTest, Context_CreateJfrJettyRejectsNullJfc)
 {
-    UrmaJfsPtr jfs;
     UrmaJfrPtr jfr;
     UrmaJettyPtr jetty;
     MOCKER_CPP(&UrmaApi::urma_create_jfs).expects(never());
-    EXPECT_EQ(UBS_INVALID_PARAM, context_->CreateJfsJfrJetty(nullptr, 16, 16, URMA_TM_RM, URMA_CTP, jfs, jfr, jetty));
+    MOCKER_CPP(&UrmaApi::urma_create_jfr).expects(never());
+    EXPECT_EQ(UBS_INVALID_PARAM, context_->CreateJfrJetty(nullptr, 16, 16, URMA_TM_RM, URMA_CTP, jfr, jetty));
 }
 
-TEST_F(UrmaWrapperTest, Context_CreateJfsJfrJettyStopsAtFailedStage)
+TEST_F(UrmaWrapperTest, Context_CreateJfrJettyStopsAtFailedStage)
 {
     auto jfc = MakeJfc();
-    for (int stage = 0; stage < 3; ++stage) {
+    for (int stage = 0; stage < 2; ++stage) {
         SCOPED_TRACE(stage);
-        UrmaJfsPtr jfs;
         UrmaJfrPtr jfr;
         UrmaJettyPtr jetty;
+        MOCKER_CPP(&UrmaApi::urma_create_jfs).expects(never()); /* jfs 不再单独创建 */
         if (stage == 0) {
-            MOCKER_CPP(&UrmaApi::urma_create_jfs).expects(once()).will(returnValue(static_cast<urma_jfs_t *>(nullptr)));
-            MOCKER_CPP(&UrmaApi::urma_create_jfr).expects(never());
-            MOCKER_CPP(&UrmaApi::urma_create_jetty).expects(never());
-        } else if (stage == 1) {
             MOCKER_CPP(&UrmaApi::urma_create_jfr).expects(once()).will(returnValue(static_cast<urma_jfr_t *>(nullptr)));
             MOCKER_CPP(&UrmaApi::urma_create_jetty).expects(never());
         } else {
+            MOCKER_CPP(&UrmaApi::urma_create_jfr).expects(once()).will(returnValue(&g_jfr));
             MOCKER_CPP(&UrmaApi::urma_create_jetty)
                 .expects(once())
                 .will(returnValue(static_cast<urma_jetty_t *>(nullptr)));
         }
-        EXPECT_EQ(UBS_ERROR, context_->CreateJfsJfrJetty(jfc, 16, 16, URMA_TM_RM, URMA_CTP, jfs, jfr, jetty));
-        EXPECT_EQ(stage > 0, jfs != nullptr);
-        EXPECT_EQ(stage > 1, jfr != nullptr);
+        EXPECT_EQ(UBS_ERROR, context_->CreateJfrJetty(jfc, 16, 16, URMA_TM_RM, URMA_CTP, jfr, jetty));
+        EXPECT_EQ(stage > 0, jfr != nullptr);
         EXPECT_EQ(nullptr, jetty.Get());
         GlobalMockObject::verify();
     }
 }
 
-TEST_F(UrmaWrapperTest, Context_CreateJfsJfrJettyPopulatesResources)
+TEST_F(UrmaWrapperTest, Context_CreateJfrJettyPopulatesResources)
 {
     auto jfc = MakeJfc();
-    UrmaJfsPtr jfs;
     UrmaJfrPtr jfr;
     UrmaJettyPtr jetty;
-    ASSERT_EQ(UBS_OK, context_->CreateJfsJfrJetty(jfc, 16, 16, URMA_TM_RM, URMA_CTP, jfs, jfr, jetty));
-    ASSERT_NE(nullptr, jfs.Get());
+    MOCKER_CPP(&UrmaApi::urma_create_jfs).expects(never());
+    ASSERT_EQ(UBS_OK, context_->CreateJfrJetty(jfc, 16, 16, URMA_TM_RM, URMA_CTP, jfr, jetty));
     ASSERT_NE(nullptr, jfr.Get());
     ASSERT_NE(nullptr, jetty.Get());
-    EXPECT_EQ(&g_jfs, jfs->Handle());
     EXPECT_EQ(&g_jfr, jfr->Handle());
     EXPECT_EQ(&g_jetty, jetty->Handle());
-    EXPECT_EQ(16U, g_jfs.jfs_cfg.depth);
     EXPECT_EQ(16U, g_jfr.jfr_cfg.depth);
-    EXPECT_EQ(URMA_TM_RM, g_jetty.jetty_cfg.jfs_cfg.trans_mode);
+    EXPECT_EQ(URMA_TM_RM, g_jetty.jetty_cfg.jfs_cfg.trans_mode); /* jfs cfg 由函数内构建并透传 */
+    EXPECT_EQ(16U, g_jetty.jetty_cfg.jfs_cfg.depth);
 }
 
 TEST_F(UrmaWrapperTest, DestroyWrappersToleratesEveryDriverDeleteFailure)
@@ -600,7 +686,7 @@ TEST_F(UrmaWrapperTest, DestroyWrappersToleratesEveryDriverDeleteFailure)
         auto jfc = MakeRef<UrmaJfc>(EVENT_POLLING, &g_jfc, &g_jfce, context_);
         auto jfs = MakeRef<UrmaJfs>(&g_jfs, context_, jfc);
         auto jfr = MakeRef<UrmaJfr>(&g_jfr, 11, context_, jfc);
-        auto jetty = MakeRef<UrmaJetty>(URMA_UTP, 1, &g_jetty, context_, jfs, jfr);
+        auto jetty = MakeRef<UrmaJetty>(URMA_UTP, 1, &g_jetty, context_, jfr);
         jetty->raw_target_jetty_ = &g_targetJetty;
     }
     EXPECT_GE(g_deleteCount, 7U);
@@ -612,8 +698,9 @@ TEST_F(UrmaWrapperTest, DestroyWrappersSkipDriverCallsWhenApiIsUnloaded)
     auto jfc = MakeJfc();
     auto jfs = MakeRef<UrmaJfs>(&g_jfs, context_, jfc);
     auto jfr = MakeRef<UrmaJfr>(&g_jfr, 11, context_, jfc);
-    auto jetty = MakeRef<UrmaJetty>(URMA_UTP, 1, &g_jetty, context_, jfs, jfr);
+    auto jetty = MakeRef<UrmaJetty>(URMA_UTP, 1, &g_jetty, context_, jfr);
     jetty->raw_target_jetty_ = &g_targetJetty;
+    auto dedicatedJetty = MakeRef<UrmaDedicatedJetty>(jetty);
     UrmaApi::LOADED = false;
 
     jetty->Destroy();
@@ -633,20 +720,23 @@ TEST_F(UrmaWrapperTest, DestroyWrappersSkipDriverCallsWhenApiIsUnloaded)
 TEST_F(UrmaWrapperTest, Jetty_ImportsNonRcAndRcTargets)
 {
     auto jfc = MakeJfc();
-    auto jfs = MakeRef<UrmaJfs>(&g_jfs, context_, jfc);
     auto jfr = MakeRef<UrmaJfr>(&g_jfr, 11, context_, jfc);
-    UrmaJetty jetty(URMA_UTP, 1, &g_jetty, context_, jfs, jfr);
+    UrmaJetty jetty(URMA_UTP, 1, &g_jetty, context_, jfr);
     urma_jetty_id_t id{};
     uint32_t token = 9;
     g_failImport = true;
+    errno = 0;
     EXPECT_EQ(UBS_ERROR, jetty.ImportRemoteJetty(id, token));
+    EXPECT_EQ(EIO, errno); /* import 指针型失败且驱动未设 errno → RESOURCE 组兜底 EIO */
     g_failImport = false;
     g_jetty.jetty_cfg.jfs_cfg.trans_mode = URMA_TM_UM;
     EXPECT_EQ(UBS_OK, jetty.ImportRemoteJetty(id, token));
     jetty.raw_target_jetty_ = nullptr;
     g_jetty.jetty_cfg.jfs_cfg.trans_mode = URMA_TM_RC;
     g_failBind = true;
+    errno = 0;
     EXPECT_EQ(UBS_ERROR, jetty.ImportRemoteJetty(id, token));
+    EXPECT_EQ(EIO, errno); /* bind URMA_FAIL → RESOURCE 组兜底 EIO */
     g_failBind = false;
     EXPECT_EQ(UBS_OK, jetty.ImportRemoteJetty(id, token));
 }
@@ -654,9 +744,8 @@ TEST_F(UrmaWrapperTest, Jetty_ImportsNonRcAndRcTargets)
 TEST_F(UrmaWrapperTest, Jetty_PostOperationsPopulateRequests)
 {
     auto jfc = MakeJfc();
-    auto jfs = MakeRef<UrmaJfs>(&g_jfs, context_, jfc);
     auto jfr = MakeRef<UrmaJfr>(&g_jfr, 11, context_, jfc);
-    UrmaJetty jetty(URMA_UTP, 1, &g_jetty, context_, jfs, jfr);
+    UrmaJetty jetty(URMA_UTP, 1, &g_jetty, context_, jfr);
     jetty.raw_target_jetty_ = &g_targetJetty;
     urma_jfs_wr_t first{};
     urma_jfs_wr_t second{};
@@ -673,6 +762,55 @@ TEST_F(UrmaWrapperTest, Jetty_PostOperationsPopulateRequests)
     ASSERT_TRUE(g_hasPostedWr);
     EXPECT_EQ(URMA_OPC_WRITE_IMM, g_postedWr.opcode);
     EXPECT_EQ(3u, g_postCount);
+}
+
+/* 接线：Post* 包装层失败必须设置 errno（URMA_FAIL→DATA_PATH 组兜底 EIO） */
+TEST_F(UrmaWrapperTest, Jetty_PostFail_SetsErrnoViaConverter)
+{
+    auto jfc = MakeJfc();
+    auto jfr = MakeRef<UrmaJfr>(&g_jfr, 11, context_, jfc);
+    UrmaJetty jetty(URMA_UTP, 1, &g_jetty, context_, jfr);
+    jetty.raw_target_jetty_ = &g_targetJetty;
+
+    g_failPost = true;
+    urma_jfs_wr_t sendWr{};
+    urma_jfs_wr_t *badSend = nullptr;
+    errno = 0;
+    EXPECT_EQ(URMA_FAIL, jetty.PostSendWr(&sendWr, &badSend));
+    EXPECT_EQ(EIO, errno); /* URMA_FAIL 无有效错误信息，DATA_PATH 组兜底 EIO */
+
+    urma_jfr_wr_t recvWr{};
+    urma_jfr_wr_t *badRecv = nullptr;
+    errno = 0;
+    EXPECT_EQ(URMA_FAIL, jetty.PostRecvWr(&recvWr, &badRecv));
+    EXPECT_EQ(EIO, errno);
+
+    urma_rw_wr_t rw{};
+    errno = 0;
+    EXPECT_EQ(URMA_FAIL, jetty.PostWriteImm(rw, 77));
+    EXPECT_EQ(EIO, errno);
+    g_failPost = false;
+}
+
+/* 接线：PostSendWr 返回 URMA_ENOMEM（JFS 溢出）→ errno 透传为 ENOMEM */
+TEST_F(UrmaWrapperTest, Jetty_PostSendEnomem_SetsErrnoEnomem)
+{
+    auto jfc = MakeJfc();
+    auto jfr = MakeRef<UrmaJfr>(&g_jfr, 11, context_, jfc);
+    UrmaJetty jetty(URMA_UTP, 1, &g_jetty, context_, jfr);
+    jetty.raw_target_jetty_ = &g_targetJetty;
+
+    /* 临时替换 mock：send 返回 URMA_ENOMEM */
+    UrmaApi::urma_post_jetty_send_wr_ptr = [](urma_jetty_t *, urma_jfs_wr_t *, urma_jfs_wr_t **) {
+        return URMA_ENOMEM;
+    };
+    urma_jfs_wr_t sendWr{};
+    urma_jfs_wr_t *badSend = nullptr;
+    errno = 0;
+    EXPECT_EQ(URMA_ENOMEM, jetty.PostSendWr(&sendWr, &badSend));
+    EXPECT_EQ(ENOMEM, errno); /* 已知 status → 同名 errno 透传 */
+
+    UrmaApi::urma_post_jetty_send_wr_ptr = MockPostSend;
 }
 
 TEST_F(UrmaWrapperTest, StreamOperatorsIncludeKeyFields)
@@ -694,31 +832,44 @@ TEST_F(UrmaWrapperTest, StreamOperatorsIncludeKeyFields)
     EXPECT_NE(std::string::npos, os.str().find("depth: 16"));
 }
 
-TEST_F(UrmaWrapperTest, RxResponseCtrlMessageBuildsWriteImmediateRequest)
+TEST_F(UrmaWrapperTest, RxResponseCtrlMessageBuildsSendImmediateRequest)
 {
     auto jfc = MakeJfc();
     auto jfs = MakeRef<UrmaJfs>(&g_jfs, context_, jfc);
     auto jfr = MakeRef<UrmaJfr>(&g_jfr, 11, context_, jfc);
-    auto jetty = MakeRef<UrmaJetty>(URMA_UTP, 1, &g_jetty, context_, jfs, jfr);
+    auto jetty = MakeRef<UrmaJetty>(URMA_UTP, 1, &g_jetty, context_, jfr);
     jetty->raw_target_jetty_ = &g_targetJetty;
+    auto dedicatedJetty = MakeRef<UrmaDedicatedJetty>(jetty);
+    /* PostSendImm 走 StampImmData 覆盖 imm.ubsocket.fd/gen：生产路径由 BindPeerInfo
+     * (urma_socket.cpp) 从握手的对端 local_fd/gen 灌入；UT 不走握手，需手工补齐，
+     * 否则盖成默认 0。这里对端 fd 与本地 fd 同为 91，所以期望值仍是 91。 */
+    dedicatedJetty->SetPeerFd(91);
+    dedicatedJetty->SetPeerGen(0);
 
-    std::vector<uint8_t> recvBuf(2 * UrmaSetting::UBS_SND_BUFF_ALLOC_UNIT);
+    /* UT never loads env, so the alloc unit stays at its default 1024
+     * (matches UrmaSetting::URMA_SND_BUFF_ALLOC_UNIT); pinned as constexpr for the array bound. */
+    constexpr uint32_t kUnit = 1024;
+    alignas(64) uint8_t recvBuf[2 * kUnit]{};
     auto urmaSocket = MakeRef<UrmaSocket>(91);
-    urmaSocket->recv_buf_addr_ = reinterpret_cast<uintptr_t>(recvBuf.data());
-    urmaSocket->rmt_send_buf_addr_ = 0x8000;
+    urmaSocket->recv_buf_addr_ = reinterpret_cast<uintptr_t>(recvBuf);
     urmaSocket->local_ctrl_target_seg_ = &g_targetSeg;
-    urmaSocket->remote_ctrl_target_seg_ = &g_targetSeg;
-    urmaSocket->jetty_ = jetty;
+    urmaSocket->jetty_ = RefStaticCast<UrmaAbstractJetty, UrmaDedicatedJetty>(dedicatedJetty);
     SocketPtr socket = RefConvert<UrmaSocket, Socket>(urmaSocket);
-    auto *response = reinterpret_cast<UrmaCtrlMessage *>(recvBuf.data() + UrmaSetting::UBS_SND_BUFF_ALLOC_UNIT);
-    response->head.request_id = 7;
+    auto *response = reinterpret_cast<UrmaCtrlMessage *>(recvBuf + kUnit);
     response->head.sequence_no = 9;
 
-    UrmaRxOps rx(91);
-    EXPECT_EQ(UBS_OK, rx.ResponseCtrlMessage(socket, POST_WRITE, 1, 0));
+    UrmaRxOps rx(91, 0);
+    EXPECT_EQ(UBS_OK, rx.ResponseCtrlMessage(socket, POST_WRITE, 1, 9));
     EXPECT_EQ(1u, g_postCount);
+    ASSERT_TRUE(g_hasPostedWr);
+    EXPECT_EQ(URMA_OPC_SEND_IMM, g_postedWr.opcode);
+    WriteImmData posted{g_postedWr.send.imm_data};
+    EXPECT_EQ(static_cast<uint64_t>(POST_WRITE), posted.ubsocket.opcode);
+    EXPECT_EQ(1u, posted.ubsocket.buffer_offset);
+    EXPECT_EQ(9u, posted.ubsocket.seq);
+    EXPECT_EQ(91u, posted.ubsocket.fd);
     g_failPost = true;
-    EXPECT_EQ(UBS_ERROR, rx.ResponseCtrlMessage(socket, POST_WRITE, 1, 0));
+    EXPECT_EQ(UBS_ERROR, rx.ResponseCtrlMessage(socket, POST_WRITE, 1, 9));
     EXPECT_EQ(2u, g_postCount);
 
     urmaSocket->jetty_ = nullptr;

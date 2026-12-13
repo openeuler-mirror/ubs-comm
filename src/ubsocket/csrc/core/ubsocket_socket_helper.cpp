@@ -14,27 +14,12 @@ namespace ock {
 namespace ubs {
 bool SocketConnHelper::IsUbsConnection(const int &fd)
 {
-    if (GlobalSetting::UBS_HAND_SHAKE_MODE == UBHandshakeMode::TFO) {
-        tcp_info info{};
-        socklen_t len = sizeof(info);
-        bool is_tfo_connection = false;
-        if (LibcApi::getsockopt(fd, SOL_TCP, TCP_INFO, &info, &len) == 0) {
-            // check TCPI_OPT_SYN_DATA
-            is_tfo_connection = (info.tcpi_options & TCPI_OPT_SYN_DATA) != 0;
-        }
-        UBS_VLOG_DEBUG("Current tcpi_options: 0x%x, tfo connection: %s \n", info.tcpi_options,
-                       is_tfo_connection ? "true" : "false");
-        return is_tfo_connection;
-    } else if (GlobalSetting::UBS_HAND_SHAKE_MODE == UBHandshakeMode::UB_SOCK_OPT) {
-        int opt = -1;
-        socklen_t len = sizeof(opt);
-        if (LibcApi::getsockopt(fd, IPPROTO_TCP, TCP_UB_SOCKET_HANDSHAKE, &opt, &len) == 0) {
-            UBS_VLOG_DEBUG("UB handshake socket option is %s. \n", opt == 1 ? "enabled" : "disabled");
-            return opt == 1;
-        }
-        return false;
+    int opt = -1;
+    socklen_t len = sizeof(opt);
+    if (LibcApi::getsockopt(fd, IPPROTO_TCP, TCP_UB_SOCKET_HANDSHAKE, &opt, &len) == 0) {
+        UBS_VLOG_DEBUG("UB handshake socket option is %s. \n", opt == 1 ? "enabled" : "disabled");
+        return opt == 1;
     }
-    UBS_VLOG_WARN("Unsupported handshake mode: 0x%x\n", static_cast<unsigned int>(GlobalSetting::UBS_HAND_SHAKE_MODE));
     return false;
 }
 
@@ -78,6 +63,19 @@ uint16_t SocketConnHelper::ExtractPortFromSockAddr(const struct sockaddr *addres
         port = ntohs(addr_in6->sin6_port);
     }
     return port;
+}
+
+void SocketConnHelper::LogClientConnectFailure(int fd, const struct sockaddr *address, socklen_t address_len, int error)
+{
+    std::string peer_ip;
+    uint16_t peer_port = 0;
+    if (address != nullptr && address_len >= sizeof(sockaddr_in) && address->sa_family == AF_INET) {
+        peer_ip = ExtractIpFromSockAddr(address);
+        peer_port = ExtractPortFromSockAddr(address);
+    }
+
+    UBS_VLOG_ERR("Failed to connect to %s:%u, fd: %d, errno: %d\n", peer_ip.empty() ? "unknown" : peer_ip.c_str(),
+                 static_cast<unsigned int>(peer_port), fd, error);
 }
 
 ssize_t SocketConnHelper::SendSocketData(int fd, const void *buf, size_t size, uint32_t timeout_ms)
@@ -199,6 +197,11 @@ Result SocketConnHelper::RecvLengthPrefixed(int fd, void *body, uint32_t obj_siz
     if (RecvSocketData(fd, &body_len, sizeof(body_len), timeout_ms) != static_cast<int>(sizeof(body_len))) {
         UBS_VLOG_ERR("RecvLengthPrefixed failed to read prefix, fd=%d, errno=%d(%s)", fd, errno,
                      Func::Error2Str(errno));
+        return UBS_ERROR;
+    }
+    
+    if (body_len == 0) {
+        UBS_VLOG_ERR("reject invalid zero body_len frame, fd=%d", fd);
         return UBS_ERROR;
     }
     uint32_t read_len = std::min(body_len, obj_size);

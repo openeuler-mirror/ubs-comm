@@ -45,6 +45,13 @@ ssize_t UB_API_WRAP(sendfile64)(int out_fd, int in_fd, off64_t *offset, size_t c
 int UB_API_WRAP(setsockopt)(int fd, int level, int optname, const void *optval, socklen_t optlen);
 int UB_API_WRAP(getsockopt)(int fd, int level, int optname, void *optval, socklen_t *optlen);
 
+/*
+ * getsockname/getpeername：URMA 建链完成后真实 fd 被 dup3 顶成 /dev/null，libc 版本会 ENOTSOCK，
+ * 因此由库从建链时抓取的地址快照回答；未 dup3 / 未托管 fd 仍回退 libc。
+ */
+int UB_API_WRAP(getsockname)(int fd, struct sockaddr *name, socklen_t *namelen);
+int UB_API_WRAP(getpeername)(int fd, struct sockaddr *name, socklen_t *namelen);
+
 #ifdef __cplusplus
 }
 #endif

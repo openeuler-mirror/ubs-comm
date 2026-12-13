@@ -11,7 +11,11 @@
 #ifndef UBS_COMM_URMA_SOCKET_TYPES_H
 #define UBS_COMM_URMA_SOCKET_TYPES_H
 
+#include <climits>
+#include <cstring>
+
 #include "common/ubsocket_common_includes.h"
+#include "core/ubsocket_conn_types.h"
 #include "under_api/urma/urma_types.h"
 #include "urma_setting.h"
 
@@ -19,16 +23,29 @@ namespace ock {
 namespace ubs {
 namespace urma {
 
-constexpr uint32_t URMA_CONTROL_PLANE_MAGIC = 0x55424C49;                /* "UBLI" */
-/* wire offset granularity is configured via UrmaSetting::UBS_SND_BUFF_ALLOC_UNIT
- * (default 1024; both ends MUST be identical) — it is the interpretation scale
- * of the 16-bit wire field buffer_offset below */
+/*
+ * Connection buffer mode. Selected once at startup from UBS_CONN_SHARED_BUF_ENABLE and
+ * stored by the initialization path only; data-plane code must not branch on it.
+ */
+enum class ConnBufMode : uint8_t {
+    DEDICATED_CONN_BUF = 0, /* per-connection ring send buffer + WRITE_WITH_IMM */
+    SHARED_CONN_BUF = 1,    /* global 4K arena + SEND_WITH_IMM, shared jetty pool required */
+};
+
+inline const char *ConnBufModeName(ConnBufMode mode) noexcept
+{
+    return mode == ConnBufMode::SHARED_CONN_BUF ? "shared-conn-buf" : "dedicate-conn-buf";
+}
+
+constexpr uint32_t URMA_CONTROL_PLANE_MAGIC = 0x55424C49; /* "UBLI" */
+/* wire offset granularity: the interpretation scale of the 17-bit wire field
+ * buffer_offset below — defined as UrmaSetting::URMA_SND_BUFF_ALLOC_UNIT (urma_setting.h) */
 /* URMA_SEND_BUF_DEFAULT_KB / URMA_RECV_BUF_DEFAULT_KB externalized to UrmaSetting::UBS_CONNECTS_BUF_DEFAULT_KB;
- * kDefaultQueueDepth externalized to UrmaSetting::UBS_JFS_DEPTH / UBS_JFR_DEPTH */
 constexpr uint32_t URMA_SEND_BUF_OFFSET_GRANULARITY = 8192;     /* 8K */
 constexpr uint32_t URMA_SEND_LEN_GRANULARITY = 1024;            /* 1K */
 constexpr size_t URMA_SHARED_BUF_DEFAULT_PAGE_SIZE = 16 * 1024; /* 16KB */
 constexpr uint32_t kDefaultCqPollBatch = 32;
+constexpr uint32_t UBSOCKET_NS_TO_SEC = 1000000000U;
 
 /*
  * ub_trans_mode -> URMA transport mode / tp type 的集中映射，供 UrmaSocket 与预创建资源池共用，
@@ -57,12 +74,22 @@ inline urma_tp_type_t UrmaTpTypeOf(ub_trans_mode mode) noexcept
 enum OneSideSenderType : uint8_t {
     CTRL_DATA_REQUEST = 1, /* write-in-band: inline-data RDMA WRITE_IMM CQE */
     CTRL_DATA_RESPONSE,    /* post-write: response to a PRE_WRITE or inline-data ack */
-    CTRL_DATA_RECEiVE,     /* post jetty for recv ctrl data */
     READ_DATA_REQUEST,     /* pre-write large IO: RDMA READ completion, data now in local blocks */
     CLOSE_NOTIFY,          /* pending-close hold: CLOSE WR flushed to peer, may release the held socket */
     SHUTDOWN_NOTIFY,       /* SHUT_WR half-close: SHUTDOWN WR flushed, release the ctrl slot (socket stays alive) */
     KEEP_ALIVE_PROBE,      /* probe message for check health status of the connection */
+    CTRL_DATA_INLINE = 7,  /* shared small-IO SEND completion; seq_no carries send_buf buf_id */
+    TIME_PAGE_READ = 8,    /* one-sided READ of the peer 4K time page; seq_no carries the local slot */
 };
+
+/* On-wire sequence_no is 23 bits (UrmaMessageHead); the RX side keeps a 64-bit logical
+ * sequence (consume_seq_no_) and expands every received wire value into that space. The
+ * expansion is unambiguous as long as the reorder window is below 2^22, which
+ * UBS_RX_MAX_IN_FLIGHT is capped well under. The same width is reused for the seq_no
+ * field of SenderCRContext so that READ completion tokens expand through the same rule. */
+constexpr uint32_t URMA_SEQ_WIRE_BITS = 23;
+constexpr uint64_t URMA_SEQ_WIRE_MOD = (1ULL << URMA_SEQ_WIRE_BITS);
+constexpr uint64_t URMA_SEQ_WIRE_HALF = URMA_SEQ_WIRE_MOD / 2;
 
 /*
  * SenderCRContext packs operation type, sequence number and socket fd into a 64-bit value
@@ -71,27 +98,71 @@ enum OneSideSenderType : uint8_t {
  *
  * Bit layout:
  *   type    [ 0: 3]  4 bits  — OneSideSenderType
- *   seq_no  [ 4:33] 30 bits  — message sequence number
- *   fd      [34:53] 20 bits  — socket file descriptor
- *   reserved[54:63] 10 bits  — reserved
+ *   seq_no  [ 4:26] 23 bits  — low 23 bits of seq_gen_, same width as the on-wire
+ *                              UrmaMessageHead::sequence_no; RX re-expands it with RecoverSeqNo
+ *                              before matching the 64-bit slot sequence.
+ *   fd      [27:46] 20 bits  — socket file descriptor
+ *   gen     [47:54]  8 bits  — socket fd generation (低 8 位): fd 复用后新旧 socket 世代不同,
+ *                              CQE 分发时据此识别并丢弃上一连接的晚到 CQE
+ *   rsvd    [55:63]  9 bits  — padding, must be 0
  */
 union SenderCRContext {
     struct {
-        uint64_t type : 4;      /* operation type (OneSideSenderType) */
-        uint64_t seq_no : 30;   /* message sequence number */
-        uint64_t fd : 20;       /* socket file descriptor */
-        uint64_t reserved : 10; /* reserved */
+        uint64_t type : 4;    /* operation type (OneSideSenderType) */
+        uint64_t seq_no : 23; /* low URMA_SEQ_WIRE_BITS of the message sequence number */
+        uint64_t fd : 20;     /* socket file descriptor */
+        uint64_t gen : 8;     /* socket fd generation, stamped from UrmaSocket::CqeGeneration() */
+        uint64_t rsvd : 9;    /* padding, must be 0 */
     };
     uint64_t value;
 
     SenderCRContext(uint64_t val = 0) noexcept : value{val} {}
-    SenderCRContext(OneSideSenderType t, uint64_t seq, int fd_in) noexcept
+    /* gen 不提供默认值: 漏盖默认 0 会导致该 WR 的 CQE 被世代校验永久丢弃(连接挂死),
+     * 必须显式传参 —— 无世代校验路径(如 CLOSE_NOTIFY 的 pending-close 分发)传 0 即可 */
+    SenderCRContext(OneSideSenderType t, uint64_t seq, int fd_in, uint8_t gen_in) noexcept
         : type(t),
           seq_no{seq},
           fd{static_cast<uint64_t>(fd_in)},
-          reserved{0}
+          gen{gen_in}
     {
     }
+};
+
+/* The shared conn-buf page index travels through three 17-bit fields:
+ *   UrmaMessageHead::data_offset          : 17 bits  (sender page id on the wire)
+ *   WriteImmData::ubsocket.buffer_offset  : 17 bits  (ACK echo back to the sender)
+ *   ReceiverCRContext::with_buf.buf_index : 17 bits  (receiver page id in the recv WR user_ctx)
+ * The index must therefore fit in 17 bits, so the pool can hold at most 2^17 = 131072 pages
+ * (valid indices 0 .. 2^17 - 1 = 131071). */
+constexpr uint32_t URMA_CONN_BUF_PAGE_INDEX_BITS = 17;
+
+union ReceiverCRContext {
+    struct BufferedContext {
+        uint64_t use_buf : 1;
+        uint64_t jfr_index : 7;
+        uint64_t buf_index : 17;
+        uint64_t reserved : 39;
+
+        explicit BufferedContext(uint32_t jfr = 0, uint32_t buf = 0) noexcept
+            : use_buf{1U},
+              jfr_index{jfr},
+              buf_index{buf},
+              reserved{0}
+        {
+        }
+    } with_buf;
+
+    struct NoBufferContext {
+        uint64_t use_buf : 1;
+        uint64_t reserved : 63;
+
+        NoBufferContext() noexcept : use_buf{0U}, reserved{0} {}
+    } no_buf;
+
+    uint64_t value;
+
+    explicit ReceiverCRContext(uint64_t val = 0) noexcept : value{val} {}
+    ReceiverCRContext(uint32_t jfr_idx, uint32_t buf_idx) noexcept : with_buf{jfr_idx, buf_idx} {}
 };
 
 union WriteImmData {
@@ -104,22 +175,38 @@ union WriteImmData {
         uint64_t msn : 24;       /* bits 40-63 Message sequence number (0-16M) */
     } urma;
     struct {
-        uint64_t opcode : 4;         /* bits 0~5 UBSocket ring buffer io op code (0~15) */
-        uint64_t buffer_offset : 16; /* offset in ring buffer, UrmaSetting::UBS_SND_BUFF_ALLOC_UNIT granularity (default 1KB, 0~64M at 1KB) */
-        uint64_t urma_reserved : 44; /* bits 20~63 URMA reserved */
+        uint64_t opcode : 5;         /* bits 0-4 UBSocket ring buffer io op code (IOOpcode, 0~31) */
+        uint64_t buffer_offset : 17; /* bits 5-21 ring buffer offset, 128B unit (0~131071 slots = 0~16MB) */
+        uint64_t seq : 15;           /* bits 22-36 seq of the request being acked (0~32767) */
+        uint64_t fd : 18;            /* bits 37-54 socket fd the request belongs to (0~262143) */
+        uint64_t gen : 7;            /* bits 55-61 socket fd generation belongs to (0~127) */
+        uint64_t reserved : 2;       /* bits 62-63 reserved, must be 0 */
     } ubsocket;
 
     WriteImmData() noexcept {}
-    WriteImmData(uint64_t data) noexcept
+    WriteImmData(uint64_t data) noexcept : data(data) {}
+    WriteImmData(uint64_t op, uint64_t buf_off) noexcept : ubsocket{op, buf_off, 0, 0, 0, 0} {}
+    WriteImmData(uint64_t op, uint64_t buf_off, uint64_t _seq, uint64_t _fd) noexcept
+        : ubsocket{op, buf_off, _seq, _fd, 0, 0}
     {
-        this->data = data;
     }
-    WriteImmData(uint64_t op, uint64_t buf_off) noexcept
+    WriteImmData(uint64_t op, uint64_t buf_off, uint64_t _seq, uint64_t _fd, uint64_t _gen) noexcept
+        : ubsocket{op, buf_off, _seq, _fd, _gen, 0}
     {
-        this->ubsocket.opcode = op;
-        this->ubsocket.buffer_offset = buf_off;
     }
 };
+
+/* Ack seq stamping and the sender-side comparison must use the same bit width;
+ * otherwise every seq beyond the mask width mismatches. The in-flight window is far
+ * smaller than the 15-bit space (32768), so no two in-flight slots can collide on
+ * the same masked seq even after wrap */
+constexpr uint64_t URMA_IMM_ACK_SEQ_MASK = (1ULL << 15) - 1;
+
+/* Slot head.user_ctx tri-state: 0 = not in flight; SENTINEL = in flight without
+ * block_refs (written by inline/ctrl); real pointer = in flight (data message,
+ * pointing to std::vector<BlockRef>). The sentinel is only null-checked, never
+ * dereferenced */
+constexpr uintptr_t URMA_INLINE_USER_CTX_SENTINEL = 1;
 
 enum IOOpcode : uint8_t {
     PRE_WRITE = 0,         /* pre-write: trigger receiver to RDMA_READ */
@@ -130,7 +217,18 @@ enum IOOpcode : uint8_t {
     SHUTDOWN = 5,          /* FIN-like half-close (SHUT_WR): no more data to send, but socket stays open */
     KEEP_ALIVE = 6,        /* keep alive probe msg */
     KEEP_ALIVE_ACK = 7,    /* ack for keep alive probe msg */
+    PRE_WRITE_COMPOSE = 8,
+    POST_WRITE_COMPOSE = 9, /* compose ack: release send buf/refs but do NOT return TX credit (compose is ungated) */
+    POOL_DATA_BLOCK = 10    /* local-only RX marker: shared conn-buf page materialized as a Block chain */
 };
+
+inline bool IsCtrlOpcode(uint64_t opcode) noexcept
+{
+    /* Zero-payload SEND_WITH_IMM notifications: they are received on the ctrl recv jetty so
+     * they never consume a buffered 4K data page. */
+    return opcode == POST_WRITE || opcode == POST_WRITE_COMPOSE || opcode == WRITE_IN_BAND_ACK || opcode == CLOSE ||
+           opcode == SHUTDOWN || opcode == KEEP_ALIVE || opcode == KEEP_ALIVE_ACK;
+}
 
 /*
  * 对端侧关闭状态 — 单向偏序: NONE →(SHUTDOWN)→ SHUT_WR →(CLOSE)→ CLOSED
@@ -153,32 +251,99 @@ enum class LocalCloseState : uint8_t {
     SHUT_RDWR = 3, /* 两个方向同时生效 */
 };
 
+/*
+ * Memory layout (little-endian), sizeof(UrmaMessageHead) = 24 bytes:
+ *
+ *   [0..7 seq/offset/count/opcode/slice][8..15 ms_ctx][16..23 trace_time]
+ *
+ *   offset  bytes  field
+ *   ------  -----  ------------------------------------------------------------
+ *   0x00      8    one uint64_t bitfield word:
+ *                    sequence_no     : 23   bits [22:0]
+ *                    data_offset     : 17   bits [39:23]
+ *                    data_count      : 18   bits [57:40]  (small io: bytes, large io: buffer count)
+ *                    opcode          : 5    bits [62:58]  (same as WriteImmData::ubsocket.opcode)
+ *                    first_slice_type: 1    bit  [63]     (0=DATA, 1=PTR; PRE_WRITE_COMPOSE only)
+ *   0x08      8    ms_ctx, one uint64_t word:
+ *                    message_size    : 16   bits [15:0]
+ *                    user_ctx        : 48   bits [63:16]  (in-flight flag / block_refs ptr)
+ *   0x10      8    trace_time             (uintptr_t)
+ *   ------  -----  ------------------------------------------------------------
+ *   total    24    (16-byte alignment no longer guaranteed)
+ */
 struct UrmaMessageHead {
-    uint64_t request_id;
-    uint64_t sequence_no;
-    uint32_t flags = 0;
-    uint32_t data_offset;
-    uint32_t data_count; // small io: bytes count, large io: buffer count
-    uint16_t message_size;
-    uint16_t reserved = 0;
-    uintptr_t user_ctx = 0;
+    uint64_t sequence_no : 23;
+    uint64_t data_offset : 17;
+    uint64_t data_count : 18;      // small io: bytes count, large io: buffer count
+    uint64_t opcode : 5;           // same meaning as WriteImmData::ubsocket.opcode (IOOpcode)
+    uint64_t first_slice_type : 1; // PRE_WRITE_COMPOSE first slice type (never END): 0=DATA, 1=PTR
+    union {
+        struct {
+            uint64_t message_size : 16; /* ring slot size (inline/large io) or compose message size */
+            uint64_t user_ctx : 48;     /* in-flight flag or block_refs pointer (fits 48-bit user VA) */
+        };
+        uint64_t ms_ctx; /* whole-word access for atomic publish/clear of message_size + user_ctx */
+    };
     uintptr_t trace_time = 0;
 };
-static_assert(sizeof(UrmaMessageHead) % 16 == 0, "UrmaMessageHead size must be 16B-aligned");
+
+/* message_size occupies the low 16 bits of ms_ctx and user_ctx the high 48 bits
+ * (little-endian bitfield layout). Atomic publish/clear must operate on the whole
+ * ms_ctx word; these helpers pack/unpack it without touching unrelated bits. */
+constexpr uint64_t URMA_MS_CTX_SIZE_MASK = 0xFFFFULL;
+constexpr uint64_t URMA_MS_CTX_USER_CTX_MASK = 0xFFFFFFFFFFFFULL;
+
+inline uint64_t PackMessageSizeUserCtx(uint32_t messageSize, uintptr_t userCtx) noexcept
+{
+    return (static_cast<uint64_t>(messageSize) & URMA_MS_CTX_SIZE_MASK) |
+           ((static_cast<uint64_t>(userCtx) & URMA_MS_CTX_USER_CTX_MASK) << 16);
+}
+
+inline uintptr_t UnpackUserCtx(uint64_t msCtx) noexcept
+{
+    return static_cast<uintptr_t>(msCtx >> 16);
+}
 
 struct PageBufferInMessage {
-    uint64_t addr;
-    uint32_t size;
-    uint32_t flags;
+    uint64_t addr : 48; /* buffer address (fits 48-bit user VA) */
+    uint64_t size : 16; /* segment length; <= 64KB - sizeof(Block), fits 16 bits */
+};
+static_assert(sizeof(PageBufferInMessage) == sizeof(uint64_t), "PageBufferInMessage must be one 8-byte word");
+
+/* Compose 小IO内联段与描述符段的分界阈值（字节）：<= 该值的 iov 内联进 PRE_WRITE_COMPOSE */
+#define URMA_COMPOSE_TINY_IO_MAX 100U
+
+/* PRE_WRITE_COMPOSE 单条消息的 send_buf/大IO上限由运行时配置提供：
+ * UBS_COMPOSE_MAX_SEND_BUF_UNITS（默认 8 * 128B）与
+ * UBS_COMPOSE_MAX_LARGE_64K_UNITS（默认 16 * 64KB） */
+
+/* Protocol hard caps for one PRE_WRITE_COMPOSE message. They mirror the upper bounds of the
+ * UBS_COMPOSE_* setting ranges and let the receiver reject peer-supplied slice geometry before
+ * allocating local blocks (never trust the wire counters beyond the protocol maximum):
+ *   64 * 64KB = 4MB large-IO payload, 511 * 128B = ~64KB control message + inline data. */
+#define URMA_COMPOSE_MAX_LARGE_BYTES (64ULL * 64ULL * 1024ULL)
+#define URMA_COMPOSE_MAX_CTRL_BYTES (511ULL * 128ULL)
+#define URMA_COMPOSE_MAX_LOGICAL_BYTES (URMA_COMPOSE_MAX_LARGE_BYTES + URMA_COMPOSE_MAX_CTRL_BYTES)
+
+/* next 字段编码：下一段的类型（首段类型存放在 UrmaMessageHead::first_slice_type 1 位） */
+enum ComposeSliceType : uint8_t {
+    COMPOSE_SLICE_DATA = 0,
+    COMPOSE_SLICE_PTR = 1,
+    COMPOSE_SLICE_END = 2,
 };
 
-/* Blocking predicate bits, guarded by block_mutex_. */
-enum BlockingFlag : uint32_t
-{
-    BLOCKING_FLAG_WRITABLE = 1U << 0,    /* producer doorbell: send buffer freed (writev) */
-    BLOCKING_FLAG_CLOSED = 1U << 1,      /* local close */
-    BLOCKING_FLAG_PEER_CLOSED = 1U << 2, /* peer close (future URMA error event hook) */
-    BLOCKING_FLAG_READABLE = 1U << 3,    /* producer doorbell: data arrived (readv) */
+struct __attribute__((packed)) ComposePtrSlice {
+    uint64_t addr : 48;
+    uint64_t size : 16;
+    uint8_t next_slice_type : 2; // next slice type: 0=DATA, 1=PTR, 2=END (ComposeSliceType)
+    uint8_t reserved : 6;
+};
+static_assert(sizeof(ComposePtrSlice) == 9, "ComposePtrSlice must be 9 packed bytes");
+
+struct ComposeDataSlice {
+    uint16_t size : 14;
+    uint16_t next_slice_type : 2; // next slice type: 0=DATA, 1=PTR, 2=END (ComposeSliceType)
+    uint8_t data[0];
 };
 
 struct UrmaMessageDataBody {
@@ -196,18 +361,26 @@ struct UrmaCtrlMessage {
         UrmaMessageInlineBody small_io;
     };
 };
-constexpr uint32_t URMA_INLINE_MESSAGE_CTRL_COST = sizeof(UrmaMessageHead);
+constexpr uint32_t URMA_INLINE_BLOCK_HEAD_SIZE =
+    32U; /* sizeof(ubs::Block); see static_assert in urma_data_tx_plan_executor.cpp */
+/* Inline payload offset. The 24-byte UrmaMessageHead is followed by an 8-byte pad so the payload
+ * starts at sizeof(Block): the receiver overwrites [0,32) with a valid Block and hands the page to
+ * the upper layer via the zero-copy path. */
+constexpr uint32_t URMA_INLINE_MESSAGE_CTRL_COST = URMA_INLINE_BLOCK_HEAD_SIZE;
+static_assert(sizeof(UrmaMessageHead) <= URMA_INLINE_MESSAGE_CTRL_COST,
+              "inline payload offset must cover UrmaMessageHead");
 
-/* runtime helpers: unit comes from UrmaSetting::UBS_SND_BUFF_ALLOC_UNIT, replacing the former
- * compile-time URMA_INLINE_DATA_THRESHOLD / URMA_CTRL_ONLY_BUF_SIZE */
-inline uint32_t UrmaInlineDataThreshold(uint32_t unit)
-{
-    return 2 * unit - sizeof(UrmaMessageHead);
-}
+/* Round a byte count up to a whole multiple of `unit`: the single arithmetic form behind
+ * every ring allocation size and transfer-length computation. Both arguments are fully
+ * parenthesized so arbitrary expressions are safe to pass; `unit` must be > 0. */
+#define URMA_ROUND_UP_TO_UNIT(bytes, unit) ((((bytes) + (unit) - 1) / (unit)) * (unit))
 
+/* runtime helper: unit comes from UrmaSetting::URMA_SND_BUFF_ALLOC_UNIT, replacing the former
+ * compile-time URMA_CTRL_ONLY_BUF_SIZE. (The former URMA_INLINE_DATA_THRESHOLD
+ * compile-time constant lives on as UrmaSetting::UBS_INLINE_DATA_THRESHOLD.) */
 inline uint64_t UrmaCtrlOnlyBufSize(uint32_t unit)
 {
-    return ((sizeof(UrmaMessageHead) + unit - 1) / unit) * unit;
+    return URMA_ROUND_UP_TO_UNIT(sizeof(UrmaMessageHead), unit);
 }
 /* ctrl-only notification size (CLOSE/SHUTDOWN carry no payload) */
 
@@ -218,6 +391,8 @@ struct UrmaContextHealthEntry {
     uint8_t is_bad;
 };
 
+constexpr int32_t URMA_NEGOTIATE_SUPER_POD_MISMATCH = 1;
+
 struct UrmaNegotiateReq {
     uint32_t peer_version;
     ub_trans_mode trans_mode;
@@ -225,8 +400,11 @@ struct UrmaNegotiateReq {
     uint32_t recv_buf_kb;
     uint32_t conn_flag;
     uint32_t context_count;
-    UrmaContextHealthEntry context_health[URMA_MAX_CONTEXT_COUNT];
+    UrmaContextHealthEntry context_health[URMA_MAX_CONTEXT_COUNT]; /* deprecated: is_bad is always 0 */
     uint64_t last_conn_id; /* previous broken conn_id for this peer, 0 means none */
+    uint8_t path_cooling_mask; /* client -> server: bit(path_id - 1) marks a cooled path */
+    int32_t client_physical_cpu_id; /* client affinity sample; negative means unknown */
+    uint32_t super_pod_id;          /* 0 means unknown */
 };
 
 struct UrmaNegotiateRsp {
@@ -236,8 +414,54 @@ struct UrmaNegotiateRsp {
     uint32_t send_buf_kb;
     uint32_t recv_buf_kb;
     uint32_t conn_flag;
-    int32_t selected_context_index;
+    int32_t selected_context_index; /* deprecated: path selection uses selected_path_id */
     uint64_t conn_id; /* acceptor-assigned connection id, 0 means invalid */
+    int32_t selected_path_id; /* 1..8 on success, 0 means no usable path */
+};
+
+/**
+ * @brief Unique identifier for a remote node
+ *
+ * A remote node is identified by the triple (EID, process-id, namespace, conn_id).
+ * Used as the key in unordered_map for remote segment lookup.
+ */
+struct IdentifyNode {
+    urma_eid_t eid;        /**< URMA endpoint identifier (16 bytes) */
+    uint32_t pid;          /**< OS process identifier */
+    char ns[NAME_MAX + 1]; /**< Logical namespace for multi-tenancy */
+    uint32_t ctx_id;       /**< Context id  */
+
+    IdentifyNode() noexcept : eid({0}), pid(0), ctx_id(0)
+    {
+        ns[0] = '\0';
+    }
+
+    explicit IdentifyNode(urma_eid_t e, uint32_t p, const char *n, uint64_t c = 0) noexcept : eid(e), pid(p), ctx_id(c)
+    {
+        strncpy(ns, n, NAME_MAX + 1);
+        ns[NAME_MAX] = '\0';
+    }
+
+    bool operator==(const IdentifyNode &other) const
+    {
+        return eid.in6.subnet_prefix == other.eid.in6.subnet_prefix &&
+               eid.in6.interface_id == other.eid.in6.interface_id && pid == other.pid &&
+               strncmp(ns, other.ns, NAME_MAX + 1) == 0 && ctx_id == other.ctx_id;
+    }
+};
+
+/**
+ * @brief Hash functor for IdentifyNode
+ *
+ * Combines hashes of all five fields (subnet_prefix, interface_id, pid, ns, conn_id)
+ * using XOR, suitable for use as the hash policy of std::unordered_map.
+ */
+struct RemoteNodeHash {
+    size_t operator()(const IdentifyNode &node) const noexcept
+    {
+        return std::hash<uint64_t>()(node.eid.in6.subnet_prefix) ^ std::hash<uint64_t>()(node.eid.in6.interface_id) ^
+               std::hash<uint32_t>()(node.pid) ^ std::hash<std::string>()(node.ns) ^ std::hash<uint64_t>()(node.ctx_id);
+    }
 };
 
 struct UrmaSockBufInfo {
@@ -248,12 +472,48 @@ struct UrmaSockBufInfo {
 /**
  * Exchange info for connecting
  */
+/* Version of the resource-exchange frame. Bump when UrmaSockExInfo/UrmaSockSegExInfo layout
+ * or the conn-buf handshake semantics change. The exchange is struct-sized, so a version
+ * mismatch is rejected before any of the new fields are consumed. */
+constexpr uint32_t URMA_EXCHANGE_VERSION = 3;
+constexpr uint32_t URMA_EXCHANGE_DEGRADE_SENTINEL = URMA_EXCHANGE_VERSION + 1;
+constexpr uint32_t UBS_CONN_BUF_CAP_SHARED = 1U << 0;
+/* Shared small IO releases its 4K send_buf from the sender SEND completion CQE. Peers that do not
+ * advertise this bit keep the legacy WRITE_IN_BAND_ACK release path. */
+constexpr uint32_t UBS_CONN_BUF_CAP_INLINE_CQE_RELEASE = 1U << 1;
+
 struct UrmaSockExInfo {
-    UrmaSockBufInfo my_send_buf;   /* my address and size info for send */
-    UrmaSockBufInfo my_recv_buf;   /* my address and size info for receive */
+    UrmaSockBufInfo my_send_buf; /* my address and size info for send */
+    UrmaSockBufInfo my_recv_buf; /* my address and size info for receive */
     urma_jetty_id_t raw_jetty_id{};
-    uint32_t token = 0;
+    uint32_t jetty_token = 0; /* data recv jetty token for ImportRemoteJetty */
+    urma_jetty_id_t ctrl_raw_jetty_id{};
+    uint32_t ctrl_jetty_token = 0; /* ctrl recv jetty token (shared conn-buf) */
+    uint8_t conn_buf_mode = 0;     /* ConnBufMode used by the peer */
+    uint32_t exchange_version = URMA_EXCHANGE_VERSION;
+    uint32_t conn_buf_caps = 0; /* UBS_CONN_BUF_CAP_* */
+    uint32_t seg_token = 0;   /* segment token id for import-free user tseg */
+    uint32_t local_fd = 0;
+    uint32_t local_gen = 0;
+    uint64_t time_page_addr = 0; /* peer VA of the 4K clock page; 0 means unsupported */
+    uint64_t local_time_ns = 0;  /* local monotonic clock sampled when this frame is built */
 };
+
+/*
+ * 段信息交换 wire 帧（非 LengthPrefixed，两端按 sizeof 定长收发的裸 struct）。
+ * 字段类型与顺序必须与同步路径 UrmaSocket::DoExchangeSocketResources 内部定义完全一致，
+ * 保证全异步 server 与既有 client/半异步 server wire 互通。
+ */
+struct UrmaSockSegExInfo {
+    UrmaSockExInfo ex{};
+    IdentifyNode node;
+    uint32_t uasid;
+    uintptr_t pool_start_addr;
+    urma_seg_t seg{};
+};
+
+static_assert(sizeof(UrmaSockSegExInfo) <= CONN_CTRL_BUF_SIZE,
+              "UrmaSockSegExInfo must fit in the per-connection control buffer");
 
 enum UrmaDataSizeType : uint8_t {
     DST_SMALL_DATA = 0,
@@ -294,13 +554,16 @@ struct UrmaDataMeta {
     uint64_t reserved2[3]{};                     /* reserved */
 };
 
+class UrmaContext;
+
 /**
  * Urma cqe handler
  * @param flags            [in] optional flags
  * @param cr_count         [in] completion count
  * @param cr               [in] completion array ptr
+ * @param ctx              [in] the ctx the polled jfc belongs to
  */
-using UrmaCqeHandler = std::function<Result(uint32_t flags, int cr_count, urma_cr_t *cr)>;
+using UrmaCqeHandler = std::function<Result(uint32_t flags, int cr_count, urma_cr_t *cr, const Ref<UrmaContext> &ctx)>;
 
 /**
  * @brief Event types dispatched from the poller thread to the consumer thread in the
@@ -311,67 +574,101 @@ using UrmaCqeHandler = std::function<Result(uint32_t flags, int cr_count, urma_c
  * (MPSCRingQueue<uint64_t>).
  */
 enum class EpollDispatchCommandType : uint16_t {
-    DATA_REACHED,       /**< WRITE_IMM arrived (imm_data); forwarded to UrmaRxOps::ProcessDataReached */
+    DATA_REACHED,       /**< dedicate conn-buf: imm_data; forwarded to UrmaRxOps::ProcessDataReached */
+    DATA_REACHED_POOL,  /**< shared conn-buf: ReceiverCRContext; forwarded to UrmaRxOps::ProcessDataReached */
     DATA_READ_FINISHED, /**< RDMA READ completed (seq_no); forwarded to UrmaRxOps::ProcessDataReadFinished */
 };
 
 /**
  * @brief 64-bit dispatch payload shared between the poller thread and the consumer thread.
  *
- * Layout: [payload(4B) | reserved(2B) | type(2B)]. Produced by MakeDataReached /
- * MakeDataReadFinished, carried as a uint64_t through the MPSC queue, and decoded by the consumer
- * thread through Type()/ImmData()/SeqNo().
+ * DATA_REACHED: [imm(62b) | type(2b)]; the top 2 bits overlay WriteImmData's reserved[2].
+ * DATA_READ_FINISHED: [seq_no(32b) | reserved(30b) | type(2b)].
+ * Produced by MakeDataReached / MakeDataReadFinished, carried as a uint64_t through the MPSC
+ * queue, and decoded by the consumer thread through Type()/ImmData()/SeqNo().
  *
  * Producer and consumer always run inside the same binary, so the in-memory layout stays
  * consistent regardless of the CPU byte order of the uint64_t representation.
  */
 union EpollDispatchCommandUnion {
-    struct EpollDispatchCommand {
-        union Event {
-            uint32_t imm_data; /**< DATA_REACHED: imm data (low 20 bits: opcode + buffer_offset) */
-            uint32_t seq_no;   /**< DATA_READ_FINISHED: message sequence number */
-        } event;
+    WriteImmData imm_data; /* DATA_REACHED: full imm word; command overlays reserved[62:63] */
 
-        uint16_t reserved;
-        EpollDispatchCommandType type;
-    } command;
+    struct {
+        uint64_t imm : 62;    /* bits 0-61: WriteImmData value without its reserved 2 bits */
+        uint64_t command : 2; /* bits 62-63: EpollDispatchCommandType */
+    } data_reached;
+
+    /* DATA_REACHED_POOL (INLINE) reuses bit 25 of the imm word to flag that the poller already
+     * reposted a fresh page and the received page is now owned by the slot (built into a Block).
+     * Bits 0..24 hold ReceiverCRContext (use_buf 1 + jfr_index 7 + buf_index 17). */
+    static constexpr uint64_t DATA_REACHED_POOL_CTX_MASK = 0x1FFFFFFULL;
+    static constexpr uint64_t DATA_REACHED_POOL_REPOSTED_BIT = 1ULL << 25;
+
+    struct {
+        uint64_t seq_no : 32;   /* bits 0-31: message sequence number */
+        uint64_t reserved : 30; /* bits 32-61: must be 0 */
+        uint64_t command : 2;   /* bits 62-63: EpollDispatchCommandType */
+    } read_finish;
+
     uint64_t value; /**< raw uint64_t payload passed through the dispatch queue */
 
     explicit EpollDispatchCommandUnion(uint64_t val = 0) noexcept : value(val) {}
 
-    static EpollDispatchCommandUnion MakeDataReached(uint32_t write_imm) noexcept
+    static EpollDispatchCommandUnion MakeDataReached(uint64_t write_imm) noexcept
     {
         EpollDispatchCommandUnion cmd;
-        cmd.command.type = EpollDispatchCommandType::DATA_REACHED;
-        cmd.command.reserved = 0;
-        cmd.command.event.imm_data = write_imm;
+        cmd.imm_data.data = write_imm;
+        cmd.data_reached.command = static_cast<uint64_t>(EpollDispatchCommandType::DATA_REACHED);
+        return cmd;
+    }
+
+    static EpollDispatchCommandUnion MakeDataReachedPool(ReceiverCRContext recv_ctx, bool reposted = false) noexcept
+    {
+        EpollDispatchCommandUnion cmd;
+        cmd.data_reached.imm = (recv_ctx.value & DATA_REACHED_POOL_CTX_MASK) |
+                               (reposted ? DATA_REACHED_POOL_REPOSTED_BIT : 0ULL);
+        cmd.data_reached.command = static_cast<uint64_t>(EpollDispatchCommandType::DATA_REACHED_POOL);
         return cmd;
     }
 
     static EpollDispatchCommandUnion MakeDataReadFinished(uint32_t seq_no) noexcept
     {
         EpollDispatchCommandUnion cmd;
-        cmd.command.type = EpollDispatchCommandType::DATA_READ_FINISHED;
-        cmd.command.reserved = 0;
-        cmd.command.event.seq_no = seq_no;
+        cmd.read_finish.seq_no = seq_no;
+        cmd.read_finish.reserved = 0;
+        cmd.read_finish.command = static_cast<uint64_t>(EpollDispatchCommandType::DATA_READ_FINISHED);
         return cmd;
     }
 
     EpollDispatchCommandType Type() const noexcept
     {
-        return command.type;
+        return static_cast<EpollDispatchCommandType>(data_reached.command);
     }
 
     /* Valid when Type() == DATA_REACHED. */
-    uint32_t ImmData() const noexcept
+    uint64_t ImmData() const noexcept
     {
-        return command.event.imm_data;
+        WriteImmData imm{value};
+        /* drop the 2 command bits overlaid on ubsocket.reserved [62:63]; note this is NOT
+         * urma.reserved, which occupies a different 2-bit slot [20:21] of the same word */
+        imm.ubsocket.reserved = 0;
+        return imm.data;
+    }
+
+    /* Valid when Type() == DATA_REACHED_POOL. */
+    ReceiverCRContext RecvCtx() const noexcept
+    {
+        return ReceiverCRContext{data_reached.imm & DATA_REACHED_POOL_CTX_MASK};
+    }
+    bool PoolReposted() const noexcept
+    {
+        return (data_reached.imm & DATA_REACHED_POOL_REPOSTED_BIT) != 0;
     }
 
     /* Valid when Type() == DATA_READ_FINISHED. */
     uint32_t SeqNo() const noexcept
     {
-        return command.event.seq_no;
+        return static_cast<uint32_t>(read_finish.seq_no);
     }
 };
 

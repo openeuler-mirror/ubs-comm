@@ -412,7 +412,10 @@ TEST_F(AtomicFdSetTest, InitializeAndCapacity)
     auto &set = AtomicFdSet<Tracked>::Instance();
     EXPECT_EQ(set.Initialize(), 0);
     EXPECT_GT(set.Capacity(), 0);
-    EXPECT_LE(set.Capacity(), 65536);
+    struct rlimit limit {
+    };
+    ASSERT_EQ(getrlimit(RLIMIT_NOFILE, &limit), 0);
+    EXPECT_EQ(set.Capacity(), std::min<rlim_t>(limit.rlim_cur, FD_CAPACITY_HARD_LIMIT));
 }
 
 TEST_F(AtomicFdSetTest, DoubleInitialize)

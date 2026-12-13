@@ -24,6 +24,8 @@ public:
 protected:
     void SetRules() noexcept override;
 
+    int DoParamByRule() noexcept override;
+
     int DoInitialize() noexcept override;
 
     int DoExecute() noexcept override;
@@ -73,11 +75,6 @@ private:
     int client_fd_ = -1;
     int epoll_fd_ = -1;
 };
-
-static SubCommand *CreatePingpongEpoll(const ParamMap &params)
-{
-    return new (std::nothrow) SubCommandPingpongEpoll(SUB_CMD_PINGPONG_EPOLL, params);
-}
 } // namespace golden
 
 #endif // UBS_COMM_GOLDEN_PING_EPOLL_H

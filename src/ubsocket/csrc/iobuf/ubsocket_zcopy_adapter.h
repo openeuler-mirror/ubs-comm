@@ -20,11 +20,7 @@ namespace ubs {
 class UbsZeroCopyAllocator {
 public:
     virtual ~UbsZeroCopyAllocator() = default;
-    virtual void *allocate(size_t size, const ubs_iobuf_alloc_option_t *option) = 0;
-    virtual void *allocate(size_t size)
-    {
-        return allocate(size, nullptr);
-    }
+    virtual void *allocate(size_t size) = 0;
     virtual void deallocate(void *ptr) = 0;
 };
 

@@ -14,6 +14,9 @@
 #include <ostream>
 #include "under_api/dl_api.h"
 #include "urma_types.h"
+#ifdef URMA_LINK_BACKEND_ENABLED
+#include "urma_api.h"
+#endif
 
 namespace ock {
 namespace ubs {
@@ -996,9 +999,8 @@ private:
 ALWAYS_INLINE std::ostream &operator<<(std::ostream &os, const urma_seg_t &seg) noexcept
 {
     os << "{eid: 0x" << std::hex << seg.ubva.eid.in6.subnet_prefix << ":0x" << seg.ubva.eid.in6.interface_id
-       << ", uasid: " << std::dec << seg.ubva.uasid << ", va: 0x" << std::hex << seg.ubva.va
-       << ", len: " << std::dec << seg.len << ", attr: 0x" << std::hex << seg.attr.value
-       << ", token_id: " << std::dec << seg.token_id << "}";
+       << ", uasid: " << std::dec << seg.ubva.uasid << ", va: 0x" << std::hex << seg.ubva.va << ", len: " << std::dec
+       << seg.len << ", attr: 0x" << std::hex << seg.attr.value << ", token_id: " << std::dec << seg.token_id << "}";
     return os;
 }
 #endif // UBS_COMM_DL_URMA_API_H

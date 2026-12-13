@@ -17,6 +17,7 @@
 #include "urma_event_dispatch.h"
 #include "urma_readable_event_queue.h"
 #include "urma_socket.h"
+#include "under_api/dl_libc_api.h"
 
 namespace ock {
 namespace ubs {
@@ -49,6 +50,8 @@ public:
     void WakeUpEpollFd() override;
     /* socket fd 关闭: 清 socket_data_ 注册残留 */
     void OnSocketClosed(int fd) override;
+    /* 读锁内取 fd 注册的 epoll_event(供异步 accept 唤醒回调使用, 避免无锁读 socket_data_) */
+    bool GetRegisteredEvent(int fd, struct epoll_event &out) override;
 
     /*
      * UrmaReadableNotifier (installed on sockets registered on this poll): record a readable
@@ -98,13 +101,13 @@ private:
 
     ALWAYS_INLINE bool IsSocketEventDataExist(int fd) noexcept
     {
-        Locker sLock(mutex_);
+        ReadLocker sLock(data_lock_);
         return socket_data_.find(fd) != socket_data_.end();
     }
 
     ALWAYS_INLINE bool InsertSocketEventData(int fd, EpollEvent *data) noexcept
     {
-        Locker sLock(mutex_);
+        WriteLocker sLock(data_lock_);
         auto pos = socket_data_.find(fd);
         if (UNLIKELY(pos != socket_data_.end())) {
             return false;
@@ -115,14 +118,19 @@ private:
 
     ALWAYS_INLINE bool RemoveSocketEventData(int fd) noexcept
     {
-        Locker sLock(mutex_);
-        auto pos = socket_data_.find(fd);
-        if (UNLIKELY(pos == socket_data_.end())) {
-            return false;
+        EpollEvent *removed = nullptr;
+        {
+            WriteLocker sLock(data_lock_);
+            auto pos = socket_data_.find(fd);
+            if (UNLIKELY(pos == socket_data_.end())) {
+                return false;
+            }
+            removed = pos->second;
+            socket_data_.erase(pos);
         }
-        auto removed = pos->second;
-        socket_data_.erase(pos);
+        /* 回收链表由 mutex_ 保护: 先释放注册表写锁再取 mutex_, 避免两种锁的嵌套顺序问题 */
         if (removed != nullptr) {
+            Locker sLock(mutex_);
             removed->next = removed_head_;
             removed_head_ = removed;
         }
@@ -131,7 +139,7 @@ private:
 
     ALWAYS_INLINE EpollEvent *GetSocketEventData(int fd) noexcept
     {
-        Locker slock(mutex_);
+        ReadLocker slock(data_lock_);
         auto pos = socket_data_.find(fd);
         if (UNLIKELY(pos == socket_data_.end())) {
             return nullptr;
@@ -144,7 +152,7 @@ private:
     ALWAYS_INLINE void ClearJfceHandlers() noexcept
     {
         for (auto &it : jfce_handlers_) {
-            epoll_ctl(epoll_fd_, EPOLL_CTL_DEL, it.first, nullptr);
+            LibcApi::epoll_ctl(epoll_fd_, EPOLL_CTL_DEL, it.first, nullptr);
             delete it.second;
         }
         jfce_handlers_.clear();

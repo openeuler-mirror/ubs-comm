@@ -17,6 +17,7 @@
 
 namespace ock {
 namespace ubs {
+
 DataTx::DataTx(const SocketPtr &sock, DataTxOps *ops) : fd_(sock->raw_socket_), event_fd_(sock->event_fd_), tx_ops_(ops)
 {
     /* caller must make sure ops is not null */
@@ -47,8 +48,6 @@ DataTx &DataTx::operator=(DataTx &&other) noexcept
 
 ssize_t DataTx::WriteV(const SocketPtr &sock, const struct iovec *iov, int iovcnt, uint32_t flags) noexcept
 {
-    auto *trace = sock->split_trace_;
-    TRACE_ADD_WRITE_SIMPLE(trace, CORE_WRITE, fd_);
     PROF_START(CORE_WRITE);
 
     if (sock->State() == SOCK_STAT_BROKEN) {
@@ -59,16 +58,16 @@ ssize_t DataTx::WriteV(const SocketPtr &sock, const struct iovec *iov, int iovcn
 
     if (UNLIKELY(iov == nullptr || iovcnt == 0)) {
         errno = EINVAL;
-        UBS_VLOG_ERR("WriteV invalid argument, fd: %d, ret: %d, errno: %d, errmsg: %s\n", fd_, -1, errno,
-                     Func::Error2Str(errno));
+        UBS_SLOG_ERR("WriteV rejected invalid arguments and returns -1/EINVAL; fix the iovec list before retrying. ( "
+                     << sock->LogInfo() << ", errno=" << errno << ", errmsg=" << Func::Error2Str(errno) << " )");
         PROF_END(CORE_WRITE, false);
         return -1;
     }
 
     if (UNLIKELY(sock->State() == SOCK_STAT_CLOSE)) {
         errno = EPIPE;
-        UBS_VLOG_ERR("WriteV socket is closed, fd: %d, ret: %d, errno: %d, errmsg: %s\n", fd_, -1, errno,
-                     Func::Error2Str(errno));
+        UBS_SLOG_ERR("WriteV saw a closed socket and returns -1/EPIPE; stop writing on this fd. ( "
+                     << sock->LogInfo() << ", errno=" << errno << ", errmsg=" << Func::Error2Str(errno) << " )");
         PROF_END(CORE_WRITE, false);
         return -1;
     }
@@ -76,7 +75,8 @@ ssize_t DataTx::WriteV(const SocketPtr &sock, const struct iovec *iov, int iovcn
     ssize_t result;
     if (UNLIKELY(tx_ops_ == nullptr)) {
         errno = ENOTCONN;
-        UBS_VLOG_ERR("data tx for socket(%d) not set tx_ops", fd_);
+        UBS_SLOG_ERR("WriteV found no tx ops, so the call returns -1/ENOTCONN; finish connection setup before writing. ( "
+                     << sock->LogInfo() << " )");
         result = -1;
     } else {
         result = tx_ops_->WriteV(sock, iov, iovcnt, flags);

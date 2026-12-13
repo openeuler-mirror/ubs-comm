@@ -25,7 +25,8 @@ public:
     virtual ~ConnectorOps() = default;
 
     // ======================== 主流程方法 ========================
-    // 阶段0：准备连接( TCP 辅助建链, 包括 TFO 发送 等 DoConnect 和 DoAccept 的前置操作)
+    // Phase 0: Prepare the connection (TCP-assisted link establishment, including the ub_sock_opt
+    // handshake prelude)
     virtual Result PrepareConnect(int new_fd, const struct sockaddr *address, socklen_t address_len,
                                   const SocketPtr &sock) = 0;
     // 阶段1：协商信息
@@ -44,10 +45,6 @@ protected:
     Result DoTcpConnect(int new_fd, const struct sockaddr *address, socklen_t address_len, const SocketPtr &sock);
 
     Result DoConnectViaHandshakeOpt(const SocketPtr &sock, const struct sockaddr *address, socklen_t address_len);
-
-    Result DoConnectViaTfo(const SocketPtr &sock, const struct sockaddr *address, socklen_t address_len);
-
-    virtual Result BuildTfoPayload(uint8_t *buf, int &buf_len, const SocketPtr &sock) = 0;
 
     int raw_fd_ = -1; // 传入 sock 的原生 socket fd
     DECLARE_REF_COUNT_VARIABLE;
@@ -68,8 +65,6 @@ public:
 
     ConnectorOpsPtr GetConnectorOps() const;
 
-    bool IsClient() const noexcept;
-
 private:
     int raw_fd_ = -1;   // 传入 sock 的原生 socket fd
     int event_fd_ = -1; // eventfd（通知上层可读）
@@ -79,10 +74,6 @@ private:
 ALWAYS_INLINE ConnectorOpsPtr Connector::GetConnectorOps() const
 {
     return connector_ops_;
-}
-ALWAYS_INLINE bool Connector::IsClient() const noexcept
-{
-    return connector_ops_->conn_info.type_fd == 1 ? true : false;
 }
 
 } // namespace ubs

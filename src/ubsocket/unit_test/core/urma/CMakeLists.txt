@@ -172,6 +172,23 @@ target_sources(urma_data_tx_test PRIVATE
         urma_data_tx_test.cpp
 )
 
+add_urma_test(urma_compose_test)
+target_include_directories(urma_compose_test PRIVATE
+        ${UBSOCKET_BASE_DIR}/csrc
+        ${UBSOCKET_BASE_DIR}/csrc/core
+        ${UBSOCKET_BASE_DIR}/csrc/common
+        ${UBSOCKET_BASE_DIR}/csrc/iobuf
+        ${UBSOCKET_BASE_DIR}/csrc/under_api
+        ${UBSOCKET_BASE_DIR}/csrc/under_api/urma
+        ${UBSOCKET_BASE_DIR}/include
+)
+target_link_libraries(urma_compose_test PRIVATE
+        ubsocket_static boundscheck mockcpp GTest::gtest_main pthread
+)
+target_sources(urma_compose_test PRIVATE
+        urma_compose_test.cpp
+)
+
 add_urma_test(urma_event_epoll_test)
 target_include_directories(urma_event_epoll_test PRIVATE
         ${UBSOCKET_BASE_DIR}/csrc
@@ -207,11 +224,15 @@ function(add_urma_full_test TARGET_NAME SOURCE_FILE)
 endfunction()
 
 add_urma_full_test(urma_context_pool_test urma_context_pool_test.cpp)
+add_urma_full_test(urma_jetty_path_pool_test urma_jetty_path_pool_test.cpp)
 add_urma_full_test(urma_poller_agg_test urma_poller_agg.cpp)
 add_urma_full_test(urma_backend_test urma_backend_test.cpp)
 add_urma_full_test(urma_io_buf_pool_test urma_io_buf_pool_test.cpp)
-add_urma_full_test(urma_poller_test urma_poller_test.cpp)
 add_urma_full_test(urma_wrapper_test urma_wrapper_test.cpp)
+add_urma_full_test(urma_fc_rx_credit_limiter_test urma_fc_rx_credit_limiter_test.cpp)
+add_urma_full_test(urma_fc_tx_credit_limiter_test urma_fc_tx_credit_limiter_test.cpp)
+add_urma_full_test(urma_fc_tx_credit_test urma_fc_tx_credit_test.cpp)
+add_urma_full_test(urma_periodic_manager_test urma_periodic_manager_test.cpp)
 
 
 add_urma_test(urma_socket_buf_test)
@@ -225,3 +246,5 @@ target_link_libraries(urma_socket_buf_test PRIVATE
 target_sources(urma_socket_buf_test PRIVATE
         urma_socket_buf_test.cpp
 )
+
+add_urma_full_test(urma_time_page_test urma_time_page_test.cpp)

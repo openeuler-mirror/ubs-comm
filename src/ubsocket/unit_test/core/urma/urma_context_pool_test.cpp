@@ -28,10 +28,6 @@ protected:
     void SetUp() override
     {
         savedDevName_ = UrmaSetting::UBS_DEV_NAME;
-        savedEidIndex_ = UrmaSetting::UBS_DEV_EID_INDEX;
-        savedPollerCount_ = UrmaSetting::UBS_POLLER_COUNT;
-        savedCqDepth_ = UrmaSetting::UBS_POLLER_CQ_DEPTH;
-        savedMode_ = UrmaSetting::UBS_EPOLL_MODE;
         UrmaSetting::UBS_DEV_NAME = "configured";
         UrmaDevice::ALL_DEVICES.clear();
         UrmaDevice::LOADED = true;
@@ -47,30 +43,36 @@ protected:
         context2_ = MakeRef<UrmaContext>(&raw_contexts_[1], device_, eid2);
         context1_->context_id_ = 1;
         context2_->context_id_ = 2;
+
+        /* 第二个 device 提供异 chip 的两个口，用于 4 位置场景。 */
+        device2_ = MakeRef<UrmaDevice>("udmac1", "", urma_device_attr_t{});
+        device2_->eid_list_ = {eid1, eid2};
+        context3_ = MakeRef<UrmaContext>(&raw_contexts_[2], device2_, eid1);
+        context4_ = MakeRef<UrmaContext>(&raw_contexts_[3], device2_, eid2);
+        context3_->context_id_ = 3;
+        context4_->context_id_ = 4;
     }
 
     void TearDown() override
     {
         UrmaDevice::ALL_DEVICES.clear();
+        context4_ = nullptr;
+        context3_ = nullptr;
         context2_ = nullptr;
         context1_ = nullptr;
+        device2_ = nullptr;
         device_ = nullptr;
         UrmaSetting::UBS_DEV_NAME = savedDevName_;
-        UrmaSetting::UBS_DEV_EID_INDEX = savedEidIndex_;
-        UrmaSetting::UBS_POLLER_COUNT = savedPollerCount_;
-        UrmaSetting::UBS_POLLER_CQ_DEPTH = savedCqDepth_;
-        UrmaSetting::UBS_EPOLL_MODE = savedMode_;
     }
 
-    urma_context_t raw_contexts_[2]{};
+    urma_context_t raw_contexts_[4]{};
     UrmaDevicePtr device_{nullptr};
+    UrmaDevicePtr device2_{nullptr};
     UrmaContextPtr context1_{nullptr};
     UrmaContextPtr context2_{nullptr};
+    UrmaContextPtr context3_{nullptr};
+    UrmaContextPtr context4_{nullptr};
     std::string savedDevName_;
-    uint32_t savedEidIndex_ = 0;
-    uint16_t savedPollerCount_ = 0;
-    uint32_t savedCqDepth_ = 0;
-    EpollHandleMode savedMode_ = THREAD_PER_CONNECTION;
 };
 
 TEST_F(UrmaContextPoolTest, AddGetClearAndLifecycle)
@@ -113,10 +115,10 @@ TEST_F(UrmaContextPoolTest, AutoAddEidIndexFiltersDeviceKinds)
     EXPECT_EQ(UBS_ERROR, pool.AutoAddEidIndex(false));
 }
 
-TEST_F(UrmaContextPoolTest, InitSortedContextsPrioritizesAffinityAndSkipsBadPorts)
+TEST_F(UrmaContextPoolTest, InitSortedContextsPrioritizesAffinityAndKeepsBadPorts)
 {
     UrmaContextPool pool;
-    pool.my_chip_id_ = 0;
+    pool.physical_cpu_id_ = 0;
     pool.contexts_[{"other0", 1}] = context2_;
     pool.contexts_[{"udmac0", 2}] = context1_;
     pool.InitSortedContexts();
@@ -127,51 +129,176 @@ TEST_F(UrmaContextPoolTest, InitSortedContextsPrioritizesAffinityAndSkipsBadPort
 
     context1_->RecordPortError(1);
     pool.InitSortedContexts();
-    ASSERT_EQ(1u, pool.SortedContexts().size());
-    EXPECT_EQ(context2_.Get(), pool.SortedContexts()[0].Get());
+    /* 坏口保留：列表下标是与对端共享的配对键，删掉会整体前移。 */
+    ASSERT_EQ(2u, pool.SortedContexts().size());
+    EXPECT_EQ(context1_.Get(), pool.SortedContexts()[0].Get());
+    EXPECT_EQ(context2_.Get(), pool.SortedContexts()[1].Get());
 }
 
-TEST_F(UrmaContextPoolTest, SelectContextHandlesHealthPolicyAndIndex)
+TEST_F(UrmaContextPoolTest, SelectPathRoundRobinWithinFirstUsableTier)
 {
     UrmaContextPool pool;
-    context1_->SetAffinity(true);
-    context2_->SetAffinity(false);
-    pool.sorted_contexts_ = {context1_, context2_};
-    UrmaContextHealthEntry health[2]{};
-    health[0].eid_index = 1;
-    health[1].eid_index = 2;
-    int32_t selected = -1;
-    EXPECT_EQ(context1_.Get(), pool.SelectContext(PSP_ROUND_ROBIN, &selected, health, 2).Get());
-    EXPECT_EQ(0, selected);
+    pool.physical_cpu_id_ = 0;
 
-    health[0].is_bad = true;
-    EXPECT_EQ(context2_.Get(), pool.SelectContext(PSP_RANDOM, &selected, health, 2).Get());
-    EXPECT_EQ(1, selected);
-    health[1].is_bad = true;
-    EXPECT_EQ(nullptr, pool.SelectContext(PSP_ROUND_ROBIN, &selected, health, 2).Get());
+    pool.contexts_by_index_[6] = context1_;
+    pool.contexts_by_index_[7] = context2_;
+
+    int32_t path_id = 0;
+    int32_t active_index = -1;
+    EXPECT_EQ(context1_.Get(), pool.SelectPath(0, 0, &path_id, &active_index).Get());
+    EXPECT_EQ(1, path_id);
+    EXPECT_EQ(6, active_index);
+    EXPECT_EQ(context2_.Get(), pool.SelectPath(0, 0, &path_id, &active_index).Get());
+    EXPECT_EQ(2, path_id);
+    EXPECT_EQ(7, active_index);
 }
 
-TEST_F(UrmaContextPoolTest, SelectContextRoundRobinAndInvalidPolicy)
+TEST_F(UrmaContextPoolTest, SelectPathRoundRobinIsIndependentPerPlane)
 {
     UrmaContextPool pool;
-    context1_->SetAffinity(true);
-    context2_->SetAffinity(true);
-    pool.sorted_contexts_ = {context1_, context2_};
-    UrmaContextHealthEntry health[2]{};
-    int32_t selected = -1;
-    EXPECT_EQ(context1_.Get(), pool.SelectContext(PSP_ROUND_ROBIN, &selected, health, 2).Get());
-    EXPECT_EQ(context2_.Get(), pool.SelectContext(PSP_ROUND_ROBIN, &selected, health, 2).Get());
-    EXPECT_EQ(nullptr, pool.SelectContext(PSP_COUNT, &selected, health, 2).Get());
+    pool.physical_cpu_id_ = 0;
+    pool.contexts_by_index_[6] = context1_; /* same path 1 and cross path 7 */
+    pool.contexts_by_index_[7] = context2_; /* same path 2 and cross path 8 */
+
+    int32_t path_id = 0;
+    int32_t active_index = -1;
+    pool.SelectPath(0, 0, &path_id, &active_index);
+    EXPECT_EQ(1, path_id);
+    pool.SelectPath(0, 1, &path_id, &active_index);
+    EXPECT_EQ(7, path_id);
+    pool.SelectPath(0, 0, &path_id, &active_index);
+    EXPECT_EQ(2, path_id);
+    pool.SelectPath(0, 1, &path_id, &active_index);
+    EXPECT_EQ(8, path_id);
 }
 
-TEST_F(UrmaContextPoolTest, SettingLoadEnvAppliesSupportedUrmaOptions)
+TEST_F(UrmaContextPoolTest, SelectPathSkipsPeerMaskAndReportsStats)
 {
-    const char *names[] = {"UBS_DEV_NAME", "UBS_DEV_EID_INDEX", "UBS_POLLER_COUNT", "UBS_POLLER_CQ_DEPTH",
-                           "UBS_EPOLL_MODE"};
-    const char *values[] = {"ut_dev", "17", "3", "8192", "1"};
-    std::string saved[5];
-    bool existed[5]{};
-    for (size_t i = 0; i < 5; ++i) {
+    UrmaContextPool pool;
+    pool.physical_cpu_id_ = 0;
+
+    pool.contexts_by_index_[6] = context1_;
+    pool.contexts_by_index_[7] = context2_;
+
+    int32_t path_id = 0;
+    int32_t active_index = -1;
+    PathSelectStats stats;
+    EXPECT_EQ(context2_.Get(), pool.SelectPath(0x01, 0, &path_id, &active_index, &stats).Get());
+    EXPECT_EQ(2, path_id);
+    EXPECT_EQ(7, active_index);
+    EXPECT_EQ(1U, stats.skipped_by_mask);
+
+    EXPECT_EQ(nullptr, pool.SelectPath(0xff, 0, &path_id, &active_index, &stats).Get());
+    EXPECT_EQ(0, path_id);
+    EXPECT_EQ(-1, active_index);
+    EXPECT_EQ(4U, stats.skipped_by_mask);
+}
+
+TEST_F(UrmaContextPoolTest, SelectPathSkipsMissingContexts)
+{
+    UrmaContextPool pool;
+    pool.physical_cpu_id_ = 0;
+
+    pool.contexts_by_index_[7] = context2_; /* path 1 has no context, path 2 is usable */
+
+    int32_t path_id = 0;
+    int32_t active_index = -1;
+    EXPECT_EQ(context2_.Get(), pool.SelectPath(0, 0, &path_id, &active_index).Get());
+    EXPECT_EQ(2, path_id);
+    EXPECT_EQ(7, active_index);
+
+    pool.contexts_by_index_[7] = nullptr;
+    EXPECT_EQ(nullptr, pool.SelectPath(0, 0, &path_id, &active_index).Get());
+    EXPECT_EQ(0, path_id);
+    EXPECT_EQ(-1, active_index);
+}
+
+TEST_F(UrmaContextPoolTest, SelectPathHardFiltersOtherPlane)
+{
+    UrmaContextPool pool;
+    pool.physical_cpu_id_ = 0;
+    pool.contexts_by_index_[6] = context1_; /* same-plane path 1 */
+
+    int32_t path_id = 0;
+    int32_t active_index = -1;
+    EXPECT_EQ(context1_.Get(), pool.SelectPath(0, 0, &path_id, &active_index).Get());
+    EXPECT_EQ(1, path_id);
+
+    pool.contexts_by_index_[6] = nullptr;
+    EXPECT_EQ(nullptr, pool.SelectPath(0, 0, &path_id, &active_index).Get());
+    EXPECT_EQ(0, path_id);
+    EXPECT_EQ(-1, active_index);
+
+    pool.contexts_by_index_[15] = context3_; /* cross-plane path 5 */
+    pool.physical_cpu_id_ = 1;
+    EXPECT_EQ(context3_.Get(), pool.SelectPath(0, 0, &path_id, &active_index).Get());
+    EXPECT_EQ(5, path_id);
+    EXPECT_EQ(15, active_index);
+}
+
+TEST_F(UrmaContextPoolTest, SelectPathRejectsUnknownClientCpu)
+{
+    UrmaContextPool pool;
+    pool.physical_cpu_id_ = 0;
+
+    pool.contexts_by_index_[6] = context1_;
+
+    int32_t path_id = 0;
+    int32_t active_index = -1;
+    EXPECT_EQ(nullptr, pool.SelectPath(0, -1, &path_id, &active_index).Get());
+    EXPECT_EQ(0, path_id);
+    EXPECT_EQ(-1, active_index);
+}
+
+TEST_F(UrmaContextPoolTest, PathIndicesUsesClientFrame)
+{
+    UrmaContextPool pool;
+
+    int32_t local_index = -1;
+    int32_t target_index = -1;
+    EXPECT_TRUE(pool.PathIndices(5, &local_index, &target_index));
+    EXPECT_EQ(6, local_index);
+    EXPECT_EQ(15, target_index);
+    EXPECT_TRUE(pool.PathIndices(8, &local_index, &target_index));
+    EXPECT_EQ(16, local_index);
+    EXPECT_EQ(7, target_index);
+    EXPECT_FALSE(pool.PathIndices(0, &local_index, &target_index));
+    EXPECT_FALSE(pool.PathIndices(9, &local_index, &target_index));
+}
+
+/* 亲和分组跨 device 生效(字典序靠后的同 chip device 提到最前);
+ * 全为异 chip 时游标初始化不能对空候选取模。 */
+TEST_F(UrmaContextPoolTest, InitSortedContextsGroupsAffinityWithoutEmptyModulo)
+{
+    UrmaContextPool pool;
+    pool.physical_cpu_id_ = 1; /* map 里 udmac0 在前, 但 udmac1 才是本 chip */
+    pool.contexts_[{"udmac0", 1}] = context1_;
+    pool.contexts_[{"udmac1", 2}] = context3_;
+    pool.InitSortedContexts();
+    ASSERT_EQ(2u, pool.SortedContexts().size());
+    EXPECT_EQ(context3_.Get(), pool.SortedContexts()[0].Get());
+    EXPECT_TRUE(context3_->IsAffinity());
+    EXPECT_FALSE(context1_->IsAffinity());
+
+    UrmaContextPool crossOnly;
+    crossOnly.physical_cpu_id_ = 3; /* 无 udmac3, 全部异 chip */
+    crossOnly.select_point_same_ = 7;
+    crossOnly.select_point_cross_ = 7;
+    crossOnly.contexts_[{"udmac0", 1}] = context1_;
+    crossOnly.contexts_[{"udmac1", 2}] = context2_;
+    crossOnly.InitSortedContexts();
+    EXPECT_FALSE(context1_->IsAffinity());
+    EXPECT_EQ(0u, crossOnly.select_point_same_); /* 无同 chip 候选时轮询游标重置为 0 */
+    EXPECT_EQ(0u, crossOnly.select_point_cross_);
+}
+
+TEST_F(UrmaContextPoolTest, SettingLoadEnvAppliesAllUrmaOptions)
+{
+    const char *names[] = {"UBS_DEV_NAME", "UBS_DEV_EID_INDEX", "UBS_POLLER_COUNT", "UBS_EPOLL_MODE"};
+    const char *values[] = {"ut_dev", "17", "3", "epoll"};
+    std::string saved[4];
+    bool existed[4]{};
+    for (size_t i = 0; i < 4; ++i) {
         const char *value = getenv(names[i]);
         existed[i] = value != nullptr;
         saved[i] = value == nullptr ? "" : value;
@@ -183,10 +310,9 @@ TEST_F(UrmaContextPoolTest, SettingLoadEnvAppliesSupportedUrmaOptions)
     EXPECT_EQ("ut_dev", UrmaSetting::UBS_DEV_NAME);
     EXPECT_EQ(17u, UrmaSetting::UBS_DEV_EID_INDEX);
     EXPECT_EQ(3u, UrmaSetting::UBS_POLLER_COUNT);
-    EXPECT_EQ(8192u, UrmaSetting::UBS_POLLER_CQ_DEPTH);
-    EXPECT_EQ(DISPATCHER_THREAD_POOL, UrmaSetting::UBS_EPOLL_MODE);
+    EXPECT_EQ(EPOLL, UrmaSetting::UBS_EPOLL_MODE);
 
-    for (size_t i = 0; i < 5; ++i) {
+    for (size_t i = 0; i < 4; ++i) {
         if (existed[i]) {
             setenv(names[i], saved[i].c_str(), 1);
         } else {

@@ -15,7 +15,7 @@
 #include "common/ubsocket_common_includes.h"
 #include "common/ubsocket_errno.h"
 #include "common/ubsocket_mpsc_ring_queue.h"
-#include "urma_data_rx_ops.h"
+#include "tx_rx/urma_data_rx_ops.h"
 #include "urma_setting.h"
 #include "urma_socket.h"
 #include "urma_socket_types.h"
@@ -33,9 +33,9 @@ namespace {
 UrmaHandleModeCaps CapsOf(EpollHandleMode mode) noexcept
 {
     switch (mode) {
-        case DISPATCHER_THREAD_POOL:
+        case EPOLL:
             return {false, true};
-        case THREAD_PER_CONNECTION:
+        case POLLER:
         default:
             return {true, false};
     }
@@ -48,7 +48,7 @@ UrmaHandleModeCaps UrmaHandleModeCapsNow() noexcept
 }
 
 /*
- * THREAD_PER_CONNECTION: the poller thread (CQE side) processes each event immediately and the
+ * POLLER: the poller thread (CQE side) processes each event immediately and the
  * connection's own epoll thread wakes on the eventfd. No deferred queue exists.
  */
 class InlineRxDispatcher final : public UrmaRxDispatcher {
@@ -64,7 +64,25 @@ public:
         return ops.ProcessDataReadFinished(sock, seq_no);
     }
 
+    Result HandlePoolDataReached(UrmaRxOps &ops, const SocketPtr &sock, ReceiverCRContext recv_ctx,
+                                 uint64_t write_imm) noexcept override
+    {
+        const WriteImmData imm{write_imm};
+        bool reposted = false;
+        if (imm.ubsocket.opcode == WRITE_IN_BAND) {
+            /* Poller-side immediate repost: the received page can then be handed to the reader as a Block. */
+            reposted = ops.TryRepostPoolPage(recv_ctx);
+        }
+        return ops.ProcessDataReachedPool(sock, recv_ctx, write_imm, reposted);
+    }
+
     void DrainEvents(UrmaRxOps &ops, const SocketPtr &sock) noexcept override
+    {
+        (void)ops;
+        (void)sock;
+    }
+
+    void DiscardPending(UrmaRxOps &ops, const SocketPtr &sock) noexcept override
     {
         (void)ops;
         (void)sock;
@@ -72,12 +90,12 @@ public:
 };
 
 /*
- * DISPATCHER_THREAD_POOL: the poller (epoll_wait thread) only pushes the event and wakes the
+ * EPOLL: the poller (epoll_wait thread) only pushes the event and wakes the
  * read side; the real slot/QP progression happens when ReadV drains the queue. This keeps a
  * single executor per connection (see UrmaRxDispatcher).
  *
  * Invariant: the queue depth (QUEUE_CAPACITY = 1024) must exceed the max in-flight messages per
- * connection (~ send_buf capacity / URMA_SND_BUFF_ALLOC_UNIT; default 128KB -> <=128; the sender
+ * connection (~ send_buf capacity / UrmaSetting::URMA_SND_BUFF_ALLOC_UNIT; default 128KB -> <=128; the sender
  * does not keep allocating send_buf before it receives an ACK), so a Push failure is unreachable
  * under the default configuration. If it ever happens it is treated as a connection-level
  * internal error: log and drop, returning UBS_ERROR — never fall back to inline processing on
@@ -94,9 +112,31 @@ public:
         (void)ops;
         (void)seq_no;
         EnsureQueue();
-        auto command = EpollDispatchCommandUnion::MakeDataReached(static_cast<uint32_t>(write_imm));
+        auto command = EpollDispatchCommandUnion::MakeDataReached(write_imm);
         if (UNLIKELY(!queue_->Push(command.value))) {
             LogQueueFull(sock, command.Type());
+            return UBS_ERROR;
+        }
+        static_cast<UrmaSocket *>(sock.Get())->NotifySocketReadable();
+        return UBS_DEFERRED;
+    }
+
+    Result HandlePoolDataReached(UrmaRxOps &ops, const SocketPtr &sock, ReceiverCRContext recv_ctx,
+                                 uint64_t write_imm) noexcept override
+    {
+        EnsureQueue();
+        const WriteImmData imm{write_imm};
+        bool reposted = false;
+        if (imm.ubsocket.opcode == WRITE_IN_BAND) {
+            /* Poller-side immediate repost: the received page becomes ours, carried to the reader. */
+            reposted = ops.TryRepostPoolPage(recv_ctx);
+        }
+        auto command = EpollDispatchCommandUnion::MakeDataReachedPool(recv_ctx, reposted);
+        if (UNLIKELY(!queue_->Push(command.value))) {
+            LogQueueFull(sock, command.Type());
+            /* The queued event owns the recv page reference: dropping it without returning the
+             * page leaks arena capacity. A reposted page is ours, so free it instead of reposting. */
+            ops.DiscardPoolRecv(recv_ctx, reposted);
             return UBS_ERROR;
         }
         static_cast<UrmaSocket *>(sock.Get())->NotifySocketReadable();
@@ -129,13 +169,36 @@ public:
         while ((count = queue_->MultiPop(events, BATCH_SIZE)) > 0) {
             for (auto i = 0U; i < count; i++) {
                 EpollDispatchCommandUnion command{events[i]};
-                if (command.Type() == EpollDispatchCommandType::DATA_REACHED) {
+                if (command.Type() == EpollDispatchCommandType::DATA_REACHED_POOL) {
+                    ops.ProcessDataReachedPool(sock, command.RecvCtx(), 0, command.PoolReposted());
+                } else if (command.Type() == EpollDispatchCommandType::DATA_REACHED) {
                     WriteImmData imm_data{command.ImmData()};
-                    auto recv_offset = imm_data.ubsocket.buffer_offset * UrmaSetting::UBS_SND_BUFF_ALLOC_UNIT;
+                    auto recv_offset = imm_data.ubsocket.buffer_offset * UrmaSetting::URMA_SND_BUFF_ALLOC_UNIT;
                     auto req = reinterpret_cast<UrmaCtrlMessage *>(urma_sock->recv_buf_addr_ + recv_offset);
                     ops.ProcessDataReached(sock, req->head.sequence_no, imm_data.data);
                 } else if (command.Type() == EpollDispatchCommandType::DATA_READ_FINISHED) {
                     ops.ProcessDataReadFinished(sock, command.SeqNo());
+                }
+            }
+        }
+        /* 事件排空后推进本连接因信用耗尽而停驻的 READ 链 (EPOLL 模式由读线程执行)。 */
+        ops.FcDrainParkedReads(sock);
+    }
+
+    void DiscardPending(UrmaRxOps &ops, const SocketPtr &sock) noexcept override
+    {
+        (void)sock;
+        if (UNLIKELY(queue_ == nullptr)) {
+            return;
+        }
+        constexpr uint64_t BATCH_SIZE = 64;
+        uint64_t events[BATCH_SIZE];
+        uint64_t count;
+        while ((count = queue_->MultiPop(events, BATCH_SIZE)) > 0) {
+            for (auto i = 0U; i < count; i++) {
+                EpollDispatchCommandUnion command{events[i]};
+                if (command.Type() == EpollDispatchCommandType::DATA_REACHED_POOL) {
+                    ops.DiscardPoolRecv(command.RecvCtx(), command.PoolReposted());
                 }
             }
         }
@@ -152,7 +215,7 @@ private:
     ALWAYS_INLINE void LogQueueFull(const SocketPtr &sock, EpollDispatchCommandType type) const noexcept
     {
         UBS_VLOG_ERR("fd(%d) dispatch queue full(type=%d), drop. queue depth(%llu) must exceed max in-flight "
-                     "(~ send_buf / URMA_SND_BUFF_ALLOC_UNIT), treat as internal error",
+                     "(~ send_buf / UrmaSetting::URMA_SND_BUFF_ALLOC_UNIT), treat as internal error",
                      sock->Fd(), static_cast<int>(type), static_cast<unsigned long long>(QUEUE_CAPACITY));
     }
 

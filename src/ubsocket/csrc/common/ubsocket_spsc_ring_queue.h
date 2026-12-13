@@ -21,9 +21,9 @@ namespace ubs {
 template <class T>
 class SPSCRingQueue {
 public:
-    explicit SPSCRingQueue(uint64_t capacity) : buffer_(capacity), capacity_(capacity), mask_(capacity - 1UL)
+    explicit SPSCRingQueue(uint64_t capacity) : buffer_(capacity), capacity_(capacity), mask_(capacity > 0 ? capacity - 1UL : 0UL)
     {
-        if ((capacity & (capacity - 1)) != 0) {
+        if (capacity == 0 || (capacity & (capacity - 1)) != 0) {
             throw std::invalid_argument(std::string("input capacity invalid: ").append(std::to_string(capacity)));
         }
     }

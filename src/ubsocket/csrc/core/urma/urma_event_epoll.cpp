@@ -10,8 +10,9 @@
  */
 #include "urma_event_epoll.h"
 #include "common/ubsocket_common_includes.h"
-#include "urma_data_rx_ops.h"
+#include "tx_rx/urma_data_rx_ops.h"
 #include "urma_event_dispatch.h"
+#include "under_api/dl_libc_api.h"
 
 namespace ock {
 namespace ubs {
@@ -39,9 +40,26 @@ public:
 private:
     UrmaEventPoll *prev_;
 };
+
+/*
+ * GetItem + fd 一致性校验: 槽位索引与对象内记录的 fd 必须一致。
+ * fd 复用/对象错配时拒绝使用, 避免对失效对象做虚调用, 或把事件注册到错误连接上。
+ */
+SocketPtr GetSocketChecked(int fd)
+{
+    SocketPtr sock = ArraySet<Socket>::GetInstance().GetItem(fd);
+    if (UNLIKELY(sock.Get() != nullptr && sock->Fd() != fd)) {
+        UBS_VLOG_ERR("urma event poll socket lookup mismatch, index fd: %d, object fd: %d\n", fd, sock->Fd());
+        return SocketPtr();
+    }
+    return sock;
+}
 } // namespace
 
-UrmaEventPoll::UrmaEventPoll(int epoll_fd) noexcept : EventPoll(epoll_fd), dispatch_caps_(UrmaHandleModeCapsNow()) {}
+UrmaEventPoll::UrmaEventPoll(int epoll_fd) noexcept : EventPoll(epoll_fd), dispatch_caps_(UrmaHandleModeCapsNow())
+{
+    socket_data_.reserve(EPOLL_MAP_INITIAL_CAPACITY);
+}
 
 Result UrmaEventPoll::Init() noexcept
 {
@@ -105,7 +123,7 @@ Result UrmaEventPoll::Init() noexcept
         event_data->event.data.ptr = iter.second.Get();
         raw_event.events = EPOLLIN;
         raw_event.data.ptr = event_data;
-        auto ret = epoll_ctl(epoll_fd_, EPOLL_CTL_ADD, fd, &raw_event);
+        auto ret = LibcApi::epoll_ctl(epoll_fd_, EPOLL_CTL_ADD, fd, &raw_event);
         if (UNLIKELY(ret != 0)) {
             delete event_data;
             UBS_VLOG_ERR("urma epoll(%d) add JFCE fd(%d) failed: %s", epoll_fd_, fd, strerror(errno));
@@ -144,14 +162,14 @@ void UrmaEventPoll::UnbindReadableNotifiers() noexcept
      * The poll is going away: sockets still registered here keep a readable_notifier_ hook that
      * points at this object, so detach it to avoid a dangling call on a later NotifySocketReadable.
      */
-    Locker lock(mutex_);
+    ReadLocker lock(data_lock_);
     for (auto &it : socket_data_) {
         auto *event_data = it.second;
         if (UNLIKELY(event_data == nullptr || event_data->event_type != EPOLL_EVENT_UB_SOCKET_IN)) {
             continue;
         }
-        auto sock = ArraySet<Socket>::GetInstance().GetItem(event_data->socket_fd);
-        if (UNLIKELY(sock == nullptr || sock->Type() != SocketType::SOCK_TYPE_URMA)) {
+        auto sock = GetSocketChecked(event_data->socket_fd);
+        if (UNLIKELY(sock == nullptr || sock->Type() != SocketProtocol::URMA)) {
             continue;
         }
         auto urma_sock = RefStaticCastToRaw<UrmaSocket>(sock);
@@ -165,6 +183,17 @@ void UrmaEventPoll::OnSocketClosed(int fd)
 {
     /* 内核侧随 fd/event_fd_ 关闭自动注销, 此处仅清用户态 socket_data_; */
     (void)RemoveSocketEventData(fd);
+}
+
+bool UrmaEventPoll::GetRegisteredEvent(int fd, struct epoll_event &out)
+{
+    ReadLocker lock(data_lock_);
+    auto pos = socket_data_.find(fd);
+    if (UNLIKELY(pos == socket_data_.end())) {
+        return false;
+    }
+    out = pos->second->event; /* 锁内拷贝: EpollEvent 在 close 时会被回收复用 */
+    return true;
 }
 
 int UrmaEventPoll::EpollCtl(int op, int fd, struct epoll_event *event)
@@ -230,7 +259,9 @@ int UrmaEventPoll::EpollWait(struct epoll_event *events, int maxevents, int time
         }
     } else {
         /* 先吐出上次 JFCE 内联产出、未放下的可读 socket 事件(不阻塞) */
+        PROF_START(__URMA_EPOLL_DRAIN_PENDING);
         out = DrainPendingReadable(events, static_cast<uint32_t>(maxevents));
+        PROF_END(__URMA_EPOLL_DRAIN_PENDING, true);
         if (out > 0) {
             return static_cast<int>(out);
         }
@@ -239,10 +270,12 @@ int UrmaEventPoll::EpollWait(struct epoll_event *events, int maxevents, int time
     ActiveEventPollGuard guard(this);
     uint64_t event_read_val;
     UBS_VLOG_TRACE("urma epoll wait(epfd=%d, max=%d, timeout=%d) start...", epoll_fd_, maxevents, timeout);
-    int ret = epoll_wait(epoll_fd_, events, maxevents, timeout);
+    int ret = LibcApi::epoll_wait(epoll_fd_, events, maxevents, timeout);
     if (UNLIKELY(ret < 0)) {
         return ret;
     }
+    WakeupTablePtr wakeups;
+    bool wakeups_loaded = false;
     PROF_START(__URMA_DEAL_EPOLL_EVENT);
     for (auto i = 0; i < ret && i < maxevents; ++i) {
         auto event_data = static_cast<EpollEvent *>(events[i].data.ptr);
@@ -251,11 +284,20 @@ int UrmaEventPoll::EpollWait(struct epoll_event *events, int maxevents, int time
             continue;
         }
 
-        /* 异步 accept 唤醒事件: 需放回出参数组, 供上层处理 (处理到事件槽位) */
-        if (ready_event_ != nullptr && event_data == ready_event_ && wakeup_callback_ != nullptr) {
-            if (out < static_cast<uint32_t>(maxevents)) {
-                auto processed = wakeup_callback_(events + out, maxevents - static_cast<int>(out), socket_data_);
-                out += static_cast<uint32_t>(processed > 0 ? processed : 0);
+        if (UNLIKELY(event_data->event_type == EPOLL_EVENT_ACCEPT_WAKEUP)) {
+            if (out >= static_cast<uint32_t>(maxevents)) {
+                continue;
+            }
+            if (!wakeups_loaded) {
+                wakeups = LoadWakeupTable();
+                wakeups_loaded = true;
+            }
+            if (wakeups != nullptr) {
+                const auto wakeup_cb = FindWakeup(*wakeups, event_data);
+                if (wakeup_cb != nullptr && *wakeup_cb) {
+                    auto processed = (*wakeup_cb)(this, events + out, maxevents - static_cast<int>(out));
+                    out += static_cast<uint32_t>(processed > 0 ? processed : 0);
+                }
             }
             continue;
         }
@@ -281,40 +323,46 @@ int UrmaEventPoll::EpollWait(struct epoll_event *events, int maxevents, int time
         }
 
         /* 常规 urma socket eventfd 事件(如 EPOLLOUT / 跨线程通知), 与原有处理一致 */
-        auto sock = ArraySet<Socket>::GetInstance().GetItem(event_data->socket_fd);
-        if (UNLIKELY(sock == nullptr || sock->Type() == SocketType::SOCK_TYPE_TCP)) {
-            UBS_VLOG_ERR("event wait wake up socket(%d) invalid.", event_data->socket_fd);
+        auto sock = GetSocketChecked(event_data->socket_fd);
+        if (UNLIKELY(sock == nullptr || sock->Type() == SocketProtocol::TCP)) {
+            UBS_VLOG_DEBUG("event wait wake up socket(%d) invalid.", event_data->socket_fd);
             continue;
         }
 
         auto urma_sock = RefStaticCastToRaw<UrmaSocket>(sock);
-        uint32_t reach = urma_sock->GetReachEpollEvents();
+        /* Drain the token before taking events, so later notifications remain for the next wait. */
+        readable_events_.ClearPending(event_data->socket_fd);
+        eventfd_read(urma_sock->event_fd_, &event_read_val);
+
+        const uint32_t interestEvents = event_data->event.events;
+        const bool oneshotDisabled = event_data->oneshot_disabled.load(std::memory_order_acquire);
+        const uint32_t closedMask = EPOLLHUP | EPOLLRDHUP;
+        uint32_t reach;
+        if (!oneshotDisabled && (interestEvents & (EPOLLET | EPOLLONESHOT)) != 0) {
+            /* Take and clear in one RMW; a concurrent notification is either returned or left pending. */
+            reach = urma_sock->FetchAndReachEpollEvents(interestEvents & ~closedMask);
+        } else {
+            /* LT and disabled ONESHOT retain their reachability bits. */
+            reach = urma_sock->GetReachEpollEvents();
+        }
         /* Closed state (HUP|RDHUP) reported unconditionally regardless of user interest, aligning with kernel semantics */
-        uint32_t closed_bits = reach & (EPOLLHUP | EPOLLRDHUP);
-        uint32_t reported = (reach & event_data->event.events) | closed_bits;
-        if (event_data->oneshot_disabled.load(std::memory_order_acquire)) {
+        uint32_t closed_bits = reach & closedMask;
+        uint32_t reported = (reach & interestEvents) | closed_bits;
+        if (oneshotDisabled) {
             /* ONESHOT disabled period: reachability bits preserved, token consumed (prevent busy polling), but no events reported */
             reported = 0;
         }
         events[out].events = reported;
         events[out].data = event_data->event.data;
-        UBS_VLOG_TRACE("urma epoll(%d) urma socket event(evt=0x%x, data=%lx)", epoll_fd_, events[out].events,
-                       events[out].data.u64);
-        /* The kernel eventfd path already delivers this fd: clear pending to avoid a duplicate. */
-        readable_events_.ClearPending(event_data->socket_fd);
-        eventfd_read(urma_sock->event_fd_, &event_read_val);
-        if (event_data->oneshot_disabled.load(std::memory_order_relaxed)) {
-            /* Disabled period: do not touch reachability bits (including HUP persistent bit), wait for MOD re-arm to refill and report */
-        } else if (reported != 0 && (event_data->event.events & EPOLLONESHOT) != 0) {
-            /* ONESHOT triggered: report once then disable, do not rewrite eventfd (align with kernel: no more wakeups before re-arm);
-             * clear normal bits but preserve closed_bits terminal state for immediate re-check after re-arm */
-            event_data->oneshot_disabled.store(true, std::memory_order_release);
-            urma_sock->FetchAndReachEpollEvents(reported & ~closed_bits);
-        } else if (reported != 0) {
-            if ((event_data->event.events & EPOLLET) != 0) {
-                /* ET: event reported and consumed, clear bits to avoid duplicate notification */
-                urma_sock->FetchAndReachEpollEvents(reported);
-            } else {
+        UBS_VLOG_TRACE("urma_epoll_wakeup epfd=%d fd=%d eventfd=%d conn_id=%lu reach_events=0x%x "
+                       "interest_events=0x%x reported_events=0x%x data=%lx",
+                       epoll_fd_, event_data->socket_fd, urma_sock->event_fd_, urma_sock->GetConnId(), reach,
+                       interestEvents, reported, events[out].data.u64);
+        if (reported != 0) {
+            if ((interestEvents & EPOLLONESHOT) != 0) {
+                /* Normal bits were already consumed atomically; preserve closed bits for MOD re-arm. */
+                event_data->oneshot_disabled.store(true, std::memory_order_release);
+            } else if ((interestEvents & EPOLLET) == 0) {
                 /* LT: preserve reachability and rewrite eventfd for continuous wakeup until
                  * data plane clears bits and "reported == 0" terminates naturally */
                 eventfd_write(urma_sock->event_fd_, 1);
@@ -361,20 +409,20 @@ bool UrmaEventPoll::RecordReadableSocket(UrmaSocket *urma_sock)
 {
     auto fd = urma_sock->Fd();
 
-    EpollEvent *event_data = nullptr;
+    struct epoll_event registered {};
     {
-        Locker lock(mutex_);
+        ReadLocker lock(data_lock_);
         auto pos = socket_data_.find(fd);
         if (UNLIKELY(pos == socket_data_.end())) {
             /* socket is not registered on this epoll yet; fall back to the eventfd path */
             return false;
         }
-        event_data = pos->second;
+        registered = pos->second->event; /* 读锁内拷贝, 避免锁外读 event_data */
     }
 
     struct epoll_event ev {};
-    ev.events = urma_sock->GetReachEpollEvents() & event_data->event.events;
-    ev.data = event_data->event.data;
+    ev.events = urma_sock->GetReachEpollEvents() & registered.events;
+    ev.data = registered.data;
     if (UNLIKELY((ev.events & EPOLLIN) == 0)) {
         /* the app registered without EPOLLIN: do not produce a readable event */
         return false;
@@ -391,7 +439,7 @@ bool UrmaEventPoll::RecordReadableSocket(UrmaSocket *urma_sock)
 uint32_t UrmaEventPoll::DrainPendingReadable(struct epoll_event *events, uint32_t maxevents)
 {
     return readable_events_.Drain(events, maxevents, [this](int fd) {
-        Locker lock(mutex_);
+        ReadLocker lock(data_lock_);
         return socket_data_.find(fd) != socket_data_.end();
     });
 }
@@ -421,13 +469,23 @@ int UrmaEventPoll::EpollCtlAdd(int fd, struct epoll_event *event)
 
     UBS_VLOG_TRACE("urma epoll(%d) add(fd=%d, event=0x%x, data=%lx)", epoll_fd_, fd, event->events, event->data);
 
-    auto sock = ArraySet<Socket>::GetInstance().GetItem(fd);
-    /* 建链中（异步 connect）：最终类型未定，先记录应用 events/data，待收尾按最终类型注册（延迟注册） */
-    if (sock != nullptr && sock->State() == SOCK_STAT_CONNECTING) {
+    auto sock = GetSocketChecked(fd);
+    /* 建链未收尾（含 connect 之前）：最终类型未定，先记录应用 events/data，待收尾按最终类型注册 */
+    if (sock != nullptr) {
         auto sockBase = RefStaticCastToRaw<SocketBase>(sock);
-        if (sockBase != nullptr) {
-            sockBase->DeferEpollAdd(this, event->events, event->data);
-            return 0;
+        if (sockBase != nullptr && sockBase->PendingConnectSock()) {
+            /* 延迟注册是"成功返回 0"，必须原样归还调用方 errno：非阻塞 connect 的调用方
+             * （gRPC 在 connect 返回 EINPROGRESS 后紧跟 epoll_ctl(ADD)）依赖 errno 仍为
+             * EINPROGRESS 判断建链是否在进行，成功路径改写 errno 会被其误判为立即连接失败。 */
+            const int savedErrno = errno;
+            if (sockBase->DeferEpollAdd(this, event->events, event->data)) {
+                errno = savedErrno;
+                return 0;
+            }
+            if (errno == EEXIST) {
+                return -1;
+            }
+            errno = savedErrno;
         }
     }
 
@@ -437,7 +495,7 @@ int UrmaEventPoll::EpollCtlAdd(int fd, struct epoll_event *event)
         return -1;
     }
 
-    if (UNLIKELY(sock == nullptr || sock->Type() == SocketType::SOCK_TYPE_TCP || !sock->IsBindRemote())) {
+    if (UNLIKELY(sock == nullptr || sock->Type() == SocketProtocol::TCP || !sock->IsBindRemote())) {
         return AddRawSocketEvent(fd, event);
     }
 
@@ -447,7 +505,6 @@ int UrmaEventPoll::EpollCtlAdd(int fd, struct epoll_event *event)
         return ret;
     }
 
-    urma_sock->SetAddedEpollFd(nullptr, event->data);
     urma_sock->SetEvents(event->events);
     uint32_t notify_events = 0;
     if ((event->events & EPOLLOUT) && urma_sock->ExchangeWritableReady(false)) {
@@ -472,17 +529,17 @@ int UrmaEventPoll::EpollCtlMod(int fd, struct epoll_event *event)
     }
 
     UBS_VLOG_TRACE("urma epoll(%d) mod(fd=%d, event=0x%x, data=%lx)", epoll_fd_, fd, event->events, event->data);
-    auto sock = ArraySet<Socket>::GetInstance().GetItem(fd);
-    /* 建链中：仅更新延迟注册的 events/data，不碰内核（尚未注册） */
-    if (sock != nullptr && sock->State() == SOCK_STAT_CONNECTING) {
+    auto sock = GetSocketChecked(fd);
+    /* 建链未收尾（含 connect 之前）：仅更新延迟注册的 events/data，不碰内核（尚未注册） */
+    if (sock != nullptr) {
         auto sockBase = RefStaticCastToRaw<SocketBase>(sock);
-        if (sockBase != nullptr) {
+        if (sockBase != nullptr && sockBase->PendingConnectSock()) {
             sockBase->UpdatePendingEpoll(event->events, event->data);
             return 0;
         }
     }
 
-    if (UNLIKELY(sock == nullptr || sock->Type() == SocketType::SOCK_TYPE_TCP || !sock->IsBindRemote())) {
+    if (UNLIKELY(sock == nullptr || sock->Type() == SocketProtocol::TCP || !sock->IsBindRemote())) {
         return ModRawSocketEvent(fd, event);
     }
 
@@ -493,7 +550,6 @@ int UrmaEventPoll::EpollCtlMod(int fd, struct epoll_event *event)
     }
 
     urma_sock->SetEvents(event->events);
-    urma_sock->SetEpollData(event->data);
     uint32_t notify_events = 0;
     if ((event->events & EPOLLOUT) && urma_sock->ExchangeWritableReady(false)) {
         notify_events |= EPOLLOUT;
@@ -526,11 +582,12 @@ int UrmaEventPoll::EpollCtlDel(int fd)
     }
 
     UBS_VLOG_TRACE("urma epoll(%d) del(fd=%d)", epoll_fd_, fd);
-    auto sock = ArraySet<Socket>::GetInstance().GetItem(fd);
-    /* 建链中：本就没注册内核，仅清空延迟注册的 pending（不能走 IsSocketEventDataExist 的 ENOENT 分支） */
-    if (sock != nullptr && sock->State() == SOCK_STAT_CONNECTING) {
+    auto sock = GetSocketChecked(fd);
+    /* 建链未收尾（含 connect 之前）：本就没注册内核，仅清空延迟注册的 pending
+     *（不能走 IsSocketEventDataExist 的 ENOENT 分支） */
+    if (sock != nullptr) {
         auto sockBase = RefStaticCastToRaw<SocketBase>(sock);
-        if (sockBase != nullptr) {
+        if (sockBase != nullptr && sockBase->PendingConnectSock()) {
             sockBase->ClearPendingEpoll();
             return 0;
         }
@@ -538,7 +595,7 @@ int UrmaEventPoll::EpollCtlDel(int fd)
 
     /* May run on another thread: ForgetFd clears only the pending mark; the drain drops the entry as stale. */
     readable_events_.ForgetFd(fd);
-    if (UNLIKELY(sock == nullptr || sock->Type() == SocketType::SOCK_TYPE_TCP || !sock->IsBindRemote())) {
+    if (UNLIKELY(sock == nullptr || sock->Type() == SocketProtocol::TCP || !sock->IsBindRemote())) {
         UBS_VLOG_DEBUG("sock is nullptr for origin sock, socket: %d", fd);
         return DelRawSocketEvent(fd);
     }
@@ -550,7 +607,6 @@ int UrmaEventPoll::EpollCtlDel(int fd)
     }
 
     urma_sock->SetEvents(0);
-    urma_sock->SetEpollData({});
     return 0;
 }
 
@@ -565,7 +621,7 @@ int UrmaEventPoll::AddRawSocketEvent(int fd, struct epoll_event *event)
 
     raw_event.events = event->events;
     raw_event.data.ptr = event_data;
-    auto ret = epoll_ctl(epoll_fd_, EPOLL_CTL_ADD, fd, &raw_event);
+    auto ret = LibcApi::epoll_ctl(epoll_fd_, EPOLL_CTL_ADD, fd, &raw_event);
     if (UNLIKELY(ret < 0)) {
         UBS_VLOG_ERR("urma_event_poll add pure event for socket fd: %d failed: %d : %s\n", fd, errno, strerror(errno));
         delete event_data;
@@ -574,7 +630,7 @@ int UrmaEventPoll::AddRawSocketEvent(int fd, struct epoll_event *event)
 
     if (UNLIKELY(!InsertSocketEventData(fd, event_data))) {
         UBS_VLOG_ERR("urma_event_poll add pure event for socket fd: %d insert event data failed\n", fd);
-        epoll_ctl(epoll_fd_, EPOLL_CTL_DEL, fd, nullptr);
+        LibcApi::epoll_ctl(epoll_fd_, EPOLL_CTL_DEL, fd, nullptr);
         delete event_data;
         return -1;
     }
@@ -594,7 +650,7 @@ int UrmaEventPoll::ModRawSocketEvent(int fd, struct epoll_event *event)
     struct epoll_event raw_event {};
     raw_event.events = event->events;
     raw_event.data.ptr = event_data;
-    auto ret = epoll_ctl(epoll_fd_, EPOLL_CTL_MOD, fd, &raw_event);
+    auto ret = LibcApi::epoll_ctl(epoll_fd_, EPOLL_CTL_MOD, fd, &raw_event);
     if (UNLIKELY(ret < 0)) {
         UBS_VLOG_ERR("urma_event_poll EpollCtlMod(socket:%d) failed: %d : %s\n", fd, errno, strerror(errno));
         return -1;
@@ -610,7 +666,7 @@ int UrmaEventPoll::DelRawSocketEvent(int fd)
         errno = ENOENT;
         return -1;
     }
-    auto ret = epoll_ctl(epoll_fd_, EPOLL_CTL_DEL, fd, nullptr);
+    auto ret = LibcApi::epoll_ctl(epoll_fd_, EPOLL_CTL_DEL, fd, nullptr);
     if (UNLIKELY(ret < 0)) {
         UBS_VLOG_ERR("urma_event_poll del pure event for socket: %d failed: %d : %s\n", fd, errno, strerror(errno));
         return -1;
@@ -633,7 +689,7 @@ int UrmaEventPoll::AddUrmaSocketEvent(UrmaSocketPtr &socket, struct epoll_event 
     raw_event.data.ptr = event_data;
     UBS_VLOG_TRACE("real epoll(%d) add(fd=%d, event=0x%x, data=%lx)", epoll_fd_, socket->event_fd_, raw_event.events,
                    raw_event.data);
-    auto ret = epoll_ctl(epoll_fd_, EPOLL_CTL_ADD, socket->event_fd_, &raw_event);
+    auto ret = LibcApi::epoll_ctl(epoll_fd_, EPOLL_CTL_ADD, socket->event_fd_, &raw_event);
     if (UNLIKELY(ret < 0)) {
         UBS_VLOG_ERR("urma_event_poll add pure event for socket fd: %d, event fd: %d failed: %d : %s",
                      socket->raw_socket_, socket->event_fd_, errno, strerror(errno));
@@ -644,7 +700,7 @@ int UrmaEventPoll::AddUrmaSocketEvent(UrmaSocketPtr &socket, struct epoll_event 
     if (UNLIKELY(!InsertSocketEventData(socket->raw_socket_, event_data))) {
         UBS_VLOG_ERR("urma_event_poll add pure event for socket fd: %d, event fd: %d insert event data failed",
                      socket->raw_socket_, socket->event_fd_);
-        epoll_ctl(epoll_fd_, EPOLL_CTL_DEL, socket->event_fd_, nullptr);
+        LibcApi::epoll_ctl(epoll_fd_, EPOLL_CTL_DEL, socket->event_fd_, nullptr);
         delete event_data;
         return -1;
     }
@@ -671,7 +727,7 @@ int UrmaEventPoll::ModUrmaSocketEvent(UrmaSocketPtr &socket, struct epoll_event 
     event_data->event = *event;
     UBS_VLOG_TRACE("real epoll(%d) mod(fd=%d, event=0x%x, data=%lx)", epoll_fd_, socket->event_fd_, raw_event.events,
                    raw_event.data);
-    auto ret = epoll_ctl(epoll_fd_, EPOLL_CTL_MOD, socket->event_fd_, &raw_event);
+    auto ret = LibcApi::epoll_ctl(epoll_fd_, EPOLL_CTL_MOD, socket->event_fd_, &raw_event);
     if (UNLIKELY(ret < 0)) {
         UBS_VLOG_ERR("urma_event_poll EpollCtlMod(socket:%d, event fd: %d) failed: %d : %s\n", socket->raw_socket_,
                      socket->event_fd_, errno, strerror(errno));
@@ -695,7 +751,7 @@ int UrmaEventPoll::DelUrmaSocketEvent(UrmaSocketPtr &socket)
         socket->SetReadableNotifier(nullptr);
     }
     UBS_VLOG_TRACE("real epoll(%d) del(fd=%d, event=0x%x, data=%lx)", epoll_fd_, socket->event_fd_);
-    auto ret = epoll_ctl(epoll_fd_, EPOLL_CTL_DEL, socket->event_fd_, nullptr);
+    auto ret = LibcApi::epoll_ctl(epoll_fd_, EPOLL_CTL_DEL, socket->event_fd_, nullptr);
     if (UNLIKELY(ret < 0)) {
         UBS_VLOG_ERR("urma_event_poll del urma event for socket: %d, event fd: %d failed: %d : %s\n",
                      socket->raw_socket_, socket->event_fd_, errno, strerror(errno));

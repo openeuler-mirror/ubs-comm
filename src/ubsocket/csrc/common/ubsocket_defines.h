@@ -40,21 +40,21 @@ using Result = int32_t;
 
 #define RPC_ADPT_FD_MAX (8192)
 
+// The URMA immediate-data format carries an 18-bit fd.
+constexpr uint32_t FD_CAPACITY_HARD_LIMIT = 1U << 18;
+
 enum dev_schedule_policy {
     ROUND_ROBIN = 1,
     CPU_AFFINITY = 2,
     CPU_AFFINITY_PRIORITY = 3,
 };
 
-enum ub_trans_mode {
+enum ub_trans_mode : uint8_t {
     RC_TP,
     RM_TP,
     RM_CTP,
     RC_CTP
 };
-
-/* 统计/trace 采集的传输层模式标记（urma-only，仅保留 UB 模式占位） */
-enum UbsTransMode : uint32_t { UBS_TRANS_MODE_UB = 0 };
 
 // 描述在 Connect/Accept 间的握手状态
 enum class UBHandshakeState : uint32_t {
@@ -75,11 +75,6 @@ enum ops_error_code {
     OK,
     NORMAL_ERROR,
     FATAL_ERROR
-};
-
-enum class UBHandshakeMode : uint32_t {
-    TFO,
-    UB_SOCK_OPT
 };
 
 typedef enum pool_type : uint8_t {
@@ -123,11 +118,10 @@ enum EpollHandleMode : uint8_t {
      * Pros: lock-free, no cross-thread switching, low read/write latency.
      * Cons: thread overhead grows with the number of connections.
      */
-    THREAD_PER_CONNECTION = EPOLL_HANDLE_MODE_MIN,
+    POLLER = EPOLL_HANDLE_MODE_MIN,
 
     /**
-     * @brief Dispatcher + external IO thread pool mode ("DISPATCHER_THREAD_POOL" is a
-     *        historical name: ubsocket itself spawns NO worker pool).
+     * @brief Epoll-integrated mode (ubsocket itself spawns NO worker pool).
      *
      * A single dispatcher (epoll_wait) thread polls the JFC inline and turns ready urma sockets
      * into readable events; the actual read/write is executed on an EXTERNAL IO thread pool of
@@ -136,7 +130,7 @@ enum EpollHandleMode : uint8_t {
      * Pros: thread count is bounded by the external pool, scales to a large number of connections.
      * Cons: cross-thread dispatch overhead and lock contention.
      */
-    DISPATCHER_THREAD_POOL,
+    EPOLL,
 
     EPOLL_HANDLE_MODE_COUNT
 };
@@ -175,9 +169,7 @@ inline SplitTraceLevel operator|(SplitTraceLevel lhs, SplitTraceLevel rhs)
 
 #define IO_SIZE_MB (1024ULL * 1024ULL)
 
-constexpr uint64_t CONTROL_PLANE_PROTOCOL_NEGOTIATION = 0xff52504341445054;
 constexpr uint32_t NEGOTIATE_SOCKET_ID_MAX_NUM = 256;
-constexpr uint32_t NEGOTIATE_REQ_BUFFER_SIZE = 64;
 constexpr uint32_t DIVIDED_NUMBER = 2;
 constexpr uint32_t CACHE_LINE_ALIGNMENT = 64;
 constexpr uint16_t TX_HANDLE_THRESHOLD = 2;
@@ -238,16 +230,10 @@ constexpr uint16_t NODE_STR_SIZE = 4;
 
 static const std::string EMPTY_STR;
 
-constexpr uint32_t UBSOCKET_TRACE_TIME_DEFAULT = 10;
-constexpr uint32_t UBSOCKET_TRACE_TIME_MIN = 1;
-constexpr uint32_t UBSOCKET_TRACE_TIME_MAX = 300;
-
-constexpr uint32_t UBSOCKET_TRACE_FILE_SIZE_DEFAULT = 10;
-constexpr uint32_t UBSOCKET_TRACE_FILE_SIZE_MIN = 1;
-constexpr uint32_t UBSOCKET_TRACE_FILE_SIZE_MAX = 300;
-
-constexpr uint32_t UBSOCKET_TRACE_FILE_PATH_LEN_MIN = 1;
-constexpr uint32_t UBSOCKET_TRACE_FILE_PATH_LEN_MAX = 512;
+constexpr uint32_t UBSOCKET_STAT_INTERVAL_DEFAULT = 120;
+constexpr uint32_t UBSOCKET_STAT_INTERVAL_MIN = 1;
+constexpr uint32_t UBSOCKET_STAT_INTERVAL_MAX = 300;
+constexpr uint32_t UBSOCKET_DUMP_PATH_LEN_MAX = 512;
 
 constexpr int8_t UBSOCKET_LINK_PRIORITY_NOT_SET = -1;
 constexpr int8_t UBSOCKET_LINK_PRIORITY_DEFAULT = 4;

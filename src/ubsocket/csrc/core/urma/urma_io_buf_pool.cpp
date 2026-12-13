@@ -10,6 +10,7 @@
  */
 #include "urma_io_buf_pool.h"
 
+#include "iobuf/shrink_allocator/ubsocket_alloc_fixed_size.h"
 #include "urma_backend.h"
 #include "urma_wrapper.h"
 
@@ -19,6 +20,14 @@ namespace urma {
 
 Result UrmaIoBufferPool::init(const UrmaContextPoolPtr &ctx_pool) noexcept
 {
+    if (initialized_) {
+        return UBS_OK;
+    }
+    if (UrmaSetting::UBS_BUF_SHRINK_MODE == BufShrinkMode::ENABLED) {
+        const auto result = init_shrink(ctx_pool);
+        initialized_ = result == UBS_OK;
+        return result;
+    }
     options_.expanded_callback = [this, ctx_pool](uintptr_t address, uint64_t size, uint32_t flags) -> Result {
         if (flags == allocator::ADD) {
             return this->register_mem(ctx_pool, address, size);
@@ -38,8 +47,7 @@ Result UrmaIoBufferPool::init(const UrmaContextPoolPtr &ctx_pool) noexcept
                           iter.first.first.c_str(), iter.first.second);
             continue;
         }
-        target_segments_.local_target_segs_.emplace(ctx->Id(),
-                                                    std::vector<urma_target_seg_t *>(block_count, nullptr));
+        target_segments_.local_target_segs_.emplace(ctx->Id(), std::vector<urma_target_seg_t *>(block_count, nullptr));
     }
 
     auto res = fixed_allocator_.Init(options_);
@@ -48,19 +56,31 @@ Result UrmaIoBufferPool::init(const UrmaContextPoolPtr &ctx_pool) noexcept
         return res;
     }
 
+    initialized_ = true;
     return UBS_OK;
 }
 
-Result UrmaIoBufferPool::init(const allocator::FixedAllocatorOptions &options, const UrmaContextPoolPtr &ctx_pool) noexcept
+Result UrmaIoBufferPool::init(const allocator::FixedAllocatorOptions &options,
+                              const UrmaContextPoolPtr &ctx_pool) noexcept
 {
-    options_ = options;
+    if (!initialized_) {
+        options_ = options;
+    }
 
     return init(ctx_pool);
 }
 
 void UrmaIoBufferPool::un_init() noexcept
 {
-    fixed_allocator_.UnInit();
+    if (shrink_enabled()) {
+        shrink_allocator_->UnInit();
+        shrink_allocator_.reset();
+        target_segments_.local_target_segs_.clear();
+        local_start_addr_ = 0;
+    } else {
+        fixed_allocator_.UnInit();
+    }
+    initialized_ = false;
 }
 
 void *UrmaIoBufferPool::allocate(size_t size)
@@ -71,38 +91,69 @@ void *UrmaIoBufferPool::allocate(size_t size)
     }
 
     uintptr_t address = 0;
-    if (LIKELY(fixed_allocator_.Allocate(address))) {
+    const bool allocated = shrink_enabled() ? shrink_allocator_->Allocate(address) : fixed_allocator_.Allocate(address);
+    if (LIKELY(allocated)) {
         return reinterpret_cast<void *>(address);
     }
+    RecordAllocationFailure(mini_failures_);
     return nullptr;
-}
-
-void *UrmaIoBufferPool::allocate(size_t size, const ubs_iobuf_alloc_option_t * /*option*/)
-{
-    return allocate(size);
 }
 
 void UrmaIoBufferPool::deallocate(void *ptr)
 {
+    if (UNLIKELY(shrink_enabled())) {
+        shrink_allocator_->Free(reinterpret_cast<uintptr_t>(ptr));
+        return;
+    }
     fixed_allocator_.Free(reinterpret_cast<uintptr_t>(ptr));
 }
 
 void *UrmaIoBufferPool::direct_allocate(size_t size) noexcept
 {
     uintptr_t address = 0;
-    if (LIKELY(fixed_allocator_.DirectAllocate(size, address))) {
+    const bool allocated = shrink_enabled() ? shrink_allocator_->DirectAllocate(size, address) :
+                                              fixed_allocator_.DirectAllocate(size, address);
+    if (LIKELY(allocated)) {
         return reinterpret_cast<void *>(address);
     }
+    RecordAllocationFailure(direct_failures_);
     return nullptr;
+}
+
+void UrmaIoBufferPool::RecordAllocationFailure(int &counter) noexcept
+{
+    std::lock_guard<std::mutex> lock(allocation_failures_mutex_);
+    if (counter < INT_MAX) {
+        ++counter;
+    }
+}
+
+UrmaPoolStats UrmaIoBufferPool::GetPoolStats() noexcept
+{
+    UrmaPoolStats stats;
+    stats.memory = shrink_enabled() ? shrink_allocator_->GetStats() : fixed_allocator_.GetStats();
+    stats.mini_block_size = get_mini_block_size();
+    std::lock_guard<std::mutex> lock(allocation_failures_mutex_);
+    stats.mini_failures = static_cast<uint64_t>(mini_failures_);
+    stats.direct_failures = static_cast<uint64_t>(direct_failures_);
+    return stats;
 }
 
 void UrmaIoBufferPool::direct_release(void *ptr) noexcept
 {
+    if (UNLIKELY(shrink_enabled())) {
+        shrink_allocator_->DirectFree(reinterpret_cast<uintptr_t>(ptr));
+        return;
+    }
     fixed_allocator_.DirectFree(reinterpret_cast<uintptr_t>(ptr));
 }
 
 urma_target_seg_t *UrmaIoBufferPool::get_local_target_seg(UrmaContextPtr ctx, uintptr_t ptr) const noexcept
 {
+    if (UNLIKELY(ctx == nullptr)) {
+        UBS_SLOG_WARN("get_local_target_seg: null context, addr=0x" << std::hex << ptr);
+        return nullptr;
+    }
     uint32_t block_index = static_cast<uint32_t>(((ptr - local_start_addr_) >> 20) / options_.block_size_mb);
     if (UNLIKELY(block_index >= (options_.pool_space_size_gb << 10) / options_.block_size_mb)) {
         return nullptr;
@@ -111,172 +162,10 @@ urma_target_seg_t *UrmaIoBufferPool::get_local_target_seg(UrmaContextPtr ctx, ui
     if (UNLIKELY(iter == target_segments_.local_target_segs_.end())) {
         return nullptr;
     }
+    if (UNLIKELY(shrink_enabled())) {
+        return __atomic_load_n(&iter->second[block_index], __ATOMIC_ACQUIRE);
+    }
     return iter->second[block_index];
-}
-
-RemoteSegmentsPtr UrmaIoBufferPool::get_remote_segments(UrmaContextPtr ctx, const IdentifyNode &remote) noexcept
-{
-    RemoteSegmentsPtr remote_segments{nullptr};
-
-    pthread_spin_lock(&target_segments_.remote_segments_lock_);
-    auto pos = target_segments_.remote_target_segs_.find(remote);
-    if (pos != target_segments_.remote_target_segs_.end() && pos->second != nullptr) {
-        if (pos->second->ctx_id == ctx->Id()) {
-            remote_segments = pos->second;
-            pthread_spin_unlock(&target_segments_.remote_segments_lock_);
-            return remote_segments;
-        }
-        UBS_VLOG_WARN("Context is changed that expired remote_target_segs will removed.");
-        target_segments_.remote_target_segs_.erase(remote);
-    }
-    remote_segments = MakeRef<RemoteSegments>();
-    auto block_count = (options_.pool_space_size_gb << 10) / options_.block_size_mb;
-    remote_segments->remote_target_segs_.resize(block_count);
-    remote_segments->ctx_id = ctx->Id();
-    target_segments_.remote_target_segs_.emplace(remote, remote_segments);
-    pthread_spin_unlock(&target_segments_.remote_segments_lock_);
-
-    return remote_segments;
-}
-
-void UrmaIoBufferPool::rm_remote_segments(UrmaContextPtr ctx, const IdentifyNode &remote) noexcept
-{
-    pthread_spin_lock(&target_segments_.remote_segments_lock_);
-    auto pos = target_segments_.remote_target_segs_.find(remote);
-    if (pos != target_segments_.remote_target_segs_.end() &&
-        pos->second != nullptr && pos->second->ctx_id != ctx->Id()) {
-        UBS_VLOG_WARN("Context is changed that current remote_target_segs will not removed.");
-        pthread_spin_unlock(&target_segments_.remote_segments_lock_);
-        return;
-    }
-    target_segments_.remote_target_segs_.erase(remote);
-    pthread_spin_unlock(&target_segments_.remote_segments_lock_);
-}
-
-urma_target_seg_t *UrmaIoBufferPool::get_remote_target_seg(RemoteSegmentsPtr &remote, uintptr_t ptr) const noexcept
-{
-    if (UNLIKELY(remote == nullptr)) {
-        return nullptr;
-    }
-
-    if (UNLIKELY(remote->remote_start_addr_ == 0)) {
-        UBS_VLOG_TRACE("checking seg remote start address not set, is null.");
-        return nullptr;
-    }
-
-    uint32_t block_index = static_cast<uint32_t>(((ptr - remote->remote_start_addr_) >> 20) / options_.block_size_mb);
-    if (UNLIKELY(block_index >= remote->remote_target_segs_.size())) {
-        UBS_VLOG_TRACE("checking seg remote ptr=0x%lx, block_index=%u, now size = %zu", ptr, block_index,
-                       remote->remote_target_segs_.size());
-        return nullptr;
-    }
-
-    auto res = remote->remote_target_segs_[block_index];
-    return res;
-}
-
-Result UrmaIoBufferPool::store_remote_target_seg(UrmaContextPtr ctx, RemoteSegmentsPtr &remote, urma_seg_t &seg,
-                                                 urma_target_seg_t *&tgt) noexcept
-{
-    if (UNLIKELY(remote == nullptr)) {
-        return UBS_ERROR;
-    }
-
-    if (remote->ctx_id != ctx->Id()) {
-        UBS_VLOG_ERR("Context is changed that current remote_target_segs is invalid.");
-        return UBS_ERROR;
-    }
-
-    uintptr_t ptr = seg.ubva.va;
-    uint32_t block_index = static_cast<uint32_t>(((ptr - remote->remote_start_addr_) >> 20) / options_.block_size_mb);
-    if (UNLIKELY(block_index >= remote->remote_target_segs_.size())) {
-        UBS_SLOG_WARN("store_remote_target_seg: block_index = " << block_index);
-        return UBS_ERROR;
-    }
-    if (LIKELY((tgt = remote->remote_target_segs_[block_index]) != nullptr)) {
-        return UBS_OK;
-    }
-
-    urma_token_t token = {seg.token_id};
-    urma_import_seg_flag_t flag{};
-    flag.value = 0;
-    flag.bs.cacheable = URMA_NON_CACHEABLE;
-    flag.bs.access = URMA_ACCESS_READ | URMA_ACCESS_WRITE | URMA_ACCESS_ATOMIC;
-    flag.bs.mapping = URMA_SEG_NOMAP;
-
-    pthread_spin_lock(&remote->target_lock_);
-    if (LIKELY(remote->remote_target_segs_[block_index] == nullptr)) {
-        auto target =
-            UrmaApi::urma_import_seg(ctx->Handle(), &seg, &token, 0, flag);
-        if (UNLIKELY(target == nullptr)) {
-            pthread_spin_unlock(&remote->target_lock_);
-            UBS_SLOG_ERR("Urma urma_register_seg failed!");
-            return UBS_ERROR;
-        }
-
-        tgt = remote->remote_target_segs_[block_index] = target;
-    }
-    pthread_spin_unlock(&remote->target_lock_);
-    UBS_VLOG_TRACE("remote seg(0x%lx : 0x%lx) index(%u) import success.", seg.ubva.va, seg.len, block_index);
-    return UBS_OK;
-}
-
-Result UrmaIoBufferPool::store_remote_target_seg(UrmaContextPtr ctx, RemoteSegmentsPtr &remote, urma_eid_t &eid, uint32_t uasid,
-                                                 uintptr_t addr, uint32_t token) noexcept
-{
-    if (UNLIKELY(remote == nullptr)) {
-        return UBS_ERROR;
-    }
-
-    if (remote->ctx_id != ctx->Id()) {
-        UBS_VLOG_ERR("Context is changed that current remote_target_segs is invalid.");
-        return UBS_ERROR;
-    }
-
-    uint32_t block_index = static_cast<uint32_t>(((addr - remote->remote_start_addr_) >> 20) / options_.block_size_mb);
-    if (UNLIKELY(block_index >= remote->remote_target_segs_.size())) {
-        UBS_SLOG_WARN("store_remote_target_seg: block_index = " << block_index);
-        return UBS_ERROR;
-    }
-
-    if (LIKELY(remote->remote_target_segs_[block_index] != nullptr)) {
-        return UBS_OK;
-    }
-
-    urma_seg_t urma_seg{};
-    urma_seg.ubva.eid = eid;
-    urma_seg.ubva.uasid = uasid;
-    urma_seg.ubva.va = remote->remote_start_addr_ + ((1UL * block_index * options_.block_size_mb) << 20);
-    urma_seg.len = get_block_size();
-    urma_seg.attr.value = 0;
-    urma_seg.attr.bs.token_policy = URMA_TOKEN_NONE;
-    urma_seg.attr.bs.cacheable = URMA_NON_CACHEABLE;
-    urma_seg.attr.bs.access = URMA_ACCESS_READ | URMA_ACCESS_WRITE | URMA_ACCESS_ATOMIC;
-    urma_seg.token_id = token;
-
-    urma_token_t urma_token = {token};
-    urma_import_seg_flag_t flag{};
-    flag.value = 0;
-    flag.bs.cacheable = URMA_NON_CACHEABLE;
-    flag.bs.access = URMA_ACCESS_READ | URMA_ACCESS_WRITE | URMA_ACCESS_ATOMIC;
-    flag.bs.mapping = URMA_SEG_NOMAP;
-
-    UBS_SLOG_TRACE("import segment @0x" << std::hex << urma_seg.ubva.va << ", seg=" << urma_seg);
-    pthread_spin_lock(&remote->target_lock_);
-    if (LIKELY(remote->remote_target_segs_[block_index] == nullptr)) {
-        auto target = UrmaApi::urma_import_seg(ctx->Handle(), &urma_seg,
-                                               &urma_token, 0, flag);
-        if (UNLIKELY(target == nullptr)) {
-            pthread_spin_unlock(&remote->target_lock_);
-            UBS_SLOG_ERR("Urma urma_register_seg failed!");
-            return UBS_ERROR;
-        }
-        remote->remote_target_segs_[block_index] = target;
-    }
-    pthread_spin_unlock(&remote->target_lock_);
-    UBS_VLOG_TRACE("remote seg(0x%lx : 0x%lx) index(%u) import success.", addr, urma_seg.len, block_index);
-
-    return UBS_OK;
 }
 
 Result UrmaIoBufferPool::register_mem(const UrmaContextPoolPtr &ctx_pool, uintptr_t ptr, size_t size) noexcept
@@ -302,14 +191,20 @@ Result UrmaIoBufferPool::register_mem(const UrmaContextPoolPtr &ctx_pool, uintpt
                           iter.first.first.c_str(), iter.first.second);
             continue;
         }
+        seg_cfg.token_id = ctx->TokenId();
+        seg_cfg.flag.bs.token_id_valid = (seg_cfg.token_id != nullptr) ? URMA_TOKEN_ID_VALID : URMA_TOKEN_ID_INVALID;
+        errno = 0;
         auto local_seg = UrmaApi::urma_register_seg(ctx->Handle(), &seg_cfg);
         if (local_seg == nullptr) {
-            UBS_VLOG_ERR("urma register_seg(ptr=0x%lx, size=0x%lx) failed!", ptr, size);
+            errno = UrmaErrnoConverter::ConvertErrno(errno, UrmaApiGroup::UAG_RESOURCE);
+            UBS_VLOG_ERR("[URMA_API] urma register_seg(ptr=0x%lx, size=0x%lx) failed, errno: %d!", ptr, size, errno);
             return UBS_ERROR;
         }
 
         target_segments_.local_target_segs_[ctx->Id()][block_index] = local_seg;
-        UBS_VLOG_TRACE("urma register_seg(ptr=0x%lx, size=0x%lx) token-id: 0x%x OK", ptr, size, local_seg->seg.token_id);
+
+        UBS_VLOG_TRACE("urma register_seg(ptr=0x%lx, size=0x%lx) token-id: 0x%x OK", ptr, size,
+                       local_seg->seg.token_id);
         UBS_SLOG_TRACE("register got segment: " << local_seg->seg);
     }
     return UBS_OK;
@@ -321,16 +216,21 @@ Result UrmaIoBufferPool::deregister_mem(const UrmaContextPoolPtr &ctx_pool, uint
     for (auto iter : target_segments_.local_target_segs_) {
         auto target_segs = iter.second;
         if (target_segs.size() <= block_index) {
-            UBS_SLOG_ERR("urma deregister_seg(ptr=0x" << std::hex << ptr << ", size=0x" << size << ") failed for block_index error!");
+            UBS_SLOG_ERR("urma deregister_seg(ptr=0x" << std::hex << ptr << ", size=0x" << size
+                                                      << ") failed for block_index error!");
             return UBS_ERROR;
         }
         auto local_seg = target_segs[block_index];
         if (local_seg == nullptr) {
-            UBS_SLOG_ERR("urma deregister_seg(ptr=0x" << std::hex << ptr << ", size=0x" << size << ") failed for seg is null!");
+            UBS_SLOG_ERR("urma deregister_seg(ptr=0x" << std::hex << ptr << ", size=0x" << size
+                                                      << ") failed for seg is null!");
             return UBS_ERROR;
         }
-        if (UrmaApi::urma_unregister_seg(local_seg) != URMA_SUCCESS) {
-            UBS_SLOG_ERR("urma deregister_seg(ptr=0x" << std::hex << ptr << ", size=0x" << size << ") failed!");
+        auto unregister_ret = UrmaApi::urma_unregister_seg(local_seg);
+        if (unregister_ret != URMA_SUCCESS) {
+            errno = UrmaErrnoConverter::Convert(unregister_ret, UrmaApiGroup::UAG_RESOURCE);
+            UBS_SLOG_ERR("[URMA_API] urma deregister_seg(ptr=0x" << std::hex << ptr << ", size=0x" << size
+                                                                 << ") failed, errno " << errno);
             return UBS_ERROR;
         }
         target_segs[block_index] = nullptr;

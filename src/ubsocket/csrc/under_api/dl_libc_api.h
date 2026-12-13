@@ -26,6 +26,7 @@ using dup3_api = int (*)(int oldfd, int newfd, int flags);
 using pipe_api = int (*)(int filedes[2]);
 using socket_api = int (*)(int domain, int type, int protocol);
 using socketpair_api = int (*)(int domain, int type, int protocol, int sv[2]);
+using eventfd_api = int (*)(unsigned int count, int flags);
 using close_api = int (*)(int fd);
 using shutdown_api = int (*)(int fd, int how);
 using accept_api = int (*)(int socket, struct sockaddr *address, socklen_t *address_len);
@@ -104,6 +105,12 @@ public:
     {
         ENSURE_LOADED(-1);
         return socket_ptr(domain, type, protocol);
+    }
+
+    static int eventfd(unsigned int count, int flags)
+    {
+        ENSURE_LOADED(-1);
+        return eventfd_ptr(count, flags);
     }
 
     static int close(int fd)
@@ -301,6 +308,18 @@ public:
         return poll_ptr(fds, nfds, timeout);
     }
 
+    static int getpeername(int fd, struct sockaddr *name, socklen_t *length)
+    {
+        ENSURE_LOADED(-1);
+        return getpeername_ptr(fd, name, length);
+    }
+
+    static int getsockname(int fd, struct sockaddr *name, socklen_t *length)
+    {
+        ENSURE_LOADED(-1);
+        return getsockname_ptr(fd, name, length);
+    }
+
     static int getsockopt(int fd, int level, int optname, void *optval, socklen_t *optlen)
     {
         ENSURE_LOADED(-1);
@@ -316,6 +335,7 @@ private:
     DL_API_DECLARE(pipe);
     DL_API_DECLARE(socket);
     DL_API_DECLARE(socketpair);
+    DL_API_DECLARE(eventfd);
     DL_API_DECLARE(close);
     DL_API_DECLARE(shutdown);
     DL_API_DECLARE(accept);

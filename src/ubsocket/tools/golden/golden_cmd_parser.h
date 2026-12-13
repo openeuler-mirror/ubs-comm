@@ -36,7 +36,7 @@ public:
         return params_.count(key) > 0;
     }
 
-    const std::string &SumCommand() const noexcept
+    const std::string &SubCmd() const noexcept
     {
         return sub_cmd_;
     }
@@ -50,7 +50,7 @@ private:
     void Parse(int argc, char *argv[])
     {
         if (argc <= 1) {
-            sub_cmd_ = "help";
+            sub_cmd_ = SUB_CMD_MINUS_H;
             return;
         }
 

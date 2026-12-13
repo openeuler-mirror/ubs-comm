@@ -55,6 +55,11 @@ public:
     /* 失败收尾是否由 reactor close(fd)：server=true（fd 自 accept 所得），client=false（fd 归应用） */
     bool CloseOnFailure() const
     {
+        return IsServer();
+    }
+
+    bool IsServer() const
+    {
         return role_ == ConnRole::kServer;
     }
 

@@ -68,7 +68,6 @@ aux_source_directory(transport/common SOURCE_FILES)
 aux_source_directory(multicast SOURCE_FILES)
 aux_source_directory(under_api/openssl SOURCE_FILES)
 aux_source_directory(under_api/urma SOURCE_FILES)
-aux_source_directory(umq SOURCE_FILES)
 
 if (BUILD_WITH_HTRACER)
 aux_source_directory(common/trace SOURCE_FILES)
