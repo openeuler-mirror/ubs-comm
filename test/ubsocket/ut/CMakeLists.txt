@@ -1,4 +1,7 @@
 
+set(CMAKE_CXX_STANDARD 17)
+set(CMAKE_CXX_STANDARD_REQUIRED ON)
+
 include_directories(${CMAKE_SOURCE_DIR}/src/ubsocket ${CMAKE_SOURCE_DIR}/src/ubsocket/csrc)
 
 add_executable(test_ubsocket_atomic_fd_set core/test_ubsocket_atomic_fd_set.cpp)
