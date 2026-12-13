@@ -14,11 +14,15 @@
 #include <limits.h>
 #include <pthread.h>
 #include <cstring>
+#include <memory>
+#include <mutex>
 #include <unordered_map>
 #include <vector>
 #include "common/ubsocket_common_includes.h"
 #include "common/ubsocket_obj_pool.h"
-#include "iobuf/allocator/ubsocket_alloc_fixed_size.h"
+#include "iobuf/expand_allocator/ubsocket_alloc_fixed_size.h"
+#include "iobuf/shrink_allocator/ubsocket_alloc_fixed_size.h"
+#include "iobuf/ubsocket_alloc_fixed_size_stats.h"
 #include "iobuf/ubsocket_zcopy_adapter.h"
 #include "under_api/urma/urma_types.h"
 #include "urma_context_pool.h"
@@ -26,78 +30,37 @@
 
 namespace ock {
 namespace ubs {
+namespace shrink_allocator {
+class FixedAllocator;
+struct FixedPoolDumpData;
+} // namespace shrink_allocator
 namespace urma {
 
 /**
- * @brief Per-remote-node segment tracking
+ * @brief Local segment registry for zero-copy allocator
  *
- * Holds the remote peer's buffer base address and a vector of URMA target
- * segments registered for that remote node. Shared across connections via
- * reference counting (inherits Referable).
- */
-class RemoteSegments : public Referable {
-public:
-    uintptr_t remote_start_addr_;                         /**< Base address of remote buffer pool */
-    std::vector<urma_target_seg_t *> remote_target_segs_; /**< URMA target segments indexed by block */
-    pthread_spinlock_t target_lock_;
-    uint32_t ctx_id;
-
-    RemoteSegments() noexcept : remote_start_addr_(0)
-    {
-        pthread_spin_init(&target_lock_, PTHREAD_PROCESS_PRIVATE);
-    }
-
-    ~RemoteSegments() override
-    {
-        pthread_spin_lock(&target_lock_);
-        for (auto target_seg : remote_target_segs_) {
-            if (target_seg != nullptr && UrmaApi::urma_unimport_seg(target_seg) != URMA_SUCCESS) {
-                UBS_SLOG_ERR("unimport urma_seg failed.");
-            }
-        }
-        pthread_spin_unlock(&target_lock_);
-        pthread_spin_destroy(&target_lock_);
-    }
-};
-using RemoteSegmentsPtr = Ref<RemoteSegments>;
-
-/**
- * @brief Local and remote segment registry for zero-copy allocator
- *
- * Manages two-level segment lookup:
- * - local_target_segs_: per-context URMA segments for local buffer blocks
- *   (keyed by context id, indexed by block index)
- * - remote_target_segs_: per-remote-node segment vectors (keyed by IdentifyNode)
- *
- * Protected by a pthread spinlock for concurrent remote segment insertion/lookup.
+ * Holds per-context URMA segments for local buffer blocks
+ * (keyed by context id, indexed by block index).
  * Constructed and destroyed together with the owning UrmaIoBufferPool.
  */
 struct MemPoolTargetSegments {
     std::unordered_map<uint32_t, std::vector<urma_target_seg_t *>> local_target_segs_; /**< Local buffer segments */
-    std::unordered_map<IdentifyNode, RemoteSegmentsPtr, RemoteNodeHash>
-        remote_target_segs_;                  /**< Remote buffer segments */
-    pthread_spinlock_t remote_segments_lock_; /**< Protects remote_target_segs_ */
+};
 
-    MemPoolTargetSegments() noexcept
-    {
-        pthread_spin_init(&remote_segments_lock_, PTHREAD_PROCESS_PRIVATE);
-    }
-
-    ~MemPoolTargetSegments()
-    {
-        pthread_spin_destroy(&remote_segments_lock_);
-    }
+struct UrmaPoolStats {
+    FixedAllocatorStats memory;
+    uint32_t mini_block_size = 0;
+    uint64_t mini_failures = 0;
+    uint64_t direct_failures = 0;
 };
 
 /**
  * @brief URMA zero-copy memory allocator
  *
  * Implements UbsZeroCopyAllocator using URMA registered memory backed by a
- * fixed-size block allocator. Maintains two-level segment tracking:
- * - Local segments: URMA target segments for own buffer blocks, registered
- *   on allocation and indexed by block index in MemPoolTargetSegments.
- * - Remote segments: per-remote-node segment vectors, lazily created on
- *   first access and keyed by IdentifyNode.
+ * fixed-size block allocator. Maintains local segment tracking: URMA target
+ * segments for own buffer blocks, registered on allocation and indexed by
+ * block index in MemPoolTargetSegments.
  *
  * Allocation and deallocation delegate to the underlying FixedAllocator,
  * with memory registration/deregistration callbacks triggered on pool
@@ -105,11 +68,20 @@ struct MemPoolTargetSegments {
  */
 class UrmaIoBufferPool : public UbsZeroCopyAllocator {
 public:
+    UrmaIoBufferPool() noexcept;
+    ~UrmaIoBufferPool() override;
+    bool shrink_enabled() const noexcept
+    {
+        return shrink_allocator_ != nullptr;
+    }
+
+    UrmaPoolStats GetPoolStats() noexcept;
+    int CollectIobufDump(shrink_allocator::FixedPoolDumpData &dump) noexcept;
+
     Result init(const UrmaContextPoolPtr &ctx_pool) noexcept;
     Result init(const allocator::FixedAllocatorOptions &options, const UrmaContextPoolPtr &ctx_pool) noexcept;
     void un_init() noexcept;
     void *allocate(size_t size) override;
-    void *allocate(size_t size, const ubs_iobuf_alloc_option_t *option) override;
     void deallocate(void *ptr) override;
     bool multi_allocate(uint16_t count, allocator::FixedLinkedBlock *&blocks) noexcept;
     void *direct_allocate(size_t size) noexcept;
@@ -118,31 +90,43 @@ public:
     uintptr_t get_mini_block_head(uintptr_t addr) const noexcept;
     uint32_t get_mini_block_size() const noexcept;
     uint32_t get_block_size() const noexcept;
+    bool InRange(uintptr_t address, uint64_t size) noexcept;
     urma_target_seg_t *get_local_target_seg(UrmaContextPtr ctx, uintptr_t ptr) const noexcept;
-    RemoteSegmentsPtr get_remote_segments(UrmaContextPtr ctx, const IdentifyNode &remote) noexcept;
-    void rm_remote_segments(UrmaContextPtr ctx, const IdentifyNode &remote) noexcept;
-    urma_target_seg_t *get_remote_target_seg(RemoteSegmentsPtr &remote, uintptr_t ptr) const noexcept;
-    Result store_remote_target_seg(UrmaContextPtr ctx, RemoteSegmentsPtr &remote, urma_seg_t &seg, urma_target_seg_t *&tgt) noexcept;
-    Result store_remote_target_seg(UrmaContextPtr ctx, RemoteSegmentsPtr &remote, urma_eid_t &eid, uint32_t uasid, uintptr_t addr,
-                                   uint32_t token) noexcept;
 
     DEFINE_REF_OPERATION_FUNC
 
 private:
+    Result init_shrink(const UrmaContextPoolPtr &ctxPool) noexcept;
+    Result register_shrink_mem(const UrmaContextPoolPtr &ctxPool, uintptr_t address, size_t size) noexcept;
+    Result deregister_shrink_mem(uintptr_t address) noexcept;
+    bool allocate_shrink_batch(uint16_t count, allocator::FixedLinkedBlock *&blocks) noexcept;
+    uintptr_t shrink_mini_block_head(uintptr_t address) const noexcept;
+    bool shrink_in_range(uintptr_t address, uint64_t size) noexcept;
     Result register_mem(const UrmaContextPoolPtr &ctx_pool, uintptr_t ptr, size_t size) noexcept;
     Result deregister_mem(const UrmaContextPoolPtr &ctx_pool, uintptr_t ptr, size_t size) noexcept;
+    void RecordAllocationFailure(int &counter) noexcept;
 
     uintptr_t local_start_addr_{0};
+    bool initialized_ = false;
     MemPoolTargetSegments target_segments_;
     DECLARE_REF_COUNT_VARIABLE;
+    std::mutex allocation_failures_mutex_;
+    int mini_failures_{0};
+    int direct_failures_{0};
     allocator::FixedAllocator fixed_allocator_;
     allocator::FixedAllocatorOptions options_;
+    std::unique_ptr<shrink_allocator::FixedAllocator> shrink_allocator_;
 };
 using UrmaIoBufferPoolPtr = Ref<UrmaIoBufferPool>;
 
 ALWAYS_INLINE bool UrmaIoBufferPool::multi_allocate(uint16_t count, allocator::FixedLinkedBlock *&blocks) noexcept
 {
-    return fixed_allocator_.BatchAllocateWithLinkList(count, blocks);
+    const bool allocated = UNLIKELY(shrink_enabled()) ? allocate_shrink_batch(count, blocks) :
+                                                        fixed_allocator_.BatchAllocateWithLinkList(count, blocks);
+    if (UNLIKELY(!allocated)) {
+        RecordAllocationFailure(mini_failures_);
+    }
+    return allocated;
 }
 
 ALWAYS_INLINE uintptr_t UrmaIoBufferPool::get_local_start_addr() const noexcept
@@ -152,6 +136,9 @@ ALWAYS_INLINE uintptr_t UrmaIoBufferPool::get_local_start_addr() const noexcept
 
 ALWAYS_INLINE uintptr_t UrmaIoBufferPool::get_mini_block_head(uintptr_t addr) const noexcept
 {
+    if (UNLIKELY(shrink_enabled())) {
+        return shrink_mini_block_head(addr);
+    }
     return fixed_allocator_.MiniBlockHead(addr);
 }
 
@@ -165,6 +152,26 @@ ALWAYS_INLINE uint32_t UrmaIoBufferPool::get_block_size() const noexcept
 {
     return static_cast<uint32_t>(options_.block_size_mb) << 20;
     ;
+}
+
+/* Whether [address, address + size) falls inside the registered buffer pool; callers use it
+ * to decide whether an arbitrary iov base carries a mini-block identity. */
+ALWAYS_INLINE bool UrmaIoBufferPool::InRange(uintptr_t address, uint64_t size) noexcept
+{
+    if (UNLIKELY(shrink_enabled())) {
+        return shrink_in_range(address, size);
+    }
+    return fixed_allocator_.InRange(address, size);
+}
+
+ALWAYS_INLINE uintptr_t UrmaIoBufferPool::shrink_mini_block_head(uintptr_t address) const noexcept
+{
+    return shrink_allocator_->MiniBlockHead(address);
+}
+
+ALWAYS_INLINE bool UrmaIoBufferPool::shrink_in_range(uintptr_t address, uint64_t size) noexcept
+{
+    return shrink_allocator_->InRange(address, size);
 }
 
 class UrmaDataMetaPool {
@@ -268,10 +275,9 @@ ALWAYS_INLINE void BatchFree(UrmaDataMeta *m) noexcept
 }
 
 /*
- * Fixed-size object pool for UrmaRxOps::DataSlot nodes. A DataSlot is an intrusive linked-list
- * node (~48B) that must fit the 64B mini block of the shared ObjectGlobalCache. This replaces the
- * former 256-entry inline array (16KB per connection) so that idle connections hold no slot memory
- * and active ones hold only as many nodes as there are in-flight messages.
+ * Fixed-size object pool for UrmaRxOps::DataSlot nodes. A DataSlot must fit (and now exactly
+ * fills) the 64B mini block of the shared ObjectGlobalCache, so new fields need another home;
+ * this replaces the former 256-entry inline array (16KB per connection).
  */
 class UrmaDataSlotPool {
 public:
@@ -305,7 +311,7 @@ ALWAYS_INLINE Result UrmaDataSlotPool::Init() noexcept
 
     ObjectPoolOptions options;
     options.block_size_mb = 2;
-    options.mini_block_size_bytes = 64; /* must hold one DataSlot (~48B) */
+    options.mini_block_size_bytes = 64; /* must hold one DataSlot (64B) */
     options.tc_batch_alloc_count = 128;
 
     auto tmp_gc = MakeRef<ObjectGlobalCache>("UrmaDataSlotPool", options);

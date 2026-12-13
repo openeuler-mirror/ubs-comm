@@ -41,7 +41,6 @@ public:
     static ConnMode GetConnMode() noexcept;
     /* client-role policy: true only in full_async tier (no half-async impl on client connect path, half_async falls back to sync) */
     static bool ClientAsyncConnectEnabled() noexcept;
-    static bool AsyncEpollEnabled() noexcept;
 
     /* interface: conn mode string (from gflag/env) <-> enum conversion */
     static ConnMode ConnModeFromStr(const std::string &modeStr) noexcept;
@@ -75,57 +74,59 @@ public:
     /**
      * @brief Get env and validate by rule
      *
-     * @param name         [in] name of the env and rule
-     * @param out          [in] converted value
+     * @param name             [in] name of the env and rule
+     * @param out              [out] parsed env value, only valid on true
+     * @param defaultValue4log [in] default value kept by caller when validation fails, appended to the warn log
      * @return true if have env and validate result is ok
      * false if no env
      * false if has env but validate failed
      */
-    static bool GetEnvAndValidate(const std::string &name, int64_t &out) noexcept;
-    static bool GetEnvAndValidate(const std::string &name, float &out) noexcept;
-    static bool GetEnvAndValidate(const std::string &name, std::string &out) noexcept;
-    static bool GetEnvAndValidateNotEmpty(const std::string &name, std::string &out) noexcept;
+    static bool GetEnvAndValidate(const std::string &name, int64_t &out,
+                                  const std::string &defaultValue4log = "") noexcept;
+    static bool GetEnvAndValidate(const std::string &name, float &out,
+                                  const std::string &defaultValue4log = "") noexcept;
+    static bool GetEnvAndValidate(const std::string &name, std::string &out,
+                                  const std::string &defaultValue4log = "") noexcept;
+    static bool GetEnvAndValidateNotEmpty(const std::string &name, std::string &out,
+                                          const std::string &defaultValue4log = "") noexcept;
 
     /**
      * @brief Add setting verify rules
      */
     static void AddRules() noexcept;
 
+    /**
+     * @brief lightweight probe: whether env UBS_ALLOWED_PROTOCOL requests a URMA protocol.
+     *        Used only to arm the deferred auto-init gate; the full settings load is in LoadEnv().
+     */
+    static bool UrmaProtocolRequestedByEnv() noexcept;
+
 public:
     static std::mutex MUTEX;
     static uint32_t UBS_ALLOWED_PROTOCOL;              /* allowed protocol, from API */
     static bool UBS_NATIVE_TCP_MODE;                   /* native tcp mode, pass all logic of this library, from API */
     static bool UBS_DIRECT_IO_ENABLE;                  /* if pass unmanaged fd through to libc directly, from env */
-    static bool UBS_TRACE_ENABLED;                     /* if enable tracing, from env */
     static bool UBS_SPLIT_TRACE_ENABLED;               /* if enable split trace, from env */
     static uint32_t UBS_SPLIT_TRACE_BUF_CAPACITY;      /* split trace buffer capacity per socket, from env */
     static uint32_t UBS_SPLIT_TRACE_DRAIN_INTERVAL_MS; /* split trace drain interval in ms, from env */
     static SplitTraceLevel UBS_SPLIT_TRACE_LEVEL;      /* split trace level bitmask: ubsocket / urma */
-    static bool UBS_CLI_ENABLED;
-    static bool UBS_INITED;                          /* if ubsocket initialized, from API */
-    static std::string UBS_TRANS_MODE;               /* transport mode, from env */
+    static bool UBS_INITED;                            /* if ubsocket initialized, from API */
     static ConnMode UBS_CONNECTS_MODE;               /* conn mode enum (server/client share one tier): SYNC | HALF_ASYNC(client falls back to SYNC) | FULL_ASYNC */
-    static int16_t UBS_EPOLL_ASYNC_THREAD_COUNT;     /* if enable async epoll_wait, from API override by env */
     static bool UBS_AUTO_FALLBACK_TCP;               /* if auto fallback to tcp, from API override by from env */
     static bool UBS_READV_UNLIMITED;                 /* if enable readv limit report, from env */
-    static bool UBS_ENABLE_SHARE_JFR;                /* if enable share jfr, from env */
-    static bool UBS_SHARE_JFR_LOOP_POLL_ENABLED;     /* if enable share jfr loop poll, from env */
     static bool UBS_ENABLE_DEGRADE;                  /* if enable degrade, from env */
     static bool UBS_BACKUP_LINK_ENABLED;             /* if enable primary-standby switch, from env */
-    static uint32_t UBS_TX_DEPTH;                    /* tx queue depth, from env */
-    static uint32_t UBS_RX_DEPTH;                    /* rx queue depth, from env */
     static bool UBS_PROF_ENABLE;
     static std::string UBS_PROF_MODE; /* profiling mode: "fast" or "ext" */
     static std::string UBS_PROF_DUMP_PATH;
     static uint16_t UBS_PROF_DUMP_INTERVAL_MIN;
 
-    static UBHandshakeMode UBS_HAND_SHAKE_MODE;
     static uint32_t UBS_CONNECTS_POLL_THREAD_NUM; /* unified conn-establishment thread count, shared by half-async ExecutorService and full-async ConnDispatcher */
 
-    /* trace statistic related */
-    static uint64_t UBS_TRACE_TIME;
-    static uint64_t UBS_TRACE_FILE_SIZE;
-    static std::string UBS_TRACE_FILE_PATH;
+    /* Periodic stat export. */
+    static bool UBS_STAT_EXPORT_ENABLE;
+    static uint64_t UBS_STAT_INTERVAL;
+    static std::string UBS_STAT_FILE_PATH;
 
     // 通信链路选择，不直接由外部环境变量控制
     static LinkSelectionPolicy LINK_SELECTION_POLICY;
@@ -134,9 +135,11 @@ public:
     static uint32_t UBS_PORT_COOLDOWN_SEC;
 
     /* fd 表预扩容目标（见 ubsocket_fd_table.h）：ubsocket_init 一开始就把进程 fd 表撑到能容纳这个 fd 号，
-     * 避免建链途中多线程扩容等 RCU 宽限期。按"单进程最大链接数 × 每条链的 fd 数"取值；45000 对应 65536 档。
-     * 0 = 关闭。env UBSOCKET_PRE_ALLOC_SYSTEM_FD_NUM，范围 0..1048576。 */
+     * 避免建链途中多线程扩容等 RCU 宽限期。默认目标 400000 对应 524288 档，覆盖 20 万条双 fd 连接。
+     * 0 = 关闭。env UBS_PRE_ALLOC_SYSTEM_FD_NUM，范围 0..1048576。 */
     static uint32_t UBS_PRE_ALLOC_SYSTEM_FD_NUM;
+    /* Internal switch for coalescing eventfd wakeups on server submissions. */
+    static bool UBS_ASYNC_ACCEPT_COALESCE_SUBMIT_WAKEUP;
 };
 
 ALWAYS_INLINE bool GlobalSetting::GetEnv(const std::string &name, int64_t &out) noexcept
@@ -198,57 +201,62 @@ ALWAYS_INLINE bool GlobalSetting::GetEnv(const std::string &name, std::string &o
     return true;
 }
 
-ALWAYS_INLINE bool GlobalSetting::GetEnvAndValidate(const std::string &name, int64_t &out) noexcept
+ALWAYS_INLINE bool GlobalSetting::GetEnvAndValidate(const std::string &name, int64_t &out,
+                                                    const std::string &defaultValue4log) noexcept
 {
     if (!GetEnv(name, out)) {
         return false;
     }
 
     if (!Validator::Instance().Validate(name, static_cast<int64_t>(out))) {
-        /* invalid env value is non-fatal: value not assigned, valid default kept, so warn instead of err */
-        UBS_SLOG_WARN(Validator::Instance().LastErrMsg());
+        /* invalid env value is non-fatal: value not assigned, valid default kept, so warn instead of err;
+         * tell the user which default value takes effect */
+        UBS_SLOG_WARN(Validator::Instance().LastErrMsg() << ", use default value '" << defaultValue4log << "'");
         return false;
     }
 
     return true;
 }
 
-ALWAYS_INLINE bool GlobalSetting::GetEnvAndValidate(const std::string &name, float &out) noexcept
+ALWAYS_INLINE bool GlobalSetting::GetEnvAndValidate(const std::string &name, float &out,
+                                                    const std::string &defaultValue4log) noexcept
 {
     if (!GetEnv(name, out)) {
         return false;
     }
 
     if (!Validator::Instance().Validate(name, static_cast<float>(out))) {
-        UBS_SLOG_WARN(Validator::Instance().LastErrMsg());
+        UBS_SLOG_WARN(Validator::Instance().LastErrMsg() << ", use default value '" << defaultValue4log << "'");
         return false;
     }
 
     return true;
 }
 
-ALWAYS_INLINE bool GlobalSetting::GetEnvAndValidate(const std::string &name, std::string &out) noexcept
+ALWAYS_INLINE bool GlobalSetting::GetEnvAndValidate(const std::string &name, std::string &out,
+                                                    const std::string &defaultValue4log) noexcept
 {
     if (!GetEnv(name, out)) {
         return false;
     }
 
     if (!Validator::Instance().ValidateStrEnum(name, out)) {
-        UBS_SLOG_WARN(Validator::Instance().LastErrMsg());
+        UBS_SLOG_WARN(Validator::Instance().LastErrMsg() << ", use default value '" << defaultValue4log << "'");
         return false;
     }
 
     return true;
 }
 
-ALWAYS_INLINE bool GlobalSetting::GetEnvAndValidateNotEmpty(const std::string &name, std::string &out) noexcept
+ALWAYS_INLINE bool GlobalSetting::GetEnvAndValidateNotEmpty(const std::string &name, std::string &out,
+                                                            const std::string &defaultValue4log) noexcept
 {
     if (!GetEnv(name, out)) {
         return false;
     }
 
     if (!Validator::Instance().ValidateStrEmpty(name, out)) {
-        UBS_SLOG_WARN(Validator::Instance().LastErrMsg());
+        UBS_SLOG_WARN(Validator::Instance().LastErrMsg() << ", use default value '" << defaultValue4log << "'");
         return false;
     }
 
@@ -264,11 +272,6 @@ ALWAYS_INLINE bool GlobalSetting::ClientAsyncConnectEnabled() noexcept
 {
     /* no half-async establishment on client (ExecutorService consumed by acceptor only), half_async tier falls back to sync, so check full_async only */
     return GetConnMode() == ConnMode::FULL_ASYNC;
-}
-
-ALWAYS_INLINE bool GlobalSetting::AsyncEpollEnabled() noexcept
-{
-    return UBS_EPOLL_ASYNC_THREAD_COUNT > 0;
 }
 
 ALWAYS_INLINE uint16_t GlobalSetting::GetTxDepth() noexcept

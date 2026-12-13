@@ -28,9 +28,6 @@ public:
     Result Negotiate(int new_fd, const SocketPtr &sock) override;
     Result CreateSocketResources(SocketPtr &sock) override;
     void DestroySocketResources() override;
-
-protected:
-    Result BuildTfoPayload(uint8_t *buf, int &buf_len, const SocketPtr &sock) override;
 };
 
 } // namespace urma

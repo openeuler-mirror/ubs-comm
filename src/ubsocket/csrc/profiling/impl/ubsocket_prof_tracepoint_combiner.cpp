@@ -41,11 +41,12 @@ int TraceCombiner::OutputTraceGroupCli(char **out_buf, const TraceGroupPtr &allT
     }
     std::string out_str = oss.str();
     size_t data_len = out_str.size();
-    char *buf = (char *)malloc(data_len);
+    char *buf = (char *)malloc(data_len + 1);
     if (!buf) {
         return -1;
     }
     memcpy(buf, out_str.c_str(), data_len);
+    buf[data_len] = '\0';
     *out_buf = buf;
     return data_len;
 }

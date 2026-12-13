@@ -10,13 +10,12 @@
 #ifndef CLI_ARGS_PARSER
 #define CLI_ARGS_PARSER
 
-#include <getopt.h>
-#include <algorithm>
-#include <cstring>
+#include <string>
 
-#include "profiling/statistics/cli_message.h"
+#include "profiling/statistics/cli_message_header.h"
 
-namespace Statistics {
+namespace ock {
+namespace ubs {
 
 class CLIArgsParser {
 public:
@@ -25,16 +24,10 @@ public:
         CLICommand command;
         bool watch = false;
         std::string type;
-        std::string enable;
-        double value = 0;
     };
 
     static bool Parse(int argc, char *argv[], ParsedArgs &args);
-    static void PrintUsage(const char *name);
-    static bool IsCommandValid(std::string &cmd);
-    static CLICommand GetCmd(std::string &cmd);
-
-    static const struct option options[];
 };
-} // namespace Statistics
+} // namespace ubs
+} // namespace ock
 #endif

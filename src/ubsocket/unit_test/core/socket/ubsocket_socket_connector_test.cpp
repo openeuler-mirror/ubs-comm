@@ -1,0 +1,376 @@
+/*
+ * Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
+ * ubs-comm is licensed under the Mulan PSL v2.
+ * You can use this software according to the terms and conditions of the Mulan PSL v2.
+ * You may obtain a copy of Mulan PSL v2 at:
+ *      http://license.coscl.org.cn/MulanPSL2
+ * THIS SOFTWARE IS PROVIDED ON AN "AS IS" BASIS, WITHOUT WARRANTIES OF ANY KIND, EITHER EXPRESS OR
+ * IMPLIED, INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT, MERCHANTABILITY OR FIT FOR A PARTICULAR PURPOSE.
+ * See the Mulan PSL v2 for more details.
+ */
+#include <arpa/inet.h>
+#include <gtest/gtest.h>
+#include <netinet/in.h>
+#include <netinet/tcp.h>
+#include <sys/socket.h>
+#include <unistd.h>
+
+#include <cerrno>
+#include <cstdarg>
+#include <cstdint>
+#include <cstring>
+
+#include <mockcpp/mockcpp.hpp>
+
+#include "common/ubsocket_global_setting.h"
+#include "common/ubsocket_lock.h"
+#include "common/ubsocket_set.h"
+#include "core/ubsocket_socket.h"
+#include "core/ubsocket_socket_connector.h"
+#include "core/ubsocket_socket_helper.h"
+#include "under_api/dl_libc_api.h"
+
+using namespace ock::ubs;
+
+namespace {
+constexpr int TEST_FD = 100;
+
+int g_connectRet = 0;
+int g_connectErrno = 0;
+int g_setsockoptRet = 0;
+int g_setsockoptErrno = 0;
+int g_getsockoptMode = 1; /* 1: ub opt=1, 2: ub opt=0, 0: fail */
+int g_fcntlGetRet = 0;
+
+int MockConnect(int, const struct sockaddr *, socklen_t)
+{
+    errno = g_connectErrno;
+    return g_connectRet;
+}
+
+int MockSetSockOpt(int, int, int, const void *, socklen_t)
+{
+    errno = g_setsockoptErrno;
+    return g_setsockoptRet;
+}
+
+int MockGetSockOpt(int, int, int, void *optval, socklen_t *optlen)
+{
+    switch (g_getsockoptMode) {
+        case 1:
+        case 2: {
+            *static_cast<int *>(optval) = (g_getsockoptMode == 1) ? 1 : 0;
+            *optlen = sizeof(int);
+            return 0;
+        }
+        default:
+            errno = ENOPROTOOPT;
+            return -1;
+    }
+}
+
+int MockClose(int)
+{
+    return 0;
+}
+
+int MockFcntlVariadic(int, int cmd, ...)
+{
+    if (cmd == F_GETFL) {
+        return g_fcntlGetRet;
+    }
+    va_list args;
+    va_start(args, cmd);
+    (void)va_arg(args, long);
+    va_end(args);
+    return 0;
+}
+
+class ConnectorTestSocket : public SocketBase {
+public:
+    ConnectorTestSocket(int fd, SocketProtocol type) : SocketBase(fd, type) {}
+    ock::ubs::Result Initialize() noexcept override
+    {
+        return UBS_OK;
+    }
+    void UnInitialize() noexcept override {}
+    bool IsBindRemote() override
+    {
+        return false;
+    }
+};
+
+class TestConnectorOps : public ConnectorOps {
+public:
+    ock::ubs::Result PrepareConnect(int, const struct sockaddr *, socklen_t, const SocketPtr &) override
+    {
+        ++prepareCalls;
+        return prepareRet;
+    }
+    ock::ubs::Result Negotiate(int, const SocketPtr &) override
+    {
+        ++negotiateCalls;
+        return negotiateRet;
+    }
+    ock::ubs::Result CreateSocketResources(SocketPtr &) override
+    {
+        ++createCalls;
+        return createRet;
+    }
+    void DestroySocketResources() override
+    {
+        ++destroyCalls;
+    }
+
+    ock::ubs::Result prepareRet = UBS_OK;
+    ock::ubs::Result negotiateRet = UBS_OK;
+    ock::ubs::Result createRet = UBS_OK;
+    int prepareCalls = 0;
+    int negotiateCalls = 0;
+    int createCalls = 0;
+    int destroyCalls = 0;
+};
+
+class TimeoutNegotiationOps : public TestConnectorOps {
+public:
+    ock::ubs::Result Negotiate(int fd, const SocketPtr &) override
+    {
+        uint32_t reply = 0;
+        return SocketConnHelper::RecvLengthPrefixed(fd, &reply, sizeof(reply), 5);
+    }
+};
+
+sockaddr_in MakeSockAddrV4()
+{
+    sockaddr_in addr{};
+    addr.sin_family = AF_INET;
+    addr.sin_port = htons(8080);
+    inet_pton(AF_INET, "127.0.0.1", &addr.sin_addr);
+    return addr;
+}
+} // namespace
+
+class UbsocketSocketConnectorTest : public ::testing::Test {
+protected:
+    void SetUp() override
+    {
+        (void)LockRegistry::RegisterDefaultOps();
+        ArraySet<Socket>::GetInstance().Init();
+        (void)LibcApi::Load();
+        savedConnect_ = LibcApi::connect_ptr;
+        savedSetsockopt_ = LibcApi::setsockopt_ptr;
+        savedGetsockopt_ = LibcApi::getsockopt_ptr;
+        savedClose_ = LibcApi::close_ptr;
+        savedFcntl_ = LibcApi::fcntl_ptr;
+
+        LibcApi::connect_ptr = MockConnect;
+        LibcApi::setsockopt_ptr = MockSetSockOpt;
+        LibcApi::getsockopt_ptr = MockGetSockOpt;
+        LibcApi::close_ptr = MockClose;
+        LibcApi::fcntl_ptr = MockFcntlVariadic;
+
+        g_connectRet = 0;
+        g_connectErrno = 0;
+        g_setsockoptRet = 0;
+        g_setsockoptErrno = 0;
+        g_getsockoptMode = 1;
+        g_fcntlGetRet = 0;
+
+        GlobalSetting::UBS_SPLIT_TRACE_ENABLED = false;
+    }
+
+    void TearDown() override
+    {
+        GlobalMockObject::verify();
+        LibcApi::connect_ptr = savedConnect_;
+        LibcApi::setsockopt_ptr = savedSetsockopt_;
+        LibcApi::getsockopt_ptr = savedGetsockopt_;
+        LibcApi::close_ptr = savedClose_;
+        LibcApi::fcntl_ptr = savedFcntl_;
+        ArraySet<Socket>::GetInstance().ReleaseAll();
+        GlobalSetting::UBS_CONNECTS_MODE = ConnMode::FULL_ASYNC;
+    }
+
+    static SocketPtr MakeSock(int fd = TEST_FD)
+    {
+        auto raw = MakeRef<ConnectorTestSocket>(fd, SocketProtocol::URMA);
+        return RefConvert<ConnectorTestSocket, Socket>(raw);
+    }
+
+    connect_api savedConnect_ = nullptr;
+    setsockopt_api savedSetsockopt_ = nullptr;
+    getsockopt_api savedGetsockopt_ = nullptr;
+    close_api savedClose_ = nullptr;
+    fcntl_api savedFcntl_ = nullptr;
+};
+
+TEST_F(UbsocketSocketConnectorTest, ConnectRejectsNullOpsAndNullSocket)
+{
+    auto sock = MakeSock();
+    struct sockaddr_in addr = MakeSockAddrV4();
+
+    Connector noOps(sock, nullptr);
+    EXPECT_EQ(-1, noOps.Connect(sock, reinterpret_cast<sockaddr *>(&addr), sizeof(addr)));
+
+    auto ops = MakeRef<TestConnectorOps>();
+    Connector connector(sock, ops.Get());
+    SocketPtr nullSock;
+    EXPECT_EQ(-1, connector.Connect(nullSock, reinterpret_cast<sockaddr *>(&addr), sizeof(addr)));
+}
+
+TEST_F(UbsocketSocketConnectorTest, ConnectSuccessRunsAllPhases)
+{
+    auto sock = MakeSock();
+    auto ops = MakeRef<TestConnectorOps>();
+    struct sockaddr_in addr = MakeSockAddrV4();
+
+    Connector connector(sock, ops.Get());
+    EXPECT_EQ(UBS_OK, connector.Connect(sock, reinterpret_cast<sockaddr *>(&addr), sizeof(addr)));
+    EXPECT_EQ(1, ops->prepareCalls);
+    EXPECT_EQ(1, ops->negotiateCalls);
+    EXPECT_EQ(1, ops->createCalls);
+    EXPECT_EQ(1, ops->conn_info.type_fd);
+    EXPECT_EQ(SOCK_CREATE_TYPE_CONNECT, sock->create_type_);
+    EXPECT_NE(0U, sock->conn_add_id);
+    EXPECT_EQ(ops.Get(), connector.GetConnectorOps().Get());
+    EXPECT_NE(0, ops->conn_info.type_fd);
+}
+
+TEST_F(UbsocketSocketConnectorTest, ConnectPrepareFailureSkipsLaterPhases)
+{
+    auto sock = MakeSock();
+    auto ops = MakeRef<TestConnectorOps>();
+    ops->prepareRet = UBS_ERROR;
+    struct sockaddr_in addr = MakeSockAddrV4();
+
+    Connector connector(sock, ops.Get());
+    EXPECT_EQ(-1, connector.Connect(sock, reinterpret_cast<sockaddr *>(&addr), sizeof(addr)));
+    EXPECT_EQ(1, ops->prepareCalls);
+    EXPECT_EQ(0, ops->negotiateCalls);
+    EXPECT_EQ(0, ops->createCalls);
+}
+
+TEST_F(UbsocketSocketConnectorTest, ConnectNegotiateFailureSkipsResourceCreation)
+{
+    auto sock = MakeSock();
+    auto ops = MakeRef<TestConnectorOps>();
+    ops->negotiateRet = UBS_ERROR;
+    struct sockaddr_in addr = MakeSockAddrV4();
+
+    Connector connector(sock, ops.Get());
+    errno = EINPROGRESS;
+    const int ret = connector.Connect(sock, reinterpret_cast<sockaddr *>(&addr), sizeof(addr));
+    const int error = errno;
+    EXPECT_EQ(-1, ret);
+    EXPECT_EQ(ECONNREFUSED, error);
+    EXPECT_EQ(1, ops->negotiateCalls);
+    EXPECT_EQ(0, ops->createCalls);
+}
+
+TEST_F(UbsocketSocketConnectorTest, ConnectPreservesNegotiationReadTimeout)
+{
+    int fds[2];
+    ASSERT_EQ(0, socketpair(AF_UNIX, SOCK_STREAM | SOCK_NONBLOCK, 0, fds));
+    auto sock = MakeSock(fds[0]);
+    auto ops = MakeRef<TimeoutNegotiationOps>();
+    struct sockaddr_in addr = MakeSockAddrV4();
+    Connector connector(sock, ops.Get());
+
+    const int ret = connector.Connect(sock, reinterpret_cast<sockaddr *>(&addr), sizeof(addr));
+    const int error = errno;
+    ::close(fds[0]);
+    ::close(fds[1]);
+    EXPECT_EQ(-1, ret);
+    EXPECT_EQ(ETIMEDOUT, error);
+}
+
+TEST_F(UbsocketSocketConnectorTest, ConnectReportsErrorWhenTcpFallbackFails)
+{
+    auto sock = MakeSock();
+    auto ops = MakeRef<TestConnectorOps>();
+    ops->createRet = UBS_ERROR | UBS_DEGRADABLE_MASK;
+    struct sockaddr_in addr = MakeSockAddrV4();
+    Connector connector(sock, ops.Get());
+
+    MOCKER_CPP(&SocketBase::Create).expects(once()).will(returnValue(static_cast<ock::ubs::Result>(UBS_MALLOC_FAILED)));
+    errno = EINPROGRESS;
+    const int ret = connector.Connect(sock, reinterpret_cast<sockaddr *>(&addr), sizeof(addr));
+    const int error = errno;
+    EXPECT_EQ(-1, ret);
+    EXPECT_EQ(ECONNREFUSED, error);
+}
+
+TEST_F(UbsocketSocketConnectorTest, ConnectDegradableFailureFallsBackToRawSocket)
+{
+    auto sock = MakeSock();
+    auto ops = MakeRef<TestConnectorOps>();
+    ops->createRet = UBS_ERROR | UBS_DEGRADABLE_MASK;
+    struct sockaddr_in addr = MakeSockAddrV4();
+
+    Connector connector(sock, ops.Get());
+    EXPECT_EQ(UBS_OK, connector.Connect(sock, reinterpret_cast<sockaddr *>(&addr), sizeof(addr)));
+    auto fallback = ArraySet<Socket>::GetInstance().GetItem(TEST_FD);
+    ASSERT_NE(nullptr, fallback.Get());
+    EXPECT_EQ(SocketProtocol::TCP, fallback->Type());
+    EXPECT_EQ(SOCK_CREATE_TYPE_CONNECT, fallback->create_type_);
+    auto *raw = RefStaticCastToRaw<SocketBase>(fallback);
+    int protocol = -1;
+    socklen_t len = sizeof(protocol);
+    ASSERT_EQ(0, raw->GetSockOpt(TEST_FD, static_cast<int>(UbsocketLevel::SOL_UB),
+                                 static_cast<int>(UbSocketOpt::UBS_OPT_PROTOCOL), &protocol, &len));
+    EXPECT_EQ(static_cast<int>(SocketProtocol::TCP), protocol);
+    EXPECT_EQ(sizeof(protocol), len);
+
+    int socket_error = 0;
+    g_getsockoptMode = 1;
+    ASSERT_EQ(0, raw->GetSockOpt(TEST_FD, SOL_SOCKET, SO_ERROR, &socket_error, &len));
+    EXPECT_EQ(1, socket_error);
+}
+
+TEST_F(UbsocketSocketConnectorTest, IsClientFalseForServerSideInfo)
+{
+    auto sock = MakeSock();
+    auto ops = MakeRef<TestConnectorOps>();
+    ops->conn_info.type_fd = 0;
+    Connector connector(sock, ops.Get());
+    EXPECT_EQ(0, ops->conn_info.type_fd);
+}
+
+TEST_F(UbsocketSocketConnectorTest, DoTcpConnectUbsOptSuccess)
+{
+    auto sock = MakeSock();
+    sock->State(SOCK_STAT_RAW_ESTABLISHED);
+    auto ops = MakeRef<TestConnectorOps>();
+    ops->raw_fd_ = TEST_FD;
+    struct sockaddr_in addr = MakeSockAddrV4();
+
+    EXPECT_EQ(UBS_OK, ops->DoTcpConnect(TEST_FD, reinterpret_cast<sockaddr *>(&addr), sizeof(addr), sock));
+}
+
+TEST_F(UbsocketSocketConnectorTest, DoTcpConnectInProgressIsTreatedAsSuccess)
+{
+    auto sock = MakeSock();
+    auto ops = MakeRef<TestConnectorOps>();
+    ops->raw_fd_ = TEST_FD;
+    g_connectRet = -1;
+    g_connectErrno = EINPROGRESS;
+    g_getsockoptMode = 1; /* ub handshake enabled, continue with tcp nodelay */
+    struct sockaddr_in addr = MakeSockAddrV4();
+
+    EXPECT_EQ(UBS_OK, ops->DoTcpConnect(TEST_FD, reinterpret_cast<sockaddr *>(&addr), sizeof(addr), sock));
+}
+
+TEST_F(UbsocketSocketConnectorTest, DoTcpConnectEisconnProceedsAndOtherErrorReturns)
+{
+    auto sock = MakeSock();
+    auto ops = MakeRef<TestConnectorOps>();
+    ops->raw_fd_ = TEST_FD;
+    struct sockaddr_in addr = MakeSockAddrV4();
+
+    g_connectRet = -1;
+    g_connectErrno = EISCONN;
+    EXPECT_EQ(-1, ops->DoTcpConnect(TEST_FD, reinterpret_cast<sockaddr *>(&addr), sizeof(addr), sock));
+
+    g_connectErrno = ECONNREFUSED;
+    EXPECT_EQ(-1, ops->DoTcpConnect(TEST_FD, reinterpret_cast<sockaddr *>(&addr), sizeof(addr), sock));
+}

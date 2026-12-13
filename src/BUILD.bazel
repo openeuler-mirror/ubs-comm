@@ -1,5 +1,26 @@
 load("@rules_cc//cc:defs.bzl", "cc_binary", "cc_import", "cc_library")
 
+config_setting(
+    name = "ubsocket_with_asan",
+    values = {"define": "ubsocket_with_asan=true"},
+)
+
+# urma 加载方式：默认 link（编译期链接 liburma.so），
+# 传 --define ubsocket_urma_dlopen=true 切换为 dlopen（运行时加载）。
+config_setting(
+    name = "ubsocket_urma_dlopen",
+    values = {"define": "ubsocket_urma_dlopen=true"},
+)
+
+UBSOCKET_ASAN_COPTS = [
+    "-fsanitize=address",
+    "-fno-omit-frame-pointer",
+    "-DUBS_BUILD_WITH_ASAN",
+]
+
+UBSOCKET_ASAN_LINKOPTS = [
+    "-fsanitize=address",
+]
 
 cc_library(
     name = "boundscheck_lib",
@@ -36,6 +57,34 @@ cc_library(
     visibility = ["//visibility:public"],
 )
 
+# Release metadata (Bazel build stamping): generate build_stamp.h from the workspace status file.
+# tools/workspace_status.sh (the --workspace_status_command in .bazelrc) emits two STABLE_ keys:
+#   STABLE_GIT_COMMIT -> UBS_GIT_LAST_COMMIT (bare token, stringified twice through UBS_XSTR)
+#   STABLE_BUILD_TIME -> UBS_BUILD_TIME (string literal)
+# Without a status script neither macro is generated and the #ifndef fallbacks in
+# ubsocket_version.h apply (unknown / compile-time timestamp).
+# stamp = True makes this genrule depend on bazel-out/stable-status.txt and volatile-status.txt.
+genrule(
+    name = "generate_ubs_build_stamp",
+    outs = ["build_stamp.h"],
+    stamp = True,
+    cmd = "{ " +
+          "echo '#ifndef UBS_COMM_BUILD_STAMP_H'; " +
+          "echo '#define UBS_COMM_BUILD_STAMP_H'; " +
+          "sed -nE 's/^STABLE_GIT_COMMIT (.*)/#define UBS_GIT_LAST_COMMIT \\1/p' bazel-out/stable-status.txt; " +
+          "sed -nE 's/^STABLE_BUILD_TIME (.*)/#define UBS_BUILD_TIME \"\\1\"/p' bazel-out/stable-status.txt; " +
+          "echo '#endif // UBS_COMM_BUILD_STAMP_H'; } > $@",
+)
+
+# Expose the generated header through the virtual include path ubs_build_stamp/build_stamp.h,
+# so that every consumer uses the same include spelling regardless of its package.
+cc_library(
+    name = "ubs_build_stamp",
+    hdrs = [":generate_ubs_build_stamp"],
+    include_prefix = "ubs_build_stamp",
+    visibility = ["//visibility:public"],
+)
+
 cc_binary(
     name = "libubsocket.so",
     srcs = glob([
@@ -50,7 +99,14 @@ cc_binary(
         "-D_GNU_SOURCE",
         "-std=c++17",
         "-fPIC",
-    ],
+    ] + select({
+        ":ubsocket_with_asan": UBSOCKET_ASAN_COPTS,
+        "//conditions:default": [],
+    }),
+    linkopts = select({
+        ":ubsocket_with_asan": UBSOCKET_ASAN_LINKOPTS,
+        "//conditions:default": [],
+    }),
     includes = [".", "ubsocket", "ubsocket/brpc"],
     deps = [
         ":boundscheck_lib",  # 依赖 boundscheck 库
@@ -68,14 +124,32 @@ cc_library(
 
     # 对外公开的.h文件
     hdrs = glob(["ubsocket/include/*.h"]),
+    # Only csrc/common/ubsocket_version.cpp includes the generated build_stamp.h, so a new
+    # release timestamp recompiles just that TU plus the link, with no library-wide rebuild.
+    local_defines = ["UBS_USE_BUILD_STAMP"],
     copts = [
         "-D_GNU_SOURCE",
-        # urma 模式（和原代码 ubsocket.cpp 硬编码 UrmaBackend::Init 一致）
-        "-DURMA_DLOPEN_BACKEND_ENABLED",
         "-DURMA_BACKEND_ENABLED",
         "-std=c++17",
         "-fPIC",
-    ],
+        "-isystem/usr/include/ub/umdk/urma",
+        "-isystem/usr/include/umdk/urma",
+    ] + select({
+        # 默认 link：编译期直接绑定 ::urma_* 并链接 liburma.so/liburma-udma.so
+        ":ubsocket_urma_dlopen": ["-DURMA_DLOPEN_BACKEND_ENABLED"],
+        "//conditions:default": ["-DURMA_LINK_BACKEND_ENABLED"],
+    }) + select({
+        ":ubsocket_with_asan": UBSOCKET_ASAN_COPTS,
+        "//conditions:default": [],
+    }),
+    linkopts = select({
+        # dlopen 模式运行时加载，不需要链接 liburma
+        ":ubsocket_urma_dlopen": [],
+        "//conditions:default": ["-lurma", "-lurma-udma"],
+    }) + select({
+        ":ubsocket_with_asan": UBSOCKET_ASAN_LINKOPTS,
+        "//conditions:default": [],
+    }),
     includes = [
         "ubsocket/include",
         "ubsocket",
@@ -83,7 +157,6 @@ cc_library(
         "ubsocket/csrc/common",
         "ubsocket/csrc/core",
         "ubsocket/csrc/core/urma",
-        "ubsocket/csrc/core/urma/credit_scheduler",
         "ubsocket/csrc/iobuf",
         "ubsocket/csrc/profiling",
         "ubsocket/csrc/under_api",
@@ -92,6 +165,7 @@ cc_library(
     deps = [
         ":boundscheck_lib",
         ":ubsocket_version_defs",
+        ":ubs_build_stamp",
     ],
     visibility = ["//visibility:public"],
 )
@@ -112,7 +186,14 @@ cc_binary(
         "-std=c++17",
         "-fPIC",
         "-Wno-unused-function"
-    ],
+    ] + select({
+        ":ubsocket_with_asan": UBSOCKET_ASAN_COPTS,
+        "//conditions:default": [],
+    }),
+    linkopts = select({
+        ":ubsocket_with_asan": UBSOCKET_ASAN_LINKOPTS,
+        "//conditions:default": [],
+    }),
     deps = [
         "//src:ubsocket"
     ],
@@ -130,7 +211,14 @@ cc_binary(
         "-D_GNU_SOURCE",
         "-std=c++17",
         "-fPIC"
-    ],
+    ] + select({
+        ":ubsocket_with_asan": UBSOCKET_ASAN_COPTS,
+        "//conditions:default": [],
+    }),
+    linkopts = select({
+        ":ubsocket_with_asan": UBSOCKET_ASAN_LINKOPTS,
+        "//conditions:default": [],
+    }),
     includes = [".", "ubsocket", "ubsocket/csrc/cli"],
     deps = [
         ":boundscheck_lib",  # 依赖 boundscheck 库

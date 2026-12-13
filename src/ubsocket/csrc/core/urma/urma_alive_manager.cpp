@@ -10,6 +10,7 @@
  */
 
 #include "urma_socket.h"
+
 #include "urma_alive_manager.h"
 
 namespace ock {
@@ -30,8 +31,8 @@ Result UrmaAliveManager::Init(const UrmaAliveConf &options_)
     options = options_;
     mWorkerThread = std::thread(&UrmaAliveManager::RunInThread, this);
 
-    UBS_VLOG_DEBUG("UrmaAliveManager started, keep_alive_time=%u s, intvl=%u s, probes=%u\n",
-                  options.keepalive_time, options.keepalive_intvl, options.keepalive_probes);
+    UBS_VLOG_DEBUG("UrmaAliveManager started, keep_alive_time=%u s, intvl=%u s, probes=%u\n", options.keepalive_time,
+                   options.keepalive_intvl, options.keepalive_probes);
     return UBS_OK;
 }
 
@@ -107,7 +108,7 @@ void UpdateTimespec(struct timespec *t, uint64_t ms)
 
 void UrmaAliveManager::RunInThread()
 {
-    pthread_setname_np(pthread_self(), "ub_keep_alive");
+    pthread_setname_np(pthread_self(), "ubs_keepalive");
     struct timespec exceptTime;
     // 初始化wait超时时间
     clock_gettime(CLOCK_REALTIME, &exceptTime);
@@ -119,8 +120,10 @@ void UrmaAliveManager::RunInThread()
         if (!mRunning) {
             break;
         }
-        ArraySet<Socket>::GetInstance().ForEach(
-            [&](int fd, Socket *socket) { CheckSocket(socket, ubsocket_get_timeNs()); });
+        if (KeepAliveEnable()) {
+            ArraySet<Socket>::GetInstance().ForEach(
+                [&](int fd, Socket *socket) { CheckSocket(socket, ubsocket_get_timeNs()); });
+        }
 
         // 刷新wait的超时时间
         clock_gettime(CLOCK_REALTIME, &exceptTime);
@@ -130,12 +133,15 @@ void UrmaAliveManager::RunInThread()
 
 void UrmaAliveManager::CheckSocket(Socket *socket, uint64_t now)
 {
-    if (socket == nullptr || socket->Type() != SocketType::SOCK_TYPE_URMA) {
+    if (socket == nullptr || socket->Type() != SocketProtocol::URMA) {
         return;
     }
     auto *urmaSocket = RefStaticCastToRaw<UrmaSocket, Socket>(socket);
     // The acquire in CanKeepAlive observes resources published after peer import/ack.
     if (!urmaSocket->CanKeepAlive()) {
+        return;
+    }
+    if (!KeepAliveEnable()) {
         return;
     }
     auto info = urmaSocket->GetAliveInfo();

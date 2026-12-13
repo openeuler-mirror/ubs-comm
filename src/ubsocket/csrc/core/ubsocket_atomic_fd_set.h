@@ -545,7 +545,6 @@ private:
     AtomicFdSet &operator=(const AtomicFdSet &) = delete; ///< Non-copy-assignable.
     AtomicFdSet &operator=(AtomicFdSet &&) = delete;      ///< Non-move-assignable.
 
-    static constexpr uint32_t FD_CAPACITY_HARD_LIMIT = 65536; ///< Hard upper bound on capacity.
     uint32_t capacity_{0};                                    ///< Current capacity (0 until Initialize()).
     AtomicFdSlot *atomic_fd_slots_{nullptr}; ///< Pointer to the slot array (nullptr until Initialize()).
 };

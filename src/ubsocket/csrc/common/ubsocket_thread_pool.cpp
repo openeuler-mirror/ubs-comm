@@ -44,6 +44,7 @@ bool ExecutorService::Start(uint32_t queueCapacity)
     while (startedThreadNum_ < threadNum_) {
         std::this_thread::sleep_for(std::chrono::microseconds(1));
     }
+    stopped_ = false;
     started_ = true;
     return true;
 }
@@ -66,6 +67,9 @@ bool ExecutorService::Execute(const Runnable &runnable)
     }
     {
         std::unique_lock<std::mutex> locker{tasksMutex_};
+        if (stopped_) {
+            return false;
+        }
         if (!tasks_.PushBack(runnable)) {
             return false;
         }
@@ -99,9 +103,14 @@ void ExecutorService::ClearExistWorkerThread()
     Runnable stopTask;
     stopTask.Type(RunnableType::STOP);
     std::unique_lock<std::mutex> locker{tasksMutex_};
+    stopped_ = true;
     for (auto i = 0U; i < workerThreads_.size(); i++) {
         while (!tasks_.PushBack(stopTask)) {
+            /* workers need tasksMutex_ in PopFront; blocking on a full queue while holding it deadlocks */
+            locker.unlock();
+            tasksCond_.notify_all();
             std::this_thread::yield();
+            locker.lock();
         }
     }
     locker.unlock();

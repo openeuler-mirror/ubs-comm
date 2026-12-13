@@ -37,11 +37,6 @@ private:
     std::string device_name_;    /* sub part of device name */
     std::string device_details_; /* how many details to show */
 };
-
-static SubCommand *CreateShow(const ParamMap &params)
-{
-    return new (std::nothrow) SubCommandShow(SUB_CMD_SHOW, params);
-}
 } // namespace golden
 
 #endif //HCOM_GOLDEN_CMD_SHOW_H

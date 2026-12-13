@@ -12,13 +12,23 @@
 
 #include <cerrno>
 #include <fcntl.h>
+#include <sys/eventfd.h>
 #include <sys/resource.h>
 #include <unistd.h>
 
+#include "ubsocket_defines.h"
 #include "ubsocket_logger.h"
+#include "under_api/dl_libc_api.h"
 
 namespace ock {
 namespace ubs {
+
+namespace {
+constexpr rlim_t HIGH_EVENT_FD_SOFT_LIMIT_THRESHOLD = 1UL << 19;
+constexpr unsigned long HIGH_EVENT_FD_MIN = FD_CAPACITY_HARD_LIMIT;
+/* Set during fd table initialization before starting eventfd users. */
+bool g_use_high_event_fd = false;
+} // namespace
 
 uint32_t ClampFdTableTarget(uint32_t want, uint64_t rlim_cur) noexcept
 {
@@ -32,15 +42,18 @@ uint32_t ClampFdTableTarget(uint32_t want, uint64_t rlim_cur) noexcept
     return want;
 }
 
-uint32_t PreExpandFdTable(uint32_t want) noexcept
+uint32_t InitFdTable(uint32_t want) noexcept
 {
+    struct rlimit limit {};
+    const bool hasSoftLimit = getrlimit(RLIMIT_NOFILE, &limit) == 0;
+    g_use_high_event_fd = hasSoftLimit && limit.rlim_cur > HIGH_EVENT_FD_SOFT_LIMIT_THRESHOLD;
+
     if (want == 0) {
         return 0;
     }
-    struct rlimit rl {};
     uint64_t soft = 0;
-    if (getrlimit(RLIMIT_NOFILE, &rl) == 0 && rl.rlim_cur != RLIM_INFINITY) {
-        soft = static_cast<uint64_t>(rl.rlim_cur);
+    if (hasSoftLimit && limit.rlim_cur != RLIM_INFINITY) {
+        soft = static_cast<uint64_t>(limit.rlim_cur);
     }
     const uint32_t target = ClampFdTableTarget(want, soft);
     if (target == 0) {
@@ -48,25 +61,41 @@ uint32_t PreExpandFdTable(uint32_t want) noexcept
                       static_cast<unsigned long long>(soft));
         return 0;
     }
-    /* 这里直接用 libc：本函数在 DlApi::Load 之前调用，且 ubsocket 不拦截 open/fcntl/close */
-    const int dummy = ::open("/dev/null", O_RDONLY | O_CLOEXEC);
+    /* Resolve libc lazily so closing the temporary fds bypasses the POSIX hooks during initialization. */
+    const int dummy = LibcApi::open("/dev/null", O_RDONLY | O_CLOEXEC, 0UL);
     if (dummy < 0) {
         UBS_VLOG_WARN("pre-expand fd table: open /dev/null failed, errno %d\n", errno);
         return 0;
     }
-    const int high = ::fcntl(dummy, F_DUPFD_CLOEXEC, static_cast<int>(target));
+    const int high = LibcApi::fcntl(dummy, F_DUPFD_CLOEXEC, static_cast<unsigned long>(target));
     const int dup_errno = errno;
     uint32_t done = 0;
     if (high < 0) {
         UBS_VLOG_WARN("pre-expand fd table to %u failed, errno %d\n", target, dup_errno);
     } else {
-        (void)::close(high);
+        (void)LibcApi::close(high);
         done = target;
         UBS_VLOG_INFO("fd table pre-expanded: want %u, target %u (RLIMIT_NOFILE soft %llu)\n", want, target,
                       static_cast<unsigned long long>(soft));
     }
-    (void)::close(dummy);
+    (void)LibcApi::close(dummy);
     return done;
+}
+
+int CreateEventFd() noexcept
+{
+    const int fd = LibcApi::eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC);
+    if (fd < 0 || !g_use_high_event_fd || fd >= static_cast<int>(HIGH_EVENT_FD_MIN)) {
+        return fd;
+    }
+
+    const int highFd = LibcApi::fcntl(fd, F_DUPFD_CLOEXEC, HIGH_EVENT_FD_MIN);
+    const int savedErrno = errno;
+    (void)LibcApi::close(fd);
+    if (highFd < 0) {
+        errno = savedErrno;
+    }
+    return highFd;
 }
 
 } // namespace ubs

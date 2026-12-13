@@ -18,6 +18,7 @@
 #include "common/ubsocket_global_setting.h"
 #include "profiling/impl/ubsocket_prof_tracer.h"
 #include "profiling/impl/ubsocket_prof_tracer_ext.h"
+#include "profiling/statistics/stat_counters.h"
 #include "under_api/urma/dl_urma_api.h"
 
 using namespace ock::ubs;
@@ -36,11 +37,12 @@ public:
     virtual void GetInfo(std::ostream &os) = 0;
 };
 
-#ifdef URMA_DLOPEN_BACKEND_ENABLED
+#ifdef URMA_BACKEND_ENABLED
 class UrmaExtraProf : public ExtraProf {
 public:
     void Start() override
     {
+        std::lock_guard<std::mutex> lock(ock::ubs::StatCounters::URMA_PERF_MUTEX);
         if (UrmaApi::IsLoaded()) {
             auto ret = UrmaApi::urma_start_perf();
             if (ret != URMA_SUCCESS) {
@@ -51,6 +53,7 @@ public:
 
     void GetInfo(std::ostream &os) override
     {
+        std::lock_guard<std::mutex> lock(ock::ubs::StatCounters::URMA_PERF_MUTEX);
         if (!UrmaApi::IsLoaded()) {
             return;
         }
@@ -144,7 +147,7 @@ int ubsocket_prof_init(ubsocket_prof_option_t *option)
 
     delete g_extra_prof;
     g_extra_prof = nullptr;
-#ifdef URMA_DLOPEN_BACKEND_ENABLED
+#ifdef URMA_BACKEND_ENABLED
     if (option->extra_prof_type == EXTRA_PROF_URMA) {
         g_extra_prof = new (std::nothrow) UrmaExtraProf();
         if (g_extra_prof != nullptr) {

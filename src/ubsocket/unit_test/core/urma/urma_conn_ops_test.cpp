@@ -19,15 +19,18 @@
 
 #include <mockcpp/mockcpp.hpp>
 
+#include "common/ubsocket_defines.h"
 #include "common/ubsocket_global_setting.h"
 #include "common/ubsocket_lock.h"
 #include "common/ubsocket_version.h"
+#include "core/ubsocket_raw_socket.h"
 #include "core/ubsocket_socket_helper.h"
 #include "core/urma/urma_backend.h"
 #include "core/urma/urma_conn_ops.h"
+#include "core/urma/urma_jetty_path_pool.h"
 #include "core/urma/urma_setting.h"
 #include "core/urma/urma_socket.h"
-#include "core/urma/urma_socket_seg_ex.h"
+#include "core/urma/urma_socket_types.h"
 #include "under_api/dl_libc_api.h"
 
 using namespace ock::ubs;
@@ -35,7 +38,7 @@ using namespace ock::ubs::urma;
 
 namespace {
 static const int TEST_FD = 100;
-static const int TEST_EVENT_FD = 700;
+static const int TEST_EVENT_FD = static_cast<int>(FD_CAPACITY_HARD_LIMIT);
 
 /* ---------- recv 行为序列 ---------- */
 struct RecvChunk {
@@ -128,7 +131,6 @@ static void PushSendWouldBlock()
 /* ---------- fcntl 状态化 mock ---------- */
 static int g_fcntl_flags = O_NONBLOCK;
 static int g_fcntl_setfl_calls = 0;
-static int g_rm_remote_calls = 0;
 static int MockFcntlStateful(int fd, int cmd, ...)
 {
     (void)fd;
@@ -165,12 +167,6 @@ static int MockShutdownOk(int, int)
     return 0;
 }
 
-/* 生产签名: rm_remote_segments(UrmaContextPtr ctx, const IdentifyNode &remote), handler 参数须一致 */
-static void MockRmRemoteSegments(UrmaContextPtr, const IdentifyNode &)
-{
-    ++g_rm_remote_calls;
-}
-
 /* ---------- 构造辅助 ---------- */
 static struct sockaddr_in MakeTestAddr()
 {
@@ -192,9 +188,7 @@ static UrmaSocketPtr MakeTestUrmaSocket(int fd = TEST_FD)
 {
     auto sock = MakeRef<UrmaSocket>(fd);
     sock->recv_buf_addr_ = 0;
-    sock->send_buf_addr_ = 0;
-    sock->recv_buf_size_ = 0;
-    sock->send_buf_size_ = 0;
+    sock->conn_buf_size_ = 0;
     return sock;
 }
 
@@ -223,11 +217,6 @@ public:
     }
 
     void DestroySocketResources() override {}
-
-    ock::ubs::Result BuildTfoPayload(uint8_t *, int &, const SocketPtr &) override
-    {
-        return UBS_OK;
-    }
 
     ock::ubs::Result prepare_result = UBS_OK;
 };
@@ -278,6 +267,10 @@ static UrmaNegotiateReq MakeCompatReq()
     req.send_buf_kb = UrmaSetting::UBS_CONNECTS_BUF_DEFAULT_KB;
     req.recv_buf_kb = UrmaSetting::UBS_CONNECTS_BUF_DEFAULT_KB;
     req.conn_flag = URMA_SOCKET_MASK_DEGRADE;
+    req.context_count = 1; /* legacy enumeration, no longer used for path selection */
+    req.context_health[0].eid_index = 0;
+    req.context_health[0].is_bad = 0;
+    req.client_physical_cpu_id = 0;
     return req;
 }
 
@@ -290,14 +283,28 @@ static UrmaNegotiateRsp MakeCompatRsp(int ret_code = 0)
     rsp.send_buf_kb = UrmaSetting::UBS_CONNECTS_BUF_DEFAULT_KB;
     rsp.recv_buf_kb = UrmaSetting::UBS_CONNECTS_BUF_DEFAULT_KB;
     rsp.conn_flag = URMA_SOCKET_MASK_DEGRADE;
+    rsp.selected_context_index = -1;
+    rsp.selected_path_id = 1;
     return rsp;
 }
 
-static ock::ubs::Result MockCreateUrmaSocket(int fd, SocketType, SocketPtr &sock)
+static ock::ubs::Result MockCreateSocket(int fd, SocketProtocol protocol, SocketPtr &sock)
 {
+    if (protocol == SocketProtocol::TCP) {
+        auto raw = MakeRef<RawSocket>(fd);
+        raw->State(SOCK_STAT_RAW_ESTABLISHED);
+        sock = RefConvert<RawSocket, Socket>(raw);
+        return UBS_OK;
+    }
     UrmaSocketPtr created = MakeTestUrmaSocket(fd);
     sock = RefConvert<UrmaSocket, Socket>(created);
     return UBS_OK;
+}
+
+/* 异步建链成功路径 DropTcpRetainFd 会真实调用 dup3: mock 成功, 不触碰真实 fd 表 */
+static int MockDup3Success(int, int newfd, int)
+{
+    return newfd;
 }
 } // namespace
 
@@ -306,7 +313,6 @@ protected:
     void SetUp() override
     {
         errno = 0;
-        GlobalSetting::UBS_TRACE_ENABLED = false;
         GlobalSetting::UBS_SPLIT_TRACE_ENABLED = false;
         GlobalSetting::UBS_ENABLE_DEGRADE = true;
         GlobalSetting::UBS_BACKUP_LINK_ENABLED = false;
@@ -323,7 +329,6 @@ protected:
         g_fcntl_flags = O_NONBLOCK;
         g_fcntl_setfl_calls = 0;
         g_so_error = 0;
-        g_rm_remote_calls = 0;
 
         LibcApi::recv_ptr = MockRecvSeq;
         LibcApi::send_ptr = MockSendSeq;
@@ -464,6 +469,28 @@ TEST_F(UrmaConnOpsTest, DoWaitTcpConnect_NotUbsConnection_StagesNegotiateReq)
     GlobalMockObject::verify();
 }
 
+TEST_F(UrmaConnOpsTest, ClientBuildNegotiateReq_ReportsCooledPathMask)
+{
+    SocketPtr sock_ptr;
+    ConnectorOpsPtr conn_ops;
+    auto ops = MakeClientOps(sock_ptr, conn_ops);
+    auto *urma_sock = RefStaticCastToRaw<UrmaSocket>(sock_ptr);
+    const uint32_t dst_ip = 0x7f000004;
+    urma_sock->SetDstIp(dst_ip);
+    UrmaJettyPathPool::MarkPathCooling(dst_ip, 4, URMA_CR_ACK_TIMEOUT_ERR);
+    auto context_pool = MakeRef<UrmaContextPool>();
+    context_pool->physical_cpu_id_ = 1;
+    MOCKER_CPP(&UrmaBackend::GetContextPoll).stubs().will(returnValue(context_pool));
+
+    ASSERT_EQ(UBS_OK, ops->BuildNegotiateReq());
+    ASSERT_EQ(sizeof(uint32_t) + sizeof(UrmaNegotiateReq), ops->pending_send_buf_.size());
+    UrmaNegotiateReq req = {};
+    memcpy(&req, ops->pending_send_buf_.data() + sizeof(uint32_t), sizeof(req));
+    EXPECT_EQ(0x08, static_cast<unsigned>(req.path_cooling_mask));
+    EXPECT_EQ(1, req.client_physical_cpu_id);
+    GlobalMockObject::verify();
+}
+
 /* ==================== DoWaitNegotiate (Client) ==================== */
 
 TEST_F(UrmaConnOpsTest, ClientDoWaitNegotiate_FlushEagain_ReturnsPending)
@@ -529,13 +556,15 @@ TEST_F(UrmaConnOpsTest, ClientDoWaitNegotiate_VersionMajorMismatch_ReturnsFailed
     EXPECT_EQ(ECONNREFUSED, ops->FailureErrno());
 }
 
-TEST_F(UrmaConnOpsTest, ClientDoWaitNegotiate_CreateResourcesFail_DegradableByConnFlag)
+TEST_F(UrmaConnOpsTest, ClientDoWaitNegotiate_CreateResourcesFail_StagesDegradeSentinelSeg)
 {
     SocketPtr sock_ptr;
     ConnectorOpsPtr conn_ops;
     auto ops = MakeClientOpsInState(sock_ptr, conn_ops, ConnState::kWaitNegotiate);
     auto dev = MakeRef<UrmaDevice>("ut_dev", "", urma_device_attr_t{});
-    ops->sorted_contexts_.push_back(MakeRef<UrmaContext>(nullptr, dev, urma_eid_info_t{}));
+    auto context_pool = MakeRef<UrmaContextPool>();
+    context_pool->contexts_by_index_[6] = MakeRef<UrmaContext>(nullptr, dev, urma_eid_info_t{});
+    MOCKER_CPP(&UrmaBackend::GetContextPoll).stubs().will(returnValue(context_pool));
     UrmaNegotiateRsp rsp = MakeCompatRsp();
     rsp.conn_flag = URMA_SOCKET_MASK_DEGRADE;
     std::vector<uint8_t> wire = MakeLpFrame(&rsp, sizeof(rsp));
@@ -545,8 +574,12 @@ TEST_F(UrmaConnOpsTest, ClientDoWaitNegotiate_CreateResourcesFail_DegradableByCo
     MOCKER_CPP(&SocketBase::GenerateSocketCommOps).stubs().will(returnValue(static_cast<ock::ubs::Result>(UBS_OK)));
     MOCKER_CPP(&UrmaSocket::CreateUrmaResources).stubs().will(returnValue(static_cast<ock::ubs::Result>(UBS_ERROR)));
 
-    EXPECT_EQ(ConnStageResult::kFailed, ops->Execute(1000));
-    EXPECT_TRUE(ops->degradable_); /* rsp conn_flag 带 DEGRADABLE → 失败可降级 */
+    EXPECT_EQ(ConnStageResult::kPending, ops->Execute(1000));
+    EXPECT_EQ(ConnState::kWaitPeerRes, ops->State());
+    ASSERT_EQ(sizeof(UrmaSockSegExInfo), ops->pending_send_buf_.size());
+    UrmaSockSegExInfo staged = {};
+    memcpy(&staged, ops->pending_send_buf_.data(), sizeof(staged));
+    EXPECT_EQ(URMA_EXCHANGE_DEGRADE_SENTINEL, staged.ex.exchange_version);
     GlobalMockObject::verify();
 }
 
@@ -556,7 +589,9 @@ TEST_F(UrmaConnOpsTest, ClientDoWaitNegotiate_Happy_StagesLocalSegAndSwitchesSta
     ConnectorOpsPtr conn_ops;
     auto ops = MakeClientOpsInState(sock_ptr, conn_ops, ConnState::kWaitNegotiate);
     auto dev = MakeRef<UrmaDevice>("ut_dev", "", urma_device_attr_t{});
-    ops->sorted_contexts_.push_back(MakeRef<UrmaContext>(nullptr, dev, urma_eid_info_t{}));
+    auto context_pool = MakeRef<UrmaContextPool>();
+    context_pool->contexts_by_index_[6] = MakeRef<UrmaContext>(nullptr, dev, urma_eid_info_t{});
+    MOCKER_CPP(&UrmaBackend::GetContextPoll).stubs().will(returnValue(context_pool));
     UrmaNegotiateRsp rsp = MakeCompatRsp();
     std::vector<uint8_t> wire = MakeLpFrame(&rsp, sizeof(rsp));
     PushSendOk();
@@ -574,6 +609,33 @@ TEST_F(UrmaConnOpsTest, ClientDoWaitNegotiate_Happy_StagesLocalSegAndSwitchesSta
     /* 协商配置已应用到 socket */
     UrmaSocket *urma_sock = RefStaticCastToRaw<UrmaSocket>(sock_ptr);
     EXPECT_EQ(rsp.trans_mode, urma_sock->trans_mode);
+    EXPECT_EQ(rsp.selected_path_id, urma_sock->PathId());
+    EXPECT_EQ(6, urma_sock->LocalActiveIndex());
+    GlobalMockObject::verify();
+}
+
+TEST_F(UrmaConnOpsTest, ClientDoWaitNegotiate_NoUsablePath_SkipsInitBufsAndDegrades)
+{
+    SocketPtr sock_ptr;
+    ConnectorOpsPtr conn_ops;
+    auto ops = MakeClientOpsInState(sock_ptr, conn_ops, ConnState::kWaitNegotiate);
+    /* 对端所有 path 冷却时回 selected_path_id=0，本端解析不到 context */
+    auto context_pool = MakeRef<UrmaContextPool>();
+    MOCKER_CPP(&UrmaBackend::GetContextPoll).stubs().will(returnValue(context_pool));
+    UrmaNegotiateRsp rsp = MakeCompatRsp();
+    rsp.selected_path_id = 0;
+    std::vector<uint8_t> wire = MakeLpFrame(&rsp, sizeof(rsp));
+    PushSendOk();
+    PushRecvData(wire.data(), wire.size());
+
+    EXPECT_EQ(ConnStageResult::kFailed, ops->Execute(1000));
+    EXPECT_EQ(ECONNREFUSED, ops->FailureErrno());
+    EXPECT_TRUE(ops->degradable_); /* rsp conn_flag 带 DEGRADABLE → 带内降级 */
+
+    /* 无 context 时不得进入 InitBufs：eager 发送 buf 分配会解引用空 context 崩溃 */
+    UrmaSocket *urma_sock = RefStaticCastToRaw<UrmaSocket>(sock_ptr);
+    EXPECT_TRUE(urma_sock->context_ == nullptr);
+    EXPECT_EQ(static_cast<uintptr_t>(0), urma_sock->recv_buf_addr_);
     GlobalMockObject::verify();
 }
 
@@ -649,16 +711,19 @@ TEST_F(UrmaConnOpsTest, ServerDoWaitNegotiate_FlushRspEagain_ReturnsPending)
     EXPECT_TRUE(ops->WantsWritable());
 }
 
-TEST_F(UrmaConnOpsTest, ServerDoWaitNegotiate_Happy_CreatesSocketAndStagesLocalSeg)
+TEST_F(UrmaConnOpsTest, ServerDoWaitNegotiate_HappySkipsMaskedPathAndStagesLocalSeg)
 {
     auto ops = MakeServerOps();
     UrmaNegotiateReq req = MakeCompatReq();
+    req.path_cooling_mask = 0x01;
     std::vector<uint8_t> wire = MakeLpFrame(&req, sizeof(req));
     PushRecvData(wire.data(), wire.size());
     PushSendOk();
 
-    MOCKER(eventfd).stubs().will(returnValue(TEST_EVENT_FD));
-    MOCKER_CPP(&SocketBase::Create).stubs().will(invoke(MockCreateUrmaSocket));
+    LibcApi::eventfd_ptr = [](unsigned int, int) {
+        return TEST_EVENT_FD;
+    };
+    MOCKER_CPP(&SocketBase::Create).stubs().will(invoke(MockCreateSocket));
     MOCKER_CPP(&SocketBase::GenerateSocketCommOps).stubs().will(returnValue(static_cast<ock::ubs::Result>(UBS_OK)));
     MOCKER_CPP(&UrmaSocket::CreateUrmaResources).stubs().will(returnValue(static_cast<ock::ubs::Result>(UBS_OK)));
     MOCKER_CPP(&UrmaSocket::BuildLocalSegExInfo).stubs().will(returnValue(static_cast<ock::ubs::Result>(UBS_OK)));
@@ -666,18 +731,23 @@ TEST_F(UrmaConnOpsTest, ServerDoWaitNegotiate_Happy_CreatesSocketAndStagesLocalS
     auto dev = MakeRef<UrmaDevice>("ut_dev", "", urma_device_attr_t{});
     auto tmp_ctx = MakeRef<UrmaContext>(nullptr, dev, urma_eid_info_t{});
     tmp_ctx->SetAffinity(false);
-    tmp_context_pool->sorted_contexts_.push_back(tmp_ctx);
+    tmp_context_pool->contexts_by_index_[6] = tmp_ctx;
+    tmp_context_pool->contexts_by_index_[7] = tmp_ctx;
     MOCKER_CPP(&UrmaBackend::GetContextPoll).stubs().will(returnValue(tmp_context_pool));
 
     EXPECT_EQ(ConnStageResult::kPending, ops->Execute(1000));
     EXPECT_EQ(ConnState::kWaitPeerRes, ops->State());
     ASSERT_NE(nullptr, ops->urma_sock_);
+    EXPECT_EQ(2, ops->selected_path_id_);
+    EXPECT_EQ(7, ops->local_active_index_);
+    EXPECT_EQ(2, ops->urma_sock_->PathId());
+    EXPECT_EQ(7, ops->urma_sock_->LocalActiveIndex());
     EXPECT_NE(nullptr, ops->sock_.Get());
     EXPECT_EQ(TEST_EVENT_FD, ops->urma_sock_->event_fd_);
     EXPECT_EQ(SOCK_CREATE_TYPE_ACCEPT, ops->sock_->create_type_);
     EXPECT_FALSE(ops->pending_send_buf_.empty());
     /* server 侧协商结果来自 req/本端 */
-    EXPECT_EQ(req.peer_version, ops->urma_sock_->GetPeerVersion());
+    EXPECT_EQ(req.peer_version, ops->peer_version_);
     GlobalMockObject::verify();
 }
 
@@ -731,11 +801,12 @@ TEST_F(UrmaConnOpsTest, DoWaitPeerRes_RecvError_ReturnsFailed)
     EXPECT_EQ(ECONNREFUSED, ops->FailureErrno());
 }
 
-TEST_F(UrmaConnOpsTest, DoWaitPeerRes_ImportPeerFails_ReturnsFailed)
+TEST_F(UrmaConnOpsTest, DoWaitPeerRes_ImportPeerFails_StagesFailureAck)
 {
     SocketPtr sock_ptr;
     ConnectorOpsPtr conn_ops;
     auto ops = MakeClientOps(sock_ptr, conn_ops);
+    RefStaticCastToRaw<UrmaSocket>(sock_ptr)->SetSocketFlags(URMA_SOCKET_MASK_DEGRADE);
     ops->state_.store(ConnState::kWaitPeerRes, std::memory_order_release);
     ops->StageControl("seg", 3);
     UrmaSockSegExInfo peer = {};
@@ -746,7 +817,16 @@ TEST_F(UrmaConnOpsTest, DoWaitPeerRes_ImportPeerFails_ReturnsFailed)
     auto tmp_context_pool = MakeRef<UrmaContextPool>();
     MOCKER_CPP(&UrmaBackend::GetContextPoll).stubs().will(returnValue(tmp_context_pool));
 
-    EXPECT_EQ(ConnStageResult::kFailed, ops->Execute(1000));
+    EXPECT_EQ(ConnStageResult::kPending, ops->Execute(1000));
+    EXPECT_EQ(ConnState::kWaitPeerAck, ops->State());
+    EXPECT_TRUE(ops->import_remote_failed_);
+    EXPECT_TRUE(ops->degrade_requested_);
+    /* Peer ACK not received yet: TCP must not be marked deliverable */
+    EXPECT_FALSE(ops->degradable_);
+    ASSERT_EQ(sizeof(ock::ubs::Result), ops->pending_send_buf_.size());
+    ock::ubs::Result staged = 0;
+    memcpy(&staged, ops->pending_send_buf_.data(), sizeof(staged));
+    EXPECT_NE(0u, static_cast<uint32_t>(staged) & UBS_DEGRADABLE_MASK);
     EXPECT_FALSE(ops->peer_imported_.load());
     GlobalMockObject::verify();
 }
@@ -772,6 +852,38 @@ TEST_F(UrmaConnOpsTest, ServerDoWaitPeerRes_Happy_RegistersAndStagesAck)
     EXPECT_TRUE(ops->peer_imported_.load());
     EXPECT_FALSE(ops->pending_send_buf_.empty()); /* ack 已暂存 */
     EXPECT_NE(nullptr, ArraySet<Socket>::GetInstance().GetItem(TEST_FD).Get());
+    GlobalMockObject::verify();
+}
+
+TEST_F(UrmaConnOpsTest, ServerImportFailure_CompletesAckExchangeBeforeDegrade)
+{
+    auto ops = MakeServerOps();
+    ops->state_.store(ConnState::kWaitPeerRes, std::memory_order_release);
+    ops->sock_ = RefConvert<UrmaSocket, Socket>(MakeTestUrmaSocket());
+    ops->urma_sock_ = RefStaticCastToRaw<UrmaSocket>(ops->sock_);
+    ops->urma_sock_->SetSocketFlags(URMA_SOCKET_MASK_DEGRADE);
+    ops->StageControl("seg", 3);
+    UrmaSockSegExInfo peer = {};
+    PushSendOk(3);
+    PushRecvData(&peer, sizeof(peer));
+    MOCKER_CPP(&UrmaSocket::ImportPeerSegments).stubs().will(returnValue(static_cast<ock::ubs::Result>(UBS_ERROR)));
+    MOCKER_CPP(&UrmaSocket::DestroyUrmaResources).stubs();
+    auto tmp_context_pool = MakeRef<UrmaContextPool>();
+    MOCKER_CPP(&UrmaBackend::GetContextPoll).stubs().will(returnValue(tmp_context_pool));
+
+    EXPECT_EQ(ConnStageResult::kPending, ops->Execute(1000));
+    EXPECT_EQ(ConnState::kWaitPeerAck, ops->State());
+    EXPECT_TRUE(ops->import_remote_failed_);
+    ASSERT_TRUE(ops->registered_.load());
+
+    ock::ubs::Result peer_ack = UBS_OK;
+    PushSendOk(sizeof(ock::ubs::Result));
+    PushRecvData(&peer_ack, sizeof(peer_ack));
+    EXPECT_EQ(ConnStageResult::kDone, ops->Execute(1000));
+    EXPECT_TRUE(ops->pending_send_buf_.empty());
+    auto raw = RefDynamicCast<RawSocket>(ArraySet<Socket>::GetInstance().GetItem(TEST_FD));
+    ASSERT_NE(nullptr, raw.Get());
+    EXPECT_EQ(SOCK_CREATE_TYPE_ACCEPT, raw->create_type_);
     GlobalMockObject::verify();
 }
 
@@ -803,22 +915,119 @@ TEST_F(UrmaConnOpsTest, DoWaitPeerAck_RecvError_ReturnsFailed)
     EXPECT_EQ(ConnStageResult::kFailed, ops->Execute(1000));
 }
 
+TEST_F(UrmaConnOpsTest, ClientDoWaitPeerAck_PeerFailure_MarksDegradable)
+{
+    SocketPtr sock_ptr;
+    ConnectorOpsPtr conn_ops;
+    auto ops = MakeClientOps(sock_ptr, conn_ops);
+    ops->state_.store(ConnState::kWaitPeerAck, std::memory_order_release);
+    RefStaticCastToRaw<UrmaSocket>(sock_ptr)->SetSocketFlags(URMA_SOCKET_MASK_DEGRADE);
+    ock::ubs::Result peer_ack = UBS_TCP_EXCHANGE | UBS_DEGRADABLE_MASK;
+    PushSendOk();
+    PushRecvData(&peer_ack, sizeof(peer_ack));
+
+    EXPECT_EQ(ConnStageResult::kFailed, ops->Execute(1000));
+    EXPECT_TRUE(ops->degradable_);
+    EXPECT_EQ(ECONNREFUSED, ops->FailureErrno());
+    EXPECT_EQ(ConnState::kWaitPeerAck, ops->State());
+}
+
+TEST_F(UrmaConnOpsTest, ClientImportFailure_PeerAckExchanged_MarksDegradable)
+{
+    SocketPtr sock_ptr;
+    ConnectorOpsPtr conn_ops;
+    auto ops = MakeClientOps(sock_ptr, conn_ops);
+    ops->state_.store(ConnState::kWaitPeerAck, std::memory_order_release);
+    ops->SetFailureErrno(ECONNREFUSED); /* as recorded by DoWaitPeerRes before waiting for the peer ACK */
+    ops->import_remote_failed_ = true;
+    ops->degrade_requested_ = true;
+    ock::ubs::Result peer_ack = UBS_OK;
+    PushRecvData(&peer_ack, sizeof(peer_ack));
+
+    EXPECT_EQ(ConnStageResult::kFailed, ops->Execute(1000));
+    EXPECT_TRUE(ops->degradable_);
+    EXPECT_EQ(ECONNREFUSED, ops->FailureErrno());
+    EXPECT_EQ(ConnState::kWaitPeerAck, ops->State());
+}
+
+TEST_F(UrmaConnOpsTest, ClientImportFailure_MissingPeerAck_TimeoutFailsWithoutTcpDelivery)
+{
+    SocketPtr sock_ptr;
+    ConnectorOpsPtr conn_ops;
+    auto ops = MakeClientOps(sock_ptr, conn_ops);
+    ops->state_.store(ConnState::kWaitPeerAck, std::memory_order_release);
+    ops->import_remote_failed_ = true;
+    ops->degrade_requested_ = true;
+
+    /* Peer ACK never arrives: recv returns EAGAIN and the connection stays in kWaitPeerAck */
+    EXPECT_EQ(ConnStageResult::kPending, ops->Execute(1000));
+    EXPECT_FALSE(ops->degradable_);
+
+    /* Reactor idle timeout: SetFailureErrno then OnConnFailed must report failure, not deliver TCP */
+    ops->SetFailureErrno(ETIMEDOUT);
+    MOCKER_CPP(&UrmaSocket::DestroyUrmaResources).stubs();
+    ops->OnConnFailed();
+
+    auto *sock_base = RefStaticCastToRaw<SocketBase>(sock_ptr);
+    EXPECT_EQ(ETIMEDOUT, sock_base->connect_error_.load());
+    EXPECT_EQ(SOCK_STAT_CLOSE, sock_ptr->State());
+    /* No RawSocket delivered: the fd slot must not be replaced */
+    EXPECT_EQ(nullptr, ArraySet<Socket>::GetInstance().GetItem(TEST_FD).Get());
+    GlobalMockObject::verify();
+}
+
+TEST_F(UrmaConnOpsTest, ClientImportFailure_PartialPeerAck_TimeoutFailsWithoutTcpDelivery)
+{
+    SocketPtr sock_ptr;
+    ConnectorOpsPtr conn_ops;
+    auto ops = MakeClientOps(sock_ptr, conn_ops);
+    ops->state_.store(ConnState::kWaitPeerAck, std::memory_order_release);
+    ops->import_remote_failed_ = true;
+    ops->degrade_requested_ = true;
+    uint16_t partial_ack = 0;
+    PushRecvData(&partial_ack, sizeof(partial_ack));
+
+    /* Only half of the ACK arrives: still kPending and degradation stays uncommitted */
+    EXPECT_EQ(ConnStageResult::kPending, ops->Execute(1000));
+    EXPECT_FALSE(ops->degradable_);
+
+    ops->SetFailureErrno(ETIMEDOUT);
+    MOCKER_CPP(&UrmaSocket::DestroyUrmaResources).stubs();
+    ops->OnConnFailed();
+
+    auto *sock_base = RefStaticCastToRaw<SocketBase>(sock_ptr);
+    EXPECT_EQ(ETIMEDOUT, sock_base->connect_error_.load());
+    EXPECT_EQ(SOCK_STAT_CLOSE, sock_ptr->State());
+    EXPECT_EQ(nullptr, ArraySet<Socket>::GetInstance().GetItem(TEST_FD).Get());
+    GlobalMockObject::verify();
+}
+
 TEST_F(UrmaConnOpsTest, ClientDoWaitPeerAck_Happy_CommitsAndReturnsDone)
 {
     SocketPtr sock_ptr;
     ConnectorOpsPtr conn_ops;
     auto ops = MakeClientOps(sock_ptr, conn_ops);
     ops->state_.store(ConnState::kWaitPeerAck, std::memory_order_release);
-    ops->peer_seg_ex_.node.eid.in4.addr = 42;
+    ops->peer_seg_ex_.ex.my_recv_buf.buf = 42;
     uint32_t peer_ack = 0;
     PushSendOk();
     PushRecvData(&peer_ack, sizeof(peer_ack));
+    /* 异步建链成功即断开 TCP: dup3 /dev/null 占位成功后应置 TCP_DUPED 标志 */
+    UrmaBackend::Instance().dev_null_fd_ = 5;
+    LibcApi::dup3_ptr = MockDup3Success;
+
+    /* 本用例跳过了阶段 C（kWaitPeerRes），手动模拟其中的 BindPeerInfo 生效 */
+    UrmaSocket *urma_sock = RefStaticCastToRaw<UrmaSocket>(sock_ptr);
+    urma_sock->BindPeerInfo(ops->peer_seg_ex_.ex);
 
     EXPECT_EQ(ConnStageResult::kDone, ops->Execute(1000));
     EXPECT_EQ(ConnState::kConnEstablished, ops->State());
-    UrmaSocket *urma_sock = RefStaticCastToRaw<UrmaSocket>(sock_ptr);
     EXPECT_TRUE(urma_sock->IsBindRemote()); /* CommitRemotePeer 内 SetBindRemote(true) */
-    EXPECT_EQ(42u, urma_sock->GetPeerNode().eid.in4.addr);
+    EXPECT_EQ(42u, urma_sock->rmt_recv_buf_addr_);
+    EXPECT_TRUE(urma_sock->FdDuplicated()) << "async connect success must drop the retain TCP fd";
+
+    UrmaBackend::Instance().dev_null_fd_ = -1;
+    LibcApi::dup3_ptr = nullptr;
 }
 
 TEST_F(UrmaConnOpsTest, ServerDoWaitPeerAck_Happy_SetsEstablishedAndRestoresBlocking)
@@ -833,11 +1042,18 @@ TEST_F(UrmaConnOpsTest, ServerDoWaitPeerAck_Happy_SetsEstablishedAndRestoresBloc
     uint32_t peer_ack = 0;
     PushSendOk();
     PushRecvData(&peer_ack, sizeof(peer_ack));
+    /* 异步建链成功即断开 TCP: dup3 /dev/null 占位成功后应置 TCP_DUPED 标志 */
+    UrmaBackend::Instance().dev_null_fd_ = 5;
+    LibcApi::dup3_ptr = MockDup3Success;
 
     EXPECT_EQ(ConnStageResult::kDone, ops->Execute(1000));
     EXPECT_EQ(ConnState::kConnEstablished, ops->State());
     EXPECT_EQ(SOCK_STAT_ESTABLISHED, ops->sock_->State());
     EXPECT_EQ(1, g_fcntl_setfl_calls); /* OnConnEstablished 恢复 blocking 触发 SETFL */
+    EXPECT_TRUE(ops->urma_sock_->FdDuplicated()) << "async accept success must drop the retain TCP fd";
+
+    UrmaBackend::Instance().dev_null_fd_ = -1;
+    LibcApi::dup3_ptr = nullptr;
 }
 
 /* ==================== OnConnDone ==================== */
@@ -919,20 +1135,17 @@ TEST_F(UrmaConnOpsTest, ServerOnConnFailed_UnregistersWithoutEvictingSharedSegme
     ops->sock_ = RefConvert<UrmaSocket, Socket>(reg_sock);
     ops->urma_sock_ = reg_sock.Get();
     ArraySet<Socket>::GetInstance().OverrideItem(TEST_FD, reg_sock.Get());
-    MOCKER_CPP(&UrmaIoBufferPool::rm_remote_segments).stubs().will(invoke(MockRmRemoteSegments));
 
     ops->OnConnFailed();
     EXPECT_EQ(nullptr, ArraySet<Socket>::GetInstance().GetItem(TEST_FD).Get());
     EXPECT_FALSE(ops->registered_.load());
     /* This callback unregisters the socket without evicting the shared segment cache. */
     EXPECT_TRUE(ops->peer_imported_.load());
-    EXPECT_EQ(0, g_rm_remote_calls);
 
     ops->OnConnFailed();
     EXPECT_EQ(nullptr, ArraySet<Socket>::GetInstance().GetItem(TEST_FD).Get());
     EXPECT_FALSE(ops->registered_.load());
     EXPECT_TRUE(ops->peer_imported_.load());
-    EXPECT_EQ(0, g_rm_remote_calls);
     GlobalMockObject::verify();
 }
 
@@ -947,26 +1160,24 @@ TEST_F(UrmaConnOpsTest, CleanStaleSockMarksMatchingAcceptedSocketBroken)
     stale->State(SOCK_STAT_ESTABLISHED);
     ArraySet<Socket>::GetInstance().OverrideItem(staleFd, stale.Get());
     LibcApi::shutdown_ptr = MockShutdownOk;
-    MOCKER_CPP(&UrmaIoBufferPool::rm_remote_segments).expects(never());
 
     ops->CleanStaleSock(staleConnId);
     EXPECT_EQ(SOCK_STAT_BROKEN, stale->State());
     EXPECT_TRUE(stale->socket_readable_ready_.load());
-    EXPECT_EQ(0, g_rm_remote_calls);
     GlobalMockObject::verify();
 }
 
 TEST_F(UrmaConnOpsTest, DegradeToTcpReplacesRegisteredSocket)
 {
-    SocketPtr sockPtr;
+    SocketPtr sock_ptr;
     ConnectorOpsPtr connectorOps;
-    auto ops = MakeClientOps(sockPtr, connectorOps);
-    ArraySet<Socket>::GetInstance().OverrideItem(TEST_FD, sockPtr.Get());
+    auto ops = MakeClientOps(sock_ptr, connectorOps);
+    ArraySet<Socket>::GetInstance().OverrideItem(TEST_FD, sock_ptr.Get());
 
     EXPECT_TRUE(ops->DegradeToTcp());
     auto replacement = ArraySet<Socket>::GetInstance().GetItem(TEST_FD);
     ASSERT_NE(nullptr, replacement.Get());
-    EXPECT_EQ(SocketType::SOCK_TYPE_TCP, replacement->Type());
+    EXPECT_EQ(SocketProtocol::TCP, replacement->Type());
     EXPECT_EQ(SOCK_CREATE_TYPE_CONNECT, replacement->create_type_);
 }
 

@@ -22,22 +22,10 @@ namespace golden {
 #define PONG_MSG "pong"
 #define MSG_LEN 4
 
-static int SetNonBlocking(int fd)
-{
-    int flags = fcntl(fd, F_GETFL, 0);
-    if (flags < 0) {
-        return -errno;
-    }
-    if (flags & O_NONBLOCK) {
-        return 0;
-    }
-    return fcntl(fd, F_SETFL, flags | O_NONBLOCK);
-}
-
 void SubCommandPingpongEpoll::SetRules() noexcept
 {
     param_rules_[PARAM_ROLE] = {PARAM_ROLE, PDT_STR_ENUM, true, "", "client|server", ""};
-    param_rules_[PARAM_PROTOCOL] = {PARAM_PROTOCOL, PDT_STR_ENUM, true, "tcp", "tcp|ub_rm_rtp|ub_rc_rtp", ""};
+    param_rules_[PARAM_PROTOCOL] = {PARAM_PROTOCOL, PDT_STR_ENUM, true, "tcp", "tcp|ub", ""};
     param_rules_[PARAM_IP] = {PARAM_IP, PDT_STR, true, "", "", ""};
     param_rules_[PARAM_PORT] = {PARAM_PORT, PDT_INT64, true, 10001L, 10000, 65535, ""};
 
@@ -47,6 +35,23 @@ void SubCommandPingpongEpoll::SetRules() noexcept
                        "=tcp --" + PARAM_IP + "=127.0.0.1 --" + PARAM_PORT + "=10001");
 }
 
+int SubCommandPingpongEpoll::DoParamByRule() noexcept
+{
+    auto verified = SubCommand::DoParamByRule();
+    if (verified != 0) {
+        return verified;
+    }
+
+    const std::string &ip = param_rules_[PARAM_IP].strRule.value;
+    if (!Func::IsValidIpv4(ip)) {
+        std::cout << "Invalid param '--" << PARAM_IP << "=" << ip << "', which should be a valid IPv4 address"
+                  << std::endl;
+        return -1;
+    }
+
+    return 0;
+}
+
 int SubCommandPingpongEpoll::DoInitialize() noexcept
 {
     role_ = param_rules_[PARAM_ROLE].strRule.value;
@@ -54,27 +59,11 @@ int SubCommandPingpongEpoll::DoInitialize() noexcept
     ip_ = param_rules_[PARAM_IP].strRule.value;
     port_ = param_rules_[PARAM_PORT].int64Rule.value;
 
-    struct sockaddr_in addr;
-    if (inet_pton(AF_INET, ip_.c_str(), &addr.sin_addr) <= 0) {
-        std::cout << "Invalid ip '" << ip_ << "'" << std::endl;
-        return -1;
-    }
-    return 0;
+    return InitUbsocket(protocol_);
 }
 
 int SubCommandPingpongEpoll::DoExecute() noexcept
 {
-    u_init_options_t options;
-    if (ubsocket_init_options(&options) != 0) {
-        std::cout << "Inner error: set ubsocket options failed" << std::endl;
-        return -1;
-    }
-    options.allowed_protocol = Func::ProtocolFromString(protocol_);
-    if (ubsocket_init(&options) != 0) {
-        std::cout << "Inner error: initialize ubsocket failed" << std::endl;
-        return -1;
-    }
-
     if (role_ == "client") {
         EpollClient client(*this);
         return client.Run();
@@ -92,7 +81,7 @@ EpollClient::~EpollClient()
         close(epoll_fd_);
     }
     if (fd_ >= 0) {
-        close(fd_);
+        ubsocket_close(fd_); /* fd 由 ubsocket_socket 创建，必须走 ubsocket_close 摘除注册表项 */
     }
 }
 
@@ -100,7 +89,7 @@ int EpollClient::Run()
 {
     LOG_DEBUG("start epoll client (non-blocking + edge-triggered)");
 
-    fd_ = ubsocket_socket(AF_INET, SOCK_STREAM, 0);
+    fd_ = ubsocket_socket(Func::SocketDomain(cmd_.protocol_), SOCK_STREAM, 0);
     if (fd_ < 0) {
         return -errno;
     }
@@ -128,9 +117,17 @@ int EpollClient::Run()
     ev.data.fd = fd_;
     ubsocket_epoll_ctl(epoll_fd_, EPOLL_CTL_ADD, fd_, &ev);
 
-    char ping_buf[] = PING_MSG;
-    char pong_buf[MSG_LEN];
-    struct iovec send_iov = {ping_buf, MSG_LEN};
+    /* pp-epoll messages are small 4B packets and always take the inline path, so pooled
+     * registered memory is unnecessary; use heap allocation uniformly. */
+    MsgBufGuard pingBuf(MSG_LEN, false);
+    MsgBufGuard pongBuf(MSG_LEN, false);
+    if (pingBuf.Get() == nullptr || pongBuf.Get() == nullptr) {
+        std::cout << "Allocate ping/pong buffer failed" << std::endl;
+        return -1;
+    }
+    memcpy(pingBuf.Get(), PING_MSG, MSG_LEN);
+
+    struct iovec send_iov = {pingBuf.Get(), MSG_LEN};
     ssize_t recv_len = 0;
 
     int round = 0;
@@ -161,16 +158,28 @@ int EpollClient::Run()
             if (evs & (EPOLLERR | EPOLLHUP)) {
                 int err = 0;
                 socklen_t len = sizeof(err);
-                getsockopt(fd_, SOL_SOCKET, SO_ERROR, &err, &len);
+                if (ubsocket_getsockopt(fd_, SOL_SOCKET, SO_ERROR, &err, &len) < 0) {
+                    std::cout << "Error: getsockopt failed, errno: " << errno << std::endl;
+                    return -errno;
+                }
                 std::cout << "socket error: " << err << std::endl;
                 return -1;
             }
 
             if (evs & EPOLLOUT) {
                 if (!connected) {
+                    /*
+                     * ubsocket_getsockopt (not libc): once the URMA connection is established the fd
+                     * is a /dev/null placeholder and libc would answer ENOTSOCK. The library maps
+                     * SO_ERROR from the socket state for duplicated URMA fds and passes through to
+                     * libc while the fd is still a real TCP socket.
+                     */
                     int err = 0;
                     socklen_t len = sizeof(err);
-                    getsockopt(fd_, SOL_SOCKET, SO_ERROR, &err, &len);
+                    if (ubsocket_getsockopt(fd_, SOL_SOCKET, SO_ERROR, &err, &len) < 0) {
+                        std::cout << "Error: getsockopt failed, errno: " << errno << std::endl;
+                        return -errno;
+                    }
                     if (err != 0 && err != EINPROGRESS) {
                         std::cout << "connect error: " << err << std::endl;
                         return -1;
@@ -194,7 +203,8 @@ int EpollClient::Run()
 
             if (evs & EPOLLIN && wait_pong) {
                 while (true) {
-                    struct iovec recv_iov = {pong_buf + recv_len, static_cast<size_t>(MSG_LEN - recv_len)};
+                    struct iovec recv_iov = {static_cast<char *>(pongBuf.Get()) + recv_len,
+                                             static_cast<size_t>(MSG_LEN - recv_len)};
                     ssize_t n = ubsocket_readv(fd_, &recv_iov, 1);
                     if (n < 0) {
                         if (errno == EAGAIN || errno == EWOULDBLOCK) {
@@ -207,9 +217,10 @@ int EpollClient::Run()
                     }
                     recv_len += n;
                     if (recv_len == MSG_LEN) {
-                        if (memcmp(pong_buf, PONG_MSG, MSG_LEN) != 0) {
+                        if (memcmp(pongBuf.Get(), PONG_MSG, MSG_LEN) != 0) {
                             std::cout << "recv error: expected '" << PONG_MSG << "', got '"
-                                      << std::string(pong_buf, MSG_LEN) << "'" << std::endl;
+                                      << std::string(static_cast<const char *>(pongBuf.Get()), MSG_LEN) << "'"
+                                      << std::endl;
                             return -1;
                         }
                         round++;
@@ -244,10 +255,10 @@ EpollServer::~EpollServer()
         close(epoll_fd_);
     }
     if (client_fd_ >= 0) {
-        close(client_fd_);
+        ubsocket_close(client_fd_); /* accept 得到的 fd 必须走 ubsocket_close 摘除注册表项 */
     }
     if (listen_fd_ >= 0) {
-        close(listen_fd_);
+        ubsocket_close(listen_fd_); /* listen fd 由 ubsocket_socket 创建，需经 ubsocket_close 注销 */
     }
 }
 
@@ -255,7 +266,7 @@ int EpollServer::Run()
 {
     LOG_DEBUG("start epoll server (non-blocking + edge-triggered)");
 
-    listen_fd_ = ubsocket_socket(AF_INET, SOCK_STREAM, 0);
+    listen_fd_ = ubsocket_socket(Func::SocketDomain(cmd_.protocol_), SOCK_STREAM, 0);
     if (listen_fd_ < 0) {
         return -errno;
     }
@@ -289,8 +300,16 @@ int EpollServer::Run()
     ev.data.fd = listen_fd_;
     ubsocket_epoll_ctl(epoll_fd_, EPOLL_CTL_ADD, listen_fd_, &ev);
 
-    char ping_buf[MSG_LEN];
-    char pong_buf[] = PONG_MSG;
+    /* pp-epoll messages are small 4B packets and always take the inline path, so pooled
+     * registered memory is unnecessary; use heap allocation uniformly. */
+    MsgBufGuard pingBuf(MSG_LEN, false);
+    MsgBufGuard pongBuf(MSG_LEN, false);
+    if (pingBuf.Get() == nullptr || pongBuf.Get() == nullptr) {
+        std::cout << "Allocate ping/pong buffer failed" << std::endl;
+        return -1;
+    }
+    memcpy(pongBuf.Get(), PONG_MSG, MSG_LEN);
+
     ssize_t recv_len = 0;
     bool pending_pong = false;
 
@@ -331,9 +350,10 @@ int EpollServer::Run()
                     return -errno;
                 }
                 if (SetNonBlocking(client_fd_) < 0) {
-                    close(client_fd_);
+                    int savedErrno = errno;
+                    ubsocket_close(client_fd_);
                     client_fd_ = -1;
-                    return -errno;
+                    return -savedErrno;
                 }
 
                 struct epoll_event cev;
@@ -344,7 +364,8 @@ int EpollServer::Run()
             } else if (fd == client_fd_) {
                 if (evs & EPOLLIN) {
                     while (true) {
-                        struct iovec recv_iov = {ping_buf + recv_len, static_cast<size_t>(MSG_LEN - recv_len)};
+                        struct iovec recv_iov = {static_cast<char *>(pingBuf.Get()) + recv_len,
+                                                 static_cast<size_t>(MSG_LEN - recv_len)};
                         ssize_t n = ubsocket_readv(client_fd_, &recv_iov, 1);
                         if (n < 0) {
                             if (errno == EAGAIN || errno == EWOULDBLOCK) {
@@ -357,16 +378,17 @@ int EpollServer::Run()
                         }
                         recv_len += n;
                         if (recv_len == MSG_LEN) {
-                            if (memcmp(ping_buf, PING_MSG, MSG_LEN) != 0) {
+                            if (memcmp(pingBuf.Get(), PING_MSG, MSG_LEN) != 0) {
                                 std::cout << "recv error: expected '" << PING_MSG << "', got '"
-                                          << std::string(ping_buf, MSG_LEN) << "'" << std::endl;
+                                          << std::string(static_cast<const char *>(pingBuf.Get()), MSG_LEN) << "'"
+                                          << std::endl;
                                 return -1;
                             }
                             round++;
                             LOG_DEBUG("received ping #" << round);
                             recv_len = 0;
 
-                            struct iovec send_iov = {pong_buf, MSG_LEN};
+                            struct iovec send_iov = {pongBuf.Get(), MSG_LEN};
                             ssize_t sent = ubsocket_writev(client_fd_, &send_iov, 1);
                             if (sent < 0) {
                                 if (errno == EAGAIN || errno == EWOULDBLOCK) {
@@ -382,7 +404,7 @@ int EpollServer::Run()
                 }
 
                 if (evs & EPOLLOUT && pending_pong) {
-                    struct iovec send_iov = {pong_buf, MSG_LEN};
+                    struct iovec send_iov = {pongBuf.Get(), MSG_LEN};
                     ssize_t sent = ubsocket_writev(client_fd_, &send_iov, 1);
                     if (sent < 0) {
                         if (errno != EAGAIN && errno != EWOULDBLOCK) {

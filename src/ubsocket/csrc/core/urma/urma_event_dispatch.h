@@ -15,6 +15,7 @@
 #include <memory>
 
 #include "core/ubsocket_core_types.h"
+#include "urma_socket_types.h"
 
 namespace ock {
 namespace ubs {
@@ -25,10 +26,10 @@ class UrmaRxOps;
 /*
  * Per-connection strategy that decides how poller-produced RX events reach the slot
  * state machine:
- *   - InlineRxDispatcher (THREAD_PER_CONNECTION): the poller thread processes every event
+ *   - InlineRxDispatcher (POLLER): the poller thread processes every event
  *     immediately (ProcessDataReached / ProcessDataReadFinished); readiness is signalled
  *     through the socket eventfd.
- *   - QueueRxDispatcher (DISPATCHER_THREAD_POOL): ubsocket spawns no worker pool itself — a
+ *   - QueueRxDispatcher (EPOLL): ubsocket spawns no worker pool itself — a
  *     single dispatcher (epoll_wait) thread enqueues the event onto an MPSC queue and wakes the
  *     read side (returns UBS_DEFERRED); an EXTERNAL IO thread pool of the application (e.g. brpc
  *     IO threads) drains it at the start of ReadV. The poller never advances slots nor posts on
@@ -58,19 +59,30 @@ public:
     virtual Result HandleDataReadFinished(UrmaRxOps &ops, const SocketPtr &sock, uint64_t seq_no) noexcept = 0;
 
     /*
+     * Shared conn-buf poller-side arrival: the payload landed in a global recv page referenced
+     * by recv_ctx. Inline mode advances the slot now; Queue mode enqueues a DATA_REACHED_POOL
+     * command carrying recv_ctx.
+     */
+    virtual Result HandlePoolDataReached(UrmaRxOps &ops, const SocketPtr &sock, ReceiverCRContext recv_ctx,
+                                         uint64_t write_imm) noexcept = 0;
+
+    /*
      * Consumer side, invoked at the start of every ReadV. Queue mode drains the deferred
      * events (the only place that advances slots / posts QP work for that connection);
      * Inline mode is a no-op.
      */
     virtual void DrainEvents(UrmaRxOps &ops, const SocketPtr &sock) noexcept = 0;
+
+    /* Socket teardown: drop queued commands without dispatching them (returns recv pages). */
+    virtual void DiscardPending(UrmaRxOps &ops, const SocketPtr &sock) noexcept = 0;
 };
 
 /* Create the per-connection strategy matching the active EpollHandleMode. */
 std::unique_ptr<UrmaRxDispatcher> CreateUrmaRxDispatcher();
 
 /*
- * Process-wide characteristics of the active EpollHandleMode. Both UrmaPoller and
- * UrmaEventPoll consult this instead of the raw enum, so adding a mode only changes the
+ * Process-wide characteristics of the active EpollHandleMode. UrmaEventPoll consults
+ * this instead of the raw enum, so adding a mode only changes the
  * switch in UrmaHandleModeCapsNow().
  */
 struct UrmaHandleModeCaps {

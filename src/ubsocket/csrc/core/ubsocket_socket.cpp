@@ -14,9 +14,9 @@
 #include "ubsocket_data_tx.h"
 #include "ubsocket_raw_socket.h"
 #include "ubsocket_tx_cqe_poller.h"
+#include "urma/tx_rx/urma_data_rx_ops.h"
+#include "urma/tx_rx/urma_data_tx_ops.h"
 #include "urma/urma_conn_ops.h"
-#include "urma/urma_data_rx_ops.h"
-#include "urma/urma_data_tx_ops.h"
 #include "urma/urma_socket.h"
 #include "urma/urma_socket_acceptor_ops.h"
 #include "urma/urma_socket_connector_ops.h"
@@ -32,6 +32,109 @@ constexpr int MANAGED_SEND_FLAG_MASK = MSG_DONTWAIT | MSG_NOSIGNAL;
 constexpr int MANAGED_RECV_FLAG_MASK = MSG_DONTWAIT | MSG_WAITALL | MSG_NOSIGNAL;
 
 } // namespace
+
+pthread_spinlock_t SocketBase::defer_close_sockets_lock_;
+SocketBase *SocketBase::defer_close_sockets_head_ = nullptr;
+SocketBase *SocketBase::defer_close_sockets_tail_ = nullptr;
+bool SocketBase::defer_close_sockets_inited_ = false;
+
+void SocketBase::InitDeferCloseRegistry() noexcept
+{
+    if (defer_close_sockets_inited_) {
+        return;
+    }
+    defer_close_sockets_head_ = defer_close_sockets_tail_ = nullptr;
+    pthread_spin_init(&defer_close_sockets_lock_, 0);
+    defer_close_sockets_inited_ = true;
+}
+
+void SocketBase::UninitDeferCloseRegistry() noexcept
+{
+    if (!defer_close_sockets_inited_) {
+        return;
+    }
+    RealCloseSocketBefore(UINT64_MAX);
+    pthread_spin_destroy(&defer_close_sockets_lock_);
+    defer_close_sockets_inited_ = false;
+}
+
+void SocketBase::DeferClose() noexcept
+{
+    /* 幂等：并发/重复 close 只允许入队一次，避免重复 IncreaseRef 与链表自我成环 */
+    bool expected = false;
+    if (!defer_close_enqueued_.compare_exchange_strong(expected, true, std::memory_order_acq_rel,
+                                                       std::memory_order_relaxed)) {
+        return;
+    }
+    if (!defer_close_sockets_inited_) {
+        /* registry not initialized: fall back to closing the fd now; the caller still owns the
+         * object reference and will destroy it when its SocketPtr goes out of scope. */
+        if (!FdDuplicated() && Fd() >= 0) {
+            (void)LibcApi::close(Fd());
+        }
+        return;
+    }
+    IncreaseRef();
+    close_time_ = ubsocket_get_timeNs();
+    next_close_socket_ = nullptr;
+
+    pthread_spin_lock(&defer_close_sockets_lock_);
+    if (defer_close_sockets_tail_ == nullptr) {
+        defer_close_sockets_head_ = this;
+    } else {
+        defer_close_sockets_tail_->next_close_socket_ = this;
+    }
+    defer_close_sockets_tail_ = this;
+    pthread_spin_unlock(&defer_close_sockets_lock_);
+}
+
+void SocketBase::RealCloseSocketBefore(uint64_t before_ns) noexcept
+{
+    if (!defer_close_sockets_inited_) {
+        return;
+    }
+    SocketBase *expired = nullptr;
+
+    pthread_spin_lock(&defer_close_sockets_lock_);
+    SocketBase *prev = nullptr;
+    SocketBase *cur = defer_close_sockets_head_;
+    while (cur != nullptr) {
+        SocketBase *next = cur->next_close_socket_;
+        if (cur->close_time_ <= before_ns) {
+            if (prev == nullptr) {
+                defer_close_sockets_head_ = next;
+            } else {
+                prev->next_close_socket_ = next;
+            }
+            if (defer_close_sockets_tail_ == cur) {
+                defer_close_sockets_tail_ = prev;
+            }
+            cur->next_close_socket_ = expired;
+            expired = cur;
+        } else {
+            prev = cur;
+        }
+        cur = next;
+    }
+    pthread_spin_unlock(&defer_close_sockets_lock_);
+
+    while (expired != nullptr) {
+        SocketBase *next = expired->next_close_socket_;
+        RealCloseSocket(expired);
+        expired = next;
+    }
+}
+
+void SocketBase::RealCloseSocket(SocketBase *sock) noexcept
+{
+    if (sock == nullptr) {
+        return;
+    }
+    if (!sock->FdDuplicated() && sock->Fd() >= 0) {
+        (void)LibcApi::close(sock->Fd());
+    }
+    sock->DecreaseRef();
+}
 
 ssize_t SocketBase::Send(const SocketPtr &sock, const void *buf, size_t len, int flags)
 {
@@ -57,6 +160,12 @@ ssize_t SocketBase::Send(const SocketPtr &sock, const void *buf, size_t len, int
 
 ssize_t SocketBase::Recv(const SocketPtr &sock, void *buf, size_t len, int flags)
 {
+    if (UNLIKELY(buf == nullptr && len > 0)) {
+        errno = EINVAL;
+        UBS_VLOG_WARN("recv invalid argument, fd: %d, buf is null with len: %zu\n", sock->Fd(), len);
+        return -1;
+    }
+
     if (UNLIKELY(sock->State() == SOCK_STAT_RAW_ESTABLISHED)) {
         return LibcApi::recv(sock->Fd(), buf, len, flags);
     }
@@ -95,9 +204,9 @@ ssize_t SocketBase::Recv(const SocketPtr &sock, void *buf, size_t len, int flags
     return static_cast<ssize_t>(total);
 }
 
-Result SocketBase::Create(int fd, ock::ubs::SocketType t, SocketPtr &outSocket)
+Result SocketBase::Create(int fd, SocketProtocol t, SocketPtr &outSocket)
 {
-    if (t == SocketType::SOCK_TYPE_TCP) {
+    if (t == SocketProtocol::TCP) {
         auto rawSock = MakeRef<RawSocket>(fd);
         if (rawSock == nullptr) {
             return UBS_MALLOC_FAILED;
@@ -108,8 +217,8 @@ Result SocketBase::Create(int fd, ock::ubs::SocketType t, SocketPtr &outSocket)
         return UBS_OK;
     }
 
-#ifdef URMA_DLOPEN_BACKEND_ENABLED
-    if (t == SocketType::SOCK_TYPE_URMA) {
+#ifdef URMA_BACKEND_ENABLED
+    if (t == SocketProtocol::URMA) {
         using namespace urma;
         auto urmaSock = MakeRef<UrmaSocket>(fd);
         if (urmaSock == nullptr) {
@@ -138,7 +247,18 @@ Result SocketBase::Create(int fd, ock::ubs::SocketType t, SocketPtr &outSocket)
         }
 
         sockBase->acceptor_ = new (std::nothrow) Acceptor(sock, acceptorOps);
+        if (UNLIKELY(sockBase->acceptor_ == nullptr)) {
+            delete connectorOps;
+            delete acceptorOps;
+            return UBS_MALLOC_FAILED;
+        }
         sockBase->connector_ = new (std::nothrow) Connector(sock, connectorOps);
+        if (UNLIKELY(sockBase->connector_ == nullptr)) {
+            delete sockBase->acceptor_;
+            sockBase->acceptor_ = nullptr;
+            delete connectorOps;
+            return UBS_MALLOC_FAILED;
+        }
 
         outSocket = sock;
         return UBS_OK;
@@ -169,14 +289,14 @@ Result SocketBase::GenerateSocketCommOps(const SocketPtr &sock)
     return UBS_OK;
 }
 
-Result SocketBase::CreateTxOps(SocketType value, const SocketPtr &sock, DataTxOps *&ops)
+Result SocketBase::CreateTxOps(SocketProtocol value, const SocketPtr &sock, DataTxOps *&ops)
 {
     if (sock == nullptr) {
         return UBS_INVALID_PARAM;
     }
 
-#ifdef URMA_DLOPEN_BACKEND_ENABLED
-    if (value == SocketType::SOCK_TYPE_URMA) {
+#ifdef URMA_BACKEND_ENABLED
+    if (value == SocketProtocol::URMA) {
         return urma::UrmaBackend::CreateTxOps(value, sock, ops);
     }
 #endif
@@ -185,14 +305,14 @@ Result SocketBase::CreateTxOps(SocketType value, const SocketPtr &sock, DataTxOp
     return UBS_INVALID_PARAM;
 }
 
-Result SocketBase::CreateRxOps(SocketType value, const SocketPtr &sock, DataRxOps *&ops)
+Result SocketBase::CreateRxOps(SocketProtocol value, const SocketPtr &sock, DataRxOps *&ops)
 {
     if (sock == nullptr) {
         return UBS_INVALID_PARAM;
     }
 
-#ifdef URMA_DLOPEN_BACKEND_ENABLED
-    if (value == SocketType::SOCK_TYPE_URMA) {
+#ifdef URMA_BACKEND_ENABLED
+    if (value == SocketProtocol::URMA) {
         return urma::UrmaBackend::CreateRxOps(value, sock, ops);
     }
 #endif
@@ -200,14 +320,14 @@ Result SocketBase::CreateRxOps(SocketType value, const SocketPtr &sock, DataRxOp
     /* invalid type */
     return UBS_INVALID_PARAM;
 }
-Result SocketBase::CreateAcceptorOps(SocketType value, const SocketPtr &sock, AcceptorOps *&acceptorOps)
+Result SocketBase::CreateAcceptorOps(SocketProtocol value, const SocketPtr &sock, AcceptorOps *&acceptorOps)
 {
     if (sock == nullptr) {
         return UBS_INVALID_PARAM;
     }
 
-#ifdef URMA_DLOPEN_BACKEND_ENABLED
-    if (value == SocketType::SOCK_TYPE_URMA) {
+#ifdef URMA_BACKEND_ENABLED
+    if (value == SocketProtocol::URMA) {
         return urma::UrmaBackend::CreateAcceptorOps(value, sock, acceptorOps);
     }
 #endif
@@ -215,14 +335,14 @@ Result SocketBase::CreateAcceptorOps(SocketType value, const SocketPtr &sock, Ac
     return UBS_INVALID_PARAM;
 }
 
-Result SocketBase::CreateConnectorOps(SocketType value, const SocketPtr &sock, ConnectorOps *&connectorOps)
+Result SocketBase::CreateConnectorOps(SocketProtocol value, const SocketPtr &sock, ConnectorOps *&connectorOps)
 {
     if (sock == nullptr) {
         return UBS_INVALID_PARAM;
     }
 
-#ifdef URMA_DLOPEN_BACKEND_ENABLED
-    if (value == SocketType::SOCK_TYPE_URMA) {
+#ifdef URMA_BACKEND_ENABLED
+    if (value == SocketProtocol::URMA) {
         return urma::UrmaBackend::CreateConnectorOps(value, sock, connectorOps);
     }
 #endif
@@ -231,10 +351,10 @@ Result SocketBase::CreateConnectorOps(SocketType value, const SocketPtr &sock, C
 }
 
 Result SocketBase::CreateConnOps(ConnRole role, int fd, const SocketPtr &sock, const ConnectorOpsPtr &connector_ops,
-                                 const struct sockaddr &addr, socklen_t addr_len, SocketType t,
+                                 const struct sockaddr &addr, socklen_t addr_len, SocketProtocol t,
                                  std::shared_ptr<UBConnOpsBase> &ops)
 {
-    if (t != SocketType::SOCK_TYPE_URMA) {
+    if (t != SocketProtocol::URMA) {
         UBS_VLOG_ERR("CreateConnOps unsupported socket type: %d\n", static_cast<int>(t));
         return UBS_INVALID_PARAM;
     }
@@ -242,7 +362,7 @@ Result SocketBase::CreateConnOps(ConnRole role, int fd, const SocketPtr &sock, c
         return UBS_INVALID_PARAM;
     }
 
-#ifdef URMA_DLOPEN_BACKEND_ENABLED
+#ifdef URMA_BACKEND_ENABLED
     std::shared_ptr<UBConnOpsBase> conn_ops =
         std::make_shared<urma::UrmaConnOps>(role, fd, sock, connector_ops, addr, addr_len);
     if (conn_ops == nullptr) {
@@ -287,56 +407,48 @@ int SocketBase::ConnectAsync(SocketPtr &sock, const struct sockaddr *address, so
     return 0; /* 提交成功：调用方返回 -1 且 errno=EINPROGRESS */
 }
 
-void SocketBase::DeferEpollAdd(EventPoll *ep, uint32_t events, const epoll_data_t &data)
-{
-    bool need_register = false;
-    {
-        std::lock_guard<std::mutex> lock(pending_epoll_mutex_);
-        pending_epoll_ = ep;
-        pending_epoll_events_ = events;
-        pending_epoll_data_ = data;
-        /* 写后读：若收尾已切终态，则自行消费 pending（与收尾的读后写构成双重检查） */
-        need_register = (state_ != SOCK_STAT_CONNECTING);
-    }
-    if (need_register) {
-        RegisterPendingEpollAdd();
-    }
-}
-
 void SocketBase::UpdatePendingEpoll(uint32_t events, const epoll_data_t &data)
 {
-    std::lock_guard<std::mutex> lock(pending_epoll_mutex_);
-    if (pending_epoll_ != nullptr) {
-        pending_epoll_events_ = events;
-        pending_epoll_data_ = data;
+    if (pending_ops_ != nullptr) {
+        pending_ops_->Update(events, data);
     }
 }
 
 void SocketBase::ClearPendingEpoll()
 {
-    std::lock_guard<std::mutex> lock(pending_epoll_mutex_);
-    pending_epoll_ = nullptr;
-    pending_epoll_events_ = 0;
-    pending_epoll_data_ = {};
+    if (pending_ops_ != nullptr) {
+        pending_ops_->Clear();
+    }
 }
 
 void SocketBase::RegisterPendingEpollAdd()
 {
+    if (UNLIKELY(pending_ops_ == nullptr)) {
+        return;
+    }
+    /* 收尾位在此自包含置位：本函数就是"建链收尾"的语义。置位后再走 ep->EpollCtl(ADD)，
+     * 使重入的 ADD 不再命中延迟判据（否则会把刚取出的挂起项又挂回 pending）。
+     * 收尾后应用才 ADD 的情况也由此走真实注册，不会被无限挂起。 */
+    connect_finished_.store(true, std::memory_order_release);
+
     EventPoll *ep = nullptr;
     uint32_t events = 0;
     epoll_data_t data = {};
-    {
-        std::lock_guard<std::mutex> lock(pending_epoll_mutex_);
-        if (pending_epoll_ == nullptr) {
-            return; /* 应用尚未 ADD，无需注册 */
+    /* nothing pending (application has not ADDed yet, or it was already consumed): no need to
+     * register; Take has cleared it to avoid re-entry EEXIST */
+    if (!pending_ops_->Take(ep, events, data)) {
+        return;
+    }
+
+    /* fd 号可能已被内核复用: 只有表中该 fd 仍映射到本对象(或本连接降级后的 TCP socket)
+     * 时才允许注册, 否则会把上一个连接的事件类型/应用数据落到新连接的 fd 上。 */
+    SocketPtr current = ArraySet<Socket>::GetInstance().GetItem(raw_socket_);
+    if (UNLIKELY(current.Get() != static_cast<Socket *>(this))) {
+        if (current.Get() == nullptr || current->Type() != SocketProtocol::TCP) {
+            UBS_VLOG_WARN("skip pending epoll add, fd(%d) no longer maps to this socket, current: %p\n", raw_socket_,
+                          static_cast<void *>(current.Get()));
+            return;
         }
-        ep = pending_epoll_;
-        events = pending_epoll_events_;
-        data = pending_epoll_data_;
-        /* 先清，避免重入 EEXIST；此时 ArraySet[fd] 已是最终类型（UB/降级 TCP/失败） */
-        pending_epoll_ = nullptr;
-        pending_epoll_events_ = 0;
-        pending_epoll_data_ = {};
     }
 
     struct epoll_event ev = {};
@@ -347,13 +459,62 @@ void SocketBase::RegisterPendingEpollAdd()
 
 void SocketBase::NotifyConnectFailed()
 {
-    {
-        std::lock_guard<std::mutex> lock(pending_epoll_mutex_);
-        if (pending_epoll_ != nullptr) {
-            pending_epoll_events_ |= EPOLLERR;
-        }
+    if (pending_ops_ != nullptr) {
+        pending_ops_->MarkError();
     }
     RegisterPendingEpollAdd();
+}
+
+void SocketBase::ReleaseConnObjects()
+{
+    if (acceptor_ != nullptr) {
+        delete acceptor_;
+        acceptor_ = nullptr;
+    }
+
+    if (connector_ != nullptr) {
+        delete connector_;
+        connector_ = nullptr;
+    }
+    /* pending_ops_ 延迟到 ~SocketBase 释放, 避免与并发 EpollCtlDel::ClearPendingEpoll 竞争 */
+}
+
+void SocketBase::CaptureSockAddress() noexcept
+{
+    if (raw_socket_ < 0) {
+        return;
+    }
+    local_addr_len_ = static_cast<socklen_t>(sizeof(local_addr_));
+    if (LibcApi::getsockname(raw_socket_, reinterpret_cast<struct sockaddr *>(&local_addr_), &local_addr_len_) != 0) {
+        local_addr_len_ = 0;
+    }
+    peer_addr_len_ = static_cast<socklen_t>(sizeof(peer_addr_));
+    if (LibcApi::getpeername(raw_socket_, reinterpret_cast<struct sockaddr *>(&peer_addr_), &peer_addr_len_) != 0) {
+        peer_addr_len_ = 0;
+    }
+}
+
+bool SocketBase::GetSockName(struct sockaddr *name, socklen_t *namelen) const noexcept
+{
+    if (local_addr_len_ == 0) {
+        return false;
+    }
+    /* POSIX：*namelen 是缓冲区大小，拷 min 后回写真实长度（超长即截断） */
+    const socklen_t copyLen = (*namelen < local_addr_len_) ? *namelen : local_addr_len_;
+    (void)memcpy(name, &local_addr_, copyLen);
+    *namelen = local_addr_len_;
+    return true;
+}
+
+bool SocketBase::GetPeerName(struct sockaddr *name, socklen_t *namelen) const noexcept
+{
+    if (peer_addr_len_ == 0) {
+        return false;
+    }
+    const socklen_t copyLen = (*namelen < peer_addr_len_) ? *namelen : peer_addr_len_;
+    (void)memcpy(name, &peer_addr_, copyLen);
+    *namelen = peer_addr_len_;
+    return true;
 }
 
 int SocketBase::GetSockOpt(int fd, int level, int optname, void *optval, socklen_t *optlen)
@@ -364,9 +525,29 @@ int SocketBase::GetSockOpt(int fd, int level, int optname, void *optval, socklen
         return -1;
     }
 
+    /* dup3 之后 fd 已不是 socket：SO_ERROR 从 socket 状态回答，POSIX 约定读后清零 */
+    if (level == SOL_SOCKET && optname == SO_ERROR) {
+        if (optlen == nullptr || *optlen < sizeof(int)) {
+            errno = EINVAL;
+            return -1;
+        }
+        int err = connect_error_.exchange(0, std::memory_order_acq_rel);
+        if (err == 0 && State() == SOCK_STAT_BROKEN) {
+            err = ECONNRESET;
+        }
+        *static_cast<int *>(optval) = err;
+        *optlen = sizeof(int);
+        return 0;
+    }
+
     if (level == static_cast<int>(UbsocketLevel::SOL_UB)) {
         switch (static_cast<UbSocketOpt>(optname)) {
             case UbSocketOpt::UBS_OPT_PROTOCOL: {
+                if (*optlen < static_cast<socklen_t>(sizeof(int))) {
+                    errno = EINVAL;
+                    UBS_VLOG_ERR("getsockopt optlen too small\n");
+                    return -1;
+                }
                 int connectType = static_cast<int>(type_);
                 memcpy(optval, &connectType, sizeof(int));
                 *optlen = sizeof(int);

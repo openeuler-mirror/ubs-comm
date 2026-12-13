@@ -11,6 +11,11 @@
 #ifndef UBS_COMM_URMA_POLLER_SINGLE_H
 #define UBS_COMM_URMA_POLLER_SINGLE_H
 
+#include <cstdint>
+#include <mutex>
+#include <thread>
+#include <vector>
+
 #include "urma_context_pool.h"
 #include "urma_socket_types.h"
 #include "urma_wrapper.h"
@@ -21,18 +26,38 @@ namespace urma {
 /*
  * Aggregated poller, aggregate multiple jfc(s)
  */
+/*
+ * Poller idle-tick configuration: the poller stays unaware of upper-layer mechanisms; the
+ * host injects it through the start options.
+ * - wait_timeout_ms: blocking-wait timeout in milliseconds, -1 for indefinite;
+ * - on_wait_timeout: invoked when the wait times out (wait returns 0), drives this
+ *   thread's pending work; may be null.
+ * The configuration happens before the poller threads are created - no data race.
+ */
+struct UrmaPollerTickHooks {
+    int32_t wait_timeout_ms = -1;
+    void (*on_wait_timeout)() = nullptr;
+    /* Invoked once per poll cycle (busy-poll iteration, or every wait return including the
+     * timeout path). Only installed on the index-0 poller by UrmaAggPollerSet::CreatePollers. */
+    void (*on_poll_cycle)() = nullptr;
+    /* >0: the index-0 poller uses this bounded wait timeout (ms) so on_poll_cycle also fires
+     * on idle timeouts; 0 keeps the normal wait timeout for every poller. */
+    uint32_t time_page_refresh_ms = 0;
+};
+
 struct UrmaAggPollerOptions {
     bool run_in_thread = false;
     UrmaJfcPollingType polling_type = EVENT_POLLING;
     uint16_t poller_count_per_context = 1;
-    uint16_t jfc_depth = 16000;
+    uint32_t jfc_depth = 16000;
     UrmaCqeHandler cqe_handler = nullptr;
     UrmaContextPoolPtr context_pool = nullptr;
+    UrmaPollerTickHooks tick_hooks;
 
     friend std::ostream &operator<<(std::ostream &os, const UrmaAggPollerOptions &o)
     {
-        os << "UrmaPollerOptions [run_in_thread: " << o.run_in_thread
-           << ", poller thread:" << o.poller_count_per_context << ", jfc_depth: " << o.jfc_depth
+        os << "UrmaAggPollerOptions [run_in_thread: " << o.run_in_thread
+           << ", jfc per poller: " << o.poller_count_per_context << ", jfc_depth: " << o.jfc_depth
            << ", cqe handler: " << (o.cqe_handler != nullptr) << "]";
         return os;
     }
@@ -44,6 +69,7 @@ struct UrmaAppPollerStartOptions {
     uint16_t index = 0;
     bool busyPoll = false;
     std::vector<UrmaJfcPtr> jfcVector;
+    UrmaPollerTickHooks tick_hooks;
 };
 
 class UrmaAggPoller : public Referable {
@@ -80,6 +106,27 @@ public:
     virtual Result SelectJfc(UrmaJfcPtr &jfc) noexcept = 0;
 
     virtual Result poll() noexcept = 0;
+
+    /* This poller's execution thread id: directs cross-thread wakes to the one poller
+     * thread able to process the corresponding work. Pollers running synchronously
+     * (inline) return an empty id. */
+    virtual std::thread::id OwnerThread() const noexcept
+    {
+        return std::thread::id();
+    }
+
+    /* Cross-thread wake-up: releases the blocked event wait so the post-wait work (the
+     * idle-tick callback included) reruns. true = the wake landed (or none needed); false
+     * = it could not be delivered, the caller must roll back and retry. Default no-op
+     * (synchronous pollers are driven by their owner). Stop uses the same path. */
+    virtual bool Wakeup() noexcept
+    {
+        return true;
+    }
+
+protected:
+    /* Idle-tick hooks (see UrmaPollerTickHooks): copied from the options at Start; always nullable. */
+    UrmaPollerTickHooks tick_hooks_{};
 };
 using UrmaAggPollerPtr = Ref<UrmaAggPoller>;
 
@@ -129,11 +176,19 @@ public:
         return UBS_OK;
     }
 
+    std::thread::id OwnerThread() const noexcept override
+    {
+        return thread_.get_id();
+    }
+
+    bool Wakeup() noexcept override;
+
 private:
     void StopInner() noexcept;
 
     void RunInThread() noexcept;
     void EventPoll() noexcept;
+    static void RearmJfcs(urma_jfc_t **ev_jfc, uint32_t jfc_cnt) noexcept;
     Result DrainCqes(urma_jfc_t **ev_jfc, uint32_t jfc_cnt) noexcept;
     void BusyPoll() noexcept;
 
@@ -141,10 +196,12 @@ private:
      * Message-triggered wakeup: a dedicated loopback jetty (jfs/jfr bound to the poller jfc) is
      * created on Start. StopInner() posts a local message through it so a completion event lands
      * on the poller jfc and releases the blocking urma_wait_jfc, replacing the former
-     * signal-based interrupt (SIGUSR1 via pthread_kill).
+     * signal-based interrupt (SIGUSR1 via pthread_kill). Wakeup() is the same cross-thread
+     * wake channel: the loopback send consumes one pre-posted recv WR and immediately
+     * re-posts one (depth stays at 1); on failure it returns false for the caller to roll
+     * back and retry.
      */
     Result SetupWakeupJetty() noexcept;
-    void Wakeup() noexcept;
     void DestroyWakeupJetty() noexcept;
 
 private:
@@ -157,6 +214,7 @@ private:
     std::thread thread_;                 /* thread to call urma poll or epoll_wait */
     std::vector<UrmaJfcPtr> jfc_vector_; /* one poller contains one urma poller */
     std::atomic<uint64_t> seq_{0};
+    UrmaContextPtr urma_ctx_;
 
     /* loopback wakeup resources */
     UrmaJettyPtr wakeup_jetty_;              /* loopback jetty bound to the poller jfc */
@@ -164,6 +222,7 @@ private:
     void *wakeup_buf_{nullptr};              /* registered buffer used as message payload */
     urma_jfr_wr_t wakeup_recv_wr_{};         /* pre-posted recv WR consumed by the wakeup send */
     urma_sge_t wakeup_recv_sge_{};           /* backing sge of the pre-posted recv WR */
+    std::atomic<bool> wake_in_flight_{false}; /* a wakeup send is posted and not yet reaped by this thread */
 };
 
 class UrmaAggPollerSet : public Referable {
@@ -184,6 +243,9 @@ public:
      */
     Result Init(const UrmaAggPollerOptions &options) noexcept;
 
+    /* Join background threads during serialized backend teardown. UnInit releases the resources. */
+    void Stop() noexcept;
+
     /**
      * @brief Un-initialize
      */
@@ -203,6 +265,31 @@ public:
         return pollers_;
     }
 
+    /* Wake only the pollers whose execution thread (owner) matches (directed wake); if any
+     * matched poller's Wakeup() fails, the whole call returns false and the caller rolls
+     * back to retry. Owners with no match are not woken (the caller handles the fallback).
+     * The lock-held traversal is mutually exclusive with UnInit's cleanup (UnInit joins the
+     * threads outside the lock, see its implementation), ruling out dangling map access
+     * during teardown. */
+    bool WakeOwners(const std::vector<std::thread::id> &owners) noexcept
+    {
+        std::lock_guard<std::mutex> guard(mutex_);
+        bool ok = true;
+        bool any = false;
+        for (const auto &owner : owners) {
+            for (auto &pair : pollers_) {
+                if (pair.second == nullptr || pair.second->OwnerThread() != owner) {
+                    continue;
+                }
+                any = true;
+                if (!pair.second->Wakeup()) {
+                    ok = false;
+                }
+            }
+        }
+        return ok && any;
+    }
+
 private:
     Result CreatePollers() noexcept;
     Result VerifyOptions() noexcept;
@@ -216,6 +303,7 @@ private:
     UrmaAggPollerOptions options_;                 /* create options */
 };
 using UrmaAggPollerSetPtr = Ref<UrmaAggPollerSet>;
+
 } // namespace urma
 } // namespace ubs
 } // namespace ock

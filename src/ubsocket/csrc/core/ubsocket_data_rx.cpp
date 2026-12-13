@@ -16,6 +16,7 @@
 
 namespace ock {
 namespace ubs {
+
 DataRx::DataRx(const SocketPtr &sock, DataRxOps *ops) : fd_(sock->raw_socket_), event_fd_(sock->event_fd_), rx_ops_(ops)
 {
     /* caller must make sure ops is not null */
@@ -46,6 +47,13 @@ DataRx &DataRx::operator=(DataRx &&other) noexcept
 
 ssize_t DataRx::ReadV(const SocketPtr &sock, const struct iovec *iov, int iovcnt, uint32_t flags)
 {
+    if (UNLIKELY(iov == nullptr || iovcnt == 0)) {
+        errno = EINVAL;
+        UBS_SLOG_WARN("ReadV rejected invalid arguments and returns -1/EINVAL; fix the iovec list before retrying. ( "
+                      << sock->LogInfo() << ", errno=" << errno << ", errmsg=" << Func::Error2Str(errno) << " )");
+        return -1;
+    }
+
     UBS_VLOG_TRACE("enter DataRx::ReadV fd=%d, iovcnt=%d, iov[0].buf=%p", sock->Fd(), iovcnt, iov[0].iov_base);
 
     if (sock->State() == SOCK_STAT_BROKEN) {
@@ -54,52 +62,23 @@ ssize_t DataRx::ReadV(const SocketPtr &sock, const struct iovec *iov, int iovcnt
         return -1;
     }
 
-    if (UNLIKELY(iov == nullptr || iovcnt == 0)) {
-        errno = EINVAL;
-        UBS_VLOG_WARN("ReadV invalid argument, fd: %d, ret: %d, errno: %d, errmsg: %s\n", fd_, -1, errno,
-                      Func::Error2Str(errno));
-        return -1;
-    }
-
     for (int i = 0; i < iovcnt; i++) {
         if (UNLIKELY(iov[i].iov_base == nullptr)) {
             errno = EINVAL;
-            UBS_VLOG_WARN("ReadV invalid argument, fd: %d, ret: %d, errno: %d, errmsg: %s\n", fd_, -1, errno,
-                          Func::Error2Str(errno));
+            UBS_SLOG_WARN("ReadV rejected a null iov_base and returns -1/EINVAL; fix the iovec list before retrying. ( "
+                          << sock->LogInfo() << ", errno=" << errno << ", errmsg=" << Func::Error2Str(errno) << " )");
             return -1;
         }
     }
 
     if (UNLIKELY(rx_ops_ == nullptr)) {
         errno = ENOTCONN;
-        UBS_VLOG_ERR("socket(%d) rx ops null", sock->Fd());
+        UBS_SLOG_ERR("ReadV found no rx ops, so the call returns -1/ENOTCONN; finish connection setup before reading. ( "
+                     << sock->LogInfo() << " )");
         return -1;
     }
 
     return rx_ops_->ReadV(sock, iov, iovcnt, flags);
-}
-
-ssize_t DataRx::OutputErrorMagicNumber(const SocketPtr &sock, const struct iovec *iov, int iovcnt)
-{
-    if (protocol_negotiation_recv_size_ == 0) {
-        return 0;
-    }
-
-    ssize_t rx_total_len = 0;
-    int iov_idx = 0;
-    do {
-        size_t copy_size = iov[iov_idx].iov_len < protocol_negotiation_recv_size_ ? iov[iov_idx].iov_len :
-                                                                                    protocol_negotiation_recv_size_;
-        (void)memcpy(iov[iov_idx++].iov_base, (char *)&protocol_negotiation_ + protocol_negotiation_offset_, copy_size);
-        protocol_negotiation_recv_size_ -= copy_size;
-        protocol_negotiation_offset_ += copy_size;
-        rx_total_len += copy_size;
-    } while (protocol_negotiation_recv_size_ > 0 && iov_idx < iovcnt);
-
-    if (protocol_negotiation_recv_size_ == 0) {
-        sock->State(SOCK_STAT_RAW_ESTABLISHED);
-    }
-    return rx_total_len;
 }
 } // namespace ubs
 } // namespace ock
