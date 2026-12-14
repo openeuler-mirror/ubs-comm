@@ -1521,10 +1521,10 @@ TEST_F(UrmaEventPollDispatcherTest, EpollWait_JfceEvent_NotReturned_InlinePollIn
     kernelEvt.data.ptr = &jfceEvent;
 
     g_epollWaitReturn = 1;
-    /* poll() waits on the JFCE first; report one ready JFC so the inline dispatch runs */
-    g_waitJfcSeq[0] = 1;
-    g_waitJfcSeqLen = 1;
-    g_waitJfcOut = env.raw_jfc.get();
+    /* The inline dedicated poll no longer calls urma_wait_jfc/urma_ack_jfc on the
+     * JFCE: the epoll layer owns the jfce fd, and poll() goes straight to
+     * Rearm + urma_poll_jfc. Drive one non-empty poll_jfc batch so the inline
+     * dispatch (cqe handler) runs. */
     g_pollJfcSeq[0] = 1;
     g_pollJfcSeq[1] = 0;
     g_pollJfcSeqLen = 2;
@@ -1534,7 +1534,7 @@ TEST_F(UrmaEventPollDispatcherTest, EpollWait_JfceEvent_NotReturned_InlinePollIn
 
     EXPECT_EQ(0, ret); /* JFCE 事件本身不外发给应用 */
     EXPECT_GE(g_cqeHandlerCalls, 1);
-    EXPECT_EQ(1, g_ackJfcCalls); /* JFCE wait 返回后先 ack 再内联 poll */
+    EXPECT_EQ(0, g_ackJfcCalls); /* 内联 poll 不再 wait/ack JFCE，事件由 epoll 层负责 */
     EXPECT_GE(g_rearmJfcCalls, 1);
 }
 

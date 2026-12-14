@@ -107,6 +107,11 @@ public:
 
     virtual Result poll() noexcept = 0;
 
+    virtual uint64_t ProcessedCqeCount() const noexcept
+    {
+        return 0;
+    }
+
     /* This poller's execution thread id: directs cross-thread wakes to the one poller
      * thread able to process the corresponding work. Pollers running synchronously
      * (inline) return an empty id. */
@@ -147,6 +152,11 @@ public:
 
     Result poll() noexcept override;
 
+    uint64_t ProcessedCqeCount() const noexcept override
+    {
+        return processed_cqes_;
+    }
+
 private:
     UrmaJfcePtr jfce_;
     UrmaCqeHandler handler_;
@@ -154,6 +164,7 @@ private:
     std::vector<UrmaJfcPtr> jfc_vector_;
     bool stopping_{false};
     std::atomic<uint64_t> seq_{0};
+    uint64_t processed_cqes_{0};
 };
 
 class UrmaSharedJfcAggPollerWithThread : public UrmaAggPoller {

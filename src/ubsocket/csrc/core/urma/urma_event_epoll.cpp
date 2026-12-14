@@ -22,6 +22,8 @@ namespace {
 /* Depth of the deferred readable-event queue (see ReadableEventQueue). */
 constexpr uint32_t READABLE_EVENT_QUEUE_CAPACITY = 4096;
 
+constexpr uint64_t IDLE_TO_ET_NS = 1 * 1000ULL * 1000ULL * 1000ULL;
+
 /* 当前正在执行 epoll_wait 内联派发的 UrmaEventPoll(thread_local, 单 wait 线程) */
 thread_local UrmaEventPoll *g_tls_active_event_poll = nullptr;
 
@@ -121,6 +123,8 @@ Result UrmaEventPoll::Init() noexcept
          * handling a JFCE event does not need a jfc->poller lookup.
          */
         event_data->event.data.ptr = iter.second.Get();
+        event_data->jfce_et = false;
+        event_data->jfce_last_active_ns = ubsocket_get_timeNs();
         raw_event.events = EPOLLIN;
         raw_event.data.ptr = event_data;
         auto ret = LibcApi::epoll_ctl(epoll_fd_, EPOLL_CTL_ADD, fd, &raw_event);
@@ -402,7 +406,41 @@ void UrmaEventPoll::HandleJfceEvent(EpollEvent *event_data)
 
     UBS_VLOG_TRACE("urma epoll(%d) jfce event, poller(%p) poll and dispatch inline.", epoll_fd_,
                    static_cast<void *>(poller));
+
+    const int jfce_fd = event_data->socket_fd;
+    const uint64_t before = poller->ProcessedCqeCount();
     poller->poll();
+    const bool has_data = (poller->ProcessedCqeCount() != before);
+    const uint64_t now = ubsocket_get_timeNs();
+
+    if (has_data) {
+        event_data->jfce_last_active_ns = now;
+        if (event_data->jfce_et) {
+            struct epoll_event lt_ev {};
+            // switch to level-triggered
+            lt_ev.events = EPOLLIN;
+            lt_ev.data.ptr = event_data;
+            if (LibcApi::epoll_ctl(epoll_fd_, EPOLL_CTL_MOD, jfce_fd, &lt_ev) == 0) {
+                event_data->event.events = lt_ev.events;
+                event_data->jfce_et = false;
+            }
+        }
+        return;
+    }
+
+    if (event_data->jfce_last_active_ns == 0) {
+        event_data->jfce_last_active_ns = now;
+    }
+    if (!event_data->jfce_et && (now - event_data->jfce_last_active_ns >= IDLE_TO_ET_NS)) {
+        struct epoll_event et_ev {};
+        // switch to edge-triggered
+        et_ev.events = EPOLLIN | EPOLLET;
+        et_ev.data.ptr = event_data;
+        if (LibcApi::epoll_ctl(epoll_fd_, EPOLL_CTL_MOD, jfce_fd, &et_ev) == 0) {
+            event_data->event.events = et_ev.events;
+            event_data->jfce_et = true;
+        }
+    }
 }
 
 bool UrmaEventPoll::RecordReadableSocket(UrmaSocket *urma_sock)
