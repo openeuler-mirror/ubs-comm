@@ -268,7 +268,7 @@ void UrmaSetting::AddRules()
                                {ENV_URMA_CONNECTS_BUF_DEFAULT_KB, false, 4, 256},
                                {ENV_UBS_JFS_ERR_TIMEOUT, false, 0, 31},
                                {ENV_URMA_LINK_PRIORITY, false, UBSOCKET_LINK_PRIORITY_NOT_SET, URMA_MAX_PRIORITY},
-                               {ENV_UBS_INLINE_DATA_THRESHOLD, false, 256, 8192},
+                               {ENV_UBS_INLINE_DATA_THRESHOLD, false, 256, 20480},
                                {ENV_URMA_WRITE_LARGE_THRESHOLD, false, 0, 1024},
                                {ENV_URMA_WRITE_SMALL_THRESHOLD, false, 1, 32},
                                {ENV_UBS_COMPOSE_SEND_BUF_UNITS, false, 1, 511},

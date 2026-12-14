@@ -40,6 +40,8 @@ struct EpollEvent {
     struct epoll_event event {};
     EpollEvent *next{nullptr};
     std::atomic<bool> oneshot_disabled{false}; // EPOLLONESHOT: disabled after triggered, cleared on MOD re-arm.
+    bool jfce_et{false};
+    uint64_t jfce_last_active_ns{0};
     EpollEvent(EpollEventType type, int socket, const struct epoll_event &evt) noexcept
         : event_type{type},
           socket_fd{socket},

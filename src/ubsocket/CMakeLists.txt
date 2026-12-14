@@ -12,7 +12,7 @@ option(BUILD_URMA_DLOPEN_BACKEND "build urma dlopen backend" ON)
 option(ENABLE_OBJECT_COUNTING "enable object couting to detect memory leak" OFF)
 option(UBSOCKET_ENABLE_COVERAGE "Enable coverage reporting for ubsocket UT" OFF)
 option(UBSOCKET_BUILD_CLI "Enable CLI component build" OFF)
-option(ENABLE_CPU_HARDWARE_ACCELERATION "Enable cpu instruction acceleration" OFF)
+option(ENABLE_CPU_HARDWARE_ACCELERATION "Enable cpu instruction acceleration" ON)
 
 if (NOT BUILD_URMA_DLOPEN_BACKEND)
     message(FATAL_ERROR "BUILD_URMA_DLOPEN_BACKEND must be ON (urma is the only backend)")
