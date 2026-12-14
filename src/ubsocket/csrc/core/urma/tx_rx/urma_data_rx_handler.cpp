@@ -116,6 +116,12 @@ public:
         if (shared != nullptr && UNLIKELY(!shared->RepostCtrlRecv())) {
             UBS_VLOG_ERR("socket fd(%d) failed to repost shared ctrl recv wr", urma_sock->raw_socket_);
         }
+        const auto opcode = static_cast<unsigned>(imm.ubsocket.opcode);
+        if (UNLIKELY(!IsCtrlOpcode(opcode))) {
+            UBS_VLOG_ERR("socket fd(%d) dropped data-plane opcode(%u) received on the ctrl channel, off:%u",
+                         urma_sock->raw_socket_, opcode, static_cast<unsigned>(imm.ubsocket.buffer_offset));
+            return UBS_ERROR;
+        }
         PROF_START(_URMA_IMM_REACH_PROC);
         urma_sock->HandleRecvCqe(imm);
         PROF_END(_URMA_IMM_REACH_PROC, true);

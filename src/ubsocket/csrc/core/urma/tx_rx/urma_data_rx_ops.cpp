@@ -41,24 +41,6 @@ const char *RxLogInfoByFd(int fd) noexcept
     return fallback;
 }
 
-/* RAII guard for the per-connection slot-list spinlock. */
-class SpinGuard {
-public:
-    explicit SpinGuard(pthread_spinlock_t *lock) : lock_(lock)
-    {
-        (void)pthread_spin_lock(lock_);
-    }
-    ~SpinGuard()
-    {
-        (void)pthread_spin_unlock(lock_);
-    }
-    SpinGuard(const SpinGuard &) = delete;
-    SpinGuard &operator=(const SpinGuard &) = delete;
-
-private:
-    pthread_spinlock_t *lock_;
-};
-
 /* ---- PRE_WRITE_COMPOSE parsing / materialization helpers ---- */
 
 /* Walks the slice chain (first type in head.first_slice_type, then each slice's next).
@@ -163,126 +145,20 @@ Block *BuildPoolBlock(uint8_t *page, uint32_t length, uint32_t pageSize) noexcep
 static_assert(URMA_INLINE_MESSAGE_CTRL_COST == sizeof(Block), "inline payload offset must equal sizeof(Block)");
 } // namespace
 
-UrmaRxOps::UrmaRxOps(int fd, uint64_t sockGeneration)
+UrmaRxOps::UrmaRxOps(int fd, uint64_t sockGeneration, SlotQueue *slots)
     : fd_(fd),
       sockGeneration_(sockGeneration),
+      slots_(slots),
       rx_dispatcher_(CreateUrmaRxDispatcher())
 {
-    (void)pthread_spin_init(&slot_lock_, PTHREAD_PROCESS_PRIVATE);
+    slots_->Attach(*this);
 }
 
 UrmaRxOps::~UrmaRxOps()
 {
     ReleaseAllSlots();
+    delete slots_;
     block_cache_.Flush();
-    (void)pthread_spin_destroy(&slot_lock_);
-}
-
-UrmaRxOps::DataSlot *UrmaRxOps::AcquireSlot(uint64_t seq_no) noexcept
-{
-    auto *mem = UrmaDataSlotPool::Instance().Allocate();
-    if (UNLIKELY(mem == nullptr)) {
-        UBS_SLOG_ERR("Rx slot allocation failed for this sequence so the message is dropped without ack and receive "
-                     "stalls on this connection; check memory pressure and slot pool sizing. ( "
-                     << "seq=" << seq_no << ", " << RxLogInfoByFd(fd_) << " )");
-        return nullptr;
-    }
-
-    auto *slot = new (mem) DataSlot();
-    slot->seq_no = seq_no;
-    return slot;
-}
-
-void UrmaRxOps::FcReleaseSlotChargeAndCtx(DataSlot &slot) noexcept
-{
-    /* Fast path: no charge booked (small in-band message) skips both RMWs. Plain loads suffice
-     * because only retired slots get here and a racing batch-tail CQE claims with exchange(0). */
-    if (slot.held.load(std::memory_order_relaxed) != 0 || slot.held_bytes.load(std::memory_order_relaxed) != 0) {
-        const uint32_t held = slot.held.exchange(0, std::memory_order_acq_rel);
-        const uint32_t heldBytes = slot.held_bytes.exchange(0, std::memory_order_acq_rel);
-        /* COMPOSE chains carry a held marker but no charge (gated off at post time), so teardown
-         * must not return RX credit for them. */
-        if ((held > 0 || heldBytes > 0) && WriteImmData{slot.write_imm}.ubsocket.opcode != PRE_WRITE_COMPOSE) {
-            UrmaFcRxCreditLimiter::Instance().ReleaseCredit(held, heldBytes);
-        }
-    }
-    delete slot.wr_ctx;
-    slot.wr_ctx = nullptr;
-}
-
-void UrmaRxOps::ReleaseSlot(DataSlot *slot) noexcept
-{
-    if (slot == nullptr) {
-        return;
-    }
-    FcReleaseSlotChargeAndCtx(*slot);
-    slot->~DataSlot();
-    UrmaDataSlotPool::Instance().Free(slot);
-}
-
-UrmaRxOps::DataSlot *UrmaRxOps::FindSlotLocked(uint64_t seq_no) noexcept
-{
-    for (auto *slot = head_; slot != nullptr && slot->seq_no <= seq_no; slot = slot->next) {
-        if (slot->seq_no == seq_no) {
-            return slot;
-        }
-    }
-    return nullptr;
-}
-
-void UrmaRxOps::InsertSlotLocked(DataSlot *slot) noexcept
-{
-    if (head_ == nullptr) {
-        head_ = tail_ = slot;
-        return;
-    }
-    if (slot->seq_no > tail_->seq_no) {
-        tail_->next = slot;
-        tail_ = slot;
-        return;
-    }
-
-    DataSlot *prev = nullptr;
-    DataSlot *curr = head_;
-    while (curr != nullptr && curr->seq_no < slot->seq_no) {
-        prev = curr;
-        curr = curr->next;
-    }
-    slot->next = curr;
-    if (prev == nullptr) {
-        head_ = slot;
-    } else {
-        prev->next = slot;
-    }
-}
-
-UrmaRxOps::DataSlot *UrmaRxOps::FindSlot(uint64_t seq_no) noexcept
-{
-    SpinGuard guard(&slot_lock_);
-    return FindSlotLocked(seq_no);
-}
-
-UrmaRxOps::DataSlot *UrmaRxOps::InsertSlot(uint64_t seq_no) noexcept
-{
-    auto *slot = AcquireSlot(seq_no);
-    if (UNLIKELY(slot == nullptr)) {
-        return nullptr;
-    }
-
-    SpinGuard guard(&slot_lock_);
-    auto *existing = FindSlotLocked(seq_no);
-    if (existing != nullptr) {
-        ReleaseSlot(slot);
-        return existing;
-    }
-    InsertSlotLocked(slot);
-    return slot;
-}
-
-UrmaRxOps::DataSlot *UrmaRxOps::HeadSlot() noexcept
-{
-    SpinGuard guard(&slot_lock_);
-    return head_;
 }
 
 bool UrmaRxOps::ResolveRecvCtrl(UrmaSocket *urma_sock, uint64_t buf_offset, const uint8_t *&base,
@@ -429,79 +305,34 @@ void UrmaRxOps::ReleaseSharedInlinePage(uint64_t write_imm) noexcept
     ReleaseSharedPage(write_imm);
 }
 
-void UrmaRxOps::RetireHead(DataSlot *slot) noexcept
+void UrmaRxOps::RetireSlot(DataSlot &slot) noexcept
 {
-    if (slot == nullptr) {
+    const uint64_t retired_seq = slot.seq_no;
+    if (UNLIKELY(retired_seq != consume_seq_no_.load(std::memory_order_acquire))) {
+        UBS_SLOG_ERR("RetireSlot was invoked on a slot that is not at the consume cursor so the consume chain is left "
+                     "inconsistent and this slot is not released; check for concurrent retire or slot state "
+                     "corruption. ( "
+                     << "retired_seq=" << retired_seq << ", " << RxLogInfoByFd(fd_) << " )");
         return;
     }
-    ReleaseBlockInSlot(*slot);
-
-    uint64_t retired_seq = slot->seq_no;
-    uint64_t retired_imm = slot->write_imm;
-    {
-        SpinGuard guard(&slot_lock_);
-        if (UNLIKELY(head_ != slot)) {
-            UBS_SLOG_ERR("RetireHead was invoked on a non-head slot so the consume chain is left inconsistent and this "
-                         "slot is not released; check for concurrent retire or slot list corruption. ( "
-                         << "retired_seq=" << retired_seq << ", " << RxLogInfoByFd(fd_) << " )");
-            return;
-        }
-        head_ = slot->next;
-        if (head_ == nullptr) {
-            tail_ = nullptr;
-        }
-        consume_seq_no_.store(retired_seq + 1, std::memory_order_release);
-        consume_offset_ = 0;
+    /* The slot is taken out and vacated before the cursor moves: once consume_seq_no_ has advanced
+     * the producer may reuse its storage, so nothing may touch the slot afterwards. */
+    if (UNLIKELY(!slots_->Retire(slot))) {
+        UBS_SLOG_ERR("RetireSlot was invoked on a slot that is not at the head of the slot storage, so the slot "
+                     "is not released; check for concurrent retire or slot state corruption. ( "
+                     << "retired_seq=" << retired_seq << ", " << RxLogInfoByFd(fd_) << " )");
+        return;
     }
-    ReleaseSharedInlinePage(retired_imm);
-    ReleaseSlot(slot);
+    consume_seq_no_.store(retired_seq + 1, std::memory_order_release);
+    consume_offset_ = 0;
 }
 
-void UrmaRxOps::RemoveSlot(DataSlot *slot) noexcept
+void UrmaRxOps::ResetSlot(DataSlot &slot) noexcept
 {
-    if (slot == nullptr) {
-        return;
-    }
-    ReleaseBlockInSlot(*slot);
-
-    bool unlinked = false;
-    {
-        SpinGuard guard(&slot_lock_);
-        DataSlot *prev = nullptr;
-        for (auto *curr = head_; curr != nullptr; prev = curr, curr = curr->next) {
-            if (curr != slot) {
-                continue;
-            }
-            if (prev == nullptr) {
-                head_ = curr->next;
-            } else {
-                prev->next = curr->next;
-            }
-            if (tail_ == curr) {
-                tail_ = prev;
-            }
-            curr->next = nullptr;
-            unlinked = true;
-            break;
-        }
-        /*
-         * Quarantine rather than free: a reader thread may still hold the raw pointer it got
-         * from HeadSlot()/FindSlot() just before this unlink. The node is only returned to the
-         * pool in ReleaseAllSlots(), once the connection (and every reader) is done.
-         * Only truly unlinked nodes join the zombie queue, so a node is never handed back to the pool twice.
-         */
-        if (unlinked) {
-            zombie_slots_.push_back(slot);
-        }
-    }
-
-    /* Failure-path teardown fallback: the slot may still hold SQ batch credits and an unposted WR chain. */
-    if (unlinked) {
-        FcReleaseSlotChargeAndCtx(*slot);
-        /* The removed slot may have been the only PARKED one: unregister the wait entry on the way,
-         * avoiding a pointless notify on every release. */
-        FcUnparkIfNoParked();
-    }
+    slots_->Remove(slot);
+    /* The vacated slot may have been the only PARKED one: unregister the wait entry on the way,
+     * avoiding a pointless notify on every release. */
+    FcUnparkIfNoParked();
 }
 
 void UrmaRxOps::ReleaseAllSlots() noexcept
@@ -516,29 +347,8 @@ void UrmaRxOps::ReleaseAllSlots() noexcept
         UrmaFcRxCreditLimiter::Instance().UnparkSocket(fd_, sockGeneration_);
     }
 
-    DataSlot *slot = nullptr;
-    std::vector<DataSlot *> zombies;
-    {
-        SpinGuard guard(&slot_lock_);
-        slot = head_;
-        head_ = nullptr;
-        tail_ = nullptr;
-        zombies.swap(zombie_slots_);
-    }
-
-    while (slot != nullptr) {
-        DataSlot *next = slot->next;
-        ReleaseSharedInlinePage(slot->write_imm);
-        ReleaseBlockInSlot(*slot);
-        /* Teardown fallback: return the in-flight batch credits and free the unposted WR chain. */
-        ReleaseSlot(slot);
-        slot = next;
-    }
-
-    for (auto *zombie : zombies) {
-        ReleaseSharedInlinePage(zombie->write_imm);
-        ReleaseSlot(zombie);
-    }
+    /* Vacating is a no-op for slots that are vacant already. */
+    slots_->ReleaseAll();
 }
 
 Result UrmaRxOps::FcTryPostReadChain(const SocketPtr &sock, DataSlot &slot, uint32_t *grantedOut,
@@ -563,7 +373,7 @@ Result UrmaRxOps::FcTryPostReadChain(const SocketPtr &sock, DataSlot &slot, uint
                      << "seq=" << slot.seq_no << ", total=" << total << ", next_post=" << slot.next_post << ", "
                      << urma_sock->LogInfo() << " )");
         slot.rx_state.store(URMA_RX_STS_IDLE, std::memory_order_release);
-        ReleaseBlockInSlot(slot);
+        SlotQueue::ReleaseBlockInSlot(slot);
         delete slot.wr_ctx;
         slot.wr_ctx = nullptr;
         return UBS_ERROR;
@@ -676,7 +486,7 @@ Result UrmaRxOps::FcTryPostReadChain(const SocketPtr &sock, DataSlot &slot, uint
             UrmaFcRxCreditLimiter::Instance().ReleaseCredit(grant.wrs, grant.bytes);
         }
         slot.rx_state.store(URMA_RX_STS_IDLE, std::memory_order_release);
-        ReleaseBlockInSlot(slot);
+        SlotQueue::ReleaseBlockInSlot(slot);
         delete slot.wr_ctx;
         slot.wr_ctx = nullptr;
         slot.posting.store(false, std::memory_order_release);
@@ -685,15 +495,14 @@ Result UrmaRxOps::FcTryPostReadChain(const SocketPtr &sock, DataSlot &slot, uint
     UrmaRxReadingInflight::Increase();
 
     const bool wasParked = slot.rx_state.load(std::memory_order_relaxed) == URMA_RX_STS_PARKED;
-    {
-        /* Publish held/held_bytes/next_post only after a successful post: the CQE returns the
-         * batch charge based on (READING, held>0). */
-        SpinGuard guard(&slot_lock_);
-        slot.held.store(static_cast<uint16_t>(grant.wrs), std::memory_order_relaxed);
-        slot.held_bytes.store(static_cast<uint32_t>(grant.bytes), std::memory_order_relaxed);
-        slot.next_post = static_cast<uint16_t>(batch_end);
-        slot.rx_state.store(URMA_RX_STS_READING, std::memory_order_release);
-    }
+    /* Publish held/held_bytes/next_post only after a successful post: the CQE returns the
+     * batch charge based on (READING, held>0). No lock is needed: `posting` admits one
+     * publisher per slot, and the state store comes last as a release, so a completion that
+     * observes READING also observes the charge it has to claim. */
+    slot.held.store(static_cast<uint16_t>(grant.wrs), std::memory_order_relaxed);
+    slot.held_bytes.store(static_cast<uint32_t>(grant.bytes), std::memory_order_relaxed);
+    slot.next_post = static_cast<uint16_t>(batch_end);
+    slot.rx_state.store(URMA_RX_STS_READING, std::memory_order_release);
     /* Park window closed: fold the stall length into the KPI before releasing `posting`
      * (keeps the read of park_start_ns inside the window where the context cannot be freed
      * by a racing error CQE) and before the final-batch path frees the context. A zero
@@ -717,23 +526,17 @@ void UrmaRxOps::FcDrainParkedReads(const SocketPtr &sock) noexcept
 {
     /* Return immediately when disabled or nobody waits process-wide: there can be no PARKED
      * slot on this connection to resume and no wait mark to clear (the unregister and the
-     * ClearWakePending below are both no-ops), so skip the lock and the slot scan entirely. */
+     * ClearWakePending below are both no-ops), so skip the slot scan entirely. */
     if (!UrmaFcRxCreditLimiter::Instance().Enabled() || !UrmaFcRxCreditLimiter::Instance().HasWaiters()) {
         return;
     }
     UrmaFcRxCreditLimiter::Instance().ClearWakePending(fd_, sockGeneration_);
 
+    /* Scan in ascending sequence order from the consume cursor, where every in-flight sequence
+     * lives. */
+    const uint64_t scanBase = consume_seq_no_.load(std::memory_order_acquire);
     for (;;) {
-        DataSlot *slot = nullptr;
-        {
-            SpinGuard guard(&slot_lock_);
-            for (auto *curr = head_; curr != nullptr; curr = curr->next) {
-                if (curr->rx_state.load(std::memory_order_acquire) == URMA_RX_STS_PARKED) {
-                    slot = curr;
-                    break;
-                }
-            }
-        }
+        DataSlot *slot = slots_->FindParked(scanBase);
         if (slot == nullptr) {
             /* No PARKED slot: unregister the wait entry, avoiding pointless wake-ups. */
             UrmaFcRxCreditLimiter::Instance().UnparkSocket(fd_, sockGeneration_);
@@ -744,10 +547,10 @@ void UrmaRxOps::FcDrainParkedReads(const SocketPtr &sock) noexcept
         auto res = FcTryPostReadChain(sock, *slot, nullptr, chargeRxCredit);
         if (UNLIKELY(res == UBS_ERROR)) {
             auto *urma_sock = static_cast<UrmaSocket *>(sock.Get());
-            UBS_SLOG_ERR("Draining a parked read slot failed so the slot is removed and the drain loop continues with "
+            UBS_SLOG_ERR("Draining a parked read slot failed so the slot is vacated and the drain loop continues with "
                          "the next parked entry; check read-chain state and prior post failures. ( "
                          << "seq=" << slot->seq_no << ", " << urma_sock->LogInfo() << " )");
-            RemoveSlot(slot);
+            ResetSlot(*slot);
             continue;
         }
         if (res != UBS_OK) {
@@ -763,13 +566,8 @@ void UrmaRxOps::FcUnparkIfNoParked() noexcept
     if (!UrmaFcRxCreditLimiter::Instance().Enabled() || !UrmaFcRxCreditLimiter::Instance().HasWaiters()) {
         return;
     }
-    {
-        SpinGuard guard(&slot_lock_);
-        for (auto *curr = head_; curr != nullptr; curr = curr->next) {
-            if (curr->rx_state.load(std::memory_order_acquire) == URMA_RX_STS_PARKED) {
-                return;
-            }
-        }
+    if (slots_->FindParked(0) != nullptr) {
+        return;
     }
     UrmaFcRxCreditLimiter::Instance().UnparkSocket(fd_, sockGeneration_);
 }
@@ -779,27 +577,20 @@ void UrmaRxOps::FcAbortRead(uint64_t seq_no) noexcept
     const uint64_t expand_anchor = consume_seq_no_.load(std::memory_order_acquire);
     seq_no = RecoverSeqNo(seq_no, expand_anchor);
 
-    DataSlot *slot = nullptr;
-    {
-        SpinGuard guard(&slot_lock_);
-        for (auto *curr = head_; curr != nullptr; curr = curr->next) {
-            if (curr->seq_no != seq_no) {
-                continue;
-            }
-            const auto state = curr->rx_state.load(std::memory_order_acquire);
-            if (state == URMA_RX_STS_READING || state == URMA_RX_STS_PARKED) {
-                slot = curr;
-            }
-            break;
+    DataSlot *slot = slots_->Find(seq_no);
+    if (slot != nullptr) {
+        const auto state = slot->rx_state.load(std::memory_order_acquire);
+        if (state != URMA_RX_STS_READING && state != URMA_RX_STS_PARKED) {
+            slot = nullptr;
         }
     }
     if (slot == nullptr) {
         return;
     }
-    UBS_SLOG_WARN("An error completion aborted the in-flight read chain for this sequence so the slot is removed and "
+    UBS_SLOG_WARN("An error completion aborted the in-flight read chain for this sequence so the slot is vacated and "
                   "no further batches run; check the URMA error CQE that triggered the abort. ( "
                   << "seq=" << seq_no << ", " << RxLogInfoByFd(fd_) << " )");
-    RemoveSlot(slot);
+    ResetSlot(*slot);
 }
 
 Result UrmaRxOps::ProcessDataReached(const SocketPtr &sock, uint64_t seq_no, uint64_t write_imm,
@@ -839,39 +630,39 @@ Result UrmaRxOps::ProcessDataReached(const SocketPtr &sock, uint64_t seq_no, uin
         return UBS_PREFILL_RX;
     }
 
-    auto *slot = AcquireSlot(seq_no);
+    DataSlot *slot = slots_->Insert(seq_no);
     if (UNLIKELY(slot == nullptr)) {
+        auto *urma_sock = static_cast<UrmaSocket *>(sock.Get());
+        UBS_SLOG_ERR("No slot entry is available for this sequence so the message is dropped without ack and "
+                     "receive stalls with UBS_ERROR; check memory pressure and the in-flight window setting. ( "
+                     << "seq=" << seq_no << ", " << urma_sock->LogInfo() << " )");
         dropReceivedPage();
         return UBS_ERROR;
+    }
+    bool duplicate = slot->rx_state.load(std::memory_order_acquire) != URMA_RX_STS_IDLE;
+    if (UNLIKELY(duplicate)) {
+        auto *urma_sock = static_cast<UrmaSocket *>(sock.Get());
+        UBS_SLOG_ERR("Data arrived for a sequence that already has an in-flight slot so this delivery is dropped and "
+                     "the call returns UBS_PREFILL_RX; check for duplicate imm delivery. ( "
+                     << "seq=" << seq_no << ", " << urma_sock->LogInfo() << " )");
+        dropReceivedPage();
+        return UBS_PREFILL_RX;
     }
 
     const WriteImmData imm_data{write_imm};
     /* INLINE keeps the sender's page alive until the receiver acks; legacy peers (no inline CQE
      * release) need WRITE_IN_BAND_ACK. */
     const bool inline_handoff = prebuilt_block != nullptr && imm_data.ubsocket.opcode == WRITE_IN_BAND;
-    {
-        SpinGuard guard(&slot_lock_);
-        if (UNLIKELY(FindSlotLocked(seq_no) != nullptr)) {
-            auto *urma_sock = static_cast<UrmaSocket *>(sock.Get());
-            UBS_SLOG_ERR("Data arrived for a sequence that already has an in-flight slot so the duplicate slot is "
-                         "released and the call returns UBS_PREFILL_RX; check for duplicate imm delivery. ( "
-                         << "seq=" << seq_no << ", " << urma_sock->LogInfo() << " )");
-            ReleaseSlot(slot);
-            dropReceivedPage();
-            return UBS_PREFILL_RX;
-        }
-        if (prebuilt_block != nullptr) {
-            /* The received pool page is now a Block owned by the slot; mark it so the read/retire
-             * paths treat it as a block chain and never repost the page. */
-            WriteImmData slot_imm{write_imm};
-            slot_imm.ubsocket.opcode = static_cast<uint64_t>(POOL_DATA_BLOCK);
-            slot->write_imm = slot_imm.data;
-            slot->data_block = prebuilt_block;
-            prebuilt_block = nullptr;
-        } else {
-            slot->write_imm = write_imm;
-        }
-        InsertSlotLocked(slot);
+    if (prebuilt_block != nullptr) {
+        /* The received pool page is now a Block owned by the slot; mark it so the read/retire
+         * paths treat it as a block chain and never repost the page. */
+        WriteImmData slot_imm{write_imm};
+        slot_imm.ubsocket.opcode = static_cast<uint64_t>(POOL_DATA_BLOCK);
+        slot->write_imm = slot_imm.data;
+        slot->data_block = prebuilt_block;
+        prebuilt_block = nullptr;
+    } else {
+        slot->write_imm = write_imm;
     }
 
     if (imm_data.ubsocket.opcode == PRE_WRITE) {
@@ -879,14 +670,14 @@ Result UrmaRxOps::ProcessDataReached(const SocketPtr &sock, uint64_t seq_no, uin
         if (UNLIKELY(res == UBS_ERROR)) {
             /* Recycle the slot only on failure; UBS_LATER_SEQ means batches were committed or the
              * slot parked on credits - it must be kept. */
-            RemoveSlot(slot);
+            ResetSlot(*slot);
         }
         return res;
     }
     if (imm_data.ubsocket.opcode == PRE_WRITE_COMPOSE) {
         auto res = IssueComposeReadRequest(sock, seq_no, write_imm, *slot);
         if (UNLIKELY(res == UBS_ERROR)) {
-            RemoveSlot(slot);
+            ResetSlot(*slot);
         }
 #ifdef NOT_NOTIFY_FOR_COMPOSE_CTRL_DATA
         /* Macro defined: defer the readable notification for compose data (no readv wakeup). */
@@ -898,8 +689,8 @@ Result UrmaRxOps::ProcessDataReached(const SocketPtr &sock, uint64_t seq_no, uin
     }
 
     {
-        /* publish the fully-initialized slot to the reader under the same lock that guards head_ */
-        SpinGuard guard(&slot_lock_);
+        /* Publish the fully-initialized slot to the reader: the release store orders seq_no,
+         * write_imm and data_block before the consumer's acquire load. */
         if (ubsocket_prof_enabled != 0) {
             slot->start_read_time = ubsocket_get_timeNs();
         }
@@ -926,40 +717,41 @@ Result UrmaRxOps::ProcessDataReadFinished(const SocketPtr &sock, uint64_t seq_no
     uint32_t held = 0;
     uint32_t heldBytes = 0;
     bool suffix_pending = false;
-    DataSlot *slot = nullptr;
-    {
-        SpinGuard guard(&slot_lock_);
-        slot = FindSlotLocked(seq_no);
-        if (UNLIKELY(slot == nullptr || slot->rx_state.load(std::memory_order_acquire) != URMA_RX_STS_READING ||
-                     slot->held.load(std::memory_order_acquire) == 0)) {
-            auto *urma_sock = static_cast<UrmaSocket *>(sock.Get());
-            UBS_SLOG_ERR("Read-finished handling found the slot state inconsistent with an in-flight batch so the "
-                         "completion is ignored and the call returns UBS_ERROR; check for raced retire or stale CQE. ( "
-                         << "seq=" << seq_no << ", expected_state=" << URMA_RX_STS_READING << ", "
-                         << urma_sock->LogInfo() << " )");
-            return UBS_ERROR;
+    DataSlot *slot = slots_->Find(seq_no);
+    if (UNLIKELY(slot == nullptr || slot->rx_state.load(std::memory_order_acquire) != URMA_RX_STS_READING ||
+                 slot->held.load(std::memory_order_acquire) == 0)) {
+        auto *urma_sock = static_cast<UrmaSocket *>(sock.Get());
+        UBS_SLOG_ERR("Read-finished handling found the slot state inconsistent with an in-flight batch so the "
+                     "completion is ignored and the call returns UBS_ERROR; check for raced retire or stale CQE. ( "
+                     << "seq=" << seq_no << ", expected_state=" << URMA_RX_STS_READING << ", " << urma_sock->LogInfo()
+                     << " )");
+        return UBS_ERROR;
+    }
+    /*
+     * No lock is held here (the slot lookup above has released its own): `posting` excludes a second
+     * publisher, the READING state is published (release) after the charge it carries, and
+     * exchange(0) below makes this the only claimant - teardown claims the same way. A READING
+     * slot is only vacated by the abort/teardown paths, which never race the completion of the
+     * same READ chain.
+     * Every field is copied out before the state flips to DATA_READY: from that point a reader
+     * may RetireSlot() the slot and claim the entry for a later sequence, so nothing may be
+     * dereferenced afterwards.
+     * Over-credit long chains are committed in batches, so this CQE returns only the credits of
+     * the batch that just completed (never the whole chain).
+     */
+    prev_start_read_time = slot->start_read_time;
+    write_imm = slot->write_imm;
+    held = slot->held.exchange(0, std::memory_order_acq_rel);
+    heldBytes = slot->held_bytes.exchange(0, std::memory_order_acq_rel);
+    suffix_pending = slot->wr_ctx != nullptr;
+    if (!suffix_pending) {
+        auto &stats = static_cast<SocketBase *>(sock.Get())->GetStatistics();
+        stats.UpdateStats(StatCounters::RX_PACKET_COUNT, 1);
+        stats.UpdateStats(StatCounters::LARGE_RX_COUNT, 1);
+        if (ubsocket_prof_enabled != 0) {
+            slot->start_read_time = ubsocket_get_timeNs();
         }
-
-        /*
-         * Keep every field access under slot_lock_: once the state flips to DATA_READY a reader
-         * may RetireHead() and free this node, so nothing may be dereferenced after the unlock.
-         * Over-credit long chains are committed in batches, so this CQE returns only the credits of
-         * the batch that just completed (never the whole chain).
-         */
-        prev_start_read_time = slot->start_read_time;
-        write_imm = slot->write_imm;
-        held = slot->held.exchange(0, std::memory_order_acq_rel);
-        heldBytes = slot->held_bytes.exchange(0, std::memory_order_acq_rel);
-        suffix_pending = slot->wr_ctx != nullptr;
-        if (!suffix_pending) {
-            auto &stats = static_cast<SocketBase *>(sock.Get())->GetStatistics();
-            stats.UpdateStats(StatCounters::RX_PACKET_COUNT, 1);
-            stats.UpdateStats(StatCounters::LARGE_RX_COUNT, 1);
-            if (ubsocket_prof_enabled != 0) {
-                slot->start_read_time = ubsocket_get_timeNs();
-            }
-            slot->rx_state.store(URMA_RX_STS_DATA_READY, std::memory_order_release);
-        }
+        slot->rx_state.store(URMA_RX_STS_DATA_READY, std::memory_order_release);
     }
 
     /* COMPOSE chains are ungated: their CQE must not return RX credit (nothing was charged). */
@@ -974,9 +766,9 @@ Result UrmaRxOps::ProcessDataReadFinished(const SocketPtr &sock, uint64_t seq_no
         if (UNLIKELY(res == UBS_ERROR)) {
             auto *urma_sock = static_cast<UrmaSocket *>(sock.Get());
             UBS_SLOG_ERR("Continuing the multi-batch read chain after an intermediate completion failed so the slot "
-                         "is removed and progress on this sequence stops; check wr_ctx and credit grants. ( "
+                         "is vacated and progress on this sequence stops; check wr_ctx and credit grants. ( "
                          << "seq=" << seq_no << ", " << urma_sock->LogInfo() << " )");
-            RemoveSlot(slot);
+            ResetSlot(*slot);
         }
         if (grantedCredit < held) {
             /* Capacity is left over after the continuation: wake foreign owners and drain this
@@ -988,7 +780,7 @@ Result UrmaRxOps::ProcessDataReadFinished(const SocketPtr &sock, uint64_t seq_no
         return UBS_LATER_SEQ;
     }
 
-    /* Final batch: return this batch's charge (outside the lock) for parked chains to use.
+    /* Final batch: return this batch's charge for parked chains to use.
      * COMPOSE returns nothing because it was never charged. */
     if (chargeRxCredit && !UrmaFcRxCreditLimiter::Instance().ShardGiveBack(held, heldBytes)) {
         UrmaFcRxCreditLimiter::Instance().ReleaseCredit(held, heldBytes);
@@ -1008,9 +800,7 @@ Result UrmaRxOps::ProcessDataReadFinished(const SocketPtr &sock, uint64_t seq_no
     uint64_t consumed = consume_seq_no_.load(std::memory_order_acquire);
     bool head_ready = false;
     if (seq_no != consumed) {
-        SpinGuard guard(&slot_lock_);
-        head_ready = head_ != nullptr && head_->seq_no == consumed &&
-                     head_->rx_state.load(std::memory_order_acquire) == URMA_RX_STS_DATA_READY;
+        head_ready = slots_->State(consumed) == URMA_RX_STS_DATA_READY;
     }
     auto res = (seq_no == consume_seq_no_.load(std::memory_order_acquire) || head_ready) ? UBS_OK : UBS_LATER_SEQ;
     UBS_VLOG_TRACE("socket(%d) data reached seq_no(%lu) consumed(%lu) res(%d)", sock->Fd(), seq_no,
@@ -1062,7 +852,7 @@ ssize_t UrmaRxOps::ZeroCopyRead(const SocketPtr &sock, DataSlot &slot, uint64_t 
 
     out_first_block->size = out_first_block->cap;
     if (block_cache_.GetCacheLen() == 0) {
-        RetireHead(&slot);
+        RetireSlot(slot);
     }
     UBS_VLOG_TRACE("socket(%d)zcopy_read seq(%lu) read total(%zu) real(%zd)", sock->Fd(), seq, iov_total, rx_total_len);
     return rx_total_len;
@@ -1171,7 +961,7 @@ ssize_t UrmaRxOps::ReadVOnce(const SocketPtr &sock, const struct iovec *iov, int
      * path: ZeroCopyRead re-splices the whole block chain from its start and ignores
      * consume_offset_, which would redeliver the already-consumed prefix and desync brpc's
      * stream (observed as "body as message header" under load when a readv boundary fell inside
-     * a DIRECT/INLINE message following compose messages). RetireHead resets the offset once the
+     * a DIRECT/INLINE message following compose messages). RetireSlot resets the offset once the
      * slot is fully drained, after which a later slot may use the zero-copy path again. */
     if (zero_copy && consume_offset_ != 0) {
         zero_copy = false;
@@ -1220,7 +1010,7 @@ ssize_t UrmaRxOps::ReadVOnce(const SocketPtr &sock, const struct iovec *iov, int
         }
 
         /* 上一消息已整体消费并推进 consume_seq_no_, 需按新 seq 重新定位槽位 */
-        RetireHead(slot);
+        RetireSlot(*slot);
         seq = consume_seq_no_.load(std::memory_order_relaxed);
         slot = HeadSlot();
         if (slot == nullptr) {
@@ -1257,14 +1047,7 @@ void UrmaRxOps::ClearReadableIfDrained(const SocketPtr &sock) noexcept
     /* Clear bit first, then re-check and refill: prevents lost wakeup race with NotifySocketReadable */
     urma_sock->FetchAndReachEpollEvents(EPOLLIN);
     urma_sock->SetSocketReadableReady(false);
-    auto seq = consume_seq_no_.load(std::memory_order_relaxed);
-    bool head_ready = false;
-    {
-        /* inspect the head under slot_lock_: it may be unlinked/freed by a poller after the unlock */
-        SpinGuard guard(&slot_lock_);
-        head_ready = head_ != nullptr && head_->seq_no == seq &&
-                     head_->rx_state.load(std::memory_order_acquire) == URMA_RX_STS_DATA_READY;
-    }
+    const bool head_ready = slots_->State(consume_seq_no_.load(std::memory_order_acquire)) == URMA_RX_STS_DATA_READY;
     if (head_ready) {
         (void)urma_sock->NotifySocketReadable();
     }
@@ -1370,7 +1153,7 @@ Result UrmaRxOps::IssueReadRequest(const SocketPtr &sock, uint64_t seq_no, uint6
         UBS_SLOG_ERR("Allocating the read work-request context failed so posted buffers are released and the read "
                      "returns UBS_ERROR; check process memory and allocator state. ( "
                      << "seq=" << seq_no << ", " << urma_sock->LogInfo() << " )");
-        ReleaseBlockInSlot(slot);
+        SlotQueue::ReleaseBlockInSlot(slot);
         ReleaseSharedPage(write_imm);
         return UBS_ERROR;
     }
@@ -1386,7 +1169,7 @@ Result UrmaRxOps::IssueReadRequest(const SocketPtr &sock, uint64_t seq_no, uint6
                      << "seq=" << seq_no << ", " << urma_sock->LogInfo() << " )");
         delete slot.wr_ctx;
         slot.wr_ctx = nullptr;
-        ReleaseBlockInSlot(slot);
+        SlotQueue::ReleaseBlockInSlot(slot);
         return UBS_ERROR;
     }
 
@@ -1555,7 +1338,6 @@ Result UrmaRxOps::IssueComposeReadRequest(const SocketPtr &sock, uint64_t seq_no
          * comparing the slot in-flight flag with the seq; 0 would be treated as a
          * misplaced ack and dropped, leaving send-ring slots never released (hang). */
         ResponseCtrlMessage(sock, POST_WRITE_COMPOSE, imm_data.ubsocket.buffer_offset, seq_no);
-        SpinGuard guard(&slot_lock_);
         slot.rx_state.store(URMA_RX_STS_DATA_READY, std::memory_order_release);
         urma_sock->GetStatistics().UpdateStats(StatCounters::RX_PACKET_COUNT, 1);
         ReleaseSharedPage(write_imm);
@@ -1622,7 +1404,7 @@ Result UrmaRxOps::MaterializeComposePayload(const SocketPtr &sock, uint64_t seq_
     for (const auto &slice : parsed) {
         if (slice.type == COMPOSE_SLICE_DATA) {
             if (UNLIKELY(!CopyIntoBlockChain(head_block, slice.logical_offset, slice.inline_data, slice.size))) {
-                ReleaseBlockInSlot(slot);
+                SlotQueue::ReleaseBlockInSlot(slot);
                 UBS_SLOG_ERR("Copying an inline compose slice into the local block chain failed so buffers are released "
                              "and compose returns UBS_ERROR; check logical_offset and slice size. ( "
                              << "seq=" << seq_no << ", " << urma_sock->LogInfo() << " )");
@@ -1642,7 +1424,7 @@ Result UrmaRxOps::PostComposeReads(const SocketPtr &sock, uint64_t seq_no, UrmaS
     const auto user_ctx = SenderCRContext{READ_DATA_REQUEST, seq_no, urma_sock->Fd(), urma_sock->CqeGeneration()}.value;
     slot.wr_ctx = new (std::nothrow) BuildReadWrCtx(allocator, urma_sock, user_ctx);
     if (UNLIKELY(slot.wr_ctx == nullptr)) {
-        ReleaseBlockInSlot(slot);
+        SlotQueue::ReleaseBlockInSlot(slot);
         UBS_SLOG_ERR("Allocating the compose read work-request context failed so buffers are released and compose "
                      "returns UBS_ERROR; check process memory. ( "
                      << "seq=" << seq_no << ", " << urma_sock->LogInfo() << " )");
@@ -1652,7 +1434,7 @@ Result UrmaRxOps::PostComposeReads(const SocketPtr &sock, uint64_t seq_no, UrmaS
     if (UNLIKELY(slot.wr_ctx->wrs.empty())) {
         delete slot.wr_ctx;
         slot.wr_ctx = nullptr;
-        ReleaseBlockInSlot(slot);
+        SlotQueue::ReleaseBlockInSlot(slot);
         UBS_SLOG_ERR("Building compose RDMA read work requests produced an empty chain so buffers are released and "
                      "compose returns UBS_ERROR; check pointer slice addresses and target segments. ( "
                      << "seq=" << seq_no << ", " << urma_sock->LogInfo() << " )");
@@ -1835,29 +1617,13 @@ bool UrmaRxOps::ConsumeInlineData(const SocketPtr &sock, DataSlot &slot, IovWrit
     return false;
 }
 
-void UrmaRxOps::ReleaseBlockInSlot(DataSlot &slot) noexcept
-{
-    auto block = slot.data_block;
-    slot.data_block = nullptr;
-
-    while (block != nullptr) {
-        auto next = block->GetNext();
-        block->DecRef();
-        block = next;
-    }
-}
-
 uint64_t UrmaRxOps::CurrentTraceNsTime()
 {
     if (ubsocket_prof_enabled == 0) {
         return 0;
     }
-    uint64_t consumed = consume_seq_no_.load(std::memory_order_acquire);
-    /* read the head and its fields under slot_lock_ to avoid racing with a poller unlink/free */
-    SpinGuard guard(&slot_lock_);
-    auto *slot = head_;
-    if (slot != nullptr && slot->seq_no == consumed &&
-        slot->rx_state.load(std::memory_order_acquire) == URMA_RX_STS_DATA_READY) {
+    DataSlot *slot = slots_->Find(consume_seq_no_.load(std::memory_order_acquire));
+    if (slot != nullptr && slot->rx_state.load(std::memory_order_acquire) == URMA_RX_STS_DATA_READY) {
         return slot->start_read_time;
     }
     return 0;

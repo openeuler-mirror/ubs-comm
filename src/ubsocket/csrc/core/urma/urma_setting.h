@@ -62,6 +62,12 @@ enum class CtrlChannelMode : uint8_t {
     SHARED,       /* ctrl and data share the ctx send pJetties; default */
 };
 
+/* rx data slot storage (UBS_RX_QUEUE_TYPE env, string form): "array" | "list" */
+enum class RxQueueType : uint8_t {
+    ARRAY = 0, /* per-connection array indexed by (seq_no & mask); lock-free */
+    LIST,      /* sorted linked list of pooled DataSlot nodes; guarded by a per-connection spinlock; default */
+};
+
 enum class BufShrinkMode : uint8_t {
     DISABLED,
     ENABLED,
@@ -128,6 +134,9 @@ public:
         UBS_TX_MERGE_MAX_IOVCNT; /* merge 模式: writev 的 iov 个数超过此值则跳过 merge 回退 threshold 原始流程; range 1-65536, 默认 128 */
     static uint32_t
         UBS_RX_MAX_IN_FLIGHT; /* rx reorder window bound: seq at or beyond consumed + this is rejected (keep > max ctrl msgs per send_buf; the 23-bit wire seq expands into the 64-bit logical space as long as this stays below 2^22) */
+    /* rx data slot storage from UBS_RX_QUEUE_TYPE: array | list (see RxQueueType). Read once per
+     * connection, when UrmaRxOps is created. */
+    static RxQueueType UBS_RX_QUEUE_TYPE;
     /* per data jetty conn-buf page count = total send+recv pages (directions share one pool); the
      * unified pool holds one jetty's worth per data jetty (UBS_CONN_SHARED_BUF_PAGE_COUNT, default 16384). */
     static uint32_t UBS_CONN_SHARED_BUF_PAGE_COUNT;

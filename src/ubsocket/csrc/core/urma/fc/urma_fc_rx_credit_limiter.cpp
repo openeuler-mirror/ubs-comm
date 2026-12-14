@@ -98,8 +98,9 @@ UrmaFcRxCreditLimiter::Grant UrmaFcRxCreditLimiter::AcquireCredit(uint32_t start
         const uint64_t next = (static_cast<uint64_t>(usedWrs + take) << FC_WR_SHIFT) |
                               ((usedBytes + takeBytes) & FC_BYTES_MASK);
         /* relaxed is enough: used_ only carries ticket counts and publishes no data. The block
-         * payload's visibility is guaranteed by slot_lock_ (post/complete paths), and a woken
-         * waiter always re-Acquires after parking, so a stale read just re-parks. */
+         * payload's visibility is published through the slot state on the post/complete paths
+         * (release store, acquire load), and a woken waiter always re-Acquires after parking, so
+         * a stale read just re-parks. */
         if (used_.compare_exchange_weak(used, next, std::memory_order_relaxed, std::memory_order_relaxed)) {
             return Grant{take, takeBytes};
         }
