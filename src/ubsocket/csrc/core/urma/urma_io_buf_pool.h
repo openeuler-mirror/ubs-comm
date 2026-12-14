@@ -275,7 +275,7 @@ ALWAYS_INLINE void BatchFree(UrmaDataMeta *m) noexcept
 }
 
 /*
- * Fixed-size object pool for UrmaRxOps::DataSlot nodes. A DataSlot must fit (and now exactly
+ * Fixed-size object pool for DataSlot nodes. A DataSlot must fit (and now exactly
  * fills) the 64B mini block of the shared ObjectGlobalCache, so new fields need another home;
  * this replaces the former 256-entry inline array (16KB per connection).
  */

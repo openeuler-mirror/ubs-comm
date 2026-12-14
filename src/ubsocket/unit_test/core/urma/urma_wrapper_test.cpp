@@ -11,6 +11,7 @@
 #include <gtest/gtest.h>
 #include <mockcpp/mockcpp.hpp>
 
+#include <memory>
 #include <sstream>
 #include <vector>
 
@@ -226,6 +227,15 @@ urma_status_t MockPostRecv(urma_jetty_t *, urma_jfr_wr_t *, urma_jfr_wr_t **)
 {
     ++g_postCount;
     return g_failPost ? URMA_FAIL : URMA_SUCCESS;
+}
+
+/* Receive slot storage built the way UrmaBackend::CreateRxOps() builds it, for tests that create
+ * the connection directly. */
+SlotQueue *MakeSlotQueue() noexcept
+{
+    SlotQueue *slots = SlotQueue::Create();
+    (void)slots->Init();
+    return slots;
 }
 } // namespace
 
@@ -858,7 +868,7 @@ TEST_F(UrmaWrapperTest, RxResponseCtrlMessageBuildsSendImmediateRequest)
     auto *response = reinterpret_cast<UrmaCtrlMessage *>(recvBuf + kUnit);
     response->head.sequence_no = 9;
 
-    UrmaRxOps rx(91, 0);
+    UrmaRxOps rx(91, 0, MakeSlotQueue());
     EXPECT_EQ(UBS_OK, rx.ResponseCtrlMessage(socket, POST_WRITE, 1, 9));
     EXPECT_EQ(1u, g_postCount);
     ASSERT_TRUE(g_hasPostedWr);

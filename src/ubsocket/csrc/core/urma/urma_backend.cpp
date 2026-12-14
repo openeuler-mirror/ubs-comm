@@ -14,6 +14,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <chrono>
+#include <memory>
 
 #include "fc/urma_fc_event_adapter.h"
 #include "fc/urma_fc_rx_credit_limiter.h"
@@ -1571,8 +1572,22 @@ Result UrmaBackend::CreateTxOps(SocketProtocol value, const SocketPtr &sock, Dat
 Result UrmaBackend::CreateRxOps(SocketProtocol value, const SocketPtr &sock, DataRxOps *&ops) noexcept
 {
     auto *urma_sock = RefStaticCastToRaw<UrmaSocket>(sock);
-    auto rx_ops = new (std::nothrow) UrmaRxOps(sock->raw_socket_, urma_sock->SockGeneration());
+    /* The receive slot storage is built here, where the socket is at hand for the failure report;
+     * the connection takes it over. */
+    SlotQueue *slots = SlotQueue::Create();
+    UrmaRxOps *rx_ops = nullptr;
+    if (slots != nullptr) {
+        const int initErr = slots->Init();
+        if (UNLIKELY(initErr != 0)) {
+            UBS_SLOG_ERR("Rx slot array allocation failed so this connection cannot receive data; check memory "
+                         "pressure and the in-flight window setting. ( "
+                         << "errno=" << initErr << ", " << sock->LogInfo() << " )");
+        }
+        rx_ops = new (std::nothrow) UrmaRxOps(sock->raw_socket_, urma_sock->SockGeneration(), slots);
+    }
     if (UNLIKELY(rx_ops == nullptr)) {
+        /* The connection did not take the storage over, so it is released here. */
+        delete slots;
         UBS_SLOG_ERR("Creating URMA receive ops failed, probably due to out-of-memory, so the socket cannot receive over "
                      "URMA; retry after relieving memory pressure.");
         return UBS_MALLOC_FAILED;

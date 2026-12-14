@@ -71,6 +71,7 @@ const char *FlowControlModeToStr(FlowControlMode mode)
 #define ENV_UBS_TX_PLAN_MODE "UBS_TX_PLAN_MODE"
 #define ENV_UBS_TX_MERGE_MAX_IOVCNT "UBS_TX_MERGE_MAX_IOVCNT"
 #define ENV_URMA_RX_MAX_IN_FLIGHT "UBS_RX_MAX_IN_FLIGHT"
+#define ENV_UBS_RX_QUEUE_TYPE "UBS_RX_QUEUE_TYPE"
 #define ENV_URMA_JETTY_POOL_MODE "UBS_JETTY_POOL_MODE"
 #define ENV_URMA_JETTY_POOL_SHARED_TX_COUNT "UBS_JETTY_POOL_SHARED_TX_COUNT"
 #define ENV_URMA_JETTY_POOL_SHARED_RX_COUNT "UBS_JETTY_POOL_SHARED_RX_COUNT"
@@ -140,6 +141,8 @@ uint32_t UrmaSetting::UBS_TX_MERGE_MAX_IOVCNT =
     8; /* merge 模式: writev iov 个数下限, 小于则跳过 merge 回退 threshold 原始流程 */
 uint32_t UrmaSetting::UBS_RX_MAX_IN_FLIGHT =
     1024; /* rx reorder window bound; must exceed max ctrl msgs per send_buf (cap/alloc_unit) or the overflow path drops events */
+/* rx data slot storage from UBS_RX_QUEUE_TYPE: array | list; default list */
+RxQueueType UrmaSetting::UBS_RX_QUEUE_TYPE = RxQueueType::LIST;
 uint32_t UrmaSetting::UBS_CONN_SHARED_BUF_PAGE_COUNT =
     16384; /* per data jetty conn-buf page count = total send+recv pages (directions share one pool) */
 uint32_t UrmaSetting::UBS_CONN_SHARED_BUF_RECV_PAGE_PERCENT =
@@ -225,6 +228,7 @@ void UrmaSetting::Init() noexcept
         {"UBS_DIRECT_IO_ENABLE", GlobalSetting::UBS_DIRECT_IO_ENABLE ? "true" : "false"},
         {"UBS_WRITE_LARGE_THRESHOLD", std::to_string(UBS_WRITE_LARGE_THRESHOLD)},
         {"UBS_RX_MAX_IN_FLIGHT", std::to_string(UBS_RX_MAX_IN_FLIGHT)},
+        {"UBS_RX_QUEUE_TYPE", UBS_RX_QUEUE_TYPE == RxQueueType::LIST ? "list" : "array"},
         {"UBS_JETTY_POOL_MODE", UBS_JETTY_POOL_MODE == JETTY_TYPE_DEDICATED ? "dedicated" : "shared"},
         {"UBS_JETTY_POOL_SHARED_TX_COUNT", std::to_string(UBS_JETTY_POOL_SHARED_TX_COUNT)},
         {"UBS_JETTY_POOL_SHARED_RX_COUNT", std::to_string(UBS_JETTY_POOL_SHARED_RX_COUNT)},
@@ -302,6 +306,7 @@ void UrmaSetting::AddRules()
                                     {ENV_UBS_TX_PLAN_MODE, false, "threshold|merge|compose|auto"},
                                     {ENV_URMA_JETTY_POOL_MODE, false, "dedicated|shared"},
                                     {ENV_URMA_CTRL_CHANNEL_MODE, false, "isolated|shared"},
+                                    {ENV_UBS_RX_QUEUE_TYPE, false, "array|list"},
                                     {ENV_UBS_FLOW_CONTROL, false, "none|rx_fc|tx_fc|tx_rx_fc"}};
 
     /* str not empty rules: name, required */
@@ -418,6 +423,11 @@ Result UrmaSetting::LoadEnv()
                            (str_env_value == "tx_fc")    ? FlowControlMode::TX_FC :
                            (str_env_value == "tx_rx_fc") ? FlowControlMode::TX_RX_FC :
                                                            FlowControlMode::NONE;
+    }
+    if (GS::GetEnvAndValidate(ENV_UBS_RX_QUEUE_TYPE, str_env_value)) {
+        /* StrEnumRule has validated the value is "array" or "list" */
+        UBS_RX_QUEUE_TYPE = (str_env_value == "list") ? RxQueueType::LIST : RxQueueType::ARRAY;
+        UBS_VLOG_INFO("UBS_RX_QUEUE_TYPE=%s", str_env_value.c_str());
     }
     if (GS::GetEnvAndValidate(ENV_UBS_FC_RX_CREDIT_READ_WRS, int64_env_value,
                               std::to_string(UBS_FC_RX_CREDIT_READ_WRS))) {

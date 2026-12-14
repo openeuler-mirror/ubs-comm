@@ -11,7 +11,6 @@
 #ifndef UBS_COMM_URMA_DATA_RX_OPS_H
 #define UBS_COMM_URMA_DATA_RX_OPS_H
 
-#include <pthread.h>
 #include <atomic>
 #include <cstdint>
 #include <vector>
@@ -19,6 +18,7 @@
 #include "core/ubsocket_data_rx.h"
 #include "fc/urma_fc_rx_credit_limiter.h"
 #include "iobuf/ubsocket_iobuf.h"
+#include "urma_data_rx_slot.h"
 #include "urma_event_dispatch.h"
 #include "urma_socket.h"
 #include "urma_socket_types.h"
@@ -29,26 +29,6 @@ namespace urma {
 
 class IntermediateBufPool;
 class UrmaSharedJettyPool;
-
-/*
- * Receive slot state machine for tracking per-message lifecycle:
- *   IDLE      --(WRITE_IN_BAND CQE arrives)--> DATA_READY  (inline data, ready to consume)
- *   IDLE      --(PRE_WRITE CQE arrives)------> READING     (RDMA READ issued)
- *   READING   --(RDMA READ CQE completes)----> DATA_READY  (data in blocks, ready to consume)
- *   READING   --(READ chain exceeds credit)--> PARKED      (batch committed, no credit to post the rest)
- *   PARKED    --(credit released)-----------> READING      (FcDrainParkedReads resumes the batches)
- *   DATA_READY--(consumer fully reads)-------> IDLE         (slot freed, seq_no advanced)
- *
- * PARKED keeps the slot/blocks/unposted WR chain, so seq order is untouched; the peer only
- * sees a delayed POST_WRITE.
- */
-enum LargeIoRxState : uint8_t {
-    URMA_RX_STS_IDLE = 0,
-    URMA_RX_STS_READING,
-    URMA_RX_STS_DATA_READY,
-    URMA_RX_STS_PARKED,
-    URMA_RX_STS_COUNT
-};
 
 /* One parsed slice of a PRE_WRITE_COMPOSE message (data slice carries inline_data, ptr slice
  * carries addr/flags). Namespace scope so the file-local chain parser can share it. */
@@ -62,7 +42,7 @@ struct ComposeParsedSlice {
 
 class UrmaRxOps : public DataRxOps {
 public:
-    explicit UrmaRxOps(int fd, uint64_t sockGeneration);
+    explicit UrmaRxOps(int fd, uint64_t sockGeneration, SlotQueue *slots);
     ~UrmaRxOps() override;
 
     /*
@@ -157,7 +137,7 @@ public:
     /*
      * Retry PARKED slots in seq order until credits run out or no PARKED slot remains.
      * Called on the connection's own execution thread only; the caller's SocketPtr pins
-     * the whole slot list.
+     * the whole slot array.
      */
     void FcDrainParkedReads(const SocketPtr &sock) noexcept;
 
@@ -194,33 +174,6 @@ private:
     void FreePoolPageByAddr(const void *page) noexcept;
     bool ResolveRecvCtrl(UrmaSocket *urma_sock, uint64_t buf_offset, const uint8_t *&base, size_t &capacity) noexcept;
 
-    /* A built READ WR chain, held by DataSlot while a suffix is not posted yet (defined below). */
-    struct BuildReadWrCtx;
-
-    /*
-     * Per-message receive state machine node. Nodes are recycled through the shared
-     * UrmaDataSlotPool, so the slot footprint follows the in-flight window instead of a
-     * fixed 256-entry inline array. Links and the head/tail cursors are guarded by slot_lock_;
-     * rx_state stays atomic so the producer/consumer handoff remains lock-free.
-     */
-    struct DataSlot {
-        DataSlot *next{nullptr};                                /* next slot in ascending seq_no order */
-        uint64_t seq_no{INVALID_SEQ};                           /* message sequence number */
-        uint64_t write_imm{0};                                  /* WRITE_IMM immediate data (opcode + buffer offset) */
-        Block *data_block{nullptr};                             /* chain of received data blocks (PRE_WRITE path) */
-        uint64_t start_read_time{0};                            /* timestamp when RDMA READ was issued (for timeout) */
-        BuildReadWrCtx *wr_ctx{nullptr};                        /* READ chain not fully posted yet */
-        std::atomic<LargeIoRxState> rx_state{URMA_RX_STS_IDLE}; /* current state in the state machine */
-        std::atomic<bool> posting{false}; /* batch-resume mutual exclusion: one poster per slot at a time */
-        /* Credits booked for the batch currently on the SQ (returned by that batch's CQE).
-         * Atomic and claimed with exchange(0): the batch-tail CQE and the teardown/split path
-         * may race, and only one of them may return a given batch's charge. */
-        std::atomic<uint16_t> held{0};
-        uint16_t next_post{0};               /* index of the first WR not yet posted */
-        std::atomic<uint32_t> held_bytes{0}; /* exact SGE bytes charged for the held batch */
-    };
-    static_assert(sizeof(DataSlot) <= 64, "DataSlot must fit the 64B UrmaDataSlotPool stride");
-
     /* Cursor tracking scatter-gather read progress across iov entries. */
     struct IovWriter {
         const struct iovec *iov; /* pointer to user iov array */
@@ -228,39 +181,6 @@ private:
         int idx;                 /* current iov entry index */
         size_t offset;           /* byte offset within current iov entry */
         size_t written;          /* total bytes written so far */
-    };
-
-    /*
-     * Accumulator context for BuildReadWrs. Collects constructed RDMA READ
-     * work requests and their SGE arrays. Pre-reserves 256 WR slots.
-     */
-    struct BuildReadWrCtx {
-        UrmaIoBufferPool *allocator;
-        UrmaSocket *urma_sock;
-        uint64_t user_ctx;
-        std::vector<urma_jfs_wr_t> wrs;
-        std::vector<urma_sge_t> src_sges;
-        std::vector<urma_sge_t> dst_sges;
-        /* Prefix sums of the per-WR SGE bytes (cum_bytes[k] = bytes of the first k WRs) so the
-         * credit limiter charges a batch exactly. Only built when flow control is enabled. */
-        std::vector<uint64_t> cum_bytes;
-        /* Park KPI: last stall timestamp + total stalls of this chain. */
-        uint64_t park_start_ns{0};
-        uint32_t park_episodes{0};
-
-        BuildReadWrCtx(UrmaIoBufferPool *alloca, UrmaSocket *sock, uint64_t ctx) noexcept
-            : allocator(alloca),
-              urma_sock(sock),
-              user_ctx(ctx)
-        {
-            wrs.reserve(256U);
-            src_sges.reserve(256U);
-            dst_sges.reserve(256U);
-            if (UrmaFcRxCreditLimiter::Instance().Enabled()) {
-                cum_bytes.reserve(257U);
-                cum_bytes.push_back(0);
-            }
-        }
     };
 
     /*
@@ -362,12 +282,6 @@ private:
     bool ConsumeInlineData(const SocketPtr &sock, DataSlot &slot, IovWriter &w, uint32_t flags) noexcept;
 
     /*
-     * Releases all Blocks in a slot's data_block chain via DecRef(). Sets
-     * slot.data_block to nullptr. Static — does not depend on instance state.
-     */
-    static void ReleaseBlockInSlot(DataSlot &slot) noexcept;
-
-    /*
      * Real processing backend: places the message onto a slot
      * (WRITE_IN_BAND -> DATA_READY, PRE_WRITE -> IssueReadRequest).
      * Executed by one of two actors — the poller thread in Inline mode, or the ReadV drain
@@ -410,12 +324,8 @@ private:
         UrmaFcRxCreditLimiter::Instance().ParkSocket(fd_, sockGeneration_, creditBudget, creditByteBudget);
     }
 
-    /* Returns the uncompleted batch's credits and frees the unposted WR chain (the single
-     * entry point shared by slot recycle and teardown paths). */
-    void FcReleaseSlotChargeAndCtx(DataSlot &slot) noexcept;
-
-    /* Unregisters the wait entry once the slot list has no PARKED slot, so a failed-path
-     * slot removal does not leave a stale waiter behind. */
+    /* Unregisters the wait entry once no slot is PARKED, so a failed-path slot removal does not
+     * leave a stale waiter behind. */
     void FcUnparkIfNoParked() noexcept;
 
     /*
@@ -425,36 +335,44 @@ private:
      */
     void ClearReadableIfDrained(const SocketPtr &sock) noexcept;
 
-    /* ---- slot list management (head_/tail_/next guarded by slot_lock_) ---- */
+    /* ---- slot management; see SlotQueue for the two storage layouts ---- */
 
-    /* Allocates a slot node from the shared object pool, initialized for seq_no. nullptr on OOM. */
-    DataSlot *AcquireSlot(uint64_t seq_no) noexcept;
+    /* Slot tracking seq_no, or nullptr when the sequence has no slot. The result is only safe to
+     * use while no other thread can vacate the slot; see SlotQueue for how long a slot pointer
+     * stays valid. */
+    DataSlot *FindSlot(uint64_t seq_no) noexcept
+    {
+        return slots_->Find(seq_no);
+    }
 
-    /* Returns a slot node to the shared object pool. */
-    void ReleaseSlot(DataSlot *slot) noexcept;
+    /* Returns the slot tracking seq_no, claiming an idle slot (left IDLE with only seq_no set)
+     * when the sequence has none yet. A duplicate sequence gets its existing slot back; nullptr
+     * when the storage is not available or no slot is free. */
+    DataSlot *InsertSlot(uint64_t seq_no) noexcept
+    {
+        return slots_->Insert(seq_no);
+    }
 
-    /* Finds the slot for seq_no, or nullptr. Caller must hold slot_lock_. */
-    DataSlot *FindSlotLocked(uint64_t seq_no) noexcept;
+    /* Slot in flight at the consume cursor (the next one to read), or nullptr. Only the read side
+     * uses the result: the slot at the cursor is vacated by the read side alone, so the slot stays
+     * valid after the lookup returns. */
+    DataSlot *HeadSlot() noexcept
+    {
+        return FindSlot(consume_seq_no_.load(std::memory_order_acquire));
+    }
 
-    /* Inserts slot in ascending seq_no order. Caller must hold slot_lock_. */
-    void InsertSlotLocked(DataSlot *slot) noexcept;
+    /* Vacates the fully-consumed slot at the consume cursor; advances consume_seq_no_. */
+    void RetireSlot(DataSlot &slot) noexcept;
 
-    /* Lock-taking wrappers (tests / read-only consumers). */
-    DataSlot *FindSlot(uint64_t seq_no) noexcept;
-    DataSlot *InsertSlot(uint64_t seq_no) noexcept;
-    DataSlot *HeadSlot() noexcept;
-
-    /* Unlinks and releases the fully-consumed head slot; advances consume_seq_no_. */
-    void RetireHead(DataSlot *slot) noexcept;
-
-    /* Unlinks and releases an arbitrary slot without advancing consume_seq_no_ (failure cleanup). */
-    void RemoveSlot(DataSlot *slot) noexcept;
+    /* Vacates an arbitrary slot without advancing consume_seq_no_ (failure cleanup). */
+    void ResetSlot(DataSlot &slot) noexcept;
 
     /* Releases every remaining slot (destructor path). */
     void ReleaseAllSlots() noexcept;
 
     friend class InlineRxDispatcher;
     friend class QueueRxDispatcher;
+    friend class SlotQueue;
 
     /*
      * Reorder window bound (now runtime-configurable via UrmaSetting::UBS_RX_MAX_IN_FLIGHT, env
@@ -464,25 +382,13 @@ private:
      * path re-delivers and the send ring deadlocks. It is also kept well below 2^22 so the
      * 23-bit on-wire sequence number expands unambiguously into the 64-bit logical sequence.
      */
-    static constexpr uint64_t INVALID_SEQ = UINT64_MAX;
 
 private:
     int fd_ = -1;                             /* socket file descriptor */
     uint64_t sockGeneration_{0};              /* fd generation token from UrmaSocket (wait-table key) */
     std::atomic<uint64_t> consume_seq_no_{0}; /* next sequence number expected by consumer (ReadV) */
     uint64_t consume_offset_{0};              /* bytes already consumed from current slot (partial read) */
-
-    /* In-flight slots ordered by ascending seq_no: head_ is next to consume, tail_ the newest. */
-    DataSlot *head_{nullptr};
-    DataSlot *tail_{nullptr};
-    /*
-     * Unlinked-but-not-yet-freed nodes (see RemoveSlot). A reader thread may still hold a raw
-     * pointer handed out by HeadSlot()/FindSlot() before the unlink, so the node is quarantined
-     * here and only returned to the pool in ReleaseAllSlots(), when the connection is gone.
-     */
-    std::vector<DataSlot *> zombie_slots_;
-    /* Guards head_/tail_/DataSlot::next/zombie_slots_ and pool acquire/release; rx_state stays atomic. */
-    pthread_spinlock_t slot_lock_{};
+    SlotQueue *slots_{nullptr};
 
     BlockCache block_cache_;                          /* cache for zero-copy block management */
     std::unique_ptr<UrmaRxDispatcher> rx_dispatcher_; /* mode-selected RX event delivery strategy */
