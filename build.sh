@@ -44,6 +44,7 @@ function show_help() {
     echo "Commands: clean"
     echo "Options:"
     echo "    -t, --type TYPE       Set build type. debug/release"
+    echo "    -j, --jobs NUM        Set parallel build jobs. default: nproc"
 }
 
 function clean_dir() {
@@ -57,9 +58,13 @@ function clean_dir() {
 HCOM_BUILD_TYPE="${HCOM_BUILD_TYPE,,}"
 HCOM_BUILD_TYPE="${HCOM_BUILD_TYPE:-release}"
 
+# 并行编译任务数通过命令行参数 -j 指定，默认使用 nproc.
+jobs=""
+
 while [[ "$#" -gt 0 ]]; do
     case "$1" in
         -t|--type) HCOM_BUILD_TYPE="${2,,}"; shift ;;
+        -j|--jobs) jobs="$2"; shift ;;
         clean) clean_dir; exit 0 ;;
         *) echo "Unknown parameter passed: $1"; show_help; exit 1 ;;
     esac
@@ -160,7 +165,7 @@ cmake -S"${HCOM_ROOT_DIR}" -B"${HCOM_BUILD_DIR}" \
 CMAKE_BUILD_VERBOSE=""
 [[ "${VERBOSE}" == "1" ]] && CMAKE_BUILD_VERBOSE="--verbose"
 
-cmake --build "${HCOM_BUILD_DIR}" -j $(nproc) ${CMAKE_BUILD_VERBOSE}
+cmake --build "${HCOM_BUILD_DIR}" -j ${jobs:-$(nproc)} ${CMAKE_BUILD_VERBOSE}
 
 # Install to the specified path
 cmake --build "${HCOM_BUILD_DIR}" --target install ${CMAKE_BUILD_VERBOSE}
