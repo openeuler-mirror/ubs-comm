@@ -86,6 +86,7 @@ enum ConnectResp : int16_t
     OK_PROTOCOL_TCP = 2, /* tell client using tcp socket to connect real worker */
     OK_PROTOCOL_UDS = 1, /* tell client using uds to connect real worker */
     OK = 0,
+    OK_WITH_HB_QP = 3, /* tell client that the handshake is extended with the dedicated heartbeat qp info */
     MAGIC_MISMATCH = -1,
     VERSION_MISMATCH = -2,
     WORKER_GRPNO_MISMATCH = -3,

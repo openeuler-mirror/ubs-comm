@@ -26,6 +26,18 @@ namespace ock {
 namespace hcom {
 constexpr uint64_t MAX_OP_TIME_US = NN_NO500000; // 500 ms
 
+// bit 0 of the reserved field in the connection header. A client sets it to tell the server that it understands the
+// extended handshake which exchanges the dedicated heartbeat qp info. The field is neither set nor checked by an old
+// peer, so an old server keeps the old handshake and an old client never asks for the exchange, which means mixed
+// versions always fall back to the normal qp instead of being rejected or blocking each other.
+constexpr uint64_t CONN_HEADER_HB_QP_EXCHANGE = 1;
+
+// the ready signal sent from server to client when the endpoint is established. It was 1 before, bit 1 tells
+// client whether the dedicated heartbeat qp of server is still alive, it is only set for a peer which supports
+// the exchange, otherwise an old peer would reject the value.
+constexpr int8_t SERVER_READY = 1;
+constexpr int8_t SERVER_HB_QP_ALIVE = 2;
+
 NResult NetDriverRDMAWithOob::DoInitialize()
 {
     if (mWorkers.empty()) {
@@ -439,6 +451,10 @@ int NetDriverRDMAWithOob::NewConnectionCB(OOBTCPConnection &conn)
         NN_LOG_WARN("Receive group num time is too long :" << recvWGtime << " us.");
     }
 
+    // the reserved field of the header is free, a client sets the bit when it understands the extended handshake
+    // which exchanges the dedicated heartbeat qp info, and the reply tells it whether the exchange really happens
+    const bool peerSupportsHbExchange = (header.reserve & CONN_HEADER_HB_QP_EXCHANGE) != 0;
+
     /* choose worker */
     NetWorkerLBPtr lb = nullptr;
     if (mOptions.enableMultiRail) {
@@ -491,7 +507,7 @@ int NetDriverRDMAWithOob::NewConnectionCB(OOBTCPConnection &conn)
     auto id = NetUuid::GenerateUuid();
     NN_LOG_TRACE_INFO("new ep id will be set as " << id << " in driver " << mName);
 
-    respWithUId.connResp = OK;
+    respWithUId.connResp = peerSupportsHbExchange ? OK_WITH_HB_QP : OK;
     respWithUId.epId = id;
     conn.Send(&respWithUId, sizeof(ConnRespWithUId));
     auto endCreateQp = NetMonotonic::TimeUs();
@@ -563,12 +579,52 @@ int NetDriverRDMAWithOob::NewConnectionCB(OOBTCPConnection &conn)
         payload = std::string(payChars, payloadLen);
     }
 
+    // exchange the dedicated heartbeat qp info, qpn is 0 when this side has no dedicated heartbeat qp.
+    // note: this extends the handshake protocol, so it only happens when client asks for it by the bit in the header,
+    // otherwise no info is exchanged and heartbeat falls back to the normal qp on both sides
+    RDMAQpExchangeInfo peerHbInfo{};
+    if (peerSupportsHbExchange) {
+        RDMAQpExchangeInfo hbInfo{};
+        // note: GetHbExchangeInfo resets the whole struct, so it must be called before any field is filled
+        if ((result = rep->GetHbExchangeInfo(hbInfo)) != 0) {
+            NN_LOG_ERROR("Failed to get heartbeat ep exchange info in Driver " << mName << ", result " << result);
+            return NN_ERROR;
+        }
+        if (mHeartBeat != nullptr) {
+            mHeartBeat->GetRemoteHbInfo(hbInfo);
+        }
+        hbInfo.maxSendWr = mOptions.qpSendQueueSize;
+        hbInfo.maxReceiveWr = mOptions.qpReceiveQueueSize;
+        hbInfo.receiveSegSize = mOptions.mrSendReceiveSegSize;
+        hbInfo.receiveSegCount = mOptions.prePostReceiveSizePerQP;
+        if ((result = conn.Send(&hbInfo, sizeof(RDMAQpExchangeInfo))) != 0) {
+            NN_LOG_ERROR("Failed to send heartbeat ep exchange info in Driver " << mName << ", result " << result);
+            return NN_ERROR;
+        }
+        if ((result = conn.Receive(&peerHbInfo, sizeof(RDMAQpExchangeInfo))) != 0) {
+            NN_LOG_ERROR("Failed to receive heartbeat ep exchange info in Driver " << mName << ", result " << result);
+            return NN_ERROR;
+        }
+
+        NN_LOG_TRACE_INFO("local hb qpn " << hbInfo.qpn << ", remote hb qpn " << peerHbInfo.qpn << " in driver "
+                                          << mName);
+    } else {
+        // peer never gives the qpn of a dedicated heartbeat qp, so the local one can not reach ready and must be
+        // dropped, otherwise heartbeat falls on a qp which is not ready and the ep is treated as broken
+        rep->DropHbQp();
+    }
+
     NN_LOG_TRACE_INFO("remote qp ex info lid " << info.lid << ", qpn " << info.qpn << ", gid interface "
                                                << info.gid.global.interface_id << ", pre-post-receive-count "
                                                << info.receiveSegCount);
     if ((result = rep->ChangeToReady(info)) != 0) {
         NN_LOG_ERROR("Failed to change ep to ready in Driver " << mName << ", result " << result);
         return result;
+    }
+
+    // change the dedicated heartbeat qp to ready, it falls back to the normal qp when peer has none
+    if ((result = rep->ChangeHbToReady(peerHbInfo)) != 0) {
+        NN_LOG_WARN("Failed to change heartbeat qp to ready in Driver " << mName << ", result " << result);
     }
 
     auto *mrSegs = new (std::nothrow) uintptr_t[prePostCount];
@@ -643,6 +699,10 @@ int NetDriverRDMAWithOob::NewConnectionCB(OOBTCPConnection &conn)
         asyncEp->SetSecrets(oobSslConn->Secret());
     }
     rep->Qp()->UpContext(reinterpret_cast<uintptr_t>(ep.Get()));
+    if (rep->HbQp() != nullptr) {
+        rep->HbQp()->UpContext(reinterpret_cast<uintptr_t>(ep.Get()));
+        rep->HbQp()->UpId(ep->Id());
+    }
     ep->mDevIndex = mDevIndex;
     ep->mPeerDevIndex = mPeerDevIndex;
     ep->mBandWidth = mBandWidth;
@@ -654,7 +714,12 @@ int NetDriverRDMAWithOob::NewConnectionCB(OOBTCPConnection &conn)
         return NN_ERROR;
     }
 
-    int8_t ready = 1;
+    // bit 1 tells client whether the dedicated heartbeat qp is still alive, it is only set for a peer which
+    // supports the exchange, otherwise an old client would reject the value
+    int8_t ready = SERVER_READY;
+    if (peerSupportsHbExchange && rep->HbQp() != nullptr) {
+        ready = static_cast<int8_t>(ready | SERVER_HB_QP_ALIVE);
+    }
     if ((result = conn.Send(&ready, sizeof(int8_t))) != RR_OK) {
         NN_LOG_ERROR("Failed to send ready signal to client, result " << result);
         AbortCreateEp(ep);
@@ -862,6 +927,8 @@ NResult NetDriverRDMAWithOob::ConnectSyncEp(const OOBTCPClientPtr &client, const
     ConnectHeader header;
     SetConnHeader(header, mOptions.magic, mOptions.version, serverGrpNo, Protocol(), mMajorVersion, mMinorVersion,
                   mOptions.tlsVersion);
+    // ask server to exchange the dedicated heartbeat qp info, an old server ignores the reserved field
+    header.reserve = CONN_HEADER_HB_QP_EXCHANGE;
 
     if (NN_UNLIKELY((result = conn->Send(&header, sizeof(ConnectHeader))) != 0)) {
         NN_LOG_ERROR("Failed to send server worker grpno in Driver " << mName << ", result " << result);
@@ -878,6 +945,7 @@ NResult NetDriverRDMAWithOob::ConnectSyncEp(const OOBTCPClientPtr &client, const
 
     /* connect response */
     auto serverAck = respWithUId.connResp;
+    bool hbExchangeSupported = false;
     switch (serverAck) {
         case MAGIC_MISMATCH:
             NN_LOG_ERROR("Verbs Failed to pass server magic validation " << mName << ", result " << serverAck);
@@ -898,6 +966,9 @@ NResult NetDriverRDMAWithOob::ConnectSyncEp(const OOBTCPClientPtr &client, const
         case TLS_VERSION_MISMATCH:
             NN_LOG_ERROR("Verbs Failed to pass server tls version validation " << mName << ", result " << serverAck);
             return NN_CONNECT_REFUSED;
+        case OK_WITH_HB_QP:
+            hbExchangeSupported = true;
+            break;
         case OK:
             break;
         default:
@@ -948,6 +1019,22 @@ NResult NetDriverRDMAWithOob::ConnectSyncEp(const OOBTCPClientPtr &client, const
     if (NN_UNLIKELY((result = conn->Receive(tmp, sizeof(RDMAQpExchangeInfo))) != 0)) {
         NN_LOG_ERROR("Failed to receive ep exchange info in Driver " << mName << ", result " << result);
         return result;
+    }
+
+    /* exchange the dedicated heartbeat qp info, this sync ep has no dedicated heartbeat qp, so qpn is 0.
+     * note: the exchange extends the handshake protocol, it only happens when server accepts the request which is
+     * carried in the reserved field of the header */
+    if (hbExchangeSupported) {
+        RDMAQpExchangeInfo peerHbInfo{};
+        if (NN_UNLIKELY((result = conn->Receive(&peerHbInfo, sizeof(RDMAQpExchangeInfo))) != 0)) {
+            NN_LOG_ERROR("Failed to receive heartbeat ep exchange info in Driver " << mName << ", result " << result);
+            return result;
+        }
+        RDMAQpExchangeInfo hbInfo{};
+        if (NN_UNLIKELY((result = conn->Send(&hbInfo, sizeof(RDMAQpExchangeInfo))) != 0)) {
+            NN_LOG_ERROR("Failed to send heartbeat ep exchange info in Driver " << mName << ", result " << result);
+            return result;
+        }
     }
 
     NN_LOG_TRACE_INFO("remote qp ex info lid " << info.lid << ", qpn " << info.qpn << ", gid interface "
@@ -1010,7 +1097,7 @@ NResult NetDriverRDMAWithOob::ConnectSyncEp(const OOBTCPClientPtr &client, const
     int8_t ready = -1;
     tmp = static_cast<void *>(&ready);
     result = conn->Receive(tmp, sizeof(int8_t));
-    if (result != 0 || ready != 1) {
+    if (result != 0 || (ready & SERVER_READY) == 0) {
         NN_LOG_ERROR("Failed to connect to server as server not respond or return not ready, result " << result);
         // do later: handle pre post-ed mr
         return NN_ERROR;
@@ -1087,6 +1174,9 @@ NResult NetDriverRDMAWithOob::Connect(const OOBTCPClientPtr &client, const std::
     ConnectHeader header;
     SetConnHeader(header, mOptions.magic, mOptions.version, serverGrpNo, Protocol(), mMajorVersion, mMinorVersion,
                   mOptions.tlsVersion);
+    // ask server to exchange the dedicated heartbeat qp info, an old server ignores the reserved field
+    header.reserve = CONN_HEADER_HB_QP_EXCHANGE;
+
     if ((result = conn->Send(&header, sizeof(ConnectHeader))) != 0) {
         NN_LOG_ERROR("Verbs Failed to send server worker grpno in Driver " << mName << ", result " << result);
         return result;
@@ -1102,6 +1192,7 @@ NResult NetDriverRDMAWithOob::Connect(const OOBTCPClientPtr &client, const std::
 
     /* connect response */
     auto serverAck = respWithUId.connResp;
+    bool hbExchangeSupported = false;
     switch (serverAck) {
         case MAGIC_MISMATCH:
             NN_LOG_ERROR("Verbs Failed to pass server magic validation " << mName << ", Result " << serverAck);
@@ -1122,6 +1213,9 @@ NResult NetDriverRDMAWithOob::Connect(const OOBTCPClientPtr &client, const std::
         case TLS_VERSION_MISMATCH:
             NN_LOG_ERROR("Verbs Failed to pass server tls version validation " << mName << ", Result " << serverAck);
             return NN_CONNECT_REFUSED;
+        case OK_WITH_HB_QP:
+            hbExchangeSupported = true;
+            break;
         case OK:
             break;
         default:
@@ -1215,6 +1309,45 @@ NResult NetDriverRDMAWithOob::Connect(const OOBTCPClientPtr &client, const std::
         return result;
     }
 
+    /* exchange the dedicated heartbeat qp info, qpn is 0 when this side has no dedicated heartbeat qp.
+     * note: the exchange extends the handshake protocol, it only happens when server accepts the request which is
+     * carried in the reserved field of the header, otherwise heartbeat falls back to the normal qp */
+    RDMAQpExchangeInfo peerHbInfo{};
+    if (hbExchangeSupported) {
+        if ((result = conn->Receive(&peerHbInfo, sizeof(RDMAQpExchangeInfo))) != 0) {
+            NN_LOG_ERROR("Failed to receive heartbeat ep exchange info in Driver " << mName << ", result " << result);
+            return result;
+        }
+        // change the dedicated heartbeat qp to ready before its info is sent, so that a failure is reported to
+        // server by a qpn of 0 and server falls back to the normal qp as well
+        if ((result = rep->ChangeHbToReady(peerHbInfo)) != 0) {
+            NN_LOG_WARN("Failed to change heartbeat qp to ready in Driver " << mName << ", result " << result
+                                                                            << ", fall back to the normal qp");
+        }
+
+        RDMAQpExchangeInfo hbInfo{};
+        // note: GetHbExchangeInfo resets the whole struct and returns qpn 0 when the qp has been dropped
+        if ((result = rep->GetHbExchangeInfo(hbInfo)) != 0) {
+            NN_LOG_ERROR("Failed to get heartbeat ep exchange info in Driver " << mName << ", result " << result);
+            return result;
+        }
+        if (mHeartBeat != nullptr) {
+            mHeartBeat->GetRemoteHbInfo(hbInfo);
+        }
+        hbInfo.maxSendWr = mOptions.qpSendQueueSize;
+        hbInfo.maxReceiveWr = mOptions.qpReceiveQueueSize;
+        hbInfo.receiveSegSize = mOptions.mrSendReceiveSegSize;
+        hbInfo.receiveSegCount = mOptions.prePostReceiveSizePerQP;
+        if ((result = conn->Send(&hbInfo, sizeof(RDMAQpExchangeInfo))) != 0) {
+            NN_LOG_ERROR("Failed to send heartbeat ep exchange info in Driver " << mName << ", result " << result);
+            return result;
+        }
+    } else {
+        // server does not know the dedicated heartbeat qp, drop the local one so that heartbeat falls back
+        NN_LOG_INFO("Server of driver " << mName << " does not support the dedicated heartbeat qp, fall back");
+        rep->DropHbQp();
+    }
+
     /* change to ready */
     NN_LOG_TRACE_INFO("remote qp ex info lid " << info.lid << ", qpn " << info.qpn << ", gid interface "
                                                << info.gid.global.interface_id << ", pre-post-receive-count "
@@ -1281,6 +1414,10 @@ NResult NetDriverRDMAWithOob::Connect(const OOBTCPClientPtr &client, const std::
     }
 
     rep->Qp()->UpContext(reinterpret_cast<uintptr_t>(ep.Get()));
+    if (rep->HbQp() != nullptr) {
+        rep->HbQp()->UpContext(reinterpret_cast<uintptr_t>(ep.Get()));
+        rep->HbQp()->UpId(ep->Id());
+    }
     ep->StoreConnInfo(NetFunc::GetIpByFd(conn->GetFd()), conn->ListenPort(), header.version, payload);
     asyncEp->SetRemoteHbInfo(info.hbAddress, info.hbKey, info.hbMrSize);
 
@@ -1288,11 +1425,18 @@ NResult NetDriverRDMAWithOob::Connect(const OOBTCPClientPtr &client, const std::
     int8_t ready = -1;
     tmp = static_cast<void *>(&ready);
     result = conn->Receive(tmp, sizeof(int8_t));
-    if (result != 0 || ready != 1) {
+    if (result != 0 || (ready & SERVER_READY) == 0) {
         NN_LOG_ERROR("Failed to connect to server as server not responses or return not ready, result " << result);
         // do later: handle pre post-ed mr
         AbortCreateEp(ep);
         return NN_ERROR;
+    }
+
+    if (hbExchangeSupported && (ready & SERVER_HB_QP_ALIVE) == 0) {
+        // server has given up its dedicated heartbeat qp, drop the local one so that both sides fall back
+        // together, otherwise heartbeat is sent to a qp which does not exist anymore
+        NN_LOG_WARN("Server of ep " << ep->Id() << " does not use the dedicated heartbeat qp, fall back");
+        rep->DropHbQp();
     }
 
     ep->State().Set(NEP_ESTABLISHED);
@@ -1686,6 +1830,28 @@ void NetDriverRDMAWithOob::ProcessEpError(uintptr_t ep)
                 break;
             }
             ProcessErrorContext(nextOpCtx, remainingOpCtx, epPtr);
+        }
+    }
+
+    // stop the dedicated heartbeat qp, so that all in-flight heartbeat wrs are flushed as error cqes.
+    // the contexts are only drained here when the heartbeat polling thread is not running, otherwise both
+    // this function and that thread would return the same context to the pool twice
+    auto hbQp = epPtr->GetRdmaEp()->HbQp();
+    if (hbQp != nullptr && hbQp != qp) {
+        hbQp->Stop();
+        auto hbWorker = reinterpret_cast<RDMAWorker *>(hbQp->UpContext1());
+        if (hbWorker == nullptr || !hbWorker->IsHbPolling()) {
+            hbQp->GetCtxPosted(remainingOpCtx);
+            while (remainingOpCtx != nullptr) {
+                ProcessErrorContext(nextOpCtx, remainingOpCtx, epPtr);
+            }
+            while (hbQp->GetPostedCount() != 0) {
+                NN_LOG_INFO("Process remain op ctx, hb qp " << hbQp->Name());
+                hbQp->GetCtxPosted(remainingOpCtx);
+                while (remainingOpCtx != nullptr) {
+                    ProcessErrorContext(nextOpCtx, remainingOpCtx, epPtr);
+                }
+            }
         }
     }
 

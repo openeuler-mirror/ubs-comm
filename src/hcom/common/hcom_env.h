@@ -40,6 +40,19 @@ public:
         }();
         return threshold;
     }
+
+    // 是否给心跳分配独立 QP/CQ 与独立轮询线程（仅 RDMA 生效），默认开启。
+    // 设 HCOM_DEDICATED_HB_QP=0 可临时回到单 QP 心跳；OOB 握手中的心跳 QP 信息交换由 ConnectHeader.reserve 能力位
+    // 协商（客户端置位、服务端以 OK_WITH_HB_QP 回告），因此两端开关不一致或对端不支持时会自动回退到主 QP。
+    static inline bool DedicatedHeartbeatQp()
+    {
+        static long enabled = []() {
+            auto value = NetFunc::NN_GetLongEnv("HCOM_DEDICATED_HB_QP", 0, 1, 1);
+            NN_LOG_INFO("Dedicated heartbeat QP is: " << value);
+            return static_cast<long>(value);
+        }();
+        return enabled != 0;
+    }
 };
 
 } // namespace hcom
