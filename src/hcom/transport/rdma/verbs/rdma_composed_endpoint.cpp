@@ -37,6 +37,87 @@ RResult RDMAAsyncEndPoint::Create(const std::string &name, RDMAWorker *worker, R
     return RR_OK;
 }
 
+RResult RDMAAsyncEndPoint::CreateHbQp()
+{
+    if (mHbQp != nullptr) {
+        return RR_OK;
+    }
+
+    if (NN_UNLIKELY(mWorker == nullptr)) {
+        return RR_PARAM_INVALID;
+    }
+
+    RDMAQp *tmpHbQp = nullptr;
+    RResult result = mWorker->CreateHbQp(tmpHbQp);
+    if (result != RR_OK) {
+        NN_LOG_WARN("Failed to create dedicated heartbeat qp for ep " << mName << ", result " << result);
+        return result;
+    }
+    if (tmpHbQp == nullptr) {
+        // dedicated heartbeat qp is not enabled, heartbeat goes through the normal qp
+        return RR_OK;
+    }
+
+    if ((result = tmpHbQp->Initialize()) != RR_OK) {
+        NN_LOG_WARN("Failed to initialize dedicated heartbeat qp for ep " << mName << ", result " << result);
+        delete tmpHbQp;
+        return result;
+    }
+
+    tmpHbQp->Name(mName);
+    mHbQp = tmpHbQp;
+    mHbQp->IncreaseRef();
+    NN_LOG_INFO("Dedicated heartbeat qp created for ep " << mName << ", qpn " << mHbQp->QpNum());
+    return RR_OK;
+}
+
+RResult RDMAAsyncEndPoint::GetHbExchangeInfo(RDMAQpExchangeInfo &info)
+{
+    info = RDMAQpExchangeInfo{};
+    if (mHbQp == nullptr) {
+        // qpn is 0, it tells peer that dedicated heartbeat is not used
+        return RR_OK;
+    }
+
+    return mHbQp->GetExchangeInfo(info);
+}
+
+void RDMAAsyncEndPoint::DropHbQp()
+{
+    if (mHbQp == nullptr) {
+        return;
+    }
+
+    mHbQp->DecreaseRef();
+    mHbQp = nullptr;
+}
+
+RResult RDMAAsyncEndPoint::ChangeHbToReady(RDMAQpExchangeInfo peerInfo)
+{
+    if (mHbQp == nullptr) {
+        return RR_OK;
+    }
+
+    if (NN_UNLIKELY(peerInfo.qpn == NN_NO0)) {
+        // peer has no dedicated heartbeat qp, drop the local one so that heartbeat falls back
+        NN_LOG_WARN("Peer of ep " << mName << " has no dedicated heartbeat qp, fall back to the normal qp");
+        DropHbQp();
+        return RR_OK;
+    }
+
+    auto result = mHbQp->ChangeToReady(peerInfo);
+    if (result != RR_OK) {
+        // a half ready qp can not carry heartbeat, drop it so that heartbeat falls back to the normal qp.
+        // the peer already knows the qpn of this qp, so the caller must tell peer to fall back as well,
+        // otherwise peer keeps sending heartbeat to a qp which does not exist anymore
+        NN_LOG_WARN("Failed to change dedicated heartbeat qp of ep " << mName << " to ready, result " << result
+                                                                     << ", fall back to the normal qp");
+        DropHbQp();
+        return result;
+    }
+    return RR_OK;
+}
+
 RResult RDMASyncEndpoint::Create(const std::string &name, RDMAContext *ctx, RDMAPollingMode pollMode,
                                  uint32_t rdmaOpCtxPoolSize, const QpOptions &options, RDMASyncEndpoint *&ep)
 {

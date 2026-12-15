@@ -196,8 +196,14 @@ public:
     void Close() override
     {
         NN_LOG_INFO("Close ep id " << mId << " by user");
-        auto qp = GetRdmaEp()->Qp();
+        auto rdmaEp = GetRdmaEp();
+        auto qp = rdmaEp->Qp();
         qp->Stop();
+
+        auto hbQp = rdmaEp->HbQp();
+        if (hbQp != nullptr) {
+            hbQp->Stop();
+        }
     }
 
 protected:
@@ -263,6 +269,19 @@ private:
     inline bool TakeIpEpNumOnce()
     {
         return mIpEpNumAdded.exchange(false);
+    }
+
+    /*
+     * @brief Get the qp used to send heartbeat, the dedicated heartbeat qp if available,
+     *        otherwise the normal qp as before
+     */
+    inline RDMAQp *GetHbQp() const
+    {
+        if (NN_UNLIKELY(mEp == nullptr)) {
+            return nullptr;
+        }
+        auto hbQp = mEp->HbQp();
+        return (hbQp != nullptr) ? hbQp : mEp->Qp();
     }
 
     NResult PostSendRawNoCpyEncrypt(const UBSHcomNetTransRequest &request, uint32_t seqNo);

@@ -141,12 +141,31 @@ public:
         return mIndex;
     }
 
+    /*
+     * @brief Whether the dedicated heartbeat polling thread is running.
+     *        In-flight heartbeat contexts are reclaimed by that thread, so nobody else should drain them.
+     */
+    inline bool IsHbPolling() const
+    {
+        return mHbThreadStop.load();
+    }
+
     inline void SetIndex(const UBSHcomNetWorkerIndex &value)
     {
         mIndex = value;
     }
 
     RResult CreateQP(RDMAQp *&qp);
+
+    /*
+     * @brief Create a qp bound to the dedicated heartbeat cq, so that heartbeat completion
+     *        will not be queued behind user data completion.
+     *
+     * @param qp [out] the created qp, nullptr if dedicated heartbeat is not enabled
+     *
+     * @return 0 is successful
+     */
+    RResult CreateHbQp(RDMAQp *&qp);
 
     RResult PostReceive(RDMAQp *qp, uintptr_t bufAddress, uint32_t bufSize, uint32_t localKey);
     RResult PostSend(RDMAQp *qp, const RDMASendReadWriteRequest &req, uint32_t immData = 0);
@@ -235,6 +254,8 @@ protected:
     void RunInThread();
     void DoWithBusyPolling();
     void DoWithCQEventPolling();
+    void RunInHbThread();
+    void DoWithHbPolling();
 
 protected:
     std::string mName;
@@ -253,6 +274,13 @@ protected:
     std::atomic_bool mThreadStop;
     int16_t mProgressCpuId = -1;
     bool mNeedStop = false;
+
+    // dedicated heartbeat cq and its polling thread, only used when HCOM_DEDICATED_HB_QP is enabled
+    RDMACq *mHbCq = nullptr;
+    std::thread mHbProgressThread;
+    std::atomic_bool mHbThreadStarted;
+    std::atomic_bool mHbThreadStop;
+    bool mHbNeedStop = false;
 
     RDMAOpContextInfoPool mOpCtxInfoPool;
     RDMASglContextInfoPool mSglCtxInfoPool;

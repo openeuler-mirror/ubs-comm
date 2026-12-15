@@ -161,6 +161,17 @@ NResult NetHeartbeat::SendTwoSideHeartBeat(UBSHcomNetEndpoint *endPoint)
     return NN_OK;
 }
 
+#ifdef RDMA_BUILD_ENABLED
+RDMAQp *NetHeartbeat::HeartbeatQp(NetAsyncEndpoint *ep, RDMAQp *normalQp)
+{
+    if (NN_UNLIKELY(ep == nullptr)) {
+        return normalQp;
+    }
+    // GetHbQp falls back to the normal qp when there is no dedicated heartbeat qp
+    return ep->GetHbQp();
+}
+#endif
+
 template <typename T, typename T1, typename T2>
 NResult NetHeartbeat::SendHeartBeat(T *ep, T1 *driver, UBSHcomNetTransRequest &request, T2 opType)
 {
@@ -170,7 +181,8 @@ NResult NetHeartbeat::SendHeartBeat(T *ep, T1 *driver, UBSHcomNetTransRequest &r
         return NN_EP_NOT_ESTABLISHED;
     }
 
-    if (NN_UNLIKELY(ep->GetQp() == nullptr)) {
+    auto qp = HeartbeatQp(ep, ep->GetQp());
+    if (NN_UNLIKELY(qp == nullptr)) {
         NN_LOG_ERROR("Endpoint " << ep->mId << " invalid endpoint");
         return NN_ERROR;
     }
@@ -206,7 +218,7 @@ NResult NetHeartbeat::SendHeartBeat(T *ep, T1 *driver, UBSHcomNetTransRequest &r
     }
 
     NResult result = NN_OK;
-    if (NN_UNLIKELY((result = worker->PostWrite(ep->GetQp(), request, opType)) != NN_OK)) {
+    if (NN_UNLIKELY((result = worker->PostWrite(qp, request, opType)) != NN_OK)) {
         NN_LOG_ERROR("Endpoint " << ep->mId << " failed to post write request, result " << result);
         return result;
     }
@@ -246,7 +258,12 @@ void NetHeartbeat::DetectSingleEpHbState(T *ep, T1 *driver, UBSHcomNetTransReque
             NN_LOG_ERROR("Endpoint " << ep->Id() << " failed to get qp");
             return;
         }
-        ep->GetQp()->Stop();
+        auto normalQp = ep->GetQp();
+        normalQp->Stop();
+        auto hbQp = HeartbeatQp(ep, normalQp);
+        if (hbQp != nullptr && hbQp != normalQp) {
+            hbQp->Stop();
+        }
     }
 }
 

@@ -13,6 +13,7 @@
 #include <unistd.h>
 #include <utility>
 
+#include "hcom_env.h"
 #include "hcom_utils.h"
 #include "net_common.h"
 #include "net_rdma_async_endpoint.h"
@@ -47,7 +48,9 @@ RDMAWorker::RDMAWorker(const std::string &name, RDMAContext *ctx, const RDMAWork
       mOpCtxMemPool(memPool),
       mSglCtxMemPool(sglMemPool),
       mOptions(options),
-      mProgressThreadStarted(false)
+      mProgressThreadStarted(false),
+      mHbThreadStarted(false),
+      mHbThreadStop(false)
 {
     if (mRDMAContext != nullptr) {
         mRDMAContext->IncreaseRef();
@@ -57,6 +60,32 @@ RDMAWorker::RDMAWorker(const std::string &name, RDMAContext *ctx, const RDMAWork
     mProgressBatchSize = options.pollingBatchSize;
     OBJ_GC_INCREASE(RDMAWorker);
 }
+
+namespace {
+RResult CreateHbCompletionQueue(const std::string &detailName, RDMAContext *ctx, uint32_t cqDepth, uintptr_t work,
+                                RDMACq *&outCq)
+{
+    // cq_context is set to the worker, so that a heartbeat cq error goes through the same recovery
+    // path as a normal cq error (stop -> destroy eps -> re-create cq -> start)
+    auto tmpCq = new (std::nothrow) RDMACq(detailName, ctx, false, work);
+    if (tmpCq == nullptr) {
+        NN_LOG_ERROR("Failed to new heartbeat RDMACq in RDMAWorker " << detailName << ", probably out of memory");
+        return RR_NEW_OBJECT_FAILED;
+    }
+
+    tmpCq->SetCQCount(cqDepth);
+
+    auto result = tmpCq->Initialize();
+    if (result != RR_OK) {
+        NN_LOG_ERROR("Failed to initialize heartbeat RDMACq in RDMAWorker " << detailName << ", result " << result);
+        delete tmpCq;
+        return result;
+    }
+
+    outCq = tmpCq;
+    return RR_OK;
+}
+} // namespace
 
 RResult RDMAWorker::Initialize()
 {
@@ -98,6 +127,19 @@ RResult RDMAWorker::Initialize()
         return result;
     }
 
+    if (HcomEnv::DedicatedHeartbeatQp()) {
+        RDMACq *tmpHbCq = nullptr;
+        if ((result = CreateHbCompletionQueue(DetailName(), mRDMAContext, mOptions.completionQueueDepth,
+                                              reinterpret_cast<uintptr_t>(this), tmpHbCq)) != RR_OK) {
+            NN_LOG_ERROR("Failed to create dedicated heartbeat cq in RDMAWorker " << DetailName());
+            delete tmpCQ;
+            return result;
+        }
+        mHbCq = tmpHbCq;
+        mHbCq->IncreaseRef();
+        NN_LOG_INFO("Dedicated heartbeat cq created in RDMAWorker " << DetailName());
+    }
+
     mRDMACq = tmpCQ;
     mRDMACq->IncreaseRef();
     mInited = true;
@@ -111,9 +153,22 @@ RResult RDMAWorker::UnInitialize()
         return RR_OK;
     }
 
+    // make sure the dedicated heartbeat polling thread is stopped before the cq is released
+    mHbNeedStop = true;
+    if (mHbProgressThread.joinable()) {
+        mHbProgressThread.join();
+    }
+    // the heartbeat thread is gone, so IsHbPolling() must report false from now on
+    mHbThreadStop.store(false);
+
     if (mRDMACq != nullptr) {
         mRDMACq->DecreaseRef();
         mRDMACq = nullptr;
+    }
+
+    if (mHbCq != nullptr) {
+        mHbCq->DecreaseRef();
+        mHbCq = nullptr;
     }
 
     if (mRDMAContext != nullptr) {
@@ -162,6 +217,20 @@ RResult RDMAWorker::ReInitializeCQ()
 
     mRDMACq = tmpCQ;
     mRDMACq->IncreaseRef();
+
+    if (mHbCq != nullptr) {
+        mHbCq->DecreaseRef();
+        mHbCq = nullptr;
+
+        RDMACq *tmpHbCq = nullptr;
+        if ((result = CreateHbCompletionQueue(DetailName(), mRDMAContext, mOptions.completionQueueDepth,
+                                              reinterpret_cast<uintptr_t>(this), tmpHbCq)) != RR_OK) {
+            NN_LOG_ERROR("Failed to re-create dedicated heartbeat cq in RDMAWorker " << DetailName());
+            return result;
+        }
+        mHbCq = tmpHbCq;
+        mHbCq->IncreaseRef();
+    }
 
     return RR_OK;
 }
@@ -218,6 +287,22 @@ RResult RDMAWorker::Start()
         usleep(NN_NO10);
     }
     mThreadStop.store(true);
+
+    if (mHbCq != nullptr) {
+        mHbNeedStop = false;
+        std::thread tmpHbThread(&RDMAWorker::RunInHbThread, this);
+        mHbProgressThread = std::move(tmpHbThread);
+        // 心跳线程不做绑核：cpuId 已被主轮询线程独占，绑定到同核会互相抢占
+        std::string hbThreadName = "HB" + mIndex.ToString();
+        if (pthread_setname_np(mHbProgressThread.native_handle(), hbThreadName.c_str()) != 0) {
+            NN_LOG_WARN("Unable to set name of RDMAWorker heartbeat thread");
+        }
+
+        while (!mHbThreadStarted.load()) {
+            usleep(NN_NO10);
+        }
+        mHbThreadStop.store(true);
+    }
     return RR_OK;
 }
 
@@ -227,10 +312,15 @@ RResult RDMAWorker::Stop()
         return RR_OK;
     }
     mNeedStop = true;
+    mHbNeedStop = true;
     if (mProgressThread.native_handle()) {
         mProgressThread.join();
     }
+    if (mHbProgressThread.native_handle()) {
+        mHbProgressThread.join();
+    }
     mThreadStop.store(false);
+    mHbThreadStop.store(false);
     return RR_OK;
 }
 
@@ -251,7 +341,7 @@ RResult RDMAWorker::Stop()
         continue;                                                                    \
     }
 
-#define PROCESS_POLLING_RESULT(pollCount, contextInfo, lastBrokenQp)                                                   \
+#define PROCESS_POLLING_RESULT(pollCount, contextInfo, lastBrokenQp, invokeIdle)                                       \
     do {                                                                                                               \
         for (int i = 0; i < (pollCount); i++) {                                                                        \
             (contextInfo) = reinterpret_cast<RDMAOpContextInfo *>(wc[i].wr_id);                                        \
@@ -317,7 +407,7 @@ RResult RDMAWorker::Stop()
         }                                                                                                              \
                                                                                                                        \
         /* if there is no coming request, call up idle function */                                                     \
-        if (mIdleHandler != nullptr && (pollCount) == 0) {                                                             \
+        if ((invokeIdle) && mIdleHandler != nullptr && (pollCount) == 0) {                                             \
             mIdleHandler(mIndex);                                                                                      \
         }                                                                                                              \
     } while (0)
@@ -342,7 +432,7 @@ void RDMAWorker::DoWithBusyPolling()
             pollCount = mProgressBatchSize;
             BUSY_POLLING()
             TRACE_DELAY_BEGIN(RDMA_WORKER_EVENT_POLLING);
-            PROCESS_POLLING_RESULT(pollCount, contextInfo, lastBrokenQp);
+            PROCESS_POLLING_RESULT(pollCount, contextInfo, lastBrokenQp, true);
             TRACE_DELAY_END(RDMA_WORKER_EVENT_POLLING, 0);
         } catch (std::runtime_error &ex) {
             NN_LOG_WARN("Verbs Got runtime incorrect signal in RDMAWorker::RunInThread '" << ex.what()
@@ -378,7 +468,7 @@ void RDMAWorker::DoWithCQEventPolling()
             pollCount = mProgressBatchSize;
             CQ_EVENT_POLLING()
             TRACE_DELAY_BEGIN(RDMA_WORKER_EVENT_POLLING);
-            PROCESS_POLLING_RESULT(pollCount, contextInfo, lastBrokenQp);
+            PROCESS_POLLING_RESULT(pollCount, contextInfo, lastBrokenQp, true);
             TRACE_DELAY_END(RDMA_WORKER_EVENT_POLLING, 0);
         } catch (std::runtime_error &ex) {
             NN_LOG_WARN("Got runtime incorrect signal in RDMAWorker::RunInThread '" << ex.what()
@@ -390,6 +480,55 @@ void RDMAWorker::DoWithCQEventPolling()
 
     free(wc);
     wc = nullptr;
+}
+
+void RDMAWorker::DoWithHbPolling()
+{
+    // allocate wc vector
+    auto *wc = static_cast<struct ibv_wc *>(calloc(mProgressBatchSize, sizeof(struct ibv_wc)));
+    if (wc == nullptr) {
+        NN_LOG_ERROR("Failed to allocate wc for heartbeat in RDMAWorker " << DetailName() << ", thread exiting");
+        return;
+    }
+
+    int pollCount = 0;
+    RDMAOpContextInfo *contextInfo = nullptr;
+    RDMAQp *lastBrokenQp = nullptr;
+    enum ibv_wc_status lastErrorWcStatus = IBV_WC_SUCCESS;
+
+    while (!mHbNeedStop) {
+        try {
+            pollCount = mProgressBatchSize;
+            if (NN_UNLIKELY(mHbCq->ProgressV(wc, pollCount) != RR_OK)) {
+                continue;
+            }
+            if (NN_LIKELY(pollCount == 0)) {
+                // no heartbeat completion, release cpu and do not invoke idle handler
+                usleep(NN_NO10);
+                continue;
+            }
+            PROCESS_POLLING_RESULT(pollCount, contextInfo, lastBrokenQp, false);
+        } catch (std::runtime_error &ex) {
+            NN_LOG_WARN("Verbs Got runtime incorrect signal in RunInHbThread '" << ex.what() << "', continue");
+        } catch (...) {
+            NN_LOG_WARN("Verbs Got unknown signal in RunInHbThread, continue");
+        }
+    }
+
+    free(wc);
+    wc = nullptr;
+}
+
+void RDMAWorker::RunInHbThread()
+{
+    mHbThreadStarted.store(true);
+    NN_LOG_INFO("RDMAWorker " << DetailName() << " dedicated heartbeat thread started, hb cq count: "
+                              << ((mHbCq != nullptr) ? mHbCq->GetCQCount() : 0)
+                              << ", polling batch size: " << mProgressBatchSize);
+
+    DoWithHbPolling();
+
+    NN_LOG_INFO("RDMAWorker " << DetailName() << " dedicated heartbeat thread exiting");
 }
 
 void RDMAWorker::RunInThread()
@@ -453,6 +592,34 @@ RResult RDMAWorker::CreateQP(RDMAQp *&qp)
     }
 
     qp->UpContext1(reinterpret_cast<uintptr_t>(this));
+    return RR_OK;
+}
+
+RResult RDMAWorker::CreateHbQp(RDMAQp *&qp)
+{
+    qp = nullptr;
+
+    if (NN_UNLIKELY(!mInited)) {
+        NN_LOG_ERROR("Failed to create heartbeat qp with RDMAWorker " << DetailName() << " as not initialized");
+        return RR_WORKER_NOT_INITIALIZED;
+    }
+
+    if (mHbCq == nullptr) {
+        // dedicated heartbeat is not enabled, let caller fall back to the normal qp
+        return RR_OK;
+    }
+
+    // the dedicated heartbeat qp only posts one-side write, its own mr is never used for data path,
+    // so use a minimal mr to avoid extra memory and mr registration cost per connection
+    QpOptions qpOptions(mOptions.qpSendQueueSize, mOptions.qpReceiveQueueSize, NN_NO1024, NN_NO1);
+    auto tmpQp = new (std::nothrow) RDMAQp(DetailName(), RDMAQp::NewId(), mRDMAContext, mHbCq, qpOptions);
+    if (NN_UNLIKELY(tmpQp == nullptr)) {
+        NN_LOG_ERROR("Failed to create heartbeat qp with RDMAWorker " << DetailName() << ", probably out of memory");
+        return RR_NEW_OBJECT_FAILED;
+    }
+
+    tmpQp->UpContext1(reinterpret_cast<uintptr_t>(this));
+    qp = tmpQp;
     return RR_OK;
 }
 } // namespace hcom

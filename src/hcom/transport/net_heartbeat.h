@@ -21,6 +21,8 @@ namespace ock {
 namespace hcom {
 class NetUBAsyncEndpoint;
 class NetDriverUBWithOob;
+class NetAsyncEndpoint;
+class RDMAQp;
 
 class NetHeartbeat {
 public:
@@ -64,6 +66,18 @@ private:
     template <typename T, typename T1, typename T2>
     NResult SendHeartBeat(T *ep, T1 *driver, UBSHcomNetTransRequest &request, T2 opType);
     NResult SendTwoSideHeartBeat(UBSHcomNetEndpoint *endPoint);
+
+#ifdef RDMA_BUILD_ENABLED
+    /// RDMA 使用专用心跳 QP（未开启时内部回退主 QP）
+    RDMAQp *HeartbeatQp(NetAsyncEndpoint *ep, RDMAQp *normalQp);
+#endif
+
+    /// 其它传输不使用专用心跳 QP
+    template <typename T>
+    T *HeartbeatQp(NetUBAsyncEndpoint *, T *normalQp)
+    {
+        return normalQp;
+    }
 
     inline uintptr_t GetNextLocalOpHBAddress()
     {

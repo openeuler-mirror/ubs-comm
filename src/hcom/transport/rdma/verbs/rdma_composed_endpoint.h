@@ -166,6 +166,11 @@ public:
 
     ~RDMAAsyncEndPoint() override
     {
+        if (mHbQp != nullptr) {
+            mHbQp->DecreaseRef();
+            mHbQp = nullptr;
+        }
+
         if (mWorker != nullptr) {
             mWorker->DecreaseRef();
             mWorker = nullptr;
@@ -186,10 +191,58 @@ public:
             return result;
         }
 
+        // the dedicated heartbeat qp is optional, if it can not be created, heartbeat will go
+        // through the normal qp as before
+        (void)CreateHbQp();
+
         return result;
     }
 
     void UnInitialize() override {}
+
+    /*
+     * @brief Create a qp bound to the dedicated heartbeat cq and initialize it.
+     *
+     * @return 0 is successful, otherwise the dedicated heartbeat qp will not be used
+     */
+    RResult CreateHbQp();
+
+    /*
+     * @brief Get the dedicated heartbeat qp, nullptr if not used.
+     *        It is stable once the endpoint is established, see the note of mHbQp.
+     */
+    inline RDMAQp *HbQp() const
+    {
+        return mHbQp;
+    }
+
+    /*
+     * @brief Drop the dedicated heartbeat qp so that heartbeat falls back to the normal qp.
+     *        It must be called before the endpoint is published, or by the peer of the connection which
+     *        gave up its dedicated heartbeat qp as well.
+     */
+    void DropHbQp();
+
+    /*
+     * @brief Fill the exchange info of the dedicated heartbeat qp, qpn is 0 if not used
+     *
+     * @param info [out] the exchange info
+     *
+     * @return 0 is successful
+     */
+    RResult GetHbExchangeInfo(RDMAQpExchangeInfo &info);
+
+    /*
+     * @brief Change the dedicated heartbeat qp to ready state.
+     *        If peer has no dedicated heartbeat qp (peerInfo.qpn == 0), the local one is dropped
+     *        so that heartbeat falls back to the normal qp.
+     *
+     * @param peerInfo [in] the exchange info from peer
+     *
+     * @return 0 is successful, otherwise the local dedicated heartbeat qp has been dropped and the caller
+     *         must let peer fall back as well, as peer already knows the qpn of the dropped qp
+     */
+    RResult ChangeHbToReady(RDMAQpExchangeInfo peerInfo);
 
     RDMAAsyncEndPoint() = delete;
     RDMAAsyncEndPoint(const RDMAAsyncEndPoint &) = delete;
@@ -199,6 +252,17 @@ public:
 
 private:
     RDMAWorker *mWorker = nullptr;
+    /*
+     * Dedicated heartbeat qp, bound to the dedicated heartbeat cq of the worker.
+     *
+     * This pointer is the only member here which can change after the endpoint is constructed: it is written
+     * by CreateHbQp(), ChangeHbToReady() and DropHbQp(). All of them are called by the thread which establishes
+     * the connection, strictly before the endpoint is published into NetDriverRDMAWithOob::mEndPoints under
+     * mEndPointsMutex. The heartbeat thread can only reach the endpoint through mEndPoints, so the publication
+     * happens-after all the writes and no lock or atomic is needed. Do not write this pointer after the endpoint
+     * has been published.
+     */
+    RDMAQp *mHbQp = nullptr;
 
     friend class NetDriverRDMAWithOob;
 };
