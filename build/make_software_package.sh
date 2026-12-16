@@ -5,8 +5,12 @@
 # Build options can be configured through environment variables.
 # (1) HCOM_PRODUCT_NAME(optional) => product name(default BeiMing)
 # (2) HCOM_PRODUCT_VERSION(optional) => product version(default 24.4)
-# (3) HCOM_COMPONENT_VERSION(optional) => hcom version(default 1.0.0)
-# (3) HCOM_PACKAGE_PATH(optional) => software package path(default ${HCOM_ROOT_DIR}/dist)
+# (3) HCOM_COMPONENT_VERSION(optional) => hcom version(default 1.0.3)
+# (4) HCOM_PACKAGE_PATH(optional) => software package path(default ${HCOM_ROOT_DIR}/dist)
+# (5) HCOM_BUILD_RPM(optional, default is off) => build rpm from a source tarball (requires rpm-build and the BuildRequires installed).(on/off)
+# (6) HCOM_RPM_VERSION(optional) => rpm Version, default HCOM_COMPONENT_VERSION
+# (7) HCOM_RPM_RELEASE(optional) => rpm Release, default ubs-comm.spec rpm_release
+# (8) RPM_TOPDIR(optional) => rpmbuild topdir(default ${HOME}/rpmbuild)
 # version: 1.0.0
 # change log:
 # ***********************************************************************
@@ -51,7 +55,7 @@ echo "${HCOM_LOG_TAG} HCOM install directory: ${HCOM_INSTALL_DIR}"
 # ****************************************
 [[ -z "${HCOM_PRODUCT_NAME}" ]] && HCOM_PRODUCT_NAME="BeiMing"
 [[ -z "${HCOM_PRODUCT_VERSION}" ]] && HCOM_PRODUCT_VERSION="24.4"
-[[ -z "${HCOM_COMPONENT_VERSION}" ]] && HCOM_COMPONENT_VERSION="1.0.0"
+[[ -z "${HCOM_COMPONENT_VERSION}" ]] && HCOM_COMPONENT_VERSION="1.0.3"
 [[ -z "${HCOM_PACKAGE_PATH}" ]] && HCOM_PACKAGE_PATH="${HCOM_ROOT_DIR}/dist"
 [[ -z "${HCOM_BUILD_OS_ARCH}" ]] && HCOM_BUILD_OS_ARCH="aarch64"
 # prepare HCOM software package directory
@@ -136,34 +140,90 @@ tar -czf "${HCOM_PACKAGE_NAME}.tar.gz" "${HCOM_PACKAGE_NAME}"
 echo "${HCOM_LOG_TAG} make HCOM software package done.(${HCOM_PACKAGE_PATH}/${HCOM_PACKAGE_NAME}.tar.gz)"
 
 # check whether enable build rpm, default is off.
-if [[ "${HCOM_BUILD_RPM,,}" != "ON" ]]; then
+if [[ "${HCOM_BUILD_RPM,,}" != "on" ]]; then
     exit 0
 fi
 
-mkdir -p ~/rpmbuild/SOURCES/
-cp "${HCOM_PACKAGE_PATH}/${HCOM_PACKAGE_NAME}.tar.gz" ~/rpmbuild/SOURCES/
+if ! command -v rpmbuild >/dev/null 2>&1; then
+    echo "${HCOM_LOG_TAG} rpmbuild command not found." >&2
+    exit 1
+fi
+
+# ubs-comm.spec is a source-build spec: Source0 is a source tarball, %build runs build.sh,
+# and %install reads the build tree's dist/ directory. The BoostKit binary package
+# generated above cannot be used as the RPM source, so create a source tarball here.
+# ubs-comm.spec assumes the rpmbuild tree already exists in the build repository
+# because its pipeline prepares it. This script is run directly by users, so create
+# the complete tree explicitly (RPM_TOPDIR can override the default).
+RPM_TOP_DIR="${RPM_TOPDIR:-${HOME}/rpmbuild}"
+RPM_SOURCE_DIR="${RPM_TOP_DIR}/SOURCES"
+RPM_SOURCE_TAR="${RPM_SOURCE_DIR}/ubs-comm.tar.gz"
+mkdir -p "${RPM_TOP_DIR}/BUILD" \
+         "${RPM_TOP_DIR}/BUILDROOT" \
+         "${RPM_TOP_DIR}/RPMS" \
+         "${RPM_TOP_DIR}/SOURCES" \
+         "${RPM_TOP_DIR}/SPECS" \
+         "${RPM_TOP_DIR}/SRPMS"
 
 cd "${HCOM_ROOT_DIR}"
+rm -f "${RPM_SOURCE_TAR}"
+tar --exclude='./.git' \
+    --exclude='./.git/*' \
+    --exclude='./dist' \
+    --exclude='./dist/*' \
+    --exclude='./tmp_build_dir' \
+    --exclude='./tmp_build_dir/*' \
+    --exclude='./out' \
+    --exclude='./out/*' \
+    --exclude='./Testing' \
+    --exclude='./Testing/*' \
+    --exclude='./build_qbuf_tool' \
+    --exclude='./build_qbuf_tool/*' \
+    --exclude='./src/ubsocket/build' \
+    --exclude='./src/ubsocket/build/*' \
+    --exclude='./src/hcom/umq/build' \
+    --exclude='./src/hcom/umq/build/*' \
+    --exclude='./test/hcom/tools/*/build' \
+    --exclude='./test/hcom/tools/*/build/*' \
+    --exclude='./bazel-*' \
+    --exclude='./bazel-*/*' \
+    --exclude='*.rpm' \
+    -czf "${RPM_SOURCE_TAR}" .
 
-# 定义基础的 rpmbuild 命令和公共参数
-base_rpmbuild_cmd="rpmbuild --define \"package_name ${HCOM_PACKAGE_NAME}\" -bb hcom.spec"
+# Source0 is %{package_name}.tar.gz and the spec derives %{_builddir}/%{package_name},
+# so package_name must stay at its default (ubs-comm); do not pass package_name here.
+rpmbuild_args=(--define "_topdir ${RPM_TOP_DIR}" -ba ubs-comm.spec)
 
-# 添加特定于 Java SDK 的选项
-[[ "${HCOM_BUILD_JAVA_SDK}" == "ON" ]] && base_rpmbuild_cmd="${base_rpmbuild_cmd} --with java_compile"
+RPM_VERSION="${HCOM_RPM_VERSION:-${HCOM_COMPONENT_VERSION}}"
+if [[ -n "${RPM_VERSION}" ]]; then
+    rpmbuild_args+=(--define "rpm_version ${RPM_VERSION}")
+fi
 
-# 添加特定于 Multicast 的选项
-echo "Multicast ${HCOM_BUILD_MULTICAST}"
-[[ "${HCOM_BUILD_MULTICAST}" == "on" ]] && base_rpmbuild_cmd="${base_rpmbuild_cmd} --define \"_with_multicast 1\""
-
-# 添加特定于 htracer_cli 的选项
-[[ "${HCOM_BUILD_HTRACER,,}" == "on" ]] && base_rpmbuild_cmd="${base_rpmbuild_cmd} --define \"_with_htracer_cli 1\""
+if [[ -n "${HCOM_RPM_RELEASE}" ]]; then
+    rpmbuild_args+=(--define "rpm_release ${HCOM_RPM_RELEASE}")
+fi
 
 # 根据构建类型添加调试信息选项
-[[ "${HCOM_BUILD_TYPE}" == "debug" ]] && base_rpmbuild_cmd="${base_rpmbuild_cmd} --define \"_build_type debug\""
+if [[ "${HCOM_BUILD_TYPE,,}" == "debug" ]]; then
+    rpmbuild_args+=(--define "_build_type debug")
+fi
+
+# 添加特定于 Java SDK 的选项
+if [[ "${HCOM_BUILD_JAVA_SDK,,}" == "on" ]]; then
+    rpmbuild_args+=(--with java_compile)
+fi
 
 # 根据是否需要性能工具包决定是否包含 hcom_perf
-[[ "${HCOM_BUILD_TYPE}" == "release" && "${HCOM_BUILD_TOOLS_PERF}" == "ON" ]] && base_rpmbuild_cmd="${base_rpmbuild_cmd} --define \"_with_hcom_perf 1\""
+if [[ "${HCOM_BUILD_TYPE,,}" == "release" && "${HCOM_BUILD_TOOLS_PERF,,}" == "on" ]]; then
+    rpmbuild_args+=(--define "_with_hcom_perf 1")
+fi
 
-# 执行最终的 rpmbuild 命令
-eval "$base_rpmbuild_cmd"
-cp ~/rpmbuild/RPMS/${HCOM_BUILD_OS_ARCH}/ubs-comm*.rpm "${HCOM_ROOT_DIR}/dist/"
+# Pass the options that %build's build.sh reads. HCOM_BUILD_RPM is forced to off
+# inside the spec to avoid recursing back into rpmbuild.
+HCOM_COMPONENT_VERSION="${HCOM_COMPONENT_VERSION}" \
+HCOM_BUILD_TOOLS_PERF="${HCOM_BUILD_TOOLS_PERF:-off}" \
+HCOM_BUILD_JAVA_SDK="${HCOM_BUILD_JAVA_SDK:-off}" \
+rpmbuild "${rpmbuild_args[@]}"
+
+cp "${RPM_TOP_DIR}/RPMS/${HCOM_BUILD_OS_ARCH}"/ubs-comm-*.rpm "${HCOM_ROOT_DIR}/dist/"
+cp "${RPM_TOP_DIR}/SRPMS"/ubs-comm-*.src.rpm "${HCOM_ROOT_DIR}/dist/"
