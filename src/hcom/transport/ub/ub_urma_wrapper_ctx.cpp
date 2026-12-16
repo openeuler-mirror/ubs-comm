@@ -116,7 +116,7 @@ UResult UBContext::SetBondingMode(UBSHcomUbcMode ubcMode)
     }
 
     if (ubcMode == UBSHcomUbcMode::LowLatency) {
-        bondInBackup.bonding_level = BONDP_BONDING_LEVEL_PORT;
+        bondInBackup.bonding_level = BONDP_BONDING_LEVEL_IODIE;
     }
 
     urma_user_ctl_in_t in = {
