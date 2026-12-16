@@ -147,3 +147,64 @@ TEST(CLIArgsParserTest, Parse_PidOverflowLong_ReturnsFalse)
     CLIArgsParser::ParsedArgs args;
     EXPECT_FALSE(CLIArgsParser::Parse(4, argv, args));
 }
+
+TEST(CLIArgsParserTest, Parse_DelayWithType_ReturnsTrue)
+{
+    char prog[] = "ubstat";
+    char cmd[] = "delay";
+    char pidOpt[] = "-p";
+    char pidVal[] = "1234";
+    char typeOpt[] = "--type";
+    char typeVal[] = "query";
+    char *argv[] = {prog, cmd, pidOpt, pidVal, typeOpt, typeVal};
+    CLIArgsParser::ParsedArgs args;
+    ASSERT_TRUE(CLIArgsParser::Parse(6, argv, args));
+    EXPECT_EQ(CLICommand::DELAY, args.command);
+    EXPECT_EQ(1234, args.pid);
+    EXPECT_EQ("query", args.type);
+}
+
+TEST(CLIArgsParserTest, Parse_ShortTypeOption_SetsType)
+{
+    char prog[] = "ubstat";
+    char cmd[] = "delay";
+    char pidOpt[] = "-p";
+    char pidVal[] = "1234";
+    char typeOpt[] = "-t";
+    char typeVal[] = "enable";
+    char *argv[] = {prog, cmd, pidOpt, pidVal, typeOpt, typeVal};
+    CLIArgsParser::ParsedArgs args;
+    ASSERT_TRUE(CLIArgsParser::Parse(6, argv, args));
+    EXPECT_EQ(CLICommand::DELAY, args.command);
+    EXPECT_EQ("enable", args.type);
+}
+
+TEST(CLIArgsParserTest, Parse_HelpOption_PrintsUsageAndReturnsFalse)
+{
+    char prog[] = "ubstat";
+    char help[] = "--help";
+    char *argv[] = {prog, help};
+    CLIArgsParser::ParsedArgs args;
+    EXPECT_FALSE(CLIArgsParser::Parse(2, argv, args));
+}
+
+TEST(CLIArgsParserTest, Parse_MissingCommand_PrintsUsageAndReturnsFalse)
+{
+    char prog[] = "ubstat";
+    char opt[] = "-p";
+    char val[] = "1234";
+    char *argv[] = {prog, opt, val};
+    CLIArgsParser::ParsedArgs args;
+    EXPECT_FALSE(CLIArgsParser::Parse(3, argv, args));
+}
+
+TEST(CLIArgsParserTest, Parse_InvalidCommand_ReturnsFalse)
+{
+    char prog[] = "ubstat";
+    char opt[] = "-p";
+    char val[] = "1234";
+    char cmd[] = "foo";
+    char *argv[] = {prog, opt, val, cmd};
+    CLIArgsParser::ParsedArgs args;
+    EXPECT_FALSE(CLIArgsParser::Parse(4, argv, args));
+}

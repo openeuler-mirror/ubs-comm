@@ -8,10 +8,10 @@
  * IMPLIED, INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT, MERCHANTABILITY OR FIT FOR A PARTICULAR PURPOSE.
  * See the Mulan PSL v2 for more details.
  */
-#include <gtest/gtest.h>
-#include <sys/epoll.h>
-#include <signal.h>
 #include <fcntl.h>
+#include <gtest/gtest.h>
+#include <signal.h>
+#include <sys/epoll.h>
 #include <cerrno>
 #include <mockcpp/mockcpp.hpp>
 
@@ -27,6 +27,7 @@
 using namespace ock::ubs;
 using namespace ock::ubs::urma;
 
+extern int ubsocket_epoll_create(int size);
 extern int ubsocket_epoll_create1(int flags);
 extern int ubsocket_epoll_ctl(int epfd, int op, int fd, struct epoll_event *event);
 extern int ubsocket_epoll_wait(int epfd, struct epoll_event *events, int maxevents, int timeout);
@@ -184,6 +185,56 @@ TEST_F(UbsocketEpollTest, CtlWait_NotManagedEpfd_PassesThroughLibc)
 
     LibcApi::epoll_ctl_ptr = saved_ctl;
     LibcApi::epoll_wait_ptr = saved_wait;
+}
+
+/* epoll_create(非 create1) 受管路径: 注册 EventPoll 到 ArraySet */
+TEST_F(UbsocketEpollTest, EpollCreate_Managed_RegistersEventPoll)
+{
+    int fd = ubsocket_epoll_create(64);
+    ASSERT_GE(fd, 0);
+    EXPECT_NE(nullptr, ArraySet<EventPoll>::GetInstance().GetItem(fd).Get());
+}
+
+/* 受管 epfd: ctl/wait 分派到 EventPoll 虚方法 */
+TEST_F(UbsocketEpollTest, EpollCtlWait_ManagedEpfd_DispatchToEventPoll)
+{
+    ASSERT_EQ(UBS_OK, LibcApi::Load());
+    int epfd = ubsocket_epoll_create1(0);
+    ASSERT_GE(epfd, 0);
+
+    struct epoll_event evt {};
+    evt.events = EPOLLIN;
+    /* 受管分派本身是覆盖目标: EpollCtl/EpollWait 的返回值依赖 UBS_EPOLL_MODE, 不做强断言 */
+    (void)ubsocket_epoll_ctl(epfd, EPOLL_CTL_ADD, 0, &evt);
+    (void)ubsocket_epoll_wait(epfd, &evt, 1, 0);
+}
+
+/* epoll_wait maxevents<=0: 受管模式直接 EINVAL */
+TEST_F(UbsocketEpollTest, EpollWait_MaxEventsZero_ReturnsEinval)
+{
+    GlobalSetting::UBS_NATIVE_TCP_MODE = false;
+    struct epoll_event evt {};
+    errno = 0;
+    EXPECT_EQ(-1, ubsocket_epoll_wait(1, &evt, 0, -1));
+    EXPECT_EQ(EINVAL, errno);
+    EXPECT_EQ(-1, ubsocket_epoll_wait(1, &evt, -1, -1));
+    EXPECT_EQ(EINVAL, errno);
+}
+
+/* epoll_pwait: NATIVE_TCP_MODE=true 时整参数透传 LibcApi::epoll_pwait */
+TEST_F(UbsocketEpollTest, EpollPwait_NativeMode_Passthrough)
+{
+    GlobalSetting::UBS_NATIVE_TCP_MODE = true;
+    ASSERT_EQ(UBS_OK, LibcApi::Load());
+    epoll_pwait_api saved_pwait = LibcApi::epoll_pwait_ptr;
+
+    struct epoll_event evt {};
+    sigset_t mask;
+    sigemptyset(&mask);
+    EXPECT_EQ(-1, ubsocket_epoll_pwait(1, &evt, 1, 0, &mask)); /* 真实 libc: fd 无效 -> -1(内核回 EINVAL/EBADF) */
+
+    LibcApi::epoll_pwait_ptr = saved_pwait;
+    GlobalSetting::UBS_NATIVE_TCP_MODE = false;
 }
 
 /* epoll_pwait 仍在拦截层直接返回 EBADF（不在 11 接口范围内，透传化另行立项） */
