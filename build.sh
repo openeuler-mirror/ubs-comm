@@ -20,6 +20,7 @@
 # (15) BUILD_HCOM(optional, default is ON) => build hcom.(ON/OFF)
 # (16) HCOM_BUILD_MULTICAST(optional, default is off) => build multicast or not.(on/off)
 # (17) VERBOSE(optional, default is empty) => output detailed build logs.(1/empty)
+# (18) HCOM_BUILD_HTRACER(optional, default is off) => build htracer_cli or not.(on/off)
 
 # version: 1.0.0
 # change log:
@@ -36,7 +37,7 @@ echo "HCOM ROOT: ${HCOM_ROOT_DIR}"
 echo "HCOM BUILD DIR: ${HCOM_BUILD_DIR}"
 echo "HCOM INSTALL DIR: ${HCOM_INSTALL_DIR}"
 
-HCOM_COMPONENT_VERSION="1.0.0"
+HCOM_COMPONENT_VERSION="${HCOM_COMPONENT_VERSION:-1.0.3}"
 
 function show_help() {
     echo "Usage: $0 [COMMAND] [OPTION]"
@@ -100,6 +101,10 @@ echo "${HCOM_LOG_TAG} hcom build shm: ${HCOM_BUILD_SHM}"
 # check whether build multcast module, default is off
 HCOM_BUILD_MULTICAST="${HCOM_BUILD_MULTICAST:-off}"
 echo "${HCOM_LOG_TAG} hcom build multicast: ${HCOM_BUILD_MULTICAST}"
+
+# check whether build htracer_cli, default is off
+HCOM_BUILD_HTRACER="${HCOM_BUILD_HTRACER:-off}"
+echo "${HCOM_LOG_TAG} hcom build htracer: ${HCOM_BUILD_HTRACER}"
 
 # check whether check kunpeng, default is off
 HCOM_ENABLE_ARM_KP="${HCOM_ENABLE_ARM_KP:-off}"
