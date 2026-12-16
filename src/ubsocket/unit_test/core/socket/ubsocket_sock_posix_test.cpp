@@ -247,7 +247,72 @@ public:
         return DoConnectViaHandshakeOpt(sock, address, address_len);
     }
 };
+static ssize_t MockSendSuccess(int, const void *, size_t, int)
+{
+    return 5;
+}
+
+static ssize_t MockRecvSuccess(int, void *, size_t, int)
+{
+    return 7;
+}
+
+static ssize_t MockReadSuccess(int, void *, size_t)
+{
+    return 9;
+}
+
+static ssize_t MockWriteSuccess(int, const void *, size_t)
+{
+    return 11;
+}
+
+static ssize_t MockSendtoSuccess(int, const void *, size_t, int, const struct sockaddr *, socklen_t)
+{
+    return 13;
+}
+
+static ssize_t MockRecvfromSuccess(int, void *, size_t, int, struct sockaddr *, socklen_t *)
+{
+    return 15;
+}
+
+static ssize_t MockSendmsgSuccess(int, const struct msghdr *, int)
+{
+    return 5;
+}
+
+static ssize_t MockRecvmsgSuccess(int, struct msghdr *, int)
+{
+    return 7;
+}
 } // namespace
+
+/* 受管模式 I/O 出口专用双实现: Send/Recv/ReadV/WriteV 返回固定值, 不依赖 comm ops */
+class IoTestSocket : public TestSocket {
+public:
+    IoTestSocket(int fd, SocketProtocol type) : TestSocket(fd, type) {}
+
+    ssize_t Send(const SocketPtr &, const void *, size_t, int) override
+    {
+        return 128;
+    }
+    ssize_t Recv(const SocketPtr &, void *buf, size_t, int) override
+    {
+        if (buf != nullptr) {
+            static_cast<char *>(buf)[0] = 'R';
+        }
+        return 64;
+    }
+    ssize_t ReadV(const SocketPtr &, const struct iovec *, int) override
+    {
+        return 32;
+    }
+    ssize_t WriteV(const SocketPtr &, const struct iovec *, int) override
+    {
+        return 48;
+    }
+};
 
 class UbsocketSockPosixTest : public ::testing::Test {
 protected:
@@ -279,6 +344,12 @@ protected:
         saved_writev_ptr_ = LibcApi::writev_ptr;
         saved_getsockname_ptr_ = LibcApi::getsockname_ptr;
         saved_getpeername_ptr_ = LibcApi::getpeername_ptr;
+        saved_send_ptr_ = LibcApi::send_ptr;
+        saved_recv_ptr_ = LibcApi::recv_ptr;
+        saved_read_ptr_ = LibcApi::read_ptr;
+        saved_write_ptr_ = LibcApi::write_ptr;
+        saved_sendto_ptr_ = LibcApi::sendto_ptr;
+        saved_recvfrom_ptr_ = LibcApi::recvfrom_ptr;
     }
 
     void TearDown() override
@@ -300,6 +371,12 @@ protected:
         LibcApi::writev_ptr = saved_writev_ptr_;
         LibcApi::getsockname_ptr = saved_getsockname_ptr_;
         LibcApi::getpeername_ptr = saved_getpeername_ptr_;
+        LibcApi::send_ptr = saved_send_ptr_;
+        LibcApi::recv_ptr = saved_recv_ptr_;
+        LibcApi::read_ptr = saved_read_ptr_;
+        LibcApi::write_ptr = saved_write_ptr_;
+        LibcApi::sendto_ptr = saved_sendto_ptr_;
+        LibcApi::recvfrom_ptr = saved_recvfrom_ptr_;
     }
 
 protected:
@@ -317,6 +394,12 @@ protected:
     writev_api saved_writev_ptr_ = nullptr;
     getsockname_api saved_getsockname_ptr_ = nullptr;
     getpeername_api saved_getpeername_ptr_ = nullptr;
+    send_api saved_send_ptr_ = nullptr;
+    recv_api saved_recv_ptr_ = nullptr;
+    read_api saved_read_ptr_ = nullptr;
+    write_api saved_write_ptr_ = nullptr;
+    sendto_api saved_sendto_ptr_ = nullptr;
+    recvfrom_api saved_recvfrom_ptr_ = nullptr;
 };
 
 TEST_F(UbsocketSockPosixTest, Protocol_UnregisteredTcp_ReportsTcpInEveryIoMode)
@@ -594,8 +677,7 @@ TEST_F(UbsocketSockPosixTest, HandshakeOpt_OptUnsupported_ContinuesTcp)
 
     EXPECT_EQ(static_cast<int>(UBS_OK),
               static_cast<int>(ops.CallDoConnectViaHandshakeOpt(
-                  RefStaticCast<Socket>(sock), reinterpret_cast<const struct sockaddr *>(&address),
-                  sizeof(address))));
+                  RefStaticCast<Socket>(sock), reinterpret_cast<const struct sockaddr *>(&address), sizeof(address))));
     EXPECT_EQ(1, g_connectCalls); /* 只 connect 一次，禁止 DOUBLE-CONNECT */
 }
 
@@ -898,4 +980,128 @@ TEST_F(UbsocketSockPosixTest, Getsockopt_SoError_ReadsThenClears)
     len = sizeof(val);
     EXPECT_EQ(0, UB_API_WRAP(getsockopt)(TEST_FD, SOL_SOCKET, SO_ERROR, &val, &len));
     EXPECT_EQ(0, val) << "POSIX：SO_ERROR 读后清零";
+}
+
+/* ---- NATIVE 模式 I/O 整族透传: 覆盖各出口的 passthrough return 分支 ---- */
+TEST_F(UbsocketSockPosixTest, IoFamily_NativeMode_PassthroughAll)
+{
+    GlobalSetting::UBS_NATIVE_TCP_MODE = true;
+    LibcApi::send_ptr = MockSendSuccess;
+    LibcApi::recv_ptr = MockRecvSuccess;
+    LibcApi::read_ptr = MockReadSuccess;
+    LibcApi::write_ptr = MockWriteSuccess;
+    LibcApi::sendto_ptr = MockSendtoSuccess;
+    LibcApi::recvfrom_ptr = MockRecvfromSuccess;
+    readv_api savedReadv = LibcApi::readv_ptr;
+    writev_api savedWritev = LibcApi::writev_ptr;
+    LibcApi::readv_ptr = MockReadvSuccess;
+    LibcApi::writev_ptr = MockWritevSuccess;
+    sendmsg_api savedSendmsg = LibcApi::sendmsg_ptr;
+    recvmsg_api savedRecvmsg = LibcApi::recvmsg_ptr;
+    LibcApi::sendmsg_ptr = MockSendmsgSuccess;
+    LibcApi::recvmsg_ptr = MockRecvmsgSuccess;
+    char buf[8] = {};
+    struct iovec iov[2] = {};
+    struct msghdr msg = {};
+
+    EXPECT_EQ(5, UB_API_WRAP(send)(TEST_FD, buf, 10, 0));
+    EXPECT_EQ(7, UB_API_WRAP(recv)(TEST_FD, buf, 10, 0));
+    EXPECT_EQ(9, UB_API_WRAP(read)(TEST_FD, buf, 10));
+    EXPECT_EQ(11, UB_API_WRAP(write)(TEST_FD, buf, 10));
+    EXPECT_EQ(1, UB_API_WRAP(readv)(TEST_FD, iov, 2));
+    EXPECT_EQ(1, UB_API_WRAP(writev)(TEST_FD, iov, 2));
+    EXPECT_EQ(13, UB_API_WRAP(sendto)(TEST_FD, buf, 10, 0, nullptr, 0));
+    EXPECT_EQ(15, UB_API_WRAP(recvfrom)(TEST_FD, buf, 10, 0, nullptr, nullptr));
+    EXPECT_EQ(5, UB_API_WRAP(sendmsg)(TEST_FD, &msg, 0));
+    EXPECT_EQ(7, UB_API_WRAP(recvmsg)(TEST_FD, &msg, 0));
+
+    LibcApi::readv_ptr = savedReadv;
+    LibcApi::writev_ptr = savedWritev;
+    LibcApi::sendmsg_ptr = savedSendmsg;
+    LibcApi::recvmsg_ptr = savedRecvmsg;
+}
+
+/* ---- !UBS_INITED 模式 I/O 整族透传(与 NATIVE 共用同一 passthrough return) ---- */
+TEST_F(UbsocketSockPosixTest, IoFamily_NotInited_PassthroughAll)
+{
+    GlobalSetting::UBS_INITED = false;
+    LibcApi::send_ptr = MockSendSuccess;
+    LibcApi::recv_ptr = MockRecvSuccess;
+    LibcApi::read_ptr = MockReadSuccess;
+    LibcApi::write_ptr = MockWriteSuccess;
+    char buf[8] = {};
+    EXPECT_EQ(5, UB_API_WRAP(send)(TEST_FD, buf, 10, 0));
+    EXPECT_EQ(7, UB_API_WRAP(recv)(TEST_FD, buf, 10, 0));
+    EXPECT_EQ(9, UB_API_WRAP(read)(TEST_FD, buf, 10));
+    EXPECT_EQ(11, UB_API_WRAP(write)(TEST_FD, buf, 10));
+}
+
+/* ---- 受管模式 I/O 出口: 已注册 fd 分派到 SocketBase 虚方法 ---- */
+TEST_F(UbsocketSockPosixTest, Send_RegisteredFd_DispatchesAndZeroLenShortCircuits)
+{
+    auto sock = MakeRef<IoTestSocket>(TEST_FD, SocketProtocol::TCP);
+    ASSERT_TRUE(ArraySet<Socket>::GetInstance().OverrideItemIf(TEST_FD, nullptr, sock.Get()));
+    char buf[8] = {};
+    EXPECT_EQ(128, UB_API_WRAP(send)(TEST_FD, buf, 10, 0));
+    EXPECT_EQ(0, UB_API_WRAP(send)(TEST_FD, buf, 0, 0)); /* len==0 短路 */
+}
+
+TEST_F(UbsocketSockPosixTest, Send_UnmanagedFd_EbadfOrDirectIo)
+{
+    char buf[8] = {};
+    GlobalSetting::UBS_DIRECT_IO_ENABLE = false;
+    errno = 0;
+    EXPECT_EQ(-1, UB_API_WRAP(send)(TEST_FD + 1, buf, 10, 0));
+    EXPECT_EQ(EBADF, errno);
+
+    LibcApi::send_ptr = MockSendSuccess;
+    GlobalSetting::UBS_DIRECT_IO_ENABLE = true;
+    EXPECT_EQ(5, UB_API_WRAP(send)(TEST_FD + 1, buf, 10, 0)); /* 直通开关打开: 落 libc 桩 */
+}
+
+TEST_F(UbsocketSockPosixTest, Recv_RegisteredFd_DispatchesAndZeroLenShortCircuits)
+{
+    auto sock = MakeRef<IoTestSocket>(TEST_FD, SocketProtocol::TCP);
+    ASSERT_TRUE(ArraySet<Socket>::GetInstance().OverrideItemIf(TEST_FD, nullptr, sock.Get()));
+    char buf[8] = {};
+    EXPECT_EQ(64, UB_API_WRAP(recv)(TEST_FD, buf, 10, 0));
+    EXPECT_EQ(0, UB_API_WRAP(recv)(TEST_FD, buf, 0, 0));
+}
+
+TEST_F(UbsocketSockPosixTest, Recv_UnmanagedFd_EbadfOrDirectIo)
+{
+    char buf[8] = {};
+    GlobalSetting::UBS_DIRECT_IO_ENABLE = false;
+    errno = 0;
+    EXPECT_EQ(-1, UB_API_WRAP(recv)(TEST_FD + 1, buf, 10, 0));
+    EXPECT_EQ(EBADF, errno);
+
+    LibcApi::recv_ptr = MockRecvSuccess;
+    GlobalSetting::UBS_DIRECT_IO_ENABLE = true;
+    EXPECT_EQ(7, UB_API_WRAP(recv)(TEST_FD + 1, buf, 10, 0));
+}
+
+TEST_F(UbsocketSockPosixTest, ReadVWriteV_RegisteredFd_Dispatch)
+{
+    auto sock = MakeRef<IoTestSocket>(TEST_FD, SocketProtocol::TCP);
+    ASSERT_TRUE(ArraySet<Socket>::GetInstance().OverrideItemIf(TEST_FD, nullptr, sock.Get()));
+    struct iovec iov[2] = {};
+    EXPECT_EQ(32, UB_API_WRAP(readv)(TEST_FD, iov, 2));
+    EXPECT_EQ(48, UB_API_WRAP(writev)(TEST_FD, iov, 2));
+}
+
+/* read/write/sendto/recvfrom 桩出口: 受管模式下无论 fd 是否注册均返回 0 */
+TEST_F(UbsocketSockPosixTest, ReadWriteSendToRecvFrom_StubsReturnZeroInManagedMode)
+{
+    auto sock = MakeRef<IoTestSocket>(TEST_FD, SocketProtocol::TCP);
+    ASSERT_TRUE(ArraySet<Socket>::GetInstance().OverrideItemIf(TEST_FD, nullptr, sock.Get()));
+    char buf[8] = {};
+    EXPECT_EQ(0, UB_API_WRAP(read)(TEST_FD, buf, sizeof(buf)));
+    EXPECT_EQ(0, UB_API_WRAP(write)(TEST_FD, buf, sizeof(buf)));
+    EXPECT_EQ(0, UB_API_WRAP(sendto)(TEST_FD, buf, sizeof(buf), 0, nullptr, 0));
+    EXPECT_EQ(0, UB_API_WRAP(recvfrom)(TEST_FD, buf, sizeof(buf), 0, nullptr, nullptr));
+    EXPECT_EQ(0, UB_API_WRAP(read)(TEST_FD + 1, buf, sizeof(buf)));
+    EXPECT_EQ(0, UB_API_WRAP(write)(TEST_FD + 1, buf, sizeof(buf)));
+    EXPECT_EQ(0, UB_API_WRAP(sendto)(TEST_FD + 1, buf, sizeof(buf), 0, nullptr, 0));
+    EXPECT_EQ(0, UB_API_WRAP(recvfrom)(TEST_FD + 1, buf, sizeof(buf), 0, nullptr, nullptr));
 }

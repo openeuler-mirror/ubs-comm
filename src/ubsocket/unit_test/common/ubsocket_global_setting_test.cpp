@@ -237,3 +237,106 @@ TEST_F(UbsocketGlobalSettingTest, AddRulesDumpAndRequiredFlags)
     EXPECT_NE(std::string::npos, dump.find(ENV_CONNECTS_MODE));
     EXPECT_NE(std::string::npos, dump.find(ENV_PROF_DUMP_PATH));
 }
+
+/* SplitTraceLevelFromStr 定义在 ubsocket_global_setting.cpp, 无头文件声明 */
+namespace ock::ubs {
+SplitTraceLevel SplitTraceLevelFromStr(const std::string &env_str) noexcept;
+}
+
+namespace {
+constexpr uint32_t STAT_INTERVAL_VALID = 30;
+constexpr uint32_t PORT_COOLDOWN_VALID = 10;
+constexpr uint32_t PRE_ALLOC_FD_VALID = 100;
+} // namespace
+
+TEST_F(UbsocketGlobalSettingTest, UrmaProtocolRequestedByEnv_NoEnv_ReturnsFalse)
+{
+    EXPECT_FALSE(GlobalSetting::UrmaProtocolRequestedByEnv());
+}
+
+TEST_F(UbsocketGlobalSettingTest, UrmaProtocolRequestedByEnv_TcpOnly_ReturnsFalse)
+{
+    SetEnv("UBS_ALLOWED_PROTOCOL", "tcp");
+    EXPECT_FALSE(GlobalSetting::UrmaProtocolRequestedByEnv());
+}
+
+TEST_F(UbsocketGlobalSettingTest, UrmaProtocolRequestedByEnv_RmRtp_ReturnsTrue)
+{
+    SetEnv("UBS_ALLOWED_PROTOCOL", "ub_rm_rtp");
+    EXPECT_TRUE(GlobalSetting::UrmaProtocolRequestedByEnv());
+}
+
+TEST_F(UbsocketGlobalSettingTest, UrmaProtocolRequestedByEnv_RcRtpMixedCase_ReturnsTrue)
+{
+    /* '|' 连接 + 大小写不敏感 */
+    SetEnv("UBS_ALLOWED_PROTOCOL", "UB_RC_RTP|Tcp");
+    EXPECT_TRUE(GlobalSetting::UrmaProtocolRequestedByEnv());
+}
+
+TEST_F(UbsocketGlobalSettingTest, UrmaProtocolRequestedByEnv_UnknownTokens_ReturnsFalse)
+{
+    SetEnv("UBS_ALLOWED_PROTOCOL", "foo|bar");
+    EXPECT_FALSE(GlobalSetting::UrmaProtocolRequestedByEnv());
+}
+
+TEST_F(UbsocketGlobalSettingTest, SplitTraceLevelFromStr_EmptyOrSpaces_ReturnsNone)
+{
+    EXPECT_EQ(SplitTraceLevel::LEVEL_NONE, SplitTraceLevelFromStr(""));
+    EXPECT_EQ(SplitTraceLevel::LEVEL_NONE, SplitTraceLevelFromStr(" \t "));
+}
+
+TEST_F(UbsocketGlobalSettingTest, SplitTraceLevelFromStr_SingleToken_ReturnsLevel)
+{
+    EXPECT_EQ(SplitTraceLevel::LEVEL_UBSOCKET, SplitTraceLevelFromStr("ubsocket"));
+    EXPECT_EQ(SplitTraceLevel::LEVEL_URMA, SplitTraceLevelFromStr(" urma "));
+}
+
+TEST_F(UbsocketGlobalSettingTest, SplitTraceLevelFromStr_TwoTokens_ReturnsBitmask)
+{
+    EXPECT_EQ(SplitTraceLevel::LEVEL_ALL, SplitTraceLevelFromStr("ubsocket,urma"));
+}
+
+TEST_F(UbsocketGlobalSettingTest, SplitTraceLevelFromStr_AllToken_ReturnsAll)
+{
+    EXPECT_EQ(SplitTraceLevel::LEVEL_ALL, SplitTraceLevelFromStr("all"));
+}
+
+TEST_F(UbsocketGlobalSettingTest, SplitTraceLevelFromStr_EmptyTokenSkipped_ReturnsBoth)
+{
+    /* 连续逗号产生的空串被跳过, 前后空格被裁剪 */
+    EXPECT_EQ(SplitTraceLevel::LEVEL_ALL, SplitTraceLevelFromStr("ubsocket,,urma,"));
+}
+
+TEST_F(UbsocketGlobalSettingTest, SplitTraceLevelFromStr_UnknownOnly_FallsBackToAll)
+{
+    EXPECT_EQ(SplitTraceLevel::LEVEL_ALL, SplitTraceLevelFromStr("foo,bar"));
+}
+
+TEST_F(UbsocketGlobalSettingTest, LoadEnv_AppliesProtocolStatAndIoSettings)
+{
+    SetEnv("UBS_ALLOWED_PROTOCOL", "ub_rm_rtp|tcp");
+    SetEnv("UBS_STAT_EXPORT_ENABLE", "true");
+    SetEnv("UBS_STAT_INTERVAL", "30");
+    SetEnv("UBS_STAT_FILE_PATH", "/tmp/ubsocket_ut_stat");
+    SetEnv("UBS_PORT_COOLDOWN_SEC", "10");
+    SetEnv("UBS_PRE_ALLOC_SYSTEM_FD_NUM", "100");
+    SetEnv("UBS_DIRECT_IO_ENABLE", "true");
+
+    EXPECT_EQ(UBS_OK, GlobalSetting::LoadEnv());
+    EXPECT_NE(0U, GlobalSetting::UBS_ALLOWED_PROTOCOL & UBS_PROTOCOL_UB_RM_RTP);
+    EXPECT_TRUE(GlobalSetting::UBS_STAT_EXPORT_ENABLE);
+    EXPECT_EQ(STAT_INTERVAL_VALID, GlobalSetting::UBS_STAT_INTERVAL);
+    EXPECT_EQ("/tmp/ubsocket_ut_stat", GlobalSetting::UBS_STAT_FILE_PATH);
+    EXPECT_EQ(PORT_COOLDOWN_VALID, GlobalSetting::UBS_PORT_COOLDOWN_SEC);
+    EXPECT_EQ(PRE_ALLOC_FD_VALID, GlobalSetting::UBS_PRE_ALLOC_SYSTEM_FD_NUM);
+    EXPECT_TRUE(GlobalSetting::UBS_DIRECT_IO_ENABLE);
+
+    /* 恢复全局状态, 防止污染后续用例 */
+    GlobalSetting::UBS_STAT_EXPORT_ENABLE = false;
+    GlobalSetting::UBS_DIRECT_IO_ENABLE = false;
+    GlobalSetting::UBS_ALLOWED_PROTOCOL = savedAllowedProtocol_;
+    GlobalSetting::UBS_STAT_INTERVAL = 1;
+    GlobalSetting::UBS_STAT_FILE_PATH = savedStatPath_;
+    GlobalSetting::UBS_PORT_COOLDOWN_SEC = 60;
+    GlobalSetting::UBS_PRE_ALLOC_SYSTEM_FD_NUM = 45000;
+}

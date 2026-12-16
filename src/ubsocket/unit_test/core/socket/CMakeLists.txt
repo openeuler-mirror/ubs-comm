@@ -106,3 +106,21 @@ target_link_libraries(ubsocket_socket_connector_test PRIVATE
 target_sources(ubsocket_socket_connector_test PRIVATE
         ubsocket_socket_connector_test.cpp
 )
+
+# 对外 accept 建链通用层（ubsocket_socket_acceptor.cpp）测试
+add_conn_test(ubsocket_socket_acceptor_test)
+target_link_libraries(ubsocket_socket_acceptor_test PRIVATE
+        ubsocket_static mockcpp GTest::gtest_main pthread
+)
+target_sources(ubsocket_socket_acceptor_test PRIVATE
+        ubsocket_socket_acceptor_test.cpp
+)
+
+# SocketBase 延迟关闭注册表（ubsocket_socket.cpp defer-close）专项测试
+add_conn_test(ubsocket_socket_base_test)
+target_link_libraries(ubsocket_socket_base_test PRIVATE
+        ubsocket_static mockcpp GTest::gtest_main pthread
+)
+target_sources(ubsocket_socket_base_test PRIVATE
+        ubsocket_socket_base_test.cpp
+)

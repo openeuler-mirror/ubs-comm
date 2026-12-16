@@ -26,7 +26,7 @@ target_include_directories(ubsocket_test PRIVATE
         ${UBSOCKET_BASE_DIR}/include
 )
 target_link_libraries(ubsocket_test PRIVATE
-        ubsocket_static GTest::gtest_main pthread
+        ubsocket_static mockcpp GTest::gtest_main pthread ${CMAKE_DL_LIBS}
 )
 target_sources(ubsocket_test PRIVATE
         ubsocket_test.cpp
