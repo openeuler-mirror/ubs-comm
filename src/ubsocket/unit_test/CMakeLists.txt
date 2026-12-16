@@ -6,6 +6,7 @@ add_subdirectory(iobuf/allocator)
 add_subdirectory(iobuf/block_cache)
 add_subdirectory(iobuf/expand_allocator)
 add_subdirectory(iobuf/static_allocator)
+add_subdirectory(iobuf/shrink_allocator)
 add_subdirectory(profiling)
 add_subdirectory(tools/golden)
 
