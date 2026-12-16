@@ -46,6 +46,9 @@
          ${UBSOCKET_BASE_DIR}/csrc/under_api/urma/dl_urma_api.cpp
   )
 
+add_subdirectory(impl)
+add_subdirectory(trace)
+
 add_executable(ubstat_stat_test ubstat_stat_test.cpp)
 target_sources(ubstat_stat_test PRIVATE stat_export_worker_test.cpp)
 add_test(NAME ubstat_stat_test COMMAND ubstat_stat_test)
