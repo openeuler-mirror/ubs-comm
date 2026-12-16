@@ -1255,6 +1255,14 @@ int main(int argc, char **argv)
 
 namespace shrink = ock::ubs::shrink_allocator;
 
+namespace {
+/* 单一 noinline 闸门: 避免 ALWAYS_INLINE 校验函数在每个调用点生成重复分支副本 */
+__attribute__((noinline)) Result ValidateOptionsForTest(shrink::FixedAllocatorOptions &options)
+{
+    return shrink::ValidateOptions(options);
+}
+} /* namespace */
+
 TEST(ShrinkAllocatorTest, MaximumBatchRoundTrip)
 {
     shrink::FixedAllocatorOptions options;
@@ -1287,13 +1295,13 @@ TEST(ShrinkAllocatorTest, InitialCapacityRoundsUpAndChecksCombinedFloors)
     options.expanded_callback = [](uintptr_t, uint64_t, uint32_t) {
         return UBS_OK;
     };
-    ASSERT_EQ(UBS_OK, shrink::ValidateOptions(options));
+    ASSERT_EQ(UBS_OK, ValidateOptionsForTest(options));
     EXPECT_EQ(2U, options.init_block_count);
     EXPECT_EQ(3U, options.init_direct_block_count);
 
     options.shrink_min_resident_mini_blocks = 300;
     options.shrink_min_resident_direct_blocks = 300;
-    EXPECT_NE(UBS_OK, shrink::ValidateOptions(options));
+    EXPECT_NE(UBS_OK, ValidateOptionsForTest(options));
 }
 
 TEST(ShrinkAllocatorTest, LateGcReturnAfterPoolUnmaps)
