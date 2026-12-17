@@ -26,6 +26,42 @@ namespace ock {
 namespace ubs {
 namespace urma {
 
+namespace {
+void TryFoldInlineTail(TxPlan &plan, const DataTxPreprocess &pre, bool sharedConnBuf, uint32_t flags) noexcept
+{
+    if (plan.count < 2 || sharedConnBuf || (flags & UBS_IO_FLAG_USE_BRPC_BLOCK) == 0 || !pre.block_refs_valid ||
+        !pre.all_in_range || UrmaSetting::UBS_FLOW_CONTROL != FlowControlMode::NONE) {
+        return;
+    }
+#if UBS_ENABLE_MERGE_TX_PLAN
+    if (plan.merged_count != 0 || plan.merge_repack) {
+        return;
+    }
+#endif
+    TxBatch &body = plan.batches[plan.count - 2];
+    const TxBatch &tail = plan.batches[plan.count - 1];
+    const int start = plan.count == 2 ? 0 : plan.batches[plan.count - 3].end_pos;
+    if (body.type != TxBatchType::LARGE || tail.type != TxBatchType::INLINE ||
+        static_cast<uint32_t>(tail.end_pos - start) > UrmaSetting::UBS_WRITE_LARGE_THRESHOLD ||
+        tail.bytes > UINT32_MAX - body.bytes) {
+        return;
+    }
+
+    // INLINE normally copies these bytes. A READ needs every new descriptor to stay in its referenced block.
+    for (int i = body.end_pos; i < tail.end_pos; ++i) {
+        const auto &ref = pre.block_refs[i];
+        if (ref.block == nullptr || ref.offset > pre.full_io_size || ref.length > pre.full_io_size - ref.offset) {
+            return;
+        }
+    }
+
+    // WriteZeroCopy retains the additional block references until the LARGE ACK.
+    body.end_pos = tail.end_pos;
+    body.bytes += tail.bytes;
+    --plan.count;
+}
+} // namespace
+
 int UrmaTxOps::MakeIovRange(const struct iovec *iov, int iovcnt, size_t skip, size_t len, struct iovec *out,
                             int max_out) noexcept
 {
@@ -89,6 +125,8 @@ ssize_t UrmaTxOps::WriteVOnce(const SocketPtr &sock, const struct iovec *iov, in
         errno = EINVAL;
         return -1;
     }
+
+    TryFoldInlineTail(plan, pre, shared_conn_buf_, flags);
 
     /* Builders that rewrite the caller's list (Merge) put the coalesced entries into
      * plan.merged_iovs (merged_count > 0) and their batches index that view; the executor picks
