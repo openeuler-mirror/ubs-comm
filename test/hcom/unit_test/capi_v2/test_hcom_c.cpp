@@ -574,6 +574,91 @@ TEST_F(TestHcomCapi, TestServiceSetEnableMemPoolThreadCache)
     ubs_hcom_service_destroy(service, "service0");
 }
 
+static int g_addWorkerGroupCallCount = 0;
+static uint16_t g_workerGroupId = 0;
+static std::pair<uint32_t, uint32_t> g_workerGroupCpuIdsRange = {0, 0};
+
+void AddWorkerGroupStub(uint16_t workerGroupId, uint32_t, const std::pair<uint32_t, uint32_t> &cpuIdsRange, int8_t,
+                        uint16_t)
+{
+    g_addWorkerGroupCallCount++;
+    g_workerGroupId = workerGroupId;
+    g_workerGroupCpuIdsRange = cpuIdsRange;
+}
+
+TEST_F(TestHcomCapi, TestServiceAddWorkerGroupCpuRangeUnbound)
+{
+    ubs_hcom_service_options opt{};
+    ubs_hcom_service service = 0;
+    ASSERT_EQ(ubs_hcom_service_create(C_SERVICE_RDMA, "service0", opt, &service), 0);
+    UBSHcomService *servicePtr = reinterpret_cast<UBSHcomService *>(service);
+    g_addWorkerGroupCallCount = 0;
+    g_workerGroupId = 0;
+    g_workerGroupCpuIdsRange = {0, 0};
+    MOCKER_CPP_VIRTUAL(*servicePtr, &UBSHcomService::AddWorkerGroup).stubs().will(invoke(AddWorkerGroupStub));
+
+    // UINT32_MAX-UINT32_MAX 表示不绑核
+    ubs_hcom_service_add_workergroup(service, 0, 1, 2, "4294967295-4294967295", 0);
+    EXPECT_EQ(g_addWorkerGroupCallCount, 1);
+    EXPECT_EQ(g_workerGroupId, 1);
+    EXPECT_EQ(g_workerGroupCpuIdsRange.first, UINT32_MAX);
+    EXPECT_EQ(g_workerGroupCpuIdsRange.second, UINT32_MAX);
+
+    ubs_hcom_service_destroy(service, "service0");
+}
+
+TEST_F(TestHcomCapi, TestServiceAddWorkerGroupCpuRangeValid)
+{
+    ubs_hcom_service_options opt{};
+    ubs_hcom_service service = 0;
+    ASSERT_EQ(ubs_hcom_service_create(C_SERVICE_RDMA, "service0", opt, &service), 0);
+    UBSHcomService *servicePtr = reinterpret_cast<UBSHcomService *>(service);
+    g_addWorkerGroupCallCount = 0;
+    MOCKER_CPP_VIRTUAL(*servicePtr, &UBSHcomService::AddWorkerGroup).stubs().will(invoke(AddWorkerGroupStub));
+
+    ubs_hcom_service_add_workergroup(service, 0, 1, 2, "1-2", 0);
+    EXPECT_EQ(g_addWorkerGroupCallCount, 1);
+    EXPECT_EQ(g_workerGroupCpuIdsRange.first, 1);
+    EXPECT_EQ(g_workerGroupCpuIdsRange.second, 2);
+
+    ubs_hcom_service_add_workergroup(service, 0, 2, 2, "0-0", 0);
+    EXPECT_EQ(g_addWorkerGroupCallCount, 2);
+    EXPECT_EQ(g_workerGroupCpuIdsRange.first, 0);
+    EXPECT_EQ(g_workerGroupCpuIdsRange.second, 0);
+
+    // 空串语义为不绑核，应保持 UINT32_MAX 而非默认值 0
+    ubs_hcom_service_add_workergroup(service, 0, 3, 2, "", 0);
+    EXPECT_EQ(g_addWorkerGroupCallCount, 3);
+    EXPECT_EQ(g_workerGroupCpuIdsRange.first, UINT32_MAX);
+    EXPECT_EQ(g_workerGroupCpuIdsRange.second, UINT32_MAX);
+
+    ubs_hcom_service_destroy(service, "service0");
+}
+
+TEST_F(TestHcomCapi, TestServiceAddWorkerGroupCpuRangeInvalid)
+{
+    // service 为空或 cpuIdsRange 为空指针时不进入 AddWorkerGroup
+    ubs_hcom_service_add_workergroup(0, 0, 1, 2, "1-2", 0);
+    ubs_hcom_service_add_workergroup(0, 0, 1, 2, nullptr, 0);
+
+    ubs_hcom_service_options opt{};
+    ubs_hcom_service service = 0;
+    ASSERT_EQ(ubs_hcom_service_create(C_SERVICE_RDMA, "service0", opt, &service), 0);
+    UBSHcomService *servicePtr = reinterpret_cast<UBSHcomService *>(service);
+    g_addWorkerGroupCallCount = 0;
+    MOCKER_CPP_VIRTUAL(*servicePtr, &UBSHcomService::AddWorkerGroup).stubs().will(invoke(AddWorkerGroupStub));
+
+    const char *invalidRanges[] = {
+        "abc", "1", "1-abc", "abc-1", "1_2-3", "-1", "1-", "1--2", "1-2-3", "4294967296-4294967296", "1-4294967296"};
+    for (const char *range : invalidRanges) {
+        ubs_hcom_service_add_workergroup(service, 0, 1, 2, range, 0);
+    }
+    ubs_hcom_service_add_workergroup(service, 0, 1, 2, nullptr, 0);
+    EXPECT_EQ(g_addWorkerGroupCallCount, 0);
+
+    ubs_hcom_service_destroy(service, "service0");
+}
+
 TEST_F(TestHcomCapi, TestCreateAllocator)
 {
     ubs_hcom_memory_allocator_type type = C_DYNAMIC_SIZE;

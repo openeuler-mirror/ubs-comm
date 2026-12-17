@@ -10,7 +10,6 @@
  * See the Mulan PSL v2 for more details.
  */
 #include "hcom_service_c.h"
-#include <regex>
 #include "api/hcom_service.h"
 #include "api/hcom_service_channel.h"
 #include "api/hcom_service_context.h"
@@ -132,8 +131,15 @@ static ServiceHdlMgr<EpTLSHdlAdp> g_TlsHdl;
 
 static bool IsNumberStr(const std::string &str)
 {
-    std::regex pattern("^[0-9]+$");
-    return std::regex_match(str, pattern);
+    if (str.empty()) {
+        return false;
+    }
+    for (char c : str) {
+        if (c < '0' || c > '9') {
+            return false;
+        }
+    }
+    return true;
 }
 
 static bool ConvertCpuIdsRangeStrToPair(const char *cpuIdsStr, std::pair<uint32_t, uint32_t> &cpuIdsPair)
@@ -1159,7 +1165,7 @@ void ubs_hcom_service_add_workergroup(ubs_hcom_service service, int8_t priority,
         return;
     }
 
-    std::pair<uint32_t, uint32_t> cpuIdsPair;
+    std::pair<uint32_t, uint32_t> cpuIdsPair = {UINT32_MAX, UINT32_MAX};
     if (NN_UNLIKELY(!ConvertCpuIdsRangeStrToPair(cpuIdsRange, cpuIdsPair))) {
         NN_LOG_ERROR("Invalid cpuIdsRange, for example: 1-2 means cpu 1 to cpu 2");
         return;
