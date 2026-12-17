@@ -321,7 +321,7 @@ stages:
 
               coverage_summary="$(
                 lcov --summary "${hcom_coverage_info}" \
-                  --rc branch_coverage=1 2>&1
+                  --rc lcov_branch_coverage=1 --rc branch_coverage=1 2>&1
               )"
               echo "${coverage_summary}"
 
