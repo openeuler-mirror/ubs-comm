@@ -1026,3 +1026,30 @@ TEST_F(UrmaBackendTest, HandleCqe_SameFdReadDoneBatch_UsesSocketCache)
     dedicatedJetty = nullptr;
     free(dummyJetty);
 }
+
+TEST_F(UrmaBackendTest, KeepAliveErrorCqeReleasesCtrlSlot)
+{
+    auto sock = MakeRef<UrmaSocket>(777);
+    sock->event_fd_ = -1;
+    sock->create_type_ = SOCK_CREATE_TYPE_CONNECT;
+    sock->conn_buf_size_ = 64 * 1024;
+    sock->send_buf_ = UrmaSockBufPtr(new UrmaSockRingBuf(64 * 1024));
+    sock->SetSocketFlags(URMA_SOCKET_MASK_BIND_REMOTE);
+    sock->State(SOCK_STAT_ESTABLISHED);
+    auto device = MakeRef<UrmaDevice>("ut_dev", "", urma_device_attr_t{});
+    sock->context_ = MakeRef<UrmaContext>(nullptr, device, urma_eid_info_t{});
+    ArraySet<Socket>::GetInstance().OverrideItem(sock->Fd(), sock.Get());
+    ASSERT_EQ(0u, sock->send_buf_->Used());
+
+    urma_cr_t cr{};
+    cr.status = URMA_CR_LOC_LEN_ERR;
+    cr.user_ctx = SenderCRContext{KEEP_ALIVE_PROBE, 0, sock->Fd(), sock->CqeGeneration()}.value;
+    MOCKER_CPP(&LibcApi::shutdown).expects(never());
+    MOCKER_CPP(&UrmaSocket::NotifySocketReadable).expects(never());
+
+    backend_->HandleErrorCqe(&cr, nullptr);
+    EXPECT_EQ(0u, sock->send_buf_->Used()); /* 零 payload keepalive: 错误完成不留下控制槽占用 */
+    EXPECT_EQ(SOCK_STAT_ESTABLISHED, sock->State()); /* 探测 WR 失败只告警, 不升级为断链 */
+    EXPECT_FALSE(sock->IsPeerReset());
+    GlobalMockObject::verify();
+}

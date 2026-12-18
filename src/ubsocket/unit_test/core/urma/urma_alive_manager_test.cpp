@@ -907,3 +907,62 @@ TEST_F(UrmaAliveManagerTest, CheckSocket_PeerClosedOrReset_SkipsProbeAndAck)
     }
     GlobalMockObject::verify();
 }
+
+/* ===================== 保活节拍: 墙钟回拨不影响 monotonic 探测周期 ===================== */
+
+#include <sys/syscall.h>
+#include <time.h>
+#include <unistd.h>
+
+namespace {
+std::atomic<int> g_realtimeReads{0};
+std::atomic<int64_t> g_realtimeBaseNs{0};
+constexpr int64_t REALTIME_ROLLBACK_NS = 3600LL * static_cast<int64_t>(UBSOCKET_S_TO_NS);
+
+/* 仅伪造 CLOCK_REALTIME: 首次读取取真实墙钟作基准, 之后每次读取回拨 1h (模拟 NTP 校时).
+ * 其余时钟 (CLOCK_MONOTONIC 等) 经 syscall 直通内核, 不影响 steady_clock / ubsocket_get_timeNs */
+static int MockClockGettimeWithRollback(clockid_t clkId, struct timespec *tp)
+{
+    if (clkId != CLOCK_REALTIME) {
+        return static_cast<int>(syscall(SYS_clock_gettime, clkId, tp));
+    }
+    const bool firstRead = g_realtimeReads.fetch_add(1) == 0;
+    if (firstRead) {
+        struct timespec real{};
+        syscall(SYS_clock_gettime, CLOCK_REALTIME, &real);
+        g_realtimeBaseNs.store(static_cast<int64_t>(real.tv_sec) * static_cast<int64_t>(UBSOCKET_S_TO_NS) +
+                               real.tv_nsec);
+    }
+    const int64_t nowNs = g_realtimeBaseNs.load() - (firstRead ? 0 : REALTIME_ROLLBACK_NS);
+    tp->tv_sec = static_cast<time_t>(nowNs / static_cast<int64_t>(UBSOCKET_S_TO_NS));
+    tp->tv_nsec = static_cast<long>(nowNs % static_cast<int64_t>(UBSOCKET_S_TO_NS));
+    return 0;
+}
+} // namespace
+
+TEST_F(UrmaAliveManagerTest, MonotonicWaitSurvivesRealtimeRollback)
+{
+    g_realtimeReads.store(0);
+    g_realtimeBaseNs.store(0);
+    MOCKER(clock_gettime).stubs().will(invoke(MockClockGettimeWithRollback));
+    auto mgr = MakeRef<UrmaAliveManager>();
+    mgr->mIntervalMs = 10;
+    auto env = MakeProbeReadySocket();
+    env.sock->create_type_ = SOCK_CREATE_TYPE_CONNECT;
+    env.sock->alive_Info_ = MakeRef<UrmaAliveInfo>();
+    RegisterProbeSocket(env);
+    MakeSocketIdle(env, 10);
+
+    ASSERT_EQ(UBS_OK, mgr->Init(MakeConf(1, 0, 1000))); /* intvl=0: 每个 10ms 节拍都应发出探测 */
+    EXPECT_TRUE(PollFor([&]() { return env.sock->alive_Info_->GetProbesSent() > 0; }, 100));
+    const uint32_t firstProbes = env.sock->alive_Info_->GetProbesSent();
+    EXPECT_TRUE(PollFor([&]() { return env.sock->alive_Info_->GetProbesSent() > firstProbes; }, 100));
+    EXPECT_GE(g_realtimeReads.load(), 2); /* 首个节拍之后墙钟已被回拨 1h */
+    /* 回拨后节拍仍按 monotonic 周期推进: 墙钟读取次数与节拍数同量级, 而非已过期截止时间导致的紧循环 */
+    EXPECT_LT(g_realtimeReads.load(), 100);
+    EXPECT_FALSE(env.sock->IsPeerReset());
+
+    mgr->UnInit();
+    GlobalMockObject::verify();
+    DestroyProbeEnv(env);
+}

@@ -1705,3 +1705,226 @@ TEST(UrmaSocketTypesWidenedIndex, MessageHeadCarries17BitDataOffset)
     EXPECT_EQ(static_cast<uint32_t>(WRITE_IN_BAND), static_cast<uint32_t>(head.opcode));
     EXPECT_EQ(0U, static_cast<uint32_t>(head.first_slice_type));
 }
+
+namespace
+{
+static urma_status_t g_post_read_status = URMA_SUCCESS;
+static uint32_t g_post_read_calls = 0;
+
+/* SDK entry behind UrmaJetty::PostSendWr: counts every post (READ batch, ACK, NACK) and replays the status a
+ * test chose. */
+static urma_status_t ProbePostReadWr(urma_jetty_t *, urma_jfs_wr_t *, urma_jfs_wr_t **)
+{
+    ++g_post_read_calls;
+    return g_post_read_status;
+}
+
+/* Same options as IssueReadRequestAllocatesBlocksBuildsWrsAndPosts (8KB mini blocks); Init is idempotent. */
+static void InitDummyAllocatorOnce()
+{
+    static bool inited = false;
+    if (inited) {
+        return;
+    }
+    allocator::FixedAllocatorOptions options;
+    options.pool_space_start_tb = 104;
+    options.pool_space_size_gb = 2;
+    options.block_size_mb = 2;
+    options.init_block_count = 1;
+    options.mini_block_size_kb = 8;
+    options.expanded_callback = NoopExpandCallback;
+    ASSERT_EQ(UBS_OK, g_dummy_alloc.fixed_allocator_.Init(options));
+    g_dummy_alloc.options_ = options;
+    inited = true;
+}
+
+/* Dedicated jetty whose SDK post entry is the probe; hand the returned storage to DetachProbeJetty. */
+static UrmaJetty *AttachProbeJetty(const SocketPtr &sock)
+{
+    auto *rawJetty = static_cast<UrmaJetty *>(malloc(sizeof(UrmaJetty)));
+    if (rawJetty == nullptr) {
+        return nullptr;
+    }
+    memset(rawJetty, 0, sizeof(UrmaJetty));
+    rawJetty->ref_count_ = 1;
+    static urma_jetty_t dummy_raw_jetty = {};
+    rawJetty->raw_jetty_ = &dummy_raw_jetty;
+    auto dedicated = MakeRef<UrmaDedicatedJetty>(UrmaJettyPtr(rawJetty));
+    auto *urmaSocket = static_cast<UrmaSocket *>(sock.Get());
+    urmaSocket->jetty_ = RefStaticCast<UrmaAbstractJetty, UrmaDedicatedJetty>(dedicated);
+    UrmaApi::urma_post_jetty_send_wr_ptr = ProbePostReadWr;
+    return rawJetty;
+}
+
+static void DetachProbeJetty(const SocketPtr &sock, UrmaJetty *rawJetty) noexcept
+{
+    static_cast<UrmaSocket *>(sock.Get())->jetty_ = nullptr;
+    free(rawJetty);
+    UrmaApi::urma_post_jetty_send_wr_ptr = nullptr;
+}
+} // namespace
+
+
+TEST_F(UrmaDataRxDispatcherTest, PreWriteDescriptorTailOutsideReceiveRingRejectedBeforeImport)
+{
+    /* The sender declares a long message, but the table starts one unit before the receive ring ends. */
+    const uint64_t tail_offset = BUF_SIZE - UrmaSetting::URMA_SND_BUFF_ALLOC_UNIT;
+    auto *message = reinterpret_cast<UrmaCtrlMessage *>(g_recv_buf + tail_offset);
+    message->head.sequence_no = 7;
+    message->head.data_count = 20;
+    message->head.message_size = 0xFFFF;
+    auto *rawJetty = AttachProbeJetty(sock_);
+    ASSERT_NE(nullptr, rawJetty);
+    g_post_read_calls = 0;
+    MOCKER_CPP(&allocator::FixedAllocator::BatchAllocateWithLinkList).expects(never());
+
+    UrmaRxOps rx(TEST_FD, 0, MakeSlotQueue());
+    WriteImmData imm{PRE_WRITE, tail_offset / UrmaSetting::URMA_SND_BUFF_ALLOC_UNIT};
+    ASSERT_EQ(UBS_DEFERRED, rx.DataReached(sock_, 7, imm.data));
+
+    uint8_t sink[64] = {};
+    struct iovec iov;
+    iov.iov_base = sink;
+    iov.iov_len = sizeof(sink);
+    EXPECT_EQ(static_cast<ssize_t>(-1), rx.ReadV(sock_, &iov, 1, 0));
+    EXPECT_EQ(nullptr, rx.FindSlot(7));
+    EXPECT_EQ(0U, g_post_read_calls);
+    DetachProbeJetty(sock_, rawJetty);
+    GlobalMockObject::verify();
+}
+
+TEST_F(UrmaDataRxDispatcherTest, PreWriteDescriptorTotalBytesOverflowRejected)
+{
+    InitDummyAllocatorOnce();
+    /* The widest table a 64KB control message can carry; its byte total exceeds the 16-bit block-count range. */
+    auto *message = reinterpret_cast<UrmaCtrlMessage *>(g_recv_buf + CTRL_OFF1);
+    message->head.data_count = (0xFFFF - sizeof(UrmaMessageHead)) / sizeof(PageBufferInMessage);
+    message->head.message_size = 0xFFFF;
+    auto *pages = reinterpret_cast<PageBufferInMessage *>(g_recv_buf + CTRL_OFF1 + sizeof(UrmaMessageHead));
+    for (uint64_t i = 0; i < message->head.data_count; ++i) {
+        pages[i].addr = 0x100000;
+        pages[i].size = 0xFFFF;
+    }
+    auto *rawJetty = AttachProbeJetty(sock_);
+    ASSERT_NE(nullptr, rawJetty);
+    g_post_read_calls = 0;
+    MOCKER_CPP(&allocator::FixedAllocator::BatchAllocateWithLinkList).expects(never());
+
+    UrmaRxOps rx(TEST_FD, 0, MakeSlotQueue());
+    DataSlot slot;
+    WriteImmData imm{PRE_WRITE, CTRL_OFF1 / UrmaSetting::URMA_SND_BUFF_ALLOC_UNIT};
+    EXPECT_EQ(UBS_ERROR, rx.IssueReadRequest(sock_, 7, imm.data, slot));
+    EXPECT_EQ(nullptr, slot.data_block);
+    EXPECT_EQ(nullptr, slot.wr_ctx);
+    EXPECT_EQ(0U, g_post_read_calls);
+    DetachProbeJetty(sock_, rawJetty);
+    GlobalMockObject::verify();
+}
+
+TEST_F(UrmaDataRxDispatcherTest, QueueCapacityTracksMaxInFlightAtInit)
+{
+    /* ARRAY storage sizes itself from the configured window; list storage grows on demand.
+     * A valid larger window must not be rejected merely because the old default was 1024. */
+    DataRxOps *ops = nullptr;
+    EXPECT_EQ(UBS_OK, UrmaBackend::CreateRxOps(SocketProtocol::URMA, sock_, ops));
+    delete ops;
+
+    const auto saved_in_flight = UrmaSetting::UBS_RX_MAX_IN_FLIGHT;
+    auto restore_in_flight = MakeScopeExit([saved_in_flight]() {
+        UrmaSetting::UBS_RX_MAX_IN_FLIGHT = saved_in_flight;
+    });
+    UrmaSetting::UBS_RX_MAX_IN_FLIGHT = 2048;
+
+    ops = nullptr;
+    EXPECT_EQ(UBS_OK, UrmaBackend::CreateRxOps(SocketProtocol::URMA, sock_, ops));
+    EXPECT_NE(nullptr, ops);
+    delete ops;
+    GlobalMockObject::verify();
+}
+
+TEST_F(UrmaDataRxDispatcherTest, FullQueueNeverSilentlyDropsDataReached)
+{
+    UrmaRxOps rx(TEST_FD, 0, MakeSlotQueue());
+    WriteImmData imm{WRITE_IN_BAND, 1};
+    uint32_t queued = 0;
+    while (queued < 4096 && rx.DataReached(sock_, queued, imm.data) == UBS_DEFERRED) {
+        ++queued;
+    }
+    EXPECT_GT(queued, 0U);
+    EXPECT_LT(queued, 4096U);
+    /* The overflow must come back as an explicit failure, never as an accepted-but-lost event. */
+    EXPECT_EQ(UBS_ERROR, rx.DataReached(sock_, queued, imm.data));
+    MOCKER_CPP(&UrmaRxOps::ProcessDataReached)
+        .expects(exactly(queued))
+        .will(returnValue(static_cast<int>(UBS_OK)));
+
+    uint8_t sink[16] = {};
+    struct iovec iov;
+    iov.iov_base = sink;
+    iov.iov_len = sizeof(sink);
+    rx.ReadV(sock_, &iov, 1, 0);
+    GlobalMockObject::verify();
+}
+
+
+TEST_F(UrmaDataRxTest, IssueReadRequestRejectsTotalBytesOverflow)
+{
+    InitDummyAllocatorOnce();
+    /* No wire-legal table overflows uint32_t, so the widest one is used to overflow the 16-bit block count. */
+    auto *message = reinterpret_cast<UrmaCtrlMessage *>(g_recv_buf + CTRL_OFF1);
+    message->head.data_count = (0xFFFF - sizeof(UrmaMessageHead)) / sizeof(PageBufferInMessage);
+    message->head.message_size = 0xFFFF;
+    auto *pages = reinterpret_cast<PageBufferInMessage *>(g_recv_buf + CTRL_OFF1 + sizeof(UrmaMessageHead));
+    for (uint64_t i = 0; i < message->head.data_count; ++i) {
+        pages[i].addr = 0x100000;
+        pages[i].size = 0xFFFF;
+    }
+    UrmaRxOps rx(TEST_FD, 0, MakeSlotQueue());
+    DataSlot slot;
+    WriteImmData imm{PRE_WRITE, CTRL_OFF1 / UrmaSetting::URMA_SND_BUFF_ALLOC_UNIT};
+    EXPECT_EQ(UBS_ERROR, rx.IssueReadRequest(sock_, 0, imm.data, slot));
+    EXPECT_EQ(nullptr, slot.data_block);
+    EXPECT_EQ(nullptr, slot.wr_ctx);
+    GlobalMockObject::verify();
+}
+
+TEST_F(UrmaDataRxTest, AllocBlocksRejectsCountAboveUint16)
+{
+    InitDummyAllocatorOnce();
+    UrmaRxOps rx(TEST_FD, 0, MakeSlotQueue());
+    const uint64_t block_capacity = g_dummy_alloc.get_mini_block_size() - sizeof(Block);
+    const uint64_t overflow_bytes = block_capacity * UINT16_MAX + 1;
+    MOCKER_CPP(&allocator::FixedAllocator::BatchAllocateWithLinkList).expects(never());
+
+    EXPECT_EQ(nullptr, rx.AllocBlocksForReq(static_cast<uint32_t>(overflow_bytes)));
+    GlobalMockObject::verify();
+}
+
+TEST_F(UrmaDataRxTest, IssueReadRequest_DescriptorSpanExceedsRecvBuffer_ReturnsError)
+{
+    InitDummyAllocatorOnce();
+    auto *urmaSocket = static_cast<UrmaSocket *>(sock_.Get());
+    urmaSocket->conn_buf_size_ = 4096;
+    auto restore_buf_size = MakeScopeExit([urmaSocket]() {
+        urmaSocket->conn_buf_size_ = static_cast<uint32_t>(BUF_SIZE);
+    });
+    /* Head + 600 descriptors needs 4824 bytes, past the 4096-byte receive window the table starts in. */
+    auto *message = reinterpret_cast<UrmaCtrlMessage *>(g_recv_buf);
+    message->head.data_count = 600;
+    message->head.message_size = 0xFFFF;
+    auto *rawJetty = AttachProbeJetty(sock_);
+    ASSERT_NE(nullptr, rawJetty);
+    g_post_read_calls = 0;
+    g_post_read_status = URMA_SUCCESS;
+    MOCKER_CPP(&allocator::FixedAllocator::BatchAllocateWithLinkList).expects(never());
+
+    UrmaRxOps rx(TEST_FD, 0, MakeSlotQueue());
+    DataSlot slot;
+    WriteImmData imm{PRE_WRITE, 0};
+    EXPECT_EQ(UBS_ERROR, rx.IssueReadRequest(sock_, 0, imm.data, slot));
+    EXPECT_EQ(nullptr, slot.data_block);
+    EXPECT_EQ(nullptr, slot.wr_ctx);
+    EXPECT_EQ(0U, g_post_read_calls);
+    DetachProbeJetty(sock_, rawJetty);
+    GlobalMockObject::verify();
+}

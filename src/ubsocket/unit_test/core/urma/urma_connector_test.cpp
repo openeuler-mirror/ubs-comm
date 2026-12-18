@@ -337,3 +337,27 @@ TEST_F(UrmaConnectorOpsTest, DestroySocketResources_NoCrashWhenNotCreated)
     UrmaConnectorOps ops(TEST_FD);
     ops.DestroySocketResources();
 }
+
+TEST_F(UrmaConnectorOpsTest, ContextCountAboveProtocolCapacityRejected)
+{
+    UrmaConnectorOps ops(TEST_FD);
+    auto sock = MakeRef<UrmaSocket>(TEST_FD);
+    sock->Initialize();
+    auto sock_ptr = RefConvert<UrmaSocket, Socket>(sock);
+    auto context_pool = MakeRef<UrmaContextPool>();
+    UrmaDevicePtr target_dev;
+    urma_eid_info_t eid_info = {};
+    g_captured_req = {};
+    for (uint32_t i = 0; i <= URMA_MAX_CONTEXT_COUNT; ++i) {
+        context_pool->sorted_contexts_.push_back(MakeRef<UrmaContext>(nullptr, target_dev, eid_info));
+    }
+    MOCKER_CPP(&SocketConnHelper::SendLengthPrefixed).stubs().will(invoke(MockSendPrefixedOk));
+    MOCKER_CPP(&SocketConnHelper::RecvLengthPrefixed).stubs().will(invoke(MockRecvRspOk));
+    MOCKER_CPP(&UrmaBackend::GetContextPoll).stubs().will(returnValue(context_pool));
+
+    EXPECT_NE(UBS_OK, ops.Negotiate(TEST_NEW_FD, sock_ptr));
+    EXPECT_LE(g_captured_req.context_count, URMA_MAX_CONTEXT_COUNT);
+
+    sock->UnInitialize();
+    GlobalMockObject::verify();
+}
