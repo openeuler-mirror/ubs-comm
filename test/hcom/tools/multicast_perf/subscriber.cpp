@@ -5,12 +5,15 @@
 #include <unistd.h>
 #include <cstdio>
 #include <thread>
-#include "securec.h"
+#include <vector>
 
 #include "multicast/multicast_subscriber.h"
 #include "multicast/multicast_subscriber_service.h"
 
 using namespace ock::hcom;
+
+constexpr int32_t MAX_DATA_SIZE = 4096;
+
 int g_userChar = 0;
 std::string g_oobIp = "";
 uint16_t g_oobPort = 9981;
@@ -25,11 +28,16 @@ bool g_enableTls = true;
 CipherSuite g_cipherSuite = AES_GCM_128;
 std::string g_envCertPath = "TLS_CERT_PATH";
 std::string g_certPath = "";
+std::vector<char> g_replyData;
 
 ock::hcom::SubscriberService *g_subscriberService = nullptr;
 ock::hcom::NetRef<ock::hcom::Subscriber> g_subScriber = nullptr;
 void BrokenSubscriber(const UBSHcomNetEndpointPtr &ep)
 {
+    if (ep == nullptr) {
+        NN_LOG_ERROR("Broken endpoint is nullptr.");
+        return;
+    }
     std::string ip;
     uint16_t port;
     ep->GetPeerIpPort(ip, port);
@@ -46,15 +54,20 @@ int ReceivedRequest(UBSHcomServiceContext &context)
 {
     auto subCtx = dynamic_cast<SubscriberContext *>(&context);
     if (subCtx == nullptr) {
+        NN_LOG_ERROR("Invalid subscriber context.");
+        return -1;
+    }
+    if (g_replyData.empty()) {
+        NN_LOG_ERROR("Reply data is not initialized.");
         return -1;
     }
 
-    char data[g_dataSize];
-    if (memset_s(data, sizeof(data), 'A', g_dataSize) != 0) {
-        return -1;
+    MultiRequest req(static_cast<void *>(g_replyData.data()), static_cast<uint32_t>(g_replyData.size()));
+    auto result = subCtx->Reply(req);
+    if (result != ock::hcom::SER_OK) {
+        NN_LOG_ERROR("Failed to reply multicast request, result " << result);
+        return result;
     }
-    MultiRequest req(static_cast<void *>(data), g_dataSize);
-    subCtx->Reply(req);
 
     return 0;
 }
@@ -105,7 +118,7 @@ bool CACallback(const std::string &name, std::string &caPath, std::string &crlPa
 bool CreateSubscriberService()
 {
     ock::hcom::MulticastServiceOptions options;
-    options.maxSendRecvDataSize = 4096;
+    options.maxSendRecvDataSize = MAX_DATA_SIZE;
     options.workerGroupMode = ock::hcom::NET_BUSY_POLLING;
     options.workerGroupCpuIdsRange = std::make_pair(g_asyncWorkerCpuId, g_asyncWorkerCpuId);
     options.workerGroupId = 1;
@@ -160,6 +173,10 @@ bool StartSubscriberService()
 
 bool CreateSubscriber()
 {
+    if (g_subscriberService == nullptr) {
+        NN_LOG_ERROR("SubscriberService is nullptr.");
+        return false;
+    }
     std::string url = "tcp://" + g_oobIp + ":" + std::to_string(g_oobPort);
     if (g_subscriberService->CreateSubscriber(url, g_subScriber) == ock::hcom::SER_OK) {
         NN_LOG_INFO("CreateSubscriber Success!");
@@ -198,17 +215,23 @@ int ValidateTlsCert()
 
 void Test()
 {
-    int ret;
     while (true) {
-        g_userChar = getchar();
+        int userChar = getchar();
+        if (userChar == EOF) {
+            return;
+        }
+        g_userChar = userChar;
 
-        switch (g_userChar) {
+        switch (userChar) {
             case 'c':
+                if (g_subScriber == nullptr) {
+                    NN_LOG_ERROR("Subscriber is nullptr.");
+                    continue;
+                }
                 NN_LOG_INFO("Begin to close Subscriber");
                 g_subScriber->Close();
                 continue;
             case 'q':
-                g_subscriberService->Stop();
                 return;
             default:
                 NN_LOG_INFO("input c:close subscriber, q mean quit");
@@ -217,13 +240,29 @@ void Test()
     }
 }
 
+void DestroySubscriberAndService()
+{
+    if (g_subscriberService == nullptr) {
+        return;
+    }
+    g_subscriberService->DestroySubscriber(g_subScriber);
+    g_subscriberService->Stop();
+    ock::hcom::SubscriberService::Destroy("Subscriber");
+    g_subscriberService = nullptr;
+}
+
 int main(int argc, char *argv[])
 {
     struct option options[] = {
-        {"ip", required_argument, nullptr, 'i'},          {"port", required_argument, nullptr, 'p'},
-        {"driver", required_argument, nullptr, 'd'},      {"size", required_argument, nullptr, 's'},
-        {"cpuId", required_argument, nullptr, 'c'},       {"TLS enabled", required_argument, nullptr, 'T'},
-        {"cipherSuite", required_argument, nullptr, 'C'}, {nullptr, 0, nullptr, 0},
+        {"ip", required_argument, nullptr, 'i'},
+        {"port", required_argument, nullptr, 'p'},
+        {"driver", required_argument, nullptr, 'd'},
+        {"size", required_argument, nullptr, 's'},
+        {"cpuId", required_argument, nullptr, 'c'},
+        {"serverWkrGroupNo", required_argument, nullptr, 'g'},
+        {"TLS enabled", required_argument, nullptr, 'T'},
+        {"cipherSuite", required_argument, nullptr, 'C'},
+        {nullptr, 0, nullptr, 0},
     };
 
     const char *usage =
@@ -275,20 +314,23 @@ int main(int argc, char *argv[])
         }
     }
 
-    if (g_enableTls) {
-        if (ValidateTlsCert() != 0) {
-            return 0;
-        }
+    if (g_enableTls && ValidateTlsCert() != 0) {
+        return 1;
     }
+    if (g_dataSize <= 0 || g_dataSize > MAX_DATA_SIZE) {
+        NN_LOG_ERROR("Invalid data size " << g_dataSize << ", must range in [1, " << MAX_DATA_SIZE << "]");
+        return 1;
+    }
+    g_replyData.assign(static_cast<size_t>(g_dataSize), 'A');
 
-    CreateSubscriberService();
-    StartSubscriberService();
-    CreateSubscriber();
+    if (!CreateSubscriberService() || !StartSubscriberService() || !CreateSubscriber()) {
+        NN_LOG_ERROR("Failed to initialize subscriber.");
+        DestroySubscriberAndService();
+        return 1;
+    }
 
     Test();
 
-    g_subscriberService->DestroySubscriber(g_subScriber);
-    ock::hcom::SubscriberService::Destroy("Subscriber");
-
+    DestroySubscriberAndService();
     return 0;
 }

@@ -31,7 +31,7 @@ int g_userChar = 0;
 uint64_t g_startTime = 0;
 uint64_t g_finishTime = 0;
 int g_pingCount = 500;
-bool g_isBroken = false;
+std::atomic<bool> g_isBroken{false};
 PublisherService *g_publisherService = nullptr;
 NetRef<ock::hcom::Publisher> g_publisher = nullptr;
 std::atomic<bool> g_isCbDone{false};
@@ -66,10 +66,19 @@ bool NewSubscriptionCallBack(ock::hcom::SubscriptionInfoPtr &info)
 
 void PublisherSubscriberEpBroken(const ock::hcom::UBSHcomNetEndpointPtr &ep)
 {
+    if (ep == nullptr) {
+        return;
+    }
     NN_LOG_INFO("publisher ep broken id " << ep->Id());
-    auto info = g_publisher->GetSubscribeByEpId(ep->Id());
-    g_publisher->DelSubscription(info);
-    g_isBroken = true;
+    if (g_publisher == nullptr) {
+        NN_LOG_WARN("publisher already destroyed, skip ep broken handling");
+    } else {
+        auto info = g_publisher->GetSubscribeByEpId(ep->Id());
+        if (info.Get() != nullptr) {
+            g_publisher->DelSubscription(info);
+        }
+    }
+    g_isBroken.store(true);
 }
 
 static int DefaultNewEp(const std::string &ipPort, const ock::hcom::UBSHcomNetEndpointPtr &ep,
@@ -150,7 +159,10 @@ bool CreatePublisherService()
     std::string url = "tcp://" + g_oobIp + ":" + std::to_string(g_oobPort);
 
     g_publisherService->GetConfig().SetDeviceIpMask({g_ipSeg});
-    g_publisherService->Bind(url, NewSubscriptionCallBack, -1);
+    if (g_publisherService->Bind(url, NewSubscriptionCallBack, -1) != ock::hcom::SER_OK) {
+        NN_LOG_ERROR("Failed to bind publisher service with url " << url);
+        return false;
+    }
     g_publisherService->RegisterBrokenHandler(PublisherSubscriberEpBroken);
 
     if (g_enableTls) {
@@ -184,9 +196,14 @@ bool StartPublisherService()
 
 bool CreatePublisher()
 {
+    if (g_publisherService == nullptr) {
+        NN_LOG_ERROR("PublisherService is nullptr.");
+        return false;
+    }
     if (g_publisherService->CreatePublisher(g_publisher) == ock::hcom::SER_OK) {
         return true;
     }
+    NN_LOG_ERROR("Failed to create publisher.");
     return false;
 }
 
@@ -258,10 +275,10 @@ void RunInThread(int coreId)
         case '0':
             for (int32_t i = 0; i < g_pingCount; i++) {
                 MultiCast();
-                while (!g_isCbDone.load() && !g_isBroken) {}
+                while (!g_isCbDone.load() && !g_isBroken.load()) {}
                 g_isCbDone.store(false);
-                if (g_isBroken) {
-                    g_isBroken = false;
+                if (g_isBroken.load()) {
+                    g_isBroken.store(false);
                     return;
                 }
             }
@@ -350,31 +367,61 @@ int ValidateTlsCert()
     return 0;
 }
 
-void RegisterMem()
+bool RegisterMem()
 {
+    if (g_publisherService == nullptr) {
+        NN_LOG_ERROR("PublisherService is nullptr.");
+        return false;
+    }
+
     UBSHcomNetMemoryRegionPtr mr;
-    g_publisherService->RegisterMemoryRegion(g_dataSize, mr);
+    auto ret = g_publisherService->RegisterMemoryRegion(g_dataSize, mr);
+    if (ret != ock::hcom::SER_OK || mr.Get() == nullptr) {
+        NN_LOG_ERROR("Failed to register memory region, ret " << ret << ", size " << g_dataSize);
+        return false;
+    }
+
     g_localMrInfo.lAddress = mr->GetAddress();
     g_localMrInfo.lKey = mr->GetLKey();
     g_localMrInfo.size = g_dataSize;
+    return true;
 }
 
-void MultiCastTest()
+void DestroyPublisherService()
+{
+    if (g_publisherService == nullptr) {
+        return;
+    }
+    // Destroy the service first: Stop() joins the sock worker threads, and those
+    // threads may still invoke the broken/new-subscription callbacks while unloading.
+    // g_publisher must stay valid until all workers have exited.
+    ock::hcom::PublisherService::Destroy("Publisher");
+    g_publisherService = nullptr;
+    // All worker threads are gone now, so it is safe to release the caller's handle.
+    g_publisher.Set(nullptr);
+}
+
+bool MultiCastTest()
 {
     if (g_enableTls) {
         if (ValidateTlsCert() != 0) {
-            return;
+            return false;
         }
     }
-    CreatePublisherService();
-    StartPublisherService();
-    CreatePublisher();
+    if (!CreatePublisherService() || !StartPublisherService() || !CreatePublisher()) {
+        NN_LOG_ERROR("Failed to initialize publisher.");
+        DestroyPublisherService();
+        return false;
+    }
+    if (!RegisterMem()) {
+        DestroyPublisherService();
+        return false;
+    }
 
-    RegisterMem();
     Test();
 
-    g_publisherService->DestroyPublisher(g_publisher);
-    ock::hcom::PublisherService::Destroy("Publisher");
+    DestroyPublisherService();
+    return true;
 }
 
 int main(int argc, char *argv[])
@@ -460,7 +507,9 @@ int main(int argc, char *argv[])
         }
     }
 
-    MultiCastTest();
+    if (!MultiCastTest()) {
+        return 1;
+    }
     getchar();
 
     return 0;
