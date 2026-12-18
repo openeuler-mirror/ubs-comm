@@ -306,3 +306,38 @@ TEST_F(UrmaIoBufPoolTest, DeregisterMemCoversBoundsNullFailureAndSuccess)
     EXPECT_EQ(UBS_OK, pool_.deregister_mem(contextPool, pool_.local_start_addr_, SIZE_1M));
     EXPECT_EQ(2U, g_unregisterCalls);
 }
+
+TEST_F(UrmaIoBufPoolTest, RemoteAddressBelowPoolBaseRejectedBeforeIndexConversion)
+{
+    pool_.target_segments_.local_target_segs_[ctx_->Id()] = {&g_targetSeg, nullptr};
+    const uintptr_t base = pool_.local_start_addr_;
+
+    /* 低于池基址的地址 (含 0 与 base-1): 无符号偏移回绕后仍必须被拒绝, 不得别名到块 0 */
+    EXPECT_EQ(nullptr, pool_.get_local_target_seg(ctx_, 0));
+    EXPECT_EQ(nullptr, pool_.get_local_target_seg(ctx_, base - 1));
+    EXPECT_EQ(nullptr, pool_.get_local_target_seg(ctx_, base - SIZE_1M));
+    EXPECT_EQ(nullptr, pool_.get_local_target_seg(ctx_, base - 2 * SIZE_1M));
+
+    pool_.options_.block_size_mb = 2;
+    EXPECT_EQ(nullptr, pool_.get_local_target_seg(ctx_, base - 1));
+    EXPECT_EQ(nullptr, pool_.get_local_target_seg(ctx_, base - SIZE_1M));
+    EXPECT_EQ(&g_targetSeg, pool_.get_local_target_seg(ctx_, base)); /* 基址本身仍是合法命中 */
+}
+
+TEST_F(UrmaIoBufPoolTest, GetRemoteTargetSegHandlesNullUnsetBoundsAndHit)
+{
+    constexpr uint32_t blockCount = static_cast<uint32_t>(SIZE_1G / SIZE_1M); /* 1GB / 1MB */
+    auto &segs = pool_.target_segments_.local_target_segs_[ctx_->Id()];
+    segs.assign(blockCount, nullptr);
+    segs[0] = &g_targetSeg;
+    segs[blockCount - 1] = &g_targetSeg;
+    const uintptr_t base = pool_.local_start_addr_;
+
+    UrmaContextPtr nullCtx;
+    EXPECT_EQ(nullptr, pool_.get_local_target_seg(nullCtx, base));      /* 空 context */
+    EXPECT_EQ(nullptr, pool_.get_local_target_seg(otherCtx_, base));    /* context 未注册任何段 */
+    EXPECT_EQ(&g_targetSeg, pool_.get_local_target_seg(ctx_, base));    /* 首块命中 */
+    EXPECT_EQ(&g_targetSeg, pool_.get_local_target_seg(ctx_, base + (blockCount - 1) * SIZE_1M)); /* 末块命中 */
+    EXPECT_EQ(nullptr, pool_.get_local_target_seg(ctx_, base + SIZE_1M)); /* 范围内但未注册 */
+    EXPECT_EQ(nullptr, pool_.get_local_target_seg(ctx_, base + blockCount * SIZE_1M)); /* 上界 (含) */
+}

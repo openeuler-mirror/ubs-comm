@@ -320,3 +320,154 @@ TEST_F(UrmaContextPoolTest, SettingLoadEnvAppliesAllUrmaOptions)
         }
     }
 }
+
+TEST_F(UrmaContextPoolTest, NonZeroChipIdAppliedBeforeAffinitySort)
+{
+    UrmaContextPool pool;
+    /* 本端 chip id 非零：亲和设备名为 udmac1，候选同时覆盖 udmac0 / udmac1 两个 chip */
+    pool.physical_cpu_id_ = 1;
+    pool.contexts_[{"udmac0", 1}] = context1_;
+    pool.contexts_[{"udmac0", 2}] = context2_;
+    pool.contexts_[{"udmac1", 1}] = context3_;
+    pool.contexts_[{"udmac1", 2}] = context4_;
+
+    pool.InitSortedContexts();
+
+    std::vector<UrmaContextPtr> sorted = pool.SortedContexts();
+    ASSERT_EQ(4u, sorted.size());
+    /* 本 chip 设备整体前置于异 chip 设备，组内保持 (dev, eid) 的 map 序 */
+    EXPECT_EQ(context3_.Get(), sorted[0].Get());
+    EXPECT_EQ(context4_.Get(), sorted[1].Get());
+    EXPECT_EQ(context1_.Get(), sorted[2].Get());
+    EXPECT_EQ(context2_.Get(), sorted[3].Get());
+    EXPECT_TRUE(context3_->IsAffinity());
+    EXPECT_TRUE(context4_->IsAffinity());
+    EXPECT_FALSE(context1_->IsAffinity());
+    EXPECT_FALSE(context2_->IsAffinity());
+}
+
+TEST_F(UrmaContextPoolTest, HeterogeneousOrdinalsMatchHealthByEid)
+{
+    /* 本端以 udmac0 优先、对端以 udmac1 优先：同一组 (dev, eid) 在两端的序号不同 */
+    UrmaContextPool local;
+    local.physical_cpu_id_ = 0;
+    local.contexts_[{"udmac0", 1}] = context1_;
+    local.contexts_[{"udmac0", 2}] = context2_;
+    local.contexts_[{"udmac1", 1}] = context3_;
+    local.contexts_[{"udmac1", 2}] = context4_;
+    local.InitSortedContexts();
+    UrmaContextPool peer;
+    peer.contexts_[{"udmac0", 1}] = context1_;
+    peer.contexts_[{"udmac0", 2}] = context2_;
+    peer.contexts_[{"udmac1", 1}] = context3_;
+    peer.contexts_[{"udmac1", 2}] = context4_;
+    /* GetContext 要求池已完成 Init；Init 会按 /proc 重算 cpu id，需在其后重新指定本端 chip 并排序 */
+    ASSERT_EQ(UBS_OK, peer.Init());
+    peer.physical_cpu_id_ = 1;
+    peer.InitSortedContexts();
+    context2_->RecordPortError(1);
+
+    std::vector<UrmaContextPtr> localSorted = local.SortedContexts();
+    std::vector<UrmaContextPtr> peerSorted = peer.SortedContexts();
+    ASSERT_EQ(4u, localSorted.size());
+    ASSERT_EQ(4u, peerSorted.size());
+    /* udmac0/eid2 在本端序号 1、对端序号 3：坏口状态随 (dev, eid) 走，不随序号走 */
+    EXPECT_EQ(context2_.Get(), localSorted[1].Get());
+    EXPECT_EQ(context2_.Get(), peerSorted[3].Get());
+    EXPECT_TRUE(localSorted[1]->IsBadPort());
+    EXPECT_TRUE(peerSorted[3]->IsBadPort());
+    /* 占用对方序号的另一个口不得继承坏口状态 */
+    EXPECT_EQ(context4_.Get(), localSorted[3].Get());
+    EXPECT_EQ(context4_.Get(), peerSorted[1].Get());
+    EXPECT_FALSE(localSorted[3]->IsBadPort());
+    EXPECT_FALSE(peerSorted[1]->IsBadPort());
+
+    UrmaContextPtr byEid;
+    ASSERT_EQ(UBS_OK, peer.GetContext("udmac0", 2, byEid));
+    EXPECT_EQ(context2_.Get(), byEid.Get());
+    EXPECT_TRUE(byEid->IsBadPort());
+}
+
+TEST_F(UrmaContextPoolTest, SelectContextHandlesHealthPolicyAndIndex)
+{
+    UrmaContextPool pool;
+    pool.physical_cpu_id_ = 0;
+    pool.contexts_by_index_[6] = context1_;
+    pool.contexts_by_index_[7] = context2_;
+    int32_t pathId = 0;
+    int32_t activeIndex = -1;
+    PathSelectStats stats;
+
+    /* 健康策略（对端冷却掩码）为空：两个健康口轮询返回，path 与 index 成对 */
+    EXPECT_EQ(context1_.Get(), pool.SelectPath(0, 0, &pathId, &activeIndex, &stats).Get());
+    EXPECT_EQ(1, pathId);
+    EXPECT_EQ(6, activeIndex);
+    EXPECT_EQ(0u, stats.skipped_by_mask);
+    EXPECT_EQ(context2_.Get(), pool.SelectPath(0, 0, &pathId, &activeIndex).Get());
+    EXPECT_EQ(2, pathId);
+    EXPECT_EQ(7, activeIndex);
+
+    /* 掩掉 path 1：只返回 path 2，并统计被掩掉的口 */
+    EXPECT_EQ(context2_.Get(), pool.SelectPath(0x01, 0, &pathId, &activeIndex, &stats).Get());
+    EXPECT_EQ(2, pathId);
+    EXPECT_EQ(7, activeIndex);
+    EXPECT_EQ(1u, stats.skipped_by_mask);
+
+    /* 按下标取口：协商得到的 active index 直接映射到对应 context，越界返回空 */
+    EXPECT_EQ(context1_.Get(), pool.ContextByActiveIndex(6).Get());
+    EXPECT_EQ(context2_.Get(), pool.ContextByActiveIndex(7).Get());
+    EXPECT_EQ(nullptr, pool.ContextByActiveIndex(8).Get());
+    EXPECT_EQ(nullptr, pool.ContextByActiveIndex(-1).Get());
+}
+
+TEST_F(UrmaContextPoolTest, InitSortedContextsUsesDifferentChipWhenAffinityListEmpty)
+{
+    UrmaContextPool pool;
+    /* 本端 chip id 对应的设备不存在：亲和候选为空，全部落入异 chip 候选表 */
+    pool.physical_cpu_id_ = 7;
+    pool.contexts_[{"udmac0", 1}] = context1_;
+    pool.contexts_[{"udmac0", 2}] = context2_;
+    pool.contexts_[{"udmac1", 1}] = context3_;
+    pool.contexts_[{"udmac1", 2}] = context4_;
+
+    pool.InitSortedContexts(); /* 亲和表为空时不得对空表取模（SIGFPE） */
+
+    EXPECT_EQ(0u, pool.select_point_same_);
+    EXPECT_EQ(0u, pool.select_point_cross_);
+    std::vector<UrmaContextPtr> sorted = pool.SortedContexts();
+    ASSERT_EQ(4u, sorted.size());
+    EXPECT_EQ(context1_.Get(), sorted[0].Get());
+    EXPECT_EQ(context4_.Get(), sorted[3].Get());
+    for (const UrmaContextPtr &ctx : sorted) {
+        EXPECT_FALSE(ctx->IsAffinity());
+    }
+
+    /* Path topology only defines supported physical CPU pairs.  An out-of-model
+     * CPU id must fail safely; this regression is about avoiding empty-list modulo,
+     * not inventing a path for an unknown topology. */
+    pool.contexts_by_index_[6] = context3_;
+    int32_t pathId = 0;
+    int32_t activeIndex = -1;
+    EXPECT_EQ(nullptr, pool.SelectPath(0, 0, &pathId, &activeIndex).Get());
+    EXPECT_EQ(-1, activeIndex);
+}
+
+TEST_F(UrmaContextPoolTest, InitSortedContextsRejectsAllCandidatesFiltered)
+{
+    /* Empty hardware discovery is a valid initialized state: callers can choose
+     * TCP fallback, while SelectPath reports no usable URMA context. */
+    UrmaContextPool empty;
+    EXPECT_EQ(UBS_OK, empty.Init());
+    EXPECT_TRUE(empty.inited_);
+    EXPECT_TRUE(empty.SortedContexts().empty());
+
+    /* 候选全部被过滤（空指针 context）：排序结果为空，且选路得不到可用口 */
+    UrmaContextPool filtered;
+    filtered.contexts_[{"udmac0", 1}] = nullptr;
+    filtered.contexts_[{"udmac1", 1}] = nullptr;
+    filtered.InitSortedContexts();
+    EXPECT_TRUE(filtered.SortedContexts().empty());
+    int32_t pathId = 0;
+    int32_t activeIndex = -1;
+    EXPECT_EQ(nullptr, filtered.SelectPath(0, 0, &pathId, &activeIndex).Get());
+}

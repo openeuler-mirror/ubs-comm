@@ -762,3 +762,70 @@ TEST_F(UrmaSockContinuousBufTest, WrapOrphanIdleHeadKeepsPendingWindowWalkAligne
     EXPECT_EQ(static_cast<uintptr_t>(0), wild_ctx) << "walk stopped at pos=" << pos;
     EXPECT_EQ(alloc_tail, pos) << "walk must land exactly on alloc_tail";
 }
+
+/* Post-failure releases (DeferRelease: lock-protected queue) racing with CQE releases (Release:
+ * drains that queue first, then reclaims) must keep the ring accounting exact: every range is
+ * handed to the reclaimer exactly once per round and the ring is completely free again afterwards.
+ * The start gate makes the two production release producers concurrent instead of relying on a
+ * favorable scheduler interleaving. */
+TEST_F(UrmaSockRingBufTest, PostFailureAndCqeReleaseAreSerialized)
+{
+    constexpr int kRounds = 128;
+    constexpr int kChunks = 4;
+    constexpr uint64_t kCapacity = kChunks * TEST_CHUNK;
+    memset(g_continuous_mem, 0, kCapacity);
+    auto *ring = new UrmaSockRingBuf(kCapacity);
+    UrmaSockContinuousBuf buf(ring, reinterpret_cast<uintptr_t>(g_continuous_mem));
+
+    std::atomic<int> postFailReclaims[kChunks];
+    std::atomic<int> cqeReclaims[kChunks];
+    for (int k = 0; k < kChunks; ++k) {
+        postFailReclaims[k].store(0);
+        cqeReclaims[k].store(0);
+    }
+
+    for (int round = 0; round < kRounds; ++round) {
+        uint64_t offsets[kChunks] = {};
+        for (int k = 0; k < kChunks; ++k) {
+            ASSERT_TRUE(buf.Allocate(TEST_CHUNK, offsets[k])) << "round=" << round << " chunk=" << k;
+        }
+        ASSERT_EQ(0U, buf.Available()) << "round=" << round;
+
+        std::atomic<uint32_t> ready{0};
+        std::atomic<bool> start{false};
+        auto waitForPeer = [&]() {
+            ready.fetch_add(1, std::memory_order_release);
+            while (!start.load(std::memory_order_acquire)) {
+                std::this_thread::yield();
+            }
+        };
+
+        /* neighbouring ranges: the post-failure thread defers chunks 0/2, the CQE thread releases 1/3 */
+        std::thread postFailure([&]() {
+            waitForPeer();
+            for (int k = 0; k < kChunks; k += 2) {
+                buf.DeferRelease(offsets[k], TEST_CHUNK);
+                postFailReclaims[k].fetch_add(1);
+            }
+        });
+        std::thread cqe([&]() {
+            waitForPeer();
+            for (int k = 1; k < kChunks; k += 2) {
+                buf.Release(offsets[k], TEST_CHUNK);
+                cqeReclaims[k].fetch_add(1);
+            }
+        });
+        while (ready.load(std::memory_order_acquire) != 2) {
+            std::this_thread::yield();
+        }
+        start.store(true, std::memory_order_release);
+        postFailure.join();
+        cqe.join();
+        buf.FlushDeferredReleases();
+        ASSERT_EQ(kCapacity, buf.Available()) << "round=" << round;
+    }
+
+    for (int k = 0; k < kChunks; ++k) {
+        EXPECT_EQ(kRounds, postFailReclaims[k].load() + cqeReclaims[k].load());
+    }
+}

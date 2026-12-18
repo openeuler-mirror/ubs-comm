@@ -492,6 +492,7 @@ TEST_F(UrmaSocketTest, ReleasePendingTxMsgsReclaimsPendingBlockRefsAndSkipsSenti
     auto ringBuf = MakeRef<UrmaSockRingBuf>(TEST_CAPACITY);
     AttachSendBuf(&sock, RefConvert<UrmaSockRingBuf, UrmaSockBuf>(ringBuf).Get(),
                   reinterpret_cast<uintptr_t>(g_mock_buf));
+    sock.conn_buf_size_ = TEST_CAPACITY;
 
     Block block(nullptr, 0, 2); /* 2 initial refs: 1 held by sender + 1 by the in-flight slot */
     auto *refs = new std::vector<BlockRef>(1);
@@ -522,7 +523,23 @@ TEST_F(UrmaSocketTest, ReleasePendingTxMsgsReclaimsPendingBlockRefsAndSkipsSenti
 
     sock.ReleasePendingTxMsgs();
     EXPECT_EQ(1, block.nshared.load()); /* in-flight block_refs returned and deleted */
+    EXPECT_EQ(0U, UnpackUserCtx(dataHead->ms_ctx));
     /* The fallback only reclaims block_refs; slot accounting is not released per slot */
+    EXPECT_EQ(TEST_CAPACITY - 3 * TEST_CHUNK, sock.send_buf_->Available());
+
+    /* An ACK may be delivered after the disconnect fallback has already returned the
+     * block refs.  The fallback clears user_ctx, so this late ACK must be a no-op:
+     * neither the ring nor the refcount may be released a second time. */
+    WriteImmData lateAck{POST_WRITE,
+                         static_cast<uint32_t>(dataOffset / UrmaSetting::URMA_SND_BUFF_ALLOC_UNIT)};
+    lateAck.ubsocket.seq = 3;
+    sock.HandlePostWrite(lateAck);
+    EXPECT_EQ(1, block.nshared.load());
+    EXPECT_EQ(TEST_CAPACITY - 3 * TEST_CHUNK, sock.send_buf_->Available());
+
+    /* Re-entering the disconnect fallback has the same idempotency requirement. */
+    sock.ReleasePendingTxMsgs();
+    EXPECT_EQ(1, block.nshared.load());
     EXPECT_EQ(TEST_CAPACITY - 3 * TEST_CHUNK, sock.send_buf_->Available());
 }
 
@@ -2390,4 +2407,289 @@ TEST_F(UrmaSocketTest, Shutdown_WrThenRd_MergesLocalState)
     EXPECT_EQ(1, g_postSendWrCalls);
 
     DestroyCloseEnv(env);
+}
+
+namespace {
+/* Counts the reclaimer's Release calls so ack paths can be checked for lost or double releases. */
+class CountingRingBuf : public UrmaSockRingBuf {
+public:
+    uint32_t releaseCount = 0;
+
+    explicit CountingRingBuf(uint64_t capacity) : UrmaSockRingBuf(capacity) {}
+
+    void Release(uint64_t offset, uint64_t size) noexcept override
+    {
+        releaseCount++;
+        UrmaSockRingBuf::Release(offset, size);
+    }
+};
+} // namespace
+
+/* WRITE_IN_BAND whose offset is inside the ring but leaves no room for the fixed head: the frame
+ * must be dropped before its head is read, so nothing is delivered and readability is not signalled. */
+TEST_F(UrmaSocketTest, WriteInBandOffsetLeavesShortHeaderRejectedBeforeRead)
+{
+    auto env = MakeBoundCloseEnv(false);
+    constexpr uint64_t ringSize = CloseTestEnv::SEND_BUF_SIZE;
+    env.sock->conn_buf_size_ = static_cast<uint32_t>(ringSize + 8);
+    env.sock->recv_buf_addr_ = reinterpret_cast<uintptr_t>(g_mock_buf);
+    auto *beyond = reinterpret_cast<UrmaMessageHead *>(g_mock_buf + ringSize);
+    beyond->sequence_no = 7;
+    beyond->message_size = TEST_CHUNK;
+    beyond->user_ctx = URMA_INLINE_USER_CTX_SENTINEL;
+
+    const auto savedMode = UrmaSetting::UBS_EPOLL_MODE;
+    UrmaSetting::UBS_EPOLL_MODE = POLLER;
+    UrmaRxOps rxOps(TEST_FD, 0, MakeSlotQueue());
+    UrmaSetting::UBS_EPOLL_MODE = savedMode;
+    env.sock->rx_.rx_ops_ = &rxOps;
+    MOCKER_CPP(&UrmaRxOps::ProcessDataReached).expects(never());
+    g_eventfd_write_count = 0;
+    MOCKER(::eventfd_write).stubs().will(invoke(MockEventfdWriteCounting));
+
+    const uint32_t units = static_cast<uint32_t>(ringSize / UrmaSetting::URMA_SND_BUFF_ALLOC_UNIT);
+    env.sock->HandleRecvCqe(WriteImmData{WRITE_IN_BAND, units});
+
+    EXPECT_EQ(0, g_eventfd_write_count);
+    EXPECT_FALSE(env.sock->socket_readable_ready_.load());
+    EXPECT_EQ(0u, env.sock->GetReachEpollEvents());
+    EXPECT_EQ(URMA_INLINE_USER_CTX_SENTINEL, static_cast<uintptr_t>(beyond->user_ctx));
+    GlobalMockObject::verify();
+    env.sock->rx_.rx_ops_ = nullptr;
+    DestroyCloseEnv(env);
+}
+
+/* POST_WRITE ack for an offset without a pending send record (user_ctx == 0): the ack is dropped
+ * without releasing ring memory and without dereferencing the absent block_refs. */
+TEST_F(UrmaSocketTest, PostWriteAckForInactiveOffsetRejectedWithoutRelease)
+{
+    MOCKER(eventfd_write).stubs().will(returnValue(0));
+    UrmaSocket sock(TEST_FD);
+    sock.event_fd_ = 8;
+    sock.conn_buf_size_ = TEST_CAPACITY;
+    memset(g_mock_buf, 0, TEST_CAPACITY);
+    auto *ring = new CountingRingBuf(TEST_CAPACITY);
+    AttachSendBuf(&sock, ring, reinterpret_cast<uintptr_t>(g_mock_buf));
+
+    uint64_t offset = UINT64_MAX;
+    ASSERT_TRUE(sock.send_buf_->Allocate(TEST_CHUNK, offset));
+    auto *head = reinterpret_cast<UrmaMessageHead *>(sock.send_buf_addr_ + offset);
+    head->sequence_no = 42;
+    head->message_size = TEST_CHUNK;
+    head->user_ctx = 0; /* idle slot: nothing in flight for this offset */
+
+    WriteImmData ack{POST_WRITE, static_cast<uint32_t>(offset / UrmaSetting::URMA_SND_BUFF_ALLOC_UNIT)};
+    ack.ubsocket.seq = 42;
+    sock.HandlePostWrite(ack);
+    const uint32_t idleUnits = static_cast<uint32_t>(TEST_CAPACITY / UrmaSetting::URMA_SND_BUFF_ALLOC_UNIT - 1);
+    WriteImmData neverUsed{POST_WRITE, idleUnits};
+    neverUsed.ubsocket.seq = 42;
+    sock.HandlePostWrite(neverUsed);
+
+    EXPECT_EQ(0U, ring->releaseCount);
+    EXPECT_EQ(TEST_CAPACITY - TEST_CHUNK, sock.send_buf_->Available());
+    EXPECT_EQ(0U, static_cast<uintptr_t>(head->user_ctx));
+    GlobalMockObject::verify();
+}
+
+/* The same POST_WRITE ack delivered three times: the tracked allocation is released exactly once
+ * and the descriptor block's refcount is dropped exactly once. */
+TEST_F(UrmaSocketTest, DuplicateAckReleasesTrackedAllocationExactlyOnce)
+{
+    MOCKER(eventfd_write).stubs().will(returnValue(0));
+    UrmaSocket sock(TEST_FD);
+    sock.event_fd_ = 8;
+    sock.conn_buf_size_ = TEST_CAPACITY;
+    auto *ring = new CountingRingBuf(TEST_CAPACITY);
+    AttachSendBuf(&sock, ring, reinterpret_cast<uintptr_t>(g_mock_buf));
+
+    Block block(nullptr, 0, 2);
+    auto *refs = new std::vector<BlockRef>(1);
+    refs->front().block = &block;
+    memset(g_mock_buf, 0, TEST_CAPACITY);
+    uint64_t offset = UINT64_MAX;
+    ASSERT_TRUE(sock.send_buf_->Allocate(TEST_CHUNK, offset));
+    constexpr uint64_t kSeq = 42;
+    auto *head = reinterpret_cast<UrmaMessageHead *>(sock.send_buf_addr_ + offset);
+    head->sequence_no = kSeq;
+    head->message_size = TEST_CHUNK;
+    head->user_ctx = reinterpret_cast<uintptr_t>(refs);
+
+    WriteImmData ack{POST_WRITE, static_cast<uint32_t>(offset / UrmaSetting::URMA_SND_BUFF_ALLOC_UNIT)};
+    ack.ubsocket.seq = kSeq;
+    sock.HandlePostWrite(ack);
+    EXPECT_EQ(1U, ring->releaseCount);
+    EXPECT_EQ(1, block.nshared.load());
+    sock.HandlePostWrite(ack);
+    sock.HandlePostWrite(ack);
+
+    EXPECT_EQ(1U, ring->releaseCount);
+    EXPECT_EQ(1, block.nshared.load());
+    EXPECT_EQ(TEST_CAPACITY, sock.send_buf_->Available());
+    GlobalMockObject::verify();
+}
+
+/* PRE_WRITE whose first descriptor fits in the receive window but whose descriptor table crosses
+ * the ring end: rejected before any block allocation, read-WR build or post. */
+TEST_F(UrmaSocketTest, HandlePreWriteRejectsDescriptorSpanOutsideReceiveBuffer)
+{
+    auto sock = MakeRef<UrmaSocket>(TEST_FD);
+    memset(g_mock_buf, 0, CloseTestEnv::SEND_BUF_SIZE);
+    constexpr uint64_t allocUnit = UrmaSetting::URMA_SND_BUFF_ALLOC_UNIT;
+    constexpr uint32_t units = 63;
+    sock->recv_buf_addr_ = reinterpret_cast<uintptr_t>(g_mock_buf);
+    sock->conn_buf_size_ =
+        static_cast<uint32_t>(units * allocUnit + sizeof(UrmaMessageHead) + sizeof(PageBufferInMessage));
+    auto *msg = reinterpret_cast<UrmaCtrlMessage *>(g_mock_buf + units * allocUnit);
+    msg->head.sequence_no = 1;
+    msg->head.opcode = static_cast<uint64_t>(PRE_WRITE);
+    msg->head.data_count = 2;
+    msg->head.message_size = static_cast<uint16_t>(4 * sizeof(PageBufferInMessage));
+    auto *pages = reinterpret_cast<PageBufferInMessage *>(msg + 1);
+    pages[0] = {0x1000, 4096};
+    pages[1] = {0x2000, 4096};
+
+    const auto savedMode = UrmaSetting::UBS_EPOLL_MODE;
+    UrmaSetting::UBS_EPOLL_MODE = POLLER;
+    UrmaRxOps rxOps(TEST_FD, 0, MakeSlotQueue());
+    UrmaSetting::UBS_EPOLL_MODE = savedMode;
+    sock->rx_.rx_ops_ = &rxOps;
+    g_postSendWrCalls = 0;
+    UrmaApi::urma_post_jetty_send_wr_ptr = MockPostSendWrCapture;
+    MOCKER_CPP(&UrmaRxOps::AllocBlocksForReq).expects(never());
+    MOCKER_CPP(&UrmaRxOps::BuildReadWrs).expects(never());
+
+    sock->HandleRecvCqe(WriteImmData{PRE_WRITE, units});
+
+    EXPECT_EQ(0, g_postSendWrCalls);
+    EXPECT_FALSE(sock->socket_readable_ready_.load());
+    GlobalMockObject::verify();
+    sock->rx_.rx_ops_ = nullptr;
+    UrmaApi::urma_post_jetty_send_wr_ptr = MockUrmaPostSendWrSuccess;
+}
+
+/* Every opcode that indexes the conn-buffer ring must drop an imm whose offset falls outside the
+ * ring before touching memory, in both conn-buffer modes. */
+TEST_F(UrmaSocketTest, HandleRecvCqeRejectsOffsetOutsideOpcodeRing)
+{
+    const IOOpcode opcodes[] = {PRE_WRITE, POST_WRITE, WRITE_IN_BAND, WRITE_IN_BAND_ACK,
+                                PRE_WRITE_COMPOSE, POST_WRITE_COMPOSE};
+    const ConnBufMode modes[] = {ConnBufMode::DEDICATED_CONN_BUF, ConnBufMode::SHARED_CONN_BUF};
+    constexpr uint64_t ringSize = CloseTestEnv::SEND_BUF_SIZE;
+    const uint32_t outsideUnits = static_cast<uint32_t>(ringSize / UrmaSetting::URMA_SND_BUFF_ALLOC_UNIT);
+    auto *wild = reinterpret_cast<UrmaMessageHead *>(g_mock_buf + ringSize);
+    wild->sequence_no = 5;
+    wild->message_size = TEST_CHUNK;
+    wild->user_ctx = URMA_INLINE_USER_CTX_SENTINEL; /* would validate if the range guard were missing */
+
+    const auto savedMode = UrmaSetting::UBS_EPOLL_MODE;
+    UrmaSetting::UBS_EPOLL_MODE = POLLER;
+    UrmaRxOps rxOps(TEST_FD, 0, MakeSlotQueue());
+    UrmaSetting::UBS_EPOLL_MODE = savedMode;
+    for (const auto &mode : modes) {
+        UrmaSetting::UBS_CONN_SHARED_BUF_ENABLE = mode == ConnBufMode::SHARED_CONN_BUF;
+        rxOps.SetConnBuf(mode, nullptr, nullptr);
+        auto env = MakeBoundCloseEnv(false);
+        env.sock->conn_buf_mode_ = mode;
+        env.sock->recv_buf_addr_ = reinterpret_cast<uintptr_t>(g_mock_buf);
+        env.sock->rx_.rx_ops_ = &rxOps;
+        auto *ring = new CountingRingBuf(ringSize);
+        AttachSendBuf(env.sock.Get(), ring, reinterpret_cast<uintptr_t>(g_mock_buf));
+        for (const auto &opcode : opcodes) {
+            SCOPED_TRACE(std::string("mode=") + std::to_string(static_cast<int>(mode)) +
+                         " opcode=" + std::to_string(static_cast<int>(opcode)));
+            MOCKER_CPP(&UrmaRxOps::ProcessDataReached).expects(never());
+            MOCKER(::eventfd_write).expects(never());
+            WriteImmData imm{opcode, outsideUnits};
+            imm.ubsocket.seq = 5;
+            env.sock->HandleRecvCqe(imm);
+            GlobalMockObject::verify();
+            EXPECT_EQ(0U, ring->releaseCount);
+            EXPECT_EQ(ringSize, env.sock->send_buf_->Available());
+            EXPECT_EQ(URMA_INLINE_USER_CTX_SENTINEL, static_cast<uintptr_t>(wild->user_ctx));
+            EXPECT_FALSE(env.sock->socket_readable_ready_.load());
+            EXPECT_EQ(0u, env.sock->GetReachEpollEvents());
+        }
+        env.sock->rx_.rx_ops_ = nullptr;
+        DestroyCloseEnv(env);
+    }
+    UrmaSetting::UBS_CONN_SHARED_BUF_ENABLE = false;
+    GlobalMockObject::verify();
+}
+
+/* A POST_WRITE ack that frees a send slot must wake a blocked writer: with EPOLLOUT armed the reach
+ * bit and the eventfd fire at once; before that the wake-up is parked in writable_ready_. */
+TEST_F(UrmaSocketTest, HandlePostWriteSignalsEpollOutAndBlockingWriter)
+{
+    auto env = MakeBoundCloseEnv(false);
+    env.sock->event_fd_ = 8;
+    env.sock->events_ = EPOLLIN;
+    env.sock->writable_ready_ = false;
+    g_eventfd_write_count = 0;
+    MOCKER(::eventfd_write).stubs().will(invoke(MockEventfdWriteCounting));
+
+    const uint64_t ack_size = UrmaSetting::URMA_SND_BUFF_ALLOC_UNIT;
+
+    auto ackSlot = [&env, ack_size](uint64_t seq) {
+        uint64_t offset = UINT64_MAX;
+        /* ACK offsets are encoded in URMA_SND_BUFF_ALLOC_UNIT units.  Using a
+         * smaller test allocation makes the second slot at a non-encodable offset
+         * and incorrectly acknowledges the already-freed first slot. */
+        EXPECT_TRUE(env.sock->send_buf_->Allocate(ack_size, offset));
+        auto *head = reinterpret_cast<UrmaMessageHead *>(env.sock->send_buf_addr_ + offset);
+        head->sequence_no = seq;
+        head->message_size = static_cast<uint16_t>(ack_size);
+        head->user_ctx = URMA_INLINE_USER_CTX_SENTINEL;
+        WriteImmData ack{POST_WRITE, static_cast<uint32_t>(offset / UrmaSetting::URMA_SND_BUFF_ALLOC_UNIT)};
+        ack.ubsocket.seq = seq;
+        env.sock->HandlePostWrite(ack);
+    };
+
+    ackSlot(1);
+    EXPECT_TRUE(env.sock->writable_ready_.load());
+    EXPECT_EQ(0, g_eventfd_write_count);
+    EXPECT_EQ(0u, env.sock->GetReachEpollEvents() & EPOLLOUT);
+
+    env.sock->writable_ready_ = false;
+    env.sock->events_ = EPOLLIN | EPOLLOUT;
+    ackSlot(2);
+    EXPECT_NE(0u, env.sock->GetReachEpollEvents() & EPOLLOUT);
+    EXPECT_EQ(1, g_eventfd_write_count);
+    EXPECT_EQ(CloseTestEnv::SEND_BUF_SIZE, env.sock->send_buf_->Available());
+    GlobalMockObject::verify();
+    DestroyCloseEnv(env);
+}
+
+/* PRE_WRITE whose frame is too short for its own head + descriptor table (message_size smaller than
+ * data_count needs): dropped before any block allocation, read-WR build or post. */
+TEST_F(UrmaSocketTest, HandlePreWrite_IncompleteControlFrame_DropsFrame)
+{
+    auto sock = MakeRef<UrmaSocket>(TEST_FD);
+    memset(g_mock_buf, 0, CloseTestEnv::SEND_BUF_SIZE);
+    sock->recv_buf_addr_ = reinterpret_cast<uintptr_t>(g_mock_buf);
+    sock->conn_buf_size_ = CloseTestEnv::SEND_BUF_SIZE;
+    auto *msg = reinterpret_cast<UrmaCtrlMessage *>(g_mock_buf);
+    msg->head.sequence_no = 1;
+    msg->head.opcode = static_cast<uint64_t>(PRE_WRITE);
+    msg->head.data_count = 1;
+    msg->head.message_size = static_cast<uint16_t>(sizeof(UrmaMessageHead) + sizeof(PageBufferInMessage) - 1);
+    auto *pages = reinterpret_cast<PageBufferInMessage *>(msg + 1);
+    pages[0] = {0x1000, 4096};
+
+    const auto savedMode = UrmaSetting::UBS_EPOLL_MODE;
+    UrmaSetting::UBS_EPOLL_MODE = POLLER;
+    UrmaRxOps rxOps(TEST_FD, 0, MakeSlotQueue());
+    UrmaSetting::UBS_EPOLL_MODE = savedMode;
+    sock->rx_.rx_ops_ = &rxOps;
+    g_postSendWrCalls = 0;
+    UrmaApi::urma_post_jetty_send_wr_ptr = MockPostSendWrCapture;
+    MOCKER_CPP(&UrmaRxOps::AllocBlocksForReq).expects(never());
+    MOCKER_CPP(&UrmaRxOps::BuildReadWrs).expects(never());
+    sock->HandleRecvCqe(WriteImmData{PRE_WRITE, 0});
+
+    EXPECT_EQ(0, g_postSendWrCalls);
+    EXPECT_FALSE(sock->socket_readable_ready_.load());
+    GlobalMockObject::verify();
+    sock->rx_.rx_ops_ = nullptr;
+    UrmaApi::urma_post_jetty_send_wr_ptr = MockUrmaPostSendWrSuccess;
 }

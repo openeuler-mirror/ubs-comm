@@ -726,3 +726,133 @@ TEST_F(UrmaPollerAggTest, Shared_DrainCqes_AdaptiveSpinCatchesDelayedCqeWithoutR
     EXPECT_EQ(1u, g_rearmCount);
     EXPECT_GE(g_pollCountAtRearm, 5u);
 }
+
+/* ============ UrmaPollerTest: 轮询循环的故障态退出与 busy-poll 空转停机 ============ */
+
+#include <atomic>
+
+namespace {
+std::atomic<int> g_aggWaitCalls{0};
+std::atomic<int> g_aggWaitTimeoutCalls{0};
+std::atomic<int> g_aggEmptyPollCalls{0};
+std::atomic<int> g_aggCycleCalls{0};
+int g_aggWaitErrno = EINVAL;
+UrmaSharedJfcAggPollerWithThread *g_aggCyclePoller = nullptr;
+
+static int AggMockWaitJfcNegative(urma_jfce_t *, uint32_t, int, urma_jfc_t *[])
+{
+    g_aggWaitCalls.fetch_add(1);
+    errno = g_aggWaitErrno;
+    return -1;
+}
+
+static int AggMockPollJfcEmpty(urma_jfc_t *, int, urma_cr_t *)
+{
+    g_aggEmptyPollCalls.fetch_add(1);
+    return 0;
+}
+
+static void AggMockOnWaitTimeout()
+{
+    g_aggWaitTimeoutCalls.fetch_add(1);
+}
+
+static void AggMockOnPollCycleStopAfter3()
+{
+    if (g_aggCycleCalls.fetch_add(1) + 1 >= 3) {
+        g_aggCyclePoller->stopping_.store(true); /* 第 3 个 64 轮周期边界收到停机请求 */
+    }
+}
+} // namespace
+
+class UrmaPollerTest : public testing::Test {
+protected:
+    void SetUp() override
+    {
+        savedApiLoaded_ = UrmaApi::LOADED;
+        UrmaApi::LOADED = true;
+        g_aggWaitCalls.store(0);
+        g_aggWaitTimeoutCalls.store(0);
+        g_aggEmptyPollCalls.store(0);
+        g_aggCycleCalls.store(0);
+        g_aggWaitErrno = EINVAL;
+        g_aggCyclePoller = nullptr;
+        g_handlerCount = 0;
+        g_handlerCqeCount = 0;
+        UrmaApi::urma_wait_jfc_ptr = AggMockWaitJfcNegative;
+        UrmaApi::urma_ack_jfc_ptr = MockAckJfc;
+        UrmaApi::urma_poll_jfc_ptr = AggMockPollJfcEmpty;
+        UrmaApi::urma_delete_jfc_ptr = MockDeleteJfc;
+        UrmaApi::urma_delete_jfce_ptr = MockDeleteJfce;
+        UrmaApi::urma_delete_context_ptr = MockDeleteContext;
+
+        device_ = MakeRef<UrmaDevice>("ut_dev", "", urma_device_attr_t{});
+        context_ = MakeRef<UrmaContext>(&raw_context_, device_, urma_eid_info_t{});
+        context_->context_id_ = 7;
+        raw_jfce_.fd = 91;
+        jfce_ = MakeRef<UrmaJfce>(&raw_jfce_, context_);
+        jfc1_ = MakeRef<UrmaJfc>(EVENT_POLLING, &raw_jfc_[0], &raw_jfce_, context_);
+        jfc2_ = MakeRef<UrmaJfc>(EVENT_POLLING, &raw_jfc_[1], &raw_jfce_, context_);
+    }
+
+    void TearDown() override
+    {
+        jfc2_ = nullptr;
+        jfc1_ = nullptr;
+        jfce_ = nullptr;
+        context_ = nullptr;
+        device_ = nullptr;
+        UrmaApi::urma_wait_jfc_ptr = nullptr;
+        UrmaApi::urma_ack_jfc_ptr = nullptr;
+        UrmaApi::urma_poll_jfc_ptr = nullptr;
+        UrmaApi::urma_delete_jfc_ptr = nullptr;
+        UrmaApi::urma_delete_jfce_ptr = nullptr;
+        UrmaApi::urma_delete_context_ptr = nullptr;
+        GlobalMockObject::verify();
+        UrmaApi::LOADED = savedApiLoaded_;
+    }
+
+    urma_context_t raw_context_{};
+    urma_jfce_t raw_jfce_{};
+    urma_jfc_t raw_jfc_[2]{};
+    UrmaDevicePtr device_{nullptr};
+    UrmaContextPtr context_{nullptr};
+    UrmaJfcePtr jfce_{nullptr};
+    UrmaJfcPtr jfc1_{nullptr};
+    UrmaJfcPtr jfc2_{nullptr};
+    bool savedApiLoaded_{false};
+};
+
+TEST_F(UrmaPollerTest, PersistentNegativePollEntersFaultStateWithoutTightLoop)
+{
+    UrmaSharedJfcAggPollerWithThread poller;
+    poller.jfce_ = jfce_;
+    poller.jfc_vector_ = {jfc1_};
+    poller.tick_hooks_.wait_timeout_ms = -1;
+    poller.tick_hooks_.on_wait_timeout = AggMockOnWaitTimeout;
+    g_aggWaitErrno = EINVAL; /* 不可恢复错误: 每次等待都持续返回负值 */
+
+    poller.EventPoll();
+
+    EXPECT_TRUE(poller.stopping_.load());       /* 硬错误: 进入故障停机态, 循环退出 */
+    EXPECT_EQ(1, g_aggWaitCalls.load());       /* 首个负返回即退出, 不在循环内紧循环重试 */
+    EXPECT_EQ(0, g_aggWaitTimeoutCalls.load()); /* 负返回不是超时, 不驱动超时钩子 */
+    EXPECT_EQ(0u, g_handlerCount);
+}
+
+TEST_F(UrmaPollerTest, BusyPollHandlesEmptyPollAndStops)
+{
+    UrmaSharedJfcAggPollerWithThread poller;
+    poller.jfc_vector_ = {jfc1_, jfc2_};
+    poller.cqe_handler_ = HandleCqe;
+    poller.tick_hooks_.on_poll_cycle = AggMockOnPollCycleStopAfter3;
+    g_aggCyclePoller = &poller;
+
+    poller.BusyPoll();
+
+    EXPECT_TRUE(poller.stopping_.load());
+    EXPECT_EQ(3, g_aggCycleCalls.load());
+    EXPECT_EQ(0u, g_handlerCount); /* 全程 0 CQE: handler 从未被调用 */
+    /* 钩子每 64 轮触发一次, 第 3 次触发 (第 129 轮) 置停机: 至少 129 轮 × 2 个 jfc 次空轮询 */
+    EXPECT_GE(g_aggEmptyPollCalls.load(), 2 * (2 * 64 + 1));
+}

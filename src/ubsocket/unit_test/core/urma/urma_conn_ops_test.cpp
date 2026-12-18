@@ -1193,3 +1193,100 @@ TEST_F(UrmaConnOpsTest, Execute_Aborted_ReturnsFailedWithoutDispatch)
     EXPECT_EQ(ConnStageResult::kFailed, ops->Execute(1000));
     EXPECT_EQ(ConnState::kWaitTcpConnect, ops->State());
 }
+
+/* 以下用例均为追加内容；按“仅在文件末尾追加”的要求，新增依赖的头文件一并放在此处 */
+#include <chrono>
+
+#include "core/urma/urma_socket_acceptor_ops.h"
+
+namespace {
+
+int g_shutdown_calls = 0;
+
+static int MockShutdownCount(int, int)
+{
+    ++g_shutdown_calls;
+    return 0;
+}
+
+} // namespace
+
+TEST_F(UrmaConnOpsTest, SyncAndAsyncRejectZeroLengthNegotiateBodyConsistently)
+{
+    uint32_t zero_len = 0;
+
+    /* 同步入口：UrmaAcceptorOps::Negotiate 收到 body_len=0 的请求帧必须拒绝 */
+    UrmaAcceptorOps sync_ops(TEST_FD);
+    SocketPtr sync_sock = RefConvert<UrmaSocket, Socket>(MakeTestUrmaSocket());
+    PushRecvData(&zero_len, sizeof(zero_len));
+    EXPECT_EQ(UBS_ERROR, sync_ops.Negotiate(sync_sock));
+
+    /* 异步入口：同一帧由 DoWaitNegotiate 处理，同样必须失败（映射为 kFailed/ECONNREFUSED） */
+    auto async_ops = MakeServerOps();
+    PushRecvData(&zero_len, sizeof(zero_len));
+    EXPECT_EQ(ConnStageResult::kFailed, async_ops->Execute(1000));
+    EXPECT_EQ(ECONNREFUSED, async_ops->FailureErrno());
+    EXPECT_TRUE(async_ops->pending_send_buf_.empty());
+    GlobalMockObject::verify();
+}
+
+TEST_F(UrmaConnOpsTest, CleanStaleSockRejectsConnIdOwnedByDifferentPeer)
+{
+    auto ops = MakeServerOps();
+    /* 另一对端持有的 ESTABLISHED socket：其 conn id 与本次要清理的 stale id 不同 */
+    constexpr int other_fd = TEST_FD + 1;
+    constexpr uint64_t other_conn_id = 7001;
+    auto other = MakeTestUrmaSocket(other_fd);
+    other->create_type_ = SOCK_CREATE_TYPE_ACCEPT;
+    other->SetConnId(other_conn_id);
+    other->State(SOCK_STAT_ESTABLISHED);
+    ArraySet<Socket>::GetInstance().OverrideItem(other_fd, other.Get());
+    g_shutdown_calls = 0;
+    LibcApi::shutdown_ptr = MockShutdownCount;
+
+    ops->CleanStaleSock(other_conn_id + 1);
+
+    EXPECT_EQ(SOCK_STAT_ESTABLISHED, other->State());
+    EXPECT_EQ(other_conn_id, other->GetConnId());
+    EXPECT_FALSE(other->socket_readable_ready_.load());
+    EXPECT_EQ(0, g_shutdown_calls);
+    GlobalMockObject::verify();
+}
+
+TEST_F(UrmaConnOpsTest, TfoPendingDoesNotBlockOtherReactorConnections)
+{
+    /* 连接 A：非阻塞 connect（TFO/内核建链）返回 pending，等待 POLLOUT */
+    SocketPtr sock_a;
+    ConnectorOpsPtr conn_a;
+    auto pending = MakeClientOps(sock_a, conn_a);
+
+    /* 连接 B：协商响应已到齐，同一 reactor 线程必须继续为其提供服务 */
+    SocketPtr sock_b;
+    ConnectorOpsPtr conn_b;
+    auto serviced = MakeClientOpsInState(sock_b, conn_b, ConnState::kWaitNegotiate);
+    auto context_pool = MakeRef<UrmaContextPool>();
+    auto dev = MakeRef<UrmaDevice>("ut_dev", "", urma_device_attr_t{});
+    context_pool->contexts_by_index_[6] = MakeRef<UrmaContext>(nullptr, dev, urma_eid_info_t{});
+    MOCKER_CPP(&UrmaBackend::GetContextPoll).stubs().will(returnValue(context_pool));
+    UrmaNegotiateRsp rsp = MakeCompatRsp();
+    std::vector<uint8_t> wire = MakeLpFrame(&rsp, sizeof(rsp));
+    PushSendOk();
+    PushRecvData(wire.data(), wire.size());
+    MOCKER_CPP(&SocketBase::GenerateSocketCommOps).stubs().will(returnValue(static_cast<ock::ubs::Result>(UBS_OK)));
+    MOCKER_CPP(&UrmaSocket::CreateUrmaResources).stubs().will(returnValue(static_cast<ock::ubs::Result>(UBS_OK)));
+    MOCKER_CPP(&UrmaSocket::BuildLocalSegExInfo).stubs().will(returnValue(static_cast<ock::ubs::Result>(UBS_OK)));
+
+    EXPECT_EQ(ConnStageResult::kPending, pending->Execute(1000));
+    EXPECT_TRUE(pending->WantsWritable());
+
+    /* 同一 reactor 线程继续推进 B：A 的 pending 不得阻塞 B 的协商推进（须在 1s 内完成） */
+    auto begin = std::chrono::steady_clock::now();
+    EXPECT_EQ(ConnStageResult::kPending, serviced->Execute(1000));
+    EXPECT_LT(std::chrono::steady_clock::now() - begin, std::chrono::seconds(1));
+    EXPECT_EQ(ConnState::kWaitPeerRes, serviced->State());
+    EXPECT_FALSE(serviced->pending_send_buf_.empty());
+
+    /* A 仍在等待 POLLOUT，不受 B 推进影响 */
+    EXPECT_EQ(ConnState::kWaitTcpConnect, pending->State());
+    GlobalMockObject::verify();
+}

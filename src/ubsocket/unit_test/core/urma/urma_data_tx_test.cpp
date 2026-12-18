@@ -2294,3 +2294,138 @@ TEST_F(UrmaTxOpsTest, Writable_TxFc_ShareSaturatedConnectionIsNotWritable)
     AckPosted(urmaSock, slots);
     EXPECT_TRUE(tx.Writable(sock));
 }
+
+TEST_F(UrmaTxOpsTest, PosixLargeHeapIovDoesNotUseBrpcBlockDecode)
+{
+    UrmaTxOps tx(TEST_FD);
+    auto sock = MakeTestSocket();
+    const size_t blockCapacity = BLOCK_SIZE - sizeof(Block);
+    std::vector<char> storage(sizeof(Block) + 2 * blockCapacity + 1234);
+    memset(storage.data(), 0xA5, sizeof(Block));
+    char *data = storage.data() + sizeof(Block);
+    const size_t len = storage.size() - sizeof(Block);
+    for (size_t i = 0; i < len; ++i) {
+        data[i] = static_cast<char>((i * 31U + 41U) & 0xFFU);
+    }
+    struct iovec iov = {data, len};
+    errno = 0;
+    auto ret = tx.WriteV(sock, &iov, 1, 0);
+    EXPECT_EQ(static_cast<ssize_t>(len), ret);
+
+    auto *ctrl = reinterpret_cast<UrmaCtrlMessage *>(g_send_buf);
+    ASSERT_EQ(3U, static_cast<uint32_t>(ctrl->head.data_count));
+    const auto *bufs = reinterpret_cast<const PageBufferInMessage *>(ctrl + 1);
+    size_t offset = 0;
+    for (uint32_t i = 0; i < 3; ++i) {
+        const auto addr = static_cast<uintptr_t>(bufs[i].addr);
+        EXPECT_TRUE(g_dummy_alloc.InRange(addr, bufs[i].size));
+        EXPECT_EQ(0, memcmp(reinterpret_cast<const void *>(addr), data + offset, bufs[i].size));
+        offset += bufs[i].size;
+    }
+    EXPECT_EQ(len, offset);
+    for (size_t i = 0; i < sizeof(Block); ++i) {
+        ASSERT_EQ(0xA5, static_cast<unsigned char>(storage[i])) << i;
+    }
+}
+
+TEST_F(UrmaTxOpsTest, PosixLargeStackIovDoesNotDereferenceBlockHead)
+{
+    UrmaTxOps tx(TEST_FD);
+    auto sock = MakeTestSocket();
+    const size_t len = 2 * (BLOCK_SIZE - sizeof(Block)) + 1234;
+    alignas(8) char storage[sizeof(Block) + 3 * BLOCK_SIZE];
+    memset(storage, 0xA5, sizeof(Block));
+    char *data = storage + sizeof(Block);
+    for (size_t i = 0; i < len; ++i) {
+        data[i] = static_cast<char>((i * 17U + 7U) & 0xFFU);
+    }
+    struct iovec iov = {data, len};
+    errno = 0;
+    auto ret = tx.WriteV(sock, &iov, 1, 0);
+    EXPECT_EQ(static_cast<ssize_t>(len), ret);
+
+    auto *ctrl = reinterpret_cast<UrmaCtrlMessage *>(g_send_buf);
+    ASSERT_EQ(3U, static_cast<uint32_t>(ctrl->head.data_count));
+    const auto *bufs = reinterpret_cast<const PageBufferInMessage *>(ctrl + 1);
+    size_t offset = 0;
+    for (uint32_t i = 0; i < 3; ++i) {
+        const auto addr = static_cast<uintptr_t>(bufs[i].addr);
+        EXPECT_TRUE(g_dummy_alloc.InRange(addr, bufs[i].size));
+        EXPECT_EQ(0, memcmp(reinterpret_cast<const void *>(addr), data + offset, bufs[i].size));
+        offset += bufs[i].size;
+    }
+    EXPECT_EQ(len, offset);
+    bool canaryIntact = true;
+    for (size_t i = 0; i < sizeof(Block); ++i) {
+        canaryIntact = canaryIntact && static_cast<unsigned char>(storage[i]) == 0xA5;
+    }
+    EXPECT_TRUE(canaryIntact);
+}
+
+
+TEST_F(UrmaTxOpsTest, WriteV_LargeIo_MultiBlock_Success)
+{
+    UrmaTxOps tx(TEST_FD);
+    auto sock = MakeTestSocket();
+    const size_t blockCapacity = BLOCK_SIZE - sizeof(Block);
+    const size_t len = 5 * blockCapacity + 777;
+    std::vector<char> payload(len);
+    FillTestPayload(payload, 23);
+    struct iovec iov[2];
+    iov[0].iov_base = payload.data();
+    iov[0].iov_len = 2 * blockCapacity + 100;
+    iov[1].iov_base = payload.data() + iov[0].iov_len;
+    iov[1].iov_len = len - iov[0].iov_len;
+    UrmaApi::urma_post_jetty_send_wr_ptr = MockPostSendWrRecordMsgs;
+    errno = 0;
+    auto ret = tx.WriteV(sock, iov, 2, 0);
+    EXPECT_EQ(static_cast<ssize_t>(len), ret);
+
+    ASSERT_EQ(1U, g_postedMsgs.size());
+    EXPECT_EQ(static_cast<uint64_t>(PRE_WRITE), g_postedMsgs[0].opcode);
+    EXPECT_EQ(6U, g_postedMsgs[0].data_count);
+    ASSERT_EQ(6U, g_postedMsgs[0].addrs.size());
+    auto *ctrl = reinterpret_cast<UrmaCtrlMessage *>(g_send_buf);
+    ASSERT_EQ(6U, static_cast<uint32_t>(ctrl->head.data_count));
+    const auto *bufs = reinterpret_cast<const PageBufferInMessage *>(ctrl + 1);
+    size_t offset = 0;
+    for (uint32_t i = 0; i < 6; ++i) {
+        EXPECT_EQ(g_postedMsgs[0].addrs[i], bufs[i].addr);
+        EXPECT_EQ(0, memcmp(reinterpret_cast<const void *>(static_cast<uintptr_t>(bufs[i].addr)),
+                            payload.data() + offset, bufs[i].size));
+        offset += bufs[i].size;
+    }
+    EXPECT_EQ(len, offset);
+}
+
+TEST_F(UrmaTxOpsTest, MissingPreWriteAckDoesNotPermanentlyPinSendRing)
+{
+    UrmaTxOps tx(TEST_FD);
+    auto sock = MakeTestSocket();
+    auto *urma_sock = RefStaticCastToRaw<UrmaSocket>(sock);
+    const auto ringAddr = reinterpret_cast<uintptr_t>(g_send_buf);
+    auto *ring = new UrmaSockContinuousBuf(new UrmaSockRingBuf(SEND_BUF_SIZE), ringAddr);
+    AttachSendBuf(urma_sock, ring, ringAddr, &g_local_tseg);
+
+    std::vector<char> payload(4096);
+    FillTestPayload(payload, 9);
+    struct iovec iov = {payload.data(), payload.size()};
+    UrmaApi::urma_post_jetty_send_wr_ptr = MockPostSendWrFail;
+    errno = 0;
+    EXPECT_EQ(-1, tx.WriteV(sock, &iov, 1, 0));
+    EXPECT_EQ(EAGAIN, errno);
+    EXPECT_LT(ring->Available(), SEND_BUF_SIZE);
+    int tries = 0;
+    while (ring->Available() > 0 && tries < 256) {
+        EXPECT_EQ(-1, tx.WriteV(sock, &iov, 1, 0));
+        ++tries;
+    }
+    EXPECT_GT(tries, 0);
+
+    ring->FlushDeferredReleases();
+    EXPECT_EQ(SEND_BUF_SIZE, ring->Available());
+    UrmaApi::urma_post_jetty_send_wr_ptr = MockPostSendWrSuccess;
+    errno = 0;
+    EXPECT_EQ(static_cast<ssize_t>(payload.size()), tx.WriteV(sock, &iov, 1, 0));
+    EXPECT_EQ(SEND_BUF_SIZE - ring->Used(), ring->Available());
+}
