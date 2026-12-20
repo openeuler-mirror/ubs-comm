@@ -28,3 +28,47 @@ target_link_libraries(allocator_test PRIVATE
 target_sources(allocator_test PRIVATE
         allocator_test.cpp
 )
+
+add_executable(memory_shrink_tc_test "")
+set_target_properties(memory_shrink_tc_test PROPERTIES RUNTIME_OUTPUT_DIRECTORY ${PROJECT_BINARY_DIR})
+target_compile_features(memory_shrink_tc_test PRIVATE cxx_std_17)
+target_compile_definitions(memory_shrink_tc_test PRIVATE UBSOCKET_UNIT_TEST)
+target_include_directories(memory_shrink_tc_test PRIVATE
+    ${ALLOCATOR_INCLUDE_DIRS}
+    ${UBSOCKET_BASE_DIR}/csrc/core
+    ${UBSOCKET_BASE_DIR}/csrc/core/urma
+    ${UBSOCKET_BASE_DIR}/csrc/under_api
+    ${UBSOCKET_BASE_DIR}/csrc/under_api/urma
+    ${UBSOCKET_BASE_DIR}/include
+)
+target_link_libraries(memory_shrink_tc_test PRIVATE
+    ubsocket_static
+    boundscheck
+    mockcpp
+    GTest::gtest_main
+    pthread
+)
+target_sources(memory_shrink_tc_test PRIVATE
+    memory_shrink_tc_test.cpp
+)
+
+foreach(TEST_CASE IN ITEMS
+        TC_brpc_func_Init_001
+        TC_brpc_func_Init_002
+        TC_brpc_func_Init_003
+        TC_brpc_func_Init_003_ParseDiagnostics
+        TC_brpc_func_Init_003_ParseBoundaryDiagnostics
+        TC_brpc_func_Init_004
+        TC_brpc_func_Init_005
+        TC_brpc_func_Init_006
+        TC_brpc_func_Init_007
+        TC_brpc_func_Init_008
+        TC_brpc_func_TC_shrink_006
+        TC_brpc_func_Init_009
+        TC_brpc_func_Init_010
+        StartupFixtureRestoresProcessState
+        StartupRegistrationFailureRollsBackSegments
+        RetireAndUninitUnregisterEachSegmentOnce)
+    add_test(NAME ${TEST_CASE} COMMAND memory_shrink_tc_test --gtest_filter=UrmaPoolStartupTest.${TEST_CASE})
+    set_tests_properties(${TEST_CASE} PROPERTIES TIMEOUT 1 FAIL_REGULAR_EXPRESSION "Running 0 tests")
+endforeach()
