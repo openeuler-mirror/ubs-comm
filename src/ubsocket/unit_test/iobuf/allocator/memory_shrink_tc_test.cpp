@@ -555,3 +555,703 @@ TEST_F(UrmaPoolStartupTest, RetireAndUninitUnregisterEachSegmentOnce)
     backend_.UnInitIoBufPool();
     ExpectAllSegmentsUnregistered();
 }
+
+class MemoryShrinkTcTest : public testing::Test {
+protected:
+    void TearDown() override
+    {
+        ReleaseAdd();
+        allocator_.UnInit();
+        GlobalMockObject::verify();
+    }
+
+    void InitPool(uint16_t miniBlocks = 2, uint16_t directBlocks = 1, bool asyncExpand = false,
+                  uint32_t miniFloor = 0, uint32_t directFloor = 0, uint32_t decayMs = 60000,
+                  uint32_t tickMs = 1000, uint32_t cooldownMs = 200, uint32_t freeRatio = 80)
+    {
+        shrink::FixedAllocatorOptions options{};
+        options.pool_space_size_gb = 2;
+        options.block_size_mb = 2;
+        options.init_size_mb = static_cast<uint32_t>(miniBlocks) * options.block_size_mb;
+        options.init_direct_size_mb = static_cast<uint32_t>(directBlocks) * options.block_size_mb;
+        options.mini_block_size_kb = 64;
+        options.batch_size = 16;
+        options.async_expand = asyncExpand;
+        options.async_expand_threshold = 0.8f;
+        options.shrink_min_resident_mini_blocks = miniFloor;
+        options.shrink_min_resident_direct_blocks = directFloor;
+        options.shrink_decay_ms = decayMs;
+        options.shrink_tick_ms = tickMs;
+        options.shrink_cooldown_ms = cooldownMs;
+        options.shrink_free_ratio = freeRatio;
+        options.expanded_callback = [this](uintptr_t address, uint64_t, uint32_t flags) {
+            std::unique_lock<std::mutex> lock(callbackMutex_);
+            if (flags == shrink::ADD) {
+                if (pauseAdd_) {
+                    addPaused_ = true;
+                    callbackCv_.notify_all();
+                    const auto released = [this] { return !pauseAdd_; };
+                    if (manualAddRelease_) {
+                        callbackCv_.wait(lock, released);
+                    } else if (!callbackCv_.wait_for(lock, std::chrono::milliseconds(100), released)) {
+                        return UBS_ERROR;
+                    }
+                }
+                if (failAdd_.load()) {
+                    return UBS_ERROR;
+                }
+                addAddresses_.push_back(address);
+            } else {
+                ++removeCount_;
+            }
+            return UBS_OK;
+        };
+        ASSERT_EQ(UBS_OK, allocator_.Init(options));
+    }
+
+    shrink::FixedPoolDumpData Snapshot()
+    {
+        shrink::FixedPoolDumpData snapshot;
+        EXPECT_TRUE(allocator_.DfxCollectDumpData(snapshot));
+        return snapshot;
+    }
+
+    uint64_t AvailableMinis()
+    {
+        shrink::FixedPoolDumpData snapshot;
+        if (!allocator_.DfxCollectDumpData(snapshot)) {
+            return 0;
+        }
+        uint64_t available = snapshot.miniFreeMinis;
+        for (const auto &tc : snapshot.tcs) {
+            available += tc.unaligned + tc.alignedMinis;
+        }
+        return available;
+    }
+
+    std::vector<uintptr_t> AllocateMinis(uint32_t count)
+    {
+        std::vector<uintptr_t> addresses;
+        addresses.reserve(count);
+        for (uint32_t i = 0; i < count; ++i) {
+            uintptr_t address = 0;
+            if (!allocator_.Allocate(address)) {
+                break;
+            }
+            addresses.push_back(address);
+        }
+        return addresses;
+    }
+
+    void FreeMinis(const std::vector<uintptr_t> &addresses)
+    {
+        for (uintptr_t address : addresses) {
+            allocator_.Free(address);
+        }
+    }
+
+    void ExerciseMiniRelease(uint32_t count, shrink::FixedPoolDumpData &held, shrink::FixedPoolDumpData &released)
+    {
+        const auto addresses = AllocateMinis(count);
+        ASSERT_EQ(count, addresses.size());
+        held = Snapshot();
+        FreeMinis(addresses);
+        released = Snapshot();
+    }
+
+    template <typename Predicate>
+    bool WaitFor(Predicate predicate, uint32_t timeoutMs = 100)
+    {
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(timeoutMs);
+        while (std::chrono::steady_clock::now() < deadline) {
+            if (predicate()) {
+                return true;
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
+        return predicate();
+    }
+
+    std::vector<uintptr_t> AddAddresses() const
+    {
+        std::lock_guard<std::mutex> lock(callbackMutex_);
+        return addAddresses_;
+    }
+
+    uint32_t RemoveCount() const
+    {
+        std::lock_guard<std::mutex> lock(callbackMutex_);
+        return removeCount_;
+    }
+
+    shrink::FixedGlobalCache &Gc()
+    {
+        return *allocator_.gc_.Get();
+    }
+
+    shrink::BlockMeta &Block(uintptr_t address)
+    {
+        return Gc().blocks_[Gc().BlockIndexOf(address)];
+    }
+
+    void RetireAt(uint64_t nowMs)
+    {
+        Gc().maintainer_.TryRetire(Gc(), nowMs);
+    }
+
+    shrink::BlockMeta *DirectCandidate()
+    {
+        auto *candidate = Gc().shrink_.candidateHead;
+        while (candidate != nullptr && !candidate->isDirect) {
+            candidate = candidate->candNext;
+        }
+        return candidate;
+    }
+
+    void PauseAdd(bool manualRelease = false)
+    {
+        std::lock_guard<std::mutex> lock(callbackMutex_);
+        addPaused_ = false;
+        manualAddRelease_ = manualRelease;
+        pauseAdd_ = true;
+    }
+
+    void ReleaseAdd()
+    {
+        std::lock_guard<std::mutex> lock(callbackMutex_);
+        pauseAdd_ = false;
+        callbackCv_.notify_all();
+    }
+
+    bool AddPaused() const
+    {
+        std::lock_guard<std::mutex> lock(callbackMutex_);
+        return addPaused_ && pauseAdd_;
+    }
+
+    bool MiniExpanded(uint32_t resident, uint64_t rounds)
+    {
+        const auto state = Snapshot();
+        auto &maintainer = Gc().maintainer_;
+        std::lock_guard<std::mutex> lock(maintainer.mutex);
+        return state.miniResident == resident && state.expandMiniTotal == rounds && !maintainer.miniExpandPending;
+    }
+
+    void PrepareRetiredExpansion(uintptr_t &expanded)
+    {
+        ASSERT_NO_FATAL_FAILURE(InitPool(1));
+        std::thread worker([this] {
+            const auto addresses = AllocateMinis(48);
+            EXPECT_EQ(48U, addresses.size());
+            FreeMinis(addresses);
+        });
+        worker.join();
+        Gc().maintainer_.Stop(Gc());
+        const auto adds = AddAddresses();
+        ASSERT_EQ(3U, adds.size());
+        expanded = adds.back();
+        auto &target = Block(expanded);
+        ASSERT_EQ(shrink::BlockState::FULL_FREE, target.state);
+        ASSERT_EQ(64U, Snapshot().miniFreeMinis);
+        Gc().shrink_.Remove(target);
+        Gc().shrink_.Push(target);
+        RetireAt(shrink::FixedGlobalCache::NowMs() + DECAY_MS);
+        ASSERT_EQ(shrink::BlockState::RETIRED, target.state);
+        ASSERT_EQ(1U, Snapshot().miniResident);
+    }
+
+    void CheckSharedCooldown(bool firstDirect)
+    {
+        ASSERT_NO_FATAL_FAILURE(InitPool(2, 2, false, firstDirect ? 2 : 1, 1));
+        Gc().maintainer_.Stop(Gc());
+        const uint32_t miniFloor = firstDirect ? 2 : 1;
+        if (firstDirect) {
+            const auto highWater = Snapshot().highWater;
+            ASSERT_EQ(UBS_OK, Gc().maintainer_.ExpandMiniFromHighWater(Gc()));
+            ASSERT_EQ(3U, Snapshot().miniResident);
+            EXPECT_EQ(highWater, AddAddresses().back());
+            auto *direct = DirectCandidate();
+            ASSERT_NE(nullptr, direct);
+            Gc().shrink_.Remove(*direct);
+            Gc().shrink_.Push(*direct);
+        }
+        const auto now = shrink::FixedGlobalCache::NowMs() + DECAY_MS;
+        RetireAt(now);
+        EXPECT_EQ(firstDirect ? 1U : 2U, Snapshot().dirResident);
+        EXPECT_EQ(firstDirect ? 3U : 1U, Snapshot().miniResident);
+        RetireAt(now + 199);
+        EXPECT_EQ(1U, RemoveCount());
+        RetireAt(now + 200);
+        EXPECT_EQ(2U, RemoveCount());
+        EXPECT_EQ(1U, Snapshot().dirResident);
+        EXPECT_EQ(miniFloor, Snapshot().miniResident);
+    }
+
+    static constexpr uint32_t BLOCK_BYTES = 2U * SIZE_1M;
+    static constexpr uint32_t LINK_BYTES = 256U * SIZE_1K;
+    static constexpr uint32_t DECAY_MS = 60000;
+
+    shrink::FixedAllocator allocator_;
+    std::condition_variable callbackCv_;
+    bool pauseAdd_{false};
+    bool addPaused_{false};
+    bool manualAddRelease_{false};
+    mutable std::mutex callbackMutex_;
+    std::vector<uintptr_t> addAddresses_;
+    uint32_t removeCount_{0};
+    std::atomic<bool> failAdd_{false};
+};
+
+TEST_F(MemoryShrinkTcTest, TC_brpc_func_Direct_alloc_001)
+{
+    ASSERT_NO_FATAL_FAILURE(InitPool(2, 1, true));
+    uintptr_t links[6]{};
+    for (size_t i = 0; i < 6; ++i) {
+        ASSERT_TRUE(allocator_.DirectAllocate(LINK_BYTES, links[i]));
+        const auto snapshot = Snapshot();
+        EXPECT_EQ((i + 1) * LINK_BYTES, snapshot.dirAllocatedBytes);
+        EXPECT_EQ(1U, snapshot.dirResident);
+    }
+    EXPECT_FALSE(Gc().maintainer_.NeedDirectAsyncExpand(Gc()));
+    EXPECT_EQ(0U, Snapshot().expandDirectTotal);
+    for (auto address : links) {
+        allocator_.DirectFree(address);
+    }
+}
+
+TEST_F(MemoryShrinkTcTest, TC_brpc_func_Direct_alloc_002)
+{
+    ASSERT_NO_FATAL_FAILURE(InitPool(2, 1, true));
+    uintptr_t below = 0;
+    uintptr_t crossing = 0;
+    ASSERT_TRUE(allocator_.DirectAllocate(6 * LINK_BYTES, below));
+    EXPECT_FALSE(Gc().maintainer_.NeedDirectAsyncExpand(Gc()));
+    ASSERT_TRUE(allocator_.DirectAllocate(LINK_BYTES, crossing));
+    ASSERT_TRUE(WaitFor([this] { return Snapshot().expandDirectTotal == 1; }, 100));
+    const auto after = Snapshot();
+    EXPECT_EQ(2U, after.dirResident);
+    EXPECT_EQ(7U * LINK_BYTES, after.dirAllocatedBytes);
+    EXPECT_EQ(0U, after.expandDirectFail);
+    allocator_.DirectFree(below);
+    allocator_.DirectFree(crossing);
+}
+
+TEST_F(MemoryShrinkTcTest, TC_brpc_func_Direct_alloc_003)
+{
+    ASSERT_NO_FATAL_FAILURE(InitPool());
+    uintptr_t chunks[4]{};
+    for (auto &address : chunks) {
+        ASSERT_TRUE(allocator_.DirectAllocate(BLOCK_BYTES / 4, address));
+    }
+    allocator_.DirectFree(chunks[0]);
+    allocator_.DirectFree(chunks[2]);
+    EXPECT_FALSE(Gc().maintainer_.NeedDirectAsyncExpand(Gc()));
+    uintptr_t large = 0;
+    ASSERT_TRUE(allocator_.DirectAllocate(BLOCK_BYTES / 2, large));
+    EXPECT_EQ(2U, Snapshot().dirResident);
+    EXPECT_NE(Block(chunks[1]).blockIndex, Block(large).blockIndex);
+    Gc().maintainer_.Stop(Gc());
+    Gc().space_.end_ = Gc().space_.HighWaterRef();
+    uintptr_t unavailable = 0;
+    EXPECT_FALSE(allocator_.DirectAllocate(BLOCK_BYTES, unavailable));
+    allocator_.DirectFree(chunks[1]);
+    allocator_.DirectFree(chunks[3]);
+    allocator_.DirectFree(large);
+}
+
+TEST_F(MemoryShrinkTcTest, TC_brpc_func_Direct_alloc_004)
+{
+    ASSERT_NO_FATAL_FAILURE(InitPool());
+    uintptr_t blocks[4]{};
+    for (size_t i = 0; i < 4; ++i) {
+        ASSERT_TRUE(allocator_.DirectAllocate(BLOCK_BYTES, blocks[i]));
+        const auto snapshot = Snapshot();
+        EXPECT_EQ(i + 1, snapshot.dirResident);
+        EXPECT_EQ(i, snapshot.expandDirectTotal);
+    }
+    for (auto address : blocks) {
+        allocator_.DirectFree(address);
+    }
+    EXPECT_EQ(0U, Snapshot().dirAllocatedBytes);
+}
+
+TEST_F(MemoryShrinkTcTest, TC_brpc_func_Direct_alloc_005)
+{
+    ASSERT_NO_FATAL_FAILURE(InitPool());
+    const auto before = Snapshot();
+    uintptr_t send = 0;
+    uintptr_t recv = 0;
+    ASSERT_TRUE(allocator_.DirectAllocate(LINK_BYTES / 2, send));
+    ASSERT_TRUE(allocator_.DirectAllocate(LINK_BYTES / 2, recv));
+    EXPECT_EQ(before.dirAllocatedBytes + LINK_BYTES, Snapshot().dirAllocatedBytes);
+    EXPECT_EQ(before.dirLiveChunks + 2, Snapshot().dirLiveChunks);
+    uintptr_t unaligned = 0;
+    ASSERT_TRUE(allocator_.DirectAllocate(SIZE_4K + 1, unaligned));
+    EXPECT_EQ(before.dirAllocatedBytes + LINK_BYTES + 2 * SIZE_4K, Snapshot().dirAllocatedBytes);
+    allocator_.DirectFree(unaligned);
+    allocator_.DirectFree(send);
+    allocator_.DirectFree(recv);
+    EXPECT_EQ(before.dirAllocatedBytes, Snapshot().dirAllocatedBytes);
+}
+
+TEST_F(MemoryShrinkTcTest, TC_brpc_func_Direct_alloc_006)
+{
+    ASSERT_NO_FATAL_FAILURE(InitPool(2, 1, true));
+    Gc().maintainer_.Stop(Gc());
+    uintptr_t held = 0;
+    {
+        std::lock_guard<std::mutex> lock(Gc().mutex_);
+        ASSERT_TRUE(Gc().DirectAllocateLocked(BLOCK_BYTES, held));
+    }
+    MOCKER_CPP(&shrink::Maintainer::RequestExpandDirect)
+        .expects(exactly(64))
+        .will(returnValue(static_cast<ock::ubs::Result>(UBS_OK)));
+    uintptr_t unavailable = 0;
+    EXPECT_FALSE(allocator_.DirectAllocate(SIZE_4K, unavailable));
+    GlobalMockObject::verify();
+    EXPECT_EQ(1U, Snapshot().dirResident);
+    allocator_.DirectFree(held);
+}
+
+TEST_F(MemoryShrinkTcTest, TC_brpc_func_Direct_free_001)
+{
+    ASSERT_NO_FATAL_FAILURE(InitPool());
+    uintptr_t links[3][2]{};
+    for (auto &link : links) {
+        for (auto &address : link) {
+            ASSERT_TRUE(allocator_.DirectAllocate(LINK_BYTES / 2, address));
+        }
+    }
+    for (size_t i = 0; i < 3; ++i) {
+        allocator_.DirectFree(links[i][0]);
+        allocator_.DirectFree(links[i][1]);
+        EXPECT_EQ((2 - i) * LINK_BYTES, Snapshot().dirAllocatedBytes);
+    }
+    EXPECT_EQ(0U, Snapshot().dirLiveChunks);
+}
+
+TEST_F(MemoryShrinkTcTest, TC_brpc_func_Direct_free_002)
+{
+    ASSERT_NO_FATAL_FAILURE(InitPool());
+    uintptr_t links[4][2]{};
+    for (auto &link : links) {
+        for (auto &address : link) {
+            ASSERT_TRUE(allocator_.DirectAllocate(LINK_BYTES / 2, address));
+        }
+    }
+    uint32_t remaining = 4;
+    for (auto index : {2, 0, 3, 1}) {
+        allocator_.DirectFree(links[index][1]);
+        allocator_.DirectFree(links[index][0]);
+        EXPECT_EQ(--remaining * LINK_BYTES, Snapshot().dirAllocatedBytes);
+    }
+    EXPECT_EQ(0U, Snapshot().dirLiveChunks);
+}
+
+TEST_F(MemoryShrinkTcTest, TC_brpc_func_Direct_free_003)
+{
+    ASSERT_NO_FATAL_FAILURE(InitPool());
+    uintptr_t first = 0;
+    uintptr_t second = 0;
+    uintptr_t tail = 0;
+    ASSERT_TRUE(allocator_.DirectAllocate(LINK_BYTES, first));
+    ASSERT_TRUE(allocator_.DirectAllocate(LINK_BYTES, second));
+    ASSERT_EQ(first + LINK_BYTES, second);
+    ASSERT_TRUE(allocator_.DirectAllocate(BLOCK_BYTES - 2 * LINK_BYTES, tail));
+    allocator_.DirectFree(second);
+    allocator_.DirectFree(first);
+    uintptr_t merged = 0;
+    ASSERT_TRUE(allocator_.DirectAllocate(2 * LINK_BYTES, merged));
+    EXPECT_EQ(first, merged);
+    EXPECT_EQ(1U, Snapshot().dirResident);
+    allocator_.DirectFree(merged);
+    allocator_.DirectFree(tail);
+}
+
+TEST_F(MemoryShrinkTcTest, TC_brpc_func_Direct_shrink_001)
+{
+    ASSERT_NO_FATAL_FAILURE(InitPool(2, 2));
+    Gc().maintainer_.Stop(Gc());
+    uintptr_t address = 0;
+    ASSERT_TRUE(allocator_.DirectAllocate(LINK_BYTES, address));
+    allocator_.DirectFree(address);
+    const auto ready = Block(address).fullFreeSinceMs + DECAY_MS;
+    RetireAt(ready);
+    EXPECT_EQ(2U, Snapshot().dirResident);
+    EXPECT_EQ(0U, Snapshot().shrinkDirectTotal);
+
+    allocator_.UnInit();
+    ASSERT_NO_FATAL_FAILURE(InitPool(2, 2, false, 0, 1));
+    Gc().maintainer_.Stop(Gc());
+    ASSERT_TRUE(allocator_.DirectAllocate(LINK_BYTES, address));
+    allocator_.DirectFree(address);
+    const auto highWater = Snapshot().highWater;
+    RetireAt(Block(address).fullFreeSinceMs + DECAY_MS);
+    EXPECT_EQ(shrink::BlockState::RETIRED, Block(address).state);
+    EXPECT_EQ(1U, Snapshot().dirResident);
+    EXPECT_EQ(highWater, Snapshot().highWater);
+}
+
+TEST_F(MemoryShrinkTcTest, TC_brpc_func_Direct_shrink_002)
+{
+    ASSERT_NO_FATAL_FAILURE(InitPool());
+    uintptr_t initial = 0;
+    uintptr_t expanded = 0;
+    ASSERT_TRUE(allocator_.DirectAllocate(BLOCK_BYTES, initial));
+    ASSERT_TRUE(allocator_.DirectAllocate(BLOCK_BYTES, expanded));
+    Gc().maintainer_.Stop(Gc());
+    allocator_.DirectFree(initial);
+    allocator_.DirectFree(expanded);
+    RetireAt(Block(expanded).fullFreeSinceMs + DECAY_MS);
+    EXPECT_EQ(shrink::BlockState::RETIRED, Block(expanded).state);
+    EXPECT_EQ(shrink::BlockState::FULL_FREE, Block(initial).state);
+    EXPECT_EQ(1U, Snapshot().dirResident);
+    EXPECT_EQ(1U, Snapshot().dirFreeVa);
+}
+
+TEST_F(MemoryShrinkTcTest, TC_brpc_func_Direct_shrink_003)
+{
+    ASSERT_NO_FATAL_FAILURE(InitPool(2, 6, false, 0, 1));
+    Gc().maintainer_.Stop(Gc());
+    uintptr_t first = 0;
+    uintptr_t second = 0;
+    ASSERT_TRUE(allocator_.DirectAllocate(BLOCK_BYTES, first));
+    ASSERT_TRUE(allocator_.DirectAllocate(BLOCK_BYTES, second));
+    const auto before = Snapshot();
+    RetireAt(shrink::FixedGlobalCache::NowMs() + DECAY_MS);
+    EXPECT_EQ(6U, Snapshot().dirResident);
+    allocator_.DirectFree(second);
+    RetireAt(Block(second).fullFreeSinceMs + DECAY_MS);
+    EXPECT_EQ(5U, Snapshot().dirResident);
+    EXPECT_EQ(4U, Gc().shrink_.claim.waterline);
+    EXPECT_EQ(4U, Gc().shrink_.claim.free - 1);
+    EXPECT_EQ(before.miniResident, Snapshot().miniResident);
+    allocator_.DirectFree(first);
+}
+
+TEST_F(MemoryShrinkTcTest, TC_brpc_func_Direct_shrink_004)
+{
+    ASSERT_NO_FATAL_FAILURE(CheckSharedCooldown(true));
+}
+
+TEST_F(MemoryShrinkTcTest, TC_brpc_func_Direct_shrink_005)
+{
+    ASSERT_NO_FATAL_FAILURE(InitPool(2, 2, false, 0, 1));
+    Gc().maintainer_.Stop(Gc());
+    uintptr_t address = 0;
+    uintptr_t other = 0;
+    ASSERT_TRUE(allocator_.DirectAllocate(BLOCK_BYTES, address));
+    ASSERT_TRUE(allocator_.DirectAllocate(BLOCK_BYTES, other));
+    allocator_.DirectFree(address);
+    auto &target = Block(address);
+    target.fullFreeSinceMs -= 1;
+    const auto oldStart = target.fullFreeSinceMs;
+    RetireAt(oldStart + DECAY_MS - 1);
+    EXPECT_EQ(shrink::BlockState::FULL_FREE, target.state);
+
+    uintptr_t reused = 0;
+    ASSERT_TRUE(allocator_.DirectAllocate(BLOCK_BYTES, reused));
+    ASSERT_EQ(address, reused);
+    EXPECT_EQ(shrink::BlockState::ACTIVE, target.state);
+    EXPECT_EQ(nullptr, DirectCandidate());
+    allocator_.DirectFree(reused);
+    ASSERT_GT(target.fullFreeSinceMs, oldStart);
+    allocator_.DirectFree(other);
+    Block(other).fullFreeSinceMs = target.fullFreeSinceMs + 1;
+    RetireAt(target.fullFreeSinceMs + DECAY_MS - 1);
+    EXPECT_EQ(shrink::BlockState::FULL_FREE, target.state);
+    RetireAt(target.fullFreeSinceMs + DECAY_MS);
+    EXPECT_EQ(shrink::BlockState::RETIRED, target.state);
+}
+
+TEST_F(MemoryShrinkTcTest, TC_brpc_func_Pool_001)
+{
+    ASSERT_NO_FATAL_FAILURE(InitPool());
+    const auto before = Snapshot();
+    pthread_spin_lock(&Gc().spinlock_aligned_);
+    Gc().space_.end_ = before.highWater + 2 * BLOCK_BYTES;
+    pthread_spin_unlock(&Gc().spinlock_aligned_);
+    ASSERT_EQ(UBS_OK, Gc().maintainer_.ExpandMiniFromHighWater(Gc()));
+    ASSERT_EQ(UBS_OK, Gc().maintainer_.ExpandDirectFromHighWater(Gc()));
+    const auto after = Snapshot();
+    EXPECT_EQ(before.miniResident + 1, after.miniResident);
+    EXPECT_EQ(before.dirResident + 1, after.dirResident);
+    EXPECT_EQ(before.highWater + 2 * BLOCK_BYTES, after.highWater);
+    const auto adds = AddAddresses();
+    ASSERT_EQ(before.blocksCut + 2, adds.size());
+    EXPECT_EQ(before.highWater, adds[before.blocksCut]);
+    EXPECT_EQ(before.highWater + BLOCK_BYTES, adds.back());
+    EXPECT_EQ(0U, Snapshot().expandRoom);
+    EXPECT_EQ(UBS_ERROR, Gc().maintainer_.ExpandMiniFromHighWater(Gc()));
+    EXPECT_EQ(UBS_ERROR, Gc().maintainer_.ExpandDirectFromHighWater(Gc()));
+    const auto held = AllocateMinis(static_cast<uint32_t>(after.miniTotalMinis));
+    ASSERT_EQ(after.miniTotalMinis, held.size());
+    ASSERT_EQ(0U, Snapshot().miniFreeMinis);
+    uintptr_t first = 0;
+    uintptr_t second = 0;
+    uintptr_t unavailable = 0;
+    ASSERT_TRUE(Gc().maintainer_.running.load());
+    EXPECT_FALSE(allocator_.Allocate(unavailable));
+    EXPECT_EQ(1U, Snapshot().expandMiniFail);
+    ASSERT_TRUE(allocator_.DirectAllocate(BLOCK_BYTES, first));
+    ASSERT_TRUE(allocator_.DirectAllocate(BLOCK_BYTES, second));
+    EXPECT_FALSE(allocator_.DirectAllocate(SIZE_4K, unavailable));
+    EXPECT_EQ(adds, AddAddresses());
+    EXPECT_EQ(after.highWater, Snapshot().highWater);
+    allocator_.DirectFree(second);
+    allocator_.DirectFree(first);
+    FreeMinis(held);
+}
+
+TEST_F(MemoryShrinkTcTest, TC_brpc_func_Pool_002)
+{
+    ASSERT_NO_FATAL_FAILURE(InitPool(2, 2, false, 1, 1));
+    Gc().maintainer_.Stop(Gc());
+    const auto ready = shrink::FixedGlobalCache::NowMs() + DECAY_MS;
+    RetireAt(ready);
+    RetireAt(ready + 200);
+    const auto retired = Snapshot();
+    ASSERT_EQ(1U, retired.miniFreeVa);
+    ASSERT_EQ(1U, retired.dirFreeVa);
+    const auto mini = Gc().blocks_[Gc().mini_.retiredVas.back()].address;
+    const auto direct = Gc().blocks_[Gc().direct_.retiredVas.back()].address;
+    ASSERT_NE(mini, direct);
+
+    const auto held = AllocateMinis(32);
+    ASSERT_EQ(32U, held.size());
+    ASSERT_TRUE(Gc().maintainer_.NeedAsyncExpand(Gc()));
+    const auto addsBeforeReuse = AddAddresses().size();
+    ASSERT_EQ(UBS_OK, Gc().maintainer_.DoExpandMini(Gc()));
+    const auto addsAfterReuse = AddAddresses();
+    ASSERT_EQ(addsBeforeReuse + 1, addsAfterReuse.size());
+    EXPECT_EQ(mini, addsAfterReuse[addsBeforeReuse]);
+    EXPECT_EQ(retired.miniResident + 1, Snapshot().miniResident);
+    EXPECT_EQ(retired.highWater, Snapshot().highWater);
+    ASSERT_EQ(0U, Snapshot().miniFreeVa);
+    ASSERT_EQ(1U, Snapshot().dirFreeVa);
+
+    const auto extra = AllocateMinis(32);
+    ASSERT_EQ(32U, extra.size());
+    ASSERT_TRUE(Gc().maintainer_.NeedAsyncExpand(Gc()));
+    ASSERT_EQ(UBS_OK, Gc().maintainer_.DoExpandMini(Gc()));
+    EXPECT_EQ(retired.highWater, AddAddresses().back());
+    EXPECT_EQ(retired.miniResident + 2, Snapshot().miniResident);
+    EXPECT_EQ(1U, Snapshot().dirFreeVa);
+    uintptr_t directHeld = 0;
+    ASSERT_TRUE(allocator_.DirectAllocate(BLOCK_BYTES, directHeld));
+    ASSERT_TRUE(Gc().maintainer_.NeedDirectAsyncExpand(Gc()));
+    ASSERT_EQ(UBS_OK, Gc().maintainer_.DoExpandDirect(Gc()));
+    EXPECT_EQ(direct, AddAddresses().back());
+    EXPECT_EQ(retired.dirResident + 1, Snapshot().dirResident);
+    EXPECT_EQ(retired.highWater + BLOCK_BYTES, Snapshot().highWater);
+    allocator_.DirectFree(directHeld);
+    FreeMinis(extra);
+    FreeMinis(held);
+}
+
+TEST_F(MemoryShrinkTcTest, TC_brpc_func_Pool_003)
+{
+    ASSERT_NO_FATAL_FAILURE(InitPool(2, 3, false, 0, 1));
+    Gc().maintainer_.Stop(Gc());
+    const auto *candidate = DirectCandidate();
+    ASSERT_NE(nullptr, candidate);
+    const auto target = candidate->address;
+    const auto callback = Gc().options_.expanded_callback;
+    Gc().options_.expanded_callback = [callback, target](uintptr_t address, uint64_t size, uint32_t flags) {
+        return address == target && flags == shrink::REMOVE ? UBS_ERROR : callback(address, size, flags);
+    };
+    const auto ready = shrink::FixedGlobalCache::NowMs() + DECAY_MS;
+    RetireAt(ready);
+    EXPECT_EQ(shrink::BlockState::ERROR, Block(target).state);
+    EXPECT_EQ(0U, Snapshot().dirFreeVa);
+    EXPECT_EQ(1U, Snapshot().shrinkDirectFail);
+    RetireAt(ready + 200);
+    EXPECT_EQ(1U, Snapshot().shrinkDirectTotal);
+    for (uint32_t i = 0; i < 2; ++i) {
+        ASSERT_EQ(UBS_OK, Gc().maintainer_.DoExpandDirect(Gc()));
+        EXPECT_NE(target, AddAddresses().back());
+    }
+    EXPECT_EQ(shrink::BlockState::ERROR, Block(target).state);
+    Gc().options_.expanded_callback = callback;
+}
+
+TEST_F(MemoryShrinkTcTest, TC_brpc_func_Pool_004)
+{
+    ASSERT_NO_FATAL_FAILURE(InitPool(2, 2, false, 0, 1));
+    Gc().maintainer_.Stop(Gc());
+    auto *target = DirectCandidate();
+    ASSERT_NE(nullptr, target);
+    MOCKER(madvise).expects(once()).will(returnValue(-1));
+    RetireAt(shrink::FixedGlobalCache::NowMs() + DECAY_MS);
+    GlobalMockObject::verify();
+    EXPECT_EQ(shrink::BlockState::RETIRED, target->state);
+    ASSERT_EQ(UBS_OK, Gc().maintainer_.DoExpandDirect(Gc()));
+    EXPECT_EQ(target->address, AddAddresses().back());
+    uintptr_t initial = 0;
+    uintptr_t reused = 0;
+    ASSERT_TRUE(allocator_.DirectAllocate(BLOCK_BYTES, initial));
+    ASSERT_TRUE(allocator_.DirectAllocate(BLOCK_BYTES, reused));
+    EXPECT_TRUE(initial == target->address || reused == target->address);
+    allocator_.DirectFree(initial);
+    allocator_.DirectFree(reused);
+}
+
+TEST_F(MemoryShrinkTcTest, TC_brpc_func_Pool_005)
+{
+    ASSERT_NO_FATAL_FAILURE(InitPool(2, 2, false, 1, 1));
+    Gc().maintainer_.Stop(Gc());
+    const auto callback = Gc().options_.expanded_callback;
+    Gc().options_.expanded_callback = [this, callback](uintptr_t address, uint64_t size, uint32_t flags) {
+        if (flags == shrink::REMOVE) {
+            const auto &meta = Block(address);
+            EXPECT_EQ(shrink::BlockState::RETIRING, meta.state);
+            if (meta.isDirect) {
+                EXPECT_FALSE(shrink::DirectPool::IsUsable(meta));
+                uintptr_t available = 0;
+                if (allocator_.DirectAllocate(BLOCK_BYTES, available)) {
+                    EXPECT_NE(address, available);
+                    allocator_.DirectFree(available);
+                } else {
+                    ADD_FAILURE() << "Expected a surviving DIRECT block";
+                }
+            } else {
+                EXPECT_EQ(nullptr, meta.freeHead);
+                EXPECT_EQ(0U, meta.freeMinis);
+            }
+        }
+        return callback(address, size, flags);
+    };
+    const auto ready = shrink::FixedGlobalCache::NowMs() + DECAY_MS;
+    RetireAt(ready);
+    RetireAt(ready + 200);
+    Gc().options_.expanded_callback = callback;
+    EXPECT_EQ(1U, Snapshot().shrinkMiniTotal);
+    EXPECT_EQ(1U, Snapshot().shrinkDirectTotal);
+    EXPECT_EQ(1U, Snapshot().miniFreeVa);
+    EXPECT_EQ(1U, Snapshot().dirFreeVa);
+}
+
+TEST_F(MemoryShrinkTcTest, TC_brpc_func_Pool_006)
+{
+    ASSERT_NO_FATAL_FAILURE(InitPool(2, 2, false, 0, 1));
+    RetireAt(shrink::FixedGlobalCache::NowMs() + DECAY_MS);
+    ASSERT_EQ(1U, Snapshot().dirFreeVa);
+    const auto before = Snapshot();
+    const auto removes = RemoveCount();
+    const auto callback = Gc().options_.expanded_callback;
+    Gc().options_.expanded_callback = [this, callback](uintptr_t address, uint64_t size, uint32_t flags) {
+        if (flags == shrink::REMOVE) {
+            EXPECT_FALSE(Gc().maintainer_.thread.joinable());
+            unsigned char residency = 0;
+            EXPECT_EQ(0, mincore(reinterpret_cast<void *>(address), SIZE_4K, &residency));
+        }
+        return callback(address, size, flags);
+    };
+    allocator_.UnInit();
+    EXPECT_EQ(removes + before.miniResident + before.dirResident, RemoveCount());
+    unsigned char residency = 0;
+    const int result = mincore(reinterpret_cast<void *>(before.vaStart), SIZE_4K, &residency);
+    const int savedErrno = errno;
+    EXPECT_EQ(-1, result);
+    EXPECT_EQ(ENOMEM, savedErrno);
+}
