@@ -72,3 +72,16 @@ foreach(TEST_CASE IN ITEMS
     add_test(NAME ${TEST_CASE} COMMAND memory_shrink_tc_test --gtest_filter=UrmaPoolStartupTest.${TEST_CASE})
     set_tests_properties(${TEST_CASE} PROPERTIES TIMEOUT 1 FAIL_REGULAR_EXPRESSION "Running 0 tests")
 endforeach()
+
+foreach(TEST_CASE IN ITEMS
+        TC_brpc_func_Direct_alloc_001 TC_brpc_func_Direct_alloc_002
+        TC_brpc_func_Direct_alloc_003 TC_brpc_func_Direct_alloc_004
+        TC_brpc_func_Direct_alloc_005 TC_brpc_func_Direct_alloc_006
+        TC_brpc_func_Direct_free_001 TC_brpc_func_Direct_free_002 TC_brpc_func_Direct_free_003
+        TC_brpc_func_Direct_shrink_001 TC_brpc_func_Direct_shrink_002
+        TC_brpc_func_Direct_shrink_003 TC_brpc_func_Direct_shrink_004 TC_brpc_func_Direct_shrink_005
+        TC_brpc_func_Pool_001 TC_brpc_func_Pool_002 TC_brpc_func_Pool_003
+        TC_brpc_func_Pool_004 TC_brpc_func_Pool_005 TC_brpc_func_Pool_006)
+    add_test(NAME ${TEST_CASE} COMMAND memory_shrink_tc_test --gtest_filter=MemoryShrinkTcTest.${TEST_CASE})
+    set_tests_properties(${TEST_CASE} PROPERTIES TIMEOUT 1 FAIL_REGULAR_EXPRESSION "Running 0 tests")
+endforeach()
