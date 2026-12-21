@@ -1255,3 +1255,573 @@ TEST_F(MemoryShrinkTcTest, TC_brpc_func_Pool_006)
     EXPECT_EQ(-1, result);
     EXPECT_EQ(ENOMEM, savedErrno);
 }
+
+TEST_F(MemoryShrinkTcTest, TC_brpc_func_TC_alloc_001)
+{
+    ASSERT_NO_FATAL_FAILURE(InitPool());
+    const auto before = Snapshot();
+    ASSERT_EQ(64U, before.miniTotalMinis);
+    const uint64_t availableBefore = AvailableMinis();
+
+    uintptr_t address = 0;
+    ASSERT_TRUE(allocator_.Allocate(address));
+    EXPECT_NE(0U, address);
+    EXPECT_EQ(address, allocator_.MiniBlockHead(address));
+    EXPECT_EQ(availableBefore - 1, AvailableMinis());
+
+    allocator_.Free(address);
+    EXPECT_EQ(availableBefore, AvailableMinis());
+    EXPECT_EQ(before.miniResident, Snapshot().miniResident);
+}
+
+TEST_F(MemoryShrinkTcTest, TC_brpc_func_TC_alloc_003)
+{
+    ASSERT_NO_FATAL_FAILURE(InitPool());
+    uintptr_t seed = 0;
+    ASSERT_TRUE(allocator_.Allocate(seed));
+    auto &tc = allocator_.GetTC();
+    ASSERT_EQ(15U, tc.unaligned_free_count_);
+    const auto before = Snapshot();
+    const auto expected = reinterpret_cast<uintptr_t>(tc.unaligned_head_);
+    uintptr_t address = 0;
+    ASSERT_TRUE(allocator_.Allocate(address));
+    EXPECT_EQ(expected, address);
+    EXPECT_EQ(14U, tc.unaligned_free_count_);
+    EXPECT_EQ(before.miniFreeMinis, Snapshot().miniFreeMinis);
+    EXPECT_EQ(before.expandMiniTotal, Snapshot().expandMiniTotal);
+    allocator_.Free(address);
+    allocator_.Free(seed);
+}
+
+TEST_F(MemoryShrinkTcTest, TC_brpc_func_TC_alloc_004)
+{
+    ASSERT_NO_FATAL_FAILURE(InitPool());
+    const auto seed = AllocateMinis(1);
+    ASSERT_EQ(1U, seed.size());
+    auto &tc = allocator_.GetTC();
+    ASSERT_EQ(15U, tc.unaligned_free_count_);
+    const auto before = Snapshot();
+    const auto addresses = AllocateMinis(8);
+    ASSERT_EQ(8U, addresses.size());
+    EXPECT_EQ(8U, std::set<uintptr_t>(addresses.begin(), addresses.end()).size());
+    EXPECT_EQ(7U, tc.unaligned_free_count_);
+    EXPECT_EQ(before.miniFreeMinis, Snapshot().miniFreeMinis);
+    EXPECT_EQ(before.miniResident, Snapshot().miniResident);
+    FreeMinis(addresses);
+    FreeMinis(seed);
+}
+
+TEST_F(MemoryShrinkTcTest, TC_brpc_func_TC_alloc_005)
+{
+    ASSERT_NO_FATAL_FAILURE(InitPool());
+    constexpr uint32_t THREADS = 4;
+    constexpr uint32_t PER_THREAD = 16;
+    std::vector<uintptr_t> held[THREADS];
+    std::mutex mutex;
+    std::condition_variable cv;
+    uint32_t ready = 0;
+    bool release = false;
+    std::vector<std::thread> threads;
+    for (uint32_t i = 0; i < THREADS; ++i) {
+        threads.emplace_back([&, i] {
+            held[i] = AllocateMinis(PER_THREAD);
+            {
+                std::unique_lock<std::mutex> lock(mutex);
+                ++ready;
+                cv.notify_all();
+                cv.wait(lock, [&] { return release; });
+            }
+            FreeMinis(held[i]);
+        });
+    }
+    {
+        std::unique_lock<std::mutex> lock(mutex);
+        const bool allReady = cv.wait_for(lock, std::chrono::milliseconds(100), [&] { return ready == THREADS; });
+        EXPECT_TRUE(allReady);
+        if (allReady) {
+            std::set<uintptr_t> unique;
+            for (const auto &addresses : held) {
+                EXPECT_EQ(PER_THREAD, addresses.size());
+                unique.insert(addresses.begin(), addresses.end());
+            }
+            EXPECT_EQ(THREADS * PER_THREAD, unique.size());
+            EXPECT_EQ(0U, Snapshot().miniFreeMinis);
+        }
+        release = true;
+    }
+    cv.notify_all();
+    for (auto &thread : threads) {
+        thread.join();
+    }
+    EXPECT_EQ(64U, Snapshot().miniFreeMinis);
+    EXPECT_EQ(2U, Snapshot().miniResident);
+}
+
+TEST_F(MemoryShrinkTcTest, TC_brpc_func_TC_alloc_006)
+{
+    ASSERT_NO_FATAL_FAILURE(InitPool());
+    const auto seed = AllocateMinis(1);
+    ASSERT_EQ(1U, seed.size());
+    auto &tc = allocator_.GetTC();
+    ASSERT_EQ(15U, tc.unaligned_free_count_);
+    const auto before = Snapshot();
+    constexpr uint16_t COUNT = 8;
+    uintptr_t addresses[COUNT]{};
+    auto *output = addresses;
+    ASSERT_TRUE(allocator_.BatchAllocate(COUNT, output));
+    EXPECT_EQ(7U, tc.unaligned_free_count_);
+    EXPECT_EQ(0U, tc.n_m_aligned_free_count_);
+    for (uint16_t i = 1; i < COUNT; ++i) {
+        EXPECT_EQ(64U * SIZE_1K, addresses[i] - addresses[i - 1]);
+    }
+    EXPECT_EQ(before.miniFreeMinis, Snapshot().miniFreeMinis);
+    EXPECT_EQ(before.miniResident, Snapshot().miniResident);
+    allocator_.BatchFree(COUNT, addresses);
+    FreeMinis(seed);
+}
+
+TEST_F(MemoryShrinkTcTest, TC_brpc_func_TC_alloc_007)
+{
+    ASSERT_NO_FATAL_FAILURE(InitPool());
+    const auto seed = AllocateMinis(16);
+    ASSERT_EQ(16U, seed.size());
+    FreeMinis(seed);
+    auto &tc = allocator_.GetTC();
+    ASSERT_EQ(16U, tc.n_m_aligned_free_count_);
+    const auto before = Snapshot();
+    shrink::FixedLinkedBlock *head = nullptr;
+    ASSERT_TRUE(allocator_.BatchAllocateWithLinkList(16, head));
+    EXPECT_EQ(0U, tc.n_m_aligned_free_count_);
+    EXPECT_EQ(0U, tc.unaligned_free_count_);
+    EXPECT_EQ(before.miniFreeMinis, Snapshot().miniFreeMinis);
+    EXPECT_EQ(before.miniResident, Snapshot().miniResident);
+    uintptr_t addresses[16]{};
+    for (auto &address : addresses) {
+        ASSERT_NE(nullptr, head);
+        address = reinterpret_cast<uintptr_t>(head);
+        head = head->next;
+    }
+    EXPECT_EQ(nullptr, head);
+    allocator_.BatchFree(15, addresses);
+    EXPECT_EQ(15U, tc.unaligned_free_count_);
+    allocator_.Free(addresses[15]);
+    EXPECT_EQ(0U, tc.unaligned_free_count_);
+    EXPECT_EQ(16U, tc.n_m_aligned_free_count_);
+}
+
+TEST_F(MemoryShrinkTcTest, TC_brpc_func_TC_alloc_008)
+{
+    ASSERT_NO_FATAL_FAILURE(InitPool(2, 1, true));
+    MOCKER_CPP(&shrink::Maintainer::RequestExpandMini)
+        .expects(never())
+        .will(returnValue(static_cast<ock::ubs::Result>(UBS_OK)));
+    const auto addresses = AllocateMinis(48);
+    GlobalMockObject::verify();
+    ASSERT_EQ(48U, addresses.size());
+    EXPECT_TRUE(MiniExpanded(2, 0));
+    FreeMinis(addresses);
+}
+
+TEST_F(MemoryShrinkTcTest, TC_brpc_func_TC_alloc_009)
+{
+    ASSERT_NO_FATAL_FAILURE(InitPool(2, 1, true));
+    const auto before = Snapshot();
+    const auto addresses = AllocateMinis(52);
+    ASSERT_EQ(52U, addresses.size());
+    ASSERT_TRUE(WaitFor([this] { return MiniExpanded(3, 1); }));
+    EXPECT_EQ(before.highWater, AddAddresses().back());
+    EXPECT_EQ(before.miniTotalMinis + 32, Snapshot().miniTotalMinis);
+    FreeMinis(addresses);
+}
+
+TEST_F(MemoryShrinkTcTest, TC_brpc_func_TC_alloc_010)
+{
+    ASSERT_NO_FATAL_FAILURE(InitPool(2, 1, true));
+    PauseAdd();
+    auto addresses = AllocateMinis(52);
+    const bool paused = WaitFor([this] { return AddPaused(); });
+    EXPECT_EQ(52U, addresses.size());
+    EXPECT_TRUE(paused);
+    EXPECT_EQ(0U, Snapshot().expandMiniTotal);
+    ReleaseAdd();
+    ASSERT_TRUE(WaitFor([this] { return MiniExpanded(3, 1); }));
+
+    const auto secondHighWater = Snapshot().highWater;
+    const auto extra = AllocateMinis(28);
+    addresses.insert(addresses.end(), extra.begin(), extra.end());
+    ASSERT_EQ(80U, addresses.size());
+    ASSERT_TRUE(WaitFor([this] { return MiniExpanded(4, 2); }));
+    EXPECT_EQ(secondHighWater, AddAddresses().back());
+    FreeMinis(addresses);
+}
+
+TEST_F(MemoryShrinkTcTest, TC_brpc_func_TC_alloc_012)
+{
+    ASSERT_NO_FATAL_FAILURE(InitPool(1));
+    shrink::FixedMiniBlock *held = nullptr;
+    ASSERT_EQ(32U, Gc().BatchAllocate(32, shrink::BatchFill::AllowPartial, held));
+    ASSERT_TRUE(Gc().maintainer_.NeedAsyncExpand(Gc()));
+    PauseAdd(true);
+    ASSERT_EQ(UBS_OK, Gc().maintainer_.RequestExpandDirect(Gc(), shrink::ExpandWait::Async));
+    ASSERT_TRUE(WaitFor([this] { return AddPaused(); }));
+
+    bool allocated = false;
+    std::atomic<bool> finished{false};
+    std::thread requester([this, &allocated, &finished] {
+        uintptr_t address = 0;
+        allocated = allocator_.Allocate(address);
+        if (allocated) {
+            allocator_.Free(address);
+        }
+        finished.store(true);
+    });
+    auto &maintainer = Gc().maintainer_;
+    const bool syncPending = WaitFor([&] {
+        std::lock_guard<std::mutex> lock(maintainer.mutex);
+        return maintainer.miniExpandPending && maintainer.miniExpandBySync.load();
+    });
+    EXPECT_TRUE(syncPending);
+    Gc().BatchFree(held, 32);
+    EXPECT_FALSE(maintainer.NeedAsyncExpand(Gc()));
+    ReleaseAdd();
+    const bool completed = syncPending && WaitFor([&] { return finished.load(); });
+    EXPECT_TRUE(completed);
+    if (!completed) {
+        maintainer.Stop(Gc());
+    }
+    requester.join();
+    EXPECT_TRUE(allocated);
+    EXPECT_TRUE(MiniExpanded(1, 1));
+    EXPECT_EQ(0U, Snapshot().expandMiniFail);
+    EXPECT_EQ(32U, Snapshot().miniFreeMinis);
+}
+
+TEST_F(MemoryShrinkTcTest, TC_brpc_func_TC_alloc_013)
+{
+    ASSERT_NO_FATAL_FAILURE(InitPool(1, 1, true));
+    failAdd_.store(true);
+    const auto held = AllocateMinis(32);
+    ASSERT_EQ(32U, held.size());
+    ASSERT_TRUE(WaitFor([this] { return Snapshot().expandMiniFail > 0; }));
+    Gc().maintainer_.Stop(Gc());
+    ASSERT_EQ(0U, Snapshot().miniFreeMinis);
+    MOCKER_CPP(&shrink::Maintainer::RequestExpandMini)
+        .expects(exactly(RETRY_LIMIT))
+        .with(any(), eq(shrink::ExpandWait::Async))
+        .will(returnValue(static_cast<ock::ubs::Result>(UBS_OK)));
+    uintptr_t address = 0;
+    EXPECT_FALSE(allocator_.Allocate(address));
+    GlobalMockObject::verify();
+    EXPECT_EQ(1U, Snapshot().miniResident);
+    EXPECT_EQ(2U, AddAddresses().size());
+    FreeMinis(held);
+}
+
+TEST_F(MemoryShrinkTcTest, TC_brpc_func_TC_alloc_013_PartialProgressResetsRetries)
+{
+    ASSERT_NO_FATAL_FAILURE(InitPool(1, 1, true));
+    Gc().maintainer_.Stop(Gc());
+    shrink::FixedMiniBlock *replenish = nullptr;
+    shrink::FixedMiniBlock *held = nullptr;
+    ASSERT_EQ(MINI_BATCH, Gc().BatchAllocate(MINI_BATCH, shrink::BatchFill::AllowPartial, replenish));
+    ASSERT_EQ(MINI_BATCH, Gc().BatchAllocate(MINI_BATCH, shrink::BatchFill::AllowPartial, held));
+    ASSERT_EQ(0U, Snapshot().miniFreeMinis);
+    std::set<shrink::FixedMiniBlock *> expected;
+    auto *node = replenish;
+    for (uint16_t i = 0; i < MINI_BATCH && node != nullptr; ++i, node = node->next) {
+        expected.insert(node);
+    }
+    ASSERT_EQ(MINI_BATCH, expected.size());
+
+    g_retryBatch = replenish;
+    g_retryRequests = 0;
+    MOCKER_CPP(&shrink::Maintainer::RequestExpandMini)
+        .expects(exactly(REPLENISH_ROUND + 1 + RETRY_LIMIT))
+        .will(invoke(ReplenishMiniOnRequest));
+    shrink::FixedMiniBlock *partial = nullptr;
+    const auto count = Gc().BatchAllocate(2 * MINI_BATCH, shrink::BatchFill::RequireFull, partial);
+    GlobalMockObject::verify();
+    EXPECT_EQ(MINI_BATCH, count);
+    std::set<shrink::FixedMiniBlock *> actual;
+    node = partial;
+    for (uint32_t i = 0; i < count && node != nullptr; ++i, node = node->next) {
+        actual.insert(node);
+    }
+    EXPECT_EQ(expected, actual);
+    EXPECT_EQ(nullptr, g_retryBatch);
+    EXPECT_EQ(REPLENISH_ROUND + 1 + RETRY_LIMIT, g_retryRequests);
+    if (g_retryBatch != nullptr) {
+        Gc().BatchFree(g_retryBatch, MINI_BATCH);
+        g_retryBatch = nullptr;
+    }
+    if (count != 0) {
+        Gc().BatchFree(partial, count);
+    }
+    Gc().BatchFree(held, MINI_BATCH);
+    EXPECT_EQ(2U * MINI_BATCH, Snapshot().miniFreeMinis);
+}
+
+TEST_F(MemoryShrinkTcTest, TC_brpc_func_TC_free_001)
+{
+    ASSERT_NO_FATAL_FAILURE(InitPool());
+    const auto before = AvailableMinis();
+    shrink::FixedPoolDumpData held;
+    shrink::FixedPoolDumpData released;
+    ASSERT_NO_FATAL_FAILURE(ExerciseMiniRelease(32, held, released));
+    EXPECT_EQ(before, AvailableMinis());
+    EXPECT_EQ(held.miniResident, released.miniResident);
+}
+
+TEST_F(MemoryShrinkTcTest, TC_brpc_func_TC_free_002)
+{
+    ASSERT_NO_FATAL_FAILURE(InitPool());
+    const uint64_t before = AvailableMinis();
+    const auto addresses = AllocateMinis(16);
+    ASSERT_EQ(16U, addresses.size());
+    std::thread releaser([this, &addresses]() { FreeMinis(addresses); });
+    releaser.join();
+    EXPECT_EQ(before, AvailableMinis());
+}
+
+TEST_F(MemoryShrinkTcTest, TC_brpc_func_TC_free_003)
+{
+    ASSERT_NO_FATAL_FAILURE(InitPool());
+    const uint64_t before = AvailableMinis();
+    uintptr_t address = 0;
+    ASSERT_TRUE(allocator_.Allocate(address));
+    EXPECT_EQ(before - 1, AvailableMinis());
+    allocator_.Free(address);
+    EXPECT_EQ(before, AvailableMinis());
+}
+
+TEST_F(MemoryShrinkTcTest, TC_brpc_func_TC_free_004)
+{
+    ASSERT_NO_FATAL_FAILURE(InitPool());
+    shrink::FixedPoolDumpData held;
+    shrink::FixedPoolDumpData released;
+    ASSERT_NO_FATAL_FAILURE(ExerciseMiniRelease(16, held, released));
+    ASSERT_FALSE(held.tcs.empty());
+    ASSERT_FALSE(released.tcs.empty());
+    EXPECT_EQ(0U, held.tcs.front().alignedMinis);
+    EXPECT_EQ(0U, released.tcs.front().unaligned);
+    EXPECT_EQ(16U, released.tcs.front().alignedMinis);
+    EXPECT_EQ(held.miniFreeMinis, released.miniFreeMinis);
+}
+
+TEST_F(MemoryShrinkTcTest, TC_brpc_func_TC_free_005)
+{
+    ASSERT_NO_FATAL_FAILURE(InitPool());
+    const auto before = AvailableMinis();
+    const auto addresses = AllocateMinis(32);
+    ASSERT_EQ(32U, addresses.size());
+    for (size_t i = 0; i < 16; ++i) {
+        allocator_.Free(addresses[i]);
+        allocator_.Free(addresses[i + 16]);
+    }
+    EXPECT_EQ(before, AvailableMinis());
+}
+
+TEST_F(MemoryShrinkTcTest, TC_brpc_func_TC_free_006)
+{
+    ASSERT_NO_FATAL_FAILURE(InitPool());
+    shrink::FixedPoolDumpData held;
+    shrink::FixedPoolDumpData released;
+    ASSERT_NO_FATAL_FAILURE(ExerciseMiniRelease(48, held, released));
+    ASSERT_FALSE(released.tcs.empty());
+    EXPECT_EQ(16U, released.tcs.front().alignedMinis);
+    EXPECT_EQ(0U, released.tcs.front().unaligned);
+    EXPECT_EQ(held.miniFreeMinis + 32, released.miniFreeMinis);
+    EXPECT_EQ(64U, AvailableMinis());
+}
+
+TEST_F(MemoryShrinkTcTest, TC_brpc_func_TC_shrink_001)
+{
+    constexpr uint16_t INITIAL_MINI_BLOCKS = 32;
+    constexpr uint32_t MIN_RESIDENT = INITIAL_MINI_BLOCKS - 1;
+    ASSERT_NO_FATAL_FAILURE(InitPool(INITIAL_MINI_BLOCKS, 1, false, MIN_RESIDENT, 1));
+    Gc().maintainer_.Stop(Gc());
+    const auto before = Snapshot();
+    ASSERT_EQ(INITIAL_MINI_BLOCKS, before.miniResident);
+    uintptr_t address = 0;
+    ASSERT_TRUE(allocator_.Allocate(address));
+    const auto afterAlloc = Snapshot();
+    EXPECT_EQ(INITIAL_MINI_BLOCKS, afterAlloc.miniResident);
+    EXPECT_EQ(before.highWater, afterAlloc.highWater);
+    auto &target = Block(address);
+    ASSERT_LT(target.address, before.highWater);
+    ASSERT_EQ(shrink::BlockState::ACTIVE, target.state);
+    allocator_.Free(address);
+    allocator_.GetTC().UnInit();
+    ASSERT_EQ(shrink::BlockState::FULL_FREE, target.state);
+
+    RetireAt(target.fullFreeSinceMs + DECAY_MS);
+    EXPECT_EQ(shrink::BlockState::RETIRED, target.state);
+    const auto afterRetire = Snapshot();
+    EXPECT_EQ(MIN_RESIDENT, afterRetire.miniResident);
+    EXPECT_EQ(before.highWater, afterRetire.highWater);
+}
+
+TEST_F(MemoryShrinkTcTest, TC_brpc_func_TC_shrink_002)
+{
+    constexpr uint16_t INITIAL_MINI_BLOCKS = 32;
+    constexpr uint32_t MINIS_PER_BLOCK = BLOCK_BYTES / (64U * SIZE_1K);
+    constexpr uint32_t TEST_DECAY_MS = 20;
+    constexpr uint32_t TEST_TICK_MS = 2;
+    ASSERT_NO_FATAL_FAILURE(InitPool(INITIAL_MINI_BLOCKS, 1, false, 0, 0, TEST_DECAY_MS, TEST_TICK_MS));
+    const auto before = Snapshot();
+    ASSERT_EQ(INITIAL_MINI_BLOCKS, before.miniResident);
+
+    constexpr uint32_t REQUEST_MINIS = INITIAL_MINI_BLOCKS * MINIS_PER_BLOCK + MINI_BATCH;
+    const auto addresses = AllocateMinis(REQUEST_MINIS);
+    ASSERT_EQ(REQUEST_MINIS, addresses.size());
+    Gc().maintainer_.Stop(Gc());
+    const auto expanded = Snapshot();
+    ASSERT_EQ(INITIAL_MINI_BLOCKS + 1U, expanded.miniResident);
+    const auto adds = AddAddresses();
+    ASSERT_EQ(before.blocksCut + 1U, adds.size());
+    auto &target = Block(addresses.back());
+    const auto expandedAddress = target.address;
+    ASSERT_EQ(adds.back(), expandedAddress);
+
+    FreeMinis(addresses);
+    allocator_.GetTC().UnInit();
+    ASSERT_EQ(shrink::BlockState::FULL_FREE, target.state);
+    Gc().shrink_.Remove(target);
+    Gc().shrink_.Push(target);
+    const auto idleStart = shrink::FixedGlobalCache::NowMs();
+    for (auto *candidate = Gc().shrink_.candidateHead; candidate != nullptr; candidate = candidate->candNext) {
+        candidate->fullFreeSinceMs = idleStart;
+    }
+
+    testing::internal::CaptureStdout();
+    Gc().maintainer_.Start(Gc());
+    const bool retired = WaitFor([this] { return Snapshot().miniFreeVa == 1; });
+    Gc().maintainer_.Stop(Gc());
+    const auto logs = testing::internal::GetCapturedStdout();
+    ASSERT_TRUE(retired) << logs;
+
+    const auto after = Snapshot();
+    EXPECT_EQ(INITIAL_MINI_BLOCKS, after.miniResident);
+    EXPECT_EQ(expanded.highWater, after.highWater);
+    ASSERT_EQ(shrink::BlockState::RETIRED, target.state);
+    ASSERT_EQ(1U, Gc().mini_.retiredVas.size());
+    EXPECT_EQ(expandedAddress, Gc().blocks_[Gc().mini_.retiredVas.back()].address);
+    unsigned char residency = 0;
+    EXPECT_EQ(0, mincore(reinterpret_cast<void *>(expandedAddress), SIZE_4K, &residency));
+
+    const auto idleMs = Gc().shrink_.claim.ageMs;
+    EXPECT_GE(idleMs, TEST_DECAY_MS);
+    const auto expectedLog = "[IOBUF_POOL] [shrink] mini pool: block " + std::to_string(target.blockIndex) +
+        " idle=" + std::to_string(idleMs) + "ms >= decay=" + std::to_string(TEST_DECAY_MS) +
+        "ms (all-free & block-pure), waterline: free_after_retire=32 >= max(min_free=0, 80% of resident=32)=26, "
+        "resident=33 > min_resident; pool at claim: used=0 free=33 full_free=33";
+    EXPECT_NE(std::string::npos, logs.find(expectedLog)) << logs;
+}
+
+TEST_F(MemoryShrinkTcTest, TC_brpc_func_TC_shrink_003)
+{
+    shrink::ShrinkPolicy policy;
+    policy.freeRatio = 80;
+    shrink::ShrinkPoolUsage usage;
+    usage.used = 8;
+    usage.minResident = 32;
+    usage.resident = 48;
+    EXPECT_TRUE(shrink::ShrinkPlane::WaterlineAllows(usage, policy));
+    usage.resident = 41;
+    EXPECT_EQ(32U, shrink::ShrinkPlane::WaterlineThreshold(41, 0, 80));
+    EXPECT_TRUE(shrink::ShrinkPlane::WaterlineAllows(usage, policy));
+    usage.resident = 40;
+    EXPECT_FALSE(shrink::ShrinkPlane::WaterlineAllows(usage, policy));
+}
+
+TEST_F(MemoryShrinkTcTest, TC_brpc_func_TC_shrink_004)
+{
+    ASSERT_NO_FATAL_FAILURE(CheckSharedCooldown(false));
+}
+
+TEST_F(MemoryShrinkTcTest, TC_brpc_func_TC_shrink_005)
+{
+    shrink::ShrinkPlane plane;
+    shrink::MiniPool miniPool;
+    shrink::MiniPoolEnv env;
+    env.shrink = &plane;
+    miniPool.Init(1, env);
+    shrink::BlockMeta meta;
+    meta.state = shrink::BlockState::FULL_FREE;
+    meta.fullFreeSinceMs = 10;
+    plane.Push(meta);
+    miniPool.NoteBorrowFromFull(meta);
+    EXPECT_EQ(nullptr, plane.candidateHead);
+    miniPool.NoteReturnToFull(meta, 100);
+    EXPECT_FALSE(shrink::ShrinkPlane::DecayAged(meta, 149, 50));
+    EXPECT_TRUE(shrink::ShrinkPlane::DecayAged(meta, 150, 50));
+}
+
+TEST_F(MemoryShrinkTcTest, TC_brpc_func_TC_shrink_007)
+{
+    ASSERT_NO_FATAL_FAILURE(InitPool(2, 1, false, 1, 1, DECAY_MS, 1000, 200, 0));
+    Gc().maintainer_.Stop(Gc());
+    uintptr_t held = 0;
+    ASSERT_TRUE(allocator_.Allocate(held));
+    allocator_.Free(held);
+    const auto before = Snapshot();
+    ASSERT_EQ(1U, before.miniUsed);
+    ASSERT_EQ(shrink::BlockState::ACTIVE, Block(held).state);
+    ASSERT_EQ(16U, Block(held).freeMinis);
+    RetireAt(shrink::FixedGlobalCache::NowMs() + DECAY_MS);
+    const auto after = Snapshot();
+    ASSERT_EQ(1U, after.miniResident);
+    ASSERT_EQ(1U, after.miniFreeVa);
+    EXPECT_EQ(1U, after.miniUsed);
+    const auto &retired = Gc().blocks_[Gc().mini_.retiredVas.back()];
+    EXPECT_EQ(shrink::BlockState::RETIRED, retired.state);
+    EXPECT_NE(Block(held).address, retired.address);
+    EXPECT_EQ(shrink::BlockState::ACTIVE, Block(held).state);
+}
+
+TEST_F(MemoryShrinkTcTest, TC_brpc_func_TC_shrink_008)
+{
+    ASSERT_NO_FATAL_FAILURE(InitPool());
+    Gc().maintainer_.Stop(Gc());
+    const auto held = AllocateMinis(64);
+    ASSERT_EQ(64U, held.size());
+    ASSERT_TRUE(Gc().maintainer_.NeedAsyncExpand(Gc()));
+    ASSERT_EQ(UBS_OK, Gc().maintainer_.DoExpandMini(Gc()));
+    ASSERT_EQ(3U, Snapshot().miniResident);
+    FreeMinis(held);
+    allocator_.GetTC().UnInit();
+    ASSERT_EQ(96U, Snapshot().miniFreeMinis);
+    const auto ready = shrink::FixedGlobalCache::NowMs() + DECAY_MS;
+    RetireAt(ready);
+    ASSERT_EQ(2U, Snapshot().miniResident);
+    RetireAt(ready + 200);
+    EXPECT_EQ(2U, Snapshot().miniResident);
+    EXPECT_EQ(2U, Snapshot().miniMinResident);
+    EXPECT_EQ(1U, Snapshot().shrinkMiniTotal);
+}
+
+TEST_F(MemoryShrinkTcTest, TC_brpc_func_TC_shrink_010)
+{
+    uintptr_t expanded = 0;
+    ASSERT_NO_FATAL_FAILURE(PrepareRetiredExpansion(expanded));
+    const auto before = Snapshot();
+    const auto held = AllocateMinis(32);
+    ASSERT_EQ(32U, held.size());
+    ASSERT_TRUE(Gc().maintainer_.NeedAsyncExpand(Gc()));
+    const auto addsBeforeReuse = AddAddresses().size();
+    ASSERT_EQ(UBS_OK, Gc().maintainer_.DoExpandMini(Gc()));
+    const auto addsAfterReuse = AddAddresses();
+    ASSERT_EQ(addsBeforeReuse + 1, addsAfterReuse.size());
+    EXPECT_EQ(expanded, addsAfterReuse[addsBeforeReuse]);
+    EXPECT_EQ(before.highWater, Snapshot().highWater);
+    EXPECT_EQ(before.miniResident + 1, Snapshot().miniResident);
+    EXPECT_EQ(0U, Snapshot().miniFreeVa);
+    EXPECT_EQ(shrink::BlockState::FULL_FREE, Block(expanded).state);
+    const auto extra = AllocateMinis(16);
+    ASSERT_EQ(16U, extra.size());
+    for (auto address : extra) {
+        EXPECT_EQ(expanded, Block(address).address);
+    }
+    FreeMinis(extra);
+    FreeMinis(held);
+}
