@@ -2,7 +2,7 @@
 
 UBSocket是用户态无感加速库，在用户态截获标准POSIX socket接口，南向对接urma通过UB高性能网络协议进行加速。UBSocket技术架构图如下：
 
-![ubsocket_struct](./figures/ubsocket_struct.png)
+![image.png](https://raw.atomgit.com/user-images/assets/9964684/0fc99f47-fc4f-4acc-be73-b347663c8082/image.png 'image.png')
 
 **UBSocket关键流程**
 - 应用创建Socket链接；
