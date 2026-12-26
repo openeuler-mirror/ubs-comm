@@ -225,7 +225,7 @@ SerResult SubscriberServiceImp::CreateSubscriber(const std::string &serverUrl, u
     return SER_OK;
 }
 
-void SubscriberServiceImp::DestroySubscriber(NetRef<Subscriber> &subscriber)
+void SubscriberServiceImp::DestroySubscriber(const NetRef<Subscriber> &subscriber)
 {
     if (subscriber == nullptr) {
         return;
@@ -235,8 +235,7 @@ void SubscriberServiceImp::DestroySubscriber(NetRef<Subscriber> &subscriber)
     if (mDriverPtr) {
         mDriverPtr->DestroyEndpoint(subscriber->GetEp());
     }
-    // Set(nullptr) 会释放最后一个引用并销毁 Subscriber，避免调用方 NetRef 析构时对已释放对象二次 DecreaseRef
-    subscriber.Set(nullptr);
+    subscriber->DecreaseRef();
 }
 
 MulticastConfig &SubscriberServiceImp::GetConfig()
