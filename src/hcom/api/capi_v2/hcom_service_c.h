@@ -409,6 +409,15 @@ void ubs_hcom_service_set_timeout_threadnum(ubs_hcom_service service, uint32_t t
 
 void ubs_hcom_service_set_max_connection_cnt(ubs_hcom_service service, uint32_t maxConnCount);
 
+/*
+ * @brief Set the context store capacity for each channel before starting the service.
+ * @param service [in] Service handle.
+ * @param ctxStoreCapacity [in] Capacity in [128, 16777216], default 2097152.
+ * Channel initialization rounds the capacity down to a power of two.
+ * Out-of-range values and calls while the service is running leave the setting unchanged.
+ */
+void ubs_hcom_service_set_ctx_store_capacity(ubs_hcom_service service, uint32_t ctxStoreCapacity);
+
 void ubs_hcom_service_set_heartbeat_opt(ubs_hcom_service service, uint16_t idleSec, uint16_t probeTimes,
                                         uint16_t intervalSec);
 

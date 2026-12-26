@@ -645,6 +645,8 @@
 
 [2.2.2.1.19 ubs_hcom_set_log_handler [168](#ubs_hcom_set_log_handler-1)](#ubs_hcom_set_log_handler-1)
 
+[2.2.2.1.20 ubs_hcom_service_set_ctx_store_capacity](#ubs_hcom_service_set_ctx_store_capacity)
+
 [2.2.2.2 传输层 [169](#传输层-1)](#传输层-1)
 
 [2.2.2.2.1 ubs_hcom_driver_register_tls_cb [169](#ubs_hcom_driver_register_tls_cb)](#ubs_hcom_driver_register_tls_cb)
@@ -7860,6 +7862,33 @@ void ubs_hcom_set_log_handler(ubs_hcom_log_handler h)
 数据类型解释如下：
 
 typedef void (\*ubs_hcom_log_handler)(int level, const char \*msg).
+
+##### ubs_hcom_service_set_ctx_store_capacity
+
+1.  函数定义
+
+设置 Service 下每个 Channel 的上下文存储容量。
+
+2.  实现说明
+
+```c
+void ubs_hcom_service_set_ctx_store_capacity(ubs_hcom_service service, uint32_t ctxStoreCapacity);
+```
+
+请在调用 `ubs_hcom_service_start` 前设置容量。Service 运行期间调用此接口或传入超出范围的容量时，原配置保持不变。
+
+Channel 初始化时，实际容量向下对齐到 2 的幂。例如，设置为 1000 时，实际容量为 512。
+
+3.  参数说明
+
+| 参数名 | 数据类型 | 参数类型 | 描述 |
+|--------|----------|----------|------|
+| service | ubs_hcom_service | 入参 | 已创建的 Service 句柄。 |
+| ctxStoreCapacity | uint32_t | 入参 | 上下文存储容量，取值范围为 [128, 16777216]，默认值为 2097152。 |
+
+4.  返回值
+
+无
 
 #### 传输层
 
