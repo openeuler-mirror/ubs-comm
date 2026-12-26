@@ -1169,6 +1169,12 @@ void ubs_hcom_service_set_max_connection_cnt(ubs_hcom_service service, uint32_t 
     reinterpret_cast<UBSHcomService *>(service)->SetMaxConnectionCount(maxConnCount);
 }
 
+void ubs_hcom_service_set_ctx_store_capacity(ubs_hcom_service service, uint32_t ctxStoreCapacity)
+{
+    VALIDATE_SERVICE_NO_RET(service);
+    reinterpret_cast<UBSHcomService *>(service)->SetCtxStoreCapacity(ctxStoreCapacity);
+}
+
 void ubs_hcom_service_set_heartbeat_opt(ubs_hcom_service service, uint16_t idleSec, uint16_t probeTimes,
                                         uint16_t intervalSec)
 {

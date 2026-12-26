@@ -147,6 +147,19 @@ TEST_F(TestHcomCapi, TestConvertServiceConnectOptionsToInnerOptionsFail)
     EXPECT_NE(ubs_hcom_service_connect(service, "url", nullptr, connectOpt), 0);
 }
 
+TEST_F(TestHcomCapi, TestServiceSetCtxStoreCapacity)
+{
+    EXPECT_NO_FATAL_FAILURE(ubs_hcom_service_set_ctx_store_capacity(0, NN_NO1024));
+
+    ubs_hcom_service_options opt{};
+    ubs_hcom_service service = 0;
+    ASSERT_EQ(ubs_hcom_service_create(C_SERVICE_RDMA, "service0", opt, &service), 0);
+    UBSHcomService *servicePtr = reinterpret_cast<UBSHcomService *>(service);
+    MOCKER_CPP_VIRTUAL(*servicePtr, &UBSHcomService::SetCtxStoreCapacity).expects(once());
+    EXPECT_NO_FATAL_FAILURE(ubs_hcom_service_set_ctx_store_capacity(service, NN_NO1024));
+    ubs_hcom_service_destroy(service, "service0");
+}
+
 TEST_F(TestHcomCapi, TestServiceDoConnectFail)
 {
     ubs_hcom_service_options opt{};
