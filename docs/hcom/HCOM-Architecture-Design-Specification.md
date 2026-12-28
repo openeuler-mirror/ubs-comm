@@ -551,7 +551,7 @@ struct UBSHcomNetDriverOptions {
 /* heart beat attribute */
     uint16_t heartBeatIdleTime = NN_NO60;// heart beat idle time, in seconds
     uint16_t heartBeatProbeTimes = NN_NO7;// heart beat probe times
-    uint16_t heartBeatProbeInterval = NN_NO2;// heart beat probe interval, in seconds
+    uint16_t heartBeatProbeInterval = NN_NO2;// heartbeat thread scan interval, in seconds
 /* options for only tcp protocol */
 // timeout during io (s), it should be [-1, 1024], -1 means do not set, 0 means never timeout during io
     int16_t tcpUserTimeout = -1; 

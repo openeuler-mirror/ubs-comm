@@ -54,7 +54,6 @@ NResult NetDriverUB::Initialize(const UBSHcomNetDriverOptions &option)
     }
     mEnableTls = option.enableTls;
     mHeartBeatIdleTime = mOptions.heartBeatIdleTime;
-    mHeartBeatProbeInterval = mOptions.heartBeatProbeInterval;
 
     // create context and initialize
     if (((result = CreateContext()) != NN_OK)) {

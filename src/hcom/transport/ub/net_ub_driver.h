@@ -100,7 +100,6 @@ protected:
     UBMemoryRegionFixedBuffer *mDriverSendMR = nullptr;
     MemoryRegionChecker mMrChecker;
     uint32_t mHeartBeatIdleTime = NN_NO8;
-    uint32_t mHeartBeatProbeInterval = NN_NO1;
 
 private:
     NResult CreateSendMr(uint8_t slave);

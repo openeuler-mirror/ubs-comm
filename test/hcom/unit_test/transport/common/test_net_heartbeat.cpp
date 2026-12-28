@@ -106,47 +106,65 @@ TEST_F(TestNetHeartbeat, StartWithMrError)
     EXPECT_EQ(result, 2);
 }
 
-TEST_F(TestNetHeartbeat, DetectSingleEpHbStateWithInvalidParam)
+TEST_F(TestNetHeartbeat, DetectRdmaAsyncEpHbWithInvalidParam)
 {
-    UBSHcomNetEndpoint *ep = nullptr;
     UBSHcomNetTransRequest req{};
-    EXPECT_NO_FATAL_FAILURE(mHb->DetectSingleEpHbState(dynamic_cast<NetAsyncEndpoint *>(ep),
-                                                       dynamic_cast<NetDriverRDMAWithOob *>(mDriver), req,
-                                                       RDMAOpContextInfo::HB_WRITE));
+    EXPECT_NO_FATAL_FAILURE(mHb->DetectRdmaAsyncEpHb(nullptr, dynamic_cast<NetDriverRDMAWithOob *>(mDriver), req));
 }
 
-TEST_F(TestNetHeartbeat, DetectSingleEpHbStateWithBrokenEp)
+TEST_F(TestNetHeartbeat, DetectRdmaAsyncEpHbWithBrokenEp)
 {
     RDMAAsyncEndPoint *rdmaEp = nullptr;
     UBSHcomNetWorkerIndex index{};
     UBSHcomNetEndpoint *ep = new NetAsyncEndpoint(0, rdmaEp, (NetDriverRDMAWithOob *)mDriver, index);
     UBSHcomNetTransRequest req{};
 
-    MOCKER_CPP(&NetAsyncEndpoint::checkTargetHbTime).stubs().will(returnValue(true));
-    MOCKER_CPP(&NetAsyncEndpoint::HbCheckStateNormal).stubs().will(returnValue(false));
     MOCKER_CPP(&NetAsyncEndpoint::HbBrokenEp).stubs().will(returnValue(true));
     MOCKER_CPP(&NetDriverRDMAWithOob::ProcessEpError).stubs().will(ignoreReturnValue());
 
-    EXPECT_NO_FATAL_FAILURE(mHb->DetectSingleEpHbState(dynamic_cast<NetAsyncEndpoint *>(ep),
-                                                       dynamic_cast<NetDriverRDMAWithOob *>(mDriver), req,
-                                                       RDMAOpContextInfo::HB_WRITE));
+    EXPECT_NO_FATAL_FAILURE(mHb->DetectRdmaAsyncEpHb(dynamic_cast<NetAsyncEndpoint *>(ep),
+                                                     dynamic_cast<NetDriverRDMAWithOob *>(mDriver), req));
+    auto asyncEp = dynamic_cast<NetAsyncEndpoint *>(ep);
+    ASSERT_NE(asyncEp, nullptr);
+    EXPECT_TRUE(asyncEp->HbBrokenEp());
+    EXPECT_FALSE(asyncEp->HbState().MarkProbePosted(0));
 }
 
-TEST_F(TestNetHeartbeat, DetectSingleEpHbStateWithOUTBrokenEp)
+TEST_F(TestNetHeartbeat, DetectRdmaAsyncEpHbSkipsNotEstablished)
 {
     RDMAAsyncEndPoint *rdmaEp = nullptr;
     UBSHcomNetWorkerIndex index{};
     UBSHcomNetEndpoint *ep = new NetAsyncEndpoint(0, rdmaEp, (NetDriverRDMAWithOob *)mDriver, index);
     UBSHcomNetTransRequest req{};
 
-    MOCKER_CPP(&NetAsyncEndpoint::checkTargetHbTime).stubs().will(returnValue(true));
-    MOCKER_CPP(&NetAsyncEndpoint::HbCheckStateNormal).stubs().will(returnValue(false));
-    MOCKER_CPP(&NetAsyncEndpoint::HbBrokenEp).stubs().will(returnValue(false));
+    EXPECT_NO_FATAL_FAILURE(mHb->DetectRdmaAsyncEpHb(dynamic_cast<NetAsyncEndpoint *>(ep),
+                                                     dynamic_cast<NetDriverRDMAWithOob *>(mDriver), req));
+    auto asyncEp = dynamic_cast<NetAsyncEndpoint *>(ep);
+    ASSERT_NE(asyncEp, nullptr);
+    EXPECT_FALSE(asyncEp->HbBrokenEp());
+    EXPECT_FALSE(asyncEp->State().Compare(NEP_BROKEN));
+    EXPECT_TRUE(asyncEp->HbState().MarkProbePosted(0));
+}
 
-    EXPECT_NO_FATAL_FAILURE(mHb->DetectSingleEpHbState(dynamic_cast<NetAsyncEndpoint *>(ep),
-                                                       dynamic_cast<NetDriverRDMAWithOob *>(mDriver), req,
-                                                       RDMAOpContextInfo::HB_WRITE));
-    EXPECT_EQ(ep->State().Compare(NEP_BROKEN), true);
+TEST_F(TestNetHeartbeat, DetectRdmaAsyncEpHbMarksBrokenState)
+{
+    RDMAAsyncEndPoint *rdmaEp = nullptr;
+    UBSHcomNetWorkerIndex index{};
+    UBSHcomNetEndpoint *ep = new NetAsyncEndpoint(0, rdmaEp, (NetDriverRDMAWithOob *)mDriver, index);
+    auto asyncEp = dynamic_cast<NetAsyncEndpoint *>(ep);
+    ASSERT_NE(asyncEp, nullptr);
+    asyncEp->State().Set(NEP_ESTABLISHED);
+    asyncEp->HbState().Configure(1, 1, 0, 1);
+    asyncEp->HbState().OnEstablished(0);
+    ASSERT_TRUE(asyncEp->HbState().MarkProbePosted(0));
+    ASSERT_EQ(asyncEp->HbState().NextAction(1001, 0), HeartbeatState::HB_BROKEN);
+    MOCKER_CPP(&NetDriverRDMAWithOob::ProcessEpError).stubs().will(ignoreReturnValue());
+
+    UBSHcomNetTransRequest req{};
+    EXPECT_NO_FATAL_FAILURE(mHb->DetectRdmaAsyncEpHb(asyncEp, (NetDriverRDMAWithOob *)mDriver, req));
+    EXPECT_TRUE(asyncEp->State().Compare(NEP_BROKEN));
+    EXPECT_TRUE(asyncEp->HbBrokenEp());
+    EXPECT_FALSE(asyncEp->HbState().MarkProbePosted(0));
 }
 
 #ifdef UB_BUILD_ENABLED

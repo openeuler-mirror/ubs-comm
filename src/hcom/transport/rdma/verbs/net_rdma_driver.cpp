@@ -53,7 +53,6 @@ NResult NetDriverRDMA::Initialize(const UBSHcomNetDriverOptions &option)
     }
     mEnableTls = option.enableTls;
     mHeartBeatIdleTime = mOptions.heartBeatIdleTime;
-    mHeartBeatProbeInterval = mOptions.heartBeatProbeInterval;
 
     // create context and initialize
     if (((verbsRes = CreateContext()) != NN_OK)) {

@@ -24,6 +24,9 @@ NetAsyncEndpoint::NetAsyncEndpoint(uint64_t id, RDMAAsyncEndPoint *ep, NetDriver
       mEp(ep),
       mDriver(driver)
 {
+    const uint64_t nowMs = NetMonotonic::TimeMs();
+    mLastActivityMs.store(nowMs, std::memory_order_relaxed);
+
     if (mDriver != nullptr) {
         mDriver->IncreaseRef();
     }
@@ -42,7 +45,8 @@ NetAsyncEndpoint::NetAsyncEndpoint(uint64_t id, RDMAAsyncEndPoint *ep, NetDriver
     mIsNeedSendHb = true;
     if (mDriver != nullptr) {
         mHeartBeatIdleTime = mDriver->GetHbIdleTime();
-        UpdateTargetHbTime();
+        mHbState.Configure(mHeartBeatIdleTime, mDriver->GetHbProbeTimes(), nowMs);
+        mTargetHbTime = NetMonotonic::TimeSec() + mHeartBeatIdleTime;
     }
 
     OBJ_GC_INCREASE(NetAsyncEndpoint);

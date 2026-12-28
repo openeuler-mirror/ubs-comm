@@ -179,7 +179,7 @@ struct UBSHcomConnSecureOptions {
 struct UBSHcomHeartBeatOptions {
     uint16_t heartBeatIdleSec = 60; // 发送心跳保活消息间隔时间
     uint16_t heartBeatProbeTimes = 7; // 发送心跳探测失败/没收到回复重试次数，超了认为连接已经断开
-    uint16_t heartBeatProbeIntervalSec = 2; // 发送心跳后再次发送时间
+    uint16_t heartBeatProbeIntervalSec = 2; // 心跳线程扫描周期（秒）
 };
 
 enum class UBSHcomFlowCtrlLevel : uint8_t
