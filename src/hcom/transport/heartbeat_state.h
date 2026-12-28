@@ -12,6 +12,7 @@
 #ifndef OCK_HEARTBEAT_STATE_H
 #define OCK_HEARTBEAT_STATE_H
 
+#include <algorithm>
 #include <cstdint>
 #include <mutex>
 
@@ -43,6 +44,7 @@ public:
             static_cast<uint64_t>(attemptTimeoutSec == 0 ? HB_PROBE_TIMEOUT_SEC : attemptTimeoutSec) * NN_NO1000;
         mProbeTimes = (probeTimes == 0) ? static_cast<uint16_t>(NN_NO7) : probeTimes;
         mNextProbeTimeMs = nowMs + mIdleMs;
+        mLastObservedActivityMs = 0;
         mTerminal = RUNNING;
         ResetLocked();
     }
@@ -75,6 +77,14 @@ public:
         std::lock_guard<std::mutex> lock(mMutex);
         if (mTerminal != RUNNING) {
             return (mTerminal == BROKEN) ? HB_BROKEN : HB_WAIT;
+        }
+        if (lastActivityMs != 0 && lastActivityMs != mLastObservedActivityMs) {
+            // A business success occurred since the last scan; even if the endpoint is idle again,
+            // retire the old probe and failures before starting a new round.
+            mLastObservedActivityMs = lastActivityMs;
+            ResetFailureLocked();
+            ClearAttemptLocked();
+            mNextProbeTimeMs = std::max(mNextProbeTimeMs, lastActivityMs + mIdleMs);
         }
         if (nowMs < lastActivityMs + mIdleMs) {
             // Business traffic is alive; retire any in-flight probe and the failure count.
@@ -189,6 +199,7 @@ private:
     uint16_t mFailStreak = 0;
     uint64_t mNextProbeTimeMs = 0;
     uint64_t mDeadlineMs = 0;
+    uint64_t mLastObservedActivityMs = 0;
     bool mProbeInFlight = false;
     Terminal mTerminal = RUNNING;
 };
