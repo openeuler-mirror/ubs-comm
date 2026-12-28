@@ -132,6 +132,58 @@ TEST_F(TestHeartbeatState, BusinessActivitySuppressesProbe)
     EXPECT_EQ(state.NextAction(120000, 90000), HeartbeatState::HB_SEND);
 }
 
+TEST_F(TestHeartbeatState, TrafficBetweenScansBreaksFailureStreak)
+{
+    HeartbeatState s;
+    s.Configure(2, 2, 0);
+    ASSERT_EQ(s.NextAction(2000, 0), HeartbeatState::HB_SEND);
+    ASSERT_TRUE(s.MarkProbePosted(2000));
+    ASSERT_EQ(s.NextAction(6000, 0), HeartbeatState::HB_SEND);
+    ASSERT_TRUE(s.MarkProbePosted(6000));
+    ASSERT_EQ(s.FailStreak(), static_cast<uint16_t>(1));
+
+    auto action = s.NextAction(10000, 7000);
+    EXPECT_EQ(action, HeartbeatState::HB_SEND);
+    EXPECT_EQ(s.FailStreak(), static_cast<uint16_t>(0));
+    EXPECT_FALSE(StateIsProbeInFlight(s));
+}
+
+TEST_F(TestHeartbeatState, UnchangedActivityTimestampStillAccumulatesFailures)
+{
+    HeartbeatState s;
+    s.Configure(30, 2, 0);
+
+    // First scan observes a non-zero business activity timestamp and starts its idle window.
+    EXPECT_EQ(s.NextAction(30000, 30000), HeartbeatState::HB_WAIT);
+    EXPECT_EQ(s.FailStreak(), static_cast<uint16_t>(0));
+
+    // Subsequent scans keep the same non-zero timestamp: it must not reset failures.
+    ASSERT_EQ(s.NextAction(60000, 30000), HeartbeatState::HB_SEND);
+    ASSERT_TRUE(s.MarkProbePosted(60000));
+    EXPECT_EQ(s.NextAction(64000, 30000), HeartbeatState::HB_SEND);
+    EXPECT_EQ(s.FailStreak(), static_cast<uint16_t>(1));
+    ASSERT_TRUE(s.MarkProbePosted(64000));
+    EXPECT_EQ(s.NextAction(67999, 30000), HeartbeatState::HB_WAIT);
+    EXPECT_EQ(s.FailStreak(), static_cast<uint16_t>(1));
+    EXPECT_EQ(s.NextAction(68000, 30000), HeartbeatState::HB_BROKEN);
+    EXPECT_EQ(s.FailStreak(), static_cast<uint16_t>(2));
+    EXPECT_TRUE(StateIsBroken(s));
+}
+
+TEST_F(TestHeartbeatState, BusinessActivityDoesNotShortenExistingCooldown)
+{
+    HeartbeatState s;
+    s.Configure(30, 4, 0);
+    ASSERT_TRUE(s.OnProbeResult(true, 50000));
+    EXPECT_EQ(s.mNextProbeTimeMs, static_cast<uint64_t>(80000));
+
+    // A delayed business-success timestamp must not pull the heartbeat cooldown earlier.
+    EXPECT_EQ(s.NextAction(60000, 40000), HeartbeatState::HB_WAIT);
+    EXPECT_EQ(s.mNextProbeTimeMs, static_cast<uint64_t>(80000));
+    EXPECT_EQ(s.NextAction(79999, 40000), HeartbeatState::HB_WAIT);
+    EXPECT_EQ(s.NextAction(80000, 40000), HeartbeatState::HB_SEND);
+}
+
 TEST_F(TestHeartbeatState, SuccessResetsFailureStateAndCooldown)
 {
     ASSERT_EQ(state.NextAction(30000, 0), HeartbeatState::HB_SEND);
