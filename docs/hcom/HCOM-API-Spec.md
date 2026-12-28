@@ -7809,7 +7809,7 @@ void ubs_hcom_service_set_heartbeat_opt(ubs_hcom_service service, uint16_t idleS
 | service | ubs_hcom_service | 入参 | 创建的ubs_hcom_service对象。 |
 | idleSec | uint16_t | 入参 | 发送心跳保活消息间隔时间。 |
 | probeTimes | uint16_t | 入参 | 发送心跳探测失败/没收到回复重试次数，超了认为连接已经断开。 |
-| intervalSec | uint16_t | 入参 | 发送心跳后再次发送时间。 |
+| intervalSec | uint16_t | 入参 | 心跳线程扫描周期（秒）；不控制单次探测超时或重发间隔。 |
 
 4.  返回值
 
@@ -8530,7 +8530,7 @@ using UBSHcomNetDriverEndpointSecInfoValidator = std::function\<int(uint64_t ctx
 |----|----|----|----|
 | heartBeatIdleSec | uint16_t | 发送心跳保活消息间隔时间。 | 60 |
 | heartBeatProbeTimes | uint16_t | 发送心跳探测失败/没收到回复重试次数，超了认为连接已经断开。 | 7 |
-| heartBeatProbeIntervalSec | uint16_t | 发送心跳后再次发送时间。 | 2 |
+| heartBeatProbeIntervalSec | uint16_t | 心跳线程扫描周期（秒）；不控制单次探测超时或重发间隔。 | 2 |
 
 ##### UBSHcomMultiRailOptions
 

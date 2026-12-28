@@ -6561,7 +6561,7 @@ void ubs\_hcom\_service\_set\_heartbeat\_opt\(ubs\_hcom\_service service, uint16
 |service|ubs_hcom_service|入参|创建的ubs_hcom_service对象。|
 |idleSec|uint16_t|入参|发送心跳保活消息间隔时间。|
 |probeTimes|uint16_t|入参|发送心跳探测失败/没收到回复重试次数，超过认为连接已经断开。|
-|intervalSec|uint16_t|入参|发送心跳后再次发送时间。|
+|intervalSec|uint16_t|入参|心跳线程扫描周期（秒）；不控制单次探测超时或重发间隔。|
 
 **返回值<a name="section851917373122"></a>**
 
@@ -7302,7 +7302,7 @@ bool PrivateKeyCallback(const std::string &name, std::string &value, void *&keyP
 |--|--|--|--|
 |heartBeatIdleSec|uint16_t|发送心跳保活消息间隔时间。|60|
 |heartBeatProbeTimes|uint16_t|发送心跳探测失败/没收到回复重试次数，超过认为连接已经断开。|7|
-|heartBeatProbeIntervalSec|uint16_t|发送心跳后再次发送时间。|2|
+|heartBeatProbeIntervalSec|uint16_t|心跳线程扫描周期（秒）；不控制单次探测超时或重发间隔。|2|
 
 ##### UBSHcomMultiRailOptions<a name="ZH-CN_TOPIC_0000002566159044"></a>
 
@@ -7396,7 +7396,7 @@ bool PrivateKeyCallback(const std::string &name, std::string &value, void *&keyP
 |heartbeat attribute|
 |heartBeatIdleTime|uint16_t|60|正常发送心跳的周期。范围为0~1024，不包含0，单位s。|
 |heartBeatProbeTimes|uint16_t|7|最大允许发送保活探测包的次数（RDMA不生效）。范围为0~1024，不包含0。|
-|heartBeatProbeInterval|uint16_t|2|没有接收到对方确认，继续发送保活探测包的发送频率。范围为0~1024，不包含0。|
+|heartBeatProbeInterval|uint16_t|2|心跳线程扫描周期（秒）；不控制单次探测超时或重发间隔。范围为0~1024，不包含0。|
 |options for protocol|
 |tcpUserTimeout|int16_t|-1|TCP协议下，在IO时的超时时间，单位为秒，-1为不设置，0为永不超时，范围为[-1, 1024]。|
 |tcpEnableNoDelay|bool|true|TCP协议下，是否设置TCP_NODELAY参数。|
@@ -7621,7 +7621,7 @@ void Invalid\(\);
 |--|--|--|
 |heartBeatIdleSec|uint16_t|发送心跳保活消息间隔时间。|
 |heartBeatProbeTimes|uint16_t|发送心跳探测失败/没收到回复重试次数，超了认为连接已经断开。|
-|heartBeatProbeIntervalSec|uint16_t|发送心跳后再次发送时间。|
+|heartBeatProbeIntervalSec|uint16_t|心跳线程扫描周期（秒）；不控制单次探测超时或重发间隔。|
 
 ##### MultiRequest<a name="ZH-CN_TOPIC_0000002581233124"></a>
 
@@ -7905,7 +7905,7 @@ void Invalid\(\);
 |workerThreadPriority|int|-|Worker线程优先级，取值范围[-20, 20]，20优先级最低，-20优先级最高，0不进行优先级设置。|
 |heartBeatIdleTime|uint16_t|-|正常发送心跳的周期。取值范围[1, 1024]，单位s。|
 |heartBeatProbeTimes|uint16_t|-|最大允许发送保活探测包的次数（RDMA不生效）。取值范围[1, 1024]，单位s。|
-|heartBeatProbeInterval|uint16_t|-|没有接收到对方确认，继续发送保活探测包的发送频率。取值范围[1, 1024]，单位s。|
+|heartBeatProbeInterval|uint16_t|-|心跳线程扫描周期（秒）；不控制单次探测超时或重发间隔。取值范围[1, 1024]，单位s。|
 |tcpUserTimeout|int16_t|-|IO时的超时时间，-1表示直接返回，0表示永久阻塞。取值范围[1, 1024]，单位s。|
 |tcpEnableNoDelay|bool|-|TCP的TCP_NODELAY选项设置。|
 |tcpSendZCopy|bool|-|TCP协议下，是否在双边消息时在UBS Comm内部是否会拷贝用户消息到内部内存。如果不拷贝，则需要保证消息的生命周期长于消息发送完成回调函数调用时。|

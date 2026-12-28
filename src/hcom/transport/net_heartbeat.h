@@ -22,7 +22,7 @@ namespace hcom {
 class NetUBAsyncEndpoint;
 class NetDriverUBWithOob;
 class NetAsyncEndpoint;
-class RDMAQp;
+class NetDriverRDMAWithOob;
 
 class NetHeartbeat {
 public:
@@ -49,9 +49,6 @@ private:
     void RunInHbThread();
     void DetectHbState();
 
-    template <typename T, typename T1, typename T2>
-    void DetectSingleEpHbState(T *ep, T1 *driver, UBSHcomNetTransRequest &request, T2 opType);
-
     /// UBC 专用
     template <typename T>
     void DetectSingleEpHbState(NetUBAsyncEndpoint *ep, NetDriverUBWithOob *driver, UBSHcomNetTransRequest &request,
@@ -68,16 +65,10 @@ private:
     NResult SendTwoSideHeartBeat(UBSHcomNetEndpoint *endPoint);
 
 #ifdef RDMA_BUILD_ENABLED
-    /// RDMA 使用专用心跳 QP（未开启时内部回退主 QP）
-    RDMAQp *HeartbeatQp(NetAsyncEndpoint *ep, RDMAQp *normalQp);
+    // Single-QP RDMA async heartbeat state.
+    void DetectRdmaAsyncEpHb(NetAsyncEndpoint *ep, NetDriverRDMAWithOob *driver, UBSHcomNetTransRequest &request);
+    void MarkRdmaEpBroken(NetAsyncEndpoint *ep, NetDriverRDMAWithOob *driver);
 #endif
-
-    /// 其它传输不使用专用心跳 QP
-    template <typename T>
-    T *HeartbeatQp(NetUBAsyncEndpoint *, T *normalQp)
-    {
-        return normalQp;
-    }
 
     inline uintptr_t GetNextLocalOpHBAddress()
     {
@@ -106,7 +97,7 @@ private:
     uint64_t mRemoteNextOffset = 0;
     uint16_t mHeartBeatIdleTime = NN_NO60;
     uint32_t mHeartBeatProbeInterval = NN_NO2000000; // 2s
-    uint64_t mTarSec = 0;
+    uint64_t mNextScanMs = 0;
     uint64_t mCurrentSec = 0;
 };
 } // namespace hcom

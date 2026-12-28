@@ -59,6 +59,11 @@ public:
         return mHeartBeat->GetHbIdleTime();
     }
 
+    uint16_t GetHbProbeTimes() const
+    {
+        return mOptions.heartBeatProbeTimes == 0 ? static_cast<uint16_t>(NN_NO7) : mOptions.heartBeatProbeTimes;
+    }
+
 protected:
     int NewConnectionCB(OOBTCPConnection &conn);
     int SendFinished(RDMAOpContextInfo *ctx);
@@ -74,8 +79,10 @@ protected:
 
     int OneSideDoneCB(RDMAOpContextInfo *ctx);
     int SendFinishedCB(RDMAOpContextInfo *ctx);
+    int HandleHbWriteDone(RDMAOpContextInfo *ctx);
 
     void ProcessEpError(uintptr_t ep);
+    bool EnqueueEpCleanup(NetAsyncEndpoint *ep);
     void ProcessQPError(RDMAOpContextInfo *ctx);
     void ProcessErrorNewRequest(RDMAOpContextInfo *ctx);
     void ProcessErrorOneSideDone(RDMAOpContextInfo *ctx);

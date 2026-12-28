@@ -21,6 +21,7 @@
 #include "net_rdma_driver_oob.h"
 #include "net_security_alg.h"
 #include "rdma_composed_endpoint.h"
+#include "transport/heartbeat_state.h"
 #include "transport/net_endpoint_impl.h"
 
 namespace ock {
@@ -73,6 +74,27 @@ public:
     NResult PostWrite(const UBSHcomNetTransRequest &request) override;
     NResult PostWrite(const UBSHcomNetTransSglRequest &request) override;
     void UpdateTargetHbTime();
+    HeartbeatState &HbState()
+    {
+        return mHbState;
+    }
+
+    inline void OnTrafficSuccess()
+    {
+        mLastActivityMs.store(NetMonotonic::TimeMs(), std::memory_order_relaxed);
+    }
+
+    inline uint64_t LastActivityMs() const
+    {
+        return mLastActivityMs.load(std::memory_order_acquire);
+    }
+
+    inline void OnHbEstablished()
+    {
+        const uint64_t nowMs = NetMonotonic::TimeMs();
+        mLastActivityMs.store(nowMs, std::memory_order_relaxed);
+        mHbState.OnEstablished(nowMs);
+    }
 
     bool checkTargetHbTime(uint64_t currTime)
     {
@@ -125,6 +147,7 @@ public:
 
     inline void SetHbBrokenEp()
     {
+        mHbState.Stop();
         mHbBrokenEp = true;
     }
 
@@ -196,14 +219,9 @@ public:
     void Close() override
     {
         NN_LOG_INFO("Close ep id " << mId << " by user");
-        auto rdmaEp = GetRdmaEp();
-        auto qp = rdmaEp->Qp();
+        mHbState.Stop();
+        auto qp = GetRdmaEp()->Qp();
         qp->Stop();
-
-        auto hbQp = rdmaEp->HbQp();
-        if (hbQp != nullptr) {
-            hbQp->Stop();
-        }
     }
 
 protected:
@@ -271,19 +289,6 @@ private:
         return mIpEpNumAdded.exchange(false);
     }
 
-    /*
-     * @brief Get the qp used to send heartbeat, the dedicated heartbeat qp if available,
-     *        otherwise the normal qp as before
-     */
-    inline RDMAQp *GetHbQp() const
-    {
-        if (NN_UNLIKELY(mEp == nullptr)) {
-            return nullptr;
-        }
-        auto hbQp = mEp->HbQp();
-        return (hbQp != nullptr) ? hbQp : mEp->Qp();
-    }
-
     NResult PostSendRawNoCpyEncrypt(const UBSHcomNetTransRequest &request, uint32_t seqNo);
 
     RDMAAsyncEndPoint *mEp = nullptr;
@@ -297,6 +302,8 @@ private:
     uint64_t mHbMrSize = 0;
     uint64_t mTargetHbTime = 0;
     uint16_t mHeartBeatIdleTime = NN_NO60;
+    HeartbeatState mHbState;
+    std::atomic<uint64_t> mLastActivityMs{0};
     std::atomic<bool> mIpEpNumAdded{false}; /* whether the per-ip connection number has been increased */
 
     friend class NetDriverRDMAWithOob;

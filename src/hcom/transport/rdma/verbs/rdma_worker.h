@@ -18,7 +18,9 @@
 #include <atomic>
 #include <mutex>
 #include <thread>
+#include <unordered_set>
 #include <utility>
+#include <vector>
 
 #include "hcom.h"
 #include "net_ctx_info_pool.h"
@@ -30,6 +32,7 @@ namespace hcom {
 using RDMANewReqHandler = std::function<int(RDMAOpContextInfo *)>;
 using RDMAPostedHandler = std::function<int(RDMAOpContextInfo *)>;
 using RDMAOneSideDoneHandler = std::function<int(RDMAOpContextInfo *)>;
+using RDMAEpCleanupHandler = std::function<void(uintptr_t)>;
 
 // when there is no request from cq, call this
 using RDMAIdleHandler = UBSHcomNetDriverIdleHandler;
@@ -141,31 +144,12 @@ public:
         return mIndex;
     }
 
-    /*
-     * @brief Whether the dedicated heartbeat polling thread is running.
-     *        In-flight heartbeat contexts are reclaimed by that thread, so nobody else should drain them.
-     */
-    inline bool IsHbPolling() const
-    {
-        return mHbThreadStop.load();
-    }
-
     inline void SetIndex(const UBSHcomNetWorkerIndex &value)
     {
         mIndex = value;
     }
 
     RResult CreateQP(RDMAQp *&qp);
-
-    /*
-     * @brief Create a qp bound to the dedicated heartbeat cq, so that heartbeat completion
-     *        will not be queued behind user data completion.
-     *
-     * @param qp [out] the created qp, nullptr if dedicated heartbeat is not enabled
-     *
-     * @return 0 is successful
-     */
-    RResult CreateHbQp(RDMAQp *&qp);
 
     RResult PostReceive(RDMAQp *qp, uintptr_t bufAddress, uint32_t bufSize, uint32_t localKey);
     RResult PostSend(RDMAQp *qp, const RDMASendReadWriteRequest &req, uint32_t immData = 0);
@@ -228,6 +212,14 @@ public:
         mOneSideDoneHandler = handler;
     }
 
+    inline void RegisterEpCleanupHandler(const RDMAEpCleanupHandler &handler)
+    {
+        mEpCleanupHandler = handler;
+    }
+
+    bool EnqueueEpCleanup(UBSHcomNetEndpoint *ep);
+    void ProcessPendingEpCleanup();
+
     inline const std::string &Name() const
     {
         return mName;
@@ -254,8 +246,6 @@ protected:
     void RunInThread();
     void DoWithBusyPolling();
     void DoWithCQEventPolling();
-    void RunInHbThread();
-    void DoWithHbPolling();
 
 protected:
     std::string mName;
@@ -275,13 +265,6 @@ protected:
     int16_t mProgressCpuId = -1;
     bool mNeedStop = false;
 
-    // dedicated heartbeat cq and its polling thread, only used when HCOM_DEDICATED_HB_QP is enabled
-    RDMACq *mHbCq = nullptr;
-    std::thread mHbProgressThread;
-    std::atomic_bool mHbThreadStarted;
-    std::atomic_bool mHbThreadStop;
-    bool mHbNeedStop = false;
-
     RDMAOpContextInfoPool mOpCtxInfoPool;
     RDMASglContextInfoPool mSglCtxInfoPool;
 
@@ -296,6 +279,13 @@ protected:
 
     // no request will this
     RDMAIdleHandler mIdleHandler = nullptr;
+
+    // Heartbeat-triggered endpoint cleanup holds a strong endpoint reference until consumed.
+    RDMAEpCleanupHandler mEpCleanupHandler = nullptr;
+    std::mutex mPendingEpMutex;
+    std::vector<UBSHcomNetEndpointPtr> mPendingEps;
+    std::unordered_set<UBSHcomNetEndpoint *> mPendingEpSet;
+    bool mAcceptEpCleanup = false;
 
     int mProgressBatchSize = NN_NO4;
 

@@ -291,7 +291,7 @@ typedef struct {
     int workerThreadPriority;
     uint16_t heartBeatIdleTime;      // heart beat idle time, in seconds
     uint16_t heartBeatProbeTimes;    // heart beat probe times, in seconds
-    uint16_t heartBeatProbeInterval; // heart beat probe interval, in seconds
+    uint16_t heartBeatProbeInterval; // heartbeat thread scan interval, in seconds
     // timeout during io (s), it should be [-1, 1024], -1 means do not set, 0 means never timeout during io
     int16_t tcpUserTimeout;
     bool tcpEnableNoDelay; // tcp TCP_NODELAY option, true in default

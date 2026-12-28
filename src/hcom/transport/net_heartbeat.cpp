@@ -11,6 +11,8 @@
  */
 
 #include "net_heartbeat.h"
+#include <cstring>
+#include "heartbeat_state.h"
 #ifdef RDMA_BUILD_ENABLED
 #include "net_rdma_async_endpoint.h"
 #endif
@@ -103,14 +105,24 @@ void NetHeartbeat::RunInHbThread()
     /* set thread name */
     pthread_setname_np(pthread_self(), ("HCOMHb" + std::to_string(mDriver->GetId())).c_str());
 
-    mTarSec = NetMonotonic::TimeSec() + mHeartBeatIdleTime;
+    const uint64_t intervalMs = static_cast<uint64_t>(mHeartBeatProbeInterval) / NN_NO1000;
+    mNextScanMs = NetMonotonic::TimeMs() + static_cast<uint64_t>(mHeartBeatIdleTime) * NN_NO1000;
     while (!mNeedStopHb) {
-        mCurrentSec = NetMonotonic::TimeSec();
-        while (mCurrentSec > mTarSec) {
-            mTarSec = mCurrentSec + mHeartBeatProbeInterval / NN_NO1000000;
-            DetectHbState();
+        const uint64_t nowMs = NetMonotonic::TimeMs();
+        if (nowMs < mNextScanMs) {
+            const uint64_t remainingMs = mNextScanMs - nowMs;
+            const uint64_t sleepUs = remainingMs > NN_NO1000 ? static_cast<uint64_t>(NN_NO1000) * NN_NO1000 :
+                                                               remainingMs * NN_NO1000;
+            usleep(static_cast<useconds_t>(sleepUs > 0 ? sleepUs : 1));
+            continue;
         }
-        usleep(mHeartBeatProbeInterval);
+        mCurrentSec = NetMonotonic::TimeSec();
+        DetectHbState();
+        const uint64_t afterScanMs = NetMonotonic::TimeMs();
+        mNextScanMs += intervalMs;
+        if (mNextScanMs <= afterScanMs) {
+            mNextScanMs = afterScanMs + intervalMs;
+        }
     }
     NN_LOG_INFO("Heartbeat thread for driver " << mDriver->Name() << ", HCOMHb" << std::to_string(mDriver->GetId())
                                                << " exiting");
@@ -161,17 +173,6 @@ NResult NetHeartbeat::SendTwoSideHeartBeat(UBSHcomNetEndpoint *endPoint)
     return NN_OK;
 }
 
-#ifdef RDMA_BUILD_ENABLED
-RDMAQp *NetHeartbeat::HeartbeatQp(NetAsyncEndpoint *ep, RDMAQp *normalQp)
-{
-    if (NN_UNLIKELY(ep == nullptr)) {
-        return normalQp;
-    }
-    // GetHbQp falls back to the normal qp when there is no dedicated heartbeat qp
-    return ep->GetHbQp();
-}
-#endif
-
 template <typename T, typename T1, typename T2>
 NResult NetHeartbeat::SendHeartBeat(T *ep, T1 *driver, UBSHcomNetTransRequest &request, T2 opType)
 {
@@ -181,8 +182,7 @@ NResult NetHeartbeat::SendHeartBeat(T *ep, T1 *driver, UBSHcomNetTransRequest &r
         return NN_EP_NOT_ESTABLISHED;
     }
 
-    auto qp = HeartbeatQp(ep, ep->GetQp());
-    if (NN_UNLIKELY(qp == nullptr)) {
+    if (NN_UNLIKELY(ep->GetQp() == nullptr)) {
         NN_LOG_ERROR("Endpoint " << ep->mId << " invalid endpoint");
         return NN_ERROR;
     }
@@ -204,8 +204,8 @@ NResult NetHeartbeat::SendHeartBeat(T *ep, T1 *driver, UBSHcomNetTransRequest &r
     }
 #endif
     request.rAddress = ep->mRemoteHbAddress;
-    request.upCtxSize = 0;
     request.rKey = ep->mRemoteHbKey;
+    request.upCtxSize = 0;
 
     if (driver->ValidateMemoryRegion(request.lKey, request.lAddress, request.size) != NN_OK) {
         NN_LOG_ERROR("Endpoint " << ep->mId << " Invalid MemoryRegion or lkey");
@@ -218,54 +218,87 @@ NResult NetHeartbeat::SendHeartBeat(T *ep, T1 *driver, UBSHcomNetTransRequest &r
     }
 
     NResult result = NN_OK;
-    if (NN_UNLIKELY((result = worker->PostWrite(qp, request, opType)) != NN_OK)) {
+    if (NN_UNLIKELY((result = worker->PostWrite(ep->GetQp(), request, opType)) != NN_OK)) {
         NN_LOG_ERROR("Endpoint " << ep->mId << " failed to post write request, result " << result);
         return result;
     }
     return result;
 }
 
-template <typename T, typename T1, typename T2>
-void NetHeartbeat::DetectSingleEpHbState(T *ep, T1 *driver, UBSHcomNetTransRequest &request, T2 opType)
+#ifdef RDMA_BUILD_ENABLED
+void NetHeartbeat::MarkRdmaEpBroken(NetAsyncEndpoint *ep, NetDriverRDMAWithOob *driver)
+{
+    auto &state = ep->HbState();
+    NN_LOG_WARN("Ep id " << ep->Id() << " heartbeat failed " << state.FailStreak() << "/" << state.ProbeTimes()
+                         << " times, call broken handle");
+    if (ep->State().Compare(NEP_ESTABLISHED)) {
+        ep->State().Set(NEP_BROKEN);
+    }
+    ep->SetHbBrokenEp();
+    if (!driver->EnqueueEpCleanup(ep)) {
+        driver->ProcessEpError(reinterpret_cast<uintptr_t>(ep));
+    }
+}
+
+void NetHeartbeat::DetectRdmaAsyncEpHb(NetAsyncEndpoint *ep, NetDriverRDMAWithOob *driver,
+                                       UBSHcomNetTransRequest &request)
 {
     if (NN_UNLIKELY(ep == nullptr || driver == nullptr)) {
         NN_LOG_WARN("Invalid operation to dynamic cast");
         return;
     }
 
-    NResult result = NN_OK;
-    /* check if reach ep target hb time */
-    if (!ep->checkTargetHbTime(mCurrentSec)) {
+    auto &state = ep->HbState();
+    if (NN_UNLIKELY(ep->EPBrokenProcessed().load(std::memory_order_acquire))) {
+        state.Stop();
         return;
     }
-    if (ep->HbCheckStateNormal()) {
-        result = SendHeartBeat(ep, driver, request, opType);
-        if (result == NN_OK) {
-            return;
+    if (NN_UNLIKELY(ep->HbBrokenEp())) {
+        // AbortCreateEp marks the ep broken; reclaim it if the worker never flushes a completion.
+        state.Stop();
+        if (!driver->EnqueueEpCleanup(ep)) {
+            driver->ProcessEpError(reinterpret_cast<uintptr_t>(ep));
         }
-        NN_LOG_WARN("Detect Ep id " << ep->Id() << " cannot send Hb, result " << result);
+        return;
     }
-    if (ep->HbBrokenEp()) {
-        /* delay handle broken ep to prevent race condition with work polling cq thread */
-        NN_LOG_WARN("Detect Ep id " << ep->Id() << " Hb state abnormal, call broken handle");
-        driver->ProcessEpError(reinterpret_cast<uintptr_t>(ep));
-    } else {
-        /* set hb broken ep when detected first time */
-        NN_LOG_WARN("Detect Ep id " << ep->Id() << " Hb state abnormal, set qp err and wait next probe to handle");
-        ep->State().Set(NEP_BROKEN);
-        ep->SetHbBrokenEp();
-        if (NN_UNLIKELY(ep->GetQp() == nullptr)) {
-            NN_LOG_ERROR("Endpoint " << ep->Id() << " failed to get qp");
-            return;
-        }
-        auto normalQp = ep->GetQp();
-        normalQp->Stop();
-        auto hbQp = HeartbeatQp(ep, normalQp);
-        if (hbQp != nullptr && hbQp != normalQp) {
-            hbQp->Stop();
-        }
+    if (NN_UNLIKELY(!ep->State().Compare(NEP_ESTABLISHED))) {
+        // Handshake may publish the ep before ESTABLISHED; skip without stopping heartbeat forever.
+        return;
+    }
+
+    const uint64_t nowMs = NetMonotonic::TimeMs();
+    const uint16_t failBefore = state.FailStreak();
+    const auto action = state.NextAction(nowMs, ep->LastActivityMs());
+    if (NN_UNLIKELY(state.FailStreak() != failBefore)) {
+        NN_LOG_WARN("Ep id " << ep->Id() << " HB probe failed, failStreak " << state.FailStreak() << "/"
+                             << state.ProbeTimes());
+    }
+    if (NN_UNLIKELY(action == HeartbeatState::HB_BROKEN)) {
+        MarkRdmaEpBroken(ep, driver);
+        return;
+    }
+    if (action != HeartbeatState::HB_SEND) {
+        return;
+    }
+
+    if (!state.MarkProbePosted(nowMs)) {
+        return;
+    }
+
+    const NResult result = SendHeartBeat(ep, driver, request, RDMAOpContextInfo::HB_WRITE);
+    if (NN_LIKELY(result == NN_OK)) {
+        return;
+    }
+
+    // Count the failed post as a normal failure and mark the ep broken if the threshold/window is reached.
+    const bool justBroken = state.RollbackProbe(NetMonotonic::TimeMs());
+    NN_LOG_WARN("Detect Ep id " << ep->Id() << " cannot send Hb, result " << result << ", failStreak "
+                                << state.FailStreak() << "/" << state.ProbeTimes());
+    if (justBroken) {
+        MarkRdmaEpBroken(ep, driver);
     }
 }
+#endif
 
 template <typename T>
 void NetHeartbeat::DetectSingleEpHbState(NetUBAsyncEndpoint *ep, NetDriverUBWithOob *driver,
@@ -337,9 +370,8 @@ void NetHeartbeat::DetectSingleEpHbState(UBSHcomNetTransRequest &request, UBSHco
     switch (mDriver->Protocol()) {
 #ifdef RDMA_BUILD_ENABLED
         case UBSHcomNetDriverProtocol::RDMA:
-            return DetectSingleEpHbState(dynamic_cast<NetAsyncEndpoint *>(endPoint),
-                                         dynamic_cast<NetDriverRDMAWithOob *>(mDriver), request,
-                                         RDMAOpContextInfo::HB_WRITE);
+            return DetectRdmaAsyncEpHb(dynamic_cast<NetAsyncEndpoint *>(endPoint),
+                                       dynamic_cast<NetDriverRDMAWithOob *>(mDriver), request);
 #endif
 
 #ifdef UB_BUILD_ENABLED
