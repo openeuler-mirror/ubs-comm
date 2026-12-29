@@ -14,13 +14,16 @@
 #include <ifaddrs.h>
 #include <netinet/in.h>
 #include <cstdint>
+#include <map>
 #include <mockcpp/mockcpp.hpp>
 
 #include "hcom.h"
 #include "net_rdma_async_endpoint.h"
 #include "net_rdma_driver_oob.h"
+#include "net_trace.h"
 #include "service_channel_imp.h"
 #include "service_imp.h"
+#include "trace/htracer_info.h"
 
 namespace ock {
 namespace hcom {
@@ -230,8 +233,56 @@ SerResult MockDoConnect(const std::string &serverUrl, SerConnInfo &opt, const st
     return SER_OK;
 }
 
+namespace {
+std::map<uint32_t, TraceInfo> g_serviceTraces;
+uint64_t g_serviceTraceTime = 0;
+
+class ScopedServiceTrace {
+public:
+    ScopedServiceTrace()
+    {
+        g_serviceTraceTime = 0;
+        g_htraceIntf.IsEnable = [] {
+            return true;
+        };
+        g_htraceIntf.DelayBegin = [](uint32_t id, const char *name) {
+            g_serviceTraces[id].DelayBegin(name);
+        };
+        g_htraceIntf.DelayEnd = [](uint32_t id, uint64_t diff, int32_t ret) {
+            g_serviceTraces[id].DelayEnd(diff, ret, false);
+        };
+        g_htraceIntf.GetCurrentTimeNs = [] {
+            return ++g_serviceTraceTime;
+        };
+    }
+
+    ~ScopedServiceTrace()
+    {
+        g_htraceIntf = mSavedTrace;
+        g_serviceTraces.clear();
+    }
+
+private:
+    HTRACE_INTF mSavedTrace = g_htraceIntf;
+};
+} // namespace
+
+TEST_F(TestHcomServiceImp, ConnectTraceDisabled)
+{
+    ScopedServiceTrace trace;
+    g_htraceIntf.IsEnable = [] {
+        return false;
+    };
+    UBSHcomChannelPtr ch;
+    UBSHcomConnectOptions opt;
+    EXPECT_EQ(service->Connect("tcp://" + serviceIpInfo + ":" + oobPort, ch, opt), static_cast<int>(SER_STOP));
+    EXPECT_TRUE(g_serviceTraces.empty());
+    EXPECT_EQ(g_serviceTraceTime, 0U);
+}
+
 TEST_F(TestHcomServiceImp, TestServiceConnect)
 {
+    ScopedServiceTrace trace;
     UBSHcomChannelPtr ch;
     UBSHcomConnectOptions opt;
     opt.linkCount = NN_NO1;
@@ -251,6 +302,11 @@ TEST_F(TestHcomServiceImp, TestServiceConnect)
         .then(returnValue(static_cast<int>(SER_OK)));
     EXPECT_EQ(service->Connect("tcp://" + serviceIpInfo + ":" + oobPort, ch, opt), static_cast<int>(SER_TIMEOUT));
     EXPECT_EQ(service->Connect("tcp://" + serviceIpInfo + ":" + oobPort, ch, opt), static_cast<int>(SER_OK));
+    const auto &point = g_serviceTraces[SERVICE_CONNECT_DO];
+    EXPECT_EQ(point.GetBegin(), 4U);
+    EXPECT_EQ(point.GetBadEnd(), 3U);
+    EXPECT_EQ(point.GetGoodEnd(), 1U);
+    EXPECT_EQ(point.GetTotal(), 1U);
 }
 
 TEST_F(TestHcomServiceImp, TestExchangeTimestamp)
@@ -645,6 +701,7 @@ TEST_F(TestHcomServiceImp, TestServiceServiceHandleNewEndPoint)
 
 TEST_F(TestHcomServiceImp, TestServiceServiceNewChannel)
 {
+    ScopedServiceTrace trace;
     UBSHcomNetWorkerIndex idx{};
     UBSHcomNetEndpointPtr ep = new (std::nothrow) NetAsyncEndpoint(NN_NO100, nullptr, nullptr, idx);
     std::vector<UBSHcomNetEndpointPtr> epVector;
@@ -671,9 +728,16 @@ TEST_F(TestHcomServiceImp, TestServiceServiceNewChannel)
     EXPECT_EQ(service->ServiceNewChannel(serviceIpInfo, connInfo, "", epVector), static_cast<int>(SER_INVALID_PARAM));
     service->mOptions.chNewHandler = [](const std::string &ipPort, const UBSHcomChannelPtr &,
                                         const std::string &payload) {
+        EXPECT_EQ(g_serviceTraces[SERVICE_CB_NEW_CHANNEL].GetBegin(), 4U);
+        EXPECT_EQ(g_serviceTraces[SERVICE_CB_NEW_CHANNEL].GetGoodEnd(), 0U);
         return SER_OK;
     };
     EXPECT_EQ(service->ServiceNewChannel(serviceIpInfo, connInfo, "", epVector), static_cast<int>(SER_OK));
+    const auto &point = g_serviceTraces[SERVICE_CB_NEW_CHANNEL];
+    EXPECT_EQ(point.GetBegin(), 4U);
+    EXPECT_EQ(point.GetBadEnd(), 3U);
+    EXPECT_EQ(point.GetGoodEnd(), 1U);
+    EXPECT_EQ(point.GetTotal(), 1U);
     service->mPeriodicMgr.Set(nullptr);
     service->mContextMemPool.Set(nullptr);
 }

@@ -12,6 +12,7 @@
 #include <fcntl.h>
 #include <gtest/gtest.h>
 #include <sys/poll.h>
+#include <map>
 #include <mockcpp/mockcpp.hpp>
 
 #include "net_monotonic.h"
@@ -20,8 +21,10 @@
 #include "net_rdma_async_endpoint.h"
 #include "net_rdma_driver_oob.h"
 #include "net_rdma_sync_endpoint.h"
+#include "net_trace.h"
 #include "rdma_mr_dm_buf.h"
 #include "rdma_mr_fixed_buf.h"
+#include "trace/htracer_info.h"
 
 namespace ock {
 namespace hcom {
@@ -589,6 +592,126 @@ TEST_F(TestNetRdmaDriverOob, Connect4)
     mockResp = TLS_VERSION_MISMATCH;
     EXPECT_EQ(testDriver->ConnectSyncEp(client, payload, outEp, 0, 0, 0), NN_CONNECT_REFUSED);
 }
+
+namespace {
+// Collect the driver's events without starting an RPC server or polluting TraceManager's global registry.
+std::map<uint32_t, TraceInfo> g_connTraces;
+uint64_t g_traceTime = 0;
+
+class RdmaConnectTraceTest : public TestNetRdmaDriverOob {
+protected:
+    void SetUp() override
+    {
+        TestNetRdmaDriverOob::SetUp();
+        g_traceTime = 0;
+        g_htraceIntf.IsEnable = [] {
+            return true;
+        };
+        g_htraceIntf.DelayBegin = [](uint32_t id, const char *name) {
+            g_connTraces[id].DelayBegin(name);
+        };
+        g_htraceIntf.DelayEnd = [](uint32_t id, uint64_t diff, int32_t ret) {
+            g_connTraces[id].DelayEnd(diff, ret, false);
+        };
+        g_htraceIntf.GetCurrentTimeNs = [] {
+            return ++g_traceTime;
+        };
+    }
+
+    void TearDown() override
+    {
+        g_htraceIntf = mSavedTrace;
+        g_connTraces.clear();
+        TestNetRdmaDriverOob::TearDown();
+    }
+
+    void ExpectTrace(uint32_t id, bool success)
+    {
+        const auto &point = g_connTraces[id];
+        EXPECT_EQ(point.GetBegin(), 1U) << point.GetName();
+        EXPECT_EQ(point.GetGoodEnd(), success ? 1U : 0U) << point.GetName();
+        EXPECT_EQ(point.GetBadEnd(), success ? 0U : 1U) << point.GetName();
+    }
+
+    HTRACE_INTF mSavedTrace = g_htraceIntf;
+};
+
+TEST_F(RdmaConnectTraceTest, Connect_ProtocolMismatch_FailsTotal)
+{
+    OOBTCPClientPtr client = new OOBTCPClient("127.0.0.1", 1);
+    UBSHcomNetEndpointPtr ep;
+    testDriver->mOptions.secType = NET_SEC_DISABLED;
+    MOCKER(OOBTCPClient::ConnectWithFd, NResult(const std::string &, uint32_t, int &)).stubs().will(returnValue(0));
+    MOCKER(::recv).stubs().will(invoke(MockRecv));
+    MOCKER(::send).stubs().will(invoke(MockSend));
+    auto savedResp = mockResp;
+    mockResp = PROTOCOL_MISMATCH;
+    EXPECT_EQ(testDriver->Connect(client, "test", ep, 0, 0, 0), NN_CONNECT_PROTOCOL_MISMATCH);
+    mockResp = savedResp;
+
+    ExpectTrace(RDMA_CONNECT_OOB, true);
+    ExpectTrace(RDMA_DRIVER_CONNECT_EP, false);
+    EXPECT_EQ(g_connTraces.size(), 2U);
+    EXPECT_EQ(g_connTraces[RDMA_DRIVER_CONNECT_EP].GetName(), "RDMA_DRIVER_CONNECT_EP");
+    EXPECT_EQ(g_connTraces[RDMA_CONNECT_OOB].GetTotal(), 1U);
+}
+
+TEST_F(RdmaConnectTraceTest, ConnectSyncEp_CreateFailed_FailsTotal)
+{
+    OOBTCPClientPtr client = new OOBTCPClient("127.0.0.1", 1);
+    UBSHcomNetEndpointPtr ep;
+    MOCKER(OOBTCPClient::ConnectWithFd, NResult(const std::string &, uint32_t, int &)).stubs().will(returnValue(0));
+    MOCKER(OOBSecureProcess::SecProcessInOOBClient).stubs().will(returnValue(0));
+    MOCKER(RDMASyncEndpoint::Create).stubs().will(returnValue(static_cast<int>(RR_QP_CREATE_FAILED)));
+    EXPECT_EQ(testDriver->ConnectSyncEp(client, "test", ep, NET_EP_SELF_POLLING, 0, 0), RR_QP_CREATE_FAILED);
+
+    ExpectTrace(RDMA_CONNECT_OOB, true);
+    ExpectTrace(RDMA_DRIVER_CONNECT_EP, false);
+    EXPECT_EQ(g_connTraces.size(), 2U);
+}
+
+TEST_F(RdmaConnectTraceTest, NewConnectionCB_SecurityFailed_RespectsTraceSwitch)
+{
+    OOBTCPConnection conn(-1);
+    MOCKER(OOBSecureProcess::SecProcessInOOBServer)
+        .stubs()
+        .will(returnValue(static_cast<int>(NN_OOB_SEC_PROCESS_ERROR)));
+    g_htraceIntf.IsEnable = [] {
+        return false;
+    };
+    EXPECT_EQ(testDriver->NewConnectionCB(conn), NN_OOB_SEC_PROCESS_ERROR);
+    EXPECT_TRUE(g_connTraces.empty());
+    EXPECT_EQ(g_traceTime, 0U);
+
+    g_htraceIntf.IsEnable = [] {
+        return true;
+    };
+    EXPECT_EQ(testDriver->NewConnectionCB(conn), NN_OOB_SEC_PROCESS_ERROR);
+    ExpectTrace(RDMA_DRIVER_ACCEPT_EP, false);
+    EXPECT_EQ(g_connTraces.size(), 1U);
+}
+
+TEST_F(RdmaConnectTraceTest, Initialize_SeparatesVerbsAndMemoryRegistration)
+{
+    RDMAQp qp("test", 0, nullptr, nullptr);
+    MOCKER_CPP(&RDMAQp::CreateIbvQp).stubs().will(returnValue(0));
+    MOCKER_CPP(&RDMAQp::CreateQpMr).stubs().will(returnValue(0));
+    EXPECT_EQ(qp.Initialize(), RR_OK);
+    ExpectTrace(RDMA_QP_CREATE_VERBS, true);
+    ExpectTrace(RDMA_QP_CREATE_MR, true);
+    EXPECT_EQ(g_connTraces[RDMA_QP_CREATE_VERBS].GetTotal(), 1U);
+    EXPECT_EQ(g_connTraces[RDMA_QP_CREATE_MR].GetTotal(), 1U);
+}
+
+TEST_F(RdmaConnectTraceTest, Initialize_VerbsFailed_SkipsMemoryRegistration)
+{
+    RDMAQp qp("test", 0, nullptr, nullptr);
+    MOCKER_CPP(&RDMAQp::CreateIbvQp).stubs().will(returnValue(static_cast<int>(RR_QP_CREATE_FAILED)));
+    EXPECT_EQ(qp.Initialize(), RR_QP_CREATE_FAILED);
+    ExpectTrace(RDMA_QP_CREATE_VERBS, false);
+    EXPECT_EQ(g_connTraces.count(RDMA_QP_CREATE_MR), 0U);
+}
+} // namespace
 
 } // namespace hcom
 } // namespace ock
