@@ -27,6 +27,7 @@
 #include "net_load_balance.h"
 #include "net_mem_pool_fixed.h"
 #include "net_param_validator.h"
+#include "net_trace.h"
 
 #include "service_callback.h"
 #include "service_channel_imp.h"
@@ -598,6 +599,7 @@ int32_t HcomServiceImp::DoDestroy(const std::string &name)
 
 int32_t HcomServiceImp::Connect(const std::string &serverUrl, UBSHcomChannelPtr &ch, const UBSHcomConnectOptions &opt)
 {
+    TRACE_DELAY_SCOPE(connectTrace, SERVICE_CONNECT_DO);
     if (!mStarted) {
         NN_LOG_ERROR("Failed to validate state as service is not started");
         return SER_STOP;
@@ -644,6 +646,7 @@ int32_t HcomServiceImp::Connect(const std::string &serverUrl, UBSHcomChannelPtr 
     tmpChannel->SetDriverNum(mDriverPtrs.size());
     tmpChannel->SetPayload(opt.payload);
     ch = tmpChannel;
+    connectTrace.End();
     return res;
 }
 
@@ -1331,6 +1334,7 @@ int32_t HcomServiceImp::ServiceHandleNewEndPoint(const std::string &ipPort, cons
 int32_t HcomServiceImp::ServiceNewChannel(const std::string &ipPort, SerConnInfo &connInfo,
                                           const std::string &userPayLoad, std::vector<UBSHcomNetEndpointPtr> &ep)
 {
+    TRACE_DELAY_SCOPE(channelTrace, SERVICE_CB_NEW_CHANNEL);
     SerResult res = SER_OK;
     UBSHcomChannelPtr channel = new (std::nothrow)
         HcomChannelImp(connInfo.channelId, false, connInfo.options, Protocol(), mOptions.maxSendRecvDataSize);
@@ -1377,6 +1381,7 @@ int32_t HcomServiceImp::ServiceNewChannel(const std::string &ipPort, SerConnInfo
         return res;
     }
 
+    channelTrace.End();
     return res;
 }
 
