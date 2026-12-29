@@ -17,6 +17,7 @@
 #include <mutex>
 #include <sstream>
 #include "hcom_def.h"
+#include "hcom_err.h"
 #include "hcom_utils.h"
 #include "trace/htracer.h"
 
@@ -202,6 +203,11 @@ enum NetTracePointId : uint32_t
     SERVICE_POST_SEND_ALL_INNER,
     SERVICE_RECV_DEAL_PUB_CTX_INNER,
     SERVICE_RECV_DEAL_TIMER_INNER,
+
+    RDMA_DRIVER_ACCEPT_EP_INNER,
+    RDMA_CONNECT_OOB_INNER,
+    RDMA_QP_CREATE_VERBS_INNER,
+    RDMA_QP_CREATE_MR_INNER,
     MAX_MODULE_ID_INNER,
 };
 
@@ -376,6 +382,11 @@ enum NetTracePointIdWithLevel : uint32_t
     SERVICE_POST_SEND_ALL = TRACE_ID(SERVICE_POST_SEND_ALL_INNER, LEVEL1),
     SERVICE_RECV_DEAL_PUB_CTX = TRACE_ID(SERVICE_RECV_DEAL_PUB_CTX_INNER, LEVEL1),
     SERVICE_RECV_DEAL_TIMER = TRACE_ID(SERVICE_RECV_DEAL_TIMER_INNER, LEVEL1),
+
+    RDMA_DRIVER_ACCEPT_EP = TRACE_ID(RDMA_DRIVER_ACCEPT_EP_INNER, LEVEL1),
+    RDMA_CONNECT_OOB = TRACE_ID(RDMA_CONNECT_OOB_INNER, LEVEL1),
+    RDMA_QP_CREATE_VERBS = TRACE_ID(RDMA_QP_CREATE_VERBS_INNER, LEVEL1),
+    RDMA_QP_CREATE_MR = TRACE_ID(RDMA_QP_CREATE_MR_INNER, LEVEL1),
 };
 
 struct NetTraceItem {
@@ -510,6 +521,42 @@ private:
     static std::mutex gTraceLock;
     static bool gEnableHtrace;
 };
+
+// Pair each begin with exactly one end, even if tracing is toggled during the operation.
+// An early return before End() is a failure, even when the last transport call succeeded.
+class TraceDelayScope {
+public:
+    TraceDelayScope(NetTracePointIdWithLevel id, const char *name) : mId(id), mActive(g_htraceIntf.IsEnable())
+    {
+        if (mActive) {
+            g_htraceIntf.DelayBegin(mId, name);
+            mStart = g_htraceIntf.GetCurrentTimeNs();
+        }
+    }
+
+    ~TraceDelayScope()
+    {
+        End(NN_ERROR);
+    }
+
+    TraceDelayScope(const TraceDelayScope &) = delete;
+    TraceDelayScope &operator=(const TraceDelayScope &) = delete;
+
+    void End(NResult result = NN_OK)
+    {
+        if (mActive) {
+            g_htraceIntf.DelayEnd(mId, g_htraceIntf.GetCurrentTimeNs() - mStart, result);
+            mActive = false;
+        }
+    }
+
+private:
+    const NetTracePointIdWithLevel mId;
+    bool mActive;
+    uint64_t mStart = 0;
+};
+
+#define TRACE_DELAY_SCOPE(scope, id) TraceDelayScope scope(id, #id)
 
 class TraceDefer {
 public:
