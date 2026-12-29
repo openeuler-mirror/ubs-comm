@@ -19,6 +19,7 @@
 #include "net_rdma_async_endpoint.h"
 #include "net_rdma_driver_oob.h"
 #include "net_rdma_sync_endpoint.h"
+#include "net_trace.h"
 #include "rdma_mr_dm_buf.h"
 #include "rdma_mr_fixed_buf.h"
 
@@ -403,6 +404,7 @@ NResult NetDriverRDMAWithOob::MultiRailNewConnection(OOBTCPConnection &conn)
 
 int NetDriverRDMAWithOob::NewConnectionCB(OOBTCPConnection &conn)
 {
+    TRACE_DELAY_SCOPE(acceptTrace, RDMA_DRIVER_ACCEPT_EP);
     if (NN_UNLIKELY(OOBSecureProcess::SecProcessInOOBServer(mSecInfoProvider, mSecInfoValidator, conn, mName,
                                                             mOptions.secType)) != NN_OK) {
         return NN_OOB_SEC_PROCESS_ERROR;
@@ -687,6 +689,7 @@ int NetDriverRDMAWithOob::NewConnectionCB(OOBTCPConnection &conn)
 
     NN_LOG_INFO("New connection from " << conn.GetIpAndPort() << " established, async ep id " << ep->Id()
                                        << " worker info " << worker->DetailName());
+    acceptTrace.End();
     return NN_OK;
 }
 
@@ -797,9 +800,11 @@ NResult NetDriverRDMAWithOob::ConnectSyncEp(const OOBTCPClientPtr &client, const
                                             UBSHcomNetEndpointPtr &outEp, uint32_t flags, uint8_t serverGrpNo,
                                             uint64_t ctx)
 {
+    TRACE_DELAY_SCOPE(connectTrace, RDMA_DRIVER_CONNECT_EP);
     /* try to connect to oob server */
     OOBTCPConnection *conn = nullptr;
     NResult result = NN_OK;
+    TRACE_DELAY_SCOPE(oobTrace, RDMA_CONNECT_OOB);
     if (NN_UNLIKELY((result = client->Connect(conn)) != 0)) {
         NN_LOG_ERROR("Verbs Failed to connect server via oob,result " << result);
         return result;
@@ -834,6 +839,7 @@ NResult NetDriverRDMAWithOob::ConnectSyncEp(const OOBTCPClientPtr &client, const
         }
         mPeerDevIndex = header.devIndex;
     }
+    oobTrace.End();
 
     if (NN_UNLIKELY(OOBSecureProcess::SecProcessInOOBClient(mSecInfoProvider, mSecInfoValidator, conn, mName, ctx,
                                                             mOptions.secType))) {
@@ -1034,6 +1040,7 @@ NResult NetDriverRDMAWithOob::ConnectSyncEp(const OOBTCPClientPtr &client, const
     ep->mBandWidth = mBandWidth;
     outEp = ep;
     reinterpret_cast<NetSyncEndpoint *>(ep.Get())->GetRdmaEp()->Qp()->UpId(ep->Id());
+    connectTrace.End();
     return NN_OK;
 }
 
@@ -1041,9 +1048,11 @@ NResult NetDriverRDMAWithOob::Connect(const OOBTCPClientPtr &client, const std::
                                       UBSHcomNetEndpointPtr &outEp, uint8_t serverGrpNo, uint8_t clientGrpNo,
                                       uint64_t ctx)
 {
+    TRACE_DELAY_SCOPE(connectTrace, RDMA_DRIVER_CONNECT_EP);
     /* try to connect to oob server */
     OOBTCPConnection *conn = nullptr;
     NResult result = NN_OK;
+    TRACE_DELAY_SCOPE(oobTrace, RDMA_CONNECT_OOB);
     if ((result = client->Connect(conn)) != 0) {
         NN_LOG_ERROR("Verbs Failed to connect server via oob, Result " << result);
         return result;
@@ -1078,6 +1087,7 @@ NResult NetDriverRDMAWithOob::Connect(const OOBTCPClientPtr &client, const std::
         }
         mPeerDevIndex = header.devIndex;
     }
+    oobTrace.End();
 
     if (NN_UNLIKELY(OOBSecureProcess::SecProcessInOOBClient(mSecInfoProvider, mSecInfoValidator, conn, mName, ctx,
                                                             mOptions.secType))) {
@@ -1323,6 +1333,7 @@ NResult NetDriverRDMAWithOob::Connect(const OOBTCPClientPtr &client, const std::
     if (NN_UNLIKELY(createEpTime > MAX_OP_TIME_US)) {
         NN_LOG_WARN("Create endpoint time too long: " << createEpTime << " us.");
     }
+    connectTrace.End();
     return NN_OK;
 }
 

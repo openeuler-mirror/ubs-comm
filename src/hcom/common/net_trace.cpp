@@ -179,6 +179,15 @@ static const char *g_idToString[] = {
     "SERVICE_CALL_DONE_CALLBACK",
     "SERVICE_RUN_CALLBACK",
     "TIMEOUT_RUN_CALLBACK",
+
+    "SERVICE_POST_SEND_ALL",
+    "SERVICE_RECV_DEAL_PUB_CTX",
+    "SERVICE_RECV_DEAL_TIMER",
+
+    "RDMA_DRIVER_ACCEPT_EP",
+    "RDMA_CONNECT_OOB",
+    "RDMA_QP_CREATE_VERBS",
+    "RDMA_QP_CREATE_MR",
 };
 
 void NetTrace::Initialize()

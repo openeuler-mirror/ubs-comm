@@ -10,6 +10,8 @@
  * See the Mulan PSL v2 for more details.
  */
 #ifdef RDMA_BUILD_ENABLED
+#include "rdma_verbs_wrapper_qp.h"
+
 #include <arpa/inet.h>
 #include <fcntl.h>
 #include <ifaddrs.h>
@@ -17,7 +19,7 @@
 #include <sys/poll.h>
 #include <algorithm>
 
-#include "rdma_verbs_wrapper_qp.h"
+#include "net_trace.h"
 
 namespace ock {
 namespace hcom {
@@ -104,13 +106,17 @@ uint32_t RDMAQp::GetLKey()
 
 RResult RDMAQp::Initialize()
 {
+    TRACE_DELAY_SCOPE(verbsTrace, RDMA_QP_CREATE_VERBS);
     auto result = CreateIbvQp();
+    verbsTrace.End(result);
     if (result != RR_OK) {
         NN_LOG_ERROR("RDMA failed to create ibv qp");
         return result;
     }
 
+    TRACE_DELAY_SCOPE(mrTrace, RDMA_QP_CREATE_MR);
     result = CreateQpMr();
+    mrTrace.End(result);
     if (result != RR_OK) {
         NN_LOG_ERROR("RDMA failed to create qp mr");
         HcomIbv::DestroyQp(mQP);
