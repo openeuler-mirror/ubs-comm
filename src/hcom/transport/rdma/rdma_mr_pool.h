@@ -87,6 +87,9 @@ protected:
     ibv_mr *mMemReg = nullptr;
 
     static uint64_t gPageSize;
+
+private:
+    ibv_mr *RegisterMemoryRegion(void *buf) noexcept;
 };
 } // namespace hcom
 } // namespace ock
