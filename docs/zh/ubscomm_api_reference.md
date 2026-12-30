@@ -8690,6 +8690,7 @@ client poll信息模式，如下表所示。
 |HCOM_ENABLE_TRACE|int|UBS  Comm trace打点开关。|0：打印level 0打点1：打印level 1打点|-|
 |HCOM_INLINE_THRESHOLD|int|双边inline阈值。|0 ~ UINT32_MAX(实际上限与网卡相关)|0|
 |HCOM_ENABLE_SPLIT_SEND|int|设置是否拆包发送。|0：不拆包1：拆包|0|
+|HCOM_ENABLE_RELAXED_ORDERING|int|RDMA外部数据MR是否启用relaxed ordering。|0：关闭1：开启|0|
 |HCOM_SHM_MAX_ENQUEUE_STUCK_TIME|int|SHM协议事件处理超时时间。单位：s。|1 ~ 7200|10|
 |HCOM_SHM_ENQUEUE_TIMEOUT|int|SHM协议写队列时间超时时间。单位：s。|1 ~ 7200|20|
 |HCOM_UB_CONNECTION_POLL_TIMEOUT|long|公知Jetty接收消息超时时间。单位：s。|1 ~ 180|60|

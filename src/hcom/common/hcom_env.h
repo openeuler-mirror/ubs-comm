@@ -40,6 +40,13 @@ public:
         }();
         return threshold;
     }
+
+    // RDMA外部数据MR的relaxed ordering开关，默认关闭
+    static inline bool RelaxedOrderingEnabled()
+    {
+        static const bool enabled = (NetFunc::NN_GetLongEnv("HCOM_ENABLE_RELAXED_ORDERING", 0, 1, 0) == 1);
+        return enabled;
+    }
 };
 
 } // namespace hcom

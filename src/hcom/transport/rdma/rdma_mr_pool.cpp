@@ -11,13 +11,36 @@
  */
 #ifdef RDMA_BUILD_ENABLED
 #include <malloc.h>
+#include <cerrno>
 
+#include "hcom_env.h"
 #include "rdma_mr_pool.h"
 #include "verbs_api_wrapper.h"
 
 namespace ock {
 namespace hcom {
 uint64_t RDMAMemoryRegion::gPageSize = sysconf(_SC_PAGESIZE);
+
+ibv_mr *RDMAMemoryRegion::RegisterMemoryRegion(void *buf) noexcept
+{
+    constexpr int access = IBV_ACCESS_LOCAL_WRITE | IBV_ACCESS_REMOTE_READ | IBV_ACCESS_REMOTE_WRITE;
+    // Relaxed ordering is opt-in via HCOM_ENABLE_RELAXED_ORDERING and only applies to external data MRs.
+    // Internal QP/send MRs keep strong ordering.
+    if (mExternalMemory && HcomEnv::RelaxedOrderingEnabled()) {
+        auto mr = HcomIbv::RegMr(mRDMAContext->mProtectDomain, buf, mSize, access | IBV_ACCESS_RELAXED_ORDERING);
+        if (mr != nullptr) {
+            return mr;
+        }
+        const int err = errno;
+        if (err != EOPNOTSUPP && err != EINVAL) {
+            return nullptr;
+        }
+        NN_LOG_WARN("Relaxed ordering is not supported, retry MR registration without it, name: "
+                    << mName << ", error: " << err);
+    }
+
+    return HcomIbv::RegMr(mRDMAContext->mProtectDomain, buf, mSize, access);
+}
 
 RResult RDMAMemoryRegion::Create(const std::string &name, RDMAContext *ctx, uint64_t size, RDMAMemoryRegion *&buf)
 {
@@ -72,8 +95,7 @@ RResult RDMAMemoryRegion::Initialize()
         // the memory is allocated externally
         // register mr directly
         auto tmpBuf = reinterpret_cast<void *>(mBuf);
-        tmpMR = HcomIbv::RegMr(mRDMAContext->mProtectDomain, tmpBuf, mSize,
-                               IBV_ACCESS_LOCAL_WRITE | IBV_ACCESS_REMOTE_READ | IBV_ACCESS_REMOTE_WRITE);
+        tmpMR = RegisterMemoryRegion(tmpBuf);
         if (tmpMR == nullptr) {
             NN_LOG_ERROR("Failed to register external memory for RDMAMemoryRegion "
                          << mName << ", error " << NetFunc::NN_GetStrError(errno, buf, NET_STR_ERROR_BUF_SIZE)
@@ -93,8 +115,7 @@ RResult RDMAMemoryRegion::Initialize()
         }
 
         // register memory region to card
-        tmpMR = HcomIbv::RegMr(mRDMAContext->mProtectDomain, tmpBuf, mSize,
-                               IBV_ACCESS_LOCAL_WRITE | IBV_ACCESS_REMOTE_READ | IBV_ACCESS_REMOTE_WRITE);
+        tmpMR = RegisterMemoryRegion(tmpBuf);
         if (tmpMR == nullptr) {
             free(tmpBuf);
             tmpBuf = nullptr;
