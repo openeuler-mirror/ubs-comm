@@ -677,9 +677,10 @@ static ssize_t MockConnRecv(int socket, void *buf, size_t size, int flags)
             *tmp = 1;
             break;
         }
-        case sizeof(int8_t): {
-            int8_t *tmp = reinterpret_cast<int8_t *>(buf);
-            *tmp = ready;
+        case sizeof(ReadyMsg): {
+            ReadyMsg *tmp = reinterpret_cast<ReadyMsg *>(buf);
+            tmp->ready = ready;
+            tmp->channelId = 0;
             break;
         }
         default:

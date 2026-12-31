@@ -1553,6 +1553,22 @@ protected:
     }
 
     /*
+     * @brief store the channel id negotiated on the oob handshake, it is checked and finalized by the upper layer
+     */
+    inline void NegotiatedChannelId(uint64_t channelId)
+    {
+        mNegotiatedChannelId = channelId;
+    }
+
+    /*
+     * @brief get the channel id negotiated on the oob handshake, 0 means none
+     */
+    inline uint64_t NegotiatedChannelId() const
+    {
+        return mNegotiatedChannelId;
+    }
+
+    /*
      * @brief consume the counter exactly once, only the first caller gets true
      */
     inline bool TakeIpEpNumOnce()
@@ -1614,6 +1630,7 @@ protected:
     uint8_t mVersion = 0;
     std::atomic<bool> mIpEpNumAdded{false}; /* whether the per-ip connection number has been increased */
     uint64_t mId = 0;                       /* uid */
+    uint64_t mNegotiatedChannelId = 0;      /* channel id negotiated on the oob handshake, 0 means none */
     SockType mType = SOCK_TCP;              /* sock type */
     bool mInited = false;                   /* inited or not */
 

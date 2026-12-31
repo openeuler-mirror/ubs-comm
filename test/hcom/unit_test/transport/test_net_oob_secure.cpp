@@ -73,18 +73,19 @@ TEST_F(TestNetOobSecure, SecProcessInOOBServer)
     OOBSecureProcess proc{};
     UBSHcomNetDriverEndpointSecInfoProvider provider = nullptr;
     UBSHcomNetDriverEndpointSecInfoValidator validator = nullptr;
+    uint64_t channelId = 0;
     OOBTCPConnection *tcpConn = new (std::nothrow) OOBTCPConnection(-1);
     MOCKER_CPP(OOBSecureProcess::ValidateSecInfo)
         .stubs()
         .will(returnValue(static_cast<int>(NN_OOB_SEC_PROCESS_ERROR)))
         .then(returnValue(static_cast<int>(NN_OK)));
     MOCKER_CPP_VIRTUAL(*tcpConn, &OOBTCPConnection::Send).stubs().will(returnValue(static_cast<int>((NN_ERROR))));
-    EXPECT_EQ(
-        proc.SecProcessInOOBServer(provider, validator, *tcpConn, "name", UBSHcomNetDriverSecType::NET_SEC_DISABLED),
-        static_cast<int>(NN_OOB_SEC_PROCESS_ERROR));
-    EXPECT_EQ(
-        proc.SecProcessInOOBServer(provider, validator, *tcpConn, "name", UBSHcomNetDriverSecType::NET_SEC_DISABLED),
-        static_cast<int>(NN_OOB_SEC_PROCESS_ERROR));
+    EXPECT_EQ(proc.SecProcessInOOBServer(provider, validator, *tcpConn, "name",
+                                         UBSHcomNetDriverSecType::NET_SEC_DISABLED, channelId),
+              static_cast<int>(NN_OOB_SEC_PROCESS_ERROR));
+    EXPECT_EQ(proc.SecProcessInOOBServer(provider, validator, *tcpConn, "name",
+                                         UBSHcomNetDriverSecType::NET_SEC_DISABLED, channelId),
+              static_cast<int>(NN_OOB_SEC_PROCESS_ERROR));
 
     if (tcpConn != nullptr) {
         delete tcpConn;
@@ -179,6 +180,36 @@ NResult FakeReceive2(void *&buf, uint32_t size)
     ConnSecHeader *header = static_cast<ConnSecHeader *>(buf);
     header->type = UBSHcomNetDriverSecType::NET_SEC_VALID_TWO_WAY;
     return 0;
+}
+
+NResult FakeReceiveServerRoleCtx(void *&buf, uint32_t size)
+{
+    ConnSecHeader *header = static_cast<ConnSecHeader *>(buf);
+    // bit 63 is the local role bit and must never appear on the wire
+    header->ctx = (1ULL << 63) | 0x1234ULL;
+    header->type = UBSHcomNetDriverSecType::NET_SEC_VALID_ONE_WAY;
+    return 0;
+}
+
+TEST_F(TestNetOobSecure, ValidateSecInfoRejectRoleBitOnWire)
+{
+    OOBSecureProcess proc{};
+    OOBTCPConnection *tcpConn = new (std::nothrow) OOBTCPConnection(-1);
+    UBSHcomNetDriverSecType secType = UBSHcomNetDriverSecType::NET_SEC_DISABLED;
+    UBSHcomNetDriverEndpointSecInfoValidator validator = nullptr;
+    uint64_t ctx = 0;
+
+    // server 侧(协商)与 client 侧(不协商)共用同一入口，线上 ctx 带角色位均应直接失败
+    MOCKER_CPP_VIRTUAL(*tcpConn, &OOBTCPConnection::Receive).stubs().will(invoke(FakeReceiveServerRoleCtx));
+    EXPECT_EQ(proc.ValidateSecInfo(validator, *tcpConn, "name", secType, ctx, secType, true),
+              static_cast<int>(NN_OOB_SEC_PROCESS_ERROR));
+    EXPECT_EQ(proc.ValidateSecInfo(validator, *tcpConn, "name", secType, ctx, secType, false),
+              static_cast<int>(NN_OOB_SEC_PROCESS_ERROR));
+
+    if (tcpConn != nullptr) {
+        delete tcpConn;
+        tcpConn = nullptr;
+    }
 }
 
 TEST_F(TestNetOobSecure, ValidateSecInfo)

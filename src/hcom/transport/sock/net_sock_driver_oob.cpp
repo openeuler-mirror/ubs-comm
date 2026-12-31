@@ -13,6 +13,7 @@
 #include "hcom_def.h"
 #include "hcom_err.h"
 #include "hcom_log.h"
+#include "hcom_utils.h"
 #include "net_oob.h"
 #include "net_oob_secure.h"
 #include "net_oob_ssl.h"
@@ -866,13 +867,14 @@ NResult NetDriverSockWithOOB::Connect(const OOBTCPClientPtr &client, const std::
     newEp->StoreConnInfo(NetFunc::GetIpByFd(fdConn), conn->ListenPort(), header.version, payload);
 
     // receive server ready signal
-    int8_t ready = -1;
-    tmpBuff = static_cast<void *>(&ready);
-    result = sock->Receive(tmpBuff, sizeof(int8_t));
-    if (result != 0 || ready != 1) {
+    ReadyMsg readyMsg{};
+    tmpBuff = static_cast<void *>(&readyMsg);
+    result = sock->Receive(tmpBuff, sizeof(ReadyMsg));
+    if (result != 0 || readyMsg.ready != 1 || NetUuid::IsServerChannelId(readyMsg.channelId)) {
         NN_LOG_ERROR("Sock Failed to connect to server as server not responses or return not ready, result " << result);
         return NN_ERROR;
     }
+    newEp.ToChild<NetEndpointImpl>()->SetNegotiatedChannelId(readyMsg.channelId);
 
     if (sock->SetNonBlockingIo() != SS_OK) {
         NN_LOG_ERROR("Failed to set sock " << sock->Name() << " nonblocking io mode.");
@@ -1050,14 +1052,15 @@ NResult NetDriverSockWithOOB::ConnectSyncEp(const OOBTCPClientPtr &client, const
     newEp->StoreConnInfo(NetFunc::GetIpByFd(fdConn), conn->ListenPort(), header.version, payload);
 
     // receive server ready signal
-    int8_t ready = -1;
-    tmpBuf = static_cast<void *>(&ready);
-    result = sock->Receive(tmpBuf, sizeof(int8_t));
-    if (result != 0 || ready != 1) {
+    ReadyMsg readyMsg{};
+    tmpBuf = static_cast<void *>(&readyMsg);
+    result = sock->Receive(tmpBuf, sizeof(ReadyMsg));
+    if (result != 0 || readyMsg.ready != 1 || NetUuid::IsServerChannelId(readyMsg.channelId)) {
         NN_LOG_ERROR("Failed to connect to server as server not responses or return not ready, result " << result);
         // do later: handle pre post-ed mr
         return NN_ERROR;
     }
+    newEp.ToChild<NetEndpointImpl>()->SetNegotiatedChannelId(readyMsg.channelId);
 
     AddEp(newEp);
 
@@ -1103,8 +1106,9 @@ void NetDriverSockWithOOB::DestroyEndpointById(uint64_t id)
 
 NResult NetDriverSockWithOOB::HandleNewOobConn(OOBTCPConnection &conn)
 {
+    uint64_t negotiatedChannelId = 0;
     if (NN_UNLIKELY(OOBSecureProcess::SecProcessInOOBServer(mSecInfoProvider, mSecInfoValidator, conn, mName,
-                                                            mOptions.secType)) != NN_OK) {
+                                                            mOptions.secType, negotiatedChannelId)) != NN_OK) {
         return NN_OOB_SEC_PROCESS_ERROR;
     }
 
@@ -1214,6 +1218,8 @@ NResult NetDriverSockWithOOB::HandleNewOobConn(OOBTCPConnection &conn)
         }
 
         NetLocalAutoDecreasePtr<Sock> autoDecSock(sock);
+        /* the upper layer checks the negotiated id against the channel id in the payload and may finalize it */
+        sock->NegotiatedChannelId(negotiatedChannelId);
 
         if (mEnableTls) {
             auto tmp = dynamic_cast<OOBSSLConnection *>(&conn);
@@ -1341,6 +1347,8 @@ NResult NetDriverSockWithOOB::HandleSockRealConnect(SockOpContextInfo &ctx)
             NN_LOG_ERROR("Failed to new async sock ep in driver " << mName << ", probably out of memory");
             break;
         }
+        /* the upper layer checks the negotiated id against the channel id in the payload and may finalize it */
+        ep.ToChild<NetEndpointImpl>()->SetNegotiatedChannelId(ctx.sock->NegotiatedChannelId());
 
         if (ctx.sock->mType == SOCK_UDS) {
             struct ucred remoteIds {
@@ -1391,8 +1399,9 @@ NResult NetDriverSockWithOOB::HandleSockRealConnect(SockOpContextInfo &ctx)
                                 << ctx.sock->PeerIpPort() << " will be dropped");
             break;
         }
-        int8_t ready = 1;
-        if ((result = ctx.sock->Send(&ready, sizeof(int8_t))) != NN_OK) {
+        /* the negotiated channel id is 0 when the upper layer does not negotiate one; the role bit is local only */
+        ReadyMsg readyMsg(1, NetUuid::StripChannelRole(ep.ToChild<NetEndpointImpl>()->GetNegotiatedChannelId()));
+        if ((result = ctx.sock->Send(&readyMsg, sizeof(ReadyMsg))) != NN_OK) {
             NN_LOG_ERROR("Failed to send ready signal to client, result " << result);
             break;
         }

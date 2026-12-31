@@ -33,7 +33,7 @@ public:
     static NResult SecProcessInOOBServer(const UBSHcomNetDriverEndpointSecInfoProvider &secInfoProvider,
                                          const UBSHcomNetDriverEndpointSecInfoValidator &secInfoValidator,
                                          OOBTCPConnection &conn, const std::string &driverName,
-                                         UBSHcomNetDriverSecType sType);
+                                         UBSHcomNetDriverSecType sType, uint64_t &channelId);
 
     static NResult SecProcessCompareEpNum(uint32_t localIpAddr, uint32_t listenPort, const std::string &mIpAndPort,
                                           const std::vector<NetOOBServer *> &oobServers);
@@ -67,6 +67,8 @@ private:
      *
      * In 1 way authentication case: only oob client calls this
      * In 2 ways authentications case: both oob client and oob sever calls this
+     *
+     * ctx is the channel id of the link, it is also sent in the header for the peer
      */
     static NResult SendSecInfo(const UBSHcomNetDriverEndpointSecInfoProvider &secInfoProvider,
                                const UBSHcomNetDriverEndpointSecInfoValidator &secInfoValidator, OOBTCPConnection *conn,
@@ -80,10 +82,16 @@ private:
      *
      * In 1 way authentication case: only oob server calls this
      * In 2 ways authentications case: both oob server and oob client calls this
+     *
+     * ctx is the channel id from the peer. On the oob server the channel id is negotiated in NetUuid before the
+     * validator is called, so the sec info of a channel is always cached by its final id, and ctx returns the
+     * negotiated id. A ctx of 0 means the upper layer does not use a channel id: it is neither negotiated nor
+     * changed and is passed to the validator as it is.
      */
     static NResult ValidateSecInfo(const UBSHcomNetDriverEndpointSecInfoValidator &secInfoValidator,
                                    OOBTCPConnection &conn, const std::string &driverName,
-                                   UBSHcomNetDriverSecType &secType, uint64_t &ctx, UBSHcomNetDriverSecType sType);
+                                   UBSHcomNetDriverSecType &secType, uint64_t &ctx, UBSHcomNetDriverSecType sType,
+                                   bool negotiateChannelId);
 };
 
 } // namespace hcom

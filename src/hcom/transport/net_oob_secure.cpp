@@ -10,6 +10,7 @@
  * See the Mulan PSL v2 for more details.
  */
 #include "net_oob_secure.h"
+#include "hcom_utils.h"
 
 namespace ock {
 namespace hcom {
@@ -230,15 +231,15 @@ void OOBSecureProcess::SecProcessDelEpNum(const std::string &localUdsName, const
 NResult OOBSecureProcess::SecProcessInOOBServer(const UBSHcomNetDriverEndpointSecInfoProvider &secInfoProvider,
                                                 const UBSHcomNetDriverEndpointSecInfoValidator &secInfoValidator,
                                                 OOBTCPConnection &conn, const std::string &driverName,
-                                                UBSHcomNetDriverSecType sType)
+                                                UBSHcomNetDriverSecType sType, uint64_t &channelId)
 {
     int result = 0;
     auto secType = static_cast<UBSHcomNetDriverSecType>(0);
     ConnectResp resp = ConnectResp::OK;
 
-    uint64_t ctx = 0;
-    // validate secure info in oob client
-    if (NN_UNLIKELY(ValidateSecInfo(secInfoValidator, conn, driverName, secType, ctx, sType) != NN_OK)) {
+    // validate secure info in oob client, channelId is negotiated there
+    channelId = 0;
+    if (NN_UNLIKELY(ValidateSecInfo(secInfoValidator, conn, driverName, secType, channelId, sType, true) != NN_OK)) {
         resp = ConnectResp::SEC_VALID_FAILED;
         if (NN_UNLIKELY((result = conn.Send(&resp, sizeof(ConnectResp))) != NN_OK)) {
             NN_LOG_ERROR("Failed to send secure validate result to " << conn.GetIpAndPort() << " in driver "
@@ -257,7 +258,8 @@ NResult OOBSecureProcess::SecProcessInOOBServer(const UBSHcomNetDriverEndpointSe
     // two-way case server need to send secure info to client
     // and no need to receive resp, client validate ok will return directly
     if (secType == NET_SEC_VALID_TWO_WAY) {
-        if (NN_UNLIKELY(SendSecInfo(secInfoProvider, secInfoValidator, &conn, driverName, secType, ctx) != NN_OK)) {
+        if (NN_UNLIKELY(SendSecInfo(secInfoProvider, secInfoValidator, &conn, driverName, secType, channelId) !=
+                        NN_OK)) {
             return NN_OOB_SEC_PROCESS_ERROR;
         }
     }
@@ -274,8 +276,8 @@ NResult OOBSecureProcess::SecProcessInOOBClient(const UBSHcomNetDriverEndpointSe
     int result = 0;
     auto secType = static_cast<UBSHcomNetDriverSecType>(0);
     if (sType == NET_SEC_DISABLED) {
-        // send header no valid to server (case 5)
-        ConnSecHeader header(0, 0, 0, secType);
+        // send header no valid to server (case 5), the initial channel id is still carried so the server can negotiate
+        ConnSecHeader header(0, NetUuid::StripChannelRole(ctx), 0, secType);
         if (NN_UNLIKELY((result = conn->Send(&header, sizeof(ConnSecHeader))) != NN_OK)) {
             NN_LOG_ERROR("Failed to send conn secure header to oob server " << conn->GetIpAndPort() << " in driver "
                                                                             << driverName);
@@ -308,7 +310,8 @@ NResult OOBSecureProcess::SecProcessInOOBClient(const UBSHcomNetDriverEndpointSe
     // oob client validate result response no need to send to oob server, server will not receive
     if (secType == NET_SEC_VALID_TWO_WAY) {
         uint64_t ctxBack = 0;
-        if (NN_UNLIKELY(ValidateSecInfo(secInfoValidator, *conn, driverName, secType, ctxBack, sType) != NN_OK)) {
+        if (NN_UNLIKELY(ValidateSecInfo(secInfoValidator, *conn, driverName, secType, ctxBack, sType, false) !=
+                        NN_OK)) {
             return NN_OOB_SEC_PROCESS_ERROR;
         }
     }
@@ -377,7 +380,7 @@ NResult OOBSecureProcess::SendSecInfo(const UBSHcomNetDriverEndpointSecInfoProvi
                                                            << " ctx:" << ctx
                                                            << " sec type:" << UBSHcomNetDriverSecTypeToString(secType));
 
-    ConnSecHeader header(flag, ctx, outLen, secType);
+    ConnSecHeader header(flag, NetUuid::StripChannelRole(ctx), outLen, secType);
     if (NN_UNLIKELY((result = conn->Send(&header, sizeof(ConnSecHeader))) != NN_OK)) {
         NN_LOG_ERROR("Failed to send conn secure header to oob server " << conn->GetIpAndPort() << " in driver "
                                                                         << driverName);
@@ -396,7 +399,7 @@ NResult OOBSecureProcess::SendSecInfo(const UBSHcomNetDriverEndpointSecInfoProvi
 NResult OOBSecureProcess::ValidateSecInfo(const UBSHcomNetDriverEndpointSecInfoValidator &secInfoValidator,
                                           OOBTCPConnection &conn, const std::string &driverName,
                                           UBSHcomNetDriverSecType &secType, uint64_t &ctx,
-                                          UBSHcomNetDriverSecType sType)
+                                          UBSHcomNetDriverSecType sType, bool negotiateChannelId)
 {
     int result = 0;
     ConnSecHeader header{};
@@ -408,6 +411,13 @@ NResult OOBSecureProcess::ValidateSecInfo(const UBSHcomNetDriverEndpointSecInfoV
     }
 
     ctx = header.ctx;
+    if (NN_UNLIKELY(NetUuid::IsServerChannelId(ctx))) {
+        NN_LOG_ERROR("Failed to validate header as channel id " << ctx << " has server role bit set on wire");
+        return NN_OOB_SEC_PROCESS_ERROR;
+    }
+    if (negotiateChannelId && ctx != 0) {
+        ctx = NetUuid::NegotiateChannelId(ctx);
+    }
     if (header.type > NET_SEC_VALID_TWO_WAY) {
         NN_LOG_ERROR("Failed to validate header as secure type is invalid");
         return NN_OOB_SEC_PROCESS_ERROR;
@@ -456,7 +466,7 @@ NResult OOBSecureProcess::ValidateSecInfo(const UBSHcomNetDriverEndpointSecInfoV
         return NN_OK;
     }
 
-    validateResult = secInfoValidator(header.ctx, header.flag, secInfo, header.secInfoLen);
+    validateResult = secInfoValidator(ctx, header.flag, secInfo, header.secInfoLen);
     // client provider and server validator registered, but server validator validate failed (case 3)
     // or two-way case server provider and client validator registered, client validator but validate failed (case 11)
     if (validateResult != 0) {

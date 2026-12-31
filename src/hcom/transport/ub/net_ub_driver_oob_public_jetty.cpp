@@ -14,6 +14,7 @@
 #include <fcntl.h>
 #include <sys/poll.h>
 
+#include "hcom_utils.h"
 #include "net_monotonic.h"
 #include "net_oob_secure.h"
 #include "net_oob_ssl.h"
@@ -399,15 +400,16 @@ NResult NetDriverUBWithOob::ClientCreateEp(UBSHcomNetEndpointPtr &outEp, uint64_
         NN_LOG_ERROR("Failed to poll completion in clientControlJetty jetty id: " << clientControlJetty->GetJettyId());
         return NN_ERROR;
     }
-    int8_t serverAck = -1;
-    if (clientControlJetty->Receive(&serverAck, sizeof(int8_t)) != 0) {
+    ReadyMsg readyMsg{};
+    if (clientControlJetty->Receive(&readyMsg, sizeof(ReadyMsg)) != 0) {
         NN_LOG_ERROR("Failed to receive serverAck signal from server jetty id: " << clientControlJetty->GetJettyId());
         return NN_ERROR;
     }
-    if (serverAck != 1) {
+    if (readyMsg.ready != 1 || NetUuid::IsServerChannelId(readyMsg.channelId)) {
         NN_LOG_ERROR("Failed to check serverAck signal from server jetty id: " << clientControlJetty->GetJettyId());
         return NN_ERROR;
     }
+    ep.ToChild<NetEndpointImpl>()->SetNegotiatedChannelId(readyMsg.channelId);
 
     // \see NetDriverUBWithOob::NewConnectionCB
     qp->SetUpContext(reinterpret_cast<uintptr_t>(ep.Get()));
@@ -605,7 +607,9 @@ NResult NetDriverUBWithOob::ServerCreateEp(UBJettyExchangeInfo &info, UBJetty *q
     // 后。
     // \see NetDriverUBWithOob::NewConnectionCB
     int8_t serverAck = (result == NN_OK) ? 1 : 0;
-    if (serverControlJetty->SendByPublicJetty(&serverAck, sizeof(int8_t)) != 0) {
+    // serverAck 中同时携带协商得到的 channelId，上层未协商时为 0，需与客户端的接收保持对称；角色位仅本地有效
+    ReadyMsg readyMsg(serverAck, NetUuid::StripChannelRole(ep.ToChild<NetEndpointImpl>()->GetNegotiatedChannelId()));
+    if (serverControlJetty->SendByPublicJetty(&readyMsg, sizeof(ReadyMsg)) != 0) {
         NN_LOG_ERROR("Failed to send serverAck signal in public server jetty id: " << serverControlJetty->GetJettyId());
         return NN_ERROR;
     }
@@ -871,15 +875,16 @@ NResult NetDriverUBWithOob::CreateSyncEp(UBJetty *qp, UBJfc *cq, uint64_t id, UB
         return NN_ERROR;
     }
 
-    int8_t serverAck = 1;
-    if (clientControlJetty->Receive(&serverAck, sizeof(serverAck)) != 0) {
+    ReadyMsg readyMsg{};
+    if (clientControlJetty->Receive(&readyMsg, sizeof(ReadyMsg)) != 0) {
         NN_LOG_ERROR("Failed to receive serverAck signal from server jetty id: " << clientControlJetty->GetJettyId());
         return NN_ERROR;
     }
-    if (serverAck != 1) {
+    if (readyMsg.ready != 1 || NetUuid::IsServerChannelId(readyMsg.channelId)) {
         NN_LOG_ERROR("Failed to check serverAck signal from server jetty id: " << clientControlJetty->GetJettyId());
         return NN_ERROR;
     }
+    ep.ToChild<NetEndpointImpl>()->SetNegotiatedChannelId(readyMsg.channelId);
 
     ClientSyncEpSetInfo(ep, qp, outEp);
     return NN_OK;

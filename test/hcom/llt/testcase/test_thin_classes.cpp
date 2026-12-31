@@ -34,12 +34,22 @@ TEST_F(TestCaseThinClasses, NetUId)
     }
     set.clear();
 
-    const std::string ip = "10.10.1.14";
+    // 角色位仅本地有效：client 表示 bit63=0，server 协商后 bit63=1，线上传输前需剥离
+    auto clientId = NetUuid::GenerateClientChannelId();
+    EXPECT_FALSE(NetUuid::IsServerChannelId(clientId));
+    EXPECT_EQ(clientId & 0xFFFFFFFFULL, 0);
+    EXPECT_NE(clientId & 0x7FFFFFFF00000000ULL, 0);
+    auto serverId = NetUuid::NegotiateChannelId(clientId);
+    EXPECT_TRUE(NetUuid::IsServerChannelId(serverId));
+    EXPECT_EQ(serverId & 0x7FFFFFFF00000000ULL, clientId & 0x7FFFFFFF00000000ULL);
+    EXPECT_NE(serverId & 0xFFFFFFFFULL, 0);
+    EXPECT_EQ(NetUuid::StripChannelRole(serverId), clientId | (serverId & 0xFFFFFFFFULL));
+
     std::mutex locker;
     std::vector<std::thread> ths;
     for (int i = 0; i < count; ++i) {
         std::thread th([&]() {
-            auto id = NetUuid::GenerateUuid(ip);
+            auto id = NetUuid::GenerateClientChannelId();
             locker.lock();
             EXPECT_EQ(set.count(id), 0);
             set.insert(id);

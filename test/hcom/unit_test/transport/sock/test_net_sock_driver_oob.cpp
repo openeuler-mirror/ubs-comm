@@ -405,7 +405,7 @@ TEST_F(TestNetSockDriverOob, HandleNewOobConnSecProcessFail)
     MOCKER_CPP(
         OOBSecureProcess::SecProcessInOOBServer,
         NResult(const UBSHcomNetDriverEndpointSecInfoProvider &, const UBSHcomNetDriverEndpointSecInfoValidator &,
-                OOBTCPConnection &, const std::string &, UBSHcomNetDriverSecType))
+                OOBTCPConnection &, const std::string &, UBSHcomNetDriverSecType, uint64_t &))
         .stubs()
         .will(returnValue(1));
 
@@ -422,7 +422,7 @@ TEST_F(TestNetSockDriverOob, HandleNewOobConnCompareEpNumFail)
     MOCKER_CPP(
         OOBSecureProcess::SecProcessInOOBServer,
         NResult(const UBSHcomNetDriverEndpointSecInfoProvider &, const UBSHcomNetDriverEndpointSecInfoValidator &,
-                OOBTCPConnection &, const std::string &, UBSHcomNetDriverSecType))
+                OOBTCPConnection &, const std::string &, UBSHcomNetDriverSecType, uint64_t &))
         .stubs()
         .will(returnValue(0));
     MOCKER_CPP(OOBSecureProcess::SecProcessCompareEpNum,
@@ -456,7 +456,7 @@ TEST_F(TestNetSockDriverOob, HandleNewOobConnWithNullLb)
     MOCKER_CPP(
         OOBSecureProcess::SecProcessInOOBServer,
         NResult(const UBSHcomNetDriverEndpointSecInfoProvider &, const UBSHcomNetDriverEndpointSecInfoValidator &,
-                OOBTCPConnection &, const std::string &, UBSHcomNetDriverSecType))
+                OOBTCPConnection &, const std::string &, UBSHcomNetDriverSecType, uint64_t &))
         .stubs()
         .will(returnValue(0));
     uint32_t remainNUM = NN_NO250;
@@ -498,7 +498,7 @@ TEST_F(TestNetSockDriverOob, HandleNewOobConnWithNullWorker)
     MOCKER_CPP(
         OOBSecureProcess::SecProcessInOOBServer,
         NResult(const UBSHcomNetDriverEndpointSecInfoProvider &, const UBSHcomNetDriverEndpointSecInfoValidator &,
-                OOBTCPConnection &, const std::string &, UBSHcomNetDriverSecType))
+                OOBTCPConnection &, const std::string &, UBSHcomNetDriverSecType, uint64_t &))
         .stubs()
         .will(returnValue(0));
     uint32_t remainNUM = NN_NO250;

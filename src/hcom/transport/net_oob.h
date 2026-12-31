@@ -128,6 +128,15 @@ struct ConnSecHeader {
           type(type){};
 };
 
+struct ReadyMsg {
+    int8_t ready = 0;
+    uint64_t channelId = 0;
+
+    ReadyMsg() = default;
+
+    ReadyMsg(int8_t readyVal, uint64_t id) : ready(readyVal), channelId(id) {}
+} __attribute__((packed));
+
 struct OOBServerIndex {
     uint8_t driverIdx = 0;
     uint16_t oobSvrIdx = 0;

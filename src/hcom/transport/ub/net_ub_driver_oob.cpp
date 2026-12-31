@@ -14,6 +14,7 @@
 #include <fcntl.h>
 #include <sys/poll.h>
 
+#include "hcom_utils.h"
 #include "net_common.h"
 #include "net_monotonic.h"
 #include "net_oob_secure.h"
@@ -442,8 +443,9 @@ int NetDriverUBWithOob::ChooseRoutes(std::string peerEid, uvs_path_set_t &uvsPat
 
 int NetDriverUBWithOob::NewConnectionCB(OOBTCPConnection &conn)
 {
+    uint64_t negotiatedChannelId = 0;
     if (NN_UNLIKELY(OOBSecureProcess::SecProcessInOOBServer(mSecInfoProvider, mSecInfoValidator, conn, mName,
-                                                            mOptions.secType)) != NN_OK) {
+                                                            mOptions.secType, negotiatedChannelId)) != NN_OK) {
         return NN_OOB_SEC_PROCESS_ERROR;
     }
 
@@ -728,6 +730,8 @@ int NetDriverUBWithOob::NewConnectionCB(OOBTCPConnection &conn)
     }
 
     ep->StoreConnInfo(NetFunc::GetIpByFd(conn.GetFd()), conn.ListenPort(), header.version, payload);
+    /* the upper layer checks the negotiated id against the channel id in the payload and may finalize it */
+    ep.ToChild<NetEndpointImpl>()->SetNegotiatedChannelId(negotiatedChannelId);
     ep.ToChild<NetUBAsyncEndpoint>()->SetRemoteHbInfo(qp->GetExchangeInfo().hbAddress, qp->GetExchangeInfo().hbKey,
                                                       qp->GetExchangeInfo().hbMrSize);
     if (mEnableTls) {
@@ -768,7 +772,9 @@ int NetDriverUBWithOob::NewConnectionCB(OOBTCPConnection &conn)
     // ready 同步信令发送后客户端可能会立即发包，会在 UBWorker 中被动触发事件。如果 jetty 无法通过 UpContext() 索引到
     // ep，此 ep 上产生的事件无法被 UBWorker 转发至回调。因此发送 ready 同步信令必须位于 qp->SetUpContext(...)之后。
     int8_t ready = (ret == UB_OK) ? 1 : 0;
-    if ((ret = conn.Send(&ready, sizeof(int8_t))) != UB_OK) {
+    // the negotiated channel id is 0 when the upper layer does not negotiate one; the role bit is local only
+    ReadyMsg readyMsg(ready, NetUuid::StripChannelRole(ep.ToChild<NetEndpointImpl>()->GetNegotiatedChannelId()));
+    if ((ret = conn.Send(&readyMsg, sizeof(ReadyMsg))) != UB_OK) {
         NN_LOG_ERROR("Failed to send ready signal to client, ret " << ret);
         ClearJettyResource(qp);
         return NN_ERROR;
@@ -1162,13 +1168,14 @@ NResult NetDriverUBWithOob::Connect(const std::string &oobIp, uint16_t oobPort, 
         jetty->GetExchangeInfo().hbAddress, jetty->GetExchangeInfo().hbKey, jetty->GetExchangeInfo().hbMrSize);
 
     // receive server ready signal
-    int8_t ready = -1;
-    result = conn->Receive(&ready, sizeof(int8_t));
-    if (result != 0 || ready != 1) {
+    ReadyMsg readyMsg{};
+    result = conn->Receive(&readyMsg, sizeof(ReadyMsg));
+    if (result != 0 || readyMsg.ready != 1 || NetUuid::IsServerChannelId(readyMsg.channelId)) {
         NN_LOG_ERROR("Failed to connect to server as server not responses or return not ready, result " << result);
         ClearJettyResource(jetty);
         return NN_ERROR;
     }
+    ep.ToChild<NetEndpointImpl>()->SetNegotiatedChannelId(readyMsg.channelId);
 
     // \see NetDriverUBWithOob::NewConnectionCB
     jetty->SetUpContext(reinterpret_cast<uintptr_t>(ep.Get()));
@@ -1411,13 +1418,14 @@ NResult NetDriverUBWithOob::ConnectSyncEp(const std::string &oobIp, uint16_t oob
     ep->StoreConnInfo(NetFunc::GetIpByFd(conn->GetFd()), conn->ListenPort(), header.version, payload);
 
     // receive server ready signal
-    int8_t ready = -1;
-    result = conn->Receive(&ready, sizeof(int8_t));
-    if (result != 0 || ready != 1) {
+    ReadyMsg readyMsg{};
+    result = conn->Receive(&readyMsg, sizeof(ReadyMsg));
+    if (result != 0 || readyMsg.ready != 1 || NetUuid::IsServerChannelId(readyMsg.channelId)) {
         NN_LOG_ERROR("Failed to connect to server as server not respond or return not ready, result " << result);
         // do later: handle pre post-ed mr
         return NN_ERROR;
     }
+    ep.ToChild<NetEndpointImpl>()->SetNegotiatedChannelId(readyMsg.channelId);
 
     // SyncEP 不会在 UBWorker中处理事件，为保持一致性与AsyncEP采用一样顺序。
     // \see NetDriverUBWithOob::NewConnectionCB

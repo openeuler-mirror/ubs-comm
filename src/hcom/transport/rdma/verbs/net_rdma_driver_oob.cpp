@@ -13,6 +13,7 @@
 #include <fcntl.h>
 #include <sys/poll.h>
 
+#include "hcom_utils.h"
 #include "net_monotonic.h"
 #include "net_oob_secure.h"
 #include "net_oob_ssl.h"
@@ -405,8 +406,9 @@ NResult NetDriverRDMAWithOob::MultiRailNewConnection(OOBTCPConnection &conn)
 int NetDriverRDMAWithOob::NewConnectionCB(OOBTCPConnection &conn)
 {
     TRACE_DELAY_SCOPE(acceptTrace, RDMA_DRIVER_ACCEPT_EP);
+    uint64_t negotiatedChannelId = 0;
     if (NN_UNLIKELY(OOBSecureProcess::SecProcessInOOBServer(mSecInfoProvider, mSecInfoValidator, conn, mName,
-                                                            mOptions.secType)) != NN_OK) {
+                                                            mOptions.secType, negotiatedChannelId)) != NN_OK) {
         return NN_OOB_SEC_PROCESS_ERROR;
     }
 
@@ -629,6 +631,7 @@ int NetDriverRDMAWithOob::NewConnectionCB(OOBTCPConnection &conn)
     }
 
     ep->StoreConnInfo(NetFunc::GetIpByFd(conn.GetFd()), conn.ListenPort(), header.version, payload);
+    ep.ToChild<NetEndpointImpl>()->SetNegotiatedChannelId(negotiatedChannelId);
     auto asyncEp = ep.ToChild<NetAsyncEndpoint>();
     if (NN_UNLIKELY(asyncEp == nullptr)) {
         NN_LOG_ERROR("To child Failed");
@@ -658,8 +661,12 @@ int NetDriverRDMAWithOob::NewConnectionCB(OOBTCPConnection &conn)
         return NN_ERROR;
     }
 
+    // bit 1 tells client whether the dedicated heartbeat qp is still alive, it is only set for a peer which
+    // supports the exchange, otherwise an old client would reject the value
     int8_t ready = 1;
-    if ((result = conn.Send(&ready, sizeof(int8_t))) != RR_OK) {
+    // the negotiated channel id is 0 when the upper layer does not negotiate one; the role bit is local only
+    ReadyMsg readyMsg(ready, NetUuid::StripChannelRole(ep.ToChild<NetEndpointImpl>()->GetNegotiatedChannelId()));
+    if ((result = conn.Send(&readyMsg, sizeof(ReadyMsg))) != RR_OK) {
         NN_LOG_ERROR("Failed to send ready signal to client, result " << result);
         AbortCreateEp(ep);
         return NN_ERROR;
@@ -1015,14 +1022,15 @@ NResult NetDriverRDMAWithOob::ConnectSyncEp(const OOBTCPClientPtr &client, const
     ep->StoreConnInfo(NetFunc::GetIpByFd(conn->GetFd()), conn->ListenPort(), header.version, payload);
 
     // receive server ready signal
-    int8_t ready = -1;
-    tmp = static_cast<void *>(&ready);
-    result = conn->Receive(tmp, sizeof(int8_t));
-    if (result != 0 || ready != 1) {
+    ReadyMsg readyMsg{};
+    tmp = static_cast<void *>(&readyMsg);
+    result = conn->Receive(tmp, sizeof(ReadyMsg));
+    if (result != 0 || readyMsg.ready != 1 || NetUuid::IsServerChannelId(readyMsg.channelId)) {
         NN_LOG_ERROR("Failed to connect to server as server not respond or return not ready, result " << result);
         // do later: handle pre post-ed mr
         return NN_ERROR;
     }
+    ep.ToChild<NetEndpointImpl>()->SetNegotiatedChannelId(readyMsg.channelId);
 
     rep->Qp()->UpContext(reinterpret_cast<uintptr_t>(ep.Get()));
     {
@@ -1297,16 +1305,15 @@ NResult NetDriverRDMAWithOob::Connect(const OOBTCPClientPtr &client, const std::
     asyncEp->SetRemoteHbInfo(info.hbAddress, info.hbKey, info.hbMrSize);
 
     // receive server ready signal
-    int8_t ready = -1;
-    tmp = static_cast<void *>(&ready);
-    result = conn->Receive(tmp, sizeof(int8_t));
-    if (result != 0 || ready != 1) {
+    ReadyMsg readyMsg{};
+    result = conn->Receive(&readyMsg, sizeof(ReadyMsg));
+    if (result != 0 || readyMsg.ready != 1 || NetUuid::IsServerChannelId(readyMsg.channelId)) {
         NN_LOG_ERROR("Failed to connect to server as server not responses or return not ready, result " << result);
         // do later: handle pre post-ed mr
         AbortCreateEp(ep);
         return NN_ERROR;
     }
-
+    ep.ToChild<NetEndpointImpl>()->SetNegotiatedChannelId(readyMsg.channelId);
     ep->State().Set(NEP_ESTABLISHED);
     asyncEp->OnHbEstablished();
     bool emplaced = false;

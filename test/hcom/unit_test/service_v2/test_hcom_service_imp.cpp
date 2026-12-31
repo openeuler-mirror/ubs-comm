@@ -390,7 +390,7 @@ TEST_F(TestHcomServiceImp, TestServiceDoConnect)
     service->mContextMemPool = new (std::nothrow) NetMemPoolFixed("ServiceContextTimer-test", options);
     service->mPeriodicMgr = new (std::nothrow) HcomPeriodicManager(NN_NO1, "mName");
     service->mPgtable = new NetPgTable(HcomServiceImp::pgdAlloc, HcomServiceImp::pgdFree);
-    SerConnInfo connInfo(0, NetUuid::GenerateUuid(serviceIpInfo), NN_NO1, service->mOptions.chBrokenPolicy, opt);
+    SerConnInfo connInfo(0, NetUuid::GenerateClientChannelId(), NN_NO1, service->mOptions.chBrokenPolicy, opt);
     MOCKER_CPP(&HcomServiceImp::DoConnectInner)
         .stubs()
         .will(returnValue(static_cast<int>(SER_INVALID_PARAM)))
@@ -407,13 +407,24 @@ TEST_F(TestHcomServiceImp, TestServiceDoConnect)
     ch.Set(nullptr);
 }
 
+uint64_t g_mockNegotiatedChannelId = 0;
+
+SerResult MockConnectWithEp(const std::string &, const std::string &, UBSHcomNetEndpointPtr &ep, uint32_t, uint8_t,
+                            uint8_t, uint64_t)
+{
+    UBSHcomNetWorkerIndex idx{};
+    ep = new (std::nothrow) NetAsyncEndpoint(NN_NO100, nullptr, nullptr, idx);
+    ep.ToChild<NetEndpointImpl>()->SetNegotiatedChannelId(g_mockNegotiatedChannelId);
+    return SER_OK;
+}
+
 TEST_F(TestHcomServiceImp, TestServiceDoConnectInner)
 {
     NetDriverPtr driverPtr = new (std::nothrow) NetDriverRDMAWithOob(name, false, RDMA);
     service->mDriverPtrs.push_back(driverPtr);
     UBSHcomConnectOptions opt;
     opt.linkCount = NN_NO1;
-    SerConnInfo connInfo(0, NetUuid::GenerateUuid(serviceIpInfo), NN_NO1, service->mOptions.chBrokenPolicy, opt);
+    SerConnInfo connInfo(0, NetUuid::GenerateClientChannelId(), NN_NO1, service->mOptions.chBrokenPolicy, opt);
     std::vector<UBSHcomNetEndpointPtr> epVector;
     uint32_t bandWidth = 0;
     MOCKER_CPP(&SerConnInfo::Serialize)
@@ -428,9 +439,66 @@ TEST_F(TestHcomServiceImp, TestServiceDoConnectInner)
                        SerResult(UBSHcomNetDriver::*)(const std::string &, const std::string &, UBSHcomNetEndpointPtr &,
                                                       uint32_t, uint8_t, uint8_t, uint64_t))
         .stubs()
-        .will(returnValue(static_cast<int>(SER_OK)));
+        .will(invoke(MockConnectWithEp));
+    const uint64_t initialChannelId = connInfo.channelId;
+    g_mockNegotiatedChannelId = initialChannelId | static_cast<uint64_t>(NN_NO100);
     EXPECT_EQ(service->DoConnectInner("tcp://" + serviceIpInfo + ":" + oobPort, connInfo, "", epVector, bandWidth),
               static_cast<int>(SER_OK));
+    EXPECT_EQ(connInfo.channelId, g_mockNegotiatedChannelId);
+    EXPECT_EQ(epVector.size(), static_cast<size_t>(NN_NO1));
+    // 低 32 位由 server 协商分配：未协商到(仍为 0)时保持初始 channelId
+    connInfo.channelId = initialChannelId;
+    g_mockNegotiatedChannelId = 0;
+    EXPECT_EQ(service->DoConnectInner("tcp://" + serviceIpInfo + ":" + oobPort, connInfo, "", epVector, bandWidth),
+              static_cast<int>(SER_OK));
+    EXPECT_EQ(connInfo.channelId, initialChannelId);
+    EXPECT_EQ(epVector.size(), static_cast<size_t>(NN_NO2));
+    g_mockNegotiatedChannelId = 0;
+}
+
+TEST_F(TestHcomServiceImp, TestServiceDoConnectInnerEraseSecInfoByHighMask)
+{
+    NetDriverPtr driverPtr = new (std::nothrow) NetDriverRDMAWithOob(name, false, RDMA);
+    service->mDriverPtrs.push_back(driverPtr);
+    UBSHcomConnectOptions opt;
+    opt.linkCount = NN_NO1;
+    const uint64_t initialChannelId = static_cast<uint64_t>(NN_NO7) << 32;
+    const uint64_t negotiatedId = initialChannelId | static_cast<uint64_t>(NN_NO100);
+    const uint64_t otherChannelId = (static_cast<uint64_t>(NN_NO8) << 32) | static_cast<uint64_t>(NN_NO200);
+    const uint64_t serverRoleId = NetUuid::MarkServerChannelId(initialChannelId);
+    SerConnInfo connInfo(0, initialChannelId, NN_NO1, service->mOptions.chBrokenPolicy, opt);
+    service->mSecInfoMap.emplace(initialChannelId, ConnectingSecInfo());
+    service->mSecInfoMap.emplace(negotiatedId, ConnectingSecInfo());
+    service->mSecInfoMap.emplace(otherChannelId, ConnectingSecInfo());
+    service->mSecInfoMap.emplace(serverRoleId, ConnectingSecInfo());
+
+    std::vector<UBSHcomNetEndpointPtr> epVector;
+    uint32_t bandWidth = 0;
+    MOCKER_CPP(&SerConnInfo::Serialize).stubs().will(returnValue(static_cast<int>(SER_OK)));
+    MOCKER_CPP_VIRTUAL(*(service->mDriverPtrs[0].Get()), &UBSHcomNetDriver::Connect,
+                       SerResult(UBSHcomNetDriver::*)(const std::string &, const std::string &, UBSHcomNetEndpointPtr &,
+                                                      uint32_t, uint8_t, uint8_t, uint64_t))
+        .stubs()
+        .will(returnValue(static_cast<int>(NN_ERROR)));
+    EXPECT_EQ(service->DoConnectInner("tcp://" + serviceIpInfo + ":" + oobPort, connInfo, "", epVector, bandWidth),
+              static_cast<int>(NN_ERROR));
+    EXPECT_EQ(service->mSecInfoMap.find(initialChannelId), service->mSecInfoMap.end());
+    EXPECT_EQ(service->mSecInfoMap.find(negotiatedId), service->mSecInfoMap.end());
+    EXPECT_NE(service->mSecInfoMap.find(otherChannelId), service->mSecInfoMap.end());
+    EXPECT_NE(service->mSecInfoMap.find(serverRoleId), service->mSecInfoMap.end());
+    EXPECT_EQ(service->mSecInfoMap.size(), static_cast<size_t>(NN_NO2));
+
+    // 低 32 位不为 0 时只按精确 key 清理
+    service->mSecInfoMap.emplace(initialChannelId, ConnectingSecInfo());
+    service->mSecInfoMap.emplace(negotiatedId, ConnectingSecInfo());
+    connInfo.channelId = negotiatedId;
+    EXPECT_EQ(service->DoConnectInner("tcp://" + serviceIpInfo + ":" + oobPort, connInfo, "", epVector, bandWidth),
+              static_cast<int>(NN_ERROR));
+    EXPECT_EQ(service->mSecInfoMap.find(negotiatedId), service->mSecInfoMap.end());
+    EXPECT_NE(service->mSecInfoMap.find(initialChannelId), service->mSecInfoMap.end());
+    EXPECT_NE(service->mSecInfoMap.find(otherChannelId), service->mSecInfoMap.end());
+    EXPECT_NE(service->mSecInfoMap.find(serverRoleId), service->mSecInfoMap.end());
+    EXPECT_EQ(service->mSecInfoMap.size(), static_cast<size_t>(NN_NO3));
 }
 
 TEST_F(TestHcomServiceImp, TestServiceDoChooseDriver)
@@ -684,7 +752,7 @@ TEST_F(TestHcomServiceImp, TestServiceServiceHandleNewEndPoint)
     UBSHcomNetEndpointPtr ep = new (std::nothrow) NetAsyncEndpoint(NN_NO100, nullptr, nullptr, idx);
 
     UBSHcomConnectOptions opt;
-    SerConnInfo connInfo(0, NetUuid::GenerateUuid(serviceIpInfo), NN_NO1, service->mOptions.chBrokenPolicy, opt);
+    SerConnInfo connInfo(0, NetUuid::GenerateClientChannelId(), NN_NO1, service->mOptions.chBrokenPolicy, opt);
     connInfo.options.linkCount = 1;
     MOCKER_CPP(&SerConnInfo::Deserialize)
         .stubs()
@@ -697,6 +765,9 @@ TEST_F(TestHcomServiceImp, TestServiceServiceHandleNewEndPoint)
         .will(returnValue(static_cast<int>(SER_INVALID_PARAM)))
         .then(returnValue(static_cast<int>(SER_OK)));
     EXPECT_EQ(service->ServiceHandleNewEndPoint(serviceIpInfo, ep, ""), static_cast<int>(SER_INVALID_PARAM));
+    // 低 32 位由 server 分配：首链 channelId 的低 32 位为 0 时分配，并记录到 ep 上带回 client
+    EXPECT_NE(ep.ToChild<NetEndpointImpl>()->GetNegotiatedChannelId(), static_cast<uint64_t>(0));
+    EXPECT_TRUE(NetUuid::IsServerChannelId(ep.ToChild<NetEndpointImpl>()->GetNegotiatedChannelId()));
 }
 
 TEST_F(TestHcomServiceImp, TestServiceServiceNewChannel)
@@ -706,7 +777,7 @@ TEST_F(TestHcomServiceImp, TestServiceServiceNewChannel)
     UBSHcomNetEndpointPtr ep = new (std::nothrow) NetAsyncEndpoint(NN_NO100, nullptr, nullptr, idx);
     std::vector<UBSHcomNetEndpointPtr> epVector;
     UBSHcomConnectOptions opt;
-    SerConnInfo connInfo(0, NetUuid::GenerateUuid(serviceIpInfo), NN_NO1, service->mOptions.chBrokenPolicy, opt);
+    SerConnInfo connInfo(0, NetUuid::GenerateClientChannelId(), NN_NO1, service->mOptions.chBrokenPolicy, opt);
     connInfo.options.linkCount = 1;
     EXPECT_EQ(service->ServiceNewChannel(serviceIpInfo, connInfo, "", epVector),
               static_cast<int>(SER_NEW_OBJECT_FAILED));
@@ -985,6 +1056,55 @@ TEST_F(TestHcomServiceImp, TestServiceServiceSecInfoValidator)
     };
     MOCKER_CPP(&ConnectingSecInfo::Initialize).stubs();
     EXPECT_EQ(service->ServiceSecInfoValidator(ctx, flag, input, inputLen), static_cast<int>(SER_OK));
+}
+
+TEST_F(TestHcomServiceImp, TestServiceSecInfoValidatorRenameInitialSecInfo)
+{
+    const uint64_t initialId = static_cast<uint64_t>(NN_NO7) << 32;
+    const uint64_t negotiatedId = initialId | static_cast<uint64_t>(NN_NO100);
+    uint32_t providerCount = 0;
+    uint32_t validatorCount = 0;
+    service->mOptions.connSecOption.provider = [&providerCount](uint64_t ctx, int64_t &flag,
+                                                                UBSHcomNetDriverSecType &type, char *&output,
+                                                                uint32_t &outLen, bool &needAutoFree) {
+        ++providerCount;
+        return 0;
+    };
+    service->mOptions.connSecOption.validator = [&validatorCount](uint64_t ctx, int64_t flag, const char *input,
+                                                                  uint32_t inputLen) {
+        ++validatorCount;
+        return 0;
+    };
+
+    int64_t flag = 0;
+    UBSHcomNetDriverSecType type = UBSHcomNetDriverSecType::NET_SEC_VALID_TWO_WAY;
+    char *output = nullptr;
+    uint32_t outLen = 0;
+    bool needAutoFree = false;
+    ASSERT_EQ(service->ServiceSecInfoProvider(initialId, flag, type, output, outLen, needAutoFree), 0);
+    ASSERT_EQ(providerCount, static_cast<uint32_t>(NN_NO1));
+    ASSERT_NE(service->mSecInfoMap.find(initialId), service->mSecInfoMap.end());
+
+    ASSERT_EQ(service->ServiceSecInfoValidator(negotiatedId, flag, nullptr, NN_NO0), 0);
+    ASSERT_EQ(validatorCount, static_cast<uint32_t>(NN_NO1));
+    EXPECT_EQ(service->mSecInfoMap.find(initialId), service->mSecInfoMap.end());
+    auto iter = service->mSecInfoMap.find(negotiatedId);
+    ASSERT_NE(iter, service->mSecInfoMap.end());
+    EXPECT_FALSE(iter->second.firstCallProvider);
+    EXPECT_FALSE(iter->second.firstCallValidator);
+    EXPECT_EQ(service->mSecInfoMap.size(), static_cast<size_t>(NN_NO1));
+
+    // 已重命名到协商 id，后续 link 复用 provider 缓存
+    ASSERT_EQ(service->ServiceSecInfoProvider(negotiatedId, flag, type, output, outLen, needAutoFree), 0);
+    ASSERT_EQ(providerCount, static_cast<uint32_t>(NN_NO1));
+
+    // 匹配不到低 32 位为 0 的初始 key 时，按原逻辑写入协商 id，不产生额外条目
+    const uint64_t freshNegotiatedId = (static_cast<uint64_t>(NN_NO8) << 32) | static_cast<uint64_t>(NN_NO200);
+    ASSERT_EQ(service->ServiceSecInfoValidator(freshNegotiatedId, flag, nullptr, NN_NO0), 0);
+    ASSERT_EQ(validatorCount, static_cast<uint32_t>(NN_NO2));
+    EXPECT_NE(service->mSecInfoMap.find(freshNegotiatedId), service->mSecInfoMap.end());
+    EXPECT_EQ(service->mSecInfoMap.find(freshNegotiatedId & CHANNEL_ID_HIGH_MASK), service->mSecInfoMap.end());
+    EXPECT_EQ(service->mSecInfoMap.size(), static_cast<size_t>(NN_NO2));
 }
 
 TEST_F(TestHcomServiceImp, TestServiceProtocol)

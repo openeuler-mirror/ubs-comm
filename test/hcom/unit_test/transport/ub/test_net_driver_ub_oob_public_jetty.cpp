@@ -1123,7 +1123,7 @@ TEST_F(TestNetDriverUBPublicJetty, CreateSyncEpFail)
     MOCKER_CPP(&UBPublicJetty::Receive)
         .stubs()
         .will(returnValue(static_cast<NResult>(NN_ERROR)))
-        .then(returnValue(static_cast<NResult>(NN_OK)));
+        .then(invoke(&MockReceive<1>));
 
     // PrePostReceiveOnSyncEp 失败
     driver->IncreaseRef();
@@ -1141,7 +1141,7 @@ TEST_F(TestNetDriverUBPublicJetty, CreateSyncEpFail)
     driver->IncreaseRef();
     EXPECT_EQ(driver->CreateSyncEp(tmpJetty, nullptr, 0, outEp, pubJetty), NN_ERROR);
 
-    // Receive 成功，因为默认 serverAck = 1, 所以正常
+    // Receive 成功，返回 ReadyMsg 且 ready = 1，所以正常
     driver->IncreaseRef();
     EXPECT_EQ(driver->CreateSyncEp(tmpJetty, nullptr, 0, outEp, pubJetty), NN_OK);
 

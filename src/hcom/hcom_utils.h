@@ -517,12 +517,33 @@ public:
         return (static_cast<uint64_t>(prefix) << NN_NO32) | seqNo;
     }
 
-    static uint64_t GenerateUuid(const std::string &ip);
+    static uint64_t GenerateClientChannelId();
+
+    static uint64_t NegotiateChannelId(uint64_t channelId);
+
+    /* Mark a channel id with the local server role bit. Bit 63 is only meaningful inside the local process:
+     * 0 for a client channel, 1 for a server channel; it must be stripped before the id is sent on the wire. */
+    static inline uint64_t MarkServerChannelId(uint64_t channelId)
+    {
+        return channelId | (1ULL << 63);
+    }
+
+    static inline uint64_t StripChannelRole(uint64_t channelId)
+    {
+        return channelId & ~(1ULL << 63);
+    }
+
+    static inline bool IsServerChannelId(uint64_t channelId)
+    {
+        return (channelId & (1ULL << 63)) != 0;
+    }
 
 private:
     static uint32_t ProcPrefix();
 
     static uint32_t gSeqNo;
+    static std::atomic<uint32_t> gClientChannelSeqNo;
+    static std::atomic<uint32_t> gServerChannelSeqNo;
     static NetSpinLock gLock;
 };
 
