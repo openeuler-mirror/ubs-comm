@@ -23,8 +23,10 @@
 #include "hcom_err.h"
 #include "hcom_log.h"
 #include "hcom_num_def.h"
+#include "hcom_utils.h"
 
 #include "net_common.h"
+#include "net_endpoint_impl.h"
 #include "net_load_balance.h"
 #include "net_mem_pool_fixed.h"
 #include "net_param_validator.h"
@@ -607,7 +609,7 @@ int32_t HcomServiceImp::Connect(const std::string &serverUrl, UBSHcomChannelPtr 
 
     UBSHcomChannelPtr tmpChannel;
     const uint32_t version = 0;
-    uint64_t newChannelId = NetUuid::GenerateUuid(mOobIp);
+    uint64_t newChannelId = NetUuid::GenerateClientChannelId();
     SerConnInfo connInfo(version, newChannelId, mDriverPtrs.size(), mOptions.chBrokenPolicy, opt);
 
     res = DoConnect(serverUrl, connInfo, opt.payload, tmpChannel);
@@ -668,22 +670,29 @@ SerResult HcomServiceImp::DoConnectInner(const std::string &serverUrl, SerConnIn
             }
 
             UBSHcomNetEndpointPtr ep;
+            // 协商得到最终64位channelId：第63位为本地角色位(0 client/1 server)，62..32为client的seq，31..0为server的seq
             auto result = mDriverPtrs[j]->Connect(serverUrl, serializeConnInfo, ep,
                                                   static_cast<uint32_t>(opt.options.mode), opt.options.serverGroupId,
                                                   opt.options.clientGroupId, opt.channelId);
             if (NN_LIKELY(result == SER_OK)) {
                 epVector.emplace_back(ep);
+                uint64_t negotiatedId = ep.ToChild<NetEndpointImpl>()->GetNegotiatedChannelId();
+                if ((opt.channelId & CHANNEL_ID_LOW_MASK) == 0 && (negotiatedId & CHANNEL_ID_LOW_MASK) != 0) {
+                    RenameSecInfo(opt.channelId, negotiatedId);
+                    opt.channelId = negotiatedId;
+                }
                 continue;
             }
             // 失败处理
             for (auto &iter : epVector) {
                 iter->Close();
             }
-            {
-                std::lock_guard<std::mutex> lockerEp(mNewEpMutex);
-                mSecInfoMap.erase(opt.channelId);
-                return result;
+            if ((opt.channelId & CHANNEL_ID_LOW_MASK) == 0) {
+                EraseSecInfoByHighMask(opt.channelId);
+            } else {
+                EraseSecInfo(opt.channelId);
             }
+            return result;
         }
         totalBandWidth += mDriverPtrs[j]->GetBandWidth();
     }
@@ -712,8 +721,7 @@ SerResult HcomServiceImp::DoConnect(const std::string &serverUrl, SerConnInfo &o
         for (auto &iter : epVector) {
             iter->Close();
         }
-        std::lock_guard<std::mutex> lockerEp(mNewEpMutex);
-        mSecInfoMap.erase(opt.channelId);
+        EraseSecInfo(opt.channelId);
         return SER_NEW_OBJECT_FAILED;
     }
 
@@ -727,15 +735,13 @@ SerResult HcomServiceImp::DoConnect(const std::string &serverUrl, SerConnInfo &o
                 iter->Close();
             }
         }
-        std::lock_guard<std::mutex> lockerEp(mNewEpMutex);
-        mSecInfoMap.erase(opt.channelId);
+        EraseSecInfo(opt.channelId);
         return SER_NEW_OBJECT_FAILED;
     }
     tmpChannel->SetTotalBandWidth(totalBandWidth);
     NN_LOG_INFO(tmpChannel->ToString());
     channel = tmpChannel;
-    std::lock_guard<std::mutex> lockerEp(mNewEpMutex);
-    mSecInfoMap.erase(opt.channelId);
+    EraseSecInfo(opt.channelId);
     return SER_OK;
 }
 
@@ -1303,6 +1309,23 @@ int32_t HcomServiceImp::ServiceHandleNewEndPoint(const std::string &ipPort, cons
         return SER_INVALID_PARAM;
     }
 
+    uint64_t negotiatedId = static_cast<NetEndpointImpl *>(newEp.Get())->GetNegotiatedChannelId();
+    if (NN_UNLIKELY(!NetUuid::IsServerChannelId(negotiatedId))) {
+        negotiatedId = NetUuid::MarkServerChannelId(negotiatedId);
+        static_cast<NetEndpointImpl *>(newEp.Get())->SetNegotiatedChannelId(negotiatedId);
+    }
+    if ((negotiatedId & CHANNEL_ID_LOW_MASK) == 0) {
+        negotiatedId = NetUuid::NegotiateChannelId(connInfo.channelId);
+        static_cast<NetEndpointImpl *>(newEp.Get())->SetNegotiatedChannelId(negotiatedId);
+    }
+    if (NN_UNLIKELY((negotiatedId & CHANNEL_ID_CLIENT_MASK) != (connInfo.channelId & CHANNEL_ID_CLIENT_MASK))) {
+        NN_LOG_ERROR("Failed to check negotiated channel id " << negotiatedId << " against channel id "
+                                                              << connInfo.channelId << " from " << ipPort);
+        EraseSecInfo(negotiatedId);
+        return SER_INVALID_PARAM;
+    }
+    connInfo.channelId = negotiatedId;
+
     std::string uuid;
     if (NN_UNLIKELY(GenerateUuid(ipPort, connInfo.channelId, uuid) != SER_OK)) {
         NN_LOG_ERROR("Failed to generate uuid");
@@ -1821,6 +1844,21 @@ int32_t HcomServiceImp::ServiceSecInfoValidator(uint64_t ctx, int64_t flag, cons
         auto iter = mSecInfoMap.find(ctx);
         if ((infoExist = (iter != mSecInfoMap.end()))) {
             info = iter->second;
+        }
+    }
+
+    if (!infoExist && !NetUuid::IsServerChannelId(ctx) && (ctx & CHANNEL_ID_LOW_MASK) != 0) {
+        uint64_t initialId = ctx & CHANNEL_ID_HIGH_MASK;
+        {
+            std::lock_guard<std::mutex> lockerEp(mNewEpMutex);
+            auto iter = mSecInfoMap.find(initialId);
+            if (iter != mSecInfoMap.end()) {
+                info = iter->second;
+                infoExist = true;
+            }
+        }
+        if (infoExist) {
+            RenameSecInfo(initialId, ctx);
         }
     }
 

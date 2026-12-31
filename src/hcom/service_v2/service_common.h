@@ -26,6 +26,17 @@ namespace ock {
 namespace hcom {
 constexpr uint32_t CHANNEL_EP_MAX_NUM = 64;
 
+/* Channel id is negotiated on the first link of a channel. Bit layout:
+ *   bit 63      : local role (0 = client representation, 1 = server representation; always 0 on the wire)
+ *   bits 62..32 : 31-bit client sequence
+ *   bits 31..0  : 32-bit server sequence, 0 means the low part has not been negotiated yet.
+ * The role bit keeps ids of a process acting as both client and server in different key spaces. */
+constexpr uint64_t CHANNEL_ID_ROLE_MASK = 0x8000000000000000ULL;
+constexpr uint32_t CHANNEL_ID_CLIENT_SEQ_MASK = 0x7FFFFFFFU;
+constexpr uint64_t CHANNEL_ID_CLIENT_MASK = static_cast<uint64_t>(CHANNEL_ID_CLIENT_SEQ_MASK) << 32;
+constexpr uint64_t CHANNEL_ID_HIGH_MASK = CHANNEL_ID_ROLE_MASK | CHANNEL_ID_CLIENT_MASK;
+constexpr uint64_t CHANNEL_ID_LOW_MASK = 0xFFFFFFFFULL;
+
 enum ServiceV2PrivateOpcode : uint16_t
 {
     RNDV_CALL_OP_V2 = 1001,

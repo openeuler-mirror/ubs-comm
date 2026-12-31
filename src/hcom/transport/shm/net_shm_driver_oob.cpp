@@ -14,6 +14,7 @@
 
 #include "hcom_def.h"
 #include "hcom_log.h"
+#include "hcom_utils.h"
 #include "net_oob_secure.h"
 #include "net_oob_ssl.h"
 #include "net_shm_async_endpoint.h"
@@ -1013,10 +1014,10 @@ NResult NetDriverShmWithOOB::ConnectSyncEp(const std::string &oobIp, uint16_t oo
     }
 
     /* receive ready signal */
-    int8_t ready = -1;
-    tmpBuf = static_cast<void *>(&ready);
-    result = conn->Receive(tmpBuf, sizeof(int8_t));
-    if (result != NN_OK || ready != 1) {
+    ReadyMsg readyMsg{};
+    tmpBuf = static_cast<void *>(&readyMsg);
+    result = conn->Receive(tmpBuf, sizeof(ReadyMsg));
+    if (result != NN_OK || readyMsg.ready != 1 || NetUuid::IsServerChannelId(readyMsg.channelId)) {
         NN_LOG_ERROR("Failed to receive ready from " << peerIpPort << " in Driver " << mName << ", Result " << result);
         return result;
     }
@@ -1029,6 +1030,7 @@ NResult NetDriverShmWithOOB::ConnectSyncEp(const std::string &oobIp, uint16_t oo
         NN_LOG_ERROR("Failed to new async shm ep in driver " << mName << ", probably out of memory");
         return NN_NEW_OBJECT_FAILED;
     }
+    newEp.ToChild<NetEndpointImpl>()->SetNegotiatedChannelId(readyMsg.channelId);
 
     if (mEnableTls) {
         auto chiEp = newEp.ToChild<NetSyncEndpointShm>();
@@ -1224,8 +1226,9 @@ NResult NetDriverShmWithOOB::ReceiveExchangeInfo(OOBTCPConnection &conn, ShmConn
 
 NResult NetDriverShmWithOOB::HandleNewOobConn(OOBTCPConnection &conn)
 {
+    uint64_t negotiatedChannelId = 0;
     if (NN_UNLIKELY(OOBSecureProcess::SecProcessInOOBServer(mSecInfoProvider, mSecInfoValidator, conn, mName,
-                                                            mOptions.secType)) != NN_OK) {
+                                                            mOptions.secType, negotiatedChannelId)) != NN_OK) {
         return NN_OOB_SEC_PROCESS_ERROR;
     }
 
@@ -1343,6 +1346,8 @@ NResult NetDriverShmWithOOB::HandleNewOobConn(OOBTCPConnection &conn)
         return NN_GET_UDS_ID_INFO_FAILED;
     }
     newEp->RemoteUdsIdInfo(remoteIds.pid, remoteIds.uid, remoteIds.gid);
+    /* the upper layer checks the negotiated id against the channel id in the payload and may finalize it */
+    newEp.ToChild<NetEndpointImpl>()->SetNegotiatedChannelId(negotiatedChannelId);
 
     if (mEnableTls) {
         auto childEp = newEp.ToChild<NetAsyncEndpointShm>();
@@ -1374,9 +1379,10 @@ NResult NetDriverShmWithOOB::HandleNewOobConn(OOBTCPConnection &conn)
     newEp->StoreConnInfo(NetFunc::GetIpByFd(ch->UdsFD()), conn.ListenPort(), header.version, payload);
     newEp->State().Set(NEP_ESTABLISHED);
 
-    /* send ready signal to oob */
-    int8_t ready = 1;
-    if (NN_UNLIKELY((result = conn.Send(&ready, sizeof(int8_t))) != NN_OK)) {
+    /* send ready signal to oob, the negotiated channel id is 0 when the upper layer does not negotiate one; the role
+     * bit is local only and must be stripped on the wire */
+    ReadyMsg readyMsg(1, NetUuid::StripChannelRole(newEp.ToChild<NetEndpointImpl>()->GetNegotiatedChannelId()));
+    if (NN_UNLIKELY((result = conn.Send(&readyMsg, sizeof(ReadyMsg))) != NN_OK)) {
         NN_LOG_ERROR("Failed to send ready to " << peerIpPort << " in driver " << mName << ", result " << result);
         return NN_ERROR;
     }
@@ -1552,10 +1558,10 @@ NResult NetDriverShmWithOOB::Connect(const std::string &oobIp, uint16_t oobPort,
     }
 
     /* receive ready signal */
-    int8_t ready = -1;
-    tmpBuf = static_cast<void *>(&ready);
-    result = conn->Receive(tmpBuf, sizeof(int8_t));
-    if (result != NN_OK || ready != 1) {
+    ReadyMsg readyMsg{};
+    tmpBuf = static_cast<void *>(&readyMsg);
+    result = conn->Receive(tmpBuf, sizeof(ReadyMsg));
+    if (result != NN_OK || readyMsg.ready != 1 || NetUuid::IsServerChannelId(readyMsg.channelId)) {
         NN_LOG_ERROR("Failed to receive ready from " << peerIpPort << " in driver " << mName << ", result " << result);
         return result;
     }
@@ -1567,6 +1573,7 @@ NResult NetDriverShmWithOOB::Connect(const std::string &oobIp, uint16_t oobPort,
         NN_LOG_ERROR("Failed to new async shm ep in driver " << mName << ", probably out of memory");
         return NN_NEW_OBJECT_FAILED;
     }
+    newEp.ToChild<NetEndpointImpl>()->SetNegotiatedChannelId(readyMsg.channelId);
 
     if (mEnableTls) {
         auto childEp = newEp.ToChild<NetAsyncEndpointShm>();

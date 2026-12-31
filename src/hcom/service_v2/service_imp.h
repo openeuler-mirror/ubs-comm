@@ -28,6 +28,7 @@
 #include "net_oob.h"
 #include "net_oob_ssl.h"
 #include "net_pgtable.h"
+#include "service_common.h"
 #include "service_periodic_manager.h"
 
 namespace ock {
@@ -496,6 +497,53 @@ private:
             return SER_ERROR;
         }
         return SER_OK;
+    }
+
+    /* Erase the handshake sec info of a channel. Callers must not hold mNewEpMutex. */
+    inline void EraseSecInfo(uint64_t channelId)
+    {
+        std::lock_guard<std::mutex> lockerEp(mNewEpMutex);
+        mSecInfoMap.erase(channelId);
+    }
+
+    /* Erase the handshake sec info of a channel by the high part of the channel id (role bit + client sequence). On
+     * the client the sec info of the first link may be recorded under the initial id (low 32 bits are 0) or the
+     * negotiated id (low 32 bits are assigned by the server), cleaning by the high part removes all entries of the
+     * channel. The role bit is part of the mask so entries of the opposite role are never erased.
+     * Callers must not hold mNewEpMutex. */
+    inline void EraseSecInfoByHighMask(uint64_t channelId)
+    {
+        std::lock_guard<std::mutex> lockerEp(mNewEpMutex);
+        const uint64_t highId = channelId & CHANNEL_ID_HIGH_MASK;
+        for (auto iter = mSecInfoMap.begin(); iter != mSecInfoMap.end();) {
+            if ((iter->first & CHANNEL_ID_HIGH_MASK) == highId) {
+                iter = mSecInfoMap.erase(iter);
+            } else {
+                ++iter;
+            }
+        }
+    }
+
+    /* Re-key the handshake sec info of a channel from the initial id (low 32 bits are 0) to the negotiated id.
+     * The ctx of every later link is the negotiated id, keeping the sec info under it reuses the sec info created
+     * for the first link. The two-way validator of the client already renames the entry when it is called with the
+     * negotiated id, this function still merges both entries in case both exist.
+     * Callers must not hold mNewEpMutex. */
+    inline void RenameSecInfo(uint64_t oldChannelId, uint64_t newChannelId)
+    {
+        std::lock_guard<std::mutex> lockerEp(mNewEpMutex);
+        auto oldIter = mSecInfoMap.find(oldChannelId);
+        if (oldIter == mSecInfoMap.end()) {
+            return;
+        }
+        ConnectingSecInfo info = oldIter->second;
+        auto newIter = mSecInfoMap.find(newChannelId);
+        if (newIter != mSecInfoMap.end()) {
+            info.firstCallProvider = info.firstCallProvider && newIter->second.firstCallProvider;
+            info.firstCallValidator = info.firstCallValidator && newIter->second.firstCallValidator;
+        }
+        mSecInfoMap.erase(oldIter);
+        mSecInfoMap[newChannelId] = info;
     }
 
     int32_t ServicePrivateOpHandle(UBSHcomServiceContext &ctx);

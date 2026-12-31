@@ -15,12 +15,15 @@
 #include <thread>
 
 #include "hcom_utils.h"
+#include "service_common.h"
 
 namespace ock {
 namespace hcom {
 
 NetSpinLock NetUuid::gLock;
 uint32_t NetUuid::gSeqNo = 0;
+std::atomic<uint32_t> NetUuid::gClientChannelSeqNo{0};
+std::atomic<uint32_t> NetUuid::gServerChannelSeqNo{0};
 
 namespace {
 
@@ -53,12 +56,28 @@ uint32_t NetUuid::ProcPrefix()
     return GenerateUuidProcPrefix();
 }
 
-uint64_t NetUuid::GenerateUuid(const std::string & /* ip */)
+uint64_t NetUuid::GenerateClientChannelId()
 {
-    /* Share the same generator with the no-arg version: ip is carried separately by SerUuid.ip and
-     * is no longer encoded into channelId, avoiding periodic id duplication caused by bit-field
-     * truncation (ip last octet only, pid/tid 20 bits each, seqNo 16 bits). */
-    return GenerateUuid();
+    uint32_t seqNo = ++gClientChannelSeqNo & CHANNEL_ID_CLIENT_SEQ_MASK;
+    if (seqNo == 0) {
+        seqNo = ++gClientChannelSeqNo & CHANNEL_ID_CLIENT_SEQ_MASK;
+    }
+
+    return static_cast<uint64_t>(seqNo) << NN_NO32;
+}
+
+uint64_t NetUuid::NegotiateChannelId(uint64_t channelId)
+{
+    uint64_t wireId = StripChannelRole(channelId);
+    if (static_cast<uint32_t>(wireId) == 0) {
+        uint32_t seqNo = ++gServerChannelSeqNo;
+        if (seqNo == 0) {
+            seqNo = ++gServerChannelSeqNo;
+        }
+        wireId |= static_cast<uint64_t>(seqNo);
+    }
+
+    return MarkServerChannelId(wireId);
 }
 
 } // namespace hcom
